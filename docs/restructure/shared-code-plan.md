@@ -911,6 +911,13 @@ coming back (and its mutation, no check on return, shown to be caught). Runs: th
 unrelated). The form after the third review (a8ca1d6d) is submitted there as run 20261126-031750-c4b5. Nothing uses the
 module yet.
 
+**`CTR_EL0` (November 26): not read.** A user program's `mrs x0, ctr_el0` is refused on macOS (SIGILL on this M2 Max,
+tried), so the host cannot learn it that way; the value that matters to the resident is the one its own read gets in the
+VM (`cache::read_ctr_el0`, kept in `Control::ctr_el0` and printed nowhere). Asahi Linux reports `0x8444c004` for Apple's
+cores (from memory, not checked here): L1Ip = 0b11 (PIPT), IminLine and DminLine 64 bytes, IDC and DIC clear. Chunk 2
+prints the resident's copy in the run's state line, which settles it per machine; until then the plan assumes nothing
+(every head write is synchronized at each alias it can run at).
+
 ## Questions for the owner
 
 1. The private tail (chosen; the review agrees) or the entry poll?
