@@ -3539,8 +3539,8 @@ pub fn links_restored() -> bool {
     })
 }
 
-/// The block whose code holds native address `pc` (the single-step block in the slot, or a cache block, dead ones too;
-/// never the head's dispatcher or L1).
+/// The block whose code holds native address `pc` (the single-step block in the slot, the tail's record in the tail slot,
+/// or a cache block, dead ones too; never the head's dispatcher or L1).
 pub fn block_at(pc: u64) -> Option<&'static Block> {
     if let Some(offset) = pc.checked_sub(SLOT_VA).filter(|&o| o < SLOT_BYTES as u64) {
         let b = step_block();

@@ -697,7 +697,7 @@ plan's first draft put second is done (the counting boot); what is still worth c
    head's position independence and far links are exercised and measured before anything is shared. Test: a word
    written through one vCPU's alias is executed by another; a block in the last region reaches its dispatcher.
 3. **Stops by the private tail,** on the private areas: `arm`/`disarm` and `armed_words` removed, the `DEAD` filters
-   lifted. `shared-stop`; A/B.
+   lifted. `shared-stop`; A/B. **Built** from `main` (branch `shared-tail`; section 14), the A/B not yet run.
 4. **Legal link forms, checked cross-page links and VM-wide slot numbers,** still private: links only as L-b and L-s
    through the one patch function; `prune`/`suspend`/`relink` removed. Counts L-s and checked transfers; A/B: the cost of
    the forms alone, which decides whether chunk 7 goes ahead on step 1 of P1 or waits for its guards.
@@ -985,6 +985,75 @@ regions).
   the host's link audit accepting a checked link into another region's slot alias (now refused).
 - *Not in this part* (chunk 2's rest): the record and lookup spans, the budget rule, the tail slot, anything mapped in more
   than one vCPU.
+
+**Chunk 3 (November 26), stops by the private tail; branch `shared-tail` from `main` at `be88e684`** (not on chunk 2's
+regions: section 12 lets it start from `main`). No stop patches placed code any more: `cache::arm`, `arm_svc`, `disarm`,
+`Control::armed`/`armed_words` and `ARMED` are gone, and so are the relink's armed check and the host link audit's
+armed-word exception.
+- *Where.* The tail slot is the head's 64 KiB step slot split in two (`cache::SLOT_BYTES` 32 KiB for the step block, then
+  `TAIL_SLOT`, `TAIL_BYTES` 32 KiB, the largest block's size), so `HEAD_BYTES`, the dispatcher's and the probes' offsets
+  and every limit derived from them are unchanged on `main` (section 3's 64 KiB tail slot belongs to chunk 2's head; 32 KiB
+  is enough for either). The tail's record is `cache::TAIL_RECORD` in the lookup area, 4 KiB taken from the step record's
+  span (which keeps 236 KiB for a Block and a staged object's sites). Its sites are read where its origin's are
+  (`Control::tail_origin`, the origin record's address; `cache::sites` follows it), not copied; a flush clears the record.
+- *The copy* (`cache::tail`). The cold code, `code_size` bytes, word by word: each link point's first word and its `svc`
+  word (`svc_slot`, linked or not) and the computed exit's `b`: `STOP_WORD`; every other word through a new encoder,
+  `natemu_abi::execution::tail_word`, not `moved_word` as section 5 says: `moved_word` refuses `adr`, `bl` and literal loads
+  even when their target moves with the copy (the hot copy has no literals), and the tail must move them all. `tail_word`
+  re-encodes every PC-relative form (`b`, `bl`, `b.cond`, `cbz`, `tbz`, `adr`, a literal load) to reach its target's new
+  place: a word of the code moves with it (the word is unchanged), a word of the hot copy goes to the tail's word for it
+  (a probing stub's `adr x0` to its return, the run end's `b`), anything else (the probes) is re-encoded from the tail;
+  refused: `adrp`, a target out of reach. Over the admission corpus (unit test `admission::corpus::tail_encoder_on_the_corpus`,
+  suite `rust-admission`): 1,659 blocks, 42,840 words, no refusal; the PC-relative forms all inside the code (765 `adr`,
+  773 `b`, 1,557 `b.cond`, 1,091 `cbz`, 1,161 `tbz`; no literal load, `bl` or `adrp`); the head is reached only by the
+  words the resident writes (a stub's `b` to its probe; the computed exit's `b` is a stop word).
+- *Doorbells* (`execution::doorbell`, which `interrupted` calls after the acknowledge). As before in the dispatcher and at a
+  block's first word. Dead blocks are no longer refused (the filter is gone there and in `stopped`). In the tail already:
+  merged, nothing built. In the step block: the stop is wanted and the block resumes (its exits enter the resident). At an
+  exit word itself (not reached through a probe): the stop is taken there at once (counted `at_exit`; the fallback needs
+  it, and it saves a copy). Else the tail is built and the vCPU resumes at the same word of it, or, in a probe, where it
+  was with the probe's return moved into the tail (x0 at the probe's first word, d0 after it, x0 too at its last two).
+  **Found by the test, not in the plan:** at a probing stub's *second* word (`b` to its probe) the stub's `adr` has already
+  put its return in x0; that x0 is moved too (`cache::stub_return`), or the probe returns into the block and the stop is
+  lost (the stop test's check caught it at once, in `probe-copy` and `probe-share`). The same holds for any register that
+  holds a code address of the block when the doorbell lands; admission's forms (the corpus) have no other `adr`, `bl` or
+  literal than the probes' and the run end's, which the reviewer should confirm.
+- *Stops* (`stopped`): a `STOP_WORD` trap is a stop only in the tail at one of its exit words (anywhere else `bad_stop`, so
+  `--forge-stop` still halts); it is taken whether a stop is still wanted or not (the words are the resident's own, and a
+  boundary is always a legal place to stop). `pic::count::SVC_STOPS` counts a stop at an `svc` word whose origin is linked
+  there, as before.
+- *Resumes* (`resume`, `resume_interrupted`): a stop still wanted resumes in the tail, built now if the PC is not in it
+  (counted `at_resume`); the PIC study's `svc` test enters its blocks in a tail whose `svc` words alone stop, built only
+  when one of them is linked (`cache::tail(b, false)`), as `arm_svc` armed only then.
+- *The fallback* (no tail: a refused word): a software step from the word, each step a doorbell's place again, until it
+  is an exit word, the dispatcher, a block's first word or an entry into the resident. Expected never (no refused word in
+  the corpus); it is tested by the stop test's `step` mode, which refuses every tail.
+- *Decided against the plan's letter:* the `DEAD` check on the abort path (`aborted`: a block killed by the invalidations
+  taken at its abort is stepped out of, not run on) stays: it is not a filter that halts, and for a tail (whose record
+  is never dead) the plan's rule holds, the tail running on to its exit. A store in a tail into its own page steps out as
+  in a block (`code_written` reads the tail record's source pages). The smp family's `--tamper armed` case (an armed record
+  whose word is not a stop word) is removed with the record it forged; `armed_at_end` is gone from the kick report.
+- *Tests.* Unit: `tail_word_moves_every_pc_relative_form` (abi: every form inside, to the head, to the hot copy, out of
+  reach, `adrp`), the corpus test above. System: `shared-stop` (`tests/system/run_stop.py`), the K1 programs of probing
+  split stubs, REP strings, `svc`-word and checked links and TLB/write events (13 programs, block sizes default and 1, 2 and
+  4 vCPUs, 52 runs a mode) under `NATEMU_STOP_TEST` (`Control::stop_test`): at every block entry from the resident, 1 to
+  48 instructions by software step (one more each round), then a doorbell exactly as an IRQ's there; from a tail on, every
+  word is stepped and checked to be the tail's or a probe's returning into it until the stop is taken (a lost stop halts
+  `bad_stop`); odd rounds ring a second doorbell in the tail; every eighth round kills the block's page first
+  (`cache::invalidate`, a peer's write as its drain sees it); one round in eight leaves the stop wanted outside a tail, so
+  a resume mid-block builds one. Every program's values must be exact (`k1_expected`), and the tail counters
+  (`k1.tail`, `natemu_abi::execution::cache::tail`) must show each form. Mode `step` refuses every tail (the fallback).
+  The plan's "the stop's RIP and state equal the armed stop's of the baseline" is met by exact values with a stop at every
+  word, not by comparing stop by stop with a build that arms.
+- *Runs* (rented M4, November 26): `shared-stop` and `pic-svc` 20261126-153910-d0f4, both passed: `tail`: 1,343 tails
+  built (43 at a resume), 1,330 stops at a tail's word, 542 second doorbells in the tail, 136 tails of dead blocks, 72 of
+  blocks with a REP self-exit, 209 with a probing stub, 6 with an `svc`-word link, 42 probe returns moved, 567 stops at an
+  exit word, no refusal; `step`: 11,025 fallback steps, no tail; `pic-svc`: 150 `svc` stops, 32,118 tails built.
+  RUN_PLACEHOLDER
+- *Mutations* (each one run of `shared-stop` on the rented M4; red unless noted): MUTATIONS_PLACEHOLDER
+- *Open.* No program of the stop test has a block with a top test for an open x87 run (`run` 0: K1 is 64-bit code), so the
+  run end's return into the tail is covered by the unit test only. The A/B (section 12) is not run. The smp family's
+  `kicks` and `system` cases (the IRQ path with host kicks) run on the M2 Max only (the rented M4's kicker is throttled).
 
 ## Questions for the owner
 
