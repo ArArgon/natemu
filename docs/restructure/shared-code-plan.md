@@ -986,6 +986,56 @@ regions).
 - *Not in this part* (chunk 2's rest): the record and lookup spans, the budget rule, the tail slot, anything mapped in more
   than one vCPU.
 
+**Chunk 2, second part (November 26): the store's spans, mapped in every vCPU, and the tail slot.** The store
+(`cache::store`) is laid out, sized by the budget rule and mapped; nothing is placed in it, and nothing runs in it but a
+test hook's three words.
+- *Where.* All three parts lie together above the private row, in the window's level-1 table (so every root of a vCPU,
+  the supervisor, user and compat spaces alike, maps them): the code row at `PRIVATE` + 72 GiB (16 regions' reservation,
+  2 GiB), its writable alias at + 74 GiB, the records span at + 76 GiB (5 GiB reserved), the lookup span at + 81 GiB
+  (1 GiB), the window ending at + 82 GiB; range checks in `natemu_abi` (level-1 entries, x86-noncanonical, each part in
+  its reservation, the largest store valid, the header in its block, table pages in the region-table area). In the backing
+  the store follows the last vCPU's block, before the pool: code, records, lookup (`store::Layout`).
+  **Plan issue, decided:** section 3's table puts the lookup span "after the global area", in the private window; at the
+  most regions its L2 alone is 256 MiB and the generations up to 36 MiB, more than that window has free beside the pool,
+  so it lies with the rest of the store.
+- *Code row.* Every region begins with the vCPU's own head (its code backing's first 2 MiB, EL0 execute-only, as in its
+  private row) and then holds 126 MiB of the store's one code span, the same in every vCPU at the same address; offsets
+  linear as the private row's (`store::region`, `code_start`, `head_at`, `backing`). The writable alias maps the code only:
+  its head aliases stay unmapped, the head being written once through the private row. `head_pc` reduces a PC in the
+  store row's head aliases too, and a head write is synchronized at every alias of both rows (`synchronize_head`).
+- *Records span:* the records (twice the code), then the chunk tables (code / 16). *Lookup span:* a 2 MiB header block
+  (`store::Header`: the size; chunk 7's fill words, flush epoch, barrier, `synced` and VM-wide slot contexts, every slot
+  context written `NO_CONTEXT` by the host; the test hook's words), the L2 (code / 8 bytes, the next power of two, at
+  least 2 MiB), the generations (4 bytes a guest-physical page below max(RAM's end, 4 GiB): a firmware image lies below 4
+  GiB).
+- *Budget* (`store::budget`, the host's `store_regions`): guest RAM / 8 in whole regions, at least one, at most a third of
+  the headroom (host memory by `hw.memsize`, less guest RAM, 3 GiB, the pool ring's 256 MiB and the answer map's bound,
+  `cap_bytes`), and at most **16 regions**. **Plan issue, decided:** section 3 sets no ceiling but memory, but a slot word
+  names a record by offset / 16 in 28 bits, so the records span holds at most 4 GiB: twice the code, so at most 2 GiB of
+  code, 16 regions (4,032 MiB of records). `machine.shared_code_mib` (`--shared-code MIB` in the drivers) overrides it in
+  whole regions, rounded up (1 to 2,016 MiB). **Decided:** whole regions only for now; the 2 MiB store `shared-flush`
+  wants is a test cap to add with chunk 5 or 7, as `NATEMU_REGION_CAP` is for the private row. The unit test checks the
+  section 3 table's rows (M3 4 GiB: 1; M4 4 GiB: 4; M4 8 GiB: 8; 1 GiB: 1) and the spans' sizes from the code (one region:
+  126, 252 and 16 + 8 MiB).
+- *Tail slot:* 64 KiB of the head after the probes (`cache::TAIL`; `HEAD_BYTES` grows by it). Reserved: chunk 3 writes it;
+  its record in the private lookup comes with chunk 3.
+- *Test hook* (`NATEMU_STORE_TEST=1`, `Control::store_test`): each vCPU writes its own tail slot (`movk x0, #(v + 1), lsl
+  #48`; `b` to its dispatcher's miss); the first vCPU at start (CAS on `Header::test_writer`) writes one `b` to the tail
+  slot at the first code word of the store's last region through the store's writable alias, synchronizes it and
+  publishes it (`test_ready`); then every other block entry of every vCPU (none in a shadow, a stop, a PIC test or the
+  step slot) goes in there, interrupts masked, with the block's RIP in x0. The miss from the store row is counted as the
+  vCPU's own (`store_entries`: from the last region's head alias, x0 the RIP entered with this vCPU's mark) or not
+  (`store_foreign`), x0 restored, and the miss served as any. K1 reports `k1.store` = [regions, wrote, entries, foreign].
+- *Tests.* Unit: abi `the_store_is_sized_by_the_budget_rule_and_aliases_the_head_in_every_region`; host
+  `the_store_is_one_span_behind_every_vcpus_own_head` (every descriptor of every part for 1, 2 and 16 regions and the
+  rule's, at 2 and 3 vCPUs: own head, one code backing, no head in the writable alias, nothing past an end; the header; the
+  override's bounds); cli `shared_code_mib_key_sizes_the_store_within_its_bounds`. System: `k1-store` (run_k1.py
+  `--store-test`): the `regions` program at 2 vCPUs, both block sizes, with a store of two regions (its last odd, where a
+  head branch from the linear offset leaves the row) and the hook: one CPU wrote the trampoline, every CPU's entries
+  reached its own head's miss in the last region, none foreign. So *a word written through one vCPU's alias is executed by
+  another* (the CPU that did not write it counts entries) and *a block in the last region reaches its dispatcher* (its own
+  vCPU's: the mark). On the M3: `k1.store` [2, 0, 5478, 0] and [2, 1, 5478, 0] in one block size's run, 4,135 entries a CPU in the other's.
+
 ## Questions for the owner
 
 1. The private tail (chosen; the review agrees) or the entry poll?
