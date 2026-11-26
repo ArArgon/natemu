@@ -2320,6 +2320,15 @@ pub fn tail(b: &Block, all: bool) -> Option<&'static Block> {
         Some(&*at)
     }
 }
+/// The tail and a probing split stub: at native offset `offset` of `b`, the stub's second word (`b` to its probe), whose
+/// first (`adr x0, R`) has run: R's native offset in `b` (R in its code or its hot copy), which x0 holds.
+pub fn stub_return(b: &Block, offset: u64) -> Option<u64> {
+    use natemu_abi::execution::probe;
+    let (code, at) = (u64::from(b.code), offset.checked_sub(4)?);
+    sites(b).iter().find(|s| s.kind == natemu_abi::code_object::kind::SPLIT && u64::from(s.native_offset) == at)?;
+    let r = probe::adr_x0_target(word(code + at), code + at).filter(|_| probe_branch(code + offset))?;
+    Some(native_offset(b, area::CODE_VA + r))
+}
 /// The record the tail `t` ([`TAIL`]) was copied from.
 pub fn tail_origin(t: &Block) -> &'static Block {
     debug_assert!(t.flags & TAIL != 0);

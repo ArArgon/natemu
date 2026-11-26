@@ -2553,7 +2553,7 @@ unsafe fn resume(s: &State, frame: *const NativeFrame, pc: u64, spsr: u64) -> ! 
             match cache::tail(b, true) {
                 Some(t) => {
                     cache::control().tails[tail::AT_RESUME] += 1;
-                    pc = t.code_va() + cache::native_offset(b, pc);
+                    pc = into_tail(frame.cast_mut(), pc, pc, b, t);
                 }
                 None => unsafe { step_stop(s, frame, pc, spsr) },
             }
@@ -2578,7 +2578,7 @@ unsafe fn resume_interrupted(s: &State, frame: &NativeFrame, elr: u64, spsr: u64
             match cache::tail(b, true) {
                 Some(t) => {
                     cache::control().tails[tail::AT_RESUME] += 1;
-                    elr = into_tail(elr, pc, cache::native_offset(b, pc), t);
+                    elr = into_tail(unsafe { &raw mut (*shared()).captured }, elr, pc, b, t);
                 }
                 None => unsafe { step_stop(s, &raw const (*shared()).captured, elr, spsr) },
             }
@@ -2589,20 +2589,25 @@ unsafe fn resume_interrupted(s: &State, frame: &NativeFrame, elr: u64, spsr: u64
     crate::perf::enter(crate::perf::GUEST);
     unsafe { resume_exception(&raw const (*shared()).captured, elr, spsr, alignment_check(&s.cpu)) }
 }
-/// Where generated code interrupted at `elr` (`pc` the word it runs on to, at native offset `offset` of the tail `t`'s
-/// origin) resumes in the tail: at that word, or (`elr` in a shared probe, `pc` its return) where it was, the probe's
-/// return moved into the tail in the captured frame: x0 at its first word, d0 after it, both at its last two words
-/// (`fmov x0, d0; br x0`; [`natemu_abi::execution::probe::words`]).
-fn into_tail(elr: u64, pc: u64, offset: u64, t: &Block) -> u64 {
-    let to = t.code_va() + offset;
+/// Where generated code interrupted at `elr` (`pc` the word of block `b` it runs on to) resumes in `b`'s tail `t`: at
+/// that word, or (`elr` in a shared probe, `pc` its return) where it was, the probe's return moved into the tail in `f`
+/// (the frame it resumes from): x0 at its first word, d0 after it, both at its last two words (`fmov x0, d0; br x0`;
+/// [`natemu_abi::execution::probe::words`]). At a probing split stub's second word (`b` to its probe), x0 holds the
+/// return its `adr` made: moved too ([`cache::stub_return`]).
+fn into_tail(f: *mut NativeFrame, elr: u64, pc: u64, b: &Block, t: &Block) -> u64 {
+    let to = t.code_va() + cache::native_offset(b, pc);
+    use natemu_abi::execution::probe;
     if pc == elr {
+        if let Some(r) = cache::stub_return(b, cache::native_offset(b, pc)) {
+            // SAFETY: `f` is this vCPU's frame, resumed from below.
+            unsafe { (*f).x[0] = t.code_va() + r };
+            cache::control().tails[tail::PROBE] += 1;
+        }
         return to;
     }
-    use natemu_abi::execution::probe;
     let at = probe::at(elr).map_or(0, |(_, o)| o);
-    // SAFETY: the captured frame is this vCPU's, resumed from below.
+    // SAFETY: as above.
     unsafe {
-        let f = &raw mut (*shared()).captured;
         if at == 0 || (at >= probe::BRK - 8 && at < probe::BRK) {
             (*f).x[0] = to;
         }
@@ -2899,7 +2904,7 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring:
     let Some(t) = cache::tail(b, true) else {
         unsafe { step_stop(&s, &raw const (*shared()).captured, elr, spsr) }
     };
-    let elr = into_tail(elr, pc, offset, t);
+    let elr = into_tail(unsafe { &raw mut (*shared()).captured }, elr, pc, b, t);
     // The stop test: every word on to the stop is checked to be the tail's; on odd rounds a second doorbell a few steps
     // later, in the tail.
     if test {
