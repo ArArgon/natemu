@@ -2389,8 +2389,8 @@ pub unsafe fn returned(frame_ptr: *mut NativeFrame, kind: u64, esr: u64, far: u6
         let Some(armed) = cache::disarm() else {
             halt_native([0, 0, frame.x[30]], stop::BAD_STOP)
         };
-        // PIC study stage 2 tests: the entry frame's x0 is zero again ([`enter`]).
-        if cache::control().pic_test != 0 {
+        // PIC study stage 2 tests and the store's test hook: the entry frame's x0 is zero again ([`enter`]).
+        if cache::control().pic_test | cache::control().store_test != 0 {
             (*shared()).initial.x[0] = 0;
         }
         // S4: a watched access's software step completed; any other entry abandons a step in flight. AFP accurate chunk 3: the
