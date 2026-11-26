@@ -5710,6 +5710,8 @@ mod tests {
         }
         // (And the regions' record: no row, no fill point, no far link.)
         assert_eq!(now.as_object_mut().unwrap().remove("regions"), Some(serde_json::json!([0, 0, 0])));
+        // (And the store's: no regions, the test hook's counts zero.)
+        assert_eq!(now.as_object_mut().unwrap().remove("store"), Some(serde_json::json!([0, 0, 0, 0])));
         assert_eq!(empty, now);
         let offset = cache::LOOKUP_OFFSET + cache::CONTROL;
         let mut c: cache::Control = area.read_record(offset);
@@ -8378,7 +8380,9 @@ mod tests {
         for pool in [false, true] {
             let b = prepare_with_pool(resident, cache::CODE_BYTES, 2, ram, pool).unwrap();
             let span = if pool { cache::POOL_BYTES } else { 0 };
-            let (pool_offset, ram_offset) = (2 * b.stride, 2 * b.stride + span);
+            // (After the two vCPUs' blocks and the store.)
+            let pool_offset = 2 * b.stride + b.store.backing_bytes() as usize;
+            let ram_offset = pool_offset + span;
             assert_eq!(b.memory.1, ram_offset + exec::ram_end(ram as u64) as usize);
             // Guest RAM's alias starts at the end of the span, whatever is before it.
             assert_eq!(
@@ -8997,7 +9001,8 @@ mod tests {
             let b = prepare_with_pool(path.to_str().unwrap(), cache::CODE_BYTES, 1, ram, pool)
                 .unwrap();
             let span = if pool { cache::POOL_BYTES } else { 0 };
-            let ram_offset = b.stride + span;
+            // (The store lies between the vCPU's block and the pool.)
+            let ram_offset = b.stride + b.store.backing_bytes() as usize + span;
             assert_eq!(b.memory.1, ram_offset + exec::ram_end(ram as u64) as usize);
             // The high alias's first block: the third GiB table is RAM's low part, the high part starts 4 GiB up.
             let high = (exec::GUEST_RAM_VA - PRIVATE + exec::HIGH_RAM_START) as usize;
