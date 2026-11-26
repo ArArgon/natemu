@@ -91,21 +91,62 @@ That is all. What P1's later steps would have given, P2 arranges itself with wha
 
 ## 3. The shared area
 
-**Addresses.** The code window keeps its place: `CODE_VA = PRIVATE + 0x1000_0000`, at most 128 MiB (one `b` reaches
-everything, `CODE_BYTES_MAX`), write alias at `CODE_WRITE_VA`.
+**Regions.** One `b` reaches 128 MiB, and every block must reach its vCPU's dispatcher, probes and tail slot with one. So
+the shared code is a row of **regions** of 128 MiB of address space each: the first 2 MiB of every region is an alias of
+the vCPU's one private head (the same private memory mapped again), the other 126 MiB are shared code. There is no
+ceiling but memory: the number of regions is set at launch from the budget below. Regions and their write aliases
+(EL1 only) go in a new window above the guest-RAM alias (today's code window, 256 MiB below the write alias, cannot hold
+them); its addresses get compile-time range checks in `natemu_abi` in chunk 2.
 
 | Part | Where | Backing | Mapped |
 | --- | --- | --- | --- |
-| private head: step slot, dispatcher and slots, probes, **tail slot** (new, 64 KiB) | `CODE_VA`, the first 2 MiB block | the vCPU's own block, as today | EL0 execute-only; EL1 write alias |
-| shared code | `CODE_VA + 2 MiB`, `machine.shared_code_mib` (default 64, at most 126) | one span for the VM | the same, in every vCPU, same address |
-| shared records (block records, sites, link records, chunk tables) | `META_VA`, 256 MiB of address space, backed as touched | one span | EL1 read-write, every vCPU |
-| shared lookup (L2, page chains, generations, slot contexts, flush words) | a new 2 MiB-aligned span after the global area | one span | EL1 read-write, every vCPU |
+| private head: step slot, dispatcher and slots, probes, **tail slot** (new, 64 KiB) | the first 2 MiB of every region | the vCPU's own block, once | EL0 execute-only at every region; EL1 write alias once |
+| shared code | the other 126 MiB of each region | one span for the VM | the same, in every vCPU, same address |
+| shared records (block records, sites, chunk tables) | a span beside the regions, sized with them | one span | EL1 read-write, every vCPU |
+| shared lookup (L2, generations, slot contexts, flush words, `synced`) | a 2 MiB-aligned span after the global area | one span | EL1 read-write, every vCPU |
 | private lookup (Control, L1 and its owner lists, summaries, writers map, step and tail records) | `LOOKUP_VA` | own block | as today |
 
-The spans go in the backing after the last vCPU's block, before the pool and guest RAM (the pool's rule, cross-vCPU reuse
-plan N7), each with a compile-time range check in `natemu_abi`. The private head is at the same address in every vCPU
-already, so a `b` from shared code to a dispatcher slot, the miss or a probe is the same word for every vCPU and lands in
-the running vCPU's own head.
+- *What the alias costs.* Per region, per vCPU and per shadow space: one level-2 block entry for the head and 63 for the
+  shared code, 512 bytes of table; the head's entry is what differs between vCPUs, so each vCPU has its own level-2 pages
+  for the window: one 4 KiB page per four regions and space. Written once at start; never changed.
+- *What in the head must not depend on where it runs.* Everything already is, or is made so in chunk 2: the dispatcher
+  reaches its tables through x28 and its miss by a relative `b` (`write_slot`, `cache.rs` 720); probes return through a
+  register; the tail's and the step block's branches out of themselves go only to the head (dispatcher, probes) or are
+  stop words, so the same words are right at every alias. What names an absolute head address is data: an empty L1 way's
+  target (`CODE_VA + DISPATCH_MISS`: any alias will do, region 0's is used) and the resident's comparisons of a PC with a
+  head address, which first reduce a PC to (region, offset in region). A tail runs at the alias of its origin's region;
+  the step block at region 0's.
+- *Instruction cache.* A write to the head is synchronized at the alias it will run at (the tail: one region's), or at
+  every alias when it may run at any (a dispatcher slot changing tables: 128 bytes per region, rare), unless `CTR_EL0`
+  says the cache is PIPT.
+- *How regions fill.* One fill word for the whole row: a chunk is the next 256 KiB, never straddling a region's end. So
+  the row fills in address order and blocks placed close in time are in one region.
+- *Links between regions.* A local link whose target is out of `b` reach (a block of the same page placed in another
+  region) is made as a checked link; counted (`far`), expected rare, as a page's blocks are mostly placed together.
+- *When freeing triggers.* When the last region's last chunk, the record span or half of L2 is taken (section 8): one
+  flush empties every region. No region is freed alone: links and L1 entries cross regions.
+
+**Budget, proportional to the guest's memory** (ceilings: every span is backed only as touched, so an unused budget
+costs address space and page-table pages, not memory; the aim is few flushes, not a small footprint):
+
+| Tier | Size | From |
+| --- | --- | --- |
+| shared code | guest RAM / 8, in whole regions, at least one, at most (host RAM - guest RAM) / 8; `machine.shared_code_mib` overrides | Speedometer places about 400 MiB in a 4 GiB guest (1.55 M answers at about 261 bytes), a tenth of its RAM; the eighth leaves a quarter spare |
+| shared records | 1.1 x the code | about 270 bytes of record per 261 of code (`META_BYTES`' comment): the record arena is what fills first today, so it is sized from the code, not fixed |
+| L2 | 16 bytes per expected block (code / 256), the next power of two | load at most a half |
+| generations | 4 bytes per guest page: 0.1% of RAM | |
+| pool ring, host answer map | unchanged at first (256 MiB; min(1 GiB, host / 16)) | section 12a |
+
+| Machine, guest | Code | Records | L2 | Ceiling together |
+| --- | --- | --- | --- | --- |
+| M3 (8 GB), 4 GiB guest | 4 regions, 504 MiB | 554 MiB | 32 MiB | 1.1 GiB of 4 GiB of headroom |
+| Mac mini M4 (16 GB), 4 GiB guest | 4 regions, 504 MiB | 554 MiB | 32 MiB | 1.1 GiB of 12 GiB |
+| Mac mini M4 (16 GB), 8 GiB guest | 8 regions, 1008 MiB | 1.1 GiB | 64 MiB | 2.2 GiB of 8 GiB |
+| a 1 GiB guest | 1 region, 126 MiB | 139 MiB | 8 MiB | 0.27 GiB |
+
+Against today's ceilings at 4 vCPUs: 4 x (128 MiB of code + 256 MiB of records) = 1.5 GiB, mostly duplicates. The numbers
+that should replace the eighth are the placed-code footprint of the desktop and Chromium cases divided by their measured
+duplication (counters of chunk 7: bytes placed, adoptions, flushes); until then the fraction is the Speedometer figure's.
 
 **Same address in every vCPU is required, not a convenience.** `ic ivau` invalidates by virtual address, and on a VIPT
 instruction cache is only guaranteed for the address given (Arm ARM, the cache maintenance instructions' rules for VIPT
@@ -124,19 +165,20 @@ hot-address order, a count published with a release store after the record is co
 `block_at(pc)` finds the chunk by division and searches that chunk's arrays as today (`cache.rs` 3500-3570). A reader of a
 peer's chunk reads the count (acquire) and only entries below it, which never change.
 
-**Records.** A record is written whole by its placer before publication and is read-only afterwards, except three atomic
-fields: `state` (bits `DEAD` and `LOCK`, and the flags written after filing today: `INBOUND`, `LOCAL_INBOUND` at
-`cache.rs` 2512, `UNSHAREABLE` at 1350 and 1396, set with `fetch_or`), `inbound` (head of the links into it) and `out[k]`
-(the link out of point k). `next[2]` (the page chains) is written once, before the block is published. It also holds the
-generations of its source pages (section 6) and the stamp of its synchronization (section 4).
+**Records.** A record is written whole by its placer before publication and is read-only afterwards, except one atomic
+`state` word: `DEAD` (set by its placer alone, for a block it gives up before publishing) and the flags written after
+filing today (`UNSHAREABLE`, `cache.rs` 1350 and 1396; `fetch_or`). It also holds the generations of its source pages
+(section 6) and the stamp of its synchronization (section 4). The inbound lists, the link records and the per-page
+chains of today's record are gone (third review, N2: section 6 says why nothing needs them).
 
-**Publication by compare-and-swap.** An L2 slot is one `AtomicU64`: {record offset / 8 (25 bits: 256 MiB), flush epoch
-(15 bits), key tag (24 bits)}; 0 is empty. (The epoch field wraps after 32,768 flushes; the flush that wraps it clears
-L2, so a slot of an old epoch never reads as current.) To publish block B the placer (1) writes and synchronizes the code, (2) writes the record and
-the chunk index entry, (3) pushes B on the page chain of each source frame (a CAS on the chain head), (4) probes from the
-key's hash and CASes B into the first slot that is empty, of another epoch, or names a dead record, (5) checks its own
-code-page bits of B's source frames are still set (section 6); if not, it sets `DEAD`, uses nothing and steps the
-instruction from fresh bytes, as `kept` does today (`execution.rs` 631). A slot value is unique in an epoch (records are never
+**Publication by compare-and-swap.** An L2 slot is one `AtomicU64`: {record offset / 16 (28 bits: 4 GiB of records),
+flush epoch (12 bits), key tag (24 bits)}; 0 is empty. (The epoch field wraps after 4,096 flushes; the flush that wraps
+it clears L2, so a slot of an old epoch never reads as current.) To publish block B the placer (1) writes and synchronizes the code, (2) writes the record and the chunk index entry,
+(3) **loads its own code-page bits of B's source frames (section 6): if one is clear a write got in, and it publishes
+nothing**, sets `DEAD` and steps the instruction from fresh bytes, as `kept` does today (`execution.rs` 631); (4) probes
+from the key's hash and CASes B into the first slot that is empty, of another epoch, or names a record that is not live.
+The check is before the CAS because a published block can be adopted at once (third review, B1).
+A slot value is unique in an epoch (records are never
 reused before a flush), so the CAS has no ABA. A lost CAS re-reads the slot: if it now names a live block of the same key,
 the placer adopts that one and its own is left dead (space lost until the flush; counted). Duplicates that slip through
 (two placers taking different slots of one probe sequence) are both right translations of the same bytes and die
@@ -144,7 +186,7 @@ together; lookup returns the first. Nothing needs the key to be unique.
 A lookup probes until an empty or other-epoch slot, compares the tag and epoch, then the record's full key, then
 liveness. Replacing a dead slot cannot hide a live key: a live block's slot is never replaced, and every slot before it
 in its probe sequence stays non-empty for the epoch (slots only go from empty to full, or from one record to another). The order (code synchronized, then
-record, then chain, then slot) makes everything a slot leads to complete: the slot's CAS is the release, the reader's
+record, then slot) makes everything a slot leads to complete: the slot's CAS is the release, the reader's
 load the acquire.
 
 **Dispatcher slots.** A block's computed exit is a `b` to its context's dispatcher slot, bound per vCPU today
@@ -200,44 +242,46 @@ goes through its L1. The fourth, a local link's direct branch, does not: a peer 
 patched `b` into words it has never been synchronized for. So:
 
 - every vCPU keeps `synced[v]` in the shared lookup span: all ones while it is in its resident (stored at each entry
-  from generated code), the counter (`cntvct_el0`) at its `eret` back to generated code otherwise;
-- a block keeps `stamp`, the counter read after its code's synchronization completed;
+  from generated code), the counter (`isb; mrs cntvct_el0`) at its `eret` back to generated code otherwise;
+- a block keeps `stamp`, the counter read the same way after its code's synchronization completed;
 - **a local link into T is written only when `synced[p] > T.stamp` for every other vCPU p** (a vCPU in its resident, or
   away, passes: it will `eret` before it runs anything). Otherwise the linker enters T by `eret` without patching, and the
-  point links at a later trip. After 8 refusals of one point the linker kicks the peers still behind: an interrupt is
-  the event.
+  point links at a later trip. Nobody is kicked for it: every vCPU passes its resident at its next timer interrupt at
+  the latest.
 
 Cost: two stores to a line of its own per resident trip; links into blocks placed microseconds ago are sometimes made
-one trip later (counted in chunk 7: refusals, and the kicks they cause). Words of the last epoch at a reused address are
-covered by the same rule (and every vCPU passed through its resident at the flush).
+one trip later (counted in chunk 7). Words of the last epoch at a reused address are covered by the same rule (and every
+vCPU passed through its resident at the flush).
 
-**Who may patch a link point.** Point k of source S is claimed by `out[k]`: a linker CASes it from 0 to its new link
-record, and only the claimant writes the word. Then, under the target's `LOCK` (a spin bit in its `state`; held for a
-few stores): if the target is live (section 6), write the word, synchronize it, push the record on the target's `inbound`
-list; otherwise release the claim. A linker only *tries* the lock and makes no link when it is held (a link is optional,
-and a holder, though it runs with interrupts masked, `execution.rs` 2575, can be descheduled by the host); only the
-writer of section 6 waits for it. A checked link names no target block (its word is `b` slot) and takes no lock: the
-claim alone. Links are never undone for capacity or TLB events (section 2); a link record lives until its target dies or
-the flush. Records full is a capacity flush (section 8).
+**The lazy link, in one place** (what the linker does at an `svc #LINK` trip in shared code). It is lock-free and keeps
+no record:
 
-**The lazy link, in one place** (what the linker does at an `svc #LINK` trip in shared code):
+1. The target T is found by lookup. The link is *local* when every source frame of T is a source frame of the source S
+   at the same linear page (`local`), T is in `b` reach, has code, and is live; otherwise it is *checked*.
+2. Local: if any peer is behind T's stamp (`synced`), no link now. Else one aligned 32-bit store of `b` T (or `nop`) into
+   the point's word, a legal pair (`patchable`: L-b or L-s), then the instruction-cache maintenance for that word (`dc
+   cvau` unless IDC, `dsb`, `ic ivau` unless DIC, `dsb ish`, `isb`). Checked: the same store of `b` slot.
+3. Two vCPUs linking one point at once both store a right word (the same target, or two live blocks of the same key):
+   whichever lands last stays. A point already holding a `b` is left alone.
+4. **A link is never undone.** Not for a TLB event (section 2), not for capacity (there are no link records to run out
+   of), and not when its target dies: a local link's target has only frames its source also has, so a write that kills
+   the target kills the source with it (section 6), and a dead block's words no longer matter. Everything a link word
+   ever held is gone at the flush.
 
-1. *Cold path, under a lock:* claim the point (`out[k]`: CAS from 0 to the new link record), try the target record's
-   lock (a bit of its `state` word; a striped table by page would do the same job, the record's own word costs no
-   memory and is finer), check the target is live, push the link record on the target's inbound list.
-2. *The code word, with no lock:* one aligned 32-bit store, by the claimant alone, between two legal forms (`patchable`:
-   L-b or L-s), then the instruction-cache maintenance for that word (`dc cvau` unless IDC, `dsb`, `ic ivau` unless DIC,
-   `dsb ish`, `isb`). Peers running the source see the old word or the new one.
-3. *For a local (direct) link only:* not before every peer has passed its resident since the target's stamp (`synced`).
-4. Undone only by the writer that kills the target (section 6): the same lock, the word restored by one store to the
-   word it held, one batched synchronization.
+So no `out[k]` claim, no lock, no inbound list and no link record exist in the shared area (the first two reviews'
+drafts had all four, for a cut that the third review showed is never needed). PIC translations: a local link out of a
+shared translation is made only under the same frame rule (`same_frames`, `cache.rs` 2391); chunk 7 checks each PIC
+form against it and makes the others checked.
 
 **Instruction breakpoints are one vCPU's and links are everyone's** (second review). Today arming DR7 flushes the arming
 vCPU's cache and its linker refuses a target at a breakpoint address (`execution.rs` 793), so its blocks reach `find`,
 which delivers the #DB. A link made by a peer would carry the armed vCPU past its breakpoint. So the shared lookup span
-holds a count of vCPUs with an enabled instruction breakpoint: arming one (0 to 1 on that vCPU) is a VM-wide flush, and
-while the count is not 0 no local link is made by anyone (every in-page exit enters the resident, as on the armed vCPU
-today). Debugging speed, by design.
+holds a count of vCPUs with an enabled instruction breakpoint: arming one (0 to 1 on that vCPU) raises the count and
+then asks for a VM-wide flush, and while the count is not 0 no local link is made by anyone (every in-page exit enters
+the resident, as on the armed vCPU today). Adoption has the same hole (third review, B3): the host cuts a block at the
+asking vCPU's breakpoints, which are not in the key. So an armed vCPU, and one with a stop RIP or host fences, adopts a
+block only if its guest range holds none of them (the checks `reused` makes today, `execution.rs` 1270), and otherwise
+runs its own, unpublished, in its private head's step slot or a private chunk. Debugging speed, by design.
 
 ## 4a. In-page edges: certain, linked lazily (eager linking evaluated and set aside)
 
@@ -336,7 +380,10 @@ Chunk 3 builds the tail on today's private areas, where it is an A/B of its own.
   `cache.rs` 3609);
 - `gen[page]`, a new `AtomicU32`: the page's code generation. A record keeps the generations of its source pages as its
   placer read them. **A block is live iff `DEAD` is clear and each of its generations equals its page's now.**
-- the page chain head (`PAGE_BLOCKS`, now shared, tagged with the flush epoch): the blocks placed from the page.
+
+Private, per vCPU: for each frame, the list of its own L1 entries of blocks from that frame (today's `PAGE_BLOCKS` heads
+and chain words, now over L1 owner slots): what a drain walks (third review, B2: a post names a frame, and nothing else
+finds a vCPU's L1 entries of a frame short of scanning 262,144 owner words).
 
 **Mark before read, in shared state.** To translate from a frame, or to adopt a block it found in L2, vCPU v does, for
 *every* source frame F of the block (both of a crossing block; and it has walked its own mapping of the second page,
@@ -347,53 +394,51 @@ section 2):
 2. loads `gen[F]` (SeqCst), after the mark;
 3. reads the guest bytes and has them translated (a placer), or compares the record's generations with those just read
    (an adopter);
-4. a placer pushes the chains and publishes (section 3);
-5. **last, loads its own bit of F again** (SeqCst): clear means a write got in; the placer sets `DEAD` and steps, the
-   adopter does not use the block. This is `kept`'s check of today (`execution.rs` 639), and it is the authority; the
-   generation is what lets everyone else see the death without being told.
+4. **loads its own bit of F again** (SeqCst): clear means a write got in. A placer then publishes nothing (section 3);
+   an adopter does not use the block. This is `kept`'s check of today (`execution.rs` 639);
+5. a placer publishes; either puts the block in its L1 and on its private list of F.
 
 **The write.** `written(F)` (a write faulted on a read-only shadow, or the walker's A/D write, `cache.rs` 2947) becomes:
 
 1. `bits = mask[F].fetch_and(0)`: every vCPU's bit, as today;
-2. `gen[F] += 1` (SeqCst), **after** the bits are cleared;
-3. for each peer in `bits`: post F to its record and kick it (`post`, 2975, unchanged);
-4. take F's chain (`head.swap(0)`); for each block on it, under its `LOCK`: set `DEAD`, and for each record on its
-   `inbound` list restore the source's link word (a legal pair, section 4), then clear the source's `out[k]`; one batched
-   synchronization for the words restored;
-5. empty its own L1 entries of F; then the write goes ahead as today (its own writable install reads the marks again).
+2. `gen[F] += 1` (SeqCst), **after** the bits are cleared: every block of F, everywhere, is dead;
+3. for each peer in `bits`: post F to its record (`post`, 2975) and kick it unless it is in its resident or away (it
+   drains before it runs anything: the writer posts, then reads the peer's `synced`; the peer stores `synced`, then loads
+   its pending word before its `eret`);
+4. empty its own L1 entries of F (its private list); then the write goes ahead as today (its own writable install reads
+   the marks again).
 
-`rechecked` (after a write through the RAM alias, 2962) does 1-4 when any peer bit is set. A peer's drain (`drain`, 3850)
-of a posted page empties that peer's L1 entries of the page: data only, no code, no clearing of bits.
+That is all: no walk of the page's blocks, no code word written, no synchronization. `rechecked` (after a write through
+the RAM alias, 2962) does 1-3 for the peers' bits when any is set, as today. A peer's drain (`drain`, 3850) of a posted
+page empties that peer's L1 entries of the page from its private list: data only.
 
 **Why this is sound.**
 
 - *Stores.* A store to F is made only by a vCPU whose writable install read F's mask as empty after setting its own
   writable bit, or between `written` and `rechecked` through the RAM alias (both as today).
-- *No block that passed its placer's last check, with current generations, has stale bytes.* Let v be the placer: its bit
-  was set and the shadows shot down before it loaded `gen` and read the bytes. A store after that read needs the mask
-  emptied after v's `fetch_or`: some `fetch_and` X, followed by X's bump. If v loaded `gen` before X's bump, its block's
-  generation is behind: not live. If after, then X's `fetch_and` preceded v's last load of its bit: v sees it clear and
-  discards. (The first draft bumped before clearing and had no last check; the review's interleaving B1 then leaves a
-  stale block live for good.) Between a RAM-alias store and `rechecked` a block placed in between is live with the old
-  bytes until `rechecked`'s bump: that is today's window between that store and the peers' posts, inside the writing
-  instruction.
-- *An adopter never keeps a stale block.* If u's bit was set before X's `fetch_and`: either u loaded `gen` before X's
-  bump, and a block placed after it does not match, or u's last check sees its bit clear. If u set its bit after X's
-  `fetch_and`: the writer's writable install then reads u's mark and goes through `written` again, which bumps, posts and
-  kicks u before any store. A block that is right when adopted and written later: u's bit is in that write's `fetch_and`.
+- *No published block with current generations has stale bytes.* Let v be the placer: its bit was set and the shadows
+  shot down before it loaded `gen` and read the bytes. A store after that read needs the mask emptied after v's
+  `fetch_or`: some `fetch_and` X, followed by X's bump. If X came before v's last load of its bit, v sees it clear and
+  publishes nothing. If after, then X's bump is after v's load of `gen`: the block's generation is behind, and it is not
+  live. (The first draft bumped before clearing and had no last check: the first review's B1. The second put the check
+  after the publication, where an adopter could take the block in between and keep it: the third review's B1.) Between a
+  RAM-alias store and `rechecked` a block placed in between is live with the old bytes until `rechecked`'s bump: today's
+  window between that store and the peers' posts, inside the writing instruction.
+- *An adopter never keeps a stale block.* What it adopts was published, so by the item above it was right when its
+  generations were current; the adopter compared them after its own mark. A write after that: if its `fetch_and` came
+  before the adopter's last load of its bit, the adopter refuses; if after, the adopter's bit was in it, and it is posted.
 - *The mask is never empty while a live block of F exists.* A placer's bit stays until a write (step 1 is followed by step
-  2, which ends every block of F) or the flush. No vCPU clears its bit alone (today's `invalidate` and `reset` do; both
+  2, which ends every block of F) or the flush. No vCPU clears its own bit alone (today's `invalidate` and `reset` do; both
   go).
-- *No link enters a dead block from live code.* A link into B is made under B's lock after a liveness check, and step 4
-  takes the lock, sets `DEAD` and restores every inbound word (local links of the same page too): a linker either
-  finished before (its word is restored) or sees B dead. B is on its pages' chains before its L2 slot is published, so a
-  block anyone could have linked to is on the chain the writer takes; a block pushed after the `swap` carries the old
-  generation unless its placer marked after step 1, in which case it is a block of the new bytes. Checked links name no
-  block. Links *out* of a dead block stay: they lead to live code from code that is about to end.
-- *Who can still be inside dead code.* A vCPU in a block of F, or holding an L1 entry of F, has its bit of F set or a
-  post pending (section 2's entry rule), so step 3 kicks it: it stops at its block's next exit (section 5), drains, and
-  its L1 entries of F go. Until then it runs dead code at most to that exit: the inbound words are restored, so each exit
-  it takes into a dead block ends in the resident.
+- *Dead code is left, and never entered again.* The ways into a block (section 2): a lookup (compares generations: refuses
+  a dead block); a vCPU's own L1 (emptied of F at its drain, and it is posted because its bit was set when it filled the
+  entry, or it refused at step 4); a checked link (its L1); a local link from a block S that has every frame of the
+  target, so S is dead too. So only a vCPU already in dead code of F can go on in it, through local links among dead
+  blocks, and such a vCPU has its bit of F or a post pending: step 3 kicks it, the tail stops it at its block's next exit
+  whatever that exit is linked to (section 5), it drains, and from then on every way in is closed to it. A linker that
+  checked its target live just before the bump stores a link into a source that died with it: harmless for the same
+  reason.
+- *Two writers of one page:* both clear, both bump; liveness is by generation and each posts the bits it took.
 - *The writer itself* empties its own entries and finds every block of F dead before its store completes, as today.
 
 **Against x86's rules.** SDM Vol.3 "Handling Self- and Cross-Modifying Code" (9.1.3; 8.1.3 in older issues): a write to
@@ -433,10 +478,9 @@ not wait for the peers. Each holder is posted and kicked; an interrupt at its ne
 gives (it is in generated code or in its resident), then the tail, a stop at its block's next exit, the drain (its L1
 entries of the page go), and a lookup that finds nothing live.
 
-- *What the peer can observe between the store and its kick:* it goes on executing translations of the old bytes, to the
-  end of the block it is in when the interrupt lands; in that window it can take exits into other dead blocks of the
-  page only through words not yet restored (the writer restores them in step 4, before its store) or through its own L1,
-  so in practice it leaves at its block's exit or loops inside local links already cut. As *data* it reads the new bytes
+- *What the peer can observe between the store and its kick:* it goes on executing translations of the old bytes, and
+  may pass from one dead block of the page to another through local links, until the interrupt lands; then to the next
+  exit of the block it is in (the tail). As *data* it reads the new bytes
   at once (the store is in RAM). So for the interrupt's latency plus the rest of one block, a peer can execute old
   instructions while a load of the same address returns new bytes. Real hardware has the same shape with a shorter
   window (the instructions already in the peer's pipeline; a snoop hit clears it), and the SDM gives no guarantee for
@@ -463,20 +507,26 @@ on them (nor on which linear address the write used: Linux's `text_poke` writes 
 | fault, `code_written`, the step if the block is from the page | writer | as today: an abort (about 0.35 us) and, for the step, a host round trip (about 12 us, translated-code-layout section 5); nothing new |
 | clear, bump | writer | two atomic operations |
 | post and kick k - 1 holders | writer | as today (`post`: three atomic operations and an SGI each) |
-| take the chain; per block: lock, `DEAD`, restore its inbound words; one synchronization for all | writer | B x (about 20 ns) + L stores + one round (about 0.2 us on an M4). Today each of the k holders does this to its own copy: P2 does it once |
-| stop, drain: its L1 entries of the page emptied | each holder | an interrupt and a stop (as today), then data only; today also its own cut and code synchronization |
+| the page's blocks and the links into them | nobody | nothing: dead by the bump. Today each of the k holders walks its chain, undoes every link into and out of its copies and synchronizes the words |
+| stop, drain: its L1 entries of the page emptied from its private list | each holder that is running code | an interrupt and a stop (as today), then data only; a holder in its resident or away is not kicked |
+| the next execution from the page: its mark shoots down the writer's writable shadow | first vCPU back | one synchronous shootdown, as today |
 | re-execution | first vCPU back on the page | each block it runs is fetched again: unchanged bytes come from the pool or the host's map by content, changed ones are compiled; placed and linked once |
 | re-execution | every other holder | an adoption per block (an L2 probe, an L1 fill); today each fetched, placed and linked its own |
+| space | the area | the dead copies stay until the flush: a page killed n times holds n generations of its executed blocks |
 
-So a write event costs the writer what it costs one holder today, the other holders less than today, and the
-re-translation is paid once instead of k times. The kill is by page, as today: a store to a page that also holds hot
+So a write event costs the writer less than a holder pays today (two atomic operations and the posts, even when it
+holds nothing of the page), the other holders less than today, and the re-translation is paid once instead of k times.
+New costs: bits last longer (adopters set them, and nothing clears them but a write or the flush), so a page that was
+code and became data costs one fault at its first write, as today, but more vCPUs are posted by it; and dead copies
+fill the area, so a guest that keeps rewriting executed pages now brings on VM-wide flushes instead of one vCPU's. The kill is by page, as today: a store to a page that also holds hot
 code (data beside code) kills that code for every vCPU each time, and a guest that alternates writes and execution on one
 page pays a re-fetch of the page's executed blocks per round; P2 does not make that worse per vCPU and makes it cheaper in
 total, but it is the pattern to count (invalidations per page, chunk 7's counters) before finer granularity is thought of.
 
 **5. Races the protocol must survive** (each a test of section 9): a placer between the writer's clear and bump (B1);
-an adopter that marked before the clear; two writers of one page; a writer and a flush; the writer's chain walk against a
-block being published (on the chain before its slot); a write to the second page of a crossing block; a store by the step
+an adopter taking a block between its publication and a late check (the third review's B1: the check is before the
+publication); an adopter that marked before the clear; two writers of one page; a writer and a flush; a peer whose only
+references are L1 entries (its private list); a write to the second page of a crossing block; a store by the step
 block itself (it only invalidates: no step of a step).
 
 ## 7. What stays per vCPU
