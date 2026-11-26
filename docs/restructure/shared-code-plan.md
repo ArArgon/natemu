@@ -906,8 +906,10 @@ stands; section 4a records what building it would take.
 when the third review showed none is needed.) Unit tests, among them both B1 findings as fixed schedules (the plan's
 order leaves no stale block; the first draft's order and the late check are each shown to leave one), the mark/write
 model on threads with adopters, publishers against killers, and the flush barrier with vCPUs going away and
-coming back (and its mutation, no check on return, shown to be caught). Run: unit suite `rust` on the M3, 916 passed, 15
-skipped, with the suite's one known bug (`block-abandoned-worker-retire-timeout`, unrelated). Nothing uses the module yet.
+coming back (and its mutation, no check on return, shown to be caught). Runs: the first form of the module, unit suite `rust` on the M3 (run
+20261126-023057-91d9): 916 passed, 15 skipped, with the suite's one known bug (`block-abandoned-worker-retire-timeout`,
+unrelated). The form after the third review (a8ca1d6d) is submitted there as run 20261126-031750-c4b5. Nothing uses the
+module yet.
 
 ## Questions for the owner
 
