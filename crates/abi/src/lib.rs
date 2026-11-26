@@ -39,6 +39,7 @@ pub mod power_on;
 pub mod resident;
 pub mod sample;
 pub mod shadow;
+pub mod shared;
 pub mod strings;
 pub mod tiny;
 pub mod writers;
