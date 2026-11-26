@@ -407,6 +407,78 @@ real hardware allows for unsynchronized cross-modifying code, and a guest that f
 `text_poke_bp`: a breakpoint byte first, then `on_each_cpu` to synchronize) gets its interrupt at that block boundary. What
 changes is who does the work: one vCPU kills the page's blocks once, where today each holder cut its own copy.
 
+## 6a. The write protocol, case by case
+
+The hard part, so each case on its own: what happens, what it costs, what a peer can see. "Holders" are the vCPUs with
+their code bit of the page set; B is the number of blocks placed from the page, L the links into them.
+
+**1. Same-CPU self-modifying code: the next instruction must see the new bytes.** A store from translated code into a
+page with code bits faults on its read-only shadow and reaches `code_written` (`execution.rs` 3646), unchanged by P2:
+
+- the storing block was translated from that page: its instruction is run alone (`step_from`: the state banked at the
+  instruction's start, a one-instruction block in the private step slot, which marks no page). The step's own store
+  takes the write path of section 6 (bits cleared, generation bumped, peers posted, the chain cut, this vCPU's L1 entries
+  of the page emptied) and completes; its exit enters the resident, and the next instruction is looked up: L2 holds no
+  live block of the page, so it is translated from the bytes now there. The rest of the old block never runs. This is
+  the SDM's guarantee for a write into the code the same processor is executing, kept exactly as today;
+- the storing block is from another page: section 6's steps, then the store completes and the block runs on (it reads
+  none of the written page's bytes).
+- New in P2: the storing vCPU may be in a tail (a stop pending). The fault's site is found through the tail's record; the
+  step leaves the tail, and the stop is taken at the step's exit.
+- After the store the page has no code bits, so its shadow may be writable again: further stores to it cost nothing
+  until some vCPU executes from it again (its mark makes every shadow read-only again, one synchronous shootdown).
+
+**2. Cross-modifying code: a peer vCPU is executing the page.** The writer does section 6's steps and its store; it does
+not wait for the peers. Each holder is posted and kicked; an interrupt at its next instruction boundary the hardware
+gives (it is in generated code or in its resident), then the tail, a stop at its block's next exit, the drain (its L1
+entries of the page go), and a lookup that finds nothing live.
+
+- *What the peer can observe between the store and its kick:* it goes on executing translations of the old bytes, to the
+  end of the block it is in when the interrupt lands; in that window it can take exits into other dead blocks of the
+  page only through words not yet restored (the writer restores them in step 4, before its store) or through its own L1,
+  so in practice it leaves at its block's exit or loops inside local links already cut. As *data* it reads the new bytes
+  at once (the store is in RAM). So for the interrupt's latency plus the rest of one block, a peer can execute old
+  instructions while a load of the same address returns new bytes. Real hardware has the same shape with a shorter
+  window (the instructions already in the peer's pipeline; a snoop hit clears it), and the SDM gives no guarantee for
+  unsynchronized cross-modification, only a protocol. Today's natemu has the same window (the peer drops its own blocks
+  "at its next block entry", `cache.rs` 2943).
+- *What stays true:* a guest that synchronizes gets what it asks for. An IPI (Linux's `text_poke_sync` after writing the
+  INT3 byte, `on_each_cpu`) is delivered at a block boundary after the drain, so its handler and everything after it run
+  code of the new bytes. Code patched with atomic stores and no synchronization (a JIT's inline-cache or call-target
+  patch) sees the old target or the new one, the new one from the peer's next block at the latest after its kick.
+- *The stricter form,* if a guest is ever found to need it: the writer waits for each holder's drain before its store
+  completes (the writable-drop shootdown's wait, `execution.rs` 1892): after the storing instruction no vCPU executes
+  the old bytes. Cost: the wait for k interrupts on every code write. Not proposed; `shared-xmod` can run both.
+
+**3. A JIT writing fresh code (W^X or not).** The page has no code bits while it is written: no fault, no protocol,
+nothing shared is touched, however many stores. The first execution marks it (shadows of every vCPU made read-only:
+one synchronous shootdown of the vCPUs with a writable shadow of it, as today), translates, publishes. Under W^X the
+guest's own `mprotect` and TLB shootdown come first; natemu's detection is by guest-physical frame and does not depend
+on them (nor on which linear address the write used: Linux's `text_poke` writes through a temporary mapping).
+
+**4. A JIT patching in place, rarely.** One event (a store into a page whose code is live on k holders):
+
+| Step | Who | Cost (*estimate*) |
+| --- | --- | --- |
+| fault, `code_written`, the step if the block is from the page | writer | as today: an abort (about 0.35 us) and, for the step, a host round trip (about 12 us, translated-code-layout section 5); nothing new |
+| clear, bump | writer | two atomic operations |
+| post and kick k - 1 holders | writer | as today (`post`: three atomic operations and an SGI each) |
+| take the chain; per block: lock, `DEAD`, restore its inbound words; one synchronization for all | writer | B x (about 20 ns) + L stores + one round (about 0.2 us on an M4). Today each of the k holders does this to its own copy: P2 does it once |
+| stop, drain: its L1 entries of the page emptied | each holder | an interrupt and a stop (as today), then data only; today also its own cut and code synchronization |
+| re-execution | first vCPU back on the page | each block it runs is fetched again: unchanged bytes come from the pool or the host's map by content, changed ones are compiled; placed and linked once |
+| re-execution | every other holder | an adoption per block (an L2 probe, an L1 fill); today each fetched, placed and linked its own |
+
+So a write event costs the writer what it costs one holder today, the other holders less than today, and the
+re-translation is paid once instead of k times. The kill is by page, as today: a store to a page that also holds hot
+code (data beside code) kills that code for every vCPU each time, and a guest that alternates writes and execution on one
+page pays a re-fetch of the page's executed blocks per round; P2 does not make that worse per vCPU and makes it cheaper in
+total, but it is the pattern to count (invalidations per page, chunk 7's counters) before finer granularity is thought of.
+
+**5. Races the protocol must survive** (each a test of section 9): a placer between the writer's clear and bump (B1);
+an adopter that marked before the clear; two writers of one page; a writer and a flush; the writer's chain walk against a
+block being published (on the chain before its slot); a write to the second page of a crossing block; a store by the step
+block itself (it only invalidates: no step of a step).
+
 ## 7. What stays per vCPU
 
 | Per vCPU | Why |
@@ -559,6 +631,92 @@ Rebase points onto `frame-keyed`: chunks 1 and 2 none (new file; new spans besid
 `resume_interrupted`, `stopped` (`execution.rs`) and `arm`/`disarm` (`cache.rs` 2245-2330), which P1 does not need to
 touch: it can start from `main` and rebase. Chunks 4-7 edit `link`, `written`, `invalidate`, `file`, `reset`, `block_at`,
 `lookup` and the TLB paths, all of which P1 rewrites: they start from P1's head.
+
+## 12a. One store: folding the template pool and the host's answer map into the shared area (evaluated)
+
+The owner's question: could there be one code store, in VM memory, that all vCPUs run, managed mostly by the host, as
+QEMU has one buffer? Today a translation exists up to three times: in the host's answer map (`Entry`, `Shard`,
+`crates/host/src/execution.rs` 2566-2836, capped at 1 GiB), in the template pool's ring (256 MiB, written by the host,
+read by residents), and placed in each vCPU's code area. P2 as planned makes the third one copy. Folding goes further:
+
+**The proposal.** The host, which admits every answer and is the pool's one writer, writes each admitted translation
+straight into the shared executable area, placed (hot and cold split, probes pointed, the computed exit on its
+VM-wide slot), with its record; the host's map keeps an index from request key to the placed block instead of the
+object. Residents look up (exact L2), link (legal word swaps), stop (the tail), and never copy, relocate or file code.
+
+**Answers to the questions.**
+
+- *Absolute (non-PIC) templates.* Kernel code is absolute (global mappings are never shared as instances), and so is user
+  code seen at one address so far (a template is rewritten position-independent lazily, when a second address needs it).
+  What fraction of executed blocks that is has no number in the repository; the `pic` counters of a counting boot give
+  it. Absolute blocks live in the same store, one per (frame, RIP, context); the same bytes at another RIP are another
+  block, made by moving the first (`relocate_code`), which in this proposal is the host's work at a request.
+- *Instance records.* A PIC translation is placed once; an instance is a record without code that names it, with its own
+  key. Making one needs no host: a record from the resident's chunk and an L2 publication. So "residents never file"
+  holds for code, not for records.
+- *Publication and instruction-cache synchronization.* The host can write the bytes through its own mapping of the
+  backing, but it must not publish: `ic ivau` works by virtual address and is only promised for the address given, and
+  the address vCPUs execute at is the guest's, not the host's. So the host places into space nobody can reach and
+  returns; the asking resident (it is in that exit anyway) synchronizes at the guest address and makes the L2 CAS. The
+  pool's release/acquire protocol (tail, fence, slot) disappears with the ring: nothing is overwritten under a reader,
+  and the `synced` rule covers links into the new block as for any block.
+- *Capacity and freeing.* Easier from the host than from a resident: the flush is a host window (every resident parked or
+  quiescent, the mechanism the I/O window already has), inside which the host resets fill words and its index. Section
+  8's barrier then needs no requester among the residents.
+- *Guest code writes.* Detected in the resident (the shadow fault) and killed there, as in section 6: generation, bits,
+  chain, links are all resident-side shared state; the host is not asked. The host's index entry for those bytes stays
+  right as a statement about bytes ("these bytes at this RIP under this context translate to that code"), but the block it
+  names is dead for its frame; a later request with the same bytes needs a new record, and may reuse the placed code
+  only if no local link was patched into it for the old frame's neighbours, which cannot be known cheaply. So in practice:
+  a new placement, from the host's kept form.
+- *Branch reach.* The same 128 MiB as resident-placed code, for the same reason (one `b` to the vCPU's head). Beyond it:
+  several regions, each preceded by an alias of the same private head (the head's own memory mapped once per region), so
+  every block reaches a dispatcher, probes and tail slot of its vCPU within its region; a link between regions is a
+  checked link. This serves either design and is how the area grows past 126 MiB.
+- *Trust.* Today the resident accepts a pool entry only after the position and tail checks, because nothing in the
+  resident admits code again; those checks exist because the ring is overwritten under readers. Direct placement removes
+  the ring and its checks; containment then rests, as for every placed block today, on the host having admitted what it
+  wrote, plus the placement transformations (split, relocation), which run in the host instead of the resident. The
+  host is the trusted side already. Neither weaker nor stronger in principle; less code on the path that must be right.
+- *What the host must keep beside the index.* (i) The admitted form with its relocations (`Kept`), to move an answer to
+  another RIP or page offset without admitting again; (ii) the moved index (`find_moved`); (iii) the prefix bytes, which
+  are the key; (iv) for the disk cache, nothing after the object is written at compile time. The object itself can go
+  once it is placed *if* the placed block can give the admitted words back, as `cache::copy` already restores a template's
+  link words when it copies one.
+- *An overflow tier.* Needed. Speedometer makes 1.55 M answers, 1.9 GB as objects (`cap_bytes`' comment), a third of them
+  found again; at about 261 placed bytes each that is some 400 MiB of code, three times the reach of one region. Whatever
+  the store's size, a flush empties it, and what refills it must not be fexc (about 8 us a compile against under 1 us for
+  a kept answer). So the host keeps a bounded map of objects (or leans on the disk cache) as the tier behind the store;
+  "one copy in the whole system" holds for what is live in the store, not for what was evicted from it.
+
+**What it buys, against resident-placed shared code.** Both make class (a) (a peer has the block) an L2 hit with no pool
+lookup, no copy and no placement; `pool` and `place` for those vanish in both. They differ on an L2 *miss*:
+
+| On a shared-L2 miss | Resident-placed (the plan) | Host-placed |
+| --- | --- | --- |
+| the same bytes exist elsewhere (another frame or RIP: freshly linked programs, ASLR) | pool hit in the resident, no exit: 0.5-1.0 us (cross-vCPU reuse plan, measured) | a host exit: 2.9-3.4 us (same plan, measured), less the resident's copy and placement |
+| never seen | host exit, reply staged, resident places | host exit, host places: saves the staging copy and part of `place` (0.035 vCPU-s of the stretch, the whole bucket) |
+| memory | host map (up to 1 GiB) + ring (256 MiB) + one store | host tier (smaller) + one store |
+| resident code | `place`, `copy`, `relocate_code`, the pool reader stay | all four go; the host gains placement |
+
+Host placement therefore gives back the pool's own gain (the pool exists because a round trip per content hit cost
+configure 3.3%) in exchange for at most the `place` bucket and a simpler resident. Its strong points are memory, the
+flush run from the host, and the end of the pool's reader protocol.
+
+**Recommendation.** Not host placement as the first form; but the fold in two steps that keep the cheap miss:
+
+1. *The plan as it stands* (resident-placed shared area; the pool and the host map unchanged behind it).
+2. *The pool's ring becomes the store.* The pool's content index (16 MiB) points at placed templates in the shared area
+   instead of at ring entries, and a content hit is `cache::copy` from the live placed block (today's same-vCPU reuse,
+   0.21-0.25 us a copy, now from any vCPU's block) instead of a decode of a ring entry. The ring (256 MiB), its
+   publication by the host, and the reader's checks go; records keep their prefix bytes for the compare. Estimated
+   gain over step 1: the ring's memory, publication's host time, and roughly half of a content hit's cost.
+3. *The host map becomes the overflow tier,* sized by what a flush needs back, not by 1 GiB; host placement of first
+   compiles is then a small optional step (the `place` bucket), taken only if the flush is moved to the host anyway.
+
+By how much does the fold beat step 1 alone: in time, little that is measured (class (a) is gone either way; the rest is
+per-miss cost that step 2 trims and host placement raises); in memory, up to the ring and most of the host map. It is
+worth doing for the memory and the simplicity, after the switch, not instead of it.
 
 ## 13. Review (November 26)
 
