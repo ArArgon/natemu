@@ -1035,6 +1035,23 @@ test hook's three words.
   reached its own head's miss in the last region, none foreign. So *a word written through one vCPU's alias is executed by
   another* (the CPU that did not write it counts entries) and *a block in the last region reaches its dispatcher* (its own
   vCPU's: the mark). On the M3: `k1.store` [2, 0, 5478, 0] and [2, 1, 5478, 0] in one block size's run, 4,135 entries a CPU in the other's.
+- *Mutations* (M3, November 26; each one run, red unless noted). System case `k1-store`: the store's code backed per vCPU
+  (vCPU 1's on its own memory: it runs zeros; `trapped`, no entries; run 20261126-152813-c1d4); every vCPU's head aliases
+  in the store row mapped to vCPU 0's head (vCPU 1's entries all foreign, its marks vCPU 0's; 20261126-152905-55c0); the
+  trampoline's branch from the linear offset (out of the row from the odd last region: `private_access`;
+  20261126-153000-f59e); `head_pc` not reducing the store row (the miss is no miss: `unknown_abort`; 20261126-153059-8316).
+  **Not observable on the M3** (PIPT, IDC: one invalidation serves every alias): the head not synchronized at the store
+  row's aliases passes (20261126-153159-0784); the synchronization stays, as the architecture requires it. Unit suite
+  `rust`, one run with three mutations at once (20261126-154057-9a00): vCPU 0's head in every store row (the host's
+  mapping test red), the budget without the headroom bound and the override rounded up by one region too many (the abi
+  test red; the cli test red, from the override's alone).
+- *Runs* (M3, November 26): system cases `k1-store` and `k1-regions` and boot case `boot-startup-regions`
+  20261126-153323-198b, passed (commit a4bf387e; the later commits change host tests only); unit suite `rust`
+  20261126-153859-4ed4 at b9d6806b: 923 passed, 15 skipped (the suite's known bug passed). Before the fix of the entry
+  frame's x0 (the host's check that the resident's entry frame holds only what it writes) `k1-store` failed
+  (20261126-152556-dca5); the PIC tests' reset of x0 at the next resident entry now covers the hook.
+- *Not in this part:* anything placed, published or looked up in the store (chunk 7), the tail's use (chunk 3), a test cap
+  below one region.
 
 ## Questions for the owner
 
