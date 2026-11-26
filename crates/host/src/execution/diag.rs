@@ -275,6 +275,11 @@ fn locate(area: Area, pc: u64) -> Option<(u64, String)> {
         let b: cache::Block = area.read_record(cache::LOOKUP_OFFSET + cache::STEP_RECORD);
         return (b.flags & cache::STEP != 0).then(|| (b.rip, "exact: the single-step block".into()));
     }
+    // (The tail slot: a copy of a block, [`cache::TAIL`]; its RIP, as a stop there leaves at the block's next exit.)
+    if offset < (cache::TAIL_SLOT + cache::TAIL_BYTES) as u64 {
+        let b: cache::Block = area.read_record(cache::LOOKUP_OFFSET + cache::TAIL_RECORD);
+        return (b.flags & cache::TAIL != 0).then(|| (b.rip, "a range: the tail of the block at this RIP".into()));
+    }
     let control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
     let (b, sites_at) = (0..control.blocks as usize).rev().find_map(|n| {
         let meta = u32::from_le_bytes(area.read::<4>(cache::LOOKUP_OFFSET + cache::INDEX + 4 * n)) as usize;

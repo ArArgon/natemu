@@ -4,9 +4,11 @@ programs (tests/system/run_k1.py, natemu only) under the resident's stop tests (
 `cache::Control::stop_test`). At every block entry from the resident, generated code runs 1 to 48 instructions by software
 step (one more each round) and then takes a doorbell exactly as an IRQ there: in a block (its hot copy or its code), at a
 probing split stub, in a shared probe at each of its words (the probe's return moved into the tail), in the dispatcher, at
-a block's first word or an exit word; on odd rounds a second doorbell a few steps later, which finds the vCPU in the tail
-already (merged, nothing built); every eighth round the block is killed (`cache::discard`, a writer's kill) just before,
-so a stop is taken in a dead block. Each stop's RIP and state are the exit's, so every program must give exactly its
+a block's first word or an exit word. From a tail on, every word is stepped and checked to be the tail's (or a probe's
+returning into it) until the stop is taken: a stop lost (a stop word missing, a return not moved) halts `bad_stop`. On odd
+rounds a second doorbell a few steps later finds the vCPU in the tail already (merged, nothing built); every eighth round
+the block is killed just before (`cache::invalidate` of its page: a peer's write as its drain sees it), so a stop is
+taken in a dead block. Each stop's RIP and state are the exit's, so every program must give exactly its
 values (k1_expected, the QEMU-decided states), at block sizes default and 1 and at 2 and 4 vCPUs.
 
 - `tail`: every stop by the tail. Required over the runs (`natemu_abi::execution::cache::tail` counters): tails built,

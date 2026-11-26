@@ -2653,25 +2653,49 @@ fn step_end(spsr: u64) -> u64 {
     spsr
 }
 /// A software step of the resident's own completed (EC 0x32 from EL0, [`cache::Control::stepping`]; `elr` the next word,
-/// the state in the captured frame): a stop test's next step, or its doorbell once its steps are done; the stop's fallback's
-/// doorbell at that word ([`step_stop`]).
+/// the state in the captured frame): a stop test's next step, or its doorbell once its steps are done; after a test's
+/// doorbell, the check that the vCPU is still in the tail (or a probe returning into it) until the stop is taken, and the
+/// second doorbell; the stop's fallback's doorbell at that word ([`step_stop`]).
 #[inline(never)]
 unsafe fn step_taken(frame: &NativeFrame, elr: u64, spsr: u64) -> ! {
     let c = cache::control();
     let spsr = spsr & !(SPSR_SS | SPSR_I);
     let s = unsafe { load() };
-    if c.stepping == area::STEPPING_TEST && c.step_left & 0xffff_ffff > 1 {
-        c.step_left -= 1;
-        unsafe { step_from_frame(&s, &raw const (*shared()).captured, elr, spsr) }
+    let again = || -> ! { unsafe { step_from_frame(&s, &raw const (*shared()).captured, elr, spsr) } };
+    match c.stepping {
+        area::STEPPING_TEST if c.step_left > 1 => {
+            c.step_left -= 1;
+            again()
+        }
+        area::STEPPING_CHECK => {
+            // A stop lost: the vCPU ran on out of the tail before its stop (a stop word missing, a return not moved).
+            if !cache::in_tail(probe_returns_to(frame, elr)) {
+                let mut s = s;
+                s.native = [elr, probe_returns_to(frame, elr), 1];
+                halt(&s, stop::BAD_STOP)
+            }
+            match c.step_left {
+                0 => again(),
+                1 => {}
+                _ => {
+                    c.step_left -= 1;
+                    again()
+                }
+            }
+        }
+        _ => {}
     }
-    let test = c.stepping == area::STEPPING_TEST;
-    let second = test && c.step_left & area::STEP_LEFT_SECOND != 0;
+    let ring = match c.stepping {
+        area::STEPPING_TEST => Ring::Test,
+        area::STEPPING_CHECK => Ring::Second,
+        _ => Ring::Step,
+    };
     (c.stepping, c.step_left) = (0, 0);
     step_ss(false);
-    if test {
+    if ring != Ring::Step {
         c.tails[tail::TEST] += 1;
     }
-    unsafe { doorbell(s, frame, elr, spsr, if test { Some(second) } else { None }) }
+    unsafe { doorbell(s, frame, elr, spsr, ring) }
 }
 /// [`natemu_abi::execution::probe::returns_to`] of an interrupted `elr` with its frame's x0 and d0.
 fn probe_returns_to(frame: &NativeFrame, elr: u64) -> u64 {
@@ -2727,9 +2751,17 @@ unsafe fn interrupted(frame: &NativeFrame) -> ! {
     c.irq_sgis += u64::from(intid < 16);
     c.irq_ticks += t1 - t0;
     s.native = [intid, 0, elr];
-    unsafe { doorbell(s, frame, elr, spsr, None) }
+    unsafe { doorbell(s, frame, elr, spsr, Ring::Irq) }
 }
-/// A doorbell served at `elr` (an IRQ's; a stop test's, `test` Some: whether it is its second; a step of a stop's fallback).
+/// What rang a [`doorbell`]: an IRQ; a stop test's doorbell, or its second (in the tail); a step of a stop's fallback.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ring {
+    Irq,
+    Test,
+    Second,
+    Step,
+}
+/// A doorbell served at `elr` (`ring` says what rang it).
 /// Interrupted in the dispatcher or L1 code (the next RIP in x0, guest state in the static registers: they write only x1,
 /// x2) or at a block's first word (its entry state), the vCPU stops there at once; at an exit word of a block, there too.
 /// Inside a block (dead ones too: a writer's kill does not wait for the blocks running its page's code) the stop is
@@ -2738,7 +2770,8 @@ unsafe fn interrupted(frame: &NativeFrame) -> ! {
 /// ([`step_stop`]). In the tail already, or in the step block (whose exits all enter the resident), it only resumes.
 /// Anything else halts.
 #[inline(never)]
-unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, test: Option<bool>) -> ! {
+unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring: Ring) -> ! {
+    let test = matches!(ring, Ring::Test | Ring::Second);
     let bad = |mut s: State| -> ! {
         s.native[2] = elr;
         halt(&s, stop::BAD_STOP)
@@ -2793,15 +2826,21 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, test:
             s.stop_wanted = 1;
         }
     };
-    // A second doorbell in the tail (shared-code plan section 5): the PC is already in it; nothing is built.
+    // A second doorbell in the tail (shared-code plan section 5): the PC is already in it; nothing is built. (The stop
+    // test checks every word on to the stop.)
     if b.flags & cache::TAIL != 0 {
         c.tails[tail::IN_TAIL] += 1;
         want(&mut s);
+        if test {
+            (c.stepping, c.step_left) = (area::STEPPING_CHECK, 0);
+            unsafe { step_from_frame(&s, &raw const (*shared()).captured, elr, spsr) }
+        }
         resume(&s, elr)
     }
-    // The stop test: every eighth round, the block is killed just before (a writer's kill, as a peer's write would).
-    if test == Some(false) && c.stop_rounds % 8 == 0 && b.flags & (cache::DEAD | cache::STEP) == 0 {
-        match cache::discard(b) {
+    // The stop test: every eighth round, the block is killed just before, as a peer's write to its first page kills it
+    // here (its drain: every block of the page, [`cache::invalidate`]).
+    if ring == Ring::Test && c.stop_rounds % 8 == 0 && b.flags & (cache::DEAD | cache::STEP) == 0 {
+        match cache::invalidate(b.source_gpa[0]) {
             Some(n) => (s.invalidations, s.unlinks) = (s.invalidations + 1, s.unlinks + n),
             None => halt(&s, stop::BAD_LINK),
         }
@@ -2843,7 +2882,10 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, test:
         }
         unsafe { dispatch(&mut s) }
     }
-    want(&mut s);
+    // (A fallback step's stop is wanted already: its first doorbell's.)
+    if ring != Ring::Step {
+        want(&mut s);
+    }
     // The step block: its every exit enters the resident ([`cache::place_step`]), which serves the stop.
     if b.flags & cache::STEP != 0 {
         resume(&s, elr)
@@ -2858,9 +2900,11 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, test:
         unsafe { step_stop(&s, &raw const (*shared()).captured, elr, spsr) }
     };
     let elr = into_tail(elr, pc, offset, t);
-    // The stop test: on odd rounds a second doorbell a few steps later, in the tail.
-    if test == Some(false) && c.stop_rounds % 2 == 1 {
-        (c.stepping, c.step_left) = (area::STEPPING_TEST, area::STEP_LEFT_SECOND | (1 + c.stop_rounds / 2 % 3));
+    // The stop test: every word on to the stop is checked to be the tail's; on odd rounds a second doorbell a few steps
+    // later, in the tail.
+    if test {
+        let second = if c.stop_rounds % 2 == 1 { 1 + c.stop_rounds / 2 % 3 } else { 0 };
+        (c.stepping, c.step_left) = (area::STEPPING_CHECK, second);
         unsafe { step_from_frame(&s, &raw const (*shared()).captured, elr, spsr) }
     }
     resume(&s, elr)

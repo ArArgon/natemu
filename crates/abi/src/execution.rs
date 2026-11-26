@@ -1092,8 +1092,9 @@ pub mod cache {
         /// The stop tests (the host's `NATEMU_STOP_TEST`, set before the vCPU runs; 0: none): [`STOP_TEST_TAIL`],
         /// [`STOP_TEST_STEP`]. Appended.
         pub stop_test: u64,
-        /// A software step of generated code in flight ([`STEPPING_TEST`], [`STEPPING_STOP`]; 0: none), and for a test's,
-        /// the steps left before its doorbell ([`STEP_LEFT_SECOND`] set: the second, in the tail). Appended.
+        /// A software step of generated code in flight ([`STEPPING_TEST`], [`STEPPING_CHECK`], [`STEPPING_STOP`]; 0:
+        /// none), and for a test's, the steps left before its doorbell (the check's: before the second doorbell, 0: none).
+        /// Appended.
         pub stepping: u64,
         pub step_left: u64,
         /// The stop tests' rounds so far (each block entry from the resident under a test is one). Appended.
@@ -1103,18 +1104,20 @@ pub mod cache {
     }
     /// [`Control::stop_test`]: at every block entry from the resident, generated code runs a few instructions by software
     /// step (1 to [`STOP_TEST_STEPS`], one more each round), then takes a doorbell there exactly as an IRQ (the resident's
-    /// `doorbell`): at every word of the blocks, their probes and the dispatcher; on odd rounds a second doorbell a few
-    /// steps later, in the tail; every eighth round the block is killed (`cache::discard`) just before.
+    /// `doorbell`): at every word of the blocks, their probes and the dispatcher. After it every word is stepped and
+    /// checked to be the tail's (or a probe's returning there) until the stop is taken (a stop lost halts `BAD_STOP`); on
+    /// odd rounds a second doorbell a few steps later, in the tail; every eighth round the block is killed just before, as a
+    /// peer's write to its page kills it here (`cache::invalidate`, its drain).
     pub const STOP_TEST_TAIL: u64 = 1;
     /// As [`STOP_TEST_TAIL`], with every tail refused: each stop is taken by the fallback, a software step to the block's
     /// next exit.
     pub const STOP_TEST_STEP: u64 = 2;
     pub const STOP_TEST_STEPS: u64 = 48;
     /// [`Control::stepping`]: a stop test's steps before its doorbell; a stop's fallback (no tail), a doorbell's check at
-    /// every word until one is a boundary.
+    /// every word until one is a boundary; a stop test's check of the tail after its doorbell.
     pub const STEPPING_TEST: u64 = 1;
     pub const STEPPING_STOP: u64 = 2;
-    pub const STEP_LEFT_SECOND: u64 = 1 << 32;
+    pub const STEPPING_CHECK: u64 = 3;
     /// [`Control::tails`]'s counters.
     pub mod tail {
         /// Tails built (at a doorbell or a resume), of which at a resume ([`super::Control::rearms`] counts those and the
