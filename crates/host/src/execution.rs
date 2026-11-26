@@ -1052,6 +1052,8 @@ pub struct K1 {
     /// PIC study counters (`natemu_abi::pic::count`) and linked transitions by class ([`pic_transitions`]).
     pic: [u64; natemu_abi::pic::count::COUNTS],
     pic_transitions: [u64; 5],
+    /// Shared-code plan chunk 3: the private tail's counters (`natemu_abi::execution::cache::tail`).
+    tail: [u64; natemu_abi::execution::cache::tail::COUNTS],
     /// Page-currency chunk 0 (`page-study` resident builds only: absent when every counter is zero).
     #[serde(skip_serializing_if = "K1PageStudy::is_empty")]
     page_study: K1PageStudy,
@@ -1346,6 +1348,7 @@ impl K1 {
             },
             pic: c.pic_counts,
             pic_transitions: [0; 5],
+            tail: c.tails,
             page_study: K1PageStudy::new(&c.page_study),
             pcid_study: c.pcid_study,
             code_size: [0; 5],
@@ -1538,22 +1541,12 @@ pub fn link_record(area: Area, i: usize) -> cache::LinkRecord {
 
 /// Self-check of the vCPU's cache after a run (the contract's rule (d), independent of the resident): every link point of
 /// every placed block holds its admitted word (the first word of its RIP move) or `b` to the entry of a placed block
-/// keyed (target, the block's context), and the resident's link records describe exactly the linked ones. A word an
-/// armed stop patched (a vCPU forced out with a stop armed) is judged by its word before the patch. Returns (link
-/// points, linked).
+/// keyed (target, the block's context), and the resident's link records describe exactly the linked ones (a stop patches
+/// no placed word: it runs in the tail, a copy). Returns (link points, linked).
 pub fn check_links(area: Area) -> Result<(u64, u64)> {
     let lookup = |offset: usize| cache::LOOKUP_OFFSET + offset;
     let control: cache::Control = area.read_record(lookup(cache::CONTROL));
-    let armed = &control.armed_words[..(control.armed as usize).min(control.armed_words.len())];
-    let word = |offset: u64| match armed.iter().find(|w| u64::from(w[0]) == offset) {
-        Some(&[_, original])
-            if u32::from_le_bytes(area.read::<4>(cache::CODE_OFFSET + offset as usize))
-                == exec::STOP_WORD =>
-        {
-            original
-        }
-        _ => u32::from_le_bytes(area.read::<4>(cache::CODE_OFFSET + offset as usize)),
-    };
+    let word = |offset: u64| u32::from_le_bytes(area.read::<4>(cache::CODE_OFFSET + offset as usize));
     let blocks = placed_blocks(area);
     // Each block's entry (the first in placement order, as a scan would find it).
     let mut entries = HashMap::new();
@@ -1570,8 +1563,7 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
         .filter(|b| b.flags & (cache::INSTANCE | cache::SYSTEM) == 0)
     {
         // Hot/cold layout: a split block's links patch its trampolines (below, as link points); its computed exit's
-        // trampoline is `b` where the exit's `b` goes, and its exit words in its code stay as admitted (armed: by their words
-        // before the stop).
+        // trampoline is `b` where the exit's `b` goes, and its exit words in its code stay as admitted.
         for (from, at) in b.trampolines() {
             let point = b.links.iter().find(|p| p.offset != 0 && u64::from(b.code) + u64::from(p.offset) == from);
             let ok = match point {
@@ -4719,6 +4711,14 @@ pub fn run(
         control + std::mem::offset_of!(cache::Control, pic_test),
         test,
     );
+    // Shared-code plan chunk 3, the stop tests (`cache::Control::stop_test`).
+    let stop_test = match std::env::var("NATEMU_STOP_TEST").as_deref() {
+        Err(_) | Ok("") => 0,
+        Ok("tail") => cache::STOP_TEST_TAIL,
+        Ok("step") => cache::STOP_TEST_STEP,
+        Ok(other) => return Err(format!("NATEMU_STOP_TEST={other}: tail or step")),
+    };
+    area.write_record(control + std::mem::offset_of!(cache::Control, stop_test), stop_test);
     area.write_record(
         control + std::mem::offset_of!(cache::Control, reuse_fences),
         fences,

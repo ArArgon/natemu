@@ -39,10 +39,11 @@ pub const fn vcpu_mask(count: u64) -> u64 {
         u64::MAX >> (64 - count)
     }
 }
-/// A precise stop by IRQ-triggered unlinking: the resident's IRQ handler (a doorbell: a host SPI or a peer's SGI) stops a
-/// vCPU interrupted in the dispatcher, L1 or at a block's first word at once; interrupted inside a block, it patches
-/// every exit of that block (each link point's first word and the computed exit's `b`) to this `brk`, so the block
-/// stops at its exit with the exit's exact state, and restores the words at the next resident entry.
+/// A precise stop by the private tail (shared-code plan, section 5): the resident's IRQ handler (a doorbell: a host SPI or
+/// a peer's SGI) stops a vCPU interrupted in the dispatcher, L1 or at a block's first word at once; interrupted inside a
+/// block, it copies the block into the tail slot ([`cache::TAIL_SLOT`]) with every exit (each link point's first word and
+/// its `svc` word, and the computed exit's `b`) this `brk` ([`tail_word`] for the other words) and resumes there, so the
+/// copy stops at the block's next exit with the exit's exact state. No placed code is patched.
 pub const STOP_IMM: u16 = 6;
 pub const STOP_WORD: u32 = 0xd420_0000 | (STOP_IMM as u32) << 5;
 
@@ -291,7 +292,7 @@ pub mod cache {
     use crate::PRIVATE;
     const MIB: usize = 1 << 20;
     /// Code area: executable alias (blocks run here) and writable alias (the resident places them there). It starts
-    /// with a head the resident fills ([`SLOT`], [`DISPATCH`]); blocks follow from [`HEAD_BYTES`].
+    /// with a head the resident fills ([`SLOT`], [`TAIL`], [`DISPATCH`]); blocks follow from [`HEAD_BYTES`].
     pub const CODE_VA: u64 = PRIVATE + 0x1000_0000;
     pub const CODE_WRITE_VA: u64 = PRIVATE + 0x2000_0000;
     /// Default capacity for blocks (after the head).
@@ -300,9 +301,17 @@ pub mod cache {
     pub const CODE_BYTES_MAX: usize = 128 * MIB;
     /// The single-step slot: the uncached one-instruction block ([`STEP`]).
     pub const SLOT: usize = 0;
-    pub const SLOT_BYTES: usize = 0x10000;
+    pub const SLOT_BYTES: usize = 0x8000;
     pub const SLOT_VA: u64 = CODE_VA + SLOT as u64;
     pub const SLOT_WRITE_VA: u64 = CODE_WRITE_VA + SLOT as u64;
+    /// The tail slot (shared-code plan, section 5): the private copy of the block a doorbell interrupted, its exits stop
+    /// words ([`super::tail_word`]), run from the interrupted word to the block's next exit ([`TAIL_RECORD`], [`TAIL`]).
+    /// Inside every block's `b` reach, as the dispatcher is (the head's 64 KiB slot split in two: 32 KiB each, the largest
+    /// block's size, [`MAX_BLOCK_BYTES`]).
+    pub const TAIL_SLOT: usize = SLOT + SLOT_BYTES;
+    pub const TAIL_BYTES: usize = 0x8000;
+    pub const TAIL_VA: u64 = CODE_VA + TAIL_SLOT as u64;
+    pub const TAIL_WRITE_VA: u64 = CODE_WRITE_VA + TAIL_SLOT as u64;
     /// The dispatcher, copied from the resident: slot 0's words fall through to its `svc #MISS` with the next RIP in x0.
     /// Its `svc #MISS` at [`DISPATCH_MISS`] enters the resident. Perf chunk 12: copies of its first four words follow in
     /// [`DISPATCH_SLOTS`] - 1 slots of [`DISPATCH_SLOT_BYTES`] (slot k at `DISPATCH + k * DISPATCH_SLOT_BYTES`, k >= 1), one
@@ -310,7 +319,7 @@ pub mod cache {
     /// context's slot (its `b` relocated at placement), whose `adrp` names the L1 table holding that context, or which
     /// starts with `b` to [`DISPATCH_MISS`] while no table does; a context without a slot exits to [`DISPATCH_MISS`]. So
     /// a change of context rewrites no code: only giving a table to another context does (two slots).
-    pub const DISPATCH: usize = SLOT + SLOT_BYTES;
+    pub const DISPATCH: usize = TAIL_SLOT + TAIL_BYTES;
     pub const DISPATCH_BYTES: usize = 0x4000;
     pub const DISPATCH_VA: u64 = CODE_VA + DISPATCH as u64;
     pub const DISPATCH_MISS: usize = DISPATCH + 16;
@@ -525,11 +534,15 @@ pub mod cache {
     }
     /// The single-step block's record (its code is in the slot, `SLOT_VA`) and its access sites after it.
     pub const STEP_RECORD: usize = LINKS + core::mem::size_of::<LinkRecord>() * MAX_LINKS;
-    pub const STEP_RECORD_BYTES: usize = 0x3_c000;
+    pub const STEP_RECORD_BYTES: usize = 0x3_b000;
+    /// The tail's record ([`TAIL`]): its origin's record with its code at [`TAIL_SLOT`] and no hot copy; its sites are
+    /// its origin's ([`Control::tail_origin`]), read where they are.
+    pub const TAIL_RECORD: usize = STEP_RECORD + STEP_RECORD_BYTES;
+    pub const TAIL_RECORD_BYTES: usize = 0x1000;
     /// M1: this vCPU's summaries of the code-page and writable mask words it set bits in (bit i % 64 of u64 i / 64: word
     /// i of the mask may hold its bits), so clearing its bits visits only those words, not all of guest RAM's (only the
     /// resident of this vCPU reads or writes them).
-    pub const CODE_SUMMARY: usize = STEP_RECORD + STEP_RECORD_BYTES;
+    pub const CODE_SUMMARY: usize = TAIL_RECORD + TAIL_RECORD_BYTES;
     pub const SUMMARY_BYTES: usize = MASK_BYTES / 64;
     pub const WRITABLE_SUMMARY: usize = CODE_SUMMARY + SUMMARY_BYTES;
     /// K1, the reverse map: per guest-physical page (u32 each, [`super::MAX_GUEST_PAGES`]), the last block filed with a
@@ -765,11 +778,6 @@ pub mod cache {
         pub l1_used: [u64; L1_TABLES],
         /// Link records in use.
         pub links: u64,
-        /// The armed stop ([`super::STOP_WORD`]): `armed` words of the interrupted block, each (code-area offset, its
-        /// word before the patch), restored at the next resident entry (PIC study: a link point's first word and, linked
-        /// in its `svc` word, that word too).
-        pub armed: u64,
-        pub armed_words: [[u32; 2]; ARMED],
         /// Doorbells: IRQs acknowledged (spurious ones excluded), of which SGIs, and the CNTVCT ticks spent in their
         /// acknowledge and end (`ICC_IAR1_EL1` read to `ICC_EOIR1_EL1` write); SGIs sent to peers and the ticks of
         /// their `ICC_SGI1R_EL1` writes.
@@ -778,8 +786,8 @@ pub mod cache {
         pub irq_ticks: u64,
         pub sgis: u64,
         pub sgi_ticks: u64,
-        /// Stops armed again in the interrupted block after a resident entry that resumed it mid-block (a division,
-        /// a retried access, a split store).
+        /// Stops still wanted at a resident entry that resumed generated code mid-block (a division, a retried access, a
+        /// split store): the vCPU resumes in the tail (built then, unless it was in it already).
         pub rearms: u64,
         /// The VM's guest RAM, R (M1; set by the host at prepare, last so the resident's fields keep their places).
         pub ram_bytes: u64,
@@ -1078,6 +1086,65 @@ pub mod cache {
         /// `machine.shadow_pool_pages` caps it, never below [`crate::shadow::POOL_MIN_PAGES`]
         /// ([`crate::shadow::pool_pages_valid`]; the resident does not start with another value). Appended.
         pub shadow_pool_pages: u64,
+        /// Shared-code plan chunk 3, the private tail: the record (its address) the tail ([`TAIL_RECORD`]) was copied
+        /// from, whose sites it reads. Appended.
+        pub tail_origin: u64,
+        /// The stop tests (the host's `NATEMU_STOP_TEST`, set before the vCPU runs; 0: none): [`STOP_TEST_TAIL`],
+        /// [`STOP_TEST_STEP`]. Appended.
+        pub stop_test: u64,
+        /// A software step of generated code in flight ([`STEPPING_TEST`], [`STEPPING_STOP`]; 0: none), and for a test's,
+        /// the steps left before its doorbell ([`STEP_LEFT_SECOND`] set: the second, in the tail). Appended.
+        pub stepping: u64,
+        pub step_left: u64,
+        /// The stop tests' rounds so far (each block entry from the resident under a test is one). Appended.
+        pub stop_rounds: u64,
+        /// The tail's counters ([`tail`]). Appended.
+        pub tails: [u64; tail::COUNTS],
+    }
+    /// [`Control::stop_test`]: at every block entry from the resident, generated code runs a few instructions by software
+    /// step (1 to [`STOP_TEST_STEPS`], one more each round), then takes a doorbell there exactly as an IRQ (the resident's
+    /// `doorbell`): at every word of the blocks, their probes and the dispatcher; on odd rounds a second doorbell a few
+    /// steps later, in the tail; every eighth round the block is killed (`cache::discard`) just before.
+    pub const STOP_TEST_TAIL: u64 = 1;
+    /// As [`STOP_TEST_TAIL`], with every tail refused: each stop is taken by the fallback, a software step to the block's
+    /// next exit.
+    pub const STOP_TEST_STEP: u64 = 2;
+    pub const STOP_TEST_STEPS: u64 = 48;
+    /// [`Control::stepping`]: a stop test's steps before its doorbell; a stop's fallback (no tail), a doorbell's check at
+    /// every word until one is a boundary.
+    pub const STEPPING_TEST: u64 = 1;
+    pub const STEPPING_STOP: u64 = 2;
+    pub const STEP_LEFT_SECOND: u64 = 1 << 32;
+    /// [`Control::tails`]'s counters.
+    pub mod tail {
+        /// Tails built (at a doorbell or a resume), of which at a resume ([`super::Control::rearms`] counts those and the
+        /// resumes already in the tail).
+        pub const BUILT: usize = 0;
+        pub const AT_RESUME: usize = 1;
+        /// Built for a doorbell in a probe (its return address moved into the tail: x0 at the probe's first word, d0 after it).
+        pub const PROBE: usize = 2;
+        /// Built from a dead block (killed before or while it ran).
+        pub const DEAD: usize = 3;
+        /// Built from a block with a REP string's self-exit, a top test for an open x87 run, a link point linked in its
+        /// `svc` word (L-s), a probing split stub.
+        pub const REP: usize = 4;
+        pub const RUN: usize = 5;
+        pub const SVC_LINKED: usize = 6;
+        pub const SPLIT: usize = 7;
+        /// Stops taken at a tail's stop word.
+        pub const STOPS: usize = 8;
+        /// Doorbells that found the vCPU in the tail already (merged, nothing built).
+        pub const IN_TAIL: usize = 9;
+        /// Tails refused (a word with no moved form, [`super::super::tail_word`]; or the stop test's `step`): the stop
+        /// is then taken by the software step.
+        pub const REFUSED: usize = 10;
+        /// Doorbells (or steps of the fallback) at an exit word: the stop is taken there, nothing built.
+        pub const AT_EXIT: usize = 11;
+        /// Stop-test doorbells.
+        pub const TEST: usize = 12;
+        /// Software steps of the fallback.
+        pub const STEPS: usize = 13;
+        pub const COUNTS: usize = 16;
     }
     /// A segment of the code area while splitting (hot/cold layout): its hot zone (the dense hot copies, from the segment's
     /// start) and then the whole code of its blocks, up to the segment's end; every word of one is within a `tbz`'s reach (32
@@ -1280,9 +1347,6 @@ pub mod cache {
     pub const PIC_TEST_FORGE_NONCANONICAL: u64 = 6;
     /// As [`PIC_TEST_FORGE`], bits 47-63 flipped (a base in the other half).
     pub const PIC_TEST_FORGE_HALF: u64 = 7;
-    /// [`Control::armed_words`]: two words per link point and the computed exit.
-    /// (Hot/cold layout: a split block's trampolines too.)
-    pub const ARMED: usize = 3 * super::MAX_LINK_POINTS + 2;
     /// PIC study stage 3: a checked link's record ([`LinkRecord::target`]): its `svc` word branches to its source context's
     /// dispatcher slot (an L1 probe at the address the exit built).
     pub const CHECKED: u32 = 1 << 31;
@@ -1398,6 +1462,9 @@ pub mod cache {
     /// `Block::flags`: invalidated (a source page was written): out of L1 and L2, no link into or out of it, never run
     /// again; its space is reclaimed at the next flush.
     pub const DEAD: u32 = 1;
+    /// The tail's record ([`TAIL_RECORD`], shared-code plan section 5): a copy of a block's record with its code in the tail
+    /// slot ([`TAIL_SLOT`]), no hot copy and no relocations; never in the index, L1 or L2, never linked.
+    pub const TAIL: u32 = 1 << 24;
     /// The uncached single-step block, in the slot [`SLOT`] (not in `INDEX`, L1 or L2; never linked; no source page marked).
     pub const STEP: u32 = 2;
     /// K2: a system instruction's decode ([`super::System`], the host's, kept right after the record where a block's sites
@@ -1715,7 +1782,7 @@ pub mod cache {
     const _: () = assert!(POOL_VA + POOL_BYTES as u64 <= super::GUEST_RAM_VA);
     const _: () = assert!(POOL_VA % BLOCK as u64 == 0 && POOL_BYTES % BLOCK == 0);
     const _: () = assert!(HEAD_BYTES + CODE_BYTES <= CODE_BYTES_MAX && CODE_BYTES % BLOCK == 0);
-    const _: () = assert!(MAX_BLOCK_BYTES <= SLOT_BYTES && HEAD_BYTES % 64 == 0);
+    const _: () = assert!(MAX_BLOCK_BYTES <= SLOT_BYTES && MAX_BLOCK_BYTES <= TAIL_BYTES && HEAD_BYTES % 64 == 0);
     const _: () =
         assert!((CODE_VA | CODE_WRITE_VA | META_VA | LOOKUP_VA | GLOBAL_VA) % BLOCK as u64 == 0);
     const _: () = assert!(CODE_OFFSET % BLOCK == 0 && META_BYTES % BLOCK == 0);
@@ -1760,8 +1827,11 @@ pub mod cache {
     const _: () = assert!(INDEX + MAX_BLOCKS * 4 <= LINKS);
     const _: () = assert!(LINKS + MAX_LINKS * core::mem::size_of::<LinkRecord>() <= STEP_RECORD);
     const _: () = assert!(
-        STEP_RECORD + STEP_RECORD_BYTES <= CODE_SUMMARY
+        STEP_RECORD + STEP_RECORD_BYTES <= TAIL_RECORD
+            && TAIL_RECORD + TAIL_RECORD_BYTES <= CODE_SUMMARY
             && STEP_RECORD % core::mem::align_of::<Block>() == 0
+            && TAIL_RECORD % core::mem::align_of::<Block>() == 0
+            && core::mem::size_of::<Block>() <= TAIL_RECORD_BYTES
     );
     // The largest step record: its Block and a sites table, which lies inside one staged object (admission).
     const _: () = assert!(
@@ -2295,6 +2365,41 @@ pub fn moved_word(w: u32, from: u64, to: u64, map: impl Fn(u64) -> u64) -> Optio
     }
     Some(w & !(mask << shift) | (d as u32 & mask) << shift)
 }
+/// Shared-code plan, the private tail: the word `w` at code-area offset `from` copied to `to`, every PC-relative form
+/// (`b`, `bl`, `b.cond`, `cbz`/`cbnz`, `tbz`/`tbnz`, `adr`, a literal load) re-encoded to reach `map` of its target (a
+/// target inside the copied code moves with it, so its word is unchanged); any other word unchanged. `None`: an `adrp`,
+/// or a target out of the form's reach.
+pub fn tail_word(w: u32, from: u64, to: u64, map: impl Fn(u64) -> u64) -> Option<u32> {
+    // (shift, bits, scale): the immediate's place, width and unit (an `adr`'s is in bytes, split in two fields).
+    let (shift, bits, scale) = match w {
+        w if w & 0x7c00_0000 == 0x1400_0000 => (0, 26, 4),
+        w if w & 0xff00_0000 == 0x5400_0000 => (5, 19, 4),
+        w if w & 0x7e00_0000 == 0x3400_0000 => (5, 19, 4),
+        w if w & 0x7e00_0000 == 0x3600_0000 => (5, 14, 4),
+        w if w & 0x3b00_0000 == 0x1800_0000 => (5, 19, 4),
+        w if w & 0x9f00_0000 == 0x1000_0000 => (0, 21, 1),
+        w if w & 0x9f00_0000 == 0x9000_0000 => return None,
+        w => return Some(w),
+    };
+    let mask = (1u32 << bits) - 1;
+    let field = if scale == 1 { (w >> 5 & 0x7_ffff) << 2 | w >> 29 & 3 } else { w >> shift & mask };
+    let imm = ((field << (32 - bits)) as i32 >> (32 - bits)) as i64 * scale;
+    let t = map(from.wrapping_add(imm as u64));
+    let d = t.wrapping_sub(to) as i64;
+    if d % scale != 0 {
+        return None;
+    }
+    let d = d / scale;
+    if d < -(1 << (bits - 1)) || d >= 1 << (bits - 1) {
+        return None;
+    }
+    let d = d as u32 & mask;
+    Some(if scale == 1 {
+        w & !(0x6000_0000 | 0x7_ffff << 5) | (d & 3) << 29 | (d >> 2) << 5
+    } else {
+        w & !(mask << shift) | d << shift
+    })
+}
 /// M2 task 4: the end of an x87 run (fexc `FexcX87RunEnd`): the run's flags from FPSR into the x87 exception word, FPCR back,
 /// FPSR and the run byte cleared.
 pub const RUN_END: [u32; 9] =
@@ -2654,8 +2759,8 @@ pub mod probe {
         }
     }
     /// The resume after an interrupt that asks nothing of generated code (a spurious INTID, a sample bell; the resident's
-    /// `resume_interrupted`): with a stop wanted, the word whose block is armed again ([`returns_to`]: never a probe, where no
-    /// block is and the arm would fail); `None` when no stop is wanted.
+    /// `resume_interrupted`): with a stop wanted, the word whose block the tail is built from ([`returns_to`]: never a
+    /// probe, where no block is); `None` when no stop is wanted.
     pub fn rearm_at(stop_wanted: bool, pc: u64, x0: u64, d0: u64) -> Option<u64> {
         stop_wanted.then(|| returns_to(pc, x0, d0))
     }
@@ -4014,8 +4119,8 @@ pub mod stop {
     pub const BAD_LINK: u64 = 9;
     /// The host parked the vCPU ([`super::REPLY_PARK`]).
     pub const PARKED: u64 = 10;
-    /// A stop that is not one: an IRQ outside generated code or in a dead block, a [`super::STOP_WORD`] trap at a word
-    /// the resident did not patch, or an armed patch record whose words do not hold the stop word.
+    /// A stop that is not one: an IRQ outside generated code, or a [`super::STOP_WORD`] trap outside the tail or at a word
+    /// of it that is no exit.
     pub const BAD_STOP: u64 = 11;
     /// A system instruction whose form or operand value the resident does not implement; nothing of it was executed.
     pub const UNSUPPORTED_SYSTEM: u64 = 12;
@@ -4242,10 +4347,11 @@ pub struct State {
     pub steps: u64,
     /// Peers asked to drop their writable shadows of a page this vCPU marked for a block (and waited for).
     pub shootdowns: u64,
-    /// A doorbell asked for a stop that is not yet taken (its block's exits are patched; [`super::STOP_WORD`]).
+    /// A doorbell asked for a stop that is not yet taken (the vCPU runs in the tail, whose exits stop; [`super::STOP_WORD`]).
     pub stop_wanted: u64,
-    /// Stops taken, and where: at once (interrupted at a block's first word; in the dispatcher; in L1), at a patched
-    /// exit, or at a resident entry made at a block boundary while armed (linker, dispatcher miss, step, halt).
+    /// Stops taken, and where: at once (interrupted at a block's first word; in the dispatcher; in L1), at an exit (a
+    /// tail's stop word, or a doorbell at an exit word), or at a resident entry made at a block boundary while one is
+    /// wanted (linker, dispatcher miss, step, halt).
     pub stops: u64,
     pub stops_entry: u64,
     pub stops_dispatch: u64,
@@ -4253,8 +4359,8 @@ pub struct State {
     pub stops_l1: u64,
     pub stops_exit: u64,
     pub stops_resident: u64,
-    /// Blocks armed by a doorbell; doorbells that found the stop already armed (merged into it); doorbells that
-    /// interrupted the step block.
+    /// Stops a doorbell asked for inside a block (a tail built, or the step block or the fallback step left to take it);
+    /// doorbells that found a stop already wanted (merged into it); doorbells that interrupted the step block.
     pub arms: u64,
     pub merged: u64,
     pub irqs_step: u64,
@@ -4948,6 +5054,73 @@ mod tests {
         assert!(links_full(cap - super::MAX_LINK_POINTS + 1, cap));
         assert_eq!(reclaim_floor(cap), 12 * 1024);
         assert!(!links_full(0, MIN_LINK_CAP));
+    }
+
+    /// Shared-code plan chunk 3: the tail's encoder. Every PC-relative form whose target is inside the copy keeps its word;
+    /// a target outside is reached from the tail (a probe in the head, a word of the hot copy mapped to the tail's), out of
+    /// reach refused; `adrp` refused; anything else unchanged.
+    #[test]
+    fn tail_word_moves_every_pc_relative_form() {
+        let (code, size, tail) = (0x2_0000u64, 0x100u64, cache::TAIL_SLOT as u64);
+        let inside = |t: u64| if t >= code && t < code + size { tail + (t - code) } else { t };
+        // The target `w` at `at` names, by the same decode (b, bl, b.cond, cbz, tbz, adr, ldr literal).
+        let target = |w: u32, at: u64| -> u64 {
+            let sx = |v: u32, bits: u32| ((v << (32 - bits)) as i32 >> (32 - bits)) as i64;
+            let d = match w {
+                w if w & 0x7c00_0000 == 0x1400_0000 => sx(w & 0x3ff_ffff, 26) * 4,
+                w if w & 0xff00_0000 == 0x5400_0000 || w & 0x7e00_0000 == 0x3400_0000 || w & 0x3b00_0000 == 0x1800_0000 => {
+                    sx(w >> 5 & 0x7_ffff, 19) * 4
+                }
+                w if w & 0x7e00_0000 == 0x3600_0000 => sx(w >> 5 & 0x3fff, 14) * 4,
+                w if w & 0x9f00_0000 == 0x1000_0000 => sx((w >> 5 & 0x7_ffff) << 2 | w >> 29 & 3, 21),
+                _ => panic!("{w:#x}"),
+            };
+            at.wrapping_add(d as u64)
+        };
+        let o = 0x10u64;
+        let (from, to) = (code + o, tail + o);
+        // (form, its immediate's encoder): each to a word 0x40 bytes further (inside) and to a probe in the head (outside).
+        let forms: [(u32, fn(i64) -> u32); 9] = [
+            (0x1400_0000, |d| (d / 4) as u32 & 0x3ff_ffff),                   // b
+            (0x9400_0000, |d| (d / 4) as u32 & 0x3ff_ffff),                   // bl
+            (0x5400_0001, |d| ((d / 4) as u32 & 0x7_ffff) << 5),              // b.ne
+            (0xb400_0003, |d| ((d / 4) as u32 & 0x7_ffff) << 5),              // cbz x3
+            (0x3760_0000, |d| ((d / 4) as u32 & 0x3fff) << 5),                // tbnz w0, #12
+            (0x5800_0001, |d| ((d / 4) as u32 & 0x7_ffff) << 5),              // ldr x1, literal
+            (0x1c00_0002, |d| ((d / 4) as u32 & 0x7_ffff) << 5),              // ldr s2, literal
+            (0x1000_0000, |d| (d as u32 & 3) << 29 | ((d >> 2) as u32 & 0x7_ffff) << 5), // adr x0
+            (0x1000_0005, |d| (d as u32 & 3) << 29 | ((d >> 2) as u32 & 0x7_ffff) << 5), // adr x5
+        ];
+        let probe = cache::PROBES as u64 + 0x80;
+        for (form, imm) in forms {
+            let w = form | imm(0x40);
+            assert_eq!(tail_word(w, from, to, inside), Some(w), "{w:#x} inside");
+            let tbz = form & 0x7e00_0000 == 0x3600_0000;
+            let w = form | imm(probe as i64 - from as i64);
+            if tbz {
+                // (A `tbz` reaches 32 KiB: the head is out of its reach from the block, its tail word too far as well.)
+                continue;
+            }
+            let t = tail_word(w, from, to, inside).unwrap_or_else(|| panic!("{w:#x} to the head"));
+            assert_eq!(t & !imm(-4), form & !imm(-4), "{w:#x}: the form kept");
+            assert_eq!(target(t, to), probe, "{w:#x}: the head reached from the tail");
+        }
+        // A word of the hot copy (a probing stub's `adr x0` to its return, the run end's `b`): to the tail's word for it.
+        let hot = code - 0x2000;
+        let map = |t: u64| if t >= hot && t < hot + 0x40 { tail + (t - hot) } else { inside(t) };
+        let adr = 0x1000_0000 | ((((hot + 0x24) as i64 - from as i64) >> 2) as u32 & 0x7_ffff) << 5;
+        assert_eq!(target(tail_word(adr, from, to, map).unwrap(), to), tail + 0x24);
+        let b = 0x1400_0000 | ((hot + 8).wrapping_sub(from) / 4) as u32 & 0x3ff_ffff;
+        assert_eq!(target(tail_word(b, from, to, map).unwrap(), to), tail + 8);
+        // Out of reach: a `b.cond`, `cbz` or literal to a word 2 MiB above the tail; `adrp` always.
+        let far = |t: u64| if t == from + 0x40 { tail + (4 << 20) } else { t };
+        for w in [0x5400_0001 | (0x10 << 5), 0xb400_0003 | (0x10 << 5), 0x5800_0001 | (0x10 << 5), 0x1000_0000 | (0x10 << 5)] {
+            assert_eq!(tail_word(w, from, to, far), None, "{w:#x}");
+        }
+        assert_eq!(tail_word(0x9000_0000, from, to, inside), None);
+        for w in [0x8b01_0042, 0xd400_0001, STOP_WORD, 0xd65f_03c0, 0xd61f_0000, 0xf940_0380] {
+            assert_eq!(tail_word(w, from, to, |_| 0), Some(w), "{w:#x}");
+        }
     }
 
     /// Hot/cold layout: a branch out of the moved words is re-encoded to reach the same target, one inside (or to the

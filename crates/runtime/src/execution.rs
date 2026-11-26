@@ -19,7 +19,7 @@
 use super::*;
 use crate::cache::{self, Block, Mapped};
 use core::sync::atomic::Ordering::SeqCst;
-use natemu_abi::execution::cache::fast_decline;
+use natemu_abi::execution::cache::{self as area, fast_decline, tail};
 use natemu_abi::execution::perf::SysFastDecline;
 mod compat;
 mod delivery;
@@ -2322,10 +2322,13 @@ unsafe fn enter(s: &mut State, block: &Block) -> ! {
             cache::kick(s.vcpu as usize);
         }
     }
-    // (And the `svc`-word links of any block, absolute ones' into position-independent targets included.)
-    if cache::control().pic_test == cache::PIC_TEST_SVC && s.blocks % 2 == 0 && cache::arm_svc(code)
-    {
-        s.stop_wanted = 1;
+    // (And the `svc`-word links of any block, absolute ones' into position-independent targets included: entered in a tail
+    // whose `svc` words alone stop, [`cache::tail`].)
+    if cache::control().pic_test == cache::PIC_TEST_SVC && s.blocks % 2 == 0 {
+        if let Some(t) = cache::tail(code, false) {
+            pc = t.code_va() + cache::native_offset(code, pc);
+            s.stop_wanted = 1;
+        }
     }
     // (The shadow's first word is the one entered: a test entry's too.)
     if s.shadow_entry != 0 {
@@ -2342,14 +2345,24 @@ unsafe fn enter(s: &mut State, block: &Block) -> ! {
             crate::perf::leave(c);
         }
         select_guest_space(s);
+        // Shared-code plan chunk 3, the stop tests ([`area::STOP_TEST_TAIL`]): this round's steps before its doorbell.
+        let c = cache::control();
+        let step = if c.stop_test != 0 {
+            c.stop_rounds += 1;
+            (c.stepping, c.step_left) = (area::STEPPING_TEST, 1 + c.stop_rounds % area::STOP_TEST_STEPS);
+            step_ss(true);
+            SPSR_SS | SPSR_I
+        } else {
+            0
+        };
         crate::perf::enter(crate::perf::GUEST);
-        enter_allocated(f, pc, BLOCK_SPSR | nzcv, alignment_check(&s.cpu))
+        enter_allocated(f, pc, BLOCK_SPSR | nzcv | step, alignment_check(&s.cpu))
     }
 }
 
 /// Exception capture (`kind` 1: an `svc` entry, a check stub, a stop, an abort or a trap from generated code) and the
-/// IRQ gate (3) end here. An exception from EL1 (the resident's own fault) halts at once (`unknown_abort`). Any stop
-/// armed is disarmed first ([`cache::disarm`]). The `svc` entries come from EL0: a literal exit (the linker), the
+/// IRQ gate (3) end here. An exception from EL1 (the resident's own fault) halts at once (`unknown_abort`). A software
+/// step of the resident's own ([`step_taken`]) is served first; any other entry ends one in flight. The `svc` entries come from EL0: a literal exit (the linker), the
 /// dispatcher's miss (only from its own `svc`), a division and the helpers (`X87`, `STRING`); any other `svc` is an unknown
 /// abort.
 pub unsafe fn returned(frame_ptr: *mut NativeFrame, kind: u64, esr: u64, far: u64, elr: u64) -> ! {
@@ -2359,7 +2372,7 @@ pub unsafe fn returned(frame_ptr: *mut NativeFrame, kind: u64, esr: u64, far: u6
         // rewrites it without SS and I).
         let spsr: u64;
         asm!("mrs {0}, spsr_el1", out(reg) spsr);
-        // The performance log: this entry's kind, charged from here (the disarm and a watch step included).
+        // The performance log: this entry's kind, charged from here (a watch step included).
         #[cfg(feature = "perf")]
         crate::perf::enter(match (kind, esr >> 26, (esr & 0xffff) as u16) {
             (3, ..) => crate::perf::IRQ,
@@ -2375,8 +2388,15 @@ pub unsafe fn returned(frame_ptr: *mut NativeFrame, kind: u64, esr: u64, far: u6
         if !from_el0(spsr) {
             resident_fault([esr, far, elr])
         }
-        let Some(armed) = cache::disarm() else {
-            halt_native([0, 0, frame.x[30]], stop::BAD_STOP)
+        // Shared-code plan chunk 3: a stop test's steps, or a stop's fallback ([`step_taken`]); any other entry ends them (its
+        // SPSR without the step and the IRQ mask, so a watch step is not taken for one in flight).
+        let spsr = if cache::control().stepping != 0 {
+            if esr >> 26 == fp::EC_STEP && kind != 3 {
+                step_taken(frame, elr, spsr)
+            }
+            step_end(spsr)
+        } else {
+            spsr
         };
         // PIC study stage 2 tests: the entry frame's x0 is zero again ([`enter`]).
         if cache::control().pic_test != 0 {
@@ -2399,7 +2419,7 @@ pub unsafe fn returned(frame_ptr: *mut NativeFrame, kind: u64, esr: u64, far: u6
             interrupted(frame)
         }
         if esr >> 26 == 0x3c && esr & 0xffff == u64::from(STOP_IMM) {
-            stopped(frame, elr, spsr, armed)
+            stopped(frame, elr, spsr)
         }
         if esr >> 26 != 0x15 {
             aborted(frame)
@@ -2521,14 +2541,23 @@ fn select_guest_space(s: &State) {
     tables::select(s.cpu.cpl, s.cpu.code_mode() != Some(CodeMode::Bits64));
 }
 
-/// Resumes generated code mid-block at `pc` (a division, a retried access, a split store): a stop still wanted is
-/// armed again in the block holding `pc` (the entry disarmed it).
+/// Resumes generated code mid-block at `pc` (a division, a retried access, a split store): with a stop still wanted, in
+/// the tail (shared-code plan section 5): where `pc` is already, else built from the block holding `pc` and entered at the
+/// same word; without one (no moved form) the stop's software step runs from `pc` ([`step_stop`]).
 unsafe fn resume(s: &State, frame: *const NativeFrame, pc: u64, spsr: u64) -> ! {
+    let mut pc = pc;
     if s.stop_wanted != 0 {
-        if !cache::block_at(pc).is_some_and(cache::arm) {
-            halt(s, stop::BAD_STOP)
-        }
+        let Some(b) = cache::block_at(pc) else { halt(s, stop::BAD_STOP) };
         cache::control().rearms += 1;
+        if b.flags & (cache::TAIL | cache::STEP) == 0 {
+            match cache::tail(b, true) {
+                Some(t) => {
+                    cache::control().tails[tail::AT_RESUME] += 1;
+                    pc = t.code_va() + cache::native_offset(b, pc);
+                }
+                None => unsafe { step_stop(s, frame, pc, spsr) },
+            }
+        }
     }
     post_pending(s, false);
     select_guest_space(s);
@@ -2536,21 +2565,113 @@ unsafe fn resume(s: &State, frame: *const NativeFrame, pc: u64, spsr: u64) -> ! 
     unsafe { resume_exception(frame, pc, spsr, alignment_check(&s.cpu)) }
 }
 /// Resumes generated code at `elr` after an interrupt that asks nothing of it (a spurious INTID, a sample bell), from the
-/// captured frame. A stop still wanted is armed again in the block `elr` runs in, which for a PC in a shared probe is not
-/// the probe (the code area's head holds no block, so [`resume`] would halt `BAD_STOP` there) but its store's block, found
-/// through x0 or d0 as [`interrupted`] does.
+/// captured frame. A stop still wanted is kept as [`resume`] keeps it, for the word `elr` runs on to: for a PC in a
+/// shared probe (the code area's head holds no block) its store's block's, found through x0 or d0 as [`doorbell`] does,
+/// the return moved into the tail.
 unsafe fn resume_interrupted(s: &State, frame: &NativeFrame, elr: u64, spsr: u64) -> ! {
     let d0 = u64::from_le_bytes(frame.q[0][..8].try_into().unwrap_or([0; 8]));
+    let mut elr = elr;
     if let Some(pc) = natemu_abi::execution::probe::rearm_at(s.stop_wanted != 0, elr, frame.x[0], d0) {
-        if !cache::block_at(pc).is_some_and(cache::arm) {
-            halt(s, stop::BAD_STOP)
-        }
+        let Some(b) = cache::block_at(pc) else { halt(s, stop::BAD_STOP) };
         cache::control().rearms += 1;
+        if b.flags & (cache::TAIL | cache::STEP) == 0 {
+            match cache::tail(b, true) {
+                Some(t) => {
+                    cache::control().tails[tail::AT_RESUME] += 1;
+                    elr = into_tail(elr, pc, cache::native_offset(b, pc), t);
+                }
+                None => unsafe { step_stop(s, &raw const (*shared()).captured, elr, spsr) },
+            }
+        }
     }
     post_pending(s, false);
     select_guest_space(s);
     crate::perf::enter(crate::perf::GUEST);
     unsafe { resume_exception(&raw const (*shared()).captured, elr, spsr, alignment_check(&s.cpu)) }
+}
+/// Where generated code interrupted at `elr` (`pc` the word it runs on to, at native offset `offset` of the tail `t`'s
+/// origin) resumes in the tail: at that word, or (`elr` in a shared probe, `pc` its return) where it was, the probe's
+/// return moved into the tail in the captured frame: x0 at its first word, d0 after it, both at its last two words
+/// (`fmov x0, d0; br x0`; [`natemu_abi::execution::probe::words`]).
+fn into_tail(elr: u64, pc: u64, offset: u64, t: &Block) -> u64 {
+    let to = t.code_va() + offset;
+    if pc == elr {
+        return to;
+    }
+    use natemu_abi::execution::probe;
+    let at = probe::at(elr).map_or(0, |(_, o)| o);
+    // SAFETY: the captured frame is this vCPU's, resumed from below.
+    unsafe {
+        let f = &raw mut (*shared()).captured;
+        if at == 0 || (at >= probe::BRK - 8 && at < probe::BRK) {
+            (*f).x[0] = to;
+        }
+        if at != 0 {
+            (&mut (*f).q[0])[..8].copy_from_slice(&to.to_le_bytes());
+        }
+    }
+    cache::control().tails[tail::PROBE] += 1;
+    elr
+}
+/// The fallback of a stop whose block has no tail (a word with no moved form, or the stop test's `step`): generated code
+/// runs on from `pc` by software step, IRQs masked, and each step's word is a doorbell's place again ([`step_taken`],
+/// [`doorbell`]), until one is a boundary: an exit word of the block, its entry into the resident, a block's first word or
+/// the dispatcher.
+unsafe fn step_stop(s: &State, frame: *const NativeFrame, pc: u64, spsr: u64) -> ! {
+    let c = cache::control();
+    c.stepping = area::STEPPING_STOP;
+    c.tails[tail::STEPS] += 1;
+    unsafe { step_from_frame(s, frame, pc, spsr) }
+}
+/// Resumes generated code at `pc` from `frame` for one software step ([`step_taken`] follows).
+unsafe fn step_from_frame(s: &State, frame: *const NativeFrame, pc: u64, spsr: u64) -> ! {
+    step_ss(true);
+    unsafe { write_record(record(), s) };
+    select_guest_space(s);
+    crate::perf::enter(crate::perf::GUEST);
+    unsafe { resume_exception(frame, pc, spsr | SPSR_SS | SPSR_I, alignment_check(&s.cpu)) }
+}
+const MDSCR_SS: u64 = 1;
+const SPSR_SS: u64 = 1 << 21;
+const SPSR_I: u64 = 1 << 7;
+/// MDSCR_EL1.SS on or off (MDE untouched).
+fn step_ss(on: bool) {
+    // SAFETY: debug control of this PE.
+    unsafe {
+        asm!("mrs {t}, mdscr_el1", "bic {t}, {t}, #{ss}", "orr {t}, {t}, {on}", "msr mdscr_el1, {t}", "isb",
+             t = out(reg) _, ss = const MDSCR_SS, on = in(reg) u64::from(on));
+    }
+}
+/// A resident entry other than its step while one of [`step_taken`]'s is in flight: the step ends, and the entry's saved
+/// SPSR loses the step bit and the IRQ mask the step set.
+fn step_end(spsr: u64) -> u64 {
+    cache::control().stepping = 0;
+    step_ss(false);
+    let spsr = spsr & !(SPSR_SS | SPSR_I);
+    // SAFETY: the exception being served returns through SPSR_EL1, which its handler may read again.
+    unsafe { asm!("msr spsr_el1, {0}", in(reg) spsr) };
+    spsr
+}
+/// A software step of the resident's own completed (EC 0x32 from EL0, [`cache::Control::stepping`]; `elr` the next word,
+/// the state in the captured frame): a stop test's next step, or its doorbell once its steps are done; the stop's fallback's
+/// doorbell at that word ([`step_stop`]).
+#[inline(never)]
+unsafe fn step_taken(frame: &NativeFrame, elr: u64, spsr: u64) -> ! {
+    let c = cache::control();
+    let spsr = spsr & !(SPSR_SS | SPSR_I);
+    let s = unsafe { load() };
+    if c.stepping == area::STEPPING_TEST && c.step_left & 0xffff_ffff > 1 {
+        c.step_left -= 1;
+        unsafe { step_from_frame(&s, &raw const (*shared()).captured, elr, spsr) }
+    }
+    let test = c.stepping == area::STEPPING_TEST;
+    let second = test && c.step_left & area::STEP_LEFT_SECOND != 0;
+    (c.stepping, c.step_left) = (0, 0);
+    step_ss(false);
+    if test {
+        c.tails[tail::TEST] += 1;
+    }
+    unsafe { doorbell(s, frame, elr, spsr, if test { Some(second) } else { None }) }
 }
 /// [`natemu_abi::execution::probe::returns_to`] of an interrupted `elr` with its frame's x0 and d0.
 fn probe_returns_to(frame: &NativeFrame, elr: u64) -> u64 {
@@ -2573,10 +2694,7 @@ fn taken(s: &mut State) {
 
 /// A doorbell (the IRQ gate, `gates.S` `irq_gate`; the resident runs with interrupts masked, so only generated code at
 /// EL0 is interrupted, at an instruction boundary with ELR = the next instruction): acknowledged and ended at once (one
-/// INTID per IRQ; more pending ones are taken in turn). Interrupted in the dispatcher or L1 code (the next RIP in x0,
-/// guest state in the static registers: they write only x1, x2) or at a block's first word (its entry state), the vCPU
-/// stops there at once. Inside a block, the stop is armed ([`cache::arm`]): the block runs to an exit, which traps
-/// ([`stopped`]), or into the resident, which serves the stop at its next block boundary. Anything else halts.
+/// INTID per IRQ; more pending ones are taken in turn), then served where it landed ([`doorbell`]).
 #[inline(never)] // its frame stays out of `returned` (the nested-entry stack bound)
 unsafe fn interrupted(frame: &NativeFrame) -> ! {
     let (intid, t0, elr, spsr): (u64, u64, u64, u64);
@@ -2585,12 +2703,12 @@ unsafe fn interrupted(frame: &NativeFrame) -> ! {
              i = out(reg) intid, t0 = out(reg) t0, elr = out(reg) elr, spsr = out(reg) spsr);
     }
     let mut s = unsafe { load() };
-    // A spurious INTID (1020-1023) is neither ended nor counted: generated code resumes (a stop still wanted is armed again).
+    // A spurious INTID (1020-1023) is neither ended nor counted: generated code resumes (a stop still wanted is kept).
     if intid >= 1020 {
         unsafe { resume_interrupted(&s, frame, elr, spsr) }
     }
     // EL0 sampler (`profile` builds): the sample bell is only a sample. It is recorded and ended, and generated code
-    // resumes from the frame as from a spurious INTID: no bank, no stop, no arm. A pending doorbell is its own INTID,
+    // resumes from the frame as from a spurious INTID: no bank, no stop, no tail. A pending doorbell is its own INTID,
     // taken at the `eret`.
     if crate::bell::is(intid) {
         crate::bell::sample(frame, elr, t0);
@@ -2608,8 +2726,21 @@ unsafe fn interrupted(frame: &NativeFrame) -> ! {
     c.irqs += 1;
     c.irq_sgis += u64::from(intid < 16);
     c.irq_ticks += t1 - t0;
+    s.native = [intid, 0, elr];
+    unsafe { doorbell(s, frame, elr, spsr, None) }
+}
+/// A doorbell served at `elr` (an IRQ's; a stop test's, `test` Some: whether it is its second; a step of a stop's fallback).
+/// Interrupted in the dispatcher or L1 code (the next RIP in x0, guest state in the static registers: they write only x1,
+/// x2) or at a block's first word (its entry state), the vCPU stops there at once; at an exit word of a block, there too.
+/// Inside a block (dead ones too: a writer's kill does not wait for the blocks running its page's code) the stop is
+/// wanted, and the vCPU resumes at the same word of the block's tail ([`cache::tail`]), whose exits trap ([`stopped`]),
+/// or runs on into the resident, which serves the stop at its next block boundary; a block without a tail is stepped
+/// ([`step_stop`]). In the tail already, or in the step block (whose exits all enter the resident), it only resumes.
+/// Anything else halts.
+#[inline(never)]
+unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, test: Option<bool>) -> ! {
     let bad = |mut s: State| -> ! {
-        s.native = [intid, 0, elr];
+        s.native[2] = elr;
         halt(&s, stop::BAD_STOP)
     };
     if !from_el0(spsr) {
@@ -2640,13 +2771,46 @@ unsafe fn interrupted(frame: &NativeFrame) -> ! {
     // In a page-crossing store's shared probe (`natemu_abi::execution::probe`): the block it returns to (the word after
     // the stub's split check: in x0 at the probe's first word, in d0 after it) runs on to an exit, as from inside a block.
     let pc = probe_returns_to(frame, elr);
-    let Some(b) = cache::block_at(pc).filter(|b| b.flags & cache::DEAD == 0) else {
+    let Some(mut b) = cache::block_at(pc) else {
         bad(s)
     };
+    let c = cache::control();
+    let resume = |s: &State, elr: u64| -> ! {
+        // Perf chunk 15: an inline STI later in this block sees the event and lets the resident run it (its shadow).
+        post_pending(s, false);
+        select_guest_space(s);
+        unsafe {
+            write_record(record(), s);
+            crate::perf::enter(crate::perf::GUEST);
+            resume_exception(&raw const (*shared()).captured, elr, spsr, alignment_check(&s.cpu))
+        }
+    };
+    let want = |s: &mut State| {
+        if s.stop_wanted != 0 {
+            s.merged += 1;
+        } else {
+            s.arms += 1;
+            s.stop_wanted = 1;
+        }
+    };
+    // A second doorbell in the tail (shared-code plan section 5): the PC is already in it; nothing is built.
+    if b.flags & cache::TAIL != 0 {
+        c.tails[tail::IN_TAIL] += 1;
+        want(&mut s);
+        resume(&s, elr)
+    }
+    // The stop test: every eighth round, the block is killed just before (a writer's kill, as a peer's write would).
+    if test == Some(false) && c.stop_rounds % 8 == 0 && b.flags & (cache::DEAD | cache::STEP) == 0 {
+        match cache::discard(b) {
+            Some(n) => (s.invalidations, s.unlinks) = (s.invalidations + 1, s.unlinks + n),
+            None => halt(&s, stop::BAD_LINK),
+        }
+        b = cache::block_at(pc).unwrap_or(b);
+    }
     s.irqs_step += u64::from(b.flags & cache::STEP != 0);
     // At a block's first word the vCPU stops at once, except in a block that starts with a REP string (X2): it may have
-    // been entered by its own self-link between iterations, so the stop is armed and taken at an exit, where the kind of
-    // boundary is known.
+    // been entered by its own self-link between iterations, so the stop is taken at an exit, where the kind of boundary is
+    // known.
     // Likewise at the first word of the block entered right after a shadow-setting instruction (`State::shadow_entry`):
     // the shadow was cleared at that entry, so the event is taken after at least one more instruction.
     // PIC study stage 2: a position-independent block's full entry (its `and`, x0 = its RIP; its `str`, x0 = its page
@@ -2665,42 +2829,41 @@ unsafe fn interrupted(frame: &NativeFrame) -> ! {
             1 => frame.x[0] & !0xfff | b.rip & 0xfff,
             _ => cache::running_rip(b),
         };
-        cache::control().pic_counts[natemu_abi::pic::count::ENTRY_STOPS + word] += 1;
+        c.pic_counts[natemu_abi::pic::count::ENTRY_STOPS + word] += 1;
     }
     if (elr == b.entry() || (b.flags & cache::PIC != 0 && elr < b.entry() && elr >= b.full_entry()))
         && (b.flags & cache::STEP != 0 || (!b.starts_with_rep() && s.shadow_entry != elr))
     {
         let mut s = at_once(s, entered);
         s.stops_entry += 1;
-        // The step block is entered again (see [`stopped`]).
+        // The step block is entered again (it is never cached).
         if b.flags & cache::STEP != 0 {
             take_invalidations(&mut s);
             unsafe { enter(&mut s, b) }
         }
         unsafe { dispatch(&mut s) }
     }
-    if s.stop_wanted != 0 {
-        s.merged += 1;
-    } else {
-        s.arms += 1;
-        s.stop_wanted = 1;
+    want(&mut s);
+    // The step block: its every exit enters the resident ([`cache::place_step`]), which serves the stop.
+    if b.flags & cache::STEP != 0 {
+        resume(&s, elr)
     }
-    if !cache::arm(b) {
-        bad(s)
+    let offset = cache::native_offset(b, pc);
+    // At an exit word (not from a probe: the block's word after a split check is none): the stop is there.
+    if pc == elr && exit_rip(b, offset, frame).is_some() {
+        c.tails[tail::AT_EXIT] += 1;
+        unsafe { stop_at_exit(s, frame, b, offset) }
     }
-    // Perf chunk 15: an inline STI later in this block sees the event and lets the resident run it (its shadow).
-    post_pending(&s, false);
-    select_guest_space(&s);
-    unsafe {
-        write_record(record(), &s);
-        crate::perf::enter(crate::perf::GUEST);
-        resume_exception(
-            &raw const (*shared()).captured,
-            elr,
-            spsr,
-            alignment_check(&s.cpu),
-        )
+    let Some(t) = cache::tail(b, true) else {
+        unsafe { step_stop(&s, &raw const (*shared()).captured, elr, spsr) }
+    };
+    let elr = into_tail(elr, pc, offset, t);
+    // The stop test: on odd rounds a second doorbell a few steps later, in the tail.
+    if test == Some(false) && c.stop_rounds % 2 == 1 {
+        (c.stepping, c.step_left) = (area::STEPPING_TEST, area::STEP_LEFT_SECOND | (1 + c.stop_rounds / 2 % 3));
+        unsafe { step_from_frame(&s, &raw const (*shared()).captured, elr, spsr) }
     }
+    resume(&s, elr)
 }
 /// x86 alignment checking is on (SDM Vol.3 7.15 #AC: CR0.AM, RFLAGS.AC and CPL 3), as a flag for the gates: generated
 /// code then runs with SCTLR_EL1.A, so a misaligned data access at any site takes an alignment fault before any
@@ -2710,59 +2873,48 @@ fn alignment_check(c: &Cpu) -> u64 {
     u64::from(c.alignment_check())
 }
 
-/// A precise stop at an armed exit: a [`STOP_WORD`] trap at one of the words [`cache::arm`] patched (`armed`, already
-/// restored), from EL0, in a live block or the step block. The state is the exit's (static registers, NZCV with CF
-/// inverted); RIP is the link point's target, or x0 at the computed exit's `b`. Drains and re-dispatches. Anything else
-/// halts: a stop word nobody armed is not a stop.
+/// The RIP a stop at native offset `offset` of `b` takes, if that word is one of its exits' (each link point's first word
+/// and its `svc` word, the computed exit's `b`), with the exit's state in `frame`: the link point's target at its first
+/// word; x0 at its `svc` word (the move ran) and at the computed exit.
+fn exit_rip(b: &Block, offset: u64, frame: &NativeFrame) -> Option<u64> {
+    // (PIC study: at a link point's first word, its target moved to the address the code runs for.)
+    let first = b.links.iter().find(|p| p.offset != 0 && u64::from(p.offset) == offset);
+    let svc = b.links.iter().any(|p| p.offset != 0 && cache::svc_slot(b, p) == offset);
+    match first {
+        Some(p) => Some(natemu_abi::pic::moved(p.target, b.rip, cache::running_rip(b), cache::bits32(b.context))),
+        None if svc => Some(frame.x[0]),
+        None => (b.dispatch_exit != 0 && offset == u64::from(b.dispatch_exit)).then_some(frame.x[0]),
+    }
+}
+/// A precise stop at a tail's exit: a [`STOP_WORD`] trap in the tail ([`cache::tail`]) at one of its exit words, from EL0.
+/// The state is the exit's (static registers, NZCV with CF inverted); RIP is [`exit_rip`]'s. Drains and re-dispatches.
+/// Anything else halts: a stop word anywhere else is not a stop.
 #[inline(never)] // its frame stays out of `returned` (the nested-entry stack bound)
-unsafe fn stopped(
-    frame: &NativeFrame,
-    elr: u64,
-    spsr: u64,
-    (armed, n): ([u32; cache::ARMED], usize),
-) -> ! {
+unsafe fn stopped(frame: &NativeFrame, elr: u64, spsr: u64) -> ! {
     let mut s = unsafe { load() };
-    let at = elr.wrapping_sub(cache::CODE_VA);
-    let block = cache::block_at(elr)
-        .filter(|b| b.flags & cache::DEAD == 0 && s.stop_wanted != 0 && from_el0(spsr));
-    let rip = block
-        .filter(|_| armed[..n].iter().any(|&o| u64::from(o) == at))
-        .and_then(|b| {
-            let offset = cache::native_offset(b, elr);
-            // (PIC study: at a link point's first word, its target moved to the address the code runs for; at the armed
-            // `svc` word of one linked there (checked), the move ran: x0.)
-            let first = b
-                .links
-                .iter()
-                .find(|p| p.offset != 0 && u64::from(p.offset) == offset);
-            let svc = b
-                .links
-                .iter()
-                .any(|p| p.offset != 0 && cache::svc_slot(b, p) == offset);
-            if svc {
-                cache::control().pic_counts[natemu_abi::pic::count::SVC_STOPS] += 1;
-            }
-            match first {
-                Some(p) => Some(natemu_abi::pic::moved(
-                    p.target,
-                    b.rip,
-                    cache::running_rip(b),
-                    cache::bits32(b.context),
-                )),
-                None if svc => Some(frame.x[0]),
-                None => (b.dispatch_exit != 0 && offset == u64::from(b.dispatch_exit))
-                    .then_some(frame.x[0]),
-            }
-        });
-    let Some(rip) = rip else {
+    let b = cache::block_at(elr).filter(|b| b.flags & cache::TAIL != 0 && from_el0(spsr));
+    let Some((b, offset)) = b
+        .map(|b| (b, cache::native_offset(b, elr)))
+        .filter(|&(b, offset)| exit_rip(b, offset, frame).is_some())
+    else {
         s.native = [0, 0, elr];
         halt(&s, stop::BAD_STOP)
     };
+    cache::control().tails[tail::STOPS] += 1;
+    // (PIC study: a stop at the `svc` word of a link point linked there, checked.)
+    let origin = cache::tail_origin(b);
+    if b.links.iter().any(|p| p.offset != 0 && cache::svc_slot(b, p) == offset && cache::linked_svc(origin, p)) {
+        cache::control().pic_counts[natemu_abi::pic::count::SVC_STOPS] += 1;
+    }
+    unsafe { stop_at_exit(s, frame, b, offset) }
+}
+/// The stop at exit word `offset` of `b` ([`exit_rip`]): banks the exit's state, the REP string's boundary at its
+/// self-exit (X2: between two of its iterations), and re-dispatches.
+unsafe fn stop_at_exit(mut s: State, frame: &NativeFrame, b: &Block, offset: u64) -> ! {
+    let Some(rip) = exit_rip(b, offset, frame) else { halt(&s, stop::BAD_STOP) };
     bank(&mut s.cpu, frame, frame.nzcv, true);
     s.cpu.rip = rip;
-    // At a REP string's self-exit (X2): between two of its iterations.
-    let offset = block.map_or(at, |b| cache::native_offset(b, elr));
-    if let Some(b) = block.filter(|b| b.rep_exit(offset)) {
+    if b.rep_exit(offset) {
         rep_exited(&mut s, b);
     }
     completed(&mut s);
@@ -3528,10 +3680,10 @@ fn post_pending(s: &State, entry: bool) {
 }
 /// An instruction completed: RF (an IRET's frame may set it) ends (SDM Vol.3 "RF": cleared after every instruction but
 /// IRET). Applied where the resident sees an instruction complete: a block's exit (linker, dispatcher miss or a stop in the
-/// dispatcher or L1, armed exit) and a committed system instruction; a stop at a block's entry or a fault at its first
+/// dispatcher or L1, an exit) and a committed system instruction; a stop at a block's entry or a fault at its first
 /// instruction keeps it.
 /// S4: between two iterations of a REP string (`mid_string`) the instruction has not completed: RF stays (x86 clears it
-/// only when the REP completes), while an iteration under TF owes its single-step trap ([`stepped`]).
+/// only when the REP completes), while an iteration under TF owes its single-step trap ([`step_taken`]).
 fn completed(s: &mut State) {
     if s.mid_string == 0 {
         s.cpu.rflags &= !RFLAGS_RF;
