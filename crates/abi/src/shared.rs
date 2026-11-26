@@ -7,7 +7,6 @@
 //! - [`take`]: chunks of the area, by one `fetch_add`.
 //! - [`clear`], [`bump`], [`label`], [`live`], [`kept`]: a guest-physical page's code generation and the order of a
 //!   write against a mark (plan section 6, review finding B1).
-//! - [`State`], [`link`], [`cut`]: a record's lock, its death and the links into it.
 //! - [`Barrier`]: the stop-the-world flush's request, acknowledgements and away words (plan section 8).
 //! - [`behind`]: which vCPUs have not passed through their resident since a block was synchronized (plan section 4,
 //!   review finding B2).
@@ -43,10 +42,10 @@ pub fn take(fill: &AtomicU64, chunk: u64, limit: u64) -> Option<u64> {
     (at <= limit - chunk).then_some(at)
 }
 
-/// A slot of the shared L2: {record (25 bits: a record offset / 8 in a 256 MiB span, never 0), flush epoch (15 bits),
-/// key tag (24 bits)}. 0 is empty.
-pub const RECORD_BITS: u32 = 25;
-pub const EPOCH_BITS: u32 = 15;
+/// A slot of the shared L2: {record (28 bits: a record offset / 16 in a span of up to 4 GiB, never 0), flush epoch (12
+/// bits), key tag (24 bits)}. 0 is empty.
+pub const RECORD_BITS: u32 = 28;
+pub const EPOCH_BITS: u32 = 12;
 pub const TAG_BITS: u32 = 24;
 /// Epochs before the field wraps: the flush that wraps it clears the table ([`Table::clear`]).
 pub const EPOCHS: u64 = 1 << EPOCH_BITS;
@@ -177,91 +176,17 @@ pub fn label(generation: &AtomicU32) -> u32 {
 pub fn live(generation: &AtomicU32, label: u32) -> bool {
     generation.load(SeqCst) == label
 }
-/// The last step of a placement (after the publication) and of an adoption (after the generations compared equal):
-/// the vCPU's own bit of the page (`own`) is still set, so no write cleared it since its mark. False: the block is not
-/// used (a placer sets it dead).
+/// The last check of a placement (after the bytes were read and the record written, BEFORE the publication) and of an
+/// adoption (after the generations compared equal): the vCPU's own bit of the page (`own`) is still set, so no write
+/// cleared it since its mark. False: a placer publishes nothing, an adopter does not use the block.
 ///
 /// With [`clear`] before [`bump`] this closes the race of a mark against a write (plan section 6): a store to the page
 /// after a placer read its bytes needs the mask emptied after the placer's mark, by a `clear` X followed by its `bump`.
-/// A label read before that bump is behind (not [`live`]); a label read after it was read after X, and so is this load.
+/// If X came before this load, it returns false. If after, X's bump follows the placer's [`label`]: the block is not
+/// [`live`]. The check must not come after the publication: an adopter could take the block in between and keep it
+/// (third review, B1).
 pub fn kept(mask: &AtomicU64, own: u64) -> bool {
     mask.load(SeqCst) & own != 0
-}
-
-/// A record's `state` word: [`DEAD`], [`LOCK`], and flags set after filing (`fetch_or`).
-pub struct State(pub AtomicU32);
-pub const DEAD: u32 = 1;
-pub const LOCK: u32 = 2;
-impl State {
-    /// The lock, if it is free (a linker: a link is optional, and the holder may have been descheduled by the host).
-    pub fn try_lock(&self) -> bool {
-        self.0.fetch_or(LOCK, SeqCst) & LOCK == 0
-    }
-    /// The lock (the writer that kills the record).
-    pub fn lock(&self) {
-        while !self.try_lock() {
-            core::hint::spin_loop();
-        }
-    }
-    pub fn unlock(&self) {
-        self.0.fetch_and(!LOCK, SeqCst);
-    }
-    pub fn dead(&self) -> bool {
-        self.0.load(SeqCst) & DEAD != 0
-    }
-}
-/// What [`link`] did.
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub enum Linked {
-    /// The point's word now branches to the target; `record` is on the target's inbound list.
-    Made,
-    /// Another link holds the point.
-    Taken,
-    /// The target's lock was held: no link now (the exit enters the resident again).
-    Busy,
-    /// The target is dead or not live: no link.
-    Dead,
-}
-/// Links one point into a target: claims the point (`out`: 0 to `record`, the link record's number, never 0), then under
-/// the target's lock, if the target is not dead and `live()` (its generations are its pages'), calls `write` (the word,
-/// its synchronization, and the record's `next` set to the inbound head it is given) and makes the record the head of
-/// `inbound`. A claim that makes no link is released.
-pub fn link(
-    out: &AtomicU32,
-    record: u32,
-    target: &State,
-    inbound: &AtomicU32,
-    live: impl FnOnce() -> bool,
-    write: impl FnOnce(u32),
-) -> Linked {
-    if out.compare_exchange(0, record, SeqCst, SeqCst).is_err() {
-        return Linked::Taken;
-    }
-    if !target.try_lock() {
-        out.store(0, SeqCst);
-        return Linked::Busy;
-    }
-    let made = !target.dead() && live();
-    if made {
-        write(inbound.load(SeqCst));
-        inbound.store(record, SeqCst);
-    } else {
-        out.store(0, SeqCst);
-    }
-    target.unlock();
-    if made { Linked::Made } else { Linked::Dead }
-}
-/// Kills a record (its page was written; the page's generation has moved): under its lock, sets [`DEAD`] and takes its
-/// inbound list; `restore` is called with each link record on it (it restores the source's word, clears the source's
-/// `out`, and returns the record's `next`). After it no link enters the record and none will be made.
-pub fn cut(target: &State, inbound: &AtomicU32, mut restore: impl FnMut(u32) -> u32) {
-    target.lock();
-    target.0.fetch_or(DEAD, SeqCst);
-    let mut r = inbound.swap(0, SeqCst);
-    while r != 0 {
-        r = restore(r);
-    }
-    target.unlock();
 }
 
 /// The vCPUs (bits) other than `me`, of the first `synced.len()`, that have not passed through their resident since

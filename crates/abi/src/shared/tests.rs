@@ -90,10 +90,10 @@ fn chunks_never_overlap_and_the_area_ends() {
 
 #[test]
 fn slot_fields_round_trip_and_the_epoch_wraps() {
-    let s = slot(0x1ff_ffff, 5, 0xab_cdef);
+    let s = slot(0xfff_ffff, 5, 0xab_cdef);
     assert_eq!(
         (slot_record(s), slot_epoch(s), slot_tag(s)),
-        (0x1ff_ffff, 5, 0xab_cdef)
+        (0xfff_ffff, 5, 0xab_cdef)
     );
     assert_ne!(slot(1, 0, 0), 0);
     assert_eq!(slot_epoch(slot(1, EPOCHS + 3, 0)), 3);
@@ -282,13 +282,17 @@ struct Page {
     /// for them to clear after setting its code bit.
     writable: AtomicU64,
 }
-/// The order of a write's two steps, and whether the last check is made: the plan's protocol and the first draft's.
+/// The order of a write's two steps, and where the last check is: the plan's protocol, the first draft's (first review,
+/// B1) and the second's (third review, B1).
 #[derive(Clone, Copy, PartialEq)]
 enum Protocol {
-    ClearThenBumpWithLastCheck,
-    Draft, // bump, then clear; a block is judged by its generation alone
+    Plan,      // clear, then bump; the placer's bit check before its publication
+    Draft,     // bump, then clear; a block is judged by its generation alone
+    LateCheck, // clear, then bump; the placer's bit check after its publication
 }
 use Protocol::*;
+/// A block: the generation it was labelled with and the bytes it was made from.
+type Made = Option<(u32, u64)>;
 impl Page {
     fn mark(&self, own: u64) {
         self.mask.fetch_or(own, SeqCst);
@@ -311,62 +315,80 @@ impl Page {
     fn may_store(&self) -> bool {
         self.mask.load(SeqCst) == 0
     }
-    /// The block a placer made from (`label`, `content`) is usable.
-    fn usable(&self, p: Protocol, own: u64, label: u32) -> bool {
-        live(&self.generation, label) && (p == Draft || kept(&self.mask, own))
+    /// The writer's install and store: it stores only if no code bit is set; otherwise it takes the write path again.
+    fn store(&self, p: Protocol) {
+        while !self.may_store() {
+            self.written_first(p);
+            self.written_second(p);
+        }
+        self.content.fetch_add(1, SeqCst);
+    }
+    /// The placer's steps after its mark: label, bytes, and (Plan) the check; `None`: nothing to publish.
+    fn place(&self, p: Protocol, own: u64) -> Made {
+        let made = (label(&self.generation), self.content.load(SeqCst));
+        (p != Plan || kept(&self.mask, own)).then_some(made)
+    }
+    /// An adopter (already marked) takes a published block: generations equal, then its own bit.
+    fn adopt(&self, p: Protocol, own: u64, published: Made) -> Made {
+        published
+            .filter(|&(l, _)| live(&self.generation, l) && (p == Draft || kept(&self.mask, own)))
+    }
+    fn stale(&self, held: Made) -> bool {
+        held.is_some_and(|(l, bytes)| {
+            live(&self.generation, l) && bytes != self.content.load(SeqCst)
+        })
     }
 }
-/// Review finding B1 as a fixed schedule: the placer marks between the writer's two steps. Returns whether a block of
-/// the old bytes is usable after the store.
-fn b1_schedule(p: Protocol) -> bool {
+/// First review, B1: the placer marks between the writer's two steps. Whether the placer holds a live block of old bytes.
+fn first_b1(p: Protocol) -> bool {
     let page = Page::default();
-    let own = 1;
-    page.written_first(p); // the writer's first step
-    page.mark(own); // the placer marks ...
-    let l = label(&page.generation); // ... reads the generation ...
-    let bytes = page.content.load(SeqCst); // ... and the bytes, which are still the old ones
-    page.written_second(p); // the writer's second step
-    // The writer's install: it stores only if no code bit is set; otherwise it takes the write path again.
-    while !page.may_store() {
-        page.written_first(p);
-        page.written_second(p);
-    }
-    page.content.fetch_add(1, SeqCst); // the store
-    // The placer publishes, then decides.
-    page.usable(p, own, l) && bytes != page.content.load(SeqCst)
+    page.written_first(p);
+    page.mark(1);
+    let made = page.place(p, 1); // (the bytes are still the old ones)
+    page.written_second(p);
+    page.store(p);
+    // A late check drops the placer's own use; Plan checked already; Draft never checks.
+    let held = made.filter(|_| p != LateCheck || kept(&page.mask, 1));
+    page.stale(held)
 }
-/// The other half: the placer marked before the writer's first step and reads the generation after its second.
-fn late_label_schedule(p: Protocol) -> bool {
+/// Third review, B1: mark; the write's clear and bump; the placer's label and bytes (old: the store has not been made);
+/// the store; the publication; an adopter; and only then a late check. Whether the adopter holds a live block of old bytes.
+fn third_b1(p: Protocol) -> bool {
     let page = Page::default();
-    let own = 1;
-    page.mark(own);
+    page.mark(1);
     page.written_first(p);
     page.written_second(p);
-    let l = label(&page.generation);
-    let bytes = page.content.load(SeqCst);
+    let (l, bytes) = (label(&page.generation), page.content.load(SeqCst));
     assert!(page.may_store());
-    page.content.fetch_add(1, SeqCst);
-    page.usable(p, own, l) && bytes != page.content.load(SeqCst)
+    page.content.fetch_add(1, SeqCst); // the store
+    // The placer's check, where the protocol has it before the publication.
+    let published = (p != Plan || kept(&page.mask, 1)).then_some((l, bytes));
+    page.mark(2);
+    let adopted = page.adopt(p, 2, published);
+    // (A late check now makes the placer give its block up; nothing tells the adopter.)
+    page.stale(adopted)
 }
 #[test]
-fn a_mark_between_a_writes_steps_leaves_no_stale_block() {
-    assert!(!b1_schedule(ClearThenBumpWithLastCheck));
-    assert!(!late_label_schedule(ClearThenBumpWithLastCheck));
-    // The first draft's order (the review's B1): the block of the old bytes stays usable for good. Shown so the two
-    // checks above are known to be able to fail.
-    assert!(b1_schedule(Draft));
+fn a_write_racing_a_placement_leaves_no_stale_block() {
+    assert!(!first_b1(Plan) && !third_b1(Plan));
+    // The earlier protocols, shown so the checks above are known to be able to fail: the first draft leaves the
+    // placer's own block stale and live; a check after the publication leaves an adopter's.
+    assert!(first_b1(Draft));
+    assert!(third_b1(LateCheck));
+    assert!(!first_b1(LateCheck)); // (the late check does save the placer itself)
 }
 
-/// The same on threads: placers and writers race for a few steps, then everything stops and every block a placer
-/// kept, labelled with the page's final generation, must be of the page's final content.
+/// The same on threads: placers, adopters and writers race for a few steps, then everything stops and every block a
+/// placer published or an adopter took, labelled with the page's final generation, must be of the page's final content.
 #[test]
-fn no_kept_block_of_the_final_generation_is_stale() {
+fn no_block_of_the_final_generation_is_stale() {
     const ROUNDS: usize = 3000;
-    let mut kept_blocks = 0;
+    let mut held = 0;
     for round in 0..ROUNDS {
         let page = Page::default();
+        let published = AtomicU64::new(0);
         let blocks: Vec<Vec<(u32, u64)>> = thread::scope(|s| {
-            let page = &page;
+            let (page, published) = (&page, &published);
             for w in 0..2u64 {
                 s.spawn(move || {
                     let bit = 1 << w;
@@ -385,7 +407,7 @@ fn no_kept_block_of_the_final_generation_is_stale() {
                     }
                 });
             }
-            let hs: Vec<_> = (0..2u64)
+            let hs: Vec<_> = (0..4u64)
                 .map(|v| {
                     s.spawn(move || {
                         let own = 1 << v;
@@ -397,10 +419,18 @@ fn no_kept_block_of_the_final_generation_is_stale() {
                             while page.writable.load(SeqCst) != 0 {
                                 core::hint::spin_loop(); // the shootdown: no writable shadow is left
                             }
-                            let l = label(&page.generation);
-                            let bytes = page.content.load(SeqCst);
-                            if kept(&page.mask, own) {
-                                mine.push((l, bytes));
+                            if v < 2 {
+                                // A placer.
+                                if let Some((l, bytes)) = page.place(Plan, own) {
+                                    mine.push((l, bytes));
+                                    published.store(u64::from(l) << 32 | (bytes + 1), SeqCst);
+                                }
+                            } else {
+                                // An adopter of the last block published.
+                                let at = published.load(SeqCst);
+                                let block =
+                                    (at != 0).then(|| ((at >> 32) as u32, (at & 0xffff_ffff) - 1));
+                                mine.extend(page.adopt(Plan, own, block));
                             }
                         }
                         mine
@@ -411,107 +441,14 @@ fn no_kept_block_of_the_final_generation_is_stale() {
         });
         let (g, c) = (page.generation.load(SeqCst), page.content.load(SeqCst));
         for (l, bytes) in blocks.into_iter().flatten() {
-            kept_blocks += 1;
+            held += 1;
             assert!(
                 l != g || bytes == c,
                 "round {round}: a block of content {bytes} is live at content {c}"
             );
         }
     }
-    assert!(kept_blocks > ROUNDS);
-}
-
-/// Linkers and a writer that kills the targets one by one: once a target is cut no word names it, and at the end
-/// (every target dead) no word is linked and no point is claimed.
-#[test]
-fn after_a_cut_no_link_names_the_target_and_none_is_made() {
-    const SOURCES: usize = 64;
-    const TARGETS: usize = 8;
-    let (word, out, next) = (words32(SOURCES), words32(SOURCES), words32(SOURCES));
-    let states: Vec<State> = (0..TARGETS).map(|_| State(AtomicU32::new(0))).collect();
-    let inbound = words32(TARGETS);
-    let cut_done = words32(TARGETS);
-    let (made, refused, done) = (
-        AtomicUsize::new(0),
-        AtomicUsize::new(0),
-        AtomicBool::new(false),
-    );
-    let tries = AtomicUsize::new(0);
-    thread::scope(|s| {
-        for id in 0..3u64 {
-            let (word, out, next, states, inbound, cut_done, made, refused, done, tries) = (
-                &word, &out, &next, &states, &inbound, &cut_done, &made, &refused, &done, &tries,
-            );
-            s.spawn(move || {
-                let mut rng = Rng(9 + id);
-                while !done.load(SeqCst) {
-                    let (src, t) = (rng.below(SOURCES), rng.below(TARGETS));
-                    let was_cut = cut_done[t].load(SeqCst) != 0;
-                    tries.fetch_add(1, SeqCst);
-                    let l = link(
-                        &out[src],
-                        src as u32 + 1,
-                        &states[t],
-                        &inbound[t],
-                        || true,
-                        |head| {
-                            next[src].store(head, SeqCst);
-                            word[src].store(t as u32 + 1, SeqCst);
-                        },
-                    );
-                    match l {
-                        Linked::Made => {
-                            assert!(!was_cut, "a link into a target cut before the attempt");
-                            made.fetch_add(1, SeqCst);
-                        }
-                        Linked::Dead => {
-                            refused.fetch_add(1, SeqCst);
-                        }
-                        Linked::Taken | Linked::Busy => {}
-                    }
-                }
-            });
-        }
-        let (word, out, next, states, inbound, cut_done, tries) =
-            (&word, &out, &next, &states, &inbound, &cut_done, &tries);
-        let (refused, done) = (&refused, &done);
-        s.spawn(move || {
-            for t in 0..TARGETS {
-                // (Sources linked to a live target stay linked: the cuts are paced by attempts, not by links made.)
-                while tries.load(SeqCst) < 20_000 * (t + 1) {
-                    core::hint::spin_loop();
-                }
-                cut(&states[t], &inbound[t], |r| {
-                    let src = r as usize - 1;
-                    assert_eq!(word[src].load(SeqCst), t as u32 + 1);
-                    word[src].store(0, SeqCst);
-                    let n = next[src].load(SeqCst);
-                    out[src].store(0, SeqCst);
-                    n
-                });
-                cut_done[t].store(1, SeqCst);
-                assert!(word.iter().all(|w| w.load(SeqCst) != t as u32 + 1));
-            }
-            // Let the linkers try the dead targets for a while.
-            let refused_then = refused.load(SeqCst);
-            while refused.load(SeqCst) < refused_then + 1000 {
-                core::hint::spin_loop();
-            }
-            done.store(true, SeqCst);
-        });
-    });
-    assert!(made.load(SeqCst) > SOURCES);
-    assert!(
-        word.iter()
-            .chain(&out)
-            .chain(&inbound)
-            .all(|w| w.load(SeqCst) == 0)
-    );
-    assert!(
-        states
-            .iter()
-            .all(|s| s.dead() && s.0.load(SeqCst) & LOCK == 0)
-    );
+    assert!(held > ROUNDS);
 }
 
 #[test]
