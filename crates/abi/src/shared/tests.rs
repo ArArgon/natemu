@@ -388,6 +388,7 @@ fn after_a_cut_no_link_names_the_target_and_none_is_made() {
             });
         }
         let (word, out, next, states, inbound, cut_done, tries) = (&word, &out, &next, &states, &inbound, &cut_done, &tries);
+        let (refused, done) = (&refused, &done);
         s.spawn(move || {
             for t in 0..TARGETS {
                 // (Sources linked to a live target stay linked: the cuts are paced by attempts, not by links made.)
