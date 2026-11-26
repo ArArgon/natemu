@@ -165,6 +165,14 @@ Perf chunk 11 (natemu only):
   points through 168 pages above 4 GiB), about 30 of the K1 run's 35 minutes. Three passes per phase: as placed; after CPU (i - 1) % N rewrote one of its pages; after a page remapped with a CR3
   reload; back with INVLPG: every pass counts exactly, the area filled without a flush, and each fill cost at most two
   passes over it (`reclaims` at most 1 + 4 links / capacity).
+- `regions` (shared-code plan chunk 2; natemu only, `NATEMU_PIC=off`): a code area of two regions (`--code-cache` above one
+  region's worth) with a test fill of REGION_CAP bytes a region (NATEMU_REGION_CAP), and a chain of RG pages of 2048 `jz $+2`
+  that fills region 0 and goes on in region 1, ending in a tail placed there: an 8-byte store across a page (its shared
+  probe, reached through region 1's alias of the head) and `jmp r13` (the dispatcher through that alias: a miss, then L1
+  hits); the tail's frame is mapped again at the next page and run there too, a copy placed in region 1 (its computed exit
+  and probe pointed again, the reuse check comparing them). Three passes: the count and the stored value exact, the fill
+  point in region 1, links into the other region made checked (through the dispatcher) and counted (`k1.regions` =
+  [regions, the fill point's, far links]; `k1.pic[28]`, checked links), copies made, no flush but the driver's first.
 - `counts`: `cr3-switch` at K and 2K rounds on 1 vCPU: the resident's translation requests and the host's compiles must
   not grow with the rounds (K1: a CR3 load keeps translations); with `--base-host/--base-runtime` the same counts for
   another build (before K1) are reported beside them.
@@ -408,6 +416,7 @@ def bodies(k, i=0, n=1):
         **chunk_bodies(k, i, n),
         **relink_bodies(k, i, n),
         'link-full': full_body(i, n),
+        'regions': regions_body(i),
         # Perf chunk 12: four rounds, each arming a new instruction breakpoint at an address never run (the DR7 write
         # flushes the cache: blocks are numbered from 0 again) and then making three linked calls to V; odd rounds first
         # run CLI, a kept record with a number and no code, so every block after it has the same code address as in the
@@ -632,7 +641,7 @@ PIC_MIN = {'pic-two': (2, 1, 1), 'pic-fork': (1, 0, 1), 'pic-invlpg': (1, 0, 1),
 # `pic-user` shares nothing (SHARES).
 PIC_COUNT = {'pic-gmap': [(27, 1, None)], 'pic-user': [(25, 0, 0)]}
 # The resident's NATEMU_PIC per program (else the program driver's `all`).
-PIC_ENV = {'link-full': 'off', 'pic-user': 'user', 'probe-copy': 'off'}
+PIC_ENV = {'link-full': 'off', 'pic-user': 'user', 'probe-copy': 'off', 'regions': 'off'}
 # Split-check plan step A (module docstring): PB at offset 0 of RL; the bytes it stores (8 at d + PB_8, 16 at d + PB_16).
 PROBE = ('probe-copy', 'probe-share')
 PB_8, PB_16 = 0x5ffc, 0x7ff8
@@ -978,6 +987,37 @@ def set_link_cap(cap):
 set_link_cap(LINK_CAP)
 FC, FWC, FC2, FE = 0x9000, 0xa000, 0xb000, 0xc000
 FULL_CODE = ['--code-cache', str(96 << 20)]  # 2 * 2048 * FM + blocks of FEX code: more than the default 16 MiB
+
+
+# Regions (`regions`, natemu only; module docstring). The program's blocks (the 4096 of RG = 2 pages, the tail and the glue)
+# take 462 KiB of code with their hot copies, 272 KiB at block size 1 (system case `k1-regions`, M3, November 26: `k1.used[0]`
+# less the head with everything in region 0): more than one region's test fill and less than two, so the fill ends in
+# region 1, the row's last region, where a head branch that left for a region above would fault. A change of the
+# translation's size by a third either way needs these again (the case then fails on `k1.regions` or on a flush).
+RG = 2
+REGION_CAP = {False: 320 << 10, True: 192 << 10}   # by block size 1
+REGIONS_CODE = ['--code-cache', str(192 << 20)]   # above one region's worth (128 MiB less the head): a row of two
+RG_STORE = 0x5ffc                 # the tail's 8-byte store, across the CPU's pages d + 0x5000 | 0x6000
+RG_VALUE = 0x1122334455667700
+
+
+def regions_body(i):
+    d = P.SYS_D(i)
+    return (f'    jmp .over\n.run:\n    lea r13, [rel .back]\n    mov rax, {HIGH:#x}\n    jmp rax\n.back:\n    ret\n'
+            f'.again:\n    lea r13, [rel .back]\n    mov rax, {HIGH + (RG + 1) * 0x1000:#x}\n    jmp rax\n.over:\n'
+            f'    xor ebx, ebx\n    mov ecx, 3\n.g0:\n    call .run\n    call .again\n    dec ecx\n    jnz .g0\n    mov r8, rbx\n    mov r9, [{d + RG_STORE:#x}]\n')
+
+
+def regions_memory(i):
+    d = P.SYS_D(i)
+    base = P.SYS_T(i, 0)
+    q = lambda at, value: {'addr': f'0x{at:x}', 'data': value.to_bytes(8, 'little').hex(), 'capture': False}
+    tables = [q(base + 8 * (HIGH >> 39 & 511), (base + 0x5000) | 0x27), q(base + 0x5000 + 8 * (HIGH >> 30 & 511), (base + 0x6000) | 0x27),
+              q(base + 0x6000 + 8 * (HIGH >> 21 & 511), (base + 0x7000) | 0x27)]
+    ptes = ((d + FC) | P.LEAF).to_bytes(8, 'little') * RG + ((d + FE) | P.LEAF).to_bytes(8, 'little') * 2   # (the tail, and again)
+    tail = P.asm(f'inc ebx\nmov rax, {RG_VALUE:#x}\nadd rax, rbx\nmov rdi, {d + RG_STORE:#x}\nmov [rdi], rax\njmp r13')
+    return tables + [{'addr': f'0x{high_leaf(i, 0, HIGH):x}', 'data': ptes.hex(), 'capture': False},
+                     {'addr': f'0x{d + FC:x}', 'data': (b'\x74\x00' * 2048).hex()}, {'addr': f'0x{d + FE:x}', 'data': tail.hex()}]
 
 
 def full_body(i, n):
@@ -1655,6 +1695,7 @@ EITHER = {
     'l1-dup': lambda i, k: {'r8': {k}, 'r9': {2 * k}, 'r10': {2 * k}, 'r12': {k}},
     'l1-dup-x': lambda i, k: {'r8': {k}, 'r9': {2 * k}, 'r10': {2 * k}, 'r12': {2 * k}},
     'link-full': {'r8': {3}, 'r9': {6}, 'r10': {12}, 'r12': {6}},
+    'regions': {'r8': {6}, 'r9': {RG_VALUE + 6}},
     'hint-reset': {'r8': {12}},
     **{n: PAGE_VALUES_ON.get(n, PAGE_VALUES[n]) for n in PAGE_PROGRAMS},
     **{n: CHUNK_VALUES[n] for n in CHUNK_VALUES},
@@ -1709,7 +1750,7 @@ def program(name, n, k):
         out['memory'] += P.sys_tables(i, 0, n, a) + tb + [
             P.zero(d, 0x1000), {'addr': f'0x{d + F1:x}', 'data': CODE(1).hex()}, {'addr': f'0x{d + F2:x}', 'data': CODE(2).hex()},
             {'addr': f'0x{d + 0x3ffe:x}', 'data': 'b800'}, dict(P.zero(d + P.SAVE, 8), capture=False)] + (extra + links_memory(name, i, n) + (reuse_memory(name, i) if name in REUSE or name in POOL or name in ('l1-pic', 'miss-pic', 'indirect-sites', 'probe-share') else [])
-            + (full_memory(i) if name == 'link-full' else []) + (l1_memory(name, i) if name in L1_ALL or name in CHUNK_MISS else []) + chunk_memory(name, i, n) + relink_memory(name, i)
+            + (full_memory(i) if name == 'link-full' else []) + (regions_memory(i) if name == 'regions' else []) + (l1_memory(name, i) if name in L1_ALL or name in CHUNK_MISS else []) + chunk_memory(name, i, n) + relink_memory(name, i)
             + (page_memory(name, i) if name in PAGE_PROGRAMS else []))
     return out
 
@@ -2063,7 +2104,8 @@ def run(a, prog, extra, host=None, runtime=None, tag='', check=True, page_mode=N
     pooled = prog['name'][3:].split('@')[0] in POOL
     work = a.out / 'work' / f"{prog['name']}{tag}{'-1' if extra else ''}{'' if check else '-nocheck'}"
     full = prog['name'].startswith('k1-link-full@')
-    options = FULL_CODE if full else []
+    regions = prog['name'].startswith('k1-regions@')
+    options = FULL_CODE if full else REGIONS_CODE if regions else []
     if pooled:   # the template pool: the host publishes, the residents look in it (one answer map for the CPUs)
         options = options + ['--pool']
     # PIC study stage 3: link-full's one frame at FM addresses would be one shared translation linked once; the record
@@ -2071,6 +2113,9 @@ def run(a, prog, extra, host=None, runtime=None, tag='', check=True, page_mode=N
     mode = PIC_ENV.get(prog['name'][3:].split('@')[0])
     env = dict(os.environ, **({'NATEMU_PIC': mode} if mode else {}))
     env.pop('NATEMU_LINK_CAP', None)   # (an inherited export must not shrink the full size, or any other program)
+    env.pop('NATEMU_REGION_CAP', None)
+    if regions:
+        env['NATEMU_REGION_CAP'] = str(REGION_CAP[bool(extra)])
     for var in ('NATEMU_POOL_RING_KB', 'NATEMU_POOL_INDEX_SLOTS', 'NATEMU_POOL_LOOKUP'):
         env.pop(var, None)
     if pooled:
@@ -2223,6 +2268,15 @@ def main():
                     links = c['stats']['links'] + c['stats']['k1'].get('relink', {}).get('relinked', 0)   # (a relink makes a link too)
                     if not (links > CAP and count >= 1 and count <= 1 + 4 * links // CAP and flushes == 1):
                         problems.append(f'cpu{v} links {links}, full {count} times (at most {1 + 4 * links // CAP}; capacity {CAP}), flushes {flushes}')
+                # Regions: the row is two regions, the fill ended in the second, links into the other region were met and made
+                # checked (natemu_abi::pic::count CHECKED_LINKS: with NATEMU_PIC=off no other link is), the tail's alias was a
+                # copy, and nothing flushed (the tail and the blocks after it were placed last: in region 1).
+                for v, c in enumerate(out['cpus'] if out and name == 'regions' else []):
+                    k1 = c['stats']['k1']
+                    row, at, far = k1['regions']
+                    if (row, at) != (2, 1) or far < 1 or k1['pic'][28] < 1 or k1['reuse']['copies'] < 1 or c['stats']['flushes'] != 1:
+                        problems.append(f"cpu{v} regions {[row, at, far]} (want 2 regions, the fill point in region 1, far links), checked links {k1['pic'][28]}, "
+                                        f"copies {k1['reuse']['copies']}, flushes {c['stats']['flushes']}, code used {k1['used'][0]:#x}")
                 seen = {}
                 if out and name in EITHER:
                     for v, c in enumerate(out['cpus']):

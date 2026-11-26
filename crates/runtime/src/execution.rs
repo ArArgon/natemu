@@ -103,8 +103,9 @@ const BLOCK_SPSR: u64 = 0x340;
 fn from_el0(spsr: u64) -> bool {
     spsr & 0x1f == 0
 }
-/// The resident's private window (its pages are EL1-only, the code area EL0 execute-only; the guest-RAM alias included).
-const WINDOW: core::ops::Range<u64> = PRIVATE..PRIVATE + PRIVATE_BYTES;
+/// The resident's private window (its pages are EL1-only, the code area EL0 execute-only; the guest-RAM alias included)
+/// and, above it, the code area's two aliases (the region row), with the unmapped addresses between.
+const WINDOW: core::ops::Range<u64> = PRIVATE..cache::CODE_WRITE_VA + cache::ROW_BYTES;
 
 fn record() -> *mut State {
     STATE_VA as *mut State
@@ -1580,13 +1581,12 @@ unsafe fn checked(s: &mut State, copy: &Block) -> bool {
             };
             let staged = |k: u64| staged_word(&h, 4 * k);
             let sites = cache::sites(t);
-            // The computed exit's word is `b` to its context's dispatcher slot from the copy's place (perf chunk 12).
+            // The computed exit's word is `b` to its context's dispatcher slot from the copy's place (perf chunk 12), in the
+            // head alias of the copy's region.
             let at = u64::from(t.code) + u64::from(t.dispatch_exit);
+            let slot = natemu_abi::execution::cache::head_at(at, cache::dispatcher_for(copy.context));
             let dispatch = t.dispatch_exit == 0
-                || code(u64::from(t.dispatch_exit) / 4)
-                    == 0x1400_0000
-                        | (cache::dispatcher_for(copy.context).wrapping_sub(at) >> 2) as u32
-                            & 0x03ff_ffff;
+                || code(u64::from(t.dispatch_exit) / 4) == 0x1400_0000 | (slot.wrapping_sub(at) >> 2) as u32 & 0x03ff_ffff;
             // The template's relocations it carries are the host's answer's (each packable one of the staged table is among
             // them, as many), and the host found its answer a template too.
             let reloc = |i: u32| unsafe {
@@ -2365,7 +2365,7 @@ pub unsafe fn returned(frame_ptr: *mut NativeFrame, kind: u64, esr: u64, far: u6
             (3, ..) => crate::perf::IRQ,
             (_, 0x3c, imm) if imm == STOP_IMM as u16 => crate::perf::STOP,
             (_, 0x15, svc::LINK) => crate::perf::LINK,
-            (_, 0x15, svc::MISS) if elr == cache::CODE_VA + cache::DISPATCH_MISS as u64 + 4 => {
+            (_, 0x15, svc::MISS) if cache::head_pc(elr) == cache::CODE_VA + cache::DISPATCH_MISS as u64 + 4 => {
                 crate::perf::MISS
             }
             (_, 0x15, svc::DIV_U | svc::DIV_S) => crate::perf::DIVISION,
@@ -2404,13 +2404,14 @@ pub unsafe fn returned(frame_ptr: *mut NativeFrame, kind: u64, esr: u64, far: u6
         if esr >> 26 != 0x15 {
             aborted(frame)
         }
+        // (The dispatcher runs at the head alias of the region the block exited from: its miss by its head offset.)
         let miss = cache::CODE_VA + cache::DISPATCH_MISS as u64 + 4;
         match (esr & 0xffff) as u16 {
             svc::LINK => {
                 sys_fast(frame, elr);
                 linker(frame, elr)
             }
-            svc::MISS if elr == miss => {
+            svc::MISS if cache::head_pc(elr) == miss => {
                 miss_fast(frame);
                 missed(frame)
             }
@@ -2622,7 +2623,7 @@ unsafe fn interrupted(frame: &NativeFrame) -> ! {
         taken(&mut s);
         s
     };
-    if (cache::DISPATCH_VA..cache::DISPATCH_VA + cache::DISPATCH_BYTES as u64).contains(&elr) {
+    if (cache::DISPATCH_VA..cache::DISPATCH_VA + cache::DISPATCH_BYTES as u64).contains(&cache::head_pc(elr)) {
         let mut s = at_once(s, frame.x[0]);
         completed(&mut s); // a block exited into the dispatcher
         s.stops_dispatch += 1;

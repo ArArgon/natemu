@@ -1052,7 +1052,7 @@ enum Corrupt {
 fn corrupt_probe_adr(area: Area) -> bool {
     use natemu_abi::execution::probe;
     let control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
-    let word = |at: u64| area.read_record::<u32>(cache::CODE_OFFSET + at as usize);
+    let word = |at: u64| area.read_record::<u32>(cache::code_at(at));
     for n in 0..control.blocks as usize {
         let meta = area.read_record::<u32>(cache::LOOKUP_OFFSET + cache::INDEX + 4 * n) as usize;
         let b: cache::Block = area.read_record(cache::META_OFFSET + meta);
@@ -1067,7 +1067,7 @@ fn corrupt_probe_adr(area: Area) -> bool {
                 continue;
             }
             if let Some(w) = probe::adr_x0_target(word(at), at).filter(|&t| t >= b.hot_body() && b.hot_word(t - b.hot_body()) == Some(t)).and_then(|t| probe::adr_x0(at, t + 4)) {
-                area.copy(cache::CODE_OFFSET + at as usize, &w.to_le_bytes());
+                area.copy(cache::code_at(at), &w.to_le_bytes());
                 return true;
             }
         }
@@ -1082,7 +1082,7 @@ fn corrupt(area: Area, kind: Corrupt) -> bool {
     let Some((b, r)) = first_link(area) else {
         return false;
     };
-    let at = cache::CODE_OFFSET + b.code as usize + r.offset() as usize;
+    let at = cache::code_at(u64::from(b.code) + u64::from(r.offset()));
     match kind {
         Corrupt::Word => area.copy(at, &0x1400_0001u32.to_le_bytes()), // b .+4
         Corrupt::ProbeAdr => unreachable!(),

@@ -471,7 +471,7 @@ pub struct Boot {
     pub vcpus: usize,
     /// The RSDP's guest-physical address (default the ACPI NVS range's start).
     pub rsdp: u64,
-    /// Each vCPU's code cache (default the largest, `CODE_BYTES_MAX` less its head).
+    /// Each vCPU's code cache (default one region, `CODE_BYTES_MAX` less its head; more: a row of regions).
     pub code_bytes: usize,
     /// Each vCPU's shadow-table pool, in pages (`machine.shadow_pool_pages`; default the whole reservation,
     /// `shadow::POOL_MAX_PAGES`; at least `shadow::POOL_MIN_PAGES`).

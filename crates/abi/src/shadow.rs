@@ -63,7 +63,7 @@ const LIST_MAX: usize = 64;
 /// are backed as allocated (each is zeroed when taken), so the reservation costs address space; the worst case, a guest
 /// filling every vCPU's pool, is 64 MiB of host memory per vCPU.
 pub const POOL_OFFSET: usize = crate::resident::TEXT_END;
-/// The reservation (64 MiB). The private region has room up to the code area (`execution::cache::CODE_VA`, 256 MiB), the
+/// The reservation (64 MiB). The private region has room up to the metadata arena (`execution::cache::META_VA`, 640 MiB), the
 /// backing at any size (it is address space until touched).
 pub const POOL_MAX_PAGES: usize = 16384;
 /// The least pool a launch may set (`machine.shadow_pool_pages`): the window's pool before November 25, so tests can still
@@ -122,10 +122,10 @@ pub const READ_ONLY: u64 = 1 << 7;
 const TABLE: u64 = 3;
 const OUTPUT: u64 = 0x0000_ffff_ffff_f000;
 // The pool follows the resident's text block and precedes the cache's areas in the vCPU's block; in the private region it
-// lies below the code area, the lowest of the areas above it (nothing else is mapped between). The host maps it in 2 MiB
+// lies below the metadata arena, the lowest of the areas above it (nothing else is mapped between). The host maps it in 2 MiB
 // blocks: its start and size are 2 MiB multiples.
 const _: () = assert!(POOL_OFFSET >= crate::resident::TEXT_END && POOL_END <= crate::execution::cache::LOOKUP_OFFSET);
-const _: () = assert!(POOL_END as u64 <= crate::execution::cache::CODE_VA - crate::PRIVATE);
+const _: () = assert!(POOL_END as u64 <= crate::execution::cache::META_VA - crate::PRIVATE);
 const _: () = assert!(POOL_OFFSET % crate::execution::cache::BLOCK == 0 && POOL_END % crate::execution::cache::BLOCK == 0);
 // The compat tables are window pages.
 const _: () = assert!(COMPAT_TABLES.end <= crate::resident::TEXT_OFFSET);

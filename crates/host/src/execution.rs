@@ -338,7 +338,8 @@ fn pool_layout_from_env() -> Result<natemu_abi::pool::Layout> {
 /// Backing for the execution mode with `n` vCPUs (1..=`cache::MAX_VCPUS`) and `ram_bytes` of guest RAM (a 2 MiB
 /// multiple, at most `exec::MAX_GUEST_RAM_BYTES`): the resident loaded into each vCPU's window, each vCPU's private
 /// address space and shared record in place; guest RAM is zero. Each vCPU's code cache holds `code_bytes` of generated
-/// code (at most `cache::CODE_BYTES_MAX`).
+/// code: up to one region's worth (`cache::CODE_BYTES_MAX` less the head) in one region, as before regions; more in a
+/// row of regions (`cache::row_end`; at most `cache::CODE_CAPACITY_MAX`).
 pub fn prepare(resident: &str, code_bytes: usize, n: usize, ram_bytes: usize) -> Result<Backing> {
     prepare_with_pool(resident, code_bytes, n, ram_bytes, false)
 }
@@ -459,15 +460,16 @@ fn prepare_at_alias(
             exec::MAX_FIRMWARE_BYTES
         ));
     }
-    if !(cache::MAX_BLOCK_BYTES..=cache::CODE_BYTES_MAX - cache::HEAD_BYTES).contains(&code_bytes) {
+    if !(cache::MAX_BLOCK_BYTES..=cache::CODE_CAPACITY_MAX).contains(&code_bytes) {
         return Err(format!(
             "code cache of {code_bytes} bytes: it must hold the largest block ({} bytes) and at most {} bytes",
             cache::MAX_BLOCK_BYTES,
-            cache::CODE_BYTES_MAX - cache::HEAD_BYTES
+            cache::CODE_CAPACITY_MAX
         ));
     }
-    let code_mapped = (cache::HEAD_BYTES + code_bytes).next_multiple_of(cache::BLOCK);
-    let stride = exec::BACKING_BYTES + code_mapped;
+    // The code area's linear end (one region, or a row of them) and its backing: the head once, then each region's code.
+    let code_end = cache::row_end(code_bytes);
+    let stride = exec::BACKING_BYTES + cache::backing_bytes(code_end);
     // The pool's span follows the last block and precedes guest RAM, so RAM stays the backing's last bytes (N7).
     let pool_offset = n * stride;
     let pool_layout = if pool {
@@ -507,17 +509,6 @@ fn prepare_at_alias(
                 (exec::GUEST_RAM_VA - PRIVATE) as usize,
                 ram_bytes.min(exec::LOW_RAM_END as usize),
                 ram_offset,
-            ),
-            // Generated code runs at EL0 from the code area (EL0 execute-only); the resident writes it through its alias.
-            Span::code(
-                (cache::CODE_VA - PRIVATE) as usize,
-                code_mapped,
-                base + cache::CODE_OFFSET,
-            ),
-            Span::data(
-                (cache::CODE_WRITE_VA - PRIVATE) as usize,
-                code_mapped,
-                base + cache::CODE_OFFSET,
             ),
             Span::data(
                 (cache::META_VA - PRIVATE) as usize,
@@ -561,11 +552,13 @@ fn prepare_at_alias(
             ));
         }
         private_space(&memory, base, &spans, true);
+        // Generated code runs at EL0 from the code area (EL0 execute-only); the resident writes it through its alias.
+        crate::memory::map_regions(&memory, base, code_end);
         // The guest-state page's EL0 alias (x28 of generated code), backed by the frame page (G1).
         guest_state_alias(&memory, base, base + exec::FRAME_OFFSET, va, Some(base + cache::LOOKUP_OFFSET + cache::DL1));
         // SAFETY: Control is plain integers; the resident owns everything but the capacity.
         let mut control: cache::Control = unsafe { std::mem::zeroed() };
-        control.code_bytes = (cache::HEAD_BYTES + code_bytes) as u64;
+        control.code_bytes = code_end;
         control.ram_bytes = ram_bytes as u64;
         control.firmware_bytes = firmware;
         control.guest_state_va = va;
@@ -1085,6 +1078,11 @@ pub struct K1 {
     /// shootdowns run (`Control::mapped_installs`, `remaps`); absent while both are zero (always without regions).
     #[serde(skip_serializing_if = "K1Mapped::is_empty")]
     mapped: K1Mapped,
+    /// Regions (shared-code plan chunk 2): the regions of the vCPU's code area, the one the fill point is in, and the
+    /// linker entries whose target lay in another region (`Control::far_links`: linked through the dispatcher instead).
+    regions: [u64; 3],
+    /// The resident's CTR_EL0 (`Control::ctr_el0`: what its code synchronization goes by; 0 before it started).
+    ctr_el0: u64,
 }
 #[derive(Debug, Default, serde::Serialize)]
 struct K1Mapped {
@@ -1380,6 +1378,9 @@ impl K1 {
             chain_dropped: c.chain_dropped,
             relisted: c.relisted,
             mapped: K1Mapped { installs: c.mapped_installs, remaps: c.remaps },
+            // (The region of the last byte placed: a fill point at a region's very end is still that region's.)
+            regions: [cache::regions(c.code_bytes), cache::region(c.code_used.saturating_sub(1)), c.far_links],
+            ctr_el0: c.ctr_el0,
         }
     }
 }
@@ -1547,12 +1548,12 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
     let armed = &control.armed_words[..(control.armed as usize).min(control.armed_words.len())];
     let word = |offset: u64| match armed.iter().find(|w| u64::from(w[0]) == offset) {
         Some(&[_, original])
-            if u32::from_le_bytes(area.read::<4>(cache::CODE_OFFSET + offset as usize))
+            if u32::from_le_bytes(area.read::<4>(cache::code_at(offset)))
                 == exec::STOP_WORD =>
         {
             original
         }
-        _ => u32::from_le_bytes(area.read::<4>(cache::CODE_OFFSET + offset as usize)),
+        _ => u32::from_le_bytes(area.read::<4>(cache::code_at(offset))),
     };
     let blocks = placed_blocks(area);
     // Each block's entry (the first in placement order, as a scan would find it).
@@ -1606,9 +1607,12 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
                 if w == natemu_abi::pic::SVC_LINK {
                     continue;
                 }
-                // A checked link: `b` to a dispatcher slot.
-                let slot =
-                    |to: u64| slots.contains(&to) && to % cache::DISPATCH_SLOT_BYTES as u64 == 0;
+                // A checked link: `b` to a dispatcher slot, in the head alias of the block's own region.
+                let slot = |to: u64| {
+                    let own = cache::region(to) == cache::region(svc);
+                    let to = cache::head_offset(to);
+                    own && slots.contains(&to) && to % cache::DISPATCH_SLOT_BYTES as u64 == 0
+                };
                 if !branch(svc, w).is_some_and(slot) {
                     return Err(bad());
                 }
@@ -4568,6 +4572,20 @@ fn link_cap_from(var: Option<&str>) -> Result<u64> {
         )),
     }
 }
+/// `NATEMU_REGION_CAP`: the code bytes placed in each region of the code area ([`cache::Control::region_cap`]), a test hook
+/// for K1's `regions` (a small program then places blocks in several regions). Unset: 0 (regions are filled whole);
+/// otherwise a multiple of 16 from [`cache::MIN_REGION_CAP`] up to a region's size.
+fn region_cap_from(var: Option<&str>) -> Result<u64> {
+    let Some(v) = var else { return Ok(0) };
+    match v.parse::<u64>() {
+        Ok(n) if (cache::MIN_REGION_CAP..=cache::REGION_BYTES).contains(&n) && n % 16 == 0 => Ok(n),
+        _ => Err(format!(
+            "NATEMU_REGION_CAP={v}: a multiple of 16 from {} to {}",
+            cache::MIN_REGION_CAP,
+            cache::REGION_BYTES
+        )),
+    }
+}
 
 /// `--page-currency`'s value ([`cache::Control::pages`]): `on` (the page record answers fetch walks), `off` (every one is a walk),
 /// `check` (the record answers and the walk is made too: a difference is counted) or `check-halt` (and stops the run).
@@ -4735,6 +4753,18 @@ pub fn run(
         SAID.call_once(|| eprintln!("natemu: NATEMU_LINK_CAP={v}: link record area capacity reduced (test hook)"));
     }
     area.write_record(control + std::mem::offset_of!(cache::Control, link_cap), cap);
+    // K1 `regions`: each region of the code area takes only so much code (`NATEMU_REGION_CAP`; unset: all of it).
+    let var = match std::env::var("NATEMU_REGION_CAP") {
+        Ok(v) => Some(v),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(e) => return Err(format!("NATEMU_REGION_CAP: {e}")),
+    };
+    let cap = region_cap_from(var.as_deref())?;
+    if let Some(v) = &var {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| eprintln!("natemu: NATEMU_REGION_CAP={v}: code placed per region reduced (test hook)"));
+    }
+    area.write_record(control + std::mem::offset_of!(cache::Control, region_cap), cap);
     // The template pool (chunk 3): the resident looks in it (mapped read-only at `cache::POOL_VA` by `prepare_with_pool`) unless
     // `NATEMU_POOL_LOOKUP=off` (publication without lookup, the A/B of the pool's cost).
     if let Some(pool) = &compiler.pool {
@@ -5604,9 +5634,11 @@ mod tests {
         assert_eq!(now.as_object_mut().unwrap().remove("code_size").unwrap(), serde_json::json!([0, 0, 0, 0, 0]));
         now.as_object_mut().unwrap().remove("segments");
         // (So are the page-fault scan's counters, `perf` builds only.)
-        for k in ["page_fault_scanned", "scanned_instances", "scanned_stale", "chain_dropped", "relisted"] {
+        for k in ["page_fault_scanned", "scanned_instances", "scanned_stale", "chain_dropped", "relisted", "ctr_el0"] {
             assert_eq!(now.as_object_mut().unwrap().remove(k), Some(serde_json::json!(0)), "{k}");
         }
+        // (And the regions' record: no row, no fill point, no far link.)
+        assert_eq!(now.as_object_mut().unwrap().remove("regions"), Some(serde_json::json!([0, 0, 0])));
         assert_eq!(empty, now);
         let offset = cache::LOOKUP_OFFSET + cache::CONTROL;
         let mut c: cache::Control = area.read_record(offset);
@@ -5668,9 +5700,10 @@ mod tests {
         // (So is the code-size record: no block record exists here, so every count is 0.)
         assert_eq!(new.as_object_mut().unwrap().remove("code_size").unwrap(), serde_json::json!([0, 0, 0, 0, 0]));
         new.as_object_mut().unwrap().remove("segments");
-        for k in ["page_fault_scanned", "scanned_instances", "scanned_stale", "chain_dropped", "relisted"] {
+        for k in ["page_fault_scanned", "scanned_instances", "scanned_stale", "chain_dropped", "relisted", "ctr_el0"] {
             assert_eq!(new.as_object_mut().unwrap().remove(k), Some(serde_json::json!(0)), "{k}");
         }
+        new.as_object_mut().unwrap().remove("regions");
         assert_eq!(old, new);
     }
 
@@ -8020,6 +8053,87 @@ mod tests {
                 .err()
                 .unwrap();
             assert!(e.contains("guest RAM"), "{e}");
+        }
+    }
+
+    /// Regions: the host maps a vCPU's code area as a row of regions, in both aliases, through level-2 tables of the
+    /// vCPU's own block linked from the window's level-1 table above the window: every region begins with the head (the
+    /// code backing's first 2 MiB, mapped again) and goes on with code of its own, no block of the backing mapped by two
+    /// regions; executable alias EL0 execute-only, writable alias EL1 read/write; nothing mapped past the row's end. One
+    /// region is the area as before regions (the same backing size and `Control::code_bytes`).
+    #[test]
+    fn the_code_area_is_a_row_of_regions_behind_head_aliases() {
+        const GIB: usize = 1 << 30;
+        let path = std::env::temp_dir().join(format!("natemu-regions-{}.elf", std::process::id()));
+        std::fs::write(&path, crate::memory::tests::resident_elf(&[(crate::PRIVATE, 4)])).unwrap();
+        let resident = path.to_str().unwrap();
+        let (first, each) = (cache::CODE_BYTES_MAX - cache::HEAD_BYTES, (cache::REGION_BYTES - cache::REGION_HEAD) as usize);
+        let e = prepare(resident, cache::CODE_CAPACITY_MAX + 1, 1, 4 << 20).err().unwrap();
+        assert!(e.contains("code cache"), "{e}");
+        for (code, regions, n) in [
+            (cache::CODE_BYTES, 1, 2),
+            (first, 1, 1),
+            (first + 1, 2, 2),
+            (first + each + (3 << 20), 3, 2),
+            (first + 8 * each, 9, 1),
+            (cache::CODE_CAPACITY_MAX, cache::MAX_REGIONS as u64, 1),
+        ] {
+            let b = prepare(resident, code, n, 4 << 20).unwrap();
+            let end = cache::row_end(code);
+            assert_eq!(cache::regions(end), regions);
+            assert_eq!(b.stride, exec::BACKING_BYTES + cache::backing_bytes(end));
+            if regions == 1 {
+                assert_eq!((end, b.stride), ((cache::HEAD_BYTES + code) as u64, exec::BACKING_BYTES + (cache::HEAD_BYTES + code).next_multiple_of(cache::BLOCK)));
+            }
+            let mapped = (end as usize).next_multiple_of(cache::BLOCK);
+            for v in 0..n {
+                let base = v * b.stride;
+                let c: cache::Control = b.vcpu(v).read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
+                assert_eq!(c.code_bytes, end);
+                let word = |offset: usize| u64::from_le_bytes(b.memory.read::<8>(base + offset));
+                let mut targets = std::collections::HashSet::new();
+                for (write, va) in [(false, cache::CODE_VA), (true, cache::CODE_WRITE_VA)] {
+                    for g in 0..cache::ROW_GIBS {
+                        // The window's level-1 table: entry 1 + g maps PRIVATE + g GiB.
+                        let l1 = word(0x12000 + 8 * (1 + (va - PRIVATE) as usize / GIB + g));
+                        let table = cache::region_table(write, g);
+                        if g * GIB >= mapped {
+                            assert_eq!(l1, 0, "no table past the row");
+                            continue;
+                        }
+                        assert_eq!(l1, crate::IPA + (base + table) as u64 + 3, "a table of the vCPU's own block");
+                        for i in 0..512 {
+                            let (at, d) = (g * GIB + i * cache::BLOCK, word(table + i * 8));
+                            if at >= mapped {
+                                assert_eq!(d, 0, "{at:#x}: past the row's end");
+                                continue;
+                            }
+                            assert_eq!(d & 3, 1, "a block descriptor");
+                            assert_eq!(d >> 10 & 3, 3, "accessed, not global");
+                            let rights = if write { (3, 0) } else { (1, 2) };
+                            assert_eq!((d >> 53 & 3, d >> 6 & 3), rights, "EL1 read/write never executable, or EL0 execute-only");
+                            let target = (d & 0x0000_ffff_ffe0_0000) as usize - crate::IPA as usize - base;
+                            let (r, x) = (at / cache::REGION_BYTES as usize, at % cache::REGION_BYTES as usize);
+                            if x == 0 {
+                                assert_eq!(target, cache::CODE_OFFSET, "region {r} begins with the head");
+                            } else {
+                                assert_eq!(target, cache::CODE_OFFSET + r * each + x, "region {r}'s own code");
+                                assert!(target + cache::BLOCK <= b.stride, "inside the vCPU's block");
+                                assert!(targets.insert((write, target)), "{at:#x}: backed twice");
+                            }
+                        }
+                    }
+                }
+                assert_eq!(targets.len(), 2 * (mapped / cache::BLOCK - regions as usize));
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+        // The test hook: a multiple of 16 that holds whatever is placed at once.
+        assert_eq!(region_cap_from(None), Ok(0));
+        assert_eq!(region_cap_from(Some("262144")), Ok(262144));
+        assert_eq!(region_cap_from(Some(&cache::REGION_BYTES.to_string())), Ok(cache::REGION_BYTES));
+        for bad in ["0", "65536", "262152", "134217744", "x", ""] {
+            assert!(region_cap_from(Some(bad)).is_err(), "{bad}");
         }
     }
 
