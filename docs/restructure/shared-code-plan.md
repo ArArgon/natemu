@@ -918,6 +918,74 @@ cores (from memory, not checked here): L1Ip = 0b11 (PIPT), IminLine and DminLine
 prints the resident's copy in the run's state line, which settles it per machine; until then the plan assumes nothing
 (every head write is synchronized at each alias it can run at).
 
+**Chunk 2, first part (November 26): regions on the private code areas.** Each vCPU's code area is a row of regions of
+128 MiB of address space, each beginning with a 2 MiB alias of the vCPU's one head and then holding code of its own;
+nothing is shared between vCPUs yet. `--code-cache` (`Boot::code_bytes`) above one region's worth (128 MiB less the head)
+makes several, up to 31 (a code-area offset stays below 4 GiB, the `u32` fields of a block record); the default is one
+region, which places, links and flushes as before (the fill rule is tested placement by placement against the rule before
+regions).
+- *Where.* The row lies above the private window in the window's level-1 table: executable aliases from `PRIVATE` + 64
+  GiB, writable ones from `PRIVATE` + 68 GiB (`cache::CODE_VA`, `CODE_WRITE_VA`; range checks in `natemu_abi`), also when
+  there is one region. Its level-2 tables are pages of a new 2 MiB area of the vCPU's block of the backing
+  (`cache::REGION_TABLES_OFFSET`, before the code; not window pages, which bound guest RAM), written by the host
+  (`memory::map_regions`). Cost per vCPU: 8 bytes per 2 MiB mapped in each alias, 1 KiB a region, in one 4 KiB table page
+  per GiB of each alias: two pages up to eight regions, eight pages at 31. The backing's code is the head's 2 MiB once and
+  then each region's code (`cache::backing`, `code_at`: what every host reader of placed code goes through).
+- *Offsets.* A code-area offset is linear over the row in both aliases. A block reaches the head in its own region's
+  alias (`cache::head_at`: the computed exit's `b`, a probing stub's `b`, a checked link's `b`); a branch read back, and a
+  PC, are reduced to the head's offset before they are compared (`cache::head_offset`, `head_pc`: the miss, the
+  dispatcher's range at an interrupt, `probe::at` and with it `returns_to` and `rearm_at`, the sampler, the host's link
+  check and `locate`). A PC in a head alias is resumed where it was: the dispatcher reaches its tables through x28 and
+  its miss by a relative branch, a probe returns through x0, and empty L1 ways name region 0's miss. The step block runs
+  at region 0's alias only.
+- *Fill.* Linear, by one rule (`cache::fill_at`, in `SegFill::reserve` and `share`): what is placed lies in one region,
+  after its head alias; a block that would cross its region's end begins the next region's code; a segment (a block's
+  code and its hot copy) lies in one region.
+- *Links.* A link whose target lies in another region is made checked (`b` to the source context's dispatcher slot in the
+  source's region, which probes L1 at the address the exit built), as section 3 says, and counted (`Control::far_links`).
+  A REP string's self-exit and a context without a slot are not linked, as for every checked link.
+- *Instruction cache.* A write to the dispatcher, a slot or the probes is synchronized at every region's alias
+  (`cache::synchronize_head`); the step slot at region 0's.
+- *`CTR_EL0`.* The resident's copy is in the K1 statistics (`k1.ctr_el0`, beside `k1.regions`: the row's regions, the fill
+  point's region, far links). On the M3 (system case `k1-regions`): `0x9444c004`: L1Ip = 0b11 (PIPT), IminLine and
+  DminLine 64 bytes, IDC set, DIC clear. So on this machine an invalidation by one alias serves every alias, and the
+  per-alias synchronization cannot be shown to be needed by a test there (mutation below).
+- *Tests.* Unit: the offsets, the backing and the row's end; the fill rule (no straddle, heads skipped, a row's end, one
+  region as before); a probe reached and recognised at every alias; the sampler at an alias; the tables the host writes for
+  1, 2, 3, 9 and 31 regions (`natemu_abi::execution::tests`, the host's
+  `the_code_area_is_a_row_of_regions_behind_head_aliases`). System: K1's `regions` (case `k1-regions`, and in every `k1`
+  case): a row of two regions with a test fill of 320 KiB a region (192 KiB at block size 1; the host's
+  `NATEMU_REGION_CAP`), a chain that fills region 0 and ends in region 1 with a page-crossing store and `jmp r13`, three
+  passes, the tail's frame run again at a second address (a copy in region 1, under the reuse check); the counters
+  required: the fill point in region 1, far links, checked links, copies, no flush. Boot: `boot-startup-regions`, the SMP
+  start-up boots with a row of two regions of 4 MiB each: code placed in the second region on the BSP and the full row
+  flushed at least once in each boot. (Two regions, not three: a head branch computed from the linear offset wraps by
+  256 MiB, so from an odd region it lands on the head alias two regions up if that is mapped, and from an even one it is
+  right; only a block in the row's last, odd region shows it.)
+- *Mutations* (each one run of the system case `k1-regions` on the M3, as the case stood before the tail's second
+  address was added; red unless noted): the computed exit's `b` from the linear offset (a fetch outside the row,
+  `private_access`); a probing stub's `b` from the linear offset (`private_access`; not at block size 1, whose stubs are
+  `brk`s); a later region's fill begun at the head's end instead of after the alias (resident stops and the host's link
+  audit: region 0's blocks overwritten); a direct `b` into another region (`private_access`); the PC reduction removed
+  everywhere (`unknown_abort` in the probe) and at the miss test alone (`unknown_abort`); a later region's head alias
+  mapped onto its own backing (`trapped`: the alias is empty). **Not observable on PIPT hosts:** the head synchronized at
+  region 0's alias only passes (`CTR_EL0` = `0x9444c004`, L1Ip = PIPT: one invalidation serves every alias); the
+  per-alias invalidation stays, as the architecture requires it for other cache types. The reuse check's expected
+  computed-exit word from the linear offset (the independent review's finding: the check then refuses a right copy in
+  an odd region): `reuse_mismatch` at the tail's second address.
+- *Runs* (M3, November 26, the tree of the commit before this paragraph's): unit suite `rust` 20261126-060037-e0dd,
+  920 passed, 15 skipped (the suite's known bug passed); system case `k1-regions` 20261126-060037-8ac2, passed at 1 and
+  2 vCPUs, both block sizes (`k1.regions` [2, 1, 3], [2, 1, 2] at block size 1); boot case `boot-startup-regions`
+  20261126-060037-f221, passed (BSP: row of 2, peak fill point 140.5 MB, 2 flushes, 4,752 and 4,950 linker entries with a
+  far target). Experiment, one pair of boots of an earlier form (three regions, runs 20261126-044830-8aac and
+  20261126-045831-34e4, a loaded machine): with far exits left unlinked the BSP entered the linker for a far target
+  786 thousand and 1.34 million times a boot; made checked, 4,540 and 5,328 times.
+- *Review.* An independent review (Opus) of the change found that defect (blocking, fixed), the boot case unable to show
+  a wrong head branch with three regions (now two), the K1 check passing without a checked far link (now required), and
+  the host's link audit accepting a checked link into another region's slot alias (now refused).
+- *Not in this part* (chunk 2's rest): the record and lookup spans, the budget rule, the tail slot, anything mapped in more
+  than one vCPU.
+
 ## Questions for the owner
 
 1. The private tail (chosen; the review agrees) or the entry poll?
