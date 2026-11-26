@@ -106,16 +106,23 @@ them); its addresses get compile-time range checks in `natemu_abi` in chunk 2.
 | shared lookup (L2, generations, slot contexts, flush words, `synced`) | a 2 MiB-aligned span after the global area | one span | EL1 read-write, every vCPU |
 | private lookup (Control, L1 and its owner lists, summaries, writers map, step and tail records) | `LOOKUP_VA` | own block | as today |
 
-- *What the alias costs.* Per region, per vCPU and per shadow space: one level-2 block entry for the head and 63 for the
-  shared code, 512 bytes of table; the head's entry is what differs between vCPUs, so each vCPU has its own level-2 pages
-  for the window: one 4 KiB page per four regions and space. Written once at start; never changed.
+- *What the alias costs.* The code area is mapped in 2 MiB level-2 blocks, EL0 execute-only (`Rights::Code`, host
+  `memory.rs` 331), and the private window is one level-1 table linked from every root of a vCPU (`memory.rs` 274-278),
+  so the cost is per vCPU, not per shadow space: per region one level-2 entry for the head and 63 for the shared code,
+  512 bytes; one 4 KiB table page per four regions, in new table-page slots of the vCPU's block (`map_private` and
+  `private_l2` know only the first `PRIVATE_BYTES` today). Written once at start; never changed. There is room in that
+  level-1 table above the guest-RAM alias (34 GiB at most), still at addresses no x86 access can form.
 - *What in the head must not depend on where it runs.* Everything already is, or is made so in chunk 2: the dispatcher
   reaches its tables through x28 and its miss by a relative `b` (`write_slot`, `cache.rs` 720); probes return through a
   register; the tail's and the step block's branches out of themselves go only to the head (dispatcher, probes) or are
   stop words, so the same words are right at every alias. What names an absolute head address is data: an empty L1 way's
   target (`CODE_VA + DISPATCH_MISS`: any alias will do, region 0's is used) and the resident's comparisons of a PC with a
   head address, which first reduce a PC to (region, offset in region). A tail runs at the alias of its origin's region;
-  the step block at region 0's.
+  the step block at region 0's. To convert in chunk 2 (follow-up review, N1): `probe::at`, `returns_to` and `rearm_at`
+  (absolute `PROBES_VA`); the miss test `elr == CODE_VA + DISPATCH_MISS + 4` (`execution.rs` 2368, 2407);
+  `probe::branch_word`, `relocate`, `dispatcher_for` and `branch(at, DISPATCH_MISS)`, which take offsets from region 0 and
+  must take them from the block's own region; and the readers of code through the write alias by `pc - CODE_VA` (`fp.rs`
+  99 and 119, `cache::word`).
 - *Instruction cache.* A write to the head is synchronized at the alias it will run at (the tail: one region's), or at
   every alias when it may run at any (a dispatcher slot changing tables: 128 bytes per region, rare), unless `CTR_EL0`
   says the cache is PIPT.
@@ -131,18 +138,29 @@ costs address space and page-table pages, not memory; the aim is few flushes, no
 
 | Tier | Size | From |
 | --- | --- | --- |
-| shared code | guest RAM / 8, in whole regions, at least one, at most (host RAM - guest RAM) / 8; `machine.shared_code_mib` overrides | Speedometer places about 400 MiB in a 4 GiB guest (1.55 M answers at about 261 bytes), a tenth of its RAM; the eighth leaves a quarter spare |
-| shared records | 1.1 x the code | about 270 bytes of record per 261 of code (`META_BYTES`' comment): the record arena is what fills first today, so it is sized from the code, not fixed |
-| L2 | 16 bytes per expected block (code / 256), the next power of two | load at most a half |
+| shared code | guest RAM / 8, in whole regions, at least one, at most a third of the host's headroom (below); `machine.shared_code_mib` overrides | Speedometer places about 400 MiB in a 4 GiB guest (1.55 M answers at about 261 bytes), a tenth of its RAM; the eighth leaves a quarter spare |
+| shared records | 2 x the code | 128 MiB of code is full at 83% of the 256 MiB arena and 78% of 1 Mi blocks (`META_BYTES`' comment): about 164 bytes of code and 265 of record a block, 1.6 to 1. The arena is what fills first today, so it is sized from the code with room, not fixed |
+| L2 | 16 bytes per 128 bytes of code, the next power of two | a block per 164 bytes; load at most a half |
+| chunk tables | 8 bytes per 128 bytes of code | two index words a block |
 | generations | 4 bytes per guest page: 0.1% of RAM | |
 | pool ring, host answer map | unchanged at first (256 MiB; min(1 GiB, host / 16)) | section 12a |
 
-| Machine, guest | Code | Records | L2 | Ceiling together |
-| --- | --- | --- | --- | --- |
-| M3 (8 GB), 4 GiB guest | 4 regions, 504 MiB | 554 MiB | 32 MiB | 1.1 GiB of 4 GiB of headroom |
-| Mac mini M4 (16 GB), 4 GiB guest | 4 regions, 504 MiB | 554 MiB | 32 MiB | 1.1 GiB of 12 GiB |
-| Mac mini M4 (16 GB), 8 GiB guest | 8 regions, 1008 MiB | 1.1 GiB | 64 MiB | 2.2 GiB of 8 GiB |
-| a 1 GiB guest | 1 region, 126 MiB | 139 MiB | 8 MiB | 0.27 GiB |
+Headroom = host RAM - guest RAM - 3 GiB for macOS - the pool ring (256 MiB) - the host answer map (host / 16); the
+store's tiers together are about 3.2 times its code, hence the third. Pages touched once stay resident across flushes
+(the area is reused, not released), so after the first fill the ceiling is the footprint (follow-up review, N4); a host
+may release the pages above a low-water mark at a flush it runs, which is not planned.
+
+| Machine, guest | Headroom | Code | Records | L2 and tables | Ceiling together |
+| --- | --- | --- | --- | --- | --- |
+| M3 (8 GB), 4 GiB guest | 0.25 GiB | 1 region, 126 MiB (the minimum: this host has no room) | 252 MiB | 24 MiB | 0.4 GiB |
+| Mac mini M4 (16 GB), 4 GiB guest | 7.75 GiB | 4 regions, 504 MiB | 1008 MiB | 96 MiB | 1.6 GiB |
+| Mac mini M4 (16 GB), 8 GiB guest | 3.75 GiB | 8 regions, 1008 MiB | 2016 MiB | 190 MiB | 3.1 GiB |
+| a 1 GiB guest on either | | 1 region, 126 MiB | 252 MiB | 24 MiB | 0.4 GiB |
+
+The M3 row is the honest one: an 8 GB host with a 4 GiB guest has a quarter of a gigabyte to spare after macOS, the ring
+and the answer map, less than today's four private areas may already take; there the store is one region and
+Speedometer (about 400 MiB placed) flushes it three or four times a run, where four private 128 MiB areas flush more
+often each. A smaller answer-map cap on such a host (section 12a) is what would buy a second region.
 
 Against today's ceilings at 4 vCPUs: 4 x (128 MiB of code + 256 MiB of records) = 1.5 GiB, mostly duplicates. The numbers
 that should replace the eighth are the placed-code footprint of the desktop and Chromium cases divided by their measured
@@ -262,7 +280,9 @@ no record:
    the point's word, a legal pair (`patchable`: L-b or L-s), then the instruction-cache maintenance for that word (`dc
    cvau` unless IDC, `dsb`, `ic ivau` unless DIC, `dsb ish`, `isb`). Checked: the same store of `b` slot.
 3. Two vCPUs linking one point at once both store a right word (the same target, or two live blocks of the same key):
-   whichever lands last stays. A point already holding a `b` is left alone.
+   whichever lands last stays. A word other than its admitted one is left alone. A checked link, and a local one out of
+   `b` reach, always goes in the `svc` word (it needs x0 from the RIP move), never in a trampoline; a context with no
+   dispatcher slot gets no link.
 4. **A link is never undone.** Not for a TLB event (section 2), not for capacity (there are no link records to run out
    of), and not when its target dies: a local link's target has only frames its source also has, so a write that kills
    the target kills the source with it (section 6), and a dead block's words no longer matter. Everything a link word
@@ -281,7 +301,9 @@ then asks for a VM-wide flush, and while the count is not 0 no local link is mad
 the resident, as on the armed vCPU today). Adoption has the same hole (third review, B3): the host cuts a block at the
 asking vCPU's breakpoints, which are not in the key. So an armed vCPU, and one with a stop RIP or host fences, adopts a
 block only if its guest range holds none of them (the checks `reused` makes today, `execution.rs` 1270), and otherwise
-runs its own, unpublished, in its private head's step slot or a private chunk. Debugging speed, by design.
+runs its own, unpublished, in its private head's step slot or a private chunk. Arming another address on a vCPU that
+is already armed leaves the count alone but still empties that vCPU's L1 and tail (its adopted blocks passed the old
+check), as its own flush does today. Debugging speed, by design.
 
 ## 4a. In-page edges: certain, linked lazily (eager linking evaluated and set aside)
 
@@ -381,9 +403,12 @@ Chunk 3 builds the tail on today's private areas, where it is an A/B of its own.
 - `gen[page]`, a new `AtomicU32`: the page's code generation. A record keeps the generations of its source pages as its
   placer read them. **A block is live iff `DEAD` is clear and each of its generations equals its page's now.**
 
-Private, per vCPU: for each frame, the list of its own L1 entries of blocks from that frame (today's `PAGE_BLOCKS` heads
-and chain words, now over L1 owner slots): what a drain walks (third review, B2: a post names a frame, and nothing else
-finds a vCPU's L1 entries of a frame short of scanning 262,144 owner words).
+Private, per vCPU: for each frame, a list of its own L1 entries of blocks from that frame, which is what a drain walks
+(third review, B2: a post names a frame, and nothing else finds a vCPU's L1 entries of a frame short of scanning 262,144
+owner words). L1 entries are reused all the time (the second way, CR3 loads, a table changing context), so the list is
+not threaded through them (follow-up review, F1: a refilled entry would cut the old frame's list): it is an append-only
+arena of {L1 entry, block} items chained per frame (two items for a crossing block), and a drain empties an entry only
+if it still holds that block. A full arena empties all of this vCPU's L1 and starts again.
 
 **Mark before read, in shared state.** To translate from a frame, or to adopt a block it found in L2, vCPU v does, for
 *every* source frame F of the block (both of a crossing block; and it has walked its own mapping of the second page,
@@ -402,9 +427,8 @@ section 2):
 
 1. `bits = mask[F].fetch_and(0)`: every vCPU's bit, as today;
 2. `gen[F] += 1` (SeqCst), **after** the bits are cleared: every block of F, everywhere, is dead;
-3. for each peer in `bits`: post F to its record (`post`, 2975) and kick it unless it is in its resident or away (it
-   drains before it runs anything: the writer posts, then reads the peer's `synced`; the peer stores `synced`, then loads
-   its pending word before its `eret`);
+3. for each peer in `bits`: post F to its record and kick it (`post`, 2975, unchanged: the kick is what stops a peer
+   that is in the page's code, or about to return into it);
 4. empty its own L1 entries of F (its private list); then the write goes ahead as today (its own writable install reads
    the marks again).
 
@@ -508,7 +532,7 @@ on them (nor on which linear address the write used: Linux's `text_poke` writes 
 | clear, bump | writer | two atomic operations |
 | post and kick k - 1 holders | writer | as today (`post`: three atomic operations and an SGI each) |
 | the page's blocks and the links into them | nobody | nothing: dead by the bump. Today each of the k holders walks its chain, undoes every link into and out of its copies and synchronizes the words |
-| stop, drain: its L1 entries of the page emptied from its private list | each holder that is running code | an interrupt and a stop (as today), then data only; a holder in its resident or away is not kicked |
+| stop, drain: its L1 entries of the page emptied from its private list | each holder | an interrupt and a stop (as today), then data only |
 | the next execution from the page: its mark shoots down the writer's writable shadow | first vCPU back | one synchronous shootdown, as today |
 | re-execution | first vCPU back on the page | each block it runs is fetched again: unchanged bytes come from the pool or the host's map by content, changed ones are compiled; placed and linked once |
 | re-execution | every other holder | an adoption per block (an L2 probe, an L1 fill); today each fetched, placed and linked its own |
@@ -840,8 +864,24 @@ Verdict: accept with fixes. Every blocking finding is adopted.
   - **12a:** the conclusion stands; "the host cannot publish" was too strong (it depends on `CTR_EL0`), and removing the
     ring would lose content hits across flushes that the ring survives today. The recommendation is rewritten.
   - Regions behind head aliases: judged sound (the dispatcher reaches its tables through x28; a head write must be
-    synchronized at each alias unless the cache is PIPT). Written into section 3 after that review, with the budget;
-    the budget rule and the far-link rule have not been reviewed.
+    synchronized at each alias unless the cache is PIPT).
+- **Follow-up review (same reviewer; section 3's regions and budget, and the adoption of its findings):** accept with
+  fixes, two blocking, both in how I had adopted its own findings.
+  - **F1 (blocking):** the private per-frame lists could not be threaded through L1 entries, which are reused: a
+    refilled entry cuts its old frame's list and a drain misses what followed. Adopted: an append-only arena of {entry,
+    block} items (section 6).
+  - **F2 (blocking):** skipping the kick for a peer in its resident also removed the stop the pending interrupt gave it:
+    it could return into dead code (a lookup made before the post, or a resume mid-block) with nothing pending and loop
+    in local links among dead blocks. Adopted the simple way: the writer kicks every holder, as today. (Skipping the
+    kick is possible later if every return to generated code loads the pending word after storing `synced` and sets a
+    stop when it finds a post.)
+  - **N1** the head code that still names region 0, listed in section 3. **N2** the mapping cost is per vCPU, not per
+    shadow space, and needs new table-page slots. **N3** records are 1.6 times the code, not 1.1: budget 2 times, L2 at
+    16 bytes per 128 of code, the chunk tables budgeted. **N4** touched pages stay resident, and the clamp ignored macOS,
+    the ring and the answer map: the M3 has room for one region, and the table says so. **N5** a second breakpoint on an
+    armed vCPU. **N6** the lazy link's wording. All adopted.
+  - Confirmed by it: the check before the CAS and section 6's argument; never-undone links against the armed count,
+    far links and duplicates; `DEAD` on an unpublished record.
   - Not verified by it: Apple's `CTR_EL0.L1Ip`; whether every PIC local link meets the frame rule.
 
 **Alternatives the review put forward, and what becomes of them.**
