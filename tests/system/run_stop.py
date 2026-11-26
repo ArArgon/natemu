@@ -8,11 +8,12 @@ a block's first word or an exit word. From a tail on, every word is stepped and 
 returning into it) until the stop is taken: a stop lost (a stop word missing, a return not moved) halts `bad_stop`. On odd
 rounds a second doorbell a few steps later finds the vCPU in the tail already (merged, nothing built); every eighth round
 the block is killed just before (`cache::invalidate` of its page: a peer's write as its drain sees it), so a stop is
-taken in a dead block. Each stop's RIP and state are the exit's, so every program must give exactly its
+taken in a dead block; and once in eight rounds the stop is left wanted outside a tail (as the PIC study's `svc` test leaves
+it), so a resume mid-block builds the tail. Each stop's RIP and state are the exit's, so every program must give exactly its
 values (k1_expected, the QEMU-decided states), at block sizes default and 1 and at 2 and 4 vCPUs.
 
-- `tail`: every stop by the tail. Required over the runs (`natemu_abi::execution::cache::tail` counters): tails built,
-  stops at a tail's stop word, doorbells in the tail, tails of dead blocks, of blocks with a REP string's self-exit, a
+- `tail`: every stop by the tail. Required over the runs (`natemu_abi::execution::cache::tail` counters): tails built (at
+  a doorbell and at a resume), stops at a tail's stop word, doorbells in the tail, tails of dead blocks, of blocks with a REP string's self-exit, a
   probing split stub and a link linked in its `svc` word (L-s), probe returns moved, stops at an exit word; no tail refused
   and no fallback step.
 - `step`: every tail refused, so each stop is the fallback's: a software step from the doorbell's word to the block's next
@@ -34,7 +35,7 @@ NAMES = ('built', 'at_resume', 'probe', 'dead', 'rep', 'run', 'svc_linked', 'spl
 PROGRAMS = 'probe-copy,probe-share,pic-rep,pic-repexit,pic-two,pic-twosrc,pic-xm,pic-write,pic-xwrite,cr3-link,remap-link,local-write,kill-out'
 # (counter, at least) per mode; (counter, at most).
 LEAST = {
-    'tail': [(BUILT, 1), (STOPS, 1), (IN_TAIL, 1), (DEAD, 1), (REP, 1), (SPLIT, 1), (SVC_LINKED, 1), (PROBE, 1), (AT_EXIT, 1), (TEST, 1)],
+    'tail': [(BUILT, 1), (AT_RESUME, 1), (STOPS, 1), (IN_TAIL, 1), (DEAD, 1), (REP, 1), (SPLIT, 1), (SVC_LINKED, 1), (PROBE, 1), (AT_EXIT, 1), (TEST, 1)],
     'step': [(REFUSED, 1), (STEPS, 1), (AT_EXIT, 1), (TEST, 1)],
 }
 MOST = {'tail': [(REFUSED, 0), (STEPS, 0)], 'step': [(BUILT, 0), (STOPS, 0)]}

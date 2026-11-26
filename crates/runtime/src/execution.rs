@@ -2895,6 +2895,12 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring:
     if b.flags & cache::STEP != 0 {
         resume(&s, elr)
     }
+    // The stop test: every eighth round (the fourth) the stop is left wanted outside a tail, as the PIC study's `svc` test
+    // leaves it when the vCPU leaves its tail through another exit: the next resume mid-block builds the tail ([`resume`]),
+    // else the next resident entry serves it.
+    if ring == Ring::Test && c.stop_rounds % 8 == 4 {
+        resume(&s, elr)
+    }
     let offset = cache::native_offset(b, pc);
     // At an exit word (not from a probe: the block's word after a split check is none): the stop is there.
     if pc == elr && exit_rip(b, offset, frame).is_some() {

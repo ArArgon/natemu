@@ -1107,7 +1107,8 @@ pub mod cache {
     /// `doorbell`): at every word of the blocks, their probes and the dispatcher. After it every word is stepped and
     /// checked to be the tail's (or a probe's returning there) until the stop is taken (a stop lost halts `BAD_STOP`); on
     /// odd rounds a second doorbell a few steps later, in the tail; every eighth round the block is killed just before, as a
-    /// peer's write to its page kills it here (`cache::invalidate`, its drain).
+    /// peer's write to its page kills it here (`cache::invalidate`, its drain); in the fourth of every eight, the stop is
+    /// left wanted outside a tail (the next resume mid-block builds one).
     pub const STOP_TEST_TAIL: u64 = 1;
     /// As [`STOP_TEST_TAIL`], with every tail refused: each stop is taken by the fallback, a software step to the block's
     /// next exit.
