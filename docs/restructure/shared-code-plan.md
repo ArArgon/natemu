@@ -25,8 +25,8 @@ the same code, with the links already made. Shared code is patched only in the f
 core (`b`/`nop`/`svc` words), a stop no longer patches code at all (the interrupted block's tail runs from a private copy
 whose exits stop), a guest write kills a page's blocks once for everyone by a per-page generation and cuts the links into
 them, and nothing is freed except with every vCPU stopped at a block boundary. Edges inside a guest page are the same
-for every vCPU and process, so they are linked once, when a block is placed (section 4a); only transfers between pages
-go through per-vCPU state. What a vCPU still owns is what the
+for every vCPU and process, so a link made there by one vCPU's linker serves all; only transfers between pages go
+through per-vCPU state. Linking stays lazy (section 4a). What a vCPU still owns is what the
 hardware gives each CPU: its TLB (L1, and P1's code TLB when it lands), its dispatcher, its pending stop. Expected
 (section 11): of warm Konsole's 0.55 vCPU-s in pool and host requests, the 0.33 spent on blocks a peer holds live
 (experiment, counting boot), less about a tenth for the adoptions, and the linking of those blocks; fewer capacity flushes;
@@ -220,40 +220,47 @@ writer of section 6 waits for it. A checked link names no target block (its word
 claim alone. Links are never undone for capacity or TLB events (section 2); a link record lives until its target dies or
 the flush. Records full is a capacity flush (section 8).
 
-## 4a. In-page edges are certain: linked once, at placement
+**The lazy link, in one place** (what the linker does at an `svc #LINK` trip in shared code):
+
+1. *Cold path, under a lock:* claim the point (`out[k]`: CAS from 0 to the new link record), try the target record's
+   lock (a bit of its `state` word; a striped table by page would do the same job, the record's own word costs no
+   memory and is finer), check the target is live, push the link record on the target's inbound list.
+2. *The code word, with no lock:* one aligned 32-bit store, by the claimant alone, between two legal forms (`patchable`:
+   L-b or L-s), then the instruction-cache maintenance for that word (`dc cvau` unless IDC, `dsb`, `ic ivau` unless DIC,
+   `dsb ish`, `isb`). Peers running the source see the old word or the new one.
+3. *For a local (direct) link only:* not before every peer has passed its resident since the target's stamp (`synced`).
+4. Undone only by the writer that kills the target (section 6): the same lock, the word restored by one store to the
+   word it held, one batched synchronization.
+
+**Instruction breakpoints are one vCPU's and links are everyone's** (second review). Today arming DR7 flushes the arming
+vCPU's cache and its linker refuses a target at a breakpoint address (`execution.rs` 793), so its blocks reach `find`,
+which delivers the #DB. A link made by a peer would carry the armed vCPU past its breakpoint. So the shared lookup span
+holds a count of vCPUs with an enabled instruction breakpoint: arming one (0 to 1 on that vCPU) is a VM-wide flush, and
+while the count is not 0 no local link is made by anyone (every in-page exit enters the resident, as on the armed vCPU
+today). Debugging speed, by design.
+
+## 4a. In-page edges: certain, linked lazily (eager linking evaluated and set aside)
 
 The owner's direction (November 26): an edge between two blocks of the same guest page holds for every vCPU and every
-process that runs the source, so it is made once, for everyone, when the second of the two blocks is placed; only lookup
-and branching *between* pages are per vCPU (now the dispatcher's L1; later P1's guard). This is the review's "link at
-placement" (section 13) restricted to the edges that are valid globally, which are exactly section 2's local links
-(`local`, `cache.rs` 2684: every linear page of the target is a page of the source, from the same frame).
+process that runs the source; only lookup and branching *between* pages are per vCPU (now the dispatcher's L1; later
+P1's guard). In the shared area that is section 2's local link: made once, by whichever vCPU first takes the exit, and
+there for all. Linking them *eagerly*, at placement, was drafted here and reviewed (Opus, second review); the owner then
+said lazy linking is fine, so it is off the critical path. What the review found, kept for whoever builds it:
 
-When block N is placed (after its record is complete; in the shared area, after its publication and last check):
-
-- **Out of N:** for each link point of N whose target RIP is on N's own linear pages, the target's key is known without
-  a walk (the same frame, the target's page offset, N's context): one exact L2 probe. A live target T with `local(T, N)`
-  is linked at once, in the legal form (L-b in N's trampoline, else L-s), under T's lock as any link.
-- **Into N:** the blocks placed from N's first frame are on that frame's page chain. For each live block S on it (at most
-  64 looked at; a longer chain leaves the rest to the linker), each unlinked point of S whose target is N's RIP in N's
-  context, with `local(N, S)`, is linked to N.
-- The lazy linker (`svc #LINK`) stays for what this leaves: a chain longer than the bound, a point whose lock was held, and
-  all checked links.
-
-Words and synchronization: N's own words are written before N is published or entered (no rule applies: nobody can
-run them). The words in S are published code: only `patchable` pairs, and all the words of one placement are
-synchronized in one round (`synchronize_offsets`), where today each link is a trip into the resident and a round of its
-own. In the shared area the links *into* N also wait for section 4's `synced` rule (N is new: a peer running S must have
-passed its resident since N's stamp): they are queued (a small per-vCPU list of (source, point, target, stamp)) and
-written at a later resident entry of the placing vCPU once no peer is behind; until then that exit takes the lazy
-path. On the private areas (chunk 1b) nothing waits.
-
-Soundness is that of a local link made lazily, at an earlier time: the conditions (`local`, same context, both live,
-the point unlinked and holding its admitted word) do not depend on which vCPU asks or when. A REP string's self-exit is
-linked as today's plain local link is (it is never a checked link). A crossing target is local only to a source that
-crosses the same pages, so the rule already refuses the unsafe case.
-
-What it removes: every linker trip for an in-page transfer whose two blocks exist, on every vCPU, including the first
-vCPU to run them: this part of the gain does not depend on peers. How much that is, is chunk 1a's measurement.
+- The claim "a link made at placement is the same link made lazily" was wrong in four places. The lazy linker and `find`
+  refuse things placement does not know: a system-instruction record as target (its `code` is the fill point: a link
+  would branch into the next block placed; `cache.rs` 1942), targets at an instruction breakpoint and an STI-first
+  block's self-link (`execution.rs` 793-798), points already holding a checked link (`Link::Bad` would halt), and
+  anything before `kept` and the reuse check have passed (`execution.rs` 355-407; the check compares the copy word for
+  word). An eager link belongs after those, in `find`, filtered to absolute live blocks with code.
+- The page chain holds every record filed from the frame (decodes, translations, instances, dead ones), so a walk of 64
+  buys little; an index of pending edges by (frame, offset, context) would replace it.
+- It removes less than it seems: the trip that places the target stays, and the linker links that source anyway.
+  Outbound-only linking (up to four exact L2 probes, no walk) covers loops and joins and is what to build first, if ever.
+- Its measurement is not the sampled transitions of the draft (those are nearly all linked already) but the linker's
+  trips classed by what would have removed them: local with the target older than the source (outbound eager), local
+  with the target newer (inbound), target placed in this trip (nothing), cross-page (nothing), not linkable (nothing),
+  each charged its ticks. Block numbers rise in placement order, so the classing is free.
 
 ## 5. Stops without patching code
 
@@ -528,15 +535,10 @@ plan's first draft put second is done (the counting boot); what is still worth c
    mark/write order with the last bit check, the record `state` lock and inbound list, the flush words with away, the
    `synced`/`stamp` rule, `patchable`. Pure code on atomics with the unit tests and mutations of section 9. New file
    `crates/abi/src/shared.rs` and one line in `lib.rs`.
-   - **1a, measure in-page against cross-page transfers** (the counting build, `.natemu/desktop-counting-wt`, case
-     `desktop-kde-count`; warm Konsole, the Chromium start, Speedometer). By execution, cheaply: every doorbell stop
-     already ends at the exit the running block takes next and `stopped` (`execution.rs` 2718) knows which (a link
-     point and its target RIP, or the computed exit), so three counters there sample executed transitions, weighted by
-     time: in-page (the target on the block's own linear pages), cross-page, computed. And by cost: `svc #LINK` trips and
-     their ticks split by `local`. Neither changes generated code.
-   - **1b, in-page linking at placement, on today's private areas** (section 4a without the `synced` queue; the plain link
-     form as today, since nothing is shared yet). One A/B on the cases 1a measured. It edits `file`/`copy` and `link` in
-     `cache.rs`, which P1 rewrites: small enough to rebase either way; built first because it pays without anything else.
+   - **1a (optional, gates nothing): class the linker's trips** as section 4a's last item says, in the counting build. It
+     prices eager linking and, split by `local`, says how many transfers chunk 4 turns into checked links. The sampled
+     exits in `stopped` (in-page, cross-page, computed, by CPL) are the execution-weighted number chunk 4 wants.
+   - (1b, eager in-page linking on the private areas: dropped from the path, section 4a.)
 2. **Layout.** The spans, their mappings in every vCPU and both shadow spaces, the tail slot, range checks; unused. Test:
    a word written through one vCPU's alias is executed by another (a K1 program).
 3. **Stops by the private tail,** on the private areas: `arm`/`disarm` and `armed_words` removed, the `DEAD` filters
@@ -580,12 +582,11 @@ Verdict: accept with fixes. Every blocking finding is adopted.
 - **B5 (blocking), chunks and chain heads across a flush.** Adopted: chunks are given up in step 3; chain heads carry the
   epoch (section 8, steps 3-4).
 - **B6 (blocking), an 8-bit epoch wraps.** Adopted: 15 bits, and the wrapping flush clears L2 (section 3).
-- **After the review, the owner's direction** (section 4a): in-page edges linked once at placement, inter-page transfers
-  per vCPU. It is the reviewer's first alternative, narrowed to the edges that hold for every vCPU and process, and so
-  moved from "a sibling beside P2" into the plan (chunks 1a and 1b, before anything shared). Review note: section 4a was
-  written after the independent review and has not been through it; for its review: the bound on the chain walk, the
-  queue of inbound links waiting for `synced` (the one place where the eager form meets B2), and that a link made at
-  placement and the same link made lazily are told apart by nothing a test or the reuse check reads.
+- **Second review (Opus, section 4a's eager in-page linking):** accept with fixes; four blocking findings (a decode
+  record as a link target, `Link::Bad` halting, linking before `kept` and the reuse check, the breakpoint and STI-first
+  refusals), the measurement and the build order corrected. The owner then kept linking lazy; the findings are
+  recorded in section 4a. One finding reaches the plan itself and is adopted: instruction breakpoints are per vCPU and
+  shared links are not (section 4, the armed count).
 - **N1** crossing blocks: both frames marked, compared and walked (section 6). **N2** flags written after filing move
   into `state` (section 3). **N3** linkers only try the lock (section 4). **N4** the host's flush has its own form, and
   host tools read the shared spans (section 8, step 6). **N5** the estimate: replaced by the counting boot's numbers
@@ -602,7 +603,7 @@ Verdict: accept with fixes. Every blocking finding is adopted.
 
 | Alternative | Removes | Verdict |
 | --- | --- | --- |
-| Link at placement: when a block is placed, link its exits whose targets are in L2, and the recent sources into it, in one synchronization (private caches) | link trips for *all* code, not only peers' | Adopted, for in-page edges, into the plan (section 4a, chunks 1a and 1b); cross-page edges cannot be linked for everyone and stay per vCPU. |
+| Link at placement: when a block is placed, link its exits whose targets are in L2, and the recent sources into it, in one synchronization (private caches) | link trips for *all* code, not only peers' | Evaluated for in-page edges (section 4a, second review) and set aside: the owner keeps linking lazy. |
 | Exact peer copy (cross-vCPU reuse option (a) with a shared key index): copy a peer's placed block at the same RIP | most of class (a)'s request time | Rebutted as the end state: every vCPU still places and links its copy, memory stays N-fold, and class (b) is untouched, which the 1-vCPU run shows is the same cost in another class. It also reads peers' private records, whose every field is written with plain stores (that plan's reasons against (a) stand). It is the fallback if chunk 4's forms cost too much. |
 | Copy a peer's whole page group, links inside it intact | placement and same-page links of peers' code | As above: a cheaper copy is still a copy per vCPU and per flush. |
 | Share only hot code, or one area per address space | a subset | Rebutted (the reviewer agrees): the same protocol and burden for less; the kernel is shared by every address space anyway. |
@@ -610,7 +611,7 @@ Verdict: accept with fixes. Every blocking finding is adopted.
 
 The review's order (count first, build the cheap competitors, then decide) is answered by the counting boot for the
 request side: class (a) is 59% of request time, not a margin. Its point that the *link* side has a cheaper competitor
-stands, and is why linking at placement is now section 4a.
+stands; section 4a records what building it would take.
 
 ## 14. As built
 
@@ -627,4 +628,4 @@ skipped, with the suite's one known bug (`block-abandoned-worker-retire-timeout`
 1. The private tail (chosen; the review agrees) or the entry poll?
 2. If chunk 4 shows checked cross-page links cost more than they save, does chunk 7 wait for P1's guarded entries?
 3. The shared area's default size (64 MiB proposed) and whether `machine.code_mib` keeps its meaning.
-4. (Answered November 26: in-page linking at placement is part of the plan, section 4a.)
+4. (Answered November 26: linking stays lazy, section 4a.)

@@ -123,7 +123,12 @@ impl Table<'_> {
     /// Publishes `record` (complete, its code synchronized, on its pages' chains) under the key hashed to `hash`.
     /// `probe` says what any record found on the way is to this key (it is asked for every current slot, whatever its
     /// tag: a dead record's slot is taken whatever key it had).
-    pub fn publish(&self, hash: u64, record: u32, mut probe: impl FnMut(u32) -> Probe) -> Published {
+    pub fn publish(
+        &self,
+        hash: u64,
+        record: u32,
+        mut probe: impl FnMut(u32) -> Probe,
+    ) -> Published {
         let new = slot(record, self.epoch, tag_of(hash));
         for i in 0..self.window {
             let at = self.at(hash, i);
@@ -131,7 +136,9 @@ impl Table<'_> {
             loop {
                 if self.current(s) {
                     match probe(slot_record(s)) {
-                        Probe::Match if slot_tag(s) == tag_of(hash) => return Published::Adopt(slot_record(s)),
+                        Probe::Match if slot_tag(s) == tag_of(hash) => {
+                            return Published::Adopt(slot_record(s));
+                        }
                         Probe::Match | Probe::Other => break, // next slot
                         Probe::Dead => {}
                     }
@@ -286,7 +293,9 @@ impl Barrier<'_> {
     /// Asks for the flush after epoch `e` (the epoch the caller's shared state is of): `true` if the caller is the
     /// requester; `false`: another vCPU is, and the caller takes part as a peer.
     pub fn ask(&self, e: u64) -> bool {
-        self.request.compare_exchange(e, e + 1, SeqCst, SeqCst).is_ok()
+        self.request
+            .compare_exchange(e, e + 1, SeqCst, SeqCst)
+            .is_ok()
     }
     /// A flush this vCPU has not made ready for: the epoch asked for, if it is beyond `seen`.
     pub fn pending(&self, seen: u64) -> Option<u64> {

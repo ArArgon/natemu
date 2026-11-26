@@ -34,11 +34,27 @@ fn only_b_nop_and_svc_words_are_patchable() {
     let brk = 0xd420_0000 | 0x7b << 5;
     let bl = 0x9400_0010;
     let bcond = 0x5400_0040;
-    for (old, new) in [(b, back), (b, NOP), (NOP, b), (svc, b), (b, svc), (svc, svc)] {
+    for (old, new) in [
+        (b, back),
+        (b, NOP),
+        (NOP, b),
+        (svc, b),
+        (b, svc),
+        (svc, svc),
+    ] {
         assert!(patchable(old, new), "{old:#x} -> {new:#x}");
     }
     // Today's plain link of a block placed whole (movz -> b), arming (b or movz -> brk) and anything else: refused.
-    for (old, new) in [(movz, b), (b, movz), (movz, brk), (b, brk), (brk, b), (bl, b), (bcond, b), (b, 0)] {
+    for (old, new) in [
+        (movz, b),
+        (b, movz),
+        (movz, brk),
+        (b, brk),
+        (brk, b),
+        (bl, b),
+        (bcond, b),
+        (b, 0),
+    ] {
         assert!(!patchable(old, new), "{old:#x} -> {new:#x}");
     }
 }
@@ -75,7 +91,10 @@ fn chunks_never_overlap_and_the_area_ends() {
 #[test]
 fn slot_fields_round_trip_and_the_epoch_wraps() {
     let s = slot(0x1ff_ffff, 5, 0xab_cdef);
-    assert_eq!((slot_record(s), slot_epoch(s), slot_tag(s)), (0x1ff_ffff, 5, 0xab_cdef));
+    assert_eq!(
+        (slot_record(s), slot_epoch(s), slot_tag(s)),
+        (0x1ff_ffff, 5, 0xab_cdef)
+    );
     assert_ne!(slot(1, 0, 0), 0);
     assert_eq!(slot_epoch(slot(1, EPOCHS + 3, 0)), 3);
     assert_eq!(RECORD_BITS + EPOCH_BITS + TAG_BITS, 64);
@@ -89,7 +108,11 @@ struct Records {
 }
 impl Records {
     fn new(n: usize) -> Self {
-        Self { keys: words64(n), dead: words32(n), next: AtomicUsize::new(1) }
+        Self {
+            keys: words64(n),
+            dead: words32(n),
+            next: AtomicUsize::new(1),
+        }
     }
     fn make(&self, key: u64) -> Option<u32> {
         let r = self.next.fetch_add(1, SeqCst);
@@ -118,7 +141,11 @@ fn hash_of(key: u64) -> u64 {
 #[test]
 fn the_table_publishes_adopts_reuses_dead_slots_and_fills() {
     let slots = words64(16);
-    let t = Table { slots: &slots, epoch: 3, window: 4 };
+    let t = Table {
+        slots: &slots,
+        epoch: 3,
+        window: 4,
+    };
     let r = Records::new(64);
     let (k1, k2) = (5, 5 + 13 * 7); // the same hash: slot and tag
     assert_eq!(hash_of(k1), hash_of(k2));
@@ -128,7 +155,10 @@ fn the_table_publishes_adopts_reuses_dead_slots_and_fills() {
     assert_eq!(t.find(hash_of(k1), r.probe(k1)), Some(a));
     // The same key again: the first is adopted, nothing is written.
     let dup = r.make(k1).unwrap();
-    assert_eq!(t.publish(hash_of(k1), dup, r.probe(k1)), Published::Adopt(a));
+    assert_eq!(
+        t.publish(hash_of(k1), dup, r.probe(k1)),
+        Published::Adopt(a)
+    );
     // Another key with the same tag: the next slot; each is found by its own key.
     let b = r.make(k2).unwrap();
     assert_eq!(t.publish(hash_of(k2), b, r.probe(k2)), Published::Here);
@@ -140,21 +170,41 @@ fn the_table_publishes_adopts_reuses_dead_slots_and_fills() {
     assert_eq!(t.find(hash_of(k2), r.probe(k2)), Some(b));
     let a2 = r.make(k1).unwrap();
     assert_eq!(t.publish(hash_of(k1), a2, r.probe(k1)), Published::Here);
-    assert_eq!(slot_record(slots[hash_of(k1) as usize & 15].load(SeqCst)), a2);
+    assert_eq!(
+        slot_record(slots[hash_of(k1) as usize & 15].load(SeqCst)),
+        a2
+    );
     assert_eq!(t.find(hash_of(k1), r.probe(k1)), Some(a2));
     // A full window of live records of other keys.
     for i in 2..4 {
         let k = 5 + 13 * 7 * i;
-        assert_eq!(t.publish(hash_of(k), r.make(k).unwrap(), r.probe(k)), Published::Here);
+        assert_eq!(
+            t.publish(hash_of(k), r.make(k).unwrap(), r.probe(k)),
+            Published::Here
+        );
     }
     let k = 5 + 13 * 7 * 9;
-    assert_eq!(t.publish(hash_of(k), r.make(k).unwrap(), r.probe(k)), Published::Full);
+    assert_eq!(
+        t.publish(hash_of(k), r.make(k).unwrap(), r.probe(k)),
+        Published::Full
+    );
     // The next epoch: every slot is empty, and is taken again.
-    let t = Table { slots: &slots, epoch: 4, window: 4 };
+    let t = Table {
+        slots: &slots,
+        epoch: 4,
+        window: 4,
+    };
     assert_eq!(t.find(hash_of(k2), r.probe(k2)), None);
-    assert_eq!(t.publish(hash_of(k), r.make(k).unwrap(), r.probe(k)), Published::Here);
+    assert_eq!(
+        t.publish(hash_of(k), r.make(k).unwrap(), r.probe(k)),
+        Published::Here
+    );
     // The wrap: a slot of epoch e reads as current at e + EPOCHS, so that flush clears the table.
-    let wrapped = Table { slots: &slots, epoch: 4 + EPOCHS, window: 4 };
+    let wrapped = Table {
+        slots: &slots,
+        epoch: 4 + EPOCHS,
+        window: 4,
+    };
     assert!(wrapped.find(hash_of(k), r.probe(k)).is_some());
     wrapped.clear();
     assert_eq!(wrapped.find(hash_of(k), r.probe(k)), None);
@@ -166,9 +216,17 @@ fn the_table_publishes_adopts_reuses_dead_slots_and_fills() {
 fn a_live_published_record_is_always_found() {
     const KEYS: u64 = 40;
     let slots = words64(256);
-    let t = Table { slots: &slots, epoch: 1, window: 256 };
+    let t = Table {
+        slots: &slots,
+        epoch: 1,
+        window: 256,
+    };
     let r = Records::new(200_000);
-    let (found, adopted, full) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+    let (found, adopted, full) = (
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+    );
     thread::scope(|s| {
         for id in 0..4u64 {
             let (t, r, found, adopted, full) = (&t, &r, &found, &adopted, &full);
@@ -200,7 +258,11 @@ fn a_live_published_record_is_always_found() {
                         assert!(got.is_some(), "live record {now} of key {key} not found");
                     }
                     // A guest write: some record dies (often this one, so slots are reused).
-                    let victim = if rng.below(2) == 0 { now as usize } else { 1 + rng.below(mine as usize) };
+                    let victim = if rng.below(2) == 0 {
+                        now as usize
+                    } else {
+                        1 + rng.below(mine as usize)
+                    };
                     r.dead[victim].store(1, SeqCst);
                 }
             });
@@ -232,10 +294,18 @@ impl Page {
         self.mask.fetch_or(own, SeqCst);
     }
     fn written_first(&self, p: Protocol) {
-        if p == Draft { bump(&self.generation) } else { clear(&self.mask); }
+        if p == Draft {
+            bump(&self.generation)
+        } else {
+            clear(&self.mask);
+        }
     }
     fn written_second(&self, p: Protocol) {
-        if p == Draft { clear(&self.mask); } else { bump(&self.generation) }
+        if p == Draft {
+            clear(&self.mask);
+        } else {
+            bump(&self.generation)
+        }
     }
     /// A writable install: allowed only when no code bit is set.
     fn may_store(&self) -> bool {
@@ -342,7 +412,10 @@ fn no_kept_block_of_the_final_generation_is_stale() {
         let (g, c) = (page.generation.load(SeqCst), page.content.load(SeqCst));
         for (l, bytes) in blocks.into_iter().flatten() {
             kept_blocks += 1;
-            assert!(l != g || bytes == c, "round {round}: a block of content {bytes} is live at content {c}");
+            assert!(
+                l != g || bytes == c,
+                "round {round}: a block of content {bytes} is live at content {c}"
+            );
         }
     }
     assert!(kept_blocks > ROUNDS);
@@ -358,22 +431,34 @@ fn after_a_cut_no_link_names_the_target_and_none_is_made() {
     let states: Vec<State> = (0..TARGETS).map(|_| State(AtomicU32::new(0))).collect();
     let inbound = words32(TARGETS);
     let cut_done = words32(TARGETS);
-    let (made, refused, done) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false));
+    let (made, refused, done) = (
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicBool::new(false),
+    );
     let tries = AtomicUsize::new(0);
     thread::scope(|s| {
         for id in 0..3u64 {
-            let (word, out, next, states, inbound, cut_done, made, refused, done, tries) =
-                (&word, &out, &next, &states, &inbound, &cut_done, &made, &refused, &done, &tries);
+            let (word, out, next, states, inbound, cut_done, made, refused, done, tries) = (
+                &word, &out, &next, &states, &inbound, &cut_done, &made, &refused, &done, &tries,
+            );
             s.spawn(move || {
                 let mut rng = Rng(9 + id);
                 while !done.load(SeqCst) {
                     let (src, t) = (rng.below(SOURCES), rng.below(TARGETS));
                     let was_cut = cut_done[t].load(SeqCst) != 0;
                     tries.fetch_add(1, SeqCst);
-                    let l = link(&out[src], src as u32 + 1, &states[t], &inbound[t], || true, |head| {
-                        next[src].store(head, SeqCst);
-                        word[src].store(t as u32 + 1, SeqCst);
-                    });
+                    let l = link(
+                        &out[src],
+                        src as u32 + 1,
+                        &states[t],
+                        &inbound[t],
+                        || true,
+                        |head| {
+                            next[src].store(head, SeqCst);
+                            word[src].store(t as u32 + 1, SeqCst);
+                        },
+                    );
                     match l {
                         Linked::Made => {
                             assert!(!was_cut, "a link into a target cut before the attempt");
@@ -387,7 +472,8 @@ fn after_a_cut_no_link_names_the_target_and_none_is_made() {
                 }
             });
         }
-        let (word, out, next, states, inbound, cut_done, tries) = (&word, &out, &next, &states, &inbound, &cut_done, &tries);
+        let (word, out, next, states, inbound, cut_done, tries) =
+            (&word, &out, &next, &states, &inbound, &cut_done, &tries);
         let (refused, done) = (&refused, &done);
         s.spawn(move || {
             for t in 0..TARGETS {
@@ -415,8 +501,17 @@ fn after_a_cut_no_link_names_the_target_and_none_is_made() {
         });
     });
     assert!(made.load(SeqCst) > SOURCES);
-    assert!(word.iter().chain(&out).chain(&inbound).all(|w| w.load(SeqCst) == 0));
-    assert!(states.iter().all(|s| s.dead() && s.0.load(SeqCst) & LOCK == 0));
+    assert!(
+        word.iter()
+            .chain(&out)
+            .chain(&inbound)
+            .all(|w| w.load(SeqCst) == 0)
+    );
+    assert!(
+        states
+            .iter()
+            .all(|s| s.dead() && s.0.load(SeqCst) & LOCK == 0)
+    );
 }
 
 #[test]
@@ -438,10 +533,19 @@ fn a_local_link_waits_for_every_peer_to_pass_its_resident() {
 fn barrier(vcpus: usize, check_on_return: bool) -> bool {
     let (request, released) = (AtomicU64::new(0), AtomicU64::new(0));
     let (ack, away) = (words64(vcpus), words64(vcpus));
-    let b = Barrier { request: &request, released: &released, ack: &ack, away: &away };
+    let b = Barrier {
+        request: &request,
+        released: &released,
+        ack: &ack,
+        away: &away,
+    };
     let in_code = words32(vcpus);
-    let (resetting, area_epoch, broken, flushes) =
-        (AtomicBool::new(false), AtomicU64::new(0), AtomicBool::new(false), AtomicUsize::new(0));
+    let (resetting, area_epoch, broken, flushes) = (
+        AtomicBool::new(false),
+        AtomicU64::new(0),
+        AtomicBool::new(false),
+        AtomicUsize::new(0),
+    );
     thread::scope(|s| {
         for v in 0..vcpus {
             let (b, in_code, resetting, area_epoch, broken, flushes) =
