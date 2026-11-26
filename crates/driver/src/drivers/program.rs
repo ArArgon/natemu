@@ -1451,6 +1451,9 @@ pub(crate) struct Args {
     /// `shadow::POOL_MIN_PAGES`): a small pool fills, for tests of the eviction path
     #[arg(long, value_name = "PAGES", default_value_t = natemu_abi::shadow::POOL_MAX_PAGES)]
     shadow_pool_pages: usize,
+    /// The store's code in MiB, in whole regions (`machine.shared_code_mib`; default: the budget rule)
+    #[arg(long = "shared-code", value_name = "MIB", value_parser = natemu::execution::parse_shared_code_mib)]
+    shared_code_mib: Option<usize>,
     #[arg(long)]
     code_shape: bool,
     #[arg(long)]
@@ -2039,6 +2042,7 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
             pool,
             firmware,
             args.shadow_pool_pages,
+            args.shared_code_mib,
         )?,
         None => execution::prepare_with_firmware(
             resident,
@@ -2048,6 +2052,7 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
             pool,
             firmware,
             args.shadow_pool_pages,
+            args.shared_code_mib,
         )?,
     };
     if let Some((gpa, bytes)) = &d.spaces[0].legacy_rom {

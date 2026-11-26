@@ -119,6 +119,9 @@ pub(crate) struct Args {
     /// least 285: a small pool fills, for tests of the full reset]
     #[arg(long, value_name = "PAGES", value_parser = natemu::execution::parse_shadow_pool_pages)]
     shadow_pool_pages: Option<usize>,
+    /// The store's code in MiB, in whole regions of 126 MiB (`machine.shared_code_mib`) [default: the budget rule]
+    #[arg(long = "shared-code", value_name = "MIB", value_parser = natemu::execution::parse_shared_code_mib)]
+    shared_code_mib: Option<usize>,
     /// Load into host memory and run nothing (RUNTIME and FEXC are not opened)
     #[arg(long)]
     load_only: bool,
@@ -228,6 +231,7 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
         vcpus,
         code_bytes,
         shadow_pool_pages,
+        shared_code_mib,
         load_only,
         dump,
         stop_at,
@@ -356,6 +360,7 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
         rsdp,
         code_bytes,
         shadow_pool_pages: shadow_pool_pages.unwrap_or(natemu_abi::shadow::POOL_MAX_PAGES),
+        shared_code_mib,
         strict_unassigned: strict,
         lost_ticks: lost,
         watchdog: std::time::Duration::from_millis(watchdog_ms),

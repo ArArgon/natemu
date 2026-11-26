@@ -104,8 +104,9 @@ fn from_el0(spsr: u64) -> bool {
     spsr & 0x1f == 0
 }
 /// The resident's private window (its pages are EL1-only, the code area EL0 execute-only; the guest-RAM alias included)
-/// and, above it, the code area's two aliases (the region row), with the unmapped addresses between.
-const WINDOW: core::ops::Range<u64> = PRIVATE..cache::CODE_WRITE_VA + cache::ROW_BYTES;
+/// and, above it, the code area's two aliases (the region row) and the store (`cache::store`), with the unmapped addresses
+/// between.
+const WINDOW: core::ops::Range<u64> = PRIVATE..cache::store::END_VA;
 
 fn record() -> *mut State {
     STATE_VA as *mut State
@@ -209,6 +210,7 @@ pub unsafe fn start() -> ! {
         halt(&s, stop::UNSUPPORTED_MODE)
     }
     cache::fill_probes();
+    cache::store_test_start();
     cache::reset();
     #[cfg(feature = "io-test-hooks")]
     crate::io_test::ready(s.vcpu as usize);
@@ -2331,6 +2333,15 @@ unsafe fn enter(s: &mut State, block: &Block) -> ! {
     if s.shadow_entry != 0 {
         s.shadow_entry = pc;
     }
+    // The store's test hook (`Control::store_test`): every other entry goes in through the store's trampoline, which
+    // reaches this vCPU's dispatcher's miss with the RIP in x0 (and the vCPU's mark, `cache::store_test_missed`);
+    // interrupts masked for its three words, which are no block's.
+    let mut spsr = BLOCK_SPSR;
+    if s.shadow_entry == 0 && s.stop_wanted == 0 && cache::control().pic_test == 0 && block.flags & cache::STEP == 0 {
+        if let Some(at) = cache::store_test_entry(block.rip, s.blocks) {
+            (f.x[0], pc, spsr) = (block.rip, at, BLOCK_SPSR | 0x80);
+        }
+    }
     f.sp = STACK_TOP;
     sse::fill(f, &s.cpu);
     s.blocks += 1;
@@ -2343,7 +2354,7 @@ unsafe fn enter(s: &mut State, block: &Block) -> ! {
         }
         select_guest_space(s);
         crate::perf::enter(crate::perf::GUEST);
-        enter_allocated(f, pc, BLOCK_SPSR | nzcv, alignment_check(&s.cpu))
+        enter_allocated(f, pc, spsr | nzcv, alignment_check(&s.cpu))
     }
 }
 
@@ -2412,6 +2423,10 @@ pub unsafe fn returned(frame_ptr: *mut NativeFrame, kind: u64, esr: u64, far: u6
                 linker(frame, elr)
             }
             svc::MISS if cache::head_pc(elr) == miss => {
+                // (The store's test hook alone enters the store's row.)
+                if elr.wrapping_sub(cache::store::CODE_VA) < cache::store::ROW_BYTES {
+                    cache::store_test_missed(elr, &mut (*frame_ptr).x[0]);
+                }
                 miss_fast(frame);
                 missed(frame)
             }

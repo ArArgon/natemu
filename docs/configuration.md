@@ -88,6 +88,7 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | | `smbios` | `true` | SMBIOS 3.0 tables naming the machine `natemu` (what `dmidecode` and `/sys/class/dmi/id` show), the entry point at F0000H; a firmware boot or a Multiboot kernel ignores it |
 | | `ps2` | `true` | An 8042 controller with a PS/2 keyboard and mouse (no host input reaches them yet); `false` leaves port 64H a reset-only register |
 | | `shadow_pool_pages` | `16384` | The most 4 KiB page-table pages each processor may use to map the guest's memory ([below](#page-tables-for-guest-memory)) |
+| | `shared_code_mib` | an eighth of the guest's RAM, less on a Mac with little memory to spare | Room set aside for translated code all processors will share, in MiB, rounded up to whole 126 MiB parts (at most 16); nothing uses it yet ([below](#shared-code)) |
 | `[serial]` | `output` | standard output | A file path, or the word `stdout` |
 | | `stdin` | `false` | Feed standard input to COM1 |
 | `[engine]` | `fexc` | none (required) | The fexc compiler |
@@ -182,6 +183,14 @@ it as `evictions`.
 
 `shadow_pool_pages` lowers the limit, to any number of pages from 285 to 16384: to bound the host memory a guest can
 take this way, or for tests that need the tables to fill (`--set machine.shadow_pool_pages=285`).
+
+### Shared code
+
+natemu is being changed so that all processors run one copy of the translated code instead of one each. The room for
+that copy is reserved at start (address space only: a page costs memory once it is used) and nothing uses it yet. Its
+size is an eighth of the guest's RAM in whole parts of 126 MiB, at least one part and at most 16, and at most a third of
+what the Mac has left after the guest's RAM, 3 GiB for macOS and natemu's own caches; `shared_code_mib` sets it
+instead (`--set machine.shared_code_mib=252` reserves two parts).
 
 ### A second console
 
@@ -319,6 +328,7 @@ none) and the key. All of these are found before the VM starts, and the process 
 | `--set machine.nope: unknown key; expected one of ...` | Unknown key; the message lists all valid keys |
 | `--set machine.ram: set twice on the command line` | A key given twice |
 | `c.toml: machine.shadow_pool_pages: 100: from 285 to 16384 pages` | The pool limit is outside its range |
+| `c.toml: machine.shared_code_mib: 0: from 1 to 2016 MiB (whole regions of 126 MiB, at most 16)` | The shared code's size is outside its range |
 | `--set machine.ps2: bad boolean "maybe": 1/0, yes/no, on/off or true/false` | A switch (`machine.pvpanic`, `machine.smbios`, `machine.ps2`, ...) given something else |
 | `--disk: the config file lists [[disk]] devices; use --set disk.ID.path=... or edit the file` | Flag and file disagree on who owns the devices |
 | `c.toml: disk "a" is its own backing file` | `backing` and `path` are one file |

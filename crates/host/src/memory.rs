@@ -388,6 +388,44 @@ pub(crate) fn map_regions(memory: &Memory, window: usize, end: u64) {
     }
 }
 
+/// The store (shared-code plan section 3, `cache::store`) in the address space of the owner whose block of the backing
+/// starts at `window`, the store's own backing starting at `store` (every owner's the same) and laid out as `layout`:
+/// its code row's executable alias (EL0 execute-only), each region's first 2 MiB the owner's own head (its code backing's
+/// first 2 MiB, as in its private row) and the rest the store's code; the row's writable alias (EL1 read/write), the code
+/// only (a head alias there stays unmapped: the head is written through the private row); and the records and lookup
+/// spans (EL1 read/write). All in 2 MiB blocks, above the private row in the window's level-1 table, which every root of
+/// the owner links (the supervisor, user and compat spaces alike), through level-2 tables of the owner's region-table
+/// area (`cache::store::table`, one page a GiB). Written once, before any vCPU runs.
+pub(crate) fn map_store(memory: &Memory, window: usize, store: usize, layout: natemu_abi::execution::cache::store::Layout) {
+    use natemu_abi::execution::cache::{self, store as st};
+    const GIB: u64 = 1 << 30;
+    assert!(layout.valid());
+    let put = |va: u64, target: usize, rights: Rights| {
+        assert!((st::CODE_VA..st::END_VA).contains(&va) && va % cache::BLOCK as u64 == 0 && target % cache::BLOCK == 0);
+        let table = window + st::table(va);
+        // (Linked at every block: the writable alias's first block of a GiB is a head alias, not mapped.)
+        memory.word(window + 0x12000 + 8 * (1 + ((va - PRIVATE) / GIB) as usize), IPA + table as u64 + 3);
+        memory.word(table + ((va % GIB) / cache::BLOCK as u64 * 8) as usize, (IPA + target as u64) | BLOCK | rights.protection());
+    };
+    for (write, va, rights) in [(false, st::CODE_VA, Rights::Code), (true, st::CODE_WRITE_VA, Rights::Data)] {
+        for at in (0..layout.code_end()).step_by(cache::BLOCK) {
+            if st::in_region(at) < cache::REGION_HEAD {
+                if !write {
+                    put(va + at, window + cache::code_at(st::in_region(at)), rights);
+                }
+            } else {
+                put(va + at, store + st::backing(at) as usize, rights);
+            }
+        }
+    }
+    for at in (0..layout.records_span()).step_by(cache::BLOCK) {
+        put(st::RECORDS_VA + at, store + (layout.records_at() + at) as usize, Rights::Data);
+    }
+    for at in (0..layout.lookup_span()).step_by(cache::BLOCK) {
+        put(st::LOOKUP_VA + at, store + (layout.lookup_at() + at) as usize, Rights::Data);
+    }
+}
+
 /// G1: the guest-state page's EL0 alias (the host-selected `va`, x28 of generated code), EL0 and EL1 read/write,
 /// never executable, backed by window `window`'s page at backing offset `target` (its frame page): one upper-root entry of
 /// each shadow space (an entry below 256, which no shadow uses) links that space's own level-1 and level-2 tables

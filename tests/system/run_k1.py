@@ -173,6 +173,14 @@ Perf chunk 11 (natemu only):
   and probe pointed again, the reuse check comparing them). Three passes: the count and the stored value exact, the fill
   point in region 1, links into the other region made checked (through the dispatcher) and counted (`k1.regions` =
   [regions, the fill point's, far links]; `k1.pic[28]`, checked links), copies made, no flush but the driver's first.
+- `--store-test` (shared-code plan chunk 2; natemu only; system case `k1-store`, with `regions`): the store (the code
+  area all vCPUs map, `cache::store`) is STORE_REGIONS regions (`--shared-code`), and the resident's test hook
+  (NATEMU_STORE_TEST=1) is on: each CPU writes its own tail slot (`movk x0, #(cpu + 1), lsl #48`; `b` to its dispatcher's
+  miss), the first CPU at start writes one `b` to the tail slot at the first code word of the store's last region through
+  the store's writable alias, and every other block entry of every CPU goes in there with the block's RIP in x0. Each
+  CPU's `k1.store` = [regions, wrote, entries, foreign]: one CPU wrote it, every CPU counted misses from the last region's
+  head alias with its own mark on the RIP (its own head ran: a word written by another CPU, executed, reached this CPU's
+  dispatcher), and none from anywhere else.
 - `counts`: `cr3-switch` at K and 2K rounds on 1 vCPU: the resident's translation requests and the host's compiles must
   not grow with the rounds (K1: a CR3 load keeps translations); with `--base-host/--base-runtime` the same counts for
   another build (before K1) are reported beside them.
@@ -999,6 +1007,7 @@ REGION_CAP = {False: 320 << 10, True: 192 << 10}   # by block size 1
 REGIONS_CODE = ['--code-cache', str(192 << 20)]   # above one region's worth (128 MiB less the head): a row of two
 RG_STORE = 0x5ffc                 # the tail's 8-byte store, across the CPU's pages d + 0x5000 | 0x6000
 RG_VALUE = 0x1122334455667700
+STORE_REGIONS = 2                 # `--store-test`: the store's regions (`--shared-code`, 126 MiB each); its last is odd
 
 
 def regions_body(i):
@@ -2116,6 +2125,10 @@ def run(a, prog, extra, host=None, runtime=None, tag='', check=True, page_mode=N
     env.pop('NATEMU_REGION_CAP', None)
     if regions:
         env['NATEMU_REGION_CAP'] = str(REGION_CAP[bool(extra)])
+    env.pop('NATEMU_STORE_TEST', None)
+    if a.store_test:   # the store's test hook (module docstring, `--store-test`)
+        env['NATEMU_STORE_TEST'] = '1'
+        options = options + ['--shared-code', str(STORE_REGIONS * 126)]
     for var in ('NATEMU_POOL_RING_KB', 'NATEMU_POOL_INDEX_SLOTS', 'NATEMU_POOL_LOOKUP'):
         env.pop(var, None)
     if pooled:
@@ -2200,6 +2213,8 @@ def main():
     ap.add_argument('--page-currency', default='on', choices=('on', 'off', 'check', 'check-halt'), help='the page record mode of every run (local-gpa and the check programs keep their own)')
     ap.add_argument('--hooks-host', type=pathlib.Path, help='an io-test-hooks host for the hold cases (default: built into target/hooks)')
     ap.add_argument('--hooks-runtime', type=pathlib.Path, help='its resident')
+    ap.add_argument('--store-test', action='store_true', help='the store\'s test hook (NATEMU_STORE_TEST=1) with a store of '
+                    'STORE_REGIONS regions: every other block entry through a word one CPU wrote in its last region')
     ap.add_argument('--timeout', type=int, default=300, help='seconds a run may take before it is killed as hung (the suite gives parallel shards more: link-full is slow under load)')
     a = ap.parse_args()
     set_link_cap(MAX_LINKS if a.full_links else LINK_CAP)
@@ -2277,6 +2292,13 @@ def main():
                     if (row, at) != (2, 1) or far < 1 or k1['pic'][28] < 1 or k1['reuse']['copies'] < 1 or c['stats']['flushes'] != 1:
                         problems.append(f"cpu{v} regions {[row, at, far]} (want 2 regions, the fill point in region 1, far links), checked links {k1['pic'][28]}, "
                                         f"copies {k1['reuse']['copies']}, flushes {c['stats']['flushes']}, code used {k1['used'][0]:#x}")
+                # The store's test hook: a row of STORE_REGIONS regions; one CPU wrote the trampoline, and every CPU's entries
+                # through it reached its own head's miss in the last region (so the others ran a word the writer wrote).
+                if a.store_test and out:
+                    stores = [c['stats']['k1']['store'] for c in out['cpus']]
+                    if sum(w for _, w, _, _ in stores) != 1 or any(r != STORE_REGIONS or e < 1 or f != 0 for r, _, e, f in stores):
+                        problems.append(f'store {stores} (want [regions, wrote, entries, foreign]: {STORE_REGIONS} regions, one writer, '
+                                        'entries on every CPU, none foreign)')
                 seen = {}
                 if out and name in EITHER:
                     for v, c in enumerate(out['cpus']):

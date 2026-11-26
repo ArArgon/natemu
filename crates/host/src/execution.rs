@@ -44,6 +44,12 @@ pub struct Backing {
     pub(crate) memory: Arc<Memory>,
     pub(crate) n: usize,
     stride: usize,
+    /// The store (`cache::store`): its size and its backing's offset (after the last vCPU's block, before the pool).
+    /// (Read by the tests; the resident's use of it comes with chunk 7.)
+    #[allow(dead_code)]
+    pub(crate) store: cache::store::Layout,
+    #[allow(dead_code)]
+    pub(crate) store_offset: usize,
     /// Guest-physical RAM through the host's alias: valid while `memory` is mapped, so never handed out by value in safe
     /// code (`GuestRam` is `Copy`: a copy would outlive the backing; R2 review).
     pub(crate) ram: GuestRam,
@@ -353,7 +359,7 @@ pub fn prepare_with_pool(
     ram_bytes: usize,
     pool: bool,
 ) -> Result<Backing> {
-    prepare_with_firmware(resident, code_bytes, n, ram_bytes, pool, &[], shadow::POOL_MAX_PAGES)
+    prepare_with_firmware(resident, code_bytes, n, ram_bytes, pool, &[], shadow::POOL_MAX_PAGES, None)
 }
 /// [`prepare_with_pool`] with a firmware image (M2 Part 2, docs/restructure/firmware-mode.md; empty: none, as
 /// [`prepare_with_pool`]): `image` (whole pages, at most `exec::MAX_FIRMWARE_BYTES`) at guest-physical
@@ -361,7 +367,10 @@ pub fn prepare_with_pool(
 /// space only: the untouched part is never backed), so the image's backing offset is its guest-physical address's as RAM's
 /// is; the resident's alias maps its 2 MiB blocks read-only (`Control::firmware_bytes` tells it the image's size). Each
 /// vCPU's shadow tables come from the first `shadow_pool_pages` pages of its pool's reservation (`shadow::POOL_MAX_PAGES`,
-/// the default, is all of it; at least `shadow::POOL_MIN_PAGES`): the launch's `machine.shadow_pool_pages`.
+/// the default, is all of it; at least `shadow::POOL_MIN_PAGES`): the launch's `machine.shadow_pool_pages`. The store
+/// (`cache::store`, shared-code plan section 3) has `shared_code_mib` of code in whole regions (`machine.shared_code_mib`),
+/// or by the budget rule when `None` ([`store_regions`]).
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_with_firmware(
     resident: &str,
     code_bytes: usize,
@@ -370,6 +379,7 @@ pub fn prepare_with_firmware(
     pool: bool,
     image: &[u8],
     shadow_pool_pages: usize,
+    shared_code_mib: Option<usize>,
 ) -> Result<Backing> {
     unsafe extern "C" {
         fn getentropy(buf: *mut u8, len: usize) -> i32;
@@ -378,9 +388,45 @@ pub fn prepare_with_firmware(
         // SAFETY: the buffer is writable and 8 bytes, below getentropy's 256-byte limit.
         unsafe { getentropy(bytes.as_mut_ptr(), bytes.len()) }
     })?;
-    prepare_at_alias(resident, code_bytes, n, ram_bytes, va, pool, image, shadow_pool_pages)
+    prepare_at_alias(resident, code_bytes, n, ram_bytes, va, pool, image, shadow_pool_pages, shared_code_mib)
 }
 
+/// The host's memory (`hw.memsize`; 8 GiB when it cannot be read).
+fn host_memory() -> u64 {
+    let mut mem: u64 = 0;
+    let mut len = size_of::<u64>();
+    // SAFETY: `hw.memsize` is a u64; `len` its size.
+    let ok = unsafe {
+        libc::sysctlbyname(c"hw.memsize".as_ptr(), (&raw mut mem).cast(), &mut len, std::ptr::null_mut(), 0)
+    } == 0;
+    if ok { mem } else { 8 << 30 }
+}
+/// The store's regions for a guest of `ram_bytes` (shared-code plan section 3): `shared_code_mib` in whole regions
+/// (`machine.shared_code_mib`), else the budget rule on this host (`cache::store::budget`: its memory, the answer map's
+/// bound, [`cap_bytes`]).
+pub fn store_regions(ram_bytes: usize, shared_code_mib: Option<usize>) -> Result<u64> {
+    match shared_code_mib {
+        Some(mib) => cache::store::regions_for_mib(mib as u64).ok_or_else(|| shared_code_error(mib)),
+        None => Ok(cache::store::budget(ram_bytes as u64, host_memory(), cap_bytes() as u64)),
+    }
+}
+fn store_layout(ram_bytes: usize, shared_code_mib: Option<usize>) -> Result<cache::store::Layout> {
+    let layout = cache::store::Layout::new(store_regions(ram_bytes, shared_code_mib)?, exec::ram_end(ram_bytes as u64));
+    assert!(layout.valid());
+    Ok(layout)
+}
+fn shared_code_error(mib: usize) -> String {
+    let most = cache::store::MAX_REGIONS * cache::store::REGION_CODE >> 20;
+    format!("{mib}: from 1 to {most} MiB (whole regions of {} MiB, at most {})", cache::store::REGION_CODE >> 20, cache::store::MAX_REGIONS)
+}
+/// A launch's store size (`machine.shared_code_mib`, decimal MiB), checked as [`prepare_with_firmware`] checks it.
+pub fn parse_shared_code_mib(text: &str) -> Result<usize> {
+    let mib: usize = text.parse().map_err(|_| format!("bad size {text:?}"))?;
+    match cache::store::regions_for_mib(mib as u64) {
+        Some(_) => Ok(mib),
+        None => Err(shared_code_error(mib)),
+    }
+}
 /// The refusal of a pool size outside [`shadow::pool_pages_valid`]'s range (`machine.shadow_pool_pages`).
 fn shadow_pool_error(pages: usize) -> String {
     format!("{pages}: from {} to {} pages", shadow::POOL_MIN_PAGES, shadow::POOL_MAX_PAGES)
@@ -418,8 +464,9 @@ pub fn prepare_with_guest_state_alias(
     pool: bool,
     image: &[u8],
     shadow_pool_pages: usize,
+    shared_code_mib: Option<usize>,
 ) -> Result<Backing> {
-    prepare_at_alias(resident, code_bytes, n, ram_bytes, va, pool, image, shadow_pool_pages)
+    prepare_at_alias(resident, code_bytes, n, ram_bytes, va, pool, image, shadow_pool_pages, shared_code_mib)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -432,6 +479,7 @@ fn prepare_at_alias(
     pool: bool,
     image: &[u8],
     shadow_pool_pages: usize,
+    shared_code_mib: Option<usize>,
 ) -> Result<Backing> {
     if !shadow::pool_pages_valid(shadow_pool_pages as u64) {
         return Err(shadow_pool_error(shadow_pool_pages));
@@ -470,8 +518,11 @@ fn prepare_at_alias(
     // The code area's linear end (one region, or a row of them) and its backing: the head once, then each region's code.
     let code_end = cache::row_end(code_bytes);
     let stride = exec::BACKING_BYTES + cache::backing_bytes(code_end);
-    // The pool's span follows the last block and precedes guest RAM, so RAM stays the backing's last bytes (N7).
-    let pool_offset = n * stride;
+    // The store follows the last block: its code, records and lookup spans, one for the VM.
+    let store = store_layout(ram_bytes, shared_code_mib)?;
+    let store_offset = n * stride;
+    // The pool's span follows the store and precedes guest RAM, so RAM stays the backing's last bytes (N7).
+    let pool_offset = store_offset + store.backing_bytes() as usize;
     let pool_layout = if pool {
         pool_layout_from_env()?
     } else {
@@ -554,6 +605,8 @@ fn prepare_at_alias(
         private_space(&memory, base, &spans, true);
         // Generated code runs at EL0 from the code area (EL0 execute-only); the resident writes it through its alias.
         crate::memory::map_regions(&memory, base, code_end);
+        // The store, at the same addresses in every vCPU, each region behind this vCPU's own head.
+        crate::memory::map_store(&memory, base, store_offset, store);
         // The guest-state page's EL0 alias (x28 of generated code), backed by the frame page (G1).
         guest_state_alias(&memory, base, base + exec::FRAME_OFFSET, va, Some(base + cache::LOOKUP_OFFSET + cache::DL1));
         // SAFETY: Control is plain integers; the resident owns everything but the capacity.
@@ -563,6 +616,7 @@ fn prepare_at_alias(
         control.firmware_bytes = firmware;
         control.guest_state_va = va;
         control.shadow_pool_pages = shadow_pool_pages as u64;
+        control.store_regions = store.regions;
         memory.write_record(base + cache::LOOKUP_OFFSET + cache::CONTROL, control);
         // SAFETY: Shared is plain integers; all-zero is its empty value.
         let mut shared: Shared = unsafe { std::mem::zeroed() };
@@ -573,6 +627,11 @@ fn prepare_at_alias(
             memory.flush_instruction_cache(base + resident::TEXT_OFFSET, image_end - resident::TEXT_OFFSET);
         }
     }
+    // The store's header (`cache::store::Header`): its size, and every VM-wide dispatcher slot unclaimed.
+    // SAFETY: Header is plain integers; all-zero is its empty value.
+    let mut header: cache::store::Header = unsafe { std::mem::zeroed() };
+    (header.regions, header.guest_pages, header.slot_contexts) = (store.regions, store.guest_pages, [cache::NO_CONTEXT; cache::DISPATCH_SLOTS]);
+    memory.write_record(store_offset + store.lookup_at() as usize, header);
     // Before any vCPU runs: the image's bytes, through the backing (the guest's view of them is read-only).
     if firmware != 0 {
         memory.copy(ram_offset + (exec::FIRMWARE_END - firmware) as usize, image);
@@ -594,6 +653,8 @@ fn prepare_at_alias(
         memory,
         n,
         stride,
+        store,
+        store_offset,
         ram,
         readable,
         epoch: unsafe { mach_absolute_time() },
@@ -1081,6 +1142,10 @@ pub struct K1 {
     /// Regions (shared-code plan chunk 2): the regions of the vCPU's code area, the one the fill point is in, and the
     /// linker entries whose target lay in another region (`Control::far_links`: linked through the dispatcher instead).
     regions: [u64; 3],
+    /// The store (shared-code plan chunk 2, `cache::store`): its regions (`Control::store_regions`), and the test hook's
+    /// counts (`NATEMU_STORE_TEST`): whether this vCPU wrote the trampoline, the misses its own head served from the
+    /// store's last region, and those that were not (`Control::store_wrote`, `store_entries`, `store_foreign`).
+    store: [u64; 4],
     /// The resident's CTR_EL0 (`Control::ctr_el0`: what its code synchronization goes by; 0 before it started).
     ctr_el0: u64,
 }
@@ -1380,6 +1445,7 @@ impl K1 {
             mapped: K1Mapped { installs: c.mapped_installs, remaps: c.remaps },
             // (The region of the last byte placed: a fill point at a region's very end is still that region's.)
             regions: [cache::regions(c.code_bytes), cache::region(c.code_used.saturating_sub(1)), c.far_links],
+            store: [c.store_regions, c.store_wrote, c.store_entries, c.store_foreign],
             ctr_el0: c.ctr_el0,
         }
     }
@@ -2552,14 +2618,7 @@ fn cap_bytes() -> usize {
     if let Some(mb) = std::env::var("NATEMU_ANSWER_CACHE_MB").ok().and_then(|v| v.parse::<usize>().ok()) {
         return mb << 20;
     }
-    let mut mem: u64 = 0;
-    let mut len = size_of::<u64>();
-    // SAFETY: `hw.memsize` is a u64; `len` its size.
-    let ok = unsafe {
-        libc::sysctlbyname(c"hw.memsize".as_ptr(), (&raw mut mem).cast(), &mut len, std::ptr::null_mut(), 0)
-    } == 0;
-    let host = if ok { mem as usize } else { 8 << 30 };
-    (1usize << 30).min(host / 16)
+    (1usize << 30).min(host_memory() as usize / 16)
 }
 /// The memory cache's shards (perf chunk 13), each locked alone and bounded at a sixteenth of the caps.
 const SHARDS: usize = 16;
@@ -4765,6 +4824,18 @@ pub fn run(
         SAID.call_once(|| eprintln!("natemu: NATEMU_REGION_CAP={v}: code placed per region reduced (test hook)"));
     }
     area.write_record(control + std::mem::offset_of!(cache::Control, region_cap), cap);
+    // K1 `store`: the store's test hook (`NATEMU_STORE_TEST=1`; unset or 0: off), `Control::store_test`.
+    let test = match std::env::var("NATEMU_STORE_TEST").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("0") => 0,
+        Ok("1") => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| eprintln!("natemu: NATEMU_STORE_TEST=1: block entries go through the store's trampoline (test hook)"));
+            1
+        }
+        Ok(v) => return Err(format!("NATEMU_STORE_TEST={v}: 0 or 1")),
+        Err(e) => return Err(format!("NATEMU_STORE_TEST: {e}")),
+    };
+    area.write_record(control + std::mem::offset_of!(cache::Control, store_test), test);
     // The template pool (chunk 3): the resident looks in it (mapped read-only at `cache::POOL_VA` by `prepare_with_pool`) unless
     // `NATEMU_POOL_LOOKUP=off` (publication without lookup, the A/B of the pool's cost).
     if let Some(pool) = &compiler.pool {
@@ -5463,7 +5534,7 @@ mod tests {
             exec::GUEST_STATE_SLOT.end,
         ] {
             assert!(
-                prepare_at_alias("missing-resident", cache::CODE_BYTES, 1, cache::BLOCK, va, false, &[], shadow::POOL_MAX_PAGES)
+                prepare_at_alias("missing-resident", cache::CODE_BYTES, 1, cache::BLOCK, va, false, &[], shadow::POOL_MAX_PAGES, None)
                     .err()
                     .unwrap()
                     .starts_with("guest-state alias")
@@ -8061,6 +8132,80 @@ mod tests {
     /// code backing's first 2 MiB, mapped again) and goes on with code of its own, no block of the backing mapped by two
     /// regions; executable alias EL0 execute-only, writable alias EL1 read/write; nothing mapped past the row's end. One
     /// region is the area as before regions (the same backing size and `Control::code_bytes`).
+    /// The store (shared-code plan chunk 2): one span for the VM after the last vCPU's block, mapped in every vCPU at the
+    /// same addresses: each code region's first 2 MiB that vCPU's own head (EL0 execute-only), the rest the store's code,
+    /// the same backing in every vCPU, in both aliases (the writable one EL1 read/write, its head aliases unmapped); the
+    /// records and lookup spans EL1 read/write; nothing past any part's end. The header names the size and every slot
+    /// context free; `Control::store_regions` too. The override in whole regions and its bounds; without it the rule's.
+    #[test]
+    fn the_store_is_one_span_behind_every_vcpus_own_head() {
+        use cache::store as st;
+        const GIB: u64 = 1 << 30;
+        let path = std::env::temp_dir().join(format!("natemu-store-{}.elf", std::process::id()));
+        std::fs::write(&path, crate::memory::tests::resident_elf(&[(crate::PRIVATE, 4)])).unwrap();
+        let resident = path.to_str().unwrap();
+        let ram = 4 << 20;
+        for bad in [0, 16 * 126 + 1] {
+            let e = prepare_with_firmware(resident, cache::CODE_BYTES, 1, ram, false, &[], shadow::POOL_MAX_PAGES, Some(bad)).err().unwrap();
+            assert!(e.contains("from 1 to 2016 MiB"), "{e}");
+        }
+        for (mib, regions, n) in [(Some(252), 2, 3), (Some(1), 1, 2), (Some(16 * 126), 16, 2), (None, st::budget(ram as u64, host_memory(), cap_bytes() as u64), 2)] {
+            let b = prepare_with_firmware(resident, cache::CODE_BYTES, n, ram, false, &[], shadow::POOL_MAX_PAGES, mib).unwrap();
+            let l = b.store;
+            assert_eq!((l.regions, l, b.store_offset), (regions, st::Layout::new(regions, 4 << 30), n * b.stride));
+            assert!(b.store_offset + l.backing_bytes() as usize + exec::ram_end(ram as u64) as usize <= b.memory.1, "before guest RAM");
+            let h: st::Header = b.memory.read_record(b.store_offset + l.lookup_at() as usize);
+            assert_eq!((h.regions, h.guest_pages, h.test_writer, h.test_ready), (regions, l.guest_pages, 0, 0));
+            assert!(h.slot_contexts.iter().all(|&c| c == cache::NO_CONTEXT));
+            let store = b.store_offset;
+            for v in 0..n {
+                let base = v * b.stride;
+                let c: cache::Control = b.vcpu(v).read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
+                assert_eq!(c.store_regions, regions);
+                let word = |offset: usize| u64::from_le_bytes(b.memory.read::<8>(base + offset));
+                // The descriptor that maps `va` in this vCPU (0: none), after its level-1 entry is checked.
+                let descriptor = |va: u64| {
+                    let l1 = word(0x12000 + 8 * (1 + ((va - PRIVATE) / GIB) as usize));
+                    let table = st::table(va);
+                    if l1 == 0 {
+                        return 0;
+                    }
+                    assert_eq!(l1, crate::IPA + (base + table) as u64 + 3, "{va:#x}: a table of the vCPU's own block");
+                    word(table + ((va % GIB) / cache::BLOCK as u64 * 8) as usize)
+                };
+                let target = |va: u64, rights: (u64, u64)| {
+                    let d = descriptor(va);
+                    assert_eq!((d & 3, d >> 10 & 3), (1, 3), "{va:#x}: a block, accessed, not global");
+                    assert_eq!((d >> 53 & 3, d >> 6 & 3), rights, "{va:#x}: its rights");
+                    (d & 0x0000_ffff_ffe0_0000) as usize - crate::IPA as usize
+                };
+                let (code, data) = ((1, 2), (3, 0));
+                for at in (0..st::ROW_BYTES).step_by(cache::BLOCK) {
+                    let (x, end) = (st::in_region(at), at >= l.code_end());
+                    if end {
+                        assert_eq!((descriptor(st::CODE_VA + at), descriptor(st::CODE_WRITE_VA + at)), (0, 0), "{at:#x}: past the row");
+                    } else if x < cache::REGION_HEAD {
+                        assert_eq!(target(st::CODE_VA + at, code), base + cache::CODE_OFFSET + x as usize, "{at:#x}: the vCPU's own head");
+                        assert_eq!(descriptor(st::CODE_WRITE_VA + at), 0, "{at:#x}: no head in the writable alias");
+                    } else {
+                        let t = store + st::backing(at) as usize;
+                        assert_eq!((target(st::CODE_VA + at, code), target(st::CODE_WRITE_VA + at, data)), (t, t), "{at:#x}: the store's code");
+                        assert!(t + cache::BLOCK <= store + l.records_at() as usize);
+                    }
+                }
+                for (va, span, at, max) in [(st::RECORDS_VA, l.records_span(), l.records_at(), st::RECORDS_MAX), (st::LOOKUP_VA, l.lookup_span(), l.lookup_at(), st::LOOKUP_MAX)] {
+                    for o in (0..max).step_by(cache::BLOCK) {
+                        if o < span {
+                            assert_eq!(target(va + o, data), store + (at + o) as usize, "{:#x}", va + o);
+                        } else {
+                            assert_eq!(descriptor(va + o), 0, "{:#x}: past the span", va + o);
+                        }
+                    }
+                }
+            }
+        }
+        std::fs::remove_file(&path).ok();
+    }
     #[test]
     fn the_code_area_is_a_row_of_regions_behind_head_aliases() {
         const GIB: usize = 1 << 30;
@@ -8154,7 +8299,7 @@ mod tests {
         std::fs::write(&path, crate::memory::tests::resident_elf(&[(crate::PRIVATE, 4)])).unwrap();
         let resident = path.to_str().unwrap();
         for bad in [0, shadow::POOL_MIN_PAGES - 1, shadow::POOL_MAX_PAGES + 1] {
-            let e = prepare_with_firmware(resident, cache::CODE_BYTES, 1, 4 << 20, false, &[], bad).err().unwrap();
+            let e = prepare_with_firmware(resident, cache::CODE_BYTES, 1, 4 << 20, false, &[], bad, None).err().unwrap();
             assert!(e.contains(&format!("{bad}: from 285 to 16384 pages")), "{e}");
         }
         assert_eq!(parse_shadow_pool_pages("285"), Ok(285));
@@ -8166,7 +8311,7 @@ mod tests {
         assert_eq!(c.shadow_pool_pages, shadow::POOL_MAX_PAGES as u64);
         drop(default);
         for (n, pages) in [(1, shadow::POOL_MAX_PAGES), (2, shadow::POOL_MIN_PAGES), (2, 1000)] {
-            let b = prepare_with_firmware(resident, cache::CODE_BYTES, n, 4 << 20, false, &[], pages).unwrap();
+            let b = prepare_with_firmware(resident, cache::CODE_BYTES, n, 4 << 20, false, &[], pages, None).unwrap();
             for v in 0..n {
                 let base = v * b.stride;
                 let c: cache::Control = b.vcpu(v).read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
@@ -8905,7 +9050,7 @@ mod tests {
         std::fs::write(&path, crate::memory::tests::resident_elf(&[(crate::PRIVATE, 4)])).unwrap();
         let ram = exec::LOW_RAM_END as usize + cache::BLOCK;
         let image = vec![0xcc; exec::MAX_FIRMWARE_BYTES as usize];
-        let b = prepare_with_firmware(path.to_str().unwrap(), cache::CODE_BYTES, 2, ram, false, &image, shadow::POOL_MAX_PAGES).unwrap();
+        let b = prepare_with_firmware(path.to_str().unwrap(), cache::CODE_BYTES, 2, ram, false, &image, shadow::POOL_MAX_PAGES, None).unwrap();
         std::fs::remove_file(path).unwrap();
         let plan = crate::vm::mapping_plan(IPA + b.memory.1 as u64, &[exec::MAX_MAPPED_BYTES / 8; 8]);
         let tables = exec::RAM_TABLES_OFFSET..exec::RAM_TABLES_OFFSET + (exec::PRIVATE_GIBS - 1) * 4096;
@@ -8986,7 +9131,7 @@ mod tests {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.write_legacy_rom(gpa, &vec![1; len])));
             assert!(r.is_err(), "{gpa:#x}+{len:#x}");
         }
-        let fw = prepare_with_firmware(resident, cache::CODE_BYTES, 1, 4 << 20, false, &[0xcc; 4096], shadow::POOL_MAX_PAGES).unwrap();
+        let fw = prepare_with_firmware(resident, cache::CODE_BYTES, 1, 4 << 20, false, &[0xcc; 4096], shadow::POOL_MAX_PAGES, None).unwrap();
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fw.write_legacy_rom(0xf_0000, &entry))).is_err());
         std::fs::remove_file(path).unwrap();
     }

@@ -476,6 +476,9 @@ pub struct Boot {
     /// Each vCPU's shadow-table pool, in pages (`machine.shadow_pool_pages`; default the whole reservation,
     /// `shadow::POOL_MAX_PAGES`; at least `shadow::POOL_MIN_PAGES`).
     pub shadow_pool_pages: usize,
+    /// The store's code in MiB, in whole regions (`machine.shared_code_mib`, shared-code plan section 3; default `None`:
+    /// the budget rule, `execution::store_regions`).
+    pub shared_code_mib: Option<usize>,
     /// Where COM1's output goes as it is sent (default none: the UART keeps it; [`Prepared::serial_bytes`] counts it either
     /// way, [`Prepared::serial_error`] reports a failed write).
     pub serial: Option<Box<dyn Write + Send>>,
@@ -589,6 +592,7 @@ impl Boot {
             rsdp: boot::ACPI_NVS.0,
             code_bytes: exec::cache::CODE_BYTES_MAX - exec::cache::HEAD_BYTES,
             shadow_pool_pages: natemu_abi::shadow::POOL_MAX_PAGES,
+            shared_code_mib: None,
             serial: None,
             strict_unassigned: false,
             lost_ticks: clock::LostTicks::DEFAULT,
@@ -694,6 +698,7 @@ impl Boot {
             self.pool,
             &[],
             self.shadow_pool_pages,
+            self.shared_code_mib,
         )?;
         let plan = plan_tables_with(
             self.vcpus,
@@ -938,6 +943,7 @@ impl Boot {
             self.pool,
             &firmware.image,
             self.shadow_pool_pages,
+            self.shared_code_mib,
         )?;
         let loaded = boot::firmware::loaded(&firmware);
         let lost = self.lost_ticks;

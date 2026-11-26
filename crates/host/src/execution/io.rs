@@ -912,6 +912,8 @@ pub(crate) mod tests {
             memory,
             n,
             stride: 0,
+            store: cache::store::Layout::new(1, 0),
+            store_offset: 0,
             ram,
             readable: ram,
             epoch: 0,

@@ -17,11 +17,11 @@ use core::mem::align_of;
 use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use natemu_abi::code_object::{Header, Reloc, Site};
 pub use natemu_abi::execution::cache::{
-    ARMED, Block, CODE_VA, CODE_WRITE_VA, DEAD, DISPATCH, DISPATCH_BYTES, DISPATCH_MISS, DISPATCH_VA, FLUSH, GLOBAL,
+    ARMED, Block, CODE_VA, DEAD, DISPATCH, DISPATCH_BYTES, DISPATCH_MISS, DISPATCH_VA, FLUSH, GLOBAL,
     INBOUND, INSTANCE, LARGE, LEAF_DIRTY, LOCAL_INBOUND, MAX_VCPUS, OFF0, OFF1, PAGES, PIC, PIC_LEAD,
     PIC_TEST_AND, PIC_TEST_BODY, PIC_TEST_FORGE, PIC_TEST_FORGE_HALF, PIC_TEST_FORGE_NONCANONICAL,
     PIC_TEST_STR, PIC_TEST_SVC, RELOCATABLE, REUSE_CHECK, REUSE_OFF, SHADOWS, STEP, DROPS, DROP_SLOTS,
-    ROW_BYTES, STI_FIRST, SYSTEM, TRANSLATION, UNSHAREABLE, head_pc,
+    STI_FIRST, SYSTEM, TRANSLATION, UNSHAREABLE, head_pc, store,
 };
 use natemu_abi::execution::cache::{MAX_RELOCS, RELOCS_SHIFT};
 use natemu_abi::execution::{
@@ -2126,11 +2126,70 @@ pub fn place_step(
 /// alias of the head: a dispatcher slot or a probe runs at the alias of whichever region's block branched to it, and
 /// `ic ivau` is only sure to invalidate the address it is given (Arm ARM: aliases of a location need not be, on a VIPT
 /// instruction cache). The step slot alone runs at region 0's only ([`place_step`]).
+/// (And at every region's alias in the store's row, `area::store`: its regions begin with this vCPU's head too.)
 fn synchronize_head(offset: u64, bytes: usize) {
     for r in 0..area::regions(control().code_bytes) {
         synchronize_code(area::CODE_WRITE_VA + offset, area::CODE_VA + r * area::REGION_BYTES + offset, bytes);
     }
+    for r in 0..control().store_regions {
+        synchronize_code(area::CODE_WRITE_VA + offset, area::store::CODE_VA + r * area::REGION_BYTES + offset, bytes);
+    }
 }
+
+/// The store's test hook (`Control::store_test`; shared-code plan chunk 2): the store's lookup header.
+fn store_header() -> *mut area::store::Header {
+    area::store::LOOKUP_VA as *mut area::store::Header
+}
+/// The hook's start (each vCPU, once its head is filled): its own tail slot marks x0 with its number and goes on to its
+/// dispatcher's miss; the first vCPU here writes the trampoline (`b` to the tail slot in the last region's head alias)
+/// through the store's writable alias, synchronizes it at the executable one and publishes it. A word the others run.
+pub fn store_test_start() {
+    let c = control();
+    if c.store_test == 0 || c.store_regions == 0 {
+        return;
+    }
+    let tail = area::TAIL as u64;
+    let words = [0xf2e0_0000 | ((vcpu() as u32 + 1) & 0xffff) << 5, branch(tail + 4, area::DISPATCH_MISS as u64)];
+    unsafe { copy_record((area::CODE_WRITE_VA + tail) as *mut u8, words.as_ptr().cast(), size_of_val(&words)) };
+    synchronize_head(tail, size_of_val(&words));
+    let header = unsafe { &*store_header() };
+    let writer = unsafe { AtomicU64::from_ptr(&raw const header.test_writer as *mut u64) };
+    if writer.compare_exchange(0, vcpu() as u64 + 1, SeqCst, SeqCst).is_ok() {
+        let at = area::store::trampoline(c.store_regions);
+        unsafe { ((area::store::CODE_WRITE_VA + at) as *mut u32).write_volatile(branch(at, area::store::head_at(at, tail))) };
+        synchronize_code(area::store::CODE_WRITE_VA + at, area::store::CODE_VA + at, 4);
+        c.store_wrote = 1;
+        unsafe { AtomicU64::from_ptr(&raw const header.test_ready as *mut u64) }.store(1, SeqCst);
+    }
+}
+/// The hook at a block entry: the trampoline's address when this entry goes through it (every other entry, once it is
+/// published), with the RIP kept to check the miss against ([`store_test_missed`]).
+pub fn store_test_entry(rip: u64, entries: u64) -> Option<u64> {
+    let c = control();
+    if c.store_test == 0 || entries % 2 != 0 {
+        return None;
+    }
+    let header = unsafe { &*store_header() };
+    if unsafe { AtomicU64::from_ptr(&raw const header.test_ready as *mut u64) }.load(SeqCst) == 0 {
+        return None;
+    }
+    c.store_test_rip = rip;
+    Some(area::store::CODE_VA + area::store::trampoline(c.store_regions))
+}
+/// The hook's miss from the store's row (`elr` its `svc`'s return address, `x0` as it arrived): counted as this vCPU's
+/// own head's (from the last region's alias, x0 the RIP entered with this vCPU's mark) or not; x0 is the RIP again.
+pub fn store_test_missed(elr: u64, x0: &mut u64) {
+    let c = control();
+    let last = area::store::CODE_VA + (c.store_regions.max(1) - 1) * area::REGION_BYTES + area::DISPATCH_MISS as u64 + 4;
+    let marked = c.store_test_rip & ((1 << 48) - 1) | (vcpu() as u64 + 1) << 48;
+    if c.store_test != 0 && elr == last && *x0 == marked {
+        c.store_entries += 1;
+    } else {
+        c.store_foreign += 1;
+    }
+    *x0 = c.store_test_rip;
+}
+
 /// `bytes` of code written at `write` (a writable alias) become visible to instruction fetch at `exec` (its executable alias).
 fn synchronize_code(write: u64, exec: u64, bytes: usize) {
     let ctr = control().ctr_el0;

@@ -332,9 +332,17 @@ pub mod cache {
     /// [`head_offset`] of a native address: a PC in any region's head alias as region 0's, any other unchanged. Code in
     /// the head runs at the alias of the region its block branched from; the resident classifies such a PC by this
     /// (the dispatcher, its miss, a probe) and resumes it where it was.
+    /// (The store's row too, [`store`]: its regions begin with the same head.)
     pub const fn head_pc(pc: u64) -> u64 {
         let o = pc.wrapping_sub(CODE_VA);
-        if o < ROW_BYTES { CODE_VA + head_offset(o) } else { pc }
+        let s = pc.wrapping_sub(store::CODE_VA);
+        if o < ROW_BYTES {
+            CODE_VA + head_offset(o)
+        } else if s < store::ROW_BYTES && in_region(s) < HEAD_BYTES as u64 {
+            CODE_VA + in_region(s)
+        } else {
+            pc
+        }
     }
     /// Where region `r`'s own code begins (an offset in the region).
     pub const fn region_start(r: u64) -> u64 {
@@ -391,6 +399,225 @@ pub mod cache {
     pub const fn backing_bytes(end: u64) -> usize {
         (backing(end - 1) + 1).next_multiple_of(BLOCK)
     }
+    /// The store (shared-code plan section 3): the code area, records and lookup that every vCPU maps at the same
+    /// addresses, beside its private areas. Chunk 2 lays it out, sizes it and maps it; nothing is placed in it yet (the
+    /// test hook [`Control::store_test`] alone runs a word of it).
+    ///
+    /// - *Code:* a row of [`Layout::regions`] regions of [`REGION_BYTES`] at [`CODE_VA`], each beginning with an alias
+    ///   of the vCPU's own head ([`REGION_HEAD`], EL0 execute-only, as in its private row) and then holding
+    ///   [`REGION_CODE`] bytes of the store's one code span, the same in every vCPU. Offsets are linear over the row
+    ///   ([`region`], [`in_region`]); a block reaches its vCPU's head in its own region's alias ([`head_at`]); a PC in
+    ///   a head alias reduces to the head's ([`head_pc`]). Its writable alias at [`CODE_WRITE_VA`] (EL1) maps the code
+    ///   only: the head is written through the private row's alias, once.
+    /// - *Records* at [`RECORDS_VA`] (EL1 read/write): the block records and sites, twice the code ([`Layout::records_bytes`]:
+    ///   a slot of the L2 names a record by its offset / 16 in 28 bits, [`crate::shared::RECORD_BITS`], so at most 4 GiB),
+    ///   then the chunk tables ([`Layout::chunks_offset`]).
+    /// - *Lookup* at [`LOOKUP_VA`] (EL1 read/write): the [`Header`] in its first 2 MiB, then the L2
+    ///   ([`Layout::l2_offset`]: 8-byte slot words, [`crate::shared::Table`], 16 bytes of them per 128 bytes of code) and the
+    ///   per-page generations ([`Layout::generations_offset`], an `AtomicU32` a guest-physical page).
+    ///
+    /// The plan put the lookup span after the global area, in the private window; at the most regions its L2 alone is
+    /// 256 MiB, more than that window has free, so the store's three parts lie together above the private row (plan
+    /// section 14). In the backing the store follows the last vCPU's block (the host's `prepare`): code, records, lookup.
+    pub mod store {
+        use super::{BLOCK, HEAD_BYTES, REGION_BYTES, REGION_HEAD};
+        use crate::PRIVATE;
+        const GIB: u64 = 1 << 30;
+        /// Most regions: their records (twice the code) stay within a slot word's 4 GiB.
+        pub const MAX_REGIONS: u64 = 16;
+        /// Code bytes of one region (after its head alias).
+        pub const REGION_CODE: u64 = REGION_BYTES - REGION_HEAD;
+        /// The row at the most regions: the address space each alias of the code reserves.
+        pub const ROW_BYTES: u64 = MAX_REGIONS * REGION_BYTES;
+        pub const CODE_VA: u64 = PRIVATE + 72 * GIB;
+        pub const CODE_WRITE_VA: u64 = CODE_VA + ROW_BYTES;
+        pub const RECORDS_VA: u64 = CODE_WRITE_VA + ROW_BYTES;
+        /// Address space reserved for the records span at the most regions (records and chunk tables).
+        pub const RECORDS_MAX: u64 = 5 * GIB;
+        pub const LOOKUP_VA: u64 = RECORDS_VA + RECORDS_MAX;
+        pub const LOOKUP_MAX: u64 = GIB;
+        /// The store's window's end: from [`CODE_VA`] one level-2 table page a GiB ([`table`]).
+        pub const END_VA: u64 = LOOKUP_VA + LOOKUP_MAX;
+        pub const GIBS: usize = ((END_VA - CODE_VA) / GIB) as usize;
+        /// The backing offset in a vCPU's block of the level-2 table mapping the store's window at `va` (its GiB), after the
+        /// private row's ([`super::region_table`]).
+        pub const fn table(va: u64) -> usize {
+            super::REGION_TABLES_OFFSET + (2 * super::ROW_GIBS + ((va - CODE_VA) / GIB) as usize) * 4096
+        }
+        /// Region of store-row offset `o`, and `o`'s offset in it (as the private row's).
+        pub const fn region(o: u64) -> u64 {
+            o / REGION_BYTES
+        }
+        pub const fn in_region(o: u64) -> u64 {
+            o % REGION_BYTES
+        }
+        /// Where region `r`'s code begins (a row offset): after its head alias, in every region.
+        pub const fn code_start(r: u64) -> u64 {
+            r * REGION_BYTES + REGION_HEAD
+        }
+        /// Head offset `h` as code at row offset `at` reaches it: in its own region's head alias.
+        pub const fn head_at(at: u64, h: u64) -> u64 {
+            at - in_region(at) + h
+        }
+        /// The byte of the store's code span behind row offset `o` (`o` not in a head alias).
+        pub const fn backing(o: u64) -> u64 {
+            region(o) * REGION_CODE + in_region(o) - REGION_HEAD
+        }
+        /// A PC in any region's head alias of the store's row as the private row's region 0's ([`super::head_pc`] does
+        /// both rows); any other unchanged.
+        pub const fn head_pc(pc: u64) -> u64 {
+            super::head_pc(pc)
+        }
+        /// The store's size: `regions` regions of code, and per-page generations for the guest-physical pages below
+        /// `phys_end` ([`Layout::new`]).
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub struct Layout {
+            pub regions: u64,
+            pub guest_pages: u64,
+        }
+        impl Layout {
+            /// The store for `regions` regions and code pages up to guest-physical `phys_end` (RAM's end, and at least 4
+            /// GiB: a firmware image lies below it).
+            pub const fn new(regions: u64, phys_end: u64) -> Self {
+                let end = if phys_end > crate::execution::FIRMWARE_END { phys_end } else { crate::execution::FIRMWARE_END };
+                Self { regions, guest_pages: end.div_ceil(4096) }
+            }
+            /// The row's linear end (row offsets are below it).
+            pub const fn code_end(self) -> u64 {
+                self.regions * REGION_BYTES
+            }
+            /// Bytes of the code span (every region's code).
+            pub const fn code_bytes(self) -> u64 {
+                self.regions * REGION_CODE
+            }
+            /// Records and sites: twice the code (plan section 3: 164 bytes of code and 265 of record a block).
+            pub const fn records_bytes(self) -> u64 {
+                2 * self.code_bytes()
+            }
+            /// The chunk tables (8 bytes per 128 of code), after the records in their span.
+            pub const fn chunks_offset(self) -> u64 {
+                self.records_bytes()
+            }
+            pub const fn chunks_bytes(self) -> u64 {
+                (self.code_bytes() / 16).next_multiple_of(BLOCK as u64)
+            }
+            pub const fn records_span(self) -> u64 {
+                self.chunks_offset() + self.chunks_bytes()
+            }
+            /// The L2, after the header's 2 MiB: 16 bytes per 128 of code, the next power of two (load at most a half).
+            pub const fn l2_offset(self) -> u64 {
+                BLOCK as u64
+            }
+            pub const fn l2_bytes(self) -> u64 {
+                let b = (self.code_bytes() / 8).next_power_of_two();
+                if b < BLOCK as u64 { BLOCK as u64 } else { b }
+            }
+            /// The generations, after the L2: 4 bytes a guest-physical page.
+            pub const fn generations_offset(self) -> u64 {
+                self.l2_offset() + self.l2_bytes()
+            }
+            pub const fn generations_bytes(self) -> u64 {
+                (4 * self.guest_pages).next_multiple_of(BLOCK as u64)
+            }
+            pub const fn lookup_span(self) -> u64 {
+                self.generations_offset() + self.generations_bytes()
+            }
+            /// In the store's backing: the code span, then the records span, then the lookup span.
+            pub const fn records_at(self) -> u64 {
+                self.code_bytes()
+            }
+            pub const fn lookup_at(self) -> u64 {
+                self.records_at() + self.records_span()
+            }
+            pub const fn backing_bytes(self) -> u64 {
+                self.lookup_at() + self.lookup_span()
+            }
+            /// 1 to [`MAX_REGIONS`] regions, every span inside its reservation, records within a slot word's reach.
+            pub const fn valid(self) -> bool {
+                self.regions >= 1
+                    && self.regions <= MAX_REGIONS
+                    && self.records_bytes() <= (1 << crate::shared::RECORD_BITS) * 16
+                    && self.records_span() <= RECORDS_MAX
+                    && self.lookup_span() <= LOOKUP_MAX
+            }
+        }
+        /// What a host leaves the guest besides its RAM (plan section 3's headroom): macOS's share.
+        pub const MACOS_BYTES: u64 = 3 * GIB;
+        /// The budget rule (plan section 3): the guest's RAM / 8 in whole regions, at least one, at most a third of the
+        /// host's headroom (its memory less the guest's RAM, macOS's 3 GiB, the template pool's ring and the host's answer
+        /// map), and at most [`MAX_REGIONS`]. `ram`, `host` and `answer_map` in bytes.
+        pub const fn budget(ram: u64, host: u64, answer_map: u64) -> u64 {
+            let used = ram + MACOS_BYTES + crate::pool::PRODUCTION.ring_bytes as u64 + answer_map;
+            let headroom = host.saturating_sub(used);
+            let (want, room) = (ram / 8 / REGION_CODE, headroom / 3 / REGION_CODE);
+            let r = if want < room { want } else { room };
+            if r < 1 {
+                1
+            } else if r > MAX_REGIONS {
+                MAX_REGIONS
+            } else {
+                r
+            }
+        }
+        /// `machine.shared_code_mib`, which overrides the rule: its MiB in whole regions (rounded up); `None` for 0 or more
+        /// than [`MAX_REGIONS`] regions' code.
+        pub const fn regions_for_mib(mib: u64) -> Option<u64> {
+            let r = (mib << 20).div_ceil(REGION_CODE);
+            if mib == 0 || r > MAX_REGIONS { None } else { Some(r) }
+        }
+        /// The lookup span's first words. The host writes `regions` and `guest_pages` (and every slot context empty) at
+        /// prepare; the rest is chunk 7's (the fill words, the flush epoch, the barrier, `synced`, the VM-wide slot
+        /// contexts: zero until then) and the test hook's.
+        #[repr(C)]
+        #[derive(Clone, Copy, Debug)]
+        pub struct Header {
+            pub regions: u64,
+            pub guest_pages: u64,
+            pub code_fill: u64,
+            pub record_fill: u64,
+            pub epoch: u64,
+            pub request: u64,
+            pub released: u64,
+            pub ack: [u64; super::MAX_VCPUS],
+            pub away: [u64; super::MAX_VCPUS],
+            pub synced: [u64; super::MAX_VCPUS],
+            pub slot_contexts: [u64; super::DISPATCH_SLOTS],
+            /// The test hook ([`super::Control::store_test`]): the vCPU (+ 1) that won the trampoline's writing, and 1 once
+            /// it has written and synchronized it (a release store; an entry through it loads it first).
+            pub test_writer: u64,
+            pub test_ready: u64,
+        }
+        /// Where the test hook's trampoline lies: the first code word of the last region (`regions` regions).
+        pub const fn trampoline(regions: u64) -> u64 {
+            code_start(regions - 1)
+        }
+        // The window: above the private row's two aliases, in whole GiBs of the private window's level-1 table (entry
+        // 1 + g maps PRIVATE + g GiB; 512 entries), each part in its reservation, one table page a GiB in the vCPU's
+        // region-table area; and x86-noncanonical (bit 47 set, bits 63:48 clear), so no guest access forms an address in
+        // it. Row offsets (and records' code offsets) stay below 4 GiB, as the private row's.
+        const _: () = assert!(
+            CODE_VA >= super::CODE_WRITE_VA + ((super::ROW_GIBS as u64) << 30)
+                && (CODE_VA - PRIVATE) % GIB == 0
+                && ROW_BYTES % GIB == 0
+                && RECORDS_MAX % GIB == 0
+                && 1 + ((END_VA - PRIVATE) / GIB) as usize <= 512
+                && CODE_VA >> 47 == 1
+                && (END_VA - 1) >> 47 == 1
+                && ROW_BYTES <= 1 << 32
+                && table(END_VA - 1) + 4096 <= super::REGION_TABLES_OFFSET + super::REGION_TABLES_BYTES
+        );
+        // The largest store (every region, the most guest pages) fits its reservations, its records a slot word.
+        const _: () = assert!(
+            Layout::new(MAX_REGIONS, crate::execution::MAX_GUEST_PHYS_BYTES as u64).valid()
+                && !Layout::new(MAX_REGIONS + 1, 0).valid()
+                && !Layout::new(0, 0).valid()
+        );
+        const _: () = assert!(
+            core::mem::size_of::<Header>() as u64 <= BLOCK as u64
+                && HEAD_BYTES as u64 <= REGION_HEAD
+                && REGION_CODE % BLOCK as u64 == 0
+        );
+    }
     /// The single-step slot: the uncached one-instruction block ([`STEP`]).
     pub const SLOT: usize = 0;
     pub const SLOT_BYTES: usize = 0x10000;
@@ -443,8 +670,14 @@ pub mod cache {
     pub const PROBES: usize = DISPATCH + DISPATCH_BYTES;
     pub const PROBES_BYTES: usize = super::probe::THUNKS * super::probe::THUNK_BYTES as usize;
     pub const PROBES_VA: u64 = CODE_VA + PROBES as u64;
+    /// The tail slot (shared-code plan sections 3 and 5): 64 KiB of the head for the private copy of an interrupted block's
+    /// tail, which runs at the alias of its block's region. Reserved; nothing writes it but the store's test hook
+    /// ([`Control::store_test`]).
+    pub const TAIL: usize = PROBES + PROBES_BYTES;
+    pub const TAIL_BYTES: usize = 0x10000;
+    pub const TAIL_VA: u64 = CODE_VA + TAIL as u64;
     /// Blocks are placed from here.
-    pub const HEAD_BYTES: usize = PROBES + PROBES_BYTES;
+    pub const HEAD_BYTES: usize = TAIL + TAIL_BYTES;
     /// The largest block admitted; the code area holds at least one.
     pub const MAX_BLOCK_BYTES: usize = 32 * 1024;
     /// Pool sizes: the Debian kernel's early boot averaged 261 code and 230 metadata bytes per block (M1), so the arena
@@ -1191,6 +1424,23 @@ pub mod cache {
         /// it; the link is made checked, through the source context's dispatcher slot, or not at all where a checked link
         /// is not made). A plain counter in every build. Appended.
         pub far_links: u64,
+        /// The store's regions ([`store::Layout::regions`]), set by the host at prepare. Appended.
+        pub store_regions: u64,
+        /// Test only (the host's `NATEMU_STORE_TEST`; 0, the default: off): the store's test hook. At start-up each vCPU
+        /// writes its own tail slot ([`TAIL`]: `movk x0, #(vCPU + 1), lsl #48` and `b` to the dispatcher's miss), and
+        /// the first to get there writes the trampoline (one `b` to the tail slot in its region's head alias) at the
+        /// first code word of the store's last region ([`store::trampoline`]) through its writable alias, and publishes
+        /// it ([`store::Header::test_ready`]); every other block entry then goes through it, interrupts masked, with the
+        /// block's RIP in x0, and the miss it reaches is checked and counted ([`Control::store_entries`]). Appended.
+        pub store_test: u64,
+        /// The hook's entry in flight: the RIP x0 carried into the trampoline. Appended.
+        pub store_test_rip: u64,
+        /// The hook: 1 on the vCPU that wrote the trampoline. Appended.
+        pub store_wrote: u64,
+        /// The hook: misses that came from the store's last region's head alias with this vCPU's mark on the RIP (its own
+        /// head ran), and those that did not (another place, another vCPU's mark, another RIP). Appended.
+        pub store_entries: u64,
+        pub store_foreign: u64,
     }
     /// A segment of the code area while splitting (hot/cold layout): its hot zone (the dense hot copies, from the segment's
     /// start) and then the whole code of its blocks, up to the segment's end; every word of one is within a `tbz`'s reach (32
@@ -5246,6 +5496,65 @@ mod tests {
         }
         // (A block's word at a probe's offset in a later region's own code is no probe.)
         assert_eq!(super::probe::at(CODE_VA + REGION_BYTES + REGION_HEAD + offset(i)), None);
+    }
+    /// The store (shared-code plan section 3): the budget rule's table (the plan's rows, by host and guest), the
+    /// override in whole regions, the spans' sizes from the code, and row offsets: every region begins with the head's
+    /// alias, its code follows in the code span in order, and a PC in any of its head aliases is the head's.
+    #[test]
+    fn the_store_is_sized_by_the_budget_rule_and_aliases_the_head_in_every_region() {
+        use super::cache::store::*;
+        use super::cache::{CODE_VA as PRIVATE_ROW, DISPATCH_MISS, HEAD_BYTES, REGION_BYTES, REGION_HEAD, TAIL};
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let map = |host: u64| (host / 16).min(GIB);
+        // The plan's table: M3 (8 GB) with 4 GiB, the minimum; the M4 (16 GB) with 4 and 8 GiB; 1 GiB on either.
+        for (host, ram, regions) in [(8, 4, 1), (16, 4, 4), (16, 8, 8), (8, 1, 1), (16, 1, 1)] {
+            let (host, ram) = (host * GIB, ram * GIB);
+            assert_eq!(budget(ram, host, map(host)), regions, "{} GiB guest, {} GiB host", ram / GIB, host / GIB);
+        }
+        // The most bounds it (64 GiB guest RAM on a 96 GiB host: RAM / 8 is 65 regions' worth, a third of the headroom 78);
+        // a host with no room at all still gets one.
+        assert_eq!(budget(64 * GIB, 96 * GIB, GIB), MAX_REGIONS);
+        assert_eq!(budget(12 * GIB, 24 * GIB, GIB), 12, "RAM / 8: 1.5 GiB");
+        // (9 GiB host, 4 GiB guest: 1.19 GiB of headroom, a third is 405 MiB: three regions, where RAM / 8 would be four.)
+        assert_eq!(budget(4 * GIB, 9 * GIB, map(9 * GIB)), 3);
+        assert_eq!(budget(4 * GIB, 4 * GIB, 0), 1);
+        // The override: MiB in whole regions, rounded up; none for nothing or more than the most.
+        assert_eq!((regions_for_mib(1), regions_for_mib(126), regions_for_mib(127), regions_for_mib(252)), (Some(1), Some(1), Some(2), Some(2)));
+        assert_eq!((regions_for_mib(0), regions_for_mib(16 * 126), regions_for_mib(16 * 126 + 1)), (None, Some(16), None));
+        // The spans from the code: one region is the plan's 126, 252 and 24 MiB.
+        let one = Layout::new(1, 4 * GIB);
+        assert_eq!((one.code_bytes(), one.records_bytes(), one.l2_bytes() + one.chunks_bytes()), (126 * MIB, 252 * MIB, 16 * MIB + 8 * MIB));
+        assert_eq!((Layout::new(4, 0).l2_bytes(), Layout::new(8, 0).l2_bytes(), Layout::new(8, 0).chunks_bytes()), (64 * MIB, 128 * MIB, 64 * MIB));
+        assert_eq!((one.guest_pages, Layout::new(1, 36 * GIB).guest_pages, Layout::new(1, 36 * GIB).generations_bytes()), (1 << 20, 9 << 20, 36 * MIB));
+        let l = Layout::new(3, 8 * GIB);
+        assert!(l.valid() && l.l2_offset() >= core::mem::size_of::<Header>() as u64);
+        assert_eq!((l.records_at(), l.lookup_at(), l.backing_bytes()), (l.code_bytes(), l.code_bytes() + l.records_span(), l.lookup_at() + l.lookup_span()));
+        assert!(l.chunks_offset() == l.records_bytes() && l.generations_offset() == l.l2_offset() + l.l2_bytes());
+        // Row offsets: the head alias, then the region's code, back to back in the code span; the trampoline is the last
+        // region's first code word, and a PC in any region's head alias of the store is the private row's head's.
+        for r in 0..MAX_REGIONS {
+            assert_eq!((region(code_start(r)), in_region(code_start(r))), (r, REGION_HEAD));
+            assert_eq!(backing(code_start(r)), r * REGION_CODE);
+            assert_eq!(backing((r + 1) * REGION_BYTES - 4), (r + 1) * REGION_CODE - 4);
+            let at = code_start(r) + 0x40;
+            assert_eq!(head_at(at, TAIL as u64), r * REGION_BYTES + TAIL as u64);
+            assert!(head_at(at, TAIL as u64).abs_diff(at) < 1 << 27, "within one `b`");
+            for h in [0, DISPATCH_MISS as u64, TAIL as u64, HEAD_BYTES as u64 - 4] {
+                assert_eq!(head_pc(CODE_VA + r * REGION_BYTES + h), PRIVATE_ROW + h);
+            }
+            for o in [HEAD_BYTES as u64, REGION_HEAD, REGION_BYTES - 4] {
+                assert_eq!(head_pc(CODE_VA + r * REGION_BYTES + o), CODE_VA + r * REGION_BYTES + o, "code is no head");
+            }
+        }
+        assert_eq!(trampoline(2), REGION_BYTES + REGION_HEAD);
+        assert_eq!(head_pc(CODE_VA + ROW_BYTES), CODE_VA + ROW_BYTES);
+        assert_eq!(head_pc(CODE_WRITE_VA + DISPATCH_MISS as u64), CODE_WRITE_VA + DISPATCH_MISS as u64, "the writable alias holds no PC");
+        // Every part of the window: bit 47 set and nothing above it, so no x86 address.
+        for va in [CODE_VA, CODE_WRITE_VA, RECORDS_VA, LOOKUP_VA, END_VA - 1] {
+            assert!(va >> 47 == 1 && !crate::paging::canonical(va), "{va:#x}");
+        }
+        assert_eq!((table(CODE_VA), table(END_VA - 1)), (table(CODE_VA), table(CODE_VA) + (GIBS - 1) * 4096));
     }
     /// The record area's capacity is [`cache::MAX_LINKS`] unless a value in range is set; a full area is found at the cap
     /// (not before a block's links stop fitting), and what remains after the local links are undone is judged against it.
