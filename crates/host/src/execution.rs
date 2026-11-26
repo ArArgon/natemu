@@ -5777,6 +5777,7 @@ mod tests {
             assert_eq!(new.as_object_mut().unwrap().remove(k), Some(serde_json::json!(0)), "{k}");
         }
         new.as_object_mut().unwrap().remove("regions");
+        new.as_object_mut().unwrap().remove("store");
         assert_eq!(old, new);
     }
 
