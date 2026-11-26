@@ -158,7 +158,7 @@ address is the one every vCPU executes at.
 
 **Chunks.** The code area is cut into 256 KiB chunks (eight 32 KiB hot/cold segments). A vCPU takes its next chunk with a
 `fetch_add` on the shared fill word and fills it alone with today's `SegFill` (hot zone and code side per segment,
-`cache.rs` 105); records and link records come from 64 KiB chunks of the record span the same way. No lock, no shared
+`cache.rs` 105); records come from 64 KiB chunks of the record span the same way. No lock, no shared
 line written per block. A chunk's unused end at a flush is lost: at most 256 KiB a vCPU, 0.4% of 64 MiB each.
 The chunk table (one entry per code chunk: owner, its index array of record offsets in code-address order and in
 hot-address order, a count published with a release store after the record is complete) replaces the block index:
@@ -462,7 +462,7 @@ page with code bits faults on its read-only shadow and reaches `code_written` (`
 
 - the storing block was translated from that page: its instruction is run alone (`step_from`: the state banked at the
   instruction's start, a one-instruction block in the private step slot, which marks no page). The step's own store
-  takes the write path of section 6 (bits cleared, generation bumped, peers posted, the chain cut, this vCPU's L1 entries
+  takes the write path of section 6 (bits cleared, generation bumped, peers posted, this vCPU's L1 entries
   of the page emptied) and completes; its exit enters the resident, and the next instruction is looked up: L2 holds no
   live block of the page, so it is translated from the bytes now there. The rest of the old block never runs. This is
   the SDM's guarantee for a write into the code the same processor is executing, kept exactly as today;
@@ -540,7 +540,7 @@ block itself (it only invalidates: no step of a step).
 | staging, the host channel, `Control`'s counters, PC hints | one writer each; counters summed by the host |
 | the chunks it is filling, `synced[v]`, `away[v]` | allocation without a lock; one writer each |
 
-Shared: code, hot copies, records and sites, L2, page chains, generations, link words and link records, slot numbering,
+Shared: code, hot copies, records and sites, L2, generations, link words, slot numbering,
 system-instruction decodes (records without code), the reuse hints and the PIC instances if P1 keeps them (they hold no
 vCPU's value: an instance's page base is read through x28). The pool stays: it serves the same bytes at *another* frame
 (configure's relinked programs), which exact L2 does not; its hits at the same frame move to L2.
@@ -552,17 +552,17 @@ stay until a flush, so a vCPU in a dead block, its abort handler's `block_at`, a
 entry all still name intact memory. Space is recovered only by the capacity flush, VM-wide, modelled on the I/O window's
 request/acknowledge/quiescent words (`execution.rs` 2047-2130):
 
-1. The vCPU that finds a chunk, the record span, the link records or half of L2 exhausted is at a block boundary (it is
+1. The vCPU that finds the last region's last chunk, the record span or half of L2 taken is at a block boundary (it is
    placing). It CASes `flush.request` from e to e + 1; a loser takes part as a peer.
 2. It posts `FLUSH` to every other vCPU and kicks it, then waits, serving shadow-drop requests meanwhile (`take_shadows`,
    as a split-lock wait does), until each peer p has `flush.ack[p] == e + 1` or `flush.away[p] != 0`.
-3. A peer stops at its next block boundary (section 5), and in `flush`: empties its L1, slots, PC hints and tail, **gives
-   up the chunks it was filling**, clears its own code-page bits by its summary (`clear_own`), moves `s.generation`
+3. A peer stops at its next block boundary (section 5), and in `flush`: empties its L1 and its private per-frame lists,
+   slots, PC hints and tail, **gives up the chunks it was filling**, clears its own code-page bits by its summary (`clear_own`), moves `s.generation`
    (every resident path that holds a block pointer across a drain re-checks it, as `kept` does; a `mark` wait that
    drains a `FLUSH` abandons its placement the same way), stores its `ack`, and waits for `flush.released == e + 1`.
 4. With every peer acknowledged or away, the requester resets the fill words and the slot contexts and bumps the epoch:
-   L2 slots and page chain heads of another epoch are empty (no 32 MiB clear, which `reset` does per vCPU today,
-   `cache.rs` 446; and no need to read an away vCPU's private summary to find its chain heads). Then `released = e + 1`.
+   L2 slots of another epoch are empty (no clear of the table, which `reset` does per vCPU today, `cache.rs` 446).
+   Then `released = e + 1`.
 5. **Away.** A vCPU that will run no generated code and touch no shared state until it has looked again stores `away = 1`:
    before every exit to the host (a compile, a device), and before every wait inside its resident: the I/O window's park
    (`io_checkpoint`, 2095-2130), HLT (a `wfi` loop in the resident, `lapic.rs` 334) and the AP start-up wait. When it
@@ -571,6 +571,11 @@ request/acknowledge/quiescent words (`execution.rs` 2047-2130):
    after publishing the request, so it either sees the peer away (and the peer sees the request on return) or gets its
    acknowledgement. A vCPU stopped for good stays away. So a requester never waits for a vCPU parked in an I/O window
    while the host waits for the requester's own acknowledgement of that window (review finding B4).
+   **An away point in the middle of a block** (third review, B4): a device access makes its host exit from inside an
+   abort handler (`mmio::page`, `mmio.rs` 261-284) and then resumes at the faulting PC, in a shared block or a tail
+   whose record reads that block's sites; so can a park reached from an abort path. If the flush moved while it was
+   away, that code may be someone else's now: it never resumes there. It banks the state at the instruction's start
+   from the site (`bank_at`, as a stepped store does) before going away, and after a flush it re-dispatches from RIP.
 6. **A flush the host asks for** (`FLUSH` posted from a host write window, a new instruction breakpoint): the host,
    holding the window with every resident parked (so away), bumps the epoch itself and resets the fill words; each
    resident does step 3's local part on return. Host tools that read a vCPU's code or records (the reuse check, the audit,
@@ -588,11 +593,11 @@ buys; chunk 8 measures it.
 Unit (host threads, `natemu_abi::shared`, family `unit`): the chunk allocator (no two takers overlap); L2 publication
 under contention (every published key found, lost CAS adopts, duplicates both live, dead and old-epoch slots reused, no
 torn record seen: a checksum in the test build); the mark/write pair as a model (threads marking and adopting against
-threads bumping: no adopted block whose bytes differ from the page's); link/cut under the record lock (after a cut no
-source word names the dead target; a late linker never links); the flush barrier with away/return races (no thread
+threads bumping: no adopted block whose bytes differ from the page's); the flush barrier with away/return races (no thread
 touches the area between release and its own reset; a requester against a peer parked in an I/O window; chunks given
-up; chain heads of an old epoch); the review's interleaving B1 as a fixed schedule; the epoch field's wrap; `patchable`
-over every word pair the resident writes; the `synced`/`stamp` rule; the tail encoder over the admission corpus.
+up); both B1 interleavings as fixed schedules (the first review's and the third's, with an adopter); the epoch field's
+wrap; `patchable` over every word pair the resident writes; the `synced`/`stamp` rule; the tail encoder over the
+admission corpus.
 
 System (new cases in family `system`, natemu only, 2 and 4 vCPUs, both block sizes, the `pool-*` programs' bodies):
 
@@ -612,8 +617,10 @@ System (new cases in family `system`, natemu only, 2 and 4 vCPUs, both block siz
 - the standing SMP suites (`smp`, hackbench, the split-lock and writable-drop cases) and a `--check-reuse` boot.
 
 Mutations, each red in the named test: no generation bump in `written` (`shared-smc`); bits cleared before the bump
-(the unit model, `shared-smc` race); no inbound cut (`shared-xmod`: a live block enters the dead one after its page is
-translated again); chain push after the slot (unit); liveness not re-checked after publication (unit, `shared-smc` race);
+(the unit model, `shared-smc` race); the last bit check after the publication instead of before it (the third review's
+schedule); a drain that does not empty the private list (`shared-smc`: a holder keeps running old code from L1); a local
+link to a target with a frame its source lacks (`shared-xmod`); an armed vCPU adopting a block over its breakpoint
+(`shared-ctx`); a resume in the block after a flush taken at a device exit (`shared-flush`);
 the bump before the `fetch_and` or no last bit check (the B1 schedule); a `movz` word linked (`patchable`,
 `shared-link`); a local link written without the `synced` test (unit); a tail exit or a linked `svc` word left unpatched
 (`shared-stop`: a stop lost); the tail's probe return left in the hot copy, or d0 not moved (`shared-stop`); a parked
@@ -654,15 +661,17 @@ Each is testable alone; 4 and 5 are useful without the rest and are measured on 
 plan's first draft put second is done (the counting boot); what is still worth counting is noted where it is used.
 
 1. **`natemu_abi::shared` (abi only; no P1 file). Built** (section 14). The slot word and probe, the chunk allocator, generations and the
-   mark/write order with the last bit check, the record `state` lock and inbound list, the flush words with away, the
-   `synced`/`stamp` rule, `patchable`. Pure code on atomics with the unit tests and mutations of section 9. New file
+   mark/write order with the last bit check, the flush words with away, the `synced`/`stamp` rule, `patchable`. Pure code on atomics with the unit tests and mutations of section 9. New file
    `crates/abi/src/shared.rs` and one line in `lib.rs`.
    - **1a (optional, gates nothing): class the linker's trips** as section 4a's last item says, in the counting build. It
      prices eager linking and, split by `local`, says how many transfers chunk 4 turns into checked links. The sampled
      exits in `stopped` (in-page, cross-page, computed, by CPL) are the execution-weighted number chunk 4 wants.
    - (1b, eager in-page linking on the private areas: dropped from the path, section 4a.)
-2. **Layout.** The spans, their mappings in every vCPU and both shadow spaces, the tail slot, range checks; unused. Test:
-   a word written through one vCPU's alias is executed by another (a K1 program).
+2. **Layout: regions.** The window of regions with the head aliased before each, the record and lookup spans, their
+   mappings in every vCPU and both shadow spaces, the budget rule of section 3, the tail slot, range checks; and
+   today's private code area moved behind the same aliases (several regions per vCPU, still private), so the alias, the
+   head's position independence and far links are exercised and measured before anything is shared. Test: a word
+   written through one vCPU's alias is executed by another; a block in the last region reaches its dispatcher.
 3. **Stops by the private tail,** on the private areas: `arm`/`disarm` and `armed_words` removed, the `DEAD` filters
    lifted. `shared-stop`; A/B.
 4. **Legal link forms, checked cross-page links and VM-wide slot numbers,** still private: links only as L-b and L-s
@@ -670,9 +679,9 @@ plan's first draft put second is done (the counting boot); what is still worth c
    the forms alone, which decides whether chunk 7 goes ahead on step 1 of P1 or waits for its guards.
 5. **The VM-wide flush barrier,** driving today's per-vCPU flushes together, with away at every wait. `shared-flush`.
 6. **Per-vCPU currency out of the record** (on P1's exact L2): `checked`, the walk's flags and the linear chains move to
-   the L1 owner lists.
+   the L1 owner lists; the private per-frame lists of L1 entries (section 6).
 7. **The switch** (`machine.shared_code`, off by default): placement into chunks, publication, adoption, generations and
-   the writer's cut, shared links with the `synced` rule. Every system test and mutation of section 9.
+   the write of section 6, lock-free shared links with the `synced` rule, the armed count. Every system test and mutation of section 9.
 8. **Measurement and default.** One A/B on the M4 (the desktop case, hackbench, the build), `docs/benchmarks.md`, the
    gate; then the per-vCPU path is deleted.
 
@@ -705,9 +714,12 @@ object. Residents look up (exact L2), link (legal word swaps), stop (the tail), 
   key. Making one needs no host: a record from the resident's chunk and an L2 publication. So "residents never file"
   holds for code, not for records.
 - *Publication and instruction-cache synchronization.* The host can write the bytes through its own mapping of the
-  backing, but it must not publish: `ic ivau` works by virtual address and is only promised for the address given, and
-  the address vCPUs execute at is the guest's, not the host's. So the host places into space nobody can reach and
-  returns; the asking resident (it is in that exit anyway) synchronizes at the guest address and makes the L2 CAS. The
+  backing. Whether it can also publish depends on the cache: `ic ivau` works by virtual address and on a VIPT cache is
+  only promised for the address given, and the address vCPUs execute at is the guest's, not the host's. If `CTR_EL0` says
+  PIPT (believed of Apple's cores, not verified; the resident reads it at start), the host's own invalidation reaches
+  the guest's lines, as the resident's write alias already relies on; its stamps for the `synced` rule would have to be
+  in the guest's timebase. The form that needs no such fact: the host places into space nobody can reach and returns;
+  the asking resident (it is in that exit anyway) synchronizes at the guest address and makes the L2 CAS. The
   pool's release/acquire protocol (tail, fence, slot) disappears with the ring: nothing is overwritten under a reader,
   and the `synced` rule covers links into the new block as for any block.
 - *Capacity and freeing.* Easier from the host than from a resident: the flush is a host window (every resident parked or
@@ -724,8 +736,8 @@ object. Residents look up (exact L2), link (legal word swaps), stop (the tail), 
   every block reaches a dispatcher, probes and tail slot of its vCPU within its region; a link between regions is a
   checked link. This serves either design and is how the area grows past 126 MiB.
 - *Trust.* Today the resident accepts a pool entry only after the position and tail checks, because nothing in the
-  resident admits code again; those checks exist because the ring is overwritten under readers. Direct placement removes
-  the ring and its checks; containment then rests, as for every placed block today, on the host having admitted what it
+  resident admits code again; those two exist because the ring is overwritten under readers (the prefix compare and the
+  fences belong to any content index and stay). Direct placement removes the ring and those checks; containment then rests, as for every placed block today, on the host having admitted what it
   wrote, plus the placement transformations (split, relocation), which run in the host instead of the resident. The
   host is the trusted side already. Neither weaker nor stronger in principle; less code on the path that must be right.
 - *What the host must keep beside the index.* (i) The admitted form with its relocations (`Kept`), to move an answer to
@@ -753,20 +765,24 @@ Host placement therefore gives back the pool's own gain (the pool exists because
 configure 3.3%) in exchange for at most the `place` bucket and a simpler resident. Its strong points are memory, the
 flush run from the host, and the end of the pool's reader protocol.
 
-**Recommendation.** Not host placement as the first form; but the fold in two steps that keep the cheap miss:
+**Recommendation** (the third review agrees with the conclusion and corrected two premises). Not host placement:
 
-1. *The plan as it stands* (resident-placed shared area; the pool and the host map unchanged behind it).
-2. *The pool's ring becomes the store.* The pool's content index (16 MiB) points at placed templates in the shared area
-   instead of at ring entries, and a content hit is `cache::copy` from the live placed block (today's same-vCPU reuse,
-   0.21-0.25 us a copy, now from any vCPU's block) instead of a decode of a ring entry. The ring (256 MiB), its
-   publication by the host, and the reader's checks go; records keep their prefix bytes for the compare. Estimated
-   gain over step 1: the ring's memory, publication's host time, and roughly half of a content hit's cost.
-3. *The host map becomes the overflow tier,* sized by what a flush needs back, not by 1 GiB; host placement of first
-   compiles is then a small optional step (the `place` bucket), taken only if the flush is moved to the host anyway.
+1. *The plan as it stands:* a resident-placed shared area, with the pool's ring and the host map behind it. Class (a)
+   is gone; a content hit stays in the resident.
+2. *Host heap, with no resident change:* while an answer is in the ring, the host keeps it there only (its `Entry`
+   keeps the key, the kept form's relocations and the ring position): up to the ring's 256 MiB less in the host.
+3. *The ring is not removed yet.* Making the store the pool (the content index pointing at placed blocks, a hit being
+   `cache::copy` from the live block) saves the ring and half a content hit's cost, but the ring survives a flush of the
+   store and the store does not; and the disk cache cannot stand in as the tier behind it, because kernel and JIT
+   answers never reach it (`cpl3` only, `runtime_code` never). First measure, after the switch, the content hits on
+   entries older than the last flush; fold only if they are rare.
+4. *Host placement of fresh compiles* is optional and small (at most the `place` bucket, 3.7% of the stretch), and
+   worth it only if the flush moves to the host anyway.
 
-By how much does the fold beat step 1 alone: in time, little that is measured (class (a) is gone either way; the rest is
-per-miss cost that step 2 trims and host placement raises); in memory, up to the ring and most of the host map. It is
-worth doing for the memory and the simplicity, after the switch, not instead of it.
+By how much a host-managed single store would beat step 1: it does not. *Estimate* (the review's): about 41% of `pool`'s
+0.188 vCPU-s is not class (a), 0.077 vCPU-s; at three to six times the cost per hit that is 0.15-0.39 vCPU-s added against
+0.035 saved, a net loss of 0.12-0.35 vCPU-s per 0.95 s stretch. In memory it would save the ring and part of the host
+map; step 2 gets the ring's worth without it.
 
 ## 13. Review (November 26)
 
@@ -807,6 +823,27 @@ Verdict: accept with fixes. Every blocking finding is adopted.
   `BRK` beside `B`, `BL`, `NOP`, `SVC`, `HVC`, `SMC` (the plan uses only `B`, `NOP` and `SVC` on shared words, which are in
   both); Apple cores' `CTR_EL0` (read at run time); the VIPT rule's section number.
 
+- **Third review (Opus; sections 6, 6a, the lazy link, 12a, and the plan's consistency):** accept with fixes.
+  - **B1 (blocking):** with the last bit check after the publication, an adopter can take the block in between and keep
+    it after its placer gives it up. Adopted: the check is before the CAS (sections 3 and 6); `shared.rs` and its model
+    follow.
+  - **B2 (blocking):** a posted peer had no way to find its L1 entries of a frame. Adopted: a private per-frame list.
+  - **B3 (blocking):** an armed vCPU adopting a peer's block over its breakpoint. Adopted (section 4).
+  - **B4 (blocking):** away across a host exit that resumes mid-block. Adopted (section 8).
+  - **N1/N2:** the two link orders contradicted each other, and neither was needed: a local link's target has only
+    frames its source has, so a kill takes both, and nothing has to be cut. Adopted in full: no chain walk, no record
+    lock, no inbound lists, no link records, no `out[k]`; the writer's part of a kill is two atomic operations and the
+    posts. `shared::link`, `cut` and `State`'s lock, built in chunk 1 for the earlier design, are removed.
+  - **N3** kick only a peer that is running code (post always). **N4** no kick for a refused link; counters read after
+    `isb`. **N5** the cost table's missing rows. **N6** `rechecked` clears peers' bits only. **N8** the trust paragraph.
+    All adopted.
+  - **12a:** the conclusion stands; "the host cannot publish" was too strong (it depends on `CTR_EL0`), and removing the
+    ring would lose content hits across flushes that the ring survives today. The recommendation is rewritten.
+  - Regions behind head aliases: judged sound (the dispatcher reaches its tables through x28; a head write must be
+    synchronized at each alias unless the cache is PIPT). Written into section 3 after that review, with the budget;
+    the budget rule and the far-link rule have not been reviewed.
+  - Not verified by it: Apple's `CTR_EL0.L1Ip`; whether every PIC local link meets the frame rule.
+
 **Alternatives the review put forward, and what becomes of them.**
 
 | Alternative | Removes | Verdict |
@@ -825,9 +862,10 @@ stands; section 4a records what building it would take.
 
 **Chunk 1 (November 26), `crates/abi/src/shared.rs` and `shared/tests.rs`.** `patchable`; `take` (chunks); the slot word and
 `Table` (find, publish with adoption and reuse of dead slots, clear at the epoch's wrap); `clear`, `bump`, `label`, `live`,
-`kept`; `State`, `link`, `cut`; `behind`; `Barrier`. Twelve unit tests, among them review finding B1 as a fixed schedule
-(the plan's order leaves no stale block; the first draft's order is shown to leave one), the mark/write model on
-threads, publishers against killers, linkers against a cutting writer, and the flush barrier with vCPUs going away and
+`kept`; `behind`; `Barrier`. (`State`, `link` and `cut` were built for the first design's cut of inbound links and removed
+when the third review showed none is needed.) Unit tests, among them both B1 findings as fixed schedules (the plan's
+order leaves no stale block; the first draft's order and the late check are each shown to leave one), the mark/write
+model on threads with adopters, publishers against killers, and the flush barrier with vCPUs going away and
 coming back (and its mutation, no check on return, shown to be caught). Run: unit suite `rust` on the M3, 916 passed, 15
 skipped, with the suite's one known bug (`block-abandoned-worker-retire-timeout`, unrelated). Nothing uses the module yet.
 
