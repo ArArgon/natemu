@@ -547,8 +547,9 @@ pub mod cache {
         /// host's headroom (its memory less the guest's RAM, macOS's 3 GiB, the template pool's ring and the host's answer
         /// map), and at most [`MAX_REGIONS`]. `ram`, `host` and `answer_map` in bytes.
         pub const fn budget(ram: u64, host: u64, answer_map: u64) -> u64 {
-            let used = ram + MACOS_BYTES + crate::pool::PRODUCTION.ring_bytes as u64 + answer_map;
-            let headroom = host.saturating_sub(used);
+            let headroom = host.saturating_sub(ram)
+                .saturating_sub(MACOS_BYTES + crate::pool::PRODUCTION.ring_bytes as u64)
+                .saturating_sub(answer_map);
             let (want, room) = (ram / 8 / REGION_CODE, headroom / 3 / REGION_CODE);
             let r = if want < room { want } else { room };
             if r < 1 {
@@ -562,7 +563,7 @@ pub mod cache {
         /// `machine.shared_code_mib`, which overrides the rule: its MiB in whole regions (rounded up); `None` for 0 or more
         /// than [`MAX_REGIONS`] regions' code.
         pub const fn regions_for_mib(mib: u64) -> Option<u64> {
-            let r = (mib << 20).div_ceil(REGION_CODE);
+            let r = mib.div_ceil(REGION_CODE >> 20);
             if mib == 0 || r > MAX_REGIONS { None } else { Some(r) }
         }
         /// The lookup span's first words. The host writes `regions` and `guest_pages` (and every slot context empty) at
@@ -5519,6 +5520,7 @@ mod tests {
         // (9 GiB host, 4 GiB guest: 1.19 GiB of headroom, a third is 405 MiB: three regions, where RAM / 8 would be four.)
         assert_eq!(budget(4 * GIB, 9 * GIB, map(9 * GIB)), 3);
         assert_eq!(budget(4 * GIB, 4 * GIB, 0), 1);
+        assert_eq!(budget(4 * GIB, 16 * GIB, u64::MAX - MIB + 1), 1);
         // The override: MiB in whole regions, rounded up; none for nothing or more than the most.
         assert_eq!((regions_for_mib(1), regions_for_mib(126), regions_for_mib(127), regions_for_mib(252)), (Some(1), Some(1), Some(2), Some(2)));
         assert_eq!((regions_for_mib(0), regions_for_mib(16 * 126), regions_for_mib(16 * 126 + 1)), (None, Some(16), None));

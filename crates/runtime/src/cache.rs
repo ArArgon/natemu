@@ -2144,22 +2144,22 @@ fn store_header() -> *mut area::store::Header {
 /// dispatcher's miss; the first vCPU here writes the trampoline (`b` to the tail slot in the last region's head alias)
 /// through the store's writable alias, synchronizes it at the executable one and publishes it. A word the others run.
 pub fn store_test_start() {
-    let c = control();
-    if c.store_test == 0 || c.store_regions == 0 {
+    let regions = control().store_regions;
+    if control().store_test == 0 || regions == 0 {
         return;
     }
     let tail = area::TAIL as u64;
     let words = [0xf2e0_0000 | ((vcpu() as u32 + 1) & 0xffff) << 5, branch(tail + 4, area::DISPATCH_MISS as u64)];
     unsafe { copy_record((area::CODE_WRITE_VA + tail) as *mut u8, words.as_ptr().cast(), size_of_val(&words)) };
     synchronize_head(tail, size_of_val(&words));
-    let header = unsafe { &*store_header() };
-    let writer = unsafe { AtomicU64::from_ptr(&raw const header.test_writer as *mut u64) };
+    let header = store_header();
+    let writer = unsafe { AtomicU64::from_ptr(&raw mut (*header).test_writer) };
     if writer.compare_exchange(0, vcpu() as u64 + 1, SeqCst, SeqCst).is_ok() {
-        let at = area::store::trampoline(c.store_regions);
+        let at = area::store::trampoline(regions);
         unsafe { ((area::store::CODE_WRITE_VA + at) as *mut u32).write_volatile(branch(at, area::store::head_at(at, tail))) };
         synchronize_code(area::store::CODE_WRITE_VA + at, area::store::CODE_VA + at, 4);
-        c.store_wrote = 1;
-        unsafe { AtomicU64::from_ptr(&raw const header.test_ready as *mut u64) }.store(1, SeqCst);
+        control().store_wrote = 1;
+        unsafe { AtomicU64::from_ptr(&raw mut (*header).test_ready) }.store(1, SeqCst);
     }
 }
 /// The hook at a block entry: the trampoline's address when this entry goes through it (every other entry, once it is
@@ -2169,8 +2169,7 @@ pub fn store_test_entry(rip: u64, entries: u64) -> Option<u64> {
     if c.store_test == 0 || entries % 2 != 0 {
         return None;
     }
-    let header = unsafe { &*store_header() };
-    if unsafe { AtomicU64::from_ptr(&raw const header.test_ready as *mut u64) }.load(SeqCst) == 0 {
+    if unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).test_ready) }.load(SeqCst) == 0 {
         return None;
     }
     c.store_test_rip = rip;

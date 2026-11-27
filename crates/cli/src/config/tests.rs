@@ -1322,7 +1322,7 @@ fn shared_code_mib_key_sizes_the_store_within_its_bounds() {
     assert_eq!(boot(&c.unwrap()), Some(126));
     let (_, c) = load_file(&format!("[machine]\nshared_code_mib = 126\n{MIN}"), &["--set", "machine.shared_code_mib=2016"]);
     assert_eq!(boot(&c.unwrap()), Some(2016), "--set wins over the file");
-    for bad in ["0", "2017"] {
+    for bad in ["0", "2017", "17592186044416", "17592186044417"] {
         let e = err(load_old(&["--set", &format!("machine.shared_code_mib={bad}")]));
         assert!(e.contains(&format!("--set machine.shared_code_mib: {bad}: from 1 to 2016 MiB")), "{e}");
         let e = err(load_file(&format!("[machine]\nshared_code_mib = {bad}\n{MIN}"), &[]).1);

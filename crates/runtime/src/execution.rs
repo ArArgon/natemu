@@ -2427,6 +2427,7 @@ pub unsafe fn returned(frame_ptr: *mut NativeFrame, kind: u64, esr: u64, far: u6
                 if elr.wrapping_sub(cache::store::CODE_VA) < cache::store::ROW_BYTES {
                     cache::store_test_missed(elr, &mut (*frame_ptr).x[0]);
                 }
+                let frame = &*frame_ptr;
                 miss_fast(frame);
                 missed(frame)
             }

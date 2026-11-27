@@ -2294,10 +2294,11 @@ def main():
                                         f"copies {k1['reuse']['copies']}, flushes {c['stats']['flushes']}, code used {k1['used'][0]:#x}")
                 # The store's test hook: a row of STORE_REGIONS regions; one CPU wrote the trampoline, and every CPU's entries
                 # through it reached its own head's miss in the last region (so the others ran a word the writer wrote).
-                if a.store_test and out:
-                    stores = [c['stats']['k1']['store'] for c in out['cpus']]
-                    if sum(w for _, w, _, _ in stores) != 1 or any(r != STORE_REGIONS or e < 1 or f != 0 for r, _, e, f in stores):
-                        problems.append(f'store {stores} (want [regions, wrote, entries, foreign]: {STORE_REGIONS} regions, one writer, '
+                if a.store_test:
+                    stores = [c['stats']['k1']['store'] for c in (out or {}).get('cpus', [])]
+                    writers = sorted(w for _, w, _, _ in stores)
+                    if n < 2 or writers != [0] * (n - 1) + [1] or any(r != STORE_REGIONS or e < 1 or f != 0 for r, _, e, f in stores):
+                        problems.append(f'store {stores} (want [regions, wrote, entries, foreign]: {STORE_REGIONS} regions, one writer and {n - 1} peers, '
                                         'entries on every CPU, none foreign)')
                 seen = {}
                 if out and name in EITHER:
