@@ -1067,6 +1067,24 @@ armed-word exception.
   3.604/3.439 on `be88e684`, 3.108/2.923 and 3.301/3.264 on the private-tail resident from `26ca38c5` (audited
   checkout `e3fb2921`). All eight passes verified without reported contention. The observed same-build spread
   covers the change in the mean for each pass, so this case establishes no timing change beyond its noise.
+- *Affected run, rented M4.* The full affected selection at `26ca38c5` finished with 102,597 passed, 41 failed,
+  1,215 skipped and five known-bug-passed. Counting case wrappers and their individual checks, 34 failures concerned
+  host-kick volume, five a stale ERET caller list, one a fixture rename and one a historical compiler dependency.
+  The corrected stack audit at `e3fb2921` passed with both binaries and its binary mutation tests on the Mac mini M4.
+  A cold concurrent `fexc-precision-0` lost the shared temporary fixture rename. It passed on the original commit
+  after generation, and all four cold precision shards passed together with the separate fixture repair `f5ffbf19`.
+  The rented checkout's `main` at `035b243e` made `fexc-replay` select a historical FEX pin missing from its shallow
+  submodule. With `76caba9a` the case fetched and replayed that declared pin, preserving the current FEX checkout.
+  The original runtime then passed with the cached compiler. The M2 Max passed against its canonical `main` at `be88e684`.
+- *Host kick coverage.* On the same rented M4, `smp/kicks` on both `be88e684` and the tail ended its hot and REP
+  loops before the host issued 1,000 kicks per vCPU. Every issued host doorbell was acknowledged or pending, and
+  both builds acknowledged all 7,000 host kicks in the longer adversarial group. In `system/k2-sysfast`, the
+  experiment at `d1e2a08a` (old) and `dfb9322f` (tail) counted vector posts with the original guest and kicker
+  options. The old build made 25 accepted posts on each run and delivered 16 guest interrupts. The tail made 25
+  and 24 accepted posts and delivered 15 on each run. All delivered at CPL 3 with IF set. The M2 Max acknowledged
+  all 7,000 kicks in each `smp/kicks` group on both builds. All seven cases that fell short of their injection
+  requirements on both rented builds passed on both M2 Max builds. They were `smp/kicks` and the six `system`
+  cases `k2-sysfast`, `k2-swapgs`, `k2-repbulk`, `k2-repmovs`, `k2-verw` and `k2-stifirst`.
 - *Exact paired stops for one split-store block.* `system/shared-stop-pair` on `shared-tail-observer` at `0c488dcb`
   compares the pinned pre-tail resident (`be88e684`) and the resident built from the current checkout, including dirty
   inputs. It adds the same test-only observer to both. On the Mac mini M4, hardware stepping on the prewarmed
