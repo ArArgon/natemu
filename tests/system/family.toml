@@ -176,6 +176,11 @@ argv = ["tests/system/run_x3.py", "--only", "cases", "--fexc", "{fexc}", "--out"
 needs = { perf = true }
 smoke = true
 
+# Private-cache control for shared-code chunk 5, the same workload before and after the barrier.
+[suite.cases."shared-flush-private"]
+argv = ["tests/system/run_x3.py", "--only", "shared-flush-private", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 4, perf = true }
+
 [suite.cases."x4"]
 argv = ["tests/system/run_x4.py", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }

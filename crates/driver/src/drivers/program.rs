@@ -194,6 +194,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
+#[path = "program_flush.rs"]
+mod program_flush;
 #[path = "program_io_stress.rs"]
 mod program_io_stress;
 #[path = "program_net.rs"]
@@ -1270,6 +1272,7 @@ struct ProgramHook {
     io_control: Option<Arc<natemu::virtio::testing::Control>>,
     net_hold: Option<Arc<program_net::Hold>>,
     io_participants: usize,
+    flush_peers: Option<(usize, Arc<program_flush::Peers>)>,
     pending_compiler: Option<Arc<program_pending::Control>>,
 }
 impl execution::Hook for ProgramHook {
@@ -1331,6 +1334,9 @@ impl execution::Hook for ProgramHook {
         }
     }
     fn compiler_posted(&mut self, compiles: u64, rip: u64, server: u32) -> std::io::Result<()> {
+        if let Some((3, peers)) = &self.flush_peers {
+            peers.posted(rip);
+        }
         if let Some(control) = &self.pending_compiler {
             control.posted(compiles, rip, server)?;
         }
@@ -1345,6 +1351,11 @@ impl execution::Hook for ProgramHook {
         }
     }
     fn reply(&mut self, kind: execution::ReplyKind, area: Area, state: &mut State) {
+        if matches!(kind, execution::ReplyKind::Device) {
+            if let Some((_, peers)) = &self.flush_peers {
+                peers.device_reply(area, self.io_participants);
+            }
+        }
         if matches!(kind, execution::ReplyKind::Power) {
             if let Some(hold) = &self.net_hold {
                 hold.release(true);
@@ -1487,6 +1498,9 @@ pub(crate) struct Args {
     /// The holder race's controller (io-test-hooks build; module doc): `SIG,ACK,GO,DONE` guest-physical words (hex)
     #[arg(long, value_name = "SIG,ACK,GO,DONE", requires = "mapped_control_at")]
     mapped_hold: Option<String>,
+    /// Hold a halted peer and, at four vCPUs, completed MMIO and posted compile replies across capacity flushes.
+    #[arg(long)]
+    flush_peers: bool,
     /// The asynchronous test source's ports
     #[arg(long, value_name = "PORT", value_parser = number)]
     irq_source: Option<u64>,
@@ -1982,6 +1996,10 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
             "stress requires N2/N4, nonzero seed, 1..512 normal or 1..64 forced cycles".into(),
         );
     }
+    if args.flush_peers && !matches!(n, 2 | 4) {
+        return Err("--flush-peers requires 2 or 4 vCPUs".into());
+    }
+    let flush_peers = args.flush_peers.then(|| Arc::new(program_flush::Peers::default()));
     let pending_compiler = args.io_pending.then(program_pending::Control::new);
     if args.io_disk.is_some() || args.io_net || args.io_pending || args.io_quiet || args.io_stress {
         let total = d
@@ -2474,6 +2492,7 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
             io_control: io_control.clone(),
             net_hold: net_hold.clone(),
             io_participants: n,
+            flush_peers: flush_peers.as_ref().map(|peers| (v, peers.clone())),
             pending_compiler: if v == 0 {
                 pending_compiler.clone()
             } else {
@@ -2906,6 +2925,9 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
             "io-counts: {}",
             serde_json::to_string(&backing.io_window_counts()).unwrap()
         );
+    }
+    if let Some(peers) = &flush_peers {
+        peers.check()?;
     }
     if args.io_net {
         eprintln!("io-net: {}", packet_trace.json());
