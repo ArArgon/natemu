@@ -600,7 +600,10 @@ request/acknowledge/quiescent words (`execution.rs` 2047-2130):
    abort handler (`mmio::page`, `mmio.rs` 261-284) and then resumes at the faulting PC, in a shared block or a tail
    whose record reads that block's sites; so can a park reached from an abort path. If the flush moved while it was
    away, that code may be someone else's now: it never resumes there. It banks the state at the instruction's start
-   from the site (`bank_at`, as a stepped store does) before going away, and after a flush it re-dispatches from RIP.
+   from the site (`bank_at`, as a stepped store does) before going away. After a classification-only exit, a flush
+   redispatches from that RIP. At an accepted device access (`mmio::device`), keep its completion metadata before
+   publishing `away`. Finish the accepted operation using its host reply, advance RIP once and then redispatch.
+   A pending reply is polled on the existing operation.
 6. **A flush the host asks for** (`FLUSH` posted from a host write window, a new instruction breakpoint): the host,
    holding the window with every resident parked (so away), bumps the epoch itself and resets the fill words; each
    resident does step 3's local part on return. Host tools that read a vCPU's code or records (the reuse check, the audit,
@@ -1086,8 +1089,7 @@ the store header containing the VM-wide flush words. Both are needed for the int
 In chunk 3 at `82c6e979`, the abort handler banks the private tail's original site while its
 placed record still exists. Shared reuse can remove
 that record as soon as a peer publishes `away`. Capture the recovery state before that publication.
-A classification exit in `mmio::page` can then redispatch at the original instruction. A completed
-`mmio::device` read must commit the returned value and advance RIP exactly once.
+Section 8 specifies the separate return paths for classification and accepted device operations.
 
 On the composed base, run this workload with the coordinated barrier and require returning peers to
 discard the old local epoch, including peers that skip intermediate releases. Keep test coverage
