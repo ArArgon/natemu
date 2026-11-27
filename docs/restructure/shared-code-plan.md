@@ -1104,10 +1104,25 @@ armed-word exception.
   unique physical words, 11 hot and two cold. The 26 stops agreed on registers, flags and captured memory, including
   the unlinked LINK SVC where the old and new service origins differ. Dropping only the REP identity of that SVC
   failed both SVC schedules: the remaining-elements stop lost RF, and the final-element stop left RIP on the REP.
-- *Remaining section 9 evidence.* The exact comparisons cover these split-store and REP paths. The x87 run-test
-  and L-s link shapes still need paired offset sweeps. Existing direct x87 and sampled dead-origin/second-doorbell
-  cases remain separate. The pre-tail armer rejects a dead origin. Compare a dead origin's architectural outcome
-  against its live sealed equivalent and check dead-origin acceptance and nested-doorbell merging independently.
+- *Installed L-s branch.* `system/shared-stop-pair-linked` at `f5b23396` on the M3 exercised one checked link from
+  an absolute source to a PIC target. Both residents executed the installed branch at native offset 16 under a
+  hardware single-step and reached its decoded dispatcher slot with the target in x0. On the next visit, an SGI at
+  that exact branch banked the target RIP before its fifth execution. The old and new state files matched byte for
+  byte, with four completed target entries in registers and memory. An independent M2 Max run also matched both
+  banks at offset 16. On the M3, mutation `ede97a9d` banked the source RIP and failed only the RIP comparison.
+- *Open x87 run.* `system/shared-stop-pair-x87` at `2123f502` on the Mac mini M4 followed one linked 32-bit
+  transition from x87 to SSE with ST(0) live. The old and new residents discovered the same 22 distinct physical
+  words, 12 hot and ten cold, and the next SSE block's linked entry at +8. All 22 exact-SGI stops matched on
+  their banked state. The case checks the stop origin, x87 stack, rounding control and exception bits, integer flags,
+  SSE result and control register, and the 256-byte guest result area. At the 11 offsets that still execute the cold
+  return after the interrupt, a hardware step checks the return lands at the third entry word in the original hot
+  code or in the private tail respectively. Moving only that return target forward by one word (`d1fac0e4`) failed
+  all 11 landing checks. The other 11 stops still matched.
+- *Remaining section 9 evidence.* The exact sweeps cover the selected split-store, REP and open-x87 paths.
+  The installed L-s check covers its linked SVC word. The other reachable offsets of that installed block still
+  need paired stops. Dead-origin and second-doorbell cases have sampled coverage. The pre-tail armer rejects a
+  dead origin. Compare a dead origin's architectural outcome against its live sealed equivalent and check
+  dead-origin acceptance and nested-doorbell merging independently.
 
 ## Questions for the owner
 
