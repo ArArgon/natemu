@@ -260,6 +260,19 @@ needs = { cores = 2, perf = true }
 argv = ["tests/system/run_pic.py", "--cpus", "1", "2", "--modes", "svc", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
+[suite.cases."shared-stop-fp"]
+argv = ["env", "NATEMU_STOP_TEST=fp-step", "NATEMU_FP=accurate", "NATEMU_FEXC_FEATURE_OFF=afp", "python3", "tests/system/run_s4.py", "--only", "stop-fp", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 1, perf = true }
+
+[suite.cases."shared-stop-rep"]
+# A real doorbell at the full PIC entry of a REP block.
+argv = ["tests/system/run_stop.py", "--cpus", "2", "--programs", "pic-rep,pic-repexit", "--modes", "rep-entry", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
+
+[suite.cases."shared-stop-rep-exit"]
+argv = ["tests/system/run_s4.py", "--only", "stop-rep", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 1, perf = true }
+
 [suite.cases."shared-stop-flush"]
 # A full invalidation at an abort in a relocated PIC tail must preserve the instruction's live guest RIP.
 argv = ["tests/system/run_stop.py", "--cpus", "2", "--programs", "pic-pfault,pic-xm", "--modes", "flush", "--fexc", "{fexc}", "--out", "{out}"]

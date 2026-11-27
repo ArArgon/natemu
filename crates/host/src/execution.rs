@@ -4718,7 +4718,11 @@ pub fn run(
         Ok("step") => cache::STOP_TEST_STEP,
         Ok("x87") => cache::STOP_TEST_X87,
         Ok("flush") => cache::STOP_TEST_FLUSH,
-        Ok(other) => return Err(format!("NATEMU_STOP_TEST={other}: tail, step, x87 or flush")),
+        Ok("rep-entry") => cache::STOP_TEST_REP_ENTRY,
+        Ok("rep-move") => cache::STOP_TEST_REP_MOVE,
+        Ok("rep-svc") => cache::STOP_TEST_REP_SVC,
+        Ok("fp-step") => cache::STOP_TEST_FP,
+        Ok(other) => return Err(format!("NATEMU_STOP_TEST={other}: tail, step, x87, flush, rep-entry, rep-move, rep-svc or fp-step")),
     };
     area.write_record(control + std::mem::offset_of!(cache::Control, stop_test), stop_test);
     area.write_record(

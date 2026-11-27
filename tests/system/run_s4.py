@@ -19,7 +19,7 @@
 
 Writes DIR/s4.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import argparse, json, pathlib, sys
+import argparse, json, os, pathlib, sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
@@ -144,6 +144,51 @@ def cases(a, report):
     return failures
 
 
+def stop_fp(a, report):
+    """CVTTSS2SI of a quiet NaN requires the accurate/no-AFP handler's actual FP single-step."""
+    text = ('rip 0x100000\nrflags 0x2\ncpl 0\nif 0\nsse 1\nxmm 1 0x7fc00000 0\n'
+            'region 0x3e0000 0x10000\ngpr 0 0 0 0 0x3f0000 0 0 0 0 0 0 0 0 0 0 0\n')
+    # Start the forced stop before FCVTZS and leave an ordinary instruction after it for the stop to rearm.
+    code = ref.assemble('mov ebx, 1\n' + 'cvttss2si eax, xmm1\nadd ebx, 1\n' * 8)
+    rc, out, err = s3.driver(a.host, a.runtime, a.fexc, text + f'code {code.hex()}\n', a.out / 'stop-fp', [], timeout=120)
+    st = (out or {}).get('stats', {})
+    tails = st.get('k1', {}).get('tail', [])
+    ok = (out and out['stop'] == 'reached' and out.get('afp') is False and out.get('fp') == 'accurate'
+          and int(out['gpr'][0], 0) == 0x80000000 and int(out['gpr'][3], 0) == 9 and st.get('fp_steps', 0) >= 1
+          and len(tails) > 16 and tails[10] > 0 and tails[16] > 0)
+    row = {'case': 'pending-stop-fp-rerun', 'block': None, 'ok': bool(ok), 'rc': rc,
+           'stop': (out or {}).get('stop'), 'gpr': (out or {}).get('gpr', [])[:4],
+           'fp_steps': st.get('fp_steps'), 'tails': tails, 'error': err[-400:]}
+    report['cases'] = {'rows': [row]}
+    print(row, flush=True)
+    return [] if ok else [f'case pending-stop-fp-rerun block=None: {row}']
+
+
+def stop_rep(a, report):
+    """LODSB has an unlinked self-exit per iteration, including the one consuming the last byte."""
+    text = ('rip 0x100000\nrflags 0x2\ncpl 0\nif 0\nregion 0x3e0000 0x10000\n'
+            'gpr 0 0 0 0 0x3f0000 0 0 0 0 0 0 0 0 0 0 0\n')
+    code = ref.assemble('mov esi, 0x3e0100\nmov ecx, 4\nrep lodsb\nmov ecx, 1\nrep lodsb\nnop')
+    rows, failures = [], []
+    for mode in ('rep-move', 'rep-svc'):
+        for block in (None, 1):
+            env = dict(os.environ, NATEMU_STOP_TEST=mode)
+            rc, out, err = s3.driver(a.host, a.runtime, a.fexc, text + f'code {code.hex()}\n',
+                                     a.out / f'{mode}-{block}', [block] if block else [], timeout=120, env=env)
+            tails = (out or {}).get('stats', {}).get('k1', {}).get('tail', [])
+            ok = (out and out['stop'] == 'reached' and int(out['gpr'][6], 0) == 0x3e0105 and int(out['gpr'][1], 0) == 0
+                  and len(tails) > 17 and tails[15] == 5 and tails[17] == 2
+                  and tails[8 if mode == 'rep-move' else 11] == 5)
+            row = {'case': mode, 'block': block, 'ok': bool(ok), 'rc': rc, 'stop': (out or {}).get('stop'),
+                   'reason': (out or {}).get('reason'), 'tails': tails, 'error': err[-400:]}
+            print(row, flush=True)
+            rows.append(row)
+            if not ok:
+                failures.append(f'case {mode} block={block}: {row}')
+    report['cases'] = {'rows': rows}
+    return failures
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
@@ -158,6 +203,8 @@ def main():
     report, failures = {}, []
     if 'programs' in a.only: failures += programs(a, report)
     if 'cases' in a.only: failures += cases(a, report)
+    if 'stop-fp' in a.only: failures += stop_fp(a, report)
+    if 'stop-rep' in a.only: failures += stop_rep(a, report)
     (a.out / 's4.json').write_text(json.dumps(report, indent=1, default=str) + '\n')
     case_results.write(a.out, [(f"programs/{r['program']}/block-{r['block']}", f"{r['program']} block={r['block']}") for r in report.get('programs', {}).get('rows', [])] +
                        [(f"cases/{r['case']}/block-{r['block']}", f"case {r['case']} block={r['block']}") for r in report.get('cases', {}).get('rows', [])], failures)

@@ -2259,12 +2259,11 @@ fn tail_block() -> &'static Block {
 /// record without code, or a word with no moved form.
 pub fn tail(b: &Block, all: bool) -> Option<&'static Block> {
     use natemu_abi::execution::cache::tail as count;
-    let c = control();
     if b.flags & (STEP | TAIL | SYSTEM | INSTANCE) != 0 || b.code_size == 0 || b.code_size as usize > area::TAIL_BYTES {
         return None;
     }
-    if c.stop_test == area::STOP_TEST_STEP && all {
-        c.tails[count::REFUSED] += 1;
+    if all && matches!(control().stop_test, area::STOP_TEST_STEP | area::STOP_TEST_FP) {
+        control().tails[count::REFUSED] += 1;
         return None;
     }
     let (code, size, to) = (u64::from(b.code), u64::from(b.code_size), area::TAIL_SLOT as u64);
@@ -2296,7 +2295,7 @@ pub fn tail(b: &Block, all: bool) -> Option<&'static Block> {
             }) {
                 Some(w) => w,
                 None => {
-                    c.tails[count::REFUSED] += 1;
+                    control().tails[count::REFUSED] += 1;
                     return None;
                 }
             }
@@ -2307,15 +2306,18 @@ pub fn tail(b: &Block, all: bool) -> Option<&'static Block> {
     let mut r = *b;
     (r.code, r.hot, r.hot_size, r.hot_body, r.patch) = (to as u32, 0, 0, 0, [0; MAX_LINK_POINTS]);
     r.flags = b.flags & !(RELOCATABLE | MAX_RELOCS << RELOCS_SHIFT) | TAIL;
+    let run = run_tested(b);
+    let split = sites(b).iter().any(|s| {
+        s.kind == natemu_abi::code_object::kind::SPLIT && probe_branch(code + u64::from(s.native_offset) + 4)
+    });
+    let c = control();
     c.tail_origin = b as *const Block as u64;
     c.tails[count::BUILT] += 1;
     c.tails[count::DEAD] += u64::from(b.flags & DEAD != 0);
     c.tails[count::REP] += u64::from(b.rep_exits != 0);
-    c.tails[count::RUN] += u64::from(run_tested(b));
+    c.tails[count::RUN] += u64::from(run);
     c.tails[count::SVC_LINKED] += u64::from(svc_linked);
-    c.tails[count::SPLIT] += u64::from(sites(b).iter().any(|s| {
-        s.kind == natemu_abi::code_object::kind::SPLIT && probe_branch(code + u64::from(s.native_offset) + 4)
-    }));
+    c.tails[count::SPLIT] += u64::from(split);
     unsafe {
         let at = lookup_area::<Block>(area::TAIL_RECORD);
         at.write(r);

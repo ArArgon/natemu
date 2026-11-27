@@ -1117,6 +1117,12 @@ pub mod cache {
     pub const STOP_TEST_X87: u64 = 3;
     /// Ring at a site of a relocated PIC instance. Flush at the first abort in that tail.
     pub const STOP_TEST_FLUSH: u64 = 4;
+    /// Ring at a full PIC entry of a block starting with REP, or inside the RIP move or at the SVC of an unlinked REP self-exit.
+    pub const STOP_TEST_REP_ENTRY: u64 = 5;
+    pub const STOP_TEST_REP_MOVE: u64 = 6;
+    pub const STOP_TEST_REP_SVC: u64 = 7;
+    /// Enter with a pending stop and refuse tail copies, including around an actual FP hardware re-run.
+    pub const STOP_TEST_FP: u64 = 8;
     pub const STOP_TEST_STEPS: u64 = 48;
     /// [`Control::stepping`]: a stop test's steps before its doorbell; a stop's fallback (no tail), a doorbell's check at
     /// every word until one is a boundary; a stop test's check of the tail after its doorbell.
@@ -1153,7 +1159,13 @@ pub mod cache {
         /// Software steps of the fallback.
         pub const STEPS: usize = 13;
         pub const FLUSH_AT_ABORT: usize = 14;
-        pub const COUNTS: usize = 16;
+        /// The selected REP schedule reached its deferred full entry or its precise self-exit boundary.
+        pub const REP_SCHEDULE: usize = 15;
+        /// A stop stayed pending across the FP handler's one-word re-run.
+        pub const FP_RERUN: usize = 16;
+        /// Of the targeted REP self-exits, those after the last element.
+        pub const REP_LAST: usize = 17;
+        pub const COUNTS: usize = 18;
     }
     /// A segment of the code area while splitting (hot/cold layout): its hot zone (the dense hot copies, from the segment's
     /// start) and then the whole code of its blocks, up to the segment's end; every word of one is within a `tbz`'s reach (32

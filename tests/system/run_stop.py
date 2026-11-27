@@ -20,6 +20,7 @@ values (k1_expected, the QEMU-decided states), at block sizes default and 1 and 
   exit (or its entry into the resident). Required: refusals, fallback steps, stops at an exit word, no tail built.
 - `flush`: stop at a site in a relocated PIC instance, flush on the first tail abort and check the exact recovered RIP
   before re-fetching the guest instruction. The separate shared-stop-flush case selects the two fault programs.
+- `rep-entry`: take a real doorbell at the full entry of a shared block starting with REP.
 
     tests/system/run_stop.py --fexc FEXC --out DIR [--cpus 2 4] [--modes tail,step] [--programs a,b]
 
@@ -29,9 +30,9 @@ import argparse, json, os, subprocess
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 # `natemu_abi::execution::cache::tail`.
-BUILT, AT_RESUME, PROBE, DEAD, REP, RUN, SVC_LINKED, SPLIT, STOPS, IN_TAIL, REFUSED, AT_EXIT, TEST, STEPS, FLUSH_AT_ABORT = range(15)
+BUILT, AT_RESUME, PROBE, DEAD, REP, RUN, SVC_LINKED, SPLIT, STOPS, IN_TAIL, REFUSED, AT_EXIT, TEST, STEPS, FLUSH_AT_ABORT, REP_SCHEDULE, FP_RERUN, REP_LAST = range(18)
 NAMES = ('built', 'at_resume', 'probe', 'dead', 'rep', 'run', 'svc_linked', 'split', 'stops', 'in_tail', 'refused', 'at_exit',
-         'test', 'steps', 'flush_at_abort')
+         'test', 'steps', 'flush_at_abort', 'rep_schedule', 'fp_rerun', 'rep_last')
 # Probing split stubs (probe-*), REP strings (pic-rep*), links in `svc` words and checked links (pic-*), links kept and
 # cut across TLB events and writes (the rest).
 PROGRAMS = 'probe-copy,probe-share,pic-rep,pic-repexit,pic-two,pic-twosrc,pic-xm,pic-write,pic-xwrite,cr3-link,remap-link,local-write,kill-out'
@@ -39,9 +40,10 @@ PROGRAMS = 'probe-copy,probe-share,pic-rep,pic-repexit,pic-two,pic-twosrc,pic-xm
 LEAST = {
     'tail': [(BUILT, 1), (AT_RESUME, 1), (STOPS, 1), (IN_TAIL, 1), (DEAD, 1), (REP, 1), (SPLIT, 1), (SVC_LINKED, 1), (PROBE, 1), (AT_EXIT, 1), (TEST, 1)],
     'flush': [(FLUSH_AT_ABORT, 1)],
+    'rep-entry': [(REP_SCHEDULE, 1)],
     'step': [(REFUSED, 1), (STEPS, 1), (AT_EXIT, 1), (TEST, 1)],
 }
-MOST = {'flush': [(REFUSED, 0)], 'tail': [(REFUSED, 0), (STEPS, 0)], 'step': [(BUILT, 0), (STOPS, 0)]}
+MOST = {'rep-entry': [(REFUSED, 0)], 'flush': [(REFUSED, 0)], 'tail': [(REFUSED, 0), (STEPS, 0)], 'step': [(BUILT, 0), (STOPS, 0)]}
 
 
 def main():
