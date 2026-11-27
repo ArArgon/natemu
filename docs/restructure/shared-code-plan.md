@@ -697,7 +697,7 @@ plan's first draft put second is done (the counting boot); what is still worth c
    head's position independence and far links are exercised and measured before anything is shared. Test: a word
    written through one vCPU's alias is executed by another; a block in the last region reaches its dispatcher.
 3. **Stops by the private tail,** on the private areas: `arm`/`disarm` and `armed_words` removed, the `DEAD` filters
-   lifted. The implementation and focused cases are on `shared-tail` from `main`. Section 14 records the observed coverage and remaining A/B.
+   lifted. The implementation and focused cases are on `shared-tail` from `main`. Section 14 records the observed coverage and private-area hackbench comparison.
 4. **Legal link forms, checked cross-page links and VM-wide slot numbers,** still private: links only as L-b and L-s
    through the one patch function; `prune`/`suspend`/`relink` removed. Counts L-s and checked transfers; A/B: the cost of
    the forms alone, which decides whether chunk 7 goes ahead on step 1 of P1 or waits for its guards.
@@ -1050,14 +1050,23 @@ armed-word exception.
   doorbells. Its fallback mode took 11,025 steps. On the M2 Max, the existing `smp/kicks`, `smp/system`, and
   `smp/contain` run finished with 733 passed on the earlier code.
 - *Review and narrow verification.* The independent review accepted the private-branch code at `26ca38c5` after
-  fixes to the PIC full entry, REP self-exit, FP single-step ownership and cache record borrows. On the rented M4
-  the x87 and flush regressions, the existing stop and PIC SVC cases, and the Rust/admission checks passed at
-  the earlier code checkpoint. The review's two REP schedules and pending-FP case then ran on the rented M4.
+  fixes to the PIC full entry, REP self-exit, FP single-step ownership and cache record borrows. At that commit the
+  rented M4 passed the Rust/admission checks and the stop, PIC SVC, x87, flush, REP entry/exit and pending-FP cases
+  (919 passed, 16 skipped, one known-bug-passed). `static/stack` and `static/stack-profile` passed on the Mac mini M4
+  after the audit at `e3fb2921` named the doorbell resume closure and the software-step frame return.
 - *Mutations* (rented M4). Seven independent changes on the initial implementation each failed `system/shared-stop`:
   omit the stop at the link SVC; omit the computed-exit stop; leave probe returns in hot code; leave d0 unmoved;
   leave x0 unmoved at the stub's second word; reject a dead block at the doorbell; omit the existing-tail merge.
   The x87-only wrong-target mutation subsequently failed `shared-stop-x87` at `bad_stop` and disagreed with QEMU.
   Banking the retired tail descriptor instead of its placed origin failed `shared-stop-flush` on the intermediate RIP.
+  Three further mutations on `26ca38c5` each failed its focused check. Resuming at `TAIL_VA - 4` trapped at the full
+  PIC REP entry. Losing the REP bit at the unlinked SVC yielded `bad_stop` in both schedules at both block sizes.
+  Letting fallback take the FP handler's single-step gave zero completed FP reruns in `shared-stop-fp`.
+- *Four-vCPU measurement.* Bench case `guest-hackbench`, Mac mini M4, November 26, 2026, four jobs, two runs on
+  each build with the same kernel and guest image. First-pass/warm-pass wall seconds were 3.114/3.168 and
+  3.604/3.439 on `be88e684`, 3.108/2.923 and 3.301/3.264 on the private-tail resident from `26ca38c5` (audited
+  checkout `e3fb2921`). All eight passes verified without reported contention. The observed same-build spread
+  covers the change in the mean for each pass, so this case establishes no timing change beyond its noise.
 - *Open evidence in section 9.* The pinned baseline has no exact-offset injector or snapshot at the banked stop.
   Its armer rejects a dead origin. A paired comparison needs a discoverable set of executed body and probe words,
   a replayable doorbell at each, and a snapshot of guest-visible state and relevant guest memory at that boundary
