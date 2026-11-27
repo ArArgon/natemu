@@ -461,6 +461,40 @@ def contain(a, host, runtime, report):
     return [f'contain: {p}' for p in problems]
 
 
+def flush_return(a, host, runtime, report):
+    """Rewrite the first counter read while the only vCPU is stopped in the host. A classification
+    retries the changed instruction. A committed read finishes once, using its original destination."""
+    names, failures = [], []
+    for phase, claimed, shadow in [('page', True, False), ('page', False, False),
+                                   ('page', True, True), ('device', True, False)]:
+        prefix = ref.assemble('mov dr0, rax\nadd rdx, 3\nmov eax, 0x12345678'
+                              + ('\nmov ecx, ss\nmov ss, ecx' if shadow else ''))
+        target = CODE + len(prefix)
+        code = prefix + ref.assemble('mov eax, [rbx]\nmov r14d, [rbx]\ninc r9')
+        text = (f'identity\nrip {CODE:#x}\ncpl 0\nrflags 0\n{regs(rax=target, rbx=GPA + 0xf00, rdx=13, r9=0)}'
+                f'\ncode {code.hex()}\nmmio {GPA:#x} {GPA:#x} unassigned\n')
+        for block in (None, 1):
+            name = f"{phase}-{'claimed' if claimed else 'unassigned'}{'-mov-ss' if shadow else ''}-{'one' if block else 'default'}"
+            names.append((name, name))
+            extra = ['--rewrite-mmio', phase] + (['--device-at', hex(GPA)] if claimed else []) + ([block] if block else [])
+            rc, out, err = driver(host, runtime, a.fexc, text, a.out / name, extra)
+            if rc or not out:
+                failures.append(f'{name}: driver {rc}: {err}')
+                continue
+            reads = [(e[1], e[2], e[3], int(e[4], 0)) for d in out.get('devices', []) for e in d['log']]
+            gpr = [int(x, 0) for x in out['gpr']]
+            got = (out['stop'], int(out['rip'], 0), out['tampered'], gpr[0], gpr[2], gpr[9], gpr[14],
+                   out.get('mmio', {}).get('completed', 0), reads)
+            completed = (2 if phase == 'device' else 1) if claimed else 0
+            second = (1 if phase == 'device' else 0) if claimed else 0xffffffff
+            want = ('reached', CODE + len(code), True, 0 if phase == 'device' else 16, 16, 1, second,
+                    completed, [(0xf00, 4, 0, i) for i in range(completed)])
+            if got != want:
+                failures.append(f'{name}: observed {got}, expected {want}')
+    report['flush-return'] = {'names': names, 'failures': failures}
+    return failures
+
+
 def xmc(a, host, runtime, report):
     """Cross-modifying code at a device access (the independent review's repro): vCPU 0 loops `mov eax, [rbx + 0x10]` on the
     device page while vCPU 1 rewrites it (the same byte; load <-> store; another register; INT3 <-> the load, as Linux's
@@ -564,6 +598,7 @@ def main():
     if 'refusals' in a.only: failures += run_cases(a, host, runtime, refusal_cases(), report, 'refusals')
     if 'unassigned' in a.only: failures += run_cases(a, host, runtime, unassigned_cases(), report, 'unassigned')
     if 'kicks' in a.only: failures += kicks(a, host, runtime, report)
+    if 'flush-return' in a.only: failures += flush_return(a, host, runtime, report)
     if 'contain' in a.only: failures += contain(a, host, runtime, report)
     if 'xmc' in a.only: failures += xmc(a, host, runtime, report)
     if 'boundary' in a.only: failures += boundary(a, host, runtime, report)

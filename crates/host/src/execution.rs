@@ -4554,6 +4554,8 @@ pub enum At {
 pub enum ReplyKind {
     /// A translation request's reply (a block, a decode, a next page or a fetch fault), never a park.
     Translation,
+    /// The classification of a non-RAM page, before the guest access.
+    Page,
     /// A device access's reply (M3).
     Device,
     /// First and subsequent power-drain polls, after architectural port completion.
@@ -5111,6 +5113,8 @@ fn serve(
                     return Ok(Stop::Cancelled);
                 }
                 crate::devices::serve_page(area, &mut state, requests.devices.as_deref());
+                #[cfg(feature = "testing")]
+                hook.reply(ReplyKind::Page, area, &mut state);
                 area.write_record(exec::STATE_OFFSET, state);
                 lap(compiler, crate::perf::PAGE);
                 continue;

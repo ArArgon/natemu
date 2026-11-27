@@ -1268,6 +1268,7 @@ struct ProgramHook {
     /// The translation reply tamper and the device reply tamper (M3); each disarms once it returns true.
     tamper: Option<Tamper>,
     tamper_device: Option<Tamper>,
+    rewrite_mmio: Option<(u64, GuestRam)>,
     tampered: bool,
     io_control: Option<Arc<natemu::virtio::testing::Control>>,
     net_hold: Option<Arc<program_net::Hold>>,
@@ -1351,6 +1352,21 @@ impl execution::Hook for ProgramHook {
         }
     }
     fn reply(&mut self, kind: execution::ReplyKind, area: Area, state: &mut State) {
+        if let Some((reply, ram)) = self.rewrite_mmio
+            && state.reply == reply
+            && (reply == exec::REPLY_PAGE || area.read_record::<exec::Mmio>(exec::MMIO_OFFSET).status == exec::mmio::DONE)
+        {
+            // The only vCPU is stopped and its code is identity-mapped. Change the
+            // load at DR0 to MOV EAX,EDX and enable its instruction breakpoint.
+            let rip = state.cpu.dr[0];
+            let mut old = [0; 2];
+            if ram.copy_out(rip, &mut old) && old == [0x8b, 0x03] && ram.copy_in(rip, &[0x89, 0xd0]) {
+                state.cpu.dr[5] |= 1;
+                execution::guest_ram_written(area.memory());
+                self.rewrite_mmio = None;
+                self.tampered = true;
+            }
+        }
         if matches!(kind, execution::ReplyKind::Device) {
             if let Some((_, peers)) = &self.flush_peers {
                 peers.device_reply(area, self.io_participants);
@@ -1375,6 +1391,7 @@ impl execution::Hook for ProgramHook {
         let tamper = match kind {
             execution::ReplyKind::Translation => &mut self.tamper,
             execution::ReplyKind::Device => &mut self.tamper_device,
+            execution::ReplyKind::Page => return,
             execution::ReplyKind::Power => unreachable!(),
         };
         if tamper.is_some_and(|t| t(area, state)) {
@@ -1551,6 +1568,9 @@ pub(crate) struct Args {
     kick_events: Vec<String>,
     #[arg(long, value_name = "KIND", value_parser = ["offset", "word", "record", "system", "mmio", "next-page", "site", "site-kind", "armed", "dispatch", "target"])]
     tamper: Option<String>,
+    /// Rewrite the stopped instruction at DR0 on the first MMIO page or completed device reply (one identity-mapped vCPU).
+    #[arg(long, value_parser = ["page", "device"], conflicts_with_all = ["io_disk", "io_net", "io_windows", "io_pending", "io_quiet", "io_stress", "mapped_hold", "miss_hold", "tamper", "tamper_after"])]
+    rewrite_mmio: Option<String>,
     #[arg(long, value_name = "KIND", value_parser = ["word", "record", "probe-adr"])]
     tamper_after: Option<String>,
     /// A real block device in the program fixture, with an optional finite backend schedule
@@ -1980,6 +2000,9 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
     }
     let d = parse(&fs::read_to_string(description).map_err(|e| e.to_string())?)?;
     let n = d.cpus.len();
+    if args.rewrite_mmio.is_some() && (n != 1 || !d.spaces[d.cpus[0].space].identity) {
+        return Err("--rewrite-mmio requires one identity-mapped vCPU".into());
+    }
     if args.io_pending && n != 2 {
         return Err("pending compiler fixture requires two vCPUs".into());
     }
@@ -2488,6 +2511,9 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
             signal_at: None,
             tamper: None,
             tamper_device: None,
+            rewrite_mmio: args.rewrite_mmio.as_deref().map(|phase| {
+                (if phase == "page" { exec::REPLY_PAGE } else { exec::REPLY_DEVICE }, builder.ram)
+            }),
             tampered: false,
             io_control: io_control.clone(),
             net_hold: net_hold.clone(),

@@ -1097,6 +1097,24 @@ for the pre-access classification exit, I/O-window waits that must still serve s
 SIPI and HLT waits, in-flight compile and tail recovery, and host-originated flushes before enabling
 shared reuse. Section 9's stale-code and deadlock mutations apply to that runtime implementation.
 
+### Native MMIO return before shared placement
+
+The `mmio-flush-return` branch starts at the private control tip `d0fb9bf5`. For a native
+read requiring a host page classification, the resident saves the running instance's RIP,
+flag and x87 recovery information before the request. A new local generation or a host flush
+post on return requires banking that instruction, draining local invalidations and fetching
+the instruction again. The guest already crossed its instruction boundary, including any
+MOV SS or STI inhibition, so the resident uses one precise step. A completed device request
+already has its owned completion record, linear address, data and banked guest state before
+the request. It commits the returned value and advances RIP once, including after device polls.
+A native atomic or swap has no device completion and is refused before the device sees it.
+
+System case `mmio-flush-return` changes the guest instruction while its sole vCPU is stopped.
+It checks a claimed and an unassigned page, an instruction protected by MOV SS, and an accepted
+counter read at both block sizes. It uses the existing private host flush post. A shared placement
+still requires returning through the VM-wide barrier before inspecting a native continuation
+and a descriptor lifetime that permits the requester to reclaim the placement.
+
 ## Questions for the owner
 
 1. The private tail (chosen; the review agrees) or the entry poll?

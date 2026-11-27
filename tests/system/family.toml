@@ -60,6 +60,10 @@ argv = ["tests/system/run_m3.py", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 smoke = true
 
+[suite.cases."mmio-flush-return"]
+argv = ["tests/system/run_m3.py", "--only", "flush-return", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { perf = true }
+
 [suite.cases."k2-cost"]
 argv = ["tests/system/run_k2.py", "--only", "cost", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { exclusive = true, why = "reports wall-clock microseconds per iteration (the K2 cost numbers)" }
