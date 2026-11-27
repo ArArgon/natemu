@@ -3,7 +3,7 @@
 programs (tests/system/run_k1.py, natemu only) under the resident's stop tests (`NATEMU_STOP_TEST`,
 `cache::Control::stop_test`). At every block entry from the resident, generated code runs 1 to 48 instructions by software
 step (one more each round) and then takes a doorbell exactly as an IRQ there: in a block (its hot copy or its code), at a
-probing split stub, in a shared probe at each of its words (the probe's return moved into the tail), in the dispatcher, at
+probing split stub, in a shared probe (the probe's return moved into the tail), in the dispatcher, at
 a block's first word or an exit word. From a tail on, every word is stepped and checked to be the tail's (or a probe's
 returning into it) until the stop is taken: a stop lost (a stop word missing, a return not moved) halts `bad_stop`. On odd
 rounds a second doorbell a few steps later finds the vCPU in the tail already (merged, nothing built); every eighth round
@@ -18,6 +18,8 @@ values (k1_expected, the QEMU-decided states), at block sizes default and 1 and 
   and no fallback step.
 - `step`: every tail refused, so each stop is the fallback's: a software step from the doorbell's word to the block's next
   exit (or its entry into the resident). Required: refusals, fallback steps, stops at an exit word, no tail built.
+- `flush`: stop at a site in a relocated PIC instance, flush on the first tail abort and check the exact recovered RIP
+  before re-fetching the guest instruction. The separate shared-stop-flush case selects the two fault programs.
 
     tests/system/run_stop.py --fexc FEXC --out DIR [--cpus 2 4] [--modes tail,step] [--programs a,b]
 
@@ -27,18 +29,19 @@ import argparse, json, os, subprocess
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 # `natemu_abi::execution::cache::tail`.
-BUILT, AT_RESUME, PROBE, DEAD, REP, RUN, SVC_LINKED, SPLIT, STOPS, IN_TAIL, REFUSED, AT_EXIT, TEST, STEPS = range(14)
+BUILT, AT_RESUME, PROBE, DEAD, REP, RUN, SVC_LINKED, SPLIT, STOPS, IN_TAIL, REFUSED, AT_EXIT, TEST, STEPS, FLUSH_AT_ABORT = range(15)
 NAMES = ('built', 'at_resume', 'probe', 'dead', 'rep', 'run', 'svc_linked', 'split', 'stops', 'in_tail', 'refused', 'at_exit',
-         'test', 'steps')
+         'test', 'steps', 'flush_at_abort')
 # Probing split stubs (probe-*), REP strings (pic-rep*), links in `svc` words and checked links (pic-*), links kept and
 # cut across TLB events and writes (the rest).
 PROGRAMS = 'probe-copy,probe-share,pic-rep,pic-repexit,pic-two,pic-twosrc,pic-xm,pic-write,pic-xwrite,cr3-link,remap-link,local-write,kill-out'
 # (counter, at least) per mode; (counter, at most).
 LEAST = {
     'tail': [(BUILT, 1), (AT_RESUME, 1), (STOPS, 1), (IN_TAIL, 1), (DEAD, 1), (REP, 1), (SPLIT, 1), (SVC_LINKED, 1), (PROBE, 1), (AT_EXIT, 1), (TEST, 1)],
+    'flush': [(FLUSH_AT_ABORT, 1)],
     'step': [(REFUSED, 1), (STEPS, 1), (AT_EXIT, 1), (TEST, 1)],
 }
-MOST = {'tail': [(REFUSED, 0), (STEPS, 0)], 'step': [(BUILT, 0), (STOPS, 0)]}
+MOST = {'flush': [(REFUSED, 0)], 'tail': [(REFUSED, 0), (STEPS, 0)], 'step': [(BUILT, 0), (STOPS, 0)]}
 
 
 def main():

@@ -4716,7 +4716,9 @@ pub fn run(
         Err(_) | Ok("") => 0,
         Ok("tail") => cache::STOP_TEST_TAIL,
         Ok("step") => cache::STOP_TEST_STEP,
-        Ok(other) => return Err(format!("NATEMU_STOP_TEST={other}: tail or step")),
+        Ok("x87") => cache::STOP_TEST_X87,
+        Ok("flush") => cache::STOP_TEST_FLUSH,
+        Ok(other) => return Err(format!("NATEMU_STOP_TEST={other}: tail, step, x87 or flush")),
     };
     area.write_record(control + std::mem::offset_of!(cache::Control, stop_test), stop_test);
     area.write_record(
@@ -5599,6 +5601,7 @@ mod tests {
         let empty: serde_json::Value = serde_json::from_str(&old_k1_stats(area)).unwrap();
         let mut now = serde_json::to_value(k1_stats(area)).unwrap();
         now.as_object_mut().unwrap().remove("pool");
+        assert_eq!(now.as_object_mut().unwrap().remove("tail"), Some(serde_json::to_value([0_u64; cache::tail::COUNTS]).unwrap()));
         // The code-size study's record is newer than the reference formatter: it counts live blocks with code of their own,
         // and no block exists here.
         assert_eq!(now.as_object_mut().unwrap().remove("code_size").unwrap(), serde_json::json!([0, 0, 0, 0, 0]));
@@ -5649,6 +5652,7 @@ mod tests {
         ] {
             *field = next();
         }
+        c.tails = std::array::from_fn(|_| next());
         c.full = [1, 0, 1];
         c.peak = [u64::MAX, 0, 7];
         c.reuse_refused = [1, 2, 3, 4, 5];
@@ -5663,6 +5667,7 @@ mod tests {
         area.write_record(offset, c);
         let old: serde_json::Value = serde_json::from_str(&old_k1_stats(area)).unwrap();
         let mut new = serde_json::to_value(k1_stats(area)).unwrap();
+        assert_eq!(new.as_object_mut().unwrap().remove("tail"), Some(serde_json::json!(c.tails)));
         // (The pool's counters are newer than the reference formatter.)
         assert_eq!(new.as_object_mut().unwrap().remove("pool").unwrap()["probes"], 0);
         // (So is the code-size record: no block record exists here, so every count is 0.)

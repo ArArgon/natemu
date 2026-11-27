@@ -1615,6 +1615,11 @@ def segment_runs(a, host, runtime, qemu, report, failures, progs=None):
                     done = faults[v_] is None if permitted is None else vm_fault(cpu) is None
                     if done and (cpu['stop'] != 'reached' or smp.num(cpu['rip']) != end):
                         diffs.append(f"cpu{v_} stopped {cpu['stop']} {cpu['reason']} at {cpu['rip']} (end {end:#x})")
+                    if os.environ.get('NATEMU_STOP_TEST') == 'x87' and not limit:
+                        # Only a doorbell at a split x87 run end can build a tail in this mode.
+                        tails = cpu['stats']['k1']['tail']
+                        if not tails[5] or not tails[8] or tails[10]:
+                            diffs.append(f'x87 run-end tails {tails[5]}, tail stops {tails[8]}, refusals {tails[10]}')
                     extra_contexts = prog['params'].get('extra_contexts', (0, 0))[bool(limit)]
                     diffs += [f'cpu{v_} ' + d for d in per_vcpu_checks(cpu, extra_contexts)]
                 got = vm_state(prog, out)

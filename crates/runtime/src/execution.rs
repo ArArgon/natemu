@@ -2347,7 +2347,7 @@ unsafe fn enter(s: &mut State, block: &Block) -> ! {
         select_guest_space(s);
         // Shared-code plan chunk 3, the stop tests ([`area::STOP_TEST_TAIL`]): this round's steps before its doorbell.
         let c = cache::control();
-        let step = if c.stop_test != 0 {
+        let step = if c.stop_test != 0 && !(c.stop_test == area::STOP_TEST_FLUSH && c.tails[tail::FLUSH_AT_ABORT] != 0) {
             c.stop_rounds += 1;
             (c.stepping, c.step_left) = (area::STEPPING_TEST, 1 + c.stop_rounds % area::STOP_TEST_STEPS);
             step_ss(true);
@@ -2668,6 +2668,24 @@ unsafe fn step_taken(frame: &NativeFrame, elr: u64, spsr: u64) -> ! {
     let s = unsafe { load() };
     let again = || -> ! { unsafe { step_from_frame(&s, &raw const (*shared()).captured, elr, spsr) } };
     match c.stepping {
+        area::STEPPING_TEST if c.stop_test == area::STOP_TEST_X87 => {
+            // Ring only at the return whose original target is in a different (hot) copy.
+            let at_return = cache::block_at(elr).is_some_and(|b| {
+                cache::run_return(b).is_some_and(|(offset, _, hot)| hot.is_some() && elr == b.code_va() + offset)
+            });
+            if !at_return {
+                again()
+            }
+        }
+        area::STEPPING_TEST if c.stop_test == area::STOP_TEST_FLUSH => {
+            let at_site = cache::block_at(elr).is_some_and(|b| {
+                b.flags & cache::PIC != 0 && cache::running_rip(b) != b.rip &&
+                    cache::sites(b).iter().any(|s| u64::from(s.native_offset) == cache::native_offset(b, elr))
+            });
+            if !at_site {
+                again()
+            }
+        }
         area::STEPPING_TEST if c.step_left > 1 => {
             c.step_left -= 1;
             again()
@@ -2844,7 +2862,8 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring:
     }
     // The stop test: every eighth round, the block is killed just before, as a peer's write to its first page kills it
     // here (its drain: every block of the page, [`cache::invalidate`]).
-    if ring == Ring::Test && c.stop_rounds % 8 == 0 && b.flags & (cache::DEAD | cache::STEP) == 0 {
+    let random_stop = ring == Ring::Test && matches!(c.stop_test, area::STOP_TEST_TAIL | area::STOP_TEST_STEP);
+    if random_stop && c.stop_rounds % 8 == 0 && b.flags & (cache::DEAD | cache::STEP) == 0 {
         match cache::invalidate(b.source_gpa[0]) {
             Some(n) => (s.invalidations, s.unlinks) = (s.invalidations + 1, s.unlinks + n),
             None => halt(&s, stop::BAD_LINK),
@@ -2898,7 +2917,7 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring:
     // The stop test: every eighth round (the fourth) the stop is left wanted outside a tail, as the PIC study's `svc` test
     // leaves it when the vCPU leaves its tail through another exit: the next resume mid-block builds the tail ([`resume`]),
     // else the next resident entry serves it.
-    if ring == Ring::Test && c.stop_rounds % 8 == 4 {
+    if random_stop && c.stop_rounds % 8 == 4 {
         resume(&s, elr)
     }
     let offset = cache::native_offset(b, pc);
@@ -4240,12 +4259,28 @@ unsafe fn aborted(f: &NativeFrame) -> ! {
                 },
             )
         };
-        // Invalidations queued while `b` ran (a resident entry takes them): if they dropped `b`, it must not run on.
+        // A flush retires the tail slot. Its placed origin still holds the PIC identity and recovery sites until
+        // another block is filed. Keep that record for banking this instruction before the step can file anything.
+        let origin = if b.flags & cache::TAIL != 0 { cache::tail_origin(b) } else { b };
         let generation = s.generation;
+        let expected = if b.flags & cache::TAIL != 0 && cache::control().stop_test == area::STOP_TEST_FLUSH {
+            // The interrupted instance's actual RIP before its slot is retired. Two aliases can execute identical
+            // guest instructions and converge on the same final state even if the wrong alias is stepped here.
+            let rip = cache::running_rip(b).wrapping_add(u64::from(site.guest_offset));
+            cache::control().tails[tail::FLUSH_AT_ABORT] += 1;
+            flush(&mut s);
+            Some(rip)
+        } else {
+            None
+        };
         take_invalidations(&mut s);
-        if b.flags & cache::STEP == 0 && (s.generation != generation || b.flags & cache::DEAD != 0)
-        {
-            step_from(s, f, b, &site)
+        if origin.flags & cache::STEP == 0 && (s.generation != generation || origin.flags & cache::DEAD != 0) {
+            bank_at(&mut s, f, origin, &site);
+            if let Some(rip) = expected && s.cpu.rip != rip {
+                s.native = [rip, s.cpu.rip, elr];
+                halt(&s, stop::BAD_STOP)
+            }
+            step(&mut s)
         }
         // Gather plan (2.4): an inline gather's element load in a step block would step into itself; admission keeps it out
         // of every non-bulk object, so one here is the producer's or the host's error.

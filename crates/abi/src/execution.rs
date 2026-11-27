@@ -1090,7 +1090,7 @@ pub mod cache {
         /// from, whose sites it reads. Appended.
         pub tail_origin: u64,
         /// The stop tests (the host's `NATEMU_STOP_TEST`, set before the vCPU runs; 0: none): [`STOP_TEST_TAIL`],
-        /// [`STOP_TEST_STEP`]. Appended.
+        /// [`STOP_TEST_STEP`], [`STOP_TEST_X87`], [`STOP_TEST_FLUSH`]. Appended.
         pub stop_test: u64,
         /// A software step of generated code in flight ([`STEPPING_TEST`], [`STEPPING_CHECK`], [`STEPPING_STOP`]; 0:
         /// none), and for a test's, the steps left before its doorbell (the check's: before the second doorbell, 0: none).
@@ -1113,6 +1113,10 @@ pub mod cache {
     /// As [`STOP_TEST_TAIL`], with every tail refused: each stop is taken by the fallback, a software step to the block's
     /// next exit.
     pub const STOP_TEST_STEP: u64 = 2;
+    /// Ring at the branch from the cold x87 run end back into a split block's hot body.
+    pub const STOP_TEST_X87: u64 = 3;
+    /// Ring at a site of a relocated PIC instance. Flush at the first abort in that tail.
+    pub const STOP_TEST_FLUSH: u64 = 4;
     pub const STOP_TEST_STEPS: u64 = 48;
     /// [`Control::stepping`]: a stop test's steps before its doorbell; a stop's fallback (no tail), a doorbell's check at
     /// every word until one is a boundary; a stop test's check of the tail after its doorbell.
@@ -1148,6 +1152,7 @@ pub mod cache {
         pub const TEST: usize = 12;
         /// Software steps of the fallback.
         pub const STEPS: usize = 13;
+        pub const FLUSH_AT_ABORT: usize = 14;
         pub const COUNTS: usize = 16;
     }
     /// A segment of the code area while splitting (hot/cold layout): its hot zone (the dense hot copies, from the segment's
@@ -2369,40 +2374,17 @@ pub fn moved_word(w: u32, from: u64, to: u64, map: impl Fn(u64) -> u64) -> Optio
     }
     Some(w & !(mask << shift) | (d as u32 & mask) << shift)
 }
-/// Shared-code plan, the private tail: the word `w` at code-area offset `from` copied to `to`, every PC-relative form
-/// (`b`, `bl`, `b.cond`, `cbz`/`cbnz`, `tbz`/`tbnz`, `adr`, a literal load) re-encoded to reach `map` of its target (a
-/// target inside the copied code moves with it, so its word is unchanged); any other word unchanged. `None`: an `adrp`,
-/// or a target out of the form's reach.
-pub fn tail_word(w: u32, from: u64, to: u64, map: impl Fn(u64) -> u64) -> Option<u32> {
-    // (shift, bits, scale): the immediate's place, width and unit (an `adr`'s is in bytes, split in two fields).
-    let (shift, bits, scale) = match w {
-        w if w & 0x7c00_0000 == 0x1400_0000 => (0, 26, 4),
-        w if w & 0xff00_0000 == 0x5400_0000 => (5, 19, 4),
-        w if w & 0x7e00_0000 == 0x3400_0000 => (5, 19, 4),
-        w if w & 0x7e00_0000 == 0x3600_0000 => (5, 14, 4),
-        w if w & 0x3b00_0000 == 0x1800_0000 => (5, 19, 4),
-        w if w & 0x9f00_0000 == 0x1000_0000 => (0, 21, 1),
-        w if w & 0x9f00_0000 == 0x9000_0000 => return None,
-        w => return Some(w),
-    };
-    let mask = (1u32 << bits) - 1;
-    let field = if scale == 1 { (w >> 5 & 0x7_ffff) << 2 | w >> 29 & 3 } else { w >> shift & mask };
-    let imm = ((field << (32 - bits)) as i32 >> (32 - bits)) as i64 * scale;
-    let t = map(from.wrapping_add(imm as u64));
-    let d = t.wrapping_sub(to) as i64;
-    if d % scale != 0 {
+/// Move a word into the private tail. Only a split probe's recorded `adr x0` may compute a native address:
+/// the doorbell knows where that address is live. Other PC-valued instructions, literal loads and indirect
+/// branches use the in-place software-step fallback. Direct branches use the hot-copy encoder.
+pub fn tail_word(w: u32, from: u64, to: u64, map: impl Fn(u64) -> u64, probe_return: impl FnOnce() -> bool) -> Option<u32> {
+    if let Some(target) = probe::adr_x0_target(w, from) {
+        return if probe_return() { probe::adr_x0(to, map(target)) } else { None };
+    }
+    if w & 0xfe00_0000 == 0xd600_0000 {
         return None;
     }
-    let d = d / scale;
-    if d < -(1 << (bits - 1)) || d >= 1 << (bits - 1) {
-        return None;
-    }
-    let d = d as u32 & mask;
-    Some(if scale == 1 {
-        w & !(0x6000_0000 | 0x7_ffff << 5) | (d & 3) << 29 | (d >> 2) << 5
-    } else {
-        w & !(mask << shift) | d << shift
-    })
+    moved_word(w, from, to, map)
 }
 /// M2 task 4: the end of an x87 run (fexc `FexcX87RunEnd`): the run's flags from FPSR into the x87 exception word, FPCR back,
 /// FPSR and the run byte cleared.
@@ -5060,71 +5042,24 @@ mod tests {
         assert!(!links_full(0, MIN_LINK_CAP));
     }
 
-    /// Shared-code plan chunk 3: the tail's encoder. Every PC-relative form whose target is inside the copy keeps its word;
-    /// a target outside is reached from the tail (a probe in the head, a word of the hot copy mapped to the tail's), out of
-    /// reach refused; `adrp` refused; anything else unchanged.
     #[test]
-    fn tail_word_moves_every_pc_relative_form() {
-        let (code, size, tail) = (0x2_0000u64, 0x100u64, cache::TAIL_SLOT as u64);
-        let inside = |t: u64| if t >= code && t < code + size { tail + (t - code) } else { t };
-        // The target `w` at `at` names, by the same decode (b, bl, b.cond, cbz, tbz, adr, ldr literal).
-        let target = |w: u32, at: u64| -> u64 {
-            let sx = |v: u32, bits: u32| ((v << (32 - bits)) as i32 >> (32 - bits)) as i64;
-            let d = match w {
-                w if w & 0x7c00_0000 == 0x1400_0000 => sx(w & 0x3ff_ffff, 26) * 4,
-                w if w & 0xff00_0000 == 0x5400_0000 || w & 0x7e00_0000 == 0x3400_0000 || w & 0x3b00_0000 == 0x1800_0000 => {
-                    sx(w >> 5 & 0x7_ffff, 19) * 4
-                }
-                w if w & 0x7e00_0000 == 0x3600_0000 => sx(w >> 5 & 0x3fff, 14) * 4,
-                w if w & 0x9f00_0000 == 0x1000_0000 => sx((w >> 5 & 0x7_ffff) << 2 | w >> 29 & 3, 21),
-                _ => panic!("{w:#x}"),
-            };
-            at.wrapping_add(d as u64)
-        };
-        let o = 0x10u64;
-        let (from, to) = (code + o, tail + o);
-        // (form, its immediate's encoder): each to a word 0x40 bytes further (inside) and to a probe in the head (outside).
-        let forms: [(u32, fn(i64) -> u32); 9] = [
-            (0x1400_0000, |d| (d / 4) as u32 & 0x3ff_ffff),                   // b
-            (0x9400_0000, |d| (d / 4) as u32 & 0x3ff_ffff),                   // bl
-            (0x5400_0001, |d| ((d / 4) as u32 & 0x7_ffff) << 5),              // b.ne
-            (0xb400_0003, |d| ((d / 4) as u32 & 0x7_ffff) << 5),              // cbz x3
-            (0x3760_0000, |d| ((d / 4) as u32 & 0x3fff) << 5),                // tbnz w0, #12
-            (0x5800_0001, |d| ((d / 4) as u32 & 0x7_ffff) << 5),              // ldr x1, literal
-            (0x1c00_0002, |d| ((d / 4) as u32 & 0x7_ffff) << 5),              // ldr s2, literal
-            (0x1000_0000, |d| (d as u32 & 3) << 29 | ((d >> 2) as u32 & 0x7_ffff) << 5), // adr x0
-            (0x1000_0005, |d| (d as u32 & 3) << 29 | ((d >> 2) as u32 & 0x7_ffff) << 5), // adr x5
-        ];
-        let probe = cache::PROBES as u64 + 0x80;
-        for (form, imm) in forms {
-            let w = form | imm(0x40);
-            assert_eq!(tail_word(w, from, to, inside), Some(w), "{w:#x} inside");
-            let tbz = form & 0x7e00_0000 == 0x3600_0000;
-            let w = form | imm(probe as i64 - from as i64);
-            if tbz {
-                // (A `tbz` reaches 32 KiB: the head is out of its reach from the block, its tail word too far as well.)
-                continue;
-            }
-            let t = tail_word(w, from, to, inside).unwrap_or_else(|| panic!("{w:#x} to the head"));
-            assert_eq!(t & !imm(-4), form & !imm(-4), "{w:#x}: the form kept");
-            assert_eq!(target(t, to), probe, "{w:#x}: the head reached from the tail");
+    fn tail_word_moves_only_branches_and_known_probe_returns() {
+        let (from, to, hot) = (0x2_0010, cache::TAIL_SLOT as u64 + 0x10, 0x1_e000);
+        let map = |target| if target == hot { to + 0x24 } else { target };
+        let adr = probe::adr_x0(from, hot).unwrap();
+        let moved = tail_word(adr, from, to, map, || true).unwrap();
+        assert_eq!(probe::adr_x0_target(moved, to), Some(to + 0x24));
+        assert_eq!(tail_word(adr, from, to, map, || false), None);
+        assert_eq!(tail_word(adr, from, to, |_| to + (1 << 20), || true), None);
+        // A run-end branch to the hot body needs the same mapping. An ordinary branch to the head keeps its target.
+        let branch = |at: u64, target: u64| 0x1400_0000 | ((target.wrapping_sub(at) >> 2) as u32 & 0x03ff_ffff);
+        for target in [hot, cache::PROBES as u64] {
+            assert_eq!(tail_word(branch(from, target), from, to, map, || false), Some(branch(to, map(target))));
         }
-        // A word of the hot copy (a probing stub's `adr x0` to its return, the run end's `b`): to the tail's word for it.
-        let hot = code - 0x2000;
-        let map = |t: u64| if t >= hot && t < hot + 0x40 { tail + (t - hot) } else { inside(t) };
-        let adr = 0x1000_0000 | ((((hot + 0x24) as i64 - from as i64) >> 2) as u32 & 0x7_ffff) << 5;
-        assert_eq!(target(tail_word(adr, from, to, map).unwrap(), to), tail + 0x24);
-        let b = 0x1400_0000 | ((hot + 8).wrapping_sub(from) / 4) as u32 & 0x3ff_ffff;
-        assert_eq!(target(tail_word(b, from, to, map).unwrap(), to), tail + 8);
-        // Out of reach: a `b.cond`, `cbz` or literal to a word 2 MiB above the tail; `adrp` always.
-        let far = |t: u64| if t == from + 0x40 { tail + (4 << 20) } else { t };
-        for w in [0x5400_0001 | (0x10 << 5), 0xb400_0003 | (0x10 << 5), 0x5800_0001 | (0x10 << 5), 0x1000_0000 | (0x10 << 5)] {
-            assert_eq!(tail_word(w, from, to, far), None, "{w:#x}");
+        for w in [adr | 5, 0x9000_0000, 0x9400_0000, 0x5800_0001, 0x1c00_0002, 0xd65f_03c0, 0xd61f_0000, 0xd63f_0000] {
+            assert_eq!(tail_word(w, from, to, map, || true), None, "{w:#x}");
         }
-        assert_eq!(tail_word(0x9000_0000, from, to, inside), None);
-        for w in [0x8b01_0042, 0xd400_0001, STOP_WORD, 0xd65f_03c0, 0xd61f_0000, 0xf940_0380] {
-            assert_eq!(tail_word(w, from, to, |_| 0), Some(w), "{w:#x}");
-        }
+        assert_eq!(tail_word(0xf940_0380, from, to, map, || false), Some(0xf940_0380));
     }
 
     /// Hot/cold layout: a branch out of the moved words is re-encoded to reach the same target, one inside (or to the

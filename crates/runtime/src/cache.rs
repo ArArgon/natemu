@@ -2291,7 +2291,9 @@ pub fn tail(b: &Block, all: bool) -> Option<&'static Block> {
         let w = if stop(o) {
             STOP_WORD
         } else {
-            match natemu_abi::execution::tail_word(word(code + o), code + o, to + o, map) {
+            match natemu_abi::execution::tail_word(word(code + o), code + o, to + o, map, || {
+                o + 8 <= size && stub_return(b, o + 4).is_some()
+            }) {
                 Some(w) => w,
                 None => {
                     c.tails[count::REFUSED] += 1;

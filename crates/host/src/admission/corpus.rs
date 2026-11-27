@@ -228,7 +228,8 @@ fn recorded_corpus() {
 /// Shared-code plan chunk 3: the private tail's encoder (`natemu_abi::execution::tail_word`) over every object of the
 /// corpus that admission admits as recorded, its code placed 1 MiB into the code area and copied into the tail slot as the
 /// resident's `cache::tail` copies it (its exit words stop words, every other word moved): no word is refused, so no
-/// stop of this boot would fall back to the software step. Prints the PC-relative forms met, inside the code and not.
+/// word of these producer objects requires the fallback at this placement. The runtime's placed split stubs and hot copies
+/// are exercised by the system cases. Prints the PC-relative forms encountered and where they point.
 #[test]
 fn tail_encoder_on_the_corpus() {
     use natemu_abi::execution::{cache, tail_word};
@@ -262,6 +263,7 @@ fn tail_encoder_on_the_corpus() {
                 x if x & 0x3b00_0000 == 0x1800_0000 => "ldr literal",
                 x if x & 0x9f00_0000 == 0x1000_0000 => "adr",
                 x if x & 0x9f00_0000 == 0x9000_0000 => "adrp",
+                x if x & 0xfe00_0000 == 0xd600_0000 => "register branch",
                 _ => continue,
             };
             let out = std::cell::Cell::new(false);
@@ -273,7 +275,12 @@ fn tail_encoder_on_the_corpus() {
                     t
                 }
             };
-            let moved = tail_word(word, code + o, to + o, map);
+            let moved = tail_word(word, code + o, to + o, map, || {
+                (0..h.relocs_count).any(|index| {
+                    let reloc: Reloc = record(&a.object, h.relocs_offset as usize + index as usize * size_of::<Reloc>());
+                    reloc.kind == object::RELOC_PROBE_BRANCH && u64::from(reloc.offset) == o + 4
+                })
+            });
             let out = out.get();
             forms.entry(form).or_default()[usize::from(out)] += 1;
             if moved.is_none() {
