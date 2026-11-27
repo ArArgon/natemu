@@ -1050,6 +1050,14 @@ test hook's three words.
   20261126-153859-4ed4 at b9d6806b: 923 passed, 15 skipped (the suite's known bug passed). Before the fix of the entry
   frame's x0 (the host's check that the resident's entry frame holds only what it writes) `k1-store` failed
   (20261126-152556-dca5); the PIC tests' reset of x0 at the next resident entry now covers the hook.
+- *Independent review and replication (November 26).* At `54ee1f94` the size override rounds in MiB and host headroom
+  uses saturating subtraction. Before the fix, the CLI accepted 2^44 MiB and the ABI test panicked when an answer-cache
+  allowance exhausted the host's headroom. The hook now uses atomic references to individual header words, releases
+  its borrow of the control record before synchronizing code, and borrows the restored frame before dispatch. The reviewer
+  rechecked the fixes. On the M3 the Rust unit suite, `k1-store`, `k1-regions` and `boot-startup-regions` passed.
+  In a negative control, `k1-store` failed both a report containing only the writer and an empty report. An independent
+  `k1-store` run on the M2 Max confirmed that CPU 1 wrote the trampoline and CPU 0 executed it. Each CPU recorded
+  5,478 entries at the default block size and 4,135 at block size 1, with zero foreign entries.
 - *Not in this part:* anything placed, published or looked up in the store (chunk 7), the tail's use (chunk 3), a test cap
   below one region.
 
