@@ -1067,7 +1067,7 @@ armed-word exception.
   3.604/3.439 on `be88e684`, 3.108/2.923 and 3.301/3.264 on the private-tail resident from `26ca38c5` (audited
   checkout `e3fb2921`). All eight passes verified without reported contention. The observed same-build spread
   covers the change in the mean for each pass, so this case establishes no timing change beyond its noise.
-- *Exact paired stops for one split-store block.* `system/shared-stop-pair` on `shared-tail-observer` at `49868325`
+- *Exact paired stops for one split-store block.* `system/shared-stop-pair` on `shared-tail-observer` at `0c488dcb`
   compares the pinned pre-tail resident (`be88e684`) and the resident built from the current checkout, including dirty
   inputs. It adds the same test-only observer to both. On the Mac mini M4, hardware stepping on the prewarmed
   four-byte crossing store through its unlinked literal exit found the same 29 distinct executed words on both builds:
@@ -1081,8 +1081,13 @@ armed-word exception.
   in the other exit schedules is a distinct verdict. A dirty working-tree mutation flipping banked RBP reproduced the
   same 29-word discovery path and failed all 33 comparisons on GPRs on the Mac mini M4. It also failed all four
   entry and twelve probe comparisons of the narrower M3 case.
-- *Remaining section 9 evidence.* The exact comparison covers this split-store path. REP, x87 run-test and L-s link
-  shapes still need their own paired offset sweeps. Existing direct REP/x87 and sampled dead-origin/second-doorbell
+- *Separate REP comparison.* `system/shared-stop-pair-rep` on `rep-stop-pair` at `83cea621` compared the first
+  iteration of non-bulk REP MOVSD against `be88e684` on the M3. Each of its two RCX seeds (3 or 1) reached 13
+  unique physical words, 11 hot and two cold. The 26 stops agreed on registers, flags and captured memory, including
+  the unlinked LINK SVC where the old and new service origins differ. Dropping only the REP identity of that SVC
+  failed both SVC schedules: the remaining-elements stop lost RF, and the final-element stop left RIP on the REP.
+- *Remaining section 9 evidence.* The exact comparisons cover these split-store and REP paths. The x87 run-test
+  and L-s link shapes still need paired offset sweeps. Existing direct x87 and sampled dead-origin/second-doorbell
   cases remain separate. The pre-tail armer rejects a dead origin. Compare a dead origin's architectural outcome
   against its live sealed equivalent and check dead-origin acceptance and nested-doorbell merging independently.
 
