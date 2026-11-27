@@ -590,8 +590,9 @@ request/acknowledge/quiescent words (`execution.rs` 2047-2130):
 5. **Away.** A vCPU that will run no generated code and touch no shared state until it has looked again stores `away = 1`:
    before every exit to the host (a compile, a device), and before every wait inside its resident: the I/O window's park
    (`io_checkpoint`, 2095-2130), HLT (a `wfi` loop in the resident, `lapic.rs` 334) and the AP start-up wait. When it
-   comes back: `away = 0`, a SeqCst fence, load `flush.request`; if it moved, it does step 3's local part (no `ack`, no wait
-   for `released` beyond the epoch it saw) before it touches shared state or enters code. The requester reads `away`
+   comes back, it stores `away = 0` and loads `flush.request`, both SeqCst. If the epoch moved, it resets its private
+   state, acknowledges the observed epoch and waits for its release before touching shared state or entering code.
+   A release already observed satisfies that wait immediately. The requester reads `away`
    after publishing the request, so it either sees the peer away (and the peer sees the request on return) or gets its
    acknowledgement. A vCPU stopped for good stays away. So a requester never waits for a vCPU parked in an I/O window
    while the host waits for the requester's own acknowledgement of that window (review finding B4).

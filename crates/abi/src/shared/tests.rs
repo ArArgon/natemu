@@ -561,3 +561,64 @@ fn the_area_is_never_reset_under_a_vcpu_in_code() {
 fn a_vcpu_that_does_not_check_on_return_is_caught() {
     assert!((0..20).any(|_| !barrier(4, false)));
 }
+
+/// Two 2 MiB fills, with three peers away across the capacity requests. A peer returning
+/// before the requester scans its away word must hold up reuse until it acknowledges.
+/// A peer that misses both releases must observe the newest request on its first return.
+#[test]
+fn capacity_reuse_waits_for_a_returning_peer_and_catches_up_a_parked_peer() {
+    const CHUNK: u64 = 256 << 10;
+    const CAPACITY: u64 = 2 << 20;
+    let (request, released) = (AtomicU64::new(0), AtomicU64::new(0));
+    let (ack, away) = (words64(4), words64(4));
+    let b = Barrier { request: &request, released: &released, ack: &ack, away: &away };
+    let fill = AtomicU64::new(0);
+    // The first three chunks belong to the three peers. CPU 1 returns during each
+    // request; CPU 2 and CPU 3 remain away through both.
+    for v in 1..4 {
+        assert_eq!(take(&fill, CHUNK, CAPACITY), Some((v as u64 - 1) * CHUNK));
+        b.leave(v);
+    }
+    for epoch in 1..=2 {
+        let previous = epoch - 1;
+        while take(&fill, CHUNK, CAPACITY).is_some() {}
+        assert_eq!(fill.load(SeqCst), CAPACITY);
+        assert!(b.ask(previous));
+        assert!(!b.ask(previous), "a competing requester must join the same flush");
+        if epoch == 1 {
+            // Return before the requester examines the words. Local reset and ACK
+            // are required before the requester can reclaim the first chunk.
+            assert_eq!(b.back(1, previous), Some(epoch));
+            assert!(!b.stopped(0, epoch));
+            b.acknowledge(1, epoch);
+            assert!(b.stopped(0, epoch));
+        } else {
+            // The requester's last scan already found the peer away. It may reclaim
+            // without another scan or ACK. The peer has to see this epoch on return.
+            assert!(b.stopped(0, epoch));
+            assert_eq!(b.back(1, previous), Some(epoch));
+            assert_eq!(ack[1].load(SeqCst), previous);
+        }
+        assert!(!b.over(epoch));
+        fill.store(0, SeqCst);
+        b.release(epoch);
+        // The requester may release first in the second ordering. The returning peer
+        // still acknowledges the epoch; its subsequent wait is already satisfied.
+        if epoch == 2 {
+            b.acknowledge(1, epoch);
+        }
+        assert_eq!(ack[1].load(SeqCst), epoch);
+        assert!(b.over(epoch));
+        // Offset zero now belongs to the new epoch, even for a peer that kept it.
+        assert_eq!(take(&fill, CHUNK, CAPACITY), Some(0));
+        b.leave(1);
+    }
+    for v in [2, 3] {
+        assert_eq!(ack[v].load(SeqCst), 0);
+        let due = b.back(v, 0).unwrap();
+        assert_eq!(due, 2, "a return after both releases must discard the original epoch");
+        b.acknowledge(v, due);
+        assert!(b.over(due));
+        assert_eq!(b.pending(due), None);
+    }
+}
