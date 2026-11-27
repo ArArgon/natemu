@@ -1078,8 +1078,9 @@ armed-word exception.
   more schedules check aligned entry offsets +0, +4, +8 and +12. All 33 comparisons passed. At the final unlinked
   SVC, the old armer has passed its patched move, so the check requires service at the next resident entry on the old
   build and a banked exit on the new build. Both report the same guest state. Moving service to a later generic entry
-  in the other exit schedules is a distinct verdict. A dirty working-tree mutation that flips banked RBP failed the
-  four entry and twelve probe comparisons on the M3.
+  in the other exit schedules is a distinct verdict. A dirty working-tree mutation flipping banked RBP reproduced the
+  same 29-word discovery path and failed all 33 comparisons on GPRs on the Mac mini M4. It also failed all four
+  entry and twelve probe comparisons of the narrower M3 case.
 - *Remaining section 9 evidence.* The exact comparison covers this split-store path. REP, x87 run-test and L-s link
   shapes still need their own paired offset sweeps. Existing direct REP/x87 and sampled dead-origin/second-doorbell
   cases remain separate. The pre-tail armer rejects a dead origin. Compare a dead origin's architectural outcome
