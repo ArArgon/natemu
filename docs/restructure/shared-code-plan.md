@@ -1054,6 +1054,47 @@ test hook's three words.
 - *Not in this part:* anything placed, published or looked up in the store (chunk 7), the tail's use (chunk 3), a test cap
   below one region.
 
+## Chunk 5 private-cache control
+
+The `shared-flush` work branch starts at chunk 2's `54ee1f94`. It tests the protocol and the
+private-cache workload independently. The resident still handles a capacity flush locally.
+
+- In unit suite `rust`, `capacity_reuse_waits_for_a_returning_peer_and_catches_up_a_parked_peer` fills
+  a 2 MiB area twice using the chunk allocator and the reviewed `shared::Barrier`. A return before
+  the requester's scan requires an acknowledgement. A return after that scan can race a release
+  that the requester already has authority to publish. Two peers that stayed away through both
+  releases must observe the latest epoch before using the area again.
+- System case `shared-flush-private` gives each vCPU a 2 MiB code cache. CPU 0 waits for CPU 1's
+  HLT park word and runs a branch chain twice. At four vCPUs it also waits for CPU 2's first
+  non-idempotent counter read to complete in the device and CPU 3's real FEX request to be posted.
+  The test driver holds the two host replies until CPU 0 has incurred at least two new capacity
+  flushes. FEX may finish computing while its response awaits consumption. The guest must reach
+  every CPU's own endpoint, receive exactly one wake IPI, obtain counter values 0 and 1 from
+  exactly two reads and use the returned translation. The report records capacity flushes and
+  total local resets per CPU. On the M3 the leader incurred four capacity flushes at the default
+  block size and three at block size one, at both two and four vCPUs. Each peer incurred zero
+  capacity flushes and recorded only its initial private reset. In the M3 negative runs, the case
+  rejected a workload that fit, a missing CPU report, a duplicated device read (three operations,
+  register values 1 and 2), a peer that bypassed the held compile and a device callback that
+  returned before release. At two vCPUs, requiring CPU 1 to reset after startup failed at both
+  block sizes. The fixed unit schedule rejected a return that ignored the request and one that
+  left its away word set.
+
+Production wiring follows the section 12 rebase point. P1 at `8748f45d` changes the private reset,
+including the frame-key, checked and entered tables, segment slots and L1 owners. Chunk 2 supplies
+the store header containing the VM-wide flush words. Both are needed for the integrated reset.
+In chunk 3 at `82c6e979`, the abort handler banks the private tail's original site while its
+placed record still exists. Shared reuse can remove
+that record as soon as a peer publishes `away`. Capture the recovery state before that publication.
+A classification exit in `mmio::page` can then redispatch at the original instruction. A completed
+`mmio::device` read must commit the returned value and advance RIP exactly once.
+
+On the composed base, run this workload with the coordinated barrier and require returning peers to
+discard the old local epoch, including peers that skip intermediate releases. Keep test coverage
+for the pre-access classification exit, I/O-window waits that must still serve shadow drops,
+SIPI and HLT waits, in-flight compile and tail recovery, and host-originated flushes before enabling
+shared reuse. Section 9's stale-code and deadlock mutations apply to that runtime implementation.
+
 ## Questions for the owner
 
 1. The private tail (chosen; the review agrees) or the entry poll?
