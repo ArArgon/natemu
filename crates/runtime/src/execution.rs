@@ -264,11 +264,15 @@ unsafe fn dispatch(s: &mut State) -> ! {
 /// may be for a later RIP than the one asked for).
 #[inline(always)]
 unsafe fn find(s: &mut State) -> Option<&'static Block> {
-    unsafe { find_from(s, false) }
+    unsafe { find_from(s, false, None) }
 }
 /// [`find`]; `after_system`: the search goes on right after a system instruction run outside it ([`sys_fast`]), so a
 /// system instruction found first is counted as chained (`perf`), as `find` counts it.
-unsafe fn find_from(s: &mut State, after_system: bool) -> Option<&'static Block> {
+unsafe fn find_from(
+    s: &mut State,
+    after_system: bool,
+    mut carry_walks: Option<(u64, u64, u64, u64, WalkCache)>,
+) -> Option<&'static Block> {
     let mut flushed = false;
     #[cfg(feature = "perf")]
     let mut chained = after_system;
@@ -334,26 +338,28 @@ unsafe fn find_from(s: &mut State, after_system: bool) -> Option<&'static Block>
         let context = s.cpu.code_context();
         cache::select_l1(context);
         let missed = s.generation;
-        let mut walks = WalkCache::new();
+        let mut walks = carry_walks
+            .take()
+            .filter(|&(r, c, cr3, g, _)| (r, c, cr3, g) == (s.cpu.rip, context, s.cpu.cr3, missed))
+            .map_or_else(WalkCache::new, |(_, _, _, _, w)| w);
         let p = crate::perf::enter(crate::perf::LOOKUP);
         let found = if s.cpu.rip == s.stop_at {
             None
-        } else if !cache::has_suspended_at(s.cpu.rip, context)
-            && let Some(b) = cache::current_at(s.cpu.rip, context)
-        {
+        } else if let Some(b) = cache::current_at(s.cpu.rip, context) {
+            cache::relink_if_suspended(b);
             Some(b)
-        } else if cfg!(feature = "page-study") {
-            match fetch_walk(s, s.cpu.rip) {
-                Ok((peek_gpa0, peek_flags0)) => {
-                    let (gpa0, flags0) =
-                        if cache::has_lookup_candidate(s.cpu.rip, peek_gpa0, context) {
-                            match walks.get_first(s, s.cpu.rip, natemu_abi::page_study::REVAL) {
-                                Ok(v) => v,
-                                Err(_) => (peek_gpa0, peek_flags0),
-                            }
-                        } else {
-                            (peek_gpa0, peek_flags0)
-                        };
+        } else {
+            #[cfg(feature = "page-study")]
+            let run_lookup = match walks.peek_first_study(s, s.cpu.rip) {
+                Ok((gpa0, _)) => cache::has_lookup_candidate(s.cpu.rip, gpa0, context),
+                Err(_) => false,
+            };
+            #[cfg(not(feature = "page-study"))]
+            let run_lookup = true;
+            if run_lookup {
+                #[cfg(feature = "page-study")]
+                page_study::block_begin();
+                if let Ok((gpa0, flags0)) = walks.get_first(s, s.cpu.rip, natemu_abi::page_study::REVAL) {
                     cache::lookup(
                         s.cpu.rip,
                         context,
@@ -366,24 +372,12 @@ unsafe fn find_from(s: &mut State, after_system: bool) -> Option<&'static Block>
                             Err(_) => cache::MappedPage::No,
                         },
                     )
+                } else {
+                    None
                 }
-                Err(_) => None,
+            } else {
+                None
             }
-        } else if let Ok((gpa0, flags0)) = walks.get_first(s, s.cpu.rip, natemu_abi::page_study::REVAL) {
-            cache::lookup(
-                s.cpu.rip,
-                context,
-                gpa0,
-                flags0,
-                s.cpu.cr4 & CR4_PGE != 0,
-                true,
-                |va| match walks.get_second(s, va, natemu_abi::page_study::REVAL) {
-                    Ok((g, f)) => cache::MappedPage::Ok(g, f),
-                    Err(_) => cache::MappedPage::No,
-                },
-            )
-        } else {
-            None
         };
         crate::perf::leave(p);
         s.unlinks += cache::take_demoted();
@@ -445,6 +439,9 @@ unsafe fn find_from(s: &mut State, after_system: bool) -> Option<&'static Block>
                         continue;
                     }
                     ReuseOutcome::Ask(Reply::Block(h)) => {
+                        if s.generation != missed {
+                            return None;
+                        }
                         s.requests += 1;
                         let p = crate::perf::enter(crate::perf::PLACE);
                         let walked = walked(s);
@@ -490,6 +487,9 @@ unsafe fn find_from(s: &mut State, after_system: bool) -> Option<&'static Block>
                     }
                     ReuseOutcome::Ask(Reply::System(instruction)) => {
                         if !matches!(instruction.kind, system::SET_CPL | system::EVENT_HOOK) {
+                            if s.generation != missed {
+                                return None;
+                            }
                             let bytes = if s.source_gpa[1] == u64::MAX {
                                 instruction.length
                             } else {
@@ -742,25 +742,41 @@ unsafe fn executed(s: &mut State, i: System) -> Option<&'static Block> {
 /// plain (`State::plain_step`).
 fn kept_system(s: &mut State, walks: &mut WalkCache) -> Option<System> {
     let context = s.cpu.code_context();
-    let found = if let Some(b) = cache::current_at(s.cpu.rip, context) {
+    let found = if s.cpu.rip == s.stop_at {
+        None
+    } else if let Some(b) = cache::current_at(s.cpu.rip, context) {
+        cache::relink_if_suspended(b);
         Some(b)
-    } else if s.cpu.rip == s.stop_at {
-        None
-    } else if let Ok((gpa0, flags0)) = walks.get_first(s, s.cpu.rip, natemu_abi::page_study::REVAL) {
-        cache::lookup(
-            s.cpu.rip,
-            context,
-            gpa0,
-            flags0,
-            s.cpu.cr4 & CR4_PGE != 0,
-            true,
-            |va| match walks.get_second(s, va, natemu_abi::page_study::REVAL) {
-                Ok((g, f)) => cache::MappedPage::Ok(g, f),
-                Err(_) => cache::MappedPage::No,
-            },
-        )
     } else {
-        None
+        #[cfg(feature = "page-study")]
+        let run_lookup = match walks.peek_first_study(s, s.cpu.rip) {
+            Ok((gpa0, _)) => cache::has_lookup_candidate(s.cpu.rip, gpa0, context),
+            Err(_) => false,
+        };
+        #[cfg(not(feature = "page-study"))]
+        let run_lookup = true;
+        if run_lookup {
+            #[cfg(feature = "page-study")]
+            page_study::block_begin();
+            if let Ok((gpa0, flags0)) = walks.get_first(s, s.cpu.rip, natemu_abi::page_study::REVAL) {
+                cache::lookup(
+                    s.cpu.rip,
+                    context,
+                    gpa0,
+                    flags0,
+                    s.cpu.cr4 & CR4_PGE != 0,
+                    true,
+                    |va| match walks.get_second(s, va, natemu_abi::page_study::REVAL) {
+                        Ok((g, f)) => cache::MappedPage::Ok(g, f),
+                        Err(_) => cache::MappedPage::No,
+                    },
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     };
     s.unlinks += cache::take_demoted();
     let b = found.filter(|b| b.flags & cache::SYSTEM != 0)?;
@@ -1048,7 +1064,7 @@ unsafe fn sys_commit(s: &mut State, frame: &NativeFrame, rip: u64, i: System, ra
         || (s.cpu.seg[SREG_CS].attributes & ATTR_L == 0 && s.cpu.compat_refused().is_some())
     {
         declined(s, rip, SysFastDecline::After);
-        unsafe { after_system(ran, generation) }
+        unsafe { after_system(ran, generation, None) }
     }
     let context = s.cpu.code_context();
     cache::select_l1(context);
@@ -1057,28 +1073,65 @@ unsafe fn sys_commit(s: &mut State, frame: &NativeFrame, rip: u64, i: System, ra
     let found = if s.cpu.rip == s.stop_at {
         None
     } else if let Some(b) = cache::current_at(s.cpu.rip, context) {
+        cache::relink_if_suspended(b);
         Some(b)
-    } else if let Ok((gpa0, flags0)) = walks.get_first(s, s.cpu.rip, natemu_abi::page_study::REVAL) {
-        let found = cache::lookup(
-            s.cpu.rip,
-            context,
-            gpa0,
-            flags0,
-            s.cpu.cr4 & CR4_PGE != 0,
-            true,
-            |va| match walks.get_second(s, va, natemu_abi::page_study::REVAL) {
-                Ok((g, f)) => cache::MappedPage::Ok(g, f),
-                Err(_) => cache::MappedPage::No,
-            },
-        );
-        s.unlinks += cache::take_demoted();
-        match found {
-            None => shared_fast(s, s.cpu.rip, context, Some((gpa0, flags0)), Some(&mut walks), &mut false),
-            found => found,
-        }
     } else {
-        None
+        #[cfg(feature = "page-study")]
+        {
+            match walks.peek_first_study(s, s.cpu.rip) {
+                Ok((gpa0, flags0)) => {
+                    let found = if cache::has_lookup_candidate(s.cpu.rip, gpa0, context) {
+                        page_study::block_begin();
+                        if let Ok((gpa0, flags0)) = walks.get_first(s, s.cpu.rip, natemu_abi::page_study::REVAL) {
+                            cache::lookup(
+                                s.cpu.rip,
+                                context,
+                                gpa0,
+                                flags0,
+                                s.cpu.cr4 & CR4_PGE != 0,
+                                true,
+                                |va| match walks.get_second(s, va, natemu_abi::page_study::REVAL) {
+                                    Ok((g, f)) => cache::MappedPage::Ok(g, f),
+                                    Err(_) => cache::MappedPage::No,
+                                },
+                            )
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    match found {
+                        None => shared_fast(s, s.cpu.rip, context, Some((gpa0, flags0)), Some(&mut walks), &mut false),
+                        found => found,
+                    }
+                }
+                Err(_) => None,
+            }
+        }
+        #[cfg(not(feature = "page-study"))]
+        if let Ok((gpa0, flags0)) = walks.get_first(s, s.cpu.rip, natemu_abi::page_study::REVAL) {
+            let found = cache::lookup(
+                s.cpu.rip,
+                context,
+                gpa0,
+                flags0,
+                s.cpu.cr4 & CR4_PGE != 0,
+                true,
+                |va| match walks.get_second(s, va, natemu_abi::page_study::REVAL) {
+                    Ok((g, f)) => cache::MappedPage::Ok(g, f),
+                    Err(_) => cache::MappedPage::No,
+                },
+            );
+            match found {
+                None => shared_fast(s, s.cpu.rip, context, Some((gpa0, flags0)), Some(&mut walks), &mut false),
+                found => found,
+            }
+        } else {
+            None
+        }
     };
+    s.unlinks += cache::take_demoted();
     crate::perf::leave(p);
     let Some(target) = found
         .filter(|b| {
@@ -1087,7 +1140,7 @@ unsafe fn sys_commit(s: &mut State, frame: &NativeFrame, rip: u64, i: System, ra
         })
     else {
         declined(s, rip, SysFastDecline::After);
-        unsafe { after_system(ran, generation) }
+        unsafe { after_system(ran, generation, Some((s.cpu.rip, context, s.cpu.cr3, s.generation, walks))) }
     };
     let target_id = cache::id_of(target);
     s.l2_hits += 1;
@@ -1177,6 +1230,7 @@ unsafe fn miss_fast(frame: &NativeFrame) {
     let (remapped, mut unknown) = (cache::control().remapped, false);
     let p = crate::perf::enter(crate::perf::LOOKUP);
     let found = if let Some(b) = cache::current_at(rip, context) {
+        cache::relink_if_suspended(b);
         Some(b)
     } else {
         let Some((gpa0, flags0)) = page_record::answer(s, rip & !4095) else {
@@ -1198,12 +1252,15 @@ unsafe fn miss_fast(frame: &NativeFrame) {
                 }
             },
         );
-        s.unlinks += cache::take_demoted();
+        if let Some(b) = found {
+            cache::control().page_hits += 1 + u64::from(b.source_gpa[1] != u64::MAX);
+        }
         match found {
             None if !unknown => shared_fast(s, rip, context, Some((gpa0, flags0)), None, &mut unknown),
             found => found,
         }
     };
+    s.unlinks += cache::take_demoted();
     crate::perf::leave(p);
     let Some(target) = found else {
         // (A `No` the search passed over is counted again by the full path's walk.)
@@ -1384,9 +1441,13 @@ fn declined(s: &State, rip: u64, reason: SysFastDecline) {
 /// [`sys_fast`] after its instruction committed: the state is in the record; `find` goes on from its next boundary, and
 /// the rest is the linker's (`ran`, the block whose exit it was; `generation`, the cache's before the instruction).
 #[inline(never)]
-unsafe fn after_system(ran: Option<u32>, generation: u64) -> ! {
+unsafe fn after_system(
+    ran: Option<u32>,
+    generation: u64,
+    walks: Option<(u64, u64, u64, u64, WalkCache)>,
+) -> ! {
     let mut s = unsafe { load() };
-    let found = unsafe { find_from(&mut s, true) };
+    let found = unsafe { find_from(&mut s, true, walks) };
     // As `linker` counts them: a target killed as it was placed (stepped), or the exit's block gone meanwhile.
     if ran.is_some_and(|id| found.is_none() || s.generation != generation || cache::block_by_id(id).flags & cache::DEAD != 0) {
         s.stale_links += 1;
@@ -1398,25 +1459,65 @@ unsafe fn after_system(ran: Option<u32>, generation: u64) -> ! {
 }
 
 struct WalkCache {
+    #[cfg(feature = "page-study")]
+    first_sample: Option<page_study::WalkSample>,
+    #[cfg(feature = "page-study")]
+    second_sample: Option<page_study::WalkSample>,
     first: [Option<Result<(u64, u32), [u64; 3]>>; 2],
     second: [Option<Result<(u64, u32), [u64; 3]>>; 2],
 }
 impl WalkCache {
     const fn new() -> Self {
-        Self { first: [None, None], second: [None, None] }
+        Self {
+            #[cfg(feature = "page-study")]
+            first_sample: None,
+            #[cfg(feature = "page-study")]
+            second_sample: None,
+            first: [None, None],
+            second: [None, None],
+        }
     }
     const fn slot(who: usize) -> usize {
         if cfg!(feature = "page-study") { who } else { 0 }
     }
+    #[cfg(feature = "page-study")]
+    fn peek_first_study(&mut self, s: &mut State, va: u64) -> Result<(u64, u32), [u64; 3]> {
+        self.first_sample
+            .get_or_insert_with(|| page_study::walk_once(s, va))
+            .result
+    }
     fn get_first(&mut self, s: &mut State, va: u64, who: usize) -> Result<(u64, u32), [u64; 3]> {
+        #[cfg(feature = "page-study")]
+        {
+            let slot = Self::slot(who);
+            if let Some(r) = self.first[slot] {
+                return r;
+            }
+            let sample = self
+                .first_sample
+                .get_or_insert_with(|| page_study::walk_once(s, va));
+            let r = page_study::commit_walk(s, sample, who);
+            self.first[slot] = Some(r);
+            return r;
+        }
+        #[cfg(not(feature = "page-study"))]
         *self.first[Self::slot(who)].get_or_insert_with(|| page_translation(s, va, who))
     }
     fn get_second(&mut self, s: &mut State, va: u64, who: usize) -> Result<(u64, u32), [u64; 3]> {
-        if cfg!(feature = "page-study") {
-            let r = page_translation(s, va, who);
-            self.second[Self::slot(who)] = Some(r);
+        #[cfg(feature = "page-study")]
+        {
+            let slot = Self::slot(who);
+            if let Some(r) = self.second[slot] {
+                return r;
+            }
+            let sample = self
+                .second_sample
+                .get_or_insert_with(|| page_study::walk_once(s, va));
+            let r = page_study::commit_walk(s, sample, who);
+            self.second[slot] = Some(r);
             return r;
         }
+        #[cfg(not(feature = "page-study"))]
         *self.second[Self::slot(who)].get_or_insert_with(|| page_translation(s, va, who))
     }
     fn cached_second(&self) -> Option<Result<(u64, u32), [u64; 3]>> {
@@ -1586,6 +1687,10 @@ unsafe fn reused(
     walks: &mut WalkCache,
 ) -> ReuseOutcome {
     apply_first(s, true, walks);
+    if s.generation != missed {
+        unwalk(s);
+        return ReuseOutcome::StaleOrFlushed;
+    }
     let rip = s.cpu.rip;
     let c = cache::control();
     let global = leaves(s, [c.fetched as u32 & 0xff, cache::GLOBAL]) & cache::GLOBAL != 0;
@@ -1620,12 +1725,14 @@ unsafe fn reused(
         }
     }
     if let Some(b) = template {
+        let b_id = cache::id_of(b);
+        let guest_bytes = b.guest_bytes;
         c.fkey_found += 1;
         if !cache::hinted(rip, s.fetch[0], context) {
             c.fkey_lost += 1;
         }
         let p = crate::perf::enter(crate::perf::REUSE);
-        let crosses = (rip & 4095) + u64::from(b.guest_bytes) > 4096;
+        let crosses = (rip & 4095) + u64::from(guest_bytes) > 4096;
         let fenced = |fence| natemu_abi::execution::reuse_fenced(rip, crosses, fence);
         let mut refused = c.reuse_fences.iter().any(|&f| fenced(f))
             || fenced([s.stop_at, s.stop_at.wrapping_add(1)]);
@@ -1639,18 +1746,21 @@ unsafe fn reused(
         if crosses && cache::entered_moved(rip, s.fetch[0], Some(s.fetch[1]), false, true) {
             c.remapped += 1;
         }
+        if s.generation != generation || s.generation != missed {
+            unwalk(s);
+            crate::perf::leave(p);
+            return ReuseOutcome::StaleOrFlushed;
+        }
+        let b = cache::block_by_id(b_id);
         let b_live = cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD)
             == cache::BLOCK_READY
             && cache::gens_live(b)
             && b.flags & cache::DEAD == 0;
-        refused |= s.generation != generation
-            || !b_live
-            || (crosses && s.fetch[1] != b.source_gpa[1]);
+        refused |= !b_live || (crosses && s.fetch[1] != b.source_gpa[1]);
         let kind = if refused {
             Some(0)
         } else {
             s.source_gpa = [s.fetch[0], if crosses { s.fetch[1] } else { u64::MAX }];
-            let b_id = cache::id_of(b);
             let fetch_gen = cache::control().fetch_gen;
             let walk = walked(s);
             let page_fenced = |f| natemu_abi::execution::reuse_fenced(rip & !4095, true, f);
@@ -1957,9 +2067,20 @@ unsafe fn checked(s: &mut State, copy: &Block) -> bool {
     let mut walks = WalkCache::new();
     let reply = unsafe { ask_with_walks(s, REQUEST_TRANSLATE, &mut walks) };
     take_invalidations(s);
+    if s.generation != generation {
+        crate::perf::leave(p);
+        return false;
+    }
     // PIC study stage 3: an instance's code, sites, relocations and computed exit are its translation's.
     let t = cache::code_of(copy);
-    if s.generation != generation || copy.flags & cache::DEAD != 0 || t.flags & cache::DEAD != 0 {
+    if copy.flags & cache::DEAD != 0
+        || t.flags & cache::DEAD != 0
+        || cache::state_acquire(t) & (cache::BLOCK_READY | cache::BLOCK_DEAD) != cache::BLOCK_READY
+        || !cache::gens_live(t)
+        || (copy.flags & cache::INSTANCE == 0
+            && (cache::state_acquire(copy) & (cache::BLOCK_READY | cache::BLOCK_DEAD) != cache::BLOCK_READY
+                || !cache::gens_live(copy)))
+    {
         crate::perf::leave(p);
         return false;
     }
@@ -2181,10 +2302,6 @@ fn rom_page(gpa: u64) -> bool {
 #[inline(always)]
 fn page_translation(s: &mut State, va: u64, _who: usize) -> Result<(u64, u32), [u64; 3]> {
     page_record::translation(s, va)
-}
-#[cfg(feature = "page-study")]
-fn page_translation(s: &mut State, va: u64, who: usize) -> Result<(u64, u32), [u64; 3]> {
-    page_study::translate(s, va, who)
 }
 /// A translation's flags from its source pages' leaves (`GLOBAL`, `LARGE` each; an unused page `GLOBAL` alone): global
 /// when every leaf is and CR4.PGE is set (SDM Vol.3 4.10.2.4), large when any leaf is.
@@ -5063,9 +5180,14 @@ fn x87_guess_miss(mut s: State, f: &NativeFrame, b: &Block, site: &Site) -> ! {
     let (word, bit) = natemu_abi::execution::cache::x87_varied_bit(cache::running_rip(b));
     cache::control().x87_varied[word] |= bit;
     bank_at(&mut s, f, b, site);
-    // (Counted as an invalidation: the RIP is requested again.)
-    if b.flags & cache::DEAD == 0 {
-        match cache::discard(b) {
+    // (Counted as an invalidation: the RIP is requested again. A relocated tail retires its cached origin.)
+    let origin = if b.flags & cache::TAIL_FLAG != 0 {
+        cache::tail_origin(b)
+    } else {
+        b
+    };
+    if origin.flags & (cache::DEAD | cache::STEP) == 0 {
+        match cache::discard(origin) {
             Some(n) => (s.invalidations, s.unlinks) = (s.invalidations + 1, s.unlinks + n),
             None => halt(&s, stop::BAD_LINK),
         }

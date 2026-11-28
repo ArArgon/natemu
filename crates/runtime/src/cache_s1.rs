@@ -99,6 +99,17 @@ pub fn advance_shared_epoch(table: &Table<'_>, shared_epoch: &mut u64, gen_wrapp
     *gen_wrapped = 0;
 }
 
+/// Applies the `gen_wrapped` rollover latch to a drained `pending` word so a `u32` `PAGE_GENS` wrap
+/// triggers a full cache flush in the same drain.
+#[inline(always)]
+pub const fn drain_pending_with_rollover(pending: u64, gen_wrapped: u64) -> u64 {
+    if gen_wrapped != 0 {
+        pending | natemu_abi::execution::cache::FLUSH
+    } else {
+        pending
+    }
+}
+
 /// Probe predicate for `shared::Table::publish`, allowing absolute templates, `TRANSLATION`s, and copies to coexist.
 pub fn publish_probe(new: &Block, cand: &Block, gens: &[AtomicU32], gen_wrapped: u64) -> Probe {
     let st = state_acquire(cand);
@@ -134,37 +145,45 @@ pub fn publish_probe(new: &Block, cand: &Block, gens: &[AtomicU32], gen_wrapped:
 }
 
 /// Probe predicate for `cache::lookup`: finds an executable (non-`TRANSLATION`) record at `(rip, gpa0, page1, context)`.
-pub fn execute_match(
-    b: &Block,
+/// Ends any `&Block` borrow before `page1` (which may mutate candidate flags on A-bit writes) and reloads `gen_wrapped`
+/// afterwards so a rollover during the walk is never ignored.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_match<'a>(
+    block_by_id: impl Fn(u32) -> &'a Block,
+    cand_id: u32,
     rip: u64,
     gpa0: u64,
     context: u64,
     gens: &[AtomicU32],
-    gen_wrapped: u64,
+    gen_wrapped: &impl Fn() -> u64,
     mut page1: impl FnMut(u64) -> MappedPage,
 ) -> (Probe, Option<u32>, bool) {
-    let st = state_acquire(b);
-    if st & BLOCK_DEAD != 0 {
-        return (Probe::Dead, None, false);
-    }
-    if st & BLOCK_READY == 0 {
-        return (Probe::Other, None, false);
-    }
-    if b.flags & (TRANSLATION | STEP | TAIL_FLAG | INTERPRETED) != 0 {
-        return (Probe::Other, None, false);
-    }
-    if b.rip != rip || b.context != context || b.source_gpa[0] != gpa0 {
-        return (Probe::Other, None, false);
-    }
-    if !gens_live_in(gens, b, gen_wrapped) {
-        return (Probe::Dead, None, false);
-    }
-    let (flags1, remapped) = if b.source_gpa[1] != u64::MAX {
+    let src_gpa1 = {
+        let b = block_by_id(cand_id);
+        let st = state_acquire(b);
+        if st & BLOCK_DEAD != 0 {
+            return (Probe::Dead, None, false);
+        }
+        if st & BLOCK_READY == 0 {
+            return (Probe::Other, None, false);
+        }
+        if b.flags & (TRANSLATION | STEP | TAIL_FLAG | INTERPRETED) != 0 {
+            return (Probe::Other, None, false);
+        }
+        if b.rip != rip || b.context != context || b.source_gpa[0] != gpa0 {
+            return (Probe::Other, None, false);
+        }
+        if !gens_live_in(gens, b, gen_wrapped()) {
+            return (Probe::Dead, None, false);
+        }
+        b.source_gpa[1]
+    };
+    let (flags1, remapped) = if src_gpa1 != u64::MAX {
         match page1((rip & !0xfff).wrapping_add(4096)) {
             MappedPage::Unknown => return (Probe::Other, None, false),
             MappedPage::No => return (Probe::Other, None, true),
             MappedPage::Ok(gpa1, f1) => {
-                if gpa1 != b.source_gpa[1] {
+                if gpa1 != src_gpa1 {
                     return (Probe::Other, None, true);
                 }
                 (Some(f1), false)
@@ -173,8 +192,9 @@ pub fn execute_match(
     } else {
         (None, false)
     };
+    let b = block_by_id(cand_id);
     let st_after = state_acquire(b);
-    if st_after & BLOCK_DEAD != 0 || !gens_live_in(gens, b, gen_wrapped) {
+    if st_after & BLOCK_DEAD != 0 || !gens_live_in(gens, b, gen_wrapped()) {
         return (Probe::Dead, None, remapped);
     }
     if st_after & BLOCK_READY == 0 || b.flags & DEAD != 0 {
@@ -186,64 +206,69 @@ pub fn execute_match(
 /// Probe predicate for `cache::template`: prefers a matching `TRANSLATION`, falling back to the first live `RELOCATABLE`
 /// absolute template (`best_abs`) after verifying post-walk liveness and generation currency.
 #[allow(clippy::too_many_arguments)]
-pub fn template_match(
-    b: &Block,
+pub fn template_match<'a>(
+    block_by_id: impl Fn(u32) -> &'a Block,
     id: u32,
     rip: u64,
     gpa0: u64,
     context: u64,
     pic_mode: u64,
     gens: &[AtomicU32],
-    gen_wrapped: u64,
+    gen_wrapped: &impl Fn() -> u64,
     mut page1: impl FnMut(u64) -> MappedPage,
     best_abs: &mut Option<u32>,
     saw_wrong_page1: &mut bool,
 ) -> Probe {
-    let st = state_acquire(b);
-    if st & BLOCK_DEAD != 0 {
-        return Probe::Dead;
-    }
-    if st & BLOCK_READY == 0 {
-        return Probe::Other;
-    }
-    if b.flags & (STEP | TAIL_FLAG | INTERPRETED | INSTANCE | SYSTEM) != 0
-        || b.flags & (TRANSLATION | RELOCATABLE) == 0
-    {
-        return Probe::Other;
-    }
-    if (gpa0 & !0xfff) != b.source_gpa[0]
-        || b.context != context
-        || ((b.rip ^ rip) & ((1 << 63) | 0xfff)) != 0
-    {
-        return Probe::Other;
-    }
-    if !natemu_abi::execution::canonical(rip)
-        || (natemu_abi::execution::context_bits32(context) && (rip >> 32) != 0)
-    {
-        return Probe::Other;
-    }
-    if b.flags & TRANSLATION != 0 && !shares(pic_mode, context) {
-        return Probe::Other;
-    }
-    if !gens_live_in(gens, b, gen_wrapped) {
-        return Probe::Dead;
-    }
-    if b.flags & DEAD != 0 {
-        return Probe::Other;
-    }
-    if b.source_gpa[1] != u64::MAX {
+    let src_gpa1 = {
+        let b = block_by_id(id);
+        let st = state_acquire(b);
+        if st & BLOCK_DEAD != 0 {
+            return Probe::Dead;
+        }
+        if st & BLOCK_READY == 0 {
+            return Probe::Other;
+        }
+        if b.flags & (STEP | TAIL_FLAG | INTERPRETED | INSTANCE | SYSTEM) != 0
+            || b.flags & (TRANSLATION | RELOCATABLE) == 0
+        {
+            return Probe::Other;
+        }
+        if (gpa0 & !0xfff) != b.source_gpa[0]
+            || b.context != context
+            || ((b.rip ^ rip) & ((1 << 63) | 0xfff)) != 0
+        {
+            return Probe::Other;
+        }
+        if !natemu_abi::execution::canonical(rip)
+            || (natemu_abi::execution::context_bits32(context) && (rip >> 32) != 0)
+        {
+            return Probe::Other;
+        }
+        if b.flags & TRANSLATION != 0 && !shares(pic_mode, context) {
+            return Probe::Other;
+        }
+        if !gens_live_in(gens, b, gen_wrapped()) {
+            return Probe::Dead;
+        }
+        if b.flags & DEAD != 0 {
+            return Probe::Other;
+        }
+        b.source_gpa[1]
+    };
+    if src_gpa1 != u64::MAX {
         match page1((rip & !0xfff).wrapping_add(4096)) {
             MappedPage::Unknown | MappedPage::No => return Probe::Other,
             MappedPage::Ok(gpa1, _) => {
-                if gpa1 != b.source_gpa[1] {
+                if gpa1 != src_gpa1 {
                     *saw_wrong_page1 = true;
                     return Probe::Other;
                 }
             }
         }
     }
+    let b = block_by_id(id);
     let st_after = state_acquire(b);
-    if st_after & BLOCK_DEAD != 0 || !gens_live_in(gens, b, gen_wrapped) {
+    if st_after & BLOCK_DEAD != 0 || !gens_live_in(gens, b, gen_wrapped()) {
         return Probe::Dead;
     }
     if st_after & BLOCK_READY == 0 || b.flags & DEAD != 0 {
@@ -276,16 +301,15 @@ pub fn find_template<'a>(
     let mut best_abs = None;
     let mut saw_wrong_page1 = false;
     let found = table.find(fkeys::hash(gpa0, rip, context), |cand_id| {
-        let b = block_by_id(cand_id);
         template_match(
-            b,
+            &block_by_id,
             cand_id,
             rip,
             gpa0,
             context,
             pic_mode,
             gens,
-            gen_wrapped(),
+            gen_wrapped,
             &mut page1,
             &mut best_abs,
             &mut saw_wrong_page1,
@@ -321,9 +345,8 @@ pub fn find_executable<'a>(
     let mut matched_flags1 = None;
     let mut remapped = false;
     let found = table.find(fkeys::hash(gpa0, rip, context), |cand_id| {
-        let b = block_by_id(cand_id);
         let (probe, flags1, r) =
-            execute_match(b, rip, gpa0, context, gens, gen_wrapped(), &mut page1);
+            execute_match(&block_by_id, cand_id, rip, gpa0, context, gens, gen_wrapped, &mut page1);
         remapped |= r;
         if probe == Probe::Match {
             matched_flags1 = flags1;
@@ -366,35 +389,41 @@ pub fn publish_record<'a>(
     extra_live: impl Fn() -> bool,
     mut drain_epoch: impl FnMut() -> u64,
     mut on_commit: impl FnMut(),
+    mut on_ready: impl FnMut(u32),
     mut retire: impl FnMut(u32),
 ) -> PublishOutcome {
     let now_epoch = drain_epoch();
-    if now_epoch != placed_epoch {
+    if now_epoch != placed_epoch || now_epoch != missed {
         return PublishOutcome::Flushed;
     }
-    let b = block_by_id(new_id);
-    debug_assert_eq!(state_acquire(b), BLOCK_UNREADY);
-    let marks_live = b
-        .source_gpa
-        .iter()
-        .all(|&g| g == u64::MAX || marked_ok(g));
-    if now_epoch != missed
-        || !marks_live
-        || !gens_live_in(gens, b, gen_wrapped())
-        || b.flags & DEAD != 0
-        || !extra_live()
-    {
-        retire(new_id);
-        return PublishOutcome::Stale;
-    }
+    let key = {
+        let b = block_by_id(new_id);
+        debug_assert_eq!(state_acquire(b), BLOCK_UNREADY);
+        let marks_live = b
+            .source_gpa
+            .iter()
+            .all(|&g| g == u64::MAX || marked_ok(g));
+        if !marks_live
+            || !gens_live_in(gens, b, gen_wrapped())
+            || b.flags & DEAD != 0
+            || !extra_live()
+        {
+            retire(new_id);
+            return PublishOutcome::Stale;
+        }
+        fkeys::hash(b.source_gpa[0], b.rip, b.context)
+    };
     on_commit();
-    // SAFETY: `new_id` is owned by the current arena and `now_epoch == placed_epoch`.
+    // SAFETY: `new_id` is owned by the current arena, `now_epoch == placed_epoch`, and no `&Block` borrow is live.
     unsafe { store_ready(block_ptr_by_id(new_id)) };
-    match table.publish(
-        fkeys::hash(b.source_gpa[0], b.rip, b.context),
-        new_id,
-        |cand_id| publish_probe(b, block_by_id(cand_id), gens, gen_wrapped()),
-    ) {
+    on_ready(new_id);
+    let published = {
+        let b = block_by_id(new_id);
+        table.publish(key, new_id, |cand_id| {
+            publish_probe(b, block_by_id(cand_id), gens, gen_wrapped())
+        })
+    };
+    match published {
         Published::Here => PublishOutcome::Ready(new_id),
         Published::Adopt(existing_id) => {
             retire(new_id);

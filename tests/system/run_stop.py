@@ -373,6 +373,40 @@ def run_d6_shadow(a, host, runtime):
             problems.append(f'want pending IRQ delivered at .after_nop ({after_nop_rip:#x}), got {[hex(r) for r in rips[:8]]}')
     print(f"d6/step-sti-pending: {'FAIL ' + '; '.join(problems) if problems else 'ok'}", flush=True)
     failures += [f'step-sti-pending: {p}' for p in problems]
+
+    # Sub-case 4: doorbell in a 32-bit `X87GUESS` block builds a relocated tail, then `X87GUESS` traps inside the tail
+    # (`x87_guess_miss` must retire `tail_origin` rather than calling `discard` on `TAIL_RECORD`).
+    xg_rounds = 16
+    xg_user = (
+        '    fninit\n    fld1\n    fld1\n    mov ebp, .xg_warmed\n    jmp .xg_blk\n.xg_warmed:\n'
+        f'    mov ecx, {xg_rounds}\n    xor edi, edi\n.xg_loop:\n'
+        '    fninit\n    fld1\n    fld1\n    fld1\n    mov ebp, .xg_next\n    jmp .xg_blk\n.xg_next:\n'
+        '    dec ecx\n    jnz .xg_loop\n    cli\n    int 0x80\n'
+        '    times 0x400 - ($ - $$) nop\n.xg_blk:\n'
+        + ('    nop\n' * 24)
+        + '    fadd st0, st1\n    fstp st0\n    inc edi\n    jmp ebp\n'
+    )
+    xg_body = (
+        '    cli\n'
+        + compat.ENTER(flags=0x3002)
+        + compat.handlers()
+    )
+    xg_prog = compat.program('d6-tail-x87-guess', xg_body, xg_user,
+                             [dict(P.zero(d + P.SAVE, 8), capture=False)], log=0x1000)
+    cpus, problems = _run_driver(host, runtime, a.fexc, xg_prog, a.out / 'd6' / 'tail-x87-guess',
+                                 env=_clean_env(NATEMU_PIC='off', NATEMU_STOP_TEST='tail'))
+    if cpus:
+        c = cpus[0]
+        rdi = smp.num(c['gpr'][P.REGS.index('rdi')])
+        if rdi != xg_rounds:
+            problems.append(f'rdi={rdi}, want {xg_rounds}')
+        if c['stats']['invalidations'] < 1:
+            problems.append(f"invalidations={c['stats']['invalidations']}, want >= 1 (x87_guess_miss in relocated tail)")
+        tails = c['stats']['k1']['tail']
+        if tails[BUILT] < 1 or tails[REFUSED] != 0:
+            problems.append(f'tail built={tails[BUILT]} refused={tails[REFUSED]}, want >= 1 and 0')
+    print(f"d6/tail-x87-guess: {'FAIL ' + '; '.join(problems) if problems else 'ok'}", flush=True)
+    failures += [f'tail-x87-guess: {p}' for p in problems]
     return failures
 
 

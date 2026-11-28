@@ -362,12 +362,16 @@ fn remap_record(b: &Block, id: u32) {
             return;
         }
         let cb = block_by_id(cur);
-        if cb.rip == b.rip && cb.context == b.context {
+        let st = state_acquire(cb);
+        if st & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
+            && cb.rip == b.rip
+            && cb.context == b.context
+        {
             unsafe { remap_index(base + w).write(id) };
             return;
         }
         if victim.is_none()
-            && (state_acquire(cb) & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
+            && (st & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
                 || cb.flags & DEAD != 0
                 || !gens_live(cb))
         {
@@ -663,7 +667,12 @@ fn on_linear_page(page: u64, mut f: impl FnMut(u32)) {
             }
         }
         let id = cur;
-        let b = *block_by_id(id);
+        let b_ref = block_by_id(id);
+        let st = state_acquire(b_ref);
+        if st & (BLOCK_READY | BLOCK_DEAD) == 0 {
+            break;
+        }
+        let b = *b_ref;
         let pages = lpages(&b);
         let k = usize::from(lbucket(pages[0]) != h);
         let next = b.lnext[k];
@@ -673,7 +682,7 @@ fn on_linear_page(page: u64, mut f: impl FnMut(u32)) {
             c.scanned_instances += u64::from(b.flags & INSTANCE != 0);
             c.scanned_stale += u64::from(b.flags & DEAD == 0 && !current(&b));
         }
-        if state_acquire(&b) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
+        if st & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
             && b.flags & DEAD == 0
             && current(&b)
             && pages.contains(&page)
@@ -1179,10 +1188,13 @@ pub fn current_at(rip: u64, context: u64) -> Option<&'static Block> {
     while cur != 0 {
         let id = cur;
         let b = block_by_id(id);
+        let st = state_acquire(b);
+        if st & (BLOCK_READY | BLOCK_DEAD) == 0 {
+            break;
+        }
         let pages = lpages(b);
         let k = usize::from(lbucket(pages[0]) != h);
         let next = b.lnext[k];
-        let st = state_acquire(b);
         // Splice out dead blocks so repeated misses on a hot invalidated page stay O(live).
         if st & BLOCK_DEAD != 0 || b.flags & DEAD != 0 {
             match prev {
@@ -1207,17 +1219,14 @@ pub fn current_at(rip: u64, context: u64) -> Option<&'static Block> {
     }
     None
 }
-/// Whether any suspended link currently targets `(rip, context)`.
-pub fn has_suspended_at(rip: u64, context: u64) -> bool {
-    let n = control().links_susp;
-    for i in 0..n {
-        let r = unsafe { record(i as usize).read() };
-        let t = block_by_id(r.target);
-        if t.flags & DEAD == 0 && t.rip == rip && t.context == context {
-            return true;
-        }
+/// Relinks any suspended inbound links into `b` if `b` is already current (non-`pic-count`).
+pub fn relink_if_suspended(b: &Block) {
+    #[cfg(not(feature = "pic-count"))]
+    if b.inbound != 0 && control().links_susp != 0 {
+        relink(id_of(b), b.flags & GLOBAL != 0);
     }
-    false
+    #[cfg(feature = "pic-count")]
+    let _ = b;
 }
 /// Diagnostics only (`perf` accounting; `pic-count` miss split): walk-free lookup of a ready, live block for
 /// `(rip, context)`, checking `current_at`, then `SYS_L2`, then backwards `INDEX` scan on `pic-count` or `sys_l2_dropped`.
@@ -1262,7 +1271,7 @@ pub fn kept_at(rip: u64, context: u64) -> Option<&'static Block> {
     }
     None
 }
-/// Whether `shared_table()` or `LINEAR_HEADS` holds a ready executable block for `(rip, context)` (`page-study`).
+/// Whether `shared_table()`, `LINEAR_HEADS`, or `REMAP_INDEX` holds a ready executable block for `(rip, context)` (`page-study`).
 #[cfg_attr(not(feature = "page-study"), allow(dead_code))]
 pub fn has_lookup_candidate(rip: u64, gpa0: u64, context: u64) -> bool {
     let matches = |id: u32| {
@@ -1287,10 +1296,18 @@ pub fn has_lookup_candidate(rip: u64, gpa0: u64, context: u64) -> bool {
     let h = lbucket(rip >> 12);
     let mut cur = unsafe { lhead(h).read() };
     while cur != 0 {
-        if matches(cur) {
+        let b = block_by_id(cur);
+        let st = state_acquire(b);
+        if st & (BLOCK_READY | BLOCK_DEAD) == 0 {
+            break;
+        }
+        if st & BLOCK_READY != 0
+            && b.flags & (DEAD | TRANSLATION | area::INTERPRETED) == 0
+            && b.rip == rip
+            && b.context == context
+        {
             return true;
         }
-        let b = block_by_id(cur);
         let pages = lpages(b);
         cur = b.lnext[usize::from(lbucket(pages[0]) != h)];
     }
@@ -1340,6 +1357,8 @@ pub fn lookup(
         }) | ((flags0 | second) & LARGE);
         c.revalidated += 1;
         crate::study::revalidated(b.checked, walked & GLOBAL != 0);
+        #[cfg(feature = "page-study")]
+        crate::execution::page_study::block_end(b, walked);
         let b_ptr = block_ptr_by_id(id);
         unsafe {
             (*b_ptr).checked = c.epoch;
@@ -1605,6 +1624,11 @@ fn publish_id(
                 c.seg.hot_used = hot;
             }
         },
+        |ready_id| {
+            if block_by_id(ready_id).flags & TRANSLATION == 0 {
+                relist(ready_id);
+            }
+        },
         |loser_id| {
             let _ = cut_with(core::iter::once(loser_id), true, true);
         },
@@ -1661,6 +1685,9 @@ pub fn place(
     missed: u64,
     drain_epoch: &mut impl FnMut() -> u64,
 ) -> PlaceOutcome {
+    if placed_epoch != missed {
+        return PlaceOutcome::Flushed;
+    }
     let c = control();
     let size = placed_size(h);
     // Perf chunk 10: a template keeps its guest-RIP relocations (packed after its sites); one that cannot be packed is none.
@@ -1837,6 +1864,9 @@ pub fn share(
     missed: u64,
     drain_epoch: &mut impl FnMut() -> u64,
 ) -> ShareOutcome {
+    if placed_epoch != missed {
+        return ShareOutcome::Flushed;
+    }
     let t0 = block_by_id(t_id);
     if state_acquire(t0) & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
         || !gens_live(t0)
@@ -2551,6 +2581,9 @@ pub fn copy(
     missed: u64,
     drain_epoch: &mut impl FnMut() -> u64,
 ) -> Result<PlaceOutcome, usize> {
+    if placed_epoch != missed {
+        return Ok(PlaceOutcome::Flushed);
+    }
     let b = block_by_id(b_id);
     if state_acquire(b) & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
         || !gens_live(b)
@@ -2682,6 +2715,9 @@ pub fn copy_pooled(
     missed: u64,
     drain_epoch: &mut impl FnMut() -> u64,
 ) -> Result<PlaceOutcome, usize> {
+    if placed_epoch != missed {
+        return Ok(PlaceOutcome::Flushed);
+    }
     let c = control();
     let head = e.code.get(..4).map_or(u32::MAX, |w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
     let len = if head % 4 == 0 && (head as usize) <= e.code.len() {
@@ -2795,6 +2831,9 @@ pub fn place_system(
     missed: u64,
     drain_epoch: &mut impl FnMut() -> u64,
 ) -> PlaceOutcome {
+    if placed_epoch != missed {
+        return PlaceOutcome::Flushed;
+    }
     let code = control().code_used as u32;
     let links = [LinkPoint::NONE; MAX_LINK_POINTS];
     let record = Block {
@@ -2876,6 +2915,7 @@ pub fn place_interpreted(linear: u64, key: u64, i: &Insn) -> Option<()> {
     };
     let id = unsafe { file_unready(record, (i as *const Insn).cast(), size_of::<Insn>(), 0)? };
     unsafe { crate::cache_s1::store_ready(block_ptr_by_id(id)) };
+    relist(id);
     let mask = area::INTERP_L2_ENTRIES - 1;
     let mut idx = interp_hash(linear, key);
     while unsafe { interp_l2(idx).read()[1] } != 0 {
@@ -2940,45 +2980,47 @@ unsafe fn file_unready(
     let n = c.blocks as usize;
     unsafe {
         let at = (area::META_VA + meta) as *mut Block;
-        // Chained into each source page's list (pages outside guest RAM hold no code: fetches need RAM).
+        // Compute page chain links before writing `at`, and publish `PAGE_BLOCKS` only after `at` is initialized.
         let mut next = [0; 2];
         for (k, &g) in record.source_gpa.iter().enumerate() {
             let page = (g >> 12) as usize;
             if g != u64::MAX && page < pages() {
                 next[k] = head(page).read();
+            }
+        }
+        let current = record.flags & TRANSLATION == 0;
+        let off_flags = if current {
+            let [b0, b1] = lpages(&record).map(lbucket);
+            OFF0 | if b1 != b0 { OFF1 } else { 0 }
+        } else {
+            0
+        };
+        at.write(Block {
+            number: n as u32,
+            next,
+            lnext: [0; 2],
+            hot: if record.hot_size != 0 { record.hot } else { c.seg.hot_used as u32 },
+            flags: record.flags | off_flags,
+            state: area::BLOCK_UNREADY,
+            ..record
+        });
+        if tail_bytes != 0 {
+            copy_record(at.add(1).cast(), tail, tail_bytes);
+        }
+        for &g in record.source_gpa.iter() {
+            let page = (g >> 12) as usize;
+            if g != u64::MAX && page < pages() {
                 head(page).write(id);
                 // In the code summary even if a reset came between its mark and here, so the next reset clears the head.
                 *summary(area::CODE_PAGES).add(page / MASK_PAGES_PER_WORD / 64) |=
                     1 << (page / MASK_PAGES_PER_WORD % 64);
             }
         }
-        let current = record.flags & TRANSLATION == 0;
-        let mut lnext = [0; 2];
         if current {
-            let [b0, b1] = lpages(&record).map(lbucket);
-            lnext[0] = lhead(b0).read();
-            lhead(b0).write(id);
-            if b1 != b0 {
-                lnext[1] = lhead(b1).read();
-                lhead(b1).write(id);
-            }
-        }
-        at.write(Block {
-            number: n as u32,
-            next,
-            lnext,
-            hot: if record.hot_size != 0 { record.hot } else { c.seg.hot_used as u32 },
-            state: area::BLOCK_UNREADY,
-            ..record
-        });
-        if current {
-            mark_regions(&mut c.regions, &record);
+            mark_regions(&mut c.regions, &*at);
             if record.flags & LARGE != 0 {
-                mark_large(&record);
+                mark_large(&*at);
             }
-        }
-        if tail_bytes != 0 {
-            copy_record(at.add(1).cast(), tail, tail_bytes);
         }
         index(n).write(meta as u32);
         (c.meta_used, c.blocks) = (meta_end, n as u64 + 1);
@@ -3454,6 +3496,19 @@ pub fn link(
     placed_epoch: u64,
     drain_epoch: &mut impl FnMut() -> u64,
 ) -> Link {
+    {
+        let source = block_by_id(source_id);
+        let target = block_by_id(target_id);
+        if state_acquire(source) & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
+            || !gens_live(source)
+            || source.flags & DEAD != 0
+            || state_acquire(target) & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
+            || !gens_live(target)
+            || target.flags & DEAD != 0
+        {
+            return Link::Stale;
+        }
+    }
     let (shared, now_id, local_shared, can_low_cr3, link_form_plain, far) = {
         let (shared, need_share, target_rip, target_gpa, target_ctx, local_ok, link_form_plain) = {
             let source = block_by_id(source_id);
@@ -4447,6 +4502,10 @@ fn check_inbound(id: u32, dead: bool) {
 /// [`cut_with`]'s work on block `id` (`record_id`) but the link records.
 fn cut_one(id: u32, dead: bool, set_block_dead: bool) -> Option<()> {
     let c = control();
+    let b_ptr = block_ptr_by_id(id);
+    if dead && set_block_dead && state_acquire(block_by_id(id)) & BLOCK_DEAD == 0 {
+        unsafe { crate::cache_s1::mark_block_dead(b_ptr) };
+    }
     let b = *block_by_id(id);
     if b.flags & DEAD != 0 || (!dead && b.checked == 0) {
         return None;
@@ -4454,13 +4513,9 @@ fn cut_one(id: u32, dead: bool, set_block_dead: bool) -> Option<()> {
     let scope = (b.flags & INSTANCE == 0
         && (b.flags & INBOUND != 0 || dead && b.flags & LOCAL_INBOUND != 0))
         .then_some(());
-    let b_ptr = block_ptr_by_id(id);
     unsafe { (*b_ptr).flags &= !INBOUND };
     if dead {
         unsafe { (*b_ptr).flags |= DEAD };
-        if set_block_dead {
-            unsafe { crate::cache_s1::mark_block_dead(b_ptr) };
-        }
         c.killed += 1;
     } else {
         unsafe { (*b_ptr).checked = 0 };
@@ -5083,9 +5138,9 @@ pub fn flush_pending() -> bool {
 pub fn drain() -> Option<u64> {
     let word = record_word(vcpu(), None);
     if word.load(SeqCst) == 0 {
-        return Some(if control().gen_wrapped != 0 { FLUSH } else { 0 });
+        return Some(crate::cache_s1::drain_pending_with_rollover(0, control().gen_wrapped));
     }
-    let mut pending = word.swap(0, SeqCst);
+    let pending = word.swap(0, SeqCst);
     if pending & PAGES != 0 {
         for k in 0..pages().div_ceil(64 * 64) {
             let summary = summary_word(vcpu(), k);
@@ -5109,8 +5164,5 @@ pub fn drain() -> Option<u64> {
             }
         }
     }
-    if control().gen_wrapped != 0 {
-        pending |= FLUSH;
-    }
-    Some(pending)
+    Some(crate::cache_s1::drain_pending_with_rollover(pending, control().gen_wrapped))
 }
