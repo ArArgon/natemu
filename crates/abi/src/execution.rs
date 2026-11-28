@@ -4492,6 +4492,9 @@ pub const NONE: u64 = 0;
 pub const REQUEST_TRANSLATE: u64 = 1;
 /// Translate only the instruction at `cpu.rip` (`max_instructions = 1`) for the single-step slot.
 pub const REQUEST_STEP: u64 = 2;
+/// `REUSE_CHECK` verification translation request: identical payload and reply contract to [`REQUEST_TRANSLATE`],
+/// excluded from ordinary request counts (`ordinary_requests`) and `requests.mappings`.
+pub const REQUEST_CHECK_TRANSLATE: u64 = 3;
 pub const REPLY_ADMITTED: u64 = 1;
 /// The host ends the vCPU's run at this request (its stop is the host's: `stop_at` reached, a fetch fault, no code):
 /// the resident halts with [`stop::PARKED`].

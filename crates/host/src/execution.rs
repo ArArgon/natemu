@@ -3727,8 +3727,21 @@ impl MovedBucket {
                         let mut slots = std::mem::take(&mut large.slots);
                         slots.shrink_to(4);
                         *self = Self::Small(slots);
-                    } else if let Some(moved) = large.slots.get(i) {
-                        large.index.insert(Arc::as_ptr(&moved.entry) as usize, i);
+                    } else {
+                        if let Some(moved) = large.slots.get(i) {
+                            large.index.insert(Arc::as_ptr(&moved.entry) as usize, i);
+                        }
+                        let target = (large.slots.len() * 2).max(8);
+                        if large.slots.capacity() > 16
+                            && large.slots.len() * 4 <= large.slots.capacity()
+                        {
+                            large.slots.shrink_to(target);
+                        }
+                        if large.index.capacity() > 16
+                            && large.index.len() * 4 <= large.index.capacity()
+                        {
+                            large.index.shrink_to(target);
+                        }
                     }
                 }
             }
@@ -5607,6 +5620,9 @@ pub struct Requests {
     /// Translation requests answered with a block, and the distinct RIPs among them when the caller asks (`Some`; the program
     /// driver: a boot's million-entry set cost about 0.1 us a request); single-step requests not included.
     pub blocks: u64,
+    /// Ordinary translation requests (`REQUEST_TRANSLATE`) answered with a block, excluding `REUSE_CHECK` verification
+    /// translations (`REQUEST_CHECK_TRANSLATE`) and single-step requests (`REQUEST_STEP`).
+    pub ordinary_blocks: u64,
     pub rips: Option<std::collections::HashSet<u64>>,
     pub mappings: Option<std::collections::HashSet<(u64, u64, [u64; 2])>>,
     /// M3: the VM's device ranges (shared by every vCPU thread; see [`crate::devices`]).
@@ -6032,7 +6048,15 @@ pub fn run(
                 } else if host {
                     // Report only, once per stay (a slow serial sink, Ctrl-S, a full pipe are real waits): the run goes on.
                     let r = request();
-                    if report && told != t && !matches!(r, exec::REQUEST_TRANSLATE | exec::REQUEST_STEP) {
+                    if report
+                        && told != t
+                        && !matches!(
+                            r,
+                            exec::REQUEST_TRANSLATE
+                                | exec::REQUEST_CHECK_TRANSLATE
+                                | exec::REQUEST_STEP
+                        )
+                    {
                         told = t;
                         let what = format!("the host-side progress check: no return to the guest for {secs:.1} s (the run goes on)");
                         eprint!("{}", diag::report(area, &what, diag::At::Host { request: r, secs }));
@@ -6188,9 +6212,10 @@ fn serve(
         refill_entropy(area);
         let mut state: State = area.read_record(exec::STATE_OFFSET);
         lap(compiler, crate::perf::EXIT);
-        let step = match state.request {
-            exec::REQUEST_TRANSLATE => false,
-            exec::REQUEST_STEP => true,
+        let (step, is_check) = match state.request {
+            exec::REQUEST_TRANSLATE => (false, false),
+            exec::REQUEST_CHECK_TRANSLATE => (false, true),
+            exec::REQUEST_STEP => (true, false),
             // An access is accepted once; a deferred reply resumes the resident's control-only wait.
             exec::REQUEST_DEVICE => {
                 // A peer failed after this exit: the device is not accessed (the vCPU ends with the access undone).
@@ -6335,8 +6360,8 @@ fn serve(
             state.fetch[0],
             state.fetch[1],
         );
-        state.reply = match translation(area, compiler, &mut state, step, stop_at, requests, hook)?
-        {
+        state.reply =
+            match translation(area, compiler, &mut state, step, is_check, stop_at, requests, hook)? {
             Ok(reply) => reply,
             Err(stop) => {
                 parked = Some(stop);
@@ -6372,6 +6397,12 @@ fn serve(
         lap(compiler, crate::perf::LOG_LINE);
     }
 }
+/// Guest-physical source page frames actually used by a block of `guest_bytes` starting at `rip`:
+/// `[fetch[0], u64::MAX]` when the block stays within `rip`'s 4 KiB page, `[fetch[0], fetch[1]]` when it crosses.
+fn mapping_frames(rip: u64, guest_bytes: u32, fetch: [u64; 2]) -> [u64; 2] {
+    let crosses = (rip & 4095) as usize + guest_bytes as usize > 4096;
+    [fetch[0], if crosses { fetch[1] } else { u64::MAX }]
+}
 /// Serves one request: stages the admitted block, or decodes the system instruction at RIP, and fills `state`'s
 /// reply fields (returns the reply); or asks for the next page ([`exec::REPLY_NEXT_PAGE`]) when the bytes of RIP's
 /// page ran out before the block or its first instruction ended; or returns the vCPU's stop.
@@ -6380,6 +6411,7 @@ fn translation(
     compiler: &mut Compiler,
     state: &mut State,
     step: bool,
+    is_check: bool,
     stop_at: Option<u64>,
     requests: &mut Requests,
     hook: &mut impl Hook,
@@ -6586,8 +6618,15 @@ fn translation(
         if let Some(rips) = &mut requests.rips {
             rips.insert(rip);
         }
-        if let Some(mappings) = &mut requests.mappings {
-            mappings.insert((rip, state.cpu.code_context(), state.fetch));
+        if !is_check {
+            requests.ordinary_blocks += 1;
+            if let Some(mappings) = &mut requests.mappings {
+                mappings.insert((
+                    rip,
+                    state.cpu.code_context(),
+                    mapping_frames(rip, block.guest_bytes, state.fetch),
+                ));
+            }
         }
     }
     state.link_points = [exec::LinkPoint::NONE; exec::MAX_LINK_POINTS];
@@ -6618,6 +6657,12 @@ mod tests {
         for bad in ["", "0", "-1", "x", "4095", &over, "99999999999999999999"] {
             assert!(link_cap_from(Some(bad)).is_err(), "{bad}");
         }
+    }
+    #[test]
+    fn mapping_frames_excludes_unused_second_page() {
+        assert_eq!(mapping_frames(0x1ff0, 16, [0x1000, 0x2000]), [0x1000, u64::MAX]);
+        assert_eq!(mapping_frames(0x1ff0, 17, [0x1000, 0x2000]), [0x1000, 0x2000]);
+        assert_eq!(mapping_frames(0x1fff, 0, [0x1000, 0x2000]), [0x1000, u64::MAX]);
     }
     #[test]
     fn frame_alias_entropy_selects_full_slot_and_fails_closed() {
@@ -7066,6 +7111,27 @@ mod tests {
         area.write_record(offset, c);
         let nonzero_json = serde_json::to_value(k1_stats(area)).unwrap();
         assert_eq!(nonzero_json["systems"].get("dropped"), Some(&serde_json::json!(2)));
+    }
+
+    #[test]
+    fn reset_sys_l2_preserves_dropped_across_resets() {
+        use super::runtime_cache_s1::reset_sys_l2;
+
+        let mut c: cache::Control = unsafe { std::mem::zeroed() };
+        let mut table_bytes = vec![0xa5u8; cache::SYS_L2_ENTRIES * 16];
+        c.sys_l2_entries = 3;
+        c.sys_l2_dropped = 7;
+
+        reset_sys_l2(&mut c, &mut table_bytes);
+        assert_eq!(c.sys_l2_entries, 0);
+        assert_eq!(c.sys_l2_dropped, 7);
+        assert!(table_bytes.iter().all(|&b| b == 0));
+
+        table_bytes[0] = 0x5a;
+        reset_sys_l2(&mut c, &mut table_bytes);
+        assert_eq!(c.sys_l2_entries, 0);
+        assert_eq!(c.sys_l2_dropped, 7);
+        assert_eq!(table_bytes[0], 0x5a);
     }
 
     /// Changes every answer `c` keeps (no other reference is held between compiles).
@@ -10140,6 +10206,81 @@ mod tests {
         assert_eq!(allow.used(), 0);
     }
 
+    #[test]
+    fn moved_bucket_shrinks_proportionally_after_bulk_eviction() {
+        let a = Answers::with_cap(u64::MAX, usize::MAX, SHARDS * 64);
+        let g = [0; GATING];
+        let probe_rip = 0x7f00_0005_2340;
+        let lead = [0x90u8; MOVED_LEAD];
+        let k = moved_key(None, 0, &lead);
+        let shard = a.moved_shard(&k);
+
+        let prefixes: Vec<Vec<u8>> = (0..1024u64)
+            .map(|i| [&lead[..], &i.to_le_bytes()].concat())
+            .collect();
+        let entries: Vec<Arc<Entry>> = prefixes
+            .iter()
+            .enumerate()
+            .map(|(i, p)| entry(0x7f00_0000_1100 + ((i as u64) << 12), (i & 0xff) as u8, p, 0, g))
+            .collect();
+
+        for e in &entries {
+            a.moved_add(None, e);
+        }
+        for e in &entries[..1019] {
+            a.moved_remove(None, e);
+        }
+
+        {
+            let m = a.moved[shard].lock().unwrap();
+            let MovedBucket::Large(large) = m.get(&k).expect("5 slots must stay Large") else {
+                panic!("expected Large bucket at 5 slots");
+            };
+            assert_eq!(large.slots.len(), 5);
+            assert!(
+                large.slots.capacity() <= 32,
+                "slots capacity {} must shrink <= 32",
+                large.slots.capacity()
+            );
+            assert!(
+                large.index.capacity() <= 64,
+                "index capacity {} must shrink <= 64",
+                large.index.capacity()
+            );
+        }
+
+        for i in 0..1019 {
+            assert!(a.find_moved(&prefixes[i], probe_rip, None, &g).is_none());
+        }
+        for i in 1019..1024 {
+            let got = a
+                .find_moved(&prefixes[i], probe_rip, None, &g)
+                .expect("remaining entry must match");
+            assert!(Arc::ptr_eq(&got, &entries[i]));
+        }
+
+        a.moved_remove(None, &entries[1019]);
+        {
+            let m = a.moved[shard].lock().unwrap();
+            let MovedBucket::Small(slots) = m.get(&k).expect("4 slots must demote to Small") else {
+                panic!("expected Small bucket at 4 slots");
+            };
+            assert_eq!(slots.len(), 4);
+            assert!(slots.capacity() <= 4);
+        }
+        for i in 1020..1024 {
+            let got = a
+                .find_moved(&prefixes[i], probe_rip, None, &g)
+                .expect("remaining entry must match");
+            assert!(Arc::ptr_eq(&got, &entries[i]));
+        }
+
+        for e in &entries[1020..] {
+            a.moved_remove(None, e);
+        }
+        assert!(!a.moved[shard].lock().unwrap().contains_key(&k));
+    }
+
     /// The lookup filters: the lookup finds answers of every lead length at one key, and among answers with the same lead the one
     /// whose later bytes are the request's (the inline tail), before and after sweeps.
     #[test]
@@ -12679,7 +12820,7 @@ mod tests {
             area.write_record(fetched, u64::from(leaf));
             let mut s = State::new(0, test_cpu(0x40_1000));
             s.fetch = [0x5000, u64::MAX];
-            let reply = translation(area, c, &mut s, false, None, &mut Requests::default(), &mut ());
+            let reply = translation(area, c, &mut s, false, false, None, &mut Requests::default(), &mut ());
             assert_eq!(reply.unwrap().unwrap(), exec::REPLY_ADMITTED);
             (c.compiles, c.disk_hits)
         };
@@ -12743,7 +12884,7 @@ mod tests {
         let request = |c: &mut Compiler, rip: u64, step: bool, stop_at: Option<u64>| {
             let mut s = State::new(0, test_cpu(rip));
             s.fetch = [0x5000, u64::MAX];
-            let reply = translation(area, c, &mut s, step, stop_at, &mut Requests::default(), &mut ());
+            let reply = translation(area, c, &mut s, step, false, stop_at, &mut Requests::default(), &mut ());
             (reply.unwrap().unwrap(), s.cpu.code_context())
         };
         // A template: published, its context noted.
@@ -12784,7 +12925,7 @@ mod tests {
             *cs = *cs & !exec::ATTR_L | exec::ATTR_D;
             let mut s = State::new(0, cpu);
             (s.fetch, s.x87_guess) = ([0x6000, u64::MAX], guess);
-            let reply = translation(area, c, &mut s, false, None, &mut Requests::default(), &mut ());
+            let reply = translation(area, c, &mut s, false, false, None, &mut Requests::default(), &mut ());
             assert_eq!(reply.unwrap().unwrap(), exec::REPLY_ADMITTED);
             (s.cpu.code_context(), s.relocatable)
         };
@@ -12811,7 +12952,7 @@ mod tests {
         c.check_reuse = true;
         let mut s = State::new(0, test_cpu(0x40_1000));
         s.fetch = [0x5000, u64::MAX];
-        let e = translation(area, &mut c, &mut s, false, None, &mut Requests::default(), &mut ())
+        let e = translation(area, &mut c, &mut s, false, false, None, &mut Requests::default(), &mut ())
             .err()
             .unwrap();
         assert!(e.contains("pool: gating values"), "{e}");

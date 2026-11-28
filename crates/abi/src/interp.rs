@@ -338,6 +338,7 @@ const _: () = {
     let taken = [
         e::REQUEST_TRANSLATE,
         e::REQUEST_STEP,
+        e::REQUEST_CHECK_TRANSLATE,
         e::REQUEST_DEVICE,
         e::REQUEST_ENTROPY,
         e::REQUEST_PORT,

@@ -805,6 +805,18 @@ pub fn sys_l2_insert_in(
     *dropped += 1;
 }
 
+/// Clears `SYS_L2` (`SYS_L2_ENTRIES * 16` bytes) and resets `c.sys_l2_entries` when `c.sys_l2_entries != 0`,
+/// preserving `c.sys_l2_dropped` monotonically across cache resets so mid-run saturation drops remain visible.
+#[inline(always)]
+pub fn reset_sys_l2(c: &mut natemu_abi::execution::cache::Control, table_bytes: &mut [u8]) {
+    use natemu_abi::execution::cache::SYS_L2_ENTRIES;
+    debug_assert_eq!(table_bytes.len(), SYS_L2_ENTRIES * 16);
+    if c.sys_l2_entries != 0 {
+        table_bytes.fill(0);
+        c.sys_l2_entries = 0;
+    }
+}
+
 /// Probes `table` (`SYS_L2`) for `(rip, context)` and returns the matching ready, live, non-translation block.
 #[allow(dead_code)]
 pub fn sys_l2_find_in<'a>(

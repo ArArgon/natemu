@@ -1626,7 +1626,11 @@ enum Reply {
     Fault([u64; 3]),
 }
 unsafe fn request_with_walks(s: &mut State, kind: u64, walks: &mut WalkCache) -> Reply {
-    apply_first(s, kind == REQUEST_TRANSLATE, walks);
+    apply_first(
+        s,
+        matches!(kind, REQUEST_TRANSLATE | REQUEST_CHECK_TRANSLATE),
+        walks,
+    );
     unsafe { ask_with_walks(s, kind, walks) }
 }
 fn apply_first(s: &mut State, block: bool, walks: &mut WalkCache) {
@@ -1671,7 +1675,7 @@ fn apply_second(s: &mut State, va: u64, block: bool, walks: &mut WalkCache) {
 }
 /// [`request`] after [`apply_first`] (and the next page's walk, if made).
 unsafe fn ask_with_walks(s: &mut State, kind: u64, walks: &mut WalkCache) -> Reply {
-    let block = kind == REQUEST_TRANSLATE;
+    let block = matches!(kind, REQUEST_TRANSLATE | REQUEST_CHECK_TRANSLATE);
     let page = s.cpu.rip & !4095;
     s.x87_guess = 0;
     if block && s.cpu.code_mode() == Some(CodeMode::Compat32) {
@@ -2175,7 +2179,7 @@ unsafe fn checked(s: &mut State, target: CheckedTarget) -> bool {
     cache::control().reuse_checks += 1;
     let generation = s.generation;
     let mut walks = WalkCache::new();
-    let reply = unsafe { ask_with_walks(s, REQUEST_TRANSLATE, &mut walks) };
+    let reply = unsafe { ask_with_walks(s, REQUEST_CHECK_TRANSLATE, &mut walks) };
     take_invalidations(s);
     if s.generation != generation {
         crate::perf::leave(p);

@@ -615,11 +615,13 @@ pub fn reset() {
             unsafe { ptr::write_bytes(lookup_area::<u8>(area::INTERP_L2), 0, area::INTERP_L2_ENTRIES * 16) };
             c.interp_entries = 0;
         }
-        if c.sys_l2_entries != 0 || c.sys_l2_dropped != 0 {
-            unsafe { ptr::write_bytes(lookup_area::<u8>(area::SYS_L2), 0, area::SYS_L2_ENTRIES * 16) };
-            c.sys_l2_entries = 0;
-            c.sys_l2_dropped = 0;
-        }
+        let sys_l2_bytes = unsafe {
+            core::slice::from_raw_parts_mut(
+                lookup_area::<u8>(area::SYS_L2),
+                area::SYS_L2_ENTRIES * 16,
+            )
+        };
+        crate::cache_s1::reset_sys_l2(c, sys_l2_bytes);
     }
     tl1_clear();
     ctlb_clear();

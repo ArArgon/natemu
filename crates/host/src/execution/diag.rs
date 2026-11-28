@@ -58,6 +58,7 @@ pub(crate) fn block_inspect_signal() {
 fn request(r: u64) -> &'static str {
     match r {
         exec::REQUEST_TRANSLATE => "a translation",
+        exec::REQUEST_CHECK_TRANSLATE => "a reuse-check translation",
         exec::REQUEST_STEP => "a single step",
         exec::REQUEST_DEVICE => "a device access",
         exec::REQUEST_DEVICE_POLL => "a deferred device access",

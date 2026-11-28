@@ -228,10 +228,12 @@ def per_vcpu_checks(out, extra_contexts=0):
     # (K1: a RIP whose linear page maps other bytes now, `remapped`, is translated again from those.)
     if st['flushes'] == 1 and st['invalidations'] == 0 and st['steps'] == 0:
         if st.get('distinct_mappings') is not None:
-            k1 = st.get('k1', {})
-            checks = k1.get('reuse', {}).get('checks', 0) if k1.get('global_flushes', 0) else 0
-            if not (st['distinct_mappings'] <= st['host_requests'] <= st['distinct_mappings'] + checks) or st['requests'] > st['distinct_mappings']:
-                problems.append(f"host requests {st['host_requests']} != {st['distinct_mappings']} distinct (rip, context, frames) mappings")
+            ordinary = st.get('ordinary_requests', st['host_requests'])
+            checks = st.get('k1', {}).get('reuse', {}).get('checks', 0)
+            if ordinary != st['distinct_mappings'] or st['requests'] > st['distinct_mappings']:
+                problems.append(f"ordinary host requests {ordinary} != {st['distinct_mappings']} distinct (rip, context, frames) mappings")
+            if st['host_requests'] < ordinary or st['host_requests'] > ordinary + checks:
+                problems.append(f"total host requests {st['host_requests']} outside [{ordinary}, {ordinary + checks}]")
         elif not st.get('k1', {}).get('remapped') and st['host_requests'] != st['distinct'] + extra_contexts:
             problems.append(f"host requests {st['host_requests']} != {st['distinct']} distinct RIPs + {extra_contexts} additional code contexts")
     return problems
