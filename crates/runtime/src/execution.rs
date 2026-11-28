@@ -271,7 +271,7 @@ unsafe fn find(s: &mut State) -> Option<&'static Block> {
 unsafe fn find_from(
     s: &mut State,
     after_system: bool,
-    mut carry_walks: Option<(u64, u64, u64, u64, WalkCache)>,
+    mut carry_walks: Option<(u64, u64, u64, u64, u64, WalkCache)>,
 ) -> Option<&'static Block> {
     let mut flushed = false;
     #[cfg(feature = "perf")]
@@ -338,10 +338,16 @@ unsafe fn find_from(
         let context = s.cpu.code_context();
         cache::select_l1(context);
         let missed = s.generation;
+        let tlb_epoch = cache::control().epoch;
         let mut walks = carry_walks
             .take()
-            .filter(|&(r, c, cr3, g, _)| (r, c, cr3, g) == (s.cpu.rip, context, s.cpu.cr3, missed))
-            .map_or_else(WalkCache::new, |(_, _, _, _, w)| w);
+            .filter(|&(r, c, cr3, g, ep, _)| {
+                crate::cache_s1::carry_walk_current(
+                    (r, c, cr3, g, ep),
+                    (s.cpu.rip, context, s.cpu.cr3, missed, tlb_epoch),
+                )
+            })
+            .map_or_else(WalkCache::new, |(_, _, _, _, _, w)| w);
         let p = crate::perf::enter(crate::perf::LOOKUP);
         let found = if s.cpu.rip == s.stop_at {
             None
@@ -359,7 +365,7 @@ unsafe fn find_from(
             if run_lookup {
                 #[cfg(feature = "page-study")]
                 page_study::block_begin();
-                if let Ok((gpa0, flags0)) = walks.get_first(s, s.cpu.rip, natemu_abi::page_study::REVAL) {
+                if let Ok((gpa0, flags0)) = walks.reval_first(s, s.cpu.rip) {
                     cache::lookup(
                         s.cpu.rip,
                         context,
@@ -367,7 +373,7 @@ unsafe fn find_from(
                         flags0,
                         s.cpu.cr4 & CR4_PGE != 0,
                         true,
-                        |va| match walks.get_second(s, va, natemu_abi::page_study::REVAL) {
+                        |va| match walks.reval_second(s, va) {
                             Ok((g, f)) => cache::MappedPage::Ok(g, f),
                             Err(_) => cache::MappedPage::No,
                         },
@@ -773,7 +779,7 @@ fn kept_system(s: &mut State, walks: &mut WalkCache) -> Option<System> {
         if run_lookup {
             #[cfg(feature = "page-study")]
             page_study::block_begin();
-            if let Ok((gpa0, flags0)) = walks.get_first(s, s.cpu.rip, natemu_abi::page_study::REVAL) {
+            if let Ok((gpa0, flags0)) = walks.reval_first(s, s.cpu.rip) {
                 cache::lookup(
                     s.cpu.rip,
                     context,
@@ -781,7 +787,7 @@ fn kept_system(s: &mut State, walks: &mut WalkCache) -> Option<System> {
                     flags0,
                     s.cpu.cr4 & CR4_PGE != 0,
                     true,
-                    |va| match walks.get_second(s, va, natemu_abi::page_study::REVAL) {
+                    |va| match walks.reval_second(s, va) {
                         Ok((g, f)) => cache::MappedPage::Ok(g, f),
                         Err(_) => cache::MappedPage::No,
                     },
@@ -1097,7 +1103,7 @@ unsafe fn sys_commit(s: &mut State, frame: &NativeFrame, rip: u64, i: System, ra
                 Ok((gpa0, flags0)) => {
                     let found = if cache::has_lookup_candidate(s.cpu.rip, gpa0, context) {
                         page_study::block_begin();
-                        if let Ok((gpa0, flags0)) = walks.get_first(s, s.cpu.rip, natemu_abi::page_study::REVAL) {
+                        if let Ok((gpa0, flags0)) = walks.reval_first(s, s.cpu.rip) {
                             cache::lookup(
                                 s.cpu.rip,
                                 context,
@@ -1105,7 +1111,7 @@ unsafe fn sys_commit(s: &mut State, frame: &NativeFrame, rip: u64, i: System, ra
                                 flags0,
                                 s.cpu.cr4 & CR4_PGE != 0,
                                 true,
-                                |va| match walks.get_second(s, va, natemu_abi::page_study::REVAL) {
+                                |va| match walks.reval_second(s, va) {
                                     Ok((g, f)) => cache::MappedPage::Ok(g, f),
                                     Err(_) => cache::MappedPage::No,
                                 },
@@ -1120,7 +1126,7 @@ unsafe fn sys_commit(s: &mut State, frame: &NativeFrame, rip: u64, i: System, ra
                         None => {
                             let hit = shared_fast(s, s.cpu.rip, context, Some((gpa0, flags0)), Some(&mut walks), &mut false);
                             if hit.is_some() {
-                                let _ = walks.get_first(s, s.cpu.rip, natemu_abi::page_study::REVAL);
+                                let _ = walks.reval_first(s, s.cpu.rip);
                             }
                             hit
                         }
@@ -1131,7 +1137,7 @@ unsafe fn sys_commit(s: &mut State, frame: &NativeFrame, rip: u64, i: System, ra
             }
         }
         #[cfg(not(feature = "page-study"))]
-        if let Ok((gpa0, flags0)) = walks.get_first(s, s.cpu.rip, natemu_abi::page_study::REVAL) {
+        if let Ok((gpa0, flags0)) = walks.reval_first(s, s.cpu.rip) {
             let found = cache::lookup(
                 s.cpu.rip,
                 context,
@@ -1139,7 +1145,7 @@ unsafe fn sys_commit(s: &mut State, frame: &NativeFrame, rip: u64, i: System, ra
                 flags0,
                 s.cpu.cr4 & CR4_PGE != 0,
                 true,
-                |va| match walks.get_second(s, va, natemu_abi::page_study::REVAL) {
+                |va| match walks.reval_second(s, va) {
                     Ok((g, f)) => cache::MappedPage::Ok(g, f),
                     Err(_) => cache::MappedPage::No,
                 },
@@ -1161,7 +1167,7 @@ unsafe fn sys_commit(s: &mut State, frame: &NativeFrame, rip: u64, i: System, ra
         })
     else {
         declined(s, rip, SysFastDecline::After);
-        unsafe { after_system(ran, generation, Some((s.cpu.rip, context, s.cpu.cr3, s.generation, walks))) }
+        unsafe { after_system(ran, generation, Some((s.cpu.rip, context, s.cpu.cr3, s.generation, cache::control().epoch, walks))) }
     };
     let target_id = cache::id_of(target);
     s.l2_hits += 1;
@@ -1465,7 +1471,7 @@ fn declined(s: &State, rip: u64, reason: SysFastDecline) {
 unsafe fn after_system(
     ran: Option<u32>,
     generation: u64,
-    walks: Option<(u64, u64, u64, u64, WalkCache)>,
+    walks: Option<(u64, u64, u64, u64, u64, WalkCache)>,
 ) -> ! {
     let mut s = unsafe { load() };
     let found = unsafe { find_from(&mut s, true, walks) };
@@ -1541,8 +1547,31 @@ impl WalkCache {
         #[cfg(not(feature = "page-study"))]
         *self.second[Self::slot(who)].get_or_insert_with(|| page_translation(s, va, who))
     }
+    fn reval_first(&mut self, s: &mut State, va: u64) -> Result<(u64, u32), [u64; 3]> {
+        let p = crate::perf::enter(crate::perf::REVALIDATE);
+        let r = self.get_first(s, va, natemu_abi::page_study::REVAL);
+        crate::perf::leave(p);
+        r
+    }
+    fn reval_second(&mut self, s: &mut State, va: u64) -> Result<(u64, u32), [u64; 3]> {
+        let p = crate::perf::enter(crate::perf::REVALIDATE);
+        let r = self.get_second(s, va, natemu_abi::page_study::REVAL);
+        crate::perf::leave(p);
+        r
+    }
     fn cached_second(&self) -> Option<Result<(u64, u32), [u64; 3]>> {
         self.second[Self::slot(natemu_abi::page_study::REVAL)]
+    }
+}
+#[cfg(feature = "page-study")]
+impl Drop for WalkCache {
+    fn drop(&mut self) {
+        if let Some(sample) = self.first_sample.as_mut() {
+            page_study::account_abandoned(sample);
+        }
+        if let Some(sample) = self.second_sample.as_mut() {
+            page_study::account_abandoned(sample);
+        }
     }
 }
 
@@ -1885,12 +1914,15 @@ unsafe fn pooled(
     missed: u64,
     walks: &mut WalkCache,
 ) -> Option<cache::PlaceOutcome> {
-    let c = cache::control();
-    if c.pool == natemu_abi::execution::cache::POOL_OFF || c.reuse == cache::REUSE_OFF || s.fetch[0] == u64::MAX {
+    let (pool_mode, reuse_mode) = {
+        let c = cache::control();
+        (c.pool, c.reuse)
+    };
+    if pool_mode == natemu_abi::execution::cache::POOL_OFF || reuse_mode == cache::REUSE_OFF || s.fetch[0] == u64::MAX {
         return None;
     }
     if s.cpu.dr[5] & DR7_ENABLES != 0 {
-        c.pool_refused[natemu_abi::execution::cache::pool_refusal::FENCED] += 1;
+        cache::control().pool_refused[natemu_abi::execution::cache::pool_refusal::FENCED] += 1;
         return None;
     }
     let p = crate::perf::enter(crate::perf::POOL);
@@ -1906,9 +1938,8 @@ unsafe fn pool_lookup(
 ) -> Option<cache::PlaceOutcome> {
     use natemu_abi::execution::cache::pool_refusal as why;
     use natemu_abi::pool::{Key, LEAD, Layout, Pool};
-    let c = cache::control();
     let rip = s.cpu.rip;
-    let [index_slots, ring_bytes, control_bytes] = c.pool_layout;
+    let [index_slots, ring_bytes, control_bytes] = cache::control().pool_layout;
     let pool = unsafe {
         Pool::new(
             natemu_abi::execution::cache::POOL_VA as *mut u8,
@@ -1920,10 +1951,10 @@ unsafe fn pool_lookup(
         )
     };
     if !pool.enabled() {
-        c.pool_refused[why::OFF] += 1;
+        cache::control().pool_refused[why::OFF] += 1;
         return None;
     }
-    c.pool_probes += 1;
+    cache::control().pool_probes += 1;
     let page_off = (rip & 4095) as usize;
     let avail = (4096 - page_off).min(LEAD);
     let mut lead = [0u8; LEAD];
@@ -1946,7 +1977,7 @@ unsafe fn pool_lookup(
                     break 'lengths;
                 }
                 Err(reason) => {
-                    c.pool_refused[reason] += 1;
+                    cache::control().pool_refused[reason] += 1;
                     unwalk(s);
                     if reason == why::STALE {
                         break 'lengths;
@@ -1956,10 +1987,10 @@ unsafe fn pool_lookup(
         }
     }
     if !found {
-        c.pool_refused[why::NO_SLOT] += 1;
+        cache::control().pool_refused[why::NO_SLOT] += 1;
     }
     if matches!(placed, Some(cache::PlaceOutcome::Ready(_))) {
-        c.pool_hits += 1;
+        cache::control().pool_hits += 1;
     } else {
         unwalk(s);
     }
@@ -1979,9 +2010,8 @@ unsafe fn pooled_entry(
 ) -> Result<cache::PlaceOutcome, usize> {
     use natemu_abi::execution::cache::pool_refusal as why;
     use natemu_abi::pool::Refusal;
-    let c = cache::control();
     let rip = s.cpu.rip;
-    c.pool_candidates += 1;
+    cache::control().pool_candidates += 1;
     let e = match pool.fetch(position, staging) {
         Ok(e) => e,
         Err(Refusal::Overwritten) => return Err(why::OVERWRITTEN),
@@ -1995,39 +2025,53 @@ unsafe fn pooled_entry(
     if (page_off + e.prefix.len() > 4096) != crosses || page_off + e.prefix.len() > 8192 {
         return Err(why::MALFORMED);
     }
+    let reuse_fences = cache::control().reuse_fences;
     let fenced = |fence| natemu_abi::execution::reuse_fenced(rip, crosses, fence);
-    if c.reuse_fences.iter().any(|&f| fenced(f)) || fenced([s.stop_at, s.stop_at.wrapping_add(1)]) {
+    if reuse_fences.iter().any(|&f| fenced(f)) || fenced([s.stop_at, s.stop_at.wrapping_add(1)]) {
         return Err(why::FENCED);
     }
-    if crosses && s.fetch[1] == u64::MAX {
-        if s.fetch_fault[0] != fetch::NONE {
-            return Err(why::BYTES);
+    let fetch1_unmapped = s.fetch[1] == u64::MAX;
+    let fetch_fault0_set = s.fetch_fault[0] != fetch::NONE;
+    let mut ctx = (s, walks);
+    let outcome = crate::cache_s1::verify_pooled_bytes_and_currency(
+        &mut ctx,
+        crosses,
+        fetch1_unmapped,
+        fetch_fault0_set,
+        generation,
+        missed,
+        |(s, walks)| {
+            apply_second(s, (rip & !4095).wrapping_add(4096), true, walks);
+            (s.generation, s.fetch[1] == u64::MAX)
+        },
+        |(s, _)| {
+            unsafe { core::arch::asm!("dmb ish", options(nostack, preserves_flags)) };
+            let ram = guest_ram();
+            let first = e.prefix.len().min(4096 - page_off);
+            same_bytes(&ram, s.fetch[0] | page_off as u64, &e.prefix[..first])
+                && (!crosses || same_bytes(&ram, s.fetch[1], &e.prefix[first..]))
+        },
+        |(s, _)| {
+            take_invalidations(s);
+            s.generation
+        },
+    );
+    let s = ctx.0;
+    match outcome {
+        crate::cache_s1::PooledCurrency::Proceed => {}
+        crate::cache_s1::PooledCurrency::Flushed => {
+            cache::control().pool_refused[why::STALE] += 1;
+            return Ok(cache::PlaceOutcome::Flushed);
         }
-        apply_second(s, (rip & !4095).wrapping_add(4096), true, walks);
-        if s.fetch[1] == u64::MAX {
-            return Err(why::BYTES);
-        }
-    }
-    unsafe { core::arch::asm!("dmb ish", options(nostack, preserves_flags)) };
-    let ram = guest_ram();
-    let first = e.prefix.len().min(4096 - page_off);
-    if !same_bytes(&ram, s.fetch[0] | page_off as u64, &e.prefix[..first])
-        || (crosses && !same_bytes(&ram, s.fetch[1], &e.prefix[first..]))
-    {
-        return Err(why::BYTES);
-    }
-    take_invalidations(s);
-    if s.generation != generation || s.generation != missed {
-        c.pool_refused[why::STALE] += 1;
-        return Ok(cache::PlaceOutcome::Flushed);
+        crate::cache_s1::PooledCurrency::Refused(reason) => return Err(reason),
     }
     let code = e.code;
     let word = |at: u64| {
         code.get(at as usize..at as usize + 4)
             .map_or(0, |w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
     };
-    let mut recheck = |reason: usize| {
-        c.pool_recheck[reason * 4 + 2 * usize::from(e.rip == rip) + usize::from(context & 3 == 3)] += 1;
+    let recheck = |reason: usize| {
+        cache::control().pool_recheck[reason * 4 + 2 * usize::from(e.rip == rip) + usize::from(context & 3 == 3)] += 1;
         why::RECHECK
     };
     use natemu_abi::execution::cache::pool_recheck as how;
@@ -2041,13 +2085,14 @@ unsafe fn pooled_entry(
         return Err(recheck(how::PLACEHOLDER));
     }
     s.source_gpa = [s.fetch[0], if crosses { s.fetch[1] } else { u64::MAX }];
+    let fetch_gen = cache::control().fetch_gen;
     let walk = walked(s);
     cache::copy_pooled(
         &e,
         rip,
         context,
         s.source_gpa,
-        cache::control().fetch_gen,
+        fetch_gen,
         walk,
         s.generation,
         missed,
@@ -2873,7 +2918,10 @@ unsafe fn enter(s: &mut State, block: &Block) -> ! {
         let c = cache::control();
         c.rf_entry_pc = if s.cpu.rflags & RFLAGS_RF != 0 && s.mid_string == 0 { pc } else { 0 };
         let scheduled = match c.stop_test {
-            area::STOP_TEST_TAIL | area::STOP_TEST_STEP | area::STOP_TEST_X87 => true,
+            area::STOP_TEST_TAIL
+            | area::STOP_TEST_STEP
+            | area::STOP_TEST_X87
+            | area::STOP_TEST_TAIL_X87 => true,
             area::STOP_TEST_FLUSH => c.tails[tail::FLUSH_AT_ABORT] == 0,
             _ => false,
         };
@@ -5171,7 +5219,17 @@ unsafe fn aborted(f: &NativeFrame) -> ! {
                 fp_exception(s, f, b, &site, spsr)
             }
             object::kind::DENORM => denormal_exit(s, f, b, &site),
-            object::kind::X87GUESS => x87_guess_miss(s, f, b, &site),
+            object::kind::X87GUESS => {
+                let (word, bit) = natemu_abi::execution::cache::x87_varied_bit(cache::running_rip(b));
+                bank_at(&mut s, f, b, &site);
+                let origin = if b.flags & cache::TAIL_FLAG != 0 {
+                    cache::tail_origin(b)
+                } else {
+                    b
+                };
+                let retire_id = (origin.flags & (cache::DEAD | cache::STEP) == 0).then(|| cache::id_of(origin));
+                x87_guess_miss(s, word, bit, retire_id)
+            }
             // (Resumed, when a walk was contended, at the `brk` that came here or at the stub's first word, never at the
             // second probe: the first page's shadow may be gone by then, and the store after two probes must not fault.)
             object::kind::SPLIT => {
@@ -5206,18 +5264,11 @@ unsafe fn aborted(f: &NativeFrame) -> ! {
 /// completed). The unit is retired and its RIP noted, so the next request for it comes without a guess, and the vCPU goes
 /// on at the instruction through the dispatcher.
 #[inline(never)]
-fn x87_guess_miss(mut s: State, f: &NativeFrame, b: &Block, site: &Site) -> ! {
-    let (word, bit) = natemu_abi::execution::cache::x87_varied_bit(cache::running_rip(b));
+fn x87_guess_miss(mut s: State, word: usize, bit: u64, retire_id: Option<u32>) -> ! {
     cache::control().x87_varied[word] |= bit;
-    bank_at(&mut s, f, b, site);
     // (Counted as an invalidation: the RIP is requested again. A relocated tail retires its cached origin.)
-    let origin = if b.flags & cache::TAIL_FLAG != 0 {
-        cache::tail_origin(b)
-    } else {
-        b
-    };
-    if origin.flags & (cache::DEAD | cache::STEP) == 0 {
-        match cache::discard(origin) {
+    if let Some(id) = retire_id {
+        match cache::discard_id(id) {
             Some(n) => (s.invalidations, s.unlinks) = (s.invalidations + 1, s.unlinks + n),
             None => halt(&s, stop::BAD_LINK),
         }

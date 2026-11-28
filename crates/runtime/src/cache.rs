@@ -347,47 +347,42 @@ fn sys_l2(i: usize) -> *mut [u64; 2] {
 fn remap_index(i: usize) -> *mut u32 {
     lookup_area::<u32>(area::REMAP_INDEX).wrapping_add(i)
 }
-fn remap_set(rip: u64, context: u64) -> usize {
-    let key = rip ^ context.rotate_left(29);
-    let h = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    ((h >> (64 - area::REMAP_INDEX_SETS.trailing_zeros())) as usize) * area::REMAP_INDEX_WAYS
+fn remap_overflow_ptr() -> *mut u8 {
+    lookup_area::<u8>(area::REMAP_OVERFLOW)
+}
+fn remap_overflow_get(set_idx: usize) -> bool {
+    let overflow = unsafe { core::slice::from_raw_parts(remap_overflow_ptr(), area::REMAP_OVERFLOW_BYTES) };
+    crate::cache_s1::remap_overflow_get_in(overflow, set_idx)
+}
+fn remap_overflow_set(set_idx: usize) {
+    let overflow = unsafe { core::slice::from_raw_parts_mut(remap_overflow_ptr(), area::REMAP_OVERFLOW_BYTES) };
+    crate::cache_s1::remap_overflow_set_in(overflow, set_idx);
+}
+fn remap_set_idx(rip: u64, context: u64) -> usize {
+    crate::cache_s1::remap_set_idx(rip, context)
 }
 fn remap_record(b: &Block, id: u32) {
-    let base = remap_set(b.rip, b.context);
+    let set_idx = remap_set_idx(b.rip, b.context);
+    let base = set_idx * area::REMAP_INDEX_WAYS;
     let meta_used = control().meta_used;
-    let mut dead_victim = None;
-    let mut stale_victim = None;
-    for w in 0..area::REMAP_INDEX_WAYS {
-        let cur = unsafe { remap_index(base + w).read() };
-        if cur == 0 || (u64::from(cur) << 4) >= meta_used {
-            unsafe { remap_index(base + w).write(id) };
-            return;
-        }
-        let cb = block_by_id(cur);
-        let st = state_acquire(cb);
-        if st & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
-            && cb.rip == b.rip
-            && cb.context == b.context
-        {
-            unsafe { remap_index(base + w).write(id) };
-            return;
-        }
-        if st & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
-            || cb.flags & DEAD != 0
-            || !gens_live(cb)
-        {
-            dead_victim.get_or_insert(w);
-        } else if !current(cb) {
-            stale_victim.get_or_insert(w);
-        }
+    let gen_wrapped = control().gen_wrapped;
+    let ways = unsafe { core::slice::from_raw_parts_mut(remap_index(base), area::REMAP_INDEX_WAYS) };
+    if crate::cache_s1::remap_record_in(
+        ways,
+        b.rip,
+        b.context,
+        id,
+        meta_used,
+        block_by_id,
+        page_gens(),
+        gen_wrapped,
+        current,
+    ) {
+        remap_overflow_set(set_idx);
     }
-    let w = dead_victim
-        .or(stale_victim)
-        .unwrap_or((id as usize) & (area::REMAP_INDEX_WAYS - 1));
-    unsafe { remap_index(base + w).write(id) };
 }
 fn remap_check(rip: u64, context: u64, gpa0: u64) -> bool {
-    let base = remap_set(rip, context);
+    let base = remap_set_idx(rip, context) * area::REMAP_INDEX_WAYS;
     let page0 = gpa0 & !0xfff;
     let meta_used = control().meta_used;
     for w in 0..area::REMAP_INDEX_WAYS {
@@ -620,6 +615,7 @@ pub fn reset() {
             ptr::write_bytes(lookup_area::<u8>(area::HINTS), 0, area::HINT_ENTRIES * 4);
             ptr::write_bytes(lookup_area::<u8>(area::INDEX), 0, old_blocks as usize * 4);
             ptr::write_bytes(lookup_area::<u8>(area::REMAP_INDEX), 0, area::REMAP_INDEX_ENTRIES * 4);
+            ptr::write_bytes(remap_overflow_ptr(), 0, area::REMAP_OVERFLOW_BYTES);
         }
     }
     unsafe { ptr::write_bytes(lhead(0), 0, area::LINEAR_BUCKETS) };
@@ -636,18 +632,14 @@ pub fn reset() {
 }
 /// The linear map's bucket of linear page `page` ([`area::LINEAR_HEADS`]) and its head.
 fn lbucket(page: u64) -> usize {
-    (page.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - area::LINEAR_BUCKETS.trailing_zeros()))
-        as usize
+    crate::cache_s1::lbucket(page)
 }
 fn lhead(bucket: usize) -> *mut u32 {
     lookup_area::<u32>(area::LINEAR_HEADS).wrapping_add(bucket)
 }
 /// The linear pages of a block's first and last guest byte (all of its bytes: a block's source is at most two pages).
 fn lpages(b: &Block) -> [u64; 2] {
-    [
-        b.rip >> 12,
-        b.rip.wrapping_add(u64::from(b.guest_bytes).max(1) - 1) >> 12,
-    ]
+    crate::cache_s1::lpages(b)
 }
 /// Calls `f` with every current block ([`current`]) with a guest byte on linear page `page`, from the page's bucket chain.
 /// Every block met that is dead or not current, `f`'s cuts included, leaves the chain, marked [`OFF0`] or [`OFF1`] for it
@@ -1192,33 +1184,33 @@ pub fn current(b: &Block) -> bool {
     let c = control();
     b.checked == c.epoch || (b.flags & GLOBAL != 0 && b.checked >= c.global_epoch)
 }
-/// O(1) 4-way probe of `REMAP_INDEX`: returns a ready, live, current non-`TRANSLATION` block for `(rip, context)`
-/// without walking guest memory or `LINEAR_HEADS`. `state_acquire` precedes reading any payload field.
+/// O(1) 4-way probe of `REMAP_INDEX` with `REMAP_OVERFLOW`-gated `LINEAR_HEADS` fallback: returns a ready, live,
+/// current non-`TRANSLATION` block for `(rip, context)` without walking guest memory. `state_acquire` precedes
+/// reading any payload field.
 pub fn current_at(rip: u64, context: u64) -> Option<&'static Block> {
-    let base = remap_set(rip, context);
+    let set_idx = remap_set_idx(rip, context);
+    let base = set_idx * area::REMAP_INDEX_WAYS;
     let meta_used = control().meta_used;
-    for w in 0..area::REMAP_INDEX_WAYS {
-        let cur = unsafe { remap_index(base + w).read() };
-        if cur == 0 || (u64::from(cur) << 4) >= meta_used {
-            continue;
-        }
-        let b = block_by_id(cur);
-        let st = state_acquire(b);
-        if st & BLOCK_DEAD != 0 || (st & BLOCK_READY != 0 && b.flags & DEAD != 0) {
-            unsafe { remap_index(base + w).write(0) };
-            continue;
-        }
-        if st & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
-            && b.flags & (DEAD | TRANSLATION | area::INTERPRETED) == 0
-            && b.rip == rip
-            && b.context == context
-            && gens_live(b)
-            && current(b)
-        {
-            return Some(b);
-        }
-    }
-    None
+    let gen_wrapped = control().gen_wrapped;
+    let ways = unsafe { core::slice::from_raw_parts_mut(remap_index(base), area::REMAP_INDEX_WAYS) };
+    let overflowed = remap_overflow_get(set_idx);
+    let lhead_id = if overflowed {
+        unsafe { lhead(lbucket(rip >> 12)).read() }
+    } else {
+        0
+    };
+    crate::cache_s1::current_at_in(
+        ways,
+        overflowed,
+        lhead_id,
+        rip,
+        context,
+        meta_used,
+        block_by_id,
+        page_gens(),
+        gen_wrapped,
+        current,
+    )
 }
 /// Relinks any suspended inbound links into `id` if it is already current (non-`pic-count`) and returns its `&Block`.
 pub fn relink_if_suspended(id: u32) -> &'static Block {
@@ -1299,12 +1291,34 @@ pub fn has_lookup_candidate(rip: u64, gpa0: u64, context: u64) -> bool {
     {
         return true;
     }
-    let base = remap_set(rip, context);
+    let set_idx = remap_set_idx(rip, context);
+    let base = set_idx * area::REMAP_INDEX_WAYS;
     let meta_used = control().meta_used;
     for w in 0..area::REMAP_INDEX_WAYS {
         let id = unsafe { remap_index(base + w).read() };
         if id != 0 && (u64::from(id) << 4) < meta_used && matches(id) {
             return true;
+        }
+    }
+    if remap_overflow_get(set_idx) {
+        let h = lbucket(rip >> 12);
+        let mut cur = unsafe { lhead(h).read() };
+        while cur != 0 {
+            let b = block_by_id(cur);
+            let st = state_acquire(b);
+            if st & (BLOCK_READY | BLOCK_DEAD) == 0 {
+                break;
+            }
+            if st & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
+                && b.flags & (DEAD | TRANSLATION | area::INTERPRETED) == 0
+                && b.rip == rip
+                && b.context == context
+            {
+                return true;
+            }
+            let pages = lpages(b);
+            let k = usize::from(lbucket(pages[0]) != h);
+            cur = b.lnext[k];
         }
     }
     false
@@ -1335,8 +1349,6 @@ pub fn lookup(
     let (id, flags1) = found?;
     let b = block_by_id(id);
     if !current(b) {
-        let _rp = crate::perf::enter(crate::perf::REVALIDATE);
-        let c = control();
         let was_global = b.flags & GLOBAL != 0;
         let second = flags1.unwrap_or(GLOBAL);
         let walked = (if cr4_pge && (flags0 & second & GLOBAL != 0) {
@@ -1344,13 +1356,17 @@ pub fn lookup(
         } else {
             0
         }) | ((flags0 | second) & LARGE);
-        c.revalidated += 1;
+        let epoch = {
+            let c = control();
+            c.revalidated += 1;
+            c.epoch
+        };
         crate::study::revalidated(b.checked, walked & GLOBAL != 0);
         #[cfg(feature = "page-study")]
         crate::execution::page_study::block_end(b, walked);
         let b_ptr = block_ptr_by_id(id);
         unsafe {
-            (*b_ptr).checked = c.epoch;
+            (*b_ptr).checked = epoch;
             (*b_ptr).flags = (*b_ptr).flags & !(GLOBAL | LARGE) | walked & (GLOBAL | LARGE);
         }
         relist(id);
@@ -1358,7 +1374,7 @@ pub fn lookup(
             mark_large(block_by_id(id));
         }
         #[cfg(not(feature = "pic-count"))]
-        if block_by_id(id).inbound != 0 && c.links_susp != 0 {
+        if block_by_id(id).inbound != 0 && control().links_susp != 0 {
             relink(id, was_global);
         }
         #[cfg(feature = "pic-count")]
@@ -1369,7 +1385,6 @@ pub fn lookup(
             }
         }
         remap_record(block_by_id(id), id);
-        crate::perf::leave(_rp);
     } else {
         remap_record(b, id);
     }
@@ -1394,6 +1409,8 @@ pub fn tlb(global: bool) -> Option<u64> {
         }
     }
     if global {
+        // Global flush clears all current blocks (so no current block remains overflowed out of `REMAP_INDEX`).
+        unsafe { ptr::write_bytes(remap_overflow_ptr(), 0, area::REMAP_OVERFLOW_BYTES) };
         // No block is current: the dispatcher's table is emptied, the others hold no context any more (perf chunk 12: their
         // contexts' slots miss until those take a table again, as at a reset).
         let now = control().l1_table as usize;
@@ -4340,9 +4357,9 @@ pub fn invalidate(gpa: u64) -> Option<u64> {
     }
     Some(unlinked)
 }
-/// Invalidates the live block `b` alone (non-write permanent kill: sets `BLOCK_DEAD` and `DEAD`).
-pub fn discard(b: &Block) -> Option<u64> {
-    cut_with(core::iter::once(id_of(b)), true, true)
+/// Invalidates the live block `id` alone (non-write permanent kill: sets `BLOCK_DEAD` and `DEAD`).
+pub fn discard_id(id: u32) -> Option<u64> {
+    cut_with(core::iter::once(id), true, true)
 }
 /// The bit of linear 2 MiB region `r` in [`Control::regions`].
 fn region(r: u64) -> (usize, u64) {

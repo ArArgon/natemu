@@ -449,3 +449,216 @@ pub fn publish_record<'a>(
         }
     }
 }
+
+/// Whether a handoff `WalkCache` captured at `(rip, context, cr3, generation, tlb_epoch)` remains current.
+#[inline(always)]
+pub const fn carry_walk_current(
+    carried: (u64, u64, u64, u64, u64),
+    current: (u64, u64, u64, u64, u64),
+) -> bool {
+    carried.0 == current.0
+        && carried.1 == current.1
+        && carried.2 == current.2
+        && carried.3 == current.3
+        && carried.4 == current.4
+}
+
+/// Outcome of checking a pooled entry's second-page walk, guest bytes, and flush currency.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PooledCurrency {
+    Proceed,
+    Flushed,
+    Refused(usize),
+}
+
+/// Verifies a pooled entry's second-page walk (if crossing), volatile guest prefix bytes, and post-walk/drain
+/// generation currency. Checks `generation` / `missed` immediately after `apply_second` BEFORE checking
+/// `fetch1_unmapped` or `same_bytes`, so a flush during second-page mark returns `Flushed` instead of `Refused(BYTES)`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_pooled_bytes_and_currency<C>(
+    ctx: &mut C,
+    crosses: bool,
+    fetch1_unmapped: bool,
+    fetch_fault0_set: bool,
+    generation: u64,
+    missed: u64,
+    mut apply_second: impl FnMut(&mut C) -> (u64, bool),
+    mut same_bytes: impl FnMut(&mut C) -> bool,
+    mut drain_generation: impl FnMut(&mut C) -> u64,
+) -> PooledCurrency {
+    use natemu_abi::execution::cache::pool_refusal as why;
+    if crosses && fetch1_unmapped {
+        if fetch_fault0_set {
+            return PooledCurrency::Refused(why::BYTES);
+        }
+        let (gen_after_second, still_unmapped) = apply_second(ctx);
+        if gen_after_second != generation || gen_after_second != missed {
+            return PooledCurrency::Flushed;
+        }
+        if still_unmapped {
+            return PooledCurrency::Refused(why::BYTES);
+        }
+    }
+    if !same_bytes(ctx) {
+        return PooledCurrency::Refused(why::BYTES);
+    }
+    let gen_after_drain = drain_generation(ctx);
+    if gen_after_drain != generation || gen_after_drain != missed {
+        return PooledCurrency::Flushed;
+    }
+    PooledCurrency::Proceed
+}
+
+/// Set index `[0, REMAP_INDEX_SETS)` for `(rip, context)` in `REMAP_INDEX` / `REMAP_OVERFLOW`.
+#[inline(always)]
+pub fn remap_set_idx(rip: u64, context: u64) -> usize {
+    let key = rip ^ context.rotate_left(29);
+    let h = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (h >> (64 - natemu_abi::execution::cache::REMAP_INDEX_SETS.trailing_zeros())) as usize
+}
+
+/// Linear-head bucket index `[0, LINEAR_BUCKETS)` for linear page `page`.
+#[inline(always)]
+pub fn lbucket(page: u64) -> usize {
+    (page.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        >> (64 - natemu_abi::execution::cache::LINEAR_BUCKETS.trailing_zeros())) as usize
+}
+
+/// The linear pages of `b`'s first and last guest byte (all of its bytes: a block's source is at most two pages).
+#[inline(always)]
+pub fn lpages(b: &Block) -> [u64; 2] {
+    [
+        b.rip >> 12,
+        b.rip.wrapping_add(u64::from(b.guest_bytes).max(1) - 1) >> 12,
+    ]
+}
+
+#[inline(always)]
+pub fn remap_overflow_get_in(overflow: &[u8], set_idx: usize) -> bool {
+    debug_assert!(set_idx < natemu_abi::execution::cache::REMAP_INDEX_SETS);
+    (overflow[set_idx >> 3] >> (set_idx & 7)) & 1 != 0
+}
+
+#[inline(always)]
+pub fn remap_overflow_set_in(overflow: &mut [u8], set_idx: usize) {
+    debug_assert!(set_idx < natemu_abi::execution::cache::REMAP_INDEX_SETS);
+    overflow[set_idx >> 3] |= 1 << (set_idx & 7);
+}
+
+/// Inserts or updates `(rip, context) -> id` in `ways` (4-way set), scanning all 4 ways first for an existing matching
+/// key so an earlier empty way never duplicates a key in a later way. Returns `true` if all 4 ways held distinct live
+/// current blocks and one had to be evicted (caller must set the `REMAP_OVERFLOW` bit).
+#[allow(clippy::too_many_arguments)]
+pub fn remap_record_in<'a>(
+    ways: &mut [u32],
+    rip: u64,
+    context: u64,
+    id: u32,
+    meta_used: u64,
+    block_by_id: impl Fn(u32) -> &'a Block,
+    gens: &[AtomicU32],
+    gen_wrapped: u64,
+    is_current: impl Fn(&Block) -> bool,
+) -> bool {
+    use natemu_abi::execution::cache::REMAP_INDEX_WAYS;
+    debug_assert_eq!(ways.len(), REMAP_INDEX_WAYS);
+    let mut first_empty = None;
+    let mut first_dead = None;
+    let mut first_stale = None;
+    for (w, slot) in ways.iter().enumerate() {
+        let cur = *slot;
+        if cur == 0 || (u64::from(cur) << 4) >= meta_used {
+            first_empty.get_or_insert(w);
+            continue;
+        }
+        let cb = block_by_id(cur);
+        let st = state_acquire(cb);
+        if st & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
+            && cb.rip == rip
+            && cb.context == context
+        {
+            ways[w] = id;
+            return false;
+        }
+        if st & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
+            || cb.flags & DEAD != 0
+            || !gens_live_in(gens, cb, gen_wrapped)
+        {
+            first_dead.get_or_insert(w);
+        } else if !is_current(cb) {
+            first_stale.get_or_insert(w);
+        }
+    }
+    if let Some(w) = first_empty.or(first_dead).or(first_stale) {
+        ways[w] = id;
+        false
+    } else {
+        let w = (id as usize) & (REMAP_INDEX_WAYS - 1);
+        ways[w] = id;
+        true
+    }
+}
+
+/// Probes the 4 ways of `REMAP_INDEX` for `(rip, context)` and, if not found and `overflowed` is true, falls back to
+/// scanning `LINEAR_HEADS[lbucket(rip >> 12)]` (starting from `lhead_id`) with `state_acquire` before payload fields.
+#[allow(clippy::too_many_arguments)]
+pub fn current_at_in<'a>(
+    ways: &mut [u32],
+    overflowed: bool,
+    lhead_id: u32,
+    rip: u64,
+    context: u64,
+    meta_used: u64,
+    block_by_id: impl Fn(u32) -> &'a Block,
+    gens: &[AtomicU32],
+    gen_wrapped: u64,
+    is_current: impl Fn(&Block) -> bool,
+) -> Option<&'a Block> {
+    use natemu_abi::execution::cache::REMAP_INDEX_WAYS;
+    debug_assert_eq!(ways.len(), REMAP_INDEX_WAYS);
+    for slot in ways.iter_mut() {
+        let cur = *slot;
+        if cur == 0 || (u64::from(cur) << 4) >= meta_used {
+            continue;
+        }
+        let b = block_by_id(cur);
+        let st = state_acquire(b);
+        if st & BLOCK_DEAD != 0 || (st & BLOCK_READY != 0 && b.flags & DEAD != 0) {
+            *slot = 0;
+            continue;
+        }
+        if st & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
+            && b.flags & (DEAD | TRANSLATION | INTERPRETED) == 0
+            && b.rip == rip
+            && b.context == context
+            && gens_live_in(gens, b, gen_wrapped)
+            && is_current(b)
+        {
+            return Some(b);
+        }
+    }
+    if overflowed {
+        let h = lbucket(rip >> 12);
+        let mut cur = lhead_id;
+        while cur != 0 {
+            let b = block_by_id(cur);
+            let st = state_acquire(b);
+            if st & (BLOCK_READY | BLOCK_DEAD) == 0 {
+                break;
+            }
+            if st & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
+                && b.flags & (DEAD | TRANSLATION | INTERPRETED) == 0
+                && b.rip == rip
+                && b.context == context
+                && gens_live_in(gens, b, gen_wrapped)
+                && is_current(b)
+            {
+                return Some(b);
+            }
+            let pages = lpages(b);
+            let k = usize::from(lbucket(pages[0]) != h);
+            cur = b.lnext[k];
+        }
+    }
+    None
+}

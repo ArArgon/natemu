@@ -70,10 +70,19 @@ pub(super) struct WalkSample {
     pub result: Result<(u64, u32), [u64; 3]>,
     pub walk_ticks: u64,
     pub walk_accounted: bool,
+    pub paging_active: bool,
+    pub abandoned_hit: usize,
 }
 
 /// Runs the single authoritative `fetch_walk` for `va` and records its elapsed ticks.
 pub(super) fn walk_once(s: &mut State, va: u64) -> WalkSample {
+    let paging_info = s.cpu.paging().map(|c| (c.cpl == 3, s.cpu.cr4 & CR4_PGE != 0));
+    let abandoned_hit = if let Some((user, pge)) = paging_info {
+        let c = cache::control();
+        usize::from(ps::probe(table(), va, user, c.epoch, c.global_epoch, pge).is_some())
+    } else {
+        0
+    };
     let t0 = now();
     let result = fetch_walk(s, va);
     let t1 = now();
@@ -82,6 +91,18 @@ pub(super) fn walk_once(s: &mut State, va: u64) -> WalkSample {
         result,
         walk_ticks: t1.wrapping_sub(t0),
         walk_accounted: false,
+        paging_active: paging_info.is_some(),
+        abandoned_hit,
+    }
+}
+
+/// Accounts an uncharged `WalkSample` dropped without `commit_walk` so `walk_ticks` / `walk_count` stay complete.
+pub(super) fn account_abandoned(sample: &mut WalkSample) {
+    if sample.paging_active && !sample.walk_accounted {
+        sample.walk_accounted = true;
+        let k = counts();
+        k.walk_ticks[ps::REVAL][sample.abandoned_hit] += sample.walk_ticks;
+        k.walk_count[ps::REVAL][sample.abandoned_hit] += 1;
     }
 }
 

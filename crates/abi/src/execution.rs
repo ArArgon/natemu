@@ -960,7 +960,9 @@ pub mod cache {
     pub const REMAP_INDEX_SETS: usize = 1 << 16;
     pub const REMAP_INDEX_WAYS: usize = 4;
     pub const REMAP_INDEX_ENTRIES: usize = REMAP_INDEX_SETS * REMAP_INDEX_WAYS;
-    pub const DL1: usize = (REMAP_INDEX + 4 * REMAP_INDEX_ENTRIES).next_multiple_of(BLOCK);
+    pub const REMAP_OVERFLOW: usize = REMAP_INDEX + 4 * REMAP_INDEX_ENTRIES;
+    pub const REMAP_OVERFLOW_BYTES: usize = REMAP_INDEX_SETS / 8; // 8 KiB = 1 bit per set
+    pub const DL1: usize = (REMAP_OVERFLOW + REMAP_OVERFLOW_BYTES).next_multiple_of(BLOCK);
     pub const DL1_BYTES: usize = L1_TABLES * L1_ENTRIES * 16;
     pub const DL1_EMPTY: u64 = 1 << 62;
     pub const fn dl1_after(guest_state_va: u64) -> bool {
@@ -2006,6 +2008,8 @@ pub mod cache {
     pub const STOP_TEST_FP: u64 = 8;
     /// Enter with `stop_wanted = 1`; `io-test-hooks` routes SGIs through spurious `1023` -> `resume_interrupted`.
     pub const STOP_TEST_SPURIOUS: u64 = 9;
+    /// Deterministic stop test for `d6/tail-x87-guess`: tail stepping without `% 8 == 0` random invalidations.
+    pub const STOP_TEST_TAIL_X87: u64 = 10;
     pub const STOP_TEST_STEPS: u64 = 48;
     /// [`Control::stepping`]: a stop test's steps before its doorbell; a stop's fallback (no tail), a doorbell's check at
     /// every word until one is a boundary; a stop test's check of the tail after its doorbell.
@@ -2781,7 +2785,8 @@ pub mod cache {
             && ENTERED_AT + 32 * ENTERED_ENTRIES <= PCID_STUDY
             && WRITERS + crate::writers::BYTES <= SYS_L2
             && SYS_L2 + 16 * SYS_L2_ENTRIES <= REMAP_INDEX
-            && REMAP_INDEX + 4 * REMAP_INDEX_ENTRIES <= DL1
+            && REMAP_INDEX + 4 * REMAP_INDEX_ENTRIES <= REMAP_OVERFLOW
+            && REMAP_OVERFLOW + REMAP_OVERFLOW_BYTES <= DL1
             && DL1 + DL1_BYTES <= CTLB
     );
     // The dispatcher's form: its `and` takes the mask as a logical immediate.

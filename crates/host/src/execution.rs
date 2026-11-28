@@ -5797,7 +5797,8 @@ pub fn run(
         Ok("rep-svc") => cache::STOP_TEST_REP_SVC,
         Ok("fp-step") => cache::STOP_TEST_FP,
         Ok("spurious") => cache::STOP_TEST_SPURIOUS,
-        Ok(other) => return Err(format!("NATEMU_STOP_TEST={other}: tail, step, x87, flush, rep-entry, rep-move, rep-svc, fp-step or spurious")),
+        Ok("tail-x87") => cache::STOP_TEST_TAIL_X87,
+        Ok(other) => return Err(format!("NATEMU_STOP_TEST={other}: tail, step, x87, flush, rep-entry, rep-move, rep-svc, fp-step, spurious or tail-x87")),
     };
     area.write_record(control + std::mem::offset_of!(cache::Control, stop_test), stop_test);
     area.write_record(
@@ -8643,6 +8644,273 @@ mod tests {
             assert_eq!(shared_epoch, EPOCHS);
             assert!(slots.iter().all(|s| s.load(Acquire) == 0));
         }
+    }
+
+    #[test]
+    fn carry_walk_discarded_across_tlb_epoch_bump() {
+        use super::runtime_cache_s1::carry_walk_current;
+
+        let rip = 0x0000_7f00_0000_1000;
+        let context = 3;
+        let cr3 = 0x10_0000;
+        let generation = 42;
+        let epoch_before = 7;
+
+        let mut carry_ok = Some((rip, context, cr3, generation, epoch_before, Ok::<(u64, u32), [u64; 3]>((0x5000, 0))));
+        let mut carry_err = Some((rip, context, cr3, generation, epoch_before, Err::<(u64, u32), [u64; 3]>([14, 0, rip])));
+
+        assert!(carry_walk_current(
+            (rip, context, cr3, generation, epoch_before),
+            (rip, context, cr3, generation, epoch_before),
+        ));
+        let kept_ok = carry_ok
+            .take()
+            .filter(|&(r, c, p, g, ep, _)| carry_walk_current((r, c, p, g, ep), (rip, context, cr3, generation, epoch_before)))
+            .map(|(_, _, _, _, _, w)| w);
+        assert_eq!(kept_ok, Some(Ok((0x5000, 0))));
+
+        // After `io_checkpoint` calls `tlb(s, true)`, `epoch` advances even when `(rip, context, cr3, generation)` match.
+        let epoch_after = epoch_before + 1;
+        assert!(!carry_walk_current(
+            (rip, context, cr3, generation, epoch_before),
+            (rip, context, cr3, generation, epoch_after),
+        ));
+        let mut carry_ok = Some((rip, context, cr3, generation, epoch_before, Ok::<(u64, u32), [u64; 3]>((0x5000, 0))));
+        let discarded_ok = carry_ok
+            .take()
+            .filter(|&(r, c, p, g, ep, _)| carry_walk_current((r, c, p, g, ep), (rip, context, cr3, generation, epoch_after)))
+            .map(|(_, _, _, _, _, w)| w);
+        let discarded_err = carry_err
+            .take()
+            .filter(|&(r, c, p, g, ep, _)| carry_walk_current((r, c, p, g, ep), (rip, context, cr3, generation, epoch_after)))
+            .map(|(_, _, _, _, _, w)| w);
+        assert_eq!(discarded_ok, None, "cached page result must be discarded after tlb_epoch bump");
+        assert_eq!(discarded_err, None, "cached fault must be discarded after tlb_epoch bump");
+    }
+
+    #[test]
+    fn pooled_entry_flush_precedes_bytes_mismatch() {
+        use super::runtime_cache_s1::{PooledCurrency, verify_pooled_bytes_and_currency};
+
+        let missed = 10u64;
+        let generation = 10u64;
+        let mut host_translation_requests = 0u64;
+        let mut state = (generation, false);
+        let out = verify_pooled_bytes_and_currency(
+            &mut state,
+            true,
+            true,
+            false,
+            generation,
+            missed,
+            |(cur_gen, _)| {
+                *cur_gen += 1; // peer flush bumped `s.generation` during `apply_second` mark
+                (*cur_gen, false)
+            },
+            |(_, same_bytes_called)| {
+                *same_bytes_called = true;
+                false
+            },
+            |(cur_gen, _)| *cur_gen,
+        );
+        assert_eq!(out, PooledCurrency::Flushed);
+        assert!(!state.1, "flush after apply_second must short-circuit before same_bytes");
+        if out != PooledCurrency::Flushed {
+            host_translation_requests += 1;
+        }
+        assert_eq!(host_translation_requests, 0);
+
+        // Also when `fetch[1]` remained `u64::MAX` (`still_unmapped == true`) after a flush in `apply_second`,
+        // `Flushed` must precede `Refused(BYTES)`.
+        let out_unmapped = verify_pooled_bytes_and_currency(
+            &mut (),
+            true,
+            true,
+            false,
+            generation,
+            missed,
+            |_| (generation + 1, true),
+            |_| panic!("must not reach same_bytes after flush"),
+            |_| generation + 1,
+        );
+        assert_eq!(out_unmapped, PooledCurrency::Flushed);
+
+        // When no flush occurred in `apply_second`, trailing-byte mismatch returns `Refused(BYTES)`,
+        // and a post-`same_bytes` `take_invalidations` flush returns `Flushed`.
+        assert_eq!(
+            verify_pooled_bytes_and_currency(
+                &mut (),
+                true,
+                true,
+                false,
+                generation,
+                missed,
+                |_| (generation, false),
+                |_| false,
+                |_| generation,
+            ),
+            PooledCurrency::Refused(cache::pool_refusal::BYTES),
+        );
+        assert_eq!(
+            verify_pooled_bytes_and_currency(
+                &mut (),
+                true,
+                true,
+                false,
+                generation,
+                missed,
+                |_| (generation, false),
+                |_| true,
+                |_| generation + 1,
+            ),
+            PooledCurrency::Flushed,
+        );
+    }
+
+    #[test]
+    fn remap_index_overflow_and_no_duplicate_keys() {
+        use super::runtime_cache_s1::{
+            current_at_in, lbucket, remap_overflow_get_in, remap_overflow_set_in, remap_record_in,
+            remap_set_idx,
+        };
+        use std::cell::UnsafeCell;
+
+        let context = 3u64;
+        let target_rip = 0x0000_1000_0000_0100u64;
+        let target_set = remap_set_idx(target_rip, context);
+        let mut rips = vec![target_rip];
+        let mut probe_page = 0x2000u64;
+        while rips.len() < 5 {
+            let cand = (probe_page << 12) | 0x100;
+            if remap_set_idx(cand, context) == target_set {
+                rips.push(cand);
+            }
+            probe_page += 1;
+        }
+        assert_eq!(rips.len(), 5);
+
+        let gens: Vec<AtomicU32> = (0..16).map(|_| AtomicU32::new(1)).collect();
+        let mut blocks: Vec<UnsafeCell<cache::Block>> = (0..16)
+            .map(|_| UnsafeCell::new(test_block(0, u64::MAX, u64::MAX, 0, 0, [0, 0], 0)))
+            .collect();
+        let mut ways = [0u32; cache::REMAP_INDEX_WAYS];
+        let mut overflow = vec![0u8; cache::REMAP_OVERFLOW_BYTES];
+        let mut lheads = vec![0u32; cache::LINEAR_BUCKETS];
+        let meta_used = 16u64 << 4;
+
+        // First verify no duplicate key when an earlier way is empty: key 0 in way 0, key 1 in way 1,
+        // clear way 0, then re-record key 1 (new id 6) -> must update way 1 in place, leaving way 0 empty.
+        for (idx, (rip, id)) in [(rips[0], 1u32), (rips[1], 2u32)].into_iter().enumerate() {
+            let mut b = test_block(rip, 1 << 12, u64::MAX, context, 0, [1, 0], cache::BLOCK_READY);
+            b.checked = 1;
+            *blocks[id as usize].get_mut() = b;
+            let b_ref = unsafe { &*blocks[id as usize].get() };
+            let overflowed = remap_record_in(
+                &mut ways,
+                b_ref.rip,
+                b_ref.context,
+                id,
+                meta_used,
+                |i| unsafe { &*blocks[i as usize].get() },
+                &gens,
+                0,
+                |cb| cb.checked == 1,
+            );
+            assert!(!overflowed);
+            assert_eq!(ways[idx], id);
+        }
+        ways[0] = 0;
+        {
+            let mut b = test_block(rips[1], 1 << 12, u64::MAX, context, 0, [1, 0], cache::BLOCK_READY);
+            b.checked = 1;
+            *blocks[6].get_mut() = b;
+            let b_ref = unsafe { &*blocks[6].get() };
+            let overflowed = remap_record_in(
+                &mut ways,
+                b_ref.rip,
+                b_ref.context,
+                6,
+                meta_used,
+                |i| unsafe { &*blocks[i as usize].get() },
+                &gens,
+                0,
+                |cb| cb.checked == 1,
+            );
+            assert!(!overflowed);
+        }
+        assert_eq!(ways[0], 0, "early empty way must not duplicate key in later way");
+        assert_eq!(ways[1], 6, "existing matching key in later way must be updated in place");
+        assert!(!remap_overflow_get_in(&overflow, target_set));
+
+        // Now reset `ways` and insert 5 distinct live current keys hashing to `target_set`.
+        ways = [0; cache::REMAP_INDEX_WAYS];
+        for (idx, &rip) in rips.iter().enumerate() {
+            let id = (idx + 1) as u32;
+            let bucket = lbucket(rip >> 12);
+            let mut b = test_block(rip, 1 << 12, u64::MAX, context, 0, [1, 0], cache::BLOCK_READY);
+            b.checked = 1;
+            b.lnext[0] = lheads[bucket];
+            lheads[bucket] = id;
+            *blocks[id as usize].get_mut() = b;
+            let b_ref = unsafe { &*blocks[id as usize].get() };
+            if remap_record_in(
+                &mut ways,
+                b_ref.rip,
+                b_ref.context,
+                id,
+                meta_used,
+                |i| unsafe { &*blocks[i as usize].get() },
+                &gens,
+                0,
+                |cb| cb.checked == 1,
+            ) {
+                remap_overflow_set_in(&mut overflow, target_set);
+            }
+            if idx < 4 {
+                assert!(!remap_overflow_get_in(&overflow, target_set));
+            } else {
+                assert!(remap_overflow_get_in(&overflow, target_set), "5th distinct live key must set overflow bit");
+            }
+        }
+
+        // At least one of the 5 keys was evicted from `ways`; without overflow fallback it would miss.
+        let mut misses_without_overflow = 0usize;
+        for (idx, &rip) in rips.iter().enumerate() {
+            let expected_id = (idx + 1) as u32;
+            let bucket = lbucket(rip >> 12);
+            if current_at_in(
+                &mut ways,
+                false,
+                lheads[bucket],
+                rip,
+                context,
+                meta_used,
+                |i| unsafe { &*blocks[i as usize].get() },
+                &gens,
+                0,
+                |cb| cb.checked == 1,
+            )
+            .is_none()
+            {
+                misses_without_overflow += 1;
+            }
+            let hit = current_at_in(
+                &mut ways,
+                remap_overflow_get_in(&overflow, target_set),
+                lheads[bucket],
+                rip,
+                context,
+                meta_used,
+                |i| unsafe { &*blocks[i as usize].get() },
+                &gens,
+                0,
+                |cb| cb.checked == 1,
+            )
+            .expect("overflow-backed current_at must find all 5 live current keys");
+            assert_eq!(hit.rip, rip);
+            assert!(core::ptr::eq(hit, unsafe { &*blocks[expected_id as usize].get() }));
+        }
+        assert_eq!(misses_without_overflow, 1, "exactly one evicted key must rely on overflow fallback");
     }
 
     #[test]
