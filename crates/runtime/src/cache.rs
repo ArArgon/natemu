@@ -382,27 +382,27 @@ fn remap_record(b: &Block, id: u32) {
     }
 }
 fn remap_check(rip: u64, context: u64, gpa0: u64) -> bool {
-    let base = remap_set_idx(rip, context) * area::REMAP_INDEX_WAYS;
-    let page0 = gpa0 & !0xfff;
-    let meta_used = control().meta_used;
-    for w in 0..area::REMAP_INDEX_WAYS {
-        let cur = unsafe { remap_index(base + w).read() };
-        if cur == 0 || (u64::from(cur) << 4) >= meta_used {
-            continue;
-        }
-        let b = block_by_id(cur);
-        if state_acquire(b) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
-            && b.flags & (DEAD | TRANSLATION | area::INTERPRETED | STEP) == 0
-            && b.rip == rip
-            && b.context == context
-            && b.source_gpa[0] != page0
-            && gens_live(b)
-        {
-            unsafe { remap_index(base + w).write(0) };
-            return true;
-        }
-    }
-    false
+    let set_idx = remap_set_idx(rip, context);
+    let base = set_idx * area::REMAP_INDEX_WAYS;
+    let (meta_used, blocks, gen_wrapped) = {
+        let c = control();
+        (c.meta_used, c.blocks as usize, c.gen_wrapped)
+    };
+    let ways = unsafe { core::slice::from_raw_parts_mut(remap_index(base), area::REMAP_INDEX_WAYS) };
+    let idx = unsafe { core::slice::from_raw_parts(index(0), blocks) };
+    crate::cache_s1::remap_check_in(
+        ways,
+        remap_overflow_get(set_idx),
+        idx,
+        rip,
+        context,
+        gpa0,
+        meta_used,
+        |meta| record_id(u64::from(meta)),
+        block_by_id,
+        page_gens(),
+        gen_wrapped,
+    )
 }
 fn index(n: usize) -> *mut u32 {
     lookup_area::<u32>(area::INDEX).wrapping_add(n)
@@ -1293,35 +1293,20 @@ pub fn has_lookup_candidate(rip: u64, gpa0: u64, context: u64) -> bool {
     }
     let set_idx = remap_set_idx(rip, context);
     let base = set_idx * area::REMAP_INDEX_WAYS;
-    let meta_used = control().meta_used;
-    for w in 0..area::REMAP_INDEX_WAYS {
-        let id = unsafe { remap_index(base + w).read() };
-        if id != 0 && (u64::from(id) << 4) < meta_used && matches(id) {
-            return true;
-        }
-    }
-    if remap_overflow_get(set_idx) {
-        let h = lbucket(rip >> 12);
-        let mut cur = unsafe { lhead(h).read() };
-        while cur != 0 {
-            let b = block_by_id(cur);
-            let st = state_acquire(b);
-            if st & (BLOCK_READY | BLOCK_DEAD) == 0 {
-                break;
-            }
-            if st & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
-                && b.flags & (DEAD | TRANSLATION | area::INTERPRETED) == 0
-                && b.rip == rip
-                && b.context == context
-            {
-                return true;
-            }
-            let pages = lpages(b);
-            let k = usize::from(lbucket(pages[0]) != h);
-            cur = b.lnext[k];
-        }
-    }
-    false
+    let (meta_used, blocks) = {
+        let c = control();
+        (c.meta_used, c.blocks as usize)
+    };
+    let ways = unsafe { core::slice::from_raw_parts(remap_index(base), area::REMAP_INDEX_WAYS) };
+    let idx = unsafe { core::slice::from_raw_parts(index(0), blocks) };
+    crate::cache_s1::has_lookup_candidate_remap_in(
+        ways,
+        remap_overflow_get(set_idx),
+        idx,
+        meta_used,
+        |meta| record_id(u64::from(meta)),
+        matches,
+    )
 }
 /// Unified `shared::Table` executable lookup for `(rip, context, gpa0, flags0)`, lazily resolving page 1 via `page1`.
 pub fn lookup(
@@ -1701,7 +1686,6 @@ pub fn place(
     if placed_epoch != missed {
         return PlaceOutcome::Flushed;
     }
-    let c = control();
     let size = placed_size(h);
     // Perf chunk 10: a template keeps its guest-RIP relocations (packed after its sites); one that cannot be packed is none.
     let reloc = |i: u32| unsafe {
@@ -1715,7 +1699,7 @@ pub fn place(
             .filter_map(move |i| pack_placed(&reloc(i), size)?)
     };
     let relocatable = relocatable
-        && c.reuse != REUSE_OFF
+        && control().reuse != REUSE_OFF
         && h.relocs_count <= MAX_RELOCS
         && (0..h.relocs_count)
             .all(|i| pack_placed(&reloc(i), size).is_some());
@@ -1739,7 +1723,7 @@ pub fn place(
     let mut record = Block {
         rip: h.guest_rip,
         context,
-        checked: c.epoch,
+        checked: control().epoch,
         source_gpa,
         next: [0; 2],
         lnext: [0; 2],
@@ -2604,7 +2588,6 @@ pub fn copy(
     {
         return Ok(PlaceOutcome::Stale);
     }
-    let c = control();
     if b.flags & PIC != 0 {
         return Err(natemu_abi::execution::refusal::PLACE); // a translation is shared, not copied
     }
@@ -2659,7 +2642,7 @@ pub fn copy(
     }
     let mut record = Block {
         rip,
-        checked: c.epoch,
+        checked: control().epoch,
         source_gpa,
         next: [0; 2],
         lnext: [0; 2],
@@ -2731,7 +2714,6 @@ pub fn copy_pooled(
     if placed_epoch != missed {
         return Ok(PlaceOutcome::Flushed);
     }
-    let c = control();
     let head = e.code.get(..4).map_or(u32::MAX, |w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
     let len = if head % 4 == 0 && (head as usize) <= e.code.len() {
         head as usize
@@ -2780,7 +2762,7 @@ pub fn copy_pooled(
     let mut record = Block {
         rip,
         context,
-        checked: c.epoch,
+        checked: control().epoch,
         source_gpa,
         next: [0; 2],
         lnext: [0; 2],
@@ -2975,22 +2957,24 @@ unsafe fn file_unready(
     tail_bytes: usize,
     extra: usize,
 ) -> Option<u32> {
-    let c = control();
-    let meta = c
-        .meta_used
-        .max(area::FIRST_RECORD_OFFSET)
-        .next_multiple_of(area::RECORD_ALIGN);
-    let meta_end = meta + (size_of::<Block>() + tail_bytes + extra) as u64;
-    if meta_end > area::META_BYTES as u64 || c.blocks as usize >= area::MAX_BLOCKS {
-        c.full[if meta_end > area::META_BYTES as u64 {
-            1
-        } else {
-            2
-        }] += 1;
-        return None;
-    }
+    let (meta, meta_end, n, hot_used) = {
+        let c = control();
+        let meta = c
+            .meta_used
+            .max(area::FIRST_RECORD_OFFSET)
+            .next_multiple_of(area::RECORD_ALIGN);
+        let meta_end = meta + (size_of::<Block>() + tail_bytes + extra) as u64;
+        if meta_end > area::META_BYTES as u64 || c.blocks as usize >= area::MAX_BLOCKS {
+            c.full[if meta_end > area::META_BYTES as u64 {
+                1
+            } else {
+                2
+            }] += 1;
+            return None;
+        }
+        (meta, meta_end, c.blocks as usize, c.seg.hot_used as u32)
+    };
     let id = record_id(meta);
-    let n = c.blocks as usize;
     unsafe {
         let at = (area::META_VA + meta) as *mut Block;
         // Compute page chain links before writing `at`, and publish `PAGE_BLOCKS` only after `at` is initialized.
@@ -3012,7 +2996,7 @@ unsafe fn file_unready(
             number: n as u32,
             next,
             lnext: [0; 2],
-            hot: if record.hot_size != 0 { record.hot } else { c.seg.hot_used as u32 },
+            hot: if record.hot_size != 0 { record.hot } else { hot_used },
             flags: record.flags | off_flags,
             state: area::BLOCK_UNREADY,
             ..record
@@ -3030,12 +3014,13 @@ unsafe fn file_unready(
             }
         }
         if current {
-            mark_regions(&mut c.regions, &*at);
+            mark_regions(&mut control().regions, &*at);
             if record.flags & LARGE != 0 {
                 mark_large(&*at);
             }
         }
         index(n).write(meta as u32);
+        let c = control();
         (c.meta_used, c.blocks) = (meta_end, n as u64 + 1);
         Some(id)
     }
@@ -4413,11 +4398,12 @@ fn large_held(c: &Control, r: u64) -> bool {
 pub fn invlpg(address: u64) -> Option<u64> {
     // Page-currency plan: the record of fetch-walk results loses the entries of the page and of its 2 MiB region, both classes.
     crate::execution::page_record::invalidated(address);
-    let c = control();
     let r = address >> 21;
-    let held = |regions: &[u64; 16]| {
+    let in_regions = {
+        let c = control();
+        c.invlpg_serial = c.invlpg_serial.wrapping_add(1);
         let (w, bit) = region(r);
-        regions[w] & bit != 0
+        c.regions[w] & bit != 0
     };
     let mut undone = Some(0);
     // (Each block cut gives up its own non-local inbound links: the lists replace the scan of every record.)
@@ -4430,14 +4416,14 @@ pub fn invlpg(address: u64) -> Option<u64> {
             check_inbound(id, false);
         }
     };
-    if held(&c.regions) {
+    if in_regions {
         on_linear_page(address >> 12, &mut cut);
     }
     // Frame-keyed plan step 1b: the L1 entries of shared translations entered at the page or region. Plan 8.2: the code
     // TLB's entries of the page or region.
     tl1_invalidate(address);
     ctlb_invalidate(address);
-    if large_held(c, r) {
+    if large_held(control(), r) {
         for page in r << 9..(r + 1) << 9 {
             on_linear_page(page, |id| {
                 if block_by_id(id).flags & LARGE != 0 {

@@ -271,7 +271,7 @@ unsafe fn find(s: &mut State) -> Option<&'static Block> {
 unsafe fn find_from(
     s: &mut State,
     after_system: bool,
-    mut carry_walks: Option<(u64, u64, u64, u64, u64, WalkCache)>,
+    mut carry_walks: Option<(u64, u64, u64, u64, u64, u64, WalkCache)>,
 ) -> Option<&'static Block> {
     let mut flushed = false;
     #[cfg(feature = "perf")]
@@ -338,16 +338,19 @@ unsafe fn find_from(
         let context = s.cpu.code_context();
         cache::select_l1(context);
         let missed = s.generation;
-        let tlb_epoch = cache::control().epoch;
+        let (tlb_epoch, invlpg_serial) = {
+            let c = cache::control();
+            (c.epoch, c.invlpg_serial)
+        };
         let mut walks = carry_walks
             .take()
-            .filter(|&(r, c, cr3, g, ep, _)| {
+            .filter(|&(r, c, cr3, g, ep, inv, _)| {
                 crate::cache_s1::carry_walk_current(
-                    (r, c, cr3, g, ep),
-                    (s.cpu.rip, context, s.cpu.cr3, missed, tlb_epoch),
+                    (r, c, cr3, g, ep, inv),
+                    (s.cpu.rip, context, s.cpu.cr3, missed, tlb_epoch, invlpg_serial),
                 )
             })
-            .map_or_else(WalkCache::new, |(_, _, _, _, _, w)| w);
+            .map_or_else(WalkCache::new, |(_, _, _, _, _, _, w)| w);
         let p = crate::perf::enter(crate::perf::LOOKUP);
         let found = if s.cpu.rip == s.stop_at {
             None
@@ -1167,7 +1170,11 @@ unsafe fn sys_commit(s: &mut State, frame: &NativeFrame, rip: u64, i: System, ra
         })
     else {
         declined(s, rip, SysFastDecline::After);
-        unsafe { after_system(ran, generation, Some((s.cpu.rip, context, s.cpu.cr3, s.generation, cache::control().epoch, walks))) }
+        let (tlb_epoch, invlpg_serial) = {
+            let c = cache::control();
+            (c.epoch, c.invlpg_serial)
+        };
+        unsafe { after_system(ran, generation, Some((s.cpu.rip, context, s.cpu.cr3, s.generation, tlb_epoch, invlpg_serial, walks))) }
     };
     let target_id = cache::id_of(target);
     s.l2_hits += 1;
@@ -1471,7 +1478,7 @@ fn declined(s: &State, rip: u64, reason: SysFastDecline) {
 unsafe fn after_system(
     ran: Option<u32>,
     generation: u64,
-    walks: Option<(u64, u64, u64, u64, u64, WalkCache)>,
+    walks: Option<(u64, u64, u64, u64, u64, u64, WalkCache)>,
 ) -> ! {
     let mut s = unsafe { load() };
     let found = unsafe { find_from(&mut s, true, walks) };
@@ -1508,9 +1515,24 @@ impl WalkCache {
         if cfg!(feature = "page-study") { who } else { 0 }
     }
     #[cfg(feature = "page-study")]
+    fn sample_with<T>(who: usize, f: impl FnOnce() -> T) -> T {
+        if who == natemu_abi::page_study::REVAL {
+            let p = crate::perf::enter(crate::perf::REVALIDATE);
+            let r = f();
+            crate::perf::leave(p);
+            r
+        } else {
+            f()
+        }
+    }
+    #[cfg(feature = "page-study")]
     fn peek_first_study(&mut self, s: &mut State, va: u64) -> Result<(u64, u32), [u64; 3]> {
         self.first_sample
-            .get_or_insert_with(|| page_study::walk_once(s, va))
+            .get_or_insert_with(|| {
+                Self::sample_with(natemu_abi::page_study::REVAL, || {
+                    page_study::walk_once(s, va, natemu_abi::page_study::REVAL)
+                })
+            })
             .result
     }
     fn get_first(&mut self, s: &mut State, va: u64, who: usize) -> Result<(u64, u32), [u64; 3]> {
@@ -1520,15 +1542,28 @@ impl WalkCache {
             if let Some(r) = self.first[slot] {
                 return r;
             }
-            let sample = self
-                .first_sample
-                .get_or_insert_with(|| page_study::walk_once(s, va));
+            let sample = self.first_sample.get_or_insert_with(|| {
+                Self::sample_with(who, || page_study::walk_once(s, va, who))
+            });
             let r = page_study::commit_walk(s, sample, who);
             self.first[slot] = Some(r);
             return r;
         }
         #[cfg(not(feature = "page-study"))]
-        *self.first[Self::slot(who)].get_or_insert_with(|| page_translation(s, va, who))
+        {
+            let slot = Self::slot(who);
+            if let Some(r) = self.first[slot] {
+                return r;
+            }
+            let p = (who == natemu_abi::page_study::REVAL)
+                .then(|| crate::perf::enter(crate::perf::REVALIDATE));
+            let r = page_translation(s, va, who);
+            if let Some(p) = p {
+                crate::perf::leave(p);
+            }
+            self.first[slot] = Some(r);
+            r
+        }
     }
     fn get_second(&mut self, s: &mut State, va: u64, who: usize) -> Result<(u64, u32), [u64; 3]> {
         #[cfg(feature = "page-study")]
@@ -1537,41 +1572,37 @@ impl WalkCache {
             if let Some(r) = self.second[slot] {
                 return r;
             }
-            let sample = self
-                .second_sample
-                .get_or_insert_with(|| page_study::walk_once(s, va));
+            let sample = self.second_sample.get_or_insert_with(|| {
+                Self::sample_with(who, || page_study::walk_once(s, va, who))
+            });
             let r = page_study::commit_walk(s, sample, who);
             self.second[slot] = Some(r);
             return r;
         }
         #[cfg(not(feature = "page-study"))]
-        *self.second[Self::slot(who)].get_or_insert_with(|| page_translation(s, va, who))
+        {
+            let slot = Self::slot(who);
+            if let Some(r) = self.second[slot] {
+                return r;
+            }
+            let p = (who == natemu_abi::page_study::REVAL)
+                .then(|| crate::perf::enter(crate::perf::REVALIDATE));
+            let r = page_translation(s, va, who);
+            if let Some(p) = p {
+                crate::perf::leave(p);
+            }
+            self.second[slot] = Some(r);
+            r
+        }
     }
     fn reval_first(&mut self, s: &mut State, va: u64) -> Result<(u64, u32), [u64; 3]> {
-        let p = crate::perf::enter(crate::perf::REVALIDATE);
-        let r = self.get_first(s, va, natemu_abi::page_study::REVAL);
-        crate::perf::leave(p);
-        r
+        self.get_first(s, va, natemu_abi::page_study::REVAL)
     }
     fn reval_second(&mut self, s: &mut State, va: u64) -> Result<(u64, u32), [u64; 3]> {
-        let p = crate::perf::enter(crate::perf::REVALIDATE);
-        let r = self.get_second(s, va, natemu_abi::page_study::REVAL);
-        crate::perf::leave(p);
-        r
+        self.get_second(s, va, natemu_abi::page_study::REVAL)
     }
     fn cached_second(&self) -> Option<Result<(u64, u32), [u64; 3]>> {
         self.second[Self::slot(natemu_abi::page_study::REVAL)]
-    }
-}
-#[cfg(feature = "page-study")]
-impl Drop for WalkCache {
-    fn drop(&mut self) {
-        if let Some(sample) = self.first_sample.as_mut() {
-            page_study::account_abandoned(sample);
-        }
-        if let Some(sample) = self.second_sample.as_mut() {
-            page_study::account_abandoned(sample);
-        }
     }
 }
 
@@ -5222,12 +5253,16 @@ unsafe fn aborted(f: &NativeFrame) -> ! {
             object::kind::X87GUESS => {
                 let (word, bit) = natemu_abi::execution::cache::x87_varied_bit(cache::running_rip(b));
                 bank_at(&mut s, f, b, &site);
-                let origin = if b.flags & cache::TAIL_FLAG != 0 {
+                let in_tail = b.flags & cache::TAIL_FLAG != 0;
+                let origin = if in_tail {
                     cache::tail_origin(b)
                 } else {
                     b
                 };
                 let retire_id = (origin.flags & (cache::DEAD | cache::STEP) == 0).then(|| cache::id_of(origin));
+                if in_tail && retire_id.is_some() {
+                    cache::control().tails[tail::X87_GUESS] += 1;
+                }
                 x87_guess_miss(s, word, bit, retire_id)
             }
             // (Resumed, when a walk was contended, at the `brk` that came here or at the stub's first word, never at the

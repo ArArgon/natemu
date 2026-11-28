@@ -1867,6 +1867,8 @@ pub mod cache {
         pub retired_test_origin: u64,
         /// `PAGE_GENS` values sampled after `mark`/`drop_writable` and before guest byte reads (`fetch_page`).
         pub fetch_gen: [u32; 2],
+        /// Monotonic single-page invalidation serial bumped by `cache::invlpg` to invalidate carried walk caches.
+        pub invlpg_serial: u64,
     }
     /// Minimum non-global CR3 loads before low-CR3 plain links can activate (keeps bare-metal guard tests deterministic).
     pub const LOW_CR3_WARMUP: u64 = 8;
@@ -2052,7 +2054,9 @@ pub mod cache {
         pub const FP_RERUN: usize = 16;
         /// Of the targeted REP self-exits, those after the last element.
         pub const REP_LAST: usize = 17;
-        pub const COUNTS: usize = 18;
+        /// Relocated tails that trapped on an `X87GUESS` stub and retired their origin.
+        pub const X87_GUESS: usize = 18;
+        pub const COUNTS: usize = 19;
     }
     /// A segment of the code area while splitting (hot/cold layout): its hot zone (the dense hot copies, from the segment's
     /// start) and then the whole code of its blocks, up to the segment's end; every word of one is within a `tbz`'s reach (32

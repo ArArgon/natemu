@@ -450,17 +450,18 @@ pub fn publish_record<'a>(
     }
 }
 
-/// Whether a handoff `WalkCache` captured at `(rip, context, cr3, generation, tlb_epoch)` remains current.
+/// Whether a handoff `WalkCache` captured at `(rip, context, cr3, generation, tlb_epoch, invlpg_serial)` remains current.
 #[inline(always)]
 pub const fn carry_walk_current(
-    carried: (u64, u64, u64, u64, u64),
-    current: (u64, u64, u64, u64, u64),
+    carried: (u64, u64, u64, u64, u64, u64),
+    current: (u64, u64, u64, u64, u64, u64),
 ) -> bool {
     carried.0 == current.0
         && carried.1 == current.1
         && carried.2 == current.2
         && carried.3 == current.3
         && carried.4 == current.4
+        && carried.5 == current.5
 }
 
 /// Outcome of checking a pooled entry's second-page walk, guest bytes, and flush currency.
@@ -472,8 +473,8 @@ pub enum PooledCurrency {
 }
 
 /// Verifies a pooled entry's second-page walk (if crossing), volatile guest prefix bytes, and post-walk/drain
-/// generation currency. Checks `generation` / `missed` immediately after `apply_second` BEFORE checking
-/// `fetch1_unmapped` or `same_bytes`, so a flush during second-page mark returns `Flushed` instead of `Refused(BYTES)`.
+/// generation currency. Checks `generation` / `missed` immediately after `apply_second` and again after
+/// `drain_generation` BEFORE checking `still_unmapped` or `bytes_ok`, so a pending flush takes precedence over `Refused(BYTES)`.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_pooled_bytes_and_currency<C>(
     ctx: &mut C,
@@ -499,12 +500,13 @@ pub fn verify_pooled_bytes_and_currency<C>(
             return PooledCurrency::Refused(why::BYTES);
         }
     }
-    if !same_bytes(ctx) {
-        return PooledCurrency::Refused(why::BYTES);
-    }
+    let bytes_ok = same_bytes(ctx);
     let gen_after_drain = drain_generation(ctx);
     if gen_after_drain != generation || gen_after_drain != missed {
         return PooledCurrency::Flushed;
+    }
+    if !bytes_ok {
+        return PooledCurrency::Refused(why::BYTES);
     }
     PooledCurrency::Proceed
 }
@@ -661,4 +663,81 @@ pub fn current_at_in<'a>(
         }
     }
     None
+}
+
+/// Checks `REMAP_INDEX` ways (clearing a matched way) and, when `overflowed` is true and no way matched,
+/// scans `index` backwards for a live ready executable block at `(rip, context)` whose `source_gpa[0] != gpa0 & !0xfff`.
+#[allow(clippy::too_many_arguments)]
+pub fn remap_check_in<'a>(
+    ways: &mut [u32],
+    overflowed: bool,
+    index: &[u32],
+    rip: u64,
+    context: u64,
+    gpa0: u64,
+    meta_used: u64,
+    meta_to_id: impl Fn(u32) -> u32,
+    block_by_id: impl Fn(u32) -> &'a Block,
+    gens: &[AtomicU32],
+    gen_wrapped: u64,
+) -> bool {
+    use natemu_abi::execution::cache::REMAP_INDEX_WAYS;
+    debug_assert_eq!(ways.len(), REMAP_INDEX_WAYS);
+    let page0 = gpa0 & !0xfff;
+    let is_remapped = |b: &Block| {
+        state_acquire(b) == BLOCK_READY
+            && b.flags & (DEAD | TRANSLATION | INTERPRETED | STEP) == 0
+            && b.rip == rip
+            && b.context == context
+            && b.source_gpa[0] != page0
+            && gens_live_in(gens, b, gen_wrapped)
+    };
+    for slot in ways.iter_mut() {
+        let cur = *slot;
+        if cur == 0 || (u64::from(cur) << 4) >= meta_used {
+            continue;
+        }
+        if is_remapped(block_by_id(cur)) {
+            *slot = 0;
+            return true;
+        }
+    }
+    if overflowed {
+        for &meta_off in index.iter().rev() {
+            let id = meta_to_id(meta_off);
+            if id != 0 && is_remapped(block_by_id(id)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Checks `REMAP_INDEX` ways and, when `overflowed` is true and no way matched, scans `index` backwards
+/// so post-`INVLPG` non-current records evicted from a full 4-way set still satisfy `has_lookup_candidate`.
+#[allow(clippy::too_many_arguments)]
+pub fn has_lookup_candidate_remap_in(
+    ways: &[u32],
+    overflowed: bool,
+    index: &[u32],
+    meta_used: u64,
+    meta_to_id: impl Fn(u32) -> u32,
+    matches: impl Fn(u32) -> bool,
+) -> bool {
+    use natemu_abi::execution::cache::REMAP_INDEX_WAYS;
+    debug_assert_eq!(ways.len(), REMAP_INDEX_WAYS);
+    for &id in ways {
+        if id != 0 && (u64::from(id) << 4) < meta_used && matches(id) {
+            return true;
+        }
+    }
+    if overflowed {
+        for &meta_off in index.iter().rev() {
+            let id = meta_to_id(meta_off);
+            if id != 0 && matches(id) {
+                return true;
+            }
+        }
+    }
+    false
 }

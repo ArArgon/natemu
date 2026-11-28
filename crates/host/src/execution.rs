@@ -8655,37 +8655,83 @@ mod tests {
         let cr3 = 0x10_0000;
         let generation = 42;
         let epoch_before = 7;
+        let invlpg_before = 11;
 
-        let mut carry_ok = Some((rip, context, cr3, generation, epoch_before, Ok::<(u64, u32), [u64; 3]>((0x5000, 0))));
-        let mut carry_err = Some((rip, context, cr3, generation, epoch_before, Err::<(u64, u32), [u64; 3]>([14, 0, rip])));
+        let mut carry_ok = Some((rip, context, cr3, generation, epoch_before, invlpg_before, Ok::<(u64, u32), [u64; 3]>((0x5000, 0))));
+        let mut carry_err = Some((rip, context, cr3, generation, epoch_before, invlpg_before, Err::<(u64, u32), [u64; 3]>([14, 0, rip])));
 
         assert!(carry_walk_current(
-            (rip, context, cr3, generation, epoch_before),
-            (rip, context, cr3, generation, epoch_before),
+            (rip, context, cr3, generation, epoch_before, invlpg_before),
+            (rip, context, cr3, generation, epoch_before, invlpg_before),
         ));
         let kept_ok = carry_ok
             .take()
-            .filter(|&(r, c, p, g, ep, _)| carry_walk_current((r, c, p, g, ep), (rip, context, cr3, generation, epoch_before)))
-            .map(|(_, _, _, _, _, w)| w);
+            .filter(|&(r, c, p, g, ep, inv, _)| {
+                carry_walk_current(
+                    (r, c, p, g, ep, inv),
+                    (rip, context, cr3, generation, epoch_before, invlpg_before),
+                )
+            })
+            .map(|(_, _, _, _, _, _, w)| w);
         assert_eq!(kept_ok, Some(Ok((0x5000, 0))));
 
-        // After `io_checkpoint` calls `tlb(s, true)`, `epoch` advances even when `(rip, context, cr3, generation)` match.
+        // After `io_checkpoint` calls `tlb(s, true)`, `epoch` advances even when `(rip, context, cr3, generation, invlpg_serial)` match.
         let epoch_after = epoch_before + 1;
         assert!(!carry_walk_current(
-            (rip, context, cr3, generation, epoch_before),
-            (rip, context, cr3, generation, epoch_after),
+            (rip, context, cr3, generation, epoch_before, invlpg_before),
+            (rip, context, cr3, generation, epoch_after, invlpg_before),
         ));
-        let mut carry_ok = Some((rip, context, cr3, generation, epoch_before, Ok::<(u64, u32), [u64; 3]>((0x5000, 0))));
+        let mut carry_ok = Some((rip, context, cr3, generation, epoch_before, invlpg_before, Ok::<(u64, u32), [u64; 3]>((0x5000, 0))));
         let discarded_ok = carry_ok
             .take()
-            .filter(|&(r, c, p, g, ep, _)| carry_walk_current((r, c, p, g, ep), (rip, context, cr3, generation, epoch_after)))
-            .map(|(_, _, _, _, _, w)| w);
+            .filter(|&(r, c, p, g, ep, inv, _)| {
+                carry_walk_current(
+                    (r, c, p, g, ep, inv),
+                    (rip, context, cr3, generation, epoch_after, invlpg_before),
+                )
+            })
+            .map(|(_, _, _, _, _, _, w)| w);
         let discarded_err = carry_err
             .take()
-            .filter(|&(r, c, p, g, ep, _)| carry_walk_current((r, c, p, g, ep), (rip, context, cr3, generation, epoch_after)))
-            .map(|(_, _, _, _, _, w)| w);
+            .filter(|&(r, c, p, g, ep, inv, _)| {
+                carry_walk_current(
+                    (r, c, p, g, ep, inv),
+                    (rip, context, cr3, generation, epoch_after, invlpg_before),
+                )
+            })
+            .map(|(_, _, _, _, _, _, w)| w);
         assert_eq!(discarded_ok, None, "cached page result must be discarded after tlb_epoch bump");
         assert_eq!(discarded_err, None, "cached fault must be discarded after tlb_epoch bump");
+
+        // After `cache::invlpg` bumps `invlpg_serial` (with unchanged `tlb_epoch`, `cr3`, `generation`, `rip`, `context`),
+        // both cached results and cached faults must also be discarded.
+        let invlpg_after = invlpg_before + 1;
+        assert!(!carry_walk_current(
+            (rip, context, cr3, generation, epoch_before, invlpg_before),
+            (rip, context, cr3, generation, epoch_before, invlpg_after),
+        ));
+        let mut carry_ok_inv = Some((rip, context, cr3, generation, epoch_before, invlpg_before, Ok::<(u64, u32), [u64; 3]>((0x5000, 0))));
+        let mut carry_err_inv = Some((rip, context, cr3, generation, epoch_before, invlpg_before, Err::<(u64, u32), [u64; 3]>([14, 0, rip])));
+        let discarded_ok_inv = carry_ok_inv
+            .take()
+            .filter(|&(r, c, p, g, ep, inv, _)| {
+                carry_walk_current(
+                    (r, c, p, g, ep, inv),
+                    (rip, context, cr3, generation, epoch_before, invlpg_after),
+                )
+            })
+            .map(|(_, _, _, _, _, _, w)| w);
+        let discarded_err_inv = carry_err_inv
+            .take()
+            .filter(|&(r, c, p, g, ep, inv, _)| {
+                carry_walk_current(
+                    (r, c, p, g, ep, inv),
+                    (rip, context, cr3, generation, epoch_before, invlpg_after),
+                )
+            })
+            .map(|(_, _, _, _, _, _, w)| w);
+        assert_eq!(discarded_ok_inv, None, "cached page result must be discarded after invlpg_serial bump");
+        assert_eq!(discarded_err_inv, None, "cached fault must be discarded after invlpg_serial bump");
     }
 
     #[test]
@@ -8735,8 +8781,9 @@ mod tests {
         );
         assert_eq!(out_unmapped, PooledCurrency::Flushed);
 
-        // When no flush occurred in `apply_second`, trailing-byte mismatch returns `Refused(BYTES)`,
-        // and a post-`same_bytes` `take_invalidations` flush returns `Flushed`.
+        // When no flush occurred in `apply_second`, trailing-byte mismatch with no drain flush returns `Refused(BYTES)`,
+        // while a post-`same_bytes` `take_invalidations` flush returns `Flushed` EVEN when `same_bytes` returned `false`
+        // (zero host translation requests).
         assert_eq!(
             verify_pooled_bytes_and_currency(
                 &mut (),
@@ -8751,6 +8798,23 @@ mod tests {
             ),
             PooledCurrency::Refused(cache::pool_refusal::BYTES),
         );
+        let mut combined_host_requests = 0u64;
+        let out_combined = verify_pooled_bytes_and_currency(
+            &mut (),
+            false,
+            false,
+            false,
+            generation,
+            missed,
+            |_| (generation, false),
+            |_| false,
+            |_| generation + 1,
+        );
+        assert_eq!(out_combined, PooledCurrency::Flushed);
+        if out_combined != PooledCurrency::Flushed {
+            combined_host_requests += 1;
+        }
+        assert_eq!(combined_host_requests, 0);
         assert_eq!(
             verify_pooled_bytes_and_currency(
                 &mut (),
@@ -8770,8 +8834,8 @@ mod tests {
     #[test]
     fn remap_index_overflow_and_no_duplicate_keys() {
         use super::runtime_cache_s1::{
-            current_at_in, lbucket, remap_overflow_get_in, remap_overflow_set_in, remap_record_in,
-            remap_set_idx,
+            current_at_in, has_lookup_candidate_remap_in, lbucket, remap_check_in,
+            remap_overflow_get_in, remap_overflow_set_in, remap_record_in, remap_set_idx,
         };
         use std::cell::UnsafeCell;
 
@@ -8875,6 +8939,7 @@ mod tests {
 
         // At least one of the 5 keys was evicted from `ways`; without overflow fallback it would miss.
         let mut misses_without_overflow = 0usize;
+        let mut evicted_key = None;
         for (idx, &rip) in rips.iter().enumerate() {
             let expected_id = (idx + 1) as u32;
             let bucket = lbucket(rip >> 12);
@@ -8893,6 +8958,7 @@ mod tests {
             .is_none()
             {
                 misses_without_overflow += 1;
+                evicted_key = Some((rip, expected_id));
             }
             let hit = current_at_in(
                 &mut ways,
@@ -8911,6 +8977,97 @@ mod tests {
             assert!(core::ptr::eq(hit, unsafe { &*blocks[expected_id as usize].get() }));
         }
         assert_eq!(misses_without_overflow, 1, "exactly one evicted key must rely on overflow fallback");
+
+        // Post-INVLPG evicted non-current record + frame remap:
+        // Simulate `invlpg` clearing `checked = 0` and dropping the non-current block from `lheads[bucket]`,
+        // then translating `(evicted_rip, context)` at a new physical frame `new_gpa0 != 1 << 12`.
+        let (evicted_rip, evicted_id) = evicted_key.unwrap();
+        blocks[evicted_id as usize].get_mut().checked = 0;
+        lheads[lbucket(evicted_rip >> 12)] = 0;
+        let index: Vec<u32> = (1u32..=5).map(|id| id << 4).collect();
+        let new_gpa0 = 9u64 << 12;
+        let overflowed = remap_overflow_get_in(&overflow, target_set);
+        assert!(overflowed);
+        assert!(
+            current_at_in(
+                &mut ways,
+                overflowed,
+                0,
+                evicted_rip,
+                context,
+                meta_used,
+                |i| unsafe { &*blocks[i as usize].get() },
+                &gens,
+                0,
+                |cb| cb.checked == 1,
+            )
+            .is_none(),
+            "post-INVLPG non-current block must miss current_at"
+        );
+        let matches_candidate = |id: u32| {
+            let b = unsafe { &*blocks[id as usize].get() };
+            super::runtime_cache_s1::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD)
+                == cache::BLOCK_READY
+                && b.flags & (cache::DEAD | cache::TRANSLATION | cache::INTERPRETED) == 0
+                && b.rip == evicted_rip
+                && b.context == context
+        };
+        assert!(
+            !has_lookup_candidate_remap_in(&ways, false, &index, meta_used, |m| m >> 4, matches_candidate),
+            "evicted non-current block must not match REMAP_INDEX ways alone"
+        );
+        assert!(
+            has_lookup_candidate_remap_in(&ways, overflowed, &index, meta_used, |m| m >> 4, matches_candidate),
+            "overflow INDEX scan must find evicted post-INVLPG non-current block in has_lookup_candidate"
+        );
+        assert!(
+            !remap_check_in(
+                &mut ways,
+                false,
+                &index,
+                evicted_rip,
+                context,
+                new_gpa0,
+                meta_used,
+                |m| m >> 4,
+                |i| unsafe { &*blocks[i as usize].get() },
+                &gens,
+                0,
+            ),
+            "evicted non-current block must not match REMAP_INDEX ways alone in remap_check"
+        );
+        assert!(
+            !remap_check_in(
+                &mut ways,
+                overflowed,
+                &index,
+                evicted_rip,
+                context,
+                1u64 << 12,
+                meta_used,
+                |m| m >> 4,
+                |i| unsafe { &*blocks[i as usize].get() },
+                &gens,
+                0,
+            ),
+            "unchanged gpa0 must not report a remap"
+        );
+        assert!(
+            remap_check_in(
+                &mut ways,
+                overflowed,
+                &index,
+                evicted_rip,
+                context,
+                new_gpa0,
+                meta_used,
+                |m| m >> 4,
+                |i| unsafe { &*blocks[i as usize].get() },
+                &gens,
+                0,
+            ),
+            "overflow INDEX scan must detect frame remap on evicted post-INVLPG non-current block"
+        );
     }
 
     #[test]

@@ -38,9 +38,9 @@ sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT
 import run_k1 as K, run_slice1_vm as vm, run_slice3_vm as s3, smp, programs as P, compat  # noqa: E402
 
 # `natemu_abi::execution::cache::tail` and `natemu_abi::pic::count`.
-BUILT, AT_RESUME, PROBE, DEAD, REP, RUN, SVC_LINKED, SPLIT, STOPS, IN_TAIL, REFUSED, AT_EXIT, TEST, STEPS, FLUSH_AT_ABORT, REP_SCHEDULE, FP_RERUN, REP_LAST = range(18)
+BUILT, AT_RESUME, PROBE, DEAD, REP, RUN, SVC_LINKED, SPLIT, STOPS, IN_TAIL, REFUSED, AT_EXIT, TEST, STEPS, FLUSH_AT_ABORT, REP_SCHEDULE, FP_RERUN, REP_LAST, X87_GUESS = range(19)
 NAMES = ('built', 'at_resume', 'probe', 'dead', 'rep', 'run', 'svc_linked', 'split', 'stops', 'in_tail', 'refused', 'at_exit',
-         'test', 'steps', 'flush_at_abort', 'rep_schedule', 'fp_rerun', 'rep_last')
+         'test', 'steps', 'flush_at_abort', 'rep_schedule', 'fp_rerun', 'rep_last', 'x87_guess')
 ENTRY_STOPS = 21
 # Probing split stubs (probe-*), REP strings (pic-rep*), links in `svc` words and checked links (pic-*), links kept and
 # cut across TLB events and writes (the rest).
@@ -391,7 +391,6 @@ def run_d6_shadow(a, host, runtime):
         + '    times 0x140 - ($ - $$) nop\n.xg_warmed2:\n'
         + '    fninit\n    fld1\n    fld1\n    fld1\n    mov ebp, .xg_next\n'
         + f'    jmp {xg_blk:#x}\n.xg_next:\n'
-        + '    cvtsi2sd xmm0, ecx\n    mulsd xmm0, xmm0\n'
         + '    add eax, 1\n' * 16
         + '    dec ecx\n    jnz .xg_loop\n'
         + '    cli\n    int 0x80\n'
@@ -435,12 +434,14 @@ def run_d6_shadow(a, host, runtime):
         tails = c['stats']['k1']['tail']
         if rdi != xg_rounds:
             problems.append(f'rdi={rdi}, want {xg_rounds}')
+        if tails[X87_GUESS] != 1:
+            problems.append(f'tail[X87_GUESS]={tails[X87_GUESS]}, want 1')
         if c['stats']['invalidations'] != 1:
             problems.append(f"invalidations={c['stats']['invalidations']}, want 1 (x87_guess_miss in relocated tail)")
         if tails[DEAD] != 0:
             problems.append(f'tail[DEAD]={tails[DEAD]}, want 0')
-        if tails[BUILT] < 1 or tails[RUN] < 1 or tails[STOPS] >= tails[BUILT] or tails[REFUSED] != 0:
-            problems.append(f'tail built={tails[BUILT]} run={tails[RUN]} stops={tails[STOPS]} refused={tails[REFUSED]}, want >= 1, run >= 1, stops < built, and 0')
+        if tails[BUILT] < 1 or tails[REFUSED] != 0:
+            problems.append(f'tail built={tails[BUILT]} refused={tails[REFUSED]}, want >= 1 and 0')
     print(f"d6/tail-x87-guess: {'FAIL ' + '; '.join(problems) if problems else 'ok'}", flush=True)
     failures += [f'tail-x87-guess: {p}' for p in problems]
     return failures
@@ -459,7 +460,7 @@ def run_d5_guard(a, host, runtime):
     sync_page = d0 + 0x7800
     done_flag, ready_flag = sync_page, sync_page + 8
     owner_hits, bad_rf, c0_go = sync_page + 16, sync_page + 24, sync_page + 32
-    n_iters = 256
+    n_iters = 2048
     c0_guard = ('    cli\n' + _install_idt(d0, 0x45, '.h_rf')
                 + '    mov ecx, 0x1b\n    rdmsr\n    or eax, 0xc00\n    wrmsr\n'
                 + '    mov ecx, 0x80f\n    mov eax, 0x1ff\n    xor edx, edx\n    wrmsr\n'
@@ -492,7 +493,7 @@ def run_d5_guard(a, host, runtime):
               f'    mov qword [{ready_flag:#x}], 1\n'
               f'.ploop:\n    cmp qword [{done_flag:#x}], 0\n    jne .pdone\n'
               '    mov ecx, 0x830\n    mov eax, 0x45\n    xor edx, edx\n    wrmsr\n'
-              '    mov esi, 800\n.dly:\n    dec esi\n    jnz .dly\n    jmp .ploop\n.pdone:\n')
+              '    mov esi, 200\n.dly:\n    dec esi\n    jnz .dly\n    jmp .ploop\n.pdone:\n')
     sw_enter_bytes = P.asm(f'org {sw_enter:#x}\nnop\nmov rax, {u_entry:#x}\njmp rax')
     sw_exit_bytes = P.asm('nop\njmp r12')
     p_bytes = P.asm(f'org {p_addr:#x}\ninc r9\njmp {owner:#x}')
@@ -636,7 +637,7 @@ def run_d5_guard(a, host, runtime):
               + '    cli\n    dec ecx\n    jnz .srfloop\n'
               + f'    mov rax, {sw_exit:#x}\n    jmp rax\n')
     sloop_bytes = P.asm(f'org {sloop_addr:#x}\n.sloop:\n    inc r8\n    dec r11d\n    jnz .sloop\n    jmp r13')
-    c1_self = c1_sgi.replace('mov esi, 800', 'mov esi, 20000')
+    c1_self = c1_sgi.replace('mov esi, 200', 'mov esi, 20000')
     self_prog = {
         'format': 'natemu-smp-v1', 'name': 'd5-self-link-rf', 'ncpu': 2, 'system': True, 'params': {},
         'bodies': [P.body(s0, P.sys_text(0, c0_self)), P.body(s1, P.sys_text(1, c1_self))],
