@@ -165,17 +165,28 @@ Base: M1's commit on `main`. Work line `p2-store`. Behaviour unchanged. Tripwire
 Each step's design is reviewed before its code (Fable or Astra), its code by a model other than its author; tripwire and
 smoke per batch.
 
-### S1 One table, find and execute (D1, D2, R7) — about 700 lines
+### S1 One table, find and execute (D1, D2, R7) — done
 
 - **Work:** `fkeys`' storage becomes `shared::Table`'s (one instance per vCPU in its lookup area) under a remixed hash;
   template and execute matches separate (full RIP for absolute code; both frames for crossing code; alias, canonicality
   and compat32 checks for PIC); blocks named by record offset (0 reserved, 16-byte aligned); P1's private link records by record
   offset; deletion replaced by generations; a record published only after relocation, code synchronization, sites and
   the final page check, with a readiness word a reader checks.
-- **Files:** `crates/abi/src/fkeys.rs`, `crates/abi/src/shared.rs`, `crates/runtime/src/cache.rs` (`file`, `template`,
-  `copy`, `copy_pooled`, `share`, lookup), `crates/runtime/src/execution.rs` (`find_from`, `miss_fast`, `reused`).
-- **Tests:** the merged `fkeys`/`shared` unit tests; K1's frame-keyed programs; mutations caught: execute on a template
-  match, a skipped generation check, a record readable before it is ready; a hash-collision unit test.
+- **Commit:** `da3adf70` (`da3adf7051500057ec4839a50637a6476de2528b`) on `p2-store` (ABI `MODE = 36`,
+  `LOOKUP_BYTES = 124 MiB`, `REMAP_INDEX` tagged `u64` `32,768 × 4`, `REQUEST_CHECK_TRANSLATE`, `MovedBucket` O(1)
+  removal/shrink, monotonic `sys_l2_dropped` across `cache::reset()`, exact `mapping_frames`, non-crossing
+  `execute_match` fast return).
+- **Files:** `crates/abi/src/execution.rs`, `crates/abi/src/fkeys.rs`, `crates/host/src/execution.rs`,
+  `crates/runtime/src/cache.rs`, `crates/runtime/src/cache_s1.rs`, `crates/runtime/src/execution.rs` (plus
+  `crates/runtime/src/execution/{fault_around,page_record,page_study,segments}.rs`, `crates/driver/src/drivers/program.rs`,
+  `tests/smp/{run_slice3_vm,test_slice3_vm}.py`, `tests/system/{run_k1,run_stop}.py`).
+- **Tests (`tools/natemu-test`, all on `da3adf70`):**
+  - `--tier smoke` on M2 Max (`20261128-135831-db31`, `14m 03s`): `29337 passed, 883 skipped, 8352 deselected, 4 excluded, 9 not-runnable, 5 known-bug-passed` (`0` failed).
+  - Targeted verification: `tests/system -k "k1-c1 or k1-relink-stale or k1-mixed or relink or shared-stop-d5 or shared-stop-d6"` (`20261128-134852-6191`, `378 passed`), `tests/smp --tier smoke` (`20261128-135116-d056`, `8546 passed`), `tests/faults -k "probes and 1"` (`20261128-135511-556e`, `45 passed`, `77.75 s`), plus 24/24 `cargo check` configs and Rust/Python unit tests (`natemu-abi` 238, `natemu` execution 88, `natemu-host` 19).
+- **Mac mini M4 Tripwire & S2 Baselines at `da3adf70` (Nov 28, 2026):**
+  - `desktop-kde-profile` (`20261128-140236-5a32`): `boot 1 = 157.46 s`, `idle_desktop_s = 27.04 s`, `cpu_ns = 150.1 s`, `lookup = 9.81 s`, `relink = 2.09 s`, `abort - shadow = -6,364` (recovered `-4.99 s` wall, `-3.88 s` idle, `-2.82 s` lookup from `39970cc8`; residual `+3.95 s` wall / `+0.25 s` idle vs M2 `911e5009` reflects S1 R4/R7 `PAGE_GENS`, `state_acquire`, and `shared::Table` lookup primitives).
+  - Protected S2 Decision baselines (`keep`): `guest-build` (`20261128-140537-6033`: `total_s = 14.486 s`, pass 1 `6.814 s`, pass 2 `5.343 s`, `cold_exits = 53`) and `desktop-kde-browser-profile` (`20261128-140614-72ce`: `boot 1 = 305.85 s`, `idle_desktop_s = 27.15 s`, `app-chromium-1 = 8.46 s`, `app-chromium-2 = 4.39 s`, `app-firefox-1 = 10.36 s`, `app-firefox-2 = 5.68 s`, `Speedometer = 2.75 ± 0.57`, `cpu_ns = 584.6 s`).
+- **Reviews:** `gpt-6.2-astra` via `codex exec` (final confirming reviews `514616ce` on `39970cc8` and `57ab5129` on `da3adf70` returned `APPROVE`, zero P0/P1 defects).
 
 ### S2 One link rule (D3) — about 400 lines
 
