@@ -953,10 +953,11 @@ pub mod cache {
     pub const SYS_L2: usize = WRITERS + crate::writers::BYTES;
     pub const SYS_L2_ENTRIES: usize = 1 << 12;
     pub const SYS_L2_MAX: usize = SYS_L2_ENTRIES / 2;
-    /// 4-way direct-mapped `(rip, context) -> record_id` index (`16,384` `u32` slots = `64 KiB`) inside the remaining
-    /// alignment padding before [`DL1`], used on full-path misses to preserve `Control::remapped` when `gpa0` changed.
+    /// 4-way direct-mapped `(rip, context) -> record_id` index (`262,144` `u32` slots = `1 MiB`) inside the remaining
+    /// alignment padding before [`DL1`], serving both O(1) walk-free `cache::current_at` and `remap_check` on full-path
+    /// misses (to preserve `Control::remapped` when `gpa0` changed).
     pub const REMAP_INDEX: usize = SYS_L2 + 16 * SYS_L2_ENTRIES;
-    pub const REMAP_INDEX_SETS: usize = 1 << 12;
+    pub const REMAP_INDEX_SETS: usize = 1 << 16;
     pub const REMAP_INDEX_WAYS: usize = 4;
     pub const REMAP_INDEX_ENTRIES: usize = REMAP_INDEX_SETS * REMAP_INDEX_WAYS;
     pub const DL1: usize = (REMAP_INDEX + 4 * REMAP_INDEX_ENTRIES).next_multiple_of(BLOCK);
@@ -990,7 +991,7 @@ pub mod cache {
     /// page whose bit is clear has no such entry to empty.
     pub const TL1_PAGES: usize = (PAGE_GENS + PAGE_GENS_BYTES).next_multiple_of(4096);
     pub const TL1_BITS: usize = 1 << 15;
-    pub const PCID_STUDY_BYTES: usize = 18 * MIB;
+    pub const PCID_STUDY_BYTES: usize = 17 * MIB;
     /// EL0 sampler (`profile` resident builds): the study part holds the sample ring ([`crate::sample`]).
     /// [`Control::pcid_study`]'s counters: CR3 loads to a space still modelled, to a new one and of the current value, and
     /// the flush ticks of each; shadow misses and block revalidations that were first uses or refills (of what a CR3 load

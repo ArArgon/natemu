@@ -354,10 +354,12 @@ fn remap_set(rip: u64, context: u64) -> usize {
 }
 fn remap_record(b: &Block, id: u32) {
     let base = remap_set(b.rip, b.context);
-    let mut victim = None;
+    let meta_used = control().meta_used;
+    let mut dead_victim = None;
+    let mut stale_victim = None;
     for w in 0..area::REMAP_INDEX_WAYS {
         let cur = unsafe { remap_index(base + w).read() };
-        if cur == 0 || (u64::from(cur) << 4) >= control().meta_used {
+        if cur == 0 || (u64::from(cur) << 4) >= meta_used {
             unsafe { remap_index(base + w).write(id) };
             return;
         }
@@ -370,15 +372,18 @@ fn remap_record(b: &Block, id: u32) {
             unsafe { remap_index(base + w).write(id) };
             return;
         }
-        if victim.is_none()
-            && (st & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
-                || cb.flags & DEAD != 0
-                || !gens_live(cb))
+        if st & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
+            || cb.flags & DEAD != 0
+            || !gens_live(cb)
         {
-            victim = Some(w);
+            dead_victim.get_or_insert(w);
+        } else if !current(cb) {
+            stale_victim.get_or_insert(w);
         }
     }
-    let w = victim.unwrap_or((id as usize) & (area::REMAP_INDEX_WAYS - 1));
+    let w = dead_victim
+        .or(stale_victim)
+        .unwrap_or((id as usize) & (area::REMAP_INDEX_WAYS - 1));
     unsafe { remap_index(base + w).write(id) };
 }
 fn remap_check(rip: u64, context: u64, gpa0: u64) -> bool {
@@ -1187,43 +1192,31 @@ pub fn current(b: &Block) -> bool {
     let c = control();
     b.checked == c.epoch || (b.flags & GLOBAL != 0 && b.checked >= c.global_epoch)
 }
-/// Walk-free scan of `LINEAR_HEADS[lbucket(rip >> 12)]`: returns a ready, live, current non-`TRANSLATION` block for
-/// `(rip, context)` without walking guest memory. `state_acquire` precedes reading any payload field.
+/// O(1) 4-way probe of `REMAP_INDEX`: returns a ready, live, current non-`TRANSLATION` block for `(rip, context)`
+/// without walking guest memory or `LINEAR_HEADS`. `state_acquire` precedes reading any payload field.
 pub fn current_at(rip: u64, context: u64) -> Option<&'static Block> {
-    let h = lbucket(rip >> 12);
-    let mut prev: Option<(u32, usize)> = None;
-    let mut cur = unsafe { lhead(h).read() };
-    while cur != 0 {
-        let id = cur;
-        let b = block_by_id(id);
-        let st = state_acquire(b);
-        if st & (BLOCK_READY | BLOCK_DEAD) == 0 {
-            break;
-        }
-        let pages = lpages(b);
-        let k = usize::from(lbucket(pages[0]) != h);
-        let next = b.lnext[k];
-        // Splice out dead blocks so repeated misses on a hot invalidated page stay O(live).
-        if st & BLOCK_DEAD != 0 || b.flags & DEAD != 0 {
-            match prev {
-                None => unsafe { lhead(h).write(next) },
-                Some((m_id, j)) => unsafe { (*block_ptr_by_id(m_id)).lnext[j] = next },
-            }
-            unsafe { (*block_ptr_by_id(id)).flags |= [OFF0, OFF1][k] };
-            cur = next;
+    let base = remap_set(rip, context);
+    let meta_used = control().meta_used;
+    for w in 0..area::REMAP_INDEX_WAYS {
+        let cur = unsafe { remap_index(base + w).read() };
+        if cur == 0 || (u64::from(cur) << 4) >= meta_used {
             continue;
         }
-        if st & BLOCK_READY != 0
+        let b = block_by_id(cur);
+        let st = state_acquire(b);
+        if st & BLOCK_DEAD != 0 || (st & BLOCK_READY != 0 && b.flags & DEAD != 0) {
+            unsafe { remap_index(base + w).write(0) };
+            continue;
+        }
+        if st & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
+            && b.flags & (DEAD | TRANSLATION | area::INTERPRETED) == 0
             && b.rip == rip
             && b.context == context
-            && b.flags & (TRANSLATION | area::INTERPRETED) == 0
             && gens_live(b)
             && current(b)
         {
             return Some(b);
         }
-        prev = Some((id, k));
-        cur = next;
     }
     None
 }
@@ -1284,7 +1277,7 @@ pub fn kept_at(rip: u64, context: u64) -> Option<&'static Block> {
     }
     None
 }
-/// Whether `shared_table()`, `LINEAR_HEADS`, or `REMAP_INDEX` holds a ready executable block for `(rip, context)` (`page-study`).
+/// Whether `shared_table()` or `REMAP_INDEX` holds a ready executable block for `(rip, context)` (`page-study`).
 #[cfg_attr(not(feature = "page-study"), allow(dead_code))]
 pub fn has_lookup_candidate(rip: u64, gpa0: u64, context: u64) -> bool {
     let matches = |id: u32| {
@@ -1305,24 +1298,6 @@ pub fn has_lookup_candidate(rip: u64, gpa0: u64, context: u64) -> bool {
         .is_some()
     {
         return true;
-    }
-    let h = lbucket(rip >> 12);
-    let mut cur = unsafe { lhead(h).read() };
-    while cur != 0 {
-        let b = block_by_id(cur);
-        let st = state_acquire(b);
-        if st & (BLOCK_READY | BLOCK_DEAD) == 0 {
-            break;
-        }
-        if st & BLOCK_READY != 0
-            && b.flags & (DEAD | TRANSLATION | area::INTERPRETED) == 0
-            && b.rip == rip
-            && b.context == context
-        {
-            return true;
-        }
-        let pages = lpages(b);
-        cur = b.lnext[usize::from(lbucket(pages[0]) != h)];
     }
     let base = remap_set(rip, context);
     let meta_used = control().meta_used;
@@ -1393,7 +1368,10 @@ pub fn lookup(
                 frame_met(fresh);
             }
         }
+        remap_record(block_by_id(id), id);
         crate::perf::leave(_rp);
+    } else {
+        remap_record(b, id);
     }
     Some(block_by_id(id))
 }
