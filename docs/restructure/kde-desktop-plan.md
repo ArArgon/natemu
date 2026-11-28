@@ -135,13 +135,13 @@ Base: M1's commit on `main`. Work line `p2-store`. Behaviour unchanged. Tripwire
 - **Tests:** verified on `8e80325a` via `tools/natemu-test`: `tests/unit -k rust/all` (run `20261127-212951-ba5d`: `951 passed, 15 skipped, 78 deselected, 2 known-bug` for pre-existing `block-abandoned-worker-retire-timeout`), `tests/system -k "k1-regions or k1-store or k1-store-pic or guard-stub-records or guard or relink or regions"` (run `20261127-213136-e454`: `61 passed, 92 deselected`), `tests/boot -k boot-startup-regions` (run `20261127-213330-0477`: `3 passed, 19 deselected`, `full[0] >= 1`), and `--tier smoke` (run `20261127-213412-1708`: `29327 passed, 868 skipped, 8341 deselected, 4 excluded, 9 not-runnable, 5 known-bug-passed`, 0 failures); `NATEMU_STORE_TEST=1` `system/s4` also passed (`77 passed`, run `20261127-205559-ca8f`).
 - **Review (`gpt-6.2-astra` via `codex exec`, 2 rounds):** Round 1 (`583a4a7f`, `REVISE`, 5 findings) fixed in `f5869e6a`; Round 2 (`f5869e6a`, `REVISE`, 4 remaining L1/test/low-CR3 hardening items) fixed in `8e80325a` and re-verified across all suites above (2-round Codex cap).
 
-### I3 MMIO flush-return fix and private flush harness (chunk 5 prerequisites)
+### I3 MMIO flush-return fix and private flush harness (chunk 5 prerequisites) — done
 
-- **Work:** merge `mmio-flush-return` (`mmio::ones` pre-classification `BankSite` snapshot and `flush_pending()` precise
-  step, D14; the `shared-flush-private` harness and `shared::Barrier` unit schedule). Note: `mmio-flush-return` has no
-  runtime `shared::Barrier` wiring (and P1's `cache::reset()` already clears `FKEYS`, `CHECKED_AT`, `ENTERED_AT`,
-  `TL1_PAGES`, `CTLB`, segment slots and L1 owners); the VM-wide runtime barrier itself is built in S3b.
-- **Tests:** `mmio-flush-return`, `shared-flush-private` and the unit schedule.
+- **Work:** merge `mmio-flush-return` (`adf92e20` onto I2 `c13fb0fb`, keeping `ours` on `docs/restructure/shared-code-plan.md` and adding zero runtime `shared::Barrier` wiring): `mmio::ones` pre-classification `BankSite` snapshot, `flush_pending()` precise `step(s)` (clearing discarded provisional `debug::HITS`), `ReplyKind::Page`, `program_flush.rs`, `tests/system/run_m3.py` (`mmio-flush-return`, including `page-cmpsb-watch-{default,one}`), `tests/system/run_x3.py` (`shared-flush-private`), and the `shared::Barrier` unit schedule. Note: P1's `cache::reset()` already clears `FKEYS`, `CHECKED_AT`, `ENTERED_AT`, `TL1_PAGES`, `CTLB`, segment slots and L1 owners; the VM-wide runtime barrier itself is built in S3b.
+- **Commits:** merge `b108e441`, Round 1 review fix `2aaa26f9` on `p2-store`.
+- **Negative control:** before `2aaa26f9`'s `s.debug &= !(0xf << debug::HITS)` fix in `crates/runtime/src/execution/mmio.rs`, `page-cmpsb-watch-default` and `page-cmpsb-watch-one` failed RED (`guest_fault` at `1048600` instead of `reached` `1048603`, run `20261127-220345-8bdc`).
+- **Tests:** verified on `2aaa26f9`'s tree: `cargo check -p natemu-abi -p natemu --tests`, `cargo check -p natemu-runtime --target aarch64-unknown-none --features link-check` and `--features perf` passed; `tests/unit -k rust/all` (run `20261127-220511-291b`: `953 passed, 15 skipped, 78 deselected, 1 known-bug-passed`, including `natemu_abi::shared::tests::capacity_reuse_waits_for_a_returning_peer_and_catches_up_a_parked_peer`); `tests/system -k "mmio-flush-return or shared-flush-private"` (run `20261127-220438-ea7e`: `16 passed, 100 deselected`, covering all 10 `mmio-flush-return` sub-cases and all 4 `shared-flush-private` sub-cases).
+- **Review (`gpt-6.2-astra` via `codex exec`, 2 rounds):** Round 1 (`b108e441`, `REVISE`, 1 blocking finding: stale provisional `debug::HITS` promoted after `mmio::ones` recovery `step(s)`) fixed and regression-tested in `2aaa26f9`; Round 2 (`2aaa26f9`, `APPROVE`, zero blocking findings).
 
 ### I4 Private-tail stops (chunk 3, D5-D8)
 
