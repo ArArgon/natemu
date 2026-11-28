@@ -1319,6 +1319,10 @@ pub struct K1 {
     irq_dispatch_sample: [u64; 3],
     #[serde(skip_serializing_if = "u64s_zero")]
     guard_stop_break: [u64; 3],
+    #[serde(skip_serializing_if = "u64_zero")]
+    dispatch_merged: u64,
+    #[serde(skip_serializing_if = "u64s_zero")]
+    probe_return_sample: [u64; 5],
     #[serde(skip_serializing_if = "Option::is_none")]
     region_evidence: Option<K1RegionEvidence>,
 }
@@ -1773,6 +1777,8 @@ impl K1 {
             far_checked_sample: c.far_checked_sample,
             irq_dispatch_sample: c.irq_dispatch_sample,
             guard_stop_break: c.guard_stop_break,
+            dispatch_merged: c.dispatch_merged,
+            probe_return_sample: c.probe_return_sample,
             region_evidence: None,
         }
     }

@@ -247,7 +247,7 @@ def main():
             results.append((mode, user_bad))
             continue
         out = a.out / mode
-        env = dict(os.environ, NATEMU_PIC_TEST=mode)
+        env = dict(os.environ, NATEMU_PIC_TEST=mode, NATEMU_K1_SUBRUN='1')
         rc = subprocess.run([sys.executable, str(ROOT / 'tests/system/run_k1.py'), '--fexc', a.fexc, '--out', str(out),
                              '--cpus', *a.cpus, *(['--programs', a.programs] if a.programs else [])],
                             env=env, stdout=open(a.out / f'{mode}.log', 'w'), stderr=subprocess.STDOUT).returncode

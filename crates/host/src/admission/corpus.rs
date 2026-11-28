@@ -254,17 +254,17 @@ fn tail_encoder_on_the_corpus() {
         for o in (0..size).step_by(4).filter(|o| !stops.contains(o)) {
             words += 1;
             let word = w(o);
-            let form = match word {
-                x if x & 0xfc00_0000 == 0x1400_0000 => "b",
-                x if x & 0xfc00_0000 == 0x9400_0000 => "bl",
-                x if x & 0xff00_0000 == 0x5400_0000 => "b.cond",
-                x if x & 0x7e00_0000 == 0x3400_0000 => "cbz",
-                x if x & 0x7e00_0000 == 0x3600_0000 => "tbz",
-                x if x & 0x3b00_0000 == 0x1800_0000 => "ldr literal",
-                x if x & 0x9f00_0000 == 0x1000_0000 => "adr",
-                x if x & 0x9f00_0000 == 0x9000_0000 => "adrp",
-                x if x & 0xfe00_0000 == 0xd600_0000 => "register branch",
-                _ => continue,
+            let form: Option<&str> = match word {
+                x if x & 0xfc00_0000 == 0x1400_0000 => Some("b"),
+                x if x & 0xfc00_0000 == 0x9400_0000 => Some("bl"),
+                x if x & 0xff00_0000 == 0x5400_0000 => Some("b.cond"),
+                x if x & 0x7e00_0000 == 0x3400_0000 => Some("cbz"),
+                x if x & 0x7e00_0000 == 0x3600_0000 => Some("tbz"),
+                x if x & 0x3b00_0000 == 0x1800_0000 => Some("ldr literal"),
+                x if x & 0x9f00_0000 == 0x1000_0000 => Some("adr"),
+                x if x & 0x9f00_0000 == 0x9000_0000 => Some("adrp"),
+                x if x & 0xfe00_0000 == 0xd600_0000 => Some("register branch"),
+                _ => None,
             };
             let out = std::cell::Cell::new(false);
             let map = |t: u64| {
@@ -282,9 +282,11 @@ fn tail_encoder_on_the_corpus() {
                 })
             });
             let out = out.get();
-            forms.entry(form).or_default()[usize::from(out)] += 1;
+            if let Some(form) = form {
+                forms.entry(form).or_default()[usize::from(out)] += 1;
+            }
             if moved.is_none() {
-                refused.push(format!("entry {i} offset {o:#x}: {word:#010x} ({form})"));
+                refused.push(format!("entry {i} offset {o:#x}: {word:#010x} ({})", form.unwrap_or("other")));
             }
         }
     }

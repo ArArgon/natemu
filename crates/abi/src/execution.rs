@@ -1833,6 +1833,14 @@ pub mod cache {
         pub stop_rounds: u64,
         /// The tail's counters ([`tail`]). Appended.
         pub tails: [u64; tail::COUNTS],
+        /// Block (`block.number + 1`, 0: none) that still owns resident `RFLAGS.RF` (`enter` sets it when `RF=1`).
+        pub rf_entry_block: u64,
+        /// Relocated PIC `(origin.number + 1, running_rip)` scheduled by `STOP_TEST_FLUSH`, verified by `aborted()`.
+        pub flush_target: [u64; 2],
+        /// `doorbell` merges taken in `at_once` while `stop_wanted != 0` (`Ring::Irq`, e.g. in `DISPATCH`).
+        pub dispatch_merged: u64,
+        /// First region-3 `PROBES` `into_tail` sample: `[elr, to, tail_va, tail_end, stop_pc]`.
+        pub probe_return_sample: [u64; 5],
     }
     /// Minimum non-global CR3 loads before low-CR3 plain links can activate (keeps bare-metal guard tests deterministic).
     pub const LOW_CR3_WARMUP: u64 = 8;

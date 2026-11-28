@@ -3090,7 +3090,7 @@ def main():
                             if hits[0] < 1 or hits[1] < 1 or shared[0] != RV3 or shared[1] != RV1 or (shared[2] & TRANSLATION_FLAG) == 0 or shared[3] < 1:
                                 problems.append(f'cpu{v} store-pic watch_hits={hits} shared={[hex(x) for x in shared]} (want RV1/RV3 hits >= 1 and shared TRANSLATION entry)')
                 # D8 Region-3 runtime proof (`regions-guard`): guarded miss in region 3, far checked edge S3 -> T0 (K=1 vs K=16), and split probe in region 3.
-                if out and name == 'regions-guard' and not check and not os.environ.get('NATEMU_PIC_TEST') and not os.environ.get('NATEMU_STOP_TEST'):
+                if out and name == 'regions-guard' and not check and not os.environ.get('NATEMU_K1_SUBRUN'):
                     d0 = P.SYS_D(0)
                     c = out['cpus'][0]
                     k1 = c['stats']['k1']
@@ -3137,7 +3137,7 @@ def main():
                         if lt16 != lt1 or not (0 <= dm16 - dm1 <= 1) or not (0 <= fm16 - fm1 <= 1) or r14_16 - r14_1 != 15:
                             problems.append(f"regions-guard K=16 vs K=1: r3_linker_traps {lt1}->{lt16}, dispatch_misses {dm1}->{dm16}, fast_miss {fm1}->{fm16}, r14 {r14_1}->{r14_16}")
                 # Multi-region low-CR3 demotion (`regions-low-cr3`): dedicated checker.
-                if out and name == 'regions-low-cr3' and not check and not os.environ.get('NATEMU_PIC_TEST') and not os.environ.get('NATEMU_STOP_TEST'):
+                if out and name == 'regions-low-cr3' and not check and not os.environ.get('NATEMU_K1_SUBRUN'):
                     d0 = P.SYS_D(0)
                     c = out['cpus'][0]
                     k1 = c['stats']['k1']

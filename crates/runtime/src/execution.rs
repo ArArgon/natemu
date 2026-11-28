@@ -2531,6 +2531,7 @@ unsafe fn enter(s: &mut State, block: &Block) -> ! {
         select_guest_space(s);
         // Shared-code plan chunk 3, the stop tests ([`area::STOP_TEST_TAIL`]): this round's steps before its doorbell.
         let c = cache::control();
+        c.rf_entry_block = if s.cpu.rflags & RFLAGS_RF != 0 { u64::from(block.number) + 1 } else { 0 };
         let scheduled = match c.stop_test {
             area::STOP_TEST_TAIL | area::STOP_TEST_STEP | area::STOP_TEST_X87 => true,
             area::STOP_TEST_FLUSH => c.tails[tail::FLUSH_AT_ABORT] == 0,
@@ -2866,6 +2867,12 @@ unsafe fn into_tail(f: *mut NativeFrame, elr: u64, pc: u64, b: &Block, t: &Block
         }
         if at != 0 {
             (&mut (*f).q[0])[..8].copy_from_slice(&to.to_le_bytes());
+            if area::region(elr - cache::CODE_VA) == 3 {
+                let c = cache::control();
+                if c.probe_return_sample[0] == 0 {
+                    c.probe_return_sample = [elr, to, t.code_va(), t.code_va() + u64::from(t.code_size), 0];
+                }
+            }
         }
     }
     cache::control().tails[tail::PROBE] += 1;
@@ -2905,6 +2912,7 @@ unsafe fn step_stop(s: &State, frame: *const NativeFrame, pc: u64, spsr: u64) ->
     let c = cache::control();
     c.stepping = area::STEPPING_STOP;
     c.tails[tail::STEPS] += 1;
+    post_pending(s, false);
     unsafe { step_from_frame(s, frame, pc, spsr) }
 }
 /// Resumes generated code at `pc` from `frame` for one software step ([`step_taken`] follows).
@@ -2962,12 +2970,18 @@ unsafe fn step_taken(frame: &NativeFrame, elr: u64, spsr: u64) -> ! {
             }
         }
         area::STEPPING_TEST if test == area::STOP_TEST_FLUSH => {
-            let at_site = cache::block_at(elr).is_some_and(|b| {
-                b.flags & cache::PIC != 0 && cache::running_rip(b) != b.rip &&
-                    cache::sites(b).iter().any(|s| u64::from(s.native_offset) == cache::native_offset(b, elr))
-            });
-            if !at_site {
-                again()
+            let target = cache::block_at(elr)
+                .filter(|b| {
+                    b.flags & cache::PIC != 0
+                        && cache::running_rip(b) != b.rip
+                        && cache::sites(b)
+                            .iter()
+                            .any(|s| u64::from(s.native_offset) == cache::native_offset(b, elr))
+                })
+                .map(|b| [u64::from(b.number) + 1, cache::running_rip(b)]);
+            match target {
+                Some(t) => cache::control().flush_target = t,
+                None => again(),
             }
         }
         area::STEPPING_TEST if left > 1 => {
@@ -3040,7 +3054,7 @@ unsafe fn interrupted(frame: &NativeFrame) -> ! {
         unsafe { resume_interrupted(&s, frame, elr, spsr) }
     }
     // EL0 sampler (`profile` builds): the sample bell is only a sample. It is recorded and ended, and generated code
-    // resumes from the frame as from a spurious INTID: no bank, no stop, no tail. A pending doorbell is its own INTID,
+    // resumes from the frame as from a spurious INTID: no bank, no stop, no tail unless a stop is already wanted ([`resume_interrupted`]). A pending doorbell is its own INTID,
     // taken at the `eret`.
     if crate::bell::is(intid) {
         crate::bell::sample(frame, elr, t0);
@@ -3090,6 +3104,7 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring:
     let at_once = |mut s: State, rip: u64| -> State {
         if ring == Ring::Irq && s.stop_wanted != 0 {
             s.merged += 1;
+            cache::control().dispatch_merged += 1;
         }
         bank(&mut s.cpu, frame, frame.nzcv, true);
         s.cpu.rip = rip;
@@ -3195,14 +3210,17 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring:
                 && elr <= b.entry()));
     // (Frame-keyed plan 8.2, D5: a guarded block's stub is before its first word: nothing of it ran, the RIP is its own.)
     let in_guard = b.flags & cache::GUARDED != 0 && elr >= b.guard_entry() && elr < b.code_va();
+    let linked_entry = elr == b.entry()
+        && s.cpu.rflags & RFLAGS_RF != 0
+        && u64::from(b.number) + 1 != cache::control().rf_entry_block;
     if in_guard
         || ((elr == b.entry()
             || (b.flags & cache::PIC != 0 && elr < b.entry() && elr >= b.full_entry()))
             && (b.flags & cache::STEP != 0 || (!b.starts_with_rep() && !shadowed_entry)))
     {
         let mut s = at_once(s, entered);
-        if in_guard {
-            // A cross-page link / L1 entry enters the guard after its predecessor retired: clear stale RF.
+        if in_guard || linked_entry {
+            // A cross-page link / L1 entry enters the guard or body after its predecessor retired: clear stale RF.
             completed(&mut s);
         }
         s.stops_entry += 1;
@@ -3322,6 +3340,13 @@ unsafe fn stop_at_exit(mut s: State, frame: &NativeFrame, b: &Block, offset: u64
         let c = cache::control();
         c.tails[tail::REP_SCHEDULE] += 1;
         c.tails[tail::REP_LAST] += u64::from(done);
+    }
+    let c = cache::control();
+    if b.flags & cache::TAIL_FLAG != 0
+        && b.code_va() == c.probe_return_sample[2]
+        && c.probe_return_sample[4] == 0
+    {
+        c.probe_return_sample[4] = b.code_va() + offset;
     }
     s.stop_wanted = 0;
     s.stops_exit += 1;
@@ -4630,6 +4655,9 @@ unsafe fn aborted(f: &NativeFrame) -> ! {
         };
         let expected = if b.flags & cache::TAIL_FLAG != 0
             && cache::control().stop_test == area::STOP_TEST_FLUSH
+            && origin.flags & cache::PIC != 0
+            && cache::running_rip(b) != origin.rip
+            && cache::control().flush_target == [u64::from(origin.number) + 1, cache::running_rip(b)]
         {
             // The interrupted instance's actual RIP before its slot is retired. Two aliases can execute identical
             // guest instructions and converge on the same final state even if the wrong alias is stepped here.

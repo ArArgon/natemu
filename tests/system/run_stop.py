@@ -115,11 +115,13 @@ def run_r3_probe(a, host, runtime):
     d = P.SYS_D(0)
     owner = d + K.GS + 0x600
     start = P.SYS_CODE(0)
-    n_iters = 200
+    n_iters = 64
     body = (f'    lea r13, [rel .filled]\n    mov rax, {K.HIGH:#x}\n    jmp rax\n.filled:\n'
-            f'    xor ebp, ebp\n    mov ecx, {n_iters}\n'
-            f'{_call_reg("p3", owner)}')
-    p3 = P.asm(f'org {owner:#x}\ninc ebp\nmov rax, {K.RG_VALUE:#x}\nadd rax, rbp\nmov rdi, {d + K.RG_STORE:#x}\nmov [rdi], rax\ndec ecx\njnz {owner:#x}\njmp r13')
+            f'    xor ebp, ebp\n    mov r14d, {n_iters}\n.r3l:\n'
+            f'    xor eax, eax\n    cpuid\n'
+            f'{_call_reg("p3", owner)}'
+            f'    dec r14d\n    jnz .r3l\n')
+    p3 = P.asm(f'org {owner:#x}\ninc ebp\nmov rax, {K.RG_VALUE:#x}\nadd rax, rbp\nmov rdi, {d + K.RG_STORE:#x}\nmov [rdi], rax\njmp r13')
     prog = {
         'format': 'natemu-smp-v1', 'name': 'r3-probe', 'ncpu': 1, 'system': True, 'params': {},
         'bodies': [P.body(start, P.sys_text(0, body))],
@@ -154,6 +156,12 @@ def run_r3_probe(a, host, runtime):
         for idx, label in ((REFUSED, 'refused'), (STEPS, 'steps')):
             if tails[idx] != 0:
                 problems.append(f'tail[{label}]={tails[idx]}, want 0')
+        prs = k1.get('probe_return_sample', [0] * 5)
+        elr, to, tail_va, tail_end, stop_pc = prs
+        r3_probes = K.CODE_VA + 3 * K.REGION_BYTES + K.PROBES
+        r3_tail = r3_probes + K.PROBES_BYTES
+        if not (r3_probes <= elr < r3_tail) or tail_va != r3_tail or not (tail_va < to < tail_end) or not (to <= stop_pc < tail_end):
+            problems.append(f'probe_return_sample={[hex(x) for x in prs]}, want r3 probe/tail return & stop')
         rbp = smp.num(c['gpr'][P.REGS.index('rbp')])
         if rbp != n_iters:
             problems.append(f'rbp={rbp}, want {n_iters}')
@@ -220,7 +228,7 @@ def run_d6_shadow(a, host, runtime):
         ('and', None, (0,), ()),
         ('str', None, (1,), ()),
         ('body', None, (2,), ()),
-        ('and', 'tail', (2,), ('--kick-vcpu', '0', '--kick-events', '0x45', '--kicks', '400', '--kick-every-us', '2')),
+        ('and', 'tail', (2,), ('--kick-vcpu', '0', '--kick-events', '0x45', '--kicks', '2000', '--kick-every-us', '1')),
     ):
         tag = f"pic-{mode}{'-tail-irq' if stop_mode else ''}"
         env = _clean_env(NATEMU_PIC_TEST=mode, **({'NATEMU_STOP_TEST': stop_mode} if stop_mode else {}))
@@ -246,6 +254,10 @@ def run_d6_shadow(a, host, runtime):
                 bad_rips = [hex(r) for r in rips if r in forbidden_entries]
                 if bad_rips:
                     problems.append(f"interrupt delivered at shadowed PIC entry RIPs {bad_rips[:4]}")
+                rv1_ok = any(K.RV1 + 6 <= r < K.RV1 + 0x400 for r in rips)
+                rv3_ok = any(K.RV3 + 6 <= r < K.RV3 + 0x400 for r in rips)
+                if cnt < 1 or not (rv1_ok and rv3_ok):
+                    problems.append(f"want IRQ delivery at both alias successor ranges, got cnt={cnt} rv1={rv1_ok} rv3={rv3_ok} sample={[hex(r) for r in rips[:8]]}")
         print(f"d6/{tag}: {'FAIL ' + '; '.join(problems) if problems else 'ok'}", flush=True)
         failures += [f'{tag}: {p}' for p in problems]
 
@@ -274,7 +286,7 @@ def run_d6_shadow(a, host, runtime):
                 + '    pop rdx\n    pop rcx\n    pop rax\n    iretq\n.x87_end:\n')
     x87_prog = compat.program('d6-first-test-fires', x87_body, x87_user,
                               [P.zero(x87_log, 0x2000), dict(P.zero(d + P.SAVE, 8), capture=False)], log=0x1000)
-    extra_irq = ('--kick-vcpu', '0', '--kick-events', '0x45', '--kicks', '400', '--kick-every-us', '2')
+    extra_irq = ('--kick-vcpu', '0', '--kick-events', '0x45', '--kicks', '2000', '--kick-every-us', '1')
     cpus, problems = _run_driver(host, runtime, a.fexc, x87_prog, a.out / 'd6' / 'first-test-fires',
                                  extra=extra_irq, env=_clean_env(NATEMU_PIC='off'))
     if cpus:
@@ -291,45 +303,128 @@ def run_d6_shadow(a, host, runtime):
         bad_rips = [hex(r) for r in rips if r in (x87_target, x87_t2)]
         if bad_rips:
             problems.append(f"interrupt delivered at shadowed x87 entry RIPs {bad_rips[:4]}")
+        succ_ok = any(x87_target < r < x87_target + 0x20 or x87_t2 < r < x87_t2 + 0x20 for r in rips)
+        if cnt < 1 or not succ_ok:
+            problems.append(f"want IRQ delivery at x87 successor RIP, got cnt={cnt} sample={[hex(r) for r in rips[:8]]}")
     print(f"d6/first-test-fires: {'FAIL ' + '; '.join(problems) if problems else 'ok'}", flush=True)
     failures += [f'first-test-fires: {p}' for p in problems]
+
+    # Sub-case 3: refused tail (`step_stop`) must publish `post_pending` so inline `STI; NOP; CLI` sees an IRQ held mid-block.
+    # Enter `.sl` with `IF = 1` (`enter()` clears `EVENT_PENDING`), then in one straight-line block run `cli`, signal CPU 1
+    # to fire a 0x45 SGI during 24 straight-line `lock add`s (`IF = 0`), entering `step_stop` under `fp-step` before `sti; nop; .after_nop: cli`.
+    s0, s1 = P.SYS_CODE(0), P.SYS_CODE(1)
+    d0, d1 = P.SYS_D(0), P.SYS_D(1)
+    req_f, dummy_f, done_f = d + 0x5800, d + 0x5808, d + 0x5810
+    n_sti = 256
+    sti_c0 = (_install_idt(d0, 0x45, '.h_sti')
+              + '    lea r8, [rel .after_nop]\n'
+              + '    cli\n    mov ecx, 0x1b\n    rdmsr\n    or eax, 0xc00\n    wrmsr\n'
+              + '    mov ecx, 0x80f\n    mov eax, 0x1ff\n    xor edx, edx\n    wrmsr\n'
+              + f'    mov ecx, {n_sti}\n.outer:\n    sti\n    nop\n    jmp .sl\n'
+              + '.sl:\n    cli\n'
+              + f'    mov qword [{req_f:#x}], 1\n'
+              + (f'    lock add qword [{dummy_f:#x}], 1\n' * 24)
+              + '    sti\n    nop\n.after_nop:\n    cli\n    jmp .next\n'
+              + '.next:\n    dec ecx\n    jnz .outer\n'
+              + f'    mov qword [{done_f:#x}], 1\n    jmp .sd\n'
+              + '.h_sti:\n    push rax\n    push rcx\n    push rdx\n'
+              + f'    mov rcx, [{log_cnt:#x}]\n    cmp rcx, 250\n    jae .sskip\n'
+              + f'    mov rax, [rsp + 24]\n    mov [{log_buf:#x} + rcx * 8], rax\n'
+              + f'    inc qword [{log_cnt:#x}]\n.sskip:\n'
+              + '    mov ecx, 0x80b\n    xor eax, eax\n    xor edx, edx\n    wrmsr\n'
+              + '    pop rdx\n    pop rcx\n    pop rax\n    iretq\n.sd:\n')
+    sti_c1 = ('    mov ecx, 0x1b\n    rdmsr\n    or eax, 0xc00\n    wrmsr\n'
+              '    mov ecx, 0x80f\n    mov eax, 0x1ff\n    xor edx, edx\n    wrmsr\n'
+              f'.s1loop:\n    cmp qword [{done_f:#x}], 0\n    jne .s1done\n'
+              f'    cmp qword [{req_f:#x}], 0\n    je .s1loop\n'
+              f'    mov qword [{req_f:#x}], 0\n'
+              '    mov ecx, 0x830\n    mov eax, 0x45\n    xor edx, edx\n    wrmsr\n'
+              '    jmp .s1loop\n.s1done:\n')
+    sti_prog = {
+        'format': 'natemu-smp-v1', 'name': 'd6-step-sti-pending', 'ncpu': 2, 'system': True, 'params': {},
+        'bodies': [P.body(s0, P.sys_text(0, sti_c0)), P.body(s1, P.sys_text(1, sti_c1))],
+        'cpus': [dict(P.cpu(0, s0), cpl=0, svr=0x1ff), dict(P.cpu(1, s1), cpl=0, **{'if': 0})],
+        'memory': P.sys_tables(0, 0, 2, {}) + P.sys_tables(1, 0, 2, {}) + [
+            P.zero(d0 + 0x3000, 0x2000), P.zero(req_f, 0x100),
+            dict(P.zero(d0 + P.SAVE, 8), capture=False), dict(P.zero(d1 + P.SAVE, 8), capture=False),
+        ],
+    }
+    cpus, problems = _run_driver(host, runtime, a.fexc, sti_prog, a.out / 'd6' / 'step-sti-pending',
+                                 env=_clean_env(NATEMU_PIC='off', NATEMU_STOP_TEST='fp-step'))
+    if cpus:
+        c = cpus[0]
+        if c['stats']['k1']['tail'][STEPS] < 1:
+            problems.append(f"tail[STEPS]={c['stats']['k1']['tail'][STEPS]}, want >= 1")
+        after_nop_rip = smp.num(c['gpr'][P.REGS.index('r8')])
+        buf = _mem_map(c)[d + 0x3000]
+        cnt = int.from_bytes(buf[0xff8:0x1000], 'little')
+        rips = [int.from_bytes(buf[0x1000 + 8 * k:0x1000 + 8 * (k + 1)], 'little') for k in range(min(cnt, 250))]
+        if after_nop_rip not in rips:
+            problems.append(f'want pending IRQ delivered at .after_nop ({after_nop_rip:#x}), got {[hex(r) for r in rips[:8]]}')
+    print(f"d6/step-sti-pending: {'FAIL ' + '; '.join(problems) if problems else 'ok'}", flush=True)
+    failures += [f'step-sti-pending: {p}' for p in problems]
     return failures
 
 
 def run_d5_guard(a, host, runtime):
-    """D5: cross-page guarded link stop clearing stale RF, plus second IRQ in DISPATCH after STEP IRQ."""
+    """D5: cross-page guarded link stop clearing stale RF, plus second IRQ in DISPATCH after STEP / wanted stop."""
     failures = []
-    # Sub-case 1: CPL-3 IRET (RF=1) -> P (page 1, cross-page link) -> owner (page 2, non-global GUARDED + STI_FIRST).
-    d = P.SYS_D(0)
-    start = P.SYS_CODE(0)
-    p_addr, owner = d + 0x5100, d + 0x6000
-    sw_enter, sw_exit = d + K.STUB['enter'], d + K.STUB['exit']
-    u_entry = d + K.STUB['user']
-    n_iters = 64
-    body = (f'    pushfq\n    or qword [rsp], 0x3200\n    popfq\n'
-            f'    mov rax, {sw_enter:#x}\n    jmp rax\n.back_cpl0:\n')
-    u_body = (f'    xor r8d, r8d\n    xor r9d, r9d\n'
-              f'{_call_reg("warm", owner)}'
-              f'    mov ecx, {n_iters}\n.gloop:\n'
-              f'    lea r13, [rel .gret]\n'
-              f'    mov rbx, rsp\n    xor eax, eax\n    mov ax, ss\n    push rax\n    push rbx\n'
-              f'    pushfq\n    or qword [rsp], 0x10200\n'
-              f'    xor eax, eax\n    mov ax, cs\n    push rax\n    mov rax, {p_addr:#x}\n    push rax\n    iretq\n.gret:\n'
-              f'    dec ecx\n    jnz .gloop\n'
-              f'    mov rax, {sw_exit:#x}\n    jmp rax\n')
+    # Sub-case 1: 2 vCPUs; CPL-3 IRET (IF=1, IOPL=3, RF=1) -> P (page 1, cross-page link) -> owner (page 2, non-global GUARDED).
+    # Warm P -> owner before CPU 1 sends 0x45 SGIs; `.h_rf` verifies `RF == 0` on stops delivered at `owner`.
+    d0, d1 = P.SYS_D(0), P.SYS_D(1)
+    s0, s1 = P.SYS_CODE(0), P.SYS_CODE(1)
+    p_addr, owner = d0 + 0x5100, d0 + 0x6000
+    sw_enter, sw_exit = d0 + K.STUB['enter'], d0 + K.STUB['exit']
+    u_entry = d0 + K.STUB['user']
+    sync_page = d0 + 0x7800
+    done_flag, ready_flag = sync_page, sync_page + 8
+    owner_hits, bad_rf, c0_go = sync_page + 16, sync_page + 24, sync_page + 32
+    n_iters = 256
+    c0_guard = ('    cli\n' + _install_idt(d0, 0x45, '.h_rf')
+                + '    mov ecx, 0x1b\n    rdmsr\n    or eax, 0xc00\n    wrmsr\n'
+                + '    mov ecx, 0x80f\n    mov eax, 0x1ff\n    xor edx, edx\n    wrmsr\n'
+                + '    pushfq\n    or qword [rsp], 0x3000\n    and qword [rsp], ~0x200\n    popfq\n'
+                + f'    lea r12, [rel .back_cpl0]\n    mov rax, {sw_enter:#x}\n    jmp rax\n.back_cpl0:\n'
+                + f'    mov qword [{done_flag:#x}], 1\n    jmp .gdone\n'
+                + '.h_rf:\n    push rax\n    mov rax, [rsp + 8]\n'
+                + f'    cmp rax, {owner:#x}\n    jne .hr_skip\n'
+                + f'    inc qword [{owner_hits:#x}]\n'
+                + '    test qword [rsp + 24], 0x10000\n    jz .hr_skip\n'
+                + f'    inc qword [{bad_rf:#x}]\n.hr_skip:\n'
+                + '    push rcx\n    push rdx\n    mov ecx, 0x80b\n    xor eax, eax\n    xor edx, edx\n    wrmsr\n'
+                + '    pop rdx\n    pop rcx\n    pop rax\n    iretq\n.gdone:\n')
+    u_body = (f'{_call_reg("warm", owner)}'
+              + '    mov ecx, 16\n.wpl:\n' + _call_reg('wp', p_addr) + '    dec ecx\n    jnz .wpl\n'
+              + f'    mov qword [{c0_go:#x}], 1\n'
+              + f'.wg:\n    cmp qword [{ready_flag:#x}], 0\n    je .wg\n'
+              + '    xor r8d, r8d\n    xor r9d, r9d\n'
+              + f'    mov ecx, {n_iters}\n.gloop:\n'
+              + '    lea r13, [rel .gret]\n'
+              + '    mov rbx, rsp\n    xor eax, eax\n    mov ax, ss\n    push rax\n    push rbx\n'
+              + '    pushfq\n    or qword [rsp], 0x13200\n'
+              + '    xor eax, eax\n    mov ax, cs\n    push rax\n'
+              + f'    mov rax, {p_addr:#x}\n    push rax\n    iretq\n.gret:\n'
+              + '    cli\n    dec ecx\n    jnz .gloop\n'
+              + f'    mov rax, {sw_exit:#x}\n    jmp rax\n')
+    c1_sgi = ('    mov ecx, 0x1b\n    rdmsr\n    or eax, 0xc00\n    wrmsr\n'
+              '    mov ecx, 0x80f\n    mov eax, 0x1ff\n    xor edx, edx\n    wrmsr\n'
+              f'.wc0:\n    cmp qword [{c0_go:#x}], 0\n    je .wc0\n'
+              f'    mov qword [{ready_flag:#x}], 1\n'
+              f'.ploop:\n    cmp qword [{done_flag:#x}], 0\n    jne .pdone\n'
+              '    mov ecx, 0x830\n    mov eax, 0x45\n    xor edx, edx\n    wrmsr\n'
+              '    mov esi, 800\n.dly:\n    dec esi\n    jnz .dly\n    jmp .ploop\n.pdone:\n')
     sw_enter_bytes = P.asm(f'org {sw_enter:#x}\nnop\nmov rax, {u_entry:#x}\njmp rax')
+    sw_exit_bytes = P.asm('nop\njmp r12')
     p_bytes = P.asm(f'org {p_addr:#x}\ninc r9\njmp {owner:#x}')
     owner_bytes = P.asm('inc r8\njmp r13')
-    # Return from sw_exit back to `.back_cpl0` in body:
-    full_text = P.sys_text(0, body)
-    back_off = len(P.asm(f'org {start:#x}\n' + full_text.split('.back_cpl0:')[0] + '.back_cpl0:'))
-    sw_exit_bytes = P.asm(f'org {sw_exit:#x}\nnop\nmov rax, {start + back_off:#x}\njmp rax')
     guard_prog = {
-        'format': 'natemu-smp-v1', 'name': 'd5-guard-rf', 'ncpu': 1, 'system': True, 'params': {},
-        'bodies': [P.body(start, full_text)],
-        'cpus': [dict(P.cpu(0, start), cpl=0, switches=[(sw_enter, 3), (sw_exit, 0)])],
-        'memory': P.sys_tables(0, 0, 1, {}) + [
-            dict(P.zero(d + P.SAVE, 8), capture=False),
+        'format': 'natemu-smp-v1', 'name': 'd5-guard-rf', 'ncpu': 2, 'system': True, 'params': {},
+        'bodies': [P.body(s0, P.sys_text(0, c0_guard)), P.body(s1, P.sys_text(1, c1_sgi))],
+        'cpus': [dict(P.cpu(0, s0), cpl=0, switches=[(sw_enter, 3), (sw_exit, 0)], **{'if': 0}),
+                 dict(P.cpu(1, s1), cpl=0, **{'if': 0})],
+        'memory': P.sys_tables(0, 0, 2, {}) + P.sys_tables(1, 0, 2, {}) + [
+            P.zero(d0 + 0x3000, 0x1000), P.zero(sync_page, 0x800),
+            dict(P.zero(d0 + P.SAVE, 8), capture=False), dict(P.zero(d1 + P.SAVE, 8), capture=False),
             {'addr': f'0x{sw_enter:x}', 'data': sw_enter_bytes.hex(), 'capture': False},
             {'addr': f'0x{sw_exit:x}', 'data': sw_exit_bytes.hex(), 'capture': False},
             {'addr': f'0x{u_entry:x}', 'data': P.asm(f'org {u_entry:#x}\n' + u_body).hex(), 'capture': False},
@@ -343,36 +438,38 @@ def run_d5_guard(a, host, runtime):
         c = cpus[0]
         k1 = c['stats']['k1']
         r8, r9 = smp.num(c['gpr'][P.REGS.index('r8')]), smp.num(c['gpr'][P.REGS.index('r9')])
-        if r8 != n_iters + 1 or r9 != n_iters:
-            problems.append(f'r8={r8} r9={r9}, want {n_iters + 1} {n_iters}')
+        if r8 != n_iters or r9 != n_iters:
+            problems.append(f'r8={r8} r9={r9}, want {n_iters} {n_iters}')
         if k1.get('fkeys', {}).get('links_guarded', 0) < 1:
             problems.append(f"links_guarded={k1.get('fkeys', {}).get('links_guarded', 0)}, want >= 1")
         if c['kicks']['stops_entry'] < 1:
             problems.append(f"stops_entry={c['kicks']['stops_entry']}, want >= 1 (in_guard doorbell)")
+        sp = _mem_map(c)[sync_page]
+        oh = int.from_bytes(sp[16:24], 'little')
+        brf = int.from_bytes(sp[24:32], 'little')
+        if oh < 1 or brf != 0:
+            problems.append(f'owner_hits={oh} bad_rf={brf}, want >= 1 and 0 (completed() clears RF)')
     print(f"d5/guard-rf: {'FAIL ' + '; '.join(problems) if problems else 'ok'}", flush=True)
     failures += [f'guard-rf: {p}' for p in problems]
 
-    # Sub-case 2: 2 vCPUs; CPU 0 runs TF=1 indirect-jump loop (STEP -> DISPATCH_MISS), CPU 1 hammers masked SGI IPIs.
-    d0, d1 = P.SYS_D(0), P.SYS_D(1)
+    # Sub-case 2: 2 vCPUs; CPU 0 runs TF=1 STEP loop then 200k DISPATCH indirect-jump loop, CPU 1 sends SGI IPIs.
     sync_page = d0 + 0x5000
     done_flag = sync_page
     ready_flag = sync_page + 8
-    s0, s1 = P.SYS_CODE(0), P.SYS_CODE(1)
     c0_body = ('    cli\n' + _install_idt(d0, 1, '.h_db')
                + '    mov ecx, 0x1b\n    rdmsr\n    or eax, 0xc00\n    wrmsr\n'
                + '    mov ecx, 0x80f\n    mov eax, 0x1ff\n    xor edx, edx\n    wrmsr\n'
                + f'.wready:\n    cmp qword [{ready_flag:#x}], 0\n    je .wready\n'
                + '    pushfq\n    or qword [rsp], 0x100\n    popfq\n'
-               + '    lea rbx, [rel .t]\n    mov ecx, 600\n.sloop:\n    jmp rbx\n.t:\n    dec ecx\n    jnz .sloop\n'
+               + '    lea rbx, [rel .t]\n    mov ecx, 400\n.sloop:\n    jmp rbx\n.t:\n    dec ecx\n    jnz .sloop\n'
                + '    pushfq\n    and qword [rsp], ~0x100\n    popfq\n'
-               + '    lea rax, [rel .t2a]\n    lea rbx, [rel .t2b]\n    mov ecx, 20000\n.dloop:\n    xchg rax, rbx\n    jmp rax\n.t2a:\n    dec ecx\n    jnz .dloop\n    jmp .dloop_done\n.t2b:\n    dec ecx\n    jnz .dloop\n.dloop_done:\n'
+               + '    lea rax, [rel .t2a]\n    lea rbx, [rel .t2b]\n    mov ecx, 200000\n.dloop:\n    xchg rax, rbx\n    jmp rax\n.t2a:\n    dec ecx\n    jnz .dloop\n    jmp .dloop_done\n.t2b:\n    dec ecx\n    jnz .dloop\n.dloop_done:\n'
                + f'    mov qword [{done_flag:#x}], 1\n    jmp .sdone\n.h_db:\n    iretq\n.sdone:\n')
     c1_body = ('    mov ecx, 0x1b\n    rdmsr\n    or eax, 0xc00\n    wrmsr\n'
                '    mov ecx, 0x80f\n    mov eax, 0x1ff\n    xor edx, edx\n    wrmsr\n'
                f'    mov qword [{ready_flag:#x}], 1\n'
                f'.ploop:\n    cmp qword [{done_flag:#x}], 0\n    jne .pdone\n'
-               '    mov ecx, 0x830\n    mov eax, 0x45\n    xor edx, edx\n    wrmsr\n'
-               '    mov esi, 400\n.dly:\n    dec esi\n    jnz .dly\n    jmp .ploop\n.pdone:\n')
+               '    mov ecx, 0x830\n    mov eax, 0x45\n    xor edx, edx\n    wrmsr\n    jmp .ploop\n.pdone:\n')
     merge_prog = {
         'format': 'natemu-smp-v1', 'name': 'd5-step-dispatch-merge', 'ncpu': 2, 'system': True, 'params': {},
         'bodies': [P.body(s0, P.sys_text(0, c0_body)), P.body(s1, P.sys_text(1, c1_body))],
@@ -393,12 +490,43 @@ def run_d5_guard(a, host, runtime):
             problems.append(f"stops {k0['stops']} + merged {k0['merged']} != irqs {k0['irqs']}")
     print(f"d5/step-dispatch-merge: {'FAIL ' + '; '.join(problems) if problems else 'ok'}", flush=True)
     failures += [f'step-dispatch-merge: {p}' for p in problems]
+
+    # Sub-case 3: 2 vCPUs; CPU 0 enters DISPATCH with stop_wanted = 1 (`STOP_TEST=fp-step`) while CPU 1 sends 0x45 SGI -> `at_once` merges.
+    d0_body = ('    cli\n    mov ecx, 0x1b\n    rdmsr\n    or eax, 0xc00\n    wrmsr\n'
+               '    mov ecx, 0x80f\n    mov eax, 0x1ff\n    xor edx, edx\n    wrmsr\n'
+               f'.wd:\n    cmp qword [{ready_flag:#x}], 0\n    je .wd\n'
+               '    lea rax, [rel .d2a]\n    lea rbx, [rel .d2b]\n    mov ecx, 40000\n.dm:\n    xchg rax, rbx\n    jmp rax\n'
+               '.d2a:\n    dec ecx\n    jnz .dm\n    jmp .dmd\n.d2b:\n    dec ecx\n    jnz .dm\n.dmd:\n'
+               f'    mov qword [{done_flag:#x}], 1\n')
+    c1_dm = ('    mov ecx, 0x1b\n    rdmsr\n    or eax, 0xc00\n    wrmsr\n'
+             '    mov ecx, 0x80f\n    mov eax, 0x1ff\n    xor edx, edx\n    wrmsr\n'
+             f'    mov qword [{ready_flag:#x}], 1\n'
+             f'.pl:\n    cmp qword [{done_flag:#x}], 0\n    jne .pd\n'
+             '    mov ecx, 0x830\n    mov eax, 0x45\n    xor edx, edx\n    wrmsr\n'
+             '    mov esi, 400\n.dl:\n    dec esi\n    jnz .dl\n    jmp .pl\n.pd:\n')
+    dm_prog = {
+        'format': 'natemu-smp-v1', 'name': 'd5-dispatch-merge', 'ncpu': 2, 'system': True, 'params': {},
+        'bodies': [P.body(s0, P.sys_text(0, d0_body)), P.body(s1, P.sys_text(1, c1_dm))],
+        'cpus': [dict(P.cpu(0, s0), cpl=0, **{'if': 0}), dict(P.cpu(1, s1), cpl=0, **{'if': 0})],
+        'memory': P.sys_tables(0, 0, 2, {}) + P.sys_tables(1, 0, 2, {}) + [
+            P.zero(sync_page, 0x1000),
+            dict(P.zero(d0 + P.SAVE, 8), capture=False), dict(P.zero(d1 + P.SAVE, 8), capture=False),
+        ],
+    }
+    cpus, problems = _run_driver(host, runtime, a.fexc, dm_prog, a.out / 'd5' / 'dispatch-merge',
+                                 env=_clean_env(NATEMU_PIC='off', NATEMU_STOP_TEST='fp-step'))
+    if cpus:
+        c = cpus[0]
+        if c['stats']['k1'].get('dispatch_merged', 0) < 1 or c['kicks']['stops_dispatch'] < 1:
+            problems.append(f"dispatch_merged={c['stats']['k1'].get('dispatch_merged', 0)} stops_dispatch={c['kicks']['stops_dispatch']}, want >= 1")
+    print(f"d5/dispatch-merge: {'FAIL ' + '; '.join(problems) if problems else 'ok'}", flush=True)
+    failures += [f'dispatch-merge: {p}' for p in problems]
     return failures
 
 
 def run_k1_mode(a, mode):
     out = a.out / mode
-    env = dict(os.environ, NATEMU_STOP_TEST=mode)
+    env = dict(os.environ, NATEMU_STOP_TEST=mode, NATEMU_K1_SUBRUN='1')
     rc = subprocess.run([sys.executable, str(ROOT / 'tests/system/run_k1.py'), '--fexc', a.fexc, '--out', str(out),
                          '--cpus', *a.cpus, '--programs', a.programs],
                         env=env, stdout=open(a.out / f'{mode}.log', 'w'), stderr=subprocess.STDOUT).returncode
