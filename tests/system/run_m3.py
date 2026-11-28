@@ -491,6 +491,26 @@ def flush_return(a, host, runtime, report):
                     completed, [(0xf00, 4, 0, i) for i in range(completed)])
             if got != want:
                 failures.append(f'{name}: observed {got}, expected {want}')
+    # A watched RAM access earlier in the same instruction (`cmpsb` reading `[rdi]` before `[rsi]`)
+    # must not leave stale provisional watchpoint hits when the classification flush discards and steps it.
+    prefix = ref.assemble('mov dr0, rax\nmovzx ecx, byte ptr [rdi]\nmov dr1, rdi\nmov ecx, 0x300004\nmov dr7, rcx\nmov eax, 0x12345678')
+    target = CODE + len(prefix)
+    code = prefix + bytes.fromhex('a690') + ref.assemble('inc r9')
+    text = (f'identity\nrip {CODE:#x}\ncpl 0\nrflags 0\n{regs(rax=target, rdi=0x240000, rsi=GPA + 0xf00, rdx=16, r9=0)}'
+            f'\ncode {code.hex()}\nmemory 0x240000 01\nmmio {GPA:#x} {GPA:#x} unassigned\n')
+    for block in (None, 1):
+        name = f"page-cmpsb-watch-{'one' if block else 'default'}"
+        names.append((name, name))
+        extra = ['--rewrite-mmio', 'page'] + ([block] if block else [])
+        rc, out, err = driver(host, runtime, a.fexc, text, a.out / name, extra)
+        if rc or not out:
+            failures.append(f'{name}: driver {rc}: {err}')
+            continue
+        gpr = [int(x, 0) for x in out['gpr']]
+        got = (out['stop'], int(out['rip'], 0), out['tampered'], gpr[0], gpr[9])
+        want = ('reached', CODE + len(code), True, 16, 1)
+        if got != want:
+            failures.append(f'{name}: observed {got}, expected {want}')
     report['flush-return'] = {'names': names, 'failures': failures}
     return failures
 

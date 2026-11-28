@@ -1357,10 +1357,13 @@ impl execution::Hook for ProgramHook {
             && (reply == exec::REPLY_PAGE || area.read_record::<exec::Mmio>(exec::MMIO_OFFSET).status == exec::mmio::DONE)
         {
             // The only vCPU is stopped and its code is identity-mapped. Change the
-            // load at DR0 to MOV EAX,EDX and enable its instruction breakpoint.
+            // load/compare at DR0 to MOV EAX,EDX and enable its instruction breakpoint.
             let rip = state.cpu.dr[0];
             let mut old = [0; 2];
-            if ram.copy_out(rip, &mut old) && old == [0x8b, 0x03] && ram.copy_in(rip, &[0x89, 0xd0]) {
+            if ram.copy_out(rip, &mut old)
+                && matches!(old, [0x8b, 0x03] | [0xa6, 0x90])
+                && ram.copy_in(rip, &[0x89, 0xd0])
+            {
                 state.cpu.dr[5] |= 1;
                 execution::guest_ram_written(area.memory());
                 self.rewrite_mmio = None;

@@ -159,8 +159,9 @@ pub(super) fn ones(
         if s.generation != generation || cache::flush_pending() {
             recovery.bank(s, f);
             take_invalidations(s);
-            // The guest already crossed this boundary (possibly under MOV SS or STI).
-            // Re-fetch this instruction without checking for a breakpoint or IRQ twice.
+            // The guest already crossed this boundary (possibly under MOV SS or STI), so drop any
+            // provisional data-watch hits from the discarded instruction before re-fetching via step.
+            s.debug &= !(0xf << debug::HITS);
             step(s)
         }
         status
