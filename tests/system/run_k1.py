@@ -3150,8 +3150,15 @@ def main():
                         problems.append(f"regions-low-cr3 pre-warmup guarded counts missing: {f}")
                     if f.get('low_cr3_entries', 0) < 1 or f.get('guarded_demoted', 0) < 1 or dem != [d0 + GS, d0 + PY, 3]:
                         problems.append(f"regions-low-cr3 demotion: entries={f.get('low_cr3_entries', 0)} demoted={f.get('guarded_demoted', 0)} sample={dem}")
-                    if f.get('links_plain_low_cr3', 0) != 1 or low_s[:3] != [d0 + GS, d0 + PY, 3] or low_s[3] // REGION_BYTES != 3:
-                        problems.append(f"regions-low-cr3 plain relink: links_plain={f.get('links_plain_low_cr3', 0)} sample={low_s}")
+                    g3_targets = [g for g in ev.get('guarded_targets', []) if g['rip'] == d0 + PY and g['region'] == 3]
+                    if (
+                        f.get('links_plain_low_cr3', 0) != 1
+                        or low_s[:3] != [d0 + GS, d0 + PY, 3]
+                        or low_s[3] // REGION_BYTES != 3
+                        or not g3_targets
+                        or all(low_s[3] != g['body_entry_offset'] or low_s[3] == g['guard_entry_offset'] for g in g3_targets)
+                    ):
+                        problems.append(f"regions-low-cr3 plain relink: links_plain={f.get('links_plain_low_cr3', 0)} sample={low_s} g3_targets={g3_targets}")
                     if (
                         far_s[:3] != [d0 + GS2, d0 + GS3, 3]
                         or far_s[3] >= 3

@@ -1324,6 +1324,15 @@ pub struct K1 {
 struct K1RegionEvidence {
     checked_edges: Vec<K1CheckedEdge>,
     probing_stubs: Vec<K1ProbingStub>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    guarded_targets: Vec<K1GuardedTarget>,
+}
+#[derive(Debug, Default, serde::Serialize)]
+struct K1GuardedTarget {
+    rip: u64,
+    region: u64,
+    body_entry_offset: u64,
+    guard_entry_offset: u64,
 }
 #[derive(Debug, Default, serde::Serialize)]
 struct K1CheckedEdge {
@@ -1772,20 +1781,29 @@ fn region_evidence(area: Area) -> Option<K1RegionEvidence> {
     }
     let word = |offset: u64| u32::from_le_bytes(area.read::<4>(cache::code_at(offset)));
     let blocks = placed_blocks(area);
-    let body_region = |t: &cache::Block| {
-        let body = if t.flags & cache::INSTANCE != 0 {
+    fn body_block<'a>(blocks: &'a [cache::Block], t: &'a cache::Block) -> &'a cache::Block {
+        if t.flags & cache::INSTANCE != 0 {
             &blocks[t.shared as usize]
         } else {
             t
-        };
-        cache::region(u64::from(body.code))
-    };
+        }
+    }
     let mut by_key: HashMap<(u64, u64), Option<u64>> = HashMap::new();
+    let mut guarded_targets = Vec::new();
     for t in blocks.iter() {
         if t.flags & (cache::SYSTEM | cache::DEAD) != 0 {
             continue;
         }
-        let r = body_region(t);
+        let body = body_block(&blocks, t);
+        let r = cache::region(u64::from(body.code));
+        if t.flags & cache::INSTANCE == 0 && body.flags & cache::GUARDED != 0 && r >= 1 {
+            guarded_targets.push(K1GuardedTarget {
+                rip: t.rip,
+                region: r,
+                body_entry_offset: body.entry() - cache::CODE_VA,
+                guard_entry_offset: body.guard_entry() - cache::CODE_VA,
+            });
+        }
         by_key
             .entry((t.rip, t.context))
             .and_modify(|slot| {
@@ -1823,6 +1841,9 @@ fn region_evidence(area: Area) -> Option<K1RegionEvidence> {
                     let l1_region = active_table.and_then(|t| {
                         let (w0, w1) = cache::l1_slots_of(p.target);
                         [w0, w1].into_iter().find_map(|i| {
+                            if cache::segment_slot(t, i) {
+                                return None;
+                            }
                             let dl1: [u64; 2] = area.read_record(
                                 cache::LOOKUP_OFFSET + cache::DL1 + 16 * (t * cache::L1_ENTRIES + i),
                             );
@@ -1833,11 +1854,11 @@ fn region_evidence(area: Area) -> Option<K1RegionEvidence> {
                                 cache::LOOKUP_OFFSET + cache::L1_OWNERS + 4 * (t * cache::L1_ENTRIES + i),
                             )) & !cache::L1_FLAGS;
                             if owner != 0 && (owner as usize - 1) < blocks.len() {
-                                Some(body_region(&blocks[owner as usize - 1]))
+                                let tgt = &blocks[owner as usize - 1];
+                                (tgt.flags & cache::DEAD == 0)
+                                    .then(|| cache::region(u64::from(body_block(&blocks, tgt).code)))
                             } else {
-                                let off = dl1[1].wrapping_sub(cache::CODE_VA);
-                                (dl1[1] != cache::DL1_EMPTY && off < control.code_bytes)
-                                    .then(|| cache::region(off))
+                                None
                             }
                         })
                     });
@@ -1894,7 +1915,7 @@ fn region_evidence(area: Area) -> Option<K1RegionEvidence> {
             });
         }
     }
-    Some(K1RegionEvidence { checked_edges, probing_stubs })
+    Some(K1RegionEvidence { checked_edges, probing_stubs, guarded_targets })
 }
 /// Guest RAM was written by the host (only while every vCPU is stopped): each vCPU drops its cached code before it
 /// next runs guest code.
@@ -3680,9 +3701,17 @@ impl Answers {
         answers: usize,
         allowance: Arc<AnswerAllowance>,
     ) -> Arc<Self> {
+        Self::with_allowance_and_pick(supported, answers, allowance, Universal::default())
+    }
+    fn with_allowance_and_pick(
+        supported: u64,
+        answers: usize,
+        allowance: Arc<AnswerAllowance>,
+        pick: Universal,
+    ) -> Arc<Self> {
         let map = Arc::new(Self {
             supported,
-            pick: Universal::default(),
+            pick,
             shards: std::array::from_fn(|_| Mutex::default()),
             waits: Default::default(),
             dropped: Mutex::default(),
@@ -7415,14 +7444,14 @@ mod tests {
         assert_eq!(allow_pause.used(), map_p.own_bytes.load(Acquire));
 
         // 1b. Late split reclaim across two registered maps evicts moved index and preserves exact byte invariant:
+        // Use a deterministic hash key so each of the 16 shards deterministically gets 2 page-contained RIPs (`off < 4080`).
         let cap_split = SHARDS * 2 * size;
         let allow_split = AnswerAllowance::new(cap_split);
-        let m1 = Answers::with_allowance(u64::MAX, usize::MAX, allow_split.clone());
-        let m2 = Answers::with_allowance(u64::MAX, usize::MAX, allow_split.clone());
-        // Distribute 2 entries per shard (shard_cap = 2 * size) so m1 fills allow_split without per-shard sweeps,
-        // placing old_bytes_vec first in shard 0 (which m1.sweep_to visits first during allowance.reclaim()).
-        let mut shard_rips: [Vec<(Option<u32>, u64)>; SHARDS] = std::array::from_fn(|_| Vec::new());
-        for off in 0..4096u64 {
+        let fixed_pick = Universal([0, 1u128 << 124, 0, 0]);
+        let m1 = Answers::with_allowance_and_pick(u64::MAX, usize::MAX, allow_split.clone(), fixed_pick.clone());
+        let m2 = Answers::with_allowance_and_pick(u64::MAX, usize::MAX, allow_split.clone(), fixed_pick);
+        let mut shard_rips: [Vec<u64>; SHARDS] = std::array::from_fn(|_| Vec::new());
+        for off in 0..4080u64 {
             if shard_rips.iter().all(|v| v.len() >= 2) {
                 break;
             }
@@ -7430,45 +7459,33 @@ mod tests {
             let k = key(None, candidate, &[]);
             let idx = std::hash::BuildHasher::hash_one(&m1.pick, (k.0, k.1)) as usize % SHARDS;
             if shard_rips[idx].len() < 2 {
-                shard_rips[idx].push((None, candidate));
-            }
-        }
-        for lim in 0..4096u32 {
-            if shard_rips.iter().all(|v| v.len() >= 2) {
-                break;
-            }
-            let candidate = 0x7f00_0000_0000;
-            let k = key(Some(lim), candidate, &[]);
-            let idx = std::hash::BuildHasher::hash_one(&m1.pick, (k.0, k.1)) as usize % SHARDS;
-            if shard_rips[idx].len() < 2 {
-                shard_rips[idx].push((Some(lim), candidate));
+                shard_rips[idx].push(candidate);
             }
         }
         assert!(shard_rips.iter().all(|v| v.len() == 2));
         let mut old_bytes_vec = [0u8; 16];
         let mut old_rip = 0u64;
-        let mut old_lim = None;
         let mut seq = 0u64;
         for (s, rips) in shard_rips.iter().enumerate() {
-            for (slot, &(lim, rip)) in rips.iter().enumerate() {
+            for (slot, &rip) in rips.iter().enumerate() {
                 let mut b = [0u8; 16];
                 b[..8].copy_from_slice(&seq.to_le_bytes());
                 b[8..].copy_from_slice(&(seq + 1).to_le_bytes());
                 if s == 0 && slot == 0 {
                     old_bytes_vec = b;
                     old_rip = rip;
-                    old_lim = lim;
                 }
-                m1.insert(lim, entry(rip, 0, &b, 0, g), &b, rip);
+                m1.insert(None, entry(rip, 0, &b, 0, g), &b, rip);
                 seq += 1;
             }
         }
         assert_eq!(allow_split.used(), cap_split);
         let probe_rip = 0x7f00_0005_2000 | (old_rip & 0xfff);
-        assert!(m1.find_moved(&old_bytes_vec, probe_rip, old_lim, &g).is_some());
+        assert!(m1.find_moved(&old_bytes_vec, probe_rip, None, &g).is_some());
         let e_new = entry(0x7f00_0000_3100, 1, &[0xcc; 16], 0, g);
         m2.insert(None, e_new, &[0xcc; 16], 0x7f00_0000_3100);
-        assert!(m1.find_moved(&old_bytes_vec, probe_rip, old_lim, &g).is_none(), "reclaimed entry must leave moved index");
+        assert_eq!(m2.kept().0, size, "m2 must retain the newly inserted replacement after cross-map reclaim");
+        assert!(m1.find_moved(&old_bytes_vec, probe_rip, None, &g).is_none(), "reclaimed entry must leave moved index");
         let sum_kept = m1.kept().0 + m2.kept().0;
         let sum_own = m1.own_bytes.load(Acquire) + m2.own_bytes.load(Acquire);
         assert_eq!(allow_split.used(), sum_kept);
@@ -7505,16 +7522,29 @@ mod tests {
         //    plus explicit consume -> reinsert -> pump eviction of stale queue entry check:
         let allow_churn = AnswerAllowance::new(SHARDS * 4 * size);
         let map_c = Answers::with_allowance(u64::MAX, usize::MAX, allow_churn.clone());
+        let mut tracked = None;
+        let mut recompiled_hits = 0usize;
         for i in 0..131_073u64 {
             let mut b = [0u8; 16];
             b[..8].copy_from_slice(&i.to_le_bytes());
             b[8..].copy_from_slice(&(i ^ 0x5555_5555).to_le_bytes());
             let e = entry(0x1100 + (i << 12), 0, &b, 0, g);
+            if i == 0 {
+                tracked = Some((e.clone(), b));
+            }
             if i % 2 == 0 {
                 let _ = map_c.recompiled(None, &e);
             }
             map_c.insert(None, e, &b, 0x1100);
+            if i == 65_000 {
+                if let Some((ref te, _)) = tracked {
+                    if map_c.recompiled(None, te).is_some() {
+                        recompiled_hits += 1;
+                    }
+                }
+            }
         }
+        assert!(recompiled_hits >= 1, "expected at least one real recompiled hit after churn eviction");
         assert!(allow_churn.used() <= SHARDS * 4 * size);
         {
             let d = map_c.dropped.lock().unwrap();
@@ -7526,14 +7556,15 @@ mod tests {
         let target_fp = 0xdead_beef_cafe_0001u64;
         dropped_test.insert(target_fp, 1);
         assert_eq!(dropped_test.remove(target_fp), Some(1));
-        for k in 1..=(DROPPED_CAP as u64 - 1) {
+        for k in 1..=(DROPPED_CAP as u64 - 2) {
             dropped_test.insert(0x1000_0000_0000 + k, 0);
         }
-        // Reinsert target_fp (its stale first queue occurrence is still at the front of `order`!):
+        // Reinsert target_fp (now order.len() == DROPPED_CAP, stale first occurrence still at front of `order`!):
         dropped_test.insert(target_fp, 2);
-        // One more distinct insert pops the stale first occurrence of target_fp without removing the fresh (2, seq) entry:
+        // One more distinct insert pops the stale first occurrence of target_fp while fresh (2, seq) is live in `map`:
         dropped_test.insert(0x2000_0000_0001, 0);
         assert_eq!(dropped_test.remove(target_fp), Some(2));
+        assert!(dropped_test.map.len() <= DROPPED_CAP && dropped_test.order.len() <= DROPPED_CAP);
     }
 
     /// The moved index finds an answer's bytes at another page offset when they lie in the page there, under the
