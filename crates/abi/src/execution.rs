@@ -798,6 +798,29 @@ pub mod cache {
     pub const GUARD_MISS: usize = DISPATCH + 64;
     pub const DISPATCH_SLOT_BYTES: usize = 128;
     pub const DISPATCH_SLOTS: usize = DISPATCH_BYTES / DISPATCH_SLOT_BYTES;
+
+    /// Checks whether a checked-link `svc` word targets an active dispatch slot belonging to `source_context`.
+    #[inline]
+    pub fn checked_slot_valid(
+        svc: u64,
+        to: u64,
+        slot_contexts: &[u64; DISPATCH_SLOTS],
+        source_context: u64,
+    ) -> bool {
+        if region(to) != region(svc) {
+            return false;
+        }
+        let head = head_offset(to);
+        let Some(off) = head.checked_sub(DISPATCH as u64) else {
+            return false;
+        };
+        let slot = DISPATCH_SLOT_BYTES as u64;
+        if off == 0 || off >= DISPATCH_BYTES as u64 || off % slot != 0 {
+            return false;
+        }
+        let slot_k = (off / slot) as usize;
+        slot_k < DISPATCH_SLOTS && slot_contexts[slot_k] == source_context
+    }
     /// L1: [`L1_TABLES`] tables of two-way sets, kept as data ([`DL1`]). A set is [`L1_WAYS`] entries, indexed by
     /// `rip & L1_SET_MASK` ([`L1_SET_BITS`] RIP bits). Each table holds entries of one code context
     /// ([`Control::l1_contexts`]); a context's dispatcher slot names its table (perf chunk 5: a CPL change switches tables

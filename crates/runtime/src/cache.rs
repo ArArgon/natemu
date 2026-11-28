@@ -1511,7 +1511,7 @@ fn check_out_slots() {
     let line = u64::from(core::panic::Location::caller().line());
     let c = control();
     for n in 0..c.blocks as usize {
-        let id = id_of(block(n));
+        let id = record_id(u64::from(unsafe { *index(n) }));
         for k in 0..MAX_LINK_POINTS {
             let slot = u64::from(block(n).out[k]);
             let named = slot
@@ -1871,24 +1871,25 @@ pub fn bits32(context: u64) -> bool {
 /// `None` (nothing filed): the code area or the arena is full, or the rewrite or its proof refused (counted
 /// [`count::UNPROVED`], a resident fault the check halts on).
 pub fn share(
-    t_id: u32,
+    s: &mut natemu_abi::execution::State,
     source_id: Option<u32>,
-    fetch_gen: Option<[u32; 2]>,
-    placed_epoch: u64,
-    missed: u64,
-    drain_epoch: &mut impl FnMut() -> u64,
+    t_id: u32,
 ) -> ShareOutcome {
-    if placed_epoch != missed {
-        return ShareOutcome::Flushed;
-    }
-    let t0 = block_by_id(t_id);
-    if state_acquire(t0) & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
-        || !gens_live(t0)
-        || t0.flags & DEAD != 0
-    {
+    let missed = s.generation;
+    let fetch_gen = source_id.is_none().then(|| control().fetch_gen);
+    let live_marked = |id: u32| {
+        let b = block_by_id(id);
+        state_acquire(b) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
+            && gens_live(b)
+            && b.flags & DEAD == 0
+            && marked(b.source_gpa[0])
+            && (b.source_gpa[1] == u64::MAX || marked(b.source_gpa[1]))
+    };
+    if !live_marked(t_id) || source_id.is_some_and(|sid| !live_marked(sid)) {
         return ShareOutcome::Stale;
     }
-    if run_tested(t0) {
+    let t0 = block_by_id(t_id);
+    if run_tested(t0) || t0.flags & GLOBAL != 0 {
         unsafe { (*block_ptr_by_id(t_id)).flags |= UNSHAREABLE };
         return ShareOutcome::Ineligible;
     }
@@ -1950,11 +1951,15 @@ pub fn share(
                 }
             }
             let bits32 = bits32(t.context);
-            if t.flags & GLOBAL != 0 || pic::eligible(at, relocs(t), &t.links, t.rip, bits32).is_err() {
+            if let Err(why) = pic::eligible(at, relocs(t), &t.links, t.rip, bits32) {
+                counted(why);
                 (true, None, core::ptr::null(), 0)
             } else {
                 if pic::rewrite(at, relocs(t), &mut links, t.rip, bits32).is_err() {
                     counted(count::UNPROVED);
+                    if control().reuse != REUSE_CHECK {
+                        (*block_ptr_by_id(t_id)).flags |= UNSHAREABLE;
+                    }
                     return ShareOutcome::Ineligible;
                 }
                 relocate(code, u64::from(t.dispatch_exit), dispatcher_for(t.context));
@@ -1978,6 +1983,9 @@ pub fn share(
                     bits32,
                 ) {
                     counted(count::UNPROVED);
+                    if control().reuse != REUSE_CHECK {
+                        (*block_ptr_by_id(t_id)).flags |= UNSHAREABLE;
+                    }
                     return ShareOutcome::Ineligible;
                 }
                 point_probes(code, sites(t).iter().copied(), t.context);
@@ -2026,19 +2034,19 @@ pub fn share(
     let Some(new_id) = (unsafe { file_unready(record, tail_ptr, tail, 0) }) else {
         return ShareOutcome::Full;
     };
-    let extra_live = || {
-        let t = block_by_id(t_id);
-        state_acquire(t) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
-            && gens_live(t)
-            && t.flags & DEAD == 0
-            && source_id.is_none_or(|sid| {
-                let s = block_by_id(sid);
-                state_acquire(s) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
-                    && gens_live(s)
-                    && s.flags & DEAD == 0
-            })
-    };
-    match publish_id(new_id, placed_epoch, missed, Some(code_end), None, extra_live, drain_epoch) {
+    let extra_live = || live_marked(t_id) && source_id.is_none_or(live_marked);
+    match publish_id(
+        new_id,
+        missed,
+        missed,
+        Some(code_end),
+        None,
+        extra_live,
+        &mut || {
+            crate::execution::take_invalidations(s);
+            s.generation
+        },
+    ) {
         PlaceOutcome::Ready(b) => {
             counted(count::SHARES);
             ShareOutcome::Ready(id_of(b))
@@ -2121,8 +2129,15 @@ pub fn guards_on() -> bool {
         && c.pic_test == 0
         && !cfg!(feature = "pic-count")
 }
+fn d3_active(c: &Control) -> bool {
+    c.store_regions != 0 || c.link_form_plain == 2
+}
 fn low_cr3_disabled(c: &Control) -> bool {
-    c.low_cr3_off != 0 || c.link_form_plain != 0 || c.pic_test != 0 || cfg!(feature = "pic-count")
+    d3_active(c)
+        || c.low_cr3_off != 0
+        || c.link_form_plain != 0
+        || c.pic_test != 0
+        || cfg!(feature = "pic-count")
 }
 /// One-shot demotion on transitioning `LowCr3::active` from 0 to 1: unlinks pre-existing non-global
 /// cross-page guarded links from `LOCAL` (so their next execution re-links plainly in `CR3`) and
@@ -3514,12 +3529,11 @@ fn link_entry(source: &Block, code: &Block) -> u64 {
 /// else by the target's [`GLOBAL`], which stays as it is while the target is current, that is while the link is there).
 /// Link points already branching there stay, unless the record area is full: then links are dropped first.
 pub fn link(
+    s: &mut natemu_abi::execution::State,
     source_id: u32,
     target_id: u32,
     at: u64,
     to: u64,
-    placed_epoch: u64,
-    drain_epoch: &mut impl FnMut() -> u64,
 ) -> Link {
     {
         let source = block_by_id(source_id);
@@ -3534,7 +3548,7 @@ pub fn link(
             return Link::Stale;
         }
     }
-    let (shared, now_id, local_shared, can_low_cr3, link_form_plain, far) = {
+    let (shared, now_id, local_shared, local_abs, can_low_cr3, link_form_plain, far) = {
         let (shared, need_share, target_rip, target_gpa, target_ctx, local_ok, link_form_plain) = {
             let source = block_by_id(source_id);
             let target = block_by_id(target_id);
@@ -3581,14 +3595,21 @@ pub fn link(
                 }
             })
             .0
-            .filter(|t| t.flags & TRANSLATION != 0 && t.source_gpa == target_gpa)
+            .filter(|t| {
+                t.flags & TRANSLATION != 0
+                    && t.source_gpa == target_gpa
+                    && t.context == target_ctx
+                    && state_acquire(t) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
+                    && gens_live(t)
+            })
             .map(id_of);
             if let Some(t_id) = existing {
                 Some(t_id)
             } else {
-                match share(target_id, Some(source_id), None, placed_epoch, placed_epoch, drain_epoch) {
+                match share(s, Some(source_id), target_id) {
                     ShareOutcome::Ready(t_id) => Some(t_id),
-                    ShareOutcome::Ineligible | ShareOutcome::Full => None,
+                    ShareOutcome::Ineligible => None,
+                    ShareOutcome::Full => return Link::Linked(0),
                     ShareOutcome::Stale => return Link::Stale,
                     ShareOutcome::Flushed => return Link::Flushed,
                 }
@@ -3612,18 +3633,24 @@ pub fn link(
                 && (code.source_gpa[1] == u64::MAX || code.source_gpa[1] == source.source_gpa[1])
         };
         let code = now_id.map(block_by_id).unwrap_or_else(|| code_of(target));
+        let d3 = d3_active(control());
         let far = area::region(link_entry(source, code)) != area::region(u64::from(source.code));
         let local_shared = !far
             && local_ok
             && (target.flags & (INSTANCE | TRANSLATION) != 0 || now_id.is_some())
             && same_frames(code, source);
-        let can_low_cr3 = !far
+        let local_abs = !far
+            && !shared
+            && target.flags & (INSTANCE | TRANSLATION) == 0
+            && local(target, source);
+        let can_low_cr3 = !d3
+            && !far
             && !local_shared
             && !shared
             && target.flags & (INSTANCE | TRANSLATION) == 0
             && !local(target, source)
             && target.flags & GLOBAL == 0;
-        (shared, now_id, local_shared, can_low_cr3, link_form_plain, far)
+        (shared, now_id, local_shared, local_abs, can_low_cr3, link_form_plain, far)
     };
     if far {
         control().far_links += 1;
@@ -3638,17 +3665,23 @@ pub fn link(
         let points = || source.links.iter().filter(move |p| named(p));
         let code = now_id.map(block_by_id).unwrap_or_else(|| code_of(target));
         let code_id = id_of(code);
-        let guarded = !far
+        let d3 = d3_active(control());
+        let guarded = !d3
+            && !far
             && !local_shared
             && !shared
             && !low_cr3_plain
             && target.flags & (INSTANCE | TRANSLATION) == 0
             && code.flags & GUARDED != 0
             && !local(target, source);
-        let cross_checked = match link_form_plain {
-            0 => target.flags & GLOBAL == 0 && !low_cr3_plain,
-            2 => true,
-            _ => false,
+        let cross_checked = if d3 {
+            true
+        } else {
+            match link_form_plain {
+                0 => target.flags & GLOBAL == 0 && !low_cr3_plain,
+                2 => true,
+                _ => false,
+            }
         };
         let checked = !local_shared
             && !guarded
@@ -3677,21 +3710,30 @@ pub fn link(
                 link_at(source, offset_of(p))
             }
         };
-        let slots = (area::DISPATCH + area::DISPATCH_SLOT_BYTES) as u64..(area::DISPATCH + area::DISPATCH_BYTES) as u64;
         let (links_susp, links) = {
             let c = control();
             (c.links_susp, c.links)
         };
+        let body_target = local_shared
+            || (!shared
+                && !far
+                && code.flags & (INSTANCE | TRANSLATION) == 0
+                && local(code, source));
+        let same_frames = |t: &Block, source: &Block| {
+            t.source_gpa[0] == source.source_gpa[0]
+                && (t.source_gpa[1] == u64::MAX || t.source_gpa[1] == source.source_gpa[1])
+        };
         let in_some_form = |k: usize, p: &LinkPoint| {
             links_to(word_at(p), entry)
-                || links_to(link_at(source, u64::from(p.offset)), link_entry(source, code))
-                || code.flags & GUARDED != 0 && links_to(link_at(source, u64::from(p.offset)), code.guard_entry() - area::CODE_VA)
+                || (body_target && links_to(link_at(source, u64::from(p.offset)), link_entry(source, code)))
+                || (!d3
+                    && code.flags & GUARDED != 0
+                    && links_to(link_at(source, u64::from(p.offset)), code.guard_entry() - area::CODE_VA))
                 || {
                     let svc = u64::from(source.code) + svc_slot(source, p);
                     let to = destination(svc);
                     word(svc) & 0xfc00_0000 == 0x1400_0000
-                        && area::region(to) == area::region(svc)
-                        && slots.contains(&area::head_offset(to))
+                        && area::checked_slot_valid(svc, to, &control().slot_contexts, source.context)
                 }
                 || u64::from(source.out[k]).checked_sub(1).is_some_and(|idx| {
                     idx >= links_susp && idx < links && {
@@ -3700,13 +3742,28 @@ pub fn link(
                             let t = block_by_id(r.target);
                             state_acquire(t) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
                                 && t.flags & DEAD == 0
-                                && t.rip == p.target
+                                && gens_live(t)
                                 && t.context == source.context
                                 && area::region(u64::from(t.code)) == area::region(u64::from(source.code))
-                                && ((t.flags & GUARDED != 0
-                                    && links_to(link_at(source, u64::from(p.offset)), t.guard_entry() - area::CODE_VA))
-                                    || (local(t, source)
-                                        && links_to(link_at(source, u64::from(p.offset)), link_entry(source, t))))
+                                && if d3 {
+                                    links_to(link_at(source, u64::from(p.offset)), link_entry(source, t))
+                                        && if shared {
+                                            t.flags & TRANSLATION != 0
+                                                && (t.rip & 0xfff) == (p.target & 0xfff)
+                                                && same_frames(t, source)
+                                                && (p.target >> 12) == (source.rip >> 12)
+                                        } else {
+                                            t.rip == p.target
+                                                && t.flags & (INSTANCE | TRANSLATION) == 0
+                                                && local(t, source)
+                                        }
+                                } else {
+                                    t.rip == p.target
+                                        && ((t.flags & GUARDED != 0
+                                            && links_to(link_at(source, u64::from(p.offset)), t.guard_entry() - area::CODE_VA))
+                                            || (local(t, source)
+                                                && links_to(link_at(source, u64::from(p.offset)), link_entry(source, t))))
+                                }
                         }
                     }
                 })
@@ -3718,7 +3775,7 @@ pub fn link(
         }
         let (segment, inbound) = if checked {
             (CHECKED, 0)
-        } else if local_shared || local(target, source) || guarded {
+        } else if local_shared || local_abs || guarded {
             (LOCAL, LOCAL_INBOUND)
         } else if target.flags & GLOBAL != 0 {
             (TLB, INBOUND)
@@ -4288,16 +4345,33 @@ fn unlink_word(r: LinkRecord) -> Option<u64> {
     };
     // (A checked link's word is `b` to a dispatcher slot, [`area::CHECKED`].)
     if r.target & area::CHECKED != 0 {
-        let slots = (area::DISPATCH + area::DISPATCH_SLOT_BYTES) as u64
-            ..(area::DISPATCH + area::DISPATCH_BYTES) as u64;
         let to = destination(at);
         let into = word(at) & 0xfc00_0000 == 0x1400_0000
-            && area::region(to) == area::region(at)
-            && slots.contains(&area::head_offset(to));
+            && area::checked_slot_valid(at, to, &control().slot_contexts, source.context);
         return (into && r.original == pic::SVC_LINK).then(|| restore(at));
     }
     let target = block_by_id(r.target);
+    if area::region(u64::from(target.code)) != area::region(u64::from(source.code)) {
+        return None;
+    }
     let entry = link_entry(source, target);
+    if d3_active(control()) {
+        let dying = target.flags & DEAD != 0 || state_acquire(target) & BLOCK_DEAD != 0;
+        let ok_d3 = if dying {
+            true
+        } else if source.flags & PIC != 0 {
+            target.flags & TRANSLATION != 0
+                && target.source_gpa[0] == source.source_gpa[0]
+                && (target.source_gpa[1] == u64::MAX || target.source_gpa[1] == source.source_gpa[1])
+                && source
+                    .links
+                    .get(r.point())
+                    .is_some_and(|p| p.target >> 12 == source.rip >> 12)
+        } else {
+            target.flags & (INSTANCE | TRANSLATION) == 0 && local(target, source)
+        };
+        return (ok_d3 && links_to(at, entry)).then(|| restore(at));
+    }
     // (Frame-keyed plan 8.2, review B1: a guarded block's link from another page enters its stub.)
     let guard = (target.flags & GUARDED != 0).then(|| target.guard_entry() - area::CODE_VA);
     (links_to(at, entry) || guard.is_some_and(|g| links_to(at, g))).then(|| restore(at))
@@ -4503,23 +4577,49 @@ fn cut_with(doomed: impl Iterator<Item = u32>, dead: bool, set_block_dead: bool)
 #[track_caller]
 fn check_no_dead_links() {
     let line = u64::from(core::panic::Location::caller().line());
-    let (links, links_susp, links_tlb) = {
+    let (links, links_susp, links_cr3, links_tlb, links_local, d3) = {
         let c = control();
-        (c.links, c.links_susp, c.links_tlb)
+        (c.links, c.links_susp, c.links_cr3, c.links_tlb, c.links_local, d3_active(c))
+    };
+    if d3 && (links_susp != 0 || links_cr3 != 0 || links_tlb != 0) {
+        crate::execution::halt_native(
+            [line, links_susp, links_tlb],
+            natemu_abi::execution::stop::LINK_CHECK,
+        )
+    }
+    let live = |id: u32| {
+        let b = block_by_id(id);
+        state_acquire(b) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
+            && b.flags & DEAD == 0
+            && gens_live(b)
     };
     for i in 0..links as usize {
         let r = unsafe { record(i).read() };
-        let dead = |id: u32| block_by_id(id).flags & DEAD != 0;
         let susp = (i as u64) < links_susp;
-        let bad = dead(r.source) && !susp
-            || r.target & area::CHECKED == 0
-                && (dead(r.target)
-                    || (i as u64) < links_tlb && {
-                        let t = block_by_id(r.target);
-                        (!susp && !current(t)) || t.flags & INBOUND == 0
-                    });
+        let mut bad = !live(r.source) && !susp;
+        if !bad && r.target & area::CHECKED == 0 {
+            let t = block_by_id(r.target);
+            let s = block_by_id(r.source);
+            bad = !live(r.target)
+                || (i as u64) < links_tlb && ((!susp && !current(t)) || t.flags & INBOUND == 0)
+                || d3
+                    && ((i as u64) >= links_local
+                        || area::region(u64::from(t.code)) != area::region(u64::from(s.code))
+                        || t.context != s.context
+                        || if s.flags & PIC != 0 {
+                            t.flags & TRANSLATION == 0
+                                || t.source_gpa[0] != s.source_gpa[0]
+                                || (t.source_gpa[1] != u64::MAX
+                                    && t.source_gpa[1] != s.source_gpa[1])
+                        } else {
+                            t.flags & (INSTANCE | TRANSLATION) != 0 || !local(t, s)
+                        });
+        }
         if bad {
-            crate::execution::halt_native([line, i as u64, u64::from(r.source)], natemu_abi::execution::stop::LINK_CHECK)
+            crate::execution::halt_native(
+                [line, i as u64, u64::from(r.source)],
+                natemu_abi::execution::stop::LINK_CHECK,
+            )
         }
     }
 }
@@ -4686,6 +4786,9 @@ fn suspend(scope: usize) -> Option<u64> {
         let c = control();
         (c.ctr_el0, c.links_susp, *ends(c)[scope])
     };
+    if from == to {
+        return Some(0);
+    }
     for i in from..to {
         let r = unsafe { record(i as usize).read() };
         // (A suspended record is named by no outbound slot: its source's point may be linked to another block meanwhile.)
@@ -4722,6 +4825,9 @@ fn suspend(scope: usize) -> Option<u64> {
 /// segments' tails fill the gap. Returns the records dropped.
 fn drop_suspended() -> u64 {
     let n = control().links_susp;
+    if n == 0 {
+        return 0;
+    }
     for i in 0..n {
         list_del(i as usize);
     }

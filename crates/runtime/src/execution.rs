@@ -448,7 +448,8 @@ unsafe fn find_from(
                         }
                         cache::block_by_id(copy_id)
                     }
-                    ReuseOutcome::StaleOrFlushed => return None,
+                    ReuseOutcome::Stale => return None,
+                    ReuseOutcome::Flushed => continue,
                     ReuseOutcome::Full => {
                         if flushed {
                             halt(s, stop::BAD_REPLY)
@@ -925,12 +926,8 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
             }
             step(&mut s)
         };
-        let target_id = if target.flags & cache::STEP != 0 {
-            u32::MAX
-        } else {
-            cache::id_of(target)
-        };
         let target_flags = target.flags;
+        let target_id = (target_flags & cache::STEP == 0).then(|| cache::id_of(target));
         match source {
             // Flushed, or its page invalidated (queued), while the target was found.
             Some(src) if s.generation != generation || cache::block_by_id(src).flags & cache::DEAD != 0 => {
@@ -941,34 +938,40 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
             Some(_) if at_breakpoint(&s.cpu, s.cpu.rip) => {}
             Some(src)
                 if target_flags & cache::block_by_id(src).flags & cache::STI_FIRST != 0 && s.cpu.rip == here => {}
-            Some(src) => match {
-                let p = crate::perf::enter(crate::perf::PATCH);
-                let placed_epoch = s.generation;
-                let linked = cache::link(src, target_id, here, s.cpu.rip, placed_epoch, &mut || {
-                    take_invalidations(&mut s);
-                    s.generation
-                });
-                crate::perf::leave(p);
-                s.unlinks += cache::take_demoted();
-                linked
-            } {
-                cache::Link::Linked(n) => {
-                    s.links += n;
-                    let c = cache::control();
-                    if n != 0 && c.revalidated == revalidated && c.blocks == blocks {
-                        c.linked_current += 1;
-                        c.linked_current_ticks += crate::perf::link_since(link_mark);
+            Some(src) => {
+                let Some(target_id) = target_id else {
+                    halt(&s, stop::BAD_LINK);
+                };
+                match {
+                    let p = crate::perf::enter(crate::perf::PATCH);
+                    let rip = s.cpu.rip;
+                    let linked = cache::link(&mut s, src, target_id, here, rip);
+                    crate::perf::leave(p);
+                    s.unlinks += cache::take_demoted();
+                    linked
+                } {
+                    cache::Link::Linked(n) => {
+                        s.links += n;
+                        let c = cache::control();
+                        if n != 0 && c.revalidated == revalidated && c.blocks == blocks {
+                            c.linked_current += 1;
+                            c.linked_current_ticks += crate::perf::link_since(link_mark);
+                        }
                     }
+                    cache::Link::Stale => {
+                        s.stale_links += 1;
+                        step(&mut s)
+                    }
+                    cache::Link::Flushed => {
+                        s.stale_links += 1;
+                        dispatch(&mut s)
+                    }
+                    cache::Link::Bad => halt(&s, stop::BAD_LINK),
                 }
-                cache::Link::Stale | cache::Link::Flushed => {
-                    s.stale_links += 1;
-                    step(&mut s)
-                }
-                cache::Link::Bad => halt(&s, stop::BAD_LINK),
-            },
+            }
             None => {}
         }
-        enter(&mut s, cache::block_or_step(target_id))
+        enter(&mut s, cache::block_or_step(target_id.unwrap_or(u32::MAX)))
     }
 }
 
@@ -1607,7 +1610,8 @@ impl WalkCache {
 
 enum ReuseOutcome {
     Ready(&'static Block),
-    StaleOrFlushed,
+    Stale,
+    Flushed,
     Full,
     Ask(Reply),
 }
@@ -1775,7 +1779,7 @@ unsafe fn reused(
     apply_first(s, true, walks);
     if s.generation != missed {
         unwalk(s);
-        return ReuseOutcome::StaleOrFlushed;
+        return ReuseOutcome::Flushed;
     }
     let rip = s.cpu.rip;
     let (fetched, reuse_fences, reuse_mode) = {
@@ -1837,7 +1841,7 @@ unsafe fn reused(
         if s.generation != generation || s.generation != missed {
             unwalk(s);
             crate::perf::leave(p);
-            return ReuseOutcome::StaleOrFlushed;
+            return ReuseOutcome::Flushed;
         }
         let b = cache::block_by_id(b_id);
         let b_live = cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD)
@@ -1864,26 +1868,18 @@ unsafe fn reused(
             let shared_id = if already_translation {
                 Some(b_id)
             } else if need_share {
-                match cache::share(
-                    b_id,
-                    None,
-                    Some(fetch_gen),
-                    s.generation,
-                    missed,
-                    &mut || {
-                        take_invalidations(s);
-                        s.generation
-                    },
-                ) {
+                match cache::share(s, None, b_id) {
                     cache::ShareOutcome::Ready(t_id) => Some(t_id),
-                    cache::ShareOutcome::Ineligible => None,
-                    cache::ShareOutcome::Stale | cache::ShareOutcome::Flushed => {
+                    cache::ShareOutcome::Ineligible | cache::ShareOutcome::Full => None,
+                    cache::ShareOutcome::Stale => {
+                        unwalk(s);
                         crate::perf::leave(p);
-                        return ReuseOutcome::StaleOrFlushed;
+                        return ReuseOutcome::Stale;
                     }
-                    cache::ShareOutcome::Full => {
+                    cache::ShareOutcome::Flushed => {
+                        unwalk(s);
                         crate::perf::leave(p);
-                        return ReuseOutcome::Full;
+                        return ReuseOutcome::Flushed;
                     }
                 }
             } else {
@@ -1912,9 +1908,15 @@ unsafe fn reused(
                     cache::control().reuse_copies += 1;
                     return ReuseOutcome::Ready(placed);
                 }
-                Ok(cache::PlaceOutcome::Stale | cache::PlaceOutcome::Flushed) => {
+                Ok(cache::PlaceOutcome::Stale) => {
+                    unwalk(s);
                     crate::perf::leave(p);
-                    return ReuseOutcome::StaleOrFlushed;
+                    return ReuseOutcome::Stale;
+                }
+                Ok(cache::PlaceOutcome::Flushed) => {
+                    unwalk(s);
+                    crate::perf::leave(p);
+                    return ReuseOutcome::Flushed;
                 }
                 Ok(cache::PlaceOutcome::Full) => {
                     crate::perf::leave(p);
@@ -1931,9 +1933,8 @@ unsafe fn reused(
     }
     match unsafe { pooled(s, context, missed, walks) } {
         Some(cache::PlaceOutcome::Ready(placed)) => ReuseOutcome::Ready(placed),
-        Some(cache::PlaceOutcome::Stale | cache::PlaceOutcome::Flushed) => {
-            ReuseOutcome::StaleOrFlushed
-        }
+        Some(cache::PlaceOutcome::Stale) => ReuseOutcome::Stale,
+        Some(cache::PlaceOutcome::Flushed) => ReuseOutcome::Flushed,
         Some(cache::PlaceOutcome::Full) => ReuseOutcome::Full,
         None => ReuseOutcome::Ask(unsafe { ask_with_walks(s, REQUEST_TRANSLATE, walks) }),
     }
@@ -2530,7 +2531,7 @@ fn serve_peers(s: &mut State, bits: u64) {
 
 /// Applies this vCPU's pending invalidations (listed pages drop their blocks; host writes to guest RAM while it was
 /// stopped flush) and resets its shadows when a peer asks.
-fn take_invalidations(s: &mut State) {
+pub(crate) fn take_invalidations(s: &mut State) {
     let Some(pending) = cache::drain() else {
         halt(s, stop::BAD_LINK)
     };

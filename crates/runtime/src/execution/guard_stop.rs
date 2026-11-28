@@ -22,6 +22,27 @@ pub(super) fn entry(s: &mut State, f: &mut NativeFrame, code: &Block) -> Option<
         s.native = [detail, expected, actual];
         halt(s, stop::BAD_REPLY)
     };
+    if layout == 4 {
+        if s.cpu.rflags & super::RFLAGS_RF == 0 || c.guard_stop_break[0] != 0 {
+            return None;
+        }
+        let Some(owner_block) = cache::current_at(owner, code.context) else {
+            fail(s, 14, owner, code.rip);
+        };
+        if owner_block.flags & (DEAD | GUARDED) != GUARDED || !cache::guards_on() {
+            fail(s, 15, u64::from(GUARDED), u64::from(owner_block.flags));
+        }
+        let pc = owner_block.guard_entry();
+        let offset = pc - CODE_VA;
+        let original = cache::word(offset);
+        if head_offset(offset) != offset || region(offset) != 0 {
+            cache::rewrite_head(offset, BRK_WORD);
+        } else {
+            cache::rewrite(offset, BRK_WORD);
+        }
+        cache::control().guard_stop_break = [pc, u64::from(original), 0];
+        return None;
+    }
     if layout == 3 {
         if c.irq_dispatch_sample[0] != 0 || c.guard_stop_break[0] != 0 {
             return None;

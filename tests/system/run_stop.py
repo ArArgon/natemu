@@ -57,7 +57,7 @@ MOST = {'rep-entry': [(REFUSED, 0)], 'flush': [(REFUSED, 0)], 'tail': [(REFUSED,
 
 def _clean_env(**updates):
     env = dict(os.environ)
-    for k in ('NATEMU_STOP_TEST', 'NATEMU_PIC_TEST', 'NATEMU_STORE_TEST', 'NATEMU_REGION_CAP', 'NATEMU_GUARDS', 'NATEMU_PIC', 'NATEMU_MISS_FAST', 'NATEMU_LOW_CR3'):
+    for k in ('NATEMU_STOP_TEST', 'NATEMU_PIC_TEST', 'NATEMU_STORE_TEST', 'NATEMU_REGION_CAP', 'NATEMU_GUARDS', 'NATEMU_PIC', 'NATEMU_MISS_FAST', 'NATEMU_LOW_CR3', 'NATEMU_STORE_OFF', 'NATEMU_LINK_FORM', 'NATEMU_GUARD_STOP_TEST'):
         env.pop(k, None)
     env.update(updates)
     return env
@@ -522,11 +522,14 @@ def run_d5_guard(a, host, runtime):
     if cpus:
         c = cpus[0]
         k1 = c['stats']['k1']
+        fk = k1.get('fkeys', {})
         r8, r9, r10 = (smp.num(c['gpr'][P.REGS.index(reg)]) for reg in ('r8', 'r9', 'r10'))
         if not (r8 == r10 and r9 == r10 and n_iters <= r10 <= max_iters):
             problems.append(f'r8={r8} r9={r9} r10={r10}, want equal in [{n_iters}, {max_iters}]')
-        if k1.get('fkeys', {}).get('links_guarded', 0) < 1:
-            problems.append(f"links_guarded={k1.get('fkeys', {}).get('links_guarded', 0)}, want >= 1")
+        if k1.get('store', [0])[0] < 1:
+            problems.append(f"store={k1.get('store')}, want store_regions >= 1")
+        if fk.get('links_guarded', 0) != 0 or fk.get('links_checked_cross', 0) < 1:
+            problems.append(f'fkeys={fk}, want links_guarded == 0 and links_checked_cross >= 1')
         if c['kicks']['stops_entry'] < 1:
             problems.append(f"stops_entry={c['kicks']['stops_entry']}, want >= 1 (in_guard doorbell)")
         sp = _mem_map(c)[sync_page]
@@ -534,6 +537,55 @@ def run_d5_guard(a, host, runtime):
         brf = int.from_bytes(sp[24:32], 'little')
         if oh < want_hits or brf != 0:
             problems.append(f'owner_hits={oh} bad_rf={brf}, want >= {want_hits} and 0 (completed() clears RF)')
+    a.hooks_host = getattr(a, 'hooks_host', None)
+    a.hooks_runtime = getattr(a, 'hooks_runtime', None)
+    h_host, h_rt = K.hooks_build(a)
+    stub_u_body = (f'{_call_reg("warm", owner)}'
+                   + '    mov ecx, 16\n.wpl:\n' + _call_reg('wp', p_addr) + '    dec ecx\n    jnz .wpl\n'
+                   + '    xor r8d, r8d\n    xor r9d, r9d\n'
+                   + '    lea r13, [rel .gret]\n'
+                   + '    mov rbx, rsp\n    xor eax, eax\n    mov ax, ss\n    push rax\n    push rbx\n'
+                   + '    pushfq\n    or qword [rsp], 0x13200\n'
+                   + '    xor eax, eax\n    mov ax, cs\n    push rax\n'
+                   + f'    mov rax, {p_addr:#x}\n    push rax\n    iretq\n.gret:\n'
+                   + f'    mov rax, {sw_exit:#x}\n    jmp rax\n')
+    stub_prog = {
+        'format': 'natemu-smp-v1', 'name': 'd5-guard-rf-stub', 'ncpu': 1, 'system': True, 'params': {},
+        'bodies': [P.body(s0, P.sys_text(0, '    cli\n' + '    pushfq\n    or qword [rsp], 0x3000\n    and qword [rsp], ~0x200\n    popfq\n'
+                                        + f'    lea r12, [rel .back_cpl0]\n    mov rax, {sw_enter:#x}\n    jmp rax\n.back_cpl0:\n'))],
+        'cpus': [dict(P.cpu(0, s0), cpl=0, switches=[(sw_enter, 3), (sw_exit, 0)], **{'if': 0})],
+        'memory': P.sys_tables(0, 0, 1, {}) + [
+            P.zero(d0 + 0x3000, 0x1000), P.zero(sync_page, 0x800),
+            dict(P.zero(d0 + P.SAVE, 8), capture=False),
+            {'addr': f'0x{sw_enter:x}', 'data': sw_enter_bytes.hex(), 'capture': False},
+            {'addr': f'0x{sw_exit:x}', 'data': sw_exit_bytes.hex(), 'capture': False},
+            {'addr': f'0x{u_entry:x}', 'data': P.asm(f'org {u_entry:#x}\n' + stub_u_body).hex(), 'capture': False},
+            {'addr': f'0x{p_addr:x}', 'data': p_bytes.hex(), 'capture': False},
+            {'addr': f'0x{owner:x}', 'data': owner_bytes.hex(), 'capture': False},
+        ],
+    }
+    stub_env = _clean_env(NATEMU_GUARDS='on', NATEMU_PIC='off', NATEMU_MISS_FAST='off', NATEMU_LOW_CR3='off',
+                          NATEMU_GUARD_STOP_TEST=f'{owner:x},{p_addr:x},4,0')
+    rc, out, err = s3.driver(h_host, h_rt, a.fexc, s3.smp_description(stub_prog), a.out / 'd5' / 'guard-rf-stub',
+                             timeout=300, env=stub_env, shape=False)
+    if rc != 0 or not out:
+        problems.append(f'guard-rf-stub exit {rc}: {err}')
+    else:
+        got = out['cpus'][0]
+        intid, wanted, elr = map(smp.num, got['native'])
+        gk1 = got['stats']['k1']
+        gfk = gk1.get('fkeys', {})
+        if got['stop'] != 'resident' or not got['reason'].startswith('guard_test '):
+            problems.append(f"guard-rf-stub {got['stop']} {got['reason']} native={got['native']}")
+        else:
+            if intid != 1 or wanted == 0 or elr != wanted or got['kicks']['stops_entry'] < 1:
+                problems.append(f"guard-rf-stub SGI mismatch: native={got['native']} kicks={got['kicks']}")
+            if smp.num(got['rip']) != owner or (smp.num(got['rflags']) & 0x10000) != 0:
+                problems.append(f"guard-rf-stub rip={got['rip']} rflags={got['rflags']}, want owner {owner:#x} and RF==0")
+            if gk1.get('store', [0])[0] < 1 or gfk.get('links_guarded', 0) != 0 or gfk.get('links_checked_cross', 0) < 1:
+                problems.append(f'guard-rf-stub store={gk1.get("store")} fkeys={gfk}')
+            if gk1.get('guard_stop_break', [0, 0, 0]) != [0, 0, 0]:
+                problems.append(f"guard-rf-stub guard_stop_break={gk1.get('guard_stop_break')}")
     print(f"d5/guard-rf: {'FAIL ' + '; '.join(problems) if problems else 'ok'}", flush=True)
     failures += [f'guard-rf: {p}' for p in problems]
 
@@ -669,9 +721,6 @@ def run_d5_guard(a, host, runtime):
     failures += [f'self-link-rf: {p}' for p in problems]
 
     # Sub-case 5: `resume_interrupted` with `stop_wanted = 1` at guard stub and in `DISPATCH` via spurious INTID (io-test-hooks).
-    a.hooks_host = getattr(a, 'hooks_host', None)
-    a.hooks_runtime = getattr(a, 'hooks_runtime', None)
-    h_host, h_rt = K.hooks_build(a)
     sp_min_iters, sp_max_iters = 20000, 500000
     sp_p_bytes = P.asm(f'org {p_addr:#x}\njmp {owner:#x}')
     sp_u_body = (f'{_call_reg("warm", owner)}'
