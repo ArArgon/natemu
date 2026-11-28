@@ -18,7 +18,7 @@ use crate::{
 
 /// `Shared::mode` of the execution mode. 34: `Control` dropped `armed`/`armed_words` and gained tail/stop-test fields (a
 /// resident of another layout stops at its start, as for any other mode, instead of faulting at EL1).
-pub const MODE: u64 = 34;
+pub const MODE: u64 = 35;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -855,6 +855,8 @@ pub mod cache {
     /// the limit: it fills first, with the arena at about 83% and the blocks at about 78%.
     pub const META_VA: u64 = PRIVATE + 0x2800_0000;
     pub const META_BYTES: usize = 256 * MIB;
+    pub const RECORD_ALIGN: u64 = 16;
+    pub const FIRST_RECORD_OFFSET: u64 = 16;
     pub const LOOKUP_VA: u64 = PRIVATE + 0x3800_0000;
     pub const LOOKUP_BYTES: usize = (CTLB + CTLB_BYTES).next_multiple_of(BLOCK);
     /// Frame-keyed plan 8.2: the code TLB, user-class fetch translations as an ITLB holds them, one 2 MiB block after the
@@ -947,7 +949,17 @@ pub mod cache {
     /// The vCPU's reverse map of its writable shadows (`crate::writers`, docs/writable-drop.md), after the PCID study's
     /// part; backed as touched.
     pub const WRITERS: usize = (PCID_STUDY + PCID_STUDY_BYTES).next_multiple_of(4096);
-    pub const DL1: usize = (WRITERS + crate::writers::BYTES).next_multiple_of(BLOCK);
+    /// System-decode L2 (`[rip, id as u64]`): fits inside the padding before 2 MiB-aligned [`DL1`].
+    pub const SYS_L2: usize = WRITERS + crate::writers::BYTES;
+    pub const SYS_L2_ENTRIES: usize = 1 << 12;
+    pub const SYS_L2_MAX: usize = SYS_L2_ENTRIES / 2;
+    /// 4-way direct-mapped `(rip, context) -> record_id` index (`16,384` `u32` slots = `64 KiB`) inside the remaining
+    /// alignment padding before [`DL1`], used on full-path misses to preserve `Control::remapped` when `gpa0` changed.
+    pub const REMAP_INDEX: usize = SYS_L2 + 16 * SYS_L2_ENTRIES;
+    pub const REMAP_INDEX_SETS: usize = 1 << 12;
+    pub const REMAP_INDEX_WAYS: usize = 4;
+    pub const REMAP_INDEX_ENTRIES: usize = REMAP_INDEX_SETS * REMAP_INDEX_WAYS;
+    pub const DL1: usize = (REMAP_INDEX + 4 * REMAP_INDEX_ENTRIES).next_multiple_of(BLOCK);
     pub const DL1_BYTES: usize = L1_TABLES * L1_ENTRIES * 16;
     pub const DL1_EMPTY: u64 = 1 << 62;
     pub const fn dl1_after(guest_state_va: u64) -> bool {
@@ -970,23 +982,14 @@ pub mod cache {
     pub const CHECKED_AT: usize = (TL1_PAGES + TL1_BITS / 8).next_multiple_of(4096);
     pub const CHECKED_ENTRIES: usize = 1 << 14;
     pub const CHECKED_WAYS: usize = 4;
-    /// Frame-keyed plan step 1a (docs/restructure/frame-keyed-plan.md): the exact table of templates and shared translations by
-    /// (frame, page offset, half, context), open-addressed, [`FKEY_ENTRIES`] of {32-bit tag, block number + 1} (0: empty). A
-    /// key names at most one block and a block has at most one entry; at most [`FKEY_MAX`] are live (the lookup area's room
-    /// holds 8 MiB of it, not one slot per block). A tag match is a candidate, checked against the block's record. Backed as
-    /// touched; emptied by a reset.
-    pub const FKEYS: usize = (PAGE_STAMPS + crate::page_study::BYTES).next_multiple_of(4096);
-    pub const FKEY_ENTRIES: usize = 1 << 21;
+    /// Per-page physical code generations (`AtomicU32` per 4 KiB page up to 35 GiB), replacing [`FKEYS`].
+    pub const PAGE_GENS: usize = (PAGE_STAMPS + crate::page_study::BYTES).next_multiple_of(4096);
+    pub const PAGE_GENS_BYTES: usize = 4 * super::MAX_GUEST_PAGES;
     /// Frame-keyed plan step 1b: a filter of linear pages (bit `page % TL1_BITS`) holding a byte of a shared translation that
     /// an L1 entry enters at that address since the filter was last cleared ([`Control::tl1_any`]): an INVLPG or #PF of a
     /// page whose bit is clear has no such entry to empty.
-    pub const TL1_PAGES: usize = FKEYS + 8 * FKEY_ENTRIES;
+    pub const TL1_PAGES: usize = (PAGE_GENS + PAGE_GENS_BYTES).next_multiple_of(4096);
     pub const TL1_BITS: usize = 1 << 15;
-    /// At most this many live entries of templates (half the table): a template placed beyond it is not entered (counted,
-    /// `Control::fkey_full`); a shared translation is entered up to [`FKEY_MAX_TRANSLATIONS`] (code review, finding 1: one left
-    /// out could only be found through local links), so the load stays below three quarters and probes end at an empty slot.
-    pub const FKEY_MAX: usize = FKEY_ENTRIES / 2;
-    pub const FKEY_MAX_TRANSLATIONS: usize = FKEY_ENTRIES / 4 * 3;
     pub const PCID_STUDY_BYTES: usize = 18 * MIB;
     /// EL0 sampler (`profile` resident builds): the study part holds the sample ring ([`crate::sample`]).
     /// [`Control::pcid_study`]'s counters: CR3 loads to a space still modelled, to a new one and of the current value, and
@@ -1101,13 +1104,17 @@ pub mod cache {
             l1_fill(o0, o1, block)
         }
     }
-    /// L2: open-addressed {guest RIP, block number + 1} table keyed by (RIP, context).
-    pub const L2: usize = (L1_LISTS + 4 * L1_ENTRIES * L1_TABLES).next_multiple_of(0x1_0000);
-    pub const L2_ENTRIES: usize = 1 << 21;
+    /// Unified shared L2 table (`crate::shared::Table`: `AtomicU64` slots keyed by `fkeys::hash(gpa, rip, context)`).
+    pub const SHARED_TABLE: usize = (L1_LISTS + 4 * L1_ENTRIES * L1_TABLES).next_multiple_of(0x1_0000);
+    pub const SHARED_TABLE_ENTRIES: usize = 1 << 21;
+    /// Boot-time interpreter L2 (`[linear, record_id as u64]`), isolated from `SHARED_TABLE`.
+    pub const INTERP_L2: usize = SHARED_TABLE + 8 * SHARED_TABLE_ENTRIES;
+    pub const INTERP_L2_ENTRIES: usize = 1 << 15;
+    pub const INTERP_MAX: usize = INTERP_L2_ENTRIES / 2;
     /// Block index: metadata offsets of the blocks in placement (= code address) order.
-    pub const INDEX: usize = L2 + 16 * L2_ENTRIES;
-    /// At most half of L2, so probes stay short.
-    pub const MAX_BLOCKS: usize = L2_ENTRIES / 2;
+    pub const INDEX: usize = INTERP_L2 + 16 * INTERP_L2_ENTRIES;
+    /// At most half of `SHARED_TABLE`, so probes stay short.
+    pub const MAX_BLOCKS: usize = SHARED_TABLE_ENTRIES / 2;
     /// Link records ([`LinkRecord`]), one per patched link point; a full area drops links (`cache::link`). Perf chunk 11:
     /// one per block of the index (64 Ki before): the `build` benchmark's metadata arena fills (about 238 Ki blocks) before
     /// it does, while 64 Ki filled with links into current kernel blocks. Perf chunk 23: kept at 256 Ki when the index
@@ -1843,6 +1850,20 @@ pub mod cache {
         pub dispatch_merged: u64,
         /// First region-3 `PROBES` `into_tail` sample: `[elr, to, tail_va, tail_end, first_pc, stop_pc, block_rip]`.
         pub probe_return_sample: [u64; 7],
+        /// S1 unified `shared::Table` flush epoch (`shared_table().clear()` runs when `% EPOCHS == 0`).
+        pub shared_epoch: u64,
+        /// Live entries in `INTERP_L2` (`<= INTERP_MAX`).
+        pub interp_entries: u64,
+        /// Live entries in `SYS_L2` (`<= SYS_L2_MAX`).
+        pub sys_l2_entries: u64,
+        /// Nonzero when `SYS_L2` exceeded `SYS_L2_MAX` (triggers walk-free `INDEX` fallback in `kept_at`).
+        pub sys_l2_dropped: u64,
+        /// Nonzero when a `PAGE_GENS` increment wrapped a page generation to `0`; triggers flush on next drain.
+        pub gen_wrapped: u64,
+        /// `STOP_TEST_FLUSH` retired origin address (`META_VA + offset`) captured before `cache::reset()`.
+        pub retired_test_origin: u64,
+        /// `PAGE_GENS` values sampled after `mark`/`drop_writable` and before guest byte reads (`fetch_page`).
+        pub fetch_gen: [u32; 2],
     }
     /// Minimum non-global CR3 loads before low-CR3 plain links can activate (keeps bare-metal guard tests deterministic).
     pub const LOW_CR3_WARMUP: u64 = 8;
@@ -2293,7 +2314,7 @@ pub mod cache {
     pub const REUSE_CHECK: u64 = 2;
     /// A block placed in the cache: its record in the metadata arena (at the offset `INDEX` lists), its access sites
     /// ([`crate::code_object::Site`]) right after it.
-    #[repr(C)]
+    #[repr(C, align(16))]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Block {
         pub rip: u64,
@@ -2304,9 +2325,9 @@ pub mod cache {
         pub checked: u64,
         /// Guest-physical source pages (`u64::MAX` = unused).
         pub source_gpa: [u64; 2],
-        /// K1: per source page, the block filed from it before this one (number + 1; 0: none), [`PAGE_BLOCKS`]' chains.
+        /// K1: per source page, the block filed from it before this one (`record_id`; 0: none), [`PAGE_BLOCKS`]' chains.
         pub next: [u32; 2],
-        /// K1: per linear page of its first and last byte, the next block on that page's [`LINEAR_HEADS`] chain.
+        /// K1: per linear page of its first and last byte, the next block on that page's [`LINEAR_HEADS`] chain (`record_id`; 0: none).
         pub lnext: [u32; 2],
         /// Offset of the FEX block (its 4-byte `JITCodeHeader` first) in the code area (the step block's: [`SLOT`]), and
         /// its size.
@@ -2325,7 +2346,7 @@ pub mod cache {
         pub rep_exits: u32,
         /// Its literal exits as admitted (`offset` 0 = unused).
         pub links: [super::LinkPoint; super::MAX_LINK_POINTS],
-        /// PIC study stage 3: an [`INSTANCE`]'s translation (its block number), whose code it runs; 0 otherwise.
+        /// PIC study stage 3: an [`INSTANCE`]'s translation (`record_id`), whose code it runs; 0 otherwise.
         pub shared: u32,
         /// Head of its inbound list: the record (index + 1; 0: none) of the newest link into it, from the records'
         /// `next_in` chain ([`LinkRecord`]). Checked links are on no list.
@@ -2344,7 +2365,14 @@ pub mod cache {
         /// and per link point the trampoline its links patch (0: none, its own word).
         pub hot_body: u32,
         pub patch: [u32; super::MAX_LINK_POINTS],
+        /// S1 R7 readiness/lifecycle word accessed via `AtomicU32::from_ptr` ([`BLOCK_UNREADY`], [`BLOCK_READY`], [`BLOCK_DEAD`]).
+        pub state: u32,
+        /// `PAGE_GENS` values sampled before guest bytes were read for `source_gpa[0]` and `source_gpa[1]`.
+        pub page_generations: [u32; 2],
     }
+    pub const BLOCK_UNREADY: u32 = 0;
+    pub const BLOCK_READY: u32 = 1 << 0;
+    pub const BLOCK_DEAD: u32 = 1 << 1;
     /// `Block::flags`: invalidated (a source page was written): out of L1 and L2, no link into or out of it, never run
     /// again; its space is reclaimed at the next flush.
     pub const DEAD: u32 = 1;
@@ -2713,8 +2741,14 @@ pub mod cache {
     const _: () = assert!(CODE_OFFSET % BLOCK == 0 && META_BYTES % BLOCK == 0);
     const _: () = assert!(
         core::mem::size_of::<Control>() <= L1_OWNERS
-            && L1_LISTS + 4 * L1_ENTRIES * L1_TABLES <= L2
-            && L2 + L2_ENTRIES * 16 <= INDEX
+            && L1_LISTS + 4 * L1_ENTRIES * L1_TABLES <= SHARED_TABLE
+            && SHARED_TABLE + 8 * SHARED_TABLE_ENTRIES <= INTERP_L2
+            && INTERP_L2 + 16 * INTERP_L2_ENTRIES <= INDEX
+            && core::mem::size_of::<Block>() % 16 == 0
+            && core::mem::align_of::<Block>() == 16
+            && (META_BYTES >> 4) < (1 << crate::shared::RECORD_BITS)
+            && (META_BYTES >> 4) < (1 << 30)
+            && FIRST_RECORD_OFFSET % RECORD_ALIGN == 0
     );
     // `Control::legacy_rom` is the struct's only tuple, and Rust gives tuples no layout guarantee. Control is shared by two
     // binaries compiled separately (the host and the resident), so its layout is pinned here: 16 bytes, aligned to 8,
@@ -2730,7 +2764,7 @@ pub mod cache {
         let words: [u64; 2] = unsafe { core::mem::transmute::<(u64, u64), [u64; 2]>((1, 2)) };
         assert!(words[0] == 1 && words[1] == 2, "Control::legacy_rom: (start, end) in that order");
     };
-    const _: () = assert!(MAX_BLOCKS < L1_NEXT as usize);
+    const _: () = assert!((META_BYTES >> 4) < L1_NEXT as usize && MAX_BLOCKS < L1_NEXT as usize);
     const _: () = assert!(
         WRITABLE_SUMMARY + SUMMARY_BYTES <= PAGE_BLOCKS
             && PAGE_BLOCKS + 4 * super::MAX_GUEST_PAGES <= LINEAR_HEADS
@@ -2738,12 +2772,16 @@ pub mod cache {
             && HINTS + 4 * HINT_ENTRIES <= PIC_FRAMES
             && PIC_FRAMES + 16 * PIC_FRAME_ENTRIES <= PAGE_STAMPS
             && PAGE_STAMPS % 64 == 0
-            && PAGE_STAMPS + crate::page_study::BYTES <= FKEYS
-            && FKEYS % 4096 == 0
-            && FKEYS + 8 * FKEY_ENTRIES <= TL1_PAGES
+            && PAGE_STAMPS + crate::page_study::BYTES <= PAGE_GENS
+            && PAGE_GENS % 4096 == 0
+            && PAGE_GENS + PAGE_GENS_BYTES <= TL1_PAGES
             && TL1_PAGES + TL1_BITS / 8 <= CHECKED_AT
             && CHECKED_AT + 16 * CHECKED_ENTRIES <= ENTERED_AT
             && ENTERED_AT + 32 * ENTERED_ENTRIES <= PCID_STUDY
+            && WRITERS + crate::writers::BYTES <= SYS_L2
+            && SYS_L2 + 16 * SYS_L2_ENTRIES <= REMAP_INDEX
+            && REMAP_INDEX + 4 * REMAP_INDEX_ENTRIES <= DL1
+            && DL1 + DL1_BYTES <= CTLB
     );
     // The dispatcher's form: its `and` takes the mask as a logical immediate.
     const _: () = assert!(
@@ -6194,21 +6232,21 @@ mod tests {
                 .max(min_ans);
             (desired, min_ans)
         };
-        // All 13 rows from D9 verified outcomes table (`pool = 274 MiB`, `shadow = 64 MiB`):
+        // All 13 rows from D9 verified outcomes table (`pool = 274 MiB`, `shadow = 64 MiB`, `LOOKUP_BYTES = 124 MiB`):
         let rows: &[(u64, u64, u64, u64, Option<u64>, Option<u64>, u64, u64, u64, bool)] = &[
             (8 * GIB, 4 * GIB, 4, code_1reg, None, None, 0, 0, 512 * MIB, false),
             (8 * GIB, 4 * GIB, 1, code_1reg, None, Some(0), 0, 0, 0, false),
             (8 * GIB, 4 * GIB, 1, code_1reg, None, Some(16 * MIB), 0, 0, 16 * MIB, false),
-            (8 * GIB, 2 * GIB, 1, code_1reg, None, None, 1910 * MIB, 2, 512 * MIB, false),
+            (8 * GIB, 2 * GIB, 1, code_1reg, None, None, 1908 * MIB, 2, 512 * MIB, false),
             (8 * GIB, 2 * GIB, 4, code_1reg, None, None, 0, 0, 512 * MIB, false),
-            (16 * GIB, 4 * GIB, 4, code_1reg, None, None, 6032 * MIB, 4, 1024 * MIB, false),
-            (16 * GIB, 8 * GIB, 2, code_1reg, None, None, 3284 * MIB, 3, 2048 * MIB, false),
-            (16 * GIB, 8 * GIB, 4, code_1reg, None, None, 1936 * MIB, 1, 1522 * MIB, false),
-            (16 * GIB, 8 * GIB, 4, code_1reg, Some(252), None, 1936 * MIB, 2, 1120 * MIB, false),
-            (16 * GIB, 8 * GIB, 4, code_1reg, Some(252), Some(u64::MAX), 1936 * MIB, 2, u64::MAX, true),
-            (16 * GIB, 8 * GIB, 4, code_2reg, None, None, 1432 * MIB, 0, 1432 * MIB, false),
+            (16 * GIB, 4 * GIB, 4, code_1reg, None, None, 6024 * MIB, 4, 1024 * MIB, false),
+            (16 * GIB, 8 * GIB, 2, code_1reg, None, None, 3280 * MIB, 2, 2048 * MIB, false),
+            (16 * GIB, 8 * GIB, 4, code_1reg, None, None, 1928 * MIB, 1, 1514 * MIB, false),
+            (16 * GIB, 8 * GIB, 4, code_1reg, Some(252), None, 1928 * MIB, 2, 1112 * MIB, false),
+            (16 * GIB, 8 * GIB, 4, code_1reg, Some(252), Some(u64::MAX), 1928 * MIB, 2, u64::MAX, true),
+            (16 * GIB, 8 * GIB, 4, code_2reg, None, None, 1424 * MIB, 0, 1424 * MIB, false),
             (16 * GIB, 8 * GIB, 8, code_1reg, None, None, 0, 0, 1024 * MIB, false),
-            (64 * GIB, 32 * GIB, 8, code_1reg, None, None, 23816 * MIB, 16, 8192 * MIB, false),
+            (64 * GIB, 32 * GIB, 8, code_1reg, None, None, 23800 * MIB, 16, 8192 * MIB, false),
         ];
         for &(host, ram, n, code, shared_mib, mb_ov, exp_avail, exp_r, exp_ans, exp_over) in rows {
             let (desired, min_ans) = bounds(host, ram, mb_ov);
@@ -6263,6 +6301,15 @@ mod tests {
         assert_eq!(ctlb_slot(va), ctlb_slot(other));
         assert_ne!(ctlb_entry(va, gpa), ctlb_entry(other, gpa));
         assert_ne!(ctlb_entry(va, gpa), ctlb_entry(va, gpa - 4096));
+    }
+    #[test]
+    fn block_size_alignment_and_record_id_bounds() {
+        use super::cache::{Block, Control, L1_OWNERS, META_BYTES};
+        assert_eq!(core::mem::size_of::<Block>() % 16, 0);
+        assert_eq!(core::mem::align_of::<Block>(), 16);
+        assert!((META_BYTES >> 4) < (1 << crate::shared::RECORD_BITS));
+        assert!((META_BYTES >> 4) < (1 << 30));
+        assert!(core::mem::size_of::<Control>() <= L1_OWNERS);
     }
     #[test]
     fn guard_words_reach_the_slot_and_compare_the_entry() {

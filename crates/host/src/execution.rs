@@ -29,6 +29,9 @@ pub use diag::inspect_on_signal;
 pub mod io;
 #[cfg(feature = "io-test-hooks")]
 pub mod io_test;
+#[cfg(test)]
+#[path = "../../runtime/src/cache_s1.rs"]
+mod runtime_cache_s1;
 
 /// The execution mode's backing for `n` vCPUs. Block 0 holds vCPU 0's window, its lookup area, the global area, its
 /// metadata arena and its code area (the `exec`/`cache` offsets); block v (`v * stride` further) holds vCPU v's own
@@ -758,6 +761,7 @@ fn prepare_at_alias_with_answer_mb(
         control.guest_state_va = va;
         control.shadow_pool_pages = shadow_pool_pages as u64;
         control.store_regions = store.map_or(0, |s| s.regions);
+        control.meta_used = cache::FIRST_RECORD_OFFSET;
         memory.write_record(base + cache::LOOKUP_OFFSET + cache::CONTROL, control);
         // SAFETY: Shared is plain integers; all-zero is its empty value.
         let mut shared: Shared = unsafe { std::mem::zeroed() };
@@ -1791,9 +1795,21 @@ fn region_evidence(area: Area) -> Option<K1RegionEvidence> {
     }
     let word = |offset: u64| u32::from_le_bytes(area.read::<4>(cache::code_at(offset)));
     let blocks = placed_blocks(area);
-    fn body_block<'a>(blocks: &'a [cache::Block], t: &'a cache::Block) -> &'a cache::Block {
+    let mut id_to_index = HashMap::with_capacity(blocks.len());
+    for n in 0..blocks.len() {
+        let meta = u32::from_le_bytes(area.read::<4>(cache::LOOKUP_OFFSET + cache::INDEX + 4 * n));
+        id_to_index.insert(meta >> 4, n);
+    }
+    fn body_block<'a>(
+        blocks: &'a [cache::Block],
+        id_to_index: &HashMap<u32, usize>,
+        t: &'a cache::Block,
+    ) -> &'a cache::Block {
         if t.flags & cache::INSTANCE != 0 {
-            &blocks[t.shared as usize]
+            id_to_index
+                .get(&t.shared)
+                .and_then(|&idx| blocks.get(idx))
+                .unwrap_or(t)
         } else {
             t
         }
@@ -1804,7 +1820,7 @@ fn region_evidence(area: Area) -> Option<K1RegionEvidence> {
         if t.flags & (cache::SYSTEM | cache::DEAD) != 0 {
             continue;
         }
-        let body = body_block(&blocks, t);
+        let body = body_block(&blocks, &id_to_index, t);
         let r = cache::region(u64::from(body.code));
         if t.flags & cache::INSTANCE == 0 && body.flags & cache::GUARDED != 0 && r >= 1 {
             guarded_targets.push(K1GuardedTarget {
@@ -1863,10 +1879,10 @@ fn region_evidence(area: Area) -> Option<K1RegionEvidence> {
                             let owner = u32::from_le_bytes(area.read::<4>(
                                 cache::LOOKUP_OFFSET + cache::L1_OWNERS + 4 * (t * cache::L1_ENTRIES + i),
                             )) & !cache::L1_FLAGS;
-                            if owner != 0 && (owner as usize - 1) < blocks.len() {
-                                let tgt = &blocks[owner as usize - 1];
+                            if let Some(&idx) = (owner != 0).then(|| id_to_index.get(&owner)).flatten() {
+                                let tgt = &blocks[idx];
                                 (tgt.flags & cache::DEAD == 0)
-                                    .then(|| cache::region(u64::from(body_block(&blocks, tgt).code)))
+                                    .then(|| cache::region(u64::from(body_block(&blocks, &id_to_index, tgt).code)))
                             } else {
                                 None
                             }
@@ -2076,6 +2092,17 @@ pub fn placed_blocks(area: Area) -> Vec<cache::Block> {
         })
         .collect()
 }
+pub fn block_for_id(area: Area, blocks: &[cache::Block], id: u32) -> Option<cache::Block> {
+    if id == 0 {
+        return None;
+    }
+    let want_meta = id.checked_shl(4)?;
+    let control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
+    let n = (0..control.blocks as usize).find(|&n| {
+        u32::from_le_bytes(area.read::<4>(cache::LOOKUP_OFFSET + cache::INDEX + 4 * n)) == want_meta
+    })?;
+    blocks.get(n).copied()
+}
 /// The link record `i` (written by the resident's linker).
 pub fn link_record(area: Area, i: usize) -> cache::LinkRecord {
     area.read_record(cache::LINKS_OFFSET + i * size_of::<cache::LinkRecord>())
@@ -2088,6 +2115,15 @@ pub fn link_record(area: Area, i: usize) -> cache::LinkRecord {
 pub fn check_links(area: Area) -> Result<(u64, u64)> {
     let word = |offset: u64| u32::from_le_bytes(area.read::<4>(cache::code_at(offset)));
     let blocks = placed_blocks(area);
+    let control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
+    let mut record_ids = Vec::with_capacity(blocks.len());
+    let mut id_to_index = HashMap::with_capacity(blocks.len());
+    for n in 0..blocks.len() {
+        let meta = u32::from_le_bytes(area.read::<4>(cache::LOOKUP_OFFSET + cache::INDEX + 4 * n));
+        let id = meta >> 4;
+        record_ids.push(id);
+        id_to_index.insert(id, n);
+    }
     // Each block's entry (the first in placement order, as a scan would find it).
     let mut entries = HashMap::new();
     for (i, t) in blocks.iter().enumerate().filter(|(_, t)| t.flags & (cache::SYSTEM | cache::INSTANCE) == 0) {
@@ -2095,7 +2131,6 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
     }
     // Frame-keyed plan 8.2: a link from another page into a guarded block enters its guard stub (no x87 run-test skip: review
     // S1), and each guarded block's stub is the one its record makes (review S4: the host recomputes it).
-    let control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
     let mut stubs = HashMap::new();
     for (i, t) in blocks.iter().enumerate().filter(|(_, t)| t.flags & cache::GUARDED != 0 && t.flags & cache::DEAD == 0) {
         let at = u64::from(t.code) - u64::from(cache::GUARD_LEAD);
@@ -2118,10 +2153,12 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
     // PIC study stage 3: an instance's link points are its translation's (which holds the words); the dispatcher slots.
     let slots = (cache::DISPATCH + cache::DISPATCH_SLOT_BYTES) as u64
         ..(cache::DISPATCH + cache::DISPATCH_BYTES) as u64;
-    for b in blocks
+    for (b_idx, b) in blocks
         .iter()
-        .filter(|b| b.flags & (cache::INSTANCE | cache::SYSTEM) == 0)
+        .enumerate()
+        .filter(|(_, b)| b.flags & (cache::INSTANCE | cache::SYSTEM) == 0)
     {
+        let src_id = record_ids[b_idx];
         // Hot/cold layout: a split block's links patch its trampolines (below, as link points); its computed exit's
         // trampoline is `b` where the exit's `b` goes, and its exit words in its code stay as admitted.
         for (from, at) in b.trampolines() {
@@ -2167,7 +2204,7 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
                 if !branch(svc, w).is_some_and(slot) {
                     return Err(bad());
                 }
-                linked.insert((b.number, (svc - u64::from(b.code)) as u32), (cache::CHECKED, false));
+                linked.insert((src_id, (svc - u64::from(b.code)) as u32), (cache::CHECKED, false));
                 continue;
             }
             // Its first word: `b` to a block's body. From absolute code, an absolute block keyed (target, context); from
@@ -2212,7 +2249,7 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
                     })
             });
             match target {
-                Some((t, is_stub)) if fits(&blocks[t]) => linked.insert((b.number, p.offset), (t as u32, is_stub)),
+                Some((t, is_stub)) if fits(&blocks[t]) => linked.insert((src_id, p.offset), (record_ids[t], is_stub)),
                 _ => return Err(bad()),
             };
         }
@@ -2297,9 +2334,10 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
     let live = &records[control.links_susp as usize..];
     // Each record also holds the patched word as admitted: the point's first word, or (checked) `svc #LINK`.
     let described = live.iter().all(|r| {
-        let Some(b) = blocks.get(r.source as usize) else {
+        let Some(&src_idx) = id_to_index.get(&r.source) else {
             return false;
         };
+        let b = &blocks[src_idx];
         let checked = r.target & cache::CHECKED != 0;
         let svc = |p: &exec::LinkPoint| {
             natemu_abi::pic::svc_slot(|o| word(u64::from(b.code) + o), p) == u64::from(r.offset())
@@ -2333,12 +2371,13 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
     // The inbound lists: each block's chain holds exactly the records naming it (checked ones on none), doubly linked.
     let mut on_lists = 0;
     for (n, b) in blocks.iter().enumerate() {
+        let tgt_id = record_ids[n];
         let (mut at, mut prev) = (b.inbound, 0);
         while at != 0 {
             let r = records
                 .get(at as usize - 1)
                 .filter(|r| {
-                    r.target as usize == n && r.prev_in == prev && on_lists <= records.len()
+                    r.target == tgt_id && r.prev_in == prev && on_lists <= records.len()
                 })
                 .ok_or_else(|| format!("block {n}'s inbound list is broken at record {}", at - 1))?;
             (prev, at, on_lists) = (at, r.next_in, on_lists + 1);
@@ -2362,9 +2401,10 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
                 control.links_local
             ));
         }
-        let Some(t) = blocks.get(r.target as usize) else {
-            return Err(format!("record {i} names block {}", r.target));
+        let Some(&t_idx) = id_to_index.get(&r.target) else {
+            return Err(format!("record {i} names invalid target id {}", r.target));
         };
+        let t = &blocks[t_idx];
         let local = i as u64 >= control.links_tlb;
         let current = t.checked == control.epoch
             || (t.flags & cache::GLOBAL != 0 && t.checked >= control.global_epoch);
@@ -2374,9 +2414,10 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
         // live record of the same point (the point was linked elsewhere meanwhile: the linker's link into another block of the
         // same RIP).
         if (i as u64) < control.links_susp {
-            let Some(source) = blocks.get(r.source as usize) else {
-                return Err(format!("suspended record {i} names block {} as its source", r.source));
+            let Some(&src_idx) = id_to_index.get(&r.source) else {
+                return Err(format!("suspended record {i} names invalid source id {}", r.source));
             };
+            let source = &blocks[src_idx];
             // The point the record names (by its index, as the resident's relink reads it), and its pairing with the target as `link`
             // required it: the point's offset is the record's, its target the block's RIP, both in one context, an absolute source
             // and a target that is not an instance (shared and instance links are checked or local: never suspended).
@@ -2449,7 +2490,8 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
             ));
         }
         if local {
-            if let Some(source) = blocks.get(r.source as usize) {
+            if let Some(&src_idx) = id_to_index.get(&r.source) {
+                let source = &blocks[src_idx];
                 let is_stub = linked.get(&(r.source, r.offset())).is_some_and(|&(_, stub)| stub);
                 if !is_stub && source.flags & cache::PIC == 0 && !is_local(t, source) {
                     return Err(format!(
@@ -2467,7 +2509,11 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
         ));
     }
     // A dead block has no link into or out of it (its death undid them): no record names one.
-    let dead = |n: u32| blocks.get(n as usize).is_some_and(|b| b.flags & cache::DEAD != 0);
+    let dead = |id: u32| {
+        id_to_index
+            .get(&id)
+            .is_none_or(|&idx| blocks[idx].flags & cache::DEAD != 0)
+    };
     // (Relink plan: but a suspended record's source may be dead: the record is named by no outbound slot, and the target's next
     // relink or a reclaim drops it.)
     if let Some(i) = records.iter().enumerate().position(|(i, r)| {
@@ -2479,10 +2525,11 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
     // is named by its source's slot (a suspended one by none: the point may hold another link).
     let mut named = 0;
     for (n, b) in blocks.iter().enumerate() {
+        let src_id = record_ids[n];
         for (k, &slot) in b.out.iter().enumerate().filter(|&(_, &s)| s != 0) {
             records
                 .get(slot as usize - 1)
-                .filter(|r| r.source as usize == n && r.point() == k && slot as u64 > control.links_susp)
+                .filter(|r| r.source == src_id && r.point() == k && slot as u64 > control.links_susp)
                 .ok_or_else(|| format!("block {n}'s outbound slot {k} is broken at record {}", slot - 1))?;
             named += 1;
         }
@@ -7419,10 +7466,640 @@ mod tests {
 
     #[test]
     fn shared_mode_rejects_mismatched_abi_version() {
-        assert_eq!(exec::MODE, 34);
-        assert!(!exec::mode_accepted(33));
+        assert_eq!(exec::MODE, 35);
+        assert!(!exec::mode_accepted(34));
+        assert!(!exec::mode_accepted(36));
         assert!(!exec::mode_accepted(0));
         assert!(exec::mode_accepted(exec::MODE));
+    }
+
+    fn test_block(
+        rip: u64,
+        gpa0: u64,
+        gpa1: u64,
+        context: u64,
+        flags: u32,
+        gens: [u32; 2],
+        state: u32,
+    ) -> cache::Block {
+        // SAFETY: `cache::Block` is `#[repr(C, align(16))]` plain integer fields and arrays.
+        let mut b: cache::Block = unsafe { core::mem::zeroed() };
+        b.rip = rip;
+        b.context = context;
+        b.source_gpa = [gpa0, gpa1];
+        b.guest_bytes = 16;
+        b.flags = flags;
+        b.state = state;
+        b.page_generations = gens;
+        b
+    }
+
+    #[test]
+    fn shared_table_template_and_translation_coexist() {
+        use super::runtime_cache_s1::{
+            MappedPage, PublishOutcome, execute_match, find_executable, find_template,
+            invalidate_page_gen, publish_probe, publish_record, shared_at_ok, template_match,
+        };
+        use natemu_abi::shared::{Probe, Table};
+
+        let slots: Vec<AtomicU64> = (0..1024).map(|_| AtomicU64::new(0)).collect();
+        let gens: Vec<AtomicU32> = (0..256).map(|_| AtomicU32::new(1)).collect();
+        let mut blocks = vec![test_block(0, u64::MAX, u64::MAX, 0, 0, [0, 0], 0); 16];
+        let mut gen_wrapped = 0u64;
+        let table = Table {
+            slots: &slots,
+            epoch: 1,
+            window: 64,
+        };
+
+        let gpa0 = 16 << 12;
+        let gpa1 = 17 << 12;
+        let context = 3; // Ring 3 64-bit user context
+        let rip_a = 0x0000_0000_1000_0120u64;
+        let rip_b = 0x0000_0000_2000_0120u64; // Same page offset & high bit, different linear page
+        let gpa_only_trans = 20 << 12;
+        let rip_trans_only = 0x0000_0000_3000_0240u64;
+        let cross_gpa0 = 30 << 12;
+        let cross_rip = 0x0000_0000_5000_0ff8u64;
+
+        // 1) Coexistence: publish BOTH a PIC `TRANSLATION` and a `RELOCATABLE` absolute copy at `(gpa0, rip_a, context)`.
+        let trans_id = 1u32;
+        blocks[trans_id as usize] = test_block(
+            rip_a,
+            gpa0,
+            u64::MAX,
+            context,
+            cache::TRANSLATION | cache::RELOCATABLE,
+            [1, 0],
+            cache::BLOCK_UNREADY,
+        );
+        let abs_id = 2u32;
+        blocks[abs_id as usize] = test_block(
+            rip_a,
+            gpa0,
+            u64::MAX,
+            context,
+            cache::RELOCATABLE,
+            [1, 0],
+            cache::BLOCK_UNREADY,
+        );
+        let trans_only_id = 3u32;
+        blocks[trans_only_id as usize] = test_block(
+            rip_trans_only,
+            gpa_only_trans,
+            u64::MAX,
+            context,
+            cache::TRANSLATION | cache::RELOCATABLE,
+            [1, 0],
+            cache::BLOCK_UNREADY,
+        );
+        let cross_id = 5u32;
+        blocks[cross_id as usize] = test_block(
+            cross_rip,
+            cross_gpa0,
+            gpa1,
+            context,
+            cache::RELOCATABLE,
+            [1, 1],
+            cache::BLOCK_UNREADY,
+        );
+
+        let block_by_id = |id: u32| &blocks[id as usize];
+        let block_ptr_by_id = |id: u32| (&raw const blocks[id as usize]).cast_mut();
+
+        assert_eq!(
+            publish_record(
+                &table,
+                block_by_id,
+                block_ptr_by_id,
+                &gens,
+                &|| gen_wrapped,
+                trans_id,
+                1,
+                1,
+                |_| true,
+                || true,
+                || 1,
+                || {},
+                |_| panic!("unexpected retire for trans_id"),
+            ),
+            PublishOutcome::Ready(trans_id)
+        );
+        assert_eq!(
+            publish_record(
+                &table,
+                block_by_id,
+                block_ptr_by_id,
+                &gens,
+                &|| gen_wrapped,
+                abs_id,
+                1,
+                1,
+                |_| true,
+                || true,
+                || 1,
+                || {},
+                |_| panic!("unexpected retire for abs_id"),
+            ),
+            PublishOutcome::Ready(abs_id)
+        );
+
+        // Executable lookup at `rip_a` must hit `abs_id` (not `trans_id`), and `rip_b` has no executable hit.
+        assert_eq!(
+            find_executable(&table, block_by_id, rip_a, gpa0, context, &gens, &|| gen_wrapped, |_| {
+                MappedPage::Unknown
+            }),
+            (Some((abs_id, None)), false)
+        );
+        assert_eq!(
+            find_executable(&table, block_by_id, rip_b, gpa0, context, &gens, &|| gen_wrapped, |_| {
+                MappedPage::Unknown
+            }),
+            (None, false)
+        );
+
+        // Template lookup at `rip_b` prefers `TRANSLATION` (`trans_id`), and with sharing disabled (`PIC_OFF`) falls back to `abs_id`.
+        assert_eq!(
+            find_template(
+                &table,
+                block_by_id,
+                rip_b,
+                gpa0,
+                context,
+                cache::PIC_USER,
+                &gens,
+                &|| gen_wrapped,
+                |_| MappedPage::Unknown,
+            ),
+            (Some(trans_id), false)
+        );
+        assert_eq!(
+            find_template(
+                &table,
+                block_by_id,
+                rip_b,
+                gpa0,
+                context,
+                cache::PIC_OFF,
+                &gens,
+                &|| gen_wrapped,
+                |_| MappedPage::Unknown,
+            ),
+            (Some(abs_id), false)
+        );
+
+        // 2) `TRANSLATION`-only slot MUST NEVER match `find_executable` (NC1).
+        assert_eq!(
+            publish_record(
+                &table,
+                block_by_id,
+                block_ptr_by_id,
+                &gens,
+                &|| gen_wrapped,
+                trans_only_id,
+                1,
+                1,
+                |_| true,
+                || true,
+                || 1,
+                || {},
+                |_| {},
+            ),
+            PublishOutcome::Ready(trans_only_id)
+        );
+        assert_eq!(
+            find_executable(
+                &table,
+                block_by_id,
+                rip_trans_only,
+                gpa_only_trans,
+                context,
+                &gens,
+                &|| gen_wrapped,
+                |_| MappedPage::Unknown,
+            ),
+            (None, false),
+            "TRANSLATION record must never satisfy execute lookup"
+        );
+        assert_eq!(
+            find_template(
+                &table,
+                block_by_id,
+                0x0000_0000_4000_0240,
+                gpa_only_trans,
+                context,
+                cache::PIC_USER,
+                &gens,
+                &|| gen_wrapped,
+                |_| MappedPage::Unknown,
+            ),
+            (Some(trans_only_id), false)
+        );
+        assert!(shared_at_ok(&blocks[trans_only_id as usize], 0x0000_0000_4000_0240, 0));
+        assert!(!shared_at_ok(
+            &blocks[trans_only_id as usize],
+            0x0000_0000_4000_0240,
+            cache::GLOBAL
+        ));
+
+        // 3) NC3a: `BLOCK_UNREADY` record is invisible to `execute_match`, `template_match`, and `publish_probe`.
+        let unready = test_block(
+            rip_trans_only,
+            gpa_only_trans,
+            u64::MAX,
+            context,
+            cache::RELOCATABLE,
+            [1, 0],
+            cache::BLOCK_UNREADY,
+        );
+        assert_eq!(
+            execute_match(
+                &unready,
+                rip_trans_only,
+                gpa_only_trans,
+                context,
+                &gens,
+                gen_wrapped,
+                |_| MappedPage::Unknown,
+            ),
+            (Probe::Other, None, false)
+        );
+        let mut best_abs = None;
+        let mut saw_wrong_page1 = false;
+        assert_eq!(
+            template_match(
+                &unready,
+                4,
+                0x0000_0000_4000_0240,
+                gpa_only_trans,
+                context,
+                cache::PIC_USER,
+                &gens,
+                gen_wrapped,
+                |_| MappedPage::Unknown,
+                &mut best_abs,
+                &mut saw_wrong_page1,
+            ),
+            Probe::Other
+        );
+        assert_eq!(best_abs, None);
+        assert_eq!(publish_probe(&unready, &unready, &gens, gen_wrapped), Probe::Other);
+
+        // 4) 2-page `k1-cross` handling and NC2 generation invalidation for both execute and template paths.
+        assert_eq!(
+            publish_record(
+                &table,
+                block_by_id,
+                block_ptr_by_id,
+                &gens,
+                &|| gen_wrapped,
+                cross_id,
+                1,
+                1,
+                |_| true,
+                || true,
+                || 1,
+                || {},
+                |_| {},
+            ),
+            PublishOutcome::Ready(cross_id)
+        );
+        assert_eq!(
+            find_executable(&table, block_by_id, cross_rip, cross_gpa0, context, &gens, &|| gen_wrapped, |_| {
+                MappedPage::Ok(gpa1, cache::LARGE)
+            }),
+            (Some((cross_id, Some(cache::LARGE))), false)
+        );
+        assert_eq!(
+            find_executable(&table, block_by_id, cross_rip, cross_gpa0, context, &gens, &|| gen_wrapped, |_| {
+                MappedPage::Ok(18 << 12, 0)
+            }),
+            (None, true)
+        );
+        assert_eq!(
+            find_executable(&table, block_by_id, cross_rip, cross_gpa0, context, &gens, &|| gen_wrapped, |_| {
+                MappedPage::No
+            }),
+            (None, true)
+        );
+        assert_eq!(
+            find_template(
+                &table,
+                block_by_id,
+                0x0000_0000_6000_0ff8,
+                cross_gpa0,
+                context,
+                cache::PIC_USER,
+                &gens,
+                &|| gen_wrapped,
+                |_| MappedPage::Ok(18 << 12, 0),
+            ),
+            (None, true)
+        );
+
+        // Bump `PAGE_GENS` on `gpa0` and `gpa1`: both `find_executable` and `find_template` must reject stale generations (NC2).
+        invalidate_page_gen(&gens, gpa0, &mut gen_wrapped);
+        invalidate_page_gen(&gens, gpa1, &mut gen_wrapped);
+        assert_eq!(
+            find_executable(&table, block_by_id, rip_a, gpa0, context, &gens, &|| gen_wrapped, |_| {
+                MappedPage::Unknown
+            }),
+            (None, false),
+            "stale PAGE_GENS must suppress execute_match"
+        );
+        assert_eq!(
+            find_template(
+                &table,
+                block_by_id,
+                rip_b,
+                gpa0,
+                context,
+                cache::PIC_USER,
+                &gens,
+                &|| gen_wrapped,
+                |_| MappedPage::Unknown,
+            ),
+            (None, false),
+            "stale PAGE_GENS must suppress template_match"
+        );
+        assert_eq!(
+            find_executable(&table, block_by_id, cross_rip, cross_gpa0, context, &gens, &|| gen_wrapped, |_| {
+                MappedPage::Ok(gpa1, 0)
+            }),
+            (None, false),
+            "stale page1 PAGE_GENS must suppress cross-page execute_match"
+        );
+    }
+
+    #[test]
+    fn publish_readiness_and_generation_protocol() {
+        use super::runtime_cache_s1::{
+            MappedPage, PublishOutcome, advance_shared_epoch, find_executable, gens_live_in,
+            invalidate_page_gen, mark_block_dead, publish_record, state_acquire,
+        };
+        use natemu_abi::shared::{EPOCHS, Table};
+
+        let slots: Vec<AtomicU64> = (0..256).map(|_| AtomicU64::new(0)).collect();
+        let gens: Vec<AtomicU32> = (0..128).map(|_| AtomicU32::new(1)).collect();
+        let mut blocks = vec![test_block(0, u64::MAX, u64::MAX, 0, 0, [0, 0], 0); 16];
+        let mut shared_epoch = 1u64;
+        let mut gen_wrapped = 0u64;
+
+        let gpa0 = 10 << 12;
+        let context = 3;
+        let rip = 0x0000_0000_1111_0040u64;
+
+        // 1) NC3b: if `drain_epoch() != placed_epoch`, return `Flushed` BEFORE touching `new_id`.
+        {
+            let table = Table {
+                slots: &slots,
+                epoch: shared_epoch,
+                window: 64,
+            };
+            let out = publish_record(
+                &table,
+                |id| panic!("NC3b violated: read block {id} after epoch flush"),
+                |id| panic!("NC3b violated: touched block ptr {id} after epoch flush"),
+                &gens,
+                &|| gen_wrapped,
+                1,
+                shared_epoch,
+                shared_epoch,
+                |_| true,
+                || true,
+                || shared_epoch + 1,
+                || panic!("must not commit after flush"),
+                |_| panic!("must not retire unowned id after flush"),
+            );
+            assert_eq!(out, PublishOutcome::Flushed);
+        }
+
+        // 2) NC3c: invalidation between byte-read sample and commit (`PAGE_GENS` bump, mark drop, or `missed != now_epoch`)
+        // must retire `new_id`, leave `state == BLOCK_UNREADY`, skip `on_commit`, and never publish to `table`.
+        let stale_id = 1u32;
+        blocks[stale_id as usize] = test_block(
+            rip,
+            gpa0,
+            u64::MAX,
+            context,
+            cache::RELOCATABLE,
+            [1, 0],
+            cache::BLOCK_UNREADY,
+        );
+        invalidate_page_gen(&gens, gpa0, &mut gen_wrapped); // sampled 1, now 2
+        {
+            let table = Table {
+                slots: &slots,
+                epoch: shared_epoch,
+                window: 64,
+            };
+            let mut retired = None;
+            let mut committed = false;
+            let out = publish_record(
+                &table,
+                |id| &blocks[id as usize],
+                |id| (&raw const blocks[id as usize]).cast_mut(),
+                &gens,
+                &|| gen_wrapped,
+                stale_id,
+                shared_epoch,
+                shared_epoch,
+                |_| true,
+                || true,
+                || shared_epoch,
+                || committed = true,
+                |id| retired = Some(id),
+            );
+            assert_eq!(out, PublishOutcome::Stale);
+            assert!(!committed, "stale publish must not commit");
+            assert_eq!(retired, Some(stale_id));
+            assert_eq!(
+                state_acquire(&blocks[stale_id as usize]),
+                cache::BLOCK_UNREADY,
+                "stale publish must never set BLOCK_READY"
+            );
+            assert_eq!(
+                find_executable(&table, |id| &blocks[id as usize], rip, gpa0, context, &gens, &|| gen_wrapped, |_| MappedPage::Unknown),
+                (None, false)
+            );
+        }
+
+        // Unmarked page between sample and commit must also reject and leave BLOCK_UNREADY.
+        let unmarked_id = 2u32;
+        let cur_gen = gens[(gpa0 >> 12) as usize].load(Acquire);
+        blocks[unmarked_id as usize] = test_block(
+            rip,
+            gpa0,
+            u64::MAX,
+            context,
+            cache::RELOCATABLE,
+            [cur_gen, 0],
+            cache::BLOCK_UNREADY,
+        );
+        {
+            let table = Table {
+                slots: &slots,
+                epoch: shared_epoch,
+                window: 64,
+            };
+            let mut retired = None;
+            let mut committed = false;
+            let out = publish_record(
+                &table,
+                |id| &blocks[id as usize],
+                |id| (&raw const blocks[id as usize]).cast_mut(),
+                &gens,
+                &|| gen_wrapped,
+                unmarked_id,
+                shared_epoch,
+                shared_epoch,
+                |_| false,
+                || true,
+                || shared_epoch,
+                || committed = true,
+                |id| retired = Some(id),
+            );
+            assert_eq!(out, PublishOutcome::Stale);
+            assert!(!committed);
+            assert_eq!(retired, Some(unmarked_id));
+            assert_eq!(state_acquire(&blocks[unmarked_id as usize]), cache::BLOCK_UNREADY);
+        }
+
+        // 3) Live publish commits, sets `BLOCK_READY`, and wins lookup; duplicate race adopts live winner (or rejects stale winner).
+        let live_id = 3u32;
+        blocks[live_id as usize] = test_block(
+            rip,
+            gpa0,
+            u64::MAX,
+            context,
+            cache::RELOCATABLE,
+            [cur_gen, 0],
+            cache::BLOCK_UNREADY,
+        );
+        {
+            let table = Table {
+                slots: &slots,
+                epoch: shared_epoch,
+                window: 64,
+            };
+            let mut committed = false;
+            assert_eq!(
+                publish_record(
+                    &table,
+                    |id| &blocks[id as usize],
+                    |id| (&raw const blocks[id as usize]).cast_mut(),
+                    &gens,
+                    &|| gen_wrapped,
+                    live_id,
+                    shared_epoch,
+                    shared_epoch,
+                    |_| true,
+                    || true,
+                    || shared_epoch,
+                    || committed = true,
+                    |_| panic!("live publish must not retire"),
+                ),
+                PublishOutcome::Ready(live_id)
+            );
+            assert!(committed);
+            assert_eq!(state_acquire(&blocks[live_id as usize]), cache::BLOCK_READY);
+        }
+
+        let dup_id = 4u32;
+        blocks[dup_id as usize] = test_block(
+            rip,
+            gpa0,
+            u64::MAX,
+            context,
+            cache::RELOCATABLE,
+            [cur_gen, 0],
+            cache::BLOCK_UNREADY,
+        );
+        {
+            let table = Table {
+                slots: &slots,
+                epoch: shared_epoch,
+                window: 64,
+            };
+            let mut retired = None;
+            assert_eq!(
+                publish_record(
+                    &table,
+                    |id| &blocks[id as usize],
+                    |id| (&raw const blocks[id as usize]).cast_mut(),
+                    &gens,
+                    &|| gen_wrapped,
+                    dup_id,
+                    shared_epoch,
+                    shared_epoch,
+                    |_| true,
+                    || true,
+                    || shared_epoch,
+                    || {},
+                    |id| retired = Some(id),
+                ),
+                PublishOutcome::Ready(live_id)
+            );
+            assert_eq!(retired, Some(dup_id));
+        }
+
+        // `mark_block_dead` sets `BLOCK_DEAD` while keeping `BLOCK_READY`, making `live_id` invisible.
+        unsafe { mark_block_dead(&raw mut blocks[live_id as usize]) };
+        assert_ne!(state_acquire(&blocks[live_id as usize]) & cache::BLOCK_DEAD, 0);
+        {
+            let table = Table {
+                slots: &slots,
+                epoch: shared_epoch,
+                window: 64,
+            };
+            assert_eq!(
+                find_executable(&table, |id| &blocks[id as usize], rip, gpa0, context, &gens, &|| gen_wrapped, |_| MappedPage::Unknown),
+                (None, false)
+            );
+        }
+
+        // 4) `u32` `PAGE_GENS` rollover sets `gen_wrapped = 1` and fails `gens_live_in`; `advance_shared_epoch`
+        // skips clearing non-zero `shared_epoch % EPOCHS`, clears `gen_wrapped`, and clears all slots on `% EPOCHS == 0`.
+        let roll_page = 12usize;
+        gens[roll_page].store(u32::MAX, SeqCst);
+        let roll_block = test_block(
+            rip,
+            (roll_page as u64) << 12,
+            u64::MAX,
+            context,
+            cache::RELOCATABLE,
+            [u32::MAX, 0],
+            cache::BLOCK_READY,
+        );
+        assert!(gens_live_in(&gens, &roll_block, gen_wrapped));
+        invalidate_page_gen(&gens, (roll_page as u64) << 12, &mut gen_wrapped);
+        assert_eq!(gens[roll_page].load(Acquire), 0);
+        assert_eq!(gen_wrapped, 1);
+        assert!(!gens_live_in(&gens, &roll_block, gen_wrapped));
+
+        {
+            let table = Table {
+                slots: &slots,
+                epoch: shared_epoch,
+                window: 64,
+            };
+            advance_shared_epoch(&table, &mut shared_epoch, &mut gen_wrapped);
+            assert_eq!(shared_epoch, 2);
+            assert_eq!(gen_wrapped, 0);
+            assert!(slots.iter().any(|s| s.load(Acquire) != 0));
+        }
+
+        shared_epoch = EPOCHS - 1;
+        {
+            let table = Table {
+                slots: &slots,
+                epoch: shared_epoch,
+                window: 64,
+            };
+            advance_shared_epoch(&table, &mut shared_epoch, &mut gen_wrapped);
+            assert_eq!(shared_epoch, EPOCHS);
+            assert!(slots.iter().all(|s| s.load(Acquire) == 0));
+        }
     }
 
     #[test]

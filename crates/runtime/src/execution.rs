@@ -17,7 +17,7 @@
 //! enforces it: every private page is EL1-only except the code area, which EL0 may only execute. Interrupts are doorbells (a host SPI, a
 //! peer's SGI): each stops the vCPU precisely at a block boundary ([`interrupted`]) and the resident drains there.
 use super::*;
-use crate::cache::{self, Block, Mapped};
+use crate::cache::{self, Block};
 use core::sync::atomic::Ordering::SeqCst;
 use natemu_abi::execution::cache::{self as area, fast_decline, tail};
 use natemu_abi::execution::perf::SysFastDecline;
@@ -333,14 +333,62 @@ unsafe fn find_from(s: &mut State, after_system: bool) -> Option<&'static Block>
         }
         let context = s.cpu.code_context();
         cache::select_l1(context);
+        let missed = s.generation;
+        let mut walks = WalkCache::new();
         let p = crate::perf::enter(crate::perf::LOOKUP);
-        let found = cache::lookup(s.cpu.rip, context, |b| mapped(s, b));
+        let found = if s.cpu.rip == s.stop_at {
+            None
+        } else if !cache::has_suspended_at(s.cpu.rip, context)
+            && let Some(b) = cache::current_at(s.cpu.rip, context)
+        {
+            Some(b)
+        } else if cfg!(feature = "page-study") {
+            match fetch_walk(s, s.cpu.rip) {
+                Ok((peek_gpa0, peek_flags0)) => {
+                    let (gpa0, flags0) =
+                        if cache::has_lookup_candidate(s.cpu.rip, peek_gpa0, context) {
+                            match walks.get_first(s, s.cpu.rip, natemu_abi::page_study::REVAL) {
+                                Ok(v) => v,
+                                Err(_) => (peek_gpa0, peek_flags0),
+                            }
+                        } else {
+                            (peek_gpa0, peek_flags0)
+                        };
+                    cache::lookup(
+                        s.cpu.rip,
+                        context,
+                        gpa0,
+                        flags0,
+                        s.cpu.cr4 & CR4_PGE != 0,
+                        true,
+                        |va| match walks.get_second(s, va, natemu_abi::page_study::REVAL) {
+                            Ok((g, f)) => cache::MappedPage::Ok(g, f),
+                            Err(_) => cache::MappedPage::No,
+                        },
+                    )
+                }
+                Err(_) => None,
+            }
+        } else if let Ok((gpa0, flags0)) = walks.get_first(s, s.cpu.rip, natemu_abi::page_study::REVAL) {
+            cache::lookup(
+                s.cpu.rip,
+                context,
+                gpa0,
+                flags0,
+                s.cpu.cr4 & CR4_PGE != 0,
+                true,
+                |va| match walks.get_second(s, va, natemu_abi::page_study::REVAL) {
+                    Ok((g, f)) => cache::MappedPage::Ok(g, f),
+                    Err(_) => cache::MappedPage::No,
+                },
+            )
+        } else {
+            None
+        };
         crate::perf::leave(p);
         s.unlinks += cache::take_demoted();
         let block = match found {
             // K2: a system instruction's decode, kept when it was translated: executed with no host exit.
-            // (M2 Part 2: the boot-time interpreter's records are SYSTEM records too, [`cache::INTERPRETED`], but under an
-            // interpreted context, which no code context equals: this lookup never finds one.)
             Some(b) if b.flags & cache::SYSTEM != 0 => {
                 s.l2_hits += 1;
                 #[cfg(feature = "perf")]
@@ -357,72 +405,37 @@ unsafe fn find_from(s: &mut State, after_system: bool) -> Option<&'static Block>
                 s.l2_hits += 1;
                 b
             }
-            None => match (s.generation, unsafe { reused(s, context) }) {
-                // Perf chunk 10: a copy of a template on the same frame, placed in the resident.
-                (missed, Err(Some(copy))) => {
-                    // (Frame-keyed plan step 1b: a shared translation entered by frame was placed earlier and serves every address
-                    // of its frame: a race this entry lost (a write or flush meanwhile) is not entered, as a discarded instance was
-                    // not, but the translation is not discarded for it; a write to its frames kills it by its own invalidation.)
-                    if copy.flags & cache::TRANSLATION != 0 {
-                        if !entered_shared(s, copy, missed) {
-                            return None;
-                        }
-                    } else if !kept(s, copy, missed) {
-                        return None;
-                    }
-                    // (Frame-keyed plan step 1b: a shared translation entered with no record is checked as the instance stage 3
-                    // filed at RIP, at every such entry.)
-                    // (Once per translation and RIP, as each filed instance was compared once.)
-                    if cache::control().reuse == cache::REUSE_CHECK {
-                        let shared = copy.flags & cache::TRANSLATION != 0;
-                        if !(shared && cache::entry_checked(copy, s.cpu.rip)) {
-                            let virtual_instance =
-                                shared.then(|| cache::virtual_instance(copy, s.cpu.rip, s.source_gpa, walked(s)));
-                            if !unsafe { checked(s, virtual_instance.as_ref().unwrap_or(copy)) } {
+            None => {
+                let outcome = if s.cpu.rip == s.stop_at {
+                    apply_first(s, true, &mut walks);
+                    ReuseOutcome::Ask(unsafe { ask_with_walks(s, REQUEST_TRANSLATE, &mut walks) })
+                } else {
+                    unsafe { reused(s, context, missed, &mut walks) }
+                };
+                match outcome {
+                    ReuseOutcome::Ready(copy) => {
+                        if copy.flags & cache::TRANSLATION != 0 {
+                            if !entered_shared(s, copy, missed) {
                                 return None;
                             }
-                            if shared {
-                                cache::note_checked(copy, s.cpu.rip);
+                        }
+                        if cache::control().reuse == cache::REUSE_CHECK {
+                            let shared = copy.flags & cache::TRANSLATION != 0;
+                            if !(shared && cache::entry_checked(copy, s.cpu.rip)) {
+                                let virtual_instance =
+                                    shared.then(|| cache::virtual_instance(copy, s.cpu.rip, s.source_gpa, walked(s)));
+                                if !unsafe { checked(s, virtual_instance.as_ref().unwrap_or(copy)) } {
+                                    return None;
+                                }
+                                if shared {
+                                    cache::note_checked(copy, s.cpu.rip);
+                                }
                             }
                         }
+                        copy
                     }
-                    copy
-                }
-                (_, Err(None)) => {
-                    if flushed {
-                        halt(s, stop::BAD_REPLY)
-                    }
-                    cache::control().capacity_flushes += 1;
-                    flush(s);
-                    flushed = true;
-                    continue;
-                }
-                (missed, Ok(Reply::Block(h))) => {
-                    s.requests += 1;
-                    let p = crate::perf::enter(crate::perf::PLACE);
-                    let walked = walked(s);
-                    let placed = cache::place(
-                        &h,
-                        STAGING_VA as *const u8,
-                        context,
-                        s.source_gpa,
-                        walked,
-                        s.link_points,
-                        s.dispatch_exit,
-                        s.rep_exits,
-                        s.relocatable != 0,
-                        s.sti_first != 0,
-                    );
-                    crate::perf::leave(p);
-                    // PIC study stage 2: a rewrite its static proof refused is a resident fault (the block was left
-                    // absolute); the check stops at it.
-                    if cache::control().reuse == cache::REUSE_CHECK
-                        && cache::control().pic_counts[natemu_abi::pic::count::UNPROVED] != 0
-                    {
-                        halt(s, stop::REUSE_MISMATCH)
-                    }
-                    let Some(block) = placed else {
-                        // Full: flush (which also drops this vCPU's marks) and miss again; an empty cache holds any block.
+                    ReuseOutcome::StaleOrFlushed => return None,
+                    ReuseOutcome::Full => {
                         if flushed {
                             halt(s, stop::BAD_REPLY)
                         }
@@ -430,56 +443,103 @@ unsafe fn find_from(s: &mut State, after_system: bool) -> Option<&'static Block>
                         flush(s);
                         flushed = true;
                         continue;
-                    };
-                    if !kept(s, block, missed) {
-                        return None;
                     }
-                    block
-                }
-                // K2: the decode is kept as the translation of its bytes (a test driver's hooks are not instructions:
-                // they are answered at every request), under the rule a block's placement keeps ([`cache::place_system`]).
-                (missed, Ok(Reply::System(instruction))) => {
-                    if !matches!(instruction.kind, system::SET_CPL | system::EVENT_HOOK) {
-                        // Crossing into a second page: at least up to its first byte, so INVLPG of either page covers it
-                        // (some kinds, e.g. #UD forms, do not use `length`).
-                        let bytes = if s.source_gpa[1] == u64::MAX {
-                            instruction.length
-                        } else {
-                            instruction.length.max(4097 - (s.cpu.rip & 4095) as u32)
-                        };
+                    ReuseOutcome::Ask(Reply::Block(h)) => {
+                        s.requests += 1;
                         let p = crate::perf::enter(crate::perf::PLACE);
-                        let placed = cache::place_system(
-                            s.cpu.rip,
+                        let walked = walked(s);
+                        let placed_epoch = s.generation;
+                        let outcome = cache::place(
+                            &h,
+                            STAGING_VA as *const u8,
                             context,
                             s.source_gpa,
-                            walked(s),
-                            bytes,
-                            &instruction,
+                            cache::control().fetch_gen,
+                            walked,
+                            s.link_points,
+                            s.dispatch_exit,
+                            s.rep_exits,
+                            s.relocatable != 0,
+                            s.sti_first != 0,
+                            placed_epoch,
+                            missed,
+                            &mut || {
+                                take_invalidations(s);
+                                s.generation
+                            },
                         );
                         crate::perf::leave(p);
-                        let Some(record) = placed else {
-                            if flushed {
-                                halt(s, stop::BAD_REPLY)
+                        if cache::control().reuse == cache::REUSE_CHECK
+                            && cache::control().pic_counts[natemu_abi::pic::count::UNPROVED] != 0
+                        {
+                            halt(s, stop::REUSE_MISMATCH)
+                        }
+                        match outcome {
+                            cache::PlaceOutcome::Ready(block) => block,
+                            cache::PlaceOutcome::Stale | cache::PlaceOutcome::Flushed => return None,
+                            cache::PlaceOutcome::Full => {
+                                if flushed {
+                                    halt(s, stop::BAD_REPLY)
+                                }
+                                cache::control().capacity_flushes += 1;
+                                flush(s);
+                                flushed = true;
+                                continue;
                             }
-                            cache::control().capacity_flushes += 1;
-                            flush(s);
-                            flushed = true;
-                            continue;
-                        };
-                        if !kept(s, record, missed) {
-                            return None;
                         }
                     }
-                    match unsafe { executed(s, instruction) } {
-                        Some(block) => return Some(block),
-                        None => continue,
+                    ReuseOutcome::Ask(Reply::System(instruction)) => {
+                        if !matches!(instruction.kind, system::SET_CPL | system::EVENT_HOOK) {
+                            let bytes = if s.source_gpa[1] == u64::MAX {
+                                instruction.length
+                            } else {
+                                instruction.length.max(4097 - (s.cpu.rip & 4095) as u32)
+                            };
+                            let p = crate::perf::enter(crate::perf::PLACE);
+                            let placed_epoch = s.generation;
+                            let outcome = cache::place_system(
+                                s.cpu.rip,
+                                context,
+                                s.source_gpa,
+                                cache::control().fetch_gen,
+                                walked(s),
+                                bytes,
+                                &instruction,
+                                placed_epoch,
+                                missed,
+                                &mut || {
+                                    take_invalidations(s);
+                                    s.generation
+                                },
+                            );
+                            crate::perf::leave(p);
+                            match outcome {
+                                cache::PlaceOutcome::Ready(_) => {}
+                                cache::PlaceOutcome::Stale | cache::PlaceOutcome::Flushed => {
+                                    return None;
+                                }
+                                cache::PlaceOutcome::Full => {
+                                    if flushed {
+                                        halt(s, stop::BAD_REPLY)
+                                    }
+                                    cache::control().capacity_flushes += 1;
+                                    flush(s);
+                                    flushed = true;
+                                    continue;
+                                }
+                            }
+                        }
+                        match unsafe { executed(s, instruction) } {
+                            Some(block) => return Some(block),
+                            None => continue,
+                        }
+                    }
+                    ReuseOutcome::Ask(Reply::Fault(fault)) => {
+                        deliver(s, Event::Exception(fault));
+                        continue;
                     }
                 }
-                (_, Ok(Reply::Fault(fault))) => {
-                    deliver(s, Event::Exception(fault));
-                    continue;
-                }
-            },
+            }
         };
         // Perf chunk 25: a block whose first instruction is a translated STI is not entered where that STI would take its
         // slow path, an exit to this very boundary (IF = 0 with an event held, `events::held`, as the event-pending byte
@@ -517,12 +577,12 @@ unsafe fn find_from(s: &mut State, after_system: bool) -> Option<&'static Block>
             }
         }
         // S4: a block at an armed instruction breakpoint is entered only from here, after the check above.
-        let n = block.number as usize;
+        let id = cache::id_of(block);
         if !at_breakpoint(&s.cpu, s.cpu.rip) {
-            cache::fill_l1(s.cpu.rip, n);
+            cache::fill_l1(s.cpu.rip, id);
             s.unlinks += cache::take_demoted();
         }
-        return Some(cache::block(n));
+        return Some(cache::block_by_id(id));
     }
 }
 /// M2 (owner decision, November 2): uncached RAM keeps x86 strong ordering. UC reads and writes are made in program
@@ -658,32 +718,15 @@ fn debug_exception(s: &mut State, hits: u64, event: Event) {
     deliver(s, event);
 }
 
-/// Whether `b`, just placed for a request made at cache generation `missed`, may stay: invalidations are taken; a
-/// flush meanwhile (`false`: it is gone), a write that raced its fetch (dead), or a source page whose mark this vCPU lost
-/// while it was fetched discards it (`false`: the caller steps the instruction from fresh bytes; see [`find`]).
-fn kept(s: &mut State, b: &Block, missed: u64) -> bool {
-    let placed = s.generation;
-    take_invalidations(s);
-    if s.generation != placed {
-        return false; // flushed: the block is gone
-    }
-    let unmarked = |g: u64| g != u64::MAX && !cache::marked(g);
-    if placed != missed || b.flags & cache::DEAD != 0 || b.source_gpa.iter().any(|&g| unmarked(g)) {
-        if b.flags & cache::DEAD == 0 && cache::discard(b).is_none() {
-            halt(s, stop::BAD_LINK)
-        }
-        return false;
-    }
-    true
-}
-/// Frame-keyed plan step 1b, [`kept`] for a shared translation `t` entered at `s.cpu.rip` with no record (`missed` the cache
-/// generation of the request): invalidations taken; entered only if no flush came, `t` is live and its source pages are still
-/// marked. Nothing is discarded: `t` serves its frames at every address, and a write that raced this entry killed it, or is
-/// posted to this vCPU and kills it at the next drain.
+/// Frame-keyed plan step 1b: shared translation `t` entered at `s.cpu.rip` with no record.
 fn entered_shared(s: &mut State, t: &Block, missed: u64) -> bool {
     take_invalidations(s);
     let unmarked = |g: u64| g != u64::MAX && !cache::marked(g);
-    s.generation == missed && t.flags & cache::DEAD == 0 && !t.source_gpa.iter().any(|&g| unmarked(g))
+    s.generation == missed
+        && cache::state_acquire(t) & (cache::BLOCK_READY | cache::BLOCK_DEAD) == cache::BLOCK_READY
+        && cache::gens_live(t)
+        && t.flags & cache::DEAD == 0
+        && !t.source_gpa.iter().any(|&g| unmarked(g))
 }
 /// Executes the decoded system instruction `i` at `s.cpu.rip` ([`system`]); a BT* form found aligned under alignment
 /// checking (X2) then runs alone, compiled without the cut: its step block.
@@ -697,8 +740,28 @@ unsafe fn executed(s: &mut State, i: System) -> Option<&'static Block> {
 }
 /// K2: the decode kept for the system instruction at `s.cpu.rip` in this context, unless the instruction must be compiled
 /// plain (`State::plain_step`).
-fn kept_system(s: &mut State) -> Option<System> {
-    let found = cache::lookup(s.cpu.rip, s.cpu.code_context(), |b| mapped(s, b));
+fn kept_system(s: &mut State, walks: &mut WalkCache) -> Option<System> {
+    let context = s.cpu.code_context();
+    let found = if let Some(b) = cache::current_at(s.cpu.rip, context) {
+        Some(b)
+    } else if s.cpu.rip == s.stop_at {
+        None
+    } else if let Ok((gpa0, flags0)) = walks.get_first(s, s.cpu.rip, natemu_abi::page_study::REVAL) {
+        cache::lookup(
+            s.cpu.rip,
+            context,
+            gpa0,
+            flags0,
+            s.cpu.cr4 & CR4_PGE != 0,
+            true,
+            |va| match walks.get_second(s, va, natemu_abi::page_study::REVAL) {
+                Ok((g, f)) => cache::MappedPage::Ok(g, f),
+                Err(_) => cache::MappedPage::No,
+            },
+        )
+    } else {
+        None
+    };
     s.unlinks += cache::take_demoted();
     let b = found.filter(|b| b.flags & cache::SYSTEM != 0)?;
     if s.plain_step != 0 {
@@ -712,15 +775,16 @@ fn kept_system(s: &mut State) -> Option<System> {
 /// pending, or a BT* form under alignment checking, `State::plain_step`, which this request consumes); `None` when it was
 /// a system instruction (executed) or its fetch faulted (delivered): the caller looks at the next boundary.
 unsafe fn step_here(s: &mut State) -> Option<&'static Block> {
+    let mut walks = WalkCache::new();
     // A system instruction whose decode is kept runs from it (K2): nothing to compile.
-    if let Some(i) = kept_system(s) {
+    if let Some(i) = kept_system(s, &mut walks) {
         system(s, i);
         if s.plain_step == 0 {
             return None;
         }
     }
     loop {
-        let reply = unsafe { request(s, REQUEST_STEP) };
+        let reply = unsafe { request_with_walks(s, REQUEST_STEP, &mut walks) };
         s.plain_step = 0;
         return match reply {
             Reply::Block(h) => {
@@ -740,6 +804,7 @@ unsafe fn step_here(s: &mut State) -> Option<&'static Block> {
                 system(s, instruction);
                 // A BT* form found aligned (X2) runs at once, compiled plain: no boundary lies between its check and it.
                 if s.plain_step != 0 {
+                    walks = WalkCache::new();
                     continue;
                 }
                 None
@@ -801,11 +866,8 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
         let target = |b: &Block| b.links.iter().any(|p| p.offset != 0 && moved(b, p) == exit);
         let source = match ran {
             Some(b) if b.flags & cache::STEP != 0 && target(b) => None,
-            // A REP self-exit that finished its string (RCX = 0) goes on past the instruction: the block found there is
-            // no target of the exit's point, and linking the points that name it would patch links the exit did not
-            // take (for shared code, maybe in another form: the BAD_LINK the slices hit).
             Some(b) if b.flags & cache::DEAD == 0 && target(b) && s.cpu.rip != exit => None,
-            Some(b) if b.flags & cache::DEAD == 0 && target(b) => Some(b.number as usize),
+            Some(b) if b.flags & cache::DEAD == 0 && target(b) => Some(cache::id_of(b)),
             _ => {
                 s.native = [0, 0, elr];
                 halt(&s, stop::BAD_LINK)
@@ -825,29 +887,29 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
             }
             step(&mut s)
         };
-        let target_num = target.number as usize;
+        let target_id = if target.flags & cache::STEP != 0 {
+            u32::MAX
+        } else {
+            cache::id_of(target)
+        };
         let target_flags = target.flags;
         match source {
             // Flushed, or its page invalidated (queued), while the target was found.
-            Some(src) if s.generation != generation || cache::block(src).flags & cache::DEAD != 0 => {
+            Some(src) if s.generation != generation || cache::block_by_id(src).flags & cache::DEAD != 0 => {
                 s.stale_links += 1
             }
-            // The exit's target was a system instruction: the block found follows it, nothing to link. (Against the exit's
-            // own target, whatever moved the RIP before `find`.)
-            // (Frame-keyed plan step 1b: the RIP the target is entered at, `find`'s, which a shared translation's own does not say.)
             Some(_) if s.cpu.rip != exit => {}
-            // An instruction run alone to end a shadow (X2): never linked to.
             Some(_) if target_flags & cache::STEP != 0 => {}
-            // S4: nor a block at an armed instruction breakpoint.
             Some(_) if at_breakpoint(&s.cpu, s.cpu.rip) => {}
-            // Perf chunk 25: nor, from a block that starts with a translated STI, a block that starts with one at the same
-            // RIP (the STI's exit to its own start must reach `find`, which runs it when an event is held: linked, it would
-            // re-enter the block in a loop; one live block per RIP and context makes this the block itself).
             Some(src)
-                if target_flags & cache::block(src).flags & cache::STI_FIRST != 0 && s.cpu.rip == here => {}
+                if target_flags & cache::block_by_id(src).flags & cache::STI_FIRST != 0 && s.cpu.rip == here => {}
             Some(src) => match {
                 let p = crate::perf::enter(crate::perf::PATCH);
-                let linked = cache::link(src, target_num, here, s.cpu.rip);
+                let placed_epoch = s.generation;
+                let linked = cache::link(src, target_id, here, s.cpu.rip, placed_epoch, &mut || {
+                    take_invalidations(&mut s);
+                    s.generation
+                });
                 crate::perf::leave(p);
                 s.unlinks += cache::take_demoted();
                 linked
@@ -860,11 +922,15 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
                         c.linked_current_ticks += crate::perf::link_since(link_mark);
                     }
                 }
+                cache::Link::Stale | cache::Link::Flushed => {
+                    s.stale_links += 1;
+                    step(&mut s)
+                }
                 cache::Link::Bad => halt(&s, stop::BAD_LINK),
             },
             None => {}
         }
-        enter(&mut s, cache::block_or_step(target_num))
+        enter(&mut s, cache::block_or_step(target_id))
     }
 }
 
@@ -939,16 +1005,12 @@ unsafe fn sys_fast(frame: &NativeFrame, elr: u64) {
     {
         return declined(s, rip, SysFastDecline::Boundary);
     }
-    let ran_num = ran.number as usize;
-    unsafe { sys_commit(s, frame, rip, i, Some(ran_num)) }
+    let ran_id = cache::id_of(ran);
+    unsafe { sys_commit(s, frame, rip, i, Some(ran_id)) }
 }
-/// [`sys_fast`] from the bank on: the boundary before the instruction `i` at `rip` has nothing to do but the events (tested
-/// here, after the bank), and `ran` is the block number whose literal exit came here. M2 task 4: also for a dispatcher miss into a
-/// kept IRET ([`miss_fast`], whose checks are that boundary's; `ran` is `None`: a computed exit has no link to be stale):
-/// the kernel's return from an interrupt or an INT 0x80 system call is reached by an indirect jump in Linux. Returns as
-/// `sys_fast` does when it declines.
+/// [`sys_fast`] from the bank on.
 #[inline(always)]
-unsafe fn sys_commit(s: &mut State, frame: &NativeFrame, rip: u64, i: System, ran: Option<usize>) {
+unsafe fn sys_commit(s: &mut State, frame: &NativeFrame, rip: u64, i: System, ran: Option<u32>) {
     bank(&mut s.cpu, frame, frame.nzcv, true);
     s.cpu.rip = rip;
     completed(s);
@@ -991,18 +1053,34 @@ unsafe fn sys_commit(s: &mut State, frame: &NativeFrame, rip: u64, i: System, ra
     let context = s.cpu.code_context();
     cache::select_l1(context);
     let p = crate::perf::enter(crate::perf::LOOKUP);
-    let found = cache::lookup(s.cpu.rip, context, |b| mapped(s, b));
-    s.unlinks += cache::take_demoted();
-    // (Frame-keyed plan step 1b: or a shared translation of RIP's frame, entered there with no record.)
-    let found = match found {
-        None => shared_fast(s, s.cpu.rip, context, true, &mut false),
-        found => found,
+    let mut walks = WalkCache::new();
+    let found = if s.cpu.rip == s.stop_at {
+        None
+    } else if let Some(b) = cache::current_at(s.cpu.rip, context) {
+        Some(b)
+    } else if let Ok((gpa0, flags0)) = walks.get_first(s, s.cpu.rip, natemu_abi::page_study::REVAL) {
+        let found = cache::lookup(
+            s.cpu.rip,
+            context,
+            gpa0,
+            flags0,
+            s.cpu.cr4 & CR4_PGE != 0,
+            true,
+            |va| match walks.get_second(s, va, natemu_abi::page_study::REVAL) {
+                Ok((g, f)) => cache::MappedPage::Ok(g, f),
+                Err(_) => cache::MappedPage::No,
+            },
+        );
+        s.unlinks += cache::take_demoted();
+        match found {
+            None => shared_fast(s, s.cpu.rip, context, Some((gpa0, flags0)), Some(&mut walks), &mut false),
+            found => found,
+        }
+    } else {
+        None
     };
     crate::perf::leave(p);
-    // (M2 task 4: an IRET that set RF, into a block whose first instruction's test would fire: `find` runs that
-    // instruction alone, [`first_test_fires`].)
     let Some(target) = found
-        // (and into a block that starts with STI, which `find` does not enter with RF set either)
         .filter(|b| {
             b.flags & cache::SYSTEM == 0
                 && !(s.cpu.rflags & RFLAGS_RF != 0 && (b.flags & cache::STI_FIRST != 0 || first_test_fires(b)))
@@ -1011,20 +1089,20 @@ unsafe fn sys_commit(s: &mut State, frame: &NativeFrame, rip: u64, i: System, ra
         declined(s, rip, SysFastDecline::After);
         unsafe { after_system(ran, generation) }
     };
-    let target_num = target.number as usize;
+    let target_id = cache::id_of(target);
     s.l2_hits += 1;
     // As `linker` counts it: the exit's block killed meanwhile (an A write of the target's revalidation walk).
-    if ran.is_some_and(|n| s.generation != generation || cache::block(n).flags & cache::DEAD != 0) {
+    if ran.is_some_and(|id| s.generation != generation || cache::block_by_id(id).flags & cache::DEAD != 0) {
         s.stale_links += 1;
     }
     // (DR7 arms nothing: no block is at a breakpoint.)
-    cache::fill_l1(s.cpu.rip, target_num);
+    cache::fill_l1(s.cpu.rip, target_id);
     s.unlinks += cache::take_demoted();
     #[cfg(feature = "perf")]
     {
         cache::control().system_from[SYS_FAST] += 1;
     }
-    unsafe { enter(s, cache::block(target_num)) }
+    unsafe { enter(s, cache::block_by_id(target_id)) }
 }
 /// Fast miss path (docs/restructure/fast-miss-plan.md): a dispatcher miss into a block that is current (or whose source pages the
 /// page record says are mapped as the block's, [`page_record::revalidated_from_record`]) is served from the exit's frame, as
@@ -1098,18 +1176,33 @@ unsafe fn miss_fast(frame: &NativeFrame) {
     cache::select_l1(context);
     let (remapped, mut unknown) = (cache::control().remapped, false);
     let p = crate::perf::enter(crate::perf::LOOKUP);
-    let found = cache::lookup(rip, context, |b| match page_record::revalidated_from_record(s, b) {
-        Mapped::Unknown => {
-            unknown = true;
-            Mapped::Unknown
+    let found = if let Some(b) = cache::current_at(rip, context) {
+        Some(b)
+    } else {
+        let Some((gpa0, flags0)) = page_record::answer(s, rip & !4095) else {
+            crate::perf::leave(p);
+            return decline_fast(fast_decline::UNKNOWN);
+        };
+        let found = cache::lookup(
+            rip,
+            context,
+            gpa0,
+            flags0,
+            s.cpu.cr4 & CR4_PGE != 0,
+            false,
+            |va| match page_record::answer(s, va) {
+                Some((g, f)) => cache::MappedPage::Ok(g, f),
+                None => {
+                    unknown = true;
+                    cache::MappedPage::Unknown
+                }
+            },
+        );
+        s.unlinks += cache::take_demoted();
+        match found {
+            None if !unknown => shared_fast(s, rip, context, Some((gpa0, flags0)), None, &mut unknown),
+            found => found,
         }
-        mapped => mapped,
-    });
-    s.unlinks += cache::take_demoted();
-    // Frame-keyed plan step 1b: no block at RIP: a shared translation of RIP's frame, entered there with no record.
-    let found = match found {
-        None if !unknown => shared_fast(s, rip, context, false, &mut unknown),
-        found => found,
     };
     crate::perf::leave(p);
     let Some(target) = found else {
@@ -1128,9 +1221,7 @@ unsafe fn miss_fast(frame: &NativeFrame) {
     if target.flags & cache::STEP != 0 {
         return decline_fast(fast_decline::STEP);
     }
-    // Commit: all writes are resident-side. `completed`'s effect (`stepped` is a no-op with `debug` 0); what `enter` writes with
-    // no shadow; the counts `find` and `enter` make; the L1 refill (the point of the path: with its code synchronization).
-    let target_num = target.number as usize;
+    let target_id = cache::id_of(target);
     let target_entry = if target.flags & cache::GUARDED != 0 {
         target.entry()
     } else {
@@ -1142,12 +1233,10 @@ unsafe fn miss_fast(frame: &NativeFrame) {
     s.blocks += 1;
     s.l2_hits += 1;
     cache::control().fast_taken += 1;
-    cache::fill_l1(rip, target_num);
+    cache::fill_l1(rip, target_id);
     s.unlinks += cache::take_demoted();
     select_guest_space(s);
     crate::perf::enter(crate::perf::GUEST);
-    // SAFETY: the target is a live block; the frame is the gate's, intact (see `resume_exception`'s layout contract). PSTATE as
-    // `enter` builds it, from the NZCV the gate stored. A PIC target's `full_entry` writes the page base itself.
     unsafe {
         resume_exception(
             frame,
@@ -1157,21 +1246,19 @@ unsafe fn miss_fast(frame: &NativeFrame) {
         )
     }
 }
-/// Frame-keyed plan step 1b, [`miss_fast`]: the shared translation of the frame RIP's page is fetched from (the page record's
-/// answer, as a revalidation there reads it), entered at RIP with no record ([`cache::shared_at`]'s refusals, the second page's
-/// frame the translation's), unless a fence or the stop RIP lies on RIP's page or the next (as [`reused`] refuses). `unknown`:
-/// the record lacks a page (the full path walks it). Under the reuse check, only an entry the full path compared already.
-/// With `walk` ([`sys_fast`], which may walk as its lookup's revalidation does): the fetch translation of each page (the record's
-/// answer or a walk, which may set an A bit and kill blocks: the translation must still be live after it); a faulting walk is
-/// no answer (the full path delivers the fault).
-fn shared_fast(s: &mut State, rip: u64, context: u64, walk: bool, unknown: &mut bool) -> Option<&'static Block> {
+fn shared_fast(
+    s: &mut State,
+    rip: u64,
+    context: u64,
+    pre_first: Option<(u64, u32)>,
+    mut walks: Option<&mut WalkCache>,
+    unknown: &mut bool,
+) -> Option<&'static Block> {
     let c = cache::control();
     let check = c.reuse == natemu_abi::execution::cache::REUSE_CHECK;
     if !(c.reuse == natemu_abi::execution::cache::REUSE_ON || check) || !cache::shares(context) {
         return None;
     }
-    // (Code review, finding 3: before any walk, what needs no translation: a fence or the stop RIP on RIP's page or the next,
-    // and a RIP no shared translation is entered at, non-canonical or, in 32-bit code, at or above 4 GiB.)
     let page_fenced = |f| natemu_abi::execution::reuse_fenced(rip & !4095, true, f);
     if c.reuse_fences.iter().any(|&f| page_fenced(f))
         || page_fenced([s.stop_at, s.stop_at.wrapping_add(1)])
@@ -1180,27 +1267,66 @@ fn shared_fast(s: &mut State, rip: u64, context: u64, walk: bool, unknown: &mut 
     {
         return None;
     }
-    let answer = |s: &mut State, va: u64| {
-        if walk {
-            page_translation(s, va, natemu_abi::page_study::REVAL).ok()
-        } else {
-            page_record::answer(s, va)
-        }
+    let walk = walks.is_some();
+    let (page, first) = match pre_first {
+        Some(pair) => pair,
+        None => match walks.as_deref_mut() {
+            Some(w) => match w.get_first(s, rip, natemu_abi::page_study::REVAL) {
+                Ok(pair) => pair,
+                Err(_) => return None,
+            },
+            None => match page_record::answer(s, rip) {
+                Some(pair) => pair,
+                None => {
+                    *unknown = true;
+                    return None;
+                }
+            },
+        },
     };
-    let Some((page, first)) = answer(s, rip) else {
-        *unknown = true;
-        return None;
-    };
-    // (A RIP last entered from another frame: the full path counts the remap, as a stale instance's revalidation did.)
     if cache::entered_moved(rip, page, None, false, false) {
         *unknown = true;
         return None;
     }
-    let t = cache::template(rip, page, context).filter(|t| t.flags & cache::TRANSLATION != 0)?;
+    let mut cached_second: Option<(u64, u32)> = None;
+    let t = cache::template(rip, page, context, |va| {
+        if let Some(pair) = cached_second {
+            return cache::MappedPage::Ok(pair.0, pair.1);
+        }
+        match walks.as_deref_mut() {
+            Some(w) => match w.get_second(s, va, natemu_abi::page_study::REVAL) {
+                Ok(pair) => {
+                    cached_second = Some(pair);
+                    cache::MappedPage::Ok(pair.0, pair.1)
+                }
+                Err(_) => cache::MappedPage::No,
+            },
+            None => match page_record::answer(s, va) {
+                Some(pair) => {
+                    cached_second = Some(pair);
+                    cache::MappedPage::Ok(pair.0, pair.1)
+                }
+                None => {
+                    *unknown = true;
+                    cache::MappedPage::Unknown
+                }
+            },
+        }
+    })
+    .0
+    .filter(|t| t.flags & cache::TRANSLATION != 0)?;
     let crosses = (rip & 4095) + u64::from(t.guest_bytes) > 4096;
     let second = if crosses {
-        let Some((next, flags)) = answer(s, (rip & !4095).wrapping_add(4096)) else {
-            *unknown = true;
+        let Some((next, flags)) = cached_second.or_else(|| match walks.as_deref_mut() {
+            Some(w) => w.get_second(s, (rip & !4095).wrapping_add(4096), natemu_abi::page_study::REVAL).ok(),
+            None => {
+                let ans = page_record::answer(s, (rip & !4095).wrapping_add(4096));
+                if ans.is_none() {
+                    *unknown = true;
+                }
+                ans
+            }
+        }) else {
             return None;
         };
         if next != t.source_gpa[1] {
@@ -1210,12 +1336,14 @@ fn shared_fast(s: &mut State, rip: u64, context: u64, walk: bool, unknown: &mut 
     } else {
         cache::GLOBAL
     };
-    // (Under the reuse check, only an entry compared already: the full path compares the first, [`find`].)
-    if t.flags & cache::DEAD != 0 || check && !cache::entry_checked(t, rip) {
+    if cache::state_acquire(t) & (cache::BLOCK_READY | cache::BLOCK_DEAD) != cache::BLOCK_READY
+        || !cache::gens_live(t)
+        || t.flags & cache::DEAD != 0
+        || check && !cache::entry_checked(t, rip)
+    {
         return None;
     }
     let entered = cache::shared_at(t, rip, leaves(s, [first, second])).ok();
-    // (The page record's answers this entry used, as a revalidation from it counts them; a walk counted itself.)
     if entered.is_some() && !walk {
         c.page_hits += 1 + u64::from(crosses);
     }
@@ -1256,17 +1384,51 @@ fn declined(s: &State, rip: u64, reason: SysFastDecline) {
 /// [`sys_fast`] after its instruction committed: the state is in the record; `find` goes on from its next boundary, and
 /// the rest is the linker's (`ran`, the block whose exit it was; `generation`, the cache's before the instruction).
 #[inline(never)]
-unsafe fn after_system(ran: Option<usize>, generation: u64) -> ! {
+unsafe fn after_system(ran: Option<u32>, generation: u64) -> ! {
     let mut s = unsafe { load() };
     let found = unsafe { find_from(&mut s, true) };
     // As `linker` counts them: a target killed as it was placed (stepped), or the exit's block gone meanwhile.
-    if ran.is_some_and(|n| found.is_none() || s.generation != generation || cache::block(n).flags & cache::DEAD != 0) {
+    if ran.is_some_and(|id| found.is_none() || s.generation != generation || cache::block_by_id(id).flags & cache::DEAD != 0) {
         s.stale_links += 1;
     }
     match found {
         Some(target) => unsafe { enter(&mut s, target) },
         None => step(&mut s),
     }
+}
+
+struct WalkCache {
+    first: [Option<Result<(u64, u32), [u64; 3]>>; 2],
+    second: [Option<Result<(u64, u32), [u64; 3]>>; 2],
+}
+impl WalkCache {
+    const fn new() -> Self {
+        Self { first: [None, None], second: [None, None] }
+    }
+    const fn slot(who: usize) -> usize {
+        if cfg!(feature = "page-study") { who } else { 0 }
+    }
+    fn get_first(&mut self, s: &mut State, va: u64, who: usize) -> Result<(u64, u32), [u64; 3]> {
+        *self.first[Self::slot(who)].get_or_insert_with(|| page_translation(s, va, who))
+    }
+    fn get_second(&mut self, s: &mut State, va: u64, who: usize) -> Result<(u64, u32), [u64; 3]> {
+        if cfg!(feature = "page-study") {
+            let r = page_translation(s, va, who);
+            self.second[Self::slot(who)] = Some(r);
+            return r;
+        }
+        *self.second[Self::slot(who)].get_or_insert_with(|| page_translation(s, va, who))
+    }
+    fn cached_second(&self) -> Option<Result<(u64, u32), [u64; 3]>> {
+        self.second[Self::slot(natemu_abi::page_study::REVAL)]
+    }
+}
+
+enum ReuseOutcome {
+    Ready(&'static Block),
+    StaleOrFlushed,
+    Full,
+    Ask(Reply),
 }
 
 /// What the host answered a request with.
@@ -1278,36 +1440,56 @@ enum Reply {
     /// The instruction fetch at `s.cpu.rip` faults ([`REPLY_FETCH_FAULT`]): the exception to deliver.
     Fault([u64; 3]),
 }
-/// Asks the host for code at `s.cpu.rip` (`kind`: a block, or one instruction for the slot) and checks the reply: the
-/// staged block, or a system instruction's decode. The resident walks the instruction fetch itself (RIP's page, and the
-/// next page when the host's bytes ran out at the page end, [`REPLY_NEXT_PAGE`]) and, for a block, marks each page
-/// before the host copies its bytes ([`mark`]), so a write to it from then on posts it to this vCPU; the step block
-/// marks nothing (see [`code_written`]). A walk's fault goes to the host with the request (the host ends the run with
-/// it, or cuts the block before the next page). The block's source pages are those its bytes reach.
-unsafe fn request(s: &mut State, kind: u64) -> Reply {
-    fetch_first(s, kind == REQUEST_TRANSLATE);
-    unsafe { ask(s, kind) }
+unsafe fn request_with_walks(s: &mut State, kind: u64, walks: &mut WalkCache) -> Reply {
+    apply_first(s, kind == REQUEST_TRANSLATE, walks);
+    unsafe { ask_with_walks(s, kind, walks) }
 }
-/// [`request`]'s walk of RIP's page (`block`: marked).
-fn fetch_first(s: &mut State, block: bool) {
+fn apply_first(s: &mut State, block: bool, walks: &mut WalkCache) {
     (s.fetch, s.fetch_fault) = ([u64::MAX; 2], [fetch::NONE; 3]);
-    cache::control().fetched = 0;
-    // The host stops the run at its stop RIP: nothing there is fetched.
+    let c = cache::control();
+    c.fetched = 0;
+    c.fetch_gen = [0; 2];
     if s.cpu.rip != s.stop_at {
-        // Walked at RIP itself: a fault's CR2 is the fetched address, not its page.
-        fetch_page(s, s.cpu.rip, 0, block);
+        let p = crate::perf::enter(crate::perf::FETCH);
+        match walks.get_first(s, s.cpu.rip, natemu_abi::page_study::PLACE) {
+            Ok((gpa, flags)) => {
+                cache::control().fetched |= u64::from(flags);
+                s.fetch[0] = gpa;
+                if block {
+                    mark(s, gpa);
+                    cache::control().fetch_gen[0] =
+                        cache::page_gen(gpa).load(core::sync::atomic::Ordering::Acquire);
+                }
+            }
+            Err(fault) => s.fetch_fault = fault,
+        }
+        crate::perf::leave(p);
     }
 }
-/// [`request`] after [`fetch_first`] (and the next page's walk, if made).
-unsafe fn ask(s: &mut State, kind: u64) -> Reply {
+fn apply_second(s: &mut State, va: u64, block: bool, walks: &mut WalkCache) {
+    let p = crate::perf::enter(crate::perf::FETCH);
+    match walks.get_second(s, va, natemu_abi::page_study::PLACE) {
+        Ok((gpa, flags)) => {
+            cache::control().fetched |= u64::from(flags) << 8;
+            s.fetch[1] = gpa;
+            if block {
+                mark(s, gpa);
+                cache::control().fetch_gen[1] =
+                    cache::page_gen(gpa).load(core::sync::atomic::Ordering::Acquire);
+            }
+        }
+        Err(fault) => s.fetch_fault = fault,
+    }
+    crate::perf::leave(p);
+}
+/// [`request`] after [`apply_first`] (and the next page's walk, if made).
+unsafe fn ask_with_walks(s: &mut State, kind: u64, walks: &mut WalkCache) -> Reply {
     let block = kind == REQUEST_TRANSLATE;
     let page = s.cpu.rip & !4095;
-    // M2 task 4: the x87 stack top and tags the block is about to run on, for a unit of 32-bit code compiled for them.
     s.x87_guess = 0;
     if block && s.cpu.code_mode() == Some(CodeMode::Compat32) {
         let (word, bit) = natemu_abi::execution::cache::x87_varied_bit(s.cpu.rip);
         if cache::control().x87_varied[word] & bit == 0 {
-            // SAFETY: the frame page is mapped EL1 read/write at FRAME_VA; the bytes lie inside it.
             let byte = |at: u32| u64::from(unsafe { (FRAME_VA as *const u8).add(at as usize).read_volatile() });
             s.x87_guess = 0x1000 | (byte(frame::X87_TOP) & 7) << 8 | byte(frame::X87_FTW);
         }
@@ -1325,16 +1507,13 @@ unsafe fn ask(s: &mut State, kind: u64) -> Reply {
         if s.reply != REPLY_NEXT_PAGE {
             break;
         }
-        // Once, after RIP's page was fetched.
         if s.fetch[0] == u64::MAX || s.fetch[1] != u64::MAX || s.fetch_fault[0] != fetch::NONE {
             halt(s, stop::BAD_REPLY)
         }
-        // M2 task 3a: 32-bit code ends at 4 GiB (the flat CS's limit): an instruction that runs past it is #GP(0) (SDM
-        // Vol.3 5.3), and the host's bytes never cross it (the compiler refuses such a window).
         if s.cpu.code_mode() != Some(CodeMode::Bits64) && page == 0xffff_f000 {
             s.fetch_fault = fetch::encode(Fault::Noncanonical);
         } else {
-            fetch_page(s, page.wrapping_add(4096), 1, block);
+            apply_second(s, page.wrapping_add(4096), block, walks);
         }
     }
     if s.reply == REPLY_PARK {
@@ -1400,22 +1579,47 @@ unsafe fn ask(s: &mut State, kind: u64) -> Reply {
 /// Not when the vCPU's stop RIP or one of the host's fences ([`cache::Control::reuse_fences`]) lies in the bytes the host
 /// would fetch, or an instruction breakpoint is armed (blocks start at each). `Err(Some)`: the copy; `Err(None)`: full
 /// (the caller flushes); `Ok`: the host's reply to the request ([`ask`], with the walk already made).
-unsafe fn reused(s: &mut State, context: u64) -> Result<Reply, Option<&'static Block>> {
-    fetch_first(s, true);
+unsafe fn reused(
+    s: &mut State,
+    context: u64,
+    missed: u64,
+    walks: &mut WalkCache,
+) -> ReuseOutcome {
+    apply_first(s, true, walks);
     let rip = s.cpu.rip;
     let c = cache::control();
-    // (Frame-keyed plan step 1b: a RIP a shared translation was last entered at, fetched from another frame now or not at all:
-    // the remap a stale instance's revalidation counted.)
     let global = leaves(s, [c.fetched as u32 & 0xff, cache::GLOBAL]) & cache::GLOBAL != 0;
     if cache::entered_moved(rip, s.fetch[0], None, s.fetch[0] != u64::MAX && global, true) {
         c.remapped += 1;
     }
-    let template =
-        (c.reuse != cache::REUSE_OFF && s.fetch[0] != u64::MAX && s.cpu.dr[5] & DR7_ENABLES == 0)
-            .then(|| cache::template(rip, s.fetch[0], context))
-            .flatten();
+    let cross_fenced = c
+        .reuse_fences
+        .iter()
+        .any(|&f| natemu_abi::execution::reuse_fenced(rip, true, f))
+        || natemu_abi::execution::reuse_fenced(rip, true, [s.stop_at, s.stop_at.wrapping_add(1)]);
+    let (template, wrong_page1) =
+        if c.reuse != cache::REUSE_OFF && s.fetch[0] != u64::MAX && s.cpu.dr[5] & DR7_ENABLES == 0 {
+            cache::template(rip, s.fetch[0], context, |va| {
+                if cross_fenced {
+                    return cache::MappedPage::No;
+                }
+                match walks.get_second(s, va, natemu_abi::page_study::REVAL) {
+                    Ok((g, f)) => cache::MappedPage::Ok(g, f),
+                    Err(_) => cache::MappedPage::No,
+                }
+            })
+        } else {
+            (None, false)
+        };
+    if template.is_none() && wrong_page1 {
+        c.reuse_refused[0] += 1;
+        if let Some(Ok((gpa1, _))) = walks.cached_second()
+            && cache::entered_moved(rip, s.fetch[0], Some(gpa1), false, true)
+        {
+            c.remapped += 1;
+        }
+    }
     if let Some(b) = template {
-        // (Frame-keyed plan step 1a: found exactly; counted when the old hint table had lost it.)
         c.fkey_found += 1;
         if !cache::hinted(rip, s.fetch[0], context) {
             c.fkey_lost += 1;
@@ -1427,31 +1631,28 @@ unsafe fn reused(s: &mut State, context: u64) -> Result<Reply, Option<&'static B
             || fenced([s.stop_at, s.stop_at.wrapping_add(1)]);
         let generation = s.generation;
         if !refused && crosses {
-            fetch_page(s, (rip & !4095).wrapping_add(4096), 1, true);
+            apply_second(s, (rip & !4095).wrapping_add(4096), true, walks);
         }
         if !refused {
             take_invalidations(s);
         }
-        let template = cache::template(rip, s.fetch[0], context).filter(|t| core::ptr::eq(*t, b));
-        // (The next page's frame known now: a RIP last entered with another one there is the remap a stale instance counted.)
         if crosses && cache::entered_moved(rip, s.fetch[0], Some(s.fetch[1]), false, true) {
             c.remapped += 1;
         }
+        let b_live = cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD)
+            == cache::BLOCK_READY
+            && cache::gens_live(b)
+            && b.flags & cache::DEAD == 0;
         refused |= s.generation != generation
-            || template.is_none()
+            || !b_live
             || (crosses && s.fetch[1] != b.source_gpa[1]);
         let kind = if refused {
             Some(0)
         } else {
             s.source_gpa = [s.fetch[0], if crosses { s.fetch[1] } else { u64::MAX }];
-            // PIC study stage 3: a shared translation's instance; an eligible absolute template is shared first, the first
-            // time a second address needs its code (the lazy rewrite: fixed-address code never pays); others are copied.
-            let b_num = b.number as usize;
+            let b_id = cache::id_of(b);
+            let fetch_gen = cache::control().fetch_gen;
             let walk = walked(s);
-            // None where the stop RIP or a host fence lies on RIP's page or the next (review of stage 3, finding 1): the
-            // fence check above sees only this block's bytes, while its translation's local links (made at another
-            // address) reach any block starting on its start page, which may run into the next, with no request at this
-            // address. (A translation is then not copied either: `copy` refuses it.)
             let page_fenced = |f| natemu_abi::execution::reuse_fenced(rip & !4095, true, f);
             let limited = c.reuse_fences.iter().any(|&f| page_fenced(f))
                 || page_fenced([s.stop_at, s.stop_at.wrapping_add(1)]);
@@ -1461,25 +1662,64 @@ unsafe fn reused(s: &mut State, context: u64) -> Result<Reply, Option<&'static B
                 && walk & cache::GLOBAL == 0
                 && cache::shares(b.context);
             let already_translation = !limited && b.flags & cache::TRANSLATION != 0;
-            let shared_num = if already_translation {
-                Some(b_num)
+            let shared_id = if already_translation {
+                Some(b_id)
             } else if need_share {
-                cache::share(b_num).map(|t| t.number as usize)
+                match cache::share(
+                    b_id,
+                    None,
+                    Some(fetch_gen),
+                    s.generation,
+                    missed,
+                    &mut || {
+                        take_invalidations(s);
+                        s.generation
+                    },
+                ) {
+                    cache::ShareOutcome::Ready(t_id) => Some(t_id),
+                    cache::ShareOutcome::Ineligible => None,
+                    cache::ShareOutcome::Stale | cache::ShareOutcome::Flushed => {
+                        crate::perf::leave(p);
+                        return ReuseOutcome::StaleOrFlushed;
+                    }
+                    cache::ShareOutcome::Full => {
+                        crate::perf::leave(p);
+                        return ReuseOutcome::Full;
+                    }
+                }
             } else {
                 None
             };
-            // (Frame-keyed plan step 1b: a shared translation is entered at RIP with no record.)
-            let made = match shared_num {
-                Some(t) => cache::shared_at(cache::block(t), rip, walk).map(Some),
-                None => cache::copy(cache::block(b_num), rip, s.source_gpa, walk),
+            let made = match shared_id {
+                Some(t_id) => cache::shared_at(cache::block_by_id(t_id), rip, walk)
+                    .map(cache::PlaceOutcome::Ready),
+                None => cache::copy(
+                    b_id,
+                    rip,
+                    s.source_gpa,
+                    fetch_gen,
+                    walk,
+                    s.generation,
+                    missed,
+                    &mut || {
+                        take_invalidations(s);
+                        s.generation
+                    },
+                ),
             };
             match made {
-                Ok(placed) => {
+                Ok(cache::PlaceOutcome::Ready(placed)) => {
                     crate::perf::leave(p);
-                    if placed.is_some() {
-                        cache::control().reuse_copies += 1;
-                    }
-                    return Err(placed);
+                    cache::control().reuse_copies += 1;
+                    return ReuseOutcome::Ready(placed);
+                }
+                Ok(cache::PlaceOutcome::Stale | cache::PlaceOutcome::Flushed) => {
+                    crate::perf::leave(p);
+                    return ReuseOutcome::StaleOrFlushed;
+                }
+                Ok(cache::PlaceOutcome::Full) => {
+                    crate::perf::leave(p);
+                    return ReuseOutcome::Full;
                 }
                 Err(kind) => Some(kind),
             }
@@ -1487,42 +1727,33 @@ unsafe fn reused(s: &mut State, context: u64) -> Result<Reply, Option<&'static B
         if let Some(k) = kind {
             cache::control().reuse_refused[k] += 1;
         }
-        // The host is asked as if no template had been looked at: the next page only if it asks for it.
         unwalk(s);
         crate::perf::leave(p);
     }
-    // Cross-vCPU reuse (chunk 3): no template of this vCPU served it; the host's pool may hold the block another vCPU (or this
-    // one before a flush) had compiled for the same bytes.
-    if let Some(placed) = unsafe { pooled(s, context) } {
-        return Err(placed);
+    match unsafe { pooled(s, context, missed, walks) } {
+        Some(cache::PlaceOutcome::Ready(placed)) => ReuseOutcome::Ready(placed),
+        Some(cache::PlaceOutcome::Stale | cache::PlaceOutcome::Flushed) => {
+            ReuseOutcome::StaleOrFlushed
+        }
+        Some(cache::PlaceOutcome::Full) => ReuseOutcome::Full,
+        None => ReuseOutcome::Ask(unsafe { ask_with_walks(s, REQUEST_TRANSLATE, walks) }),
     }
-    Ok(unsafe { ask(s, REQUEST_TRANSLATE) })
 }
-/// The next page's walk undone, so the host is asked as if no template or pool entry had been looked at: it asks for the
-/// next page itself if it needs it.
 fn unwalk(s: &mut State) {
     if s.fetch_fault[0] != fetch::NONE && s.fetch[0] != u64::MAX {
         s.fetch_fault = [fetch::NONE; 3];
     }
     s.fetch[1] = u64::MAX;
-    cache::control().fetched &= 0xff;
+    let c = cache::control();
+    c.fetched &= 0xff;
+    c.fetch_gen[1] = 0;
 }
-/// Cross-vCPU reuse (cross-vCPU reuse plan, section 3, [`natemu_abi::pool`]): after [`reused`] found no template of this vCPU
-/// (RIP's page walked and marked), the pool is probed by the key of the guest's own bytes (context, RIP's half and page offset,
-/// up to four lead bytes, longest first; each probe's positions come from an acquire load of the slot in this lookup, never a
-/// remembered one). An entry is accepted only if every check passes on its private copy in the staging area (EL1-only window
-/// memory, unused between requests): the pool's own (a whole entry the host wrote at that position, not overwritten during
-/// the copy; the module's ordering argument), the full key (a slot's tag has 24 bits), the fences, the prefix against the
-/// guest's bytes as marked, no flush meanwhile, the link points and computed exit as admitted (what [`ask`] checks of a
-/// reply; the sites' contents are the host's admission, as for a reply) and the re-check of [`cache::copy_pooled`]. The
-/// block is then an ordinary template of this vCPU, and `kept` (the caller) is what catches a write that raced the lookup: the
-/// pages were marked before their bytes were compared (the mark is a SeqCst fetch_or, `dmb ish` before the compare), so a
-/// write after the mark clears it and posts to this vCPU; `kept` takes the posted invalidations and discards the block if
-/// any source page's mark is gone (the generation, which only a flush moves, is not what says so). `Some(Some)`: placed; `Some(None)`: the code area or metadata is full
-/// (the caller flushes); `None`: ask the host (the walk of the next page undone). The pool's switch is a tripwire the host
-/// pulls when its own premise fails, read at each lookup; a lookup already under way is not stopped by it, so it is no barrier:
-/// every accepted entry was published by the host's own admission regardless.
-unsafe fn pooled(s: &mut State, context: u64) -> Option<Option<&'static Block>> {
+unsafe fn pooled(
+    s: &mut State,
+    context: u64,
+    missed: u64,
+    walks: &mut WalkCache,
+) -> Option<cache::PlaceOutcome> {
     let c = cache::control();
     if c.pool == natemu_abi::execution::cache::POOL_OFF || c.reuse == cache::REUSE_OFF || s.fetch[0] == u64::MAX {
         return None;
@@ -1532,17 +1763,21 @@ unsafe fn pooled(s: &mut State, context: u64) -> Option<Option<&'static Block>> 
         return None;
     }
     let p = crate::perf::enter(crate::perf::POOL);
-    let placed = unsafe { pool_lookup(s, context) };
+    let placed = unsafe { pool_lookup(s, context, missed, walks) };
     crate::perf::leave(p);
     placed
 }
-unsafe fn pool_lookup(s: &mut State, context: u64) -> Option<Option<&'static Block>> {
+unsafe fn pool_lookup(
+    s: &mut State,
+    context: u64,
+    missed: u64,
+    walks: &mut WalkCache,
+) -> Option<cache::PlaceOutcome> {
     use natemu_abi::execution::cache::pool_refusal as why;
     use natemu_abi::pool::{Key, LEAD, Layout, Pool};
     let c = cache::control();
     let rip = s.cpu.rip;
     let [index_slots, ring_bytes, control_bytes] = c.pool_layout;
-    // SAFETY: the host mapped the span read-only at POOL_VA for this layout before the vCPU ran (`Control::pool` says so).
     let pool = unsafe {
         Pool::new(
             natemu_abi::execution::cache::POOL_VA as *mut u8,
@@ -1558,8 +1793,6 @@ unsafe fn pool_lookup(s: &mut State, context: u64) -> Option<Option<&'static Blo
         return None;
     }
     c.pool_probes += 1;
-    // The lead bytes the key holds, from RIP's page as walked (a block that starts less than four bytes before the page's end
-    // is keyed by more bytes than this page holds: not found here, the host is asked).
     let page_off = (rip & 4095) as usize;
     let avail = (4096 - page_off).min(LEAD);
     let mut lead = [0u8; LEAD];
@@ -1567,7 +1800,6 @@ unsafe fn pool_lookup(s: &mut State, context: u64) -> Option<Option<&'static Blo
         return None;
     }
     let generation = s.generation;
-    // SAFETY: the staging area is this vCPU's own window memory, written only by the host's replies to its requests.
     let staging = unsafe { core::slice::from_raw_parts_mut(STAGING_VA as *mut u8, STAGING_BYTES) };
     let (mut found, mut placed) = (false, None);
     'lengths: for len in (1..=avail).rev() {
@@ -1577,17 +1809,14 @@ unsafe fn pool_lookup(s: &mut State, context: u64) -> Option<Option<&'static Blo
                 continue;
             }
             found = true;
-            match unsafe { pooled_entry(s, &pool, position, &key, context, generation, staging) } {
-                Ok(block) => {
-                    placed = Some(block);
+            match unsafe { pooled_entry(s, &pool, position, &key, context, generation, missed, walks, staging) } {
+                Ok(outcome) => {
+                    placed = Some(outcome);
                     break 'lengths;
                 }
                 Err(reason) => {
                     c.pool_refused[reason] += 1;
-                    // The next candidate walks the second page afresh if it crosses: nothing of this one's walk stays (a fault
-                    // left in `fetch_fault`, a page marked for no block) for a candidate that does not.
                     unwalk(s);
-                    // A flush fails every entry alike and ends the lookup (a fence is judged by each entry's own length).
                     if reason == why::STALE {
                         break 'lengths;
                     }
@@ -1599,13 +1828,13 @@ unsafe fn pool_lookup(s: &mut State, context: u64) -> Option<Option<&'static Blo
         c.pool_refused[why::NO_SLOT] += 1;
     }
     match placed {
-        Some(Some(_)) => c.pool_hits += 1,
-        Some(None) => {}
+        Some(cache::PlaceOutcome::Ready(_)) => c.pool_hits += 1,
+        Some(_) => {}
         None => unwalk(s),
     }
     placed
 }
-/// [`pooled`]'s checks of the entry published at `position`; `Err`: the [`natemu_abi::execution::cache::pool_refusal`] that refused it.
+#[allow(clippy::too_many_arguments)]
 unsafe fn pooled_entry(
     s: &mut State,
     pool: &natemu_abi::pool::Pool,
@@ -1613,8 +1842,10 @@ unsafe fn pooled_entry(
     key: &natemu_abi::pool::Key,
     context: u64,
     generation: u64,
+    missed: u64,
+    walks: &mut WalkCache,
     staging: &mut [u8],
-) -> Result<Option<&'static Block>, usize> {
+) -> Result<cache::PlaceOutcome, usize> {
     use natemu_abi::execution::cache::pool_refusal as why;
     use natemu_abi::pool::Refusal;
     let c = cache::control();
@@ -1625,13 +1856,11 @@ unsafe fn pooled_entry(
         Err(Refusal::Overwritten) => return Err(why::OVERWRITTEN),
         Err(_) => return Err(why::MALFORMED),
     };
-    // The key in full: the slot's tag is 24 bits of a hash, the lead bytes four.
     if e.context != context || (e.rip ^ rip) & (1 << 63 | 0xfff) != 0 || e.key() != *key {
         return Err(why::KEY);
     }
     let page_off = (rip & 4095) as usize;
     let crosses = page_off + e.guest_bytes as usize > 4096;
-    // Templates read only bytes of the block's own pages; the prefix is at most two pages from RIP.
     if (page_off + e.prefix.len() > 4096) != crosses || page_off + e.prefix.len() > 8192 {
         return Err(why::MALFORMED);
     }
@@ -1639,19 +1868,15 @@ unsafe fn pooled_entry(
     if c.reuse_fences.iter().any(|&f| fenced(f)) || fenced([s.stop_at, s.stop_at.wrapping_add(1)]) {
         return Err(why::FENCED);
     }
-    // A prefix that runs into the next page: walked and marked as a request would, once for the lookup.
     if crosses && s.fetch[1] == u64::MAX {
         if s.fetch_fault[0] != fetch::NONE {
             return Err(why::BYTES);
         }
-        fetch_page(s, (rip & !4095).wrapping_add(4096), 1, true);
+        apply_second(s, (rip & !4095).wrapping_add(4096), true, walks);
         if s.fetch[1] == u64::MAX {
             return Err(why::BYTES);
         }
     }
-    // The guest's bytes now (pages marked: a write from here on is posted to this vCPU) are the entry's prefix. The mark is
-    // a SeqCst atomic and the compare's loads follow it in program order on the same vCPU; the barrier makes that order
-    // explicit for the loads from guest RAM (the host path has `dsb sy` before its `hvc`).
     unsafe { core::arch::asm!("dmb ish", options(nostack, preserves_flags)) };
     let ram = guest_ram();
     let first = e.prefix.len().min(4096 - page_off);
@@ -1664,13 +1889,11 @@ unsafe fn pooled_entry(
     if s.generation != generation {
         return Err(why::STALE);
     }
-    // What `ask` checks of a reply: each link point an exit of the code as admitted, the computed exit's placeholder.
     let code = e.code;
     let word = |at: u64| {
         code.get(at as usize..at as usize + 4)
             .map_or(0, |w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
     };
-    // The refusal's reason, with whether the entry was published at this RIP and whether the context is CPL 3.
     let mut recheck = |reason: usize| {
         c.pool_recheck[reason * 4 + 2 * usize::from(e.rip == rip) + usize::from(context & 3 == 3)] += 1;
         why::RECHECK
@@ -1687,7 +1910,21 @@ unsafe fn pooled_entry(
     }
     s.source_gpa = [s.fetch[0], if crosses { s.fetch[1] } else { u64::MAX }];
     let walk = walked(s);
-    cache::copy_pooled(&e, rip, context, s.source_gpa, walk).map_err(|kind| {
+    cache::copy_pooled(
+        &e,
+        rip,
+        context,
+        s.source_gpa,
+        cache::control().fetch_gen,
+        walk,
+        s.generation,
+        missed,
+        &mut || {
+            take_invalidations(s);
+            s.generation
+        },
+    )
+    .map_err(|kind| {
         use natemu_abi::execution::refusal;
         recheck(match kind {
             refusal::LITERAL => how::LITERAL,
@@ -1717,7 +1954,8 @@ unsafe fn checked(s: &mut State, copy: &Block) -> bool {
     let p = crate::perf::enter(crate::perf::REUSE);
     cache::control().reuse_checks += 1;
     let generation = s.generation;
-    let reply = unsafe { ask(s, REQUEST_TRANSLATE) };
+    let mut walks = WalkCache::new();
+    let reply = unsafe { ask_with_walks(s, REQUEST_TRANSLATE, &mut walks) };
     take_invalidations(s);
     // PIC study stage 3: an instance's code, sites, relocations and computed exit are its translation's.
     let t = cache::code_of(copy);
@@ -1898,23 +2136,6 @@ fn staged_word(h: &Header, offset: u64) -> u32 {
 fn link_point(h: &Header, p: &LinkPoint) -> bool {
     natemu_abi::execution::link_point(|at| staged_word(h, at), cache::placed_size(h), p, h.guest_bitness == 32)
 }
-/// Walks the fetch of `va` (its page) for a request into `s.fetch[i]` and its leaf's flags into byte i of
-/// `Control::fetched` (or its failure into `s.fetch_fault`); for a block, marks it ([`mark`]). The host reads the flags'
-/// [`cache::LEAF_DIRTY`] (the persistent cache's choice).
-fn fetch_page(s: &mut State, va: u64, i: usize, block: bool) {
-    let p = crate::perf::enter(crate::perf::FETCH);
-    match page_translation(s, va, natemu_abi::page_study::PLACE) {
-        Ok((gpa, flags)) => {
-            cache::control().fetched |= u64::from(flags) << (8 * i);
-            s.fetch[i] = gpa;
-            if block {
-                mark(s, gpa);
-            }
-        }
-        Err(fault) => s.fetch_fault = fault,
-    }
-    crate::perf::leave(p);
-}
 /// The guest-physical page `va` is fetched from and its leaf's [`cache::GLOBAL`] (its G bit), [`cache::LARGE`] (a
 /// 2 MiB leaf) and [`cache::LEAF_DIRTY`] (its D bit) (the walk sets A bits like the CPU's), or why not ([`fetch`]). A walk
 /// losing its A/D races to peers walks again, as x86 does (the watchdog contains a livelock). No block of this vCPU runs
@@ -1952,36 +2173,6 @@ fn fetch_walk(s: &mut State, va: u64) -> Result<(u64, u32), [u64; 3]> {
 #[inline(never)]
 fn rom_page(gpa: u64) -> bool {
     mmio::image(gpa)
-}
-/// K1: whether `b`'s source pages are where its linear pages are fetched from now (a fetch walk of each, as the CPU's
-/// after a TLB miss: A bits set, any fault meaning no): `Some(flags)` ([`leaves`]). The walk's A writes may invalidate
-/// `b` ([`cache::lookup`] looks again).
-fn mapped(s: &mut State, b: &Block) -> Mapped {
-    let p = crate::perf::enter(crate::perf::REVALIDATE);
-    let current = revalidated(s, b);
-    crate::perf::leave(p);
-    current.map_or(Mapped::No, Mapped::Yes)
-}
-fn revalidated(s: &mut State, b: &Block) -> Option<u32> {
-    #[cfg(feature = "page-study")]
-    page_study::block_begin();
-    let mut flags = [cache::GLOBAL; 2];
-    for (k, &gpa) in b.source_gpa.iter().enumerate() {
-        if gpa != u64::MAX {
-            flags[k] = page_translation(
-                s,
-                (b.rip & !4095).wrapping_add(4096 * k as u64),
-                natemu_abi::page_study::REVAL,
-            )
-            .ok()
-            .filter(|&(at, _)| at == gpa)?
-            .1;
-        }
-    }
-    let flags = leaves(s, flags);
-    #[cfg(feature = "page-study")]
-    page_study::block_end(b, flags);
-    Some(flags)
 }
 /// The fetch translation of `va` for `who` ([`natemu_abi::page_study::REVAL`], `PLACE`): a fetch walk, or the page record's answer
 /// where it holds one ([`page_record`], `Control::pages`). A `page-study` build (page-currency chunk 0) is the shadow instead:
@@ -2119,7 +2310,7 @@ fn finish_invalidations(s: &mut State, pending: u64) {
     if pending & cache::PAGES != 0 {
         s.invalidations += 1;
     }
-    if pending & cache::FLUSH != 0 {
+    if pending & cache::FLUSH != 0 || cache::control().gen_wrapped != 0 {
         flush(s);
     }
     serve_peers(s, pending & (cache::SHADOWS | cache::DROPS));
@@ -3033,7 +3224,7 @@ unsafe fn step_taken(frame: &NativeFrame, elr: u64, spsr: u64) -> ! {
                             .iter()
                             .any(|s| u64::from(s.native_offset) == cache::native_offset(b, elr))
                 })
-                .map(|b| [u64::from(b.number) + 1, cache::running_rip(b)]);
+                .map(|b| [u64::from(cache::id_of(b)), cache::running_rip(b)]);
             match target {
                 Some(t) => cache::control().flush_target = t,
                 None => again(),
@@ -4354,10 +4545,11 @@ fn step_from(mut s: State, f: &NativeFrame, b: &Block, site: &Site) -> ! {
 fn step(s: &mut State) -> ! {
     loop {
         s.steps += 1;
+        let mut walks = WalkCache::new();
         // A system instruction whose decode is kept runs from it (K2), as a decoded reply below does.
-        let reply = match kept_system(s) {
+        let reply = match kept_system(s, &mut walks) {
             Some(i) => Reply::System(i),
-            None => unsafe { request(s, REQUEST_STEP) },
+            None => unsafe { request_with_walks(s, REQUEST_STEP, &mut walks) },
         };
         s.plain_step = 0;
         let h = match reply {
@@ -4760,14 +4952,15 @@ unsafe fn aborted(f: &NativeFrame) -> ! {
             && cache::control().stop_test == area::STOP_TEST_FLUSH
             && origin.flags & cache::PIC != 0
             && cache::running_rip(b) != origin.rip
-            && cache::control().flush_target == [u64::from(origin.number) + 1, cache::running_rip(b)]
+            && cache::control().flush_target == [u64::from(cache::id_of(origin)), cache::running_rip(b)]
         {
             // The interrupted instance's actual RIP before its slot is retired. Two aliases can execute identical
             // guest instructions and converge on the same final state even if the wrong alias is stepped here.
             let rip = cache::running_rip(b).wrapping_add(u64::from(site.guest_offset));
             cache::control().tails[tail::FLUSH_AT_ABORT] += 1;
+            cache::control().retired_test_origin = origin as *const Block as u64;
             pending |= cache::FLUSH;
-            Some((rip, origin.number as usize))
+            Some(rip)
         } else {
             None
         };
@@ -4777,8 +4970,8 @@ unsafe fn aborted(f: &NativeFrame) -> ! {
             BankSite::at(origin, &site).bank(&mut s, f);
         }
         finish_invalidations(&mut s, pending);
-        if let Some((rip, retired)) = expected {
-            cache::replace_retired_test_origin(retired);
+        if let Some(rip) = expected {
+            cache::replace_retired_test_origin();
             if s.cpu.rip != rip {
                 s.native = [rip, s.cpu.rip, elr];
                 halt(&s, stop::BAD_STOP)

@@ -10,6 +10,7 @@ use natemu_abi::guest_memory::{GuestRam, GuestTables};
 use natemu_abi::*;
 use record::*;
 mod bell;
+mod cache_s1;
 mod cache;
 mod execution;
 #[cfg(feature = "io-test-hooks")]

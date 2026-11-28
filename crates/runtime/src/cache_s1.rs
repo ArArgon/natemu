@@ -1,0 +1,422 @@
+//! S1 unified table, record readiness, and generation-invalidation protocol (D1, D2, R7).
+//!
+//! Pure `core` + `natemu_abi` logic shared directly between `natemu-runtime`'s `cache` module and the `tests/unit`
+//! test suite so host unit tests exercise the exact production predicates and publish protocol.
+
+use core::sync::atomic::{AtomicU32, Ordering};
+use natemu_abi::{
+    execution::cache::{
+        BLOCK_DEAD, BLOCK_READY, BLOCK_UNREADY, Block, DEAD, GLOBAL, INSTANCE, INTERPRETED,
+        RELOCATABLE, STEP, SYSTEM, TAIL_FLAG, TRANSLATION, shares,
+    },
+    fkeys, pic,
+    shared::{Probe, Published, Table},
+};
+
+/// Result of resolving a candidate block's second guest-physical page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MappedPage {
+    Ok(u64, u32),
+    No,
+    Unknown,
+}
+
+/// Outcome of the R7 drain, currency check, readiness release, and `shared::Table::publish` sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublishOutcome {
+    Ready(u32),
+    Stale,
+    Flushed,
+    Full,
+}
+
+/// Returns a reference to `b.state` as an `AtomicU32` for acquire loads.
+#[inline(always)]
+pub fn state_atomic(b: &Block) -> &AtomicU32 {
+    // SAFETY: `b.state` is a 4-byte-aligned `u32` inside `Block` (`#[repr(C, align(16))]`).
+    unsafe { AtomicU32::from_ptr((&raw const b.state).cast_mut()) }
+}
+
+/// Loads `b.state` with `Acquire` ordering before inspecting any payload field.
+#[inline(always)]
+pub fn state_acquire(b: &Block) -> u32 {
+    state_atomic(b).load(Ordering::Acquire)
+}
+
+/// Stores `BLOCK_READY` with `Release` ordering on `b_ptr`.
+#[inline(always)]
+pub unsafe fn store_ready(b_ptr: *mut Block) {
+    // SAFETY: caller ensures `b_ptr` points to a valid aligned `Block`.
+    unsafe { AtomicU32::from_ptr(&raw mut (*b_ptr).state).store(BLOCK_READY, Ordering::Release) };
+}
+
+/// Marks `b_ptr` permanently dead (`BLOCK_DEAD`) with `Release` ordering.
+#[inline(always)]
+pub unsafe fn mark_block_dead(b_ptr: *mut Block) {
+    // SAFETY: caller ensures `b_ptr` points to a valid aligned `Block`.
+    unsafe { AtomicU32::from_ptr(&raw mut (*b_ptr).state).fetch_or(BLOCK_DEAD, Ordering::Release) };
+}
+
+/// Verifies `gen_wrapped == 0` and that every active source page of `b` still holds its sampled generation.
+#[inline(always)]
+pub fn gens_live_in(gens: &[AtomicU32], b: &Block, gen_wrapped: u64) -> bool {
+    if gen_wrapped != 0 {
+        return false;
+    }
+    for (k, &gpa) in b.source_gpa.iter().enumerate() {
+        if gpa != u64::MAX {
+            let page = (gpa >> 12) as usize;
+            let Some(g) = gens.get(page) else {
+                return false;
+            };
+            if g.load(Ordering::Acquire) != b.page_generations[k] {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Bumps the `PAGE_GENS` generation for `gpa`'s 4 KiB page and latches `gen_wrapped = 1` on `u32` rollover to `0`.
+#[inline(always)]
+pub fn invalidate_page_gen(gens: &[AtomicU32], gpa: u64, gen_wrapped: &mut u64) {
+    let page = (gpa >> 12) as usize;
+    if let Some(g) = gens.get(page) {
+        let new_gen = g.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        if new_gen == 0 {
+            *gen_wrapped = 1;
+        }
+    }
+}
+
+/// Advances `shared_epoch` on cache reset, physically clearing `table` only when `shared_epoch % EPOCHS == 0`.
+#[inline(always)]
+pub fn advance_shared_epoch(table: &Table<'_>, shared_epoch: &mut u64, gen_wrapped: &mut u64) {
+    *shared_epoch = shared_epoch.wrapping_add(1);
+    if *shared_epoch % natemu_abi::shared::EPOCHS == 0 {
+        table.clear();
+    }
+    *gen_wrapped = 0;
+}
+
+/// Probe predicate for `shared::Table::publish`, allowing absolute templates, `TRANSLATION`s, and copies to coexist.
+pub fn publish_probe(new: &Block, cand: &Block, gens: &[AtomicU32], gen_wrapped: u64) -> Probe {
+    let st = state_acquire(cand);
+    if st & BLOCK_DEAD != 0 {
+        return Probe::Dead;
+    }
+    if st & BLOCK_READY == 0 {
+        return Probe::Other;
+    }
+    if !gens_live_in(gens, cand, gen_wrapped) {
+        return Probe::Dead;
+    }
+    if (cand.flags ^ new.flags) & TRANSLATION != 0 {
+        return Probe::Other;
+    }
+    if new.flags & TRANSLATION != 0 {
+        if cand.source_gpa == new.source_gpa
+            && cand.context == new.context
+            && ((cand.rip ^ new.rip) & ((1 << 63) | 0xfff)) == 0
+        {
+            Probe::Match
+        } else {
+            Probe::Other
+        }
+    } else if cand.rip == new.rip
+        && cand.context == new.context
+        && cand.source_gpa == new.source_gpa
+    {
+        Probe::Match
+    } else {
+        Probe::Other
+    }
+}
+
+/// Probe predicate for `cache::lookup`: finds an executable (non-`TRANSLATION`) record at `(rip, gpa0, page1, context)`.
+pub fn execute_match(
+    b: &Block,
+    rip: u64,
+    gpa0: u64,
+    context: u64,
+    gens: &[AtomicU32],
+    gen_wrapped: u64,
+    mut page1: impl FnMut(u64) -> MappedPage,
+) -> (Probe, Option<u32>, bool) {
+    let st = state_acquire(b);
+    if st & BLOCK_DEAD != 0 {
+        return (Probe::Dead, None, false);
+    }
+    if st & BLOCK_READY == 0 {
+        return (Probe::Other, None, false);
+    }
+    if b.flags & (TRANSLATION | STEP | TAIL_FLAG | INTERPRETED) != 0 {
+        return (Probe::Other, None, false);
+    }
+    if b.rip != rip || b.context != context || b.source_gpa[0] != gpa0 {
+        return (Probe::Other, None, false);
+    }
+    if !gens_live_in(gens, b, gen_wrapped) {
+        return (Probe::Dead, None, false);
+    }
+    let (flags1, remapped) = if b.source_gpa[1] != u64::MAX {
+        match page1((rip & !0xfff).wrapping_add(4096)) {
+            MappedPage::Unknown => return (Probe::Other, None, false),
+            MappedPage::No => return (Probe::Other, None, true),
+            MappedPage::Ok(gpa1, f1) => {
+                if gpa1 != b.source_gpa[1] {
+                    return (Probe::Other, None, true);
+                }
+                (Some(f1), false)
+            }
+        }
+    } else {
+        (None, false)
+    };
+    let st_after = state_acquire(b);
+    if st_after & BLOCK_DEAD != 0 || !gens_live_in(gens, b, gen_wrapped) {
+        return (Probe::Dead, None, remapped);
+    }
+    if st_after & BLOCK_READY == 0 || b.flags & DEAD != 0 {
+        return (Probe::Other, None, remapped);
+    }
+    (Probe::Match, flags1, remapped)
+}
+
+/// Probe predicate for `cache::template`: prefers a matching `TRANSLATION`, falling back to the first live `RELOCATABLE`
+/// absolute template (`best_abs`) after verifying post-walk liveness and generation currency.
+#[allow(clippy::too_many_arguments)]
+pub fn template_match(
+    b: &Block,
+    id: u32,
+    rip: u64,
+    gpa0: u64,
+    context: u64,
+    pic_mode: u64,
+    gens: &[AtomicU32],
+    gen_wrapped: u64,
+    mut page1: impl FnMut(u64) -> MappedPage,
+    best_abs: &mut Option<u32>,
+    saw_wrong_page1: &mut bool,
+) -> Probe {
+    let st = state_acquire(b);
+    if st & BLOCK_DEAD != 0 {
+        return Probe::Dead;
+    }
+    if st & BLOCK_READY == 0 {
+        return Probe::Other;
+    }
+    if b.flags & (STEP | TAIL_FLAG | INTERPRETED | INSTANCE | SYSTEM) != 0
+        || b.flags & (TRANSLATION | RELOCATABLE) == 0
+    {
+        return Probe::Other;
+    }
+    if (gpa0 & !0xfff) != b.source_gpa[0]
+        || b.context != context
+        || ((b.rip ^ rip) & ((1 << 63) | 0xfff)) != 0
+    {
+        return Probe::Other;
+    }
+    if !natemu_abi::execution::canonical(rip)
+        || (natemu_abi::execution::context_bits32(context) && (rip >> 32) != 0)
+    {
+        return Probe::Other;
+    }
+    if b.flags & TRANSLATION != 0 && !shares(pic_mode, context) {
+        return Probe::Other;
+    }
+    if !gens_live_in(gens, b, gen_wrapped) {
+        return Probe::Dead;
+    }
+    if b.flags & DEAD != 0 {
+        return Probe::Other;
+    }
+    if b.source_gpa[1] != u64::MAX {
+        match page1((rip & !0xfff).wrapping_add(4096)) {
+            MappedPage::Unknown | MappedPage::No => return Probe::Other,
+            MappedPage::Ok(gpa1, _) => {
+                if gpa1 != b.source_gpa[1] {
+                    *saw_wrong_page1 = true;
+                    return Probe::Other;
+                }
+            }
+        }
+    }
+    let st_after = state_acquire(b);
+    if st_after & BLOCK_DEAD != 0 || !gens_live_in(gens, b, gen_wrapped) {
+        return Probe::Dead;
+    }
+    if st_after & BLOCK_READY == 0 || b.flags & DEAD != 0 {
+        return Probe::Other;
+    }
+    if b.flags & TRANSLATION != 0 {
+        Probe::Match
+    } else {
+        if best_abs.is_none() {
+            *best_abs = Some(id);
+        }
+        Probe::Other
+    }
+}
+
+/// Queries `table` for a `TRANSLATION` or `RELOCATABLE` template at `(rip, gpa0, context)`, returning the winning
+/// `record_id` after re-verifying any fallback `best_abs` post-probe.
+#[allow(clippy::too_many_arguments)]
+pub fn find_template<'a>(
+    table: &Table<'_>,
+    block_by_id: impl Fn(u32) -> &'a Block,
+    rip: u64,
+    gpa0: u64,
+    context: u64,
+    pic_mode: u64,
+    gens: &[AtomicU32],
+    gen_wrapped: &impl Fn() -> u64,
+    mut page1: impl FnMut(u64) -> MappedPage,
+) -> (Option<u32>, bool) {
+    let mut best_abs = None;
+    let mut saw_wrong_page1 = false;
+    let found = table.find(fkeys::hash(gpa0, rip, context), |cand_id| {
+        let b = block_by_id(cand_id);
+        template_match(
+            b,
+            cand_id,
+            rip,
+            gpa0,
+            context,
+            pic_mode,
+            gens,
+            gen_wrapped(),
+            &mut page1,
+            &mut best_abs,
+            &mut saw_wrong_page1,
+        )
+    });
+    if let Some(id) = found {
+        return (Some(id), saw_wrong_page1);
+    }
+    if let Some(abs_id) = best_abs {
+        let a = block_by_id(abs_id);
+        if state_acquire(a) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
+            && gens_live_in(gens, a, gen_wrapped())
+            && a.flags & DEAD == 0
+        {
+            return (Some(abs_id), saw_wrong_page1);
+        }
+    }
+    (None, saw_wrong_page1)
+}
+
+/// Queries `table` via `execute_match`, returning `(Some((id, flags1)), remapped)` on hit.
+#[allow(clippy::too_many_arguments)]
+pub fn find_executable<'a>(
+    table: &Table<'_>,
+    block_by_id: impl Fn(u32) -> &'a Block,
+    rip: u64,
+    gpa0: u64,
+    context: u64,
+    gens: &[AtomicU32],
+    gen_wrapped: &impl Fn() -> u64,
+    mut page1: impl FnMut(u64) -> MappedPage,
+) -> (Option<(u32, Option<u32>)>, bool) {
+    let mut matched_flags1 = None;
+    let mut remapped = false;
+    let found = table.find(fkeys::hash(gpa0, rip, context), |cand_id| {
+        let b = block_by_id(cand_id);
+        let (probe, flags1, r) =
+            execute_match(b, rip, gpa0, context, gens, gen_wrapped(), &mut page1);
+        remapped |= r;
+        if probe == Probe::Match {
+            matched_flags1 = flags1;
+        }
+        probe
+    });
+    (found.map(|id| (id, matched_flags1)), remapped)
+}
+
+/// Pure eligibility check for recordless PIC `shared_at` entry of translation `t` at `rip`.
+pub fn shared_at_ok(t: &Block, rip: u64, walked: u32) -> bool {
+    let bits32 = natemu_abi::execution::context_bits32(t.context);
+    let place = if bits32 {
+        natemu_abi::execution::in_32_bits(rip, t.guest_bytes)
+    } else {
+        pic::reaches(rip & !0xfff)
+            && rip
+                .checked_add(t.guest_bytes.into())
+                .is_some_and(natemu_abi::execution::canonical)
+    };
+    t.flags & TRANSLATION != 0
+        && (t.rip ^ rip) & ((1 << 63) | 0xfff) == 0
+        && place
+        && walked & GLOBAL == 0
+}
+
+/// R7 steps 3-5: drains invalidations, checks flush BEFORE touching `new_id`, checks marks and generations, stores
+/// `BLOCK_READY` (`Release`), and publishes `new_id` into `table` (validating any adopted winner).
+#[allow(clippy::too_many_arguments)]
+pub fn publish_record<'a>(
+    table: &Table<'_>,
+    block_by_id: impl Fn(u32) -> &'a Block,
+    block_ptr_by_id: impl Fn(u32) -> *mut Block,
+    gens: &[AtomicU32],
+    gen_wrapped: &impl Fn() -> u64,
+    new_id: u32,
+    placed_epoch: u64,
+    missed: u64,
+    marked_ok: impl Fn(u64) -> bool,
+    extra_live: impl Fn() -> bool,
+    mut drain_epoch: impl FnMut() -> u64,
+    mut on_commit: impl FnMut(),
+    mut retire: impl FnMut(u32),
+) -> PublishOutcome {
+    let now_epoch = drain_epoch();
+    if now_epoch != placed_epoch {
+        return PublishOutcome::Flushed;
+    }
+    let b = block_by_id(new_id);
+    debug_assert_eq!(state_acquire(b), BLOCK_UNREADY);
+    let marks_live = b
+        .source_gpa
+        .iter()
+        .all(|&g| g == u64::MAX || marked_ok(g));
+    if now_epoch != missed
+        || !marks_live
+        || !gens_live_in(gens, b, gen_wrapped())
+        || b.flags & DEAD != 0
+        || !extra_live()
+    {
+        retire(new_id);
+        return PublishOutcome::Stale;
+    }
+    on_commit();
+    // SAFETY: `new_id` is owned by the current arena and `now_epoch == placed_epoch`.
+    unsafe { store_ready(block_ptr_by_id(new_id)) };
+    match table.publish(
+        fkeys::hash(b.source_gpa[0], b.rip, b.context),
+        new_id,
+        |cand_id| publish_probe(b, block_by_id(cand_id), gens, gen_wrapped()),
+    ) {
+        Published::Here => PublishOutcome::Ready(new_id),
+        Published::Adopt(existing_id) => {
+            retire(new_id);
+            let existing = block_by_id(existing_id);
+            let ex_marks = existing
+                .source_gpa
+                .iter()
+                .all(|&g| g == u64::MAX || marked_ok(g));
+            if state_acquire(existing) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
+                && ex_marks
+                && gens_live_in(gens, existing, gen_wrapped())
+                && existing.flags & DEAD == 0
+                && extra_live()
+            {
+                PublishOutcome::Ready(existing_id)
+            } else {
+                PublishOutcome::Stale
+            }
+        }
+        Published::Full => {
+            retire(new_id);
+            PublishOutcome::Full
+        }
+    }
+}

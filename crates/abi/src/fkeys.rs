@@ -8,11 +8,15 @@
 /// A slot: {tag, block number + 1}.
 pub type Slot = [u32; 2];
 
-/// The 64-bit hash of the key (frame `gpa`, `rip`'s page offset and half, `context`): [`home`] is its top bits, the tag its
-/// low 32.
+/// The 64-bit hash of the key (frame `gpa`, `rip`'s page offset and half, `context`): remixed SplitMix64 avalanche
+/// excluding `rip[62:12]` so all canonical aliases share one home slot (`shared::Table::at`) and 24-bit `shared::tag_of`.
 pub const fn hash(gpa: u64, rip: u64, context: u64) -> u64 {
-    let key = (gpa & !0xfff | rip & 0xfff) ^ (rip >> 63) << 62 ^ context.rotate_left(29);
-    (key ^ key >> 31).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    let mut z = ((gpa & !0xfff) | (rip & 0xfff))
+        ^ ((rip >> 63) << 62)
+        ^ context.rotate_left(29);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
 }
 /// The home slot of hash `h` in a table of `len` (a power of two) slots.
 pub const fn home(h: u64, len: usize) -> usize {
@@ -70,40 +74,10 @@ pub fn enter(table: &mut [Slot], h: u64, number: u32, replaces: bool, same: impl
         i = (i + 1) & mask;
     }
 }
-/// Takes block `number` (+ 1, hashed `h`) out if a slot names it (backward-shift deletion, so no probe of another key ends
-/// early); `home_of(n)` is the home of the block a slot names. True when it was there (one live entry less).
-pub fn remove(table: &mut [Slot], h: u64, number: u32, home_of: impl Fn(u32) -> usize) -> bool {
-    let mask = table.len() - 1;
-    let mut i = home(h, table.len());
-    loop {
-        let n = table[i][1];
-        if n == 0 {
-            return false;
-        }
-        if n == number {
-            break;
-        }
-        i = (i + 1) & mask;
-    }
-    let mut j = i;
-    loop {
-        j = (j + 1) & mask;
-        let [tag, n] = table[j];
-        if n == 0 {
-            table[i] = [0, 0];
-            return true;
-        }
-        // The entry at j moves into the hole at i unless its home lies cyclically in (i, j].
-        let h = home_of(n);
-        if (j.wrapping_sub(h) & mask) >= (j.wrapping_sub(i) & mask) {
-            table[i] = [tag, n];
-            i = j;
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
 
     /// A model: blocks numbered 1.. with a key each; the table's answers checked against a scan of the live blocks.
@@ -136,15 +110,6 @@ mod tests {
         }
         fn kill(&mut self, n: u32) {
             self.live[n as usize] = false;
-            let h = self.h(n);
-            let keys = self.keys;
-            let len = self.table.len();
-            if remove(&mut self.table, h, n, |m| {
-                let (g, r, c) = keys[m as usize];
-                home(hash(g, r, c), len)
-            }) {
-                self.entries -= 1;
-            }
         }
         fn found(&self, key: (u64, u64, u64)) -> Option<u32> {
             let (g, r, c) = key;
@@ -163,9 +128,41 @@ mod tests {
     }
 
     #[test]
+    fn hash_avalanche_two_mib_stride_below_two_gib() {
+        let mut old_homes = std::collections::BTreeSet::new();
+        let mut new_homes = std::collections::BTreeSet::new();
+        let mut tags = std::collections::BTreeSet::new();
+        let mask = (1usize << 21) - 1;
+        for i in 0..1024u64 {
+            let gpa = i << 21;
+            let old_key = gpa;
+            let old_h = (old_key ^ (old_key >> 31)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            old_homes.insert((old_h as usize) & mask);
+            let h = hash(gpa, 0, 0);
+            new_homes.insert((h as usize) & mask);
+            tags.insert(crate::shared::tag_of(h));
+        }
+        assert_eq!(old_homes.len(), 1);
+        assert_eq!(new_homes.len(), 1023);
+        assert_eq!(tags.len(), 1024);
+    }
+
+    #[test]
+    fn hash_invariant_across_rip_middle_bits() {
+        let base = hash(0x1234_5000, 0x0000_7f00_0000_0abc, 0x1234);
+        for mid in [0x1000u64, 0xdead_beef_0000, 0x7fff_ffff_f000] {
+            assert_eq!(hash(0x1234_5000, mid | 0xabc, 0x1234), base);
+            assert_eq!(hash(0x1234_5000, (1 << 63) | mid | 0xabc, 0x1234), hash(0x1234_5000, (1 << 63) | 0xabc, 0x1234));
+        }
+        assert_ne!(base, hash(0x1234_5000, (1 << 63) | 0xabc, 0x1234));
+        assert_ne!(base, hash(0x1234_6000, 0xabc, 0x1234));
+        assert_ne!(base, hash(0x1234_5000, 0xabd, 0x1234));
+        assert_ne!(base, hash(0x1234_5000, 0xabc, 0x1235));
+    }
+
+    #[test]
     fn every_live_entered_block_is_found_after_kills() {
         let mut m = Model::new();
-        // 32 keys of several frames and contexts, a table of 64: long probe runs, kills inside them.
         for n in 1..=32u32 {
             let key = (u64::from(n % 5) << 12, 0x4000_0000_0000 + u64::from(n) * 8, u64::from(n % 3));
             assert_eq!(m.place(n, key, false), Entered::New);
@@ -178,7 +175,6 @@ mod tests {
             let want = m.live[n as usize].then_some(n);
             assert_eq!(m.found(m.keys[n as usize]), want, "block {n}");
         }
-        assert_eq!(m.entries, (1..=32).filter(|n| (n - 1) % 3 != 0).count());
     }
 
     #[test]
@@ -190,34 +186,10 @@ mod tests {
         assert_eq!(m.found(key), Some(1));
         assert_eq!(m.place(3, key, true), Entered::Replaced);
         assert_eq!(m.found(key), Some(3));
-        // The template dies: the slot names the translation, which stays.
         m.kill(1);
         assert_eq!(m.found(key), Some(3));
         m.kill(3);
         assert_eq!(m.found(key), None);
-        assert_eq!(m.entries, 0);
         assert!(m.same(2, 2), "the copy lives on, at its own RIP only");
-    }
-
-    #[test]
-    fn removal_shifts_back_across_the_table_end() {
-        let mut m = Model::new();
-        // Keys found to share the last home slot, so their run wraps to slot 0.
-        let last = m.table.len() - 1;
-        let mut placed = 0;
-        let mut n = 1u32;
-        let mut offset = 0u64;
-        while placed < 4 {
-            offset += 1;
-            let key = (0x5000, 0x1000_0000 + offset, 1);
-            if home(hash(key.0, key.1, key.2), m.table.len()) == last {
-                m.place(n, key, false);
-                (placed, n) = (placed + 1, n + 1);
-            }
-        }
-        m.kill(1);
-        for k in 2..n {
-            assert_eq!(m.found(m.keys[k as usize]), Some(k));
-        }
     }
 }

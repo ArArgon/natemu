@@ -1031,7 +1031,10 @@ fn first_link(area: Area) -> Option<(cache::Block, cache::LinkRecord)> {
     let control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
     (control.links > 0).then(|| {
         let r = execution::link_record(area, 0);
-        (execution::placed_blocks(area)[r.source as usize], r)
+        let blocks = execution::placed_blocks(area);
+        let b = execution::block_for_id(area, &blocks, r.source)
+            .expect("link record source id must name a placed block");
+        (b, r)
     })
 }
 /// The resident is about to flush: the staged block does not fit (as `cache::place` computes) and links exist.
