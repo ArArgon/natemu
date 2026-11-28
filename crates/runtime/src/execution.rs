@@ -1628,9 +1628,11 @@ unsafe fn request_with_walks(s: &mut State, kind: u64, walks: &mut WalkCache) ->
 }
 fn apply_first(s: &mut State, block: bool, walks: &mut WalkCache) {
     (s.fetch, s.fetch_fault) = ([u64::MAX; 2], [fetch::NONE; 3]);
-    let c = cache::control();
-    c.fetched = 0;
-    c.fetch_gen = [0; 2];
+    {
+        let c = cache::control();
+        c.fetched = 0;
+        c.fetch_gen = [0; 2];
+    }
     if s.cpu.rip != s.stop_at {
         let p = crate::perf::enter(crate::perf::FETCH);
         match walks.get_first(s, s.cpu.rip, natemu_abi::page_study::PLACE) {
@@ -1773,18 +1775,20 @@ unsafe fn reused(
         return ReuseOutcome::StaleOrFlushed;
     }
     let rip = s.cpu.rip;
-    let c = cache::control();
-    let global = leaves(s, [c.fetched as u32 & 0xff, cache::GLOBAL]) & cache::GLOBAL != 0;
+    let (fetched, reuse_fences, reuse_mode) = {
+        let c = cache::control();
+        (c.fetched, c.reuse_fences, c.reuse)
+    };
+    let global = leaves(s, [fetched as u32 & 0xff, cache::GLOBAL]) & cache::GLOBAL != 0;
     if cache::entered_moved(rip, s.fetch[0], None, s.fetch[0] != u64::MAX && global, true) {
-        c.remapped += 1;
+        cache::control().remapped += 1;
     }
-    let cross_fenced = c
-        .reuse_fences
+    let cross_fenced = reuse_fences
         .iter()
         .any(|&f| natemu_abi::execution::reuse_fenced(rip, true, f))
         || natemu_abi::execution::reuse_fenced(rip, true, [s.stop_at, s.stop_at.wrapping_add(1)]);
     let (template, wrong_page1) =
-        if c.reuse != cache::REUSE_OFF && s.fetch[0] != u64::MAX && s.cpu.dr[5] & DR7_ENABLES == 0 {
+        if reuse_mode != cache::REUSE_OFF && s.fetch[0] != u64::MAX && s.cpu.dr[5] & DR7_ENABLES == 0 {
             cache::template(rip, s.fetch[0], context, |va| {
                 if cross_fenced {
                     return cache::MappedPage::No;
@@ -1798,24 +1802,24 @@ unsafe fn reused(
             (None, false)
         };
     if template.is_none() && wrong_page1 {
-        c.reuse_refused[0] += 1;
+        cache::control().reuse_refused[0] += 1;
         if let Some(Ok((gpa1, _))) = walks.cached_second()
             && cache::entered_moved(rip, s.fetch[0], Some(gpa1), false, true)
         {
-            c.remapped += 1;
+            cache::control().remapped += 1;
         }
     }
     if let Some(b) = template {
         let b_id = cache::id_of(b);
         let guest_bytes = b.guest_bytes;
-        c.fkey_found += 1;
+        cache::control().fkey_found += 1;
         if !cache::hinted(rip, s.fetch[0], context) {
-            c.fkey_lost += 1;
+            cache::control().fkey_lost += 1;
         }
         let p = crate::perf::enter(crate::perf::REUSE);
         let crosses = (rip & 4095) + u64::from(guest_bytes) > 4096;
         let fenced = |fence| natemu_abi::execution::reuse_fenced(rip, crosses, fence);
-        let mut refused = c.reuse_fences.iter().any(|&f| fenced(f))
+        let mut refused = reuse_fences.iter().any(|&f| fenced(f))
             || fenced([s.stop_at, s.stop_at.wrapping_add(1)]);
         let generation = s.generation;
         if !refused && crosses {
@@ -1825,7 +1829,7 @@ unsafe fn reused(
             take_invalidations(s);
         }
         if crosses && cache::entered_moved(rip, s.fetch[0], Some(s.fetch[1]), false, true) {
-            c.remapped += 1;
+            cache::control().remapped += 1;
         }
         if s.generation != generation || s.generation != missed {
             unwalk(s);
@@ -1845,7 +1849,8 @@ unsafe fn reused(
             let fetch_gen = cache::control().fetch_gen;
             let walk = walked(s);
             let page_fenced = |f| natemu_abi::execution::reuse_fenced(rip & !4095, true, f);
-            let limited = c.reuse_fences.iter().any(|&f| page_fenced(f))
+            let reuse_fences = cache::control().reuse_fences;
+            let limited = reuse_fences.iter().any(|&f| page_fenced(f))
                 || page_fenced([s.stop_at, s.stop_at.wrapping_add(1)]);
             let need_share = !limited
                 && b.flags & cache::TRANSLATION == 0

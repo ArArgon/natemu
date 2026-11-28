@@ -473,8 +473,9 @@ pub enum PooledCurrency {
 }
 
 /// Verifies a pooled entry's second-page walk (if crossing), volatile guest prefix bytes, and post-walk/drain
-/// generation currency. Checks `generation` / `missed` immediately after `apply_second` and again after
-/// `drain_generation` BEFORE checking `still_unmapped` or `bytes_ok`, so a pending flush takes precedence over `Refused(BYTES)`.
+/// generation currency. Checks `generation` / `missed` immediately after `apply_second` and after `drain_generation`
+/// before returning `Refused(BYTES)` or `Proceed`, including when `fetch_fault0_set` or `still_unmapped` short-circuits
+/// before `same_bytes`, so a pending flush always takes precedence over `Refused(BYTES)`.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_pooled_bytes_and_currency<C>(
     ctx: &mut C,
@@ -490,14 +491,24 @@ pub fn verify_pooled_bytes_and_currency<C>(
     use natemu_abi::execution::cache::pool_refusal as why;
     if crosses && fetch1_unmapped {
         if fetch_fault0_set {
-            return PooledCurrency::Refused(why::BYTES);
+            let gen_after_drain = drain_generation(ctx);
+            return if gen_after_drain != generation || gen_after_drain != missed {
+                PooledCurrency::Flushed
+            } else {
+                PooledCurrency::Refused(why::BYTES)
+            };
         }
         let (gen_after_second, still_unmapped) = apply_second(ctx);
         if gen_after_second != generation || gen_after_second != missed {
             return PooledCurrency::Flushed;
         }
         if still_unmapped {
-            return PooledCurrency::Refused(why::BYTES);
+            let gen_after_drain = drain_generation(ctx);
+            return if gen_after_drain != generation || gen_after_drain != missed {
+                PooledCurrency::Flushed
+            } else {
+                PooledCurrency::Refused(why::BYTES)
+            };
         }
     }
     let bytes_ok = same_bytes(ctx);
@@ -548,8 +559,9 @@ pub fn remap_overflow_set_in(overflow: &mut [u8], set_idx: usize) {
 }
 
 /// Inserts or updates `(rip, context) -> id` in `ways` (4-way set), scanning all 4 ways first for an existing matching
-/// key so an earlier empty way never duplicates a key in a later way. Returns `true` if all 4 ways held distinct live
-/// current blocks and one had to be evicted (caller must set the `REMAP_OVERFLOW` bit).
+/// key so an earlier empty way never duplicates a key in a later way. Prefers empty, then dead, then live non-current
+/// ways before modulo eviction; returns `true` whenever a live block (current or non-current) had to be evicted
+/// (caller must set the `REMAP_OVERFLOW` bit).
 #[allow(clippy::too_many_arguments)]
 pub fn remap_record_in<'a>(
     ways: &mut [u32],
@@ -591,9 +603,12 @@ pub fn remap_record_in<'a>(
             first_stale.get_or_insert(w);
         }
     }
-    if let Some(w) = first_empty.or(first_dead).or(first_stale) {
+    if let Some(w) = first_empty.or(first_dead) {
         ways[w] = id;
         false
+    } else if let Some(w) = first_stale {
+        ways[w] = id;
+        true
     } else {
         let w = (id as usize) & (REMAP_INDEX_WAYS - 1);
         ways[w] = id;

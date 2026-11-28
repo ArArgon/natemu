@@ -1394,8 +1394,8 @@ pub fn tlb(global: bool) -> Option<u64> {
         }
     }
     if global {
-        // Global flush clears all current blocks (so no current block remains overflowed out of `REMAP_INDEX`).
-        unsafe { ptr::write_bytes(remap_overflow_ptr(), 0, area::REMAP_OVERFLOW_BYTES) };
+        // Global TLB flush makes records non-current rather than dead, so `REMAP_OVERFLOW` must stay set until
+        // arena `reset()` clears `REMAP_OVERFLOW`.
         // No block is current: the dispatcher's table is emptied, the others hold no context any more (perf chunk 12: their
         // contexts' slots miss until those take a table again, as at a reset).
         let now = control().l1_table as usize;

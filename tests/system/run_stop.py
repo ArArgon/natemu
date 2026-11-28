@@ -522,9 +522,9 @@ def run_d5_guard(a, host, runtime):
     if cpus:
         c = cpus[0]
         k1 = c['stats']['k1']
-        r8, r9 = smp.num(c['gpr'][P.REGS.index('r8')]), smp.num(c['gpr'][P.REGS.index('r9')])
-        if r8 != r9 or not (n_iters <= r8 <= max_iters):
-            problems.append(f'r8={r8} r9={r9}, want equal in [{n_iters}, {max_iters}]')
+        r8, r9, r10 = (smp.num(c['gpr'][P.REGS.index(reg)]) for reg in ('r8', 'r9', 'r10'))
+        if not (r8 == r10 and r9 == r10 and n_iters <= r10 <= max_iters):
+            problems.append(f'r8={r8} r9={r9} r10={r10}, want equal in [{n_iters}, {max_iters}]')
         if k1.get('fkeys', {}).get('links_guarded', 0) < 1:
             problems.append(f"links_guarded={k1.get('fkeys', {}).get('links_guarded', 0)}, want >= 1")
         if c['kicks']['stops_entry'] < 1:

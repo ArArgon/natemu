@@ -8829,6 +8829,67 @@ mod tests {
             ),
             PooledCurrency::Flushed,
         );
+
+        // `apply_second` returning `(generation, true)` (`still_unmapped == true`) must still call `drain_generation`
+        // before deciding `BYTES`: a pending flush returns `Flushed`, while an unchanged generation returns `Refused(BYTES)`.
+        assert_eq!(
+            verify_pooled_bytes_and_currency(
+                &mut (),
+                true,
+                true,
+                false,
+                generation,
+                missed,
+                |_| (generation, true),
+                |_| panic!("must not invoke same_bytes when still_unmapped"),
+                |_| generation + 1,
+            ),
+            PooledCurrency::Flushed,
+        );
+        assert_eq!(
+            verify_pooled_bytes_and_currency(
+                &mut (),
+                true,
+                true,
+                false,
+                generation,
+                missed,
+                |_| (generation, true),
+                |_| panic!("must not invoke same_bytes when still_unmapped"),
+                |_| generation,
+            ),
+            PooledCurrency::Refused(cache::pool_refusal::BYTES),
+        );
+
+        // `fetch_fault0_set == true` must also call `drain_generation` before returning `Refused(BYTES)`.
+        assert_eq!(
+            verify_pooled_bytes_and_currency(
+                &mut (),
+                true,
+                true,
+                true,
+                generation,
+                missed,
+                |_| panic!("must not invoke apply_second when fetch_fault0_set"),
+                |_| panic!("must not invoke same_bytes when fetch_fault0_set"),
+                |_| generation + 1,
+            ),
+            PooledCurrency::Flushed,
+        );
+        assert_eq!(
+            verify_pooled_bytes_and_currency(
+                &mut (),
+                true,
+                true,
+                true,
+                generation,
+                missed,
+                |_| panic!("must not invoke apply_second when fetch_fault0_set"),
+                |_| panic!("must not invoke same_bytes when fetch_fault0_set"),
+                |_| generation,
+            ),
+            PooledCurrency::Refused(cache::pool_refusal::BYTES),
+        );
     }
 
     #[test]
@@ -9067,6 +9128,129 @@ mod tests {
                 0,
             ),
             "overflow INDEX scan must detect frame remap on evicted post-INVLPG non-current block"
+        );
+
+        // Evicting a live non-current way (`is_current == false`) on 5th colliding key insertion must set `REMAP_OVERFLOW`,
+        // and both `remap_check_in` and `has_lookup_candidate_remap_in` must still find it before and after a global TLB flush.
+        ways = [0; cache::REMAP_INDEX_WAYS];
+        overflow.fill(0);
+        for (idx, &rip) in rips.iter().take(4).enumerate() {
+            let id = (idx + 7) as u32;
+            let mut b = test_block(rip, 1 << 12, u64::MAX, context, 0, [1, 0], cache::BLOCK_READY);
+            b.checked = 1;
+            *blocks[id as usize].get_mut() = b;
+            let b_ref = unsafe { &*blocks[id as usize].get() };
+            let overflowed = remap_record_in(
+                &mut ways,
+                b_ref.rip,
+                b_ref.context,
+                id,
+                meta_used,
+                |i| unsafe { &*blocks[i as usize].get() },
+                &gens,
+                0,
+                |cb| cb.checked == 1,
+            );
+            assert!(!overflowed);
+        }
+        // Make way 2 (`id = 9`, `rips[2]`) non-current before inserting the 5th colliding key (`id = 11`, `rips[4]`).
+        let stale_id = 9u32;
+        let stale_rip = rips[2];
+        blocks[stale_id as usize].get_mut().checked = 0;
+        {
+            let mut b = test_block(rips[4], 1 << 12, u64::MAX, context, 0, [1, 0], cache::BLOCK_READY);
+            b.checked = 1;
+            *blocks[11].get_mut() = b;
+            let b_ref = unsafe { &*blocks[11].get() };
+            let overflowed = remap_record_in(
+                &mut ways,
+                b_ref.rip,
+                b_ref.context,
+                11,
+                meta_used,
+                |i| unsafe { &*blocks[i as usize].get() },
+                &gens,
+                0,
+                |cb| cb.checked == 1,
+            );
+            assert!(overflowed, "evicting a live non-current way must set REMAP_OVERFLOW");
+            remap_overflow_set_in(&mut overflow, target_set);
+        }
+        assert_eq!(ways, [7, 8, 11, 10], "non-current way 2 must be evicted in favor of 5th key");
+        assert!(remap_overflow_get_in(&overflow, target_set));
+        let stale_index: Vec<u32> = (7u32..=11).map(|id| id << 4).collect();
+        let matches_stale = |id: u32| {
+            let b = unsafe { &*blocks[id as usize].get() };
+            super::runtime_cache_s1::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD)
+                == cache::BLOCK_READY
+                && b.flags & (cache::DEAD | cache::TRANSLATION | cache::INTERPRETED) == 0
+                && b.rip == stale_rip
+                && b.context == context
+        };
+        assert!(
+            !has_lookup_candidate_remap_in(&ways, false, &stale_index, meta_used, |m| m >> 4, matches_stale),
+            "evicted non-current block must not match REMAP_INDEX ways alone"
+        );
+        assert!(
+            has_lookup_candidate_remap_in(
+                &ways,
+                remap_overflow_get_in(&overflow, target_set),
+                &stale_index,
+                meta_used,
+                |m| m >> 4,
+                matches_stale,
+            ),
+            "overflow INDEX scan must find evicted non-current block"
+        );
+        assert!(
+            remap_check_in(
+                &mut ways,
+                remap_overflow_get_in(&overflow, target_set),
+                &stale_index,
+                stale_rip,
+                context,
+                new_gpa0,
+                meta_used,
+                |m| m >> 4,
+                |i| unsafe { &*blocks[i as usize].get() },
+                &gens,
+                0,
+            ),
+            "overflow INDEX scan must detect frame remap on evicted non-current block"
+        );
+
+        // Simulate global TLB flush: all records become non-current while `REMAP_OVERFLOW` is preserved until arena reset.
+        for id in 7u32..=11 {
+            unsafe { (*blocks[id as usize].get()).checked = 0 };
+        }
+        let overflow_after_global_tlb = remap_overflow_get_in(&overflow, target_set);
+        assert!(overflow_after_global_tlb, "global TLB flush must preserve REMAP_OVERFLOW");
+        assert!(
+            has_lookup_candidate_remap_in(
+                &ways,
+                overflow_after_global_tlb,
+                &stale_index,
+                meta_used,
+                |m| m >> 4,
+                matches_stale,
+            ),
+            "post-global-TLB overflow INDEX scan must still find evicted record"
+        );
+        assert!(
+            remap_check_in(
+                &mut ways,
+                overflow_after_global_tlb,
+                &stale_index,
+                stale_rip,
+                context,
+                new_gpa0,
+                meta_used,
+                |m| m >> 4,
+                |i| unsafe { &*blocks[i as usize].get() },
+                &gens,
+                0,
+            ),
+            "post-global-TLB overflow INDEX scan must still detect frame remap on evicted record"
         );
     }
 
