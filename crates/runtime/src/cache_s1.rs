@@ -167,7 +167,7 @@ pub fn execute_match<'a>(
         if st & BLOCK_READY == 0 {
             return (Probe::Other, None, false);
         }
-        if b.flags & (TRANSLATION | STEP | TAIL_FLAG | INTERPRETED) != 0 {
+        if b.flags & (DEAD | TRANSLATION | STEP | TAIL_FLAG | INTERPRETED) != 0 {
             return (Probe::Other, None, false);
         }
         if b.rip != rip || b.context != context || b.source_gpa[0] != gpa0 {
@@ -178,19 +178,18 @@ pub fn execute_match<'a>(
         }
         b.source_gpa[1]
     };
-    let (flags1, remapped) = if src_gpa1 != u64::MAX {
-        match page1((rip & !0xfff).wrapping_add(4096)) {
-            MappedPage::Unknown => return (Probe::Other, None, false),
-            MappedPage::No => return (Probe::Other, None, true),
-            MappedPage::Ok(gpa1, f1) => {
-                if gpa1 != src_gpa1 {
-                    return (Probe::Other, None, true);
-                }
-                (Some(f1), false)
+    if src_gpa1 == u64::MAX {
+        return (Probe::Match, None, false);
+    }
+    let (flags1, remapped) = match page1((rip & !0xfff).wrapping_add(4096)) {
+        MappedPage::Unknown => return (Probe::Other, None, false),
+        MappedPage::No => return (Probe::Other, None, true),
+        MappedPage::Ok(gpa1, f1) => {
+            if gpa1 != src_gpa1 {
+                return (Probe::Other, None, true);
             }
+            (Some(f1), false)
         }
-    } else {
-        (None, false)
     };
     let b = block_by_id(cand_id);
     let st_after = state_acquire(b);
@@ -522,12 +521,28 @@ pub fn verify_pooled_bytes_and_currency<C>(
     PooledCurrency::Proceed
 }
 
-/// Set index `[0, REMAP_INDEX_SETS)` for `(rip, context)` in `REMAP_INDEX` / `REMAP_OVERFLOW`.
+/// SplitMix64 hash of `(rip, context)` for `REMAP_INDEX` set indexing and 32-bit tagging.
 #[inline(always)]
-pub fn remap_set_idx(rip: u64, context: u64) -> usize {
-    let key = rip ^ context.rotate_left(29);
-    let h = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    (h >> (64 - natemu_abi::execution::cache::REMAP_INDEX_SETS.trailing_zeros())) as usize
+pub fn remap_hash(rip: u64, context: u64) -> u64 {
+    let mut z = (rip ^ context.rotate_left(29)).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Set index `[0, REMAP_INDEX_SETS)` and 32-bit tag for `(rip, context)` in `REMAP_INDEX` / `REMAP_OVERFLOW`.
+#[inline(always)]
+pub fn remap_set_and_tag(rip: u64, context: u64) -> (usize, u32) {
+    let h = remap_hash(rip, context);
+    (
+        (h as usize) & (natemu_abi::execution::cache::REMAP_INDEX_SETS - 1),
+        (h >> 32) as u32,
+    )
+}
+
+#[inline]
+pub fn pack_remap_slot(tag32: u32, id: u32) -> u64 {
+    (u64::from(tag32) << 32) | u64::from(id)
 }
 
 /// Linear-head bucket index `[0, LINEAR_BUCKETS)` for linear page `page`.
@@ -577,20 +592,24 @@ pub fn tlb_flush_state(
     }
 }
 
-/// Inserts or updates `(rip, context) -> id` in `ways` (4-way set), scanning all 4 ways first for an existing matching
-/// key so an earlier empty way never duplicates a key in a later way. `REMAP_OVERFLOW` serves `current_at_in`
-/// exclusively (falling back in bounded O(bucket chain) to `LINEAR_HEADS[lbucket(rip >> 12)]`):
-/// - On same-key match, updates `ways[w] = id` and returns `cur != id && live && current_cand` (overflow is only
-///   needed when replacing a distinct live current record that `current_at_in` might still need to find).
-/// - Otherwise prefers empty, dead, or live non-current (`first_stale`) ways, returning `false` because evicting
-///   empty, dead, or non-current records cannot hide any live current block from `current_at_in`.
+/// Inserts or updates `(rip, context) -> (tag32, id)` in `ways` (4-way set), scanning all 4 ways first for an
+/// existing matching key (only dereferencing `block_by_id` when `tag32` matches) so an earlier empty way never
+/// duplicates a key in a later way. `REMAP_OVERFLOW` serves `current_at_in` exclusively (falling back in bounded
+/// O(bucket chain) to `LINEAR_HEADS[lbucket(rip >> 12)]`):
+/// - On same-key match, updates `ways[w] = pack_remap_slot(tag32, id)` and returns `cur != id && live && current_cand`
+///   (overflow is only needed when replacing a distinct live current record that `current_at_in` might still need to find).
+/// - Otherwise if an empty slot exists (`first_empty`), writes `ways[w] = pack_remap_slot(tag32, id)` and returns `false`
+///   without dereferencing any non-matching occupied way.
+/// - Otherwise scans `ways` for the first dead, unready, non-current, or stale-gen victim, evicts it immediately, and
+///   returns `false` without setting `REMAP_OVERFLOW`.
 /// - Only when all 4 ways hold distinct live current records, evicts `w = (id as usize) & (REMAP_INDEX_WAYS - 1)`
 ///   and returns `true` so the caller sets `REMAP_OVERFLOW`.
 #[allow(clippy::too_many_arguments)]
 pub fn remap_record_in<'a>(
-    ways: &mut [u32],
+    ways: &mut [u64],
     rip: u64,
     context: u64,
+    tag32: u32,
     id: u32,
     meta_used: u64,
     block_by_id: impl Fn(u32) -> &'a Block,
@@ -601,52 +620,63 @@ pub fn remap_record_in<'a>(
     use natemu_abi::execution::cache::REMAP_INDEX_WAYS;
     debug_assert_eq!(ways.len(), REMAP_INDEX_WAYS);
     let mut first_empty = None;
-    let mut first_dead = None;
-    let mut first_stale = None;
     for (w, slot) in ways.iter().enumerate() {
-        let cur = *slot;
+        let raw = *slot;
+        let cur = raw as u32;
         if cur == 0 || (u64::from(cur) << 4) >= meta_used {
             first_empty.get_or_insert(w);
             continue;
         }
+        if (raw >> 32) as u32 != tag32 {
+            continue;
+        }
         let cb = block_by_id(cur);
         let st = state_acquire(cb);
-        let live = st & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
-            && cb.flags & DEAD == 0
-            && gens_live_in(gens, cb, gen_wrapped);
-        let current_cand = is_current(cb);
         if st & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
             && cb.rip == rip
             && cb.context == context
         {
-            ways[w] = id;
-            return cur != id && live && current_cand;
-        }
-        if !live {
-            first_dead.get_or_insert(w);
-        } else if !current_cand {
-            first_stale.get_or_insert(w);
+            let overflow = cur != id
+                && cb.flags & DEAD == 0
+                && is_current(cb)
+                && gens_live_in(gens, cb, gen_wrapped);
+            ways[w] = pack_remap_slot(tag32, id);
+            return overflow;
         }
     }
-    if let Some(w) = first_empty.or(first_dead).or(first_stale) {
-        ways[w] = id;
-        false
-    } else {
-        let w = (id as usize) & (REMAP_INDEX_WAYS - 1);
-        ways[w] = id;
-        true
+    if let Some(w) = first_empty {
+        ways[w] = pack_remap_slot(tag32, id);
+        return false;
     }
+    for slot in ways.iter_mut() {
+        let cur = *slot as u32;
+        let cb = block_by_id(cur);
+        let st = state_acquire(cb);
+        if st & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
+            || cb.flags & DEAD != 0
+            || !is_current(cb)
+            || !gens_live_in(gens, cb, gen_wrapped)
+        {
+            *slot = pack_remap_slot(tag32, id);
+            return false;
+        }
+    }
+    let w = (id as usize) & (REMAP_INDEX_WAYS - 1);
+    ways[w] = pack_remap_slot(tag32, id);
+    true
 }
 
-/// Probes the 4 ways of `REMAP_INDEX` for `(rip, context)` and, if not found and `overflowed` is true, falls back to
-/// scanning `LINEAR_HEADS[lbucket(rip >> 12)]` (starting from `lhead_id`) with `state_acquire` before payload fields.
+/// Probes the 4 ways of `REMAP_INDEX` for `(rip, context)` (skipping tag mismatches before `block_by_id`) and, if not
+/// found and `overflowed` is true, falls back to scanning `LINEAR_HEADS[lbucket(rip >> 12)]` (starting from `lhead_id`)
+/// with `state_acquire` before payload fields and `is_current` before `gens_live_in`.
 #[allow(clippy::too_many_arguments)]
 pub fn current_at_in<'a>(
-    ways: &mut [u32],
+    ways: &mut [u64],
     overflowed: bool,
     lhead_id: u32,
     rip: u64,
     context: u64,
+    tag32: u32,
     meta_used: u64,
     block_by_id: impl Fn(u32) -> &'a Block,
     gens: &[AtomicU32],
@@ -656,8 +686,9 @@ pub fn current_at_in<'a>(
     use natemu_abi::execution::cache::REMAP_INDEX_WAYS;
     debug_assert_eq!(ways.len(), REMAP_INDEX_WAYS);
     for slot in ways.iter_mut() {
-        let cur = *slot;
-        if cur == 0 || (u64::from(cur) << 4) >= meta_used {
+        let raw = *slot;
+        let cur = raw as u32;
+        if cur == 0 || (raw >> 32) as u32 != tag32 || (u64::from(cur) << 4) >= meta_used {
             continue;
         }
         let b = block_by_id(cur);
@@ -670,8 +701,8 @@ pub fn current_at_in<'a>(
             && b.flags & (DEAD | TRANSLATION | INTERPRETED) == 0
             && b.rip == rip
             && b.context == context
-            && gens_live_in(gens, b, gen_wrapped)
             && is_current(b)
+            && gens_live_in(gens, b, gen_wrapped)
         {
             return Some(b);
         }
@@ -689,8 +720,8 @@ pub fn current_at_in<'a>(
                 && b.flags & (DEAD | TRANSLATION | INTERPRETED) == 0
                 && b.rip == rip
                 && b.context == context
-                && gens_live_in(gens, b, gen_wrapped)
                 && is_current(b)
+                && gens_live_in(gens, b, gen_wrapped)
             {
                 return Some(b);
             }
@@ -703,13 +734,14 @@ pub fn current_at_in<'a>(
 }
 
 /// Probes `ways` (O(1), read-only) for a live ready executable block at `(rip, context)` whose
-/// `source_gpa[0] != gpa0 & !0xfff`. `Control::remapped` is a diagnostic counter (`REMAP_INDEX` has
-/// 262,144 slots; collision forgets a record, just like `ENTERED_AT`).
+/// `source_gpa[0] != gpa0 & !0xfff`. `Control::remapped` is a diagnostic counter (collision forgets a record, just
+/// like `ENTERED_AT`).
 #[allow(clippy::too_many_arguments)]
 pub fn remap_check_in<'a>(
-    ways: &[u32],
+    ways: &[u64],
     rip: u64,
     context: u64,
+    tag32: u32,
     gpa0: u64,
     meta_used: u64,
     block_by_id: impl Fn(u32) -> &'a Block,
@@ -727,8 +759,9 @@ pub fn remap_check_in<'a>(
             && b.source_gpa[0] != page0
             && gens_live_in(gens, b, gen_wrapped)
     };
-    for &cur in ways {
-        if cur == 0 || (u64::from(cur) << 4) >= meta_used {
+    for &raw in ways {
+        let cur = raw as u32;
+        if cur == 0 || (raw >> 32) as u32 != tag32 || (u64::from(cur) << 4) >= meta_used {
             continue;
         }
         if is_remapped(block_by_id(cur)) {
@@ -740,14 +773,20 @@ pub fn remap_check_in<'a>(
 
 /// Probes `ways` (O(1)) for a matching candidate block ID in `REMAP_INDEX`.
 pub fn has_lookup_candidate_remap_in(
-    ways: &[u32],
+    ways: &[u64],
+    tag32: u32,
     meta_used: u64,
     matches: impl Fn(u32) -> bool,
 ) -> bool {
     use natemu_abi::execution::cache::REMAP_INDEX_WAYS;
     debug_assert_eq!(ways.len(), REMAP_INDEX_WAYS);
-    for &id in ways {
-        if id != 0 && (u64::from(id) << 4) < meta_used && matches(id) {
+    for &raw in ways {
+        let id = raw as u32;
+        if id != 0
+            && (raw >> 32) as u32 == tag32
+            && (u64::from(id) << 4) < meta_used
+            && matches(id)
+        {
             return true;
         }
     }

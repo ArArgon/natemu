@@ -345,8 +345,8 @@ fn interp_l2(i: usize) -> *mut [u64; 2] {
 fn sys_l2_ptr() -> *mut [u64; 2] {
     lookup_area::<[u64; 2]>(area::SYS_L2)
 }
-fn remap_index(i: usize) -> *mut u32 {
-    lookup_area::<u32>(area::REMAP_INDEX).wrapping_add(i)
+fn remap_index(i: usize) -> *mut u64 {
+    lookup_area::<u64>(area::REMAP_INDEX).wrapping_add(i)
 }
 fn remap_overflow_ptr() -> *mut u8 {
     lookup_area::<u8>(area::REMAP_OVERFLOW)
@@ -359,11 +359,11 @@ fn remap_overflow_set(set_idx: usize) {
     let overflow = unsafe { core::slice::from_raw_parts_mut(remap_overflow_ptr(), area::REMAP_OVERFLOW_BYTES) };
     crate::cache_s1::remap_overflow_set_in(overflow, set_idx);
 }
-fn remap_set_idx(rip: u64, context: u64) -> usize {
-    crate::cache_s1::remap_set_idx(rip, context)
+fn remap_set_and_tag(rip: u64, context: u64) -> (usize, u32) {
+    crate::cache_s1::remap_set_and_tag(rip, context)
 }
 fn remap_record(b: &Block, id: u32) {
-    let set_idx = remap_set_idx(b.rip, b.context);
+    let (set_idx, tag32) = remap_set_and_tag(b.rip, b.context);
     let base = set_idx * area::REMAP_INDEX_WAYS;
     let meta_used = control().meta_used;
     let gen_wrapped = control().gen_wrapped;
@@ -372,6 +372,7 @@ fn remap_record(b: &Block, id: u32) {
         ways,
         b.rip,
         b.context,
+        tag32,
         id,
         meta_used,
         block_by_id,
@@ -383,7 +384,7 @@ fn remap_record(b: &Block, id: u32) {
     }
 }
 fn remap_check(rip: u64, context: u64, gpa0: u64) -> bool {
-    let set_idx = remap_set_idx(rip, context);
+    let (set_idx, tag32) = remap_set_and_tag(rip, context);
     let base = set_idx * area::REMAP_INDEX_WAYS;
     let (meta_used, gen_wrapped) = {
         let c = control();
@@ -394,6 +395,7 @@ fn remap_check(rip: u64, context: u64, gpa0: u64) -> bool {
         ways,
         rip,
         context,
+        tag32,
         gpa0,
         meta_used,
         block_by_id,
@@ -640,7 +642,7 @@ pub fn reset() {
         unsafe {
             ptr::write_bytes(lookup_area::<u8>(area::HINTS), 0, area::HINT_ENTRIES * 4);
             ptr::write_bytes(lookup_area::<u8>(area::INDEX), 0, old_blocks as usize * 4);
-            ptr::write_bytes(lookup_area::<u8>(area::REMAP_INDEX), 0, area::REMAP_INDEX_ENTRIES * 4);
+            ptr::write_bytes(lookup_area::<u8>(area::REMAP_INDEX), 0, area::REMAP_INDEX_ENTRIES * 8);
             ptr::write_bytes(remap_overflow_ptr(), 0, area::REMAP_OVERFLOW_BYTES);
         }
     }
@@ -1233,7 +1235,7 @@ pub fn current(b: &Block) -> bool {
 /// current non-`TRANSLATION` block for `(rip, context)` without walking guest memory. `state_acquire` precedes
 /// reading any payload field.
 pub fn current_at(rip: u64, context: u64) -> Option<&'static Block> {
-    let set_idx = remap_set_idx(rip, context);
+    let (set_idx, tag32) = remap_set_and_tag(rip, context);
     let base = set_idx * area::REMAP_INDEX_WAYS;
     let meta_used = control().meta_used;
     let gen_wrapped = control().gen_wrapped;
@@ -1250,26 +1252,13 @@ pub fn current_at(rip: u64, context: u64) -> Option<&'static Block> {
         lhead_id,
         rip,
         context,
+        tag32,
         meta_used,
         block_by_id,
         page_gens(),
         gen_wrapped,
         current,
     )
-}
-/// Relinks any suspended inbound links into `id` if it is already current (non-`pic-count`) and returns its `&Block`.
-pub fn relink_if_suspended(id: u32) -> &'static Block {
-    #[cfg(not(feature = "pic-count"))]
-    {
-        let (has_inbound, global) = {
-            let b = block_by_id(id);
-            (b.inbound != 0, b.flags & GLOBAL != 0)
-        };
-        if has_inbound && control().links_susp != 0 {
-            relink(id, global);
-        }
-    }
-    block_by_id(id)
 }
 /// Diagnostics only (`perf` accounting; `pic-count` miss split): walk-free lookup of a ready, live block for
 /// `(rip, context)`, checking `current_at`, then `SYS_L2` (O(1) in `perf`), then backwards `INDEX` scan on `pic-count`.
@@ -1328,11 +1317,11 @@ pub fn has_lookup_candidate(rip: u64, gpa0: u64, context: u64) -> bool {
     {
         return true;
     }
-    let set_idx = remap_set_idx(rip, context);
+    let (set_idx, tag32) = remap_set_and_tag(rip, context);
     let base = set_idx * area::REMAP_INDEX_WAYS;
     let meta_used = control().meta_used;
     let ways = unsafe { core::slice::from_raw_parts(remap_index(base), area::REMAP_INDEX_WAYS) };
-    crate::cache_s1::has_lookup_candidate_remap_in(ways, meta_used, matches)
+    crate::cache_s1::has_lookup_candidate_remap_in(ways, tag32, meta_used, matches)
 }
 /// Unified `shared::Table` executable lookup for `(rip, context, gpa0, flags0)`, lazily resolving page 1 via `page1`.
 pub fn lookup(

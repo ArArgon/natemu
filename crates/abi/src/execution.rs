@@ -954,15 +954,15 @@ pub mod cache {
     pub const SYS_L2: usize = WRITERS + crate::writers::BYTES;
     pub const SYS_L2_ENTRIES: usize = 1 << 12;
     pub const SYS_L2_MAX: usize = SYS_L2_ENTRIES / 2;
-    /// 4-way direct-mapped `(rip, context) -> record_id` index (`262,144` `u32` slots = `1 MiB`) inside the remaining
-    /// alignment padding before [`DL1`], serving both O(1) walk-free `cache::current_at` and `remap_check` on full-path
-    /// misses (to preserve `Control::remapped` when `gpa0` changed).
+    /// 4-way direct-mapped `(rip, context) -> (tag32, record_id)` index (`131,072` `u64` slots = `1 MiB`) inside the
+    /// remaining alignment padding before [`DL1`], serving both O(1) walk-free `cache::current_at` and `remap_check` on
+    /// full-path misses (to preserve `Control::remapped` when `gpa0` changed).
     pub const REMAP_INDEX: usize = SYS_L2 + 16 * SYS_L2_ENTRIES;
-    pub const REMAP_INDEX_SETS: usize = 1 << 16;
+    pub const REMAP_INDEX_SETS: usize = 1 << 15;
     pub const REMAP_INDEX_WAYS: usize = 4;
     pub const REMAP_INDEX_ENTRIES: usize = REMAP_INDEX_SETS * REMAP_INDEX_WAYS;
-    pub const REMAP_OVERFLOW: usize = REMAP_INDEX + 4 * REMAP_INDEX_ENTRIES;
-    pub const REMAP_OVERFLOW_BYTES: usize = REMAP_INDEX_SETS / 8; // 8 KiB = 1 bit per set
+    pub const REMAP_OVERFLOW: usize = REMAP_INDEX + 8 * REMAP_INDEX_ENTRIES;
+    pub const REMAP_OVERFLOW_BYTES: usize = REMAP_INDEX_SETS / 8; // 4 KiB = 1 bit per set
     pub const DL1: usize = (REMAP_OVERFLOW + REMAP_OVERFLOW_BYTES).next_multiple_of(BLOCK);
     pub const DL1_BYTES: usize = L1_TABLES * L1_ENTRIES * 16;
     pub const DL1_EMPTY: u64 = 1 << 62;
@@ -2790,9 +2790,10 @@ pub mod cache {
             && ENTERED_AT + 32 * ENTERED_ENTRIES <= PCID_STUDY
             && WRITERS + crate::writers::BYTES <= SYS_L2
             && SYS_L2 + 16 * SYS_L2_ENTRIES <= REMAP_INDEX
-            && REMAP_INDEX + 4 * REMAP_INDEX_ENTRIES <= REMAP_OVERFLOW
+            && REMAP_INDEX + 8 * REMAP_INDEX_ENTRIES <= REMAP_OVERFLOW
             && REMAP_OVERFLOW + REMAP_OVERFLOW_BYTES <= DL1
             && DL1 + DL1_BYTES <= CTLB
+            && LOOKUP_BYTES == 124 * MIB
     );
     // The dispatcher's form: its `and` takes the mask as a logical immediate.
     const _: () = assert!(

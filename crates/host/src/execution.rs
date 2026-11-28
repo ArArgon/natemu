@@ -9163,38 +9163,43 @@ mod tests {
     #[test]
     fn remap_index_overflow_and_no_duplicate_keys() {
         use super::runtime_cache_s1::{
-            current_at_in, has_lookup_candidate_remap_in, lbucket, remap_check_in,
-            remap_overflow_get_in, remap_overflow_set_in, remap_record_in, remap_set_idx,
-            tlb_flush_state,
+            current_at_in, has_lookup_candidate_remap_in, lbucket, pack_remap_slot,
+            remap_check_in, remap_overflow_get_in, remap_overflow_set_in, remap_record_in,
+            remap_set_and_tag, tlb_flush_state,
         };
         use std::cell::UnsafeCell;
 
         let context = 3u64;
         let target_rip = 0x0000_1000_0000_0100u64;
-        let target_set = remap_set_idx(target_rip, context);
+        let (target_set, _) = remap_set_and_tag(target_rip, context);
         let mut rips = vec![target_rip];
         let mut probe_page = 0x2000u64;
         while rips.len() < 5 {
             let cand = (probe_page << 12) | 0x100;
-            if remap_set_idx(cand, context) == target_set {
+            if remap_set_and_tag(cand, context).0 == target_set {
                 rips.push(cand);
             }
             probe_page += 1;
         }
         assert_eq!(rips.len(), 5);
+        let tags: Vec<u32> = rips.iter().map(|&r| remap_set_and_tag(r, context).1).collect();
 
         let gens: Vec<AtomicU32> = (0..16).map(|_| AtomicU32::new(1)).collect();
         let mut blocks: Vec<UnsafeCell<cache::Block>> = (0..16)
             .map(|_| UnsafeCell::new(test_block(0, u64::MAX, u64::MAX, 0, 0, [0, 0], 0)))
             .collect();
-        let mut ways = [0u32; cache::REMAP_INDEX_WAYS];
+        let mut ways = [0u64; cache::REMAP_INDEX_WAYS];
         let mut overflow = vec![0u8; cache::REMAP_OVERFLOW_BYTES];
         let mut lheads = vec![0u32; cache::LINEAR_BUCKETS];
         let meta_used = 16u64 << 4;
 
         // First verify no duplicate key when an earlier way is empty: key 0 in way 0, key 1 in way 1,
         // clear way 0, then re-record key 1 (new id 6) -> must update way 1 in place, leaving way 0 empty.
-        for (idx, (rip, id)) in [(rips[0], 1u32), (rips[1], 2u32)].into_iter().enumerate() {
+        for (idx, ((rip, tag32), id)) in [(rips[0], tags[0], 1u32), (rips[1], tags[1], 2u32)]
+            .into_iter()
+            .map(|(r, t, i)| ((r, t), i))
+            .enumerate()
+        {
             let mut b = test_block(rip, 1 << 12, u64::MAX, context, 0, [1, 0], cache::BLOCK_READY);
             b.checked = 1;
             *blocks[id as usize].get_mut() = b;
@@ -9203,6 +9208,7 @@ mod tests {
                 &mut ways,
                 b_ref.rip,
                 b_ref.context,
+                tag32,
                 id,
                 meta_used,
                 |i| unsafe { &*blocks[i as usize].get() },
@@ -9211,7 +9217,7 @@ mod tests {
                 |cb| cb.checked == 1,
             );
             assert!(!overflowed);
-            assert_eq!(ways[idx], id);
+            assert_eq!(ways[idx], pack_remap_slot(tag32, id));
         }
         ways[0] = 0;
         {
@@ -9221,6 +9227,7 @@ mod tests {
                 &mut ways,
                 b_ref.rip,
                 b_ref.context,
+                tags[1],
                 2,
                 meta_used,
                 |i| unsafe { &*blocks[i as usize].get() },
@@ -9230,7 +9237,7 @@ mod tests {
             );
             assert!(!overflowed, "re-recording identical live ID must not set REMAP_OVERFLOW");
             assert_eq!(ways[0], 0);
-            assert_eq!(ways[1], 2);
+            assert_eq!(ways[1], pack_remap_slot(tags[1], 2));
 
             // Replacing a dead same-key record with a new ID updates in place without setting overflow.
             blocks[2].get_mut().flags |= cache::DEAD;
@@ -9242,6 +9249,7 @@ mod tests {
                 &mut ways,
                 b_ref.rip,
                 b_ref.context,
+                tags[1],
                 6,
                 meta_used,
                 |i| unsafe { &*blocks[i as usize].get() },
@@ -9252,12 +9260,12 @@ mod tests {
             assert!(!overflowed, "replacing an unlive same-key record must not set REMAP_OVERFLOW");
         }
         assert_eq!(ways[0], 0, "early empty way must not duplicate key in later way");
-        assert_eq!(ways[1], 6, "existing matching key in later way must be updated in place");
+        assert_eq!(ways[1], pack_remap_slot(tags[1], 6), "existing matching key in later way must be updated in place");
         assert!(!remap_overflow_get_in(&overflow, target_set));
 
         // Now reset `ways` and insert 5 distinct live current keys hashing to `target_set`.
         ways = [0; cache::REMAP_INDEX_WAYS];
-        for (idx, &rip) in rips.iter().enumerate() {
+        for (idx, (&rip, &tag32)) in rips.iter().zip(tags.iter()).enumerate() {
             let id = (idx + 1) as u32;
             let bucket = lbucket(rip >> 12);
             let mut b = test_block(rip, 1 << 12, u64::MAX, context, 0, [1, 0], cache::BLOCK_READY);
@@ -9270,6 +9278,7 @@ mod tests {
                 &mut ways,
                 b_ref.rip,
                 b_ref.context,
+                tag32,
                 id,
                 meta_used,
                 |i| unsafe { &*blocks[i as usize].get() },
@@ -9289,7 +9298,7 @@ mod tests {
         // At least one of the 5 keys was evicted from `ways`; without overflow fallback it would miss.
         let mut misses_without_overflow = 0usize;
         let mut evicted_key = None;
-        for (idx, &rip) in rips.iter().enumerate() {
+        for (idx, (&rip, &tag32)) in rips.iter().zip(tags.iter()).enumerate() {
             let expected_id = (idx + 1) as u32;
             let bucket = lbucket(rip >> 12);
             if current_at_in(
@@ -9298,6 +9307,7 @@ mod tests {
                 lheads[bucket],
                 rip,
                 context,
+                tag32,
                 meta_used,
                 |i| unsafe { &*blocks[i as usize].get() },
                 &gens,
@@ -9307,7 +9317,7 @@ mod tests {
             .is_none()
             {
                 misses_without_overflow += 1;
-                evicted_key = Some((rip, expected_id));
+                evicted_key = Some((rip, tag32, expected_id));
             }
             let hit = current_at_in(
                 &mut ways,
@@ -9315,6 +9325,7 @@ mod tests {
                 lheads[bucket],
                 rip,
                 context,
+                tag32,
                 meta_used,
                 |i| unsafe { &*blocks[i as usize].get() },
                 &gens,
@@ -9330,7 +9341,7 @@ mod tests {
         // Post-INVLPG evicted non-current record:
         // Simulate `invlpg` clearing `checked = 0` and dropping the non-current block from `lheads[bucket]`,
         // then checking `current_at_in` and O(1) way-only `remap_check_in` / `has_lookup_candidate_remap_in`.
-        let (evicted_rip, evicted_id) = evicted_key.unwrap();
+        let (evicted_rip, evicted_tag, evicted_id) = evicted_key.unwrap();
         blocks[evicted_id as usize].get_mut().checked = 0;
         lheads[lbucket(evicted_rip >> 12)] = 0;
         let new_gpa0 = 9u64 << 12;
@@ -9343,6 +9354,7 @@ mod tests {
                 0,
                 evicted_rip,
                 context,
+                evicted_tag,
                 meta_used,
                 |i| unsafe { &*blocks[i as usize].get() },
                 &gens,
@@ -9361,7 +9373,7 @@ mod tests {
                 && b.context == context
         };
         assert!(
-            !has_lookup_candidate_remap_in(&ways, meta_used, matches_candidate),
+            !has_lookup_candidate_remap_in(&ways, evicted_tag, meta_used, matches_candidate),
             "O(1) has_lookup_candidate_remap_in probes REMAP_INDEX ways only"
         );
         assert!(
@@ -9369,6 +9381,7 @@ mod tests {
                 &ways,
                 evicted_rip,
                 context,
+                evicted_tag,
                 new_gpa0,
                 meta_used,
                 |i| unsafe { &*blocks[i as usize].get() },
@@ -9382,7 +9395,7 @@ mod tests {
         // without setting `REMAP_OVERFLOW` (since evicting non-current records cannot hide any live current block).
         ways = [0; cache::REMAP_INDEX_WAYS];
         overflow.fill(0);
-        for (idx, &rip) in rips.iter().take(4).enumerate() {
+        for (idx, (&rip, &tag32)) in rips.iter().zip(tags.iter()).take(4).enumerate() {
             let id = (idx + 7) as u32;
             let mut b = test_block(rip, 1 << 12, u64::MAX, context, 0, [1, 0], cache::BLOCK_READY);
             b.checked = 1;
@@ -9392,6 +9405,7 @@ mod tests {
                 &mut ways,
                 b_ref.rip,
                 b_ref.context,
+                tag32,
                 id,
                 meta_used,
                 |i| unsafe { &*blocks[i as usize].get() },
@@ -9404,6 +9418,7 @@ mod tests {
         // Make way 2 (`id = 9`, `rips[2]`) non-current before inserting the 5th colliding key (`id = 11`, `rips[4]`).
         let stale_id = 9u32;
         let stale_rip = rips[2];
+        let stale_tag = tags[2];
         blocks[stale_id as usize].get_mut().checked = 0;
         {
             let mut b = test_block(rips[4], 1 << 12, u64::MAX, context, 0, [1, 0], cache::BLOCK_READY);
@@ -9414,6 +9429,7 @@ mod tests {
                 &mut ways,
                 b_ref.rip,
                 b_ref.context,
+                tags[4],
                 11,
                 meta_used,
                 |i| unsafe { &*blocks[i as usize].get() },
@@ -9426,7 +9442,16 @@ mod tests {
                 "evicting a non-current (first_stale) way must return false without setting REMAP_OVERFLOW"
             );
         }
-        assert_eq!(ways, [7, 8, 11, 10], "non-current way 2 must be evicted in favor of 5th key");
+        assert_eq!(
+            ways,
+            [
+                pack_remap_slot(tags[0], 7),
+                pack_remap_slot(tags[1], 8),
+                pack_remap_slot(tags[4], 11),
+                pack_remap_slot(tags[3], 10),
+            ],
+            "non-current way 2 must be evicted in favor of 5th key"
+        );
         assert!(!remap_overflow_get_in(&overflow, target_set));
         let matches_stale = |id: u32| {
             let b = unsafe { &*blocks[id as usize].get() };
@@ -9436,11 +9461,12 @@ mod tests {
                 && b.rip == stale_rip
                 && b.context == context
         };
-        assert!(!has_lookup_candidate_remap_in(&ways, meta_used, matches_stale));
+        assert!(!has_lookup_candidate_remap_in(&ways, stale_tag, meta_used, matches_stale));
         assert!(!remap_check_in(
             &ways,
             stale_rip,
             context,
+            stale_tag,
             new_gpa0,
             meta_used,
             |i| unsafe { &*blocks[i as usize].get() },
@@ -9455,6 +9481,7 @@ mod tests {
         let mut global_flushes = 0u64;
         let resident_id = 7u32;
         let resident_rip = rips[0];
+        let resident_tag = tags[0];
         remap_overflow_set_in(&mut overflow, target_set);
         assert!(remap_overflow_get_in(&overflow, target_set));
         let resident_before = current_at_in(
@@ -9463,6 +9490,7 @@ mod tests {
             0,
             resident_rip,
             context,
+            resident_tag,
             meta_used,
             |i| unsafe { &*blocks[i as usize].get() },
             &gens,
@@ -9488,6 +9516,7 @@ mod tests {
                 0,
                 resident_rip,
                 context,
+                resident_tag,
                 meta_used,
                 |i| unsafe { &*blocks[i as usize].get() },
                 &gens,
@@ -9504,6 +9533,7 @@ mod tests {
                 0,
                 stale_rip,
                 context,
+                stale_tag,
                 meta_used,
                 |i| unsafe { &*blocks[i as usize].get() },
                 &gens,
@@ -9518,6 +9548,7 @@ mod tests {
                 &ways,
                 resident_rip,
                 context,
+                resident_tag,
                 new_gpa0,
                 meta_used,
                 |i| unsafe { &*blocks[i as usize].get() },
@@ -9532,10 +9563,10 @@ mod tests {
         // without duplicating keys in `ways`; killing `id_b` and clearing its way via `current_at_in` lets `current_at_in`
         // still recover older live current `id_a` via `LINEAR_HEADS`.
         {
-            let mut same_ways = [0u32; cache::REMAP_INDEX_WAYS];
+            let mut same_ways = [0u64; cache::REMAP_INDEX_WAYS];
             let mut same_overflow = vec![0u8; cache::REMAP_OVERFLOW_BYTES];
             let same_rip = 0x0000_2000_0000_0ff8u64;
-            let same_set = remap_set_idx(same_rip, context);
+            let (same_set, same_tag) = remap_set_and_tag(same_rip, context);
             let id_a = 12u32;
             let id_b = 13u32;
             let gpa0 = 1u64 << 12;
@@ -9554,6 +9585,7 @@ mod tests {
                 &mut same_ways,
                 ba_ref.rip,
                 ba_ref.context,
+                same_tag,
                 id_a,
                 meta_used,
                 |i| unsafe { &*blocks[i as usize].get() },
@@ -9566,6 +9598,7 @@ mod tests {
                 &mut same_ways,
                 bb_ref.rip,
                 bb_ref.context,
+                same_tag,
                 id_b,
                 meta_used,
                 |i| unsafe { &*blocks[i as usize].get() },
@@ -9583,7 +9616,7 @@ mod tests {
                 1,
                 "same-key replacement must not duplicate keys across ways"
             );
-            assert_eq!(same_ways[0], id_b);
+            assert_eq!(same_ways[0], pack_remap_slot(same_tag, id_b));
 
             {
                 let b_mut = blocks[id_b as usize].get_mut();
@@ -9596,6 +9629,7 @@ mod tests {
                 same_lhead,
                 same_rip,
                 context,
+                same_tag,
                 meta_used,
                 |i| unsafe { &*blocks[i as usize].get() },
                 &gens,
@@ -9614,10 +9648,10 @@ mod tests {
         // 3. Publishing B at (rip, context, gpa0_b) via `remap_record_in` over non-current A replaces A in-place
         //    without duplicates and returns `false` (no REMAP_OVERFLOW needed when replaced record is non-current).
         {
-            let mut remap_ways = [0u32; cache::REMAP_INDEX_WAYS];
+            let mut remap_ways = [0u64; cache::REMAP_INDEX_WAYS];
             let remap_overflow = vec![0u8; cache::REMAP_OVERFLOW_BYTES];
             let remap_rip = 0x0000_3000_0000_0400u64;
-            let remap_set = remap_set_idx(remap_rip, context);
+            let (remap_set, remap_tag) = remap_set_and_tag(remap_rip, context);
             let id_a = 14u32;
             let id_b = 15u32;
             let gpa0_a = 4u64 << 12;
@@ -9631,6 +9665,7 @@ mod tests {
                 &mut remap_ways,
                 ba_ref.rip,
                 ba_ref.context,
+                remap_tag,
                 id_a,
                 meta_used,
                 |i| unsafe { &*blocks[i as usize].get() },
@@ -9638,7 +9673,7 @@ mod tests {
                 0,
                 |cb| cb.checked == 1,
             ));
-            assert_eq!(remap_ways[0], id_a);
+            assert_eq!(remap_ways[0], pack_remap_slot(remap_tag, id_a));
             assert!(!remap_overflow_get_in(&remap_overflow, remap_set));
             blocks[id_a as usize].get_mut().checked = 0;
 
@@ -9647,6 +9682,7 @@ mod tests {
                     &remap_ways,
                     remap_rip,
                     context,
+                    remap_tag,
                     gpa0_b,
                     meta_used,
                     |i| unsafe { &*blocks[i as usize].get() },
@@ -9660,6 +9696,7 @@ mod tests {
                     &remap_ways,
                     remap_rip,
                     context,
+                    remap_tag,
                     gpa0_a,
                     meta_used,
                     |i| unsafe { &*blocks[i as usize].get() },
@@ -9669,12 +9706,14 @@ mod tests {
                 "unchanged gpa0_a must not report a remap"
             );
             assert_eq!(
-                remap_ways[0], id_a,
+                remap_ways[0],
+                pack_remap_slot(remap_tag, id_a),
                 "read-only remap_check_in must leave live block A in ways"
             );
             assert!(
                 has_lookup_candidate_remap_in(
                     &remap_ways,
+                    remap_tag,
                     meta_used,
                     |id| {
                         let b = unsafe { &*blocks[id as usize].get() };
@@ -9696,6 +9735,7 @@ mod tests {
                 &mut remap_ways,
                 bb_ref.rip,
                 bb_ref.context,
+                remap_tag,
                 id_b,
                 meta_used,
                 |i| unsafe { &*blocks[i as usize].get() },
@@ -9707,7 +9747,11 @@ mod tests {
                 !overflowed,
                 "publishing B over non-current A at same (rip, context) must not set REMAP_OVERFLOW"
             );
-            assert_eq!(remap_ways, [id_b, 0, 0, 0], "must replace A in-place without duplicates");
+            assert_eq!(
+                remap_ways,
+                [pack_remap_slot(remap_tag, id_b), 0, 0, 0],
+                "must replace A in-place without duplicates"
+            );
             assert!(!remap_overflow_get_in(&remap_overflow, remap_set));
         }
 
@@ -9716,7 +9760,7 @@ mod tests {
         // Transition 2: After `tlb_flush_state(true, ...)` clears REMAP_OVERFLOW, revalidating the evicted record
         // (`checked = epoch` + `remap_record_in`) makes it discoverable again.
         {
-            let mut g_ways = [0u32; cache::REMAP_INDEX_WAYS];
+            let mut g_ways = [0u64; cache::REMAP_INDEX_WAYS];
             let mut g_overflow = vec![0u8; cache::REMAP_OVERFLOW_BYTES];
             let mut g_lheads = vec![0u32; cache::LINEAR_BUCKETS];
             let mut epoch = 1u64;
@@ -9728,7 +9772,7 @@ mod tests {
                 }
             };
 
-            for (idx, &rip) in rips.iter().enumerate() {
+            for (idx, (&rip, &tag32)) in rips.iter().zip(tags.iter()).enumerate() {
                 let id = (idx + 1) as u32;
                 let bucket = lbucket(rip >> 12);
                 let mut b = test_block(rip, 1 << 12, u64::MAX, context, cache::GLOBAL, [1, 0], cache::BLOCK_READY);
@@ -9741,6 +9785,7 @@ mod tests {
                     &mut g_ways,
                     b_ref.rip,
                     b_ref.context,
+                    tag32,
                     id,
                     meta_used,
                     |i| unsafe { &*blocks[i as usize].get() },
@@ -9752,10 +9797,11 @@ mod tests {
                 }
             }
             assert!(remap_overflow_get_in(&g_overflow, target_set));
-            let (evicted_global_rip, evicted_global_id) = rips
+            let (evicted_global_rip, evicted_global_tag, evicted_global_id) = rips
                 .iter()
+                .zip(tags.iter())
                 .enumerate()
-                .find_map(|(idx, &rip)| {
+                .find_map(|(idx, (&rip, &tag32))| {
                     let id = (idx + 1) as u32;
                     current_at_in(
                         &mut g_ways,
@@ -9763,6 +9809,7 @@ mod tests {
                         0,
                         rip,
                         context,
+                        tag32,
                         meta_used,
                         |i| unsafe { &*blocks[i as usize].get() },
                         &gens,
@@ -9770,7 +9817,7 @@ mod tests {
                         is_cur(epoch, global_epoch),
                     )
                     .is_none()
-                    .then_some((rip, id))
+                    .then_some((rip, tag32, id))
                 })
                 .expect("one GLOBAL block must be evicted from 4-way set");
 
@@ -9786,6 +9833,7 @@ mod tests {
                 g_lheads[lbucket(evicted_global_rip >> 12)],
                 evicted_global_rip,
                 context,
+                evicted_global_tag,
                 meta_used,
                 |i| unsafe { &*blocks[i as usize].get() },
                 &gens,
@@ -9808,6 +9856,7 @@ mod tests {
                     g_lheads[lbucket(evicted_global_rip >> 12)],
                     evicted_global_rip,
                     context,
+                    evicted_global_tag,
                     meta_used,
                     |i| unsafe { &*blocks[i as usize].get() },
                     &gens,
@@ -9824,6 +9873,7 @@ mod tests {
                 &mut g_ways,
                 b_ref.rip,
                 b_ref.context,
+                evicted_global_tag,
                 evicted_global_id,
                 meta_used,
                 |i| unsafe { &*blocks[i as usize].get() },
@@ -9841,6 +9891,7 @@ mod tests {
                 g_lheads[lbucket(evicted_global_rip >> 12)],
                 evicted_global_rip,
                 context,
+                evicted_global_tag,
                 meta_used,
                 |i| unsafe { &*blocks[i as usize].get() },
                 &gens,
@@ -9853,6 +9904,102 @@ mod tests {
                 unsafe { &*blocks[evicted_global_id as usize].get() }
             ));
         }
+    }
+
+    #[test]
+    fn remap_index_tag_mismatch_skips_block_by_id() {
+        use super::runtime_cache_s1::{
+            current_at_in, has_lookup_candidate_remap_in, pack_remap_slot, remap_check_in,
+            remap_hash, remap_record_in, remap_set_and_tag,
+        };
+        use std::cell::Cell;
+
+        let rip = 0x0000_4000_0000_1234u64;
+        let context = 7u64;
+        let h = remap_hash(rip, context);
+        let (set_idx, tag32) = remap_set_and_tag(rip, context);
+        assert_eq!(set_idx, (h as usize) & (cache::REMAP_INDEX_SETS - 1));
+        assert_eq!(tag32, (h >> 32) as u32);
+
+        let mismatch_tag = tag32 ^ 1;
+        let gens: Vec<AtomicU32> = (0..4).map(|_| AtomicU32::new(1)).collect();
+        let dummy = test_block(rip, 1 << 12, u64::MAX, context, 0, [1, 0], cache::BLOCK_READY);
+        let meta_used = 16u64 << 4;
+        let calls = Cell::new(0usize);
+        let counting_block_by_id = |_id: u32| -> &cache::Block {
+            calls.set(calls.get() + 1);
+            &dummy
+        };
+
+        let mut ways = [
+            pack_remap_slot(mismatch_tag, 1),
+            pack_remap_slot(mismatch_tag, 2),
+            pack_remap_slot(mismatch_tag, 3),
+            0,
+        ];
+        assert!(current_at_in(
+            &mut ways,
+            false,
+            0,
+            rip,
+            context,
+            tag32,
+            meta_used,
+            counting_block_by_id,
+            &gens,
+            0,
+            |_| true,
+        )
+        .is_none());
+        assert_eq!(calls.get(), 0, "current_at_in must not dereference block_by_id on tag mismatch");
+
+        assert!(!remap_check_in(
+            &ways,
+            rip,
+            context,
+            tag32,
+            2 << 12,
+            meta_used,
+            counting_block_by_id,
+            &gens,
+            0,
+        ));
+        assert_eq!(calls.get(), 0, "remap_check_in must not dereference block_by_id on tag mismatch");
+
+        assert!(!has_lookup_candidate_remap_in(
+            &ways,
+            tag32,
+            meta_used,
+            |id| {
+                let _ = counting_block_by_id(id);
+                true
+            },
+        ));
+        assert_eq!(
+            calls.get(),
+            0,
+            "has_lookup_candidate_remap_in must not inspect candidate on tag mismatch"
+        );
+
+        let overflowed = remap_record_in(
+            &mut ways,
+            rip,
+            context,
+            tag32,
+            4,
+            meta_used,
+            counting_block_by_id,
+            &gens,
+            0,
+            |_| true,
+        );
+        assert!(!overflowed);
+        assert_eq!(ways[3], pack_remap_slot(tag32, 4));
+        assert_eq!(
+            calls.get(),
+            0,
+            "remap_record_in with an empty slot must not dereference tag-mismatching ways"
+        );
     }
 
     #[test]

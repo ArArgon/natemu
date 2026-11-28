@@ -355,8 +355,7 @@ unsafe fn find_from(
         let found = if s.cpu.rip == s.stop_at {
             None
         } else if let Some(b) = cache::current_at(s.cpu.rip, context) {
-            let id = cache::id_of(b);
-            Some(cache::relink_if_suspended(id))
+            Some(b)
         } else {
             #[cfg(feature = "page-study")]
             let run_lookup = match walks.peek_first_study(s, s.cpu.rip) {
@@ -769,8 +768,7 @@ fn kept_system(s: &mut State, walks: &mut WalkCache) -> Option<System> {
     let found = if s.cpu.rip == s.stop_at {
         None
     } else if let Some(b) = cache::current_at(s.cpu.rip, context) {
-        let id = cache::id_of(b);
-        Some(cache::relink_if_suspended(id))
+        Some(b)
     } else {
         #[cfg(feature = "page-study")]
         let run_lookup = match walks.peek_first_study(s, s.cpu.rip) {
@@ -1097,8 +1095,7 @@ unsafe fn sys_commit(s: &mut State, frame: &NativeFrame, rip: u64, i: System, ra
     let found = if s.cpu.rip == s.stop_at {
         None
     } else if let Some(b) = cache::current_at(s.cpu.rip, context) {
-        let id = cache::id_of(b);
-        Some(cache::relink_if_suspended(id))
+        Some(b)
     } else {
         #[cfg(feature = "page-study")]
         {
@@ -1264,8 +1261,7 @@ unsafe fn miss_fast(frame: &NativeFrame) {
     let (remapped, mut unknown) = (cache::control().remapped, false);
     let p = crate::perf::enter(crate::perf::LOOKUP);
     let found = if let Some(b) = cache::current_at(rip, context) {
-        let id = cache::id_of(b);
-        Some(cache::relink_if_suspended(id))
+        Some(b)
     } else {
         let Some((gpa0, flags0)) = page_record::answer(s, rip & !4095) else {
             crate::perf::leave(p);
