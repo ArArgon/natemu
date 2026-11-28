@@ -224,3 +224,72 @@ fn recorded_corpus() {
         &differ[..differ.len().min(10)]
     );
 }
+
+/// Shared-code plan chunk 3: the private tail's encoder (`natemu_abi::execution::tail_word`) over every object of the
+/// corpus that admission admits as recorded, its code placed 1 MiB into the code area and copied into the tail slot as the
+/// resident's `cache::tail` copies it (its exit words stop words, every other word moved): no word is refused, so no
+/// word of these producer objects requires the fallback at this placement. The runtime's placed split stubs and hot copies
+/// are exercised by the system cases. Prints the PC-relative forms encountered and where they point.
+#[test]
+fn tail_encoder_on_the_corpus() {
+    use natemu_abi::execution::{cache, tail_word};
+    let entries = entries();
+    let (code, to) = ((cache::HEAD_BYTES + (1 << 20)) as u64, cache::TAIL as u64);
+    let (mut blocks, mut words, mut refused) = (0, 0, Vec::new());
+    let mut forms = std::collections::BTreeMap::<&str, [u64; 2]>::new();
+    std::panic::set_hook(Box::new(|_| {}));
+    for (i, e) in entries.iter().enumerate() {
+        let (bits32, cpl0) = (e.flags & 1 != 0, e.flags & 2 != 0);
+        let u = User32 { cpl3: true, limited: [e.flags & 4 != 0, e.flags & 8 != 0] };
+        let Ok(Ok(a)) = std::panic::catch_unwind(|| admit_user(&e.object, e.rip, &e.source, u64::MAX, false, cpl0, bits32, u)) else {
+            continue;
+        };
+        let h: Header = record(&a.object, 0);
+        let size = u64::from(h.code_region_end.min(h.code_size) & !3);
+        let at = h.code_offset as usize;
+        let w = |o: u64| u32::from_le_bytes(a.object[at + o as usize..at + o as usize + 4].try_into().unwrap());
+        let mut stops: Vec<u64> = a.links.iter().filter(|p| p.offset != 0).flat_map(|p| [u64::from(p.offset), natemu_abi::pic::svc_slot(w, p)]).collect();
+        stops.extend(a.dispatch_exit.map(u64::from));
+        blocks += 1;
+        for o in (0..size).step_by(4).filter(|o| !stops.contains(o)) {
+            words += 1;
+            let word = w(o);
+            let form = match word {
+                x if x & 0xfc00_0000 == 0x1400_0000 => "b",
+                x if x & 0xfc00_0000 == 0x9400_0000 => "bl",
+                x if x & 0xff00_0000 == 0x5400_0000 => "b.cond",
+                x if x & 0x7e00_0000 == 0x3400_0000 => "cbz",
+                x if x & 0x7e00_0000 == 0x3600_0000 => "tbz",
+                x if x & 0x3b00_0000 == 0x1800_0000 => "ldr literal",
+                x if x & 0x9f00_0000 == 0x1000_0000 => "adr",
+                x if x & 0x9f00_0000 == 0x9000_0000 => "adrp",
+                x if x & 0xfe00_0000 == 0xd600_0000 => "register branch",
+                _ => continue,
+            };
+            let out = std::cell::Cell::new(false);
+            let map = |t: u64| {
+                if t >= code && t < code + size {
+                    to + (t - code)
+                } else {
+                    out.set(true);
+                    t
+                }
+            };
+            let moved = tail_word(word, code + o, to + o, map, || {
+                (0..h.relocs_count).any(|index| {
+                    let reloc: Reloc = record(&a.object, h.relocs_offset as usize + index as usize * size_of::<Reloc>());
+                    reloc.kind == object::RELOC_PROBE_BRANCH && u64::from(reloc.offset) == o + 4
+                })
+            });
+            let out = out.get();
+            forms.entry(form).or_default()[usize::from(out)] += 1;
+            if moved.is_none() {
+                refused.push(format!("entry {i} offset {o:#x}: {word:#010x} ({form})"));
+            }
+        }
+    }
+    drop(std::panic::take_hook());
+    println!("{blocks} blocks, {words} words copied; PC-relative forms (inside the code, outside): {forms:?}");
+    assert!(blocks > 1000, "only {blocks} blocks admitted");
+    assert!(refused.is_empty(), "{} words with no tail form: {:?}", refused.len(), &refused[..refused.len().min(10)]);
+}

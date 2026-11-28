@@ -1251,6 +1251,8 @@ pub struct K1 {
     /// PIC study counters (`natemu_abi::pic::count`) and linked transitions by class ([`pic_transitions`]).
     pic: [u64; natemu_abi::pic::count::COUNTS],
     pic_transitions: [u64; 5],
+    /// Shared-code plan chunk 3: the private tail's counters (`natemu_abi::execution::cache::tail`).
+    tail: [u64; natemu_abi::execution::cache::tail::COUNTS],
     /// Page-currency chunk 0 (`page-study` resident builds only: absent when every counter is zero).
     #[serde(skip_serializing_if = "K1PageStudy::is_empty")]
     page_study: K1PageStudy,
@@ -1688,6 +1690,7 @@ impl K1 {
             },
             pic: c.pic_counts,
             pic_transitions: [0; 5],
+            tail: c.tails,
             page_study: K1PageStudy::new(&c.page_study),
             pcid_study: c.pcid_study,
             code_size: [0; 5],
@@ -2072,22 +2075,10 @@ pub fn link_record(area: Area, i: usize) -> cache::LinkRecord {
 
 /// Self-check of the vCPU's cache after a run (the contract's rule (d), independent of the resident): every link point of
 /// every placed block holds its admitted word (the first word of its RIP move) or `b` to the entry of a placed block
-/// keyed (target, the block's context), and the resident's link records describe exactly the linked ones. A word an
-/// armed stop patched (a vCPU forced out with a stop armed) is judged by its word before the patch. Returns (link
-/// points, linked).
+/// keyed (target, the block's context), and the resident's link records describe exactly the linked ones (a stop patches
+/// no placed word: it runs in the tail, a copy). Returns (link points, linked).
 pub fn check_links(area: Area) -> Result<(u64, u64)> {
-    let lookup = |offset: usize| cache::LOOKUP_OFFSET + offset;
-    let control: cache::Control = area.read_record(lookup(cache::CONTROL));
-    let armed = &control.armed_words[..(control.armed as usize).min(control.armed_words.len())];
-    let word = |offset: u64| match armed.iter().find(|w| u64::from(w[0]) == offset) {
-        Some(&[_, original])
-            if u32::from_le_bytes(area.read::<4>(cache::code_at(offset)))
-                == exec::STOP_WORD =>
-        {
-            original
-        }
-        _ => u32::from_le_bytes(area.read::<4>(cache::code_at(offset))),
-    };
+    let word = |offset: u64| u32::from_le_bytes(area.read::<4>(cache::code_at(offset)));
     let blocks = placed_blocks(area);
     // Each block's entry (the first in placement order, as a scan would find it).
     let mut entries = HashMap::new();
@@ -2124,8 +2115,7 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
         .filter(|b| b.flags & (cache::INSTANCE | cache::SYSTEM) == 0)
     {
         // Hot/cold layout: a split block's links patch its trampolines (below, as link points); its computed exit's
-        // trampoline is `b` where the exit's `b` goes, and its exit words in its code stay as admitted (armed: by their words
-        // before the stop).
+        // trampoline is `b` where the exit's `b` goes, and its exit words in its code stay as admitted.
         for (from, at) in b.trampolines() {
             let point = b.links.iter().find(|p| p.offset != 0 && u64::from(b.code) + u64::from(p.offset) == from);
             let ok = match point {
@@ -5532,10 +5522,13 @@ fn region_cap_from(var: Option<&str>) -> Result<u64> {
         )),
     }
 }
-fn validate_store_test(val: Option<&str>, store_regions: u64) -> Result<u64> {
+fn validate_store_test(val: Option<&str>, store_regions: u64, stop_test: u64) -> Result<u64> {
     match val {
         None | Some("0") => Ok(0),
         Some("1") => {
+            if stop_test != 0 {
+                return Err("NATEMU_STORE_TEST=1 cannot be used together with NATEMU_STOP_TEST".into());
+            }
             if store_regions == 0 {
                 return Err("NATEMU_STORE_TEST=1 requires store_regions >= 1 (D9 budget left 0 store regions)".into());
             }
@@ -5737,6 +5730,20 @@ pub fn run(
         control + std::mem::offset_of!(cache::Control, pic_test),
         test,
     );
+    // Shared-code plan chunk 3, the stop tests (`cache::Control::stop_test`).
+    let stop_test = match std::env::var("NATEMU_STOP_TEST").as_deref() {
+        Err(_) | Ok("") => 0,
+        Ok("tail") => cache::STOP_TEST_TAIL,
+        Ok("step") => cache::STOP_TEST_STEP,
+        Ok("x87") => cache::STOP_TEST_X87,
+        Ok("flush") => cache::STOP_TEST_FLUSH,
+        Ok("rep-entry") => cache::STOP_TEST_REP_ENTRY,
+        Ok("rep-move") => cache::STOP_TEST_REP_MOVE,
+        Ok("rep-svc") => cache::STOP_TEST_REP_SVC,
+        Ok("fp-step") => cache::STOP_TEST_FP,
+        Ok(other) => return Err(format!("NATEMU_STOP_TEST={other}: tail, step, x87, flush, rep-entry, rep-move, rep-svc or fp-step")),
+    };
+    area.write_record(control + std::mem::offset_of!(cache::Control, stop_test), stop_test);
     area.write_record(
         control + std::mem::offset_of!(cache::Control, reuse_fences),
         fences,
@@ -5791,7 +5798,7 @@ pub fn run(
     // K1 `store`: the store's test hook (`NATEMU_STORE_TEST=1`; unset or 0: off), `Control::store_test`.
     let store_regions: u64 = area.read_record(control + std::mem::offset_of!(cache::Control, store_regions));
     let test = match std::env::var("NATEMU_STORE_TEST") {
-        Ok(v) => validate_store_test(Some(v.as_str()), store_regions)?,
+        Ok(v) => validate_store_test(Some(v.as_str()), store_regions, stop_test)?,
         Err(std::env::VarError::NotPresent) => 0,
         Err(e) => return Err(format!("NATEMU_STORE_TEST: {e}")),
     };
@@ -6680,6 +6687,7 @@ mod tests {
         let empty: serde_json::Value = serde_json::from_str(&old_k1_stats(area)).unwrap();
         let mut now = serde_json::to_value(k1_stats(area)).unwrap();
         now.as_object_mut().unwrap().remove("pool");
+        assert_eq!(now.as_object_mut().unwrap().remove("tail"), Some(serde_json::to_value([0_u64; cache::tail::COUNTS]).unwrap()));
         // The code-size study's record is newer than the reference formatter: it counts live blocks with code of their own,
         // and no block exists here.
         assert_eq!(now.as_object_mut().unwrap().remove("code_size").unwrap(), serde_json::json!([0, 0, 0, 0, 0]));
@@ -6734,6 +6742,7 @@ mod tests {
         ] {
             *field = next();
         }
+        c.tails = std::array::from_fn(|_| next());
         c.full = [1, 0, 1];
         c.peak = [u64::MAX, 0, 7];
         c.reuse_refused = [1, 2, 3, 4, 5];
@@ -6748,6 +6757,7 @@ mod tests {
         area.write_record(offset, c);
         let old: serde_json::Value = serde_json::from_str(&old_k1_stats(area)).unwrap();
         let mut new = serde_json::to_value(k1_stats(area)).unwrap();
+        assert_eq!(new.as_object_mut().unwrap().remove("tail"), Some(serde_json::json!(c.tails)));
         // (The pool's counters are newer than the reference formatter.)
         assert_eq!(new.as_object_mut().unwrap().remove("pool").unwrap()["probes"], 0);
         // (So is the code-size record: no block record exists here, so every count is 0.)
@@ -7388,12 +7398,22 @@ mod tests {
     }
 
     #[test]
-    fn store_test_rejects_zero_store_regions() {
-        let err = validate_store_test(Some("1"), 0).err().unwrap();
+    fn store_test_rejects_zero_store_regions_and_stop_test() {
+        let err = validate_store_test(Some("1"), 0, 0).err().unwrap();
         assert!(err.contains("store_regions >= 1"), "{err}");
-        assert_eq!(validate_store_test(Some("1"), 1).unwrap(), 1);
-        assert_eq!(validate_store_test(Some("0"), 0).unwrap(), 0);
-        assert_eq!(validate_store_test(None, 0).unwrap(), 0);
+        let err = validate_store_test(Some("1"), 2, cache::STOP_TEST_TAIL).err().unwrap();
+        assert!(err.contains("NATEMU_STOP_TEST"), "{err}");
+        assert_eq!(validate_store_test(Some("1"), 1, 0).unwrap(), 1);
+        assert_eq!(validate_store_test(Some("0"), 0, cache::STOP_TEST_TAIL).unwrap(), 0);
+        assert_eq!(validate_store_test(None, 0, cache::STOP_TEST_TAIL).unwrap(), 0);
+    }
+
+    #[test]
+    fn shared_mode_rejects_mismatched_abi_version() {
+        assert_eq!(exec::MODE, 34);
+        assert!(!exec::mode_accepted(33));
+        assert!(!exec::mode_accepted(0));
+        assert!(exec::mode_accepted(exec::MODE));
     }
 
     #[test]

@@ -90,7 +90,7 @@ pub(crate) fn report(area: Area, what: &str, at: At) -> String {
                 for (i, r) in exec::SRA[..held].iter().enumerate() {
                     cpu.gpr[i] = vcpu.reg(u32::from(*r)).unwrap_or(0);
                 }
-                let note = match locate(area, pc) {
+                let note = match locate(area, pc, vcpu.reg(0).ok()) {
                     Some((rip, note)) => {
                         cpu.rip = rip;
                         note
@@ -269,38 +269,66 @@ fn physical(area: Area, c: &Cpu, va: u64) -> Option<u64> {
 /// The guest RIP of native `pc` in translated code, and how exact it is: the block holding it (the single-step slot or a
 /// placed block, newest first) and the access sites recorded for it. Exact inside an instruction's translation up to its
 /// access; between sites, a range of guest instructions.
-fn locate(area: Area, pc: u64) -> Option<(u64, String)> {
-    let offset = cache::head_pc(pc).checked_sub(cache::CODE_VA)?;
-    if offset < cache::SLOT_BYTES as u64 {
-        let b: cache::Block = area.read_record(cache::LOOKUP_OFFSET + cache::STEP_RECORD);
-        return (b.flags & cache::STEP != 0).then(|| (b.rip, "exact: the single-step block".into()));
-    }
-    let control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
-    let (b, sites_at) = (0..control.blocks as usize).rev().find_map(|n| {
-        let meta = u32::from_le_bytes(area.read::<4>(cache::LOOKUP_OFFSET + cache::INDEX + 4 * n)) as usize;
-        let b: cache::Block = area.read_record(cache::META_OFFSET + meta);
-        let own = u64::from(b.start()) <= offset && offset < u64::from(b.code) + u64::from(b.code_size);
-        (b.code_size != 0 && (own || hot(&b, offset))).then_some((b, cache::META_OFFSET + meta + size_of::<cache::Block>()))
-    })?;
-    let native = if hot(&b, offset) {
-        match b.trampolines().find(|&(_, t)| t == offset) {
-            Some((e, _)) => e - u64::from(b.code),
-            None => offset - b.hot_body(),
+fn locate(area: Area, pc: u64, x0: Option<u64>) -> Option<(u64, String)> {
+    let tail: cache::Block = area.read_record(cache::LOOKUP_OFFSET + cache::TAIL_RECORD);
+    let (b, sites_at, native, base, prefix) = if tail.flags & cache::TAIL_FLAG != 0
+        && pc.checked_sub(tail.code_va()).is_some_and(|o| o < u64::from(tail.code_size))
+    {
+        let control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
+        let sites_at = if tail.sites_count == 0 {
+            0
+        } else {
+            let offset = usize::try_from(control.tail_origin.checked_sub(cache::META_VA)?).ok()?;
+            cache::META_OFFSET + offset + size_of::<cache::Block>()
+        };
+        let native = pc - tail.code_va();
+        let base = if tail.flags & cache::PIC != 0 {
+            let raw = if pc == tail.code_va() {
+                (x0? & !0xfff) | (tail.rip & 0xfff)
+            } else {
+                let slot = u64::from_le_bytes(area.read::<8>(exec::FRAME_OFFSET + exec::frame::PAGE_BASE as usize));
+                (slot & !0xfff) | (tail.rip & 0xfff)
+            };
+            if exec::context_bits32(tail.context) { raw & 0xffff_ffff } else { raw }
+        } else {
+            tail.rip
+        };
+        (tail, sites_at, native, base, "tail ")
+    } else {
+        let offset = cache::head_pc(pc).checked_sub(cache::CODE_VA)?;
+        if offset < cache::SLOT_BYTES as u64 {
+            let b: cache::Block = area.read_record(cache::LOOKUP_OFFSET + cache::STEP_RECORD);
+            return (b.flags & cache::STEP != 0).then(|| (b.rip, "exact: the single-step block".into()));
         }
-    } else {
-        offset.wrapping_sub(u64::from(b.code))
-    };
-    // A position-independent translation runs for the page its guest-state slot names (`cache::running_rip`).
-    let base = if b.flags & cache::PIC != 0 {
-        let slot = u64::from_le_bytes(area.read::<8>(exec::FRAME_OFFSET + exec::frame::PAGE_BASE as usize));
-        slot & !0xfff | b.rip & 0xfff
-    } else {
-        b.rip
+        let control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
+        let (b, sites_at) = (0..control.blocks as usize).rev().find_map(|n| {
+            let meta = u32::from_le_bytes(area.read::<4>(cache::LOOKUP_OFFSET + cache::INDEX + 4 * n)) as usize;
+            let b: cache::Block = area.read_record(cache::META_OFFSET + meta);
+            let own = u64::from(b.start()) <= offset && offset < u64::from(b.code) + u64::from(b.code_size);
+            (b.code_size != 0 && (own || hot(&b, offset))).then_some((b, cache::META_OFFSET + meta + size_of::<cache::Block>()))
+        })?;
+        let native = if hot(&b, offset) {
+            match b.trampolines().find(|&(_, t)| t == offset) {
+                Some((e, _)) => e - u64::from(b.code),
+                None => offset - b.hot_body(),
+            }
+        } else {
+            offset.wrapping_sub(u64::from(b.code))
+        };
+        // A position-independent translation runs for the page its guest-state slot names (`cache::running_rip`).
+        let base = if b.flags & cache::PIC != 0 {
+            let slot = u64::from_le_bytes(area.read::<8>(exec::FRAME_OFFSET + exec::frame::PAGE_BASE as usize));
+            let raw = (slot & !0xfff) | (b.rip & 0xfff);
+            if exec::context_bits32(b.context) { raw & 0xffff_ffff } else { raw }
+        } else {
+            b.rip
+        };
+        (b, sites_at, native, base, "")
     };
     let sites: Vec<Site> =
         (0..b.sites_count as usize).map(|i| area.read_record(sites_at + i * size_of::<Site>())).collect();
     let end = base.wrapping_add(u64::from(b.guest_bytes));
-    let block = format!("in the block at {base:#x} ({} guest bytes)", b.guest_bytes);
+    let block = format!("in the {prefix}block at {base:#x} ({} guest bytes)", b.guest_bytes);
     let at = |s: &Site| base.wrapping_add(u64::from(s.guest_offset));
     // Check stubs sit after the body (their native offset in the cold tail, their instruction's start in the body): a PC at
     // or past the first one is in the stub it follows, which stands for its instruction with the state before it.
@@ -358,15 +386,71 @@ mod tests {
         }
         let pc = |o: u64| cache::CODE_VA + 0x2_0000 + o;
         for (o, rip) in [(0x14, 0x5002), (0x44, 0x5007), (0xc0, 0x5002), (0xc8, 0x5002)] {
-            let (r, note) = locate(area, pc(o)).unwrap();
+            let (r, note) = locate(area, pc(o), None).unwrap();
             assert!(r == rip && note.starts_with("exact"), "{o:#x}: {note}");
         }
         // (0x60: past the second instruction's access, before the stub: not exact, though the stub's instruction starts before.)
         for (o, low, high) in [(0x8, 0x5000, 0x5002), (0x30, 0x5002, 0x5007), (0x60, 0x5007, 0x500c)] {
-            let (rip, note) = locate(area, pc(o)).unwrap();
+            let (rip, note) = locate(area, pc(o), None).unwrap();
             assert!(rip == low && note.contains(&format!("[{low:#x}, {high:#x})")), "{o:#x}: {note}");
         }
-        assert!(locate(area, pc(0x100)).is_none());
+        assert!(locate(area, pc(0x100), None).is_none());
+    }
+
+    #[test]
+    fn native_pc_locates_pic_tail_across_regions_and_rejects_wrong_aliases() {
+        let memory = Memory::with_size(exec::BACKING_BYTES + (2 << 20)).unwrap();
+        let ram = unsafe { GuestRam::new(0, 2 << 20, memory.0 as u64 + exec::BACKING_BYTES as u64) };
+        let area = Area { memory: &memory, vcpu: 0, vcpus: 1, epoch: 0, base: 0, ram };
+        let origin_at = 0x40usize;
+        let mut origin: cache::Block = unsafe { std::mem::zeroed() };
+        origin.rip = 0x5000_0234;
+        origin.code = (3 * cache::REGION_BYTES + cache::REGION_HEAD) as u32;
+        origin.code_size = 0x40;
+        origin.sites_count = 1;
+        origin.guest_bytes = 10;
+        origin.flags = cache::PIC | cache::TRANSLATION;
+        area.write_record(cache::META_OFFSET + origin_at, origin);
+        let mut s: Site = unsafe { std::mem::zeroed() };
+        (s.insn_native_offset, s.native_offset, s.guest_offset, s.kind) = (0x10, 0x18, 4, 0);
+        area.write_record(cache::META_OFFSET + origin_at + size_of::<cache::Block>(), s);
+
+        let mut tail = origin;
+        tail.code = cache::head_at(u64::from(origin.code), cache::TAIL as u64) as u32;
+        tail.flags = (origin.flags & !(cache::RELOCATABLE | cache::GUARDED)) | cache::TAIL_FLAG;
+        area.write_record(cache::LOOKUP_OFFSET + cache::TAIL_RECORD, tail);
+
+        let mut control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
+        control.tail_origin = cache::META_VA + origin_at as u64;
+        area.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, control);
+
+        let slot_base = 0x0000_7f12_3456_7000u64;
+        area.write_record(exec::FRAME_OFFSET + exec::frame::PAGE_BASE as usize, slot_base);
+
+        // At STORE_BASE (`tail.code_va()`): requires live x0 (None -> None, Some(x0) -> alias RIP).
+        assert_eq!(locate(area, tail.code_va(), None), None);
+        let (r0, note0) = locate(area, tail.code_va(), Some(0x0000_7abc_def0_1234)).unwrap();
+        assert_eq!(r0, 0x0000_7abc_def0_1234);
+        assert!(note0.contains("tail block at 0x7abcdef01234"), "{note0}");
+
+        // Past STORE_BASE: uses `PAGE_BASE` + site lookup.
+        let (r1, note1) = locate(area, tail.code_va() + 0x14, None).unwrap();
+        assert_eq!(r1, 0x0000_7f12_3456_7238);
+        assert!(note1.starts_with("exact") && note1.contains("tail block at 0x7f1234567234"), "{note1}");
+
+        // Wrong-region TAIL alias, store::CODE_VA TAIL alias, and past tail end must return None.
+        assert_eq!(locate(area, cache::TAIL_VA + 0x14, None), None);
+        assert_eq!(locate(area, cache::store::CODE_VA + 3 * cache::REGION_BYTES + cache::TAIL as u64 + 0x14, None), None);
+        assert_eq!(locate(area, tail.code_va() + u64::from(tail.code_size), None), None);
+
+        // Compat32 PIC tail truncates resolved RIP to 32 bits.
+        let mut tail32 = tail;
+        tail32.context = (exec::CodeMode::Compat32 as u64) << 2;
+        area.write_record(cache::LOOKUP_OFFSET + cache::TAIL_RECORD, tail32);
+        let (r32_entry, _) = locate(area, tail32.code_va(), Some(0xffff_0000_0040_2234)).unwrap();
+        assert_eq!(r32_entry, 0x0040_2234);
+        let (r32_post, _) = locate(area, tail32.code_va() + 0x14, None).unwrap();
+        assert_eq!(r32_post, 0x3456_7238);
     }
 
     /// M2 Part 2: an interpreter's typed stop is reported with its mode, bytes, operation and record; other stops add no

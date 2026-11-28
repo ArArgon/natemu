@@ -60,17 +60,17 @@ times (0..`--jitter-us` after each stop) into `adversarial_program` (computed ju
 round, a division `svc` resumed mid-block, self-modifying stores single-stepped, peers rung by SGI), (1c, I2) the same
 kicks into `rep_program` (long REP STOSQ/MOVSQ both directions, REPE CMPSB, REPNE SCASB: stops between elements at the
 REP's own exit, resumed there), and over all its
-runs stops must have been taken at every place (block entry, dispatcher, L1, armed exit, resident entry, in the step
-block, re-armed after a mid-block resume; at a resident entry only with N > 1: peers' SGIs); (2) a peer's resident kick: vCPU 1 writes data on vCPU 0's
+runs stops must have been taken at every place (block entry, dispatcher, L1, an exit, resident entry, in the step
+block, kept across a mid-block resume; at a resident entry only with N > 1: peers' SGIs); (2) a peer's resident kick: vCPU 1 writes data on vCPU 0's
 code page while vCPU 0 spins in its hot loop, so vCPU 1's resident posts the page to vCPU 0 and rings its SGI; (3)
-forged stops: the stop word over vCPU V's first block entry (a stop nobody armed) and an armed-stop record whose word
-does not hold the stop word must each halt V (bad_stop) and cancel the others. Programs are natemu-smp-v1; the reference
+forged stops: the stop word over vCPU V's first block entry (outside the tail: a stop nobody asked for) must halt V
+(bad_stop) and cancel the others. Programs are natemu-smp-v1; the reference
 is the final state written from the program (tests/lib/slice3_expected.py, equal to the pinned QEMU system mode's answers),
 compared with smp.compare. Per vCPU: reached its end, the per-vCPU checks and the doorbell accounting (`kick_checks`: host kicks
 acknowledged + still pending = issued, none lost or doubled, kicks finding it in the host included; stops + doorbells
-merged into an armed stop = doorbells; stops = the sum by place; nothing armed at the end; (hot loop) all M kicks issued
-while it ran, none merged). The resident validates every stop's place (a block's first word, the dispatcher or L1, a
-word it armed, or a resident entry at a block boundary; anything else halts bad_stop); the final state is compared with
+merged into a stop already wanted = doorbells; stops = the sum by place; (hot loop) all M kicks issued
+while it ran, none merged). The resident validates every stop's place (a block's first word, the dispatcher or L1, an
+exit word of its tail, or a resident entry at a block boundary; anything else halts bad_stop); the final state is compared with
 that reference. Latency (ring -> the resident's stop, per vCPU, one clock) and the mean acknowledge cost are reported. `corpora
 --kicks M` also kicks every vCPU M times (mostly while it is in the host or the resident) and adds the same checks.
 
@@ -111,7 +111,7 @@ and destroyed, the VM destroyed (status 0) and no child process left (no compile
 followed at once by a fresh process running fixture programs on as many vCPUs, which must match QEMU. (1, 4) Every
 run-time tamper of the driver (forged literal exit, link-point offset, next-page reply given twice, system decode, linked
 word and link record before a flush, a computed exit naming the block entry, a link point's target changed alone, the
-stop word at a block entry, an armed record at a word without the stop word, access sites off the instruction grid or of
+stop word at a block entry, access sites off the instruction grid or of
 the wrong kind; and, generated code running at EL0, system instructions and accesses to the private window forged over a
 block's entry: EL0_FORGED) on each vCPU v at N = 1..4, the others in linked loops: v halts with
 its defence's stop (bad_link, bad_reply, bad_stop, unknown_abort, site_mismatch, trapped, private_access) with its FEX frame intact and its banked
@@ -202,14 +202,13 @@ def kick_checks(out, kicks=None):
     spi = k['irqs'] - k['irq_sgis']
     # Every host kick is acknowledged once or still pending at the end (none lost or doubled).
     if spi + k['pending'] != k['issued']: problems.append(f"host doorbells {spi} + pending {k['pending']} != issued {k['issued']}")
-    # Every doorbell stopped the vCPU once, or merged into the stop it had armed.
+    # Every doorbell stopped the vCPU once, or merged into the stop it wanted already.
     if k['stops'] + k['merged'] != k['irqs']: problems.append(f"stops {k['stops']} + merged {k['merged']} != doorbells {k['irqs']}")
     places = k['stops_entry'] + k['stops_dispatch'] + k['stops_l1'] + k['stops_exit'] + k['stops_resident']
     if places != k['stops']: problems.append(f"stops by place {places} != stops {k['stops']}")
-    if k['armed_at_end']: problems.append(f"{k['armed_at_end']} words still armed at the end")
     if out['stats']['stops'] != k['stops']: problems.append(f"resident stops {out['stats']['stops']} != {k['stops']}")
     # A merge is a failure only when the host kicker is the vCPU's only kick source (`kicks` given): it waits for each
-    # stop before the next kick, while a peer's resident kick may legitimately land on an armed stop.
+    # stop before the next kick, while a peer's resident kick may legitimately land on a stop already wanted.
     if kicks is not None and k['merged']: problems.append(f"{k['merged']} doorbells merged")
     if kicks is not None and k['issued'] != kicks: problems.append(f"{k['issued']} of {kicks} kicks issued before the end")
     return problems
@@ -716,10 +715,10 @@ def cmd_kicks(a, host, runtime):
               f"vCPU 1 SGIs sent {out and out['cpus'][1]['kicks']['sgis_sent']}, "
               f"requests {out and out['cpus'][0]['stats']['requests']}", flush=True)
         failures += [f'peer rep{r}: {d}' for d in diffs]
-    # Forged stops on each vCPU of 4 (the stop word at a block entry; an armed record at a word without it): it halts
-    # with bad_stop, the others are cancelled.
+    # Forged stops on each vCPU of 4 (the stop word at a block entry, outside the tail): it halts with bad_stop, the
+    # others are cancelled.
     prog = hot_program(4, a.iterations)
-    for kind, extra in (('stop', ['--forge-stop']), ('armed', ['--tamper', 'armed'])):
+    for kind, extra in (('stop', ['--forge-stop']),):
         for v in range(4):
             rc, out, err = driver(host, runtime, a.fexc, smp_description(prog), a.out / 'work' / f'forge-{kind}{v}',
                                   ['--kick-vcpu', v, '--kicks', 1, *extra, '--tamper-vcpu', v])
@@ -1616,6 +1615,11 @@ def segment_runs(a, host, runtime, qemu, report, failures, progs=None):
                     done = faults[v_] is None if permitted is None else vm_fault(cpu) is None
                     if done and (cpu['stop'] != 'reached' or smp.num(cpu['rip']) != end):
                         diffs.append(f"cpu{v_} stopped {cpu['stop']} {cpu['reason']} at {cpu['rip']} (end {end:#x})")
+                    if os.environ.get('NATEMU_STOP_TEST') == 'x87' and not limit:
+                        # Only a doorbell at a split x87 run end can build a tail in this mode.
+                        tails = cpu['stats']['k1']['tail']
+                        if not tails[5] or not tails[8] or tails[10]:
+                            diffs.append(f'x87 run-end tails {tails[5]}, tail stops {tails[8]}, refusals {tails[10]}')
                     extra_contexts = prog['params'].get('extra_contexts', (0, 0))[bool(limit)]
                     diffs += [f'cpu{v_} ' + d for d in per_vcpu_checks(cpu, extra_contexts)]
                 got = vm_state(prog, out)
@@ -2210,7 +2214,6 @@ def tamper_kinds(fixture):
             ('target', ['--tamper', 'target'], fixture, 'bad_reply'),
             # Not LOOP: its entry word is its exit's link point, which the reply check refuses (bad_reply) once forged.
             ('forge-stop', ['--kicks', 1, '--forge-stop'], fixture, 'bad_stop'),
-            ('armed', ['--kicks', 1, '--tamper', 'armed'], LOOP, 'bad_stop'),
             # EL0 isolation by hardware (E2, E3): words forged over the first block's entry after admission. With the
             # code-shape check off (contain's setting) admission's object validation alone would still refuse most of
             # them (x28 operands, branches, svc); the system words that name no x25/x28 it would admit as unknown words,
@@ -2339,7 +2342,7 @@ def cmd_contain(a, host, runtime):
         for n in a.cpus_contain:
             for v in range(n):
                 text = ''.join('cpu\n' + (section if w == v else LOOP) for w in range(n))
-                kick = ['--kick-vcpu', v] if name in ('forge-stop', 'armed') else []
+                kick = ['--kick-vcpu', v] if name == 'forge-stop' else []
                 label = f'{name}-n{n}-v{v}'
                 rc, out, err, secs = run(label, text, extra + kick + ['--tamper-vcpu', v], 10)
                 want = [('resident', reason) if w == v else ('cancelled', '') for w in range(n)]

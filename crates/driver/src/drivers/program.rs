@@ -20,8 +20,7 @@
 //! block's entry, a stop nobody armed (the resident must halt: `bad_stop`); `--forge-entry W[,W..]` writes those A64
 //! words there instead (generated code runs at EL0, so a system instruction must halt `trapped` and an access to the
 //! private window `private_access`); `--tamper target` changes a link point's target alone (its move unchanged: the reply
-//! is refused, `bad_reply`); `--tamper armed` records an armed stop at a
-//! word that does not hold the stop word (the next resident entry must halt: `bad_stop`); `--tamper dispatch` names the
+//! is refused, `bad_reply`); `--tamper dispatch` names the
 //! first block's entry as its computed exit (the reply is refused: `bad_reply`); `--tamper system` makes the first system reply's decode malformed (the resident
 //! must refuse it: `bad_reply`); `--tamper next-page` answers a block request with [`exec::REPLY_NEXT_PAGE`] twice (the
 //! second after the next page was walked: `bad_reply`); `--tamper site` moves the native offsets of the first block with
@@ -78,8 +77,8 @@
 //! `--kicks M` times (default 10,000), each after the previous kick was acknowledged and a stop taken (or the vCPU ended) and
 //! `--kick-every-us P` (default 0) more, plus a random 0..`--kick-jitter-us J` (default 0); kicks while the vCPU is in the host or the resident are part of the stream.
 //! Each vCPU's output has its `kicks` accounting: host kicks issued (of which found it in the host), its doorbell still
-//! pending at its end, the resident's doorbells (IRQs, of which SGIs from peers, and those merged into an armed stop),
-//! its stops by place (at a block entry, in the dispatcher or L1, at an armed exit, at a resident entry), SGIs it sent,
+//! pending at its end, the resident's doorbells (IRQs, of which SGIs from peers, and those merged into a stop already wanted),
+//! its stops by place (at a block entry, in the dispatcher or L1, at an exit, at a resident entry), SGIs it sent,
 //! the mean acknowledge (IAR to EOI) and SGI send costs, and the latencies from each ring to the resident's stop.
 //!
 //! vCPUs run concurrently over shared guest RAM, each until its own stop. A vCPU that stops for any other reason than
@@ -1207,18 +1206,6 @@ fn tamper_target(_: Area, state: &mut State) -> bool {
     p.target ^= 1 << 4;
     true
 }
-/// An armed stop recorded at the code area's first block word (the first block placed, the staged one at the latest),
-/// which holds no stop word: the next resident entry from generated code must refuse to restore it (`bad_stop`).
-fn tamper_armed(area: Area, state: &mut State) -> bool {
-    let at = cache::LOOKUP_OFFSET + cache::CONTROL;
-    let mut c: cache::Control = area.read_record(at);
-    if !admitted(state) {
-        return false;
-    }
-    (c.armed, c.armed_words[0]) = (1, [cache::HEAD_BYTES as u32 + exec::ENTRY_OFFSET, 0]);
-    area.write_record(at, c);
-    true
-}
 /// The staged block's entry named as its computed exit (no `b .` there): the reply is refused (`bad_reply`).
 fn tamper_dispatch(_: Area, state: &mut State) -> bool {
     let reply = admitted(state);
@@ -1569,7 +1556,7 @@ pub(crate) struct Args {
     /// Vectors (hex, 0x10..0xff) or `nmi`, comma-separated
     #[arg(long, value_name = "E,..")]
     kick_events: Vec<String>,
-    #[arg(long, value_name = "KIND", value_parser = ["offset", "word", "record", "system", "mmio", "next-page", "site", "site-kind", "armed", "dispatch", "target"])]
+    #[arg(long, value_name = "KIND", value_parser = ["offset", "word", "record", "system", "mmio", "next-page", "site", "site-kind", "dispatch", "target"])]
     tamper: Option<String>,
     /// Rewrite the stopped instruction at DR0 on the first MMIO page or completed device reply (one identity-mapped vCPU).
     #[arg(long, value_parser = ["page", "device"], conflicts_with_all = ["io_disk", "io_net", "io_windows", "io_pending", "io_quiet", "io_stress", "mapped_hold", "miss_hold", "tamper", "tamper_after"])]
@@ -1980,7 +1967,6 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
         "next-page" => tamper_next_page,
         "site" => tamper_site,
         "site-kind" => tamper_site_kind,
-        "armed" => tamper_armed,
         "dispatch" => tamper_dispatch,
         _ => tamper_target,
     });
@@ -3781,7 +3767,6 @@ struct Kicks {
     stops_resident: u64,
     irqs_step: u64,
     rearms: u64,
-    armed_at_end: u64,
     sgis_sent: u64,
     ack_ns_mean: u64,
     sgi_ns_mean: u64,
@@ -3854,7 +3839,6 @@ fn kick_report(area: Area, stops: &execution::Stops) -> Kicks {
         stops_resident: s.stops_resident,
         irqs_step: s.irqs_step,
         rearms: c.rearms,
-        armed_at_end: c.armed,
         sgis_sent: c.sgis,
         ack_ns_mean: mean(c.irq_ticks, c.irqs),
         sgi_ns_mean: mean(c.sgi_ticks, c.sgis),
@@ -4320,7 +4304,6 @@ mod json_tests {
                 stops_resident: next(),
                 irqs_step: next(),
                 rearms: next(),
-                armed_at_end: next(),
                 sgis_sent: next(),
                 ack_ns_mean: next(),
                 sgi_ns_mean: next(),
@@ -4490,7 +4473,7 @@ mod json_tests {
         out.pop();
         let k = r.kicks.as_ref().unwrap();
         let kicks = format!(
-            ",\"kicks\":{{\"issued\":{},\"in_host\":{},\"pending\":{},\"irqs\":{},\"irq_sgis\":{},\"merged\":{},\"arms\":{},\"stops\":{},\"stops_entry\":{},\"stops_dispatch\":{},\"stops_l1\":{},\"stops_exit\":{},\"stops_resident\":{},\"irqs_step\":{},\"rearms\":{},\"armed_at_end\":{},\"sgis_sent\":{},\"ack_ns_mean\":{},\"sgi_ns_mean\":{},\"ring_ns_mean\":{},\"latency_ns\":{},\"latency_in_host_ns\":{}}}",
+            ",\"kicks\":{{\"issued\":{},\"in_host\":{},\"pending\":{},\"irqs\":{},\"irq_sgis\":{},\"merged\":{},\"arms\":{},\"stops\":{},\"stops_entry\":{},\"stops_dispatch\":{},\"stops_l1\":{},\"stops_exit\":{},\"stops_resident\":{},\"irqs_step\":{},\"rearms\":{},\"sgis_sent\":{},\"ack_ns_mean\":{},\"sgi_ns_mean\":{},\"ring_ns_mean\":{},\"latency_ns\":{},\"latency_in_host_ns\":{}}}",
             k.issued,
             k.in_host,
             k.pending,
@@ -4506,7 +4489,6 @@ mod json_tests {
             k.stops_resident,
             k.irqs_step,
             k.rearms,
-            k.armed_at_end,
             k.sgis_sent,
             k.ack_ns_mean,
             k.sgi_ns_mean,

@@ -310,6 +310,49 @@ needs = { cores = 2, perf = true }
 argv = ["tests/system/run_pic.py", "--cpus", "1", "2", "--modes", "svc", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
+[suite.cases."shared-stop-fp"]
+argv = ["env", "NATEMU_STOP_TEST=fp-step", "NATEMU_FP=accurate", "NATEMU_FEXC_FEATURE_OFF=afp", "python3", "tests/system/run_s4.py", "--only", "stop-fp", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 1, perf = true }
+
+[suite.cases."shared-stop-rep"]
+# A real doorbell at the full PIC entry of a REP block.
+argv = ["tests/system/run_stop.py", "--cpus", "2", "--programs", "pic-rep,pic-repexit", "--modes", "rep-entry", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
+
+[suite.cases."shared-stop-rep-exit"]
+argv = ["tests/system/run_s4.py", "--only", "stop-rep", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 1, perf = true }
+
+[suite.cases."shared-stop-flush"]
+# A full invalidation at an abort in a relocated PIC tail must preserve the instruction's live guest RIP.
+argv = ["tests/system/run_stop.py", "--cpus", "2", "--programs", "pic-pfault,pic-xm", "--modes", "flush", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
+
+[suite.cases."shared-stop-x87"]
+# Stop on the cold x87 run end's return to the hot SSE body. compat32's QEMU answer covers both rounding modes.
+argv = ["env", "NATEMU_STOP_TEST=x87", "python3", "tests/smp/run_slice3_vm.py", "compat", "--programs", "c32-x87-sse-link@1", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 1, perf = true }
+
+[suite.cases."shared-stop"]
+# Shared-code plan chunk 3: stops by the private tail at sampled offsets in the K1 programs (run_stop.py's docstring).
+argv = ["tests/system/run_stop.py", "--cpus", "2", "4", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 4, perf = true }
+
+[suite.cases."shared-stop-r3-probe"]
+# D8: Region-3 crossing store tail return from region-3 shared probe into region-3 tail.
+argv = ["tests/system/run_stop.py", "--modes", "r3-probe", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 1, perf = true }
+
+[suite.cases."shared-stop-d6"]
+# D6: Shadowed non-REP PIC entry at two RIP aliases and first_test_fires under MOV SS / STI shadow.
+argv = ["tests/system/run_stop.py", "--cpus", "2", "--modes", "d6-shadow", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
+
+[suite.cases."shared-stop-d5"]
+# D5: Cross-page guard stop clearing stale RF and DISPATCH second-IRQ merged accounting after STEP.
+argv = ["tests/system/run_stop.py", "--cpus", "2", "--modes", "d5-guard", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
+
 [suite.cases."pic-forge"]
 argv = ["tests/system/run_pic.py", "--cpus", "1", "2", "--modes", "forge", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }

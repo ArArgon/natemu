@@ -1,6 +1,6 @@
 //! EL0 sampler (`profile` builds; docs/restructure/el0-sampler-plan.md section 3, [`natemu_abi::sample`]): the host rings
 //! each vCPU's sample bell (an SPI of its own, its INTID in `Head::bell`); a bell taken from generated code writes one record
-//! to the vCPU's ring and resumes it ([`sample`], `execution::interrupted`): no bank, no stop, no arm. A bell taken in a wait
+//! to the vCPU's ring and resumes it ([`sample`], `execution::interrupted`): no bank, no stop, no tail. A bell taken in a wait
 //! is only counted ([`wfi`], [`bells_only`], `events::acknowledge`), so it neither wakes the vCPU nor shifts halt polling.
 //! The decisions (where a sample is, what a wait does with a bell) are `natemu_abi::sample`'s, unit-tested there; this
 //! module gives them the cache, guest RAM and the GIC's registers. Without the feature [`Bells`] has no bell and every

@@ -9,19 +9,20 @@
 //! global area shared by all vCPUs: its bits in the code-page and writable masks,
 //! the invalidation records it posts to and drains, and its shadow-reset counter.
 //! Every global update is an atomic read-modify-write (SeqCst). The code area's head
-//! holds the slot and the dispatcher (`gates.S` `dispatch_template`), which probes L1 directly. A precise stop arms
-//! the interrupted block by patching its exits to [`STOP_WORD`] ([`arm`], [`disarm`]). Blocks and L1 are this
-//! vCPU's own (its code area is backed by its own memory), so a patch stops no other vCPU.
+//! holds the slot, the tail slot and the dispatcher (`gates.S` `dispatch_template`), which probes L1 directly. A precise
+//! stop runs the rest of the interrupted block from a copy whose exits are [`STOP_WORD`] ([`tail`]): no placed code is
+//! patched for it. Blocks and L1 are this vCPU's own (its code area is backed by its own memory).
 use super::*;
 use core::mem::align_of;
 use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use natemu_abi::code_object::{Header, Reloc, Site};
 pub use natemu_abi::execution::cache::{
-    ARMED, Block, CODE_VA, DEAD, DISPATCH, DISPATCH_MISS, FLUSH, GLOBAL, GUARDED, GUARD_LEAD,
-    INBOUND, INSTANCE, LARGE, LEAF_DIRTY, LOCAL_INBOUND, MAX_VCPUS, OFF0, OFF1, PAGES, PIC, PIC_LEAD,
-    PIC_TEST_AND, PIC_TEST_BODY, PIC_TEST_FORGE, PIC_TEST_FORGE_HALF, PIC_TEST_FORGE_NONCANONICAL,
-    PIC_TEST_STR, PIC_TEST_SVC, RELOCATABLE, REUSE_CHECK, REUSE_OFF, SHADOWS, STEP, DROPS, DROP_SLOTS,
-    STI_FIRST, SYSTEM, TRANSLATION, UNSHAREABLE, head_pc, is_dispatch_pc, store,
+    Block, CODE_VA, DEAD, DISPATCH, DISPATCH_MISS, FLUSH, GLOBAL,
+    GUARDED, GUARD_LEAD, INBOUND, INSTANCE, LARGE, LEAF_DIRTY, LOCAL_INBOUND, MAX_VCPUS, OFF0,
+    OFF1, PAGES, PIC, PIC_LEAD, PIC_TEST_AND, PIC_TEST_BODY, PIC_TEST_FORGE, PIC_TEST_FORGE_HALF,
+    PIC_TEST_FORGE_NONCANONICAL, PIC_TEST_STR, PIC_TEST_SVC, RELOCATABLE, REUSE_CHECK, REUSE_OFF,
+    SHADOWS, STEP, DROPS, DROP_SLOTS, STI_FIRST, SYSTEM, TAIL_FLAG, TRANSLATION, UNSHAREABLE,
+    head_pc, is_dispatch_pc, store,
 };
 use natemu_abi::execution::cache::{MAX_RELOCS, RELOCS_SHIFT};
 use natemu_abi::execution::{
@@ -262,6 +263,8 @@ fn in_hot(b: &Block, x: u64) -> bool {
 
 /// A placed block's access sites (they follow its record), sorted by native offset (checked by the host).
 pub fn sites(b: &Block) -> &'static [Site] {
+    // (The tail's are its origin's: the same offsets.)
+    let b = if b.flags & TAIL_FLAG != 0 { tail_origin(b) } else { b };
     let at = (b as *const Block).wrapping_add(1).cast::<Site>();
     unsafe { core::slice::from_raw_parts(at, b.sites_count as usize) }
 }
@@ -296,6 +299,13 @@ fn block_ptr(n: usize) -> *mut Block {
 }
 pub(crate) fn block(n: usize) -> &'static Block {
     unsafe { &*block_ptr(n) }
+}
+/// The flush test reuses the retired origin's record for an absolute block with no recovery sites.
+/// Reset leaves the old index accessible until the next placement.
+pub fn replace_retired_test_origin(n: usize) {
+    debug_assert_eq!(control().blocks, 0);
+    let b = block_ptr(n);
+    unsafe { ((*b).flags, (*b).rip, (*b).sites_count) = (0, 0, 0) };
 }
 /// The single-step block's record (zero, so holding no code, until the first step).
 fn step_block() -> &'static Block {
@@ -416,6 +426,8 @@ fn hash(rip: u64, context: u64) -> usize {
 pub fn reset() {
     let c = control();
     c.seg.reset(area::HEAD_BYTES as u64);
+    // (No tail outlives its origin's record.)
+    unsafe { (*lookup_area::<Block>(area::TAIL_RECORD)).flags = 0 };
     for (p, used) in c.peak.iter_mut().zip([c.code_used, c.meta_used, c.blocks]) {
         *p = (*p).max(used);
     }
@@ -910,7 +922,7 @@ pub fn fill_l1(rip: u64, n: usize) {
     };
     let t = control().l1_table as usize;
     // (PIC study test [`PIC_TEST_SVC`]: none, so every computed exit and checked link enters the resident, which then
-    // enters blocks armed after their links are made.)
+    // enters blocks in a tail after their links are made.)
     if control().l1_contexts[t] != context || control().pic_test == PIC_TEST_SVC {
         #[cfg(feature = "dispatch-study")]
         {
@@ -1165,7 +1177,7 @@ pub fn tlb(global: bool) -> Option<u64> {
             c.cr3_loads += 1;
             let disabled = low_cr3_disabled(c);
             c.low_cr3
-                .on_cr3_load(cntvct_el0, c.cr3_loads, disabled, c.armed == 0)
+                .on_cr3_load(cntvct_el0, c.cr3_loads, disabled, true)
         };
         if entered {
             enter_low_cr3();
@@ -1806,7 +1818,7 @@ pub fn plain_cr3_ok() -> bool {
         let c = control();
         let disabled = low_cr3_disabled(c);
         c.low_cr3
-            .evaluate(cntvct_el0, c.cr3_loads, disabled, c.armed == 0)
+            .evaluate(cntvct_el0, c.cr3_loads, disabled, true)
     };
     if entered {
         enter_low_cr3();
@@ -2887,82 +2899,118 @@ fn point_probes(code: u64, sites: impl Iterator<Item = Site>, context: u64) {
         unsafe { ((area::CODE_WRITE_VA + at + 4) as *mut u32).write_volatile(probe::branch_word(at + 4, i)) };
     }
 }
-/// Arms a precise stop in `b` (the block the doorbell interrupted; live, or the step block): every exit's word (each
-/// link point's first word, linked or not, and the computed exit's `b`) becomes [`STOP_WORD`], recorded with its word
-/// for [`disarm`]. Every path out of a block passes one of them or enters the resident (`svc`, a stub, an abort):
-/// branches inside a block go forward and none enters a link point after its first word (admission). False (nothing
-/// patched) when a stop is armed already: every resident entry disarms first, so a second arm is a resident bug.
-pub fn arm(b: &Block) -> bool {
-    arm_words(b, true)
+/// The tail's record ([`area::TAIL_RECORD`]; flags 0, holding no code, until the first tail and after a flush).
+fn tail_block() -> &'static Block {
+    unsafe { &*lookup_area::<Block>(area::TAIL_RECORD) }
 }
-/// PIC study stage 2 test ([`area::PIC_TEST_SVC`]): [`arm`]'s words of `b` but only the `svc` words of its links there;
-/// false if none (nothing armed).
-pub fn arm_svc(b: &Block) -> bool {
-    arm_words(b, false) && control().armed != 0
-}
-fn arm_words(b: &Block, all: bool) -> bool {
-    let c = control();
-    if c.armed != 0 {
-        return false;
-    }
-    // PIC study stage 2: a link point linked in its `svc` word ([`link`]) is left there too, by code interrupted after the
-    // point's first word: that word is armed as well.
-    let base = u64::from(b.code);
-    let svc = |p: &LinkPoint| {
-        let at = svc_slot(b, p);
-        (word(base + at) != pic::SVC_LINK).then_some(at as u32)
-    };
-    let points = b.links.iter().filter(|p| p.offset != 0);
-    let exits = points
-        .clone()
-        .map(|p| p.offset)
-        .filter(|_| all)
-        .chain(points.filter_map(svc))
-        .chain((all && b.dispatch_exit != 0).then_some(b.dispatch_exit));
-    for offset in exits {
-        let at = u64::from(b.code) + u64::from(offset);
-        // (Hot/cold: a split block's exit word and its trampoline both: code resumed in its whole code passes the first.)
-        let t = link_at(b, u64::from(offset));
-        for at in [at, t].into_iter().take(if t == at { 1 } else { 2 }) {
-            c.armed_words[c.armed as usize] = [at as u32, word(at)];
-            c.armed += 1;
-            unsafe { ((area::CODE_WRITE_VA + at) as *mut u32).write_volatile(STOP_WORD) };
-        }
-    }
-    synchronize_words(c);
-    true
-}
-/// Restores the words [`arm`] patched (each must still hold [`STOP_WORD`]) and empties the record: at every resident
-/// entry from generated code, before anything reads or rewrites code. Returns the restored code-area offsets (the
-/// first `n`), or `None` (nothing restored) when the record is malformed.
-pub fn disarm() -> Option<([u32; ARMED], usize)> {
-    let c = control();
-    let n = c.armed as usize;
-    let mut at = [0; ARMED];
-    if n == 0 {
-        return Some((at, 0));
-    }
-    let words = c.armed_words.get(..n)?;
-    if words.iter().any(|&[o, _]| {
-        u64::from(o) >= c.code_bytes || o % 4 != 0 || word(u64::from(o)) != STOP_WORD
-    }) {
+/// Shared-code plan section 5, the private tail: copies `b` (the block a doorbell interrupted, or a resume found a stop
+/// still wanted in; dead ones too: their code is intact until the flush) into [`area::TAIL`] in `b`'s region's head alias
+/// and files the tail's record ([`TAIL_FLAG`]: `b`'s with its code there, no hot copy and no guard stub). With `all`,
+/// every exit word of the copy is [`STOP_WORD`]: each link point's first word and its `svc` word (linked or not: a
+/// doorbell inside a RIP move resumes past the first word) and the computed exit's `b`; else (the PIC study's stage 2
+/// test, [`area::PIC_TEST_SVC`]) only the `svc` words, and only if one of them is linked (`None` otherwise). Every other
+/// word is [`natemu_abi::execution::tail_word`] of its word in `b`'s code: a branch or address to a word of the code
+/// moves with it, one to the hot copy goes to the word it stands for in the tail (a probing split stub's `adr x0`, the
+/// run end's return), one to the head is re-encoded. Every path out of a block passes an exit word or enters the resident
+/// (branches inside a block go forward and none enters a link point after its first word: admission), so the copy runs
+/// from any word of `b` to its next exit and stops there, or enters the resident. Nothing of `b` is patched; the next
+/// tail overwrites the slot. `None` (no tail): a step block or tail, a record without code, active `store_test`, or a word
+/// with no moved form.
+pub fn tail(b: &Block, all: bool) -> Option<&'static Block> {
+    use natemu_abi::execution::cache::tail as count;
+    if b.flags & (STEP | TAIL_FLAG | SYSTEM | INSTANCE) != 0
+        || b.code_size == 0
+        || b.code_size as usize > area::TAIL_BYTES
+        || control().store_test != 0
+    {
         return None;
     }
-    for (i, &[o, original]) in words.iter().enumerate() {
-        at[i] = o;
-        unsafe { ((area::CODE_WRITE_VA + u64::from(o)) as *mut u32).write_volatile(original) };
+    if all && matches!(control().stop_test, area::STOP_TEST_STEP | area::STOP_TEST_FP) {
+        control().tails[count::REFUSED] += 1;
+        return None;
     }
-    synchronize_words(c);
-    c.armed = 0;
-    Some((at, n))
+    let (code, size) = (u64::from(b.code), u64::from(b.code_size));
+    let to = area::head_at(code, area::TAIL as u64);
+    let points = || b.links.iter().filter(|p| p.offset != 0);
+    let svc_linked = points().any(|p| linked_svc(b, p));
+    if !all && !svc_linked {
+        return None;
+    }
+    let stop = |o: u64| {
+        points().any(|p| (all && u64::from(p.offset) == o) || svc_slot(b, p) == o)
+            || (all && b.dispatch_exit != 0 && u64::from(b.dispatch_exit) == o)
+    };
+    // (A word of the hot copy: the code word it stands for, a trampoline its exit word.)
+    let map = |t: u64| {
+        if t >= code && t < code + size {
+            to + (t - code)
+        } else if in_hot(b, t) {
+            to + native_offset(b, area::CODE_VA + t)
+        } else {
+            t
+        }
+    };
+    for o in (0..size).step_by(4) {
+        let w = if stop(o) {
+            STOP_WORD
+        } else {
+            match natemu_abi::execution::tail_word(word(code + o), code + o, to + o, map, || {
+                o + 8 <= size && stub_return(b, o + 4).is_some()
+            }) {
+                Some(w) => w,
+                None => {
+                    control().tails[count::REFUSED] += 1;
+                    return None;
+                }
+            }
+        };
+        unsafe { ((area::TAIL_WRITE_VA + o) as *mut u32).write_volatile(w) };
+    }
+    synchronize_code(area::TAIL_WRITE_VA, area::CODE_VA + to, size as usize);
+    let mut r = *b;
+    (r.code, r.hot, r.hot_size, r.hot_body, r.patch) = (to as u32, 0, 0, 0, [0; MAX_LINK_POINTS]);
+    r.flags = b.flags & !(RELOCATABLE | GUARDED | MAX_RELOCS << RELOCS_SHIFT) | TAIL_FLAG;
+    let run = run_tested(b);
+    let split = sites(b).iter().any(|s| {
+        s.kind == natemu_abi::code_object::kind::SPLIT && probe_branch(code + u64::from(s.native_offset) + 4)
+    });
+    let c = control();
+    c.tail_origin = b as *const Block as u64;
+    c.tails[count::BUILT] += 1;
+    c.tails[count::DEAD] += u64::from(b.flags & DEAD != 0);
+    c.tails[count::REP] += u64::from(b.rep_exits != 0);
+    c.tails[count::RUN] += u64::from(run);
+    c.tails[count::SVC_LINKED] += u64::from(svc_linked);
+    c.tails[count::SPLIT] += u64::from(split);
+    unsafe {
+        let at = lookup_area::<Block>(area::TAIL_RECORD);
+        at.write(r);
+        Some(&*at)
+    }
 }
-/// The armed record's words become visible to instruction fetch (one barrier pair for all of them).
-fn synchronize_words(c: &Control) {
-    synchronize_offsets(c.armed_words[..c.armed as usize].iter().map(|&[o, _]| u64::from(o)));
+/// The tail and a probing split stub: at native offset `offset` of `b`, the stub's second word (`b` to its probe), whose
+/// first (`adr x0, R`) has run: R's native offset in `b` (R in its code or its hot copy), which x0 holds.
+pub fn stub_return(b: &Block, offset: u64) -> Option<u64> {
+    use natemu_abi::execution::probe;
+    let (code, at) = (u64::from(b.code), offset.checked_sub(4)?);
+    sites(b).iter().find(|s| s.kind == natemu_abi::code_object::kind::SPLIT && u64::from(s.native_offset) == at)?;
+    let r = probe::adr_x0_target(word(code + at), code + at).filter(|_| probe_branch(code + offset))?;
+    Some(native_offset(b, area::CODE_VA + r))
+}
+/// The record the tail `t` ([`TAIL_FLAG`]) was copied from.
+pub fn tail_origin(t: &Block) -> &'static Block {
+    debug_assert!(t.flags & TAIL_FLAG != 0);
+    unsafe { &*(control().tail_origin as *const Block) }
+}
+/// Native address `pc` lies in the active tail's executable region alias.
+pub fn in_tail(pc: u64) -> bool {
+    let t = tail_block();
+    t.flags & TAIL_FLAG != 0
+        && pc.checked_sub(t.code_va()).is_some_and(|o| o < u64::from(t.code_size))
 }
 /// Words written through the writable alias at code-area `offsets` (in any order; the iterator is walked twice) become visible
 /// to instruction fetch: every line cleaned, one barrier, every line invalidated, a barrier and `isb`. The one place a batch of
-/// word writes is synchronized (arming and disarming a stop, relinking); the CTR_EL0 shortcuts are [`clean_pou`],
+/// word writes is synchronized (relinking); the CTR_EL0 shortcuts are [`clean_pou`],
 /// [`clean_barrier`] and [`invalidate_pou`].
 fn synchronize_offsets(offsets: impl Iterator<Item = u64> + Clone) {
     let ctr = control().ctr_el0;
@@ -2982,6 +3030,10 @@ fn unlinked(b: &Block, p: &LinkPoint) -> bool {
     word(link_at(b, u64::from(p.offset))) == admitted_at(b, p)
         && word(base + u64::from(p.offset)) == p.word
         && word(base + svc_slot(b, p)) == pic::SVC_LINK
+}
+/// PIC study stage 2: link point `p` of `b` is linked in its `svc` word ([`link`]).
+pub fn linked_svc(b: &Block, p: &LinkPoint) -> bool {
+    word(u64::from(b.code) + svc_slot(b, p)) != pic::SVC_LINK
 }
 /// PIC study stage 2: the native offset in block `b` of link point `p`'s `svc` word ([`pic::svc_slot`]).
 pub fn svc_slot(b: &Block, p: &LinkPoint) -> u64 {
@@ -4293,10 +4345,6 @@ fn drop_suspended() -> u64 {
 #[cfg(not(feature = "pic-count"))]
 fn relink(n: usize, was_global: bool) {
     let p = crate::perf::enter(crate::perf::RELINK);
-    if control().armed != 0 {
-        // (Every resident entry disarms first: a stop word could be overwritten here.)
-        crate::execution::halt_native([n as u64, control().armed, 0], natemu_abi::execution::stop::BAD_LINK)
-    }
     let global = block(n).flags & GLOBAL != 0;
     let plain_cr3 = plain_cr3_ok();
     let checked_now = control().link_form_plain == 0 && !global && !plain_cr3;
@@ -4402,12 +4450,18 @@ pub fn links_restored() -> bool {
     })
 }
 
-/// The block whose code holds native address `pc` (the single-step block in the slot, or a cache block, dead ones too;
-/// never the head's dispatcher or L1).
+/// The block whose code holds native address `pc` (the single-step block in the slot, the tail's record in the tail slot,
+/// or a cache block, dead ones too; never the head's dispatcher or L1).
 pub fn block_at(pc: u64) -> Option<&'static Block> {
     if let Some(offset) = pc.checked_sub(SLOT_VA).filter(|&o| o < SLOT_BYTES as u64) {
         let b = step_block();
         return (b.flags & STEP != 0 && offset < u64::from(b.code_size)).then_some(b);
+    }
+    if area::head_pc(pc)
+        .checked_sub(area::TAIL_VA)
+        .is_some_and(|o| o < area::TAIL_BYTES as u64)
+    {
+        return in_tail(pc).then(tail_block);
     }
     let offset = pc.checked_sub(area::CODE_VA).filter(|&o| o < area::ROW_BYTES)?;
     if area::in_region(offset) < area::region_start(area::region(offset)) {

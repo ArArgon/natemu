@@ -111,7 +111,7 @@ pub(super) fn hit(mut s: State, f: &NativeFrame, b: &Block, site: &Site, elr: u6
     unsafe {
         resume(
             &s,
-            &raw const (*shared()).captured,
+            &raw mut (*shared()).captured,
             elr,
             spsr | SPSR_SS | SPSR_I,
         )
@@ -125,7 +125,7 @@ pub(super) fn stepped(elr: u64, spsr: u64) -> ! {
     unsafe {
         resume(
             &s,
-            &raw const (*shared()).captured,
+            &raw mut (*shared()).captured,
             elr,
             spsr & !(SPSR_SS | SPSR_I),
         )

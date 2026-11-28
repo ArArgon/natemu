@@ -2462,11 +2462,13 @@ def run(a, prog, extra, host=None, runtime=None, tag='', check=True, page_mode=N
             problems.append(f"cpu{v} page record disagreed {pg.get('disagree', 0)} times, want {'at least ' if extra else ''}{PAGE_FORCED_COUNTS[short]}")
         if pmode == 'on' and not extra and tag != '-ps':
             problems += [f'cpu{v} page {f} = {pg.get(f, 0)}, want at least {m}' for f, m in PAGE_ON_COUNTS.get(short, {}).items() if pg.get(f, 0) < m]
-        if not extra and os.environ.get('NATEMU_WRITABLE_ON_READ') != 'off':
+        # (The stop tests, NATEMU_STOP_TEST, kill blocks and run them by steps: the cost counters are not the programs'.)
+        stop_test = bool(os.environ.get('NATEMU_STOP_TEST'))
+        if not extra and os.environ.get('NATEMU_WRITABLE_ON_READ') != 'off' and not stop_test:
             problems += [f"cpu{v} {f} = {c['stats'].get(f)}, want exactly {m}" for f, m in STAT_EXACT.get(short, {}).items() if c['stats'].get(f) != m]
         elif not extra and short in ('fa-rw', 'fa-ro') and not c['stats'].get('upgrades'):
             problems.append('cpu%d no upgrade abort with NATEMU_WRITABLE_ON_READ=off (the switch is ignored)' % v)
-        if not extra and os.environ.get('NATEMU_MISS_FAST') != 'off' and not os.environ.get('NATEMU_PIC_TEST'):
+        if not extra and os.environ.get('NATEMU_MISS_FAST') != 'off' and not os.environ.get('NATEMU_PIC_TEST') and not stop_test:
             taken, declined = fm.get('taken', 0), fm.get('declined', {})
             if taken < FAST_TAKEN.get(short, 0):
                 problems.append(f'cpu{v} fast miss path took {taken}, want at least {FAST_TAKEN[short]}')
@@ -3088,7 +3090,7 @@ def main():
                             if hits[0] < 1 or hits[1] < 1 or shared[0] != RV3 or shared[1] != RV1 or (shared[2] & TRANSLATION_FLAG) == 0 or shared[3] < 1:
                                 problems.append(f'cpu{v} store-pic watch_hits={hits} shared={[hex(x) for x in shared]} (want RV1/RV3 hits >= 1 and shared TRANSLATION entry)')
                 # D8 Region-3 runtime proof (`regions-guard`): guarded miss in region 3, far checked edge S3 -> T0 (K=1 vs K=16), and split probe in region 3.
-                if out and name == 'regions-guard':
+                if out and name == 'regions-guard' and not check and not os.environ.get('NATEMU_PIC_TEST') and not os.environ.get('NATEMU_STOP_TEST'):
                     d0 = P.SYS_D(0)
                     c = out['cpus'][0]
                     k1 = c['stats']['k1']
@@ -3135,7 +3137,7 @@ def main():
                         if lt16 != lt1 or not (0 <= dm16 - dm1 <= 1) or not (0 <= fm16 - fm1 <= 1) or r14_16 - r14_1 != 15:
                             problems.append(f"regions-guard K=16 vs K=1: r3_linker_traps {lt1}->{lt16}, dispatch_misses {dm1}->{dm16}, fast_miss {fm1}->{fm16}, r14 {r14_1}->{r14_16}")
                 # Multi-region low-CR3 demotion (`regions-low-cr3`): dedicated checker.
-                if out and name == 'regions-low-cr3':
+                if out and name == 'regions-low-cr3' and not check and not os.environ.get('NATEMU_PIC_TEST') and not os.environ.get('NATEMU_STOP_TEST'):
                     d0 = P.SYS_D(0)
                     c = out['cpus'][0]
                     k1 = c['stats']['k1']

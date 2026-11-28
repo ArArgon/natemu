@@ -80,7 +80,7 @@ unsafe extern "C" fn runtime_main() -> ! {
         if back & natemu_abi::FPTRAPS_MASK != natemu_abi::FPTRAPS_MASK {
             stop(PANIC, natemu_abi::FPTRAPS_DETAIL);
         }
-        if ptr::read_volatile(&raw const (*s).mode) == natemu_abi::execution::MODE {
+        if natemu_abi::execution::mode_accepted(ptr::read_volatile(&raw const (*s).mode)) {
             execution::start();
         }
         stop(REJECTED, 11);
@@ -93,7 +93,9 @@ unsafe extern "C" fn finish(frame: *const NativeFrame, fault: u64, esr: u64, far
         let s = shared();
         // EL0 sampler (`profile` builds; nothing otherwise): when this trip out of generated code began, as early as Rust
         // can. Only in execution mode, whose private tables map the study part.
-        if cfg!(feature = "profile") && ptr::read_volatile(&raw const (*s).mode) == natemu_abi::execution::MODE {
+        if cfg!(feature = "profile")
+            && natemu_abi::execution::mode_accepted(ptr::read_volatile(&raw const (*s).mode))
+        {
             bell::left();
         }
         // Perf chunk 22: a literal exit or a dispatcher miss is served from the gate's frame alone (`linker`, `missed`);
@@ -102,7 +104,7 @@ unsafe extern "C" fn finish(frame: *const NativeFrame, fault: u64, esr: u64, far
         if !(fault == 1 && execution::frame_only(esr)) {
             copy_frame(&raw mut (*s).captured, frame);
         }
-        if ptr::read_volatile(&raw const (*s).mode) == natemu_abi::execution::MODE {
+        if natemu_abi::execution::mode_accepted(ptr::read_volatile(&raw const (*s).mode)) {
             execution::returned(frame as *mut NativeFrame, fault, esr, far, elr);
         }
         stop(PANIC, 11);
