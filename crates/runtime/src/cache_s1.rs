@@ -699,11 +699,13 @@ pub fn current_at_in<'a>(
     None
 }
 
-/// Checks `REMAP_INDEX` ways (clearing a matched way) and, when `overflowed` is true and no way matched,
-/// scans `index` backwards for a live ready executable block at `(rip, context)` whose `source_gpa[0] != gpa0 & !0xfff`.
+/// Checks `REMAP_INDEX` ways (never clearing live ways, preserving the invariant that every live `INDEX`
+/// record is either resident in `REMAP_INDEX` or covered by `REMAP_OVERFLOW == 1`) and, when `overflowed` is
+/// true and no way matched, scans `index` backwards for a live ready executable block at `(rip, context)` whose
+/// `source_gpa[0] != gpa0 & !0xfff`.
 #[allow(clippy::too_many_arguments)]
 pub fn remap_check_in<'a>(
-    ways: &mut [u32],
+    ways: &[u32],
     overflowed: bool,
     index: &[u32],
     rip: u64,
@@ -726,13 +728,11 @@ pub fn remap_check_in<'a>(
             && b.source_gpa[0] != page0
             && gens_live_in(gens, b, gen_wrapped)
     };
-    for slot in ways.iter_mut() {
-        let cur = *slot;
+    for &cur in ways {
         if cur == 0 || (u64::from(cur) << 4) >= meta_used {
             continue;
         }
         if is_remapped(block_by_id(cur)) {
-            *slot = 0;
             return true;
         }
     }

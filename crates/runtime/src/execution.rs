@@ -2862,26 +2862,27 @@ unsafe fn enter(s: &mut State, block: &Block) -> ! {
         pc = test_entry;
     }
     if code.flags & cache::PIC != 0 {
-        let test = match cache::control().pic_test {
-            _ if cache::control().stop_test == area::STOP_TEST_REP_ENTRY && code.starts_with_rep() => cache::PIC_TEST_AND,
+        let (pic_test, stop_test) = {
+            let c = cache::control();
+            (c.pic_test, c.stop_test)
+        };
+        let test = match pic_test {
+            _ if stop_test == area::STOP_TEST_REP_ENTRY && code.starts_with_rep() => cache::PIC_TEST_AND,
             t if s.blocks % 2 == 0 => t,
             _ => 0,
         };
         // (Forged in the run's first entries only: the programs then run clean, their values exact again.)
-        let forges = &mut cache::control().pic_forged;
         let test = match test {
             cache::PIC_TEST_FORGE
             | cache::PIC_TEST_FORGE_NONCANONICAL
-            | cache::PIC_TEST_FORGE_HALF
-                if *forges >= natemu_abi::execution::cache::PIC_FORGES =>
-            {
-                0
-            }
-            cache::PIC_TEST_FORGE
-            | cache::PIC_TEST_FORGE_NONCANONICAL
             | cache::PIC_TEST_FORGE_HALF => {
-                *forges += 1;
-                test
+                let c = cache::control();
+                if c.pic_forged >= natemu_abi::execution::cache::PIC_FORGES {
+                    0
+                } else {
+                    c.pic_forged += 1;
+                    test
+                }
             }
             t => t,
         };

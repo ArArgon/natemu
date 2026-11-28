@@ -151,7 +151,9 @@ fn install(s: &State, region: u64, t: &paging::Translation, batch: &mut [Fill], 
         Err(shadow::Error::Noncanonical) => return,
         Err(_) => halt(s, stop::SHADOW),
     }
-    let counts = &mut cache::control().fault_around_counts;
+    let mut written = 0u64;
+    let mut writable = 0u64;
+    let mut large = 0u64;
     for (e, &gpa) in batch.iter().zip(gpas) {
         if !e.written {
             continue;
@@ -159,12 +161,18 @@ fn install(s: &State, region: u64, t: &paging::Translation, batch: &mut [Fill], 
         let va = region + 4096 * u64::from(e.index);
         if e.writable {
             cache::writable_installed(user, va, gpa);
-            counts[count::WRITABLE] += 1;
+            writable += 1;
         }
-        counts[if user { count::USER } else { count::SUPERVISOR }] += 1;
+        written += 1;
         if t.leaf_bytes != 4096 {
-            counts[count::LARGE] += 1;
+            large += 1;
         }
         crate::study::installed(user, va, e.writable, e.global);
+    }
+    if written != 0 {
+        let counts = &mut cache::control().fault_around_counts;
+        counts[count::WRITABLE] += writable;
+        counts[if user { count::USER } else { count::SUPERVISOR }] += written;
+        counts[count::LARGE] += large;
     }
 }

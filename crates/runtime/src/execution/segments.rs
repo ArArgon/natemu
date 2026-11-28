@@ -461,13 +461,16 @@ pub(super) fn pages(
                 cache::control().speculation_barriers != 0,
             ) {
                 Ok(t) => {
-                    let c = cache::control();
                     // A UC access made since the last boundary (an instruction run alone, or the resident's own) is
                     // globally visible before this one, whatever this one's type.
-                    let owed = c.uncached_count != 0 || c.uncached_fence != 0;
+                    let owed = {
+                        let c = cache::control();
+                        c.uncached_count != 0 || c.uncached_fence != 0
+                    };
                     let uncached = super::mmio::ram(t.gpa)
                         && cpu::memory_type(msrs(), t.gpa, t.pat) == cpu::memory_type::UC;
                     if uncached {
+                        let c = cache::control();
                         (c.uncached_fence, c.uncached_resident) = (1, c.uncached_resident + 1);
                     }
                     if owed || uncached {

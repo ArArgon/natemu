@@ -389,7 +389,7 @@ fn remap_check(rip: u64, context: u64, gpa0: u64) -> bool {
         let c = control();
         (c.meta_used, c.blocks as usize, c.gen_wrapped)
     };
-    let ways = unsafe { core::slice::from_raw_parts_mut(remap_index(base), area::REMAP_INDEX_WAYS) };
+    let ways = unsafe { core::slice::from_raw_parts(remap_index(base), area::REMAP_INDEX_WAYS) };
     let idx = unsafe { core::slice::from_raw_parts(index(0), blocks) };
     crate::cache_s1::remap_check_in(
         ways,
@@ -2428,26 +2428,31 @@ fn checked_set(t: &Block, rip: u64) -> *mut [u64; 2] {
 /// fills is scanned (each such entry is listed: a translation is never [`GLOBAL`]). The filters only grow until a CR3 load,
 /// a global flush or a reset, which empties every such entry.
 fn tl1_invalidate(address: u64) {
-    let c = control();
-    if c.tl1_any == 0 {
+    if control().tl1_any == 0 {
         return;
     }
     let page = address >> 12;
     let r = address >> 21;
     let (w, bit) = region(r);
     let on_page = unsafe { tl1_word(page).read() } & tl1_bit(page) != 0;
-    let in_region = c.tl1_regions[w] & bit != 0;
-    if !on_page && !in_region {
-        return;
-    }
-    c.tl1_scans += 1;
+    let (in_region, l1_contexts, l1_listed) = {
+        let c = control();
+        let in_region = c.tl1_regions[w] & bit != 0;
+        if !on_page && !in_region {
+            return;
+        }
+        c.tl1_scans += 1;
+        (in_region, c.l1_contexts, c.l1_listed)
+    };
+    let mut scanned = 0u64;
+    let mut emptied = 0u64;
     for t in 0..area::L1_TABLES {
-        if c.l1_contexts[t] == area::NO_CONTEXT {
+        if l1_contexts[t] == area::NO_CONTEXT {
             continue;
         }
-        for k in 0..c.l1_listed[t] as usize {
+        for k in 0..l1_listed[t] as usize {
             let i = unsafe { l1_list(t, k).read() } as usize;
-            c.tl1_scanned += 1;
+            scanned += 1;
             let owner = l1_block(t, i);
             if owner == 0 {
                 continue;
@@ -2461,9 +2466,14 @@ fn tl1_invalidate(address: u64) {
             let touches = on_page && (tag >> 12 == page || last >> 12 == page) || in_region && (tag >> 21 == r || last >> 21 == r);
             if touches {
                 empty_l1(t, i);
-                c.tl1_emptied += 1;
+                emptied += 1;
             }
         }
+    }
+    if scanned != 0 || emptied != 0 {
+        let c = control();
+        c.tl1_scanned += scanned;
+        c.tl1_emptied += emptied;
     }
 }
 /// The filter word and bit of linear page `page` ([`area::TL1_PAGES`]).
@@ -4280,11 +4290,14 @@ fn unlink_outbound(id: u32) -> Option<u64> {
 /// Restores every linked point's original word and drops every record (the invalidation of all blocks at a flush).
 /// `None` if a record does not describe its word (it is not left as is).
 pub fn unlink_all() -> Option<u64> {
-    let c = control();
-    for i in 0..c.links as usize {
+    let (links, links_susp) = {
+        let c = control();
+        (c.links, c.links_susp)
+    };
+    for i in 0..links as usize {
         let r = unsafe { record(i).read() };
         // (Suspended records' words are restored already.)
-        if i as u64 >= c.links_susp {
+        if i as u64 >= links_susp {
             unlink(r)?;
         }
         if listed(&r) {
@@ -4292,9 +4305,11 @@ pub fn unlink_all() -> Option<u64> {
         }
         unsafe { *out_slot(&r) = 0 };
     }
-    let n = c.links - c.links_susp;
-    (c.links, c.links_susp, c.links_cr3, c.links_tlb, c.links_local) = (0, 0, 0, 0, 0);
-    Some(n)
+    {
+        let c = control();
+        (c.links, c.links_susp, c.links_cr3, c.links_tlb, c.links_local) = (0, 0, 0, 0, 0);
+    }
+    Some(links - links_susp)
 }
 /// Restores the original word of the link point `r` describes, if it holds the branch `r` says, and makes it visible.
 fn unlink(r: LinkRecord) -> Option<()> {
@@ -4533,15 +4548,18 @@ fn cut_with(doomed: impl Iterator<Item = u32>, dead: bool, set_block_dead: bool)
 #[track_caller]
 fn check_no_dead_links() {
     let line = u64::from(core::panic::Location::caller().line());
-    let c = control();
-    for i in 0..c.links as usize {
+    let (links, links_susp, links_tlb) = {
+        let c = control();
+        (c.links, c.links_susp, c.links_tlb)
+    };
+    for i in 0..links as usize {
         let r = unsafe { record(i).read() };
         let dead = |id: u32| block_by_id(id).flags & DEAD != 0;
-        let susp = (i as u64) < c.links_susp;
+        let susp = (i as u64) < links_susp;
         let bad = dead(r.source) && !susp
             || r.target & area::CHECKED == 0
                 && (dead(r.target)
-                    || (i as u64) < c.links_tlb && {
+                    || (i as u64) < links_tlb && {
                         let t = block_by_id(r.target);
                         (!susp && !current(t)) || t.flags & INBOUND == 0
                     });
@@ -4825,8 +4843,11 @@ fn relink(id: u32, was_global: bool) {
 #[cfg(not(feature = "pic-count"))]
 fn resume(i: u64, r: LinkRecord, global: bool, follow: &mut u32) {
     list_del(i as usize);
-    let c = control();
-    let last = c.links_susp - 1;
+    let (links_susp, links_cr3) = {
+        let c = control();
+        (c.links_susp, c.links_cr3)
+    };
+    let last = links_susp - 1;
     if last != i {
         unsafe { record(i as usize).write(record(last as usize).read()) };
         list_moved(last, i);
@@ -4834,10 +4855,9 @@ fn resume(i: u64, r: LinkRecord, global: bool, follow: &mut u32) {
             *follow = i as u32 + 1;
         }
     }
-    c.links_susp = last;
     let mut slot = last;
     if global {
-        let end = c.links_cr3 - 1;
+        let end = links_cr3 - 1;
         if end != last {
             unsafe { record(last as usize).write(record(end as usize).read()) };
             list_moved(end, last);
@@ -4845,8 +4865,14 @@ fn resume(i: u64, r: LinkRecord, global: bool, follow: &mut u32) {
                 *follow = last as u32 + 1;
             }
         }
-        c.links_cr3 = end;
         slot = end;
+    }
+    {
+        let c = control();
+        c.links_susp = last;
+        if global {
+            c.links_cr3 = slot;
+        }
     }
     unsafe {
         record(slot as usize).write(LinkRecord {
@@ -5003,9 +5029,8 @@ pub fn writers_cr3() {
 pub fn drop_writable(gpa: u64) -> Result<bool, natemu_abi::shadow::Error> {
     use natemu_abi::writers::{count, drop_page};
     let e = writer_epochs();
-    let c = control();
     if e.lossy() {
-        c.writers[count::LOSSY_RESETS] += 1;
+        control().writers[count::LOSSY_RESETS] += 1;
         return Ok(false);
     }
     let mut failed = None;
@@ -5017,8 +5042,11 @@ pub fn drop_writable(gpa: u64) -> Result<bool, natemu_abi::shadow::Error> {
     if let Some(err) = failed {
         return Err(err);
     }
-    c.writers[count::DROPS] += 1;
-    c.writers[count::UNMAPPED] += n as u64;
+    {
+        let c = control();
+        c.writers[count::DROPS] += 1;
+        c.writers[count::UNMAPPED] += n as u64;
+    }
     // The unmaps' TLB invalidations completed (`dsb ish`) before the bit goes.
     let page = (gpa >> 12) as usize;
     if page < pages() {

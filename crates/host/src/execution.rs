@@ -9103,7 +9103,7 @@ mod tests {
         );
         assert!(
             !remap_check_in(
-                &mut ways,
+                &ways,
                 false,
                 &index,
                 evicted_rip,
@@ -9119,7 +9119,7 @@ mod tests {
         );
         assert!(
             !remap_check_in(
-                &mut ways,
+                &ways,
                 overflowed,
                 &index,
                 evicted_rip,
@@ -9135,7 +9135,7 @@ mod tests {
         );
         assert!(
             remap_check_in(
-                &mut ways,
+                &ways,
                 overflowed,
                 &index,
                 evicted_rip,
@@ -9224,7 +9224,7 @@ mod tests {
         );
         assert!(
             remap_check_in(
-                &mut ways,
+                &ways,
                 remap_overflow_get_in(&overflow, target_set),
                 &stale_index,
                 stale_rip,
@@ -9244,10 +9244,45 @@ mod tests {
         let mut epoch = 1u64;
         let mut global_epoch = 1u64;
         let mut global_flushes = 0u64;
+        let resident_id = 7u32;
+        let resident_rip = rips[0];
+        let resident_before = current_at_in(
+            &mut ways,
+            remap_overflow_get_in(&overflow, target_set),
+            0,
+            resident_rip,
+            context,
+            meta_used,
+            |i| unsafe { &*blocks[i as usize].get() },
+            &gens,
+            0,
+            |cb| cb.checked == epoch || (cb.flags & cache::GLOBAL != 0 && cb.checked >= global_epoch),
+        )
+        .expect("resident block R must be current before global TLB flush");
+        assert!(core::ptr::eq(
+            resident_before,
+            unsafe { &*blocks[resident_id as usize].get() }
+        ));
         tlb_flush_state(true, &mut epoch, &mut global_epoch, &mut global_flushes, &mut overflow);
         assert_eq!((epoch, global_epoch, global_flushes), (2, 2, 1));
         let overflow_after_global_tlb = remap_overflow_get_in(&overflow, target_set);
         assert!(overflow_after_global_tlb, "global TLB flush must preserve REMAP_OVERFLOW");
+        assert!(
+            current_at_in(
+                &mut ways,
+                overflow_after_global_tlb,
+                0,
+                resident_rip,
+                context,
+                meta_used,
+                |i| unsafe { &*blocks[i as usize].get() },
+                &gens,
+                0,
+                |cb| cb.checked == epoch || (cb.flags & cache::GLOBAL != 0 && cb.checked >= global_epoch),
+            )
+            .is_none(),
+            "resident block R must transition to non-current immediately after global TLB flush"
+        );
         assert!(
             current_at_in(
                 &mut ways,
@@ -9277,7 +9312,7 @@ mod tests {
         );
         assert!(
             remap_check_in(
-                &mut ways,
+                &ways,
                 overflow_after_global_tlb,
                 &stale_index,
                 stale_rip,
@@ -9370,7 +9405,7 @@ mod tests {
             assert!(same_overflowed);
             assert!(
                 remap_check_in(
-                    &mut same_ways,
+                    &same_ways,
                     same_overflowed,
                     &same_index,
                     same_rip,
@@ -9401,6 +9436,149 @@ mod tests {
                     },
                 ),
                 "has_lookup_candidate_remap_in must still find surviving id_a via INDEX fallback"
+            );
+        }
+
+        // Lookup-before-insertion first-page remap sequence:
+        // 1. Live block A at (rip, context, gpa0_a) is resident in an overflow-clear set and becomes non-current (INVLPG).
+        // 2. `remap_check_in` at new first frame `gpa0_b` returns true and leaves A in `ways` (not cleared).
+        // 3. Publishing B at (rip, context, gpa0_b) via `remap_record_in` returns true (sets REMAP_OVERFLOW).
+        // 4. Killing B (`BLOCK_DEAD | DEAD`) and running `current_at_in` clears B's way.
+        // 5. Later lookup at a third first frame `gpa0_c`: both `remap_check_in` and `has_lookup_candidate_remap_in`
+        //    still recover A via INDEX fallback.
+        {
+            let mut remap_ways = [0u32; cache::REMAP_INDEX_WAYS];
+            let mut remap_overflow = vec![0u8; cache::REMAP_OVERFLOW_BYTES];
+            let remap_rip = 0x0000_3000_0000_0400u64;
+            let remap_set = remap_set_idx(remap_rip, context);
+            let id_a = 14u32;
+            let id_b = 15u32;
+            let gpa0_a = 4u64 << 12;
+            let gpa0_b = 5u64 << 12;
+            let gpa0_c = 6u64 << 12;
+
+            let mut ba = test_block(remap_rip, gpa0_a, u64::MAX, context, 0, [1, 0], cache::BLOCK_READY);
+            ba.checked = 1;
+            *blocks[id_a as usize].get_mut() = ba;
+            let ba_ref = unsafe { &*blocks[id_a as usize].get() };
+            assert!(!remap_record_in(
+                &mut remap_ways,
+                ba_ref.rip,
+                ba_ref.context,
+                id_a,
+                meta_used,
+                |i| unsafe { &*blocks[i as usize].get() },
+                &gens,
+                0,
+                |cb| cb.checked == 1,
+            ));
+            assert_eq!(remap_ways[0], id_a);
+            assert!(!remap_overflow_get_in(&remap_overflow, remap_set));
+            blocks[id_a as usize].get_mut().checked = 0;
+
+            assert!(
+                remap_check_in(
+                    &remap_ways,
+                    remap_overflow_get_in(&remap_overflow, remap_set),
+                    &[id_a << 4],
+                    remap_rip,
+                    context,
+                    gpa0_b,
+                    meta_used,
+                    |m| m >> 4,
+                    |i| unsafe { &*blocks[i as usize].get() },
+                    &gens,
+                    0,
+                ),
+                "remap_check_in must detect first-frame remap at gpa0_b"
+            );
+            assert_eq!(
+                remap_ways[0], id_a,
+                "read-only remap_check_in must leave live block A in ways"
+            );
+
+            let mut bb = test_block(remap_rip, gpa0_b, u64::MAX, context, 0, [1, 0], cache::BLOCK_READY);
+            bb.checked = 1;
+            *blocks[id_b as usize].get_mut() = bb;
+            let bb_ref = unsafe { &*blocks[id_b as usize].get() };
+            let overflowed = remap_record_in(
+                &mut remap_ways,
+                bb_ref.rip,
+                bb_ref.context,
+                id_b,
+                meta_used,
+                |i| unsafe { &*blocks[i as usize].get() },
+                &gens,
+                0,
+                |cb| cb.checked == 1,
+            );
+            assert!(
+                overflowed,
+                "publishing B over live A at same (rip, context) must return true to set REMAP_OVERFLOW"
+            );
+            remap_overflow_set_in(&mut remap_overflow, remap_set);
+            assert_eq!(remap_ways[0], id_b);
+            assert!(remap_overflow_get_in(&remap_overflow, remap_set));
+
+            {
+                let b_mut = blocks[id_b as usize].get_mut();
+                b_mut.state = cache::BLOCK_DEAD;
+                b_mut.flags |= cache::DEAD;
+            }
+            assert!(
+                current_at_in(
+                    &mut remap_ways,
+                    remap_overflow_get_in(&remap_overflow, remap_set),
+                    0,
+                    remap_rip,
+                    context,
+                    meta_used,
+                    |i| unsafe { &*blocks[i as usize].get() },
+                    &gens,
+                    0,
+                    |cb| cb.checked == 1,
+                )
+                .is_none(),
+                "killed block B must miss current_at_in and clear its way"
+            );
+            assert_eq!(remap_ways[0], 0);
+
+            let remap_index = [id_a << 4, id_b << 4];
+            let remap_overflowed = remap_overflow_get_in(&remap_overflow, remap_set);
+            assert!(remap_overflowed);
+            assert!(
+                remap_check_in(
+                    &remap_ways,
+                    remap_overflowed,
+                    &remap_index,
+                    remap_rip,
+                    context,
+                    gpa0_c,
+                    meta_used,
+                    |m| m >> 4,
+                    |i| unsafe { &*blocks[i as usize].get() },
+                    &gens,
+                    0,
+                ),
+                "remap_check_in at third frame gpa0_c must recover surviving A via INDEX fallback"
+            );
+            assert!(
+                has_lookup_candidate_remap_in(
+                    &remap_ways,
+                    remap_overflowed,
+                    &remap_index,
+                    meta_used,
+                    |m| m >> 4,
+                    |id| {
+                        let b = unsafe { &*blocks[id as usize].get() };
+                        super::runtime_cache_s1::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD)
+                            == cache::BLOCK_READY
+                            && b.flags & (cache::DEAD | cache::TRANSLATION | cache::INTERPRETED) == 0
+                            && b.rip == remap_rip
+                            && b.context == context
+                    },
+                ),
+                "has_lookup_candidate_remap_in must recover surviving A via INDEX fallback"
             );
         }
     }
