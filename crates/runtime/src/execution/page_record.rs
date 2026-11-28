@@ -40,16 +40,19 @@ pub(crate) fn invalidated(address: u64) {
 #[inline(always)]
 fn probe(s: &State, va: u64) -> Option<(u64, u32)> {
     let control = s.cpu.paging()?;
-    let c = cache::control();
+    let (epoch, global_epoch, speculation_barriers) = {
+        let c = cache::control();
+        (c.epoch, c.global_epoch, c.speculation_barriers)
+    };
     let (page, flags, _) = ps::probe(
         table(),
         va,
         control.cpl == 3,
-        c.epoch,
-        c.global_epoch,
+        epoch,
+        global_epoch,
         s.cpu.cr4 & CR4_PGE != 0,
     )?;
-    if c.speculation_barriers != 0 {
+    if speculation_barriers != 0 {
         paging::speculation_barrier();
     }
     Some((page, flags as u32))
@@ -57,19 +60,19 @@ fn probe(s: &State, va: u64) -> Option<(u64, u32)> {
 
 /// The fetch translation of `va` (a revalidation's or a placement's): [`fetch_walk`]'s answer, from the record when it holds one.
 pub(super) fn translation(s: &mut State, va: u64) -> Result<(u64, u32), [u64; 3]> {
-    let c = cache::control();
-    if c.pages == PAGES_OFF {
-        c.page_walks += 1;
+    let pages_mode = cache::control().pages;
+    if pages_mode == PAGES_OFF {
+        cache::control().page_walks += 1;
         return fetch_walk(s, va);
     }
     if let Some(hit) = probe(s, va) {
-        c.page_hits += 1;
-        if c.pages >= PAGES_CHECK {
+        cache::control().page_hits += 1;
+        if pages_mode >= PAGES_CHECK {
             checked(s, va, hit);
         }
         return Ok(hit);
     }
-    c.page_walks += 1;
+    cache::control().page_walks += 1;
     let walked = fetch_walk(s, va);
     if let Ok((gpa, flags)) = walked {
         record(s, va, gpa, flags);
@@ -87,13 +90,16 @@ fn record(s: &State, va: u64, gpa: u64, flags: u32) {
         return;
     }
     let Some(control) = s.cpu.paging() else { return };
-    let c = cache::control();
-    let r = ps::record(va, gpa, u64::from(flags), control.cpl == 3, c.epoch);
+    let (epoch, global_epoch) = {
+        let c = cache::control();
+        (c.epoch, c.global_epoch)
+    };
+    let r = ps::record(va, gpa, u64::from(flags), control.cpl == 3, epoch);
     ps::insert(
         table(),
         r,
-        c.epoch,
-        c.global_epoch,
+        epoch,
+        global_epoch,
         s.cpu.cr4 & CR4_PGE != 0,
     );
 }

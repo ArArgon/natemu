@@ -1345,13 +1345,16 @@ fn shared_fast(
     mut walks: Option<&mut WalkCache>,
     unknown: &mut bool,
 ) -> Option<&'static Block> {
-    let c = cache::control();
-    let check = c.reuse == natemu_abi::execution::cache::REUSE_CHECK;
-    if !(c.reuse == natemu_abi::execution::cache::REUSE_ON || check) || !cache::shares(context) {
+    let (reuse, reuse_fences) = {
+        let c = cache::control();
+        (c.reuse, c.reuse_fences)
+    };
+    let check = reuse == natemu_abi::execution::cache::REUSE_CHECK;
+    if !(reuse == natemu_abi::execution::cache::REUSE_ON || check) || !cache::shares(context) {
         return None;
     }
     let page_fenced = |f| natemu_abi::execution::reuse_fenced(rip & !4095, true, f);
-    if c.reuse_fences.iter().any(|&f| page_fenced(f))
+    if reuse_fences.iter().any(|&f| page_fenced(f))
         || page_fenced([s.stop_at, s.stop_at.wrapping_add(1)])
         || !natemu_abi::execution::canonical(rip)
         || cache::bits32(context) && rip >> 32 != 0
@@ -1436,7 +1439,7 @@ fn shared_fast(
     }
     let entered = cache::shared_at(t, rip, leaves(s, [first, second])).ok();
     if entered.is_some() && !walk {
-        c.page_hits += 1 + u64::from(crosses);
+        cache::control().page_hits += 1 + u64::from(crosses);
     }
     entered
 }

@@ -8897,6 +8897,7 @@ mod tests {
         use super::runtime_cache_s1::{
             current_at_in, has_lookup_candidate_remap_in, lbucket, remap_check_in,
             remap_overflow_get_in, remap_overflow_set_in, remap_record_in, remap_set_idx,
+            tlb_flush_state,
         };
         use std::cell::UnsafeCell;
 
@@ -8946,6 +8947,25 @@ mod tests {
         }
         ways[0] = 0;
         {
+            // Re-recording the exact same live ID updates in place without setting overflow.
+            let b_ref = unsafe { &*blocks[2].get() };
+            let overflowed = remap_record_in(
+                &mut ways,
+                b_ref.rip,
+                b_ref.context,
+                2,
+                meta_used,
+                |i| unsafe { &*blocks[i as usize].get() },
+                &gens,
+                0,
+                |cb| cb.checked == 1,
+            );
+            assert!(!overflowed, "re-recording identical live ID must not set REMAP_OVERFLOW");
+            assert_eq!(ways[0], 0);
+            assert_eq!(ways[1], 2);
+
+            // Replacing a dead same-key record with a new ID updates in place without setting overflow.
+            blocks[2].get_mut().flags |= cache::DEAD;
             let mut b = test_block(rips[1], 1 << 12, u64::MAX, context, 0, [1, 0], cache::BLOCK_READY);
             b.checked = 1;
             *blocks[6].get_mut() = b;
@@ -8961,7 +8981,7 @@ mod tests {
                 0,
                 |cb| cb.checked == 1,
             );
-            assert!(!overflowed);
+            assert!(!overflowed, "replacing an unlive same-key record must not set REMAP_OVERFLOW");
         }
         assert_eq!(ways[0], 0, "early empty way must not duplicate key in later way");
         assert_eq!(ways[1], 6, "existing matching key in later way must be updated in place");
@@ -9219,12 +9239,31 @@ mod tests {
             "overflow INDEX scan must detect frame remap on evicted non-current block"
         );
 
-        // Simulate global TLB flush: all records become non-current while `REMAP_OVERFLOW` is preserved until arena reset.
-        for id in 7u32..=11 {
-            unsafe { (*blocks[id as usize].get()).checked = 0 };
-        }
+        // Production global TLB flush helper: advances epoch/global_epoch while preserving `REMAP_OVERFLOW`
+        // until arena reset, so both `remap_check_in` and `has_lookup_candidate_remap_in` still find evicted records.
+        let mut epoch = 1u64;
+        let mut global_epoch = 1u64;
+        let mut global_flushes = 0u64;
+        tlb_flush_state(true, &mut epoch, &mut global_epoch, &mut global_flushes, &mut overflow);
+        assert_eq!((epoch, global_epoch, global_flushes), (2, 2, 1));
         let overflow_after_global_tlb = remap_overflow_get_in(&overflow, target_set);
         assert!(overflow_after_global_tlb, "global TLB flush must preserve REMAP_OVERFLOW");
+        assert!(
+            current_at_in(
+                &mut ways,
+                overflow_after_global_tlb,
+                0,
+                stale_rip,
+                context,
+                meta_used,
+                |i| unsafe { &*blocks[i as usize].get() },
+                &gens,
+                0,
+                |cb| cb.checked == epoch || (cb.flags & cache::GLOBAL != 0 && cb.checked >= global_epoch),
+            )
+            .is_none(),
+            "post-global-TLB records must be non-current under updated epoch/global_epoch"
+        );
         assert!(
             has_lookup_candidate_remap_in(
                 &ways,
@@ -9252,6 +9291,118 @@ mod tests {
             ),
             "post-global-TLB overflow INDEX scan must still detect frame remap on evicted record"
         );
+
+        // Same-key distinct-live-ID replacement (e.g. another `source_gpa[1]` variant for the same `(rip, context)`):
+        // replacing live `id_a` with distinct live `id_b` must return `true` (setting `REMAP_OVERFLOW`) without duplicating
+        // keys in `ways`; killing `id_b` and clearing its way via `current_at_in` must leave `id_a` discoverable via `INDEX` fallback.
+        {
+            let mut same_ways = [0u32; cache::REMAP_INDEX_WAYS];
+            let mut same_overflow = vec![0u8; cache::REMAP_OVERFLOW_BYTES];
+            let same_rip = 0x0000_2000_0000_0ff8u64;
+            let same_set = remap_set_idx(same_rip, context);
+            let id_a = 12u32;
+            let id_b = 13u32;
+            let gpa0 = 1u64 << 12;
+            let mut ba = test_block(same_rip, gpa0, 2 << 12, context, 0, [1, 1], cache::BLOCK_READY);
+            ba.checked = 1;
+            *blocks[id_a as usize].get_mut() = ba;
+            let mut bb = test_block(same_rip, gpa0, 3 << 12, context, 0, [1, 1], cache::BLOCK_READY);
+            bb.checked = 1;
+            *blocks[id_b as usize].get_mut() = bb;
+
+            let ba_ref = unsafe { &*blocks[id_a as usize].get() };
+            assert!(!remap_record_in(
+                &mut same_ways,
+                ba_ref.rip,
+                ba_ref.context,
+                id_a,
+                meta_used,
+                |i| unsafe { &*blocks[i as usize].get() },
+                &gens,
+                0,
+                |cb| cb.checked == 1,
+            ));
+            let bb_ref = unsafe { &*blocks[id_b as usize].get() };
+            let overflowed = remap_record_in(
+                &mut same_ways,
+                bb_ref.rip,
+                bb_ref.context,
+                id_b,
+                meta_used,
+                |i| unsafe { &*blocks[i as usize].get() },
+                &gens,
+                0,
+                |cb| cb.checked == 1,
+            );
+            assert!(overflowed, "replacing distinct live ID for same key must set REMAP_OVERFLOW");
+            remap_overflow_set_in(&mut same_overflow, same_set);
+            assert_eq!(
+                same_ways.iter().filter(|&&w| w != 0).count(),
+                1,
+                "same-key replacement must not duplicate keys across ways"
+            );
+            assert_eq!(same_ways[0], id_b);
+
+            {
+                let b_mut = blocks[id_b as usize].get_mut();
+                b_mut.state = cache::BLOCK_DEAD;
+                b_mut.flags |= cache::DEAD;
+            }
+            assert!(
+                current_at_in(
+                    &mut same_ways,
+                    remap_overflow_get_in(&same_overflow, same_set),
+                    0,
+                    same_rip,
+                    context,
+                    meta_used,
+                    |i| unsafe { &*blocks[i as usize].get() },
+                    &gens,
+                    0,
+                    |cb| cb.checked == 1,
+                )
+                .is_none(),
+                "killed replacement id_b must miss current_at_in and clear its way"
+            );
+            assert_eq!(same_ways[0], 0);
+            let same_index = [id_a << 4, id_b << 4];
+            let same_overflowed = remap_overflow_get_in(&same_overflow, same_set);
+            assert!(same_overflowed);
+            assert!(
+                remap_check_in(
+                    &mut same_ways,
+                    same_overflowed,
+                    &same_index,
+                    same_rip,
+                    context,
+                    new_gpa0,
+                    meta_used,
+                    |m| m >> 4,
+                    |i| unsafe { &*blocks[i as usize].get() },
+                    &gens,
+                    0,
+                ),
+                "remap_check_in must still find surviving id_a via INDEX fallback"
+            );
+            assert!(
+                has_lookup_candidate_remap_in(
+                    &same_ways,
+                    same_overflowed,
+                    &same_index,
+                    meta_used,
+                    |m| m >> 4,
+                    |id| {
+                        let b = unsafe { &*blocks[id as usize].get() };
+                        super::runtime_cache_s1::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD)
+                            == cache::BLOCK_READY
+                            && b.flags & (cache::DEAD | cache::TRANSLATION | cache::INTERPRETED) == 0
+                            && b.rip == same_rip
+                            && b.context == context
+                    },
+                ),
+                "has_lookup_candidate_remap_in must still find surviving id_a via INDEX fallback"
+            );
+        }
     }
 
     #[test]

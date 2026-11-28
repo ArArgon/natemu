@@ -301,7 +301,8 @@ pub fn id_of(b: &Block) -> u32 {
 }
 pub(crate) fn block_ptr_by_id(id: u32) -> *mut Block {
     let off = u64::from(id) << 4;
-    debug_assert!(id != 0 && off >= area::FIRST_RECORD_OFFSET && off < control().meta_used);
+    let meta_used = unsafe { core::ptr::addr_of!((*lookup_area::<Control>(area::CONTROL)).meta_used).read() };
+    debug_assert!(id != 0 && off >= area::FIRST_RECORD_OFFSET && off < meta_used);
     (area::META_VA + off) as *mut Block
 }
 pub fn block_by_id(id: u32) -> &'static Block {
@@ -552,63 +553,95 @@ fn sys_hash(rip: u64, context: u64) -> usize {
 /// Empties the cache: bump pointers, L1, lookup tables, block index, link records and this vCPU's code-page bits.
 /// Called with no generated code live and the state banked (links already undone, see [`unlink_all`]).
 pub fn reset() {
-    let c = control();
-    c.seg.reset(area::HEAD_BYTES as u64);
+    {
+        let c = control();
+        c.seg.reset(area::HEAD_BYTES as u64);
+    }
     // (No tail outlives its origin's record.)
     unsafe { (*lookup_area::<Block>(area::TAIL_RECORD)).flags = 0 };
-    for (p, used) in c.peak.iter_mut().zip([c.code_used, c.meta_used, c.blocks]) {
-        *p = (*p).max(used);
-    }
-    let old_blocks = c.blocks;
-    (
-        c.code_used,
-        c.meta_used,
-        c.blocks,
-        c.links,
-        c.links_susp,
-        c.links_cr3,
-        c.links_tlb,
-        c.links_local,
-    ) = (area::HEAD_BYTES as u64, area::FIRST_RECORD_OFFSET, 0, 0, 0, 0, 0, 0);
-    // A `checked` of 0 is never current.
-    (c.epoch, c.global_epoch) = (c.epoch.max(1), c.global_epoch.max(1));
-    (c.regions, c.large_regions, c.large_count) = ([0; 16], [0; 16], 0);
+    let (old_blocks, now) = {
+        let c = control();
+        for (p, used) in c.peak.iter_mut().zip([c.code_used, c.meta_used, c.blocks]) {
+            *p = (*p).max(used);
+        }
+        let old_blocks = c.blocks;
+        (
+            c.code_used,
+            c.meta_used,
+            c.blocks,
+            c.links,
+            c.links_susp,
+            c.links_cr3,
+            c.links_tlb,
+            c.links_local,
+        ) = (area::HEAD_BYTES as u64, area::FIRST_RECORD_OFFSET, 0, 0, 0, 0, 0, 0);
+        // A `checked` of 0 is never current.
+        (c.epoch, c.global_epoch) = (c.epoch.max(1), c.global_epoch.max(1));
+        (c.regions, c.large_regions, c.large_count) = ([0; 16], [0; 16], 0);
+        (old_blocks, c.l1_table as usize)
+    };
     // Block IDs start again: the current table is emptied (it keeps its context), the others hold none.
-    let now = c.l1_table as usize;
     clear_l1(now);
-    for t in (0..area::L1_TABLES).filter(|&t| t != now) {
-        (c.l1_contexts[t], c.l1_used[t]) = (area::NO_CONTEXT, 0);
-    }
-    for k in 1..area::DISPATCH_SLOTS {
-        if c.slot_contexts[k] != area::NO_CONTEXT {
-            write_slot(k, None);
-            c.slot_contexts[k] = area::NO_CONTEXT;
+    {
+        let c = control();
+        for t in (0..area::L1_TABLES).filter(|&t| t != now) {
+            (c.l1_contexts[t], c.l1_used[t]) = (area::NO_CONTEXT, 0);
         }
     }
-    c.l1_slots = [0; area::L1_TABLES];
-    if c.l1_contexts[now] != area::NO_CONTEXT {
-        bind_slot(now, c.l1_contexts[now]);
+    for k in 1..area::DISPATCH_SLOTS {
+        let clear_slot = {
+            let c = control();
+            if c.slot_contexts[k] != area::NO_CONTEXT {
+                c.slot_contexts[k] = area::NO_CONTEXT;
+                true
+            } else {
+                false
+            }
+        };
+        if clear_slot {
+            write_slot(k, None);
+        }
     }
+    let now_ctx = {
+        let c = control();
+        c.l1_slots = [0; area::L1_TABLES];
+        c.l1_contexts[now]
+    };
+    if now_ctx != area::NO_CONTEXT {
+        bind_slot(now, now_ctx);
+    }
+    let (mut shared_epoch, mut gen_wrapped) = {
+        let c = control();
+        (c.shared_epoch, c.gen_wrapped)
+    };
     let table = shared_table();
-    crate::cache_s1::advance_shared_epoch(&table, &mut c.shared_epoch, &mut c.gen_wrapped);
-    if c.interp_entries != 0 {
-        unsafe { ptr::write_bytes(lookup_area::<u8>(area::INTERP_L2), 0, area::INTERP_L2_ENTRIES * 16) };
-        c.interp_entries = 0;
-    }
-    if c.sys_l2_entries != 0 || c.sys_l2_dropped != 0 {
-        unsafe { ptr::write_bytes(lookup_area::<u8>(area::SYS_L2), 0, area::SYS_L2_ENTRIES * 16) };
-        c.sys_l2_entries = 0;
-        c.sys_l2_dropped = 0;
+    crate::cache_s1::advance_shared_epoch(&table, &mut shared_epoch, &mut gen_wrapped);
+    {
+        let c = control();
+        c.shared_epoch = shared_epoch;
+        c.gen_wrapped = gen_wrapped;
+        if c.interp_entries != 0 {
+            unsafe { ptr::write_bytes(lookup_area::<u8>(area::INTERP_L2), 0, area::INTERP_L2_ENTRIES * 16) };
+            c.interp_entries = 0;
+        }
+        if c.sys_l2_entries != 0 || c.sys_l2_dropped != 0 {
+            unsafe { ptr::write_bytes(lookup_area::<u8>(area::SYS_L2), 0, area::SYS_L2_ENTRIES * 16) };
+            c.sys_l2_entries = 0;
+            c.sys_l2_dropped = 0;
+        }
     }
     tl1_clear();
     ctlb_clear();
-    if c.checked_any != 0 {
-        unsafe { ptr::write_bytes(lookup_area::<u8>(area::CHECKED_AT), 0, area::CHECKED_ENTRIES * 16) };
-        c.checked_any = 0;
-    }
-    if c.entered_any != 0 {
-        unsafe { ptr::write_bytes(lookup_area::<u8>(area::ENTERED_AT), 0, area::ENTERED_ENTRIES * 32) };
-        c.entered_any = 0;
+    {
+        let c = control();
+        if c.checked_any != 0 {
+            unsafe { ptr::write_bytes(lookup_area::<u8>(area::CHECKED_AT), 0, area::CHECKED_ENTRIES * 16) };
+            c.checked_any = 0;
+        }
+        if c.entered_any != 0 {
+            unsafe { ptr::write_bytes(lookup_area::<u8>(area::ENTERED_AT), 0, area::ENTERED_ENTRIES * 32) };
+            c.entered_any = 0;
+        }
     }
     if old_blocks != 0 {
         unsafe {
@@ -648,7 +681,6 @@ fn lpages(b: &Block) -> [u64; 2] {
 /// revalidates it (and relists it) or places another, so nothing an invalidation must reach is off its chains (invariant I:
 /// every live current block is on each of its chains). `f` must not kill blocks.
 fn on_linear_page(page: u64, mut f: impl FnMut(u32)) {
-    let c = control();
     let h = lbucket(page);
     let mut prev: Option<(u32, usize)> = None;
     let mut cur = unsafe { lhead(h).read() };
@@ -659,7 +691,7 @@ fn on_linear_page(page: u64, mut f: impl FnMut(u32)) {
         #[cfg(feature = "link-check")]
         {
             steps += 1;
-            if steps > c.blocks {
+            if steps > control().blocks {
                 crate::execution::halt_native([u64::from(line!()), h as u64, u64::from(cur)], natemu_abi::execution::stop::LINK_CHECK)
             }
         }
@@ -673,15 +705,17 @@ fn on_linear_page(page: u64, mut f: impl FnMut(u32)) {
         let pages = lpages(&b);
         let k = usize::from(lbucket(pages[0]) != h);
         let next = b.lnext[k];
-        c.scanned += 1;
+        let is_cur = current(&b);
+        control().scanned += 1;
         #[cfg(feature = "perf")]
         {
+            let c = control();
             c.scanned_instances += u64::from(b.flags & INSTANCE != 0);
-            c.scanned_stale += u64::from(b.flags & DEAD == 0 && !current(&b));
+            c.scanned_stale += u64::from(b.flags & DEAD == 0 && !is_cur);
         }
         if st & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
             && b.flags & DEAD == 0
-            && current(&b)
+            && is_cur
             && pages.contains(&page)
         {
             f(id);
@@ -701,7 +735,7 @@ fn on_linear_page(page: u64, mut f: impl FnMut(u32)) {
             unsafe { (*block_ptr_by_id(id)).flags |= [OFF0, OFF1][k] };
             #[cfg(feature = "perf")]
             {
-                c.chain_dropped += 1;
+                control().chain_dropped += 1;
             }
         }
         cur = next;
@@ -920,20 +954,22 @@ pub fn fill_head(dispatcher: &[u8]) -> bool {
     let form = word(slot_at(0)) == 0x9240_0001 | (area::L1_SET_BITS - 1) << 10
         && (1..4).all(|k| word(slot_at(0) + 4 * k) == 0xd503_201f)
         && dispatcher.len() == 20;
-    let c = control();
-    for k in 1..area::DISPATCH_SLOTS {
-        let mut words = [0u32; area::DISPATCH_SLOT_BYTES / 4];
-        words[0] = branch(slot_at(k), area::DISPATCH_MISS as u64);
-        unsafe {
-            copy_record(
-                (area::CODE_WRITE_VA + slot_at(k)) as *mut u8,
-                words.as_ptr().cast(),
-                area::DISPATCH_SLOT_BYTES,
-            )
-        };
-        c.slot_contexts[k] = area::NO_CONTEXT;
+    {
+        let c = control();
+        for k in 1..area::DISPATCH_SLOTS {
+            let mut words = [0u32; area::DISPATCH_SLOT_BYTES / 4];
+            words[0] = branch(slot_at(k), area::DISPATCH_MISS as u64);
+            unsafe {
+                copy_record(
+                    (area::CODE_WRITE_VA + slot_at(k)) as *mut u8,
+                    words.as_ptr().cast(),
+                    area::DISPATCH_SLOT_BYTES,
+                )
+            };
+            c.slot_contexts[k] = area::NO_CONTEXT;
+        }
+        (c.slot_contexts[0], c.l1_slots) = (area::NO_CONTEXT, [0; area::L1_TABLES]);
     }
-    (c.slot_contexts[0], c.l1_slots) = (area::NO_CONTEXT, [0; area::L1_TABLES]);
     // (Frame-keyed plan 8.2: the guard stubs' miss, the dispatcher's own `svc` word copied to slot 0's unused words.)
     unsafe {
         ((area::CODE_WRITE_VA + area::GUARD_MISS as u64) as *mut u32).write(word(area::DISPATCH_MISS as u64))
@@ -945,7 +981,7 @@ pub fn fill_head(dispatcher: &[u8]) -> bool {
         }
     }
     synchronize_head(area::DISPATCH as u64, area::DISPATCH_BYTES);
-    c.l1_table == 0 && form
+    control().l1_table == 0 && form
 }
 /// Perf chunk 12: slot `k` names L1 table `t` (the dispatcher's words with its own `adrp`), or misses (`None`).
 fn write_slot(k: usize, t: Option<usize>) {
@@ -1000,22 +1036,28 @@ fn write_slot(k: usize, t: Option<usize>) {
 /// Perf chunk 12: table `t` now holds `context`'s entries: its slot (bound before, else a free one; none free: 0, its
 /// blocks exit to the miss) names `t`.
 fn bind_slot(t: usize, context: u64) {
-    let c = control();
-    let k = (1..area::DISPATCH_SLOTS)
-        .find(|&k| c.slot_contexts[k] == context)
-        .or_else(|| (1..area::DISPATCH_SLOTS).find(|&k| c.slot_contexts[k] == area::NO_CONTEXT))
-        .unwrap_or(0);
+    let k = {
+        let c = control();
+        let k = (1..area::DISPATCH_SLOTS)
+            .find(|&k| c.slot_contexts[k] == context)
+            .or_else(|| (1..area::DISPATCH_SLOTS).find(|&k| c.slot_contexts[k] == area::NO_CONTEXT))
+            .unwrap_or(0);
+        if k != 0 {
+            c.slot_contexts[k] = context;
+        }
+        k
+    };
     if k != 0 {
-        c.slot_contexts[k] = context;
         write_slot(k, Some(t));
         // No other table names it any more (a context holds one table).
+        let c = control();
         for other in (0..area::L1_TABLES).filter(|&o| o != t) {
             if c.l1_slots[other] == k as u64 {
                 c.l1_slots[other] = 0;
             }
         }
     }
-    c.l1_slots[t] = k as u64;
+    control().l1_slots[t] = k as u64;
 }
 /// Perf chunk 12: the head offset a computed exit of a block of `context` placed now branches to (in the head alias of
 /// its own region, [`area::head_at`]): the slot of the current table's context when that is `context` ([`select_l1`] ran
@@ -1039,35 +1081,45 @@ pub fn dispatcher_for(context: u64) -> u64 {
 /// its privilege class ([`area::l1_user_table`]): each shadow space maps only its class's tables, so a slot's table is
 /// always mapped where its blocks run and user code can read no supervisor context's entries.
 pub fn select_l1(context: u64) {
-    let c = control();
-    let now = c.l1_table as usize;
-    if c.l1_contexts[now] == context {
-        return;
-    }
-    c.l1_switches += 1;
-    c.l1_used[now] = c.l1_switches;
-    let t = match (0..area::L1_TABLES).find(|&t| c.l1_contexts[t] == context) {
-        Some(t) => t,
-        None => {
-            let p = crate::perf::enter(crate::perf::L1);
+    let (existing, evict_table, evict_slot) = {
+        let c = control();
+        let now = c.l1_table as usize;
+        if c.l1_contexts[now] == context {
+            return;
+        }
+        c.l1_switches += 1;
+        c.l1_used[now] = c.l1_switches;
+        if let Some(t) = (0..area::L1_TABLES).find(|&t| c.l1_contexts[t] == context) {
+            (Some(t), 0, 0)
+        } else {
             let user = context & 3 == 3;
             let t = (0..area::L1_TABLES)
                 .filter(|&t| area::l1_user_table(t) == user)
                 .min_by_key(|&t| c.l1_used[t])
                 .unwrap_or(0);
-            // Before the table changes hands: the old context's blocks reach no entry of the new one.
-            if c.l1_slots[t] != 0 {
-                write_slot(c.l1_slots[t] as usize, None);
-            }
-            clear_l1(t);
-            c.l1_contexts[t] = context;
-            c.l1_clears += 1;
-            bind_slot(t, context);
-            crate::perf::leave(p);
-            t
+            (None, t, c.l1_slots[t] as usize)
         }
     };
-    c.l1_table = t as u64;
+    let t = match existing {
+        Some(t) => t,
+        None => {
+            let p = crate::perf::enter(crate::perf::L1);
+            // Before the table changes hands: the old context's blocks reach no entry of the new one.
+            if evict_slot != 0 {
+                write_slot(evict_slot, None);
+            }
+            clear_l1(evict_table);
+            {
+                let c = control();
+                c.l1_contexts[evict_table] = context;
+                c.l1_clears += 1;
+            }
+            bind_slot(evict_table, context);
+            crate::perf::leave(p);
+            evict_table
+        }
+    };
+    control().l1_table = t as u64;
 }
 /// Enters block `n` for `rip` in the dispatcher's L1 table if the block's context is the table's ([`select_l1`] ran for
 /// it before the lookup that found it); otherwise nothing is entered (the block is still entered from the resident).
@@ -1386,12 +1438,22 @@ pub fn tlb(global: bool) -> Option<u64> {
         check_chains();
     }
     {
+        let (mut epoch, mut global_epoch, mut global_flushes) = {
+            let c = control();
+            (c.epoch, c.global_epoch, c.global_flushes)
+        };
+        let overflow = unsafe {
+            core::slice::from_raw_parts_mut(remap_overflow_ptr(), area::REMAP_OVERFLOW_BYTES)
+        };
+        crate::cache_s1::tlb_flush_state(
+            global,
+            &mut epoch,
+            &mut global_epoch,
+            &mut global_flushes,
+            overflow,
+        );
         let c = control();
-        c.epoch += 1;
-        if global {
-            c.global_epoch = c.epoch;
-            c.global_flushes += 1;
-        }
+        (c.epoch, c.global_epoch, c.global_flushes) = (epoch, global_epoch, global_flushes);
     }
     if global {
         // Global TLB flush makes records non-current rather than dead, so `REMAP_OVERFLOW` must stay set until
@@ -4131,10 +4193,10 @@ fn segment_of(i: u64) -> usize {
 }
 /// Appends `r` to segment `k`: each later segment's first record moves to that segment's end.
 fn insert(r: LinkRecord, k: usize) {
-    let mut ends = ends(control());
-    let mut hole = *ends[CHECKED];
+    let mut end = ends(control()).map(|e| *e);
+    let mut hole = end[CHECKED];
     for j in (k + 1..=CHECKED).rev() {
-        let first = *ends[j - 1];
+        let first = end[j - 1];
         unsafe { record(hole as usize).write(record(first as usize).read()) };
         list_moved(first, hole);
         hole = first;
@@ -4144,8 +4206,11 @@ fn insert(r: LinkRecord, k: usize) {
     if listed(&r) {
         list_add(hole as usize);
     }
-    for e in &mut ends[k..] {
-        **e += 1;
+    for e in &mut end[k..] {
+        *e += 1;
+    }
+    for (dst, src) in ends(control()).into_iter().zip(end) {
+        *dst = src;
     }
 }
 /// Drops record `i` of segment `k`: its segment's last record fills it, then each later segment's last record fills the
@@ -4155,9 +4220,9 @@ fn remove(i: u64, k: usize, follow: &mut u32) {
     if k != SUSP {
         out_del(i as usize);
     }
-    let ends = ends(control());
+    let mut end = ends(control()).map(|e| *e);
     let mut hole = i;
-    for e in ends.into_iter().skip(k) {
+    for e in &mut end[k..] {
         *e -= 1;
         unsafe { record(hole as usize).write(record(*e as usize).read()) };
         list_moved(*e, hole);
@@ -4165,6 +4230,9 @@ fn remove(i: u64, k: usize, follow: &mut u32) {
             *follow = hole as u32 + 1;
         }
         hole = *e;
+    }
+    for (dst, src) in ends(control()).into_iter().zip(end) {
+        *dst = src;
     }
 }
 /// Undoes the links on block `n`'s inbound list and drops their records: all of them, or (`all` false) only the
@@ -4501,7 +4569,6 @@ fn check_inbound(id: u32, dead: bool) {
 }
 /// [`cut_with`]'s work on block `id` (`record_id`) but the link records.
 fn cut_one(id: u32, dead: bool, set_block_dead: bool) -> Option<()> {
-    let c = control();
     let b_ptr = block_ptr_by_id(id);
     if dead && set_block_dead && state_acquire(block_by_id(id)) & BLOCK_DEAD == 0 {
         unsafe { crate::cache_s1::mark_block_dead(b_ptr) };
@@ -4516,10 +4583,10 @@ fn cut_one(id: u32, dead: bool, set_block_dead: bool) -> Option<()> {
     unsafe { (*b_ptr).flags &= !INBOUND };
     if dead {
         unsafe { (*b_ptr).flags |= DEAD };
-        c.killed += 1;
+        control().killed += 1;
     } else {
         unsafe { (*b_ptr).checked = 0 };
-        c.unvalidated += 1;
+        control().unvalidated += 1;
     }
     let sets = if b.flags & TRANSLATION != 0 { 1 << (area::L1_SET_BITS - 12) } else { 1 };
     for k in 0..sets {
@@ -4541,15 +4608,17 @@ fn prune(scope: usize, strict: bool) -> Option<u64> {
     let mut unlinked = 0;
     let (mut i, mut k) = (0, 0);
     loop {
-        let c = control();
-        while k <= scope && i >= *ends(c)[k] {
-            k += 1;
-        }
-        if k > scope {
-            return Some(unlinked);
+        {
+            let c = control();
+            while k <= scope && i >= *ends(c)[k] {
+                k += 1;
+            }
+            if k > scope {
+                return Some(unlinked);
+            }
+            c.scanned += 1;
         }
         let r = unsafe { record(i as usize).read() };
-        c.scanned += 1;
         let alive = block_by_id(r.source).flags & DEAD == 0;
         let kept = if k == CHECKED {
             alive
@@ -4570,9 +4639,10 @@ fn prune(scope: usize, strict: bool) -> Option<u64> {
 }
 #[cfg(feature = "pic-count")]
 fn prune_tlb(scope: usize) -> Option<u64> {
-    let c = control();
-    let ctr = c.ctr_el0;
-    let old = ends(c).map(|e| *e);
+    let (ctr, old) = {
+        let c = control();
+        (c.ctr_el0, ends(c).map(|e| *e))
+    };
     let kept = |r: &LinkRecord| {
         let target = block_by_id(r.target);
         target.flags & DEAD == 0 && block_by_id(r.source).flags & DEAD == 0 && current(target)
@@ -4606,7 +4676,7 @@ fn prune_tlb(scope: usize) -> Option<u64> {
     }
     unsafe { asm!("dsb ish", "isb") };
     fill_gap(old, scope, w, &mut new);
-    for (e, n) in ends(c).into_iter().zip(new) {
+    for (e, n) in ends(control()).into_iter().zip(new) {
         *e = n;
     }
     Some(undone)
@@ -4636,11 +4706,13 @@ fn suspend(scope: usize) -> Option<u64> {
     // (Frame-keyed plan 8.1: suspended records have their own bound, as the area holds every live link: past it they are
     // dropped, their words restored already, so no code is written.)
     if control().links_susp as usize >= area::MAX_SUSPENDED {
-        control().suspended_dropped += drop_suspended();
+        let dropped = drop_suspended();
+        control().suspended_dropped += dropped;
     }
-    let c = control();
-    let ctr = c.ctr_el0;
-    let (from, to) = (c.links_susp, *ends(c)[scope]);
+    let (ctr, from, to) = {
+        let c = control();
+        (c.ctr_el0, c.links_susp, *ends(c)[scope])
+    };
     for i in from..to {
         let r = unsafe { record(i as usize).read() };
         // (A suspended record is named by no outbound slot: its source's point may be linked to another block meanwhile.)
@@ -4651,7 +4723,7 @@ fn suspend(scope: usize) -> Option<u64> {
         {
             let t = block_by_id(r.target);
             let [p0, p1] = lpages(t);
-            c.suspended_guardable += u64::from(user(t.context) && p0 == p1 && t.flags & (GLOBAL | PIC | INSTANCE) == 0);
+            control().suspended_guardable += u64::from(user(t.context) && p0 == p1 && t.flags & (GLOBAL | PIC | INSTANCE) == 0);
         }
         #[cfg(feature = "link-check")]
         if current(block_by_id(r.target)) {
@@ -4665,6 +4737,7 @@ fn suspend(scope: usize) -> Option<u64> {
         invalidate_pou(ctr, area::CODE_VA + link_at(block_by_id(r.source), u64::from(r.offset())));
     }
     unsafe { asm!("dsb ish", "isb") };
+    let c = control();
     c.links_susp = to;
     if scope == TLB {
         c.links_cr3 = to;
@@ -4675,15 +4748,14 @@ fn suspend(scope: usize) -> Option<u64> {
 /// Drops every suspended record (no code is written: their words are restored): out of their targets' lists, then the later
 /// segments' tails fill the gap. Returns the records dropped.
 fn drop_suspended() -> u64 {
-    let c = control();
-    let n = c.links_susp;
+    let n = control().links_susp;
     for i in 0..n {
         list_del(i as usize);
     }
-    let old = ends(c).map(|e| *e);
+    let old = ends(control()).map(|e| *e);
     let mut new = [0; 5];
     fill_gap(old, SUSP, 0, &mut new);
-    for (e, v) in ends(c).into_iter().zip(new) {
+    for (e, v) in ends(control()).into_iter().zip(new) {
         *e = v;
     }
     n

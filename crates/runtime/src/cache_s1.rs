@@ -558,10 +558,29 @@ pub fn remap_overflow_set_in(overflow: &mut [u8], set_idx: usize) {
     overflow[set_idx >> 3] |= 1 << (set_idx & 7);
 }
 
+/// Advances TLB flush epoch state (`epoch`, and `global_epoch` / `global_flushes` when `global`).
+/// A global TLB flush makes records non-current rather than dead, so `_remap_overflow` (`REMAP_OVERFLOW`)
+/// stays set until arena `reset()`.
+#[inline(always)]
+pub fn tlb_flush_state(
+    global: bool,
+    epoch: &mut u64,
+    global_epoch: &mut u64,
+    global_flushes: &mut u64,
+    _remap_overflow: &mut [u8],
+) {
+    *epoch += 1;
+    if global {
+        *global_epoch = *epoch;
+        *global_flushes += 1;
+    }
+}
+
 /// Inserts or updates `(rip, context) -> id` in `ways` (4-way set), scanning all 4 ways first for an existing matching
 /// key so an earlier empty way never duplicates a key in a later way. Prefers empty, then dead, then live non-current
-/// ways before modulo eviction; returns `true` whenever a live block (current or non-current) had to be evicted
-/// (caller must set the `REMAP_OVERFLOW` bit).
+/// ways before modulo eviction; returns `true` whenever a live block (current or non-current) had to be evicted —
+/// including replacing a distinct live ID (`cur != id && live`) for the same `(rip, context)` — and returns `false` when
+/// updating in place with the same `id` or replacing an unlive record (caller sets `REMAP_OVERFLOW` on `true`).
 #[allow(clippy::too_many_arguments)]
 pub fn remap_record_in<'a>(
     ways: &mut [u32],
@@ -587,17 +606,17 @@ pub fn remap_record_in<'a>(
         }
         let cb = block_by_id(cur);
         let st = state_acquire(cb);
+        let live = st & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
+            && cb.flags & DEAD == 0
+            && gens_live_in(gens, cb, gen_wrapped);
         if st & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
             && cb.rip == rip
             && cb.context == context
         {
             ways[w] = id;
-            return false;
+            return cur != id && live;
         }
-        if st & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
-            || cb.flags & DEAD != 0
-            || !gens_live_in(gens, cb, gen_wrapped)
-        {
+        if !live {
             first_dead.get_or_insert(w);
         } else if !is_current(cb) {
             first_stale.get_or_insert(w);
