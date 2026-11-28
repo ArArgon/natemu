@@ -301,13 +301,14 @@ def startup(a, n, mailbox):
             diffs.append(f"sparse-rc: {fields.get('sparse-rc')!r}, want '42' (tests/boot/sparse_static.asm)")
         if not sum(e or 0 for e in evictions):
             diffs.append(f'evictions {evictions!r} with a pool of {pool} pages, want some (the full-pool reset untested)')
-    # Regions (`--regions`): the BSP's row is N regions and its code reached a later one.
+    # Regions (`--regions`): the BSP's row is N regions and its code reached a later one after exhausting the row at least once.
     k1 = rep.get('stats', {}).get('k1', {})
-    regions = dict(regions=k1.get('regions'), peak=(k1.get('peak') or [None])[0], flushes=k1.get('flushes'), ctr_el0=k1.get('ctr_el0'))
+    regions = dict(regions=k1.get('regions'), peak=(k1.get('peak') or [None])[0], flushes=k1.get('flushes'),
+                   full=(k1.get('full') or [0])[0], ctr_el0=k1.get('ctr_el0'))
     if a.regions and ((regions['regions'] or [0])[0] != a.regions or (regions['peak'] or 0) < (a.regions - 1) * REGION_BYTES
-                      or (regions['flushes'] or 0) < 2):
-        diffs.append(f'regions {regions!r}: want a row of {a.regions}, code placed past {(a.regions - 1) * REGION_BYTES:#x} (the last region) '
-                     'and a flush of the full row')
+                      or (regions['flushes'] or 0) < 2 or regions['full'] < 1):
+        diffs.append(f'regions {regions!r}: want a row of {a.regions}, code placed past {(a.regions - 1) * REGION_BYTES:#x} (the last region), '
+                     'full[0] >= 1 and a flush of the full row')
     cmos = {x['port']: [x['reads'], x['writes']] for x in rep.get('ports', []) if x['port'] in ('0x70', '0x71')}
     return dict(case=name, vcpus=n, mailbox=mailbox, ok=not diffs, diffs=diffs, wall_s=wall, evictions=evictions, code=regions,
                 run_s=rep.get('stats', {}).get('seconds'), uptime_s=fields.get('uptime'),

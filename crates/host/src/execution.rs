@@ -1300,8 +1300,6 @@ pub struct K1 {
     /// The resident's CTR_EL0 (`Control::ctr_el0`: what its code synchronization goes by; 0 before it started).
     ctr_el0: u64,
     #[serde(skip_serializing_if = "u64_zero")]
-    guard_miss_elr: u64,
-    #[serde(skip_serializing_if = "u64_zero")]
     r3_linker_traps: u64,
     #[serde(skip_serializing_if = "u64_zero")]
     r3_split_completions: u64,
@@ -1403,6 +1401,8 @@ struct K1Fkeys {
     /// Plan 8.2: link points linked to a guarded block's stub; the code TLB's fills, conflicts, whole clears, page clears.
     links_guarded: u64,
     guard_misses: u64,
+    #[serde(skip_serializing_if = "u64_zero")]
+    guard_miss_elr: u64,
     ctlb_fills: u64,
     ctlb_conflicts: u64,
     ctlb_clears: u64,
@@ -1431,6 +1431,7 @@ impl K1Fkeys {
             | self.links_checked_cross
             | self.links_guarded
             | self.guard_misses
+            | self.guard_miss_elr
             | self.ctlb_fills
             | self.ctlb_conflicts
             | self.ctlb_clears
@@ -1719,6 +1720,7 @@ impl K1 {
                 links_checked_cross: c.links_checked_cross,
                 links_guarded: c.links_guarded,
                 guard_misses: c.guard_misses,
+                guard_miss_elr: c.guard_miss_elr,
                 ctlb_fills: c.ctlb_fills,
                 ctlb_conflicts: c.ctlb_conflicts,
                 ctlb_clears: c.ctlb_clears,
@@ -1750,7 +1752,6 @@ impl K1 {
             regions: [cache::regions(c.code_bytes), cache::region(c.code_used.saturating_sub(1)), c.far_links],
             store: [c.store_regions, c.store_wrote, c.store_entries, c.store_foreign],
             ctr_el0: c.ctr_el0,
-            guard_miss_elr: c.guard_miss_elr,
             r3_linker_traps: c.r3_linker_traps,
             r3_split_completions: c.r3_split_completions,
             store_test_watch_hits: c.store_test_watch_hits,
@@ -1771,6 +1772,29 @@ fn region_evidence(area: Area) -> Option<K1RegionEvidence> {
     }
     let word = |offset: u64| u32::from_le_bytes(area.read::<4>(cache::code_at(offset)));
     let blocks = placed_blocks(area);
+    let body_region = |t: &cache::Block| {
+        let body = if t.flags & cache::INSTANCE != 0 {
+            &blocks[t.shared as usize]
+        } else {
+            t
+        };
+        cache::region(u64::from(body.code))
+    };
+    let mut by_key: HashMap<(u64, u64), Option<u64>> = HashMap::new();
+    for t in blocks.iter() {
+        if t.flags & (cache::SYSTEM | cache::DEAD) != 0 {
+            continue;
+        }
+        let r = body_region(t);
+        by_key
+            .entry((t.rip, t.context))
+            .and_modify(|slot| {
+                if *slot != Some(r) {
+                    *slot = None;
+                }
+            })
+            .or_insert(Some(r));
+    }
     let slots = (cache::DISPATCH + cache::DISPATCH_SLOT_BYTES) as u64
         ..(cache::DISPATCH + cache::DISPATCH_BYTES) as u64;
     let mut checked_edges = Vec::new();
@@ -1792,25 +1816,37 @@ fn region_evidence(area: Area) -> Option<K1RegionEvidence> {
                     && head % cache::DISPATCH_SLOT_BYTES as u64 == 0
                 {
                     let slot_k = (head - cache::DISPATCH as u64) / cache::DISPATCH_SLOT_BYTES as u64;
-                    let slot_active = (0..cache::L1_TABLES).any(|t| {
+                    let active_table = (0..cache::L1_TABLES).find(|&t| {
                         control.l1_slots[t] == slot_k && control.l1_contexts[t] == b.context
                     });
-                    let target_body_region = blocks
-                        .iter()
-                        .rev()
-                        .find(|t| {
-                            t.flags & (cache::SYSTEM | cache::DEAD) == 0
-                                && t.context == b.context
-                                && t.rip == p.target
-                        })
-                        .map_or(u64::MAX, |t| {
-                            let body = if t.flags & cache::INSTANCE != 0 {
-                                &blocks[t.shared as usize]
+                    let slot_active = active_table.is_some();
+                    let l1_region = active_table.and_then(|t| {
+                        let (w0, w1) = cache::l1_slots_of(p.target);
+                        [w0, w1].into_iter().find_map(|i| {
+                            let dl1: [u64; 2] = area.read_record(
+                                cache::LOOKUP_OFFSET + cache::DL1 + 16 * (t * cache::L1_ENTRIES + i),
+                            );
+                            if dl1[0] != p.target {
+                                return None;
+                            }
+                            let owner = u32::from_le_bytes(area.read::<4>(
+                                cache::LOOKUP_OFFSET + cache::L1_OWNERS + 4 * (t * cache::L1_ENTRIES + i),
+                            )) & !cache::L1_FLAGS;
+                            if owner != 0 && (owner as usize - 1) < blocks.len() {
+                                Some(body_region(&blocks[owner as usize - 1]))
                             } else {
-                                t
-                            };
-                            cache::region(u64::from(body.code))
-                        });
+                                let off = dl1[1].wrapping_sub(cache::CODE_VA);
+                                (dl1[1] != cache::DL1_EMPTY && off < control.code_bytes)
+                                    .then(|| cache::region(off))
+                            }
+                        })
+                    });
+                    let target_body_region = l1_region.unwrap_or_else(|| {
+                        by_key
+                            .get(&(p.target, b.context))
+                            .and_then(|&r| r)
+                            .unwrap_or(u64::MAX)
+                    });
                     checked_edges.push(K1CheckedEdge {
                         source_rip: b.rip,
                         target_rip: p.target,
@@ -3453,8 +3489,9 @@ const DROPPED_CAP: usize = 1 << 16;
 /// Bounded FIFO cache of dropped answer fingerprints (upper bound ~2 MiB).
 #[derive(Default)]
 struct Dropped {
-    map: HashMap<u64, u8>,
-    order: VecDeque<u64>,
+    map: HashMap<u64, (u8, u64)>,
+    order: VecDeque<(u64, u64)>,
+    next_seq: u64,
 }
 impl Dropped {
     fn insert(&mut self, fp: u64, owner: u8) {
@@ -3462,17 +3499,21 @@ impl Dropped {
             return;
         }
         while self.order.len() >= DROPPED_CAP || self.map.len() >= DROPPED_CAP {
-            if let Some(k) = self.order.pop_front() {
-                self.map.remove(&k);
+            if let Some((k, seq)) = self.order.pop_front() {
+                if self.map.get(&k).is_some_and(|&(_, s)| s == seq) {
+                    self.map.remove(&k);
+                }
             } else {
                 break;
             }
         }
-        self.order.push_back(fp);
-        self.map.insert(fp, owner);
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.order.push_back((fp, seq));
+        self.map.insert(fp, (owner, seq));
     }
     fn remove(&mut self, fp: u64) -> Option<u8> {
-        self.map.remove(&fp)
+        self.map.remove(&fp).map(|(owner, _)| owner)
     }
 }
 /// Shared byte budget governing one or more [`Answers`] maps (primary + differing-feature vCPUs).
@@ -7380,36 +7421,54 @@ mod tests {
         let m2 = Answers::with_allowance(u64::MAX, usize::MAX, allow_split.clone());
         // Distribute 2 entries per shard (shard_cap = 2 * size) so m1 fills allow_split without per-shard sweeps,
         // placing old_bytes_vec first in shard 0 (which m1.sweep_to visits first during allowance.reclaim()).
-        let mut shard_rips: [Vec<u64>; SHARDS] = std::array::from_fn(|_| Vec::new());
-        let mut off = 0u64;
-        while shard_rips.iter().any(|v| v.len() < 2) {
+        let mut shard_rips: [Vec<(Option<u32>, u64)>; SHARDS] = std::array::from_fn(|_| Vec::new());
+        for off in 0..4096u64 {
+            if shard_rips.iter().all(|v| v.len() >= 2) {
+                break;
+            }
             let candidate = 0x7f00_0000_0000 + off;
             let k = key(None, candidate, &[]);
             let idx = std::hash::BuildHasher::hash_one(&m1.pick, (k.0, k.1)) as usize % SHARDS;
             if shard_rips[idx].len() < 2 {
-                shard_rips[idx].push(candidate);
+                shard_rips[idx].push((None, candidate));
             }
-            off += 0x10;
         }
+        for lim in 0..4096u32 {
+            if shard_rips.iter().all(|v| v.len() >= 2) {
+                break;
+            }
+            let candidate = 0x7f00_0000_0000;
+            let k = key(Some(lim), candidate, &[]);
+            let idx = std::hash::BuildHasher::hash_one(&m1.pick, (k.0, k.1)) as usize % SHARDS;
+            if shard_rips[idx].len() < 2 {
+                shard_rips[idx].push((Some(lim), candidate));
+            }
+        }
+        assert!(shard_rips.iter().all(|v| v.len() == 2));
         let mut old_bytes_vec = [0u8; 16];
+        let mut old_rip = 0u64;
+        let mut old_lim = None;
         let mut seq = 0u64;
         for (s, rips) in shard_rips.iter().enumerate() {
-            for (slot, &rip) in rips.iter().enumerate() {
+            for (slot, &(lim, rip)) in rips.iter().enumerate() {
                 let mut b = [0u8; 16];
                 b[..8].copy_from_slice(&seq.to_le_bytes());
                 b[8..].copy_from_slice(&(seq + 1).to_le_bytes());
                 if s == 0 && slot == 0 {
                     old_bytes_vec = b;
+                    old_rip = rip;
+                    old_lim = lim;
                 }
-                m1.insert(None, entry(rip, 0, &b, 0, g), &b, rip);
+                m1.insert(lim, entry(rip, 0, &b, 0, g), &b, rip);
                 seq += 1;
             }
         }
         assert_eq!(allow_split.used(), cap_split);
-        assert!(m1.find_moved(&old_bytes_vec, 0x7f00_0005_2340, None, &g).is_some());
+        let probe_rip = 0x7f00_0005_2000 | (old_rip & 0xfff);
+        assert!(m1.find_moved(&old_bytes_vec, probe_rip, old_lim, &g).is_some());
         let e_new = entry(0x7f00_0000_3100, 1, &[0xcc; 16], 0, g);
         m2.insert(None, e_new, &[0xcc; 16], 0x7f00_0000_3100);
-        assert!(m1.find_moved(&old_bytes_vec, 0x7f00_0005_2340, None, &g).is_none(), "reclaimed entry must leave moved index");
+        assert!(m1.find_moved(&old_bytes_vec, probe_rip, old_lim, &g).is_none(), "reclaimed entry must leave moved index");
         let sum_kept = m1.kept().0 + m2.kept().0;
         let sum_own = m1.own_bytes.load(Acquire) + m2.own_bytes.load(Acquire);
         assert_eq!(allow_split.used(), sum_kept);
@@ -7442,7 +7501,8 @@ mod tests {
         map_d2.insert(None, e_drop2, &[0xee; 16], 0x7f00_0000_5100);
         assert_eq!((allow_drop.used(), allow_drop.maps()), (s_bytes, 1));
 
-        // 3. Interleaved eviction + recompiled() consumption + reinsertion churn (>= 131,073 cycles):
+        // 3. Interleaved eviction + recompiled() consumption + reinsertion churn (>= 131,073 cycles)
+        //    plus explicit consume -> reinsert -> pump eviction of stale queue entry check:
         let allow_churn = AnswerAllowance::new(SHARDS * 4 * size);
         let map_c = Answers::with_allowance(u64::MAX, usize::MAX, allow_churn.clone());
         for i in 0..131_073u64 {
@@ -7456,9 +7516,24 @@ mod tests {
             map_c.insert(None, e, &b, 0x1100);
         }
         assert!(allow_churn.used() <= SHARDS * 4 * size);
-        let d = map_c.dropped.lock().unwrap();
-        assert!(d.map.len() <= DROPPED_CAP, "dropped.map len {}", d.map.len());
-        assert!(d.order.len() <= DROPPED_CAP, "dropped.order len {}", d.order.len());
+        {
+            let d = map_c.dropped.lock().unwrap();
+            assert!(d.map.len() <= DROPPED_CAP, "dropped.map len {}", d.map.len());
+            assert!(d.order.len() <= DROPPED_CAP, "dropped.order len {}", d.order.len());
+        }
+        // Verify consuming fp (leaving stale queue entry), reinserting fp, and popping the stale queue entry preserves the fresh fp:
+        let mut dropped_test = Dropped::default();
+        let target_fp = 0xdead_beef_cafe_0001u64;
+        dropped_test.insert(target_fp, 1);
+        assert_eq!(dropped_test.remove(target_fp), Some(1));
+        for k in 1..=(DROPPED_CAP as u64 - 1) {
+            dropped_test.insert(0x1000_0000_0000 + k, 0);
+        }
+        // Reinsert target_fp (its stale first queue occurrence is still at the front of `order`!):
+        dropped_test.insert(target_fp, 2);
+        // One more distinct insert pops the stale first occurrence of target_fp without removing the fresh (2, seq) entry:
+        dropped_test.insert(0x2000_0000_0001, 0);
+        assert_eq!(dropped_test.remove(target_fp), Some(2));
     }
 
     /// The moved index finds an answer's bytes at another page offset when they lie in the page there, under the

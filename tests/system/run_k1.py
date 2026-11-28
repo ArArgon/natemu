@@ -3097,8 +3097,8 @@ def main():
                     want_elr = CODE_VA + 3 * REGION_BYTES + GUARD_MISS + 4
                     if k1['regions'][:2] != [4, 3] or c['stats']['flushes'] != 1:
                         problems.append(f"regions-guard regions={k1['regions']} flushes={c['stats']['flushes']} (want [4, 3, ...] and 1 flush)")
-                    if f.get('links_guarded', 0) < 1 or f.get('guard_misses', 0) < 1 or k1.get('guard_miss_elr', 0) != want_elr:
-                        problems.append(f"regions-guard guard_misses={f.get('guard_misses', 0)} guard_miss_elr={k1.get('guard_miss_elr', 0):#x} (want {want_elr:#x})")
+                    if f.get('links_guarded', 0) < 1 or f.get('guard_misses', 0) < 1 or f.get('guard_miss_elr', 0) != want_elr:
+                        problems.append(f"regions-guard guard_misses={f.get('guard_misses', 0)} guard_miss_elr={f.get('guard_miss_elr', 0):#x} (want {want_elr:#x})")
                     if k1.get('r3_linker_traps', 0) < 1 or k1.get('r3_split_completions', 0) != 0:
                         problems.append(f"regions-guard r3_linker_traps={k1.get('r3_linker_traps', 0)} r3_split_completions={k1.get('r3_split_completions', 0)}")
                     s3_edge = [e for e in ev.get('checked_edges', []) if e['source_rip'] == d0 + GS + 0x400 and e['target_rip'] == d0 + GS3]
