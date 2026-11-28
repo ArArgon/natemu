@@ -4723,6 +4723,11 @@ pub fn split_held(gpa: u64) -> bool {
 pub fn pending() -> bool {
     record_word(vcpu(), None).load(SeqCst) != 0
 }
+/// A full local flush awaits this vCPU. Native page classification checks this bit
+/// before continuing an instruction from the old placement.
+pub fn flush_pending() -> bool {
+    record_word(vcpu(), None).load(SeqCst) & FLUSH != 0
+}
 /// Takes this vCPU's pending invalidations: swaps `pending` to 0, then each summary word and each stale word it names
 /// (a word that loads 0 is skipped unwritten: a bit set after that load comes with a later `pending`, as its producer
 /// sets the stale bit, then the summary bit, then `pending`), and invalidates each listed

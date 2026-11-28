@@ -3812,39 +3812,56 @@ fn guest_fault(
     deliver(&mut s, Event::Exception([vector, error, cr2]));
     unsafe { dispatch(&mut s) }
 }
+/// Owned recovery information for one native site. The frame belongs to this vCPU, but
+/// the placed record and its x87 companion sites may be retired during a host exit.
+struct BankSite {
+    rip: u64,
+    saved_nzcv: bool,
+    cf_inverted: bool,
+    x87: Option<object::X87Map>,
+    integer_reg: Option<u8>,
+}
+
+impl BankSite {
+    fn at(b: &Block, site: &Site) -> Self {
+        let sites = cache::sites(b);
+        let x87 = sites.binary_search_by_key(&(site.insn_native_offset | 1), |m| m.native_offset)
+            .ok().and_then(|i| object::x87_map(&sites[i]));
+        // A FISTP m64 may still hold the integer from its block's FILD. Its split or
+        // operand-check stub uses the paired store's register when the instruction reruns.
+        let store = if site.kind == object::kind::SPLIT {
+            sites.binary_search_by_key(&site.guest_offset2, |a| a.native_offset).ok().map(|i| &sites[i])
+        } else if site.kind == object::kind::SEGMENT {
+            sites.iter().find(|a| a.guest_offset == site.guest_offset && a.guest_offset2 == object::X87_INT64 && a.kind == object::kind::STORE)
+        } else {
+            Some(site)
+        };
+        Self {
+            rip: cache::running_rip(b).wrapping_add(u64::from(site.guest_offset)),
+            saved_nzcv: site.nzcv == object::NZCV_SAVED,
+            cf_inverted: site.cf_inverted != 0,
+            x87,
+            integer_reg: store.filter(|a| a.guest_offset2 == object::X87_INT64 && a.kind == object::kind::STORE)
+                .map(|a| a.data_reg[0]),
+        }
+    }
+
+    fn bank(self, s: &mut State, f: &NativeFrame) {
+        let nzcv = if self.saved_nzcv { f.x[PRE_NZCV_REG as usize] & 0xf000_0000 } else { f.nzcv };
+        bank(&mut s.cpu, f, nzcv, self.cf_inverted);
+        s.cpu.rip = self.rip;
+        if let Some(map) = self.x87 {
+            x87::rebuild(&map, f);
+        }
+        if let Some(reg) = self.integer_reg && s.cpu.code_mode() == Some(CodeMode::Compat32) {
+            x87::keep_integer(self.rip, f.x[reg as usize & 31], s.cpu.cr3 & !(1 << 63));
+        }
+    }
+}
+
 /// Banks the exact state at the start of `site`'s guest instruction in `b` (see [`guest_fault`]).
 fn bank_at(s: &mut State, f: &NativeFrame, b: &Block, site: &Site) {
-    let nzcv = match site.nzcv {
-        object::NZCV_SAVED => f.x[PRE_NZCV_REG as usize] & 0xf000_0000,
-        _ => f.nzcv,
-    };
-    bank(&mut s.cpu, f, nzcv, site.cf_inverted != 0);
-    s.cpu.rip = cache::running_rip(b).wrapping_add(site.guest_offset as u64);
-    // M2 task 4: the x87 stack state generated code did not write before this instruction ([`object::kind::X87MAP`]).
-    let sites = cache::sites(b);
-    if let Ok(i) = sites.binary_search_by_key(&(site.insn_native_offset | 1), |m| m.native_offset)
-        && let Some(map) = object::x87_map(&sites[i])
-    {
-        x87::rebuild(&map, f);
-    }
-    // M2 task 4: the store of a FISTP m64 that was storing its block's FILD m64's integer: kept for the instruction's rerun
-    // ([`frame::X87_INT`]; 32-bit code, where the FISTP that starts a unit looks for it).
-    // (At the split stub of such a store, one that crosses a page, the mark is its access's.)
-    // (M2 checkpoint C: at the instruction's operand check, which precedes the store, the mark is the instruction's store's;
-    // the integer is in that store's register since the FILD: admission holds the code to it, no write of that register
-    // between the check and the store, `Verifier::segment_checks`.)
-    let store = if site.kind == object::kind::SPLIT {
-        sites.binary_search_by_key(&site.guest_offset2, |a| a.native_offset).ok().map(|i| sites[i])
-    } else if site.kind == object::kind::SEGMENT {
-        sites.iter().find(|a| a.guest_offset == site.guest_offset && a.guest_offset2 == object::X87_INT64 && a.kind == object::kind::STORE).copied()
-    } else {
-        Some(*site)
-    };
-    if let Some(a) = store.filter(|a| a.guest_offset2 == object::X87_INT64 && a.kind == object::kind::STORE)
-        && s.cpu.code_mode() == Some(CodeMode::Compat32)
-    {
-        x87::keep_integer(s.cpu.rip, f.x[a.data_reg[0] as usize & 31], s.cpu.cr3 & !(1 << 63));
-    }
+    BankSite::at(b, site).bank(s, f);
 }
 
 /// Self-modifying code: the instruction at `site` of `b` writes `gpa`'s page (a store, a split store or its walk's

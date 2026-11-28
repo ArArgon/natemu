@@ -19,6 +19,8 @@
   once (sent = received per flow), priority respected at every handler entry, timer deliveries never more than expiries.
 - `halt`: HLT across peers: an IPI ring at 2 and 4 CPUs, each CPU halting until its next receipt; every CPU must reach
   its end (the driver must never end a vCPU a peer can still wake).
+- `shared-flush-private`: a halted peer and, at four vCPUs, a completed device read and a posted compile held across
+  the leader's 2 MiB capacity fills. The test driver releases the peers only after observing at least two new flushes.
 - `cost` (not in the default set): microseconds per iteration of an xAPIC EOI, TPR write and register read, an x2APIC
   EOI and TPR WRMSR, and a NOP loop, as K2's slope method.
 - `cases`: natemu-only driver cases (SDM): xAPIC widths and alignment, a disabled APIC's page, re-enable resets,
@@ -297,6 +299,99 @@ def cmd_stress(a, report):
     return failures
 
 
+def cmd_flush_peers(a, report):
+    """Hold actual HLT, completed MMIO and posted FEX exits across two private capacity fills."""
+    failures = []
+    chain, compiler, device = 0x180000, 0x168000, 0xfeb00000
+    # K1's branch chain. Its final increment and return must run on both passes.
+    jumps = b'\x74\x00' * 81_920 + bytes.fromhex('49ffc7c3')  # inc r15; ret
+    leader = f"""    mov ebx, {device:#x}
+    mov rax, [rbx]
+    xor r15d, r15d
+    mov eax, {chain:#x}
+    call rax
+    mov eax, {chain:#x}
+    call rax
+    mov [{{data}}], r15
+    mov qword [rbx+8], 1
+{apic.send('x2', 0x50, 1)}"""
+    halted = """    xor r15d, r15d
+    call increment
+    sti
+    hlt
+    cli
+    call increment
+    mov [{data}], r15
+    jmp finished
+increment:
+    inc r15
+    ret
+finished:"""
+    # COUNTER returns the number of earlier reads. Commit each load exactly once,
+    # including the first result, delivered after the host has already acted on it.
+    mmio = f"""    mov ebx, {device + 0xf00:#x}
+    mov r15, 0x12345678
+    mov r15, [rbx]
+    mov [{{data}}], r15
+    mov r14, [rbx]
+    mov [{{data}}+8], r14"""
+    compile_peer = f"""    xor r15d, r15d
+    mov eax, {compiler:#x}
+    call rax
+    mov [{{data}}], r15"""
+    for n in (2, 4):
+        peers = [halted] if n == 2 else [halted, mmio, compile_peer]
+        prog, _ = apic.build('shared-flush-private', 'x2', [leader, *peers], [0x50])
+        prog['bodies'].append({'addr': hex(chain), 'code': jumps.hex()})
+        if n == 4:
+            prog['bodies'].append({'addr': hex(compiler), 'code': '4981c734120000c3'})  # add r15, 0x1234; ret
+        text = f'mmio {device:#x} {device:#x} unassigned\n' + events.description(prog, [[] for _ in range(n)])
+        for limit in (0, 1):
+            name = f"{prog['name']}-{'one' if limit else 'default'}"
+            options = ['--code-cache', str(2 << 20), '--device-at', hex(device), '--flush-peers',
+                       '--compile-deadline-ms', '30000'] + ([limit] if limit else [])
+            rc, out, err = driver(a.host, a.runtime, a.fexc, text, a.out / 'work' / name, options, timeout=240)
+            problems = [f'driver exit {rc}: {err[-400:]}'] if rc else []
+            capacity = []
+            resets = []
+            if rc == 0 and (not out or len(out.get('cpus', [])) != n):
+                problems.append(f'expected {n} CPU reports')
+            if not problems:
+                cpus, mem = out['cpus'], natemu_memory(out)
+                for i, c in enumerate(cpus):
+                    end = body_end(prog, apic.CODE(i))
+                    if c['stop'] != 'reached' or smp.num(c['rip']) != end:
+                        problems.append(f"cpu{i} stopped {c['stop']} {c['reason']} at {c['rip']}, expected {end:#x}")
+                    problems += [f'cpu{i} {p}' for p in per_vcpu_checks(c)]
+                    count = c['stats']['k1']['capacity_flushes']
+                    capacity.append(count)
+                    resets.append(c['stats']['k1']['flushes'])
+                    if i == 0 and count < 2:
+                        problems.append(f'leader ran out of capacity {count} times, expected at least twice')
+                    if i and count:
+                        problems.append(f'cpu{i} exhausted its own capacity {count} times')
+                    if i == 1 and (not c['stats']['halts'] or mem.read(apic.COUNTS(i) + 8 * 0x50) != 1):
+                        problems.append(f"cpu{i} capacity {count}, halts {c['stats']['halts']}, "
+                                        f"IPIs {mem.read(apic.COUNTS(i) + 8 * 0x50)}")
+                    got = mem.read(apic.DATA(i))
+                    expect = [2, 2, 0, 0x1234][i]
+                    if got != expect:
+                        problems.append(f'cpu{i} returned value {got}, expected {expect}')
+                if n == 4:
+                    last = mem.read(apic.DATA(2) + 8)
+                    log = [(cpu, off, width, write, smp.num(value)) for cpu, off, width, write, value
+                           in out['devices'][0]['log'] if cpu == 2]
+                    regs = [smp.num(cpus[2]['gpr'][i]) for i in (15, 14)]
+                    if regs != [0, 1]:
+                        problems.append(f'cpu2 MMIO results in r15/r14 {regs}, expected [0, 1]')
+                    if last != 1 or log != [(2, 0xf00, 8, 0, 0), (2, 0xf00, 8, 0, 1)]:
+                        problems.append(f'cpu2 final counter {last}, device operations {log}')
+            report.append({'name': name, 'problems': problems, 'capacity_flushes': capacity, 'resets': resets})
+            failures += [f'{name}: {p}' for p in problems]
+            print(name, 'ok' if not problems else problems, 'capacity flushes', capacity, flush=True)
+    return failures
+
+
 def cmd_halt(a, report):
     """HLT across peers: the IPI ring (apic.pingpong_program) at 2 and 4 CPUs, block sizes default and 1: every CPU
     reaches its end with every receipt (the driver must never end a vCPU a peer can still wake)."""
@@ -515,7 +610,7 @@ def main():
     a.out.mkdir(parents=True, exist_ok=True)
     a.host, a.runtime = vm.build()
     report, failures = {}, []
-    for mode, fn in (('qemu', cmd_qemu), ('ipi', cmd_ipi), ('timers', cmd_timers), ('stress', cmd_stress), ('halt', cmd_halt), ('cases', cmd_cases), ('cost', cmd_cost)):
+    for mode, fn in (('qemu', cmd_qemu), ('ipi', cmd_ipi), ('timers', cmd_timers), ('stress', cmd_stress), ('halt', cmd_halt), ('shared-flush-private', cmd_flush_peers), ('cases', cmd_cases), ('cost', cmd_cost)):
         if mode in a.only:
             report[mode] = []
             failures += fn(a, report[mode])

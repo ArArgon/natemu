@@ -149,12 +149,32 @@ pub(super) fn ones(
         super::reset_shadows(s);
         return true;
     }
-    readable_pages(s, touched, device).unwrap_or_else(|why| refuse(*s, f, b, site, why))
+    readable_pages(s, touched, device, |s, gpa| {
+        // This is a classification, before any guest access. Save the running instance's
+        // recovery information while its record exists. Leave the live x87 state alone
+        // if the native instruction can resume unchanged.
+        let recovery = BankSite::at(b, site);
+        let generation = s.generation;
+        let status = unsafe { page(s, gpa) };
+        if s.generation != generation || cache::flush_pending() {
+            recovery.bank(s, f);
+            take_invalidations(s);
+            // The guest already crossed this boundary (possibly under MOV SS or STI).
+            // Re-fetch this instruction without checking for a breakpoint or IRQ twice.
+            step(s)
+        }
+        status
+    }).unwrap_or_else(|why| refuse(*s, f, b, site, why))
 }
 
 /// Share the native read-shadow classification with resident operations whose CPU bank already
 /// describes the instruction. A strict unassigned stop is reported to the caller at its own fault root.
-fn readable_pages(s: &mut State, touched: [Option<u64>; 2], mut device: [Option<u64>; 2]) -> Result<bool, u64> {
+fn readable_pages(
+    s: &mut State,
+    touched: [Option<u64>; 2],
+    mut device: [Option<u64>; 2],
+    mut classify: impl FnMut(&mut State, u64) -> u64,
+) -> Result<bool, u64> {
     // M2 Part 2: a page of ROM (the firmware image, or the legacy ROM range) is shadowed read-only onto its own bytes (no
     // host request; not global, so a CR3 load drops it and the next read shadows it again); the caller retries the read,
     // which then runs natively.
@@ -194,7 +214,7 @@ fn readable_pages(s: &mut State, touched: [Option<u64>; 2], mut device: [Option<
             claimed = true;
             continue;
         }
-        match unsafe { page(s, gpa) } {
+        match classify(s, gpa) {
             status::DONE => {}
             status::CLAIMED => {
                 // The host's registry is frozen: remember the claim instead of asking again.
@@ -246,7 +266,7 @@ pub(super) fn string_operand(s: &mut State, va: u64, gpa: [u64; 2], first: usize
     }
     let touched = [Some(va), crosses.then(|| segments::wrap(&s.cpu, va + first as u64))];
     let device = [0, 1].map(|k| touched[k].and_then(|_| (!ram(gpa[k])).then_some(gpa[k])));
-    match readable_pages(s, touched, device) {
+    match readable_pages(s, touched, device, |s, gpa| unsafe { page(s, gpa) }) {
         Ok(true) => {}
         Ok(false) => stop_with(s, status::FORM),
         Err(why) => stop_with(s, why),
