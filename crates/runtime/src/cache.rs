@@ -385,21 +385,17 @@ fn remap_record(b: &Block, id: u32) {
 fn remap_check(rip: u64, context: u64, gpa0: u64) -> bool {
     let set_idx = remap_set_idx(rip, context);
     let base = set_idx * area::REMAP_INDEX_WAYS;
-    let (meta_used, blocks, gen_wrapped) = {
+    let (meta_used, gen_wrapped) = {
         let c = control();
-        (c.meta_used, c.blocks as usize, c.gen_wrapped)
+        (c.meta_used, c.gen_wrapped)
     };
     let ways = unsafe { core::slice::from_raw_parts(remap_index(base), area::REMAP_INDEX_WAYS) };
-    let idx = unsafe { core::slice::from_raw_parts(index(0), blocks) };
     crate::cache_s1::remap_check_in(
         ways,
-        remap_overflow_get(set_idx),
-        idx,
         rip,
         context,
         gpa0,
         meta_used,
-        |meta| record_id(u64::from(meta)),
         block_by_id,
         page_gens(),
         gen_wrapped,
@@ -1279,7 +1275,7 @@ pub fn relink_if_suspended(id: u32) -> &'static Block {
     block_by_id(id)
 }
 /// Diagnostics only (`perf` accounting; `pic-count` miss split): walk-free lookup of a ready, live block for
-/// `(rip, context)`, checking `current_at`, then `SYS_L2`, then backwards `INDEX` scan on `pic-count` or `sys_l2_dropped`.
+/// `(rip, context)`, checking `current_at`, then `SYS_L2` (O(1) in `perf`), then backwards `INDEX` scan on `pic-count`.
 #[cfg(any(feature = "perf", feature = "pic-count"))]
 pub fn kept_at(rip: u64, context: u64) -> Option<&'static Block> {
     if let Some(b) = current_at(rip, context) {
@@ -1305,7 +1301,8 @@ pub fn kept_at(rip: u64, context: u64) -> Option<&'static Block> {
         }
         i = (i + 1) & mask;
     }
-    if cfg!(feature = "pic-count") || control().sys_l2_dropped != 0 {
+    #[cfg(feature = "pic-count")]
+    {
         for n in (0..control().blocks as usize).rev() {
             let b = block(n);
             let st = state_acquire(b);
@@ -1345,20 +1342,9 @@ pub fn has_lookup_candidate(rip: u64, gpa0: u64, context: u64) -> bool {
     }
     let set_idx = remap_set_idx(rip, context);
     let base = set_idx * area::REMAP_INDEX_WAYS;
-    let (meta_used, blocks) = {
-        let c = control();
-        (c.meta_used, c.blocks as usize)
-    };
+    let meta_used = control().meta_used;
     let ways = unsafe { core::slice::from_raw_parts(remap_index(base), area::REMAP_INDEX_WAYS) };
-    let idx = unsafe { core::slice::from_raw_parts(index(0), blocks) };
-    crate::cache_s1::has_lookup_candidate_remap_in(
-        ways,
-        remap_overflow_get(set_idx),
-        idx,
-        meta_used,
-        |meta| record_id(u64::from(meta)),
-        matches,
-    )
+    crate::cache_s1::has_lookup_candidate_remap_in(ways, meta_used, matches)
 }
 /// Unified `shared::Table` executable lookup for `(rip, context, gpa0, flags0)`, lazily resolving page 1 via `page1`.
 pub fn lookup(
@@ -1456,8 +1442,7 @@ pub fn tlb(global: bool) -> Option<u64> {
         (c.epoch, c.global_epoch, c.global_flushes) = (epoch, global_epoch, global_flushes);
     }
     if global {
-        // Global TLB flush makes records non-current rather than dead, so `REMAP_OVERFLOW` must stay set until
-        // arena `reset()` clears `REMAP_OVERFLOW`.
+        // After a global flush zero blocks are current (`tlb_flush_state` cleared `REMAP_OVERFLOW`).
         // No block is current: the dispatcher's table is emptied, the others hold no context any more (perf chunk 12: their
         // contexts' slots miss until those take a table again, as at a reset).
         let now = control().l1_table as usize;

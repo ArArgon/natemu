@@ -559,28 +559,33 @@ pub fn remap_overflow_set_in(overflow: &mut [u8], set_idx: usize) {
 }
 
 /// Advances TLB flush epoch state (`epoch`, and `global_epoch` / `global_flushes` when `global`).
-/// A global TLB flush makes records non-current rather than dead, so `_remap_overflow` (`REMAP_OVERFLOW`)
-/// stays set until arena `reset()`.
+/// On a global flush (`global == true`), zero blocks remain current, so `REMAP_OVERFLOW` (`remap_overflow`)
+/// is cleared because `current_at` cannot miss any current block until new current blocks overflow a set.
 #[inline(always)]
 pub fn tlb_flush_state(
     global: bool,
     epoch: &mut u64,
     global_epoch: &mut u64,
     global_flushes: &mut u64,
-    _remap_overflow: &mut [u8],
+    remap_overflow: &mut [u8],
 ) {
     *epoch += 1;
     if global {
         *global_epoch = *epoch;
         *global_flushes += 1;
+        remap_overflow.fill(0);
     }
 }
 
 /// Inserts or updates `(rip, context) -> id` in `ways` (4-way set), scanning all 4 ways first for an existing matching
-/// key so an earlier empty way never duplicates a key in a later way. Prefers empty, then dead, then live non-current
-/// ways before modulo eviction; returns `true` whenever a live block (current or non-current) had to be evicted —
-/// including replacing a distinct live ID (`cur != id && live`) for the same `(rip, context)` — and returns `false` when
-/// updating in place with the same `id` or replacing an unlive record (caller sets `REMAP_OVERFLOW` on `true`).
+/// key so an earlier empty way never duplicates a key in a later way. `REMAP_OVERFLOW` serves `current_at_in`
+/// exclusively (falling back in bounded O(bucket chain) to `LINEAR_HEADS[lbucket(rip >> 12)]`):
+/// - On same-key match, updates `ways[w] = id` and returns `cur != id && live && current_cand` (overflow is only
+///   needed when replacing a distinct live current record that `current_at_in` might still need to find).
+/// - Otherwise prefers empty, dead, or live non-current (`first_stale`) ways, returning `false` because evicting
+///   empty, dead, or non-current records cannot hide any live current block from `current_at_in`.
+/// - Only when all 4 ways hold distinct live current records, evicts `w = (id as usize) & (REMAP_INDEX_WAYS - 1)`
+///   and returns `true` so the caller sets `REMAP_OVERFLOW`.
 #[allow(clippy::too_many_arguments)]
 pub fn remap_record_in<'a>(
     ways: &mut [u32],
@@ -609,25 +614,23 @@ pub fn remap_record_in<'a>(
         let live = st & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
             && cb.flags & DEAD == 0
             && gens_live_in(gens, cb, gen_wrapped);
+        let current_cand = is_current(cb);
         if st & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
             && cb.rip == rip
             && cb.context == context
         {
             ways[w] = id;
-            return cur != id && live;
+            return cur != id && live && current_cand;
         }
         if !live {
             first_dead.get_or_insert(w);
-        } else if !is_current(cb) {
+        } else if !current_cand {
             first_stale.get_or_insert(w);
         }
     }
-    if let Some(w) = first_empty.or(first_dead) {
+    if let Some(w) = first_empty.or(first_dead).or(first_stale) {
         ways[w] = id;
         false
-    } else if let Some(w) = first_stale {
-        ways[w] = id;
-        true
     } else {
         let w = (id as usize) & (REMAP_INDEX_WAYS - 1);
         ways[w] = id;
@@ -699,20 +702,16 @@ pub fn current_at_in<'a>(
     None
 }
 
-/// Checks `REMAP_INDEX` ways (never clearing live ways, preserving the invariant that every live `INDEX`
-/// record is either resident in `REMAP_INDEX` or covered by `REMAP_OVERFLOW == 1`) and, when `overflowed` is
-/// true and no way matched, scans `index` backwards for a live ready executable block at `(rip, context)` whose
-/// `source_gpa[0] != gpa0 & !0xfff`.
+/// Probes `ways` (O(1), read-only) for a live ready executable block at `(rip, context)` whose
+/// `source_gpa[0] != gpa0 & !0xfff`. `Control::remapped` is a diagnostic counter (`REMAP_INDEX` has
+/// 262,144 slots; collision forgets a record, just like `ENTERED_AT`).
 #[allow(clippy::too_many_arguments)]
 pub fn remap_check_in<'a>(
     ways: &[u32],
-    overflowed: bool,
-    index: &[u32],
     rip: u64,
     context: u64,
     gpa0: u64,
     meta_used: u64,
-    meta_to_id: impl Fn(u32) -> u32,
     block_by_id: impl Fn(u32) -> &'a Block,
     gens: &[AtomicU32],
     gen_wrapped: u64,
@@ -736,26 +735,13 @@ pub fn remap_check_in<'a>(
             return true;
         }
     }
-    if overflowed {
-        for &meta_off in index.iter().rev() {
-            let id = meta_to_id(meta_off);
-            if id != 0 && is_remapped(block_by_id(id)) {
-                return true;
-            }
-        }
-    }
     false
 }
 
-/// Checks `REMAP_INDEX` ways and, when `overflowed` is true and no way matched, scans `index` backwards
-/// so post-`INVLPG` non-current records evicted from a full 4-way set still satisfy `has_lookup_candidate`.
-#[allow(clippy::too_many_arguments)]
+/// Probes `ways` (O(1)) for a matching candidate block ID in `REMAP_INDEX`.
 pub fn has_lookup_candidate_remap_in(
     ways: &[u32],
-    overflowed: bool,
-    index: &[u32],
     meta_used: u64,
-    meta_to_id: impl Fn(u32) -> u32,
     matches: impl Fn(u32) -> bool,
 ) -> bool {
     use natemu_abi::execution::cache::REMAP_INDEX_WAYS;
@@ -763,14 +749,6 @@ pub fn has_lookup_candidate_remap_in(
     for &id in ways {
         if id != 0 && (u64::from(id) << 4) < meta_used && matches(id) {
             return true;
-        }
-    }
-    if overflowed {
-        for &meta_off in index.iter().rev() {
-            let id = meta_to_id(meta_off);
-            if id != 0 && matches(id) {
-                return true;
-            }
         }
     }
     false
