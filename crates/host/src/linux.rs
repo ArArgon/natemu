@@ -471,11 +471,14 @@ pub struct Boot {
     pub vcpus: usize,
     /// The RSDP's guest-physical address (default the ACPI NVS range's start).
     pub rsdp: u64,
-    /// Each vCPU's code cache (default the largest, `CODE_BYTES_MAX` less its head).
+    /// Each vCPU's code cache (default one region, `CODE_BYTES_MAX` less its head; more: a row of regions).
     pub code_bytes: usize,
     /// Each vCPU's shadow-table pool, in pages (`machine.shadow_pool_pages`; default the whole reservation,
     /// `shadow::POOL_MAX_PAGES`; at least `shadow::POOL_MIN_PAGES`).
     pub shadow_pool_pages: usize,
+    /// The store's code in MiB, in whole regions (`machine.shared_code_mib`, shared-code plan section 3; default `None`:
+    /// the budget rule, `execution::store_regions`).
+    pub shared_code_mib: Option<usize>,
     /// Where COM1's output goes as it is sent (default none: the UART keeps it; [`Prepared::serial_bytes`] counts it either
     /// way, [`Prepared::serial_error`] reports a failed write).
     pub serial: Option<Box<dyn Write + Send>>,
@@ -591,6 +594,7 @@ impl Boot {
             rsdp: boot::ACPI_NVS.0,
             code_bytes: exec::cache::CODE_BYTES_MAX - exec::cache::HEAD_BYTES,
             shadow_pool_pages: natemu_abi::shadow::POOL_MAX_PAGES,
+            shared_code_mib: None,
             serial: None,
             strict_unassigned: false,
             lost_ticks: clock::LostTicks::DEFAULT,
@@ -697,6 +701,7 @@ impl Boot {
             self.pool,
             &[],
             self.shadow_pool_pages,
+            self.shared_code_mib,
         )?;
         let plan = plan_tables_with(
             self.vcpus,
@@ -943,6 +948,7 @@ impl Boot {
             self.pool,
             &firmware.image,
             self.shadow_pool_pages,
+            self.shared_code_mib,
         )?;
         let loaded = boot::firmware::loaded(&firmware);
         let lost = self.lost_ticks;
@@ -1060,7 +1066,8 @@ fn sampler(
 /// A loaded VM, ready to run.
 pub struct Prepared {
     backing: Backing,
-    /// The guest's RAM in bytes (the memory cache's cap, `Compiler::share_for`).
+    /// The guest's RAM in bytes.
+    #[allow(dead_code)]
     ram: u64,
     /// Mapped device memory, in the region table's order (the bus's (slot, function, BAR) order, `pci::Mapped::regions`):
     /// the VM maps each above the backing and every window aliases it at `MAPPED_VA` (`vm::mapping_plan`). Empty: none,
@@ -1285,7 +1292,7 @@ impl Prepared {
             compiler.perf = crate::perf::Recorder::new(v, start)?;
             compiler.vcpu = v as u8;
             compiler.pool = backing.pool.clone();
-            compiler.share_for(&answers, self.ram);
+            compiler.share_for_backing(&answers, &backing);
             compiler.check_reuse = self.check_reuse;
             compiler.page_currency = self.page_currency;
             compiler.writable_on_read = self.writable_on_read;

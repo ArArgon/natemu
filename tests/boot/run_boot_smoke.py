@@ -41,11 +41,19 @@ nasm, appended to the initrd as /natemu-sparse): one page in each of 300 regions
 times, which needs about 600 shadow table pages a pass. Each boot must then also show `natemu-sparse-rc=42` and
 evictions on some vCPU (the driver's per-vCPU `evictions`): the full-pool reset runs on a real SMP boot
 (`boot-startup-small-pool`, N = 285, the least a launch may set; busybox alone never fills it).
+`--regions N` (with `startup`; 2 to 4): each vCPU's code area is a row of N regions (boot-linux's `--code-cache` above one
+region's worth; shared-code plan chunk 2) of which each takes only REGION_CAP bytes of code (the host's test hook
+NATEMU_REGION_CAP), so the boot's code fills region 0 and goes on in the later ones, flushing when the row is full. Each
+boot must then also show, on the BSP, code placed in the row's last region (the driver's `k1.peak[0]`, the highest fill
+point, a code-area offset: at least N - 1 regions' 128 MiB) and at least one flush of the row beside the driver's first:
+a real SMP boot runs its dispatcher, probes and linker through the regions' head aliases (`boot-startup-regions`, N = 2:
+a head branch that left the last region for one above would fault, where with more regions it lands on the head again
+from an odd region).
 
     tests/boot/run_boot_smoke.py --fexc FEXC --out DIR [--vcpus 1 4] [--kernel BZIMAGE] [--initrd FILE]
         [--timeout SECONDS] [--only i386]
     tests/boot/run_boot_smoke.py --only startup --host HOST --runtime RUNTIME --fexc FEXC --out DIR [--vcpus 2 4]
-        [--shadow-pool-pages N]
+        [--shadow-pool-pages N] [--regions N]
 
 The compile cache is off unless NATEMU_COMPILE_CACHE is set (hermetic). Writes DIR/smoke-N.serial, DIR/smoke.json;
 exit 1 on a failure."""
@@ -240,10 +248,14 @@ def startup_judge(n, mailbox, rep, fields):
     return diffs
 
 
+REGION_BYTES = 128 << 20          # natemu_abi::execution::cache::REGION_BYTES
+REGION_CAP = 4 << 20              # code bytes a region takes under `--regions` (NATEMU_REGION_CAP)
+
+
 def startup(a, n, mailbox):
     """One `startup` boot: the driver's report, the script's fields, the judge's differences, the run's time."""
     pool = a.shadow_pool_pages
-    name = f"startup-{'mailbox' if mailbox else 'no-mailbox'}-n{n}{f'-pool{pool}' if pool else ''}"
+    name = f"startup-{'mailbox' if mailbox else 'no-mailbox'}-n{n}{f'-pool{pool}' if pool else ''}{f'-regions{a.regions}' if a.regions else ''}"
     serial = a.out / f'{name}.serial'
     initrd, cmdline = a.initrd, STARTUP_CMDLINE
     if pool:
@@ -257,10 +269,16 @@ def startup(a, n, mailbox):
         assert cmdline != STARTUP_CMDLINE
     cmd = [a.host, a.runtime, 'boot-linux', a.fexc, a.kernel, '--initrd', initrd, '--cmdline', cmdline,
            '--vcpus', str(n), '--serial', serial, *([] if mailbox else ['--no-mailbox']),
-           *(['--shadow-pool-pages', str(pool)] if pool else [])]
+           *(['--shadow-pool-pages', str(pool)] if pool else []),
+           # (More than N - 1 regions' worth of code and less than N's.)
+           *(['--code-cache', str((a.regions - 1) * REGION_BYTES + (64 << 20))] if a.regions else [])]
+    env = dict(os.environ)
+    env.pop('NATEMU_REGION_CAP', None)
+    if a.regions:
+        env['NATEMU_REGION_CAP'] = str(REGION_CAP)
     t0 = time.monotonic()
     try:
-        r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, timeout=a.timeout)
+        r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, timeout=a.timeout, env=env)
         out, err, rc = r.stdout, r.stderr, r.returncode
     except subprocess.TimeoutExpired as e:
         text = lambda b: b.decode(errors='replace') if isinstance(b, bytes) else b or ''
@@ -283,8 +301,15 @@ def startup(a, n, mailbox):
             diffs.append(f"sparse-rc: {fields.get('sparse-rc')!r}, want '42' (tests/boot/sparse_static.asm)")
         if not sum(e or 0 for e in evictions):
             diffs.append(f'evictions {evictions!r} with a pool of {pool} pages, want some (the full-pool reset untested)')
+    # Regions (`--regions`): the BSP's row is N regions and its code reached a later one.
+    k1 = rep.get('stats', {}).get('k1', {})
+    regions = dict(regions=k1.get('regions'), peak=(k1.get('peak') or [None])[0], flushes=k1.get('flushes'), ctr_el0=k1.get('ctr_el0'))
+    if a.regions and ((regions['regions'] or [0])[0] != a.regions or (regions['peak'] or 0) < (a.regions - 1) * REGION_BYTES
+                      or (regions['flushes'] or 0) < 2):
+        diffs.append(f'regions {regions!r}: want a row of {a.regions}, code placed past {(a.regions - 1) * REGION_BYTES:#x} (the last region) '
+                     'and a flush of the full row')
     cmos = {x['port']: [x['reads'], x['writes']] for x in rep.get('ports', []) if x['port'] in ('0x70', '0x71')}
-    return dict(case=name, vcpus=n, mailbox=mailbox, ok=not diffs, diffs=diffs, wall_s=wall, evictions=evictions,
+    return dict(case=name, vcpus=n, mailbox=mailbox, ok=not diffs, diffs=diffs, wall_s=wall, evictions=evictions, code=regions,
                 run_s=rep.get('stats', {}).get('seconds'), uptime_s=fields.get('uptime'),
                 waiting=[c.get('waiting') for c in rep.get('vcpus', [])], cmos_ports=cmos, fields=fields,
                 last=[line for line in text.splitlines() if line.strip()][-5:] if diffs else [])
@@ -303,6 +328,8 @@ def main():
     ap.add_argument('--runtime', help='startup: the resident')
     ap.add_argument('--shadow-pool-pages', type=int, help="startup: each vCPU's shadow pool in pages (boot-linux's); each "
                     'boot must then also have filled it at least once (vCPU 0\'s evictions)')
+    ap.add_argument('--regions', type=int, choices=(2, 3, 4), help="startup: each vCPU's code area a row of this many regions, "
+                    'each taking REGION_CAP bytes; each boot must then also have placed code in a later region')
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     os.environ.setdefault('NATEMU_COMPILE_CACHE', 'off')

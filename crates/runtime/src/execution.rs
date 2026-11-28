@@ -106,8 +106,10 @@ const BLOCK_SPSR: u64 = 0x340;
 fn from_el0(spsr: u64) -> bool {
     spsr & 0x1f == 0
 }
-/// The resident's private window (its pages are EL1-only, the code area EL0 execute-only; the guest-RAM alias included).
-const WINDOW: core::ops::Range<u64> = PRIVATE..PRIVATE + PRIVATE_BYTES;
+/// The resident's private window (its pages are EL1-only, the code area EL0 execute-only; the guest-RAM alias included)
+/// and, above it, the code area's two aliases (the region row) and the store (`cache::store`), with the unmapped addresses
+/// between.
+const WINDOW: core::ops::Range<u64> = PRIVATE..cache::store::END_VA;
 
 fn record() -> *mut State {
     STATE_VA as *mut State
@@ -212,6 +214,7 @@ pub unsafe fn start() -> ! {
         halt(&s, stop::UNSUPPORTED_MODE)
     }
     cache::fill_probes();
+    cache::store_test_start();
     cache::reset();
     #[cfg(feature = "io-test-hooks")]
     crate::io_test::ready(s.vcpu as usize);
@@ -762,6 +765,11 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
         s.linker += 1;
         // The block that ran the `svc` (one search: nothing below changes the cache before `find`).
         let ran = cache::block_at(elr.wrapping_sub(4));
+        if let Some(b) = ran
+            && natemu_abi::execution::cache::region(u64::from(b.code)) == 3
+        {
+            cache::control().r3_linker_traps += 1;
+        }
         // (Split-check plan step A: an exit through a split block's cold code, its link made already.)
         if let Some(b) = ran
             && let Some(o) = link_point_of(b, elr.wrapping_sub(4))
@@ -1723,13 +1731,12 @@ unsafe fn checked(s: &mut State, copy: &Block) -> bool {
             };
             let staged = |k: u64| staged_word(&h, 4 * k);
             let sites = cache::sites(t);
-            // The computed exit's word is `b` to its context's dispatcher slot from the copy's place (perf chunk 12).
+            // The computed exit's word is `b` to its context's dispatcher slot from the copy's place (perf chunk 12), in the
+            // head alias of the copy's region.
             let at = u64::from(t.code) + u64::from(t.dispatch_exit);
+            let slot = natemu_abi::execution::cache::head_at(at, cache::dispatcher_for(copy.context));
             let dispatch = t.dispatch_exit == 0
-                || code(u64::from(t.dispatch_exit) / 4)
-                    == 0x1400_0000
-                        | (cache::dispatcher_for(copy.context).wrapping_sub(at) >> 2) as u32
-                            & 0x03ff_ffff;
+                || code(u64::from(t.dispatch_exit) / 4) == 0x1400_0000 | (slot.wrapping_sub(at) >> 2) as u32 & 0x03ff_ffff;
             // The template's relocations it carries are the host's answer's (each packable one of the staged table is among
             // them, as many), and the host found its answer a template too.
             let reloc = |i: u32| unsafe {
@@ -2294,6 +2301,7 @@ unsafe fn enter(s: &mut State, block: &Block) -> ! {
     // entry, including a fast SYSRET. A link, fast miss, or precise retry keeps the same hidden
     // descriptors; while 64-bit code runs (including inline SWAPGS), neither view is published.
     cache::publish_segment_view(s.cpu.compat_segment_records());
+    let was_mid_string = s.mid_string != 0;
     s.mid_string = 0; // the next resident entry is at another boundary
     // X2: a shadow still set here covers the block's first instruction with no event pending (else `find` stepped it).
     // Every later resident entry follows a completed instruction but a stop at this block's first word, which arms
@@ -2482,6 +2490,21 @@ unsafe fn enter(s: &mut State, block: &Block) -> ! {
     if s.shadow_entry != 0 {
         s.shadow_entry = pc;
     }
+    // The store's test hook (`Control::store_test`): every other entry goes in through the store's trampoline, which
+    // reaches this vCPU's dispatcher's miss with the RIP in x0 (and the vCPU's mark, `cache::store_test_missed`);
+    // interrupts masked for its three words, which are no block's. Excluded during mid-REP and RFLAGS.RF.
+    let mut spsr = BLOCK_SPSR;
+    if !was_mid_string
+        && s.shadow_entry == 0
+        && s.stop_wanted == 0
+        && cache::control().pic_test == 0
+        && block.flags & cache::STEP == 0
+        && s.cpu.rflags & RFLAGS_RF == 0
+    {
+        if let Some(at) = cache::store_test_entry(s.cpu.rip, code.rip, u64::from(code.flags), s.blocks) {
+            (f.x[0], pc, spsr) = (s.cpu.rip, at, BLOCK_SPSR | 0x80);
+        }
+    }
     f.sp = STACK_TOP;
     sse::fill(f, &s.cpu);
     s.blocks += 1;
@@ -2494,7 +2517,7 @@ unsafe fn enter(s: &mut State, block: &Block) -> ! {
         }
         select_guest_space(s);
         crate::perf::enter(crate::perf::GUEST);
-        enter_allocated(f, pc, BLOCK_SPSR | nzcv, alignment_check(&s.cpu))
+        enter_allocated(f, pc, spsr | nzcv, alignment_check(&s.cpu))
     }
 }
 
@@ -2517,8 +2540,8 @@ pub unsafe fn returned(frame_ptr: *mut NativeFrame, kind: u64, esr: u64, far: u6
             (_, 0x3c, imm) if imm == STOP_IMM as u16 => crate::perf::STOP,
             (_, 0x15, svc::LINK) => crate::perf::LINK,
             (_, 0x15, svc::MISS)
-                if elr == cache::CODE_VA + cache::DISPATCH_MISS as u64 + 4
-                    || elr == cache::CODE_VA + natemu_abi::execution::cache::GUARD_MISS as u64 + 4 =>
+                if cache::head_pc(elr) == cache::CODE_VA + cache::DISPATCH_MISS as u64 + 4
+                    || cache::head_pc(elr) == cache::CODE_VA + natemu_abi::execution::cache::GUARD_MISS as u64 + 4 =>
             {
                 crate::perf::MISS
             }
@@ -2532,8 +2555,8 @@ pub unsafe fn returned(frame_ptr: *mut NativeFrame, kind: u64, esr: u64, far: u6
         let Some(armed) = cache::disarm() else {
             halt_native([0, 0, frame.x[30]], stop::BAD_STOP)
         };
-        // PIC study stage 2 tests: the entry frame's x0 is zero again ([`enter`]).
-        if cache::control().pic_test != 0 {
+        // PIC study stage 2 tests and the store's test hook: the entry frame's x0 is zero again ([`enter`]).
+        if cache::control().pic_test | cache::control().store_test != 0 {
             (*shared()).initial.x[0] = 0;
         }
         // S4: a watched access's software step completed; any other entry abandons a step in flight. AFP accurate chunk 3: the
@@ -2562,19 +2585,29 @@ pub unsafe fn returned(frame_ptr: *mut NativeFrame, kind: u64, esr: u64, far: u6
         if esr >> 26 != 0x15 {
             aborted(frame)
         }
+        // (The dispatcher runs at the head alias of the region the block exited from: its miss by its head offset.)
         let miss = cache::CODE_VA + cache::DISPATCH_MISS as u64 + 4;
+        let guard_miss = cache::CODE_VA + natemu_abi::execution::cache::GUARD_MISS as u64 + 4;
+        let head = cache::head_pc(elr);
         match (esr & 0xffff) as u16 {
             svc::LINK => {
                 sys_fast(frame, elr);
                 linker(frame, elr)
             }
-            svc::MISS if elr == miss => {
+            svc::MISS if head == miss => {
+                // (The store's test hook alone enters the store's row.)
+                if elr.wrapping_sub(cache::store::CODE_VA) < cache::store::ROW_BYTES {
+                    cache::store_test_missed(elr, &mut (*frame_ptr).x[0]);
+                }
+                let frame = &*frame_ptr;
                 miss_fast(frame);
                 missed(frame)
             }
             // (Frame-keyed plan 8.2: a guard stub's miss, x0 = the RIP as at the dispatcher's.)
-            svc::MISS if elr == cache::CODE_VA + natemu_abi::execution::cache::GUARD_MISS as u64 + 4 => {
-                cache::control().guard_misses += 1;
+            svc::MISS if head == guard_miss => {
+                let c = cache::control();
+                c.guard_misses += 1;
+                c.guard_miss_elr = elr;
                 miss_fast(frame);
                 missed(frame)
             }
@@ -2786,10 +2819,15 @@ unsafe fn interrupted(frame: &NativeFrame) -> ! {
         taken(&mut s);
         s
     };
-    if (cache::DISPATCH_VA..cache::DISPATCH_VA + cache::DISPATCH_BYTES as u64).contains(&elr) {
+    #[cfg(feature = "io-test-hooks")]
+    let guard_test = guard_stop::interrupt(&s, intid, elr);
+    if cache::is_dispatch_pc(elr) {
         let mut s = at_once(s, frame.x[0]);
         completed(&mut s); // a block exited into the dispatcher
         s.stops_dispatch += 1;
+        if elr >= cache::CODE_VA + natemu_abi::execution::cache::REGION_BYTES {
+            cache::control().irq_dispatch_sample = [elr, s.cpu.rip, s.stops_dispatch];
+        }
         unsafe { dispatch(&mut s) }
     }
     // PIC study (`pic-count` builds): in a link's counting stub, the exit's state: the vCPU stops at the target's start.
@@ -2803,8 +2841,6 @@ unsafe fn interrupted(frame: &NativeFrame) -> ! {
     }
     // In a page-crossing store's shared probe (`natemu_abi::execution::probe`): the block it returns to (the word after
     // the stub's split check: in x0 at the probe's first word, in d0 after it) runs on to an exit, as from inside a block.
-    #[cfg(feature = "io-test-hooks")]
-    let guard_test = guard_stop::interrupt(&s, intid, elr);
     let pc = probe_returns_to(frame, elr);
     let Some(b) = cache::block_at(pc).filter(|b| b.flags & cache::DEAD == 0) else {
         bad(s)
@@ -4956,6 +4992,9 @@ unsafe fn split(
             }
         }
         s.splits += 1;
+        if natemu_abi::execution::cache::region(u64::from(b.code)) == 3 {
+            cache::control().r3_split_completions += 1;
+        }
         write_record(record(), &s);
         // (Split-check plan step A: in the hot copy when it holds the next word, whose exits links patch; the cold code's
         // would each leave through the linker.)

@@ -196,6 +196,17 @@ const READ_ONLY: u64 = 1 << 7;
 const EL0_DATA: u64 = 1 << 6;
 const PXN: u64 = 1 << 53;
 const UXN: u64 = 1 << 54;
+impl Rights {
+    /// The descriptor bits of an alias with these rights.
+    const fn protection(self) -> u64 {
+        match self {
+            Rights::Text => READ_ONLY | UXN,
+            Rights::Code => READ_ONLY | PXN,
+            Rights::Data => PXN | UXN,
+            Rights::ReadOnly => READ_ONLY | PXN | UXN,
+        }
+    }
+}
 /// `bytes` of the resident's private address space at `PRIVATE + offset`,
 /// backed by the backing bytes at `target`.
 #[derive(Clone, Copy, Debug)]
@@ -214,6 +225,7 @@ impl Span {
             rights: Rights::Text,
         }
     }
+    #[cfg(test)]
     pub(crate) const fn code(offset: usize, bytes: usize, target: usize) -> Self {
         Self {
             offset,
@@ -327,12 +339,7 @@ pub(crate) fn private_space(memory: &Memory, window: usize, spans: &[Span], uppe
 pub(crate) fn map_private(memory: &Memory, window: usize, spans: &[Span]) {
     const BLOCK_BYTES: usize = 2 * RAM_SIZE;
     for span in spans {
-        let protection = match span.rights {
-            Rights::Text => READ_ONLY | UXN,
-            Rights::Code => READ_ONLY | PXN,
-            Rights::Data => PXN | UXN,
-            Rights::ReadOnly => READ_ONLY | PXN | UXN,
-        };
+        let protection = span.rights.protection();
         if span.offset >= BLOCK_BYTES {
             assert!((span.offset | span.bytes | span.target) % BLOCK_BYTES == 0);
             assert!(span.offset + span.bytes <= natemu_abi::execution::PRIVATE_BYTES as usize);
@@ -353,6 +360,69 @@ pub(crate) fn map_private(memory: &Memory, window: usize, spans: &[Span]) {
                 (IPA + (span.target + page) as u64) | PAGE | protection,
             );
         }
+    }
+}
+
+/// The code area of the owner whose block of the backing starts at `window`, a row of regions ending at code-area offset
+/// `end` (`cache::row_end`): its executable alias (EL0 execute-only, as [`Rights::Code`]) and its writable one (EL1
+/// read/write), in 2 MiB blocks. Each region begins with the head, the code backing's first 2 MiB mapped again, and
+/// continues with its own code (`cache::code_at`). The row lies above the private window in the same level-1 table, so
+/// every root that links the window maps it; its level-2 tables are pages of the owner's block
+/// (`cache::region_table`), one per GiB of each alias in use: 8 bytes per 2 MiB mapped, 1 KiB a region for both aliases.
+pub(crate) fn map_regions(memory: &Memory, window: usize, end: u64) {
+    use natemu_abi::execution::cache;
+    const GIB: usize = 1 << 30;
+    let blocks = (end as usize).next_multiple_of(cache::BLOCK);
+    assert!(end <= cache::ROW_BYTES);
+    for (write, va, rights) in [(false, cache::CODE_VA, Rights::Code), (true, cache::CODE_WRITE_VA, Rights::Data)] {
+        for at in (0..blocks).step_by(cache::BLOCK) {
+            let table = window + cache::region_table(write, at / GIB);
+            if at % GIB == 0 {
+                memory.word(window + 0x12000 + 8 * (1 + (va - PRIVATE) as usize / GIB + at / GIB), IPA + table as u64 + 3);
+            }
+            memory.word(
+                table + at % GIB / cache::BLOCK * 8,
+                (IPA + (window + cache::code_at(at as u64)) as u64) | BLOCK | rights.protection(),
+            );
+        }
+    }
+}
+
+/// The store (shared-code plan section 3, `cache::store`) in the address space of the owner whose block of the backing
+/// starts at `window`, the store's own backing starting at `store` (every owner's the same) and laid out as `layout`:
+/// its code row's executable alias (EL0 execute-only), each region's first 2 MiB the owner's own head (its code backing's
+/// first 2 MiB, as in its private row) and the rest the store's code; the row's writable alias (EL1 read/write), the code
+/// only (a head alias there stays unmapped: the head is written through the private row); and the records and lookup
+/// spans (EL1 read/write). All in 2 MiB blocks, above the private row in the window's level-1 table, which every root of
+/// the owner links (the supervisor, user and compat spaces alike), through level-2 tables of the owner's region-table
+/// area (`cache::store::table`, one page a GiB). Written once, before any vCPU runs.
+pub(crate) fn map_store(memory: &Memory, window: usize, store: usize, layout: natemu_abi::execution::cache::store::Layout) {
+    use natemu_abi::execution::cache::{self, store as st};
+    const GIB: u64 = 1 << 30;
+    assert!(layout.valid());
+    let put = |va: u64, target: usize, rights: Rights| {
+        assert!((st::CODE_VA..st::END_VA).contains(&va) && va % cache::BLOCK as u64 == 0 && target % cache::BLOCK == 0);
+        let table = window + st::table(va);
+        // (Linked at every block: the writable alias's first block of a GiB is a head alias, not mapped.)
+        memory.word(window + 0x12000 + 8 * (1 + ((va - PRIVATE) / GIB) as usize), IPA + table as u64 + 3);
+        memory.word(table + ((va % GIB) / cache::BLOCK as u64 * 8) as usize, (IPA + target as u64) | BLOCK | rights.protection());
+    };
+    for (write, va, rights) in [(false, st::CODE_VA, Rights::Code), (true, st::CODE_WRITE_VA, Rights::Data)] {
+        for at in (0..layout.code_end()).step_by(cache::BLOCK) {
+            if st::in_region(at) < cache::REGION_HEAD {
+                if !write {
+                    put(va + at, window + cache::code_at(st::in_region(at)), rights);
+                }
+            } else {
+                put(va + at, store + st::backing(at) as usize, rights);
+            }
+        }
+    }
+    for at in (0..layout.records_span()).step_by(cache::BLOCK) {
+        put(st::RECORDS_VA + at, store + (layout.records_at() + at) as usize, Rights::Data);
+    }
+    for at in (0..layout.lookup_span()).step_by(cache::BLOCK) {
+        put(st::LOOKUP_VA + at, store + (layout.lookup_at() + at) as usize, Rights::Data);
     }
 }
 

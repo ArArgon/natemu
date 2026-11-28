@@ -270,7 +270,7 @@ fn physical(area: Area, c: &Cpu, va: u64) -> Option<u64> {
 /// placed block, newest first) and the access sites recorded for it. Exact inside an instruction's translation up to its
 /// access; between sites, a range of guest instructions.
 fn locate(area: Area, pc: u64) -> Option<(u64, String)> {
-    let offset = pc.checked_sub(cache::CODE_VA)?;
+    let offset = cache::head_pc(pc).checked_sub(cache::CODE_VA)?;
     if offset < cache::SLOT_BYTES as u64 {
         let b: cache::Block = area.read_record(cache::LOOKUP_OFFSET + cache::STEP_RECORD);
         return (b.flags & cache::STEP != 0).then(|| (b.rip, "exact: the single-step block".into()));

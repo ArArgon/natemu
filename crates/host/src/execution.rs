@@ -12,16 +12,16 @@ use crate::report::Members;
 use natemu_abi::execution::{self as exec, Cpu, State, cache};
 use natemu_abi::guest_memory::GuestRam;
 use natemu_abi::paging::Fault;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{
-    AtomicBool, AtomicU32, AtomicU64,
-    Ordering::{Relaxed, SeqCst},
+    AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
+    Ordering::{AcqRel, Acquire, Relaxed, SeqCst},
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 mod diag;
@@ -44,6 +44,14 @@ pub struct Backing {
     pub(crate) memory: Arc<Memory>,
     pub(crate) n: usize,
     stride: usize,
+    /// The store (`cache::store`): its size and its backing's offset (after the last vCPU's block, before the pool),
+    /// or `None` when the D9 budget falls back to `store_regions == 0` while private code rows exist.
+    #[allow(dead_code)]
+    pub(crate) store: Option<cache::store::Layout>,
+    #[allow(dead_code)]
+    pub(crate) store_offset: usize,
+    /// Shared answer-cache byte allowance across all vCPU maps for this backing (D9).
+    pub(crate) answers: Arc<AnswerAllowance>,
     /// Guest-physical RAM through the host's alias: valid while `memory` is mapped, so never handed out by value in safe
     /// code (`GuestRam` is `Copy`: a copy would outlive the backing; R2 review).
     pub(crate) ram: GuestRam,
@@ -89,6 +97,10 @@ impl Backing {
     /// The template pool's publication counters as the performance log's `pool {...}` line (`None`: no pool).
     pub fn pool_report(&self) -> Option<String> {
         self.pool.as_ref().map(|p| p.report())
+    }
+    /// The unified D9 answer-cache byte allowance for this backing.
+    pub fn answer_cap(&self) -> usize {
+        self.answers.cap
     }
     /// The backing's mapping (shared: whoever holds a clone keeps it mapped).
     pub fn memory(&self) -> &Arc<Memory> {
@@ -359,7 +371,8 @@ fn pool_layout_from_env() -> Result<natemu_abi::pool::Layout> {
 /// Backing for the execution mode with `n` vCPUs (1..=`cache::MAX_VCPUS`) and `ram_bytes` of guest RAM (a 2 MiB
 /// multiple, at most `exec::MAX_GUEST_RAM_BYTES`): the resident loaded into each vCPU's window, each vCPU's private
 /// address space and shared record in place; guest RAM is zero. Each vCPU's code cache holds `code_bytes` of generated
-/// code (at most `cache::CODE_BYTES_MAX`).
+/// code: up to one region's worth (`cache::CODE_BYTES_MAX` less the head) in one region, as before regions; more in a
+/// row of regions (`cache::row_end`; at most `cache::CODE_CAPACITY_MAX`).
 pub fn prepare(resident: &str, code_bytes: usize, n: usize, ram_bytes: usize) -> Result<Backing> {
     prepare_with_pool(resident, code_bytes, n, ram_bytes, false)
 }
@@ -373,7 +386,7 @@ pub fn prepare_with_pool(
     ram_bytes: usize,
     pool: bool,
 ) -> Result<Backing> {
-    prepare_with_firmware(resident, code_bytes, n, ram_bytes, pool, &[], shadow::POOL_MAX_PAGES)
+    prepare_with_firmware(resident, code_bytes, n, ram_bytes, pool, &[], shadow::POOL_MAX_PAGES, None)
 }
 /// [`prepare_with_pool`] with a firmware image (M2 Part 2, docs/restructure/firmware-mode.md; empty: none, as
 /// [`prepare_with_pool`]): `image` (whole pages, at most `exec::MAX_FIRMWARE_BYTES`) at guest-physical
@@ -381,7 +394,10 @@ pub fn prepare_with_pool(
 /// space only: the untouched part is never backed), so the image's backing offset is its guest-physical address's as RAM's
 /// is; the resident's alias maps its 2 MiB blocks read-only (`Control::firmware_bytes` tells it the image's size). Each
 /// vCPU's shadow tables come from the first `shadow_pool_pages` pages of its pool's reservation (`shadow::POOL_MAX_PAGES`,
-/// the default, is all of it; at least `shadow::POOL_MIN_PAGES`): the launch's `machine.shadow_pool_pages`.
+/// the default, is all of it; at least `shadow::POOL_MIN_PAGES`): the launch's `machine.shadow_pool_pages`. The store
+/// (`cache::store`, shared-code plan section 3) has `shared_code_mib` of code in whole regions (`machine.shared_code_mib`),
+/// or by the budget rule when `None` ([`store_regions`]).
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_with_firmware(
     resident: &str,
     code_bytes: usize,
@@ -390,6 +406,7 @@ pub fn prepare_with_firmware(
     pool: bool,
     image: &[u8],
     shadow_pool_pages: usize,
+    shared_code_mib: Option<usize>,
 ) -> Result<Backing> {
     unsafe extern "C" {
         fn getentropy(buf: *mut u8, len: usize) -> i32;
@@ -398,9 +415,116 @@ pub fn prepare_with_firmware(
         // SAFETY: the buffer is writable and 8 bytes, below getentropy's 256-byte limit.
         unsafe { getentropy(bytes.as_mut_ptr(), bytes.len()) }
     })?;
-    prepare_at_alias(resident, code_bytes, n, ram_bytes, va, pool, image, shadow_pool_pages)
+    prepare_at_alias(resident, code_bytes, n, ram_bytes, va, pool, image, shadow_pool_pages, shared_code_mib)
 }
 
+/// The host's memory (`hw.memsize`; 8 GiB when it cannot be read).
+fn host_memory() -> u64 {
+    let mut mem: u64 = 0;
+    let mut len = size_of::<u64>();
+    // SAFETY: `hw.memsize` is a u64; `len` its size.
+    let ok = unsafe {
+        libc::sysctlbyname(c"hw.memsize".as_ptr(), (&raw mut mem).cast(), &mut len, std::ptr::null_mut(), 0)
+    } == 0;
+    if ok { mem } else { 8 << 30 }
+}
+/// The unified D9 budget for a guest of `ram_bytes` on this host: `shared_code_mib` in whole regions
+/// (`machine.shared_code_mib`), else the automatic D9 rule accounting for guest RAM, macOS, pool, global state,
+/// `n` vCPUs' private spans, elastic answer cap, and store backing (falling back to `0` regions when `< 1` region fits).
+pub fn store_budget(
+    ram_bytes: usize,
+    n: usize,
+    code_bytes: usize,
+    shadow_pool_pages: usize,
+    pool_bytes: usize,
+    shared_code_mib: Option<usize>,
+) -> Result<cache::store::Budget> {
+    store_budget_with_answer_mb(
+        ram_bytes,
+        n,
+        code_bytes,
+        shadow_pool_pages,
+        pool_bytes,
+        shared_code_mib,
+        answer_cache_mb_from_env(),
+    )
+}
+fn store_budget_with_answer_mb(
+    ram_bytes: usize,
+    n: usize,
+    code_bytes: usize,
+    shadow_pool_pages: usize,
+    pool_bytes: usize,
+    shared_code_mib: Option<usize>,
+    answer_mb_bytes: Option<u64>,
+) -> Result<cache::store::Budget> {
+    let host = host_memory();
+    let (desired_ans, min_ans) = answer_cap_bounds(host, Some(ram_bytes as u64), answer_mb_bytes);
+    match shared_code_mib {
+        Some(mib) => {
+            let r = cache::store::regions_for_mib(mib as u64).ok_or_else(|| shared_code_error(mib))?;
+            Ok(cache::store::budget_for_regions(
+                r,
+                ram_bytes as u64,
+                host,
+                n as u64,
+                code_bytes as u64,
+                shadow_pool_pages as u64,
+                pool_bytes as u64,
+                desired_ans,
+                min_ans,
+            ))
+        }
+        None => Ok(cache::store::budget(
+            ram_bytes as u64,
+            host,
+            n as u64,
+            code_bytes as u64,
+            shadow_pool_pages as u64,
+            pool_bytes as u64,
+            desired_ans,
+            min_ans,
+        )),
+    }
+}
+fn store_layout(
+    ram_bytes: usize,
+    n: usize,
+    code_bytes: usize,
+    shadow_pool_pages: usize,
+    pool_bytes: usize,
+    shared_code_mib: Option<usize>,
+    answer_mb_bytes: Option<u64>,
+) -> Result<(Option<cache::store::Layout>, usize)> {
+    let budget = store_budget_with_answer_mb(
+        ram_bytes,
+        n,
+        code_bytes,
+        shadow_pool_pages,
+        pool_bytes,
+        shared_code_mib,
+        answer_mb_bytes,
+    )?;
+    let layout = (budget.store_regions != 0).then(|| {
+        let l = cache::store::Layout::new(budget.store_regions, exec::ram_end(ram_bytes as u64));
+        assert!(l.valid());
+        l
+    });
+    let answer_cap = usize::try_from(budget.answer_cap).unwrap_or(usize::MAX);
+    Ok((layout, answer_cap))
+}
+fn shared_code_error(mib: usize) -> String {
+    let most = cache::store::MAX_REGIONS * cache::store::REGION_CODE >> 20;
+    format!("{mib}: from 1 to {most} MiB (whole regions of {} MiB, at most {})", cache::store::REGION_CODE >> 20, cache::store::MAX_REGIONS)
+}
+/// A launch's store size (`machine.shared_code_mib`, decimal MiB), checked as [`prepare_with_firmware`] checks it.
+pub fn parse_shared_code_mib(text: &str) -> Result<usize> {
+    let mib: usize = text.parse().map_err(|_| format!("bad size {text:?}"))?;
+    match cache::store::regions_for_mib(mib as u64) {
+        Some(_) => Ok(mib),
+        None => Err(shared_code_error(mib)),
+    }
+}
 /// The refusal of a pool size outside [`shadow::pool_pages_valid`]'s range (`machine.shadow_pool_pages`).
 fn shadow_pool_error(pages: usize) -> String {
     format!("{pages}: from {} to {} pages", shadow::POOL_MIN_PAGES, shadow::POOL_MAX_PAGES)
@@ -438,8 +562,9 @@ pub fn prepare_with_guest_state_alias(
     pool: bool,
     image: &[u8],
     shadow_pool_pages: usize,
+    shared_code_mib: Option<usize>,
 ) -> Result<Backing> {
-    prepare_at_alias(resident, code_bytes, n, ram_bytes, va, pool, image, shadow_pool_pages)
+    prepare_at_alias(resident, code_bytes, n, ram_bytes, va, pool, image, shadow_pool_pages, shared_code_mib)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -452,6 +577,34 @@ fn prepare_at_alias(
     pool: bool,
     image: &[u8],
     shadow_pool_pages: usize,
+    shared_code_mib: Option<usize>,
+) -> Result<Backing> {
+    prepare_at_alias_with_answer_mb(
+        resident,
+        code_bytes,
+        n,
+        ram_bytes,
+        va,
+        pool,
+        image,
+        shadow_pool_pages,
+        shared_code_mib,
+        answer_cache_mb_from_env(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_at_alias_with_answer_mb(
+    resident: &str,
+    code_bytes: usize,
+    n: usize,
+    ram_bytes: usize,
+    va: u64,
+    pool: bool,
+    image: &[u8],
+    shadow_pool_pages: usize,
+    shared_code_mib: Option<usize>,
+    answer_mb_bytes: Option<u64>,
 ) -> Result<Backing> {
     if !shadow::pool_pages_valid(shadow_pool_pages as u64) {
         return Err(shadow_pool_error(shadow_pool_pages));
@@ -480,23 +633,35 @@ fn prepare_at_alias(
             exec::MAX_FIRMWARE_BYTES
         ));
     }
-    if !(cache::MAX_BLOCK_BYTES..=cache::CODE_BYTES_MAX - cache::HEAD_BYTES).contains(&code_bytes) {
+    if !(cache::MAX_BLOCK_BYTES..=cache::CODE_CAPACITY_MAX).contains(&code_bytes) {
         return Err(format!(
             "code cache of {code_bytes} bytes: it must hold the largest block ({} bytes) and at most {} bytes",
             cache::MAX_BLOCK_BYTES,
-            cache::CODE_BYTES_MAX - cache::HEAD_BYTES
+            cache::CODE_CAPACITY_MAX
         ));
     }
-    let code_mapped = (cache::HEAD_BYTES + code_bytes).next_multiple_of(cache::BLOCK);
-    let stride = exec::BACKING_BYTES + code_mapped;
-    // The pool's span follows the last block and precedes guest RAM, so RAM stays the backing's last bytes (N7).
-    let pool_offset = n * stride;
+    // The code area's linear end (one region, or a row of them) and its backing: the head once, then each region's code.
+    let code_end = cache::row_end(code_bytes);
+    let stride = exec::BACKING_BYTES + cache::backing_bytes(code_end);
     let pool_layout = if pool {
         pool_layout_from_env()?
     } else {
         natemu_abi::pool::PRODUCTION
     };
     let pool_bytes = if pool { pool_layout.mapped_bytes() } else { 0 };
+    // The store follows the last block: its code, records and lookup spans, one for the VM (or skipped if 0 regions).
+    let (store, answer_cap) = store_layout(
+        ram_bytes,
+        n,
+        code_bytes,
+        shadow_pool_pages,
+        pool_bytes,
+        shared_code_mib,
+        answer_mb_bytes,
+    )?;
+    let store_offset = n * stride;
+    // The pool's span follows the store and precedes guest RAM, so RAM stays the backing's last bytes (N7).
+    let pool_offset = store_offset + store.map_or(0, |l| l.backing_bytes() as usize);
     let ram_offset = pool_offset + pool_bytes;
     let ram_span = exec::ram_end(ram_bytes as u64) as usize;
     // (A firmware image lies below 4 GiB, at its guest-physical offset in the span.)
@@ -528,17 +693,6 @@ fn prepare_at_alias(
                 (exec::GUEST_RAM_VA - PRIVATE) as usize,
                 ram_bytes.min(exec::LOW_RAM_END as usize),
                 ram_offset,
-            ),
-            // Generated code runs at EL0 from the code area (EL0 execute-only); the resident writes it through its alias.
-            Span::code(
-                (cache::CODE_VA - PRIVATE) as usize,
-                code_mapped,
-                base + cache::CODE_OFFSET,
-            ),
-            Span::data(
-                (cache::CODE_WRITE_VA - PRIVATE) as usize,
-                code_mapped,
-                base + cache::CODE_OFFSET,
             ),
             Span::data(
                 (cache::META_VA - PRIVATE) as usize,
@@ -588,15 +742,22 @@ fn prepare_at_alias(
             ));
         }
         private_space(&memory, base, &spans, true);
+        // Generated code runs at EL0 from the code area (EL0 execute-only); the resident writes it through its alias.
+        crate::memory::map_regions(&memory, base, code_end);
+        // The store, at the same addresses in every vCPU, each region behind this vCPU's own head (when >= 1 region).
+        if let Some(store) = store {
+            crate::memory::map_store(&memory, base, store_offset, store);
+        }
         // The guest-state page's EL0 alias (x28 of generated code), backed by the frame page (G1).
         guest_state_alias(&memory, base, base + exec::FRAME_OFFSET, va, Some(base + cache::LOOKUP_OFFSET + cache::DL1));
         // SAFETY: Control is plain integers; the resident owns everything but the capacity.
         let mut control: cache::Control = unsafe { std::mem::zeroed() };
-        control.code_bytes = (cache::HEAD_BYTES + code_bytes) as u64;
+        control.code_bytes = code_end;
         control.ram_bytes = ram_bytes as u64;
         control.firmware_bytes = firmware;
         control.guest_state_va = va;
         control.shadow_pool_pages = shadow_pool_pages as u64;
+        control.store_regions = store.map_or(0, |s| s.regions);
         memory.write_record(base + cache::LOOKUP_OFFSET + cache::CONTROL, control);
         // SAFETY: Shared is plain integers; all-zero is its empty value.
         let mut shared: Shared = unsafe { std::mem::zeroed() };
@@ -606,6 +767,13 @@ fn prepare_at_alias(
         if image_end > resident::TEXT_OFFSET {
             memory.flush_instruction_cache(base + resident::TEXT_OFFSET, image_end - resident::TEXT_OFFSET);
         }
+    }
+    // The store's header (`cache::store::Header`): its size, and every VM-wide dispatcher slot unclaimed.
+    if let Some(store) = store {
+        // SAFETY: Header is plain integers; all-zero is its empty value.
+        let mut header: cache::store::Header = unsafe { std::mem::zeroed() };
+        (header.regions, header.guest_pages, header.slot_contexts) = (store.regions, store.guest_pages, [cache::NO_CONTEXT; cache::DISPATCH_SLOTS]);
+        memory.write_record(store_offset + store.lookup_at() as usize, header);
     }
     // Before any vCPU runs: the image's bytes, through the backing (the guest's view of them is read-only).
     if firmware != 0 {
@@ -628,6 +796,9 @@ fn prepare_at_alias(
         memory,
         n,
         stride,
+        store,
+        store_offset,
+        answers: AnswerAllowance::new(answer_cap),
         ram,
         readable,
         epoch: unsafe { mach_absolute_time() },
@@ -994,6 +1165,7 @@ pub fn k1_stats(area: Area) -> K1 {
         }
     }
     let mut k = K1::new(&control);
+    k.region_evidence = region_evidence(area);
     let perf: exec::perf::Perf = area.read_record(exec::perf::OFFSET);
     if perf.magic == exec::perf::MAGIC {
         k.dispatch_misses = perf.count[exec::perf::MISS as usize];
@@ -1118,6 +1290,69 @@ pub struct K1 {
     /// Fault-around plan chunk 2 (`natemu_abi::fault_around::count`, by name): absent while every counter is zero.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     fault_around: std::collections::BTreeMap<&'static str, u64>,
+    /// Regions (shared-code plan chunk 2): the regions of the vCPU's code area, the one the fill point is in, and the
+    /// linker entries whose target lay in another region (`Control::far_links`: linked through the dispatcher instead).
+    regions: [u64; 3],
+    /// The store (shared-code plan chunk 2, `cache::store`): its regions (`Control::store_regions`), and the test hook's
+    /// counts (`NATEMU_STORE_TEST`): whether this vCPU wrote the trampoline, the misses its own head served from the
+    /// store's last region, and those that were not (`Control::store_wrote`, `store_entries`, `store_foreign`).
+    store: [u64; 4],
+    /// The resident's CTR_EL0 (`Control::ctr_el0`: what its code synchronization goes by; 0 before it started).
+    ctr_el0: u64,
+    #[serde(skip_serializing_if = "u64_zero")]
+    guard_miss_elr: u64,
+    #[serde(skip_serializing_if = "u64_zero")]
+    r3_linker_traps: u64,
+    #[serde(skip_serializing_if = "u64_zero")]
+    r3_split_completions: u64,
+    #[serde(skip_serializing_if = "u64s_zero")]
+    store_test_watch_hits: [u64; 2],
+    #[serde(skip_serializing_if = "u64s_zero")]
+    store_test_shared: [u64; 4],
+    #[serde(skip_serializing_if = "u64s_zero")]
+    demoted_sample: [u64; 3],
+    #[serde(skip_serializing_if = "u64s_zero")]
+    low_cr3_sample: [u64; 4],
+    #[serde(skip_serializing_if = "u64s_zero")]
+    far_checked_sample: [u64; 5],
+    #[serde(skip_serializing_if = "u64s_zero")]
+    irq_dispatch_sample: [u64; 3],
+    #[serde(skip_serializing_if = "u64s_zero")]
+    guard_stop_break: [u64; 3],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    region_evidence: Option<K1RegionEvidence>,
+}
+#[derive(Debug, Default, serde::Serialize)]
+struct K1RegionEvidence {
+    checked_edges: Vec<K1CheckedEdge>,
+    probing_stubs: Vec<K1ProbingStub>,
+}
+#[derive(Debug, Default, serde::Serialize)]
+struct K1CheckedEdge {
+    source_rip: u64,
+    target_rip: u64,
+    svc_offset: u64,
+    slot_target_offset: u64,
+    source_region: u64,
+    slot_region: u64,
+    slot_active_for_source_ctx: bool,
+    target_body_region: u64,
+}
+#[derive(Debug, Default, serde::Serialize)]
+struct K1ProbingStub {
+    block_rip: u64,
+    stub_offset: u64,
+    adr_return_pc: u64,
+    probe_target_offset: u64,
+    stub_region: u64,
+    in_hot_copy: bool,
+    hot_continuation_offset: u64,
+}
+fn u64_zero(v: &u64) -> bool {
+    *v == 0
+}
+fn u64s_zero<const N: usize>(v: &[u64; N]) -> bool {
+    v.iter().all(|&x| x == 0)
 }
 #[derive(Debug, Default, serde::Serialize)]
 struct K1Mapped {
@@ -1511,8 +1746,119 @@ impl K1 {
                 .zip(c.fault_around_counts)
                 .filter(|&(_, n)| n != 0)
                 .collect(),
+            // (The region of the last byte placed: a fill point at a region's very end is still that region's.)
+            regions: [cache::regions(c.code_bytes), cache::region(c.code_used.saturating_sub(1)), c.far_links],
+            store: [c.store_regions, c.store_wrote, c.store_entries, c.store_foreign],
+            ctr_el0: c.ctr_el0,
+            guard_miss_elr: c.guard_miss_elr,
+            r3_linker_traps: c.r3_linker_traps,
+            r3_split_completions: c.r3_split_completions,
+            store_test_watch_hits: c.store_test_watch_hits,
+            store_test_shared: c.store_test_shared,
+            demoted_sample: c.demoted_sample,
+            low_cr3_sample: c.low_cr3_sample,
+            far_checked_sample: c.far_checked_sample,
+            irq_dispatch_sample: c.irq_dispatch_sample,
+            guard_stop_break: c.guard_stop_break,
+            region_evidence: None,
         }
     }
+}
+fn region_evidence(area: Area) -> Option<K1RegionEvidence> {
+    let control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
+    if cache::regions(control.code_bytes) <= 1 {
+        return None;
+    }
+    let word = |offset: u64| u32::from_le_bytes(area.read::<4>(cache::code_at(offset)));
+    let blocks = placed_blocks(area);
+    let slots = (cache::DISPATCH + cache::DISPATCH_SLOT_BYTES) as u64
+        ..(cache::DISPATCH + cache::DISPATCH_BYTES) as u64;
+    let mut checked_edges = Vec::new();
+    let mut probing_stubs = Vec::new();
+    for (n, b) in blocks.iter().enumerate() {
+        if b.flags & (cache::INSTANCE | cache::SYSTEM | cache::DEAD) != 0 || b.code_size == 0 {
+            continue;
+        }
+        let src_region = cache::region(u64::from(b.code));
+        for p in b.links.iter().filter(|p| p.offset != 0) {
+            let svc_offset =
+                u64::from(b.code) + natemu_abi::pic::svc_slot(|o| word(u64::from(b.code) + o), p);
+            let w = word(svc_offset);
+            if w & 0xfc00_0000 == 0x1400_0000 {
+                let to = svc_offset.wrapping_add((((w << 6) as i32 >> 6) as i64 * 4) as u64);
+                let head = cache::head_offset(to);
+                if cache::region(to) == cache::region(svc_offset)
+                    && slots.contains(&head)
+                    && head % cache::DISPATCH_SLOT_BYTES as u64 == 0
+                {
+                    let slot_k = (head - cache::DISPATCH as u64) / cache::DISPATCH_SLOT_BYTES as u64;
+                    let slot_active = (0..cache::L1_TABLES).any(|t| {
+                        control.l1_slots[t] == slot_k && control.l1_contexts[t] == b.context
+                    });
+                    let target_body_region = blocks
+                        .iter()
+                        .rev()
+                        .find(|t| {
+                            t.flags & (cache::SYSTEM | cache::DEAD) == 0
+                                && t.context == b.context
+                                && t.rip == p.target
+                        })
+                        .map_or(u64::MAX, |t| {
+                            let body = if t.flags & cache::INSTANCE != 0 {
+                                &blocks[t.shared as usize]
+                            } else {
+                                t
+                            };
+                            cache::region(u64::from(body.code))
+                        });
+                    checked_edges.push(K1CheckedEdge {
+                        source_rip: b.rip,
+                        target_rip: p.target,
+                        svc_offset,
+                        slot_target_offset: to,
+                        source_region: src_region,
+                        slot_region: cache::region(to),
+                        slot_active_for_source_ctx: slot_active,
+                        target_body_region,
+                    });
+                }
+            }
+        }
+        let meta = u32::from_le_bytes(area.read::<4>(cache::LOOKUP_OFFSET + cache::INDEX + 4 * n)) as usize;
+        for k in 0..b.sites_count as usize {
+            let site: natemu_abi::code_object::Site = area.read_record(
+                cache::META_OFFSET
+                    + meta
+                    + size_of::<cache::Block>()
+                    + k * size_of::<natemu_abi::code_object::Site>(),
+            );
+            let at = u64::from(b.code) + u64::from(site.native_offset);
+            if site.kind != natemu_abi::code_object::kind::SPLIT {
+                continue;
+            }
+            let Some(t) = exec::probe::adr_x0_target(word(at), at) else {
+                continue;
+            };
+            let bw = word(at + 4);
+            let probe_target_offset = if bw & 0xfc00_0000 == 0x1400_0000 {
+                (at + 4).wrapping_add((((bw << 6) as i32 >> 6) as i64 * 4) as u64)
+            } else {
+                0
+            };
+            let admitted = b.probe_return_admitted(t);
+            let hot_continuation_offset = b.hot_word(admitted - u64::from(b.code)).unwrap_or(0);
+            probing_stubs.push(K1ProbingStub {
+                block_rip: b.rip,
+                stub_offset: at,
+                adr_return_pc: t,
+                probe_target_offset,
+                stub_region: cache::region(at),
+                in_hot_copy: hot_continuation_offset != 0 && t == hot_continuation_offset,
+                hot_continuation_offset,
+            });
+        }
+    }
+    Some(K1RegionEvidence { checked_edges, probing_stubs })
 }
 /// Guest RAM was written by the host (only while every vCPU is stopped): each vCPU drops its cached code before it
 /// next runs guest code.
@@ -1678,12 +2024,12 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
     let armed = &control.armed_words[..(control.armed as usize).min(control.armed_words.len())];
     let word = |offset: u64| match armed.iter().find(|w| u64::from(w[0]) == offset) {
         Some(&[_, original])
-            if u32::from_le_bytes(area.read::<4>(cache::CODE_OFFSET + offset as usize))
+            if u32::from_le_bytes(area.read::<4>(cache::code_at(offset)))
                 == exec::STOP_WORD =>
         {
             original
         }
-        _ => u32::from_le_bytes(area.read::<4>(cache::CODE_OFFSET + offset as usize)),
+        _ => u32::from_le_bytes(area.read::<4>(cache::code_at(offset))),
     };
     let blocks = placed_blocks(area);
     // Each block's entry (the first in placement order, as a scan would find it).
@@ -1757,9 +2103,12 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
                 if w == natemu_abi::pic::SVC_LINK {
                     continue;
                 }
-                // A checked link: `b` to a dispatcher slot.
-                let slot =
-                    |to: u64| slots.contains(&to) && to % cache::DISPATCH_SLOT_BYTES as u64 == 0;
+                // A checked link: `b` to a dispatcher slot, in the head alias of the block's own region.
+                let slot = |to: u64| {
+                    let own = cache::region(to) == cache::region(svc);
+                    let to = cache::head_offset(to);
+                    own && slots.contains(&to) && to % cache::DISPATCH_SLOT_BYTES as u64 == 0
+                };
                 if !branch(svc, w).is_some_and(slot) {
                     return Err(bad());
                 }
@@ -1784,7 +2133,9 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
             // behind the target's test (its two words; the resident's `link_entry`), and between no others.
             let run_tested =
                 |t: &cache::Block| t.code_size != 0 && exec::run_test_end(|o| word(u64::from(t.code) + o), u64::from(t.code_size)).is_some();
-            let target = branch(at, w).and_then(|to| {
+            let target = branch(at, w)
+                .filter(|&to| cache::region(to) == cache::region(at))
+                .and_then(|to| {
                 entries
                     .get(&to)
                     .copied()
@@ -2747,41 +3098,44 @@ impl std::hash::Hasher for Words {
 /// bound that matters ([`cap_bytes`]: every answer counts at least its bookkeeping, about 500 bytes), and this one a flood of
 /// small answers, or a cap above about 12 GiB (a guest of 48 GiB), where answers of a typical 1.45 KB meet it first.
 const CAP_ANSWERS: usize = 1 << 23;
+fn parse_answer_cache_mb(text: &str) -> Option<u64> {
+    text.trim().parse::<u64>().ok().map(|mb| mb.saturating_mul(1 << 20))
+}
+fn answer_cache_mb_from_env() -> Option<u64> {
+    std::env::var("NATEMU_ANSWER_CACHE_MB")
+        .ok()
+        .and_then(|v| parse_answer_cache_mb(&v))
+}
+/// Elastic answer-cache `(desired_cap, min_cap)` bounds on a host of `host` bytes for `guest` RAM, or `(ov, ov)` when
+/// `override_bytes` (`NATEMU_ANSWER_CACHE_MB`) is set.
+pub(crate) fn answer_cap_bounds(host: u64, guest: Option<u64>, override_bytes: Option<u64>) -> (u64, u64) {
+    if let Some(ov) = override_bytes {
+        return (ov, ov);
+    }
+    let min_cap = (1u64 << 30).min(host / 16);
+    let desired = match guest {
+        None => min_cap,
+        Some(ram) => (ram / ANSWERS_PER_GUEST_RAM)
+            .min(host.saturating_sub(ram).saturating_sub(ANSWER_RESERVE))
+            .max(min_cap),
+    };
+    (desired, min_cap)
+}
 /// The memory cache's bound in bytes, over all its shards ([`answer_cap`] of the host's memory and, for a boot, the guest's;
 /// `NATEMU_ANSWER_CACHE_MB` overrides it).
 fn cap_bytes(guest: Option<u64>) -> usize {
-    if let Some(mb) = std::env::var("NATEMU_ANSWER_CACHE_MB").ok().and_then(|v| v.parse::<usize>().ok()) {
-        return mb << 20;
-    }
-    let mut mem: u64 = 0;
-    let mut len = size_of::<u64>();
-    // SAFETY: `hw.memsize` is a u64; `len` its size.
-    let ok = unsafe {
-        libc::sysctlbyname(c"hw.memsize".as_ptr(), (&raw mut mem).cast(), &mut len, std::ptr::null_mut(), 0)
-    } == 0;
-    answer_cap(if ok { mem } else { 8 << 30 }, guest)
+    let (desired, _) = answer_cap_bounds(host_memory(), guest, answer_cache_mb_from_env());
+    usize::try_from(desired).unwrap_or(usize::MAX)
 }
 /// The bytes the memory cache may keep on a host of `host` bytes of memory running a guest of `guest` bytes of RAM
 /// (`None`: unknown, a compiler outside a boot: the old bound, 1 GiB or a sixteenth of the host's memory when that is
 /// less). For a boot: a quarter of the guest's RAM ([`ANSWERS_PER_GUEST_RAM`]), at most what the host's memory leaves
 /// after the guest and [`ANSWER_RESERVE`], and never less than that old bound (so no boot keeps fewer answers than
-/// before). The Mac mini M4 (16 GB) with an 8 GiB guest gets 2 GiB, with 4 GiB or less the old 1 GiB; the M3 (8 GB) with
-/// its usual 4 GiB guest 1 GiB (a quarter, and what the host leaves), with 2 GiB the old 512 MiB.
-/// (The guest's display memory is not counted with its RAM: the reserve covers today's sizes. A vCPU whose features
-/// differ from the first's keeps a map of its own at the old bound, beside the run's.)
-/// Why: a KDE desktop with Chromium on the Mac mini M4 (16 GB, the old 1 GiB) compiled 1.37 M of its 3.72 M answers again
-/// after the cache dropped them (docs/restructure/answer-cache-cap-plan.md). Speedometer 3.1 (4 vCPUs) makes 1.55 M answers,
-/// 1.9 GB, of which a third are ever found again: under 1 GiB the sweep compiles about 2.6% of the hits again (experiment:
-/// a replay of one boot's trace; a two-generation flip at that size about 40%).
+/// before).
+#[cfg(test)]
 pub(crate) fn answer_cap(host: u64, guest: Option<u64>) -> usize {
-    let old = (1u64 << 30).min(host / 16);
-    let cap = match guest {
-        None => old,
-        Some(guest) => (guest / ANSWERS_PER_GUEST_RAM)
-            .min(host.saturating_sub(guest).saturating_sub(ANSWER_RESERVE))
-            .max(old),
-    };
-    usize::try_from(cap).unwrap_or(usize::MAX)
+    let (desired, _) = answer_cap_bounds(host, guest, None);
+    usize::try_from(desired).unwrap_or(usize::MAX)
 }
 /// The cap's share of the guest's RAM: a quarter, provisional (the pooled checkpoint's counters decide it). Speedometer 3.1
 /// in a 4 GiB guest kept about 0.87 GB under the sweep (1.9 GB never swept, of which a third was ever found again; an
@@ -3036,19 +3390,18 @@ impl Shard {
             tail,
         });
         if self.bytes > cap.0 || self.count > cap.1 {
-            self.sweep(cap)
+            self.sweep_to(cap.0 / 4 * 3, cap.1 / 4 * 3)
         } else {
             Vec::new()
         }
     }
-    /// Drops the lowest-ranked answers until at most three quarters of `cap` (bytes, answers) are kept.
-    fn sweep(&mut self, cap: (usize, usize)) -> Vec<(Option<u32>, Arc<Entry>)> {
+    /// Drops the lowest-ranked answers until at most `want_bytes` and `want_count` are kept.
+    fn sweep_to(&mut self, want_bytes: usize, want_count: usize) -> Vec<(Option<u32>, Arc<Entry>)> {
         let start = std::time::Instant::now();
         let bonus = self.count as u64 / 2;
         let rank = |s: &Slot| s.used + if s.hit() { bonus } else { 0 };
         let mut ranks: Vec<(u64, usize)> = self.cache.values().flatten().map(|s| (rank(s), s.size as usize)).collect();
         ranks.sort_unstable();
-        let (want_bytes, want_count) = (cap.0 / 4 * 3, cap.1 / 4 * 3);
         let (mut bytes, mut count, mut n) = (self.bytes, self.count, 0usize);
         for &(_, size) in &ranks {
             if bytes <= want_bytes && count <= want_count {
@@ -3096,6 +3449,85 @@ impl Shard {
         dropped
     }
 }
+const DROPPED_CAP: usize = 1 << 16;
+/// Bounded FIFO cache of dropped answer fingerprints (upper bound ~2 MiB).
+#[derive(Default)]
+struct Dropped {
+    map: HashMap<u64, u8>,
+    order: VecDeque<u64>,
+}
+impl Dropped {
+    fn insert(&mut self, fp: u64, owner: u8) {
+        if self.map.contains_key(&fp) {
+            return;
+        }
+        while self.order.len() >= DROPPED_CAP || self.map.len() >= DROPPED_CAP {
+            if let Some(k) = self.order.pop_front() {
+                self.map.remove(&k);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(fp);
+        self.map.insert(fp, owner);
+    }
+    fn remove(&mut self, fp: u64) -> Option<u8> {
+        self.map.remove(&fp)
+    }
+}
+/// Shared byte budget governing one or more [`Answers`] maps (primary + differing-feature vCPUs).
+pub(crate) struct AnswerAllowance {
+    cap: usize,
+    used: AtomicUsize,
+    maps: AtomicUsize,
+    registered: Mutex<Vec<Weak<Answers>>>,
+}
+impl AnswerAllowance {
+    pub(crate) fn new(cap: usize) -> Arc<Self> {
+        Arc::new(Self {
+            cap,
+            used: AtomicUsize::new(0),
+            maps: AtomicUsize::new(0),
+            registered: Mutex::default(),
+        })
+    }
+    fn register(&self, answers: &Arc<Answers>) {
+        let mut reg = self.registered.lock().unwrap_or_else(|e| e.into_inner());
+        reg.retain(|w| w.strong_count() > 0);
+        reg.push(Arc::downgrade(answers));
+        self.maps.fetch_add(1, AcqRel);
+    }
+    fn unregister(&self) {
+        let mut reg = self.registered.lock().unwrap_or_else(|e| e.into_inner());
+        reg.retain(|w| w.strong_count() > 0);
+        self.maps.fetch_sub(1, AcqRel);
+    }
+    fn reclaim(&self, need: usize) -> usize {
+        // Clone Weak handles under registry lock, drop lock before upgrading & sweeping to avoid lock-order cycles.
+        let maps = {
+            let reg = self.registered.lock().unwrap_or_else(|e| e.into_inner());
+            reg.clone()
+        };
+        let mut freed = 0usize;
+        for w in maps {
+            if freed >= need {
+                break;
+            }
+            if let Some(a) = w.upgrade() {
+                freed += a.sweep_to(need - freed);
+            }
+        }
+        freed
+    }
+    #[cfg(test)]
+    fn used(&self) -> usize {
+        self.used.load(Acquire)
+    }
+    #[cfg(test)]
+    fn maps(&self) -> usize {
+        self.maps.load(Acquire)
+    }
+}
 /// fexc's answers kept in memory (perf chunk 13): one map for every vCPU of a run whose compilers present the same
 /// features (`supported`, which the key leaves out and fexc's request carries), in [`SHARDS`] shards chosen by the block
 /// limit and the RIP's half and page offset, so that every lead length of one request is in one shard (one lock a lookup).
@@ -3106,11 +3538,17 @@ pub struct Answers {
     shards: [Mutex<Shard>; SHARDS],
     /// Per shard: nanoseconds waited for its lock and the waits (a lock taken at the first try is not timed).
     waits: [[AtomicU64; 2]; SHARDS],
-    /// PIC study: the fingerprints ([`Entry::fingerprint`]) of the answers dropped with a generation, with their owners, until
-    /// compiled again ([`Answers::recompiled`]).
-    dropped: Mutex<HashMap<u64, u8>>,
+    /// PIC study: bounded FIFO cache of the fingerprints ([`Entry::fingerprint`]) of answers dropped with a generation,
+    /// with their owners, until compiled again ([`Answers::recompiled`]).
+    dropped: Mutex<Dropped>,
     /// The caps over all shards: bytes and answers ([`cap_bytes`], [`CAP_ANSWERS`]).
     cap: (usize, usize),
+    allowance: Arc<AnswerAllowance>,
+    own_bytes: AtomicUsize,
+    #[cfg(test)]
+    on_after_reserve: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    on_before_refund: Mutex<Option<Arc<dyn Fn(&AnswerAllowance) + Send + Sync>>>,
     /// The moved index: the answers [`movable`] to another page offset, by limit, half and up to [`MOVED_LEAD`] lead bytes
     /// ([`moved_key`]), in shards by that key ([`Answers::find_moved`]). An answer is in it while its shard keeps it.
     moved: [Mutex<HashMap<MovedKey, Vec<MovedSlot>, Universal>>; SHARDS],
@@ -3165,23 +3603,61 @@ fn movable(e: &Entry) -> bool {
         && matches!(e.answer, Answer::Object(_))
         && (e.rip & 0xfff) as usize + e.prefix.len() <= 4096
 }
+impl Drop for Answers {
+    fn drop(&mut self) {
+        // 1. Clear all primary shards and moved index first so all owned Arc<Entry> values are dropped.
+        for s in &self.shards {
+            s.lock().unwrap_or_else(|e| e.into_inner()).cache.clear();
+        }
+        for m in &self.moved {
+            m.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        // 2. Unregister weak pointer and decrement allowance.maps under registry lock.
+        self.allowance.unregister();
+        // 3. Test hook strictly before refunding own_bytes.
+        #[cfg(test)]
+        if let Some(hook) = self.on_before_refund.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            hook(&self.allowance);
+        }
+        // 4. Refund this map's reserved bytes last.
+        let own = self.own_bytes.swap(0, AcqRel);
+        if own != 0 {
+            self.allowance.used.fetch_sub(own, AcqRel);
+        }
+    }
+}
 impl Answers {
     pub(crate) fn new(supported: u64) -> Arc<Self> {
         Self::with_cap(supported, cap_bytes(None), CAP_ANSWERS)
     }
     /// With the caps `bytes` and `answers` over all shards.
     pub(crate) fn with_cap(supported: u64, bytes: usize, answers: usize) -> Arc<Self> {
-        Arc::new(Self {
+        Self::with_allowance(supported, answers, AnswerAllowance::new(bytes))
+    }
+    pub(crate) fn with_allowance(
+        supported: u64,
+        answers: usize,
+        allowance: Arc<AnswerAllowance>,
+    ) -> Arc<Self> {
+        let map = Arc::new(Self {
             supported,
             pick: Universal::default(),
             shards: std::array::from_fn(|_| Mutex::default()),
             waits: Default::default(),
             dropped: Mutex::default(),
-            cap: (bytes, answers),
+            cap: (allowance.cap, answers),
+            allowance: allowance.clone(),
+            own_bytes: AtomicUsize::new(0),
+            #[cfg(test)]
+            on_after_reserve: Mutex::default(),
+            #[cfg(test)]
+            on_before_refund: Mutex::default(),
             moved: std::array::from_fn(|_| Mutex::default()),
             moved_masks: (0..MOVED_MASKS).map(|_| AtomicU32::new(0)).collect(),
             moved_short: (0..MOVED_SHORT).map(|_| AtomicU32::new(0)).collect(),
-        })
+        });
+        allowance.register(&map);
+        map
     }
     fn moved_shard(&self, k: &MovedKey) -> usize {
         std::hash::BuildHasher::hash_one(&self.pick, k) as usize % SHARDS
@@ -3305,6 +3781,71 @@ impl Answers {
     ) -> (Option<u8>, u64) {
         self.insert_with(limit, entry, bytes, rip, true)
     }
+    fn try_reserve(&self, size: usize) -> bool {
+        let mut cur = self.allowance.used.load(Acquire);
+        loop {
+            let Some(next) = cur.checked_add(size) else {
+                return false;
+            };
+            if next > self.allowance.cap {
+                return false;
+            }
+            match self.allowance.used.compare_exchange_weak(cur, next, AcqRel, Acquire) {
+                Ok(_) => {
+                    self.own_bytes.fetch_add(size, AcqRel);
+                    return true;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+    fn reserve(&self, size: usize) -> bool {
+        if size > self.allowance.cap {
+            return false;
+        }
+        if self.try_reserve(size) {
+            return true;
+        }
+        let need = self
+            .allowance
+            .used
+            .load(Acquire)
+            .saturating_add(size)
+            .saturating_sub(self.allowance.cap)
+            .max(size);
+        self.sweep_to(need);
+        if self.try_reserve(size) {
+            return true;
+        }
+        self.allowance.reclaim(need);
+        self.try_reserve(size)
+    }
+    fn refund(&self, freed: usize) {
+        if freed != 0 {
+            self.own_bytes.fetch_sub(freed, AcqRel);
+            self.allowance.used.fetch_sub(freed, AcqRel);
+        }
+    }
+    fn sweep_to(&self, need: usize) -> usize {
+        let mut rem = need;
+        for s in &self.shards {
+            if rem == 0 {
+                break;
+            }
+            let mut shard = s.lock().unwrap_or_else(|e| e.into_inner());
+            if shard.bytes == 0 {
+                continue;
+            }
+            let want = shard.bytes.saturating_sub(rem);
+            let dropped = shard.sweep_to(want, usize::MAX);
+            let freed: usize = dropped.iter().map(|(_, e)| e.size()).sum();
+            drop(shard);
+            self.forget(dropped);
+            self.refund(freed);
+            rem = rem.saturating_sub(freed);
+        }
+        need - rem
+    }
     /// [`Answers::insert`]; `index`: also in the moved index when [`movable`] (not for a moved answer's copy, whose
     /// original is there).
     fn insert_with(
@@ -3315,6 +3856,14 @@ impl Answers {
         rip: u64,
         index: bool,
     ) -> (Option<u8>, u64) {
+        let size = entry.size();
+        if !self.reserve(size) {
+            return (None, 0);
+        }
+        #[cfg(test)]
+        if let Some(hook) = self.on_after_reserve.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            hook();
+        }
         // Indexed before its shard keeps it: a sweep (of another thread's insert) can then never drop it unindexed, which
         // would leave it in the index for good. (Found there first, it is an answer as any: only kept a moment sooner.)
         if index && movable(&entry) {
@@ -3326,7 +3875,9 @@ impl Answers {
             .map(|f| shard.at(f).owner);
         let dropped = shard.insert(limit, entry, self.shard_cap());
         drop(shard);
+        let freed: usize = dropped.iter().map(|(_, e)| e.size()).sum();
         self.forget(dropped); // freed unlocked
+        self.refund(freed);
         (held, waited)
     }
     /// Notes the fingerprints of a sweep's dropped answers, then frees them.
@@ -3341,7 +3892,10 @@ impl Answers {
         }
         // Hashed before the lock, which every vCPU's fresh compile takes ([`Answers::recompiled`]).
         let prints: Vec<_> = dropped.iter().map(|(limit, e)| (e.fingerprint(*limit), e.owner)).collect();
-        self.dropped.lock().unwrap_or_else(|e| e.into_inner()).extend(prints);
+        let mut set = self.dropped.lock().unwrap_or_else(|e| e.into_inner());
+        for (fp, owner) in prints {
+            set.insert(fp, owner);
+        }
     }
     /// Sweeps and the answers they dropped, over the shards (the tests').
     #[cfg(test)]
@@ -3354,10 +3908,10 @@ impl Answers {
     /// PIC study: `entry`, just compiled, is an answer the map dropped: the owner of the dropped one.
     fn recompiled(&self, limit: Option<u32>, entry: &Entry) -> Option<u8> {
         let mut set = self.dropped.lock().unwrap_or_else(|e| e.into_inner());
-        if set.is_empty() {
+        if set.map.is_empty() {
             return None;
         }
-        set.remove(&entry.fingerprint(limit))
+        set.remove(entry.fingerprint(limit))
     }
     /// Bytes and entries kept.
     fn kept(&self) -> (usize, usize) {
@@ -4067,15 +4621,38 @@ impl Compiler {
     /// this compiler's features; else keeps its own.
     pub fn share(&mut self, answers: &std::sync::OnceLock<Arc<Answers>>) {
         let own = self.answers.clone();
-        self.share_made(answers, || own);
+        self.share_made(answers, || own, None);
     }
     /// [`Compiler::share`] for a boot whose guest has `guest_ram` bytes of RAM: the first compiler makes the run's map with
     /// the cap for that guest ([`answer_cap`]).
+    #[allow(dead_code)]
     pub fn share_for(&mut self, answers: &std::sync::OnceLock<Arc<Answers>>, guest_ram: u64) {
         let supported = self.supported;
-        self.share_made(answers, || Answers::with_cap(supported, cap_bytes(Some(guest_ram)), CAP_ANSWERS));
+        self.share_made(answers, || Answers::with_cap(supported, cap_bytes(Some(guest_ram)), CAP_ANSWERS), None);
     }
-    fn share_made(&mut self, answers: &std::sync::OnceLock<Arc<Answers>>, make: impl FnOnce() -> Arc<Answers>) {
+    /// Shares or creates the run's answer map governed by `backing`'s unified D9 [`AnswerAllowance`].
+    pub fn share_for_backing(&mut self, answers: &std::sync::OnceLock<Arc<Answers>>, backing: &Backing) {
+        let supported = self.supported;
+        let allowance = backing.answers.clone();
+        let make_allowance = allowance.clone();
+        self.share_made(
+            answers,
+            || Answers::with_allowance(supported, CAP_ANSWERS, make_allowance),
+            Some(allowance),
+        );
+    }
+    /// Binds this compiler's private answer map to `backing`'s unified D9 [`AnswerAllowance`].
+    pub fn use_backing_allowance(&mut self, backing: &Backing) {
+        if !Arc::ptr_eq(&self.answers.allowance, &backing.answers) {
+            self.answers = Answers::with_allowance(self.supported, CAP_ANSWERS, backing.answers.clone());
+        }
+    }
+    fn share_made(
+        &mut self,
+        answers: &std::sync::OnceLock<Arc<Answers>>,
+        make: impl FnOnce() -> Arc<Answers>,
+        allowance: Option<Arc<AnswerAllowance>>,
+    ) {
         let shared = answers.get_or_init(make);
         if shared.supported == self.supported {
             self.answers = shared.clone();
@@ -4084,6 +4661,11 @@ impl Compiler {
                 "natemu: vCPU {} presents other features than the run's first compiler: it keeps its own answers",
                 self.vcpu
             );
+            if let Some(allowance) = allowance
+                && !Arc::ptr_eq(&self.answers.allowance, &allowance)
+            {
+                self.answers = Answers::with_allowance(self.supported, CAP_ANSWERS, allowance);
+            }
             // The pool is keyed without features: with a vCPU that differs it is off for the run.
             if let Some(pool) = self.pool.take() {
                 pool.disable(crate::publisher::off::FEATURES);
@@ -4864,6 +5446,32 @@ fn link_cap_from(var: Option<&str>) -> Result<u64> {
         )),
     }
 }
+/// `NATEMU_REGION_CAP`: the code bytes placed in each region of the code area ([`cache::Control::region_cap`]), a test hook
+/// for K1's `regions` (a small program then places blocks in several regions). Unset: 0 (regions are filled whole);
+/// otherwise a multiple of 16 from [`cache::MIN_REGION_CAP`] up to a region's size.
+fn region_cap_from(var: Option<&str>) -> Result<u64> {
+    let Some(v) = var else { return Ok(0) };
+    match v.parse::<u64>() {
+        Ok(n) if (cache::MIN_REGION_CAP..=cache::REGION_BYTES).contains(&n) && n % 16 == 0 => Ok(n),
+        _ => Err(format!(
+            "NATEMU_REGION_CAP={v}: a multiple of 16 from {} to {}",
+            cache::MIN_REGION_CAP,
+            cache::REGION_BYTES
+        )),
+    }
+}
+fn validate_store_test(val: Option<&str>, store_regions: u64) -> Result<u64> {
+    match val {
+        None | Some("0") => Ok(0),
+        Some("1") => {
+            if store_regions == 0 {
+                return Err("NATEMU_STORE_TEST=1 requires store_regions >= 1 (D9 budget left 0 store regions)".into());
+            }
+            Ok(1)
+        }
+        Some(v) => Err(format!("NATEMU_STORE_TEST={v}: 0 or 1")),
+    }
+}
 
 /// `--page-currency`'s value ([`cache::Control::pages`]): `on` (the page record answers fetch walks), `off` (every one is a walk),
 /// `check` (the record answers and the walk is made too: a difference is counted) or `check-halt` (and stops the run).
@@ -5096,6 +5704,43 @@ pub fn run(
         Err(e) => return Err(format!("NATEMU_LOW_CR3: {e}")),
     };
     area.write_record(control + std::mem::offset_of!(cache::Control, low_cr3_off), low_cr3_off);
+    // K1 `regions`: each region of the code area takes only so much code (`NATEMU_REGION_CAP`; unset: all of it).
+    let var = match std::env::var("NATEMU_REGION_CAP") {
+        Ok(v) => Some(v),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(e) => return Err(format!("NATEMU_REGION_CAP: {e}")),
+    };
+    let cap = region_cap_from(var.as_deref())?;
+    if let Some(v) = &var {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| eprintln!("natemu: NATEMU_REGION_CAP={v}: code placed per region reduced (test hook)"));
+    }
+    area.write_record(control + std::mem::offset_of!(cache::Control, region_cap), cap);
+    // K1 `store`: the store's test hook (`NATEMU_STORE_TEST=1`; unset or 0: off), `Control::store_test`.
+    let store_regions: u64 = area.read_record(control + std::mem::offset_of!(cache::Control, store_regions));
+    let test = match std::env::var("NATEMU_STORE_TEST") {
+        Ok(v) => validate_store_test(Some(v.as_str()), store_regions)?,
+        Err(std::env::VarError::NotPresent) => 0,
+        Err(e) => return Err(format!("NATEMU_STORE_TEST: {e}")),
+    };
+    if test == 1 {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| eprintln!("natemu: NATEMU_STORE_TEST=1: block entries go through the store's trampoline (test hook)"));
+    }
+    area.write_record(control + std::mem::offset_of!(cache::Control, store_test), test);
+    if let Ok(spec) = std::env::var("NATEMU_STORE_TEST_WATCH") && !spec.trim().is_empty() {
+        let mut watch = [0u64; 2];
+        let parts: Vec<&str> = spec.split(',').map(str::trim).collect();
+        if parts.len() > 2 {
+            return Err("NATEMU_STORE_TEST_WATCH accepts at most two hex RIPs".into());
+        }
+        for (i, part) in parts.into_iter().enumerate() {
+            let hex = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")).unwrap_or(part);
+            watch[i] = u64::from_str_radix(hex, 16)
+                .map_err(|err| format!("NATEMU_STORE_TEST_WATCH: {err}"))?;
+        }
+        area.write_record(control + std::mem::offset_of!(cache::Control, store_test_watch), watch);
+    }
     // The template pool (chunk 3): the resident looks in it (mapped read-only at `cache::POOL_VA` by `prepare_with_pool`) unless
     // `NATEMU_POOL_LOOKUP=off` (publication without lookup, the A/B of the pool's cost).
     if let Some(pool) = &compiler.pool {
@@ -5795,7 +6440,7 @@ mod tests {
             exec::GUEST_STATE_SLOT.end,
         ] {
             assert!(
-                prepare_at_alias("missing-resident", cache::CODE_BYTES, 1, cache::BLOCK, va, false, &[], shadow::POOL_MAX_PAGES)
+                prepare_at_alias("missing-resident", cache::CODE_BYTES, 1, cache::BLOCK, va, false, &[], shadow::POOL_MAX_PAGES, None)
                     .err()
                     .unwrap()
                     .starts_with("guest-state alias")
@@ -5966,9 +6611,13 @@ mod tests {
         assert_eq!(now.as_object_mut().unwrap().remove("code_size").unwrap(), serde_json::json!([0, 0, 0, 0, 0]));
         now.as_object_mut().unwrap().remove("segments");
         // (So are the page-fault scan's counters, `perf` builds only.)
-        for k in ["page_fault_scanned", "scanned_instances", "scanned_stale", "chain_dropped", "relisted"] {
+        for k in ["page_fault_scanned", "scanned_instances", "scanned_stale", "chain_dropped", "relisted", "ctr_el0"] {
             assert_eq!(now.as_object_mut().unwrap().remove(k), Some(serde_json::json!(0)), "{k}");
         }
+        // (And the regions' record: no row, no fill point, no far link.)
+        assert_eq!(now.as_object_mut().unwrap().remove("regions"), Some(serde_json::json!([0, 0, 0])));
+        // (And the store's: no regions, the test hook's counts zero.)
+        assert_eq!(now.as_object_mut().unwrap().remove("store"), Some(serde_json::json!([0, 0, 0, 0])));
         assert_eq!(empty, now);
         let offset = cache::LOOKUP_OFFSET + cache::CONTROL;
         let mut c: cache::Control = area.read_record(offset);
@@ -6030,9 +6679,11 @@ mod tests {
         // (So is the code-size record: no block record exists here, so every count is 0.)
         assert_eq!(new.as_object_mut().unwrap().remove("code_size").unwrap(), serde_json::json!([0, 0, 0, 0, 0]));
         new.as_object_mut().unwrap().remove("segments");
-        for k in ["page_fault_scanned", "scanned_instances", "scanned_stale", "chain_dropped", "relisted"] {
+        for k in ["page_fault_scanned", "scanned_instances", "scanned_stale", "chain_dropped", "relisted", "ctr_el0"] {
             assert_eq!(new.as_object_mut().unwrap().remove(k), Some(serde_json::json!(0)), "{k}");
         }
+        new.as_object_mut().unwrap().remove("regions");
+        new.as_object_mut().unwrap().remove("store");
         assert_eq!(old, new);
     }
 
@@ -6648,6 +7299,166 @@ mod tests {
         if std::env::var_os("NATEMU_ANSWER_CACHE_MB").is_none() {
             assert!(cap_bytes(None) <= 1 << 30 && cap_bytes(None) >= 512 << 20, "{}", cap_bytes(None));
         }
+    }
+
+    #[test]
+    fn parse_answer_cache_mb_handles_zero_16_and_saturating_boundaries() {
+        assert_eq!(parse_answer_cache_mb("0"), Some(0));
+        assert_eq!(parse_answer_cache_mb("16"), Some(16 << 20));
+        assert_eq!(
+            parse_answer_cache_mb("17592186044415"),
+            Some(17_592_186_044_415u64 << 20)
+        );
+        assert_eq!(parse_answer_cache_mb("17592186044416"), Some(u64::MAX));
+        assert_eq!(parse_answer_cache_mb("bad"), None);
+    }
+
+    #[test]
+    fn store_test_rejects_zero_store_regions() {
+        let err = validate_store_test(Some("1"), 0).err().unwrap();
+        assert!(err.contains("store_regions >= 1"), "{err}");
+        assert_eq!(validate_store_test(Some("1"), 1).unwrap(), 1);
+        assert_eq!(validate_store_test(Some("0"), 0).unwrap(), 0);
+        assert_eq!(validate_store_test(None, 0).unwrap(), 0);
+    }
+
+    #[test]
+    fn answer_allowance_enforces_aggregate_cap_retires_evicts_moved_and_bounds_dropped() {
+        use std::sync::Condvar;
+        let g = [0; GATING];
+        let sample = entry(0x7f00_0000_1100, 0, &[0x11; 16], 0, g);
+        let size = sample.size();
+        assert!(movable(&sample));
+
+        // 1a. Paused-winner contention & refused distinct key (nothing reclaimable):
+        let allow_pause = AnswerAllowance::new(size);
+        let map_p = Answers::with_allowance(u64::MAX, usize::MAX, allow_pause.clone());
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        {
+            let entered = entered.clone();
+            let release = release.clone();
+            *map_p.on_after_reserve.lock().unwrap() = Some(Arc::new(move || {
+                *entered.0.lock().unwrap() = true;
+                entered.1.notify_all();
+                let mut rel = release.0.lock().unwrap();
+                while !*rel {
+                    rel = release.1.wait(rel).unwrap();
+                }
+            }));
+        }
+        let map_t = map_p.clone();
+        let t_a = std::thread::spawn(move || {
+            let e = entry(0x7f00_0000_1100, 0, &[0xaa; 16], 0, g);
+            map_t.insert(None, e, &[0xaa; 16], 0x7f00_0000_1100);
+        });
+        {
+            let mut started = entered.0.lock().unwrap();
+            while !*started {
+                started = entered.1.wait(started).unwrap();
+            }
+        }
+        assert_eq!(allow_pause.used(), size);
+        let k_refused = entry(0x7f00_0000_2100, 1, &[0xbb; 16], 0, g);
+        assert!(movable(&k_refused));
+        map_p.insert(None, k_refused, &[0xbb; 16], 0x7f00_0000_2100);
+        assert!(hit(&map_p, &[0xbb; 16], 0x7f00_0000_2100, None, &g).is_none());
+        assert!(map_p.find_moved(&[0xbb; 16], 0x7f00_0000_2100, None, &g).is_none());
+        {
+            *release.0.lock().unwrap() = true;
+            release.1.notify_all();
+        }
+        t_a.join().unwrap();
+        *map_p.on_after_reserve.lock().unwrap() = None;
+        assert_eq!(allow_pause.used(), map_p.kept().0);
+        assert_eq!(allow_pause.used(), map_p.own_bytes.load(Acquire));
+
+        // 1b. Late split reclaim across two registered maps evicts moved index and preserves exact byte invariant:
+        let cap_split = SHARDS * 2 * size;
+        let allow_split = AnswerAllowance::new(cap_split);
+        let m1 = Answers::with_allowance(u64::MAX, usize::MAX, allow_split.clone());
+        let m2 = Answers::with_allowance(u64::MAX, usize::MAX, allow_split.clone());
+        // Distribute 2 entries per shard (shard_cap = 2 * size) so m1 fills allow_split without per-shard sweeps,
+        // placing old_bytes_vec first in shard 0 (which m1.sweep_to visits first during allowance.reclaim()).
+        let mut shard_rips: [Vec<u64>; SHARDS] = std::array::from_fn(|_| Vec::new());
+        let mut off = 0u64;
+        while shard_rips.iter().any(|v| v.len() < 2) {
+            let candidate = 0x7f00_0000_0000 + off;
+            let k = key(None, candidate, &[]);
+            let idx = std::hash::BuildHasher::hash_one(&m1.pick, (k.0, k.1)) as usize % SHARDS;
+            if shard_rips[idx].len() < 2 {
+                shard_rips[idx].push(candidate);
+            }
+            off += 0x10;
+        }
+        let mut old_bytes_vec = [0u8; 16];
+        let mut seq = 0u64;
+        for (s, rips) in shard_rips.iter().enumerate() {
+            for (slot, &rip) in rips.iter().enumerate() {
+                let mut b = [0u8; 16];
+                b[..8].copy_from_slice(&seq.to_le_bytes());
+                b[8..].copy_from_slice(&(seq + 1).to_le_bytes());
+                if s == 0 && slot == 0 {
+                    old_bytes_vec = b;
+                }
+                m1.insert(None, entry(rip, 0, &b, 0, g), &b, rip);
+                seq += 1;
+            }
+        }
+        assert_eq!(allow_split.used(), cap_split);
+        assert!(m1.find_moved(&old_bytes_vec, 0x7f00_0005_2340, None, &g).is_some());
+        let e_new = entry(0x7f00_0000_3100, 1, &[0xcc; 16], 0, g);
+        m2.insert(None, e_new, &[0xcc; 16], 0x7f00_0000_3100);
+        assert!(m1.find_moved(&old_bytes_vec, 0x7f00_0005_2340, None, &g).is_none(), "reclaimed entry must leave moved index");
+        let sum_kept = m1.kept().0 + m2.kept().0;
+        let sum_own = m1.own_bytes.load(Acquire) + m2.own_bytes.load(Acquire);
+        assert_eq!(allow_split.used(), sum_kept);
+        assert_eq!(allow_split.used(), sum_own);
+        assert!(allow_split.used() <= cap_split);
+
+        // 2. Drop retirement strict-ordering check:
+        let allow_drop = AnswerAllowance::new(SHARDS * 4 * size);
+        let map_d = Answers::with_allowance(u64::MAX, usize::MAX, allow_drop.clone());
+        let e_drop = entry(0x7f00_0000_4100, 0, &[0xdd; 16], 0, g);
+        let s_bytes = e_drop.size();
+        let weak_entry = Arc::downgrade(&e_drop);
+        map_d.insert(None, e_drop, &[0xdd; 16], 0x7f00_0000_4100);
+        let hook_ran = Arc::new(AtomicBool::new(false));
+        {
+            let weak_entry = weak_entry.clone();
+            let hook_ran = hook_ran.clone();
+            *map_d.on_before_refund.lock().unwrap() = Some(Arc::new(move |al: &AnswerAllowance| {
+                assert_eq!(weak_entry.strong_count(), 0, "all owned Arc<Entry> must be dropped before refund");
+                assert_eq!(al.used(), s_bytes, "allowance.used must still reflect own_bytes before refund");
+                assert_eq!(al.maps(), 0);
+                hook_ran.store(true, SeqCst);
+            }));
+        }
+        drop(map_d);
+        assert!(hook_ran.load(SeqCst));
+        assert_eq!((allow_drop.used(), allow_drop.maps()), (0, 0));
+        let map_d2 = Answers::with_allowance(u64::MAX, usize::MAX, allow_drop.clone());
+        let e_drop2 = entry(0x7f00_0000_5100, 0, &[0xee; 16], 0, g);
+        map_d2.insert(None, e_drop2, &[0xee; 16], 0x7f00_0000_5100);
+        assert_eq!((allow_drop.used(), allow_drop.maps()), (s_bytes, 1));
+
+        // 3. Interleaved eviction + recompiled() consumption + reinsertion churn (>= 131,073 cycles):
+        let allow_churn = AnswerAllowance::new(SHARDS * 4 * size);
+        let map_c = Answers::with_allowance(u64::MAX, usize::MAX, allow_churn.clone());
+        for i in 0..131_073u64 {
+            let mut b = [0u8; 16];
+            b[..8].copy_from_slice(&i.to_le_bytes());
+            b[8..].copy_from_slice(&(i ^ 0x5555_5555).to_le_bytes());
+            let e = entry(0x1100 + (i << 12), 0, &b, 0, g);
+            if i % 2 == 0 {
+                let _ = map_c.recompiled(None, &e);
+            }
+            map_c.insert(None, e, &b, 0x1100);
+        }
+        assert!(allow_churn.used() <= SHARDS * 4 * size);
+        let d = map_c.dropped.lock().unwrap();
+        assert!(d.map.len() <= DROPPED_CAP, "dropped.map len {}", d.map.len());
+        assert!(d.order.len() <= DROPPED_CAP, "dropped.order len {}", d.order.len());
     }
 
     /// The moved index finds an answer's bytes at another page offset when they lie in the page there, under the
@@ -8465,6 +9276,210 @@ mod tests {
         }
     }
 
+    /// Regions: the host maps a vCPU's code area as a row of regions, in both aliases, through level-2 tables of the
+    /// vCPU's own block linked from the window's level-1 table above the window: every region begins with the head (the
+    /// code backing's first 2 MiB, mapped again) and goes on with code of its own, no block of the backing mapped by two
+    /// regions; executable alias EL0 execute-only, writable alias EL1 read/write; nothing mapped past the row's end. One
+    /// region is the area as before regions (the same backing size and `Control::code_bytes`).
+    /// The store (shared-code plan chunk 2): one span for the VM after the last vCPU's block, mapped in every vCPU at the
+    /// same addresses: each code region's first 2 MiB that vCPU's own head (EL0 execute-only), the rest the store's code,
+    /// the same backing in every vCPU, in both aliases (the writable one EL1 read/write, its head aliases unmapped); the
+    /// records and lookup spans EL1 read/write; nothing past any part's end. The header names the size and every slot
+    /// context free; `Control::store_regions` too. The override in whole regions and its bounds; without it the rule's.
+    #[test]
+    fn the_store_is_one_span_behind_every_vcpus_own_head() {
+        use cache::store as st;
+        const GIB: u64 = 1 << 30;
+        let path = std::env::temp_dir().join(format!("natemu-store-{}.elf", std::process::id()));
+        std::fs::write(&path, crate::memory::tests::resident_elf(&[(crate::PRIVATE, 4)])).unwrap();
+        let resident = path.to_str().unwrap();
+        let ram = 4 << 20;
+        for bad in [0, 16 * 126 + 1] {
+            let e = prepare_with_firmware(resident, cache::CODE_BYTES, 1, ram, false, &[], shadow::POOL_MAX_PAGES, Some(bad)).err().unwrap();
+            assert!(e.contains("from 1 to 2016 MiB"), "{e}");
+        }
+        let auto_regions = store_budget_with_answer_mb(ram, 2, cache::CODE_BYTES, shadow::POOL_MAX_PAGES, 0, None, None).unwrap().store_regions;
+        for (mib, regions, n, ans_mb, exp_ans) in [
+            (Some(252), 2, 3, None, None),
+            (Some(1), 1, 2, None, None),
+            (Some(16 * 126), 16, 2, None, None),
+            (None, auto_regions, 2, None, None),
+            (None, 0, 1, parse_answer_cache_mb("17592186044416"), Some(usize::MAX)),
+            (Some(252), 2, 1, parse_answer_cache_mb("17592186044416"), Some(usize::MAX)),
+        ] {
+            let b = prepare_at_alias_with_answer_mb(resident, cache::CODE_BYTES, n, ram, exec::GUEST_STATE_SLOT.start, false, &[], shadow::POOL_MAX_PAGES, mib, ans_mb).unwrap();
+            if let Some(exp) = exp_ans {
+                assert_eq!(b.answer_cap(), exp);
+            }
+            assert_eq!(b.store_offset, n * b.stride);
+            if regions == 0 {
+                assert!(b.store.is_none());
+                assert!(b.store_offset + exec::ram_end(ram as u64) as usize <= b.memory.1, "before guest RAM");
+                for v in 0..n {
+                    let base = v * b.stride;
+                    let c: cache::Control = b.vcpu(v).read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
+                    assert_eq!(c.store_regions, 0);
+                    let word = |offset: usize| u64::from_le_bytes(b.memory.read::<8>(base + offset));
+                    for at in (0..st::ROW_BYTES).step_by(cache::BLOCK) {
+                        assert_eq!(word(0x12000 + 8 * (1 + ((st::CODE_VA + at - PRIVATE) / GIB) as usize)), 0);
+                        assert_eq!(word(0x12000 + 8 * (1 + ((st::CODE_WRITE_VA + at - PRIVATE) / GIB) as usize)), 0);
+                    }
+                    for (va, max) in [(st::RECORDS_VA, st::RECORDS_MAX), (st::LOOKUP_VA, st::LOOKUP_MAX)] {
+                        for o in (0..max).step_by(cache::BLOCK) {
+                            assert_eq!(word(0x12000 + 8 * (1 + ((va + o - PRIVATE) / GIB) as usize)), 0);
+                        }
+                    }
+                }
+                continue;
+            }
+            let l = b.store.unwrap();
+            assert_eq!((l.regions, l, b.store_offset), (regions, st::Layout::new(regions, 4 << 30), n * b.stride));
+            assert!(b.store_offset + l.backing_bytes() as usize + exec::ram_end(ram as u64) as usize <= b.memory.1, "before guest RAM");
+            let h: st::Header = b.memory.read_record(b.store_offset + l.lookup_at() as usize);
+            assert_eq!((h.regions, h.guest_pages, h.test_writer, h.test_ready), (regions, l.guest_pages, 0, 0));
+            assert!(h.slot_contexts.iter().all(|&c| c == cache::NO_CONTEXT));
+            let store = b.store_offset;
+            for v in 0..n {
+                let base = v * b.stride;
+                let c: cache::Control = b.vcpu(v).read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
+                assert_eq!(c.store_regions, regions);
+                let word = |offset: usize| u64::from_le_bytes(b.memory.read::<8>(base + offset));
+                // The descriptor that maps `va` in this vCPU (0: none), after its level-1 entry is checked.
+                let descriptor = |va: u64| {
+                    let l1 = word(0x12000 + 8 * (1 + ((va - PRIVATE) / GIB) as usize));
+                    let table = st::table(va);
+                    if l1 == 0 {
+                        return 0;
+                    }
+                    assert_eq!(l1, crate::IPA + (base + table) as u64 + 3, "{va:#x}: a table of the vCPU's own block");
+                    word(table + ((va % GIB) / cache::BLOCK as u64 * 8) as usize)
+                };
+                let target = |va: u64, rights: (u64, u64)| {
+                    let d = descriptor(va);
+                    assert_eq!((d & 3, d >> 10 & 3), (1, 3), "{va:#x}: a block, accessed, not global");
+                    assert_eq!((d >> 53 & 3, d >> 6 & 3), rights, "{va:#x}: its rights");
+                    (d & 0x0000_ffff_ffe0_0000) as usize - crate::IPA as usize
+                };
+                let (code, data) = ((1, 2), (3, 0));
+                for at in (0..st::ROW_BYTES).step_by(cache::BLOCK) {
+                    let (x, end) = (st::in_region(at), at >= l.code_end());
+                    if end {
+                        assert_eq!((descriptor(st::CODE_VA + at), descriptor(st::CODE_WRITE_VA + at)), (0, 0), "{at:#x}: past the row");
+                    } else if x < cache::REGION_HEAD {
+                        assert_eq!(target(st::CODE_VA + at, code), base + cache::CODE_OFFSET + x as usize, "{at:#x}: the vCPU's own head");
+                        assert_eq!(descriptor(st::CODE_WRITE_VA + at), 0, "{at:#x}: no head in the writable alias");
+                    } else {
+                        let t = store + st::backing(at) as usize;
+                        assert_eq!((target(st::CODE_VA + at, code), target(st::CODE_WRITE_VA + at, data)), (t, t), "{at:#x}: the store's code");
+                        assert!(t + cache::BLOCK <= store + l.records_at() as usize);
+                    }
+                }
+                for (va, span, at, max) in [(st::RECORDS_VA, l.records_span(), l.records_at(), st::RECORDS_MAX), (st::LOOKUP_VA, l.lookup_span(), l.lookup_at(), st::LOOKUP_MAX)] {
+                    for o in (0..max).step_by(cache::BLOCK) {
+                        if o < span {
+                            assert_eq!(target(va + o, data), store + (at + o) as usize, "{:#x}", va + o);
+                        } else {
+                            assert_eq!(descriptor(va + o), 0, "{:#x}: past the span", va + o);
+                        }
+                    }
+                }
+            }
+        }
+        // `NATEMU_ANSWER_CACHE_MB=0` and `16` through `prepare_at_alias`:
+        for (mb_str, exp_cap) in [("0", 0usize), ("16", 16usize << 20)] {
+            let b = prepare_at_alias_with_answer_mb(
+                resident,
+                cache::CODE_BYTES,
+                1,
+                ram,
+                exec::GUEST_STATE_SLOT.start,
+                false,
+                &[],
+                shadow::POOL_MAX_PAGES,
+                None,
+                parse_answer_cache_mb(mb_str),
+            )
+            .unwrap();
+            assert_eq!(b.answer_cap(), exp_cap);
+        }
+        std::fs::remove_file(&path).ok();
+    }
+    #[test]
+    fn the_code_area_is_a_row_of_regions_behind_head_aliases() {
+        const GIB: usize = 1 << 30;
+        let path = std::env::temp_dir().join(format!("natemu-regions-{}.elf", std::process::id()));
+        std::fs::write(&path, crate::memory::tests::resident_elf(&[(crate::PRIVATE, 4)])).unwrap();
+        let resident = path.to_str().unwrap();
+        let (first, each) = (cache::CODE_BYTES_MAX - cache::HEAD_BYTES, (cache::REGION_BYTES - cache::REGION_HEAD) as usize);
+        let e = prepare(resident, cache::CODE_CAPACITY_MAX + 1, 1, 4 << 20).err().unwrap();
+        assert!(e.contains("code cache"), "{e}");
+        for (code, regions, n) in [
+            (cache::CODE_BYTES, 1, 2),
+            (first, 1, 1),
+            (first + 1, 2, 2),
+            (first + each + (3 << 20), 3, 2),
+            (first + 8 * each, 9, 1),
+            (cache::CODE_CAPACITY_MAX, cache::MAX_REGIONS as u64, 1),
+        ] {
+            let b = prepare(resident, code, n, 4 << 20).unwrap();
+            let end = cache::row_end(code);
+            assert_eq!(cache::regions(end), regions);
+            assert_eq!(b.stride, exec::BACKING_BYTES + cache::backing_bytes(end));
+            if regions == 1 {
+                assert_eq!((end, b.stride), ((cache::HEAD_BYTES + code) as u64, exec::BACKING_BYTES + (cache::HEAD_BYTES + code).next_multiple_of(cache::BLOCK)));
+            }
+            let mapped = (end as usize).next_multiple_of(cache::BLOCK);
+            for v in 0..n {
+                let base = v * b.stride;
+                let c: cache::Control = b.vcpu(v).read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
+                assert_eq!(c.code_bytes, end);
+                let word = |offset: usize| u64::from_le_bytes(b.memory.read::<8>(base + offset));
+                let mut targets = std::collections::HashSet::new();
+                for (write, va) in [(false, cache::CODE_VA), (true, cache::CODE_WRITE_VA)] {
+                    for g in 0..cache::ROW_GIBS {
+                        // The window's level-1 table: entry 1 + g maps PRIVATE + g GiB.
+                        let l1 = word(0x12000 + 8 * (1 + (va - PRIVATE) as usize / GIB + g));
+                        let table = cache::region_table(write, g);
+                        if g * GIB >= mapped {
+                            assert_eq!(l1, 0, "no table past the row");
+                            continue;
+                        }
+                        assert_eq!(l1, crate::IPA + (base + table) as u64 + 3, "a table of the vCPU's own block");
+                        for i in 0..512 {
+                            let (at, d) = (g * GIB + i * cache::BLOCK, word(table + i * 8));
+                            if at >= mapped {
+                                assert_eq!(d, 0, "{at:#x}: past the row's end");
+                                continue;
+                            }
+                            assert_eq!(d & 3, 1, "a block descriptor");
+                            assert_eq!(d >> 10 & 3, 3, "accessed, not global");
+                            let rights = if write { (3, 0) } else { (1, 2) };
+                            assert_eq!((d >> 53 & 3, d >> 6 & 3), rights, "EL1 read/write never executable, or EL0 execute-only");
+                            let target = (d & 0x0000_ffff_ffe0_0000) as usize - crate::IPA as usize - base;
+                            let (r, x) = (at / cache::REGION_BYTES as usize, at % cache::REGION_BYTES as usize);
+                            if x == 0 {
+                                assert_eq!(target, cache::CODE_OFFSET, "region {r} begins with the head");
+                            } else {
+                                assert_eq!(target, cache::CODE_OFFSET + r * each + x, "region {r}'s own code");
+                                assert!(target + cache::BLOCK <= b.stride, "inside the vCPU's block");
+                                assert!(targets.insert((write, target)), "{at:#x}: backed twice");
+                            }
+                        }
+                    }
+                }
+                assert_eq!(targets.len(), 2 * (mapped / cache::BLOCK - regions as usize));
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+        // The test hook: a multiple of 16 that holds whatever is placed at once.
+        assert_eq!(region_cap_from(None), Ok(0));
+        assert_eq!(region_cap_from(Some("262144")), Ok(262144));
+        assert_eq!(region_cap_from(Some(&cache::REGION_BYTES.to_string())), Ok(cache::REGION_BYTES));
+        for bad in ["0", "65536", "262152", "134217744", "x", ""] {
+            assert!(region_cap_from(Some(bad)).is_err(), "{bad}");
+        }
+    }
+
     /// The shadow pool's launch size, host and resident in agreement: every vCPU's control record holds the size the launch
     /// set (the whole reservation by default), the host maps the whole reservation (EL1 read/write blocks of the vCPU's own
     /// block of the backing), and a space made as the resident makes it (`tables::space`: `shadow::pool_pages` of that
@@ -8482,7 +9497,7 @@ mod tests {
         std::fs::write(&path, crate::memory::tests::resident_elf(&[(crate::PRIVATE, 4)])).unwrap();
         let resident = path.to_str().unwrap();
         for bad in [0, shadow::POOL_MIN_PAGES - 1, shadow::POOL_MAX_PAGES + 1] {
-            let e = prepare_with_firmware(resident, cache::CODE_BYTES, 1, 4 << 20, false, &[], bad).err().unwrap();
+            let e = prepare_with_firmware(resident, cache::CODE_BYTES, 1, 4 << 20, false, &[], bad, None).err().unwrap();
             assert!(e.contains(&format!("{bad}: from 285 to 16384 pages")), "{e}");
         }
         assert_eq!(parse_shadow_pool_pages("285"), Ok(285));
@@ -8494,7 +9509,7 @@ mod tests {
         assert_eq!(c.shadow_pool_pages, shadow::POOL_MAX_PAGES as u64);
         drop(default);
         for (n, pages) in [(1, shadow::POOL_MAX_PAGES), (2, shadow::POOL_MIN_PAGES), (2, 1000)] {
-            let b = prepare_with_firmware(resident, cache::CODE_BYTES, n, 4 << 20, false, &[], pages).unwrap();
+            let b = prepare_with_firmware(resident, cache::CODE_BYTES, n, 4 << 20, false, &[], pages, None).unwrap();
             for v in 0..n {
                 let base = v * b.stride;
                 let c: cache::Control = b.vcpu(v).read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
@@ -8561,7 +9576,9 @@ mod tests {
         for pool in [false, true] {
             let b = prepare_with_pool(resident, cache::CODE_BYTES, 2, ram, pool).unwrap();
             let span = if pool { cache::POOL_BYTES } else { 0 };
-            let (pool_offset, ram_offset) = (2 * b.stride, 2 * b.stride + span);
+            // (After the two vCPUs' blocks and the store.)
+            let pool_offset = 2 * b.stride + b.store.map_or(0, |l| l.backing_bytes() as usize);
+            let ram_offset = pool_offset + span;
             assert_eq!(b.memory.1, ram_offset + exec::ram_end(ram as u64) as usize);
             // Guest RAM's alias starts at the end of the span, whatever is before it.
             assert_eq!(
@@ -9180,7 +10197,8 @@ mod tests {
             let b = prepare_with_pool(path.to_str().unwrap(), cache::CODE_BYTES, 1, ram, pool)
                 .unwrap();
             let span = if pool { cache::POOL_BYTES } else { 0 };
-            let ram_offset = b.stride + span;
+            // (The store lies between the vCPU's block and the pool.)
+            let ram_offset = b.stride + b.store.map_or(0, |l| l.backing_bytes() as usize) + span;
             assert_eq!(b.memory.1, ram_offset + exec::ram_end(ram as u64) as usize);
             // The high alias's first block: the third GiB table is RAM's low part, the high part starts 4 GiB up.
             let high = (exec::GUEST_RAM_VA - PRIVATE + exec::HIGH_RAM_START) as usize;
@@ -9233,7 +10251,7 @@ mod tests {
         std::fs::write(&path, crate::memory::tests::resident_elf(&[(crate::PRIVATE, 4)])).unwrap();
         let ram = exec::LOW_RAM_END as usize + cache::BLOCK;
         let image = vec![0xcc; exec::MAX_FIRMWARE_BYTES as usize];
-        let b = prepare_with_firmware(path.to_str().unwrap(), cache::CODE_BYTES, 2, ram, false, &image, shadow::POOL_MAX_PAGES).unwrap();
+        let b = prepare_with_firmware(path.to_str().unwrap(), cache::CODE_BYTES, 2, ram, false, &image, shadow::POOL_MAX_PAGES, None).unwrap();
         std::fs::remove_file(path).unwrap();
         let plan = crate::vm::mapping_plan(IPA + b.memory.1 as u64, &[exec::MAX_MAPPED_BYTES / 8; 8]);
         let tables = exec::RAM_TABLES_OFFSET..exec::RAM_TABLES_OFFSET + (exec::PRIVATE_GIBS - 1) * 4096;
@@ -9314,7 +10332,7 @@ mod tests {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.write_legacy_rom(gpa, &vec![1; len])));
             assert!(r.is_err(), "{gpa:#x}+{len:#x}");
         }
-        let fw = prepare_with_firmware(resident, cache::CODE_BYTES, 1, 4 << 20, false, &[0xcc; 4096], shadow::POOL_MAX_PAGES).unwrap();
+        let fw = prepare_with_firmware(resident, cache::CODE_BYTES, 1, 4 << 20, false, &[0xcc; 4096], shadow::POOL_MAX_PAGES, None).unwrap();
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fw.write_legacy_rom(0xf_0000, &entry))).is_err());
         std::fs::remove_file(path).unwrap();
     }

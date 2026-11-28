@@ -150,22 +150,32 @@ costs address space and page-table pages, not memory; the aim is few flushes, no
 | generations | 4 bytes per guest page: 0.1% of RAM | |
 | pool ring, host answer map | unchanged at first (256 MiB; min(1 GiB, host / 16)) | section 12a |
 
-Headroom = host RAM - guest RAM - 3 GiB for macOS - the pool ring (256 MiB) - the host answer map (host / 16); the
-store's tiers together are about 3.2 times its code, hence the third. Pages touched once stay resident across flushes
-(the area is reused, not released), so after the first fill the ceiling is the footprint (follow-up review, N4); a host
-may release the pages above a low-water mark at a flush it runs, which is not planned.
+Headroom (`avail`) is budgeted over the entire host footprint after subtracting `ram`, `MACOS_BYTES` (`3 GiB`),
+`pool::PRODUCTION.mapped_bytes()` (`274 MiB`), `cache::GLOBAL_BYTES` (`214 MiB`), and `n_vcpus` private states
+(`TEXT_END` + `LOOKUP_BYTES` + `META_BYTES` + `LINKS_BYTES` + `REGION_TABLES_BYTES` + `shadow_pool_pages * 4 KiB` +
+`backing_bytes(row_end(code_bytes))` = `674 MiB` per vCPU at the default 1-region private area and 64 MiB shadow pool).
+`budget` solves jointly for `(store_regions, effective_answer_cap)` between `[min_answer_cap, desired_answer_cap]` (D9):
+first fitting the highest `r` (`want..=1`, where `want = (ram / 8 / REGION_CODE).clamp(1, MAX_REGIONS)`) at
+`desired_answer_cap`; if `< 1` region fits, trimming `effective_answer_cap` toward `min_answer_cap` to fit 1 region; and
+if `< 1` region fits even at `min_answer_cap`, falling back cleanly to `store_regions = 0` while private code rows
+still exist (S4b later turns `store_regions == 0` into a hard launch error once private code rows are removed).
 
-| Machine, guest | Headroom | Code | Records | L2 and tables | Ceiling together |
+| Machine, guest (4 vCPUs default unless noted) | `avail` | `desired / min` ans | Store `code` | Store `records` + `lookup` | `(store_regions, effective_answer_cap)` |
 | --- | --- | --- | --- | --- | --- |
-| M3 (8 GB), 4 GiB guest | 0.25 GiB | 1 region, 126 MiB (the minimum: this host has no room) | 252 MiB | 24 MiB | 0.4 GiB |
-| Mac mini M4 (16 GB), 4 GiB guest | 7.75 GiB | 4 regions, 504 MiB | 1008 MiB | 96 MiB | 1.6 GiB |
-| Mac mini M4 (16 GB), 8 GiB guest | 3.75 GiB | 8 regions, 1008 MiB | 2016 MiB | 190 MiB | 3.1 GiB |
-| a 1 GiB guest on either | | 1 region, 126 MiB | 252 MiB | 24 MiB | 0.4 GiB |
+| M3 (8 GB), 4 GiB guest (4 vCPUs) | 0 MiB | 1024 / 512 MiB | 0 MiB (fallback) | 0 MiB | `(0, 512 MiB)` |
+| M3 (8 GB), 2 GiB guest (1 vCPU) | 1,910 MiB | 512 / 512 MiB | 252 MiB | 558 MiB | `(2, 512 MiB)` |
+| Mac mini M4 (16 GB), 4 GiB guest (4 vCPUs) | 6,032 MiB | 1024 / 1024 MiB | 504 MiB | 1,112 MiB | `(4, 1024 MiB)` |
+| Mac mini M4 (16 GB), 8 GiB guest (2 vCPUs) | 3,284 MiB | 2048 / 1024 MiB | 378 MiB | 856 MiB | `(3, 2048 MiB)` |
+| Mac mini M4 (16 GB), 8 GiB guest (4 vCPUs) | 1,936 MiB | 2048 / 1024 MiB | 126 MiB | 288 MiB | `(1, 1522 MiB)` (elastic ans trim) |
+| a 1 GiB guest on 16 GB M4 (4 vCPUs) | 10,836 MiB | 1024 / 1024 MiB | 126 MiB | 284 MiB | `(1, 1024 MiB)` |
+| 64 GB host, 32 GiB guest (8 vCPUs) | 23,816 MiB | 8192 / 1024 MiB | 2,016 MiB | 4,450 MiB | `(16, 8192 MiB)` |
 
-The M3 row is the honest one: an 8 GB host with a 4 GiB guest has a quarter of a gigabyte to spare after macOS, the ring
-and the answer map, less than today's four private areas may already take; there the store is one region and
-Speedometer (about 400 MiB placed) flushes it three or four times a run, where four private 128 MiB areas flush more
-often each. A smaller answer-map cap on such a host (section 12a) is what would buy a second region.
+The M3 4-GiB 4-vCPU row reflects the true coupled host budget during the dual private+shared transition (M2–S3): once the
+fixed overhead and four private backings are accounted for, an 8 GB host has no room for a shared store, so D9 trims the
+elastic answer allowance toward its floor first and falls back cleanly to `store_regions = 0` (`Backing::store = None`).
+Note that while an entry is held in any `Answers` map (including differing-feature maps), all maps for a VM share a
+single `AnswerAllowance` (`Backing::answers`) bounded by `effective_answer_cap`, and `Answers::dropped` is FIFO-bounded to
+`65,536` entries (`DROPPED_CAP`).
 
 Against today's ceilings at 4 vCPUs: 4 x (128 MiB of code + 256 MiB of records) = 1.5 GiB, mostly duplicates. The numbers
 that should replace the eighth are the placed-code footprint of the desktop and Chromium cases divided by their measured
@@ -1036,10 +1046,12 @@ test hook's three words.
   `cap_bytes`), and at most **16 regions**. **Plan issue, decided:** section 3 sets no ceiling but memory, but a slot word
   names a record by offset / 16 in 28 bits, so the records span holds at most 4 GiB: twice the code, so at most 2 GiB of
   code, 16 regions (4,032 MiB of records). `machine.shared_code_mib` (`--shared-code MIB` in the drivers) overrides it in
-  whole regions, rounded up (1 to 2,016 MiB). **Decided:** whole regions only for now; the 2 MiB store `shared-flush`
+  whole regions, rounded up (1 to 2,016 MiB). **I2 D9 update:** I2 replaces the prototype headroom rule above with the
+  unified D9 budget in section 3 (accounting for guest RAM, `MACOS_BYTES`, `pool::PRODUCTION.mapped_bytes()`,
+  `GLOBAL_BYTES`, `n_vcpus` private spans, elastic `answer_cap` trimming toward `min_answer_cap`, and clean fallback to
+  `store_regions = 0` when `< 1` region fits at floor). **Decided:** whole regions only for now; the 2 MiB store `shared-flush`
   wants is a test cap to add with chunk 5 or 7, as `NATEMU_REGION_CAP` is for the private row. The unit test checks the
-  section 3 table's rows (M3 4 GiB: 1; M4 4 GiB: 4; M4 8 GiB: 8; 1 GiB: 1) and the spans' sizes from the code (one region:
-  126, 252 and 16 + 8 MiB).
+  section 3 D9 table's rows and the spans' sizes from the code (one region: 126, 252 and 16 + 8 MiB).
 - *Tail slot:* 64 KiB of the head after the probes (`cache::TAIL`; `HEAD_BYTES` grows by it). Reserved: chunk 3 writes it;
   its record in the private lookup comes with chunk 3.
 - *Test hook* (`NATEMU_STORE_TEST=1`, `Control::store_test`): each vCPU writes its own tail slot (`movk x0, #(v + 1), lsl

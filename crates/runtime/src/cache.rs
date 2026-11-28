@@ -17,11 +17,11 @@ use core::mem::align_of;
 use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use natemu_abi::code_object::{Header, Reloc, Site};
 pub use natemu_abi::execution::cache::{
-    ARMED, Block, CODE_VA, DEAD, DISPATCH, DISPATCH_BYTES, DISPATCH_MISS, DISPATCH_VA, FLUSH, GLOBAL, GUARDED, GUARD_LEAD,
+    ARMED, Block, CODE_VA, DEAD, DISPATCH, DISPATCH_MISS, FLUSH, GLOBAL, GUARDED, GUARD_LEAD,
     INBOUND, INSTANCE, LARGE, LEAF_DIRTY, LOCAL_INBOUND, MAX_VCPUS, OFF0, OFF1, PAGES, PIC, PIC_LEAD,
     PIC_TEST_AND, PIC_TEST_BODY, PIC_TEST_FORGE, PIC_TEST_FORGE_HALF, PIC_TEST_FORGE_NONCANONICAL,
     PIC_TEST_STR, PIC_TEST_SVC, RELOCATABLE, REUSE_CHECK, REUSE_OFF, SHADOWS, STEP, DROPS, DROP_SLOTS,
-    STI_FIRST, SYSTEM, TRANSLATION, UNSHAREABLE,
+    STI_FIRST, SYSTEM, TRANSLATION, UNSHAREABLE, head_pc, is_dispatch_pc, store,
 };
 use natemu_abi::execution::cache::{MAX_RELOCS, RELOCS_SHIFT};
 use natemu_abi::execution::{
@@ -105,7 +105,7 @@ fn split_point(
 /// area is full.
 fn reserve(size: u64, hot: u64) -> Option<(u64, u64)> {
     let c = control();
-    let r = c.seg.reserve(&mut c.code_used, c.code_bytes, size, hot);
+    let r = c.seg.reserve(&mut c.code_used, c.code_bytes, c.region_cap, size, hot);
     if r.is_none() {
         c.full[0] += 1;
     }
@@ -774,11 +774,7 @@ pub fn fill_head(dispatcher: &[u8]) -> bool {
             unsafe { dl1(t, i).write([tag, area::CODE_VA + area::DISPATCH_MISS as u64]) };
         }
     }
-    synchronize_code(
-        area::CODE_WRITE_VA + area::DISPATCH as u64,
-        area::DISPATCH_VA,
-        area::DISPATCH_BYTES,
-    );
+    synchronize_head(area::DISPATCH as u64, area::DISPATCH_BYTES);
     c.l1_table == 0 && form
 }
 /// Perf chunk 12: slot `k` names L1 table `t` (the dispatcher's words with its own `adrp`), or misses (`None`).
@@ -828,11 +824,7 @@ fn write_slot(k: usize, t: Option<usize>) {
             size_of_val(&words),
         )
     };
-    synchronize_code(
-        area::CODE_WRITE_VA + at,
-        area::CODE_VA + at,
-        size_of_val(&words),
-    );
+    synchronize_head(at, size_of_val(&words));
     control().slot_writes += 1;
 }
 /// Perf chunk 12: table `t` now holds `context`'s entries: its slot (bound before, else a free one; none free: 0, its
@@ -855,8 +847,9 @@ fn bind_slot(t: usize, context: u64) {
     }
     c.l1_slots[t] = k as u64;
 }
-/// Perf chunk 12: the code-area offset a computed exit of a block of `context` placed now branches to: the slot of the
-/// current table's context when that is `context` ([`select_l1`] ran for it), else the miss.
+/// Perf chunk 12: the head offset a computed exit of a block of `context` placed now branches to (in the head alias of
+/// its own region, [`area::head_at`]): the slot of the current table's context when that is `context` ([`select_l1`] ran
+/// for it), else the miss.
 pub fn dispatcher_for(context: u64) -> u64 {
     let c = control();
     let t = c.l1_table as usize;
@@ -1489,7 +1482,12 @@ pub fn share(t_num: usize) -> Option<&'static Block> {
     let (start, code, code_end, from, size) = {
         let t = block(t_num);
         let c = control();
-        let start = c.code_used.next_multiple_of(CODE_ALIGN);
+        // (Regions: in one region, after its head alias, as a block is, [`area::fill_at`].)
+        let start = area::fill_at(
+            c.code_used.next_multiple_of(CODE_ALIGN),
+            u64::from(PIC_LEAD) + u64::from(t.code_size),
+            c.region_cap,
+        );
         let code = start + u64::from(PIC_LEAD);
         let code_end = code + u64::from(t.code_size);
         if code_end > c.code_bytes {
@@ -1745,6 +1743,13 @@ fn enter_low_cr3() {
                 natemu_abi::execution::stop::BAD_LINK,
             )
         };
+        let src = block(r.source as usize);
+        let tgt = block(r.target as usize);
+        let src_r = area::region(u64::from(src.code));
+        let c = control();
+        if c.demoted_sample[0] == 0 || src_r >= 1 {
+            c.demoted_sample = [src.rip, tgt.rip, src_r];
+        }
         clean_pou(ctr, area::CODE_WRITE_VA + at);
         any = true;
     }
@@ -2027,9 +2032,10 @@ pub fn unlinked_word(t: &Block, o: usize) -> u32 {
     word(u64::from(t.code) + o)
 }
 /// The word at code-area offset `at` is a `b` into the shared probes: a probing split stub's second word as the resident
-/// points it ([`point_probes`]; every other branch of a block goes inside it, to a block or to the dispatcher).
+/// points it ([`point_probes`]; every other branch of a block goes inside it, to a block or to the dispatcher). (In the
+/// head alias of the word's region: by its head offset.)
 pub fn probe_branch(at: u64) -> bool {
-    word(at) & 0xfc00_0000 == 0x1400_0000 && (area::PROBES as u64..area::HEAD_BYTES as u64).contains(&branch_to(at))
+    area::is_probe_branch(word(at), at)
 }
 /// The block whose code `b` runs: an [`INSTANCE`]'s translation, else `b`.
 pub fn code_of(b: &Block) -> &'static Block {
@@ -2655,6 +2661,98 @@ pub fn place_step(
     }
 }
 
+/// Regions: `bytes` of the head written at head offset `offset` become visible to instruction fetch at every region's
+/// alias of the head: a dispatcher slot or a probe runs at the alias of whichever region's block branched to it, and
+/// `ic ivau` is only sure to invalidate the address it is given (Arm ARM: aliases of a location need not be, on a VIPT
+/// instruction cache). The step slot alone runs at region 0's only ([`place_step`]).
+/// (And at every region's alias in the store's row, `area::store`: its regions begin with this vCPU's head too.)
+fn synchronize_head(offset: u64, bytes: usize) {
+    for r in 0..area::regions(control().code_bytes) {
+        synchronize_code(area::CODE_WRITE_VA + offset, area::CODE_VA + r * area::REGION_BYTES + offset, bytes);
+    }
+    for r in 0..control().store_regions {
+        synchronize_code(area::CODE_WRITE_VA + offset, area::store::CODE_VA + r * area::REGION_BYTES + offset, bytes);
+    }
+}
+
+/// The store's test hook (`Control::store_test`; shared-code plan chunk 2): the store's lookup header.
+fn store_header() -> *mut area::store::Header {
+    area::store::LOOKUP_VA as *mut area::store::Header
+}
+/// The hook's start (each vCPU, once its head is filled): its own tail slot marks x0 with its number and goes on to its
+/// dispatcher's miss; the first vCPU here writes the trampoline (`b` to the tail slot in the last region's head alias)
+/// through the store's writable alias, synchronizes it at the executable one and publishes it. A word the others run.
+pub fn store_test_start() {
+    let regions = control().store_regions;
+    if control().store_test == 0 || regions == 0 {
+        return;
+    }
+    let tail = area::TAIL as u64;
+    let words = [0xf2e0_0000 | ((vcpu() as u32 + 1) & 0xffff) << 5, branch(tail + 4, area::DISPATCH_MISS as u64)];
+    unsafe { copy_record((area::CODE_WRITE_VA + tail) as *mut u8, words.as_ptr().cast(), size_of_val(&words)) };
+    synchronize_head(tail, size_of_val(&words));
+    let header = store_header();
+    let writer = unsafe { AtomicU64::from_ptr(&raw mut (*header).test_writer) };
+    if writer.compare_exchange(0, vcpu() as u64 + 1, SeqCst, SeqCst).is_ok() {
+        let at = area::store::trampoline(regions);
+        unsafe { ((area::store::CODE_WRITE_VA + at) as *mut u32).write_volatile(branch(at, area::store::head_at(at, tail))) };
+        synchronize_code(area::store::CODE_WRITE_VA + at, area::store::CODE_VA + at, 4);
+        control().store_wrote = 1;
+        unsafe { AtomicU64::from_ptr(&raw mut (*header).test_ready) }.store(1, SeqCst);
+    }
+}
+/// The hook at a block entry: the trampoline's address when this entry goes through it (every other entry, once it is
+/// published), with the guest RIP kept to check the miss against ([`store_test_missed`]).
+pub fn store_test_entry(guest_rip: u64, block_rip: u64, block_flags: u64, entries: u64) -> Option<u64> {
+    let c = control();
+    if c.store_test == 0 || c.store_regions == 0 || entries % 2 != 0 {
+        return None;
+    }
+    if unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).test_ready) }.load(SeqCst) == 0 {
+        return None;
+    }
+    c.store_test_rip = guest_rip;
+    c.store_test_in_shared = if guest_rip != block_rip && block_flags & u64::from(TRANSLATION) != 0 {
+        [guest_rip, block_rip, block_flags]
+    } else {
+        [0; 3]
+    };
+    Some(area::store::CODE_VA + area::store::trampoline(c.store_regions))
+}
+/// The hook's miss from the store's row (`elr` its `svc`'s return address, `x0` as it arrived): counted as this vCPU's
+/// own head's (from the last region's alias, x0 the RIP entered with this vCPU's mark) or not; x0 is the RIP again.
+pub fn store_test_missed(elr: u64, x0: &mut u64) {
+    let c = control();
+    if c.store_test == 0 || c.store_regions == 0 {
+        return;
+    }
+    let last = area::store::CODE_VA + (c.store_regions - 1) * area::REGION_BYTES + area::DISPATCH_MISS as u64 + 4;
+    let marked = c.store_test_rip & ((1 << 48) - 1) | (vcpu() as u64 + 1) << 48;
+    if elr == last && *x0 == marked {
+        c.store_entries += 1;
+        for i in 0..2 {
+            if c.store_test_watch[i] != 0 && c.store_test_rip == c.store_test_watch[i] {
+                c.store_test_watch_hits[i] += 1;
+            }
+        }
+        if c.store_test_in_shared[0] == c.store_test_rip
+            && c.store_test_in_shared[0] != 0
+            && (c.store_test_watch[1] == 0 || c.store_test_rip == c.store_test_watch[1])
+        {
+            if c.store_test_shared[3] == 0 {
+                c.store_test_shared[0] = c.store_test_in_shared[0];
+                c.store_test_shared[1] = c.store_test_in_shared[1];
+                c.store_test_shared[2] = c.store_test_in_shared[2];
+            }
+            c.store_test_shared[3] += 1;
+        }
+    } else {
+        c.store_foreign += 1;
+    }
+    c.store_test_in_shared = [0; 3];
+    *x0 = c.store_test_rip;
+}
+
 /// `bytes` of code written at `write` (a writable alias) become visible to instruction fetch at `exec` (its executable alias).
 fn synchronize_code(write: u64, exec: u64, bytes: usize) {
     let ctr = control().ctr_el0;
@@ -2736,20 +2834,28 @@ pub(crate) fn rewrite(offset: u64, w: u32) {
     unsafe { ((area::CODE_WRITE_VA + offset) as *mut u32).write_volatile(w) };
     synchronize_code(area::CODE_WRITE_VA + offset, area::CODE_VA + offset, 4);
 }
-/// `b` from code-area offset `from` to `to` (the area is at most 128 MiB, so every target is in range).
+/// Rewrites one word of the head (or a region's head alias) and synchronizes every alias.
+#[cfg(feature = "io-test-hooks")]
+pub(crate) fn rewrite_head(offset: u64, w: u32) {
+    unsafe { ((area::CODE_WRITE_VA + offset) as *mut u32).write_volatile(w) };
+    synchronize_head(area::head_offset(offset), 4);
+}
+/// `b` from code-area offset `from` to `to`. Both in one region (128 MiB), so the target is in range: a head word as
+/// `from`'s region aliases it ([`area::head_at`]), a block of the same region ([`link`] reaches another region's through
+/// the dispatcher).
 fn branch(from: u64, to: u64) -> u32 {
     0x1400_0000 | (to.wrapping_sub(from) >> 2) as u32 & 0x03ff_ffff
 }
 /// Relocates the placeholder of the block just copied to code-area offset `code` (before its code is synchronized):
-/// its computed exit (at `dispatch_exit`, 0 for none) becomes `b` to `to` (its context's dispatcher slot, or the miss,
-/// [`dispatcher_for`]). (The placeholder was checked at the reply.)
+/// its computed exit (at `dispatch_exit`, 0 for none) becomes `b` to head offset `to` (its context's dispatcher slot, or
+/// the miss, [`dispatcher_for`]) in the head alias of the block's region. (The placeholder was checked at the reply.)
 fn relocate(code: u64, dispatch_exit: u64, to: u64) {
     if dispatch_exit != 0 {
         let at = code + dispatch_exit;
         // PIC study (`pic-count` builds only): through a counting stub ([`computed`]).
         #[cfg(feature = "pic-count")]
         let to = computed(to);
-        unsafe { ((area::CODE_WRITE_VA + at) as *mut u32).write_volatile(branch(at, to)) };
+        unsafe { ((area::CODE_WRITE_VA + at) as *mut u32).write_volatile(branch(at, area::head_at(at, to))) };
     }
 }
 
@@ -2761,7 +2867,7 @@ pub fn fill_probes() {
         let w = probe::words(i);
         unsafe { copy_record((area::CODE_WRITE_VA + probe::offset(i)) as *mut u8, w.as_ptr().cast(), size_of_val(&w)) };
     }
-    synchronize_code(area::CODE_WRITE_VA + area::PROBES as u64, area::PROBES_VA, area::PROBES_BYTES);
+    synchronize_head(area::PROBES as u64, area::PROBES_BYTES);
 }
 /// Points the probing split stubs of the block just copied to code-area offset `code` (before its code is synchronized),
 /// whose sites are `sites` and code context `context`, at their shared probes: each such stub's second word (the
@@ -2914,7 +3020,7 @@ fn link_entry(source: &Block, code: &Block) -> u64 {
 pub fn link(source_num: usize, target_num: usize, at: u64, to: u64) -> Link {
     // (A shared source's link points name its translation's targets; `at` is the address it runs for. Frame-keyed plan step
     // 1b: `to` is the address the target is entered at, a shared translation's at any address of its page offset.)
-    let (shared, now_num, local_shared, can_low_cr3, link_form_plain) = {
+    let (shared, now_num, local_shared, can_low_cr3, link_form_plain, far) = {
         let (shared, need_share, target_rip, target_gpa, target_ctx, local_ok, link_form_plain) = {
             let source = block(source_num);
             let target = block(target_num);
@@ -2982,16 +3088,22 @@ pub fn link(source_num: usize, target_num: usize, at: u64, to: u64) -> Link {
                 && (code.source_gpa[1] == u64::MAX || code.source_gpa[1] == source.source_gpa[1])
         };
         let code = now_num.map(block).unwrap_or_else(|| code_of(target));
-        let local_shared = local_ok
+        let far = area::region(link_entry(source, code)) != area::region(u64::from(source.code));
+        let local_shared = !far
+            && local_ok
             && (target.flags & (INSTANCE | TRANSLATION) != 0 || now_num.is_some())
             && same_frames(code, source);
-        let can_low_cr3 = !local_shared
+        let can_low_cr3 = !far
+            && !local_shared
             && !shared
             && target.flags & (INSTANCE | TRANSLATION) == 0
             && !local(target, source)
             && target.flags & GLOBAL == 0;
-        (shared, now_num, local_shared, can_low_cr3, link_form_plain)
+        (shared, now_num, local_shared, can_low_cr3, link_form_plain, far)
     };
+    if far {
+        control().far_links += 1;
+    }
     // Frame-keyed plan step 1c (shared-code plan chunk 4's A/B): every link that is not local is checked too, unless the
     // host's debug key asks for plain ones (`Control::link_form_plain`): it probes L1 at the RIP the exit built, so no TLB
     // event undoes it (an L1 entry is emptied instead) and none is patched again.
@@ -3010,7 +3122,8 @@ pub fn link(source_num: usize, target_num: usize, at: u64, to: u64) -> Link {
         // Frame-keyed plan 8.2: from absolute code into a guarded block on another page, the link enters the target's guard stub, a
         // direct branch that outlives CR3 loads and global flushes as a local link does (the stub checks the code TLB): it takes
         // the place of step 1c's checked form there.
-        let guarded = !local_shared
+        let guarded = !far
+            && !local_shared
             && !shared
             && !low_cr3_plain
             && target.flags & (INSTANCE | TRANSLATION) == 0
@@ -3026,7 +3139,10 @@ pub fn link(source_num: usize, target_num: usize, at: u64, to: u64) -> Link {
         };
         let checked = !local_shared
             && !guarded
-            && (shared || target.flags & (INSTANCE | TRANSLATION) != 0 || (cross_checked && !local(target, source)));
+            && (shared
+                || target.flags & (INSTANCE | TRANSLATION) != 0
+                || (cross_checked && !local(target, source))
+                || far);
         // (Review of stage 3, finding 2: a REP string's self-exit is never checked-linked; a stop or interrupt at its `svc`
         // word would not see the REP boundary, which the resident finds by the link point's offset.)
         if checked && points().any(|p| source.rep_exit(u64::from(p.offset))) {
@@ -3035,7 +3151,8 @@ pub fn link(source_num: usize, target_num: usize, at: u64, to: u64) -> Link {
         let entry = if checked {
             match dispatcher_for(source.context) {
                 d if d == area::DISPATCH_MISS as u64 => return Link::Linked(0), // (no slot: no link)
-                d => d,
+                // (The slot as the source's region aliases it.)
+                d => area::head_at(u64::from(source.code), d),
             }
         } else if guarded {
             code.guard_entry() - area::CODE_VA
@@ -3066,7 +3183,10 @@ pub fn link(source_num: usize, target_num: usize, at: u64, to: u64) -> Link {
                 || code.flags & GUARDED != 0 && links_to(link_at(source, u64::from(p.offset)), code.guard_entry() - area::CODE_VA)
                 || {
                     let svc = u64::from(source.code) + svc_slot(source, p);
-                    word(svc) & 0xfc00_0000 == 0x1400_0000 && slots.contains(&destination(svc))
+                    let to = destination(svc);
+                    word(svc) & 0xfc00_0000 == 0x1400_0000
+                        && area::region(to) == area::region(svc)
+                        && slots.contains(&area::head_offset(to))
                 }
                 || u64::from(source.out[k]).checked_sub(1).is_some_and(|idx| {
                     idx >= links_susp && idx < links && {
@@ -3076,6 +3196,7 @@ pub fn link(source_num: usize, target_num: usize, at: u64, to: u64) -> Link {
                             t.flags & DEAD == 0
                                 && t.rip == p.target
                                 && t.context == source.context
+                                && area::region(u64::from(t.code)) == area::region(u64::from(source.code))
                                 && ((t.flags & GUARDED != 0
                                     && links_to(link_at(source, u64::from(p.offset)), t.guard_entry() - area::CODE_VA))
                                     || (local(t, source)
@@ -3223,8 +3344,22 @@ pub fn link(source_num: usize, target_num: usize, at: u64, to: u64) -> Link {
     if guarded {
         c.links_guarded += linked;
     }
+    if linked != 0 && checked && far {
+        let src = block(source_num);
+        let tgt = block(code_num);
+        let src_r = area::region(u64::from(src.code));
+        if c.far_checked_sample[0] == 0 || src_r == 3 {
+            c.far_checked_sample = [src.rip, tgt.rip, src_r, area::region(u64::from(tgt.code)), dest];
+        }
+    }
     if linked != 0 && low_cr3_plain {
         c.links_plain_low_cr3 += linked;
+        let src = block(source_num);
+        let tgt = block(code_num);
+        let src_r = area::region(u64::from(src.code));
+        if c.low_cr3_sample[0] == 0 || src_r >= 1 {
+            c.low_cr3_sample = [src.rip, tgt.rip, src_r, dest];
+        }
     }
     if linked != 0 && pic_checked {
         counted(count::CHECKED_LINKS);
@@ -3270,6 +3405,9 @@ fn branch_to(at: u64) -> u64 {
 }
 /// The word at `at` is a link into `entry`: `b` to it, or (`pic-count` builds) to a counting stub ending in one.
 fn links_to(at: u64, entry: u64) -> bool {
+    if area::region(at) != area::region(entry) {
+        return false;
+    }
     if word(at) == link_word(at, entry) {
         return true;
     }
@@ -3300,7 +3438,7 @@ pub fn stub_target(pc: u64) -> Option<Option<&'static Block>> {
     }
     let to = branch_to(s + 12);
     // (A checked link's stub enters a dispatcher slot: the address is x0's.)
-    if (area::DISPATCH as u64..area::HEAD_BYTES as u64).contains(&to) {
+    if (area::DISPATCH as u64..area::HEAD_BYTES as u64).contains(&area::head_offset(to)) {
         return Some(None);
     }
     let b = block_at(area::CODE_VA + to)?;
@@ -3330,7 +3468,7 @@ fn stub(entry: u64, class: pic::Class) -> u64 {
 #[cfg(feature = "pic-count")]
 fn computed(to: u64) -> u64 {
     let c = control();
-    let Some(k) = to
+    let Some(k) = area::head_offset(to)
         .checked_sub(area::DISPATCH as u64)
         .map(|o| o as usize / 16)
         .filter(|&k| k < c.computed_stubs.len())
@@ -3647,7 +3785,10 @@ fn unlink_word(r: LinkRecord) -> Option<u64> {
     if r.target & area::CHECKED != 0 {
         let slots = (area::DISPATCH + area::DISPATCH_SLOT_BYTES) as u64
             ..(area::DISPATCH + area::DISPATCH_BYTES) as u64;
-        let into = word(at) & 0xfc00_0000 == 0x1400_0000 && slots.contains(&destination(at));
+        let to = destination(at);
+        let into = word(at) & 0xfc00_0000 == 0x1400_0000
+            && area::region(to) == area::region(at)
+            && slots.contains(&area::head_offset(to));
         return (into && r.original == pic::SVC_LINK).then(|| restore(at));
     }
     let target = block(r.target as usize);
@@ -4268,7 +4409,10 @@ pub fn block_at(pc: u64) -> Option<&'static Block> {
         let b = step_block();
         return (b.flags & STEP != 0 && offset < u64::from(b.code_size)).then_some(b);
     }
-    let offset = pc.checked_sub(area::CODE_VA)?;
+    let offset = pc.checked_sub(area::CODE_VA).filter(|&o| o < area::ROW_BYTES)?;
+    if area::in_region(offset) < area::region_start(area::region(offset)) {
+        return None;
+    }
     let count = control().blocks as usize;
     let in_code = |b: &Block| {
         b.code_size != 0 && u64::from(b.start()) <= offset && offset < u64::from(b.code) + u64::from(b.code_size)

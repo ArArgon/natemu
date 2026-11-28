@@ -166,6 +166,22 @@ Perf chunk 11 (natemu only):
   points through 168 pages above 4 GiB), about 30 of the K1 run's 35 minutes. Three passes per phase: as placed; after CPU (i - 1) % N rewrote one of its pages; after a page remapped with a CR3
   reload; back with INVLPG: every pass counts exactly, the area filled without a flush, and each fill cost at most two
   passes over it (`reclaims` at most 1 + 4 links / capacity).
+- `regions` (shared-code plan chunk 2; natemu only, `NATEMU_PIC=off`): a code area of two regions (`--code-cache` above one
+  region's worth) with a test fill of REGION_CAP bytes a region (NATEMU_REGION_CAP), and a chain of RG pages of 2048 `jz $+2`
+  that fills region 0 and goes on in region 1, ending in a tail placed there: an 8-byte store across a page (its shared
+  probe, reached through region 1's alias of the head) and `jmp r13` (the dispatcher through that alias: a miss, then L1
+  hits); the tail's frame is mapped again at the next page and run there too, a copy placed in region 1 (its computed exit
+  and probe pointed again, the reuse check comparing them). Three passes: the count and the stored value exact, the fill
+  point in region 1, links into the other region made checked (through the dispatcher) and counted (`k1.regions` =
+  [regions, the fill point's, far links]; `k1.pic[28]`, checked links), copies made, no flush but the driver's first.
+- `--store-test` (shared-code plan chunk 2; natemu only; system case `k1-store`, with `regions`): the store (the code
+  area all vCPUs map, `cache::store`) is STORE_REGIONS regions (`--shared-code`), and the resident's test hook
+  (NATEMU_STORE_TEST=1) is on: each CPU writes its own tail slot (`movk x0, #(cpu + 1), lsl #48`; `b` to its dispatcher's
+  miss), the first CPU at start writes one `b` to the tail slot at the first code word of the store's last region through
+  the store's writable alias, and every other block entry of every CPU goes in there with the block's RIP in x0. Each
+  CPU's `k1.store` = [regions, wrote, entries, foreign]: one CPU wrote it, every CPU counted misses from the last region's
+  head alias with its own mark on the RIP (its own head ran: a word written by another CPU, executed, reached this CPU's
+  dispatcher), and none from anywhere else.
 - `counts`: `cr3-switch` at K and 2K rounds on 1 vCPU: the resident's translation requests and the host's compiles must
   not grow with the rounds (K1: a CR3 load keeps translations); with `--base-host/--base-runtime` the same counts for
   another build (before K1) are reported beside them.
@@ -416,6 +432,10 @@ def bodies(k, i=0, n=1):
         **chunk_bodies(k, i, n),
         **relink_bodies(k, i, n),
         'link-full': full_body(i, n),
+        'regions': regions_body(i),
+        'store-pic': store_pic_body(i),
+        'regions-guard': regions_guard_body(k, i),
+        'regions-low-cr3': regions_low_cr3_body(i),
         # Perf chunk 12: four rounds, each arming a new instruction breakpoint at an address never run (the DR7 write
         # flushes the cache: blocks are numbered from 0 again) and then making three linked calls to V; odd rounds first
         # run CLI, a kept record with a number and no code, so every block after it has the same code address as in the
@@ -640,7 +660,7 @@ PIC_MIN = {'pic-two': (2, 1, 1), 'pic-fork': (1, 0, 1), 'pic-invlpg': (1, 0, 1),
 # `pic-user` shares nothing (SHARES).
 PIC_COUNT = {'pic-gmap': [(27, 1, None)], 'pic-user': [(25, 0, 0)]}
 # The resident's NATEMU_PIC per program (else the program driver's `all`).
-PIC_ENV = {'link-full': 'off', 'pic-user': 'user', 'probe-copy': 'off'}
+PIC_ENV = {'link-full': 'off', 'pic-user': 'user', 'probe-copy': 'off', 'regions': 'off', 'store-pic': 'all', 'regions-guard': 'off', 'regions-low-cr3': 'off'}
 # Split-check plan step A (module docstring): PB at offset 0 of RL; the bytes it stores (8 at d + PB_8, 16 at d + PB_16).
 PROBE = ('probe-copy', 'probe-share')
 PB_8, PB_16 = 0x5ffc, 0x7ff8
@@ -988,6 +1008,165 @@ FC, FWC, FC2, FE = 0x9000, 0xa000, 0xb000, 0xc000
 FULL_CODE = ['--code-cache', str(96 << 20)]  # 2 * 2048 * FM + blocks of FEX code: more than the default 16 MiB
 
 
+# Regions (`regions`, natemu only; module docstring). The program's blocks (the 4096 of RG = 2 pages, the tail and the glue)
+# take 462 KiB of code with their hot copies, 272 KiB at block size 1 (system case `k1-regions`, M3, November 26: `k1.used[0]`
+# less the head with everything in region 0): more than one region's test fill and less than two, so the fill ends in
+# region 1, the row's last region, where a head branch that left for a region above would fault. A change of the
+# translation's size by a third either way needs these again (the case then fails on `k1.regions` or on a flush).
+RG = 2
+REGION_CAP = {False: 320 << 10, True: 192 << 10}   # by block size 1
+REGIONS_CODE = ['--code-cache', str(192 << 20)]   # above one region's worth (128 MiB less the head): a row of two
+REGIONS4_CODE = ['--code-cache', str(400 << 20)]  # four regions (regions 0..3)
+REGION4_CAP = str(128 << 10)
+RG_STORE = 0x5ffc                 # the tail's 8-byte store, across the CPU's pages d + 0x5000 | 0x6000
+RG_VALUE = 0x1122334455667700
+STORE_REGIONS = 2                 # `--store-test`: the store's regions (`--shared-code`, 126 MiB each); its last is odd
+LOW_CR3 = ('low-cr3',)
+STUB_R3_PROGRAMS = ('regions-guard', 'regions-low-cr3')
+CODE_VA = 0x0000_8010_4000_0000   # natemu_abi::execution::cache::CODE_VA
+REGION_BYTES = 128 << 20          # natemu_abi::execution::cache::REGION_BYTES
+DISPATCH = 0x10000                # natemu_abi::execution::cache::DISPATCH
+DISPATCH_BYTES = 0x4000           # natemu_abi::execution::cache::DISPATCH_BYTES
+DISPATCH_SLOT_BYTES = 128         # natemu_abi::execution::cache::DISPATCH_SLOT_BYTES
+GUARD_MISS = DISPATCH + 64        # natemu_abi::execution::cache::GUARD_MISS
+PROBES = DISPATCH + DISPATCH_BYTES
+PROBES_BYTES = 0x5000             # natemu_abi::execution::cache::PROBES_BYTES
+TRANSLATION_FLAG = 2048           # natemu_abi::execution::cache::TRANSLATION
+
+
+def regions_body(i):
+    d = P.SYS_D(i)
+    return (f'    jmp .over\n.run:\n    lea r13, [rel .back]\n    mov rax, {HIGH:#x}\n    jmp rax\n.back:\n    ret\n'
+            f'.again:\n    lea r13, [rel .back]\n    mov rax, {HIGH + (RG + 1) * 0x1000:#x}\n    jmp rax\n.over:\n'
+            f'    xor ebx, ebx\n    mov ecx, 3\n.g0:\n    call .run\n    call .again\n    dec ecx\n    jnz .g0\n    mov r8, rbx\n    mov r9, [{d + RG_STORE:#x}]\n')
+
+
+def regions_memory(i):
+    d = P.SYS_D(i)
+    base = P.SYS_T(i, 0)
+    q = lambda at, value: {'addr': f'0x{at:x}', 'data': value.to_bytes(8, 'little').hex(), 'capture': False}
+    tables = [q(base + 8 * (HIGH >> 39 & 511), (base + 0x5000) | 0x27), q(base + 0x5000 + 8 * (HIGH >> 30 & 511), (base + 0x6000) | 0x27),
+              q(base + 0x6000 + 8 * (HIGH >> 21 & 511), (base + 0x7000) | 0x27)]
+    ptes = ((d + FC) | P.LEAF).to_bytes(8, 'little') * RG + ((d + FE) | P.LEAF).to_bytes(8, 'little') * 2   # (the tail, and again)
+    tail = P.asm(f'inc ebx\nmov rax, {RG_VALUE:#x}\nadd rax, rbx\nmov rdi, {d + RG_STORE:#x}\nmov [rdi], rax\njmp r13')
+    return tables + [{'addr': f'0x{high_leaf(i, 0, HIGH):x}', 'data': ptes.hex(), 'capture': False},
+                     {'addr': f'0x{d + FC:x}', 'data': (b'\x74\x00' * 2048).hex()}, {'addr': f'0x{d + FE:x}', 'data': tail.hex()}]
+
+
+def store_pic_body(i):
+    return (f'    lea r13, [rel .p1_rv1_ret]\n    mov rax, {RVT:#x}\n    jmp rax\n.p1_rv1_ret:\n'
+            f'    add rsp, 8\n    mov r8, rax\n    lea r13, [rel .p2_rv1_ret]\n    mov rax, {RVT + 0x100:#x}\n    jmp rax\n.p2_rv1_ret:\n'
+            f'    add rsp, 8\n    lea r13, [rel .p3_rv1_ret]\n    mov rax, {RVT + 0x180:#x}\n    nop\n    jmp rax\n.p3_rv1_ret:\n'
+            f'    add rsp, 8\n    lea r13, [rel .p1_rv3_ret]\n    mov rax, {RVT + 0x200:#x}\n    nop\n    jmp rax\n.p1_rv3_ret:\n'
+            f'    mov r12, rax\n    nop\n    lea r13, [rel .p2_rv3_ret]\n    mov rax, {RVT + 0x300:#x}\n    jmp rax\n.p2_rv3_ret:\n')
+
+
+RG_FILL = 6
+RG_FILL_PERF = 2
+
+
+def regions_filler_memory(i, pages=RG_FILL):
+    d = P.SYS_D(i)
+    base = P.SYS_T(i, 0)
+    fill_fc, fill_fe = 0x12000, 0x13000
+    q = lambda at, value: {'addr': f'0x{at:x}', 'data': value.to_bytes(8, 'little').hex(), 'capture': False}
+    tables = [q(base + 8 * (HIGH >> 39 & 511), (base + 0x5000) | 0x27),
+              q(base + 0x5000 + 8 * (HIGH >> 30 & 511), (base + 0x6000) | 0x27),
+              q(base + 0x6000 + 8 * (HIGH >> 21 & 511), (base + 0x7000) | 0x27)]
+    ptes = ((d + fill_fc) | P.LEAF).to_bytes(8, 'little') * pages + ((d + fill_fe) | P.LEAF).to_bytes(8, 'little')
+    return tables + [{'addr': f'0x{high_leaf(i, 0, HIGH):x}', 'data': ptes.hex(), 'capture': False},
+                     {'addr': f'0x{d + fill_fc:x}', 'data': (b'\x74\x00' * 2048).hex(), 'capture': False},
+                     {'addr': f'0x{d + fill_fe:x}', 'data': P.asm('jmp r13').hex(), 'capture': False}]
+
+
+def regions_guard_body(k, i):
+    d = P.SYS_D(i)
+    c3 = lambda tag, va: (f'    lea r12, [rel .k{tag}]\n    mov rbx, {va:#x}\n    mov r13, {d + STUB["exit"]:#x}\n'
+                          f'    mov rax, {d + STUB["enter"]:#x}\n    jmp rax\n.k{tag}:\n')
+    c0 = lambda tag, va: f'    lea r13, [rel .k{tag}]\n    mov rax, {va:#x}\n    jmp rax\n.k{tag}:\n'
+    # 1. Warmup in region 0: warm T0 once, cycle 3 colliding L1 blocks (d+0x10000/+0x20000/+0x30000 -> +0x10000) for fast_miss.taken >= 1, and pre-train `.loop`.
+    warm = (c3('w0', d + GS3 + 0x200)
+            + c0('wa0', d + 0x10000) + c0('wb0', d + 0x20000) + c0('wc0', d + 0x30000) + c0('wa1', d + 0x10000)
+            + f'    mov ecx, 2\n    mov rbp, {d + GS3 + 0x100:#x}\n'
+            + c3('w2', d + GS2))
+    # 2. Fill regions 0..2 at CPL 0 so subsequent blocks land in region 3.
+    fill = f'    lea r13, [rel .rg_filled]\n    mov rax, {HIGH:#x}\n    jmp rax\n.rg_filled:\n'
+    # 3. Region 3: link G -> F1 under ta, switch to tb, run S3 -> T0 and P3 under tb (warming STUB user/exit ctlb under tb),
+    #    then run g1 last so the final guard miss is G -> F1 (or G's stub) in region 3 (`guard_miss_elr` in region 3).
+    guard_r3_pre = c3('g0', d + GS) + f'    mov rax, {{tb:#x}}\n    mov cr3, rax\n'
+    far_edge = (f'    xor r14d, r14d\n    mov ecx, {k}\n    mov rbp, {d + GS + 0x400:#x}\n'
+                + c3('s3', d + GS2))
+    probe_r3 = (c3('pwarm', d + GS + 0x800)
+                + '    xor ebp, ebp\n'
+                + c3('p0', d + GS + 0x600) + c3('p1', d + GS + 0x600) + c3('p2', d + GS + 0x600)
+                + f'    mov r9, [{d + RG_STORE:#x}]\n')
+    guard_r3_miss = c3('g1', d + GS) + '    mov r10, rax\n'
+    return warm + fill + guard_r3_pre + far_edge + probe_r3 + guard_r3_miss
+
+
+def regions_guard_memory(i):
+    d = P.SYS_D(i)
+    mem = lambda at, data, **kw: dict({'addr': f'0x{at:x}', 'data': data.hex()}, **kw)
+    gs_page = bytearray(0x1000)
+    g_caller = P.asm(f'org {d + GS:#x}\njmp {d + PY:#x}')
+    s3 = P.asm(f'org {d + GS + 0x400:#x}\ncall {d + GS3:#x}\nret')
+    p3 = P.asm(f'org {d + GS + 0x600:#x}\ninc ebp\nmov rax, {RG_VALUE:#x}\nadd rax, rbp\nmov rdi, {d + RG_STORE:#x}\nmov [rdi], rax\njmp r13')
+    pwarm = P.asm(f'org {d + GS + 0x800:#x}\nmov qword [{d + 0x5000:#x}], 0\nmov qword [{d + 0x6000:#x}], 0\njmp r13')
+    gs_page[0:len(g_caller)] = g_caller
+    gs_page[0x400:0x400 + len(s3)] = s3
+    gs_page[0x600:0x600 + len(p3)] = p3
+    gs_page[0x800:0x800 + len(pwarm)] = pwarm
+    gs2_page = P.asm(f'org {d + GS2:#x}\n.loop:\ncall rbp\ndec ecx\njnz .loop\njmp r13')
+    gs3_page = bytearray(0x1000)
+    t0 = P.asm('inc r14\nret')
+    t_dummy = P.asm('ret')
+    t0_warm = P.asm(f'org {d + GS3 + 0x200:#x}\ncall {d + GS3:#x}\njmp r13')
+    gs3_page[0:len(t0)] = t0
+    gs3_page[0x100:0x100 + len(t_dummy)] = t_dummy
+    gs3_page[0x200:0x200 + len(t0_warm)] = t0_warm
+    w_leaf = P.asm('jmp r13')
+    return regions_filler_memory(i, pages=RG_FILL_PERF) + [
+        mem(d + GS, gs_page, capture=False),
+        mem(d + GS2, gs2_page, capture=False),
+        mem(d + GS3, gs3_page, capture=False),
+        mem(d + 0x10000, w_leaf, capture=False),
+        mem(d + 0x20000, w_leaf, capture=False),
+        mem(d + 0x30000, w_leaf, capture=False),
+        mem(d + F1 + PY, CODE(0x11), capture=False),
+        mem(d + F2 + PY, CODE(0x12), capture=False),
+        P.zero(d + 0x5000, 0x1000),
+        P.zero(d + 0x6000, 0x1000),
+    ]
+
+
+def regions_low_cr3_body(i):
+    d = P.SYS_D(i)
+    c3 = lambda tag, va: (f'    lea r12, [rel .k{tag}]\n    mov rbx, {va:#x}\n    mov r13, {d + STUB["exit"]:#x}\n'
+                          f'    mov rax, {d + STUB["enter"]:#x}\n    jmp rax\n.k{tag}:\n')
+    cr3 = lambda t: f'    mov rax, {{{t}:#x}}\n    mov cr3, rax\n'
+    return (c3('w0', d + GS3) + '    mov r8, rax\n'
+            + f'    lea r13, [rel .lc_filled]\n    mov rax, {HIGH:#x}\n    jmp rax\n.lc_filled:\n'
+            + c3('p1a', d + GS) + '    mov r9, rax\n' + c3('p1b', d + GS)
+            + '    mov ecx, 8\n.wu:\n' + cr3('ta') + '    dec ecx\n    jnz .wu\n'
+            + '    rdtsc\n    shl rdx, 32\n    or rax, rdx\n    mov rcx, rax\n    add rcx, 420000000\n'
+            + '.lw:\n    pause\n    rdtsc\n    shl rdx, 32\n    or rax, rdx\n    cmp rax, rcx\n    jb .lw\n'
+            + cr3('ta')
+            + c3('p3a', d + GS) + '    mov r10, rax\n' + c3('p3b', d + GS) + '    mov rbp, rax\n'
+            + '    xor r14d, r14d\n'
+            + c3('p4a', d + GS2) + '    mov r15, rax\n' + c3('p4b', d + GS2))
+
+
+def regions_low_cr3_memory(i):
+    d = P.SYS_D(i)
+    mem = lambda at, data: {'addr': f'0x{at:x}', 'data': data.hex(), 'capture': False}
+    return regions_filler_memory(i) + [
+        mem(d + GS, P.asm(f'org {d + GS:#x}\njmp {d + PY:#x}')),
+        mem(d + GS2, P.asm(f'org {d + GS2:#x}\ninc r14\njmp {d + GS3:#x}')),
+        mem(d + GS3, CODE(0x33)),
+        mem(d + F1 + PY, CODE(0x11)),
+    ]
+
+
 def full_body(i, n):
     d, j = P.SYS_D(i), (i + 1) % n
     leaf = lambda frame: f'    mov rax, {(d + frame) | P.LEAF:#x}\n    mov [{high_leaf(i, 0, HIGH + FH * 0x1000):#x}], rax\n'
@@ -1039,7 +1218,7 @@ def reuse_tables(name, i):
         return {RV1: RL, RV6: RL}, {}
     if name == 'miss-pic':
         return {RV1: RL, RV6: RL, RV7: RL}, {}
-    if name in ('pic-two', 'pic-pge', 'pic-write2', 'pic-user', 'pic-again'):
+    if name in ('pic-two', 'pic-pge', 'pic-write2', 'pic-user', 'pic-again', 'store-pic'):
         return {RV1: RL, RV3: RL, RVT: RT}, {}
     if name in ('pic-twosrc', 'pic-flush', 'pic-xm', 'pic-repexit'):
         return {RV1: RL, RV3: RL, RV5: RL, RVT: RT, RVT2: RT}, {}
@@ -1093,6 +1272,16 @@ def reuse_memory(name, i):
         tramp[0x300:0x305] = b'\xe8' + (RV3 + IFO - (RVT + 0x305)).to_bytes(4, 'little', signed=True)
         tramp[0x305:0x308] = P.asm('jmp r13')
         return tables + [{'addr': f'0x{d + RL:x}', 'data': il_page().hex()}, {'addr': f'0x{d + RT:x}', 'data': tramp.hex()}]
+    if name == 'store-pic':
+        tramp = bytearray(0x1000)
+        rel_jmp = lambda op, at, to: op + (to - (RVT + at + len(op) + 4)).to_bytes(4, 'little', signed=True)
+        cpuid = b'\x0f\xa2'
+        tramp[0x000:0x007] = rel_jmp(cpuid + b'\xe8', 0x000, RV1)
+        tramp[0x100:0x109] = rel_jmp(cpuid + cpuid + b'\xe8', 0x100, RV1)
+        tramp[0x180:0x189] = rel_jmp(cpuid + cpuid + b'\xe8', 0x180, RV1)
+        tramp[0x200:0x207] = rel_jmp(cpuid + b'\xe9', 0x200, RV3)
+        tramp[0x300:0x309] = rel_jmp(cpuid + cpuid + b'\xe9', 0x300, RV3)
+        return tables + [{'addr': f'0x{d + RL:x}', 'data': LIB(1).hex()}, {'addr': f'0x{d + RT:x}', 'data': tramp.hex()}]
     if name in PROBE:
         return tables + [{'addr': f'0x{d + RL:x}', 'data': PB(d).hex()}]
     if name in PIC:
@@ -1233,7 +1422,7 @@ CTX_HANDLERS = '.h7:\n    inc r14\n    xor eax, eax\n    mov [rsp], r13\n    ire
 # `jmp rbx`); EXIT (user) ends in the nop to CPL 0 and is followed by BACK (supervisor: `jmp r12`); S is a supervisor code page. A
 # CPL-3 call sets r12 = the return label, rbx = the target and r13 = EXIT's nop (the code ends `jmp r13`).
 STUB = dict(enter=0x9fff, user=0xa000, exit=0xbfff, back=0xc000, S=0xd000)
-STUB_PROGRAMS = ('page-user', 'page-user-invlpg', 'miss-ac', 'fa-ro', 'guard-cr3', 'guard-invlpg', 'guard-flags', 'guard-hits', 'guard-kill', 'low-cr3')
+STUB_PROGRAMS = ('page-user', 'page-user-invlpg', 'miss-ac', 'fa-ro', 'guard-cr3', 'guard-invlpg', 'guard-flags', 'guard-hits', 'guard-kill', 'low-cr3', 'regions-guard', 'regions-low-cr3')
 # Frame-keyed plan 8.2, guarded blocks (natemu only: CPL 3). GS (CPU i's page d + GS, mapped at its own address) holds CPL-3 code
 # that jumps straight to V + PY, a link from another page into an absolute user block: its guard stub. Table A maps V -> F1,
 # table B V -> F2 (each frame's code at PY: `mov eax, 0x11|0x12; jmp r13`, or for `guard-flags` RFLAGS' OF|SF|ZF|CF).
@@ -1740,6 +1929,10 @@ EITHER = {
     'l1-dup': lambda i, k: {'r8': {k}, 'r9': {2 * k}, 'r10': {2 * k}, 'r12': {k}},
     'l1-dup-x': lambda i, k: {'r8': {k}, 'r9': {2 * k}, 'r10': {2 * k}, 'r12': {2 * k}},
     'link-full': {'r8': {3}, 'r9': {6}, 'r10': {12}, 'r12': {6}},
+    'regions': {'r8': {6}, 'r9': {RG_VALUE + 6}},
+    'store-pic': {'r8': {RV1}, 'r12': {RV3}},
+    'regions-guard': lambda i, k: {'r10': {0x12}, 'r14': {k}, 'r9': {RG_VALUE + 3}},
+    'regions-low-cr3': {'r8': {0x33}, 'r9': {0x11}, 'r10': {0x11}, 'rbp': {0x11}, 'r14': {2}, 'r15': {0x33}},
     'hint-reset': {'r8': {12}},
     **{n: PAGE_VALUES_ON.get(n, PAGE_VALUES[n]) for n in PAGE_PROGRAMS},
     **{n: CHUNK_VALUES[n] for n in CHUNK_VALUES},
@@ -1793,8 +1986,8 @@ def program(name, n, k):
                       for f, at, k in ((LF1, CQ1, 1), (LF1, CQ2, 0x10), (LF2, CQ2, 0x20), (LF1, CQ3, 0x300), (LF2, CQ3, 0x400))] if i == 0 else []
         out['memory'] += P.sys_tables(i, 0, n, a) + tb + [
             P.zero(d, 0x1000), {'addr': f'0x{d + F1:x}', 'data': CODE(1).hex()}, {'addr': f'0x{d + F2:x}', 'data': CODE(2).hex()},
-            {'addr': f'0x{d + 0x3ffe:x}', 'data': 'b800'}, dict(P.zero(d + P.SAVE, 8), capture=False)] + (extra + links_memory(name, i, n) + (reuse_memory(name, i) if name in REUSE or name in POOL or name in ('l1-pic', 'miss-pic', 'indirect-sites', 'probe-share') else [])
-            + (full_memory(i) if name == 'link-full' else []) + (l1_memory(name, i) if name in L1_ALL or name in CHUNK_MISS else []) + chunk_memory(name, i, n) + relink_memory(name, i)
+            {'addr': f'0x{d + 0x3ffe:x}', 'data': 'b800'}, dict(P.zero(d + P.SAVE, 8), capture=False)] + (extra + links_memory(name, i, n) + (reuse_memory(name, i) if name in REUSE or name in POOL or name in ('l1-pic', 'miss-pic', 'indirect-sites', 'probe-share', 'store-pic') else [])
+            + (full_memory(i) if name == 'link-full' else []) + (regions_memory(i) if name == 'regions' else []) + (regions_guard_memory(i) if name == 'regions-guard' else []) + (regions_low_cr3_memory(i) if name == 'regions-low-cr3' else []) + (l1_memory(name, i) if name in L1_ALL or name in CHUNK_MISS else []) + chunk_memory(name, i, n) + relink_memory(name, i)
             + (page_memory(name, i) if name in PAGE_PROGRAMS else []))
     return out
 
@@ -2190,7 +2383,9 @@ def run(a, prog, extra, host=None, runtime=None, tag='', check=True, page_mode=N
     pooled = prog['name'][3:].split('@')[0] in POOL
     work = a.out / 'work' / f"{prog['name']}{tag}{'-1' if extra else ''}{'' if check else '-nocheck'}"
     full = prog['name'].startswith('k1-link-full@')
-    options = FULL_CODE if full else []
+    regions = prog['name'].startswith('k1-regions@')
+    r3 = prog['name'].startswith('k1-regions-guard@') or prog['name'].startswith('k1-regions-low-cr3@')
+    options = FULL_CODE if full else REGIONS_CODE if regions else REGIONS4_CODE if r3 else []
     if pooled:   # the template pool: the host publishes, the residents look in it (one answer map for the CPUs)
         options = options + ['--pool']
     # PIC study stage 3: link-full's one frame at FM addresses would be one shared translation linked once; the record
@@ -2211,6 +2406,22 @@ def run(a, prog, extra, host=None, runtime=None, tag='', check=True, page_mode=N
     form = prog.get('link_form', 'plain' if prog['name'][3:].split('@')[0] in RELINK_PROGRAMS else None)
     if form:
         env['NATEMU_LINK_FORM'] = form
+    env.pop('NATEMU_REGION_CAP', None)
+    if regions:
+        env['NATEMU_REGION_CAP'] = str(REGION_CAP[bool(extra)])
+    elif r3:
+        env['NATEMU_REGION_CAP'] = REGION4_CAP
+    if prog['name'].startswith('k1-regions-guard@'):
+        env['NATEMU_MISS_FAST'] = 'on'
+        if runtime is None:
+            runtime = perf_runtime(a)
+    env.pop('NATEMU_STORE_TEST', None)
+    env.pop('NATEMU_STORE_TEST_WATCH', None)
+    if a.store_test:   # the store's test hook (module docstring, `--store-test`)
+        env['NATEMU_STORE_TEST'] = '1'
+        options = options + ['--shared-code', str(STORE_REGIONS * 126)]
+        if prog['name'].startswith('k1-store-pic@'):
+            env['NATEMU_STORE_TEST_WATCH'] = f'{RV1:#x},{RV3:#x}'
     for var in ('NATEMU_POOL_RING_KB', 'NATEMU_POOL_INDEX_SLOTS', 'NATEMU_POOL_LOOKUP'):
         env.pop(var, None)
     if pooled:
@@ -2593,6 +2804,63 @@ def guard_stub_records(a):
     return int(any(problems for _, problems in outcomes))
 
 
+def regions_irq(a):
+    """Region-3 dispatcher IRQ test (`io-test-hooks`): arm BRK at live region-3 computed-exit dispatcher slot and loop."""
+    host, runtime = hooks_build(a)
+    d = P.SYS_D(0)
+    owner = d + GS
+    start = P.SYS_CODE(0)
+    body = (f'    lea r13, [rel .filled]\n    mov rax, {HIGH:#x}\n    jmp rax\n.filled:\n'
+            f'    xor r8d, r8d\n    mov ecx, 4\n.loop:\n'
+            f'    lea r13, [rel .ret]\n    mov rax, {owner:#x}\n    jmp rax\n.ret:\n'
+            f'    dec ecx\n    jnz .loop\n')
+    text = P.sys_text(0, body)
+    ret_rip = start + len(P.asm(f'org {start:#x}\n' + text.split('.ret:')[0] + '.ret:\n'))
+    prog = {
+        'format': 'natemu-smp-v1',
+        'name': 'regions-irq',
+        'ncpu': 1,
+        'system': True,
+        'params': {},
+        'bodies': [P.body(start, text)],
+        'cpus': [dict(P.cpu(0, start), cpl=0)],
+        'memory': P.sys_tables(0, 0, 1, {}) + regions_filler_memory(0) + [
+            P.zero(d, 0x1000), dict(P.zero(d + P.SAVE, 8), capture=False),
+            {'addr': f'0x{owner:x}', 'data': P.asm('inc r8\njmp r13').hex(), 'capture': False},
+        ],
+    }
+    env = dict(os.environ, NATEMU_PIC='off', NATEMU_REGION_CAP=REGION4_CAP,
+               NATEMU_GUARD_STOP_TEST=f'{owner:x},{owner:x},3,0')
+    env.pop('NATEMU_PIC_TEST', None)
+    rc, out, err = s3.driver(host, runtime, a.fexc, s3.smp_description(prog), a.out / 'regions-irq',
+                             [*REGIONS4_CODE, '--page-currency', a.page_currency], timeout=a.timeout, env=env, shape=False)
+    problems = []
+    if rc != 0 or not out:
+        problems.append(f'driver exit {rc}: {err}')
+    else:
+        got = out['cpus'][0]
+        end = s3.body_end(prog, start)
+        if got['stop'] != 'reached' or smp.num(got['rip']) != end:
+            problems.append(f"stopped {got['stop']} {got['reason']} at {got['rip']} (end {end:#x})")
+        if smp.num(got['gpr'][8]) != 4:
+            problems.append(f"r8 = {got['gpr'][8]}, want 4 (clean re-traversal of restored dispatcher slot)")
+        k1 = got['stats']['k1']
+        if k1['regions'][:2] != [4, 3]:
+            problems.append(f"regions = {k1['regions']}, want [4, 3, ...]")
+        sample = k1.get('irq_dispatch_sample', [0, 0, 0])
+        slot_lo = CODE_VA + 3 * REGION_BYTES + DISPATCH + DISPATCH_SLOT_BYTES
+        slot_hi = CODE_VA + 3 * REGION_BYTES + DISPATCH + DISPATCH_BYTES
+        if not (slot_lo <= sample[0] < slot_hi) or sample[1] != ret_rip or sample[2] < 1:
+            problems.append(f"irq_dispatch_sample = {[hex(x) for x in sample]}, want slot in [{slot_lo:#x}, {slot_hi:#x}), ret {ret_rip:#x}, stops >= 1")
+        brk = k1.get('guard_stop_break', [0, 0, 0])
+        if brk != [0, 0, 0]:
+            problems.append(f"guard_stop_break = {brk}, want [0, 0, 0]")
+        problems += s3.per_vcpu_checks(got)
+    print(json.dumps({'name': 'regions-irq', 'problems': problems}), flush=True)
+    s3.write_results(a.out, [('regions-irq', problems)])
+    return int(bool(problems))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
@@ -2612,17 +2880,26 @@ def main():
     ap.add_argument('--hooks-host', type=pathlib.Path, help='an io-test-hooks host for the hold cases (default: built into target/hooks)')
     ap.add_argument('--hooks-runtime', type=pathlib.Path, help='its resident')
     ap.add_argument('--guard-stub-records', action='store_true', help='run the exact guard-stop regression')
+    ap.add_argument('--regions-irq', action='store_true', help='run the region-3 dispatcher IRQ test')
+    ap.add_argument('--store-test', action='store_true', help='the store\'s test hook (NATEMU_STORE_TEST=1) with a store of '
+                    'STORE_REGIONS regions: every other block entry through a word one CPU wrote in its last region')
     ap.add_argument('--timeout', type=int, default=300, help='seconds a run may take before it is killed as hung (the suite gives parallel shards more: link-full is slow under load)')
     a = ap.parse_args()
     if a.guard_stub_records:
         return guard_stub_records(a)
+    if a.regions_irq:
+        return regions_irq(a)
     set_link_cap(MAX_LINKS if a.full_links else LINK_CAP)
     a.out.mkdir(parents=True, exist_ok=True)
     if not (a.host and a.runtime): a.host, a.runtime = vm.build()
     import k1_expected   # (the expected states: written from the programs, tests/system/k1_expected.py)
     report, failures = [], []
     listed = [x for x in bodies(a.k) if x not in L1_VARIANTS]
-    cases = [(n, name, adv) for adv, names in ((0, listed), (1, adv_setup(0))) for n in a.cpus for name in names if (not a.programs or name in a.programs) and not (name in HOLD and n != 1)]
+    cases = [(n, name, adv) for adv, names in ((0, listed), (1, adv_setup(0))) for n in a.cpus for name in names
+             if (not a.programs or name in a.programs)
+             and not (name in HOLD and n != 1)
+             and not (name in STUB_R3_PROGRAMS and n != 1)
+             and not (name == 'store-pic' and (n != 1 or not a.store_test))]
     mine = set(shard.take(cases, a.shard))   # (CPU count, program) cases are independent; the counts below run on shard 1
     for n in a.cpus:
         for name in [x for x in bodies(a.k) if (n, x, 0) in mine]:
@@ -2630,7 +2907,12 @@ def main():
             want = None if name in EITHER else k1_expected.expected(name, n, a.k, prog)
             # (The pool's programs also without the reuse check: production's, where a pool copy is not asked of the host.)
             # (Frame-keyed plan 8.2: the guard programs too: guarded blocks are placed only without the reuse check.)
-            for extra, check in [([], True), ([1], True)] + ([([], False), ([1], False)] if name in POOL or name in GUARD or name in LOW_CR3 else []):
+            variants = (
+                [([], False), ([1], False)] if name == 'store-pic'
+                else [([], False)] if name in STUB_R3_PROGRAMS
+                else [([], True), ([1], True)] + ([([], False), ([1], False)] if name in POOL or name in GUARD or name in LOW_CR3 else [])
+            )
+            for extra, check in variants:
                 out, problems = run(a, prog, extra, check=check)
                 if name in ('pic-ctx', 'pic-xm'):  # (as `contexts`: once per context)
                     problems = [p for p in problems if 'host requests' not in p]
@@ -2774,6 +3056,125 @@ def main():
                             problems.append(f'cpu{v} links {links}, full {count} times (want none: the production area holds more than {CAP}), flushes {flushes}')
                     elif not (links > CAP and count >= 1 and count <= 1 + 4 * links // CAP and flushes == 1):
                         problems.append(f'cpu{v} links {links}, full {count} times (at most {1 + 4 * links // CAP}; capacity {CAP}), flushes {flushes}')
+                # Regions: the row is two regions, the fill ended in the second, links into the other region were met and made
+                # checked (natemu_abi::pic::count CHECKED_LINKS: with NATEMU_PIC=off no other link is), the tail's alias was a
+                # copy, and nothing flushed (the tail and the blocks after it were placed last: in region 1).
+                for v, c in enumerate(out['cpus'] if out and name == 'regions' else []):
+                    k1 = c['stats']['k1']
+                    row, at, far = k1['regions']
+                    cross = k1.get('fkeys', {}).get('links_checked_cross', 0)
+                    ev = k1.get('region_evidence') or {}
+                    r1_edge = any(
+                        e['source_region'] == 1 and e['slot_region'] == 1 and e['slot_active_for_source_ctx']
+                        for e in ev.get('checked_edges', [])
+                    )
+                    if (row, at) != (2, 1) or far < 1 or cross < 1 or k1['reuse']['copies'] < 1 or c['stats']['flushes'] != 1 or not r1_edge:
+                        problems.append(f"cpu{v} regions {[row, at, far]} cross={cross} r1_edge={r1_edge} (want 2 regions, fill in region 1, far/cross links, region-1 active slot edge), "
+                                        f"checked links {k1['pic'][28]}, copies {k1['reuse']['copies']}, flushes {c['stats']['flushes']}, code used {k1['used'][0]:#x}")
+                # The store's test hook: a row of STORE_REGIONS regions; one CPU wrote the trampoline, and every CPU's entries
+                # through it reached its own head's miss in the last region (so the others ran a word the writer wrote).
+                if a.store_test:
+                    stores = [c['stats']['k1']['store'] for c in (out or {}).get('cpus', [])]
+                    writers = sorted(w for _, w, _, _ in stores)
+                    want_writers = ([0] * (n - 1) + [1]) if name == 'regions' else [1]
+                    if (name == 'regions' and n < 2) or writers != want_writers or any(r != STORE_REGIONS or e < 1 or f != 0 for r, _, e, f in stores):
+                        problems.append(f'store {stores} (want [regions, wrote, entries, foreign]: {STORE_REGIONS} regions, writers {want_writers}, '
+                                        'entries on every CPU, none foreign)')
+                    if out and name == 'store-pic':
+                        for v, c in enumerate(out['cpus']):
+                            k1 = c['stats']['k1']
+                            hits = k1.get('store_test_watch_hits', [0, 0])
+                            shared = k1.get('store_test_shared', [0, 0, 0, 0])
+                            if hits[0] < 1 or hits[1] < 1 or shared[0] != RV3 or shared[1] != RV1 or (shared[2] & TRANSLATION_FLAG) == 0 or shared[3] < 1:
+                                problems.append(f'cpu{v} store-pic watch_hits={hits} shared={[hex(x) for x in shared]} (want RV1/RV3 hits >= 1 and shared TRANSLATION entry)')
+                # D8 Region-3 runtime proof (`regions-guard`): guarded miss in region 3, far checked edge S3 -> T0 (K=1 vs K=16), and split probe in region 3.
+                if out and name == 'regions-guard':
+                    d0 = P.SYS_D(0)
+                    c = out['cpus'][0]
+                    k1 = c['stats']['k1']
+                    f = k1.get('fkeys', {})
+                    ev = k1.get('region_evidence') or {}
+                    want_elr = CODE_VA + 3 * REGION_BYTES + GUARD_MISS + 4
+                    if k1['regions'][:2] != [4, 3] or c['stats']['flushes'] != 1:
+                        problems.append(f"regions-guard regions={k1['regions']} flushes={c['stats']['flushes']} (want [4, 3, ...] and 1 flush)")
+                    if f.get('links_guarded', 0) < 1 or f.get('guard_misses', 0) < 1 or k1.get('guard_miss_elr', 0) != want_elr:
+                        problems.append(f"regions-guard guard_misses={f.get('guard_misses', 0)} guard_miss_elr={k1.get('guard_miss_elr', 0):#x} (want {want_elr:#x})")
+                    if k1.get('r3_linker_traps', 0) < 1 or k1.get('r3_split_completions', 0) != 0:
+                        problems.append(f"regions-guard r3_linker_traps={k1.get('r3_linker_traps', 0)} r3_split_completions={k1.get('r3_split_completions', 0)}")
+                    s3_edge = [e for e in ev.get('checked_edges', []) if e['source_rip'] == d0 + GS + 0x400 and e['target_rip'] == d0 + GS3]
+                    if not s3_edge or any(e['source_region'] != 3 or e['target_body_region'] >= 3 or e['slot_region'] != 3 or not e['slot_active_for_source_ctx'] for e in s3_edge):
+                        problems.append(f"regions-guard S3->T0 checked_edges={s3_edge}")
+                    p3_stubs = [p for p in ev.get('probing_stubs', []) if p['block_rip'] == d0 + GS + 0x600]
+                    if not p3_stubs or any(
+                        p['stub_region'] != 3
+                        or not p['in_hot_copy']
+                        or p['adr_return_pc'] != p['hot_continuation_offset']
+                        or p['probe_target_offset'] // REGION_BYTES != 3
+                        or not (PROBES <= p['probe_target_offset'] % REGION_BYTES < PROBES + PROBES_BYTES)
+                        for p in p3_stubs
+                    ):
+                        problems.append(f"regions-guard P3 probing_stubs={p3_stubs}")
+                    mem_map = {smp.num(m['addr']): bytes.fromhex(m['data']) for m in c.get('memory', [])}
+                    got_bytes = mem_map.get(d0 + 0x5000, b'')[-4:] + mem_map.get(d0 + 0x6000, b'')[:4]
+                    if got_bytes != (RG_VALUE + 3).to_bytes(8, 'little'):
+                        problems.append(f"regions-guard memory[d+0x5ffc]={got_bytes.hex()}, want {(RG_VALUE + 3).to_bytes(8, 'little').hex()}")
+                    # Paired K=1 vs K=16 check with perf resident + NATEMU_MISS_FAST=on:
+                    out1, probs1 = run(a, program('regions-guard', 1, 1), extra, check=check, tag='-k1')
+                    out16, probs16 = run(a, program('regions-guard', 1, 16), extra, check=check, tag='-k16')
+                    problems += [f'K=1: {p}' for p in probs1] + [f'K=16: {p}' for p in probs16]
+                    if out1 and out16:
+                        c1, c16 = out1['cpus'][0], out16['cpus'][0]
+                        k1_1, k1_16 = c1['stats']['k1'], c16['stats']['k1']
+                        fm1, fm16 = k1_1.get('fast_miss', {}).get('taken', 0), k1_16.get('fast_miss', {}).get('taken', 0)
+                        dm1, dm16 = k1_1.get('dispatch_misses', 0), k1_16.get('dispatch_misses', 0)
+                        lt1, lt16 = k1_1.get('r3_linker_traps', 0), k1_16.get('r3_linker_traps', 0)
+                        r14_1 = smp.num(c1['gpr'][P.REGS.index('r14')])
+                        r14_16 = smp.num(c16['gpr'][P.REGS.index('r14')])
+                        if dm1 < 1 or fm1 < 1 or lt1 < 1:
+                            problems.append(f"regions-guard K=1 warmup counts non-zero check failed: dispatch_misses={dm1}, fast_miss.taken={fm1}, r3_linker_traps={lt1}")
+                        if lt16 != lt1 or not (0 <= dm16 - dm1 <= 1) or not (0 <= fm16 - fm1 <= 1) or r14_16 - r14_1 != 15:
+                            problems.append(f"regions-guard K=16 vs K=1: r3_linker_traps {lt1}->{lt16}, dispatch_misses {dm1}->{dm16}, fast_miss {fm1}->{fm16}, r14 {r14_1}->{r14_16}")
+                # Multi-region low-CR3 demotion (`regions-low-cr3`): dedicated checker.
+                if out and name == 'regions-low-cr3':
+                    d0 = P.SYS_D(0)
+                    c = out['cpus'][0]
+                    k1 = c['stats']['k1']
+                    f = k1.get('fkeys', {})
+                    ev = k1.get('region_evidence') or {}
+                    dem = k1.get('demoted_sample', [0, 0, 0])
+                    low_s = k1.get('low_cr3_sample', [0, 0, 0, 0])
+                    far_s = k1.get('far_checked_sample', [0, 0, 0, 0, 0])
+                    if k1['regions'][:2] != [4, 3] or c['stats']['flushes'] != 1:
+                        problems.append(f"regions-low-cr3 regions={k1['regions']} flushes={c['stats']['flushes']}")
+                    if f.get('links_guarded', 0) < 1 or f.get('ctlb_fills', 0) < 1:
+                        problems.append(f"regions-low-cr3 pre-warmup guarded counts missing: {f}")
+                    if f.get('low_cr3_entries', 0) < 1 or f.get('guarded_demoted', 0) < 1 or dem != [d0 + GS, d0 + PY, 3]:
+                        problems.append(f"regions-low-cr3 demotion: entries={f.get('low_cr3_entries', 0)} demoted={f.get('guarded_demoted', 0)} sample={dem}")
+                    if f.get('links_plain_low_cr3', 0) != 1 or low_s[:3] != [d0 + GS, d0 + PY, 3] or low_s[3] // REGION_BYTES != 3:
+                        problems.append(f"regions-low-cr3 plain relink: links_plain={f.get('links_plain_low_cr3', 0)} sample={low_s}")
+                    if (
+                        far_s[:3] != [d0 + GS2, d0 + GS3, 3]
+                        or far_s[3] >= 3
+                        or far_s[4] // REGION_BYTES != 3
+                        or not (DISPATCH + DISPATCH_SLOT_BYTES <= far_s[4] % REGION_BYTES < DISPATCH + DISPATCH_BYTES)
+                    ):
+                        problems.append(f"regions-low-cr3 far_checked_sample={[hex(x) for x in far_s]}")
+                    far_edge = [e for e in ev.get('checked_edges', []) if e['source_rip'] == d0 + GS2 and e['target_rip'] == d0 + GS3]
+                    if not far_edge or any(e['source_region'] != 3 or e['target_body_region'] >= 3 or e['slot_region'] != 3 or not e['slot_active_for_source_ctx'] for e in far_edge):
+                        problems.append(f"regions-low-cr3 checked_edges={far_edge}")
+                    # NATEMU_LOW_CR3=off control:
+                    off, off_probs = run(a, dict(prog, low_cr3='off'), extra, check=check, tag='-lowcr3off')
+                    problems += [f'low-cr3=off: {p}' for p in off_probs]
+                    for oc in (off['cpus'] if off else []):
+                        of = oc['stats']['k1'].get('fkeys', {})
+                        if (of.get('links_plain_low_cr3', 0) != 0 or of.get('low_cr3_entries', 0) != 0
+                                or of.get('guarded_demoted', 0) != 0 or of.get('low_cr3_active', 0) != 0
+                                or of.get('links_guarded', 0) < 1):
+                            problems.append(f'regions-low-cr3 low-cr3=off unexpected fkeys={of}')
+                        for reg, ok in EITHER[name].items():
+                            got = smp.num(oc['gpr'][P.REGS.index(reg)])
+                            if got not in ok:
+                                problems.append(f'regions-low-cr3 low-cr3=off {reg}={got:#x}, allowed {ok}')
                 seen = {}
                 if out and name in EITHER:
                     for v, c in enumerate(out['cpus']):

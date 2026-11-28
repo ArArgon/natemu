@@ -1052,7 +1052,7 @@ enum Corrupt {
 fn corrupt_probe_adr(area: Area) -> bool {
     use natemu_abi::execution::probe;
     let control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
-    let word = |at: u64| area.read_record::<u32>(cache::CODE_OFFSET + at as usize);
+    let word = |at: u64| area.read_record::<u32>(cache::code_at(at));
     for n in 0..control.blocks as usize {
         let meta = area.read_record::<u32>(cache::LOOKUP_OFFSET + cache::INDEX + 4 * n) as usize;
         let b: cache::Block = area.read_record(cache::META_OFFSET + meta);
@@ -1067,7 +1067,7 @@ fn corrupt_probe_adr(area: Area) -> bool {
                 continue;
             }
             if let Some(w) = probe::adr_x0_target(word(at), at).filter(|&t| t >= b.hot_body() && b.hot_word(t - b.hot_body()) == Some(t)).and_then(|t| probe::adr_x0(at, t + 4)) {
-                area.copy(cache::CODE_OFFSET + at as usize, &w.to_le_bytes());
+                area.copy(cache::code_at(at), &w.to_le_bytes());
                 return true;
             }
         }
@@ -1082,7 +1082,7 @@ fn corrupt(area: Area, kind: Corrupt) -> bool {
     let Some((b, r)) = first_link(area) else {
         return false;
     };
-    let at = cache::CODE_OFFSET + b.code as usize + r.offset() as usize;
+    let at = cache::code_at(u64::from(b.code) + u64::from(r.offset()));
     match kind {
         Corrupt::Word => area.copy(at, &0x1400_0001u32.to_le_bytes()), // b .+4
         Corrupt::ProbeAdr => unreachable!(),
@@ -1451,6 +1451,9 @@ pub(crate) struct Args {
     /// `shadow::POOL_MIN_PAGES`): a small pool fills, for tests of the eviction path
     #[arg(long, value_name = "PAGES", default_value_t = natemu_abi::shadow::POOL_MAX_PAGES)]
     shadow_pool_pages: usize,
+    /// The store's code in MiB, in whole regions (`machine.shared_code_mib`; default: the budget rule)
+    #[arg(long = "shared-code", value_name = "MIB", value_parser = natemu::execution::parse_shared_code_mib)]
+    shared_code_mib: Option<usize>,
     #[arg(long)]
     code_shape: bool,
     #[arg(long)]
@@ -2039,6 +2042,7 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
             pool,
             firmware,
             args.shadow_pool_pages,
+            args.shared_code_mib,
         )?,
         None => execution::prepare_with_firmware(
             resident,
@@ -2048,6 +2052,7 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
             pool,
             firmware,
             args.shadow_pool_pages,
+            args.shared_code_mib,
         )?,
     };
     if let Some((gpa, bytes)) = &d.spaces[0].legacy_rom {
@@ -2440,7 +2445,9 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
         compiler.pic = cache::PIC_ALL;
         if pool {
             compiler.attach_pool(&backing);
-            compiler.share(&answers);
+            compiler.share_for_backing(&answers, &backing);
+        } else {
+            compiler.use_backing_allowance(&backing);
         }
         // A machine section has no logging IDT: an empty handler range.
         let handlers = match d.cpus[v].machine {

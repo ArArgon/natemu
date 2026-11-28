@@ -54,6 +54,8 @@ pub struct Config {
     pub ps2: bool,
     /// Each vCPU's shadow-table pool in pages (`machine.shadow_pool_pages`); `None`: the whole reservation.
     pub shadow_pool_pages: Option<usize>,
+    /// The code all vCPUs share, in MiB (`machine.shared_code_mib`); `None`: by the guest's RAM and the host's memory.
+    pub shared_code_mib: Option<usize>,
     pub serial_output: Option<PathBuf>, // None = standard output
     pub serial_stdin: bool,
     pub fexc: Option<PathBuf>,
@@ -125,6 +127,7 @@ impl Config {
             smbios: true,
             ps2: true,
             shadow_pool_pages: None,
+            shared_code_mib: None,
             serial_output: None,
             serial_stdin: false,
             fexc: None,
@@ -208,6 +211,7 @@ struct FMachine {
     smbios: Option<bool>,
     ps2: Option<bool>,
     shadow_pool_pages: Option<toml::Value>,
+    shared_code_mib: Option<toml::Value>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -368,6 +372,14 @@ fn apply_file(cfg: &mut Config, f: FileConfig, base: &Path) -> Res<()> {
             };
             cfg.shadow_pool_pages =
                 Some(natemu::execution::parse_shadow_pool_pages(&text).map_err(|e| format!("{who}: machine.shadow_pool_pages: {e}"))?);
+        }
+        if let Some(v) = m.shared_code_mib {
+            let text = match v {
+                toml::Value::Integer(n) => n.to_string(),
+                _ => return Err(format!("{who}: machine.shared_code_mib: expected an integer count of MiB")),
+            };
+            cfg.shared_code_mib =
+                Some(natemu::execution::parse_shared_code_mib(&text).map_err(|e| format!("{who}: machine.shared_code_mib: {e}"))?);
         }
         if let Some(t) = m.transport {
             let one = |v: Option<String>, key: &str, slot: &mut Transport| -> Res<()> {
@@ -742,7 +754,7 @@ fn apply_flags(
 
 /// Every setting name `--set` accepts besides the per-device `disk.ID.*` and `nic.ID.*` (`set` has a handler for each; a test
 /// walks this table, and `apply_flags` asserts each name it claims is here or is a device key).
-const KEYS: [&str; 44] = [
+const KEYS: [&str; 45] = [
     "machine.ram",
     "machine.vcpus",
     "machine.transport",
@@ -754,6 +766,7 @@ const KEYS: [&str; 44] = [
     "machine.smbios",
     "machine.ps2",
     "machine.shadow_pool_pages",
+    "machine.shared_code_mib",
     "serial.output",
     "serial.stdin",
     "engine.fexc",
@@ -916,6 +929,7 @@ fn set(cfg: &mut Config, arg: &str, seen: &mut BTreeSet<String>) -> Res<()> {
         "machine.smbios" => cfg.smbios = boolish(text).map_err(err)?,
         "machine.ps2" => cfg.ps2 = boolish(text).map_err(err)?,
         "machine.shadow_pool_pages" => cfg.shadow_pool_pages = Some(natemu::execution::parse_shadow_pool_pages(text).map_err(err)?),
+        "machine.shared_code_mib" => cfg.shared_code_mib = Some(natemu::execution::parse_shared_code_mib(text).map_err(err)?),
         "serial.output" => cfg.serial_output = (text != "stdout").then(path),
         "serial.stdin" => cfg.serial_stdin = boolish(text).map_err(err)?,
         "engine.fexc" => cfg.fexc = Some(path()),
@@ -1240,6 +1254,7 @@ pub fn to_boot(
     if let Some(pages) = cfg.shadow_pool_pages {
         boot.shadow_pool_pages = pages;
     }
+    boot.shared_code_mib = cfg.shared_code_mib;
     boot.initrd = initrd;
     boot.cmdline = cfg.cmdline.clone();
     boot.ram = cfg.ram.unwrap_or(boot.ram);

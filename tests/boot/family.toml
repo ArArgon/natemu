@@ -58,6 +58,14 @@ argv = ["tests/boot/run_boot_smoke.py", "--only", "startup", "--vcpus", "2", "--
         "--runtime", "{natemu_runtime}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
+# Regions on an SMP Linux boot (shared-code plan chunk 2): the `startup` boots with each vCPU's code area a row of two
+# regions that take 4 MiB of code each (the host's test hook; a region is 126 MiB otherwise, which this boot never fills):
+# each boot also needs code placed in the second region on the BSP and the full row flushed at least once.
+[suite.cases."boot-startup-regions"]
+argv = ["tests/boot/run_boot_smoke.py", "--only", "startup", "--vcpus", "2", "--regions", "2", "--host", "{natemu_host}",
+        "--runtime", "{natemu_runtime}", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
+
 # The M2 exit test's firmware (tests/boot/exit_fw.asm) and its AP part as a 64-bit program (exit_prog.asm), both built
 # here with nasm, on the references at 1, 2, 4 and 8 CPUs (tests/boot/run_exit_fw.py;
 # docs/restructure/m2-exit-firmware.md): -qemu the pinned QEMU 11.1.2 under TCG, -kvm real hardware (the x86 reference

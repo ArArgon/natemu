@@ -490,7 +490,7 @@ impl Stretches {
 /// was in generated code, at a place this interrupt cannot see ([`EL0_UNKNOWN`]).
 pub fn record(rung: u64, st: &Stretches, t0: u64, flushes: u64, elr: u64, x0: u64, d0: u64, p: &impl Places) -> Sample {
     use crate::execution::cache::{
-        CODE_BYTES_MAX, CODE_VA, DISPATCH_BYTES, DISPATCH_SLOT_BYTES, DISPATCH_VA, HEAD_BYTES, NO_CONTEXT,
+        CODE_VA, DISPATCH_BYTES, DISPATCH_SLOT_BYTES, DISPATCH_VA, HEAD_BYTES, NO_CONTEXT,
     };
     let since = |from: u64| t0.saturating_sub(from).min(u32::MAX as u64) as u32;
     let mut s = Sample { time: rung, ..Sample::default() };
@@ -507,8 +507,10 @@ pub fn record(rung: u64, st: &Stretches, t0: u64, flushes: u64, elr: u64, x0: u6
         }
     };
     (s.kind, s.since, s.flushes) = (EL0, since(resumed), (flushes & 0xfff) as u16);
+    // (Code in the head runs at any region's alias of it: placed as at region 0's.)
+    let elr = crate::execution::cache::head_pc(elr);
     let x = elr.wrapping_sub(CODE_VA);
-    if x >= CODE_BYTES_MAX as u64 {
+    if x >= crate::execution::cache::ROW_BYTES {
         (s.place, s.frame) = (OUTSIDE, x as u32);
         return s;
     }
@@ -780,6 +782,11 @@ mod tests {
         assert_eq!((d.place, d.rip, d.at, d.context, d.frame), (DISPATCH, TARGET, (slot - DISPATCH_VA) as u16, 9, 0x777));
         assert_eq!(d.flags >> CALL_SHIFT, CALL_YES);
         assert_eq!(at(slot, TARGET + 0x10, 0).flags >> CALL_SHIFT, CALL_NO, "not after a call");
+        // (Regions: the dispatcher and a probe at a later region's alias of the head are placed as at region 0's.)
+        let alias = 5 * crate::execution::cache::REGION_BYTES;
+        let d = at(slot + alias, TARGET, 0);
+        assert_eq!((d.place, d.rip, d.at, d.context), (DISPATCH, TARGET, (slot - DISPATCH_VA) as u16, 9));
+        assert_eq!(at(thunk + alias + 8, 0, BLOCK_PC + 0x30).place, PROBE);
         for (elr, x0) in [(DISPATCH_VA + 4, TARGET), (slot + DISPATCH_SLOT_BYTES as u64, TARGET), (slot, 0x40_2000)] {
             let u = at(elr, x0, 0);
             assert_eq!((u.place, u.flags >> CALL_SHIFT, u.context, u.frame), (DISPATCH, CALL_UNKNOWN, 0, 0), "{elr:#x}");

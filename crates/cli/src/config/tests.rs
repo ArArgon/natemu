@@ -1309,6 +1309,30 @@ fn shadow_pool_pages_key_caps_the_pool_within_its_bounds() {
     assert!(e.contains("machine.shadow_pool_pages: expected an integer"), "{e}");
 }
 
+/// `machine.shared_code_mib`: unset, the store follows the budget rule (`None`); the file or `--set` gives its MiB (1 to
+/// 2016, whole regions of 126), `--set` winning; anything else is refused naming the key.
+#[test]
+fn shared_code_mib_key_sizes_the_store_within_its_bounds() {
+    let _env = lock();
+    let boot = |c: &Config| to_boot(c, "r".into(), Vec::new(), None).unwrap().shared_code_mib;
+    let c = load_old(&[]).unwrap();
+    assert_eq!((c.shared_code_mib, boot(&c)), (None, None));
+    let c = load_old(&["--set", "machine.shared_code_mib=252"]).unwrap();
+    assert_eq!(boot(&c), Some(252));
+    let (_, c) = load_file(&format!("[machine]\nshared_code_mib = 126\n{MIN}"), &[]);
+    assert_eq!(boot(&c.unwrap()), Some(126));
+    let (_, c) = load_file(&format!("[machine]\nshared_code_mib = 126\n{MIN}"), &["--set", "machine.shared_code_mib=2016"]);
+    assert_eq!(boot(&c.unwrap()), Some(2016), "--set wins over the file");
+    for bad in ["0", "2017", "17592186044416", "17592186044417"] {
+        let e = err(load_old(&["--set", &format!("machine.shared_code_mib={bad}")]));
+        assert!(e.contains(&format!("--set machine.shared_code_mib: {bad}: from 1 to 2016 MiB")), "{e}");
+        let e = err(load_file(&format!("[machine]\nshared_code_mib = {bad}\n{MIN}"), &[]).1);
+        assert!(e.contains(&format!("machine.shared_code_mib: {bad}: from 1 to 2016 MiB")), "{e}");
+    }
+    let e = err(load_file(&format!("[machine]\nshared_code_mib = \"252\"\n{MIN}"), &[]).1);
+    assert!(e.contains("machine.shared_code_mib: expected an integer"), "{e}");
+}
+
 #[test]
 fn every_set_key_has_a_handler_and_old_flags_map_to_known_keys() {
     let _env = lock();

@@ -1,6 +1,10 @@
-//! K1's exact SGI regression. Runs the guard from its first word with a test breakpoint at the stop PC.
+//! K1's exact SGI regression. Runs the guard from its first word with a test breakpoint at the stop PC,
+//! or (layout == 3) arms a breakpoint at a region-3 block's live computed-exit dispatcher slot (`regions-irq`).
 use super::{Block, KICK_SGI, NativeFrame, SRA, State, cache, halt, load, resume_interrupted, stop};
-use natemu_abi::execution::cache::{CODE_VA, DEAD, GUARDED, GUARD_LEAD, PC_HINTS, SYSTEM, ctlb_entry};
+use natemu_abi::execution::cache::{
+    CODE_VA, DEAD, DISPATCH, DISPATCH_BYTES, DISPATCH_SLOT_BYTES, GUARDED, GUARD_LEAD, PC_HINTS, SYSTEM,
+    ctlb_entry, head_at, head_offset, region,
+};
 
 pub(super) const BRK_IMM: u64 = 0x53;
 const BRK_WORD: u32 = 0xd420_0000 | (BRK_IMM as u32) << 5;
@@ -11,14 +15,46 @@ const LIVE_R10: u64 = 0x1122_3344_5566_7788;
 pub(super) fn entry(s: &mut State, f: &mut NativeFrame, code: &Block) -> Option<u64> {
     let c = cache::control();
     let [owner, trigger, layout, word] = c.guard_stop_test;
-    let count = c.blocks as usize;
-    if layout == 0 || s.cpu.rip != trigger || owner == trigger && code.number as usize + 1 == count {
+    if layout == 0 || s.cpu.rip != trigger {
         return None;
     }
     let fail = |s: &mut State, detail, expected, actual| -> ! {
         s.native = [detail, expected, actual];
         halt(s, stop::BAD_REPLY)
     };
+    if layout == 3 {
+        if c.irq_dispatch_sample[0] != 0 || c.guard_stop_break[0] != 0 {
+            return None;
+        }
+        if code.rip != owner || code.flags & DEAD != 0 || region(u64::from(code.code)) != 3 || code.dispatch_exit == 0 {
+            fail(s, 10, owner, code.rip);
+        }
+        let exit_at = u64::from(code.code) + u64::from(code.dispatch_exit);
+        let insn = cache::word(exit_at);
+        if insn & 0xfc00_0000 != 0x1400_0000 {
+            fail(s, 11, u64::from(insn), exit_at);
+        }
+        let branch_to = exit_at.wrapping_add((((insn << 6) as i32 >> 6) as i64 * 4) as u64);
+        let slot_off = cache::dispatcher_for(code.context);
+        if slot_off < (DISPATCH + DISPATCH_SLOT_BYTES) as u64
+            || slot_off >= (DISPATCH + DISPATCH_BYTES) as u64
+        {
+            fail(s, 12, slot_off, branch_to);
+        }
+        let expected_slot = head_at(u64::from(code.code), slot_off);
+        if branch_to != expected_slot || region(branch_to) != 3 {
+            fail(s, 13, expected_slot, branch_to);
+        }
+        let slot_pc = CODE_VA + branch_to;
+        let original = cache::word(branch_to);
+        cache::rewrite_head(branch_to, BRK_WORD);
+        cache::control().guard_stop_break = [slot_pc, u64::from(original), 0];
+        return None;
+    }
+    let count = c.blocks as usize;
+    if owner == trigger && code.number as usize + 1 == count {
+        return None;
+    }
     let Some(n) = count.checked_sub(3) else {
         fail(s, 1, 3, count as u64);
     };
@@ -92,7 +128,12 @@ pub(super) fn interrupt(s: &State, intid: u64, elr: u64) -> bool {
         s.native = [9, pc, elr];
         halt(&s, stop::BAD_REPLY)
     }
-    cache::rewrite(pc - CODE_VA, original as u32);
+    let off = pc - CODE_VA;
+    if head_offset(off) != off || region(off) != 0 {
+        cache::rewrite_head(off, original as u32);
+    } else {
+        cache::rewrite(off, original as u32);
+    }
     cache::control().guard_stop_break = [0; 3];
     true
 }
