@@ -1137,6 +1137,7 @@ unsafe fn miss_fast(frame: &NativeFrame) {
         cache::code_of(target).full_entry()
     };
     s.cpu.rflags &= !RFLAGS_RF;
+    cache::control().rf_entry_pc = 0;
     s.shadow_entry = 0;
     s.blocks += 1;
     s.l2_hits += 1;
@@ -2543,10 +2544,6 @@ unsafe fn enter(s: &mut State, block: &Block) -> ! {
             (c.stepping, c.step_left) = (area::STEPPING_TEST, 1 + c.stop_rounds % area::STOP_TEST_STEPS);
             step_ss(true);
             SPSR_SS | SPSR_I
-        } else if c.rf_entry_pc != 0 {
-            (c.stepping, c.step_left) = (area::STEPPING_RF, 1);
-            step_ss(true);
-            SPSR_SS | SPSR_I
         } else {
             0
         };
@@ -2992,37 +2989,18 @@ unsafe fn step_taken(frame: &NativeFrame, elr: u64, spsr: u64) -> ! {
         c.rf_entry_pc = 0;
         (prev, c.stepping, c.stop_test, c.step_left)
     };
+    if prev_rf_pc != 0
+        && cache::block_at(elr).is_some_and(|b| {
+            b.flags & cache::PIC != 0
+                && prev_rf_pc >= b.full_entry()
+                && prev_rf_pc < elr
+                && elr <= b.entry()
+        })
+    {
+        cache::control().rf_entry_pc = elr;
+    }
     let spsr = spsr & !(SPSR_SS | SPSR_I);
     let s = unsafe { load() };
-    if stepping == area::STEPPING_RF {
-        if cache::is_dispatch_pc(elr) {
-            unsafe { resume_boundary(s, frame, elr, frame.x[0], true) }
-        }
-        if let Some(b) = cache::block_at(elr) {
-            let in_guard = b.flags & cache::GUARDED != 0 && elr >= b.guard_entry() && elr < b.code_va();
-            if in_guard {
-                unsafe { resume_boundary(s, frame, elr, b.rip, false) }
-            }
-            let at_entry = elr == b.entry() || (b.flags & cache::PIC != 0 && elr < b.entry() && elr >= b.full_entry());
-            if at_entry {
-                let pic_prologue = b.flags & cache::PIC != 0
-                    && prev_rf_pc != 0
-                    && prev_rf_pc >= b.full_entry()
-                    && prev_rf_pc < elr
-                    && elr <= b.entry();
-                if pic_prologue {
-                    cache::control().rf_entry_pc = elr;
-                    unsafe { step_from_frame(&s, &raw const (*shared()).captured, elr, spsr) }
-                }
-                let (rip, _) = entered_rip(frame, b, elr);
-                unsafe { resume_boundary(s, frame, elr, rip, false) }
-            }
-        }
-        let c = cache::control();
-        (c.stepping, c.step_left) = (0, 0);
-        step_ss(false);
-        unsafe { resume(&s, &raw mut (*shared()).captured, elr, spsr) }
-    }
     let again = || -> ! { unsafe { step_from_frame(&s, &raw const (*shared()).captured, elr, spsr) } };
     match stepping {
         area::STEPPING_TEST if test == area::STOP_TEST_X87 => {
@@ -3291,13 +3269,25 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring:
     // (Frame-keyed plan 8.2, D5: a guarded block's stub is before its first word: nothing of it ran, the RIP is its own.)
     let in_guard = b.flags & cache::GUARDED != 0 && elr >= b.guard_entry() && elr < b.code_va();
     let at_entry = elr == b.entry() || (b.flags & cache::PIC != 0 && elr < b.entry() && elr >= b.full_entry());
+    let rf_pc = cache::control().rf_entry_pc;
+    let rf_entry = at_entry
+        && s.mid_string == 0
+        && s.cpu.rflags & RFLAGS_RF != 0
+        && rf_pc != 0
+        && (rf_pc == elr
+            || (b.flags & cache::PIC != 0
+                && rf_pc >= b.full_entry()
+                && rf_pc <= b.entry()
+                && elr >= rf_pc
+                && elr <= b.entry()));
     let linked_entry = at_entry
         && s.mid_string == 0
         && s.cpu.rflags & RFLAGS_RF != 0
-        && elr != cache::control().rf_entry_pc;
+        && !rf_entry;
     if in_guard
         || (at_entry
-            && (b.flags & cache::STEP != 0 || (!b.starts_with_rep() && !shadowed_entry)))
+            && (b.flags & cache::STEP != 0
+                || (!b.starts_with_rep() && !shadowed_entry && !rf_entry)))
     {
         let mut s = at_once(s, entered);
         if in_guard || linked_entry {
@@ -4200,6 +4190,7 @@ fn post_pending(s: &State, entry: bool) {
 fn completed(s: &mut State) {
     if s.mid_string == 0 {
         s.cpu.rflags &= !RFLAGS_RF;
+        cache::control().rf_entry_pc = 0;
     }
     stepped(s);
 }
@@ -4736,6 +4727,23 @@ unsafe fn aborted(f: &NativeFrame) -> ! {
         } else {
             b
         };
+        let rf_pc = cache::control().rf_entry_pc;
+        let rf_owns = s.mid_string != 0
+            || (site.guest_offset == 0
+                && (origin.flags & cache::STEP != 0
+                    || (rf_pc != 0
+                        && (rf_pc == origin.entry()
+                            || (origin.flags & cache::PIC != 0
+                                && rf_pc >= origin.full_entry()
+                                && rf_pc <= origin.entry())
+                            || (b.flags & cache::TAIL_FLAG != 0
+                                && rf_pc >= b.code_va()
+                                && rf_pc < b.code_va() + u64::from(b.code_size))))));
+        if s.cpu.rflags & RFLAGS_RF != 0 && !rf_owns {
+            // A linked block or an instruction past the entered block's first: clear stale RF before restart/step/retry.
+            s.cpu.rflags &= !RFLAGS_RF;
+            cache::control().rf_entry_pc = 0;
+        }
         let expected = if b.flags & cache::TAIL_FLAG != 0
             && cache::control().stop_test == area::STOP_TEST_FLUSH
             && origin.flags & cache::PIC != 0

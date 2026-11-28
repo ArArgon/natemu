@@ -1833,7 +1833,7 @@ pub mod cache {
         pub stop_rounds: u64,
         /// The tail's counters ([`tail`]). Appended.
         pub tails: [u64; tail::COUNTS],
-        /// Native PC (`enter` sets it when `RF=1` and `mid_string=0`, cleared after ARM insn #0) still owning `RFLAGS.RF`.
+        /// Native PC (`enter` sets it when `RF=1` and `mid_string=0`, preserved until retired) still owning `RFLAGS.RF`.
         pub rf_entry_pc: u64,
         /// Relocated PIC `(origin.number + 1, running_rip)` scheduled by `STOP_TEST_FLUSH`, verified by `aborted()`.
         pub flush_target: [u64; 2],
@@ -1986,12 +1986,10 @@ pub mod cache {
     pub const STOP_TEST_SPURIOUS: u64 = 9;
     pub const STOP_TEST_STEPS: u64 = 48;
     /// [`Control::stepping`]: a stop test's steps before its doorbell; a stop's fallback (no tail), a doorbell's check at
-    /// every word until one is a boundary; a stop test's check of the tail after its doorbell; single ARM step to retire
-    /// `rf_entry_pc` after `IRET` with `RF=1`.
+    /// every word until one is a boundary; a stop test's check of the tail after its doorbell.
     pub const STEPPING_TEST: u64 = 1;
     pub const STEPPING_STOP: u64 = 2;
     pub const STEPPING_CHECK: u64 = 3;
-    pub const STEPPING_RF: u64 = 4;
     /// [`Control::tails`]'s counters.
     pub mod tail {
         /// Tails built (at a doorbell or a resume), of which at a resume ([`super::Control::rearms`] counts those and the
