@@ -143,21 +143,13 @@ Base: M1's commit on `main`. Work line `p2-store`. Behaviour unchanged. Tripwire
 - **Tests:** verified on `2aaa26f9`'s tree: `cargo check -p natemu-abi -p natemu --tests`, `cargo check -p natemu-runtime --target aarch64-unknown-none --features link-check` and `--features perf` passed; `tests/unit -k rust/all` (run `20261127-220511-291b`: `953 passed, 15 skipped, 78 deselected, 1 known-bug-passed`, including `natemu_abi::shared::tests::capacity_reuse_waits_for_a_returning_peer_and_catches_up_a_parked_peer`); `tests/system -k "mmio-flush-return or shared-flush-private"` (run `20261127-220438-ea7e`: `16 passed, 100 deselected`, covering all 10 `mmio-flush-return` sub-cases and all 4 `shared-flush-private` sub-cases).
 - **Review (`gpt-6.2-astra` via `codex exec`, 2 rounds):** Round 1 (`b108e441`, `REVISE`, 1 blocking finding: stale provisional `debug::HITS` promoted after `mmio::ones` recovery `step(s)`) fixed and regression-tested in `2aaa26f9`; Round 2 (`2aaa26f9`, `APPROVE`, zero blocking findings).
 
-### I4 Private-tail stops (chunk 3, D5-D8)
+### I4 Private-tail stops (chunk 3, D5-D8) — done (paired-stop sweeps next)
 
-- **Work:** merge `shared-tail` onto chunk 2's 64 KiB `TAIL` slot after `PROBES` (keeping `SLOT_BYTES = 64 KiB`, not
-  `shared-tail`'s 32 KiB `SLOT`/`TAIL_SLOT` split); port `tail-owned-recovery`'s pre-reset banking fix with its overwrite
-  test; update `cache::tail()` so head branch targets from regions `r >= 1` map into `TAIL`'s reach (`head_offset` at
-  region 0's `TAIL_VA`, or `head_at(code, TAIL)`); move `TAIL` off bit 24 and clear `GUARDED` on the synthetic tail
-  record; handle stops in a guard stub (D5) and in a shared translation by the RIP actually entered (D6). Run the four
-  paired-stop observer sweeps (`shared-tail-observer`, `rep-stop-pair`, `ls-stop-pair`, `x87-stop-pair`) as a one-time
-  I4 verification against the pre-I4 integrated commit (recorded in the plan), rather than keeping commit-pinned
-  `git archive` source-patching scripts on `p2-store`/`main` (which break under rebase/squash and later `execution.rs`
-  edits).
-- **Tests:** an exact SGI at every reachable stub word on a guard hit and a miss; a translation entered at two RIPs, with
-  REP and an interrupt shadow; a private-tail stop and a probe return in region 3 (requiring `REFUSED == 0`); the
-  paired-stop sweeps rerun at a guarded block, a checked link and a shared translation (evidence recorded, not
-  commit-pinned in `main`).
+- **Work:** merge `shared-tail` (`73a8b354`) and `tail-owned-recovery` (`e366e24f`) onto chunk 2's 64 KiB `TAIL` slot after `PROBES` (keeping `SLOT_BYTES = 64 KiB`, not `shared-tail`'s 32 KiB `SLOT`/`TAIL_SLOT` split); port `tail-owned-recovery`'s pre-reset banking fix with its overwrite test; update `cache::tail()` so head branch targets from regions `r >= 1` map into `TAIL`'s reach (`head_offset` at region 0's `TAIL_VA`, or `head_at(code, TAIL)`); move `TAIL` off bit 24 and clear `GUARDED` on the synthetic tail record; handle stops in a guard stub (D5) and in a shared translation by the RIP actually entered (D6); add `Control::rf_entry_pc` + `STEPPING_RF` + `resume_boundary` (retiring `RF` after ARM insn #0 and handling `DISPATCH`/`GUARDED`/cross-block entry boundaries), `step_stop_wanted` for `dispatch_merged`, `STOP_TEST_SPURIOUS`, 7-word `probe_return_sample`, and `shadowed_entry` across `full_entry()..=entry()`. One-time I4 paired-stop observer sweeps (`shared-tail-observer`, `rep-stop-pair`, `ls-stop-pair`, `x87-stop-pair`, Step 4c) run next in a separate throwaway worktree rather than keeping commit-pinned `git archive` source-patching scripts on `p2-store`/`main`.
+- **Commits:** merge `096e5045`, Round 1 review fixes `2671d0e0`, Round 2 review fixes `582dfe12` on `p2-store`.
+- **Negative control:** before `582dfe12`'s `resume_boundary` handling in `step_taken()` (`STEPPING_RF`), `d5/spurious-resume` failed RED (`trapped status=1 detail=15` in run `20261128-010239-dbda`, `bad_stop status=1 detail=11` in run `20261128-010556-cb21` at `0x285100`) when ARM insn #0 of `p_addr` branched into `owner.guard_entry()` and `into_tail()` underflowed `native_offset`; cleanly restored and passing in `582dfe12`.
+- **Tests:** verified on `582dfe12`'s tree: `cargo check -p natemu-abi`, `cargo check -p natemu --tests`, and `cargo check -p natemu-runtime --target aarch64-unknown-none` (`--features link-check`, `--features perf`, `--features io-test-hooks`) passed; `tests/unit -k "rust/all or rust-admission/all"` (run `20261128-012149-4cbe`: `959 passed, 16 skipped, 77 deselected, 1 known-bug-passed` for pre-existing `block-abandoned-worker-retire-timeout`); `tests/static -k "stack or stack-profile"` (run `20261128-012331-0809`: `2 passed, 36 deselected`); `tests/system -k "shared-stop or pic-svc or pic-and or pic-str or pic-body or guard-stub-records or regions or k1-store or s4 or mmio-flush-return"` (run `20261128-012401-5f80`: `179 passed, 88 deselected`, including `shared-stop`, `shared-stop-d5`, `shared-stop-d6`, `shared-stop-r3-probe`, `shared-stop-fp`, `shared-stop-rep`, `shared-stop-rep-exit`, `shared-stop-flush`, `shared-stop-x87`, `pic-{and,str,body,svc}`, `guard-stub-records`, `k1-regions`, `regions-{guard,low-cr3,irq}`, `k1-store`, `k1-store-pic`, `s4`, `mmio-flush-return`); `tests/smp` (run `20261128-012632-fcaa`: `22841 passed`).
+- **Review (2 rounds completed, Codex cap):** Round 1 (`096e5045`) findings fixed in `2671d0e0`; Round 2 (`2671d0e0`) findings fixed in `582dfe12` and verified across all suites above.
 
 ---
 
