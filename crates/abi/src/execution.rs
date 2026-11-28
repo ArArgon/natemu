@@ -1859,7 +1859,7 @@ pub mod cache {
         pub interp_entries: u64,
         /// Live entries in `SYS_L2` (`<= SYS_L2_MAX`).
         pub sys_l2_entries: u64,
-        /// Nonzero when `SYS_L2` exceeded `SYS_L2_MAX` (triggers walk-free `INDEX` fallback in `kept_at`).
+        /// Count of syscall-class decodes omitted after `SYS_L2` filled to `SYS_L2_MAX` (reported in `K1Systems::dropped` when nonzero).
         pub sys_l2_dropped: u64,
         /// Nonzero when a `PAGE_GENS` increment wrapped a page generation to `0`; triggers flush on next drain.
         pub gen_wrapped: u64,

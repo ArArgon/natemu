@@ -342,8 +342,8 @@ pub fn gens_live(b: &Block) -> bool {
 fn interp_l2(i: usize) -> *mut [u64; 2] {
     lookup_area::<[u64; 2]>(area::INTERP_L2).wrapping_add(i)
 }
-fn sys_l2(i: usize) -> *mut [u64; 2] {
-    lookup_area::<[u64; 2]>(area::SYS_L2).wrapping_add(i)
+fn sys_l2_ptr() -> *mut [u64; 2] {
+    lookup_area::<[u64; 2]>(area::SYS_L2)
 }
 fn remap_index(i: usize) -> *mut u32 {
     lookup_area::<u32>(area::REMAP_INDEX).wrapping_add(i)
@@ -538,11 +538,6 @@ fn resets(v: usize) -> &'static AtomicU64 {
 fn interp_hash(linear: u64, key: u64) -> usize {
     let h = linear ^ key.rotate_left(47);
     (h.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - area::INTERP_L2_ENTRIES.trailing_zeros()))
-        as usize
-}
-fn sys_hash(rip: u64, context: u64) -> usize {
-    let h = rip ^ context.rotate_left(47);
-    (h.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - area::SYS_L2_ENTRIES.trailing_zeros()))
         as usize
 }
 
@@ -1281,25 +1276,16 @@ pub fn kept_at(rip: u64, context: u64) -> Option<&'static Block> {
     if let Some(b) = current_at(rip, context) {
         return Some(b);
     }
-    let mask = area::SYS_L2_ENTRIES - 1;
-    let mut i = sys_hash(rip, context);
-    for _ in 0..area::SYS_L2_ENTRIES {
-        let [key, id] = unsafe { sys_l2(i).read() };
-        if id == 0 {
-            break;
-        }
-        let b = block_by_id(id as u32);
-        let st = state_acquire(b);
-        if st & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
-            && key == rip
-            && b.rip == rip
-            && b.context == context
-            && b.flags & (DEAD | TRANSLATION | area::INTERPRETED) == 0
-            && gens_live(b)
-        {
-            return Some(b);
-        }
-        i = (i + 1) & mask;
+    let table = unsafe { core::slice::from_raw_parts(sys_l2_ptr(), area::SYS_L2_ENTRIES) };
+    if let Some(b) = crate::cache_s1::sys_l2_find_in(
+        table,
+        rip,
+        context,
+        block_by_id,
+        page_gens(),
+        control().gen_wrapped,
+    ) {
+        return Some(b);
     }
     #[cfg(feature = "pic-count")]
     {
@@ -1616,27 +1602,20 @@ pub enum ShareOutcome {
 }
 
 fn sys_l2_insert(b: &Block) {
-    let c = control();
-    let id = u64::from(id_of(b));
-    let mask = area::SYS_L2_ENTRIES - 1;
-    let mut i = sys_hash(b.rip, b.context);
-    for _ in 0..area::SYS_L2_ENTRIES {
-        let [key, cur] = unsafe { sys_l2(i).read() };
-        if cur == 0 {
-            if c.sys_l2_entries >= area::SYS_L2_MAX as u64 {
-                c.sys_l2_dropped = 1;
-                return;
-            }
-            unsafe { sys_l2(i).write([b.rip, id]) };
-            c.sys_l2_entries += 1;
-            return;
-        }
-        if key == b.rip && cur == id {
-            return;
-        }
-        i = (i + 1) & mask;
+    if b.flags & SYSTEM == 0 || !crate::cache_s1::is_sys_l2_kind(system_of(b).kind) {
+        return;
     }
-    c.sys_l2_dropped = 1;
+    let id = id_of(b);
+    let c = control();
+    let table = unsafe { core::slice::from_raw_parts_mut(sys_l2_ptr(), area::SYS_L2_ENTRIES) };
+    crate::cache_s1::sys_l2_insert_in(
+        table,
+        &mut c.sys_l2_entries,
+        &mut c.sys_l2_dropped,
+        b.rip,
+        b.context,
+        id,
+    );
 }
 
 fn publish_id(

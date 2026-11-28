@@ -1401,6 +1401,8 @@ struct Ran {
     blocks: u64,
     /// The distinct RIPs of the blocks the host translated for it.
     rips: std::collections::HashSet<u64>,
+    /// The distinct `(rip, code_context, [gpa0, gpa1])` tuples the host translated for it.
+    distinct_mappings: usize,
     tampered: bool,
     /// K2: the host's system decodes by kind, and entropy refills.
     decodes: std::collections::BTreeMap<u32, u64>,
@@ -2490,6 +2492,7 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
         let mut requests = execution::Requests {
             devices: Some(registry.clone()),
             rips: Some(Default::default()),
+            mappings: Some(Default::default()),
             ..Default::default()
         };
         let mut hook = ProgramHook {
@@ -2574,6 +2577,7 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
             slowest: compiler.slowest,
             blocks: requests.blocks,
             rips: requests.rips.unwrap_or_default(),
+            distinct_mappings: requests.mappings.map_or(0, |m| m.len()),
             tampered: hook.tampered,
             decodes: requests.decodes,
             entropy: requests.entropy,
@@ -3460,6 +3464,7 @@ fn report(
             l2_hits: s.l2_hits,
             requests: s.requests,
             distinct: ran.rips.len(),
+            distinct_mappings: ran.distinct_mappings,
             host_requests: ran.blocks,
             flushes: s.generation,
             compiles: ran.compiles,
@@ -3686,6 +3691,7 @@ struct CpuStats {
     l2_hits: u64,
     requests: u64,
     distinct: usize,
+    distinct_mappings: usize,
     host_requests: u64,
     flushes: u64,
     compiles: u64,
@@ -4238,6 +4244,7 @@ mod json_tests {
                 l2_hits: next(),
                 requests: next(),
                 distinct: 4,
+                distinct_mappings: 4,
                 host_requests: next(),
                 flushes: next(),
                 compiles: next(),
@@ -4419,11 +4426,12 @@ mod json_tests {
         });
         let _ = write!(
             out,
-            "],\"stats\":{{\"blocks\":{},\"l2_hits\":{},\"requests\":{},\"distinct\":{},\"host_requests\":{},\"flushes\":{},\"compiles\":{},\"compile_max_us\":{},\"steps\":{},\"shootdowns\":{},\"stops\":{},\"systems\":{},\"invalidations\":{},\"retries\":{},\"upgrades\":{},\"evictions\":{},\"shadow_resets\":{},\"splits\":{},\"linker\":{},\"links\":{},\"unlinks\":{},\"stale_links\":{},\"full_links\":{},\"link_points\":{},\"linked\":{},\"dispatch_exits\":{},\"interrupts\":{},\"nmis\":{},\"halts\":{},\"shadow_steps\":{},\"debug_steps\":{},\"debug_traps\":{},\"code_breaks\":{},\"watch_hits\":{},\"watchpoints\":{},\"fp_traps\":{},\"fp_steps\":{},\"mailbox\":[{},{},{},{}],\"decode_exits\":{},\"decodes\":{{{}}},\"entropy_exits\":{},\"k1\":{}}},\"fault\":[{}],\"native\":[{}],\"frame_intact\":{},\"tampered\":{},\"links_check\":\"{}\",\"block_rips\":[{}]{}}}",
+            "],\"stats\":{{\"blocks\":{},\"l2_hits\":{},\"requests\":{},\"distinct\":{},\"distinct_mappings\":{},\"host_requests\":{},\"flushes\":{},\"compiles\":{},\"compile_max_us\":{},\"steps\":{},\"shootdowns\":{},\"stops\":{},\"systems\":{},\"invalidations\":{},\"retries\":{},\"upgrades\":{},\"evictions\":{},\"shadow_resets\":{},\"splits\":{},\"linker\":{},\"links\":{},\"unlinks\":{},\"stale_links\":{},\"full_links\":{},\"link_points\":{},\"linked\":{},\"dispatch_exits\":{},\"interrupts\":{},\"nmis\":{},\"halts\":{},\"shadow_steps\":{},\"debug_steps\":{},\"debug_traps\":{},\"code_breaks\":{},\"watch_hits\":{},\"watchpoints\":{},\"fp_traps\":{},\"fp_steps\":{},\"mailbox\":[{},{},{},{}],\"decode_exits\":{},\"decodes\":{{{}}},\"entropy_exits\":{},\"k1\":{}}},\"fault\":[{}],\"native\":[{}],\"frame_intact\":{},\"tampered\":{},\"links_check\":\"{}\",\"block_rips\":[{}]{}}}",
             s.blocks,
             s.l2_hits,
             s.requests,
             s.distinct,
+            s.distinct_mappings,
             s.host_requests,
             s.flushes,
             s.compiles,

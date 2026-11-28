@@ -753,3 +753,89 @@ pub fn has_lookup_candidate_remap_in(
     }
     false
 }
+
+/// Returns whether a `SYSTEM` instruction kind belongs in `SYS_L2` (syscall/trap-return class only).
+#[inline(always)]
+pub fn is_sys_l2_kind(kind: u32) -> bool {
+    use natemu_abi::execution::system;
+    matches!(
+        kind,
+        system::SYSCALL | system::SYSRET | system::SYSENTER | system::INT | system::IRET
+    )
+}
+
+#[inline(always)]
+pub fn sys_l2_hash(rip: u64, context: u64) -> usize {
+    use natemu_abi::execution::cache::SYS_L2_ENTRIES;
+    let h = rip ^ context.rotate_left(47);
+    (h.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - SYS_L2_ENTRIES.trailing_zeros())) as usize
+}
+
+/// Inserts `(rip, id)` into `table` (`SYS_L2`), capping live entries at `SYS_L2_MAX` and incrementing
+/// `dropped` on saturation.
+pub fn sys_l2_insert_in(
+    table: &mut [[u64; 2]],
+    entries: &mut u64,
+    dropped: &mut u64,
+    rip: u64,
+    context: u64,
+    id: u32,
+) {
+    use natemu_abi::execution::cache::{SYS_L2_ENTRIES, SYS_L2_MAX};
+    debug_assert_eq!(table.len(), SYS_L2_ENTRIES);
+    let id = u64::from(id);
+    let mask = SYS_L2_ENTRIES - 1;
+    let mut i = sys_l2_hash(rip, context);
+    for _ in 0..SYS_L2_ENTRIES {
+        let [key, cur] = table[i];
+        if cur == 0 {
+            if *entries >= SYS_L2_MAX as u64 {
+                *dropped += 1;
+                return;
+            }
+            table[i] = [rip, id];
+            *entries += 1;
+            return;
+        }
+        if key == rip && cur == id {
+            return;
+        }
+        i = (i + 1) & mask;
+    }
+    *dropped += 1;
+}
+
+/// Probes `table` (`SYS_L2`) for `(rip, context)` and returns the matching ready, live, non-translation block.
+#[allow(dead_code)]
+pub fn sys_l2_find_in<'a>(
+    table: &[[u64; 2]],
+    rip: u64,
+    context: u64,
+    block_by_id: impl Fn(u32) -> &'a Block,
+    gens: &[AtomicU32],
+    gen_wrapped: u64,
+) -> Option<&'a Block> {
+    use natemu_abi::execution::cache::SYS_L2_ENTRIES;
+    debug_assert_eq!(table.len(), SYS_L2_ENTRIES);
+    let mask = SYS_L2_ENTRIES - 1;
+    let mut i = sys_l2_hash(rip, context);
+    for _ in 0..SYS_L2_ENTRIES {
+        let [key, id] = table[i];
+        if id == 0 {
+            break;
+        }
+        let b = block_by_id(id as u32);
+        let st = state_acquire(b);
+        if st & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
+            && key == rip
+            && b.rip == rip
+            && b.context == context
+            && b.flags & (DEAD | TRANSLATION | INTERPRETED) == 0
+            && gens_live_in(gens, b, gen_wrapped)
+        {
+            return Some(b);
+        }
+        i = (i + 1) & mask;
+    }
+    None
+}

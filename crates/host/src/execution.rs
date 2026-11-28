@@ -1614,6 +1614,9 @@ impl K1Pool {
         }
     }
 }
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
 /// Perf chunk 12: system instructions by kind ([count, transaction us]) and by the resident bucket that reached them.
 #[derive(Debug, Default, serde::Serialize)]
 struct K1Systems {
@@ -1621,6 +1624,8 @@ struct K1Systems {
     from: Members<&'static str, u64>,
     chained: u64,
     declined: Members<&'static str, u64>,
+    #[serde(skip_serializing_if = "is_zero")]
+    dropped: u64,
 }
 impl K1 {
     fn new(c: &cache::Control) -> Self {
@@ -1696,6 +1701,7 @@ impl K1 {
                     .into_iter()
                     .zip(c.sys_fast_declined)
                     .collect(),
+                dropped: c.sys_l2_dropped,
             },
             pic: c.pic_counts,
             pic_transitions: [0; 5],
@@ -3665,45 +3671,71 @@ pub struct Answers {
     moved_masks: Box<[AtomicU32]>,
     moved_short: Box<[AtomicU32]>,
 }
-struct MovedBucket {
+struct LargeMovedBucket {
     slots: Vec<MovedSlot>,
-    /// Lazily populated once `slots.len() > 8`, mapping `Arc::as_ptr(&slot.entry) as usize` -> index in `slots`
-    /// so `moved_remove` is O(1) `swap_remove` for large colliding buckets without adding HashMap overhead to small buckets.
-    index: Option<HashMap<usize, usize>>,
+    index: HashMap<usize, usize>,
 }
+enum MovedBucket {
+    Small(Vec<MovedSlot>),
+    Large(Box<LargeMovedBucket>),
+}
+const _: () = assert!(size_of::<MovedBucket>() <= 32);
+const _: () = assert!(size_of::<MovedKey>() + size_of::<MovedBucket>() + size_of::<MovedSlot>() <= MOVED_BOOKKEEPING);
 impl MovedBucket {
     fn new() -> Self {
-        Self { slots: Vec::with_capacity(1), index: None }
+        Self::Small(Vec::with_capacity(1))
+    }
+    fn slots(&self) -> &[MovedSlot] {
+        match self {
+            Self::Small(slots) => slots,
+            Self::Large(large) => &large.slots,
+        }
     }
     fn push(&mut self, slot: MovedSlot) {
-        let i = self.slots.len();
         let ptr = Arc::as_ptr(&slot.entry) as usize;
-        self.slots.push(slot);
-        if let Some(idx) = &mut self.index {
-            idx.insert(ptr, i);
-        } else if self.slots.len() > 8 {
-            let mut idx = HashMap::with_capacity(self.slots.len());
-            for (j, s) in self.slots.iter().enumerate() {
-                idx.insert(Arc::as_ptr(&s.entry) as usize, j);
+        match self {
+            Self::Small(slots) => {
+                slots.push(slot);
+                if slots.len() > 8 {
+                    let slots = std::mem::take(slots);
+                    let mut index = HashMap::with_capacity(slots.len());
+                    for (j, s) in slots.iter().enumerate() {
+                        index.insert(Arc::as_ptr(&s.entry) as usize, j);
+                    }
+                    *self = Self::Large(Box::new(LargeMovedBucket { slots, index }));
+                }
             }
-            self.index = Some(idx);
+            Self::Large(large) => {
+                let i = large.slots.len();
+                large.slots.push(slot);
+                large.index.insert(ptr, i);
+            }
         }
     }
     fn remove(&mut self, e: &Arc<Entry>) {
         let ptr = Arc::as_ptr(e) as usize;
-        if let Some(idx) = &mut self.index {
-            if let Some(i) = idx.remove(&ptr) {
-                self.slots.swap_remove(i);
-                if let Some(moved) = self.slots.get(i) {
-                    idx.insert(Arc::as_ptr(&moved.entry) as usize, i);
+        match self {
+            Self::Small(slots) => {
+                if let Some(i) = slots.iter().position(|x| Arc::ptr_eq(&x.entry, e)) {
+                    slots.swap_remove(i);
                 }
             }
-        } else if let Some(i) = self.slots.iter().position(|x| Arc::ptr_eq(&x.entry, e)) {
-            self.slots.swap_remove(i);
+            Self::Large(large) => {
+                if let Some(i) = large.index.remove(&ptr) {
+                    large.slots.swap_remove(i);
+                    if large.slots.len() <= 4 {
+                        let mut slots = std::mem::take(&mut large.slots);
+                        slots.shrink_to(4);
+                        *self = Self::Small(slots);
+                    } else if let Some(moved) = large.slots.get(i) {
+                        large.index.insert(Arc::as_ptr(&moved.entry) as usize, i);
+                    }
+                }
+            }
         }
     }
     fn is_empty(&self) -> bool {
-        self.slots.is_empty()
+        self.slots().is_empty()
     }
 }
 /// A moved index entry: the answer, and its prefix's length and hash ([`fnv`]), compared before the answer is read.
@@ -3845,7 +3877,7 @@ impl Answers {
                 let k = moved_key(limit, half, &bytes[..n]);
                 let m = self.moved[self.moved_shard(&k)].lock().unwrap_or_else(|e| e.into_inner());
                 let Some(v) = m.get(&k) else { continue };
-                for s in &v.slots {
+                for s in v.slots() {
                     let len = s.len as usize;
                     if len > most || (n < MOVED_LEAD && len != n) {
                         continue;
@@ -5576,6 +5608,7 @@ pub struct Requests {
     /// driver: a boot's million-entry set cost about 0.1 us a request); single-step requests not included.
     pub blocks: u64,
     pub rips: Option<std::collections::HashSet<u64>>,
+    pub mappings: Option<std::collections::HashSet<(u64, u64, [u64; 2])>>,
     /// M3: the VM's device ranges (shared by every vCPU thread; see [`crate::devices`]).
     pub devices: Option<std::sync::Arc<crate::devices::Devices>>,
     /// One accepted MMIO operation, retained on the host while the resident services RAM windows.
@@ -6553,6 +6586,9 @@ fn translation(
         if let Some(rips) = &mut requests.rips {
             rips.insert(rip);
         }
+        if let Some(mappings) = &mut requests.mappings {
+            mappings.insert((rip, state.cpu.code_context(), state.fetch));
+        }
     }
     state.link_points = [exec::LinkPoint::NONE; exec::MAX_LINK_POINTS];
     state.link_points[..block.links.len()].copy_from_slice(&block.links);
@@ -6906,6 +6942,130 @@ mod tests {
         assert_eq!(p["disagree_frame"].as_u64(), Some(1));
         assert_eq!((p["blocks"][0].as_u64(), p["blocks_hit"][1].as_u64()), (Some(4), Some(1)));
         assert_eq!(p["walk_count"][1][1].as_u64(), Some(9));
+    }
+
+    #[test]
+    fn sys_l2_saturation_and_k1_systems_dropped() {
+        use super::runtime_cache_s1::{is_sys_l2_kind, sys_l2_find_in, sys_l2_insert_in};
+        use std::cell::UnsafeCell;
+
+        for kind in [
+            exec::system::SYSCALL,
+            exec::system::SYSRET,
+            exec::system::SYSENTER,
+            exec::system::INT,
+            exec::system::IRET,
+        ] {
+            assert!(is_sys_l2_kind(kind), "syscall-class kind {kind} should enter SYS_L2");
+        }
+        for kind in [
+            exec::system::RDMSR,
+            exec::system::WRMSR,
+            exec::system::CPUID,
+            exec::system::INVLPG,
+            exec::system::MOV_TO_CR,
+            exec::system::MOV_FROM_CR,
+        ] {
+            assert!(!is_sys_l2_kind(kind), "non-syscall kind {kind} must not pollute SYS_L2");
+        }
+
+        let max = cache::SYS_L2_MAX;
+        let mut table = vec![[0u64; 2]; cache::SYS_L2_ENTRIES];
+        let mut entries = 0u64;
+        let mut dropped = 0u64;
+        let context = 7u64;
+        let gens: Vec<AtomicU32> = (0..4).map(|_| AtomicU32::new(1)).collect();
+        let mut blocks: Vec<UnsafeCell<cache::Block>> = (0..=max + 2)
+            .map(|_| UnsafeCell::new(test_block(0, u64::MAX, u64::MAX, 0, 0, [0, 0], 0)))
+            .collect();
+
+        for i in 1..=max {
+            let rip = 0x7f00_0000_0000 + ((i as u64) << 4);
+            let id = i as u32;
+            *blocks[i].get_mut() = test_block(rip, 1 << 12, u64::MAX, context, cache::SYSTEM, [1, 0], cache::BLOCK_READY);
+            sys_l2_insert_in(&mut table, &mut entries, &mut dropped, rip, context, id);
+        }
+        assert_eq!(entries, max as u64);
+        assert_eq!(dropped, 0);
+
+        // Re-inserting an existing (rip, id) is a no-op even at SYS_L2_MAX.
+        let sample_rip = 0x7f00_0000_0010u64;
+        sys_l2_insert_in(&mut table, &mut entries, &mut dropped, sample_rip, context, 1);
+        assert_eq!(entries, max as u64);
+        assert_eq!(dropped, 0);
+
+        // Overflowing past SYS_L2_MAX increments sys_l2_dropped without inserting into SYS_L2.
+        let overflow_rip = 0x7f00_1000_0000u64;
+        let overflow_id = (max + 1) as u32;
+        *blocks[overflow_id as usize].get_mut() =
+            test_block(overflow_rip, 1 << 12, u64::MAX, context, cache::SYSTEM, [1, 0], cache::BLOCK_READY);
+        sys_l2_insert_in(&mut table, &mut entries, &mut dropped, overflow_rip, context, overflow_id);
+        sys_l2_insert_in(&mut table, &mut entries, &mut dropped, overflow_rip + 16, context, (max + 2) as u32);
+        assert_eq!(entries, max as u64);
+        assert_eq!(dropped, 2);
+
+        let hit = sys_l2_find_in(
+            &table,
+            sample_rip,
+            context,
+            |id| unsafe { &*blocks[id as usize].get() },
+            &gens,
+            0,
+        );
+        assert!(hit.is_some());
+        assert_eq!(hit.unwrap().rip, sample_rip);
+        assert!(sys_l2_find_in(
+            &table,
+            overflow_rip,
+            context,
+            |id| unsafe { &*blocks[id as usize].get() },
+            &gens,
+            0,
+        )
+        .is_none());
+
+        // Global flush / generation invalidation misses in sys_l2_find_in.
+        gens[1].fetch_add(1, std::sync::atomic::Ordering::Release);
+        assert!(sys_l2_find_in(
+            &table,
+            sample_rip,
+            context,
+            |id| unsafe { &*blocks[id as usize].get() },
+            &gens,
+            0,
+        )
+        .is_none());
+        table.fill([0, 0]);
+        assert!(sys_l2_find_in(
+            &table,
+            sample_rip,
+            context,
+            |id| unsafe { &*blocks[id as usize].get() },
+            &[const { AtomicU32::new(1) }; 4],
+            0,
+        )
+        .is_none());
+
+        // K1Systems JSON serialization omits "dropped" when 0 and emits it when nonzero.
+        let memory = Memory::with_size(exec::BACKING_BYTES).unwrap();
+        let ram = unsafe { GuestRam::new(0, 0, memory.0 as u64) };
+        let area = Area {
+            memory: &memory,
+            vcpu: 0,
+            vcpus: 1,
+            epoch: 0,
+            base: 0,
+            ram,
+        };
+        let zero_json = serde_json::to_value(k1_stats(area)).unwrap();
+        assert!(zero_json["systems"].get("dropped").is_none());
+
+        let offset = cache::LOOKUP_OFFSET + cache::CONTROL;
+        let mut c: cache::Control = area.read_record(offset);
+        c.sys_l2_dropped = dropped;
+        area.write_record(offset, c);
+        let nonzero_json = serde_json::to_value(k1_stats(area)).unwrap();
+        assert_eq!(nonzero_json["systems"].get("dropped"), Some(&serde_json::json!(2)));
     }
 
     /// Changes every answer `c` keeps (no other reference is held between compiles).
@@ -9483,6 +9643,149 @@ mod tests {
             assert_eq!(remap_ways, [id_b, 0, 0, 0], "must replace A in-place without duplicates");
             assert!(!remap_overflow_get_in(&remap_overflow, remap_set));
         }
+
+        // Transition 1: Evicted GLOBAL block survives a non-global TLB flush (`tlb_flush_state(false, ...)` keeps
+        // REMAP_OVERFLOW set and `current_at_in` recovers the evicted GLOBAL block via `LINEAR_HEADS`).
+        // Transition 2: After `tlb_flush_state(true, ...)` clears REMAP_OVERFLOW, revalidating the evicted record
+        // (`checked = epoch` + `remap_record_in`) makes it discoverable again.
+        {
+            let mut g_ways = [0u32; cache::REMAP_INDEX_WAYS];
+            let mut g_overflow = vec![0u8; cache::REMAP_OVERFLOW_BYTES];
+            let mut g_lheads = vec![0u32; cache::LINEAR_BUCKETS];
+            let mut epoch = 1u64;
+            let mut global_epoch = 1u64;
+            let mut global_flushes = 0u64;
+            let is_cur = |epoch: u64, global_epoch: u64| {
+                move |cb: &cache::Block| {
+                    cb.checked == epoch || (cb.flags & cache::GLOBAL != 0 && cb.checked >= global_epoch)
+                }
+            };
+
+            for (idx, &rip) in rips.iter().enumerate() {
+                let id = (idx + 1) as u32;
+                let bucket = lbucket(rip >> 12);
+                let mut b = test_block(rip, 1 << 12, u64::MAX, context, cache::GLOBAL, [1, 0], cache::BLOCK_READY);
+                b.checked = epoch;
+                b.lnext[0] = g_lheads[bucket];
+                g_lheads[bucket] = id;
+                *blocks[id as usize].get_mut() = b;
+                let b_ref = unsafe { &*blocks[id as usize].get() };
+                if remap_record_in(
+                    &mut g_ways,
+                    b_ref.rip,
+                    b_ref.context,
+                    id,
+                    meta_used,
+                    |i| unsafe { &*blocks[i as usize].get() },
+                    &gens,
+                    0,
+                    is_cur(epoch, global_epoch),
+                ) {
+                    remap_overflow_set_in(&mut g_overflow, target_set);
+                }
+            }
+            assert!(remap_overflow_get_in(&g_overflow, target_set));
+            let (evicted_global_rip, evicted_global_id) = rips
+                .iter()
+                .enumerate()
+                .find_map(|(idx, &rip)| {
+                    let id = (idx + 1) as u32;
+                    current_at_in(
+                        &mut g_ways,
+                        false,
+                        0,
+                        rip,
+                        context,
+                        meta_used,
+                        |i| unsafe { &*blocks[i as usize].get() },
+                        &gens,
+                        0,
+                        is_cur(epoch, global_epoch),
+                    )
+                    .is_none()
+                    .then_some((rip, id))
+                })
+                .expect("one GLOBAL block must be evicted from 4-way set");
+
+            tlb_flush_state(false, &mut epoch, &mut global_epoch, &mut global_flushes, &mut g_overflow);
+            assert_eq!((epoch, global_epoch, global_flushes), (2, 1, 0));
+            assert!(
+                remap_overflow_get_in(&g_overflow, target_set),
+                "non-global TLB flush must keep REMAP_OVERFLOW set"
+            );
+            let recovered_global = current_at_in(
+                &mut g_ways,
+                remap_overflow_get_in(&g_overflow, target_set),
+                g_lheads[lbucket(evicted_global_rip >> 12)],
+                evicted_global_rip,
+                context,
+                meta_used,
+                |i| unsafe { &*blocks[i as usize].get() },
+                &gens,
+                0,
+                is_cur(epoch, global_epoch),
+            )
+            .expect("evicted GLOBAL block must remain recoverable via LINEAR_HEADS after non-global flush");
+            assert!(core::ptr::eq(
+                recovered_global,
+                unsafe { &*blocks[evicted_global_id as usize].get() }
+            ));
+
+            tlb_flush_state(true, &mut epoch, &mut global_epoch, &mut global_flushes, &mut g_overflow);
+            assert_eq!((epoch, global_epoch, global_flushes), (3, 3, 1));
+            assert!(!remap_overflow_get_in(&g_overflow, target_set));
+            assert!(
+                current_at_in(
+                    &mut g_ways,
+                    remap_overflow_get_in(&g_overflow, target_set),
+                    g_lheads[lbucket(evicted_global_rip >> 12)],
+                    evicted_global_rip,
+                    context,
+                    meta_used,
+                    |i| unsafe { &*blocks[i as usize].get() },
+                    &gens,
+                    0,
+                    is_cur(epoch, global_epoch),
+                )
+                .is_none(),
+                "evicted GLOBAL block is non-current right after global flush"
+            );
+
+            blocks[evicted_global_id as usize].get_mut().checked = epoch;
+            let b_ref = unsafe { &*blocks[evicted_global_id as usize].get() };
+            let overflowed = remap_record_in(
+                &mut g_ways,
+                b_ref.rip,
+                b_ref.context,
+                evicted_global_id,
+                meta_used,
+                |i| unsafe { &*blocks[i as usize].get() },
+                &gens,
+                0,
+                is_cur(epoch, global_epoch),
+            );
+            assert!(
+                !overflowed,
+                "revalidating evicted block over stale ways after global flush must not set REMAP_OVERFLOW"
+            );
+            let rediscovered = current_at_in(
+                &mut g_ways,
+                remap_overflow_get_in(&g_overflow, target_set),
+                g_lheads[lbucket(evicted_global_rip >> 12)],
+                evicted_global_rip,
+                context,
+                meta_used,
+                |i| unsafe { &*blocks[i as usize].get() },
+                &gens,
+                0,
+                is_cur(epoch, global_epoch),
+            )
+            .expect("revalidated evicted record must be discoverable again");
+            assert!(core::ptr::eq(
+                rediscovered,
+                unsafe { &*blocks[evicted_global_id as usize].get() }
+            ));
+        }
     }
 
     #[test]
@@ -9694,10 +9997,17 @@ mod tests {
         assert_eq!(at(&b, 0x7f00_0005_2340, None), None, "the index kept a dropped answer");
     }
 
-    /// Colliding movable entries sharing a `MovedKey` lazily build the pointer index above 8 slots, remain findable
-    /// across first/middle/last/non-member removals (`swap_remove` index updates), and drop the empty bucket.
+    /// Colliding movable entries sharing a `MovedKey` promote `Small -> Large` above 8 slots, remain findable
+    /// across first/middle/last/non-member removals (`swap_remove` index updates), demote `Large -> Small` at 4 slots
+    /// (shrinking capacity to 4), drop the empty bucket, and account `MOVED_BOOKKEEPING` in `Answers::insert`.
     #[test]
     fn moved_bucket_lazily_indexes_and_removes_colliding_entries() {
+        assert!(size_of::<MovedBucket>() <= 32);
+        assert!(
+            size_of::<MovedKey>() + size_of::<MovedBucket>() + size_of::<MovedSlot>()
+                <= MOVED_BOOKKEEPING
+        );
+
         let a = Answers::with_cap(u64::MAX, usize::MAX, SHARDS * 64);
         let g = [0; GATING];
         let probe_rip = 0x7f00_0005_2340;
@@ -9716,8 +10026,12 @@ mod tests {
             a.moved_add(None, e);
             let m = a.moved[shard].lock().unwrap();
             let b = m.get(&k).expect("bucket present");
-            assert_eq!(b.slots.len(), i + 1);
-            assert_eq!(b.index.is_some(), i + 1 > 8);
+            assert_eq!(b.slots().len(), i + 1);
+            if i + 1 <= 8 {
+                assert!(matches!(b, MovedBucket::Small(_)), "len {} must stay Small", i + 1);
+            } else {
+                assert!(matches!(b, MovedBucket::Large(_)), "len {} must promote to Large", i + 1);
+            }
         }
 
         for i in 0..entries.len() {
@@ -9729,7 +10043,7 @@ mod tests {
         let outsider_prefix = [&lead[..], &999u64.to_le_bytes()].concat();
         let outsider = entry(0x7f00_000f_0100, 99, &outsider_prefix, 0, g);
         a.moved_remove(None, &outsider);
-        assert_eq!(a.moved[shard].lock().unwrap().get(&k).unwrap().slots.len(), entries.len());
+        assert_eq!(a.moved[shard].lock().unwrap().get(&k).unwrap().slots().len(), entries.len());
 
         let mut live = vec![true; entries.len()];
         // Remove first, middle, and last (plus an already-removed idempotent check).
@@ -9746,13 +10060,27 @@ mod tests {
             }
         }
 
-        // Remove all remaining entries one by one and verify swap_remove keeps survivors findable until empty.
+        // Remove remaining entries one by one and verify Large -> Small demotion on 5 -> 4 transition.
+        let mut remaining = live.iter().filter(|&&v| v).count();
         for idx in 1..19 {
             if !live[idx] {
                 continue;
             }
+            if remaining == 5 {
+                let m = a.moved[shard].lock().unwrap();
+                assert!(matches!(m.get(&k).unwrap(), MovedBucket::Large(_)), "5 slots must stay Large");
+            }
             a.moved_remove(None, &entries[idx]);
             live[idx] = false;
+            remaining -= 1;
+            if remaining == 4 {
+                let m = a.moved[shard].lock().unwrap();
+                let MovedBucket::Small(slots) = m.get(&k).unwrap() else {
+                    panic!("4 slots must demote from Large to Small");
+                };
+                assert_eq!(slots.len(), 4);
+                assert!(slots.capacity() <= 4, "demoted Small vec capacity {} must shrink to <= 4", slots.capacity());
+            }
             for i in 0..entries.len() {
                 let got = a.find_moved(&prefixes[i], probe_rip, None, &g);
                 if live[i] {
@@ -9763,6 +10091,53 @@ mod tests {
             }
         }
         assert!(!a.moved[shard].lock().unwrap().contains_key(&k), "empty bucket must be removed");
+
+        // Verify Answers::insert byte reservation/cap accounting (`Entry::size()` / `MOVED_BOOKKEEPING`)
+        // across singleton, colliding Large promotion, eviction, and drop refund.
+        let non_movable = entry(0x7f00_0000_1ff8, 0, &prefixes[0], 0, g);
+        assert!(!movable(&non_movable));
+        assert!(movable(&entries[0]));
+        let sample_size = entries[0].size();
+        assert_eq!(sample_size, non_movable.size() + MOVED_BOOKKEEPING);
+
+        let allow = AnswerAllowance::new(SHARDS * 10 * sample_size);
+        let capped = Answers::with_allowance(u64::MAX, usize::MAX, allow.clone());
+        let cap_shard = capped.moved_shard(&k);
+
+        capped.insert(None, entry(entries[0].rip, 0, &prefixes[0], 0, g), &prefixes[0], entries[0].rip);
+        assert_eq!(allow.used(), sample_size);
+        assert_eq!(capped.own_bytes.load(Acquire), sample_size);
+        assert_eq!(capped.kept().0, sample_size);
+        {
+            let m = capped.moved[cap_shard].lock().unwrap();
+            let MovedBucket::Small(slots) = m.get(&k).expect("singleton bucket present") else {
+                panic!("singleton must stay Small");
+            };
+            assert_eq!(slots.len(), 1);
+        }
+
+        for i in 1..10 {
+            let rip = 0x7f00_0000_1100 + ((i as u64) << 12);
+            capped.insert(None, entry(rip, i as u8, &prefixes[i], 0, g), &prefixes[i], rip);
+        }
+        assert_eq!(allow.used(), 10 * sample_size);
+        assert_eq!(capped.own_bytes.load(Acquire), 10 * sample_size);
+        assert_eq!(capped.kept().0, 10 * sample_size);
+        assert!(matches!(
+            capped.moved[cap_shard].lock().unwrap().get(&k).unwrap(),
+            MovedBucket::Large(_)
+        ));
+
+        // 11th insert exceeds shard cap and triggers sweep + moved_remove + refund, keeping byte accounting exact.
+        let rip_11 = 0x7f00_0000_1100 + (10u64 << 12);
+        capped.insert(None, entry(rip_11, 10, &prefixes[10], 0, g), &prefixes[10], rip_11);
+        assert!(allow.used() < 10 * sample_size);
+        assert_eq!(allow.used(), capped.own_bytes.load(Acquire));
+        assert_eq!(allow.used(), capped.kept().0);
+        assert!(capped.sweeps().0 >= 1);
+
+        drop(capped);
+        assert_eq!(allow.used(), 0);
     }
 
     /// The lookup filters: the lookup finds answers of every lead length at one key, and among answers with the same lead the one
