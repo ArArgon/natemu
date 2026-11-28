@@ -18,7 +18,8 @@ use crate::{
 
 /// `Shared::mode` of the execution mode. 34: `Control` dropped `armed`/`armed_words` and gained tail/stop-test fields (a
 /// resident of another layout stops at its start, as for any other mode, instead of faulting at EL1).
-pub const MODE: u64 = 35;
+/// 36: adds `REQUEST_CHECK_TRANSLATE` (`3`).
+pub const MODE: u64 = 36;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE

@@ -59,6 +59,26 @@ class PerVcpuChecksTest(unittest.TestCase):
         self.assertTrue(problems)
         self.assertIn('total host requests 5 outside [2, 4]', problems[0])
 
+    def test_accepts_legacy_report_without_ordinary_requests_after_global_flush(self):
+        out = self._output(
+            distinct_mappings=2,
+            requests=2,
+            host_requests=3,
+            k1={'global_flushes': 1, 'reuse': {'checks': 1}},
+        )
+        out['stats'].pop('ordinary_requests')
+        self.assertEqual(S.per_vcpu_checks(out), [])
+
+    def test_rejects_legacy_report_without_ordinary_requests_exceeding_checks(self):
+        out = self._output(
+            distinct_mappings=2,
+            requests=2,
+            host_requests=4,
+            k1={'global_flushes': 1, 'reuse': {'checks': 1}},
+        )
+        out['stats'].pop('ordinary_requests')
+        self.assertTrue(S.per_vcpu_checks(out))
+
 
 if __name__ == '__main__':
     unittest.main()

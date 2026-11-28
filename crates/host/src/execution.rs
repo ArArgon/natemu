@@ -7734,9 +7734,10 @@ mod tests {
 
     #[test]
     fn shared_mode_rejects_mismatched_abi_version() {
-        assert_eq!(exec::MODE, 35);
+        assert_eq!(exec::MODE, 36);
         assert!(!exec::mode_accepted(34));
-        assert!(!exec::mode_accepted(36));
+        assert!(!exec::mode_accepted(35));
+        assert!(!exec::mode_accepted(37));
         assert!(!exec::mode_accepted(0));
         assert!(exec::mode_accepted(exec::MODE));
     }
