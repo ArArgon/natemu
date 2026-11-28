@@ -2989,15 +2989,27 @@ unsafe fn step_taken(frame: &NativeFrame, elr: u64, spsr: u64) -> ! {
         c.rf_entry_pc = 0;
         (prev, c.stepping, c.stop_test, c.step_left)
     };
-    if prev_rf_pc != 0
-        && cache::block_at(elr).is_some_and(|b| {
-            b.flags & cache::PIC != 0
+    if prev_rf_pc != 0 {
+        if let Some(b) = cache::block_at(elr) {
+            let in_pic_prologue = b.flags & cache::PIC != 0
                 && prev_rf_pc >= b.full_entry()
                 && prev_rf_pc < elr
-                && elr <= b.entry()
-        })
-    {
-        cache::control().rf_entry_pc = elr;
+                && elr <= b.entry();
+            let in_first_guest_insn = stepping == area::STEPPING_STOP
+                && elr > b.entry()
+                && (prev_rf_pc == b.entry()
+                    || (b.flags & cache::PIC != 0
+                        && prev_rf_pc >= b.full_entry()
+                        && prev_rf_pc <= b.entry()))
+                && cache::sites(b)
+                    .iter()
+                    .any(|s| s.guest_offset == 0 && u64::from(s.native_offset) >= cache::native_offset(b, elr));
+            if in_pic_prologue {
+                cache::control().rf_entry_pc = elr;
+            } else if in_first_guest_insn {
+                cache::control().rf_entry_pc = prev_rf_pc;
+            }
+        }
     }
     let spsr = spsr & !(SPSR_SS | SPSR_I);
     let s = unsafe { load() };
