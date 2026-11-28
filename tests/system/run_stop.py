@@ -460,7 +460,7 @@ def run_d5_guard(a, host, runtime):
     sync_page = d0 + 0x7800
     done_flag, ready_flag = sync_page, sync_page + 8
     owner_hits, bad_rf, c0_go = sync_page + 16, sync_page + 24, sync_page + 32
-    n_iters = 2048
+    n_iters, max_iters, want_hits = 256, 65536, 4
     c0_guard = ('    cli\n' + _install_idt(d0, 0x45, '.h_rf')
                 + '    mov ecx, 0x1b\n    rdmsr\n    or eax, 0xc00\n    wrmsr\n'
                 + '    mov ecx, 0x80f\n    mov eax, 0x1ff\n    xor edx, edx\n    wrmsr\n'
@@ -478,14 +478,18 @@ def run_d5_guard(a, host, runtime):
               + '    mov ecx, 16\n.wpl:\n' + _call_reg('wp', p_addr) + '    dec ecx\n    jnz .wpl\n'
               + f'    mov qword [{c0_go:#x}], 1\n'
               + f'.wg:\n    cmp qword [{ready_flag:#x}], 0\n    je .wg\n'
-              + '    xor r8d, r8d\n    xor r9d, r9d\n'
-              + f'    mov ecx, {n_iters}\n.gloop:\n'
+              + '    xor r8d, r8d\n    xor r9d, r9d\n    xor r10d, r10d\n'
+              + '.gloop:\n'
               + '    lea r13, [rel .gret]\n'
               + '    mov rbx, rsp\n    xor eax, eax\n    mov ax, ss\n    push rax\n    push rbx\n'
               + '    pushfq\n    or qword [rsp], 0x13200\n'
               + '    xor eax, eax\n    mov ax, cs\n    push rax\n'
               + f'    mov rax, {p_addr:#x}\n    push rax\n    iretq\n.gret:\n'
-              + '    cli\n    dec ecx\n    jnz .gloop\n'
+              + '    cli\n    inc r10\n'
+              + f'    cmp r10, {max_iters}\n    jae .gdone_u\n'
+              + f'    cmp r10, {n_iters}\n    jb .gloop\n'
+              + f'    cmp qword [{owner_hits:#x}], {want_hits}\n    jb .gloop\n'
+              + '.gdone_u:\n'
               + f'    mov rax, {sw_exit:#x}\n    jmp rax\n')
     c1_sgi = ('    mov ecx, 0x1b\n    rdmsr\n    or eax, 0xc00\n    wrmsr\n'
               '    mov ecx, 0x80f\n    mov eax, 0x1ff\n    xor edx, edx\n    wrmsr\n'
@@ -519,8 +523,8 @@ def run_d5_guard(a, host, runtime):
         c = cpus[0]
         k1 = c['stats']['k1']
         r8, r9 = smp.num(c['gpr'][P.REGS.index('r8')]), smp.num(c['gpr'][P.REGS.index('r9')])
-        if r8 != n_iters or r9 != n_iters:
-            problems.append(f'r8={r8} r9={r9}, want {n_iters} {n_iters}')
+        if r8 != r9 or not (n_iters <= r8 <= max_iters):
+            problems.append(f'r8={r8} r9={r9}, want equal in [{n_iters}, {max_iters}]')
         if k1.get('fkeys', {}).get('links_guarded', 0) < 1:
             problems.append(f"links_guarded={k1.get('fkeys', {}).get('links_guarded', 0)}, want >= 1")
         if c['kicks']['stops_entry'] < 1:
@@ -528,8 +532,8 @@ def run_d5_guard(a, host, runtime):
         sp = _mem_map(c)[sync_page]
         oh = int.from_bytes(sp[16:24], 'little')
         brf = int.from_bytes(sp[24:32], 'little')
-        if oh < 1 or brf != 0:
-            problems.append(f'owner_hits={oh} bad_rf={brf}, want >= 1 and 0 (completed() clears RF)')
+        if oh < want_hits or brf != 0:
+            problems.append(f'owner_hits={oh} bad_rf={brf}, want >= {want_hits} and 0 (completed() clears RF)')
     print(f"d5/guard-rf: {'FAIL ' + '; '.join(problems) if problems else 'ok'}", flush=True)
     failures += [f'guard-rf: {p}' for p in problems]
 
