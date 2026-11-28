@@ -179,8 +179,8 @@ by the review). One vCPU's synchronization (`synchronize_code`, `cache.rs` 2126:
 ivau` and `dsb ish` are broadcast over the inner shareable domain, which holds every core a vCPU thread can run on, and the
 address is the one every vCPU executes at.
 
-**Chunks.** The code area is cut into 256 KiB chunks (eight 32 KiB hot/cold segments). A vCPU takes its next chunk with a
-`fetch_add` on the shared fill word and fills it alone with today's `SegFill` (hot zone and code side per segment,
+**Chunks.** The code area is cut into 256 KiB chunks (eight 32 KiB hot/cold segments). A vCPU reserves its next chunk with a
+compare-and-swap loop on the shared fill word, then fills it alone with today's `SegFill` (hot zone and code side per segment,
 `cache.rs` 105); records come from 64 KiB chunks of the record span the same way. No lock, no shared
 line written per block. A chunk's unused end at a flush is lost: at most 256 KiB a vCPU, 0.4% of 64 MiB each.
 The chunk table (one entry per code chunk: owner, its index array of record offsets in code-address order and in
@@ -438,8 +438,10 @@ section 2):
    the marks again).
 
 That is all: no walk of the page's blocks, no code word written, no synchronization. `rechecked` (after a write through
-the RAM alias, 2962) does 1-3 for the peers' bits when any is set, as today. A peer's drain (`drain`, 3850) of a posted
-page empties that peer's L1 entries of the page from its private list: data only.
+the RAM alias, 2962, and windowless host DMA's post-copy recheck) instead issues `fence(SeqCst)`, **bumps `gen[F] += 1`
+before clearing peers' bits** when any is set, and then posts/kicks those peers (`kde-desktop-spec.md` §5 R4), closing
+the window where an adopter marks between `clear` and `bump` and caches stale or torn post-store bytes in L1. A peer's
+drain (`drain`, 3850) of a posted page empties that peer's L1 entries of the page from its private list: data only.
 
 **Why this is sound.**
 
@@ -630,12 +632,6 @@ block sizes and `pic-pfault` at the default size.
 With pre-reset banking, all four program/block-size combinations passed and the case counted six
 forced recoveries. `system/shared-stop` passed its 52 tail and 52 fallback runs, and
 `system/shared-stop-x87` matched its QEMU reference.
-
-The layout from `shared-flush` at `d0fb9bf5` and P1 at `0a51ba5b` both allocate the first backing byte
-after per-vCPU metadata. Keep P1's link records there, place the region page tables after them, and derive
-the code and vCPU stride from both reservations. P1's `GUARDED` and the private tail's `TAIL` at
-`26ca38c5` also use the same block flag bit (24) and need distinct values when combined. The multi-region
-guard must branch to its own region's `GUARD_MISS` alias and recognize that alias on return.
 
 ## 9. Tests and mutations
 
@@ -1092,10 +1088,10 @@ test hook's three words.
 regions: section 12 lets it start from `main`). No stop patches placed code any more: `cache::arm`, `arm_svc`, `disarm`,
 `Control::armed`/`armed_words` and `ARMED` are gone, and so are the relink's armed check and the host link audit's
 armed-word exception.
-- *Where.* The tail slot is the head's 64 KiB step slot split in two (`cache::SLOT_BYTES` 32 KiB for the step block, then
-  `TAIL_SLOT`, `TAIL_BYTES` 32 KiB, the largest block's size), so `HEAD_BYTES`, the dispatcher's and the probes' offsets
-  and every limit derived from them are unchanged on `main` (section 3's 64 KiB tail slot belongs to chunk 2's head; 32 KiB
-  is enough for either). The tail's record is `cache::TAIL_RECORD` in the lookup area, 4 KiB taken from the step record's
+- *Where.* On the integrated line (`kde-desktop-spec.md` D8), `shared-tail`'s 32 KiB `SLOT_BYTES`/`TAIL_SLOT` split is
+  superseded by chunk 2's 64 KiB `TAIL` slot after `PROBES` (preserving `SLOT_BYTES = 64 KiB` and `NATEMU_STORE_TEST`),
+  with `cache::tail()` mapping head targets from regions `r >= 1` into `TAIL`'s reach. The tail's record is
+  `cache::TAIL_RECORD` in the lookup area, 4 KiB taken from the step record's
   span (which keeps 236 KiB for a Block and a staged object's sites). Its sites are read where its origin's are
   (`Control::tail_origin`, the origin record's address; `cache::sites` follows it), not copied; a flush clears the record.
 - *The copy* (`cache::tail`). Each link point's first word and its `svc` word, and the computed exit's branch,
@@ -1185,6 +1181,10 @@ armed-word exception.
   all 7,000 kicks in each `smp/kicks` group on both builds. All seven cases that fell short of their injection
   requirements on both rented builds passed on both M2 Max builds. They were `smp/kicks` and the six `system`
   cases `k2-sysfast`, `k2-swapgs`, `k2-repbulk`, `k2-repmovs`, `k2-verw` and `k2-stifirst`.
+- *One-time I4 paired-stop observer sweeps (`shared-tail-observer`, `rep-stop-pair`, `ls-stop-pair`, `x87-stop-pair`).*
+  On `p2-store`, these four sweeps are run as one-time I4 verification against the pre-I4 integrated commit (recorded in
+  `kde-desktop-plan.md`), rather than kept as commit-pinned `git archive` source-patching scripts on `p2-store`/`main`.
+  Their prototype runs on the `shared-tail` line established the following:
 - *Exact paired stops for one split-store block.* `system/shared-stop-pair` on `shared-tail-observer` at `0c488dcb`
   compares the pinned pre-tail resident (`be88e684`) and the resident built from the current checkout, including dirty
   inputs. It adds the same test-only observer to both. On the Mac mini M4, hardware stepping on the prewarmed
@@ -1250,7 +1250,7 @@ private-cache workload independently. The resident still handles a capacity flus
   block sizes. The fixed unit schedule rejected a return that ignored the request and one that
   left its away word set.
 
-Production wiring follows the section 12 rebase point. P1 at `8748f45d` changes the private reset,
+Production wiring follows the integrated line (`kde-desktop-plan.md` S3b). M1 at `29426291` changes the private reset,
 including the frame-key, checked and entered tables, segment slots and L1 owners. Chunk 2 supplies
 the store header containing the VM-wide flush words. Both are needed for the integrated reset.
 In chunk 3 at `82c6e979`, the abort handler banks the private tail's original site while its
@@ -1282,9 +1282,9 @@ counter read at both block sizes. It uses the existing private host flush post. 
 still requires returning through the VM-wide barrier before inspecting a native continuation
 and a descriptor lifetime that permits the requester to reclaim the placement.
 
-## Questions for the owner
+## Questions for the owner (decided per [kde-desktop-spec.md](kde-desktop-spec.md) §5)
 
-1. The private tail (chosen; the review agrees) or the entry poll?
-2. If chunk 4 shows checked cross-page links cost more than they save, does chunk 7 wait for P1's guarded entries?
-3. The shared area's default size (64 MiB proposed) and whether `machine.code_mib` keeps its meaning.
-4. (Answered November 26: linking stays lazy, section 4a.)
+1. **Decided (D5–D8):** the private-tail stop is the chosen stop mechanism.
+2. **Decided (D3, plan S2):** shared-capable blocks use local and checked links only (no guarded cross-page links until a generation-aware design exists); S2 measures the link rule's cost against S1 before S5.
+3. **Decided (D9, chunk 2, plan I2):** in the chunk 2 prototype, `store::budget` sizes the store at guest RAM / 8 in whole 126 MiB regions (1 to 16 regions, capped at a third of host headroom, though the prototype still grants one region when headroom is exhausted) and `machine.shared_code_mib` (`--shared-code`) overrides it in whole regions, while the private driver option (`--code-cache BYTES`; `machine.code_mib` is not a config key) keeps its private meaning until S4b removes the private code row. I2 implements the combined D9 budget across the store, per-vCPU private state, template pool, and answer cap, plus the below-one-region outcome.
+4. **Decided (section 5):** linking stays lazy.

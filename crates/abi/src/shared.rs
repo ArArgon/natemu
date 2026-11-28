@@ -4,7 +4,7 @@
 //!
 //! - [`patchable`]: the word pairs a published (so possibly running) word may be changed between.
 //! - [`Table`]: the shared L2: one word per slot, published by compare-and-swap, never emptied before a flush.
-//! - [`take`]: chunks of the area, by one `fetch_add`.
+//! - [`take`]: chunks of the area, atomically.
 //! - [`clear`], [`bump`], [`label`], [`live`], [`kept`]: a guest-physical page's code generation and the order of a
 //!   write against a mark (plan section 6, review finding B1).
 //! - [`Barrier`]: the stop-the-world flush's request, acknowledgements and away words (plan section 8).
@@ -32,14 +32,21 @@ pub const fn patchable(old: u32, new: u32) -> bool {
     (is_b(old) || old == NOP || is_svc(old)) && (is_b(new) || new == NOP || is_svc(new))
 }
 
-/// A chunk of `chunk` bytes of an area of `limit` bytes whose fill word is `fill`: its offset, or `None` when the area
-/// is exhausted (the fill word then stays beyond the limit until the flush stores 0).
+/// A chunk of `chunk` bytes of an area of `limit` bytes whose fill word is `fill`: its offset, or `None` when the
+/// area is exhausted or `chunk` is zero or exceeds `limit` (on exhaustion `fill` is left unchanged until the flush stores 0).
 pub fn take(fill: &AtomicU64, chunk: u64, limit: u64) -> Option<u64> {
-    if fill.load(SeqCst) > limit - chunk {
-        return None; // (also keeps the word from growing without bound between a full area and its flush)
+    if chunk == 0 {
+        return None;
     }
-    let at = fill.fetch_add(chunk, SeqCst);
-    (at <= limit - chunk).then_some(at)
+    let max_at = limit.checked_sub(chunk)?;
+    let mut at = fill.load(SeqCst);
+    while at <= max_at {
+        match fill.compare_exchange(at, at + chunk, SeqCst, SeqCst) {
+            Ok(_) => return Some(at),
+            Err(now) => at = now,
+        }
+    }
+    None
 }
 
 /// A slot of the shared L2: {record (28 bits: a record offset / 16 in a span of up to 4 GiB, never 0), flush epoch (12
@@ -158,12 +165,18 @@ impl Table<'_> {
     }
 }
 
-/// A write to a page, first step: every vCPU's code bit of the page, cleared at once. Before [`bump`].
+/// Clear every vCPU's code bit of a page at once.
+///
+/// Pre-store writes on read-only shadows (`written`) call [`clear`] before [`bump`]. Post-store rechecks whose store to
+/// RAM has already completed (`rechecked` and windowless host DMA's post-copy recheck) issue `fence(SeqCst)` and call
+/// [`bump`] before [`clear`] (R4) so an adopter that marks between them sees the new generation.
 pub fn clear(mask: &AtomicU64) -> u64 {
     mask.fetch_and(0, SeqCst)
 }
-/// A write to a page, second step: its generation moves, after [`clear`]. Every block placed from the page under an
-/// earlier generation is dead from here on.
+/// Advance a page's code generation so every block placed from it under an earlier generation is dead.
+///
+/// Called after [`clear`] on pre-store writes (`written`), and after `fence(SeqCst)` and before [`clear`] on post-store
+/// rechecks (`rechecked` and windowless host DMA, R4).
 pub fn bump(generation: &AtomicU32) {
     generation.fetch_add(1, SeqCst);
 }
@@ -180,11 +193,12 @@ pub fn live(generation: &AtomicU32, label: u32) -> bool {
 /// adoption (after the generations compared equal): the vCPU's own bit of the page (`own`) is still set, so no write
 /// cleared it since its mark. False: a placer publishes nothing, an adopter does not use the block.
 ///
-/// With [`clear`] before [`bump`] this closes the race of a mark against a write (plan section 6): a store to the page
-/// after a placer read its bytes needs the mask emptied after the placer's mark, by a `clear` X followed by its `bump`.
-/// If X came before this load, it returns false. If after, X's bump follows the placer's [`label`]: the block is not
-/// [`live`]. The check must not come after the publication: an adopter could take the block in between and keep it
-/// (third review, B1).
+/// For pre-store writes (`written`: [`clear`] before [`bump`]), this closes the race of a mark against a write (plan
+/// section 6): a store after a placer read its bytes needs the mask emptied after the placer's mark, by a `clear` X
+/// followed by its `bump`. If X came before this load, it returns false; if after, X's bump follows the placer's
+/// [`label`], so the block is not [`live`]. (Post-store rechecks instead run [`bump`] before [`clear`] after a `SeqCst`
+/// fence so an adopter cannot mark between `clear` and `bump` and accept stale bytes.) The check must not come after
+/// the publication: an adopter could take the block in between and keep it (third review, B1).
 pub fn kept(mask: &AtomicU64, own: u64) -> bool {
     mask.load(SeqCst) & own != 0
 }

@@ -111,10 +111,21 @@ Spec section 6: `diag-badstop` `e02b84ea`, run `20261126-215633-c8dc` on the M4:
 
 Base: M1's commit on `main`. Work line `p2-store`. Behaviour unchanged. Tripwire and smoke per batch (spec 3).
 
-### I1 Primitives (chunk 1)
+### I1 Primitives (chunk 1) — done
 
-- **Work:** merge `shared-code` (it merges cleanly on `b39c4393`).
-- **Tests:** `tools/natemu-test run tests/unit -k rust/all`, the `shared` tests among them.
+- **Work:** merge `shared-code` (`68896964`) onto M1 (`29426291`), reconcile `docs/restructure/shared-code-plan.md`
+  (removing `tail-owned-recovery` draft placeholders, updating chunk 3's tail slot to D8's 64 KiB `TAIL`, noting
+  one-time I4 paired-stop sweeps, updating `P1` refs to `29426291`, marking Questions 1–4 decided per spec §5, and
+  aligning `rechecked` with R4), and apply review fixes to `crates/abi/src/shared.rs` and `crates/abi/src/shared/tests.rs`.
+- **Commits:** merge `76502718` (`Merge shared-code (68896964): I1 store primitives`, zero code conflicts), followed by
+  the review-fix and doc-reconciliation commit on `p2-store`.
+- **Tests:** `tools/natemu-test run tests/unit -k rust/all` (runs `20261127-183458-849b` and `20261127-183819-0134`):
+  `939 passed, 15 skipped, 78 deselected, 1 known-bug-passed` (unrelated `natemu::virtio::block::tests::abandoned_blocked_worker_retains_only_owned_resources_until_it_retires`);
+  all 10 `natemu_abi::shared::tests` passed, with 0 failures.
+- **Review (`gpt-6.2-astra` via `codex exec`):** first pass `REVISE` (4 blocking findings: `take` underflow/wrap on
+  oversized/large chunks, `clear`/`bump` R4 post-store order in comments and `rechecked`, probabilistic 20-try barrier
+  return-check mutation test, and invalid `machine.code_mib` / prototype minimum-region wording); all 4 fixed and
+  re-verified with verdict `APPROVE` (zero blocking findings).
 
 ### I2 Regions, the store's spans and the budget (chunk 2, D8, D9)
 

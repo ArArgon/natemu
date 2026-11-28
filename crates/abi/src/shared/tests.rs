@@ -86,6 +86,31 @@ fn chunks_never_overlap_and_the_area_ends() {
     all.sort();
     assert_eq!(all, (0..1000).map(|i| i * CHUNK).collect::<Vec<_>>());
     assert!(fill.load(SeqCst) <= LIMIT + 4 * CHUNK);
+
+    // Oversized or zero-sized requests leave fill unchanged and return None.
+    let small = AtomicU64::new(0);
+    assert_eq!(take(&small, 64, 63), None);
+    assert_eq!(small.load(SeqCst), 0);
+    assert_eq!(take(&small, 0, 64), None);
+    assert_eq!(small.load(SeqCst), 0);
+
+    // Boundary sizes near 2^63 / u64::MAX never wrap fill across concurrent callers.
+    let half = 1u64 << 63;
+    let big_fill = AtomicU64::new(0);
+    let big_results: [Option<u64>; 2] = thread::scope(|s| {
+        let h0 = s.spawn(|| take(&big_fill, half, half));
+        let h1 = s.spawn(|| take(&big_fill, half, half));
+        [h0.join().unwrap(), h1.join().unwrap()]
+    });
+    assert_eq!(big_results.iter().filter(|r| r.is_some()).count(), 1);
+    assert!(big_results.contains(&Some(0)));
+    assert!(big_results.contains(&None));
+    assert_eq!(big_fill.load(SeqCst), half);
+
+    let max_fill = AtomicU64::new(0);
+    assert_eq!(take(&max_fill, u64::MAX, u64::MAX), Some(0));
+    assert_eq!(take(&max_fill, u64::MAX, u64::MAX), None);
+    assert_eq!(max_fill.load(SeqCst), u64::MAX);
 }
 
 #[test]
@@ -555,9 +580,61 @@ fn the_area_is_never_reset_under_a_vcpu_in_code() {
         assert!(barrier(vcpus, true));
     }
 }
-/// The mutation: a vCPU that does not look at the request when it comes back runs code of a reset area. Shown so the
-/// test above is known to be able to fail.
+/// Deterministic schedule forcing one peer away across a requester's full flush and release before returning.
+fn barrier_return_after_flush(check_on_return: bool) -> bool {
+    let (request, released) = (AtomicU64::new(0), AtomicU64::new(0));
+    let (ack, away) = (words64(2), words64(2));
+    let b = Barrier {
+        request: &request,
+        released: &released,
+        ack: &ack,
+        away: &away,
+    };
+    let (area_epoch, broken) = (AtomicU64::new(0), AtomicBool::new(false));
+    let (peer_away, flush_released) = (AtomicBool::new(false), AtomicBool::new(false));
+    thread::scope(|s| {
+        s.spawn(|| {
+            let mut seen = 0;
+            b.leave(1);
+            peer_away.store(true, SeqCst);
+            while !flush_released.load(SeqCst) {
+                core::hint::spin_loop();
+            }
+            if check_on_return {
+                if let Some(e) = b.back(1, seen) {
+                    b.acknowledge(1, e);
+                    while !b.over(e) {
+                        core::hint::spin_loop();
+                    }
+                    seen = e;
+                }
+            } else {
+                b.away[1].store(0, SeqCst);
+            }
+            if area_epoch.load(SeqCst) != seen {
+                broken.store(true, SeqCst);
+            }
+            b.leave(1);
+        });
+        s.spawn(|| {
+            while !peer_away.load(SeqCst) {
+                core::hint::spin_loop();
+            }
+            assert!(b.ask(0));
+            while !b.stopped(0, 1) {
+                core::hint::spin_loop();
+            }
+            area_epoch.store(1, SeqCst);
+            b.release(1);
+            flush_released.store(true, SeqCst);
+        });
+    });
+    !broken.load(SeqCst)
+}
+/// The mutation: a vCPU that does not look at the request when it comes back runs code of a reset area. Shown
+/// deterministically so the return check is known to fail when skipped.
 #[test]
 fn a_vcpu_that_does_not_check_on_return_is_caught() {
-    assert!((0..20).any(|_| !barrier(4, false)));
+    assert!(barrier_return_after_flush(true));
+    assert!(!barrier_return_after_flush(false));
 }
