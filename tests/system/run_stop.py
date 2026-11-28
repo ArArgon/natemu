@@ -672,6 +672,7 @@ def run_d5_guard(a, host, runtime):
     a.hooks_host = getattr(a, 'hooks_host', None)
     a.hooks_runtime = getattr(a, 'hooks_runtime', None)
     h_host, h_rt = K.hooks_build(a)
+    sp_min_iters, sp_max_iters = 20000, 500000
     sp_p_bytes = P.asm(f'org {p_addr:#x}\njmp {owner:#x}')
     sp_u_body = (f'{_call_reg("warm", owner)}'
                  + '    mov ecx, 16\n.wpl:\n' + _call_reg('wp', p_addr) + '    dec ecx\n    jnz .wpl\n'
@@ -683,7 +684,12 @@ def run_d5_guard(a, host, runtime):
                  + '    pushfq\n    or qword [rsp], 0x13200\n'
                  + '    xor eax, eax\n    mov ax, cs\n    push rax\n'
                  + f'    mov rax, {p_addr:#x}\n    push rax\n    iretq\n.sp_one:\n'
-                 + '    mov ecx, 20000\n.sploop:\n' + _call_reg('sp', p_addr) + '    dec ecx\n    jnz .sploop\n'
+                 + '    xor ecx, ecx\n.sploop:\n' + _call_reg('sp', p_addr)
+                 + '    inc ecx\n'
+                 + f'    cmp ecx, {sp_max_iters}\n    jae .spdone\n'
+                 + f'    cmp ecx, {sp_min_iters}\n    jb .sploop\n'
+                 + f'    cmp qword [{owner_hits:#x}], 1\n    jb .sploop\n'
+                 + '.spdone:\n'
                  + '    cli\n'
                  + f'    mov rax, {sw_exit:#x}\n    jmp rax\n')
     sp_c1 = ('    mov ecx, 0x1b\n    rdmsr\n    or eax, 0xc00\n    wrmsr\n'
