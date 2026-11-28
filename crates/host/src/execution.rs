@@ -1322,7 +1322,7 @@ pub struct K1 {
     #[serde(skip_serializing_if = "u64_zero")]
     dispatch_merged: u64,
     #[serde(skip_serializing_if = "u64s_zero")]
-    probe_return_sample: [u64; 5],
+    probe_return_sample: [u64; 7],
     #[serde(skip_serializing_if = "Option::is_none")]
     region_evidence: Option<K1RegionEvidence>,
 }
@@ -1360,6 +1360,7 @@ struct K1ProbingStub {
     stub_region: u64,
     in_hot_copy: bool,
     hot_continuation_offset: u64,
+    continuation_offset: u64,
 }
 fn u64_zero(v: &u64) -> bool {
     *v == 0
@@ -1921,6 +1922,7 @@ fn region_evidence(area: Area) -> Option<K1RegionEvidence> {
                 stub_region: cache::region(at),
                 in_hot_copy: hot_continuation_offset != 0 && t == hot_continuation_offset,
                 hot_continuation_offset,
+                continuation_offset: admitted - u64::from(b.code),
             });
         }
     }
@@ -5747,7 +5749,8 @@ pub fn run(
         Ok("rep-move") => cache::STOP_TEST_REP_MOVE,
         Ok("rep-svc") => cache::STOP_TEST_REP_SVC,
         Ok("fp-step") => cache::STOP_TEST_FP,
-        Ok(other) => return Err(format!("NATEMU_STOP_TEST={other}: tail, step, x87, flush, rep-entry, rep-move, rep-svc or fp-step")),
+        Ok("spurious") => cache::STOP_TEST_SPURIOUS,
+        Ok(other) => return Err(format!("NATEMU_STOP_TEST={other}: tail, step, x87, flush, rep-entry, rep-move, rep-svc, fp-step or spurious")),
     };
     area.write_record(control + std::mem::offset_of!(cache::Control, stop_test), stop_test);
     area.write_record(

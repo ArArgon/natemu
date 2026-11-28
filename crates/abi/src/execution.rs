@@ -1833,14 +1833,16 @@ pub mod cache {
         pub stop_rounds: u64,
         /// The tail's counters ([`tail`]). Appended.
         pub tails: [u64; tail::COUNTS],
-        /// Block (`block.number + 1`, 0: none) that still owns resident `RFLAGS.RF` (`enter` sets it when `RF=1`).
-        pub rf_entry_block: u64,
+        /// Native PC (`enter` sets it when `RF=1` and `mid_string=0`, cleared after ARM insn #0) still owning `RFLAGS.RF`.
+        pub rf_entry_pc: u64,
         /// Relocated PIC `(origin.number + 1, running_rip)` scheduled by `STOP_TEST_FLUSH`, verified by `aborted()`.
         pub flush_target: [u64; 2],
-        /// `doorbell` merges taken in `at_once` while `stop_wanted != 0` (`Ring::Irq`, e.g. in `DISPATCH`).
+        /// Nonzero while `stop_wanted` came from a `STEP`-block IRQ or `STOP_TEST_FP`/`STOP_TEST_SPURIOUS`.
+        pub step_stop_wanted: u64,
+        /// `doorbell` merges taken in `is_dispatch_pc` while `step_stop_wanted != 0` (`Ring::Irq`).
         pub dispatch_merged: u64,
-        /// First region-3 `PROBES` `into_tail` sample: `[elr, to, tail_va, tail_end, stop_pc]`.
-        pub probe_return_sample: [u64; 5],
+        /// First region-3 `PROBES` `into_tail` sample: `[elr, to, tail_va, tail_end, first_pc, stop_pc, block_rip]`.
+        pub probe_return_sample: [u64; 7],
     }
     /// Minimum non-global CR3 loads before low-CR3 plain links can activate (keeps bare-metal guard tests deterministic).
     pub const LOW_CR3_WARMUP: u64 = 8;
@@ -1980,12 +1982,16 @@ pub mod cache {
     pub const STOP_TEST_REP_SVC: u64 = 7;
     /// Enter with a pending stop and refuse tail copies, including around an actual FP hardware re-run.
     pub const STOP_TEST_FP: u64 = 8;
+    /// Enter with `stop_wanted = 1`; `io-test-hooks` routes SGIs through spurious `1023` -> `resume_interrupted`.
+    pub const STOP_TEST_SPURIOUS: u64 = 9;
     pub const STOP_TEST_STEPS: u64 = 48;
     /// [`Control::stepping`]: a stop test's steps before its doorbell; a stop's fallback (no tail), a doorbell's check at
-    /// every word until one is a boundary; a stop test's check of the tail after its doorbell.
+    /// every word until one is a boundary; a stop test's check of the tail after its doorbell; single ARM step to retire
+    /// `rf_entry_pc` after `IRET` with `RF=1`.
     pub const STEPPING_TEST: u64 = 1;
     pub const STEPPING_STOP: u64 = 2;
     pub const STEPPING_CHECK: u64 = 3;
+    pub const STEPPING_RF: u64 = 4;
     /// [`Control::tails`]'s counters.
     pub mod tail {
         /// Tails built (at a doorbell or a resume), of which at a resume ([`super::Control::rearms`] counts those and the

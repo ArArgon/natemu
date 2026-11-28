@@ -2496,8 +2496,9 @@ unsafe fn enter(s: &mut State, block: &Block) -> ! {
             s.stop_wanted = 1;
         }
     }
-    if cache::control().stop_test == area::STOP_TEST_FP {
+    if matches!(cache::control().stop_test, area::STOP_TEST_FP | area::STOP_TEST_SPURIOUS) {
         s.stop_wanted = 1;
+        cache::control().step_stop_wanted = 1;
     }
     // (The shadow's first word is the one entered: a test entry's too.)
     if s.shadow_entry != 0 {
@@ -2531,7 +2532,7 @@ unsafe fn enter(s: &mut State, block: &Block) -> ! {
         select_guest_space(s);
         // Shared-code plan chunk 3, the stop tests ([`area::STOP_TEST_TAIL`]): this round's steps before its doorbell.
         let c = cache::control();
-        c.rf_entry_block = if s.cpu.rflags & RFLAGS_RF != 0 { u64::from(block.number) + 1 } else { 0 };
+        c.rf_entry_pc = if s.cpu.rflags & RFLAGS_RF != 0 && s.mid_string == 0 { pc } else { 0 };
         let scheduled = match c.stop_test {
             area::STOP_TEST_TAIL | area::STOP_TEST_STEP | area::STOP_TEST_X87 => true,
             area::STOP_TEST_FLUSH => c.tails[tail::FLUSH_AT_ABORT] == 0,
@@ -2540,6 +2541,10 @@ unsafe fn enter(s: &mut State, block: &Block) -> ! {
         let step = if scheduled {
             c.stop_rounds += 1;
             (c.stepping, c.step_left) = (area::STEPPING_TEST, 1 + c.stop_rounds % area::STOP_TEST_STEPS);
+            step_ss(true);
+            SPSR_SS | SPSR_I
+        } else if c.rf_entry_pc != 0 {
+            (c.stepping, c.step_left) = (area::STEPPING_RF, 1);
             step_ss(true);
             SPSR_SS | SPSR_I
         } else {
@@ -2786,6 +2791,52 @@ unsafe fn resume(s: &State, frame: *mut NativeFrame, pc: u64, spsr: u64) -> ! {
     crate::perf::enter(crate::perf::GUEST);
     unsafe { resume_exception(frame, pc, spsr, alignment_check(&s.cpu)) }
 }
+/// Completes a boundary stop at `DISPATCH` (`is_dispatch`) or at a block guard/entry (`!is_dispatch`), clearing
+/// `STEPPING_*` debug step state, banking `frame`, retiring `RF`, and taking any wanted stop before `dispatch`.
+unsafe fn resume_boundary(
+    mut s: State,
+    frame: &NativeFrame,
+    elr: u64,
+    rip: u64,
+    is_dispatch: bool,
+) -> ! {
+    let c = cache::control();
+    (c.stepping, c.step_left) = (0, 0);
+    step_ss(false);
+    bank(&mut s.cpu, frame, frame.nzcv, true);
+    s.cpu.rip = rip;
+    completed(&mut s);
+    if s.stop_wanted != 0 {
+        s.stop_wanted = 0;
+        taken(&mut s);
+        if is_dispatch {
+            s.stops_dispatch += 1;
+            if elr >= cache::CODE_VA + area::REGION_BYTES {
+                cache::control().irq_dispatch_sample = [elr, s.cpu.rip, s.stops_dispatch];
+            }
+        } else {
+            s.stops_entry += 1;
+        }
+    }
+    unsafe { dispatch(&mut s) }
+}
+/// Target guest RIP for an entry stop at `elr` in `b`, plus the PIC entry slot index (`0..=2`) if `b` is shared.
+fn entered_rip(frame: &NativeFrame, b: &Block, elr: u64) -> (u64, Option<usize>) {
+    if b.flags & cache::PIC != 0 && [b.full_entry(), b.code_va(), b.entry()].contains(&elr) {
+        let word = [b.full_entry(), b.code_va(), b.entry()]
+            .iter()
+            .position(|&e| e == elr)
+            .unwrap_or(2);
+        let rip = match word {
+            0 => frame.x[0],
+            1 => frame.x[0] & !0xfff | b.rip & 0xfff,
+            _ => cache::running_rip(b),
+        };
+        (rip, Some(word))
+    } else {
+        (b.rip, None)
+    }
+}
 /// Resumes generated code at `elr` after an interrupt that asks nothing of it (a spurious INTID, a sample bell), from the
 /// captured frame. A stop still wanted is kept as [`resume`] keeps it: dispatcher and guard-stub boundaries stop at once
 /// (just as in `doorbell`, without counting `merged` since no IRQ was counted); otherwise the block at `probe_returns_to`
@@ -2794,29 +2845,12 @@ unsafe fn resume_interrupted(s: &State, frame: &NativeFrame, elr: u64, spsr: u64
     let mut elr = elr;
     if s.stop_wanted != 0 {
         if cache::is_dispatch_pc(elr) {
-            let mut s = *s;
-            bank(&mut s.cpu, frame, frame.nzcv, true);
-            s.cpu.rip = frame.x[0];
-            s.stop_wanted = 0;
-            taken(&mut s);
-            completed(&mut s);
-            s.stops_dispatch += 1;
-            if elr >= cache::CODE_VA + area::REGION_BYTES {
-                cache::control().irq_dispatch_sample = [elr, s.cpu.rip, s.stops_dispatch];
-            }
-            unsafe { dispatch(&mut s) }
+            unsafe { resume_boundary(*s, frame, elr, frame.x[0], true) }
         }
         let pc = probe_returns_to(frame, elr);
         let Some(b) = cache::block_at(pc) else { halt(s, stop::BAD_STOP) };
         if pc == elr && b.flags & cache::GUARDED != 0 && elr >= b.guard_entry() && elr < b.code_va() {
-            let mut s = *s;
-            bank(&mut s.cpu, frame, frame.nzcv, true);
-            s.cpu.rip = b.rip;
-            completed(&mut s);
-            s.stop_wanted = 0;
-            taken(&mut s);
-            s.stops_entry += 1;
-            unsafe { dispatch(&mut s) }
+            unsafe { resume_boundary(*s, frame, elr, b.rip, false) }
         }
         cache::control().rearms += 1;
         if b.flags & (cache::TAIL_FLAG | cache::STEP) == 0 {
@@ -2870,7 +2904,7 @@ unsafe fn into_tail(f: *mut NativeFrame, elr: u64, pc: u64, b: &Block, t: &Block
             if area::region(elr - cache::CODE_VA) == 3 {
                 let c = cache::control();
                 if c.probe_return_sample[0] == 0 {
-                    c.probe_return_sample = [elr, to, t.code_va(), t.code_va() + u64::from(t.code_size), 0];
+                    c.probe_return_sample = [elr, to, t.code_va(), t.code_va() + u64::from(t.code_size), 0, 0, b.rip];
                 }
             }
         }
@@ -2952,12 +2986,43 @@ fn step_end(spsr: u64) -> u64 {
 /// second doorbell; the stop's fallback's doorbell at that word ([`step_stop`]).
 #[inline(never)]
 unsafe fn step_taken(frame: &NativeFrame, elr: u64, spsr: u64) -> ! {
-    let (stepping, test, left) = {
+    let (prev_rf_pc, stepping, test, left) = {
         let c = cache::control();
-        (c.stepping, c.stop_test, c.step_left)
+        let prev = c.rf_entry_pc;
+        c.rf_entry_pc = 0;
+        (prev, c.stepping, c.stop_test, c.step_left)
     };
     let spsr = spsr & !(SPSR_SS | SPSR_I);
     let s = unsafe { load() };
+    if stepping == area::STEPPING_RF {
+        if cache::is_dispatch_pc(elr) {
+            unsafe { resume_boundary(s, frame, elr, frame.x[0], true) }
+        }
+        if let Some(b) = cache::block_at(elr) {
+            let in_guard = b.flags & cache::GUARDED != 0 && elr >= b.guard_entry() && elr < b.code_va();
+            if in_guard {
+                unsafe { resume_boundary(s, frame, elr, b.rip, false) }
+            }
+            let at_entry = elr == b.entry() || (b.flags & cache::PIC != 0 && elr < b.entry() && elr >= b.full_entry());
+            if at_entry {
+                let pic_prologue = b.flags & cache::PIC != 0
+                    && prev_rf_pc != 0
+                    && prev_rf_pc >= b.full_entry()
+                    && prev_rf_pc < elr
+                    && elr <= b.entry();
+                if pic_prologue {
+                    cache::control().rf_entry_pc = elr;
+                    unsafe { step_from_frame(&s, &raw const (*shared()).captured, elr, spsr) }
+                }
+                let (rip, _) = entered_rip(frame, b, elr);
+                unsafe { resume_boundary(s, frame, elr, rip, false) }
+            }
+        }
+        let c = cache::control();
+        (c.stepping, c.step_left) = (0, 0);
+        step_ss(false);
+        unsafe { resume(&s, &raw mut (*shared()).captured, elr, spsr) }
+    }
     let again = || -> ! { unsafe { step_from_frame(&s, &raw const (*shared()).captured, elr, spsr) } };
     match stepping {
         area::STEPPING_TEST if test == area::STOP_TEST_X87 => {
@@ -2994,6 +3059,14 @@ unsafe fn step_taken(frame: &NativeFrame, elr: u64, spsr: u64) -> ! {
                 let mut s = s;
                 s.native = [elr, probe_returns_to(frame, elr), 1];
                 halt(&s, stop::BAD_STOP)
+            }
+            let c = cache::control();
+            if c.probe_return_sample[2] != 0
+                && c.probe_return_sample[4] == 0
+                && elr >= c.probe_return_sample[2]
+                && elr < c.probe_return_sample[3]
+            {
+                c.probe_return_sample[4] = elr;
             }
             match left {
                 0 => again(),
@@ -3035,6 +3108,9 @@ fn served(s: &mut State) {
 }
 fn taken(s: &mut State) {
     s.stops += 1;
+    let c = cache::control();
+    c.step_stop_wanted = 0;
+    c.rf_entry_pc = 0;
     unsafe { asm!("mrs {0}, cntvct_el0", out(reg) s.stop_ticks) };
 }
 
@@ -3049,6 +3125,14 @@ unsafe fn interrupted(frame: &NativeFrame) -> ! {
              i = out(reg) intid, t0 = out(reg) t0, elr = out(reg) elr, spsr = out(reg) spsr);
     }
     let mut s = unsafe { load() };
+    #[cfg(feature = "io-test-hooks")]
+    let intid = if intid < 16 && cache::control().stop_test == area::STOP_TEST_SPURIOUS {
+        // Test-only hook: exercise `resume_interrupted` on spurious INTID >= 1020 with a pending stop.
+        unsafe { asm!("msr S3_0_C12_C12_1, {i}", "isb", i = in(reg) intid) }; // ICC_EOIR1_EL1
+        1023
+    } else {
+        intid
+    };
     // A spurious INTID (1020-1023) is neither ended nor counted: generated code resumes (a stop still wanted is kept).
     if intid >= 1020 {
         unsafe { resume_interrupted(&s, frame, elr, spsr) }
@@ -3104,7 +3188,6 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring:
     let at_once = |mut s: State, rip: u64| -> State {
         if ring == Ring::Irq && s.stop_wanted != 0 {
             s.merged += 1;
-            cache::control().dispatch_merged += 1;
         }
         bank(&mut s.cpu, frame, frame.nzcv, true);
         s.cpu.rip = rip;
@@ -3115,6 +3198,9 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring:
     #[cfg(feature = "io-test-hooks")]
     let guard_test = ring == Ring::Irq && guard_stop::interrupt(&s, s.native[0], elr);
     if cache::is_dispatch_pc(elr) {
+        if ring == Ring::Irq && s.stop_wanted != 0 && cache::control().step_stop_wanted != 0 {
+            cache::control().dispatch_merged += 1;
+        }
         let mut s = at_once(s, frame.x[0]);
         completed(&mut s); // a block exited into the dispatcher
         s.stops_dispatch += 1;
@@ -3148,19 +3234,22 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring:
             resume_exception(&raw const (*shared()).captured, elr, spsr, alignment_check(&s.cpu))
         }
     };
-    let want = |s: &mut State| {
+    let want = |s: &mut State, step_block: bool| {
         if s.stop_wanted != 0 {
             s.merged += 1;
         } else {
             s.arms += 1;
             s.stop_wanted = 1;
+            if ring == Ring::Irq && step_block {
+                cache::control().step_stop_wanted = 1;
+            }
         }
     };
     // A second doorbell in the tail (shared-code plan section 5): the PC is already in it; nothing is built. (The stop
     // test checks every word on to the stop.)
     if b.flags & cache::TAIL_FLAG != 0 {
         cache::control().tails[tail::IN_TAIL] += 1;
-        want(&mut s);
+        want(&mut s, false);
         if test {
             let c = cache::control();
             (c.stepping, c.step_left) = (area::STEPPING_CHECK, 0);
@@ -3186,17 +3275,8 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring:
     // the shadow was cleared at that entry, so the event is taken after at least one more instruction.
     // PIC study: a shared translation's full entry (its `and`, x0 = the address; its `str`, x0 = the page base) is its first
     // word too, and at its body entry the page base is in the slot: the stop is at the address entered.
-    let mut entered = b.rip;
-    if b.flags & cache::PIC != 0 && [b.full_entry(), b.code_va(), b.entry()].contains(&elr) {
-        let word = [b.full_entry(), b.code_va(), b.entry()]
-            .iter()
-            .position(|&e| e == elr)
-            .unwrap_or(2);
-        entered = match word {
-            0 => frame.x[0],
-            1 => frame.x[0] & !0xfff | b.rip & 0xfff,
-            _ => cache::running_rip(b),
-        };
+    let (entered, pic_word) = entered_rip(frame, b, elr);
+    if let Some(word) = pic_word {
         cache::control().pic_counts[natemu_abi::pic::count::ENTRY_STOPS + word] += 1;
     }
     // D6: an interrupt shadow blocks stops across every word of a shared PIC entry (`full_entry()..=entry()`),
@@ -3210,17 +3290,18 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring:
                 && elr <= b.entry()));
     // (Frame-keyed plan 8.2, D5: a guarded block's stub is before its first word: nothing of it ran, the RIP is its own.)
     let in_guard = b.flags & cache::GUARDED != 0 && elr >= b.guard_entry() && elr < b.code_va();
-    let linked_entry = elr == b.entry()
+    let at_entry = elr == b.entry() || (b.flags & cache::PIC != 0 && elr < b.entry() && elr >= b.full_entry());
+    let linked_entry = at_entry
+        && s.mid_string == 0
         && s.cpu.rflags & RFLAGS_RF != 0
-        && u64::from(b.number) + 1 != cache::control().rf_entry_block;
+        && elr != cache::control().rf_entry_pc;
     if in_guard
-        || ((elr == b.entry()
-            || (b.flags & cache::PIC != 0 && elr < b.entry() && elr >= b.full_entry()))
+        || (at_entry
             && (b.flags & cache::STEP != 0 || (!b.starts_with_rep() && !shadowed_entry)))
     {
         let mut s = at_once(s, entered);
         if in_guard || linked_entry {
-            // A cross-page link / L1 entry enters the guard or body after its predecessor retired: clear stale RF.
+            // A cross-page link, L1/self-link, or PIC entry after predecessor retirement: clear stale RF.
             completed(&mut s);
         }
         s.stops_entry += 1;
@@ -3238,7 +3319,7 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring:
     }
     // (A fallback step's stop is wanted already: its first doorbell's.)
     if ring != Ring::Step {
-        want(&mut s);
+        want(&mut s, b.flags & cache::STEP != 0);
     }
     // The step block: its every exit enters the resident ([`cache::place_step`]), which serves the stop.
     if b.flags & cache::STEP != 0 {
@@ -3344,9 +3425,11 @@ unsafe fn stop_at_exit(mut s: State, frame: &NativeFrame, b: &Block, offset: u64
     let c = cache::control();
     if b.flags & cache::TAIL_FLAG != 0
         && b.code_va() == c.probe_return_sample[2]
-        && c.probe_return_sample[4] == 0
+        && b.rip == c.probe_return_sample[6]
+        && c.probe_return_sample[4] != 0
+        && c.probe_return_sample[5] == 0
     {
-        c.probe_return_sample[4] = b.code_va() + offset;
+        c.probe_return_sample[5] = b.code_va() + offset;
     }
     s.stop_wanted = 0;
     s.stops_exit += 1;
