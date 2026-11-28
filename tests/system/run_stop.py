@@ -376,35 +376,70 @@ def run_d6_shadow(a, host, runtime):
 
     # Sub-case 4: doorbell in a 32-bit `X87GUESS` block builds a relocated tail, then `X87GUESS` traps inside the tail
     # (`x87_guess_miss` must retire `tail_origin` rather than calling `discard` on `TAIL_RECORD`).
-    xg_rounds = 16
+    # Keep `stop_rounds == 8` on the 1-instruction `mov gs, eax` block (no doorbell fires on `% 8 == 0`, so
+    # `tails[DEAD] == 0`), use `add eax, 1` (not elided `nop`s) so the doorbell enters the tail before `fadd`,
+    # and assert `tails[STOPS] < tails[BUILT]` and `invalidations == 1` so `origin` retirement from inside the
+    # relocated tail is proved without any `STOP_TEST_TAIL` invalidation.
+    xg_rounds = 2
+    xg_blk = compat.U
+    xg_warmed = xg_blk + 0x100
     xg_user = (
-        '    fninit\n    fld1\n    fld1\n    mov ebp, .xg_warmed\n    jmp .xg_blk\n.xg_warmed:\n'
-        f'    mov ecx, {xg_rounds}\n    xor edi, edi\n.xg_loop:\n'
-        '    fninit\n    fld1\n    fld1\n    fld1\n    mov ebp, .xg_next\n    jmp .xg_blk\n.xg_next:\n'
-        '    dec ecx\n    jnz .xg_loop\n    cli\n    int 0x80\n'
-        '    times 0x400 - ($ - $$) nop\n.xg_blk:\n'
-        + ('    nop\n' * 24)
+        '    add eax, 1\n' * 18
         + '    fadd st0, st1\n    fstp st0\n    inc edi\n    jmp ebp\n'
+        + '    times 0x100 - ($ - $$) nop\n.xg_warmed:\n'
+        + '    mov ecx, ' + str(xg_rounds) + '\n'
+        + '    xor edi, edi\n.xg_loop:\n'
+        + '    jmp .xg_warmed2\n'
+        + '    times 0x140 - ($ - $$) nop\n.xg_warmed2:\n'
+        + '    fninit\n    fld1\n    fld1\n    fld1\n    mov ebp, .xg_next\n'
+        + f'    jmp {xg_blk:#x}\n.xg_next:\n'
+        + '    dec ecx\n    jnz .xg_loop\n'
+        + '    cli\n    int 0x80\n'
     )
+    xg_v128 = P.SYS_CODE(0) + 2
+    xg_gate = (
+        (xg_v128 & 0xffff).to_bytes(2, 'little')
+        + (0x08).to_bytes(2, 'little')
+        + (0xee00).to_bytes(2, 'little')
+        + ((xg_v128 >> 16) & 0xffff).to_bytes(2, 'little')
+        + ((xg_v128 >> 32) & 0xffffffff).to_bytes(4, 'little')
+        + (0).to_bytes(4, 'little')
+    )
+    xg_idtr = (0x80 * 16 + 15).to_bytes(2, 'little') + compat.IDT.to_bytes(8, 'little')
     xg_body = (
-        '    cli\n'
-        + compat.ENTER(flags=0x3002)
-        + compat.handlers()
+        'bits 64\n    jmp short .xg_start\n    jmp short .v128\n.xg_start:\n'
+        f'    mov rax, {P.SYS_T(0, 0):#x}\n    mov cr3, rax\n'
+        f'    lgdt [{compat.F["p"]:#x}]\n    mov eax, 0x70\n    ltr ax\n    lidt [{compat.IDTR:#x}]\n'
+        + '    fninit\n    fld1\n    fld1\n'
+        + compat.ENTER(f'    mov ebp, {xg_warmed:#x}\n', flags=0x3002)
+        + '.v128:\n    add rsp, 40\n'
     )
-    xg_prog = compat.program('d6-tail-x87-guess', xg_body, xg_user,
-                             [dict(P.zero(d + P.SAVE, 8), capture=False)], log=0x1000)
+    xg_mem = compat.S.memory(0, 1, gdt=compat.gdt()) + [
+        {'addr': f'0x{compat.U:x}', 'data': compat.user32(xg_user).hex()},
+        dict(P.zero(compat.IDT, 0x810), capture=False),
+        {'addr': f'0x{compat.IDT + 16 * 0x80:x}', 'data': xg_gate.hex(), 'capture': False},
+        {'addr': f'0x{compat.IDTR:x}', 'data': xg_idtr.hex(), 'capture': False},
+    ]
+    xg_prog = {
+        'format': 'natemu-smp-v1', 'name': 'd6-tail-x87-guess', 'ncpu': 1, 'system': True, 'cpu': compat.CPU,
+        'bodies': [P.body(P.SYS_CODE(0), xg_body)],
+        'cpus': [dict(P.cpu(0, P.SYS_CODE(0)), cpl=0)],
+        'memory': xg_mem, 'params': {},
+    }
     cpus, problems = _run_driver(host, runtime, a.fexc, xg_prog, a.out / 'd6' / 'tail-x87-guess',
                                  env=_clean_env(NATEMU_PIC='off', NATEMU_STOP_TEST='tail'))
     if cpus:
         c = cpus[0]
         rdi = smp.num(c['gpr'][P.REGS.index('rdi')])
+        tails = c['stats']['k1']['tail']
         if rdi != xg_rounds:
             problems.append(f'rdi={rdi}, want {xg_rounds}')
-        if c['stats']['invalidations'] < 1:
-            problems.append(f"invalidations={c['stats']['invalidations']}, want >= 1 (x87_guess_miss in relocated tail)")
-        tails = c['stats']['k1']['tail']
-        if tails[BUILT] < 1 or tails[REFUSED] != 0:
-            problems.append(f'tail built={tails[BUILT]} refused={tails[REFUSED]}, want >= 1 and 0')
+        if c['stats']['invalidations'] != 1:
+            problems.append(f"invalidations={c['stats']['invalidations']}, want 1 (x87_guess_miss in relocated tail)")
+        if tails[DEAD] != 0:
+            problems.append(f'tail[DEAD]={tails[DEAD]}, want 0')
+        if tails[BUILT] < 1 or tails[STOPS] >= tails[BUILT] or tails[REFUSED] != 0:
+            problems.append(f'tail built={tails[BUILT]} stops={tails[STOPS]} refused={tails[REFUSED]}, want >= 1, stops < built, and 0')
     print(f"d6/tail-x87-guess: {'FAIL ' + '; '.join(problems) if problems else 'ok'}", flush=True)
     failures += [f'tail-x87-guess: {p}' for p in problems]
     return failures

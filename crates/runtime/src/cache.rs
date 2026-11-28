@@ -713,7 +713,8 @@ fn on_linear_page(page: u64, mut f: impl FnMut(u32)) {
 /// Puts block `id`, just made current by a revalidation, back on each linear chain a walk dropped it from ([`OFF0`],
 /// [`OFF1`]; [`on_linear_page`]), at the bucket's head. The bit guards the push: a block pushed onto a chain it is on would
 /// make a cycle.
-fn relist(id: u32) {
+#[cfg_attr(not(feature = "perf"), allow(unused_variables))]
+fn relist_inner(id: u32, count: bool) {
     let b = unsafe { &mut *block_ptr_by_id(id) };
     let pages = lpages(b);
     for (k, off) in [OFF0, OFF1].into_iter().enumerate() {
@@ -723,11 +724,18 @@ fn relist(id: u32) {
             unsafe { lhead(h).write(id) };
             b.flags &= !off;
             #[cfg(feature = "perf")]
-            {
+            if count {
                 control().relisted += 1;
             }
         }
     }
+}
+fn relist(id: u32) {
+    relist_inner(id, true);
+}
+/// Inserts newly ready block `id` onto its linear chains without counting a revalidation relist.
+fn insert_linear(id: u32) {
+    relist_inner(id, false);
 }
 /// `link-check` builds, after every INVLPG or #PF cut and at the start and end of every TLB flush: the linear chains hold
 /// exactly the (block, chain) pairs whose [`OFF0`]/[`OFF1`] bit is clear (dead blocks included, translations never), each
@@ -1219,14 +1227,19 @@ pub fn current_at(rip: u64, context: u64) -> Option<&'static Block> {
     }
     None
 }
-/// Relinks any suspended inbound links into `b` if `b` is already current (non-`pic-count`).
-pub fn relink_if_suspended(b: &Block) {
+/// Relinks any suspended inbound links into `id` if it is already current (non-`pic-count`) and returns its `&Block`.
+pub fn relink_if_suspended(id: u32) -> &'static Block {
     #[cfg(not(feature = "pic-count"))]
-    if b.inbound != 0 && control().links_susp != 0 {
-        relink(id_of(b), b.flags & GLOBAL != 0);
+    {
+        let (has_inbound, global) = {
+            let b = block_by_id(id);
+            (b.inbound != 0, b.flags & GLOBAL != 0)
+        };
+        if has_inbound && control().links_susp != 0 {
+            relink(id, global);
+        }
     }
-    #[cfg(feature = "pic-count")]
-    let _ = b;
+    block_by_id(id)
 }
 /// Diagnostics only (`perf` accounting; `pic-count` miss split): walk-free lookup of a ready, live block for
 /// `(rip, context)`, checking `current_at`, then `SYS_L2`, then backwards `INDEX` scan on `pic-count` or `sys_l2_dropped`.
@@ -1347,6 +1360,7 @@ pub fn lookup(
     let (id, flags1) = found?;
     let b = block_by_id(id);
     if !current(b) {
+        let _rp = crate::perf::enter(crate::perf::REVALIDATE);
         let c = control();
         let was_global = b.flags & GLOBAL != 0;
         let second = flags1.unwrap_or(GLOBAL);
@@ -1373,9 +1387,13 @@ pub fn lookup(
             relink(id, was_global);
         }
         #[cfg(feature = "pic-count")]
-        if user(b.context) {
-            frame_met(block_by_id(id));
+        {
+            let fresh = block_by_id(id);
+            if user(fresh.context) {
+                frame_met(fresh);
+            }
         }
+        crate::perf::leave(_rp);
     }
     Some(block_by_id(id))
 }
@@ -1626,7 +1644,7 @@ fn publish_id(
         },
         |ready_id| {
             if block_by_id(ready_id).flags & TRANSLATION == 0 {
-                relist(ready_id);
+                insert_linear(ready_id);
             }
         },
         |loser_id| {
@@ -2915,7 +2933,7 @@ pub fn place_interpreted(linear: u64, key: u64, i: &Insn) -> Option<()> {
     };
     let id = unsafe { file_unready(record, (i as *const Insn).cast(), size_of::<Insn>(), 0)? };
     unsafe { crate::cache_s1::store_ready(block_ptr_by_id(id)) };
-    relist(id);
+    insert_linear(id);
     let mask = area::INTERP_L2_ENTRIES - 1;
     let mut idx = interp_hash(linear, key);
     while unsafe { interp_l2(idx).read()[1] } != 0 {
@@ -3673,7 +3691,8 @@ pub fn link(
                         let r = unsafe { record(idx as usize).read() };
                         r.target & area::CHECKED == 0 && {
                             let t = block_by_id(r.target);
-                            t.flags & DEAD == 0
+                            state_acquire(t) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
+                                && t.flags & DEAD == 0
                                 && t.rip == p.target
                                 && t.context == source.context
                                 && area::region(u64::from(t.code)) == area::region(u64::from(source.code))

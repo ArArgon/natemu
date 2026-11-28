@@ -8491,16 +8491,22 @@ mod tests {
                 cache::BLOCK_UNREADY,
             ),
         );
+        let trans_slots: Vec<AtomicU64> = (0..64).map(|_| AtomicU64::new(0)).collect();
         {
-            let table = Table {
+            let exec_table = Table {
                 slots: &slots,
                 epoch: shared_epoch,
                 window: 64,
             };
-            for id in [cross_exec, cross_trans] {
+            let trans_table = Table {
+                slots: &trans_slots,
+                epoch: shared_epoch,
+                window: 64,
+            };
+            for (table, id) in [(&exec_table, cross_exec), (&trans_table, cross_trans)] {
                 assert_eq!(
                     publish_record(
-                        &table,
+                        table,
                         block_by_id,
                         block_ptr_by_id,
                         &gens,
@@ -8522,7 +8528,7 @@ mod tests {
             gens[roll_page].store(u32::MAX, SeqCst);
             assert_eq!(
                 find_executable(
-                    &table,
+                    &exec_table,
                     block_by_id,
                     cross_rip,
                     gpa_a,
@@ -8545,7 +8551,7 @@ mod tests {
             gens[roll_page].store(u32::MAX, SeqCst);
             assert_eq!(
                 find_template(
-                    &table,
+                    &trans_table,
                     block_by_id,
                     0x0000_0000_3333_0ff8,
                     gpa_a,

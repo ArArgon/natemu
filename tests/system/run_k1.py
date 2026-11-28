@@ -944,7 +944,7 @@ PAGE_VALUES = {
 #   each fetched (placed or revalidated) while the PTE is changed and the old translation not yet dropped: one frame disagreement per
 #   such fetch (a TLB entry keeps serving until the INVLPG or the flush). `mixed-g1`: a global page mapped to other frames in A and B
 #   is served from the global record across the CR3 load (SDM 4.10.4.1), the walk finds B's frame.
-PAGE_DISAGREE = {'page-check-keep': (2, None), 'local-gpa': (1, 2), 'pf-fetch': (1, 1), 'self-invlpg': (2, 2), 'self-pge': (6, 6), 'mixed-g1': (3, 3)}
+PAGE_DISAGREE = {'page-check-keep': (2, None), 'local-gpa': (1, 2), 'pf-fetch': (1, 1), 'self-invlpg': (2, 2), 'self-pge': (6, 6), 'mixed-g1': (2, 2)}
 PAGE_COUNTS = {
     'page-share': {'hit_4k[0]': (2, None), 'records': (4, None)},
     'page-check-keep': {'disagree_frame': (2, 2), 'disagree_flags': (0, 0), 'disagree_fault': (0, 0)},
@@ -1806,9 +1806,13 @@ def relink_bodies(k, i, n):
         # J1's new block runs; the program ends in B with records suspended.
         'relink-dead-source': (cr3(0) + both('r8') + cr3(1) + both('r9') + f'    mov byte [{d + RJ1 + 1:#x}], 2\n' + cr3(0) + set_(d + RJ2, 'r10')
                                + set_(d + RJ1, 'r12') + cr3(1) + RELINK_END),
-        # J linked into Y1 (A, F1), then Y2 (B, F2); back in A V's PTE is F2 with no INVLPG: J runs Y2 (relinked); the PTE back to F1 with no INVLPG,
-        # and a new site K reaches V: Y1 is revalidated while J -> Y2 is live: J's suspended record for Y1 must be dropped, not patched over it.
-        'relink-stale': upto_y2 + put(d + F1) + set_(d + RJ2, 'r12') + RELINK_END,
+        # Y1 (A, F1, global) linked from J and K (`TLB`); global flush (`pge(False)`) suspends both.
+        # In B (`F2`, non-global, checked link), J links to Y2 (`!unlinked(J)`). Back in A (`pge(True)`),
+        # Y2 is non-current while J -> Y2 stays checked; K reaches V, revalidates Y1 (relinking K -> Y1),
+        # and J's suspended record for Y1 is dropped (`relink_dropped >= 1`), not patched over J -> Y2.
+        'relink-stale': (pge(True) + cr3(0) + set_(d + RJ1, 'r8') + set_(d + RJ2, 'r12')
+                         + pge(False) + cr3(1) + set_(d + RJ1, 'r9')
+                         + cr3(0) + pge(True) + set_(d + RJ2, 'r12') + set_(d + RJ1, 'r10') + RELINK_END),
         # The same up to J -> Y2: the end state holds J's suspended record for Y1 and the live one for Y2 (one word).
         'relink-held': upto_y2 + RELINK_END,
         # PGE off: J -> Y (non-global); V's PTE gets G and PGE goes on (a global flush: the link suspended); J again: Y is revalidated global, its
@@ -1865,6 +1869,8 @@ def relink_tables(name, i):
     d = P.SYS_D(i)
     if name == 'relink-global-many':
         return {d: (d + F1) | P.LEAF | G}, {}
+    if name == 'relink-stale':
+        return {d: (d + F1) | P.LEAF | G}, {}
     if name != 'relink-many' and name not in RELINK_ROT:
         return {}, {}
     g = (d + RW) | P.LEAF | G
@@ -1876,7 +1882,7 @@ RELINK_VALUES = {
     'cr3-relink': lambda i, k: {'r8': {2 * k}, 'r9': {4 * k}},
     'relink-smc': {'r8': {2}, 'r9': {4}, 'r10': {3}, 'r12': {3}},
     'relink-dead-source': {'r8': {2}, 'r9': {4}, 'r10': {1}, 'r12': {1}, 'rbp': {2}},
-    'relink-stale': {'r8': {1}, 'r9': {2}, 'r10': {2}, 'r12': {1, 2}},
+    'relink-stale': {'r8': {1}, 'r9': {2}, 'r10': {1}, 'r12': {1}},
     'relink-held': {'r8': {1}, 'r9': {2}, 'r10': {2}},
     'relink-global': {'r8': {1}, 'r9': {1}, 'r10': {1}},
     'relink-invlpg': {'r8': {2}, 'r9': {4}, 'r10': {1}, 'r12': {1}},
@@ -1942,6 +1948,8 @@ EITHER = {
 
 def program(name, n, k):
     out = {'format': 'natemu-smp-v1', 'name': f'k1-{name}@{n}', 'ncpu': n, 'system': True, 'bodies': [], 'cpus': [], 'memory': [], 'params': {}}
+    if name == 'relink-stale':
+        out['link_form'] = ''
     for i in range(n):
         d = P.SYS_D(i)
         a = {d: (d + F1) | P.LEAF | (0x100 if name in ('global', 'place-global', 'local-write', 'page-global', 'pf-relist-global', 'link-two-forms') else 0), d + 0x4000: (d + XA) | P.LEAF}

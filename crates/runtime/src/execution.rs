@@ -346,8 +346,8 @@ unsafe fn find_from(
         let found = if s.cpu.rip == s.stop_at {
             None
         } else if let Some(b) = cache::current_at(s.cpu.rip, context) {
-            cache::relink_if_suspended(b);
-            Some(b)
+            let id = cache::id_of(b);
+            Some(cache::relink_if_suspended(id))
         } else {
             #[cfg(feature = "page-study")]
             let run_lookup = match walks.peek_first_study(s, s.cpu.rip) {
@@ -408,25 +408,37 @@ unsafe fn find_from(
                 };
                 match outcome {
                     ReuseOutcome::Ready(copy) => {
-                        if copy.flags & cache::TRANSLATION != 0 {
-                            if !entered_shared(s, copy, missed) {
-                                return None;
-                            }
+                        let copy_id = cache::id_of(copy);
+                        let shared = copy.flags & cache::TRANSLATION != 0;
+                        if shared && !entered_shared(s, copy_id, missed) {
+                            return None;
                         }
                         if cache::control().reuse == cache::REUSE_CHECK {
-                            let shared = copy.flags & cache::TRANSLATION != 0;
-                            if !(shared && cache::entry_checked(copy, s.cpu.rip)) {
-                                let virtual_instance =
-                                    shared.then(|| cache::virtual_instance(copy, s.cpu.rip, s.source_gpa, walked(s)));
-                                if !unsafe { checked(s, virtual_instance.as_ref().unwrap_or(copy)) } {
+                            let target = {
+                                let copy = cache::block_by_id(copy_id);
+                                if shared && cache::entry_checked(copy, s.cpu.rip) {
+                                    None
+                                } else if shared {
+                                    Some(CheckedTarget::Virtual(cache::virtual_instance(
+                                        copy,
+                                        s.cpu.rip,
+                                        s.source_gpa,
+                                        walked(s),
+                                    )))
+                                } else {
+                                    Some(CheckedTarget::Arena(copy_id))
+                                }
+                            };
+                            if let Some(target) = target {
+                                if !unsafe { checked(s, target) } {
                                     return None;
                                 }
                                 if shared {
-                                    cache::note_checked(copy, s.cpu.rip);
+                                    cache::note_checked(cache::block_by_id(copy_id), s.cpu.rip);
                                 }
                             }
                         }
-                        copy
+                        cache::block_by_id(copy_id)
                     }
                     ReuseOutcome::StaleOrFlushed => return None,
                     ReuseOutcome::Full => {
@@ -718,12 +730,15 @@ fn debug_exception(s: &mut State, hits: u64, event: Event) {
     deliver(s, event);
 }
 
-/// Frame-keyed plan step 1b: shared translation `t` entered at `s.cpu.rip` with no record.
-fn entered_shared(s: &mut State, t: &Block, missed: u64) -> bool {
+/// Frame-keyed plan step 1b: shared translation `t_id` entered at `s.cpu.rip` with no record.
+fn entered_shared(s: &mut State, t_id: u32, missed: u64) -> bool {
     take_invalidations(s);
+    if s.generation != missed {
+        return false;
+    }
+    let t = cache::block_by_id(t_id);
     let unmarked = |g: u64| g != u64::MAX && !cache::marked(g);
-    s.generation == missed
-        && cache::state_acquire(t) & (cache::BLOCK_READY | cache::BLOCK_DEAD) == cache::BLOCK_READY
+    cache::state_acquire(t) & (cache::BLOCK_READY | cache::BLOCK_DEAD) == cache::BLOCK_READY
         && cache::gens_live(t)
         && t.flags & cache::DEAD == 0
         && !t.source_gpa.iter().any(|&g| unmarked(g))
@@ -745,8 +760,8 @@ fn kept_system(s: &mut State, walks: &mut WalkCache) -> Option<System> {
     let found = if s.cpu.rip == s.stop_at {
         None
     } else if let Some(b) = cache::current_at(s.cpu.rip, context) {
-        cache::relink_if_suspended(b);
-        Some(b)
+        let id = cache::id_of(b);
+        Some(cache::relink_if_suspended(id))
     } else {
         #[cfg(feature = "page-study")]
         let run_lookup = match walks.peek_first_study(s, s.cpu.rip) {
@@ -1073,8 +1088,8 @@ unsafe fn sys_commit(s: &mut State, frame: &NativeFrame, rip: u64, i: System, ra
     let found = if s.cpu.rip == s.stop_at {
         None
     } else if let Some(b) = cache::current_at(s.cpu.rip, context) {
-        cache::relink_if_suspended(b);
-        Some(b)
+        let id = cache::id_of(b);
+        Some(cache::relink_if_suspended(id))
     } else {
         #[cfg(feature = "page-study")]
         {
@@ -1102,7 +1117,13 @@ unsafe fn sys_commit(s: &mut State, frame: &NativeFrame, rip: u64, i: System, ra
                         None
                     };
                     match found {
-                        None => shared_fast(s, s.cpu.rip, context, Some((gpa0, flags0)), Some(&mut walks), &mut false),
+                        None => {
+                            let hit = shared_fast(s, s.cpu.rip, context, Some((gpa0, flags0)), Some(&mut walks), &mut false);
+                            if hit.is_some() {
+                                let _ = walks.get_first(s, s.cpu.rip, natemu_abi::page_study::REVAL);
+                            }
+                            hit
+                        }
                         found => found,
                     }
                 }
@@ -1230,8 +1251,8 @@ unsafe fn miss_fast(frame: &NativeFrame) {
     let (remapped, mut unknown) = (cache::control().remapped, false);
     let p = crate::perf::enter(crate::perf::LOOKUP);
     let found = if let Some(b) = cache::current_at(rip, context) {
-        cache::relink_if_suspended(b);
-        Some(b)
+        let id = cache::id_of(b);
+        Some(cache::relink_if_suspended(id))
     } else {
         let Some((gpa0, flags0)) = page_record::answer(s, rip & !4095) else {
             crate::perf::leave(p);
@@ -1937,10 +1958,10 @@ unsafe fn pool_lookup(
     if !found {
         c.pool_refused[why::NO_SLOT] += 1;
     }
-    match placed {
-        Some(cache::PlaceOutcome::Ready(_)) => c.pool_hits += 1,
-        Some(_) => {}
-        None => unwalk(s),
+    if matches!(placed, Some(cache::PlaceOutcome::Ready(_))) {
+        c.pool_hits += 1;
+    } else {
+        unwalk(s);
     }
     placed
 }
@@ -1996,8 +2017,9 @@ unsafe fn pooled_entry(
         return Err(why::BYTES);
     }
     take_invalidations(s);
-    if s.generation != generation {
-        return Err(why::STALE);
+    if s.generation != generation || s.generation != missed {
+        c.pool_refused[why::STALE] += 1;
+        return Ok(cache::PlaceOutcome::Flushed);
     }
     let code = e.code;
     let word = |at: u64| {
@@ -2055,12 +2077,16 @@ fn same_bytes(ram: &GuestRam, gpa: u64, expect: &[u8]) -> bool {
         .enumerate()
         .all(|(i, &b)| unsafe { p.add(i).read_volatile() } == b)
 }
+enum CheckedTarget {
+    Arena(u32),
+    Virtual(Block),
+}
 /// Perf chunk 10, the check of reuse inside the resident ([`cache::REUSE_CHECK`]): the host is asked for the block at the
 /// copy's RIP (through the walks the copy was made from) and its answer must be the copy: the same code (the computed exit's
 /// word `b` to the dispatcher from the copy), sites, link points, exits, pages, relocations and template bit. Halts [`stop::REUSE_MISMATCH`] otherwise. A write posted
 /// meanwhile (the host may have copied the new bytes) kills the copy: it is not compared, and `false` says to step (as for
 /// [`kept`]).
-unsafe fn checked(s: &mut State, copy: &Block) -> bool {
+unsafe fn checked(s: &mut State, target: CheckedTarget) -> bool {
     let p = crate::perf::enter(crate::perf::REUSE);
     cache::control().reuse_checks += 1;
     let generation = s.generation;
@@ -2071,6 +2097,10 @@ unsafe fn checked(s: &mut State, copy: &Block) -> bool {
         crate::perf::leave(p);
         return false;
     }
+    let copy: &Block = match &target {
+        CheckedTarget::Arena(id) => cache::block_by_id(*id),
+        CheckedTarget::Virtual(v) => v,
+    };
     // PIC study stage 3: an instance's code, sites, relocations and computed exit are its translation's.
     let t = cache::code_of(copy);
     if copy.flags & cache::DEAD != 0

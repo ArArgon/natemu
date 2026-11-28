@@ -69,6 +69,7 @@ pub(super) struct WalkSample {
     pub va: u64,
     pub result: Result<(u64, u32), [u64; 3]>,
     pub walk_ticks: u64,
+    pub walk_accounted: bool,
 }
 
 /// Runs the single authoritative `fetch_walk` for `va` and records its elapsed ticks.
@@ -80,6 +81,7 @@ pub(super) fn walk_once(s: &mut State, va: u64) -> WalkSample {
         va,
         result,
         walk_ticks: t1.wrapping_sub(t0),
+        walk_accounted: false,
     }
 }
 
@@ -87,7 +89,7 @@ pub(super) fn walk_once(s: &mut State, va: u64) -> WalkSample {
 /// counters, and records misses.
 pub(super) fn commit_walk(
     s: &State,
-    sample: &WalkSample,
+    sample: &mut WalkSample,
     who: usize,
 ) -> Result<(u64, u32), [u64; 3]> {
     let (user, pge) = match s.cpu.paging() {
@@ -103,8 +105,11 @@ pub(super) fn commit_walk(
     let k = counts();
     k.calls[who] += 1;
     k.probe_ticks += t1.wrapping_sub(t0);
-    k.walk_ticks[who][hit] += sample.walk_ticks;
-    k.walk_count[who][hit] += 1;
+    if !sample.walk_accounted {
+        sample.walk_accounted = true;
+        k.walk_ticks[who][hit] += sample.walk_ticks;
+        k.walk_count[who][hit] += 1;
+    }
     k.block_all_hit &= hit as u64 | u64::from(who != ps::REVAL);
     let result = &sample.result;
     // The flags the call is classed by: the walk's, or the answer's when the walk faulted.
@@ -154,8 +159,8 @@ pub(super) fn commit_walk(
 /// A fetch walk of `va` for `who` ([`ps::REVAL`], [`ps::PLACE`]), with the record probed before it and compared after it.
 #[allow(dead_code)]
 pub(super) fn translate(s: &mut State, va: u64, who: usize) -> Result<(u64, u32), [u64; 3]> {
-    let sample = walk_once(s, va);
-    commit_walk(s, &sample, who)
+    let mut sample = walk_once(s, va);
+    commit_walk(s, &mut sample, who)
 }
 
 /// Records a walk's answer: `gpa` is the 4 KiB page `va` is fetched from, `flags` the leaf's.
