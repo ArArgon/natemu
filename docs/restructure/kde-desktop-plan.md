@@ -127,20 +127,13 @@ Base: M1's commit on `main`. Work line `p2-store`. Behaviour unchanged. Tripwire
   return-check mutation test, and invalid `machine.code_mib` / prototype minimum-region wording); all 4 fixed and
   re-verified with verdict `APPROVE` (zero blocking findings).
 
-### I2 Regions, the store's spans and the budget (chunk 2, D8, D9)
+### I2 Regions, the store's spans and the budget (chunk 2, D8, D9) — done
 
-- **Work:** merge `shared-code-regions` (10 conflicting hunks, about 260 lines, in `crates/abi/src/execution.rs`,
-  `crates/host/src/execution.rs`, `crates/runtime/src/cache.rs`, `crates/runtime/src/execution.rs`,
-  `tests/system/run_k1.py`), keeping both sides; place `REGION_TABLES_OFFSET` after P1's `LINKS_OFFSET`; keep chunk 2's
-  64 KiB `TAIL` slot after `PROBES` (preserving `SLOT_BYTES = 64 KiB` and `NATEMU_STORE_TEST`); route P1's
-  region-dependent sites through `head_at` / `head_offset` / `head_pc` (`guard_words`'s `b GUARD_MISS`, `returned()`'s
-  `GUARD_MISS` check, `link()`'s `in_some_form`, and every `DISPATCH`, `GUARD_MISS` and `destination(` use the merge
-  brings in); rewrite P1's link-span assertion; check a guarded link into another region; implement the memory budget
-  (D9) for the store, each vCPU's private state, the pool and the answer cap, and the behaviour when one region does not
-  fit.
-- **Tests:** K1 cases executing in region 3 of four, asserted by the PC: a missed guard through its trampoline and a
-  checked link, shown to fail with the `guard_words` conversion reverted; budget unit tests over the vCPU count, private
-  and store allocations together, 8 GB (the M3), 16 GB and 64 GB hosts, and the below-one-region outcome.
+- **Work:** merge `shared-code-regions` (`13cd1ae1` onto I1 `d4780951`, resolving 10 conflicting hunks across `crates/abi/src/execution.rs`, `crates/host/src/execution.rs`, `crates/runtime/src/cache.rs`, `crates/runtime/src/execution.rs`, `docs/restructure/shared-code-plan.md`, `tests/system/family.toml`, and `tests/system/run_k1.py`); place `REGION_TABLES_OFFSET` after P1's `LINKS_OFFSET`; keep chunk 2's 64 KiB `TAIL` slot after `PROBES` (preserving `SLOT_BYTES = 64 KiB` and `NATEMU_STORE_TEST`); route P1's region-dependent sites through `head_at` / `head_offset` / `head_pc` (`guard_words` D8 `b(at + 44, head_at(at + 44, GUARD_MISS as u64))`, `returned()`'s `GUARD_MISS` & `perf` checks, `link()`'s `in_some_form`, `probe_branch` delegating to `is_probe_branch`, and `interrupted()` running `guard_stop::interrupt` before `is_dispatch_pc`); rewrite P1's `LINKS_VA` assert; forbid far `local_shared`, `can_low_cr3`, and `guarded` links; implement the owner-approved unified memory budget (D9) with bounded `Dropped` FIFO and `AnswerAllowance`, `store_regions == 0` fallback in M2–S3, and `NATEMU_STORE_TEST` zero-region rejection.
+- **Commits:** merge `583a4a7f`, Round 1 review fixes `f5869e6a`, Round 2 hardening fixes `8e80325a` on `p2-store`.
+- **Negative controls:** temporarily reverting `guard_words` `head_at` (`crates/abi/src/execution.rs:925`) caused `regions-guard` to fail RED (`private_access status=1 detail=14`, run `20261127-205619-c8ad`); temporarily reverting `returned()` `GUARD_MISS` `head_pc(elr)` (`crates/runtime/src/execution.rs:2607`) caused `regions-guard` to fail RED (`unknown_abort status=1 detail=3`, run `20261127-205801-2395`); both cleanly restored.
+- **Tests:** verified on `8e80325a` via `tools/natemu-test`: `tests/unit -k rust/all` (run `20261127-212951-ba5d`: `951 passed, 15 skipped, 78 deselected, 2 known-bug` for pre-existing `block-abandoned-worker-retire-timeout`), `tests/system -k "k1-regions or k1-store or k1-store-pic or guard-stub-records or guard or relink or regions"` (run `20261127-213136-e454`: `61 passed, 92 deselected`), `tests/boot -k boot-startup-regions` (run `20261127-213330-0477`: `3 passed, 19 deselected`, `full[0] >= 1`), and `--tier smoke` (run `20261127-213412-1708`: `29327 passed, 868 skipped, 8341 deselected, 4 excluded, 9 not-runnable, 5 known-bug-passed`, 0 failures); `NATEMU_STORE_TEST=1` `system/s4` also passed (`77 passed`, run `20261127-205559-ca8f`).
+- **Review (`gpt-6.2-astra` via `codex exec`, 2 rounds):** Round 1 (`583a4a7f`, `REVISE`, 5 findings) fixed in `f5869e6a`; Round 2 (`f5869e6a`, `REVISE`, 4 remaining L1/test/low-CR3 hardening items) fixed in `8e80325a` and re-verified across all suites above (2-round Codex cap).
 
 ### I3 MMIO flush-return fix and private flush harness (chunk 5 prerequisites)
 
