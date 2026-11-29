@@ -430,8 +430,7 @@ unsafe fn find_from(
             }
             None => {
                 let outcome = if s.cpu.rip == s.stop_at {
-                    apply_first(s, true, &mut walks);
-                    ReuseOutcome::Ask(unsafe { ask_with_walks(s, REQUEST_TRANSLATE, &mut walks) })
+                    ReuseOutcome::Ask(unsafe { request_with_walks(s, REQUEST_TRANSLATE, &mut walks) })
                 } else {
                     unsafe { reused(s, context, missed, &mut walks) }
                 };
@@ -1567,12 +1566,15 @@ enum Reply {
     Fault([u64; 3]),
 }
 unsafe fn request_with_walks(s: &mut State, kind: u64, walks: &mut WalkCache) -> Reply {
-    apply_first(
-        s,
-        matches!(kind, REQUEST_TRANSLATE | REQUEST_CHECK_TRANSLATE),
-        walks,
-    );
-    unsafe { ask_with_walks(s, kind, walks) }
+    let block = matches!(kind, REQUEST_TRANSLATE | REQUEST_CHECK_TRANSLATE);
+    loop {
+        apply_first(s, block, walks);
+        let split_seq = cache::split_seq();
+        if let Some(reply) = unsafe { try_ask_with_walks(s, kind, walks, split_seq) } {
+            return reply;
+        }
+        *walks = WalkCache::new();
+    }
 }
 fn apply_first(s: &mut State, block: bool, walks: &mut WalkCache) {
     (s.fetch, s.fetch_fault) = ([u64::MAX; 2], [fetch::NONE; 3]);
@@ -1589,10 +1591,10 @@ fn apply_first(s: &mut State, block: bool, walks: &mut WalkCache) {
                 s.fetch[0] = gpa;
                 if block {
                     mark(s, gpa);
-                    split_wait(s, &[gpa]);
                     cache::control().fetch_gen[0] =
                         cache::page_gen(gpa).load(core::sync::atomic::Ordering::Acquire);
                 }
+                split_wait(s, &[gpa]);
             }
             Err(fault) => s.fetch_fault = fault,
         }
@@ -1616,8 +1618,14 @@ fn apply_second(s: &mut State, va: u64, block: bool, walks: &mut WalkCache) {
     }
     crate::perf::leave(p);
 }
-/// [`request`] after [`apply_first`] (and the next page's walk, if made).
-unsafe fn ask_with_walks(s: &mut State, kind: u64, walks: &mut WalkCache) -> Reply {
+/// [`request`] after [`apply_first`] (and the next page's walk, if made). Returns `None` if a peer split lock moved
+/// `SPLIT_SEQ` across `TRANSLATE_HVC` on a `REPLY_ADMITTED` or `REPLY_SYSTEM` reply, so the caller retries cleanly.
+unsafe fn try_ask_with_walks(
+    s: &mut State,
+    kind: u64,
+    walks: &mut WalkCache,
+    split_seq: u64,
+) -> Option<Reply> {
     let block = matches!(kind, REQUEST_TRANSLATE | REQUEST_CHECK_TRANSLATE);
     let page = s.cpu.rip & !4095;
     s.x87_guess = 0;
@@ -1664,17 +1672,21 @@ unsafe fn ask_with_walks(s: &mut State, kind: u64, walks: &mut WalkCache) -> Rep
         if n != 0 {
             split_wait(s, &pages[..n]);
         }
+        if cache::split_seq() != split_seq {
+            s.request = NONE;
+            return None;
+        }
     }
     if s.reply == REPLY_PARK {
         halt(s, stop::PARKED)
     }
     if s.reply == REPLY_FETCH_FAULT {
         s.request = NONE;
-        return Reply::Fault(match fetch::decode(s.fetch_fault) {
+        return Some(Reply::Fault(match fetch::decode(s.fetch_fault) {
             Some(Fault::Page { address, error }) => [14, error, address],
             Some(Fault::Noncanonical) => [13, 0, 0],
             _ => halt(s, stop::BAD_REPLY),
-        });
+        }));
     }
     // (A step request may be answered with a decode too: X2's step after a shadow-setting instruction.)
     if s.reply == REPLY_SYSTEM {
@@ -1684,7 +1696,7 @@ unsafe fn ask_with_walks(s: &mut State, kind: u64, walks: &mut WalkCache) -> Rep
         // The pages its bytes came from (the next one only when the decode needed it, [`REPLY_NEXT_PAGE`]).
         s.source_gpa = s.fetch;
         s.request = NONE;
-        return Reply::System(s.system);
+        return Some(Reply::System(s.system));
     }
     let h = staged();
     let table_end =
@@ -1715,7 +1727,7 @@ unsafe fn ask_with_walks(s: &mut State, kind: u64, walks: &mut WalkCache) -> Rep
         halt(s, stop::BAD_REPLY)
     }
     s.request = NONE;
-    Reply::Block(h)
+    Some(Reply::Block(h))
 }
 /// Perf chunk 10, reuse inside the resident: after RIP's page is walked and marked (as for a request), the block for
 /// `s.cpu.rip` copied from a template found by the hint table: a live block of this vCPU from the same frame at the same
@@ -1735,6 +1747,7 @@ unsafe fn reused(
     walks: &mut WalkCache,
 ) -> ReuseOutcome {
     apply_first(s, true, walks);
+    let split_seq = cache::split_seq();
     if s.generation != missed {
         unwalk(s);
         return ReuseOutcome::Flushed;
@@ -1894,7 +1907,15 @@ unsafe fn reused(
         Some(cache::PlaceOutcome::Stale) => ReuseOutcome::Stale,
         Some(cache::PlaceOutcome::Flushed) => ReuseOutcome::Flushed,
         Some(cache::PlaceOutcome::Full) => ReuseOutcome::Full,
-        None => ReuseOutcome::Ask(unsafe { ask_with_walks(s, REQUEST_TRANSLATE, walks) }),
+        None => ReuseOutcome::Ask(
+            match unsafe { try_ask_with_walks(s, REQUEST_TRANSLATE, walks, split_seq) } {
+                Some(reply) => reply,
+                None => {
+                    *walks = WalkCache::new();
+                    unsafe { request_with_walks(s, REQUEST_TRANSLATE, walks) }
+                }
+            },
+        ),
     }
 }
 fn unwalk(s: &mut State) {
@@ -2136,7 +2157,12 @@ unsafe fn checked(s: &mut State, target: CheckedTarget) -> bool {
     cache::control().reuse_checks += 1;
     let generation = s.generation;
     let mut walks = WalkCache::new();
-    let reply = unsafe { ask_with_walks(s, REQUEST_CHECK_TRANSLATE, &mut walks) };
+    let reply = loop {
+        let split_seq = cache::split_seq();
+        if let Some(reply) = unsafe { try_ask_with_walks(s, REQUEST_CHECK_TRANSLATE, &mut walks, split_seq) } {
+            break reply;
+        }
+    };
     take_invalidations(s);
     if s.generation != generation {
         crate::perf::leave(p);
@@ -2465,6 +2491,8 @@ fn mark(s: &mut State, gpa: u64) {
                 && asked.is_none_or(|a| cache::drop_waiting(p, a))
                 && !cache::host_away_of(p)
             {
+                #[cfg(feature = "io-test-hooks")]
+                crate::io_test::mark_away_wait(s.vcpu as usize);
                 serve_in_barrier(s);
                 core::hint::spin_loop();
             }
@@ -2504,6 +2532,11 @@ fn serve_peers(s: &mut State, bits: u64) {
         reset = true;
     }
     if bits & cache::DROPS != 0 {
+        #[cfg(feature = "io-test-hooks")]
+        crate::io_test::point(
+            s.vcpu as usize,
+            natemu_abi::execution::cache::io_test::BEFORE_SERVE_DROPS,
+        );
         for i in 0..cache::DROP_SLOTS {
             let Some((value, gpa)) = cache::drop_asked(i) else {
                 continue;
@@ -5658,11 +5691,20 @@ unsafe fn access_aborted(
     }
     // L3 (amendment): a read whose non-RAM pages are all unassigned shadows them onto the all-ones page and retries, so
     // every read form runs natively; anything else (a write, a device's page) takes the device path.
+    let shadow_gen = s.shadow_generation;
     if device != [None; 2] && (write || !mmio::ones(&mut s, f, b, site, touched, device)) {
         if let ([Some(gpa), None], [_, None], false) = (device, touched, write) {
             mmio::load_in_place(&s, site, gpa, elr, spsr);
         }
         mmio::device(s, f, b, site, device[0].filter(|_| touched[1].is_none()))
+    }
+    if s.shadow_generation != shadow_gen {
+        s.last_retry = [0; 4];
+        s.retries += 1;
+        unsafe {
+            write_record(record(), &s);
+            resume(&s, &raw mut (*shared()).captured, elr, spsr)
+        }
     }
     // M2 (UC): an access touching UC RAM (either page of a crossing one) runs its instruction alone, from its start; in
     // the step block the page is now shadowed, and every access before it is made globally visible first.

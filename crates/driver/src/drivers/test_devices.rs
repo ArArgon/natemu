@@ -11,8 +11,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 pub struct DeferControl {
     pub armed: AtomicBool,
     pub entered: AtomicBool,
+    pub start_polls: AtomicBool,
     pub release: AtomicBool,
     pub completed: AtomicBool,
+    pub done_ack: AtomicBool,
+    pub aborted: AtomicBool,
     pub token: AtomicU64,
     pub polls: AtomicU64,
     pub same_token: AtomicBool,
@@ -23,12 +26,24 @@ impl DeferControl {
         Self {
             armed: AtomicBool::new(false),
             entered: AtomicBool::new(false),
+            start_polls: AtomicBool::new(false),
             release: AtomicBool::new(false),
             completed: AtomicBool::new(false),
+            done_ack: AtomicBool::new(false),
+            aborted: AtomicBool::new(false),
             token: AtomicU64::new(0),
             polls: AtomicU64::new(0),
             same_token: AtomicBool::new(true),
             value: AtomicU64::new(0),
+        }
+    }
+    fn wait_gate(&self, flag: &AtomicBool) {
+        let start = std::time::Instant::now();
+        while !flag.load(SeqCst)
+            && !self.aborted.load(SeqCst)
+            && start.elapsed() < std::time::Duration::from_secs(15)
+        {
+            std::thread::sleep(std::time::Duration::from_micros(50));
         }
     }
 }
@@ -129,6 +144,7 @@ impl Device for TestDevice {
                     defer.value.store(v, SeqCst);
                     let tok = defer.token.fetch_add(1, SeqCst) + 1;
                     defer.entered.store(true, SeqCst);
+                    defer.wait_gate(&defer.start_polls);
                     Access::Deferred(tok)
                 }
                 None => Access::Refused,
@@ -156,6 +172,7 @@ impl Device for TestDevice {
         defer.polls.fetch_add(1, SeqCst);
         if defer.release.load(SeqCst) {
             defer.completed.store(true, SeqCst);
+            defer.wait_gate(&defer.done_ack);
             Access::Completed(defer.value.load(SeqCst))
         } else {
             Access::Deferred(token)

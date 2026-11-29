@@ -1368,9 +1368,12 @@ impl execution::Hook for ProgramHook {
                 peers.device_reply(area, self.io_participants);
             }
         }
-        if matches!(kind, execution::ReplyKind::Page | execution::ReplyKind::Port) {
+        if matches!(
+            kind,
+            execution::ReplyKind::Page | execution::ReplyKind::Port | execution::ReplyKind::Translation
+        ) {
             if let Some((v, s3b)) = &self.s3b {
-                s3b.reply(&kind, *v);
+                s3b.reply(&kind, *v, state.request, state.cpu.rip);
             }
         }
         if matches!(kind, execution::ReplyKind::Power) {
@@ -2033,6 +2036,8 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
         Arc::new(program_s3b::S3bHook {
             hold_page_vcpu: spec.hold_page_vcpu(),
             hold_port_vcpu: spec.hold_port_vcpu(),
+            hold_step_vcpu: spec.hold_step_vcpu(),
+            hold_step_rip: spec.hold_step_rip(),
             ..Default::default()
         })
     });
@@ -2740,6 +2745,9 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
                     .unwrap_or_else(|_| Err("S3b test controller panicked".into()));
                     if result.is_err() {
                         hook.aborted.store(true, SeqCst);
+                        if let Some(d) = defer {
+                            d.aborted.store(true, SeqCst);
+                        }
                         owners::cancel_owners(cancelled);
                     }
                     result
@@ -2964,6 +2972,9 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
             all_ended.store(true, SeqCst);
             if let Some(hook) = &s3b_hook {
                 hook.aborted.store(true, SeqCst);
+            }
+            if let Some(defer) = &s3b_defer {
+                defer.aborted.store(true, SeqCst);
             }
             if let Some(control) = &pending_compiler {
                 control.abort();

@@ -673,6 +673,8 @@ def flush_return(a, host, runtime, report):
     rp_c0 = ref.assemble(
         f'1: pause\ncmp qword ptr [{rp_go0:#x}], 1\njne 1b\n'
         f'mov rax, 0x1122334455667788\nlock xadd qword ptr [0x3d2ffc], rax\n'
+        f'2: pause\ncmp qword ptr [{rp_go0:#x}], 2\njne 2b\n'
+        f'lock xadd qword ptr [0x3d2ffc], rax\n'
     )
     rp_c1 = ref.assemble(
         f'mov rbx, {rp_u0:#x}\n'
@@ -772,20 +774,32 @@ def flush_return(a, host, runtime, report):
     # Finding 3: Contended wait_mailbox mark() uses GLOBAL_VA only (0 Header accesses).
     mb_sig0, mb_go0, mb_gpa, mb_flag, mb_wake = 0x3d1000, 0x3d1008, 0x3e0000, 0x3d1020, 0x140000
     mb_c0 = ref.assemble(
-        'mov ecx, 0x1b\nrdmsr\nor eax, 0xc00\nwrmsr\n'
-        'mov ecx, 0x80f\nmov eax, 0x1ff\nxor edx, edx\nwrmsr\n'
-        f'mov qword ptr [{mb_sig0:#x}], 1\n'
-        f'1: pause\ncmp qword ptr [{mb_sig0:#x}], 2\njne 1b\n'
-        f'mov qword ptr [{mb_gpa + 0x20:#x}], 0x11\n'
-        'mov ecx, 0x830\nmov eax, 0x40\nmov edx, 1\nwrmsr\n'
-        'mov ecx, 50000\n3: pause\ndec ecx\njnz 3b\n'
-        'mov ecx, 0x830\nmov eax, 0x40\nmov edx, 1\nwrmsr\n'
-        'mov ecx, 50000\n4: pause\ndec ecx\njnz 4b\n'
+        f'xor r8d, r8d\n'
+        f'jmp after_ipi\n'
+        f'after_ipi:\n'
+        f'3: pause\n'
+        f'cmp qword ptr [{mb_sig0:#x}], 4\n'
+        f'je done_spin\n'
+        f'test r8d, r8d\n'
+        f'jnz 3b\n'
+        f'done_spin:\n'
+        f'test r8d, r8d\n'
+        f'jz ready\n'
         f'mov qword ptr [{mb_sig0:#x}], 3\n'
         f'2: pause\ncmp qword ptr [{mb_go0:#x}], 1\njne 2b\n'
         f'mov qword ptr [{mb_gpa + 8:#x}], {mb_wake:#x}\n'
         f'mov rax, 0x100000001\nmov qword ptr [{mb_gpa:#x}], rax\n'
         'mov ecx, 0x830\nmov eax, 0x40\nmov edx, 1\nwrmsr\n'
+        f'jmp done\n'
+        f'ready:\n'
+        f'mov r8d, 1\n'
+        'mov ecx, 0x1b\nrdmsr\nor eax, 0xc00\nwrmsr\n'
+        'mov ecx, 0x80f\nmov eax, 0x1ff\nxor edx, edx\nwrmsr\n'
+        f'mov qword ptr [{mb_sig0:#x}], 1\n'
+        f'1: pause\ncmp qword ptr [{mb_sig0:#x}], 2\njne 1b\n'
+        f'mov qword ptr [{mb_gpa + 0x20:#x}], 0x11\n'
+        f'jmp after_ipi\n'
+        f'done:\n'
     )
     mb_c1 = ref.assemble(f'mov qword ptr [{mb_flag:#x}], 0x12345678\n')
     mb_text = (
@@ -801,7 +815,12 @@ def flush_return(a, host, runtime, report):
         failures.append(f'mailbox-contended: driver {rc}: {err}')
     else:
         s3b = _parse_kv_json(err, 's3b: ')
-        if not s3b or s3b.get('header_accesses_delta') != 0 or s3b.get('writers_served_delta', 0) < 1:
+        if (
+            not s3b
+            or s3b.get('header_accesses_delta') != 0
+            or s3b.get('writers_served_delta', 0) < 1
+            or s3b.get('mark_away_waits_delta', 0) < 1
+        ):
             failures.append(f'mailbox-contended: bad s3b {s3b}')
         elif any(c['stop'] != 'reached' for c in out['cpus']):
             failures.append(f"mailbox-contended: stops {[(c['stop'], c['reason']) for c in out['cpus']]}")
@@ -929,6 +948,115 @@ def flush_return(a, host, runtime, report):
             failures.append(f"page-blocks-reuse: stops {[(c['stop'], c['reason']) for c in cpus]} g0={(g0[12], g0[13], g0[14], g0[15])}")
         elif cpus[1]['stats']['k1']['capacity_flushes'] < 2 or cpus[0]['stats']['k1']['barrier_joins'] < 2:
             failures.append(f"page-blocks-reuse: cpu1 cap={cpus[1]['stats']['k1']['capacity_flushes']} cpu0 joins={cpus[0]['stats']['k1']['barrier_joins']}")
+
+    # P1 #2: 2-vCPU interpreted MAPPED + unassigned (ram_n == 0) with forced SHADOWS reset during mmio::unassigned.
+    mu_sig1, mu_go0 = 0x3d1000, 0x3d1008
+    mu_r0, mu_len, mu_ctl, mu_r_new = 0xd000_0000, 0x20_0000, 0xd020_1000, 0xd040_0000
+    mu_unassigned = mu_r0 + mu_len
+    mu_gdt, mu_gdtr, mu_stack32 = 0x240400, 0x240420, 0x240800
+    mu_gdt_bytes = b''.join(g.to_bytes(8, 'little') for g in (0, 0x00cf9b000000ffff, 0x00af9b000000ffff, 0x00cf93000000ffff))
+    mu_gdtr_bytes = (len(mu_gdt_bytes) - 1).to_bytes(2, 'little') + mu_gdt.to_bytes(8, 'little')
+    mu_c0 = ref.assemble(
+        f'mov eax, {mu_unassigned - 4:#x}\nmov dword ptr [rax], 0x11223344\n'
+        f'mov qword ptr [{mu_sig1:#x}], 1\n'
+        f'1: pause\ncmp qword ptr [{mu_go0:#x}], 1\njne 1b\n'
+        f'mov rax, 0x1122334455667788\nlock xadd qword ptr [0x3d2ffc], rax\n'
+        f'2: pause\ncmp qword ptr [{mu_go0:#x}], 2\njne 2b\n'
+        f'mov edx, {mu_ctl:#x}\nmov eax, {mu_r_new:#x}\nmov qword ptr [rdx], rax\n'
+    )
+    mu_pre = ref.assemble(
+        f'1: pause\ncmp qword ptr [{mu_sig1:#x}], 1\njne 1b\n'
+        f'mov rsp, {mu_stack32:#x}\nlgdt [{mu_gdtr:#x}]\n'
+        f'push 0x08\nlea rcx, [rip + 3]\npush rcx\nretfq\n'
+    )
+    mu_c32_body = bytes.fromhex('a1') + (mu_unassigned - 2).to_bytes(4, 'little') + bytes.fromhex('f4')
+    mu_c1 = mu_pre + mu_c32_body
+    mu_text = (
+        f'identity\nregion 0x3d0000 0x4000\nregion 0x240000 0x1000\n'
+        f'memory {mu_gdt:#x} {mu_gdt_bytes.hex()}\nmemory {mu_gdtr:#x} {mu_gdtr_bytes.hex()}\n'
+        f'mmio {mu_unassigned - 0x1000:#x} {mu_unassigned - 0x1000:#x} unassigned\n'
+        f'mmio {mu_unassigned:#x} {mu_unassigned:#x} unassigned\n'
+        f'mmio {mu_ctl:#x} {mu_ctl:#x} unassigned\n'
+        f'body {CODE:#x} {mu_c0.hex()}\nbody {CODE + 0x2000:#x} {mu_c1.hex()}\n'
+        f'cpu\nrip {CODE:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n{regs(rsp=0x3d3800)}\n'
+        f'cpu\nrip {CODE + 0x2000:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n{regs(rsp=mu_stack32)}\n'
+    )
+    names.append(('mapped-unassigned-reset', 'mapped-unassigned-reset'))
+    rc, out, err = driver(hooks_host, hooks_runtime, a.fexc, mu_text, a.out / 'mapped-unassigned-reset',
+                          ['--mapped-at', f'{mu_r0:#x},{mu_len:#x}', '--mapped-control-at', f'{mu_ctl:#x}',
+                           '--s3b-test', f'mapped-unassigned-reset,{mu_go0:x}'])
+    if rc or not out or len(out.get('cpus', [])) != 2:
+        failures.append(f'mapped-unassigned-reset: driver {rc}: {err}')
+    else:
+        s3b = _parse_kv_json(err, 's3b: ')
+        cpus = out['cpus']
+        if (
+            not s3b
+            or s3b.get('page_holds') != 1
+            or s3b.get('resets_after_page', 0) <= s3b.get('resets_before', 0)
+            or s3b.get('resets_after_remap', 0) <= s3b.get('resets_after_page', 0)
+        ):
+            failures.append(f'mapped-unassigned-reset: bad s3b {s3b}')
+        elif cpus[0]['stop'] != 'reached':
+            failures.append(f"mapped-unassigned-reset: cpu0 stop {cpus[0]['stop']} {cpus[0]['reason']}")
+        elif cpus[1]['stop'] != 'resident' or not cpus[1]['reason'].startswith('halted'):
+            failures.append(f"mapped-unassigned-reset: cpu1 stop {cpus[1]['stop']} {cpus[1]['reason']}")
+        elif int(cpus[1]['gpr'][0], 0) != 0xffff1122:
+            failures.append(f"mapped-unassigned-reset: cpu1 eax={cpus[1]['gpr'][0]} != 0xffff1122")
+
+    # P1 #3: 2-vCPU REQUEST_STEP / SPLIT_SEQ retry across TRANSLATE_HVC when peer executes a split lock.
+    ss_sig0, ss_go0, ss_target = 0x3d1000, 0x3d1008, 0x240fec
+    ss_idt, ss_idtr, ss_db = 0x242000, 0x242100, 0x242200
+    ss_gate = (
+        (ss_db & 0xffff).to_bytes(2, 'little')
+        + (0x08).to_bytes(2, 'little')
+        + b'\x00\x8e'
+        + ((ss_db >> 16) & 0xffff).to_bytes(2, 'little')
+        + (ss_db >> 32).to_bytes(4, 'little')
+        + b'\x00\x00\x00\x00'
+    )
+    ss_idtr_bytes = (31).to_bytes(2, 'little') + ss_idt.to_bytes(8, 'little')
+    ss_c0 = ref.assemble(
+        f'1: pause\ncmp qword ptr [{ss_go0:#x}], 1\njne 1b\n'
+        f'mov rax, 0x0000001111111100\nlock xadd qword ptr [{ss_target:#x}], rax\n'
+        f'mov qword ptr [{ss_sig0:#x}], 1\n'
+    )
+    ss_c1 = ref.assemble(
+        f'lidt [{ss_idtr:#x}]\n'
+        f'push 0x102\npopfq\n'
+        f'mov eax, {ss_target:#x}\njmp rax\n'
+    )
+    ss_db_code = ref.assemble(
+        f'cmp qword ptr [rsp], {ss_target + 5:#x}\n'
+        f'je 1f\n'
+        f'iretq\n'
+        f'1: hlt\n'
+    )
+    ss_text = (
+        f'identity\nregion 0x3d0000 0x4000\nregion 0x240000 0x3000\n'
+        f'memory {ss_target:#x} b811111111909090\n'
+        f'memory {ss_idt + 16:#x} {ss_gate.hex()}\nmemory {ss_idtr:#x} {ss_idtr_bytes.hex()}\n'
+        f'memory {ss_db:#x} {ss_db_code.hex()}\n'
+        f'body {CODE:#x} {ss_c0.hex()}\nbody {CODE + 0x2000:#x} {ss_c1.hex()}\n'
+        f'cpu\nrip {CODE:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n{regs(rsp=0x3d3800)}\n'
+        f'cpu\nrip {CODE + 0x2000:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n{regs(rsp=0x3d3000)}\n'
+    )
+    names.append(('step-split', 'step-split'))
+    rc, out, err = driver(hooks_host, hooks_runtime, a.fexc, ss_text, a.out / 'step-split',
+                          ['--s3b-test', f'step-split,{ss_sig0:x},{ss_go0:x},{ss_target:x}'])
+    if rc or not out or len(out.get('cpus', [])) != 2:
+        failures.append(f'step-split: driver {rc}: {err}')
+    else:
+        s3b = _parse_kv_json(err, 's3b: ')
+        cpus = out['cpus']
+        if not s3b or s3b.get('split_seq_delta', 0) < 1 or s3b.get('translation_holds', 0) < 2:
+            failures.append(f'step-split: bad s3b {s3b}')
+        elif cpus[0]['stop'] != 'reached':
+            failures.append(f"step-split: cpu0 stop {cpus[0]['stop']} {cpus[0]['reason']}")
+        elif cpus[1]['stop'] != 'resident' or not cpus[1]['reason'].startswith('halted'):
+            failures.append(f"step-split: cpu1 stop {cpus[1]['stop']} {cpus[1]['reason']}")
+        elif int(cpus[1]['gpr'][0], 0) != 0x22222222:
+            failures.append(f"step-split: cpu1 executed stale/torn eax={cpus[1]['gpr'][0]} != 0x22222222")
 
     report['flush-return'] = {'names': names, 'failures': failures}
     return failures

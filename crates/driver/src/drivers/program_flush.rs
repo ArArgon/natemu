@@ -23,6 +23,7 @@ pub(super) struct Peers {
     vcpu_bases: [usize; cache::MAX_VCPUS],
     baseline_req: AtomicU64,
     baseline_rel: AtomicU64,
+    released_epoch: AtomicU64,
     baseline_acks: [AtomicU64; cache::MAX_VCPUS],
     baseline_flushes: [AtomicU64; cache::MAX_VCPUS],
     baseline_b_epoch: [AtomicU64; cache::MAX_VCPUS],
@@ -47,6 +48,7 @@ impl Peers {
             vcpu_bases,
             baseline_req: AtomicU64::new(0),
             baseline_rel: AtomicU64::new(0),
+            released_epoch: AtomicU64::new(0),
             baseline_acks: [const { AtomicU64::new(0) }; cache::MAX_VCPUS],
             baseline_flushes: [const { AtomicU64::new(0) }; cache::MAX_VCPUS],
             baseline_b_epoch: [const { AtomicU64::new(0) }; cache::MAX_VCPUS],
@@ -177,6 +179,7 @@ impl Peers {
                             ));
                         }
                     }
+                    self.released_epoch.store(rel, SeqCst);
                 }
                 self.released.store(true, SeqCst);
             }
@@ -194,6 +197,7 @@ impl Peers {
         let info = json!({
             "baseline_req": self.baseline_req.load(SeqCst),
             "baseline_rel": self.baseline_rel.load(SeqCst),
+            "released_epoch": self.released_epoch.load(SeqCst),
             "baseline_acks": (0..n).map(|p| self.baseline_acks[p].load(SeqCst)).collect::<Vec<_>>(),
             "baseline_flushes": (0..n).map(|p| self.baseline_flushes[p].load(SeqCst)).collect::<Vec<_>>(),
             "baseline_barrier_epoch": (0..n).map(|p| self.baseline_b_epoch[p].load(SeqCst)).collect::<Vec<_>>(),

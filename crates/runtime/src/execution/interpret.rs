@@ -773,7 +773,7 @@ impl Memory for Mem<'_> {
             // Mapped device memory: a reset since the instruction's first check (a remap's shootdown served in a wait)
             // may have staled a region any of its checks found; replay iteratively in one stack frame when `seq` moves.
             if self.log == 2
-                && super::mapped_seq() != self.seq
+                && (super::mapped_seq() != self.seq || self.s.shadow_generation != self.generation)
                 && self.pages[..self.count].iter().any(|e| e[1] & 3 == MAPPED)
             {
                 let (checks, checked) = (self.checks, self.checked);
@@ -796,7 +796,7 @@ impl Memory for Mem<'_> {
             if ram_n != 0 {
                 split_wait(self.s, &ram_gpas[..ram_n]);
                 if self.log == 2
-                    && super::mapped_seq() != self.seq
+                    && (super::mapped_seq() != self.seq || self.s.shadow_generation != self.generation)
                     && self.pages[..self.count].iter().any(|e| e[1] & 3 == MAPPED)
                 {
                     continue;

@@ -18,11 +18,16 @@ pub(super) struct S3bHook {
     pub(super) hold_port_vcpu: Option<usize>,
     pub(super) port_held: AtomicBool,
     pub(super) port_release: AtomicBool,
+    pub(super) hold_step_vcpu: Option<usize>,
+    pub(super) hold_step_rip: Option<u64>,
+    pub(super) translation_held: AtomicBool,
+    pub(super) translation_release: AtomicBool,
+    pub(super) translation_holds: AtomicU64,
     pub(super) aborted: AtomicBool,
 }
 
 impl S3bHook {
-    pub(super) fn reply(&self, kind: &execution::ReplyKind, vcpu: usize) {
+    pub(super) fn reply(&self, kind: &execution::ReplyKind, vcpu: usize, request: u64, rip: u64) {
         match kind {
             execution::ReplyKind::Page if self.hold_page_vcpu == Some(vcpu) => {
                 let seq = self.page_holds.fetch_add(1, SeqCst) + 1;
@@ -47,6 +52,24 @@ impl S3bHook {
                     std::thread::sleep(Duration::from_micros(50));
                 }
                 self.port_held.store(false, SeqCst);
+            }
+            execution::ReplyKind::Translation
+                if self.hold_step_vcpu == Some(vcpu)
+                    && request == exec::REQUEST_STEP
+                    && self.hold_step_rip.is_none_or(|target| target == rip) =>
+            {
+                let seq = self.translation_holds.fetch_add(1, SeqCst) + 1;
+                if seq == 1 {
+                    self.translation_held.store(true, SeqCst);
+                    let start = Instant::now();
+                    while !self.translation_release.load(SeqCst)
+                        && !self.aborted.load(SeqCst)
+                        && start.elapsed() < Duration::from_secs(15)
+                    {
+                        std::thread::sleep(Duration::from_micros(50));
+                    }
+                    self.translation_held.store(false, SeqCst);
+                }
             }
             _ => {}
         }
@@ -75,7 +98,11 @@ impl Spec {
     pub(super) fn hold_page_vcpu(&self) -> Option<usize> {
         if matches!(
             self.mode.as_str(),
-            "page-catchup" | "held-exit-race" | "readable-pages-retry" | "retfar-split"
+            "page-catchup"
+                | "held-exit-race"
+                | "readable-pages-retry"
+                | "retfar-split"
+                | "mapped-unassigned-reset"
         ) {
             Some(1)
         } else if self.mode == "drop-slot-reuse" {
@@ -87,6 +114,14 @@ impl Spec {
 
     pub(super) fn hold_port_vcpu(&self) -> Option<usize> {
         (self.mode == "ins-split").then_some(1)
+    }
+
+    pub(super) fn hold_step_vcpu(&self) -> Option<usize> {
+        (self.mode == "step-split").then_some(1)
+    }
+
+    pub(super) fn hold_step_rip(&self) -> Option<u64> {
+        (self.mode == "step-split").then(|| self.args.get(2).copied()).flatten()
     }
 }
 
@@ -256,6 +291,10 @@ pub(super) fn run(
         "ins-split" => run_ins_split(spec, backing, ended, hook, port_reads),
         #[cfg(feature = "io-test-hooks")]
         "mailbox-contended" => run_mailbox_contended(spec, backing, ended),
+        #[cfg(feature = "io-test-hooks")]
+        "mapped-unassigned-reset" => run_mapped_unassigned_reset(spec, backing, ended, hook),
+        #[cfg(feature = "io-test-hooks")]
+        "step-split" => run_step_split(spec, backing, ended, hook),
         #[cfg(not(feature = "io-test-hooks"))]
         other => Err(format!("--s3b-test {other} requires io-test-hooks build")),
         #[cfg(feature = "io-test-hooks")]
@@ -438,10 +477,12 @@ fn run_deferred_device(
     defer.armed.store(true, SeqCst);
     write_ram_u64(backing, go, 1)?;
     wait_until(backing, ended, timeout, || defer.entered.load(SeqCst))?;
-    // 1) Independent store::Header access check over the ENTIRE PENDING interval (through cmd=1, cmd=3, and polls up to DONE).
+    // 1) Independent store::Header access check over the ENTIRE [PENDING_START, DONE_END] interval:
+    // sampled before TestDevice::access returns Access::Deferred through TestDevice::poll deciding Access::Completed.
+    let hdr0 = h.get(1, HEADER_ACCESSES);
+    defer.start_polls.store(true, SeqCst);
     let polls_start = defer.polls.load(SeqCst);
     wait_until(backing, ended, timeout, || defer.polls.load(SeqCst) > polls_start)?;
-    let hdr0 = h.get(1, HEADER_ACCESSES);
     let p0 = defer.polls.load(SeqCst);
     wait_until(backing, ended, timeout, || defer.polls.load(SeqCst) >= p0 + 5)?;
     // 2) Trigger VM barrier on vCPU 0 and verify release while vCPU 1 is still in PENDING and ack[1] unchanged.
@@ -471,18 +512,18 @@ fn run_deferred_device(
     })?;
     let p_end = defer.polls.load(SeqCst);
     wait_until(backing, ended, timeout, || defer.polls.load(SeqCst) > p_end)?;
+    // 4) Release DONE and sample hdr1 after the completing poll decides Access::Completed (before barrier_return_host).
+    defer.release.store(true, SeqCst);
+    wait_until(backing, ended, timeout, || defer.completed.load(SeqCst))?;
     let hdr1 = h.get(1, HEADER_ACCESSES);
+    defer.done_ack.store(true, SeqCst);
     if hdr1 != hdr0 {
         return Err(format!(
-            "Header accessed {} times across PENDING (polls {}->{})",
+            "Header accessed {} times across [PENDING_START, DONE_END] (polls {})",
             hdr1 - hdr0,
-            p0,
             defer.polls.load(SeqCst)
         ));
     }
-    // 4) Release DONE and verify single accepted access, same token, and post-DONE barrier_joins delta.
-    defer.release.store(true, SeqCst);
-    wait_until(backing, ended, timeout, || defer.completed.load(SeqCst))?;
     if !defer.same_token.load(SeqCst) {
         return Err("deferred poll observed mismatched token".into());
     }
@@ -543,6 +584,12 @@ fn run_held_exit_race(
         let (_, rel, ack, _) = backing.store_barrier_snapshot().unwrap();
         ack[0] == req_e && rel >= req_e
     })?;
+    if h.get(0, TIMEOUT) != 0 {
+        return Err("held-exit-race SPLIT_BEFORE_ASK timed out before release".into());
+    }
+    if !hook.page_held.load(SeqCst) {
+        return Err("held-exit-race ReplyKind::Page hold expired before ack[0] == req_e".into());
+    }
     hook.page_release.store(true, SeqCst);
     wait_until(backing, ended, timeout, || {
         !hook.page_held.load(SeqCst) && h.resets(1) > resets1_before
@@ -650,7 +697,9 @@ fn run_ins_split(
 
 #[cfg(feature = "io-test-hooks")]
 fn run_mailbox_contended(spec: &Spec, backing: &Backing, ended: &AtomicBool) -> Result<Value, String> {
-    use natemu::execution::io_test::{HEADER_ACCESSES, Hooks};
+    use natemu::execution::io_test::{
+        BEFORE_SERVE_DROPS, HEADER_ACCESSES, Hooks, MARK_AWAY_WAITS, REACHED, TIMEOUT,
+    };
     let [sig0, go0, mailbox_gpa] = spec.args[..] else {
         return Err("mailbox-contended requires SIG0,GO0,MAILBOX_GPA".into());
     };
@@ -662,22 +711,39 @@ fn run_mailbox_contended(spec: &Spec, backing: &Backing, ended: &AtomicBool) -> 
             && h.code_marked(1, mailbox_gpa)
     })?;
     let hdr0 = h.get(1, HEADER_ACCESSES);
+    let waits0 = h.get(1, MARK_AWAY_WAITS);
     let served0 = ctl_u64(
         backing,
         0,
         std::mem::offset_of!(cache::Control, writers)
             + natemu_abi::writers::count::SERVED * std::mem::size_of::<u64>(),
     );
+    let tag = h.arm(0, BEFORE_SERVE_DROPS)?;
     write_ram_u64(backing, sig0, 2)?;
     wait_until(backing, ended, timeout, || {
-        ram_u64(backing, sig0).unwrap_or(0) == 3 && !h.writers(0, mailbox_gpa)
+        h.get(0, REACHED) == tag && h.get(1, MARK_AWAY_WAITS) > waits0
     })?;
+    if h.get(0, TIMEOUT) != 0 {
+        return Err("mailbox-contended BEFORE_SERVE_DROPS timed out".into());
+    }
+    h.release(0, tag);
+    wait_until(backing, ended, timeout, || !h.writers(0, mailbox_gpa))?;
+    write_ram_u64(backing, sig0, 4)?;
+    wait_until(backing, ended, timeout, || {
+        ram_u64(backing, sig0).unwrap_or(0) == 3
+    })?;
+    let waits1 = h.get(1, MARK_AWAY_WAITS);
     let served1 = ctl_u64(
         backing,
         0,
         std::mem::offset_of!(cache::Control, writers)
             + natemu_abi::writers::count::SERVED * std::mem::size_of::<u64>(),
     );
+    if waits1 <= waits0 {
+        return Err(format!(
+            "vCPU 1 did not execute contended mark({mailbox_gpa:#x}) away loop: waits {waits0}->{waits1}"
+        ));
+    }
     if served1 <= served0 {
         return Err(format!(
             "vCPU 1 did not execute contended mark({mailbox_gpa:#x}) inside [hdr0, hdr1]: served {served0}->{served1}"
@@ -695,6 +761,7 @@ fn run_mailbox_contended(spec: &Spec, backing: &Backing, ended: &AtomicBool) -> 
         "mode": "mailbox-contended",
         "header_accesses_delta": hdr1 - hdr0,
         "writers_served_delta": served1 - served0,
+        "mark_away_waits_delta": waits1 - waits0,
     }))
 }
 
@@ -833,13 +900,19 @@ fn run_readable_pages_retry(
     }
     write_ram_u64(backing, done1, 2)?;
 
-    // 3) Release ReplyKind::Page #3 (cold RAM + unassigned crossing).
+    // 3) Wait for ReplyKind::Page #3 (cold RAM + unassigned crossing) and force a SHADOWS shootdown while away.
     wait_until(backing, ended, timeout, || {
         hook.page_held.load(SeqCst) && hook.page_holds.load(SeqCst) == 3
     }).map_err(|e| format!("readable-pages-retry step 3 hold (holds={}): {e}", hook.page_holds.load(SeqCst)))?;
+    write_ram_u64(backing, go0, 2)?;
+    wait_until(backing, ended, timeout, || h.shadows(1))
+        .map_err(|e| format!("readable-pages-retry step 3 shadows(1): {e}"))?;
+    let resets3_before = h.resets(1);
     hook.page_releases.store(3, SeqCst);
-    wait_until(backing, ended, timeout, || !hook.page_held.load(SeqCst))
-        .map_err(|e| format!("readable-pages-retry step 3 release: {e}"))?;
+    wait_until(backing, ended, timeout, || {
+        !hook.page_held.load(SeqCst) && h.resets(1) > resets3_before
+    })
+    .map_err(|e| format!("readable-pages-retry step 3 release: {e}"))?;
     write_ram_u64(backing, done1, 3)?;
     Ok(json!({
         "mode": "readable-pages-retry",
@@ -885,4 +958,86 @@ fn run_retfar_split(
     h.release(1, tag_wait);
     h.release(0, tag_lock);
     Ok(json!({"mode": "retfar-split"}))
+}
+
+#[cfg(feature = "io-test-hooks")]
+fn run_mapped_unassigned_reset(
+    spec: &Spec,
+    backing: &Backing,
+    ended: &AtomicBool,
+    hook: &S3bHook,
+) -> Result<Value, String> {
+    use natemu::execution::io_test::Hooks;
+    let [go0] = spec.args[..] else {
+        return Err("mapped-unassigned-reset requires GO0".into());
+    };
+    let h = Hooks::new(backing);
+    let timeout = Duration::from_secs(15);
+    wait_until(backing, ended, timeout, || {
+        hook.page_held.load(SeqCst) && hook.page_holds.load(SeqCst) == 1
+    })?;
+    if h.holding(1) != 1 {
+        return Err("mapped-unassigned-reset: expected HOLD[1] == 1 during unassigned classification".into());
+    }
+    write_ram_u64(backing, go0, 1)?;
+    wait_until(backing, ended, timeout, || h.shadows(1))?;
+    let resets_before = h.resets(1);
+    hook.page_releases.store(1, SeqCst);
+    wait_until(backing, ended, timeout, || {
+        !hook.page_held.load(SeqCst)
+            && h.resets(1) > resets_before
+            && execution::idle(execution::park_state(backing.memory(), 1))
+    })?;
+    if h.holding(1) != 1 {
+        return Err("mapped-unassigned-reset: HOLD[1] not restored after Mem::check SHADOWS replay".into());
+    }
+    let page_holds = hook.page_holds.load(SeqCst);
+    if page_holds != 1 {
+        return Err(format!("mapped-unassigned-reset: expected 1 page hold, got {page_holds}"));
+    }
+    let resets_after_page = h.resets(1);
+    // Trigger region 0 BAR MOVE on vCPU 0; shoot_peers MUST observe HOLD[1] == 1 and shoot down vCPU 1.
+    write_ram_u64(backing, go0, 2)?;
+    wait_until(backing, ended, timeout, || h.resets(1) > resets_after_page)?;
+    let resets_after_remap = h.resets(1);
+    Ok(json!({
+        "mode": "mapped-unassigned-reset",
+        "page_holds": page_holds,
+        "resets_before": resets_before,
+        "resets_after_page": resets_after_page,
+        "resets_after_remap": resets_after_remap,
+    }))
+}
+
+#[cfg(feature = "io-test-hooks")]
+fn run_step_split(
+    spec: &Spec,
+    backing: &Backing,
+    ended: &AtomicBool,
+    hook: &S3bHook,
+) -> Result<Value, String> {
+    use natemu::execution::io_test::Hooks;
+    let [sig0, go0, _target] = spec.args[..] else {
+        return Err("step-split requires SIG0,GO0,TARGET".into());
+    };
+    let h = Hooks::new(backing);
+    let timeout = Duration::from_secs(15);
+    wait_until(backing, ended, timeout, || {
+        hook.translation_held.load(SeqCst) && hook.translation_holds.load(SeqCst) == 1
+    })?;
+    let seq0 = h.split_seq();
+    write_ram_u64(backing, go0, 1)?;
+    wait_until(backing, ended, timeout, || {
+        ram_u64(backing, sig0).unwrap_or(0) == 1 && h.split_seq() > seq0
+    })?;
+    let seq1 = h.split_seq();
+    hook.translation_release.store(true, SeqCst);
+    wait_until(backing, ended, timeout, || {
+        !hook.translation_held.load(SeqCst) && hook.translation_holds.load(SeqCst) >= 2
+    })?;
+    Ok(json!({
+        "mode": "step-split",
+        "split_seq_delta": seq1 - seq0,
+        "translation_holds": hook.translation_holds.load(SeqCst),
+    }))
 }

@@ -4591,6 +4591,13 @@ pub fn shadows_reset() {
 fn split_word(k: usize) -> &'static AtomicU64 {
     unsafe { AtomicU64::from_ptr(global::<u64>(area::SPLIT).wrapping_add(k)) }
 }
+fn split_seq_word() -> &'static AtomicU64 {
+    unsafe { AtomicU64::from_ptr(global::<u64>(area::SPLIT_SEQ)) }
+}
+/// Current VM-wide split-lock sequence number (`GLOBAL_VA`, R5 safe).
+pub fn split_seq() -> u64 {
+    split_seq_word().load(SeqCst)
+}
 /// This vCPU may hold a shadow from now on (set before a shadow is installed, cleared by [`shadows_reset`]).
 pub fn holding() {
     split_word(3 + vcpu()).store(1, SeqCst);
@@ -4609,6 +4616,7 @@ pub fn split_begin(gpa: [u64; 2], vcpus: usize, mut serve: impl FnMut()) {
         serve();
         core::hint::spin_loop();
     }
+    split_seq_word().fetch_add(1, SeqCst);
     split_word(1).store((gpa[0] >> 12) + 1, SeqCst);
     split_word(2).store((gpa[1] >> 12) + 1, SeqCst);
     let mut counts = [0; area::MAX_VCPUS];

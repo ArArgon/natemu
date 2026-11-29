@@ -40,6 +40,7 @@ impl<'a> Hooks<'a> {
                     | IN_SPLIT_LOCK
                     | SPLIT_WAITED
                     | HOST_FLUSH_AFTER_REQUEST
+                    | BEFORE_SERVE_DROPS
             )
         {
             return Err("invalid I/O test hook".into());
@@ -96,6 +97,9 @@ impl<'a> Hooks<'a> {
     }
     pub fn resets(&self, v: usize) -> u64 {
         global_u64(&self.backing.memory, cache::RESETS + v * 8).load(SeqCst)
+    }
+    pub fn split_seq(&self) -> u64 {
+        global_u64(&self.backing.memory, cache::SPLIT_SEQ).load(SeqCst)
     }
     pub fn holding(&self, v: usize) -> u64 {
         global_u64(&self.backing.memory, cache::SPLIT + (3 + v) * 8).load(SeqCst)

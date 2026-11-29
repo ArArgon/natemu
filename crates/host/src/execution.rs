@@ -8021,10 +8021,10 @@ mod tests {
 
     #[test]
     fn shared_mode_rejects_mismatched_abi_version() {
-        assert_eq!(exec::MODE, 38);
-        assert!(!exec::mode_accepted(36));
+        assert_eq!(exec::MODE, 39);
         assert!(!exec::mode_accepted(37));
-        assert!(!exec::mode_accepted(39));
+        assert!(!exec::mode_accepted(38));
+        assert!(!exec::mode_accepted(40));
         assert!(!exec::mode_accepted(0));
         assert!(exec::mode_accepted(exec::MODE));
     }

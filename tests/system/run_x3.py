@@ -398,13 +398,15 @@ finished:"""
                             problems.append(f"leader barrier_requests {k1['barrier_requests']} did not advance >=2 from {fp['baseline_barrier_requests'][0]}")
                         if k1['barrier_joins'] < 1:
                             problems.append(f"leader barrier_joins={k1['barrier_joins']} < 1")
-                        if k1['barrier_epoch'] < fp['baseline_req'] + 2:
-                            problems.append(f"leader barrier_epoch={k1['barrier_epoch']} < baseline+2 ({fp['baseline_req'] + 2})")
+                        if fp['released_epoch'] < fp['baseline_req'] + 2:
+                            problems.append(f"leader released_epoch={fp['released_epoch']} < baseline+2 ({fp['baseline_req'] + 2})")
+                        if k1['barrier_epoch'] < fp['released_epoch']:
+                            problems.append(f"leader barrier_epoch={k1['barrier_epoch']} < released_epoch={fp['released_epoch']}")
                     if i > 0 and fp is not None:
                         if k1['barrier_joins'] <= fp['baseline_barrier_joins'][i]:
                             problems.append(f"cpu{i} barrier_joins={k1['barrier_joins']} did not catch up from baseline {fp['baseline_barrier_joins'][i]}")
-                        if k1['barrier_epoch'] < fp['baseline_req'] + 2:
-                            problems.append(f"cpu{i} barrier_epoch={k1['barrier_epoch']} < baseline+2 ({fp['baseline_req'] + 2})")
+                        if k1['barrier_epoch'] < fp['released_epoch']:
+                            problems.append(f"cpu{i} barrier_epoch={k1['barrier_epoch']} < leader released_epoch={fp['released_epoch']}")
                     if i == 1 and (not c['stats']['halts'] or mem.read(apic.COUNTS(i) + 8 * 0x50) != 1):
                         problems.append(f"cpu{i} capacity {count}, halts {c['stats']['halts']}, "
                                         f"IPIs {mem.read(apic.COUNTS(i) + 8 * 0x50)}")

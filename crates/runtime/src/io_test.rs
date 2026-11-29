@@ -41,3 +41,6 @@ pub fn late_shadows(v: usize) {
 pub fn header_access(v: usize) {
     word(v, HEADER_ACCESSES).fetch_add(1, SeqCst);
 }
+pub fn mark_away_wait(v: usize) {
+    word(v, MARK_AWAY_WAITS).fetch_add(1, SeqCst);
+}
