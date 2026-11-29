@@ -285,10 +285,27 @@ pub(super) fn run(
                 "req_after": req1,
             }))
         }
-        "store-test-reclaim" => Ok(json!({
-            "mode": "store-test-reclaim",
-            "code_fill": backing.store_code_fill(),
-        })),
+        "store-test-reclaim" => {
+            let start = Instant::now();
+            while !ended.load(SeqCst) {
+                if start.elapsed() >= Duration::from_secs(240) {
+                    return Err("store-test-reclaim timed out waiting for VM end".into());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let last_chunk = backing
+                .store_regions()
+                .filter(|&r| r >= 2)
+                .map(|r| ((r - 1) * natemu_abi::execution::cache::store::CHUNKS_PER_REGION) as usize);
+            let last_chunk_epoch = last_chunk.and_then(|idx| backing.store_chunk_epoch(idx));
+            Ok(json!({
+                "mode": "store-test-reclaim",
+                "code_fill": backing.store_code_fill(),
+                "last_chunk_claimed": last_chunk_epoch.is_some_and(|e| e != 0),
+                "last_chunk_epoch": last_chunk_epoch,
+                "trampoline_ok": backing.store_trampoline_ok().unwrap_or(false),
+            }))
+        }
         #[cfg(feature = "io-test-hooks")]
         "drop-slot-reuse" => run_drop_slot_reuse(spec, backing, ended, hook),
         #[cfg(feature = "io-test-hooks")]

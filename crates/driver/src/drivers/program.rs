@@ -2676,7 +2676,7 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
             .ok_or("--s3b-test store-test-reclaim requires >= 2 store regions")?;
         let last_chunk = (regions - 1) * natemu_abi::execution::cache::store::CHUNKS_PER_REGION;
         let chunk = natemu_abi::execution::cache::store::CHUNK_BYTES;
-        if !backing.set_store_code_fill((last_chunk - 1) * chunk)
+        if !backing.set_store_code_fill(last_chunk * chunk)
             || !backing.set_store_code_limit((last_chunk + 1) * chunk)
         {
             return Err("--s3b-test store-test-reclaim failed to position store bounds".into());

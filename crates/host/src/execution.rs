@@ -335,6 +335,17 @@ impl Backing {
         atom.store(page_gen, SeqCst);
         true
     }
+    /// Verifies the store-test trampoline word at `store::trampoline(regions)` in store code backing.
+    #[cfg(feature = "testing")]
+    pub fn store_trampoline_ok(&self) -> Option<bool> {
+        let store = self.store?;
+        let at = cache::store::trampoline(store.regions);
+        let to = cache::store::head_at(at, cache::TAIL as u64);
+        let expected = 0x1400_0000 | (to.wrapping_sub(at) >> 2) as u32 & 0x03ff_ffff;
+        let off = self.store_offset + cache::store::backing(at) as usize;
+        let actual = u32::from_le_bytes(self.memory.read::<4>(off));
+        Some(actual == expected)
+    }
 }
 fn parse_store_bound_str(name: &str, val: Option<&str>, default: u64, min: u64, max: u64) -> Result<u64> {
     let Some(raw) = val else {

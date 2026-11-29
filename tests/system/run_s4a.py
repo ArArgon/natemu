@@ -735,11 +735,14 @@ lh2: pause
     st_sig, st_sig_c1 = SYNC_BASE + 0x700, SYNC_BASE + 0x708
     st_fn = 0x120000
     st_fn_bytes = ref.assemble('inc r14\nret')
-    # Start both vCPUs on unsplit (`want == 0`) boot blocks so whichever claims `last_chunk` places code at
-    # `start + 0` (testing the `+64` `last_chunk` trampoline guard deterministically).
-    st_c0_body_addr = CODE + 0x100
-    st_c1_body_addr = CODE + 0x2100
-    st_c0 = ref.assemble(f'mov eax, {st_c0_body_addr:#x}\njmp rax\n')
+    # Start both vCPUs on unsplit boot blocks (> 32 KiB AArch64 `SEG_BYTES` so `zone()` == None) so whichever
+    # claims `last_chunk` places `code` at `start + 0` (testing the `+64` `last_chunk` trampoline guard).
+    st_pad = b'\x48\xd3\xd0' * 600  # 600x `rcl rax, cl` (1800 B -> ~36 KiB AArch64 > SEG_BYTES)
+    st_c0_body_addr = CODE + 0x2000
+    st_c1_addr = CODE + 0x4000
+    st_c1_body_addr = CODE + 0x6000
+    st_c0 = st_pad + ref.assemble(f'mov eax, {st_c0_body_addr:#x}\njmp rax\n')
+    st_c0_end = CODE + len(st_c0)
     st_c0_body = ref.assemble(
         f'1: pause\ncmp qword ptr [{st_sig_c1:#x}], 1\njne 1b\n'
         f'xor r14d, r14d\nxor r15d, r15d\n'
@@ -747,35 +750,41 @@ lh2: pause
         f'mov eax, {CHAIN_A:#x}\ncall rax\nmov eax, {CHAIN_B:#x}\ncall rax\n'
         f'mov eax, {st_fn:#x}\ncall rax\nmov eax, {st_fn:#x}\ncall rax\n'
         f'mov qword ptr [{st_sig:#x}], 1\n'
+        f'mov eax, {st_c0_end:#x}\njmp rax\n'
     )
-    st_c1 = ref.assemble(f'mov qword ptr [{st_sig_c1:#x}], 1\nmov eax, {st_c1_body_addr:#x}\njmp rax\n')
+    st_c1 = st_pad + ref.assemble(f'mov qword ptr [{st_sig_c1:#x}], 1\nmov eax, {st_c1_body_addr:#x}\njmp rax\n')
+    st_c1_end = st_c1_addr + len(st_c1)
     st_c1_body = ref.assemble(
         f'xor r14d, r14d\n'
         f'1: mov eax, {st_fn:#x}\ncall rax\ncmp qword ptr [{st_sig:#x}], 1\njne 1b\n'
         f'mov eax, {st_fn:#x}\ncall rax\nmov eax, {st_fn:#x}\ncall rax\n'
+        f'mov eax, {st_c1_end:#x}\njmp rax\n'
     )
     st_text = (
         f'identity\nregion {SYNC_BASE:#x} 0x4000\n'
         f'body {CODE:#x} {st_c0.hex()}\nbody {st_c0_body_addr:#x} {st_c0_body.hex()}\n'
-        f'body {CODE + 0x2000:#x} {st_c1.hex()}\nbody {st_c1_body_addr:#x} {st_c1_body.hex()}\n'
+        f'body {st_c1_addr:#x} {st_c1.hex()}\nbody {st_c1_body_addr:#x} {st_c1_body.hex()}\n'
         f'body {st_fn:#x} {st_fn_bytes.hex()}\nbody {CHAIN_A:#x} {JUMPS.hex()}\nbody {CHAIN_B:#x} {JUMPS.hex()}\n'
         f'cpu\nrip {CODE:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n{_regs(rsp=SYNC_BASE + 0x3800)}\n'
-        f'cpu\nrip {CODE + 0x2000:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n{_regs(rsp=SYNC_BASE + 0x3000)}\n'
+        f'cpu\nrip {st_c1_addr:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n{_regs(rsp=SYNC_BASE + 0x3000)}\n'
     )
-    out, _err, probs = _run_checked(
+    out, err, probs = _run_checked(
         host, runtime, a.fexc, st_text, out_dir / 'store-test-reclaim',
-        [st_c0_body_addr + len(st_c0_body), st_c1_body_addr + len(st_c1_body)],
+        [st_c0_end, st_c1_end],
         extra=['--shared-code', '252', '--compile-deadline-ms', '30000', '--s3b-test', 'store-test-reclaim'],
-        env=_clean_env(NATEMU_STORE_TEST='1'), timeout=240,
+        env=_clean_env(NATEMU_STORE_TEST='1', NATEMU_STORE_REGION_CAP='1'), timeout=240,
     )
     if not probs and out:
+        s3b = _parse_kv_json(err, 's3b: ')
+        if not s3b or s3b.get('trampoline_ok') is not True or s3b.get('last_chunk_claimed') is not True:
+            probs.append(f'bad store-test-reclaim s3b: {s3b}')
         stores = [c['stats']['k1']['store'] for c in out['cpus']]
         if any(s[0] < 2 or s[3] != 0 for s in stores):
             probs.append(f'bad store stats (want regions>=2, store_foreign==0): {stores}')
         if sum(s[1] for s in stores) != 1 or any(s[2] < 1 for s in stores):
             probs.append(f'bad store_test writer/entries: {stores}')
-        if out['cpus'][0]['stats']['k1']['barrier_requests'] < 1:
-            probs.append(f"barrier_requests={out['cpus'][0]['stats']['k1']['barrier_requests']}")
+        if sum(c['stats']['k1']['barrier_requests'] for c in out['cpus']) < 1:
+            probs.append(f"barrier_requests={[c['stats']['k1']['barrier_requests'] for c in out['cpus']]}")
     record('store-test-reclaim', probs)
 
     # 9. Windowless DMA near-wrap (`GEN_ROLLED`, `store-gen-rolled-dma`).
