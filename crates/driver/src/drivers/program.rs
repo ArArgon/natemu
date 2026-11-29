@@ -2664,6 +2664,24 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
         args.io_windows.is_some() || args.io_pending || args.io_quiet || args.io_stress,
     );
     let cancelled = AtomicBool::new(false);
+    if s3b_spec.as_ref().is_some_and(|s| s.mode == "store-epoch-rollover")
+        && !backing.set_store_epoch(u64::MAX)
+    {
+        return Err("--s3b-test store-epoch-rollover requires positive store".into());
+    }
+    if s3b_spec.as_ref().is_some_and(|s| s.mode == "store-test-reclaim") {
+        let regions = backing
+            .store_regions()
+            .filter(|&r| r >= 2)
+            .ok_or("--s3b-test store-test-reclaim requires >= 2 store regions")?;
+        let last_chunk = (regions - 1) * natemu_abi::execution::cache::store::CHUNKS_PER_REGION;
+        let chunk = natemu_abi::execution::cache::store::CHUNK_BYTES;
+        if !backing.set_store_code_fill((last_chunk - 1) * chunk)
+            || !backing.set_store_code_limit((last_chunk + 1) * chunk)
+        {
+            return Err("--s3b-test store-test-reclaim failed to position store bounds".into());
+        }
+    }
     let (kicked, supervision, io_result, disk_result, network_result, s3b_result) =
         std::thread::scope(|scope| {
             let network_worker = io_net.as_ref().map(|net| {

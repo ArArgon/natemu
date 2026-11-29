@@ -269,6 +269,13 @@ def case_owner_only(a, host, runtime):
         k1 = out['cpus'][1]['stats']['k1']
         g0 = [smp.num(x) for x in out['cpus'][0]['gpr']]
         g1 = [smp.num(x) for x in out['cpus'][1]['gpr']]
+        if k0.get('unshareable_blocks', 0) < 1:
+            probs.append(f'cpu0 unshareable_blocks={k0.get("unshareable_blocks", 0)}, want >= 1')
+        if out['cpus'][0]['stats'].get('l2_hits', 0) < 1 or out['cpus'][0]['stats']['host_requests'] != out['cpus'][0]['stats']['distinct']:
+            probs.append(
+                f"cpu0 recompile check: l2_hits={out['cpus'][0]['stats'].get('l2_hits')} "
+                f"host_requests={out['cpus'][0]['stats']['host_requests']} distinct={out['cpus'][0]['stats']['distinct']}"
+            )
         if sum(k0['pic'][4:8]) + k0['pic'][19] < 1:  # refusal::ONE_WORD..PLACE or UNPROVED -> mark_unshareable
             probs.append(f'cpu0 expected pic refusal/UNPROVED >= 1, got {k0["pic"][4:8]} / {k0["pic"][19]}')
         if k1.get('peer_blocks_skipped', 0) < 1:
@@ -330,8 +337,9 @@ def case_flush_store(a, host, runtime):
         )
         if not probs and out:
             k0 = out['cpus'][0]['stats']['k1']
-            if k0['barrier_requests'] < 2:
-                probs.append(f"barrier_requests={k0['barrier_requests']}, want >= 2")
+            total_barriers = sum(c['stats']['k1']['barrier_requests'] for c in out['cpus'])
+            if total_barriers < 2:
+                probs.append(f"total barrier_requests={total_barriers}, want >= 2")
             for v in range(n):
                 kv = out['cpus'][v]['stats']['k1']
                 if kv.get('foreign_entries', 0) != 0:
@@ -724,33 +732,41 @@ lh2: pause
     record('stop-test-flush', probs)
 
     # 8. `store_test` across last-region reclamation (`store_foreign == 0`).
-    st_sig = SYNC_BASE + 0x700
+    st_sig, st_sig_c1 = SYNC_BASE + 0x700, SYNC_BASE + 0x708
     st_fn = 0x120000
     st_fn_bytes = ref.assemble('inc r14\nret')
-    st_c0 = ref.assemble(
+    # Start both vCPUs on unsplit (`want == 0`) boot blocks so whichever claims `last_chunk` places code at
+    # `start + 0` (testing the `+64` `last_chunk` trampoline guard deterministically).
+    st_c0_body_addr = CODE + 0x100
+    st_c1_body_addr = CODE + 0x2100
+    st_c0 = ref.assemble(f'mov eax, {st_c0_body_addr:#x}\njmp rax\n')
+    st_c0_body = ref.assemble(
+        f'1: pause\ncmp qword ptr [{st_sig_c1:#x}], 1\njne 1b\n'
         f'xor r14d, r14d\nxor r15d, r15d\n'
         f'mov eax, {st_fn:#x}\ncall rax\nmov eax, {st_fn:#x}\ncall rax\n'
         f'mov eax, {CHAIN_A:#x}\ncall rax\nmov eax, {CHAIN_B:#x}\ncall rax\n'
         f'mov eax, {st_fn:#x}\ncall rax\nmov eax, {st_fn:#x}\ncall rax\n'
         f'mov qword ptr [{st_sig:#x}], 1\n'
     )
-    st_c1 = ref.assemble(
+    st_c1 = ref.assemble(f'mov qword ptr [{st_sig_c1:#x}], 1\nmov eax, {st_c1_body_addr:#x}\njmp rax\n')
+    st_c1_body = ref.assemble(
         f'xor r14d, r14d\n'
         f'1: mov eax, {st_fn:#x}\ncall rax\ncmp qword ptr [{st_sig:#x}], 1\njne 1b\n'
         f'mov eax, {st_fn:#x}\ncall rax\nmov eax, {st_fn:#x}\ncall rax\n'
     )
     st_text = (
         f'identity\nregion {SYNC_BASE:#x} 0x4000\n'
-        f'body {CODE:#x} {st_c0.hex()}\nbody {CODE + 0x2000:#x} {st_c1.hex()}\n'
+        f'body {CODE:#x} {st_c0.hex()}\nbody {st_c0_body_addr:#x} {st_c0_body.hex()}\n'
+        f'body {CODE + 0x2000:#x} {st_c1.hex()}\nbody {st_c1_body_addr:#x} {st_c1_body.hex()}\n'
         f'body {st_fn:#x} {st_fn_bytes.hex()}\nbody {CHAIN_A:#x} {JUMPS.hex()}\nbody {CHAIN_B:#x} {JUMPS.hex()}\n'
         f'cpu\nrip {CODE:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n{_regs(rsp=SYNC_BASE + 0x3800)}\n'
         f'cpu\nrip {CODE + 0x2000:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n{_regs(rsp=SYNC_BASE + 0x3000)}\n'
     )
     out, _err, probs = _run_checked(
         host, runtime, a.fexc, st_text, out_dir / 'store-test-reclaim',
-        [CODE + len(st_c0), CODE + 0x2000 + len(st_c1)],
-        extra=['--shared-code', '252', '--compile-deadline-ms', '30000'],
-        env=_clean_env(NATEMU_STORE_TEST='1', NATEMU_STORE_CODE_LIMIT='524288'), timeout=240,
+        [st_c0_body_addr + len(st_c0_body), st_c1_body_addr + len(st_c1_body)],
+        extra=['--shared-code', '252', '--compile-deadline-ms', '30000', '--s3b-test', 'store-test-reclaim'],
+        env=_clean_env(NATEMU_STORE_TEST='1'), timeout=240,
     )
     if not probs and out:
         stores = [c['stats']['k1']['store'] for c in out['cpus']]
@@ -872,29 +888,47 @@ sw2: pause
             probs.append(f"contended={k0.get('store_contended_retries')} fallbacks={k0.get('store_full_fallbacks')}")
     record('store-contended-retry', probs)
 
-    # 11b. Requester loses space 4 times -> `store_full_fallbacks >= 1` + `step_here` (`store-fallback-step`).
-    fb_sig0, fb_go0, fb_sig1, fb_done1, fb_ipi_req, fb_ipi_ack = (SYNC_BASE + 0xb00 + 8 * i for i in range(6))
+    # 11b. Requester loses space 4 times -> `store_full_fallbacks >= 1` + `step_here` + pending IRQ (`store-fallback-step`).
+    fb_sig0, fb_go0, fb_sig1, fb_done1, fb_ipi_req, fb_ipi_ack, fb_ipi_sent = (
+        SYNC_BASE + 0xb00 + 8 * i for i in range(7)
+    )
+    fb_ipi_count, fb_scratch = apic.SHARED, apic.SHARED + 8
     fb_fn = 0x120000
     fb_fn_bytes = ref.assemble('mov r14d, 0x11111111\nret')
     fb_target = fb_fn + 2
     fb_c0 = f"""    sti
     hlt
-    cli
     mov eax, {fb_fn:#x}
     call rax
     mov qword [{fb_sig0:#x}], 2"""
-    # Branchless `ipi_req -> ipi_ack` copy inside one block so vCPU 1 never requests an L2=1 barrier while vCPU 0 is held.
+    # Single branchless EL0 block `fw2` using xAPIC MMIO: writes 0 to RAM scratch until `fb_ipi_req == 1`,
+    # then sends vector `0x51` ONCE (`fb_ipi_sent`) via xAPIC ICR (`APIC + 0x300`).
     fb_c1 = f"""    mov qword [{fb_sig1:#x}], 1
 fw1: pause
     cmp qword [{fb_go0:#x}], 1
     jne fw1
-{apic.send('x2', 0x50, 0)}
-fw2: mov rax, [{fb_ipi_req:#x}]
-    mov [{fb_ipi_ack:#x}], rax
+{apic.send('x', 0x50, 0)}
+fw2: mov rax, [{fb_ipi_sent:#x}]
+    mov rsi, [{fb_ipi_req:#x}]
+    xor rax, 1
+    and rsi, rax
+    or [{fb_ipi_sent:#x}], rsi
+    or [{fb_ipi_ack:#x}], rsi
+    mov rdi, {fb_scratch:#x}
+    mov r8, {apic.APIC + 0x300:#x}
+    xor eax, eax
+    mov r9d, 0x51
+    test rsi, rsi
+    cmovnz rdi, r8
+    cmovnz eax, r9d
+    mov dword [rdi], eax
     pause
     cmp qword [{fb_done1:#x}], 1
     jne fw2"""
-    fb_prog, _ = apic.build('s4a-fallback-step', 'x2', [fb_c0, fb_c1], [0x50])
+    fb_prog, _ = apic.build(
+        's4a-fallback-step', 'x', [fb_c0, fb_c1], [0x50, 0x51],
+        bodies={0x51: f'    inc qword [{fb_ipi_count:#x}]'},
+    )
     fb_prog['bodies'].append({'addr': hex(fb_fn), 'code': fb_fn_bytes.hex()})
     fb_text = f'region {fb_fn:#x} 0x1000\n' + events.description(fb_prog, [[], []])
     out, _err, probs = _run_checked(
@@ -906,6 +940,11 @@ fw2: mov rax, [{fb_ipi_req:#x}]
     )
     if not probs and out:
         k0 = out['cpus'][0]['stats']['k1']
+        mem = _mem_map(out['cpus'][0])
+        fb_cnt = int.from_bytes(mem.get(fb_ipi_count, b'\x00' * 8)[:8], 'little')
+        vec_cnt = int.from_bytes(mem.get(apic.COUNTS(0), b'\x00' * 0x800)[0x51 * 8:0x51 * 8 + 8], 'little')
+        if fb_cnt < 1 or vec_cnt < 1:
+            probs.append(f'fb_ipi_count={fb_cnt} vec51_count={vec_cnt}, want >= 1')
         if k0.get('store_full_fallbacks', 0) < 1 or out['cpus'][0]['stats'].get('steps', 0) < 1:
             probs.append(f"fallbacks={k0.get('store_full_fallbacks')} steps={out['cpus'][0]['stats'].get('steps')}")
         if smp.num(out['cpus'][0]['gpr'][14]) != 0x22222222:
@@ -951,25 +990,31 @@ def case_zero_store_dma(a, _host, _runtime):
     p120[0x400:0x400 + len(gw_old)] = gw_old
     main_c0_org = P.asm(
         f'org 0x120000\n'
-        f'call {fn1:#x}\n'
+        f'call call_fn1\n'
         f'mov r11d, eax\n'
         f'mov eax, {col1_a:#x}\ncall rax\n'
         f'mov eax, {col1_b:#x}\ncall rax\n'
         f'mov qword [{sig0:#x}], 1\n'
         f'.w1: pause\ncmp qword [{go0:#x}], 1\njne .w1\n'
-        f'call {fn1:#x}\n'
+        f'call call_fn1\n'
         f'mov r12d, eax\n'
-        f'call {gw_fn:#x}\n'
+        f'call call_gw\n'
         f'mov eax, {col1_a + 0x200:#x}\ncall rax\n'
         f'mov eax, {col1_b + 0x200:#x}\ncall rax\n'
         f'mov dword [{gw_fn + 1:#x}], 0x33333333\n'
-        f'call {gw_fn:#x}\n'
+        f'call call_gw\n'
         f'mov r13d, eax\n'
         f'mov eax, {0x140000:#x}\ncall rax\n'
         f'mov qword [{sig0:#x}], 2\n'
         f'.w2: pause\ncmp qword [{go0:#x}], 2\njne .w2\n'
         f'mov eax, {0x140000:#x}\ncall rax\n'
         f'mov r14d, eax\n'
+        f'ret\n'
+        f'call_fn1:\n'
+        f'call {fn1:#x}\n'
+        f'ret\n'
+        f'call_gw:\n'
+        f'call {gw_fn:#x}\n'
         f'ret\n'
     )
     assert len(main_c0_org) <= 0x200

@@ -285,6 +285,10 @@ pub(super) fn run(
                 "req_after": req1,
             }))
         }
+        "store-test-reclaim" => Ok(json!({
+            "mode": "store-test-reclaim",
+            "code_fill": backing.store_code_fill(),
+        })),
         #[cfg(feature = "io-test-hooks")]
         "drop-slot-reuse" => run_drop_slot_reuse(spec, backing, ended, hook),
         #[cfg(feature = "io-test-hooks")]
@@ -1140,11 +1144,13 @@ fn run_store_fallback_step(spec: &Spec, backing: &Backing, ended: &AtomicBool) -
     let mut tag = h.arm(0, AFTER_STORE_RETRY)?;
     write_ram_u64(backing, go0, 1)?;
     for round in 1..=4u64 {
-        wait_until(backing, ended, timeout, || h.get(0, REACHED) == tag)?;
+        wait_until(backing, ended, timeout, || h.get(0, REACHED) == tag)
+            .map_err(|e| format!("store-fallback-step round {round} reach: {e}"))?;
         if h.get(0, TIMEOUT) != 0 {
             return Err(format!("store-fallback-step round {round} timed out"));
         }
-        wait_until(backing, ended, timeout, || backing.store_l2_live() == Some(1))?;
+        wait_until(backing, ended, timeout, || backing.store_l2_live() == Some(1))
+            .map_err(|e| format!("store-fallback-step round {round} l2_live: {e} (l2={:?})", backing.store_l2_live()))?;
         let next = if round < 4 {
             h.arm(0, AFTER_STORE_RETRY)?
         } else {
@@ -1153,17 +1159,27 @@ fn run_store_fallback_step(spec: &Spec, backing: &Backing, ended: &AtomicBool) -
         h.release(0, tag);
         tag = next;
     }
-    wait_until(backing, ended, timeout, || h.get(0, REACHED) == tag)?;
+    wait_until(backing, ended, timeout, || h.get(0, REACHED) == tag)
+        .map_err(|e| format!("store-fallback-step BEFORE_STORE_FALLBACK reach: {e}"))?;
     if h.get(0, TIMEOUT) != 0 {
         return Err("store-fallback-step BEFORE_STORE_FALLBACK timed out".into());
     }
+    let req_before = backing
+        .store_barrier_snapshot()
+        .map_or(0, |(req, ..)| req);
     write_ram_u64(backing, ipi_req, 1)?;
-    wait_until(backing, ended, timeout, || ram_u64(backing, ipi_ack).unwrap_or(0) == 1)?;
+    wait_until(backing, ended, timeout, || {
+        ram_u64(backing, ipi_ack).unwrap_or(0) == 1
+            && backing
+                .store_barrier_snapshot()
+                .is_some_and(|(req, ..)| req > req_before)
+    })?;
     if !h.rewrite_quiet(target_gpa, &(new_imm as u32).to_le_bytes()) {
         return Err("store-fallback-step rewrite_quiet failed".into());
     }
     h.release(0, tag);
-    wait_until(backing, ended, timeout, || ram_u64(backing, sig0).unwrap_or(0) == 2)?;
+    wait_until(backing, ended, timeout, || ram_u64(backing, sig0).unwrap_or(0) == 2)
+        .map_err(|e| format!("store-fallback-step sig0==2: {e} (sig0={:?})", ram_u64(backing, sig0)))?;
     write_ram_u64(backing, done1, 1)?;
     Ok(json!({
         "mode": "store-fallback-step",
@@ -1178,12 +1194,9 @@ fn run_store_epoch_rollover(spec: &Spec, backing: &Backing, ended: &AtomicBool) 
     };
     let timeout = Duration::from_secs(15);
     wait_until(backing, ended, timeout, || {
-        ram_u64(backing, sig0).unwrap_or(0) == 1 && backing.store_epoch().is_some_and(|e| e >= 1)
+        ram_u64(backing, sig0).unwrap_or(0) == 1 && backing.store_epoch() == Some(u64::MAX)
     })?;
-    if !backing.set_store_epoch(u64::MAX)
-        || !backing.set_store_chunk_epoch(0, u64::MAX, 7)
-        || !backing.set_store_chunk_epoch(3, u64::MAX, 7)
-    {
+    if !backing.set_store_chunk_epoch(3, u64::MAX, 7) {
         return Err("store-epoch-rollover requires positive store".into());
     }
     write_ram_u64(backing, go0, 1)?;

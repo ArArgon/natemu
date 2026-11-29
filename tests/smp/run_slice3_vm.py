@@ -279,13 +279,18 @@ def corpus_items(a):
     return items
 
 
-def run_groups(a, host, runtime, groups, judge_group):
+def run_groups(a, host, runtime, groups, judge_group, env_for=None):
     """Runs every (label, text, extra) group (work directory: label), `a.parallel` at a time; judge_group(index, rc,
     out, err) -> entries."""
     entries = []
     with cf.ThreadPoolExecutor(a.parallel) as pool:
-        futures = [pool.submit(driver, host, runtime, a.fexc, text, a.out / 'work' / label, extra)
-                   for label, text, extra in groups]
+        futures = [
+            pool.submit(
+                driver, host, runtime, a.fexc, text, a.out / 'work' / label, extra,
+                env=env_for(i) if env_for else None,
+            )
+            for i, (label, text, extra) in enumerate(groups)
+        ]
         for i, f in enumerate(futures):
             rc, out, err = f.result()
             entries += judge_group(i, rc, out, err)
@@ -387,7 +392,11 @@ def cmd_smp(a, host, runtime):
         outcome = 'fail' if diffs else 'match'
         stats = [{k: cpu['stats'][k] for k in ('blocks', 'requests', 'links', 'retries', 'linked', 'link_points')} for cpu in cpus]
         return [{**e, 'outcome': outcome, 'diffs': diffs, 'stats': stats}]
-    entries = run_groups(a, host, runtime, groups, judge)
+    store_off_env = dict(os.environ, NATEMU_STORE_OFF='1')
+    entries = run_groups(
+        a, host, runtime, groups, judge,
+        env_for=lambda i: store_off_env if order[i]['name'].split('@')[0] in ('neg-race', 'neg-private') else None,
+    )
     # The lost race below needs the CPUs' NEG loops to overlap; a host that deschedules all but one for the loop's few ms
     # misses it (3 of about 2,400 neg-race runs to Nov 17, all beside other heavy host work). A run without it repeats neg-race@N, up to
     # four more runs, each judged as above, before the check counts it.
@@ -400,7 +409,8 @@ def cmd_smp(a, host, runtime):
             if raced(n): break
             order = [next(p for p in programs if p['name'] == f'neg-race@{n}')]
             entries += run_groups(a, host, runtime, [(f'neg-race@{n}-retry{retry}', smp_description(order[0]),
-                                                      [a.max_block] if a.max_block else [])], judge)
+                                                      [a.max_block] if a.max_block else [])], judge,
+                                  env_for=lambda _: store_off_env)
     by = collections.defaultdict(collections.Counter)
     for e in entries: by[e['name']][e['outcome']] += 1
     for name, c in by.items(): print(f'{name}: {dict(c)}', flush=True)

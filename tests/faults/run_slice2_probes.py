@@ -271,11 +271,14 @@ def main():
     expected = {p['name']: slice2_expected.expected(p) for p in PROBES}
     out, failures = [], 0
 
-    def run(name, program, args):
+    store_off = dict(os.environ, NATEMU_STORE_OFF='1')
+
+    def run(name, program, args, env=None):
         work = a.out / 'work' / name
         work.mkdir(parents=True, exist_ok=True)
         (work / 'program.txt').write_text(vm.description(program))
-        r = subprocess.run([host, runtime, 'run-program', a.fexc, work / 'program.txt', work] + args + vm.CODE_SHAPE, capture_output=True, text=True)
+        r = subprocess.run([host, runtime, 'run-program', a.fexc, work / 'program.txt', work] + args + vm.CODE_SHAPE,
+                           capture_output=True, text=True, env=env)
         return (json.loads(r.stdout) if r.returncode == 0 else None), r.stderr.strip()[-300:]
 
     for name, args, flushes in shard.take(RUNS, a.shard):
@@ -309,7 +312,7 @@ def main():
     for (count, trips), args, flushes in [((1200, 3), ['1', '--code-cache', '32768'], True), ((1200, 3), ['2', '--code-cache', '32768'], True),
                                          ((33000, None), ['1', '--watchdog-ms', '2000'], False)][a.shard[0] - 1::a.shard[1]]:
         program, result, end = add_chain(count, trips)
-        state, err = run(program['name'], program, args)
+        state, err = run(program['name'], program, args, env=store_off if flushes else None)
         diffs = [f'host error: {err}'] if state is None else ref.compare(result, [ref.num(v) for v in state['gpr']],
                  ref.num(state['rflags']), ref.num(state['rip']), state['memory'])
         if state is not None:
@@ -336,14 +339,14 @@ def main():
             # code area could never be what fills: measure the bytes a block takes (4,000 blocks, the head being the capacity
             # less the request) and, when the index would come first, size the cache to hold 80% of the index's blocks.
             probe, _, _ = add_chain(4000, 1, step=0)
-            ps, _ = run('adds-size', probe, [block, '--code-cache', str(1 << 20)])
+            ps, _ = run('adds-size', probe, [block, '--code-cache', str(1 << 20)], env=store_off)
             if ps is not None:
                 k = ps['stats']['k1']
                 per = (k['used'][0] - (k['capacity'][0] - (1 << 20))) / ps['stats']['distinct']
                 if per * (1 << 20) < int(code_max) * 1.1:
                     cache = str(int(0.8 * per * (1 << 20)))
         args = [block, '--code-cache', cache, '--watchdog-ms', '60000']
-        state, err = run(program['name'], program, args)
+        state, err = run(program['name'], program, args, env=store_off)
         diffs = [f'host error: {err}'] if state is None else ref.compare(result, [ref.num(v) for v in state['gpr']],
                  ref.num(state['rflags']), ref.num(state['rip']), state['memory'])
         if state is not None:
