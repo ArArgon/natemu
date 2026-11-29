@@ -418,9 +418,9 @@ Chunk 3 builds the tail on today's private areas, where it is an A/B of its own.
 - `gen[page]`, a new `AtomicU32`: the page's code generation. A record keeps the generations of its source pages as its
   placer read them. **A block is live iff `DEAD` is clear and each of its generations equals its page's now.**
 
-Private, per vCPU: for each frame, a list of its own L1 entries of blocks from that frame, which is what a drain walks
+Private, per vCPU (reassigned from S3 to S4a with shared-store placement): for each frame, a bounded list of its own L1 entries of blocks from that frame, which is what a cross-vCPU drain walks
 (third review, B2: a post names a frame, and nothing else finds a vCPU's L1 entries of a frame short of scanning 262,144
-owner words). L1 entries are reused all the time (the second way, CR3 loads, a table changing context), so the list is
+owner words). S3 continues to use `PAGE_BLOCKS` (`Block::next`, `invalidate(gpa) -> cut_one`). L1 entries are reused all the time (the second way, CR3 loads, a table changing context), so the list is
 not threaded through them (follow-up review, F1: a refilled entry would cut the old frame's list): it is an append-only
 arena of {L1 entry, block} items chained per frame (two items for a crossing block), and a drain empties an entry only
 if it still holds that block. A full arena empties all of this vCPU's L1 and starts again.
@@ -733,10 +733,9 @@ plan's first draft put second is done (the counting boot); what is still worth c
    through the one patch function; `prune`/`suspend`/`relink` removed. Counts L-s and checked transfers; A/B: the cost of
    the forms alone, which decides whether chunk 7 goes ahead on step 1 of P1 or waits for its guards.
 5. **The VM-wide flush barrier,** driving today's per-vCPU flushes together, with away at every wait. `shared-flush`.
-6. **Per-vCPU currency out of the record** (on P1's exact L2): `checked`, the walk's flags and the linear chains move to
-   the L1 owner lists; the private per-frame lists of L1 entries (section 6).
-7. **The switch** (`machine.shared_code`, off by default): placement into chunks, publication, adoption, generations and
-   the write of section 6, lock-free shared links with the `synced` rule, the armed count. Every system test and mutation of section 9.
+6. **Per-vCPU currency out of the record** (Split across S3 and S4a on P1's exact L2): S3 moves `checked`, the walk's flags (`GLOBAL`/`LARGE`) and the linear chains (`Block::lnext` / `LINEAR_HEADS`) out of `Block` into the L1 owner lists (`L1_OWNERS`, `L1_PAGES`/`L1_GLOBAL_PAGES`) while retaining `PAGE_BLOCKS` (`Block::next`, `invalidate(gpa) -> cut_one`) for private invalidation. The private bounded per-frame `{slot, block}` L1 index (section 6), its D9 budget, and its frame-index drain/wrap acceptance tests move cleanly into S4a (chunk 7) when cross-vCPU shared drains require them.
+7. **The switch** (`machine.shared_code`, off by default, S4a/S4b): private frame-to-L1 `{slot, block}` index + placement into chunks, publication, adoption, generations and
+   the write of section 6, lock-free shared links with the `synced` rule, the armed count. Every system test and mutation of section 9 plus the frame-index acceptance tests.
 8. **Measurement and default.** One A/B on the M4 (the desktop case, hackbench, the build), `docs/benchmarks.md`, the
    gate; then the per-vCPU path is deleted.
 

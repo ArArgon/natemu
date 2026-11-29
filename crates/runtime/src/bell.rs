@@ -98,7 +98,8 @@ mod on {
             cache::control().slot_contexts[k]
         }
         fn target(&self, rip: u64, context: u64) -> Option<u64> {
-            cache::current_at(rip, context).map(|b| b.source_gpa[0])
+            let s = unsafe { &*crate::execution::record() };
+            cache::target_frame_peek(rip, context, |va| crate::execution::answer_peek_state(s, va))
         }
         fn read(&self, gpa: u64, out: &mut [u8; sm::BEFORE]) -> bool {
             crate::execution::guest_ram().copy_out(gpa, out)

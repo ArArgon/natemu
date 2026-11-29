@@ -111,8 +111,12 @@ fn from_el0(spsr: u64) -> bool {
 /// between.
 const WINDOW: core::ops::Range<u64> = PRIVATE..cache::store::END_VA;
 
-fn record() -> *mut State {
+pub(crate) fn record() -> *mut State {
     STATE_VA as *mut State
+}
+#[cfg(feature = "profile")]
+pub(crate) fn answer_peek_state(s: &State, va: u64) -> Option<(u64, u32)> {
+    page_record::answer_peek(s, va)
 }
 unsafe fn load() -> State {
     unsafe { read_record(record()) }
@@ -248,9 +252,50 @@ pub unsafe fn start() -> ! {
 /// Enters the block for `s.cpu.rip`, or steps its first instruction when a write killed it as it was placed.
 unsafe fn dispatch(s: &mut State) -> ! {
     match unsafe { find(s) } {
-        Some(block) => unsafe { enter(s, block) },
+        Some((block, _)) => unsafe { enter(s, block) },
         None => step(s),
     }
+}
+/// Borrow-safe `cache::lookup` wrapper using `WalkCache` for first/second fetch walks.
+fn lookup_with_walks(
+    s: &mut State,
+    rip: u64,
+    context: u64,
+    walks: &mut WalkCache,
+    count_remap: bool,
+) -> Option<(&'static Block, u32)> {
+    #[cfg(feature = "page-study")]
+    let run_lookup = match walks.peek_first_study(s, rip) {
+        Ok((gpa0, _)) => cache::has_lookup_candidate(rip, gpa0, context),
+        Err(_) => false,
+    };
+    #[cfg(not(feature = "page-study"))]
+    let run_lookup = true;
+    if !run_lookup {
+        return None;
+    }
+    #[cfg(feature = "page-study")]
+    page_study::block_begin();
+    let Ok((gpa0, flags0)) = walks.reval_first(s, rip) else {
+        return None;
+    };
+    let va1 = (rip & !4095).wrapping_add(4096);
+    cache::lookup(rip, context, gpa0, count_remap, &mut |snap| {
+        if !cache::gens_live_snap(snap) {
+            return cache::Mapped::No;
+        }
+        let f1 = if snap.paddr2 == u64::MAX {
+            cache::WALK_GLOBAL
+        } else {
+            match walks.reval_second(s, va1) {
+                Ok((g1, f1)) if g1 == snap.paddr2 => f1,
+                _ => return cache::Mapped::No,
+            }
+        };
+        cache::Mapped::Yes(leaves(s, [flags0, f1]))
+    })
+    .ok()
+    .flatten()
 }
 /// The block for `s.cpu.rip`: from the cache (L2; L1 was probed by the fast dispatcher), else asks the host for it and
 /// places it. Pending invalidations are taken first, and again after placing. A write that raced the block's fetch (a
@@ -263,7 +308,7 @@ unsafe fn dispatch(s: &mut State) -> ! {
 /// system instruction at the RIP is executed ([`system`]) and the search goes on at the next RIP (so the block found
 /// may be for a later RIP than the one asked for).
 #[inline(always)]
-unsafe fn find(s: &mut State) -> Option<&'static Block> {
+unsafe fn find(s: &mut State) -> Option<(&'static Block, u32)> {
     unsafe { find_from(s, false, None) }
 }
 /// [`find`]; `after_system`: the search goes on right after a system instruction run outside it ([`sys_fast`]), so a
@@ -272,7 +317,7 @@ unsafe fn find_from(
     s: &mut State,
     after_system: bool,
     mut carry_walks: Option<(u64, u64, u64, u64, u64, u64, WalkCache)>,
-) -> Option<&'static Block> {
+) -> Option<(&'static Block, u32)> {
     let mut flushed = false;
     #[cfg(feature = "perf")]
     let mut chained = after_system;
@@ -331,7 +376,7 @@ unsafe fn find_from(
                 s.shadow_steps += 1;
             }
             match unsafe { step_here(s) } {
-                Some(block) => return Some(block),
+                Some(block) => return Some((block, 0)),
                 None => continue,
             }
         }
@@ -354,44 +399,13 @@ unsafe fn find_from(
         let p = crate::perf::enter(crate::perf::LOOKUP);
         let found = if s.cpu.rip == s.stop_at {
             None
-        } else if let Some(b) = cache::current_at(s.cpu.rip, context) {
-            Some(b)
         } else {
-            #[cfg(feature = "page-study")]
-            let run_lookup = match walks.peek_first_study(s, s.cpu.rip) {
-                Ok((gpa0, _)) => cache::has_lookup_candidate(s.cpu.rip, gpa0, context),
-                Err(_) => false,
-            };
-            #[cfg(not(feature = "page-study"))]
-            let run_lookup = true;
-            if run_lookup {
-                #[cfg(feature = "page-study")]
-                page_study::block_begin();
-                if let Ok((gpa0, flags0)) = walks.reval_first(s, s.cpu.rip) {
-                    cache::lookup(
-                        s.cpu.rip,
-                        context,
-                        gpa0,
-                        flags0,
-                        s.cpu.cr4 & CR4_PGE != 0,
-                        true,
-                        |va| match walks.reval_second(s, va) {
-                            Ok((g, f)) => cache::MappedPage::Ok(g, f),
-                            Err(_) => cache::MappedPage::No,
-                        },
-                    )
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
+            lookup_with_walks(s, s.cpu.rip, context, &mut walks, true)
         };
         crate::perf::leave(p);
-        s.unlinks += cache::take_demoted();
-        let block = match found {
+        let (block, block_walked) = match found {
             // K2: a system instruction's decode, kept when it was translated: executed with no host exit.
-            Some(b) if b.flags & cache::SYSTEM != 0 => {
+            Some((b, _)) if b.flags & cache::SYSTEM != 0 => {
                 s.l2_hits += 1;
                 #[cfg(feature = "perf")]
                 {
@@ -399,13 +413,13 @@ unsafe fn find_from(
                     chained = true;
                 }
                 match unsafe { executed(s, cache::system_of(b)) } {
-                    Some(block) => return Some(block),
+                    Some(block) => return Some((block, 0)),
                     None => continue,
                 }
             }
-            Some(b) => {
+            Some(pair) => {
                 s.l2_hits += 1;
-                b
+                pair
             }
             None => {
                 let outcome = if s.cpu.rip == s.stop_at {
@@ -446,7 +460,7 @@ unsafe fn find_from(
                                 }
                             }
                         }
-                        cache::block_by_id(copy_id)
+                        (cache::block_by_id(copy_id), walked(s))
                     }
                     ReuseOutcome::Stale => return None,
                     ReuseOutcome::Flushed => continue,
@@ -465,7 +479,7 @@ unsafe fn find_from(
                         }
                         s.requests += 1;
                         let p = crate::perf::enter(crate::perf::PLACE);
-                        let walked = walked(s);
+                        let block_walked = walked(s);
                         let placed_epoch = s.generation;
                         let outcome = cache::place(
                             &h,
@@ -473,7 +487,7 @@ unsafe fn find_from(
                             context,
                             s.source_gpa,
                             cache::control().fetch_gen,
-                            walked,
+                            block_walked,
                             s.link_points,
                             s.dispatch_exit,
                             s.rep_exits,
@@ -493,7 +507,7 @@ unsafe fn find_from(
                             halt(s, stop::REUSE_MISMATCH)
                         }
                         match outcome {
-                            cache::PlaceOutcome::Ready(block) => block,
+                            cache::PlaceOutcome::Ready(block) => (block, block_walked),
                             cache::PlaceOutcome::Stale | cache::PlaceOutcome::Flushed => return None,
                             cache::PlaceOutcome::Full => {
                                 if flushed {
@@ -551,7 +565,7 @@ unsafe fn find_from(
                             }
                         }
                         match unsafe { executed(s, instruction) } {
-                            Some(block) => return Some(block),
+                            Some(block) => return Some((block, 0)),
                             None => continue,
                         }
                     }
@@ -562,11 +576,6 @@ unsafe fn find_from(
                 }
             }
         };
-        // Perf chunk 25: a block whose first instruction is a translated STI is not entered where that STI would take its
-        // slow path, an exit to this very boundary (IF = 0 with an event held, `events::held`, as the event-pending byte
-        // `enter` writes would say), nor under a shadow (`enter` would end it before the STI completes, and the STI's exit
-        // to its own start would then put a boundary inside it) or with RF set (that exit would clear RF with no
-        // instruction completed): the STI runs here as its kept decode ran before, and the search goes on after it.
         if block.flags & cache::STI_FIRST != 0
             && (s.cpu.mov_ss | s.sti_shadow != 0
                 || s.cpu.rflags & RFLAGS_RF != 0
@@ -582,28 +591,20 @@ unsafe fn find_from(
             );
             continue;
         }
-        // M2 task 4: a block whose first instruction carries a test that leaves the block before anything ran (the x87 guess
-        // of a unit compiled for a stack top, a pending denormal) is not entered with RF set: that instruction runs alone
-        // (a one-instruction unit has neither test). So such a test, when it fires at the block's first instruction, never
-        // sees an RF that belongs to that very instruction, and may take every instruction before it as completed, which
-        // is right for a block reached by a link or the dispatcher with the resident's RF stale ([`x87_guess_miss`]).
-        // (Only where the test would fire now: every fault's return is an IRET with RF set, and a one-instruction unit
-        // is a round trip to the host.)
         if (s.cpu.rflags & RFLAGS_RF != 0 || s.cpu.mov_ss != 0 || s.sti_shadow != 0)
             && first_test_fires(block)
         {
             match unsafe { step_here(s) } {
-                Some(block) => return Some(block),
+                Some(block) => return Some((block, 0)),
                 None => continue,
             }
         }
         // S4: a block at an armed instruction breakpoint is entered only from here, after the check above.
         let id = cache::id_of(block);
         if !at_breakpoint(&s.cpu, s.cpu.rip) {
-            cache::fill_l1(s.cpu.rip, id);
-            s.unlinks += cache::take_demoted();
+            cache::fill_l1(s.cpu.rip, id, block_walked);
         }
-        return Some(cache::block_by_id(id));
+        return Some((cache::block_by_id(id), block_walked));
     }
 }
 /// M2 (owner decision, November 2): uncached RAM keeps x86 strong ordering. UC reads and writes are made in program
@@ -768,40 +769,9 @@ fn kept_system(s: &mut State, walks: &mut WalkCache) -> Option<System> {
     let context = s.cpu.code_context();
     let found = if s.cpu.rip == s.stop_at {
         None
-    } else if let Some(b) = cache::current_at(s.cpu.rip, context) {
-        Some(b)
     } else {
-        #[cfg(feature = "page-study")]
-        let run_lookup = match walks.peek_first_study(s, s.cpu.rip) {
-            Ok((gpa0, _)) => cache::has_lookup_candidate(s.cpu.rip, gpa0, context),
-            Err(_) => false,
-        };
-        #[cfg(not(feature = "page-study"))]
-        let run_lookup = true;
-        if run_lookup {
-            #[cfg(feature = "page-study")]
-            page_study::block_begin();
-            if let Ok((gpa0, flags0)) = walks.reval_first(s, s.cpu.rip) {
-                cache::lookup(
-                    s.cpu.rip,
-                    context,
-                    gpa0,
-                    flags0,
-                    s.cpu.cr4 & CR4_PGE != 0,
-                    true,
-                    |va| match walks.reval_second(s, va) {
-                        Ok((g, f)) => cache::MappedPage::Ok(g, f),
-                        Err(_) => cache::MappedPage::No,
-                    },
-                )
-            } else {
-                None
-            }
-        } else {
-            None
-        }
+        lookup_with_walks(s, s.cpu.rip, context, walks, true).map(|(b, _)| b)
     };
-    s.unlinks += cache::take_demoted();
     let b = found.filter(|b| b.flags & cache::SYSTEM != 0)?;
     if s.plain_step != 0 {
         return None;
@@ -920,13 +890,14 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
         };
         let link_mark = crate::perf::link_mark();
         // A target killed as it was placed is neither linked to nor entered: its instruction is stepped.
-        let Some(target) = find(&mut s) else {
+        let Some((target, target_walked)) = find(&mut s) else {
             if source.is_some() {
                 s.stale_links += 1;
             }
             step(&mut s)
         };
         let target_flags = target.flags;
+        let target_global = target_walked & cache::WALK_GLOBAL != 0;
         let target_id = (target_flags & cache::STEP == 0).then(|| cache::id_of(target));
         match source {
             // Flushed, or its page invalidated (queued), while the target was found.
@@ -945,9 +916,8 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
                 match {
                     let p = crate::perf::enter(crate::perf::PATCH);
                     let rip = s.cpu.rip;
-                    let linked = cache::link(&mut s, src, target_id, here, rip);
+                    let linked = cache::link(&mut s, src, target_id, here, rip, target_global);
                     crate::perf::leave(p);
-                    s.unlinks += cache::take_demoted();
                     linked
                 } {
                     cache::Link::Linked(n) => {
@@ -1013,12 +983,17 @@ unsafe fn sys_fast(frame: &NativeFrame, elr: u64) {
     let s = unsafe { &mut *record() };
     let rip = frame.x[0];
     let p = crate::perf::enter(crate::perf::LOOKUP);
-    let found = cache::current_at(rip, s.cpu.code_context());
+    let found = page_record::answer_peek(s, rip & !4095).and_then(|(gpa0, _)| {
+        cache::lookup_peek(rip, s.cpu.code_context(), gpa0, true, |va| {
+            page_record::answer_peek(s, va)
+        })
+        .map(|(b, _)| b)
+    });
     crate::perf::leave(p);
-    let Some(i) = found
+    let Some((i, sys_pages)) = found
         .filter(|b| b.flags & cache::SYSTEM != 0)
-        .map(cache::system_of)
-        .filter(|i| matches!(i.kind, system::SYSCALL | system::SYSRET | system::SYSENTER | system::INT | system::IRET))
+        .map(|b| (cache::system_of(b), 1 + u64::from(b.source_gpa[1] != u64::MAX)))
+        .filter(|(i, _)| matches!(i.kind, system::SYSCALL | system::SYSRET | system::SYSENTER | system::INT | system::IRET))
     else {
         return declined(s, rip, SysFastDecline::NotCurrent);
     };
@@ -1047,11 +1022,18 @@ unsafe fn sys_fast(frame: &NativeFrame, elr: u64) {
         return declined(s, rip, SysFastDecline::Boundary);
     }
     let ran_id = cache::id_of(ran);
-    unsafe { sys_commit(s, frame, rip, i, Some(ran_id)) }
+    unsafe { sys_commit(s, frame, rip, i, Some(ran_id), Some(sys_pages)) }
 }
 /// [`sys_fast`] from the bank on.
 #[inline(always)]
-unsafe fn sys_commit(s: &mut State, frame: &NativeFrame, rip: u64, i: System, ran: Option<u32>) {
+unsafe fn sys_commit(
+    s: &mut State,
+    frame: &NativeFrame,
+    rip: u64,
+    i: System,
+    ran: Option<u32>,
+    sys_peek_pages: Option<u64>,
+) {
     bank(&mut s.cpu, frame, frame.nzcv, true);
     s.cpu.rip = rip;
     completed(s);
@@ -1066,17 +1048,16 @@ unsafe fn sys_commit(s: &mut State, frame: &NativeFrame, rip: u64, i: System, ra
             system::SYSCALL => sce && s.cpu.code_mode() == Some(CodeMode::Bits64),
             system::SYSRET => sce && s.cpu.cpl == 0 && (i.size != 8 || paging::canonical(s.cpu.gpr[1])),
             system::SYSENTER => msr_get(cpu::msr(cpu::MSR_SYSENTER_CS).unwrap()) & 0xfffc != 0,
-            // M2 task 4: INT n (a 32-bit program's system call without the kernel's helper page: Go's 386 runtime) and
-            // IRET (the kernel's way back from it). Unlike the three above they read and write guest memory and may
-            // fault: the transaction delivers its own fault ([`system`]), and everything after it here (the debug state,
-            // the events now takeable, the target's segments, the lookup at the RIP it left) is what `find` would do
-            // after any system instruction, so nothing needs them to succeed. Nothing before this point has walked or
-            // written guest memory, as for the others.
             system::INT | system::IRET => true,
             _ => false,
         };
     if !commits {
         return declined(s, rip, SysFastDecline::Other);
+    }
+    if let Some(pages) = sys_peek_pages {
+        let c = cache::control();
+        c.revalidated += 1;
+        c.page_hits += pages;
     }
     let generation = s.generation;
     s.linker += u64::from(ran.is_some());
@@ -1097,74 +1078,15 @@ unsafe fn sys_commit(s: &mut State, frame: &NativeFrame, rip: u64, i: System, ra
     let mut walks = WalkCache::new();
     let found = if s.cpu.rip == s.stop_at {
         None
-    } else if let Some(b) = cache::current_at(s.cpu.rip, context) {
-        Some(b)
     } else {
-        #[cfg(feature = "page-study")]
-        {
-            match walks.peek_first_study(s, s.cpu.rip) {
-                Ok((gpa0, flags0)) => {
-                    let found = if cache::has_lookup_candidate(s.cpu.rip, gpa0, context) {
-                        page_study::block_begin();
-                        if let Ok((gpa0, flags0)) = walks.reval_first(s, s.cpu.rip) {
-                            cache::lookup(
-                                s.cpu.rip,
-                                context,
-                                gpa0,
-                                flags0,
-                                s.cpu.cr4 & CR4_PGE != 0,
-                                true,
-                                |va| match walks.reval_second(s, va) {
-                                    Ok((g, f)) => cache::MappedPage::Ok(g, f),
-                                    Err(_) => cache::MappedPage::No,
-                                },
-                            )
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    match found {
-                        None => {
-                            let hit = shared_fast(s, s.cpu.rip, context, Some((gpa0, flags0)), Some(&mut walks), &mut false);
-                            if hit.is_some() {
-                                let _ = walks.reval_first(s, s.cpu.rip);
-                            }
-                            hit
-                        }
-                        found => found,
-                    }
-                }
-                Err(_) => None,
-            }
-        }
-        #[cfg(not(feature = "page-study"))]
-        if let Ok((gpa0, flags0)) = walks.reval_first(s, s.cpu.rip) {
-            let found = cache::lookup(
-                s.cpu.rip,
-                context,
-                gpa0,
-                flags0,
-                s.cpu.cr4 & CR4_PGE != 0,
-                true,
-                |va| match walks.reval_second(s, va) {
-                    Ok((g, f)) => cache::MappedPage::Ok(g, f),
-                    Err(_) => cache::MappedPage::No,
-                },
-            );
-            match found {
-                None => shared_fast(s, s.cpu.rip, context, Some((gpa0, flags0)), Some(&mut walks), &mut false),
-                found => found,
-            }
-        } else {
-            None
+        match lookup_with_walks(s, s.cpu.rip, context, &mut walks, true) {
+            Some(hit) => Some(hit),
+            None => shared_fast(s, s.cpu.rip, context, None, Some(&mut walks), &mut false),
         }
     };
-    s.unlinks += cache::take_demoted();
     crate::perf::leave(p);
-    let Some(target) = found
-        .filter(|b| {
+    let Some((target, target_walked)) = found
+        .filter(|(b, _)| {
             b.flags & cache::SYSTEM == 0
                 && !(s.cpu.rflags & RFLAGS_RF != 0 && (b.flags & cache::STI_FIRST != 0 || first_test_fires(b)))
         })
@@ -1183,8 +1105,7 @@ unsafe fn sys_commit(s: &mut State, frame: &NativeFrame, rip: u64, i: System, ra
         s.stale_links += 1;
     }
     // (DR7 arms nothing: no block is at a breakpoint.)
-    cache::fill_l1(s.cpu.rip, target_id);
-    s.unlinks += cache::take_demoted();
+    cache::fill_l1(s.cpu.rip, target_id, target_walked);
     #[cfg(feature = "perf")]
     {
         cache::control().system_from[SYS_FAST] += 1;
@@ -1263,39 +1184,42 @@ unsafe fn miss_fast(frame: &NativeFrame) {
     cache::select_l1(context);
     let (remapped, mut unknown) = (cache::control().remapped, false);
     let p = crate::perf::enter(crate::perf::LOOKUP);
-    let found = if let Some(b) = cache::current_at(rip, context) {
-        Some(b)
-    } else {
-        let Some((gpa0, flags0)) = page_record::answer(s, rip & !4095) else {
-            crate::perf::leave(p);
-            return decline_fast(fast_decline::UNKNOWN);
-        };
-        let found = cache::lookup(
-            rip,
-            context,
-            gpa0,
-            flags0,
-            s.cpu.cr4 & CR4_PGE != 0,
-            false,
-            |va| match page_record::answer(s, va) {
-                Some((g, f)) => cache::MappedPage::Ok(g, f),
-                None => {
-                    unknown = true;
-                    cache::MappedPage::Unknown
-                }
-            },
-        );
-        if let Some(b) = found {
-            cache::control().page_hits += 1 + u64::from(b.source_gpa[1] != u64::MAX);
-        }
-        match found {
-            None if !unknown => shared_fast(s, rip, context, Some((gpa0, flags0)), None, &mut unknown),
-            found => found,
-        }
+    let Some((gpa0, flags0)) = page_record::answer(s, rip & !4095) else {
+        crate::perf::leave(p);
+        return decline_fast(fast_decline::UNKNOWN);
     };
-    s.unlinks += cache::take_demoted();
+    let va1 = (rip & !4095).wrapping_add(4096);
+    let lookup_res = cache::lookup(rip, context, gpa0, false, &mut |snap| {
+        if !cache::gens_live_snap(snap) {
+            return cache::Mapped::No;
+        }
+        let f1 = if snap.paddr2 == u64::MAX {
+            cache::WALK_GLOBAL
+        } else {
+            let Some((g1, f1)) = page_record::answer(s, va1) else {
+                unknown = true;
+                return cache::Mapped::Unknown;
+            };
+            if g1 != snap.paddr2 {
+                return cache::Mapped::No;
+            }
+            f1
+        };
+        cache::Mapped::Yes(leaves(s, [flags0, f1]))
+    });
+    let found = match lookup_res {
+        Err(cache::LookupBail) => {
+            unknown = true;
+            None
+        }
+        Ok(Some((b, walked))) => {
+            cache::control().page_hits += 1 + u64::from(b.source_gpa[1] != u64::MAX);
+            Some((b, walked))
+        }
+        Ok(None) => shared_fast(s, rip, context, Some((gpa0, flags0)), None, &mut unknown),
+    };
     crate::perf::leave(p);
-    let Some(target) = found else {
+    let Some((target, target_walked)) = found else {
         // (A `No` the search passed over is counted again by the full path's walk.)
         cache::control().remapped = remapped;
         return decline_fast(if unknown { fast_decline::UNKNOWN } else { fast_decline::NO_BLOCK });
@@ -1304,7 +1228,7 @@ unsafe fn miss_fast(frame: &NativeFrame) {
         // M2 task 4: a kept IRET runs from here in one pass ([`sys_commit`]); it returns only having declined.
         let i = cache::system_of(target);
         if i.kind == system::IRET {
-            unsafe { sys_commit(s, frame, rip, i, None) };
+            unsafe { sys_commit(s, frame, rip, i, None, None) };
         }
         return decline_fast(fast_decline::SYSTEM);
     }
@@ -1323,8 +1247,7 @@ unsafe fn miss_fast(frame: &NativeFrame) {
     s.blocks += 1;
     s.l2_hits += 1;
     cache::control().fast_taken += 1;
-    cache::fill_l1(rip, target_id);
-    s.unlinks += cache::take_demoted();
+    cache::fill_l1(rip, target_id, target_walked);
     select_guest_space(s);
     crate::perf::enter(crate::perf::GUEST);
     unsafe {
@@ -1343,7 +1266,7 @@ fn shared_fast(
     pre_first: Option<(u64, u32)>,
     mut walks: Option<&mut WalkCache>,
     unknown: &mut bool,
-) -> Option<&'static Block> {
+) -> Option<(&'static Block, u32)> {
     let (reuse, reuse_fences) = {
         let c = cache::control();
         (c.reuse, c.reuse_fences)
@@ -1427,7 +1350,7 @@ fn shared_fast(
         }
         flags
     } else {
-        cache::GLOBAL
+        cache::WALK_GLOBAL
     };
     if cache::state_acquire(t) & (cache::BLOCK_READY | cache::BLOCK_DEAD) != cache::BLOCK_READY
         || !cache::gens_live(t)
@@ -1436,11 +1359,12 @@ fn shared_fast(
     {
         return None;
     }
-    let entered = cache::shared_at(t, rip, leaves(s, [first, second])).ok();
+    let w = leaves(s, [first, second]);
+    let entered = cache::shared_at(t, rip, w).ok();
     if entered.is_some() && !walk {
         cache::control().page_hits += 1 + u64::from(crosses);
     }
-    entered
+    entered.map(|b| (b, w))
 }
 /// One more decline of [`miss_fast`] for `reason` (`fast_decline`): a plain increment.
 #[inline(always)]
@@ -1489,7 +1413,7 @@ unsafe fn after_system(
         s.stale_links += 1;
     }
     match found {
-        Some(target) => unsafe { enter(&mut s, target) },
+        Some((target, _)) => unsafe { enter(&mut s, target) },
         None => step(&mut s),
     }
 }
@@ -1786,7 +1710,7 @@ unsafe fn reused(
         let c = cache::control();
         (c.fetched, c.reuse_fences, c.reuse)
     };
-    let global = leaves(s, [fetched as u32 & 0xff, cache::GLOBAL]) & cache::GLOBAL != 0;
+    let global = leaves(s, [fetched as u32 & 0xff, cache::WALK_GLOBAL]) & cache::WALK_GLOBAL != 0;
     if cache::entered_moved(rip, s.fetch[0], None, s.fetch[0] != u64::MAX && global, true) {
         cache::control().remapped += 1;
     }
@@ -1862,13 +1786,13 @@ unsafe fn reused(
             let need_share = !limited
                 && b.flags & cache::TRANSLATION == 0
                 && b.flags & cache::UNSHAREABLE == 0
-                && walk & cache::GLOBAL == 0
+                && walk & cache::WALK_GLOBAL == 0
                 && cache::shares(b.context);
             let already_translation = !limited && b.flags & cache::TRANSLATION != 0;
             let shared_id = if already_translation {
                 Some(b_id)
             } else if need_share {
-                match cache::share(s, None, b_id) {
+                match cache::share(s, None, b_id, walk & cache::WALK_GLOBAL != 0) {
                     cache::ShareOutcome::Ready(t_id) => Some(t_id),
                     cache::ShareOutcome::Ineligible | cache::ShareOutcome::Full => None,
                     cache::ShareOutcome::Stale => {
@@ -2391,8 +2315,8 @@ fn fetch_walk(s: &mut State, va: u64) -> Result<(u64, u32), [u64; 3]> {
             // M2: guest RAM of any memory type (code may run from UC memory, SDM Vol.3 14.3.3); M2 Part 2: or the firmware
             // image (docs/restructure/firmware-mode.md), asked out of line only for a page that is not RAM.
             Ok(t) if guest_ram().range(t.gpa & !4095, 4096).is_some() || rom_page(t.gpa & !4095) => {
-                let flags = if t.global { cache::GLOBAL } else { 0 }
-                    | if t.leaf_bytes > 4096 { cache::LARGE } else { 0 }
+                let flags = if t.global { cache::WALK_GLOBAL } else { 0 }
+                    | if t.leaf_bytes > 4096 { cache::WALK_LARGE } else { 0 }
                     | if t.dirty { cache::LEAF_DIRTY } else { 0 };
                 return Ok((t.gpa & !4095, flags));
             }
@@ -2418,18 +2342,31 @@ fn rom_page(gpa: u64) -> bool {
 fn page_translation(s: &mut State, va: u64, _who: usize) -> Result<(u64, u32), [u64; 3]> {
     page_record::translation(s, va)
 }
-/// A translation's flags from its source pages' leaves (`GLOBAL`, `LARGE` each; an unused page `GLOBAL` alone): global
-/// when every leaf is and CR4.PGE is set (SDM Vol.3 4.10.2.4), large when any leaf is.
+/// A translation's flags from its source pages' leaves (`WALK_GLOBAL`, `WALK_LARGE` each; an unused page `WALK_GLOBAL` alone):
+/// global when every leaf is and `CR4.PGE` is set (SDM Vol.3 4.10.2.4), large when any leaf is.
 fn leaves(s: &State, [a, b]: [u32; 2]) -> u32 {
-    let global = s.cpu.cr4 & CR4_PGE != 0 && a & b & cache::GLOBAL != 0;
-    (if global { cache::GLOBAL } else { 0 }) | (a | b) & cache::LARGE
+    crate::cache_s1::leaves(s.cpu.cr4, [a, b])
+}
+#[cfg(feature = "io-test-hooks")]
+pub(crate) fn guard_stop_walk(s: &mut State, rip: u64, expected_gpa0: u64) -> Option<u32> {
+    if let Some((gpa0, flags0)) = page_record::answer(s, rip & !0xfff)
+        && gpa0 == expected_gpa0
+    {
+        return Some(leaves(s, [flags0, cache::WALK_GLOBAL]));
+    }
+    if let Ok((gpa0, flags0)) = fetch_walk(s, rip & !0xfff)
+        && gpa0 == expected_gpa0
+    {
+        return Some(leaves(s, [flags0, cache::WALK_GLOBAL]));
+    }
+    None
 }
 /// The flags of the translation the last request's fetch walks made for `s.source_gpa` ([`fetch_page`]): a placement
 /// is a TLB fill, as a revalidation.
 fn walked(s: &State) -> u32 {
     let f = cache::control().fetched;
     let second = if s.source_gpa[1] == u64::MAX {
-        cache::GLOBAL
+        cache::WALK_GLOBAL
     } else {
         (f >> 8) as u32 & 0xff
     };
@@ -2573,11 +2510,8 @@ fn tlb(s: &mut State, global: bool) {
     let p = crate::perf::enter(crate::perf::TLB);
     let t0 = ticks();
     match cache::tlb(global) {
-        Some(n) => s.unlinks += n + cache::take_demoted(),
-        None => {
-            s.unlinks += cache::take_demoted();
-            halt(s, stop::BAD_LINK);
-        }
+        Some(n) => s.unlinks += n,
+        None => halt(s, stop::BAD_LINK),
     }
     if global || tables::reset_cr3() {
         crate::study::holding(!global); // a CR3 load's own full reset is what the study asks about
@@ -3133,9 +3067,7 @@ unsafe fn missed(frame: &NativeFrame) -> ! {
     #[cfg(feature = "pic-count")]
     {
         let context = s.cpu.code_context();
-        let k = if cache::current_at(s.cpu.rip, context).is_some() {
-            natemu_abi::pic::count::MISS_CURRENT
-        } else if cache::kept_at(s.cpu.rip, context).is_some() {
+        let k = if cache::kept_at(s.cpu.rip, context).is_some() {
             natemu_abi::pic::count::MISS_REVALIDATE
         } else {
             natemu_abi::pic::count::MISS_NEW
@@ -4795,7 +4727,7 @@ fn step(s: &mut State) -> ! {
             Reply::Fault(fault) => {
                 deliver(s, Event::Exception(fault));
                 match unsafe { find(s) } {
-                    Some(block) => unsafe { enter(s, block) },
+                    Some((block, _)) => unsafe { enter(s, block) },
                     None => continue,
                 }
             }
@@ -4809,7 +4741,7 @@ fn step(s: &mut State) -> ! {
                 }
                 // (In this loop, not through `dispatch`, which would recurse into `step`: `None` steps the next instruction.)
                 match unsafe { find(s) } {
-                    Some(block) => unsafe { enter(s, block) },
+                    Some((block, _)) => unsafe { enter(s, block) },
                     None => continue,
                 }
             }

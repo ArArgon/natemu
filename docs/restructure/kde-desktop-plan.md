@@ -237,10 +237,10 @@ smoke per batch.
   - **Decision:** S2 Decision Run trade-off documented transparently; proceeding into **M3 S3** per this plan
     (S3's TLB/global cleanup and S4a/S4b code store work will act directly on the warm-path dispatch overhead).
 
-### S3 Per-vCPU state out of the records (shared-code plan chunk 6) — about 500 lines
+### S3 Per-vCPU state out of the records (shared-code plan chunk 6, private-L1-state split) — about 500 lines
 
-- **Work:** `Block::checked`, the walk's `GLOBAL`/`LARGE` and `lnext` move to the private L1 owner lists.
-- **Tests:** K1's TLB programs (INVLPG, CR3, PGE toggles, #PF of a code page) at 1-4 vCPUs.
+- **Work:** `Block::checked`, `Block::lnext` (`LINEAR_HEADS`), stored `Block` walk flags (`GLOBAL`/`LARGE`/`INBOUND`/`OFF0`/`OFF1`), and legacy non-D3 relink/suspend (`suspend`, `relink`, `prune_tlb`, `drop_suspended`, `enter_low_cr3`, `NATEMU_LINK_FORM=plain`) are removed. `TL1_PAGES` becomes `L1_PAGES` + `L1_GLOBAL_PAGES`, `L1_OWNERS` carries `L1_GLOBAL`/`L1_LARGE` metadata, `lookup` is borrow-safe with post-walk validation, `CTLB` / `guard_stop_ctlb` / `bell::Here::target` require validated mapping evidence, and `PAGE_BLOCKS` (`Block::next`, `invalidate(gpa) -> cut_one`) is retained through S3 (Chunk 6's bounded private frame-to-L1 `{slot, block}` index, its D9 budget, and its frame-index acceptance tests are formally reassigned to **S4a**).
+- **Tests:** K1's TLB programs (`INVLPG`, `CR3`, `CR4.PGE` toggles, `#PF` distinct-frame remap, crossing `PAGE_GENS`/collision SMC, `guard_stop_ctlb`, SMP isolation, `UNSHAREABLE` non-poisoning fresh-PIC exit) at 1–4 vCPUs, zero-store D3 checks, `NATEMU_LINK_FORM=plain` host refusal, and the S3 negative-control mutations.
 
 ### S3b VM-wide flush barrier (`shared::Barrier`, D14) — about 500 lines
 
@@ -260,12 +260,12 @@ smoke per batch.
 
 ### S4a Placement into the store, owner only, with reclamation (D12-D14) — about 700 lines
 
-- **Work:** every vCPU places into, files and publishes in the store, executing only its own blocks; per-chunk PC
+- **Work:** every vCPU places into, files and publishes in the store, executing only its own blocks; Chunk 6's bounded private frame-to-L1 `{slot, block}` index (plus its D9 budget inside `LOOKUP_BYTES` replacing `PAGE_BLOCKS` / `Block::next` full L1 sweeps on cross-vCPU drain) is introduced here alongside store placement; per-chunk PC
   ownership index entry (with release store of chunk count) published before the L2 CAS (R7) and used by `block_at`, the
   host's audits and symbolization; the writable private head; adoptable blocks'
   literal exits in D12's interim form; store reclamation through S3b's VM-wide barrier when the store fills, with forward progress
   for a requester that loses the freed space (5.2's open question, designed here).
-- **Tests:** the system family at 1-4 vCPUs; a block placed by vCPU 1 never entered by vCPU 0 (counter); `block_at`
+- **Tests:** the system family at 1-4 vCPUs; private frame-to-L1 `{slot, block}` index drain/arena-wrap acceptance tests (moved from S3); a block placed by vCPU 1 never entered by vCPU 0 (counter); `block_at`
   against a full scan at every K1 stop; a store-full reclamation with a peer running, a peer parked through several
   epochs, a held host reply and a completed non-idempotent MMIO read; a requester losing the freed space must complete;
   section 9's deadlock mutations.

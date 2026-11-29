@@ -35,6 +35,19 @@ mod on {
         bits: [[u64; 8]; 4],
     }
     #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct EvictEntry {
+        rip: u64,
+        context: u64,
+        prev_epoch: u64,
+        id: u32,
+        epoch_gen: u32,
+    }
+    const EVICT_WAYS: usize = 4;
+    const EVICT_SETS: usize = 16384;
+    const EVICTS_OFFSET: usize = TABLES + (SLOTS + 1) * ENTRIES * size_of::<Region>();
+
+    #[repr(C)]
     struct Head {
         current: u64,
         next: u64,
@@ -52,9 +65,15 @@ mod on {
         used: [u64; SLOTS + 1],
         /// The epoch each set was last cleared for code at.
         born: [u64; SLOTS],
+        /// Monotonic generation for `EvictEntry` table (`0` unused; bumped on global flush / reset).
+        evict_gen: u32,
+        _evict_pad: u32,
     }
     const _: () = assert!(size_of::<Head>() <= 4096);
-    const _: () = assert!(TABLES + (SLOTS + 1) * ENTRIES * size_of::<Region>() <= natemu_abi::execution::cache::PCID_STUDY_BYTES);
+    const _: () = assert!(
+        EVICTS_OFFSET + EVICT_SETS * EVICT_WAYS * size_of::<EvictEntry>()
+            <= natemu_abi::execution::cache::PCID_STUDY_BYTES
+    );
     fn head() -> &'static mut Head {
         // SAFETY: this vCPU's lookup area; only its resident touches the study's part.
         unsafe { &mut *cache::lookup_area::<Head>(PCID_STUDY) }
@@ -214,6 +233,72 @@ mod on {
         count()[CODE + if refill { REFILL } else { FIRST }] += 1;
         h.flags |= if refill { 2 } else { 8 };
     }
+    fn evict_set(id: u32, rip: u64, context: u64) -> &'static mut [EvictEntry] {
+        let mut h = rip ^ context.rotate_left(23) ^ (u64::from(id)).rotate_left(41);
+        h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let set = ((h >> (64 - EVICT_SETS.trailing_zeros())) as usize) & (EVICT_SETS - 1);
+        // SAFETY: `EVICTS_OFFSET + EVICT_SETS * EVICT_WAYS * size_of::<EvictEntry>() <= PCID_STUDY_BYTES` is asserted above.
+        unsafe {
+            let base = cache::lookup_area::<EvictEntry>(PCID_STUDY + EVICTS_OFFSET)
+                .add(set * EVICT_WAYS);
+            core::slice::from_raw_parts_mut(base, EVICT_WAYS)
+        }
+    }
+    fn cur_evict_gen() -> u32 {
+        let h = head();
+        if h.evict_gen == 0 {
+            h.evict_gen = 1;
+        }
+        h.evict_gen
+    }
+    pub fn clear_all_evicts() {
+        let h = head();
+        let next = h.evict_gen.wrapping_add(1);
+        h.evict_gen = if next == 0 { 1 } else { next };
+    }
+    pub fn note_cr3_evict(id: u32, rip: u64, context: u64, old_epoch: u64) {
+        if id == 0 || old_epoch == 0 {
+            return;
+        }
+        let g = cur_evict_gen();
+        let ways = evict_set(id, rip, context);
+        let mut empty = None;
+        for (w, e) in ways.iter_mut().enumerate() {
+            if e.epoch_gen != g || e.prev_epoch == 0 {
+                empty.get_or_insert(w);
+            } else if e.id == id && e.rip == rip && e.context == context {
+                e.prev_epoch = old_epoch;
+                return;
+            }
+        }
+        let w = empty.unwrap_or((id as usize) & (EVICT_WAYS - 1));
+        ways[w] = EvictEntry { rip, context, prev_epoch: old_epoch, id, epoch_gen: g };
+    }
+    pub fn clear_cr3_evict_id(id: u32, rip: u64, context: u64) {
+        if id == 0 {
+            return;
+        }
+        let g = cur_evict_gen();
+        for e in evict_set(id, rip, context).iter_mut() {
+            if e.epoch_gen == g && e.id == id && e.rip == rip && e.context == context {
+                e.prev_epoch = 0;
+            }
+        }
+    }
+    pub fn on_fill_l1(id: u32, rip: u64, context: u64, global: bool, current_epoch: u64) {
+        let g = cur_evict_gen();
+        let mut prev_epoch = 0;
+        for e in evict_set(id, rip, context).iter_mut() {
+            if e.epoch_gen == g && e.id == id && e.rip == rip && e.context == context && e.prev_epoch != 0 {
+                if current_epoch > e.prev_epoch {
+                    prev_epoch = e.prev_epoch;
+                }
+                e.prev_epoch = 0;
+                break;
+            }
+        }
+        revalidated(prev_epoch, global);
+    }
     /// Every bucket switch (`from` ran for `ticks`): a resident entry runs from leaving `GUEST` to entering it.
     #[inline(always)]
     pub fn switched(from: u64, to: u64, t: u64, ticks: u64) {
@@ -265,8 +350,17 @@ mod off {
     pub fn missed(_: bool, _: u64, _: bool, _: bool, _: u64) {}
     #[inline(always)]
     pub fn installed(_: bool, _: u64, _: bool, _: bool) {}
+    #[allow(dead_code)]
     #[inline(always)]
     pub fn revalidated(_: u64, _: bool) {}
+    #[inline(always)]
+    pub fn clear_all_evicts() {}
+    #[inline(always)]
+    pub fn note_cr3_evict(_: u32, _: u64, _: u64, _: u64) {}
+    #[inline(always)]
+    pub fn clear_cr3_evict_id(_: u32, _: u64, _: u64) {}
+    #[inline(always)]
+    pub fn on_fill_l1(_: u32, _: u64, _: u64, _: bool, _: u64) {}
 }
 #[cfg(not(feature = "pcid-study"))]
 pub use off::*;

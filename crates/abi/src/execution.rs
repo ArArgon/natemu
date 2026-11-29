@@ -19,7 +19,8 @@ use crate::{
 /// `Shared::mode` of the execution mode. 34: `Control` dropped `armed`/`armed_words` and gained tail/stop-test fields (a
 /// resident of another layout stops at its start, as for any other mode, instead of faulting at EL1).
 /// 36: adds `REQUEST_CHECK_TRANSLATE` (`3`).
-pub const MODE: u64 = 36;
+/// 37: S3 per-vCPU state out of records (`Block::checked`/`lnext`, `LINEAR_HEADS`, `TL1_PAGES` -> `L1_PAGES` + `L1_GLOBAL_PAGES`).
+pub const MODE: u64 = 37;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -1006,17 +1007,19 @@ pub mod cache {
     /// compared with the host's answer, in sets of [`CHECKED_WAYS`] by a hash of both ([`CHECKED_ENTRIES`] of {RIP, number +
     /// 1}): each such entry is compared once, as stage 3 compared each instance it filed once (a pair a full set evicted is
     /// compared again). Emptied by a reset. Untouched, so unbacked, without the check.
-    pub const CHECKED_AT: usize = (TL1_PAGES + TL1_BITS / 8).next_multiple_of(4096);
+    pub const CHECKED_AT: usize = (L1_GLOBAL_PAGES + L1_FILTER_BYTES).next_multiple_of(4096);
     pub const CHECKED_ENTRIES: usize = 1 << 14;
     pub const CHECKED_WAYS: usize = 4;
     /// Per-page physical code generations (`AtomicU32` per 4 KiB page up to 35 GiB), replacing [`FKEYS`].
     pub const PAGE_GENS: usize = (PAGE_STAMPS + crate::page_study::BYTES).next_multiple_of(4096);
     pub const PAGE_GENS_BYTES: usize = 4 * super::MAX_GUEST_PAGES;
-    /// Frame-keyed plan step 1b: a filter of linear pages (bit `page % TL1_BITS`) holding a byte of a shared translation that
-    /// an L1 entry enters at that address since the filter was last cleared ([`Control::tl1_any`]): an INVLPG or #PF of a
-    /// page whose bit is clear has no such entry to empty.
-    pub const TL1_PAGES: usize = (PAGE_GENS + PAGE_GENS_BYTES).next_multiple_of(4096);
-    pub const TL1_BITS: usize = 1 << 15;
+    /// S3 private linear page filters (`page & (L1_FILTER_BITS - 1)`): non-global ([`L1_PAGES`], cleared on every
+    /// `tlb(false)`/`tlb(true)`/`reset`) and global ([`L1_GLOBAL_PAGES`], cleared only on `tlb(true)`/`reset`) unguarded
+    /// active L1 entries.
+    pub const L1_FILTER_BITS: usize = 1 << 15;
+    pub const L1_FILTER_BYTES: usize = L1_FILTER_BITS / 8;
+    pub const L1_PAGES: usize = (PAGE_GENS + PAGE_GENS_BYTES).next_multiple_of(4096);
+    pub const L1_GLOBAL_PAGES: usize = L1_PAGES + L1_FILTER_BYTES;
     pub const PCID_STUDY_BYTES: usize = 17 * MIB;
     /// EL0 sampler (`profile` resident builds): the study part holds the sample ring ([`crate::sample`]).
     /// [`Control::pcid_study`]'s counters: CR3 loads to a space still modelled, to a new one and of the current value, and
@@ -1085,16 +1088,23 @@ pub mod cache {
     /// K1: the block each L1 entry enters (u32 block number + 1; 0: empty; table t's at `L1_OWNERS + 4 * L1_ENTRIES * t`),
     /// so a CR3 load empties only the entries of blocks it makes stale.
     pub const L1_OWNERS: usize = 0x1_0000;
-    /// Perf chunk 19: per L1 table, the indices of its entries filled with a non-[`GLOBAL`] block since the table was
-    /// last cleared or a CR3 load last looked at them (u32 each, `Control::l1_listed[t]` of them, table t's at
-    /// `L1_LISTS + 4 * L1_ENTRIES * t`; an owner word's [`L1_LISTED`] bit says its index is on the list, so it is there
-    /// once). A CR3 load leaves every global block current, so these are the only entries it may have to empty.
+    /// S3: per L1 table, the indices of its entries filled with an unguarded block (global or non-global) since the table was
+    /// last cleared or compacted (`Control::l1_listed[t]` of them, table t's at `L1_LISTS + 4 * L1_ENTRIES * t`; an owner
+    /// word's [`L1_LISTED`] bit says its index is on the list, so it is there once).
     pub const L1_LISTS: usize = L1_OWNERS + 4 * L1_ENTRIES * L1_TABLES;
-    pub const L1_LISTED: u32 = 1 << 31;
+    /// Low 28 bits of an `L1_OWNERS` word hold the `record_id` (`0` = empty slot).
+    pub const L1_ID_MASK: u32 = (1 << crate::shared::RECORD_BITS) - 1;
+    /// Entry mapped via an effective global translation (`CR4.PGE == 1 && PTE.G == 1`); survives `tlb(false)`.
+    pub const L1_GLOBAL: u32 = 1 << 28;
+    /// Entry's guest bytes sit on at least one `2 MiB` page-table leaf.
+    pub const L1_LARGE: u32 = 1 << 29;
     /// Kept in way 0's owner word only: the set's next victim is way 1 (fill-order replacement; a hint for performance,
     /// never a condition of correctness). Every raw read of an owner word masks [`L1_FLAGS`].
     pub const L1_NEXT: u32 = 1 << 30;
-    pub const L1_FLAGS: u32 = L1_LISTED | L1_NEXT;
+    pub const L1_LISTED: u32 = 1 << 31;
+    /// Preserved across `empty_l1(t, i)` (keeps list membership and set replacement toggle while clearing owner ID/TLB flags).
+    pub const L1_META_FLAGS: u32 = L1_LISTED | L1_NEXT;
+    pub const L1_FLAGS: u32 = L1_LISTED | L1_NEXT | L1_GLOBAL | L1_LARGE;
     /// The slots of the set `rip` indexes: (way 0, way 1).
     pub const fn l1_slots_of(rip: u64) -> (usize, usize) {
         let set = (rip & L1_SET_MASK) as usize;
@@ -1201,15 +1211,10 @@ pub mod cache {
     /// source byte in it (number + 1; 0: none); each block chains to the previous one of each of its source pages
     /// ([`Block::next`]). Nonzero only for pages in this vCPU's code summary.
     pub const PAGE_BLOCKS: usize = (WRITABLE_SUMMARY + SUMMARY_BYTES).next_multiple_of(4096);
-    /// K1, the linear map: [`LINEAR_BUCKETS`] chain heads (u32, block number + 1) by a hash of a linear page; each block is
-    /// on the chains of the linear pages of its first and last byte ([`Block::lnext`]), so an INVLPG or a #PF looks only at
-    /// blocks hashed to its pages. Dead blocks leave a chain when a walk of it meets them.
-    pub const LINEAR_HEADS: usize = PAGE_BLOCKS + 4 * super::MAX_GUEST_PAGES;
-    pub const LINEAR_BUCKETS: usize = 1 << 16;
     /// Perf chunk 10's hint table, kept only to count what it would have lost (frame-keyed plan step 1a): a direct-mapped table of
     /// [`HINT_ENTRIES`] u32 (block number + 1) by a hash of (guest-physical page, page offset, context), written for every
     /// [`RELOCATABLE`] block placed. Templates are found through [`FKEYS`]; a hint is only compared with what that finds.
-    pub const HINTS: usize = LINEAR_HEADS + 4 * LINEAR_BUCKETS;
+    pub const HINTS: usize = PAGE_BLOCKS + 4 * super::MAX_GUEST_PAGES;
     pub const HINT_ENTRIES: usize = 1 << 18;
     /// PIC study stage 1 (counting, `crate::pic::count`): the linear page each frame was last met at as a user block's first
     /// source page, by a hash of the frame ([`PIC_FRAME_ENTRIES`] of {frame page + 1 (u32), epoch's low 32 bits, linear page}).
@@ -1464,9 +1469,6 @@ pub mod cache {
         pub capacity_flushes: u64,
         pub killed: u64,
         pub unvalidated: u64,
-        /// K1: the linear 2 MiB regions (bit r % 1024) a live block's guest bytes may lie in, so an INVLPG elsewhere looks
-        /// at no block.
-        pub regions: [u64; 16],
         /// K1: CNTVCT ticks spent in TLB flushes (`cache::tlb`) and INVLPGs (shadows and blocks).
         pub tlb_ticks: u64,
         pub invlpg_ticks: u64,
@@ -1525,9 +1527,7 @@ pub mod cache {
         pub links_cr3: u64,
         pub links_tlb: u64,
         pub links_local: u64,
-        /// The linear 2 MiB regions (bit r % 1024) a live [`LARGE`] block's guest bytes may lie in (as `regions`).
-        pub large_regions: [u64; 16],
-        /// The last request's fetch walks: byte i holds page i's leaf's [`GLOBAL`] (its G bit), [`LARGE`] and [`LEAF_DIRTY`]
+        /// The last request's fetch walks: byte i holds page i's leaf's [`WALK_GLOBAL`] (masked by CR4.PGE), [`WALK_LARGE`] and [`LEAF_DIRTY`]
         /// (its D bit).
         pub fetched: u64,
         /// Perf chunk 8: the link records found full, so the local links into blocks not current were undone (as every link
@@ -1573,13 +1573,6 @@ pub mod cache {
         pub slot_writes: u64,
         /// Perf chunk 14: CR3 loads that kept the supervisor space's global upper-half shadows (the rest reset them all).
         pub kept_resets: u64,
-        /// Perf chunk 19: the linear 2 MiB regions (whole region numbers) a [`LARGE`] block's guest bytes may lie in since
-        /// the last reset, the first [`LARGE_REGIONS`] of them. `large_count` is the number listed while it is at most
-        /// [`LARGE_REGIONS`]; above that some region was not listed (each such recording adds one, so it may count a region
-        /// more than once), the list is incomplete and only `large_regions` filters (as before). Never shrinks but at a reset: a region
-        /// whose large blocks died stays listed (only more scans, never a missed cut).
-        pub large_list: [u64; LARGE_REGIONS],
-        pub large_count: u64,
         /// Perf chunk 19: the length of each L1 table's list ([`L1_LISTS`]).
         pub l1_listed: [u64; L1_TABLES],
         /// Why a kept SYSCALL/SYSRET declined the fast path (`perf` resident only), indexed by
@@ -1748,13 +1741,13 @@ pub mod cache {
         pub suspended_guardable: u64,
         /// Templates not entered in [`FKEYS`] because it held [`FKEY_MAX`] entries. Appended.
         pub fkey_full: u64,
-        /// Frame-keyed plan step 1b (no instance records): the 2 MiB regions (bit `r % 1024`, as [`Control::regions`]) holding
-        /// an L1 entry of a shared translation filled after a walk that found a large leaf; whether any such entry was filled
-        /// since the filter was last cleared (a CR3 load, a global flush, a reset); the walk flags of the translation the
-        /// resident is about to enter (its fill's [`LARGE`]); INVLPG and #PF scans of the L1 lists the filters asked for, the
-        /// list slots they looked at and the entries they emptied. Appended.
-        pub tl1_regions: [u64; 16],
-        pub tl1_any: u64,
+        /// S3: separate non-global (`l1_regions`, `l1_any`; cleared on `tlb(false)`/`tlb(true)`/`reset`) and global
+        /// (`l1_global_regions`, `l1_global_any`; cleared only on `tlb(true)`/`reset`) 2 MiB region filters for active
+        /// unguarded `L1_LARGE` entries; INVLPG and #PF scans of `L1_LISTS`, slots examined, and entries emptied.
+        pub l1_regions: [u64; 16],
+        pub l1_any: u64,
+        pub l1_global_regions: [u64; 16],
+        pub l1_global_any: u64,
         pub tl1_walked: u64,
         pub tl1_scans: u64,
         pub tl1_scanned: u64,
@@ -2339,7 +2332,6 @@ pub mod cache {
         assert!(!c.claimed(0xf000_0000), "the oldest is replaced");
         assert!((1..=CLAIMED_PAGES as u64).all(|k| c.claimed(0xf000_0000 + k * 4096)));
     }
-    pub const LARGE_REGIONS: usize = 64;
     pub const PC_HINTS: usize = 2048;
     /// [`Control::reuse`].
     pub const REUSE_OFF: u64 = 0;
@@ -2353,15 +2345,10 @@ pub mod cache {
         pub rip: u64,
         /// [`super::Cpu::code_context`] it was translated under (K1: not CR3; the source pages below say which bytes).
         pub context: u64,
-        /// K1: the TLB epoch ([`Control::epoch`]) at which a fetch walk last found its source pages at its linear
-        /// address (its placement's, or a revalidation's); 0: never current (an INVLPG of its range).
-        pub checked: u64,
         /// Guest-physical source pages (`u64::MAX` = unused).
         pub source_gpa: [u64; 2],
         /// K1: per source page, the block filed from it before this one (`record_id`; 0: none), [`PAGE_BLOCKS`]' chains.
         pub next: [u32; 2],
-        /// K1: per linear page of its first and last byte, the next block on that page's [`LINEAR_HEADS`] chain (`record_id`; 0: none).
-        pub lnext: [u32; 2],
         /// Offset of the FEX block (its 4-byte `JITCodeHeader` first) in the code area (the step block's: [`SLOT`]), and
         /// its size.
         pub code: u32,
@@ -2418,18 +2405,15 @@ pub mod cache {
     /// are): no code (`code_size` 0, `code` the code area's fill point when placed), never in L1, never entered or linked;
     /// in L2 and invalidated exactly as a block of the same source pages and guest bytes.
     pub const SYSTEM: u32 = 4;
-    /// K1: every source page was mapped global (PTE.G with CR4.PGE) when it was last checked: it stays current across
-    /// CR3 loads.
-    pub const GLOBAL: u32 = 8;
-    /// K1: a link from another page may enter it (set when one is made, cleared when the block is cut and the links into
-    /// it pruned), so making blocks not current, or dead, prunes the link records only when one of them may be a target.
-    pub const INBOUND: u32 = 16;
-    /// Perf chunk 8: a source leaf was larger than 4 KiB when it was last checked: an INVLPG anywhere in its 2 MiB
-    /// region reaches it (SDM Vol.3 4.10.4.1).
-    pub const LARGE: u32 = 32;
+    /// Walk/lookup-only leaf flags (never stored in [`Block::flags`]): effective global (masked by `CR4.PGE`) and 2 MiB leaf.
+    pub const WALK_GLOBAL: u32 = 8;
+    pub const WALK_LARGE: u32 = 32;
+    /// Retired per-block flags (`WALK_GLOBAL` = 8, former `INBOUND` = 16, `WALK_LARGE` = 32, former `OFF0`/`OFF1` = 8192/16384):
+    /// always zero in `Block::flags`.
+    pub const BLOCK_UNUSED_FLAGS: u32 = WALK_GLOBAL | 16 | WALK_LARGE | 8192 | 16384;
     /// A fetch walk's leaf flag, never a block's (DEAD's value; the resident's `leaves` drops it from a translation's flags):
-    /// the leaf's D bit, in [`Control::fetched`] and the page record (`crate::page_study::DIRTY`) next to [`GLOBAL`] and
-    /// [`LARGE`]. The page was written through this mapping since its leaf was made: run-time-generated code (a JIT
+    /// the leaf's D bit, in [`Control::fetched`] and the page record (`crate::page_study::DIRTY`) next to [`WALK_GLOBAL`] and
+    /// [`WALK_LARGE`]. The page was written through this mapping since its leaf was made: run-time-generated code (a JIT
     /// writes its pages before running them; file-backed code, mapped by read faults, keeps D clear), which the host keeps
     /// out of the persistent cache. Only that decision reads it: a wrong guess costs time, never a result. A record keeps
     /// the D its walk saw, as a TLB entry does, so the page record's check mode does not compare it. Edge cases where D
@@ -2460,24 +2444,14 @@ pub mod cache {
     /// [`INSTANCE`] names; never in L2 or on the linear chains (only its instances are current anywhere), on its frames'
     /// chains (a write kills it with its instances); the hint table names it.
     pub const TRANSLATION: u32 = 2048;
-    /// PIC study stage 3: an instance: a translation's ([`Block::shared`]) use at its own address and context, with its own
-    /// currency, L1 and L2 entries, linear and frame chains and link-point targets; no code (`code` the fill point,
-    /// `code_size` 0, as a [`SYSTEM`] record), no sites (its translation's).
+    /// [`Control::reuse`] / [`Block::shared`] instance records.
     pub const INSTANCE: u32 = 4096;
-    /// K1, linear chains hold only current blocks: a walk of its page's [`LINEAR_HEADS`] chain (a #PF or INVLPG) dropped it
-    /// from its first (`OFF0`) or last byte's (`OFF1`) page's chain, as dead or not current; a revalidation puts a live one
-    /// back on each chain it is off and clears the bit (the bit stops a second push, which would make a cycle). Set on no
-    /// record a placement files.
-    pub const OFF0: u32 = 8192;
-    pub const OFF1: u32 = 16384;
     /// M2 Part 2: the boot-time interpreter's record of an instruction (its `natemu_abi::interp::Insn` right after the
     /// record), keyed by its linear address and an [`super::interpreted_key`], validated by its bytes at every execution
     /// instead of by write-watching: no source page (on no page chain, no code-write mark), currency never looked at.
     /// Always with [`SYSTEM`] (no code, never in L1, never entered or linked). No code context equals its key (bit 63,
     /// [`super::INTERPRETED_CONTEXT`]): the resident's lookups in translatable state never find one, and the interpreter's
-    /// own (the runtime's `cache::interpreted_at`) finds only these. On the linear chains as any record (K1): a #PF or
-    /// INVLPG walk cuts it and drops it from them ([`OFF0`], [`OFF1`]) for good, as nothing revalidates it; harmless, as
-    /// nothing reads its currency.
+    /// own (the runtime's `cache::interpreted_at`) finds only these.
     pub const INTERPRETED: u32 = 32768;
     /// Frame-keyed plan 8.2: an absolute block of a user context on one linear page, placed with a guard stub in the
     /// [`GUARD_LEAD`] bytes before its code ([`Block::guard_entry`]): links from other pages and L1 entries enter there, and
@@ -2797,18 +2771,25 @@ pub mod cache {
         let words: [u64; 2] = unsafe { core::mem::transmute::<(u64, u64), [u64; 2]>((1, 2)) };
         assert!(words[0] == 1 && words[1] == 2, "Control::legacy_rom: (start, end) in that order");
     };
-    const _: () = assert!((META_BYTES >> 4) < L1_NEXT as usize && MAX_BLOCKS < L1_NEXT as usize);
+    const _: () = assert!(
+        (META_BYTES >> 4) < L1_GLOBAL as usize
+            && MAX_BLOCKS < L1_GLOBAL as usize
+            && L1_GLOBAL as usize == (1 << crate::shared::RECORD_BITS)
+            && (L1_ID_MASK ^ L1_FLAGS) == u32::MAX
+            && L1_META_FLAGS == (L1_LISTED | L1_NEXT)
+            && core::mem::size_of::<Block>().is_multiple_of(16)
+    );
     const _: () = assert!(
         WRITABLE_SUMMARY + SUMMARY_BYTES <= PAGE_BLOCKS
-            && PAGE_BLOCKS + 4 * super::MAX_GUEST_PAGES <= LINEAR_HEADS
-            && LINEAR_HEADS + 4 * LINEAR_BUCKETS <= HINTS
+            && PAGE_BLOCKS + 4 * super::MAX_GUEST_PAGES <= HINTS
             && HINTS + 4 * HINT_ENTRIES <= PIC_FRAMES
             && PIC_FRAMES + 16 * PIC_FRAME_ENTRIES <= PAGE_STAMPS
             && PAGE_STAMPS % 64 == 0
             && PAGE_STAMPS + crate::page_study::BYTES <= PAGE_GENS
             && PAGE_GENS % 4096 == 0
-            && PAGE_GENS + PAGE_GENS_BYTES <= TL1_PAGES
-            && TL1_PAGES + TL1_BITS / 8 <= CHECKED_AT
+            && PAGE_GENS + PAGE_GENS_BYTES <= L1_PAGES
+            && L1_PAGES + L1_FILTER_BYTES <= L1_GLOBAL_PAGES
+            && L1_GLOBAL_PAGES + L1_FILTER_BYTES <= CHECKED_AT
             && CHECKED_AT + 16 * CHECKED_ENTRIES <= ENTERED_AT
             && ENTERED_AT + 32 * ENTERED_ENTRIES <= PCID_STUDY
             && WRITERS + crate::writers::BYTES <= SYS_L2
@@ -6546,8 +6527,16 @@ mod tests {
         assert_eq!(l1_slots_of(0x1_0000), l1_slots_of(0x1_8000), "V and V + 32 KiB share a set");
         assert_ne!(l1_slots_of(0x1_0000), l1_slots_of(0x1_4000));
         // The flags and the block number do not overlap.
-        assert_eq!(L1_FLAGS, L1_LISTED | L1_NEXT);
+        assert_eq!(L1_FLAGS, L1_LISTED | L1_NEXT | L1_GLOBAL | L1_LARGE);
+        assert_eq!(L1_META_FLAGS, L1_LISTED | L1_NEXT);
+        assert_eq!(L1_ID_MASK ^ L1_FLAGS, u32::MAX);
+        assert!((META_BYTES >> 4) < L1_GLOBAL as usize);
         assert!((MAX_BLOCKS as u32 + 1) & L1_FLAGS == 0);
+        assert_eq!(core::mem::size_of::<Block>() % 16, 0);
+        assert_eq!(
+            BLOCK_UNUSED_FLAGS & (DEAD | STEP | SYSTEM | LOCAL_INBOUND | RELOCATABLE | STI_FIRST | PIC | UNSHAREABLE | TRANSLATION | INSTANCE | INTERPRETED | GUARDED | TAIL_FLAG),
+            0
+        );
         // The data tables: two words (the RIP, the address to branch to) per slot, a set's two ways 32 bytes, one 2 MiB
         // block per privilege class: tables 0 and 1 supervisor, 2 and 3 user.
         assert_eq!(DL1_BYTES, L1_TABLES * L1_ENTRIES * 16);

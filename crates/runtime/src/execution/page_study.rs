@@ -43,8 +43,8 @@ pub fn block_end(b: &Block, flags: u32) {
     let crossing = b.source_gpa[1] != u64::MAX;
     let classes = [
         (ps::B_ALL, true),
-        (ps::B_GLOBAL, flags & cache::GLOBAL != 0),
-        (ps::B_LARGE, flags & cache::LARGE != 0),
+        (ps::B_GLOBAL, flags & cache::WALK_GLOBAL != 0),
+        (ps::B_LARGE, flags & cache::WALK_LARGE != 0),
         (ps::B_USER, b.context & 3 == 3),
         (ps::B_CROSSING, crossing),
     ];

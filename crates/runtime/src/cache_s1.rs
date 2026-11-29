@@ -6,8 +6,8 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 use natemu_abi::{
     execution::cache::{
-        BLOCK_DEAD, BLOCK_READY, BLOCK_UNREADY, Block, DEAD, GLOBAL, INSTANCE, INTERPRETED,
-        RELOCATABLE, STEP, SYSTEM, TAIL_FLAG, TRANSLATION, shares,
+        BLOCK_DEAD, BLOCK_READY, BLOCK_UNREADY, Block, DEAD, INSTANCE, INTERPRETED,
+        RELOCATABLE, STEP, SYSTEM, TAIL_FLAG, TRANSLATION, WALK_GLOBAL, shares,
     },
     fkeys, pic,
     shared::{Probe, Published, Table},
@@ -57,24 +57,35 @@ pub unsafe fn mark_block_dead(b_ptr: *mut Block) {
     unsafe { AtomicU32::from_ptr(&raw mut (*b_ptr).state).fetch_or(BLOCK_DEAD, Ordering::Release) };
 }
 
-/// Verifies `gen_wrapped == 0` and that every active source page of `b` still holds its sampled generation.
+/// Verifies `gen_wrapped == 0` and that every active source page holds its sampled generation.
 #[inline(always)]
-pub fn gens_live_in(gens: &[AtomicU32], b: &Block, gen_wrapped: u64) -> bool {
+pub fn pages_live_in(
+    gens: &[AtomicU32],
+    source_gpa: [u64; 2],
+    page_generations: [u32; 2],
+    gen_wrapped: u64,
+) -> bool {
     if gen_wrapped != 0 {
         return false;
     }
-    for (k, &gpa) in b.source_gpa.iter().enumerate() {
+    for (k, &gpa) in source_gpa.iter().enumerate() {
         if gpa != u64::MAX {
             let page = (gpa >> 12) as usize;
             let Some(g) = gens.get(page) else {
                 return false;
             };
-            if g.load(Ordering::Acquire) != b.page_generations[k] {
+            if g.load(Ordering::Acquire) != page_generations[k] {
                 return false;
             }
         }
     }
     true
+}
+
+/// Verifies `gen_wrapped == 0` and that every active source page of `b` still holds its sampled generation.
+#[inline(always)]
+pub fn gens_live_in(gens: &[AtomicU32], b: &Block, gen_wrapped: u64) -> bool {
+    pages_live_in(gens, b.source_gpa, b.page_generations, gen_wrapped)
 }
 
 /// Bumps the `PAGE_GENS` generation for `gpa`'s 4 KiB page and latches `gen_wrapped = 1` on `u32` rollover to `0`.
@@ -155,6 +166,7 @@ pub fn publish_probe(new: &Block, cand: &Block, gens: &[AtomicU32], gen_wrapped:
 /// Probe predicate for `cache::lookup`: finds an executable (non-`TRANSLATION`) record at `(rip, gpa0, page1, context)`.
 /// Ends any `&Block` borrow before `page1` (which may mutate candidate flags on A-bit writes) and reloads `gen_wrapped`
 /// afterwards so a rollover during the walk is never ignored.
+#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 pub fn execute_match<'a>(
     block_by_id: impl Fn(u32) -> &'a Block,
@@ -338,6 +350,7 @@ pub fn find_template<'a>(
 }
 
 /// Queries `table` via `execute_match`, returning `(Some((id, flags1)), remapped)` on hit.
+#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 pub fn find_executable<'a>(
     table: &Table<'_>,
@@ -377,7 +390,22 @@ pub fn shared_at_ok(t: &Block, rip: u64, walked: u32) -> bool {
     t.flags & TRANSLATION != 0
         && (t.rip ^ rip) & ((1 << 63) | 0xfff) == 0
         && place
-        && walked & GLOBAL == 0
+        && walked & WALK_GLOBAL == 0
+}
+
+/// Effective leaf flags from source pages' raw walks (`[a, b]`, unused page `WALK_GLOBAL`): global iff every leaf has
+/// `PTE.G` AND `CR4.PGE` is enabled; large iff any leaf is `2 MiB`.
+#[inline(always)]
+pub const fn leaves(cr4: u64, [a, b]: [u32; 2]) -> u32 {
+    use natemu_abi::execution::{CR4_PGE, cache::WALK_LARGE};
+    let global = cr4 & CR4_PGE != 0 && a & b & WALK_GLOBAL != 0;
+    (if global { WALK_GLOBAL } else { 0 }) | (a | b) & WALK_LARGE
+}
+
+/// Global eligibility gate for `cache::share`: effective global targets cannot be shared cleanly (no `UNSHAREABLE` poison).
+#[inline(always)]
+pub const fn share_target_global_eligible(target_global: bool) -> bool {
+    !target_global
 }
 
 /// R7 steps 3-5: drains invalidations, checks flush BEFORE touching `new_id`, checks marks and generations, stores
@@ -553,65 +581,29 @@ pub fn pack_remap_slot(tag32: u32, id: u32) -> u64 {
     (u64::from(tag32) << 32) | u64::from(id)
 }
 
-/// Linear-head bucket index `[0, LINEAR_BUCKETS)` for linear page `page`.
-#[inline(always)]
-pub fn lbucket(page: u64) -> usize {
-    (page.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-        >> (64 - natemu_abi::execution::cache::LINEAR_BUCKETS.trailing_zeros())) as usize
-}
-
-/// The linear pages of `b`'s first and last guest byte (all of its bytes: a block's source is at most two pages).
-#[inline(always)]
-pub fn lpages(b: &Block) -> [u64; 2] {
-    [
-        b.rip >> 12,
-        b.rip.wrapping_add(u64::from(b.guest_bytes).max(1) - 1) >> 12,
-    ]
-}
-
-#[inline(always)]
-pub fn remap_overflow_get_in(overflow: &[u8], set_idx: usize) -> bool {
-    debug_assert!(set_idx < natemu_abi::execution::cache::REMAP_INDEX_SETS);
-    (overflow[set_idx >> 3] >> (set_idx & 7)) & 1 != 0
-}
-
-#[inline(always)]
-pub fn remap_overflow_set_in(overflow: &mut [u8], set_idx: usize) {
-    debug_assert!(set_idx < natemu_abi::execution::cache::REMAP_INDEX_SETS);
-    overflow[set_idx >> 3] |= 1 << (set_idx & 7);
-}
-
 /// Advances TLB flush epoch state (`epoch`, and `global_epoch` / `global_flushes` when `global`).
-/// On a global flush (`global == true`), zero blocks remain current, so `REMAP_OVERFLOW` (`remap_overflow`)
-/// is cleared because `current_at` cannot miss any current block until new current blocks overflow a set.
 #[inline(always)]
 pub fn tlb_flush_state(
     global: bool,
     epoch: &mut u64,
     global_epoch: &mut u64,
     global_flushes: &mut u64,
-    remap_overflow: &mut [u8],
 ) {
     *epoch += 1;
     if global {
         *global_epoch = *epoch;
         *global_flushes += 1;
-        remap_overflow.fill(0);
     }
 }
 
 /// Inserts or updates `(rip, context) -> (tag32, id)` in `ways` (4-way set), scanning all 4 ways first for an
 /// existing matching key (only dereferencing `block_by_id` when `tag32` matches) so an earlier empty way never
-/// duplicates a key in a later way. `REMAP_OVERFLOW` serves `current_at_in` exclusively (falling back in bounded
-/// O(bucket chain) to `LINEAR_HEADS[lbucket(rip >> 12)]`):
-/// - On same-key match, updates `ways[w] = pack_remap_slot(tag32, id)` and returns `cur != id && live && current_cand`
-///   (overflow is only needed when replacing a distinct live current record that `current_at_in` might still need to find).
-/// - Otherwise if an empty slot exists (`first_empty`), writes `ways[w] = pack_remap_slot(tag32, id)` and returns `false`
-///   without dereferencing any non-matching occupied way.
-/// - Otherwise scans `ways` for the first dead, unready, non-current, or stale-gen victim, evicts it immediately, and
-///   returns `false` without setting `REMAP_OVERFLOW`.
-/// - Only when all 4 ways hold distinct live current records, evicts `w = (id as usize) & (REMAP_INDEX_WAYS - 1)`
-///   and returns `true` so the caller sets `REMAP_OVERFLOW`.
+/// duplicates a key in a later way:
+/// - On same-key match, updates `ways[w] = pack_remap_slot(tag32, id)`.
+/// - Otherwise if an empty slot exists (`first_empty`), writes `ways[w] = pack_remap_slot(tag32, id)` without
+///   dereferencing any non-matching occupied way.
+/// - Otherwise scans `ways` for the first dead, unready, or stale-gen victim and evicts it; if all 4 ways hold
+///   live ready records, evicts `w = (id as usize) & (REMAP_INDEX_WAYS - 1)`.
 #[allow(clippy::too_many_arguments)]
 pub fn remap_record_in<'a>(
     ways: &mut [u64],
@@ -623,8 +615,7 @@ pub fn remap_record_in<'a>(
     block_by_id: impl Fn(u32) -> &'a Block,
     gens: &[AtomicU32],
     gen_wrapped: u64,
-    is_current: impl Fn(&Block) -> bool,
-) -> bool {
+) {
     use natemu_abi::execution::cache::REMAP_INDEX_WAYS;
     debug_assert_eq!(ways.len(), REMAP_INDEX_WAYS);
     let mut first_empty = None;
@@ -644,17 +635,13 @@ pub fn remap_record_in<'a>(
             && cb.rip == rip
             && cb.context == context
         {
-            let overflow = cur != id
-                && cb.flags & DEAD == 0
-                && is_current(cb)
-                && gens_live_in(gens, cb, gen_wrapped);
             ways[w] = pack_remap_slot(tag32, id);
-            return overflow;
+            return;
         }
     }
     if let Some(w) = first_empty {
         ways[w] = pack_remap_slot(tag32, id);
-        return false;
+        return;
     }
     for slot in ways.iter_mut() {
         let cur = *slot as u32;
@@ -662,83 +649,14 @@ pub fn remap_record_in<'a>(
         let st = state_acquire(cb);
         if st & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
             || cb.flags & DEAD != 0
-            || !is_current(cb)
             || !gens_live_in(gens, cb, gen_wrapped)
         {
             *slot = pack_remap_slot(tag32, id);
-            return false;
+            return;
         }
     }
     let w = (id as usize) & (REMAP_INDEX_WAYS - 1);
     ways[w] = pack_remap_slot(tag32, id);
-    true
-}
-
-/// Probes the 4 ways of `REMAP_INDEX` for `(rip, context)` (skipping tag mismatches before `block_by_id`) and, if not
-/// found and `overflowed` is true, falls back to scanning `LINEAR_HEADS[lbucket(rip >> 12)]` (starting from `lhead_id`)
-/// with `state_acquire` before payload fields and `is_current` before `gens_live_in`.
-#[allow(clippy::too_many_arguments)]
-pub fn current_at_in<'a>(
-    ways: &mut [u64],
-    overflowed: bool,
-    lhead_id: u32,
-    rip: u64,
-    context: u64,
-    tag32: u32,
-    meta_used: u64,
-    block_by_id: impl Fn(u32) -> &'a Block,
-    gens: &[AtomicU32],
-    gen_wrapped: u64,
-    is_current: impl Fn(&Block) -> bool,
-) -> Option<&'a Block> {
-    use natemu_abi::execution::cache::REMAP_INDEX_WAYS;
-    debug_assert_eq!(ways.len(), REMAP_INDEX_WAYS);
-    for slot in ways.iter_mut() {
-        let raw = *slot;
-        let cur = raw as u32;
-        if cur == 0 || (raw >> 32) as u32 != tag32 || (u64::from(cur) << 4) >= meta_used {
-            continue;
-        }
-        let b = block_by_id(cur);
-        let st = state_acquire(b);
-        if st & BLOCK_DEAD != 0 || (st & BLOCK_READY != 0 && b.flags & DEAD != 0) {
-            *slot = 0;
-            continue;
-        }
-        if st & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
-            && b.flags & (DEAD | TRANSLATION | INTERPRETED) == 0
-            && b.rip == rip
-            && b.context == context
-            && is_current(b)
-            && gens_live_in(gens, b, gen_wrapped)
-        {
-            return Some(b);
-        }
-    }
-    if overflowed {
-        let h = lbucket(rip >> 12);
-        let mut cur = lhead_id;
-        while cur != 0 {
-            let b = block_by_id(cur);
-            let st = state_acquire(b);
-            if st & (BLOCK_READY | BLOCK_DEAD) == 0 {
-                break;
-            }
-            if st & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
-                && b.flags & (DEAD | TRANSLATION | INTERPRETED) == 0
-                && b.rip == rip
-                && b.context == context
-                && is_current(b)
-                && gens_live_in(gens, b, gen_wrapped)
-            {
-                return Some(b);
-            }
-            let pages = lpages(b);
-            let k = usize::from(lbucket(pages[0]) != h);
-            cur = b.lnext[k];
-        }
-    }
-    None
 }
 
 /// Probes `ways` (O(1), read-only) for a live ready executable block at `(rip, context)` whose

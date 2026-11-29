@@ -527,21 +527,17 @@ fn store_layout_with_off(
     });
     Ok((layout, answer_cap))
 }
-fn validate_link_form(val: Option<&str>, store_regions: u64) -> Result<u64> {
-    let plain = match val {
-        Some("plain") => 1u64,
-        Some("checked") => 2,
-        Some("") | None => 0,
-        Some(other) => {
-            return Err(format!(
-                "NATEMU_LINK_FORM={other}: checked or plain (unset: global links plain, adaptive low-CR3 plain, guarded or checked otherwise)"
-            ));
+fn validate_link_form(val: Option<&str>, _store_regions: u64) -> Result<u64> {
+    match val {
+        Some("checked") => Ok(2),
+        Some("") | None => Ok(0),
+        Some("plain") => {
+            Err("NATEMU_LINK_FORM=plain was retired in S3 (unconditional D3 checked/local links)".into())
         }
-    };
-    if plain == 1 && store_regions != 0 {
-        return Err("NATEMU_LINK_FORM=plain requires store_regions == 0 (private fallback)".into());
+        Some(other) => Err(format!(
+            "NATEMU_LINK_FORM={other}: checked or unset (plain retired in S3)"
+        )),
     }
-    Ok(plain)
 }
 fn shared_code_error(mib: usize) -> String {
     let most = cache::store::MAX_REGIONS * cache::store::REGION_CODE >> 20;
@@ -1950,18 +1946,20 @@ fn region_evidence(area: Area) -> Option<K1RegionEvidence> {
                             .and_then(|&r| r)
                             .unwrap_or(u64::MAX)
                     });
-                    checked_edges.push(K1CheckedEdge {
-                        source_id: record_ids[n],
-                        source_rip: b.rip,
-                        target_rip: p.target,
-                        svc_offset,
-                        slot_target_offset: to,
-                        source_region: src_region,
-                        slot_region: cache::region(to),
-                        slot_active_for_source_ctx: slot_active,
-                        source_translation: b.flags & cache::TRANSLATION != 0,
-                        target_body_region,
-                    });
+                    if checked_edges.len() < 4096 {
+                        checked_edges.push(K1CheckedEdge {
+                            source_id: record_ids[n],
+                            source_rip: b.rip,
+                            target_rip: p.target,
+                            svc_offset,
+                            slot_target_offset: to,
+                            source_region: src_region,
+                            slot_region: cache::region(to),
+                            slot_active_for_source_ctx: slot_active,
+                            source_translation: b.flags & cache::TRANSLATION != 0,
+                            target_body_region,
+                        });
+                    }
                 }
             }
         }
@@ -2001,31 +1999,36 @@ fn region_evidence(area: Area) -> Option<K1RegionEvidence> {
         }
     }
     let mut local_edges = Vec::new();
-    for i in control.links_susp as usize..control.links as usize {
-        let r = link_record(area, i);
-        if r.target & cache::CHECKED != 0 {
-            continue;
+    if control.links <= 4096 {
+        for i in 0..control.links as usize {
+            if local_edges.len() >= 1024 {
+                break;
+            }
+            let r = link_record(area, i);
+            if r.target & cache::CHECKED != 0 {
+                continue;
+            }
+            let (Some(&src_idx), Some(&tgt_idx)) = (id_to_index.get(&r.source), id_to_index.get(&r.target)) else {
+                continue;
+            };
+            let source = &blocks[src_idx];
+            let target = &blocks[tgt_idx];
+            if source.flags & (cache::SYSTEM | cache::DEAD) != 0 || target.flags & (cache::SYSTEM | cache::DEAD) != 0 {
+                continue;
+            }
+            let at = source.link_at(r.offset());
+            let w = word(at);
+            let dest = (w & 0xfc00_0000 == 0x1400_0000)
+                .then(|| at.wrapping_add((((w << 6) as i32 >> 6) as i64 * 4) as u64))
+                .or((source.hot_size != 0 && w == 0xd503_201f).then_some(at + 4));
+            let body_entry = target.entry() - cache::CODE_VA;
+            local_edges.push(K1LocalEdge {
+                source_rip: source.rip,
+                target_rip: target.rip,
+                target_local_inbound: target.flags & cache::LOCAL_INBOUND != 0,
+                enters_body: dest.is_some_and(|to| to == body_entry || to == body_entry + 8),
+            });
         }
-        let (Some(&src_idx), Some(&tgt_idx)) = (id_to_index.get(&r.source), id_to_index.get(&r.target)) else {
-            continue;
-        };
-        let source = &blocks[src_idx];
-        let target = &blocks[tgt_idx];
-        if source.flags & (cache::SYSTEM | cache::DEAD) != 0 || target.flags & (cache::SYSTEM | cache::DEAD) != 0 {
-            continue;
-        }
-        let at = source.link_at(r.offset());
-        let w = word(at);
-        let dest = (w & 0xfc00_0000 == 0x1400_0000)
-            .then(|| at.wrapping_add((((w << 6) as i32 >> 6) as i64 * 4) as u64))
-            .or((source.hot_size != 0 && w == 0xd503_201f).then_some(at + 4));
-        let body_entry = target.entry() - cache::CODE_VA;
-        local_edges.push(K1LocalEdge {
-            source_rip: source.rip,
-            target_rip: target.rip,
-            target_local_inbound: target.flags & cache::LOCAL_INBOUND != 0,
-            enters_body: dest.is_some_and(|to| to == body_entry || to == body_entry + 8),
-        });
     }
     if !many_regions && checked_edges.is_empty() && local_edges.is_empty() {
         None
@@ -2205,7 +2208,7 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
     let word = |offset: u64| u32::from_le_bytes(area.read::<4>(cache::code_at(offset)));
     let blocks = placed_blocks(area);
     let control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
-    let d3 = control.store_regions != 0 || control.link_form_plain == 2;
+    let state: State = area.read_record(exec::STATE_OFFSET);
     let mut record_ids = Vec::with_capacity(blocks.len());
     let mut id_to_index = HashMap::with_capacity(blocks.len());
     for n in 0..blocks.len() {
@@ -2412,33 +2415,29 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
     let records: Vec<cache::LinkRecord> = (0..control.links as usize)
         .map(|i| link_record(area, i))
         .collect();
-    // Relink plan: the segments in order (suspended, CR3, TLB, local, checked); the suspended records (their words restored at a
-    // TLB event) are not linked points: only the live ones are described by the words below.
-    let ends = [control.links_susp, control.links_cr3, control.links_tlb, control.links_local, control.links];
-    if ends.windows(2).any(|w| w[0] > w[1]) {
-        return Err(format!("link segment ends {ends:?} are not in order"));
-    }
-    if d3
-        && (control.links_susp != 0
-            || control.links_cr3 != 0
-            || control.links_tlb != 0
-            || control.links_guarded != 0
-            || control.links_plain_low_cr3 != 0
-            || control.suspended != 0
-            || control.relinked != 0)
+    if control.links_susp != 0
+        || control.links_cr3 != 0
+        || control.links_tlb != 0
+        || control.links_local > control.links
+        || control.links_guarded != 0
+        || control.links_plain_low_cr3 != 0
+        || control.suspended != 0
+        || control.relinked != 0
     {
         return Err(format!(
-            "D3 link audit failed: susp={}, cr3={}, tlb={}, guarded={}, plain_low_cr3={}, suspended={}, relinked={}",
+            "D3 link audit failed: susp={}, cr3={}, tlb={}, local={}, links={}, guarded={}, plain_low_cr3={}, suspended={}, relinked={}",
             control.links_susp,
             control.links_cr3,
             control.links_tlb,
+            control.links_local,
+            control.links,
             control.links_guarded,
             control.links_plain_low_cr3,
             control.suspended,
             control.relinked,
         ));
     }
-    let live = &records[control.links_susp as usize..];
+    let live = &records[..];
     // Each record also holds the patched word as admitted: the point's first word, or (checked) `svc #LINK`.
     let described = live.iter().all(|r| {
         let Some(&src_idx) = id_to_index.get(&r.source) else {
@@ -2490,14 +2489,12 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
             (prev, at, on_lists) = (at, r.next_in, on_lists + 1);
         }
     }
-    // The premise of the lists' use at INVLPG and #PF: every non-local record (segments before `links_tlb`) enters a block
-    // that is current now (the resident's `current`) with INBOUND set; every local one, a block with LOCAL_INBOUND.
     for (i, r) in records.iter().enumerate() {
         if r.target & cache::CHECKED != 0 {
-            if (i as u64) < control.links_local {
+            if r.target != cache::CHECKED || (i as u64) < control.links_local {
                 return Err(format!(
-                    "checked record {i} lies before links_local {}",
-                    control.links_local
+                    "checked record {i} invalid (target={:#x}, links_local={})",
+                    r.target, control.links_local
                 ));
             }
             continue;
@@ -2512,131 +2509,44 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
             return Err(format!("record {i} names invalid target id {}", r.target));
         };
         let t = &blocks[t_idx];
-        let local = i as u64 >= control.links_tlb;
-        let current = t.checked == control.epoch
-            || (t.flags & cache::GLOBAL != 0 && t.checked >= control.global_epoch);
-        // A suspended record (relink plan): a live target (its source may be dead), the target not current (the epoch moved at the event that
-        // suspended it, and the target is revalidated only by a lookup, which relinks or drops its records), INBOUND set (a cut
-        // must find the list), the point it names present with its admitted word, and that word unlinked, or held by exactly one
-        // live record of the same point (the point was linked elsewhere meanwhile: the linker's link into another block of the
-        // same RIP).
-        if (i as u64) < control.links_susp {
-            let Some(&src_idx) = id_to_index.get(&r.source) else {
-                return Err(format!("suspended record {i} names invalid source id {}", r.source));
-            };
+        if t.flags & cache::LOCAL_INBOUND == 0 {
+            return Err(format!(
+                "local record {i} into block at {:#x} missing LOCAL_INBOUND (flags {:#x})",
+                t.rip, t.flags
+            ));
+        }
+        if let Some(&src_idx) = id_to_index.get(&r.source) {
             let source = &blocks[src_idx];
-            // The point the record names (by its index, as the resident's relink reads it), and its pairing with the target as `link`
-            // required it: the point's offset is the record's, its target the block's RIP, both in one context, an absolute source
-            // and a target that is not an instance (shared and instance links are checked or local: never suspended).
-            let point = source.links.get(r.point()).filter(|p| p.offset != 0 && p.offset == r.offset());
-            let admitted = point.is_some_and(|p| {
-                r.original == source.admitted_at(p)
-                    && word(source.link_at(p.offset)) == source.admitted_at(p)
-                    && word(u64::from(source.code) + u64::from(p.offset)) == p.word
-                    && word(u64::from(source.code) + natemu_abi::pic::svc_slot(|o| word(u64::from(source.code) + o), p))
-                        == natemu_abi::pic::SVC_LINK
-            });
-            let paired = point.is_some_and(|p| {
-                p.target == t.rip
-                    && source.context == t.context
-                    && source.flags & (cache::PIC | cache::INSTANCE | cache::SYSTEM | cache::STEP) == 0
-                    && t.flags & (cache::INSTANCE | cache::SYSTEM | cache::STEP) == 0
-            });
-            let held = source
-                .out
-                .get(r.point())
-                .copied()
-                .filter(|&s| s as u64 > control.links_susp)
-                .and_then(|s| records.get(s as usize - 1))
-                .is_some_and(|l| {
-                    l.source == r.source
-                        && l.point() == r.point()
-                        && linked.contains_key(&(l.source, l.offset()))
-                        && (l.target & cache::CHECKED == 0
-                            || point.is_some_and(|p| {
-                                word(source.link_at(p.offset)) == source.admitted_at(p)
-                                    && word(u64::from(source.code) + u64::from(p.offset)) == p.word
-                            }))
-                });
-            let mut why = None;
-            if t.flags & cache::DEAD != 0 {
-                why = Some("a dead target");
-            } else if current {
-                why = Some("a current target");
-            } else if t.flags & cache::INBOUND == 0 {
-                why = Some("no INBOUND on the target");
-            } else if point.is_none() || r.original != point.map_or(0, |p| source.admitted_at(p)) {
-                why = Some("no such link point, or another original word");
-            } else if !paired {
-                why = Some("a source and target that `link` would not pair (RIP, context, shared or instance)");
-            } else if !admitted && !held {
-                why = Some("a word that is neither unlinked nor held by a live record");
+            let is_stub = linked.get(&(r.source, r.offset())).is_some_and(|&(_, stub)| stub);
+            if is_stub {
+                return Err(format!(
+                    "D3 link record {i} from {:#x} enters a guard stub",
+                    source.rip
+                ));
             }
-            if let Some(why) = why {
-                return Err(format!("suspended record {i} into the block at {:#x}: {why}", t.rip));
+            if cache::region(u64::from(t.code)) != cache::region(u64::from(source.code)) {
+                return Err(format!(
+                    "D3 local record {i} crosses code regions ({:#x} -> {:#x})",
+                    source.rip, t.rip
+                ));
             }
-            continue;
-        }
-        // The live CR3 segment's targets are not global, the TLB segment's are.
-        if !local && ((i as u64) < control.links_cr3) == (t.flags & cache::GLOBAL != 0) {
-            return Err(format!(
-                "record {i} ({}) into the block at {:#x}, flags {:#x}",
-                if (i as u64) < control.links_cr3 { "CR3 segment" } else { "TLB segment" },
-                t.rip,
-                t.flags
-            ));
-        }
-        if local && t.flags & cache::LOCAL_INBOUND == 0
-            || !local && !(current && t.flags & cache::INBOUND != 0)
-        {
-            return Err(format!(
-                "record {i} ({}) into the block at {:#x}: current {current}, flags {:#x}",
-                if local { "local" } else { "non-local" },
-                t.rip,
-                t.flags
-            ));
-        }
-        if local {
-            if let Some(&src_idx) = id_to_index.get(&r.source) {
-                let source = &blocks[src_idx];
-                let is_stub = linked.get(&(r.source, r.offset())).is_some_and(|&(_, stub)| stub);
-                if d3 {
-                    if is_stub {
-                        return Err(format!(
-                            "D3 link record {i} from {:#x} enters a guard stub",
-                            source.rip
-                        ));
-                    }
-                    if cache::region(u64::from(t.code)) != cache::region(u64::from(source.code)) {
-                        return Err(format!(
-                            "D3 local record {i} crosses code regions ({:#x} -> {:#x})",
-                            source.rip, t.rip
-                        ));
-                    }
-                    if source.flags & cache::PIC != 0 {
-                        let same_frames = t.source_gpa[0] == source.source_gpa[0]
-                            && (t.source_gpa[1] == u64::MAX
-                                || t.source_gpa[1] == source.source_gpa[1]);
-                        if t.flags & cache::TRANSLATION == 0 || !same_frames {
-                            return Err(format!(
-                                "D3 PIC local record {i} from {:#x} targets invalid block at {:#x} (flags {:#x})",
-                                source.rip, t.rip, t.flags
-                            ));
-                        }
-                    } else if t.flags & (cache::INSTANCE | cache::TRANSLATION) != 0
-                        || !is_local(t, source)
-                    {
-                        return Err(format!(
-                            "D3 non-PIC local record {i} from {:#x} targets invalid block at {:#x} (flags {:#x})",
-                            source.rip, t.rip, t.flags
-                        ));
-                    }
-                } else if !is_stub && source.flags & cache::PIC == 0 && !is_local(t, source) {
+            if source.flags & cache::PIC != 0 {
+                let same_frames = t.source_gpa[0] == source.source_gpa[0]
+                    && (t.source_gpa[1] == u64::MAX
+                        || t.source_gpa[1] == source.source_gpa[1]);
+                if t.flags & cache::TRANSLATION == 0 || !same_frames {
                     return Err(format!(
-                        "local record {i} from non-PIC block at {:#x} enters body of non-local block at {:#x}",
-                        source.rip, t.rip
+                        "D3 PIC local record {i} from {:#x} targets invalid block at {:#x} (flags {:#x})",
+                        source.rip, t.rip, t.flags
                     ));
                 }
+            } else if t.flags & (cache::INSTANCE | cache::TRANSLATION) != 0
+                || !is_local(t, source)
+            {
+                return Err(format!(
+                    "D3 non-PIC local record {i} from {:#x} targets invalid block at {:#x} (flags {:#x})",
+                    source.rip, t.rip, t.flags
+                ));
             }
         }
     }
@@ -2652,28 +2562,150 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
             .get(&id)
             .is_none_or(|&idx| blocks[idx].flags & cache::DEAD != 0)
     };
-    // (Relink plan: but a suspended record's source may be dead: the record is named by no outbound slot, and the target's next
-    // relink or a reclaim drops it.)
-    if let Some(i) = records.iter().enumerate().position(|(i, r)| {
-        dead(r.source) && i as u64 >= control.links_susp || r.target & cache::CHECKED == 0 && dead(r.target)
+    if let Some(i) = records.iter().position(|r| {
+        dead(r.source) || r.target & cache::CHECKED == 0 && dead(r.target)
     }) {
         return Err(format!("record {i} names a dead block"));
     }
     // The outbound slots: each block's slot k names a live record of its point k (checked ones too) or none, and every live record
-    // is named by its source's slot (a suspended one by none: the point may hold another link).
+    // is named by its source's slot.
     let mut named = 0;
     for (n, b) in blocks.iter().enumerate() {
         let src_id = record_ids[n];
         for (k, &slot) in b.out.iter().enumerate().filter(|&(_, &s)| s != 0) {
             records
                 .get(slot as usize - 1)
-                .filter(|r| r.source == src_id && r.point() == k && slot as u64 > control.links_susp)
+                .filter(|r| r.source == src_id && r.point() == k)
                 .ok_or_else(|| format!("block {n}'s outbound slot {k} is broken at record {}", slot - 1))?;
             named += 1;
         }
     }
     if named != live.len() {
         return Err(format!("{named} records in outbound slots, {} live links", live.len()));
+    }
+    // S3: private L1 filter & L1_OWNERS consistency audit.
+    const FILTER_WORDS: usize = cache::L1_FILTER_BYTES / 8;
+    let l1_pages: [u64; FILTER_WORDS] = area.read_record(cache::LOOKUP_OFFSET + cache::L1_PAGES);
+    let l1_global_pages: [u64; FILTER_WORDS] =
+        area.read_record(cache::LOOKUP_OFFSET + cache::L1_GLOBAL_PAGES);
+    if control.l1_any == 0
+        && (control.l1_regions != [0; 16] || l1_pages.iter().any(|&w| w != 0))
+    {
+        return Err("S3 audit: l1_any == 0 with non-zero L1_PAGES or l1_regions".into());
+    }
+    if control.l1_global_any == 0
+        && (control.l1_global_regions != [0; 16] || l1_global_pages.iter().any(|&w| w != 0))
+    {
+        return Err("S3 audit: l1_global_any == 0 with non-zero L1_GLOBAL_PAGES or l1_global_regions".into());
+    }
+    if state.cpu.cr4 & exec::CR4_PGE == 0
+        && (control.l1_global_any != 0
+            || control.l1_global_regions != [0; 16]
+            || l1_global_pages.iter().any(|&w| w != 0))
+    {
+        return Err("S3 audit: CR4.PGE == 0 with non-empty global L1 filter".into());
+    }
+    let filter_bit = |words: &[u64; FILTER_WORDS], page: u64| -> bool {
+        let bit_idx = (page as usize) & (cache::L1_FILTER_BITS - 1);
+        (words[bit_idx / 64] >> (page % 64)) & 1 != 0
+    };
+    for t in 0..cache::L1_TABLES {
+        let listed = control.l1_listed[t] as usize;
+        if listed > cache::L1_ENTRIES {
+            return Err(format!("S3 audit: l1_listed[{t}]={listed} > {}", cache::L1_ENTRIES));
+        }
+        let mut on_list = vec![false; cache::L1_ENTRIES];
+        for k in 0..listed {
+            let slot = u32::from_le_bytes(area.read::<4>(
+                cache::LOOKUP_OFFSET + cache::L1_LISTS + 4 * (t * cache::L1_ENTRIES + k),
+            )) as usize;
+            if slot >= cache::L1_ENTRIES || on_list[slot] {
+                return Err(format!("S3 audit: invalid or duplicate L1_LISTS[{t}][{k}]={slot}"));
+            }
+            on_list[slot] = true;
+        }
+        for i in 0..cache::L1_ENTRIES {
+            let owner = u32::from_le_bytes(area.read::<4>(
+                cache::LOOKUP_OFFSET + cache::L1_OWNERS + 4 * (t * cache::L1_ENTRIES + i),
+            ));
+            if (owner & cache::L1_LISTED != 0) != on_list[i] {
+                return Err(format!("S3 audit: L1_LISTED mismatch at table {t} slot {i}"));
+            }
+            if cache::segment_slot(t, i) {
+                if owner != 0 {
+                    return Err(format!("S3 audit: segment slot ({t},{i}) has nonzero owner {owner:#x}"));
+                }
+                continue;
+            }
+            if control.l1_contexts[t] == cache::NO_CONTEXT {
+                continue;
+            }
+            let id = owner & cache::L1_ID_MASK;
+            if id == 0 {
+                if owner & (cache::L1_GLOBAL | cache::L1_LARGE) != 0 {
+                    return Err(format!("S3 audit: empty slot ({t},{i}) has flags {owner:#x}"));
+                }
+                continue;
+            }
+            let Some(&b_idx) = id_to_index.get(&id) else {
+                return Err(format!("S3 audit: L1 slot ({t},{i}) names unknown block id {id}"));
+            };
+            let b = &blocks[b_idx];
+            if b.flags & cache::DEAD != 0
+                || b.flags & cache::BLOCK_UNUSED_FLAGS != 0
+                || b.context != control.l1_contexts[t]
+            {
+                return Err(format!(
+                    "S3 audit: L1 slot ({t},{i}) block {id} invalid (flags={:#x}, ctx={:#x} vs {:#x})",
+                    b.flags, b.context, control.l1_contexts[t]
+                ));
+            }
+            let dl1: [u64; 2] =
+                area.read_record(cache::LOOKUP_OFFSET + cache::DL1 + 16 * (t * cache::L1_ENTRIES + i));
+            let body = if b.flags & cache::INSTANCE != 0 {
+                id_to_index.get(&b.shared).map(|&idx| &blocks[idx]).unwrap_or(b)
+            } else {
+                b
+            };
+            let guarded_stub = body.flags & cache::GUARDED != 0 && dl1[1] == body.guard_entry();
+            if guarded_stub {
+                if owner & cache::L1_GLOBAL != 0 {
+                    return Err(format!("S3 audit: guarded stub ({t},{i}) has L1_GLOBAL"));
+                }
+            } else {
+                if owner & cache::L1_LISTED == 0 {
+                    return Err(format!("S3 audit: unguarded slot ({t},{i}) missing L1_LISTED"));
+                }
+                let is_global = owner & cache::L1_GLOBAL != 0;
+                if is_global && state.cpu.cr4 & exec::CR4_PGE == 0 {
+                    return Err(format!("S3 audit: global L1 slot ({t},{i}) while CR4.PGE == 0"));
+                }
+                let tag = dl1[0];
+                let last = tag.wrapping_add(u64::from(b.guest_bytes).max(1) - 1);
+                let (any, bytes, regs) = if is_global {
+                    (control.l1_global_any, &l1_global_pages, &control.l1_global_regions)
+                } else {
+                    (control.l1_any, &l1_pages, &control.l1_regions)
+                };
+                if any == 0 {
+                    return Err(format!("S3 audit: filter any == 0 with active slot ({t},{i})"));
+                }
+                for page in [tag >> 12, last >> 12] {
+                    if !filter_bit(bytes, page) {
+                        return Err(format!("S3 audit: page {page:#x} missing in L1 filter for ({t},{i})"));
+                    }
+                }
+                if owner & cache::L1_LARGE != 0 {
+                    for r in [tag >> 21, last >> 21] {
+                        let w = (r % 1024 / 64) as usize;
+                        let bit = 1u64 << (r % 64);
+                        if regs[w] & bit == 0 {
+                            return Err(format!("S3 audit: large region {r:#x} missing in L1 filter for ({t},{i})"));
+                        }
+                    }
+                }
+            }
+        }
     }
     Ok((points, linked.len() as u64))
 }
@@ -7882,10 +7914,10 @@ mod tests {
 
     #[test]
     fn shared_mode_rejects_mismatched_abi_version() {
-        assert_eq!(exec::MODE, 36);
-        assert!(!exec::mode_accepted(34));
+        assert_eq!(exec::MODE, 37);
         assert!(!exec::mode_accepted(35));
-        assert!(!exec::mode_accepted(37));
+        assert!(!exec::mode_accepted(36));
+        assert!(!exec::mode_accepted(38));
         assert!(!exec::mode_accepted(0));
         assert!(exec::mode_accepted(exec::MODE));
     }
@@ -8137,7 +8169,7 @@ mod tests {
         assert!(!shared_at_ok(
             block_by_id(trans_only_id),
             0x0000_0000_4000_0240,
-            cache::GLOBAL
+            cache::WALK_GLOBAL
         ));
 
         // 3) NC3a: Early `shared::Table` slot holding a crossing `BLOCK_UNREADY` record must be skipped BEFORE
@@ -8345,9 +8377,9 @@ mod tests {
         );
         assert_eq!(
             find_executable(&table, block_by_id, cross_rip, cross_gpa0, context, &gens, &|| gen_wrapped, |_| {
-                MappedPage::Ok(gpa1, cache::LARGE)
+                MappedPage::Ok(gpa1, cache::WALK_LARGE)
             }),
-            (Some((cross_id, Some(cache::LARGE))), false)
+            (Some((cross_id, Some(cache::WALK_LARGE))), false)
         );
         assert_eq!(
             find_executable(&table, block_by_id, cross_rip, cross_gpa0, context, &gens, &|| gen_wrapped, |_| {
@@ -9309,13 +9341,12 @@ mod tests {
     }
 
     #[test]
-    fn remap_index_overflow_and_no_duplicate_keys() {
+    fn remap_index_no_duplicate_keys_and_tag_mismatch() {
         use super::runtime_cache_s1::{
-            current_at_in, has_lookup_candidate_remap_in, lbucket, pack_remap_slot,
-            remap_check_in, remap_overflow_get_in, remap_overflow_set_in, remap_record_in,
-            remap_set_and_tag, tlb_flush_state,
+            has_lookup_candidate_remap_in, pack_remap_slot, remap_check_in, remap_hash,
+            remap_record_in, remap_set_and_tag, tlb_flush_state,
         };
-        use std::cell::UnsafeCell;
+        use std::cell::{Cell, UnsafeCell};
 
         let context = 3u64;
         let target_rip = 0x0000_1000_0000_0100u64;
@@ -9337,22 +9368,18 @@ mod tests {
             .map(|_| UnsafeCell::new(test_block(0, u64::MAX, u64::MAX, 0, 0, [0, 0], 0)))
             .collect();
         let mut ways = [0u64; cache::REMAP_INDEX_WAYS];
-        let mut overflow = vec![0u8; cache::REMAP_OVERFLOW_BYTES];
-        let mut lheads = vec![0u32; cache::LINEAR_BUCKETS];
         let meta_used = 16u64 << 4;
 
-        // First verify no duplicate key when an earlier way is empty: key 0 in way 0, key 1 in way 1,
-        // clear way 0, then re-record key 1 (new id 6) -> must update way 1 in place, leaving way 0 empty.
+        // Clear way 0, then re-record key 1 -> must update way 1 in place without duplicating into way 0.
         for (idx, ((rip, tag32), id)) in [(rips[0], tags[0], 1u32), (rips[1], tags[1], 2u32)]
             .into_iter()
             .map(|(r, t, i)| ((r, t), i))
             .enumerate()
         {
-            let mut b = test_block(rip, 1 << 12, u64::MAX, context, 0, [1, 0], cache::BLOCK_READY);
-            b.checked = 1;
-            *blocks[id as usize].get_mut() = b;
+            *blocks[id as usize].get_mut() =
+                test_block(rip, 1 << 12, u64::MAX, context, 0, [1, 0], cache::BLOCK_READY);
             let b_ref = unsafe { &*blocks[id as usize].get() };
-            let overflowed = remap_record_in(
+            remap_record_in(
                 &mut ways,
                 b_ref.rip,
                 b_ref.context,
@@ -9362,38 +9389,16 @@ mod tests {
                 |i| unsafe { &*blocks[i as usize].get() },
                 &gens,
                 0,
-                |cb| cb.checked == 1,
             );
-            assert!(!overflowed);
             assert_eq!(ways[idx], pack_remap_slot(tag32, id));
         }
         ways[0] = 0;
         {
-            // Re-recording the exact same live ID updates in place without setting overflow.
-            let b_ref = unsafe { &*blocks[2].get() };
-            let overflowed = remap_record_in(
-                &mut ways,
-                b_ref.rip,
-                b_ref.context,
-                tags[1],
-                2,
-                meta_used,
-                |i| unsafe { &*blocks[i as usize].get() },
-                &gens,
-                0,
-                |cb| cb.checked == 1,
-            );
-            assert!(!overflowed, "re-recording identical live ID must not set REMAP_OVERFLOW");
-            assert_eq!(ways[0], 0);
-            assert_eq!(ways[1], pack_remap_slot(tags[1], 2));
-
-            // Replacing a dead same-key record with a new ID updates in place without setting overflow.
             blocks[2].get_mut().flags |= cache::DEAD;
-            let mut b = test_block(rips[1], 1 << 12, u64::MAX, context, 0, [1, 0], cache::BLOCK_READY);
-            b.checked = 1;
-            *blocks[6].get_mut() = b;
+            *blocks[6].get_mut() =
+                test_block(rips[1], 1 << 12, u64::MAX, context, 0, [1, 0], cache::BLOCK_READY);
             let b_ref = unsafe { &*blocks[6].get() };
-            let overflowed = remap_record_in(
+            remap_record_in(
                 &mut ways,
                 b_ref.rip,
                 b_ref.context,
@@ -9403,153 +9408,19 @@ mod tests {
                 |i| unsafe { &*blocks[i as usize].get() },
                 &gens,
                 0,
-                |cb| cb.checked == 1,
             );
-            assert!(!overflowed, "replacing an unlive same-key record must not set REMAP_OVERFLOW");
         }
         assert_eq!(ways[0], 0, "early empty way must not duplicate key in later way");
-        assert_eq!(ways[1], pack_remap_slot(tags[1], 6), "existing matching key in later way must be updated in place");
-        assert!(!remap_overflow_get_in(&overflow, target_set));
+        assert_eq!(ways[1], pack_remap_slot(tags[1], 6));
 
-        // Now reset `ways` and insert 5 distinct live current keys hashing to `target_set`.
+        // Evicting a dead or stale-gen way on 5th colliding key prefers that victim first.
         ways = [0; cache::REMAP_INDEX_WAYS];
-        for (idx, (&rip, &tag32)) in rips.iter().zip(tags.iter()).enumerate() {
-            let id = (idx + 1) as u32;
-            let bucket = lbucket(rip >> 12);
-            let mut b = test_block(rip, 1 << 12, u64::MAX, context, 0, [1, 0], cache::BLOCK_READY);
-            b.checked = 1;
-            b.lnext[0] = lheads[bucket];
-            lheads[bucket] = id;
-            *blocks[id as usize].get_mut() = b;
-            let b_ref = unsafe { &*blocks[id as usize].get() };
-            if remap_record_in(
-                &mut ways,
-                b_ref.rip,
-                b_ref.context,
-                tag32,
-                id,
-                meta_used,
-                |i| unsafe { &*blocks[i as usize].get() },
-                &gens,
-                0,
-                |cb| cb.checked == 1,
-            ) {
-                remap_overflow_set_in(&mut overflow, target_set);
-            }
-            if idx < 4 {
-                assert!(!remap_overflow_get_in(&overflow, target_set));
-            } else {
-                assert!(remap_overflow_get_in(&overflow, target_set), "5th distinct live key must set overflow bit");
-            }
-        }
-
-        // At least one of the 5 keys was evicted from `ways`; without overflow fallback it would miss.
-        let mut misses_without_overflow = 0usize;
-        let mut evicted_key = None;
-        for (idx, (&rip, &tag32)) in rips.iter().zip(tags.iter()).enumerate() {
-            let expected_id = (idx + 1) as u32;
-            let bucket = lbucket(rip >> 12);
-            if current_at_in(
-                &mut ways,
-                false,
-                lheads[bucket],
-                rip,
-                context,
-                tag32,
-                meta_used,
-                |i| unsafe { &*blocks[i as usize].get() },
-                &gens,
-                0,
-                |cb| cb.checked == 1,
-            )
-            .is_none()
-            {
-                misses_without_overflow += 1;
-                evicted_key = Some((rip, tag32, expected_id));
-            }
-            let hit = current_at_in(
-                &mut ways,
-                remap_overflow_get_in(&overflow, target_set),
-                lheads[bucket],
-                rip,
-                context,
-                tag32,
-                meta_used,
-                |i| unsafe { &*blocks[i as usize].get() },
-                &gens,
-                0,
-                |cb| cb.checked == 1,
-            )
-            .expect("overflow-backed current_at must find all 5 live current keys");
-            assert_eq!(hit.rip, rip);
-            assert!(core::ptr::eq(hit, unsafe { &*blocks[expected_id as usize].get() }));
-        }
-        assert_eq!(misses_without_overflow, 1, "exactly one evicted key must rely on overflow fallback");
-
-        // Post-INVLPG evicted non-current record:
-        // Simulate `invlpg` clearing `checked = 0` and dropping the non-current block from `lheads[bucket]`,
-        // then checking `current_at_in` and O(1) way-only `remap_check_in` / `has_lookup_candidate_remap_in`.
-        let (evicted_rip, evicted_tag, evicted_id) = evicted_key.unwrap();
-        blocks[evicted_id as usize].get_mut().checked = 0;
-        lheads[lbucket(evicted_rip >> 12)] = 0;
-        let new_gpa0 = 9u64 << 12;
-        let overflowed = remap_overflow_get_in(&overflow, target_set);
-        assert!(overflowed);
-        assert!(
-            current_at_in(
-                &mut ways,
-                overflowed,
-                0,
-                evicted_rip,
-                context,
-                evicted_tag,
-                meta_used,
-                |i| unsafe { &*blocks[i as usize].get() },
-                &gens,
-                0,
-                |cb| cb.checked == 1,
-            )
-            .is_none(),
-            "post-INVLPG non-current block must miss current_at"
-        );
-        let matches_candidate = |id: u32| {
-            let b = unsafe { &*blocks[id as usize].get() };
-            super::runtime_cache_s1::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD)
-                == cache::BLOCK_READY
-                && b.flags & (cache::DEAD | cache::TRANSLATION | cache::INTERPRETED) == 0
-                && b.rip == evicted_rip
-                && b.context == context
-        };
-        assert!(
-            !has_lookup_candidate_remap_in(&ways, evicted_tag, meta_used, matches_candidate),
-            "O(1) has_lookup_candidate_remap_in probes REMAP_INDEX ways only"
-        );
-        assert!(
-            !remap_check_in(
-                &ways,
-                evicted_rip,
-                context,
-                evicted_tag,
-                new_gpa0,
-                meta_used,
-                |i| unsafe { &*blocks[i as usize].get() },
-                &gens,
-                0,
-            ),
-            "O(1) remap_check_in probes REMAP_INDEX ways only"
-        );
-
-        // Evicting a live non-current way (`is_current == false`) on 5th colliding key insertion must return `false`
-        // without setting `REMAP_OVERFLOW` (since evicting non-current records cannot hide any live current block).
-        ways = [0; cache::REMAP_INDEX_WAYS];
-        overflow.fill(0);
         for (idx, (&rip, &tag32)) in rips.iter().zip(tags.iter()).take(4).enumerate() {
             let id = (idx + 7) as u32;
-            let mut b = test_block(rip, 1 << 12, u64::MAX, context, 0, [1, 0], cache::BLOCK_READY);
-            b.checked = 1;
-            *blocks[id as usize].get_mut() = b;
+            *blocks[id as usize].get_mut() =
+                test_block(rip, 1 << 12, u64::MAX, context, 0, [1, 0], cache::BLOCK_READY);
             let b_ref = unsafe { &*blocks[id as usize].get() };
-            let overflowed = remap_record_in(
+            remap_record_in(
                 &mut ways,
                 b_ref.rip,
                 b_ref.context,
@@ -9559,552 +9430,119 @@ mod tests {
                 |i| unsafe { &*blocks[i as usize].get() },
                 &gens,
                 0,
-                |cb| cb.checked == 1,
-            );
-            assert!(!overflowed);
-        }
-        // Make way 2 (`id = 9`, `rips[2]`) non-current before inserting the 5th colliding key (`id = 11`, `rips[4]`).
-        let stale_id = 9u32;
-        let stale_rip = rips[2];
-        let stale_tag = tags[2];
-        blocks[stale_id as usize].get_mut().checked = 0;
-        {
-            let mut b = test_block(rips[4], 1 << 12, u64::MAX, context, 0, [1, 0], cache::BLOCK_READY);
-            b.checked = 1;
-            *blocks[11].get_mut() = b;
-            let b_ref = unsafe { &*blocks[11].get() };
-            let overflowed = remap_record_in(
-                &mut ways,
-                b_ref.rip,
-                b_ref.context,
-                tags[4],
-                11,
-                meta_used,
-                |i| unsafe { &*blocks[i as usize].get() },
-                &gens,
-                0,
-                |cb| cb.checked == 1,
-            );
-            assert!(
-                !overflowed,
-                "evicting a non-current (first_stale) way must return false without setting REMAP_OVERFLOW"
             );
         }
-        assert_eq!(
-            ways,
-            [
-                pack_remap_slot(tags[0], 7),
-                pack_remap_slot(tags[1], 8),
-                pack_remap_slot(tags[4], 11),
-                pack_remap_slot(tags[3], 10),
-            ],
-            "non-current way 2 must be evicted in favor of 5th key"
-        );
-        assert!(!remap_overflow_get_in(&overflow, target_set));
-        let matches_stale = |id: u32| {
-            let b = unsafe { &*blocks[id as usize].get() };
-            super::runtime_cache_s1::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD)
-                == cache::BLOCK_READY
-                && b.flags & (cache::DEAD | cache::TRANSLATION | cache::INTERPRETED) == 0
-                && b.rip == stale_rip
-                && b.context == context
-        };
-        assert!(!has_lookup_candidate_remap_in(&ways, stale_tag, meta_used, matches_stale));
-        assert!(!remap_check_in(
-            &ways,
-            stale_rip,
-            context,
-            stale_tag,
-            new_gpa0,
-            meta_used,
-            |i| unsafe { &*blocks[i as usize].get() },
-            &gens,
-            0,
-        ));
-
-        // Production global TLB flush helper: advances `(epoch, global_epoch, global_flushes)`, zeros `REMAP_OVERFLOW`,
-        // and transitions resident current block `R` in `current_at_in` from `Some(R)` to `None`.
-        let mut epoch = 1u64;
-        let mut global_epoch = 1u64;
-        let mut global_flushes = 0u64;
-        let resident_id = 7u32;
-        let resident_rip = rips[0];
-        let resident_tag = tags[0];
-        remap_overflow_set_in(&mut overflow, target_set);
-        assert!(remap_overflow_get_in(&overflow, target_set));
-        let resident_before = current_at_in(
+        gens[1].store(2, core::sync::atomic::Ordering::SeqCst);
+        *blocks[11].get_mut() =
+            test_block(rips[4], 2 << 12, u64::MAX, context, 0, [1, 0], cache::BLOCK_READY);
+        let b_ref = unsafe { &*blocks[11].get() };
+        remap_record_in(
             &mut ways,
-            remap_overflow_get_in(&overflow, target_set),
-            0,
-            resident_rip,
-            context,
-            resident_tag,
+            b_ref.rip,
+            b_ref.context,
+            tags[4],
+            11,
             meta_used,
             |i| unsafe { &*blocks[i as usize].get() },
             &gens,
             0,
-            |cb| cb.checked == epoch || (cb.flags & cache::GLOBAL != 0 && cb.checked >= global_epoch),
-        )
-        .expect("resident block R must be current before global TLB flush");
-        assert!(core::ptr::eq(
-            resident_before,
-            unsafe { &*blocks[resident_id as usize].get() }
+        );
+        assert_eq!(ways[0], pack_remap_slot(tags[4], 11));
+        gens[1].store(1, core::sync::atomic::Ordering::SeqCst);
+
+        // `tlb_flush_state` updates epochs/counts cleanly.
+        let (mut epoch, mut global_epoch, mut global_flushes) = (1u64, 1u64, 0u64);
+        tlb_flush_state(false, &mut epoch, &mut global_epoch, &mut global_flushes);
+        assert_eq!((epoch, global_epoch, global_flushes), (2, 1, 0));
+        tlb_flush_state(true, &mut epoch, &mut global_epoch, &mut global_flushes);
+        assert_eq!((epoch, global_epoch, global_flushes), (3, 3, 1));
+
+        // First-frame remap sequence + O(1) `remap_check_in` + `has_lookup_candidate_remap_in`.
+        let mut remap_ways = [0u64; cache::REMAP_INDEX_WAYS];
+        let remap_rip = 0x0000_3000_0000_0400u64;
+        let (_, remap_tag) = remap_set_and_tag(remap_rip, context);
+        let gpa0_a = 4u64 << 12;
+        let gpa0_b = 5u64 << 12;
+        *blocks[14].get_mut() =
+            test_block(remap_rip, gpa0_a, u64::MAX, context, 0, [1, 0], cache::BLOCK_READY);
+        remap_record_in(
+            &mut remap_ways,
+            remap_rip,
+            context,
+            remap_tag,
+            14,
+            meta_used,
+            |i| unsafe { &*blocks[i as usize].get() },
+            &gens,
+            0,
+        );
+        assert!(remap_check_in(
+            &remap_ways,
+            remap_rip,
+            context,
+            remap_tag,
+            gpa0_b,
+            meta_used,
+            |i| unsafe { &*blocks[i as usize].get() },
+            &gens,
+            0,
         ));
-        tlb_flush_state(true, &mut epoch, &mut global_epoch, &mut global_flushes, &mut overflow);
-        assert_eq!((epoch, global_epoch, global_flushes), (2, 2, 1));
-        let overflow_after_global_tlb = remap_overflow_get_in(&overflow, target_set);
-        assert!(
-            !overflow_after_global_tlb,
-            "global TLB flush must zero REMAP_OVERFLOW"
+        assert!(!remap_check_in(
+            &remap_ways,
+            remap_rip,
+            context,
+            remap_tag,
+            gpa0_a,
+            meta_used,
+            |i| unsafe { &*blocks[i as usize].get() },
+            &gens,
+            0,
+        ));
+        assert!(has_lookup_candidate_remap_in(
+            &remap_ways,
+            remap_tag,
+            meta_used,
+            |id| id == 14,
+        ));
+        *blocks[15].get_mut() =
+            test_block(remap_rip, gpa0_b, u64::MAX, context, 0, [1, 0], cache::BLOCK_READY);
+        remap_record_in(
+            &mut remap_ways,
+            remap_rip,
+            context,
+            remap_tag,
+            15,
+            meta_used,
+            |i| unsafe { &*blocks[i as usize].get() },
+            &gens,
+            0,
         );
-        assert!(
-            current_at_in(
-                &mut ways,
-                overflow_after_global_tlb,
-                0,
-                resident_rip,
-                context,
-                resident_tag,
-                meta_used,
-                |i| unsafe { &*blocks[i as usize].get() },
-                &gens,
-                0,
-                |cb| cb.checked == epoch || (cb.flags & cache::GLOBAL != 0 && cb.checked >= global_epoch),
-            )
-            .is_none(),
-            "resident block R must transition to non-current immediately after global TLB flush"
-        );
-        assert!(
-            current_at_in(
-                &mut ways,
-                overflow_after_global_tlb,
-                0,
-                stale_rip,
-                context,
-                stale_tag,
-                meta_used,
-                |i| unsafe { &*blocks[i as usize].get() },
-                &gens,
-                0,
-                |cb| cb.checked == epoch || (cb.flags & cache::GLOBAL != 0 && cb.checked >= global_epoch),
-            )
-            .is_none(),
-            "post-global-TLB records must be non-current under updated epoch/global_epoch"
-        );
-        assert!(
-            remap_check_in(
-                &ways,
-                resident_rip,
-                context,
-                resident_tag,
-                new_gpa0,
-                meta_used,
-                |i| unsafe { &*blocks[i as usize].get() },
-                &gens,
-                0,
-            ),
-            "remap_check_in must still find resident block R in ways after global TLB flush"
-        );
+        assert_eq!(remap_ways, [pack_remap_slot(remap_tag, 15), 0, 0, 0]);
 
-        // Same-key distinct-live-current-ID replacement (e.g. another `source_gpa[1]` variant for the same `(rip, context)`):
-        // replacing live current `id_a` with distinct live current `id_b` must return `true` (setting `REMAP_OVERFLOW`)
-        // without duplicating keys in `ways`; killing `id_b` and clearing its way via `current_at_in` lets `current_at_in`
-        // still recover older live current `id_a` via `LINEAR_HEADS`.
-        {
-            let mut same_ways = [0u64; cache::REMAP_INDEX_WAYS];
-            let mut same_overflow = vec![0u8; cache::REMAP_OVERFLOW_BYTES];
-            let same_rip = 0x0000_2000_0000_0ff8u64;
-            let (same_set, same_tag) = remap_set_and_tag(same_rip, context);
-            let id_a = 12u32;
-            let id_b = 13u32;
-            let gpa0 = 1u64 << 12;
-            let mut ba = test_block(same_rip, gpa0, 2 << 12, context, 0, [1, 1], cache::BLOCK_READY);
-            ba.checked = 1;
-            ba.lnext[0] = 0;
-            *blocks[id_a as usize].get_mut() = ba;
-            let mut bb = test_block(same_rip, gpa0, 3 << 12, context, 0, [1, 1], cache::BLOCK_READY);
-            bb.checked = 1;
-            bb.lnext[0] = id_a;
-            *blocks[id_b as usize].get_mut() = bb;
-            let same_lhead = id_b;
-
-            let ba_ref = unsafe { &*blocks[id_a as usize].get() };
-            assert!(!remap_record_in(
-                &mut same_ways,
-                ba_ref.rip,
-                ba_ref.context,
-                same_tag,
-                id_a,
-                meta_used,
-                |i| unsafe { &*blocks[i as usize].get() },
-                &gens,
-                0,
-                |cb| cb.checked == 1,
-            ));
-            let bb_ref = unsafe { &*blocks[id_b as usize].get() };
-            let overflowed = remap_record_in(
-                &mut same_ways,
-                bb_ref.rip,
-                bb_ref.context,
-                same_tag,
-                id_b,
-                meta_used,
-                |i| unsafe { &*blocks[i as usize].get() },
-                &gens,
-                0,
-                |cb| cb.checked == 1,
-            );
-            assert!(
-                overflowed,
-                "replacing distinct live current ID for same key must set REMAP_OVERFLOW"
-            );
-            remap_overflow_set_in(&mut same_overflow, same_set);
-            assert_eq!(
-                same_ways.iter().filter(|&&w| w != 0).count(),
-                1,
-                "same-key replacement must not duplicate keys across ways"
-            );
-            assert_eq!(same_ways[0], pack_remap_slot(same_tag, id_b));
-
-            {
-                let b_mut = blocks[id_b as usize].get_mut();
-                b_mut.state = cache::BLOCK_DEAD;
-                b_mut.flags |= cache::DEAD;
-            }
-            let recovered = current_at_in(
-                &mut same_ways,
-                remap_overflow_get_in(&same_overflow, same_set),
-                same_lhead,
-                same_rip,
-                context,
-                same_tag,
-                meta_used,
-                |i| unsafe { &*blocks[i as usize].get() },
-                &gens,
-                0,
-                |cb| cb.checked == 1,
-            )
-            .expect("killed replacement id_b must fall back via LINEAR_HEADS to recover surviving current id_a");
-            assert!(core::ptr::eq(recovered, unsafe { &*blocks[id_a as usize].get() }));
-            assert_eq!(same_ways[0], 0);
-        }
-
-        // Lookup-before-insertion first-page remap sequence:
-        // 1. Live block A at (rip, context, gpa0_a) is resident in an overflow-clear set and becomes non-current (INVLPG).
-        // 2. `remap_check_in` at new first frame `gpa0_b` returns true and leaves A in `ways` (not cleared);
-        //    `has_lookup_candidate_remap_in` also matches resident A in `ways`.
-        // 3. Publishing B at (rip, context, gpa0_b) via `remap_record_in` over non-current A replaces A in-place
-        //    without duplicates and returns `false` (no REMAP_OVERFLOW needed when replaced record is non-current).
-        {
-            let mut remap_ways = [0u64; cache::REMAP_INDEX_WAYS];
-            let remap_overflow = vec![0u8; cache::REMAP_OVERFLOW_BYTES];
-            let remap_rip = 0x0000_3000_0000_0400u64;
-            let (remap_set, remap_tag) = remap_set_and_tag(remap_rip, context);
-            let id_a = 14u32;
-            let id_b = 15u32;
-            let gpa0_a = 4u64 << 12;
-            let gpa0_b = 5u64 << 12;
-
-            let mut ba = test_block(remap_rip, gpa0_a, u64::MAX, context, 0, [1, 0], cache::BLOCK_READY);
-            ba.checked = 1;
-            *blocks[id_a as usize].get_mut() = ba;
-            let ba_ref = unsafe { &*blocks[id_a as usize].get() };
-            assert!(!remap_record_in(
-                &mut remap_ways,
-                ba_ref.rip,
-                ba_ref.context,
-                remap_tag,
-                id_a,
-                meta_used,
-                |i| unsafe { &*blocks[i as usize].get() },
-                &gens,
-                0,
-                |cb| cb.checked == 1,
-            ));
-            assert_eq!(remap_ways[0], pack_remap_slot(remap_tag, id_a));
-            assert!(!remap_overflow_get_in(&remap_overflow, remap_set));
-            blocks[id_a as usize].get_mut().checked = 0;
-
-            assert!(
-                remap_check_in(
-                    &remap_ways,
-                    remap_rip,
-                    context,
-                    remap_tag,
-                    gpa0_b,
-                    meta_used,
-                    |i| unsafe { &*blocks[i as usize].get() },
-                    &gens,
-                    0,
-                ),
-                "remap_check_in must detect first-frame remap at gpa0_b"
-            );
-            assert!(
-                !remap_check_in(
-                    &remap_ways,
-                    remap_rip,
-                    context,
-                    remap_tag,
-                    gpa0_a,
-                    meta_used,
-                    |i| unsafe { &*blocks[i as usize].get() },
-                    &gens,
-                    0,
-                ),
-                "unchanged gpa0_a must not report a remap"
-            );
-            assert_eq!(
-                remap_ways[0],
-                pack_remap_slot(remap_tag, id_a),
-                "read-only remap_check_in must leave live block A in ways"
-            );
-            assert!(
-                has_lookup_candidate_remap_in(
-                    &remap_ways,
-                    remap_tag,
-                    meta_used,
-                    |id| {
-                        let b = unsafe { &*blocks[id as usize].get() };
-                        super::runtime_cache_s1::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD)
-                            == cache::BLOCK_READY
-                            && b.flags & (cache::DEAD | cache::TRANSLATION | cache::INTERPRETED) == 0
-                            && b.rip == remap_rip
-                            && b.context == context
-                    },
-                ),
-                "has_lookup_candidate_remap_in must find resident A in ways"
-            );
-
-            let mut bb = test_block(remap_rip, gpa0_b, u64::MAX, context, 0, [1, 0], cache::BLOCK_READY);
-            bb.checked = 1;
-            *blocks[id_b as usize].get_mut() = bb;
-            let bb_ref = unsafe { &*blocks[id_b as usize].get() };
-            let overflowed = remap_record_in(
-                &mut remap_ways,
-                bb_ref.rip,
-                bb_ref.context,
-                remap_tag,
-                id_b,
-                meta_used,
-                |i| unsafe { &*blocks[i as usize].get() },
-                &gens,
-                0,
-                |cb| cb.checked == 1,
-            );
-            assert!(
-                !overflowed,
-                "publishing B over non-current A at same (rip, context) must not set REMAP_OVERFLOW"
-            );
-            assert_eq!(
-                remap_ways,
-                [pack_remap_slot(remap_tag, id_b), 0, 0, 0],
-                "must replace A in-place without duplicates"
-            );
-            assert!(!remap_overflow_get_in(&remap_overflow, remap_set));
-        }
-
-        // Transition 1: Evicted GLOBAL block survives a non-global TLB flush (`tlb_flush_state(false, ...)` keeps
-        // REMAP_OVERFLOW set and `current_at_in` recovers the evicted GLOBAL block via `LINEAR_HEADS`).
-        // Transition 2: After `tlb_flush_state(true, ...)` clears REMAP_OVERFLOW, revalidating the evicted record
-        // (`checked = epoch` + `remap_record_in`) makes it discoverable again.
-        {
-            let mut g_ways = [0u64; cache::REMAP_INDEX_WAYS];
-            let mut g_overflow = vec![0u8; cache::REMAP_OVERFLOW_BYTES];
-            let mut g_lheads = vec![0u32; cache::LINEAR_BUCKETS];
-            let mut epoch = 1u64;
-            let mut global_epoch = 1u64;
-            let mut global_flushes = 0u64;
-            let is_cur = |epoch: u64, global_epoch: u64| {
-                move |cb: &cache::Block| {
-                    cb.checked == epoch || (cb.flags & cache::GLOBAL != 0 && cb.checked >= global_epoch)
-                }
-            };
-
-            for (idx, (&rip, &tag32)) in rips.iter().zip(tags.iter()).enumerate() {
-                let id = (idx + 1) as u32;
-                let bucket = lbucket(rip >> 12);
-                let mut b = test_block(rip, 1 << 12, u64::MAX, context, cache::GLOBAL, [1, 0], cache::BLOCK_READY);
-                b.checked = epoch;
-                b.lnext[0] = g_lheads[bucket];
-                g_lheads[bucket] = id;
-                *blocks[id as usize].get_mut() = b;
-                let b_ref = unsafe { &*blocks[id as usize].get() };
-                if remap_record_in(
-                    &mut g_ways,
-                    b_ref.rip,
-                    b_ref.context,
-                    tag32,
-                    id,
-                    meta_used,
-                    |i| unsafe { &*blocks[i as usize].get() },
-                    &gens,
-                    0,
-                    is_cur(epoch, global_epoch),
-                ) {
-                    remap_overflow_set_in(&mut g_overflow, target_set);
-                }
-            }
-            assert!(remap_overflow_get_in(&g_overflow, target_set));
-            let (evicted_global_rip, evicted_global_tag, evicted_global_id) = rips
-                .iter()
-                .zip(tags.iter())
-                .enumerate()
-                .find_map(|(idx, (&rip, &tag32))| {
-                    let id = (idx + 1) as u32;
-                    current_at_in(
-                        &mut g_ways,
-                        false,
-                        0,
-                        rip,
-                        context,
-                        tag32,
-                        meta_used,
-                        |i| unsafe { &*blocks[i as usize].get() },
-                        &gens,
-                        0,
-                        is_cur(epoch, global_epoch),
-                    )
-                    .is_none()
-                    .then_some((rip, tag32, id))
-                })
-                .expect("one GLOBAL block must be evicted from 4-way set");
-
-            tlb_flush_state(false, &mut epoch, &mut global_epoch, &mut global_flushes, &mut g_overflow);
-            assert_eq!((epoch, global_epoch, global_flushes), (2, 1, 0));
-            assert!(
-                remap_overflow_get_in(&g_overflow, target_set),
-                "non-global TLB flush must keep REMAP_OVERFLOW set"
-            );
-            let recovered_global = current_at_in(
-                &mut g_ways,
-                remap_overflow_get_in(&g_overflow, target_set),
-                g_lheads[lbucket(evicted_global_rip >> 12)],
-                evicted_global_rip,
-                context,
-                evicted_global_tag,
-                meta_used,
-                |i| unsafe { &*blocks[i as usize].get() },
-                &gens,
-                0,
-                is_cur(epoch, global_epoch),
-            )
-            .expect("evicted GLOBAL block must remain recoverable via LINEAR_HEADS after non-global flush");
-            assert!(core::ptr::eq(
-                recovered_global,
-                unsafe { &*blocks[evicted_global_id as usize].get() }
-            ));
-
-            tlb_flush_state(true, &mut epoch, &mut global_epoch, &mut global_flushes, &mut g_overflow);
-            assert_eq!((epoch, global_epoch, global_flushes), (3, 3, 1));
-            assert!(!remap_overflow_get_in(&g_overflow, target_set));
-            assert!(
-                current_at_in(
-                    &mut g_ways,
-                    remap_overflow_get_in(&g_overflow, target_set),
-                    g_lheads[lbucket(evicted_global_rip >> 12)],
-                    evicted_global_rip,
-                    context,
-                    evicted_global_tag,
-                    meta_used,
-                    |i| unsafe { &*blocks[i as usize].get() },
-                    &gens,
-                    0,
-                    is_cur(epoch, global_epoch),
-                )
-                .is_none(),
-                "evicted GLOBAL block is non-current right after global flush"
-            );
-
-            blocks[evicted_global_id as usize].get_mut().checked = epoch;
-            let b_ref = unsafe { &*blocks[evicted_global_id as usize].get() };
-            let overflowed = remap_record_in(
-                &mut g_ways,
-                b_ref.rip,
-                b_ref.context,
-                evicted_global_tag,
-                evicted_global_id,
-                meta_used,
-                |i| unsafe { &*blocks[i as usize].get() },
-                &gens,
-                0,
-                is_cur(epoch, global_epoch),
-            );
-            assert!(
-                !overflowed,
-                "revalidating evicted block over stale ways after global flush must not set REMAP_OVERFLOW"
-            );
-            let rediscovered = current_at_in(
-                &mut g_ways,
-                remap_overflow_get_in(&g_overflow, target_set),
-                g_lheads[lbucket(evicted_global_rip >> 12)],
-                evicted_global_rip,
-                context,
-                evicted_global_tag,
-                meta_used,
-                |i| unsafe { &*blocks[i as usize].get() },
-                &gens,
-                0,
-                is_cur(epoch, global_epoch),
-            )
-            .expect("revalidated evicted record must be discoverable again");
-            assert!(core::ptr::eq(
-                rediscovered,
-                unsafe { &*blocks[evicted_global_id as usize].get() }
-            ));
-        }
-    }
-
-    #[test]
-    fn remap_index_tag_mismatch_skips_block_by_id() {
-        use super::runtime_cache_s1::{
-            current_at_in, has_lookup_candidate_remap_in, pack_remap_slot, remap_check_in,
-            remap_hash, remap_record_in, remap_set_and_tag,
-        };
-        use std::cell::Cell;
-
+        // Tag mismatch never dereferences `block_by_id`.
         let rip = 0x0000_4000_0000_1234u64;
-        let context = 7u64;
-        let h = remap_hash(rip, context);
-        let (set_idx, tag32) = remap_set_and_tag(rip, context);
+        let ctx2 = 7u64;
+        let h = remap_hash(rip, ctx2);
+        let (set_idx, tag32) = remap_set_and_tag(rip, ctx2);
         assert_eq!(set_idx, (h as usize) & (cache::REMAP_INDEX_SETS - 1));
         assert_eq!(tag32, (h >> 32) as u32);
-
         let mismatch_tag = tag32 ^ 1;
-        let gens: Vec<AtomicU32> = (0..4).map(|_| AtomicU32::new(1)).collect();
-        let dummy = test_block(rip, 1 << 12, u64::MAX, context, 0, [1, 0], cache::BLOCK_READY);
-        let meta_used = 16u64 << 4;
+        let dummy = test_block(rip, 1 << 12, u64::MAX, ctx2, 0, [1, 0], cache::BLOCK_READY);
         let calls = Cell::new(0usize);
         let counting_block_by_id = |_id: u32| -> &cache::Block {
             calls.set(calls.get() + 1);
             &dummy
         };
-
-        let mut ways = [
+        let mut m_ways = [
             pack_remap_slot(mismatch_tag, 1),
             pack_remap_slot(mismatch_tag, 2),
             pack_remap_slot(mismatch_tag, 3),
             0,
         ];
-        assert!(current_at_in(
-            &mut ways,
-            false,
-            0,
-            rip,
-            context,
-            tag32,
-            meta_used,
-            counting_block_by_id,
-            &gens,
-            0,
-            |_| true,
-        )
-        .is_none());
-        assert_eq!(calls.get(), 0, "current_at_in must not dereference block_by_id on tag mismatch");
-
         assert!(!remap_check_in(
-            &ways,
+            &m_ways,
             rip,
-            context,
+            ctx2,
             tag32,
             2 << 12,
             meta_used,
@@ -10112,42 +9550,23 @@ mod tests {
             &gens,
             0,
         ));
-        assert_eq!(calls.get(), 0, "remap_check_in must not dereference block_by_id on tag mismatch");
-
-        assert!(!has_lookup_candidate_remap_in(
-            &ways,
-            tag32,
-            meta_used,
-            |id| {
-                let _ = counting_block_by_id(id);
-                true
-            },
-        ));
-        assert_eq!(
-            calls.get(),
-            0,
-            "has_lookup_candidate_remap_in must not inspect candidate on tag mismatch"
-        );
-
-        let overflowed = remap_record_in(
-            &mut ways,
+        assert!(!has_lookup_candidate_remap_in(&m_ways, tag32, meta_used, |id| {
+            let _ = counting_block_by_id(id);
+            true
+        }));
+        remap_record_in(
+            &mut m_ways,
             rip,
-            context,
+            ctx2,
             tag32,
             4,
             meta_used,
             counting_block_by_id,
             &gens,
             0,
-            |_| true,
         );
-        assert!(!overflowed);
-        assert_eq!(ways[3], pack_remap_slot(tag32, 4));
-        assert_eq!(
-            calls.get(),
-            0,
-            "remap_record_in with an empty slot must not dereference tag-mismatching ways"
-        );
+        assert_eq!(m_ways[3], pack_remap_slot(tag32, 4));
+        assert_eq!(calls.get(), 0, "tag mismatch must not dereference block_by_id");
     }
 
     #[test]
@@ -13071,7 +12490,7 @@ mod tests {
             area.write_record(fetched, flags);
             runtime_code(area, rip, length)
         };
-        let g = u64::from(cache::GLOBAL);
+        let g = u64::from(cache::WALK_GLOBAL);
         assert!(!at(0, 0x40_1000, 64) && !at(g, 0x40_1000, 64) && at(dirty | g, 0x40_1000, 64));
         // The next page's leaf counts only when the bytes reach into it.
         assert!(!at(dirty << 8, 0x40_1000, 4096) && at(dirty << 8, 0x40_1ffc, 5) && !at(dirty << 8, 0x40_1ffc, 4));
@@ -13131,7 +12550,7 @@ mod tests {
         assert_eq!(request(&mut c, &old, 0), (0, 1));
         let mut c = new_compiler();
         assert_eq!(request(&mut c, &old, cache::LEAF_DIRTY), (1, 0));
-        assert_eq!(request(&mut c, &new, cache::LEAF_DIRTY | cache::GLOBAL), (2, 0));
+        assert_eq!(request(&mut c, &new, cache::LEAF_DIRTY | cache::WALK_GLOBAL), (2, 0));
         drop(c);
         assert_eq!(new_compiler().disk.as_ref().unwrap().entries, 1, "nothing stored from a dirty leaf");
         std::fs::remove_dir_all(&dir).unwrap();
@@ -13780,17 +13199,15 @@ mod tests {
     }
 
     #[test]
-    fn validate_link_form_rejects_plain_with_positive_store() {
+    fn validate_link_form_rejects_plain_unconditionally() {
         assert_eq!(validate_link_form(None, 0), Ok(0));
         assert_eq!(validate_link_form(Some(""), 2), Ok(0));
-        assert_eq!(validate_link_form(Some("plain"), 0), Ok(1));
         assert_eq!(validate_link_form(Some("checked"), 0), Ok(2));
         assert_eq!(validate_link_form(Some("checked"), 2), Ok(2));
-        let err = validate_link_form(Some("plain"), 1).unwrap_err();
-        assert_eq!(
-            err,
-            "NATEMU_LINK_FORM=plain requires store_regions == 0 (private fallback)"
-        );
+        for regions in [0, 1] {
+            let err = validate_link_form(Some("plain"), regions).unwrap_err();
+            assert!(err.contains("retired in S3"), "regions={regions}: {err}");
+        }
         assert!(validate_link_form(Some("bogus"), 0).is_err());
     }
 
@@ -13867,7 +13284,6 @@ mod tests {
         let mut b0 = test_block(0x1000, 0x1_0000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
         b0.code = code0;
         b0.code_size = 32;
-        b0.checked = 1;
         b0.links[0] = exec::LinkPoint {
             offset: 8,
             target: 0x2000,
@@ -13878,7 +13294,6 @@ mod tests {
         let mut b1 = test_block(0x2000, 0x2_0000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
         b1.code = code1;
         b1.code_size = 16;
-        b1.checked = 1;
 
         area.write_record(cache::LOOKUP_OFFSET + cache::INDEX, meta0);
         area.write_record(cache::LOOKUP_OFFSET + cache::INDEX + 4, meta1);
@@ -13952,7 +13367,7 @@ mod tests {
         );
         assert_eq!(check_links(area), Ok((1, 1)));
 
-        // 5) Forged non-local body link fails both D3 and non-D3 audits with explicit diagnostics.
+        // 5) Forged non-local body link fails D3 audit unconditionally (`store_regions == 1` and `== 0`).
         b1.rip = 0x3000;
         b1.source_gpa = [0x3_0000, u64::MAX];
         b0.links[0].target = 0x3000;
@@ -13965,10 +13380,10 @@ mod tests {
         );
         control.store_regions = 0;
         area.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, control);
-        let non_d3_body_err = check_links(area).unwrap_err();
+        let zero_store_d3_err = check_links(area).unwrap_err();
         assert!(
-            non_d3_body_err.contains("enters body of non-local block"),
-            "{non_d3_body_err}"
+            zero_store_d3_err.contains("D3 non-PIC local record") && zero_store_d3_err.contains("targets invalid block"),
+            "{zero_store_d3_err}"
         );
         control.store_regions = 1;
         area.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, control);
@@ -13996,6 +13411,87 @@ mod tests {
             stub_err.contains("enters a guard stub"),
             "{stub_err}"
         );
+
+        // 7) S3 L1 filter audit rejects dirty L1_GLOBAL_PAGES when CR4.PGE == 0.
+        b0.rip = 0x2000;
+        b0.source_gpa = [0x2_0000, u64::MAX];
+        b0.links[0].target = 0x2080;
+        b1.rip = 0x2080;
+        b1.source_gpa = [0x2_0000, u64::MAX];
+        b1.flags = cache::LOCAL_INBOUND;
+        area.write_record(
+            cache::code_at(u64::from(code0) + 8),
+            b_branch(u64::from(code0) + 8, b1.entry() - cache::CODE_VA),
+        );
+        area.write_record(cache::META_OFFSET + meta0 as usize, b0);
+        area.write_record(cache::META_OFFSET + meta1 as usize, b1);
+        control.l1_global_any = 1;
+        area.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, control);
+        let pge_err = check_links(area).unwrap_err();
+        assert!(pge_err.contains("CR4.PGE == 0"), "{pge_err}");
+    }
+
+    #[test]
+    fn s3_leaves_share_non_poisoning_and_table_collision_chain() {
+        use super::runtime_cache_s1::{
+            MappedPage, find_executable, leaves, share_target_global_eligible,
+        };
+        use natemu_abi::shared::Table;
+        use std::sync::atomic::AtomicU64;
+
+        // 1. Production `leaves`: masks WALK_GLOBAL by CR4_PGE and ORs WALK_LARGE.
+        let wg = cache::WALK_GLOBAL;
+        let wl = cache::WALK_LARGE;
+        assert_eq!(leaves(0, [wg, wg]), 0);
+        assert_eq!(leaves(exec::CR4_PGE, [wg, wg]), wg);
+        assert_eq!(leaves(exec::CR4_PGE, [wg, 0]), 0);
+        assert_eq!(leaves(0, [wg | wl, 0]), wl);
+        assert_eq!(leaves(exec::CR4_PGE, [wg, wg | wl]), wg | wl);
+
+        // 2. Production `share_target_global_eligible`: refuses global target without poisoning Block::flags.
+        let b = test_block(0x1000, 0x2000, u64::MAX, 3, cache::RELOCATABLE, [1, 0], cache::BLOCK_READY);
+        assert!(!share_target_global_eligible(true));
+        assert!(share_target_global_eligible(false));
+        assert_eq!(b.flags & cache::UNSHAREABLE, 0);
+
+        // 3. shared::Table collision chain survives killed/stale-PAGE_GENS neighbor.
+        let slots: Vec<AtomicU64> = (0..64).map(|_| AtomicU64::new(0)).collect();
+        let table = Table { slots: &slots, epoch: 1, window: 64 };
+        let gpa_a = 0x2000u64;
+        let rip_a = 0x1000u64;
+        let h_a = natemu_abi::fkeys::hash(gpa_a, rip_a, 3);
+        let mut gpa_b = 0x3000u64;
+        let rip_b = 0x2000u64;
+        while (natemu_abi::fkeys::hash(gpa_b, rip_b, 3) & 63) != (h_a & 63) {
+            gpa_b += 0x1000;
+        }
+        let h_b = natemu_abi::fkeys::hash(gpa_b, rip_b, 3);
+        let gens: Vec<AtomicU32> = (0..256).map(|_| AtomicU32::new(1)).collect();
+        let blocks = [
+            test_block(0, u64::MAX, u64::MAX, 0, 0, [0, 0], 0),
+            test_block(rip_a, gpa_a, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY),
+            test_block(rip_b, gpa_b, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY),
+        ];
+        assert!(matches!(
+            table.publish(h_a, 1, |_| natemu_abi::shared::Probe::Other),
+            natemu_abi::shared::Published::Here
+        ));
+        assert!(matches!(
+            table.publish(h_b, 2, |_| natemu_abi::shared::Probe::Other),
+            natemu_abi::shared::Published::Here
+        ));
+        gens[(gpa_a >> 12) as usize].store(2, core::sync::atomic::Ordering::SeqCst);
+        let (found, _) = find_executable(
+            &table,
+            |id| &blocks[id as usize],
+            rip_b,
+            gpa_b,
+            3,
+            &gens,
+            &|| 0,
+            |_| MappedPage::No,
+        );
+        assert_eq!(found, Some((2, None)), "live neighbor must remain findable past stale PAGE_GENS entry");
     }
 
     #[test]

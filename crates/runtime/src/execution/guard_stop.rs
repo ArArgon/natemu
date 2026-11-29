@@ -26,7 +26,37 @@ pub(super) fn entry(s: &mut State, f: &mut NativeFrame, code: &Block) -> Option<
         if s.cpu.rflags & super::RFLAGS_RF == 0 || c.guard_stop_break[0] != 0 {
             return None;
         }
-        let Some(owner_block) = cache::current_at(owner, code.context) else {
+        let Some((owner_block, _)) = (if let Ok((gpa0, flags0)) = super::fetch_walk(s, owner & !4095) {
+            let mut walk1 = None;
+            cache::lookup(owner, code.context, gpa0, false, &mut |snap| {
+                if !cache::gens_live_snap(snap) {
+                    return cache::Mapped::No;
+                }
+                let f1 = if snap.paddr2 == u64::MAX {
+                    cache::WALK_GLOBAL
+                } else {
+                    let (g1, f1) = match walk1 {
+                        Some(pair) => pair,
+                        None => {
+                            let Ok(pair) = super::fetch_walk(s, (owner & !4095).wrapping_add(4096)) else {
+                                return cache::Mapped::No;
+                            };
+                            walk1 = Some(pair);
+                            pair
+                        }
+                    };
+                    if g1 != snap.paddr2 {
+                        return cache::Mapped::No;
+                    }
+                    f1
+                };
+                cache::Mapped::Yes(super::leaves(s, [flags0, f1]))
+            })
+            .ok()
+            .flatten()
+        } else {
+            None
+        }) else {
             fail(s, 14, owner, code.rip);
         };
         if owner_block.flags & (DEAD | GUARDED) != GUARDED || !cache::guards_on() {
@@ -102,7 +132,7 @@ pub(super) fn entry(s: &mut State, f: &mut NativeFrame, code: &Block) -> Option<
         fail(s, 5, layout, word);
     }
     let expected = if miss { 0 } else { ctlb_entry(b.rip, b.source_gpa[0]) };
-    let slot = cache::guard_stop_ctlb(b, miss);
+    let slot = cache::guard_stop_ctlb(s, b, miss);
     if slot != expected {
         fail(s, 6, expected, slot);
     }

@@ -15,15 +15,15 @@ pub const ENTRY_BYTES: usize = 32;
 pub const BYTES: usize = ENTRIES * ENTRY_BYTES;
 pub const PAGE: u64 = 4096;
 pub const LARGE_BYTES: u64 = 2 << 20;
-/// The leaf's G bit, in [`Record::frame`] (the value of `cache::GLOBAL`, so the flags a hit gives are the walk's).
+/// The leaf's G bit, in [`Record::frame`] (the value of `cache::WALK_GLOBAL`, so the flags a hit gives are the walk's).
 pub const GLOBAL: u64 = 8;
-/// The flag a 2 MiB leaf's result carries (`cache::LARGE`).
+/// The flag a 2 MiB leaf's result carries (`cache::WALK_LARGE`).
 pub const LARGE: u64 = 32;
 /// The leaf's D bit as the walk saw it, in [`Record::frame`] (`cache::LEAF_DIRTY`): a hit gives it as a TLB entry would.
 pub const DIRTY: u64 = 1;
 const _: () = assert!(
-    GLOBAL == crate::execution::cache::GLOBAL as u64
-        && LARGE == crate::execution::cache::LARGE as u64
+    GLOBAL == crate::execution::cache::WALK_GLOBAL as u64
+        && LARGE == crate::execution::cache::WALK_LARGE as u64
         && DIRTY == crate::execution::cache::LEAF_DIRTY as u64
 );
 

@@ -16,63 +16,93 @@ import argparse, json, os, pathlib, re, shutil, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 CACHE = 'crates/runtime/src/cache.rs'
+CACHE_S1 = 'crates/runtime/src/cache_s1.rs'
 HOST = 'crates/host/src/execution.rs'
-SOURCES = (CACHE, HOST)
-PFCHAIN = 'pf-relist,pf-relist-cross,pf-relist-straddle,pf-relist-global,pf-relist-large'
-NEW = 'relink-rot0,relink-rot1,relink-rot2,relink-rot3,cr3-relink,relink-smc,relink-dead-source,relink-stale,relink-held,relink-global,relink-many,relink-reclaim,relink-invlpg,relink-global-many'
+SOURCES = (CACHE, CACHE_S1, HOST)
+BASELINE_S3 = 'pf-global-remap,place-global,invlpg-large,pge-slot-ctx,pic-invlpg,pic-global-nonpoison,dual-smc,smp-l1,guard-cr3,low-cr3,link-two-forms,cr3-relink,relink-many,relink-global-many,relink-reclaim'
 
 # name: ([(file, old, new)], programs that must go red, link-check resident?)
 MUTATIONS = {
-    # ---- the plan's table
-    'no-unlinked-guard': ([(CACHE, '        let stale = source.flags & DEAD != 0 || !unlinked(source, point);', '        let stale = source.flags & DEAD != 0;')], 'relink-stale', False),
-    'dead-source-relinked': ([(CACHE, '        let stale = source.flags & DEAD != 0 || !unlinked(source, point);', '        let stale = !unlinked(source, point);')], 'relink-dead-source', False),
-    'kill-keeps-suspended': ([(CACHE, '        if all || i < control().links_tlb {\n            // (A suspended record', '        if (all || i < control().links_tlb) && i >= control().links_susp {\n            // (A suspended record')],
-                             'relink-smc', True),
-    'unlink-all-unlinks-suspended': ([(CACHE, '        if i as u64 >= links_susp {\n            unlink(r)?;', '        if true {\n            unlink(r)?;')], 'cr3-relink', False),
-    'inbound-unlinks-suspended': ([(CACHE, '            if i >= control().links_susp {\n                unlink(r)?;\n                undone += 1;', '            if true {\n                unlink(r)?;\n                undone += 1;')], 'relink-smc', False),
-    # (A suspended record is named by no outbound slot: `suspend` clears the slot, so a reclaim, a relink's drop or a dead source never meets one.)
-    'suspend-keeps-out-slot': ([(CACHE, '        // (A suspended record is named by no outbound slot: its source\'s point may be linked to another block meanwhile.)\n        out_del(i as usize);',
-                                 '        // (A suspended record is named by no outbound slot: its source\'s point may be linked to another block meanwhile.)')],
-                               'relink-reclaim,relink-dead-source,cr3-relink', True),
-    'relinked-always-cr3': ([(CACHE, 'resume(i, r, global, &mut at);', 'resume(i, r, false, &mut at);')], 'relink-global', False),
-    'relink-before-flags': ([(CACHE, '        let b_ptr = block_ptr_by_id(id);\n        unsafe {\n            (*b_ptr).checked = epoch;\n            (*b_ptr).flags = (*b_ptr).flags & !(GLOBAL | LARGE) | walked & (GLOBAL | LARGE);\n        }\n        relist(id);\n        if walked & LARGE != 0 {\n            mark_large(block_by_id(id));\n        }\n        #[cfg(not(feature = "pic-count"))]\n        if block_by_id(id).inbound != 0 && control().links_susp != 0 {\n            relink(id, was_global);\n        }',
-                              '        #[cfg(not(feature = "pic-count"))]\n        if block_by_id(id).inbound != 0 && control().links_susp != 0 {\n            relink(id, was_global);\n        }\n        let b_ptr = block_ptr_by_id(id);\n        unsafe {\n            (*b_ptr).checked = epoch;\n            (*b_ptr).flags = (*b_ptr).flags & !(GLOBAL | LARGE) | walked & (GLOBAL | LARGE);\n        }\n        relist(id);\n        if walked & LARGE != 0 {\n            mark_large(block_by_id(id));\n        }')],
-                            'relink-global', False),
-    'suspend-leaves-links-patched': ([(CACHE, '        }\n        clean_pou(ctr, area::CODE_WRITE_VA + unlink_word(r)?);',
-                                       '        }\n        clean_pou(ctr, area::CODE_WRITE_VA + u64::from(block_by_id(r.source).code));')],
-                                     'cr3-link,cr3-relink', False),
-    'relink-disabled': ([(CACHE, '        if block_by_id(id).inbound != 0 && control().links_susp != 0 {\n            relink(id, was_global);', '        if false && block_by_id(id).inbound != 0 && control().links_susp != 0 {\n            relink(id, was_global);')], 'cr3-relink', False),
-    'relink-skips-cursor-fix': ([(CACHE, '        if *follow == last as u32 + 1 {\n            *follow = i as u32 + 1;\n        }', ''),
-                                 (CACHE, '            if *follow == end as u32 + 1 {\n                *follow = last as u32 + 1;\n            }', '')], 'relink-many,relink-global-many', False),
-    'relink-moves-with-insert': ([(CACHE, 'resume(i, r, global, &mut at);', 'remove(i, SUSP, &mut at);\n        insert(LinkRecord { prev_in: 0, next_in: 0, ..r }, if global { TLB } else { CR3 });')], 'relink-many,relink-rot0,relink-rot1,relink-rot2,relink-rot3', False),
-    'host-rule-unlinked-only': ([(HOST, '} else if !admitted && !held {', '} else if !admitted {')], 'relink-held', False),
-    # ---- the batch (step 1's synchronization, now `suspend`'s): a word left unrestored goes unnoticed until a link is taken
-    'suspend-skips-last-word': ([(CACHE, '    for i in from..to {\n        let r = unsafe { record(i as usize).read() };\n        // (A suspended record is named', '    for i in from..to.saturating_sub(1) {\n        let r = unsafe { record(i as usize).read() };\n        // (A suspended record is named')], 'cr3-relink,relink-many', False),
-    # ---- the host check's other rules
-    # ---- linear chains hold only current blocks (a walk drops the rest, a revalidation relists): run on a `link-check` resident,
-    # whose `check_chains` halts on a chain that lost a current block or holds a cycle, and whose walks halt rather than loop
-    'pfchain-no-relist': ([(CACHE, '        relist(id);\n', '')], PFCHAIN, True),
-    # (The same on a plain resident: the programs' values alone show the stale code run.)
-    'pfchain-no-relist-plain': ([(CACHE, '        relist(id);\n', '')], PFCHAIN, False),
-    'pfchain-no-off-guard': ([(CACHE, '        if b.flags & off != 0 {', '        if true {')], PFCHAIN, True),
-    # (A global block stays current across a CR3 load with `checked` behind the epoch: the walk must cut it by `current`.)
-    'pfchain-cut-by-epoch': ([(CACHE, '        let is_cur = current(&b);', '        let is_cur = b.checked == control().epoch;'),
-                              (CACHE, '        if state_acquire(now) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY\n            && now.flags & DEAD == 0\n            && current(now)',
-                               '        if state_acquire(now) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY\n            && now.flags & DEAD == 0\n            && now.checked == control().epoch')],
-                             'pf-relist-global', False),
+    # §4.3 #1: skip L1_GLOBAL_PAGES / l1_global_regions in invlpg() -> global INVLPG remap + distinct-frame F1->F2 #PF fail.
+    's3-stale-global-invlpg-pf': (
+        [(CACHE,
+          '        let global_hit = c.l1_global_any != 0\n'
+          '            && (unsafe { *l1_word(area::L1_GLOBAL_PAGES, page) } & l1_bit(page) != 0\n'
+          '                || c.l1_global_regions[w] & bit != 0);',
+          '        let global_hit = false;')],
+        'place-global,pf-global-remap', False,
+    ),
+    # §4.3 #2: drop L1_GLOBAL entries on CR3 switch tlb(false) -> CR3 global retention / zero global refill fails.
+    's3-cr3-drops-global-l1': (
+        [(CACHE,
+          '                if o & area::L1_GLOBAL != 0 {\n'
+          '                    unsafe { l1_list(t, kept).write(i as u32) };\n'
+          '                    kept += 1;\n'
+          '                } else {',
+          '                if false && o & area::L1_GLOBAL != 0 {\n'
+          '                    unsafe { l1_list(t, kept).write(i as u32) };\n'
+          '                    kept += 1;\n'
+          '                } else {')],
+        'place-global', False,
+    ),
+    # §4.3 #3: omit L1_LARGE 2 MiB check in invlpg() -> sibling-page INVLPG executes stale bytes.
+    's3-invlpg-skips-l1-large': (
+        [(CACHE,
+          '            let matches_large = (o & area::L1_LARGE != 0) && ((tag >> 21) == r || (last >> 21) == r);',
+          '            let matches_large = false;')],
+        'invlpg-large', False,
+    ),
+    # §4.3 #4a: execution::leaves ignores CR4.PGE == 0 and passes raw PTE.G -> PGE=0 + CR3 fails.
+    's3-pge-zero-passes-raw-g': (
+        [(CACHE_S1,
+          '    let global = cr4 & CR4_PGE != 0 && a & b & WALK_GLOBAL != 0;',
+          '    let global = a & b & WALK_GLOBAL != 0;')],
+        'pge-slot-ctx', False,
+    ),
+    # §4.3 #4b: tlb(true) skips clear_l1 / l1_filter_clear_all -> PGE 1->0 leaves stale L1_GLOBAL / dirty filter.
+    's3-tlb-true-leaves-global-l1': (
+        [(CACHE,
+          '        for t in 0..area::L1_TABLES {\n'
+          '            clear_l1(t);\n'
+          '        }',
+          '        if false { for t in 0..area::L1_TABLES { clear_l1(t); } }'),
+         (CACHE,
+          '        l1_filter_clear_all();',
+          '        l1_filter_clear_local();')],
+        'pge-slot-ctx', True,
+    ),
+    # §4.3 #5: tlb(true) clears slot_contexts -> surviving CHECKED edge fails after PGE flush + opposite-order reacquire.
+    's3-tlb-true-clears-slot-contexts': (
+        [(CACHE,
+          '        l1_filter_clear_all();',
+          '        control().slot_contexts = [area::NO_CONTEXT; area::DISPATCH_SLOTS];\n'
+          '        l1_filter_clear_all();')],
+        'pge-slot-ctx', False,
+    ),
+    # §4.3 #6a: invlpg() matches b.rip instead of dl1[0] -> PIC TRANSLATION alias INVLPG fails.
+    's3-invlpg-matches-block-rip': (
+        [(CACHE,
+          '            let tag = dl1_entry[0];',
+          '            let tag = b.rip;')],
+        'pic-invlpg', False,
+    ),
+    # §4.3 #6b: reachable global-refusal branch in cache::link sets UNSHAREABLE -> two-phase fresh-PIC-exit fails Phase 2 LOCAL link.
+    's3-global-refusal-poisons-unshareable': (
+        [(CACHE,
+          '            // S3: check `target_global` BEFORE `need_share` (before any `TRANSLATION` lookup or `share` call).\n'
+          '            let need_share = !target_global',
+          '            if target_global && local_ok {\n'
+          '                unsafe { (*block_ptr_by_id(target_id)).flags |= UNSHAREABLE };\n'
+          '            }\n'
+          '            // S3: check `target_global` BEFORE `need_share` (before any `TRANSLATION` lookup or `share` call).\n'
+          '            let need_share = !target_global')],
+        'pic-global-nonpoison', False,
+    ),
 }
-# The baselines: the programs unmutated, in a plain resident (`baseline`) and in a `link-check` one (`baseline-lc`: the chain checks
+# The baselines: the programs unmutated, in a plain resident (`baseline`) and in a `link-check` one (`baseline-lc`: the L1/link checks
 # after every INVLPG, #PF and TLB flush).
 BASELINES = {'baseline': False, 'baseline-lc': True}
-# (Drain fix: a block's death undoes its links out by its outbound slots, `unlink_outbound`. A suspended record is named by no slot (its
-# point may hold another link), so a dead source's suspended records are dropped by the target's next relink, a reclaim or the target's
-# death.)
-# Mutations that cannot be caught by K1, with the argument (reported as `not testable`, never run).
-NOT_TESTABLE = {
-    'invlpg-cut-keeps-suspended': 'an INVLPG or #PF cut reaches current blocks only (linear chains hold only current blocks), and a block becomes current by a placement (no records into it) or a revalidation, whose relink resumes or drops every suspended record into it: no cut meets one (red at 4adf6c83, through relink-invlpg, before stale blocks stopped being cut)',
-    'suspend-skips-barrier': 'the batch\'s `dsb`/`isb` and the cache maintenance order the new words before the next fetch; on this core (CTR_EL0 IDC and DIC set, or the clean nearly free) a missing barrier shows in no run',
-    'prune-tlb-calls-unlink-on-suspended': 'prune_tlb is compiled only for `pic-count` builds, where nothing is suspended; the same mutation on `prune` and `unlink_all` is `outbound-unlinks-suspended` and `unlink-all-unlinks-suspended`',
-}
+NOT_TESTABLE = {}
 
 
 def sh(cmd, cwd=ROOT, **kw):
@@ -255,7 +285,7 @@ def main():
     ap.add_argument('--isolated', action='store_true', help='copy crates into --out/_src so the working tree stays untouched')
     ap.add_argument('--only', type=lambda s: s.split(','))
     ap.add_argument('--list', action='store_true')
-    ap.add_argument('--baseline', default=NEW + ',' + PFCHAIN + ',pf-remap,pf-large,pf-fetch,cross,straddle,cr3-link,remap-link,cross-link,local-gpa,global,place-global,local-write,link-full')
+    ap.add_argument('--baseline', default=BASELINE_S3)
     a = ap.parse_args()
     if a.list:
         for n, (edits, programs, lc) in MUTATIONS.items():

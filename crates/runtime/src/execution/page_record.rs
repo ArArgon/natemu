@@ -133,3 +133,11 @@ pub(super) fn answer(s: &State, va: u64) -> Option<(u64, u32)> {
     // whose walk counts.)
     probe(s, va)
 }
+
+/// Read-only `page_record` lookup (`sys_fast`, `bell::Here::target`) with zero counter or table mutation.
+pub(super) fn answer_peek(s: &State, va: u64) -> Option<(u64, u32)> {
+    if cfg!(feature = "page-study") || cache::control().pages != PAGES_ON {
+        return None;
+    }
+    probe(s, va)
+}
