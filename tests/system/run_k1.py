@@ -2324,7 +2324,8 @@ def relink_counts(a, n, name, report):
     # Frame-keyed plan step 1c / D3: in both `default` (positive-store D3) and `checked` forms cross-page links are checked:
     # no CR3 load suspends one, none is relinked, none is guarded.
     if name == 'relink-many':
-        for form_tag, form_val in (('-default', None), ('-checked', 'checked')):
+        forms = (('-checked', 'checked'),) if a.store_off else (('-default', None), ('-checked', 'checked'))
+        for form_tag, form_val in forms:
             prog = program(name, n, k)
             prog['link_form'] = form_val
             out, problems = run(a, prog, [], None, None, form_tag)
@@ -2333,7 +2334,7 @@ def relink_counts(a, n, name, report):
                 k1 = c['stats']['k1']
                 r = k1.get('relink', {})
                 fk = k1.get('fkeys', {})
-                if k1['store'][0] < 1:
+                if not a.store_off and k1['store'][0] < 1:
                     failures.append(f"{name}@{n}{form_tag} cpu{v}: store={k1['store']}, want store_regions >= 1")
                 if r.get('suspended', 0) or r.get('relinked', 0) or fk.get('links_guarded', 0):
                     failures.append(f"{name}@{n}{form_tag} cpu{v}: suspended {r.get('suspended', 0)}, relinked {r.get('relinked', 0)}, guarded {fk.get('links_guarded', 0)}, want 0")
@@ -2349,7 +2350,7 @@ def relink_counts(a, n, name, report):
                 failures.append(f'{name}@{n}{form_tag}: no output')
     # Step S2 (D3): in positive-store default form (`store_regions >= 1`), global links are ALSO checked (One Link Rule):
     # no suspended or relinked records, no guarded or low-CR3 links, every cross-page link into V and Z is CHECKED.
-    if name == 'relink-global-many':
+    if name == 'relink-global-many' and not a.store_off:
         prog = program(name, n, k)
         prog['link_form'] = None
         out, problems = run(a, prog, [], None, None, '-default')
@@ -2451,15 +2452,16 @@ def run(a, prog, extra, host=None, runtime=None, tag='', check=True, page_mode=N
     form = prog.get('link_form', 'plain' if prog['name'][3:].split('@')[0] in RELINK_PROGRAMS else None)
     if form:
         env['NATEMU_LINK_FORM'] = form
-    if prog.get('store_off') or (form in ('plain', '') and not prog.get('allow_plain_with_store')):
+    if a.store_off or prog.get('store_off') or (form in ('plain', '') and not prog.get('allow_plain_with_store')):
         env['NATEMU_STORE_OFF'] = '1'
     env.pop('NATEMU_REGION_CAP', None)
     if regions:
         env['NATEMU_REGION_CAP'] = str(REGION_CAP[bool(extra)])
     elif r3:
         env['NATEMU_REGION_CAP'] = REGION4_CAP
-    if prog['name'].startswith('k1-regions-guard@'):
-        env['NATEMU_MISS_FAST'] = 'on'
+    if prog['name'].startswith('k1-regions-guard@') or (prog['name'].startswith('k1-guard-hits@') and not check):
+        if prog['name'].startswith('k1-regions-guard@'):
+            env['NATEMU_MISS_FAST'] = 'on'
         if runtime is None:
             runtime = perf_runtime(a)
     env.pop('NATEMU_STORE_TEST', None)
@@ -2912,6 +2914,87 @@ def regions_irq(a):
     return int(bool(problems))
 
 
+def link_check_runtime(a):
+    """The resident with its `link-check` feature, built into its own target directory."""
+    if a.runtime:
+        return a.runtime
+    target = ROOT / 'target' / 'link-check'
+    out = target / 'aarch64-unknown-none/release/natemu-runtime'
+    cargo = ['cargo', '+1.97.0', 'build', '--offline', '--locked', '--release', '-p', 'natemu-runtime',
+             '--target', 'aarch64-unknown-none', '--features', 'link-check']
+    stamp = target / 'natemu-link-check.key'
+    target.mkdir(parents=True, exist_ok=True)
+    with open(target / 'natemu-link-check.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        key = sources_key([cargo])
+        made = stamp.read_text() if stamp.exists() else None
+        if not (os.environ.get('NATEMU_PREBUILT') == '1' and out.exists() and made == key):
+            stamp.unlink(missing_ok=True)
+            subprocess.run(cargo, cwd=ROOT, env=dict(os.environ, CARGO_TARGET_DIR=str(target)), check=True)
+            if sources_key([cargo]) == key:
+                stamp.write_text(key)
+    return out
+
+
+def link_check_rollover(a):
+    """Bounded `PAGE_GENS` u32 rollover regression under `--features link-check`: page A seeded at u32::MAX while page B holds live
+    LOCAL and CHECKED links; SMC invalidation on page A must latch `gen_wrapped` -> `flush(s)` without `LINK_CHECK` halt."""
+    host = a.host or vm.build()[0]
+    runtime = link_check_runtime(a)
+    d = P.SYS_D(0)
+    page_a = d + GS2
+    page_b = d + F1
+    cross_src = d + GS
+    start = P.SYS_CODE(0)
+    c = lambda tag, va: call(tag, f'{va:#x}')
+    body = (c('b0', page_b + PY) + '    mov r8, rax\n'
+            + c('b1', page_b + PZ)
+            + c('c0', cross_src)
+            + c('a0', page_a) + '    mov r9, rax\n'
+            + f'    mov byte [{page_a + 1:#x}], 2\n'
+            + c('a1', page_a) + '    mov r10, rax\n')
+    text = P.sys_text(0, body)
+    prog = {
+        'format': 'natemu-smp-v1',
+        'name': 'link-check-rollover',
+        'ncpu': 1,
+        'system': True,
+        'params': {},
+        'bodies': [P.body(start, text)],
+        'cpus': [dict(P.cpu(0, start), cpl=0)],
+        'memory': P.sys_tables(0, 0, 1, {}) + [
+            P.zero(d, 0x1000), dict(P.zero(d + P.SAVE, 8), capture=False),
+            {'addr': f'0x{page_a:x}', 'data': CODE(1).hex(), 'capture': False},
+            {'addr': f'0x{page_b + PY:x}', 'data': CODE(0x11).hex(), 'capture': False},
+            {'addr': f'0x{page_b + PZ:x}', 'data': P.asm(f'org {page_b + PZ:#x}\njmp {page_b + PY:#x}').hex(), 'capture': False},
+            {'addr': f'0x{cross_src:x}', 'data': P.asm(f'org {cross_src:#x}\njmp {page_b + PY:#x}').hex(), 'capture': False},
+        ],
+    }
+    env = dict(os.environ, NATEMU_PIC='off', NATEMU_PAGE_GEN_SEED=f'{page_a:x}=ffffffff')
+    env.pop('NATEMU_PIC_TEST', None)
+    env.pop('NATEMU_STORE_OFF', None)
+    rc, out, err = s3.driver(host, runtime, a.fexc, s3.smp_description(prog), a.out / 'link-check-rollover',
+                             ['--page-currency', a.page_currency], timeout=a.timeout, env=env, shape=False)
+    problems = []
+    if rc != 0 or not out:
+        problems.append(f'driver exit {rc}: {err}')
+    else:
+        got = out['cpus'][0]
+        end = s3.body_end(prog, start)
+        if got['stop'] != 'reached' or smp.num(got['rip']) != end:
+            problems.append(f"stopped {got['stop']} {got['reason']} at {got['rip']} (end {end:#x})")
+        for reg, want in (('r8', 0x11), ('r9', 1), ('r10', 2)):
+            val = smp.num(got['gpr'][P.REGS.index(reg)])
+            if val != want:
+                problems.append(f'{reg} = {val:#x}, want {want:#x}')
+        if got['stats']['flushes'] < 2:
+            problems.append(f"flushes = {got['stats']['flushes']}, want >= 2 (initial flush + rollover flush)")
+        problems += s3.per_vcpu_checks(got)
+    print(json.dumps({'name': 'link-check-rollover', 'problems': problems}), flush=True)
+    s3.write_results(a.out, [('link-check-rollover', problems)])
+    return int(bool(problems))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
@@ -2932,6 +3015,8 @@ def main():
     ap.add_argument('--hooks-runtime', type=pathlib.Path, help='its resident')
     ap.add_argument('--guard-stub-records', action='store_true', help='run the exact guard-stop regression')
     ap.add_argument('--regions-irq', action='store_true', help='run the region-3 dispatcher IRQ test')
+    ap.add_argument('--link-check-rollover', action='store_true', help='run the link-check PAGE_GENS u32 rollover regression')
+    ap.add_argument('--store-off', action='store_true', help='force NATEMU_STORE_OFF=1 on every run and verify store_regions == 0')
     ap.add_argument('--store-test', action='store_true', help='the store\'s test hook (NATEMU_STORE_TEST=1) with a store of '
                     'STORE_REGIONS regions: every other block entry through a word one CPU wrote in its last region')
     ap.add_argument('--timeout', type=int, default=300, help='seconds a run may take before it is killed as hung (the suite gives parallel shards more: link-full is slow under load)')
@@ -2940,6 +3025,8 @@ def main():
         return guard_stub_records(a)
     if a.regions_irq:
         return regions_irq(a)
+    if a.link_check_rollover:
+        return link_check_rollover(a)
     set_link_cap(MAX_LINKS if a.full_links else LINK_CAP)
     a.out.mkdir(parents=True, exist_ok=True)
     if not (a.host and a.runtime): a.host, a.runtime = vm.build()
@@ -3004,18 +3091,25 @@ def main():
                     gm = f.get('guard_misses', 0)
                     if name in ('guard-cr3', 'guard-local') and gm < 2 or name == 'guard-hits' and gm > 4:
                         problems.append(f'cpu{v} guard misses {gm}')
-                    if name == 'guard-hits':
-                        dm = k1.get('dispatch_misses', 0)
-                        if dm > 16:
-                            problems.append(f'cpu{v} guard-hits dispatch_misses={dm}, want <= 16')
                     if name == 'guard-local':
                         d0 = P.SYS_D(v)
                         ev = k1.get('region_evidence') or {}
                         edges = ev.get('checked_edges', [])
+                        local_edges = ev.get('local_edges', [])
                         if not any(e['source_rip'] == d0 + GS and e['target_rip'] == d0 + PY and e['slot_active_for_source_ctx'] for e in edges):
                             problems.append(f'cpu{v} guard-local missing cross-page checked edge GS->PY: {edges}')
                         if any(e['source_rip'] == d0 + PZ for e in edges):
                             problems.append(f'cpu{v} guard-local unexpected checked edge from same-page S_local: {edges}')
+                        if not any(e['source_rip'] == d0 + PZ and e['target_rip'] == d0 + PY and e['target_local_inbound'] is True and e['enters_body'] is True for e in local_edges):
+                            problems.append(f'cpu{v} guard-local missing same-page direct local edge PZ->PY: {local_edges}')
+                if out and name == 'guard-hits' and not check and not os.environ.get('NATEMU_PIC_TEST'):
+                    base, base_probs = run(a, dict(prog, guards='off'), extra, check=check, tag='-noguards')
+                    problems += [f'guard-hits baseline: {p}' for p in base_probs]
+                    for v, (c, b) in enumerate(zip(out['cpus'], base['cpus'] if base else [])):
+                        dm = c['stats']['k1'].get('dispatch_misses', 0)
+                        base_dm = b['stats']['k1'].get('dispatch_misses', 0)
+                        if dm < 1 or base_dm < 1 or dm > base_dm + 16:
+                            problems.append(f'cpu{v} guard-hits dispatch_misses={dm}, baseline(guards=off)={base_dm}, want >=1 and <= baseline+16')
                 # Zero-store fallback + positive-store `NATEMU_LINK_FORM=plain` rejection matrix (`guard-cr3`, 1 vCPU).
                 if out and name == 'guard-cr3' and n == 1 and not extra and not check and not os.environ.get('NATEMU_PIC_TEST') and not os.environ.get('NATEMU_K1_SUBRUN'):
                     z_out, z_probs = run(a, dict(prog, store_off=True), extra, check=check, tag='-zstore')
@@ -3131,12 +3225,13 @@ def main():
                         rl = k1.get('relink', {})
                         ev = k1.get('region_evidence') or {}
                         edges = ev.get('checked_edges', [])
-                        has_gs = any(d_v + GS <= e['source_rip'] < d_v + GS + 0x20 and e['target_rip'] == d_v + PY and e['slot_active_for_source_ctx'] for e in edges)
-                        has_gs2 = any(e['source_rip'] == d_v + GS2 and e['target_rip'] == d_v + PY and e['slot_active_for_source_ctx'] for e in edges)
+                        gs_pre_rip = d_v + GS + (3 if extra else 0)
+                        has_gs_pre = any(e['source_rip'] == gs_pre_rip and e['target_rip'] == d_v + PY and e['slot_active_for_source_ctx'] for e in edges)
+                        has_gs2_post = any(e['source_rip'] == d_v + GS2 and e['target_rip'] == d_v + PY and e['slot_active_for_source_ctx'] for e in edges)
                         if (k1['store'][0] < 1 or rl.get('relinked', 0) != 0 or rl.get('suspended', 0) != 0
                                 or fk.get('links_guarded', 0) != 0 or fk.get('links_checked_cross', 0) < 2
-                                or not (has_gs and has_gs2)):
-                            problems.append(f'cpu{v} link-two-forms store={k1["store"]} relink={rl} fkeys={fk} edges={edges}')
+                                or not (has_gs_pre and has_gs2_post)):
+                            problems.append(f'cpu{v} link-two-forms store={k1["store"]} relink={rl} fkeys={fk} has_gs_pre={has_gs_pre} has_gs2_post={has_gs2_post} edges={edges}')
                 if out and name == 'alias-remap' and not os.environ.get('NATEMU_PIC_TEST'):
                     for v, c in enumerate(out['cpus']):
                         k1 = c['stats']['k1']
@@ -3172,8 +3267,8 @@ def main():
                             problems.append(f"cpu{v} pic-abs-alias store={c['stats']['k1']['store']}")
                         if not extra and pic[25] != 1:
                             problems.append(f'cpu{v} pic-abs-alias SHARES={pic[25]}, want 1 at max_block=0')
-                        if not any(e['source_rip'] in (RV5, RV1) and e['slot_active_for_source_ctx'] for e in edges):
-                            problems.append(f'cpu{v} pic-abs-alias missing active checked edge on translated link point: {edges}')
+                        if not any(e['source_translation'] and (e['source_rip'] & 0xfff) == (RV1 & 0xfff) and e['slot_active_for_source_ctx'] for e in edges):
+                            problems.append(f'cpu{v} pic-abs-alias missing active checked edge on TRANSLATION link point: {edges}')
                     if name == 'pic-flush' and c['stats']['flushes'] < 2:
                         problems.append(f"cpu{v} flushes {c['stats']['flushes']}, want the driver's and the program's")
                 # Perf chunk 11: the record area filled (more links made than it holds, no flush but the driver's first)

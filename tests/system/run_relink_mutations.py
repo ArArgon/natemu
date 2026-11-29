@@ -121,16 +121,52 @@ def run_one(name, a, src_root, target_base, base_host):
             if r.returncode != 0:
                 return 'host build failed: ' + r.stderr[-600:]
             host = host_target / 'release' / 'natemu-host'
-            sh(['codesign', '--force', '--sign', '-', '--entitlements', str(src_root / 'crates/host/entitlements.plist'), str(host)], cwd=src_root)
+            cs = sh(['codesign', '--force', '--sign', '-', '--entitlements', str(src_root / 'crates/host/entitlements.plist'), str(host)], cwd=src_root)
+            if cs.returncode != 0:
+                return 'codesign failed: ' + cs.stderr[-600:]
+        runtime_bin = target / 'aarch64-unknown-none/release/natemu-runtime'
+        if not host.exists() or not runtime_bin.exists():
+            return f'error: missing binary (host={host.exists()}, runtime={runtime_bin.exists()})'
         out = a.out / name
         env = dict(os.environ, NATEMU_STORE_OFF='1')
         r = sh([sys.executable, 'tests/system/run_k1.py', '--fexc', str(a.fexc), '--out', str(out), '--cpus', '1',
-                '--programs', programs, '--host', str(host), '--runtime', str(target / 'aarch64-unknown-none/release/natemu-runtime')],
+                '--store-off', '--programs', programs, '--host', str(host), '--runtime', str(runtime_bin)],
                cwd=ROOT, env=env)
         (a.out / f'{name}.log').write_text(r.stdout[-6000:] + r.stderr[-2000:])
+        k1_path = out / 'k1.json'
+        k1_data = json.loads(k1_path.read_text()) if k1_path.exists() else None
         if name in BASELINES:
-            return 'green' if r.returncode == 0 else 'RED (the baseline fails)'
-        return 'red' if r.returncode != 0 else 'GREEN'
+            if r.returncode != 0 or not k1_data or k1_data.get('failures'):
+                return 'RED (the baseline fails)'
+            stores = [
+                c['k1']['store'][0]
+                for e in k1_data.get('report', [])
+                if isinstance(e.get('stats'), list)
+                for c in e['stats']
+                if isinstance(c, dict) and 'k1' in c
+            ]
+            if not stores or any(s != 0 for s in stores):
+                return f'RED (baseline store_regions != 0 under --store-off: {stores})'
+            return 'green'
+        if r.returncode == 0:
+            return 'GREEN'
+        combined = r.stdout + '\n' + r.stderr
+        harness_markers = (
+            'Traceback (most recent call last):',
+            'TimeoutExpired',
+            'timed out',
+            'driver exit timeout',
+            'killed after ',
+            'OSError',
+            'No such file',
+            'driver exit -9',
+        )
+        if any(m in combined for m in harness_markers):
+            return 'error: ' + combined[-600:]
+        genuine_markers = ('FAIL ', '"problems": [', 'bad_link', 'link_check', 'BAD_LINK', 'LINK_CHECK', 'halted', 'stopped ', 'failed')
+        if k1_data and k1_data.get('failures') and any(m in r.stdout for m in genuine_markers):
+            return 'red'
+        return 'error: nonzero exit without genuine K1 failure: ' + combined[-600:]
     finally:
         for path, text in saved.items():
             (src_root / path).write_text(text)
@@ -167,7 +203,10 @@ def main():
                 print('base host build failed:\n' + r.stderr[-1200:], file=sys.stderr)
                 return 1
             base_host = host_target / 'release' / 'natemu-host'
-            sh(['codesign', '--force', '--sign', '-', '--entitlements', str(src_root / 'crates/host/entitlements.plist'), str(base_host)], cwd=src_root)
+            cs = sh(['codesign', '--force', '--sign', '-', '--entitlements', str(src_root / 'crates/host/entitlements.plist'), str(base_host)], cwd=src_root)
+            if cs.returncode != 0:
+                print('base host codesign failed:\n' + cs.stderr[-1200:], file=sys.stderr)
+                return 1
         else:
             base_host = ROOT / 'target/release/natemu-host'
     results = {}

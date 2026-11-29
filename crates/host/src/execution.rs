@@ -1376,6 +1376,15 @@ struct K1RegionEvidence {
     probing_stubs: Vec<K1ProbingStub>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     guarded_targets: Vec<K1GuardedTarget>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    local_edges: Vec<K1LocalEdge>,
+}
+#[derive(Debug, Default, serde::Serialize)]
+struct K1LocalEdge {
+    source_rip: u64,
+    target_rip: u64,
+    target_local_inbound: bool,
+    enters_body: bool,
 }
 #[derive(Debug, Default, serde::Serialize)]
 struct K1GuardedTarget {
@@ -1386,6 +1395,7 @@ struct K1GuardedTarget {
 }
 #[derive(Debug, Default, serde::Serialize)]
 struct K1CheckedEdge {
+    source_id: u32,
     source_rip: u64,
     target_rip: u64,
     svc_offset: u64,
@@ -1393,6 +1403,7 @@ struct K1CheckedEdge {
     source_region: u64,
     slot_region: u64,
     slot_active_for_source_ctx: bool,
+    source_translation: bool,
     target_body_region: u64,
 }
 #[derive(Debug, Default, serde::Serialize)]
@@ -1796,13 +1807,7 @@ impl K1 {
                 relink_upgraded: c.relink_upgraded,
                 low_cr3_entries: c.low_cr3_entries,
                 guarded_demoted: c.guarded_demoted,
-                low_cr3_active: u64::from(
-                    c.store_regions == 0
-                        && c.low_cr3.active != 0
-                        && c.low_cr3_off == 0
-                        && c.link_form_plain == 0
-                        && c.pic_test == 0,
-                ),
+                low_cr3_active: u64::from(c.low_cr3.active),
             },
             writers: c.writers,
             page_fault_scanned: c.page_fault_scanned,
@@ -1838,15 +1843,18 @@ impl K1 {
 fn region_evidence(area: Area) -> Option<K1RegionEvidence> {
     let control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
     let many_regions = cache::regions(control.code_bytes) > 1;
-    if !many_regions && control.links <= control.links_local {
+    if !many_regions && control.links == 0 {
         return None;
     }
     let word = |offset: u64| u32::from_le_bytes(area.read::<4>(cache::code_at(offset)));
     let blocks = placed_blocks(area);
+    let mut record_ids = Vec::with_capacity(blocks.len());
     let mut id_to_index = HashMap::with_capacity(blocks.len());
     for n in 0..blocks.len() {
         let meta = u32::from_le_bytes(area.read::<4>(cache::LOOKUP_OFFSET + cache::INDEX + 4 * n));
-        id_to_index.insert(meta >> 4, n);
+        let id = meta >> 4;
+        record_ids.push(id);
+        id_to_index.insert(id, n);
     }
     fn body_block<'a>(
         blocks: &'a [cache::Block],
@@ -1943,6 +1951,7 @@ fn region_evidence(area: Area) -> Option<K1RegionEvidence> {
                             .unwrap_or(u64::MAX)
                     });
                     checked_edges.push(K1CheckedEdge {
+                        source_id: record_ids[n],
                         source_rip: b.rip,
                         target_rip: p.target,
                         svc_offset,
@@ -1950,6 +1959,7 @@ fn region_evidence(area: Area) -> Option<K1RegionEvidence> {
                         source_region: src_region,
                         slot_region: cache::region(to),
                         slot_active_for_source_ctx: slot_active,
+                        source_translation: b.flags & cache::TRANSLATION != 0,
                         target_body_region,
                     });
                 }
@@ -1990,10 +2000,37 @@ fn region_evidence(area: Area) -> Option<K1RegionEvidence> {
             });
         }
     }
-    if !many_regions && checked_edges.is_empty() {
+    let mut local_edges = Vec::new();
+    for i in control.links_susp as usize..control.links as usize {
+        let r = link_record(area, i);
+        if r.target & cache::CHECKED != 0 {
+            continue;
+        }
+        let (Some(&src_idx), Some(&tgt_idx)) = (id_to_index.get(&r.source), id_to_index.get(&r.target)) else {
+            continue;
+        };
+        let source = &blocks[src_idx];
+        let target = &blocks[tgt_idx];
+        if source.flags & (cache::SYSTEM | cache::DEAD) != 0 || target.flags & (cache::SYSTEM | cache::DEAD) != 0 {
+            continue;
+        }
+        let at = source.link_at(r.offset());
+        let w = word(at);
+        let dest = (w & 0xfc00_0000 == 0x1400_0000)
+            .then(|| at.wrapping_add((((w << 6) as i32 >> 6) as i64 * 4) as u64))
+            .or((source.hot_size != 0 && w == 0xd503_201f).then_some(at + 4));
+        let body_entry = target.entry() - cache::CODE_VA;
+        local_edges.push(K1LocalEdge {
+            source_rip: source.rip,
+            target_rip: target.rip,
+            target_local_inbound: target.flags & cache::LOCAL_INBOUND != 0,
+            enters_body: dest.is_some_and(|to| to == body_entry || to == body_entry + 8),
+        });
+    }
+    if !many_regions && checked_edges.is_empty() && local_edges.is_empty() {
         None
     } else {
-        Some(K1RegionEvidence { checked_edges, probing_stubs, guarded_targets })
+        Some(K1RegionEvidence { checked_edges, probing_stubs, guarded_targets, local_edges })
     }
 }
 /// Guest RAM was written by the host (only while every vCPU is stopped): each vCPU drops its cached code before it
@@ -2288,12 +2325,13 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
                             .filter(|&t| run_tested(b) && run_tested(&blocks[t]))
                     })
                     .map(|t| (t, false))
-                    // (A guarded target's stub: only from absolute code that is not local, when D3 is off.)
+                    // (A guarded target's stub: only from absolute code that is not local, when D3 is off; under D3 we still
+                    // match it here so the link-record check below reports the exact guard-stub violation.)
                     .or_else(|| {
                         stubs
                             .get(&to)
                             .copied()
-                            .filter(|&t| !d3 && !pic(b) && !is_local(&blocks[t], b))
+                            .filter(|&t| !pic(b) && !is_local(&blocks[t], b))
                             .map(|t| (t, true))
                     })
             });
@@ -5891,6 +5929,23 @@ pub fn run(
             control + std::mem::offset_of!(cache::Control, guard_stop_test),
             [*owner, *trigger, *layout, *word],
         );
+    }
+    #[cfg(feature = "testing")]
+    if let Ok(spec) = std::env::var("NATEMU_PAGE_GEN_SEED") {
+        for item in spec.split(',').filter(|s| !s.is_empty()) {
+            let (gpa_s, gen_s) = item
+                .split_once('=')
+                .ok_or_else(|| format!("NATEMU_PAGE_GEN_SEED: expected gpa=gen, got {item:?}"))?;
+            let gpa = u64::from_str_radix(gpa_s.trim_start_matches("0x"), 16)
+                .map_err(|e| format!("NATEMU_PAGE_GEN_SEED gpa {gpa_s:?}: {e}"))?;
+            let gen_val = u32::from_str_radix(gen_s.trim_start_matches("0x"), 16)
+                .map_err(|e| format!("NATEMU_PAGE_GEN_SEED gen {gen_s:?}: {e}"))?;
+            let page = (gpa >> 12) as usize;
+            if page >= exec::MAX_GUEST_PAGES {
+                return Err(format!("NATEMU_PAGE_GEN_SEED page {page} out of range"));
+            }
+            area.write_record(cache::LOOKUP_OFFSET + cache::PAGE_GENS + 4 * page, gen_val);
+        }
     }
     area.write_record(control + std::mem::offset_of!(cache::Control, reuse), mode);
     area.write_record(
@@ -13865,15 +13920,24 @@ mod tests {
         area.write_record(cache::code_at(svc_off), b_branch(svc_off, slot1 + 4));
         assert!(check_links(area).is_err());
 
-        // 4) Non-local body link under D3 must fail audit.
+        // 4) Valid same-page local link under D3 succeeds (with proper inbound & outbound links).
         area.write_record(cache::code_at(svc_off), natemu_abi::pic::SVC_LINK);
+        b0.rip = 0x2000;
+        b0.source_gpa = [0x2_0000, u64::MAX];
+        b0.links[0].target = 0x2080;
+        b0.out[0] = 1;
+        b1.rip = 0x2080;
+        b1.source_gpa = [0x2_0000, u64::MAX];
+        b1.flags = cache::LOCAL_INBOUND;
+        b1.inbound = 1;
+        control.links = 1;
+        control.links_local = 1;
         area.write_record(
             cache::code_at(u64::from(code0) + 8),
             b_branch(u64::from(code0) + 8, b1.entry() - cache::CODE_VA),
         );
-        b1.flags = cache::LOCAL_INBOUND;
-        control.links_local = 1;
         area.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, control);
+        area.write_record(cache::META_OFFSET + meta0 as usize, b0);
         area.write_record(cache::META_OFFSET + meta1 as usize, b1);
         area.write_record(
             cache::LINKS_OFFSET,
@@ -13886,9 +13950,30 @@ mod tests {
                 next_in: 0,
             },
         );
-        assert!(check_links(area).is_err());
+        assert_eq!(check_links(area), Ok((1, 1)));
 
-        // 5) Guard stub link under D3 must fail audit.
+        // 5) Forged non-local body link fails both D3 and non-D3 audits with explicit diagnostics.
+        b1.rip = 0x3000;
+        b1.source_gpa = [0x3_0000, u64::MAX];
+        b0.links[0].target = 0x3000;
+        area.write_record(cache::META_OFFSET + meta0 as usize, b0);
+        area.write_record(cache::META_OFFSET + meta1 as usize, b1);
+        let d3_body_err = check_links(area).unwrap_err();
+        assert!(
+            d3_body_err.contains("D3 non-PIC local record") && d3_body_err.contains("targets invalid block"),
+            "{d3_body_err}"
+        );
+        control.store_regions = 0;
+        area.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, control);
+        let non_d3_body_err = check_links(area).unwrap_err();
+        assert!(
+            non_d3_body_err.contains("enters body of non-local block"),
+            "{non_d3_body_err}"
+        );
+        control.store_regions = 1;
+        area.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, control);
+
+        // 6) Forged guard stub link under D3 fails audit with explicit guard-stub error.
         b1.flags = cache::GUARDED | cache::LOCAL_INBOUND;
         let stub_at = u64::from(b1.code) - u64::from(cache::GUARD_LEAD);
         let words = cache::guard_words(
@@ -13906,6 +13991,59 @@ mod tests {
             b_branch(u64::from(code0) + 8, b1.guard_entry() - cache::CODE_VA),
         );
         area.write_record(cache::META_OFFSET + meta1 as usize, b1);
-        assert!(check_links(area).is_err());
+        let stub_err = check_links(area).unwrap_err();
+        assert!(
+            stub_err.contains("enters a guard stub"),
+            "{stub_err}"
+        );
+    }
+
+    #[test]
+    fn page_gen_rollover_skips_link_check_and_flushes() {
+        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Acquire, SeqCst}};
+        use natemu_abi::shared::Table;
+        use super::runtime_cache_s1::{
+            advance_shared_epoch, drain_pending_with_rollover, gens_live_in,
+            invalidate_page_gen, should_check_no_dead_links,
+        };
+
+        let page_a = 10usize;
+        let page_b = 20usize;
+        let gens: Vec<AtomicU32> = (0..32).map(|_| AtomicU32::new(1)).collect();
+        gens[page_a].store(u32::MAX, SeqCst);
+
+        let block_b = test_block(
+            0x2000,
+            (page_b as u64) << 12,
+            u64::MAX,
+            3,
+            0,
+            [1, 0],
+            cache::BLOCK_READY,
+        );
+        let mut gen_wrapped = 0u64;
+        assert!(gens_live_in(&gens, &block_b, gen_wrapped));
+        assert!(should_check_no_dead_links(true, gen_wrapped));
+
+        // Invalidating page A wraps PAGE_GENS[page_a] to 0 and latches gen_wrapped = 1.
+        invalidate_page_gen(&gens, (page_a as u64) << 12, &mut gen_wrapped);
+        assert_eq!(gens[page_a].load(Acquire), 0);
+        assert_eq!(gen_wrapped, 1);
+
+        // Before finish_invalidations -> flush(s), block_b fails gens_live_in, so cut_with must
+        // skip check_no_dead_links until flush clears all links and resets gen_wrapped.
+        assert!(!gens_live_in(&gens, &block_b, gen_wrapped));
+        assert!(!should_check_no_dead_links(true, gen_wrapped));
+
+        let pending = drain_pending_with_rollover(cache::PAGES, gen_wrapped);
+        assert_ne!(pending & cache::FLUSH, 0);
+
+        let slots: Vec<AtomicU64> = (0..64).map(|_| AtomicU64::new(0)).collect();
+        let table = Table { slots: &slots, epoch: 1, window: 64 };
+        let mut shared_epoch = 1u64;
+        advance_shared_epoch(&table, &mut shared_epoch, &mut gen_wrapped);
+        assert_eq!(shared_epoch, 2);
+        assert_eq!(gen_wrapped, 0);
+        assert!(should_check_no_dead_links(true, gen_wrapped));
     }
 }

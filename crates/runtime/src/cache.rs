@@ -3759,10 +3759,10 @@ pub fn link(
                                         }
                                 } else {
                                     t.rip == p.target
+                                        && t.flags & (INSTANCE | TRANSLATION) == 0
                                         && ((t.flags & GUARDED != 0
                                             && links_to(link_at(source, u64::from(p.offset)), t.guard_entry() - area::CODE_VA))
-                                            || (local(t, source)
-                                                && links_to(link_at(source, u64::from(p.offset)), link_entry(source, t))))
+                                            || links_to(link_at(source, u64::from(p.offset)), link_entry(source, t)))
                                 }
                         }
                     }
@@ -4345,6 +4345,9 @@ fn unlink_word(r: LinkRecord) -> Option<u64> {
     };
     // (A checked link's word is `b` to a dispatcher slot, [`area::CHECKED`].)
     if r.target & area::CHECKED != 0 {
+        if r.target != area::CHECKED {
+            return None;
+        }
         let to = destination(at);
         let into = word(at) & 0xfc00_0000 == 0x1400_0000
             && area::checked_slot_valid(at, to, &control().slot_contexts, source.context);
@@ -4356,10 +4359,7 @@ fn unlink_word(r: LinkRecord) -> Option<u64> {
     }
     let entry = link_entry(source, target);
     if d3_active(control()) {
-        let dying = target.flags & DEAD != 0 || state_acquire(target) & BLOCK_DEAD != 0;
-        let ok_d3 = if dying {
-            true
-        } else if source.flags & PIC != 0 {
+        let ok_d3 = if source.flags & PIC != 0 {
             target.flags & TRANSLATION != 0
                 && target.source_gpa[0] == source.source_gpa[0]
                 && (target.source_gpa[1] == u64::MAX || target.source_gpa[1] == source.source_gpa[1])
@@ -4567,7 +4567,7 @@ fn cut_with(doomed: impl Iterator<Item = u32>, dead: bool, set_block_dead: bool)
         }
     }
     #[cfg(feature = "link-check")]
-    if dead {
+    if crate::cache_s1::should_check_no_dead_links(dead, control().gen_wrapped) {
         check_no_dead_links();
     }
     Some(undone)
@@ -4597,7 +4597,9 @@ fn check_no_dead_links() {
         let r = unsafe { record(i).read() };
         let susp = (i as u64) < links_susp;
         let mut bad = !live(r.source) && !susp;
-        if !bad && r.target & area::CHECKED == 0 {
+        if !bad && r.target & area::CHECKED != 0 {
+            bad = r.target != area::CHECKED || (d3 && (i as u64) < links_local);
+        } else if !bad {
             let t = block_by_id(r.target);
             let s = block_by_id(r.source);
             bad = !live(r.target)
