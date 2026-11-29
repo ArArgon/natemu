@@ -98,8 +98,9 @@ impl<'a> Hooks<'a> {
     pub fn resets(&self, v: usize) -> u64 {
         global_u64(&self.backing.memory, cache::RESETS + v * 8).load(SeqCst)
     }
-    pub fn split_seq(&self) -> u64 {
-        global_u64(&self.backing.memory, cache::SPLIT_SEQ).load(SeqCst)
+    pub fn split_gen(&self, gpa: u64) -> u64 {
+        let stripe = ((gpa >> 12) as usize) & (cache::SPLIT_GEN_LEN - 1);
+        global_u64(&self.backing.memory, cache::SPLIT_GEN + stripe * 8).load(SeqCst)
     }
     pub fn holding(&self, v: usize) -> u64 {
         global_u64(&self.backing.memory, cache::SPLIT + (3 + v) * 8).load(SeqCst)

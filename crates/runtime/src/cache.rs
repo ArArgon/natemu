@@ -4591,12 +4591,24 @@ pub fn shadows_reset() {
 fn split_word(k: usize) -> &'static AtomicU64 {
     unsafe { AtomicU64::from_ptr(global::<u64>(area::SPLIT).wrapping_add(k)) }
 }
-fn split_seq_word() -> &'static AtomicU64 {
-    unsafe { AtomicU64::from_ptr(global::<u64>(area::SPLIT_SEQ)) }
+fn split_gen_word(stripe: usize) -> &'static AtomicU64 {
+    unsafe { AtomicU64::from_ptr(global::<u64>(area::SPLIT_GEN).wrapping_add(stripe)) }
 }
-/// Current VM-wide split-lock sequence number (`GLOBAL_VA`, R5 safe).
-pub fn split_seq() -> u64 {
-    split_seq_word().load(SeqCst)
+/// Per-page (256-stripe) split-lock seqlock generation (`GLOBAL_VA`, R5 safe). Odd while a split
+/// lock on this stripe is active (`split_begin` .. `split_end`), even otherwise.
+pub fn split_gen(gpa: u64) -> u64 {
+    let stripe = ((gpa >> 12) as usize) & (area::SPLIT_GEN_LEN - 1);
+    split_gen_word(stripe).load(SeqCst)
+}
+fn bump_split_gen(gpa: [u64; 2]) {
+    let i0 = ((gpa[0] >> 12) as usize) & (area::SPLIT_GEN_LEN - 1);
+    split_gen_word(i0).fetch_add(1, SeqCst);
+    if gpa[1] != u64::MAX {
+        let i1 = ((gpa[1] >> 12) as usize) & (area::SPLIT_GEN_LEN - 1);
+        if i1 != i0 {
+            split_gen_word(i1).fetch_add(1, SeqCst);
+        }
+    }
 }
 /// This vCPU may hold a shadow from now on (set before a shadow is installed, cleared by [`shadows_reset`]).
 pub fn holding() {
@@ -4616,9 +4628,12 @@ pub fn split_begin(gpa: [u64; 2], vcpus: usize, mut serve: impl FnMut()) {
         serve();
         core::hint::spin_loop();
     }
-    split_seq_word().fetch_add(1, SeqCst);
+    bump_split_gen(gpa);
     split_word(1).store((gpa[0] >> 12) + 1, SeqCst);
-    split_word(2).store((gpa[1] >> 12) + 1, SeqCst);
+    split_word(2).store(
+        if gpa[1] == u64::MAX { 0 } else { (gpa[1] >> 12) + 1 },
+        SeqCst,
+    );
     let mut counts = [0; area::MAX_VCPUS];
     let mut requested = 0u64;
     for p in (0..vcpus).filter(|&p| p != vcpu()) {
@@ -4697,6 +4712,13 @@ pub fn remap_shootdown(vcpus: usize, mut serve: impl FnMut()) {
 }
 pub fn split_end() {
     unsafe { asm!("dsb ish") };
+    let w1 = split_word(1).load(SeqCst);
+    let w2 = split_word(2).load(SeqCst);
+    let g0 = w1.checked_sub(1).map_or(u64::MAX, |p| p << 12);
+    let g1 = w2.checked_sub(1).map_or(u64::MAX, |p| p << 12);
+    if g0 != u64::MAX {
+        bump_split_gen([g0, g1]);
+    }
     split_word(1).store(0, SeqCst);
     split_word(2).store(0, SeqCst);
     split_word(0).store(0, SeqCst);

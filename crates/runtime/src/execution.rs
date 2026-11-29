@@ -569,6 +569,20 @@ unsafe fn find_from(
                                     continue;
                                 }
                             }
+                        } else {
+                            take_invalidations(s);
+                            let fetch_gen = cache::control().fetch_gen;
+                            if s.generation != missed
+                                || cache::control().gen_wrapped != 0
+                                || s.source_gpa.iter().enumerate().any(|(k, &g)| {
+                                    g != u64::MAX
+                                        && cache::page_gen(g)
+                                            .load(core::sync::atomic::Ordering::Acquire)
+                                            != fetch_gen[k]
+                                })
+                            {
+                                return None;
+                            }
                         }
                         match unsafe { executed(s, instruction) } {
                             Some(block) => return Some((block, 0)),
@@ -1568,21 +1582,21 @@ enum Reply {
 unsafe fn request_with_walks(s: &mut State, kind: u64, walks: &mut WalkCache) -> Reply {
     let block = matches!(kind, REQUEST_TRANSLATE | REQUEST_CHECK_TRANSLATE);
     loop {
-        apply_first(s, block, walks);
-        let split_seq = cache::split_seq();
-        if let Some(reply) = unsafe { try_ask_with_walks(s, kind, walks, split_seq) } {
+        let sg = [apply_first(s, block, walks), 0];
+        if let Some(reply) = unsafe { try_ask_with_walks(s, kind, walks, sg) } {
             return reply;
         }
         *walks = WalkCache::new();
     }
 }
-fn apply_first(s: &mut State, block: bool, walks: &mut WalkCache) {
+fn apply_first(s: &mut State, block: bool, walks: &mut WalkCache) -> u64 {
     (s.fetch, s.fetch_fault) = ([u64::MAX; 2], [fetch::NONE; 3]);
     {
         let c = cache::control();
         c.fetched = 0;
         c.fetch_gen = [0; 2];
     }
+    let mut sg0 = 0;
     if s.cpu.rip != s.stop_at {
         let p = crate::perf::enter(crate::perf::FETCH);
         match walks.get_first(s, s.cpu.rip, natemu_abi::page_study::PLACE) {
@@ -1595,13 +1609,18 @@ fn apply_first(s: &mut State, block: bool, walks: &mut WalkCache) {
                         cache::page_gen(gpa).load(core::sync::atomic::Ordering::Acquire);
                 }
                 split_wait(s, &[gpa]);
+                if !block {
+                    sg0 = cache::split_gen(gpa);
+                }
             }
             Err(fault) => s.fetch_fault = fault,
         }
         crate::perf::leave(p);
     }
+    sg0
 }
-fn apply_second(s: &mut State, va: u64, block: bool, walks: &mut WalkCache) {
+fn apply_second(s: &mut State, va: u64, block: bool, walks: &mut WalkCache) -> u64 {
+    let mut sg1 = 0;
     let p = crate::perf::enter(crate::perf::FETCH);
     match walks.get_second(s, va, natemu_abi::page_study::PLACE) {
         Ok((gpa, flags)) => {
@@ -1613,18 +1632,23 @@ fn apply_second(s: &mut State, va: u64, block: bool, walks: &mut WalkCache) {
                     cache::page_gen(gpa).load(core::sync::atomic::Ordering::Acquire);
             }
             split_wait(s, &[gpa]);
+            if !block {
+                sg1 = cache::split_gen(gpa);
+            }
         }
         Err(fault) => s.fetch_fault = fault,
     }
     crate::perf::leave(p);
+    sg1
 }
-/// [`request`] after [`apply_first`] (and the next page's walk, if made). Returns `None` if a peer split lock moved
-/// `SPLIT_SEQ` across `TRANSLATE_HVC` on a `REPLY_ADMITTED` or `REPLY_SYSTEM` reply, so the caller retries cleanly.
+/// [`request`] after [`apply_first`] (and the next page's walk, if made). For uncached step requests (`!block`),
+/// returns `None` if a peer split lock on a fetched page's `SPLIT_GEN` stripe was active or moved across
+/// `TRANSLATE_HVC` on a `REPLY_ADMITTED` or `REPLY_SYSTEM` reply, so the caller retries cleanly.
 unsafe fn try_ask_with_walks(
     s: &mut State,
     kind: u64,
     walks: &mut WalkCache,
-    split_seq: u64,
+    mut sg: [u64; 2],
 ) -> Option<Reply> {
     let block = matches!(kind, REQUEST_TRANSLATE | REQUEST_CHECK_TRANSLATE);
     let page = s.cpu.rip & !4095;
@@ -1657,7 +1681,7 @@ unsafe fn try_ask_with_walks(
         if s.cpu.code_mode() != Some(CodeMode::Bits64) && page == 0xffff_f000 {
             s.fetch_fault = fetch::encode(Fault::Noncanonical);
         } else {
-            apply_second(s, page.wrapping_add(4096), block, walks);
+            sg[1] = apply_second(s, page.wrapping_add(4096), block, walks);
         }
     }
     if matches!(s.reply, REPLY_ADMITTED | REPLY_SYSTEM) {
@@ -1672,9 +1696,13 @@ unsafe fn try_ask_with_walks(
         if n != 0 {
             split_wait(s, &pages[..n]);
         }
-        if cache::split_seq() != split_seq {
-            s.request = NONE;
-            return None;
+        if !block {
+            for (k, &g) in s.fetch.iter().enumerate() {
+                if g != u64::MAX && (sg[k] & 1 != 0 || cache::split_gen(g) != sg[k]) {
+                    s.request = NONE;
+                    return None;
+                }
+            }
         }
     }
     if s.reply == REPLY_PARK {
@@ -1747,7 +1775,6 @@ unsafe fn reused(
     walks: &mut WalkCache,
 ) -> ReuseOutcome {
     apply_first(s, true, walks);
-    let split_seq = cache::split_seq();
     if s.generation != missed {
         unwalk(s);
         return ReuseOutcome::Flushed;
@@ -1908,7 +1935,7 @@ unsafe fn reused(
         Some(cache::PlaceOutcome::Flushed) => ReuseOutcome::Flushed,
         Some(cache::PlaceOutcome::Full) => ReuseOutcome::Full,
         None => ReuseOutcome::Ask(
-            match unsafe { try_ask_with_walks(s, REQUEST_TRANSLATE, walks, split_seq) } {
+            match unsafe { try_ask_with_walks(s, REQUEST_TRANSLATE, walks, [0; 2]) } {
                 Some(reply) => reply,
                 None => {
                     *walks = WalkCache::new();
@@ -2158,8 +2185,7 @@ unsafe fn checked(s: &mut State, target: CheckedTarget) -> bool {
     let generation = s.generation;
     let mut walks = WalkCache::new();
     let reply = loop {
-        let split_seq = cache::split_seq();
-        if let Some(reply) = unsafe { try_ask_with_walks(s, REQUEST_CHECK_TRANSLATE, &mut walks, split_seq) } {
+        if let Some(reply) = unsafe { try_ask_with_walks(s, REQUEST_CHECK_TRANSLATE, &mut walks, [0; 2]) } {
             break reply;
         }
     };
@@ -2491,9 +2517,9 @@ fn mark(s: &mut State, gpa: u64) {
                 && asked.is_none_or(|a| cache::drop_waiting(p, a))
                 && !cache::host_away_of(p)
             {
+                serve_in_barrier(s);
                 #[cfg(feature = "io-test-hooks")]
                 crate::io_test::mark_away_wait(s.vcpu as usize);
-                serve_in_barrier(s);
                 core::hint::spin_loop();
             }
         } else {

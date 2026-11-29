@@ -16,6 +16,7 @@ pub struct DeferControl {
     pub completed: AtomicBool,
     pub done_ack: AtomicBool,
     pub aborted: AtomicBool,
+    pub expired: AtomicBool,
     pub token: AtomicU64,
     pub polls: AtomicU64,
     pub same_token: AtomicBool,
@@ -31,6 +32,7 @@ impl DeferControl {
             completed: AtomicBool::new(false),
             done_ack: AtomicBool::new(false),
             aborted: AtomicBool::new(false),
+            expired: AtomicBool::new(false),
             token: AtomicU64::new(0),
             polls: AtomicU64::new(0),
             same_token: AtomicBool::new(true),
@@ -44,6 +46,9 @@ impl DeferControl {
             && start.elapsed() < std::time::Duration::from_secs(15)
         {
             std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+        if !flag.load(SeqCst) && !self.aborted.load(SeqCst) {
+            self.expired.store(true, SeqCst);
         }
     }
 }

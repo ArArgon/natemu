@@ -22,7 +22,8 @@ use crate::{
 /// 37: S3 per-vCPU state out of records (`Block::checked`/`lnext`, `LINEAR_HEADS`, `TL1_PAGES` -> `L1_PAGES` + `L1_GLOBAL_PAGES`).
 /// 38: S3b VM-wide flush barrier (`Control::away`, `shadow_generation`, `barrier_epoch`, `barrier_requests`, `barrier_joins`).
 /// 39: S3b `GLOBAL_VA` layout (`HOST_AWAY` + `SPLIT_SEQ` before `EVENTS`, `io_test` stride 128).
-pub const MODE: u64 = 39;
+/// 40: S3b 256-stripe per-page seqlock `SPLIT_GEN[256]` replacing global `SPLIT_SEQ`.
+pub const MODE: u64 = 40;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -1286,11 +1287,13 @@ pub mod cache {
     /// in `GLOBAL_VA` so peer wait loops (`split_begin`, `shoot_peers`, `mark`) stay `GLOBAL_VA`-only (R5 safe)
     /// and host exits preserve data shadows.
     pub const HOST_AWAY: usize = SPLIT + (3 + MAX_VCPUS) * 8;
-    /// S3b: monotonic split-lock sequence counter in `GLOBAL_VA` (incremented in `cache::split_begin` right after
-    /// acquiring `split_word(0)`, before touching guest RAM; R5 safe).
-    pub const SPLIT_SEQ: usize = HOST_AWAY + MAX_VCPUS * 8;
+    pub const SPLIT_GEN_LEN: usize = 256;
+    /// S3b: 256-stripe per-page split-lock seqlock counters in `GLOBAL_VA` (incremented in `cache::split_begin`
+    /// right after acquiring `split_word(0)` so the stripe is odd before `copy_in`, and again in `cache::split_end`
+    /// after `dsb ish` and before releasing `split_word(0)` so the stripe returns even; R5 safe).
+    pub const SPLIT_GEN: usize = HOST_AWAY + MAX_VCPUS * 8;
     /// Per-vCPU [`Events`] records (X2).
-    pub const EVENTS: usize = (SPLIT_SEQ + 8).next_multiple_of(64);
+    pub const EVENTS: usize = (SPLIT_GEN + SPLIT_GEN_LEN * 8).next_multiple_of(64);
     /// `Control::away` bitflags: away from VM-wide flush barrier (`AWAY_BARRIER`) and in a host exit (`AWAY_HOST`).
     pub const AWAY_BARRIER: u64 = 1;
     pub const AWAY_HOST: u64 = 2;
@@ -2875,8 +2878,8 @@ pub mod cache {
     const _: () = assert!(
         RESETS + MAX_VCPUS * 8 <= SPLIT
             && SPLIT + (3 + MAX_VCPUS) * 8 <= HOST_AWAY
-            && HOST_AWAY + MAX_VCPUS * 8 <= SPLIT_SEQ
-            && SPLIT_SEQ + 8 <= EVENTS
+            && HOST_AWAY + MAX_VCPUS * 8 <= SPLIT_GEN
+            && SPLIT_GEN + SPLIT_GEN_LEN * 8 <= EVENTS
             && EVENTS % 64 == 0
     );
     const _: () = assert!(EVENTS + MAX_VCPUS * core::mem::size_of::<Events>() <= GLOBAL_BYTES);
@@ -8132,11 +8135,12 @@ mod tests {
     }
 
     #[test]
-    fn global_area_split_seq_and_io_test_layout() {
-        assert_eq!(MODE, 39);
-        assert_eq!(cache::SPLIT_SEQ, cache::HOST_AWAY + cache::MAX_VCPUS * 8);
-        assert_eq!(cache::SPLIT_SEQ % 8, 0);
-        assert!(cache::SPLIT_SEQ + 8 <= cache::EVENTS);
+    fn global_area_split_gen_and_io_test_layout() {
+        assert_eq!(MODE, 40);
+        assert_eq!(cache::SPLIT_GEN_LEN, 256);
+        assert_eq!(cache::SPLIT_GEN, cache::HOST_AWAY + cache::MAX_VCPUS * 8);
+        assert_eq!(cache::SPLIT_GEN % 8, 0);
+        assert!(cache::SPLIT_GEN + cache::SPLIT_GEN_LEN * 8 <= cache::EVENTS);
         assert_eq!(cache::EVENTS % 64, 0);
         assert!(cache::MAPPED + core::mem::size_of::<cache::MappedRegions>() <= cache::CODE_PAGES);
         assert!(cache::io_test::MARK_AWAY_WAITS + 8 <= cache::io_test::STRIDE);

@@ -24,6 +24,7 @@ pub(super) struct S3bHook {
     pub(super) translation_release: AtomicBool,
     pub(super) translation_holds: AtomicU64,
     pub(super) aborted: AtomicBool,
+    pub(super) expired: AtomicBool,
 }
 
 impl S3bHook {
@@ -40,6 +41,12 @@ impl S3bHook {
                 {
                     std::thread::sleep(Duration::from_micros(50));
                 }
+                if !self.page_release.load(SeqCst)
+                    && self.page_releases.load(SeqCst) < seq
+                    && !self.aborted.load(SeqCst)
+                {
+                    self.expired.store(true, SeqCst);
+                }
                 self.page_held.store(false, SeqCst);
             }
             execution::ReplyKind::Port if self.hold_port_vcpu == Some(vcpu) => {
@@ -50,6 +57,9 @@ impl S3bHook {
                     && start.elapsed() < Duration::from_secs(15)
                 {
                     std::thread::sleep(Duration::from_micros(50));
+                }
+                if !self.port_release.load(SeqCst) && !self.aborted.load(SeqCst) {
+                    self.expired.store(true, SeqCst);
                 }
                 self.port_held.store(false, SeqCst);
             }
@@ -67,6 +77,9 @@ impl S3bHook {
                         && start.elapsed() < Duration::from_secs(15)
                     {
                         std::thread::sleep(Duration::from_micros(50));
+                    }
+                    if !self.translation_release.load(SeqCst) && !self.aborted.load(SeqCst) {
+                        self.expired.store(true, SeqCst);
                     }
                     self.translation_held.store(false, SeqCst);
                 }
@@ -527,6 +540,9 @@ fn run_deferred_device(
     if !defer.same_token.load(SeqCst) {
         return Err("deferred poll observed mismatched token".into());
     }
+    if defer.expired.load(SeqCst) {
+        return Err("deferred-device DeferControl wait_gate expired".into());
+    }
     Ok(json!({
         "mode": "deferred-device",
         "polls": defer.polls.load(SeqCst),
@@ -587,8 +603,16 @@ fn run_held_exit_race(
     if h.get(0, TIMEOUT) != 0 {
         return Err("held-exit-race SPLIT_BEFORE_ASK timed out before release".into());
     }
-    if !hook.page_held.load(SeqCst) {
-        return Err("held-exit-race ReplyKind::Page hold expired before ack[0] == req_e".into());
+    if hook.expired.load(SeqCst)
+        || hook.page_holds.load(SeqCst) != 1
+        || !hook.page_held.load(SeqCst)
+    {
+        return Err(format!(
+            "held-exit-race ReplyKind::Page hold expired or re-entered before ack[0] == req_e (expired={}, holds={}, held={})",
+            hook.expired.load(SeqCst),
+            hook.page_holds.load(SeqCst),
+            hook.page_held.load(SeqCst),
+        ));
     }
     hook.page_release.store(true, SeqCst);
     wait_until(backing, ended, timeout, || {
@@ -907,6 +931,13 @@ fn run_readable_pages_retry(
     write_ram_u64(backing, go0, 2)?;
     wait_until(backing, ended, timeout, || h.shadows(1))
         .map_err(|e| format!("readable-pages-retry step 3 shadows(1): {e}"))?;
+    if hook.expired.load(SeqCst) || !hook.page_held.load(SeqCst) {
+        return Err(format!(
+            "readable-pages-retry step 3 Page #3 hold expired before shadows(1) (expired={}, held={})",
+            hook.expired.load(SeqCst),
+            hook.page_held.load(SeqCst),
+        ));
+    }
     let resets3_before = h.resets(1);
     hook.page_releases.store(3, SeqCst);
     wait_until(backing, ended, timeout, || {
@@ -1017,7 +1048,7 @@ fn run_step_split(
     hook: &S3bHook,
 ) -> Result<Value, String> {
     use natemu::execution::io_test::Hooks;
-    let [sig0, go0, _target] = spec.args[..] else {
+    let [sig0, go0, target] = spec.args[..] else {
         return Err("step-split requires SIG0,GO0,TARGET".into());
     };
     let h = Hooks::new(backing);
@@ -1025,19 +1056,30 @@ fn run_step_split(
     wait_until(backing, ended, timeout, || {
         hook.translation_held.load(SeqCst) && hook.translation_holds.load(SeqCst) == 1
     })?;
-    let seq0 = h.split_seq();
+    let gen0 = h.split_gen(target);
     write_ram_u64(backing, go0, 1)?;
     wait_until(backing, ended, timeout, || {
-        ram_u64(backing, sig0).unwrap_or(0) == 1 && h.split_seq() > seq0
+        ram_u64(backing, sig0).unwrap_or(0) == 1 && h.split_gen(target) > gen0
     })?;
-    let seq1 = h.split_seq();
+    let gen1 = h.split_gen(target);
+    if hook.expired.load(SeqCst) || !hook.translation_held.load(SeqCst) {
+        return Err(format!(
+            "step-split translation hold expired before release (expired={}, held={})",
+            hook.expired.load(SeqCst),
+            hook.translation_held.load(SeqCst),
+        ));
+    }
     hook.translation_release.store(true, SeqCst);
     wait_until(backing, ended, timeout, || {
         !hook.translation_held.load(SeqCst) && hook.translation_holds.load(SeqCst) >= 2
     })?;
+    if hook.expired.load(SeqCst) {
+        return Err("step-split hook expired".into());
+    }
     Ok(json!({
         "mode": "step-split",
-        "split_seq_delta": seq1 - seq0,
+        "split_seq_delta": gen1 - gen0,
+        "split_gen_delta": gen1 - gen0,
         "translation_holds": hook.translation_holds.load(SeqCst),
     }))
 }
