@@ -468,6 +468,7 @@ pub(super) fn wait_mailbox(s: &mut State) -> bool {
                 unsafe { core::ptr::read_volatile(p.add(mailbox::VECTOR as usize).cast::<u64>()) };
             (s.mailbox, s.mailbox_acked) = (0, ticks());
             halted.store(0, SeqCst); // running before the OS can see the acknowledgement (the host's end rule)
+            cache::barrier_return_wait(s, prev);
             // The acknowledgement, a store through the alias with the code-write protocol (peers' marks: other waiting APs).
             if cache::translated(gpa) {
                 match cache::written(gpa) {
@@ -477,7 +478,6 @@ pub(super) fn wait_mailbox(s: &mut State) -> bool {
             }
             unsafe { core::sync::atomic::AtomicU16::from_ptr(p.cast()) }.store(0, SeqCst);
             cache::rechecked(gpa);
-            cache::barrier_return_wait(s, prev);
             crate::perf::leave(from);
             return true;
         }

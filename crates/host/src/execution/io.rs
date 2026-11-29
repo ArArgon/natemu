@@ -821,10 +821,13 @@ impl Backing {
         // A mark of the used ring's page taken now executes a ring the device writes (a guest
         // race): post it, with no wait (the completion is already visible).
         let before = posted.len();
-        self.post_written(&written_pages(publication), &mut posted, &mut kick, false)?;
+        let pub_rolled = self.post_written(&written_pages(publication), &mut posted, &mut kick, false)?;
         counters
             .recheck_holders
             .fetch_add((posted.len() - before) as u64, Relaxed);
+        if pub_rolled {
+            return self.window_with_flush(&[], deadline, None, true, |v, a| kick(v, as_window(a)));
+        }
         Ok(())
     }
 
@@ -845,27 +848,13 @@ impl Backing {
         let mut rolled = false;
         for &page in pages {
             let page = page as usize;
-            let mut peers = if owed {
-                let p = clear_marks(&self.memory, page);
-                if p != 0
-                    && let Some(store) = self.store
-                    && store_bump_gen(&self.memory, self.store_offset, store, page)
-                {
-                    rolled = true;
-                }
-                p
-            } else {
-                // R4 post-copy recheck: bump `store::PAGE_GENS` BEFORE `clear_marks` when peers != 0.
-                let (index, shift) = cache::mask_location(page);
-                let word = global_u64(&self.memory, cache::CODE_PAGES + index * 8).load(SeqCst);
-                if cache::mask_peers(word, shift) != 0
-                    && let Some(store) = self.store
-                    && store_bump_gen(&self.memory, self.store_offset, store, page)
-                {
-                    rolled = true;
-                }
-                clear_marks(&self.memory, page)
-            };
+            let mut peers = clear_marks(&self.memory, page);
+            if peers != 0
+                && let Some(store) = self.store
+                && store_bump_gen(&self.memory, self.store_offset, store, page)
+            {
+                rolled = true;
+            }
             if peers != 0 {
                 post_page(&self.memory, page, peers, self.n);
             }
@@ -2503,5 +2492,41 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(page0_gen().load(SeqCst), 0);
         assert_eq!(b.io_window_counts().granted, 1);
+
+        // 4) Near-wrap (`GEN_ROLLED - 1`) on publication page at `BEFORE_PUBLISH`: triggers flush window and resets.
+        let store = b.store.unwrap();
+        let hdr_off = b.store_offset + store.lookup_at() as usize;
+        let page1_gen = || unsafe {
+            std::sync::atomic::AtomicU32::from_ptr(
+                b.memory.0.add(hdr_off + store.generations_offset() as usize + 4).cast(),
+            )
+        };
+        page1_gen().store(cache::store::GEN_ROLLED - 1, SeqCst);
+        let mut avail4 = [0; 4];
+        b.windowless(
+            BUDGET,
+            DRAIN,
+            &mut completion(&[4], &mut avail4),
+            1,
+            &CopyPermit::new(),
+            |v, ready| {
+                if ready == Peer::Ring {
+                    if load(&b, offset_of!(IoWindow, request)) != 0 {
+                        acknowledge(&b, v)?;
+                    } else {
+                        record_word(&b.memory, v, Some(0)).store(0, SeqCst);
+                    }
+                }
+                Ok(true)
+            },
+            |point| {
+                if point == cache::io_test::BEFORE_PUBLISH {
+                    code_mark(&b, 1).store(1, SeqCst);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(page1_gen().load(SeqCst), 0);
+        assert_eq!(b.io_window_counts().granted, 2);
     }
 }

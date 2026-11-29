@@ -255,7 +255,7 @@ pub fn publish_probe_owned(
     if only_owner.is_some_and(|me| cand.owner != me) {
         return Probe::Other;
     }
-    if !gens_live_in_mode(gens, cand, gen_wrapped, only_owner.is_none()) {
+    if !gens_live_in_mode(gens, cand, gen_wrapped, only_owner.is_some()) {
         return Probe::Dead;
     }
     if (cand.flags ^ new.flags) & TRANSLATION != 0 {
@@ -322,7 +322,7 @@ pub fn execute_match_owned<'a>(
         {
             return ExecuteStep::Other { remapped: false };
         }
-        if !gens_live_in_mode(gens, b, gen_wrapped(), only_owner.is_none()) {
+        if !gens_live_in_mode(gens, b, gen_wrapped(), only_owner.is_some()) {
             return ExecuteStep::Dead;
         }
         BlockSnapshot {
@@ -347,7 +347,7 @@ pub fn execute_match_owned<'a>(
     };
     let b = block_by_id(cand_id);
     let st_after = state_acquire(b);
-    if st_after & BLOCK_DEAD != 0 || !gens_live_in_mode(gens, b, gen_wrapped(), only_owner.is_none()) {
+    if st_after & BLOCK_DEAD != 0 || !gens_live_in_mode(gens, b, gen_wrapped(), only_owner.is_some()) {
         return ExecuteStep::Dead;
     }
     if st_after & BLOCK_READY == 0
@@ -425,7 +425,7 @@ pub fn template_match_owned<'a>(
         if b.flags & TRANSLATION != 0 && !shares(pic_mode, context) {
             return Probe::Other;
         }
-        if !gens_live_in_mode(gens, b, gen_wrapped(), only_owner.is_none()) {
+        if !gens_live_in_mode(gens, b, gen_wrapped(), only_owner.is_some()) {
             return Probe::Dead;
         }
         if b.flags & DEAD != 0 {
@@ -446,7 +446,7 @@ pub fn template_match_owned<'a>(
     }
     let b = block_by_id(id);
     let st_after = state_acquire(b);
-    if st_after & BLOCK_DEAD != 0 || !gens_live_in_mode(gens, b, gen_wrapped(), only_owner.is_none()) {
+    if st_after & BLOCK_DEAD != 0 || !gens_live_in_mode(gens, b, gen_wrapped(), only_owner.is_some()) {
         return Probe::Dead;
     }
     if st_after & BLOCK_READY == 0

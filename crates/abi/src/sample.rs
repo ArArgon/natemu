@@ -507,8 +507,9 @@ pub fn record(rung: u64, st: &Stretches, t0: u64, flushes: u64, elr: u64, x0: u6
         }
     };
     (s.kind, s.since, s.flushes) = (EL0, since(resumed), (flushes & 0xfff) as u16);
-    // (Code in the head runs at any region's alias of it: placed as at region 0's.)
-    let elr = crate::execution::cache::head_pc(elr);
+    // (Code in the head runs at any region's alias of it: classify DISPATCH/PROBES by region 0's head,
+    // while passing the actual `elr` to `p.block` so store `STEP`/`TAIL` PCs keep `store::CODE_VA`.)
+    let head_elr = crate::execution::cache::head_pc(elr);
     let x = elr.wrapping_sub(CODE_VA);
     let store_x = elr.wrapping_sub(store::CODE_VA);
     let in_private = x < crate::execution::cache::ROW_BYTES;
@@ -518,10 +519,10 @@ pub fn record(rung: u64, st: &Stretches, t0: u64, flushes: u64, elr: u64, x0: u6
         return s;
     }
     let row_off = if in_private { x } else { store_x };
-    if (DISPATCH_VA..DISPATCH_VA + DISPATCH_BYTES as u64).contains(&elr) {
-        (s.place, s.at, s.rip) = (DISPATCH, (elr - DISPATCH_VA) as u16, x0);
+    if (DISPATCH_VA..DISPATCH_VA + DISPATCH_BYTES as u64).contains(&head_elr) {
+        (s.place, s.at, s.rip) = (DISPATCH, (head_elr - DISPATCH_VA) as u16, x0);
         // Slot 0 (the dispatcher itself) serves every context without a slot: the target's context is not known there.
-        let k = (elr - DISPATCH_VA) as usize / DISPATCH_SLOT_BYTES;
+        let k = (head_elr - DISPATCH_VA) as usize / DISPATCH_SLOT_BYTES;
         let context = if k == 0 { NO_CONTEXT } else { p.slot_context(k) };
         let page = if context == NO_CONTEXT { None } else { p.target(x0, context) };
         let call = match page {
@@ -534,10 +535,11 @@ pub fn record(rung: u64, st: &Stretches, t0: u64, flushes: u64, elr: u64, x0: u6
         s.flags = call << CALL_SHIFT;
         return s;
     }
-    let probe = crate::execution::probe::at(elr).is_some();
+    let probe = crate::execution::probe::at(head_elr).is_some();
     let pc = crate::execution::probe::returns_to(elr, x0, d0);
+    let head_x = head_elr.wrapping_sub(CODE_VA);
     let Some(b) = p.block(pc) else {
-        (s.place, s.frame) = (if in_private && x < HEAD_BYTES as u64 { HEAD } else { NO_BLOCK }, row_off as u32);
+        (s.place, s.frame) = (if head_x < HEAD_BYTES as u64 { HEAD } else { NO_BLOCK }, row_off as u32);
         return s;
     };
     s.place = if probe {
@@ -714,7 +716,7 @@ mod tests {
     use super::*;
     use std::vec::Vec;
 
-    use crate::execution::cache::{CODE_VA, DISPATCH_SLOT_BYTES, DISPATCH_VA, HEAD_BYTES, NO_CONTEXT};
+    use crate::execution::cache::{CODE_VA, DISPATCH_SLOT_BYTES, DISPATCH_VA, HEAD_BYTES, NO_CONTEXT, store};
     use crate::execution::probe;
 
     /// A code cache of two blocks (one in the step slot), slot contexts and one page of guest RAM.
@@ -723,6 +725,8 @@ mod tests {
     }
     const BLOCK_PC: u64 = CODE_VA + HEAD_BYTES as u64 + 0x1000;
     const STEP_PC: u64 = CODE_VA + 0x40;
+    const STORE_STEP_PC: u64 = store::CODE_VA + 0x40;
+    const STORE_TAIL_PC: u64 = store::CODE_VA + crate::execution::cache::TAIL as u64 + 0x10;
     const TARGET: u64 = 0x40_1123;
     impl Places for Fake {
         fn block(&self, pc: u64) -> Option<BlockView> {
@@ -732,6 +736,8 @@ mod tests {
                     Some(BlockView { offset: p.wrapping_sub(BLOCK_PC) as i64, hot: p >= BLOCK_PC + 0x80, ..view })
                 }
                 p if p == STEP_PC => Some(BlockView { rip: 0x7000, step: true, dead: true, ..view }),
+                p if p == STORE_STEP_PC => Some(BlockView { rip: 0x7100, step: true, ..view }),
+                p if p == STORE_TAIL_PC => Some(BlockView { rip: 0x7200, ..view }),
                 _ => None,
             }
         }
@@ -797,6 +803,15 @@ mod tests {
         }
         let s = at(STEP_PC, 0, 0);
         assert_eq!((s.place, s.rip, s.flags), (STEP, 0x7000, DEAD));
+        // Store head PCs: STEP/TAIL keep store::CODE_VA for p.block, while DISPATCH/PROBES classify via head_pc.
+        let ss = at(STORE_STEP_PC, 0, 0);
+        assert_eq!((ss.place, ss.rip), (STEP, 0x7100));
+        let st_tail = at(STORE_TAIL_PC, 0, 0);
+        assert_eq!((st_tail.place, st_tail.rip), (BLOCK, 0x7200));
+        let store_slot = store::CODE_VA + (slot - CODE_VA) + alias;
+        assert_eq!((at(store_slot, TARGET, 0).place, at(store_slot, TARGET, 0).context), (DISPATCH, 9));
+        let store_thunk = store::CODE_VA + probe::offset(probe::index(false, 3, 8).unwrap()) + alias;
+        assert_eq!(at(store_thunk, BLOCK_PC + 0x20, 0).place, PROBE);
         assert_eq!(at(CODE_VA + probe::offset(0) + 4, 0, 0).place, HEAD, "an empty probe slot of the head");
         let none = at(BLOCK_PC + 0x1000, 0, 0);
         assert_eq!((none.place, none.frame), (NO_BLOCK, (BLOCK_PC + 0x1000 - CODE_VA) as u32));

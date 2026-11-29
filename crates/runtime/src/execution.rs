@@ -1671,16 +1671,20 @@ unsafe fn request_with_walks(s: &mut State, kind: u64, walks: &mut WalkCache) ->
     }
 }
 fn sample_fetch_gen(s: &mut State, gpa: u64, is_second: bool) -> u32 {
-    let mut g = cache::page_gen(gpa).load(core::sync::atomic::Ordering::Acquire);
+    use core::sync::atomic::Ordering::SeqCst;
+    let mut g = cache::page_gen(gpa).load(SeqCst);
     while cache::store_regions() != 0 && g == area::store::GEN_ROLLED {
         flush(s);
         if is_second && s.fetch[0] != u64::MAX {
+            let mut g0 = cache::page_gen(s.fetch[0]).load(SeqCst);
+            while g0 == area::store::GEN_ROLLED {
+                flush(s);
+                g0 = cache::page_gen(s.fetch[0]).load(SeqCst);
+            }
+            cache::control().fetch_gen[0] = g0;
             mark(s, s.fetch[0]);
-            cache::control().fetch_gen[0] =
-                cache::page_gen(s.fetch[0]).load(core::sync::atomic::Ordering::Acquire);
         }
-        mark(s, gpa);
-        g = cache::page_gen(gpa).load(core::sync::atomic::Ordering::Acquire);
+        g = cache::page_gen(gpa).load(SeqCst);
     }
     g
 }
@@ -1699,8 +1703,8 @@ fn apply_first(s: &mut State, block: bool, walks: &mut WalkCache) -> u64 {
                 cache::control().fetched |= u64::from(flags);
                 s.fetch[0] = gpa;
                 if block {
-                    mark(s, gpa);
                     cache::control().fetch_gen[0] = sample_fetch_gen(s, gpa, false);
+                    mark(s, gpa);
                 }
                 split_wait(s, &[gpa]);
                 if !block {
@@ -1721,8 +1725,8 @@ fn apply_second(s: &mut State, va: u64, block: bool, walks: &mut WalkCache) -> u
             cache::control().fetched |= u64::from(flags) << 8;
             s.fetch[1] = gpa;
             if block {
-                mark(s, gpa);
                 cache::control().fetch_gen[1] = sample_fetch_gen(s, gpa, true);
+                mark(s, gpa);
             }
             split_wait(s, &[gpa]);
             if !block {
@@ -2439,15 +2443,12 @@ unsafe fn checked(s: &mut State, target: CheckedTarget) -> bool {
                     }
                 }
                 (0..u64::from(cache::placed_size(&h)) / 4).all(|k| {
-                    let d12_ok = is_store
-                        && svc_slots
-                            .iter()
-                            .find(|&&(off, _)| off == 4 * k)
-                            .is_some_and(|&(_, w)| {
-                                staged(k) == natemu_abi::pic::SVC_LINK && code(k) == w
-                            });
+                    if is_store
+                        && let Some(&(_, w)) = svc_slots.iter().find(|&&(off, _)| off == 4 * k)
+                    {
+                        return staged(k) == natemu_abi::pic::SVC_LINK && code(k) == w;
+                    }
                     (t.dispatch_exit != 0 && 4 * k == u64::from(t.dispatch_exit))
-                        || d12_ok
                         || code(k) == staged(k)
                         // (a probing split stub's branch, pointed at its shared probe: admitted as the placeholder)
                         || (staged(k) == DISPATCH_PLACEHOLDER && cache::probe_branch(u64::from(t.code) + 4 * k))
@@ -5527,10 +5528,9 @@ unsafe fn aborted(f: &NativeFrame) -> ! {
             // The interrupted instance's actual RIP before its slot is retired. Two aliases can execute identical
             // guest instructions and converge on the same final state even if the wrong alias is stepped here.
             let rip = cache::running_rip(b).wrapping_add(u64::from(site.guest_offset));
-            cache::control().tails[tail::FLUSH_AT_ABORT] += 1;
             cache::publish_test_retired_origin(origin);
             pending |= cache::FLUSH;
-            Some(rip)
+            Some((rip, origin.rip, origin as *const cache::Block))
         } else {
             None
         };
@@ -5541,12 +5541,16 @@ unsafe fn aborted(f: &NativeFrame) -> ! {
             BankSite::at(origin, &site).bank(&mut s, f);
         }
         finish_invalidations(&mut s, pending, barrier_e, force_flush);
-        if let Some(rip) = expected {
+        if let Some((rip, orig_rip, orig_ptr)) = expected {
             if cache::store_regions() == 0 {
                 cache::replace_retired_test_origin();
+                if (*orig_ptr).rip == orig_rip {
+                    halt(&s, stop::BAD_STOP)
+                }
             } else if !cache::test_retired_cleared() {
                 halt(&s, stop::BAD_STOP)
             }
+            cache::control().tails[tail::FLUSH_AT_ABORT] += 1;
             if s.cpu.rip != rip {
                 s.native = [rip, s.cpu.rip, elr];
                 halt(&s, stop::BAD_STOP)

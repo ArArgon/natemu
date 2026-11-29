@@ -348,10 +348,9 @@ fn locate(area: Area, pc: u64, x0: Option<u64>) -> Option<(u64, String)> {
         (tail, sites_at, native, base, "tail ", reclaimed)
     } else {
         let offset = pc.checked_sub(code_va).filter(|&o| o < code_end)?;
-        let in_head = cache::in_region(offset);
-        if in_head < cache::SLOT_BYTES as u64 {
+        if offset < cache::SLOT_BYTES as u64 {
             let b: cache::Block = area.read_record(cache::LOOKUP_OFFSET + cache::STEP_RECORD);
-            return (b.flags & cache::STEP != 0 && in_head < u64::from(b.code_size))
+            return (b.flags & cache::STEP != 0 && offset < u64::from(b.code_size))
                 .then(|| (b.rip, "exact: the single-step block".into()));
         }
         let (b, sites_at) = if let Some(store) = area.store {
@@ -692,7 +691,7 @@ mod tests {
         assert_eq!(locate(area, cache::store::CODE_VA + store.code_end(), None), None);
         assert_eq!(locate(area, cache::store::CODE_VA + 5 * cache::REGION_BYTES + cache::REGION_HEAD, None), None);
 
-        // Region 0 and nonzero-region (region 2) `SLOT` STEP bounded to `code_size`.
+        // Region 0 `SLOT` STEP bounded to `code_size`; nonzero-region `SLOT` alias must return `None`.
         let mut step: cache::Block = unsafe { std::mem::zeroed() };
         (step.rip, step.code_size, step.flags) = (0x8000, 0x10, cache::STEP);
         area.write_record(cache::LOOKUP_OFFSET + cache::STEP_RECORD, step);
@@ -701,8 +700,8 @@ mod tests {
             Some(0x8000)
         );
         assert_eq!(
-            locate(area, cache::store::CODE_VA + 2 * cache::REGION_BYTES + cache::SLOT as u64 + 8, None).map(|(r, _)| r),
-            Some(0x8000)
+            locate(area, cache::store::CODE_VA + 2 * cache::REGION_BYTES + cache::SLOT as u64 + 8, None),
+            None
         );
         assert_eq!(locate(area, cache::store::CODE_VA + cache::SLOT as u64 + 0x10, None), None);
         assert_eq!(locate(area, cache::store::CODE_VA + 2 * cache::REGION_BYTES + cache::SLOT as u64 + 0x10, None), None);

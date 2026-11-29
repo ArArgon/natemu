@@ -764,9 +764,8 @@ fn store_header_barrier_slicing_and_atomics() {
 #[test]
 fn publish_capped_enforces_limit_and_refunds_on_cas_loss() {
     use core::sync::atomic::Ordering::SeqCst;
-    let backing = [0u64; 64];
-    let slots = unsafe { core::slice::from_raw_parts(backing.as_ptr() as *const AtomicU64, 64) };
-    let t = Table { slots, epoch: 1, window: 64 };
+    let slots = [const { AtomicU64::new(0) }; 64];
+    let t = Table { slots: &slots, epoch: 1, window: 64 };
     let l2_live = AtomicU64::new(0);
     // Single slot remaining under limit = 1: first wins, second sees Full.
     let first = t.publish_capped(0x100, 10, &l2_live, 1, |_| Probe::Other);
@@ -781,9 +780,8 @@ fn publish_capped_enforces_limit_and_refunds_on_cas_loss() {
     assert_eq!(l2_live.load(SeqCst), 1);
 
     // Racing two publishers across threads for final permit (limit = 2) never overshoots.
-    let backing2 = [0u64; 64];
-    let slots2 = unsafe { core::slice::from_raw_parts(backing2.as_ptr() as *const AtomicU64, 64) };
-    let t2 = Table { slots: slots2, epoch: 1, window: 64 };
+    let slots2 = [const { AtomicU64::new(0) }; 64];
+    let t2 = Table { slots: &slots2, epoch: 1, window: 64 };
     let l2_live2 = AtomicU64::new(1);
     let go = std::sync::Barrier::new(2);
     let results = std::thread::scope(|s| {
@@ -801,24 +799,66 @@ fn publish_capped_enforces_limit_and_refunds_on_cas_loss() {
     assert!(results.contains(&Published::Here));
     assert!(results.contains(&Published::Full));
 
-    // Racing two publishers on the exact same key: winner takes 1 permit (`Here`), loser (`Adopt`) refunds its permit.
-    let backing3 = [0u64; 64];
-    let slots3 = unsafe { core::slice::from_raw_parts(backing3.as_ptr() as *const AtomicU64, 64) };
-    let t3 = Table { slots: slots3, epoch: 1, window: 64 };
-    let l2_live3 = AtomicU64::new(0);
-    let go3 = std::sync::Barrier::new(2);
-    let same_key_results = std::thread::scope(|s| {
+    // Deterministic `probe` rendezvous: Thread A probes `Dead` on slot 0 while Thread B replaces it with
+    // live record 31, forcing Thread A's CAS to fail and retry against Thread B's entry (`Adopt(31)`).
+    let slots_det = [const { AtomicU64::new(0) }; 64];
+    let t_det = Table { slots: &slots_det, epoch: 1, window: 64 };
+    let l2_det = AtomicU64::new(0);
+    assert_eq!(t_det.publish_capped(0x500, 29, &l2_det, 2, |_| Probe::Other), Published::Here);
+    assert_eq!(l2_det.load(SeqCst), 1);
+    let step = core::sync::atomic::AtomicUsize::new(0);
+    let det_res = std::thread::scope(|s| {
         let a = s.spawn(|| {
-            go3.wait();
-            t3.publish_capped(0x500, 30, &l2_live3, 2, |_| Probe::Match)
+            t_det.publish_capped(0x500, 30, &l2_det, 2, |rec| {
+                if rec == 29 {
+                    step.store(1, SeqCst);
+                    while step.load(SeqCst) != 2 {
+                        std::hint::spin_loop();
+                    }
+                    Probe::Dead
+                } else {
+                    assert_eq!(rec, 31);
+                    Probe::Match
+                }
+            })
         });
         let b = s.spawn(|| {
-            go3.wait();
-            t3.publish_capped(0x500, 31, &l2_live3, 2, |_| Probe::Match)
+            while step.load(SeqCst) != 1 {
+                std::hint::spin_loop();
+            }
+            let res = t_det.publish_capped(0x500, 31, &l2_det, 2, |rec| {
+                if rec == 29 { Probe::Dead } else { Probe::Match }
+            });
+            step.store(2, SeqCst);
+            res
         });
-        [a.join().unwrap(), b.join().unwrap()]
+        (a.join().unwrap(), b.join().unwrap())
     });
-    assert_eq!(l2_live3.load(SeqCst), 1);
-    assert!(same_key_results.contains(&Published::Here));
-    assert!(same_key_results.iter().any(|r| matches!(r, Published::Adopt(_))));
+    assert_eq!(det_res, (Published::Adopt(31), Published::Here));
+    assert_eq!(l2_det.load(SeqCst), 1);
+
+    // Contended 64-iteration empty-slot same-key race: winner holds 1 permit (`Here`), loser refunds/adopts (`l2_live == 1`).
+    for iter in 0..64 {
+        let slots3 = [const { AtomicU64::new(0) }; 64];
+        let t3 = Table { slots: &slots3, epoch: 1, window: 64 };
+        let l2_live3 = AtomicU64::new(0);
+        let go3 = std::sync::Barrier::new(2);
+        let same_key_results = std::thread::scope(|s| {
+            let a = s.spawn(|| {
+                go3.wait();
+                t3.publish_capped(0x500, 30, &l2_live3, 2, |_| Probe::Match)
+            });
+            let b = s.spawn(|| {
+                go3.wait();
+                t3.publish_capped(0x500, 31, &l2_live3, 2, |_| Probe::Match)
+            });
+            [a.join().unwrap(), b.join().unwrap()]
+        });
+        assert_eq!(l2_live3.load(SeqCst), 1, "iter {iter}");
+        assert!(same_key_results.contains(&Published::Here), "iter {iter}: {same_key_results:?}");
+        assert!(
+            same_key_results.iter().any(|r| matches!(r, Published::Adopt(_))),
+            "iter {iter}: {same_key_results:?}"
+        );
+    }
 }

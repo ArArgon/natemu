@@ -288,6 +288,22 @@ impl Backing {
         Some(memory_u64(&self.memory, off + std::mem::offset_of!(cache::store::ChunkTable, epoch)).load(SeqCst))
     }
     #[cfg(feature = "testing")]
+    pub fn set_store_code_fill(&self, fill: u64) -> bool {
+        let Some(h) = self.store_header_offset() else { return false };
+        memory_u64(&self.memory, h + std::mem::offset_of!(cache::store::Header, code_fill)).store(fill, SeqCst);
+        true
+    }
+    #[cfg(feature = "testing")]
+    pub fn set_store_code_limit(&self, limit: u64) -> bool {
+        let Some(h) = self.store_header_offset() else { return false };
+        memory_u64(&self.memory, h + std::mem::offset_of!(cache::store::Header, code_limit)).store(limit, SeqCst);
+        true
+    }
+    #[cfg(feature = "testing")]
+    pub fn store_regions(&self) -> Option<u64> {
+        Some(self.store?.regions)
+    }
+    #[cfg(feature = "testing")]
     pub fn set_store_chunk_epoch(&self, idx: usize, epoch: u64, count: u32) -> bool {
         let Some(store) = self.store else { return false };
         let off = self.store_offset
@@ -295,7 +311,16 @@ impl Backing {
             + store.chunks_offset() as usize
             + idx * std::mem::size_of::<cache::store::ChunkTable>();
         memory_u64(&self.memory, off + std::mem::offset_of!(cache::store::ChunkTable, epoch)).store(epoch, SeqCst);
-        self.memory.write_record(off + std::mem::offset_of!(cache::store::ChunkTable, count), count);
+        // SAFETY: `ChunkTable::count` is 4-byte aligned within `records` backing.
+        unsafe {
+            std::sync::atomic::AtomicU32::from_ptr(
+                self.memory
+                    .0
+                    .add(off + std::mem::offset_of!(cache::store::ChunkTable, count))
+                    .cast(),
+            )
+        }
+        .store(count, SeqCst);
         true
     }
     #[cfg(feature = "testing")]
@@ -340,17 +365,14 @@ fn reset_store_header(memory: &Memory, store_offset: usize, store: cache::store:
         return;
     }
     let wrapped = memory_u64(memory, header + std::mem::offset_of!(cache::store::Header, gen_wrapped));
-    if wrapped.load(SeqCst) != 0 {
+    if wrapped.swap(0, SeqCst) != 0 {
         let gen_base = header + store.generations_offset() as usize;
         let count = (store.guest_pages as usize).min((memory.1.saturating_sub(gen_base)) / 4);
         for p in 0..count {
             // SAFETY: `gen_base + p * 4 + 4 <= memory.1`, 4-byte aligned.
             let atom = unsafe { std::sync::atomic::AtomicU32::from_ptr(memory.0.add(gen_base + p * 4).cast()) };
-            if atom.load(SeqCst) == cache::store::GEN_ROLLED {
-                atom.store(0, SeqCst);
-            }
+            let _ = atom.compare_exchange(cache::store::GEN_ROLLED, 0, SeqCst, SeqCst);
         }
-        wrapped.store(0, SeqCst);
     }
     for off in [
         std::mem::offset_of!(cache::store::Header, code_fill),
@@ -1528,6 +1550,9 @@ pub fn k1_stats(area: Area) -> K1 {
             k.code_size[2] += u64::from(b.code_size);
             k.code_size[3] += u64::from(if b.hot_size != 0 { b.hot_size } else { b.code_size });
             k.code_size[4] += u64::from(b.hot_size != 0);
+            if area.store.is_some() && b.state & cache::BLOCK_UNSHAREABLE != 0 {
+                k.unshareable_blocks += 1;
+            }
         }
     }
     k
@@ -1683,6 +1708,8 @@ pub struct K1 {
     block_at_oracle_checks: u64,
     #[serde(skip_serializing_if = "u64_zero")]
     block_at_oracle_mismatches: u64,
+    #[serde(skip_serializing_if = "u64_zero")]
+    unshareable_blocks: u64,
 }
 #[derive(Debug, Default, serde::Serialize)]
 struct K1RegionEvidence {
@@ -2177,6 +2204,7 @@ impl K1 {
             l1_arena_resets: c.l1_arena_resets,
             block_at_oracle_checks: c.block_at_oracle_checks,
             block_at_oracle_mismatches: c.block_at_oracle_mismatches,
+            unshareable_blocks: 0,
         }
     }
 }
@@ -2704,13 +2732,35 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
                     + natemu_abi::pic::svc_slot(|o| word(u64::from(b.code) + o), p);
                 let w = word(svc);
                 if is_store {
-                    let ineligible = b.rep_exit(u64::from(p.offset))
-                        || (b.flags & cache::STI_FIRST != 0 && p.target == b.rip)
-                        || !slot_contexts[1..].contains(&b.context);
-                    if ineligible {
+                    let rep_svc_test = b.rep_exit(u64::from(p.offset))
+                        && matches!(
+                            control.stop_test,
+                            cache::STOP_TEST_REP_MOVE | cache::STOP_TEST_REP_SVC
+                        );
+                    if (b.flags & cache::STI_FIRST != 0 && p.target == b.rip) || rep_svc_test {
                         if w != natemu_abi::pic::SVC_LINK {
                             return Err(format!(
                                 "D12 ineligible store exit at {:#x} of block at {:#x}: word {w:#010x} (expected SVC_LINK)",
+                                p.offset, b.rip
+                            ));
+                        }
+                        continue;
+                    }
+                    if p.target == b.rip {
+                        let entry_off = b.entry_at(0);
+                        if branch(svc, w) != Some(entry_off) {
+                            return Err(format!(
+                                "D12 store self-loop at {:#x} of block at {:#x}: word {w:#010x} (expected b {entry_off:#x})",
+                                p.offset, b.rip
+                            ));
+                        }
+                        store_checked_links += 1;
+                        continue;
+                    }
+                    if !slot_contexts[1..].contains(&b.context) {
+                        if w != natemu_abi::pic::SVC_LINK {
+                            return Err(format!(
+                                "D12 unslotted store exit at {:#x} of block at {:#x}: word {w:#010x} (expected SVC_LINK)",
                                 p.offset, b.rip
                             ));
                         }
@@ -14447,17 +14497,87 @@ mod tests {
         mem_1.write_record(store_off_1 + 8, 0xd280_0000u32);
         let slot1_off = (cache::DISPATCH + cache::DISPATCH_SLOT_BYTES) as u64;
         let svc_1 = u64::from(code_1) + 12;
-        let b_slot1 = 0x1400_0000u32 | ((((slot1_off.wrapping_sub(svc_1) as i64) >> 2) as u32) & 0x03ff_ffff);
+        let b_to = |to: u64| 0x1400_0000u32 | ((((to.wrapping_sub(svc_1) as i64) >> 2) as u32) & 0x03ff_ffff);
+        let b_slot1 = b_to(slot1_off);
+        let b_self = b_to(sb.entry_at(0));
         mem_1.write_record(store_off_1 + 12, b_slot1);
         assert_eq!(check_links(area_1), Ok((1, 1)));
-        // Eligible exit left as SVC_LINK fails D12 audit.
+        // Ordinary exit left as SVC_LINK fails D12 audit.
         mem_1.write_record(store_off_1 + 12, natemu_abi::pic::SVC_LINK);
         assert!(check_links(area_1).is_err());
-        // Ineligible rep_exit requires SVC_LINK and fails if patched to `b slot_k`.
+        // Normal same-block self-loop (`p.target == rip`, including `rep_exits` without stop test) requires `b entry_off`.
+        sb.links[0].target = sb.rip;
         sb.rep_exits = 1;
         mem_1.write_record(store_off_1 + store_1.records_at() as usize + rec_off_1 as usize, sb);
-        assert_eq!(check_links(area_1), Ok((1, 0)));
+        mem_1.write_record(store_off_1 + 12, b_self);
+        assert_eq!(check_links(area_1), Ok((1, 1)));
+        mem_1.write_record(store_off_1 + 12, natemu_abi::pic::SVC_LINK);
+        assert!(check_links(area_1).is_err());
         mem_1.write_record(store_off_1 + 12, b_slot1);
         assert!(check_links(area_1).is_err());
+        // `STOP_TEST_REP_MOVE` `rep_exits` requires `SVC_LINK` and rejects `b self` or `b slot_k`.
+        ctl_1.stop_test = cache::STOP_TEST_REP_MOVE;
+        area_1.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, ctl_1);
+        mem_1.write_record(store_off_1 + 12, natemu_abi::pic::SVC_LINK);
+        assert_eq!(check_links(area_1), Ok((1, 0)));
+        mem_1.write_record(store_off_1 + 12, b_self);
+        assert!(check_links(area_1).is_err());
+        mem_1.write_record(store_off_1 + 12, b_slot1);
+        assert!(check_links(area_1).is_err());
+        // `STI_FIRST` self-exit requires `SVC_LINK` even when `stop_test == 0` and `rep_exits == 0`.
+        ctl_1.stop_test = 0;
+        area_1.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, ctl_1);
+        sb.rep_exits = 0;
+        sb.flags |= cache::STI_FIRST;
+        mem_1.write_record(store_off_1 + store_1.records_at() as usize + rec_off_1 as usize, sb);
+        mem_1.write_record(store_off_1 + 12, natemu_abi::pic::SVC_LINK);
+        assert_eq!(check_links(area_1), Ok((1, 0)));
+        mem_1.write_record(store_off_1 + 12, b_self);
+        assert!(check_links(area_1).is_err());
+    }
+
+    #[test]
+    fn s4a_reject_rolled_predicate() {
+        use super::runtime_cache_s1::{
+            ExecuteStep, Mapped, MappedPage, execute_match_owned, publish_probe_owned,
+            template_match_owned,
+        };
+        use natemu_abi::shared::Probe;
+        use std::sync::atomic::AtomicU32;
+
+        let gens = [const { AtomicU32::new(cache::store::GEN_ROLLED) }; 4];
+        let mut b = test_block(0x1000, 0x1000, u64::MAX, 3, 0, [cache::store::GEN_ROLLED, 0], cache::BLOCK_READY);
+        b.flags = cache::RELOCATABLE;
+        let mut t = b;
+        t.flags = cache::TRANSLATION | cache::PIC | cache::RELOCATABLE;
+
+        // Store mode (`only_owner = Some(0)`): must reject `GEN_ROLLED` even when `gen_wrapped == 0`.
+        assert_eq!(publish_probe_owned(&b, &b, &gens, 0, Some(0)), Probe::Dead);
+        assert!(matches!(
+            execute_match_owned(|_| &b, 1, 0x1000, 0x1000, 3, &gens, &|| 0, Some(0), &mut |_| Mapped::Yes(0)),
+            ExecuteStep::Dead
+        ));
+        let (mut skipped, mut best, mut wrong_p1) = (0, None, false);
+        assert_eq!(
+            template_match_owned(
+                |_| &t, 1, 0x1000, 0x1000, 3, cache::PIC_ALL, &gens, &|| 0, Some(0), &mut skipped,
+                |_| MappedPage::No, &mut best, &mut wrong_p1,
+            ),
+            Probe::Dead
+        );
+
+        // Private mode (`only_owner = None`): must accept `u32::MAX` when `gen_wrapped == 0`.
+        assert_eq!(publish_probe_owned(&b, &b, &gens, 0, None), Probe::Match);
+        assert!(matches!(
+            execute_match_owned(|_| &b, 1, 0x1000, 0x1000, 3, &gens, &|| 0, None, &mut |_| Mapped::Yes(0)),
+            ExecuteStep::Match(0)
+        ));
+        assert_eq!(
+            template_match_owned(
+                |_| &t, 1, 0x1000, 0x1000, 3, cache::PIC_ALL, &gens, &|| 0, None, &mut skipped,
+                |_| MappedPage::No, &mut best, &mut wrong_p1,
+            ),
+            Probe::Match
+        );
     }
 }

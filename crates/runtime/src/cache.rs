@@ -1453,7 +1453,7 @@ pub fn lookup_peek(
             {
                 return natemu_abi::shared::Probe::Other;
             }
-            if !crate::cache_s1::gens_live_in_mode(gens, b, gw, owner.is_none()) {
+            if !crate::cache_s1::gens_live_in_mode(gens, b, gw, owner.is_some()) {
                 return natemu_abi::shared::Probe::Dead;
             }
             b.source_gpa[1]
@@ -1471,7 +1471,7 @@ pub fn lookup_peek(
         };
         let b = block_by_id(cand_id);
         let st_after = state_acquire(b);
-        if st_after & BLOCK_DEAD != 0 || !crate::cache_s1::gens_live_in_mode(gens, b, gw, owner.is_none()) {
+        if st_after & BLOCK_DEAD != 0 || !crate::cache_s1::gens_live_in_mode(gens, b, gw, owner.is_some()) {
             return natemu_abi::shared::Probe::Dead;
         }
         if st_after & BLOCK_READY == 0
@@ -1969,6 +1969,7 @@ fn reserve_store_code(size: u64, lead: u32, want: u64) -> Option<StoreCodeClaim>
 }
 fn d12_exit_word(
     code: u64,
+    entry_off: u64,
     context: u64,
     flags: u32,
     rip: u64,
@@ -1981,8 +1982,17 @@ fn d12_exit_word(
         .iter()
         .enumerate()
         .any(|(k, q)| (rep_exits >> k) & 1 != 0 && q.offset != 0 && q.offset == p.offset);
+    let rep_svc_test = is_rep
+        && matches!(
+            control().stop_test,
+            area::STOP_TEST_REP_MOVE | area::STOP_TEST_REP_SVC
+        );
     let disp = dispatcher_for(context);
-    if is_rep || (flags & STI_FIRST != 0 && p.target == rip) || disp == area::DISPATCH_MISS as u64 {
+    if (flags & STI_FIRST != 0 && p.target == rip) || rep_svc_test {
+        pic::SVC_LINK
+    } else if p.target == rip {
+        branch(code + svc_off, entry_off)
+    } else if disp == area::DISPATCH_MISS as u64 {
         pic::SVC_LINK
     } else {
         let at = code + svc_off;
@@ -1991,6 +2001,7 @@ fn d12_exit_word(
 }
 fn place_d12_exits(
     code: u64,
+    entry_off: u64,
     context: u64,
     flags: u32,
     rip: u64,
@@ -2006,13 +2017,14 @@ fn place_d12_exits(
             |o| unsafe { ((write_base + code + o) as *const u32).read_volatile() },
             p,
         );
-        let w = d12_exit_word(code, context, flags, rip, rep_exits, links, p, svc_off);
+        let w = d12_exit_word(code, entry_off, context, flags, rip, rep_exits, links, p, svc_off);
         unsafe { ((write_base + code + svc_off) as *mut u32).write_volatile(w) };
     }
 }
 pub fn expected_d12_word(t: &Block, p: &LinkPoint, svc_off: u64) -> u32 {
     d12_exit_word(
         u64::from(t.code),
+        t.entry_at(0),
         t.context,
         t.flags,
         t.rip,
@@ -2274,7 +2286,6 @@ pub fn place(
         );
         relocate(code, dispatch_exit, dispatcher_for(context));
         point_probes(code, staged_sites.iter().copied(), context);
-        place_d12_exits(code, context, record.flags, record.rip, record.rep_exits, &record.links);
         if hot != u64::MAX {
             (record.hot, record.hot_size) = (hot as u32, h_at);
             if !split(&mut record, staged_sites.iter().copied()) {
@@ -2282,6 +2293,15 @@ pub fn place(
                     (claim.next_seg.hot_used as u32, 0, 0, [0; MAX_LINK_POINTS]);
             }
         }
+        place_d12_exits(
+            code,
+            record.entry_at(0),
+            context,
+            record.flags,
+            record.rip,
+            record.rep_exits,
+            &record.links,
+        );
         write_guard(&record);
         synchronize_code(code_write_va() + start, exec_code_va() + start, (size + lead) as usize);
         let tail_bytes = size_of::<Site>() * h.sites_count as usize;
@@ -2491,7 +2511,15 @@ pub fn share(
                 let flags = TRANSLATION
                     | PIC
                     | t.flags & (RELOCATABLE | MAX_RELOCS << RELOCS_SHIFT | STI_FIRST);
-                place_d12_exits(code, t.context, flags, t.rip, t.rep_exits, &links);
+                place_d12_exits(
+                    code,
+                    code + u64::from(natemu_abi::execution::ENTRY_OFFSET),
+                    t.context,
+                    flags,
+                    t.rip,
+                    t.rep_exits,
+                    &links,
+                );
                 let gens = fetch_gen.unwrap_or(t.page_generations);
                 let record = Block {
                     stamp: 0,
@@ -3061,12 +3089,6 @@ pub fn copy(
         natemu_abi::execution::relocate_code_mode(at, relocs(b), &mut links, b.rip, rip, b.guest_bytes, bits32)?;
         relocate(code, u64::from(b.dispatch_exit), dispatcher_for(b.context));
         point_probes(code, sites(b).iter().copied(), b.context);
-        place_d12_exits(code, b.context, flags, rip, b.rep_exits, &links);
-        synchronize_code(
-            write_base + code,
-            exec_code_va() + code,
-            b.code_size as usize,
-        );
     }
     let mut record = Block {
         rip,
@@ -3096,6 +3118,20 @@ pub fn copy(
                 (claim.next_seg.hot_used as u32, 0, 0, [0; MAX_LINK_POINTS]);
         }
     }
+    place_d12_exits(
+        code,
+        record.entry_at(0),
+        b.context,
+        flags,
+        rip,
+        b.rep_exits,
+        &record.links,
+    );
+    synchronize_code(
+        code_write_va() + code,
+        exec_code_va() + code,
+        b.code_size as usize,
+    );
     if lead != 0 {
         write_guard(&record);
         synchronize_code(code_write_va() + start, exec_code_va() + start, lead as usize);
@@ -3204,8 +3240,6 @@ pub fn copy_pooled(
         natemu_abi::execution::relocate_code_mode(at, &relocs[..count], &mut links, e.rip, rip, e.guest_bytes, bits32)?;
         relocate(code, u64::from(e.dispatch_exit), dispatcher_for(context));
         point_probes(code, (0..e.sites_count()).map(|i| e.site(i)), context);
-        place_d12_exits(code, context, flags, rip, e.rep_exits, &links);
-        synchronize_code(write_base + code, exec_code_va() + code, len);
     }
     let mut record = Block {
         rip,
@@ -3241,6 +3275,16 @@ pub fn copy_pooled(
                 (claim.next_seg.hot_used as u32, 0, 0, [0; MAX_LINK_POINTS]);
         }
     }
+    place_d12_exits(
+        code,
+        record.entry_at(0),
+        context,
+        flags,
+        rip,
+        e.rep_exits,
+        &record.links,
+    );
+    synchronize_code(code_write_va() + code, exec_code_va() + code, len);
     if lead != 0 {
         write_guard(&record);
         synchronize_code(code_write_va() + start, exec_code_va() + start, lead as usize);
@@ -5004,7 +5048,10 @@ pub(crate) fn reclaim_store_stopped(preclaim: u8) {
         let ret_id = AtomicU32::from_ptr(&raw mut (*h).test_retired_id).load(Acquire);
         if ret_id != 0 && (*h).test_retired_epoch == old_epoch {
             replace_retired_test_origin_id(ret_id);
-            AtomicU32::from_ptr(&raw mut (*h).test_retired_id).store(0, Release);
+            let b = block_ptr_by_id(ret_id);
+            if (*b).rip == 0 && (*b).state == area::BLOCK_UNREADY {
+                AtomicU32::from_ptr(&raw mut (*h).test_retired_id).store(0, Release);
+            }
         }
         let gw = AtomicU64::from_ptr(&raw mut (*h).gen_wrapped);
         if gw.swap(0, SeqCst) != 0 {
@@ -5060,21 +5107,18 @@ pub fn written(gpa: u64) -> Option<u64> {
     post(masked & !own(), gpa);
     invalidate_own(gpa, store_regions() == 0)
 }
-/// This vCPU wrote `gpa`'s page through the RAM alias (a split store's part, a walker's A/D update): a peer that
-/// marked the page after [`written`] cleared it, or after a check found it unmarked, may have been given the old
-/// bytes. Bumps `store::PAGE_GENS` BEFORE clearing marks (R4), then posts the page to every such peer.
+/// This vCPU wrote `gpa`'s page through the RAM alias (a split store's part, a walker's A/D update): clears peers'
+/// marks FIRST (`SeqCst`), then bumps `store::PAGE_GENS` and posts the page to every cleared peer.
 pub fn rechecked(gpa: u64) {
     if let Some((m, shift)) = code_page(gpa) {
         core::sync::atomic::fence(SeqCst);
         let others = !own();
-        if peers(m.load(SeqCst), shift) & others != 0 {
+        let m_peers = peers(m.fetch_and(!(u64::from(others) << shift), SeqCst), shift) & others;
+        if m_peers != 0 {
             if store_regions() != 0 {
                 store_bump_gen(gpa);
             }
-            post(
-                peers(m.fetch_and(!(u64::from(others) << shift), SeqCst), shift) & others,
-                gpa,
-            );
+            post(m_peers, gpa);
         }
     }
 }
@@ -5105,17 +5149,33 @@ pub fn kick(v: usize) {
 fn drain_l1_for_page(page: usize) {
     let mut h = unsafe { head(page).read() };
     let arena = unsafe { core::slice::from_raw_parts(l1_arena_item(0), area::L1_ARENA_ITEMS) };
+    let away_store = is_away() && store_regions() != 0;
     crate::cache_s1::l1_arena_drain_page(&mut h, arena, |t, slot, block_id| {
         if l1_block(t, slot) == block_id {
             let tag = unsafe { dl1(t, slot).read()[0] };
-            let b = block_by_id(block_id);
-            if b.flags & GUARDED != 0 {
-                let cslot = unsafe { ctlb_table().add(area::ctlb_slot(b.rip)) };
-                if unsafe { cslot.read() } == area::ctlb_entry(b.rip, b.source_gpa[0]) {
+            if away_store {
+                // While `away` (e.g. MMIO PENDING), a barrier winner may have reclaimed/reused `block_id`.
+                let cslot = unsafe { ctlb_table().add(area::ctlb_slot(tag)) };
+                let entry = unsafe { cslot.read() };
+                if entry != 0 && (entry.wrapping_sub(1) >> 28) == (tag >> 27) {
                     unsafe { cslot.write(0) };
                 }
+                let ctx = if t != 0 {
+                    control().slot_contexts[t]
+                } else {
+                    area::NO_CONTEXT
+                };
+                crate::study::clear_cr3_evict_id(block_id, tag, ctx);
+            } else {
+                let b = block_by_id(block_id);
+                if b.flags & GUARDED != 0 {
+                    let cslot = unsafe { ctlb_table().add(area::ctlb_slot(b.rip)) };
+                    if unsafe { cslot.read() } == area::ctlb_entry(b.rip, b.source_gpa[0]) {
+                        unsafe { cslot.write(0) };
+                    }
+                }
+                crate::study::clear_cr3_evict_id(block_id, tag, b.context);
             }
-            crate::study::clear_cr3_evict_id(block_id, tag, b.context);
             empty_l1(t, slot);
             control().unvalidated += 1;
         }
