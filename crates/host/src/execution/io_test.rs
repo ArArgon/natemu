@@ -41,6 +41,9 @@ impl<'a> Hooks<'a> {
                     | SPLIT_WAITED
                     | HOST_FLUSH_AFTER_REQUEST
                     | BEFORE_SERVE_DROPS
+                    | AFTER_STORE_RETRY
+                    | BEFORE_STORE_FALLBACK
+                    | BEFORE_LINKER_SOURCE
             )
         {
             return Err("invalid I/O test hook".into());

@@ -256,19 +256,78 @@ impl Backing {
             self.store_header_offset()?,
         ))
     }
+    /// Reads/writes store header/chunk/page-gen fields for deterministic S4a `--s3b-test` verification.
+    #[cfg(feature = "testing")]
+    pub fn store_code_fill(&self) -> Option<u64> {
+        let h = self.store_header_offset()?;
+        Some(memory_u64(&self.memory, h + std::mem::offset_of!(cache::store::Header, code_fill)).load(SeqCst))
+    }
+    #[cfg(feature = "testing")]
+    pub fn store_l2_live(&self) -> Option<u64> {
+        let h = self.store_header_offset()?;
+        Some(memory_u64(&self.memory, h + std::mem::offset_of!(cache::store::Header, l2_live)).load(SeqCst))
+    }
+    #[cfg(feature = "testing")]
+    pub fn store_epoch(&self) -> Option<u64> {
+        let h = self.store_header_offset()?;
+        Some(memory_u64(&self.memory, h + std::mem::offset_of!(cache::store::Header, epoch)).load(SeqCst))
+    }
+    #[cfg(feature = "testing")]
+    pub fn set_store_epoch(&self, epoch: u64) -> bool {
+        let Some(h) = self.store_header_offset() else { return false };
+        memory_u64(&self.memory, h + std::mem::offset_of!(cache::store::Header, epoch)).store(epoch, SeqCst);
+        true
+    }
+    #[cfg(feature = "testing")]
+    pub fn store_chunk_epoch(&self, idx: usize) -> Option<u64> {
+        let store = self.store?;
+        let off = self.store_offset
+            + store.records_at() as usize
+            + store.chunks_offset() as usize
+            + idx * std::mem::size_of::<cache::store::ChunkTable>();
+        Some(memory_u64(&self.memory, off + std::mem::offset_of!(cache::store::ChunkTable, epoch)).load(SeqCst))
+    }
+    #[cfg(feature = "testing")]
+    pub fn set_store_chunk_epoch(&self, idx: usize, epoch: u64, count: u32) -> bool {
+        let Some(store) = self.store else { return false };
+        let off = self.store_offset
+            + store.records_at() as usize
+            + store.chunks_offset() as usize
+            + idx * std::mem::size_of::<cache::store::ChunkTable>();
+        memory_u64(&self.memory, off + std::mem::offset_of!(cache::store::ChunkTable, epoch)).store(epoch, SeqCst);
+        self.memory.write_record(off + std::mem::offset_of!(cache::store::ChunkTable, count), count);
+        true
+    }
+    #[cfg(feature = "testing")]
+    pub fn set_store_page_gen(&self, page: usize, page_gen: u32) -> bool {
+        let Some(store) = self.store else { return false };
+        if page as u64 >= store.guest_pages {
+            return false;
+        }
+        let off = self.store_offset + store.lookup_at() as usize + store.generations_offset() as usize + page * 4;
+        // SAFETY: `page < store.guest_pages`, 4-byte aligned (`store::PAGE_GENS`).
+        let atom = unsafe { AtomicU32::from_ptr(self.memory.0.add(off).cast()) };
+        atom.store(page_gen, SeqCst);
+        true
+    }
 }
+fn parse_store_bound_str(name: &str, val: Option<&str>, default: u64, min: u64, max: u64) -> Result<u64> {
+    let Some(raw) = val else {
+        return Ok(default);
+    };
+    let trimmed = raw.trim();
+    let parsed = trimmed
+        .parse::<u64>()
+        .map_err(|_| format!("{name}={raw:?}: expected unsigned integer"))?;
+    if !(min..=max).contains(&parsed) {
+        return Err(format!("{name}={parsed}: out of valid range [{min}, {max}]"));
+    }
+    Ok(parsed)
+}
+
 fn parse_store_bound_u64(name: &str, default: u64, min: u64, max: u64) -> Result<u64> {
     match std::env::var(name) {
-        Ok(raw) => {
-            let trimmed = raw.trim();
-            let val = trimmed
-                .parse::<u64>()
-                .map_err(|_| format!("{name}={raw:?}: expected unsigned integer"))?;
-            if !(min..=max).contains(&val) {
-                return Err(format!("{name}={val}: out of valid range [{min}, {max}]"));
-            }
-            Ok(val)
-        }
+        Ok(raw) => parse_store_bound_str(name, Some(&raw), default, min, max),
         Err(std::env::VarError::NotPresent) => Ok(default),
         Err(e) => Err(format!("{name}: {e}")),
     }
@@ -1608,6 +1667,22 @@ pub struct K1 {
     barrier_epoch: u64,
     barrier_requests: u64,
     barrier_joins: u64,
+    #[serde(skip_serializing_if = "u64_zero")]
+    peer_blocks_skipped: u64,
+    #[serde(skip_serializing_if = "u64_zero")]
+    foreign_entries: u64,
+    #[serde(skip_serializing_if = "u64_zero")]
+    store_full_retries: u64,
+    #[serde(skip_serializing_if = "u64_zero")]
+    store_contended_retries: u64,
+    #[serde(skip_serializing_if = "u64_zero")]
+    store_full_fallbacks: u64,
+    #[serde(skip_serializing_if = "u64_zero")]
+    l1_arena_resets: u64,
+    #[serde(skip_serializing_if = "u64_zero")]
+    block_at_oracle_checks: u64,
+    #[serde(skip_serializing_if = "u64_zero")]
+    block_at_oracle_mismatches: u64,
 }
 #[derive(Debug, Default, serde::Serialize)]
 struct K1RegionEvidence {
@@ -2062,7 +2137,11 @@ impl K1 {
                 .collect(),
             // (The region of the last byte placed: a fill point at a region's very end is still that region's.)
             regions: [
-                cache::regions(c.code_bytes),
+                if c.store_regions != 0 {
+                    c.store_regions
+                } else {
+                    cache::regions(c.code_bytes)
+                },
                 cache::region(
                     (if c.store_regions != 0 {
                         c.store_code_used
@@ -2090,6 +2169,14 @@ impl K1 {
             barrier_epoch: c.barrier_epoch,
             barrier_requests: c.barrier_requests,
             barrier_joins: c.barrier_joins,
+            peer_blocks_skipped: c.peer_blocks_skipped,
+            foreign_entries: c.foreign_entries,
+            store_full_retries: c.store_full_retries,
+            store_contended_retries: c.store_contended_retries,
+            store_full_fallbacks: c.store_full_fallbacks,
+            l1_arena_resets: c.l1_arena_resets,
+            block_at_oracle_checks: c.block_at_oracle_checks,
+            block_at_oracle_mismatches: c.block_at_oracle_mismatches,
         }
     }
 }
@@ -2164,6 +2251,7 @@ fn region_evidence(area: Area) -> Option<K1RegionEvidence> {
     let slots = (cache::DISPATCH + cache::DISPATCH_SLOT_BYTES) as u64
         ..(cache::DISPATCH + cache::DISPATCH_BYTES) as u64;
     let mut checked_edges = Vec::new();
+    let mut checked_per_region = [0usize; cache::store::MAX_REGIONS as usize];
     let mut probing_stubs = Vec::new();
     for (n, b) in blocks.iter().enumerate() {
         if b.flags & (cache::INSTANCE | cache::SYSTEM | cache::DEAD) != 0 || b.code_size == 0 {
@@ -2216,7 +2304,9 @@ fn region_evidence(area: Area) -> Option<K1RegionEvidence> {
                             .and_then(|&r| r)
                             .unwrap_or(u64::MAX)
                     });
-                    if checked_edges.len() < 4096 {
+                    let slot_bucket = (src_region as usize).min(checked_per_region.len() - 1);
+                    if checked_per_region[slot_bucket] < 2048 && checked_edges.len() < 8192 {
+                        checked_per_region[slot_bucket] += 1;
                         checked_edges.push(K1CheckedEdge {
                             source_id: record_ids[n],
                             source_rip: b.rip,
@@ -2613,7 +2703,20 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
                 let svc = u64::from(b.code)
                     + natemu_abi::pic::svc_slot(|o| word(u64::from(b.code) + o), p);
                 let w = word(svc);
-                if w == natemu_abi::pic::SVC_LINK {
+                if is_store {
+                    let ineligible = b.rep_exit(u64::from(p.offset))
+                        || (b.flags & cache::STI_FIRST != 0 && p.target == b.rip)
+                        || !slot_contexts[1..].contains(&b.context);
+                    if ineligible {
+                        if w != natemu_abi::pic::SVC_LINK {
+                            return Err(format!(
+                                "D12 ineligible store exit at {:#x} of block at {:#x}: word {w:#010x} (expected SVC_LINK)",
+                                p.offset, b.rip
+                            ));
+                        }
+                        continue;
+                    }
+                } else if w == natemu_abi::pic::SVC_LINK {
                     continue;
                 }
                 // A checked link: `b` to an active dispatcher slot for the source block's context in its region.
@@ -2629,16 +2732,11 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
                             .epoch
                     });
                     return Err(format!(
-                        "{} (svc={svc:#x} sw={w:#010x} to={:?} ctx={:#x} is_store={is_store} hdr_epoch={hdr_epoch} flushes={} bepoch={} breq={} bjoin={} blocks={} slots={:?})",
+                        "{} (svc={svc:#x} sw={w:#010x} to={:?} ctx={:#x} store={is_store} hdr_epoch={hdr_epoch} fl={})",
                         bad(),
                         branch(svc, w),
                         b.context,
                         control.flushes,
-                        control.barrier_epoch,
-                        control.barrier_requests,
-                        control.barrier_joins,
-                        control.blocks,
-                        &slot_contexts[..8],
                     ));
                 }
                 if is_store {
@@ -6518,6 +6616,16 @@ pub fn run(
         SAID.call_once(|| eprintln!("natemu: NATEMU_STORE_TEST=1: block entries go through the store's trampoline (test hook)"));
     }
     area.write_record(control + std::mem::offset_of!(cache::Control, store_test), test);
+    let check_block_at = match std::env::var("NATEMU_CHECK_BLOCK_AT").as_deref() {
+        Ok("1") => 1u64,
+        Ok("0") | Ok("") | Err(std::env::VarError::NotPresent) => 0u64,
+        Ok(other) => return Err(format!("NATEMU_CHECK_BLOCK_AT={other}: 0 or 1")),
+        Err(e) => return Err(format!("NATEMU_CHECK_BLOCK_AT: {e}")),
+    };
+    area.write_record(
+        control + std::mem::offset_of!(cache::Control, check_block_at),
+        check_block_at,
+    );
     if let Ok(spec) = std::env::var("NATEMU_STORE_TEST_WATCH") && !spec.trim().is_empty() {
         let mut watch = [0u64; 2];
         let parts: Vec<&str> = spec.split(',').map(str::trim).collect();

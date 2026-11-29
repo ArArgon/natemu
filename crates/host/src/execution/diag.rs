@@ -347,15 +347,13 @@ fn locate(area: Area, pc: u64, x0: Option<u64>) -> Option<(u64, String)> {
         }
         (tail, sites_at, native, base, "tail ", reclaimed)
     } else {
-        if let Some(slot_off) = pc
-            .checked_sub(code_va + cache::SLOT as u64)
-            .filter(|&o| o < cache::SLOT_BYTES as u64)
-        {
+        let offset = pc.checked_sub(code_va).filter(|&o| o < code_end)?;
+        let in_head = cache::in_region(offset);
+        if in_head < cache::SLOT_BYTES as u64 {
             let b: cache::Block = area.read_record(cache::LOOKUP_OFFSET + cache::STEP_RECORD);
-            return (b.flags & cache::STEP != 0 && slot_off < u64::from(b.code_size))
+            return (b.flags & cache::STEP != 0 && in_head < u64::from(b.code_size))
                 .then(|| (b.rip, "exact: the single-step block".into()));
         }
-        let offset = pc.checked_sub(code_va).filter(|&o| o < code_end)?;
         let (b, sites_at) = if let Some(store) = area.store {
             if cache::store::in_region(offset) < cache::REGION_HEAD as u64 {
                 return None;

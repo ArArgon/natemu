@@ -338,8 +338,18 @@ fn handle_store_full(s: &mut State, full_retries: &mut u32, preclaim: u8) -> boo
         }
         flush_with_preclaim(s, if *full_retries >= 1 { preclaim } else { 0 });
         *full_retries += 1;
+        #[cfg(feature = "io-test-hooks")]
+        crate::io_test::point(
+            s.vcpu as usize,
+            natemu_abi::execution::cache::io_test::AFTER_STORE_RETRY,
+        );
         return true;
     }
+    #[cfg(feature = "io-test-hooks")]
+    crate::io_test::point(
+        s.vcpu as usize,
+        natemu_abi::execution::cache::io_test::BEFORE_STORE_FALLBACK,
+    );
     cache::control().store_full_fallbacks += 1;
     false
 }
@@ -617,7 +627,8 @@ unsafe fn find_from(
                                     }
                                     let cur = cache::page_gen(g)
                                         .load(core::sync::atomic::Ordering::Acquire);
-                                    cur == area::store::GEN_ROLLED || cur != fetch_gen[k]
+                                    (cache::store_regions() != 0 && cur == area::store::GEN_ROLLED)
+                                        || cur != fetch_gen[k]
                                 })
                             {
                                 return None;
@@ -932,6 +943,13 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
         completed(&mut s);
         // The exit's RIP must be one of the block's link targets (its `svc #LINK` follows that target's move).
         let target = |b: &Block| b.links.iter().any(|p| p.offset != 0 && moved(b, p) == exit);
+        #[cfg(feature = "io-test-hooks")]
+        if ran.is_some() {
+            crate::io_test::point(
+                s.vcpu as usize,
+                natemu_abi::execution::cache::io_test::BEFORE_LINKER_SOURCE,
+            );
+        }
         let is_store = cache::store_regions() != 0;
         let source = match ran {
             Some(b) if b.flags & cache::STEP != 0 && target(b) => None,
@@ -1654,7 +1672,7 @@ unsafe fn request_with_walks(s: &mut State, kind: u64, walks: &mut WalkCache) ->
 }
 fn sample_fetch_gen(s: &mut State, gpa: u64, is_second: bool) -> u32 {
     let mut g = cache::page_gen(gpa).load(core::sync::atomic::Ordering::Acquire);
-    while g == area::store::GEN_ROLLED {
+    while cache::store_regions() != 0 && g == area::store::GEN_ROLLED {
         flush(s);
         if is_second && s.fetch[0] != u64::MAX {
             mark(s, s.fetch[0]);
@@ -3966,7 +3984,7 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring:
     // here (its drain: every block of the page, [`cache::invalidate`]).
     let random_stop = ring == Ring::Test && matches!(cache::control().stop_test, area::STOP_TEST_TAIL | area::STOP_TEST_STEP);
     if random_stop && cache::control().stop_rounds % 8 == 0 && b.flags & (cache::DEAD | cache::STEP) == 0 {
-        match cache::invalidate(b.source_gpa[0]) {
+        match cache::invalidate_stop_test(b.source_gpa[0]) {
             Some(n) => (s.invalidations, s.unlinks) = (s.invalidations + 1, s.unlinks + n),
             None => halt(&s, stop::BAD_LINK),
         }
@@ -5526,6 +5544,8 @@ unsafe fn aborted(f: &NativeFrame) -> ! {
         if let Some(rip) = expected {
             if cache::store_regions() == 0 {
                 cache::replace_retired_test_origin();
+            } else if !cache::test_retired_cleared() {
+                halt(&s, stop::BAD_STOP)
             }
             if s.cpu.rip != rip {
                 s.native = [rip, s.cpu.rip, elr];

@@ -2,7 +2,7 @@
 //! or (layout == 3) arms a breakpoint at a region-3 block's live computed-exit dispatcher slot (`regions-irq`).
 use super::{KICK_SGI, NativeFrame, SRA, State, cache, halt, load, resume_interrupted, stop};
 use natemu_abi::execution::cache::{
-    BLOCK_DEAD, BLOCK_READY, CODE_VA, DEAD, DISPATCH, DISPATCH_BYTES, DISPATCH_SLOT_BYTES,
+    BLOCK_DEAD, BLOCK_READY, DEAD, DISPATCH, DISPATCH_BYTES, DISPATCH_SLOT_BYTES,
     GUARDED, GUARD_LEAD, PC_HINTS, SYSTEM, ctlb_entry, head_at, head_offset, region,
 };
 
@@ -71,7 +71,7 @@ pub(super) fn entry(s: &mut State, f: &mut NativeFrame, code_id: Option<u32>) ->
             fail(s, 15, u64::from(GUARDED), u64::from(owner_block.flags));
         }
         let pc = owner_block.guard_entry();
-        let offset = pc - CODE_VA;
+        let offset = pc - cache::exec_code_va();
         let original = cache::word(offset);
         if head_offset(offset) != offset || region(offset) != 0 {
             cache::rewrite_head(offset, BRK_WORD);
@@ -106,7 +106,7 @@ pub(super) fn entry(s: &mut State, f: &mut NativeFrame, code_id: Option<u32>) ->
         if branch_to != expected_slot || region(branch_to) != 3 {
             fail(s, 13, expected_slot, branch_to);
         }
-        let slot_pc = CODE_VA + branch_to;
+        let slot_pc = cache::exec_code_va() + branch_to;
         let original = cache::word(branch_to);
         cache::rewrite_head(branch_to, BRK_WORD);
         cache::control().guard_stop_break = [slot_pc, u64::from(original), 0];
@@ -157,7 +157,7 @@ pub(super) fn entry(s: &mut State, f: &mut NativeFrame, code_id: Option<u32>) ->
         fail(s, 6, expected, slot);
     }
     let pc = if word == BODY { b.entry() } else { b.guard_entry() + word * 4 };
-    let offset = pc - CODE_VA;
+    let offset = pc - cache::exec_code_va();
     let hint = cache::control().pc_hints[(offset >> 2) as usize % PC_HINTS];
     if hint == cache::id_of(b) {
         fail(s, 7, pc, u64::from(hint));
@@ -199,7 +199,7 @@ pub(super) fn interrupt(s: &State, intid: u64, elr: u64) -> bool {
         s.native = [9, pc, elr];
         halt(&s, stop::BAD_REPLY)
     }
-    let off = pc - CODE_VA;
+    let off = pc - cache::exec_code_va();
     if head_offset(off) != off || region(off) != 0 {
         cache::rewrite_head(off, original as u32);
     } else {

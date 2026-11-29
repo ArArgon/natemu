@@ -106,21 +106,22 @@ pub unsafe fn mark_unshareable(b_ptr: *mut Block) {
     };
 }
 
-/// Verifies `gen_wrapped == 0`, no sampled/current generation equals `GEN_ROLLED`, and every active source page holds
-/// its sampled generation.
+/// Verifies `gen_wrapped == 0`, optional `GEN_ROLLED` sentinel rejection (`reject_rolled`, active in shared-store mode),
+/// and every active source page holding its sampled generation.
 #[inline(always)]
-pub fn pages_live_in(
+pub fn pages_live_in_mode(
     gens: &[AtomicU32],
     source_gpa: [u64; 2],
     page_generations: [u32; 2],
     gen_wrapped: u64,
+    reject_rolled: bool,
 ) -> bool {
     if gen_wrapped != 0 {
         return false;
     }
     for (k, &gpa) in source_gpa.iter().enumerate() {
         if gpa != u64::MAX {
-            if page_generations[k] == GEN_ROLLED {
+            if reject_rolled && page_generations[k] == GEN_ROLLED {
                 return false;
             }
             let page = (gpa >> 12) as usize;
@@ -128,7 +129,7 @@ pub fn pages_live_in(
                 return false;
             };
             let cur = g.load(Ordering::Acquire);
-            if cur == GEN_ROLLED || cur != page_generations[k] {
+            if (reject_rolled && cur == GEN_ROLLED) || cur != page_generations[k] {
                 return false;
             }
         }
@@ -136,10 +137,34 @@ pub fn pages_live_in(
     true
 }
 
+/// Verifies `gen_wrapped == 0`, no sampled/current generation equals `GEN_ROLLED`, and every active source page holds
+/// its sampled generation.
+#[allow(dead_code)]
+#[inline(always)]
+pub fn pages_live_in(
+    gens: &[AtomicU32],
+    source_gpa: [u64; 2],
+    page_generations: [u32; 2],
+    gen_wrapped: u64,
+) -> bool {
+    pages_live_in_mode(gens, source_gpa, page_generations, gen_wrapped, true)
+}
+
+/// Verifies `gen_wrapped == 0` and that every active source page of `b` still holds its sampled generation.
+#[inline(always)]
+pub fn gens_live_in_mode(
+    gens: &[AtomicU32],
+    b: &Block,
+    gen_wrapped: u64,
+    reject_rolled: bool,
+) -> bool {
+    pages_live_in_mode(gens, b.source_gpa, b.page_generations, gen_wrapped, reject_rolled)
+}
+
 /// Verifies `gen_wrapped == 0` and that every active source page of `b` still holds its sampled generation.
 #[inline(always)]
 pub fn gens_live_in(gens: &[AtomicU32], b: &Block, gen_wrapped: u64) -> bool {
-    pages_live_in(gens, b.source_gpa, b.page_generations, gen_wrapped)
+    gens_live_in_mode(gens, b, gen_wrapped, true)
 }
 
 /// Bumps the `PAGE_GENS` generation for `gpa`'s 4 KiB page and latches `gen_wrapped = 1` on `u32` rollover to `0`.
@@ -230,7 +255,7 @@ pub fn publish_probe_owned(
     if only_owner.is_some_and(|me| cand.owner != me) {
         return Probe::Other;
     }
-    if !gens_live_in(gens, cand, gen_wrapped) {
+    if !gens_live_in_mode(gens, cand, gen_wrapped, only_owner.is_none()) {
         return Probe::Dead;
     }
     if (cand.flags ^ new.flags) & TRANSLATION != 0 {
@@ -297,7 +322,7 @@ pub fn execute_match_owned<'a>(
         {
             return ExecuteStep::Other { remapped: false };
         }
-        if !gens_live_in(gens, b, gen_wrapped()) {
+        if !gens_live_in_mode(gens, b, gen_wrapped(), only_owner.is_none()) {
             return ExecuteStep::Dead;
         }
         BlockSnapshot {
@@ -322,7 +347,7 @@ pub fn execute_match_owned<'a>(
     };
     let b = block_by_id(cand_id);
     let st_after = state_acquire(b);
-    if st_after & BLOCK_DEAD != 0 || !gens_live_in(gens, b, gen_wrapped()) {
+    if st_after & BLOCK_DEAD != 0 || !gens_live_in_mode(gens, b, gen_wrapped(), only_owner.is_none()) {
         return ExecuteStep::Dead;
     }
     if st_after & BLOCK_READY == 0
@@ -400,7 +425,7 @@ pub fn template_match_owned<'a>(
         if b.flags & TRANSLATION != 0 && !shares(pic_mode, context) {
             return Probe::Other;
         }
-        if !gens_live_in(gens, b, gen_wrapped()) {
+        if !gens_live_in_mode(gens, b, gen_wrapped(), only_owner.is_none()) {
             return Probe::Dead;
         }
         if b.flags & DEAD != 0 {
@@ -421,7 +446,7 @@ pub fn template_match_owned<'a>(
     }
     let b = block_by_id(id);
     let st_after = state_acquire(b);
-    if st_after & BLOCK_DEAD != 0 || !gens_live_in(gens, b, gen_wrapped()) {
+    if st_after & BLOCK_DEAD != 0 || !gens_live_in_mode(gens, b, gen_wrapped(), only_owner.is_none()) {
         return Probe::Dead;
     }
     if st_after & BLOCK_READY == 0
@@ -692,6 +717,7 @@ pub fn publish_record_capped<'a>(
     if now_epoch != placed_epoch || now_epoch != missed {
         return PublishOutcome::Flushed;
     }
+    let reject_rolled = l2_cap.is_some();
     let key = {
         let b = block_by_id(new_id);
         debug_assert_eq!(state_acquire(b), BLOCK_UNREADY);
@@ -700,7 +726,7 @@ pub fn publish_record_capped<'a>(
             .iter()
             .all(|&g| g == u64::MAX || marked_ok(g));
         if !marks_live
-            || !gens_live_in(gens, b, gen_wrapped())
+            || !gens_live_in_mode(gens, b, gen_wrapped(), reject_rolled)
             || b.flags & DEAD != 0
             || !extra_live()
         {
@@ -736,7 +762,7 @@ pub fn publish_record_capped<'a>(
             if state_acquire(existing) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
                 && only_owner.is_none_or(|me| existing.owner == me)
                 && ex_marks
-                && gens_live_in(gens, existing, gen_wrapped())
+                && gens_live_in_mode(gens, existing, gen_wrapped(), reject_rolled)
                 && existing.flags & DEAD == 0
                 && extra_live()
             {
@@ -1085,6 +1111,104 @@ pub fn reset_sys_l2(c: &mut natemu_abi::execution::cache::Control, table_bytes: 
         table_bytes.fill(0);
         c.sys_l2_entries = 0;
     }
+}
+
+/// Validates whether a single block placement fits an empty store under the active store caps.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub const fn fits_empty_store_code_in(
+    region_chunk_cap: u64,
+    code_limit: u64,
+    record_limit: u64,
+    l2_limit: u64,
+    l2_window: u64,
+    test_reserved: u64,
+    size: u64,
+    lead: u32,
+    rec_need: u64,
+) -> bool {
+    use natemu_abi::execution::cache::{FIRST_RECORD_OFFSET, store};
+    let reserved = if test_reserved != 0 { 64 } else { 0 };
+    region_chunk_cap >= 1
+        && code_limit >= store::CHUNK_BYTES
+        && record_limit >= store::RECORD_CHUNK_BYTES
+        && l2_limit >= 1
+        && l2_window >= 1
+        && size + lead as u64 <= store::CHUNK_BYTES - reserved
+        && rec_need <= store::RECORD_CHUNK_BYTES - FIRST_RECORD_OFFSET
+}
+
+/// Validates whether a single system record fits an empty store under the active store caps.
+#[inline(always)]
+pub const fn fits_empty_store_system_in(record_limit: u64, l2_limit: u64, l2_window: u64) -> bool {
+    use natemu_abi::execution::cache::{FIRST_RECORD_OFFSET, store};
+    record_limit >= store::RECORD_CHUNK_BYTES
+        && store::SYS_RECORD_STRIDE <= store::RECORD_CHUNK_BYTES - FIRST_RECORD_OFFSET
+        && l2_limit >= 1
+        && l2_window >= 1
+}
+
+/// Pushes one `(t, slot, block_id)` reverse-map node onto `arena` and prepends it to `*head`.
+#[inline(always)]
+pub fn l1_arena_push(
+    head: &mut u32,
+    arena: &mut [natemu_abi::execution::cache::L1FrameItem],
+    arena_used: &mut u64,
+    t: usize,
+    slot: usize,
+    block_id: u32,
+) {
+    let idx = *arena_used as usize;
+    *arena_used += 1;
+    let prev = *head;
+    arena[idx] = natemu_abi::execution::cache::L1FrameItem {
+        entry: ((t as u32) << 16) | (slot as u32),
+        block_id,
+        next: prev,
+    };
+    *head = (idx + 1) as u32;
+}
+
+/// Walks a page's `L1_ARENA` list from `*head`, invokes `on_item(t, slot, block_id)` for each valid entry, and clears `*head`.
+#[inline(always)]
+pub fn l1_arena_drain_page(
+    head: &mut u32,
+    arena: &[natemu_abi::execution::cache::L1FrameItem],
+    mut on_item: impl FnMut(usize, usize, u32),
+) {
+    use natemu_abi::execution::cache::{L1_ENTRIES, L1_TABLES};
+    let mut cur = *head;
+    while cur != 0 {
+        let item = arena[cur as usize - 1];
+        let t = (item.entry >> 16) as usize;
+        let slot = (item.entry & 0xffff) as usize;
+        if t < L1_TABLES && slot < L1_ENTRIES {
+            on_item(t, slot, item.block_id);
+        }
+        cur = item.next;
+    }
+    *head = 0;
+}
+
+/// Scans only the committed `[0..entry.count)` prefixes of allocated `SYS_REC_CHUNKS` in reverse order.
+#[allow(dead_code)]
+#[inline(always)]
+pub fn sys_rec_chunks_find<'a>(
+    chunks: &[natemu_abi::execution::cache::SysRecChunk],
+    block_by_id: impl Fn(u32) -> &'a Block,
+    matches: impl Fn(&Block) -> bool,
+) -> Option<&'a Block> {
+    use natemu_abi::execution::cache::store::SYS_RECORD_STRIDE;
+    for entry in chunks.iter().rev() {
+        for k in (0..entry.count).rev() {
+            let off = u64::from(entry.chunk_off) + u64::from(k) * SYS_RECORD_STRIDE;
+            let b = block_by_id((off >> 4) as u32);
+            if matches(b) {
+                return Some(b);
+            }
+        }
+    }
+    None
 }
 
 /// Probes `table` (`SYS_L2`) for `(rip, context)` and returns the matching ready, live, non-translation block.

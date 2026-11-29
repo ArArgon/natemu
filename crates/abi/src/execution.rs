@@ -956,7 +956,15 @@ pub mod cache {
     pub const CTLB_ENTRIES: usize = 1 << 15;
     pub const CTLB_LIST: usize = CTLB + 8 * CTLB_ENTRIES;
     pub const CTLB_LIST_ENTRIES: usize = 4096;
-    const _: () = assert!(CTLB % BLOCK == 0 && CTLB_LIST + 4 * CTLB_LIST_ENTRIES <= CTLB + CTLB_BYTES);
+    /// S4a oracle: independent block ID log placed in unused [`CTLB`] tail (outside `ctlb_clear()`), populated
+    /// before `ChunkTable` publication when `Control::check_block_at != 0`.
+    pub const ORACLE_IDS: usize = CTLB + 512 * 1024;
+    pub const ORACLE_MAX: usize = (CTLB + CTLB_BYTES - ORACLE_IDS) / 4;
+    const _: () = assert!(
+        CTLB % BLOCK == 0
+            && CTLB_LIST + 4 * CTLB_LIST_ENTRIES <= ORACLE_IDS
+            && ORACLE_IDS + 4 * ORACLE_MAX <= CTLB + CTLB_BYTES
+    );
     /// The level-2 index (in the alias's 1 GiB) of the code TLB's block in the user space: beside the data tables' block,
     /// on the same side of the alias when it fits ([`dl1_after`]: the alias's block `i`, the tables at `i + 1` or `i - 1`).
     pub const fn ctlb_block(guest_state_va: u64) -> usize {
@@ -1443,6 +1451,12 @@ pub mod cache {
         pub const HOST_FLUSH_AFTER_REQUEST: u64 = 18;
         /// S3b: inside `serve_peers` before servicing `DROPS` on a contended peer.
         pub const BEFORE_SERVE_DROPS: u64 = 19;
+        /// S4a: inside `handle_store_full` right after a store barrier retry returns `true`.
+        pub const AFTER_STORE_RETRY: u64 = 20;
+        /// S4a: inside `handle_store_full` right before falling back to `step_here` (`return false`).
+        pub const BEFORE_STORE_FALLBACK: u64 = 21;
+        /// S4a: inside `linker` after resolving `ran`, right before inspecting `ran`'s state (`is_dead` / `BAD_LINK`).
+        pub const BEFORE_LINKER_SOURCE: u64 = 22;
         const _: () = assert!(
             READY + 8 == HEADER_ACCESSES
                 && HEADER_ACCESSES + 8 == MARK_AWAY_WAITS
@@ -2038,6 +2052,11 @@ pub mod cache {
         pub sys_rec_chunks_used: u32,
         /// S4a: armed flag for one-shot `store_test` entry accounting.
         pub store_test_armed: u64,
+        /// S4a test hook (`NATEMU_CHECK_BLOCK_AT=1`): verifies every `block_at` call against the independent oracle.
+        pub check_block_at: u64,
+        pub oracle_ids_used: u32,
+        pub block_at_oracle_checks: u64,
+        pub block_at_oracle_mismatches: u64,
     }
     /// Minimum non-global CR3 loads before low-CR3 plain links can activate (keeps bare-metal guard tests deterministic).
     pub const LOW_CR3_WARMUP: u64 = 8;
