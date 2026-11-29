@@ -79,6 +79,16 @@ impl<'a> Hooks<'a> {
         std::sync::atomic::fence(SeqCst);
         for page in (gpa >> 12)..=((gpa + bytes.len() as u64 - 1) >> 12) {
             let peers = super::io::clear_marks(&self.backing.memory, page as usize);
+            if let Some(store) = self.backing.store
+                && super::io::store_bump_gen(
+                    &self.backing.memory,
+                    self.backing.store_offset,
+                    store,
+                    page as usize,
+                )
+            {
+                self.backing.host_flush();
+            }
             if peers != 0 {
                 super::io::post_page(&self.backing.memory, page as usize, peers, self.backing.n);
             }
@@ -123,9 +133,21 @@ impl<'a> Hooks<'a> {
     }
     pub fn page_block_head(&self, v: usize, gpa: u64) -> u32 {
         let page = (gpa >> 12) as usize;
+        let head = self
+            .backing
+            .vcpu(v)
+            .read_record::<u32>(cache::LOOKUP_OFFSET + cache::PAGE_L1_HEADS + 4 * page);
+        if head == 0 {
+            return 0;
+        }
         self.backing
             .vcpu(v)
-            .read_record::<u32>(cache::LOOKUP_OFFSET + cache::PAGE_BLOCKS + 4 * page)
+            .read_record::<cache::L1FrameItem>(
+                cache::LOOKUP_OFFSET
+                    + cache::L1_ARENA
+                    + (head as usize - 1) * std::mem::size_of::<cache::L1FrameItem>(),
+            )
+            .block_id
     }
     pub fn block_flags_and_state(&self, v: usize, id: u32) -> (u32, u32) {
         let meta = u64::from(id) << 4;

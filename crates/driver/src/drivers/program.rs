@@ -3973,11 +3973,16 @@ fn kick_report(area: Area, stops: &execution::Stops) -> Kicks {
 /// instead of accepting its tag as a segment view.
 fn compat_segment_records(area: Area) -> Option<[Hex; 2]> {
     let mut tags = [0; 2];
+    let code_va = if area.is_store() {
+        cache::store::CODE_VA
+    } else {
+        cache::CODE_VA
+    };
     for (tag, slot) in tags.iter_mut().zip(cache::SEGMENT_SLOTS) {
         let index = cache::SEGMENT_TABLE * cache::L1_ENTRIES + slot;
         let [value, target]: [u64; 2] = area.read_record(cache::LOOKUP_OFFSET + cache::DL1 + index * 16);
         let owner: u32 = area.read_record(cache::LOOKUP_OFFSET + cache::L1_OWNERS + index * 4);
-        if owner != 0 || target != cache::CODE_VA + cache::DISPATCH_MISS as u64 {
+        if owner != 0 || target != code_va + cache::DISPATCH_MISS as u64 {
             return None;
         }
         *tag = value;

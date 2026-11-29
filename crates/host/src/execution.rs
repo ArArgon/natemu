@@ -199,9 +199,12 @@ impl Backing {
             epoch: self.epoch,
             base: v * self.stride,
             ram: self.readable,
+            store: self.store,
+            store_offset: self.store_offset,
         }
     }
     /// Advances the VM-wide flush barrier (`Header::request` then `Header::released`) when the store is mapped,
+    /// resetting store allocation cursors, wrapping `GEN_ROLLED` generations if signaled, and advancing `Header::epoch`,
     /// or marks `Record[v].FLUSH` via `guest_ram_written` when `store` is `None`.
     ///
     /// Valid ONLY under pre-boot exclusive ownership (before any vCPU enters execution) OR while holding an
@@ -224,6 +227,7 @@ impl Backing {
         request.store(e, SeqCst);
         #[cfg(feature = "io-test-hooks")]
         io_test::point(&self.memory, cache::io_test::HOST_FLUSH_AFTER_REQUEST);
+        reset_store_header(&self.memory, self.store_offset, store);
         released.store(e, SeqCst);
     }
     /// Store header byte offset in `memory` (`None` when `store_regions == 0`), for test drivers.
@@ -253,6 +257,91 @@ impl Backing {
         ))
     }
 }
+fn parse_store_bound_u64(name: &str, default: u64, min: u64, max: u64) -> Result<u64> {
+    match std::env::var(name) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            let val = trimmed
+                .parse::<u64>()
+                .map_err(|_| format!("{name}={raw:?}: expected unsigned integer"))?;
+            if !(min..=max).contains(&val) {
+                return Err(format!("{name}={val}: out of valid range [{min}, {max}]"));
+            }
+            Ok(val)
+        }
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(e) => Err(format!("{name}: {e}")),
+    }
+}
+
+/// Resets shared-store allocations and advances `Header::epoch` inside an already-admitted stop interval.
+fn reset_store_header(memory: &Memory, store_offset: usize, store: cache::store::Layout) {
+    let header = store_offset + store.lookup_at() as usize;
+    if header + size_of::<cache::store::Header>() > memory.1 {
+        return;
+    }
+    let wrapped = memory_u64(memory, header + std::mem::offset_of!(cache::store::Header, gen_wrapped));
+    if wrapped.load(SeqCst) != 0 {
+        let gen_base = header + store.generations_offset() as usize;
+        let count = (store.guest_pages as usize).min((memory.1.saturating_sub(gen_base)) / 4);
+        for p in 0..count {
+            // SAFETY: `gen_base + p * 4 + 4 <= memory.1`, 4-byte aligned.
+            let atom = unsafe { std::sync::atomic::AtomicU32::from_ptr(memory.0.add(gen_base + p * 4).cast()) };
+            if atom.load(SeqCst) == cache::store::GEN_ROLLED {
+                atom.store(0, SeqCst);
+            }
+        }
+        wrapped.store(0, SeqCst);
+    }
+    for off in [
+        std::mem::offset_of!(cache::store::Header, code_fill),
+        std::mem::offset_of!(cache::store::Header, record_fill),
+        std::mem::offset_of!(cache::store::Header, l2_live),
+        std::mem::offset_of!(cache::store::Header, test_retired_epoch),
+        std::mem::offset_of!(cache::store::Header, test_retired_id),
+    ] {
+        memory_u64(memory, header + off).store(0, SeqCst);
+    }
+    let l2_slots = memory_u64(memory, header + std::mem::offset_of!(cache::store::Header, l2_slots))
+        .load(SeqCst)
+        .min(store.l2_bytes() / 8) as usize;
+    let epoch_atom = memory_u64(memory, header + std::mem::offset_of!(cache::store::Header, epoch));
+    let old_epoch = epoch_atom.load(SeqCst);
+    let (next_epoch, clear_l2, clear_chunks) = if old_epoch == u64::MAX {
+        (1u64, true, true)
+    } else {
+        let next = old_epoch + 1;
+        (next, next.is_multiple_of(natemu_abi::shared::EPOCHS), false)
+    };
+    if clear_l2 {
+        let l2_base = header + store.l2_offset() as usize;
+        if l2_base + l2_slots * 8 <= memory.1 {
+            for s in 0..l2_slots {
+                memory_u64(memory, l2_base + s * 8).store(0, SeqCst);
+            }
+        }
+    }
+    if clear_chunks {
+        let chunks_base = store_offset + store.records_at() as usize + store.chunks_offset() as usize;
+        let total = (store.regions * cache::store::CHUNKS_PER_REGION) as usize;
+        let stride = size_of::<cache::store::ChunkTable>();
+        if chunks_base + total * stride <= memory.1 {
+            for idx in 0..total {
+                let ct = chunks_base + idx * stride;
+                memory_u64(memory, ct + std::mem::offset_of!(cache::store::ChunkTable, epoch)).store(0, SeqCst);
+                // SAFETY: `ct + count + 4 <= memory.1`, 4-byte aligned.
+                unsafe {
+                    std::sync::atomic::AtomicU32::from_ptr(
+                        memory.0.add(ct + std::mem::offset_of!(cache::store::ChunkTable, count)).cast(),
+                    )
+                    .store(0, SeqCst);
+                }
+            }
+        }
+    }
+    epoch_atom.store(next_epoch, SeqCst);
+}
+
 /// Reads `store::Header`'s `Barrier` words `(request, released, ack, away)` at `header` in `memory`.
 #[cfg(feature = "testing")]
 pub fn store_barrier_snapshot_at(
@@ -297,6 +386,8 @@ impl Backing {
             memory: self.memory.clone(),
             n: self.n,
             stride: self.stride,
+            store: self.store,
+            store_offset: self.store_offset,
         }
     }
 }
@@ -306,12 +397,22 @@ pub(crate) struct Blocks {
     memory: Arc<Memory>,
     n: usize,
     stride: usize,
+    #[allow(dead_code)]
+    store: Option<cache::store::Layout>,
+    #[allow(dead_code)]
+    store_offset: usize,
 }
 impl Blocks {
     /// Test seam: `n` blocks of `stride` bytes in `memory` (the global area at its offset in the first).
     #[cfg(test)]
     pub(crate) fn for_tests(memory: Arc<Memory>, n: usize, stride: usize) -> Self {
-        Blocks { memory, n, stride }
+        Blocks {
+            memory,
+            n,
+            stride,
+            store: None,
+            store_offset: 0,
+        }
     }
     pub(crate) fn memory(&self) -> &Memory {
         &self.memory
@@ -380,6 +481,10 @@ pub struct Area<'a> {
     pub(crate) base: usize,
     /// The VM's guest RAM and its firmware image ([`Backing::readable`]): read only (code to translate, reports).
     pub(crate) ram: GuestRam,
+    /// The VM's shared store layout, if `store_regions != 0`.
+    pub(crate) store: Option<cache::store::Layout>,
+    /// Byte offset of the shared store inside `memory`.
+    pub(crate) store_offset: usize,
 }
 impl<'a> Area<'a> {
     pub fn memory(&self) -> &'a Memory {
@@ -390,6 +495,9 @@ impl<'a> Area<'a> {
     }
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+    pub fn is_store(&self) -> bool {
+        self.store.is_some()
     }
     pub fn read_record<T: Copy>(&self, offset: usize) -> T {
         self.memory.read_record(self.base + offset)
@@ -418,6 +526,8 @@ impl<'a> Area<'a> {
             epoch: 0,
             base: 0,
             ram: unsafe { GuestRam::new(0, memory.1 as u64, memory.0 as u64) },
+            store: None,
+            store_offset: 0,
         }
     }
 }
@@ -897,8 +1007,30 @@ fn prepare_at_alias_with_answer_mb(
             memory.flush_instruction_cache(base + resident::TEXT_OFFSET, image_end - resident::TEXT_OFFSET);
         }
     }
-    // The store's header (`cache::store::Header`): its size, away = 1 per vCPU, and every VM-wide dispatcher slot unclaimed.
+    // The store's header (`cache::store::Header`): its size, away = 1 per vCPU, epoch = 1, limits, and dispatcher slots.
     if let Some(store) = store {
+        let code_limit = parse_store_bound_u64("NATEMU_STORE_CODE_LIMIT", store.code_bytes(), 1, store.code_bytes())?;
+        let min_record_limit = cache::FIRST_RECORD_OFFSET + size_of::<cache::Block>() as u64;
+        let record_limit = parse_store_bound_u64(
+            "NATEMU_STORE_RECORD_LIMIT",
+            store.records_bytes(),
+            min_record_limit,
+            store.records_bytes(),
+        )?;
+        let l2_slots = store.l2_bytes() / 8;
+        let l2_limit = parse_store_bound_u64("NATEMU_STORE_L2_LIMIT", l2_slots / 2, 1, l2_slots)?;
+        let l2_window = parse_store_bound_u64("NATEMU_STORE_L2_WINDOW", l2_slots, 1, l2_slots)?;
+        let region_chunk_cap = parse_store_bound_u64(
+            "NATEMU_STORE_REGION_CAP",
+            cache::store::CHUNKS_PER_REGION,
+            1,
+            cache::store::CHUNKS_PER_REGION,
+        )?;
+        let store_test = match std::env::var("NATEMU_STORE_TEST") {
+            Ok(v) => !v.is_empty() && v != "0",
+            Err(std::env::VarError::NotPresent) => false,
+            Err(e) => return Err(format!("NATEMU_STORE_TEST: {e}")),
+        };
         // SAFETY: Header is plain integers; all-zero is its empty value.
         let mut header: cache::store::Header = unsafe { std::mem::zeroed() };
         (header.regions, header.guest_pages, header.away, header.slot_contexts) = (
@@ -907,6 +1039,14 @@ fn prepare_at_alias_with_answer_mb(
             [1; cache::MAX_VCPUS],
             [cache::NO_CONTEXT; cache::DISPATCH_SLOTS],
         );
+        header.epoch = 1;
+        header.code_limit = code_limit;
+        header.record_limit = record_limit;
+        header.l2_slots = l2_slots;
+        header.l2_limit = l2_limit;
+        header.l2_window = l2_window;
+        header.region_chunk_cap = region_chunk_cap;
+        header.test_reserved = u64::from(store_test);
         memory.write_record(store_offset + store.lookup_at() as usize, header);
     }
     // Before any vCPU runs: the image's bytes, through the backing (the guest's view of them is read-only).
@@ -1320,7 +1460,10 @@ pub fn k1_stats(area: Area) -> K1 {
     // Code-size study: the live translations with code of their own at the end (blocks, guest bytes, native bytes; hot/cold
     // layout: bytes entered, a split block's hot copy or the whole code, and blocks split).
     for b in placed_blocks(area) {
-        if b.flags & (cache::INSTANCE | cache::SYSTEM | cache::STEP | cache::DEAD) == 0 && b.code_size != 0 {
+        if b.flags & (cache::INSTANCE | cache::SYSTEM | cache::STEP | cache::DEAD) == 0
+            && b.code_size != 0
+            && (area.store.is_none() || b.state & (cache::BLOCK_READY | cache::BLOCK_DEAD) == cache::BLOCK_READY)
+        {
             k.code_size[0] += 1;
             k.code_size[1] += u64::from(b.guest_bytes);
             k.code_size[2] += u64::from(b.code_size);
@@ -1918,7 +2061,18 @@ impl K1 {
                 .filter(|&(_, n)| n != 0)
                 .collect(),
             // (The region of the last byte placed: a fill point at a region's very end is still that region's.)
-            regions: [cache::regions(c.code_bytes), cache::region(c.code_used.saturating_sub(1)), c.far_links],
+            regions: [
+                cache::regions(c.code_bytes),
+                cache::region(
+                    (if c.store_regions != 0 {
+                        c.store_code_used
+                    } else {
+                        c.code_used
+                    })
+                    .saturating_sub(1),
+                ),
+                c.far_links,
+            ],
             store: [c.store_regions, c.store_wrote, c.store_entries, c.store_foreign],
             ctr_el0: c.ctr_el0,
             r3_linker_traps: c.r3_linker_traps,
@@ -1939,20 +2093,33 @@ impl K1 {
         }
     }
 }
+fn read_cache_word(area: Area, offset: u64) -> u32 {
+    if let Some(store) = area.store {
+        let in_reg = cache::store::in_region(offset);
+        if in_reg < cache::REGION_HEAD as u64 {
+            return u32::from_le_bytes(area.read::<4>(cache::code_at(in_reg)));
+        }
+        let b = cache::store::backing(offset) as usize;
+        assert!(b + 4 <= store.code_bytes() as usize);
+        u32::from_le_bytes(area.memory.read::<4>(area.store_offset + b))
+    } else {
+        u32::from_le_bytes(area.read::<4>(cache::code_at(offset)))
+    }
+}
+
 fn region_evidence(area: Area) -> Option<K1RegionEvidence> {
     let control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
-    let many_regions = cache::regions(control.code_bytes) > 1;
+    let code_bytes = area.store.map_or(control.code_bytes, |s| s.code_end());
+    let many_regions = cache::regions(code_bytes) > 1;
     if !many_regions && control.links == 0 {
         return None;
     }
-    let word = |offset: u64| u32::from_le_bytes(area.read::<4>(cache::code_at(offset)));
-    let blocks = placed_blocks(area);
-    let mut record_ids = Vec::with_capacity(blocks.len());
-    let mut id_to_index = HashMap::with_capacity(blocks.len());
-    for n in 0..blocks.len() {
-        let meta = u32::from_le_bytes(area.read::<4>(cache::LOOKUP_OFFSET + cache::INDEX + 4 * n));
-        let id = meta >> 4;
-        record_ids.push(id);
+    let word = |offset: u64| read_cache_word(area, offset);
+    let entries = placed_entries(area);
+    let blocks: Vec<cache::Block> = entries.iter().map(|&(_, b, _)| b).collect();
+    let record_ids: Vec<u32> = entries.iter().map(|&(id, _, _)| id).collect();
+    let mut id_to_index = HashMap::with_capacity(entries.len());
+    for (n, &id) in record_ids.iter().enumerate() {
         id_to_index.insert(id, n);
     }
     fn body_block<'a>(
@@ -2066,14 +2233,10 @@ fn region_evidence(area: Area) -> Option<K1RegionEvidence> {
                 }
             }
         }
-        let meta = u32::from_le_bytes(area.read::<4>(cache::LOOKUP_OFFSET + cache::INDEX + 4 * n)) as usize;
+        let sites_at = entries[n].2;
         for k in 0..b.sites_count as usize {
-            let site: natemu_abi::code_object::Site = area.read_record(
-                cache::META_OFFSET
-                    + meta
-                    + size_of::<cache::Block>()
-                    + k * size_of::<natemu_abi::code_object::Site>(),
-            );
+            let site: natemu_abi::code_object::Site =
+                area.memory.read_record(sites_at + k * size_of::<natemu_abi::code_object::Site>());
             let at = u64::from(b.code) + u64::from(site.native_offset);
             if site.kind != natemu_abi::code_object::kind::SPLIT {
                 continue;
@@ -2276,20 +2439,83 @@ impl Stops {
     }
 }
 
-/// The vCPU's placed blocks, in placement order (read from its metadata arena).
+fn placed_entries(area: Area) -> Vec<(u32, cache::Block, usize)> {
+    let Some(store) = area.store else {
+        let control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
+        return (0..control.blocks as usize)
+            .map(|n| {
+                let meta =
+                    u32::from_le_bytes(area.read::<4>(cache::LOOKUP_OFFSET + cache::INDEX + 4 * n));
+                let id = meta >> 4;
+                let b = area.read_record(cache::META_OFFSET + meta as usize);
+                (
+                    id,
+                    b,
+                    area.base + cache::META_OFFSET + meta as usize + size_of::<cache::Block>(),
+                )
+            })
+            .collect();
+    };
+    let hdr_off = area.store_offset + store.lookup_at() as usize;
+    if hdr_off + size_of::<cache::store::Header>() > area.memory.1 {
+        return Vec::new();
+    }
+    let hdr: cache::store::Header = area.memory.read_record(hdr_off);
+    let rec_base = area.store_offset + store.records_at() as usize;
+    let chunks_base = rec_base + store.chunks_offset() as usize;
+    let total_chunks = (store.regions * cache::store::CHUNKS_PER_REGION) as usize;
+    let rec_limit = hdr.record_limit.min(store.records_bytes());
+    let mut out = Vec::new();
+    for idx in 0..total_chunks {
+        let ct: cache::store::ChunkTable = area
+            .memory
+            .read_record(chunks_base + idx * size_of::<cache::store::ChunkTable>());
+        if ct.epoch != hdr.epoch || ct.owner != area.vcpu as u32 {
+            continue;
+        }
+        let count = (ct.count as usize).min(cache::store::CHUNK_MAX_RECORDS);
+        for &id in &ct.records[..count] {
+            let off = u64::from(id) << 4;
+            if id == 0
+                || off < cache::FIRST_RECORD_OFFSET
+                || off + size_of::<cache::Block>() as u64 > rec_limit
+            {
+                continue;
+            }
+            let at = rec_base + off as usize;
+            let b: cache::Block = area.memory.read_record(at);
+            if b.owner == area.vcpu as u32 && b.state & cache::BLOCK_READY != 0 {
+                out.push((id, b, at + size_of::<cache::Block>()));
+            }
+        }
+    }
+    out
+}
+
+/// The vCPU's placed blocks, in placement order (read from its metadata arena or active-epoch store chunks).
 pub fn placed_blocks(area: Area) -> Vec<cache::Block> {
-    let control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
-    (0..control.blocks as usize)
-        .map(|n| {
-            let meta =
-                u32::from_le_bytes(area.read::<4>(cache::LOOKUP_OFFSET + cache::INDEX + 4 * n));
-            area.read_record(cache::META_OFFSET + meta as usize)
-        })
-        .collect()
+    placed_entries(area).into_iter().map(|(_, b, _)| b).collect()
 }
 pub fn block_for_id(area: Area, blocks: &[cache::Block], id: u32) -> Option<cache::Block> {
     if id == 0 {
         return None;
+    }
+    if let Some(store) = area.store {
+        let hdr_off = area.store_offset + store.lookup_at() as usize;
+        if hdr_off + size_of::<cache::store::Header>() > area.memory.1 {
+            return None;
+        }
+        let hdr: cache::store::Header = area.memory.read_record(hdr_off);
+        let rec_limit = hdr.record_limit.min(store.records_bytes());
+        let off = u64::from(id) << 4;
+        if off < cache::FIRST_RECORD_OFFSET
+            || off + size_of::<cache::Block>() as u64 > rec_limit
+        {
+            return None;
+        }
+        let b: cache::Block =
+            area.memory.read_record(area.store_offset + store.records_at() as usize + off as usize);
+        return (b.owner == area.vcpu as u32 && b.state & cache::BLOCK_READY != 0).then_some(b);
     }
     let want_meta = id.checked_mul(16)?;
     let control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
@@ -2308,22 +2534,22 @@ pub fn link_record(area: Area, i: usize) -> cache::LinkRecord {
 /// keyed (target, the block's context), and the resident's link records describe exactly the linked ones (a stop patches
 /// no placed word: it runs in the tail, a copy). Returns (link points, linked).
 pub fn check_links(area: Area) -> Result<(u64, u64)> {
-    let word = |offset: u64| u32::from_le_bytes(area.read::<4>(cache::code_at(offset)));
-    let blocks = placed_blocks(area);
-    let control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
-    let state: State = area.read_record(exec::STATE_OFFSET);
-    let mut record_ids = Vec::with_capacity(blocks.len());
+    let is_store = area.store.is_some();
+    let word = |offset: u64| read_cache_word(area, offset);
+    let entries = placed_entries(area);
+    let blocks: Vec<cache::Block> = entries.iter().map(|&(_, b, _)| b).collect();
+    let record_ids: Vec<u32> = entries.iter().map(|&(id, _, _)| id).collect();
     let mut id_to_index = HashMap::with_capacity(blocks.len());
-    for n in 0..blocks.len() {
-        let meta = u32::from_le_bytes(area.read::<4>(cache::LOOKUP_OFFSET + cache::INDEX + 4 * n));
-        let id = meta >> 4;
-        record_ids.push(id);
+    for (n, &id) in record_ids.iter().enumerate() {
         id_to_index.insert(id, n);
     }
+    let control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
+    let slot_contexts = control.slot_contexts;
+    let state: State = area.read_record(exec::STATE_OFFSET);
     // Each block's entry (the first in placement order, as a scan would find it).
-    let mut entries = HashMap::new();
+    let mut entries_map = HashMap::new();
     for (i, t) in blocks.iter().enumerate().filter(|(_, t)| t.flags & (cache::SYSTEM | cache::INSTANCE) == 0) {
-        entries.entry(t.entry() - cache::CODE_VA).or_insert(i);
+        entries_map.entry(t.entry() - cache::CODE_VA).or_insert(i);
     }
     // Frame-keyed plan 8.2: a link from another page into a guarded block enters its guard stub (no x87 run-test skip: review
     // S1), and each guarded block's stub is the one its record makes (review S4: the host recomputes it).
@@ -2346,6 +2572,7 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
     };
     let mut linked = HashMap::new();
     let mut points = 0;
+    let mut store_checked_links = 0u64;
     // PIC study stage 3: an instance's link points are its translation's (which holds the words); the dispatcher slots.
     for (b_idx, b) in blocks
         .iter()
@@ -2391,13 +2618,41 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
                 }
                 // A checked link: `b` to an active dispatcher slot for the source block's context in its region.
                 let slot = |to: u64| {
-                    cache::checked_slot_valid(svc, to, &control.slot_contexts, b.context)
+                    cache::checked_slot_valid(svc, to, &slot_contexts, b.context)
                 };
                 if !branch(svc, w).is_some_and(slot) {
-                    return Err(bad());
+                    let hdr_epoch = area.store.map_or(0, |s| {
+                        area.memory
+                            .read_record::<cache::store::Header>(
+                                area.store_offset + s.lookup_at() as usize,
+                            )
+                            .epoch
+                    });
+                    return Err(format!(
+                        "{} (svc={svc:#x} sw={w:#010x} to={:?} ctx={:#x} is_store={is_store} hdr_epoch={hdr_epoch} flushes={} bepoch={} breq={} bjoin={} blocks={} slots={:?})",
+                        bad(),
+                        branch(svc, w),
+                        b.context,
+                        control.flushes,
+                        control.barrier_epoch,
+                        control.barrier_requests,
+                        control.barrier_joins,
+                        control.blocks,
+                        &slot_contexts[..8],
+                    ));
                 }
-                linked.insert((src_id, (svc - u64::from(b.code)) as u32), (cache::CHECKED, false));
+                if is_store {
+                    store_checked_links += 1;
+                } else {
+                    linked.insert((src_id, (svc - u64::from(b.code)) as u32), (cache::CHECKED, false));
+                }
                 continue;
+            }
+            if is_store {
+                return Err(format!(
+                    "D12 store exit patched at {:#x} of block at {:#x}: word {w:#010x} (expected {:#010x})",
+                    p.offset, b.rip, b.admitted_at(p)
+                ));
             }
             // Its first word: `b` to a block's body. From absolute code, an absolute block keyed (target, context); from
             // shared code, a shared translation of the frame it starts on, at the target's page offset (local).
@@ -2420,12 +2675,12 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
             let target = branch(at, w)
                 .filter(|&to| cache::region(to) == cache::region(at))
                 .and_then(|to| {
-                entries
+                entries_map
                     .get(&to)
                     .copied()
                     .filter(|&t| !(run_tested(b) && run_tested(&blocks[t])))
                     .or_else(|| {
-                        entries
+                        entries_map
                             .get(&to.wrapping_sub(8))
                             .copied()
                             .filter(|&t| run_tested(b) && run_tested(&blocks[t]))
@@ -2467,16 +2722,14 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
             return Err(format!("shared probe {i}: word {k} is {:#010x}", word(at + 4 * k as u64)));
         }
     }
-    for n in 0..control.blocks as usize {
-        let meta = u32::from_le_bytes(area.read::<4>(cache::LOOKUP_OFFSET + cache::INDEX + 4 * n)) as usize;
-        let b: cache::Block = area.read_record(cache::META_OFFSET + meta);
+    for &(_, b, sites_at) in &entries {
         if b.flags & (cache::INSTANCE | cache::SYSTEM) != 0 || b.code_size == 0 {
             continue;
         }
         let bits32 = exec::context_bits32(b.context);
         for k in 0..b.sites_count as usize {
             let site: natemu_abi::code_object::Site =
-                area.read_record(cache::META_OFFSET + meta + size_of::<cache::Block>() + k * size_of::<natemu_abi::code_object::Site>());
+                area.memory.read_record(sites_at + k * size_of::<natemu_abi::code_object::Site>());
             let at = u64::from(b.code) + u64::from(site.native_offset);
             if site.kind != natemu_abi::code_object::kind::SPLIT || exec::probe::adr_x0_target(word(at), at).is_none() {
                 continue;
@@ -2514,6 +2767,32 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
                 ));
             }
         }
+    }
+    if is_store {
+        if control.links != 0
+            || control.links_susp != 0
+            || control.links_cr3 != 0
+            || control.links_tlb != 0
+            || control.links_local != 0
+            || control.links_guarded != 0
+            || control.links_plain_low_cr3 != 0
+            || control.suspended != 0
+            || control.relinked != 0
+        {
+            return Err(format!(
+                "D12 store link audit failed: links={}, susp={}, cr3={}, tlb={}, local={}, guarded={}, plain_low_cr3={}, suspended={}, relinked={}",
+                control.links,
+                control.links_susp,
+                control.links_cr3,
+                control.links_tlb,
+                control.links_local,
+                control.links_guarded,
+                control.links_plain_low_cr3,
+                control.suspended,
+                control.relinked,
+            ));
+        }
+        return Ok((points, store_checked_links));
     }
     let records: Vec<cache::LinkRecord> = (0..control.links as usize)
         .map(|i| link_record(area, i))
@@ -7092,6 +7371,8 @@ mod tests {
             epoch: 0,
             base: 0,
             ram,
+            store: None,
+            store_offset: 0,
         };
         let offset = cache::LOOKUP_OFFSET + cache::CONTROL;
         let mut c: cache::Control = area.read_record(offset);
@@ -7149,6 +7430,8 @@ mod tests {
             epoch: 0,
             base: 0,
             ram,
+            store: None,
+            store_offset: 0,
         };
         let empty: serde_json::Value = serde_json::from_str(&old_k1_stats(area)).unwrap();
         let mut now = serde_json::to_value(k1_stats(area)).unwrap();
@@ -7251,6 +7534,8 @@ mod tests {
             epoch: 0,
             base: 0,
             ram,
+            store: None,
+            store_offset: 0,
         };
         assert!(
             serde_json::to_value(k1_stats(area)).unwrap().get("page_study").is_none(),
@@ -7388,6 +7673,8 @@ mod tests {
             epoch: 0,
             base: 0,
             ram,
+            store: None,
+            store_offset: 0,
         };
         let zero_json = serde_json::to_value(k1_stats(area)).unwrap();
         assert!(zero_json["systems"].get("dropped").is_none());
@@ -8021,10 +8308,10 @@ mod tests {
 
     #[test]
     fn shared_mode_rejects_mismatched_abi_version() {
-        assert_eq!(exec::MODE, 40);
+        assert_eq!(exec::MODE, 41);
         assert!(!exec::mode_accepted(38));
-        assert!(!exec::mode_accepted(39));
-        assert!(!exec::mode_accepted(41));
+        assert!(!exec::mode_accepted(40));
+        assert!(!exec::mode_accepted(42));
         assert!(!exec::mode_accepted(0));
         assert!(exec::mode_accepted(exec::MODE));
     }
@@ -9212,19 +9499,32 @@ mod tests {
             assert_eq!(gw_cell.load(Acquire), 1);
         }
 
-        // 5) Rollover through drain (`invalidate_page_gen` -> `drain_pending_with_rollover` -> `advance_shared_epoch`)
-        // during `publish_record` triggers `PublishOutcome::Flushed` without touching `new_id`, and clears `table` on `% EPOCHS == 0`.
-        gens[roll_page].store(u32::MAX, SeqCst);
+        // 5) `GEN_ROLLED` (`u32::MAX`) is rejected by `gens_live_in`, while private rollover through drain
+        // (`invalidate_page_gen` -> `drain_pending_with_rollover` -> `advance_shared_epoch`) during `publish_record`
+        // triggers `PublishOutcome::Flushed` without touching `new_id`, and clears `table` on `% EPOCHS == 0`.
+        gens[roll_page].store(cache::store::GEN_ROLLED, SeqCst);
+        let rolled_block = test_block(
+            rip,
+            (roll_page as u64) << 12,
+            u64::MAX,
+            context,
+            cache::RELOCATABLE,
+            [cache::store::GEN_ROLLED, 0],
+            cache::BLOCK_READY,
+        );
+        assert!(!gens_live_in(&gens, &rolled_block, gen_wrapped));
+        gens[roll_page].store(cache::store::GEN_ROLLED - 1, SeqCst);
         let roll_block = test_block(
             rip,
             (roll_page as u64) << 12,
             u64::MAX,
             context,
             cache::RELOCATABLE,
-            [u32::MAX, 0],
+            [cache::store::GEN_ROLLED - 1, 0],
             cache::BLOCK_READY,
         );
         assert!(gens_live_in(&gens, &roll_block, gen_wrapped));
+        gens[roll_page].store(u32::MAX, SeqCst);
         {
             let mut drain_epoch_val = shared_epoch;
             let gw = AtomicU64::new(gen_wrapped);
@@ -12679,6 +12979,8 @@ mod tests {
             epoch: 0,
             base: 0,
             ram: unsafe { GuestRam::new(0, 0, memory.0 as u64) },
+            store: None,
+            store_offset: 0,
         };
         let fetched = cache::LOOKUP_OFFSET + cache::CONTROL + std::mem::offset_of!(cache::Control, fetched);
         let dirty = u64::from(cache::LEAF_DIRTY);
@@ -12716,6 +13018,8 @@ mod tests {
             epoch: 0,
             base: 0,
             ram,
+            store: None,
+            store_offset: 0,
         };
         let fetched = cache::LOOKUP_OFFSET + cache::CONTROL + std::mem::offset_of!(cache::Control, fetched);
         let (old, new) = ([0x48, 0x01, 0xd8, 0xc3], [0x48, 0x29, 0xd8, 0xc3]); // add rax, rbx; ret / sub rax, rbx; ret
@@ -12771,6 +13075,8 @@ mod tests {
             epoch: 0,
             base: 0,
             ram,
+            store: None,
+            store_offset: 0,
         };
         let mut code = vec![0x48, 0x01, 0xd8, 0xc3];
         code.resize(64, 0x90);
@@ -13271,6 +13577,8 @@ mod tests {
             epoch: 0,
             base: 0,
             ram,
+            store: None,
+            store_offset: 0,
         };
         let mut s = State::new(
             0,
@@ -13458,6 +13766,8 @@ mod tests {
             epoch: 0,
             base: 0,
             ram: unsafe { GuestRam::new(0, 0, 0) },
+            store: None,
+            store_offset: 0,
         };
         let mut control: cache::Control = unsafe { core::mem::zeroed() };
         control.code_bytes = code_end;
@@ -13796,6 +14106,16 @@ mod tests {
         )
         .unwrap();
         assert!(with_store.store.is_some());
+        let store_layout = with_store.store.unwrap();
+        let hdr_off = with_store.store_header_offset().unwrap();
+        let hdr0: cache::store::Header = with_store.memory.read_record(hdr_off);
+        assert_eq!(hdr0.epoch, 1);
+        assert_eq!(hdr0.code_limit, store_layout.code_bytes());
+        assert_eq!(hdr0.record_limit, store_layout.records_bytes());
+        assert_eq!(hdr0.l2_slots, store_layout.l2_bytes() / 8);
+        assert_eq!(hdr0.l2_limit, hdr0.l2_slots / 2);
+        assert_eq!(hdr0.l2_window, hdr0.l2_slots);
+        assert_eq!(hdr0.region_chunk_cap, cache::store::CHUNKS_PER_REGION);
         let (req0, rel0, ack0, away0) = with_store.store_barrier_snapshot().unwrap();
         assert_eq!((req0, rel0), (0, 0));
         assert_eq!(ack0, [0; cache::MAX_VCPUS]);
@@ -13803,9 +14123,38 @@ mod tests {
         with_store.host_flush();
         let (req1, rel1, _, _) = with_store.store_barrier_snapshot().unwrap();
         assert_eq!((req1, rel1), (1, 1));
+        let hdr1: cache::store::Header = with_store.memory.read_record(hdr_off);
+        assert_eq!(hdr1.epoch, 2);
         for v in 0..2 {
             assert_eq!(record_word(&with_store.memory, v, None).load(SeqCst) & cache::FLUSH, 0);
         }
+        // S4a `u64::MAX -> 1` epoch wrap clears L2, ChunkTable epochs/counts, and GEN_ROLLED page generations.
+        memory_u64(&with_store.memory, hdr_off + std::mem::offset_of!(cache::store::Header, epoch))
+            .store(u64::MAX, SeqCst);
+        memory_u64(&with_store.memory, hdr_off + std::mem::offset_of!(cache::store::Header, gen_wrapped))
+            .store(1, SeqCst);
+        memory_u64(&with_store.memory, hdr_off + store_layout.l2_offset() as usize)
+            .store(0xdead_beef, SeqCst);
+        let gen0_off = hdr_off + store_layout.generations_offset() as usize;
+        with_store.memory.write_record(gen0_off, cache::store::GEN_ROLLED);
+        let ct0_off = with_store.store_offset
+            + store_layout.records_at() as usize
+            + store_layout.chunks_offset() as usize;
+        with_store.memory.write_record(
+            ct0_off + std::mem::offset_of!(cache::store::ChunkTable, epoch),
+            u64::MAX,
+        );
+        with_store.memory.write_record(
+            ct0_off + std::mem::offset_of!(cache::store::ChunkTable, count),
+            7u32,
+        );
+        with_store.host_flush();
+        let hdr2: cache::store::Header = with_store.memory.read_record(hdr_off);
+        assert_eq!((hdr2.epoch, hdr2.gen_wrapped, hdr2.code_fill, hdr2.record_fill, hdr2.l2_live), (1, 0, 0, 0, 0));
+        assert_eq!(with_store.memory.read_record::<u64>(hdr_off + store_layout.l2_offset() as usize), 0);
+        assert_eq!(with_store.memory.read_record::<u32>(gen0_off), 0);
+        let ct0_after: cache::store::ChunkTable = with_store.memory.read_record(ct0_off);
+        assert_eq!((ct0_after.epoch, ct0_after.count), (0, 0));
 
         // Zero-store (`store_regions == 0` via budget fallback): `host_flush` falls back to `Record[v].FLUSH`
         // without any store mapping (`store_barrier_snapshot() == None`).

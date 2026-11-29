@@ -23,7 +23,8 @@ use crate::{
 /// 38: S3b VM-wide flush barrier (`Control::away`, `shadow_generation`, `barrier_epoch`, `barrier_requests`, `barrier_joins`).
 /// 39: S3b `GLOBAL_VA` layout (`HOST_AWAY` + `SPLIT_SEQ` before `EVENTS`, `io_test` stride 128).
 /// 40: S3b 256-stripe per-page seqlock `SPLIT_GEN[256]` replacing global `SPLIT_SEQ`.
-pub const MODE: u64 = 40;
+/// 41: S4a shared-store placement (owner-only), `ChunkTable`, `PAGE_L1_HEADS` + `L1_ARENA`, `SYS_REC_CHUNKS`, D12, D14.
+pub const MODE: u64 = 41;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -451,6 +452,39 @@ pub mod cache {
         pub const MAX_REGIONS: u64 = 16;
         /// Code bytes of one region (after its head alias).
         pub const REGION_CODE: u64 = REGION_BYTES - REGION_HEAD;
+        /// S4a chunk constants (exact divisors of `REGION_CODE` and `Layout::records_bytes`).
+        pub const CHUNK_BYTES: u64 = 256 * 1024;
+        pub const CHUNKS_PER_REGION: u64 = REGION_CODE / CHUNK_BYTES;
+        pub const RECORD_CHUNK_BYTES: u64 = 256 * 1024;
+        pub const CHUNK_TABLE_BYTES: usize = 16 * 1024;
+        pub const CHUNK_MAX_RECORDS: usize = (CHUNK_TABLE_BYTES - 16) / 4;
+        pub const SYS_RECORD_STRIDE: u64 =
+            (core::mem::size_of::<super::Block>() + core::mem::size_of::<crate::execution::System>())
+                .next_multiple_of(16) as u64;
+        pub const MAX_SYSTEM_CHUNKS: usize =
+            (MAX_REGIONS as usize) * 2 * (CHUNKS_PER_REGION as usize);
+        /// Race-free terminal generation sentinel (`u32::MAX`) triggering barrier reclamation before wrapping.
+        pub const GEN_ROLLED: u32 = u32::MAX;
+        /// S4a per-chunk PC ownership table (`16 KiB` per `256 KiB` code chunk).
+        #[repr(C)]
+        #[derive(Clone, Copy, Debug)]
+        pub struct ChunkTable {
+            pub epoch: u64,
+            pub count: u32,
+            pub owner: u32,
+            pub records: [u32; CHUNK_MAX_RECORDS],
+        }
+        /// The row's linear offset for code backing offset `backing` (`0..layout.code_bytes()`).
+        pub const fn row_offset(backing: u64) -> u64 {
+            let r = backing / REGION_CODE;
+            let in_code = backing % REGION_CODE;
+            r * REGION_BYTES + REGION_HEAD + in_code
+        }
+        /// Chunk table index for store row offset `row_offset` (not in a head alias).
+        pub const fn chunk_index(row_offset: u64) -> usize {
+            debug_assert!(in_region(row_offset) >= REGION_HEAD);
+            (backing(row_offset) / CHUNK_BYTES) as usize
+        }
         /// The row at the most regions: the address space each alias of the code reserves.
         pub const ROW_BYTES: u64 = MAX_REGIONS * REGION_BYTES;
         pub const CODE_VA: u64 = PRIVATE + 72 * GIB;
@@ -748,6 +782,19 @@ pub mod cache {
             /// it has written and synchronized it (a release store; an entry through it loads it first).
             pub test_writer: u64,
             pub test_ready: u64,
+            /// S4a store caps, live L2 count, rollover & `STOP_TEST_FLUSH` handoff.
+            pub code_limit: u64,
+            pub record_limit: u64,
+            pub l2_slots: u64,
+            pub l2_limit: u64,
+            pub l2_window: u64,
+            pub l2_live: u64,
+            pub region_chunk_cap: u64,
+            pub gen_wrapped: u64,
+            pub test_reserved: u64,
+            pub test_retired_epoch: u64,
+            pub test_retired_id: u32,
+            pub _pad_retired: u32,
         }
         /// Where the test hook's trampoline lies: the first code word of the last region (`regions` regions).
         pub const fn trampoline(regions: u64) -> u64 {
@@ -779,6 +826,18 @@ pub mod cache {
             core::mem::size_of::<Header>() as u64 <= BLOCK as u64
                 && HEAD_BYTES as u64 <= REGION_HEAD
                 && REGION_CODE % BLOCK as u64 == 0
+                && REGION_CODE % CHUNK_BYTES == 0
+                && (2 * REGION_CODE) % RECORD_CHUNK_BYTES == 0
+                && core::mem::size_of::<ChunkTable>() == CHUNK_TABLE_BYTES
+                && core::mem::size_of::<super::Block>()
+                    + crate::execution::STAGING_BYTES
+                    + 4 * (super::MAX_RELOCS as usize)
+                    + 16
+                    <= RECORD_CHUNK_BYTES as usize - super::FIRST_RECORD_OFFSET as usize
+                && (super::SEG_BYTES as usize)
+                    + super::MAX_BLOCK_BYTES
+                    + (super::PIC_LEAD as usize)
+                    <= CHUNK_BYTES as usize
         );
     }
     /// The single-step slot: the uncached one-instruction block ([`STEP`]).
@@ -990,7 +1049,28 @@ pub mod cache {
     pub const REMAP_INDEX_ENTRIES: usize = REMAP_INDEX_SETS * REMAP_INDEX_WAYS;
     pub const REMAP_OVERFLOW: usize = REMAP_INDEX + 8 * REMAP_INDEX_ENTRIES;
     pub const REMAP_OVERFLOW_BYTES: usize = REMAP_INDEX_SETS / 8; // 4 KiB = 1 bit per set
-    pub const DL1: usize = (REMAP_OVERFLOW + REMAP_OVERFLOW_BYTES).next_multiple_of(BLOCK);
+    /// S4a private frame-to-L1 `{entry, block_id, next}` arena (replacing `Block::next` / `PAGE_BLOCKS`).
+    pub const L1_ARENA: usize = (REMAP_OVERFLOW + REMAP_OVERFLOW_BYTES).next_multiple_of(4096);
+    pub const L1_ARENA_ITEMS: usize = 262_144;
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct L1FrameItem {
+        pub entry: u32,
+        pub block_id: u32,
+        pub next: u32,
+    }
+    /// S4a private walk-free system-record chunk directory (`[0..count)` committed prefix per chunk).
+    pub const SYS_REC_CHUNKS: usize =
+        L1_ARENA + L1_ARENA_ITEMS * core::mem::size_of::<L1FrameItem>();
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct SysRecChunk {
+        pub chunk_off: u32,
+        pub count: u32,
+    }
+    pub const DL1: usize = (SYS_REC_CHUNKS
+        + store::MAX_SYSTEM_CHUNKS * core::mem::size_of::<SysRecChunk>())
+    .next_multiple_of(BLOCK);
     pub const DL1_BYTES: usize = L1_TABLES * L1_ENTRIES * 16;
     pub const DL1_EMPTY: u64 = 1 << 62;
     pub const fn dl1_after(guest_state_va: u64) -> bool {
@@ -1210,14 +1290,13 @@ pub mod cache {
     pub const CODE_SUMMARY: usize = TAIL_RECORD + TAIL_RECORD_BYTES;
     pub const SUMMARY_BYTES: usize = MASK_BYTES / 64;
     pub const WRITABLE_SUMMARY: usize = CODE_SUMMARY + SUMMARY_BYTES;
-    /// K1, the reverse map: per guest-physical page (u32 each, [`super::MAX_GUEST_PAGES`]), the last block filed with a
-    /// source byte in it (number + 1; 0: none); each block chains to the previous one of each of its source pages
-    /// ([`Block::next`]). Nonzero only for pages in this vCPU's code summary.
-    pub const PAGE_BLOCKS: usize = (WRITABLE_SUMMARY + SUMMARY_BYTES).next_multiple_of(4096);
+    /// S4a private frame-to-L1 head (1-based `L1_ARENA` index; 0: none) per guest-physical page ([`super::MAX_GUEST_PAGES`]).
+    /// Nonzero only for pages in this vCPU's code summary.
+    pub const PAGE_L1_HEADS: usize = (WRITABLE_SUMMARY + SUMMARY_BYTES).next_multiple_of(4096);
     /// Perf chunk 10's hint table, kept only to count what it would have lost (frame-keyed plan step 1a): a direct-mapped table of
-    /// [`HINT_ENTRIES`] u32 (block number + 1) by a hash of (guest-physical page, page offset, context), written for every
+    /// [`HINT_ENTRIES`] u32 (block record_id) by a hash of (guest-physical page, page offset, context), written for every
     /// [`RELOCATABLE`] block placed. Templates are found through [`FKEYS`]; a hint is only compared with what that finds.
-    pub const HINTS: usize = PAGE_BLOCKS + 4 * super::MAX_GUEST_PAGES;
+    pub const HINTS: usize = PAGE_L1_HEADS + 4 * super::MAX_GUEST_PAGES;
     pub const HINT_ENTRIES: usize = 1 << 18;
     /// PIC study stage 1 (counting, `crate::pic::count`): the linear page each frame was last met at as a user block's first
     /// source page, by a hash of the frame ([`PIC_FRAME_ENTRIES`] of {frame page + 1 (u32), epoch's low 32 bits, linear page}).
@@ -1928,6 +2007,37 @@ pub mod cache {
         pub barrier_requests: u64,
         /// S3b: number of VM-wide barriers joined via `peer_flush` (active or `Barrier::back`). Never cleared by `cache::reset()`.
         pub barrier_joins: u64,
+        /// S4a: owner-only peer records skipped in lookup/template/publish.
+        pub peer_blocks_skipped: u64,
+        /// S4a: foreign record entries caught before execution (`BAD_STOP` guard).
+        pub foreign_entries: u64,
+        /// S4a: store-full / contention / fallback counters (D14 & §5.2).
+        pub store_full_retries: u64,
+        pub store_contended_retries: u64,
+        pub store_full_fallbacks: u64,
+        /// S4a: private `L1_ARENA` used count (cleared on reset) & overflow reset counter.
+        pub l1_arena_used: u64,
+        pub l1_arena_resets: u64,
+        /// S4a: `record_id` of the most recently placed block (used by `guard_stop` in place of `Block::number`).
+        pub last_placed_id: u32,
+        pub _pad_placed: u32,
+        /// S4a: store linear row end (`header.regions * REGION_BYTES`), active chunk/record cursors (cleared on `local_flush`).
+        pub store_row_end: u64,
+        pub store_code_chunk: u64,
+        pub store_code_used: u64,
+        pub store_code_end: u64,
+        pub store_seg: SegFill,
+        pub store_rec_used: u64,
+        pub store_rec_end: u64,
+        pub store_sys_rec_used: u64,
+        pub store_sys_rec_end: u64,
+        /// S4a: `TAIL_ORIGIN` epoch and owner for safe cross-epoch host symbolization.
+        pub tail_origin_epoch: u64,
+        pub tail_origin_owner: u32,
+        /// S4a: live entries in private `SYS_REC_CHUNKS`.
+        pub sys_rec_chunks_used: u32,
+        /// S4a: armed flag for one-shot `store_test` entry accounting.
+        pub store_test_armed: u64,
     }
     /// Minimum non-global CR3 loads before low-CR3 plain links can activate (keeps bare-metal guard tests deterministic).
     pub const LOW_CR3_WARMUP: u64 = 8;
@@ -2389,16 +2499,16 @@ pub mod cache {
         pub context: u64,
         /// Guest-physical source pages (`u64::MAX` = unused).
         pub source_gpa: [u64; 2],
-        /// K1: per source page, the block filed from it before this one (`record_id`; 0: none), [`PAGE_BLOCKS`]' chains.
-        pub next: [u32; 2],
+        /// S4a/S5 stamp (replaces S3 `next: [u32; 2]`).
+        pub stamp: u64,
         /// Offset of the FEX block (its 4-byte `JITCodeHeader` first) in the code area (the step block's: [`SLOT`]), and
         /// its size.
         pub code: u32,
         pub code_size: u32,
         pub sites_count: u32,
         pub guest_bytes: u32,
-        /// Its position in `INDEX`.
-        pub number: u32,
+        /// S4a owning vCPU ID (replaces `number`; `0` in zero-store mode).
+        pub owner: u32,
         /// [`DEAD`], [`STEP`].
         pub flags: u32,
         /// Native offset of its computed exit's `b` to the dispatcher (0: none).
@@ -2435,6 +2545,7 @@ pub mod cache {
     pub const BLOCK_UNREADY: u32 = 0;
     pub const BLOCK_READY: u32 = 1 << 0;
     pub const BLOCK_DEAD: u32 = 1 << 1;
+    pub const BLOCK_UNSHAREABLE: u32 = 1 << 2;
     /// `Block::flags`: invalidated (a source page was written): out of L1 and L2, no link into or out of it, never run
     /// again; its space is reclaimed at the next flush.
     pub const DEAD: u32 = 1;
@@ -2510,34 +2621,50 @@ pub mod cache {
     pub const RELOCS_SHIFT: u32 = 16;
     pub const MAX_RELOCS: u32 = 0xff;
     impl Block {
-        /// Its `JITCodeHeader` in the executable alias.
+        /// Its `JITCodeHeader` in an executable code base (`base` is private `CODE_VA` or `store::CODE_VA`).
+        pub fn code_va_at(&self, base: u64) -> u64 {
+            base + u64::from(self.code)
+        }
+        /// Its `JITCodeHeader` in the private executable alias.
         pub fn code_va(&self) -> u64 {
-            CODE_VA + u64::from(self.code)
+            self.code_va_at(CODE_VA)
+        }
+        /// Its body entry in executable code base `base`.
+        pub fn entry_at(&self, base: u64) -> u64 {
+            if self.hot_size != 0 {
+                base + self.hot_body() + u64::from(super::ENTRY_OFFSET)
+            } else {
+                self.code_va_at(base) + u64::from(super::ENTRY_OFFSET)
+            }
         }
         /// Its body entry: after the code header (a [`PIC`] block: after its full entry's two words, the page base
         /// already in the guest-state page).
         pub fn entry(&self) -> u64 {
-            if self.hot_size != 0 {
-                CODE_VA + self.hot_body() + u64::from(super::ENTRY_OFFSET)
+            self.entry_at(CODE_VA)
+        }
+        /// Where an entry with x0 = its RIP enters in executable code base `base`.
+        pub fn full_entry_at(&self, base: u64) -> u64 {
+            if self.flags & PIC != 0 {
+                self.code_va_at(base) - 4
+            } else if self.flags & GUARDED != 0 {
+                self.guard_entry_at(base)
             } else {
-                self.code_va() + u64::from(super::ENTRY_OFFSET)
+                self.entry_at(base)
             }
         }
         /// Where an entry with x0 = its RIP enters (an L1 entry, an `svc`-word link): a [`PIC`] block's `and x0, x0,
         /// #!0xfff` (then `str x0, [x28, #PAGE_BASE]`, then the body); otherwise [`Block::entry`].
         pub fn full_entry(&self) -> u64 {
-            if self.flags & PIC != 0 {
-                self.code_va() - 4
-            } else if self.flags & GUARDED != 0 {
-                self.guard_entry()
-            } else {
-                self.entry()
-            }
+            self.full_entry_at(CODE_VA)
+        }
+        /// Frame-keyed plan 8.2: a [`GUARDED`] block's guard stub in executable code base `base`.
+        pub fn guard_entry_at(&self, base: u64) -> u64 {
+            self.code_va_at(base) - u64::from(GUARD_LEAD)
         }
         /// Frame-keyed plan 8.2: a [`GUARDED`] block's guard stub, the [`GUARD_LEAD`] bytes before its code: where links
         /// from other pages and its L1 entries enter it.
         pub fn guard_entry(&self) -> u64 {
-            self.code_va() - u64::from(GUARD_LEAD)
+            self.guard_entry_at(CODE_VA)
         }
         /// Hot/cold: its exit words ([`super::exit_offsets`]); `hot_size` is its body's end ([`super::body_end`]).
         pub fn exits(&self) -> ([u32; super::MAX_LINK_POINTS + 1], usize) {
@@ -2822,8 +2949,8 @@ pub mod cache {
             && core::mem::size_of::<Block>().is_multiple_of(16)
     );
     const _: () = assert!(
-        WRITABLE_SUMMARY + SUMMARY_BYTES <= PAGE_BLOCKS
-            && PAGE_BLOCKS + 4 * super::MAX_GUEST_PAGES <= HINTS
+        WRITABLE_SUMMARY + SUMMARY_BYTES <= PAGE_L1_HEADS
+            && PAGE_L1_HEADS + 4 * super::MAX_GUEST_PAGES <= HINTS
             && HINTS + 4 * HINT_ENTRIES <= PIC_FRAMES
             && PIC_FRAMES + 16 * PIC_FRAME_ENTRIES <= PAGE_STAMPS
             && PAGE_STAMPS % 64 == 0
@@ -2837,9 +2964,13 @@ pub mod cache {
             && WRITERS + crate::writers::BYTES <= SYS_L2
             && SYS_L2 + 16 * SYS_L2_ENTRIES <= REMAP_INDEX
             && REMAP_INDEX + 8 * REMAP_INDEX_ENTRIES <= REMAP_OVERFLOW
-            && REMAP_OVERFLOW + REMAP_OVERFLOW_BYTES <= DL1
+            && REMAP_OVERFLOW + REMAP_OVERFLOW_BYTES <= L1_ARENA
+            && L1_ARENA + L1_ARENA_ITEMS * core::mem::size_of::<L1FrameItem>() <= SYS_REC_CHUNKS
+            && SYS_REC_CHUNKS
+                + store::MAX_SYSTEM_CHUNKS * core::mem::size_of::<SysRecChunk>()
+                <= DL1
             && DL1 + DL1_BYTES <= CTLB
-            && LOOKUP_BYTES == 124 * MIB
+            && LOOKUP_BYTES == 128 * MIB
     );
     // The dispatcher's form: its `and` takes the mask as a logical immediate.
     const _: () = assert!(
@@ -6295,21 +6426,21 @@ mod tests {
                 .max(min_ans);
             (desired, min_ans)
         };
-        // All 13 rows from D9 verified outcomes table (`pool = 274 MiB`, `shadow = 64 MiB`, `LOOKUP_BYTES = 124 MiB`):
+        // All 13 rows from D9 verified outcomes table (`pool = 274 MiB`, `shadow = 64 MiB`, `LOOKUP_BYTES = 128 MiB`):
         let rows: &[(u64, u64, u64, u64, Option<u64>, Option<u64>, u64, u64, u64, bool)] = &[
             (8 * GIB, 4 * GIB, 4, code_1reg, None, None, 0, 0, 512 * MIB, false),
             (8 * GIB, 4 * GIB, 1, code_1reg, None, Some(0), 0, 0, 0, false),
             (8 * GIB, 4 * GIB, 1, code_1reg, None, Some(16 * MIB), 0, 0, 16 * MIB, false),
-            (8 * GIB, 2 * GIB, 1, code_1reg, None, None, 1908 * MIB, 2, 512 * MIB, false),
+            (8 * GIB, 2 * GIB, 1, code_1reg, None, None, 1904 * MIB, 2, 512 * MIB, false),
             (8 * GIB, 2 * GIB, 4, code_1reg, None, None, 0, 0, 512 * MIB, false),
-            (16 * GIB, 4 * GIB, 4, code_1reg, None, None, 6024 * MIB, 4, 1024 * MIB, false),
-            (16 * GIB, 8 * GIB, 2, code_1reg, None, None, 3280 * MIB, 2, 2048 * MIB, false),
-            (16 * GIB, 8 * GIB, 4, code_1reg, None, None, 1928 * MIB, 1, 1514 * MIB, false),
-            (16 * GIB, 8 * GIB, 4, code_1reg, Some(252), None, 1928 * MIB, 2, 1112 * MIB, false),
-            (16 * GIB, 8 * GIB, 4, code_1reg, Some(252), Some(u64::MAX), 1928 * MIB, 2, u64::MAX, true),
-            (16 * GIB, 8 * GIB, 4, code_2reg, None, None, 1424 * MIB, 0, 1424 * MIB, false),
+            (16 * GIB, 4 * GIB, 4, code_1reg, None, None, 6008 * MIB, 4, 1024 * MIB, false),
+            (16 * GIB, 8 * GIB, 2, code_1reg, None, None, 3272 * MIB, 2, 2048 * MIB, false),
+            (16 * GIB, 8 * GIB, 4, code_1reg, None, None, 1912 * MIB, 1, 1498 * MIB, false),
+            (16 * GIB, 8 * GIB, 4, code_1reg, Some(252), None, 1912 * MIB, 2, 1096 * MIB, false),
+            (16 * GIB, 8 * GIB, 4, code_1reg, Some(252), Some(u64::MAX), 1912 * MIB, 2, u64::MAX, true),
+            (16 * GIB, 8 * GIB, 4, code_2reg, None, None, 1408 * MIB, 0, 1408 * MIB, false),
             (16 * GIB, 8 * GIB, 8, code_1reg, None, None, 0, 0, 1024 * MIB, false),
-            (64 * GIB, 32 * GIB, 8, code_1reg, None, None, 23800 * MIB, 16, 8192 * MIB, false),
+            (64 * GIB, 32 * GIB, 8, code_1reg, None, None, 23768 * MIB, 16, 8192 * MIB, false),
         ];
         for &(host, ram, n, code, shared_mib, mb_ov, exp_avail, exp_r, exp_ans, exp_over) in rows {
             let (desired, min_ans) = bounds(host, ram, mb_ov);
@@ -8136,7 +8267,7 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 40);
+        assert_eq!(MODE, 41);
         assert_eq!(cache::SPLIT_GEN_LEN, 256);
         assert_eq!(cache::SPLIT_GEN, cache::HOST_AWAY + cache::MAX_VCPUS * 8);
         assert_eq!(cache::SPLIT_GEN % 8, 0);
@@ -8144,5 +8275,30 @@ mod tests {
         assert_eq!(cache::EVENTS % 64, 0);
         assert!(cache::MAPPED + core::mem::size_of::<cache::MappedRegions>() <= cache::CODE_PAGES);
         assert!(cache::io_test::MARK_AWAY_WAITS + 8 <= cache::io_test::STRIDE);
+    }
+
+    #[test]
+    fn s4a_chunk_table_and_lookup_layout() {
+        use cache::store;
+        assert_eq!(core::mem::size_of::<store::ChunkTable>(), 16_384);
+        assert_eq!(store::CHUNK_MAX_RECORDS, 4092);
+        assert_eq!(store::RECORD_CHUNK_BYTES, 256 * 1024);
+        assert_eq!(store::GIBS, 10);
+        assert_eq!(core::mem::size_of::<cache::Block>() % 16, 0);
+        assert_eq!(core::mem::align_of::<cache::Block>(), 16);
+        assert_eq!(cache::LOOKUP_BYTES, 128 * 1024 * 1024);
+        for r in 0..store::MAX_REGIONS {
+            for c in [0u64, 1, store::CHUNKS_PER_REGION - 1] {
+                let backing = r * store::REGION_CODE + c * store::CHUNK_BYTES;
+                let row_off = store::row_offset(backing);
+                assert_eq!(store::region(row_off), r);
+                assert!(store::in_region(row_off) >= cache::REGION_HEAD);
+                assert_eq!(store::backing(row_off), backing);
+                assert_eq!(
+                    store::chunk_index(row_off),
+                    (r * store::CHUNKS_PER_REGION + c) as usize
+                );
+            }
+        }
     }
 }

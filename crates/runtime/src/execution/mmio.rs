@@ -155,8 +155,13 @@ pub(super) fn ones(
         // if the native instruction can resume unchanged.
         let recovery = BankSite::at(b, site);
         let generation = s.generation;
+        let epoch = cache::store_epoch();
         let status = unsafe { page(s, gpa) };
-        if s.generation != generation || cache::flush_pending() {
+        if s.generation != generation
+            || cache::flush_pending()
+            || cache::store_epoch() != epoch
+            || (b.flags & cache::STEP == 0 && cache::is_dead(b))
+        {
             recovery.bank(s, f);
             take_invalidations(s);
             // The guest already crossed this boundary (possibly under MOV SS or STI), so drop any

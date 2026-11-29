@@ -3,11 +3,12 @@
 //! Pure `core` + `natemu_abi` logic shared directly between `natemu-runtime`'s `cache` module and the `tests/unit`
 //! test suite so host unit tests exercise the exact production predicates and publish protocol.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use natemu_abi::{
     execution::cache::{
-        BLOCK_DEAD, BLOCK_READY, BLOCK_UNREADY, BLOCK_UNUSED_FLAGS, Block, DEAD, INSTANCE,
-        INTERPRETED, RELOCATABLE, STEP, SYSTEM, TAIL_FLAG, TRANSLATION, WALK_GLOBAL, shares,
+        BLOCK_DEAD, BLOCK_READY, BLOCK_UNREADY, BLOCK_UNSHAREABLE, BLOCK_UNUSED_FLAGS, Block, DEAD,
+        INSTANCE, INTERPRETED, RELOCATABLE, STEP, SYSTEM, TAIL_FLAG, TRANSLATION, WALK_GLOBAL,
+        shares, store::GEN_ROLLED,
     },
     fkeys, pic,
     shared::{Probe, Published, Table},
@@ -45,11 +46,13 @@ pub struct BlockSnapshot {
 pub enum ExecuteStep {
     Match(u32),
     Other { remapped: bool },
+    Peer,
     Dead,
     Bail,
 }
 
 /// Result of resolving a candidate block's second guest-physical page (`find_template`).
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MappedPage {
     Ok(u64, u32),
@@ -93,7 +96,18 @@ pub unsafe fn mark_block_dead(b_ptr: *mut Block) {
     unsafe { AtomicU32::from_ptr(&raw mut (*b_ptr).state).fetch_or(BLOCK_DEAD, Ordering::Release) };
 }
 
-/// Verifies `gen_wrapped == 0` and that every active source page holds its sampled generation.
+/// Marks `b_ptr` unshareable (`BLOCK_UNSHAREABLE`) in `state` without mutating immutable `b.flags`.
+#[allow(dead_code)]
+#[inline(always)]
+pub unsafe fn mark_unshareable(b_ptr: *mut Block) {
+    // SAFETY: caller ensures `b_ptr` points to a valid aligned `Block`.
+    unsafe {
+        AtomicU32::from_ptr(&raw mut (*b_ptr).state).fetch_or(BLOCK_UNSHAREABLE, Ordering::Release)
+    };
+}
+
+/// Verifies `gen_wrapped == 0`, no sampled/current generation equals `GEN_ROLLED`, and every active source page holds
+/// its sampled generation.
 #[inline(always)]
 pub fn pages_live_in(
     gens: &[AtomicU32],
@@ -106,11 +120,15 @@ pub fn pages_live_in(
     }
     for (k, &gpa) in source_gpa.iter().enumerate() {
         if gpa != u64::MAX {
+            if page_generations[k] == GEN_ROLLED {
+                return false;
+            }
             let page = (gpa >> 12) as usize;
             let Some(g) = gens.get(page) else {
                 return false;
             };
-            if g.load(Ordering::Acquire) != page_generations[k] {
+            let cur = g.load(Ordering::Acquire);
+            if cur == GEN_ROLLED || cur != page_generations[k] {
                 return false;
             }
         }
@@ -132,6 +150,35 @@ pub fn invalidate_page_gen(gens: &[AtomicU32], gpa: u64, gen_wrapped: &mut u64) 
         let new_gen = g.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         if new_gen == 0 {
             *gen_wrapped = 1;
+        }
+    }
+}
+
+/// S4a saturating `store::PAGE_GENS` bump (`SeqCst` CAS loop saturating at `GEN_ROLLED = u32::MAX`).
+/// Returns `true` when the page reaches or is already at `GEN_ROLLED` (latching `gen_wrapped = 1`).
+#[allow(dead_code)]
+#[inline(always)]
+pub fn invalidate_store_gen(gens: &[AtomicU32], gpa: u64, gen_wrapped: &AtomicU64) -> bool {
+    let page = (gpa >> 12) as usize;
+    let Some(g) = gens.get(page) else {
+        return false;
+    };
+    let mut cur = g.load(Ordering::SeqCst);
+    loop {
+        if cur == GEN_ROLLED {
+            gen_wrapped.store(1, Ordering::SeqCst);
+            return true;
+        }
+        let next = cur + 1;
+        match g.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => {
+                if next == GEN_ROLLED {
+                    gen_wrapped.store(1, Ordering::SeqCst);
+                    return true;
+                }
+                return false;
+            }
+            Err(now) => cur = now,
         }
     }
 }
@@ -166,12 +213,21 @@ pub const fn should_check_no_dead_links(dead: bool, gen_wrapped: u64) -> bool {
 }
 
 /// Probe predicate for `shared::Table::publish`, allowing absolute templates, `TRANSLATION`s, and copies to coexist.
-pub fn publish_probe(new: &Block, cand: &Block, gens: &[AtomicU32], gen_wrapped: u64) -> Probe {
+pub fn publish_probe_owned(
+    new: &Block,
+    cand: &Block,
+    gens: &[AtomicU32],
+    gen_wrapped: u64,
+    only_owner: Option<u32>,
+) -> Probe {
     let st = state_acquire(cand);
     if st & BLOCK_DEAD != 0 {
         return Probe::Dead;
     }
     if st & BLOCK_READY == 0 {
+        return Probe::Other;
+    }
+    if only_owner.is_some_and(|me| cand.owner != me) {
         return Probe::Other;
     }
     if !gens_live_in(gens, cand, gen_wrapped) {
@@ -199,12 +255,17 @@ pub fn publish_probe(new: &Block, cand: &Block, gens: &[AtomicU32], gen_wrapped:
     }
 }
 
+#[allow(dead_code)]
+pub fn publish_probe(new: &Block, cand: &Block, gens: &[AtomicU32], gen_wrapped: u64) -> Probe {
+    publish_probe_owned(new, cand, gens, gen_wrapped, None)
+}
+
 /// Probe predicate for `cache::lookup`: finds an executable (non-`TRANSLATION`) record at `(rip, gpa0, context)`.
 /// Copies candidate metadata into a stack [`BlockSnapshot`] and releases any `&Block` borrow before calling `mapped`,
 /// then re-acquires the record and verifies `!BLOCK_DEAD`, `BLOCK_READY`, `!DEAD`/`!TRANSLATION`/`!STEP`/`!TAIL_FLAG`/`!INTERPRETED`,
 /// and `PAGE_GENS` + `gen_wrapped` afterwards so any mutation or rollover during the walk is never ignored.
 #[allow(clippy::too_many_arguments)]
-pub fn execute_match<'a>(
+pub fn execute_match_owned<'a>(
     block_by_id: impl Fn(u32) -> &'a Block,
     cand_id: u32,
     rip: u64,
@@ -212,6 +273,7 @@ pub fn execute_match<'a>(
     context: u64,
     gens: &[AtomicU32],
     gen_wrapped: &impl Fn() -> u64,
+    only_owner: Option<u32>,
     mapped: &mut impl FnMut(&BlockSnapshot) -> Mapped,
 ) -> ExecuteStep {
     let page0 = gpa0 & !0xfff;
@@ -223,6 +285,9 @@ pub fn execute_match<'a>(
         }
         if st & BLOCK_READY == 0 {
             return ExecuteStep::Other { remapped: false };
+        }
+        if only_owner.is_some_and(|me| b.owner != me) {
+            return ExecuteStep::Peer;
         }
         assert!(b.flags & BLOCK_UNUSED_FLAGS == 0);
         if b.flags & (DEAD | TRANSLATION | STEP | TAIL_FLAG | INTERPRETED) != 0
@@ -261,6 +326,7 @@ pub fn execute_match<'a>(
         return ExecuteStep::Dead;
     }
     if st_after & BLOCK_READY == 0
+        || only_owner.is_some_and(|me| b.owner != me)
         || b.flags & (DEAD | TRANSLATION | STEP | TAIL_FLAG | INTERPRETED) != 0
     {
         return ExecuteStep::Other { remapped: false };
@@ -269,10 +335,25 @@ pub fn execute_match<'a>(
     ExecuteStep::Match(walked)
 }
 
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn execute_match<'a>(
+    block_by_id: impl Fn(u32) -> &'a Block,
+    cand_id: u32,
+    rip: u64,
+    gpa0: u64,
+    context: u64,
+    gens: &[AtomicU32],
+    gen_wrapped: &impl Fn() -> u64,
+    mapped: &mut impl FnMut(&BlockSnapshot) -> Mapped,
+) -> ExecuteStep {
+    execute_match_owned(block_by_id, cand_id, rip, gpa0, context, gens, gen_wrapped, None, mapped)
+}
+
 /// Probe predicate for `cache::template`: prefers a matching `TRANSLATION`, falling back to the first live `RELOCATABLE`
 /// absolute template (`best_abs`) after verifying post-walk liveness and generation currency.
 #[allow(clippy::too_many_arguments)]
-pub fn template_match<'a>(
+pub fn template_match_owned<'a>(
     block_by_id: impl Fn(u32) -> &'a Block,
     id: u32,
     rip: u64,
@@ -281,6 +362,8 @@ pub fn template_match<'a>(
     pic_mode: u64,
     gens: &[AtomicU32],
     gen_wrapped: &impl Fn() -> u64,
+    only_owner: Option<u32>,
+    peer_skipped: &mut u64,
     mut page1: impl FnMut(u64) -> MappedPage,
     best_abs: &mut Option<u32>,
     saw_wrong_page1: &mut bool,
@@ -292,6 +375,10 @@ pub fn template_match<'a>(
             return Probe::Dead;
         }
         if st & BLOCK_READY == 0 {
+            return Probe::Other;
+        }
+        if only_owner.is_some_and(|me| b.owner != me) {
+            *peer_skipped += 1;
             return Probe::Other;
         }
         if b.flags & (STEP | TAIL_FLAG | INTERPRETED | INSTANCE | SYSTEM) != 0
@@ -337,7 +424,10 @@ pub fn template_match<'a>(
     if st_after & BLOCK_DEAD != 0 || !gens_live_in(gens, b, gen_wrapped()) {
         return Probe::Dead;
     }
-    if st_after & BLOCK_READY == 0 || b.flags & DEAD != 0 {
+    if st_after & BLOCK_READY == 0
+        || only_owner.is_some_and(|me| b.owner != me)
+        || b.flags & DEAD != 0
+    {
         return Probe::Other;
     }
     if b.flags & TRANSLATION != 0 {
@@ -350,10 +440,43 @@ pub fn template_match<'a>(
     }
 }
 
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn template_match<'a>(
+    block_by_id: impl Fn(u32) -> &'a Block,
+    id: u32,
+    rip: u64,
+    gpa0: u64,
+    context: u64,
+    pic_mode: u64,
+    gens: &[AtomicU32],
+    gen_wrapped: &impl Fn() -> u64,
+    page1: impl FnMut(u64) -> MappedPage,
+    best_abs: &mut Option<u32>,
+    saw_wrong_page1: &mut bool,
+) -> Probe {
+    let mut skipped = 0u64;
+    template_match_owned(
+        block_by_id,
+        id,
+        rip,
+        gpa0,
+        context,
+        pic_mode,
+        gens,
+        gen_wrapped,
+        None,
+        &mut skipped,
+        page1,
+        best_abs,
+        saw_wrong_page1,
+    )
+}
+
 /// Queries `table` for a `TRANSLATION` or `RELOCATABLE` template at `(rip, gpa0, context)`, returning the winning
 /// `record_id` after re-verifying any fallback `best_abs` post-probe.
 #[allow(clippy::too_many_arguments)]
-pub fn find_template<'a>(
+pub fn find_template_owned<'a>(
     table: &Table<'_>,
     block_by_id: impl Fn(u32) -> &'a Block,
     rip: u64,
@@ -362,12 +485,14 @@ pub fn find_template<'a>(
     pic_mode: u64,
     gens: &[AtomicU32],
     gen_wrapped: &impl Fn() -> u64,
+    only_owner: Option<u32>,
+    peer_skipped: &mut u64,
     mut page1: impl FnMut(u64) -> MappedPage,
 ) -> (Option<u32>, bool) {
     let mut best_abs = None;
     let mut saw_wrong_page1 = false;
     let found = table.find(fkeys::hash(gpa0, rip, context), |cand_id| {
-        template_match(
+        template_match_owned(
             &block_by_id,
             cand_id,
             rip,
@@ -376,6 +501,8 @@ pub fn find_template<'a>(
             pic_mode,
             gens,
             gen_wrapped,
+            only_owner,
+            peer_skipped,
             &mut page1,
             &mut best_abs,
             &mut saw_wrong_page1,
@@ -387,6 +514,7 @@ pub fn find_template<'a>(
     if let Some(abs_id) = best_abs {
         let a = block_by_id(abs_id);
         if state_acquire(a) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
+            && only_owner.is_none_or(|me| a.owner == me)
             && gens_live_in(gens, a, gen_wrapped())
             && a.flags & DEAD == 0
         {
@@ -396,10 +524,39 @@ pub fn find_template<'a>(
     (None, saw_wrong_page1)
 }
 
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn find_template<'a>(
+    table: &Table<'_>,
+    block_by_id: impl Fn(u32) -> &'a Block,
+    rip: u64,
+    gpa0: u64,
+    context: u64,
+    pic_mode: u64,
+    gens: &[AtomicU32],
+    gen_wrapped: &impl Fn() -> u64,
+    page1: impl FnMut(u64) -> MappedPage,
+) -> (Option<u32>, bool) {
+    let mut skipped = 0u64;
+    find_template_owned(
+        table,
+        block_by_id,
+        rip,
+        gpa0,
+        context,
+        pic_mode,
+        gens,
+        gen_wrapped,
+        None,
+        &mut skipped,
+        page1,
+    )
+}
+
 /// Queries `table` via `execute_match`, returning `Ok((Some((id, walked)), remapped))` on hit,
 /// `Ok((None, remapped))` on miss, or `Err(LookupBail)` if `mapped` returned `Mapped::Unknown`.
 #[allow(clippy::too_many_arguments)]
-pub fn find_executable<'a>(
+pub fn find_executable_owned<'a>(
     table: &Table<'_>,
     block_by_id: impl Fn(u32) -> &'a Block,
     rip: u64,
@@ -407,19 +564,35 @@ pub fn find_executable<'a>(
     context: u64,
     gens: &[AtomicU32],
     gen_wrapped: &impl Fn() -> u64,
+    only_owner: Option<u32>,
+    peer_skipped: &mut u64,
     mapped: &mut impl FnMut(&BlockSnapshot) -> Mapped,
 ) -> Result<(Option<(u32, u32)>, bool), LookupBail> {
     let mut matched_walked = 0u32;
     let mut remapped = false;
     let mut bail = false;
     let found = table.find(fkeys::hash(gpa0, rip, context), |cand_id| {
-        match execute_match(&block_by_id, cand_id, rip, gpa0, context, gens, gen_wrapped, mapped) {
+        match execute_match_owned(
+            &block_by_id,
+            cand_id,
+            rip,
+            gpa0,
+            context,
+            gens,
+            gen_wrapped,
+            only_owner,
+            mapped,
+        ) {
             ExecuteStep::Match(walked) => {
                 matched_walked = walked;
                 Probe::Match
             }
             ExecuteStep::Other { remapped: r } => {
                 remapped |= r;
+                Probe::Other
+            }
+            ExecuteStep::Peer => {
+                *peer_skipped += 1;
                 Probe::Other
             }
             ExecuteStep::Dead => Probe::Dead,
@@ -433,6 +606,33 @@ pub fn find_executable<'a>(
         return Err(LookupBail);
     }
     Ok((found.map(|id| (id, matched_walked)), remapped))
+}
+
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn find_executable<'a>(
+    table: &Table<'_>,
+    block_by_id: impl Fn(u32) -> &'a Block,
+    rip: u64,
+    gpa0: u64,
+    context: u64,
+    gens: &[AtomicU32],
+    gen_wrapped: &impl Fn() -> u64,
+    mapped: &mut impl FnMut(&BlockSnapshot) -> Mapped,
+) -> Result<(Option<(u32, u32)>, bool), LookupBail> {
+    let mut skipped = 0u64;
+    find_executable_owned(
+        table,
+        block_by_id,
+        rip,
+        gpa0,
+        context,
+        gens,
+        gen_wrapped,
+        None,
+        &mut skipped,
+        mapped,
+    )
 }
 
 /// Pure eligibility check for recordless PIC `shared_at` entry of translation `t` at `rip`.
@@ -470,7 +670,7 @@ pub const fn share_target_global_eligible(target_global: bool) -> bool {
 /// R7 steps 3-5: drains invalidations, checks flush BEFORE touching `new_id`, checks marks and generations, stores
 /// `BLOCK_READY` (`Release`), and publishes `new_id` into `table` (validating any adopted winner).
 #[allow(clippy::too_many_arguments)]
-pub fn publish_record<'a>(
+pub fn publish_record_capped<'a>(
     table: &Table<'_>,
     block_by_id: impl Fn(u32) -> &'a Block,
     block_ptr_by_id: impl Fn(u32) -> *mut Block,
@@ -479,6 +679,8 @@ pub fn publish_record<'a>(
     new_id: u32,
     placed_epoch: u64,
     missed: u64,
+    only_owner: Option<u32>,
+    l2_cap: Option<(&AtomicU64, u64)>,
     marked_ok: impl Fn(u64) -> bool,
     extra_live: impl Fn() -> bool,
     mut drain_epoch: impl FnMut() -> u64,
@@ -513,9 +715,14 @@ pub fn publish_record<'a>(
     on_ready(new_id);
     let published = {
         let b = block_by_id(new_id);
-        table.publish(key, new_id, |cand_id| {
-            publish_probe(b, block_by_id(cand_id), gens, gen_wrapped())
-        })
+        let probe = |cand_id| {
+            publish_probe_owned(b, block_by_id(cand_id), gens, gen_wrapped(), only_owner)
+        };
+        if let Some((l2_live, l2_limit)) = l2_cap {
+            table.publish_capped(key, new_id, l2_live, l2_limit, probe)
+        } else {
+            table.publish(key, new_id, probe)
+        }
     };
     match published {
         Published::Here => PublishOutcome::Ready(new_id),
@@ -527,6 +734,7 @@ pub fn publish_record<'a>(
                 .iter()
                 .all(|&g| g == u64::MAX || marked_ok(g));
             if state_acquire(existing) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
+                && only_owner.is_none_or(|me| existing.owner == me)
                 && ex_marks
                 && gens_live_in(gens, existing, gen_wrapped())
                 && existing.flags & DEAD == 0
@@ -542,6 +750,44 @@ pub fn publish_record<'a>(
             PublishOutcome::Full
         }
     }
+}
+
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn publish_record<'a>(
+    table: &Table<'_>,
+    block_by_id: impl Fn(u32) -> &'a Block,
+    block_ptr_by_id: impl Fn(u32) -> *mut Block,
+    gens: &[AtomicU32],
+    gen_wrapped: &impl Fn() -> u64,
+    new_id: u32,
+    placed_epoch: u64,
+    missed: u64,
+    marked_ok: impl Fn(u64) -> bool,
+    extra_live: impl Fn() -> bool,
+    drain_epoch: impl FnMut() -> u64,
+    on_commit: impl FnMut(),
+    on_ready: impl FnMut(u32),
+    retire: impl FnMut(u32),
+) -> PublishOutcome {
+    publish_record_capped(
+        table,
+        block_by_id,
+        block_ptr_by_id,
+        gens,
+        gen_wrapped,
+        new_id,
+        placed_epoch,
+        missed,
+        None,
+        None,
+        marked_ok,
+        extra_live,
+        drain_epoch,
+        on_commit,
+        on_ready,
+        retire,
+    )
 }
 
 /// Whether a handoff `WalkCache` captured at `(rip, context, cr3, generation, tlb_epoch, invlpg_serial)` remains current.

@@ -271,20 +271,26 @@ fn physical(area: Area, c: &Cpu, va: u64) -> Option<u64> {
 /// placed block, newest first) and the access sites recorded for it. Exact inside an instruction's translation up to its
 /// access; between sites, a range of guest instructions.
 fn locate(area: Area, pc: u64, x0: Option<u64>) -> Option<(u64, String)> {
+    let control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
+    let (code_va, code_end) = match area.store {
+        Some(store) => (cache::store::CODE_VA, store.code_end()),
+        None => (
+            cache::CODE_VA,
+            if control.code_bytes != 0 {
+                control.code_bytes
+            } else {
+                cache::ROW_BYTES
+            },
+        ),
+    };
     let tail: cache::Block = area.read_record(cache::LOOKUP_OFFSET + cache::TAIL_RECORD);
-    let (b, sites_at, native, base, prefix) = if tail.flags & cache::TAIL_FLAG != 0
-        && pc.checked_sub(tail.code_va()).is_some_and(|o| o < u64::from(tail.code_size))
+    let tail_va = tail.code_va_at(code_va);
+    let (b, sites_at, native, base, prefix, reclaimed_note) = if tail.flags & cache::TAIL_FLAG != 0
+        && pc.checked_sub(tail_va).is_some_and(|o| o < u64::from(tail.code_size))
     {
-        let control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
-        let sites_at = if tail.sites_count == 0 {
-            0
-        } else {
-            let offset = usize::try_from(control.tail_origin.checked_sub(cache::META_VA)?).ok()?;
-            cache::META_OFFSET + offset + size_of::<cache::Block>()
-        };
-        let native = pc - tail.code_va();
+        let native = pc - tail_va;
         let base = if tail.flags & cache::PIC != 0 {
-            let raw = if pc == tail.code_va() {
+            let raw = if pc == tail_va {
                 (x0? & !0xfff) | (tail.rip & 0xfff)
             } else {
                 let slot = u64::from_le_bytes(area.read::<8>(exec::FRAME_OFFSET + exec::frame::PAGE_BASE as usize));
@@ -294,20 +300,138 @@ fn locate(area: Area, pc: u64, x0: Option<u64>) -> Option<(u64, String)> {
         } else {
             tail.rip
         };
-        (tail, sites_at, native, base, "tail ")
-    } else {
-        let offset = cache::head_pc(pc).checked_sub(cache::CODE_VA)?;
-        if offset < cache::SLOT_BYTES as u64 {
-            let b: cache::Block = area.read_record(cache::LOOKUP_OFFSET + cache::STEP_RECORD);
-            return (b.flags & cache::STEP != 0).then(|| (b.rip, "exact: the single-step block".into()));
+        let (sites_at, reclaimed) = if tail.sites_count == 0 {
+            (None, false)
+        } else if let Some(store) = area.store {
+            let hdr: cache::store::Header =
+                area.memory.read_record(area.store_offset + store.lookup_at() as usize);
+            let rec_limit = hdr.record_limit.min(store.records_bytes());
+            let sites_bytes = (u64::from(tail.sites_count)).saturating_mul(size_of::<Site>() as u64);
+            let valid_at = control
+                .tail_origin
+                .checked_sub(cache::store::RECORDS_VA)
+                .filter(|&off| {
+                    off >= cache::FIRST_RECORD_OFFSET
+                        && (off as usize).is_multiple_of(align_of::<cache::Block>())
+                        && off
+                            .checked_add(size_of::<cache::Block>() as u64)
+                            .and_then(|e| e.checked_add(sites_bytes))
+                            .is_some_and(|end| end <= rec_limit)
+                })
+                .and_then(|off| {
+                    let rec_off = area.store_offset + store.records_at() as usize + off as usize;
+                    let origin: cache::Block = area.memory.read_record(rec_off);
+                    let same = control.tail_origin_epoch == hdr.epoch
+                        && origin.owner == area.vcpu as u32
+                        && origin.rip == tail.rip
+                        && origin.sites_count == tail.sites_count;
+                    same.then_some(rec_off + size_of::<cache::Block>())
+                });
+            (valid_at, valid_at.is_none())
+        } else {
+            let sites_bytes = (u64::from(tail.sites_count)).saturating_mul(size_of::<Site>() as u64);
+            let valid_at = control.tail_origin.checked_sub(cache::META_VA).filter(|&off| {
+                (off as usize).is_multiple_of(align_of::<cache::Block>())
+                    && off
+                        .checked_add(size_of::<cache::Block>() as u64)
+                        .and_then(|e| e.checked_add(sites_bytes))
+                        .is_some_and(|end| end <= cache::META_BYTES as u64)
+            });
+            (
+                valid_at.map(|off| area.base + cache::META_OFFSET + off as usize + size_of::<cache::Block>()),
+                false,
+            )
+        };
+        if tail.sites_count != 0 && sites_at.is_none() && area.store.is_none() {
+            return None;
         }
-        let control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
-        let (b, sites_at) = (0..control.blocks as usize).rev().find_map(|n| {
-            let meta = u32::from_le_bytes(area.read::<4>(cache::LOOKUP_OFFSET + cache::INDEX + 4 * n)) as usize;
-            let b: cache::Block = area.read_record(cache::META_OFFSET + meta);
-            let own = u64::from(b.start()) <= offset && offset < u64::from(b.code) + u64::from(b.code_size);
-            (b.code_size != 0 && (own || hot(&b, offset))).then_some((b, cache::META_OFFSET + meta + size_of::<cache::Block>()))
-        })?;
+        (tail, sites_at, native, base, "tail ", reclaimed)
+    } else {
+        if let Some(slot_off) = pc
+            .checked_sub(code_va + cache::SLOT as u64)
+            .filter(|&o| o < cache::SLOT_BYTES as u64)
+        {
+            let b: cache::Block = area.read_record(cache::LOOKUP_OFFSET + cache::STEP_RECORD);
+            return (b.flags & cache::STEP != 0 && slot_off < u64::from(b.code_size))
+                .then(|| (b.rip, "exact: the single-step block".into()));
+        }
+        let offset = pc.checked_sub(code_va).filter(|&o| o < code_end)?;
+        let (b, sites_at) = if let Some(store) = area.store {
+            if cache::store::in_region(offset) < cache::REGION_HEAD as u64 {
+                return None;
+            }
+            let hdr: cache::store::Header =
+                area.memory.read_record(area.store_offset + store.lookup_at() as usize);
+            let rec_limit = hdr.record_limit.min(store.records_bytes());
+            let chunk_idx = cache::store::chunk_index(offset);
+            if chunk_idx >= (store.regions * cache::store::CHUNKS_PER_REGION) as usize {
+                return None;
+            }
+            let ct: cache::store::ChunkTable = area.memory.read_record(
+                area.store_offset
+                    + store.records_at() as usize
+                    + store.chunks_offset() as usize
+                    + chunk_idx * size_of::<cache::store::ChunkTable>(),
+            );
+            if ct.epoch != hdr.epoch {
+                return None;
+            }
+            let count = (ct.count as usize).min(cache::store::CHUNK_MAX_RECORDS);
+            let rec_for = |id: u32| -> Option<(cache::Block, usize)> {
+                let off = u64::from(id) << 4;
+                if id == 0
+                    || off < cache::FIRST_RECORD_OFFSET
+                    || off.checked_add(size_of::<cache::Block>() as u64)? > rec_limit
+                {
+                    return None;
+                }
+                let at = area.store_offset + store.records_at() as usize + off as usize;
+                let b: cache::Block = area.memory.read_record(at);
+                let sites_bytes = (u64::from(b.sites_count)).saturating_mul(size_of::<Site>() as u64);
+                if off
+                    .checked_add(size_of::<cache::Block>() as u64)?
+                    .checked_add(sites_bytes)?
+                    > rec_limit
+                {
+                    return None;
+                }
+                Some((b, at + size_of::<cache::Block>()))
+            };
+            let in_code = |b: &cache::Block| {
+                b.code_size != 0 && u64::from(b.start()) <= offset && offset < u64::from(b.code) + u64::from(b.code_size)
+            };
+            let last = |x: u64, key: fn(&cache::Block) -> u32| -> Option<usize> {
+                let (mut lo, mut hi) = (0usize, count);
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    let (b, _) = rec_for(ct.records[mid])?;
+                    if u64::from(key(&b)) <= x {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                lo.checked_sub(1)
+            };
+            let found = last(offset, cache::Block::start)
+                .and_then(|k| rec_for(ct.records[k]).filter(|(b, _)| in_code(b)))
+                .or_else(|| {
+                    let x = offset.checked_sub(4)?;
+                    last(x, |b| b.hot).and_then(|k| rec_for(ct.records[k]).filter(|(b, _)| hot(b, offset)))
+                })?;
+            if found.0.state & cache::BLOCK_READY == 0 {
+                return None;
+            }
+            found
+        } else {
+            (0..control.blocks as usize).rev().find_map(|n| {
+                let meta = u32::from_le_bytes(area.read::<4>(cache::LOOKUP_OFFSET + cache::INDEX + 4 * n)) as usize;
+                let b: cache::Block = area.read_record(cache::META_OFFSET + meta);
+                let own = u64::from(b.start()) <= offset && offset < u64::from(b.code) + u64::from(b.code_size);
+                (b.code_size != 0 && (own || hot(&b, offset)))
+                    .then_some((b, area.base + cache::META_OFFSET + meta + size_of::<cache::Block>()))
+            })?
+        };
         let native = if hot(&b, offset) {
             match b.trampolines().find(|&(_, t)| t == offset) {
                 Some((e, _)) => e - u64::from(b.code),
@@ -324,12 +448,17 @@ fn locate(area: Area, pc: u64, x0: Option<u64>) -> Option<(u64, String)> {
         } else {
             b.rip
         };
-        (b, sites_at, native, base, "")
+        (b, Some(sites_at), native, base, "", false)
     };
-    let sites: Vec<Site> =
-        (0..b.sites_count as usize).map(|i| area.read_record(sites_at + i * size_of::<Site>())).collect();
+    let sites: Vec<Site> = match sites_at {
+        Some(at) => (0..b.sites_count as usize)
+            .map(|i| area.memory.read_record(at + i * size_of::<Site>()))
+            .collect(),
+        None => Vec::new(),
+    };
     let end = base.wrapping_add(u64::from(b.guest_bytes));
-    let block = format!("in the {prefix}block at {base:#x} ({} guest bytes)", b.guest_bytes);
+    let tail_note = if reclaimed_note { " (origin reclaimed across store epoch)" } else { "" };
+    let block = format!("in the {prefix}block at {base:#x} ({} guest bytes){tail_note}", b.guest_bytes);
     let at = |s: &Site| base.wrapping_add(u64::from(s.guest_offset));
     // Check stubs sit after the body (their native offset in the cold tail, their instruction's start in the body): a PC at
     // or past the first one is in the stub it follows, which stands for its instruction with the state before it.
@@ -369,7 +498,7 @@ mod tests {
     fn native_pc_maps_through_the_sites() {
         let memory = Memory::with_size(exec::BACKING_BYTES + (2 << 20)).unwrap();
         let ram = unsafe { GuestRam::new(0, 2 << 20, memory.0 as u64 + exec::BACKING_BYTES as u64) };
-        let area = Area { memory: &memory, vcpu: 0, vcpus: 1, epoch: 0, base: 0, ram };
+        let area = Area { memory: &memory, vcpu: 0, vcpus: 1, epoch: 0, base: 0, ram, store: None, store_offset: 0 };
         let at = cache::LOOKUP_OFFSET + cache::CONTROL;
         let mut control: cache::Control = area.read_record(at);
         control.blocks = 1;
@@ -402,7 +531,7 @@ mod tests {
     fn native_pc_locates_pic_tail_across_regions_and_rejects_wrong_aliases() {
         let memory = Memory::with_size(exec::BACKING_BYTES + (2 << 20)).unwrap();
         let ram = unsafe { GuestRam::new(0, 2 << 20, memory.0 as u64 + exec::BACKING_BYTES as u64) };
-        let area = Area { memory: &memory, vcpu: 0, vcpus: 1, epoch: 0, base: 0, ram };
+        let area = Area { memory: &memory, vcpu: 0, vcpus: 1, epoch: 0, base: 0, ram, store: None, store_offset: 0 };
         let origin_at = 0x40usize;
         let mut origin: cache::Block = unsafe { std::mem::zeroed() };
         origin.rip = 0x5000_0234;
@@ -476,5 +605,89 @@ mod tests {
         assert!(interpreted(&s).unwrap().contains("a device page at linear 0xfee000b0, guest-physical page 0xfee00000"));
         s.stop = exec::stop::HALTED;
         assert_eq!(interpreted(&s), None);
+    }
+
+    #[test]
+    fn locate_shared_store_chunk_step_and_reclaimed_tail() {
+        let store = cache::store::Layout::new(1, 2 << 20);
+        let ram_bytes = 2 << 20;
+        let store_offset = exec::BACKING_BYTES;
+        let ram_offset = store_offset + store.backing_bytes() as usize;
+        let memory = Memory::with_size(ram_offset + ram_bytes).unwrap();
+        let ram = unsafe { GuestRam::new(0, ram_bytes as u64, memory.0 as u64 + ram_offset as u64) };
+        let area = Area {
+            memory: &memory,
+            vcpu: 0,
+            vcpus: 1,
+            epoch: 0,
+            base: 0,
+            ram,
+            store: Some(store),
+            store_offset,
+        };
+        let hdr_off = store_offset + store.lookup_at() as usize;
+        let mut hdr: cache::store::Header = unsafe { std::mem::zeroed() };
+        hdr.regions = store.regions;
+        hdr.guest_pages = store.guest_pages;
+        hdr.epoch = 3;
+        hdr.code_limit = store.code_bytes();
+        hdr.record_limit = store.records_bytes();
+        memory.write_record(hdr_off, hdr);
+
+        // Chunk 0, record 1 at FIRST_RECORD_OFFSET.
+        let rec_off = cache::FIRST_RECORD_OFFSET;
+        let id = (rec_off >> 4) as u32;
+        let mut b: cache::Block = unsafe { std::mem::zeroed() };
+        b.rip = 0x7000;
+        b.code = cache::REGION_HEAD as u32;
+        b.code_size = 0x40;
+        b.sites_count = 1;
+        b.guest_bytes = 8;
+        b.state = cache::BLOCK_READY;
+        b.owner = 0;
+        let rec_mem = store_offset + store.records_at() as usize + rec_off as usize;
+        memory.write_record(rec_mem, b);
+        let mut s: Site = unsafe { std::mem::zeroed() };
+        (s.insn_native_offset, s.native_offset, s.guest_offset, s.kind) = (0x10, 0x18, 2, 0);
+        memory.write_record(rec_mem + size_of::<cache::Block>(), s);
+
+        let ct_off = store_offset + store.records_at() as usize + store.chunks_offset() as usize;
+        memory.write_record(ct_off + std::mem::offset_of!(cache::store::ChunkTable, epoch), 3u64);
+        memory.write_record(ct_off + std::mem::offset_of!(cache::store::ChunkTable, owner), 0u32);
+        memory.write_record(ct_off + std::mem::offset_of!(cache::store::ChunkTable, count), 1u32);
+        memory.write_record(ct_off + std::mem::offset_of!(cache::store::ChunkTable, records), id);
+
+        let pc = cache::store::CODE_VA + u64::from(b.code) + 0x14;
+        let (rip, note) = locate(area, pc, None).unwrap();
+        assert_eq!(rip, 0x7002);
+        assert!(note.starts_with("exact"), "{note}");
+
+        // Reject head alias (`in_region < REGION_HEAD`) and out-of-range PC.
+        assert_eq!(locate(area, cache::store::CODE_VA + cache::DISPATCH as u64, None), None);
+        assert_eq!(locate(area, cache::store::CODE_VA + store.code_end(), None), None);
+
+        // Region 0 STEP bounded to `code_size`.
+        let mut step: cache::Block = unsafe { std::mem::zeroed() };
+        (step.rip, step.code_size, step.flags) = (0x8000, 0x10, cache::STEP);
+        area.write_record(cache::LOOKUP_OFFSET + cache::STEP_RECORD, step);
+        assert_eq!(
+            locate(area, cache::store::CODE_VA + cache::SLOT as u64 + 8, None).map(|(r, _)| r),
+            Some(0x8000)
+        );
+        assert_eq!(locate(area, cache::store::CODE_VA + cache::SLOT as u64 + 0x10, None), None);
+
+        // Reclaimed tail origin across epoch returns approximate tail location with note instead of failing.
+        let mut tail = b;
+        tail.code = cache::TAIL as u32;
+        tail.flags = cache::TAIL_FLAG;
+        area.write_record(cache::LOOKUP_OFFSET + cache::TAIL_RECORD, tail);
+        let mut ctl: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
+        ctl.tail_origin = cache::store::RECORDS_VA + rec_off;
+        ctl.tail_origin_epoch = 2; // stale epoch != hdr.epoch (3)
+        ctl.tail_origin_owner = 0;
+        area.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, ctl);
+        let (t_rip, t_note) = locate(area, cache::store::CODE_VA + cache::TAIL as u64 + 4, None).unwrap();
+        assert_eq!(t_rip, 0x7000);
+        assert!(t_note.contains("origin reclaimed across store epoch"), "{t_note}");
     }
 }

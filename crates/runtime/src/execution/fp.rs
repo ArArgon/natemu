@@ -96,7 +96,9 @@ pub(super) unsafe fn trap(f: *mut NativeFrame, esr: u64, elr: u64, spsr: u64) ->
         let sites = cache::sites(b);
         if let Ok(i) = sites.binary_search_by_key(&at, |site| u64::from(site.native_offset)) {
             let site = sites[i];
-            let word = ((natemu_abi::execution::cache::CODE_WRITE_VA + (elr - cache::CODE_VA)) as *const u32).read_volatile();
+            let Some(word) = cache::readable_word(elr) else {
+                stop_at(0, elr, stop::FP_TRAP)
+            };
             let Some(d) = natemu_abi::tiny::Desc::decode(site.width, site.imm).filter(|d| site.kind == natemu_abi::code_object::kind::FMA && d.meta & 7 == natemu_abi::tiny::FMA) else {
                 stop_at(u64::from(word), at, stop::FP_WORD)
             };
@@ -116,7 +118,9 @@ pub(super) unsafe fn trap(f: *mut NativeFrame, esr: u64, elr: u64, spsr: u64) ->
             resume(s, f, elr + 4, spsr)
         }
         // The word, from the code area's writable alias (the executable one is not readable at EL1's choice of attributes).
-        let word = ((natemu_abi::execution::cache::CODE_WRITE_VA + (elr - cache::CODE_VA)) as *const u32).read_volatile();
+        let Some(word) = cache::readable_word(elr) else {
+            stop_at(0, elr, stop::FP_TRAP)
+        };
         let Some(class) = fptrap::classify(word) else {
             stop_at(u64::from(word), at, stop::FP_WORD)
         };

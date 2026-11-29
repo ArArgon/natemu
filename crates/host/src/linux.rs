@@ -1277,7 +1277,7 @@ impl Prepared {
         let decodes: Vec<std::sync::atomic::AtomicU64> = (0..vcpus).map(|_| Default::default()).collect();
         // Perf chunk 13: one map of fexc's answers for every vCPU.
         let answers = std::sync::OnceLock::new();
-        let body = |v: usize, cpu: &Vcpu, cancelled: &AtomicBool| -> Result<(Stop, u64)> {
+        let body = |v: usize, cpu: &Vcpu, cancelled: &AtomicBool| -> Result<_> {
             // Perf chunk 14: the vCPU thread (`hv_vcpu_run` runs on it) at the user-interactive QoS class, so macOS keeps
             // it on a performance core (default class: 93-99% there at N = 4, `locks` N = 4 4% slower). The fexc servers
             // keep the default class: a vCPU waits for its server's reply, so a lower class only delays the vCPU.
@@ -1331,7 +1331,7 @@ impl Prepared {
                 let _ = ended_first.compare_exchange(usize::MAX, v, SeqCst, SeqCst);
             }
             owners::cancel_owners(cancelled);
-            if let Some(log) = compiler.perf.take() {
+            let perf_pending = compiler.perf.take().map(|log| {
                 let fexc = compiler.finish();
                 let area = backing.vcpu(v);
                 let s: State = area.read_record(exec::STATE_OFFSET);
@@ -1375,21 +1375,9 @@ impl Prepared {
                         &area.read_record(exec::cache::LOOKUP_OFFSET + exec::cache::CONTROL),
                     ),
                 };
-                match log.finish(
-                    end,
-                    fexc,
-                    &area.read_record(exec::perf::OFFSET),
-                    &area.read_record(exec::perf::WAKES_OFFSET),
-                    &execution::k1_stats(area),
-                    &state,
-                ) {
-                    (0, 0) => {}
-                    (failed, dropped) => eprintln!(
-                        "natemu: performance log of vCPU {v}: {failed} failed writes so far, {dropped} request lines past the cap"
-                    ),
-                }
-            }
-            Ok((stop?, compiler.compiles))
+                (log, end, fexc, state)
+            });
+            Ok((stop?, compiler.compiles, perf_pending))
         };
         // Perf chunk 14: with the log on, every 5 ms each vCPU's resident time so far by bucket (the current one counted to
         // now; zero without a `perf` resident): `snap NS` and `perf::BUCKETS` ns values per vCPU; then `snapc NS`, its CR3
@@ -1517,8 +1505,34 @@ impl Prepared {
         if supervision.outputs.first().is_none_or(Option::is_none) {
             return Err("vCPU without a result".into());
         }
+        let each = supervision
+            .outputs
+            .into_iter()
+            .enumerate()
+            .map(|(v, out)| {
+                out.map(|(stop, compiles, perf_pending)| {
+                    if let Some((log, end, fexc, state)) = perf_pending {
+                        let area = backing.vcpu(v);
+                        match log.finish(
+                            end,
+                            fexc,
+                            &area.read_record(exec::perf::OFFSET),
+                            &area.read_record(exec::perf::WAKES_OFFSET),
+                            &execution::k1_stats(area),
+                            &state,
+                        ) {
+                            (0, 0) => {}
+                            (failed, dropped) => eprintln!(
+                                "natemu: performance log of vCPU {v}: {failed} failed writes so far, {dropped} request lines past the cap"
+                            ),
+                        }
+                    }
+                    (stop, compiles)
+                })
+            })
+            .collect();
         Ok(Outcome {
-            each: supervision.outputs,
+            each,
             ended_first: ended_first.load(SeqCst),
             decodes: decodes.iter().map(|d| d.load(SeqCst)).collect(),
         })

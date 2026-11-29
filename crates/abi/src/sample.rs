@@ -490,7 +490,7 @@ impl Stretches {
 /// was in generated code, at a place this interrupt cannot see ([`EL0_UNKNOWN`]).
 pub fn record(rung: u64, st: &Stretches, t0: u64, flushes: u64, elr: u64, x0: u64, d0: u64, p: &impl Places) -> Sample {
     use crate::execution::cache::{
-        CODE_VA, DISPATCH_BYTES, DISPATCH_SLOT_BYTES, DISPATCH_VA, HEAD_BYTES, NO_CONTEXT,
+        CODE_VA, DISPATCH_BYTES, DISPATCH_SLOT_BYTES, DISPATCH_VA, HEAD_BYTES, NO_CONTEXT, store,
     };
     let since = |from: u64| t0.saturating_sub(from).min(u32::MAX as u64) as u32;
     let mut s = Sample { time: rung, ..Sample::default() };
@@ -510,10 +510,14 @@ pub fn record(rung: u64, st: &Stretches, t0: u64, flushes: u64, elr: u64, x0: u6
     // (Code in the head runs at any region's alias of it: placed as at region 0's.)
     let elr = crate::execution::cache::head_pc(elr);
     let x = elr.wrapping_sub(CODE_VA);
-    if x >= crate::execution::cache::ROW_BYTES {
+    let store_x = elr.wrapping_sub(store::CODE_VA);
+    let in_private = x < crate::execution::cache::ROW_BYTES;
+    let in_store = store_x < store::ROW_BYTES;
+    if !in_private && !in_store {
         (s.place, s.frame) = (OUTSIDE, x as u32);
         return s;
     }
+    let row_off = if in_private { x } else { store_x };
     if (DISPATCH_VA..DISPATCH_VA + DISPATCH_BYTES as u64).contains(&elr) {
         (s.place, s.at, s.rip) = (DISPATCH, (elr - DISPATCH_VA) as u16, x0);
         // Slot 0 (the dispatcher itself) serves every context without a slot: the target's context is not known there.
@@ -533,7 +537,7 @@ pub fn record(rung: u64, st: &Stretches, t0: u64, flushes: u64, elr: u64, x0: u6
     let probe = crate::execution::probe::at(elr).is_some();
     let pc = crate::execution::probe::returns_to(elr, x0, d0);
     let Some(b) = p.block(pc) else {
-        (s.place, s.frame) = (if x < HEAD_BYTES as u64 { HEAD } else { NO_BLOCK }, x as u32);
+        (s.place, s.frame) = (if in_private && x < HEAD_BYTES as u64 { HEAD } else { NO_BLOCK }, row_off as u32);
         return s;
     };
     s.place = if probe {

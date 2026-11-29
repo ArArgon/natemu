@@ -13,7 +13,10 @@
 //!
 //! Every shared word is read and written with `SeqCst`: the arguments of the plan are store-load (Dekker) pairs, which no
 //! weaker ordering keeps.
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
+use core::sync::atomic::{
+    AtomicU32, AtomicU64,
+    Ordering::{Acquire, SeqCst},
+};
 
 /// `b` (any offset).
 const fn is_b(w: u32) -> bool {
@@ -152,6 +155,55 @@ impl Table<'_> {
                 match at.compare_exchange(s, new, SeqCst, SeqCst) {
                     Ok(_) => return Published::Here,
                     Err(now) => s = now, // lost: look at what is there now
+                }
+            }
+        }
+        Published::Full
+    }
+    /// S4a: capped [`Self::publish`], reserving a `l2_live` permit before claiming a non-current slot and refunding
+    /// on CAS contention so `l2_live` never exceeds `l2_limit`.
+    pub fn publish_capped(
+        &self,
+        hash: u64,
+        record: u32,
+        l2_live: &AtomicU64,
+        l2_limit: u64,
+        mut probe: impl FnMut(u32) -> Probe,
+    ) -> Published {
+        let new = slot(record, self.epoch, tag_of(hash));
+        for i in 0..self.window {
+            let at = self.at(hash, i);
+            let mut s = at.load(SeqCst);
+            loop {
+                let mut reserved = false;
+                if self.current(s) {
+                    match probe(slot_record(s)) {
+                        Probe::Match if slot_tag(s) == tag_of(hash) => {
+                            return Published::Adopt(slot_record(s));
+                        }
+                        Probe::Match | Probe::Other => break, // next slot
+                        Probe::Dead => {}
+                    }
+                } else {
+                    loop {
+                        let cur = l2_live.load(Acquire);
+                        if cur >= l2_limit {
+                            return Published::Full;
+                        }
+                        if l2_live.compare_exchange_weak(cur, cur + 1, SeqCst, Acquire).is_ok() {
+                            reserved = true;
+                            break;
+                        }
+                    }
+                }
+                match at.compare_exchange(s, new, SeqCst, SeqCst) {
+                    Ok(_) => return Published::Here,
+                    Err(now) => {
+                        if reserved {
+                            l2_live.fetch_sub(1, SeqCst);
+                        }
+                        s = now; // lost: look at what is there now
+                    }
                 }
             }
         }

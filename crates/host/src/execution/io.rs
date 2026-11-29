@@ -104,12 +104,73 @@ fn table_page(memory: &Memory, page: u64) -> bool {
     word.load(SeqCst) & bit != 0
 }
 
+/// Atomically bumps `store::PAGE_GENS[page]` (saturating at `GEN_ROLLED`).
+/// Returns `true` if `GEN_ROLLED` was reached (sets `Header::gen_wrapped = 1` so `host_flush` resets it).
+pub(super) fn store_bump_gen(
+    memory: &Memory,
+    store_offset: usize,
+    store: cache::store::Layout,
+    page: usize,
+) -> bool {
+    if page as u64 >= store.guest_pages {
+        return false;
+    }
+    let hdr_off = store_offset + store.lookup_at() as usize;
+    let gen_off = hdr_off + store.generations_offset() as usize + page * 4;
+    if hdr_off + size_of::<cache::store::Header>() > memory.1 || gen_off + 4 > memory.1 {
+        return false;
+    }
+    let regions = memory_u64(
+        memory,
+        hdr_off + offset_of!(cache::store::Header, regions),
+    )
+    .load(SeqCst);
+    if regions == 0 {
+        return false;
+    }
+    // SAFETY: `gen_off + 4 <= memory.1`, 4-byte aligned (`store::PAGE_GENS` is 2 MiB aligned).
+    let atom = unsafe { AtomicU32::from_ptr(memory.0.add(gen_off).cast()) };
+    let wrapped = memory_u64(
+        memory,
+        hdr_off + offset_of!(cache::store::Header, gen_wrapped),
+    );
+    let mut cur = atom.load(SeqCst);
+    loop {
+        if cur == cache::store::GEN_ROLLED {
+            wrapped.store(1, SeqCst);
+            return true;
+        }
+        let next = cur + 1;
+        match atom.compare_exchange_weak(cur, next, SeqCst, SeqCst) {
+            Ok(_) => {
+                if next == cache::store::GEN_ROLLED {
+                    wrapped.store(1, SeqCst);
+                    return true;
+                }
+                return false;
+            }
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
 /// Called only inside a granted window, before any RAM mutation. All residents are parked:
 /// their code-page marks cannot grow until release. Mirror the resident's written/post protocol;
 /// an already-cleared mark may have an older pending invalidation, which these ORs preserve.
-fn invalidate_page(memory: &Memory, page: usize, n: usize) {
-    post_page(memory, page, clear_marks(memory, page), n);
+fn invalidate_page(
+    memory: &Memory,
+    store: Option<(usize, cache::store::Layout)>,
+    page: usize,
+    n: usize,
+) -> bool {
+    let peers = clear_marks(memory, page);
+    if peers == 0 {
+        return false;
+    }
+    let rolled = store.is_some_and(|(off, layout)| store_bump_gen(memory, off, layout, page));
+    post_page(memory, page, peers, n);
     // No kick: every participant is parked and drains before resuming guest access.
+    rolled
 }
 
 /// Clears every vCPU's code mark for `page` at once; returns the vCPUs that had one. The common
@@ -599,13 +660,16 @@ impl Backing {
         unsafe { std::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
         let counters = &self.io_counts;
         counters.granted.fetch_add(1, Relaxed);
+        let mut gen_rolled = false;
         if spans.iter().any(|span| span.write) {
             counters.writes.fetch_add(1, Relaxed);
-            if self.invalidate_written_with(spans, epoch, !flush) {
+            let (tables, rolled) = self.invalidate_written_with(spans, epoch, !flush);
+            if tables {
                 counters.table_writes.fetch_add(1, Relaxed);
             }
+            gen_rolled = rolled;
         }
-        flush_guard.armed = flush;
+        flush_guard.armed = flush || gen_rolled;
         // SAFETY: the complete installed-RAM ranges were checked in `resolve`; all residents have
         // completed their accesses and are parked.
         unsafe { copy_spans(spans) };
@@ -712,7 +776,9 @@ impl Backing {
         }
         counters.windowless.fetch_add(1, Relaxed);
         let mut posted = Vec::new();
-        self.post_written(&pages, &mut posted, &mut kick, true)?;
+        if self.post_written(&pages, &mut posted, &mut kick, true)? {
+            return self.window_with_flush(&spans, deadline, None, true, |v, a| kick(v, as_window(a)));
+        }
         point(cache::io_test::AFTER_PRECHECK);
         let (body, publication) = spans.split_at(body);
         // SAFETY (both copies): installed-RAM ranges were checked in `resolve`. vCPUs run: the
@@ -724,7 +790,9 @@ impl Backing {
         // after its mark was cleared) may have compiled torn bytes; it is posted like the rest.
         fence(SeqCst);
         let before = posted.len();
-        self.post_written(&written_pages(body), &mut posted, &mut kick, false)?;
+        if self.post_written(&written_pages(body), &mut posted, &mut kick, false)? {
+            return self.window_with_flush(publication, deadline, None, true, |v, a| kick(v, as_window(a)));
+        }
         counters
             .recheck_holders
             .fetch_add((posted.len() - before) as u64, Relaxed);
@@ -772,11 +840,32 @@ impl Backing {
         posted: &mut Vec<(usize, usize)>,
         kick: &mut impl FnMut(usize, Peer) -> Result<bool>,
         owed: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut ring: cache::CpuMask = 0;
+        let mut rolled = false;
         for &page in pages {
             let page = page as usize;
-            let mut peers = clear_marks(&self.memory, page);
+            let mut peers = if owed {
+                let p = clear_marks(&self.memory, page);
+                if p != 0
+                    && let Some(store) = self.store
+                    && store_bump_gen(&self.memory, self.store_offset, store, page)
+                {
+                    rolled = true;
+                }
+                p
+            } else {
+                // R4 post-copy recheck: bump `store::PAGE_GENS` BEFORE `clear_marks` when peers != 0.
+                let (index, shift) = cache::mask_location(page);
+                let word = global_u64(&self.memory, cache::CODE_PAGES + index * 8).load(SeqCst);
+                if cache::mask_peers(word, shift) != 0
+                    && let Some(store) = self.store
+                    && store_bump_gen(&self.memory, self.store_offset, store, page)
+                {
+                    rolled = true;
+                }
+                clear_marks(&self.memory, page)
+            };
             if peers != 0 {
                 post_page(&self.memory, page, peers, self.n);
             }
@@ -799,7 +888,7 @@ impl Backing {
                 kick(v, Peer::Ring)?;
             }
         }
-        Ok(())
+        Ok(rolled)
     }
 
     /// Wait until every posted vCPU has drained its post, is halted (it drains when it withdraws,
@@ -916,8 +1005,10 @@ impl Backing {
     /// derived from the old bytes survives, and a later walk of the page marks it again before
     /// reading it. A page the guest recycled from a page table into an I/O buffer then costs one
     /// window, not one per write.
-    fn invalidate_written_with(&self, spans: &[Span], epoch: u64, post_pages: bool) -> bool {
+    fn invalidate_written_with(&self, spans: &[Span], epoch: u64, post_pages: bool) -> (bool, bool) {
         let mut tables = false;
+        let mut rolled = false;
+        let store = self.store.map(|s| (self.store_offset, s));
         for span in spans.iter().filter(|span| span.write) {
             // Nonempty installed-RAM spans were checked for overflow in `resolve`. At most
             // MAX_BYTES/4096 + 2*MAX_SPANS page visits, including repeated pages.
@@ -930,12 +1021,12 @@ impl Backing {
                     marks.fetch_and(!bit, SeqCst);
                     tables = true;
                 }
-                if post_pages {
-                    invalidate_page(&self.memory, page as usize, self.n);
+                if post_pages && invalidate_page(&self.memory, store, page as usize, self.n) {
+                    rolled = true;
                 }
             }
         }
-        tables
+        (tables, rolled)
     }
 }
 

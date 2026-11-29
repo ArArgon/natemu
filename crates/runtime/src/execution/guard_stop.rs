@@ -113,7 +113,7 @@ pub(super) fn entry(s: &mut State, f: &mut NativeFrame, code_id: Option<u32>) ->
         return None;
     }
     let count = c.blocks as usize;
-    if owner == trigger && code_ref().number as usize + 1 == count {
+    if owner == trigger && cache::id_of(code_ref()) == c.last_placed_id {
         return None;
     }
     let Some(n) = count.checked_sub(3) else {
@@ -159,7 +159,7 @@ pub(super) fn entry(s: &mut State, f: &mut NativeFrame, code_id: Option<u32>) ->
     let pc = if word == BODY { b.entry() } else { b.guard_entry() + word * 4 };
     let offset = pc - CODE_VA;
     let hint = cache::control().pc_hints[(offset >> 2) as usize % PC_HINTS];
-    if hint == b.number {
+    if hint == cache::id_of(b) {
         fail(s, 7, pc, u64::from(hint));
     }
     let original = cache::word(offset);

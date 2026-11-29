@@ -318,6 +318,31 @@ fn lookup_with_walks(
 unsafe fn find(s: &mut State) -> Option<(&'static Block, u32)> {
     unsafe { find_from(s, false, None) }
 }
+const MAX_STORE_FLUSH_RETRIES: u32 = 4;
+fn handle_store_full(s: &mut State, full_retries: &mut u32, preclaim: u8) -> bool {
+    if cache::store_regions() == 0 {
+        if *full_retries != 0 {
+            halt(s, stop::BAD_REPLY);
+        }
+        cache::control().capacity_flushes += 1;
+        flush(s);
+        *full_retries = 1;
+        return true;
+    }
+    cache::control().store_full_retries += 1;
+    if *full_retries < MAX_STORE_FLUSH_RETRIES {
+        if *full_retries == 0 {
+            cache::control().capacity_flushes += 1;
+        } else {
+            cache::control().store_contended_retries += 1;
+        }
+        flush_with_preclaim(s, if *full_retries >= 1 { preclaim } else { 0 });
+        *full_retries += 1;
+        return true;
+    }
+    cache::control().store_full_fallbacks += 1;
+    false
+}
 /// [`find`]; `after_system`: the search goes on right after a system instruction run outside it ([`sys_fast`]), so a
 /// system instruction found first is counted as chained (`perf`), as `find` counts it.
 unsafe fn find_from(
@@ -325,7 +350,7 @@ unsafe fn find_from(
     after_system: bool,
     mut carry_walks: Option<(u64, u64, u64, u64, u64, u64, WalkCache)>,
 ) -> Option<(&'static Block, u32)> {
-    let mut flushed = false;
+    let mut full_retries: u32 = 0;
     #[cfg(feature = "perf")]
     let mut chained = after_system;
     #[cfg(not(feature = "perf"))]
@@ -470,14 +495,18 @@ unsafe fn find_from(
                     }
                     ReuseOutcome::Stale => return None,
                     ReuseOutcome::Flushed => continue,
+                    ReuseOutcome::TooBig => halt(s, stop::BAD_REPLY),
                     ReuseOutcome::Full => {
-                        if flushed {
-                            halt(s, stop::BAD_REPLY)
+                        if handle_store_full(s, &mut full_retries, 1) {
+                            continue;
                         }
-                        cache::control().capacity_flushes += 1;
-                        flush(s);
-                        flushed = true;
-                        continue;
+                        match unsafe { step_here(s) } {
+                            Some(block) => return Some((block, 0)),
+                            None => {
+                                full_retries = 0;
+                                continue;
+                            }
+                        }
                     }
                     ReuseOutcome::Ask(Reply::Block(h)) => {
                         if s.generation != missed {
@@ -515,14 +544,18 @@ unsafe fn find_from(
                         match outcome {
                             cache::PlaceOutcome::Ready(block) => (block, block_walked),
                             cache::PlaceOutcome::Stale | cache::PlaceOutcome::Flushed => return None,
+                            cache::PlaceOutcome::TooBig => halt(s, stop::BAD_REPLY),
                             cache::PlaceOutcome::Full => {
-                                if flushed {
-                                    halt(s, stop::BAD_REPLY)
+                                if handle_store_full(s, &mut full_retries, 1) {
+                                    continue;
                                 }
-                                cache::control().capacity_flushes += 1;
-                                flush(s);
-                                flushed = true;
-                                continue;
+                                match unsafe { step_here(s) } {
+                                    Some(block) => return Some((block, 0)),
+                                    None => {
+                                        full_retries = 0;
+                                        continue;
+                                    }
+                                }
                             }
                         }
                     }
@@ -559,26 +592,32 @@ unsafe fn find_from(
                                 cache::PlaceOutcome::Stale | cache::PlaceOutcome::Flushed => {
                                     return None;
                                 }
+                                cache::PlaceOutcome::TooBig => halt(s, stop::BAD_REPLY),
                                 cache::PlaceOutcome::Full => {
-                                    if flushed {
-                                        halt(s, stop::BAD_REPLY)
+                                    if handle_store_full(s, &mut full_retries, 2) {
+                                        continue;
                                     }
-                                    cache::control().capacity_flushes += 1;
-                                    flush(s);
-                                    flushed = true;
-                                    continue;
+                                    match unsafe { step_here(s) } {
+                                        Some(block) => return Some((block, 0)),
+                                        None => {
+                                            full_retries = 0;
+                                            continue;
+                                        }
+                                    }
                                 }
                             }
                         } else {
                             take_invalidations(s);
                             let fetch_gen = cache::control().fetch_gen;
                             if s.generation != missed
-                                || cache::control().gen_wrapped != 0
+                                || cache::gen_wrapped() != 0
                                 || s.source_gpa.iter().enumerate().any(|(k, &g)| {
-                                    g != u64::MAX
-                                        && cache::page_gen(g)
-                                            .load(core::sync::atomic::Ordering::Acquire)
-                                            != fetch_gen[k]
+                                    if g == u64::MAX {
+                                        return false;
+                                    }
+                                    let cur = cache::page_gen(g)
+                                        .load(core::sync::atomic::Ordering::Acquire);
+                                    cur == area::store::GEN_ROLLED || cur != fetch_gen[k]
                                 })
                             {
                                 return None;
@@ -704,7 +743,7 @@ fn first_test_fires(block: &Block) -> bool {
         return false;
     }
     let code = cache::code_of(block);
-    let word = |o: u32| unsafe { ((code.code_va() + u64::from(o)) as *const u32).read() };
+    let word = |o: u32| unsafe { ((cache::block_code_va(code) + u64::from(o)) as *const u32).read() };
     cache::sites(code).iter().filter(|x| x.guest_offset == 0).any(|x| match x.kind {
         // SAFETY: the frame page is mapped EL1 read/write at FRAME_VA; the byte lies inside it.
         object::kind::DENORM => unsafe { (FRAME_VA as *const u8).add(frame::DE_PENDING as usize).read_volatile() != 0 },
@@ -893,10 +932,27 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
         completed(&mut s);
         // The exit's RIP must be one of the block's link targets (its `svc #LINK` follows that target's move).
         let target = |b: &Block| b.links.iter().any(|p| p.offset != 0 && moved(b, p) == exit);
+        let is_store = cache::store_regions() != 0;
         let source = match ran {
             Some(b) if b.flags & cache::STEP != 0 && target(b) => None,
-            Some(b) if b.flags & cache::DEAD == 0 && target(b) && s.cpu.rip != exit => None,
-            Some(b) if b.flags & cache::DEAD == 0 && target(b) => Some(cache::id_of(b)),
+            Some(b)
+                if is_store
+                    && cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD) != 0
+                    && target(b) =>
+            {
+                if s.cpu.rip != exit {
+                    None
+                } else if cache::is_dead(b) {
+                    s.stale_links += 1;
+                    None
+                } else {
+                    Some(cache::id_of(b))
+                }
+            }
+            Some(b) if !is_store && b.flags & cache::DEAD == 0 && target(b) && s.cpu.rip != exit => {
+                None
+            }
+            Some(b) if !is_store && b.flags & cache::DEAD == 0 && target(b) => Some(cache::id_of(b)),
             _ => {
                 s.native = [0, 0, elr];
                 halt(&s, stop::BAD_LINK)
@@ -921,9 +977,10 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
         let target_id = (target_flags & cache::STEP == 0).then(|| cache::id_of(target));
         match source {
             // Flushed, or its page invalidated (queued), while the target was found.
-            Some(src) if s.generation != generation || cache::block_by_id(src).flags & cache::DEAD != 0 => {
+            Some(src) if s.generation != generation || cache::is_dead(cache::block_by_id(src)) => {
                 s.stale_links += 1
             }
+            Some(_) if is_store => {}
             Some(_) if s.cpu.rip != exit => {}
             Some(_) if target_flags & cache::STEP != 0 => {}
             Some(_) if at_breakpoint(&s.cpu, s.cpu.rip) => {}
@@ -1037,7 +1094,8 @@ unsafe fn sys_fast(frame: &NativeFrame, elr: u64) {
         || cache::pending_or_barrier(s.vcpus as usize)
         || io_pending(s)
         || lapic::due()
-        || ran.flags & (cache::STEP | cache::DEAD) != 0
+        || ran.flags & cache::STEP != 0
+        || cache::is_dead(ran)
         || ran.rep_exit(u64::from(point.offset))
     {
         return declined(s, rip, SysFastDecline::Boundary);
@@ -1259,11 +1317,15 @@ unsafe fn miss_fast(frame: &NativeFrame) {
     if target.flags & cache::STEP != 0 {
         return decline_fast(fast_decline::STEP);
     }
+    if cache::store_regions() != 0 && target.owner != s.vcpu as u32 {
+        cache::control().foreign_entries += 1;
+        halt(s, stop::BAD_STOP);
+    }
     let target_id = cache::id_of(target);
     let target_entry = if target.flags & cache::GUARDED != 0 {
-        target.entry()
+        cache::block_entry(target)
     } else {
-        cache::code_of(target).full_entry()
+        cache::block_full_entry(cache::code_of(target))
     };
     s.cpu.rflags &= !RFLAGS_RF;
     cache::control().rf_entry_pc = 0;
@@ -1433,7 +1495,7 @@ unsafe fn after_system(
     let mut s = unsafe { load() };
     let found = unsafe { find_from(&mut s, true, walks) };
     // As `linker` counts them: a target killed as it was placed (stepped), or the exit's block gone meanwhile.
-    if ran.is_some_and(|id| found.is_none() || s.generation != generation || cache::block_by_id(id).flags & cache::DEAD != 0) {
+    if ran.is_some_and(|id| found.is_none() || s.generation != generation || cache::is_dead(cache::block_by_id(id))) {
         s.stale_links += 1;
     }
     match found {
@@ -1567,6 +1629,7 @@ enum ReuseOutcome {
     Stale,
     Flushed,
     Full,
+    TooBig,
     Ask(Reply),
 }
 
@@ -1589,6 +1652,20 @@ unsafe fn request_with_walks(s: &mut State, kind: u64, walks: &mut WalkCache) ->
         *walks = WalkCache::new();
     }
 }
+fn sample_fetch_gen(s: &mut State, gpa: u64, is_second: bool) -> u32 {
+    let mut g = cache::page_gen(gpa).load(core::sync::atomic::Ordering::Acquire);
+    while g == area::store::GEN_ROLLED {
+        flush(s);
+        if is_second && s.fetch[0] != u64::MAX {
+            mark(s, s.fetch[0]);
+            cache::control().fetch_gen[0] =
+                cache::page_gen(s.fetch[0]).load(core::sync::atomic::Ordering::Acquire);
+        }
+        mark(s, gpa);
+        g = cache::page_gen(gpa).load(core::sync::atomic::Ordering::Acquire);
+    }
+    g
+}
 fn apply_first(s: &mut State, block: bool, walks: &mut WalkCache) -> u64 {
     (s.fetch, s.fetch_fault) = ([u64::MAX; 2], [fetch::NONE; 3]);
     {
@@ -1605,8 +1682,7 @@ fn apply_first(s: &mut State, block: bool, walks: &mut WalkCache) -> u64 {
                 s.fetch[0] = gpa;
                 if block {
                     mark(s, gpa);
-                    cache::control().fetch_gen[0] =
-                        cache::page_gen(gpa).load(core::sync::atomic::Ordering::Acquire);
+                    cache::control().fetch_gen[0] = sample_fetch_gen(s, gpa, false);
                 }
                 split_wait(s, &[gpa]);
                 if !block {
@@ -1628,8 +1704,7 @@ fn apply_second(s: &mut State, va: u64, block: bool, walks: &mut WalkCache) -> u
             s.fetch[1] = gpa;
             if block {
                 mark(s, gpa);
-                cache::control().fetch_gen[1] =
-                    cache::page_gen(gpa).load(core::sync::atomic::Ordering::Acquire);
+                cache::control().fetch_gen[1] = sample_fetch_gen(s, gpa, true);
             }
             split_wait(s, &[gpa]);
             if !block {
@@ -1859,7 +1934,7 @@ unsafe fn reused(
                 || page_fenced([s.stop_at, s.stop_at.wrapping_add(1)]);
             let need_share = !limited
                 && b.flags & cache::TRANSLATION == 0
-                && b.flags & cache::UNSHAREABLE == 0
+                && !cache::is_unshareable(b)
                 && walk & cache::WALK_GLOBAL == 0
                 && cache::shares(b.context);
             let already_translation = !limited && b.flags & cache::TRANSLATION != 0;
@@ -1868,7 +1943,9 @@ unsafe fn reused(
             } else if need_share {
                 match cache::share(s, None, b_id, walk & cache::WALK_GLOBAL != 0) {
                     cache::ShareOutcome::Ready(t_id) => Some(t_id),
-                    cache::ShareOutcome::Ineligible | cache::ShareOutcome::Full => None,
+                    cache::ShareOutcome::Ineligible
+                    | cache::ShareOutcome::Full
+                    | cache::ShareOutcome::TooBig => None,
                     cache::ShareOutcome::Stale => {
                         unwalk(s);
                         crate::perf::leave(p);
@@ -1920,6 +1997,10 @@ unsafe fn reused(
                     crate::perf::leave(p);
                     return ReuseOutcome::Full;
                 }
+                Ok(cache::PlaceOutcome::TooBig) => {
+                    crate::perf::leave(p);
+                    return ReuseOutcome::TooBig;
+                }
                 Err(kind) => Some(kind),
             }
         };
@@ -1934,6 +2015,7 @@ unsafe fn reused(
         Some(cache::PlaceOutcome::Stale) => ReuseOutcome::Stale,
         Some(cache::PlaceOutcome::Flushed) => ReuseOutcome::Flushed,
         Some(cache::PlaceOutcome::Full) => ReuseOutcome::Full,
+        Some(cache::PlaceOutcome::TooBig) => ReuseOutcome::TooBig,
         None => ReuseOutcome::Ask(
             match unsafe { try_ask_with_walks(s, REQUEST_TRANSLATE, walks, [0; 2]) } {
                 Some(reply) => reply,
@@ -2214,7 +2296,7 @@ unsafe fn checked(s: &mut State, target: CheckedTarget) -> bool {
     let same = match reply {
         Reply::Block(h) => {
             let code = |k: u64| unsafe {
-                ((natemu_abi::execution::cache::CODE_WRITE_VA + u64::from(t.code) + 4 * k)
+                ((cache::code_write_va() + u64::from(t.code) + 4 * k)
                     as *const u32)
                     .read_volatile()
             };
@@ -2312,7 +2394,7 @@ unsafe fn checked(s: &mut State, target: CheckedTarget) -> bool {
             }
             let code_same = if pic {
                 // (The translation's code as its link points were admitted: links may have patched it since.)
-                let at = natemu_abi::execution::cache::CODE_WRITE_VA + u64::from(t.code);
+                let at = cache::code_write_va() + u64::from(t.code);
                 let and = unsafe { ((at - 4) as *const u32).read_volatile() };
                 and == natemu_abi::pic::AND_PAGE
                     && cache::placed_size(&h) == t.code_size
@@ -2330,8 +2412,24 @@ unsafe fn checked(s: &mut State, target: CheckedTarget) -> bool {
                 // (M2 reuse: a split block's run end returns to its hot copy, [`cache::run_return`]: the one word the
                 // resident changed, compared as the word it stands for.)
                 let run = cache::run_return(t);
+                let is_store = cache::store_regions() != 0;
+                let mut svc_slots = [(u64::MAX, 0u32); natemu_abi::execution::MAX_LINK_POINTS];
+                if is_store {
+                    for (idx, p) in copy.links.iter().enumerate().filter(|(_, p)| p.offset != 0) {
+                        let svc_off = cache::svc_slot(t, p);
+                        svc_slots[idx] = (svc_off, cache::expected_d12_word(t, p, svc_off));
+                    }
+                }
                 (0..u64::from(cache::placed_size(&h)) / 4).all(|k| {
+                    let d12_ok = is_store
+                        && svc_slots
+                            .iter()
+                            .find(|&&(off, _)| off == 4 * k)
+                            .is_some_and(|&(_, w)| {
+                                staged(k) == natemu_abi::pic::SVC_LINK && code(k) == w
+                            });
                     (t.dispatch_exit != 0 && 4 * k == u64::from(t.dispatch_exit))
+                        || d12_ok
                         || code(k) == staged(k)
                         // (a probing split stub's branch, pointed at its shared probe: admitted as the placeholder)
                         || (staged(k) == DISPATCH_PLACEHOLDER && cache::probe_branch(u64::from(t.code) + 4 * k))
@@ -2595,27 +2693,31 @@ pub(crate) fn take_invalidations(s: &mut State) {
     let Some(pending) = cache::drain() else {
         halt(s, stop::BAD_LINK)
     };
-    let barrier_e = if cache::is_away() {
-        None
+    let (barrier_e, wrapped) = if cache::is_away() {
+        (None, 0)
     } else {
         let vcpus = s.vcpus as usize;
         let seen = cache::control().barrier_epoch;
-        cache::store_barrier(vcpus).and_then(|b| b.pending(seen))
+        (
+            cache::store_barrier(vcpus).and_then(|b| b.pending(seen)),
+            cache::gen_wrapped(),
+        )
     };
-    finish_invalidations(s, pending, barrier_e);
+    let force_flush = pending & cache::FLUSH != 0 || wrapped != 0;
+    finish_invalidations(s, pending, barrier_e, force_flush);
 }
 /// The page cuts in `cache::drain` leave records in place. A full flush here retires them.
 /// Serves already-drained `SHADOWS | DROPS` first, then `PAGES`, then barrier/flush.
-fn finish_invalidations(s: &mut State, pending: u64, barrier_e: Option<u64>) {
+fn finish_invalidations(s: &mut State, pending: u64, barrier_e: Option<u64>, force_flush: bool) {
     serve_peers(s, pending & (cache::SHADOWS | cache::DROPS));
     if pending & cache::PAGES != 0 {
         s.invalidations += 1;
     }
     if cache::is_away() {
-        if pending & cache::FLUSH != 0 || cache::control().gen_wrapped != 0 {
+        if force_flush {
             local_flush(s);
         }
-    } else if pending & cache::FLUSH != 0 || cache::control().gen_wrapped != 0 {
+    } else if force_flush {
         flush(s);
     } else if let Some(e) = barrier_e {
         peer_flush(s, e);
@@ -2655,6 +2757,10 @@ pub(crate) fn peer_flush(s: &mut State, e: u64) {
 }
 /// Drops every block (capacity, or an invalidation request), coordinating across active vCPUs via `Barrier` when `store_regions != 0`.
 fn flush(s: &mut State) {
+    flush_with_preclaim(s, 0);
+}
+/// Drops every block (`preclaim`: 0 = none, 1 = code+record, 2 = sys record on barrier win).
+fn flush_with_preclaim(s: &mut State, preclaim: u8) {
     let vcpus = s.vcpus as usize;
     if cache::is_away() || cache::control().store_regions == 0 {
         local_flush(s);
@@ -2688,6 +2794,7 @@ fn flush(s: &mut State) {
                 serve_in_barrier(s);
                 core::hint::spin_loop();
             }
+            cache::reclaim_store_stopped(preclaim);
             b.release(e);
             return;
         }
@@ -2882,9 +2989,13 @@ unsafe fn try_enter(s: &mut State, target_id: Option<u32>) {
     let (is_step, code_id, mut pc) = {
         let block = cache::block_or_step(target_id.unwrap_or(u32::MAX));
         let is_step = block.flags & cache::STEP != 0;
+        if !is_step && cache::store_regions() != 0 && block.owner != s.vcpu as u32 {
+            cache::control().foreign_entries += 1;
+            halt(s, stop::BAD_STOP);
+        }
         let code = cache::code_of(block);
         let code_id = (!is_step).then(|| cache::id_of(code));
-        (is_step, code_id, code.entry())
+        (is_step, code_id, cache::block_entry(code))
     };
     s.shadow_entry = if shadowed { pc } else { 0 };
     (s.cpu.mov_ss, s.sti_shadow) = (0, 0);
@@ -3071,8 +3182,8 @@ unsafe fn try_enter(s: &mut State, target_id: Option<u32>) {
         // next resident entry zeroes it again, [`returned`]). (Frame-keyed plan step 1b: the RIP entered at, `find`'s: a
         // shared translation entered with no record does not say it.)
         match test {
-            cache::PIC_TEST_AND => (f.x[0], pc) = (s.cpu.rip, code.full_entry()),
-            cache::PIC_TEST_STR => (f.x[0], pc) = (s.cpu.rip & !0xfff, code.code_va()),
+            cache::PIC_TEST_AND => (f.x[0], pc) = (s.cpu.rip, cache::block_full_entry(code)),
+            cache::PIC_TEST_STR => (f.x[0], pc) = (s.cpu.rip & !0xfff, cache::block_code_va(code)),
             _ => {}
         }
         if matches!(
@@ -3086,7 +3197,7 @@ unsafe fn try_enter(s: &mut State, target_id: Option<u32>) {
     // whose `svc` words alone stop, [`cache::tail`].)
     if cache::control().pic_test == cache::PIC_TEST_SVC && s.blocks % 2 == 0 {
         if let Some(t) = cache::tail(code, false) {
-            pc = t.code_va() + cache::native_offset(code, pc);
+            pc = cache::block_code_va(t) + cache::native_offset(code, pc);
             s.stop_wanted = 1;
         }
     }
@@ -3234,8 +3345,7 @@ pub unsafe fn returned(frame_ptr: *mut NativeFrame, kind: u64, esr: u64, far: u6
                 linker(frame, elr)
             }
             svc::MISS if head == miss => {
-                // (The store's test hook alone enters the store's row.)
-                if elr.wrapping_sub(cache::store::CODE_VA) < cache::store::ROW_BYTES {
+                if cache::control().store_test_armed != 0 {
                     cache::store_test_missed(elr, &mut (*frame_ptr).x[0]);
                 }
                 let frame = &*frame_ptr;
@@ -3402,7 +3512,7 @@ unsafe fn resume_boundary(
         taken(&mut s);
         if is_dispatch {
             s.stops_dispatch += 1;
-            if elr >= cache::CODE_VA + area::REGION_BYTES {
+            if elr >= cache::exec_code_va() + area::REGION_BYTES {
                 cache::control().irq_dispatch_sample = [elr, s.cpu.rip, s.stops_dispatch];
             }
         } else {
@@ -3413,8 +3523,11 @@ unsafe fn resume_boundary(
 }
 /// Target guest RIP for an entry stop at `elr` in `b`, plus the PIC entry slot index (`0..=2`) if `b` is shared.
 fn entered_rip(frame: &NativeFrame, b: &Block, elr: u64) -> (u64, Option<usize>) {
-    if b.flags & cache::PIC != 0 && [b.full_entry(), b.code_va(), b.entry()].contains(&elr) {
-        let word = [b.full_entry(), b.code_va(), b.entry()]
+    let full = cache::block_full_entry(b);
+    let code = cache::block_code_va(b);
+    let entry = cache::block_entry(b);
+    if b.flags & cache::PIC != 0 && [full, code, entry].contains(&elr) {
+        let word = [full, code, entry]
             .iter()
             .position(|&e| e == elr)
             .unwrap_or(2);
@@ -3440,7 +3553,11 @@ unsafe fn resume_interrupted(s: &State, frame: &NativeFrame, elr: u64, spsr: u64
         }
         let pc = probe_returns_to(frame, elr);
         let Some(b) = cache::block_at(pc) else { halt(s, stop::BAD_STOP) };
-        if pc == elr && b.flags & cache::GUARDED != 0 && elr >= b.guard_entry() && elr < b.code_va() {
+        if pc == elr
+            && b.flags & cache::GUARDED != 0
+            && elr >= cache::block_guard_entry(b)
+            && elr < cache::block_code_va(b)
+        {
             unsafe { resume_boundary(*s, frame, elr, b.rip, false) }
         }
         cache::control().rearms += 1;
@@ -3465,21 +3582,22 @@ unsafe fn resume_interrupted(s: &State, frame: &NativeFrame, elr: u64, spsr: u64
 /// [`natemu_abi::execution::probe::words`]). At a probing split stub's second word (`b` to its probe), x0 holds the
 /// return its `adr` made: moved too ([`cache::stub_return`]).
 unsafe fn into_tail(f: *mut NativeFrame, elr: u64, pc: u64, b: &Block, t: &Block) -> u64 {
+    let t_code = cache::block_code_va(t);
     // A deferred stop can reach the full PIC entry before its page-base AND. That word precedes
     // the copied code. Perform its non-flag-setting AND and resume at the copied STORE_BASE.
-    if b.flags & cache::PIC != 0 && elr == pc && pc == b.full_entry() {
+    if b.flags & cache::PIC != 0 && elr == pc && pc == cache::block_full_entry(b) {
         unsafe { (*f).x[0] &= !0xfff };
         if cache::control().stop_test == area::STOP_TEST_REP_ENTRY && b.starts_with_rep() {
             cache::control().tails[tail::REP_SCHEDULE] += 1;
         }
-        return t.code_va();
+        return t_code;
     }
-    let to = t.code_va() + cache::native_offset(b, pc);
+    let to = t_code + cache::native_offset(b, pc);
     use natemu_abi::execution::probe;
     if pc == elr {
         if let Some(r) = cache::stub_return(b, cache::native_offset(b, pc)) {
             // SAFETY: `f` is this vCPU's frame, resumed from below.
-            unsafe { (*f).x[0] = t.code_va() + r };
+            unsafe { (*f).x[0] = t_code + r };
             cache::control().tails[tail::PROBE] += 1;
         }
         return to;
@@ -3492,10 +3610,10 @@ unsafe fn into_tail(f: *mut NativeFrame, elr: u64, pc: u64, b: &Block, t: &Block
         }
         if at != 0 {
             (&mut (*f).q[0])[..8].copy_from_slice(&to.to_le_bytes());
-            if area::region(elr - cache::CODE_VA) == 3 {
+            if area::region(elr - cache::exec_code_va()) == 3 {
                 let c = cache::control();
                 if c.probe_return_sample[0] == 0 {
-                    c.probe_return_sample = [elr, to, t.code_va(), t.code_va() + u64::from(t.code_size), 0, 0, b.rip];
+                    c.probe_return_sample = [elr, to, t_code, t_code + u64::from(t.code_size), 0, 0, b.rip];
                 }
             }
         }
@@ -3510,12 +3628,12 @@ unsafe fn ring_rep_exit(frame: &NativeFrame, next: u64, spsr: u64) {
     let svc = next - 4;
     let Some(b) = cache::block_at(svc) else { return };
     let Some(point) = link_point_of(b, svc).filter(|&p| b.rep_exit(p)) else { return };
-    let at = b.code_va() + point;
+    let at = cache::block_code_va(b) + point;
     if b.flags & (cache::STEP | cache::TAIL_FLAG) != 0 || svc <= at + 4 {
         return;
     }
     let Some(p) = b.links.iter().find(|p| u64::from(p.offset) == point) else { return };
-    if unsafe { ((area::CODE_WRITE_VA + u64::from(b.code) + point) as *const u32).read_volatile() } != p.word {
+    if unsafe { (cache::write_ptr_for_offset(u64::from(b.code) + point) as *const u32).read_volatile() } != p.word {
         return;
     }
     let mut s = unsafe { load() };
@@ -3585,16 +3703,18 @@ unsafe fn step_taken(frame: &NativeFrame, elr: u64, spsr: u64) -> ! {
     };
     if prev_rf_pc != 0 {
         if let Some(b) = cache::block_at(elr) {
+            let full = cache::block_full_entry(b);
+            let entry = cache::block_entry(b);
             let in_pic_prologue = b.flags & cache::PIC != 0
-                && prev_rf_pc >= b.full_entry()
+                && prev_rf_pc >= full
                 && prev_rf_pc < elr
-                && elr <= b.entry();
+                && elr <= entry;
             let in_first_guest_insn = stepping == area::STEPPING_STOP
-                && elr > b.entry()
-                && (prev_rf_pc == b.entry()
+                && elr > entry
+                && (prev_rf_pc == entry
                     || (b.flags & cache::PIC != 0
-                        && prev_rf_pc >= b.full_entry()
-                        && prev_rf_pc <= b.entry()))
+                        && prev_rf_pc >= full
+                        && prev_rf_pc <= entry))
                 && cache::sites(b)
                     .iter()
                     .any(|s| s.guest_offset == 0 && u64::from(s.native_offset) >= cache::native_offset(b, elr));
@@ -3612,7 +3732,8 @@ unsafe fn step_taken(frame: &NativeFrame, elr: u64, spsr: u64) -> ! {
         area::STEPPING_TEST if test == area::STOP_TEST_X87 => {
             // Ring only at the return whose original target is in a different (hot) copy.
             let at_return = cache::block_at(elr).is_some_and(|b| {
-                cache::run_return(b).is_some_and(|(offset, _, hot)| hot.is_some() && elr == b.code_va() + offset)
+                cache::run_return(b)
+                    .is_some_and(|(offset, _, hot)| hot.is_some() && elr == cache::block_code_va(b) + offset)
             });
             if !at_return {
                 again()
@@ -3788,7 +3909,7 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring:
         let mut s = at_once(s, frame.x[0]);
         completed(&mut s); // a block exited into the dispatcher
         s.stops_dispatch += 1;
-        if elr >= cache::CODE_VA + natemu_abi::execution::cache::REGION_BYTES {
+        if elr >= cache::exec_code_va() + natemu_abi::execution::cache::REGION_BYTES {
             cache::control().irq_dispatch_sample = [elr, s.cpu.rip, s.stops_dispatch];
         }
         unsafe { dispatch(&mut s) }
@@ -3865,16 +3986,20 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring:
     }
     // D6: an interrupt shadow blocks stops across every word of a shared PIC entry (`full_entry()..=entry()`),
     // not only the exact `shadow_entry` word the block was entered at.
+    let full = cache::block_full_entry(b);
+    let entry = cache::block_entry(b);
     let shadowed_entry = s.shadow_entry != 0
         && (s.shadow_entry == elr
             || (b.flags & cache::PIC != 0
-                && s.shadow_entry >= b.full_entry()
-                && s.shadow_entry <= b.entry()
+                && s.shadow_entry >= full
+                && s.shadow_entry <= entry
                 && elr >= s.shadow_entry
-                && elr <= b.entry()));
+                && elr <= entry));
     // (Frame-keyed plan 8.2, D5: a guarded block's stub is before its first word: nothing of it ran, the RIP is its own.)
-    let in_guard = b.flags & cache::GUARDED != 0 && elr >= b.guard_entry() && elr < b.code_va();
-    let at_entry = elr == b.entry() || (b.flags & cache::PIC != 0 && elr < b.entry() && elr >= b.full_entry());
+    let in_guard = b.flags & cache::GUARDED != 0
+        && elr >= cache::block_guard_entry(b)
+        && elr < cache::block_code_va(b);
+    let at_entry = elr == entry || (b.flags & cache::PIC != 0 && elr < entry && elr >= full);
     let rf_pc = cache::control().rf_entry_pc;
     let rf_entry = at_entry
         && s.mid_string == 0
@@ -3882,10 +4007,10 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring:
         && rf_pc != 0
         && (rf_pc == elr
             || (b.flags & cache::PIC != 0
-                && rf_pc >= b.full_entry()
-                && rf_pc <= b.entry()
+                && rf_pc >= full
+                && rf_pc <= entry
                 && elr >= rf_pc
-                && elr <= b.entry()));
+                && elr <= entry));
     let linked_entry = at_entry
         && s.mid_string == 0
         && s.cpu.rflags & RFLAGS_RF != 0
@@ -4007,7 +4132,7 @@ unsafe fn stop_at_exit(mut s: State, frame: &NativeFrame, b: &Block, offset: u64
     completed(&mut s);
     let test = cache::control().stop_test;
     if matches!(test, area::STOP_TEST_REP_MOVE | area::STOP_TEST_REP_SVC)
-        && let Some(point) = link_point_of(b, b.code_va() + offset)
+        && let Some(point) = link_point_of(b, cache::block_code_va(b) + offset)
         && b.rep_exit(point)
     {
         // Both test schedules land at the original unlinked SVC or its tail trap. Its x86 boundary
@@ -4021,14 +4146,15 @@ unsafe fn stop_at_exit(mut s: State, frame: &NativeFrame, b: &Block, offset: u64
         c.tails[tail::REP_SCHEDULE] += 1;
         c.tails[tail::REP_LAST] += u64::from(done);
     }
+    let b_code = cache::block_code_va(b);
     let c = cache::control();
     if b.flags & cache::TAIL_FLAG != 0
-        && b.code_va() == c.probe_return_sample[2]
+        && b_code == c.probe_return_sample[2]
         && b.rip == c.probe_return_sample[6]
         && c.probe_return_sample[4] != 0
         && c.probe_return_sample[5] == 0
     {
-        c.probe_return_sample[5] = b.code_va() + offset;
+        c.probe_return_sample[5] = b_code + offset;
     }
     s.stop_wanted = 0;
     s.stops_exit += 1;
@@ -4530,8 +4656,9 @@ fn transaction(s: &mut State, i: System) -> Result<(), [u64; 3]> {
                     .code_breakpoints()
                     .any(|b| !c.code_breakpoints().any(|a| a == b))
                 {
-                    // Code breakpoints in DR0..3/DR7 are per-vCPU private architectural state.
-                    local_flush(s);
+                    // Code breakpoints in DR0..3/DR7 are per-vCPU architectural state,
+                    // requiring a store-epoch flush when shared-store is enabled.
+                    flush(s);
                 }
                 watch::program(s);
             }
@@ -4833,7 +4960,7 @@ fn rep_exited(s: &mut State, b: &Block) {
 /// The native offset of the link point whose `svc #LINK` is at native `svc` in `b`: the last one before the `svc` (each
 /// is a move of its target into x0 followed by its `svc`, admission).
 fn link_point_of(b: &Block, svc: u64) -> Option<u64> {
-    let at = svc.wrapping_sub(b.code_va());
+    let at = svc.wrapping_sub(cache::block_code_va(b));
     b.links
         .iter()
         .map(|p| u64::from(p.offset))
@@ -5258,7 +5385,7 @@ unsafe fn aborted(f: &NativeFrame) -> ! {
             (_, None) => (at_site(at), 0),
             (None, Some(_)) => (None, 0),
             (Some(b), Some((index, o))) => {
-                let code = b.code_va();
+                let code = cache::block_code_va(b);
                 let word = |o: u64| ((code + o) as *const u32).read();
                 let site = natemu_abi::execution::probe::stub_of(all, word, ret.wrapping_sub(code)).map(|i| all[i]).filter(|site| {
                     natemu_abi::execution::probe::index(natemu_abi::execution::context_bits32(b.context), site.base_reg, u32::from(site.width))
@@ -5361,13 +5488,13 @@ unsafe fn aborted(f: &NativeFrame) -> ! {
             || (site.guest_offset == 0
                 && (origin.flags & cache::STEP != 0
                     || (rf_pc != 0
-                        && (rf_pc == origin.entry()
+                        && (rf_pc == cache::block_entry(origin)
                             || (origin.flags & cache::PIC != 0
-                                && rf_pc >= origin.full_entry()
-                                && rf_pc <= origin.entry())
+                                && rf_pc >= cache::block_full_entry(origin)
+                                && rf_pc <= cache::block_entry(origin))
                             || (b.flags & cache::TAIL_FLAG != 0
-                                && rf_pc >= b.code_va()
-                                && rf_pc < b.code_va() + u64::from(b.code_size))))));
+                                && rf_pc >= cache::block_code_va(b)
+                                && rf_pc < cache::block_code_va(b) + u64::from(b.code_size))))));
         if s.cpu.rflags & RFLAGS_RF != 0 && !rf_owns {
             // A linked block or an instruction past the entered block's first: clear stale RF before restart/step/retry.
             s.cpu.rflags &= !RFLAGS_RF;
@@ -5383,23 +5510,23 @@ unsafe fn aborted(f: &NativeFrame) -> ! {
             // guest instructions and converge on the same final state even if the wrong alias is stepped here.
             let rip = cache::running_rip(b).wrapping_add(u64::from(site.guest_offset));
             cache::control().tails[tail::FLUSH_AT_ABORT] += 1;
-            cache::control().retired_test_origin = origin as *const Block as u64;
+            cache::publish_test_retired_origin(origin);
             pending |= cache::FLUSH;
             Some(rip)
         } else {
             None
         };
-        let restart = origin.flags & cache::STEP == 0
-            && (pending & cache::FLUSH != 0
-                || barrier_e.is_some()
-                || cache::control().gen_wrapped != 0
-                || origin.flags & cache::DEAD != 0);
+        let force_flush = pending & cache::FLUSH != 0 || cache::gen_wrapped() != 0;
+        let reasons = force_flush || barrier_e.is_some();
+        let restart = origin.flags & cache::STEP == 0 && (reasons || cache::is_dead(origin));
         if restart {
             BankSite::at(origin, &site).bank(&mut s, f);
         }
-        finish_invalidations(&mut s, pending, barrier_e);
+        finish_invalidations(&mut s, pending, barrier_e, force_flush);
         if let Some(rip) = expected {
-            cache::replace_retired_test_origin();
+            if cache::store_regions() == 0 {
+                cache::replace_retired_test_origin();
+            }
             if s.cpu.rip != rip {
                 s.native = [rip, s.cpu.rip, elr];
                 halt(&s, stop::BAD_STOP)
@@ -5441,7 +5568,7 @@ unsafe fn aborted(f: &NativeFrame) -> ! {
                 let frame = &raw mut (*shared()).captured;
                 (*frame).x[1] = u64::from(s.cpu.seg[usize::from(site.segment)].base as u32);
                 write_record(record(), &s);
-                resume(&s, frame, b.code_va() + site.imm as u64, spsr)
+                resume(&s, frame, cache::block_code_va(b) + site.imm as u64, spsr)
             }
             // A branch target checked non-canonical: #GP(0) at the branch.
             object::kind::GUARD => guest_fault(s, f, b, &site, noncanonical(&site)),
@@ -5471,7 +5598,7 @@ unsafe fn aborted(f: &NativeFrame) -> ! {
             // (Resumed, when a walk was contended, at the `brk` that came here or at the stub's first word, never at the
             // second probe: the first page's shadow may be gone by then, and the store after two probes must not fault.)
             object::kind::SPLIT => {
-                let again = if esr >> 26 == 0x3c && thunk.is_none() { elr } else { b.code_va() + u64::from(site.native_offset) };
+                let again = if esr >> 26 == 0x3c && thunk.is_none() { elr } else { cache::block_code_va(b) + u64::from(site.native_offset) };
                 split(s, f, b, all, &site, again, spsr)
             }
             // An 8-byte push found its stack pointer misaligned (fexc --push-run): the push runs alone, in a step block
@@ -5557,7 +5684,7 @@ fn fp_exception(mut s: State, f: &NativeFrame, b: &Block, site: &Site, spsr: u64
                 unsafe {
                     let frame = &raw mut (*shared()).captured;
                     (*frame).x[0] = word;
-                    resume(&s, frame, b.code_va() + u64::from(site.guest_offset2), spsr)
+                    resume(&s, frame, cache::block_code_va(b) + u64::from(site.guest_offset2), spsr)
                 }
             }
         }
@@ -5860,13 +5987,13 @@ unsafe fn wrapped_load(mut s: State, f: &NativeFrame, b: &Block, site: &Site, ad
     // The load word zero-extends a general register (fexc emits no sign-extending load: it extends afterwards); a word
     // that would not is none this completion knows. (A general-register pair is MOVAPS's aligned 16 bytes, which cannot
     // run across 4 GiB: refused above.)
-    let at = elr.wrapping_sub(natemu_abi::execution::cache::CODE_VA);
     let word = if let Some(o) =
-        elr.checked_sub(natemu_abi::execution::cache::SLOT_VA).filter(|&o| o < natemu_abi::execution::cache::SLOT_BYTES as u64)
+        elr.checked_sub(cache::exec_code_va() + natemu_abi::execution::cache::SLOT as u64)
+            .filter(|&o| o < natemu_abi::execution::cache::SLOT_BYTES as u64)
     {
         unsafe { ((natemu_abi::execution::cache::SLOT_WRITE_VA + o) as *const u32).read_volatile() }
     } else {
-        unsafe { ((natemu_abi::execution::cache::CODE_WRITE_VA + at) as *const u32).read_volatile() }
+        cache::readable_word(elr).unwrap_or_else(|| halt(&s, stop::SITE_MISMATCH))
     };
     if !fpr && word >> 27 & 7 == 7 && word >> 26 & 1 == 0 && word >> 23 & 1 == 1 {
         halt(&s, stop::SITE_MISMATCH)
@@ -6178,7 +6305,8 @@ unsafe fn split(
         self::resume(
             &s,
             resume,
-            cache::hot_at(b, next).map_or(b.code_va() + next, |at| natemu_abi::execution::cache::CODE_VA + at),
+            cache::hot_at(b, next)
+                .map_or(cache::block_code_va(b) + next, |at| cache::exec_code_va() + at),
             spsr,
         )
     }
@@ -6229,16 +6357,13 @@ unsafe fn split_lock(
         gpa[1] = gpa[0];
     }
     // The Arm instruction (admission's encodings, `admission/structure.rs`).
-    let at = elr.wrapping_sub(natemu_abi::execution::cache::CODE_VA);
     let word = if let Some(o) = elr
-        .checked_sub(natemu_abi::execution::cache::SLOT_VA)
+        .checked_sub(cache::exec_code_va() + natemu_abi::execution::cache::SLOT as u64)
         .filter(|&o| o < natemu_abi::execution::cache::SLOT_BYTES as u64)
     {
         unsafe { ((natemu_abi::execution::cache::SLOT_WRITE_VA + o) as *const u32).read_volatile() }
     } else {
-        unsafe {
-            ((natemu_abi::execution::cache::CODE_WRITE_VA + at) as *const u32).read_volatile()
-        }
+        cache::readable_word(elr).unwrap_or_else(|| halt(&s, stop::SITE_MISMATCH))
     };
     let reg = |shift: u32| (word >> shift & 31) as usize;
     let (rs, rt) = (reg(16), reg(0));

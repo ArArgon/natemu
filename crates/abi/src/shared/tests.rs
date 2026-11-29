@@ -717,6 +717,18 @@ fn store_header_barrier_slicing_and_atomics() {
         slot_contexts: [0; crate::execution::cache::DISPATCH_SLOTS],
         test_writer: 0,
         test_ready: 0,
+        code_limit: 0,
+        record_limit: 0,
+        l2_slots: 0,
+        l2_limit: 0,
+        l2_window: 0,
+        l2_live: 0,
+        region_chunk_cap: 0,
+        gen_wrapped: 0,
+        test_reserved: 0,
+        test_retired_epoch: 0,
+        test_retired_id: 0,
+        _pad_retired: 0,
     };
     let vcpus = 3usize;
     assert!(vcpus < MAX_VCPUS);
@@ -747,4 +759,45 @@ fn store_header_barrier_slicing_and_atomics() {
     assert_eq!(b.back(2, 0), Some(1));
     b.acknowledge(2, 1);
     assert!(b.over(1));
+}
+
+#[test]
+fn publish_capped_enforces_limit_and_refunds_on_cas_loss() {
+    use core::sync::atomic::Ordering::SeqCst;
+    let backing = [0u64; 64];
+    let slots = unsafe { core::slice::from_raw_parts(backing.as_ptr() as *const AtomicU64, 64) };
+    let t = Table { slots, epoch: 1, window: 64 };
+    let l2_live = AtomicU64::new(0);
+    // Single slot remaining under limit = 1: first wins, second sees Full.
+    let first = t.publish_capped(0x100, 10, &l2_live, 1, |_| Probe::Other);
+    assert_eq!(first, Published::Here);
+    assert_eq!(l2_live.load(SeqCst), 1);
+    let second = t.publish_capped(0x200, 11, &l2_live, 1, |_| Probe::Other);
+    assert_eq!(second, Published::Full);
+    assert_eq!(l2_live.load(SeqCst), 1);
+    // Reusing a current-epoch Dead slot consumes no extra permit.
+    let reused = t.publish_capped(0x100, 12, &l2_live, 1, |_| Probe::Dead);
+    assert_eq!(reused, Published::Here);
+    assert_eq!(l2_live.load(SeqCst), 1);
+
+    // Racing two publishers across threads for final permit (limit = 2) never overshoots.
+    let backing2 = [0u64; 64];
+    let slots2 = unsafe { core::slice::from_raw_parts(backing2.as_ptr() as *const AtomicU64, 64) };
+    let t2 = Table { slots: slots2, epoch: 1, window: 64 };
+    let l2_live2 = AtomicU64::new(1);
+    let go = std::sync::Barrier::new(2);
+    let results = std::thread::scope(|s| {
+        let a = s.spawn(|| {
+            go.wait();
+            t2.publish_capped(0x300, 20, &l2_live2, 2, |_| Probe::Other)
+        });
+        let b = s.spawn(|| {
+            go.wait();
+            t2.publish_capped(0x400, 21, &l2_live2, 2, |_| Probe::Other)
+        });
+        [a.join().unwrap(), b.join().unwrap()]
+    });
+    assert_eq!(l2_live2.load(SeqCst), 2);
+    assert!(results.contains(&Published::Here));
+    assert!(results.contains(&Published::Full));
 }
