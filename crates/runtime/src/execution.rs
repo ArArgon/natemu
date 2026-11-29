@@ -2670,6 +2670,7 @@ unsafe fn enter(s: &mut State, block: &Block) -> ! {
     // X2: a shadow still set here covers the block's first instruction with no event pending (else `find` stepped it).
     // Every later resident entry follows a completed instruction but a stop at this block's first word, which arms
     // instead ([`interrupted`]): the shadow ends here, exactly.
+    let saved_shadows = (s.cpu.mov_ss, s.sti_shadow);
     let shadowed = s.cpu.mov_ss != 0 || s.sti_shadow != 0;
     s.shadow_entry = if shadowed {
         cache::code_of(block).entry()
@@ -2790,11 +2791,34 @@ unsafe fn enter(s: &mut State, block: &Block) -> ! {
     f.x[28] = cache::control().guest_state_va;
     // PIC study: a shared translation's instance is entered at its translation's body: its page base is written here, the
     // slot's only writer but the code's own full entry (`pic::STORE_BASE`).
-    let code = cache::code_of(block);
-    let mut pc = code.entry();
+    let is_step = block.flags & cache::STEP != 0;
+    let block_id = (!is_step).then(|| cache::id_of(block));
+    let code_id = (!is_step).then(|| cache::id_of(cache::code_of(block)));
+    let mut pc = cache::code_of(block).entry();
     #[cfg(feature = "io-test-hooks")]
-    if let Some(test_entry) = guard_stop::entry(s, f, code) {
+    if let Some(test_entry) = guard_stop::entry(s, f, code_id) {
         pc = test_entry;
+    }
+    let _ = saved_shadows;
+    let block = match block_id {
+        Some(id) => cache::block_by_id(id),
+        None => block,
+    };
+    let code = match code_id {
+        Some(id) => cache::block_by_id(id),
+        None => cache::code_of(block),
+    };
+    if block_id.is_some()
+        && (cache::state_acquire(block) & (cache::BLOCK_READY | cache::BLOCK_DEAD)
+            != cache::BLOCK_READY
+            || block.flags & cache::DEAD != 0
+            || cache::state_acquire(code) & (cache::BLOCK_READY | cache::BLOCK_DEAD)
+                != cache::BLOCK_READY
+            || code.flags & cache::DEAD != 0)
+    {
+        s.shadow_entry = 0;
+        (s.cpu.mov_ss, s.sti_shadow) = saved_shadows;
+        unsafe { dispatch(s) };
     }
     if code.flags & cache::PIC != 0 {
         let (pic_test, stop_test) = {

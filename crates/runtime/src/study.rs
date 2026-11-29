@@ -34,6 +34,7 @@ mod on {
         tag: u64,
         bits: [[u64; 8]; 4],
     }
+    const EVICT_LARGE: u32 = 1;
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct EvictEntry {
@@ -42,9 +43,12 @@ mod on {
         prev_epoch: u64,
         id: u32,
         epoch_gen: u32,
+        guest_bytes: u32,
+        flags: u32,
     }
     const EVICT_WAYS: usize = 4;
     const EVICT_SETS: usize = 16384;
+    const EVICT_SET_WORDS: usize = EVICT_SETS / 64;
     const EVICTS_OFFSET: usize = TABLES + (SLOTS + 1) * ENTRIES * size_of::<Region>();
 
     #[repr(C)]
@@ -68,6 +72,10 @@ mod on {
         /// Monotonic generation for `EvictEntry` table (`0` unused; bumped on global flush / reset).
         evict_gen: u32,
         _evict_pad: u32,
+        /// 2 MiB region filters and non-empty set bitmap for `EvictEntry` invalidation on `INVLPG`/`#PF`.
+        evict_regions: [u64; 16],
+        evict_large_regions: [u64; 16],
+        evict_set_bits: [u64; EVICT_SET_WORDS],
     }
     const _: () = assert!(size_of::<Head>() <= 4096);
     const _: () = assert!(
@@ -233,16 +241,25 @@ mod on {
         count()[CODE + if refill { REFILL } else { FIRST }] += 1;
         h.flags |= if refill { 2 } else { 8 };
     }
-    fn evict_set(id: u32, rip: u64, context: u64) -> &'static mut [EvictEntry] {
+    fn evict_set_idx(id: u32, rip: u64, context: u64) -> usize {
         let mut h = rip ^ context.rotate_left(23) ^ (u64::from(id)).rotate_left(41);
         h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        let set = ((h >> (64 - EVICT_SETS.trailing_zeros())) as usize) & (EVICT_SETS - 1);
+        ((h >> (64 - EVICT_SETS.trailing_zeros())) as usize) & (EVICT_SETS - 1)
+    }
+    fn evict_set_at(set: usize) -> &'static mut [EvictEntry] {
         // SAFETY: `EVICTS_OFFSET + EVICT_SETS * EVICT_WAYS * size_of::<EvictEntry>() <= PCID_STUDY_BYTES` is asserted above.
         unsafe {
             let base = cache::lookup_area::<EvictEntry>(PCID_STUDY + EVICTS_OFFSET)
                 .add(set * EVICT_WAYS);
             core::slice::from_raw_parts_mut(base, EVICT_WAYS)
         }
+    }
+    fn evict_set(id: u32, rip: u64, context: u64) -> &'static mut [EvictEntry] {
+        evict_set_at(evict_set_idx(id, rip, context))
+    }
+    fn evict_region_bit(va: u64) -> (usize, u64) {
+        let r = va >> 21;
+        (((r % 1024) / 64) as usize, 1u64 << (r % 64))
     }
     fn cur_evict_gen() -> u32 {
         let h = head();
@@ -255,24 +272,56 @@ mod on {
         let h = head();
         let next = h.evict_gen.wrapping_add(1);
         h.evict_gen = if next == 0 { 1 } else { next };
+        h.evict_regions = [0; 16];
+        h.evict_large_regions = [0; 16];
+        h.evict_set_bits = [0; EVICT_SET_WORDS];
     }
-    pub fn note_cr3_evict(id: u32, rip: u64, context: u64, old_epoch: u64) {
+    pub fn note_cr3_evict(
+        id: u32,
+        rip: u64,
+        context: u64,
+        old_epoch: u64,
+        guest_bytes: u32,
+        large: bool,
+    ) {
         if id == 0 || old_epoch == 0 {
             return;
         }
         let g = cur_evict_gen();
-        let ways = evict_set(id, rip, context);
+        let set = evict_set_idx(id, rip, context);
+        let h = head();
+        h.evict_set_bits[set / 64] |= 1u64 << (set % 64);
+        let last = rip.wrapping_add(u64::from(guest_bytes).max(1) - 1);
+        for va in [rip, last] {
+            let (w, bit) = evict_region_bit(va);
+            h.evict_regions[w] |= bit;
+            if large {
+                h.evict_large_regions[w] |= bit;
+            }
+        }
+        let ways = evict_set_at(set);
+        let flags = if large { EVICT_LARGE } else { 0 };
         let mut empty = None;
         for (w, e) in ways.iter_mut().enumerate() {
             if e.epoch_gen != g || e.prev_epoch == 0 {
                 empty.get_or_insert(w);
             } else if e.id == id && e.rip == rip && e.context == context {
                 e.prev_epoch = old_epoch;
+                e.guest_bytes = guest_bytes;
+                e.flags = flags;
                 return;
             }
         }
         let w = empty.unwrap_or((id as usize) & (EVICT_WAYS - 1));
-        ways[w] = EvictEntry { rip, context, prev_epoch: old_epoch, id, epoch_gen: g };
+        ways[w] = EvictEntry {
+            rip,
+            context,
+            prev_epoch: old_epoch,
+            id,
+            epoch_gen: g,
+            guest_bytes,
+            flags,
+        };
     }
     pub fn clear_cr3_evict_id(id: u32, rip: u64, context: u64) {
         if id == 0 {
@@ -282,6 +331,43 @@ mod on {
         for e in evict_set(id, rip, context).iter_mut() {
             if e.epoch_gen == g && e.id == id && e.rip == rip && e.context == context {
                 e.prev_epoch = 0;
+            }
+        }
+    }
+    /// Clears any saved CR3 eviction history whose linear page (or 2 MiB region if `L1_LARGE`)
+    /// covers `address`, including entries already evicted from `L1` by `tlb(false)`.
+    pub fn clear_cr3_evicts_at(address: u64) {
+        let g = cur_evict_gen();
+        let h = head();
+        let page = address >> 12;
+        let r = address >> 21;
+        let (rw, rbit) = evict_region_bit(address);
+        if (h.evict_regions[rw] & rbit) == 0 && (h.evict_large_regions[rw] & rbit) == 0 {
+            return;
+        }
+        for (word_idx, word) in h.evict_set_bits.iter_mut().enumerate() {
+            let mut bits = *word;
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let set = word_idx * 64 + tz;
+                let mut any_live = false;
+                for e in evict_set_at(set).iter_mut() {
+                    if e.epoch_gen == g && e.prev_epoch != 0 {
+                        let last = e.rip.wrapping_add(u64::from(e.guest_bytes).max(1) - 1);
+                        let matches_page = (e.rip >> 12) == page || (last >> 12) == page;
+                        let matches_large = (e.flags & EVICT_LARGE != 0)
+                            && ((e.rip >> 21) == r || (last >> 21) == r);
+                        if matches_page || matches_large {
+                            e.prev_epoch = 0;
+                        } else {
+                            any_live = true;
+                        }
+                    }
+                }
+                if !any_live {
+                    *word &= !(1u64 << tz);
+                }
             }
         }
     }
@@ -356,9 +442,11 @@ mod off {
     #[inline(always)]
     pub fn clear_all_evicts() {}
     #[inline(always)]
-    pub fn note_cr3_evict(_: u32, _: u64, _: u64, _: u64) {}
+    pub fn note_cr3_evict(_: u32, _: u64, _: u64, _: u64, _: u32, _: bool) {}
     #[inline(always)]
     pub fn clear_cr3_evict_id(_: u32, _: u64, _: u64) {}
+    #[inline(always)]
+    pub fn clear_cr3_evicts_at(_: u64) {}
     #[inline(always)]
     pub fn on_fill_l1(_: u32, _: u64, _: u64, _: bool, _: u64) {}
 }

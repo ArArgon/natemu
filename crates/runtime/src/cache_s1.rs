@@ -6,14 +6,50 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 use natemu_abi::{
     execution::cache::{
-        BLOCK_DEAD, BLOCK_READY, BLOCK_UNREADY, Block, DEAD, INSTANCE, INTERPRETED,
-        RELOCATABLE, STEP, SYSTEM, TAIL_FLAG, TRANSLATION, WALK_GLOBAL, shares,
+        BLOCK_DEAD, BLOCK_READY, BLOCK_UNREADY, BLOCK_UNUSED_FLAGS, Block, DEAD, INSTANCE,
+        INTERPRETED, RELOCATABLE, STEP, SYSTEM, TAIL_FLAG, TRANSLATION, WALK_GLOBAL, shares,
     },
     fkeys, pic,
     shared::{Probe, Published, Table},
 };
 
-/// Result of resolving a candidate block's second guest-physical page.
+/// Result of resolving a candidate block's mapping in `find_executable` / `execute_match`.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mapped {
+    Yes(u32),
+    No,
+    Unknown,
+}
+
+/// Returned by `find_executable` when `mapped` returns `Mapped::Unknown`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LookupBail;
+
+/// Borrow-safe snapshot of an executable candidate's metadata passed into `mapped` callbacks.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+pub struct BlockSnapshot {
+    pub id: u32,
+    pub rip: u64,
+    pub context: u64,
+    pub paddr: u64,
+    pub paddr2: u64,
+    pub flags: u32,
+    pub guest_bytes: u32,
+    pub page_generations: [u32; 2],
+}
+
+/// Outcome of probing one candidate slot in [`execute_match`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecuteStep {
+    Match(u32),
+    Other { remapped: bool },
+    Dead,
+    Bail,
+}
+
+/// Result of resolving a candidate block's second guest-physical page (`find_template`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MappedPage {
     Ok(u64, u32),
@@ -163,10 +199,10 @@ pub fn publish_probe(new: &Block, cand: &Block, gens: &[AtomicU32], gen_wrapped:
     }
 }
 
-/// Probe predicate for `cache::lookup`: finds an executable (non-`TRANSLATION`) record at `(rip, gpa0, page1, context)`.
-/// Ends any `&Block` borrow before `page1` (which may mutate candidate flags on A-bit writes) and reloads `gen_wrapped`
-/// afterwards so a rollover during the walk is never ignored.
-#[allow(dead_code)]
+/// Probe predicate for `cache::lookup`: finds an executable (non-`TRANSLATION`) record at `(rip, gpa0, context)`.
+/// Copies candidate metadata into a stack [`BlockSnapshot`] and releases any `&Block` borrow before calling `mapped`,
+/// then re-acquires the record and verifies `!BLOCK_DEAD`, `BLOCK_READY`, `!DEAD`/`!TRANSLATION`/`!STEP`/`!TAIL_FLAG`/`!INTERPRETED`,
+/// and `PAGE_GENS` + `gen_wrapped` afterwards so any mutation or rollover during the walk is never ignored.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_match<'a>(
     block_by_id: impl Fn(u32) -> &'a Block,
@@ -176,50 +212,61 @@ pub fn execute_match<'a>(
     context: u64,
     gens: &[AtomicU32],
     gen_wrapped: &impl Fn() -> u64,
-    mut page1: impl FnMut(u64) -> MappedPage,
-) -> (Probe, Option<u32>, bool) {
-    let src_gpa1 = {
+    mapped: &mut impl FnMut(&BlockSnapshot) -> Mapped,
+) -> ExecuteStep {
+    let page0 = gpa0 & !0xfff;
+    let snap = {
         let b = block_by_id(cand_id);
         let st = state_acquire(b);
         if st & BLOCK_DEAD != 0 {
-            return (Probe::Dead, None, false);
+            return ExecuteStep::Dead;
         }
         if st & BLOCK_READY == 0 {
-            return (Probe::Other, None, false);
+            return ExecuteStep::Other { remapped: false };
         }
-        if b.flags & (DEAD | TRANSLATION | STEP | TAIL_FLAG | INTERPRETED) != 0 {
-            return (Probe::Other, None, false);
-        }
-        if b.rip != rip || b.context != context || b.source_gpa[0] != gpa0 {
-            return (Probe::Other, None, false);
+        assert!(b.flags & BLOCK_UNUSED_FLAGS == 0);
+        if b.flags & (DEAD | TRANSLATION | STEP | TAIL_FLAG | INTERPRETED) != 0
+            || b.rip != rip
+            || b.context != context
+            || b.source_gpa[0] != page0
+        {
+            return ExecuteStep::Other { remapped: false };
         }
         if !gens_live_in(gens, b, gen_wrapped()) {
-            return (Probe::Dead, None, false);
+            return ExecuteStep::Dead;
         }
-        b.source_gpa[1]
+        BlockSnapshot {
+            id: cand_id,
+            rip: b.rip,
+            context: b.context,
+            paddr: b.source_gpa[0],
+            paddr2: b.source_gpa[1],
+            flags: b.flags,
+            guest_bytes: b.guest_bytes,
+            page_generations: b.page_generations,
+        }
     };
-    if src_gpa1 == u64::MAX {
-        return (Probe::Match, None, false);
-    }
-    let (flags1, remapped) = match page1((rip & !0xfff).wrapping_add(4096)) {
-        MappedPage::Unknown => return (Probe::Other, None, false),
-        MappedPage::No => return (Probe::Other, None, true),
-        MappedPage::Ok(gpa1, f1) => {
-            if gpa1 != src_gpa1 {
-                return (Probe::Other, None, true);
-            }
-            (Some(f1), false)
+    let walked = match mapped(&snap) {
+        Mapped::Yes(w) => w,
+        Mapped::Unknown => return ExecuteStep::Bail,
+        Mapped::No => {
+            return ExecuteStep::Other {
+                remapped: snap.paddr2 != u64::MAX,
+            };
         }
     };
     let b = block_by_id(cand_id);
     let st_after = state_acquire(b);
     if st_after & BLOCK_DEAD != 0 || !gens_live_in(gens, b, gen_wrapped()) {
-        return (Probe::Dead, None, remapped);
+        return ExecuteStep::Dead;
     }
-    if st_after & BLOCK_READY == 0 || b.flags & DEAD != 0 {
-        return (Probe::Other, None, remapped);
+    if st_after & BLOCK_READY == 0
+        || b.flags & (DEAD | TRANSLATION | STEP | TAIL_FLAG | INTERPRETED) != 0
+    {
+        return ExecuteStep::Other { remapped: false };
     }
-    (Probe::Match, flags1, remapped)
+    assert!(b.flags & BLOCK_UNUSED_FLAGS == 0);
+    ExecuteStep::Match(walked)
 }
 
 /// Probe predicate for `cache::template`: prefers a matching `TRANSLATION`, falling back to the first live `RELOCATABLE`
@@ -349,8 +396,8 @@ pub fn find_template<'a>(
     (None, saw_wrong_page1)
 }
 
-/// Queries `table` via `execute_match`, returning `(Some((id, flags1)), remapped)` on hit.
-#[allow(dead_code)]
+/// Queries `table` via `execute_match`, returning `Ok((Some((id, walked)), remapped))` on hit,
+/// `Ok((None, remapped))` on miss, or `Err(LookupBail)` if `mapped` returned `Mapped::Unknown`.
 #[allow(clippy::too_many_arguments)]
 pub fn find_executable<'a>(
     table: &Table<'_>,
@@ -360,20 +407,32 @@ pub fn find_executable<'a>(
     context: u64,
     gens: &[AtomicU32],
     gen_wrapped: &impl Fn() -> u64,
-    mut page1: impl FnMut(u64) -> MappedPage,
-) -> (Option<(u32, Option<u32>)>, bool) {
-    let mut matched_flags1 = None;
+    mapped: &mut impl FnMut(&BlockSnapshot) -> Mapped,
+) -> Result<(Option<(u32, u32)>, bool), LookupBail> {
+    let mut matched_walked = 0u32;
     let mut remapped = false;
+    let mut bail = false;
     let found = table.find(fkeys::hash(gpa0, rip, context), |cand_id| {
-        let (probe, flags1, r) =
-            execute_match(&block_by_id, cand_id, rip, gpa0, context, gens, gen_wrapped, &mut page1);
-        remapped |= r;
-        if probe == Probe::Match {
-            matched_flags1 = flags1;
+        match execute_match(&block_by_id, cand_id, rip, gpa0, context, gens, gen_wrapped, mapped) {
+            ExecuteStep::Match(walked) => {
+                matched_walked = walked;
+                Probe::Match
+            }
+            ExecuteStep::Other { remapped: r } => {
+                remapped |= r;
+                Probe::Other
+            }
+            ExecuteStep::Dead => Probe::Dead,
+            ExecuteStep::Bail => {
+                bail = true;
+                Probe::Match
+            }
         }
-        probe
     });
-    (found.map(|id| (id, matched_flags1)), remapped)
+    if bail {
+        return Err(LookupBail);
+    }
+    Ok((found.map(|id| (id, matched_walked)), remapped))
 }
 
 /// Pure eligibility check for recordless PIC `shared_at` entry of translation `t` at `rip`.

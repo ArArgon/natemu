@@ -415,7 +415,7 @@ pub fn replace_retired_test_origin() {
     c.retired_test_origin = 0;
 }
 /// The single-step block's record (zero, so holding no code, until the first step).
-fn step_block() -> &'static Block {
+pub(crate) fn step_block() -> &'static Block {
     unsafe { &*lookup_area::<Block>(area::STEP_RECORD) }
 }
 /// Live cache block `id`, or the single-step slot's block when `id == u32::MAX`.
@@ -1040,28 +1040,7 @@ pub fn has_lookup_candidate(rip: u64, gpa0: u64, context: u64) -> bool {
     crate::cache_s1::has_lookup_candidate_remap_in(ways, tag32, meta_used, matches)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mapped {
-    Yes(u32),
-    No,
-    Unknown,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LookupBail;
-
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug)]
-pub struct BlockSnapshot {
-    pub id: u32,
-    pub rip: u64,
-    pub context: u64,
-    pub paddr: u64,
-    pub paddr2: u64,
-    pub flags: u32,
-    pub guest_bytes: u32,
-    pub page_generations: [u32; 2],
-}
+pub use crate::cache_s1::{BlockSnapshot, LookupBail, Mapped};
 
 /// Verifies `snap.page_generations` against `PAGE_GENS` using `control().gen_wrapped`.
 pub fn gens_live_snap(snap: &BlockSnapshot) -> bool {
@@ -1073,9 +1052,8 @@ pub fn gens_live_snap(snap: &BlockSnapshot) -> bool {
     )
 }
 
-/// Borrow-safe unified `shared::Table` lookup for `(rip, context, gpa0)`: copies candidate metadata into a stack
-/// [`BlockSnapshot`] releasing any reference before invoking `mapped(&snapshot)`, then re-acquires the record and
-/// verifies readiness (`!BLOCK_DEAD`, `flags & DEAD == 0`) and `PAGE_GENS` after `mapped` returns.
+/// Borrow-safe unified `shared::Table` lookup for `(rip, context, gpa0)`: delegates candidate filtering,
+/// `&BlockSnapshot` extraction, `mapped(&snap)` callback, and post-walk re-acquisition to `cache_s1::find_executable`.
 pub fn lookup(
     rip: u64,
     context: u64,
@@ -1083,75 +1061,20 @@ pub fn lookup(
     count_remap: bool,
     mapped: &mut impl FnMut(&BlockSnapshot) -> Mapped,
 ) -> Result<Option<(&'static Block, u32)>, LookupBail> {
-    let page0 = gpa0 & !0xfff;
-    let gens = page_gens();
-    let mut remapped = false;
-    let mut bail = false;
-    let mut matched_walked = 0u32;
-    let found = shared_table().find(natemu_abi::fkeys::hash(gpa0, rip, context), |cand_id| {
-        let snap = {
-            let b = block_by_id(cand_id);
-            let st = state_acquire(b);
-            if st & BLOCK_DEAD != 0 {
-                return natemu_abi::shared::Probe::Dead;
-            }
-            if st & BLOCK_READY == 0 {
-                return natemu_abi::shared::Probe::Other;
-            }
-            assert!(b.flags & area::BLOCK_UNUSED_FLAGS == 0);
-            if b.flags & (DEAD | TRANSLATION | STEP | TAIL_FLAG | area::INTERPRETED) != 0
-                || b.rip != rip
-                || b.context != context
-                || b.source_gpa[0] != page0
-            {
-                return natemu_abi::shared::Probe::Other;
-            }
-            if !crate::cache_s1::gens_live_in(gens, b, control().gen_wrapped) {
-                return natemu_abi::shared::Probe::Dead;
-            }
-            BlockSnapshot {
-                id: cand_id,
-                rip: b.rip,
-                context: b.context,
-                paddr: b.source_gpa[0],
-                paddr2: b.source_gpa[1],
-                flags: b.flags,
-                guest_bytes: b.guest_bytes,
-                page_generations: b.page_generations,
-            }
-        };
-        let walked = match mapped(&snap) {
-            Mapped::Yes(w) => w,
-            Mapped::Unknown => {
-                bail = true;
-                return natemu_abi::shared::Probe::Match;
-            }
-            Mapped::No => {
-                if snap.paddr2 != u64::MAX {
-                    remapped = true;
-                }
-                return natemu_abi::shared::Probe::Other;
-            }
-        };
-        let b = block_by_id(cand_id);
-        let st_after = state_acquire(b);
-        if st_after & BLOCK_DEAD != 0 || !crate::cache_s1::gens_live_in(gens, b, control().gen_wrapped) {
-            return natemu_abi::shared::Probe::Dead;
-        }
-        if st_after & BLOCK_READY == 0 || b.flags & DEAD != 0 {
-            return natemu_abi::shared::Probe::Other;
-        }
-        assert!(b.flags & area::BLOCK_UNUSED_FLAGS == 0);
-        matched_walked = walked;
-        natemu_abi::shared::Probe::Match
-    });
-    if bail {
-        return Err(LookupBail);
-    }
+    let (found, remapped) = crate::cache_s1::find_executable(
+        &shared_table(),
+        block_by_id,
+        rip,
+        gpa0,
+        context,
+        page_gens(),
+        &|| control().gen_wrapped,
+        mapped,
+    )?;
     if remapped || (found.is_none() && count_remap && remap_check(rip, context, gpa0)) {
         control().remapped += 1;
     }
-    let Some(id) = found else {
+    let Some((id, matched_walked)) = found else {
         return Ok(None);
     };
     let b = block_by_id(id);
@@ -1338,7 +1261,14 @@ pub fn tlb(global: bool) -> Option<u64> {
                     unsafe { l1_list(t, kept).write(i as u32) };
                     kept += 1;
                 } else {
-                    crate::study::note_cr3_evict(id, dl1_entry[0], ctx, old_epoch);
+                    crate::study::note_cr3_evict(
+                        id,
+                        dl1_entry[0],
+                        ctx,
+                        old_epoch,
+                        b.guest_bytes,
+                        o & area::L1_LARGE != 0,
+                    );
                     empty_l1(t, i);
                     control().unvalidated += 1;
                     unsafe { l1_owner(t, i).write(l1_owner(t, i).read() & area::L1_NEXT) };
@@ -1967,7 +1897,6 @@ pub fn shared_at(t: &'static Block, rip: u64, walked: u32) -> Result<&'static Bl
         return Err(natemu_abi::execution::refusal::PLACE);
     }
     counted(count::INSTANCES);
-    control().tl1_walked = u64::from(walked);
     unsafe { entered_slot(rip).write([rip, t.source_gpa[0], t.source_gpa[1], 0]) };
     control().entered_any = 1;
     Ok(t)
@@ -2035,16 +1964,26 @@ fn ctlb_table() -> *mut u64 {
     lookup_area::<u64>(area::CTLB)
 }
 #[cfg(feature = "io-test-hooks")]
-pub(crate) fn guard_stop_ctlb(s: &mut State, b: &Block, miss: bool) -> u64 {
-    let slot = unsafe { ctlb_table().add(area::ctlb_slot(b.rip)) };
+pub(crate) fn guard_stop_ctlb(s: &mut State, id: u32, miss: bool) -> Option<u64> {
+    let (rip, gpa0) = {
+        let b = block_by_id(id);
+        (b.rip, b.source_gpa[0])
+    };
+    let slot = unsafe { ctlb_table().add(area::ctlb_slot(rip)) };
     if miss {
         unsafe { slot.write(0) };
-    } else if let Some(walked) = crate::execution::guard_stop_walk(s, b.rip, b.source_gpa[0]) {
+    } else if let Some(walked) = crate::execution::guard_stop_walk(s, rip, gpa0) {
+        let b = block_by_id(id);
+        let st = state_acquire(b);
+        if st & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY || b.flags & DEAD != 0 {
+            unsafe { slot.write(0) };
+            return None;
+        }
         ctlb_fill(b, walked);
     } else {
         unsafe { slot.write(0) };
     }
-    unsafe { slot.read() }
+    Some(unsafe { slot.read() })
 }
 fn ctlb_list() -> *mut u32 {
     lookup_area::<u32>(area::CTLB_LIST)
@@ -4144,6 +4083,7 @@ fn region(r: u64) -> (usize, u64) {
 pub fn invlpg(address: u64) -> Option<u64> {
     crate::execution::page_record::invalidated(address);
     ctlb_invalidate(address);
+    crate::study::clear_cr3_evicts_at(address);
     let page = address >> 12;
     let r = address >> 21;
     let (w, bit) = region(r);

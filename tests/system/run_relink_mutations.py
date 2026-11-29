@@ -178,6 +178,32 @@ def _has_guest_stats(stats):
     return False
 
 
+def _matching_program_entries(report, prog):
+    pat = re.compile(rf'^(?:k1|adv)-{re.escape(prog)}@\d+$')
+    return [e for e in report if isinstance(e, dict) and pat.match(str(e.get('name', '')))]
+
+
+def _entry_has_genuine_failure(entry):
+    problems = entry.get('problems') or []
+    return bool(
+        problems
+        and _has_guest_stats(entry.get('stats'))
+        and any(not _is_driver_or_signal_error(str(p)) for p in problems)
+    )
+
+
+def _missing_program_failures(k1_data, expected_programs):
+    report = k1_data.get('report') if isinstance(k1_data, dict) else None
+    if not isinstance(report, list) or not report:
+        return list(expected_programs)
+    missing = []
+    for prog in expected_programs:
+        entries = _matching_program_entries(report, prog)
+        if not any(_entry_has_genuine_failure(e) for e in entries):
+            missing.append(prog)
+    return missing
+
+
 def _has_genuine_k1_failure(k1_data):
     if not isinstance(k1_data, dict):
         return False
@@ -186,20 +212,12 @@ def _has_genuine_k1_failure(k1_data):
         return False
     report = k1_data.get('report')
     if isinstance(report, list) and report:
-        for entry in report:
-            if not isinstance(entry, dict):
-                continue
-            problems = entry.get('problems') or []
-            if not problems:
-                continue
-            if _has_guest_stats(entry.get('stats')) and any(not _is_driver_or_signal_error(str(p)) for p in problems):
-                return True
-        return False
+        return any(_entry_has_genuine_failure(entry) for entry in report if isinstance(entry, dict))
     return any(not _is_driver_or_signal_error(str(f)) for f in failures)
 
 
-def classify_k1_result(returncode, stdout, stderr, k1_data):
-    """Classify a `run_k1.py` outcome as GREEN, red, or error (distinguishing real K1 / link-audit failures from driver/signal crashes)."""
+def classify_k1_result(returncode, stdout, stderr, k1_data, expected_programs=None):
+    """Classify a `run_k1.py` outcome as GREEN, red, partial, or error (distinguishing real K1 / link-audit failures from driver/signal crashes)."""
     if returncode == 0:
         return 'GREEN'
     combined = (stdout or '') + '\n' + (stderr or '')
@@ -216,9 +234,15 @@ def classify_k1_result(returncode, stdout, stderr, k1_data):
     )
     if any(m in combined for m in harness_markers) or _SIGNAL_DEATH_RE.search(combined):
         return 'error: ' + combined[-600:]
-    if _has_audit_diagnostic(combined) or _has_genuine_k1_failure(k1_data):
+    if _has_audit_diagnostic(combined):
         return 'red'
-    return 'error: nonzero exit without genuine K1 failure: ' + combined[-600:]
+    if not _has_genuine_k1_failure(k1_data):
+        return 'error: nonzero exit without genuine K1 failure: ' + combined[-600:]
+    if expected_programs:
+        missing = _missing_program_failures(k1_data, expected_programs)
+        if missing:
+            return 'partial: missing genuine failure for ' + ','.join(missing)
+    return 'red'
 
 
 def run_one(name, a, src_root, target_base, base_host):
@@ -271,7 +295,8 @@ def run_one(name, a, src_root, target_base, base_host):
             if not stores or any(s != 0 for s in stores):
                 return f'RED (baseline store_regions != 0 under --store-off: {stores})'
             return 'green'
-        return classify_k1_result(r.returncode, r.stdout, r.stderr, k1_data)
+        expected_programs = [p.strip() for p in programs.split(',') if p.strip()]
+        return classify_k1_result(r.returncode, r.stdout, r.stderr, k1_data, expected_programs=expected_programs)
     finally:
         for path, text in saved.items():
             (src_root / path).write_text(text)

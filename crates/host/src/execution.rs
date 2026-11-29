@@ -7946,9 +7946,9 @@ mod tests {
     #[test]
     fn shared_table_template_and_translation_coexist() {
         use super::runtime_cache_s1::{
-            MappedPage, PublishOutcome, execute_match, find_executable, find_template,
-            invalidate_page_gen, mark_block_dead, publish_probe, publish_record, shared_at_ok,
-            template_match,
+            ExecuteStep, Mapped, MappedPage, PublishOutcome, execute_match, find_executable,
+            find_template, invalidate_page_gen, mark_block_dead, publish_probe, publish_record,
+            shared_at_ok, template_match,
         };
         use natemu_abi::shared::{Probe, Table};
         use std::cell::UnsafeCell;
@@ -8075,16 +8075,16 @@ mod tests {
 
         // Executable lookup at `rip_a` must hit `abs_id` (not `trans_id`), and `rip_b` has no executable hit.
         assert_eq!(
-            find_executable(&table, block_by_id, rip_a, gpa0, context, &gens, &|| gen_wrapped, |_| {
-                MappedPage::Unknown
+            find_executable(&table, block_by_id, rip_a, gpa0, context, &gens, &|| gen_wrapped, &mut |_| {
+                Mapped::Yes(0)
             }),
-            (Some((abs_id, None)), false)
+            Ok((Some((abs_id, 0)), false))
         );
         assert_eq!(
-            find_executable(&table, block_by_id, rip_b, gpa0, context, &gens, &|| gen_wrapped, |_| {
-                MappedPage::Unknown
+            find_executable(&table, block_by_id, rip_b, gpa0, context, &gens, &|| gen_wrapped, &mut |_| {
+                Mapped::Yes(0)
             }),
-            (None, false)
+            Ok((None, false))
         );
 
         // Template lookup at `rip_b` prefers `TRANSLATION` (`trans_id`), and with sharing disabled (`PIC_OFF`) falls back to `abs_id`.
@@ -8146,9 +8146,9 @@ mod tests {
                 context,
                 &gens,
                 &|| gen_wrapped,
-                |_| MappedPage::Unknown,
+                &mut |_| Mapped::Yes(0),
             ),
-            (None, false),
+            Ok((None, false)),
             "TRANSLATION record must never satisfy execute lookup"
         );
         assert_eq!(
@@ -8238,9 +8238,15 @@ mod tests {
                 context,
                 &gens,
                 &|| gen_wrapped,
-                |_| panic!("NC3a violated: page1 walked on BLOCK_UNREADY executable record"),
+                &mut |snap| {
+                    assert_ne!(
+                        snap.id, unready_exec_id,
+                        "NC3a violated: mapped called on BLOCK_UNREADY executable record"
+                    );
+                    Mapped::Yes(0)
+                },
             ),
-            (Some((live_exec_id, None)), false)
+            Ok((Some((live_exec_id, 0)), false))
         );
 
         let unready_trans_gpa0 = 41 << 12;
@@ -8321,9 +8327,9 @@ mod tests {
                 context,
                 &gens,
                 &|| gen_wrapped,
-                |_| panic!("NC3a: direct execute_match walked page1 on BLOCK_UNREADY"),
+                &mut |_| panic!("NC3a: direct execute_match walked page1 on BLOCK_UNREADY"),
             ),
-            (Probe::Other, None, false)
+            ExecuteStep::Other { remapped: false }
         );
         let mut best_abs = None;
         let mut saw_wrong_page1 = false;
@@ -8376,22 +8382,36 @@ mod tests {
             PublishOutcome::Ready(cross_id)
         );
         assert_eq!(
-            find_executable(&table, block_by_id, cross_rip, cross_gpa0, context, &gens, &|| gen_wrapped, |_| {
-                MappedPage::Ok(gpa1, cache::WALK_LARGE)
+            find_executable(&table, block_by_id, cross_rip, cross_gpa0, context, &gens, &|| gen_wrapped, &mut |snap| {
+                if snap.paddr2 == gpa1 {
+                    Mapped::Yes(cache::WALK_LARGE)
+                } else {
+                    Mapped::No
+                }
             }),
-            (Some((cross_id, Some(cache::WALK_LARGE))), false)
+            Ok((Some((cross_id, cache::WALK_LARGE)), false))
         );
         assert_eq!(
-            find_executable(&table, block_by_id, cross_rip, cross_gpa0, context, &gens, &|| gen_wrapped, |_| {
-                MappedPage::Ok(18 << 12, 0)
+            find_executable(&table, block_by_id, cross_rip, cross_gpa0, context, &gens, &|| gen_wrapped, &mut |snap| {
+                if snap.paddr2 == (18 << 12) {
+                    Mapped::Yes(0)
+                } else {
+                    Mapped::No
+                }
             }),
-            (None, true)
+            Ok((None, true))
         );
         assert_eq!(
-            find_executable(&table, block_by_id, cross_rip, cross_gpa0, context, &gens, &|| gen_wrapped, |_| {
-                MappedPage::No
+            find_executable(&table, block_by_id, cross_rip, cross_gpa0, context, &gens, &|| gen_wrapped, &mut |_| {
+                Mapped::No
             }),
-            (None, true)
+            Ok((None, true))
+        );
+        assert_eq!(
+            find_executable(&table, block_by_id, cross_rip, cross_gpa0, context, &gens, &|| gen_wrapped, &mut |_| {
+                Mapped::Unknown
+            }),
+            Err(super::runtime_cache_s1::LookupBail)
         );
         assert_eq!(
             find_template(
@@ -8523,10 +8543,10 @@ mod tests {
         invalidate_page_gen(&gens, gpa0, &mut gen_wrapped);
         invalidate_page_gen(&gens, gpa1, &mut gen_wrapped);
         assert_eq!(
-            find_executable(&table, block_by_id, rip_a, gpa0, context, &gens, &|| gen_wrapped, |_| {
-                MappedPage::Unknown
+            find_executable(&table, block_by_id, rip_a, gpa0, context, &gens, &|| gen_wrapped, &mut |_| {
+                Mapped::Yes(0)
             }),
-            (None, false),
+            Ok((None, false)),
             "stale PAGE_GENS must suppress execute_match"
         );
         assert_eq!(
@@ -8545,18 +8565,81 @@ mod tests {
             "stale PAGE_GENS must suppress template_match"
         );
         assert_eq!(
-            find_executable(&table, block_by_id, cross_rip, cross_gpa0, context, &gens, &|| gen_wrapped, |_| {
-                MappedPage::Ok(gpa1, 0)
+            find_executable(&table, block_by_id, cross_rip, cross_gpa0, context, &gens, &|| gen_wrapped, &mut |snap| {
+                if snap.paddr2 == gpa1 {
+                    Mapped::Yes(0)
+                } else {
+                    Mapped::No
+                }
             }),
-            (None, false),
+            Ok((None, false)),
             "stale page1 PAGE_GENS must suppress cross-page execute_match"
+        );
+
+        // Post-walk PAGE_GENS invalidation on page1 INSIDE `mapped` must be caught by post-walk re-acquisition.
+        let cross_post_id = 12u32;
+        let cross_post_gpa0 = 31 << 12;
+        let cross_post_gpa1 = 32 << 12;
+        let cross_post_rip = 0x0000_0000_5100_0ff8u64;
+        set_block(
+            cross_post_id,
+            test_block(
+                cross_post_rip,
+                cross_post_gpa0,
+                cross_post_gpa1,
+                context,
+                cache::RELOCATABLE,
+                [1, 1],
+                cache::BLOCK_UNREADY,
+            ),
+        );
+        assert_eq!(
+            publish_record(
+                &table,
+                block_by_id,
+                block_ptr_by_id,
+                &gens,
+                &|| gen_wrapped,
+                cross_post_id,
+                1,
+                1,
+                |_| true,
+                || true,
+                || 1,
+                || {},
+                |_| {},
+                |_| panic!("unexpected retire for cross_post_id"),
+            ),
+            PublishOutcome::Ready(cross_post_id)
+        );
+        let gw_post = AtomicU64::new(gen_wrapped);
+        assert_eq!(
+            find_executable(
+                &table,
+                block_by_id,
+                cross_post_rip,
+                cross_post_gpa0,
+                context,
+                &gens,
+                &|| gw_post.load(core::sync::atomic::Ordering::Acquire),
+                &mut |snap| {
+                    assert_eq!(snap.id, cross_post_id);
+                    assert_eq!(snap.paddr2, cross_post_gpa1);
+                    let mut gw = gw_post.load(core::sync::atomic::Ordering::Acquire);
+                    invalidate_page_gen(&gens, cross_post_gpa1, &mut gw);
+                    gw_post.store(gw, core::sync::atomic::Ordering::SeqCst);
+                    Mapped::Yes(0)
+                },
+            ),
+            Ok((None, false)),
+            "post-walk page1 PAGE_GENS mutation inside mapped must reject execute_match"
         );
     }
 
     #[test]
     fn publish_readiness_and_generation_protocol() {
         use super::runtime_cache_s1::{
-            MappedPage, PublishOutcome, advance_shared_epoch, drain_pending_with_rollover,
+            Mapped, MappedPage, PublishOutcome, advance_shared_epoch, drain_pending_with_rollover,
             find_executable, find_template, gens_live_in, invalidate_page_gen, mark_block_dead,
             publish_record, state_acquire,
         };
@@ -8682,9 +8765,9 @@ mod tests {
                             context,
                             &gens,
                             &|| gen_wrapped,
-                            |_| MappedPage::Unknown,
+                            &mut |_| Mapped::Yes(0),
                         ),
-                        (None, false)
+                        Ok((None, false))
                     );
                     st.1 = true;
                     gate.1.notify_all();
@@ -8702,9 +8785,9 @@ mod tests {
                     context,
                     &gens,
                     &|| gen_wrapped,
-                    |_| MappedPage::Unknown,
+                    &mut |_| Mapped::Yes(0),
                 ),
-                (Some((paused_id, None)), false)
+                Ok((Some((paused_id, 0)), false))
             );
         }
 
@@ -8757,8 +8840,8 @@ mod tests {
                 "stale publish must never set BLOCK_READY"
             );
             assert_eq!(
-                find_executable(&table, block_by_id, rip, gpa0, context, &gens, &|| gen_wrapped, |_| MappedPage::Unknown),
-                (None, false)
+                find_executable(&table, block_by_id, rip, gpa0, context, &gens, &|| gen_wrapped, &mut |_| Mapped::Yes(0)),
+                Ok((None, false))
             );
         }
 
@@ -8903,8 +8986,8 @@ mod tests {
                 window: 64,
             };
             assert_eq!(
-                find_executable(&table, block_by_id, rip, gpa0, context, &gens, &|| gen_wrapped, |_| MappedPage::Unknown),
-                (None, false)
+                find_executable(&table, block_by_id, rip, gpa0, context, &gens, &|| gen_wrapped, &mut |_| Mapped::Yes(0)),
+                Ok((None, false))
             );
         }
 
@@ -8984,14 +9067,15 @@ mod tests {
                     context,
                     &gens,
                     &|| gw_cell.load(Acquire),
-                    |_| {
+                    &mut |snap| {
+                        assert_eq!(snap.paddr2, gpa_b);
                         let mut gw = gw_cell.load(Acquire);
                         invalidate_page_gen(&gens, (roll_page as u64) << 12, &mut gw);
                         gw_cell.store(gw, SeqCst);
-                        MappedPage::Ok(gpa_b, 0)
+                        Mapped::Yes(0)
                     },
                 ),
-                (None, false),
+                Ok((None, false)),
                 "rollover on unrelated page during page1 walk must reject executable hit"
             );
             assert_eq!(gw_cell.load(Acquire), 1);
@@ -13434,7 +13518,7 @@ mod tests {
     #[test]
     fn s3_leaves_share_non_poisoning_and_table_collision_chain() {
         use super::runtime_cache_s1::{
-            MappedPage, find_executable, leaves, share_target_global_eligible,
+            Mapped, find_executable, leaves, share_target_global_eligible,
         };
         use natemu_abi::shared::Table;
         use std::sync::atomic::AtomicU64;
@@ -13481,7 +13565,7 @@ mod tests {
             natemu_abi::shared::Published::Here
         ));
         gens[(gpa_a >> 12) as usize].store(2, core::sync::atomic::Ordering::SeqCst);
-        let (found, _) = find_executable(
+        let found = find_executable(
             &table,
             |id| &blocks[id as usize],
             rip_b,
@@ -13489,9 +13573,23 @@ mod tests {
             3,
             &gens,
             &|| 0,
-            |_| MappedPage::No,
+            &mut |_| Mapped::Yes(0),
         );
-        assert_eq!(found, Some((2, None)), "live neighbor must remain findable past stale PAGE_GENS entry");
+        assert_eq!(found, Ok((Some((2, 0)), false)), "live neighbor must remain findable past stale PAGE_GENS entry");
+        let post_mut = find_executable(
+            &table,
+            |id| &blocks[id as usize],
+            rip_b,
+            gpa_b,
+            3,
+            &gens,
+            &|| 0,
+            &mut |_| {
+                gens[(gpa_b >> 12) as usize].store(2, core::sync::atomic::Ordering::SeqCst);
+                Mapped::Yes(0)
+            },
+        );
+        assert_eq!(post_mut, Ok((None, false)), "post-walk PAGE_GENS mutation inside mapped must reject neighbor");
     }
 
     #[test]

@@ -2372,9 +2372,26 @@ def pcid_study_checks(a):
         a.host, _ = vm.build()
     rt = pcid_runtime(a)
     outcomes = []
-    # (name, k, expect_refill_nonzero)
-    for name, k, want_refill in (('cr3-link', 10, True), ('invlpg-page', 10, False), ('l1-triple', 10, False)):
-        prog = program(name, 1, k)
+    cr3_invlpg = program('cr3-switch', 1, 1)
+    cr3_invlpg['name'] = 'k1-cr3-invlpg-excl@1'
+    cr3_invlpg['bodies'] = [P.body(P.SYS_CODE(0), P.sys_text(
+        0,
+        call('0')
+        + '    mov r8, rax\n'
+        + '    mov rax, {tb:#x}\n    mov cr3, rax\n'
+        + '    mov rax, {V:#x}\n    invlpg [rax]\n'
+        + '    mov rax, {ta:#x}\n    mov cr3, rax\n'
+        + call('1')
+        + '    mov r9, rax\n',
+    ))]
+    # (name, prog, want_refill)
+    cases = [
+        ('cr3-link', program('cr3-link', 1, 10), True),
+        ('invlpg-page', program('invlpg-page', 1, 10), False),
+        ('cr3-invlpg-excl', cr3_invlpg, False),
+        ('l1-triple', program('l1-triple', 1, 10), False),
+    ]
+    for name, prog, want_refill in cases:
         out, problems = run(a, prog, [], a.host, rt, f'-pcid-{name}', check=False)
         for v, c in enumerate(out['cpus'] if out else []):
             ps = c['stats']['k1'].get('pcid_study')
