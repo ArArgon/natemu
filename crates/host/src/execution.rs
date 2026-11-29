@@ -9248,33 +9248,32 @@ mod tests {
                         |_| panic!("paused live publish must not retire"),
                     )
                 });
-                {
+                let (raw_empty, blk_state, found) = {
                     let mut st = gate.0.lock().unwrap();
                     while !st.0 {
                         st = gate.1.wait(st).unwrap();
                     }
-                    assert!(
-                        paused_slots.iter().all(|s| s.load(Acquire) == 0),
-                        "raw slot must remain unpublished before BLOCK_READY"
-                    );
-                    assert_eq!(state_acquire(block_by_id(paused_id)), cache::BLOCK_UNREADY);
-                    assert_eq!(
-                        find_executable(
-                            &table,
-                            block_by_id,
-                            rip,
-                            gpa0,
-                            context,
-                            &gens,
-                            &|| gen_wrapped,
-                            &mut |_| Mapped::Yes(0),
-                        ),
-                        Ok((None, false))
+                    let raw_empty = paused_slots.iter().all(|s| s.load(Acquire) == 0);
+                    let blk_state = state_acquire(block_by_id(paused_id));
+                    let found = find_executable(
+                        &table,
+                        block_by_id,
+                        rip,
+                        gpa0,
+                        context,
+                        &gens,
+                        &|| gen_wrapped,
+                        &mut |_| Mapped::Yes(0),
                     );
                     st.1 = true;
                     gate.1.notify_all();
-                }
-                assert_eq!(prod.join().unwrap(), PublishOutcome::Ready(paused_id));
+                    (raw_empty, blk_state, found)
+                };
+                let joined = prod.join().unwrap();
+                assert!(raw_empty, "raw slot must remain unpublished before BLOCK_READY");
+                assert_eq!(blk_state, cache::BLOCK_UNREADY);
+                assert_eq!(found, Ok((None, false)));
+                assert_eq!(joined, PublishOutcome::Ready(paused_id));
             });
             assert_eq!(state_acquire(block_by_id(paused_id)), cache::BLOCK_READY);
             assert!(paused_slots.iter().any(|s| s.load(Acquire) != 0));
@@ -14287,5 +14286,178 @@ mod tests {
             let c: cache::Control = no_store.vcpu(v).read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
             assert_eq!((c.store_regions, c.away), (0, 1));
         }
+    }
+
+    #[test]
+    fn s4a_r7_chunk_publish_cap_l1_arena_and_sys_rec_chunks() {
+        use super::runtime_cache_s1::{
+            PublishOutcome, fits_empty_store_code_in, fits_empty_store_system_in,
+            l1_arena_drain_page, l1_arena_push, publish_record_capped, state_acquire,
+            sys_rec_chunks_find,
+        };
+        use natemu_abi::shared::Table;
+        use std::cell::UnsafeCell;
+        use std::sync::atomic::Ordering::{Acquire, Release};
+
+        // 1) Cap validation (`fits_empty_store_*`) & `parse_store_bound_u64` out-of-range rejections.
+        let full_rec = cache::store::RECORD_CHUNK_BYTES;
+        assert!(fits_empty_store_code_in(1, cache::store::CHUNK_BYTES, full_rec, 1, 1, 0, 64, 0, 128));
+        assert!(!fits_empty_store_code_in(0, cache::store::CHUNK_BYTES, full_rec, 1, 1, 0, 64, 0, 128));
+        assert!(!fits_empty_store_code_in(1, cache::store::CHUNK_BYTES - 1, full_rec, 1, 1, 0, 64, 0, 128));
+        assert!(!fits_empty_store_code_in(1, cache::store::CHUNK_BYTES, full_rec - 1, 1, 1, 0, 64, 0, 128));
+        assert!(!fits_empty_store_code_in(1, cache::store::CHUNK_BYTES, full_rec, 0, 1, 0, 64, 0, 128));
+        assert!(!fits_empty_store_code_in(1, cache::store::CHUNK_BYTES, full_rec, 1, 0, 0, 64, 0, 128));
+        assert!(fits_empty_store_code_in(1, cache::store::CHUNK_BYTES, full_rec, 1, 1, 1, cache::store::CHUNK_BYTES - 64, 0, 128));
+        assert!(!fits_empty_store_code_in(1, cache::store::CHUNK_BYTES, full_rec, 1, 1, 1, cache::store::CHUNK_BYTES - 60, 0, 128));
+        assert!(fits_empty_store_system_in(full_rec, 1, 1));
+        assert!(!fits_empty_store_system_in(full_rec - 1, 1, 1));
+        assert_eq!(parse_store_bound_str("TEST_STORE_CAP", None, 16, 1, 32), Ok(16));
+        assert!(parse_store_bound_str("TEST_STORE_CAP", Some("0"), 16, 1, 32).is_err());
+        assert!(parse_store_bound_str("TEST_STORE_CAP", Some("33"), 16, 1, 32).is_err());
+        assert!(parse_store_bound_str("TEST_STORE_CAP", Some("bad"), 16, 1, 32).is_err());
+
+        // 2) R7 publish order: `ChunkTable` (`count` + `records`) committed BEFORE `BLOCK_READY` and BEFORE L2 CAS (`probe`).
+        let ct = UnsafeCell::new(cache::store::ChunkTable {
+            epoch: 1,
+            count: 0,
+            owner: 0,
+            records: [0; cache::store::CHUNK_MAX_RECORDS],
+        });
+        let blocks = [
+            UnsafeCell::new(test_block(0, u64::MAX, u64::MAX, 0, 0, [0, 0], 0)),
+            UnsafeCell::new(test_block(0x1000, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_UNREADY)),
+        ];
+        let backing = [0u64; 64];
+        let slots = unsafe { std::slice::from_raw_parts(backing.as_ptr() as *const AtomicU64, 64) };
+        let table = Table { slots, epoch: 1, window: 64 };
+        let gens = [AtomicU32::new(1), AtomicU32::new(1), AtomicU32::new(1)];
+        let l2_live = AtomicU64::new(0);
+        let saw_ready_before_l2 = std::cell::Cell::new(false);
+        let outcome = publish_record_capped(
+            &table,
+            |id| unsafe { &*blocks[id as usize].get() },
+            |id| blocks[id as usize].get(),
+            &gens,
+            &|| 0,
+            1,
+            1,
+            1,
+            None,
+            Some((&l2_live, 8)),
+            |_| true,
+            || true,
+            || 1,
+            || unsafe {
+                let p = ct.get();
+                (*p).records[0] = 1;
+                AtomicU32::from_ptr(&raw mut (*p).count).store(1, Release);
+            },
+            |id| unsafe {
+                let p = ct.get();
+                assert_eq!(AtomicU32::from_ptr(&raw mut (*p).count).load(Acquire), 1);
+                assert_eq!((*p).records[0], id);
+                assert_eq!(state_acquire(&*blocks[id as usize].get()), cache::BLOCK_READY);
+                saw_ready_before_l2.set(true);
+            },
+            |_| {},
+        );
+        assert_eq!(outcome, PublishOutcome::Ready(1));
+        assert!(saw_ready_before_l2.get());
+        assert_eq!(unsafe { (*ct.get()).count }, 1);
+        assert_eq!(l2_live.load(SeqCst), 1);
+
+        // 3) `L1_ARENA` slot 65,535 (`L1_ENTRIES - 1`), drain, and overflow reset preserving `SEGMENT_SLOTS`.
+        let mut head = 0u32;
+        let mut arena = vec![cache::L1FrameItem::default(); 8];
+        let mut used = 0u64;
+        let max_slot = cache::L1_ENTRIES - 1;
+        assert_eq!(max_slot, 65_535);
+        l1_arena_push(&mut head, &mut arena, &mut used, cache::L1_TABLES - 1, max_slot, 77);
+        assert_eq!(used, 1);
+        let mut drained = Vec::new();
+        l1_arena_drain_page(&mut head, &arena, |t, slot, id| drained.push((t, slot, id)));
+        assert_eq!(drained, vec![(cache::L1_TABLES - 1, 65_535, 77)]);
+        assert_eq!(head, 0);
+        // Guard against SEGMENT_SLOTS eviction: `segment_slot` never collides with valid user entries.
+        assert!(cache::segment_slot(cache::SEGMENT_TABLE, cache::SEGMENT_SLOTS[0]));
+
+        // 4) `SYS_REC_CHUNKS` committed-prefix scan ignores unallocated suffix (`count..`).
+        let stride_ids = (cache::store::SYS_RECORD_STRIDE >> 4) as u32;
+        let base_id = (cache::FIRST_RECORD_OFFSET >> 4) as u32;
+        let sys_blocks = vec![
+            test_block(0, u64::MAX, u64::MAX, 0, 0, [0, 0], 0);
+            (base_id + 3 * stride_ids) as usize
+        ];
+        let mut sb0 = test_block(0x5000, 0x1000, u64::MAX, 3, cache::SYSTEM, [1, 0], cache::BLOCK_READY);
+        sb0.owner = 0;
+        let mut sb1_uncommitted = test_block(0x6000, 0x1000, u64::MAX, 3, cache::SYSTEM, [1, 0], cache::BLOCK_READY);
+        sb1_uncommitted.owner = 0;
+        let mut vec_blocks = sys_blocks;
+        vec_blocks[base_id as usize] = sb0;
+        vec_blocks[(base_id + stride_ids) as usize] = sb1_uncommitted;
+        let chunks = [
+            cache::SysRecChunk { chunk_off: cache::FIRST_RECORD_OFFSET as u32, count: 1 },
+        ];
+        assert!(sys_rec_chunks_find(&chunks, |id| &vec_blocks[id as usize], |b| b.rip == 0x5000).is_some());
+        assert!(sys_rec_chunks_find(&chunks, |id| &vec_blocks[id as usize], |b| b.rip == 0x6000).is_none());
+
+        // 5) D12 `check_links`: rejects eligible exit left as `SVC_LINK` and ineligible `rep_exit` patched to `b slot_k`.
+        let store_1 = cache::store::Layout::new(1, 2 << 20);
+        let ram_1 = 2 << 20;
+        let store_off_1 = exec::BACKING_BYTES;
+        let mem_1 = Memory::with_size(store_off_1 + store_1.backing_bytes() as usize + ram_1).unwrap();
+        let gram_1 = unsafe { GuestRam::new(0, ram_1 as u64, mem_1.0 as u64 + store_off_1 as u64 + store_1.backing_bytes() as u64) };
+        let area_1 = Area {
+            memory: &mem_1,
+            vcpu: 0,
+            vcpus: 1,
+            epoch: 0,
+            base: 0,
+            ram: gram_1,
+            store: Some(store_1),
+            store_offset: store_off_1,
+        };
+        let mut hdr_1: cache::store::Header = unsafe { std::mem::zeroed() };
+        (hdr_1.regions, hdr_1.guest_pages, hdr_1.epoch, hdr_1.code_limit, hdr_1.record_limit) =
+            (1, store_1.guest_pages, 1, store_1.code_bytes(), store_1.records_bytes());
+        mem_1.write_record(store_off_1 + store_1.lookup_at() as usize, hdr_1);
+        let mut ctl_1: cache::Control = unsafe { std::mem::zeroed() };
+        ctl_1.store_regions = 1;
+        ctl_1.slot_contexts = [cache::NO_CONTEXT; cache::DISPATCH_SLOTS];
+        ctl_1.slot_contexts[1] = 3;
+        area_1.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, ctl_1);
+        for i in 0..exec::probe::THUNKS as u32 {
+            let at = exec::probe::offset(i);
+            for (k, &w) in exec::probe::words(i).iter().enumerate() {
+                area_1.write_record(cache::code_at(at + 4 * k as u64), w);
+            }
+        }
+        let rec_off_1 = cache::FIRST_RECORD_OFFSET;
+        let id_1 = (rec_off_1 >> 4) as u32;
+        let code_1 = cache::REGION_HEAD as u32;
+        let mut sb = test_block(0x1000, 0x1000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
+        (sb.code, sb.code_size, sb.owner) = (code_1, 32, 0);
+        sb.links[0] = exec::LinkPoint { offset: 8, target: 0x2000, word: 0xd280_0000 };
+        mem_1.write_record(store_off_1 + store_1.records_at() as usize + rec_off_1 as usize, sb);
+        let ct_1 = store_off_1 + store_1.records_at() as usize + store_1.chunks_offset() as usize;
+        mem_1.write_record(ct_1 + std::mem::offset_of!(cache::store::ChunkTable, epoch), 1u64);
+        mem_1.write_record(ct_1 + std::mem::offset_of!(cache::store::ChunkTable, owner), 0u32);
+        mem_1.write_record(ct_1 + std::mem::offset_of!(cache::store::ChunkTable, count), 1u32);
+        mem_1.write_record(ct_1 + std::mem::offset_of!(cache::store::ChunkTable, records), id_1);
+        mem_1.write_record(store_off_1 + 8, 0xd280_0000u32);
+        let slot1_off = (cache::DISPATCH + cache::DISPATCH_SLOT_BYTES) as u64;
+        let svc_1 = u64::from(code_1) + 12;
+        let b_slot1 = 0x1400_0000u32 | ((((slot1_off.wrapping_sub(svc_1) as i64) >> 2) as u32) & 0x03ff_ffff);
+        mem_1.write_record(store_off_1 + 12, b_slot1);
+        assert_eq!(check_links(area_1), Ok((1, 1)));
+        // Eligible exit left as SVC_LINK fails D12 audit.
+        mem_1.write_record(store_off_1 + 12, natemu_abi::pic::SVC_LINK);
+        assert!(check_links(area_1).is_err());
+        // Ineligible rep_exit requires SVC_LINK and fails if patched to `b slot_k`.
+        sb.rep_exits = 1;
+        mem_1.write_record(store_off_1 + store_1.records_at() as usize + rec_off_1 as usize, sb);
+        assert_eq!(check_links(area_1), Ok((1, 0)));
+        mem_1.write_record(store_off_1 + 12, b_slot1);
+        assert!(check_links(area_1).is_err());
     }
 }

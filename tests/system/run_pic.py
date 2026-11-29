@@ -89,13 +89,14 @@ def ac(a):
         return [f'driver: {err}']
     g = [int(x, 0) for x in out['gpr']]
     pic = out['stats']['k1']['pic']
+    is_store = out['stats']['k1']['store'][0] >= 1
     problems = []
     if out['stop'] != 'guest_fault' or [int(v, 0) for v in out['fault']] != [17, 0, 0, CODE + lab['ld']]:
         problems.append(f"stop {out['stop']} {out.get('fault')}, want #AC(0) at {CODE + lab['ld']:#x}")
     if (g[8], g[9]) != (2 * L1 + 3 * L2, 5):
         problems.append(f'r8 {g[8]:#x} r9 {g[9]}, want {2 * L1 + 3 * L2:#x} 5')
-    if pic[SHARES] < 1 or pic[INSTANCES] < 1 or pic[SAME] < 1:
-        problems.append(f'shares {pic[SHARES]}, instances {pic[INSTANCES]}, local links {pic[SAME]}: want each at least 1')
+    if pic[SHARES] < 1 or pic[INSTANCES] < 1 or (not is_store and pic[SAME] < 1) or (is_store and (pic[SAME] != 0 or out['stats']['links'] != 0)):
+        problems.append(f'shares {pic[SHARES]}, instances {pic[INSTANCES]}, local links {pic[SAME]}, links {out["stats"]["links"]}')
     return problems
 
 def fence(a):
@@ -191,9 +192,10 @@ def user(a, name, env):
         os.environ.clear()
         os.environ.update(saved)
     if not out:
-        return [f'driver: {err}'], [0] * 32
+        return [f'driver: {err}'], [0] * 32, False
     g = [int(x, 0) for x in out['gpr']]
     pic = out['stats']['k1']['pic']
+    is_store = out['stats']['k1']['store'][0] >= 1
     problems = [f'{r} {g[ref.REGS.index(r)]:#x}, want {v:#x}' for r, v in want.items() if g[ref.REGS.index(r)] != v]
     got = [int(x, 0) for x in out.get('fault', [])]
     if fault:
@@ -202,9 +204,12 @@ def user(a, name, env):
             problems.append(f"stop {out['stop']} fault {out.get('fault')} delivered {out.get('delivered')}, want #PF at {fault[1]:#x} CR2 {fault[2]:#x}")
     elif out['stop'] != 'reached' or int(out['rip'], 0) != CODE + lab['end'] + 1:
         problems.append(f"stop {out['stop']} {out.get('reason')} at {out.get('rip')} {out.get('fault')}")
-    if pic[INSTANCES] < least_instances or pic[CHECKED] < least_checked:
+    if is_store:
+        if pic[INSTANCES] < least_instances or pic[CHECKED] != 0 or out['stats']['links'] != 0:
+            problems.append(f'D12 instances {pic[INSTANCES]} (want >= {least_instances}), checked {pic[CHECKED]}, links {out["stats"]["links"]}')
+    elif pic[INSTANCES] < least_instances or pic[CHECKED] < least_checked:
         problems.append(f'instances {pic[INSTANCES]}, checked links {pic[CHECKED]}: at least {least_instances}, {least_checked}')
-    return problems, pic
+    return problems, pic, is_store
 
 
 HALTS = ('bad_link', 'bad_stop', 'bad_reply', 'reuse_mismatch', 'status=4', 'unknown_abort')
@@ -232,13 +237,15 @@ def main():
         # The CPL-3 cases (clean in `user`; under each test mode with it, as the K1 programs below).
         env = {} if mode == 'user' else {'NATEMU_PIC_TEST': mode}
         user_bad = []
+        user_store = False
         for name in USER:
-            problems, pic = user(d, name, env)
+            problems, pic, is_store = user(d, name, env)
+            user_store = user_store or is_store
             if mode.startswith('forge'):
                 problems = [p for p in problems if any(h in p for h in HALTS) or p.startswith('driver')]
             elif mode in ('and', 'str', 'body', 'svc'):
                 want = SVC_STOPS if mode == 'svc' else ENTRY_STOPS + ['and', 'str', 'body'].index(mode)
-                if not pic[want] and (mode != 'svc' or pic[CHECKED]):
+                if not pic[want] and (mode != 'svc' or pic[CHECKED] or is_store):
                     problems.append(f'no stop at the tested word (counter {want})')
             user_bad += [f'{name}: {p}' for p in problems]
         if mode == 'user':
@@ -278,9 +285,15 @@ def main():
         tail = [sum(t[i] for t in tails) for i in range(2)] if tails else [0, 0]
         if mode == 'svc' and tail[0] == 0:
             bad.append('no tail built')
-        for k, name in [(SAME, 'local shared'), (CHECKED, 'checked'), (ABS_TO_SHARED, 'absolute into shared')]:
-            if total[k] == 0:
-                bad.append(f'no {name} link')
+        report_store = any(s['k1']['store'][0] >= 1 for r in report for s in r.get('stats') or [] if 'k1' in s)
+        if report_store or user_store:
+            for k, name in [(SAME, 'local shared'), (CHECKED, 'checked'), (ABS_TO_SHARED, 'absolute into shared')]:
+                if total[k] != 0:
+                    bad.append(f'D12 unexpected {name} link count {total[k]}')
+        else:
+            for k, name in [(SAME, 'local shared'), (CHECKED, 'checked'), (ABS_TO_SHARED, 'absolute into shared')]:
+                if total[k] == 0:
+                    bad.append(f'no {name} link')
         if total[UNPROVED]:
             bad.append(f'{total[UNPROVED]} rewrites unproved')
         print(f"{mode}: {'FAIL ' + '; '.join(bad) if bad else 'ok'} (entry stops {total[ENTRY_STOPS:ENTRY_STOPS + 3]}, svc stops "

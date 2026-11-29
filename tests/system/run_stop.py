@@ -106,6 +106,12 @@ def _run_driver(host, runtime, fexc, prog, out_dir, extra=(), env=None, timeout=
         end = s3.body_end(prog, smp.num(prog['cpus'][v]['rip']))
         if c['stop'] != 'reached' or smp.num(c['rip']) != end:
             problems.append(f"cpu{v} stopped {c['stop']} {c['reason']} at {c['rip']} (end {end:#x})")
+        if env and env.get('NATEMU_CHECK_BLOCK_AT') == '1':
+            k1 = c['stats']['k1']
+            if k1.get('block_at_oracle_checks', 0) < 1:
+                problems.append(f"cpu{v}: block_at_oracle_checks={k1.get('block_at_oracle_checks', 0)}, want >= 1")
+            if k1.get('block_at_oracle_mismatches', 0) != 0:
+                problems.append(f"cpu{v}: block_at_oracle_mismatches={k1.get('block_at_oracle_mismatches', 0)}, want 0")
         problems += [f'cpu{v}: {p}' for p in s3.per_vcpu_checks(c)]
     return cpus, problems
 

@@ -367,7 +367,8 @@ finished:"""
             name = f"{prog['name']}-{'one' if limit else 'default'}"
             options = ['--code-cache', str(2 << 20), '--device-at', hex(device), '--flush-peers',
                        '--compile-deadline-ms', '30000'] + ([limit] if limit else [])
-            rc, out, err = driver(a.host, a.runtime, a.fexc, text, a.out / 'work' / name, options, timeout=240)
+            rc, out, err = driver(a.host, a.runtime, a.fexc, text, a.out / 'work' / name, options, timeout=240,
+                                  env={**os.environ, 'NATEMU_STORE_CODE_LIMIT': '2097152'})
             problems = [f'driver exit {rc}: {err[-400:]}'] if rc else []
             capacity = []
             resets = []
@@ -502,7 +503,8 @@ lh2: pause
     atext = events.description(aprog, [[], [], []])
     aopts = ['--code-cache', str(2 << 20), '--compile-deadline-ms', '30000',
              '--s3b-test', f'active-peers,{sig1:x},{sig2:x},{go2:x},{phase:x},{done:x}']
-    rc, out, err = driver(hooks_host, hooks_runtime, a.fexc, atext, a.out / 'work' / 'active-peers', aopts, timeout=240)
+    rc, out, err = driver(hooks_host, hooks_runtime, a.fexc, atext, a.out / 'work' / 'active-peers', aopts, timeout=240,
+                          env={**os.environ, 'NATEMU_STORE_CODE_LIMIT': '2097152'})
     problems = [f'driver exit {rc}: {err[-400:]}'] if rc else []
     if not problems:
         s3b = _parse_kv_json(err, 's3b: ')
@@ -616,7 +618,8 @@ ira1: pause
                + events.description(ir_prog, [[], []]))
     ir_opts = ['--code-cache', str(2 << 20), '--compile-deadline-ms', '30000',
                '--s3b-test', f'init-repark,{ir_sig:x},{ir_go:x}']
-    rc, out, err = driver(a.host, a.runtime, a.fexc, ir_text, a.out / 'work' / 'init-repark', ir_opts, timeout=240)
+    rc, out, err = driver(a.host, a.runtime, a.fexc, ir_text, a.out / 'work' / 'init-repark', ir_opts, timeout=240,
+                          env={**os.environ, 'NATEMU_STORE_CODE_LIMIT': '2097152'})
     problems = [f'driver exit {rc}: {err[-400:]}'] if rc else []
     if not problems:
         s3b = _parse_kv_json(err, 's3b: ')

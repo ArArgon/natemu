@@ -2319,10 +2319,10 @@ def cmd_contain(a, host, runtime):
     report, failures, fresh_runs = {k: [] for k in ('tamper', 'unacked', 'compiler', 'stall', 'spin', 'legit', 'fresh')}, [], [0]
     wd = a.watchdog_ms
 
-    def run(label, text, extra, bound):
+    def run(label, text, extra, bound, env=None):
         """One process, killed if it outlives its bound by SLACK seconds (a hang is then a diff, not a stuck harness)."""
         t = time.monotonic()
-        rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'work' / label, extra, timeout=bound + SLACK)
+        rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'work' / label, extra, timeout=bound + SLACK, env=env)
         return rc, out, err, time.monotonic() - t
 
     def teardown(n, err):
@@ -2358,7 +2358,8 @@ def cmd_contain(a, host, runtime):
                 text = ''.join('cpu\n' + (section if w == v else LOOP) for w in range(n))
                 kick = ['--kick-vcpu', v] if name == 'forge-stop' else []
                 label = f'{name}-n{n}-v{v}'
-                rc, out, err, secs = run(label, text, extra + kick + ['--tamper-vcpu', v], 10)
+                tamper_env = dict(os.environ, NATEMU_STORE_OFF='1') if name in ('word', 'record') else None
+                rc, out, err, secs = run(label, text, extra + kick + ['--tamper-vcpu', v], 10, env=tamper_env)
                 want = [('resident', reason) if w == v else ('cancelled', '') for w in range(n)]
                 stops, diffs = judge(n, rc, out, err, secs, want, 10)
                 if out and name != 'forge-exit' and not out['cpus'][v]['tampered']: diffs.append('not tampered')

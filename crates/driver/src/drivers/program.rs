@@ -3060,7 +3060,18 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
         }
         return Err(e);
     }
-    if let Some(s3b_res) = s3b_result? {
+    let s3b_res = match s3b_result {
+        Ok(res) => res,
+        Err(e) => {
+            let stops: Vec<_> = supervision
+                .outputs
+                .iter()
+                .map(|r| r.as_ref().map(|x| format!("{:?}", x.stop)))
+                .collect();
+            return Err(format!("{e} [stops: {stops:?}]"));
+        }
+    };
+    if let Some(s3b_res) = s3b_res {
         eprintln!("s3b: {s3b_res}");
     }
     if args.io_net {

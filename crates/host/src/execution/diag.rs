@@ -607,7 +607,7 @@ mod tests {
 
     #[test]
     fn locate_shared_store_chunk_step_and_reclaimed_tail() {
-        let store = cache::store::Layout::new(1, 2 << 20);
+        let store = cache::store::Layout::new(4, 2 << 20);
         let ram_bytes = 2 << 20;
         let store_offset = exec::BACKING_BYTES;
         let ram_offset = store_offset + store.backing_bytes() as usize;
@@ -632,7 +632,7 @@ mod tests {
         hdr.record_limit = store.records_bytes();
         memory.write_record(hdr_off, hdr);
 
-        // Chunk 0, record 1 at FIRST_RECORD_OFFSET.
+        // Chunk 0, record 1 at FIRST_RECORD_OFFSET (owned by vCPU 0 in region 0).
         let rec_off = cache::FIRST_RECORD_OFFSET;
         let id = (rec_off >> 4) as u32;
         let mut b: cache::Block = unsafe { std::mem::zeroed() };
@@ -660,11 +660,39 @@ mod tests {
         assert_eq!(rip, 0x7002);
         assert!(note.starts_with("exact"), "{note}");
 
-        // Reject head alias (`in_region < REGION_HEAD`) and out-of-range PC.
-        assert_eq!(locate(area, cache::store::CODE_VA + cache::DISPATCH as u64, None), None);
-        assert_eq!(locate(area, cache::store::CODE_VA + store.code_end(), None), None);
+        // Padding past `code_size` inside chunk 0 must return `None`.
+        assert_eq!(locate(area, cache::store::CODE_VA + u64::from(b.code) + u64::from(b.code_size), None), None);
 
-        // Region 0 STEP bounded to `code_size`.
+        // Late peer chunk in region 3 (chunk owner = 1, active epoch = 3) locates peer block.
+        let r3_chunk = (3 * cache::store::CHUNKS_PER_REGION + 1) as usize;
+        let peer_rec_off = rec_off + 0x200;
+        let peer_id = (peer_rec_off >> 4) as u32;
+        let peer_code = (3 * cache::REGION_BYTES + cache::REGION_HEAD + cache::store::CHUNK_BYTES) as u32;
+        let mut pb: cache::Block = unsafe { std::mem::zeroed() };
+        pb.rip = 0x9000;
+        pb.code = peer_code;
+        pb.code_size = 0x20;
+        pb.guest_bytes = 4;
+        pb.state = cache::BLOCK_READY;
+        pb.owner = 1;
+        memory.write_record(store_offset + store.records_at() as usize + peer_rec_off as usize, pb);
+        let peer_ct_off = ct_off + r3_chunk * size_of::<cache::store::ChunkTable>();
+        memory.write_record(peer_ct_off + std::mem::offset_of!(cache::store::ChunkTable, epoch), 3u64);
+        memory.write_record(peer_ct_off + std::mem::offset_of!(cache::store::ChunkTable, owner), 1u32);
+        memory.write_record(peer_ct_off + std::mem::offset_of!(cache::store::ChunkTable, count), 1u32);
+        memory.write_record(peer_ct_off + std::mem::offset_of!(cache::store::ChunkTable, records), peer_id);
+        assert_eq!(locate(area, cache::store::CODE_VA + u64::from(peer_code) + 8, None).map(|(r, _)| r), Some(0x9000));
+
+        // Reject region-0 & region-3 `DISPATCH`/`PROBES` head aliases and unmapped regions (`>= store.regions`).
+        for r in [0u64, 3u64] {
+            let head_base = cache::store::CODE_VA + r * cache::REGION_BYTES;
+            assert_eq!(locate(area, head_base + cache::DISPATCH as u64, None), None);
+            assert_eq!(locate(area, head_base + cache::PROBES as u64, None), None);
+        }
+        assert_eq!(locate(area, cache::store::CODE_VA + store.code_end(), None), None);
+        assert_eq!(locate(area, cache::store::CODE_VA + 5 * cache::REGION_BYTES + cache::REGION_HEAD, None), None);
+
+        // Region 0 and nonzero-region (region 2) `SLOT` STEP bounded to `code_size`.
         let mut step: cache::Block = unsafe { std::mem::zeroed() };
         (step.rip, step.code_size, step.flags) = (0x8000, 0x10, cache::STEP);
         area.write_record(cache::LOOKUP_OFFSET + cache::STEP_RECORD, step);
@@ -672,7 +700,12 @@ mod tests {
             locate(area, cache::store::CODE_VA + cache::SLOT as u64 + 8, None).map(|(r, _)| r),
             Some(0x8000)
         );
+        assert_eq!(
+            locate(area, cache::store::CODE_VA + 2 * cache::REGION_BYTES + cache::SLOT as u64 + 8, None).map(|(r, _)| r),
+            Some(0x8000)
+        );
         assert_eq!(locate(area, cache::store::CODE_VA + cache::SLOT as u64 + 0x10, None), None);
+        assert_eq!(locate(area, cache::store::CODE_VA + 2 * cache::REGION_BYTES + cache::SLOT as u64 + 0x10, None), None);
 
         // Reclaimed tail origin across epoch returns approximate tail location with note instead of failing.
         let mut tail = b;

@@ -8301,11 +8301,22 @@ mod tests {
         use cache::store;
         assert_eq!(core::mem::size_of::<store::ChunkTable>(), 16_384);
         assert_eq!(store::CHUNK_MAX_RECORDS, 4092);
+        assert_eq!(store::CHUNK_BYTES, 256 * 1024);
         assert_eq!(store::RECORD_CHUNK_BYTES, 256 * 1024);
         assert_eq!(store::GIBS, 10);
+        assert_eq!(store::MAX_SYSTEM_CHUNKS, 16 * 2 * (store::CHUNKS_PER_REGION as usize));
         assert_eq!(core::mem::size_of::<cache::Block>() % 16, 0);
         assert_eq!(core::mem::align_of::<cache::Block>(), 16);
         assert_eq!(cache::LOOKUP_BYTES, 128 * 1024 * 1024);
+        let worst_block_rec = core::mem::size_of::<cache::Block>()
+            + crate::execution::STAGING_BYTES
+            + 4 * (cache::MAX_RELOCS as usize)
+            + 16;
+        assert!(worst_block_rec <= store::RECORD_CHUNK_BYTES as usize - cache::FIRST_RECORD_OFFSET as usize);
+        assert!(store::SYS_RECORD_STRIDE <= store::RECORD_CHUNK_BYTES - cache::FIRST_RECORD_OFFSET);
+        assert!(cache::SEG_BYTES as usize + cache::MAX_BLOCK_BYTES + cache::PIC_LEAD as usize <= store::CHUNK_BYTES as usize);
+        assert!(cache::SEG_BYTES <= store::CHUNK_BYTES);
+        assert!(cache::HOT_ZONE < cache::SEG_BYTES);
         for r in 0..store::MAX_REGIONS {
             for c in [0u64, 1, store::CHUNKS_PER_REGION - 1] {
                 let backing = r * store::REGION_CODE + c * store::CHUNK_BYTES;

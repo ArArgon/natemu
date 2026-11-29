@@ -800,4 +800,25 @@ fn publish_capped_enforces_limit_and_refunds_on_cas_loss() {
     assert_eq!(l2_live2.load(SeqCst), 2);
     assert!(results.contains(&Published::Here));
     assert!(results.contains(&Published::Full));
+
+    // Racing two publishers on the exact same key: winner takes 1 permit (`Here`), loser (`Adopt`) refunds its permit.
+    let backing3 = [0u64; 64];
+    let slots3 = unsafe { core::slice::from_raw_parts(backing3.as_ptr() as *const AtomicU64, 64) };
+    let t3 = Table { slots: slots3, epoch: 1, window: 64 };
+    let l2_live3 = AtomicU64::new(0);
+    let go3 = std::sync::Barrier::new(2);
+    let same_key_results = std::thread::scope(|s| {
+        let a = s.spawn(|| {
+            go3.wait();
+            t3.publish_capped(0x500, 30, &l2_live3, 2, |_| Probe::Match)
+        });
+        let b = s.spawn(|| {
+            go3.wait();
+            t3.publish_capped(0x500, 31, &l2_live3, 2, |_| Probe::Match)
+        });
+        [a.join().unwrap(), b.join().unwrap()]
+    });
+    assert_eq!(l2_live3.load(SeqCst), 1);
+    assert!(same_key_results.contains(&Published::Here));
+    assert!(same_key_results.iter().any(|r| matches!(r, Published::Adopt(_))));
 }

@@ -66,11 +66,11 @@ BASE, INDEX, FS_PTR, GS_PTR = 3, 6, 12, 13          # rbx = DEV, rsi = small ind
 DATA_REGS = [0, 1, 2, 5, 7, 8, 9, 10, 11, 14, 15]   # never an address register or rsp
 
 
-def driver(host, runtime, fexc, text, work, extra=()):
+def driver(host, runtime, fexc, text, work, extra=(), env=None):
     work.mkdir(parents=True, exist_ok=True)
     (work / 'program.txt').write_text(text)
     run = subprocess.run([host, runtime, 'run-program', fexc, work / 'program.txt', work, *vm.CODE_SHAPE, *map(str, extra)],
-                         capture_output=True, text=True, timeout=600)
+                         capture_output=True, text=True, timeout=600, env=env)
     return run.returncode, (json.loads(run.stdout) if run.returncode == 0 else None), run.stderr[-4000:]
 
 
@@ -550,7 +550,8 @@ def flush_return(a, host, runtime, report):
     )
     names.append(('page-catchup', 'page-catchup'))
     rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'page-catchup',
-                          ['--code-cache', str(2 << 20), '--s3b-test', f'page-catchup,{sig:x},{go:x},{target:x}'])
+                          ['--code-cache', str(2 << 20), '--s3b-test', f'page-catchup,{sig:x},{go:x},{target:x}'],
+                          env={**os.environ, 'NATEMU_STORE_CODE_LIMIT': '524288'})
     if rc or not out or len(out.get('cpus', [])) != 2:
         failures.append(f'page-catchup: driver {rc}: {err}')
     else:
@@ -601,7 +602,8 @@ def flush_return(a, host, runtime, report):
     names.append(('deferred-device', 'deferred-device'))
     rc, out, err = driver(hooks_host, hooks_runtime, a.fexc, dtext, a.out / 'deferred-device',
                           ['--code-cache', str(2 << 20), '--device-at', hex(GPA),
-                           '--s3b-test', f'deferred-device,{d_sig:x},{d_go:x},{d_cmd:x},{d_code:x}'])
+                           '--s3b-test', f'deferred-device,{d_sig:x},{d_go:x},{d_cmd:x},{d_code:x}'],
+                          env={**os.environ, 'NATEMU_STORE_CODE_LIMIT': '524288'})
     if rc or not out or len(out.get('cpus', [])) != 2:
         failures.append(f'deferred-device: driver {rc}: {err}')
     else:
@@ -935,7 +937,8 @@ def flush_return(a, host, runtime, report):
     )
     names.append(('page-blocks-reuse', 'page-blocks-reuse'))
     rc, out, err = driver(hooks_host, hooks_runtime, a.fexc, pb_text, a.out / 'page-blocks-reuse',
-                          ['--code-cache', str(2 << 20), '--s3b-test', f'page-blocks-reuse,{pb_sig:x},{pb_go:x},{pb_a:x},{pb_b:x},{pb_ptr:x}'])
+                          ['--code-cache', str(2 << 20), '--s3b-test', f'page-blocks-reuse,{pb_sig:x},{pb_go:x},{pb_a:x},{pb_b:x},{pb_ptr:x}'],
+                          env={**os.environ, 'NATEMU_STORE_CODE_LIMIT': '524288'})
     if rc or not out or len(out.get('cpus', [])) != 2:
         failures.append(f'page-blocks-reuse: driver {rc}: {err}')
     else:
@@ -1080,7 +1083,8 @@ def held_exit_race(a, report):
     )
     rc, out, err = driver(hooks_host, hooks_runtime, a.fexc, text, a.out / 'held-exit-race',
                           ['--code-cache', str(2 << 20), '--compile-deadline-ms', '30000', '--watchdog-ms', '30000',
-                           '--s3b-test', f'held-exit-race,{sig1:x},{go0:x},{go1:x},{go2:x},{done1:x},{target_page:x}'])
+                           '--s3b-test', f'held-exit-race,{sig1:x},{go0:x},{go1:x},{go2:x},{done1:x},{target_page:x}'],
+                          env={**os.environ, 'NATEMU_STORE_CODE_LIMIT': '2097152'})
     failures = []
     if rc or not out or len(out.get('cpus', [])) != 3:
         failures.append(f'held-exit-race: driver {rc}: {err}')
@@ -1111,7 +1115,8 @@ def midblock_shadow(a, report):
     )
     rc, out, err = driver(hooks_host, hooks_runtime, a.fexc, text, a.out / 'midblock-shadow',
                           ['--code-cache', str(2 << 20), '--compile-deadline-ms', '30000',
-                           '--s3b-test', f'midblock-shadow,{sig1:x},{go0:x},{go2:x},{done:x}'])
+                           '--s3b-test', f'midblock-shadow,{sig1:x},{go0:x},{go2:x},{done:x}'],
+                          env={**os.environ, 'NATEMU_STORE_CODE_LIMIT': '2097152'})
     failures = []
     if rc or not out or len(out.get('cpus', [])) != 3:
         failures.append(f'midblock-shadow: driver {rc}: {err}')

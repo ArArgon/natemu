@@ -62,19 +62,37 @@ MUTATIONS = {
     # §4.3 #4b: tlb(true) skips clear_l1 / l1_filter_clear_all -> PGE 1->0 leaves stale L1_GLOBAL / dirty filter.
     's3-tlb-true-leaves-global-l1': (
         [(CACHE,
+          '        let now = control().l1_table as usize;\n'
           '        for t in 0..area::L1_TABLES {\n'
           '            clear_l1(t);\n'
           '        }',
+          '        let now = control().l1_table as usize;\n'
           '        if false { for t in 0..area::L1_TABLES { clear_l1(t); } }'),
          (CACHE,
+          '            if slot != 0 {\n'
+          '                write_slot(slot, None);\n'
+          '            }\n'
+          '        }\n'
           '        l1_filter_clear_all();',
+          '            if slot != 0 {\n'
+          '                write_slot(slot, None);\n'
+          '            }\n'
+          '        }\n'
           '        l1_filter_clear_local();')],
         'pge-slot-ctx', True,
     ),
     # §4.3 #5: tlb(true) clears slot_contexts -> surviving CHECKED edge fails after PGE flush + opposite-order reacquire.
     's3-tlb-true-clears-slot-contexts': (
         [(CACHE,
+          '            if slot != 0 {\n'
+          '                write_slot(slot, None);\n'
+          '            }\n'
+          '        }\n'
           '        l1_filter_clear_all();',
+          '            if slot != 0 {\n'
+          '                write_slot(slot, None);\n'
+          '            }\n'
+          '        }\n'
           '        control().slot_contexts = [area::NO_CONTEXT; area::DISPATCH_SLOTS];\n'
           '        l1_filter_clear_all();')],
         'pge-slot-ctx', False,

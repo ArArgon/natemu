@@ -1025,8 +1025,8 @@ FULL_CODE = ['--code-cache', str(96 << 20)]  # 2 * 2048 * FM + blocks of FEX cod
 # translation's size by a third either way needs these again (the case then fails on `k1.regions` or on a flush).
 RG = 2
 REGION_CAP = {False: 320 << 10, True: 192 << 10}   # by block size 1
-REGIONS_CODE = ['--code-cache', str(192 << 20)]   # above one region's worth (128 MiB less the head): a row of two
-REGIONS4_CODE = ['--code-cache', str(400 << 20)]  # four regions (regions 0..3)
+REGIONS_CODE = ['--code-cache', str(192 << 20), '--shared-code', '192']   # above one region's worth (128 MiB less the head): a row of two
+REGIONS4_CODE = ['--code-cache', str(400 << 20), '--shared-code', '400']  # four regions (regions 0..3)
 REGION4_CAP = str(128 << 10)
 RG_STORE = 0x5ffc                 # the tail's 8-byte store, across the CPU's pages d + 0x5000 | 0x6000
 RG_VALUE = 0x1122334455667700
@@ -2458,17 +2458,20 @@ RELINK_COUNTS = {'cr3-relink': (2, 0), 'relink-many': (2, 0), 'relink-global-man
 
 
 def relink_counts(a, n, name, report):
-    k, got, failures = a.k, {}, []
+    k, got, store_regs, failures = a.k, {}, {}, []
     for rounds in (k, 2 * k):
         out, problems = run(a, program(name, n, rounds), [], None, None, f'-r{rounds}')
         failures += [f'{name}@{n} k={rounds}: {p}' for p in problems]
         got[rounds] = [(c['stats']['linker'], c['stats']['k1'].get('relink', {}).get('relinked', 0)) for c in out['cpus']] if out else []
+        store_regs[rounds] = [c['stats']['k1']['store'][0] for c in out['cpus']] if out else []
     want = tuple(k * x for x in RELINK_COUNTS[name])
     for v, (x, y) in enumerate(zip(got[k], got[2 * k])):
         more = (y[0] - x[0], y[1] - x[1])
-        if more != want:
-            failures.append(f'{name}@{n} cpu{v}: {k} more rounds added (linker entries, relinked) {more}, want {want}')
-    # S3 unconditional D3: in `default`, `checked`, and zero-store (`store_off`), cross-page links are checked with 0 relink/susp.
+        sr = store_regs[k][v] if v < len(store_regs[k]) else 0
+        want_v = (0, 0) if sr >= 1 else want
+        if more != want_v:
+            failures.append(f'{name}@{n} cpu{v}: {k} more rounds added (linker entries, relinked) {more}, want {want_v}')
+    # S4a D12 / S3 D3: in `default`, `checked`, and zero-store (`store_off`), store mode uses D12 (`links_checked_cross==0`, `links==0`); zero-store uses D3 checked links.
     if name == 'relink-many':
         forms = (('-checked', 'checked', True),) if a.store_off else (('-default', None, False), ('-checked', 'checked', False), ('-zstore', None, True))
         for form_tag, form_val, zoff in forms:
@@ -2489,7 +2492,10 @@ def relink_counts(a, n, name, report):
                 if r.get('suspended', 0) or r.get('relinked', 0) or fk.get('links_guarded', 0):
                     failures.append(f"{name}@{n}{form_tag} cpu{v}: suspended {r.get('suspended', 0)}, relinked {r.get('relinked', 0)}, guarded {fk.get('links_guarded', 0)}, want 0")
                 cross = fk.get('links_checked_cross', 0)
-                if cross < RM:
+                if k1['store'][0] >= 1:
+                    if cross != 0 or c['stats']['links'] != 0:
+                        failures.append(f"{name}@{n}{form_tag} cpu{v}: D12 store links={c['stats']['links']} checked_cross={cross}, want 0")
+                elif cross < RM:
                     failures.append(f'{name}@{n}{form_tag} cpu{v}: {cross} links checked for being cross-page, want at least {RM}')
                 allowed = EITHER[name](v, k) if callable(EITHER[name]) else EITHER[name]
                 for reg, ok in allowed.items():
@@ -2498,8 +2504,7 @@ def relink_counts(a, n, name, report):
                         failures.append(f'{name}@{n}{form_tag} cpu{v}: {reg} = {got_v:#x}, allowed {[hex(x) for x in sorted(ok)]}')
             if not out:
                 failures.append(f'{name}@{n}{form_tag}: no output')
-    # Step S3 (unconditional D3): across both positive-store (`store_regions >= 1`) and zero-store (`NATEMU_STORE_OFF=1`),
-    # global links are CHECKED: 0 suspended/relinked/guarded/low-CR3, every cross-page link into V and Z is CHECKED.
+    # S4a D12 / S3 D3: global links have 0 suspended/relinked/guarded/low-CR3; store mode uses D12 (`links==0`), zero-store uses D3 CHECKED links.
     if name == 'relink-global-many':
         modes = (('-zstore', True),) if a.store_off else (('-default', False), ('-zstore', True))
         for mode_tag, zoff in modes:
@@ -2517,10 +2522,11 @@ def relink_counts(a, n, name, report):
                     failures.append(f"{name}@{n}{mode_tag} cpu{v}: store={k1['store']}, want store_regions == 0")
                 if not zoff and k1['store'][0] < 1:
                     failures.append(f"{name}@{n}{mode_tag} cpu{v}: store={k1['store']}, want store_regions >= 1")
+                cross_ok = (fk.get('links_checked_cross', 0) == 0 and c['stats']['links'] == 0) if k1['store'][0] >= 1 else fk.get('links_checked_cross', 0) >= RM + 2
                 if (r.get('relinked', 0) != 0 or r.get('suspended', 0) != 0
                         or fk.get('links_guarded', 0) != 0 or fk.get('links_plain_low_cr3', 0) != 0
-                        or fk.get('links_checked_cross', 0) < RM + 2):
-                    failures.append(f"{name}@{n}{mode_tag} cpu{v}: relink={r} fkeys={fk}, want relinked=0 suspended=0 guarded=0 low_cr3=0 checked>={RM + 2}")
+                        or not cross_ok):
+                    failures.append(f"{name}@{n}{mode_tag} cpu{v}: store={k1['store']} links={c['stats']['links']} relink={r} fkeys={fk}")
                 allowed = EITHER[name](v, k) if callable(EITHER[name]) else EITHER[name]
                 for reg, ok in allowed.items():
                     got_v = smp.num(c['gpr'][P.REGS.index(reg)])
@@ -2555,7 +2561,7 @@ def l1_counts(a, n, name, report):
             out, problems = run(a, program(prog, n, rounds), [], None, perf_runtime(a), f'-m{rounds}')
             failures.extend(f'{prog}@{n} k={rounds}: {p}' for p in problems)
             k1 = [c['stats']['k1'] for c in out['cpus']] if out else []
-            seen[prog, rounds] = [(x['dispatch_misses'], x['l1_counts'][6]) for x in k1] or [(None, None)] * n
+            seen[prog, rounds] = [(x['dispatch_misses'], x['l1_counts'][6], x['store'][0]) for x in k1] or [(None, None, 0)] * n
         return [x[field] for x in seen[prog, rounds]]
     def expect(label, got, want):
         if any(g is None for g in got) or not any(m(name, k)):
@@ -2568,7 +2574,8 @@ def l1_counts(a, n, name, report):
     if name == 'l1-triple':
         expect(f'misses over {k} more rounds of A, B, C (want {3 * k}: three a round)', diff(name, 2 * k, name, k), lambda g: g == 3 * k)
         expect('misses of the tail A, B after C against the same tail before the triples (want 2)', diff(name, k, 'l1-triple-t0', k), lambda g: g == 2)
-        expect('misses of two more tails (want 0)', diff('l1-triple-t3', k, name, k), lambda g: g == 0)
+        t3_want = 1 if m(name, k, 2)[0] >= 1 else 0
+        expect(f'misses of two more tails (want {t3_want})', diff('l1-triple-t3', k, name, k), lambda g: g == t3_want)
         expect('L1_NEW_CONFLICT over more rounds (want 0: A, B, C agree in bit 15)', diff(name, 2 * k, name, k, 1), lambda g: g == 0)
     if name == 'l1-triple-d':
         expect(f'misses over {k} more rounds of A, B, D (want {3 * k})', diff(name, 2 * k, name, k), lambda g: g == 3 * k)
@@ -2601,6 +2608,9 @@ def run(a, prog, extra, host=None, runtime=None, tag='', check=True, page_mode=N
     env.pop('NATEMU_GUARDS', None)
     env.pop('NATEMU_LOW_CR3', None)
     env.pop('NATEMU_STORE_OFF', None)
+    env.pop('NATEMU_CHECK_BLOCK_AT', None)
+    if getattr(a, 'check_block_at', False):
+        env['NATEMU_CHECK_BLOCK_AT'] = '1'
     if prog.get('guards'):   # (frame-keyed plan 8.2: `guard-hits`' baseline run with no guarded block)
         env['NATEMU_GUARDS'] = prog['guards']
     if prog.get('low_cr3'):
@@ -2664,6 +2674,11 @@ def run(a, prog, extra, host=None, runtime=None, tag='', check=True, page_mode=N
         k1 = c['stats']['k1']
         if env.get('NATEMU_STORE_OFF') == '1' and k1['store'][0] != 0:
             problems.append(f"cpu{v} store={k1['store']}, want store_regions == 0 under NATEMU_STORE_OFF=1")
+        if env.get('NATEMU_CHECK_BLOCK_AT') == '1':
+            if k1.get('block_at_oracle_checks', 0) < 1:
+                problems.append(f"cpu{v} block_at_oracle_checks={k1.get('block_at_oracle_checks', 0)}, want >= 1")
+            if k1.get('block_at_oracle_mismatches', 0) != 0:
+                problems.append(f"cpu{v} block_at_oracle_mismatches={k1.get('block_at_oracle_mismatches', 0)}, want 0")
         pg, fm = k1.get('page', {}), k1.get('fast_miss', {})
         if tag != '-ps' and short in PAGE_FORCED_COUNTS and (pg.get('disagree', 0) < PAGE_FORCED_COUNTS[short] if extra else pg.get('disagree', 0) != PAGE_FORCED_COUNTS[short]):
             problems.append(f"cpu{v} page record disagreed {pg.get('disagree', 0)} times, want {'at least ' if extra else ''}{PAGE_FORCED_COUNTS[short]}")
@@ -3057,8 +3072,9 @@ def regions_irq(a):
         if k1['regions'][:2] != [4, 3]:
             problems.append(f"regions = {k1['regions']}, want [4, 3, ...]")
         sample = k1.get('irq_dispatch_sample', [0, 0, 0])
-        slot_lo = CODE_VA + 3 * REGION_BYTES + DISPATCH + DISPATCH_SLOT_BYTES
-        slot_hi = CODE_VA + 3 * REGION_BYTES + DISPATCH + DISPATCH_BYTES
+        code_va = CODE_VA + (8 << 30) if k1['store'][0] >= 1 else CODE_VA
+        slot_lo = code_va + 3 * REGION_BYTES + DISPATCH + DISPATCH_SLOT_BYTES
+        slot_hi = code_va + 3 * REGION_BYTES + DISPATCH + DISPATCH_BYTES
         if not (slot_lo <= sample[0] < slot_hi) or sample[1] != ret_rip or sample[2] < 1:
             problems.append(f"irq_dispatch_sample = {[hex(x) for x in sample]}, want slot in [{slot_lo:#x}, {slot_hi:#x}), ret {ret_rip:#x}, stops >= 1")
         brk = k1.get('guard_stop_break', [0, 0, 0])
@@ -3128,7 +3144,8 @@ def link_check_rollover(a):
     }
     env = dict(os.environ, NATEMU_PIC='off', NATEMU_PAGE_GEN_SEED=f'{page_a:x}=ffffffff')
     env.pop('NATEMU_PIC_TEST', None)
-    env.pop('NATEMU_STORE_OFF', None)
+    if os.environ.get('NATEMU_STORE_OFF') != '1':
+        env.pop('NATEMU_STORE_OFF', None)
     rc, out, err = s3.driver(host, runtime, a.fexc, s3.smp_description(prog), a.out / 'link-check-rollover',
                              ['--page-currency', a.page_currency], timeout=a.timeout, env=env, shape=False)
     problems = []
@@ -3174,10 +3191,15 @@ def main():
     ap.add_argument('--link-check-rollover', action='store_true', help='run the link-check PAGE_GENS u32 rollover regression')
     ap.add_argument('--pcid-study', action='store_true', help='run the pcid-study resident refill vs INVLPG/slot-reuse checks')
     ap.add_argument('--store-off', action='store_true', help='force NATEMU_STORE_OFF=1 on every run and verify store_regions == 0')
+    ap.add_argument('--check-block-at', action='store_true', help='force NATEMU_CHECK_BLOCK_AT=1 on every run and assert oracle checks')
     ap.add_argument('--store-test', action='store_true', help='the store\'s test hook (NATEMU_STORE_TEST=1) with a store of '
                     'STORE_REGIONS regions: every other block entry through a word one CPU wrote in its last region')
     ap.add_argument('--timeout', type=int, default=300, help='seconds a run may take before it is killed as hung (the suite gives parallel shards more: link-full is slow under load)')
     a = ap.parse_args()
+    if os.environ.get('NATEMU_STORE_OFF') == '1':
+        a.store_off = True
+    if os.environ.get('NATEMU_CHECK_BLOCK_AT') == '1':
+        a.check_block_at = True
     if a.guard_stub_records:
         return guard_stub_records(a)
     if a.regions_irq:
@@ -3231,14 +3253,25 @@ def main():
                 for v, c in enumerate(out['cpus'] if out and name == 'probe-share' else []):
                     if c['stats']['k1']['pic'][26] < 1:
                         problems.append(f"cpu{v} pic instances {c['stats']['k1']['pic'][26]}, want at least 1")
-                # Step S2 (D3): positive-store guarded blocks run via CHECKED + DL1 -> guard_entry() (`links_guarded == 0`,
-                # `links_checked_cross >= 1`, `ctlb_fills >= 1`, no low-CR3 demotion); same-page `guard-local` uses LOCAL.
+                # S4a D12 (store) / S2 D3 (zero-store): guarded blocks run via CHECKED + DL1 -> guard_entry().
                 for v, c in enumerate(out['cpus'] if out and name in GUARD and not check and not os.environ.get('NATEMU_PIC_TEST') else []):
                     k1 = c['stats']['k1']
                     f = k1.get('fkeys', {})
-                    if not a.store_off and k1['store'][0] < 1:
+                    is_store = k1['store'][0] >= 1
+                    if not a.store_off and not is_store:
                         problems.append(f"cpu{v} store={k1['store']}, want store_regions >= 1")
-                    if (f.get('links_guarded', 0) != 0
+                    if is_store:
+                        if (f.get('links_guarded', 0) != 0
+                                or c['stats']['links'] != 0
+                                or f.get('links_checked_cross', 0) != 0
+                                or f.get('links_plain_low_cr3', 0) != 0
+                                or f.get('low_cr3_entries', 0) != 0
+                                or f.get('guarded_demoted', 0) != 0
+                                or f.get('relink_upgraded', 0) != 0
+                                or f.get('low_cr3_active', 0) != 0
+                                or f.get('ctlb_fills', 0) < 1):
+                            problems.append(f"cpu{v} D12 guard links={c['stats']['links']} fkeys={f}: want D12 links=0 ctlb_fills>=1")
+                    elif (f.get('links_guarded', 0) != 0
                             or f.get('links_checked_cross', 0) < 1
                             or f.get('links_plain_low_cr3', 0) != 0
                             or f.get('low_cr3_entries', 0) != 0
@@ -3257,10 +3290,14 @@ def main():
                         local_edges = ev.get('local_edges', [])
                         if not any(e['source_rip'] == d0 + GS and e['target_rip'] == d0 + PY and e['slot_active_for_source_ctx'] for e in edges):
                             problems.append(f'cpu{v} guard-local missing cross-page checked edge GS->PY: {edges}')
-                        if any(e['source_rip'] == d0 + PZ for e in edges):
-                            problems.append(f'cpu{v} guard-local unexpected checked edge from same-page S_local: {edges}')
-                        if not any(e['source_rip'] == d0 + PZ and e['target_rip'] == d0 + PY and e['target_local_inbound'] is True and e['enters_body'] is True for e in local_edges):
-                            problems.append(f'cpu{v} guard-local missing same-page direct local edge PZ->PY (total={len(local_edges)}, tail={local_edges[-8:]})')
+                        if is_store:
+                            if local_edges or not any(e['source_rip'] == d0 + PZ and e['target_rip'] == d0 + PY and e['slot_active_for_source_ctx'] for e in edges):
+                                problems.append(f'cpu{v} guard-local D12 missing checked edge PZ->PY or unexpected local_edges={local_edges}')
+                        else:
+                            if any(e['source_rip'] == d0 + PZ for e in edges):
+                                problems.append(f'cpu{v} guard-local unexpected checked edge from same-page S_local: {edges}')
+                            if not any(e['source_rip'] == d0 + PZ and e['target_rip'] == d0 + PY and e['target_local_inbound'] is True and e['enters_body'] is True for e in local_edges):
+                                problems.append(f'cpu{v} guard-local missing same-page direct local edge PZ->PY (total={len(local_edges)}, tail={local_edges[-8:]})')
                 if out and name == 'guard-hits' and not check and not os.environ.get('NATEMU_PIC_TEST'):
                     base, base_probs = run(a, dict(prog, guards='off'), extra, check=check, tag='-noguards')
                     problems += [f'guard-hits baseline: {p}' for p in base_probs]
@@ -3297,22 +3334,23 @@ def main():
                         rej_rc, _, rej_err = s3.driver(a.host, a.runtime, a.fexc, s3.smp_description(prog), a.out / 'work' / f"{prog['name']}-plain-rej-{rej_tag}", ['--page-currency', a.page_currency], timeout=a.timeout, env=rej_env, shape=False)
                         if rej_rc == 0 or 'NATEMU_LINK_FORM=plain was retired in S3' not in rej_err:
                             problems.append(f'{rej_tag} NATEMU_LINK_FORM=plain rejection failed: rc={rej_rc} err={rej_err[-300:]!r}')
-                # Step S3 (unconditional D3): `low-cr3` uses CHECKED + DL1 -> guard_entry() across both positive-store and zero-store (`NATEMU_STORE_OFF=1`).
+                # S4a D12 / S3 D3: `low-cr3` uses D12 (`links==0`) in store mode, D3 checked links in zero-store.
                 if out and name in LOW_CR3 and not check and not os.environ.get('NATEMU_PIC_TEST'):
                     for v, c in enumerate(out['cpus']):
                         k1 = c['stats']['k1']
                         fk = k1.get('fkeys', {})
                         if not a.store_off and k1['store'][0] < 1:
                             problems.append(f"cpu{v} store={k1['store']}, want store_regions >= 1")
+                        cross_bad = (fk.get('links_checked_cross', 0) != 0 or c['stats']['links'] != 0) if k1['store'][0] >= 1 else fk.get('links_checked_cross', 0) < 1
                         if (fk.get('links_guarded', 0) != 0
-                                or fk.get('links_checked_cross', 0) < 1
+                                or cross_bad
                                 or fk.get('links_plain_low_cr3', 0) != 0
                                 or fk.get('low_cr3_entries', 0) != 0
                                 or fk.get('guarded_demoted', 0) != 0
                                 or fk.get('relink_upgraded', 0) != 0
                                 or fk.get('low_cr3_active', 0) != 0
                                 or fk.get('ctlb_fills', 0) < 1):
-                            problems.append(f'cpu{v} D3 low-cr3 fkeys={fk}')
+                            problems.append(f'cpu{v} low-cr3 store={k1["store"]} links={c["stats"]["links"]} fkeys={fk}')
                     if n == 1 and not extra and not os.environ.get('NATEMU_K1_SUBRUN'):
                         guards_expected = a.page_currency == 'on' and prog.get('guards') != 'off'
                         zprog = dict(prog, store_off=True)
@@ -3352,16 +3390,18 @@ def main():
                         gs_pre_rip = d_v + GS
                         has_gs_pre = any(e['source_rip'] == gs_pre_rip and e['target_rip'] == d_v + PY and e['slot_active_for_source_ctx'] for e in edges)
                         has_gs2_post = any(e['source_rip'] == d_v + GS2 and e['target_rip'] == d_v + PY and e['slot_active_for_source_ctx'] for e in edges)
+                        cross_ok = (fk.get('links_checked_cross', 0) == 0 and c['stats']['links'] == 0) if k1['store'][0] >= 1 else fk.get('links_checked_cross', 0) >= 2
                         if ((not a.store_off and k1['store'][0] < 1) or rl.get('relinked', 0) != 0 or rl.get('suspended', 0) != 0
-                                or fk.get('links_guarded', 0) != 0 or fk.get('links_checked_cross', 0) < 2
+                                or fk.get('links_guarded', 0) != 0 or not cross_ok
                                 or not (has_gs_pre and has_gs2_post)):
-                            problems.append(f'cpu{v} link-two-forms store={k1["store"]} relink={rl} fkeys={fk} has_gs_pre={has_gs_pre} has_gs2_post={has_gs2_post} edges={edges}')
+                            problems.append(f'cpu{v} link-two-forms store={k1["store"]} links={c["stats"]["links"]} relink={rl} fkeys={fk} has_gs_pre={has_gs_pre} has_gs2_post={has_gs2_post} edges={edges}')
                 if out and name == 'alias-remap' and not os.environ.get('NATEMU_PIC_TEST'):
                     for v, c in enumerate(out['cpus']):
                         k1 = c['stats']['k1']
                         fk = k1.get('fkeys', {})
-                        if (not a.store_off and k1['store'][0] < 1) or fk.get('links_guarded', 0) != 0 or fk.get('links_checked_cross', 0) < 1:
-                            problems.append(f'cpu{v} alias-remap store={k1["store"]} fkeys={fk}')
+                        cross_ok = (fk.get('links_checked_cross', 0) == 0 and c['stats']['links'] == 0) if k1['store'][0] >= 1 else fk.get('links_checked_cross', 0) >= 1
+                        if (not a.store_off and k1['store'][0] < 1) or fk.get('links_guarded', 0) != 0 or not cross_ok:
+                            problems.append(f'cpu{v} alias-remap store={k1["store"]} links={c["stats"]["links"]} fkeys={fk}')
                 # A block's death undoes its links out by its outbound list: no pass over the records (the pass's records count as scanned).
                 for v, c in enumerate(out['cpus'] if out and name in NO_SWEEP else []):
                     if c['stats']['k1']['scanned']:
@@ -3375,39 +3415,51 @@ def main():
                     exact = name not in ('pool-smc', 'pool-cross') or len(out['cpus']) == 1
                     if name in POOL_REFUSED and exact and pool['refused'][POOL_REFUSED[name][0]] < POOL_REFUSED[name][1]:
                         problems.append(f"cpu{v} pool {pool}, at least {POOL_REFUSED[name][1]} refusals for {POOL_REFUSED[name][0]}")
-                # PIC study stage 3: the least instances, checked links and local shared links (natemu_abi::pic::count).
+                # PIC study stage 3: instances, checked links and local (zero-store D3) or D12 store (`links == 0`).
                 for v, c in enumerate(out['cpus'] if out and name in PIC else []):
-                    pic = c['stats']['k1']['pic']
+                    k1 = c['stats']['k1']
+                    pic = k1['pic']
                     got = (pic[26], pic[28], pic[10])
                     want_min = PIC_MIN[name]
-                    if name == 'pic-global-nonpoison' and os.environ.get('NATEMU_PIC_TEST') == 'svc':
-                        want_min = (want_min[0], 0, want_min[2])
-                    if any(g < w for g, w in zip(got, want_min)):
-                        problems.append(f'cpu{v} (instances, checked links, local links) {got}, at least {want_min}')
+                    is_store = k1['store'][0] >= 1
+                    if is_store:
+                        if pic[26] < want_min[0] or pic[28] != 0 or pic[10] != 0 or c['stats']['links'] != 0:
+                            problems.append(f'cpu{v} D12 (instances, checked, local, links) {(pic[26], pic[28], pic[10], c["stats"]["links"])}, want instances>={want_min[0]} and 0 links')
+                    else:
+                        if name == 'pic-global-nonpoison' and os.environ.get('NATEMU_PIC_TEST') == 'svc':
+                            want_min = (want_min[0], 0, want_min[2])
+                        if any(g < w for g, w in zip(got, want_min)):
+                            problems.append(f'cpu{v} (instances, checked links, local links) {got}, at least {want_min}')
                     for k, least, most in PIC_COUNT.get(name, []):
                         if pic[k] < least or most is not None and pic[k] > most:
                             problems.append(f'cpu{v} pic counter {k} = {pic[k]}, want {least}..{most}')
                     if name == 'pic-abs-alias':
-                        ev = c['stats']['k1'].get('region_evidence') or {}
+                        ev = k1.get('region_evidence') or {}
                         edges = ev.get('checked_edges', [])
-                        if c['stats']['k1']['store'][0] < 1:
-                            problems.append(f"cpu{v} pic-abs-alias store={c['stats']['k1']['store']}")
+                        if k1['store'][0] < 1:
+                            problems.append(f"cpu{v} pic-abs-alias store={k1['store']}")
                         if not extra and pic[25] != 1:
                             problems.append(f'cpu{v} pic-abs-alias SHARES={pic[25]}, want 1 at max_block=0')
                         if not any(e['source_translation'] and (e['source_rip'] & 0xfff) == (RV1 & 0xfff) and e['slot_active_for_source_ctx'] for e in edges):
                             problems.append(f'cpu{v} pic-abs-alias missing active checked edge on TRANSLATION link point: {edges}')
                     if name == 'pic-global-nonpoison':
-                        ev = c['stats']['k1'].get('region_evidence') or {}
-                        local_edges = ev.get('local_edges', [])
-                        if not any(e['source_rip'] in (RV1 + 0x800, RV3 + 0x800, RV3 + 0x804) and e['target_rip'] == RV3 and e['target_local_inbound'] is True and e['enters_body'] is True for e in local_edges):
-                            high = [(hex(e['source_rip']), hex(e['target_rip'])) for e in local_edges if e['source_rip'] >= RV1 or e['target_rip'] >= RV1]
-                            problems.append(f'cpu{v} pic-global-nonpoison missing LOCAL edge ->RV3 (total={len(local_edges)}, high={high[:16]})')
+                        ev = k1.get('region_evidence') or {}
+                        if is_store:
+                            edges = ev.get('checked_edges', [])
+                            if ev.get('local_edges') or not any(e['source_rip'] in (RV1 + 0x800, RV3 + 0x800, RV3 + 0x804) and e['target_rip'] in (RV1, RV3) and e['slot_active_for_source_ctx'] for e in edges):
+                                problems.append(f'cpu{v} pic-global-nonpoison D12 missing checked edge ->RV1/RV3 or unexpected local_edges: checked={edges[:8]} local={ev.get("local_edges")}')
+                        else:
+                            local_edges = ev.get('local_edges', [])
+                            if not any(e['source_rip'] in (RV1 + 0x800, RV3 + 0x800, RV3 + 0x804) and e['target_rip'] == RV3 and e['target_local_inbound'] is True and e['enters_body'] is True for e in local_edges):
+                                high = [(hex(e['source_rip']), hex(e['target_rip'])) for e in local_edges if e['source_rip'] >= RV1 or e['target_rip'] >= RV1]
+                                problems.append(f'cpu{v} pic-global-nonpoison missing LOCAL edge ->RV3 (total={len(local_edges)}, high={high[:16]})')
                     if name == 'pic-flush' and c['stats']['flushes'] < 2:
                         problems.append(f"cpu{v} flushes {c['stats']['flushes']}, want the driver's and the program's")
                 for v, c in enumerate(out['cpus'] if out and name == 'place-global' and not os.environ.get('NATEMU_PIC_TEST') else []):
                     reval = c['stats']['k1']['revalidated']
-                    if reval != 1:
-                        problems.append(f'cpu{v} place-global revalidated = {reval}, want 1 (global L1 must survive CR3 switch without refill)')
+                    want_reval = 2 if (c['stats']['k1']['store'][0] >= 1 and extra) else 1
+                    if reval != want_reval:
+                        problems.append(f'cpu{v} place-global revalidated = {reval}, want {want_reval} (global L1 must survive CR3 switch without refill)')
                 for v, c in enumerate(out['cpus'] if out and name == 'pge-slot-ctx' and not os.environ.get('NATEMU_PIC_TEST') else []):
                     d_v = P.SYS_D(v)
                     ev = c['stats']['k1'].get('region_evidence') or {}
@@ -3421,7 +3473,10 @@ def main():
                 for v, c in enumerate(out['cpus'] if out and name == 'link-full' else []):
                     count, flushes = c['stats']['k1']['reclaims'][0], c['stats']['flushes']
                     links = c['stats']['links'] + c['stats']['k1'].get('relink', {}).get('relinked', 0)   # (a relink makes a link too)
-                    if CAP == MAX_LINKS:
+                    if c['stats']['k1']['store'][0] >= 1:
+                        if links != 0 or count != 0 or flushes != 1:
+                            problems.append(f'cpu{v} D12 link-full links={links} count={count} flushes={flushes}, want 0, 0, 1')
+                    elif CAP == MAX_LINKS:
                         if not (links > CAP and count == 0 and flushes == 1):
                             problems.append(f'cpu{v} links {links}, full {count} times (want none: the production area holds more than {CAP}), flushes {flushes}')
                     elif not (links > CAP and count >= 1 and count <= 1 + 4 * links // CAP and flushes == 1):
@@ -3429,18 +3484,33 @@ def main():
                 # Regions: the row is two regions, the fill ended in the second, links into the other region were met and made
                 # checked (natemu_abi::pic::count CHECKED_LINKS: with NATEMU_PIC=off no other link is), the tail's alias was a
                 # copy, and nothing flushed (the tail and the blocks after it were placed last: in region 1).
-                for v, c in enumerate(out['cpus'] if out and name == 'regions' else []):
-                    k1 = c['stats']['k1']
-                    row, at, far = k1['regions']
-                    cross = k1.get('fkeys', {}).get('links_checked_cross', 0)
-                    ev = k1.get('region_evidence') or {}
-                    r1_edge = any(
-                        e['source_region'] == 1 and e['slot_region'] == 1 and e['slot_active_for_source_ctx']
-                        for e in ev.get('checked_edges', [])
-                    )
-                    if (row, at) != (2, 1) or far < 1 or cross < 1 or k1['reuse']['copies'] < 1 or c['stats']['flushes'] != 1 or not r1_edge:
-                        problems.append(f"cpu{v} regions {[row, at, far]} cross={cross} r1_edge={r1_edge} (want 2 regions, fill in region 1, far/cross links, region-1 active slot edge), "
-                                        f"checked links {k1['pic'][28]}, copies {k1['reuse']['copies']}, flushes {c['stats']['flushes']}, code used {k1['used'][0]:#x}")
+                if out and name == 'regions':
+                    is_store = out['cpus'][0]['stats']['k1']['store'][0] >= 1
+                    if is_store and n > 1:
+                        rows = [c['stats']['k1']['regions'][0] for c in out['cpus']]
+                        ats = [c['stats']['k1']['regions'][1] for c in out['cpus']]
+                        copies = sum(c['stats']['k1']['reuse']['copies'] for c in out['cpus'])
+                        r1_edge = any(
+                            e['source_region'] == 1 and e['slot_region'] == 1 and e['slot_active_for_source_ctx']
+                            for c in out['cpus']
+                            for e in (c['stats']['k1'].get('region_evidence') or {}).get('checked_edges', [])
+                        )
+                        if any(r != 2 for r in rows) or 1 not in ats or copies < 1 or not r1_edge or any(c['stats']['links'] != 0 for c in out['cpus']):
+                            problems.append(f"SMP D12 regions rows={rows} ats={ats} copies={copies} r1_edge={r1_edge}")
+                    else:
+                        for v, c in enumerate(out['cpus']):
+                            k1 = c['stats']['k1']
+                            row, at, far = k1['regions']
+                            cross = k1.get('fkeys', {}).get('links_checked_cross', 0)
+                            ev = k1.get('region_evidence') or {}
+                            r1_edge = any(
+                                e['source_region'] == 1 and e['slot_region'] == 1 and e['slot_active_for_source_ctx']
+                                for e in ev.get('checked_edges', [])
+                            )
+                            d3_bad = (far < 1 or cross < 1) if not is_store else (far != 0 or cross != 0 or c['stats']['links'] != 0)
+                            if (row, at) != (2, 1) or d3_bad or k1['reuse']['copies'] < 1 or c['stats']['flushes'] != 1 or not r1_edge:
+                                problems.append(f"cpu{v} regions {[row, at, far]} cross={cross} r1_edge={r1_edge} links={c['stats']['links']} "
+                                                f"checked links {k1['pic'][28]}, copies {k1['reuse']['copies']}, flushes {c['stats']['flushes']}, code used {k1['used'][0]:#x}")
                 # The store's test hook: a row of STORE_REGIONS regions; one CPU wrote the trampoline, and every CPU's entries
                 # through it reached its own head's miss in the last region (so the others ran a word the writer wrote).
                 if a.store_test:
@@ -3457,23 +3527,25 @@ def main():
                             shared = k1.get('store_test_shared', [0, 0, 0, 0])
                             if hits[0] < 1 or hits[1] < 1 or shared[0] != RV3 or shared[1] != RV1 or (shared[2] & TRANSLATION_FLAG) == 0 or shared[3] < 1:
                                 problems.append(f'cpu{v} store-pic watch_hits={hits} shared={[hex(x) for x in shared]} (want RV1/RV3 hits >= 1 and shared TRANSLATION entry)')
-                # D8 / D3 Region-3 runtime proof (`regions-guard`): guarded miss in region 3 via DL1 -> guard_entry, far checked edge S3 -> T0 (K=1 vs K=16), and split probe in region 3.
+                # D8 / D12 (store) / D3 (zero-store) Region-3 runtime proof (`regions-guard`).
                 if out and name == 'regions-guard' and not check and not os.environ.get('NATEMU_K1_SUBRUN'):
                     d0 = P.SYS_D(0)
                     c = out['cpus'][0]
                     k1 = c['stats']['k1']
                     f = k1.get('fkeys', {})
                     ev = k1.get('region_evidence') or {}
-                    want_elr = CODE_VA + 3 * REGION_BYTES + GUARD_MISS + 4
+                    is_store = k1['store'][0] >= 1
+                    want_elr = (CODE_VA + (8 << 30) if is_store else CODE_VA) + 3 * REGION_BYTES + GUARD_MISS + 4
                     if k1['store'][0] < 1 or k1['regions'][:2] != [4, 3] or c['stats']['flushes'] != 1:
                         problems.append(f"regions-guard store={k1['store']} regions={k1['regions']} flushes={c['stats']['flushes']} (want store>=1, [4, 3, ...] and 1 flush)")
-                    if (f.get('links_guarded', 0) != 0 or f.get('links_checked_cross', 0) < 1
+                    cross_bad = (f.get('links_checked_cross', 0) != 0 or c['stats']['links'] != 0) if is_store else f.get('links_checked_cross', 0) < 1
+                    if (f.get('links_guarded', 0) != 0 or cross_bad
                             or f.get('links_plain_low_cr3', 0) != 0 or f.get('low_cr3_entries', 0) != 0
                             or f.get('guarded_demoted', 0) != 0 or f.get('relink_upgraded', 0) != 0
                             or f.get('low_cr3_active', 0) != 0 or f.get('ctlb_fills', 0) < 1
                             or f.get('guard_misses', 0) < 1 or f.get('guard_miss_elr', 0) != want_elr):
-                        problems.append(f"regions-guard D3 fkeys={f} guard_miss_elr={f.get('guard_miss_elr', 0):#x} (want {want_elr:#x})")
-                    if k1.get('r3_linker_traps', 0) < 1 or k1.get('r3_split_completions', 0) != 0:
+                        problems.append(f"regions-guard fkeys={f} links={c['stats']['links']} guard_miss_elr={f.get('guard_miss_elr', 0):#x} (want {want_elr:#x})")
+                    if (not is_store and k1.get('r3_linker_traps', 0) < 1) or k1.get('r3_split_completions', 0) != 0:
                         problems.append(f"regions-guard r3_linker_traps={k1.get('r3_linker_traps', 0)} r3_split_completions={k1.get('r3_split_completions', 0)}")
                     s3_edge = [e for e in ev.get('checked_edges', []) if e['source_rip'] == d0 + GS + 0x400 and e['target_rip'] == d0 + GS3]
                     if not s3_edge or any(e['source_region'] != 3 or e['target_body_region'] >= 3 or e['slot_region'] != 3 or not e['slot_active_for_source_ctx'] for e in s3_edge):
@@ -3504,7 +3576,7 @@ def main():
                         lt1, lt16 = k1_1.get('r3_linker_traps', 0), k1_16.get('r3_linker_traps', 0)
                         r14_1 = smp.num(c1['gpr'][P.REGS.index('r14')])
                         r14_16 = smp.num(c16['gpr'][P.REGS.index('r14')])
-                        if dm1 < 1 or fm1 < 1 or lt1 < 1:
+                        if dm1 < 1 or fm1 < 1 or (not is_store and lt1 < 1):
                             problems.append(f"regions-guard K=1 warmup counts non-zero check failed: dispatch_misses={dm1}, fast_miss.taken={fm1}, r3_linker_traps={lt1}")
                         if lt16 != lt1 or not (0 <= dm16 - dm1 <= 1) or not (0 <= fm16 - fm1 <= 1) or r14_16 - r14_1 != 15:
                             problems.append(f"regions-guard K=16 vs K=1: r3_linker_traps {lt1}->{lt16}, dispatch_misses {dm1}->{dm16}, fast_miss {fm1}->{fm16}, r14 {r14_1}->{r14_16}")
@@ -3515,13 +3587,15 @@ def main():
                     k1 = c['stats']['k1']
                     f = k1.get('fkeys', {})
                     ev = k1.get('region_evidence') or {}
-                    if k1['store'][0] < 1 or k1['regions'][:2] != [4, 3] or c['stats']['flushes'] != 1:
+                    is_store = k1['store'][0] >= 1
+                    if (not a.store_off and not is_store) or k1['regions'][:2] != [4, 3] or c['stats']['flushes'] != 1:
                         problems.append(f"regions-low-cr3 store={k1['store']} regions={k1['regions']} flushes={c['stats']['flushes']}")
-                    if (f.get('links_guarded', 0) != 0 or f.get('links_checked_cross', 0) < 2
+                    cross_bad = (f.get('links_checked_cross', 0) != 0 or c['stats']['links'] != 0) if is_store else f.get('links_checked_cross', 0) < 2
+                    if (f.get('links_guarded', 0) != 0 or cross_bad
                             or f.get('links_plain_low_cr3', 0) != 0 or f.get('low_cr3_entries', 0) != 0
                             or f.get('guarded_demoted', 0) != 0 or f.get('relink_upgraded', 0) != 0
                             or f.get('low_cr3_active', 0) != 0 or f.get('ctlb_fills', 0) < 1):
-                        problems.append(f"regions-low-cr3 D3 fkeys={f}")
+                        problems.append(f"regions-low-cr3 links={c['stats']['links']} fkeys={f}")
                     gs_edge = [e for e in ev.get('checked_edges', []) if e['source_rip'] == d0 + GS and e['target_rip'] == d0 + PY]
                     far_edge = [e for e in ev.get('checked_edges', []) if e['source_rip'] == d0 + GS2 and e['target_rip'] == d0 + GS3]
                     if not gs_edge or any(e['source_region'] != 3 or e['slot_region'] != 3 or not e['slot_active_for_source_ctx'] for e in gs_edge):
@@ -3534,9 +3608,11 @@ def main():
                     for oc in (off['cpus'] if off else []):
                         ok1 = oc['stats']['k1']
                         of = ok1.get('fkeys', {})
-                        if (ok1['store'][0] < 1 or of.get('links_plain_low_cr3', 0) != 0 or of.get('low_cr3_entries', 0) != 0
+                        o_store = ok1['store'][0] >= 1
+                        ocross_bad = (of.get('links_checked_cross', 0) != 0 or oc['stats']['links'] != 0) if o_store else of.get('links_checked_cross', 0) < 2
+                        if ((not a.store_off and not o_store) or of.get('links_plain_low_cr3', 0) != 0 or of.get('low_cr3_entries', 0) != 0
                                 or of.get('guarded_demoted', 0) != 0 or of.get('low_cr3_active', 0) != 0
-                                or of.get('links_guarded', 0) != 0 or of.get('links_checked_cross', 0) < 2):
+                                or of.get('links_guarded', 0) != 0 or ocross_bad):
                             problems.append(f'regions-low-cr3 low-cr3=off unexpected fkeys={of}')
                         for reg, ok in EITHER[name].items():
                             got = smp.num(oc['gpr'][P.REGS.index(reg)])
@@ -3556,9 +3632,10 @@ def main():
                     fk = k1.get('fkeys', {})
                     want_relink = {f: m(a.k) if callable(m) else m for f, m in RELINK_LEAST[name].items()}
                     problems += [f'cpu{v} relink {f} = {got.get(f, 0)}, want {m}' for f, m in want_relink.items() if got.get(f, 0) != m]
-                    if fk.get('links_guarded', 0) != 0 or fk.get('links_plain_low_cr3', 0) != 0 or fk.get('links_checked_cross', 0) < 1:
-                        problems.append(f'cpu{v} D3 relink fkeys={fk}, want guarded=0 low_cr3=0 checked_cross>=1')
-                    if name == 'relink-reclaim' and k1['reclaims'][0] < 1:
+                    cross_bad = (fk.get('links_checked_cross', 0) != 0 or c['stats']['links'] != 0) if k1['store'][0] >= 1 else fk.get('links_checked_cross', 0) < 1
+                    if fk.get('links_guarded', 0) != 0 or fk.get('links_plain_low_cr3', 0) != 0 or cross_bad:
+                        problems.append(f'cpu{v} relink store={k1["store"]} links={c["stats"]["links"]} fkeys={fk}')
+                    if name == 'relink-reclaim' and k1['store'][0] == 0 and k1['reclaims'][0] < 1:
                         problems.append(f"cpu{v} no reclaim at capacity {RR_CAP}")
                 stats = out and [{k: c['stats'].get(k) for k in ('requests', 'compiles', 'flushes', 'shadow_resets', 'links', 'unlinks', 'k1')} for c in out['cpus']]
                 entry = {'name': prog['name'], 'max_block': extra[0] if extra else None, 'check': check, 'problems': problems, 'seen': seen, 'stats': stats}

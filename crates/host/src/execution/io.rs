@@ -2406,4 +2406,102 @@ pub(crate) mod tests {
             assert_eq!(record_word(&b.memory, v, None).load(SeqCst) & cache::FLUSH, 0);
         }
     }
+
+    #[test]
+    fn windowless_bumps_store_page_gens_on_precheck_and_recheck() {
+        let ram_bytes = 4 * 4096;
+        let mut b = backing_with(2, ram_bytes);
+        let layout = cache::store::Layout::new(1, exec::ram_end(ram_bytes as u64));
+        let ram_at = cache::GLOBAL_OFFSET + cache::GLOBAL_BYTES;
+        let store_at = ram_at + ram_bytes;
+        let total = store_at + layout.backing_bytes() as usize;
+        let mem = Arc::new(Memory::with_size(total).unwrap());
+        b.memory = mem.clone();
+        b.store = Some(layout);
+        b.store_offset = store_at;
+        b.ram = unsafe { GuestRam::new(0, ram_bytes as u64, mem.0.add(ram_at) as u64) };
+        b.readable = b.ram;
+        let header_off = b.store_offset + layout.lookup_at() as usize;
+        let mut header: cache::store::Header = unsafe { std::mem::zeroed() };
+        header.regions = layout.regions;
+        header.guest_pages = layout.guest_pages;
+        header.epoch = 1;
+        header.away = [1; cache::MAX_VCPUS];
+        mem.write_record(header_off, header);
+
+        let page0_gen_off = header_off + layout.generations_offset() as usize;
+        let page0_gen = || unsafe { &*mem.0.add(page0_gen_off).cast::<AtomicU32>() };
+
+        // 1) Precheck (`owed = true`): mark present before windowless bumps `PAGE_GENS[0]` 0 -> 1.
+        code_mark(&b, 0).store(1, SeqCst);
+        let mut avail = [0; 4];
+        b.windowless(
+            BUDGET,
+            DRAIN,
+            &mut completion(&[1], &mut avail),
+            1,
+            &CopyPermit::new(),
+            |v, ready| {
+                if ready == Peer::Ring {
+                    record_word(&b.memory, v, Some(0)).store(0, SeqCst);
+                }
+                Ok(true)
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(page0_gen().load(SeqCst), 1);
+
+        // 2) Recheck (`owed = false`): mark added at `BEFORE_RECHECK` bumps `PAGE_GENS[0]` 1 -> 2.
+        let mut avail2 = [0; 4];
+        b.windowless(
+            BUDGET,
+            DRAIN,
+            &mut completion(&[2], &mut avail2),
+            1,
+            &CopyPermit::new(),
+            |v, ready| {
+                if ready == Peer::Ring {
+                    record_word(&b.memory, v, Some(0)).store(0, SeqCst);
+                }
+                Ok(true)
+            },
+            |point| {
+                if point == cache::io_test::BEFORE_RECHECK {
+                    code_mark(&b, 0).store(1, SeqCst);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(page0_gen().load(SeqCst), 2);
+
+        // 3) Near-wrap (`GEN_ROLLED - 1`) at `BEFORE_RECHECK`: saturates to `GEN_ROLLED`, triggers flush window, and resets.
+        page0_gen().store(cache::store::GEN_ROLLED - 1, SeqCst);
+        let mut avail3 = [0; 4];
+        b.windowless(
+            BUDGET,
+            DRAIN,
+            &mut completion(&[3], &mut avail3),
+            1,
+            &CopyPermit::new(),
+            |v, ready| {
+                if ready == Peer::Ring {
+                    if load(&b, offset_of!(IoWindow, request)) != 0 {
+                        acknowledge(&b, v)?;
+                    } else {
+                        record_word(&b.memory, v, Some(0)).store(0, SeqCst);
+                    }
+                }
+                Ok(true)
+            },
+            |point| {
+                if point == cache::io_test::BEFORE_RECHECK {
+                    code_mark(&b, 0).store(1, SeqCst);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(page0_gen().load(SeqCst), 0);
+        assert_eq!(b.io_window_counts().granted, 1);
+    }
 }

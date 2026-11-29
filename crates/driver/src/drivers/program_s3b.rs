@@ -116,6 +116,7 @@ impl Spec {
                 | "readable-pages-retry"
                 | "retfar-split"
                 | "mapped-unassigned-reset"
+                | "mmio-ones-page-race"
         ) {
             Some(1)
         } else if self.mode == "drop-slot-reuse" {
@@ -308,6 +309,20 @@ pub(super) fn run(
         "mapped-unassigned-reset" => run_mapped_unassigned_reset(spec, backing, ended, hook),
         #[cfg(feature = "io-test-hooks")]
         "step-split" => run_step_split(spec, backing, ended, hook),
+        #[cfg(feature = "io-test-hooks")]
+        "store-contended-retry" => run_store_contended_retry(spec, backing, ended),
+        #[cfg(feature = "io-test-hooks")]
+        "store-fallback-step" => run_store_fallback_step(spec, backing, ended),
+        #[cfg(feature = "io-test-hooks")]
+        "store-epoch-rollover" => run_store_epoch_rollover(spec, backing, ended),
+        #[cfg(feature = "io-test-hooks")]
+        "store-gen-rolled-dma" => run_store_gen_rolled_dma(spec, backing, ended),
+        #[cfg(feature = "io-test-hooks")]
+        "mmio-ones-page-race" => run_mmio_ones_page_race(spec, backing, ended, hook),
+        #[cfg(feature = "io-test-hooks")]
+        "linker-pages-race" => run_linker_pages_race(spec, backing, ended),
+        #[cfg(feature = "io-test-hooks")]
+        "zero-store-dma" => run_zero_store_dma(spec, backing, ended),
         #[cfg(not(feature = "io-test-hooks"))]
         other => Err(format!("--s3b-test {other} requires io-test-hooks build")),
         #[cfg(feature = "io-test-hooks")]
@@ -1082,4 +1097,213 @@ fn run_step_split(
         "split_gen_delta": gen1 - gen0,
         "translation_holds": hook.translation_holds.load(SeqCst),
     }))
+}
+
+#[cfg(feature = "io-test-hooks")]
+fn run_store_contended_retry(spec: &Spec, backing: &Backing, ended: &AtomicBool) -> Result<Value, String> {
+    use natemu::execution::io_test::{AFTER_STORE_RETRY, Hooks, REACHED, TIMEOUT};
+    let [sig0, go0, sig1, done1] = spec.args[..] else {
+        return Err("store-contended-retry requires SIG0,GO0,SIG1,DONE1".into());
+    };
+    let h = Hooks::new(backing);
+    let timeout = Duration::from_secs(15);
+    wait_until(backing, ended, timeout, || {
+        ram_u64(backing, sig1).unwrap_or(0) >= 1 && backing.store_code_fill().is_some_and(|f| f >= 262_144)
+    })?;
+    let tag = h.arm(0, AFTER_STORE_RETRY)?;
+    write_ram_u64(backing, go0, 1)?;
+    wait_until(backing, ended, timeout, || h.get(0, REACHED) == tag)?;
+    if h.get(0, TIMEOUT) != 0 {
+        return Err("store-contended-retry AFTER_STORE_RETRY timed out".into());
+    }
+    wait_until(backing, ended, timeout, || backing.store_code_fill().is_some_and(|f| f >= 262_144))?;
+    h.release(0, tag);
+    wait_until(backing, ended, timeout, || ram_u64(backing, sig0).unwrap_or(0) == 2)?;
+    write_ram_u64(backing, done1, 1)?;
+    Ok(json!({
+        "mode": "store-contended-retry",
+        "code_fill": backing.store_code_fill(),
+    }))
+}
+
+#[cfg(feature = "io-test-hooks")]
+fn run_store_fallback_step(spec: &Spec, backing: &Backing, ended: &AtomicBool) -> Result<Value, String> {
+    use natemu::execution::io_test::{AFTER_STORE_RETRY, BEFORE_STORE_FALLBACK, Hooks, REACHED, TIMEOUT};
+    let [sig0, go0, sig1, done1, ipi_req, ipi_ack, target_gpa, new_imm] = spec.args[..] else {
+        return Err("store-fallback-step requires SIG0,GO0,SIG1,DONE1,IPI_REQ,IPI_ACK,TARGET_GPA,NEW_IMM".into());
+    };
+    let h = Hooks::new(backing);
+    let timeout = Duration::from_secs(15);
+    wait_until(backing, ended, timeout, || {
+        ram_u64(backing, sig1).unwrap_or(0) == 1 && backing.store_l2_live() == Some(1)
+    })?;
+    let mut tag = h.arm(0, AFTER_STORE_RETRY)?;
+    write_ram_u64(backing, go0, 1)?;
+    for round in 1..=4u64 {
+        wait_until(backing, ended, timeout, || h.get(0, REACHED) == tag)?;
+        if h.get(0, TIMEOUT) != 0 {
+            return Err(format!("store-fallback-step round {round} timed out"));
+        }
+        wait_until(backing, ended, timeout, || backing.store_l2_live() == Some(1))?;
+        let next = if round < 4 {
+            h.arm(0, AFTER_STORE_RETRY)?
+        } else {
+            h.arm(0, BEFORE_STORE_FALLBACK)?
+        };
+        h.release(0, tag);
+        tag = next;
+    }
+    wait_until(backing, ended, timeout, || h.get(0, REACHED) == tag)?;
+    if h.get(0, TIMEOUT) != 0 {
+        return Err("store-fallback-step BEFORE_STORE_FALLBACK timed out".into());
+    }
+    write_ram_u64(backing, ipi_req, 1)?;
+    wait_until(backing, ended, timeout, || ram_u64(backing, ipi_ack).unwrap_or(0) == 1)?;
+    if !h.rewrite_quiet(target_gpa, &(new_imm as u32).to_le_bytes()) {
+        return Err("store-fallback-step rewrite_quiet failed".into());
+    }
+    h.release(0, tag);
+    wait_until(backing, ended, timeout, || ram_u64(backing, sig0).unwrap_or(0) == 2)?;
+    write_ram_u64(backing, done1, 1)?;
+    Ok(json!({
+        "mode": "store-fallback-step",
+        "l2_live": backing.store_l2_live(),
+    }))
+}
+
+#[cfg(feature = "io-test-hooks")]
+fn run_store_epoch_rollover(spec: &Spec, backing: &Backing, ended: &AtomicBool) -> Result<Value, String> {
+    let [sig0, go0] = spec.args[..] else {
+        return Err("store-epoch-rollover requires SIG0,GO0".into());
+    };
+    let timeout = Duration::from_secs(15);
+    wait_until(backing, ended, timeout, || {
+        ram_u64(backing, sig0).unwrap_or(0) == 1 && backing.store_epoch().is_some_and(|e| e >= 1)
+    })?;
+    if !backing.set_store_epoch(u64::MAX)
+        || !backing.set_store_chunk_epoch(0, u64::MAX, 7)
+        || !backing.set_store_chunk_epoch(3, u64::MAX, 7)
+    {
+        return Err("store-epoch-rollover requires positive store".into());
+    }
+    write_ram_u64(backing, go0, 1)?;
+    wait_until(backing, ended, timeout, || ram_u64(backing, sig0).unwrap_or(0) == 2)?;
+    let epoch_after = backing.store_epoch().unwrap_or(0);
+    let chunk0_after = backing.store_chunk_epoch(0).unwrap_or(u64::MAX);
+    let chunk3_after = backing.store_chunk_epoch(3).unwrap_or(u64::MAX);
+    if epoch_after == 0 || epoch_after >= 1_000_000 {
+        return Err(format!("store-epoch-rollover epoch_after={epoch_after:#x}, want >= 1 and < 1_000_000"));
+    }
+    if chunk0_after == u64::MAX || chunk3_after != 0 {
+        return Err(format!(
+            "store-epoch-rollover left stale ChunkTable epoch: chunk0={chunk0_after:#x}, chunk3={chunk3_after:#x}"
+        ));
+    }
+    Ok(json!({
+        "mode": "store-epoch-rollover",
+        "epoch_after": epoch_after,
+        "chunk0_epoch_after": chunk0_after,
+        "chunk3_epoch_after": chunk3_after,
+    }))
+}
+
+#[cfg(feature = "io-test-hooks")]
+fn run_store_gen_rolled_dma(spec: &Spec, backing: &Backing, ended: &AtomicBool) -> Result<Value, String> {
+    use natemu::execution::io_test::Hooks;
+    let [sig0, go0, target_gpa, new_imm] = spec.args[..] else {
+        return Err("store-gen-rolled-dma requires SIG0,GO0,TARGET_GPA,NEW_IMM".into());
+    };
+    let h = Hooks::new(backing);
+    let timeout = Duration::from_secs(15);
+    wait_until(backing, ended, timeout, || {
+        ram_u64(backing, sig0).unwrap_or(0) == 1 && h.code_marked(0, target_gpa)
+    })?;
+    if !backing.set_store_page_gen((target_gpa >> 12) as usize, cache::store::GEN_ROLLED - 1) {
+        return Err("store-gen-rolled-dma set_store_page_gen failed".into());
+    }
+    write_ram_u64(backing, go0, 1)?;
+    wait_until(backing, ended, timeout, || {
+        ram_u64(backing, sig0).unwrap_or(0) == 2 && h.code_marked(0, target_gpa)
+    })?;
+    if !h.rewrite_quiet(target_gpa, &(new_imm as u32).to_le_bytes()) {
+        return Err("store-gen-rolled-dma rewrite_quiet failed".into());
+    }
+    write_ram_u64(backing, go0, 2)?;
+    wait_until(backing, ended, timeout, || ram_u64(backing, sig0).unwrap_or(0) == 3)?;
+    Ok(json!({
+        "mode": "store-gen-rolled-dma",
+        "epoch": backing.store_epoch(),
+    }))
+}
+
+#[cfg(feature = "io-test-hooks")]
+fn run_mmio_ones_page_race(
+    spec: &Spec,
+    backing: &Backing,
+    ended: &AtomicBool,
+    hook: &S3bHook,
+) -> Result<Value, String> {
+    use natemu::execution::io_test::Hooks;
+    let [target_gpa, new_imm] = spec.args[..] else {
+        return Err("mmio-ones-page-race requires TARGET_GPA,NEW_IMM".into());
+    };
+    let h = Hooks::new(backing);
+    let timeout = Duration::from_secs(15);
+    wait_until(backing, ended, timeout, || {
+        hook.page_held.load(SeqCst) && h.code_marked(1, target_gpa)
+    })?;
+    if !h.rewrite_quiet(target_gpa, &(new_imm as u32).to_le_bytes()) {
+        return Err("mmio-ones-page-race rewrite_quiet failed".into());
+    }
+    hook.page_release.store(true, SeqCst);
+    wait_until(backing, ended, timeout, || !hook.page_held.load(SeqCst))?;
+    Ok(json!({"mode": "mmio-ones-page-race"}))
+}
+
+#[cfg(feature = "io-test-hooks")]
+fn run_linker_pages_race(spec: &Spec, backing: &Backing, ended: &AtomicBool) -> Result<Value, String> {
+    use natemu::execution::io_test::{BEFORE_LINKER_SOURCE, Hooks, REACHED, TIMEOUT};
+    let [sig0, go0, target_gpa] = spec.args[..] else {
+        return Err("linker-pages-race requires SIG0,GO0,TARGET_GPA".into());
+    };
+    let h = Hooks::new(backing);
+    let timeout = Duration::from_secs(15);
+    wait_until(backing, ended, timeout, || {
+        ram_u64(backing, sig0).unwrap_or(0) == 1 && h.code_marked(0, target_gpa)
+    })?;
+    let tag = h.arm(0, BEFORE_LINKER_SOURCE)?;
+    wait_until(backing, ended, timeout, || h.get(0, REACHED) == tag)?;
+    if h.get(0, TIMEOUT) != 0 {
+        return Err("linker-pages-race BEFORE_LINKER_SOURCE timed out".into());
+    }
+    if !h.rewrite_quiet(target_gpa, &[0x90]) {
+        h.release(0, tag);
+        return Err("linker-pages-race rewrite_quiet failed".into());
+    }
+    write_ram_u64(backing, go0, 1)?;
+    h.release(0, tag);
+    wait_until(backing, ended, timeout, || ram_u64(backing, sig0).unwrap_or(0) == 2)?;
+    Ok(json!({"mode": "linker-pages-race"}))
+}
+
+#[cfg(feature = "io-test-hooks")]
+fn run_zero_store_dma(spec: &Spec, backing: &Backing, ended: &AtomicBool) -> Result<Value, String> {
+    use natemu::execution::io_test::Hooks;
+    let [sig0, go0, gpa1, imm1, gpa2, imm2] = spec.args[..] else {
+        return Err("zero-store-dma requires SIG0,GO0,GPA1,IMM1,GPA2,IMM2".into());
+    };
+    let h = Hooks::new(backing);
+    let timeout = Duration::from_secs(15);
+    for (round, (gpa, imm)) in [(gpa1, imm1), (gpa2, imm2)].into_iter().enumerate() {
+        let want_sig = (round + 1) as u64;
+        wait_until(backing, ended, timeout, || {
+            ram_u64(backing, sig0).unwrap_or(0) == want_sig && h.code_marked(0, gpa)
+        })?;
+        if !h.rewrite_quiet(gpa, &(imm as u32).to_le_bytes()) {
+            return Err(format!("zero-store-dma round {round} rewrite_quiet failed"));
+        }
+        write_ram_u64(backing, go0, want_sig)?;
+    }
+    wait_until(backing, ended, timeout, || ram_u64(backing, sig0).unwrap_or(0) == 3)?;
+    Ok(json!({"mode": "zero-store-dma"}))
 }
