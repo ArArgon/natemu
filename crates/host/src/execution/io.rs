@@ -159,6 +159,19 @@ impl Drop for Release<'_> {
         word(self.memory, offset_of!(IoWindow, released)).store(self.epoch, SeqCst);
     }
 }
+/// Post-mutation RAII guard guaranteeing `Backing::host_flush()` runs on every exit path
+/// (including unwind) after RAM mutation and before `Release` drops (`IoWindow::released`).
+struct FlushGuard<'a> {
+    backing: &'a Backing,
+    armed: bool,
+}
+impl Drop for FlushGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.backing.host_flush();
+        }
+    }
+}
 
 /// Host-side window counts for the run's performance log. A write overlapping a page-table mark
 /// forces every vCPU to drop its translations and clears the mark; `table_writes` against
@@ -458,6 +471,33 @@ impl Backing {
         })
     }
 
+    /// Admits a serialized `IoWindow`, copies `transfers` through the prevalidated transfer path, updates
+    /// `IoWindow::tables_written` if any written page was walked as a page table, and guarantees
+    /// `Backing::host_flush()` runs on every exit path after RAM mutation before releasing the window.
+    pub fn host_flush_window(
+        &self,
+        machine: &Machine,
+        stops: &Stops,
+        timeout: Duration,
+        transfers: &mut [Transfer<'_>],
+    ) -> Result<()> {
+        self.copy_with_permit_flush(timeout, transfers, &CopyPermit::new(), true, |v, acknowledged| {
+            stops.kick_if_needed(machine, v, !acknowledged)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn host_flush_window_with(
+        &self,
+        timeout: Duration,
+        transfers: &mut [Transfer<'_>],
+        mut kick: impl FnMut(usize) -> Result<bool>,
+    ) -> Result<()> {
+        self.copy_with_permit_flush(timeout, transfers, &CopyPermit::new(), true, |v, acknowledged| {
+            if acknowledged { Ok(true) } else { kick(v) }
+        })
+    }
+
     #[cfg(test)]
     fn copy_with(
         &self,
@@ -480,6 +520,17 @@ impl Backing {
         permit: &CopyPermit,
         kick: impl FnMut(usize, bool) -> Result<bool>,
     ) -> Result<()> {
+        self.copy_with_permit_flush(timeout, transfers, permit, false, kick)
+    }
+
+    fn copy_with_permit_flush(
+        &self,
+        timeout: Duration,
+        transfers: &mut [Transfer<'_>],
+        permit: &CopyPermit,
+        flush: bool,
+        kick: impl FnMut(usize, bool) -> Result<bool>,
+    ) -> Result<()> {
         let _cancel = CancelPending(permit);
         if permit.state.load(SeqCst) != 0 {
             return Err("I/O window permit already consumed".into());
@@ -488,14 +539,14 @@ impl Backing {
             .checked_add(timeout)
             .ok_or("I/O window timeout overflow")?;
         let spans = resolve(&self.ram, transfers)?;
-        if spans.is_empty() {
+        if spans.is_empty() && !flush {
             return if permit.grant() {
                 Ok(())
             } else {
                 Err("I/O window canceled".into())
             };
         }
-        self.window(&spans, deadline, Some(permit), kick)
+        self.window_with_flush(&spans, deadline, Some(permit), flush, kick)
     }
 
     /// One window over resolved, nonempty `spans`. `permit` is granted after admission; `None`
@@ -505,6 +556,17 @@ impl Backing {
         spans: &[Span],
         deadline: Instant,
         permit: Option<&CopyPermit>,
+        kick: impl FnMut(usize, bool) -> Result<bool>,
+    ) -> Result<()> {
+        self.window_with_flush(spans, deadline, permit, false, kick)
+    }
+
+    fn window_with_flush(
+        &self,
+        spans: &[Span],
+        deadline: Instant,
+        permit: Option<&CopyPermit>,
+        flush: bool,
         kick: impl FnMut(usize, bool) -> Result<bool>,
     ) -> Result<()> {
         let locking = Instant::now();
@@ -517,6 +579,10 @@ impl Backing {
         let release = Release {
             memory: &self.memory,
             epoch,
+        };
+        let mut flush_guard = FlushGuard {
+            backing: self,
+            armed: false,
         };
         word(&self.memory, offset_of!(IoWindow, request)).store(epoch, SeqCst);
         // Pair with HLT withdrawal: either we see it leave, or it sees our request before RAM access.
@@ -535,13 +601,15 @@ impl Backing {
         counters.granted.fetch_add(1, Relaxed);
         if spans.iter().any(|span| span.write) {
             counters.writes.fetch_add(1, Relaxed);
-            if self.invalidate_written(spans, epoch) {
+            if self.invalidate_written_with(spans, epoch, !flush) {
                 counters.table_writes.fetch_add(1, Relaxed);
             }
         }
+        flush_guard.armed = flush;
         // SAFETY: the complete installed-RAM ranges were checked in `resolve`; all residents have
         // completed their accesses and are parked.
         unsafe { copy_spans(spans) };
+        drop(flush_guard);
         drop(release);
         counters
             .window_ns
@@ -848,7 +916,7 @@ impl Backing {
     /// derived from the old bytes survives, and a later walk of the page marks it again before
     /// reading it. A page the guest recycled from a page table into an I/O buffer then costs one
     /// window, not one per write.
-    fn invalidate_written(&self, spans: &[Span], epoch: u64) -> bool {
+    fn invalidate_written_with(&self, spans: &[Span], epoch: u64, post_pages: bool) -> bool {
         let mut tables = false;
         for span in spans.iter().filter(|span| span.write) {
             // Nonempty installed-RAM spans were checked for overflow in `resolve`. At most
@@ -862,7 +930,9 @@ impl Backing {
                     marks.fetch_and(!bit, SeqCst);
                     tables = true;
                 }
-                invalidate_page(&self.memory, page as usize, self.n);
+                if post_pages {
+                    invalidate_page(&self.memory, page as usize, self.n);
+                }
             }
         }
         tables
@@ -2185,5 +2255,64 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(bytes, [1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(read(&b, 0x100, 9), [0, 1, 2, 3, 4, 5, 6, 7, 0]);
+    }
+
+    #[test]
+    fn host_flush_window_updates_tables_written_and_flushes_before_release() {
+        let ram_bytes = 4 * 4096;
+        let mut b = backing_with(2, ram_bytes);
+        b.store = None;
+        let (marks, bit) = table_bit(&b.memory, 2);
+        marks.fetch_or(bit, SeqCst);
+        let payload = [0x90u8, 0xc3];
+        let mut ops = [Transfer::Write { gpa: 0x2000, bytes: &payload }];
+        b.host_flush_window_with(BUDGET, &mut ops, |v| {
+            let epoch = load(&b, offset_of!(IoWindow, request));
+            acknowledged(&b.memory, v).store(epoch, SeqCst);
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(load(&b, offset_of!(IoWindow, released)), 1);
+        assert_eq!(load(&b, offset_of!(IoWindow, tables_written)), 1);
+        assert_eq!(read(&b, 0x2000, 2), payload);
+        for v in 0..2 {
+            assert_ne!(record_word(&b.memory, v, None).load(SeqCst) & cache::FLUSH, 0);
+        }
+
+        // With `store` present, `host_flush_window_with` advances `Header::request`/`released`
+        // without posting `Record[v].FLUSH`.
+        let layout = cache::store::Layout::new(1, exec::ram_end(ram_bytes as u64));
+        let ram_at = cache::GLOBAL_OFFSET + cache::GLOBAL_BYTES;
+        let store_at = ram_at + ram_bytes;
+        let total = store_at + layout.backing_bytes() as usize;
+        let mem2 = Arc::new(Memory::with_size(total).unwrap());
+        b.memory = mem2.clone();
+        b.store = Some(layout);
+        b.store_offset = store_at;
+        b.ram = unsafe { GuestRam::new(0, ram_bytes as u64, mem2.0.add(ram_at) as u64) };
+        b.readable = b.ram;
+        let header_off = b.store_offset + layout.lookup_at() as usize;
+        let mut header: cache::store::Header = unsafe { std::mem::zeroed() };
+        header.regions = layout.regions;
+        header.guest_pages = layout.guest_pages;
+        header.away = [1; cache::MAX_VCPUS];
+        mem2.write_record(header_off, header);
+
+        let (marks, bit) = table_bit(&b.memory, 3);
+        marks.fetch_or(bit, SeqCst);
+        let mut ops2 = [Transfer::Write { gpa: 0x3000, bytes: &[0xcc] }];
+        b.host_flush_window_with(BUDGET, &mut ops2, |v| {
+            let epoch = load(&b, offset_of!(IoWindow, request));
+            acknowledged(&b.memory, v).store(epoch, SeqCst);
+            Ok(true)
+        })
+        .unwrap();
+        let (req, rel, _, _) = b.store_barrier_snapshot().unwrap();
+        assert_eq!((req, rel), (1, 1));
+        assert_eq!(load(&b, offset_of!(IoWindow, released)), 2);
+        assert_eq!(load(&b, offset_of!(IoWindow, tables_written)), 2);
+        for v in 0..2 {
+            assert_eq!(record_word(&b.memory, v, None).load(SeqCst) & cache::FLUSH, 0);
+        }
     }
 }

@@ -138,6 +138,7 @@ fn halt(s: &State, reason: u64) -> ! {
     }
     served(&mut s);
     reset_shadows(&mut s);
+    cache::barrier_leave_halt(s.vcpus as usize);
     s.stop = reason;
     unsafe { write_record(record(), &s) };
     stop(SUCCESS, reason)
@@ -218,7 +219,6 @@ pub unsafe fn start() -> ! {
         halt(&s, stop::UNSUPPORTED_MODE)
     }
     cache::fill_probes();
-    cache::store_test_start();
     cache::reset();
     #[cfg(feature = "io-test-hooks")]
     crate::io_test::ready(s.vcpu as usize);
@@ -243,6 +243,8 @@ pub unsafe fn start() -> ! {
             startup::init(&mut s);
         }
     }
+    cache::barrier_return(&mut s);
+    cache::store_test_start();
     if s.cpu.interpreted_mode().is_some() {
         interpret::run(&mut s)
     }
@@ -1019,7 +1021,7 @@ unsafe fn sys_fast(frame: &NativeFrame, elr: u64) {
     let debugging = s.debug != 0 || s.cpu.rflags & RFLAGS_TF != 0 || s.cpu.dr[5] & DR7_ENABLES != 0;
     if debugging
         || s.cpu.mov_ss | s.sti_shadow | s.mid_string | s.plain_step | s.stop_wanted != 0
-        || cache::pending()
+        || cache::pending_or_barrier(s.vcpus as usize)
         || io_pending(s)
         || lapic::due()
         || ran.flags & (cache::STEP | cache::DEAD) != 0
@@ -1161,7 +1163,7 @@ unsafe fn miss_fast(frame: &NativeFrame) {
     if s.cpu.mov_ss | s.sti_shadow | s.mid_string | s.plain_step | s.stop_wanted != 0 {
         return decline_fast(fast_decline::BOUNDARY);
     }
-    if cache::pending() {
+    if cache::pending_or_barrier(s.vcpus as usize) {
         return decline_fast(fast_decline::PENDING);
     }
     if io_pending(s) {
@@ -1625,6 +1627,7 @@ unsafe fn ask_with_walks(s: &mut State, kind: u64, walks: &mut WalkCache) -> Rep
         }
     }
     loop {
+        let was_away = cache::barrier_leave_host(s);
         unsafe {
             s.request = kind;
             s.reply = NONE;
@@ -1633,6 +1636,9 @@ unsafe fn ask_with_walks(s: &mut State, kind: u64, walks: &mut WalkCache) -> Rep
             asm!("dsb sy", "hvc #{imm}", imm = const TRANSLATE_HVC);
             crate::perf::leave(p);
             *s = load();
+        }
+        if !was_away {
+            cache::barrier_return(s);
         }
         if s.reply != REPLY_NEXT_PAGE {
             break;
@@ -2437,12 +2443,26 @@ fn mark(s: &mut State, gpa: u64) {
             cache::ask_shadows(p);
         }
         let from = crate::perf::enter(crate::perf::SHOOTDOWN);
-        while cache::resets_of(p) == count
-            && cache::marked(gpa)
-            && asked.is_none_or(|a| cache::drop_waiting(p, a))
-        {
-            take_invalidations(s);
-            core::hint::spin_loop();
+        let away = cache::is_away();
+        let vcpus = s.vcpus as usize;
+        if away {
+            while cache::resets_of(p) == count
+                && cache::marked(gpa)
+                && asked.is_none_or(|a| cache::drop_waiting(p, a))
+                && !cache::peer_retired_global(p, [gpa, u64::MAX])
+            {
+                serve_in_barrier(s);
+                core::hint::spin_loop();
+            }
+        } else {
+            while cache::resets_of(p) == count
+                && cache::marked(gpa)
+                && asked.is_none_or(|a| cache::drop_waiting(p, a))
+                && !cache::peer_retired_and_away(vcpus, p, [gpa, u64::MAX])
+            {
+                take_invalidations(s);
+                core::hint::spin_loop();
+            }
         }
         crate::perf::leave(from);
     }
@@ -2452,7 +2472,10 @@ fn mark(s: &mut State, gpa: u64) {
 /// "this vCPU's writable bit of the page it installs is still set".
 fn drop_writable(s: &mut State, gpa: u64) {
     match cache::drop_writable(gpa) {
-        Ok(true) => s.shadow_generation += 1,
+        Ok(true) => {
+            s.shadow_generation += 1;
+            cache::control().shadow_generation += 1;
+        }
         Ok(false) => reset_shadows(s),
         Err(_) => halt(s, stop::SHADOW),
     }
@@ -2480,6 +2503,23 @@ fn serve_peers(s: &mut State, bits: u64) {
         }
     }
 }
+/// Services only `SHADOWS | DROPS` from `GLOBAL_VA` `Record[v]` without draining `FLUSH` or `PAGES`
+/// (used inside barrier spin loops and `split_wait`).
+fn serve_in_barrier(s: &mut State) {
+    let bits = cache::take_shadows();
+    if bits != 0 {
+        serve_peers(s, bits);
+    }
+}
+/// Releases local shadow and writable-page holdings (`HOLD`/`WRITERS` cleared `SeqCst`) before marking away on host exits.
+/// Updates `shadow_generation` only (never `s.generation`) so `mmio::ones` does not retry infinitely.
+pub(crate) fn release_holdings_for_leave(s: &mut State) {
+    reset_shadows(s);
+}
+/// Drains any pending `SHADOWS | DROPS` in `GLOBAL_VA` `Record[v]` after `away = 1` or on `barrier_return`.
+pub(crate) fn serve_pending_shadows(s: &mut State) {
+    serve_in_barrier(s);
+}
 
 /// Applies this vCPU's pending invalidations (listed pages drop their blocks; host writes to guest RAM while it was
 /// stopped flush) and resets its shadows when a peer asks.
@@ -2487,22 +2527,35 @@ pub(crate) fn take_invalidations(s: &mut State) {
     let Some(pending) = cache::drain() else {
         halt(s, stop::BAD_LINK)
     };
-    finish_invalidations(s, pending);
+    let barrier_e = if cache::is_away() {
+        None
+    } else {
+        let vcpus = s.vcpus as usize;
+        let seen = cache::control().barrier_epoch;
+        cache::store_barrier(vcpus).and_then(|b| b.pending(seen))
+    };
+    finish_invalidations(s, pending, barrier_e);
 }
 /// The page cuts in `cache::drain` leave records in place. A full flush here retires them.
-fn finish_invalidations(s: &mut State, pending: u64) {
+/// Serves already-drained `SHADOWS | DROPS` first, then `PAGES`, then barrier/flush.
+fn finish_invalidations(s: &mut State, pending: u64, barrier_e: Option<u64>) {
+    serve_peers(s, pending & (cache::SHADOWS | cache::DROPS));
     if pending & cache::PAGES != 0 {
         s.invalidations += 1;
     }
-    if pending & cache::FLUSH != 0 || cache::control().gen_wrapped != 0 {
+    if cache::is_away() {
+        if pending & cache::FLUSH != 0 || cache::control().gen_wrapped != 0 {
+            local_flush(s);
+        }
+    } else if pending & cache::FLUSH != 0 || cache::control().gen_wrapped != 0 {
         flush(s);
+    } else if let Some(e) = barrier_e {
+        peer_flush(s, e);
     }
-    serve_peers(s, pending & (cache::SHADOWS | cache::DROPS));
 }
 
-/// Drops every block (capacity, or an invalidation request), with nothing generated live and the state banked: first
-/// undoes every link and checks that every link point holds its admitted word again.
-fn flush(s: &mut State) {
+/// Drops every block of this vCPU's private cache, undoing all links first.
+fn local_flush(s: &mut State) {
     let t0 = ticks();
     match cache::unlink_all() {
         Some(n) if cache::links_restored() => s.unlinks += n,
@@ -2514,6 +2567,64 @@ fn flush(s: &mut State) {
     c.flush_ticks += ticks() - t0;
     s.generation += 1;
     s.shadow_generation += 1;
+    c.shadow_generation += 1;
+}
+/// Joins a VM-wide flush barrier at epoch `e` as an active or catching-up peer.
+pub(crate) fn peer_flush(s: &mut State, e: u64) {
+    local_flush(s);
+    let v = s.vcpu as usize;
+    let vcpus = s.vcpus as usize;
+    if let Some(b) = cache::store_barrier(vcpus) {
+        b.acknowledge(v, e);
+        while !b.over(e) {
+            serve_in_barrier(s);
+            core::hint::spin_loop();
+        }
+    }
+    let c = cache::control();
+    c.barrier_epoch = e;
+    c.barrier_joins += 1;
+}
+/// Drops every block (capacity, or an invalidation request), coordinating across active vCPUs via `Barrier` when `store_regions != 0`.
+fn flush(s: &mut State) {
+    let vcpus = s.vcpus as usize;
+    if cache::is_away() || cache::control().store_regions == 0 {
+        local_flush(s);
+        return;
+    }
+    let me = s.vcpu as usize;
+    loop {
+        let seen = cache::control().barrier_epoch;
+        let Some(b) = cache::store_barrier(vcpus) else {
+            local_flush(s);
+            return;
+        };
+        if let Some(e) = b.pending(seen) {
+            peer_flush(s, e);
+            return;
+        }
+        if b.ask(seen) {
+            let e = seen + 1;
+            for p in (0..vcpus).filter(|&p| p != me) {
+                if b.away[p].load(SeqCst) == 0 && b.ack[p].load(SeqCst) != e {
+                    cache::kick(p);
+                }
+            }
+            local_flush(s);
+            {
+                let c = cache::control();
+                c.barrier_epoch = e;
+                c.barrier_requests += 1;
+            }
+            while !b.stopped(me, e) {
+                serve_in_barrier(s);
+                core::hint::spin_loop();
+            }
+            b.release(e);
+            return;
+        }
+        core::hint::spin_loop();
+    }
 }
 /// K1: a TLB flush (a CR3 load; `global`: a paging control change or an MTRR write, global entries too): every shadow
 /// goes (the data TLB) and blocks no longer current leave L1 and their links ([`cache::tlb`]); no translation is dropped.
@@ -2536,6 +2647,7 @@ fn tlb(s: &mut State, global: bool) {
         cache::control().kept_resets += 1;
         cache::writers_cr3();
         s.shadow_generation += 1;
+        cache::control().shadow_generation += 1;
     }
     cache::control().tlb_ticks += ticks() - t0;
     crate::study::flushed(global, ticks() - t0);
@@ -2576,6 +2688,7 @@ fn reset_shadows(s: &mut State) {
     cache::writers_reset();
     cache::shadows_reset();
     s.shadow_generation += 1;
+    cache::control().shadow_generation += 1;
 }
 
 fn io_word(offset: usize) -> &'static core::sync::atomic::AtomicU64 {
@@ -2623,11 +2736,18 @@ fn io_checkpoint(s: &mut State) {
     use natemu_abi::execution::cache::IoWindow;
     let request = io_word(core::mem::offset_of!(IoWindow, request));
     let ack = io_word(core::mem::offset_of!(IoWindow, acknowledged) + s.vcpu as usize * 8);
+    let mut was_away = None;
     loop {
         let epoch = request.load(SeqCst);
         let previous = ack.load(SeqCst);
         if epoch <= previous {
+            if let Some(false) = was_away {
+                cache::barrier_return(s);
+            }
             return;
+        }
+        if was_away.is_none() {
+            was_away = Some(cache::barrier_leave_wait(s));
         }
         // Parking stops guest accesses, not mappings. Keep ordinary data shadows; physical DMA
         // does not change their routes. Holding/writable bits stay accurate until a real reset.
@@ -4342,7 +4462,8 @@ fn transaction(s: &mut State, i: System) -> Result<(), [u64; 3]> {
                     .code_breakpoints()
                     .any(|b| !c.code_breakpoints().any(|a| a == b))
                 {
-                    flush(s);
+                    // Code breakpoints in DR0..3/DR7 are per-vCPU private architectural state.
+                    local_flush(s);
                 }
                 watch::program(s);
             }
@@ -5150,6 +5271,13 @@ unsafe fn aborted(f: &NativeFrame) -> ! {
         let Some(mut pending) = cache::drain() else {
             halt(&s, stop::BAD_LINK)
         };
+        let barrier_e = if cache::is_away() {
+            None
+        } else {
+            let vcpus = s.vcpus as usize;
+            let seen = cache::control().barrier_epoch;
+            cache::store_barrier(vcpus).and_then(|b| b.pending(seen))
+        };
         let b = if pending & cache::PAGES == 0 {
             b
         } else {
@@ -5194,11 +5322,14 @@ unsafe fn aborted(f: &NativeFrame) -> ! {
             None
         };
         let restart = origin.flags & cache::STEP == 0
-            && (pending & cache::FLUSH != 0 || origin.flags & cache::DEAD != 0);
+            && (pending & cache::FLUSH != 0
+                || barrier_e.is_some()
+                || cache::control().gen_wrapped != 0
+                || origin.flags & cache::DEAD != 0);
         if restart {
             BankSite::at(origin, &site).bank(&mut s, f);
         }
-        finish_invalidations(&mut s, pending);
+        finish_invalidations(&mut s, pending, barrier_e);
         if let Some(rip) = expected {
             cache::replace_retired_test_origin();
             if s.cpu.rip != rip {
@@ -5207,6 +5338,7 @@ unsafe fn aborted(f: &NativeFrame) -> ! {
             }
         }
         if restart {
+            s.debug &= !(0xf << debug::HITS);
             step(&mut s)
         }
         // Gather plan (2.4): an inline gather's element load in a step block would step into itself; admission keeps it out
@@ -6109,12 +6241,14 @@ fn split_atomic(
         natemu_abi::execution::cache::io_test::BEFORE_SPLIT,
     );
     cache::split_begin(gpa, s.vcpus as usize, || {
-        let bits = cache::take_shadows();
-        if bits != 0 {
-            serve_peers(s, bits)
-        }
+        serve_in_barrier(s);
     });
     crate::perf::leave(p);
+    #[cfg(feature = "io-test-hooks")]
+    crate::io_test::point(
+        s.vcpu as usize,
+        natemu_abi::execution::cache::io_test::IN_SPLIT_LOCK,
+    );
     let mut old = [0u8; 24];
     let mut done = 0;
     for &(g, n) in &parts {
@@ -6178,6 +6312,7 @@ pub(super) fn split_wait(s: &mut State, gpa: &[u64]) {
 /// region was published after the caller classified the page, a remap race), so the retried access is progress
 /// (`access_aborted`'s no-progress test sees the generation move) and classifies the page again.
 fn install_ones(s: &mut State, va: u64, gpa: u64) {
+    cache::holding();
     if mmio::mapped(gpa).is_some() {
         return reset_shadows(s);
     }

@@ -431,6 +431,7 @@ fn decode(
 fn request(s: &mut State, available: usize) -> usize {
     let q = (STAGING_VA + DECODE_OFFSET as u64) as *mut Decode;
     let bits = if s.cpu.seg[SREG_CS].attributes & ATTR_D != 0 { 32 } else { 16 };
+    let was_away = cache::barrier_leave_host(s);
     // SAFETY: the request's fields in the staging area; the host reads them while this vCPU waits in `hvc`.
     unsafe {
         addr_of_mut!((*q).bits).write_volatile(bits);
@@ -443,6 +444,9 @@ fn request(s: &mut State, available: usize) -> usize {
         asm!("dsb sy", "hvc #{imm}", imm = const TRANSLATE_HVC);
         crate::perf::leave(p);
         *s = super::load();
+    }
+    if !was_away {
+        cache::barrier_return(s);
     }
     s.request = NONE;
     match s.reply {
@@ -476,6 +480,9 @@ fn execute(s: &mut State, paging: Option<paging::Control>, i: &Insn) -> Result<(
         checks: [(0, 0, false); 4],
         checked: 0,
         generation: 0,
+        seq: 0,
+        unassigned_ok: [0; 4],
+        unassigned_ok_count: 0,
         log: 0,
     };
     let done = exec::step(&mut cpu, ctx, i, &mut m);
@@ -609,6 +616,9 @@ struct Mem<'a> {
     checks: [(u32, u32, bool); 4],
     checked: usize,
     generation: u64,
+    seq: u64,
+    unassigned_ok: [u64; 4],
+    unassigned_ok_count: usize,
     log: u8,
 }
 /// The classes of [`Mem::pages`]' pages: guest RAM, and the firmware image (read as RAM, a store to it dropped); neither is
@@ -691,6 +701,7 @@ impl Memory for Mem<'_> {
         if self.log == 2 {
             if self.checked == 0 {
                 self.generation = self.s.shadow_generation;
+                self.seq = super::mapped_seq();
             }
             if self.checked == self.checks.len() {
                 halt(self.s, stop::INTERP_BUG)
@@ -711,15 +722,20 @@ impl Memory for Mem<'_> {
                 RAM
             } else if mmio::rom(page) {
                 ROM
-            } else if let Some(r) = (!super::lapic::claims(page)).then(|| mmio::mapped(page)).flatten() {
-                if !self.data {
-                    self.stopped = [va, page];
-                    return Err(Exit::Stop(stop::interp::DEVICE as u32));
-                }
-                alias = r.alias + (page - r.base);
-                MAPPED
             } else {
-                0
+                if self.data {
+                    cache::holding();
+                }
+                if let Some(r) = (!super::lapic::claims(page)).then(|| mmio::mapped(page)).flatten() {
+                    if !self.data {
+                        self.stopped = [va, page];
+                        return Err(Exit::Stop(stop::interp::DEVICE as u32));
+                    }
+                    alias = r.alias + (page - r.base);
+                    MAPPED
+                } else {
+                    0
+                }
             };
             if ram {
                 let kind = match pat {
@@ -731,9 +747,15 @@ impl Memory for Mem<'_> {
                     (c.uncached_fence, c.uncached_resident) = (1, c.uncached_resident + 1);
                     uncached = true;
                 }
-            } else if class == 0 && let Err(d) = mmio::unassigned(self.s, page) {
-                self.stopped = [va, page];
-                return Err(Exit::Stop(d as u32));
+            } else if class == 0 && !self.unassigned_ok[..self.unassigned_ok_count].contains(&page) {
+                if let Err(d) = mmio::unassigned(self.s, page) {
+                    self.stopped = [va, page];
+                    return Err(Exit::Stop(d as u32));
+                }
+                if self.unassigned_ok_count < self.unassigned_ok.len() {
+                    self.unassigned_ok[self.unassigned_ok_count] = page;
+                    self.unassigned_ok_count += 1;
+                }
             }
             gpa[k] = page;
             if self.count == self.pages.len() {
@@ -749,9 +771,13 @@ impl Memory for Mem<'_> {
         }
         split_wait(self.s, &gpa[..n]);
         // Mapped device memory: a reset since the instruction's first check (a remap's shootdown served in a wait) may
-        // have staled a region any of its checks found; the core has committed nothing yet (every check comes first), so
-        // the instruction's checks are all made again, as `execution.rs` `reclassify` retries a completion.
-        if self.log == 2 && self.s.shadow_generation != self.generation && self.pages[..self.count].iter().any(|e| e[1] & 3 == MAPPED) {
+        // have staled a region any of its checks found; only retry when the region table sequence actually changed,
+        // avoiding infinite retries on mixed mapped+unassigned instructions where `mmio::page` moves `shadow_generation`.
+        let mapped_now = super::mapped_seq();
+        if self.log == 2
+            && mapped_now != self.seq
+            && self.pages[..self.count].iter().any(|e| e[1] & 3 == MAPPED)
+        {
             let (checks, checked) = (self.checks, self.checked);
             (self.count, self.checked) = (0, 0);
             for &(l, n, w) in &checks[..checked] {
@@ -838,10 +864,7 @@ impl Memory for Mem<'_> {
         let s = &mut *self.s;
         s.splits += 1;
         cache::split_begin([g, last], s.vcpus as usize, || {
-            let bits = cache::take_shadows();
-            if bits != 0 {
-                serve_peers(s, bits)
-            }
+            serve_in_barrier(s);
         });
         let was = self.read(linear, size);
         if was == old & m {

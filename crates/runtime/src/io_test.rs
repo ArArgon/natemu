@@ -38,3 +38,6 @@ pub fn point(v: usize, point: u64) {
 pub fn late_shadows(v: usize) {
     word(v, LATE_SHADOWS).fetch_add(1, SeqCst);
 }
+pub fn header_access(v: usize) {
+    word(v, HEADER_ACCESSES).fetch_add(1, SeqCst);
+}

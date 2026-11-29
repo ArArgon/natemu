@@ -1,11 +1,37 @@
 //! The test driver's devices (moved from the library at L0): the M3 test device page (`run-program`'s `mmio` items and
 //! `--device-at`) and the L4a asynchronous interrupt source (`--irq-source`). Registered through the library's ordinary
 //! device registry ([`Devices`]); the library knows neither.
-use natemu::devices::{Device, mask};
+use natemu::devices::{Access, Device, mask};
 use natemu::irq::{Busy, Irqs};
 use natemu_abi::execution::cache::MAX_VCPUS;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
+
+/// Host-controlled deferral gate for `TestDevice` (`Device::access` -> `Access::Deferred` -> `Access::Completed`).
+pub struct DeferControl {
+    pub armed: AtomicBool,
+    pub entered: AtomicBool,
+    pub release: AtomicBool,
+    pub completed: AtomicBool,
+    pub token: AtomicU64,
+    pub polls: AtomicU64,
+    pub same_token: AtomicBool,
+    pub value: AtomicU64,
+}
+impl DeferControl {
+    pub fn new() -> Self {
+        Self {
+            armed: AtomicBool::new(false),
+            entered: AtomicBool::new(false),
+            release: AtomicBool::new(false),
+            completed: AtomicBool::new(false),
+            token: AtomicU64::new(0),
+            polls: AtomicU64::new(0),
+            same_token: AtomicBool::new(true),
+            value: AtomicU64::new(0),
+        }
+    }
+}
 
 /// A test device for the M3 checks: one page. `COUNTER` (8 bytes) reads as the number of earlier reads of it (each read
 /// counts, whatever its size); `SEQUENCE` (8 bytes) checks order: the n-th write to it by a vCPU must carry n (else an
@@ -21,6 +47,7 @@ pub struct TestDevice {
     pub order_errors: u64,
     /// (vCPU, offset, size, 1 for a write, value).
     pub log: Vec<[u64; 5]>,
+    pub defer: Option<Arc<DeferControl>>,
 }
 impl TestDevice {
     pub(crate) const COUNTER: u64 = 0xf00;
@@ -37,6 +64,7 @@ impl TestDevice {
             writes: [0; MAX_VCPUS],
             order_errors: 0,
             log: vec![],
+            defer: None,
         }
     }
     fn register(offset: u64, size: u64) -> Option<u64> {
@@ -90,6 +118,48 @@ impl Device for TestDevice {
             }
         }
         true
+    }
+    fn access(&mut self, vcpu: usize, offset: u64, size: u64, value: Option<u64>) -> Access {
+        if value.is_none()
+            && let Some(defer) = self.defer.clone()
+            && defer.armed.compare_exchange(true, false, SeqCst, SeqCst).is_ok()
+        {
+            return match self.read(vcpu, offset, size) {
+                Some(v) => {
+                    defer.value.store(v, SeqCst);
+                    let tok = defer.token.fetch_add(1, SeqCst) + 1;
+                    defer.entered.store(true, SeqCst);
+                    Access::Deferred(tok)
+                }
+                None => Access::Refused,
+            };
+        }
+        match value {
+            Some(v) => {
+                if self.write(vcpu, offset, size, v) {
+                    Access::Completed(0)
+                } else {
+                    Access::Refused
+                }
+            }
+            None => self.read(vcpu, offset, size).map_or(Access::Refused, Access::Completed),
+        }
+    }
+    fn poll(&mut self, _vcpu: usize, token: u64) -> Access {
+        let Some(defer) = &self.defer else {
+            return Access::Refused;
+        };
+        if token != defer.token.load(SeqCst) {
+            defer.same_token.store(false, SeqCst);
+            return Access::Refused;
+        }
+        defer.polls.fetch_add(1, SeqCst);
+        if defer.release.load(SeqCst) {
+            defer.completed.store(true, SeqCst);
+            Access::Completed(defer.value.load(SeqCst))
+        } else {
+            Access::Deferred(token)
+        }
     }
 }
 
@@ -198,6 +268,21 @@ impl Device for TestSource {
             _ => {}
         }
         true
+    }
+}
+
+/// Simple port device returning a fixed byte/word for `ins-split` tests while counting reads.
+pub struct FixedPortDevice {
+    pub value: u64,
+    pub reads: Arc<AtomicU64>,
+}
+impl Device for FixedPortDevice {
+    fn read(&mut self, _vcpu: usize, _offset: u64, size: u64) -> Option<u64> {
+        self.reads.fetch_add(1, SeqCst);
+        Some(self.value & mask(size))
+    }
+    fn write(&mut self, _vcpu: usize, _offset: u64, _size: u64, _value: u64) -> bool {
+        false
     }
 }
 

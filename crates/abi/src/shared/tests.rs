@@ -699,3 +699,52 @@ fn capacity_reuse_waits_for_a_returning_peer_and_catches_up_a_parked_peer() {
         assert_eq!(b.pending(due), None);
     }
 }
+
+#[test]
+fn store_header_barrier_slicing_and_atomics() {
+    use crate::execution::cache::{MAX_VCPUS, store};
+    let mut header = store::Header {
+        regions: 1,
+        guest_pages: 1,
+        code_fill: 0,
+        record_fill: 0,
+        epoch: 0,
+        request: 0,
+        released: 0,
+        ack: [0; MAX_VCPUS],
+        away: [1; MAX_VCPUS],
+        synced: [0; MAX_VCPUS],
+        slot_contexts: [0; crate::execution::cache::DISPATCH_SLOTS],
+        test_writer: 0,
+        test_ready: 0,
+    };
+    let vcpus = 3usize;
+    assert!(vcpus < MAX_VCPUS);
+    let b = unsafe {
+        Barrier {
+            request: AtomicU64::from_ptr(&raw mut header.request),
+            released: AtomicU64::from_ptr(&raw mut header.released),
+            ack: core::slice::from_raw_parts((&raw const header.ack).cast::<AtomicU64>(), vcpus),
+            away: core::slice::from_raw_parts((&raw const header.away).cast::<AtomicU64>(), vcpus),
+        }
+    };
+    // Inactive slots beyond `..vcpus` remain untouched even if zeroed (never polled by `stopped`).
+    header.away[vcpus] = 0;
+    assert_eq!(b.away.len(), vcpus);
+    assert_eq!(b.ack.len(), vcpus);
+    assert_eq!(b.back(0, 0), None);
+    // vCPU 1 and 2 are away (`away = 1`), vCPU 0 is active (`away = 0`).
+    assert!(b.ask(0));
+    assert!(b.stopped(0, 1));
+    // vCPU 1 returns before release -> requester must wait for vCPU 1's ack even though vcpus < MAX_VCPUS.
+    assert_eq!(b.back(1, 0), Some(1));
+    assert!(!b.stopped(0, 1));
+    b.acknowledge(1, 1);
+    assert!(b.stopped(0, 1));
+    b.release(1);
+    assert!(b.over(1));
+    // vCPU 2 stayed away across epoch 1 -> catches up on return.
+    assert_eq!(b.back(2, 0), Some(1));
+    b.acknowledge(2, 1);
+    assert!(b.over(1));
+}

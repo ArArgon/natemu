@@ -201,6 +201,81 @@ impl Backing {
             ram: self.readable,
         }
     }
+    /// Advances the VM-wide flush barrier (`Header::request` then `Header::released`) when the store is mapped,
+    /// or marks `Record[v].FLUSH` via `guest_ram_written` when `store` is `None`.
+    ///
+    /// Valid ONLY under pre-boot exclusive ownership (before any vCPU enters execution) OR while holding an
+    /// admitted, serialized `IoWindow` continuously across both `request` and `released` stores.
+    pub fn host_flush(&self) {
+        let Some(store) = self.store else {
+            guest_ram_written(&self.memory);
+            return;
+        };
+        let header = self.store_offset + store.lookup_at() as usize;
+        let request = memory_u64(
+            &self.memory,
+            header + std::mem::offset_of!(cache::store::Header, request),
+        );
+        let released = memory_u64(
+            &self.memory,
+            header + std::mem::offset_of!(cache::store::Header, released),
+        );
+        let e = request.load(SeqCst) + 1;
+        request.store(e, SeqCst);
+        released.store(e, SeqCst);
+    }
+    /// Store header byte offset in `memory` (`None` when `store_regions == 0`), for test drivers.
+    #[cfg(feature = "testing")]
+    pub fn store_header_offset(&self) -> Option<usize> {
+        self.store.map(|s| self.store_offset + s.lookup_at() as usize)
+    }
+    /// Snapshot of `store::Header`'s `Barrier` words `(request, released, ack, away)` for test drivers.
+    #[cfg(feature = "testing")]
+    pub fn store_barrier_snapshot(
+        &self,
+    ) -> Option<(u64, u64, [u64; cache::MAX_VCPUS], [u64; cache::MAX_VCPUS])> {
+        Some(store_barrier_snapshot_at(
+            &self.memory,
+            self.store_header_offset()?,
+        ))
+    }
+}
+/// Reads `store::Header`'s `Barrier` words `(request, released, ack, away)` at `header` in `memory`.
+#[cfg(feature = "testing")]
+pub fn store_barrier_snapshot_at(
+    memory: &Memory,
+    header: usize,
+) -> (u64, u64, [u64; cache::MAX_VCPUS], [u64; cache::MAX_VCPUS]) {
+    let request = memory_u64(
+        memory,
+        header + std::mem::offset_of!(cache::store::Header, request),
+    )
+    .load(SeqCst);
+    let released = memory_u64(
+        memory,
+        header + std::mem::offset_of!(cache::store::Header, released),
+    )
+    .load(SeqCst);
+    let mut ack = [0; cache::MAX_VCPUS];
+    let mut away = [0; cache::MAX_VCPUS];
+    for v in 0..cache::MAX_VCPUS {
+        ack[v] = memory_u64(
+            memory,
+            header + std::mem::offset_of!(cache::store::Header, ack) + v * 8,
+        )
+        .load(SeqCst);
+        away[v] = memory_u64(
+            memory,
+            header + std::mem::offset_of!(cache::store::Header, away) + v * 8,
+        )
+        .load(SeqCst);
+    }
+    (request, released, ack, away)
+}
+/// Reads vCPU `v`'s `Record[v].pending` word (`GLOBAL_VA`) for test drivers.
+#[cfg(feature = "testing")]
+pub fn record_pending_word(memory: &Memory, v: usize) -> u64 {
+    record_word(memory, v, None).load(SeqCst)
 }
 impl Backing {
     /// The vCPUs' blocks, owned (for threads that outlive a borrow of the backing: the sampler's, a device's).
@@ -798,6 +873,7 @@ fn prepare_at_alias_with_answer_mb(
         control.shadow_pool_pages = shadow_pool_pages as u64;
         control.store_regions = store.map_or(0, |s| s.regions);
         control.meta_used = cache::FIRST_RECORD_OFFSET;
+        control.away = 1;
         memory.write_record(base + cache::LOOKUP_OFFSET + cache::CONTROL, control);
         // SAFETY: Shared is plain integers; all-zero is its empty value.
         let mut shared: Shared = unsafe { std::mem::zeroed() };
@@ -808,11 +884,16 @@ fn prepare_at_alias_with_answer_mb(
             memory.flush_instruction_cache(base + resident::TEXT_OFFSET, image_end - resident::TEXT_OFFSET);
         }
     }
-    // The store's header (`cache::store::Header`): its size, and every VM-wide dispatcher slot unclaimed.
+    // The store's header (`cache::store::Header`): its size, away = 1 per vCPU, and every VM-wide dispatcher slot unclaimed.
     if let Some(store) = store {
         // SAFETY: Header is plain integers; all-zero is its empty value.
         let mut header: cache::store::Header = unsafe { std::mem::zeroed() };
-        (header.regions, header.guest_pages, header.slot_contexts) = (store.regions, store.guest_pages, [cache::NO_CONTEXT; cache::DISPATCH_SLOTS]);
+        (header.regions, header.guest_pages, header.away, header.slot_contexts) = (
+            store.regions,
+            store.guest_pages,
+            [1; cache::MAX_VCPUS],
+            [cache::NO_CONTEXT; cache::DISPATCH_SLOTS],
+        );
         memory.write_record(store_offset + store.lookup_at() as usize, header);
     }
     // Before any vCPU runs: the image's bytes, through the backing (the guest's view of them is read-only).
@@ -993,11 +1074,14 @@ pub fn enter(cpu: &Vcpu, area: Area, doorbell: bool) -> Result<()> {
     crate::probe::startup(cpu).map(drop)
 }
 
-/// The global area word at `offset` (shared by all vCPUs; atomic access only).
-fn global_u64(memory: &Memory, offset: usize) -> &AtomicU64 {
-    let at = cache::GLOBAL_OFFSET + offset;
+/// An aligned atomic word in `memory` at absolute byte offset `at`.
+fn memory_u64(memory: &Memory, at: usize) -> &AtomicU64 {
     assert!(at % 8 == 0 && at + 8 <= memory.1);
     unsafe { AtomicU64::from_ptr(memory.0.add(at).cast()) }
+}
+/// The global area word at `offset` (shared by all vCPUs; atomic access only).
+fn global_u64(memory: &Memory, offset: usize) -> &AtomicU64 {
+    memory_u64(memory, cache::GLOBAL_OFFSET + offset)
 }
 /// vCPU `v`'s invalidation record: `pending`, or `stale` word `i`.
 fn record_word(memory: &Memory, v: usize, i: Option<usize>) -> &AtomicU64 {
@@ -1365,6 +1449,9 @@ pub struct K1 {
     probe_return_sample: [u64; 7],
     #[serde(skip_serializing_if = "Option::is_none")]
     region_evidence: Option<K1RegionEvidence>,
+    barrier_epoch: u64,
+    barrier_requests: u64,
+    barrier_joins: u64,
 }
 #[derive(Debug, Default, serde::Serialize)]
 struct K1RegionEvidence {
@@ -1833,6 +1920,9 @@ impl K1 {
             dispatch_merged: c.dispatch_merged,
             probe_return_sample: c.probe_return_sample,
             region_evidence: None,
+            barrier_epoch: c.barrier_epoch,
+            barrier_requests: c.barrier_requests,
+            barrier_joins: c.barrier_joins,
         }
     }
 }
@@ -5738,6 +5828,8 @@ pub enum ReplyKind {
     Page,
     /// A device access's reply (M3).
     Device,
+    /// A port access's reply (L3/S3b).
+    Port,
     /// First and subsequent power-drain polls, after architectural port completion.
     Power,
 }
@@ -6450,6 +6542,8 @@ fn serve(
                         .get_or_insert_with(std::time::Instant::now);
                     state.reply = exec::REPLY_PORT_POWER;
                 }
+                #[cfg(feature = "testing")]
+                hook.reply(ReplyKind::Port, area, &mut state);
                 area.write_record(exec::STATE_OFFSET, state);
                 lap(compiler, crate::perf::PORT);
                 continue;
@@ -7052,7 +7146,7 @@ mod tests {
         assert_eq!(now.as_object_mut().unwrap().remove("code_size").unwrap(), serde_json::json!([0, 0, 0, 0, 0]));
         now.as_object_mut().unwrap().remove("segments");
         // (So are the page-fault scan's counters, `perf` builds only.)
-        for k in ["page_fault_scanned", "scanned_instances", "scanned_stale", "chain_dropped", "relisted", "ctr_el0"] {
+        for k in ["page_fault_scanned", "scanned_instances", "scanned_stale", "chain_dropped", "relisted", "ctr_el0", "barrier_epoch", "barrier_requests", "barrier_joins"] {
             assert_eq!(now.as_object_mut().unwrap().remove(k), Some(serde_json::json!(0)), "{k}");
         }
         // (And the regions' record: no row, no fill point, no far link.)
@@ -7122,7 +7216,7 @@ mod tests {
         // (So is the code-size record: no block record exists here, so every count is 0.)
         assert_eq!(new.as_object_mut().unwrap().remove("code_size").unwrap(), serde_json::json!([0, 0, 0, 0, 0]));
         new.as_object_mut().unwrap().remove("segments");
-        for k in ["page_fault_scanned", "scanned_instances", "scanned_stale", "chain_dropped", "relisted", "ctr_el0"] {
+        for k in ["page_fault_scanned", "scanned_instances", "scanned_stale", "chain_dropped", "relisted", "ctr_el0", "barrier_epoch", "barrier_requests", "barrier_joins"] {
             assert_eq!(new.as_object_mut().unwrap().remove(k), Some(serde_json::json!(0)), "{k}");
         }
         new.as_object_mut().unwrap().remove("regions");
@@ -7914,10 +8008,10 @@ mod tests {
 
     #[test]
     fn shared_mode_rejects_mismatched_abi_version() {
-        assert_eq!(exec::MODE, 37);
-        assert!(!exec::mode_accepted(35));
+        assert_eq!(exec::MODE, 38);
         assert!(!exec::mode_accepted(36));
-        assert!(!exec::mode_accepted(38));
+        assert!(!exec::mode_accepted(37));
+        assert!(!exec::mode_accepted(39));
         assert!(!exec::mode_accepted(0));
         assert!(exec::mode_accepted(exec::MODE));
     }
@@ -11904,6 +11998,8 @@ mod tests {
                     let base = v * b.stride;
                     let c: cache::Control = b.vcpu(v).read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
                     assert_eq!(c.store_regions, 0);
+                    assert_eq!(c.away, 1);
+                    assert_eq!((c.shadow_generation, c.barrier_epoch, c.barrier_requests, c.barrier_joins), (0, 0, 0, 0));
                     let word = |offset: usize| u64::from_le_bytes(b.memory.read::<8>(base + offset));
                     for at in (0..st::ROW_BYTES).step_by(cache::BLOCK) {
                         assert_eq!(word(0x12000 + 8 * (1 + ((st::CODE_VA + at - PRIVATE) / GIB) as usize)), 0);
@@ -11922,12 +12018,15 @@ mod tests {
             assert!(b.store_offset + l.backing_bytes() as usize + exec::ram_end(ram as u64) as usize <= b.memory.1, "before guest RAM");
             let h: st::Header = b.memory.read_record(b.store_offset + l.lookup_at() as usize);
             assert_eq!((h.regions, h.guest_pages, h.test_writer, h.test_ready), (regions, l.guest_pages, 0, 0));
+            assert_eq!(h.away, [1; cache::MAX_VCPUS]);
             assert!(h.slot_contexts.iter().all(|&c| c == cache::NO_CONTEXT));
             let store = b.store_offset;
             for v in 0..n {
                 let base = v * b.stride;
                 let c: cache::Control = b.vcpu(v).read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
                 assert_eq!(c.store_regions, regions);
+                assert_eq!(c.away, 1);
+                assert_eq!((c.shadow_generation, c.barrier_epoch, c.barrier_requests, c.barrier_joins), (0, 0, 0, 0));
                 let word = |offset: usize| u64::from_le_bytes(b.memory.read::<8>(base + offset));
                 // The descriptor that maps `va` in this vCPU (0: none), after its level-1 entry is checked.
                 let descriptor = |va: u64| {
@@ -13639,5 +13738,84 @@ mod tests {
         assert_eq!(shared_epoch, 2);
         assert_eq!(gen_wrapped, 0);
         assert!(should_check_no_dead_links(true, gen_wrapped));
+    }
+
+    #[test]
+    fn host_flush_uses_barrier_with_store_and_falls_back_without_store() {
+        let path = std::env::temp_dir().join(format!("natemu-test-resident-{}.elf", std::process::id()));
+        struct Remove(std::path::PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let mut elf = vec![0u8; 120];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&183u16.to_le_bytes());
+        elf[24..32].copy_from_slice(&PRIVATE.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        elf[64..68].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        elf[68..72].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+        elf[80..88].copy_from_slice(&PRIVATE.to_le_bytes());
+        elf[88..96].copy_from_slice(&PRIVATE.to_le_bytes());
+        elf[96..104].copy_from_slice(&120u64.to_le_bytes());
+        elf[104..112].copy_from_slice(&120u64.to_le_bytes());
+        std::fs::write(&path, &elf).unwrap();
+        let _cleanup = Remove(path.clone());
+        let resident = path.to_str().unwrap();
+        let ram = cache::BLOCK;
+        // Positive store (`store_regions >= 1`): `host_flush` advances `Header::request` and `Header::released`
+        // without setting `Record[v].FLUSH`, while keeping `Header::away = [1; MAX_VCPUS]`.
+        let with_store = prepare_at_alias_with_answer_mb(
+            resident,
+            cache::CODE_BYTES,
+            2,
+            ram,
+            exec::GUEST_STATE_SLOT.start,
+            false,
+            &[],
+            shadow::POOL_MAX_PAGES,
+            Some(16),
+            None,
+        )
+        .unwrap();
+        assert!(with_store.store.is_some());
+        let (req0, rel0, ack0, away0) = with_store.store_barrier_snapshot().unwrap();
+        assert_eq!((req0, rel0), (0, 0));
+        assert_eq!(ack0, [0; cache::MAX_VCPUS]);
+        assert_eq!(away0, [1; cache::MAX_VCPUS]);
+        with_store.host_flush();
+        let (req1, rel1, _, _) = with_store.store_barrier_snapshot().unwrap();
+        assert_eq!((req1, rel1), (1, 1));
+        for v in 0..2 {
+            assert_eq!(record_word(&with_store.memory, v, None).load(SeqCst) & cache::FLUSH, 0);
+        }
+
+        // Zero-store (`store_regions == 0` via budget fallback): `host_flush` falls back to `Record[v].FLUSH`
+        // without any store mapping (`store_barrier_snapshot() == None`).
+        let no_store = prepare_at_alias_with_answer_mb(
+            resident,
+            cache::CODE_BYTES,
+            2,
+            ram,
+            exec::GUEST_STATE_SLOT.start,
+            false,
+            &[],
+            shadow::POOL_MAX_PAGES,
+            None,
+            parse_answer_cache_mb("17592186044416"),
+        )
+        .unwrap();
+        assert!(no_store.store.is_none());
+        assert!(no_store.store_barrier_snapshot().is_none());
+        no_store.host_flush();
+        for v in 0..2 {
+            assert_ne!(record_word(&no_store.memory, v, None).load(SeqCst) & cache::FLUSH, 0);
+            let c: cache::Control = no_store.vcpu(v).read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
+            assert_eq!((c.store_regions, c.away), (0, 1));
+        }
     }
 }

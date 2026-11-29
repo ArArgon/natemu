@@ -62,7 +62,15 @@ smoke = true
 
 [suite.cases."mmio-flush-return"]
 argv = ["tests/system/run_m3.py", "--only", "flush-return", "--fexc", "{fexc}", "--out", "{out}"]
-needs = { perf = true }
+needs = { cores = 2, perf = true }
+
+[suite.cases."s3b-held-exit-race"]
+argv = ["tests/system/run_m3.py", "--only", "held-exit-race", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 3, perf = true }
+
+[suite.cases."s3b-midblock-shadow"]
+argv = ["tests/system/run_m3.py", "--only", "midblock-shadow", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 3, perf = true }
 
 [suite.cases."k2-cost"]
 argv = ["tests/system/run_k2.py", "--only", "cost", "--fexc", "{fexc}", "--out", "{out}"]

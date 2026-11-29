@@ -20,7 +20,8 @@ use crate::{
 /// resident of another layout stops at its start, as for any other mode, instead of faulting at EL1).
 /// 36: adds `REQUEST_CHECK_TRANSLATE` (`3`).
 /// 37: S3 per-vCPU state out of records (`Block::checked`/`lnext`, `LINEAR_HEADS`, `TL1_PAGES` -> `L1_PAGES` + `L1_GLOBAL_PAGES`).
-pub const MODE: u64 = 37;
+/// 38: S3b VM-wide flush barrier (`Control::away`, `shadow_generation`, `barrier_epoch`, `barrier_requests`, `barrier_joins`).
+pub const MODE: u64 = 38;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -1319,6 +1320,7 @@ pub mod cache {
         pub const HITS: usize = 32;
         pub const LATE_SHADOWS: usize = 40;
         pub const READY: usize = 48;
+        pub const HEADER_ACCESSES: usize = 56;
         pub const MAGIC: u64 = 0x696f746573743031;
         pub const BEFORE_QUIET: u64 = 1;
         pub const AFTER_WITHDRAW: u64 = 4;
@@ -1337,6 +1339,11 @@ pub mod cache {
         /// Mapped device memory's install (`execution.rs` `install_mapped`): after the region table's read, before the
         /// shadow's install (the holder race: a remap published while a vCPU is held here).
         pub const MAPPED_BEFORE_INSTALL: u64 = 14;
+        /// S3b: inside `split_begin` after sampling/posting `SHADOWS` and before the reset wait loop.
+        pub const SPLIT_AFTER_ASK: u64 = 15;
+        /// S3b: inside `split_lock` while the split lock is held across target RAM pages.
+        pub const IN_SPLIT_LOCK: u64 = 16;
+        const _: () = assert!(READY + 8 == HEADER_ACCESSES && HEADER_ACCESSES + 8 <= STRIDE);
         const _: () = assert!(BASE + (HOST + 1) * STRIDE <= super::CODE_PAGES);
     }
 
@@ -1886,6 +1893,16 @@ pub mod cache {
         pub fetch_gen: [u32; 2],
         /// Monotonic single-page invalidation serial bumped by `cache::invlpg` to invalidate carried walk caches.
         pub invlpg_serial: u64,
+        /// S3b: 1 while away (startup, host exit, resident wait, halt); 0 while active. Never cleared by `cache::reset()`.
+        pub away: u64,
+        /// S3b: incremented on shadow-only reset/drop (distinct from `State::generation` for code). Never cleared by `cache::reset()`.
+        pub shadow_generation: u64,
+        /// S3b: last VM-wide barrier epoch this vCPU initiated, acknowledged, or caught up to. Never cleared by `cache::reset()`.
+        pub barrier_epoch: u64,
+        /// S3b: number of VM-wide barriers initiated via `Barrier::ask`. Never cleared by `cache::reset()`.
+        pub barrier_requests: u64,
+        /// S3b: number of VM-wide barriers joined via `peer_flush` (active or `Barrier::back`). Never cleared by `cache::reset()`.
+        pub barrier_joins: u64,
     }
     /// Minimum non-global CR3 loads before low-CR3 plain links can activate (keeps bare-metal guard tests deterministic).
     pub const LOW_CR3_WARMUP: u64 = 8;

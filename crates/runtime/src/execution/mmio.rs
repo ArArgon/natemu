@@ -291,12 +291,16 @@ unsafe fn page(s: &mut State, gpa: u64) -> u64 {
                 ..Mmio::default()
             },
         );
+        let was_away = cache::barrier_leave_host(s);
         (s.request, s.reply) = (REQUEST_PAGE, NONE);
         write_record(record(), s);
         let p = crate::perf::enter(crate::perf::HOST);
         asm!("dsb sy", "hvc #{imm}", imm = const TRANSLATE_HVC);
         crate::perf::leave(p);
         *s = load();
+        if !was_away {
+            cache::barrier_return(s);
+        }
         s.request = NONE;
         if s.reply != REPLY_PAGE {
             halt(s, stop::BAD_REPLY)
@@ -406,6 +410,7 @@ pub(super) fn device(mut s: State, f: &NativeFrame, b: &Block, site: &Site, gpa:
                 ..Mmio::default()
             };
             write_record(exchange(), &request);
+            let was_away = cache::barrier_leave_host(&mut s);
             (s.request, s.reply) = (REQUEST_DEVICE, NONE);
             write_record(record(), &s);
             // Every earlier access of this vCPU is complete before the device sees this one (x86 UC ordering).
@@ -418,7 +423,7 @@ pub(super) fn device(mut s: State, f: &NativeFrame, b: &Block, site: &Site, gpa:
             if s.reply != REPLY_DEVICE {
                 halt(&s, stop::BAD_REPLY)
             }
-            if m.status == status::PENDING {
+            if was_away && m.status == status::PENDING {
                 // Unlike an ordinary host exit, this wait must release writable/atomic holdings
                 // before another vCPU or the I/O owner can make progress. No guest RAM is touched
                 // until the accepted access finishes and dispatch selects the next instruction.
@@ -453,6 +458,9 @@ pub(super) fn device(mut s: State, f: &NativeFrame, b: &Block, site: &Site, gpa:
                 }
                 m = read_record(exchange());
             };
+            if !was_away {
+                cache::barrier_return(&mut s);
+            }
             // The access (its polls included) spanned a publish of the region table (a test device's `MOVE`, a BAR
             // write): no vCPU keeps a shadow of the old table before this one runs the guest again.
             super::remapped(&mut s, seq);

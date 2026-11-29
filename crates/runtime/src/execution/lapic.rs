@@ -185,12 +185,16 @@ fn controller(s: &mut State, eoi: bool, value: u64) -> u64 {
                 ..Mmio::default()
             },
         );
+        let was_away = cache::barrier_leave_host(s);
         (s.request, s.reply) = (REQUEST_IRQ, NONE);
         copy_record(record().cast(), (&raw const *s).cast(), bytes);
         let p = crate::perf::enter(crate::perf::HOST);
         asm!("dsb sy", "hvc #{imm}", imm = const TRANSLATE_HVC);
         crate::perf::leave(p);
         copy_record((&raw mut *s).cast(), record().cast(), bytes);
+        if !was_away {
+            cache::barrier_return(s);
+        }
         s.request = NONE;
         let m = read_record(exchange);
         if s.reply != REPLY_IRQ || m.status != natemu_abi::execution::mmio::DONE {

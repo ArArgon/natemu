@@ -84,6 +84,7 @@ fn access(s: &mut State, port: u64, size: u64, data: Option<u64>) -> (u64, bool)
             ..Mmio::default()
         };
         write_record(exchange, &request);
+        let was_away = cache::barrier_leave_host(s);
         (s.request, s.reply) = (REQUEST_PORT, NONE);
         write_record(record(), s);
         // Every earlier access of this vCPU is complete before the device sees this one.
@@ -91,6 +92,9 @@ fn access(s: &mut State, port: u64, size: u64, data: Option<u64>) -> (u64, bool)
         asm!("dsb sy", "hvc #{imm}", imm = const TRANSLATE_HVC);
         crate::perf::leave(p);
         *s = load();
+        if !was_away {
+            cache::barrier_return(s);
+        }
         s.request = NONE;
         let m = read_record(exchange);
         if !matches!(s.reply, REPLY_PORT | REPLY_PORT_POWER) {
@@ -163,12 +167,15 @@ pub(super) fn transaction(s: &mut State, i: System) -> Result<(), Exception> {
             return Err(AC0);
         }
         let gpa = segments::pages(s, va, size, true, false, GP0)?; // (ES: no override)
-        if !super::mmio::ram(gpa[0]) || ((last ^ va) >> 12 != 0 && !super::mmio::ram(gpa[1])) {
+        let crosses = (last ^ va) >> 12 != 0;
+        if !super::mmio::ram(gpa[0]) || (crosses && !super::mmio::ram(gpa[1])) {
             super::mmio::system_access(s)
         }
         let (v, requested) = access(s, port, size, None);
         power = requested;
         element.copy_from_slice(&v.to_le_bytes()[..size as usize]);
+        // Re-establish split-lock exclusion after `access` returned from `barrier_leave_host`/`barrier_return`.
+        super::split_wait(s, &gpa[..1 + usize::from(crosses)]);
         // Written through the translation just walked (as a TLB entry would serve it), with linear's code-write protocol.
         let (low, high) = element.split_at((4096 - (va & 4095)).min(size) as usize);
         for (gpa, chunk) in [(gpa[0], low), (gpa[1], high)] {
@@ -217,7 +224,10 @@ pub(super) fn transaction(s: &mut State, i: System) -> Result<(), Exception> {
 
 /// The port instruction (or one REP element) has committed; no guest continuation survives.
 fn power_wait(s: &mut State) -> ! {
-    reset_shadows(s);
+    if cache::barrier_leave_host(s) {
+        reset_shadows(s);
+        serve_pending_shadows(s);
+    }
     loop {
         io_checkpoint(s);
         // Drain posts from windowless I/O copies (the block device completes in-flight requests

@@ -725,7 +725,7 @@ impl Boot {
         if let Some(s) = &smbios {
             backing.write_legacy_rom(boot::smbios::ENTRY_POINT, &s.entry);
         }
-        execution::guest_ram_written(&backing.memory);
+        backing.host_flush();
         let lost = self.lost_ticks;
         // The APs: on the mailbox (a bzImage with it), else in the INIT state waiting for a SIPI (`mailbox` off, or a
         // Multiboot kernel, whose `ap` is that state already).

@@ -43,6 +43,9 @@ fn memory(s: &mut State, paging: Option<paging::Control>) -> Mem<'_> {
         checks: [(0, 0, false); 4],
         checked: 0,
         generation: 0,
+        seq: 0,
+        unassigned_ok: [0; 4],
+        unassigned_ok_count: 0,
         log: 0,
     }
 }

@@ -30,7 +30,7 @@
 
 Writes DIR/x3.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import argparse, json, pathlib, sys
+import argparse, json, os, pathlib, sys, types
 from fractions import Fraction
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -299,8 +299,25 @@ def cmd_stress(a, report):
     return failures
 
 
+def _parse_kv_json(err, prefix):
+    for line in reversed(err.splitlines()):
+        if line.startswith(prefix):
+            return json.loads(line[len(prefix):])
+    return None
+
+
+def _hooks(a):
+    if not hasattr(a, 'hooks_host'):
+        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+        from run_k1 import hooks_build
+        ns = types.SimpleNamespace(hooks_host=None, hooks_runtime=None)
+        a.hooks_host, a.hooks_runtime = hooks_build(ns)
+    return a.hooks_host, a.hooks_runtime
+
+
 def cmd_flush_peers(a, report):
-    """Hold actual HLT, completed MMIO and posted FEX exits across two private capacity fills."""
+    """Hold actual HLT, completed MMIO and posted FEX exits across two private capacity fills, plus active-peer
+    participation, host_flush_window, INIT re-park while away, and zero-store controls."""
     failures = []
     chain, compiler, device = 0x180000, 0x168000, 0xfeb00000
     # K1's branch chain. Its final increment and return must run on both passes.
@@ -358,18 +375,31 @@ finished:"""
                 problems.append(f'expected {n} CPU reports')
             if not problems:
                 cpus, mem = out['cpus'], natemu_memory(out)
+                fp = _parse_kv_json(err, 'flush-peers: ')
+                if fp is None:
+                    problems.append('missing flush-peers stderr JSON')
                 for i, c in enumerate(cpus):
                     end = body_end(prog, apic.CODE(i))
                     if c['stop'] != 'reached' or smp.num(c['rip']) != end:
                         problems.append(f"cpu{i} stopped {c['stop']} {c['reason']} at {c['rip']}, expected {end:#x}")
                     problems += [f'cpu{i} {p}' for p in per_vcpu_checks(c)]
-                    count = c['stats']['k1']['capacity_flushes']
+                    k1 = c['stats']['k1']
+                    count = k1['capacity_flushes']
                     capacity.append(count)
-                    resets.append(c['stats']['k1']['flushes'])
+                    resets.append(k1['flushes'])
                     if i == 0 and count < 2:
                         problems.append(f'leader ran out of capacity {count} times, expected at least twice')
                     if i and count:
                         problems.append(f'cpu{i} exhausted its own capacity {count} times')
+                    if k1['store'][0] < 1:
+                        problems.append(f'cpu{i} store_regions={k1["store"][0]} < 1')
+                    if i == 0 and fp is not None:
+                        if k1['barrier_requests'] < fp['leader_baseline_barrier_requests'] + 2:
+                            problems.append(f"leader barrier_requests {k1['barrier_requests']} did not advance >=2 from {fp['leader_baseline_barrier_requests']}")
+                        if k1['barrier_joins'] < 1:
+                            problems.append(f"leader barrier_joins={k1['barrier_joins']} < 1")
+                        if k1['barrier_epoch'] < fp['baseline_req'] + 2:
+                            problems.append(f"leader barrier_epoch={k1['barrier_epoch']} < baseline+2 ({fp['baseline_req'] + 2})")
                     if i == 1 and (not c['stats']['halts'] or mem.read(apic.COUNTS(i) + 8 * 0x50) != 1):
                         problems.append(f"cpu{i} capacity {count}, halts {c['stats']['halts']}, "
                                         f"IPIs {mem.read(apic.COUNTS(i) + 8 * 0x50)}")
@@ -389,6 +419,210 @@ finished:"""
             report.append({'name': name, 'problems': problems, 'capacity_flushes': capacity, 'resets': resets})
             failures += [f'{name}: {p}' for p in problems]
             print(name, 'ok' if not problems else problems, 'capacity flushes', capacity, flush=True)
+
+    # Zero-store controls (NATEMU_STORE_OFF=1 and D9 budget fallback): barrier counters stay 0, peer flushes 0.
+    prog0, _ = apic.build('shared-flush-zero-store', 'x2', [leader, halted], [0x50])
+    prog0['bodies'].append({'addr': hex(chain), 'code': jumps.hex()})
+    text0 = f'mmio {device:#x} {device:#x} unassigned\n' + events.description(prog0, [[], []])
+    for zname, extra_env in (('zero-store-off', {'NATEMU_STORE_OFF': '1'}),
+                             ('zero-store-budget', {'NATEMU_ANSWER_CACHE_MB': str(16 << 40)})):
+        opts0 = ['--code-cache', str(2 << 20), '--device-at', hex(device), '--flush-peers', '--compile-deadline-ms', '30000']
+        rc, out, err = driver(a.host, a.runtime, a.fexc, text0, a.out / 'work' / zname, opts0, timeout=240,
+                              env={**os.environ, **extra_env})
+        problems = [f'driver exit {rc}: {err[-400:]}'] if rc else []
+        if not problems:
+            fp = _parse_kv_json(err, 'flush-peers: ')
+            cpus = out['cpus']
+            if fp is None:
+                problems.append('missing flush-peers JSON')
+            for i, c in enumerate(cpus):
+                end = body_end(prog0, apic.CODE(i))
+                if c['stop'] != 'reached' or smp.num(c['rip']) != end:
+                    problems.append(f"cpu{i} stopped {c['stop']} {c['reason']} at {c['rip']}")
+                k1 = c['stats']['k1']
+                if k1['store'][0] != 0:
+                    problems.append(f"cpu{i} expected store_regions=0, got {k1['store'][0]}")
+                if (k1['barrier_requests'], k1['barrier_joins'], k1['barrier_epoch']) != (0, 0, 0):
+                    problems.append(f"cpu{i} nonzero barrier stats {k1}")
+                if i == 0 and fp is not None and k1['flushes'] < fp['leader_baseline_flushes'] + 2:
+                    problems.append(f"leader flushes {k1['flushes']} < baseline+2 ({fp['leader_baseline_flushes'] + 2})")
+                if i == 1 and k1['capacity_flushes'] != 0:
+                    problems.append(f"peer capacity_flushes={k1['capacity_flushes']} != 0")
+        report.append({'name': zname, 'problems': problems})
+        failures += [f'{zname}: {p}' for p in problems]
+        print(zname, 'ok' if not problems else problems, flush=True)
+
+    # Active-peer participation witness across 2 leader capacity fills (3 vCPUs, io-test-hooks).
+    hooks_host, hooks_runtime = _hooks(a)
+    sig1, sig2, go2, phase, done = 0x3d0100, 0x3d0108, 0x3d0110, 0x3d0118, 0x3d0120
+    t1, t2 = 0x190000, 0x191000
+    c_leader = f"""    mov eax, {chain:#x}
+lp1: pause
+    cmp qword [{phase:#x}], 1
+    jne lp1
+    call rax
+    mov eax, {chain:#x}
+lp2: pause
+    cmp qword [{phase:#x}], 2
+    jne lp2
+    call rax
+lp3: pause
+    cmp qword [{done:#x}], 1
+    jne lp3"""
+    c_active = f"""    mov qword [{sig1:#x}], 1
+la1: pause
+    cmp qword [{done:#x}], 1
+    jne la1"""
+    c_held = f"""    mov qword [{sig2:#x}], 1
+lh1: pause
+    cmp qword [{go2:#x}], 1
+    jne lh1
+    mov eax, {t1:#x}
+    call rax
+lh2: pause
+    cmp qword [{go2:#x}], 2
+    jne lh2
+    mov eax, {t2:#x}
+    call rax"""
+    aprog, _ = apic.build('s3b-active-peers', 'x2', [c_leader, c_active, c_held], [])
+    aprog['bodies'] += [
+        {'addr': hex(chain), 'code': jumps.hex()},
+        {'addr': hex(t1), 'code': 'c3'},
+        {'addr': hex(t2), 'code': 'c3'},
+    ]
+    atext = events.description(aprog, [[], [], []])
+    aopts = ['--code-cache', str(2 << 20), '--compile-deadline-ms', '30000',
+             '--s3b-test', f'active-peers,{sig1:x},{sig2:x},{go2:x},{phase:x},{done:x}']
+    rc, out, err = driver(hooks_host, hooks_runtime, a.fexc, atext, a.out / 'work' / 'active-peers', aopts, timeout=240)
+    problems = [f'driver exit {rc}: {err[-400:]}'] if rc else []
+    if not problems:
+        s3b = _parse_kv_json(err, 's3b: ')
+        cpus = out['cpus']
+        if not s3b or len(s3b.get('witnesses', [])) != 2 or not (s3b['witnesses'][0] < s3b['witnesses'][1]):
+            problems.append(f'bad active-peers s3b report: {s3b}')
+        for i, c in enumerate(cpus):
+            end = body_end(aprog, apic.CODE(i))
+            if c['stop'] != 'reached' or smp.num(c['rip']) != end:
+                problems.append(f"cpu{i} stopped {c['stop']} {c['reason']} at {c['rip']}")
+        if cpus[1]['stats']['k1']['barrier_joins'] < 2:
+            problems.append(f"cpu1 barrier_joins={cpus[1]['stats']['k1']['barrier_joins']} < 2")
+    report.append({'name': 'active-peers', 'problems': problems})
+    failures += [f'active-peers: {p}' for p in problems]
+    print('active-peers', 'ok' if not problems else problems, flush=True)
+
+    # host_flush_window + tables_written: patch active vCPU 1 leaf PTE + cached code block via IoWindow.
+    hw_sig, hw_go = 0x3d0200, 0x3d0208
+    pml4, pdpt, pd, pt = 0x500000, 0x501000, 0x502000, 0x503000
+    v_data, page_a, page_b, code_b = 0x250000, 0x260000, 0x261000, 0x130000
+    pte_gpa = pt + 8 * ((v_data >> 12) & 511)
+    # Build 4-level page tables: 0..2 MiB 2M page, 2..4 MiB 4K PT identity except v_data -> page_a, 4..6 MiB 2M page (tables).
+    pt_entries = '\n'.join(
+        f'    mov qword [{pt + 8 * k:#x}], {((page_a if 0x200000 + k * 4096 == v_data else 0x200000 + k * 4096) | 0x27):#x}'
+        for k in range(512)
+    )
+    hw_cpu0 = f"""hw0: pause
+    cmp qword [{hw_go:#x}], 1
+    jne hw0"""
+    hw_cpu1 = f"""    mov qword [{pml4:#x}], {pdpt | 0x27:#x}
+    mov qword [{pdpt:#x}], {pd | 0x27:#x}
+    mov qword [{pd:#x}], 0xe7
+    mov qword [{pd + 8:#x}], {pt | 0x27:#x}
+    mov qword [{pd + 16:#x}], 0x4000e7
+    mov qword [{pd + 24:#x}], 0x6000e7
+{pt_entries}
+    mov rax, {pml4:#x}
+    mov cr3, rax
+    mov rax, [{v_data:#x}]
+    mov r12, rax
+    mov eax, {code_b:#x}
+    call rax
+    mov r13d, eax
+    mov qword [{hw_sig:#x}], 1
+hw1: pause
+    cmp qword [{hw_go:#x}], 1
+    jne hw1
+    mov r14, [{v_data:#x}]
+    mov eax, {code_b:#x}
+    call rax"""
+    hw_prog, _ = apic.build('s3b-host-flush-window', 'x2', [hw_cpu0, hw_cpu1], [])
+    hw_prog['bodies'].append({'addr': hex(code_b), 'code': 'b811111111c39090'})  # mov eax, 0x11111111; ret; nop; nop
+    hw_mem = (f'region {pml4:#x} 0x4000\nregion 0x260000 0x2000\n'
+              f'memory {page_a:#x} {0x1111222233334444.to_bytes(8, "little").hex()}\n'
+              f'memory {page_b:#x} {0xaaaabbbbccccdddd.to_bytes(8, "little").hex()}\n')
+    hw_text = hw_mem + events.description(hw_prog, [[], []])
+    new_pte = page_b | 0x27
+    new_code = int.from_bytes(bytes.fromhex('b822222222c39090'), 'little')
+    hw_opts = ['--compile-deadline-ms', '30000',
+               '--s3b-test', f'host-flush-window,{hw_sig:x},{hw_go:x},{pte_gpa:x},{new_pte:x},{code_b:x},{new_code:x}']
+    rc, out, err = driver(a.host, a.runtime, a.fexc, hw_text, a.out / 'work' / 'host-flush-window', hw_opts, timeout=240)
+    problems = [f'driver exit {rc}: {err[-400:]}'] if rc else []
+    if not problems:
+        s3b = _parse_kv_json(err, 's3b: ')
+        cpus = out['cpus']
+        if not s3b or s3b.get('tables_written', 0) < 1:
+            problems.append(f'bad host-flush-window report: {s3b}')
+        for i, c in enumerate(cpus):
+            end = body_end(hw_prog, apic.CODE(i))
+            if c['stop'] != 'reached' or smp.num(c['rip']) != end:
+                problems.append(f"cpu{i} stopped {c['stop']} {c['reason']} at {c['rip']}")
+        g1 = [smp.num(x) for x in cpus[1]['gpr']]
+        if (g1[12], g1[13], g1[14], g1[0]) != (0x1111222233334444, 0x11111111, 0xaaaabbbbccccdddd, 0x22222222):
+            problems.append(f'cpu1 observed {(hex(g1[12]), hex(g1[13]), hex(g1[14]), hex(g1[0]))}')
+        if cpus[1]['stats']['k1']['barrier_joins'] < 1:
+            problems.append(f"cpu1 barrier_joins={cpus[1]['stats']['k1']['barrier_joins']} < 1")
+    report.append({'name': 'host-flush-window', 'problems': problems})
+    failures += [f'host-flush-window: {p}' for p in problems]
+    print('host-flush-window', 'ok' if not problems else problems, flush=True)
+
+    # INIT re-park while away: active AP takes INIT into startup::wait, stays away & unchanged ack across 2 barriers, wakes on SIPI.
+    ir_boot, ir_sig, ir_go, ir_sipi_flag = 0x3d0300, 0x3d0308, 0x3d0310, 0x5000
+    ir_bsp = f"""irb1: pause
+    cmp qword [{ir_boot:#x}], 1
+    jne irb1
+{apic.send('x2', 0x4500, 1)}
+    mov qword [{ir_sig:#x}], 1
+irb2: pause
+    cmp qword [{ir_go:#x}], 1
+    jne irb2
+    mov eax, {chain:#x}
+    call rax
+    mov eax, {chain:#x}
+    call rax
+    mov qword [{ir_go:#x}], 2
+irb3: pause
+    cmp qword [{ir_go:#x}], 3
+    jne irb3
+{apic.send('x2', 0x4640, 1)}
+irb4: pause
+    cmp byte [{ir_sipi_flag:#x}], 1
+    jne irb4"""
+    ir_ap = f"""    mov qword [{ir_boot:#x}], 1
+ira1: pause
+    jmp ira1"""
+    ir_prog, _ = apic.build('s3b-init-repark', 'x2', [ir_bsp, ir_ap], [])
+    ir_prog['bodies'].append({'addr': hex(chain), 'code': jumps.hex()})
+    # Real-mode SIPI vector 0x40 (CS=0x4000, IP=0 => 0x40000): mov byte [0x5000], 1; cli; hlt
+    ir_text = (f'memory 0x40000 c606005001faf4\nmemory {ir_sipi_flag:#x} 0000000000000000\n'
+               + events.description(ir_prog, [[], []]))
+    ir_opts = ['--code-cache', str(2 << 20), '--compile-deadline-ms', '30000',
+               '--s3b-test', f'init-repark,{ir_sig:x},{ir_go:x}']
+    rc, out, err = driver(a.host, a.runtime, a.fexc, ir_text, a.out / 'work' / 'init-repark', ir_opts, timeout=240)
+    problems = [f'driver exit {rc}: {err[-400:]}'] if rc else []
+    if not problems:
+        s3b = _parse_kv_json(err, 's3b: ')
+        cpus = out['cpus']
+        if not s3b or s3b.get('away_while_parked', 0) == 0:
+            problems.append(f'bad init-repark s3b report: {s3b}')
+        end0 = body_end(ir_prog, apic.CODE(0))
+        if cpus[0]['stop'] != 'reached' or smp.num(cpus[0]['rip']) != end0:
+            problems.append(f"cpu0 stopped {cpus[0]['stop']} {cpus[0]['reason']} at {cpus[0]['rip']}")
+        if cpus[1]['stop'] != 'resident' or not cpus[1]['reason'].startswith('halted'):
+            problems.append(f"cpu1 stopped {cpus[1]['stop']} {cpus[1]['reason']} (expected halted after SIPI)")
+        if cpus[1]['stats']['k1']['barrier_joins'] < 1:
+            problems.append(f"cpu1 barrier_joins={cpus[1]['stats']['k1']['barrier_joins']} < 1 after SIPI")
+    report.append({'name': 'init-repark', 'problems': problems})
+    failures += [f'init-repark: {p}' for p in problems]
+    print('init-repark', 'ok' if not problems else problems, flush=True)
     return failures
 
 

@@ -36,6 +36,8 @@ impl<'a> Hooks<'a> {
                     | BEFORE_PUBLISH
                     | MISS_FAST_CHECK
                     | MAPPED_BEFORE_INSTALL
+                    | SPLIT_AFTER_ASK
+                    | IN_SPLIT_LOCK
             )
         {
             return Err("invalid I/O test hook".into());
@@ -95,6 +97,36 @@ impl<'a> Hooks<'a> {
     }
     pub fn holding(&self, v: usize) -> u64 {
         global_u64(&self.backing.memory, cache::SPLIT + (3 + v) * 8).load(SeqCst)
+    }
+    pub fn writers(&self, v: usize, gpa: u64) -> bool {
+        let page = (gpa >> 12) as usize;
+        let (index, shift) = cache::mask_location(page);
+        let word = global_u64(&self.backing.memory, cache::WRITABLE_PAGES + index * 8).load(SeqCst);
+        (cache::mask_peers(word, shift) & (1 << v)) != 0
+    }
+    pub fn code_marked(&self, v: usize, gpa: u64) -> bool {
+        let page = (gpa >> 12) as usize;
+        let (index, shift) = cache::mask_location(page);
+        let word = global_u64(&self.backing.memory, cache::CODE_PAGES + index * 8).load(SeqCst);
+        (cache::mask_peers(word, shift) & (1 << v)) != 0
+    }
+    pub fn stale_marked(&self, v: usize, gpa: u64) -> bool {
+        let page = (gpa >> 12) as usize;
+        (record_word(&self.backing.memory, v, Some(page / 64)).load(SeqCst) & (1 << (page % 64))) != 0
+    }
+    pub fn page_block_head(&self, v: usize, gpa: u64) -> u32 {
+        let page = (gpa >> 12) as usize;
+        self.backing
+            .vcpu(v)
+            .read_record::<u32>(cache::LOOKUP_OFFSET + cache::PAGE_BLOCKS + 4 * page)
+    }
+    pub fn block_flags_and_state(&self, v: usize, id: u32) -> (u32, u32) {
+        let meta = u64::from(id) << 4;
+        let b: cache::Block = self
+            .backing
+            .vcpu(v)
+            .read_record(cache::META_OFFSET + meta as usize);
+        (b.flags, b.state)
     }
     pub fn abort(&self) {
         for v in 0..=HOST {

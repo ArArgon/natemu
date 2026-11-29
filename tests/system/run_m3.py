@@ -45,7 +45,7 @@ every access counted and logged). Needs fexc series23-m3 (completion records on 
 
 Writes DIR/m3.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import argparse, concurrent.futures as cf, json, pathlib, random, subprocess, sys
+import argparse, concurrent.futures as cf, json, os, pathlib, random, subprocess, sys, types
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools')); sys.path.insert(0, str(ROOT / 'tools' / 'reference')); sys.path.insert(0, str(ROOT / 'tools' / 'models'))
@@ -71,7 +71,23 @@ def driver(host, runtime, fexc, text, work, extra=()):
     (work / 'program.txt').write_text(text)
     run = subprocess.run([host, runtime, 'run-program', fexc, work / 'program.txt', work, *vm.CODE_SHAPE, *map(str, extra)],
                          capture_output=True, text=True, timeout=600)
-    return run.returncode, (json.loads(run.stdout) if run.returncode == 0 else None), run.stderr[-1500:]
+    return run.returncode, (json.loads(run.stdout) if run.returncode == 0 else None), run.stderr[-4000:]
+
+
+def _parse_kv_json(err, prefix):
+    for line in reversed(err.splitlines()):
+        if line.startswith(prefix):
+            return json.loads(line[len(prefix):])
+    return None
+
+
+def _hooks(a):
+    if not hasattr(a, 'hooks_host'):
+        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+        from run_k1 import hooks_build
+        ns = types.SimpleNamespace(hooks_host=None, hooks_runtime=None)
+        a.hooks_host, a.hooks_runtime = hooks_build(ns)
+    return a.hooks_host, a.hooks_runtime
 
 
 def mmio_lines(data=None):
@@ -511,7 +527,348 @@ def flush_return(a, host, runtime, report):
         want = ('reached', CODE + len(code), True, 16, 1)
         if got != want:
             failures.append(f'{name}: observed {got}, expected {want}')
+
+    # S3b 2-vCPU Case A: away vCPU 1 held on non-claimed ReplyKind::Page while the faulting load itself is patched in RAM & vCPU 0 fills cache.
+    chain, jumps = 0x180000, b'\x74\x00' * 81_920 + bytes.fromhex('49ffc7c3')
+    sig, go = 0x3d1000, 0x3d1008
+    c0 = ref.assemble(
+        f'1: pause\ncmp qword ptr [{go:#x}], 1\njne 1b\n'
+        f'mov eax, {chain:#x}\ncall rax\nmov eax, {chain:#x}\ncall rax\n'
+        f'mov qword ptr [{go:#x}], 2\n'
+    )
+    c1_pre = ref.assemble(f'mov r14d, 0xdeadbeef\nmov qword ptr [{sig:#x}], 1\n')
+    target = (CODE + 0x2000) + len(c1_pre)
+    # `mov r14d, dword ptr [rbx]; nop; nop; nop` (6 bytes) -> patched in RAM while held to `mov r14d, 0x13572468`.
+    c1_load = bytes.fromhex('448b33909090')
+    c1 = c1_pre + c1_load + ref.assemble('mov r15d, r14d\n')
+    text = (
+        f'identity\nregion 0x3d0000 0x4000\n'
+        f'body {CODE:#x} {c0.hex()}\nbody {CODE + 0x2000:#x} {c1.hex()}\nbody {chain:#x} {jumps.hex()}\n'
+        f'mmio {GPA:#x} {GPA:#x} unassigned\n'
+        f'cpu\nrip {CODE:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n{regs(rsp=0x3d3800)}\n'
+        f'cpu\nrip {CODE + 0x2000:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n{regs(rsp=0x3d3000, rbx=GPA + 0xf00)}\n'
+    )
+    names.append(('page-catchup', 'page-catchup'))
+    rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'page-catchup',
+                          ['--code-cache', str(2 << 20), '--s3b-test', f'page-catchup,{sig:x},{go:x},{target:x}'])
+    if rc or not out or len(out.get('cpus', [])) != 2:
+        failures.append(f'page-catchup: driver {rc}: {err}')
+    else:
+        s3b = _parse_kv_json(err, 's3b: ')
+        cpus = out['cpus']
+        g1 = [int(x, 0) for x in cpus[1]['gpr']]
+        if any(c['stop'] != 'reached' for c in cpus):
+            failures.append(f"page-catchup: stops {[(c['stop'], c['reason']) for c in cpus]}")
+        elif (g1[14], g1[15]) != (0x13572468, 0x13572468):
+            failures.append(f'page-catchup: cpu1 executed stale load, gpr={(hex(g1[14]), hex(g1[15]))}')
+        elif not s3b or s3b.get('gen_at_hold') != s3b.get('bjoins_before'):
+            failures.append(f'page-catchup: barrier_leave_host mutated generation: {s3b}')
+        elif (
+            cpus[0]['stats']['k1']['barrier_requests'] < 1
+            or cpus[1]['stats']['k1']['barrier_joins'] <= s3b['bjoins_before']
+        ):
+            failures.append(
+                f"page-catchup: barrier counts req={cpus[0]['stats']['k1']['barrier_requests']} "
+                f"join={cpus[1]['stats']['k1']['barrier_joins']} before={s3b['bjoins_before']}"
+            )
+
+    # S3b 2-vCPU Case B: deferred TestDevice MMIO polling with Header invariant, barrier release & PAGE_BLOCKS death.
+    hooks_host, hooks_runtime = _hooks(a)
+    d_sig, d_go, d_cmd, d_code = 0x3d1000, 0x3d1008, 0x3d1010, 0x120000
+    dc0 = ref.assemble(
+        f'1: pause\ncmp qword ptr [{d_cmd:#x}], 1\njne 1b\n'
+        f'mov eax, {chain:#x}\ncall rax\nmov eax, {chain:#x}\ncall rax\n'
+        f'mov qword ptr [{d_cmd:#x}], 2\n'
+        f'2: pause\ncmp qword ptr [{d_cmd:#x}], 3\njne 2b\n'
+        f'mov dword ptr [{d_code + 1:#x}], 0x22222222\n'
+        f'mov qword ptr [{d_cmd:#x}], 4\n'
+    )
+    dc1 = ref.assemble(
+        f'mov eax, {d_code:#x}\ncall rax\nmov r12d, eax\n'
+        f'mov qword ptr [{d_sig:#x}], 1\n'
+        f'1: pause\ncmp qword ptr [{d_go:#x}], 1\njne 1b\n'
+        f'mov eax, dword ptr [rbx]\nmov r13d, eax\n'
+        f'mov eax, {d_code:#x}\ncall rax\nmov r14d, eax\n'
+    )
+    dtext = (
+        f'identity\nregion 0x3d0000 0x4000\nregion {d_code:#x} 0x1000\n'
+        f'memory {d_code:#x} b811111111c3\n'
+        f'body {CODE:#x} {dc0.hex()}\nbody {CODE + 0x2000:#x} {dc1.hex()}\nbody {chain:#x} {jumps.hex()}\n'
+        f'mmio {GPA:#x} {GPA:#x} unassigned\n'
+        f'cpu\nrip {CODE:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n{regs(rsp=0x3d3800)}\n'
+        f'cpu\nrip {CODE + 0x2000:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n{regs(rsp=0x3d3000, rbx=GPA + 0xf00)}\n'
+    )
+    names.append(('deferred-device', 'deferred-device'))
+    rc, out, err = driver(hooks_host, hooks_runtime, a.fexc, dtext, a.out / 'deferred-device',
+                          ['--code-cache', str(2 << 20), '--device-at', hex(GPA),
+                           '--s3b-test', f'deferred-device,{d_sig:x},{d_go:x},{d_cmd:x},{d_code:x}'])
+    if rc or not out or len(out.get('cpus', [])) != 2:
+        failures.append(f'deferred-device: driver {rc}: {err}')
+    else:
+        s3b = _parse_kv_json(err, 's3b: ')
+        cpus = out['cpus']
+        g1 = [int(x, 0) for x in cpus[1]['gpr']]
+        if not s3b or s3b.get('header_accesses_delta') != 0:
+            failures.append(f'deferred-device: bad s3b report {s3b}')
+        elif any(c['stop'] != 'reached' for c in cpus):
+            failures.append(f"deferred-device: stops {[(c['stop'], c['reason']) for c in cpus]}")
+        elif out['devices'][0]['reads'][1] != 1:
+            failures.append(f"deferred-device: cpu1 reads={out['devices'][0]['reads'][1]} != 1")
+        elif (g1[12], g1[13], g1[14]) != (0x11111111, 0, 0x22222222):
+            failures.append(f'deferred-device: cpu1 gpr {(hex(g1[12]), hex(g1[13]), hex(g1[14]))}')
+        elif cpus[1]['stats']['k1']['barrier_joins'] < 1:
+            failures.append(f"deferred-device: cpu1 barrier_joins={cpus[1]['stats']['k1']['barrier_joins']} < 1")
+
+    # Finding 1: mixed RAM + unassigned (native mmio::ones and 32-bit interpret::Mem::check).
+    # Test A/B/C native + Test D 32-bit compatibility mode via lgdt + retfq + jmp 0x10:done64.
+    gdt_addr, gdtr_addr, stack32 = 0x240400, 0x240420, 0x240800
+    gdt_bytes = b''.join(g.to_bytes(8, 'little') for g in (0, 0x00cf9b000000ffff, 0x00af9b000000ffff, 0x00cf93000000ffff))
+    gdtr_bytes = (len(gdt_bytes) - 1).to_bytes(2, 'little') + gdt_addr.to_bytes(8, 'little')
+    m_pre = ref.assemble(
+        f'mov esi, 0x240f00\nmov edi, 0x241800\ncmpsd\npushfq\npop r8\n'
+        f'mov esi, 0x241800\nmov edi, 0x240f00\ncmpsd\npushfq\npop r9\n'
+        f'mov eax, dword ptr [0x240ffe]\n'
+        f'mov rsp, {stack32:#x}\nlgdt [{gdtr_addr:#x}]\n'
+        f'push 0x08\nlea rcx, [rip + 3]\npush rcx\nretfq\n'
+    )
+    c32_off = CODE + len(m_pre)
+    # 32-bit code (matches offsets cleanly):
+    # a1 fe 0f 24 00 (mov eax, [0x240ffe] crossing RAM+unassigned -> 0xffff1234), 89 c3 (mov ebx, eax),
+    # 8b 15 00 18 24 00 (mov edx, [0x241800] unassigned -> 0xffffffff),
+    # 03 1d 00 38 24 00 (add ebx, [0x243800] unassigned 2 -> 0xffff1233),
+    # 89 c1 (mov ecx, eax -> 0xffff1234),
+    # ea <done64:u32> 10 00 (jmp 0x10:done64)
+    c32_body = bytes.fromhex(
+        'a1fe0f2400' '89c3'
+        '8b1500182400'
+        '031d00382400'
+        '89c1'
+    )
+    done64 = c32_off + len(c32_body) + 7
+    c32 = c32_body + b'\xea' + done64.to_bytes(4, 'little') + (0x10).to_bytes(2, 'little')
+    m_code = m_pre + c32
+    m_text = (
+        f'rip {CODE:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n{regs(rsp=stack32)}\nregion 0x240000 0x1000\n'
+        f'memory {gdt_addr:#x} {gdt_bytes.hex()}\nmemory {gdtr_addr:#x} {gdtr_bytes.hex()}\n'
+        f'memory 0x240f00 ffffffff\nmemory 0x240ffe 3412\n'
+        f'mmio 0x241000 0xfeb01000 unassigned\n'
+        f'mmio 0x243000 0xfeb03000 unassigned\n'
+        f'code {m_code.hex()}\n'
+    )
+    names.append(('mixed-ram-unassigned', 'mixed-ram-unassigned'))
+    rc, out, err = driver(host, runtime, a.fexc, m_text, a.out / 'mixed-ram-unassigned')
+    if rc or not out:
+        failures.append(f'mixed-ram-unassigned: driver {rc}: {err}')
+    else:
+        g = [int(x, 0) for x in out['gpr']]
+        if out['stop'] != 'reached' or (g[8] & 0x40) == 0 or (g[9] & 0x40) == 0:
+            failures.append(f'mixed-ram-unassigned native failed: stop={out["stop"]} {out.get("reason")} rip={out.get("rip")} r8={hex(g[8])} r9={hex(g[9])}')
+        elif g[1] != 0xffff1234 or g[2] != 0xffffffff or g[3] != 0xffff1233:
+            failures.append(f'mixed-ram-unassigned interp failed: rcx={hex(g[1])} rdx={hex(g[2])} rbx={hex(g[3])}')
+
+    # Finding 2: INS split-lock exclusion across ReplyKind::Port return.
+    ins_go0, ins_buf, ins_split = 0x3d1000, 0x240800, 0x240ffc
+    ic0 = ref.assemble(
+        f'1: pause\ncmp qword ptr [{ins_go0:#x}], 1\njne 1b\n'
+        f'mov rax, 0x1122334455667788\nlock xadd qword ptr [{ins_split:#x}], rax\n'
+    )
+    ic1 = ref.assemble(f'mov dx, 0x220\nmov rdi, {ins_buf:#x}\ninsd\nmov eax, dword ptr [{ins_buf:#x}]\n')
+    ins_text = (
+        f'identity\nregion 0x3d0000 0x4000\nregion 0x240000 0x2000\n'
+        f'body {CODE:#x} {ic0.hex()}\nbody {CODE + 0x2000:#x} {ic1.hex()}\n'
+        f'cpu\nrip {CODE:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n{regs(rsp=0x3d3800)}\n'
+        f'cpu\nrip {CODE + 0x2000:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n{regs(rsp=0x3d3000)}\n'
+    )
+    names.append(('ins-split', 'ins-split'))
+    rc, out, err = driver(hooks_host, hooks_runtime, a.fexc, ins_text, a.out / 'ins-split',
+                          ['--s3b-test', f'ins-split,{ins_go0:x},{ins_buf:x}'])
+    if rc or not out or len(out.get('cpus', [])) != 2:
+        failures.append(f'ins-split: driver {rc}: {err}')
+    else:
+        cpus = out['cpus']
+        if any(c['stop'] != 'reached' for c in cpus):
+            failures.append(f"ins-split: stops {[(c['stop'], c['reason']) for c in cpus]}")
+        elif int(cpus[1]['gpr'][0], 0) != 0x55667788:
+            failures.append(f"ins-split: cpu1 eax={cpus[1]['gpr'][0]} != 0x55667788")
+
+    # Finding 3: Contended wait_mailbox mark() uses GLOBAL_VA only (0 Header accesses).
+    mb_sig0, mb_go0, mb_gpa, mb_flag, mb_wake = 0x3d1000, 0x3d1008, 0x3e0000, 0x3d1020, 0x140000
+    mb_c0 = ref.assemble(
+        'mov ecx, 0x1b\nrdmsr\nor eax, 0xc00\nwrmsr\n'
+        'mov ecx, 0x80f\nmov eax, 0x1ff\nxor edx, edx\nwrmsr\n'
+        f'mov qword ptr [{mb_gpa + 0x20:#x}], 0x11\n'
+        f'mov qword ptr [{mb_sig0:#x}], 1\n'
+        f'1: pause\ncmp qword ptr [{mb_sig0:#x}], 2\njne 1b\n'
+        'mov ecx, 0x830\nmov eax, 0x40\nmov edx, 1\nwrmsr\n'
+        'mov ecx, 50000\n3: pause\ndec ecx\njnz 3b\n'
+        'mov ecx, 0x830\nmov eax, 0x40\nmov edx, 1\nwrmsr\n'
+        'mov ecx, 50000\n4: pause\ndec ecx\njnz 4b\n'
+        f'mov qword ptr [{mb_sig0:#x}], 3\n'
+        f'2: pause\ncmp qword ptr [{mb_go0:#x}], 1\njne 2b\n'
+        f'mov qword ptr [{mb_gpa + 8:#x}], {mb_wake:#x}\n'
+        f'mov rax, 0x100000001\nmov qword ptr [{mb_gpa:#x}], rax\n'
+        'mov ecx, 0x830\nmov eax, 0x40\nmov edx, 1\nwrmsr\n'
+    )
+    mb_c1 = ref.assemble(f'mov qword ptr [{mb_flag:#x}], 0x12345678\n')
+    mb_text = (
+        f'identity\nregion 0x3d0000 0x4000\nregion {mb_gpa:#x} 0x1000\n'
+        f'body {CODE:#x} {mb_c0.hex()}\nbody {mb_wake:#x} {mb_c1.hex()}\n'
+        f'cpu\nrip {CODE:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n{regs(rsp=0x3d3800)}\n'
+        f'cpu\nrip {mb_wake:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n{regs(rsp=0x3d3000)}\nmailbox {mb_gpa:#x}\n'
+    )
+    names.append(('mailbox-contended', 'mailbox-contended'))
+    rc, out, err = driver(hooks_host, hooks_runtime, a.fexc, mb_text, a.out / 'mailbox-contended',
+                          ['--s3b-test', f'mailbox-contended,{mb_sig0:x},{mb_go0:x},{mb_gpa:x}'])
+    if rc or not out or len(out.get('cpus', [])) != 2:
+        failures.append(f'mailbox-contended: driver {rc}: {err}')
+    else:
+        s3b = _parse_kv_json(err, 's3b: ')
+        if not s3b or s3b.get('header_accesses_delta') != 0:
+            failures.append(f'mailbox-contended: bad s3b {s3b}')
+        elif any(c['stop'] != 'reached' for c in out['cpus']):
+            failures.append(f"mailbox-contended: stops {[(c['stop'], c['reason']) for c in out['cpus']]}")
+
+    # Finding 4: >128 drop-slot exhaustion + reuse across two full rounds.
+    ds_base, ds_count, ds_sig, ds_go, ds_done = 0x400000, 160, 0x3d1000, 0x3d1008, 0x3d1010
+    ds_c0 = ref.assemble(
+        f'xor r8d, r8d\nmov rbx, {ds_base:#x}\nmov ecx, {ds_count}\n'
+        '1: mov rax, rbx\ncall rax\nadd r8, rax\nadd rbx, 0x1000\ndec ecx\njnz 1b\n'
+        f'mov qword ptr [{ds_sig:#x}], 1\n'
+        f'2: pause\ncmp qword ptr [{ds_go:#x}], 1\njne 2b\n'
+        f'xor r8d, r8d\nmov rbx, {ds_base:#x}\nmov ecx, {ds_count}\n'
+        '3: mov rax, rbx\ncall rax\nadd r8, rax\nadd rbx, 0x1000\ndec ecx\njnz 3b\n'
+        f'mov r12, r8\nmov qword ptr [{ds_sig:#x}], 2\n'
+        f'4: pause\ncmp qword ptr [{ds_go:#x}], 2\njne 4b\n'
+        f'xor r8d, r8d\nmov rbx, {ds_base:#x}\nmov ecx, {ds_count}\n'
+        '5: mov rax, rbx\ncall rax\nadd r8, rax\nadd rbx, 0x1000\ndec ecx\njnz 5b\n'
+        f'mov r13, r8\nmov qword ptr [{ds_done:#x}], 1\n'
+    )
+    ds_c1 = ref.assemble(
+        f'1: pause\ncmp qword ptr [{ds_sig:#x}], 1\njne 1b\n'
+        f'mov rbx, {ds_base:#x}\nmov ecx, {ds_count}\n'
+        '2: mov dword ptr [rbx + 1], 2\nadd rbx, 0x1000\ndec ecx\njnz 2b\n'
+        f'mov qword ptr [{ds_go:#x}], 1\n'
+        f'3: pause\ncmp qword ptr [{ds_sig:#x}], 2\njne 3b\n'
+        f'mov rbx, {ds_base:#x}\nmov ecx, {ds_count}\n'
+        '4: mov dword ptr [rbx + 1], 3\nadd rbx, 0x1000\ndec ecx\njnz 4b\n'
+        f'mov qword ptr [{ds_go:#x}], 2\n'
+    )
+    ds_pages = ''.join(f'memory {ds_base + 0x1000 * i:#x} b801000000c3\n' for i in range(ds_count))
+    ds_text = (
+        f'identity\nregion 0x3d0000 0x4000\nregion {ds_base:#x} {ds_count * 0x1000:#x}\n{ds_pages}'
+        f'body {CODE:#x} {ds_c0.hex()}\nbody {CODE + 0x2000:#x} {ds_c1.hex()}\n'
+        f'cpu\nrip {CODE:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n{regs(rsp=0x3d3800)}\n'
+        f'cpu\nrip {CODE + 0x2000:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n{regs(rsp=0x3d3000)}\n'
+    )
+    names.append(('drop-slot-reuse', 'drop-slot-reuse'))
+    rc, out, err = driver(host, runtime, a.fexc, ds_text, a.out / 'drop-slot-reuse', ['--s3b-test', 'drop-slot-reuse'])
+    if rc or not out or len(out.get('cpus', [])) != 2:
+        failures.append(f'drop-slot-reuse: driver {rc}: {err}')
+    else:
+        cpus = out['cpus']
+        g0 = [int(x, 0) for x in cpus[0]['gpr']]
+        if any(c['stop'] != 'reached' for c in cpus) or (g0[12], g0[13]) != (320, 480):
+            failures.append(f"drop-slot-reuse: stops {[(c['stop'], c['reason']) for c in cpus]} g0={(g0[12], g0[13])}")
+
+    # Finding 6: PAGE_BLOCKS heads cleared cleanly across cache::reset() before block reuse + invalidation.
+    pb_page, pb_sig, pb_go = 0x500000, 0x3d1000, 0x3d1008
+    pb_c0 = ref.assemble(
+        f'mov eax, {pb_page:#x}\ncall rax\nmov r12d, eax\n'
+        f'mov qword ptr [{pb_sig:#x}], 1\n'
+        f'1: pause\ncmp qword ptr [{pb_go:#x}], 1\njne 1b\n'
+        f'mov eax, {pb_page:#x}\ncall rax\nmov r13d, eax\n'
+        f'mov eax, {chain:#x}\ncall rax\n'
+        f'mov eax, {pb_page:#x}\ncall rax\nmov r14d, eax\n'
+        f'mov qword ptr [{pb_sig:#x}], 2\n'
+        f'2: pause\ncmp qword ptr [{pb_go:#x}], 2\njne 2b\n'
+        f'mov eax, {pb_page:#x}\ncall rax\nmov r15d, eax\n'
+    )
+    pb_c1 = ref.assemble(
+        f'1: pause\ncmp qword ptr [{pb_sig:#x}], 1\njne 1b\n'
+        f'mov dword ptr [{pb_page + 1:#x}], 0x22\nmov qword ptr [{pb_go:#x}], 1\n'
+        f'2: pause\ncmp qword ptr [{pb_sig:#x}], 2\njne 2b\n'
+        f'mov dword ptr [{pb_page + 1:#x}], 0x33\nmov qword ptr [{pb_go:#x}], 2\n'
+    )
+    pb_text = (
+        f'identity\nregion 0x3d0000 0x4000\nregion {pb_page:#x} 0x1000\n'
+        f'memory {pb_page:#x} b811000000c3\n'
+        f'body {CODE:#x} {pb_c0.hex()}\nbody {CODE + 0x2000:#x} {pb_c1.hex()}\nbody {chain:#x} {jumps.hex()}\n'
+        f'cpu\nrip {CODE:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n{regs(rsp=0x3d3800)}\n'
+        f'cpu\nrip {CODE + 0x2000:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n{regs(rsp=0x3d3000)}\n'
+    )
+    names.append(('page-blocks-reuse', 'page-blocks-reuse'))
+    rc, out, err = driver(host, runtime, a.fexc, pb_text, a.out / 'page-blocks-reuse',
+                          ['--code-cache', str(2 << 20), '--s3b-test', 'page-blocks-reuse'])
+    if rc or not out or len(out.get('cpus', [])) != 2:
+        failures.append(f'page-blocks-reuse: driver {rc}: {err}')
+    else:
+        cpus = out['cpus']
+        g0 = [int(x, 0) for x in cpus[0]['gpr']]
+        if any(c['stop'] != 'reached' for c in cpus) or (g0[12], g0[13], g0[14], g0[15]) != (0x11, 0x22, 0x22, 0x33):
+            failures.append(f"page-blocks-reuse: stops {[(c['stop'], c['reason']) for c in cpus]} g0={(g0[12], g0[13], g0[14], g0[15])}")
+        elif cpus[0]['stats']['k1']['capacity_flushes'] < 1:
+            failures.append(f"page-blocks-reuse: cpu0 capacity_flushes={cpus[0]['stats']['k1']['capacity_flushes']} < 1")
+
     report['flush-return'] = {'names': names, 'failures': failures}
+    return failures
+
+
+def held_exit_race(a, report):
+    """3-vCPU held-exit + split-owner indirect race (SPLIT_AFTER_ASK -> away exit -> leader barrier -> release)."""
+    hooks_host, hooks_runtime = _hooks(a)
+    chain, jumps = 0x180000, b'\x74\x00' * 81_920 + bytes.fromhex('49ffc7c3')
+    sig1, go0, go1, go2, target_page = 0x3d1000, 0x3d1008, 0x3d1010, 0x3d1018, 0x240000
+    c0 = ref.assemble(f'1: pause\ncmp qword ptr [{go0:#x}], 1\njne 1b\nmov rax, 0x1122334455667788\nlock xadd qword ptr [{target_page + 0xffc:#x}], rax\n')
+    c1 = ref.assemble(f'mov qword ptr [{sig1:#x}], 1\n1: mov qword ptr [{target_page:#x}], 0x11\npause\ncmp qword ptr [{go1:#x}], 1\njne 1b\nmov eax, dword ptr [rbx]\n')
+    c2 = ref.assemble(f'1: pause\ncmp qword ptr [{go2:#x}], 1\njne 1b\nmov eax, {chain:#x}\ncall rax\nmov eax, {chain:#x}\ncall rax\n')
+    text = (
+        f'identity\nregion 0x3d0000 0x4000\nregion {target_page:#x} 0x2000\n'
+        f'mmio {GPA:#x} {GPA:#x} unassigned\n'
+        f'body {CODE:#x} {c0.hex()}\nbody {CODE + 0x2000:#x} {c1.hex()}\nbody {CODE + 0x4000:#x} {c2.hex()}\nbody {chain:#x} {jumps.hex()}\n'
+        f'cpu\nrip {CODE:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n{regs(rsp=0x3d3800)}\n'
+        f'cpu\nrip {CODE + 0x2000:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n{regs(rsp=0x3d3400, rbx=GPA + 0xf00)}\n'
+        f'cpu\nrip {CODE + 0x4000:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n{regs(rsp=0x3d3000)}\n'
+    )
+    rc, out, err = driver(hooks_host, hooks_runtime, a.fexc, text, a.out / 'held-exit-race',
+                          ['--code-cache', str(2 << 20), '--compile-deadline-ms', '30000', '--watchdog-ms', '30000',
+                           '--s3b-test', f'held-exit-race,{sig1:x},{go0:x},{go1:x},{go2:x},{target_page:x}'])
+    failures = []
+    if rc or not out or len(out.get('cpus', [])) != 3:
+        failures.append(f'held-exit-race: driver {rc}: {err}')
+    elif any(c['stop'] != 'reached' for c in out['cpus']):
+        failures.append(f"held-exit-race: stops {[(c['stop'], c['reason']) for c in out['cpus']]}")
+    report['held-exit-race'] = {'names': [('held-exit-race', 'held-exit-race')], 'failures': failures}
+    return failures
+
+
+def midblock_shadow(a, report):
+    """Deterministic 3-vCPU mid-block shadow-drop schedule (peer_flush services SHADOWS inside while !b.over(e))."""
+    hooks_host, hooks_runtime = _hooks(a)
+    chain, jumps = 0x180000, b'\x74\x00' * 81_920 + bytes.fromhex('49ffc7c3')
+    sig1, go0, go2, done = 0x3d1000, 0x3d1008, 0x3d1010, 0x3d1018
+    c0 = ref.assemble(f'1: pause\ncmp qword ptr [{go0:#x}], 1\njne 1b\nmov rax, 0x1122334455667788\nlock xadd qword ptr [0x240ffc], rax\n')
+    c1 = ref.assemble(f'mov qword ptr [0x240000], 0x11\nmov qword ptr [{sig1:#x}], 1\n1: pause\ncmp qword ptr [{done:#x}], 1\njne 1b\n')
+    c2 = ref.assemble(f'1: pause\ncmp qword ptr [{go2:#x}], 1\njne 1b\nmov eax, {chain:#x}\ncall rax\nmov eax, {chain:#x}\ncall rax\n')
+    text = (
+        f'identity\nregion 0x3d0000 0x4000\nregion 0x240000 0x2000\n'
+        f'body {CODE:#x} {c0.hex()}\nbody {CODE + 0x2000:#x} {c1.hex()}\nbody {CODE + 0x4000:#x} {c2.hex()}\nbody {chain:#x} {jumps.hex()}\n'
+        f'cpu\nrip {CODE:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n{regs(rsp=0x3d3800)}\n'
+        f'cpu\nrip {CODE + 0x2000:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n{regs(rsp=0x3d3400)}\n'
+        f'cpu\nrip {CODE + 0x4000:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n{regs(rsp=0x3d3000)}\n'
+    )
+    rc, out, err = driver(hooks_host, hooks_runtime, a.fexc, text, a.out / 'midblock-shadow',
+                          ['--code-cache', str(2 << 20), '--compile-deadline-ms', '30000',
+                           '--s3b-test', f'midblock-shadow,{sig1:x},{go0:x},{go2:x},{done:x}'])
+    failures = []
+    if rc or not out or len(out.get('cpus', [])) != 3:
+        failures.append(f'midblock-shadow: driver {rc}: {err}')
+    else:
+        s3b = _parse_kv_json(err, 's3b: ')
+        if not s3b or s3b.get('resets_after', 0) <= s3b.get('resets_before', 0):
+            failures.append(f'midblock-shadow: bad s3b {s3b}')
+        elif any(c['stop'] != 'reached' for c in out['cpus']):
+            failures.append(f"midblock-shadow: stops {[(c['stop'], c['reason']) for c in out['cpus']]}")
+    report['midblock-shadow'] = {'names': [('midblock-shadow', 'midblock-shadow')], 'failures': failures}
     return failures
 
 
@@ -619,6 +976,8 @@ def main():
     if 'unassigned' in a.only: failures += run_cases(a, host, runtime, unassigned_cases(), report, 'unassigned')
     if 'kicks' in a.only: failures += kicks(a, host, runtime, report)
     if 'flush-return' in a.only: failures += flush_return(a, host, runtime, report)
+    if 'held-exit-race' in a.only: failures += held_exit_race(a, report)
+    if 'midblock-shadow' in a.only: failures += midblock_shadow(a, report)
     if 'contain' in a.only: failures += contain(a, host, runtime, report)
     if 'xmc' in a.only: failures += xmc(a, host, runtime, report)
     if 'boundary' in a.only: failures += boundary(a, host, runtime, report)

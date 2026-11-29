@@ -191,7 +191,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 #[path = "program_flush.rs"]
 mod program_flush;
@@ -203,6 +203,8 @@ mod program_net;
 mod program_pending;
 #[path = "program_quiet.rs"]
 mod program_quiet;
+#[path = "program_s3b.rs"]
+mod program_s3b;
 
 /// One address space's contents.
 #[derive(Default, Debug, PartialEq)]
@@ -1265,6 +1267,7 @@ struct ProgramHook {
     io_participants: usize,
     flush_peers: Option<(usize, Arc<program_flush::Peers>)>,
     pending_compiler: Option<Arc<program_pending::Control>>,
+    s3b: Option<(usize, Arc<program_s3b::S3bHook>)>,
 }
 impl execution::Hook for ProgramHook {
     fn at(&mut self, area: Area, rip: u64) -> Result<Option<execution::At>> {
@@ -1365,6 +1368,11 @@ impl execution::Hook for ProgramHook {
                 peers.device_reply(area, self.io_participants);
             }
         }
+        if matches!(kind, execution::ReplyKind::Page | execution::ReplyKind::Port) {
+            if let Some((v, s3b)) = &self.s3b {
+                s3b.reply(&kind, *v);
+            }
+        }
         if matches!(kind, execution::ReplyKind::Power) {
             if let Some(hold) = &self.net_hold {
                 hold.release(true);
@@ -1384,7 +1392,7 @@ impl execution::Hook for ProgramHook {
         let tamper = match kind {
             execution::ReplyKind::Translation => &mut self.tamper,
             execution::ReplyKind::Device => &mut self.tamper_device,
-            execution::ReplyKind::Page => return,
+            execution::ReplyKind::Page | execution::ReplyKind::Port => return,
             execution::ReplyKind::Power => unreachable!(),
         };
         if tamper.is_some_and(|t| t(area, state)) {
@@ -1610,6 +1618,9 @@ pub(crate) struct Args {
     /// GPA of the fixture's shared `mov eax, imm32; ret` function
     #[arg(long, value_parser = number, requires = "io_windows")]
     io_window_code: Option<u64>,
+    /// S3b barrier verification fixture (`MODE[,HEX_ARG...]`, test driver only).
+    #[arg(long, value_name = "SPEC")]
+    s3b_test: Option<String>,
 }
 
 /// `--miss-hold` (see the option): the controller of the fast miss path's hold point. Writes one `miss-hold:` line.
@@ -2017,7 +2028,14 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
     if args.flush_peers && !matches!(n, 2 | 4) {
         return Err("--flush-peers requires 2 or 4 vCPUs".into());
     }
-    let flush_peers = args.flush_peers.then(|| Arc::new(program_flush::Peers::default()));
+    let s3b_spec = args.s3b_test.as_deref().map(program_s3b::Spec::parse).transpose()?;
+    let s3b_hook = s3b_spec.as_ref().map(|spec| {
+        Arc::new(program_s3b::S3bHook {
+            hold_page_vcpu: spec.hold_page_vcpu(),
+            hold_port_vcpu: spec.hold_port_vcpu(),
+            ..Default::default()
+        })
+    });
     let pending_compiler = args.io_pending.then(program_pending::Control::new);
     if args.io_disk.is_some() || args.io_net || args.io_pending || args.io_quiet || args.io_stress {
         let total = d
@@ -2094,6 +2112,9 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
     if let Some((gpa, bytes)) = &d.spaces[0].legacy_rom {
         backing.write_legacy_rom(*gpa, bytes);
     }
+    let flush_peers = args
+        .flush_peers
+        .then(|| Arc::new(program_flush::Peers::new(backing.store_header_offset())));
     // One answer map for the vCPUs under the pool (its entries are the answers other vCPUs compiled).
     let answers = std::sync::OnceLock::new();
     // SAFETY: the builder and the tables it makes are dropped before `backing` (this function owns both).
@@ -2139,6 +2160,31 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
             test_devices.insert(gpa, device);
         }
     }
+    let s3b_defer = if s3b_spec.as_ref().is_some_and(|s| s.mode == "deferred-device") {
+        let first = test_devices
+            .values()
+            .next()
+            .ok_or("--s3b-test deferred-device requires --device-at or mmio page")?;
+        let defer = Arc::new(super::test_devices::DeferControl::new());
+        first.lock().unwrap().defer = Some(defer.clone());
+        Some(defer)
+    } else {
+        None
+    };
+    let s3b_port_reads = if s3b_spec.as_ref().is_some_and(|s| s.mode == "ins-split") {
+        let reads = Arc::new(AtomicU64::new(0));
+        registry.register_ports(
+            0x220,
+            4,
+            Arc::new(Mutex::new(super::test_devices::FixedPortDevice {
+                value: 0x5566_7788,
+                reads: reads.clone(),
+            })),
+        )?;
+        Some(reads)
+    } else {
+        None
+    };
     // L3: COM1, a 16550A at 3F8H (output reported as `uart`); the unassigned rule, or with `--strict-unassigned` stops.
     let uart = Arc::new(Mutex::new(crate::uart::Uart::new()));
     // L4a: the I/O APIC, the 8259 pair and their wires; the UART's IRQ4 into them.
@@ -2353,7 +2399,7 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
             t.copy_in(base + offset, &bytes);
         }
     }
-    execution::guest_ram_written(backing.memory());
+    backing.host_flush();
     for (v, c) in d.cpus.iter().enumerate() {
         // 4-level paging; user mode, NX and WP on unless the section says otherwise. A machine section: as it says.
         let bit = |on: bool, value: u64| if on { value } else { 0 };
@@ -2522,6 +2568,7 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
             } else {
                 None
             },
+            s3b: s3b_hook.as_ref().map(|h| (v, h.clone())),
         };
         if v == target {
             (hook.forge_exit, hook.signal_at) = (forge, signal_at);
@@ -2605,7 +2652,7 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
         args.io_windows.is_some() || args.io_pending || args.io_quiet || args.io_stress,
     );
     let cancelled = AtomicBool::new(false);
-    let (kicked, supervision, io_result, disk_result, network_result) =
+    let (kicked, supervision, io_result, disk_result, network_result, s3b_result) =
         std::thread::scope(|scope| {
             let network_worker = io_net.as_ref().map(|net| {
                 scope.spawn(|| {
@@ -2668,6 +2715,29 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
                 );
                 scope.spawn(move || publish_hold(backing, control, held, release, ended));
             }
+            let s3b_worker = s3b_spec.as_ref().map(|spec| {
+                let (backing, machine, stops, ended, cancelled, hook, defer, port_reads) = (
+                    &backing,
+                    &machine,
+                    &stops,
+                    &all_ended,
+                    &cancelled,
+                    s3b_hook.as_deref().unwrap(),
+                    s3b_defer.as_ref(),
+                    s3b_port_reads.as_ref(),
+                );
+                scope.spawn(move || {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        program_s3b::run(spec, backing, machine, stops, ended, hook, defer, port_reads)
+                    }))
+                    .unwrap_or_else(|_| Err("S3b test controller panicked".into()));
+                    if result.is_err() {
+                        hook.aborted.store(true, SeqCst);
+                        owners::cancel_owners(cancelled);
+                    }
+                    result
+                })
+            });
             let io_worker = args
                 .io_windows
                 .or(args.io_pending.then_some(program_pending::BASE))
@@ -2885,6 +2955,9 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
                 eprintln!("{report}");
             }
             all_ended.store(true, SeqCst);
+            if let Some(hook) = &s3b_hook {
+                hook.aborted.store(true, SeqCst);
+            }
             if let Some(control) = &pending_compiler {
                 control.abort();
             }
@@ -2914,6 +2987,13 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
                         .unwrap_or_else(|_| Err("disk owner panicked".into()))
                 })
                 .transpose();
+            let s3b_result = s3b_worker
+                .map(|worker| {
+                    worker
+                        .join()
+                        .unwrap_or_else(|_| Err("S3b test controller panicked".into()))
+                })
+                .transpose();
             let io_result = io_worker
                 .map(|worker| {
                     worker
@@ -2933,7 +3013,7 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
             // Every vCPU and kicker has ended: a doorbell still pending is a kick no stop followed.
             let kicked =
                 kicked.and_then(|()| (0..n).try_for_each(|v| stops.pending_at_end(&machine, v)));
-            (kicked, supervision, io_result, disk_result, network_result)
+            (kicked, supervision, io_result, disk_result, network_result, s3b_result)
         });
     // Every vCPU is destroyed (or never created): the VM goes next (no device rings it after this), then the host reads
     // the backing.
@@ -2953,7 +3033,10 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
         );
     }
     if let Some(peers) = &flush_peers {
-        peers.check()?;
+        peers.check(n)?;
+    }
+    if let Some(s3b_res) = s3b_result? {
+        eprintln!("s3b: {s3b_res}");
     }
     if args.io_net {
         eprintln!("io-net: {}", packet_trace.json());
