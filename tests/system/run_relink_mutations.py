@@ -245,16 +245,20 @@ def classify_k1_result(returncode, stdout, stderr, k1_data, expected_programs=No
         return 'error: ' + combined[-600:]
     report = k1_data.get('report') if isinstance(k1_data, dict) else None
     has_report = isinstance(report, list) and bool(report)
-    if not expected_programs or len(expected_programs) <= 1 or not has_report:
+    if not expected_programs or len(expected_programs) <= 1:
         if _has_audit_diagnostic(combined):
             return 'red'
-    if has_report and expected_programs and len(expected_programs) >= 2:
-        if not any(_entry_has_expected_failure(e) for e in report if isinstance(e, dict)):
-            return 'error: nonzero exit without genuine K1 failure: ' + combined[-600:]
-        missing = _missing_program_failures(k1_data, expected_programs)
-        if missing:
-            return 'partial: missing genuine failure for ' + ','.join(missing)
-        return 'red'
+    if expected_programs and len(expected_programs) >= 2:
+        if not has_report:
+            if _has_audit_diagnostic(combined):
+                return 'partial: missing k1.json report for multi-program mutation (' + ','.join(expected_programs) + ')'
+        else:
+            if not any(_entry_has_expected_failure(e) for e in report if isinstance(e, dict)):
+                return 'error: nonzero exit without genuine K1 failure: ' + combined[-600:]
+            missing = _missing_program_failures(k1_data, expected_programs)
+            if missing:
+                return 'partial: missing genuine failure for ' + ','.join(missing)
+            return 'red'
     if not _has_genuine_k1_failure(k1_data):
         return 'error: nonzero exit without genuine K1 failure: ' + combined[-600:]
     if expected_programs:

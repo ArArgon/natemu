@@ -112,6 +112,27 @@ class ClassifyK1ResultTests(unittest.TestCase):
         )
         self.assertEqual(verdict_with_report, 'red')
 
+    def test_multi_program_missing_report_with_audit_diagnostic_is_not_red(self):
+        verdict = R.classify_k1_result(
+            1,
+            'PASS pf-global-remap\nFAIL place-global bad_link\n',
+            '',
+            None,
+            expected_programs=['place-global', 'pf-global-remap'],
+        )
+        self.assertNotEqual(verdict, 'red')
+        self.assertNotEqual(verdict, 'GREEN')
+        self.assertTrue(verdict.startswith('partial:'), verdict)
+
+        single_verdict = R.classify_k1_result(
+            1,
+            'LINK_CHECK failed at 0x1000\n',
+            '',
+            None,
+            expected_programs=['place-global'],
+        )
+        self.assertEqual(single_verdict, 'red')
+
 
 if __name__ == '__main__':
     unittest.main()
