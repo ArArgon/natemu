@@ -261,21 +261,28 @@ smoke per batch.
   - Rented M4 (`b80fb76d`): `20261128-200606-a9e9` (`8535 passed, 2 known-bug-passed, 0 failed`).
   - M2 Max (`b80fb76d`): `20261128-200541-72c2` (`18364 passed, 887 skipped, 2 known-bug, 2 known-bug-passed, 1 failed` — only `system/cpu-forms` 30s E1 contention timeout, standalone `20261128-201915-155b` `2135 passed, 0 failed`).
 
-### S3b VM-wide flush barrier (`shared::Barrier`, D14) — about 500 lines
+### S3b VM-wide flush barrier (`shared::Barrier`, D14) — done
 
-- **Work:** wire `natemu_abi::shared::Barrier` into the resident, driving today's private resets together across vCPUs
-  before anything is placed in the shared store: `away` published before every host exit (`ask`, `mmio::page`,
-  `mmio::device`) and every resident wait (`io_checkpoint`, `HLT`, AP start-up) and cleared with a `SeqCst` request check
-  on return; requester wait loop serving `take_shadows`; peer wait loop (`while !over(e)`) also serving `take_shadows` so
-  a mid-block peer waiting in `split_begin`/`remap_shootdown`/`mark` cannot deadlock the barrier (R5); peer
-  acknowledgement and release wait covering P1's full private reset (`FKEYS`, `CHECKED_AT`, `ENTERED_AT`, `TL1_PAGES`,
-  `CTLB`, segment slots, L1 owners, tail); host-initiated flush window coordination; `mmio::ones` checking barrier
-  catch-up on return as well as local flush posts, and `mmio::device`'s poll-loop `take_invalidations` handled without
-  touching shared store state while `away = 1` (R5).
-- **Tests:** `shared-flush-private` upgraded to require peer resets on leader capacity flushes (with peers at HLT,
-  completed non-idempotent MMIO read, and posted compile, plus a peer parked across multiple epochs); `mmio-flush-return`;
-  section 9's deadlock mutations (a parked vCPU not marked away; `away` not re-checked on return) plus a 3-vCPU barrier +
-  mid-block shadow-drop deadlock test and its mutation (no `take_shadows` in the peer `while !over(e)` loop).
+- **Work:** wired `natemu_abi::shared::Barrier` into the resident and host (`GLOBAL_VA`, `MODE = 40`), driving private resets together across vCPUs before shared-store placement: `HOST_AWAY` Dekker protocol keeping shadows/`HOLD`/`WRITERS` intact across `TRANSLATE_HVC` and draining deferred `SHADOWS | DROPS` on `barrier_return_host`; `away` published before every host exit (`ask`, `mmio::page`, `mmio::device`) and resident wait (`io_checkpoint`, `HLT`, AP start-up) and re-checked (`SeqCst`) on return; requester and peer (`while !over(e)`) wait loops serving `take_shadows` so mid-block peers in `split_begin`/`remap_shootdown`/`mark` cannot deadlock the barrier (R5); per-page 256-stripe seqlock `SPLIT_GEN[256]` (ABI `MODE = 40`) checked only on `!block` (`REQUEST_STEP`) to avoid unrelated split locks livelocking block translations (`smp/corpora-c2`); `Mem::check` shadow-generation replay and iterative rewrite (`check_resident_stack.py` direct self-recursion detection); `SET_CPL`/`EVENT_HOOK` `fetch_gen` validation after draining invalidations; `mmio::readable_pages` cross-page remap; `mmio::ones` barrier catch-up on return; `mmio::device` poll-loop `take_invalidations` without touching shared store while `away = 1`; and hardened §7 witnesses (`S3bHook::expired`, `DeferControl::expired`, `step-split` per-page `split_gen`).
+- **Commits (`p2-store`):**
+  - `3d85fbe5` (`3d85fbe57fe45e66ed116d8baf760b4daefca23c`): `feat(s3b): wire VM-wide shared::Barrier flush coordination (D14, R5)`
+  - `635927fc` (`635927fc24add41201e27dbadbc52ac1c98b0814`): `fix(s3b): HOST_AWAY protocol and P1 review/smoke closures`
+  - `c069626c` (`c069626cc627e5d52ebe960e4b5fef66743d91fb`): `fix(s3b): close all 8 round-2 P1 findings (ABI mode 39, SPLIT_SEQ, Mem::check, retries & test witnesses)`
+  - `ed076fc8` (`ed076fc8e9fb67ed9fe6e57ae675048277d09381`): `fix(s3b): 256-stripe SPLIT_GEN seqlock (ABI mode 40) and hardened test witnesses`
+- **Files:** `crates/abi/src/{execution,shared/tests}.rs`, `crates/driver/src/drivers/{program,program_flush,program_s3b,test_devices}.rs`, `crates/host/src/{execution,execution/io,execution/io_test,linux}.rs`, `crates/runtime/src/{cache,execution,io_test}.rs`, `crates/runtime/src/execution/{events,interpret,interpret/transitions,lapic,mmio,ports,startup,syscalls}.rs`, `tests/static/{check_resident_stack,test_check_resident_stack}.py`, `tests/system/{family.toml,run_m3.py,run_x3.py}`.
+- **Negative-control RED runs (`RED -> GREEN`):**
+  - Mutation A (`init-repark`, on `3d85fbe5`): `20261128-214127-8102` (`RED`).
+  - Mutation B (`page-catchup`, on `3d85fbe5`): `20261128-215444-0520` (`RED`) -> `20261128-215521-d9c2` (`GREEN`).
+  - Mutation C (`midblock-shadow`, on `3d85fbe5`): `20261128-215736-cbae` (`RED`).
+  - Fix3 `!block` `step-split` negative control: `20261129-022646-0044` (`RED`, reverted cleanly to `ed076fc8`).
+- **Reviews:** scoped confirming Codex review of `c069626c..ed076fc8` (`codex_round4.md`) **APPROVED** with `0` P0/P1 defects.
+- **Verification & 3-Machine `--tier smoke` Mosaic (`ed076fc8`, all GREEN):**
+  - `cargo +1.97.0 check` (5 targets: `natemu-runtime` default, `link-check`, `io-test-hooks`, `pcid-study`, `--workspace --exclude natemu-runtime`) + host resident-stack check (`--release --features io-test-hooks`, `PROBLEMS: 0`).
+  - Targeted M2 Max runs: `tests/static` (`20261129-024344-bf6e`: `283 passed, 0 failed`), `tests/unit -k "rust or python"` (`20261129-023616-d339`: `2046 passed, 755 skipped, 1 not-runnable, 2 pre-existing known-bug`), `tests/system` S3b/L3 slice (`20261129-022821-b6c1`: `1602 passed, 0 failed`), `tests/smp -k "corpora-c2 or contain or privilege"` (`20261129-023230-bd0c`: `7650 passed, 0 failed`).
+  - 3-machine `--tier smoke` mosaic:
+    - M2 Max (`20261129-025359-7955`): `tests/correctness tests/diag tests/interp tests/smp tests/system` -> `18204 passed, 0 failed, 134 skipped, 445 deselected, 2 known-bug-passed` (`smp/corpora-c2` `7055/7055`, `system/cpu-forms` `2135/2135`).
+    - Rented M4 (`20261129-025429-0264`): `tests/faults tests/boot tests/programs tests/io` -> `8535 passed, 0 failed, 0 skipped, 3081 deselected, 2 known-bug-passed`.
+    - M3 Air: `tests/devices tests/fp` (`20261129-025440-0291`: `345 passed, 0 failed`), `tests/unit -k rust-afp` (`20261129-025606-d29c`: `5 passed, 0 failed, 240 skipped`).
 
 ### S4a Placement into the store, owner only, with reclamation (D12-D14) — about 700 lines
 
