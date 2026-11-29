@@ -394,12 +394,17 @@ finished:"""
                     if k1['store'][0] < 1:
                         problems.append(f'cpu{i} store_regions={k1["store"][0]} < 1')
                     if i == 0 and fp is not None:
-                        if k1['barrier_requests'] < fp['leader_baseline_barrier_requests'] + 2:
-                            problems.append(f"leader barrier_requests {k1['barrier_requests']} did not advance >=2 from {fp['leader_baseline_barrier_requests']}")
+                        if k1['barrier_requests'] < fp['baseline_barrier_requests'][0] + 2:
+                            problems.append(f"leader barrier_requests {k1['barrier_requests']} did not advance >=2 from {fp['baseline_barrier_requests'][0]}")
                         if k1['barrier_joins'] < 1:
                             problems.append(f"leader barrier_joins={k1['barrier_joins']} < 1")
                         if k1['barrier_epoch'] < fp['baseline_req'] + 2:
                             problems.append(f"leader barrier_epoch={k1['barrier_epoch']} < baseline+2 ({fp['baseline_req'] + 2})")
+                    if i > 0 and fp is not None:
+                        if k1['barrier_joins'] <= fp['baseline_barrier_joins'][i]:
+                            problems.append(f"cpu{i} barrier_joins={k1['barrier_joins']} did not catch up from baseline {fp['baseline_barrier_joins'][i]}")
+                        if k1['barrier_epoch'] < fp['baseline_req'] + 2:
+                            problems.append(f"cpu{i} barrier_epoch={k1['barrier_epoch']} < baseline+2 ({fp['baseline_req'] + 2})")
                     if i == 1 and (not c['stats']['halts'] or mem.read(apic.COUNTS(i) + 8 * 0x50) != 1):
                         problems.append(f"cpu{i} capacity {count}, halts {c['stats']['halts']}, "
                                         f"IPIs {mem.read(apic.COUNTS(i) + 8 * 0x50)}")
@@ -444,8 +449,10 @@ finished:"""
                     problems.append(f"cpu{i} expected store_regions=0, got {k1['store'][0]}")
                 if (k1['barrier_requests'], k1['barrier_joins'], k1['barrier_epoch']) != (0, 0, 0):
                     problems.append(f"cpu{i} nonzero barrier stats {k1}")
-                if i == 0 and fp is not None and k1['flushes'] < fp['leader_baseline_flushes'] + 2:
-                    problems.append(f"leader flushes {k1['flushes']} < baseline+2 ({fp['leader_baseline_flushes'] + 2})")
+                if i == 0 and fp is not None and k1['flushes'] < fp['baseline_flushes'][0] + 2:
+                    problems.append(f"leader flushes {k1['flushes']} < baseline+2 ({fp['baseline_flushes'][0] + 2})")
+                if i == 1 and fp is not None and k1['flushes'] != fp['baseline_flushes'][1]:
+                    problems.append(f"peer flushes={k1['flushes']} != baseline {fp['baseline_flushes'][1]}")
                 if i == 1 and k1['capacity_flushes'] != 0:
                     problems.append(f"peer capacity_flushes={k1['capacity_flushes']} != 0")
         report.append({'name': zname, 'problems': problems})
@@ -510,7 +517,8 @@ lh2: pause
     failures += [f'active-peers: {p}' for p in problems]
     print('active-peers', 'ok' if not problems else problems, flush=True)
 
-    # host_flush_window + tables_written: patch active vCPU 1 leaf PTE + cached code block via IoWindow.
+    # host_flush_window + tables_written: pause inside host_flush between request & released, wake HLT peer 1 so it tries to return
+    # and stays blocked in io_checkpoint until IoWindow closes, then verify tlb(true), updated PTE/code, and barrier_joins delta.
     hw_sig, hw_go = 0x3d0200, 0x3d0208
     pml4, pdpt, pd, pt = 0x500000, 0x501000, 0x502000, 0x503000
     v_data, page_a, page_b, code_b = 0x250000, 0x260000, 0x261000, 0x130000
@@ -538,13 +546,13 @@ lh2: pause
     call rax
     mov r13d, eax
     mov qword [{hw_sig:#x}], 1
-hw1: pause
-    cmp qword [{hw_go:#x}], 1
-    jne hw1
+    sti
+    hlt
+    cli
     mov r14, [{v_data:#x}]
     mov eax, {code_b:#x}
     call rax"""
-    hw_prog, _ = apic.build('s3b-host-flush-window', 'x2', [hw_cpu0, hw_cpu1], [])
+    hw_prog, _ = apic.build('s3b-host-flush-window', 'x2', [hw_cpu0, hw_cpu1], [0x50])
     hw_prog['bodies'].append({'addr': hex(code_b), 'code': 'b811111111c39090'})  # mov eax, 0x11111111; ret; nop; nop
     hw_mem = (f'region {pml4:#x} 0x4000\nregion 0x260000 0x2000\n'
               f'memory {page_a:#x} {0x1111222233334444.to_bytes(8, "little").hex()}\n'
@@ -554,12 +562,12 @@ hw1: pause
     new_code = int.from_bytes(bytes.fromhex('b822222222c39090'), 'little')
     hw_opts = ['--compile-deadline-ms', '30000',
                '--s3b-test', f'host-flush-window,{hw_sig:x},{hw_go:x},{pte_gpa:x},{new_pte:x},{code_b:x},{new_code:x}']
-    rc, out, err = driver(a.host, a.runtime, a.fexc, hw_text, a.out / 'work' / 'host-flush-window', hw_opts, timeout=240)
+    rc, out, err = driver(hooks_host, hooks_runtime, a.fexc, hw_text, a.out / 'work' / 'host-flush-window', hw_opts, timeout=240)
     problems = [f'driver exit {rc}: {err[-400:]}'] if rc else []
     if not problems:
         s3b = _parse_kv_json(err, 's3b: ')
         cpus = out['cpus']
-        if not s3b or s3b.get('tables_written', 0) < 1:
+        if not s3b or s3b.get('tables_written', 0) < 1 or s3b.get('req_after', 0) <= s3b.get('req_before', 0):
             problems.append(f'bad host-flush-window report: {s3b}')
         for i, c in enumerate(cpus):
             end = body_end(hw_prog, apic.CODE(i))
@@ -568,8 +576,8 @@ hw1: pause
         g1 = [smp.num(x) for x in cpus[1]['gpr']]
         if (g1[12], g1[13], g1[14], g1[0]) != (0x1111222233334444, 0x11111111, 0xaaaabbbbccccdddd, 0x22222222):
             problems.append(f'cpu1 observed {(hex(g1[12]), hex(g1[13]), hex(g1[14]), hex(g1[0]))}')
-        if cpus[1]['stats']['k1']['barrier_joins'] < 1:
-            problems.append(f"cpu1 barrier_joins={cpus[1]['stats']['k1']['barrier_joins']} < 1")
+        if cpus[1]['stats']['k1']['barrier_joins'] <= s3b['bjoins_before']:
+            problems.append(f"cpu1 barrier_joins={cpus[1]['stats']['k1']['barrier_joins']} <= baseline {s3b['bjoins_before']}")
     report.append({'name': 'host-flush-window', 'problems': problems})
     failures += [f'host-flush-window: {p}' for p in problems]
     print('host-flush-window', 'ok' if not problems else problems, flush=True)

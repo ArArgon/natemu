@@ -222,12 +222,25 @@ impl Backing {
         );
         let e = request.load(SeqCst) + 1;
         request.store(e, SeqCst);
+        #[cfg(feature = "io-test-hooks")]
+        io_test::point(&self.memory, cache::io_test::HOST_FLUSH_AFTER_REQUEST);
         released.store(e, SeqCst);
     }
     /// Store header byte offset in `memory` (`None` when `store_regions == 0`), for test drivers.
     #[cfg(feature = "testing")]
     pub fn store_header_offset(&self) -> Option<usize> {
         self.store.map(|s| self.store_offset + s.lookup_at() as usize)
+    }
+    /// Backing byte offset of vCPU `v`'s private area, for test drivers.
+    #[cfg(feature = "testing")]
+    pub fn vcpu_offset(&self, v: usize) -> usize {
+        assert!(v < self.n);
+        v * self.stride
+    }
+    /// Reads a `u64` field from vCPU `v`'s `Control` at `vcpu_base`, for test drivers.
+    #[cfg(feature = "testing")]
+    pub fn control_u64(memory: &Memory, vcpu_base: usize, offset: usize) -> u64 {
+        memory.read_record::<u64>(vcpu_base + cache::LOOKUP_OFFSET + cache::CONTROL + offset)
     }
     /// Snapshot of `store::Header`'s `Barrier` words `(request, released, ack, away)` for test drivers.
     #[cfg(feature = "testing")]

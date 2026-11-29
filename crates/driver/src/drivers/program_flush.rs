@@ -2,7 +2,7 @@
 //! capacity workload and writes it afterwards. Its read waits for the other vCPUs and its
 //! write releases them. The synchronization words belong to the test driver.
 use super::super::test_devices::TestDevice;
-use crate::execution::{self, Area};
+use crate::execution::{self, Area, Backing};
 use natemu_abi::execution::{self as exec, cache};
 use serde_json::json;
 use std::sync::Mutex;
@@ -20,6 +20,7 @@ pub(super) struct Peers {
     failed: AtomicBool,
     before: AtomicU64,
     store_header: Option<usize>,
+    vcpu_bases: [usize; cache::MAX_VCPUS],
     baseline_req: AtomicU64,
     baseline_rel: AtomicU64,
     baseline_acks: [AtomicU64; cache::MAX_VCPUS],
@@ -31,7 +32,10 @@ pub(super) struct Peers {
 }
 
 impl Peers {
-    pub(super) fn new(store_header: Option<usize>) -> Self {
+    pub(super) fn new(
+        store_header: Option<usize>,
+        vcpu_bases: [usize; cache::MAX_VCPUS],
+    ) -> Self {
         Self {
             device: AtomicBool::new(false),
             compiler: AtomicBool::new(false),
@@ -40,6 +44,7 @@ impl Peers {
             failed: AtomicBool::new(false),
             before: AtomicU64::new(0),
             store_header,
+            vcpu_bases,
             baseline_req: AtomicU64::new(0),
             baseline_rel: AtomicU64::new(0),
             baseline_acks: [const { AtomicU64::new(0) }; cache::MAX_VCPUS],
@@ -110,22 +115,29 @@ impl Peers {
                         }
                     }
                 }
-                self.baseline_flushes[0].store(
-                    Self::ctl_u64(area, std::mem::offset_of!(cache::Control, flushes)),
-                    SeqCst,
-                );
-                self.baseline_b_epoch[0].store(
-                    Self::ctl_u64(area, std::mem::offset_of!(cache::Control, barrier_epoch)),
-                    SeqCst,
-                );
-                self.baseline_b_req[0].store(
-                    Self::ctl_u64(area, std::mem::offset_of!(cache::Control, barrier_requests)),
-                    SeqCst,
-                );
-                self.baseline_b_joins[0].store(
-                    Self::ctl_u64(area, std::mem::offset_of!(cache::Control, barrier_joins)),
-                    SeqCst,
-                );
+                for p in 0..n {
+                    let base = self.vcpu_bases[p];
+                    let mem = area.memory();
+                    let read_ctl = |off: usize| -> u64 {
+                        Backing::control_u64(mem, base, off)
+                    };
+                    self.baseline_flushes[p].store(
+                        read_ctl(std::mem::offset_of!(cache::Control, flushes)),
+                        SeqCst,
+                    );
+                    self.baseline_b_epoch[p].store(
+                        read_ctl(std::mem::offset_of!(cache::Control, barrier_epoch)),
+                        SeqCst,
+                    );
+                    self.baseline_b_req[p].store(
+                        read_ctl(std::mem::offset_of!(cache::Control, barrier_requests)),
+                        SeqCst,
+                    );
+                    self.baseline_b_joins[p].store(
+                        read_ctl(std::mem::offset_of!(cache::Control, barrier_joins)),
+                        SeqCst,
+                    );
+                }
                 self.before.store(capacity(), SeqCst);
                 self.began.store(true, SeqCst);
             }
@@ -183,6 +195,10 @@ impl Peers {
             "baseline_req": self.baseline_req.load(SeqCst),
             "baseline_rel": self.baseline_rel.load(SeqCst),
             "baseline_acks": (0..n).map(|p| self.baseline_acks[p].load(SeqCst)).collect::<Vec<_>>(),
+            "baseline_flushes": (0..n).map(|p| self.baseline_flushes[p].load(SeqCst)).collect::<Vec<_>>(),
+            "baseline_barrier_epoch": (0..n).map(|p| self.baseline_b_epoch[p].load(SeqCst)).collect::<Vec<_>>(),
+            "baseline_barrier_requests": (0..n).map(|p| self.baseline_b_req[p].load(SeqCst)).collect::<Vec<_>>(),
+            "baseline_barrier_joins": (0..n).map(|p| self.baseline_b_joins[p].load(SeqCst)).collect::<Vec<_>>(),
             "leader_baseline_flushes": self.baseline_flushes[0].load(SeqCst),
             "leader_baseline_barrier_epoch": self.baseline_b_epoch[0].load(SeqCst),
             "leader_baseline_barrier_requests": self.baseline_b_req[0].load(SeqCst),

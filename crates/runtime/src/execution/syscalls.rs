@@ -233,7 +233,7 @@ pub(super) fn execute(s: &mut State, i: System) -> Result<Option<u64>, Exception
 /// record and back in place (no copy on this frame: it is on the gate's deepest path).
 #[inline(never)]
 fn refill(s: &mut State) {
-    let was_away = cache::barrier_leave_host(s);
+    let prev = cache::barrier_leave_host(s);
     (s.request, s.reply) = (REQUEST_ENTROPY, NONE);
     let bytes = size_of::<State>();
     unsafe {
@@ -243,9 +243,7 @@ fn refill(s: &mut State) {
         crate::perf::leave(p);
         copy_record((&raw mut *s).cast(), record().cast(), bytes);
     }
-    if !was_away {
-        cache::barrier_return(s);
-    }
+    cache::barrier_return_host(s, prev);
     s.request = NONE;
     if s.reply != REPLY_ENTROPY {
         halt(s, stop::BAD_REPLY)

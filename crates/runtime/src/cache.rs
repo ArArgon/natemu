@@ -2836,9 +2836,16 @@ pub(crate) fn store_barrier<'a>(vcpus: usize) -> Option<natemu_abi::shared::Barr
         })
     }
 }
-/// Whether this vCPU is currently marked away (`Control::away != 0`; private read, zero `store::Header` access).
+fn host_away(v: usize) -> &'static AtomicU64 {
+    unsafe { AtomicU64::from_ptr(global::<u64>(area::HOST_AWAY).wrapping_add(v)) }
+}
+/// Whether peer `v` is currently in a host exit (`HOST_AWAY[v] != 0` in `GLOBAL_VA`, R5 safe).
+pub(crate) fn host_away_of(v: usize) -> bool {
+    host_away(v).load(SeqCst) != 0
+}
+/// Whether this vCPU is currently marked away from the barrier (`Control::away & AWAY_BARRIER != 0`; private read, zero `store::Header` access).
 pub(crate) fn is_away() -> bool {
-    control().away != 0
+    (control().away & area::AWAY_BARRIER) != 0
 }
 /// Whether a local invalidation bit or a VM-wide flush barrier is pending (for active EL0 fast-path decline).
 pub(crate) fn pending_or_barrier(vcpus: usize) -> bool {
@@ -2848,47 +2855,71 @@ pub(crate) fn pending_or_barrier(vcpus: usize) -> bool {
     let seen = control().barrier_epoch;
     store_barrier(vcpus).is_some_and(|b| b.pending(seen).is_some())
 }
-/// Marks this vCPU away before a blocking `TRANSLATE_HVC` host exit or terminal halt:
-/// releases local shadow/writable holdings (updating `shadow_generation` only, never `s.generation`),
-/// publishes `away = 1` (`SeqCst`), and drains pending `SHADOWS | DROPS` (`GLOBAL_VA` only).
-/// Returns whether the vCPU was already away.
-pub(crate) fn barrier_leave_host(s: &mut natemu_abi::execution::State) -> bool {
-    if control().away != 0 {
-        return true;
-    }
+/// Marks this vCPU away before a blocking `TRANSLATE_HVC` host exit:
+/// publishes `HOST_AWAY[v] = 1` (`GLOBAL_VA`, `SeqCst`) and `Header::away[v] = 1` (`SeqCst`) without dropping shadows eagerly.
+/// Returns the prior `Control::away` bitmask for [`barrier_return_host`].
+pub(crate) fn barrier_leave_host(s: &mut natemu_abi::execution::State) -> u64 {
+    let prev = control().away;
     let v = vcpu();
     let vcpus = s.vcpus as usize;
-    if vcpus > 1 {
-        crate::execution::release_holdings_for_leave(s);
+    if prev & area::AWAY_HOST == 0 {
+        control().away |= area::AWAY_HOST;
+        host_away(v).store(1, SeqCst);
     }
-    control().away = 1;
-    if let Some(b) = store_barrier(vcpus) {
-        b.leave(v);
+    if prev & area::AWAY_BARRIER == 0 {
+        control().away |= area::AWAY_BARRIER;
+        if let Some(b) = store_barrier(vcpus) {
+            b.leave(v);
+        }
     }
-    crate::execution::serve_pending_shadows(s);
-    false
+    prev
+}
+/// Returns from a blocking `TRANSLATE_HVC` host exit matching `prev = barrier_leave_host(s)`:
+/// clears `AWAY_BARRIER` (with barrier catch-up) if `prev & AWAY_BARRIER == 0`, then clears `AWAY_HOST`
+/// and `HOST_AWAY[v] = 0` (`SeqCst`) before draining pending `SHADOWS | DROPS` (`GLOBAL_VA`-only, R5 safe).
+pub(crate) fn barrier_return_host(s: &mut natemu_abi::execution::State, prev: u64) {
+    if prev & area::AWAY_BARRIER == 0 {
+        barrier_return(s);
+    }
+    if prev & area::AWAY_HOST == 0 {
+        let v = vcpu();
+        control().away &= !area::AWAY_HOST;
+        host_away(v).store(0, SeqCst);
+        crate::execution::serve_pending_shadows(s);
+    }
 }
 /// Marks this vCPU away before a resident EL1 wait (`io_checkpoint`, `events::park`, `wait_mailbox`, `startup::wait`),
-/// preserving `HOLD`/`WRITERS` while setting `away = 1`. Returns whether the vCPU was already away.
-pub(crate) fn barrier_leave_wait(s: &mut natemu_abi::execution::State) -> bool {
-    if control().away != 0 {
-        return true;
+/// setting only `AWAY_BARRIER` (`Header::away[v]`), never `HOST_AWAY[v]`. Returns the prior `Control::away` bitmask.
+pub(crate) fn barrier_leave_wait(s: &mut natemu_abi::execution::State) -> u64 {
+    let prev = control().away;
+    if prev & area::AWAY_BARRIER == 0 {
+        let v = vcpu();
+        let vcpus = s.vcpus as usize;
+        control().away |= area::AWAY_BARRIER;
+        if let Some(b) = store_barrier(vcpus) {
+            b.leave(v);
+        }
     }
-    let v = vcpu();
-    let vcpus = s.vcpus as usize;
-    control().away = 1;
-    if let Some(b) = store_barrier(vcpus) {
-        b.leave(v);
+    prev
+}
+/// Returns from a resident EL1 wait matching `prev = barrier_leave_wait(s)`.
+pub(crate) fn barrier_return_wait(s: &mut natemu_abi::execution::State, prev: u64) {
+    if prev & area::AWAY_BARRIER == 0 {
+        barrier_return(s);
     }
-    false
 }
 /// Marks this vCPU away from terminal `halt` after `reset_shadows` has already cleared all shadows,
-/// `HOLD[v]`, and `WRITERS[v]` and bumped `RESETS[v]`. Clears any target-owned `SHADOWS | DROPS` and
-/// `drop_word` slots directly without calling back into `serve_peers` / `halt` (keeping `halt` acyclic).
+/// `HOLD[v]`, and `WRITERS[v]` and bumped `RESETS[v]`. Publishes both `HOST_AWAY[v] = 1` and
+/// `Header::away[v] = 1` and clears any target-owned `SHADOWS | DROPS` and `drop_word` slots directly
+/// without calling back into `serve_peers` / `halt` (keeping `halt` acyclic).
 pub(crate) fn barrier_leave_halt(vcpus: usize) {
     let v = vcpu();
-    if control().away == 0 {
-        control().away = 1;
+    if control().away & area::AWAY_HOST == 0 {
+        control().away |= area::AWAY_HOST;
+        host_away(v).store(1, SeqCst);
+    }
+    if control().away & area::AWAY_BARRIER == 0 {
+        control().away |= area::AWAY_BARRIER;
         if let Some(b) = store_barrier(vcpus) {
             b.leave(v);
         }
@@ -2902,15 +2933,15 @@ pub(crate) fn barrier_leave_halt(vcpus: usize) {
         }
     }
 }
-/// Returns this vCPU from away (`away = 0` via `Barrier::back`), catching up via `peer_flush` for any
+/// Returns this vCPU from away (`AWAY_BARRIER = 0` via `Barrier::back`), catching up via `peer_flush` for any
 /// barrier epoch(s) requested while away and serving any remaining target-owned `SHADOWS | DROPS`.
 pub(crate) fn barrier_return(s: &mut natemu_abi::execution::State) {
-    debug_assert!(control().away != 0);
+    debug_assert!((control().away & area::AWAY_BARRIER) != 0);
     let v = vcpu();
     let vcpus = s.vcpus as usize;
     let seen = control().barrier_epoch;
     let mut catchup = store_barrier(vcpus).and_then(|b| b.back(v, seen));
-    control().away = 0;
+    control().away &= !area::AWAY_BARRIER;
     while let Some(e) = catchup {
         crate::execution::peer_flush(s, e);
         let next_seen = control().barrier_epoch;
@@ -4564,20 +4595,6 @@ fn split_word(k: usize) -> &'static AtomicU64 {
 pub fn holding() {
     split_word(3 + vcpu()).store(1, SeqCst);
 }
-/// Whether vCPU `v` currently holds a live shadow flag (`HOLD[v] != 0` in `GLOBAL_VA`).
-pub(crate) fn holding_of(v: usize) -> bool {
-    split_word(3 + v).load(SeqCst) != 0
-}
-/// Whether peer `p` has retired both `HOLD[p]` and writable bits for `gpa` in `GLOBAL_VA` (R5 safe).
-pub(crate) fn peer_retired_global(p: usize, gpa: [u64; 2]) -> bool {
-    !holding_of(p)
-        && (writable(gpa[0]) & (1 << p) == 0)
-        && (gpa[1] == u64::MAX || writable(gpa[1]) & (1 << p) == 0)
-}
-/// Whether active caller may exit its wait on `p` because `p` both retired its mappings (`GLOBAL_VA`) and is `away != 0`.
-pub(crate) fn peer_retired_and_away(vcpus: usize, p: usize, gpa: [u64; 2]) -> bool {
-    peer_retired_global(p, gpa) && store_barrier(vcpus).is_some_and(|b| b.away[p].load(SeqCst) != 0)
-}
 /// Mapped device memory (docs/restructure/mapped-device-memory-plan.md): the region table in the global area, which only
 /// the host writes ([`area::MappedRegions`], a seqlock).
 pub fn mapped_regions() -> &'static area::MappedRegions {
@@ -4602,16 +4619,20 @@ pub fn split_begin(gpa: [u64; 2], vcpus: usize, mut serve: impl FnMut()) {
             continue;
         }
         requested |= 1 << p;
-        ask_shadows(p);
     }
     #[cfg(feature = "io-test-hooks")]
     if requested != 0 {
-        crate::io_test::point(vcpu(), area::io_test::SPLIT_AFTER_ASK);
+        crate::io_test::point(vcpu(), area::io_test::SPLIT_BEFORE_ASK);
+    }
+    for p in 0..vcpus {
+        if requested & (1 << p) != 0 {
+            ask_shadows(p);
+        }
     }
     // Let peers reset concurrently; serialize only the locked memory access.
     while requested != 0 {
         let p = requested.trailing_zeros() as usize;
-        while resets_of(p) == counts[p] && !peer_retired_and_away(vcpus, p, gpa) {
+        while resets_of(p) == counts[p] && !host_away_of(p) {
             serve();
             core::hint::spin_loop();
         }
@@ -4641,9 +4662,7 @@ fn shoot_peers(vcpus: usize, serve: &mut impl FnMut()) {
     // Let peers reset concurrently.
     while requested != 0 {
         let p = requested.trailing_zeros() as usize;
-        while resets_of(p) == counts[p]
-            && !(!holding_of(p) && store_barrier(vcpus).is_some_and(|b| b.away[p].load(SeqCst) != 0))
-        {
+        while resets_of(p) == counts[p] && !host_away_of(p) {
             serve();
             core::hint::spin_loop();
         }

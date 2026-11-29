@@ -104,7 +104,7 @@ fn reset(s: &mut State) {
 /// looked at: one sent here changes no I (model W1: it drops a latched SIPI and a held NMI). The SIPI's start clears
 /// `halted` before its update, so the host never takes a vCPU that is starting for an idle one.
 pub(super) fn wait(s: &mut State) {
-    let was_away = cache::barrier_leave_wait(s);
+    let prev = cache::barrier_leave_wait(s);
     // The INIT state, for the host while this vCPU waits (as `park` writes the record).
     unsafe { write_record(record(), s) };
     let (halted, posts, end) = (
@@ -130,9 +130,7 @@ pub(super) fn wait(s: &mut State) {
         // Waits for an interrupt (masked at EL1: it only wakes the PE); a sample bell alone does not end it.
         crate::bell::wfi();
     }
-    if !was_away {
-        cache::barrier_return(s);
-    }
+    cache::barrier_return_wait(s, prev);
 }
 
 /// The start, when a SIPI is latched: true with the SIPI's state in the bank. False when none is, or an INIT took it away

@@ -2112,9 +2112,16 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
     if let Some((gpa, bytes)) = &d.spaces[0].legacy_rom {
         backing.write_legacy_rom(*gpa, bytes);
     }
-    let flush_peers = args
-        .flush_peers
-        .then(|| Arc::new(program_flush::Peers::new(backing.store_header_offset())));
+    let flush_peers = args.flush_peers.then(|| {
+        let mut bases = [0usize; cache::MAX_VCPUS];
+        for v in 0..n {
+            bases[v] = backing.vcpu_offset(v);
+        }
+        Arc::new(program_flush::Peers::new(
+            backing.store_header_offset(),
+            bases,
+        ))
+    });
     // One answer map for the vCPUs under the pool (its entries are the answers other vCPUs compiled).
     let answers = std::sync::OnceLock::new();
     // SAFETY: the builder and the tables it makes are dropped before `backing` (this function owns both).
@@ -3035,6 +3042,13 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
     if let Some(peers) = &flush_peers {
         peers.check(n)?;
     }
+    let supervision = supervision?;
+    if let Some(e) = supervision.error {
+        if let Err(s3b_err) = s3b_result {
+            return Err(format!("{e} (s3b: {s3b_err})"));
+        }
+        return Err(e);
+    }
     if let Some(s3b_res) = s3b_result? {
         eprintln!("s3b: {s3b_res}");
     }
@@ -3069,14 +3083,10 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
             .collect();
         eprintln!("io-memory: {}", serde_json::to_string(&memories).unwrap());
     }
-    let supervision = supervision?;
     hv(destroyed, "destroy VM")?;
     disk_result?;
     network_result?;
     let io_result = io_result?;
-    if let Some(e) = supervision.error {
-        return Err(e);
-    }
     kicked?;
     let mut out = Vec::new();
     for (v, ran) in supervision.outputs.into_iter().enumerate() {

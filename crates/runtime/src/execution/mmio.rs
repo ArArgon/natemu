@@ -202,9 +202,10 @@ fn readable_pages(
         return Err(status::FORM);
     }
     // A page already shadowed onto the all-ones page (the access aborted on its other page) is not asked about again.
+    let cpl = s.cpu.cpl;
     let ones = |va: Option<u64>| {
         va.is_some_and(|va| {
-            tables::descriptor(s.cpu.cpl, va) & 0xffff_ffff_f001 == natemu_abi::ALL_ONES_IPA | 1
+            tables::descriptor(cpl, va) & 0xffff_ffff_f001 == natemu_abi::ALL_ONES_IPA | 1
         })
     };
     let fresh = [0, 1].map(|k| device[k].filter(|_| !ones(touched[k])));
@@ -229,8 +230,10 @@ fn readable_pages(
     if claimed {
         return Ok(false);
     }
-    for (va, gpa) in touched.into_iter().zip(fresh) {
-        if let (Some(va), Some(gpa)) = (va, gpa) {
+    for (va, gpa) in touched.into_iter().zip(device) {
+        if let (Some(va), Some(gpa)) = (va, gpa)
+            && !ones(Some(va))
+        {
             super::install_ones(s, va, gpa);
         }
     }
@@ -291,16 +294,14 @@ unsafe fn page(s: &mut State, gpa: u64) -> u64 {
                 ..Mmio::default()
             },
         );
-        let was_away = cache::barrier_leave_host(s);
+        let prev = cache::barrier_leave_host(s);
         (s.request, s.reply) = (REQUEST_PAGE, NONE);
         write_record(record(), s);
         let p = crate::perf::enter(crate::perf::HOST);
         asm!("dsb sy", "hvc #{imm}", imm = const TRANSLATE_HVC);
         crate::perf::leave(p);
         *s = load();
-        if !was_away {
-            cache::barrier_return(s);
-        }
+        cache::barrier_return_host(s, prev);
         s.request = NONE;
         if s.reply != REPLY_PAGE {
             halt(s, stop::BAD_REPLY)
@@ -410,7 +411,7 @@ pub(super) fn device(mut s: State, f: &NativeFrame, b: &Block, site: &Site, gpa:
                 ..Mmio::default()
             };
             write_record(exchange(), &request);
-            let was_away = cache::barrier_leave_host(&mut s);
+            let prev = cache::barrier_leave_host(&mut s);
             (s.request, s.reply) = (REQUEST_DEVICE, NONE);
             write_record(record(), &s);
             // Every earlier access of this vCPU is complete before the device sees this one (x86 UC ordering).
@@ -422,12 +423,6 @@ pub(super) fn device(mut s: State, f: &NativeFrame, b: &Block, site: &Site, gpa:
             let mut m = read_record(exchange());
             if s.reply != REPLY_DEVICE {
                 halt(&s, stop::BAD_REPLY)
-            }
-            if was_away && m.status == status::PENDING {
-                // Unlike an ordinary host exit, this wait must release writable/atomic holdings
-                // before another vCPU or the I/O owner can make progress. No guest RAM is touched
-                // until the accepted access finishes and dispatch selects the next instruction.
-                reset_shadows(&mut s);
             }
             let value = loop {
                 match m.status {
@@ -458,9 +453,7 @@ pub(super) fn device(mut s: State, f: &NativeFrame, b: &Block, site: &Site, gpa:
                 }
                 m = read_record(exchange());
             };
-            if !was_away {
-                cache::barrier_return(&mut s);
-            }
+            cache::barrier_return_host(&mut s, prev);
             // The access (its polls included) spanned a publish of the region table (a test device's `MOVE`, a BAR
             // write): no vCPU keeps a shadow of the old table before this one runs the guest again.
             super::remapped(&mut s, seq);

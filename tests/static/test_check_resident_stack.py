@@ -35,6 +35,10 @@ class Synthetic(unittest.TestCase):
     def test_recursion_is_refused(self):
         info = graph({'a': ['bl 0x1008 <b>', 'ret'], 'b': ['b 0x1000 <a>', 'ret']})
         self.assertTrue(any('recursion' in p for p in c.depth(info, 'a')[2]))
+        info_self = graph({'a': ['bl 0x1000 <a>', 'ret']})
+        self.assertTrue(any('recursion' in p for p in c.depth(info_self, 'a')[2]))
+        info_loop = graph({'a': ['nop', 'b 0x1000 <a>', 'ret']})
+        self.assertEqual(c.depth(info_loop, 'a')[2], [])
 
     def test_unlisted_indirect_branch_and_dynamic_stack_are_refused(self):
         for bad in ('blr x8', 'br x3', 'sub sp, sp, x8', 'mov sp, x9'):

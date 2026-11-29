@@ -1281,8 +1281,15 @@ pub mod cache {
     /// guest-physical page numbers + 1 it holds (0: none), then per vCPU a word that is 1 while it may hold a shadow
     /// (runtime `cache::split_begin`).
     pub const SPLIT: usize = RESETS + MAX_VCPUS * 8;
+    /// S3b: per-vCPU Dekker host-exit flags (`1` while in a host exit, `0` while active or in an EL1 wait),
+    /// in `GLOBAL_VA` so peer wait loops (`split_begin`, `shoot_peers`, `mark`) stay `GLOBAL_VA`-only (R5 safe)
+    /// and host exits preserve data shadows.
+    pub const HOST_AWAY: usize = SPLIT + (3 + MAX_VCPUS) * 8;
     /// Per-vCPU [`Events`] records (X2).
-    pub const EVENTS: usize = (SPLIT + (3 + MAX_VCPUS) * 8).next_multiple_of(64);
+    pub const EVENTS: usize = (HOST_AWAY + MAX_VCPUS * 8).next_multiple_of(64);
+    /// `Control::away` bitflags: away from VM-wide flush barrier (`AWAY_BARRIER`) and in a host exit (`AWAY_HOST`).
+    pub const AWAY_BARRIER: u64 = 1;
+    pub const AWAY_HOST: u64 = 2;
     /// Copy-first I/O rendezvous. Only the host coordinator publishes epochs; each resident acknowledges
     /// at a banked instruction boundary after completing a full memory barrier. Parked residents
     /// retain mappings but serve peer shadow-drop requests until release, then drain invalidations.
@@ -1339,10 +1346,14 @@ pub mod cache {
         /// Mapped device memory's install (`execution.rs` `install_mapped`): after the region table's read, before the
         /// shadow's install (the holder race: a remap published while a vCPU is held here).
         pub const MAPPED_BEFORE_INSTALL: u64 = 14;
-        /// S3b: inside `split_begin` after sampling/posting `SHADOWS` and before the reset wait loop.
-        pub const SPLIT_AFTER_ASK: u64 = 15;
+        /// S3b: inside `split_begin` after sampling `HOLD[p]` and before posting `SHADOWS`.
+        pub const SPLIT_BEFORE_ASK: u64 = 15;
         /// S3b: inside `split_lock` while the split lock is held across target RAM pages.
         pub const IN_SPLIT_LOCK: u64 = 16;
+        /// S3b: inside `split_wait` after encountering a held split lock on a target page.
+        pub const SPLIT_WAITED: u64 = 17;
+        /// S3b: inside `Backing::host_flush` after storing `Header::request` and before storing `Header::released`.
+        pub const HOST_FLUSH_AFTER_REQUEST: u64 = 18;
         const _: () = assert!(READY + 8 == HEADER_ACCESSES && HEADER_ACCESSES + 8 <= STRIDE);
         const _: () = assert!(BASE + (HOST + 1) * STRIDE <= super::CODE_PAGES);
     }
@@ -1893,7 +1904,7 @@ pub mod cache {
         pub fetch_gen: [u32; 2],
         /// Monotonic single-page invalidation serial bumped by `cache::invlpg` to invalidate carried walk caches.
         pub invlpg_serial: u64,
-        /// S3b: 1 while away (startup, host exit, resident wait, halt); 0 while active. Never cleared by `cache::reset()`.
+        /// S3b: bitmask of `AWAY_BARRIER` (1: startup, host exit, resident wait, halt) and `AWAY_HOST` (2: host exit, halt). Never cleared by `cache::reset()`.
         pub away: u64,
         /// S3b: incremented on shadow-only reset/drop (distinct from `State::generation` for code). Never cleared by `cache::reset()`.
         pub shadow_generation: u64,
@@ -2852,7 +2863,8 @@ pub mod cache {
     const _: () = assert!(TABLE_PAGES % 8 == 0 && TABLE_PAGES + TABLE_PAGE_BYTES <= GLOBAL_BYTES);
     const _: () = assert!(
         RESETS + MAX_VCPUS * 8 <= SPLIT
-            && SPLIT + (3 + MAX_VCPUS) * 8 <= EVENTS
+            && SPLIT + (3 + MAX_VCPUS) * 8 <= HOST_AWAY
+            && HOST_AWAY + MAX_VCPUS * 8 <= EVENTS
             && EVENTS % 64 == 0
     );
     const _: () = assert!(EVENTS + MAX_VCPUS * core::mem::size_of::<Events>() <= GLOBAL_BYTES);

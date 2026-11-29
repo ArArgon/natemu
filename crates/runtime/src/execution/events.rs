@@ -317,7 +317,7 @@ pub(super) fn park(s: &mut State) {
     }
     let (mut parked, mut woke, mut deadline) = (false, false, u64::MAX);
     let mut polled = None;
-    let was_away = cache::barrier_leave_wait(s);
+    let prev = cache::barrier_leave_wait(s);
     loop {
         doorbells(s);
         // Drain the wake before checking its work: the opposite order can consume an I/O
@@ -382,9 +382,7 @@ pub(super) fn park(s: &mut State) {
         s.halt_poll = lapic::poll_next(s, s.halt_poll, caught, lapic::now().saturating_sub(since));
     }
     halted.store(0, SeqCst);
-    if !was_away {
-        cache::barrier_return(s);
-    }
+    cache::barrier_return_wait(s, prev);
     crate::perf::leave(p);
 }
 /// Doorbells that woke a waiting vCPU count as one stop taken at a resident entry (the others merged into it): the host's
@@ -430,7 +428,7 @@ pub(super) fn wait_mailbox(s: &mut State) -> bool {
         word(s, core::mem::offset_of!(Events, posts)),
         word(s, core::mem::offset_of!(Events, end)),
     );
-    let was_away = cache::barrier_leave_wait(s);
+    let prev = cache::barrier_leave_wait(s);
     loop {
         doorbells(s);
         // As in HLT, never consume the only I/O wake after checking the window request.
@@ -438,9 +436,7 @@ pub(super) fn wait_mailbox(s: &mut State) -> bool {
         take_invalidations(s);
         let seen = posts.load(SeqCst);
         if super::startup::init_pending(s) {
-            if !was_away {
-                cache::barrier_return(s);
-            }
+            cache::barrier_return_wait(s, prev);
             crate::perf::leave(from);
             return false;
         }
@@ -450,9 +446,7 @@ pub(super) fn wait_mailbox(s: &mut State) -> bool {
         );
         let ending = end.load(SeqCst) != 0;
         if ending && super::startup::init_pending(s) {
-            if !was_away {
-                cache::barrier_return(s);
-            }
+            cache::barrier_return_wait(s, prev);
             crate::perf::leave(from);
             return false;
         }
@@ -483,9 +477,7 @@ pub(super) fn wait_mailbox(s: &mut State) -> bool {
             }
             unsafe { core::sync::atomic::AtomicU16::from_ptr(p.cast()) }.store(0, SeqCst);
             cache::rechecked(gpa);
-            if !was_away {
-                cache::barrier_return(s);
-            }
+            cache::barrier_return_wait(s, prev);
             crate::perf::leave(from);
             return true;
         }

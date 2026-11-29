@@ -1589,6 +1589,7 @@ fn apply_first(s: &mut State, block: bool, walks: &mut WalkCache) {
                 s.fetch[0] = gpa;
                 if block {
                     mark(s, gpa);
+                    split_wait(s, &[gpa]);
                     cache::control().fetch_gen[0] =
                         cache::page_gen(gpa).load(core::sync::atomic::Ordering::Acquire);
                 }
@@ -1609,6 +1610,7 @@ fn apply_second(s: &mut State, va: u64, block: bool, walks: &mut WalkCache) {
                 cache::control().fetch_gen[1] =
                     cache::page_gen(gpa).load(core::sync::atomic::Ordering::Acquire);
             }
+            split_wait(s, &[gpa]);
         }
         Err(fault) => s.fetch_fault = fault,
     }
@@ -1627,7 +1629,7 @@ unsafe fn ask_with_walks(s: &mut State, kind: u64, walks: &mut WalkCache) -> Rep
         }
     }
     loop {
-        let was_away = cache::barrier_leave_host(s);
+        let prev = cache::barrier_leave_host(s);
         unsafe {
             s.request = kind;
             s.reply = NONE;
@@ -1637,9 +1639,7 @@ unsafe fn ask_with_walks(s: &mut State, kind: u64, walks: &mut WalkCache) -> Rep
             crate::perf::leave(p);
             *s = load();
         }
-        if !was_away {
-            cache::barrier_return(s);
-        }
+        cache::barrier_return_host(s, prev);
         if s.reply != REPLY_NEXT_PAGE {
             break;
         }
@@ -1650,6 +1650,19 @@ unsafe fn ask_with_walks(s: &mut State, kind: u64, walks: &mut WalkCache) -> Rep
             s.fetch_fault = fetch::encode(Fault::Noncanonical);
         } else {
             apply_second(s, page.wrapping_add(4096), block, walks);
+        }
+    }
+    if matches!(s.reply, REPLY_ADMITTED | REPLY_SYSTEM) {
+        let mut pages = [0u64; 2];
+        let mut n = 0;
+        for &g in &s.fetch {
+            if g != u64::MAX {
+                pages[n] = g;
+                n += 1;
+            }
+        }
+        if n != 0 {
+            split_wait(s, &pages[..n]);
         }
     }
     if s.reply == REPLY_PARK {
@@ -2030,6 +2043,8 @@ unsafe fn pooled_entry(
             (s.generation, s.fetch[1] == u64::MAX)
         },
         |(s, _)| {
+            let pages = [s.fetch[0], s.fetch[1]];
+            split_wait(s, &pages[..1 + usize::from(crosses)]);
             unsafe { core::arch::asm!("dmb ish", options(nostack, preserves_flags)) };
             let ram = guest_ram();
             let first = e.prefix.len().min(4096 - page_off);
@@ -2444,12 +2459,11 @@ fn mark(s: &mut State, gpa: u64) {
         }
         let from = crate::perf::enter(crate::perf::SHOOTDOWN);
         let away = cache::is_away();
-        let vcpus = s.vcpus as usize;
         if away {
             while cache::resets_of(p) == count
                 && cache::marked(gpa)
                 && asked.is_none_or(|a| cache::drop_waiting(p, a))
-                && !cache::peer_retired_global(p, [gpa, u64::MAX])
+                && !cache::host_away_of(p)
             {
                 serve_in_barrier(s);
                 core::hint::spin_loop();
@@ -2458,7 +2472,7 @@ fn mark(s: &mut State, gpa: u64) {
             while cache::resets_of(p) == count
                 && cache::marked(gpa)
                 && asked.is_none_or(|a| cache::drop_waiting(p, a))
-                && !cache::peer_retired_and_away(vcpus, p, [gpa, u64::MAX])
+                && !cache::host_away_of(p)
             {
                 take_invalidations(s);
                 core::hint::spin_loop();
@@ -2511,12 +2525,7 @@ fn serve_in_barrier(s: &mut State) {
         serve_peers(s, bits);
     }
 }
-/// Releases local shadow and writable-page holdings (`HOLD`/`WRITERS` cleared `SeqCst`) before marking away on host exits.
-/// Updates `shadow_generation` only (never `s.generation`) so `mmio::ones` does not retry infinitely.
-pub(crate) fn release_holdings_for_leave(s: &mut State) {
-    reset_shadows(s);
-}
-/// Drains any pending `SHADOWS | DROPS` in `GLOBAL_VA` `Record[v]` after `away = 1` or on `barrier_return`.
+/// Drains any pending `SHADOWS | DROPS` in `GLOBAL_VA` `Record[v]` after `HOST_AWAY = 0` or on `barrier_return`.
 pub(crate) fn serve_pending_shadows(s: &mut State) {
     serve_in_barrier(s);
 }
@@ -2736,18 +2745,18 @@ fn io_checkpoint(s: &mut State) {
     use natemu_abi::execution::cache::IoWindow;
     let request = io_word(core::mem::offset_of!(IoWindow, request));
     let ack = io_word(core::mem::offset_of!(IoWindow, acknowledged) + s.vcpu as usize * 8);
-    let mut was_away = None;
+    let mut prev_away = None;
     loop {
         let epoch = request.load(SeqCst);
         let previous = ack.load(SeqCst);
         if epoch <= previous {
-            if let Some(false) = was_away {
-                cache::barrier_return(s);
+            if let Some(prev) = prev_away {
+                cache::barrier_return_wait(s, prev);
             }
             return;
         }
-        if was_away.is_none() {
-            was_away = Some(cache::barrier_leave_wait(s));
+        if prev_away.is_none() {
+            prev_away = Some(cache::barrier_leave_wait(s));
         }
         // Parking stops guest accesses, not mappings. Keep ordinary data shadows; physical DMA
         // does not change their routes. Holding/writable bits stay accurate until a real reset.
@@ -6295,6 +6304,11 @@ pub(super) fn split_wait(s: &mut State, gpa: &[u64]) {
         if !gpa.iter().any(|&page| cache::split_held(page)) {
             return;
         }
+        #[cfg(feature = "io-test-hooks")]
+        crate::io_test::point(
+            s.vcpu as usize,
+            natemu_abi::execution::cache::io_test::SPLIT_WAITED,
+        );
         while gpa.iter().any(|&page| cache::split_held(page)) {
             let bits = cache::take_shadows();
             if bits != 0 {

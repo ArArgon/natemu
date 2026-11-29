@@ -157,18 +157,20 @@ def analyse(funcs, words, tops):
                     problems.append(f'{at}: unaccounted indirect branch `{ins}`')
             elif CALL_LIKE.match(op) and (m := re.search(r'0x([0-9a-f]+) <', rest)):
                 start, target = owner(int(m[1], 16))
-                if target != name:
-                    if start == int(m[1], 16):
+                if target == name:
+                    if op == 'bl':
                         callees.add(target)
-                    elif (v := re.fullmatch(r'__CortexA53843419_([0-9A-Fa-f]+)', name)) and int(m[1], 16) == int(v[1], 16) + 4 \
-                            and owner(int(v[1], 16))[1] == target \
-                            and any(a == int(v[1], 16) and re.fullmatch(rf'b 0x{insns[0][0]:x} <.*>', i) for a, i in funcs[target]):
-                        pass                    # lld's erratum-843419 veneer resumes after the instruction it displaced, in the
-                                                # function whose `b` at that address enters it
-                    elif (name, target) in SHARED_BODIES:
-                        callees.add((target, 'body'))
-                    else:
-                        problems.append(f'{at}: branch into the middle of {target}')
+                elif start == int(m[1], 16):
+                    callees.add(target)
+                elif (v := re.fullmatch(r'__CortexA53843419_([0-9A-Fa-f]+)', name)) and int(m[1], 16) == int(v[1], 16) + 4 \
+                        and owner(int(v[1], 16))[1] == target \
+                        and any(a == int(v[1], 16) and re.fullmatch(rf'b 0x{insns[0][0]:x} <.*>', i) for a, i in funcs[target]):
+                    pass                    # lld's erratum-843419 veneer resumes after the instruction it displaced, in the
+                                            # function whose `b` at that address enters it
+                elif (name, target) in SHARED_BODIES:
+                    callees.add((target, 'body'))
+                else:
+                    problems.append(f'{at}: branch into the middle of {target}')
         info[name] = (frame, callees, problems)
     return info
 

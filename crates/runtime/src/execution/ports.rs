@@ -84,7 +84,7 @@ fn access(s: &mut State, port: u64, size: u64, data: Option<u64>) -> (u64, bool)
             ..Mmio::default()
         };
         write_record(exchange, &request);
-        let was_away = cache::barrier_leave_host(s);
+        let prev = cache::barrier_leave_host(s);
         (s.request, s.reply) = (REQUEST_PORT, NONE);
         write_record(record(), s);
         // Every earlier access of this vCPU is complete before the device sees this one.
@@ -92,9 +92,7 @@ fn access(s: &mut State, port: u64, size: u64, data: Option<u64>) -> (u64, bool)
         asm!("dsb sy", "hvc #{imm}", imm = const TRANSLATE_HVC);
         crate::perf::leave(p);
         *s = load();
-        if !was_away {
-            cache::barrier_return(s);
-        }
+        cache::barrier_return_host(s, prev);
         s.request = NONE;
         let m = read_record(exchange);
         if !matches!(s.reply, REPLY_PORT | REPLY_PORT_POWER) {
@@ -224,10 +222,7 @@ pub(super) fn transaction(s: &mut State, i: System) -> Result<(), Exception> {
 
 /// The port instruction (or one REP element) has committed; no guest continuation survives.
 fn power_wait(s: &mut State) -> ! {
-    if cache::barrier_leave_host(s) {
-        reset_shadows(s);
-        serve_pending_shadows(s);
-    }
+    let _ = cache::barrier_leave_host(s);
     loop {
         io_checkpoint(s);
         // Drain posts from windowless I/O copies (the block device completes in-flight requests

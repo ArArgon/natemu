@@ -36,8 +36,10 @@ impl<'a> Hooks<'a> {
                     | BEFORE_PUBLISH
                     | MISS_FAST_CHECK
                     | MAPPED_BEFORE_INSTALL
-                    | SPLIT_AFTER_ASK
+                    | SPLIT_BEFORE_ASK
                     | IN_SPLIT_LOCK
+                    | SPLIT_WAITED
+                    | HOST_FLUSH_AFTER_REQUEST
             )
         {
             return Err("invalid I/O test hook".into());
@@ -127,6 +129,17 @@ impl<'a> Hooks<'a> {
             .vcpu(v)
             .read_record(cache::META_OFFSET + meta as usize);
         (b.flags, b.state)
+    }
+    pub fn drop_slot(&self, v: usize, slot: usize) -> u64 {
+        assert!(v < self.backing.n && slot < cache::DROP_SLOTS);
+        global_u64(
+            &self.backing.memory,
+            cache::RECORDS
+                + v * std::mem::size_of::<cache::Record>()
+                + std::mem::offset_of!(cache::Record, drops)
+                + slot * 8,
+        )
+        .load(SeqCst)
     }
     pub fn abort(&self) {
         for v in 0..=HOST {

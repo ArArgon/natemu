@@ -431,7 +431,7 @@ fn decode(
 fn request(s: &mut State, available: usize) -> usize {
     let q = (STAGING_VA + DECODE_OFFSET as u64) as *mut Decode;
     let bits = if s.cpu.seg[SREG_CS].attributes & ATTR_D != 0 { 32 } else { 16 };
-    let was_away = cache::barrier_leave_host(s);
+    let prev = cache::barrier_leave_host(s);
     // SAFETY: the request's fields in the staging area; the host reads them while this vCPU waits in `hvc`.
     unsafe {
         addr_of_mut!((*q).bits).write_volatile(bits);
@@ -445,9 +445,7 @@ fn request(s: &mut State, available: usize) -> usize {
         crate::perf::leave(p);
         *s = super::load();
     }
-    if !was_away {
-        cache::barrier_return(s);
-    }
+    cache::barrier_return_host(s, prev);
     s.request = NONE;
     match s.reply {
         REPLY_DECODE => {}
@@ -672,9 +670,8 @@ impl Mem<'_> {
         unsafe { asm!("dsb ish", options(nostack, preserves_flags)) };
         cache::rechecked(page);
     }
-}
-impl Memory for Mem<'_> {
-    fn check(&mut self, linear: u32, size: u32, write: bool) -> Result<(), Exit> {
+    /// One operand check without replay or split-lock wait (called by [`Memory::check`]).
+    fn check_one(&mut self, linear: u32, size: u32, write: bool) -> Result<(), Exit> {
         let (first, next) = paging::unpaged(u64::from(linear), u64::from(size));
         let touched = [Some(first), next];
         let access = if write { Access::Write } else { Access::Read };
@@ -693,7 +690,6 @@ impl Memory for Mem<'_> {
                 }
             };
         }
-        let n = 1 + usize::from(next.is_some());
         if self.log == 0 {
             // (`seq` is nonzero from the start exactly in a VM with regions: `mmio::mapped`.)
             self.log = if cache::mapped_regions().seq.load(core::sync::atomic::Ordering::Relaxed) == 0 { 1 } else { 2 };
@@ -712,7 +708,6 @@ impl Memory for Mem<'_> {
         let c = cache::control();
         let owed = c.uncached_count != 0 || c.uncached_fence != 0;
         let mut uncached = false;
-        let mut gpa = [0u64; 2];
         for (k, va) in touched.into_iter().flatten().enumerate() {
             let (g, pat) = found[k];
             let page = g & !4095;
@@ -757,7 +752,6 @@ impl Memory for Mem<'_> {
                     self.unassigned_ok_count += 1;
                 }
             }
-            gpa[k] = page;
             if self.count == self.pages.len() {
                 halt(self.s, stop::INTERP_BUG)
             }
@@ -769,22 +763,47 @@ impl Memory for Mem<'_> {
             // SAFETY: a barrier; no other effect.
             unsafe { asm!("dmb ish") };
         }
-        split_wait(self.s, &gpa[..n]);
-        // Mapped device memory: a reset since the instruction's first check (a remap's shootdown served in a wait) may
-        // have staled a region any of its checks found; only retry when the region table sequence actually changed,
-        // avoiding infinite retries on mixed mapped+unassigned instructions where `mmio::page` moves `shadow_generation`.
-        let mapped_now = super::mapped_seq();
-        if self.log == 2
-            && mapped_now != self.seq
-            && self.pages[..self.count].iter().any(|e| e[1] & 3 == MAPPED)
-        {
-            let (checks, checked) = (self.checks, self.checked);
-            (self.count, self.checked) = (0, 0);
-            for &(l, n, w) in &checks[..checked] {
-                self.check(l, n, w)?;
-            }
-        }
         Ok(())
+    }
+}
+impl Memory for Mem<'_> {
+    fn check(&mut self, linear: u32, size: u32, write: bool) -> Result<(), Exit> {
+        self.check_one(linear, size, write)?;
+        loop {
+            // Mapped device memory: a reset since the instruction's first check (a remap's shootdown served in a wait)
+            // may have staled a region any of its checks found; replay iteratively in one stack frame when `seq` moves.
+            if self.log == 2
+                && super::mapped_seq() != self.seq
+                && self.pages[..self.count].iter().any(|e| e[1] & 3 == MAPPED)
+            {
+                let (checks, checked) = (self.checks, self.checked);
+                (self.count, self.checked) = (0, 0);
+                for &(l, n, w) in &checks[..checked] {
+                    self.check_one(l, n, w)?;
+                }
+                continue;
+            }
+            // Re-establish split-lock exclusion over ALL staged RAM pages (e.g., RET_FAR with RAM `l0` + unassigned
+            // `l1` after classifying `l1` left `HOST_AWAY` and allowed a peer to acquire a split lock on `l0`).
+            let mut ram_gpas = [0u64; 4];
+            let mut ram_n = 0;
+            for &[_, entry] in &self.pages[..self.count] {
+                if entry & 3 == RAM {
+                    ram_gpas[ram_n] = entry & !3;
+                    ram_n += 1;
+                }
+            }
+            if ram_n != 0 {
+                split_wait(self.s, &ram_gpas[..ram_n]);
+                if self.log == 2
+                    && super::mapped_seq() != self.seq
+                    && self.pages[..self.count].iter().any(|e| e[1] & 3 == MAPPED)
+                {
+                    continue;
+                }
+            }
+            return Ok(());
+        }
     }
     fn read(&mut self, linear: u32, size: u8) -> u32 {
         if Self::single(linear, size) {
