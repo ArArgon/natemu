@@ -188,17 +188,54 @@ smoke per batch.
   - Protected S2 Decision baselines (`keep`): `guest-build` (`20261128-140537-6033`: `total_s = 14.486 s`, pass 1 `6.814 s`, pass 2 `5.343 s`, `cold_exits = 53`) and `desktop-kde-browser-profile` (`20261128-140614-72ce`: `boot 1 = 305.85 s`, `idle_desktop_s = 27.15 s`, `app-chromium-1 = 8.46 s`, `app-chromium-2 = 4.39 s`, `app-firefox-1 = 10.36 s`, `app-firefox-2 = 5.68 s`, `Speedometer = 2.75 ± 0.57`, `cpu_ns = 584.6 s`).
 - **Reviews:** `gpt-6.2-astra` via `codex exec` (final confirming reviews `514616ce` on `39970cc8` and `57ab5129` on `da3adf70` returned `APPROVE`, zero P0/P1 defects).
 
-### S2 One link rule (D3) — about 400 lines
+### S2 One link rule (D3) — done
 
-- **Work:** `link()`'s forms reduced to local (the `local` predicate, same region) and checked, with P1's PIC-alias and
-  STI-first restrictions kept; guarded links between pages and step 1d's plain global links off for shared-capable
-  blocks; `prune`/`suspend`/`relink` kept only where still needed.
-- **Tests:** K1's link programs rewritten to the rule (`relink-global-many`, `link-two-forms`, `guard-local`); caught
-  mutations: a plain global or guarded cross-page link left in; an alias-remap case; a PIC source entered at two aliases
-  with an absolute target; the existing held-event STI case.
-- **Decision run:** `guest-build` and the cold Chromium start against S2's immediate parent (S1's tip), so the link
-  rule's cost is not mixed with S1's and I4's changes. A cost beyond noise is either an
-  accepted trade-off (spec 1) or needs a design before S5 (a generation-aware guard, a supervisor code TLB).
+- **Work:** Unconditional D3 `LOCAL` + `CHECKED` linking with `STEP_RECORD` ordering across `store_regions >= 1`,
+  zero-store D3 parity, retired P1 relink mutations (`relink-mutations` `18/18` RED), and all S2 K1/unit checks
+  (`guard-local`, `link-two-forms`, `pic-abs-alias`, `guard-hits`, `link-check` rollover, `k1-full-links`);
+  guarded cross-page links and plain global links off for shared-capable blocks, keeping P1's PIC-alias and
+  STI-first restrictions.
+- **Commits (`p2-store`):** initial implementation `b0608974` (`b0608974e50273505d48f361686e28d969bb080b`),
+  Review #1 fixes `48956881` (`48956881facee09fa290baea6b715297dc589b9d`, final runtime/host code tip), Confirming
+  Review #2 test-only closure `172abbf8` (`172abbf8cd3ecf72b780ae0807106013e613010a`).
+- **Files:** `crates/abi/src/execution.rs`, `crates/host/src/execution.rs`, `crates/runtime/src/cache.rs`,
+  `crates/runtime/src/cache_s1.rs`, `crates/runtime/src/execution.rs`, `crates/runtime/src/execution/guard_stop.rs`,
+  `testkit/tests/test_layout.py`, `tests/system/family.toml`, `tests/system/run_k1.py`,
+  `tests/system/run_relink_mutations.py`, `tests/system/run_stop.py`.
+- **Negative-control RED runs:**
+  - Initial 7 §3.2 RED mutations (`b0608974`): `20261128-145702-51ec`, `20261128-145827-fca9`, `20261128-145955-ede1`,
+    `20261128-150127-238f`, `20261128-150329-bfad`, `20261128-150629-c065`, `20261128-150908-6550`.
+  - `48956881` rollover audit RED control: `20261128-163109-ff2f` (GREEN `20261128-162912-8219`;
+    `link-check-rollover` also passed in `20261128-164131-fda8`).
+  - `172abbf8` `link-two-forms` pre-PGE exclusivity RED control: `20261128-170816-cb53` (paired with
+    `classify_k1_result` negative-control checks for `relink-mutations`).
+- **Reviews:**
+  - Review #1 (`668f8b51`) on `b0608974`: found 9 P1 + 3 P2; all runtime/host items fixed in `48956881`.
+  - Confirming Review #2 (`a7d522d8`) on `b0608974..48956881`: closed 7 of 9 P1 findings (zero `crates/*` P0/P1
+    defects); remaining 2 test-harness P1 findings (#4 `relink-mutations`, #7 `link-two-forms`) closed and verified
+    in `172abbf8`.
+- **Tests (`tools/natemu-test`, `48956881` + `172abbf8`):**
+  - M3 Air (`48956881`): `tests/devices tests/fp` (`20261128-164807-a228`: `345 passed, 0 failed, 4 excluded`),
+    `tests/unit -k rust-afp` (`20261128-164932-a10a`: `5 passed, 0 failed, 238 skipped`).
+  - Rented M4 (`48956881`): `tests/faults tests/boot tests/programs tests/io` (`20261128-164810-948d`:
+    `8535 passed, 2 known-bug-passed, 0 failed`).
+  - M2 Max (`48956881`): `20261128-164740-640e` (`18348 passed, 887 skipped, 3 known-bug-passed, 1 failed` — only
+    `system/cpu-forms` 30s E1 contention timeout), followed at `172abbf8` by
+    `tests/system -k "relink-mutations or k1-c1 or link-two-forms or cpu-forms"` (`20261128-171418-7da9`:
+    `2518 passed, 0 failed`, including `relink-mutations` `18/18` red, `k1-c1`, `link-two-forms`, and standalone
+    `cpu-forms`).
+- **Mac mini M4 S2 Decision Run (measured at `b0608974`, whose production D3 hot path is unchanged in `48956881`/`172abbf8`):**
+  - `guest-build` (`20261128-155920-07d8` vs S1 `20261128-140537-6033`): `total_s = 16.584 s` vs `14.486 s`
+    (`+2.098 s`, `+14.5%`; pass 1 `7.644 s` vs `6.814 s`, pass 2 `6.181 s` vs `5.343 s`, `cold_exits = 0` vs `53`).
+  - `desktop-kde-browser-profile` (`20261128-160034-f2bc` vs S1 `20261128-140614-72ce`): `cpu_ns = 584.8 s` vs
+    `584.6 s` (`+0.2 s`, CPU-neutral); `boot 1 = 311.54 s` vs `305.85 s` (`+5.69 s`, `+1.9%`);
+    `idle_desktop_s = 31.15 s` vs `27.15 s` (`+4.00 s`); `app-chromium-1 = 8.45 s` (`8.46 s`),
+    `app-chromium-2 = 4.51 s` (`4.39 s`), `app-firefox-1 = 10.55 s` (`10.36 s`), `app-firefox-2 = 4.79 s` (`5.68 s`),
+    `app-chromium-3 = 7.67 s` (`7.78 s`), `Speedometer = 2.78 ± 0.59` (`2.75 ± 0.57`); breakdown shows `relink`
+    dropped `8.91 s -> 0.00 s` (`15.25M -> 0`), `tlb` `4.45 s -> 1.16 s`, `link` `40.19 s -> 36.86 s`, `patch`
+    `9.43 s -> 7.68 s`, offsetting `guest` `174.51 s -> 191.44 s` (`+16.93 s`).
+  - **Decision:** S2 Decision Run trade-off documented transparently; proceeding into **M3 S3** per this plan
+    (S3's TLB/global cleanup and S4a/S4b code store work will act directly on the warm-path dispatch overhead).
 
 ### S3 Per-vCPU state out of the records (shared-code plan chunk 6) — about 500 lines
 
