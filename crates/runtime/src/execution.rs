@@ -251,9 +251,14 @@ pub unsafe fn start() -> ! {
 
 /// Enters the block for `s.cpu.rip`, or steps its first instruction when a write killed it as it was placed.
 unsafe fn dispatch(s: &mut State) -> ! {
-    match unsafe { find(s) } {
-        Some((block, _)) => unsafe { enter(s, block) },
-        None => step(s),
+    loop {
+        match unsafe { find(s) } {
+            Some((block, _)) => {
+                let id = (block.flags & cache::STEP == 0).then(|| cache::id_of(block));
+                unsafe { try_enter(s, id) };
+            }
+            None => step(s),
+        }
     }
 }
 /// Borrow-safe `cache::lookup` wrapper using `WalkCache` for first/second fetch walks.
@@ -941,7 +946,8 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
             }
             None => {}
         }
-        enter(&mut s, cache::block_or_step(target_id.unwrap_or(u32::MAX)))
+        try_enter(&mut s, target_id);
+        dispatch(&mut s)
     }
 }
 
@@ -1110,7 +1116,10 @@ unsafe fn sys_commit(
     {
         cache::control().system_from[SYS_FAST] += 1;
     }
-    unsafe { enter(s, cache::block_by_id(target_id)) }
+    unsafe {
+        try_enter(s, Some(target_id));
+        dispatch(s)
+    }
 }
 /// Fast miss path (docs/restructure/fast-miss-plan.md): a dispatcher miss into a block that is current (or whose source pages the
 /// page record says are mapped as the block's, [`page_record::revalidated_from_record`]) is served from the exit's frame, as
@@ -1413,7 +1422,13 @@ unsafe fn after_system(
         s.stale_links += 1;
     }
     match found {
-        Some((target, _)) => unsafe { enter(&mut s, target) },
+        Some((target, _)) => {
+            let id = (target.flags & cache::STEP == 0).then(|| cache::id_of(target));
+            unsafe {
+                try_enter(&mut s, id);
+                dispatch(&mut s)
+            }
+        }
         None => step(&mut s),
     }
 }
@@ -2650,14 +2665,18 @@ fn io_checkpoint(s: &mut State) {
     }
 }
 
-/// Enters `block` from the bank: GPRs and PF/AF in their static registers, NZCV with C = !CF, the guest-state page in
+/// Enters `target_id` (`Some(id)` for a placed block in `META`, `None` for the step block) from the bank: GPRs and PF/AF in their static registers, NZCV with C = !CF, the guest-state page in
 /// x28 with its flag bytes (TF, IF, DF, IOPL, NT, AC, VIF, VIP, ID; RF and VM as 0) and the FS/GS bases (FEX's
 /// `fs_cached`/`gs_cached`, which every FS-/GS-prefixed access adds) written from the bank. The bases are rewritten at
 /// every entry, so a guest store into the page (the documented deviation) changes only what that vCPU's own prefixed
-/// accesses use until the next `enter`; the FS base is never read back, and the GS base (with IA32_KERNEL_GS_BASE, perf
+/// accesses use until the next `try_enter`; the FS base is never read back, and the GS base (with IA32_KERNEL_GS_BASE, perf
 /// chunk 17) only after CPL-0 code, whose inline SWAPGS exchanges them ([`bank`]), so a CPL-0 store into either acts as
 /// SWAPGS's writes would.
-unsafe fn enter(s: &mut State, block: &Block) -> ! {
+///
+/// Under `io-test-hooks`, returns without entering EL0 if [`guard_stop::entry`] retired the target block so the caller
+/// can re-dispatch or step.
+#[inline(never)]
+unsafe fn try_enter(s: &mut State, target_id: Option<u32>) {
     crate::perf::enter(crate::perf::ENTER);
     uncached_end(s);
     served(s);
@@ -2672,11 +2691,14 @@ unsafe fn enter(s: &mut State, block: &Block) -> ! {
     // instead ([`interrupted`]): the shadow ends here, exactly.
     let saved_shadows = (s.cpu.mov_ss, s.sti_shadow);
     let shadowed = s.cpu.mov_ss != 0 || s.sti_shadow != 0;
-    s.shadow_entry = if shadowed {
-        cache::code_of(block).entry()
-    } else {
-        0
+    let (is_step, code_id, mut pc) = {
+        let block = cache::block_or_step(target_id.unwrap_or(u32::MAX));
+        let is_step = block.flags & cache::STEP != 0;
+        let code = cache::code_of(block);
+        let code_id = (!is_step).then(|| cache::id_of(code));
+        (is_step, code_id, code.entry())
     };
+    s.shadow_entry = if shadowed { pc } else { 0 };
     (s.cpu.mov_ss, s.sti_shadow) = (0, 0);
     for (at, value) in frame::flag_bytes(s.cpu.rflags) {
         // SAFETY: the frame page is mapped EL1 read/write at FRAME_VA; `at` lies inside it.
@@ -2791,35 +2813,36 @@ unsafe fn enter(s: &mut State, block: &Block) -> ! {
     f.x[28] = cache::control().guest_state_va;
     // PIC study: a shared translation's instance is entered at its translation's body: its page base is written here, the
     // slot's only writer but the code's own full entry (`pic::STORE_BASE`).
-    let is_step = block.flags & cache::STEP != 0;
-    let block_id = (!is_step).then(|| cache::id_of(block));
-    let code_id = (!is_step).then(|| cache::id_of(cache::code_of(block)));
-    let mut pc = cache::code_of(block).entry();
     #[cfg(feature = "io-test-hooks")]
-    if let Some(test_entry) = guard_stop::entry(s, f, code_id) {
-        pc = test_entry;
-    }
-    let _ = saved_shadows;
-    let block = match block_id {
-        Some(id) => cache::block_by_id(id),
-        None => block,
-    };
-    let code = match code_id {
-        Some(id) => cache::block_by_id(id),
-        None => cache::code_of(block),
-    };
-    if block_id.is_some()
-        && (cache::state_acquire(block) & (cache::BLOCK_READY | cache::BLOCK_DEAD)
-            != cache::BLOCK_READY
-            || block.flags & cache::DEAD != 0
-            || cache::state_acquire(code) & (cache::BLOCK_READY | cache::BLOCK_DEAD)
-                != cache::BLOCK_READY
-            || code.flags & cache::DEAD != 0)
     {
-        s.shadow_entry = 0;
-        (s.cpu.mov_ss, s.sti_shadow) = saved_shadows;
-        unsafe { dispatch(s) };
+        if let Some(test_entry) = guard_stop::entry(s, f, code_id) {
+            pc = test_entry;
+        }
+        if let Some(id) = target_id {
+            let block = cache::block_by_id(id);
+            let code = match code_id {
+                Some(cid) => cache::block_by_id(cid),
+                None => cache::code_of(block),
+            };
+            if cache::state_acquire(block) & (cache::BLOCK_READY | cache::BLOCK_DEAD)
+                != cache::BLOCK_READY
+                || block.flags & cache::DEAD != 0
+                || cache::state_acquire(code) & (cache::BLOCK_READY | cache::BLOCK_DEAD)
+                    != cache::BLOCK_READY
+                || code.flags & cache::DEAD != 0
+            {
+                s.shadow_entry = 0;
+                (s.cpu.mov_ss, s.sti_shadow) = saved_shadows;
+                return;
+            }
+        }
     }
+    #[cfg(not(feature = "io-test-hooks"))]
+    let _ = saved_shadows;
+    let code = match code_id {
+        Some(cid) => cache::block_by_id(cid),
+        None => cache::code_of(cache::block_or_step(target_id.unwrap_or(u32::MAX))),
+    };
     if code.flags & cache::PIC != 0 {
         let (pic_test, stop_test) = {
             let c = cache::control();
@@ -2895,7 +2918,7 @@ unsafe fn enter(s: &mut State, block: &Block) -> ! {
         && s.shadow_entry == 0
         && s.stop_wanted == 0
         && cache::control().pic_test == 0
-        && block.flags & cache::STEP == 0
+        && !is_step
         && s.cpu.rflags & RFLAGS_RF == 0
     {
         if let Some(at) = cache::store_test_entry(s.cpu.rip, code.rip, u64::from(code.flags), s.blocks) {
@@ -3698,7 +3721,10 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring:
         // The step block is entered again (see [`stopped`]).
         if b.flags & cache::STEP != 0 {
             take_invalidations(&mut s);
-            unsafe { enter(&mut s, b) }
+            unsafe {
+                try_enter(&mut s, None);
+                dispatch(&mut s)
+            }
         }
         unsafe { dispatch(&mut s) }
     }
@@ -4751,7 +4777,11 @@ fn step(s: &mut State) -> ! {
             Reply::Fault(fault) => {
                 deliver(s, Event::Exception(fault));
                 match unsafe { find(s) } {
-                    Some((block, _)) => unsafe { enter(s, block) },
+                    Some((block, _)) => {
+                        let id = (block.flags & cache::STEP == 0).then(|| cache::id_of(block));
+                        unsafe { try_enter(s, id) };
+                        continue;
+                    }
                     None => continue,
                 }
             }
@@ -4765,7 +4795,11 @@ fn step(s: &mut State) -> ! {
                 }
                 // (In this loop, not through `dispatch`, which would recurse into `step`: `None` steps the next instruction.)
                 match unsafe { find(s) } {
-                    Some((block, _)) => unsafe { enter(s, block) },
+                    Some((block, _)) => {
+                        let id = (block.flags & cache::STEP == 0).then(|| cache::id_of(block));
+                        unsafe { try_enter(s, id) };
+                        continue;
+                    }
                     None => continue,
                 }
             }
@@ -4780,7 +4814,10 @@ fn step(s: &mut State) -> ! {
             s.dispatch_exit,
             s.rep_exits,
         ) {
-            Some(block) => unsafe { enter(s, block) },
+            Some(_) => unsafe {
+                try_enter(s, None);
+                unreachable!()
+            },
             None => halt(s, stop::BAD_REPLY),
         }
     }

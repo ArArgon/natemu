@@ -17,7 +17,7 @@ class SlotWriters(unittest.TestCase):
                 if m.group(1).startswith('write'):
                     fn = re.findall(r'\nunsafe fn (\w+)|\nfn (\w+)', text[:m.start()])[-1]
                     writes.append((f.name, ''.join(fn)))
-        self.assertEqual(writes, [('execution.rs', 'enter')])
+        self.assertEqual(writes, [('execution.rs', 'try_enter')])
 
     def test_store_base_only_from_the_rewrite(self):
         code = lambda f: '\n'.join(l for l in f.read_text().splitlines() if not l.strip().startswith('//'))

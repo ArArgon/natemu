@@ -55,7 +55,7 @@ STACK_SWITCHES = {'private_start': {('mov sp, x9', 'EXCEPTION_STACK_TOP'), ('msr
 R = 'natemu_runtime::execution::'
 # A spurious IRQ or sample returns through resume_interrupted. An ordinary doorbell resumes from the captured
 # frame in its resume closure; a fallback or scheduled test step uses step_from_frame.
-ERET_CALLERS = {'enter_allocated', R + 'enter', R + 'resume', R + 'resume_interrupted',
+ERET_CALLERS = {'enter_allocated', R + 'try_enter', R + 'resume', R + 'resume_interrupted',
                 R + 'doorbell::{closure#2}', R + 'step_from_frame', R + 'miss_fast'}
 # A nested gate entry's path to its halt: the gate's chain, then the calls its last function makes before halting.
 NESTED = {'exception_capture': (['finish', R + 'returned', R + 'resident_fault'], [R + 'load', R + 'halt'])}
