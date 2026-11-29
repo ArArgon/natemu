@@ -12,7 +12,7 @@ The result of each is `red` (the programs failed, as required), `GREEN` (they pa
 build modes) must be green first (`--only baseline,baseline-lc`). A mutation marked `lc` runs on a `link-check` resident. Exit status 1 when any
 mutation is not red."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import argparse, json, os, pathlib, shutil, subprocess, sys
+import argparse, json, os, pathlib, re, shutil, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 CACHE = 'crates/runtime/src/cache.rs'
@@ -98,6 +98,99 @@ def build_resident(src_root, target, features):
     return sh(cmd, cwd=src_root, env=dict(os.environ, CARGO_TARGET_DIR=str(target)))
 
 
+_SIGNAL_DEATH_RE = re.compile(r'\bsignal:\s*\d+')
+_CHECK_LINKS_FAIL_RE = re.compile(r'\bcheck_links\b(?!\s+ok\b)')
+_RUNTIME_AUDIT_RE = re.compile(
+    r'\b(?:LINK_CHECK|link_check|LINK AUDIT|link_audit|link audit|BAD_LINK|bad_link|check_no_dead_links|ABORT|GUARD|unknown_abort|guard_stop)\b'
+    r'|natemu: resident stop (?:3|9|65)\b'
+)
+_HOST_CHECK_LINKS_RE = re.compile(
+    r'D3 link audit failed:'
+    r'|\blive link records for \d+ linked points\b'
+    r'|\bsuspended record \d+ (?:names invalid source id|into the block at )'
+    r'|\boutbound slot \d+ is broken at record \d+'
+    r'|\binbound list is broken at record \d+'
+    r'|\brecords in outbound slots, \d+ live links\b'
+    r'|\brecords on inbound lists, \d+ unchecked links\b'
+    r'|\brecord \d+ names (?:a dead block|invalid target id)\b'
+    r'|\b(?:checked|unchecked) record \d+ lies (?:before|at or after) links_local\b'
+    r'|\blink segment ends \[.*\] are not in order\b'
+    r'|\bthe guard stub of the block at '
+    r'|\blink point 0x[0-9a-fA-F]+ of the block at '
+    r'|\bD3 (?:link|local|PIC local|non-PIC local) record \d+'
+    r'|\blocal record \d+ from non-PIC block at '
+    r'|\brecord \d+ \((?:CR3 segment|TLB segment|local|non-local)\) into the block at '
+)
+
+
+def _is_driver_or_signal_error(text):
+    return (
+        'driver exit ' in text
+        or bool(_SIGNAL_DEATH_RE.search(text))
+        or 'SIGKILL' in text
+        or text.endswith(': no output')
+    )
+
+
+def _has_audit_diagnostic(text):
+    return bool(
+        _RUNTIME_AUDIT_RE.search(text)
+        or _CHECK_LINKS_FAIL_RE.search(text)
+        or _HOST_CHECK_LINKS_RE.search(text)
+    )
+
+
+def _has_guest_stats(stats):
+    if isinstance(stats, list):
+        return bool(stats)
+    if isinstance(stats, dict):
+        return any(bool(v) for v in stats.values())
+    return False
+
+
+def _has_genuine_k1_failure(k1_data):
+    if not isinstance(k1_data, dict):
+        return False
+    failures = k1_data.get('failures')
+    if not failures:
+        return False
+    report = k1_data.get('report')
+    if isinstance(report, list) and report:
+        for entry in report:
+            if not isinstance(entry, dict):
+                continue
+            problems = entry.get('problems') or []
+            if not problems:
+                continue
+            if _has_guest_stats(entry.get('stats')) and any(not _is_driver_or_signal_error(str(p)) for p in problems):
+                return True
+        return False
+    return any(not _is_driver_or_signal_error(str(f)) for f in failures)
+
+
+def classify_k1_result(returncode, stdout, stderr, k1_data):
+    """Classify a `run_k1.py` outcome as GREEN, red, or error (distinguishing real K1 / link-audit failures from driver/signal crashes)."""
+    if returncode == 0:
+        return 'GREEN'
+    combined = (stdout or '') + '\n' + (stderr or '')
+    harness_markers = (
+        'Traceback (most recent call last):',
+        'TimeoutExpired',
+        'timed out',
+        'driver exit timeout',
+        'killed after ',
+        'OSError',
+        'No such file',
+        'SIGKILL',
+        'driver exit -',
+    )
+    if any(m in combined for m in harness_markers) or _SIGNAL_DEATH_RE.search(combined):
+        return 'error: ' + combined[-600:]
+    if _has_audit_diagnostic(combined) or _has_genuine_k1_failure(k1_data):
+        return 'red'
+    return 'error: nonzero exit without genuine K1 failure: ' + combined[-600:]
+
+
 def run_one(name, a, src_root, target_base, base_host):
     edits, programs, lc = MUTATIONS[name] if name not in BASELINES else ([], a.baseline, BASELINES[name])
     saved = {}
@@ -148,25 +241,7 @@ def run_one(name, a, src_root, target_base, base_host):
             if not stores or any(s != 0 for s in stores):
                 return f'RED (baseline store_regions != 0 under --store-off: {stores})'
             return 'green'
-        if r.returncode == 0:
-            return 'GREEN'
-        combined = r.stdout + '\n' + r.stderr
-        harness_markers = (
-            'Traceback (most recent call last):',
-            'TimeoutExpired',
-            'timed out',
-            'driver exit timeout',
-            'killed after ',
-            'OSError',
-            'No such file',
-            'driver exit -9',
-        )
-        if any(m in combined for m in harness_markers):
-            return 'error: ' + combined[-600:]
-        genuine_markers = ('FAIL ', '"problems": [', 'bad_link', 'link_check', 'BAD_LINK', 'LINK_CHECK', 'halted', 'stopped ', 'failed')
-        if k1_data and k1_data.get('failures') and any(m in r.stdout for m in genuine_markers):
-            return 'red'
-        return 'error: nonzero exit without genuine K1 failure: ' + combined[-600:]
+        return classify_k1_result(r.returncode, r.stdout, r.stderr, k1_data)
     finally:
         for path, text in saved.items():
             (src_root / path).write_text(text)

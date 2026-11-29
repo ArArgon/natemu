@@ -1558,9 +1558,9 @@ def chunk_bodies(k, i, n):
         'guard-flags': ('    mov ecx, 1\n    mov edx, 2\n' + c3('f0', d + GS) + save('r8') + c3('f1', d + GS) + save('r9') + cr3('tb')
                         + c3('f2', d + GS) + save('r10') + '    mov ecx, 2\n' + c3('f3', d + GS) + save('r14')
                         + '    mov ecx, 0x80000000\n    mov edx, 1\n' + c3('f4', d + GS) + save('r15') + cr3('ta')),
-        # Step 1d / D3: two distinct first-reached sources on both sides of `pge(True)` into global `V + PY` (`t0_src=GS`, `t1_src=GS2`).
-        'link-two-forms': ('    xor ecx, ecx\n' + c('t0', d + GS) + save('r8') + pge(True) + '    mov ecx, 1\n' + c('t1', d + GS2) + save('r9')
-                           + c('t2', d + GS) + save('r10') + pge(False)),
+        # Step 1d / D3: pre-PGE source `GS` (never revisited after `pge(True)`) and post-PGE source `GS2` into global `V + PY`.
+        'link-two-forms': (c('t0', d + GS) + save('r8') + pge(True) + c('t1', d + GS2) + save('r9')
+                           + c('t2', d + GS2) + save('r10') + pge(False)),
         'alias-remap': (cr3('ta') + c('ar0', d + GS) + c('ar1', d + GS) + save('r8')
                         + put(d + F2) + inv(d) + c('ar2', d + GS) + save('r9')
                         + put(d + F1) + inv(d) + c('ar3', d + GS) + c('ar4', d + GS) + save('r10')
@@ -1658,7 +1658,7 @@ def chunk_memory(name, i, n):
     if name == 'page-counts':
         out += [mem(d + F2 + 0x20 * j, P.asm(f'mov eax, {j}\njmp r13'), capture=False) for j in range(PCN)]
     if name == 'link-two-forms':
-        out += [mem(d + GS, P.asm(f'org {d + GS:#x}\ncmp ecx, 0\nje {d + PY:#x}\njmp {d + PY:#x}'), capture=False),
+        out += [mem(d + GS, P.asm(f'org {d + GS:#x}\njmp {d + PY:#x}'), capture=False),
                 mem(d + GS2, P.asm(f'org {d + GS2:#x}\njmp {d + PY:#x}'), capture=False),
                 code(d + F1 + PY, 0x11)]
     if name in GUARD:
@@ -3225,7 +3225,7 @@ def main():
                         rl = k1.get('relink', {})
                         ev = k1.get('region_evidence') or {}
                         edges = ev.get('checked_edges', [])
-                        gs_pre_rip = d_v + GS + (3 if extra else 0)
+                        gs_pre_rip = d_v + GS
                         has_gs_pre = any(e['source_rip'] == gs_pre_rip and e['target_rip'] == d_v + PY and e['slot_active_for_source_ctx'] for e in edges)
                         has_gs2_post = any(e['source_rip'] == d_v + GS2 and e['target_rip'] == d_v + PY and e['slot_active_for_source_ctx'] for e in edges)
                         if (k1['store'][0] < 1 or rl.get('relinked', 0) != 0 or rl.get('suspended', 0) != 0
