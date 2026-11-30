@@ -1354,7 +1354,7 @@ pub fn has_lookup_candidate(rip: u64, gpa0: u64, context: u64) -> bool {
             && b.context == context
     };
     if shared_table()
-        .find(natemu_abi::fkeys::hash(gpa0, rip, context), |id| {
+        .find(crate::cache_s1::store_key(gpa0, rip, context, owner), |id| {
             if matches(id) {
                 natemu_abi::shared::Probe::Match
             } else {
@@ -1437,7 +1437,7 @@ pub fn lookup_peek(
     let gw = gen_wrapped();
     let owner = only_owner();
     let mut matched_f1 = None;
-    let found = shared_table().find(natemu_abi::fkeys::hash(gpa0, rip, context), |cand_id| {
+    let found = shared_table().find(crate::cache_s1::store_key(gpa0, rip, context, owner), |cand_id| {
         let src_gpa1 = {
             let b = block_by_id(cand_id);
             let st = state_acquire(b);

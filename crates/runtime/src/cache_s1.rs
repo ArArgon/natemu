@@ -14,6 +14,22 @@ use natemu_abi::{
     shared::{Probe, Published, Table},
 };
 
+/// S4a perf plan (2): the salt of owner `owner`'s keys in the shared L2 (0 for `None`: the zero-store table's keys, and
+/// a key any vCPU may find). It moves both the home slot (low bits) and the tag (top bits), so a lookup passes over a
+/// peer's copy of the same block on the tag compare, without reading the peer's record.
+pub const fn owner_salt(owner: Option<u32>) -> u64 {
+    match owner {
+        None => 0,
+        Some(v) => (v as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+    }
+}
+/// S4a perf plan (2): the shared L2's key of `(gpa0, rip, context)` for `owner` (`only_owner()`: `Some` while blocks
+/// are owner-only). Every find and publication of the L2 goes through it; the probes' owner checks still guard tag
+/// collisions.
+pub fn store_key(gpa0: u64, rip: u64, context: u64, owner: Option<u32>) -> u64 {
+    fkeys::hash(gpa0, rip, context) ^ owner_salt(owner)
+}
+
 /// Result of resolving a candidate block's mapping in `find_executable` / `execute_match`.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -535,7 +551,7 @@ pub fn find_template_owned<'a>(
 ) -> (Option<u32>, bool) {
     let mut best_abs = None;
     let mut saw_wrong_page1 = false;
-    let found = table.find(fkeys::hash(gpa0, rip, context), |cand_id| {
+    let found = table.find(store_key(gpa0, rip, context, only_owner), |cand_id| {
         template_match_owned(
             &block_by_id,
             cand_id,
@@ -615,7 +631,7 @@ pub fn find_executable_owned<'a>(
     let mut matched_walked = 0u32;
     let mut remapped = false;
     let mut bail = false;
-    let found = table.find(fkeys::hash(gpa0, rip, context), |cand_id| {
+    let found = table.find(store_key(gpa0, rip, context, only_owner), |cand_id| {
         match execute_match_owned(
             &block_by_id,
             cand_id,
@@ -752,7 +768,7 @@ pub fn publish_record_capped<'a>(
             retire(new_id);
             return PublishOutcome::Stale;
         }
-        fkeys::hash(b.source_gpa[0], b.rip, b.context)
+        store_key(b.source_gpa[0], b.rip, b.context, only_owner.map(|_| b.owner))
     };
     on_commit();
     // SAFETY: `new_id` is owned by the current arena, `now_epoch == placed_epoch`, and no `&Block` borrow is live.
