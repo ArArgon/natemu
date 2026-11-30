@@ -636,6 +636,16 @@ reproduction defects block.
   `guest-build` 1v +0.7%, plain desktop rows -1 to -8% but boot 1 +2.3% (inside the plain case's ±5 s), `speedometer-natemu`
   3.19 → 3.18. No gain where it was aimed and a loss on the process-heavy case: **not kept**.
 
+- **A/B 5: `u6-guard` @`8b1de40b`** (a guard stub for position-independent translations that takes the page from x0,
+  so their L1 entries outlive CR3 loads and links into them are guarded-direct; `NATEMU_GTLB` removed; Mac mini M4, runs in
+  `~/natemu-u6pic`), against A/B 3: `speedometer-natemu` 3.19 → 3.50 (+10%; the same day's `main` 3.24-3.34);
+  perf desktop boot 1 262.0 → 239.3 s, `guest` 167.3 → 152.6, `lookup` 31.4 → 19.0 vCPU-s, `l1_emptied.cr3` 78.2M → 2.4M,
+  `adoption_refills` 81.7M → 35.6M, checked links 1.78M → 1.17M; plain desktop level with A/B 3 (boot 1 236.4 s, -15%
+  against the same day's `main` repeat). The first single runs read `guest-hackbench`/`guest-locks` 4v +9%; two
+  interleaved repeats of each build (runs `20261130-080017-ae40` … `-080142-f9f4`) put both inside the prototype's
+  spread (`hackbench` passes 3.16-3.62 against 3.17-3.76 s, `locks` 7.38-7.70 against 6.16-7.66 s): the prototype's
+  4-vCPU lock and switch cases spread far wider than `main`'s. **Kept.**
+
 ### U7 Land
 
 - **Work:** section 9's full mutation set; the gate at the exact commit (a mosaic allowed); the scorecard against `main`
