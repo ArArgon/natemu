@@ -36,7 +36,9 @@ Cases (vCPU 0 is the writer or coordinator; the others are readers):
   word each round and B's immediate every eighth: the storm's oracle. `base` at CPL 0 (checked links); `user` with the
   readers at CPL 3 (guarded links, and guard misses into the killed B); `wrap` as `user` with B's page preset to
   generation 0xFFFC before anyone executes from it (`--s3b-test gen-preset`, io-test-hooks build): its low 16 bits wrap
-  at the fourth kill.
+  at the fourth kill. `pic` (U6) as `user` with A's and B's frames mapped at two more places and the readers calling A
+  at those two in turn: the second place makes position-independent translations of A and B, A's link to B is a
+  guarded one into B's translation (its stub takes the page from x0), and the kills leave dead stubs of both kinds.
 - `xas-link`: every vCPU has its own CR3; S (`jmp T`, T on the next page) maps the same frame in every space, T's page
   another frame per vCPU (`mov eax, 0x5000 + v; ret`): each vCPU calls S K times and gets its own T every time. `base`
   at CPL 0 (checked links), `user` at CPL 3 (guarded).
@@ -108,7 +110,7 @@ GPR = ('rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi', 'r8', 'r9', 'r10'
 
 CASES = {'xsmc-storm': ('direct', 'in-page', 'checked', 'guarded', 'computed', 'crossing', 'ram-alias', 'dma', 'one-region'),
          'herd': ('base',), 'link-peer': ('base',), 'spec-mix': ('base',), 'bp-adopt': ('base',),
-         'guard-xkill': ('base', 'user', 'wrap'), 'xas-link': ('base', 'user'), 'gtlb': ('base', 'large'), 'spin-link': ('base',)}
+         'guard-xkill': ('base', 'user', 'wrap', 'pic'), 'xas-link': ('base', 'user'), 'gtlb': ('base', 'large'), 'spin-link': ('base',)}
 
 
 def gate(addr, dpl=0):
@@ -565,8 +567,16 @@ def guard_xkill(n, variant, mutate):
     w += wait_readers(n) + loop + stale
     w += ipi_handshake(n) + f'{call}\n    mov r13d, eax\n' + wait_readers(n, DONE) + (f'    mov qword [{SIG:#x}], 2\n' if variant == 'wrap' else '')
     gate_go = wait_eq(GO, 1) if variant == 'wrap' else ''
+    cr3 = None
     if variant == 'base':
         readers, mem = [gate_go + reader(v, call, IMMB) for v in range(1, n)], []
+    elif variant == 'pic':
+        # A and B at HI and at HI + 0x10000 too (every vCPU's tables alike): the readers call A there, one place and
+        # the other in turn (r8 counts their calls).
+        mem, cr3 = tables(n, lambda v: {0: PA, 1: PB, 16: PA, 17: PB})
+        alias = f'    mov rdx, {HI:#x}\n    mov rax, r8\n    and eax, 1\n    shl rax, 16\n    add rdx, rax\n    call rdx'
+        users = [user_body(v, reader(v, alias, IMMB)) for v in range(1, n)]
+        readers, mem = [b for _, b in users], mem + [x for m, _ in users for x in m]
     else:   # readers at CPL 3: guard A's links (user context, non-global leaves)
         users = [user_body(v, gate_go + reader(v, call, IMMB)) for v in range(1, n)]
         readers, mem = [b for _, b in users], [x for m, _ in users for x in m]
@@ -584,12 +594,18 @@ def guard_xkill(n, variant, mutate):
         return p
     if variant == 'base':   # (CPL 0: no guarded link anywhere)
         counters = [('unified', 'links_checked', '>=', 1), ('unified', 'links_guarded', '<=', 0)]
+    elif variant == 'pic':
+        counters = [('unified', 'links_guarded_pic', '>=', 1), ('unified', 'guard_misses_pic', '>=', 1),
+                    ('unified', 'guard_miss_dead', '>=', 1)] if n > 1 else []
     else:
         counters = [('unified', 'links_guarded', '>=', 1), ('unified', 'guard_miss_dead', '>=', 1)] if n > 1 else []
     if variant == 'wrap':
         counters += [('unified', 'gen16_wraps', '>=', 1), ('unified', 'resets.wrap', '>=', 1)]
-    return [dict(tag=variant, bodies=[w] + readers, funcs=funcs, memory=mem, env={'NATEMU_PIC': 'off'}, shape=False, s3b=s3b,
-                 judge=judge, counters=counters)]
+    run = dict(tag=variant, bodies=[w] + readers, funcs=funcs, memory=mem, env={'NATEMU_PIC': 'off'}, shape=False, s3b=s3b,
+               judge=judge, counters=counters)
+    if variant == 'pic':   # (position-independent translations on: the default)
+        run.update(cr3=cr3, env={})
+    return [run]
 
 
 def xas_link(n, variant, mutate):
