@@ -646,6 +646,16 @@ reproduction defects block.
   spread (`hackbench` passes 3.16-3.62 against 3.17-3.76 s, `locks` 7.38-7.70 against 6.16-7.66 s): the prototype's
   4-vCPU lock and switch cases spread far wider than `main`'s. **Kept.**
 
+- **A/B 6: `u6-locks` @`fe773977`** (A1's L1 half in a shared store: in low-CR3-rate periods a vCPU's L1 entries of
+  user guarded blocks enter the body, listed and emptied like an unguarded entry; per vCPU, no shared word; record
+  [u6-locks.md](u6-locks.md)). Mac mini M4, interleaved against `8b1de40b` (same code as `8c2ae5c4`), runs
+  `20261130-083311-badb` … `-083636-873c` in `~/natemu-u6pic` / `~/natemu-u6lk`: `guest-locks` 4v passes 7.36/7.41,
+  6.37/7.35 → 6.56/6.45, 6.59/6.64 s (about -8%, and a much tighter spread); `guest-hackbench` 4v 3.39/3.37, 3.44/3.48
+  → 3.72/3.27, 3.28/3.32 s (level); `guest-locks` 1v 3.74/3.73 → 3.65/3.53 s; `guest-build` 1v 7.035/5.649 →
+  6.861/5.581 s; `speedometer-natemu` 3.46 (3.50 before, within its spread). **Kept.** The guard stub's other half
+  (a falling-through check in place of the stub) was bounded by an unsound build at about 1 ns of the round and is not
+  built; what remains of `guest-locks` against `main` is per system call and more guest thread switches.
+
 ### U7 Land
 
 - **Work:** section 9's full mutation set; the gate at the exact commit (a mosaic allowed); the scorecard against `main`
