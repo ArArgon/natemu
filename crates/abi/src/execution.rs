@@ -32,7 +32,8 @@ use crate::{
 /// ([`cache::guard_words`], [`cache::ctlb_entry`], `GUARD_LEAD` 64).
 /// 45: U3: each vCPU's stop RIP and host fences published beside `synced` ([`cache::store::limits_at`]).
 /// 46: `Block::adopters`, `Unified::adoption_refills`.
-pub const MODE: u64 = 46;
+/// 47: U6: `Control::sys_current`.
+pub const MODE: u64 = 47;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -2013,7 +2014,19 @@ pub mod cache {
         /// Why this vCPU's next cache reset comes: [`unified::RESETS`]' index + 1, or 0, the host's request (nothing
         /// named another: a full span names its own, in [`Control::full`]'s order); 0 again after each reset.
         pub reset_cause: u64,
+        /// U6: the system-call decodes `sys_fast` last validated ([`SYS_CURRENT`] entries, indexed by
+        /// [`sys_current_slot`]): `[RIP, code context, record id (0: empty), global (1) or not, TLB stamp, INVLPG
+        /// serial, drain serial, flush generation]`, the last four as they were when the decode was looked up and
+        /// admitted. The TLB stamp is `global_epoch` for a decode fetched through a global leaf (it outlives CR3 loads)
+        /// and `epoch` otherwise. An entry whose four stamps are the current ones is a decode in use under a
+        /// translation nothing has invalidated since: no flush, CR3 load (non-global), INVLPG, #PF or drain of this
+        /// vCPU's invalidations.
+        pub sys_current: [[u64; 8]; SYS_CURRENT],
         pub unified: Unified,
+    }
+    pub const SYS_CURRENT: usize = 8;
+    pub const fn sys_current_slot(rip: u64) -> usize {
+        ((rip ^ rip >> 12) as usize) & (SYS_CURRENT - 1)
     }
     /// U2/U3's counters (docs/restructure/u2-u3-impl.md section 6), per vCPU; the host reports their sums under
     /// `unified`, every field always.
@@ -8011,7 +8024,7 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 46);
+        assert_eq!(MODE, 47);
         assert_eq!(cache::SPLIT_GEN_LEN, 256);
         assert_eq!(cache::SPLIT_GEN, cache::HOST_AWAY + cache::MAX_VCPUS * 8);
         assert_eq!(cache::SPLIT_GEN % 8, 0);

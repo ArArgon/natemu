@@ -478,9 +478,16 @@ fn interp_block_by_id(id: u32) -> &'static Block {
     unsafe { &*interp_block_ptr_by_id(id) }
 }
 fn shared_table() -> natemu_abi::shared::Table<'static> {
-    let h = unsafe { &*store_header() };
-    let l2_slots = h.l2_slots as usize;
-    let window = (h.l2_window as usize).min(l2_slots);
+    // U6: the slot count and the probe window never change after the host's `prepare`: read once into `Control`, so a
+    // lookup does not load the header line that every publication writes (`l2_live`).
+    let (l2_slots, window) = {
+        let c = control();
+        if c.table_slots == 0 {
+            let h = unsafe { &*store_header() };
+            (c.table_slots, c.table_window) = (h.l2_slots, h.l2_window.min(h.l2_slots));
+        }
+        (c.table_slots as usize, c.table_window as usize)
+    };
     let slots = unsafe {
         core::slice::from_raw_parts((area::store::LOOKUP_VA + store_layout().l2_offset()) as *const AtomicU64, l2_slots)
     };
@@ -1282,6 +1289,10 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
             } else {
                 adopters.fetch_or(bit, SeqCst);
                 control().unified.adoptions += 1;
+                // U6: this vCPU's remap index learns a peer's block once, here, as it learns its own at publication.
+                if flags & (TRANSLATION | area::INTERPRETED | STEP) == 0 {
+                    remap_record(block_by_id(id), id);
+                }
             }
         }
         let pages_cap = pages();
@@ -1509,6 +1520,10 @@ pub fn lookup(
     // U2 (D11): a record compiled for an x87 guess whose test fired on this vCPU is passed over, so the probe reaches
     // the copy compiled without one.
     let mut mapped = |snap: &BlockSnapshot| if spec_admits(snap.spec, snap.rip) { mapped(snap) } else { Mapped::No };
+    // U6: the wrap latch is read once a lookup. What is found here is a hint: every caller admits it before use
+    // (`admit` reads the generations and then the latch, after this vCPU's marks), so a latch set during the probe is
+    // seen there. The latch's header line is one every direct link writes (`direct_links`).
+    let latch = gen_wrapped();
     let (found, remapped) = crate::cache_s1::find_executable(
         &shared_table(),
         block_by_id,
@@ -1516,7 +1531,7 @@ pub fn lookup(
         gpa0,
         context,
         page_gens(),
-        &gen_wrapped,
+        &|| latch,
         &mut mapped,
     )?;
     if remapped || (found.is_none() && count_remap && remap_check(rip, context, gpa0)) {
@@ -1529,10 +1544,68 @@ pub fn lookup(
     control().revalidated += 1;
     #[cfg(feature = "page-study")]
     crate::execution::page_study::block_end(b, matched_walked);
-    remap_record(b, id);
+    // U6: no `remap_record` here (54 ns of every hit for the diagnostic count `Control::remapped`): a block is
+    // recorded when this vCPU publishes it ([`publish`]'s winner) and when it first adopts a peer's ([`fill_l1`]).
+    let _ = id;
     Ok(Some((b, matched_walked)))
 }
 
+/// U6 ([`Control::sys_current`]): the stamps a system-call decode's entry carries, as they are now.
+fn sys_current_stamps(global: bool, generation: u64) -> [u64; 4] {
+    let c = control();
+    [if global { c.global_epoch } else { c.epoch }, c.invlpg_serial, c.drain_serial, generation]
+}
+/// U6: the system-call decode `sys_fast` validated for (`rip`, `context`) and may use again with no lookup: nothing
+/// since has flushed the cache (`generation`, the vCPU's), loaded CR3 (a non-global decode), invalidated a page or
+/// drained an invalidation of this vCPU. The caller still declines on a posted invalidation or a barrier
+/// ([`pending_or_barrier`]), as it does after a lookup.
+pub fn sys_current(rip: u64, context: u64, generation: u64) -> Option<&'static Block> {
+    let e = control().sys_current[area::sys_current_slot(rip)];
+    if e[2] == 0 || e[0] != rip || e[1] != context || e[4..8] != sys_current_stamps(e[3] != 0, generation) {
+        return None;
+    }
+    Some(block_by_id(e[2] as u32))
+}
+/// U6: `b`, the decode at (`rip`, `context`) that a lookup just found and `admit` admitted, fetched through a global
+/// leaf or not, is remembered for [`sys_current`].
+pub fn sys_current_note(rip: u64, context: u64, b: &Block, global: bool, generation: u64) {
+    let stamps = sys_current_stamps(global, generation);
+    control().sys_current[area::sys_current_slot(rip)] =
+        [rip, context, u64::from(id_of(b)), u64::from(global), stamps[0], stamps[1], stamps[2], stamps[3]];
+}
+/// U6: the block the dispatcher's L1 holds for `rip` in the current table (the one [`select_l1`] just chose for
+/// `context`), when generated code would enter it from a computed exit: its entry is there (so `admit` admitted it for
+/// this vCPU and nothing has drained it, and no TLB event or INVLPG has emptied it), and, for an entry into a guard
+/// stub, the code TLB holds its page with the block's frame and generation (the stub's own test: such an entry
+/// outlives CR3 loads, the code TLB does not). The resident may then enter the block's body as the stub would.
+pub fn l1_current(rip: u64, context: u64) -> Option<u32> {
+    let c = control();
+    let t = c.l1_table as usize;
+    if c.l1_contexts[t] != context || c.pic_test != 0 {
+        return None;
+    }
+    let (w0, w1) = area::l1_slots_of(rip);
+    for i in [w0, w1] {
+        if area::segment_slot(t, i) {
+            continue;
+        }
+        let [tag, target] = unsafe { dl1(t, i).read() };
+        if tag != rip {
+            continue;
+        }
+        let id = l1_block(t, i);
+        if id == 0 {
+            return None;
+        }
+        let b = block_by_id(id);
+        if b.flags & GUARDED != 0 && target == block_guard_entry(code_of(b)) {
+            let held = unsafe { ctlb_table().add(area::ctlb_slot(rip)).read() };
+            return (guards_on() && held == area::ctlb_entry(rip, b.source_gpa[0], b.page_generations[0])).then_some(id);
+        }
+        return Some(id);
+    }
+    None
+}
 /// Read-only `shared::Table` probe for `sys_fast` / `bell::Here::target` (zero `Control`/`REMAP_INDEX` mutation).
 pub fn lookup_peek(
     rip: u64,
