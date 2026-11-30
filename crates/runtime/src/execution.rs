@@ -2469,20 +2469,7 @@ unsafe fn checked(s: &mut State, target: CheckedTarget) -> bool {
                 // (M2 reuse: a split block's run end returns to its hot copy, [`cache::run_return`]: the one word the
                 // resident changed, compared as the word it stands for.)
                 let run = cache::run_return(t);
-                let is_store = cache::store_regions() != 0;
-                let mut svc_slots = [(u64::MAX, 0u32); natemu_abi::execution::MAX_LINK_POINTS];
-                if is_store {
-                    for (idx, p) in copy.links.iter().enumerate().filter(|(_, p)| p.offset != 0) {
-                        let svc_off = cache::svc_slot(t, p);
-                        svc_slots[idx] = (svc_off, cache::expected_d12_word(t, p, svc_off));
-                    }
-                }
                 (0..u64::from(cache::placed_size(&h)) / 4).all(|k| {
-                    if is_store
-                        && let Some(&(_, w)) = svc_slots.iter().find(|&&(off, _)| off == 4 * k)
-                    {
-                        return staged(k) == natemu_abi::pic::SVC_LINK && code(k) == w;
-                    }
                     (t.dispatch_exit != 0 && 4 * k == u64::from(t.dispatch_exit))
                         || code(k) == staged(k)
                         // (a probing split stub's branch, pointed at its shared probe: admitted as the placeholder)

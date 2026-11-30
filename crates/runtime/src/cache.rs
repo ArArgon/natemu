@@ -2022,78 +2022,6 @@ fn reserve_store_code(size: u64, lead: u32, want: u64) -> Option<StoreCodeClaim>
         chunk_idx: idx,
     })
 }
-/// D12's interim literal-exit form for a block placed into the store: a checked branch into its context's dispatcher
-/// slot (its L1 lookup misses a block at an armed execution breakpoint, which `find` never puts in L1; a stop there banks
-/// x0), or the unpatched `svc #LINK` where the resident must see the exit: a REP string's self-exit to a RIP after the
-/// block's start (its first pass may end the string, whose boundary is then the next instruction,
-/// `execution::rep_exited`), a context with no slot, and an STI-first block's slow self-exit (it serves the held event).
-/// A same-RIP exit goes through the slot like any other (a `jmp self` must meet a breakpoint again), except a REP
-/// string's self-exit at the block's start: a direct branch to the block's body, so a long string's passes stay in
-/// generated code (passes are no instruction boundary: no breakpoint or event check is owed between them, and the stop
-/// machinery banks such a pass from its exit words). Its last pass re-enters the body with RCX 0, which completes the
-/// REP at once, as private links to the same body always did.
-fn d12_exit_word(
-    code: u64,
-    entry_off: u64,
-    context: u64,
-    flags: u32,
-    rip: u64,
-    rep_exits: u32,
-    links: &[LinkPoint; MAX_LINK_POINTS],
-    p: &LinkPoint,
-    svc_off: u64,
-) -> u32 {
-    let is_rep = links
-        .iter()
-        .enumerate()
-        .any(|(k, q)| (rep_exits >> k) & 1 != 0 && q.offset != 0 && q.offset == p.offset);
-    let disp = dispatcher_for(context);
-    if flags & STI_FIRST != 0 && p.target == rip {
-        pic::SVC_LINK
-    } else if is_rep && p.target == rip {
-        branch(code + svc_off, entry_off)
-    } else if is_rep || disp == area::DISPATCH_MISS as u64 {
-        pic::SVC_LINK
-    } else {
-        let at = code + svc_off;
-        branch(at, area::store::head_at(at, disp))
-    }
-}
-fn place_d12_exits(
-    code: u64,
-    entry_off: u64,
-    context: u64,
-    flags: u32,
-    rip: u64,
-    rep_exits: u32,
-    links: &[LinkPoint; MAX_LINK_POINTS],
-) {
-    if store_regions() == 0 {
-        return;
-    }
-    let write_base = code_write_va();
-    for p in links.iter().filter(|p| p.offset != 0) {
-        let svc_off = pic::svc_slot(
-            |o| unsafe { ((write_base + code + o) as *const u32).read_volatile() },
-            p,
-        );
-        let w = d12_exit_word(code, entry_off, context, flags, rip, rep_exits, links, p, svc_off);
-        unsafe { ((write_base + code + svc_off) as *mut u32).write_volatile(w) };
-    }
-}
-pub fn expected_d12_word(t: &Block, p: &LinkPoint, svc_off: u64) -> u32 {
-    d12_exit_word(
-        u64::from(t.code),
-        t.entry_at(0),
-        t.context,
-        t.flags,
-        t.rip,
-        t.rep_exits,
-        &t.links,
-        p,
-        svc_off,
-    )
-}
 pub(crate) fn fits_empty_store_code(size: u64, lead: u32, rec_need: u64) -> bool {
     if store_regions() == 0 {
         return true;
@@ -2353,15 +2281,6 @@ pub fn place(
                     (claim.next_seg.hot_used as u32, 0, 0, [0; MAX_LINK_POINTS]);
             }
         }
-        place_d12_exits(
-            code,
-            record.entry_at(0),
-            context,
-            record.flags,
-            record.rip,
-            record.rep_exits,
-            &record.links,
-        );
         write_guard(&record);
         synchronize_code(code_write_va() + start, exec_code_va() + start, (size + lead) as usize);
         let tail_bytes = size_of::<Site>() * h.sites_count as usize;
@@ -2571,15 +2490,6 @@ pub fn share(
                 let flags = TRANSLATION
                     | PIC
                     | t.flags & (RELOCATABLE | MAX_RELOCS << RELOCS_SHIFT | STI_FIRST);
-                place_d12_exits(
-                    code,
-                    code + u64::from(natemu_abi::execution::ENTRY_OFFSET),
-                    t.context,
-                    flags,
-                    t.rip,
-                    t.rep_exits,
-                    &links,
-                );
                 let gens = fetch_gen.unwrap_or(t.page_generations);
                 let record = Block {
                     next: [0; 2],
@@ -3178,15 +3088,6 @@ pub fn copy(
                 (claim.next_seg.hot_used as u32, 0, 0, [0; MAX_LINK_POINTS]);
         }
     }
-    place_d12_exits(
-        code,
-        record.entry_at(0),
-        b.context,
-        flags,
-        rip,
-        b.rep_exits,
-        &record.links,
-    );
     synchronize_code(
         code_write_va() + code,
         exec_code_va() + code,
@@ -3335,15 +3236,6 @@ pub fn copy_pooled(
                 (claim.next_seg.hot_used as u32, 0, 0, [0; MAX_LINK_POINTS]);
         }
     }
-    place_d12_exits(
-        code,
-        record.entry_at(0),
-        context,
-        flags,
-        rip,
-        e.rep_exits,
-        &record.links,
-    );
     synchronize_code(code_write_va() + code, exec_code_va() + code, len);
     if lead != 0 {
         write_guard(&record);

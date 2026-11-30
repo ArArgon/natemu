@@ -272,8 +272,7 @@ fn physical(area: Area, c: &Cpu, va: u64) -> Option<u64> {
 /// access; between sites, a range of guest instructions.
 fn locate(area: Area, pc: u64, x0: Option<u64>) -> Option<(u64, String)> {
     // A PC in the dispatcher or a dispatcher slot, in any region's head alias of either row: an exit on its way to the
-    // next block, whose RIP x0 holds (the dispatcher uses only x1 and x2). Since D12 a block's exit to itself leaves
-    // through its slot, so a loop is often caught here.
+    // next block, whose RIP x0 holds (the dispatcher uses only x1 and x2).
     if cache::is_dispatch_pc(pc) {
         let rip = x0?;
         return Some((rip, format!("exact: in the dispatcher, entering RIP {rip:#x}")));
