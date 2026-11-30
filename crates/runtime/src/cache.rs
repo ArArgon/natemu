@@ -4097,8 +4097,8 @@ fn check_patch(source: &Block, code: &Block, form: crate::cache_s1::Form, dest: 
             Form::Local => {
                 behind(code.stamp) == 0
                     && armed_count().load(SeqCst) == 0
-                    && dest >= u64::from(code.code)
-                    && dest < u64::from(code.code) + u64::from(code.code_size)
+                    && (in_hot(code, dest)
+                        || (dest >= u64::from(code.code) && dest < u64::from(code.code) + u64::from(code.code_size)))
                     && source.source_gpa.contains(&code.source_gpa[0])
             }
             Form::Guarded => {
