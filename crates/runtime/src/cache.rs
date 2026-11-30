@@ -1291,6 +1291,14 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
             );
         }
     }
+    // U6 (u6-locks): decided before anything of the table is read, since a period's start clears the user tables.
+    // (The rule is asked at every fill, a supervisor block's too: a vCPU whose user code no longer misses would
+    // otherwise never learn that its period began.)
+    let direct = {
+        let low = low_cr3();
+        let f = block_by_id(id).flags;
+        low && f & GUARDED != 0 && f & (PIC | TRANSLATION | INSTANCE) == 0 && !area::guard_global(rip)
+    };
     let (context, flags, guest_bytes, source_gpa, entry, guard_va) = {
         let b = block_by_id(id);
         assert!(b.flags & area::BLOCK_UNUSED_FLAGS == 0);
@@ -1304,7 +1312,9 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
             // (U6: a global page's guarded block is entered at its body, as an unguarded global block is: this
             // entry is listed and emptied as global entries are, and only direct links use the stub.)
             // (U6: a guarded position-independent translation's at its stub, which takes the page from x0.)
-            if b.flags & GUARDED != 0 && area::guard_global(b.rip) {
+            // (U6, u6-locks: an absolute user guarded block's at its body too in a low-CR3 period: listed and
+            // emptied as an unguarded block's entry, in this vCPU's own table.)
+            if b.flags & GUARDED != 0 && (area::guard_global(b.rip) || direct) {
                 block_entry(code_blk)
             } else if b.flags & (GUARDED | PIC) == GUARDED | PIC {
                 block_guard_entry(code_blk)
@@ -1352,8 +1362,14 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
     // U2 piece L: the entry's linear items, unless its slot holds them already (the same block under the same tag and
     // leaf bits). An entry that enters a guard stub has none: INVLPG empties its code-TLB slot, found by the address.
     let lin_bits = area::L1_LISTED | global_bit | large_bit;
+    // (U6, u6-locks: nor does a slot that holds this block's stub entry: its `L1_LISTED` may be an earlier
+    // occupant's, and a body entry without its own items would outlive an INVLPG of its page.)
+    let old_target = unsafe { dl1(t, [w0, w1][f.way]).read()[1] };
     let lin_fresh = !guarded_incoming
-        && !(f.there && old_id == id && [o0, o1][f.way] & (area::L1_LISTED | area::L1_GLOBAL | area::L1_LARGE) == lin_bits);
+        && !(f.there
+            && old_id == id
+            && old_target == entry
+            && [o0, o1][f.way] & (area::L1_LISTED | area::L1_GLOBAL | area::L1_LARGE) == lin_bits);
     let lin_need = if lin_fresh {
         crate::cache_s1::lin_keys(rip, guest_bytes, large_bit != 0).iter().flatten().count() as u64
     } else {
@@ -1475,6 +1491,9 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
         }
     }
     unsafe { dl1(t, i).write([rip, entry]) };
+    if direct && !guarded_incoming {
+        control().unified.l1_direct_fills += 1;
+    }
     if lin_fresh {
         lin_add(t, i, id, rip, guest_bytes, global_bit != 0, large_bit != 0);
     }
@@ -1845,7 +1864,15 @@ pub fn tlb(global: bool) {
         lin_clear(false);
         crate::study::clear_all_evicts();
     } else {
-        control().cr3_loads += 1;
+        let entered = {
+            let c = control();
+            c.cr3_loads += 1;
+            let disabled = low_cr3_disabled(c);
+            c.low_cr3.on_cr3_load(cntvct_now, c.cr3_loads, disabled, true)
+        };
+        if entered {
+            enter_low_cr3();
+        }
         l1_filter_clear_local();
         for t in 0..area::L1_TABLES {
             let (ctx, listed) = {
@@ -4094,6 +4121,56 @@ fn synchronize_code(write: u64, exec: u64, bytes: usize) {
             }
         }
         asm!("dsb ish", "isb");
+    }
+}
+/// Reads CNTFRQ_EL0 once into [`Control::low_cr3`] (resident start-up): the CR3-rate windows are fractions of a second.
+pub fn read_cntfrq_el0() {
+    let hz: u64;
+    unsafe { asm!("mrs {0}, cntfrq_el0", out(reg) hz, options(nomem, nostack)) };
+    control().low_cr3.cntfrq_el0 = hz;
+}
+fn cntvct_now() -> u64 {
+    let t: u64;
+    unsafe { asm!("mrs {t}, cntvct_el0", t = out(reg) t, options(nomem, nostack, preserves_flags)) };
+    t
+}
+fn low_cr3_disabled(c: &Control) -> bool {
+    c.low_cr3_off == 1 || c.guards_off != 0 || c.pic_test != 0 || cfg!(feature = "pic-count")
+}
+/// U6 (docs/restructure/u6-locks.md): this vCPU is in a low-CR3 period ([`area::LowCr3`]: few CR3 loads lately, past
+/// its warm-up, not switched off by `NATEMU_LOW_CR3=off`): [`fill_l1`] then enters a user guarded block at its body.
+/// Such an entry is this vCPU's own word, listed on its frame's chain and its linear chains like an unguarded
+/// block's, so every TLB event and every kill that would make a guard stub miss empties it. Shared code and records
+/// are not touched (R3), and direct links keep their stubs.
+fn low_cr3() -> bool {
+    let (active, entered) = {
+        let c = control();
+        let disabled = low_cr3_disabled(c);
+        // (`NATEMU_LOW_CR3=always`, K1's cases: every such fill, whatever the rate. The rule itself is
+        // `LowCr3`'s, unit-tested.)
+        if c.low_cr3_off == 2 && !disabled {
+            return true;
+        }
+        c.low_cr3.evaluate(cntvct_now, c.cr3_loads, disabled, true)
+    };
+    if entered {
+        enter_low_cr3();
+    }
+    active
+}
+/// The rule asked outside a fill (an external interrupt's delivery): a period that begins clears the user tables.
+pub fn low_cr3_tick() {
+    low_cr3();
+}
+/// A low-CR3 period begins: the user tables are cleared, so that the entries that enter guard stubs (hot ones are
+/// never filled again otherwise) are filled again at their bodies.
+fn enter_low_cr3() {
+    control().unified.low_cr3_entries += 1;
+    let contexts = control().l1_contexts;
+    for t in 0..area::L1_TABLES {
+        if contexts[t] != area::NO_CONTEXT && user(contexts[t]) {
+            clear_l1(t);
+        }
     }
 }
 /// Reads CTR_EL0 once into [`Control::ctr_el0`] (resident start-up): every later code synchronization uses that copy, as a

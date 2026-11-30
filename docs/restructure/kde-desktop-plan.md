@@ -646,6 +646,19 @@ reproduction defects block.
   spread (`hackbench` passes 3.16-3.62 against 3.17-3.76 s, `locks` 7.38-7.70 against 6.16-7.66 s): the prototype's
   4-vCPU lock and switch cases spread far wider than `main`'s. **Kept.**
 
+- **`guest-locks` at 4 vCPUs: `u6-locks`** ([u6-locks.md](u6-locks.md); experiments on the rented M4, both sides
+  there). The gap is what A1 gave `main`: `main` with `NATEMU_LOW_CR3=off` runs at the prototype's time (bench
+  `guest-locks`, 4 vCPUs, passes 6.89 to 7.25 s against 5.29 to 5.55 s, the prototype 6.66 to 7.30 s). With no
+  contention (1 vCPU) the round costs 8% more (1.3 ns), and that is its four guard stubs (8.3% of the round's samples,
+  bench `guest-locks-sample-4`): two guarded calls and two returns whose L1 entries enter the stub. The critical
+  section holds two of the four, so it is not longer in proportion; contention multiplies the round's cost.
+  - **Built:** in a low-CR3 period (`main`'s rule) a vCPU's L1 entry of an absolute user guarded block enters its
+    body, listed and emptied as an unguarded block's. Its own table only: sound in a shared store. At 1 vCPU it takes
+    back 0.12 of the 0.26 s. K1 `u4-l1-direct` and its negative control. The Mac mini's A/B decides.
+  - **Designed, not built:** a check that falls into the body for direct links. Its bound (an unsound build with plain
+    user links) is 5.8% at 1 vCPU and inside the spread at 4.
+  - **Open:** with every user stub gone the prototype is still about 16% above `main` at 4 vCPUs on that machine
+    (+11% system calls, more thread switches and idle entries, 35 ns more resident time a trip in the `perf` build).
 - **A/B 6: `u6-locks` @`fe773977`** (A1's L1 half in a shared store: in low-CR3-rate periods a vCPU's L1 entries of
   user guarded blocks enter the body, listed and emptied like an unguarded entry; per vCPU, no shared word; record
   [u6-locks.md](u6-locks.md)). Mac mini M4, interleaved against `8b1de40b` (same code as `8c2ae5c4`), runs

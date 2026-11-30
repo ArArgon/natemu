@@ -189,6 +189,7 @@ pub unsafe fn start() -> ! {
     #[cfg(feature = "page-study")]
     page_study::init();
     cache::read_ctr_el0();
+    cache::read_cntfrq_el0();
     // The entry frame's fields `enter` never writes are zero ([`enter`]).
     unsafe { (*shared()).initial = NativeFrame::ZERO };
     fp::reset();
