@@ -2466,11 +2466,19 @@ def relink_counts(a, n, name, report):
         store_regs[rounds] = [c['stats']['k1']['store'][0] for c in out['cpus']] if out else []
     want = tuple(k * x for x in RELINK_COUNTS[name])
     for v, (x, y) in enumerate(zip(got[k], got[2 * k])):
-        more = (y[0] - x[0], y[1] - x[1])
         sr = store_regs[k][v] if v < len(store_regs[k]) else 0
-        want_v = (0, 0) if sr >= 1 else want
-        if more != want_v:
-            failures.append(f'{name}@{n} cpu{v}: {k} more rounds added (linker entries, relinked) {more}, want {want_v}')
+        if sr >= 1:
+            # Store mode (D12) makes no link: each run on its own must have relinked nothing. Its `linker` totals are not
+            # compared across the two VMs: they include warm-up and teardown entries (each CPU's DR7 arming flushes the
+            # VM, and a peer's outstanding translation may then take the step slot's literal exit), which differ by an
+            # entry from one VM to the other without any per-round cost.
+            for rounds, (_, relinked) in ((k, x), (2 * k, y)):
+                if relinked:
+                    failures.append(f'{name}@{n} cpu{v} k={rounds}: relinked {relinked}, want 0 (store mode)')
+            continue
+        more = (y[0] - x[0], y[1] - x[1])
+        if more != want:
+            failures.append(f'{name}@{n} cpu{v}: {k} more rounds added (linker entries, relinked) {more}, want {want}')
     # S4a D12 / S3 D3: in `default`, `checked`, and zero-store (`store_off`), store mode uses D12 (`links_checked_cross==0`, `links==0`); zero-store uses D3 checked links.
     if name == 'relink-many':
         forms = (('-checked', 'checked', True),) if a.store_off else (('-default', None, False), ('-checked', 'checked', False), ('-zstore', None, True))
