@@ -677,6 +677,17 @@ needs = { cores = 4, perf = true }
 argv = ["tests/system/run_u4.py", "--case", "sys-drop", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
+# U7 (docs/restructure/u7-io5.md): one frame's code at 200 addresses; a lookup in the shared L2 reads its own record,
+# not every alias's (strict on `l2_read.lookup`), and the aliases are copies of a template.
+
+[suite.cases."u4-alias-chain"]
+argv = ["tests/system/run_u4.py", "--case", "alias-chain", "--variant", "base", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 4, perf = true }
+
+[suite.cases."u4-alias-chain-mutated"]
+argv = ["tests/system/run_u4.py", "--case", "alias-chain", "--variant", "base", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 4, perf = true }
+
 [suite.cases."u4-spin-link"]
 argv = ["tests/system/run_u4.py", "--case", "spin-link", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }

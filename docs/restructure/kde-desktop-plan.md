@@ -706,6 +706,12 @@ reproduction defects block.
 
 - **Work:** section 9's full mutation set; the gate at the exact commit (a mosaic allowed); the scorecard against `main`
   (spec 3.1), confirmed with the plain-build cases; the standing set in full; `docs/benchmarks.md`; the PR.
+- **`io5-solo32`: `u7-io5`** ([u7-io5.md](u7-io5.md); experiments on the rented M4, all sides there). The standing
+  set's largest regression was the shared L2's key: it left out the RIP's page, so every address a frame's code ran
+  at (one per exec'd process) was a live record in one probe chain, and a lookup read them all (bench
+  `io5-solo32-profile`: `lookup` 26.9 to 315.2 vCPU-s, `place` 2.8 to 73.9). Built: a record that runs at one address
+  is filed under it; absolute templates come from the vCPU's hint table (configure 132.6 to 39.8 s against `main`'s
+  40.3; the use launch 450.8 to 282.8 s against 304.7). The Mac mini's A/B decides.
 - **Done when:** the owner approves the PR. **The project's deliverable.**
 - **The standing set's three 1-vCPU regressions: `u7-compat`** ([u7-compat.md](u7-compat.md); experiments on the
   rented M4, both sides there, one run each). `mixed-far-natemu` (1,735 → 2,390 ns an iteration) and

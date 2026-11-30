@@ -496,3 +496,100 @@ fn a_block_overlapping_any_vcpus_limit_takes_no_direct_link() {
     assert!(s1::limited(limits(), 0x2ff0, 0x20) && s1::limited(limits(), 0x3ffc, 8), "a fence's edges");
     assert!(!s1::limited(limits(), 0x4000, 8) && !s1::limited(limits(), 0, 0x1000), "empty ranges limit nothing");
 }
+
+/// U7 (docs/restructure/u7-io5.md): the aliases of one frame (the same code at another address in each process
+/// that execs it) are each filed under their own address, so a lookup reads its own record and not every alias's,
+/// and a publication reads none of them. Under the frame's key alone (`fkeys::hash` for every record) the lookups
+/// below read 2,080 records and the publications 2,016.
+#[test]
+fn u7_a_frames_aliases_are_not_one_probe_chain() {
+    use natemu_abi::shared::Table;
+    use s1::{Mapped, MappedPage, PublishOutcome};
+    use std::cell::{Cell, UnsafeCell};
+    use std::sync::atomic::AtomicU32;
+    const ALIASES: u32 = 64;
+    let (gpa0, context, offset) = (0x5000u64, 3u64, 0x120u64);
+    let rip_of = |k: u32| 0x5555_0000_0000 + (u64::from(k) << 12) + offset;
+    let gens: Vec<AtomicU32> = (0..16).map(|_| AtomicU32::new(1)).collect();
+    let slots: Vec<AtomicU64> = (0..4096).map(|_| AtomicU64::new(0)).collect();
+    let table = Table { slots: &slots, epoch: 1, window: 4096 };
+    // Ids 1..=ALIASES: absolute relocatable records of the frame, one an address; ALIASES + 1: its translation.
+    let record = |k: u32, flags: u32| {
+        // SAFETY: `Block` is plain integers; all-zero is a valid one.
+        let mut b: cache::Block = unsafe { std::mem::zeroed() };
+        (b.rip, b.context, b.source_gpa, b.flags) = (rip_of(k), context, [gpa0, u64::MAX], flags);
+        (b.guest_bytes, b.page_generations, b.state) = (16, [1, 0], cache::BLOCK_UNREADY);
+        UnsafeCell::new(b)
+    };
+    let trans_id = ALIASES + 1;
+    let blocks: Vec<UnsafeCell<cache::Block>> = (0..=trans_id)
+        .map(|k| record(k, if k == trans_id { cache::TRANSLATION | cache::RELOCATABLE } else { cache::RELOCATABLE }))
+        .collect();
+    // Every record a probe reads, counted once a probe (a candidate is read again after its walk).
+    let (read, last) = (Cell::new(0u64), Cell::new(0u32));
+    let block_by_id = |id: u32| {
+        if last.replace(id) != id {
+            read.set(read.get() + 1);
+        }
+        unsafe { &*blocks[id as usize].get() }
+    };
+    let reads = |f: &mut dyn FnMut()| {
+        (read.set(0), last.set(0));
+        f();
+        read.get()
+    };
+    let publish = |id: u32| {
+        s1::publish_record(
+            &table,
+            block_by_id,
+            |id: u32| blocks[id as usize].get(),
+            &gens,
+            &|| 0,
+            id,
+            1,
+            1,
+            |_| true,
+            || true,
+            || 1,
+            || {},
+            |_| {},
+            |_| panic!("no alias adopts another"),
+        )
+    };
+    let mut published = 0;
+    for id in 1..=ALIASES {
+        // (The publication reads its own record; any other it reads is one on its probe's way.)
+        published += reads(&mut || assert_eq!(publish(id), PublishOutcome::Ready(id))) - 1;
+    }
+    assert!(published <= u64::from(ALIASES) / 8, "publications read {published} other records");
+    let mut looked = 0;
+    for id in 1..=ALIASES {
+        looked += reads(&mut || {
+            let found = s1::find_executable(&table, block_by_id, rip_of(id), gpa0, context, &gens, &|| 0, &mut |_| Mapped::Yes(0));
+            assert_eq!(found, Ok((Some((id, 0)), false)), "alias {id} is found at its own address");
+        });
+    }
+    assert!(looked <= u64::from(ALIASES) + u64::from(ALIASES) / 8, "{ALIASES} lookups read {looked} records");
+    // An address the frame was never run at: no alias is read to learn that.
+    let absent = reads(&mut || {
+        let found = s1::find_executable(&table, block_by_id, rip_of(ALIASES + 7), gpa0, context, &gens, &|| 0, &mut |_| Mapped::Yes(0));
+        assert_eq!(found, Ok((None, false)));
+    });
+    assert!(absent <= 1, "a miss read {absent} records");
+    // A template for that address: no probe meets an absolute alias, so it is the one the caller remembers, checked
+    // as a probe's candidate is; a translation is found by the frame's key without one.
+    let template = |hint: Option<u32>, pic: u64| {
+        s1::find_template(&table, block_by_id, rip_of(ALIASES + 7), gpa0, context, pic, &gens, &|| 0, |_| MappedPage::Unknown, hint).0
+    };
+    assert_eq!(template(None, cache::PIC_USER), None);
+    assert_eq!(template(Some(5), cache::PIC_USER), Some(5));
+    assert_eq!(reads(&mut || assert_eq!(publish(trans_id), PublishOutcome::Ready(trans_id))), 1);
+    assert_eq!(reads(&mut || assert_eq!(template(None, cache::PIC_USER), Some(trans_id))), 1);
+    assert_eq!(template(Some(5), cache::PIC_USER), Some(trans_id), "the translation first");
+    assert_eq!(template(Some(5), cache::PIC_OFF), Some(5), "sharing off: the remembered alias");
+    // A hint is only a candidate: one of another frame, or dead by its page's generation, is no template.
+    unsafe { (*blocks[6].get()).source_gpa[0] = 0x6000 };
+    assert_eq!(template(Some(6), cache::PIC_OFF), None);
+    gens[5].store(2, SeqCst);
+    assert_eq!(template(Some(5), cache::PIC_OFF), None, "a written page's alias");
+}

@@ -46,7 +46,9 @@ use crate::{
 /// 53: U7 (docs/restructure/u7-compat.md): `Control::sys_regions`; a [`cache::Control::sys_current`] entry carries no
 /// INVLPG serial (INVLPG and #PF empty the entries of their 2 MiB region instead); two entries a set
 /// ([`cache::SYS_CURRENT`] 64).
-pub const MODE: u64 = 53;
+/// 54: U7 (docs/restructure/u7-io5.md): the shared L2 files a record that runs at one address under [`crate::fkeys::hash_at`] (a translation stays
+/// under [`crate::fkeys::hash`]); `Unified::l2_finds`, `l2_read`.
+pub const MODE: u64 = 54;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -2418,8 +2420,19 @@ pub mod cache {
         /// U6 (u6-locks): `sys_fast` trips whose decode [`Control::sys_current`] did not hold (a lookup and an
         /// `admit` instead).
         pub sys_current_misses: u64,
+        /// U7 (docs/restructure/u7-io5.md): this vCPU's probes of the shared L2 and the records they read (a slot
+        /// whose tag is the key's, or any slot on a publication's way), by [`unified::L2_PROBES`]. Records read per
+        /// probe is the chain length a key's lookups pay.
+        pub l2_finds: [u64; 3],
+        pub l2_read: [u64; 3],
     }
     pub mod unified {
+        /// [`super::Unified::l2_finds`]'s kinds: a lookup for a block to run (the dispatch miss, the fast paths'
+        /// peeks), a lookup for a template or a translation to reuse, a publication.
+        pub const L2_PROBES: [&str; 3] = ["lookup", "template", "publish"];
+        pub const L2_LOOKUP: usize = 0;
+        pub const L2_TEMPLATE: usize = 1;
+        pub const L2_PUBLISH: usize = 2;
         /// [`super::Unified::link_none`]'s causes: the boundary moved before the link (a system instruction ran, an
         /// event was delivered, the cache was flushed); no source to link (the step block, a dead block); the target
         /// is not linked to (the step block, a breakpoint, an STI-first self-exit); a dead end or another context;
@@ -8654,7 +8667,7 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 53);
+        assert_eq!(MODE, 54);
         // U7: one filter bit a 2 MiB region, whatever the address inside it (an INVLPG of any page of a large leaf).
         assert_eq!(cache::sys_region_bit(0xffff_ffff_8120_0000), cache::sys_region_bit(0xffff_ffff_813f_ffff));
         assert_eq!(cache::sys_region_bit(0x40_1000).count_ones(), 1);

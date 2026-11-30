@@ -1755,6 +1755,8 @@ struct K1Unified {
     low_cr3_entries: u64,
     l1_direct_fills: u64,
     sys_current_misses: u64,
+    l2_finds: std::collections::BTreeMap<&'static str, u64>,
+    l2_read: std::collections::BTreeMap<&'static str, u64>,
 }
 /// [`cache::Unified`] as the K1 report writes it, on one line.
 pub fn unified_json(u: &cache::Unified) -> String {
@@ -1821,6 +1823,8 @@ impl From<&cache::Unified> for K1Unified {
             low_cr3_entries: u.low_cr3_entries,
             l1_direct_fills: u.l1_direct_fills,
             sys_current_misses: u.sys_current_misses,
+            l2_finds: cache::unified::L2_PROBES.into_iter().zip(u.l2_finds).collect(),
+            l2_read: cache::unified::L2_PROBES.into_iter().zip(u.l2_read).collect(),
         }
     }
 }
@@ -8050,8 +8054,9 @@ mod tests {
 
     #[test]
     fn shared_mode_rejects_mismatched_abi_version() {
-        assert_eq!(exec::MODE, 53);
+        assert_eq!(exec::MODE, 54);
         assert!(!exec::mode_accepted(52));
+        assert!(!exec::mode_accepted(53));
         assert!(!exec::mode_accepted(38));
         assert!(!exec::mode_accepted(45));
         assert!(!exec::mode_accepted(47));
@@ -8236,6 +8241,7 @@ mod tests {
                 &gens,
                 &|| gen_wrapped,
                 |_| MappedPage::Unknown,
+                Some(abs_id),
             ),
             (Some(trans_id), false)
         );
@@ -8250,6 +8256,7 @@ mod tests {
                 &gens,
                 &|| gen_wrapped,
                 |_| MappedPage::Unknown,
+                Some(abs_id),
             ),
             (Some(abs_id), false)
         );
@@ -8299,6 +8306,7 @@ mod tests {
                 &gens,
                 &|| gen_wrapped,
                 |_| MappedPage::Unknown,
+                None,
             ),
             (Some(trans_only_id), false)
         );
@@ -8341,7 +8349,7 @@ mod tests {
         );
         assert_eq!(
             table.publish(
-                natemu_abi::fkeys::hash(unready_exec_gpa0, unready_exec_rip, context),
+                natemu_abi::fkeys::hash_at(unready_exec_gpa0, unready_exec_rip, context),
                 unready_exec_id,
                 |_| Probe::Other,
             ),
@@ -8452,6 +8460,7 @@ mod tests {
                 &gens,
                 &|| gen_wrapped,
                 |_| panic!("NC3a violated: page1 walked on BLOCK_UNREADY translation record"),
+                None,
             ),
             (Some(live_trans_id), false)
         );
@@ -8561,6 +8570,7 @@ mod tests {
                 &gens,
                 &|| gen_wrapped,
                 |_| MappedPage::Ok(18 << 12, 0),
+                Some(cross_id),
             ),
             (None, true)
         );
@@ -8641,6 +8651,7 @@ mod tests {
                 &gens,
                 &|| gen_wrapped,
                 |_| MappedPage::Ok(gpa1, 0),
+                Some(cross_id),
             ),
             (Some(cross_t1), false)
         );
@@ -8655,6 +8666,7 @@ mod tests {
                 &gens,
                 &|| gen_wrapped,
                 |_| MappedPage::Ok(gpa1_alt, 0),
+                Some(cross_id),
             ),
             (Some(cross_t2), true)
         );
@@ -8672,6 +8684,7 @@ mod tests {
                 &gens,
                 &|| gen_wrapped,
                 |_| MappedPage::Unknown,
+                Some(abs_id),
             ),
             (Some(abs_id), false)
         );
@@ -8697,6 +8710,7 @@ mod tests {
                 &gens,
                 &|| gen_wrapped,
                 |_| MappedPage::Unknown,
+                Some(abs_id),
             ),
             (None, false),
             "stale PAGE_GENS must suppress template_match"
@@ -9234,6 +9248,7 @@ mod tests {
                         gw_cell.store(gw, SeqCst);
                         MappedPage::Ok(gpa_b, 0)
                     },
+                    None,
                 ),
                 (None, false),
                 "rollover on unrelated page during page1 walk must reject template hit"
@@ -13463,13 +13478,13 @@ mod tests {
         let table = Table { slots: &slots, epoch: 1, window: 64 };
         let gpa_a = 0x2000u64;
         let rip_a = 0x1000u64;
-        let h_a = natemu_abi::fkeys::hash(gpa_a, rip_a, 3);
+        let h_a = natemu_abi::fkeys::hash_at(gpa_a, rip_a, 3);
         let mut gpa_b = 0x3000u64;
         let rip_b = 0x2000u64;
-        while (natemu_abi::fkeys::hash(gpa_b, rip_b, 3) & 63) != (h_a & 63) {
+        while (natemu_abi::fkeys::hash_at(gpa_b, rip_b, 3) & 63) != (h_a & 63) {
             gpa_b += 0x1000;
         }
-        let h_b = natemu_abi::fkeys::hash(gpa_b, rip_b, 3);
+        let h_b = natemu_abi::fkeys::hash_at(gpa_b, rip_b, 3);
         let gens: Vec<AtomicU32> = (0..256).map(|_| AtomicU32::new(1)).collect();
         let blocks = [
             test_block(0, u64::MAX, u64::MAX, 0, 0, [0, 0], 0),

@@ -586,8 +586,11 @@ pub fn template_match<'a>(
     }
 }
 
-/// Queries `table` for a `TRANSLATION` or `RELOCATABLE` template at `(rip, gpa0, context)`, returning the winning
-/// `record_id` after re-verifying any fallback `best_abs` post-probe.
+/// Queries `table` for a `TRANSLATION` at `(rip, gpa0, context)` (filed under the frame's key, [`fkeys::hash`]: it
+/// runs at any address of its frames), then asks whether `hint` is a `RELOCATABLE` template of the key (U7: an
+/// absolute record is filed under its own address, [`fkeys::hash_at`], so no probe meets one at another address; the
+/// caller remembers one a frame key, `cache::hint`). Returns the winning `record_id` after re-verifying any fallback
+/// `best_abs` post-probe. `hint` is any record of the table's epoch (or `None`): every field is checked here.
 #[allow(clippy::too_many_arguments)]
 pub fn find_template<'a>(
     table: &Table<'_>,
@@ -599,6 +602,7 @@ pub fn find_template<'a>(
     gens: &[AtomicU32],
     gen_wrapped: &impl Fn() -> u64,
     mut page1: impl FnMut(u64) -> MappedPage,
+    hint: Option<u32>,
 ) -> (Option<u32>, bool) {
     let mut best_abs = None;
     let mut saw_wrong_page1 = false;
@@ -619,6 +623,25 @@ pub fn find_template<'a>(
     });
     if let Some(id) = found {
         return (Some(id), saw_wrong_page1);
+    }
+    if let Some(id) = hint.filter(|_| best_abs.is_none()) {
+        // (A translation the hint names is as good as one the probe found: the same checks passed.)
+        if template_match(
+            &block_by_id,
+            id,
+            rip,
+            gpa0,
+            context,
+            pic_mode,
+            gens,
+            gen_wrapped,
+            &mut page1,
+            &mut best_abs,
+            &mut saw_wrong_page1,
+        ) == Probe::Match
+        {
+            return (Some(id), saw_wrong_page1);
+        }
     }
     if let Some(abs_id) = best_abs {
         let a = block_by_id(abs_id);
@@ -648,7 +671,7 @@ pub fn find_executable<'a>(
     let mut matched_walked = 0u32;
     let mut remapped = false;
     let mut bail = false;
-    let found = table.find(fkeys::hash(gpa0, rip, context), |cand_id| {
+    let found = table.find(fkeys::hash_at(gpa0, rip, context), |cand_id| {
         match execute_match(
             &block_by_id,
             cand_id,
@@ -712,6 +735,19 @@ pub const fn share_target_global_eligible(target_global: bool) -> bool {
     !target_global
 }
 
+/// The shared L2 key a record is filed under (U7): a translation runs at any address of its frames and is found by
+/// the frame's key ([`fkeys::hash`]); every other record runs at its own address only and is filed under that
+/// ([`fkeys::hash_at`]), so that the aliases of a frame are not one probe chain. Every probe checks the record it
+/// reads in full, so the key decides only where a record is looked for: [`find_executable`] and the peeks under
+/// `hash_at`, [`find_template`] under `hash`.
+pub fn record_key(b: &Block) -> u64 {
+    if b.flags & TRANSLATION != 0 {
+        fkeys::hash(b.source_gpa[0], b.rip, b.context)
+    } else {
+        fkeys::hash_at(b.source_gpa[0], b.rip, b.context)
+    }
+}
+
 /// R7 steps 3-5: drains invalidations, checks flush BEFORE touching `new_id`, checks marks and generations, stores
 /// `BLOCK_READY` (`Release`), and publishes `new_id` into `table` (validating any adopted winner).
 #[allow(clippy::too_many_arguments)]
@@ -751,7 +787,7 @@ pub fn publish_record_capped<'a>(
             retire(new_id);
             return PublishOutcome::Stale;
         }
-        fkeys::hash(b.source_gpa[0], b.rip, b.context)
+        record_key(b)
     };
     on_commit();
     // SAFETY: `new_id` is owned by the current arena, `now_epoch == placed_epoch`, and no `&Block` borrow is live.
