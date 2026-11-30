@@ -1735,12 +1735,14 @@ def cmd_compat_limits(a, host, runtime):
                     # the whole-block run asks for exactly this many translations; a unit cut in two asks for one more.
                     if 'requests' in prog and not limit and cpu['stats']['requests'] != prog['requests']:
                         diffs.append(f"cpu{i} asked for {cpu['stats']['requests']} translations, expected {prog['requests']}")
-                    if (prog['ncpu'] > 1 or prog.get('require_link')) and not limit and not cpu['stats']['linked']:
-                        diffs.append(f'cpu{i} installed no links in the default run')
                     # Least `natemu_abi::pic::count` counters (`pic_min`: instances, checked links).
                     for k, least in prog.get('pic_min', []):
                         if cpu['stats']['k1']['pic'][k] < least:
                             diffs.append(f"cpu{i} pic counter {k} = {cpu['stats']['k1']['pic'][k]}, at least {least}")
+                # U3: the vCPUs share one store, so an exit is linked once, by whichever vCPU takes it first, and its
+                # peers run that link: the run as a whole must have installed some (no longer each vCPU).
+                if (prog['ncpu'] > 1 or prog.get('require_link')) and not limit and not sum(c['stats']['linked'] for c in out['cpus']):
+                    diffs.append('no vCPU installed a link in the default run')
                 if 'unassigned_fills' in prog:
                     counts = {smp.num(e['page']): (e['reads'], e['writes']) for e in out.get('unassigned_pages', [])}
                     if counts != prog['unassigned_fills']:

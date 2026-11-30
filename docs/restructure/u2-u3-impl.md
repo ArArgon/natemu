@@ -436,8 +436,9 @@ code-TLB drain skipped.
 
 Where the code on `u23` differs from the list above.
 
-- **Two ABI bumps, not one.** `MODE` was 42 after U1. Piece 0 made it 43 (fields, counters, the linear heads); piece 8
-  made it 44 (the 16-word stub and the generation in the code-TLB entry), so guards kept working between the two.
+- **Four ABI bumps, not one.** `MODE` was 42 after U1. Piece 0 made it 43 (fields, counters, the linear heads); piece 8
+  made it 44 (the 16-word stub and the generation in the code-TLB entry), so guards kept working between the two. The
+  limits below made it 45, the `adoptions` split 46.
 - **Pieces 1, L and 2 are one commit.** They were written together and could not be split afterwards.
 - **Piece 1:** a vCPU's reset binds no dispatcher slot; `select_l1` binds the current table's at the next lookup, after
   the barrier. `Control::slot_contexts` stays as "the slots this vCPU has bound" (no `slot_tables`); `slots_full` stops
@@ -453,9 +454,15 @@ Where the code on `u23` differs from the list above.
   pooled answers and copies too. A vCPU uses a guessed block until its test has fired there at that RIP
   (`Control::x87_varied`), then never: at most one miss a vCPU and RIP. The debug refusal applies to peers' blocks
   only (a vCPU's own are cut at its own limits).
-- **Piece 4, not done:** `Header::armed` is not lowered when a vCPU stops for good with a breakpoint armed. And a
-  peer's stop RIP or host fence is unknown to a linker: a direct link made by one vCPU can carry another past its own
-  stop RIP. Open; the cases that run to a stop RIP use the same one on every vCPU.
+- **Piece 4, the limits (MODE 45, `9ce95974`).** Each vCPU publishes its stop RIP and the host's fences beside `synced`
+  (`store::limits_at`). The linker makes no direct link into a block that overlaps any vCPU's limit, its first byte
+  included (a link skips the lookup that stops there; counted in `links_armed`). A vCPU whose limits change publishes
+  them and then flushes the VM's store if any direct link was tried since the store was last emptied
+  (`Header::direct_links`, raised before the linker reads the limits, so a link made under the old limits is always
+  seen).
+- **Piece 4, `Header::armed` in step with DR7.** `halt` lowers the vCPU's share of `Header::armed`; `find_from` keeps
+  the share in step with DR7 at every dispatch and raises it again, with the flush, when the host runs the vCPU again
+  with a breakpoint armed (this also covers review M6).
 - **Piece 7:** the link audit of the host (`check_links`) accepts exactly what `patch` may write and counts links.
   The reuse check compares a linked `svc` word as admitted. A position-independent source links locally only to a
   position-independent target of its own frames on the page it runs at; nothing is shared at link time (the old
@@ -463,7 +470,23 @@ Where the code on `u23` differs from the list above.
 - **Piece 10:** `link-check` asserts at every patch, L1 fill, entry, drain, slot bind, guard miss and `invlpg`. Not
   built: the asserts at every bump and every publication, and at the flush release.
 - **Counters:** `unified` is per vCPU under `stats.k1.unified`. `gen16_wraps` is counted on the bumping vCPU.
-  `resets.host` also takes every reset no caller named.
+  `resets.host` also takes every reset no caller named. **`adoptions` split (MODE 46, `c95ae31d`):** `Block::adopters`
+  holds a bit per vCPU; `adoptions` counts a peer's block once a vCPU (its first L1 fill of it), `adoption_refills` the
+  later fills. Section 10's 89.8M is the old count, every fill.
+- **Review fixes (`385fc86f`, `092ef71a`):**
+  - S1: `fill_l1` decides the entry's frame items again after a full arena that could not be compacted was dropped, so
+    an entry rewritten for its leaf bits alone keeps them (a later kill of its frame drained nothing).
+    `tests/system` `k1-arena-full` checks it under the `link-check` resident.
+  - M1: `admit` returns `Flushed` while a flush barrier is asked for and this vCPU has not joined it.
+  - M2: a table selected through the existing-context path after a reset is bound to its dispatcher slot again
+    (`Control::slot_rebinds`), as the fast path already did.
+  - M3: the `synced` store before `eret` is followed by `dsb ish`.
+  - M4: every linear head is cleared where the TLB epoch's low 32 bits wrap.
+  - M5: the host's DMA bump counts its wraps in `Header::gen16_wraps`.
+  - M7: the generation preset hook moves the generation only forward inside its 16-bit window, by compare-and-swap, and
+    checks the marks again after it.
+  - M8: the fast paths leave a peer's block that holds one of this vCPU's limits to the full path.
+  - M9: a fast path's decline for an unmarked frame is not counted as stale; `sys_fast` admits after its kind filter.
 
 ## 10. The first loop run (U5), Mac mini M4, November 30
 

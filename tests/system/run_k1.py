@@ -2116,6 +2116,93 @@ def pcid_runtime(a):
     return out
 
 
+def link_check_runtime(a):
+    """The resident with its `link-check` feature (U4 rung 2's invariant asserts), built into its own target directory."""
+    target = ROOT / 'target' / 'link-check'
+    out = target / 'aarch64-unknown-none/release/natemu-runtime'
+    cargo = ['cargo', '+1.97.0', 'build', '--offline', '--locked', '--release', '-p', 'natemu-runtime',
+             '--target', 'aarch64-unknown-none', '--features', 'link-check']
+    stamp = target / 'natemu-link-check.key'
+    target.mkdir(parents=True, exist_ok=True)
+    with open(target / 'natemu-link-check.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        key = sources_key([cargo])
+        made = stamp.read_text() if stamp.exists() else None
+        if not (os.environ.get('NATEMU_PREBUILT') == '1' and out.exists() and made == key):
+            stamp.unlink(missing_ok=True)
+            subprocess.run(cargo, cwd=ROOT, env=dict(os.environ, CARGO_TARGET_DIR=str(target)), check=True)
+            if sources_key([cargo]) == key:
+                stamp.write_text(key)
+    return out
+
+
+ARENA_CAPS = range(1, 49)   # `arena-full`: the L1 arena capacities swept (NATEMU_L1_ARENA_CAP, items)
+
+
+def arena_full(a):
+    """U2 review S1 under the `link-check` resident: an L1 entry rewritten when its arena is full and cannot be compacted
+    gets its frame items again. Page records off (every lookup walks, so the walk sees the new PTE). S (`jmp X`) and X (`mov eax, 1; jmp r13`) on page P; an instruction breakpoint armed
+    elsewhere keeps S's exit unlinked, so every run of S looks X up through the linker. Three rounds of S; after the
+    first, P's PTE gains G (PGE on, no INVLPG): the second round's lookup refills X's entry, there already, with only its
+    leaf bits changed. Then a store to X's frame kills X: its drain must leave no L1 entry naming it (`check_drained`,
+    else the run halts `link_check`), and S then returns X's new value. The arena's capacity is swept (ARENA_CAPS) so
+    that one of the runs finds the arena full at that refill with more live items than it holds (the failed
+    compaction: every table cleared, `l1_arena_resets`); without the fix, that run halts."""
+    a.out.mkdir(parents=True, exist_ok=True)
+    host = a.host or vm.build()[0]
+    runtime = link_check_runtime(a)
+    d = P.SYS_D(0)
+    page = d + F1
+    s_at, x_at = page, page + 0x40
+    start = P.SYS_CODE(0)
+    leaf = P.sys_leaf(0, 0, page)
+    body = ('    mov rax, cr4\n    bts rax, 7\n    mov cr4, rax\n'
+            f'    mov rax, {d + 0x7f00:#x}\n    mov dr0, rax\n    mov eax, 1\n    mov dr7, rax\n'
+            '    xor r8d, r8d\n    mov r14d, 3\n.l:\n' + call('s', f'{s_at:#x}') + '    add r8, rax\n'
+            f'    mov rax, {page | P.LEAF | G:#x}\n    mov [{leaf:#x}], rax\n'
+            '    dec r14d\n    jnz .l\n'
+            f'    mov byte [{x_at + 1:#x}], 2\n' + call('t', f'{s_at:#x}') + '    mov r9, rax\n'
+            '    xor eax, eax\n    mov dr7, rax\n')
+    prog = {
+        'format': 'natemu-smp-v1', 'name': 'arena-full', 'ncpu': 1, 'system': True, 'params': {},
+        'bodies': [P.body(start, P.sys_text(0, body))],
+        'cpus': [dict(P.cpu(0, start), cpl=0)],
+        'memory': P.sys_tables(0, 0, 1, {}) + [
+            P.zero(d, 0x1000), dict(P.zero(d + P.SAVE, 8), capture=False),
+            {'addr': f'0x{s_at:x}', 'data': P.asm(f'org {s_at:#x}\njmp {x_at:#x}').hex(), 'capture': False},
+            {'addr': f'0x{x_at:x}', 'data': CODE(1).hex(), 'capture': False},
+        ],
+    }
+    report, problems, failed_compactions = [], [], 0
+    for cap in ARENA_CAPS:
+        env = dict(os.environ, NATEMU_PIC='off', NATEMU_L1_ARENA_CAP=str(cap))
+        for k in ('NATEMU_PIC_TEST', 'NATEMU_STOP_TEST', 'NATEMU_STORE_TEST'):
+            env.pop(k, None)
+        rc, out, err = s3.driver(host, runtime, a.fexc, s3.smp_description(prog), a.out / 'arena-full' / str(cap),
+                                 ['--page-currency', 'off'], timeout=a.timeout, env=env, shape=False)
+        probs = []
+        if rc != 0 or not out:
+            probs.append(f'driver exit {rc}: {err[-600:]}')
+        else:
+            got = out['cpus'][0]
+            end = s3.body_end(prog, start)
+            if got['stop'] != 'reached' or smp.num(got['rip']) != end:
+                probs.append(f"stopped {got['stop']} {got['reason']} at {got['rip']} (end {end:#x})")
+            for reg, want in (('r8', 3), ('r9', 2)):
+                if (val := smp.num(got['gpr'][P.REGS.index(reg)])) != want:
+                    probs.append(f'{reg} = {val:#x}, want {want:#x}')
+            if got['stop'] == 'reached':
+                failed_compactions += got['stats']['k1'].get('l1_arena_resets', 0) > 0   # (omitted when 0)
+        report.append({'cap': cap, 'problems': probs})
+        print(json.dumps(report[-1]), flush=True)
+        problems += [f'cap {cap}: {p}' for p in probs]
+    if not failed_compactions:
+        problems.append('no run cleared its L1 tables for a full arena (l1_arena_resets 0 at every cap)')
+    print(json.dumps({'name': 'arena-full', 'failed_compaction_runs': failed_compactions, 'problems': problems}), flush=True)
+    s3.write_results(a.out, [('arena-full', problems)])
+    return int(bool(problems))
+
+
 def pcid_study_checks(a):
     """Verify `pcid_study` first-use vs genuine CR3 refill vs INVLPG/slot-reuse exclusion."""
     a.out.mkdir(parents=True, exist_ok=True)
@@ -2238,8 +2325,10 @@ def l1_counts(a, n, name, report):
     if name == 'l1-triple':
         expect(f'misses over {k} more rounds of A, B, C (want {3 * k}: three a round)', diff(name, 2 * k, name, k), lambda g: g == 3 * k)
         expect('misses of the tail A, B after C against the same tail before the triples (want 2)', diff(name, k, 'l1-triple-t0', k), lambda g: g == 2)
-        t3_want = 1 if m(name, k, 2)[0] >= 1 else 0
-        expect(f'misses of two more tails (want {t3_want})', diff('l1-triple-t3', k, name, k), lambda g: g == t3_want)
+        # (The longer tail's loop back edge stays on its page: U3 links it locally at its first trip, as private links
+        # did before the store, so no dispatcher miss; D12's store made it a checked link through the dispatcher slot,
+        # whose first entry missed once.)
+        expect('misses of two more tails (want 0)', diff('l1-triple-t3', k, name, k), lambda g: g == 0)
         expect('L1_NEW_CONFLICT over more rounds (want 0: A, B, C agree in bit 15)', diff(name, 2 * k, name, k, 1), lambda g: g == 0)
     if name == 'l1-triple-d':
         expect(f'misses over {k} more rounds of A, B, D (want {3 * k})', diff(name, 2 * k, name, k), lambda g: g == 3 * k)
@@ -2751,6 +2840,7 @@ def main():
     ap.add_argument('--guard-stub-records', action='store_true', help='run the exact guard-stop regression')
     ap.add_argument('--regions-irq', action='store_true', help='run the region-3 dispatcher IRQ test')
     ap.add_argument('--pcid-study', action='store_true', help='run the pcid-study resident refill vs INVLPG/slot-reuse checks')
+    ap.add_argument('--arena-full', action='store_true', help='run the full-L1-arena refill check under the link-check resident (U2 review S1)')
     ap.add_argument('--check-block-at', action='store_true', help='force NATEMU_CHECK_BLOCK_AT=1 on every run and assert oracle checks')
     ap.add_argument('--store-test', action='store_true', help='the store\'s test hook (NATEMU_STORE_TEST=1) with a store of '
                     'STORE_REGIONS regions: every other block entry through a word one CPU wrote in its last region')
@@ -2764,6 +2854,8 @@ def main():
         return regions_irq(a)
     if a.pcid_study:
         return pcid_study_checks(a)
+    if a.arena_full:
+        return arena_full(a)
     a.out.mkdir(parents=True, exist_ok=True)
     if not (a.host and a.runtime): a.host, a.runtime = vm.build()
     import k1_expected   # (the expected states: written from the programs, tests/system/k1_expected.py)
@@ -2822,7 +2914,7 @@ def main():
                             or f.get('guarded_demoted', 0) != 0
                             or f.get('low_cr3_active', 0) != 0
                             or f.get('ctlb_fills', 0) < 1):
-                        problems.append(f"cpu{v} guard fkeys={f}: want guarded=0 checked_cross>=1 ctlb_fills>=1 and no low-CR3")
+                        problems.append(f"cpu{v} guard fkeys={f}: want cross-page links>=1 ctlb_fills>=1 and no low-CR3")
                     gm = f.get('guard_misses', 0)
                     if name in ('guard-cr3', 'guard-local') and gm < 2 or name == 'guard-hits' and gm > 4:
                         problems.append(f'cpu{v} guard misses {gm}')
@@ -2831,11 +2923,14 @@ def main():
                         ev = k1.get('region_evidence') or {}
                         edges = ev.get('checked_edges', [])
                         local_edges = ev.get('local_edges', [])
-                        if not any(e['source_rip'] == d0 + GS and e['target_rip'] == d0 + PY and e['slot_active_for_source_ctx'] for e in edges):
-                            problems.append(f'cpu{v} guard-local missing cross-page checked edge GS->PY: {edges}')
-                        if any(e['source_rip'] == d0 + PZ for e in edges):
-                            problems.append(f'cpu{v} guard-local unexpected checked edge from same-page S_local: {edges}')
-                        if not any(e['source_rip'] == d0 + PZ and e['target_rip'] == d0 + PY and e['target_local_inbound'] is True and e['enters_body'] is True for e in local_edges):
+                        guarded_edges = ev.get('guarded_edges', [])
+                        # U3: user code's cross-page exit into a guarded block is a guarded link (guard A: `b` to the
+                        # target's stub), where the per-vCPU design made it checked; the same-page one stays local.
+                        if not any(e['source_rip'] == d0 + GS and e['target_rip'] == d0 + PY for e in guarded_edges):
+                            problems.append(f'cpu{v} guard-local missing cross-page guarded edge GS->PY: {guarded_edges[-8:]}')
+                        if any(e['source_rip'] == d0 + PZ for e in edges + guarded_edges):
+                            problems.append(f'cpu{v} guard-local unexpected cross-page link from same-page S_local: {edges + guarded_edges}')
+                        if not any(e['source_rip'] == d0 + PZ and e['target_rip'] == d0 + PY and e['enters_body'] is True for e in local_edges):
                             problems.append(f'cpu{v} guard-local missing same-page direct local edge PZ->PY (total={len(local_edges)}, tail={local_edges[-8:]})')
                 if out and name == 'guard-hits' and not check and not os.environ.get('NATEMU_PIC_TEST'):
                     base, base_probs = run(a, dict(prog, guards='off'), extra, check=check, tag='-noguards')
@@ -2915,16 +3010,28 @@ def main():
                     if name == 'pic-global-nonpoison':
                         ev = k1.get('region_evidence') or {}
                         local_edges = ev.get('local_edges', [])
-                        if not any(e['source_rip'] in (RV1 + 0x800, RV3 + 0x800, RV3 + 0x804) and e['target_rip'] == RV3 and e['target_local_inbound'] is True and e['enters_body'] is True for e in local_edges):
-                            high = [(hex(e['source_rip']), hex(e['target_rip'])) for e in local_edges if e['source_rip'] >= RV1 or e['target_rip'] >= RV1]
-                            problems.append(f'cpu{v} pic-global-nonpoison missing LOCAL edge ->RV3 (total={len(local_edges)}, high={high[:16]})')
+                        # U3: the translation's `jmp 0` is linked locally only into a translation of its page; Y at
+                        # offset 0 was placed absolute (for `np4`), and nothing is shared at link time (the per-vCPU
+                        # linker's `need_share` is not built), so that exit is a checked link, in the translation's own
+                        # addresses (its page base), until Y is a translation. (NATEMU_PIC_TEST=svc makes no checked
+                        # link, so there the exit stays unlinked.)
+                        checked = ev.get('checked_edges', [])
+                        if os.environ.get('NATEMU_PIC_TEST') != 'svc' and not (any(e['source_rip'] in (RV1 + 0x800, RV3 + 0x800, RV3 + 0x804) and e['target_rip'] == RV3 and e['enters_body'] is True for e in local_edges)
+                                or any(e['source_rip'] in (RV1 + 0x800, RV3 + 0x800, RV3 + 0x804) and e['source_translation'] and e['target_rip'] == e['source_rip'] & ~0xfff for e in checked)):
+                            high = [(hex(e['source_rip']), hex(e['target_rip'])) for e in local_edges + checked if e['source_rip'] >= RV1 or e['target_rip'] >= RV1]
+                            problems.append(f'cpu{v} pic-global-nonpoison missing LOCAL or CHECKED edge from the translation\'s `jmp 0` (total={len(local_edges)}, high={high[:16]})')
                     if name == 'pic-flush' and c['stats']['flushes'] < 2:
                         problems.append(f"cpu{v} flushes {c['stats']['flushes']}, want the driver's and the program's")
                 for v, c in enumerate(out['cpus'] if out and name == 'place-global' and not os.environ.get('NATEMU_PIC_TEST') else []):
+                    # One revalidation, `g6`'s after the CR3 reload with PGE off; `g1`'s global entry survives the reload with
+                    # PGE on. At max-block 1 the function's second block (`jmp r13`) is entered over the local link from its
+                    # first: U3 keeps links in shared code until a flush, where the per-vCPU design suspended them at the
+                    # reload and revalidated that block too (2).
                     reval = c['stats']['k1']['revalidated']
-                    want_reval = 2 if (c['stats']['k1']['store'][0] >= 1 and extra) else 1
-                    if reval != want_reval:
-                        problems.append(f'cpu{v} place-global revalidated = {reval}, want {want_reval} (global L1 must survive CR3 switch without refill)')
+                    if reval != 1:
+                        problems.append(f'cpu{v} place-global revalidated = {reval}, want 1 (global L1 must survive CR3 switch without refill)')
+                    if extra and c['stats']['k1']['unified']['links_local'] < 1:
+                        problems.append(f"cpu{v} place-global local links {c['stats']['k1']['unified']['links_local']}, want at least 1 at max-block 1")
                 for v, c in enumerate(out['cpus'] if out and name == 'pge-slot-ctx' and not os.environ.get('NATEMU_PIC_TEST') else []):
                     d_v = P.SYS_D(v)
                     ev = c['stats']['k1'].get('region_evidence') or {}
