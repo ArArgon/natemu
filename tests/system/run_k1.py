@@ -2285,19 +2285,25 @@ def diff_counts(a, n, name, report):
         got[rounds] = [c['stats']['k1'] for c in out['cpus']] if out else []
         u = lambda c: c['stats']['k1'].get('unified', {})
         seen[rounds] = [{'page': c['stats']['k1'].get('page'), 'link_trips': u(c).get('link_trips'),
-                         'deferred': u(c).get('links_deferred_synced'), 'queue_made': u(c).get('links_queue_made')}
+                         'deferred': u(c).get('links_deferred_synced'), 'queue_made': u(c).get('links_queue_made'),
+                         'sys_misses': u(c).get('sys_current_misses'), 'fast_miss': c['stats']['k1'].get('fast_miss'),
+                         'dispatch_misses': c['stats']['k1'].get('dispatch_misses'), 'l1_emptied': u(c).get('l1_emptied'),
+                         'revalidated': c['stats']['k1'].get('revalidated'), 'requests': c['stats'].get('requests'),
+                         'kicks': {x: c.get('kicks', {}).get(x) for x in ('irqs', 'stops', 'stops_resident')}}
                         for c in (out['cpus'] if out else [])]
     for v, (x, y) in enumerate(zip(got[k], got[2 * k])):
         page = lambda f: y.get('page', {}).get(f, 0) - x.get('page', {}).get(f, 0)
         fast, dec = y.get('fast_miss', {}), x.get('fast_miss', {})
-        # (Every linker trip looks its exit's target up through the record too: a hit. How many trips a run makes depends
-        # on whether a peer of the shared store was behind when a link was wanted, `synced`: the link is deferred, queued
-        # and made at the next trip, one trip more. U7: 49 or 51 hits, exactly one trip fewer or more. The hits less the
-        # trips are the placements' own.)
+        # (Every lookup that finds a block already placed reads the record too, a hit: `revalidated` counts them. In a shared
+        # store how many a run makes depends on timing: a link wanted while a peer is behind (`synced`) is deferred,
+        # queued and made at the next linker trip, whose target is found so. U7: 49 or 51 hits for 50, exactly one such
+        # lookup fewer or more. The hits less those lookups are the placements' own.)
+        found = y.get('revalidated', 0) - x.get('revalidated', 0)
         trips = y.get('unified', {}).get('link_trips', 0) - x.get('unified', {}).get('link_trips', 0)
-        if name == 'page-counts' and (page('hits') - trips, page('walks')) != (k, 0):
-            failures.append(f'{name}@{n} cpu{v}: {k} more blocks added (hits less linker trips, walks) '
-                            f'{(page("hits") - trips, page("walks"))} (hits {page("hits")}, trips {trips}), want {(k, 0)}')
+        if name == 'page-counts' and (page('hits') - found, page('walks')) != (k, 0):
+            failures.append(f'{name}@{n} cpu{v}: {k} more blocks added (hits less lookups of placed blocks, walks) '
+                            f'{(page("hits") - found, page("walks"))} (hits {page("hits")}, lookups {found}, linker trips {trips}), '
+                            f'want {(k, 0)}')
         if name == 'miss-counts':
             more = fast.get('taken', 0) - dec.get('taken', 0)
             declined = sum(fast.get('declined', {}).values()) - sum(dec.get('declined', {}).values())
