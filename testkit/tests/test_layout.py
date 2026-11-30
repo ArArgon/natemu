@@ -37,8 +37,8 @@ def test_a_runner_started_by_hand_says_how_to_run_it():
     env = {k: v for k, v in os.environ.items() if k not in ('NATEMU_TESTKIT', 'NATEMU_VMLOCK_HELD')}
     r = subprocess.run([sys.executable, 'tests/faults/run_i5c.py', '--help'], cwd=ROOT, env=env, capture_output=True, text=True)
     assert r.returncode != 0 and 'tools/natemu-test run tests/faults -k i5c' in r.stderr, r.stderr
-    r = subprocess.run([sys.executable, 'tests/system/run_relink_mutations.py', '--list'], cwd=ROOT, env=env, capture_output=True, text=True)
-    assert r.returncode != 0 and 'tools/natemu-test run tests/system -k relink-mutations' in r.stderr, r.stderr
+    r = subprocess.run([sys.executable, 'tests/system/run_l4b.py', '--list'], cwd=ROOT, env=env, capture_output=True, text=True)
+    assert r.returncode != 0 and 'tools/natemu-test run tests/system -k l4b' in r.stderr, r.stderr
 
 
 # Scripts a family's harness or rules import into the testkit process itself, not started through argv.
