@@ -1714,6 +1714,10 @@ pub struct K1 {
     #[serde(skip_serializing_if = "u64_zero")]
     store_full_fallbacks: u64,
     #[serde(skip_serializing_if = "u64_zero")]
+    store_lost_retries: u64,
+    #[serde(skip_serializing_if = "u64_zero")]
+    store_lost_fallbacks: u64,
+    #[serde(skip_serializing_if = "u64_zero")]
     l1_arena_resets: u64,
     #[serde(skip_serializing_if = "u64_zero")]
     block_at_oracle_checks: u64,
@@ -2212,6 +2216,8 @@ impl K1 {
             store_full_retries: c.store_full_retries,
             store_contended_retries: c.store_contended_retries,
             store_full_fallbacks: c.store_full_fallbacks,
+            store_lost_retries: c.store_lost_retries,
+            store_lost_fallbacks: c.store_lost_fallbacks,
             l1_arena_resets: c.l1_arena_resets,
             block_at_oracle_checks: c.block_at_oracle_checks,
             block_at_oracle_mismatches: c.block_at_oracle_mismatches,

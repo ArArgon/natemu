@@ -1457,6 +1457,8 @@ pub mod cache {
         pub const BEFORE_STORE_FALLBACK: u64 = 21;
         /// S4a: inside `linker` after resolving `ran`, right before inspecting `ran`'s state (`is_dead` / `BAD_LINK`).
         pub const BEFORE_LINKER_SOURCE: u64 = 22;
+        /// S4a: a pooled answer's validation, after its byte compare and before the drain that checks its generation.
+        pub const POOLED_BEFORE_DRAIN: u64 = 23;
         const _: () = assert!(
             READY + 8 == HEADER_ACCESSES
                 && HEADER_ACCESSES + 8 == MARK_AWAY_WAITS
@@ -2029,6 +2031,10 @@ pub mod cache {
         pub store_full_retries: u64,
         pub store_contended_retries: u64,
         pub store_full_fallbacks: u64,
+        /// S4a: lookups whose epoch was lost to a reclamation (`Flushed`) and retried, and those that then took the step
+        /// slot (the per-instruction budget of `execution::handle_store_full`).
+        pub store_lost_retries: u64,
+        pub store_lost_fallbacks: u64,
         /// S4a: private `L1_ARENA` used count (cleared on reset) & overflow reset counter.
         pub l1_arena_used: u64,
         pub l1_arena_resets: u64,

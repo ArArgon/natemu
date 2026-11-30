@@ -44,6 +44,7 @@ impl<'a> Hooks<'a> {
                     | AFTER_STORE_RETRY
                     | BEFORE_STORE_FALLBACK
                     | BEFORE_LINKER_SOURCE
+                    | POOLED_BEFORE_DRAIN
             )
         {
             return Err("invalid I/O test hook".into());

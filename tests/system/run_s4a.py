@@ -10,8 +10,9 @@
   re-park across epochs, held host reply (`active-peers`), non-idempotent `TestDevice` read + MMIO `PENDING` eviction
   (`deferred-device`), held `mmio::page` reply (`page-catchup` & `mmio-ones-page-race`), `u64::MAX -> 1` epoch rollover,
   `STOP_TEST_FLUSH` handoff, `store_test` across last-region reclamation (`store_foreign == 0`), windowless DMA near-wrap
-  (`GEN_ROLLED`), linker `PAGES`-only race, both requester-loses-space schedules (`store_contended_retries >= 1,
-  store_full_fallbacks == 0` and `store_full_fallbacks >= 1` + `step_here`), and oversized `fits_empty_store == false -> BAD_REPLY`.
+  (`GEN_ROLLED`), linker `PAGES`-only race, both requester-loses-space schedules (one reclamation per instruction: the requester completes with
+  the peer refilling the store, `store_full_retries >= 1`; and `store_full_fallbacks >= 1` + `step_here`), repeated epoch loss during pooled validation
+  (`store-lost-epoch`: `store_lost_fallbacks >= 1`, the guest keeps advancing), and oversized `fits_empty_store == false -> BAD_REPLY`.
 - `zero-store-dma`: `(NATEMU_STORE_OFF=1, link_form_plain=0/2)` guest write + DMA invalidation/unlink (`LOCAL` + `CHECKED`,
   including targets evicted from L1).
 
@@ -864,7 +865,7 @@ lh2: pause
             probs.append(f"stale_links={out['cpus'][0]['stats'].get('stale_links')}, want >= 1")
     record('linker-pages-race', probs)
 
-    # 11a. Requester loses space once -> retry wins (`store-contended-retry`: `store_contended_retries >= 1, store_full_fallbacks == 0`).
+    # 11a. Requester's one reclamation, the peer refilling the store meanwhile -> it completes (`store-contended-retry`: `store_full_retries >= 1`).
     sc_sig0, sc_go0, sc_sig1, sc_done1 = (SYNC_BASE + 0xa00 + 8 * i for i in range(4))
     sc_fn = 0x120000
     sc_c0 = f"""    sti
@@ -893,11 +894,13 @@ sw2: pause
     )
     if not probs and out:
         k0 = out['cpus'][0]['stats']['k1']
-        if k0.get('store_contended_retries', 0) < 1 or k0.get('store_full_fallbacks', 0) != 0:
-            probs.append(f"contended={k0.get('store_contended_retries')} fallbacks={k0.get('store_full_fallbacks')}")
+        # One reclamation per instruction: the held requester completes whether its retry wins (a chunk preclaimed when
+        # it led the barrier) or, having joined a peer's, takes the step slot on its next `Full`.
+        if k0.get('store_full_retries', 0) < 1:
+            probs.append(f"full_retries={k0.get('store_full_retries')} fallbacks={k0.get('store_full_fallbacks')}")
     record('store-contended-retry', probs)
 
-    # 11b. Requester loses space 4 times -> `store_full_fallbacks >= 1` + `step_here` + pending IRQ (`store-fallback-step`).
+    # 11b. Requester loses the freed space after its one reclamation -> `store_full_fallbacks >= 1` + `step_here` + pending IRQ (`store-fallback-step`).
     fb_sig0, fb_go0, fb_sig1, fb_done1, fb_ipi_req, fb_ipi_ack, fb_ipi_sent = (
         SYNC_BASE + 0xb00 + 8 * i for i in range(7)
     )
@@ -959,6 +962,39 @@ fw2: mov rax, [{fb_ipi_sent:#x}]
         if smp.num(out['cpus'][0]['gpr'][14]) != 0x22222222:
             probs.append(f"cpu0 r14={out['cpus'][0]['gpr'][14]}, want 0x22222222")
     record('store-fallback-step', probs)
+
+    # 11c. Repeated epoch loss during pooled-answer validation (`store-lost-epoch`): vCPU 1 keeps the L2 full (8 blocks in
+    # a loop, `l2_limit` 4) so vCPU 0's loop keeps revalidating pooled answers; the driver holds vCPU 0 between each byte
+    # compare and drain until vCPU 1's reclamation is in progress. vCPU 0 must keep advancing (`store_lost_fallbacks >= 1`).
+    le_sig0, le_stop0, le_sig1, le_done1, le_ctr = (SYNC_BASE + 0xc00 + 8 * i for i in range(5))
+    le_fn = 0x120000
+    le_c0 = f"""    mov qword [{le_sig0:#x}], 1
+le_l0: inc qword [{le_ctr:#x}]
+    mov eax, {le_fn:#x}
+    call rax
+    cmp qword [{le_stop0:#x}], 1
+    jne le_l0
+    mov qword [{le_sig0:#x}], 2"""
+    le_c1 = f"""    mov qword [{le_sig1:#x}], 1
+le_h0: cmp qword [{le_done1:#x}], 1
+    je le_hx
+    jmp le_h1
+""" + ''.join(f"le_h{k}: jmp le_h{(k + 1) % 8}\n" for k in range(1, 8)) + "le_hx: nop"
+    le_prog, _ = apic.build('s4a-lost-epoch', 'x2', [le_c0, le_c1], [])
+    le_prog['bodies'].append({'addr': hex(le_fn), 'code': ref.assemble('add r14, 1\nret').hex()})
+    le_text = events.description(le_prog, [[], []])
+    out, _err, probs = _run_checked(
+        hooks_host, hooks_runtime, a.fexc, le_text, out_dir / 'store-lost-epoch',
+        [s3.body_end(le_prog, apic.CODE(i)) for i in range(2)],
+        extra=['--compile-deadline-ms', '30000', '--pool',
+               '--s3b-test', f'store-lost-epoch,{le_sig0:x},{le_stop0:x},{le_sig1:x},{le_done1:x},{le_ctr:x}'],
+        env=_clean_env(NATEMU_STORE_L2_LIMIT='4'), timeout=240,
+    )
+    if not probs and out:
+        k0 = out['cpus'][0]['stats']['k1']
+        if k0.get('store_lost_fallbacks', 0) < 1:
+            probs.append(f"lost_retries={k0.get('store_lost_retries')} lost_fallbacks={k0.get('store_lost_fallbacks')}, want fallbacks >= 1")
+    record('store-lost-epoch', probs)
 
     # 12. Oversized `fits_empty_store == false -> BAD_REPLY`.
     tb_text = f'identity\nbody {CODE:#x} {ref.assemble("nop").hex()}\ncpu\nrip {CODE:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n'

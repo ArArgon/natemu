@@ -318,7 +318,12 @@ fn lookup_with_walks(
 unsafe fn find(s: &mut State) -> Option<(&'static Block, u32)> {
     unsafe { find_from(s, false, None) }
 }
-const MAX_STORE_FLUSH_RETRIES: u32 = 4;
+/// S4a forward progress (D14, 5.2's open question): a guest instruction's lookup gets one store reclamation, its own or
+/// a peer's. A full store asks for the VM-wide barrier and reclaims (preclaiming a chunk for this vCPU when it leads);
+/// a second `Full`, or another lost epoch ([`lost_epoch`]), takes the private step slot ([`step_here`]) instead, which
+/// runs the instruction without placing into the store. So a requester that loses the freed space to its peers, or
+/// whose pooled answer's validation keeps losing the epoch to their reclamations, still completes the instruction.
+/// Zero-store mode keeps its rule: one flush, then a second failure is a bad reply.
 fn handle_store_full(s: &mut State, full_retries: &mut u32, preclaim: u8) -> bool {
     if cache::store_regions() == 0 {
         if *full_retries != 0 {
@@ -330,14 +335,10 @@ fn handle_store_full(s: &mut State, full_retries: &mut u32, preclaim: u8) -> boo
         return true;
     }
     cache::control().store_full_retries += 1;
-    if *full_retries < MAX_STORE_FLUSH_RETRIES {
-        if *full_retries == 0 {
-            cache::control().capacity_flushes += 1;
-        } else {
-            cache::control().store_contended_retries += 1;
-        }
-        flush_with_preclaim(s, if *full_retries >= 1 { preclaim } else { 0 });
-        *full_retries += 1;
+    if *full_retries == 0 {
+        cache::control().capacity_flushes += 1;
+        flush_with_preclaim(s, preclaim);
+        *full_retries = 1;
         #[cfg(feature = "io-test-hooks")]
         crate::io_test::point(
             s.vcpu as usize,
@@ -345,12 +346,30 @@ fn handle_store_full(s: &mut State, full_retries: &mut u32, preclaim: u8) -> boo
         );
         return true;
     }
+    // (The freed space went to a peer, or the epoch was already lost once.)
+    cache::control().store_contended_retries += 1;
     #[cfg(feature = "io-test-hooks")]
     crate::io_test::point(
         s.vcpu as usize,
         natemu_abi::execution::cache::io_test::BEFORE_STORE_FALLBACK,
     );
     cache::control().store_full_fallbacks += 1;
+    false
+}
+/// A lookup's epoch lost to a reclamation (`ReuseOutcome::Flushed`: a pooled answer's validation or a copy saw the
+/// generation change): in store mode it counts against [`handle_store_full`]'s per-instruction budget, so the first is
+/// retried and the next takes the step slot (`false`). Zero-store mode retries as before.
+fn lost_epoch(full_retries: &mut u32) -> bool {
+    if cache::store_regions() == 0 {
+        return true;
+    }
+    let c = cache::control();
+    if *full_retries == 0 {
+        *full_retries = 1;
+        c.store_lost_retries += 1;
+        return true;
+    }
+    c.store_lost_fallbacks += 1;
     false
 }
 /// [`find`]; `after_system`: the search goes on right after a system instruction run outside it ([`sys_fast`]), so a
@@ -504,7 +523,18 @@ unsafe fn find_from(
                         (cache::block_by_id(copy_id), walked(s))
                     }
                     ReuseOutcome::Stale => return None,
-                    ReuseOutcome::Flushed => continue,
+                    ReuseOutcome::Flushed => {
+                        if lost_epoch(&mut full_retries) {
+                            continue;
+                        }
+                        match unsafe { step_here(s) } {
+                            Some(block) => return Some((block, 0)),
+                            None => {
+                                full_retries = 0;
+                                continue;
+                            }
+                        }
+                    }
                     ReuseOutcome::TooBig => halt(s, stop::BAD_REPLY),
                     ReuseOutcome::Full => {
                         if handle_store_full(s, &mut full_retries, 1) {
@@ -2204,6 +2234,11 @@ unsafe fn pooled_entry(
                 && (!crosses || same_bytes(&ram, s.fetch[1], &e.prefix[first..]))
         },
         |(s, _)| {
+            #[cfg(feature = "io-test-hooks")]
+            crate::io_test::point(
+                s.vcpu as usize,
+                natemu_abi::execution::cache::io_test::POOLED_BEFORE_DRAIN,
+            );
             take_invalidations(s);
             s.generation
         },

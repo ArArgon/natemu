@@ -335,6 +335,8 @@ pub(super) fn run(
         #[cfg(feature = "io-test-hooks")]
         "store-fallback-step" => run_store_fallback_step(spec, backing, ended),
         #[cfg(feature = "io-test-hooks")]
+        "store-lost-epoch" => run_store_lost_epoch(spec, backing, ended),
+        #[cfg(feature = "io-test-hooks")]
         "store-epoch-rollover" => run_store_epoch_rollover(spec, backing, ended),
         #[cfg(feature = "io-test-hooks")]
         "store-gen-rolled-dma" => run_store_gen_rolled_dma(spec, backing, ended),
@@ -1158,9 +1160,12 @@ fn run_store_fallback_step(spec: &Spec, backing: &Backing, ended: &AtomicBool) -
     wait_until(backing, ended, timeout, || {
         ram_u64(backing, sig1).unwrap_or(0) == 1 && backing.store_l2_live() == Some(1)
     })?;
+    // One reclamation per guest instruction (`handle_store_full`): the peer takes the freed L2 entry once, and the
+    // requester's next `Full` goes to the step slot.
+    const RECLAIMS: u64 = 1;
     let mut tag = h.arm(0, AFTER_STORE_RETRY)?;
     write_ram_u64(backing, go0, 1)?;
-    for round in 1..=4u64 {
+    for round in 1..=RECLAIMS {
         wait_until(backing, ended, timeout, || h.get(0, REACHED) == tag)
             .map_err(|e| format!("store-fallback-step round {round} reach: {e}"))?;
         if h.get(0, TIMEOUT) != 0 {
@@ -1168,7 +1173,7 @@ fn run_store_fallback_step(spec: &Spec, backing: &Backing, ended: &AtomicBool) -
         }
         wait_until(backing, ended, timeout, || backing.store_l2_live() == Some(1))
             .map_err(|e| format!("store-fallback-step round {round} l2_live: {e} (l2={:?})", backing.store_l2_live()))?;
-        let next = if round < 4 {
+        let next = if round < RECLAIMS {
             h.arm(0, AFTER_STORE_RETRY)?
         } else {
             h.arm(0, BEFORE_STORE_FALLBACK)?
@@ -1201,6 +1206,74 @@ fn run_store_fallback_step(spec: &Spec, backing: &Backing, ended: &AtomicBool) -
     Ok(json!({
         "mode": "store-fallback-step",
         "l2_live": backing.store_l2_live(),
+    }))
+}
+
+/// S4a forward progress: vCPU 0 loops (`inc [CTR]`, a call) while vCPU 1 keeps the store's L2 full, so vCPU 0's
+/// lookups keep revalidating pooled answers. Each time vCPU 0 is between a pooled answer's byte compare and its drain
+/// (`POOLED_BEFORE_DRAIN`), it is held until a peer's reclamation is in progress, so the drain loses the epoch. Without
+/// a bound vCPU 0 retries the same pooled answer forever; with one it steps the instruction after a second loss. Fails
+/// when `STUCK` lost epochs in a row leave `CTR` unchanged.
+#[cfg(feature = "io-test-hooks")]
+fn run_store_lost_epoch(spec: &Spec, backing: &Backing, ended: &AtomicBool) -> Result<Value, String> {
+    use natemu::execution::io_test::{Hooks, POOLED_BEFORE_DRAIN, REACHED, TIMEOUT};
+    let [sig0, stop0, sig1, done1, ctr] = spec.args[..] else {
+        return Err("store-lost-epoch requires SIG0,STOP0,SIG1,DONE1,CTR".into());
+    };
+    const ADVANCES: u64 = 3;
+    const STUCK: u64 = 12;
+    let h = Hooks::new(backing);
+    let timeout = Duration::from_secs(15);
+    wait_until(backing, ended, timeout, || {
+        ram_u64(backing, sig0).unwrap_or(0) >= 1 && ram_u64(backing, sig1).unwrap_or(0) >= 1
+    })?;
+    let (mut forced, mut advanced, mut stuck, mut most_stuck) = (0u64, 0u64, 0u64, 0u64);
+    let mut last = ram_u64(backing, ctr)?;
+    // The next hold is armed before each release, so vCPU 0's retry of the same lookup is held (and loses) again.
+    let mut tag = h.arm(0, POOLED_BEFORE_DRAIN)?;
+    loop {
+        wait_until(backing, ended, timeout, || h.get(0, REACHED) == tag)
+            .map_err(|e| format!("store-lost-epoch round {forced} reach: {e}"))?;
+        // (Held: the counter is stable.)
+        let now = ram_u64(backing, ctr)?;
+        if now != last {
+            (advanced, stuck, last) = (advanced + 1, 0, now);
+        } else if forced != 0 {
+            stuck += 1;
+            most_stuck = most_stuck.max(stuck);
+            if stuck >= STUCK {
+                h.release(0, tag);
+                return Err(format!(
+                    "store-lost-epoch: {stuck} lost epochs in a row without progress (counter {now}, {forced} forced)"
+                ));
+            }
+        }
+        if advanced >= ADVANCES {
+            h.release(0, tag);
+            break;
+        }
+        // A peer's reclamation in progress (requested, not released): vCPU 0 cannot have acknowledged it while held.
+        wait_until(backing, ended, timeout, || {
+            backing.store_barrier_snapshot().is_some_and(|(req, rel, ..)| req > rel)
+        })
+        .map_err(|e| format!("store-lost-epoch round {forced} barrier: {e}"))?;
+        let next = h.arm(0, POOLED_BEFORE_DRAIN)?;
+        h.release(0, tag);
+        if h.get(0, TIMEOUT) == tag {
+            return Err(format!("store-lost-epoch round {forced} hold timed out"));
+        }
+        forced += 1;
+        tag = next;
+    }
+    write_ram_u64(backing, stop0, 1)?;
+    wait_until(backing, ended, timeout, || ram_u64(backing, sig0).unwrap_or(0) == 2)
+        .map_err(|e| format!("store-lost-epoch sig0==2: {e}"))?;
+    write_ram_u64(backing, done1, 1)?;
+    Ok(json!({
+        "mode": "store-lost-epoch",
+        "forced": forced,
+        "advanced": advanced,
+        "most_stuck": most_stuck,
     }))
 }
 
