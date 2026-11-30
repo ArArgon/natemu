@@ -109,8 +109,8 @@ off, as by default: containment must hold with object validation alone, E3). Eve
 end within its bound (10 s; watchdog runs: the watchdog + 5 s) and print the driver's teardown line with every vCPU joined
 and destroyed, the VM destroyed (status 0) and no child process left (no compile server alive or unreaped); each is
 followed at once by a fresh process running fixture programs on as many vCPUs, which must match QEMU. (1, 4) Every
-run-time tamper of the driver (forged literal exit, link-point offset, next-page reply given twice, system decode, linked
-word and link record before a flush, a computed exit naming the block entry, a link point's target changed alone, the
+run-time tamper of the driver (forged literal exit, link-point offset, next-page reply given twice, system decode, a
+computed exit naming the block entry, a link point's target changed alone, the
 stop word at a block entry, access sites off the instruction grid or of
 the wrong kind; and, generated code running at EL0, system instructions and accesses to the private window forged over a
 block's entry: EL0_FORGED) on each vCPU v at N = 1..4, the others in linked loops: v halts with
@@ -398,9 +398,12 @@ def cmd_smp(a, host, runtime):
     # The lost race below needs the CPUs' NEG loops to overlap; a host that deschedules all but one for the loop's few ms
     # misses it (3 of about 2,400 neg-race runs to Nov 17, all beside other heavy host work). A run without it repeats neg-race@N, up to
     # four more runs, each judged as above, before the check counts it.
+    # (U3: the CPUs share one store, so each exit is linked once, by whichever CPU takes it first: a run's links are the
+    # sum over its CPUs, where the per-vCPU design compared the CPU that linked most.)
+    def linked(name):
+        return [sum(s['linked'] for s in e['stats']) for e in entries if e['name'] == name and e.get('stats')]
     def raced(n):
-        race = [s['linked'] for e in entries if e['name'] == f'neg-race@{n}' for s in e.get('stats', [])]
-        free = [s['linked'] for e in entries if e['name'] == f'neg-private@{n}' for s in e.get('stats', [])]
+        race, free = linked(f'neg-race@{n}'), linked(f'neg-private@{n}')
         return not (race and free) or max(race) > max(free)
     for n in a.cpus:
         for retry in range(4):
@@ -417,10 +420,9 @@ def cmd_smp(a, host, runtime):
     # race-free loop ever takes (the same code; its other exits are taken in both).
     lost, entries_lost = 0, []
     for n in a.cpus:
-        race = [s['linked'] for e in entries if e['name'] == f'neg-race@{n}' for s in e['stats']]
-        free = [s['linked'] for e in entries if e['name'] == f'neg-private@{n}' for s in e['stats']]
+        race, free = linked(f'neg-race@{n}'), linked(f'neg-private@{n}')
         if race and free:
-            print(f"neg-race@{n}: linked exits per CPU {sorted(set(race))}, race-free {sorted(set(free))}", flush=True)
+            print(f"neg-race@{n}: linked words per run {sorted(set(race))}, race-free {sorted(set(free))}", flush=True)
             if max(race) <= max(free): lost += 1; print(f'neg-race@{n}: no CPU took the lost-race self-exit')
             if max(race) <= max(free): entries_lost.append((f'neg-race@{n}', ['no CPU took the lost-race self-exit']))
     write_results(a.out, [(e['name'], e['diffs']) for e in entries] + entries_lost)
@@ -2222,8 +2224,8 @@ def chain_section(count=600, trips=3):
 
 def tamper_kinds(fixture):
     """Every run-time tamper of the driver: (name, driver options for the tampered vCPU, its section, its expected halt).
-    `--tamper-after` is not here: it corrupts after every vCPU stopped (the host self-check, run_slice2_probes.py)."""
-    flush = ['1', '--code-cache', 32768]
+    `--tamper-after` is not here: it corrupts after every vCPU stopped (the host self-check, run_slice2_probes.py), and
+    so is a corrupted linked word since U3 (nothing reads one back before a flush: `--tamper-after word` there)."""
     system = 'rip 0x100000\ncpl 0\ncode ' + ref.assemble('mov rax, cr0\nnop').hex() + '\n'
     load = 'rip 0x100000\ncode ' + ref.assemble('mov rax, qword ptr [0x200000]\nnop').hex() + '\nmemory 0x200000 0102030405060708\n'
     return [('forge-exit', ['--forge-exit'], fixture, 'bad_reply'),
@@ -2232,7 +2234,6 @@ def tamper_kinds(fixture):
             ('system', ['--tamper', 'system'], system, 'bad_reply'),
             ('site', ['--tamper', 'site'], load, 'unknown_abort'),
             ('site-kind', ['--tamper', 'site-kind'], load, 'site_mismatch'),
-            *[(k, flush + ['--tamper', k], chain_section(), 'bad_link') for k in ('word',)],
             ('dispatch', ['--tamper', 'dispatch'], fixture, 'bad_reply'),
             ('target', ['--tamper', 'target'], fixture, 'bad_reply'),
             # Not LOOP: its entry word is its exit's link point, which the reply check refuses (bad_reply) once forged.

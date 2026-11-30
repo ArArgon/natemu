@@ -14,12 +14,12 @@ leaf calls (`call F` ... `F: body; ret`). Two forms are generated mechanically f
 
 The VM's final GPRs, masked RFLAGS and memory must equal the interpreted state, and it must stop at the looping form's end. Counters:
 without a flush (only the one requested when the driver writes guest RAM), host translation requests must equal the
-distinct block RIPs (every block is compiled once and then found in the VM); a forced small code cache (`--code-cache`,
-at least the largest block) must flush repeatedly and still match; a cache smaller than that is refused. Linking (S2c): a
+distinct block RIPs (every block is compiled once and then found in the VM); the smallest store (one region,
+one chunk of code and of records, 64 lookup slots) must flush repeatedly and still match; a cache smaller than that is refused. Linking (S2c): a
 hot loop at N and 2N iterations makes the same resident entries, and a forged literal exit (its RIP move no longer
 builds its link point's target) is refused at the reply (`bad_reply`, E2; the linker's own check stays behind it); every run self-checks its link points (the driver). A non-terminating loop must be stopped by the watchdog. Run-time tamper checks
 (driver `--tamper`, `--tamper-after`): a link point reported outside its block is refused (`bad_reply`); a corrupted linked
-branch or link record makes the next flush halt (`bad_link`) and is refused by the host's self-check
+word (a trampoline's or an `svc` word's link made `b .+4`) is refused by the host's self-check after the run
 (`links_check`), as is a split block's probing stub's `adr`, re-pointed at its hot copy, aimed one word further
 (split-check plan step A; the same loop untampered passes the check). Self-modifying code (S2e): stores into the running block (next instruction, an already executed one in a
 loop, page-crossing), into another block's page, data on a loop's own code page, and FEX's upstream SelfModifyingCode tests
@@ -253,6 +253,10 @@ def smc_programs():
 
 # (probe, extra run-program arguments, expect repeated flushes: True, none: False, either: None)
 RUNS = [(p['name'], args, False) for p in PROBES for args in ([], ['1'], ['2'])]
+REGION_HEAD = 2 << 20   # natemu_abi::execution::cache::REGION_HEAD: a store region's head alias, before its code
+# The smallest store (one region, one chunk of code, one of records, 64 lookup slots): the test hooks' limits.
+SMALLEST_STORE = ['--shared-code', '126']
+SMALLEST_ENV = dict(os.environ, NATEMU_STORE_REGION_CAP='1', NATEMU_STORE_RECORD_LIMIT='262144', NATEMU_STORE_L2_LIMIT='64')
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
@@ -304,13 +308,15 @@ def main():
         out.append(entry)
         print(f"{name} {' '.join(args)}: {'fail' if diffs else 'match'} {entry.get('stats', {})} {'; '.join(diffs)[:300]}")
 
-    # Derived from semantics (see add_chain): a forced code cache of the smallest size flushes repeatedly and still
-    # matches; a straight-line program of 33,000 blocks reaches its end although its host work (one compile per block)
-    # far exceeds the watchdog, which bounds guest time between host exits only.
-    for (count, trips), args, flushes in [((1200, 3), ['1', '--code-cache', '32768'], True), ((1200, 3), ['2', '--code-cache', '32768'], True),
+    # Derived from semantics (see add_chain): the store at its smallest flushes repeatedly and still matches; a
+    # straight-line program of 33,000 blocks reaches its end although its host work (one compile per block) far exceeds
+    # the watchdog, which bounds guest time between host exits only. (Since U1 `--code-cache` only sets the least code
+    # the VM's one store holds, a whole region at least: the smallest store is one region, one chunk of its code, one of
+    # its records and 64 lookup slots, the test hooks' limits, as `run_u4.py`'s `one-region`.)
+    for (count, trips), args, flushes in [((1200, 3), ['1'] + SMALLEST_STORE, True), ((1200, 3), ['2'] + SMALLEST_STORE, True),
                                          ((33000, None), ['1', '--watchdog-ms', '2000'], False)][a.shard[0] - 1::a.shard[1]]:
         program, result, end = add_chain(count, trips)
-        state, err = run(program['name'], program, args)
+        state, err = run(program['name'], program, args, env=SMALLEST_ENV if flushes else None)
         diffs = [f'host error: {err}'] if state is None else ref.compare(result, [ref.num(v) for v in state['gpr']],
                  ref.num(state['rflags']), ref.num(state['rip']), state['memory'])
         if state is not None:
@@ -321,41 +327,31 @@ def main():
         out.append({'name': program['name'], 'args': args, 'stats': state and state['stats'], 'diffs': diffs, 'stderr': err})
         print(f"{program['name']} {' '.join(args)}: {'fail' if diffs else 'match'} {state and state['stats']} {'; '.join(diffs)[:300]}")
 
-    # Perf chunk 6: more blocks than the cache's records hold, at the largest code cache (as boots run): two trips, so the
-    # second finds the blocks placed after the last flush and asks again for the others. November 10 (arena 256 MiB,
-    # index 1 Mi blocks): 1,200,000 one-instruction ADDs fill the 128 MiB code area first (about 870,000 blocks of 138
-    # bytes; the index would need 1,048,576); 3,600,000 `add rax, [rsi]` in blocks of three (1,200,000 blocks, three
-    # access sites each, 280 bytes of record: 160 plus 40 per site) fill the 256 MiB metadata arena first (at about
-    # 958,000). Each at least three times over the two trips. Equal bytes, so the host reuses one compile per page
-    # offset: the case is about placement. Both flush when full and still match.
-    code_max = str(128 * 2**20 - 0x19000)    # CODE_BYTES_MAX - HEAD_BYTES (the step slot, the 16 KiB dispatcher area, the 20 KiB of shared probes)
-    for count, block, load, full in shard.take([(1_200_000, '1', None, 0), (3_600_000, '3', 0x1000_0000, 1)], a.shard):
+    # Perf chunk 6: more blocks than one span of the store holds: two trips, so the second finds the blocks placed after
+    # the last flush and asks again for the others. Since U1 the VM has one store, of whole regions, and the span that
+    # fills is chosen by the test hooks' limits on the default store (two regions), the others left as they are:
+    # 400,000 one-instruction ADDs against 8 MiB of code (NATEMU_STORE_CODE_LIMIT, about 100,000 blocks of 80 bytes);
+    # 600,000 `add rax, [rsi]` in blocks of three (200,000 blocks, three access sites each, 280 bytes of record: 160
+    # plus 40 per site) against 16 MiB of records (NATEMU_STORE_RECORD_LIMIT, about 60,000). Each fills at least three
+    # times over the two trips. Equal bytes, so the host reuses one compile per page offset: the case is about
+    # placement. Both flush when full and still match.
+    for count, block, load, full in shard.take([(400_000, '1', None, 0), (600_000, '3', 0x1000_0000, 1)], a.shard):
         program, result, end = add_chain(count, 2, step=0, load=load)
-        cache = code_max
-        if full == 0:
-            # Blocks denser than 128 bytes (data tables, hot/cold layout, extended blocks) fill the 1 Mi index before the code area, so the
-            # code area could never be what fills: measure the bytes a block takes (4,000 blocks, the head being the capacity
-            # less the request) and, when the index would come first, size the cache to hold 80% of the index's blocks.
-            probe, _, _ = add_chain(4000, 1, step=0)
-            ps, _ = run('adds-size', probe, [block, '--code-cache', str(1 << 20)])
-            if ps is not None:
-                k = ps['stats']['k1']
-                per = (k['used'][0] - (k['capacity'][0] - (1 << 20))) / ps['stats']['distinct']
-                if per * (1 << 20) < int(code_max) * 1.1:
-                    cache = str(int(0.8 * per * (1 << 20)))
-        args = [block, '--code-cache', cache, '--watchdog-ms', '60000']
-        state, err = run(program['name'], program, args)
+        args = [block, '--watchdog-ms', '60000']
+        limit, span_limit = {0: ('NATEMU_STORE_CODE_LIMIT', 8 << 20), 1: ('NATEMU_STORE_RECORD_LIMIT', 16 << 20)}[full]
+        state, err = run(program['name'], program, args, env=dict(os.environ, **{limit: str(span_limit)}))
         diffs = [f'host error: {err}'] if state is None else ref.compare(result, [ref.num(v) for v in state['gpr']],
                  ref.num(state['rflags']), ref.num(state['rip']), state['memory'])
         if state is not None:
             st, filled = state['stats'], state['stats']['k1']['full']
             if state['stop'] != 'reached' or ref.num(state['rip']) != end: diffs.insert(0, f"stopped {state['stop']} at {state['rip']}")
             if st['flushes'] < 3 or not filled[full] or any(filled[k] for k in range(3) if k != full) or st['requests'] <= st['distinct']:
-                diffs.append(f"expected flushes at a full {['code area', 'arena', 'index'][full]}: flushes {st['flushes']}, full {filled}, requests {st['requests']} for {st['distinct']} blocks")
-            # Filled to its end (the code area within its largest block, the arena within one record: 280 bytes here).
-            peak, cap = st['k1']['peak'][full], st['k1']['capacity'][full]
-            if not cap - (32768 if full == 0 else 280 if full == 1 else 0) <= peak <= cap:
-                diffs.append(f"expected the {['code area', 'arena', 'index'][full]} filled to its capacity {cap}, peak {peak}")
+                diffs.append(f"expected flushes at a full {['code span', 'records span', 'index'][full]}: flushes {st['flushes']}, full {filled}, requests {st['requests']} for {st['distinct']} blocks")
+            # The code span filled to its limit, within its last chunk (256 KiB: a placement that does not fit the
+            # chunk's rest claims the next, which the limit refuses; `peak[0]` is a row offset: the region's head alias,
+            # 2 MiB, comes first). The report has no peak of the store's records.
+            if full == 0 and not span_limit - (256 << 10) <= st['k1']['peak'][0] - REGION_HEAD <= span_limit:
+                diffs.append(f"expected the code span filled to its limit {span_limit}, peak {st['k1']['peak'][0] - REGION_HEAD}")
         failures += bool(diffs)
         out.append({'name': program['name'], 'args': args, 'stats': state and state['stats'], 'diffs': diffs, 'stderr': err})
         print(f"{program['name']} {' '.join(args)}: {'fail' if diffs else 'match'} {state and {k: state['stats'][k] for k in ('requests', 'distinct', 'flushes')}} "
@@ -406,8 +402,9 @@ def main():
         print(f"forged-exit: {'match' if ok else 'fail'} {state and state['stop']} {state and state['reason']}")
 
         # Run-time tampering (driver options): what admission and the resident never produce must be caught. A host-supplied
-        # link point outside its block is refused at placement; a corrupted linked branch
-        # (corrupted just before a flush) halts the unlink, and the host's self-check refuses the same corruption after a run.
+        # link point outside its block is refused at placement; a corrupted linked word is refused by the host's self-check
+        # after a run. (U3 undoes no link before a flush, so nothing reads a linked word back at run time: the per-vCPU
+        # design's "corrupted before a flush, the unlink halts" has no successor, and the driver has no `--tamper word`.)
         flush_args = ['1', '--code-cache', '32768']
         program = add_chain(600, 3)[0]
         state, err = run('tamper-offset', program, flush_args + ['--tamper', 'offset'])
@@ -416,11 +413,6 @@ def main():
         out.append({'name': 'tamper-offset', 'diffs': [] if ok else ['check failed (see the log)'], 'stop': state and state['stop'], 'reason': state and state['reason'], 'stderr': err})
         print(f"tamper offset: {'match' if ok else 'fail'} {state and state['stop']} {state and state['reason']} {err}")
         for kind in ('word',):
-            state, err = run(f'tamper-{kind}', program, flush_args + ['--tamper', kind])
-            ok = state is not None and state['tampered'] and state['stop'] == 'resident' and state['reason'].startswith('bad_link')
-            failures += not ok
-            out.append({'name': f'tamper-{kind}', 'diffs': [] if ok else ['check failed (see the log)'], 'stop': state and state['stop'], 'reason': state and state['reason'], 'stderr': err})
-            print(f"tamper {kind} before a flush: {'match' if ok else 'fail'} {state and state['stop']} {state and state['reason']} {err}")
             small, _, _ = add_chain(3, 40)
             state, err = run(f'tamper-after-{kind}', small, ['--tamper-after', kind])
             ok = state is not None and state['tampered'] and state['stop'] == 'reached' and state['links_check'] != 'ok'

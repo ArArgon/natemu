@@ -120,7 +120,7 @@ mod tests {
             "--device-at",
             "0x1000",
             "--tamper",
-            "word",
+            "offset",
             "--tamper",
             "site",
             "--kick-vcpu",
