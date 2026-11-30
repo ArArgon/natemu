@@ -31,7 +31,8 @@ use crate::{
 /// 44: U3 guard A (piece 8): the guard stub is 16 words and compares its page's code generation
 /// ([`cache::guard_words`], [`cache::ctlb_entry`], `GUARD_LEAD` 64).
 /// 45: U3: each vCPU's stop RIP and host fences published beside `synced` ([`cache::store::limits_at`]).
-pub const MODE: u64 = 45;
+/// 46: `Block::adopters`, `Unified::adoption_refills`.
+pub const MODE: u64 = 46;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -2013,6 +2014,7 @@ pub mod cache {
     #[repr(C)]
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct Unified {
+        /// Blocks a peer placed that this vCPU took for the first time (each a request it did not make).
         pub adoptions: u64,
         pub lost_cases: u64,
         pub admit_stale: u64,
@@ -2046,6 +2048,8 @@ pub mod cache {
         pub guard_miss_dead: u64,
         /// [`unified::FORMS`], each `[supervisor, user]`, sampled at stops.
         pub transfers: [[u64; 2]; 5],
+        /// L1 fills of a peer's block this vCPU had adopted before (its entry was emptied or evicted since).
+        pub adoption_refills: u64,
     }
     pub mod unified {
         /// [`super::Unified::l1_emptied`]'s causes, in order.
@@ -2454,6 +2458,10 @@ pub mod cache {
         /// U3: the counter read after its code's synchronization completed (shared-code plan section 4): a direct link
         /// into it is written only when every other vCPU's `synced` is beyond it.
         pub stamp: u64,
+        /// U2: the vCPUs (bits) other than its placer that have adopted it (an `AtomicU64`, set once a vCPU): what tells a
+        /// first adoption, a host or pool request saved, from a later L1 refill of the same block.
+        pub adopters: u64,
+        pub _pad_adopters: u64,
     }
     pub const BLOCK_UNREADY: u32 = 0;
     pub const BLOCK_READY: u32 = 1 << 0;
@@ -7997,7 +8005,7 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 45);
+        assert_eq!(MODE, 46);
         assert_eq!(cache::SPLIT_GEN_LEN, 256);
         assert_eq!(cache::SPLIT_GEN, cache::HOST_AWAY + cache::MAX_VCPUS * 8);
         assert_eq!(cache::SPLIT_GEN % 8, 0);

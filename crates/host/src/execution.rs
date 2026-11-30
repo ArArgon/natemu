@@ -1678,6 +1678,7 @@ pub struct K1 {
 #[derive(Debug, serde::Serialize)]
 struct K1Unified {
     adoptions: u64,
+    adoption_refills: u64,
     lost_cases: u64,
     admit_stale: u64,
     admit_flushed: u64,
@@ -1716,6 +1717,7 @@ impl From<&cache::Unified> for K1Unified {
     fn from(u: &cache::Unified) -> Self {
         Self {
             adoptions: u.adoptions,
+            adoption_refills: u.adoption_refills,
             lost_cases: u.lost_cases,
             admit_stale: u.admit_stale,
             admit_flushed: u.admit_flushed,
@@ -7072,7 +7074,7 @@ mod tests {
         let v = serde_json::to_value(k1_stats(area)).unwrap();
         let u = v.get("unified").expect("unified, with every counter zero");
         for name in [
-            "adoptions", "lost_cases", "admit_stale", "admit_flushed", "refusals", "refusals_debug", "spec_misses", "kills",
+            "adoptions", "adoption_refills", "lost_cases", "admit_stale", "admit_flushed", "refusals", "refusals_debug", "spec_misses", "kills",
             "kill_kicks", "drains", "drained_entries", "ctlb_drained", "gen16_wraps", "lin_walked", "pool_calls",
             "pool_calls_after_reset", "link_trips", "links_local", "links_guarded", "links_checked", "links_deferred_synced",
             "links_armed", "links_lost", "links_far", "guard_misses", "guard_miss_dead",
@@ -7882,10 +7884,10 @@ mod tests {
 
     #[test]
     fn shared_mode_rejects_mismatched_abi_version() {
-        assert_eq!(exec::MODE, 45);
+        assert_eq!(exec::MODE, 46);
         assert!(!exec::mode_accepted(38));
-        assert!(!exec::mode_accepted(44));
-        assert!(!exec::mode_accepted(46));
+        assert!(!exec::mode_accepted(45));
+        assert!(!exec::mode_accepted(47));
         assert!(!exec::mode_accepted(0));
         assert!(exec::mode_accepted(exec::MODE));
     }

@@ -1259,7 +1259,15 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
     if !(f.there && old_id == id) || lin_need != 0 {
         let frames = !(f.there && old_id == id);
         if frames && block_by_id(id).owner != vcpu() as u32 {
-            control().unified.adoptions += 1;
+            // (First by this vCPU, or a refill: the block's own word says, set once a vCPU.)
+            let adopters = unsafe { AtomicU64::from_ptr(&raw mut (*block_ptr_by_id(id)).adopters) };
+            let bit = 1u64 << vcpu();
+            if adopters.load(Acquire) & bit != 0 {
+                control().unified.adoption_refills += 1;
+            } else {
+                adopters.fetch_or(bit, SeqCst);
+                control().unified.adoptions += 1;
+            }
         }
         let pages_cap = pages();
         let p0 = source_gpa[0];
@@ -2187,7 +2195,7 @@ pub fn place(
         return PlaceOutcome::Full;
     };
     let (start, code, hot) = (claim.start, claim.code, claim.hot);
-    let mut record = Block { spec: guess_spec(staged_sites.iter().copied()), _pad_spec: 0, stamp: 0,
+    let mut record = Block { spec: guess_spec(staged_sites.iter().copied()), _pad_spec: 0, stamp: 0, adopters: 0, _pad_adopters: 0,
         rip: h.guest_rip,
         context,
         source_gpa,
@@ -3143,7 +3151,7 @@ pub fn copy_pooled(
         relocate(code, u64::from(e.dispatch_exit), dispatcher_for(context));
         point_probes(code, (0..e.sites_count()).map(|i| e.site(i)), context);
     }
-    let mut record = Block { spec: guess_spec((0..e.sites_count()).map(|i| e.site(i))), _pad_spec: 0, stamp: 0,
+    let mut record = Block { spec: guess_spec((0..e.sites_count()).map(|i| e.site(i))), _pad_spec: 0, stamp: 0, adopters: 0, _pad_adopters: 0,
         rip,
         context,
         source_gpa,
@@ -3217,7 +3225,7 @@ pub fn place_system(
     }
     let code = 0;
     let links = [LinkPoint::NONE; MAX_LINK_POINTS];
-    let record = Block { spec: 0, _pad_spec: 0, stamp: 0,
+    let record = Block { spec: 0, _pad_spec: 0, stamp: 0, adopters: 0, _pad_adopters: 0,
         rip,
         context,
         source_gpa,
@@ -3266,7 +3274,7 @@ pub fn place_interpreted(linear: u64, key: u64, i: &Insn) -> Option<()> {
         control().reset_cause = 3;
         return None;
     }
-    let record = Block { spec: 0, _pad_spec: 0, stamp: 0,
+    let record = Block { spec: 0, _pad_spec: 0, stamp: 0, adopters: 0, _pad_adopters: 0,
         rip: linear,
         context: key,
         source_gpa: [u64::MAX; 2],
@@ -3429,7 +3437,7 @@ pub fn place_step(
     {
         return None;
     }
-    let record = Block { spec: 0, _pad_spec: 0, stamp: 0,
+    let record = Block { spec: 0, _pad_spec: 0, stamp: 0, adopters: 0, _pad_adopters: 0,
         rip: h.guest_rip,
         context,
         source_gpa,
