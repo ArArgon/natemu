@@ -290,9 +290,7 @@ fn lookup_with_walks(
     };
     let va1 = (rip & !4095).wrapping_add(4096);
     cache::lookup(rip, context, gpa0, count_remap, &mut |snap| {
-        if !cache::gens_live_snap(snap) {
-            return cache::Mapped::No;
-        }
+        // (U6: `execute_match` has just found the candidate's generations live; no second read here.)
         let f1 = if snap.paddr2 == u64::MAX {
             cache::WALK_GLOBAL
         } else {
@@ -1169,19 +1167,36 @@ unsafe fn sys_fast(frame: &NativeFrame, elr: u64) {
     let s = unsafe { &mut *record() };
     let rip = frame.x[0];
     let p = crate::perf::enter(crate::perf::LOOKUP);
-    let found = page_record::answer_peek(s, rip & !4095).and_then(|(gpa0, _)| {
-        cache::lookup_peek(rip, s.cpu.code_context(), gpa0, true, |va| {
-            page_record::answer_peek(s, va)
+    let generation = s.generation;
+    let context = s.cpu.code_context();
+    // U6: a decode this vCPU validated and nothing has invalidated since ([`cache::sys_current`]) is used as it is
+    // (`main` took a current decode the same way): no page record, shared-table probe or `admit`. A peer's decode is
+    // still held against this vCPU's limits (review M8), which may have moved.
+    let current = cache::sys_current(rip, context, generation)
+        .filter(|b| b.owner == s.vcpu as u32 || !debug_refuses(s, rip, b, true));
+    let mut global = false;
+    let found = current.or_else(|| {
+        page_record::answer_peek(s, rip & !4095).and_then(|(gpa0, flags0)| {
+            global = leaves(s, [flags0, cache::WALK_GLOBAL]) & cache::WALK_GLOBAL != 0;
+            cache::lookup_peek(rip, context, gpa0, true, |va| page_record::answer_peek(s, va)).map(|(b, _)| b)
         })
-        .map(|(b, _)| b)
     });
     crate::perf::leave(p);
-    let generation = s.generation;
     let Some((i, sys_pages)) = found
         .filter(|b| b.flags & cache::SYSTEM != 0)
         .filter(|b| matches!(cache::system_of(b).kind, system::SYSCALL | system::SYSRET | system::SYSENTER | system::INT | system::IRET))
         // (U2: a peer's decode of frames this vCPU has not marked goes the full way, which marks them.)
-        .filter(|b| admit(s, cache::id_of(b), rip, generation, false) == cache::Admit::Yes)
+        .filter(|b| {
+            if current.is_some() {
+                return true;
+            }
+            let admitted = admit(s, cache::id_of(b), rip, generation, false) == cache::Admit::Yes;
+            // (One page only: a crossing decode's second leaf is not looked at here.)
+            if admitted && b.source_gpa[1] == u64::MAX {
+                cache::sys_current_note(rip, context, b, global, generation);
+            }
+            admitted
+        })
         .map(|b| (cache::system_of(b), 1 + u64::from(b.source_gpa[1] != u64::MAX)))
     else {
         return declined(s, rip, SysFastDecline::NotCurrent);
@@ -1264,6 +1279,34 @@ unsafe fn sys_commit(
     }
     let context = s.cpu.code_context();
     cache::select_l1(context);
+    // U6: the target as the dispatcher would find it. An L1 entry of this RIP in the context's table is a block this
+    // vCPU admitted and has not drained since, under a mapping no TLB event has taken (a guard stub's entry: checked
+    // against the code TLB here, as the stub would): generated code enters it from a computed exit with no further
+    // check, and so does this. No shared-table lookup, no walk, no `admit`, no fill. (`main`'s `sys_fast` took a
+    // current block the same way.) Anything else goes the long way below, which fills the entry.
+    if s.cpu.rip != s.stop_at {
+        let p = crate::perf::enter(crate::perf::LOOKUP);
+        let hit = cache::l1_current(s.cpu.rip, context).filter(|&id| {
+            let b = cache::block_by_id(id);
+            b.flags & cache::SYSTEM == 0
+                && !(s.cpu.rflags & RFLAGS_RF != 0 && (b.flags & cache::STI_FIRST != 0 || first_test_fires(b)))
+        });
+        crate::perf::leave(p);
+        if let Some(target_id) = hit {
+            s.l2_hits += 1;
+            if ran.is_some_and(|id| s.generation != generation || cache::block_by_id(id).flags & cache::DEAD != 0) {
+                s.stale_links += 1;
+            }
+            #[cfg(feature = "perf")]
+            {
+                cache::control().system_from[SYS_FAST] += 1;
+            }
+            unsafe {
+                try_enter(s, Some(target_id));
+                dispatch(s)
+            }
+        }
+    }
     let p = crate::perf::enter(crate::perf::LOOKUP);
     let mut walks = WalkCache::new();
     let found = if s.cpu.rip == s.stop_at {
@@ -1388,9 +1431,7 @@ unsafe fn miss_fast(frame: &NativeFrame) {
     };
     let va1 = (rip & !4095).wrapping_add(4096);
     let lookup_res = cache::lookup(rip, context, gpa0, false, &mut |snap| {
-        if !cache::gens_live_snap(snap) {
-            return cache::Mapped::No;
-        }
+        // (U6: `execute_match` has just found the candidate's generations live; no second read here.)
         let f1 = if snap.paddr2 == u64::MAX {
             cache::WALK_GLOBAL
         } else {
