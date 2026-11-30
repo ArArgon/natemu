@@ -52,3 +52,27 @@ No timeouts or missing tools; no environmental failures. Nothing was fixed or co
 
 Setup notes: smoke-wt's `third_party/FEX` was an empty directory; I cloned it (from another local worktree) at the pin 22cd3b5c into it (untracked
 by this checkout's git status, no commit). The M3 and rented M4 checkouts have their own FEX clone at the pin.
+
+## Follow-up at `9c64ba65` (branch `u4-smokefix`, M2 Max)
+
+1. **`smp/kicks` peer-kick: no defect left; the mosaic's failure was the `synced` starvation that `u6-guard` fixed.**
+   In the mosaic's run (`-291f`, `out/kicks/kicks.json`) vCPU 1 made 910,425 linker trips in its 2,000,000-pass spin:
+   every link it wanted was deferred by `synced`, because vCPU 0 never came back to its resident from its linked hot
+   loop ([u6-guard.md](u6-guard.md) section 4). vCPU 0 ran its whole loop meanwhile (3 blocks, 2 requests, no stop,
+   final state right), so vCPU 1's store and SGI came after vCPU 0 had finished: nothing left to stop. At `9c64ba65`
+   (with the kick for a vCPU that is behind, `8f87f29f`) vCPU 1 makes 6 linker trips, and vCPU 0 takes the peer's
+   SGIs (2 or 3 stops at an exit) and translates its loop again (4 requests). Passed five times: runs
+   `20261130-065601-b6d7` (first attempt and rerun), `-070649-da04`, `-070743-07f9` (both attempts).
+2. **`smp/kicks` forged stop: an old-design expectation, both forms one cause** (`bbec6b4e`). The driver forges V's
+   own copy of its first block. All four vCPUs compile the shared loop at once and the copy placed first is the one
+   every vCPU runs; the others are left dead (`unified.lost_cases`). V's copy won: every vCPU that entered it halts
+   with `bad_stop`. It lost: nobody runs it, and all four reach their end. The case now forges each vCPU's loop on its
+   own page (V halts, the others are cancelled) and, on one shared page, judges by whether V's copy won. Red at the tip
+   (`-b6d7`) and with a nop forged in place of the stop word (`-07f9`); green `-da04`.
+3. **`static/stack`: the new sequence is right; the checker now expects it** (`4672f068`). The `synced` stamp between
+   the SPSR write and `mov x16, x0` uses x9 to x11 and NZCV only (all restored afterwards), no stack, and leaves x0
+   alone; the restore after it is unchanged. Red `-972e`, new unit checks red against a weakened checker `-0bf5`,
+   green `-2379`.
+4. **`known-bugs.toml`** (`35208116`): `r1-serial-intermittent` and `pending-compiler-peer-ack` removed (the mosaic
+   and five runs of mine passed); `block-abandoned-worker-retire-timeout` kept (failed in `-199a` under two
+   concurrent unit runs).
