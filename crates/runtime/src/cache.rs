@@ -1924,7 +1924,7 @@ pub fn place(
         return PlaceOutcome::Full;
     };
     let (start, code, hot) = (claim.start, claim.code, claim.hot);
-    let mut record = Block {
+    let mut record = Block { spec: 0, _pad_spec: 0, stamp: 0,
         rip: h.guest_rip,
         context,
         source_gpa,
@@ -2833,7 +2833,7 @@ pub fn copy_pooled(
         relocate(code, u64::from(e.dispatch_exit), dispatcher_for(context));
         point_probes(code, (0..e.sites_count()).map(|i| e.site(i)), context);
     }
-    let mut record = Block {
+    let mut record = Block { spec: 0, _pad_spec: 0, stamp: 0,
         rip,
         context,
         source_gpa,
@@ -2907,7 +2907,7 @@ pub fn place_system(
     }
     let code = 0;
     let links = [LinkPoint::NONE; MAX_LINK_POINTS];
-    let record = Block {
+    let record = Block { spec: 0, _pad_spec: 0, stamp: 0,
         rip,
         context,
         source_gpa,
@@ -2955,7 +2955,7 @@ pub fn place_interpreted(linear: u64, key: u64, i: &Insn) -> Option<()> {
         control().full[2] += 1;
         return None;
     }
-    let record = Block {
+    let record = Block { spec: 0, _pad_spec: 0, stamp: 0,
         rip: linear,
         context: key,
         source_gpa: [u64::MAX; 2],
@@ -3114,7 +3114,7 @@ pub fn place_step(
     {
         return None;
     }
-    let record = Block {
+    let record = Block { spec: 0, _pad_spec: 0, stamp: 0,
         rip: h.guest_rip,
         context,
         source_gpa,

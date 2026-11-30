@@ -713,7 +713,7 @@ fn store_header_barrier_slicing_and_atomics() {
         released: 0,
         ack: [0; MAX_VCPUS],
         away: [1; MAX_VCPUS],
-        synced: [0; MAX_VCPUS],
+        _reserved_synced: [0; MAX_VCPUS],
         slot_contexts: [0; crate::execution::cache::DISPATCH_SLOTS],
         test_writer: 0,
         test_ready: 0,
@@ -729,6 +729,8 @@ fn store_header_barrier_slicing_and_atomics() {
         test_retired_epoch: 0,
         test_retired_id: 0,
         _pad_retired: 0,
+        armed: 0,
+        gen16_wraps: 0,
     };
     let vcpus = 3usize;
     assert!(vcpus < MAX_VCPUS);
@@ -861,4 +863,64 @@ fn publish_capped_enforces_limit_and_refunds_on_cas_loss() {
             "iter {iter}: {same_key_results:?}"
         );
     }
+}
+
+/// U2 (sequence D): a labeller racing the bump that wraps the low 16 bits (or saturates) never gets the wrapped value
+/// with the latch clear. `latch_first` false is the mutation (the value installed before the latch).
+fn wrap_race(start: u32, latch_first: bool) -> bool {
+    use std::sync::Arc;
+    for _ in 0..2000 {
+        let generation = Arc::new(AtomicU32::new(start));
+        let latch = Arc::new(AtomicU64::new(0));
+        let (g, l) = (generation.clone(), latch.clone());
+        let reader = std::thread::spawn(move || {
+            let mut bad = false;
+            for _ in 0..200 {
+                if let Some(v) = label_latched(&g, &l) {
+                    bad |= v & 0xffff == 0 && v != 0 || v == ROLLED;
+                }
+            }
+            bad
+        });
+        for _ in 0..3 {
+            if latch_first {
+                bump_latched(&generation, &latch);
+            } else {
+                let next = generation.load(SeqCst).saturating_add(1);
+                generation.store(next, SeqCst);
+                std::thread::yield_now();
+                if next & 0xffff == 0 || next == ROLLED {
+                    latch.store(1, SeqCst);
+                }
+            }
+        }
+        if reader.join().unwrap() {
+            return false;
+        }
+    }
+    true
+}
+#[test]
+fn a_wrapped_generation_is_never_labelled_before_its_flush() {
+    assert!(wrap_race(0xfffd, true));
+    assert!(wrap_race(0x0003_fffd, true));
+    assert!(wrap_race(ROLLED - 3, true));
+}
+#[test]
+fn bump_latched_reports_wraps_and_saturates() {
+    let (g, l) = (AtomicU32::new(0xfffe), AtomicU64::new(0));
+    assert!(!bump_latched(&g, &l));
+    assert_eq!((g.load(SeqCst), l.load(SeqCst)), (0xffff, 0));
+    assert_eq!(label_latched(&g, &l), Some(0xffff));
+    assert!(bump_latched(&g, &l));
+    assert_eq!((g.load(SeqCst), l.load(SeqCst)), (0x1_0000, 1));
+    assert_eq!(label_latched(&g, &l), None);
+    l.store(0, SeqCst);
+    assert_eq!(label_latched(&g, &l), Some(0x1_0000));
+    let (g, l) = (AtomicU32::new(ROLLED - 1), AtomicU64::new(0));
+    assert!(bump_latched(&g, &l));
+    assert!(bump_latched(&g, &l));
+    assert_eq!((g.load(SeqCst), l.load(SeqCst)), (ROLLED, 1));
+    l.store(0, SeqCst);
+    assert_eq!(label_latched(&g, &l), None);
 }

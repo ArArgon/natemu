@@ -26,7 +26,9 @@ use crate::{
 /// 41: S4a shared-store placement, `ChunkTable`, `PAGE_L1_HEADS` + `L1_ARENA`, `SYS_REC_CHUNKS`, D14.
 /// 42: U1, the unified store's clean-up: one layout (the store always on, each vCPU's private code its head alone) and the
 /// mechanisms of the staged design removed (`Control`, `Block` and the lookup area's layout change).
-pub const MODE: u64 = 42;
+/// 43: U2/U3 (docs/restructure/u2-u3-impl.md, piece 0): `store::Header::armed`/`gen16_wraps` and the `synced` page,
+/// `Block::spec`/`stamp`, `L1FrameItem::lnext` with the linear heads ([`cache::LIN_LOCAL`]), `Control`'s unified counters.
+pub const MODE: u64 = 43;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -751,7 +753,8 @@ pub mod cache {
             pub released: u64,
             pub ack: [u64; super::MAX_VCPUS],
             pub away: [u64; super::MAX_VCPUS],
-            pub synced: [u64; super::MAX_VCPUS],
+            /// Unused (U2/U3 piece 0): `synced[v]` lies at [`SYNCED_OFFSET`], a line a vCPU.
+            pub _reserved_synced: [u64; super::MAX_VCPUS],
             pub slot_contexts: [u64; super::DISPATCH_SLOTS],
             /// The test hook ([`super::Control::store_test`]): the vCPU (+ 1) that won the trampoline's writing, and 1 once
             /// it has written and synchronized it (a release store; an entry through it loads it first).
@@ -770,7 +773,23 @@ pub mod cache {
             pub test_retired_epoch: u64,
             pub test_retired_id: u32,
             pub _pad_retired: u32,
+            /// U2/U3: the vCPUs with an enabled instruction breakpoint (while not 0, no direct link is made).
+            pub armed: u64,
+            /// U2/U3: bumps that wrapped a page generation's low 16 bits (or saturated it), VM-wide.
+            pub gen16_wraps: u64,
         }
+        /// U2/U3 (shared-code plan section 4): `synced[v]`, an `AtomicU64` at lookup-span offset
+        /// `SYNCED_OFFSET + SYNCED_STRIDE * v`, a cache line of its own a vCPU: all ones while v is in its resident, else
+        /// the counter at its last return to generated code.
+        pub const SYNCED_OFFSET: u64 = 0x2000;
+        pub const SYNCED_STRIDE: u64 = 128;
+        pub const fn synced_at(v: usize) -> u64 {
+            SYNCED_OFFSET + SYNCED_STRIDE * v as u64
+        }
+        const _: () = assert!(
+            core::mem::size_of::<Header>() as u64 <= SYNCED_OFFSET
+                && SYNCED_OFFSET + SYNCED_STRIDE * super::MAX_VCPUS as u64 <= BLOCK as u64
+        );
         /// Where the test hook's trampoline lies: the first code word of the last region (`regions` regions).
         pub const fn trampoline(regions: u64) -> u64 {
             assert!(regions >= 1);
@@ -1042,10 +1061,25 @@ pub mod cache {
         pub entry: u32,
         pub block_id: u32,
         pub next: u32,
+        /// U2 piece L: the next item (index + 1; 0: none) of its linear chain ([`LIN_LOCAL`], [`LIN_GLOBAL`]).
+        pub lnext: u32,
+    }
+    /// U3: an item's `entry >> 16` for a code-TLB slot (its `block_id` field holds the slot), on a frame chain only.
+    pub const CTLB_ITEM: u32 = 0xffff;
+    /// U2 piece L: the heads of the linear chains of this vCPU's L1 items, [`LIN_BUCKETS`] `u64` words each: `{TLB epoch
+    /// (high 32 bits, [`Control::epoch`]'s low ones; the global heads keep 0), first item + 1 (low 32)}`. A bucket is
+    /// [`lin_bucket`] of a linear page number, or of [`LIN_REGION`]` | page >> 9` for an entry filled through a 2 MiB
+    /// leaf. Non-global entries' items are on [`LIN_LOCAL`]'s chains (a head of another epoch is empty: a CR3 load
+    /// empties them all by moving the epoch), global ones' on [`LIN_GLOBAL`]'s.
+    pub const LIN_LOCAL: usize = (L1_ARENA + L1_ARENA_ITEMS * core::mem::size_of::<L1FrameItem>()).next_multiple_of(4096);
+    pub const LIN_BUCKETS: usize = 1 << 15;
+    pub const LIN_GLOBAL: usize = LIN_LOCAL + 8 * LIN_BUCKETS;
+    pub const LIN_REGION: u64 = 1 << 52;
+    pub const fn lin_bucket(key: u64) -> usize {
+        (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - LIN_BUCKETS.trailing_zeros())) as usize
     }
     /// S4a private walk-free system-record chunk directory (`[0..count)` committed prefix per chunk).
-    pub const SYS_REC_CHUNKS: usize =
-        L1_ARENA + L1_ARENA_ITEMS * core::mem::size_of::<L1FrameItem>();
+    pub const SYS_REC_CHUNKS: usize = LIN_GLOBAL + 8 * LIN_BUCKETS;
     #[repr(C)]
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct SysRecChunk {
@@ -1898,6 +1932,86 @@ pub mod cache {
         pub oracle_ids_used: u32,
         pub block_at_oracle_checks: u64,
         pub block_at_oracle_mismatches: u64,
+        /// U2/U3 (docs/restructure/u2-u3-impl.md), appended. This vCPU's L1 table (+ 1; 0: none) of VM-wide dispatcher
+        /// slot k (`store::Header::slot_contexts`).
+        pub slot_tables: [u64; DISPATCH_SLOTS],
+        /// Moves at every drain of a frame's items: `admit` checks none ran between its `kept` and its fill.
+        pub drain_serial: u64,
+        /// 1 while this vCPU has an enabled instruction breakpoint (its share of `store::Header::armed`).
+        pub bp_armed: u64,
+        /// The shared L2 as this vCPU last read it from the header (refreshed at each epoch change).
+        pub table_slots: u64,
+        pub table_window: u64,
+        pub table_epoch: u64,
+        /// The counter at this vCPU's last cache reset ([`Unified::pool_calls_after_reset`]).
+        pub reset_at: u64,
+        pub unified: Unified,
+    }
+    /// U2/U3's counters (docs/restructure/u2-u3-impl.md section 6), per vCPU; the host reports their sums under
+    /// `unified`, every field always.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Unified {
+        pub adoptions: u64,
+        pub lost_cases: u64,
+        pub admit_stale: u64,
+        pub admit_flushed: u64,
+        pub refusals: u64,
+        pub refusals_debug: u64,
+        pub spec_misses: u64,
+        pub kills: u64,
+        pub kill_kicks: u64,
+        pub drains: u64,
+        pub drained_entries: u64,
+        pub ctlb_drained: u64,
+        /// Bumps this vCPU made that wrapped a generation's low 16 bits or saturated it.
+        pub gen16_wraps: u64,
+        /// [`unified::EMPTIED`].
+        pub l1_emptied: [u64; 6],
+        pub lin_walked: u64,
+        /// [`unified::RESETS`].
+        pub resets: [u64; 7],
+        pub pool_calls: u64,
+        pub pool_calls_after_reset: u64,
+        pub link_trips: u64,
+        pub links_local: u64,
+        pub links_guarded: u64,
+        pub links_checked: u64,
+        pub links_deferred_synced: u64,
+        pub links_armed: u64,
+        pub links_lost: u64,
+        pub links_far: u64,
+        pub guard_misses: u64,
+        pub guard_miss_dead: u64,
+        /// [`unified::FORMS`], each `[supervisor, user]`, sampled at stops.
+        pub transfers: [[u64; 2]; 5],
+    }
+    pub mod unified {
+        /// [`super::Unified::l1_emptied`]'s causes, in order.
+        pub const EMPTIED: [&str; 6] = ["cr3", "invlpg", "fault", "kill", "arena", "evicted"];
+        pub const CR3: usize = 0;
+        pub const INVLPG: usize = 1;
+        pub const FAULT: usize = 2;
+        pub const KILL: usize = 3;
+        pub const ARENA: usize = 4;
+        pub const EVICTED: usize = 5;
+        /// [`super::Unified::resets`]'s causes: the store span that was full (code, records, the L2), a generation
+        /// wrap, a breakpoint armed, the host's request, and a reset joined for another vCPU's.
+        pub const RESETS: [&str; 7] = ["code", "records", "l2", "wrap", "breakpoint", "host", "peer"];
+        pub const RESET_CODE: usize = 0;
+        pub const RESET_RECORDS: usize = 1;
+        pub const RESET_L2: usize = 2;
+        pub const RESET_WRAP: usize = 3;
+        pub const RESET_BREAKPOINT: usize = 4;
+        pub const RESET_HOST: usize = 5;
+        pub const RESET_PEER: usize = 6;
+        /// [`super::Unified::transfers`]'s exit forms.
+        pub const FORMS: [&str; 5] = ["local", "guarded", "checked", "computed", "unlinked"];
+        pub const LOCAL: usize = 0;
+        pub const GUARDED: usize = 1;
+        pub const CHECKED: usize = 2;
+        pub const COMPUTED: usize = 3;
+        pub const UNLINKED: usize = 4;
     }
     /// [`Control::stop_test`]: at every block entry from the resident, generated code runs a few instructions by software
     /// step (1 to [`STOP_TEST_STEPS`], one more each round), then takes a doorbell there exactly as an IRQ (the resident's
@@ -2270,6 +2384,13 @@ pub mod cache {
         pub state: u32,
         /// `PAGE_GENS` values sampled before guest bytes were read for `source_gpa[0]` and `source_gpa[1]`.
         pub page_generations: [u32; 2],
+        /// U2 (D11): the compat32 x87 guess its code was compiled for ([`super::State::x87_guess`]); 0: right under any
+        /// x87 state. A vCPU whose state differs never adopts it.
+        pub spec: u32,
+        pub _pad_spec: u32,
+        /// U3: the counter read after its code's synchronization completed (shared-code plan section 4): a direct link
+        /// into it is written only when every other vCPU's `synced` is beyond it.
+        pub stamp: u64,
     }
     pub const BLOCK_UNREADY: u32 = 0;
     pub const BLOCK_READY: u32 = 1 << 0;
@@ -2647,7 +2768,9 @@ pub mod cache {
             && SYS_L2 + 16 * SYS_L2_ENTRIES <= REMAP_INDEX
             && REMAP_INDEX + 8 * REMAP_INDEX_ENTRIES <= REMAP_OVERFLOW
             && REMAP_OVERFLOW + REMAP_OVERFLOW_BYTES <= L1_ARENA
-            && L1_ARENA + L1_ARENA_ITEMS * core::mem::size_of::<L1FrameItem>() <= SYS_REC_CHUNKS
+            && L1_ARENA + L1_ARENA_ITEMS * core::mem::size_of::<L1FrameItem>() <= LIN_LOCAL
+            && LIN_GLOBAL + 8 * LIN_BUCKETS <= SYS_REC_CHUNKS
+            && core::mem::size_of::<L1FrameItem>() == 16
             && SYS_REC_CHUNKS
                 + store::MAX_SYSTEM_CHUNKS * core::mem::size_of::<SysRecChunk>()
                 <= DL1

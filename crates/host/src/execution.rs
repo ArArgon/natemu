@@ -1646,6 +1646,82 @@ pub struct K1 {
     block_at_oracle_mismatches: u64,
     #[serde(skip_serializing_if = "u64_zero")]
     unshareable_blocks: u64,
+    /// U2/U3's counters (docs/restructure/u2-u3-impl.md section 6): every field always written, zeros included (the
+    /// `u4-*` cases treat a missing field as skipped).
+    unified: K1Unified,
+}
+/// [`cache::Unified`] by name.
+#[derive(Debug, serde::Serialize)]
+struct K1Unified {
+    adoptions: u64,
+    lost_cases: u64,
+    admit_stale: u64,
+    admit_flushed: u64,
+    refusals: u64,
+    refusals_debug: u64,
+    spec_misses: u64,
+    kills: u64,
+    kill_kicks: u64,
+    drains: u64,
+    drained_entries: u64,
+    ctlb_drained: u64,
+    gen16_wraps: u64,
+    l1_emptied: std::collections::BTreeMap<&'static str, u64>,
+    lin_walked: u64,
+    resets: std::collections::BTreeMap<&'static str, u64>,
+    pool_calls: u64,
+    pool_calls_after_reset: u64,
+    link_trips: u64,
+    links_local: u64,
+    links_guarded: u64,
+    links_checked: u64,
+    links_deferred_synced: u64,
+    links_armed: u64,
+    links_lost: u64,
+    links_far: u64,
+    guard_misses: u64,
+    guard_miss_dead: u64,
+    transfers: std::collections::BTreeMap<&'static str, [u64; 2]>,
+}
+impl Default for K1Unified {
+    fn default() -> Self {
+        Self::from(&cache::Unified::default())
+    }
+}
+impl From<&cache::Unified> for K1Unified {
+    fn from(u: &cache::Unified) -> Self {
+        Self {
+            adoptions: u.adoptions,
+            lost_cases: u.lost_cases,
+            admit_stale: u.admit_stale,
+            admit_flushed: u.admit_flushed,
+            refusals: u.refusals,
+            refusals_debug: u.refusals_debug,
+            spec_misses: u.spec_misses,
+            kills: u.kills,
+            kill_kicks: u.kill_kicks,
+            drains: u.drains,
+            drained_entries: u.drained_entries,
+            ctlb_drained: u.ctlb_drained,
+            gen16_wraps: u.gen16_wraps,
+            l1_emptied: cache::unified::EMPTIED.into_iter().zip(u.l1_emptied).collect(),
+            lin_walked: u.lin_walked,
+            resets: cache::unified::RESETS.into_iter().zip(u.resets).collect(),
+            pool_calls: u.pool_calls,
+            pool_calls_after_reset: u.pool_calls_after_reset,
+            link_trips: u.link_trips,
+            links_local: u.links_local,
+            links_guarded: u.links_guarded,
+            links_checked: u.links_checked,
+            links_deferred_synced: u.links_deferred_synced,
+            links_armed: u.links_armed,
+            links_lost: u.links_lost,
+            links_far: u.links_far,
+            guard_misses: u.guard_misses,
+            guard_miss_dead: u.guard_miss_dead,
+            transfers: cache::unified::FORMS.into_iter().zip(u.transfers).collect(),
+        }
+    }
 }
 #[derive(Debug, Default, serde::Serialize)]
 struct K1RegionEvidence {
@@ -2044,6 +2120,7 @@ impl K1 {
             block_at_oracle_checks: c.block_at_oracle_checks,
             block_at_oracle_mismatches: c.block_at_oracle_mismatches,
             unshareable_blocks: 0,
+            unified: K1Unified::from(&c.unified),
         }
     }
 }
@@ -6903,6 +6980,50 @@ mod tests {
 
     /// Page-currency chunk 0: the study's counters appear in the K1 stats only when a `page-study` resident wrote some (so every
     /// other build's stats keep their form), by caller, in the order `natemu_abi::page_study::Counts` documents.
+    #[test]
+    fn k1_always_reports_every_unified_counter() {
+        let memory = Memory::with_size(exec::BACKING_BYTES).unwrap();
+        let ram = unsafe { GuestRam::new(0, 0, memory.0 as u64) };
+        let area = Area {
+            memory: &memory,
+            vcpu: 0,
+            vcpus: 1,
+            epoch: 0,
+            base: 0,
+            ram,
+            store: cache::store::Layout::new(1, 0),
+            store_offset: 0,
+        };
+        let offset = cache::LOOKUP_OFFSET + cache::CONTROL;
+        let v = serde_json::to_value(k1_stats(area)).unwrap();
+        let u = v.get("unified").expect("unified, with every counter zero");
+        for name in [
+            "adoptions", "lost_cases", "admit_stale", "admit_flushed", "refusals", "refusals_debug", "spec_misses", "kills",
+            "kill_kicks", "drains", "drained_entries", "ctlb_drained", "gen16_wraps", "lin_walked", "pool_calls",
+            "pool_calls_after_reset", "link_trips", "links_local", "links_guarded", "links_checked", "links_deferred_synced",
+            "links_armed", "links_lost", "links_far", "guard_misses", "guard_miss_dead",
+        ] {
+            assert_eq!(u[name], 0, "{name}");
+        }
+        for cause in cache::unified::EMPTIED {
+            assert_eq!(u["l1_emptied"][cause], 0, "{cause}");
+        }
+        for cause in cache::unified::RESETS {
+            assert_eq!(u["resets"][cause], 0, "{cause}");
+        }
+        for form in cache::unified::FORMS {
+            assert_eq!(u["transfers"][form], serde_json::json!([0, 0]), "{form}");
+        }
+        let mut c: cache::Control = area.read_record(offset);
+        c.unified.adoptions = 3;
+        c.unified.resets[cache::unified::RESET_L2] = 2;
+        c.unified.transfers[cache::unified::GUARDED] = [4, 5];
+        area.write_record(offset, c);
+        let v = serde_json::to_value(k1_stats(area)).unwrap();
+        assert_eq!(v["unified"]["adoptions"], 3);
+        assert_eq!(v["unified"]["resets"]["l2"], 2);
+        assert_eq!(v["unified"]["transfers"]["guarded"], serde_json::json!([4, 5]));
+    }
     #[test]
     fn k1_reports_the_page_study_counters_only_when_written() {
         use natemu_abi::page_study::{B_ALL, B_GLOBAL, C_USER, PLACE, REVAL};

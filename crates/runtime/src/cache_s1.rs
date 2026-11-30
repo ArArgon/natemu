@@ -978,6 +978,7 @@ pub fn l1_arena_push(
         entry: ((t as u32) << 16) | (slot as u32),
         block_id,
         next: prev,
+        lnext: 0,
     };
     *head = (idx + 1) as u32;
 }
