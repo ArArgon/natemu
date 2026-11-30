@@ -2519,6 +2519,8 @@ unsafe fn checked(s: &mut State, target: CheckedTarget) -> bool {
                         || run.is_some_and(|(o, admitted, split)| 4 * k == o && staged(k) == admitted && Some(code(k)) == split)
                         // (split-check plan step A: a probing stub's `adr` re-pointed at the hot copy, as the word it stands for)
                         || cache::admitted_adr(t, 4 * k) == Some(staged(k))
+                        // (U3: a link point's `svc` word a link was patched into, as the word it was admitted as)
+                        || cache::unlinked_word(t, 4 * k as usize) == staged(k)
                 })
             };
             // (A shared translation's link points hold the rewritten moves' first word.)
