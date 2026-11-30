@@ -4180,6 +4180,8 @@ unsafe fn stopped(frame: &NativeFrame, elr: u64, spsr: u64) -> ! {
 /// self-exit (X2: between two of its iterations), and re-dispatches.
 unsafe fn stop_at_exit(mut s: State, frame: &NativeFrame, b: &Block, offset: u64) -> ! {
     let Some((rip, rep)) = exit_boundary(b, offset, frame) else { halt(&s, stop::BAD_STOP) };
+    // U3: a stop at an exit is a sample of the transfers between blocks, by the exit's form.
+    cache::sample_transfer(b, offset);
     bank(&mut s.cpu, frame, frame.nzcv, true);
     s.cpu.rip = rip;
     if rep {

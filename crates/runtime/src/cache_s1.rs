@@ -111,6 +111,28 @@ pub fn local_pairs(t_rip: u64, t_gpa: [u64; 2], s_rip: u64, s_gpa: [u64; 2]) -> 
     };
     has(tp, t_gpa[0]) && (t_gpa[1] == u64::MAX || has(tp.wrapping_add(1), t_gpa[1]))
 }
+/// U3: the form of an exit as its words stand ([`natemu_abi::execution::cache::unified::FORMS`]' index): the computed
+/// exit; else by the exit's trampoline (`trampoline`: its word differs from the admitted one, and where it leads) and
+/// its `svc` word (`svc`: the same). A branch `into_head` is a checked link, one to a guard `stub` a guarded link,
+/// any other a local one. A linked trampoline is what runs, so it decides first.
+pub const fn exit_form(computed: bool, trampoline: Option<(bool, bool)>, svc: Option<(bool, bool)>) -> usize {
+    use natemu_abi::execution::cache::unified::{CHECKED, COMPUTED, GUARDED, LOCAL, UNLINKED};
+    if computed {
+        return COMPUTED;
+    }
+    match (trampoline, svc) {
+        (Some((into_head, stub)), _) | (None, Some((into_head, stub))) => {
+            if into_head {
+                CHECKED
+            } else if stub {
+                GUARDED
+            } else {
+                LOCAL
+            }
+        }
+        (None, None) => UNLINKED,
+    }
+}
 /// U3: `b` from code-area offset `at` to `to`, if in reach (±128 MiB).
 pub const fn branch_in_reach(at: u64, to: u64) -> Option<u32> {
     let d = to.wrapping_sub(at) as i64;

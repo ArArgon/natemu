@@ -4009,6 +4009,38 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
     }
     Linked::Made(made)
 }
+/// U3: counts the exit of `b` at native `offset` (a stop landed on it: one sample of the transfers out of generated
+/// code) by its form as its words stand now and by privilege ([`area::Unified::transfers`]).
+pub fn sample_transfer(b: &Block, offset: u64) {
+    let origin = if b.flags & TAIL_FLAG != 0 { tail_origin(b) } else { b };
+    if origin.flags & STEP != 0 {
+        return;
+    }
+    let code = u64::from(origin.code);
+    let lead = |at: u64| {
+        let w = word(at);
+        (w >> 26 == 5).then(|| {
+            let to = at.wrapping_add((((w << 6) as i32 >> 6) as i64 * 4) as u64);
+            let stub = block_at(exec_code_va() + to)
+                .is_some_and(|t| t.flags & GUARDED != 0 && to == u64::from(t.code) - u64::from(GUARD_LEAD));
+            (area::store::in_region(to) < area::REGION_HEAD, stub)
+        })
+    };
+    let computed = origin.dispatch_exit != 0 && offset == u64::from(origin.dispatch_exit);
+    let point = origin.links.iter().find(|p| p.offset != 0 && (u64::from(p.offset) == offset || svc_slot(origin, p) == offset));
+    let form = match point {
+        _ if computed => crate::cache_s1::exit_form(true, None, None),
+        Some(p) => {
+            let at_b = origin.link_at(p.offset);
+            let trampoline = (word(at_b) != origin.admitted_at(p)).then(|| lead(at_b)).flatten();
+            let at_s = code + svc_slot(origin, p);
+            let svc = (word(at_s) != pic::SVC_LINK).then(|| lead(at_s)).flatten();
+            crate::cache_s1::exit_form(false, trampoline, svc)
+        }
+        None => return,
+    };
+    control().unified.transfers[form][usize::from(user(origin.context))] += 1;
+}
 /// `link-check` builds (rung 2), at every patch: nothing is behind the target's stamp, nobody is armed, both blocks
 /// are ready, and the destination is what the form says (the target's entry for frames the source has, its stub at
 /// offset 0, or the source context's VM-wide slot in the source's region).
