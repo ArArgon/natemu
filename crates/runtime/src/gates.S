@@ -195,6 +195,16 @@ resume_exception:
     ldr x9, ={resume_time}
     str x10, [x9]
 .endif
+    // U3 (shared-code plan section 4): `synced[v]`, the counter at this return to generated code, read after a context
+    // synchronization. A block whose code was synchronized before it may be linked into under this vCPU; until the next
+    // resident entry stores all ones again, one synchronized after it may not. Scratch registers only, before `mov sp`.
+    ldr x9, ={synced_ptr}
+    ldr x9, [x9]
+    cbz x9, 2f
+    isb
+    mrs x10, cntvct_el0
+    str x10, [x9]
+2:
     mov x16, x0
     ldr x9, [x16, #{sp_offset}]
     msr sp_el0, x9

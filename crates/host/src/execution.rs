@@ -1094,6 +1094,10 @@ fn prepare_at_alias_with_answer_mb(
     header.region_chunk_cap = region_chunk_cap;
     header.test_reserved = u64::from(store_test);
     memory.write_record(store_offset + store.lookup_at() as usize, header);
+    // U3: `synced[v]` all ones: a vCPU that has not started (or is in its resident) holds up no link.
+    for v in 0..cache::MAX_VCPUS {
+        memory_u64(&memory, store_offset + store.lookup_at() as usize + cache::store::synced_at(v) as usize).store(u64::MAX, SeqCst);
+    }
     // Before any vCPU runs: the image's bytes, through the backing (the guest's view of them is read-only).
     if firmware != 0 {
         memory.copy(ram_offset + (exec::FIRMWARE_END - firmware) as usize, image);

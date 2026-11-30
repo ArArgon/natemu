@@ -320,6 +320,33 @@ fn store_layout() -> area::store::Layout {
 pub fn store_epoch() -> u64 {
     unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).epoch) }.load(SeqCst)
 }
+/// U3 (shared-code plan section 4): vCPU `v`'s `synced` word: all ones while it is in its resident (stored at every
+/// entry from generated code, [`synced_enter`]) or away, else the counter at its last `eret` into generated code (the
+/// gate's `resume_exception` stores it).
+fn synced_of(v: usize) -> &'static AtomicU64 {
+    unsafe { &*((area::store::LOOKUP_VA + area::store::synced_at(v)) as *const AtomicU64) }
+}
+fn synced_own() -> &'static AtomicU64 {
+    synced_of(vcpu())
+}
+/// U3: this vCPU has left generated code: until its next `eret` it runs none, so any block may be linked under it.
+#[inline(always)]
+pub fn synced_enter() {
+    synced_own().store(u64::MAX, SeqCst);
+}
+/// U3: the counter, read after a context synchronization: a block's `stamp` once its code is synchronized.
+fn stamp_now() -> u64 {
+    let t: u64;
+    unsafe { asm!("isb", "mrs {t}, cntvct_el0", t = out(reg) t, options(nomem, nostack)) };
+    t
+}
+/// U3: the other vCPUs (bits) that have not passed through their resident since `stamp`
+/// ([`natemu_abi::shared::behind`]): a direct link into a block of that stamp is written only when there are none.
+fn behind(stamp: u64) -> u64 {
+    let vcpus = unsafe { (&raw const (*(STATE_VA as *const State)).vcpus).read_volatile() as usize }.min(MAX_VCPUS);
+    let me = vcpu();
+    (0..vcpus).filter(|&v| v != me && synced_of(v).load(SeqCst) <= stamp).fold(0, |bits, v| bits | 1 << v)
+}
 /// D10/D11 (U3's linker reads it): the vCPUs with an enabled instruction breakpoint (`store::Header::armed`).
 fn armed_count() -> &'static AtomicU64 {
     unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).armed) }
@@ -881,6 +908,9 @@ pub fn fill_head(dispatcher: &[u8]) -> bool {
         }
     }
     synchronize_head(area::DISPATCH as u64, area::DISPATCH_BYTES);
+    // U3: from here on the `eret` path stores the counter in this vCPU's `synced` word (it is in its resident now).
+    synced_own().store(u64::MAX, SeqCst);
+    control().synced_ptr = synced_own() as *const AtomicU64 as u64;
     control().l1_table == 0 && form
 }
 /// Perf chunk 12: slot `k` names L1 table `t` (the dispatcher's words with its own `adrp`), or misses (`None`).
@@ -1184,6 +1214,9 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
     };
     if !(f.there && old_id == id) || lin_need != 0 {
         let frames = !(f.there && old_id == id);
+        if frames && block_by_id(id).owner != vcpu() as u32 {
+            control().unified.adoptions += 1;
+        }
         let pages_cap = pages();
         let p0 = source_gpa[0];
         let p1 = source_gpa[1];
@@ -1911,7 +1944,7 @@ fn reserve_store_code(size: u64, lead: u32, want: u64) -> Option<StoreCodeClaim>
         Some(v) => v,
         None => {
             control().full[0] += 1;
-        control().reset_cause = 1;
+            control().reset_cause = 1;
             return None;
         }
     };
@@ -1970,6 +2003,9 @@ fn publish(
         let h = store_header();
         Some(unsafe { (AtomicU64::from_ptr(&raw mut (*h).l2_live), (*h).l2_limit) })
     };
+    // U3 (sequence F): its code is written and synchronized (R7) and nobody can reach the record yet: the stamp a
+    // direct link into it is measured against.
+    unsafe { (*block_ptr_by_id(new_id)).stamp = stamp_now() };
     let outcome = crate::cache_s1::publish_record_capped(
         &shared_table(),
         block_by_id,
@@ -2018,6 +2054,10 @@ fn publish(
     );
     match outcome {
         PublishOutcome::Ready(winner_id) => {
+            // (U2: the L2's compare-and-swap lost to a live record of the key; this vCPU's copy is left dead.)
+            if winner_id != new_id {
+                control().unified.lost_cases += 1;
+            }
             let winner = block_by_id(winner_id);
             if winner.flags & RELOCATABLE != 0 {
                 unsafe { hint(winner.source_gpa[0], winner.rip, winner.context).write(winner_id) };
@@ -2034,7 +2074,7 @@ fn publish(
         PublishOutcome::Flushed => PlaceOutcome::Flushed,
         PublishOutcome::Full => {
             control().full[2] += 1;
-        control().reset_cause = 3;
+            control().reset_cause = 3;
             PlaceOutcome::Full
         }
     }
@@ -3231,7 +3271,7 @@ unsafe fn file_unready_code(
             Some(v) => v,
             None => {
                 control().full[1] += 1;
-        control().reset_cause = 2;
+                control().reset_cause = 2;
                 return None;
             }
         };
@@ -3262,7 +3302,7 @@ unsafe fn file_unready_sys(record: Block, tail: *const u8, tail_bytes: usize) ->
             Some(v) => v,
             None => {
                 control().full[1] += 1;
-        control().reset_cause = 2;
+                control().reset_cause = 2;
                 return None;
             }
         };
