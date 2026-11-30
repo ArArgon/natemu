@@ -301,3 +301,19 @@ workloads, and `mixed-far-natemu`, `guest-hackbench32-int80` and `guest-mem` are
   the L1 entries' stubs in low-CR3 periods for user guarded blocks only, and the falling-through check for direct links
   is designed, not built). `guest-locks` at 1 vCPU, the same mechanism's measured case, is +4.0% here (level against
   the spread of `main`'s two runs, which were on different days).
+
+## Second `desktop-kde` pair (orchestrator, November 30, 11:18)
+
+One more run of each side of the plain `desktop-kde`, Mac mini M4, same day: `main` `29426291` run
+`20261130-111804-a511` (`~/natemu-ubase`), prototype `b0be4cc2` run `20261130-112038-bc85` (`~/natemu-u7`).
+
+| Row | `main` (first, second) | Prototype (first, second) | Verdict |
+|---|---|---|---|
+| Konsole 1st start (s) | 1.618, 1.613 | 1.057, 1.055 | **better** (-35%; each side's two runs agree within 0.005 s) |
+| Konsole 2nd start (s) | 0.976, 1.085 | 0.597, 0.594 | **better** |
+| Dolphin 1st start (s) | see above, 1.391 | see above, 1.006 | **better** (-28%) |
+| Dolphin 2nd start (s) | see above, 1.242 | see above, 0.674 | **better** |
+| `session:idle-ready` (s) | 26.51 | 20.61 | **better** (-22%) |
+
+With each side's repeat this close, the ±0.295 s bound taken for Konsole's first start was too wide: every cold start
+row of the scorecard is now clearly better than `main`.
