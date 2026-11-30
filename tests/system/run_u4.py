@@ -56,7 +56,7 @@ Cases (vCPU 0 is the writer or coordinator; the others are readers):
   vCPU's TLB event), and nearly every call through the stub (global-page entries survive CR3 loads: bounded guard
   misses). `base`: 4 KiB global leaves. `large`: S and T under one 2 MiB global leaf; vCPU 0 swaps the leaf for a
   page table whose only difference is T's page, and back. Leaving the leaf, its INVLPG names the region's first page,
-  not T's (it drops the large translation: every slot the leaf filled); leaving the table, T's own page. `off`: `base` with `NATEMU_GTLB=off` (checked links).
+  not T's (it drops the large translation: every slot the leaf filled); leaving the table, T's own page.
 
 Counters (separate from the verdict): the U2/U3 counters (each vCPU's `stats.k1.unified`, summed: `adoptions`,
 `lost_cases`, `refusals`, `refusals_debug`, `kills`, `drains`, `links_local`, `links_guarded`, `links_checked`,
@@ -108,7 +108,7 @@ GPR = ('rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi', 'r8', 'r9', 'r10'
 
 CASES = {'xsmc-storm': ('direct', 'in-page', 'checked', 'guarded', 'computed', 'crossing', 'ram-alias', 'dma', 'one-region'),
          'herd': ('base',), 'link-peer': ('base',), 'spec-mix': ('base',), 'bp-adopt': ('base',),
-         'guard-xkill': ('base', 'user', 'wrap'), 'xas-link': ('base', 'user'), 'gtlb': ('base', 'large', 'off'), 'spin-link': ('base',)}
+         'guard-xkill': ('base', 'user', 'wrap'), 'xas-link': ('base', 'user'), 'gtlb': ('base', 'large'), 'spin-link': ('base',)}
 
 
 def gate(addr, dpl=0):
@@ -682,14 +682,11 @@ def gtlb(n, variant, mutate):
         p += [f"cpu{v}: {g[v]['r9']} of {g[v]['r8']} calls did not run its own T (want 0 of {M})"
               for v in range(1, n) if g[v]['r9'] or g[v]['r8'] != M]
         return p
-    if variant == 'off':
-        counters = [('unified', 'links_guarded_sup', '<=', 0), ('unified', 'gtlb_fills', '<=', 0)]
-    else:
-        # (The misses: vCPU 0's, a few a round; the runners' stubs pass across their CR3 loads.)
-        counters = [('unified', 'links_guarded_sup', '>=', 1), ('unified', 'gtlb_fills', '>=', 1), ('unified', 'gtlb_invalidated', '>=', 1),
-                    ('unified', 'gtlb_clears', '>=', 1), ('unified', 'guard_misses_global', '>=', 1),
-                    ('unified', 'guard_misses_global', '<=', 8 * K + 400)]
-    env = {'NATEMU_PIC': 'off'} | ({'NATEMU_GTLB': 'off'} if variant == 'off' else {})
+    # (The misses: vCPU 0's, a few a round; the runners' stubs pass across their CR3 loads.)
+    counters = [('unified', 'links_guarded_sup', '>=', 1), ('unified', 'gtlb_fills', '>=', 1), ('unified', 'gtlb_invalidated', '>=', 1),
+                ('unified', 'gtlb_clears', '>=', 1), ('unified', 'guard_misses_global', '>=', 1),
+                ('unified', 'guard_misses_global', '<=', 8 * K + 400)]
+    env = {'NATEMU_PIC': 'off'}
     return [dict(tag=variant, bodies=[toggler] + runners, funcs=funcs, memory=mem, cr3=cr3, env=env, shape=False,
                  judge=judge, counters=counters)]
 
@@ -722,8 +719,7 @@ BUILD = {'spin-link': spin_link, 'gtlb': gtlb, 'xsmc-storm': storm, 'herd': herd
 # ---- Running and judging ------------------------------------------------------------------------------------------
 CLEAR = ('NATEMU_STOP_TEST', 'NATEMU_PIC_TEST', 'NATEMU_STORE_TEST', 'NATEMU_STORE_TEST_WATCH', 'NATEMU_STORE_OFF',
          'NATEMU_STORE_CODE_LIMIT', 'NATEMU_STORE_RECORD_LIMIT', 'NATEMU_STORE_L2_LIMIT', 'NATEMU_STORE_L2_WINDOW',
-         'NATEMU_STORE_REGION_CAP', 'NATEMU_CHECK_BLOCK_AT', 'NATEMU_LINK_FORM', 'NATEMU_GUARDS', 'NATEMU_PIC', 'NATEMU_LOW_CR3',
-         'NATEMU_GTLB')
+         'NATEMU_STORE_REGION_CAP', 'NATEMU_CHECK_BLOCK_AT', 'NATEMU_LINK_FORM', 'NATEMU_GUARDS', 'NATEMU_PIC', 'NATEMU_LOW_CR3')
 
 
 def field(obj, name):

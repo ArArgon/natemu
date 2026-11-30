@@ -37,7 +37,10 @@ use crate::{
 /// (`Unified::link_none`, `links_checked_by`, `transfers_checked`, `cold_exits_by`, ...), forwarding at dead guard
 /// stubs (`Control::guard_dead_stub`), the global-page code TLB ([`cache::GTLB`]: supervisor blocks of global pages
 /// get guard stubs, the supervisor space maps the code TLB's block too), `Control::synced_kicked`.
-pub const MODE: u64 = 49;
+/// 50: U6 experiment 1, the position-independent guard: a code-TLB entry's frame is 27 bits and bit 27 says the page
+/// can run position-independent code ([`cache::ctlb_entry`]); a [`cache::GUARDED`] [`cache::PIC`] translation has
+/// a stub before its lead ([`cache::guard_words_pic`]); `Control::gtlb_off` removed.
+pub const MODE: u64 = 50;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -1053,12 +1056,23 @@ pub mod cache {
     /// block killed by a write is not entered through its stub once the slot was drained and filled again. (A bump
     /// that wraps those 16 bits asks for a flush of the whole store first, `shared::bump_latched`.) A fourth move
     /// word builds them.
+    ///
+    /// U6 (the position-independent guard): the frame's page number is below 2^27 - 1 and bit 27 is [`pic_page`] of
+    /// the address: a function of the address alone, so an absolute block's stub builds it with the rest, and a
+    /// position-independent translation's stub ([`guard_words_pic`]), which takes the page from x0, asks for it set.
     pub const fn ctlb_entry(va: u64, gpa: u64, generation: u32) -> u64 {
-        (((gpa >> 12) | (va >> 27) << 28) + 1) | (generation as u64 & 0xffff) << 48
+        (((gpa >> 12) | (pic_page(va) as u64) << 27 | (va >> 27) << 28) + 1) | (generation as u64 & 0xffff) << 48
+    }
+    /// U6: whether position-independent code can run at `va`'s page: its moves' reach (16 MiB either way, and the
+    /// next page for a block's end) stays in the lower canonical half without wrapping (`pic::reaches`, which the
+    /// resident asks before it enters a translation at an address: the stub cannot, so the entry carries it).
+    pub const fn pic_page(va: u64) -> bool {
+        let base = va & !0xfff;
+        base >= crate::pic::REACH && base + crate::pic::REACH + 8192 < 1 << 47
     }
     /// The frame (its page number) a code-TLB entry names; an empty one names none.
     pub const fn ctlb_frame(entry: u64) -> Option<u64> {
-        if entry == 0 { None } else { Some(((entry & ((1 << 48) - 1)) - 1) & ((1 << 28) - 1)) }
+        if entry == 0 { None } else { Some(((entry & ((1 << 48) - 1)) - 1) & ((1 << 27) - 1)) }
     }
     /// Whether a code-TLB entry is `va`'s page from the frame at `gpa`, under any generation.
     pub const fn ctlb_names(entry: u64, va: u64, gpa: u64) -> bool {
@@ -1066,6 +1080,63 @@ pub mod cache {
     }
     /// U3 (guard A): the stub's word (its offset) whose `adr x1, .` names the stub to the resident at a miss.
     pub const GUARD_MISS_ADR: u64 = 40;
+    /// U6: the same word of a position-independent translation's stub ([`guard_words_pic`]).
+    pub const GUARD_MISS_ADR_PIC: u64 = 56;
+    /// U6: the 16 words of the guard stub of a guarded position-independent translation of the frame at `gpa` (under
+    /// its code `generation`), placed at code-area offset `at`, whose full entry (`and x0, x0, #!0xfff`) is at
+    /// code-area offset `entry`. It is entered with x0 = the RIP to run at (an L1 entry's dispatcher slot, or a link
+    /// in an exit's `svc` word, after its RIP move: never a trampoline), and enters the translation only if the
+    /// code-TLB slot of x0's page holds that page from this frame at this generation, with the page fit for
+    /// position-independent code ([`pic_page`]). The page offset is the caller's to have right (an L1 entry's tag is
+    /// the whole RIP; a link's exit RIP has its target's offset at every address its source runs at). No word writes
+    /// NZCV or x0; x1 and x2 are its only scratch.
+    ///
+    /// ```text
+    ///  +0 nop                                   reserved for forwarding (nop -> b)
+    ///  +4 ubfx x1, x0, #12, #15                 the slot of x0's page
+    ///  +8 add/sub x2, x28, #pages, lsl #12
+    /// +12 add x2, x2, x1, lsl #3
+    /// +16 ldr x1, [x2, #off]
+    /// +20 movz x2, #c0;  movk x2, #c1, lsl #16;  movk x2, #c2, lsl #32;  movk x2, #g16, lsl #48
+    ///                                           c = frame + 1 | 1 << 27: the entry less the page's tag
+    /// +36 eor x1, x1, x2
+    /// +40 lsr x2, x0, #27
+    /// +44 eor x1, x1, x2, lsl #28               0 iff the slot is that entry with x0's tag
+    /// +48 cbnz x1, +56
+    /// +52 b entry
+    /// +56 adr x1, .                             names the stub to the resident ([`GUARD_MISS_ADR_PIC`]); x0 is the RIP
+    /// +60 b GUARD_MISS
+    /// ```
+    pub const fn guard_words_pic(at: u64, entry: u64, gpa: u64, generation: u32, guest_state_va: u64) -> [u32; 16] {
+        let a = ctlb_delta(guest_state_va);
+        let off = a.rem_euclid(4096) as u32;
+        let pages = if a >= 0 { 0x9140_0000u32 | ((a >> 12) as u32) << 10 } else { 0xd140_0000 | (((off as i64 - a) >> 12) as u32) << 10 };
+        let c = ((gpa >> 12) + 1) | 1 << 27 | (generation as u64 & 0xffff) << 48;
+        const fn mov(keep: bool, hw: u32, v: u64) -> u32 {
+            (if keep { 0xf280_0000u32 } else { 0xd280_0000 }) | hw << 21 | ((v >> (16 * hw)) as u32 & 0xffff) << 5 | 2
+        }
+        const fn b(from: u64, to: u64) -> u32 {
+            0x1400_0000 | (to.wrapping_sub(from) >> 2) as u32 & 0x03ff_ffff
+        }
+        [
+            0xd503_201f,
+            0xd34c_6801,                                   // ubfx x1, x0, #12, #15 (ubfm immr 12, imms 26)
+            pages | 28 << 5 | 2,
+            0x8b01_0c42,                                   // add x2, x2, x1, lsl #3
+            0xf940_0000 | (off >> 3) << 10 | 2 << 5 | 1,   // ldr x1, [x2, #off]
+            mov(false, 0, c),
+            mov(true, 1, c),
+            mov(true, 2, c),
+            mov(true, 3, c),
+            0xca02_0021,                                   // eor x1, x1, x2
+            0xd35b_fc02,                                   // lsr x2, x0, #27 (ubfm immr 27, imms 63)
+            0xca02_7021,                                   // eor x1, x1, x2, lsl #28
+            0xb500_0001 | 2 << 5,                          // cbnz x1, +8
+            b(at + 52, entry),
+            0x1000_0001,
+            b(at + 60, head_at(at + 60, GUARD_MISS as u64)),
+        ]
+    }
     /// Frame-keyed plan 8.2, U3 guard A: the 16 words of the guard stub of a guarded block at `rip` (frame `gpa`, under its code `generation`), placed at code-area
     /// offset `at` (its code at `at + GUARD_LEAD`), its entry at code-area offset `entry`, for the guest-state alias
     /// `guest_state_va` (x28): load the code-TLB slot of `rip`'s page, compare it with the entry of its page and frame, and
@@ -1125,8 +1196,9 @@ pub mod cache {
     /// A block of a user page at `va` from the frame at `gpa` can have a code-TLB entry: the frame's page number fits 28
     /// bits and the address is a user one below 2^47.
     pub const fn ctlb_frame_ok(va: u64, gpa: u64) -> bool {
-        // (Review S3: below 2^28 - 1, so the entry plus one stays below 2^48: three move words never build an empty 0.)
-        gpa >> 12 < (1 << 28) - 1 && va >> 47 == 0
+        // (Review S3: below 2^27 - 1, so the frame plus one carries into no other field and the entry stays below
+        // 2^48: three move words never build an empty 0.)
+        gpa >> 12 < (1 << 27) - 1 && va >> 47 == 0
     }
     /// The dispatcher's data tables: table t's entry i two words at `DL1 + 16 (t L1_ENTRIES + i)`: the RIP it serves
     /// ([`DL1_EMPTY`]: none) and the address to branch to. Filling or emptying one is two stores: no code is written,
@@ -1976,8 +2048,6 @@ pub mod cache {
         /// whether it holds any entry.
         pub gtlb_regions: [u64; 16],
         pub gtlb_any: u64,
-        /// U6 (`NATEMU_GTLB=off`): 1 places no global-page guard stub (the A/B's other side).
-        pub gtlb_off: u64,
         /// U6: per vCPU, the `synced` value it had when this vCPU last kicked it for being behind a stamp (one kick
         /// for each stay of a peer in generated code, [`SYNCED_KICK_TICKS`]).
         pub synced_kicked: [u64; MAX_VCPUS],
@@ -2181,6 +2251,10 @@ pub mod cache {
         pub gtlb_invalidated: u64,
         pub gtlb_drained: u64,
         pub links_guarded_sup: u64,
+        /// U6: guarded links made into position-independent translations (among `links_guarded`), and guard misses
+        /// at their stubs (among `guard_misses`).
+        pub links_guarded_pic: u64,
+        pub guard_misses_pic: u64,
         /// U6: kicks sent to a vCPU that had stayed in generated code past [`SYNCED_KICK_TICKS`] while a direct link
         /// (or a forward) waited for it.
         pub synced_kicks: u64,
@@ -2747,7 +2821,26 @@ pub mod cache {
         }
         /// Frame-keyed plan 8.2: a [`GUARDED`] block's guard stub in executable code base `base`.
         pub fn guard_entry_at(&self, base: u64) -> u64 {
-            self.code_va_at(base) - u64::from(GUARD_LEAD)
+            self.code_va_at(base) - u64::from(self.guard_lead())
+        }
+        /// U6: the bytes from a [`GUARDED`] block's stub to its code: [`GUARD_LEAD`], and a position-independent
+        /// translation's own lead ([`PIC_LEAD`]) after the stub.
+        pub fn guard_lead(&self) -> u32 {
+            GUARD_LEAD + if self.flags & PIC != 0 { PIC_LEAD } else { 0 }
+        }
+        /// U6: the stub's word whose `adr` names it at a miss ([`GUARD_MISS_ADR`], [`GUARD_MISS_ADR_PIC`]).
+        pub fn guard_miss_adr(&self) -> u64 {
+            if self.flags & PIC != 0 { GUARD_MISS_ADR_PIC } else { GUARD_MISS_ADR }
+        }
+        /// U6: its stub's words as its record makes them ([`guard_words`], [`guard_words_pic`]), for the guest-state
+        /// alias `guest_state_va`.
+        pub fn guard_stub(&self, guest_state_va: u64) -> [u32; 16] {
+            let at = self.code as u64 - self.guard_lead() as u64;
+            if self.flags & PIC != 0 {
+                guard_words_pic(at, self.code as u64 - 4, self.source_gpa[0], self.page_generations[0], guest_state_va)
+            } else {
+                guard_words(at, self.entry() - CODE_VA, self.rip, self.source_gpa[0], self.page_generations[0], guest_state_va)
+            }
         }
         /// Frame-keyed plan 8.2: a [`GUARDED`] block's guard stub, the [`GUARD_LEAD`] bytes before its code: where links
         /// from other pages and its L1 entries enter it.
@@ -2818,10 +2911,10 @@ pub mod cache {
         /// The code-area offset of its first word ([`Block::full_entry`]'s, for a [`PIC`] block).
         pub fn start(&self) -> u32 {
             self.code
-                - if self.flags & PIC != 0 {
+                - if self.flags & GUARDED != 0 {
+                    self.guard_lead()
+                } else if self.flags & PIC != 0 {
                     4
-                } else if self.flags & GUARDED != 0 {
-                    GUARD_LEAD
                 } else {
                     0
                 }
@@ -6502,7 +6595,7 @@ mod tests {
     #[test]
     fn ctlb_entry_packs_frame_and_page_and_is_never_empty() {
         use super::cache::{CTLB_ENTRIES, ctlb_entry, ctlb_frame_ok, ctlb_slot};
-        let (va, gpa) = (0x7fff_1234_5000u64, 0xff_ffff_f000u64);
+        let (va, gpa) = (0x7fff_1234_5000u64, 0x7f_ffff_f000u64);
         assert!(ctlb_frame_ok(va, gpa - 4096) && !ctlb_frame_ok(1 << 47, gpa) && !ctlb_frame_ok(va, 1 << 40) && !ctlb_frame_ok(va, gpa));
         // The largest entry a placement can make still fits 48 bits and is not empty.
         assert!(ctlb_entry((1 << 47) - 4096, gpa - 4096, 0) < 1 << 48);
@@ -6585,6 +6678,70 @@ mod tests {
                     assert!(ctlb_delta(gsv).unsigned_abs() < 4 * BLOCK as u64);
                 }
             }
+        }
+    }
+    #[test]
+    fn pic_guard_words_take_the_page_from_x0() {
+        // U6: the stub of a position-independent translation, run word by word on a model of x0-x2 and one code-TLB
+        // slot: it enters exactly when the slot of x0's page is that page from the stub's frame at its generation and
+        // the page can run position-independent code; x0 is never written.
+        use super::cache::{CTLB_ENTRIES, GUARD_MISS, GUARD_MISS_ADR_PIC, ctlb_delta, ctlb_entry, ctlb_frame_ok, ctlb_slot, guard_words_pic, head_at, pic_page};
+        let gsv = 0xffff_8f00_0000_0000u64 | 300 << 21 | 0x7000;
+        let (at, entry, gpa, generation) = (0x3_0000u64, 0x3_0000 + 76, 0x1234_5000u64, 0x1_0007u32);
+        let w = guard_words_pic(at, entry, gpa, generation, gsv);
+        assert_eq!(w[0], 0xd503_201f);
+        assert!((1..16).all(|k| !crate::shared::patchable(w[k], 0x1400_0000) || k == 13 || k == 15));
+        // The words' meaning: decoded here by their fixed fields.
+        assert_eq!(w[1], 0xd34c_6801, "ubfx x1, x0, #12, #15");
+        assert_eq!(w[3], 0x8b01_0c42, "add x2, x2, x1, lsl #3");
+        assert_eq!(w[4] & 0xffc0_03ff, 0xf940_0041, "ldr x1, [x2, #off]");
+        assert_eq!(w[9], 0xca02_0021);
+        assert_eq!(w[10], 0xd35b_fc02, "lsr x2, x0, #27");
+        assert_eq!(w[11], 0xca02_7021, "eor x1, x1, x2, lsl #28");
+        assert_eq!(w[12], 0xb500_0041, "cbnz x1 to the miss words");
+        assert_eq!(at + 48 + 8, at + GUARD_MISS_ADR_PIC);
+        assert_eq!(w[14], 0x1000_0001, "adr x1, .");
+        let branch = |w: u32, from: u64| from.wrapping_add((((w << 6) as i32 >> 6) as i64 * 4) as u64);
+        assert_eq!(branch(w[13], at + 52), entry);
+        assert_eq!(branch(w[15], at + 60), head_at(at + 60, GUARD_MISS as u64));
+        // The table's address from x28, and the constant.
+        let pages = u64::from(w[2] >> 10 & 0xfff) << 12;
+        let base = if w[2] & 0xff00_0000 == 0x9100_0000 { gsv.wrapping_add(pages) } else { gsv.wrapping_sub(pages) };
+        let table = base + u64::from(w[4] >> 10 & 0xfff) * 8;
+        assert_eq!(table as i64 - gsv as i64, ctlb_delta(gsv));
+        let c = (5..9).fold(0u64, |v, k| v | u64::from(w[k] >> 5 & 0xffff) << (16 * (k - 5)));
+        // The model: passes iff the eor chain leaves 0.
+        let passes = |x0: u64, slot_of: &dyn Fn(u64) -> u64| {
+            let x1 = x0 >> 12 & (CTLB_ENTRIES as u64 - 1);
+            let x1 = slot_of(x1) ^ c;
+            x1 ^ (x0 >> 27) << 28 == 0
+        };
+        for rip in [0x5555_5555_5123u64, 0x7f00_1234_5678, 0x0800_0000, 0x1234_5000] {
+            assert!(pic_page(rip) && ctlb_frame_ok(rip, gpa));
+            let filled = ctlb_entry(rip, gpa, generation);
+            let slot = ctlb_slot(rip) as u64;
+            let table_with = |e: u64| move |k: u64| if k == slot { e } else { 0 };
+            assert!(passes(rip, &table_with(filled)), "{rip:#x}");
+            assert!(passes(rip ^ 0xabc, &table_with(filled)), "any offset of the page (the caller's to have right)");
+            assert!(!passes(rip, &table_with(0)), "an empty slot");
+            assert!(!passes(rip, &table_with(ctlb_entry(rip, gpa + 4096, generation))), "another frame");
+            assert!(!passes(rip, &table_with(ctlb_entry(rip, gpa, generation + 1))), "another generation");
+            let other = rip ^ (CTLB_ENTRIES as u64) << 12;
+            assert!(!passes(other, &table_with(filled)), "another page of the slot");
+            assert!(!passes(rip, &table_with(ctlb_entry(other, gpa, generation))));
+        }
+        // A page that cannot run position-independent code has an entry no such stub accepts (and an absolute
+        // block's stub of that page builds the very same entry: `guard_words` uses `ctlb_entry`).
+        for low in [0x40_0000u64, 0xff_f000, (1 << 47) - 4096, (1 << 47) - (1 << 24)] {
+            assert!(!pic_page(low) && ctlb_frame_ok(low, gpa));
+            let slot = ctlb_slot(low) as u64;
+            let e = ctlb_entry(low, gpa, generation);
+            assert!(!passes(low, &move |k: u64| if k == slot { e } else { 0 }), "{low:#x}");
+        }
+        assert!(pic_page(1 << 24) && pic_page((1 << 47) - (1 << 24) - 3 * 4096) && !pic_page((1 << 24) - 1));
+        // It agrees with the rule the resident applies before it enters a translation at an address.
+        for base in [0u64, 0x1000, (1 << 24) - 4096, 1 << 24, 0x5555_5555_5000, (1 << 47) - (1 << 24) - 12288, (1 << 47) - (1 << 24) - 8192, (1 << 47) - 4096] {
+            assert_eq!(pic_page(base), crate::pic::reaches(base), "{base:#x}");
         }
     }
     #[test]
@@ -8230,7 +8387,7 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 49);
+        assert_eq!(MODE, 50);
         assert_eq!(cache::SPLIT_GEN_LEN, 256);
         assert_eq!(cache::SPLIT_GEN, cache::HOST_AWAY + cache::MAX_VCPUS * 8);
         assert_eq!(cache::SPLIT_GEN % 8, 0);

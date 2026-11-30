@@ -57,6 +57,10 @@ pub enum Form {
     /// A direct `b` to the target's guard stub, which enters it only where its page, frame and generation are in the
     /// running vCPU's code TLB.
     Guarded,
+    /// U6: a `b`, in the exit's `svc` word (x0 holds the target RIP), to the guard stub of a position-independent
+    /// translation, which enters it only where the code TLB of the running vCPU holds x0's page from the
+    /// translation's frame at its generation.
+    GuardedPic,
     /// A `b` to the source context's VM-wide dispatcher slot (x0 holds the target RIP): through the taker's own L1.
     Checked,
     /// No link: the exit keeps entering the resident.
@@ -75,6 +79,9 @@ pub struct LinkFacts {
     pub pic_local: bool,
     /// The target has a guard stub (guard A's: with its page's generation).
     pub target_guarded: bool,
+    /// U6: the target is a position-independent translation with a guard stub, and the exit's RIP has its page
+    /// offset.
+    pub target_pic_guarded: bool,
     /// The target was compiled without an x87 guess, or the source with one too ([`spec_admits`] decides entering).
     pub spec_ok: bool,
     /// The exit is a REP string's self-exit.
@@ -85,7 +92,8 @@ pub struct LinkFacts {
 /// U3: the one rule for the form of a link. Direct forms only where they hold for EVERY vCPU that can run the source:
 /// - local, when the target's pages and frames are the source's (a write that kills the target kills the source);
 /// - guarded, from absolute code only (a position-independent source's other addresses exit to other RIPs, and the
-///   stub checks only the target's own page);
+///   stub checks only the target's own page); into a position-independent translation's stub from any code (U6:
+///   that stub checks x0's page);
 /// - a target compiled for an x87 guess only from a source compiled for one.
 /// Everything else is checked, unless the exit is a REP self-exit (it must reach the resident) or the context has no
 /// slot.
@@ -94,6 +102,10 @@ pub const fn link_decide(f: LinkFacts) -> Form {
         Form::Local
     } else if f.spec_ok && !f.source_pic && f.target_absolute && f.target_guarded {
         Form::Guarded
+    } else if f.spec_ok && f.target_pic_guarded && !f.rep_exit {
+        // (From any source: the stub takes the page from x0, so a position-independent source's other addresses,
+        // which exit to other RIPs of the same page offset, are checked each for itself.)
+        Form::GuardedPic
     } else if f.has_slot && !f.rep_exit {
         Form::Checked
     } else {
