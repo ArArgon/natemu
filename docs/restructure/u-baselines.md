@@ -208,3 +208,15 @@ Same checkout `~/natemu-ubase` at `29426291`, nothing else running:
 - `speedometer-natemu`, run `20261130-043304-f6a1`: score median 3.344 (boots 3.344, 3.402, 3.306), geomean 304.3 ms
   (stored `20261127-155550-6ef8`: 3.157, boots 3.03-3.23). Between days the median moved by 0.19 (6%), more than either
   run's boot spread: compare a prototype's Speedometer with a `main` run of the same day.
+
+## More repeats of `main` (November 30, 07:03)
+
+Same checkout `~/natemu-ubase` at `29426291`:
+
+- `desktop-kde-browser` (plain build), run `20261130-070253-a81a` against `20261130-035146-91bc`: boot 1 278.11 against
+  288.77 s (a 10.7 s spread between identical builds, much more than the ±2.5 s taken from the `perf` pairs),
+  `session:idle-ready` 23.94 / 26.24 s, `app-chromium-1:start` 7.816 / 7.786 s, `app-firefox-1:start` 9.404 / 9.031 s,
+  Speedometer 3.11 / 2.97. So the plain case's boot 1 noise is about ±5 s, a session row about ±1.2 s, a cold start
+  about ±0.2-0.4 s, Speedometer about ±0.07.
+- `speedometer-natemu`, run `20261130-070734-061c`: 3.238 (boots 3.290, 3.223, 3.238), against 3.344 at 04:33: the
+  same day's `main` is 3.24-3.34.
