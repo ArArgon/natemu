@@ -136,6 +136,62 @@ class Switches(unittest.TestCase):
         self.assertIsNone(rd.counts_between(sc, 150, 160, 2))
 
 
+def vcpu_line(v, unified=None, at_top=False):
+    """A timing log's `vcpu` line as the host writes it (crates/host/src/perf.rs), with K1's `unified` object."""
+    rec = {'vcpu': v, 'cpu_ns': 1_000_000_000, 'resident': {'buckets': {'guest': [600_000_000, 10], 'pool': [400_000_000, 5],
+                                                                       'halted': [2_000_000_000, 3]}},
+           'k1': {'cr3_loads': 7, 'page_faults': 11}}
+    if unified is not None: (rec if at_top else rec['k1'])['unified'] = unified
+    return 'vcpu ' + json.dumps(rec)
+
+
+class Unified(unittest.TestCase):
+    U0 = {'adoptions': 3, 'kills': 2, 'kill_kicks': 6, 'resets': {'code': 1, 'l2': 0, 'peer': 0},
+          'l1_emptied': {'cr3': 10, 'kill': 4}, 'transfers': {'local': [5, 6], 'checked': [1, 0]}, 'link_trips': 9}
+    U1 = {'adoptions': 4, 'kills': 0, 'kill_kicks': 0, 'resets': {'code': 0, 'l2': 2, 'peer': 1},
+          'l1_emptied': {'cr3': 1, 'kill': 0}, 'transfers': {'local': [1, 2], 'checked': [0, 3]}, 'link_trips': 1,
+          'guard_misses': 8}
+
+    def test_the_counters_are_summed_over_the_vcpus_beside_the_buckets(self):
+        d = pathlib.Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, d, True)
+        perf = d / 'boot-1.perf'
+        perf.write_text('\n'.join(['mark start 0', 'snap 1 2 3', vcpu_line(0, self.U0), vcpu_line(1, self.U1, at_top=True)]) + '\n')
+        s = rd.perf_summary(perf)
+        self.assertEqual(s['buckets']['guest']['ns'], 1_200_000_000)            # gu.perf_summary's, unchanged
+        u = s['unified']
+        self.assertEqual((u['adoptions'], u['kills'], u['kill_kicks'], u['link_trips']), (7, 2, 6, 10))
+        self.assertEqual(u['resets'], {'code': 1, 'l2': 2, 'peer': 1})
+        self.assertEqual(u['l1_emptied'], {'cr3': 11, 'kill': 4})
+        self.assertEqual(u['transfers'], {'local': [6, 8], 'checked': [1, 3]})
+        self.assertEqual(u['guard_misses'], 8)                                    # on one vCPU only: its value, not an error
+        line = rd.unified_lines(u)[0]
+        self.assertIn('adoptions 7', line); self.assertIn('transfers.checked.user 3', line); self.assertIn('resets.l2 2', line)
+        self.assertNotIn('resets.peer 0', line)
+
+    def test_a_build_without_them_has_no_unified_object(self):
+        d = pathlib.Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, d, True)
+        perf = d / 'boot-1.perf'
+        perf.write_text(vcpu_line(0) + '\n' + vcpu_line(1) + '\n')
+        s = rd.perf_summary(perf)
+        self.assertEqual(s['vcpus'], 2)
+        self.assertNotIn('unified', s)
+        self.assertEqual(rd.unified_lines(None), [])
+        self.assertIsNone(rd.unified_summary(''))
+        self.assertEqual(rd.unified_summary('vcpu {cut short\n' + vcpu_line(0, {'kills': 2})), {'kills': 2})
+        perf.write_text('')
+        self.assertIsNone(rd.perf_summary(perf))
+
+    def test_missing_and_odd_fields_are_absent_not_errors(self):
+        u = rd.unified_summary('\n'.join([vcpu_line(0, {'kills': 1, 'flag': True, 'none': None, 'transfers': {'local': [1]}}),
+                                          vcpu_line(1, {'transfers': {'local': [1, 2], 'guarded': [0, 4]}})]))
+        self.assertEqual(u, {'kills': 1, 'transfers': {'local': [2, 2], 'guarded': [0, 4]}})
+
+    def test_the_report_has_the_unified_line(self):
+        res = {'name': 'd', 'emu': 'natemu', 'vcpus': 4, 'ram_gib': 8, 'phases': ['idle'], 'compile_cache': 'off',
+               'boots': [{'boot': 1, 'seconds': 1.0, 'analysis': {}, 'perf': {'unified': {'adoptions': 5}}}]}
+        self.assertIn('unified: adoptions 5', rd.report_md(res))
+
+
 class Markers(unittest.TestCase):
     def test_the_sampler_markers_name_each_window(self):
         d = pathlib.Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, d, True)

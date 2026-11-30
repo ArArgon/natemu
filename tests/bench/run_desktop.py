@@ -55,8 +55,11 @@ shadow, abort, link, tlb, ...) and the busy time (all but halted); translation r
 the parts fexc, admit, lookup, disk get, fetch, stage, keep; answers from memory, the disk cache and fexc; first-seen
 code: requests whose guest bytes' hash the boot had not requested before); the guest's own counters (page faults, major
 faults, the disk's reads, sectors, read and busy time, iowait jiffies); the frames presented and their gaps; and each
-process's CPU time between the driver's PS lines. Exit 0 when every boot ran its phases to the end; 3 when another VM ran
-during a boot (contended); 1 otherwise."""
+process's CPU time between the driver's PS lines. Per boot (`perf`, with --perf-log): the buckets and K1 counters
+summed over the vCPUs, and beside them `unified`, the unified store's counters (docs/restructure/u2-u3-impl.md section
+6) summed the same way, absent for a build that does not report them; the log has these per boot only, not per window.
+tests/bench/loop_compare.py compares two runs' summaries. Exit 0 when every boot ran its phases to the end; 3 when
+another VM ran during a boot (contended); 1 otherwise."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import argparse
 import bisect
@@ -928,6 +931,7 @@ def report_md(result) -> str:
         a = b.get('analysis') or {}
         if a.get('session'): out.append('session: ' + ', '.join(f'{k} {v}' for k, v in a['session'].items()))
         if b.get('speedometer'): out.append(f'Speedometer: {b["speedometer"].get("score_text")} (webgl {b["speedometer"].get("webgl")})')
+        out += unified_lines((b.get('perf') or {}).get('unified'))
         out += ['', '| window | s | busy vCPU-s | guest | host | halted | shadow+abort | translate n | host s | fexc s | first-seen | mem/disk/fexc | faults (maj) | disk MiB / busy ms | frames | CR3/s | switch s (of busy) | one-busy s / switch share |',
                 '|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|']
         for w in a.get('windows', []):
@@ -948,6 +952,67 @@ def report_md(result) -> str:
         if b.get('problems'): out.append(f'- problems: {"; ".join(b["problems"])}')
         out.append('')
     return '\n'.join(out) + '\n'
+
+
+def _add(acc, v):
+    """v added into acc: numbers summed, objects by key, lists element by element; anything else (a flag, null) left out.
+    Returns the new acc (None when v adds nothing)."""
+    if isinstance(v, bool) or v is None: return acc
+    if isinstance(v, (int, float)): return (acc if isinstance(acc, (int, float)) else 0) + v
+    if isinstance(v, dict):
+        acc = acc if isinstance(acc, dict) else {}
+        for k, x in v.items():
+            s = _add(acc.get(k), x)
+            if s is not None: acc[k] = s
+        return acc
+    if isinstance(v, list):
+        acc = list(acc) if isinstance(acc, list) else []
+        acc += [0] * (len(v) - len(acc))
+        for i, x in enumerate(v):
+            s = _add(acc[i], x)
+            if s is not None: acc[i] = s
+        return acc
+    return acc
+
+
+def unified_summary(text: str) -> dict | None:
+    """U2/U3's counters (docs/restructure/u2-u3-impl.md section 6: `adoptions`, `kills`, `resets{cause}`,
+    `transfers{form: [supervisor, user]}`, ...), the `unified` object of each `vcpu` line's `k1` (or of the line itself),
+    summed over the vCPUs: numbers added, objects by key, lists element by element. A field no vCPU reports is absent;
+    None when no vCPU has the object (a build before U2). The timing log has them per vCPU at the end only (the `snapc`
+    lines carry the four TLB counters, not these), so they are the boot's, not a window's."""
+    out = None
+    for l in text.splitlines():
+        if not l.startswith('vcpu {'): continue
+        try: v = json.loads(l[5:])
+        except ValueError: continue
+        k1 = v.get('k1') if isinstance(v.get('k1'), dict) else {}
+        u = k1.get('unified', v.get('unified'))
+        if isinstance(u, dict): out = _add(out, u)
+    return out
+
+
+def perf_summary(perf: Path) -> dict | None:
+    """gu.perf_summary() of the timing log, with the unified counters beside the buckets (`unified`, when the build
+    reports them)."""
+    text = perf.read_text(errors='replace')
+    s = gu.perf_summary(text)
+    if s is not None and (u := unified_summary(text)) is not None: s['unified'] = u
+    return s
+
+
+def unified_lines(u: dict | None) -> list:
+    """unified_summary() as text: one line, the nested counters as `name.key`; zeros left out."""
+    if not u: return []
+    flat = []
+    for k, v in u.items():
+        if isinstance(v, dict):
+            for kk, x in v.items():
+                if isinstance(x, list): flat += [(f'{k}.{kk}.{side}', n) for side, n in zip(('sup', 'user'), x)]
+                else: flat.append((f'{k}.{kk}', x))
+        elif isinstance(v, list): flat += [(f'{k}.{i}', n) for i, n in enumerate(v)]
+        else: flat.append((k, v))
+    return ['unified: ' + (', '.join(f'{k} {v:,}' for k, v in flat if v) or 'all zero')]
 
 
 def write_guest_perf(out: Path, i: int, lines: list):
@@ -973,6 +1038,7 @@ def analyse(args) -> int:
         prev_wins = {w['name']: w for w in prev_analysis.get('windows', [])}
         perf = args.out / f'boot-{i}.perf'
         a = analyse_boot(b, perf if perf.exists() else None)
+        if perf.exists() and (summary := perf_summary(perf)) is not None: r['perf'] = summary
         if a.get('requests_files') is None and prev_analysis.get('requests_files') is not None:
             a['requests_files'] = prev_analysis['requests_files']
             for w in a['windows']:
@@ -1016,7 +1082,7 @@ def run(args) -> int:
                  'display_changes': len(b['display']), 'analysis': a, 'speedometer': a['speedometer'],
                  'command': b['command'], 'reference': b.get('reference')}
             if args.cache_dir: r['compile_cache'] = gu.cache_size(args.cache_dir)
-            if perf and perf.exists(): r['perf'] = gu.perf_summary(perf.read_text(errors='replace'))
+            if perf and perf.exists(): r['perf'] = perf_summary(perf)
             r['problems'] = problems(args, b, a)
             boots.append(r)
             starts = [w for w in a['windows'] if w['kind'] == 'start']
@@ -1026,7 +1092,7 @@ def run(args) -> int:
                   (f'; compile cache {r["compile_cache"]["packs"]} packs, {r["compile_cache"]["bytes"] / 2**20:.0f} MiB' if args.cache_dir else '') +
                   (f'; problems: {"; ".join(r["problems"])}' if r['problems'] else '') +
                   (f'; contended by {b["contended"]}' if b['contended'] else ''), flush=True)
-            for line in gu.perf_lines(r.get('perf')) if perf else []: print('  ' + line)
+            for line in (gu.perf_lines(r.get('perf')) + unified_lines((r.get('perf') or {}).get('unified'))) if perf else []: print('  ' + line)
     finally:
         initrd.unlink(missing_ok=True)
         if args.cache_dir: shutil.rmtree(args.cache_dir, ignore_errors=True)
