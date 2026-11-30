@@ -563,3 +563,66 @@ needs = { perf = true }
 [suite.cases."away-link-check"]
 argv = ["tests/system/run_s4a.py", "--only", "away-link-check", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
+
+# U4's new K1 cases (docs/restructure/kde-desktop-plan.md, U4; tests/system/run_u4.py): guest-visible oracles at 1, 2 and 4
+# vCPUs, block sizes default and 1. Counter checks are reported, and fail a case only with --strict-counters (U2/U3).
+
+[suite.cases."u4-xsmc-storm-direct"]
+argv = ["tests/system/run_u4.py", "--case", "xsmc-storm", "--variant", "direct", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 4, perf = true }
+
+[suite.cases."u4-xsmc-storm-in-page"]
+argv = ["tests/system/run_u4.py", "--case", "xsmc-storm", "--variant", "in-page", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 4, perf = true }
+
+[suite.cases."u4-xsmc-storm-guarded"]
+argv = ["tests/system/run_u4.py", "--case", "xsmc-storm", "--variant", "guarded", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 4, perf = true }
+
+[suite.cases."u4-xsmc-storm-computed"]
+argv = ["tests/system/run_u4.py", "--case", "xsmc-storm", "--variant", "computed", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 4, perf = true }
+
+[suite.cases."u4-xsmc-storm-crossing"]
+argv = ["tests/system/run_u4.py", "--case", "xsmc-storm", "--variant", "crossing", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 4, perf = true }
+
+[suite.cases."u4-xsmc-storm-ram-alias"]
+argv = ["tests/system/run_u4.py", "--case", "xsmc-storm", "--variant", "ram-alias", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 4, perf = true }
+
+[suite.cases."u4-xsmc-storm-dma"]
+argv = ["tests/system/run_u4.py", "--case", "xsmc-storm", "--variant", "dma", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 4, perf = true }
+
+[suite.cases."u4-xsmc-storm-one-region"]
+argv = ["tests/system/run_u4.py", "--case", "xsmc-storm", "--variant", "one-region", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 4, perf = true }
+
+[suite.cases."u4-herd"]
+argv = ["tests/system/run_u4.py", "--case", "herd", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 4, perf = true }
+
+[suite.cases."u4-link-peer"]
+argv = ["tests/system/run_u4.py", "--case", "link-peer", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 4, perf = true }
+
+[suite.cases."u4-spec-mix"]
+argv = ["tests/system/run_u4.py", "--case", "spec-mix", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 4, perf = true }
+
+[suite.cases."u4-bp-adopt"]
+argv = ["tests/system/run_u4.py", "--case", "bp-adopt", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 4, perf = true }
+
+[suite.cases."u4-guard-xkill"]
+argv = ["tests/system/run_u4.py", "--case", "guard-xkill", "--variant", "base", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 4, perf = true }
+
+[suite.cases."u4-guard-xkill-wrap"]
+argv = ["tests/system/run_u4.py", "--case", "guard-xkill", "--variant", "wrap", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 4, perf = true }
+
+[suite.cases."u4-xas-link"]
+argv = ["tests/system/run_u4.py", "--case", "xas-link", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 4, perf = true }
