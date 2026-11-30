@@ -125,8 +125,12 @@ linker trip a pass.
   the count (0 on every run so far outside `contain`).
 - **Kicks that buy nothing** (review, performance only): the word says when a vCPU was last seen in its resident, so
   one that is still there is kicked too; and a forward's kick helps only the stub's next miss.
-- **No queue** (hypothesis C): with the kick, `guest-locks` and `guest-hackbench` at 4 vCPUs defer 7.5 to 9.2
-  thousand links a run (70 to 94 thousand before) against 2.5 to 3.2M trips.
+- **The queue** (hypothesis C, small): a deferred link (source, target, the address it ran at, the exit's RIP, the
+  flush generation) waits in a per-vCPU queue of 8 and is tried again, by the same `link()` with all its checks, at
+  each of that vCPU's next 16 linker trips and misses, whichever exit they are (`links_queued`,
+  `links_queue_made`). On the benchmarks it has little to do: with the kick, `guest-locks` and `guest-hackbench` at
+  4 vCPUs defer 7.5 to 9.2 thousand links a run (70 to 94 thousand before) against 2.5 to 3.2M trips. It is there
+  for code that takes an exit once or twice (section 5: K1's exact link counts).
 - **After:** `u4-spin-link` 17 to 437 trips and 1 to 31 kicks; `contain`'s legit spin at 10 s ends in under a second,
   `unacked-v1`, `-v2`, `-v3` are green (rented M4 run `20261130-051812-5fe6`, M2 Max run `20261130-051205-8b38`).
 
@@ -137,8 +141,9 @@ and the counter stored on the way out, a linker could read a stale all-ones afte
 synchronized after it. That is a store and a barrier on every resident trip (109M on `guest-locks`).
 
 - **Now:** `synced[v]` is the counter at a moment vCPU v was last in its resident: read at each entry
-  (`cache::synced_enter`) and again just before each `eret` (`resume_exception`), two plain stores; or all ones while
-  v is away (a host exit, a `wfi` wait, its end). No all-ones for a stay in the resident, so no stale all-ones.
+  (`cache::synced_enter`) and again just before each `eret` (`resume_exception`), two plain stores. It is all ones
+  only from the moment v goes away (a host exit, a `wfi` wait, its end; and from its start) to the `eret` that ends
+  that stay in the resident. An ordinary stay never shows all ones, so there is no stale all-ones to fear on it.
 - **The rule is the same:** a direct link into a block of stamp s is written only when every other vCPU's word is
   above s.
 - **Why it is the B2 rule** (shared-code plan section 4: a vCPU follows a link into words only after a context
@@ -146,18 +151,22 @@ synchronized after it. That is a store and a barrier on every resident trip (109
   - a counter e > s was read inside the resident after the block's synchronization completed, so every run of
     generated code that vCPU starts from then on begins with an `eret` later than s. A stale read gives an older
     counter, which only defers;
-  - all ones: the vCPU is away, or on its way back with its store of the counter (`cache::synced_back`) not yet
-    complete. That store is followed by `dsb ish` before anything else, so the linker's read (itself later than s)
-    precedes the barrier's end, and the `eret` follows it. This is the one barrier left, once per return from a wait.
-- **A vCPU starts all ones** (the host's value) and is stamped by the start's `barrier_return`. (Stamping it earlier
-  made waiting APs look behind every block of the boot: 81M deferred links and a 32 s boot, run
-  `20261130-050534-7c9d`; fixed in `e0dc9ffb`.)
+  - all ones: the vCPU is away, or back in its resident in a stay that went away, or on its way out with its store
+    of the counter not yet complete. That one store (the gate found all ones in the word) is followed by `dsb ish`
+    before the `eret`, so the linker's read (itself later than s) precedes the barrier's end, and the `eret` follows
+    it. This is the one barrier left, paid by trips that went to the host or waited.
+- **A vCPU starts all ones** (the host's value) and keeps it to its first `eret`. (An earlier form stamped it in
+  `fill_head`, which made waiting APs look behind every block of the boot: 81M deferred links and a 32 s boot, run
+  `20261130-050534-7c9d`.)
 - **It stands on** one clock for every vCPU (the host sets each virtual-timer offset to 0) and on exception entry and
   `eret` being synchronization events (SCTLR_EL1's EIS and EOS).
-- **What it costs in links:** a peer that was in its resident at s used to pass (all ones); now the link waits until
-  it leaves. With the entry's stamp alone it waited for the peer's next entry, which K1 at 4 vCPUs showed (17 to 29
-  deferrals in 50 trips of `k1-place-global`), so the stamp before the `eret` stayed. Deferrals on `guest-locks` and
-  `guest-hackbench` at 4 vCPUs: 7.5 to 7.9 thousand before, 8.6 to 9.2 thousand with the entry's stamp alone.
+- **What it costs in links:** a peer in an ordinary stay in its resident at s used to pass (all ones); now the link
+  waits until it leaves, in the queue of section 4. Two earlier forms cost more and K1 at 2 to 4 vCPUs said so
+  (its vCPUs are mostly in their residents, and its cases count links exactly: `k1-place-global`, `k1-pic-gmap`,
+  `k1-page-counts` failed): the entry's stamp alone (a peer held links until its next entry: 17 to 29 deferrals in
+  50 trips), and a stamp at the return from a host exit (the rest of that stay, placing what the host compiled,
+  looked behind). With the stamp before the `eret`, all ones kept through a stay that went away, and the queue,
+  those cases pass again (rented M4 run `20261130-061221-d47b`).
 - **The barrier's price** (experiment, rented M4, 1 vCPU so the work is fixed, one run each; run
   `20261130-052207-c2dd` at `e0dc9ffb` against `-4dbc` at `1814c293`, the same code with the exit store and `dsb`):
   (the tip's build measured here had the entry's stamp only; the second plain store is not priced)
