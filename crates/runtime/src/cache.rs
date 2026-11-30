@@ -1967,9 +1967,13 @@ fn reserve_store_code(size: u64, lead: u32, want: u64) -> Option<StoreCodeClaim>
         chunk_idx: idx,
     })
 }
+/// D12's interim literal-exit form for a block placed into the store: a checked branch into its context's dispatcher
+/// slot (its L1 lookup misses a block at an armed execution breakpoint, which `find` never puts in L1; a stop there banks
+/// x0), or the unpatched `svc #LINK` where the resident must see the exit: a REP string's self-exit (after its last
+/// element the boundary is the next instruction, `execution::rep_exited`), a context with no slot, and an STI-first
+/// block's slow self-exit (it serves the held event). Never a direct branch to a block body, a same-RIP exit included.
 fn d12_exit_word(
     code: u64,
-    entry_off: u64,
     context: u64,
     flags: u32,
     rip: u64,
@@ -1982,17 +1986,8 @@ fn d12_exit_word(
         .iter()
         .enumerate()
         .any(|(k, q)| (rep_exits >> k) & 1 != 0 && q.offset != 0 && q.offset == p.offset);
-    let rep_svc_test = is_rep
-        && matches!(
-            control().stop_test,
-            area::STOP_TEST_REP_MOVE | area::STOP_TEST_REP_SVC
-        );
     let disp = dispatcher_for(context);
-    if (flags & STI_FIRST != 0 && p.target == rip) || rep_svc_test {
-        pic::SVC_LINK
-    } else if p.target == rip {
-        branch(code + svc_off, entry_off)
-    } else if disp == area::DISPATCH_MISS as u64 {
+    if is_rep || (flags & STI_FIRST != 0 && p.target == rip) || disp == area::DISPATCH_MISS as u64 {
         pic::SVC_LINK
     } else {
         let at = code + svc_off;
@@ -2001,7 +1996,6 @@ fn d12_exit_word(
 }
 fn place_d12_exits(
     code: u64,
-    entry_off: u64,
     context: u64,
     flags: u32,
     rip: u64,
@@ -2017,14 +2011,13 @@ fn place_d12_exits(
             |o| unsafe { ((write_base + code + o) as *const u32).read_volatile() },
             p,
         );
-        let w = d12_exit_word(code, entry_off, context, flags, rip, rep_exits, links, p, svc_off);
+        let w = d12_exit_word(code, context, flags, rip, rep_exits, links, p, svc_off);
         unsafe { ((write_base + code + svc_off) as *mut u32).write_volatile(w) };
     }
 }
 pub fn expected_d12_word(t: &Block, p: &LinkPoint, svc_off: u64) -> u32 {
     d12_exit_word(
         u64::from(t.code),
-        t.entry_at(0),
         t.context,
         t.flags,
         t.rip,
@@ -2295,7 +2288,6 @@ pub fn place(
         }
         place_d12_exits(
             code,
-            record.entry_at(0),
             context,
             record.flags,
             record.rip,
@@ -2513,7 +2505,6 @@ pub fn share(
                     | t.flags & (RELOCATABLE | MAX_RELOCS << RELOCS_SHIFT | STI_FIRST);
                 place_d12_exits(
                     code,
-                    code + u64::from(natemu_abi::execution::ENTRY_OFFSET),
                     t.context,
                     flags,
                     t.rip,
@@ -3120,7 +3111,6 @@ pub fn copy(
     }
     place_d12_exits(
         code,
-        record.entry_at(0),
         b.context,
         flags,
         rip,
@@ -3277,7 +3267,6 @@ pub fn copy_pooled(
     }
     place_d12_exits(
         code,
-        record.entry_at(0),
         context,
         flags,
         rip,

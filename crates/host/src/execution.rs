@@ -2743,29 +2743,15 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
                     + natemu_abi::pic::svc_slot(|o| word(u64::from(b.code) + o), p);
                 let w = word(svc);
                 if is_store {
-                    let rep_svc_test = b.rep_exit(u64::from(p.offset))
-                        && matches!(
-                            control.stop_test,
-                            cache::STOP_TEST_REP_MOVE | cache::STOP_TEST_REP_SVC
-                        );
-                    if (b.flags & cache::STI_FIRST != 0 && p.target == b.rip) || rep_svc_test {
+                    // D12: `svc #LINK` for a REP self-exit and an STI-first slow self-exit; every other literal exit
+                    // (a same-RIP one included) a checked `b` into the context's slot, never a body branch.
+                    if b.rep_exit(u64::from(p.offset)) || (b.flags & cache::STI_FIRST != 0 && p.target == b.rip) {
                         if w != natemu_abi::pic::SVC_LINK {
                             return Err(format!(
                                 "D12 ineligible store exit at {:#x} of block at {:#x}: word {w:#010x} (expected SVC_LINK)",
                                 p.offset, b.rip
                             ));
                         }
-                        continue;
-                    }
-                    if p.target == b.rip {
-                        let entry_off = b.entry_at(0);
-                        if branch(svc, w) != Some(entry_off) {
-                            return Err(format!(
-                                "D12 store self-loop at {:#x} of block at {:#x}: word {w:#010x} (expected b {entry_off:#x})",
-                                p.offset, b.rip
-                            ));
-                        }
-                        store_checked_links += 1;
                         continue;
                     }
                     if !slot_contexts[1..].contains(&b.context) {
@@ -14516,34 +14502,47 @@ mod tests {
         // Ordinary exit left as SVC_LINK fails D12 audit.
         mem_1.write_record(store_off_1 + 12, natemu_abi::pic::SVC_LINK);
         assert!(check_links(area_1).is_err());
-        // Normal same-block self-loop (`p.target == rip`, including `rep_exits` without stop test) requires `b entry_off`.
+        // A same-RIP exit (`jmp self`) goes through the checked slot too, never a direct body branch: the dispatcher's
+        // L1 lookup is what keeps an armed execution breakpoint's block from being re-entered without a check.
         sb.links[0].target = sb.rip;
-        sb.rep_exits = 1;
         mem_1.write_record(store_off_1 + store_1.records_at() as usize + rec_off_1 as usize, sb);
-        mem_1.write_record(store_off_1 + 12, b_self);
+        mem_1.write_record(store_off_1 + 12, b_slot1);
         assert_eq!(check_links(area_1), Ok((1, 1)));
-        mem_1.write_record(store_off_1 + 12, natemu_abi::pic::SVC_LINK);
-        assert!(check_links(area_1).is_err());
-        mem_1.write_record(store_off_1 + 12, b_slot1);
-        assert!(check_links(area_1).is_err());
-        // `STOP_TEST_REP_MOVE` `rep_exits` requires `SVC_LINK` and rejects `b self` or `b slot_k`.
-        ctl_1.stop_test = cache::STOP_TEST_REP_MOVE;
-        area_1.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, ctl_1);
-        mem_1.write_record(store_off_1 + 12, natemu_abi::pic::SVC_LINK);
-        assert_eq!(check_links(area_1), Ok((1, 0)));
         mem_1.write_record(store_off_1 + 12, b_self);
         assert!(check_links(area_1).is_err());
-        mem_1.write_record(store_off_1 + 12, b_slot1);
+        mem_1.write_record(store_off_1 + 12, natemu_abi::pic::SVC_LINK);
         assert!(check_links(area_1).is_err());
+        // A REP string's self-exit keeps `SVC_LINK` (its last element's boundary is the next instruction), whether the
+        // REP starts the block or follows another instruction, and with no stop test.
+        for target in [sb.rip, sb.rip + 4] {
+            sb.links[0].target = target;
+            sb.rep_exits = 1;
+            mem_1.write_record(store_off_1 + store_1.records_at() as usize + rec_off_1 as usize, sb);
+            mem_1.write_record(store_off_1 + 12, natemu_abi::pic::SVC_LINK);
+            assert_eq!(check_links(area_1), Ok((1, 0)));
+            mem_1.write_record(store_off_1 + 12, b_self);
+            assert!(check_links(area_1).is_err());
+            mem_1.write_record(store_off_1 + 12, b_slot1);
+            assert!(check_links(area_1).is_err());
+        }
         // `STI_FIRST` self-exit requires `SVC_LINK` even when `stop_test == 0` and `rep_exits == 0`.
-        ctl_1.stop_test = 0;
-        area_1.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, ctl_1);
+        sb.links[0].target = sb.rip;
         sb.rep_exits = 0;
         sb.flags |= cache::STI_FIRST;
         mem_1.write_record(store_off_1 + store_1.records_at() as usize + rec_off_1 as usize, sb);
         mem_1.write_record(store_off_1 + 12, natemu_abi::pic::SVC_LINK);
         assert_eq!(check_links(area_1), Ok((1, 0)));
         mem_1.write_record(store_off_1 + 12, b_self);
+        assert!(check_links(area_1).is_err());
+        mem_1.write_record(store_off_1 + 12, b_slot1);
+        assert!(check_links(area_1).is_err());
+        // A context with no dispatcher slot keeps `SVC_LINK`.
+        sb.flags &= !cache::STI_FIRST;
+        (sb.context, sb.links[0].target) = (4, 0x2000);
+        mem_1.write_record(store_off_1 + store_1.records_at() as usize + rec_off_1 as usize, sb);
+        mem_1.write_record(store_off_1 + 12, natemu_abi::pic::SVC_LINK);
+        assert_eq!(check_links(area_1), Ok((1, 0)));
+        mem_1.write_record(store_off_1 + 12, b_slot1);
         assert!(check_links(area_1).is_err());
     }
 

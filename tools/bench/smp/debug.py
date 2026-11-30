@@ -484,9 +484,24 @@ n_g:
 n_go:
 """
 
+# S4a review (D12): a loop whose back edge is a same-RIP exit (`dec ecx; jnz x_l`, the block at x_l exits to its own
+# RIP), with an instruction breakpoint armed at x_l. After each #DB the handler's RF lets x_l run once; its exit must
+# reach the breakpoint check again (the dispatcher's L1 never holds a block at an armed breakpoint), not branch back into
+# the block's body: one #DB per iteration.
+XBP_SELF = """    lea rax, [rel x_l]
+    mov dr0, rax
+    mov eax, 1
+    mov dr7, rax
+    mov ecx, 4
+x_l:
+    dec ecx
+    jnz x_l
+    nop
+"""
+
 PROGRAMS = {'s4-step': (STEP, None, 0), 's4-popf-iret': (POPF_IRET, None, 0), 's4-movss': (MOVSS, None, 0), 's4-soft': (SOFT, None, 0),
             's4-faults': (FAULTS, None, 0), 's4-xbp': (XBP, None, 0), 's4-dr': (DR, None, 0), 's4-sticky': (STICKY, None, 1),
-            's4-sysret': (SYSRET, USER, 0), 's4-nops': (NOPS, None, 0)}
+            's4-sysret': (SYSRET, USER, 0), 's4-nops': (NOPS, None, 0), 's4-xbp-self': (XBP_SELF, None, 0)}
 
 
 def quiet(src):
@@ -595,6 +610,9 @@ def expect(prog):
         # #DB at b_t2 (RF), its own trap after b_t2
         out += [b(L['b_r'], 2), b(L['b_l'], 4)]
         return out + [db(L['b_t2'], BS | 8), db(L['b_t3'])] + off(L['b_t3'])
+    if name == 's4-xbp-self':
+        # x_l is entered four times (ECX 4..1), each a breakpoint fault with B0 (the handler sets RF in its frame)
+        return [(1, L['x_l'], 8, 0, DR6_FIXED | 1)] * 4
     if name == 's4-dr':
         return [(1, L['g_mov'], 8, RF, DR6_FIXED | BD)]
     if name == 's4-sticky':
