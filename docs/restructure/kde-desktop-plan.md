@@ -610,6 +610,20 @@ reproduction defects block.
   +2.6%, 1v 15.154 → 15.459 s (+2.0%), plain desktop boot 1 249.0 → 249.8 s (level), `speedometer-natemu` 3.02 → 2.97.
   The counts it moved (misses -20%, full entries -40% on `speedometer-profile`) did not become time: **not kept**.
 
+- **A/B 3: `u6-guard` @`cd2aeef8`** (forwarding at dead guard stubs; a global-page code TLB so kernel one-page edges
+  are guarded-direct; `synced` stamped at resident entry and before the `eret` with no per-trip barrier, a kick for a
+  vCPU that stays in generated code while a link waits, a checked fallback after 100 ms, a queue of 8 deferred links;
+  review [u6-guard.md](u6-guard.md); Mac mini M4, one run each, runs `20261130-063823-3afb`, `-064005-d1a2`,
+  `-064022-66ee`, `-064511-7cc8`, `-064913-858e` in `~/natemu-u6g`), against A/B 1:
+  `guest-hackbench` 4v 8.841 → 8.542 s (-3.4%), `guest-locks` 4v 16.792 → 15.794 s (-5.9%), `guest-build` 4v and 1v
+  level, plain desktop boot 1 249.03 → 238.64 s (-4.2%), `speedometer-natemu` 3.02 → 3.19. **Kept.**
+  Against `main`: `guest-hackbench` -3.8%, `guest-locks` +16.3%, `guest-build` 1v +0.2%, 4v -7.2%, plain desktop
+  boot 1 -17.4% (`app-chromium-1:start` -17.2%, `app-firefox-1:start` -14.4%), `speedometer-natemu` 3.19 against the
+  same day's 3.34 (-4.5%). Perf desktop (`-064913-858e`): Speedometer 4.30 (+43.5%); `miss` +13.8 and `lookup` +7.8
+  vCPU-s still above `main`; 1.78M checked links, of them 918k into PIC targets, 507k from PIC sources, 318k out of
+  `b` reach; `links_checked_by.stuck` 0; 1.70M deferred links, 111k kicks. `NATEMU_GTLB` and `u4-gtlb-off` are
+  experiment knobs to remove before landing.
+
 ### U7 Land
 
 - **Work:** section 9's full mutation set; the gate at the exact commit (a mosaic allowed); the scorecard against `main`
