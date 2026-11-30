@@ -8649,7 +8649,10 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 52);
+        assert_eq!(MODE, 53);
+        // U7: one filter bit a 2 MiB region, whatever the address inside it (an INVLPG of any page of a large leaf).
+        assert_eq!(cache::sys_region_bit(0xffff_ffff_8120_0000), cache::sys_region_bit(0xffff_ffff_813f_ffff));
+        assert_eq!(cache::sys_region_bit(0x40_1000).count_ones(), 1);
         assert_eq!(cache::SPLIT_GEN_LEN, 256);
         assert_eq!(cache::SPLIT_GEN, cache::HOST_AWAY + cache::MAX_VCPUS * 8);
         assert_eq!(cache::SPLIT_GEN % 8, 0);
