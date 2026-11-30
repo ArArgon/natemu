@@ -2277,23 +2277,33 @@ def page_counts(a, n, name, report):
 
 def diff_counts(a, n, name, report):
     """`page-counts` and `miss-counts` at K and 2K rounds: what the extra K rounds add (a difference: the setup cancels)."""
-    k, got, failures = a.k, {}, []
+    k, got, failures, seen = a.k, {}, [], {}
     assert 2 * k <= PCN
     for rounds in (k, 2 * k):
         out, problems = run(a, program(name, n, rounds), [], None, None, f'-d{rounds}')
         failures += [f'{name}@{n} k={rounds}: {p}' for p in problems]
         got[rounds] = [c['stats']['k1'] for c in out['cpus']] if out else []
+        u = lambda c: c['stats']['k1'].get('unified', {})
+        seen[rounds] = [{'page': c['stats']['k1'].get('page'), 'link_trips': u(c).get('link_trips'),
+                         'deferred': u(c).get('links_deferred_synced'), 'queue_made': u(c).get('links_queue_made')}
+                        for c in (out['cpus'] if out else [])]
     for v, (x, y) in enumerate(zip(got[k], got[2 * k])):
         page = lambda f: y.get('page', {}).get(f, 0) - x.get('page', {}).get(f, 0)
         fast, dec = y.get('fast_miss', {}), x.get('fast_miss', {})
-        if name == 'page-counts' and (page('hits'), page('walks')) != (k, 0):
-            failures.append(f'{name}@{n} cpu{v}: {k} more blocks added (hits, walks) {(page("hits"), page("walks"))}, want {(k, 0)}')
+        # (Every linker trip looks its exit's target up through the record too: a hit. How many trips a run makes depends
+        # on whether a peer of the shared store was behind when a link was wanted, `synced`: the link is deferred, queued
+        # and made at the next trip, one trip more. U7: 49 or 51 hits, exactly one trip fewer or more. The hits less the
+        # trips are the placements' own.)
+        trips = y.get('unified', {}).get('link_trips', 0) - x.get('unified', {}).get('link_trips', 0)
+        if name == 'page-counts' and (page('hits') - trips, page('walks')) != (k, 0):
+            failures.append(f'{name}@{n} cpu{v}: {k} more blocks added (hits less linker trips, walks) '
+                            f'{(page("hits") - trips, page("walks"))} (hits {page("hits")}, trips {trips}), want {(k, 0)}')
         if name == 'miss-counts':
             more = fast.get('taken', 0) - dec.get('taken', 0)
             declined = sum(fast.get('declined', {}).values()) - sum(dec.get('declined', {}).values())
             if (more, declined) != (3 * k, 0):
                 failures.append(f'{name}@{n} cpu{v}: {k} more rounds added (taken, declined) {(more, declined)}, want {(3 * k, 0)}')
-    report.append({'name': f'k1-{name}@{n}-diff', 'max_block': None, 'stats': None, 'problems': failures})
+    report.append({'name': f'k1-{name}@{n}-diff', 'max_block': None, 'stats': None, 'seen': seen, 'problems': failures})
     print(json.dumps(report[-1]), flush=True)
     return failures
 
