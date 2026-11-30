@@ -446,13 +446,12 @@ pub(crate) fn guest_state_alias(memory: &Memory, window: usize, target: usize, v
             let ipa = IPA + (dl1 + k * cache::BLOCK) as u64;
             assert_eq!(ipa % cache::BLOCK as u64, 0);
             word(l2 + at * 8, ipa | BLOCK | READ_ONLY | EL0_DATA | PXN | UXN);
-            // Frame-keyed plan 8.2: the code TLB, after the data tables in the lookup area, in the user space only (user code's
-            // guards read it; supervisor code has none).
-            if k == 1 {
-                let ctlb = IPA + (dl1 + cache::CTLB - cache::DL1) as u64;
-                assert_eq!(ctlb % cache::BLOCK as u64, 0);
-                word(l2 + cache::ctlb_block(va) * 8, ctlb | BLOCK | READ_ONLY | EL0_DATA | PXN | UXN);
-            }
+            // Frame-keyed plan 8.2: the code TLB, after the data tables in the lookup area: user code's guards read it.
+            // U6: in the supervisor space too, where the guards of global pages' blocks read its global-page part
+            // (`cache::GTLB`). (It holds page-to-frame pairs of this vCPU's own translations, nothing user code reads.)
+            let ctlb = IPA + (dl1 + cache::CTLB - cache::DL1) as u64;
+            assert_eq!(ctlb % cache::BLOCK as u64, 0);
+            word(l2 + cache::ctlb_block(va) * 8, ctlb | BLOCK | READ_ONLY | EL0_DATA | PXN | UXN);
         }
     }
     word(
@@ -731,8 +730,8 @@ pub(crate) mod tests {
                 let l2 = next(word(l1 + (va >> 30 & 511) as usize * 8));
                 // (Frame-keyed plan 8.2: the user space also maps the code TLB's block, EL0 read-only, after the data tables.)
                 let ctlb = natemu_abi::execution::cache::ctlb_block(va);
-                assert_eq!(valid(l2), { let mut v = if k == 1 { vec![i, at, ctlb] } else { vec![i, at] }; v.sort(); v });
-                if k == 1 {
+                assert_eq!(valid(l2), { let mut v = vec![i, at, ctlb]; v.sort(); v });
+                {
                     let c = natemu_abi::execution::cache::CTLB - natemu_abi::execution::cache::DL1;
                     assert_eq!(word(l2 + ctlb * 8), (IPA + (dl1 + c) as u64) | BLOCK | READ_ONLY | EL0_DATA | PXN | UXN);
                 }

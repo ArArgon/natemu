@@ -1274,7 +1274,10 @@ pub fn l1_arena_drain_page(
         let t = (item.entry >> 16) as usize;
         let slot = (item.entry & 0xffff) as usize;
         // (U3: a code-TLB item names the slot in its `block_id` field; the caller tells by the table number.)
-        if (t < L1_TABLES && slot < L1_ENTRIES) || t == natemu_abi::execution::cache::CTLB_ITEM as usize {
+        if (t < L1_TABLES && slot < L1_ENTRIES)
+            || t == natemu_abi::execution::cache::CTLB_ITEM as usize
+            || t == natemu_abi::execution::cache::GTLB_ITEM as usize
+        {
             on_item(t, slot, item.block_id);
         }
         cur = item.next;

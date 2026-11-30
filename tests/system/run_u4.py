@@ -41,6 +41,18 @@ Cases (vCPU 0 is the writer or coordinator; the others are readers):
   another frame per vCPU (`mov eax, 0x5000 + v; ret`): each vCPU calls S K times and gets its own T every time. `base`
   at CPL 0 (checked links), `user` at CPL 3 (guarded).
 
+- `gtlb` (U6, the global-page code TLB): S (`jmp T`, T on the next page) and T (`mov eax, imm; ret`) at upper-half
+  addresses through global leaves, every vCPU with its own tables (S's frame the same everywhere), at CPL 0: S's link
+  to T is guarded by the global-page code TLB. vCPU 0 maps T's page to frame A and frame B in turn, K times, and
+  after each change drops the old translation, by INVLPG one round and by clearing and setting CR4.PGE the next
+  (SDM Vol.3 4.10.4.1), then calls S twice: T's value must be the new frame's both times (a global-page entry that
+  outlived the flush would enter the old frame's T). The other vCPUs, whose T stays frame A's, call S M times, loading
+  CR3 before each call: frame A's value every time, whatever vCPU 0 does to its own TLB (no shared word moves for one
+  vCPU's TLB event), and nearly every call through the stub (global-page entries survive CR3 loads: bounded guard
+  misses). `base`: 4 KiB global leaves. `large`: S and T under one 2 MiB global leaf; vCPU 0 swaps the leaf for a
+  page table whose only difference is T's page, and its INVLPG names the region's first page, not T's (it drops the
+  large translation: every slot the leaf filled). `off`: `base` with `NATEMU_GTLB=off` (checked links).
+
 Counters (separate from the verdict): the U2/U3 counters (each vCPU's `stats.k1.unified`, summed: `adoptions`,
 `lost_cases`, `refusals`, `refusals_debug`, `kills`, `drains`, `links_local`, `links_guarded`, `links_checked`,
 `guard_miss_dead`, `gen16_wraps`, `resets.*`, ...) and a few older ones (`k1.barrier_requests`, `stats.flushes`). A check
@@ -50,7 +62,9 @@ no guess test and no later instruction). `link-peer` reports `link_trips` and `l
 
 `--mutate` is the negative control: each case's program is changed so that its oracle must fail (a stale value written
 last, a wrong chain constant, T counting twice, SF reading another stack register, DR7 written disabled, B's last
-immediate stale, every vCPU's T on vCPU 0's frame); the run must then end red.
+immediate stale, every vCPU's T on vCPU 0's frame, vCPU 0 never dropping T's old translation); the run must then end
+red. `--expect-fail` (with `--mutate`: the family's negative-control entries) passes exactly when every run's oracle
+found a problem and no run failed any other way.
 
 Writes DIR/u4.json and DIR/results.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
@@ -89,7 +103,7 @@ GPR = ('rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi', 'r8', 'r9', 'r10'
 
 CASES = {'xsmc-storm': ('direct', 'in-page', 'checked', 'guarded', 'computed', 'crossing', 'ram-alias', 'dma', 'one-region'),
          'herd': ('base',), 'link-peer': ('base',), 'spec-mix': ('base',), 'bp-adopt': ('base',),
-         'guard-xkill': ('base', 'user', 'wrap'), 'xas-link': ('base', 'user')}
+         'guard-xkill': ('base', 'user', 'wrap'), 'xas-link': ('base', 'user'), 'gtlb': ('base', 'large', 'off')}
 
 
 def gate(addr, dpl=0):
@@ -602,14 +616,85 @@ def xas_link(n, variant, mutate):
                  judge=judge, counters=counters)]
 
 
-BUILD = {'xsmc-storm': storm, 'herd': herd, 'link-peer': link_peer, 'spec-mix': spec_mix, 'bp-adopt': bp_adopt,
+KHI = 0xffff_ff80_0000_0000                    # gtlb: PML4 entry 511; +0x1100 S, +0x2100 T (4 KiB), +0x200000 the 2 MiB leaf
+GLOBAL = 0x100
+GT2 = lambda v: 0x388000 + 0x1000 * v          # gtlb `large`: vCPU v's page table in the leaf's place
+
+
+def gtlb(n, variant, mutate):
+    K, M = 300, 20000
+    VA, VB = 0x5000, 0x5001
+    large = variant == 'large'
+    s = bytearray(b'\x90' * 0x200)
+    s[0x100:0x105] = b'\xe9' + (0x1000 - 5).to_bytes(4, 'little')
+    funcs = [(XS, bytes(s))]
+    for k, value in enumerate((VA, VB)):
+        t = bytearray(b'\x90' * 0x200)
+        t[0x100:0x106] = b'\xb8' + value.to_bytes(4, 'little') + b'\xc3'
+        funcs.append((XT(k), bytes(t)))
+    # Every vCPU its own tables: PML4[511] -> PDPT[0] -> PD: [0] a table of 4 KiB global leaves (page 1: S's frame,
+    # page 2: T's, frame A), [1] one 2 MiB global leaf over guest-physical 0 (S and T at their frames' own offsets).
+    pdpt_low = TABLES + 0x1000
+    mem, cr3 = tables(n)[0][:3], []
+    for v in range(n):
+        b = HIGH_TABLES + 0x4000 * v
+        mem += [(b, qwords({0: pdpt_low | NONLEAF, 511: (b + 0x1000) | NONLEAF})), (b + 0x1000, qwords({0: (b + 0x2000) | NONLEAF})),
+                (b + 0x2000, qwords({0: (b + 0x3000) | NONLEAF, 1: LEAF2M | GLOBAL})),
+                (b + 0x3000, qwords({1: XS | LEAF4K | GLOBAL, 2: XT(0) | LEAF4K | GLOBAL})),
+                (GT2(v), qwords({k: (XT(1) if k == XT(0) >> 12 else k << 12) | LEAF4K | GLOBAL for k in range(512)}))]
+        cr3.append(b)
+    if large:
+        S, T, drop = KHI + 0x200000 + XS + 0x100, KHI + 0x200000 + XT(0) + 0x100, KHI + 0x200000
+        entry, to_a, to_b = HIGH_TABLES + 0x2000 + 8, LEAF2M | GLOBAL, GT2(0) | NONLEAF
+    else:
+        S, T, drop = KHI + 0x1100, KHI + 0x2100, KHI + 0x2100
+        entry, to_a, to_b = HIGH_TABLES + 0x3000 + 16, XT(0) | LEAF4K | GLOBAL, XT(1) | LEAF4K | GLOBAL
+    pge = '    mov rax, cr4\n    or rax, 0x80\n    mov cr4, rax\n'
+    ready = lambda v: f'    mov qword [{READY + 8 * v:#x}], 1\n' + ''.join(wait_eq(READY + 8 * j, 1) for j in range(n))
+    call = f'    mov rdx, {S:#x}\n    call rdx\n'
+    l = lab('t')
+    checked = lambda k: f'{call}    inc r8\n    cmp eax, ebx\n    je {l}_ok{k}\n    inc r9\n' + FIRST.format(l=f'{l}_ok{k}', tag='r12d') + f'{l}_ok{k}:\n'
+    # vCPU 0: round r12 = 1..K: T's page to frame B (odd) or A (even); the old translation dropped by INVLPG (bit 1 of
+    # the round set) or by CR4.PGE off and on; then two calls, both the new frame's value.
+    flush = (f'    test r12d, 2\n    jz {l}_pge\n    mov rax, {drop:#x}\n    invlpg [rax]\n    jmp {l}_f\n{l}_pge:\n'
+             f'    mov rax, cr4\n    and rax, -129\n    mov cr4, rax\n    or rax, 0x80\n    mov cr4, rax\n{l}_f:\n')
+    toggler = (pge + ready(0) + f'    xor r8d, r8d\n    xor r9d, r9d\n    mov r12d, 1\n{l}:\n'
+               f'    mov rax, {to_a:#x}\n    mov ebx, {VA:#x}\n    test r12d, 1\n    jz {l}_a\n    mov rax, {to_b:#x}\n    mov ebx, {VB:#x}\n{l}_a:\n'
+               f'    mov [{entry:#x}], rax\n' + ('' if mutate else flush) + checked(1) + checked(2)
+               + f'    inc r12d\n    cmp r12d, {K + 1}\n    jne {l}\n')
+    lr = lab('t')
+    runners = [pge + ready(v) + f'    xor r8d, r8d\n    xor r9d, r9d\n    mov ecx, {M}\n{lr}:\n    mov rax, cr3\n    mov cr3, rax\n{call}    inc r8\n'
+               f'    cmp eax, {VA:#x}\n    je {lr}_ok\n    inc r9\n{lr}_ok:\n    dec ecx\n    jnz {lr}\n' for v in range(1, n)]
+
+    def judge(g):
+        p = []
+        if g[0]['r9'] or g[0]['r8'] != 2 * K:
+            p.append(f"cpu0: {g[0]['r9']} of {g[0]['r8']} calls ran T of the frame its page no longer maps "
+                     f"(want 0 of {2 * K}; first in round {g[0]['r14']}: {g[0]['r15']:#x})")
+        p += [f"cpu{v}: {g[v]['r9']} of {g[v]['r8']} calls did not run its own T (want 0 of {M})"
+              for v in range(1, n) if g[v]['r9'] or g[v]['r8'] != M]
+        return p
+    if variant == 'off':
+        counters = [('unified', 'links_guarded_sup', '<=', 0), ('unified', 'gtlb_fills', '<=', 0)]
+    else:
+        # (The misses: vCPU 0's, a few a round; the runners' stubs pass across their CR3 loads.)
+        counters = [('unified', 'links_guarded_sup', '>=', 1), ('unified', 'gtlb_fills', '>=', 1), ('unified', 'gtlb_invalidated', '>=', 1),
+                    ('unified', 'gtlb_clears', '>=', 1), ('unified', 'guard_misses_global', '>=', 1),
+                    ('unified', 'guard_misses_global', '<=', 8 * K + 400)]
+    env = {'NATEMU_PIC': 'off'} | ({'NATEMU_GTLB': 'off'} if variant == 'off' else {})
+    return [dict(tag=variant, bodies=[toggler] + runners, funcs=funcs, memory=mem, cr3=cr3, env=env, shape=False,
+                 judge=judge, counters=counters)]
+
+
+BUILD = {'gtlb': gtlb, 'xsmc-storm': storm, 'herd': herd, 'link-peer': link_peer, 'spec-mix': spec_mix, 'bp-adopt': bp_adopt,
          'guard-xkill': guard_xkill, 'xas-link': xas_link}
 
 
 # ---- Running and judging ------------------------------------------------------------------------------------------
 CLEAR = ('NATEMU_STOP_TEST', 'NATEMU_PIC_TEST', 'NATEMU_STORE_TEST', 'NATEMU_STORE_TEST_WATCH', 'NATEMU_STORE_OFF',
          'NATEMU_STORE_CODE_LIMIT', 'NATEMU_STORE_RECORD_LIMIT', 'NATEMU_STORE_L2_LIMIT', 'NATEMU_STORE_L2_WINDOW',
-         'NATEMU_STORE_REGION_CAP', 'NATEMU_CHECK_BLOCK_AT', 'NATEMU_LINK_FORM', 'NATEMU_GUARDS', 'NATEMU_PIC', 'NATEMU_LOW_CR3')
+         'NATEMU_STORE_REGION_CAP', 'NATEMU_CHECK_BLOCK_AT', 'NATEMU_LINK_FORM', 'NATEMU_GUARDS', 'NATEMU_PIC', 'NATEMU_LOW_CR3',
+         'NATEMU_GTLB')
 
 
 def field(obj, name):
@@ -670,7 +755,7 @@ def run_one(a, case, n, block, r):
         extra += ['--s3b-test', r['s3b']]
     rc, out, err = s3.driver(host, runtime, a.fexc, text, work, extra + ([str(block)] if block else []), timeout=a.timeout,
                              env=env, shape=r.get('shape', True))
-    problems, counters, metrics = [], {}, {}
+    problems, counters, metrics, oracle = [], {}, {}, []
     if rc != 0 or not out:
         problems.append(f'driver exit {rc}: {err.strip()[-600:]}')
     else:
@@ -680,14 +765,15 @@ def run_one(a, case, n, block, r):
                 problems.append(f"cpu{v} stopped {c['stop']} {c['reason']} at {c['rip']} (end {ends[v]:#x})")
             problems += [f'cpu{v} {p}' for p in s3.per_vcpu_checks(c) if 'host requests' not in p]
         if not problems:
-            problems += r['judge']([gprs(c) for c in cpus])
+            oracle = r['judge']([gprs(c) for c in cpus])
+            problems += oracle
         counters = counter_checks(out, r['counters'], block)
         cpus_ = out.get('cpus') or [out]
         metrics = {f'{w}.{m}': counter_value(out, cpus_, w, m) for w, m in r.get('metrics', [])}
         if a.strict_counters:
             problems += [f'counter {k}: {v}' for k, v in counters.items() if v.startswith('fail')]
     print(f"{name}: {'ok' if not problems else problems} counters {counters}" + (f' metrics {metrics}' if metrics else ''), flush=True)
-    return {'name': name, 'problems': problems, 'counters': counters, 'metrics': metrics}
+    return {'name': name, 'problems': problems, 'counters': counters, 'metrics': metrics, 'oracle': oracle}
 
 
 def main():
@@ -700,6 +786,7 @@ def main():
     ap.add_argument('--blocks', type=int, nargs='+', default=[0, 1], help='block size limits (0: the default)')
     ap.add_argument('--strict-counters', action='store_true', help='a failed counter check fails the case')
     ap.add_argument('--mutate', action='store_true', help='the negative control: the oracle must fail')
+    ap.add_argument('--expect-fail', action='store_true', help='with --mutate: pass exactly when every run\'s oracle failed and nothing else did')
     ap.add_argument('--timeout', type=int, default=300)
     ap.add_argument('--host', type=pathlib.Path)
     ap.add_argument('--runtime', type=pathlib.Path)
@@ -716,6 +803,10 @@ def main():
                 for r in BUILD[a.case](n, variant, a.mutate):
                     report.append(run_one(a, a.case, n, block, r))
     failures = [f"{e['name']}: {p}" for e in report for p in e['problems']]
+    if a.expect_fail:
+        # The negative control: the oracle's problems are the whole of each run's problems, and there are some.
+        failures = [f"{e['name']}: " + ('the oracle found nothing' if not e['oracle'] else f'not the oracle: {p}')
+                    for e in report for p in ([None] if not e['oracle'] else [p for p in e['problems'] if p not in e['oracle']])]
     (a.out / 'u4.json').write_text(json.dumps({'case': a.case, 'mutate': a.mutate, 'report': report}, indent=1) + '\n')
     case_results.write_report(a.out, report, failures)
     return int(bool(failures))

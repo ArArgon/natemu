@@ -1732,6 +1732,15 @@ struct K1Unified {
     transfers_checked: std::collections::BTreeMap<&'static str, [u64; 2]>,
     transfers_checked_pic: [u64; 2],
     cold_exits_by: std::collections::BTreeMap<&'static str, u64>,
+    guard_forwards: u64,
+    forward_none: std::collections::BTreeMap<&'static str, u64>,
+    guard_misses_global: u64,
+    gtlb_fills: u64,
+    gtlb_unfilled: u64,
+    gtlb_clears: u64,
+    gtlb_invalidated: u64,
+    gtlb_drained: u64,
+    links_guarded_sup: u64,
 }
 /// [`cache::Unified`] as the K1 report writes it, on one line.
 pub fn unified_json(u: &cache::Unified) -> String {
@@ -1780,6 +1789,15 @@ impl From<&cache::Unified> for K1Unified {
             transfers_checked: cache::unified::CHECKED_TO.into_iter().zip(u.transfers_checked).collect(),
             transfers_checked_pic: u.transfers_checked_pic,
             cold_exits_by: cache::unified::COLD_EXITS.into_iter().zip(u.cold_exits_by).collect(),
+            guard_forwards: u.guard_forwards,
+            forward_none: cache::unified::NO_FORWARD.into_iter().zip(u.forward_none).collect(),
+            guard_misses_global: u.guard_misses_global,
+            gtlb_fills: u.gtlb_fills,
+            gtlb_unfilled: u.gtlb_unfilled,
+            gtlb_clears: u.gtlb_clears,
+            gtlb_invalidated: u.gtlb_invalidated,
+            gtlb_drained: u.gtlb_drained,
+            links_guarded_sup: u.links_guarded_sup,
         }
     }
 }
@@ -2549,6 +2567,11 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
     let entries = placed_entries(area);
     let blocks: Vec<cache::Block> = entries.iter().map(|&(_, b, _)| b).collect();
     let control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
+    let every_guarded: Vec<cache::Block> = (0..area.vcpus)
+        .flat_map(|v| placed_entries(Area { vcpu: v, ..area }))
+        .map(|(_, b, _)| b)
+        .filter(|b| b.flags & cache::GUARDED != 0)
+        .collect();
     // Frame-keyed plan 8.2: each guarded block's stub is the one its record makes (review S4: the host recomputes it).
     for t in blocks.iter().filter(|t| t.flags & cache::GUARDED != 0 && t.flags & cache::DEAD == 0) {
         let at = u64::from(t.code) - u64::from(cache::GUARD_LEAD);
@@ -2560,7 +2583,16 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
             t.page_generations[0],
             control.guest_state_va,
         );
-        if (0..want.len()).any(|k| word(at + 4 * k as u64) != want[k]) {
+        // (U6: word 0 is the forwarding slot: the `nop`, or a `b` to the stub of a guarded block of the same RIP and
+        // context, which a vCPU wrote once this block was dead by generation.)
+        let w0 = word(at);
+        let forward = (w0 >> 26 == 5).then(|| at.wrapping_add((((w0 << 6) as i32 >> 6) as i64 * 4) as u64));
+        let forwarded = forward.is_some_and(|to| {
+            every_guarded.iter().any(|n| {
+                n.rip == t.rip && n.context == t.context && to == u64::from(n.code) - u64::from(cache::GUARD_LEAD)
+            })
+        });
+        if (w0 != want[0] && !forwarded) || (1..want.len()).any(|k| word(at + 4 * k as u64) != want[k]) {
             return Err(format!("the guard stub of the block at {:#x} is not its record's", t.rip));
         }
     }
@@ -5979,6 +6011,11 @@ pub fn run(
     area.write_record(
         control + std::mem::offset_of!(cache::Control, guards_off),
         u64::from(std::env::var("NATEMU_GUARDS").as_deref() == Ok("off")),
+    );
+    // U6 (A/B and the K1 case's other side): NATEMU_GTLB=off places no global-page guard stub (supervisor edges checked).
+    area.write_record(
+        control + std::mem::offset_of!(cache::Control, gtlb_off),
+        u64::from(std::env::var("NATEMU_GTLB").as_deref() == Ok("off")),
     );
     // Tests only (M2 Part 2): NATEMU_INTERPRETER=off stops a vCPU at the boot-time interpreter's entry, as before it ran.
     area.write_record(
