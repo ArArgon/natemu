@@ -44,7 +44,8 @@ use crate::{
 /// `l1_direct_fills`.
 /// 52: `Unified::sys_current_misses`; [`cache::SYS_CURRENT`] 32.
 /// 53: U7 (docs/restructure/u7-compat.md): `Control::sys_regions`; a [`cache::Control::sys_current`] entry carries no
-/// INVLPG serial (INVLPG and #PF empty the entries of their 2 MiB region instead).
+/// INVLPG serial (INVLPG and #PF empty the entries of their 2 MiB region instead); two entries a set
+/// ([`cache::SYS_CURRENT`] 64).
 pub const MODE: u64 = 53;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
@@ -2173,8 +2174,8 @@ pub mod cache {
         /// Why this vCPU's next cache reset comes: [`unified::RESETS`]' index + 1, or 0, the host's request (nothing
         /// named another: a full span names its own, in [`Control::full`]'s order); 0 again after each reset.
         pub reset_cause: u64,
-        /// U6: the system-instruction decodes this vCPU last validated ([`SYS_CURRENT`] entries, indexed by
-        /// [`sys_current_slot`]): `[RIP, code context, record id (0: empty), global (1) or not, TLB stamp, 0,
+        /// U6: the system-instruction decodes this vCPU last validated ([`SYS_CURRENT`] entries, two a set from
+        /// [`sys_current_slot`], the one used last first): `[RIP, code context, record id (0: empty), global (1) or not, TLB stamp, 0,
         /// drain serial, flush generation]`, the stamps as they were when the decode was looked up and admitted. The
         /// TLB stamp is `global_epoch` for a decode fetched through a global leaf (it outlives CR3 loads) and `epoch`
         /// otherwise. An entry whose three stamps are the current ones is a decode in use under a translation nothing
@@ -2313,11 +2314,15 @@ pub mod cache {
             (self.active != 0, entered)
         }
     }
-    /// (32, and the slot from the RIP's bits 0-4, 4-8 and 12-16: with 8 slots and bits 0-2 and 12-14, glibc's two futex
-    /// system calls, `__lll_lock_wait`'s and `__lll_lock_wake`'s, 0x68 bytes apart, shared a slot and evicted each other.)
-    pub const SYS_CURRENT: usize = 32;
+    /// (32 sets, the set from the RIP's bits 0-4, 4-8 and 12-16: with 8 slots and bits 0-2 and 12-14, glibc's two futex
+    /// system calls, `__lll_lock_wait`'s and `__lll_lock_wake`'s, 0x68 bytes apart, shared a slot and evicted each other.
+    /// U7: two ways a set, the first the one used last: with one, two of bench `guest-mem`'s hot decodes (among its
+    /// system calls' SYSCALLs, the kernel's SYSRET and its IRET) shared a slot, 1.6M of the run's 4.35M trips.)
+    pub const SYS_CURRENT_SETS: usize = 32;
+    pub const SYS_CURRENT: usize = 2 * SYS_CURRENT_SETS;
+    /// The index of the first of the two entries of `rip`'s set.
     pub const fn sys_current_slot(rip: u64) -> usize {
-        ((rip ^ rip >> 4 ^ rip >> 12) as usize) & (SYS_CURRENT - 1)
+        2 * (((rip ^ rip >> 4 ^ rip >> 12) as usize) & (SYS_CURRENT_SETS - 1))
     }
     /// U7: the bit of `address`'s 2 MiB region in [`Control::sys_regions`].
     pub const fn sys_region_bit(address: u64) -> u64 {

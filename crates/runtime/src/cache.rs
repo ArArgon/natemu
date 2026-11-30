@@ -1661,8 +1661,18 @@ fn sys_current_stamps(global: bool, generation: u64) -> [u64; 3] {
 /// (INVLPG, #PF: [`sys_current_invlpg`]) or drained an invalidation of this vCPU. The caller still declines on a
 /// posted invalidation or a barrier ([`pending_or_barrier`]), as it does after a lookup.
 pub fn sys_current(rip: u64, context: u64, generation: u64) -> Option<&'static Block> {
-    let e = &control().sys_current[area::sys_current_slot(rip)];
-    if e[2] == 0 || e[0] != rip || e[1] != context || [e[4], e[6], e[7]] != sys_current_stamps(e[3] != 0, generation) {
+    let c = control();
+    let set = area::sys_current_slot(rip);
+    let holds = |e: &[u64; 8]| e[2] != 0 && e[0] == rip && e[1] == context;
+    // (U7: two ways; a hit in the second makes it the first, so a note replaces the one used longest ago.)
+    if !holds(&c.sys_current[set]) {
+        if !holds(&c.sys_current[set + 1]) {
+            return None;
+        }
+        c.sys_current.swap(set, set + 1);
+    }
+    let e = &c.sys_current[set];
+    if [e[4], e[6], e[7]] != sys_current_stamps(e[3] != 0, generation) {
         return None;
     }
     Some(block_by_id(e[2] as u32))
@@ -1672,8 +1682,14 @@ pub fn sys_current(rip: u64, context: u64, generation: u64) -> Option<&'static B
 pub fn sys_current_note(rip: u64, context: u64, b: &Block, global: bool, generation: u64) {
     let stamps = sys_current_stamps(global, generation);
     let c = control();
-    c.sys_current[area::sys_current_slot(rip)] =
-        [rip, context, u64::from(id_of(b)), u64::from(global), stamps[0], 0, stamps[1], stamps[2]];
+    let set = area::sys_current_slot(rip);
+    // (The first way: a stale entry of this decode there is replaced, [`sys_current`] having moved it there; any
+    // other moves to the second way, whose entry, the one used longest ago, goes.)
+    let first = c.sys_current[set];
+    if first[2] != 0 && (first[0] != rip || first[1] != context) {
+        c.sys_current[set + 1] = first;
+    }
+    c.sys_current[set] = [rip, context, u64::from(id_of(b)), u64::from(global), stamps[0], 0, stamps[1], stamps[2]];
     c.sys_regions |= area::sys_region_bit(rip);
 }
 /// U7: INVLPG or #PF of `address`: the decodes [`sys_current`] holds in its 2 MiB region go. That is the page's own
