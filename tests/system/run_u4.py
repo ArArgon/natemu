@@ -50,8 +50,8 @@ Cases (vCPU 0 is the writer or coordinator; the others are readers):
   CR3 before each call: frame A's value every time, whatever vCPU 0 does to its own TLB (no shared word moves for one
   vCPU's TLB event), and nearly every call through the stub (global-page entries survive CR3 loads: bounded guard
   misses). `base`: 4 KiB global leaves. `large`: S and T under one 2 MiB global leaf; vCPU 0 swaps the leaf for a
-  page table whose only difference is T's page, and its INVLPG names the region's first page, not T's (it drops the
-  large translation: every slot the leaf filled). `off`: `base` with `NATEMU_GTLB=off` (checked links).
+  page table whose only difference is T's page, and back. Leaving the leaf, its INVLPG names the region's first page,
+  not T's (it drops the large translation: every slot the leaf filled); leaving the table, T's own page. `off`: `base` with `NATEMU_GTLB=off` (checked links).
 
 Counters (separate from the verdict): the U2/U3 counters (each vCPU's `stats.k1.unified`, summed: `adoptions`,
 `lost_cases`, `refusals`, `refusals_debug`, `kills`, `drains`, `links_local`, `links_guarded`, `links_checked`,
@@ -656,7 +656,10 @@ def gtlb(n, variant, mutate):
     checked = lambda k: f'{call}    inc r8\n    cmp eax, ebx\n    je {l}_ok{k}\n    inc r9\n' + FIRST.format(l=f'{l}_ok{k}', tag='r12d') + f'{l}_ok{k}:\n'
     # vCPU 0: round r12 = 1..K: T's page to frame B (odd) or A (even); the old translation dropped by INVLPG (bit 1 of
     # the round set) or by CR4.PGE off and on; then two calls, both the new frame's value.
-    flush = (f'    test r12d, 2\n    jz {l}_pge\n    mov rax, {drop:#x}\n    invlpg [rax]\n    jmp {l}_f\n{l}_pge:\n'
+    # (`large`: the translation in use is the leaf's on odd rounds, dropped by INVLPG of any of its pages, here its
+    # first; on even rounds it is the 4 KiB one of T's page under the table, which only INVLPG of that page drops.)
+    flush = (f'    test r12d, 2\n    jz {l}_pge\n    mov rax, {drop:#x}\n    test r12d, 1\n    jnz {l}_i\n    mov rax, {T:#x}\n{l}_i:\n'
+             f'    invlpg [rax]\n    jmp {l}_f\n{l}_pge:\n'
              f'    mov rax, cr4\n    and rax, -129\n    mov cr4, rax\n    or rax, 0x80\n    mov cr4, rax\n{l}_f:\n')
     toggler = (pge + ready(0) + f'    xor r8d, r8d\n    xor r9d, r9d\n    mov r12d, 1\n{l}:\n'
                f'    mov rax, {to_a:#x}\n    mov ebx, {VA:#x}\n    test r12d, 1\n    jz {l}_a\n    mov rax, {to_b:#x}\n    mov ebx, {VB:#x}\n{l}_a:\n'
