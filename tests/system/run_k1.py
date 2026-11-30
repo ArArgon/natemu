@@ -2238,8 +2238,10 @@ def l1_counts(a, n, name, report):
     if name == 'l1-triple':
         expect(f'misses over {k} more rounds of A, B, C (want {3 * k}: three a round)', diff(name, 2 * k, name, k), lambda g: g == 3 * k)
         expect('misses of the tail A, B after C against the same tail before the triples (want 2)', diff(name, k, 'l1-triple-t0', k), lambda g: g == 2)
-        t3_want = 1 if m(name, k, 2)[0] >= 1 else 0
-        expect(f'misses of two more tails (want {t3_want})', diff('l1-triple-t3', k, name, k), lambda g: g == t3_want)
+        # (The longer tail's loop back edge stays on its page: U3 links it locally at its first trip, as private links
+        # did before the store, so no dispatcher miss; D12's store made it a checked link through the dispatcher slot,
+        # whose first entry missed once.)
+        expect('misses of two more tails (want 0)', diff('l1-triple-t3', k, name, k), lambda g: g == 0)
         expect('L1_NEW_CONFLICT over more rounds (want 0: A, B, C agree in bit 15)', diff(name, 2 * k, name, k, 1), lambda g: g == 0)
     if name == 'l1-triple-d':
         expect(f'misses over {k} more rounds of A, B, D (want {3 * k})', diff(name, 2 * k, name, k), lambda g: g == 3 * k)
@@ -2822,7 +2824,7 @@ def main():
                             or f.get('guarded_demoted', 0) != 0
                             or f.get('low_cr3_active', 0) != 0
                             or f.get('ctlb_fills', 0) < 1):
-                        problems.append(f"cpu{v} guard fkeys={f}: want guarded=0 checked_cross>=1 ctlb_fills>=1 and no low-CR3")
+                        problems.append(f"cpu{v} guard fkeys={f}: want cross-page links>=1 ctlb_fills>=1 and no low-CR3")
                     gm = f.get('guard_misses', 0)
                     if name in ('guard-cr3', 'guard-local') and gm < 2 or name == 'guard-hits' and gm > 4:
                         problems.append(f'cpu{v} guard misses {gm}')
@@ -2831,11 +2833,14 @@ def main():
                         ev = k1.get('region_evidence') or {}
                         edges = ev.get('checked_edges', [])
                         local_edges = ev.get('local_edges', [])
-                        if not any(e['source_rip'] == d0 + GS and e['target_rip'] == d0 + PY and e['slot_active_for_source_ctx'] for e in edges):
-                            problems.append(f'cpu{v} guard-local missing cross-page checked edge GS->PY: {edges}')
-                        if any(e['source_rip'] == d0 + PZ for e in edges):
-                            problems.append(f'cpu{v} guard-local unexpected checked edge from same-page S_local: {edges}')
-                        if not any(e['source_rip'] == d0 + PZ and e['target_rip'] == d0 + PY and e['target_local_inbound'] is True and e['enters_body'] is True for e in local_edges):
+                        guarded_edges = ev.get('guarded_edges', [])
+                        # U3: user code's cross-page exit into a guarded block is a guarded link (guard A: `b` to the
+                        # target's stub), where the per-vCPU design made it checked; the same-page one stays local.
+                        if not any(e['source_rip'] == d0 + GS and e['target_rip'] == d0 + PY for e in guarded_edges):
+                            problems.append(f'cpu{v} guard-local missing cross-page guarded edge GS->PY: {guarded_edges[-8:]}')
+                        if any(e['source_rip'] == d0 + PZ for e in edges + guarded_edges):
+                            problems.append(f'cpu{v} guard-local unexpected cross-page link from same-page S_local: {edges + guarded_edges}')
+                        if not any(e['source_rip'] == d0 + PZ and e['target_rip'] == d0 + PY and e['enters_body'] is True for e in local_edges):
                             problems.append(f'cpu{v} guard-local missing same-page direct local edge PZ->PY (total={len(local_edges)}, tail={local_edges[-8:]})')
                 if out and name == 'guard-hits' and not check and not os.environ.get('NATEMU_PIC_TEST'):
                     base, base_probs = run(a, dict(prog, guards='off'), extra, check=check, tag='-noguards')
@@ -2915,16 +2920,21 @@ def main():
                     if name == 'pic-global-nonpoison':
                         ev = k1.get('region_evidence') or {}
                         local_edges = ev.get('local_edges', [])
-                        if not any(e['source_rip'] in (RV1 + 0x800, RV3 + 0x800, RV3 + 0x804) and e['target_rip'] == RV3 and e['target_local_inbound'] is True and e['enters_body'] is True for e in local_edges):
+                        if not any(e['source_rip'] in (RV1 + 0x800, RV3 + 0x800, RV3 + 0x804) and e['target_rip'] == RV3 and e['enters_body'] is True for e in local_edges):
                             high = [(hex(e['source_rip']), hex(e['target_rip'])) for e in local_edges if e['source_rip'] >= RV1 or e['target_rip'] >= RV1]
                             problems.append(f'cpu{v} pic-global-nonpoison missing LOCAL edge ->RV3 (total={len(local_edges)}, high={high[:16]})')
                     if name == 'pic-flush' and c['stats']['flushes'] < 2:
                         problems.append(f"cpu{v} flushes {c['stats']['flushes']}, want the driver's and the program's")
                 for v, c in enumerate(out['cpus'] if out and name == 'place-global' and not os.environ.get('NATEMU_PIC_TEST') else []):
+                    # One revalidation, `g6`'s after the CR3 reload with PGE off; `g1`'s global entry survives the reload with
+                    # PGE on. At max-block 1 the function's second block (`jmp r13`) is entered over the local link from its
+                    # first: U3 keeps links in shared code until a flush, where the per-vCPU design suspended them at the
+                    # reload and revalidated that block too (2).
                     reval = c['stats']['k1']['revalidated']
-                    want_reval = 2 if (c['stats']['k1']['store'][0] >= 1 and extra) else 1
-                    if reval != want_reval:
-                        problems.append(f'cpu{v} place-global revalidated = {reval}, want {want_reval} (global L1 must survive CR3 switch without refill)')
+                    if reval != 1:
+                        problems.append(f'cpu{v} place-global revalidated = {reval}, want 1 (global L1 must survive CR3 switch without refill)')
+                    if extra and c['stats']['k1']['unified']['links_local'] < 1:
+                        problems.append(f"cpu{v} place-global local links {c['stats']['k1']['unified']['links_local']}, want at least 1 at max-block 1")
                 for v, c in enumerate(out['cpus'] if out and name == 'pge-slot-ctx' and not os.environ.get('NATEMU_PIC_TEST') else []):
                     d_v = P.SYS_D(v)
                     ev = c['stats']['k1'].get('region_evidence') or {}

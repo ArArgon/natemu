@@ -1771,6 +1771,10 @@ impl From<&cache::Unified> for K1Unified {
 #[derive(Debug, Default, serde::Serialize)]
 struct K1RegionEvidence {
     checked_edges: Vec<K1CheckedEdge>,
+    /// U3: this vCPU's blocks' exits linked directly, read from the store's words: to a block's entry (local) and to a
+    /// guard stub's first word (guarded).
+    local_edges: Vec<K1DirectEdge>,
+    guarded_edges: Vec<K1DirectEdge>,
     probing_stubs: Vec<K1ProbingStub>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     guarded_targets: Vec<K1GuardedTarget>,
@@ -1794,6 +1798,20 @@ struct K1CheckedEdge {
     slot_active_for_source_ctx: bool,
     source_translation: bool,
     target_body_region: u64,
+}
+/// U3: a direct link as its word stands in the store (L-b in the exit's trampoline, L-s in its `svc` word).
+#[derive(Debug, Default, serde::Serialize)]
+struct K1DirectEdge {
+    source_rip: u64,
+    /// The exit's RIP (its link point's target).
+    exit_rip: u64,
+    /// The RIP of the block (of any vCPU) whose entry or guard stub the word branches to.
+    target_rip: u64,
+    /// The link is in the exit's `svc` word (L-s), not its trampoline (L-b).
+    in_svc: bool,
+    /// Local: the word enters the target's body (its first word, or the word after an x87 run test's two).
+    enters_body: bool,
+    source_pic: bool,
 }
 #[derive(Debug, Default, serde::Serialize)]
 struct K1ProbingStub {
@@ -2238,6 +2256,26 @@ fn region_evidence(area: Area) -> Option<K1RegionEvidence> {
     let mut checked_edges = Vec::new();
     let mut checked_per_region = [0usize; cache::store::MAX_REGIONS as usize];
     let mut probing_stubs = Vec::new();
+    // U3: where a direct link may lead, over every vCPU's blocks (the store is one: a vCPU's exit is linked into a block
+    // any of them placed): a block's entry (or the word after an x87 run test's two), or a guarded block's stub.
+    let mut entries_at: HashMap<u64, u64> = HashMap::new();
+    let mut stubs_at: HashMap<u64, u64> = HashMap::new();
+    for t in (0..area.vcpus).flat_map(|v| placed_entries(Area { vcpu: v, ..area })).map(|(_, b, _)| b) {
+        if t.flags & (cache::INSTANCE | cache::SYSTEM | cache::DEAD) != 0 || t.code_size == 0 {
+            continue;
+        }
+        let e = t.entry() - cache::CODE_VA;
+        entries_at.insert(e, t.rip);
+        entries_at.insert(e + 8, t.rip);
+        if t.flags & cache::GUARDED != 0 {
+            stubs_at.insert(u64::from(t.code) - u64::from(cache::GUARD_LEAD), t.rip);
+        }
+    }
+    let branch_to = |at: u64| {
+        let w = word(at);
+        (w & 0xfc00_0000 == 0x1400_0000).then(|| at.wrapping_add((((w << 6) as i32 >> 6) as i64 * 4) as u64))
+    };
+    let (mut local_edges, mut guarded_edges) = (Vec::new(), Vec::new());
     for (n, b) in blocks.iter().enumerate() {
         if b.flags & (cache::INSTANCE | cache::SYSTEM | cache::DEAD) != 0 || b.code_size == 0 {
             continue;
@@ -2246,6 +2284,30 @@ fn region_evidence(area: Area) -> Option<K1RegionEvidence> {
         for p in b.links.iter().filter(|p| p.offset != 0) {
             let svc_offset =
                 u64::from(b.code) + natemu_abi::pic::svc_slot(|o| word(u64::from(b.code) + o), p);
+            // U3: the exit's direct links, L-b (a trampoline's word other than its admitted one) and L-s.
+            let at_b = b.link_at(p.offset);
+            let linked_b = (word(at_b) != b.admitted_at(p)).then(|| (at_b, false));
+            let linked_s = (word(svc_offset) != natemu_abi::pic::SVC_LINK).then_some((svc_offset, true));
+            for (at, in_svc) in [linked_b, linked_s].into_iter().flatten() {
+                let Some(to) = branch_to(at) else { continue };
+                let edge = |target_rip| K1DirectEdge {
+                    source_rip: b.rip,
+                    exit_rip: p.target,
+                    target_rip,
+                    in_svc,
+                    enters_body: entries_at.contains_key(&to),
+                    source_pic: b.flags & (cache::PIC | cache::TRANSLATION) != 0,
+                };
+                if let Some(&t) = entries_at.get(&to)
+                    && local_edges.len() < 8192
+                {
+                    local_edges.push(edge(t));
+                } else if let Some(&t) = stubs_at.get(&to)
+                    && guarded_edges.len() < 8192
+                {
+                    guarded_edges.push(edge(t));
+                }
+            }
             let w = word(svc_offset);
             if w & 0xfc00_0000 == 0x1400_0000 {
                 let to = svc_offset.wrapping_add((((w << 6) as i32 >> 6) as i64 * 4) as u64);
@@ -2342,7 +2404,7 @@ fn region_evidence(area: Area) -> Option<K1RegionEvidence> {
     if !many_regions && checked_edges.is_empty() {
         None
     } else {
-        Some(K1RegionEvidence { checked_edges, probing_stubs, guarded_targets })
+        Some(K1RegionEvidence { checked_edges, local_edges, guarded_edges, probing_stubs, guarded_targets })
     }
 }
 /// Guest RAM was written by the host (only while every vCPU is stopped): each vCPU drops its cached code before it
