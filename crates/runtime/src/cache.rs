@@ -3825,6 +3825,175 @@ pub fn svc_slot(b: &Block, p: &LinkPoint) -> u64 {
     pic::svc_slot(|o| word(u64::from(b.code) + o), p)
 }
 
+/// U3: what [`link`] did at a linker trip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Linked {
+    /// This many words now branch to the target (its entry, its guard stub, or the source context's dispatcher slot).
+    Made(u64),
+    /// Not now: a peer has not passed through its resident since the target's code was synchronized.
+    Deferred,
+    /// Not while a vCPU has an enabled instruction breakpoint.
+    Armed,
+    /// No form applies, or every word holds a link already.
+    None,
+}
+/// U3 (shared-code plan section 4): THE write to a word of published code, which a peer may be executing. `admitted`
+/// is the word the cache put there (`b` to the cold exit in a trampoline, or `svc #LINK`), `new` a `b`: both of the set
+/// the architecture lets change under execution ([`natemu_abi::shared::patchable`]: any other pair halts `BAD_LINK`,
+/// in every build). One compare-and-swap of the aligned word through the write alias: a word a peer linked first is
+/// left alone (false). Then the word is made visible to every vCPU's instruction fetch (`ic ivau` and `dsb ish` are
+/// broadcast, and the address is the one every vCPU runs at); no `isb` is owed on the cores executing it.
+fn patch(at: u64, admitted: u32, new: u32) -> bool {
+    if !natemu_abi::shared::patchable(admitted, new) || at % 4 != 0 {
+        crate::execution::halt_native([at, u64::from(admitted), u64::from(new)], natemu_abi::execution::stop::BAD_LINK);
+    }
+    let word = unsafe { AtomicU32::from_ptr(write_ptr_for_offset(at).cast()) };
+    if word.compare_exchange(admitted, new, SeqCst, SeqCst).is_err() {
+        control().unified.links_lost += 1;
+        return false;
+    }
+    synchronize_code(write_ptr_for_offset(at) as u64, exec_code_va() + at, 4);
+    true
+}
+/// Where a direct link from `source`'s code enters `code` (a code-area offset): its body entry, or, from a block that
+/// leaves with no x87 run open into a block that begins with the test for one, the word after the test's two
+/// ([`run_tested`]: the test would find nothing). A property of the two blocks' words alone, so the same for every vCPU.
+fn link_entry(source: &Block, code: &Block) -> u64 {
+    let skip = if run_tested(code_of(source)) && run_tested(code) { 8 } else { 0 };
+    block_entry(code) - exec_code_va() + skip
+}
+/// U3 (docs/restructure/u2-u3-impl.md, sequence G): links the exits of `source` that leave for `to` (it ran at `here`)
+/// to `target`, which this vCPU found and admitted for `to`. Lock-free and without a record: nothing is ever undone
+/// before the flush, and a link into or out of a block that dies meanwhile is harmless (shared-code plan section 6).
+///
+/// 1. Both live, in one context; the form by [`crate::cache_s1::link_decide`].
+/// 2. A direct form (local, guarded) only while no vCPU has an enabled instruction breakpoint, and only once every
+///    other vCPU has passed through its resident since the target's code was synchronized (`synced` against `stamp`).
+/// 3. The word: the exit's trampoline when it has one (`b` cold-exit → `b` target: L-b, the RIP move never runs), else
+///    its `svc #LINK` (L-s). A checked link always goes in the `svc` word: the dispatcher slot needs x0.
+pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
+    use crate::cache_s1::{Form, LinkFacts};
+    let source = block_by_id(source_id);
+    let target = block_by_id(target_id);
+    if is_dead(source) || is_dead(target) || source.context != target.context {
+        return Linked::None;
+    }
+    let code = code_of(target);
+    let named = |p: &LinkPoint| p.offset != 0 && pic::moved(p.target, source.rip, here, bits32(source.context)) == to;
+    let source_pic = source.flags & (PIC | TRANSLATION | INSTANCE) != 0;
+    let same_frames = code.source_gpa[0] == source.source_gpa[0]
+        && (code.source_gpa[1] == u64::MAX || code.source_gpa[1] == source.source_gpa[1]);
+    let facts = LinkFacts {
+        source_pic,
+        target_absolute: target.flags & (INSTANCE | TRANSLATION | PIC | SYSTEM | STEP) == 0
+            && target.code_size != 0
+            && target.rip == to,
+        local: crate::cache_s1::local_pairs(target.rip, target.source_gpa, source.rip, source.source_gpa),
+        pic_local: code.flags & (PIC | TRANSLATION) != 0 && code.code_size != 0 && same_frames && to >> 12 == here >> 12,
+        // (Guard A's stub, with the generation, is piece 8's: until then no link enters a stub.)
+        target_guarded: false,
+        spec_ok: code.spec == 0 || code.spec == source.spec,
+        rep_exit: source.links.iter().any(|p| named(p) && source.rep_exit(u64::from(p.offset))),
+        has_slot: true,
+    };
+    let form = crate::cache_s1::link_decide(facts);
+    let direct = matches!(form, Form::Local | Form::Guarded);
+    let dest = match form {
+        Form::Local => link_entry(source, code),
+        Form::Guarded => block_guard_entry(code) - exec_code_va(),
+        Form::Checked => match vm_slot(source.context) {
+            0 => return Linked::None,
+            k => area::head_at(u64::from(source.code), slot_at(k)),
+        },
+        Form::None => return Linked::None,
+    };
+    if direct {
+        if armed_count().load(SeqCst) != 0 {
+            control().unified.links_armed += 1;
+            return Linked::Armed;
+        }
+        if code.stamp == 0 || behind(code.stamp) != 0 {
+            control().unified.links_deferred_synced += 1;
+            return Linked::Deferred;
+        }
+    }
+    let mut made = 0;
+    let mut far = false;
+    for p in source.links.iter().filter(|p| named(p)) {
+        // L-b: the exit's trampoline, where its word may change under execution (`b` to the cold exit).
+        let (at_b, admitted) = (source.link_at(p.offset), source.admitted_at(p));
+        if direct && natemu_abi::shared::patchable(admitted, 0x1400_0000) {
+            match crate::cache_s1::branch_in_reach(at_b, dest) {
+                Some(b) => {
+                    #[cfg(feature = "link-check")]
+                    check_patch(source, code, form, dest);
+                    made += u64::from(patch(at_b, admitted, b));
+                }
+                None => far = true,
+            }
+        }
+        // L-s: the `svc #LINK` after the RIP move (a block placed whole; a split block's exit reached in its cold code,
+        // whose trampoline is linked already; every checked link).
+        let at_s = u64::from(source.code) + svc_slot(source, p);
+        if word(at_s) == pic::SVC_LINK {
+            match crate::cache_s1::branch_in_reach(at_s, dest) {
+                Some(b) => {
+                    #[cfg(feature = "link-check")]
+                    check_patch(source, code, form, dest);
+                    made += u64::from(patch(at_s, pic::SVC_LINK, b));
+                }
+                None => far = true,
+            }
+        }
+    }
+    let c = control();
+    if far {
+        c.unified.links_far += 1;
+    }
+    if made == 0 {
+        return Linked::None;
+    }
+    match form {
+        Form::Local => c.unified.links_local += made,
+        Form::Guarded => c.unified.links_guarded += made,
+        _ => c.unified.links_checked += made,
+    }
+    Linked::Made(made)
+}
+/// `link-check` builds (rung 2), at every patch: nothing is behind the target's stamp, nobody is armed, both blocks
+/// are ready, and the destination is what the form says (the target's entry for frames the source has, its stub at
+/// offset 0, or the source context's VM-wide slot in the source's region).
+#[cfg(feature = "link-check")]
+fn check_patch(source: &Block, code: &Block, form: crate::cache_s1::Form, dest: u64) {
+    use crate::cache_s1::Form;
+    let ready = |b: &Block| state_acquire(b) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY;
+    let ok = ready(source)
+        && ready(code)
+        && match form {
+            Form::Local => {
+                behind(code.stamp) == 0
+                    && armed_count().load(SeqCst) == 0
+                    && dest >= u64::from(code.code)
+                    && dest < u64::from(code.code) + u64::from(code.code_size)
+                    && code.source_gpa[0] == source.source_gpa[0]
+            }
+            Form::Guarded => {
+                behind(code.stamp) == 0
+                    && armed_count().load(SeqCst) == 0
+                    && code.flags & GUARDED != 0
+                    && source.flags & (PIC | TRANSLATION | INSTANCE) == 0
+                    && dest == u64::from(code.code) - u64::from(GUARD_LEAD)
+            }
+            Form::Checked => {
+                let k = vm_slot(source.context);
+                k != 0 && dest == area::head_at(u64::from(source.code), slot_at(k))
+            }
+            Form::None => false,
+        };
+    if !ok {
+        crate::execution::halt_native([u64::from(id_of(source)), u64::from(id_of(code)), dest], natemu_abi::execution::stop::LINK_CHECK);
+    }
+}
 /// M2 task 4, the second entry: whether `code` (a block with code) begins with the test for an open x87 run (`ldrb w0,
 /// [x28, #X87_RUN]; cbnz w0, <the run's end, behind the body>`: fexc puts it there, and only there, in a unit of 32-bit code
 /// that has no x87 instruction and an SSE instruction that needs the run closed; the host's code shape check pins the run's

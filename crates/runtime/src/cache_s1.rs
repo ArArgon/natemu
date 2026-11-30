@@ -48,6 +48,75 @@ pub enum Mapped {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LookupBail;
 
+/// U3 (shared-code plan section 4, with guard A): the form of a link from a source's exit to a target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Form {
+    /// A direct `b` to the target's entry: right for every vCPU and address space that runs the source, since every
+    /// linear page and frame of the target is one of the source's.
+    Local,
+    /// A direct `b` to the target's guard stub, which enters it only where its page, frame and generation are in the
+    /// running vCPU's code TLB.
+    Guarded,
+    /// A `b` to the source context's VM-wide dispatcher slot (x0 holds the target RIP): through the taker's own L1.
+    Checked,
+    /// No link: the exit keeps entering the resident.
+    None,
+}
+/// What [`link_decide`] goes by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinkFacts {
+    /// The source is position-independent code (it runs at several addresses).
+    pub source_pic: bool,
+    /// The target is an absolute block with code, and the exit's RIP is its RIP.
+    pub target_absolute: bool,
+    /// Every (linear page, frame) pair of the target is one of the source's ([`local_pairs`]).
+    pub local: bool,
+    /// Both position-independent, the target's frames the source's, the exit on the page the source runs at.
+    pub pic_local: bool,
+    /// The target has a guard stub (guard A's: with its page's generation).
+    pub target_guarded: bool,
+    /// The target was compiled without an x87 guess, or the source with one too ([`spec_admits`] decides entering).
+    pub spec_ok: bool,
+    /// The exit is a REP string's self-exit.
+    pub rep_exit: bool,
+    /// The source's context has a VM-wide dispatcher slot.
+    pub has_slot: bool,
+}
+/// U3: the one rule for the form of a link. Direct forms only where they hold for EVERY vCPU that can run the source:
+/// - local, when the target's pages and frames are the source's (a write that kills the target kills the source);
+/// - guarded, from absolute code only (a position-independent source's other addresses exit to other RIPs, and the
+///   stub checks only the target's own page);
+/// - a target compiled for an x87 guess only from a source compiled for one.
+/// Everything else is checked, unless the exit is a REP self-exit (it must reach the resident) or the context has no
+/// slot.
+pub const fn link_decide(f: LinkFacts) -> Form {
+    if f.spec_ok && ((!f.source_pic && f.target_absolute && f.local) || (f.source_pic && f.pic_local)) {
+        Form::Local
+    } else if f.spec_ok && !f.source_pic && f.target_absolute && f.target_guarded {
+        Form::Guarded
+    } else if f.has_slot && !f.rep_exit {
+        Form::Checked
+    } else {
+        Form::None
+    }
+}
+/// U3: every (linear page, frame) pair of an absolute target at `t_rip` is one of an absolute source's at `s_rip`
+/// (`*_gpa`: their source frames, `u64::MAX` for no second page). Equal frames alone would admit aliases that later
+/// remap apart.
+pub fn local_pairs(t_rip: u64, t_gpa: [u64; 2], s_rip: u64, s_gpa: [u64; 2]) -> bool {
+    let (tp, sp) = (t_rip >> 12, s_rip >> 12);
+    let has = |page: u64, gpa: u64| {
+        gpa != u64::MAX
+            && ((page == sp && gpa == s_gpa[0]) || (page == sp.wrapping_add(1) && s_gpa[1] != u64::MAX && gpa == s_gpa[1]))
+    };
+    has(tp, t_gpa[0]) && (t_gpa[1] == u64::MAX || has(tp.wrapping_add(1), t_gpa[1]))
+}
+/// U3: `b` from code-area offset `at` to `to`, if in reach (±128 MiB).
+pub const fn branch_in_reach(at: u64, to: u64) -> Option<u32> {
+    let d = to.wrapping_sub(at) as i64;
+    if d % 4 == 0 && d >= -(1 << 27) && d < (1 << 27) { Some(0x1400_0000 | (d >> 2) as u32 & 0x03ff_ffff) } else { None }
+}
+
 /// U2 (docs/restructure/u2-u3-impl.md, sequence A): what [`admit_in`] says of a record a lookup found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Admit {

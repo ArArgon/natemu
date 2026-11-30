@@ -357,3 +357,71 @@ fn d11_guessed_and_plain_copies_coexist_under_one_key() {
     assert_eq!(find(true), Some(2), "the vCPU it failed on passes it over, every time");
     assert_eq!(find(true), Some(2));
 }
+
+/// Piece 7: the one rule for a link's form.
+#[test]
+fn link_decide_gives_direct_forms_only_where_every_vcpu_may_take_them() {
+    use s1::{Form, LinkFacts, link_decide};
+    let base = LinkFacts {
+        source_pic: false,
+        target_absolute: true,
+        local: true,
+        pic_local: false,
+        target_guarded: true,
+        spec_ok: true,
+        rep_exit: false,
+        has_slot: true,
+    };
+    assert_eq!(link_decide(base), Form::Local);
+    assert_eq!(link_decide(LinkFacts { local: false, ..base }), Form::Guarded, "another page: through its stub");
+    assert_eq!(link_decide(LinkFacts { local: false, target_guarded: false, ..base }), Form::Checked);
+    // A position-independent source runs at several addresses: never a guarded link, a local one only by its own rule.
+    let pic = LinkFacts { source_pic: true, ..base };
+    assert_eq!(link_decide(pic), Form::Checked, "absolute pages mean nothing to code that runs at several");
+    assert_eq!(link_decide(LinkFacts { pic_local: true, ..pic }), Form::Local);
+    assert_eq!(link_decide(LinkFacts { pic_local: true, local: false, target_absolute: false, ..pic }), Form::Local);
+    // A target compiled for an x87 guess, from a source compiled without one: only through the taker's own L1.
+    assert_eq!(link_decide(LinkFacts { spec_ok: false, ..base }), Form::Checked);
+    assert_eq!(link_decide(LinkFacts { spec_ok: false, local: false, ..base }), Form::Checked);
+    // A REP self-exit must reach the resident unless its link is direct; a context without a slot has no checked link.
+    assert_eq!(link_decide(LinkFacts { rep_exit: true, ..base }), Form::Local);
+    assert_eq!(link_decide(LinkFacts { rep_exit: true, local: false, target_guarded: false, ..base }), Form::None);
+    assert_eq!(link_decide(LinkFacts { has_slot: false, local: false, target_guarded: false, ..base }), Form::None);
+    // Not a block's own RIP (or no code): never direct.
+    assert_eq!(link_decide(LinkFacts { target_absolute: false, ..base }), Form::Checked);
+}
+
+/// Piece 7: a local link needs every (linear page, frame) pair of the target in the source: equal frames at another
+/// linear page are an alias that can remap apart.
+#[test]
+fn local_pairs_needs_the_targets_pages_and_frames_in_the_source() {
+    const NONE: u64 = u64::MAX;
+    assert!(s1::local_pairs(0x40_1080, [0x7000, NONE], 0x40_1000, [0x7000, NONE]));
+    assert!(!s1::local_pairs(0x40_2080, [0x7000, NONE], 0x40_1000, [0x7000, NONE]), "the same frame at another page");
+    assert!(!s1::local_pairs(0x40_1080, [0x8000, NONE], 0x40_1000, [0x7000, NONE]), "the same page from another frame");
+    // A crossing source holds both its pages; a crossing target needs both in it.
+    assert!(s1::local_pairs(0x40_2010, [0x9000, NONE], 0x40_1ff0, [0x7000, 0x9000]));
+    assert!(s1::local_pairs(0x40_1ffc, [0x7000, 0x9000], 0x40_1ff0, [0x7000, 0x9000]));
+    assert!(!s1::local_pairs(0x40_1ffc, [0x7000, 0x9000], 0x40_1000, [0x7000, NONE]), "its second page is not the source's");
+    assert!(!s1::local_pairs(0x40_1ffc, [0x7000, 0xa000], 0x40_1ff0, [0x7000, 0x9000]));
+}
+
+/// Piece 7: every word the linker writes into published code, and the word it replaces, is of the set that may
+/// change under execution; the mutation (a link in a RIP move's first word, a `movz`) is refused.
+#[test]
+fn every_link_word_pair_is_patchable_and_a_movz_is_not() {
+    use natemu_abi::shared::patchable;
+    let svc_link = natemu_abi::pic::SVC_LINK;
+    let b = s1::branch_in_reach(0x10_0000, 0x10_4000).unwrap();
+    let cold = s1::branch_in_reach(0x10_0000, 0x10_0040).unwrap(); // a trampoline's `b` to its cold exit
+    assert_eq!(b, 0x1400_1000);
+    assert!(patchable(svc_link, b), "L-s");
+    assert!(patchable(cold, b), "L-b");
+    let movz_x0 = 0xd280_0000u32;
+    assert!(!patchable(movz_x0, b), "the first word of a RIP move is never patched");
+    assert!(!patchable(svc_link, movz_x0));
+    assert_eq!(s1::branch_in_reach(0, 1 << 27), None, "out of `b` reach");
+    assert_eq!(s1::branch_in_reach(1 << 27, 0), Some(0x1400_0000 | 0x0200_0000), "the last offset back");
+    assert_eq!(s1::branch_in_reach(0, (1 << 27) - 4), Some(0x1400_0000 | 0x01ff_ffff));
+    assert_eq!(s1::branch_in_reach(0, 6), None);
+}

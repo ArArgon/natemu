@@ -1071,8 +1071,22 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
         {
             s.stale_links += 1;
         }
-        // U3 makes links in shared code here (the L-b and L-s forms and guarded links, through `patchable`); until then
-        // every literal exit leaves through the linker, which enters its target unlinked.
+        cache::control().unified.link_trips += 1;
+        // U3 (sequence G): the exit is linked, by this vCPU for every vCPU that runs the source. Not when the boundary
+        // moved on (a system instruction ran, an event was delivered), into the step block, at an armed breakpoint, or
+        // an STI-first block's exit to its own start (which must reach the resident to serve a held event).
+        if let (Some(src), Some(tgt)) = (source, target_id)
+            && s.generation == generation
+            && s.cpu.rip == exit
+            && !at_breakpoint(&s.cpu, s.cpu.rip)
+            && !(target.flags & cache::block_by_id(src).flags & cache::STI_FIRST != 0 && s.cpu.rip == here)
+        {
+            let p = crate::perf::enter(crate::perf::PATCH);
+            if let cache::Linked::Made(n) = cache::link(src, tgt, here, exit) {
+                s.links += n;
+            }
+            crate::perf::leave(p);
+        }
         try_enter(&mut s, target_id);
         dispatch(&mut s)
     }
