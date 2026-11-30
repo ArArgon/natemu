@@ -431,3 +431,36 @@ writer in both R4 orders, `spec_admits` and the two-record probe, `link_decide` 
 frame-index drain with code-TLB items. Each new check is shown to fail on its mutation: label before mark, drain
 between `kept` and fill, bump before latch, a `movz` word patched, a direct link without the `synced` test, a
 code-TLB drain skipped.
+
+## 9. As built (November 30)
+
+Where the code on `u23` differs from the list above.
+
+- **Two ABI bumps, not one.** `MODE` was 42 after U1. Piece 0 made it 43 (fields, counters, the linear heads); piece 8
+  made it 44 (the 16-word stub and the generation in the code-TLB entry), so guards kept working between the two.
+- **Pieces 1, L and 2 are one commit.** They were written together and could not be split afterwards.
+- **Piece 1:** a vCPU's reset binds no dispatcher slot; `select_l1` binds the current table's at the next lookup, after
+  the barrier. `Control::slot_contexts` stays as "the slots this vCPU has bound" (no `slot_tables`); `slots_full` stops
+  repeated claims once all 127 are taken.
+- **Piece L:** linear items are separate from frame items (the arena is 8 MiB, the lookup area 78 MiB). The hashed page
+  filters stay as the pre-test. A CR3 load empties every listed non-global entry without reading its record; a listed
+  slot since refilled with a guard-stub entry goes too.
+- **Piece 2:** `admit` gates entering a block (and a kept system decode), not only the L1 fill. The fast paths
+  (`miss_fast`, `sys_fast`) admit only frames this vCPU has marked and otherwise take the full path. The cuts to the
+  lookup path listed in piece 2 (the second pass of `execute_match`, `gens_live_snap`, the cached L2 view) are **not
+  made**: `Control::table_slots`, `table_window` and `table_epoch` are unused. A U6 item, with the `lookup` bucket.
+- **Piece 4:** `Block::spec` is one bit (the block has an `X87GUESS` site), not the guess's value, so it is known for
+  pooled answers and copies too. A vCPU uses a guessed block until its test has fired there at that RIP
+  (`Control::x87_varied`), then never: at most one miss a vCPU and RIP. The debug refusal applies to peers' blocks
+  only (a vCPU's own are cut at its own limits).
+- **Piece 4, not done:** `Header::armed` is not lowered when a vCPU stops for good with a breakpoint armed. And a
+  peer's stop RIP or host fence is unknown to a linker: a direct link made by one vCPU can carry another past its own
+  stop RIP. Open; the cases that run to a stop RIP use the same one on every vCPU.
+- **Piece 7:** the link audit of the host (`check_links`) accepts exactly what `patch` may write and counts links.
+  The reuse check compares a linked `svc` word as admitted. A position-independent source links locally only to a
+  position-independent target of its own frames on the page it runs at; nothing is shared at link time (the old
+  `need_share`), so such an exit is checked until the target is a translation.
+- **Piece 10:** `link-check` asserts at every patch, L1 fill, entry, drain, slot bind, guard miss and `invlpg`. Not
+  built: the asserts at every bump and every publication, and at the flush release.
+- **Counters:** `unified` is per vCPU under `stats.k1.unified`. `gen16_wraps` is counted on the bumping vCPU.
+  `resets.host` also takes every reset no caller named.
