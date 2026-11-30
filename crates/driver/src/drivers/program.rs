@@ -13,8 +13,10 @@
 //! would never produce, on vCPU `--tamper-vcpu V` (default 0): `--forge-exit` makes every literal exit move another RIP than its link
 //! point's target into x0, the last word of its move altered (the resident refuses the reply: `bad_reply`); `--tamper KIND` corrupts the cache when the
 //! next block will not fit (KIND `offset`: a link point outside the code, so the reply is refused); `--tamper-after
-//! probe-adr` corrupts after the run, and the host's self-check must refuse (`links_check`: a split block's probing stub's
-//! `adr`, re-pointed at its hot copy, aimed one word further); `--forge-stop` writes the stop word (`exec::STOP_WORD`) over the first
+//! KIND` corrupts after the run, and the host's self-check must refuse (`links_check`; KIND `word`: a linked word of a
+//! link point made `b .+4`, a link to nothing; `probe-adr`: a split block's probing stub's
+//! `adr`, re-pointed at its hot copy, aimed one word further; a link word has no run-time tamper since U3: nothing
+//! reads one back before a flush); `--forge-stop` writes the stop word (`exec::STOP_WORD`) over the first
 //! block's entry, a stop nobody armed (the resident must halt: `bad_stop`); `--forge-entry W[,W..]` writes those A64
 //! words there instead (generated code runs at EL0, so a system instruction must halt `trapped` and an access to the
 //! private window `private_access`); `--tamper target` changes a link point's target alone (its move unchanged: the reply
@@ -1026,6 +1028,27 @@ fn forge_exit(object: &mut [u8]) {
     }
 }
 
+/// `--tamper-after word`: the first linked word of a placed block's link point (U3: its trampoline, L-b, or its `svc`
+/// word, L-s) becomes `b .+4`, a branch to no block's entry, guard stub or dispatcher slot (the host's audit,
+/// [`execution::check_links`], must refuse it); false when no link was made.
+fn corrupt_link_word(area: Area) -> bool {
+    let word = |at: u64| area.cache_word(at);
+    for (_, b, _) in execution::placed_entries(area) {
+        if b.code_size == 0 || b.flags & (cache::INSTANCE | cache::SYSTEM | cache::DEAD) != 0 {
+            continue;
+        }
+        for p in b.links.iter().filter(|p| p.offset != 0) {
+            let at_b = b.link_at(p.offset);
+            let at_s = u64::from(b.code) + natemu_abi::pic::svc_slot(|o| word(u64::from(b.code) + o), p);
+            let linked = [(at_b, word(at_b) != b.admitted_at(p)), (at_s, word(at_s) != natemu_abi::pic::SVC_LINK)];
+            if let Some(&(at, _)) = linked.iter().find(|&&(_, l)| l) {
+                area.write_store_word(at, 0x1400_0001); // b .+4
+                return true;
+            }
+        }
+    }
+    false
+}
 /// Split-check plan step A (`--tamper-after probe-adr`): the first probing split stub of a split block whose `adr` the
 /// resident re-pointed at its hot copy is aimed one word further (the probe would return past the word after the check);
 /// false when there is none.
@@ -1515,12 +1538,12 @@ pub(crate) struct Args {
     /// Vectors (hex, 0x10..0xff) or `nmi`, comma-separated
     #[arg(long, value_name = "E,..")]
     kick_events: Vec<String>,
-    #[arg(long, value_name = "KIND", value_parser = ["offset", "word", "record", "system", "mmio", "next-page", "site", "site-kind", "dispatch", "target"])]
+    #[arg(long, value_name = "KIND", value_parser = ["offset", "system", "mmio", "next-page", "site", "site-kind", "dispatch", "target"])]
     tamper: Option<String>,
     /// Rewrite the stopped instruction at DR0 on the first MMIO page or completed device reply (one identity-mapped vCPU).
     #[arg(long, value_parser = ["page", "device"], conflicts_with_all = ["io_disk", "io_net", "io_windows", "io_pending", "io_quiet", "io_stress", "mapped_hold", "miss_hold", "tamper", "tamper_after"])]
     rewrite_mmio: Option<String>,
-    #[arg(long, value_name = "KIND", value_parser = ["word", "record", "probe-adr"])]
+    #[arg(long, value_name = "KIND", value_parser = ["word", "probe-adr"])]
     tamper_after: Option<String>,
     /// A real block device in the program fixture, with an optional finite backend schedule
     #[arg(long, requires = "io_script")]
@@ -1928,10 +1951,10 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
         "site" => tamper_site,
         "site-kind" => tamper_site_kind,
         "dispatch" => tamper_dispatch,
-        _ => tamper_target,
+        "target" => tamper_target,
+        other => unreachable!("--tamper {other}: not in its value parser"),
     });
-    // (Links are not made until U3: the only cache word left to corrupt after a run is a probing stub's `adr`.)
-    let tamper_after = args.tamper_after.as_deref().filter(|&kind| kind == "probe-adr");
+    let tamper_after = args.tamper_after.as_deref();
     let forged_entry = if forge_stop {
         Some(vec![exec::STOP_WORD])
     } else {
@@ -3345,8 +3368,10 @@ fn report(
     }
     let shared: Shared = area.read_record(SHARED_OFFSET);
     let mut tampered = ran.tampered;
-    if tamper_after.is_some() {
-        tampered = corrupt_probe_adr(area);
+    match tamper_after {
+        Some("word") => tampered = corrupt_link_word(area),
+        Some(_) => tampered = corrupt_probe_adr(area),
+        None => {}
     }
     let (link_points, linked, links_check) = match execution::check_links(area) {
         Ok((points, linked)) => (points, linked, "ok".to_string()),

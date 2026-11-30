@@ -406,8 +406,9 @@ def main():
         print(f"forged-exit: {'match' if ok else 'fail'} {state and state['stop']} {state and state['reason']}")
 
         # Run-time tampering (driver options): what admission and the resident never produce must be caught. A host-supplied
-        # link point outside its block is refused at placement; a corrupted linked branch
-        # (corrupted just before a flush) halts the unlink, and the host's self-check refuses the same corruption after a run.
+        # link point outside its block is refused at placement; a corrupted linked word is refused by the host's self-check
+        # after a run. (U3 undoes no link before a flush, so nothing reads a linked word back at run time: the per-vCPU
+        # design's "corrupted before a flush, the unlink halts" has no successor, and the driver has no `--tamper word`.)
         flush_args = ['1', '--code-cache', '32768']
         program = add_chain(600, 3)[0]
         state, err = run('tamper-offset', program, flush_args + ['--tamper', 'offset'])
@@ -416,11 +417,6 @@ def main():
         out.append({'name': 'tamper-offset', 'diffs': [] if ok else ['check failed (see the log)'], 'stop': state and state['stop'], 'reason': state and state['reason'], 'stderr': err})
         print(f"tamper offset: {'match' if ok else 'fail'} {state and state['stop']} {state and state['reason']} {err}")
         for kind in ('word',):
-            state, err = run(f'tamper-{kind}', program, flush_args + ['--tamper', kind])
-            ok = state is not None and state['tampered'] and state['stop'] == 'resident' and state['reason'].startswith('bad_link')
-            failures += not ok
-            out.append({'name': f'tamper-{kind}', 'diffs': [] if ok else ['check failed (see the log)'], 'stop': state and state['stop'], 'reason': state and state['reason'], 'stderr': err})
-            print(f"tamper {kind} before a flush: {'match' if ok else 'fail'} {state and state['stop']} {state and state['reason']} {err}")
             small, _, _ = add_chain(3, 40)
             state, err = run(f'tamper-after-{kind}', small, ['--tamper-after', kind])
             ok = state is not None and state['tampered'] and state['stop'] == 'reached' and state['links_check'] != 'ok'
