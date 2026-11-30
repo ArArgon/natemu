@@ -807,9 +807,12 @@ def main():
                     report.append(run_one(a, a.case, n, block, r))
     failures = [f"{e['name']}: {p}" for e in report for p in e['problems']]
     if a.expect_fail:
-        # The negative control: the oracle's problems are the whole of each run's problems, and there are some.
-        failures = [f"{e['name']}: " + ('the oracle found nothing' if not e['oracle'] else f'not the oracle: {p}')
-                    for e in report for p in ([None] if not e['oracle'] else [p for p in e['problems'] if p not in e['oracle']])]
+        # The negative control: each run passes when the oracle found a problem and nothing else did (its findings are
+        # kept as `oracle`; what the framework judges, `problems`, is then empty).
+        for e in report:
+            other = [p for p in e['problems'] if p not in e['oracle']]
+            e['problems'] = ['the oracle found nothing'] if not e['oracle'] and not other else [f'not the oracle: {p}' for p in other]
+        failures = [f"{e['name']}: {p}" for e in report for p in e['problems']]
     (a.out / 'u4.json').write_text(json.dumps({'case': a.case, 'mutate': a.mutate, 'report': report}, indent=1) + '\n')
     case_results.write_report(a.out, report, failures)
     return int(bool(failures))
