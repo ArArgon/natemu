@@ -64,7 +64,8 @@ runs stops must have been taken at every place (block entry, dispatcher, L1, an 
 block, kept across a mid-block resume; at a resident entry only with N > 1: peers' SGIs); (2) a peer's resident kick: vCPU 1 writes data on vCPU 0's
 code page while vCPU 0 spins in its hot loop, so vCPU 1's resident posts the page to vCPU 0 and rings its SGI; (3)
 forged stops: the stop word over vCPU V's first block entry (outside the tail: a stop nobody asked for) must halt V
-(bad_stop) and cancel the others. Programs are natemu-smp-v1; the reference
+(bad_stop) and cancel the others, each vCPU's loop on its own code page; on one shared page, where the first copy placed
+of the loop is the one every vCPU runs, V's forged copy, if it won, halts with bad_stop every vCPU that enters it. Programs are natemu-smp-v1; the reference
 is the final state written from the program (tests/lib/slice3_expected.py, equal to the pinned QEMU system mode's answers),
 compared with smp.compare. Per vCPU: reached its end, the per-vCPU checks and the doorbell accounting (`kick_checks`: host kicks
 acknowledged + still pending = issued, none lost or doubled, kicks finding it in the host included; stops + doorbells
@@ -532,12 +533,15 @@ def stack(v):
     return f'{0x3e1800 + 0x2000 * v:#x}'
 
 
-def hot_program(n, iterations):
-    """N vCPUs, each in the hot loop on its own registers (shared code page, no memory)."""
-    cpus = [{'rip': '0x110000', 'rflags': 0,
+def hot_program(n, iterations, private=False):
+    """N vCPUs, each in the hot loop on its own registers (shared code page, no memory). `private`: each vCPU's copy of
+    the loop on its own code page (0x110000 + 0x1000 * v), so its blocks are its own in the unified code store."""
+    at = lambda v: 0x110000 + 0x1000 * v * private
+    cpus = [{'rip': f'{at(v):#x}', 'rflags': 0,
              'gpr': [f'{0x9e3779b97f4a7c15 * (v + 1) & (2**64 - 1):#x}', f'{iterations + 7 * v:#x}', '0x0', '0x0', stack(v)] + ['0x0'] * 11}
             for v in range(n)]
-    return {'name': f'hot@{n}', 'ncpu': n, 'bodies': [{'addr': '0x110000', 'code': HOT}], 'cpus': cpus,
+    bodies = [{'addr': f'{at(v):#x}', 'code': HOT} for v in range(n if private else 1)]
+    return {'name': f'hot@{n}' + '-private' * private, 'ncpu': n, 'bodies': bodies, 'cpus': cpus,
             'memory': [{'addr': '0x120000', 'size': 64, 'fill': 'zero'}], 'params': {}, 'format': 'natemu-smp-v1'}
 
 
@@ -738,19 +742,36 @@ def cmd_kicks(a, host, runtime):
               f"vCPU 1 SGIs sent {out and out['cpus'][1]['kicks']['sgis_sent']}, "
               f"requests {out and out['cpus'][0]['stats']['requests']}", flush=True)
         failures += [f'peer rep{r}: {d}' for d in diffs]
-    # Forged stops on each vCPU of 4 (the stop word at a block entry, outside the tail): it halts with bad_stop, the
-    # others are cancelled.
-    prog = hot_program(4, a.iterations)
-    for kind, extra in (('stop', ['--forge-stop']),):
+    # Forged stops on each vCPU V of 4 (the stop word over the entry of V's first block, outside the tail). The driver
+    # forges V's own copy, when its compile reply is staged; in the unified store every vCPU runs the copy placed first
+    # for a block, and a later copy of the same block is left dead (`lost_cases`).
+    # - `stop`: each vCPU's loop on its own code page, so V's first block is V's alone: V halts with bad_stop, the others
+    #   are cancelled.
+    # - `stop-shared`: one code page. All four compile the loop at once and the first copy placed wins (a race). If V's
+    #   forged copy won (V lost no placement), every vCPU that entered it halts with bad_stop and the rest are cancelled;
+    #   none reaches its end. If it lost, nobody ran it: every vCPU reaches its end with the right result.
+    bad = ('resident', 'bad_stop status=1 detail=11')
+    for kind, prog in (('stop', hot_program(4, a.iterations, private=True)), ('stop-shared', hot_program(4, a.iterations))):
+        want = expected_state(prog)
         for v in range(4):
             rc, out, err = driver(host, runtime, a.fexc, smp_description(prog), a.out / 'work' / f'forge-{kind}{v}',
-                                  ['--kick-vcpu', v, '--kicks', 1, *extra, '--tamper-vcpu', v])
+                                  ['--kick-vcpu', v, '--kicks', 1, '--forge-stop', '--tamper-vcpu', v])
             stops = [(c['stop'], c['reason']) for c in out['cpus']] if out else None
-            want_stops = [('resident', 'bad_stop status=1 detail=11') if w == v else ('cancelled', '') for w in range(4)]
-            ok = rc == 0 and stops == want_stops and out['cpus'][v]['tampered']
-            report['forge'].append({'kind': kind, 'vcpu': v, 'returncode': rc, 'stops': stops, 'native': out and out['cpus'][v]['native']})
-            print(f'forged {kind} on vCPU {v}: {"ok" if ok else "FAIL"} {stops}', flush=True)
-            if not ok: failures.append(f'forged {kind} on vCPU {v}: {rc} {stops} {err.strip()[-200:]}')
+            lost = [c['stats']['k1']['unified']['lost_cases'] for c in out['cpus']] if out else None
+            won = None
+            if rc or not out['cpus'][v]['tampered']:
+                diffs = [f'driver exit {rc}' if rc else f'vCPU {v} not tampered']
+            elif kind == 'stop':
+                diffs = [] if stops == [bad if w == v else ('cancelled', '') for w in range(4)] else [f'stops {stops}']
+            elif won := lost[v] == 0:
+                diffs = [] if bad in stops and set(stops) <= {bad, ('cancelled', '')} else [f'V\'s copy won: stops {stops}']
+            else:
+                diffs = judge_smp(prog, want, out, [None] * 4)
+            report['forge'].append({'kind': kind, 'vcpu': v, 'returncode': rc, 'stops': stops, 'lost_cases': lost, 'won': won,
+                                    'native': out and out['cpus'][v]['native']})
+            print(f'forged {kind} on vCPU {v}: {"ok" if not diffs else "FAIL " + "; ".join(diffs)[:300]} {stops}; '
+                  f'lost placements {lost}' + ('' if won is None else f", V's copy {'won' if won else 'lost'}"), flush=True)
+            if diffs: failures.append(f'forged {kind} on vCPU {v}: {"; ".join(diffs)} {err.strip()[-200:]}')
     write_failure_results(a.out, [f"{e['name']} rep{e['rep']}" for k in ('hot', 'rep', 'adversarial') for e in report[k]]
                           + [f"peer rep{e['rep']}" for e in report['peer']] + [f"forged {e['kind']} on vCPU {e['vcpu']}" for e in report['forge']], failures)
     (a.out / 'kicks.json').write_text(json.dumps({'report': report, 'failures': failures}, indent=1, default=str) + '\n')
