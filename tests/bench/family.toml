@@ -292,6 +292,20 @@ argv = ["python3", "tests/bench/sample_report.py", "--profile", "{out}/locks-sam
         "--kernel", "{kernel}", "--initrd", "{bench_image}", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_profile}",
         "--compile-cache", "off", "--sample-us", "{sample_us}"]
 
+# The compute cases of U7's small worse rows under the sampler (docs/restructure/u7-small.md): guard stubs on cross-page
+# calls in steady state, by block word. c-ray strict at 4 vCPUs and 7-Zip at 1 (scimark32-sse2 has its case above).
+[suite.cases.guest-cray-strict-sample-4]
+argv = ["python3", "tests/bench/sample_report.py", "--profile", "{out}/cray-strict-sample-4", "--markers", "{out}/cray-strict-sample-4.markers.tsv", "--perf", "{out}/cray-strict-sample-4.perf", "--kernel-symbols", "{kernel_symbols}", "--boots", "{kernel}", "--image", "{bench_image}",
+        "--", "python3", "tools/bench/run.py", "--out", "{out}", "--name", "cray-strict-sample-4", "--emu", "natemu", "--vcpus", "4", "--bench", "cray-strict",
+        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_profile}",
+        "--compile-cache", "off", "--sample-us", "{sample_us}"]
+
+[suite.cases.guest-7zip-sample]
+argv = ["python3", "tests/bench/sample_report.py", "--profile", "{out}/7zip-sample", "--markers", "{out}/7zip-sample.markers.tsv", "--perf", "{out}/7zip-sample.perf", "--kernel-symbols", "{kernel_symbols}", "--boots", "{kernel}", "--image", "{bench_image}",
+        "--", "python3", "tools/bench/run.py", "--out", "{out}", "--name", "7zip-sample", "--emu", "natemu", "--vcpus", "1", "--bench", "7zip",
+        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_profile}",
+        "--compile-cache", "off", "--sample-us", "{sample_us}"]
+
 # The sampler's validity case (the plan's chunk 0): the image's sampler_check program (bench=sampler-check: a one-block loop,
 # an indirect call, a page-crossing store, cache-missing loads, the control port's stop and start), sampled every 250 us,
 # then sample_report.py and tests/bench/sampler_check_judge.py, which places the samples by the program's marks: at least
