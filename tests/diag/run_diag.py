@@ -6,8 +6,8 @@
                exact RIP at the MOV, its bytes, RAX as set.
   spin         `inc rax; jmp` back: SIGINFO until two inspections find it in translated code with different RAX (the run
                goes on after each), then the watchdog's report: the RIP mapped from the native PC (approximate, in the
-               block; or exact, the RIP it enters, when the PC is in the dispatcher: since D12 the loop's `jmp` back leaves
-               the block through its dispatcher slot every iteration), RAX from the Arm registers.
+               block; or exact, the RIP it enters, when the PC is in the dispatcher, where the loop's `jmp` back may leave
+               the block through its dispatcher slot), RAX from the Arm registers.
   host-wait    `out dx, al` in a loop to COM1 on a standard output nobody reads: the pipe fills and the vCPU waits in the
                host's write. SIGINFO until an inspection finds it there, then one report of the host-side progress check
                while the run goes on; then SIGTERM, standard output drained, and the run ends cancelled.

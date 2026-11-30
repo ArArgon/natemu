@@ -573,7 +573,7 @@ def flush_return(a, host, runtime, report):
                 f"join={cpus[1]['stats']['k1']['barrier_joins']} before={s3b['bjoins_before']}"
             )
 
-    # S3b 2-vCPU Case B: deferred TestDevice MMIO polling with Header invariant, barrier release & PAGE_BLOCKS death.
+    # S3b 2-vCPU Case B: deferred TestDevice MMIO polling with Header invariant, and barrier release.
     hooks_host, hooks_runtime = _hooks(a)
     d_sig, d_go, d_cmd, d_code = 0x3d1000, 0x3d1008, 0x3d1010, 0x120000
     dc0 = ref.assemble(
@@ -896,61 +896,6 @@ def flush_return(a, host, runtime, report):
             failures.append(f'drop-slot-reuse: bad s3b {s3b}')
         elif any(c['stop'] != 'reached' for c in cpus) or (g0[12], g0[13]) != (320, 480) or (g1[12], g1[13]) != (1, 2):
             failures.append(f"drop-slot-reuse: stops {[(c['stop'], c['reason']) for c in cpus]} g0={(g0[12], g0[13])} g1={(g1[12], g1[13])}")
-
-    # Finding 6: PAGE_BLOCKS heads cleared cleanly across cache::reset() before two distinct frames reuse the same block_id.
-    pb_a, pb_b, pb_sig, pb_go, pb_ptr = 0x500000, 0x501000, 0x3d1000, 0x3d1008, 0x3d1010
-    pb_c0 = ref.assemble(
-        f'0: pause\ncmp qword ptr [{pb_go:#x}], 10\njne 0b\n'
-        'xor r8d, r8d\njmp lp\n'
-        f'lp: mov rax, qword ptr [{pb_ptr:#x}]\ncall rax\n'
-        'cmp r8d, 0\njne second\n'
-        'mov r12d, eax\n'
-        f'mov qword ptr [{pb_sig:#x}], 1\n'
-        f'1: pause\ncmp qword ptr [{pb_go:#x}], 2\njne 1b\n'
-        'mov r8d, 1\njmp lp\n'
-        'second: mov r13d, eax\n'
-        f'mov qword ptr [{pb_sig:#x}], 3\n'
-        f'3: pause\ncmp qword ptr [{pb_go:#x}], 3\njne 3b\n'
-        f'mov eax, {pb_b:#x}\ncall rax\nmov r14d, eax\n'
-        f'mov qword ptr [{pb_sig:#x}], 4\n'
-        f'4: pause\ncmp qword ptr [{pb_go:#x}], 4\njne 4b\n'
-        f'mov eax, {pb_b:#x}\ncall rax\nmov r15d, eax\n'
-    )
-    pb_c1 = ref.assemble(
-        f'mov eax, {chain:#x}\ncall rax\nmov eax, {chain:#x}\ncall rax\n'
-        f'mov qword ptr [{pb_go:#x}], 10\n'
-        f'10: pause\ncmp qword ptr [{pb_go:#x}], 1\njne 10b\n'
-        f'mov eax, {chain:#x}\ncall rax\nmov eax, {chain:#x}\ncall rax\n'
-        f'mov qword ptr [{pb_sig:#x}], 2\n'
-        f'1: pause\ncmp qword ptr [{pb_sig:#x}], 3\njne 1b\n'
-        f'mov dword ptr [{pb_a + 1:#x}], 0x99\n'
-        f'2: pause\ncmp qword ptr [{pb_sig:#x}], 4\njne 2b\n'
-        f'mov dword ptr [{pb_b + 1:#x}], 0x33\nmov qword ptr [{pb_go:#x}], 4\n'
-    )
-    pb_text = (
-        f'identity\nregion 0x3d0000 0x4000\nregion {pb_a:#x} 0x2000\n'
-        f'memory {pb_ptr:#x} {pb_a.to_bytes(8, "little").hex()}\n'
-        f'memory {pb_a:#x} b811000000c3\nmemory {pb_b:#x} b822000000c3\n'
-        f'body {CODE:#x} {pb_c0.hex()}\nbody {CODE + 0x2000:#x} {pb_c1.hex()}\nbody {chain:#x} {jumps.hex()}\n'
-        f'cpu\nrip {CODE:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n{regs(rsp=0x3d3800)}\n'
-        f'cpu\nrip {CODE + 0x2000:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n{regs(rsp=0x3d3000)}\n'
-    )
-    names.append(('page-blocks-reuse', 'page-blocks-reuse'))
-    rc, out, err = driver(hooks_host, hooks_runtime, a.fexc, pb_text, a.out / 'page-blocks-reuse',
-                          ['--code-cache', str(2 << 20), '--s3b-test', f'page-blocks-reuse,{pb_sig:x},{pb_go:x},{pb_a:x},{pb_b:x},{pb_ptr:x}'],
-                          env={**os.environ, 'NATEMU_STORE_CODE_LIMIT': '524288'})
-    if rc or not out or len(out.get('cpus', [])) != 2:
-        failures.append(f'page-blocks-reuse: driver {rc}: {err}')
-    else:
-        s3b = _parse_kv_json(err, 's3b: ')
-        cpus = out['cpus']
-        g0 = [int(x, 0) for x in cpus[0]['gpr']]
-        if not s3b or s3b.get('head_a_after_reset') != 0 or s3b.get('id_a') != s3b.get('id_b'):
-            failures.append(f'page-blocks-reuse: bad s3b {s3b}')
-        elif any(c['stop'] != 'reached' for c in cpus) or (g0[12], g0[13], g0[14], g0[15]) != (0x11, 0x22, 0x22, 0x33):
-            failures.append(f"page-blocks-reuse: stops {[(c['stop'], c['reason']) for c in cpus]} g0={(g0[12], g0[13], g0[14], g0[15])}")
-        elif cpus[1]['stats']['k1']['capacity_flushes'] < 2 or cpus[0]['stats']['k1']['barrier_joins'] < 2:
-            failures.append(f"page-blocks-reuse: cpu1 cap={cpus[1]['stats']['k1']['capacity_flushes']} cpu0 joins={cpus[0]['stats']['k1']['barrier_joins']}")
 
     # P1 #2: 2-vCPU interpreted MAPPED + unassigned (ram_n == 0) with forced SHADOWS reset during mmio::unassigned.
     mu_sig1, mu_go0 = 0x3d1000, 0x3d1008

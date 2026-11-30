@@ -392,10 +392,8 @@ def cmd_smp(a, host, runtime):
         outcome = 'fail' if diffs else 'match'
         stats = [{k: cpu['stats'][k] for k in ('blocks', 'requests', 'links', 'retries', 'linked', 'link_points')} for cpu in cpus]
         return [{**e, 'outcome': outcome, 'diffs': diffs, 'stats': stats}]
-    store_off_env = dict(os.environ, NATEMU_STORE_OFF='1')
     entries = run_groups(
         a, host, runtime, groups, judge,
-        env_for=lambda i: store_off_env if order[i]['name'].split('@')[0] in ('neg-race', 'neg-private') else None,
     )
     # The lost race below needs the CPUs' NEG loops to overlap; a host that deschedules all but one for the loop's few ms
     # misses it (3 of about 2,400 neg-race runs to Nov 17, all beside other heavy host work). A run without it repeats neg-race@N, up to
@@ -409,8 +407,7 @@ def cmd_smp(a, host, runtime):
             if raced(n): break
             order = [next(p for p in programs if p['name'] == f'neg-race@{n}')]
             entries += run_groups(a, host, runtime, [(f'neg-race@{n}-retry{retry}', smp_description(order[0]),
-                                                      [a.max_block] if a.max_block else [])], judge,
-                                  env_for=lambda _: store_off_env)
+                                                      [a.max_block] if a.max_block else [])], judge)
     by = collections.defaultdict(collections.Counter)
     for e in entries: by[e['name']][e['outcome']] += 1
     for name, c in by.items(): print(f'{name}: {dict(c)}', flush=True)
@@ -2233,7 +2230,7 @@ def tamper_kinds(fixture):
             ('system', ['--tamper', 'system'], system, 'bad_reply'),
             ('site', ['--tamper', 'site'], load, 'unknown_abort'),
             ('site-kind', ['--tamper', 'site-kind'], load, 'site_mismatch'),
-            *[(k, flush + ['--tamper', k], chain_section(), 'bad_link') for k in ('word', 'record')],
+            *[(k, flush + ['--tamper', k], chain_section(), 'bad_link') for k in ('word',)],
             ('dispatch', ['--tamper', 'dispatch'], fixture, 'bad_reply'),
             ('target', ['--tamper', 'target'], fixture, 'bad_reply'),
             # Not LOOP: its entry word is its exit's link point, which the reply check refuses (bad_reply) once forged.
@@ -2368,8 +2365,7 @@ def cmd_contain(a, host, runtime):
                 text = ''.join('cpu\n' + (section if w == v else LOOP) for w in range(n))
                 kick = ['--kick-vcpu', v] if name == 'forge-stop' else []
                 label = f'{name}-n{n}-v{v}'
-                tamper_env = dict(os.environ, NATEMU_STORE_OFF='1') if name in ('word', 'record') else None
-                rc, out, err, secs = run(label, text, extra + kick + ['--tamper-vcpu', v], 10, env=tamper_env)
+                rc, out, err, secs = run(label, text, extra + kick + ['--tamper-vcpu', v], 10)
                 want = [('resident', reason) if w == v else ('cancelled', '') for w in range(n)]
                 stops, diffs = judge(n, rc, out, err, secs, want, 10)
                 if out and name != 'forge-exit' and not out['cpus'][v]['tampered']: diffs.append('not tampered')

@@ -13,7 +13,6 @@ import k1_expected as E, run_k1 as K  # noqa: E402
 class K1Expected(unittest.TestCase):
     def test_every_case_equals_qemus_answer(self):
         self.assertEqual(crosscheck.load('k1')['pin'], os.environ['NATEMU_QEMU_PIN'])
-        K.set_link_cap(K.LINK_CAP)
         with tempfile.TemporaryDirectory() as d:
             stub = smp.build_stub(pathlib.Path(d))
         bad, count = [], 0

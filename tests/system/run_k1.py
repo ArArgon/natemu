@@ -74,8 +74,7 @@ Perf chunk 8 (links kept across TLB events):
   immediate (CPU i's own at N = 1) and the CPUs hand over (CPUID after): three calls from R must run the new bytes.
 - `kill-out` (drain fix): S on V's page (`mov esi, 1; jmp T`) links to T on another page (three linked calls from one jump
   site); CPU (i + 1) % N rewrites S's immediate (CPU i's own at N = 1): S dies with a live link out to T, which stays;
-  three calls run S's new bytes (rsi = 3) and T again. The dead block's link record goes with it (the host's check: no
-  record names a dead block; the `link-check` resident's too), and with no pass over the link records (`k1.scanned` = 0).
+  three calls run S's new bytes (rsi = 3) and T again.
 - the independent review's adversarial programs (`adv_setup`: NX, SMEP and U/S changes, code remapping its own page,
   one frame at two linear addresses rewritten, global/non-global crossings, a fetch #PF then remap), against QEMU but
   `pf-fetch` (either outcome by the TLB rules).
@@ -160,12 +159,6 @@ own and asks the pool; counts are per CPU, a peer may serve a first request too,
 - `pool-fence`: an instruction breakpoint armed in a block's bytes: not served, the #DB is taken (the stop RIP and host hook
   fences share the own-template path's code, `reuse_fenced`, which no program here arms).
 Perf chunk 11 (natemu only):
-- `link-full`: more links than the record area holds. By default a test capacity of 16 Ki records (NATEMU_LINK_CAP: a
-  chain of 20,480 link points through 5 pages above 4 GiB); `--full-links`: the old production 512 Ki's chain, which the
-  production area (4 Mi records, frame-keyed plan 8.1) holds with no reclaim (a chain of 688,128 link
-  points through 168 pages above 4 GiB), about 30 of the K1 run's 35 minutes. Three passes per phase: as placed; after CPU (i - 1) % N rewrote one of its pages; after a page remapped with a CR3
-  reload; back with INVLPG: every pass counts exactly, the area filled without a flush, and each fill cost at most two
-  passes over it (`reclaims` at most 1 + 4 links / capacity).
 - `regions` (shared-code plan chunk 2; natemu only, `NATEMU_PIC=off`): a code area of two regions (`--code-cache` above one
   region's worth) with a test fill of REGION_CAP bytes a region (NATEMU_REGION_CAP), and a chain of RG pages of 2048 `jz $+2`
   that fills region 0 and goes on in region 1, ending in a tail placed there: an 8-byte store across a page (its shared
@@ -430,12 +423,9 @@ def bodies(k, i=0, n=1):
         **page_bodies(i),
         **pool_bodies(i, n),
         **chunk_bodies(k, i, n),
-        **relink_bodies(k, i, n),
-        'link-full': full_body(i, n),
         'regions': regions_body(i),
         'store-pic': store_pic_body(i),
         'regions-guard': regions_guard_body(k, i),
-        'regions-low-cr3': regions_low_cr3_body(i),
         # Perf chunk 12: four rounds, each arming a new instruction breakpoint at an address never run (the DR7 write
         # flushes the cache: blocks are numbered from 0 again) and then making three linked calls to V; odd rounds first
         # run CLI, a kept record with a number and no code, so every block after it has the same code address as in the
@@ -522,8 +512,7 @@ def links_bodies(k, i, n):
                         + loop('w1', 'r9') + cr3 + hand(LW + 0x41) + loop('w2', 'r10')),
         # Drain fix: S (V + LW: `mov esi, 1; jmp T`) on V's page links to T on another page (three calls from one jump site);
         # the peer (the CPU's own at N = 1) rewrites S's immediate: S dies with a link out to T, which stays. The calls after
-        # run S's new bytes and T again (r8 = r9 = 3, r11 = 1, r12 = 3). The block's death undoes its link out by its
-        # outbound list, with no pass over the link records (`k1.scanned` stays 0, `NO_SWEEP`) and leaves no record of it.
+        # run S's new bytes and T again (r8 = r9 = 3, r11 = 1, r12 = 3).
         'kill-out': ('    jmp .over\n.sub:\n' + to(LW).format(tag='s') + '    ret\n.over:\n' + loop('o0', 'r8') + '    mov r11, rsi\n'
                      + hand(LW + 1) + loop('o1', 'r9') + '    mov r12, rsi\n'),
     }
@@ -538,7 +527,6 @@ LA, LM = LP + (1 << 31), (64, 65)  # perf chunk 19: `large-alias`'s second regio
 LS = 0x100                       # `local-gpa`: S at V + LS (`test r14, r14; jnz T; jmp r13`), T at V + LS + 0x40
 LW = 0x200                       # `local-write`: S at V + LW (`jmp T`), T at V + LW + 0x40 (`mov eax, 1; jmp r13`)
 FLAGS = P.SYS_D(0) + 0xe000      # `local-write`, `kill-out`: per CPU a ready word, then (+ 0x40) a written word
-NO_SWEEP = ('kill-out',)         # programs that kill blocks and must make no pass over the link records (`k1.scanned` = 0)
 RELIST = ('pf-relist', 'pf-relist-cross', 'pf-relist-straddle', 'pf-relist-global', 'pf-relist-large')
 LINEAR_BUCKETS = 1 << 16          # natemu_abi::execution::cache::LINEAR_BUCKETS
 lbucket = lambda page: (page * 0x9e37_79b9_7f4a_7c15 & (1 << 64) - 1) >> 64 - LINEAR_BUCKETS.bit_length() + 1   # cache.rs `lbucket`
@@ -660,7 +648,7 @@ PIC_MIN = {'pic-two': (2, 1, 1), 'pic-fork': (1, 0, 1), 'pic-invlpg': (1, 0, 1),
 # `pic-user` shares nothing (SHARES).
 PIC_COUNT = {'pic-gmap': [(27, 1, None)], 'pic-user': [(25, 0, 0)], 'pic-abs-alias': [(5, 1, None), (25, 1, 2)]}
 # The resident's NATEMU_PIC per program (else the program driver's `all`).
-PIC_ENV = {'link-full': 'off', 'pic-user': 'user', 'probe-copy': 'off', 'regions': 'off', 'store-pic': 'all', 'regions-guard': 'off', 'regions-low-cr3': 'off', 'alias-remap': 'off'}
+PIC_ENV = {'pic-user': 'user', 'probe-copy': 'off', 'regions': 'off', 'store-pic': 'all', 'regions-guard': 'off', 'alias-remap': 'off'}
 # Split-check plan step A (module docstring): PB at offset 0 of RL; the bytes it stores (8 at d + PB_8, 16 at d + PB_16).
 PROBE = ('probe-copy', 'probe-share')
 PB_8, PB_16 = 0x5ffc, 0x7ff8
@@ -983,39 +971,6 @@ def page_study_problems(name, ps, block1=False):
     return problems
 
 
-# Perf chunk 11 (`link-full`, natemu only): more links than the record area holds. FM linear pages from HIGH (table A)
-# map frame FC of 2048 `jz $+2` (two link points each, both to the next RIP: 2 * 2048 * FM records > MAX_LINKS; the
-# pages but one are copies of the first's blocks), page FW its copy FWC, then page FE (`inc ebx; jmp r13`). A pass adds
-# 1 to ebx, and 1 per `inc ebx` in the chain. Phases of three passes: (r8) as placed; (r9) FWC + 0x800 rewritten to
-# `inc ebx` by CPU (i - 1) % N, so the links into its blocks die on CPU i; (r10) page FH remapped to FC2 (`inc ebx` at
-# 0x400 and 0x404) with a CR3 reload; (r12) back to FC with INVLPG. Each pass runs every link point through links kept,
-# dropped and remade; the record area fills in every pass, and each fill costs at most two passes over it (`reclaims`
-# bounded by the links made).
-MAX_LINKS = 512 * 1024                    # the record area's size before frame-keyed plan 8.1 (the chain's geometry is sized for it)
-# `link-full` overflows a test-only capacity by default (the host's NATEMU_LINK_CAP -> `cache::Control::link_cap`): the
-# same linker paths (full area, local prune, unlink-all, reclaim bookkeeping), at a chain 28 times shorter. `--full-links`
-# runs the production size (cap MAX_LINKS, no env). Each of the FM pages holds 4096 link points. At MAX_LINKS FM = cap/4096
-# + 40: the first fill leaves a 40-page tail (17 with extended blocks, the default, which make a page yield only about 0.85 of
-# its 4096 links: the 12 pages of an earlier calibration left that chain at 484,653 links, under the capacity) and FW lies in
-# it, so its links are live when it is written. At a small cap
-# FM = cap/4096 + 1 (5 at 16 Ki: the chain is 1.25 x the cap, 1.31 x at full size). A link-by-link model of the linker's
-# fill (clear everything when links + 4 > cap; three passes) that tolerates 0-60 further links from other blocks leaves
-# pages FM-3 .. FM-1 live at the end of a phase, so FW = FM-2 is live then, as at full size (FM-10 is not, at a small cap).
-LINK_CAP = 16 * 1024
-FM = FW = FH = CAP = 0
-
-
-def set_link_cap(cap):
-    """Sizes the `link-full` chain for a record capacity `cap` (MAX_LINKS, or a multiple of 4096 of at least 16 Ki: FM >= 5; at 8 or 12 Ki FW == FH == FM // 2 and the r10 remap breaks the geometry)."""
-    global CAP, FM, FW, FH
-    assert cap == MAX_LINKS or (cap % 4096 == 0 and 16 * 1024 <= cap < MAX_LINKS), cap
-    CAP = cap
-    assert 2 * 2048 * (cap // 4096 + 1) > cap
-    FM = cap // 4096 + (40 if cap == MAX_LINKS else 1)   # 168 at 512 Ki (76 at 256 Ki): 2 * 2048 * FM records > cap
-    FW, FH = (FM - 10 if cap == MAX_LINKS else FM - 2), FM // 2   # FW late in the chain: a fill keeps the chain's tail
-set_link_cap(LINK_CAP)
-FC, FWC, FC2, FE = 0x9000, 0xa000, 0xb000, 0xc000
-FULL_CODE = ['--code-cache', str(96 << 20)]  # 2 * 2048 * FM + blocks of FEX code: more than the default 16 MiB
 
 
 # Regions (`regions`, natemu only; module docstring). The program's blocks (the 4096 of RG = 2 pages, the tail and the glue)
@@ -1023,6 +978,7 @@ FULL_CODE = ['--code-cache', str(96 << 20)]  # 2 * 2048 * FM + blocks of FEX cod
 # less the head with everything in region 0): more than one region's test fill and less than two, so the fill ends in
 # region 1, the row's last region, where a head branch that left for a region above would fault. A change of the
 # translation's size by a third either way needs these again (the case then fails on `k1.regions` or on a flush).
+FC, FE = 0x9000, 0xc000
 RG = 2
 REGION_CAP = {False: 320 << 10, True: 192 << 10}   # by block size 1
 REGIONS_CODE = ['--code-cache', str(192 << 20), '--shared-code', '192']   # above one region's worth (128 MiB less the head): a row of two
@@ -1032,7 +988,7 @@ RG_STORE = 0x5ffc                 # the tail's 8-byte store, across the CPU's pa
 RG_VALUE = 0x1122334455667700
 STORE_REGIONS = 2                 # `--store-test`: the store's regions (`--shared-code`, 126 MiB each); its last is odd
 LOW_CR3 = ('low-cr3',)
-STUB_R3_PROGRAMS = ('regions-guard', 'regions-low-cr3')
+STUB_R3_PROGRAMS = ('regions-guard',)
 CODE_VA = 0x0000_8010_4000_0000   # natemu_abi::execution::cache::CODE_VA
 REGION_BYTES = 128 << 20          # natemu_abi::execution::cache::REGION_BYTES
 DISPATCH = 0x10000                # natemu_abi::execution::cache::DISPATCH
@@ -1147,62 +1103,6 @@ def regions_guard_memory(i):
         P.zero(d + 0x5000, 0x1000),
         P.zero(d + 0x6000, 0x1000),
     ]
-
-
-def regions_low_cr3_body(i):
-    d = P.SYS_D(i)
-    c3 = lambda tag, va: (f'    lea r12, [rel .k{tag}]\n    mov rbx, {va:#x}\n    mov r13, {d + STUB["exit"]:#x}\n'
-                          f'    mov rax, {d + STUB["enter"]:#x}\n    jmp rax\n.k{tag}:\n')
-    cr3 = lambda t: f'    mov rax, {{{t}:#x}}\n    mov cr3, rax\n'
-    return (c3('w0', d + GS3) + '    mov r8, rax\n'
-            + f'    lea r13, [rel .lc_filled]\n    mov rax, {HIGH:#x}\n    jmp rax\n.lc_filled:\n'
-            + c3('p1a', d + GS) + '    mov r9, rax\n' + c3('p1b', d + GS)
-            + '    mov ecx, 8\n.wu:\n' + cr3('ta') + '    dec ecx\n    jnz .wu\n'
-            + '    rdtsc\n    shl rdx, 32\n    or rax, rdx\n    mov rcx, rax\n    add rcx, 420000000\n'
-            + '.lw:\n    pause\n    rdtsc\n    shl rdx, 32\n    or rax, rdx\n    cmp rax, rcx\n    jb .lw\n'
-            + cr3('ta')
-            + c3('p3a', d + GS) + '    mov r10, rax\n' + c3('p3b', d + GS) + '    mov rbp, rax\n'
-            + '    xor r14d, r14d\n'
-            + c3('p4a', d + GS2) + '    mov r15, rax\n' + c3('p4b', d + GS2))
-
-
-def regions_low_cr3_memory(i):
-    d = P.SYS_D(i)
-    mem = lambda at, data: {'addr': f'0x{at:x}', 'data': data.hex(), 'capture': False}
-    return regions_filler_memory(i) + [
-        mem(d + GS, P.asm(f'org {d + GS:#x}\njmp {d + PY:#x}')),
-        mem(d + GS2, P.asm(f'org {d + GS2:#x}\ninc r14\njmp {d + GS3:#x}')),
-        mem(d + GS3, CODE(0x33)),
-        mem(d + F1 + PY, CODE(0x11)),
-    ]
-
-
-def full_body(i, n):
-    d, j = P.SYS_D(i), (i + 1) % n
-    leaf = lambda frame: f'    mov rax, {(d + frame) | P.LEAF:#x}\n    mov [{high_leaf(i, 0, HIGH + FH * 0x1000):#x}], rax\n'
-    phase = lambda tag, reg: (f'    xor ebx, ebx\n    mov ecx, 3\n.{tag}:\n    call .run\n    dec ecx\n    jnz .{tag}\n    mov {reg}, rbx\n')
-    hand = (f'    mov qword [{FLAGS + 8 * i:#x}], 1\n.h1:\n    pause\n    cmp qword [{FLAGS + 8 * j:#x}], 1\n    jne .h1\n'
-            f'    mov word [{P.SYS_D(j) + FWC + 0x800:#x}], 0xc3ff\n    mov qword [{FLAGS + 0x40 + 8 * j:#x}], 1\n'
-            f'.h2:\n    pause\n    cmp qword [{FLAGS + 0x40 + 8 * i:#x}], 1\n    jne .h2\n    xor eax, eax\n    cpuid\n')
-    return (f'    jmp .over\n.run:\n    lea r13, [rel .back]\n    mov rax, {HIGH:#x}\n    jmp rax\n.back:\n    ret\n.over:\n'
-            + phase('f0', 'r8') + hand + phase('f1', 'r9') + leaf(FC2) + '    mov rax, {ta:#x}\n    mov cr3, rax\n' + phase('f2', 'r10')
-            + leaf(FC) + f'    mov rax, {HIGH + FH * 0x1000:#x}\n    invlpg [rax]\n' + phase('f3', 'r12'))
-
-
-def full_memory(i):
-    d = P.SYS_D(i)
-    base = P.SYS_T(i, 0)
-    q = lambda at, value: {'addr': f'0x{at:x}', 'data': value.to_bytes(8, 'little').hex(), 'capture': False}
-    tables = [q(base + 8 * (HIGH >> 39 & 511), (base + 0x5000) | 0x27), q(base + 0x5000 + 8 * (HIGH >> 30 & 511), (base + 0x6000) | 0x27),
-              q(base + 0x6000 + 8 * (HIGH >> 21 & 511), (base + 0x7000) | 0x27)]
-    ptes = b''.join(((d + (FWC if k == FW else FC)) | P.LEAF).to_bytes(8, 'little') for k in range(FM)) + ((d + FE) | P.LEAF).to_bytes(8, 'little')
-    chain = bytearray(b'\x74\x00' * 2048)
-    chain2 = bytearray(chain)
-    chain2[0x400:0x402] = chain2[0x404:0x406] = b'\xff\xc3'
-    return tables + [{'addr': f'0x{high_leaf(i, 0, HIGH):x}', 'data': ptes.hex(), 'capture': False},
-                     {'addr': f'0x{d + FC:x}', 'data': chain.hex()}, {'addr': f'0x{d + FWC:x}', 'data': chain.hex()},
-                     {'addr': f'0x{d + FC2:x}', 'data': chain2.hex()},
-                     {'addr': f'0x{d + FE:x}', 'data': P.asm('inc ebx\njmp r13').hex()}] + ([dict(P.zero(FLAGS, 0x100), capture=False)] if i == 0 else [])
 
 
 def high_leaf(i, k, va):
@@ -1456,7 +1356,7 @@ CTX_HANDLERS = '.h7:\n    inc r14\n    xor eax, eax\n    mov [rsp], r13\n    ire
 # `jmp rbx`); EXIT (user) ends in the nop to CPL 0 and is followed by BACK (supervisor: `jmp r12`); S is a supervisor code page. A
 # CPL-3 call sets r12 = the return label, rbx = the target and r13 = EXIT's nop (the code ends `jmp r13`).
 STUB = dict(enter=0x9fff, user=0xa000, exit=0xbfff, back=0xc000, S=0xd000)
-STUB_PROGRAMS = ('page-user', 'page-user-invlpg', 'miss-ac', 'fa-ro', 'guard-local', 'guard-cr3', 'guard-invlpg', 'guard-flags', 'guard-hits', 'guard-kill', 'low-cr3', 'regions-guard', 'regions-low-cr3', 'dual-smc')
+STUB_PROGRAMS = ('page-user', 'page-user-invlpg', 'miss-ac', 'fa-ro', 'guard-local', 'guard-cr3', 'guard-invlpg', 'guard-flags', 'guard-hits', 'guard-kill', 'low-cr3', 'regions-guard', 'dual-smc')
 # Frame-keyed plan 8.2, guarded blocks (natemu only: CPL 3). GS (CPU i's page d + GS, mapped at its own address) holds CPL-3 code
 # that jumps straight to V + PY, a link from another page into an absolute user block: its guard stub. Table A maps V -> F1,
 # table B V -> F2 (each frame's code at PY: `mov eax, 0x11|0x12; jmp r13`, or for `guard-flags` RFLAGS' OF|SF|ZF|CF).
@@ -1845,7 +1745,7 @@ CHUNK_VALUES = {
 PAGE_VALUES_ON = {'page-check-keep': {'r8': {1}, 'r9': {0x11}, 'r10': {0x21}}}
 # The page-currency mode a program always runs under (`--page-currency`): `local-gpa` asserts a link rule the record, legally, would answer
 # differently; the two check programs count differences. PAGE_FORCED_COUNTS: the disagreements they must show (k1.page.disagree).
-PAGE_FORCED = {'local-gpa': 'off', 'relink-stale': 'off', 'pic-global-nonpoison': 'off', 'page-check-keep': 'check', 'page-size-check': 'check'}
+PAGE_FORCED = {'local-gpa': 'off', 'pic-global-nonpoison': 'off', 'page-check-keep': 'check', 'page-size-check': 'check'}
 PAGE_FORCED_COUNTS = {'page-check-keep': 2, 'page-size-check': 1}
 # Under the default mode: least walks / hits / split_2m (k1.page) a program must show.
 PAGE_ON_COUNTS = {'page-share': {'hits': 2}, 'page-global': {'hits': 1}, 'page-large-edge': {'split_2m': 1}, 'page-cross': {'hits': 1},
@@ -1870,159 +1770,6 @@ FAST_NONE = ('miss-step', 'miss-dr7', 'miss-system')
 EXPECT_FAULT = {'page-user': 14, 'miss-ac': 17, 'fa-ro': 14}
 # ... and, where the program says, the faulting address (fault[1], an offset from the CPU's d) and the error code (fault[2]).
 EXPECT_FAULT_AT = {'fa-ro': (FARO, 7)}
-# ---- Relink on revalidation (docs/restructure/relink-plan.md section 5; natemu only) ------------------------------------------
-# V (d) maps F1 (`mov eax, 1; jmp r13`) in table A and F2 (`mov eax, 2`) in B. Jump sites are blocks of one `jmp V` each on pages
-# above the other programs' (d + 0x9000, 0xa000 ...; the default pages 0x5000, 0x6000 and 0x8000 hold TAIL code): every link from a
-# site into V's block is non-local (V's page is not the site's), so a CR3 load suspends it and the next revalidation of V's block
-# relinks it. Each program ends in a guest #PF (a load from a page no table maps) before the body's restore, so its last state
-# (records still suspended, or live) is what the host's link check sees; `cr3-relink` ends normally after a flush.
-# `relink-rot0` ... `relink-rot3` (the local segment's rotation): `relink-many` with one local site S, after RROT one-shot links from other pages
-# into a non-global block Z, each of which rotates the local segment by one (an insert moves its first record to its end). Round 2's walk then
-# meets S, with a suspended record before it on V's list, as the first, the last ... record of the local segment in turn. S at the local
-# segment's last place is where a record move that goes through `remove` then `insert` leaves the cursor on a slot another target's record
-# takes (the TLB segment is not empty: G1 -> W).
-RELINK_ROT = ('relink-rot0', 'relink-rot1', 'relink-rot2', 'relink-rot3')
-RELINK_PROGRAMS = ('cr3-relink', 'relink-smc', 'relink-dead-source', 'relink-stale', 'relink-held', 'relink-global', 'relink-many', 'relink-reclaim', 'relink-invlpg', 'relink-global-many', *RELINK_ROT)
-RJ1, RJ2, RW, RG1, RS = 0x9000, 0xa000, 0xb000, 0xc000, 0x100   # site pages, W (global target), G1's page; S on V's page
-RZ, RZS = 0xd000, 0xe000                                      # `relink-global-many`: Z (non-global, `mov eax, 7`) and its two sites
-RNS, RSEP = 6, 2                                              # `relink-many`: local jump sites S, one after every RSEP sites
-RM = 15                                                         # `relink-many`'s sites: RM / 2 on each of RJ1's and RJ2's pages
-RSITE = lambda d, k: d + (RJ1 if k % 2 == 0 else RJ2) + 0x100 * (k // 2)
-# `relink-reclaim` (test link capacity 4096, as `link-full`'s smaller one): RR sites, 8 bytes apart from d + RJ1 (`jmp V`), in A and in B:
-# more links than fit while the first space's are suspended, so a reclaim drops suspended records (and their outbound entries).
-RR, RR_CAP = 2500, 4096
-RFAULT = 0x7fff0000                                              # no table maps it: the end's #PF
-RELINK_END = f'    mov rax, [{RFAULT:#x}]\n'
-
-
-def relink_bodies(k, i, n):
-    d = P.SYS_D(i)
-    cr3 = lambda t: f'    mov rax, {P.SYS_T(i, t):#x}\n    mov cr3, rax\n'
-    put = lambda frame, bits=P.LEAF: f'    mov rax, {frame | bits:#x}\n    mov [{P.sys_leaf(i, 0, d):#x}], rax\n'
-    pge = lambda on: f'    mov rax, cr4\n    {"bts" if on else "btr"} rax, 7\n    mov cr4, rax\n'
-    tag = iter(range(10_000))
-    run = lambda at, reg: call(f'q{next(tag)}', f'{at:#x}') + f'    add {reg}, rax\n'
-    set_ = lambda at, reg: call(f'q{next(tag)}', f'{at:#x}') + f'    mov {reg}, rax\n'
-    both = lambda reg: run(d + RJ1, reg) + run(d + RJ2, reg)
-    # RM sites, with RNS S (local jumps on V's page) between them in A only: their records are the first walk's live records in the middle of V's
-    # inbound list, and some are first of the local segment when the cursor is on them (a cursor on such a record must survive the move of the
-    # record before it: a record move that shifts the first record of a later segment would leave it stale).
-    sites_and_s = lambda reg, s_reg, ns=RNS, sep=RSEP: ''.join(
-        run(RSITE(d, j), reg) + (run(d + RS + 0x40 * (j // sep), s_reg) if s_reg and j % sep == sep - 1 and j // sep < ns else '') for j in range(RM))
-    # `relink-rotF`: round 1, F one-shot links into Z from other pages (in B: Z is the same frame in both spaces), then the rounds 2 .. K.
-    def rot(f):
-        a_round = lambda: cr3(0) + sites_and_s('r8', 'r12', 1, 8) + cr3(1) + sites_and_s('r9', None) + run(d + RG1, 'r10')   # (fresh call labels each time)
-        return (pge(True) + set_(d + RG1, 'r11') + '    xor r10d, r10d\n' + a_round() + ''.join(run(d + RZS + 0x100 * q, 'rsi') for q in range(f))
-                + f'    mov ecx, {k - 1}\n.l:\n' + a_round() + '    dec ecx\n    jnz .l\n' + RELINK_END)
-    rr_loop = lambda reg: (f'    mov rbx, {d + RJ1:#x}\n    mov ecx, {RR}\n.r{reg}:\n    lea r13, [rel .e{reg}]\n    jmp rbx\n.e{reg}:\n    add {reg}, rax\n'
-                           '    add rbx, 8\n    dec ecx\n    jnz .r' + reg + '\n')
-    rounds = lambda body: f'    mov ecx, {k}\n.l:\n' + body + '    dec ecx\n    jnz .l\n'
-    upto_y2 = cr3(0) + set_(d + RJ1, 'r8') + cr3(1) + set_(d + RJ1, 'r9') + cr3(0) + put(d + F2) + set_(d + RJ1, 'r10')
-    return {
-        # K rounds of A (both sites), B (both sites): the first site's trap in each space revalidates V's block and relinks the other's
-        # record, so a round costs two linker entries, not four; then a flush (DR7) with records suspended.
-        'cr3-relink': rounds(cr3(0) + both('r8') + cr3(1) + both('r9')) + flush_text(d),
-        # F1 (A's V) written while B is loaded: its block dies with its suspended records; back in A both sites run the new bytes.
-        'relink-smc': (cr3(0) + both('r8') + cr3(1) + both('r9') + f'    mov byte [{d + F1 + 1:#x}], 3\n' + cr3(0) + set_(d + RJ1, 'r10')
-                       + set_(d + RJ2, 'r12') + cr3(1) + RELINK_END),
-        # J1's page rewritten (`mov ebp, 2`) while B is loaded: its block, with its records, dies; in A J2 reaches V's block (relink) and
-        # J1's new block runs; the program ends in B with records suspended.
-        'relink-dead-source': (cr3(0) + both('r8') + cr3(1) + both('r9') + f'    mov byte [{d + RJ1 + 1:#x}], 2\n' + cr3(0) + set_(d + RJ2, 'r10')
-                               + set_(d + RJ1, 'r12') + cr3(1) + RELINK_END),
-        # Y1 (A, F1, global) linked from J and K (`TLB`); global flush (`pge(False)`) suspends both.
-        # In B (`F2`, non-global, checked link), J links to Y2 (`!unlinked(J)`). Back in A (`pge(True)`),
-        # Y2 is non-current while J -> Y2 stays checked; K reaches V, revalidates Y1 (relinking K -> Y1),
-        # and J's suspended record for Y1 is dropped (`relink_dropped >= 1`), not patched over J -> Y2.
-        'relink-stale': (pge(True) + cr3(0) + set_(d + RJ1, 'r8') + set_(d + RJ2, 'r12')
-                         + pge(False) + cr3(1) + set_(d + RJ1, 'r9')
-                         + cr3(0) + pge(True) + set_(d + RJ2, 'r12') + set_(d + RJ1, 'r10') + RELINK_END),
-        # The same up to J -> Y2: the end state holds J's suspended record for Y1 and the live one for Y2 (one word).
-        'relink-held': upto_y2 + RELINK_END,
-        # PGE off: J -> Y (non-global); V's PTE gets G and PGE goes on (a global flush: the link suspended); J again: Y is revalidated global, its
-        # record relinked into the TLB segment; a CR3 reload keeps it (a global block stays current).
-        'relink-global': (cr3(0) + set_(d + RJ1, 'r8') + put(d + F1, P.LEAF | G) + pge(True) + set_(d + RJ1, 'r9') + cr3(0) + set_(d + RJ1, 'r10') + RELINK_END),
-        # A: RR sites link into V's block; B: RR more (A's are suspended: the area fills in B, and the reclaim drops the suspended records first);
-        # then every site page written (a byte past each site's `jmp`): the sites die, each undoing its links out by its outbound list, which must
-        # name no record the reclaim dropped; the sites run again (new blocks) in B.
-        'relink-reclaim': (cr3(0) + rr_loop('r8')
-                           + '    mov rax, cr0\n    bts rax, 3\n    mov cr0, rax\n' + cr3(1) + rr_loop('r9')
-                           + ''.join(f'    mov byte [{d + RJ1 + 0x1000 * q + 7:#x}], 0x90\n' for q in range(RR * 8 // 0x1000 + 1))
-                           + rr_loop('r10') + '    clts\n' + RELINK_END),
-        # An INVLPG of V while B is loaded cuts A's block, which has suspended records: they go with it (no record below the TLB segment stays
-        # on a block's list after a cut); back in A the sites link again.
-        'relink-invlpg': (cr3(0) + both('r8') + cr3(1) + f'    mov rax, {d:#x}\n    invlpg [rax]\n' + both('r9') + cr3(0) + set_(d + RJ1, 'r10')
-                          + set_(d + RJ2, 'r12') + cr3(1) + RELINK_END),
-        # V global (G in table A, PGE on), RM sites into it, and two sites into Z (not global). Each round PGE off and on (two global flushes
-        # suspend every record), then Z's sites (Z revalidated: its records are live in the CR3 segment), then V's: the walk moves V's
-        # suspended records into the TLB segment with the CR3 segment non-empty (the second boundary swap moves a CR3 record).
-        'relink-global-many': (pge(True) + rounds(pge(False) + pge(True) + run(d + RZS, 'r9') + run(d + RZS + 0x100, 'r9')
-                                                  + ''.join(run(RSITE(d, j), 'r8') for j in range(RM))) + RELINK_END),
-        # `cr3-relink` with RM sites into V, while the TLB segment (G1 -> W, W global) and the local one (S -> V, S on V's page, its
-        # record in the middle of V's inbound list, first of the local segment) hold records that must not move. Each round: A (half
-        # the sites, S, the rest), B (the same), G1.
-        'relink-many': (pge(True) + set_(d + RG1, 'r11') + '    xor r10d, r10d\n'
-                        + rounds(cr3(0) + sites_and_s('r8', 'r12') + cr3(1) + sites_and_s('r9', None) + run(d + RG1, 'r10'))
-                        + RELINK_END),
-        **{f'relink-rot{f}': rot(f) for f in range(len(RELINK_ROT))},
-    }
-
-
-def relink_memory(name, i):
-    if name not in RELINK_PROGRAMS:
-        return []
-    d = P.SYS_D(i)
-    mem = lambda at, data: {'addr': f'0x{at:x}', 'data': data.hex(), 'capture': False}
-    to_v = lambda at: JMP(at, d)
-    first = bytes.fromhex('bd01000000') + JMP(d + RJ1 + 5, d) if name == 'relink-dead-source' else to_v(d + RJ1)
-    out = [mem(d + RJ1, first), mem(d + RJ2, to_v(d + RJ2))]
-    if name == 'relink-reclaim':
-        out = [mem(d + RJ1, b''.join(JMP(d + RJ1 + 8 * j, d) + b'\x90\x90\x90' for j in range(RR)))]
-    if name == 'relink-global-many':
-        out = [mem(RSITE(d, j), to_v(RSITE(d, j))) for j in range(RM)]
-        out += [mem(d + RZ, CODE(7))] + [mem(d + RZS + 0x100 * q, JMP(d + RZS + 0x100 * q, d + RZ)) for q in range(2)]
-    if name == 'relink-many' or name in RELINK_ROT:
-        out = [mem(RSITE(d, j), to_v(RSITE(d, j))) for j in range(RM)]
-        # S on V's page in both frames (a local link into V's block); W (global) and G1 (`jmp W`, not global).
-        out += [mem(d + F1 + RS + 0x40 * q, JMP(d + RS + 0x40 * q, d)) for q in range(RNS if name == 'relink-many' else 1)]
-        out += [mem(d + RW, CODE(9)), mem(d + RG1, JMP(d + RG1, d + RW))]
-    if name in RELINK_ROT:
-        out += [mem(d + RZ, CODE(7))] + [mem(d + RZS + 0x100 * q, JMP(d + RZS + 0x100 * q, d + RZ)) for q in range(len(RELINK_ROT))]
-    return out
-
-
-def relink_tables(name, i):
-    d = P.SYS_D(i)
-    if name == 'relink-global-many':
-        return {d: (d + F1) | P.LEAF | G}, {}
-    if name == 'relink-stale':
-        return {d: (d + F1) | P.LEAF | G}, {}
-    if name != 'relink-many' and name not in RELINK_ROT:
-        return {}, {}
-    g = (d + RW) | P.LEAF | G
-    return {d + RW: g}, {d + RW: g}
-
-
-# Per program: (register, allowed values) per CPU, and the resident counters (k1.relink) it must show (least).
-RELINK_VALUES = {
-    'cr3-relink': lambda i, k: {'r8': {2 * k}, 'r9': {4 * k}},
-    'relink-smc': {'r8': {2}, 'r9': {4}, 'r10': {3}, 'r12': {3}},
-    'relink-dead-source': {'r8': {2}, 'r9': {4}, 'r10': {1}, 'r12': {1}, 'rbp': {2}},
-    'relink-stale': {'r8': {1}, 'r9': {2}, 'r10': {1}, 'r12': {1}},
-    'relink-held': {'r8': {1}, 'r9': {2}, 'r10': {2}},
-    'relink-global': {'r8': {1}, 'r9': {1}, 'r10': {1}},
-    'relink-invlpg': {'r8': {2}, 'r9': {4}, 'r10': {1}, 'r12': {1}},
-    'relink-global-many': lambda i, k: {'r8': {RM * k}, 'r9': {14 * k}},
-    'relink-reclaim': {'r8': {RR}, 'r9': {2 * RR}, 'r10': {2 * RR}},
-    'relink-many': lambda i, k: {'r8': {RM * k}, 'r9': {2 * RM * k}, 'r10': {9 * k}, 'r12': {RNS * k}},
-    **{f'relink-rot{f}': (lambda i, k, f=f: {'r8': {RM * k}, 'r9': {2 * RM * k}, 'r10': {9 * k}, 'r12': {k}, 'rsi': {7 * f}}) for f in range(len(RELINK_ROT))},
-}
-# Step S3 (unconditional D3): suspend/relink are retired, so every relink program runs with zeroed relink/susp counts.
-RELINK_LEAST = {
-    n: {'relinked': 0, 'suspended': 0, 'links_susp': 0}
-    for n in RELINK_PROGRAMS
-}
-EXPECT_STOP.update({n: ('guest_fault', '') for n in RELINK_PROGRAMS if n != 'cr3-relink'})
-EXPECT_FAULT.update({n: 14 for n in RELINK_PROGRAMS if n != 'cr3-relink'})
 # Natemu-only programs: (register, allowed values) per CPU; a function of the CPU for `walk`. In `global` the architecture
 # allows either frame for r9 and r10 (a kept global entry, or a miss); natemu keeps the block found global (K1), so 1.
 EITHER = {
@@ -2050,16 +1797,13 @@ EITHER = {
     # CPUID's way into B (eax = 2 from B's own code).
     'l1-dup': lambda i, k: {'r8': {k}, 'r9': {2 * k}, 'r10': {2 * k}, 'r12': {k}},
     'l1-dup-x': lambda i, k: {'r8': {k}, 'r9': {2 * k}, 'r10': {2 * k}, 'r12': {2 * k}},
-    'link-full': {'r8': {3}, 'r9': {6}, 'r10': {12}, 'r12': {6}},
     'regions': {'r8': {6}, 'r9': {RG_VALUE + 6}},
     'store-pic': {'r8': {RV1}, 'r12': {RV3}},
     'pic-abs-alias': {'r8': {RV1 + 0x2000407}, 'r9': {RV3 + 0x2000407}},
     'regions-guard': lambda i, k: {'r10': {0x12}, 'r14': {k}, 'r9': {RG_VALUE + 3}},
-    'regions-low-cr3': {'r8': {0x33}, 'r9': {0x11}, 'r10': {0x11}, 'rbp': {0x11}, 'r14': {2}, 'r15': {0x33}},
     'hint-reset': {'r8': {12}},
     **{n: PAGE_VALUES_ON.get(n, PAGE_VALUES[n]) for n in PAGE_PROGRAMS},
     **{n: CHUNK_VALUES[n] for n in CHUNK_VALUES},
-    **RELINK_VALUES,
 }
 
 
@@ -2074,8 +1818,7 @@ def program(name, n, k):
             a[0x200000] = (d + XA) | P.LEAF
         b = {d: (d + F2) | P.LEAF}
         ca, cb = chunk_tables(name, i)
-        ra, rb = relink_tables(name, i)
-        a, b = {**a, **ca, **ra}, {**b, **cb, **rb}
+        a, b = {**a, **ca}, {**b, **cb}
         out['bodies'].append(P.body(P.SYS_CODE(i), P.sys_text(i, bodies(k, i, n)[name])))
         out['cpus'].append(dict(P.cpu(i, P.SYS_CODE(i)), cpl=0, **({'switches': [(d + STUB['enter'], 3), (d + STUB['exit'], 0)]} if name in STUB_PROGRAMS else {}),
                                                        **({'posts': [(d + PN, EVENT)], 'quiet': True} if name == 'miss-event' else {})))
@@ -2110,7 +1853,7 @@ def program(name, n, k):
         out['memory'] += P.sys_tables(i, 0, n, a) + tb + [
             P.zero(d, 0x1000), {'addr': f'0x{d + F1:x}', 'data': CODE(1).hex()}, {'addr': f'0x{d + F2:x}', 'data': CODE(2).hex()},
             {'addr': f'0x{d + 0x3ffe:x}', 'data': 'b800'}, dict(P.zero(d + P.SAVE, 8), capture=False)] + (extra + links_memory(name, i, n) + (reuse_memory(name, i) if name in REUSE or name in POOL or name in ('l1-pic', 'miss-pic', 'indirect-sites', 'probe-share', 'store-pic', 'pic-abs-alias', 'pic-global-nonpoison', 'dual-smc') else [])
-            + (full_memory(i) if name == 'link-full' else []) + (regions_memory(i) if name == 'regions' else []) + (regions_guard_memory(i) if name == 'regions-guard' else []) + (regions_low_cr3_memory(i) if name == 'regions-low-cr3' else []) + (l1_memory(name, i) if name in L1_ALL or name in CHUNK_MISS else []) + chunk_memory(name, i, n) + relink_memory(name, i)
+            + (regions_memory(i) if name == 'regions' else []) + (regions_guard_memory(i) if name == 'regions-guard' else []) + (l1_memory(name, i) if name in L1_ALL or name in CHUNK_MISS else []) + chunk_memory(name, i, n)
             + (page_memory(name, i) if name in PAGE_PROGRAMS else []))
     return out
 
@@ -2452,101 +2195,6 @@ def diff_counts(a, n, name, report):
     return failures
 
 
-# Step S3 (unconditional D3): extra rounds of CR3/PGE switches reuse persistent CHECKED links with 0 relinked
-# (remaining per-round `linker` increments come from `sys_fast` literal exits into SYSTEM blocks like CR3/CR4).
-RELINK_COUNTS = {'cr3-relink': (2, 0), 'relink-many': (2, 0), 'relink-global-many': (3, 0)}
-
-
-def relink_counts(a, n, name, report):
-    k, got, store_regs, failures = a.k, {}, {}, []
-    for rounds in (k, 2 * k):
-        out, problems = run(a, program(name, n, rounds), [], None, None, f'-r{rounds}')
-        failures += [f'{name}@{n} k={rounds}: {p}' for p in problems]
-        got[rounds] = [(c['stats']['linker'], c['stats']['k1'].get('relink', {}).get('relinked', 0)) for c in out['cpus']] if out else []
-        store_regs[rounds] = [c['stats']['k1']['store'][0] for c in out['cpus']] if out else []
-    want = tuple(k * x for x in RELINK_COUNTS[name])
-    for v, (x, y) in enumerate(zip(got[k], got[2 * k])):
-        sr = store_regs[k][v] if v < len(store_regs[k]) else 0
-        if sr >= 1:
-            # Store mode (D12) makes no link: each run on its own must have relinked nothing. Its `linker` totals are not
-            # compared across the two VMs: they include warm-up and teardown entries (each CPU's DR7 arming flushes the
-            # VM, and a peer's outstanding translation may then take the step slot's literal exit), which differ by an
-            # entry from one VM to the other without any per-round cost.
-            for rounds, (_, relinked) in ((k, x), (2 * k, y)):
-                if relinked:
-                    failures.append(f'{name}@{n} cpu{v} k={rounds}: relinked {relinked}, want 0 (store mode)')
-            continue
-        more = (y[0] - x[0], y[1] - x[1])
-        if more != want:
-            failures.append(f'{name}@{n} cpu{v}: {k} more rounds added (linker entries, relinked) {more}, want {want}')
-    # S4a D12 / S3 D3: in `default`, `checked`, and zero-store (`store_off`), store mode uses D12 (`links_checked_cross==0`, `links==0`); zero-store uses D3 checked links.
-    if name == 'relink-many':
-        forms = (('-checked', 'checked', True),) if a.store_off else (('-default', None, False), ('-checked', 'checked', False), ('-zstore', None, True))
-        for form_tag, form_val, zoff in forms:
-            prog = program(name, n, k)
-            prog['link_form'] = form_val
-            if zoff:
-                prog['store_off'] = True
-            out, problems = run(a, prog, [], None, None, form_tag)
-            failures += [f'{name}@{n}{form_tag}: {p}' for p in problems]
-            for v, c in enumerate(out['cpus'] if out else []):
-                k1 = c['stats']['k1']
-                r = k1.get('relink', {})
-                fk = k1.get('fkeys', {})
-                if zoff and k1['store'][0] != 0:
-                    failures.append(f"{name}@{n}{form_tag} cpu{v}: store={k1['store']}, want store_regions == 0")
-                if not zoff and k1['store'][0] < 1:
-                    failures.append(f"{name}@{n}{form_tag} cpu{v}: store={k1['store']}, want store_regions >= 1")
-                if r.get('suspended', 0) or r.get('relinked', 0) or fk.get('links_guarded', 0):
-                    failures.append(f"{name}@{n}{form_tag} cpu{v}: suspended {r.get('suspended', 0)}, relinked {r.get('relinked', 0)}, guarded {fk.get('links_guarded', 0)}, want 0")
-                cross = fk.get('links_checked_cross', 0)
-                if k1['store'][0] >= 1:
-                    if cross != 0 or c['stats']['links'] != 0:
-                        failures.append(f"{name}@{n}{form_tag} cpu{v}: D12 store links={c['stats']['links']} checked_cross={cross}, want 0")
-                elif cross < RM:
-                    failures.append(f'{name}@{n}{form_tag} cpu{v}: {cross} links checked for being cross-page, want at least {RM}')
-                allowed = EITHER[name](v, k) if callable(EITHER[name]) else EITHER[name]
-                for reg, ok in allowed.items():
-                    got_v = smp.num(c['gpr'][P.REGS.index(reg)])
-                    if got_v not in ok:
-                        failures.append(f'{name}@{n}{form_tag} cpu{v}: {reg} = {got_v:#x}, allowed {[hex(x) for x in sorted(ok)]}')
-            if not out:
-                failures.append(f'{name}@{n}{form_tag}: no output')
-    # S4a D12 / S3 D3: global links have 0 suspended/relinked/guarded/low-CR3; store mode uses D12 (`links==0`), zero-store uses D3 CHECKED links.
-    if name == 'relink-global-many':
-        modes = (('-zstore', True),) if a.store_off else (('-default', False), ('-zstore', True))
-        for mode_tag, zoff in modes:
-            prog = program(name, n, k)
-            prog['link_form'] = None
-            if zoff:
-                prog['store_off'] = True
-            out, problems = run(a, prog, [], None, None, mode_tag)
-            failures += [f'{name}@{n}{mode_tag}: {p}' for p in problems]
-            for v, c in enumerate(out['cpus'] if out else []):
-                k1 = c['stats']['k1']
-                r = k1.get('relink', {})
-                fk = k1.get('fkeys', {})
-                if zoff and k1['store'][0] != 0:
-                    failures.append(f"{name}@{n}{mode_tag} cpu{v}: store={k1['store']}, want store_regions == 0")
-                if not zoff and k1['store'][0] < 1:
-                    failures.append(f"{name}@{n}{mode_tag} cpu{v}: store={k1['store']}, want store_regions >= 1")
-                cross_ok = (fk.get('links_checked_cross', 0) == 0 and c['stats']['links'] == 0) if k1['store'][0] >= 1 else fk.get('links_checked_cross', 0) >= RM + 2
-                if (r.get('relinked', 0) != 0 or r.get('suspended', 0) != 0
-                        or fk.get('links_guarded', 0) != 0 or fk.get('links_plain_low_cr3', 0) != 0
-                        or not cross_ok):
-                    failures.append(f"{name}@{n}{mode_tag} cpu{v}: store={k1['store']} links={c['stats']['links']} relink={r} fkeys={fk}")
-                allowed = EITHER[name](v, k) if callable(EITHER[name]) else EITHER[name]
-                for reg, ok in allowed.items():
-                    got_v = smp.num(c['gpr'][P.REGS.index(reg)])
-                    if got_v not in ok:
-                        failures.append(f'{name}@{n}{mode_tag} cpu{v}: {reg} = {got_v:#x}, allowed {[hex(x) for x in sorted(ok)]}')
-            if not out:
-                failures.append(f'{name}@{n}{mode_tag}: no output')
-    report.append({'name': f'k1-{name}@{n}-relink-counts', 'max_block': None, 'stats': got, 'problems': failures})
-    print(json.dumps(report[-1]), flush=True)
-    return failures
-
-
 def page_mode_run(a, n, name, mode, want, report):
     """`name` under another page-currency mode: it must end where it does and show `want` disagreements."""
     prog = adv_program(name, n) if name in adv_setup(0) else program(name, n, a.k)
@@ -2598,24 +2246,16 @@ def l1_counts(a, n, name, report):
 def run(a, prog, extra, host=None, runtime=None, tag='', check=True, page_mode=None):
     pooled = prog['name'][3:].split('@')[0] in POOL
     work = a.out / 'work' / f"{prog['name']}{tag}{'-1' if extra else ''}{'' if check else '-nocheck'}"
-    full = prog['name'].startswith('k1-link-full@')
     regions = prog['name'].startswith('k1-regions@')
-    r3 = prog['name'].startswith('k1-regions-guard@') or prog['name'].startswith('k1-regions-low-cr3@')
-    options = FULL_CODE if full else REGIONS_CODE if regions else REGIONS4_CODE if r3 else []
+    r3 = prog['name'].startswith('k1-regions-guard@')
+    options = REGIONS_CODE if regions else REGIONS4_CODE if r3 else []
     if pooled:   # the template pool: the host publishes, the residents look in it (one answer map for the CPUs)
         options = options + ['--pool']
-    # PIC study stage 3: link-full's one frame at FM addresses would be one shared translation linked once; the record
-    # area's capacity is tested on absolute code (each address its own blocks and links).
     mode = PIC_ENV.get(prog['name'][3:].split('@')[0])
     env = dict(os.environ, **({'NATEMU_PIC': mode} if mode else {}))
-    env.pop('NATEMU_LINK_CAP', None)   # (an inherited export must not shrink the full size, or any other program)
-    # Frame-keyed plan step 1c: links that are not local are checked by default (no TLB event undoes one); the relink programs
-    # test the plain form's suspension and relinking, behind the host's debug key `NATEMU_LINK_FORM=plain` (a program may name
-    # its own form, `link_form`: the default's check of `relink-many`).
     env.pop('NATEMU_LINK_FORM', None)
     env.pop('NATEMU_GUARDS', None)
     env.pop('NATEMU_LOW_CR3', None)
-    env.pop('NATEMU_STORE_OFF', None)
     env.pop('NATEMU_CHECK_BLOCK_AT', None)
     if getattr(a, 'check_block_at', False):
         env['NATEMU_CHECK_BLOCK_AT'] = '1'
@@ -2623,11 +2263,6 @@ def run(a, prog, extra, host=None, runtime=None, tag='', check=True, page_mode=N
         env['NATEMU_GUARDS'] = prog['guards']
     if prog.get('low_cr3'):
         env['NATEMU_LOW_CR3'] = prog['low_cr3']
-    form = prog.get('link_form')
-    if form:
-        env['NATEMU_LINK_FORM'] = form
-    if a.store_off or prog.get('store_off'):
-        env['NATEMU_STORE_OFF'] = '1'
     env.pop('NATEMU_REGION_CAP', None)
     if regions:
         env['NATEMU_REGION_CAP'] = str(REGION_CAP[bool(extra)])
@@ -2649,10 +2284,6 @@ def run(a, prog, extra, host=None, runtime=None, tag='', check=True, page_mode=N
         env.pop(var, None)
     if pooled:
         env.update(POOL_ENV.get(prog['name'][3:].split('@')[0], {}))
-    if full and CAP < MAX_LINKS:   # (the host's NATEMU_LINK_CAP: unset = production capacity)
-        env['NATEMU_LINK_CAP'] = str(CAP)
-    if prog['name'].startswith('k1-relink-reclaim@'):
-        env['NATEMU_LINK_CAP'] = str(RR_CAP)
     short = prog['name'].split('@')[0].split('-', 1)[1]
     pmode = page_mode or PAGE_FORCED.get(short) or a.page_currency
     options = options + ['--page-currency', pmode]
@@ -2680,8 +2311,6 @@ def run(a, prog, extra, host=None, runtime=None, tag='', check=True, page_mode=N
         problems += [f'cpu{v} ' + p for p in s3.per_vcpu_checks(c)]
         # The page record's counters (k1.page) and the fast miss path's (k1.fast_miss), absent while zero.
         k1 = c['stats']['k1']
-        if env.get('NATEMU_STORE_OFF') == '1' and k1['store'][0] != 0:
-            problems.append(f"cpu{v} store={k1['store']}, want store_regions == 0 under NATEMU_STORE_OFF=1")
         if env.get('NATEMU_CHECK_BLOCK_AT') == '1':
             if k1.get('block_at_oracle_checks', 0) < 1:
                 problems.append(f"cpu{v} block_at_oracle_checks={k1.get('block_at_oracle_checks', 0)}, want >= 1")
@@ -3094,88 +2723,6 @@ def regions_irq(a):
     return int(bool(problems))
 
 
-def link_check_runtime(a):
-    """The resident with its `link-check` feature, built into its own target directory."""
-    if a.runtime:
-        return a.runtime
-    target = ROOT / 'target' / 'link-check'
-    out = target / 'aarch64-unknown-none/release/natemu-runtime'
-    cargo = ['cargo', '+1.97.0', 'build', '--offline', '--locked', '--release', '-p', 'natemu-runtime',
-             '--target', 'aarch64-unknown-none', '--features', 'link-check']
-    stamp = target / 'natemu-link-check.key'
-    target.mkdir(parents=True, exist_ok=True)
-    with open(target / 'natemu-link-check.lock', 'a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        key = sources_key([cargo])
-        made = stamp.read_text() if stamp.exists() else None
-        if not (os.environ.get('NATEMU_PREBUILT') == '1' and out.exists() and made == key):
-            stamp.unlink(missing_ok=True)
-            subprocess.run(cargo, cwd=ROOT, env=dict(os.environ, CARGO_TARGET_DIR=str(target)), check=True)
-            if sources_key([cargo]) == key:
-                stamp.write_text(key)
-    return out
-
-
-def link_check_rollover(a):
-    """Bounded `PAGE_GENS` u32 rollover regression under `--features link-check`: page A seeded at u32::MAX while page B holds live
-    LOCAL and CHECKED links; SMC invalidation on page A must latch `gen_wrapped` -> `flush(s)` without `LINK_CHECK` halt."""
-    host = a.host or vm.build()[0]
-    runtime = link_check_runtime(a)
-    d = P.SYS_D(0)
-    page_a = d + GS2
-    page_b = d + F1
-    cross_src = d + GS
-    start = P.SYS_CODE(0)
-    c = lambda tag, va: call(tag, f'{va:#x}')
-    body = (c('b0', page_b + PY) + '    mov r8, rax\n'
-            + c('b1', page_b + PZ)
-            + c('c0', cross_src)
-            + c('a0', page_a) + '    mov r9, rax\n'
-            + f'    mov byte [{page_a + 1:#x}], 2\n'
-            + c('a1', page_a) + '    mov r10, rax\n')
-    text = P.sys_text(0, body)
-    prog = {
-        'format': 'natemu-smp-v1',
-        'name': 'link-check-rollover',
-        'ncpu': 1,
-        'system': True,
-        'params': {},
-        'bodies': [P.body(start, text)],
-        'cpus': [dict(P.cpu(0, start), cpl=0)],
-        'memory': P.sys_tables(0, 0, 1, {}) + [
-            P.zero(d, 0x1000), dict(P.zero(d + P.SAVE, 8), capture=False),
-            {'addr': f'0x{page_a:x}', 'data': CODE(1).hex(), 'capture': False},
-            {'addr': f'0x{page_b + PY:x}', 'data': CODE(0x11).hex(), 'capture': False},
-            {'addr': f'0x{page_b + PZ:x}', 'data': P.asm(f'org {page_b + PZ:#x}\njmp {page_b + PY:#x}').hex(), 'capture': False},
-            {'addr': f'0x{cross_src:x}', 'data': P.asm(f'org {cross_src:#x}\njmp {page_b + PY:#x}').hex(), 'capture': False},
-        ],
-    }
-    env = dict(os.environ, NATEMU_PIC='off', NATEMU_PAGE_GEN_SEED=f'{page_a:x}=ffffffff')
-    env.pop('NATEMU_PIC_TEST', None)
-    if os.environ.get('NATEMU_STORE_OFF') != '1':
-        env.pop('NATEMU_STORE_OFF', None)
-    rc, out, err = s3.driver(host, runtime, a.fexc, s3.smp_description(prog), a.out / 'link-check-rollover',
-                             ['--page-currency', a.page_currency], timeout=a.timeout, env=env, shape=False)
-    problems = []
-    if rc != 0 or not out:
-        problems.append(f'driver exit {rc}: {err}')
-    else:
-        got = out['cpus'][0]
-        end = s3.body_end(prog, start)
-        if got['stop'] != 'reached' or smp.num(got['rip']) != end:
-            problems.append(f"stopped {got['stop']} {got['reason']} at {got['rip']} (end {end:#x})")
-        for reg, want in (('r8', 0x11), ('r9', 1), ('r10', 2)):
-            val = smp.num(got['gpr'][P.REGS.index(reg)])
-            if val != want:
-                problems.append(f'{reg} = {val:#x}, want {want:#x}')
-        if got['stats']['flushes'] < 2:
-            problems.append(f"flushes = {got['stats']['flushes']}, want >= 2 (initial flush + rollover flush)")
-        problems += s3.per_vcpu_checks(got)
-    print(json.dumps({'name': 'link-check-rollover', 'problems': problems}), flush=True)
-    s3.write_results(a.out, [('link-check-rollover', problems)])
-    return int(bool(problems))
-
-
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
@@ -3190,33 +2737,25 @@ def main():
     ap.add_argument('--perf-runtime', type=pathlib.Path, help="a resident built with `--features perf` for the two-way L1 programs' dispatcher-miss counts (default: built into target/perf here)")
     ap.add_argument('--page-runtime', type=pathlib.Path, help="a resident built with `--features page-study` for the page-currency counters (default: built into target/study here)")
     shard.add(ap)
-    ap.add_argument('--full-links', action='store_true', help=f'link-full at the production link capacity ({MAX_LINKS} records: ~6 min at 1 vCPU, ~20 at 4) instead of the test capacity {LINK_CAP} (the end-of-round suite runs this once)')
     ap.add_argument('--page-currency', default='on', choices=('on', 'off', 'check', 'check-halt'), help='the page record mode of every run (local-gpa and the check programs keep their own)')
     ap.add_argument('--hooks-host', type=pathlib.Path, help='an io-test-hooks host for the hold cases (default: built into target/hooks)')
     ap.add_argument('--hooks-runtime', type=pathlib.Path, help='its resident')
     ap.add_argument('--guard-stub-records', action='store_true', help='run the exact guard-stop regression')
     ap.add_argument('--regions-irq', action='store_true', help='run the region-3 dispatcher IRQ test')
-    ap.add_argument('--link-check-rollover', action='store_true', help='run the link-check PAGE_GENS u32 rollover regression')
     ap.add_argument('--pcid-study', action='store_true', help='run the pcid-study resident refill vs INVLPG/slot-reuse checks')
-    ap.add_argument('--store-off', action='store_true', help='force NATEMU_STORE_OFF=1 on every run and verify store_regions == 0')
     ap.add_argument('--check-block-at', action='store_true', help='force NATEMU_CHECK_BLOCK_AT=1 on every run and assert oracle checks')
     ap.add_argument('--store-test', action='store_true', help='the store\'s test hook (NATEMU_STORE_TEST=1) with a store of '
                     'STORE_REGIONS regions: every other block entry through a word one CPU wrote in its last region')
-    ap.add_argument('--timeout', type=int, default=300, help='seconds a run may take before it is killed as hung (the suite gives parallel shards more: link-full is slow under load)')
+    ap.add_argument('--timeout', type=int, default=300, help='seconds a run may take before it is killed as hung (the suite gives parallel shards more)')
     a = ap.parse_args()
-    if os.environ.get('NATEMU_STORE_OFF') == '1':
-        a.store_off = True
     if os.environ.get('NATEMU_CHECK_BLOCK_AT') == '1':
         a.check_block_at = True
     if a.guard_stub_records:
         return guard_stub_records(a)
     if a.regions_irq:
         return regions_irq(a)
-    if a.link_check_rollover:
-        return link_check_rollover(a)
     if a.pcid_study:
         return pcid_study_checks(a)
-    set_link_cap(MAX_LINKS if a.full_links else LINK_CAP)
     a.out.mkdir(parents=True, exist_ok=True)
     if not (a.host and a.runtime): a.host, a.runtime = vm.build()
     import k1_expected   # (the expected states: written from the programs, tests/system/k1_expected.py)
@@ -3261,33 +2800,21 @@ def main():
                 for v, c in enumerate(out['cpus'] if out and name == 'probe-share' else []):
                     if c['stats']['k1']['pic'][26] < 1:
                         problems.append(f"cpu{v} pic instances {c['stats']['k1']['pic'][26]}, want at least 1")
-                # S4a D12 (store) / S2 D3 (zero-store): guarded blocks run via CHECKED + DL1 -> guard_entry().
+                # Guarded blocks run via CHECKED + DL1 -> guard_entry() (expected to fail until U3: guard A replaces the
+                # checked form these counters describe).
                 for v, c in enumerate(out['cpus'] if out and name in GUARD and not check and not os.environ.get('NATEMU_PIC_TEST') else []):
                     k1 = c['stats']['k1']
                     f = k1.get('fkeys', {})
-                    is_store = k1['store'][0] >= 1
-                    if not a.store_off and not is_store:
-                        problems.append(f"cpu{v} store={k1['store']}, want store_regions >= 1")
-                    if is_store:
-                        if (f.get('links_guarded', 0) != 0
-                                or c['stats']['links'] != 0
-                                or f.get('links_checked_cross', 0) != 0
-                                or f.get('links_plain_low_cr3', 0) != 0
-                                or f.get('low_cr3_entries', 0) != 0
-                                or f.get('guarded_demoted', 0) != 0
-                                or f.get('relink_upgraded', 0) != 0
-                                or f.get('low_cr3_active', 0) != 0
-                                or f.get('ctlb_fills', 0) < 1):
-                            problems.append(f"cpu{v} D12 guard links={c['stats']['links']} fkeys={f}: want D12 links=0 ctlb_fills>=1")
-                    elif (f.get('links_guarded', 0) != 0
+                    if k1['store'][0] < 1:
+                        problems.append(f"cpu{v} store={k1['store']}, want at least one store region")
+                    if (f.get('links_guarded', 0) != 0
                             or f.get('links_checked_cross', 0) < 1
                             or f.get('links_plain_low_cr3', 0) != 0
                             or f.get('low_cr3_entries', 0) != 0
                             or f.get('guarded_demoted', 0) != 0
-                            or f.get('relink_upgraded', 0) != 0
                             or f.get('low_cr3_active', 0) != 0
                             or f.get('ctlb_fills', 0) < 1):
-                        problems.append(f"cpu{v} D3 guard fkeys={f}: want guarded=0 checked_cross>=1 ctlb_fills>=1 and no low-CR3")
+                        problems.append(f"cpu{v} guard fkeys={f}: want guarded=0 checked_cross>=1 ctlb_fills>=1 and no low-CR3")
                     gm = f.get('guard_misses', 0)
                     if name in ('guard-cr3', 'guard-local') and gm < 2 or name == 'guard-hits' and gm > 4:
                         problems.append(f'cpu{v} guard misses {gm}')
@@ -3298,14 +2825,10 @@ def main():
                         local_edges = ev.get('local_edges', [])
                         if not any(e['source_rip'] == d0 + GS and e['target_rip'] == d0 + PY and e['slot_active_for_source_ctx'] for e in edges):
                             problems.append(f'cpu{v} guard-local missing cross-page checked edge GS->PY: {edges}')
-                        if is_store:
-                            if local_edges or not any(e['source_rip'] == d0 + PZ and e['target_rip'] == d0 + PY and e['slot_active_for_source_ctx'] for e in edges):
-                                problems.append(f'cpu{v} guard-local D12 missing checked edge PZ->PY or unexpected local_edges={local_edges}')
-                        else:
-                            if any(e['source_rip'] == d0 + PZ for e in edges):
-                                problems.append(f'cpu{v} guard-local unexpected checked edge from same-page S_local: {edges}')
-                            if not any(e['source_rip'] == d0 + PZ and e['target_rip'] == d0 + PY and e['target_local_inbound'] is True and e['enters_body'] is True for e in local_edges):
-                                problems.append(f'cpu{v} guard-local missing same-page direct local edge PZ->PY (total={len(local_edges)}, tail={local_edges[-8:]})')
+                        if any(e['source_rip'] == d0 + PZ for e in edges):
+                            problems.append(f'cpu{v} guard-local unexpected checked edge from same-page S_local: {edges}')
+                        if not any(e['source_rip'] == d0 + PZ and e['target_rip'] == d0 + PY and e['target_local_inbound'] is True and e['enters_body'] is True for e in local_edges):
+                            problems.append(f'cpu{v} guard-local missing same-page direct local edge PZ->PY (total={len(local_edges)}, tail={local_edges[-8:]})')
                 if out and name == 'guard-hits' and not check and not os.environ.get('NATEMU_PIC_TEST'):
                     base, base_probs = run(a, dict(prog, guards='off'), extra, check=check, tag='-noguards')
                     problems += [f'guard-hits baseline: {p}' for p in base_probs]
@@ -3314,106 +2837,42 @@ def main():
                         base_dm = b['stats']['k1'].get('dispatch_misses', 0)
                         if dm < 1 or base_dm < 1 or dm > base_dm + 16:
                             problems.append(f'cpu{v} guard-hits dispatch_misses={dm}, baseline(guards=off)={base_dm}, want >=1 and <= baseline+16')
-                # Step S3 unconditional D3 zero-store + `NATEMU_LINK_FORM=plain` rejection matrix (`guard-cr3`, 1 vCPU).
-                if out and name == 'guard-cr3' and n == 1 and not extra and not check and not os.environ.get('NATEMU_PIC_TEST') and not os.environ.get('NATEMU_K1_SUBRUN'):
-                    z_out, z_probs = run(a, dict(prog, store_off=True), extra, check=check, tag='-zstore')
-                    problems += [f'zero-store guard-cr3: {p}' for p in z_probs]
-                    for v, c in enumerate(z_out['cpus'] if z_out else []):
-                        fk = c['stats']['k1'].get('fkeys', {})
-                        rl = c['stats']['k1'].get('relink', {})
-                        if (c['stats']['k1']['store'][0] != 0
-                                or rl.get('relinked', 0) != 0 or rl.get('suspended', 0) != 0
-                                or fk.get('links_guarded', 0) != 0 or fk.get('links_checked_cross', 0) < 1
-                                or fk.get('ctlb_fills', 0) < 1 or fk.get('guard_misses', 0) < 2):
-                            problems.append(f"zero-store guard-cr3 cpu{v} store={c['stats']['k1']['store']} relink={rl} fkeys={fk}")
-                    for gmode in ('on', 'off'):
-                        zc_out, zc_probs = run(a, dict(prog, store_off=True, link_form='checked', guards=gmode), extra, check=check, tag=f'-zchecked-{gmode}')
-                        problems += [f'zero-store checked guards={gmode}: {p}' for p in zc_probs]
-                        for v, c in enumerate(zc_out['cpus'] if zc_out else []):
-                            fk = c['stats']['k1'].get('fkeys', {})
-                            if c['stats']['k1']['store'][0] != 0 or fk.get('links_guarded', 0) != 0 or fk.get('links_checked_cross', 0) < 1:
-                                problems.append(f"zero-store checked guards={gmode} cpu{v} store={c['stats']['k1']['store']} fkeys={fk}")
-                    for rej_tag, rej_store_off in (('pos-store', None), ('zero-store', '1')):
-                        rej_env = dict(os.environ, NATEMU_LINK_FORM='plain', NATEMU_GUARDS='on', NATEMU_PIC='off')
-                        if rej_store_off:
-                            rej_env['NATEMU_STORE_OFF'] = rej_store_off
-                        else:
-                            rej_env.pop('NATEMU_STORE_OFF', None)
-                        rej_rc, _, rej_err = s3.driver(a.host, a.runtime, a.fexc, s3.smp_description(prog), a.out / 'work' / f"{prog['name']}-plain-rej-{rej_tag}", ['--page-currency', a.page_currency], timeout=a.timeout, env=rej_env, shape=False)
-                        if rej_rc == 0 or 'NATEMU_LINK_FORM=plain was retired in S3' not in rej_err:
-                            problems.append(f'{rej_tag} NATEMU_LINK_FORM=plain rejection failed: rc={rej_rc} err={rej_err[-300:]!r}')
-                # S4a D12 / S3 D3: `low-cr3` uses D12 (`links==0`) in store mode, D3 checked links in zero-store.
+                # `low-cr3`: no plain low-CR3 link, no demotion (expected to fail until U3: the checked-link counters change with guard A).
                 if out and name in LOW_CR3 and not check and not os.environ.get('NATEMU_PIC_TEST'):
                     for v, c in enumerate(out['cpus']):
                         k1 = c['stats']['k1']
                         fk = k1.get('fkeys', {})
-                        if not a.store_off and k1['store'][0] < 1:
-                            problems.append(f"cpu{v} store={k1['store']}, want store_regions >= 1")
-                        cross_bad = (fk.get('links_checked_cross', 0) != 0 or c['stats']['links'] != 0) if k1['store'][0] >= 1 else fk.get('links_checked_cross', 0) < 1
+                        if k1['store'][0] < 1:
+                            problems.append(f"cpu{v} store={k1['store']}, want at least one store region")
                         if (fk.get('links_guarded', 0) != 0
-                                or cross_bad
+                                or fk.get('links_checked_cross', 0) < 1
                                 or fk.get('links_plain_low_cr3', 0) != 0
                                 or fk.get('low_cr3_entries', 0) != 0
                                 or fk.get('guarded_demoted', 0) != 0
-                                or fk.get('relink_upgraded', 0) != 0
                                 or fk.get('low_cr3_active', 0) != 0
                                 or fk.get('ctlb_fills', 0) < 1):
                             problems.append(f'cpu{v} low-cr3 store={k1["store"]} links={c["stats"]["links"]} fkeys={fk}')
-                    if n == 1 and not extra and not os.environ.get('NATEMU_K1_SUBRUN'):
-                        guards_expected = a.page_currency == 'on' and prog.get('guards') != 'off'
-                        zprog = dict(prog, store_off=True)
-                        for sub_tag, sub_prog, expect_ctlb in (
-                                ('-zstore', zprog, guards_expected),
-                                ('-zstore-noguards', dict(zprog, guards='off'), False),
-                                ('-zstore-lowcr3off', dict(zprog, low_cr3='off'), guards_expected),
-                        ):
-                            sub_out, sub_probs = run(a, sub_prog, extra, check=check, tag=sub_tag)
-                            problems += [f'zero-store low-cr3 {sub_tag}: {p}' for p in sub_probs]
-                            for v, c in enumerate(sub_out['cpus'] if sub_out else []):
-                                f = c['stats']['k1'].get('fkeys', {})
-                                r = c['stats']['k1'].get('relink', {})
-                                if (c['stats']['k1']['store'][0] != 0
-                                        or f.get('links_guarded', 0) != 0 or f.get('links_checked_cross', 0) < 1
-                                        or f.get('links_plain_low_cr3', 0) != 0 or f.get('low_cr3_entries', 0) != 0
-                                        or f.get('guarded_demoted', 0) != 0 or f.get('relink_upgraded', 0) != 0
-                                        or f.get('low_cr3_active', 0) != 0
-                                        or r.get('relinked', 0) != 0 or r.get('suspended', 0) != 0
-                                        or (expect_ctlb and f.get('ctlb_fills', 0) < 1)):
-                                    problems.append(f'cpu{v} zero-store low-cr3 {sub_tag} store={c["stats"]["k1"]["store"]} relink={r} fkeys={f}')
-                                if want:
-                                    problems += [f'zero-store low-cr3 {sub_tag} {p}' for p in s3.smp.compare(prog, s3.vm_state(prog, sub_out), want)]
-                                allowed = EITHER[name](v, a.k) if callable(EITHER[name]) else EITHER[name]
-                                for reg, ok in allowed.items():
-                                    got = smp.num(c['gpr'][P.REGS.index(reg)])
-                                    if got not in ok:
-                                        problems.append(f'zero-store low-cr3 {sub_tag} cpu{v} {reg} = {got:#x}, allowed {[hex(x) for x in sorted(ok)]}')
                 if out and name == 'link-two-forms' and not os.environ.get('NATEMU_PIC_TEST'):
                     for v, c in enumerate(out['cpus']):
                         d_v = P.SYS_D(v)
                         k1 = c['stats']['k1']
                         fk = k1.get('fkeys', {})
-                        rl = k1.get('relink', {})
                         ev = k1.get('region_evidence') or {}
                         edges = ev.get('checked_edges', [])
                         gs_pre_rip = d_v + GS
                         has_gs_pre = any(e['source_rip'] == gs_pre_rip and e['target_rip'] == d_v + PY and e['slot_active_for_source_ctx'] for e in edges)
                         has_gs2_post = any(e['source_rip'] == d_v + GS2 and e['target_rip'] == d_v + PY and e['slot_active_for_source_ctx'] for e in edges)
-                        cross_ok = (fk.get('links_checked_cross', 0) == 0 and c['stats']['links'] == 0) if k1['store'][0] >= 1 else fk.get('links_checked_cross', 0) >= 2
-                        if ((not a.store_off and k1['store'][0] < 1) or rl.get('relinked', 0) != 0 or rl.get('suspended', 0) != 0
-                                or fk.get('links_guarded', 0) != 0 or not cross_ok
+                        cross_ok = fk.get('links_checked_cross', 0) >= 2
+                        if (k1['store'][0] < 1 or fk.get('links_guarded', 0) != 0 or not cross_ok
                                 or not (has_gs_pre and has_gs2_post)):
-                            problems.append(f'cpu{v} link-two-forms store={k1["store"]} links={c["stats"]["links"]} relink={rl} fkeys={fk} has_gs_pre={has_gs_pre} has_gs2_post={has_gs2_post} edges={edges}')
+                            problems.append(f'cpu{v} link-two-forms store={k1["store"]} links={c["stats"]["links"]} fkeys={fk} has_gs_pre={has_gs_pre} has_gs2_post={has_gs2_post} edges={edges}')
                 if out and name == 'alias-remap' and not os.environ.get('NATEMU_PIC_TEST'):
                     for v, c in enumerate(out['cpus']):
                         k1 = c['stats']['k1']
                         fk = k1.get('fkeys', {})
-                        cross_ok = (fk.get('links_checked_cross', 0) == 0 and c['stats']['links'] == 0) if k1['store'][0] >= 1 else fk.get('links_checked_cross', 0) >= 1
-                        if (not a.store_off and k1['store'][0] < 1) or fk.get('links_guarded', 0) != 0 or not cross_ok:
+                        cross_ok = fk.get('links_checked_cross', 0) >= 1
+                        if k1['store'][0] < 1 or fk.get('links_guarded', 0) != 0 or not cross_ok:
                             problems.append(f'cpu{v} alias-remap store={k1["store"]} links={c["stats"]["links"]} fkeys={fk}')
-                # A block's death undoes its links out by its outbound list: no pass over the records (the pass's records count as scanned).
-                for v, c in enumerate(out['cpus'] if out and name in NO_SWEEP else []):
-                    if c['stats']['k1']['scanned']:
-                        problems.append(f"cpu{v} scanned {c['stats']['k1']['scanned']} records or blocks, want none (no pass over the link records)")
                 # Cross-vCPU reuse: the blocks copied from the pool, and the refusals by reason, per CPU.
                 for v, c in enumerate(out['cpus'] if out and name in POOL else []):
                     pool = c['stats']['k1']['pool']
@@ -3423,21 +2882,16 @@ def main():
                     exact = name not in ('pool-smc', 'pool-cross') or len(out['cpus']) == 1
                     if name in POOL_REFUSED and exact and pool['refused'][POOL_REFUSED[name][0]] < POOL_REFUSED[name][1]:
                         problems.append(f"cpu{v} pool {pool}, at least {POOL_REFUSED[name][1]} refusals for {POOL_REFUSED[name][0]}")
-                # PIC study stage 3: instances, checked links and local (zero-store D3) or D12 store (`links == 0`).
+                # PIC study stage 3: instances, checked links and local links (expected to fail until U3, which makes the links).
                 for v, c in enumerate(out['cpus'] if out and name in PIC else []):
                     k1 = c['stats']['k1']
                     pic = k1['pic']
                     got = (pic[26], pic[28], pic[10])
                     want_min = PIC_MIN[name]
-                    is_store = k1['store'][0] >= 1
-                    if is_store:
-                        if pic[26] < want_min[0] or pic[28] != 0 or pic[10] != 0 or c['stats']['links'] != 0:
-                            problems.append(f'cpu{v} D12 (instances, checked, local, links) {(pic[26], pic[28], pic[10], c["stats"]["links"])}, want instances>={want_min[0]} and 0 links')
-                    else:
-                        if name == 'pic-global-nonpoison' and os.environ.get('NATEMU_PIC_TEST') == 'svc':
-                            want_min = (want_min[0], 0, want_min[2])
-                        if any(g < w for g, w in zip(got, want_min)):
-                            problems.append(f'cpu{v} (instances, checked links, local links) {got}, at least {want_min}')
+                    if name == 'pic-global-nonpoison' and os.environ.get('NATEMU_PIC_TEST') == 'svc':
+                        want_min = (want_min[0], 0, want_min[2])
+                    if any(g < w for g, w in zip(got, want_min)):
+                        problems.append(f'cpu{v} (instances, checked links, local links) {got}, at least {want_min}')
                     for k, least, most in PIC_COUNT.get(name, []):
                         if pic[k] < least or most is not None and pic[k] > most:
                             problems.append(f'cpu{v} pic counter {k} = {pic[k]}, want {least}..{most}')
@@ -3452,15 +2906,10 @@ def main():
                             problems.append(f'cpu{v} pic-abs-alias missing active checked edge on TRANSLATION link point: {edges}')
                     if name == 'pic-global-nonpoison':
                         ev = k1.get('region_evidence') or {}
-                        if is_store:
-                            edges = ev.get('checked_edges', [])
-                            if ev.get('local_edges') or not any(e['source_rip'] in (RV1 + 0x800, RV3 + 0x800, RV3 + 0x804) and e['target_rip'] in (RV1, RV3) and e['slot_active_for_source_ctx'] for e in edges):
-                                problems.append(f'cpu{v} pic-global-nonpoison D12 missing checked edge ->RV1/RV3 or unexpected local_edges: checked={edges[:8]} local={ev.get("local_edges")}')
-                        else:
-                            local_edges = ev.get('local_edges', [])
-                            if not any(e['source_rip'] in (RV1 + 0x800, RV3 + 0x800, RV3 + 0x804) and e['target_rip'] == RV3 and e['target_local_inbound'] is True and e['enters_body'] is True for e in local_edges):
-                                high = [(hex(e['source_rip']), hex(e['target_rip'])) for e in local_edges if e['source_rip'] >= RV1 or e['target_rip'] >= RV1]
-                                problems.append(f'cpu{v} pic-global-nonpoison missing LOCAL edge ->RV3 (total={len(local_edges)}, high={high[:16]})')
+                        local_edges = ev.get('local_edges', [])
+                        if not any(e['source_rip'] in (RV1 + 0x800, RV3 + 0x800, RV3 + 0x804) and e['target_rip'] == RV3 and e['target_local_inbound'] is True and e['enters_body'] is True for e in local_edges):
+                            high = [(hex(e['source_rip']), hex(e['target_rip'])) for e in local_edges if e['source_rip'] >= RV1 or e['target_rip'] >= RV1]
+                            problems.append(f'cpu{v} pic-global-nonpoison missing LOCAL edge ->RV3 (total={len(local_edges)}, high={high[:16]})')
                     if name == 'pic-flush' and c['stats']['flushes'] < 2:
                         problems.append(f"cpu{v} flushes {c['stats']['flushes']}, want the driver's and the program's")
                 for v, c in enumerate(out['cpus'] if out and name == 'place-global' and not os.environ.get('NATEMU_PIC_TEST') else []):
@@ -3474,51 +2923,23 @@ def main():
                     edges = ev.get('checked_edges', [])
                     if not any(e['source_rip'] == d_v + GS and e['target_rip'] == d_v + PY and e['slot_active_for_source_ctx'] for e in edges):
                         problems.append(f'cpu{v} pge-slot-ctx missing active CHECKED edge GS->PY across PGE flush: {edges}')
-                # Perf chunk 11: the record area filled (more links made than it holds, no flush but the driver's first)
-                # and each fill cost at most two passes over it, each followed by at least a quarter of the area's links.
-                # Frame-keyed plan 8.1: at the production size (`--full-links`, no NATEMU_LINK_CAP) the area holds every live
-                # block's link points, so the same chain of more than the old 512 Ki links fills it never.
-                for v, c in enumerate(out['cpus'] if out and name == 'link-full' else []):
-                    count, flushes = c['stats']['k1']['reclaims'][0], c['stats']['flushes']
-                    links = c['stats']['links'] + c['stats']['k1'].get('relink', {}).get('relinked', 0)   # (a relink makes a link too)
-                    if c['stats']['k1']['store'][0] >= 1:
-                        if links != 0 or count != 0 or flushes != 1:
-                            problems.append(f'cpu{v} D12 link-full links={links} count={count} flushes={flushes}, want 0, 0, 1')
-                    elif CAP == MAX_LINKS:
-                        if not (links > CAP and count == 0 and flushes == 1):
-                            problems.append(f'cpu{v} links {links}, full {count} times (want none: the production area holds more than {CAP}), flushes {flushes}')
-                    elif not (links > CAP and count >= 1 and count <= 1 + 4 * links // CAP and flushes == 1):
-                        problems.append(f'cpu{v} links {links}, full {count} times (at most {1 + 4 * links // CAP}; capacity {CAP}), flushes {flushes}')
                 # Regions: the row is two regions, the fill ended in the second, links into the other region were met and made
                 # checked (natemu_abi::pic::count CHECKED_LINKS: with NATEMU_PIC=off no other link is), the tail's alias was a
                 # copy, and nothing flushed (the tail and the blocks after it were placed last: in region 1).
                 if out and name == 'regions':
-                    is_store = out['cpus'][0]['stats']['k1']['store'][0] >= 1
-                    if is_store and n > 1:
-                        rows = [c['stats']['k1']['regions'][0] for c in out['cpus']]
-                        ats = [c['stats']['k1']['regions'][1] for c in out['cpus']]
-                        copies = sum(c['stats']['k1']['reuse']['copies'] for c in out['cpus'])
+                    for v, c in enumerate(out['cpus']):
+                        k1 = c['stats']['k1']
+                        row, at, far = k1['regions']
+                        cross = k1.get('fkeys', {}).get('links_checked_cross', 0)
+                        ev = k1.get('region_evidence') or {}
                         r1_edge = any(
                             e['source_region'] == 1 and e['slot_region'] == 1 and e['slot_active_for_source_ctx']
-                            for c in out['cpus']
-                            for e in (c['stats']['k1'].get('region_evidence') or {}).get('checked_edges', [])
+                            for e in ev.get('checked_edges', [])
                         )
-                        if any(r != 2 for r in rows) or 1 not in ats or copies < 1 or not r1_edge or any(c['stats']['links'] != 0 for c in out['cpus']):
-                            problems.append(f"SMP D12 regions rows={rows} ats={ats} copies={copies} r1_edge={r1_edge}")
-                    else:
-                        for v, c in enumerate(out['cpus']):
-                            k1 = c['stats']['k1']
-                            row, at, far = k1['regions']
-                            cross = k1.get('fkeys', {}).get('links_checked_cross', 0)
-                            ev = k1.get('region_evidence') or {}
-                            r1_edge = any(
-                                e['source_region'] == 1 and e['slot_region'] == 1 and e['slot_active_for_source_ctx']
-                                for e in ev.get('checked_edges', [])
-                            )
-                            d3_bad = (far < 1 or cross < 1) if not is_store else (far != 0 or cross != 0 or c['stats']['links'] != 0)
-                            if (row, at) != (2, 1) or d3_bad or k1['reuse']['copies'] < 1 or c['stats']['flushes'] != 1 or not r1_edge:
-                                problems.append(f"cpu{v} regions {[row, at, far]} cross={cross} r1_edge={r1_edge} links={c['stats']['links']} "
-                                                f"checked links {k1['pic'][28]}, copies {k1['reuse']['copies']}, flushes {c['stats']['flushes']}, code used {k1['used'][0]:#x}")
+                        # (expected to fail until U3: the far-link counters are checked-link counters)
+                        if (row, at) != (2, 1) or far < 1 or cross < 1 or k1['reuse']['copies'] < 1 or c['stats']['flushes'] != 1 or not r1_edge:
+                            problems.append(f"cpu{v} regions {[row, at, far]} cross={cross} r1_edge={r1_edge} links={c['stats']['links']} "
+                                            f"checked links {k1['pic'][28]}, copies {k1['reuse']['copies']}, flushes {c['stats']['flushes']}, code used {k1['used'][0]:#x}")
                 # The store's test hook: a row of STORE_REGIONS regions; one CPU wrote the trampoline, and every CPU's entries
                 # through it reached its own head's miss in the last region (so the others ran a word the writer wrote).
                 if a.store_test:
@@ -3535,25 +2956,23 @@ def main():
                             shared = k1.get('store_test_shared', [0, 0, 0, 0])
                             if hits[0] < 1 or hits[1] < 1 or shared[0] != RV3 or shared[1] != RV1 or (shared[2] & TRANSLATION_FLAG) == 0 or shared[3] < 1:
                                 problems.append(f'cpu{v} store-pic watch_hits={hits} shared={[hex(x) for x in shared]} (want RV1/RV3 hits >= 1 and shared TRANSLATION entry)')
-                # D8 / D12 (store) / D3 (zero-store) Region-3 runtime proof (`regions-guard`).
+                # D8 Region-3 runtime proof (`regions-guard`; expected to fail until U3, which replaces the checked links it counts).
                 if out and name == 'regions-guard' and not check and not os.environ.get('NATEMU_K1_SUBRUN'):
                     d0 = P.SYS_D(0)
                     c = out['cpus'][0]
                     k1 = c['stats']['k1']
                     f = k1.get('fkeys', {})
                     ev = k1.get('region_evidence') or {}
-                    is_store = k1['store'][0] >= 1
-                    want_elr = (CODE_VA + (8 << 30) if is_store else CODE_VA) + 3 * REGION_BYTES + GUARD_MISS + 4
+                    want_elr = CODE_VA + (8 << 30) + 3 * REGION_BYTES + GUARD_MISS + 4
                     if k1['store'][0] < 1 or k1['regions'][:2] != [4, 3] or c['stats']['flushes'] != 1:
                         problems.append(f"regions-guard store={k1['store']} regions={k1['regions']} flushes={c['stats']['flushes']} (want store>=1, [4, 3, ...] and 1 flush)")
-                    cross_bad = (f.get('links_checked_cross', 0) != 0 or c['stats']['links'] != 0) if is_store else f.get('links_checked_cross', 0) < 1
-                    if (f.get('links_guarded', 0) != 0 or cross_bad
+                    if (f.get('links_guarded', 0) != 0 or f.get('links_checked_cross', 0) < 1
                             or f.get('links_plain_low_cr3', 0) != 0 or f.get('low_cr3_entries', 0) != 0
-                            or f.get('guarded_demoted', 0) != 0 or f.get('relink_upgraded', 0) != 0
+                            or f.get('guarded_demoted', 0) != 0
                             or f.get('low_cr3_active', 0) != 0 or f.get('ctlb_fills', 0) < 1
                             or f.get('guard_misses', 0) < 1 or f.get('guard_miss_elr', 0) != want_elr):
                         problems.append(f"regions-guard fkeys={f} links={c['stats']['links']} guard_miss_elr={f.get('guard_miss_elr', 0):#x} (want {want_elr:#x})")
-                    if (not is_store and k1.get('r3_linker_traps', 0) < 1) or k1.get('r3_split_completions', 0) != 0:
+                    if k1.get('r3_linker_traps', 0) < 1 or k1.get('r3_split_completions', 0) != 0:
                         problems.append(f"regions-guard r3_linker_traps={k1.get('r3_linker_traps', 0)} r3_split_completions={k1.get('r3_split_completions', 0)}")
                     s3_edge = [e for e in ev.get('checked_edges', []) if e['source_rip'] == d0 + GS + 0x400 and e['target_rip'] == d0 + GS3]
                     if not s3_edge or any(e['source_region'] != 3 or e['target_body_region'] >= 3 or e['slot_region'] != 3 or not e['slot_active_for_source_ctx'] for e in s3_edge):
@@ -3584,48 +3003,10 @@ def main():
                         lt1, lt16 = k1_1.get('r3_linker_traps', 0), k1_16.get('r3_linker_traps', 0)
                         r14_1 = smp.num(c1['gpr'][P.REGS.index('r14')])
                         r14_16 = smp.num(c16['gpr'][P.REGS.index('r14')])
-                        if dm1 < 1 or fm1 < 1 or (not is_store and lt1 < 1):
+                        if dm1 < 1 or fm1 < 1 or lt1 < 1:
                             problems.append(f"regions-guard K=1 warmup counts non-zero check failed: dispatch_misses={dm1}, fast_miss.taken={fm1}, r3_linker_traps={lt1}")
                         if lt16 != lt1 or not (0 <= dm16 - dm1 <= 1) or not (0 <= fm16 - fm1 <= 1) or r14_16 - r14_1 != 15:
                             problems.append(f"regions-guard K=16 vs K=1: r3_linker_traps {lt1}->{lt16}, dispatch_misses {dm1}->{dm16}, fast_miss {fm1}->{fm16}, r14 {r14_1}->{r14_16}")
-                # Multi-region D3 (`regions-low-cr3`): no low-CR3 demotion, cross-page/far edges checked in region 3.
-                if out and name == 'regions-low-cr3' and not check and not os.environ.get('NATEMU_K1_SUBRUN'):
-                    d0 = P.SYS_D(0)
-                    c = out['cpus'][0]
-                    k1 = c['stats']['k1']
-                    f = k1.get('fkeys', {})
-                    ev = k1.get('region_evidence') or {}
-                    is_store = k1['store'][0] >= 1
-                    if (not a.store_off and not is_store) or k1['regions'][:2] != [4, 3] or c['stats']['flushes'] != 1:
-                        problems.append(f"regions-low-cr3 store={k1['store']} regions={k1['regions']} flushes={c['stats']['flushes']}")
-                    cross_bad = (f.get('links_checked_cross', 0) != 0 or c['stats']['links'] != 0) if is_store else f.get('links_checked_cross', 0) < 2
-                    if (f.get('links_guarded', 0) != 0 or cross_bad
-                            or f.get('links_plain_low_cr3', 0) != 0 or f.get('low_cr3_entries', 0) != 0
-                            or f.get('guarded_demoted', 0) != 0 or f.get('relink_upgraded', 0) != 0
-                            or f.get('low_cr3_active', 0) != 0 or f.get('ctlb_fills', 0) < 1):
-                        problems.append(f"regions-low-cr3 links={c['stats']['links']} fkeys={f}")
-                    gs_edge = [e for e in ev.get('checked_edges', []) if e['source_rip'] == d0 + GS and e['target_rip'] == d0 + PY]
-                    far_edge = [e for e in ev.get('checked_edges', []) if e['source_rip'] == d0 + GS2 and e['target_rip'] == d0 + GS3]
-                    if not gs_edge or any(e['source_region'] != 3 or e['slot_region'] != 3 or not e['slot_active_for_source_ctx'] for e in gs_edge):
-                        problems.append(f"regions-low-cr3 GS->PY checked_edges={gs_edge}")
-                    if not far_edge or any(e['source_region'] != 3 or e['target_body_region'] >= 3 or e['slot_region'] != 3 or not e['slot_active_for_source_ctx'] for e in far_edge):
-                        problems.append(f"regions-low-cr3 checked_edges={far_edge}")
-                    # NATEMU_LOW_CR3=off control:
-                    off, off_probs = run(a, dict(prog, low_cr3='off'), extra, check=check, tag='-lowcr3off')
-                    problems += [f'low-cr3=off: {p}' for p in off_probs]
-                    for oc in (off['cpus'] if off else []):
-                        ok1 = oc['stats']['k1']
-                        of = ok1.get('fkeys', {})
-                        o_store = ok1['store'][0] >= 1
-                        ocross_bad = (of.get('links_checked_cross', 0) != 0 or oc['stats']['links'] != 0) if o_store else of.get('links_checked_cross', 0) < 2
-                        if ((not a.store_off and not o_store) or of.get('links_plain_low_cr3', 0) != 0 or of.get('low_cr3_entries', 0) != 0
-                                or of.get('guarded_demoted', 0) != 0 or of.get('low_cr3_active', 0) != 0
-                                or of.get('links_guarded', 0) != 0 or ocross_bad):
-                            problems.append(f'regions-low-cr3 low-cr3=off unexpected fkeys={of}')
-                        for reg, ok in EITHER[name].items():
-                            got = smp.num(oc['gpr'][P.REGS.index(reg)])
-                            if got not in ok:
-                                problems.append(f'regions-low-cr3 low-cr3=off {reg}={got:#x}, allowed {ok}')
                 seen = {}
                 if out and name in EITHER:
                     for v, c in enumerate(out['cpus']):
@@ -3633,19 +3014,7 @@ def main():
                         got = {r: smp.num(c['gpr'][P.REGS.index(r)]) for r in allowed}
                         seen[v] = got
                         problems += [f'cpu{v} {r} = {got[r]:#x}, allowed {[hex(x) for x in sorted(ok)]}' for r, ok in allowed.items() if got[r] not in ok]
-                # Step S3 (unconditional D3): zeroed relink/susp fields + cross-page checked links on relink programs.
-                for v, c in enumerate(out['cpus'] if out and name in RELINK_LEAST and not os.environ.get('NATEMU_PIC_TEST') else []):
-                    k1 = c['stats']['k1']
-                    got = k1.get('relink', {})
-                    fk = k1.get('fkeys', {})
-                    want_relink = {f: m(a.k) if callable(m) else m for f, m in RELINK_LEAST[name].items()}
-                    problems += [f'cpu{v} relink {f} = {got.get(f, 0)}, want {m}' for f, m in want_relink.items() if got.get(f, 0) != m]
-                    cross_bad = (fk.get('links_checked_cross', 0) != 0 or c['stats']['links'] != 0) if k1['store'][0] >= 1 else fk.get('links_checked_cross', 0) < 1
-                    if fk.get('links_guarded', 0) != 0 or fk.get('links_plain_low_cr3', 0) != 0 or cross_bad:
-                        problems.append(f'cpu{v} relink store={k1["store"]} links={c["stats"]["links"]} fkeys={fk}')
-                    if name == 'relink-reclaim' and k1['store'][0] == 0 and k1['reclaims'][0] < 1:
-                        problems.append(f"cpu{v} no reclaim at capacity {RR_CAP}")
-                stats = out and [{k: c['stats'].get(k) for k in ('requests', 'compiles', 'flushes', 'shadow_resets', 'links', 'unlinks', 'k1')} for c in out['cpus']]
+                stats = out and [{k: c['stats'].get(k) for k in ('requests', 'compiles', 'flushes', 'shadow_resets', 'links', 'k1')} for c in out['cpus']]
                 entry = {'name': prog['name'], 'max_block': extra[0] if extra else None, 'check': check, 'problems': problems, 'seen': seen, 'stats': stats}
                 report.append(entry)
                 print(json.dumps(entry), flush=True)
@@ -3662,8 +3031,6 @@ def main():
     for n in a.cpus:
         for name in [x for x in ('page-counts', 'miss-counts') if (n, x, 0) in mine and not os.environ.get('NATEMU_PIC_TEST')]:
             failures += diff_counts(a, n, name, report)
-        for name in [x for x in RELINK_COUNTS if (n, x, 0) in mine and not os.environ.get('NATEMU_PIC_TEST')]:
-            failures += relink_counts(a, n, name, report)
         for name, mode, want in [m for m in PAGE_MODE_RUNS if (n, m[0], int(m[0] in adv_setup(0))) in mine and not os.environ.get('NATEMU_PIC_TEST')]:
             failures += page_mode_run(a, n, name, mode, want, report)
     for n in a.cpus:

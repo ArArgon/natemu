@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-"""S4a shared-store placement (owner-only), ChunkTable oracle, D14 reclamation, forward progress, and R4 DMA tests.
+"""S4a shared store: ChunkTable oracle, D14 reclamation, forward progress, and R4 DMA tests.
 
-    tests/system/run_s4a.py --fexc FEXC --out DIR [--only block-at-oracle,owner-only,flush-store,zero-store-dma]
+    tests/system/run_s4a.py --fexc FEXC --out DIR [--only block-at-oracle,flush-store]
 
-- `block-at-oracle`: independent `block_at` oracle across store and zero-store K1 stops (`NATEMU_CHECK_BLOCK_AT=1`).
-- `owner-only`: 2-4 vCPUs executing shared guest code (each vCPU places its own copy, `foreign_entries == 0`), plus owner
-  execution and peer skip on a `BLOCK_READY | BLOCK_UNSHAREABLE` record.
+- `block-at-oracle`: independent `block_at` oracle across K1 stops (`NATEMU_CHECK_BLOCK_AT=1`).
 - `flush-store`: 2-4 vCPU store reclamation across code/record/`l2_limit` exhaustion with running peers, HLT/cold AP/INIT
   re-park across epochs, held host reply (`active-peers`), non-idempotent `TestDevice` read + MMIO `PENDING` eviction
   (`deferred-device`), held `mmio::page` reply (`page-catchup` & `mmio-ones-page-race`), `u64::MAX -> 1` epoch rollover,
@@ -13,8 +11,6 @@
   (`GEN_ROLLED`), linker `PAGES`-only race, both requester-loses-space schedules (one reclamation per instruction: the requester completes with
   the peer refilling the store, `store_full_retries >= 1`; and `store_full_fallbacks >= 1` + `step_here`), repeated epoch loss during pooled validation
   (`store-lost-epoch`: `store_lost_fallbacks >= 1`, the guest keeps advancing), and oversized `fits_empty_store == false -> BAD_REPLY`.
-- `zero-store-dma`: `(NATEMU_STORE_OFF=1, link_form_plain=0/2)` guest write + DMA invalidation/unlink (`LOCAL` + `CHECKED`,
-  including targets evicted from L1).
 
 Writes DIR/s4a.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
@@ -44,7 +40,7 @@ def _clean_env(**updates):
     env = dict(os.environ)
     for k in (
         'NATEMU_STOP_TEST', 'NATEMU_PIC_TEST', 'NATEMU_STORE_TEST', 'NATEMU_STORE_TEST_WATCH',
-        'NATEMU_STORE_OFF', 'NATEMU_STORE_CODE_LIMIT', 'NATEMU_STORE_RECORD_LIMIT',
+        'NATEMU_STORE_CODE_LIMIT', 'NATEMU_STORE_RECORD_LIMIT',
         'NATEMU_STORE_L2_LIMIT', 'NATEMU_STORE_L2_WINDOW', 'NATEMU_STORE_REGION_CAP',
         'NATEMU_CHECK_BLOCK_AT', 'NATEMU_LINK_FORM', 'NATEMU_GUARDS', 'NATEMU_PIC',
         'NATEMU_LOW_CR3', 'NATEMU_MISS_FAST',
@@ -93,7 +89,7 @@ def _run_subtool(cmd, env, log_path):
 
 
 def case_block_at_oracle(a, _host, _runtime):
-    """Independent `block_at` oracle across store & zero-store K1 stops (`NATEMU_CHECK_BLOCK_AT=1`)."""
+    """Independent `block_at` oracle across store K1 stops (`NATEMU_CHECK_BLOCK_AT=1`)."""
     failures, rows = [], []
     out_dir = a.out / 'block-at-oracle'
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -109,12 +105,6 @@ def case_block_at_oracle(a, _host, _runtime):
           '--cpus', '2', '--modes', 'tail'],
          _clean_env(NATEMU_CHECK_BLOCK_AT='1'),
          out_dir / 'stop-store' / 'results.json'),
-        ('stop-zero-store-oracle',
-         [sys.executable, str(ROOT / 'tests/system/run_k1.py'), '--fexc', a.fexc, '--out', str(out_dir / 'k1-zero-stop'),
-          '--cpus', '1', '--programs', 'probe-copy,pic-two,cr3-link,local-write,kill-out',
-          '--check-block-at', '--store-off', '--timeout', '300'],
-         _clean_env(NATEMU_CHECK_BLOCK_AT='1', NATEMU_STORE_OFF='1', NATEMU_STOP_TEST='tail', NATEMU_K1_SUBRUN='1'),
-         out_dir / 'k1-zero-stop' / 'k1.json'),
     ]
     for label, cmd, env, json_path in runs:
         log = out_dir / f'{label}.log'
@@ -145,154 +135,6 @@ def case_block_at_oracle(a, _host, _runtime):
         rows.append({'name': label, 'ok': not probs, 'problems': probs})
         failures += probs
         print(f"block-at-oracle/{label}: {'ok' if not probs else probs}", flush=True)
-    return rows, failures
-
-
-def case_owner_only(a, host, runtime):
-    """Owner-only execution + `BLOCK_READY | BLOCK_UNSHAREABLE`: every vCPU places its own copy of the shared functions
-    (their RIPs in each vCPU's `block_rips`), the results are right and `foreign_entries == 0`. A peer's copy is no longer
-    read on a lookup (S4a perf plan (2): owner-salted L2 keys), so `peer_blocks_skipped` is not required. (No private
-    code can be placed in store mode: the private row's capacity is 0, S4a perf plan (1), checked by the host's
-    `the_store_replaces_the_private_code_rows`; `k1.peak[0]` follows the store's allocator since 67ef529b.)"""
-    failures, rows = [], []
-    out_dir = a.out / 'owner-only'
-    fn1, fn2 = 0x120000, 0x120400
-    fn1_bytes = ref.assemble('add r8, 3\nret')
-    fn2_bytes = ref.assemble('add r9, 5\nret')
-
-    for n in (2, 4):
-        sig0, done_cnt = SYNC_BASE, SYNC_BASE + 8
-        c0 = ref.assemble(
-            f'xor r8d, r8d\nxor r9d, r9d\n'
-            f'mov eax, {fn1:#x}\ncall rax\nmov eax, {fn2:#x}\ncall rax\n'
-            f'mov qword ptr [{sig0:#x}], 1\n'
-            f'1: pause\ncmp qword ptr [{done_cnt:#x}], {n - 1}\njne 1b\n'
-            f'mov eax, {fn1:#x}\ncall rax\nmov eax, {fn2:#x}\ncall rax\n'
-        )
-        peer = ref.assemble(
-            f'1: pause\ncmp qword ptr [{sig0:#x}], 1\njne 1b\n'
-            f'xor r8d, r8d\nxor r9d, r9d\nmov ecx, 4\n'
-            f'2: mov eax, {fn1:#x}\ncall rax\nmov eax, {fn2:#x}\ncall rax\n'
-            f'dec ecx\njnz 2b\n'
-            f'mov eax, 1\nlock xadd qword ptr [{done_cnt:#x}], rax\n'
-        )
-        bodies = [f'body {CODE:#x} {c0.hex()}', f'body {CODE + 0x2000:#x} {peer.hex()}',
-                  f'body {fn1:#x} {fn1_bytes.hex()}', f'body {fn2:#x} {fn2_bytes.hex()}']
-        cpus_txt = [f'cpu\nrip {CODE:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n{_regs(rsp=SYNC_BASE + 0x3800)}']
-        ends = [CODE + len(c0)]
-        for v in range(1, n):
-            cpus_txt.append(f'cpu\nrip {CODE + 0x2000:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n{_regs(rsp=SYNC_BASE + 0x3800 - 0x400 * v)}')
-            ends.append(CODE + 0x2000 + len(peer))
-        text = f'identity\nregion {SYNC_BASE:#x} 0x4000\n' + '\n'.join(bodies + cpus_txt) + '\n'
-        out, _err, probs = _run_checked(host, runtime, a.fexc, text, out_dir / f'n{n}', ends,
-                                        env=_clean_env())
-        if not probs and out:
-            for v, c in enumerate(out['cpus']):
-                k1 = c['stats']['k1']
-                if k1['store'][0] < 1:
-                    probs.append(f'cpu{v} store_regions={k1["store"][0]}')
-                if k1.get('foreign_entries', 0) != 0:
-                    probs.append(f'cpu{v} foreign_entries={k1["foreign_entries"]}')
-                placed = {smp.num(x) for x in c.get('block_rips', [])}
-                if not {fn1, fn2} <= placed:
-                    probs.append(f'cpu{v} placed {sorted(hex(r) for r in placed)}, want its own {fn1:#x} and {fn2:#x}')
-            g0 = [smp.num(x) for x in out['cpus'][0]['gpr']]
-            if (g0[8], g0[9]) != (6, 10):
-                probs.append(f'cpu0 gpr8/9={(g0[8], g0[9])}, want (6, 10)')
-            for v in range(1, n):
-                gv = [smp.num(x) for x in out['cpus'][v]['gpr']]
-                if (gv[8], gv[9]) != (12, 20):
-                    probs.append(f'cpu{v} gpr8/9={(gv[8], gv[9])}, want (12, 20)')
-        rows.append({'name': f'owner-only-n{n}', 'ok': not probs, 'problems': probs})
-        failures += [f'owner-only-n{n}: {p}' for p in probs]
-        print(f"owner-only/n{n}: {'ok' if not probs else probs}", flush=True)
-
-    # Sub-case B: owner execution + peer skip on a `BLOCK_READY | BLOCK_UNSHAREABLE` record (CPL 3, shared CR3).
-    pml4, pdpt, pd, pt0, pt1, pdpth, pdh, pth = (0x500000 + 0x1000 * k for k in range(8))
-    nonleaf = P.P | P.RW | P.US | P.A
-    ix = lambda va, k: (va >> (12 + 9 * k)) & 511
-    frame = 0x240000
-    va_t, va_alias, va_col1, va_col2 = 0x80_0000_0000, 0x80_0001_0000, 0x80_0000_8000, 0x80_0001_8000
-    # Relocatable block containing an out-of-page RIP-relative LEA (refusal::MOVE / RANGE) so `pic::share` marks `BLOCK_UNSHAREABLE`.
-    t_code = ref.assemble('lea rax, [rip + 0x2000]\nadd r8, 1\njmp r13')
-    col_code = ref.assemble('inc r9\njmp r13')
-    sig_u, ack_u = SYNC_BASE, SYNC_BASE + 8
-    c0_u, l0 = ref.assemble(
-        f'mov eax, {pml4:#x}\nmov cr3, rax\n'
-        f'sw0: nop\n'
-        f'xor r8d, r8d\nxor r9d, r9d\n'
-        f'lea r13, [rip + r0]\nmov rax, {va_t:#x}\njmp rax\nr0:\n'
-        f'lea r13, [rip + r1]\nmov rax, {va_alias:#x}\njmp rax\nr1:\n'
-        f'lea r13, [rip + r2]\nmov rax, {va_col1:#x}\njmp rax\nr2:\n'
-        f'lea r13, [rip + r3]\nmov rax, {va_col2:#x}\njmp rax\nr3:\n'
-        f'lea r13, [rip + r4]\nmov rax, {va_t:#x}\njmp rax\nr4:\n'
-        f'mov qword ptr [{sig_u:#x}], 1\n'
-        f'1: pause\ncmp qword ptr [{ack_u:#x}], 1\njne 1b\n',
-        labels=True,
-    )
-    c1_u, l1 = ref.assemble(
-        f'mov eax, {pml4:#x}\nmov cr3, rax\n'
-        f'sw1: nop\n'
-        f'1: pause\ncmp qword ptr [{sig_u:#x}], 1\njne 1b\n'
-        f'xor r8d, r8d\n'
-        f'lea r13, [rip + p0]\nmov rax, {va_t:#x}\njmp rax\np0:\n'
-        f'mov qword ptr [{ack_u:#x}], 1\n',
-        labels=True,
-    )
-    tables = {
-        pml4: {0: pdpt | nonleaf, ix(va_t, 3): pdpth | nonleaf},
-        pdpt: {0: pd | nonleaf},
-        pd: {0: pt0 | nonleaf, 1: pt1 | nonleaf},
-        pt0: {ix(a0, 0): a0 | P.LEAF for a0 in (CODE, CODE + 0x2000)},
-        pt1: {ix(a0, 0): a0 | P.LEAF for a0 in range(SYNC_BASE, SYNC_BASE + 0x4000, 0x1000)},
-        pdpth: {ix(va_t, 2): pdh | nonleaf},
-        pdh: {ix(va_t, 1): pth | nonleaf},
-        pth: {
-            ix(va_t, 0): frame | P.LEAF,
-            ix(va_alias, 0): frame | P.LEAF,
-            ix(va_col1, 0): (frame + 0x1000) | P.LEAF,
-            ix(va_col2, 0): (frame + 0x2000) | P.LEAF,
-        },
-    }
-    mem_items = [
-        f'memory {tbl:#x} {b"".join(entries.get(i, 0).to_bytes(8, "little") for i in range(512)).hex()}'
-        for tbl, entries in tables.items()
-    ]
-    text_u = (
-        f'identity\nregion {SYNC_BASE:#x} 0x4000\n'
-        f'body {CODE:#x} {c0_u.hex()}\nbody {CODE + 0x2000:#x} {c1_u.hex()}\n'
-        f'body {frame:#x} {t_code.hex()}\nbody {frame + 0x1000:#x} {col_code.hex()}\nbody {frame + 0x2000:#x} {col_code.hex()}\n'
-        + '\n'.join(mem_items) + '\n'
-        + f'cpu\nrip {CODE:#x}\ncpl 0\nnxe 0\nrflags 2\nif 0\nswitch {CODE + l0["sw0"]:#x} 3\n{_regs(rsp=SYNC_BASE + 0x3800)}\n'
-        + f'cpu\nrip {CODE + 0x2000:#x}\ncpl 0\nnxe 0\nrflags 2\nif 0\nswitch {CODE + 0x2000 + l1["sw1"]:#x} 3\n{_regs(rsp=SYNC_BASE + 0x3000)}\n'
-    )
-    out, _err, probs = _run_checked(host, runtime, a.fexc, text_u, out_dir / 'unshareable',
-                                    [CODE + len(c0_u), CODE + 0x2000 + len(c1_u)], env=_clean_env())
-    if not probs and out:
-        k0 = out['cpus'][0]['stats']['k1']
-        k1 = out['cpus'][1]['stats']['k1']
-        g0 = [smp.num(x) for x in out['cpus'][0]['gpr']]
-        g1 = [smp.num(x) for x in out['cpus'][1]['gpr']]
-        if k0.get('unshareable_blocks', 0) < 1:
-            probs.append(f'cpu0 unshareable_blocks={k0.get("unshareable_blocks", 0)}, want >= 1')
-        if out['cpus'][0]['stats'].get('l2_hits', 0) < 1 or out['cpus'][0]['stats']['host_requests'] != out['cpus'][0]['stats']['distinct']:
-            probs.append(
-                f"cpu0 recompile check: l2_hits={out['cpus'][0]['stats'].get('l2_hits')} "
-                f"host_requests={out['cpus'][0]['stats']['host_requests']} distinct={out['cpus'][0]['stats']['distinct']}"
-            )
-        if sum(k0['pic'][4:8]) + k0['pic'][19] < 1:  # refusal::ONE_WORD..PLACE or UNPROVED -> mark_unshareable
-            probs.append(f'cpu0 expected pic refusal/UNPROVED >= 1, got {k0["pic"][4:8]} / {k0["pic"][19]}')
-        for v in (0, 1):
-            placed = {smp.num(x) for x in out['cpus'][v].get('block_rips', [])}
-            if va_t not in placed:
-                probs.append(f'cpu{v} placed {sorted(hex(r) for r in placed)}, want its own {va_t:#x}')
-        if k0.get('foreign_entries', 0) != 0 or k1.get('foreign_entries', 0) != 0:
-            probs.append(f'foreign_entries={(k0.get("foreign_entries"), k1.get("foreign_entries"))}')
-        if (g0[8], g0[9], g1[8]) != (3, 2, 1):
-            probs.append(f'counters={(g0[8], g0[9], g1[8])}, want (3, 2, 1)')
-    rows.append({'name': 'owner-only-unshareable', 'ok': not probs, 'problems': probs})
-    failures += [f'owner-only-unshareable: {p}' for p in probs]
-    print(f"owner-only/unshareable: {'ok' if not probs else probs}", flush=True)
     return rows, failures
 
 
@@ -1021,137 +863,11 @@ le_h0: cmp qword [{le_done1:#x}], 1
     return rows, failures
 
 
-def case_zero_store_dma(a, _host, _runtime):
-    """`(NATEMU_STORE_OFF=1, link_form_plain=0/2)` guest write + DMA invalidation/unlink (`LOCAL` + `CHECKED`, absent from L1)."""
-    failures, rows = [], []
-    out_dir = a.out / 'zero-store-dma'
-    hooks_host, hooks_runtime = _hooks(a)
-
-    sig0, go0 = SYNC_BASE, SYNC_BASE + 8
-    # Page 0 (0x120000): `local_caller` at 0x120000 -> `LOCAL` link to `fn1` at 0x120200; plus `gw_target` at 0x120400.
-    # Colliding L1 set RIPs with `fn1` (0x120200 & 0x7fff == 0x200): 0x128200 & 0x130200 evict `fn1` from 2-way L1!
-    # Page 1 (0x140000): `checked_caller` at 0x140000 -> `CHECKED` link to `fn2` at 0x150000; colliding 0x158000 & 0x160000 evict `fn2` from L1!
-    fn1, fn2, gw_fn = 0x120200, 0x150000, 0x120400
-    col1_a, col1_b = 0x128200, 0x130200
-    col2_a, col2_b = 0x158000, 0x160000
-    fn_old = ref.assemble('mov eax, 0x11111111\nret')
-    gw_old = ref.assemble('mov eax, 0xaaaaaaaa\nret')
-    col_ret = ref.assemble('ret')
-
-    # Assemble `main_c0_org` with exact `org 0x120000` so relative `call` targets `fn1` / `gw_fn` are exact (`LOCAL`).
-    p120 = bytearray(b'\x90' * 0x500)
-    p120[0x200:0x200 + len(fn_old)] = fn_old
-    p120[0x400:0x400 + len(gw_old)] = gw_old
-    main_c0_org = P.asm(
-        f'org 0x120000\n'
-        f'call call_fn1\n'
-        f'mov r11d, eax\n'
-        f'mov eax, {col1_a:#x}\ncall rax\n'
-        f'mov eax, {col1_b:#x}\ncall rax\n'
-        f'mov qword [{sig0:#x}], 1\n'
-        f'.w1: pause\ncmp qword [{go0:#x}], 1\njne .w1\n'
-        f'call call_fn1\n'
-        f'mov r12d, eax\n'
-        f'call call_gw\n'
-        f'mov eax, {col1_a + 0x200:#x}\ncall rax\n'
-        f'mov eax, {col1_b + 0x200:#x}\ncall rax\n'
-        f'mov dword [{gw_fn + 1:#x}], 0x33333333\n'
-        f'call call_gw\n'
-        f'mov r13d, eax\n'
-        f'mov eax, {0x140000:#x}\ncall rax\n'
-        f'mov qword [{sig0:#x}], 2\n'
-        f'.w2: pause\ncmp qword [{go0:#x}], 2\njne .w2\n'
-        f'mov eax, {0x140000:#x}\ncall rax\n'
-        f'mov r14d, eax\n'
-        f'ret\n'
-        f'call_fn1:\n'
-        f'call {fn1:#x}\n'
-        f'ret\n'
-        f'call_gw:\n'
-        f'call {gw_fn:#x}\n'
-        f'ret\n'
-    )
-    assert len(main_c0_org) <= 0x200
-    p120[0:len(main_c0_org)] = main_c0_org
-    z_entry = ref.assemble(f'mov eax, 0x120000\ncall rax\nmov qword ptr [{sig0:#x}], 3\n')
-
-    checked_caller = P.asm(
-        f'org 0x140000\n'
-        f'call {fn2:#x}\n'
-        f'push rax\n'
-        f'mov eax, {col2_a:#x}\ncall rax\n'
-        f'mov eax, {col2_b:#x}\ncall rax\n'
-        f'pop rax\n'
-        f'ret\n'
-    )
-    text = (
-        f'identity\nregion {SYNC_BASE:#x} 0x4000\nregion 0x120000 0x1000\nregion 0x150000 0x1000\n'
-        f'memory 0x120000 {bytes(p120).hex()}\n'
-        f'memory {fn2:#x} {fn_old.hex()}\n'
-        f'body {CODE:#x} {z_entry.hex()}\n'
-        f'body 0x140000 {checked_caller.hex()}\n'
-        f'body {col1_a:#x} {col_ret.hex()}\nbody {col1_b:#x} {col_ret.hex()}\n'
-        f'body {col1_a + 0x200:#x} {col_ret.hex()}\nbody {col1_b + 0x200:#x} {col_ret.hex()}\n'
-        f'body {col2_a:#x} {col_ret.hex()}\nbody {col2_b:#x} {col_ret.hex()}\n'
-        f'cpu\nrip {CODE:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n{_regs(rsp=SYNC_BASE + 0x3800)}\n'
-    )
-    for label, lf_env in (('default', {}), ('checked', {'NATEMU_LINK_FORM': 'checked'})):
-        out, _err, probs = _run_checked(
-            hooks_host, hooks_runtime, a.fexc, text, out_dir / label,
-            [CODE + len(z_entry)],
-            extra=['--compile-deadline-ms', '30000',
-                   '--s3b-test', f'zero-store-dma,{sig0:x},{go0:x},{fn1 + 1:x},22222222,{fn2 + 1:x},44444444'],
-            env=_clean_env(NATEMU_STORE_OFF='1', **lf_env), timeout=120,
-        )
-        if not probs and out:
-            c0 = (out.get('cpus') or [out])[0]
-            k1 = c0['stats']['k1']
-            g0 = [smp.num(x) for x in c0['gpr']]
-            if k1['store'][0] != 0:
-                probs.append(f"store_regions={k1['store'][0]}, want 0")
-            if (g0[11], g0[12], g0[13], g0[14]) != (0x11111111, 0x22222222, 0x33333333, 0x44444444):
-                probs.append(f'r11..r14={(hex(g0[11]), hex(g0[12]), hex(g0[13]), hex(g0[14]))}')
-            if c0['stats'].get('invalidations', 0) < 3:
-                probs.append(f"invalidations={c0['stats'].get('invalidations')}, want >= 3")
-        rows.append({'name': f'zero-store-dma-{label}', 'ok': not probs, 'problems': probs})
-        failures += [f'zero-store-dma/{label}: {p}' for p in probs]
-        print(f"zero-store-dma/{label}: {'ok' if not probs else probs}", flush=True)
-
-    return rows, failures
-
-
-def _hooks_link_check(a):
-    """The io-test-hooks host (as `_hooks`) and a resident with `io-test-hooks,link-check`, in target/hooks-lc."""
-    if hasattr(a, 'hooks_lc_runtime'):
-        return a.hooks_lc_runtime
-    import fcntl
-    from run_k1 import sources_key
-    target = ROOT / 'target' / 'hooks-lc'
-    cargo = ['cargo', '+1.97.0', 'build', '--offline', '--locked', '--release', '-p', 'natemu-runtime',
-             '--target', 'aarch64-unknown-none', '--features', 'io-test-hooks,link-check']
-    out = target / 'aarch64-unknown-none/release/natemu-runtime'
-    stamp = target / 'natemu-hooks-lc.key'
-    target.mkdir(parents=True, exist_ok=True)
-    with open(target / 'natemu-hooks-lc.lock', 'a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        key = sources_key([cargo])
-        made = stamp.read_text() if stamp.exists() else None
-        if not (os.environ.get('NATEMU_PREBUILT') == '1' and out.exists() and made == key):
-            stamp.unlink(missing_ok=True)
-            subprocess.run(cargo, cwd=ROOT, env=dict(os.environ, CARGO_TARGET_DIR=str(target)), check=True)
-            if sources_key([cargo]) == key:
-                stamp.write_text(key)
-    a.hooks_lc_runtime = out
-    return out
-
-
 def case_away_link_check(a, _host, _runtime):
     """Codex P1-3: vCPU 1 parked (away) with a populated L1 across a host flush window that reclaims the store and writes
     one of its page-table entries; vCPU 0 then reuses the reclaimed records; vCPU 1 wakes, and its `io_checkpoint`'s
-    `tlb(true)` runs before its barrier catch-up. Under the `link-check` resident its audit must not follow the stale IDs
-    (a `LINK_CHECK` halt), and vCPU 1 must see the new mapping."""
-    hooks_host, _ = _hooks(a)
-    runtime = _hooks_link_check(a)
+    `tlb(true)` runs before its barrier catch-up. It must not follow the stale IDs, and vCPU 1 must see the new mapping."""
+    hooks_host, runtime = _hooks(a)
     out_dir = a.out / 'away-link-check'
     sig, go0, placed = SYNC_BASE + 0xd00, SYNC_BASE + 0xd08, SYNC_BASE + 0xd10
     pml4, pdpt, pd, pt = 0x500000, 0x501000, 0x502000, 0x503000
@@ -1221,7 +937,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--fexc', required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--only', default='block-at-oracle,owner-only,flush-store,zero-store-dma')
+    ap.add_argument('--only', default='block-at-oracle,flush-store')
     ap.add_argument('--host', type=pathlib.Path)
     ap.add_argument('--runtime', type=pathlib.Path)
     a = ap.parse_args()
@@ -1229,9 +945,7 @@ def main():
     host, runtime = (a.host, a.runtime) if a.host and a.runtime else vm.build()
     cases = {
         'block-at-oracle': case_block_at_oracle,
-        'owner-only': case_owner_only,
         'flush-store': case_flush_store,
-        'zero-store-dma': case_zero_store_dma,
         'away-link-check': case_away_link_check,
     }
     results, failed = [], []

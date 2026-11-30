@@ -165,7 +165,7 @@ def stop_fp(a, report):
 
 
 def stop_rep(a, report):
-    """D12's REP self-exit after another instruction (`mov ecx, N` then `rep lodsb`) is the production `svc #LINK`; a
+    """The REP self-exit after another instruction (`mov ecx, N` then `rep lodsb`) is the production `svc #LINK`; a
     ring there (the doorbell taken exactly as an IRQ, at the `svc` or after replaying the RIP move) must bank the REP's
     boundary: between iterations with RF, or after the last element the next instruction with RCX 0 (the second REP,
     RCX 1, ends in that first pass). Later passes loop in the block starting at the REP (its body branch), so each REP

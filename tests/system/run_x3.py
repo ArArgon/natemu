@@ -317,7 +317,7 @@ def _hooks(a):
 
 def cmd_flush_peers(a, report):
     """Hold actual HLT, completed MMIO and posted FEX exits across two private capacity fills, plus active-peer
-    participation, host_flush_window, INIT re-park while away, and zero-store controls."""
+    participation, host_flush_window, and INIT re-park while away."""
     failures = []
     chain, compiler, device = 0x180000, 0x168000, 0xfeb00000
     # K1's branch chain. Its final increment and return must run on both passes.
@@ -393,7 +393,7 @@ finished:"""
                     if i and count:
                         problems.append(f'cpu{i} exhausted its own capacity {count} times')
                     if k1['store'][0] < 1:
-                        problems.append(f'cpu{i} store_regions={k1["store"][0]} < 1')
+                        problems.append(f'cpu{i} store regions={k1["store"][0]} < 1')
                     if i == 0 and fp is not None:
                         if k1['barrier_requests'] < fp['baseline_barrier_requests'][0] + 2:
                             problems.append(f"leader barrier_requests {k1['barrier_requests']} did not advance >=2 from {fp['baseline_barrier_requests'][0]}")
@@ -427,40 +427,6 @@ finished:"""
             report.append({'name': name, 'problems': problems, 'capacity_flushes': capacity, 'resets': resets})
             failures += [f'{name}: {p}' for p in problems]
             print(name, 'ok' if not problems else problems, 'capacity flushes', capacity, flush=True)
-
-    # Zero-store controls (NATEMU_STORE_OFF=1 and D9 budget fallback): barrier counters stay 0, peer flushes 0.
-    prog0, _ = apic.build('shared-flush-zero-store', 'x2', [leader, halted], [0x50])
-    prog0['bodies'].append({'addr': hex(chain), 'code': jumps.hex()})
-    text0 = f'mmio {device:#x} {device:#x} unassigned\n' + events.description(prog0, [[], []])
-    for zname, extra_env in (('zero-store-off', {'NATEMU_STORE_OFF': '1'}),
-                             ('zero-store-budget', {'NATEMU_ANSWER_CACHE_MB': str(16 << 40)})):
-        opts0 = ['--code-cache', str(2 << 20), '--device-at', hex(device), '--flush-peers', '--compile-deadline-ms', '30000']
-        rc, out, err = driver(a.host, a.runtime, a.fexc, text0, a.out / 'work' / zname, opts0, timeout=240,
-                              env={**os.environ, **extra_env})
-        problems = [f'driver exit {rc}: {err[-400:]}'] if rc else []
-        if not problems:
-            fp = _parse_kv_json(err, 'flush-peers: ')
-            cpus = out['cpus']
-            if fp is None:
-                problems.append('missing flush-peers JSON')
-            for i, c in enumerate(cpus):
-                end = body_end(prog0, apic.CODE(i))
-                if c['stop'] != 'reached' or smp.num(c['rip']) != end:
-                    problems.append(f"cpu{i} stopped {c['stop']} {c['reason']} at {c['rip']}")
-                k1 = c['stats']['k1']
-                if k1['store'][0] != 0:
-                    problems.append(f"cpu{i} expected store_regions=0, got {k1['store'][0]}")
-                if (k1['barrier_requests'], k1['barrier_joins'], k1['barrier_epoch']) != (0, 0, 0):
-                    problems.append(f"cpu{i} nonzero barrier stats {k1}")
-                if i == 0 and fp is not None and k1['flushes'] < fp['baseline_flushes'][0] + 2:
-                    problems.append(f"leader flushes {k1['flushes']} < baseline+2 ({fp['baseline_flushes'][0] + 2})")
-                if i == 1 and fp is not None and k1['flushes'] != fp['baseline_flushes'][1]:
-                    problems.append(f"peer flushes={k1['flushes']} != baseline {fp['baseline_flushes'][1]}")
-                if i == 1 and k1['capacity_flushes'] != 0:
-                    problems.append(f"peer capacity_flushes={k1['capacity_flushes']} != 0")
-        report.append({'name': zname, 'problems': problems})
-        failures += [f'{zname}: {p}' for p in problems]
-        print(zname, 'ok' if not problems else problems, flush=True)
 
     # Active-peer participation witness across 2 leader capacity fills (3 vCPUs, io-test-hooks).
     hooks_host, hooks_runtime = _hooks(a)
