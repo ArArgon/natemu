@@ -195,8 +195,16 @@ resume_exception:
     ldr x9, ={resume_time}
     str x10, [x9]
 .endif
-    // (U6: `synced[v]` is the counter at this vCPU's last resident ENTRY, stored there (`cache::synced_enter`), so
-    // nothing is stored, and no barrier is owed, on the way back to generated code: see `cache::behind`.)
+    // U3, U6 (shared-code plan section 4): `synced[v]`, the counter at a moment this vCPU was in its resident: read
+    // here, before the `eret`, as `cache::synced_enter` reads it at the entry. A plain store with no barrier: a
+    // linker that misses it reads the entry's counter and only defers (`cache::synced_of`). Scratch registers only,
+    // before `mov sp`.
+    ldr x9, ={synced_ptr}
+    ldr x9, [x9]
+    cbz x9, 2f
+    mrs x10, cntvct_el0
+    str x10, [x9]
+2:
     mov x16, x0
     ldr x9, [x16, #{sp_offset}]
     msr sp_el0, x9

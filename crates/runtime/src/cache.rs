@@ -320,23 +320,25 @@ fn store_layout() -> area::store::Layout {
 pub fn store_epoch() -> u64 {
     unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).epoch) }.load(SeqCst)
 }
-/// U3 (shared-code plan section 4), U6: vCPU `v`'s `synced` word: the counter at its last entry into its resident
-/// from generated code ([`synced_enter`]), or all ones while it is away in a wait or a host exit ([`synced_away`]).
+/// U3 (shared-code plan section 4), U6: vCPU `v`'s `synced` word: the counter at a moment it was last known to be in
+/// its resident (read at each entry from generated code, [`synced_enter`], and again just before each `eret`, the
+/// gate's `resume_exception`), or all ones while it is away in a wait or a host exit ([`synced_away`]).
 ///
 /// The linker's rule ([`behind`]): a direct link into a block of stamp s is written only when every other vCPU's
 /// word is above s. Why that is the B2 rule (a vCPU follows a link into words only after a context synchronization
 /// event later than their synchronization):
 /// - **A counter e > s:** the vCPU read e inside its resident, after the block's synchronization completed, so every
-///   run of generated code it starts from then on begins with an `eret` later than s. A stale read gives an older
-///   entry's counter, which only defers.
+///   run of generated code it starts from then on begins with an `eret` later than s (the read before an `eret`
+///   too: the `eret` follows it). A stale read gives an older counter, which only defers.
 /// - **All ones:** the vCPU is away, or it is on its way back and its store of the counter ([`synced_back`]) is not
 ///   complete; that store is followed by `dsb ish` before anything else, so the linker's read, itself later than
 ///   s, precedes the barrier's end, and the `eret` comes after it.
 ///
 /// Before U6 the word was all ones for every stay in the resident and the counter at the `eret`: a store and a
 /// `dsb ish` on every trip's way out (review M3: without the barrier a linker could read a stale all-ones after the
-/// `eret`). Stamping the entry needs neither: one plain store a trip, and the barrier only on the return from a
-/// wait.
+/// `eret`). With no all-ones for a stay in the resident, the stores need no barrier: two plain stores a trip, and
+/// the barrier only on the return from a wait. (The entry's store alone would do; the exit's lets a link through as
+/// soon as a peer that was in its resident at the stamp leaves it, instead of at its next entry.)
 fn synced_of(v: usize) -> &'static AtomicU64 {
     unsafe { &*((area::store::LOOKUP_VA + area::store::synced_at(v)) as *const AtomicU64) }
 }
