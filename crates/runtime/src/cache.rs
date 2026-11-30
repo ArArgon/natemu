@@ -478,9 +478,16 @@ fn interp_block_by_id(id: u32) -> &'static Block {
     unsafe { &*interp_block_ptr_by_id(id) }
 }
 fn shared_table() -> natemu_abi::shared::Table<'static> {
-    let h = unsafe { &*store_header() };
-    let l2_slots = h.l2_slots as usize;
-    let window = (h.l2_window as usize).min(l2_slots);
+    // U6: the slot count and the probe window never change after the host's `prepare`: read once into `Control`, so a
+    // lookup does not load the header line that every publication writes (`l2_live`).
+    let (l2_slots, window) = {
+        let c = control();
+        if c.table_slots == 0 {
+            let h = unsafe { &*store_header() };
+            (c.table_slots, c.table_window) = (h.l2_slots, h.l2_window.min(h.l2_slots));
+        }
+        (c.table_slots as usize, c.table_window as usize)
+    };
     let slots = unsafe {
         core::slice::from_raw_parts((area::store::LOOKUP_VA + store_layout().l2_offset()) as *const AtomicU64, l2_slots)
     };
@@ -1275,6 +1282,10 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
             } else {
                 adopters.fetch_or(bit, SeqCst);
                 control().unified.adoptions += 1;
+                // U6: this vCPU's remap index learns a peer's block once, here, as it learns its own at publication.
+                if flags & (TRANSLATION | area::INTERPRETED | STEP) == 0 {
+                    remap_record(block_by_id(id), id);
+                }
             }
         }
         let pages_cap = pages();
@@ -1502,6 +1513,10 @@ pub fn lookup(
     // U2 (D11): a record compiled for an x87 guess whose test fired on this vCPU is passed over, so the probe reaches
     // the copy compiled without one.
     let mut mapped = |snap: &BlockSnapshot| if spec_admits(snap.spec, snap.rip) { mapped(snap) } else { Mapped::No };
+    // U6: the wrap latch is read once a lookup. What is found here is a hint: every caller admits it before use
+    // (`admit` reads the generations and then the latch, after this vCPU's marks), so a latch set during the probe is
+    // seen there. The latch's header line is one every direct link writes (`direct_links`).
+    let latch = gen_wrapped();
     let (found, remapped) = crate::cache_s1::find_executable(
         &shared_table(),
         block_by_id,
@@ -1509,7 +1524,7 @@ pub fn lookup(
         gpa0,
         context,
         page_gens(),
-        &gen_wrapped,
+        &|| latch,
         &mut mapped,
     )?;
     if remapped || (found.is_none() && count_remap && remap_check(rip, context, gpa0)) {
@@ -1522,7 +1537,9 @@ pub fn lookup(
     control().revalidated += 1;
     #[cfg(feature = "page-study")]
     crate::execution::page_study::block_end(b, matched_walked);
-    remap_record(b, id);
+    // U6: no `remap_record` here (54 ns of every hit for the diagnostic count `Control::remapped`): a block is
+    // recorded when this vCPU publishes it ([`publish`]'s winner) and when it first adopts a peer's ([`fill_l1`]).
+    let _ = id;
     Ok(Some((b, matched_walked)))
 }
 

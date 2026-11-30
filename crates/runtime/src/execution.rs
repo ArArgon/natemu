@@ -290,9 +290,7 @@ fn lookup_with_walks(
     };
     let va1 = (rip & !4095).wrapping_add(4096);
     cache::lookup(rip, context, gpa0, count_remap, &mut |snap| {
-        if !cache::gens_live_snap(snap) {
-            return cache::Mapped::No;
-        }
+        // (U6: `execute_match` has just found the candidate's generations live; no second read here.)
         let f1 = if snap.paddr2 == u64::MAX {
             cache::WALK_GLOBAL
         } else {
@@ -1374,9 +1372,7 @@ unsafe fn miss_fast(frame: &NativeFrame) {
     };
     let va1 = (rip & !4095).wrapping_add(4096);
     let lookup_res = cache::lookup(rip, context, gpa0, false, &mut |snap| {
-        if !cache::gens_live_snap(snap) {
-            return cache::Mapped::No;
-        }
+        // (U6: `execute_match` has just found the candidate's generations live; no second read here.)
         let f1 = if snap.paddr2 == u64::MAX {
             cache::WALK_GLOBAL
         } else {
