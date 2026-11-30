@@ -1,0 +1,749 @@
+{
+ "machine": "432FA525-1617-50CE-B8BD-4567A1583B57",
+ "runs": {
+  "20261130-014520-72d5": {
+   "run.json": {
+    "id": "20261130-014520-72d5",
+    "args": [
+     "tests/bench",
+     "-k",
+     "desktop-kde-browser-profile and not warm"
+    ],
+    "worktree": "~/natemu-ubase",
+    "started": 1796031920.420927
+   },
+   "result.json": {
+    "exit": 0,
+    "finished": 1796032268.0741608
+   },
+   "cases": {
+    "desktop-kde-browser-profile": {
+     "result.json": {
+      "name": "desktop-kde-browser-profile",
+      "emu": "natemu",
+      "vcpus": 4,
+      "phases": [
+       "idle",
+       "browsers",
+       "speedometer"
+      ],
+      "compile_cache": "off",
+      "pass": true,
+      "natemu": "f65a93df0887b54152040454407883050c857c196b12bcb15eb0308a01fa6041",
+      "runtime": "5ddeb99b8e83c6a0a9c7fa9087a9b66194b53d18209c8097da26e1a755282de9",
+      "boots": [
+       {
+        "boot": 1,
+        "seconds": 291.22,
+        "problems": [],
+        "speedometer": {
+         "score": 2.9981374462062726,
+         "score_text": "3.00 \u00b1 0.62 (21%)"
+        },
+        "analysis": {
+         "windows": [
+          {
+           "name": "boot",
+           "kind": "boot",
+           "seconds": 6.949
+          },
+          {
+           "name": "idle",
+           "kind": "idle",
+           "seconds": 20.08
+          },
+          {
+           "name": "app-chromium-1:start",
+           "kind": "start",
+           "seconds": 8.137
+          },
+          {
+           "name": "app-chromium-1:settle",
+           "kind": "settle",
+           "seconds": 9.593
+          },
+          {
+           "name": "app-chromium-1",
+           "kind": "app",
+           "seconds": 18.6
+          },
+          {
+           "name": "app-chromium-2:start",
+           "kind": "start",
+           "seconds": 3.911
+          },
+          {
+           "name": "app-chromium-2:settle",
+           "kind": "settle",
+           "seconds": 5.909
+          },
+          {
+           "name": "app-chromium-2",
+           "kind": "app",
+           "seconds": 10.78
+          },
+          {
+           "name": "app-firefox-1:start",
+           "kind": "start",
+           "seconds": 9.188
+          },
+          {
+           "name": "app-firefox-1:settle",
+           "kind": "settle",
+           "seconds": 23.442
+          },
+          {
+           "name": "app-firefox-1",
+           "kind": "app",
+           "seconds": 33.71
+          },
+          {
+           "name": "app-firefox-2:start",
+           "kind": "start",
+           "seconds": 4.588
+          },
+          {
+           "name": "app-firefox-2:settle",
+           "kind": "settle",
+           "seconds": 21.422
+          },
+          {
+           "name": "app-firefox-2",
+           "kind": "app",
+           "seconds": 27.02
+          },
+          {
+           "name": "app-chromium-3:start",
+           "kind": "start",
+           "seconds": 5.084
+          },
+          {
+           "name": "app-chromium-3:settle",
+           "kind": "settle",
+           "seconds": 90.436
+          },
+          {
+           "name": "app-chromium-3",
+           "kind": "app",
+           "seconds": 97.32
+          },
+          {
+           "name": "session:shell",
+           "kind": "session",
+           "seconds": 22.583
+          },
+          {
+           "name": "session:idle-ready",
+           "kind": "session",
+           "seconds": 27.51
+          }
+         ]
+        },
+        "perf": {
+         "vcpus": 4,
+         "cpu_ns": 524000687624,
+         "halted_ns": 634318559833,
+         "buckets": {
+          "guest": {
+           "ns": 171358582040,
+           "count": 229179043,
+           "share": 0.327
+          },
+          "host": {
+           "ns": 95746817374,
+           "count": 13004535,
+           "share": 0.1827
+          },
+          "pool": {
+           "ns": 44962138874,
+           "count": 26263229,
+           "share": 0.0858
+          },
+          "link": {
+           "ns": 37874247208,
+           "count": 61693606,
+           "share": 0.0723
+          },
+          "shadow": {
+           "ns": 33627833290,
+           "count": 42182972,
+           "share": 0.0642
+          },
+          "lookup": {
+           "ns": 23560447166,
+           "count": 320127828,
+           "share": 0.045
+          },
+          "miss": {
+           "ns": 22801265832,
+           "count": 123755728,
+           "share": 0.0435
+          },
+          "abort": {
+           "ns": 20220968207,
+           "count": 42168173,
+           "share": 0.0386
+          },
+          "place": {
+           "ns": 13624098958,
+           "count": 12291423,
+           "share": 0.026
+          },
+          "enter": {
+           "ns": 9681389748,
+           "count": 112390498,
+           "share": 0.0185
+          },
+          "relink": {
+           "ns": 8568074165,
+           "count": 16018421,
+           "share": 0.0164
+          },
+          "patch": {
+           "ns": 7480879499,
+           "count": 35214734,
+           "share": 0.0143
+          },
+          "system": {
+           "ns": 5405297915,
+           "count": 30718646,
+           "share": 0.0103
+          },
+          "reuse": {
+           "ns": 5376053873,
+           "count": 21855125,
+           "share": 0.0103
+          },
+          "fetch": {
+           "ns": 4444233583,
+           "count": 49178909,
+           "share": 0.0085
+          },
+          "tlb": {
+           "ns": 4414839290,
+           "count": 237090,
+           "share": 0.0084
+          },
+          "revalidate": {
+           "ns": 3042191791,
+           "count": 29355646,
+           "share": 0.0058
+          },
+          "delivery": {
+           "ns": 2971413666,
+           "count": 3369977,
+           "share": 0.0057
+          },
+          "mailbox": {
+           "ns": 2022714998,
+           "count": 3,
+           "share": 0.0039
+          },
+          "enter_copy": {
+           "ns": 1672313541,
+           "count": 103750750,
+           "share": 0.0032
+          },
+          "shootdown": {
+           "ns": 1521963166,
+           "count": 60473,
+           "share": 0.0029
+          },
+          "irq": {
+           "ns": 1230498248,
+           "count": 300751,
+           "share": 0.0023
+          },
+          "stop": {
+           "ns": 101381082,
+           "count": 84650,
+           "share": 0.0002
+          },
+          "helper": {
+           "ns": 71207165,
+           "count": 1167003,
+           "share": 0.0001
+          },
+          "l1": {
+           "ns": 28569748,
+           "count": 745,
+           "share": 0.0001
+          },
+          "start": {
+           "ns": 22654124,
+           "count": 0,
+           "share": 0.0
+          },
+          "division": {
+           "ns": 2194083,
+           "count": 9132,
+           "share": 0.0
+          }
+         },
+         "counters": {
+          "state.evictions": 0,
+          "state.shadow_resets": 2921,
+          "state.compiles": 2817990,
+          "state.disk_hits": 0,
+          "state.systems": 30718646,
+          "k1.page_faults": 2875098,
+          "k1.cr3_loads": 234214,
+          "k1.global_flushes": 2876,
+          "k1.kept_resets": 234213,
+          "k1.invlpgs": 1214028,
+          "k1.killed": 727017,
+          "k1.tlb_us": 4408003,
+          "k1.page_fault_us": 1132398,
+          "k1.invlpg_us": 1568592
+         }
+        }
+       }
+      ]
+     }
+    }
+   }
+  },
+  "20261129-191345-8b76": {
+   "run.json": {
+    "id": "20261129-191345-8b76",
+    "args": [
+     "tests/bench",
+     "-k",
+     "desktop-kde-browser-profile and not warm"
+    ],
+    "worktree": "~/natemu-p2-store",
+    "started": 1796008425.2196941
+   },
+   "result.json": {
+    "exit": 0,
+    "finished": 1796008897.836677
+   },
+   "cases": {
+    "desktop-kde-browser-profile": {
+     "result.json": {
+      "name": "desktop-kde-browser-profile",
+      "emu": "natemu",
+      "vcpus": 4,
+      "phases": [
+       "idle",
+       "browsers",
+       "speedometer"
+      ],
+      "compile_cache": "off",
+      "pass": true,
+      "natemu": "16c23b967343905912b78170621db625914e0bf7e95d1407b7677a7431f58648",
+      "runtime": "040464e4df14969211f1b251535ec04897cfdedd64976034c4eb594620735984",
+      "boots": [
+       {
+        "boot": 1,
+        "seconds": 420.52,
+        "problems": [],
+        "speedometer": {
+         "score": 1.3864301035824684,
+         "score_text": "1.39 \u00b1 0.44 (32%)"
+        },
+        "analysis": {
+         "windows": [
+          {
+           "name": "boot",
+           "kind": "boot",
+           "seconds": 7.922
+          },
+          {
+           "name": "idle",
+           "kind": "idle",
+           "seconds": 20.11
+          },
+          {
+           "name": "app-chromium-1:start",
+           "kind": "start",
+           "seconds": 8.786
+          },
+          {
+           "name": "app-chromium-1:settle",
+           "kind": "settle",
+           "seconds": 8.234
+          },
+          {
+           "name": "app-chromium-1",
+           "kind": "app",
+           "seconds": 18.22
+          },
+          {
+           "name": "app-chromium-2:start",
+           "kind": "start",
+           "seconds": 5.069
+          },
+          {
+           "name": "app-chromium-2:settle",
+           "kind": "settle",
+           "seconds": 11.671
+          },
+          {
+           "name": "app-chromium-2",
+           "kind": "app",
+           "seconds": 18.09
+          },
+          {
+           "name": "app-firefox-1:start",
+           "kind": "start",
+           "seconds": 11.875
+          },
+          {
+           "name": "app-firefox-1:settle",
+           "kind": "settle",
+           "seconds": 28.725
+          },
+          {
+           "name": "app-firefox-1",
+           "kind": "app",
+           "seconds": 42.03
+          },
+          {
+           "name": "app-firefox-2:start",
+           "kind": "start",
+           "seconds": 6.929
+          },
+          {
+           "name": "app-firefox-2:settle",
+           "kind": "settle",
+           "seconds": 24.151
+          },
+          {
+           "name": "app-firefox-2",
+           "kind": "app",
+           "seconds": 32.65
+          },
+          {
+           "name": "app-chromium-3:start",
+           "kind": "start",
+           "seconds": 8.325
+          },
+          {
+           "name": "app-chromium-3:settle",
+           "kind": "settle",
+           "seconds": 90.905
+          },
+          {
+           "name": "app-chromium-3",
+           "kind": "app",
+           "seconds": 101.82
+          },
+          {
+           "name": "session:shell",
+           "kind": "session",
+           "seconds": 27.513
+          },
+          {
+           "name": "session:idle-ready",
+           "kind": "session",
+           "seconds": 34.61
+          }
+         ]
+        },
+        "perf": {
+         "vcpus": 4,
+         "cpu_ns": 1166065000,
+         "halted_ns": 784229292873,
+         "buckets": {
+          "guest": {
+           "ns": 231545763416,
+           "count": 274515120,
+           "share": 198.5702
+          },
+          "shadow": {
+           "ns": 151822932999,
+           "count": 45308237,
+           "share": 130.2011
+          },
+          "host": {
+           "ns": 112496040957,
+           "count": 13220712,
+           "share": 96.4749
+          },
+          "lookup": {
+           "ns": 53196260374,
+           "count": 367754155,
+           "share": 45.6203
+          },
+          "irq": {
+           "ns": 53177644915,
+           "count": 381613,
+           "share": 45.6044
+          },
+          "pool": {
+           "ns": 52541137165,
+           "count": 27016854,
+           "share": 45.0585
+          },
+          "link": {
+           "ns": 48476612124,
+           "count": 58773714,
+           "share": 41.5728
+          },
+          "miss": {
+           "ns": 35582654832,
+           "count": 168783055,
+           "share": 30.5152
+          },
+          "place": {
+           "ns": 29902674040,
+           "count": 12476417,
+           "share": 25.6441
+          },
+          "abort": {
+           "ns": 28230801291,
+           "count": 45293737,
+           "share": 24.2103
+          },
+          "stop": {
+           "ns": 12566315165,
+           "count": 109234,
+           "share": 10.7767
+          },
+          "tlb": {
+           "ns": 10726875499,
+           "count": 262698,
+           "share": 9.1992
+          },
+          "enter": {
+           "ns": 10538410707,
+           "count": 115935760,
+           "share": 9.0376
+          },
+          "shootdown": {
+           "ns": 10426063583,
+           "count": 60158,
+           "share": 8.9412
+          },
+          "system": {
+           "ns": 9433304540,
+           "count": 33918727,
+           "share": 8.0899
+          },
+          "delivery": {
+           "ns": 8059338249,
+           "count": 3604111,
+           "share": 6.9116
+          },
+          "patch": {
+           "ns": 7713202790,
+           "count": 30097925,
+           "share": 6.6147
+          },
+          "revalidate": {
+           "ns": 7110364540,
+           "count": 141730263,
+           "share": 6.0977
+          },
+          "reuse": {
+           "ns": 6531866415,
+           "count": 23930390,
+           "share": 5.6016
+          },
+          "fetch": {
+           "ns": 5776478375,
+           "count": 52113536,
+           "share": 4.9538
+          },
+          "mailbox": {
+           "ns": 2236548041,
+           "count": 3,
+           "share": 1.918
+          },
+          "enter_copy": {
+           "ns": 1611058832,
+           "count": 106103864,
+           "share": 1.3816
+          },
+          "helper": {
+           "ns": 71696248,
+           "count": 1164569,
+           "share": 0.0615
+          },
+          "l1": {
+           "ns": 27651207,
+           "count": 776,
+           "share": 0.0237
+          },
+          "start": {
+           "ns": 3921082,
+           "count": 0,
+           "share": 0.0034
+          },
+          "division": {
+           "ns": 2258373,
+           "count": 9198,
+           "share": 0.0019
+          },
+          "relink": {
+           "ns": 0,
+           "count": 0,
+           "share": 0.0
+          }
+         },
+         "counters": {
+          "state.evictions": 0,
+          "state.shadow_resets": 3071,
+          "state.compiles": 3440560,
+          "state.disk_hits": 0,
+          "state.systems": 33918727,
+          "k1.page_faults": 2991421,
+          "k1.cr3_loads": 259720,
+          "k1.global_flushes": 2978,
+          "k1.kept_resets": 259720,
+          "k1.invlpgs": 1238790,
+          "k1.killed": 797484,
+          "k1.tlb_us": 10718874,
+          "k1.page_fault_us": 5814207,
+          "k1.invlpg_us": 4700174
+         }
+        }
+       }
+      ]
+     }
+    }
+   }
+  },
+  "20261127-152634-3439": {
+   "run.json": {
+    "id": "20261127-152634-3439",
+    "args": [
+     "--tier",
+     "bench",
+     "tests/bench/family.toml::bench/guest-locks",
+     "tests/bench/family.toml::bench/guest-sqlite",
+     "tests/bench/family.toml::bench/guest-build",
+     "tests/bench/family.toml::bench/guest-hackbench"
+    ],
+    "worktree": "~/natemu-m1-low-cr3",
+    "started": 1795821994.109052
+   },
+   "result.json": {
+    "exit": 0,
+    "finished": 1795822095.049653
+   },
+   "cases": {
+    "guest-build": {
+     "bench.jsonl": {
+      "name": "build",
+      "emu": "natemu",
+      "vcpus": 4,
+      "bench": "build",
+      "jobs": 4,
+      "reached": true,
+      "verified": true,
+      "wall_s": 3.501,
+      "wall2_s": 2.158,
+      "total_s": 8.342,
+      "rc": 0,
+      "contended": [],
+      "system_counts": {
+       "stack": 0,
+       "cold_exits": 45
+      },
+      "fp_traps": {
+       "traps": 0,
+       "steps": 0
+      }
+     }
+    },
+    "guest-hackbench": {
+     "bench.jsonl": {
+      "name": "hackbench",
+      "emu": "natemu",
+      "vcpus": 4,
+      "bench": "hackbench",
+      "jobs": 4,
+      "reached": true,
+      "verified": true,
+      "wall_s": 3.1,
+      "wall2_s": 3.587,
+      "total_s": 8.876,
+      "rc": 0,
+      "contended": [],
+      "system_counts": {
+       "stack": 0,
+       "cold_exits": 0
+      },
+      "fp_traps": {
+       "traps": 0,
+       "steps": 0
+      }
+     }
+    },
+    "guest-locks": {
+     "bench.jsonl": {
+      "name": "locks",
+      "emu": "natemu",
+      "vcpus": 4,
+      "bench": "locks",
+      "jobs": 4,
+      "reached": true,
+      "verified": true,
+      "wall_s": 5.545,
+      "wall2_s": 5.841,
+      "total_s": 13.581,
+      "rc": 0,
+      "contended": [],
+      "system_counts": {
+       "stack": 0,
+       "cold_exits": 0
+      },
+      "fp_traps": {
+       "traps": 0,
+       "steps": 0
+      }
+     }
+    }
+   }
+  },
+  "20261127-153100-7c60": {
+   "run.json": {
+    "id": "20261127-153100-7c60",
+    "args": [
+     "--tier",
+     "bench",
+     "tests/bench/family.toml::bench/guest-locks",
+     "tests/bench/family.toml::bench/guest-sqlite",
+     "tests/bench/family.toml::bench/guest-sqlite32",
+     "tests/bench/family.toml::bench/guest-luajit-interp",
+     "tests/bench/family.toml::bench/guest-startup32",
+     "tests/bench/family.toml::bench/guest-build"
+    ],
+    "worktree": "~/natemu-m1-low-cr3",
+    "started": 1795822260.455456
+   },
+   "result.json": {
+    "exit": 0,
+    "finished": 1795822345.433268
+   },
+   "cases": {
+    "guest-build": {
+     "bench.jsonl": {
+      "name": "build",
+      "emu": "natemu",
+      "vcpus": 1,
+      "bench": "build",
+      "jobs": 1,
+      "reached": true,
+      "verified": true,
+      "wall_s": 7.075,
+      "wall2_s": 5.522,
+      "total_s": 15.044,
+      "rc": 0,
+      "contended": [],
+      "system_counts": {
+       "stack": 0,
+       "cold_exits": 54
+      },
+      "fp_traps": {
+       "traps": 0,
+       "steps": 0
+      }
+     }
+    }
+   }
+  }
+ }
+}
