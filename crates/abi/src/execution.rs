@@ -43,7 +43,9 @@ use crate::{
 /// 51: U6 (docs/restructure/u6-locks.md): `Control::low_cr3_off`, `Control::low_cr3`; `Unified::low_cr3_entries`,
 /// `l1_direct_fills`.
 /// 52: `Unified::sys_current_misses`; [`cache::SYS_CURRENT`] 32.
-pub const MODE: u64 = 52;
+/// 53: U7 (docs/restructure/u7-compat.md): `Control::sys_regions`; a [`cache::Control::sys_current`] entry carries no
+/// INVLPG serial (INVLPG and #PF empty the entries of their 2 MiB region instead).
+pub const MODE: u64 = 53;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -2171,14 +2173,18 @@ pub mod cache {
         /// Why this vCPU's next cache reset comes: [`unified::RESETS`]' index + 1, or 0, the host's request (nothing
         /// named another: a full span names its own, in [`Control::full`]'s order); 0 again after each reset.
         pub reset_cause: u64,
-        /// U6: the system-call decodes `sys_fast` last validated ([`SYS_CURRENT`] entries, indexed by
-        /// [`sys_current_slot`]): `[RIP, code context, record id (0: empty), global (1) or not, TLB stamp, INVLPG
-        /// serial, drain serial, flush generation]`, the last four as they were when the decode was looked up and
-        /// admitted. The TLB stamp is `global_epoch` for a decode fetched through a global leaf (it outlives CR3 loads)
-        /// and `epoch` otherwise. An entry whose four stamps are the current ones is a decode in use under a
-        /// translation nothing has invalidated since: no flush, CR3 load (non-global), INVLPG, #PF or drain of this
-        /// vCPU's invalidations.
+        /// U6: the system-instruction decodes this vCPU last validated ([`SYS_CURRENT`] entries, indexed by
+        /// [`sys_current_slot`]): `[RIP, code context, record id (0: empty), global (1) or not, TLB stamp, 0,
+        /// drain serial, flush generation]`, the stamps as they were when the decode was looked up and admitted. The
+        /// TLB stamp is `global_epoch` for a decode fetched through a global leaf (it outlives CR3 loads) and `epoch`
+        /// otherwise. An entry whose three stamps are the current ones is a decode in use under a translation nothing
+        /// has invalidated since: no flush, CR3 load (non-global) or drain of this vCPU's invalidations, and (U7) no
+        /// INVLPG or #PF of its page, which empties the entries of the address's 2 MiB region (the page's own, and
+        /// those fetched through a large leaf over it: the L1's rule, `lin_covers`).
         pub sys_current: [[u64; 8]; SYS_CURRENT],
+        /// U7: a filter over the 2 MiB regions of [`Control::sys_current`]'s entries ([`sys_region_bit`]; a bit may
+        /// outlive its entry until the next scan), so an INVLPG or #PF elsewhere reads no entry.
+        pub sys_regions: u64,
         pub unified: Unified,
         /// U6 (docs/restructure/u6-locks.md): this vCPU's CR3 load rate ([`LowCr3`]). While it is low
         /// (`low_cr3.active`), the L1 entry of a user guarded block enters its body, listed and emptied as an
@@ -2312,6 +2318,11 @@ pub mod cache {
     pub const SYS_CURRENT: usize = 32;
     pub const fn sys_current_slot(rip: u64) -> usize {
         ((rip ^ rip >> 4 ^ rip >> 12) as usize) & (SYS_CURRENT - 1)
+    }
+    /// U7: the bit of `address`'s 2 MiB region in [`Control::sys_regions`].
+    pub const fn sys_region_bit(address: u64) -> u64 {
+        let r = address >> 21;
+        1 << ((r ^ r >> 6 ^ r >> 12 ^ r >> 18) & 63)
     }
     /// U2/U3's counters (docs/restructure/u2-u3-impl.md section 6), per vCPU; the host reports their sums under
     /// `unified`, every field always.

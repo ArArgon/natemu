@@ -1167,6 +1167,28 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
 /// task 4) walk and write guest memory and deliver their own faults, on `s` like the rest: a delivery is the resident's
 /// own work on the state it is handed, with no host exit. The only other accesses to the record while `s` lives are volatile reads
 /// of `State::vcpu` ([`cache`]'s `vcpu`, which nothing writes after the start).
+/// U7: the kinds [`sys_fast`] runs: the system calls' (SYSCALL, SYSRET, SYSENTER; INT n and IRET, M2 task 4) and the
+/// far transfers (JMP, CALL and RET far: a program that switches between 32-bit and 64-bit code makes two or more a
+/// call, bench `mixed-far-natemu`). The far transfers are IRET's kind of instruction: they read their pointer or
+/// frame and the descriptor through the resident's own walks, write CALL's frame and the accessed bit, and deliver
+/// their own faults on the record ([`segments`]: `far_transfer` and `far_return`, the function IRET runs through), with
+/// no host exit but a halt. What they leave for the boundary after them (a mode translated code cannot run, recorded
+/// for the interpreter in `State::debug`; refused compatibility segments; a new code context) is what IRET leaves, and
+/// [`sys_commit`] tests it the same way.
+#[inline(always)]
+fn sys_fast_kind(kind: u32) -> bool {
+    matches!(
+        kind,
+        system::SYSCALL
+            | system::SYSRET
+            | system::SYSENTER
+            | system::INT
+            | system::IRET
+            | system::JMP_FAR
+            | system::CALL_FAR
+            | system::RET_FAR
+    )
+}
 #[inline(never)] // its frame stays out of `returned` (the nested-entry stack bound); it holds no state copy
 unsafe fn sys_fast(frame: &NativeFrame, elr: u64) {
     // SAFETY: the record is this vCPU's (EL1-only); see the contract above.
@@ -1193,7 +1215,7 @@ unsafe fn sys_fast(frame: &NativeFrame, elr: u64) {
     crate::perf::leave(p);
     let Some((i, sys_pages)) = found
         .filter(|b| b.flags & cache::SYSTEM != 0)
-        .filter(|b| matches!(cache::system_of(b).kind, system::SYSCALL | system::SYSRET | system::SYSENTER | system::INT | system::IRET))
+        .filter(|b| sys_fast_kind(cache::system_of(b).kind))
         // (U2: a peer's decode of frames this vCPU has not marked goes the full way, which marks them.)
         .filter(|b| {
             if current.is_some() {
@@ -1263,6 +1285,8 @@ unsafe fn sys_commit(
             system::SYSRET => sce && s.cpu.cpl == 0 && (i.size != 8 || paging::canonical(s.cpu.gpr[1])),
             system::SYSENTER => msr_get(cpu::msr(cpu::MSR_SYSENTER_CS).unwrap()) & 0xfffc != 0,
             system::INT | system::IRET => true,
+            // (U7, [`sys_fast_kind`]: the far transfers make their own checks and deliver their own faults, as IRET.)
+            system::JMP_FAR | system::CALL_FAR | system::RET_FAR => true,
             _ => false,
         };
     if !commits {
@@ -1432,6 +1456,26 @@ unsafe fn miss_fast(frame: &NativeFrame) {
     let rip = frame.x[0];
     let context = s.cpu.code_context();
     cache::select_l1(context);
+    // U7: a system decode this vCPU validated and nothing has invalidated since ([`cache::sys_current`], as
+    // [`sys_fast`] uses it) runs with no page record, lookup or `admit` when it is one of `sys_fast`'s kinds: the
+    // kernel's IRET, reached by a computed exit at every return from an interrupt or an INT 0x80 system call (bench
+    // `guest-hackbench32-int80`: one a system call), and a far transfer a near RET returns to (bench
+    // `mixed-far-natemu`: three of its four). This boundary's checks above are the ones `sys_fast` makes before
+    // [`sys_commit`], which then treats every kind alike (M2 task 4 took IRET alone, the one kind seen here then).
+    // Any other kind is the full path's, as below.
+    {
+        let p = crate::perf::enter(crate::perf::LOOKUP);
+        let current = cache::sys_current(rip, context, s.generation)
+            .filter(|b| b.owner == s.vcpu as u32 || !debug_refuses(s, rip, b, true));
+        crate::perf::leave(p);
+        if let Some(b) = current {
+            let i = cache::system_of(b);
+            if sys_fast_kind(i.kind) {
+                unsafe { sys_commit(s, frame, rip, i, None, None) };
+            }
+            return decline_fast(fast_decline::SYSTEM);
+        }
+    }
     let (remapped, mut unknown) = (cache::control().remapped, false);
     let p = crate::perf::enter(crate::perf::LOOKUP);
     let Some((gpa0, flags0)) = page_record::answer(s, rip & !4095) else {
@@ -1473,9 +1517,16 @@ unsafe fn miss_fast(frame: &NativeFrame) {
         return decline_fast(if unknown { fast_decline::UNKNOWN } else { fast_decline::NO_BLOCK });
     };
     if target.flags & cache::SYSTEM != 0 {
-        // M2 task 4: a kept IRET runs from here in one pass ([`sys_commit`]); it returns only having declined.
+        // M2 task 4: a kept IRET (U7: any of [`sys_fast_kind`]) runs from here in one pass ([`sys_commit`]); it returns
+        // only having declined.
         let i = cache::system_of(target);
-        if i.kind == system::IRET {
+        // (U7: used once this vCPU holds its frames' marks, as `sys_fast` uses a decode it looked up: a peer's decode
+        // of frames this vCPU has not marked goes the full way, which marks them. Admitted, a decode of one page is
+        // remembered for the probe above.)
+        if sys_fast_kind(i.kind) && admit(s, cache::id_of(target), rip, s.generation, false) == cache::Admit::Yes {
+            if target.source_gpa[1] == u64::MAX {
+                cache::sys_current_note(rip, context, target, target_walked & cache::WALK_GLOBAL != 0, s.generation);
+            }
             unsafe { sys_commit(s, frame, rip, i, None, None) };
         }
         return decline_fast(fast_decline::SYSTEM);
@@ -1642,7 +1693,7 @@ fn declined(s: &State, rip: u64, reason: SysFastDecline) {
     {
         let syscall = |b: &Block| {
             b.flags & cache::SYSTEM != 0
-                && matches!(cache::system_of(b).kind, system::SYSCALL | system::SYSRET | system::SYSENTER | system::INT | system::IRET)
+                && sys_fast_kind(cache::system_of(b).kind)
         };
         if reason == SysFastDecline::After
             || cache::kept_at(rip, s.cpu.code_context()).is_some_and(syscall)
