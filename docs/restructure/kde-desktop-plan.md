@@ -509,6 +509,13 @@ reproduction defects block.
   page drops only the 2 MiB region of the address (L1 global regions and both code TLBs), recorded in
   [u6-guard.md](u6-guard.md).
 
+- **Known deviation, accepted** (orchestrator, November 30): the code TLB, like the guest-state alias and the dispatcher
+  tables already were, lives in `GUEST_STATE_SLOT`, an address non-canonical for x86 but mapped in TTBR1 on Arm.
+  Generated code makes no canonical check, so a guest load from that address at CPL 0 completes instead of taking #GP;
+  stores still fault. The data is this vCPU's own page-to-frame pairs; nothing of the host or another VM is exposed.
+  `frame-randomization` records it as the deviation the test already accepted for the tables (`u7-flakes` `a922d978`).
+  Removing it (a canonical check on guest accesses, or moving the slot) is a separate exactness item.
+
 ### U5 The iteration loop
 
 - **Work:** one loop that turns a change into numbers and a profile, with everything from framework cases:
