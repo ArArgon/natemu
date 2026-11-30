@@ -83,14 +83,7 @@ impl<'a> Hooks<'a> {
         std::sync::atomic::fence(SeqCst);
         for page in (gpa >> 12)..=((gpa + bytes.len() as u64 - 1) >> 12) {
             let peers = super::io::clear_marks(&self.backing.memory, page as usize);
-            if let Some(store) = self.backing.store
-                && super::io::store_bump_gen(
-                    &self.backing.memory,
-                    self.backing.store_offset,
-                    store,
-                    page as usize,
-                )
-            {
+            if super::io::store_bump_gen(&self.backing.memory, self.backing.store_offset, self.backing.store, page as usize) {
                 self.backing.host_flush();
             }
             if peers != 0 {
@@ -141,8 +134,7 @@ impl<'a> Hooks<'a> {
             .backing
             .vcpu(v)
             .read_record::<u32>(cache::LOOKUP_OFFSET + cache::PAGE_L1_HEADS + 4 * page);
-        // (Zero-store mode: the head is the page's first block, `Block::next`'s chain.)
-        if head == 0 || self.backing.store.is_none() {
+        if head == 0 {
             return head;
         }
         self.backing

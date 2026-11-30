@@ -148,12 +148,14 @@ fn wait_until(
     let start = Instant::now();
     while !pred() {
         if ended.load(SeqCst) {
-            let st0: State = backing.vcpu(0).read_record(exec::STATE_OFFSET);
-            let st1: State = backing.vcpu(1).read_record(exec::STATE_OFFSET);
-            return Err(format!(
-                "VM ended while waiting for S3b condition (v0 stop={} rip={:#x}; v1 stop={} rip={:#x})",
-                st0.stop, st0.cpu.rip, st1.stop, st1.cpu.rip
-            ));
+            // (Every vCPU the VM has: at 1 vCPU there is no vCPU 1.)
+            let states: Vec<String> = (0..backing.vcpus())
+                .map(|v| {
+                    let st: State = backing.vcpu(v).read_record(exec::STATE_OFFSET);
+                    format!("v{v} stop={} rip={:#x}", st.stop, st.cpu.rip)
+                })
+                .collect();
+            return Err(format!("VM ended while waiting for S3b condition ({})", states.join("; ")));
         }
         if start.elapsed() >= limit {
             return Err("timed out waiting for S3b condition".into());
@@ -205,8 +207,7 @@ pub(super) fn run(
             };
             wait_until(backing, ended, timeout, || ram_u64(backing, sig).unwrap_or(0) == 1 && hook.page_held.load(SeqCst))?;
             let (req0, rel0, _, away0) = backing
-                .store_barrier_snapshot()
-                .ok_or("page-catchup requires positive store")?;
+                .store_barrier_snapshot();
             if away0[1] == 0 {
                 return Err("vCPU 1 not away while held at ReplyKind::Page".into());
             }
@@ -223,7 +224,7 @@ pub(super) fn run(
             }
             write_ram_u64(backing, go, 1)?;
             wait_until(backing, ended, timeout, || ram_u64(backing, go).unwrap_or(0) == 2)?;
-            let (req1, rel1, _, _) = backing.store_barrier_snapshot().unwrap();
+            let (req1, rel1, _, _) = backing.store_barrier_snapshot();
             if req1 <= req0 || rel1 < req1 {
                 return Err(format!("barrier did not finish: req {req0}->{req1}, rel {rel0}->{rel1}"));
             }
@@ -264,15 +265,14 @@ pub(super) fn run(
             })?;
             // vCPU 1 is now parked in startup::wait after running active code and taking INIT.
             let (req0, rel0, ack0, away0) = backing
-                .store_barrier_snapshot()
-                .ok_or("init-repark requires positive store")?;
+                .store_barrier_snapshot();
             if away0[1] == 0 {
                 return Err("INIT-reparked AP vCPU 1 has Header::away[1] == 0 while parked in startup::wait".into());
             }
             let ack1_before = ack0[1];
             write_ram_u64(backing, go, 1)?;
             wait_until(backing, ended, timeout, || ram_u64(backing, go).unwrap_or(0) == 2)?;
-            let (req1, rel1, ack1, away1) = backing.store_barrier_snapshot().unwrap();
+            let (req1, rel1, ack1, away1) = backing.store_barrier_snapshot();
             if req1 < req0 + 2 || rel1 < req1 {
                 return Err(format!("leader did not finish 2 barriers: req {req0}->{req1}, rel {rel0}->{rel1}"));
             }
@@ -299,17 +299,16 @@ pub(super) fn run(
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
-            let last_chunk = backing
-                .store_regions()
-                .filter(|&r| r >= 2)
-                .map(|r| ((r - 1) * natemu_abi::execution::cache::store::CHUNKS_PER_REGION) as usize);
-            let last_chunk_epoch = last_chunk.and_then(|idx| backing.store_chunk_epoch(idx));
+            let regions = backing.store_regions();
+            let last_chunk = (regions >= 2)
+                .then(|| ((regions - 1) * natemu_abi::execution::cache::store::CHUNKS_PER_REGION) as usize);
+            let last_chunk_epoch = last_chunk.map(|idx| backing.store_chunk_epoch(idx));
             Ok(json!({
                 "mode": "store-test-reclaim",
                 "code_fill": backing.store_code_fill(),
                 "last_chunk_claimed": last_chunk_epoch.is_some_and(|e| e != 0),
                 "last_chunk_epoch": last_chunk_epoch,
-                "trampoline_ok": backing.store_trampoline_ok().unwrap_or(false),
+                "trampoline_ok": backing.store_trampoline_ok(),
             }))
         }
         #[cfg(feature = "io-test-hooks")]
@@ -351,7 +350,7 @@ pub(super) fn run(
         #[cfg(feature = "io-test-hooks")]
         "linker-pages-race" => run_linker_pages_race(spec, backing, ended),
         #[cfg(feature = "io-test-hooks")]
-        "zero-store-dma" => run_zero_store_dma(spec, backing, ended),
+        "store-dma" => run_store_dma(spec, backing, ended),
         #[cfg(not(feature = "io-test-hooks"))]
         other => Err(format!("--s3b-test {other} requires io-test-hooks build")),
         #[cfg(feature = "io-test-hooks")]
@@ -379,12 +378,11 @@ fn run_active_peers(spec: &Spec, backing: &Backing, ended: &AtomicBool) -> Resul
             return Err("active-peers MISS_FAST_CHECK timed out".into());
         }
         let (req0, _, _, _) = backing
-            .store_barrier_snapshot()
-            .ok_or("active-peers requires positive store")?;
+            .store_barrier_snapshot();
         write_ram_u64(backing, phase, round)?;
         let mut witnessed = None;
         wait_until(backing, ended, timeout, || {
-            let (req, rel, ack, away) = backing.store_barrier_snapshot().unwrap();
+            let (req, rel, ack, away) = backing.store_barrier_snapshot();
             if req > req0 && away[1] == 0 && ack[1] == req && rel < req {
                 witnessed = Some((req, rel, ack[1], away[1]));
                 true
@@ -396,7 +394,7 @@ fn run_active_peers(spec: &Spec, backing: &Backing, ended: &AtomicBool) -> Resul
         witnesses.push(e);
         h.release(2, tag);
         wait_until(backing, ended, timeout, || {
-            let (_, rel, _, _) = backing.store_barrier_snapshot().unwrap();
+            let (_, rel, _, _) = backing.store_barrier_snapshot();
             rel >= e
         })?;
     }
@@ -427,8 +425,7 @@ fn run_host_flush_window(
     })?;
     let bjoins_before = ctl_u64(backing, 1, std::mem::offset_of!(cache::Control, barrier_joins));
     let (req0, _, _, away0) = backing
-        .store_barrier_snapshot()
-        .ok_or("host-flush-window requires positive store")?;
+        .store_barrier_snapshot();
     if away0[1] == 0 {
         return Err("vCPU 1 not away while parked in HLT before host_flush_window".into());
     }
@@ -447,7 +444,7 @@ fn run_host_flush_window(
         if h.get(HOST, TIMEOUT) != 0 {
             return Err("host-flush-window HOST_FLUSH_AFTER_REQUEST timed out".into());
         }
-        let (req_e, rel_mid, ack_mid, away_mid) = backing.store_barrier_snapshot().unwrap();
+        let (req_e, rel_mid, ack_mid, away_mid) = backing.store_barrier_snapshot();
         if req_e <= req0 || rel_mid >= req_e || away_mid[1] == 0 {
             return Err(format!(
                 "unexpected barrier snapshot at HOST_FLUSH_AFTER_REQUEST: req {req0}->{req_e}, rel {rel_mid}, away1 {}",
@@ -468,7 +465,7 @@ fn run_host_flush_window(
         })?;
         // Verify vCPU 1 remains excluded until IoWindow closes!
         let st_mid = backing.io_window_status();
-        let (_, rel_still, ack_still, away_still) = backing.store_barrier_snapshot().unwrap();
+        let (_, rel_still, ack_still, away_still) = backing.store_barrier_snapshot();
         let bjoins_mid = ctl_u64(backing, 1, std::mem::offset_of!(cache::Control, barrier_joins));
         if st_mid.released >= st_mid.request
             || away_still[1] == 0
@@ -492,7 +489,7 @@ fn run_host_flush_window(
     if io_status.tables_written == 0 {
         return Err("host_flush_window did not mark IoWindow::tables_written".into());
     }
-    let (req1, rel1, _, _) = backing.store_barrier_snapshot().unwrap();
+    let (req1, rel1, _, _) = backing.store_barrier_snapshot();
     if req1 != req_e || rel1 < req_e {
         return Err(format!(
             "host_flush_window did not finish barrier: {req0}->{req1} (expected {req_e}), rel {rel1}"
@@ -528,8 +525,8 @@ fn run_away_link_check(
         ram_u64(backing, sig).unwrap_or(0) == 1
             && execution::idle(execution::park_state(backing.memory(), 1))
     })?;
-    let epoch0 = backing.store_epoch().ok_or("away-link-check requires positive store")?;
-    let (_, _, _, away0) = backing.store_barrier_snapshot().ok_or("away-link-check requires positive store")?;
+    let epoch0 = backing.store_epoch();
+    let (_, _, _, away0) = backing.store_barrier_snapshot();
     if away0[1] == 0 {
         return Err("vCPU 1 not away while parked in HLT".into());
     }
@@ -543,20 +540,21 @@ fn run_away_link_check(
     backing
         .host_flush_window(machine, stops, Duration::from_secs(10), &mut transfers)
         .map_err(|e| format!("host_flush_window failed: {e}"))?;
-    let epoch1 = backing.store_epoch().unwrap_or(0);
+    let epoch1 = backing.store_epoch();
     if epoch1 == epoch0 || backing.io_window_status().tables_written == 0 {
         return Err(format!("no reclamation with a table write: epoch {epoch0} -> {epoch1}"));
     }
     // vCPU 0's next record chunk is vCPU 1's last one (still named by vCPU 1's L1): its new blocks reuse those IDs.
     let rec_end = ctl_u64(backing, 1, std::mem::offset_of!(cache::Control, store_rec_end));
     let rec_start = rec_end.saturating_sub(cache::store::RECORD_CHUNK_BYTES);
-    if rec_end == 0 || !backing.set_store_record_fill(rec_start) {
+    if rec_end == 0 {
         return Err(format!("away-link-check: vCPU 1 has no record chunk (end {rec_end:#x})"));
     }
+    backing.set_store_record_fill(rec_start);
     write_ram_u64(backing, go0, 1)?;
     wait_until(backing, ended, timeout, || ram_u64(backing, placed).unwrap_or(0) == 1)?;
     let held = h.get(1, REACHED) == tag;
-    let (_, _, _, away1) = backing.store_barrier_snapshot().unwrap();
+    let (_, _, _, away1) = backing.store_barrier_snapshot();
     if away1[1] == 0 {
         return Err("vCPU 1 left HLT before vCPU 0 reused its records".into());
     }
@@ -601,7 +599,7 @@ fn run_deferred_device(
     }
     let block_id = h.page_block_head(1, code_page);
     if block_id == 0 {
-        return Err("vCPU 1 has no PAGE_BLOCKS entry for CODE_PAGE before deferred MMIO".into());
+        return Err("vCPU 1 has no PAGE_L1_HEADS entry for CODE_PAGE before deferred MMIO".into());
     }
     let bjoins_before = ctl_u64(backing, 1, std::mem::offset_of!(cache::Control, barrier_joins));
     defer.armed.store(true, SeqCst);
@@ -617,14 +615,13 @@ fn run_deferred_device(
     wait_until(backing, ended, timeout, || defer.polls.load(SeqCst) >= p0 + 5)?;
     // 2) Trigger VM barrier on vCPU 0 and verify release while vCPU 1 is still in PENDING and ack[1] unchanged.
     let (req0, _, ack0, away0) = backing
-        .store_barrier_snapshot()
-        .ok_or("deferred-device requires positive store")?;
+        .store_barrier_snapshot();
     if away0[1] == 0 {
         return Err("vCPU 1 not away in PENDING".into());
     }
     write_ram_u64(backing, cmd, 1)?;
     wait_until(backing, ended, timeout, || ram_u64(backing, cmd).unwrap_or(0) == 2)?;
-    let (req1, rel1, ack1, _) = backing.store_barrier_snapshot().unwrap();
+    let (req1, rel1, ack1, _) = backing.store_barrier_snapshot();
     if req1 <= req0 || rel1 < req1 || ack1[1] != ack0[1] {
         return Err(format!(
             "barrier check failed during PENDING: req {req0}->{req1}, rel {rel1}, ack1 {}->{}",
@@ -700,21 +697,20 @@ fn run_held_exit_race(
     write_ram_u64(backing, go1, 1)?;
     wait_until(backing, ended, timeout, || hook.page_held.load(SeqCst))?;
     let (_, _, _, away1) = backing
-        .store_barrier_snapshot()
-        .ok_or("held-exit-race requires positive store")?;
+        .store_barrier_snapshot();
     if away1[1] == 0 {
         return Err("vCPU 1 failed to publish away=1 on host leave".into());
     }
     // Trigger vCPU 2's barrier (waits on vCPU 0) and then release vCPU 0 from SPLIT_BEFORE_ASK.
-    let (req0, _, _, _) = backing.store_barrier_snapshot().unwrap();
+    let (req0, _, _, _) = backing.store_barrier_snapshot();
     write_ram_u64(backing, go2, 1)?;
     wait_until(backing, ended, timeout, || {
-        backing.store_barrier_snapshot().unwrap().0 > req0
+        backing.store_barrier_snapshot().0 > req0
     })?;
-    let (req_e, _, _, _) = backing.store_barrier_snapshot().unwrap();
+    let (req_e, _, _, _) = backing.store_barrier_snapshot();
     h.release(0, tag);
     wait_until(backing, ended, timeout, || {
-        let (_, rel, ack, _) = backing.store_barrier_snapshot().unwrap();
+        let (_, rel, ack, _) = backing.store_barrier_snapshot();
         ack[0] == req_e && rel >= req_e
     })?;
     if h.get(0, TIMEOUT) != 0 {
@@ -763,12 +759,11 @@ fn run_midblock_shadow(spec: &Spec, backing: &Backing, ended: &AtomicBool) -> Re
         return Err("midblock-shadow BEFORE_SPLIT timed out".into());
     }
     let (req0, _, _, _) = backing
-        .store_barrier_snapshot()
-        .ok_or("midblock-shadow requires positive store")?;
+        .store_barrier_snapshot();
     write_ram_u64(backing, go2, 1)?;
     let mut epoch = 0u64;
     wait_until(backing, ended, timeout, || {
-        let (req, rel, ack, away) = backing.store_barrier_snapshot().unwrap();
+        let (req, rel, ack, away) = backing.store_barrier_snapshot();
         if req > req0 && away[1] == 0 && ack[1] == req && rel < req {
             epoch = req;
             true
@@ -783,7 +778,7 @@ fn run_midblock_shadow(spec: &Spec, backing: &Backing, ended: &AtomicBool) -> Re
     h.release(0, tag);
     // Must observe RESETS[1] advancing inside over(e) and then barrier releasing!
     wait_until(backing, ended, Duration::from_secs(6), || {
-        h.resets(1) > resets_before && backing.store_barrier_snapshot().unwrap().1 >= epoch
+        h.resets(1) > resets_before && backing.store_barrier_snapshot().1 >= epoch
     })?;
     write_ram_u64(backing, done, 1)?;
     Ok(json!({
@@ -964,7 +959,7 @@ fn run_page_blocks_reuse(spec: &Spec, backing: &Backing, ended: &AtomicBool) -> 
     wait_until(backing, ended, timeout, || ram_u64(backing, sig0).unwrap_or(0) == 1)?;
     let id_a = h.page_block_head(0, frame_a);
     if id_a == 0 {
-        return Err("page-blocks-reuse: Frame A has no PAGE_BLOCKS head".into());
+        return Err("page-blocks-reuse: Frame A has no PAGE_L1_HEADS head".into());
     }
     write_ram_u64(backing, go0, 1)?;
     wait_until(backing, ended, timeout, || ram_u64(backing, sig0).unwrap_or(0) == 2)?;
@@ -1210,7 +1205,7 @@ fn run_store_contended_retry(spec: &Spec, backing: &Backing, ended: &AtomicBool)
     let h = Hooks::new(backing);
     let timeout = Duration::from_secs(15);
     wait_until(backing, ended, timeout, || {
-        ram_u64(backing, sig1).unwrap_or(0) >= 1 && backing.store_code_fill().is_some_and(|f| f >= 262_144)
+        ram_u64(backing, sig1).unwrap_or(0) >= 1 && backing.store_code_fill() >= 262_144
     })?;
     let tag = h.arm(0, AFTER_STORE_RETRY)?;
     write_ram_u64(backing, go0, 1)?;
@@ -1218,7 +1213,7 @@ fn run_store_contended_retry(spec: &Spec, backing: &Backing, ended: &AtomicBool)
     if h.get(0, TIMEOUT) != 0 {
         return Err("store-contended-retry AFTER_STORE_RETRY timed out".into());
     }
-    wait_until(backing, ended, timeout, || backing.store_code_fill().is_some_and(|f| f >= 262_144))?;
+    wait_until(backing, ended, timeout, || backing.store_code_fill() >= 262_144)?;
     h.release(0, tag);
     wait_until(backing, ended, timeout, || ram_u64(backing, sig0).unwrap_or(0) == 2)?;
     write_ram_u64(backing, done1, 1)?;
@@ -1237,7 +1232,7 @@ fn run_store_fallback_step(spec: &Spec, backing: &Backing, ended: &AtomicBool) -
     let h = Hooks::new(backing);
     let timeout = Duration::from_secs(15);
     wait_until(backing, ended, timeout, || {
-        ram_u64(backing, sig1).unwrap_or(0) == 1 && backing.store_l2_live() == Some(1)
+        ram_u64(backing, sig1).unwrap_or(0) == 1 && backing.store_l2_live() == 1
     })?;
     // One reclamation per guest instruction (`handle_store_full`): the peer takes the freed L2 entry once, and the
     // requester's next `Full` goes to the step slot.
@@ -1250,7 +1245,7 @@ fn run_store_fallback_step(spec: &Spec, backing: &Backing, ended: &AtomicBool) -
         if h.get(0, TIMEOUT) != 0 {
             return Err(format!("store-fallback-step round {round} timed out"));
         }
-        wait_until(backing, ended, timeout, || backing.store_l2_live() == Some(1))
+        wait_until(backing, ended, timeout, || backing.store_l2_live() == 1)
             .map_err(|e| format!("store-fallback-step round {round} l2_live: {e} (l2={:?})", backing.store_l2_live()))?;
         let next = if round < RECLAIMS {
             h.arm(0, AFTER_STORE_RETRY)?
@@ -1267,13 +1262,14 @@ fn run_store_fallback_step(spec: &Spec, backing: &Backing, ended: &AtomicBool) -
     }
     let req_before = backing
         .store_barrier_snapshot()
-        .map_or(0, |(req, ..)| req);
+        .0;
     write_ram_u64(backing, ipi_req, 1)?;
     wait_until(backing, ended, timeout, || {
         ram_u64(backing, ipi_ack).unwrap_or(0) == 1
             && backing
                 .store_barrier_snapshot()
-                .is_some_and(|(req, ..)| req > req_before)
+                .0
+                > req_before
     })?;
     if !h.rewrite_quiet(target_gpa, &(new_imm as u32).to_le_bytes()) {
         return Err("store-fallback-step rewrite_quiet failed".into());
@@ -1333,7 +1329,10 @@ fn run_store_lost_epoch(spec: &Spec, backing: &Backing, ended: &AtomicBool) -> R
         }
         // A peer's reclamation in progress (requested, not released): vCPU 0 cannot have acknowledged it while held.
         wait_until(backing, ended, timeout, || {
-            backing.store_barrier_snapshot().is_some_and(|(req, rel, ..)| req > rel)
+            {
+                let (req, rel, ..) = backing.store_barrier_snapshot();
+                req > rel
+            }
         })
         .map_err(|e| format!("store-lost-epoch round {forced} barrier: {e}"))?;
         let next = h.arm(0, POOLED_BEFORE_DRAIN)?;
@@ -1363,16 +1362,14 @@ fn run_store_epoch_rollover(spec: &Spec, backing: &Backing, ended: &AtomicBool) 
     };
     let timeout = Duration::from_secs(15);
     wait_until(backing, ended, timeout, || {
-        ram_u64(backing, sig0).unwrap_or(0) == 1 && backing.store_epoch() == Some(u64::MAX)
+        ram_u64(backing, sig0).unwrap_or(0) == 1 && backing.store_epoch() == u64::MAX
     })?;
-    if !backing.set_store_chunk_epoch(3, u64::MAX, 7) {
-        return Err("store-epoch-rollover requires positive store".into());
-    }
+    backing.set_store_chunk_epoch(3, u64::MAX, 7);
     write_ram_u64(backing, go0, 1)?;
     wait_until(backing, ended, timeout, || ram_u64(backing, sig0).unwrap_or(0) == 2)?;
-    let epoch_after = backing.store_epoch().unwrap_or(0);
-    let chunk0_after = backing.store_chunk_epoch(0).unwrap_or(u64::MAX);
-    let chunk3_after = backing.store_chunk_epoch(3).unwrap_or(u64::MAX);
+    let epoch_after = backing.store_epoch();
+    let chunk0_after = backing.store_chunk_epoch(0);
+    let chunk3_after = backing.store_chunk_epoch(3);
     if epoch_after == 0 || epoch_after >= 1_000_000 {
         return Err(format!("store-epoch-rollover epoch_after={epoch_after:#x}, want >= 1 and < 1_000_000"));
     }
@@ -1469,10 +1466,12 @@ fn run_linker_pages_race(spec: &Spec, backing: &Backing, ended: &AtomicBool) -> 
 }
 
 #[cfg(feature = "io-test-hooks")]
-fn run_zero_store_dma(spec: &Spec, backing: &Backing, ended: &AtomicBool) -> Result<Value, String> {
+/// Host DMA into code pages (`Hooks::rewrite_quiet`) while vCPU 0 waits at each round's signal: the K1 harness's
+/// host-DMA path (U4's `u4-xsmc-storm-dma`).
+fn run_store_dma(spec: &Spec, backing: &Backing, ended: &AtomicBool) -> Result<Value, String> {
     use natemu::execution::io_test::Hooks;
     let [sig0, go0, gpa1, imm1, gpa2, imm2] = spec.args[..] else {
-        return Err("zero-store-dma requires SIG0,GO0,GPA1,IMM1,GPA2,IMM2".into());
+        return Err("store-dma requires SIG0,GO0,GPA1,IMM1,GPA2,IMM2".into());
     };
     let h = Hooks::new(backing);
     let timeout = Duration::from_secs(15);
@@ -1482,10 +1481,10 @@ fn run_zero_store_dma(spec: &Spec, backing: &Backing, ended: &AtomicBool) -> Res
             ram_u64(backing, sig0).unwrap_or(0) == want_sig && h.code_marked(0, gpa)
         })?;
         if !h.rewrite_quiet(gpa, &(imm as u32).to_le_bytes()) {
-            return Err(format!("zero-store-dma round {round} rewrite_quiet failed"));
+            return Err(format!("store-dma round {round} rewrite_quiet failed"));
         }
         write_ram_u64(backing, go0, want_sig)?;
     }
     wait_until(backing, ended, timeout, || ram_u64(backing, sig0).unwrap_or(0) == 3)?;
-    Ok(json!({"mode": "zero-store-dma"}))
+    Ok(json!({"mode": "store-dma"}))
 }

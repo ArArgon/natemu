@@ -322,17 +322,7 @@ unsafe fn find(s: &mut State) -> Option<(&'static Block, u32)> {
 /// a second `Full`, or another lost epoch ([`lost_epoch`]), takes the private step slot ([`step_here`]) instead, which
 /// runs the instruction without placing into the store. So a requester that loses the freed space to its peers, or
 /// whose pooled answer's validation keeps losing the epoch to their reclamations, still completes the instruction.
-/// Zero-store mode keeps its rule: one flush, then a second failure is a bad reply.
 fn handle_store_full(s: &mut State, full_retries: &mut u32, preclaim: u8) -> bool {
-    if cache::store_regions() == 0 {
-        if *full_retries != 0 {
-            halt(s, stop::BAD_REPLY);
-        }
-        cache::control().capacity_flushes += 1;
-        flush(s);
-        *full_retries = 1;
-        return true;
-    }
     cache::control().store_full_retries += 1;
     if *full_retries == 0 {
         cache::control().capacity_flushes += 1;
@@ -357,11 +347,8 @@ fn handle_store_full(s: &mut State, full_retries: &mut u32, preclaim: u8) -> boo
 }
 /// A lookup's epoch lost to a reclamation (`ReuseOutcome::Flushed`: a pooled answer's validation or a copy saw the
 /// generation change): in store mode it counts against [`handle_store_full`]'s per-instruction budget, so the first is
-/// retried and the next takes the step slot (`false`). Zero-store mode retries as before.
+/// retried and the next takes the step slot (`false`).
 fn lost_epoch(full_retries: &mut u32) -> bool {
-    if cache::store_regions() == 0 {
-        return true;
-    }
     let c = cache::control();
     if *full_retries == 0 {
         *full_retries = 1;
@@ -656,8 +643,7 @@ unsafe fn find_from(
                                     }
                                     let cur = cache::page_gen(g)
                                         .load(core::sync::atomic::Ordering::Acquire);
-                                    (cache::store_regions() != 0 && cur == area::store::GEN_ROLLED)
-                                        || cur != fetch_gen[k]
+                                    cur == area::store::GEN_ROLLED || cur != fetch_gen[k]
                                 })
                             {
                                 return None;
@@ -979,14 +965,9 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
                 natemu_abi::execution::cache::io_test::BEFORE_LINKER_SOURCE,
             );
         }
-        let is_store = cache::store_regions() != 0;
         let source = match ran {
             Some(b) if b.flags & cache::STEP != 0 && target(b) => None,
-            Some(b)
-                if is_store
-                    && cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD) != 0
-                    && target(b) =>
-            {
+            Some(b) if cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD) != 0 && target(b) => {
                 if s.cpu.rip != exit {
                     None
                 } else if cache::is_dead(b) {
@@ -996,10 +977,6 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
                     Some(cache::id_of(b))
                 }
             }
-            Some(b) if !is_store && b.flags & cache::DEAD == 0 && target(b) && s.cpu.rip != exit => {
-                None
-            }
-            Some(b) if !is_store && b.flags & cache::DEAD == 0 && target(b) => Some(cache::id_of(b)),
             _ => {
                 s.native = [0, 0, elr];
                 halt(&s, stop::BAD_LINK)
@@ -1655,7 +1632,7 @@ unsafe fn request_with_walks(s: &mut State, kind: u64, walks: &mut WalkCache) ->
 fn sample_fetch_gen(s: &mut State, gpa: u64, is_second: bool) -> u32 {
     use core::sync::atomic::Ordering::SeqCst;
     let mut g = cache::page_gen(gpa).load(SeqCst);
-    while cache::store_regions() != 0 && g == area::store::GEN_ROLLED {
+    while g == area::store::GEN_ROLLED {
         flush(s);
         if is_second && s.fetch[0] != u64::MAX {
             let mut g0 = cache::page_gen(s.fetch[0]).load(SeqCst);
@@ -2526,20 +2503,6 @@ fn page_translation(s: &mut State, va: u64, _who: usize) -> Result<(u64, u32), [
 fn leaves(s: &State, [a, b]: [u32; 2]) -> u32 {
     crate::cache_s1::leaves(s.cpu.cr4, [a, b])
 }
-#[cfg(feature = "io-test-hooks")]
-pub(crate) fn guard_stop_walk(s: &mut State, rip: u64, expected_gpa0: u64) -> Option<u32> {
-    if let Some((gpa0, flags0)) = page_record::answer(s, rip & !0xfff)
-        && gpa0 == expected_gpa0
-    {
-        return Some(leaves(s, [flags0, cache::WALK_GLOBAL]));
-    }
-    if let Ok((gpa0, flags0)) = fetch_walk(s, rip & !0xfff)
-        && gpa0 == expected_gpa0
-    {
-        return Some(leaves(s, [flags0, cache::WALK_GLOBAL]));
-    }
-    None
-}
 /// The flags of the translation the last request's fetch walks made for `s.source_gpa` ([`fetch_page`]): a placement
 /// is a TLB fill, as a revalidation.
 fn walked(s: &State) -> u32 {
@@ -2562,10 +2525,8 @@ impl CodePages for FetchWrites<'_> {
     }
     fn code_write(&mut self, gpa: u64) {
         let s = &mut *self.0;
-        match cache::written(gpa) {
-            Some(_) => s.invalidations += 1,
-            None => halt(s, stop::BAD_LINK),
-        }
+        cache::written(gpa);
+        s.invalidations += 1;
     }
     fn rechecked(&mut self, gpa: u64) {
         cache::rechecked(gpa)
@@ -2683,16 +2644,14 @@ pub(crate) fn serve_pending_shadows(s: &mut State) {
 /// Applies this vCPU's pending invalidations (listed pages drop their blocks; host writes to guest RAM while it was
 /// stopped flush) and resets its shadows when a peer asks.
 pub(crate) fn take_invalidations(s: &mut State) {
-    let Some(pending) = cache::drain() else {
-        halt(s, stop::BAD_LINK)
-    };
+    let pending = cache::drain();
     let (barrier_e, wrapped) = if cache::is_away() {
         (None, 0)
     } else {
         let vcpus = s.vcpus as usize;
         let seen = cache::control().barrier_epoch;
         (
-            cache::store_barrier(vcpus).and_then(|b| b.pending(seen)),
+            cache::store_barrier(vcpus).pending(seen),
             cache::gen_wrapped(),
         )
     };
@@ -2733,35 +2692,31 @@ pub(crate) fn peer_flush(s: &mut State, e: u64) {
     local_flush(s);
     let v = s.vcpu as usize;
     let vcpus = s.vcpus as usize;
-    if let Some(b) = cache::store_barrier(vcpus) {
-        b.acknowledge(v, e);
-        while !b.over(e) {
-            serve_in_barrier(s);
-            core::hint::spin_loop();
-        }
+    let b = cache::store_barrier(vcpus);
+    b.acknowledge(v, e);
+    while !b.over(e) {
+        serve_in_barrier(s);
+        core::hint::spin_loop();
     }
     let c = cache::control();
     c.barrier_epoch = e;
     c.barrier_joins += 1;
 }
-/// Drops every block (capacity, or an invalidation request), coordinating across active vCPUs via `Barrier` when `store_regions != 0`.
+/// Drops every block (capacity, or an invalidation request), coordinating across active vCPUs via `Barrier`.
 fn flush(s: &mut State) {
     flush_with_preclaim(s, 0);
 }
 /// Drops every block (`preclaim`: 0 = none, 1 = code+record, 2 = sys record on barrier win).
 fn flush_with_preclaim(s: &mut State, preclaim: u8) {
     let vcpus = s.vcpus as usize;
-    if cache::is_away() || cache::control().store_regions == 0 {
+    if cache::is_away() {
         local_flush(s);
         return;
     }
     let me = s.vcpu as usize;
     loop {
         let seen = cache::control().barrier_epoch;
-        let Some(b) = cache::store_barrier(vcpus) else {
-            local_flush(s);
-            return;
-        };
+        let b = cache::store_barrier(vcpus);
         if let Some(e) = b.pending(seen) {
             peer_flush(s, e);
             return;
@@ -2799,10 +2754,7 @@ fn flush_with_preclaim(s: &mut State, preclaim: u8) {
 fn tlb(s: &mut State, global: bool) {
     let p = crate::perf::enter(crate::perf::TLB);
     let t0 = ticks();
-    match cache::tlb(global) {
-        Some(_) => {}
-        None => halt(s, stop::BAD_LINK),
-    }
+    cache::tlb(global);
     if global || tables::reset_cr3() {
         crate::study::holding(!global); // a CR3 load's own full reset is what the study asks about
         reset_shadows(s);
@@ -2830,10 +2782,7 @@ pub(super) fn page_faulted(s: &mut State, cr2: u64) {
     crate::study::invalidated(cr2, false);
     #[cfg(feature = "perf")]
     let scanned = cache::control().scanned;
-    match cache::invlpg(cr2) {
-        Some(_) => {}
-        None => halt(s, stop::BAD_LINK),
-    }
+    cache::invlpg(cr2);
     if tables::unmap(cr2).is_err() {
         halt(s, stop::SHADOW)
     }
@@ -3951,10 +3900,8 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring:
     // here (its drain: every block of the page, [`cache::invalidate`]).
     let random_stop = ring == Ring::Test && matches!(cache::control().stop_test, area::STOP_TEST_TAIL | area::STOP_TEST_STEP);
     if random_stop && cache::control().stop_rounds % 8 == 0 && b.flags & (cache::DEAD | cache::STEP) == 0 {
-        match cache::invalidate_stop_test(b.source_gpa[0]) {
-            Some(_) => s.invalidations += 1,
-            None => halt(&s, stop::BAD_LINK),
-        }
+        cache::invalidate_stop_test(b.source_gpa[0]);
+        s.invalidations += 1;
         b = cache::block_at(pc).unwrap_or_else(|| bad(s));
     }
     s.irqs_step += u64::from(b.flags & cache::STEP != 0);
@@ -4662,10 +4609,7 @@ fn transaction(s: &mut State, i: System) -> Result<(), [u64; 3]> {
                 }
                 cache::control().invlpgs += 1;
                 crate::study::invalidated(address, true);
-                match cache::invlpg(address) {
-                    Some(_) => {}
-                    None => halt(s, stop::BAD_LINK),
-                }
+                cache::invlpg(address);
                 cache::control().invlpg_ticks += ticks() - t0;
             }
             false
@@ -5046,10 +4990,8 @@ fn code_written(s: &mut State, f: &NativeFrame, b: &Block, site: &Site, gpa: u64
     {
         step_from(*s, f, b, site)
     }
-    match cache::written(gpa) {
-        Some(_) => s.invalidations += 1,
-        None => halt(s, stop::BAD_LINK),
-    }
+    cache::written(gpa);
+    s.invalidations += 1;
 }
 /// Steps the instruction at `site` of `b` ([`step`]) from the exact state at its start (a split store in progress is
 /// dropped: it wrote nothing yet).
@@ -5448,15 +5390,13 @@ unsafe fn aborted(f: &NativeFrame) -> ! {
         };
         // The page drain may mark the block dead. It leaves the private slot and the placed records in their
         // current generation until finish_invalidations handles FLUSH; borrow them again after the page cuts.
-        let Some(mut pending) = cache::drain() else {
-            halt(&s, stop::BAD_LINK)
-        };
+        let mut pending = cache::drain();
         let barrier_e = if cache::is_away() {
             None
         } else {
             let vcpus = s.vcpus as usize;
             let seen = cache::control().barrier_epoch;
-            cache::store_barrier(vcpus).and_then(|b| b.pending(seen))
+            cache::store_barrier(vcpus).pending(seen)
         };
         let b = if pending & cache::PAGES == 0 {
             b
@@ -5496,7 +5436,7 @@ unsafe fn aborted(f: &NativeFrame) -> ! {
             let rip = cache::running_rip(b).wrapping_add(u64::from(site.guest_offset));
             cache::publish_test_retired_origin(origin);
             pending |= cache::FLUSH;
-            Some((rip, origin.rip, origin as *const cache::Block))
+            Some(rip)
         } else {
             None
         };
@@ -5507,13 +5447,8 @@ unsafe fn aborted(f: &NativeFrame) -> ! {
             BankSite::at(origin, &site).bank(&mut s, f);
         }
         finish_invalidations(&mut s, pending, barrier_e, force_flush);
-        if let Some((rip, orig_rip, orig_ptr)) = expected {
-            if cache::store_regions() == 0 {
-                cache::replace_retired_test_origin();
-                if (*orig_ptr).rip == orig_rip {
-                    halt(&s, stop::BAD_STOP)
-                }
-            } else if !cache::test_retired_cleared() {
+        if let Some(rip) = expected {
+            if !cache::test_retired_cleared() {
                 halt(&s, stop::BAD_STOP)
             }
             cache::control().tails[tail::FLUSH_AT_ABORT] += 1;
@@ -5623,10 +5558,8 @@ fn x87_guess_miss(mut s: State, word: usize, bit: u64, retire_id: Option<u32>) -
     cache::control().x87_varied[word] |= bit;
     // (Counted as an invalidation: the RIP is requested again. A relocated tail retires its cached origin.)
     if let Some(id) = retire_id {
-        match cache::discard_id(id) {
-            Some(_) => s.invalidations += 1,
-            None => halt(&s, stop::BAD_LINK),
-        }
+        cache::discard_id(id);
+        s.invalidations += 1;
     }
     // The instructions before the test's completed. At the unit's first instruction too: the unit was reached from another
     // block (a link, the dispatcher: the resident's RF, if set, is that block's first instruction's, long completed), since

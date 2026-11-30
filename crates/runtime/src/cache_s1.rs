@@ -141,18 +141,6 @@ pub fn gens_live_in(gens: &[AtomicU32], b: &Block, gen_wrapped: u64) -> bool {
     pages_live_in(gens, b.source_gpa, b.page_generations, gen_wrapped)
 }
 
-/// Bumps the `PAGE_GENS` generation for `gpa`'s 4 KiB page and latches `gen_wrapped = 1` on `u32` rollover to `0`.
-#[inline(always)]
-pub fn invalidate_page_gen(gens: &[AtomicU32], gpa: u64, gen_wrapped: &mut u64) {
-    let page = (gpa >> 12) as usize;
-    if let Some(g) = gens.get(page) {
-        let new_gen = g.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        if new_gen == 0 {
-            *gen_wrapped = 1;
-        }
-    }
-}
-
 /// R4's post-store recheck of one page's code marks, for a store to RAM that has already completed (the resident's
 /// `rechecked` after an EL1 RAM-alias store, the host's windowless DMA after its copy): a full fence, then, when any of
 /// `bits` is marked, the page's generation bump (`bump`) BEFORE the marks are cleared, and the bits actually removed
@@ -199,16 +187,6 @@ pub fn invalidate_store_gen(gens: &[AtomicU32], gpa: u64, gen_wrapped: &AtomicU6
             Err(now) => cur = now,
         }
     }
-}
-
-/// Advances `shared_epoch` on cache reset, physically clearing `table` only when `shared_epoch % EPOCHS == 0`.
-#[inline(always)]
-pub fn advance_shared_epoch(table: &Table<'_>, shared_epoch: &mut u64, gen_wrapped: &mut u64) {
-    *shared_epoch = shared_epoch.wrapping_add(1);
-    if *shared_epoch % natemu_abi::shared::EPOCHS == 0 {
-        table.clear();
-    }
-    *gen_wrapped = 0;
 }
 
 /// Applies the `gen_wrapped` rollover latch to a drained `pending` word so a `u32` `PAGE_GENS` wrap

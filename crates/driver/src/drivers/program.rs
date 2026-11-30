@@ -1031,23 +1031,20 @@ fn forge_exit(object: &mut [u8]) {
 /// false when there is none.
 fn corrupt_probe_adr(area: Area) -> bool {
     use natemu_abi::execution::probe;
-    let control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
-    let word = |at: u64| area.read_record::<u32>(cache::code_at(at));
-    for n in 0..control.blocks as usize {
-        let meta = area.read_record::<u32>(cache::LOOKUP_OFFSET + cache::INDEX + 4 * n) as usize;
-        let b: cache::Block = area.read_record(cache::META_OFFSET + meta);
+    let word = |at: u64| area.cache_word(at);
+    for (_, b, sites_at) in execution::placed_entries(area) {
         if b.hot_size == 0 || b.code_size == 0 || b.flags & (cache::INSTANCE | cache::SYSTEM) != 0 {
             continue;
         }
         for k in 0..b.sites_count as usize {
             let site: natemu_abi::code_object::Site =
-                area.read_record(cache::META_OFFSET + meta + size_of::<cache::Block>() + k * size_of::<natemu_abi::code_object::Site>());
+                area.read_backing(sites_at + k * size_of::<natemu_abi::code_object::Site>());
             let at = u64::from(b.code) + u64::from(site.native_offset);
             if site.kind != natemu_abi::code_object::kind::SPLIT {
                 continue;
             }
             if let Some(w) = probe::adr_x0_target(word(at), at).filter(|&t| t >= b.hot_body() && b.hot_word(t - b.hot_body()) == Some(t)).and_then(|t| probe::adr_x0(at, t + 4)) {
-                area.copy(cache::code_at(at), &w.to_le_bytes());
+                area.write_store_word(at, w);
                 return true;
             }
         }
@@ -2060,10 +2057,7 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
         for v in 0..n {
             bases[v] = backing.vcpu_offset(v);
         }
-        Arc::new(program_flush::Peers::new(
-            backing.store_header_offset(),
-            bases,
-        ))
+        Arc::new(program_flush::Peers::new(Some(backing.store_header_offset()), bases))
     });
     // One answer map for the vCPUs under the pool (its entries are the answers other vCPUs compiled).
     let answers = std::sync::OnceLock::new();
@@ -2600,23 +2594,17 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
         args.io_windows.is_some() || args.io_pending || args.io_quiet || args.io_stress,
     );
     let cancelled = AtomicBool::new(false);
-    if s3b_spec.as_ref().is_some_and(|s| s.mode == "store-epoch-rollover")
-        && !backing.set_store_epoch(u64::MAX)
-    {
-        return Err("--s3b-test store-epoch-rollover requires positive store".into());
+    if s3b_spec.as_ref().is_some_and(|s| s.mode == "store-epoch-rollover") {
+        backing.set_store_epoch(u64::MAX);
     }
     if s3b_spec.as_ref().is_some_and(|s| s.mode == "store-test-reclaim") {
-        let regions = backing
-            .store_regions()
+        let regions = Some(backing.store_regions())
             .filter(|&r| r >= 2)
             .ok_or("--s3b-test store-test-reclaim requires >= 2 store regions")?;
         let last_chunk = (regions - 1) * natemu_abi::execution::cache::store::CHUNKS_PER_REGION;
         let chunk = natemu_abi::execution::cache::store::CHUNK_BYTES;
-        if !backing.set_store_code_fill(last_chunk * chunk)
-            || !backing.set_store_code_limit((last_chunk + 1) * chunk)
-        {
-            return Err("--s3b-test store-test-reclaim failed to position store bounds".into());
-        }
+        backing.set_store_code_fill(last_chunk * chunk);
+        backing.set_store_code_limit((last_chunk + 1) * chunk);
     }
     let (kicked, supervision, io_result, disk_result, network_result, s3b_result) =
         std::thread::scope(|scope| {
@@ -3936,11 +3924,7 @@ fn kick_report(area: Area, stops: &execution::Stops) -> Kicks {
 /// instead of accepting its tag as a segment view.
 fn compat_segment_records(area: Area) -> Option<[Hex; 2]> {
     let mut tags = [0; 2];
-    let code_va = if area.is_store() {
-        cache::store::CODE_VA
-    } else {
-        cache::CODE_VA
-    };
+    let code_va = cache::store::CODE_VA;
     for (tag, slot) in tags.iter_mut().zip(cache::SEGMENT_SLOTS) {
         let index = cache::SEGMENT_TABLE * cache::L1_ENTRIES + slot;
         let [value, target]: [u64; 2] = area.read_record(cache::LOOKUP_OFFSET + cache::DL1 + index * 16);

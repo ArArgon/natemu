@@ -159,7 +159,7 @@ pub(super) fn store_bump_gen(
 /// an already-cleared mark may have an older pending invalidation, which these ORs preserve.
 fn invalidate_page(
     memory: &Memory,
-    store: Option<(usize, cache::store::Layout)>,
+    (store_offset, layout): (usize, cache::store::Layout),
     page: usize,
     n: usize,
 ) -> bool {
@@ -167,7 +167,7 @@ fn invalidate_page(
     if peers == 0 {
         return false;
     }
-    let rolled = store.is_some_and(|(off, layout)| store_bump_gen(memory, off, layout, page));
+    let rolled = store_bump_gen(memory, store_offset, layout, page);
     post_page(memory, page, peers, n);
     // No kick: every participant is parked and drains before resuming guest access.
     rolled
@@ -866,10 +866,7 @@ impl Backing {
             let page = page as usize;
             let mut peers = if owed {
                 let peers = clear_marks(&self.memory, page);
-                if peers != 0
-                    && let Some(store) = self.store
-                    && store_bump_gen(&self.memory, self.store_offset, store, page)
-                {
+                if peers != 0 && store_bump_gen(&self.memory, self.store_offset, self.store, page) {
                     rolled = true;
                 }
                 peers
@@ -880,9 +877,7 @@ impl Backing {
                     mask,
                     cache::CpuMask::MAX << shift,
                     || {
-                        if let Some(store) = self.store
-                            && store_bump_gen(&self.memory, self.store_offset, store, page)
-                        {
+                        if store_bump_gen(&self.memory, self.store_offset, self.store, page) {
                             rolled = true;
                         }
                     },
@@ -1032,7 +1027,7 @@ impl Backing {
     fn invalidate_written_with(&self, spans: &[Span], epoch: u64, post_pages: bool) -> (bool, bool) {
         let mut tables = false;
         let mut rolled = false;
-        let store = self.store.map(|s| (self.store_offset, s));
+        let store = (self.store_offset, self.store);
         for span in spans.iter().filter(|span| span.write) {
             // Nonempty installed-RAM spans were checked for overflow in `resolve`. At most
             // MAX_BYTES/4096 + 2*MAX_SPANS page visits, including repeated pages.
@@ -1097,7 +1092,7 @@ pub(crate) mod tests {
             memory,
             n,
             stride: 0,
-            store: Some(cache::store::Layout::new(1, 0)),
+            store: cache::store::Layout::new(1, 0),
             store_offset: 0,
             answers: super::AnswerAllowance::new(super::cap_bytes(None)),
             ram,
@@ -2376,33 +2371,14 @@ pub(crate) mod tests {
     fn host_flush_window_updates_tables_written_and_flushes_before_release() {
         let ram_bytes = 4 * 4096;
         let mut b = backing_with(2, ram_bytes);
-        b.store = None;
-        let (marks, bit) = table_bit(&b.memory, 2);
-        marks.fetch_or(bit, SeqCst);
-        let payload = [0x90u8, 0xc3];
-        let mut ops = [Transfer::Write { gpa: 0x2000, bytes: &payload }];
-        b.host_flush_window_with(BUDGET, &mut ops, |v| {
-            let epoch = load(&b, offset_of!(IoWindow, request));
-            acknowledged(&b.memory, v).store(epoch, SeqCst);
-            Ok(true)
-        })
-        .unwrap();
-        assert_eq!(load(&b, offset_of!(IoWindow, released)), 1);
-        assert_eq!(load(&b, offset_of!(IoWindow, tables_written)), 1);
-        assert_eq!(read(&b, 0x2000, 2), payload);
-        for v in 0..2 {
-            assert_ne!(record_word(&b.memory, v, None).load(SeqCst) & cache::FLUSH, 0);
-        }
-
-        // With `store` present, `host_flush_window_with` advances `Header::request`/`released`
-        // without posting `Record[v].FLUSH`.
+        // `host_flush_window_with` advances the store's `Header::request`/`released` without posting `Record[v].FLUSH`.
         let layout = cache::store::Layout::new(1, exec::ram_end(ram_bytes as u64));
         let ram_at = cache::GLOBAL_OFFSET + cache::GLOBAL_BYTES;
         let store_at = ram_at + ram_bytes;
         let total = store_at + layout.backing_bytes() as usize;
         let mem2 = Arc::new(Memory::with_size(total).unwrap());
         b.memory = mem2.clone();
-        b.store = Some(layout);
+        b.store = layout;
         b.store_offset = store_at;
         b.ram = unsafe { GuestRam::new(0, ram_bytes as u64, mem2.0.add(ram_at) as u64) };
         b.readable = b.ram;
@@ -2422,10 +2398,10 @@ pub(crate) mod tests {
             Ok(true)
         })
         .unwrap();
-        let (req, rel, _, _) = b.store_barrier_snapshot().unwrap();
+        let (req, rel, _, _) = b.store_barrier_snapshot();
         assert_eq!((req, rel), (1, 1));
-        assert_eq!(load(&b, offset_of!(IoWindow, released)), 2);
-        assert_eq!(load(&b, offset_of!(IoWindow, tables_written)), 2);
+        assert_eq!(load(&b, offset_of!(IoWindow, released)), 1);
+        assert_eq!(load(&b, offset_of!(IoWindow, tables_written)), 1);
         for v in 0..2 {
             assert_eq!(record_word(&b.memory, v, None).load(SeqCst) & cache::FLUSH, 0);
         }
@@ -2441,7 +2417,7 @@ pub(crate) mod tests {
         let total = store_at + layout.backing_bytes() as usize;
         let mem = Arc::new(Memory::with_size(total).unwrap());
         b.memory = mem.clone();
-        b.store = Some(layout);
+        b.store = layout;
         b.store_offset = store_at;
         b.ram = unsafe { GuestRam::new(0, ram_bytes as u64, mem.0.add(ram_at) as u64) };
         b.readable = b.ram;
@@ -2529,7 +2505,7 @@ pub(crate) mod tests {
         assert_eq!(b.io_window_counts().granted, 1);
 
         // 4) Near-wrap (`GEN_ROLLED - 1`) on publication page at `BEFORE_PUBLISH`: triggers flush window and resets.
-        let store = b.store.unwrap();
+        let store = b.store;
         let hdr_off = b.store_offset + store.lookup_at() as usize;
         let page1_gen = || unsafe {
             std::sync::atomic::AtomicU32::from_ptr(
