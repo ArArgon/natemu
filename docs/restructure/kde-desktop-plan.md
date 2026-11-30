@@ -516,11 +516,11 @@ reproduction defects block.
   ```sh
   ulimit -n 61440; eval "$(/opt/homebrew/bin/brew shellenv)"   # an ssh login: open files and Homebrew (docs/testing.md)
   tools/natemu-test run --tier bench tests/bench/family.toml::bench/guest-build                # 1 vCPU: run P1
-  python3 tests/bench/loop_compare.py .natemu/runs/P1 ~/natemu-m1-low-cr3/.natemu/runs/20261127-153100-7c60 --case guest-build
+  python3 tools/vmlock.py shared python3 tests/bench/loop_compare.py .natemu/runs/P1 ~/natemu-m1-low-cr3/.natemu/runs/20261127-153100-7c60 --case guest-build
   TESTKIT_BENCH_VCPUS=4 tools/natemu-test run --tier bench tests/bench/family.toml::bench/guest-build tests/bench/family.toml::bench/guest-hackbench tests/bench/family.toml::bench/guest-locks   # run P4
-  python3 tests/bench/loop_compare.py .natemu/runs/P4 ~/natemu-m1-low-cr3/.natemu/runs/20261127-152634-3439
+  python3 tools/vmlock.py shared python3 tests/bench/loop_compare.py .natemu/runs/P4 ~/natemu-m1-low-cr3/.natemu/runs/20261127-152634-3439
   tools/natemu-test run tests/bench -k "desktop-kde-browser-profile and not warm"              # the perf case: run PD
-  python3 tests/bench/loop_compare.py .natemu/runs/PD ~/natemu-ubase/.natemu/runs/20261130-014520-72d5
+  python3 tools/vmlock.py shared python3 tests/bench/loop_compare.py .natemu/runs/PD ~/natemu-ubase/.natemu/runs/20261130-014520-72d5
   touch .natemu/runs/{P1,P4,PD}/keep                                                           # kept past the 20 newest
   ```
 

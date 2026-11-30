@@ -231,6 +231,7 @@ def main(argv=None) -> int:
 
 
 if __name__ == '__main__':
-    # Read-only: it reads finished runs' files and starts nothing (like run_desktop.py's `analyse`), so it runs by hand
-    # on whichever Mac holds the runs. testenv.require_framework(__file__) guards the scripts that start VMs; not this one.
+    # Read-only, but run as a program it goes through the machine's queue like the other reports (tests/README.md):
+    #     python3 tools/vmlock.py shared python3 tests/bench/loop_compare.py PROTOTYPE_RUN BASELINE_RUN
+    testenv.require_framework(__file__)
     sys.exit(main())
