@@ -534,6 +534,19 @@ reproduction defects block.
 
 ## M6 Store complete (a barrier; the deliverable)
 
+- **First loop run** (Mac mini M4, 4 vCPUs, prototype `u23` @`85dbe06e` against `main`'s stored runs, one run each,
+  `loop_compare.py`):
+  - `desktop-kde-browser-profile` (`20261130-032344-b7ac` vs `20261130-014520-72d5`): boot 1 291.22 → 264.27 s
+    (-9.3%, noise ±2.5), `session:idle-ready` 27.51 → 26.31 s (-4.4%, ±2), `app-chromium-1:start` 8.14 → 6.88 s
+    (-15.4%, ±0.6), Speedometer 3.00 → 4.10 (+37%, ±0.13).
+  - Buckets of boot 1 (vCPU-s): `pool` 44.96 → 3.18, `host` 95.75 → 64.12, `link` 37.87 → 11.55, `relink` 8.57 → 0;
+    worse: `lookup` 23.56 → 42.15, `miss` 22.80 → 33.82; all buckets 521.8 → 423.8.
+  - `guest-build` at 1 vCPU (`20261130-032248-898e` vs `20261127-153100-7c60`): total 15.044 → 16.025 s (+6.5%,
+    ±0.07): over the 3% bar.
+  - Counters naming U6's first costs: 78.5M L1 entries emptied by 223k CR3 loads; 23.2M guard misses, 2.4M at a dead
+    block's stub (forwarding); 24.3M linker trips for 10.7M links; 1.6M links deferred by `synced`. (`adoptions` counts
+    every L1 fill of a peer's block, not first adoptions per block: to be split.)
+
 ### U6 Iterate on the data
 
 - **Work:** take the largest cost the loop shows, change the design or the code that causes it (U0's hypotheses first,
