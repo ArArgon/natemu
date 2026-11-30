@@ -362,9 +362,11 @@ def storm(n, variant, mutate):
             if g[v]['r8'] < 1:
                 p.append(f'cpu{v}: no call made')
         return p
-    counters = [('unified', 'kills', '>=', 1)]
-    if n > 1:
-        counters += [('unified', 'kill_kicks', '>=', 1), ('unified', 'drains', '>=', 1)]
+    if variant == 'dma':   # (the host's DMA bumps the generation: a vCPU's `kills` count only its own; the posts are drained)
+        counters = [('unified', 'drains', '>=', 1)]
+    else:
+        counters = [('unified', 'kills', '>=', 1)]
+        counters += [('unified', 'kill_kicks', '>=', 1), ('unified', 'drains', '>=', 1)] if n > 1 else []
     if variant == 'checked':
         counters += [('unified', 'links_checked', '>=', 1)]
     if variant == 'guarded' and n > 1:
