@@ -334,17 +334,21 @@ def run_d6_shadow(a, host, runtime):
     s0, s1 = P.SYS_CODE(0), P.SYS_CODE(1)
     d0, d1 = P.SYS_D(0), P.SYS_D(1)
     req_f, dummy_f, done_f = d + 0x5800, d + 0x5808, d + 0x5810
-    n_sti = 256
+    n_sti = 12   # (copies: what one page of code holds)
     sti_c0 = (_install_idt(d0, 0x45, '.h_sti')
-              + '    lea r8, [rel .after_nop]\n'
+              + '    lea r8, [rel .an0]\n    lea r9, [rel .an1]\n'
               + '    cli\n    mov ecx, 0x1b\n    rdmsr\n    or eax, 0xc00\n    wrmsr\n'
               + '    mov ecx, 0x80f\n    mov eax, 0x1ff\n    xor edx, edx\n    wrmsr\n'
-              + f'    mov ecx, {n_sti}\n.outer:\n    sti\n    nop\n    jmp .sl\n'
-              + '.sl:\n    cli\n'
-              + f'    mov qword [{req_f:#x}], 1\n'
-              + (f'    lock add qword [{dummy_f:#x}], 1\n' * 24)
-              + '    sti\n    nop\n.after_nop:\n    cli\n    jmp .next\n'
-              + '.next:\n    dec ecx\n    jnz .outer\n'
+              # (Each round's `.sl` must be entered from the resident, where `fp-step` makes the stop pending. One
+              # `.sl` in a loop was, only while its `jmp .sl` stayed unlinked, which before U6 it did because CPU 1,
+              # spinning in linked code, held every link of CPU 0 back. So the rounds are copies, each run once: a
+              # block nobody has run is compiled and entered by the resident whatever is linked.)
+              + ''.join('    sti\n    nop\n' + f'    jmp .sl{k}\n.sl{k}:\n    cli\n'
+                        # (CPU 1 has taken the request, and is about to send, before the stepped stretch starts:
+                        # the wait loop ends the block, and the stretch is a new block the resident enters.)
+                        + f'    mov qword [{req_f:#x}], 1\n.w{k}:\n    cmp qword [{req_f:#x}], 0\n    jne .w{k}\n'
+                        + (f'    lock add qword [{dummy_f:#x}], 1\n' * 24)
+                        + f'    sti\n    nop\n.an{k}:\n    cli\n' for k in range(n_sti))
               + f'    mov qword [{done_f:#x}], 1\n    jmp .sd\n'
               + '.h_sti:\n    push rax\n    push rcx\n    push rdx\n'
               + f'    mov rcx, [{log_cnt:#x}]\n    cmp rcx, 250\n    jae .sskip\n'
@@ -375,11 +379,14 @@ def run_d6_shadow(a, host, runtime):
         if c['stats']['k1']['tail'][STEPS] < 1:
             problems.append(f"tail[STEPS]={c['stats']['k1']['tail'][STEPS]}, want >= 1")
         after_nop_rip = smp.num(c['gpr'][P.REGS.index('r8')])
+        # (The same place in every copy: `.an0` + k copies' length.)
+        copy = smp.num(c['gpr'][P.REGS.index('r9')]) - after_nop_rip
+        after_nops = {after_nop_rip + k * copy for k in range(n_sti)}
         buf = _mem_map(c)[d + 0x3000]
         cnt = int.from_bytes(buf[0xff8:0x1000], 'little')
         rips = [int.from_bytes(buf[0x1000 + 8 * k:0x1000 + 8 * (k + 1)], 'little') for k in range(min(cnt, 250))]
-        if after_nop_rip not in rips:
-            problems.append(f'want pending IRQ delivered at .after_nop ({after_nop_rip:#x}), got {[hex(r) for r in rips[:8]]}')
+        if not after_nops & set(rips):
+            problems.append(f'want pending IRQ delivered at an .after_nop ({after_nop_rip:#x} + k * {copy:#x}), got {[hex(r) for r in rips[:8]]}')
     print(f"d6/step-sti-pending: {'FAIL ' + '; '.join(problems) if problems else 'ok'}", flush=True)
     failures += [f'step-sti-pending: {p}' for p in problems]
 
