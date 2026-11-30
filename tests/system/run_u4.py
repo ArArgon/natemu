@@ -772,7 +772,7 @@ def l1_direct(n, variant, mutate):
         text = (f'    xor r8d, r8d\n    xor r9d, r9d\n    mov r12d, 1\n{l}:\n'
                 f'    mov rax, {FA(v) | LEAF4K:#x}\n    mov ebx, {VA(v):#x}\n    test r12d, 1\n    jz {l}_a\n'
                 f'    mov rax, {FB(v) | LEAF4K:#x}\n    mov ebx, {VB(v):#x}\n{l}_a:\n    mov [{entry:#x}], rax\n'
-                + ('' if mutate else f'    int {VEC_SVC:#x}\n') + f'    mov [{W + 1:#x}], r12d\n'
+                + ('' if mutate else f'    int {VEC_SVC:#x}\n') + f'    mov rdx, {W + 1:#x}\n    mov [rdx], r12d\n'
                 + called(T, 'ebx', 1) + called(T, 'ebx', 2) + called(W, 'r12d', 3) + called(W, 'r12d', 4)
                 + f'    inc r12d\n    cmp r12d, {K + 1}\n    jne {l}\n')
         umem, body = user_body(v, text)
