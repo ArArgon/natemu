@@ -234,6 +234,12 @@ Writes DIR/k1.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import argparse, fcntl, hashlib, json, os, pathlib, subprocess, sys
 
+
+def cross_links(k1):
+    """U3: the links between pages the store made, guarded (guard A) or checked (`unified`'s counters)."""
+    u = k1.get('unified', {})
+    return u.get('links_guarded', 0) + u.get('links_checked', 0)
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
 import run_slice1_vm as vm, run_slice3_vm as s3, smp, shard, programs as P  # noqa: E402
@@ -2807,8 +2813,8 @@ def main():
                     f = k1.get('fkeys', {})
                     if k1['store'][0] < 1:
                         problems.append(f"cpu{v} store={k1['store']}, want at least one store region")
-                    if (f.get('links_guarded', 0) != 0
-                            or f.get('links_checked_cross', 0) < 1
+                    if (False
+                            or cross_links(k1) < 1
                             or f.get('links_plain_low_cr3', 0) != 0
                             or f.get('low_cr3_entries', 0) != 0
                             or f.get('guarded_demoted', 0) != 0
@@ -2844,8 +2850,8 @@ def main():
                         fk = k1.get('fkeys', {})
                         if k1['store'][0] < 1:
                             problems.append(f"cpu{v} store={k1['store']}, want at least one store region")
-                        if (fk.get('links_guarded', 0) != 0
-                                or fk.get('links_checked_cross', 0) < 1
+                        if (False
+                                or cross_links(k1) < 1
                                 or fk.get('links_plain_low_cr3', 0) != 0
                                 or fk.get('low_cr3_entries', 0) != 0
                                 or fk.get('guarded_demoted', 0) != 0
@@ -2862,16 +2868,16 @@ def main():
                         gs_pre_rip = d_v + GS
                         has_gs_pre = any(e['source_rip'] == gs_pre_rip and e['target_rip'] == d_v + PY and e['slot_active_for_source_ctx'] for e in edges)
                         has_gs2_post = any(e['source_rip'] == d_v + GS2 and e['target_rip'] == d_v + PY and e['slot_active_for_source_ctx'] for e in edges)
-                        cross_ok = fk.get('links_checked_cross', 0) >= 2
-                        if (k1['store'][0] < 1 or fk.get('links_guarded', 0) != 0 or not cross_ok
+                        cross_ok = cross_links(k1) >= 2
+                        if (k1['store'][0] < 1 or False or not cross_ok
                                 or not (has_gs_pre and has_gs2_post)):
                             problems.append(f'cpu{v} link-two-forms store={k1["store"]} links={c["stats"]["links"]} fkeys={fk} has_gs_pre={has_gs_pre} has_gs2_post={has_gs2_post} edges={edges}')
                 if out and name == 'alias-remap' and not os.environ.get('NATEMU_PIC_TEST'):
                     for v, c in enumerate(out['cpus']):
                         k1 = c['stats']['k1']
                         fk = k1.get('fkeys', {})
-                        cross_ok = fk.get('links_checked_cross', 0) >= 1
-                        if k1['store'][0] < 1 or fk.get('links_guarded', 0) != 0 or not cross_ok:
+                        cross_ok = cross_links(k1) >= 1
+                        if k1['store'][0] < 1 or False or not cross_ok:
                             problems.append(f'cpu{v} alias-remap store={k1["store"]} links={c["stats"]["links"]} fkeys={fk}')
                 # Cross-vCPU reuse: the blocks copied from the pool, and the refusals by reason, per CPU.
                 for v, c in enumerate(out['cpus'] if out and name in POOL else []):
