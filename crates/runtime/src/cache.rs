@@ -320,19 +320,48 @@ fn store_layout() -> area::store::Layout {
 pub fn store_epoch() -> u64 {
     unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).epoch) }.load(SeqCst)
 }
-/// U3 (shared-code plan section 4): vCPU `v`'s `synced` word: all ones while it is in its resident (stored at every
-/// entry from generated code, [`synced_enter`]) or away, else the counter at its last `eret` into generated code (the
-/// gate's `resume_exception` stores it).
+/// U3 (shared-code plan section 4), U6: vCPU `v`'s `synced` word: the counter at its last entry into its resident
+/// from generated code ([`synced_enter`]), or all ones while it is away in a wait or a host exit ([`synced_away`]).
+///
+/// The linker's rule ([`behind`]): a direct link into a block of stamp s is written only when every other vCPU's
+/// word is above s. Why that is the B2 rule (a vCPU follows a link into words only after a context synchronization
+/// event later than their synchronization):
+/// - **A counter e > s:** the vCPU read e inside its resident, after the block's synchronization completed, so every
+///   run of generated code it starts from then on begins with an `eret` later than s. A stale read gives an older
+///   entry's counter, which only defers.
+/// - **All ones:** the vCPU is away, or it is on its way back and its store of the counter ([`synced_back`]) is not
+///   complete; that store is followed by `dsb ish` before anything else, so the linker's read, itself later than
+///   s, precedes the barrier's end, and the `eret` comes after it.
+///
+/// Before U6 the word was all ones for every stay in the resident and the counter at the `eret`: a store and a
+/// `dsb ish` on every trip's way out (review M3: without the barrier a linker could read a stale all-ones after the
+/// `eret`). Stamping the entry needs neither: one plain store a trip, and the barrier only on the return from a
+/// wait.
 fn synced_of(v: usize) -> &'static AtomicU64 {
     unsafe { &*((area::store::LOOKUP_VA + area::store::synced_at(v)) as *const AtomicU64) }
 }
 fn synced_own() -> &'static AtomicU64 {
     synced_of(vcpu())
 }
-/// U3: this vCPU has left generated code: until its next `eret` it runs none, so any block may be linked under it.
+/// U6: this vCPU has entered its resident from generated code: the counter, read here (after the exception entry;
+/// any later `eret` is later than it), in its `synced` word. A plain store: a reader that misses it sees an older
+/// entry.
 #[inline(always)]
 pub fn synced_enter() {
+    let t: u64;
+    unsafe { asm!("mrs {t}, cntvct_el0", t = out(reg) t, options(nomem, nostack, preserves_flags)) };
+    synced_own().store(t, core::sync::atomic::Ordering::Relaxed);
+}
+/// U6: this vCPU goes away (a host exit, a `wfi` wait, its end): it runs no generated code until [`synced_back`], so
+/// nothing waits for it. (A reader that misses the store sees its last entry and only defers.)
+fn synced_away() {
     synced_own().store(u64::MAX, SeqCst);
+}
+/// U6: back from away: the counter, and `dsb ish` so that no linker reads all ones once this returns (the one place
+/// the `synced` rule needs a barrier: a stale all-ones is the only stale value that would permit a link).
+fn synced_back() {
+    synced_own().store(stamp_now(), SeqCst);
+    unsafe { asm!("dsb ish", options(nostack, preserves_flags)) };
 }
 /// U3: the counter, read after a context synchronization: a block's `stamp` once its code is synchronized.
 fn stamp_now() -> u64 {
@@ -356,8 +385,8 @@ fn nudge_behind(bits: u64) {
     let now = stamp_now();
     for v in (0..MAX_VCPUS).filter(|v| bits & 1 << v != 0) {
         let since = synced_of(v).load(SeqCst);
-        // (`MAX`: it is in its resident by now. A stay already kicked: the kick is on its way.)
-        if since == u64::MAX || now.wrapping_sub(since) < area::SYNCED_KICK_TICKS || control().synced_kicked[v] == since {
+        // (`MAX`: it is away by now; 0: not started. A stay already kicked: the kick is on its way.)
+        if since == u64::MAX || since == 0 || now.wrapping_sub(since) < area::SYNCED_KICK_TICKS || control().synced_kicked[v] == since {
             continue;
         }
         control().synced_kicked[v] = since;
@@ -970,8 +999,8 @@ pub fn fill_head(dispatcher: &[u8]) -> bool {
         }
     }
     synchronize_head(area::DISPATCH as u64, area::DISPATCH_BYTES);
-    // U3: from here on the `eret` path stores the counter in this vCPU's `synced` word (it is in its resident now).
-    synced_own().store(u64::MAX, SeqCst);
+    // U6: in its resident now, as at an entry from generated code (its first `eret` comes after this).
+    synced_back();
     control().synced_ptr = synced_own() as *const AtomicU64 as u64;
     control().l1_table == 0 && form
 }
@@ -3755,6 +3784,7 @@ pub(crate) fn barrier_leave_host(s: &mut natemu_abi::execution::State) -> u64 {
     if prev & area::AWAY_BARRIER == 0 {
         control().away |= area::AWAY_BARRIER;
         store_barrier(vcpus).leave(v);
+        synced_away();
     }
     prev
 }
@@ -3781,6 +3811,7 @@ pub(crate) fn barrier_leave_wait(s: &mut natemu_abi::execution::State) -> u64 {
         let vcpus = s.vcpus as usize;
         control().away |= area::AWAY_BARRIER;
         store_barrier(vcpus).leave(v);
+        synced_away();
     }
     prev
 }
@@ -3803,6 +3834,7 @@ pub(crate) fn barrier_leave_halt(vcpus: usize) {
     if control().away & area::AWAY_BARRIER == 0 {
         control().away |= area::AWAY_BARRIER;
         store_barrier(vcpus).leave(v);
+        synced_away();
     }
     let _ = take_shadows();
     for i in 0..natemu_abi::execution::cache::DROP_SLOTS {
@@ -3822,6 +3854,8 @@ pub(crate) fn barrier_return(s: &mut natemu_abi::execution::State) {
     let seen = control().barrier_epoch;
     let mut catchup = store_barrier(vcpus).back(v, seen);
     control().away &= !area::AWAY_BARRIER;
+    // (U6: in its resident again, as at an entry from generated code; complete before anything else.)
+    synced_back();
     while let Some(e) = catchup {
         crate::execution::peer_flush(s, e);
         let next_seen = control().barrier_epoch;

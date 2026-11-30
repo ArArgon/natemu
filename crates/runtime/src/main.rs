@@ -38,9 +38,6 @@ global_asm!(include_str!("gates.S"),
     profile=const cfg!(feature = "profile") as u64,
     resume_time=const natemu_abi::execution::cache::LOOKUP_VA
         + (natemu_abi::execution::cache::PCID_STUDY + natemu_abi::sample::HEAD_RESUME_TIME) as u64,
-    synced_ptr=const natemu_abi::execution::cache::LOOKUP_VA
-        + (natemu_abi::execution::cache::CONTROL
-            + offset_of!(natemu_abi::execution::cache::Control, synced_ptr)) as u64,
 );
 
 fn shared() -> *mut Shared {
