@@ -41,6 +41,11 @@ Cases (vCPU 0 is the writer or coordinator; the others are readers):
   another frame per vCPU (`mov eax, 0x5000 + v; ret`): each vCPU calls S K times and gets its own T every time. `base`
   at CPL 0 (checked links), `user` at CPL 3 (guarded).
 
+- `spin-link` (U6): the other vCPUs spin in one linked block with interrupts off (`inc; cmp [flag], 0; je`): they never
+  pass their residents. vCPU 0 then runs code nobody has run (`call F; dec; jnz`, F on another page) M times: exact
+  count. Its links are into code newer than the spinners' last entry, so they wait for the spinners (`synced` against
+  `stamp`); a spinner that has stayed in generated code too long is kicked through its resident, and the links are
+  made: `link_trips` stays far below M (without the kick every iteration is a linker trip), `synced_kicks` >= 1.
 - `gtlb` (U6, the global-page code TLB): S (`jmp T`, T on the next page) and T (`mov eax, imm; ret`) at upper-half
   addresses through global leaves, every vCPU with its own tables (S's frame the same everywhere), at CPL 0: S's link
   to T is guarded by the global-page code TLB. vCPU 0 maps T's page to frame A and frame B in turn, K times, and
@@ -103,7 +108,7 @@ GPR = ('rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi', 'r8', 'r9', 'r10'
 
 CASES = {'xsmc-storm': ('direct', 'in-page', 'checked', 'guarded', 'computed', 'crossing', 'ram-alias', 'dma', 'one-region'),
          'herd': ('base',), 'link-peer': ('base',), 'spec-mix': ('base',), 'bp-adopt': ('base',),
-         'guard-xkill': ('base', 'user', 'wrap'), 'xas-link': ('base', 'user'), 'gtlb': ('base', 'large', 'off')}
+         'guard-xkill': ('base', 'user', 'wrap'), 'xas-link': ('base', 'user'), 'gtlb': ('base', 'large', 'off'), 'spin-link': ('base',)}
 
 
 def gate(addr, dpl=0):
@@ -689,7 +694,28 @@ def gtlb(n, variant, mutate):
                  judge=judge, counters=counters)]
 
 
-BUILD = {'gtlb': gtlb, 'xsmc-storm': storm, 'herd': herd, 'link-peer': link_peer, 'spec-mix': spec_mix, 'bp-adopt': bp_adopt,
+def spin_link(n, variant, mutate):
+    M = 200000
+    F = LP + 0x800
+    funcs = [(LP, bytes(0x800) + (b'\x49\x83\xc0\x02\xc3' if mutate else b'\x49\xff\xc0\xc3'))]   # inc r8 (add r8, 2); ret
+    ls, lw, lc = lab('s'), lab('s'), lab('s')
+    # The spinners: ready, then one block that loops on itself until vCPU 0's flag (IF = 0, no timer: no resident trip).
+    spin = lambda v: f'    mov qword [{READY + 8 * v:#x}], 1\n{ls}:\n    inc rax\n    cmp qword [{SIG:#x}], 0\n    je {ls}\n'
+    # vCPU 0: the spinners are in their loops (a delay of its own after their READY: their blocks are linked by then),
+    # then the fresh code.
+    body0 = (wait_readers(n) + f'    mov ecx, 3000000\n{lw}:\n    dec ecx\n    jnz {lw}\n'
+             f'    xor r8d, r8d\n    mov ecx, {M}\n    jmp {lc}\n    align 64\n{lc}:\n    mov rdx, {F:#x}\n    call rdx\n    dec ecx\n    jnz {lc}\n'
+             f'    mov qword [{SIG:#x}], 1\n')
+
+    def judge(g):
+        return [f"cpu0: F ran {g[0]['r8']} times, want {M}"] if g[0]['r8'] != M else []
+    counters = [('unified', 'link_trips', '<=', M // 10)] + ([('unified', 'synced_kicks', '>=', 1)] if n > 1 else [])
+    return [dict(tag=variant, bodies=[body0] + [spin(v) for v in range(1, n)], funcs=funcs, memory=[], env={'NATEMU_PIC': 'off'},
+                 shape=False, judge=judge, counters=counters, metrics=[('unified', 'link_trips'), ('unified', 'links_deferred_synced'),
+                                                                        ('unified', 'synced_kicks')])]
+
+
+BUILD = {'spin-link': spin_link, 'gtlb': gtlb, 'xsmc-storm': storm, 'herd': herd, 'link-peer': link_peer, 'spec-mix': spec_mix, 'bp-adopt': bp_adopt,
          'guard-xkill': guard_xkill, 'xas-link': xas_link}
 
 
