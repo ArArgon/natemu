@@ -197,13 +197,19 @@ resume_exception:
 .endif
     // U3, U6 (shared-code plan section 4): `synced[v]`, the counter at a moment this vCPU was in its resident: read
     // here, before the `eret`, as `cache::synced_enter` reads it at the entry. A plain store with no barrier: a
-    // linker that misses it reads the entry's counter and only defers (`cache::synced_of`). Scratch registers only,
-    // before `mov sp`.
+    // linker that misses it reads the entry's counter and only defers (`cache::synced_of`). Except after all ones
+    // (the vCPU was away during this stay, or this is its start): a linker that still read all ones after the `eret`
+    // could link into code synchronized after it, so that one store is completed (`dsb ish`) first. Scratch
+    // registers only (x9-x11 are loaded from the frame below; the flags are SPSR's to restore), before `mov sp`.
     ldr x9, ={synced_ptr}
     ldr x9, [x9]
     cbz x9, 2f
+    ldr x11, [x9]
     mrs x10, cntvct_el0
     str x10, [x9]
+    cmn x11, #1
+    b.ne 2f
+    dsb ish
 2:
     mov x16, x0
     ldr x9, [x16, #{sp_offset}]

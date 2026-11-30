@@ -330,9 +330,10 @@ pub fn store_epoch() -> u64 {
 /// - **A counter e > s:** the vCPU read e inside its resident, after the block's synchronization completed, so every
 ///   run of generated code it starts from then on begins with an `eret` later than s (the read before an `eret`
 ///   too: the `eret` follows it). A stale read gives an older counter, which only defers.
-/// - **All ones:** the vCPU is away, or it is on its way back and its store of the counter ([`synced_back`]) is not
-///   complete; that store is followed by `dsb ish` before anything else, so the linker's read, itself later than
-///   s, precedes the barrier's end, and the `eret` comes after it.
+/// - **All ones:** the vCPU is away, or back in its resident after being away during this stay, or on its way out
+///   with its store of the counter not complete. That one store (the gate finds all ones in the word) is followed by
+///   `dsb ish` before the `eret`, so the linker's read, itself later than s, precedes the barrier's end, and the
+///   `eret` comes after it.
 ///
 /// Two things this stands on. The counter is one clock for every vCPU: the host gives each the virtual-timer
 /// offset 0 (`crates/host/src/vm.rs`), so `cntvct_el0` compares across vCPUs, as the stamp's comparison always
@@ -341,8 +342,8 @@ pub fn store_epoch() -> u64 {
 ///
 /// Before U6 the word was all ones for every stay in the resident and the counter at the `eret`: a store and a
 /// `dsb ish` on every trip's way out (review M3: without the barrier a linker could read a stale all-ones after the
-/// `eret`). With no all-ones for a stay in the resident, the stores need no barrier: two plain stores a trip, and
-/// the barrier only on the return from a wait. (The entry's store alone would do; the exit's lets a link through as
+/// `eret`). With no all-ones for an ordinary stay in the resident, the stores need no barrier: two plain stores a
+/// trip, and the barrier only at the end of a stay that went away (a host exit or a wait: a long trip already). (The entry's store alone would do; the exit's lets a link through as
 /// soon as a peer that was in its resident at the stamp leaves it, instead of at its next entry.)
 fn synced_of(v: usize) -> &'static AtomicU64 {
     unsafe { &*((area::store::LOOKUP_VA + area::store::synced_at(v)) as *const AtomicU64) }
@@ -359,16 +360,10 @@ pub fn synced_enter() {
     unsafe { asm!("mrs {t}, cntvct_el0", t = out(reg) t, options(nomem, nostack, preserves_flags)) };
     synced_own().store(t, core::sync::atomic::Ordering::Relaxed);
 }
-/// U6: this vCPU goes away (a host exit, a `wfi` wait, its end): it runs no generated code until [`synced_back`], so
-/// nothing waits for it. (A reader that misses the store sees its last entry and only defers.)
+/// U6: this vCPU goes away (a host exit, a `wfi` wait, its end): it runs no generated code before the `eret` that
+/// ends this stay, so nothing waits for it. (A reader that misses the store sees its last entry and only defers.)
 fn synced_away() {
     synced_own().store(u64::MAX, SeqCst);
-}
-/// U6: back from away: the counter, and `dsb ish` so that no linker reads all ones once this returns (the one place
-/// the `synced` rule needs a barrier: a stale all-ones is the only stale value that would permit a link).
-fn synced_back() {
-    synced_own().store(stamp_now(), SeqCst);
-    unsafe { asm!("dsb ish", options(nostack, preserves_flags)) };
 }
 /// U3: the counter, read after a context synchronization: a block's `stamp` once its code is synchronized.
 fn stamp_now() -> u64 {
@@ -1026,7 +1021,7 @@ pub fn fill_head(dispatcher: &[u8]) -> bool {
     }
     synchronize_head(area::DISPATCH as u64, area::DISPATCH_BYTES);
     // U6: all ones, as the host left it: a vCPU starts away (it may wait long for its mailbox or a SIPI), and the
-    // start's `barrier_return` stamps it before its first block ([`synced_back`]).
+    // gate stamps it, and completes the store, before its first `eret`.
     synced_away();
     control().synced_ptr = synced_own() as *const AtomicU64 as u64;
     control().l1_table == 0 && form
@@ -3950,8 +3945,8 @@ pub(crate) fn barrier_return(s: &mut natemu_abi::execution::State) {
     let seen = control().barrier_epoch;
     let mut catchup = store_barrier(vcpus).back(v, seen);
     control().away &= !area::AWAY_BARRIER;
-    // (U6: in its resident again, as at an entry from generated code; complete before anything else.)
-    synced_back();
+    // (U6: its `synced` word stays all ones to the end of this stay in the resident: the gate's `eret` path stamps
+    // it and completes that store, [`synced_of`].)
     while let Some(e) = catchup {
         crate::execution::peer_flush(s, e);
         let next_seen = control().barrier_epoch;
