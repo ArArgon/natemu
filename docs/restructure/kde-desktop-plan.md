@@ -414,9 +414,9 @@ reproduction defects block.
   - guest stores and host DMA bump the page's generation and drain every vCPU's L1 entries of that frame through its
     frame index, in R4's order;
   - a safe generation rollover.
-- **Tests:** the ones a measurement must be able to trust: self-modifying code at 2-4 vCPUs; host DMA into code pages,
-  parked and live; a competing reader of a record not yet ready; a near-wrap generation unit case. Section 9's full
-  mutation set runs before landing (U7).
+- **Tests:** the ones a measurement must be able to trust: U4's `xsmc-storm` (self-modifying code at 2-4 vCPUs, and
+  DMA), `herd` (a competing reader of a record not yet ready), `spec-mix` and `bp-adopt`; a near-wrap generation unit
+  case. Section 9's full mutation set runs before landing (U7).
 - **Done when:** those cases pass at 1-4 vCPUs (targeted cases, not whole families).
 
 ### U3 Links in shared code: local links and guard A (D3, D4, D10)
