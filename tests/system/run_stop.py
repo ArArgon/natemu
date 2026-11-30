@@ -648,17 +648,23 @@ def run_d5_guard(a, host, runtime):
     failures += [f'step-dispatch-merge: {p}' for p in problems]
 
     # Sub-case 3: 2 vCPUs; CPU 0 enters DISPATCH with stop_wanted = 1 (`STOP_TEST=fp-step`) while CPU 1 sends 0x45 SGI -> `at_once` merges.
+    # CPU 0's loop runs on (1000 rounds at a time, 40M at most) until CPU 1 has sent `dm_sgis` IPIs since it began (CPU 1
+    # counts them at `sent`): a loop of fixed length ended before CPU 1's thread sent one on a loaded machine (U7).
+    sent, dm_sgis = sync_page + 16, 64
     d0_body = ('    cli\n    mov ecx, 0x1b\n    rdmsr\n    or eax, 0xc00\n    wrmsr\n'
                '    mov ecx, 0x80f\n    mov eax, 0x1ff\n    xor edx, edx\n    wrmsr\n'
                f'.wd:\n    cmp qword [{ready_flag:#x}], 0\n    je .wd\n'
+               f'    mov rsi, [{sent:#x}]\n    add rsi, {dm_sgis}\n    xor r9d, r9d\n'
                '    lea rax, [rel .d2a]\n    lea rbx, [rel .d2b]\n    mov ecx, 40000\n.dm:\n    xchg rax, rbx\n    jmp rax\n'
-               '.d2a:\n    dec ecx\n    jnz .dm\n    jmp .dmd\n.d2b:\n    dec ecx\n    jnz .dm\n.dmd:\n'
+               '.d2a:\n    dec ecx\n    jnz .dm\n    jmp .dmc\n.d2b:\n    dec ecx\n    jnz .dm\n'
+               f'.dmc:\n    cmp [{sent:#x}], rsi\n    jae .dmd\n    inc r9\n    cmp r9, 40000\n    jae .dmd\n    mov ecx, 1000\n    jmp .dm\n.dmd:\n'
                f'    mov qword [{done_flag:#x}], 1\n')
     c1_dm = ('    mov ecx, 0x1b\n    rdmsr\n    or eax, 0xc00\n    wrmsr\n'
              '    mov ecx, 0x80f\n    mov eax, 0x1ff\n    xor edx, edx\n    wrmsr\n'
              f'    mov qword [{ready_flag:#x}], 1\n'
              f'.pl:\n    cmp qword [{done_flag:#x}], 0\n    jne .pd\n'
              '    mov ecx, 0x830\n    mov eax, 0x45\n    xor edx, edx\n    wrmsr\n'
+             f'    lock inc qword [{sent:#x}]\n'
              '    mov esi, 400\n.dl:\n    dec esi\n    jnz .dl\n    jmp .pl\n.pd:\n')
     dm_prog = {
         'format': 'natemu-smp-v1', 'name': 'd5-dispatch-merge', 'ncpu': 2, 'system': True, 'params': {},
@@ -674,7 +680,8 @@ def run_d5_guard(a, host, runtime):
     if cpus:
         c = cpus[0]
         if c['stats']['k1'].get('dispatch_merged', 0) < 1 or c['kicks']['stops_dispatch'] < 1:
-            problems.append(f"dispatch_merged={c['stats']['k1'].get('dispatch_merged', 0)} stops_dispatch={c['kicks']['stops_dispatch']}, want >= 1")
+            problems.append(f"dispatch_merged={c['stats']['k1'].get('dispatch_merged', 0)} stops_dispatch={c['kicks']['stops_dispatch']}, want >= 1 "
+                            f"(rounds past 40000: {smp.num(c['gpr'][P.REGS.index('r9')])}; kicks {[x['kicks'] for x in cpus]})")
     print(f"d5/dispatch-merge: {'FAIL ' + '; '.join(problems) if problems else 'ok'}", flush=True)
     failures += [f'dispatch-merge: {p}' for p in problems]
 
@@ -786,13 +793,15 @@ def run_d5_guard(a, host, runtime):
         sp = _mem_map(cpus[0])[guard_sync]
         oh, brf = int.from_bytes(sp[16:24], 'little'), int.from_bytes(sp[24:32], 'little')
         if k0['irqs'] != 0 or k0['merged'] != 0 or k0['stops_entry'] < 1 or oh < 1 or brf != 0:
-            problems.append(f"spurious guard: irqs={k0['irqs']} merged={k0['merged']} stops_entry={k0['stops_entry']} oh={oh} brf={brf}")
+            problems.append(f"spurious guard: irqs={k0['irqs']} merged={k0['merged']} stops_entry={k0['stops_entry']} oh={oh} brf={brf} "
+                            f"(kicks {[c['kicks'] for c in cpus]})")
     cpus2, p2 = _run_driver(h_host, h_rt, a.fexc, dm_prog, a.out / 'd5' / 'spurious-dispatch', env=_clean_env(NATEMU_PIC='off', NATEMU_STOP_TEST='spurious'))
     problems += p2
     if cpus2:
         k0 = cpus2[0]['kicks']
         if k0['irqs'] != 0 or k0['merged'] != 0 or k0['stops_dispatch'] < 1:
-            problems.append(f"spurious dispatch: irqs={k0['irqs']} merged={k0['merged']} stops_dispatch={k0['stops_dispatch']}")
+            problems.append(f"spurious dispatch: irqs={k0['irqs']} merged={k0['merged']} stops_dispatch={k0['stops_dispatch']} "
+                            f"(kicks {[c['kicks'] for c in cpus2]})")
     print(f"d5/spurious-resume: {'FAIL ' + '; '.join(problems) if problems else 'ok'}", flush=True)
     failures += [f'spurious-resume: {p}' for p in problems]
     return failures
