@@ -702,6 +702,14 @@ reproduction defects block.
   the per-vCPU template hint gives up cross-vCPU and cross-process template copies. **Not kept as is;** being redone
   with a bounded shared template index by frame key next to `hash_at`.
 
+- **A/B 10: `u7-cr3` @`87451616`** (global L1 entries no longer on the CR3 list: a CR3 load walks only what it must
+  empty, as `main` does; [u7-cr3.md](u7-cr3.md); rented M4 experiment: 3,867 → 674 ns a CR3 load on `int80`, `main`
+  616). Mac mini M4, two interleaved rounds against `eac03c7d` (`~/natemu-u7c`, `~/natemu-u7cr`, runs
+  `20261130-124637-8283` … `-130000-3894`): `guest-hackbench32-int80`, `guest-mem`, `guest-build` at 1 and 4 vCPUs,
+  `guest-hackbench` and `guest-locks` at 4 level (the per-load saving, about 0.2 s a boot on `int80`, is inside these
+  cases' noise); plain desktop boot 1 231.5 → 223.4 s (inside its ±5 s), every row level. **Kept** (correct, removes a
+  scan, no cost).
+
 ### U7 Land
 
 - **Work:** section 9's full mutation set; the gate at the exact commit (a mosaic allowed); the scorecard against `main`
