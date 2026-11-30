@@ -76,6 +76,11 @@ fn class(e: Event) -> Class {
 #[inline(never)]
 pub(super) fn deliver(s: &mut State, event: Event) {
     let p = crate::perf::enter(crate::perf::DELIVERY);
+    // U6 (u6-locks): an external interrupt (the guest's timer tick, if nothing else) asks the low-CR3 rule, so a vCPU
+    // whose code no longer misses still learns that its period began.
+    if let Event::External { .. } = event {
+        crate::cache::low_cr3_tick();
+    }
     delivery(s, event);
     crate::perf::leave(p);
 }

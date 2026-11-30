@@ -1292,9 +1292,12 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
         }
     }
     // U6 (u6-locks): decided before anything of the table is read, since a period's start clears the user tables.
+    // (The rule is asked at every fill, a supervisor block's too: a vCPU whose user code no longer misses would
+    // otherwise never learn that its period began.)
     let direct = {
+        let low = low_cr3();
         let f = block_by_id(id).flags;
-        f & GUARDED != 0 && f & (PIC | TRANSLATION | INSTANCE) == 0 && !area::guard_global(rip) && low_cr3()
+        low && f & GUARDED != 0 && f & (PIC | TRANSLATION | INSTANCE) == 0 && !area::guard_global(rip)
     };
     let (context, flags, guest_bytes, source_gpa, entry, guard_va) = {
         let b = block_by_id(id);
@@ -4154,6 +4157,10 @@ fn low_cr3() -> bool {
         enter_low_cr3();
     }
     active
+}
+/// The rule asked outside a fill (an external interrupt's delivery): a period that begins clears the user tables.
+pub fn low_cr3_tick() {
+    low_cr3();
 }
 /// A low-CR3 period begins: the user tables are cleared, so that the entries that enter guard stubs (hot ones are
 /// never filled again otherwise) are filled again at their bodies.

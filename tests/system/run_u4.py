@@ -67,7 +67,8 @@ Cases (vCPU 0 is the writer or coordinator; the others are readers):
   round into W's immediate (a kill of W's frame); T must return the new frame's value and W the round, twice each. An
   entry that outlived the INVLPG, the CR3 load or the kill would run the old code. `base`: `NATEMU_LOW_CR3=always`
   (every such fill enters the body; strict on `l1_direct_fills` and on the entries emptied by each event); `off`:
-  `NATEMU_LOW_CR3=off` (the stubs; no such fill); `rate`: the vCPU's own rule, after its warm-up's CR3 loads.
+  `NATEMU_LOW_CR3=off` (the stubs; no such fill); `rate`: the vCPU's own rule: a period begins after its warm-up's
+  CR3 loads and a second without one (strict on `low_cr3_entries`), and the rounds' loads end it.
 
 Counters (separate from the verdict): the U2/U3 counters (each vCPU's `stats.k1.unified`, summed: `adoptions`,
 `lost_cases`, `refusals`, `refusals_debug`, `kills`, `drains`, `links_local`, `links_guarded`, `links_checked`,
@@ -777,9 +778,11 @@ def l1_direct(n, variant, mutate):
                 + f'    inc r12d\n    cmp r12d, {K + 1}\n    jne {l}\n')
         umem, body = user_body(v, text)
         mem += umem
-        # (`rate`: the vCPU's own rule decides. Its warm-up's CR3 loads first; the rounds' loads then keep the rate high
-        # or not as the host's speed has it: the oracle holds either way.)
-        warm = '    mov rax, cr3\n    mov cr3, rax\n' * 8 if variant == 'rate' else ''
+        # (`rate`: the vCPU's own rule decides. Its warm-up's 8 CR3 loads, then 2^32 turns of an empty loop with none
+        # (a second or more on any host: the rule asks for 0.4 s), so the first fill after it begins a low-CR3 period;
+        # the rounds' own CR3 loads, one every other round, end it again.)
+        lb = lab('d')
+        warm = ('    mov rax, cr3\n    mov cr3, rax\n' * 8 + f'    mov rcx, {1 << 32:#x}\n{lb}:\n    dec rcx\n    jnz {lb}\n') if variant == 'rate' else ''
         bodies.append(warm + body)
     ls = lab('d')
     svc = (f'    test r12d, 2\n    jz {ls}\n    mov rax, {T:#x}\n    invlpg [rax]\n    iretq\n{ls}:\n'
@@ -791,7 +794,8 @@ def l1_direct(n, variant, mutate):
                 for v in range(n) if g[v]['r9'] or g[v]['r8'] != 4 * K]
     counters = {'base': [('unified', 'l1_direct_fills', '>=', K), ('unified', 'l1_emptied.invlpg', '>=', K // 4),
                          ('unified', 'l1_emptied.cr3', '>=', K // 4), ('unified', 'l1_emptied.kill', '>=', K // 2)],
-                'off': [('unified', 'l1_direct_fills', '<=', 0)], 'rate': []}[variant]
+                'off': [('unified', 'l1_direct_fills', '<=', 0)],
+                'rate': [('unified', 'low_cr3_entries', '>=', n), ('unified', 'l1_direct_fills', '>=', n)]}[variant]
     env = {'NATEMU_PIC': 'off'} | {'base': {'NATEMU_LOW_CR3': 'always'}, 'off': {'NATEMU_LOW_CR3': 'off'}, 'rate': {}}[variant]
     return [dict(tag=variant, bodies=bodies, funcs=funcs, memory=mem, cr3=cr3, env=env, shape=False, svc=svc, judge=judge,
                  counters=counters, metrics=[('unified', 'l1_direct_fills'), ('unified', 'low_cr3_entries'), ('unified', 'guard_misses')])]
