@@ -1848,6 +1848,10 @@ pub mod cache {
         /// `stop::UNSUPPORTED_CODE_MODE`, at its entry): for the CPU start-up tests that observe each start state there
         /// (`tests/system` `initsipi` and `initsipi-1`, the entry regime). Appended.
         pub interpreter_off: u64,
+        /// U4, set by the host from `NATEMU_L1_ARENA_CAP` (tests only; zero, the default, is [`L1_ARENA_ITEMS`]): the L1
+        /// arena's capacity in items, so a few blocks fill it and its failed compaction runs (`tests/system`
+        /// `k1-arena-full`). Appended.
+        pub l1_arena_cap: u64,
         /// M2 Part 2, the firmware boot mode: the firmware image's size (`super::FIRMWARE_END` - size .. 4 GiB), set by the
         /// host at prepare; 0, the default, is none. Read only where a page is found outside guest RAM. Appended.
         pub firmware_bytes: u64,

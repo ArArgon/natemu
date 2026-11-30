@@ -496,6 +496,12 @@ reproduction defects block.
   review of U1-U3 together by a model other than their authors.
 - **Done when:** the ladder through rung 8 is clean and the review's substantive findings are fixed.
 
+- **Ladder status** (`u23` @`ebc73ac2`, [stress-u4.md](stress-u4.md)): rung 6 (`x3-stress` 6/6, `l4a-stress` 2/2,
+  `io-campaign` 9/9 including `io-stress-n2`/`-n4`) and rung 7 (stress-ng, all 18 parts at smoke size at 4 vCPUs: 151 of
+  153 stressor runs pass and the 2 others are the listed expected failures; `code1`, `split`, `ipc1` again at
+  `scale=0.25`: all pass) found no shared-store defect. Rented M4 and M2 Max. Rungs 3-5: [ladder-u1.md](ladder-u1.md)
+  and the `u4-fix` work.
+
 ### U5 The iteration loop
 
 - **Work:** one loop that turns a change into numbers and a profile, with everything from framework cases:
@@ -554,6 +560,20 @@ reproduction defects block.
   (-5 to -6%, two runs). So the desktop `perf` case's Speedometer gain needs the plain-build desktop pair to confirm
   it, and the lock- and switch-heavy cases lose about what `main`'s A1 low-CR3 plain links gave (L6.4: -21% on
   `guest-locks`): U6's first targets with the kernel edges' code TLB.
+
+- **Plain-build desktop pair** (Mac mini M4, `desktop-kde-browser`, 4 vCPUs, `main` `29426291` run
+  `20261130-035146-91bc` against prototype `u23` @`385fc86f` (review S1, M2 fixed) run `20261130-035643-bc43`, one run
+  each): boot 1 288.77 → 240.36 s (-16.8%), `session:shell` 21.30 → 19.98 s (-6.2%, within its ±2), `session:idle-ready`
+  26.24 → 22.19 s (-15.4%), `app-chromium-1:start` 7.79 → 6.44 s (-17.2%), `app-chromium-2:start` 3.79 → 2.67 s (-29.7%,
+  just inside twice the noise), `app-firefox-1:start` 9.03 → 7.74 s (-14.3%), `app-firefox-2:start` 4.08 → 2.32 s
+  (-43.2%), Speedometer 2.97 → 4.17 (+40%). The `perf` case's gain was not a logging artefact: the plain build gains more.
+
+- **After the review fixes** (Mac mini M4, `unified-store` @`be33f16c`, one run each): `guest-build` at 1 vCPU
+  15.044 → 14.925 s (-0.8%, within the 3% bar; `cold_exits` 54 → 0; run `20261130-040646-ff8f`); at 4 vCPUs
+  (`20261130-040505-4713`) `guest-build` 8.342 → 8.134 s (-2.5%), `guest-hackbench` 8.876 → 10.136 s (+14.2%, ±0.13),
+  `guest-locks` 13.581 → 15.327 s (+12.9%, ±0.48); standalone `speedometer-natemu` 3.157 → 2.931 (-7.2%; three prototype
+  runs 2.93-2.99, run `20261130-040736-9d9a`). Open: the switch-heavy 4-vCPU cases and the standalone Speedometer, whose
+  steady state (JIT execution, not cold compiles) is what U6's link and guard work targets.
 
 ### U6 Iterate on the data
 

@@ -198,3 +198,13 @@ S2 numbers); mechanism as U0 finding 1 states. No other bucket can be checked.
   `k1.page_fault_us`, `k1.invlpg_us` are the first numbers to check against `main`'s (4.41, 2.97, 5.41 s).
 - U5's counters should report resets by cause and pool calls per reset, so that item 3 can be confirmed or dropped,
   and transfers by exit form, so that item 2 can be split between L1 refills and checked links.
+
+## Repeats of `main` on the M4 (November 30, 04:33)
+
+Same checkout `~/natemu-ubase` at `29426291`, nothing else running:
+
+- `guest-build` at 4 vCPUs, run `20261130-043254-8368`: 3.46 / 2.168 s (stored `20261127-152634-3439`: 3.501 / 2.158 s).
+  Noise about ±0.04 s a pass.
+- `speedometer-natemu`, run `20261130-043304-f6a1`: score median 3.344 (boots 3.344, 3.402, 3.306), geomean 304.3 ms
+  (stored `20261127-155550-6ef8`: 3.157, boots 3.03-3.23). Between days the median moved by 0.19 (6%), more than either
+  run's boot spread: compare a prototype's Speedometer with a `main` run of the same day.
