@@ -1999,6 +1999,8 @@ pub mod cache {
         pub table_epoch: u64,
         /// The counter at this vCPU's last cache reset ([`Unified::pool_calls_after_reset`]).
         pub reset_at: u64,
+        /// D10: dispatcher slots bound again after a reset took them ([`Control::slots_full`]'s neighbour).
+        pub slot_rebinds: u64,
         /// U3: this vCPU's limits as it last published them (`store::limits_at`).
         pub limits: [[u64; 2]; store::LIMITS],
         /// U3: the address of this vCPU's `synced` word (`store::synced_at`), which the resident's `eret` path stores the

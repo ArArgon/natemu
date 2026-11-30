@@ -1078,6 +1078,7 @@ pub fn select_l1(context: u64) {
         if c.l1_contexts[now] == context {
             // (D10: its slot went with the last reset, [`reset`].)
             if c.l1_slots[now] == 0 && c.slots_full == 0 {
+                c.slot_rebinds += 1;
                 bind_slot(now, context);
             }
             return;
@@ -1085,6 +1086,13 @@ pub fn select_l1(context: u64) {
         c.l1_switches += 1;
         c.l1_used[now] = c.l1_switches;
         if let Some(t) = (0..area::L1_TABLES).find(|&t| c.l1_contexts[t] == context) {
+            // (Review M2: a table that kept its context through a reset lost its slot with it, and is bound again here
+            // as on the path above. Otherwise the context's computed exits miss for the rest of the epoch, and every
+            // block placed for it meanwhile bakes the miss in for every vCPU that adopts it.)
+            if c.l1_slots[t] == 0 && c.slots_full == 0 {
+                c.slot_rebinds += 1;
+                bind_slot(t, context);
+            }
             (Some(t), 0, 0)
         } else {
             let user = context & 3 == 3;
@@ -1273,11 +1281,15 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
         let p0 = source_gpa[0];
         let p1 = source_gpa[1];
         let mut need = lin_need;
-        let has0 = frames && p0 != u64::MAX && ((p0 >> 12) as usize) < pages_cap;
-        let has1 = frames
-            && p1 != u64::MAX
-            && ((p1 >> 12) as usize) < pages_cap
-            && (!has0 || (p1 >> 12) != (p0 >> 12));
+        let frame_items = |frames: bool| {
+            let has0 = frames && p0 != u64::MAX && ((p0 >> 12) as usize) < pages_cap;
+            let has1 = frames
+                && p1 != u64::MAX
+                && ((p1 >> 12) as usize) < pages_cap
+                && (!has0 || (p1 >> 12) != (p0 >> 12));
+            (has0, has1)
+        };
+        let (mut has0, mut has1) = frame_items(frames);
         if has0 {
             need += 1;
         }
@@ -1302,6 +1314,10 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
                 c.l1_arena_used = 0;
                 c.l1_arena_resets += 1;
                 (o0, o1, f) = pick_slot(t);
+                // (Review S1: every chain is gone, this entry's too: it is written as a new one, so it gets its frame
+                // items again even when only its leaf bits had changed. Without them no kill of its frames would ever
+                // drain it.)
+                (has0, has1) = frame_items(true);
             }
             let slot_idx = [w0, w1][f.way];
             let arena = unsafe {
