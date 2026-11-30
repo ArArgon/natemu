@@ -164,9 +164,11 @@ Perf chunk 11 (natemu only):
   that fills region 0 and goes on in region 1, ending in a tail placed there: an 8-byte store across a page (its shared
   probe, reached through region 1's alias of the head) and `jmp r13` (the dispatcher through that alias: a miss, then L1
   hits); the tail's frame is mapped again at the next page and run there too, a copy placed in region 1 (its computed exit
-  and probe pointed again, the reuse check comparing them). Three passes: the count and the stored value exact, the fill
-  point in region 1, links into the other region made checked (through the dispatcher) and counted (`k1.regions` =
-  [regions, the fill point's]; `k1.fkeys.links_checked_cross`, checked links), copies made, no flush but the driver's first.
+  and probe pointed again, the reuse check comparing them). The test fill is REGION_CAP per CPU (one store for all CPUs,
+  each running its own chain). Three passes: the count and the stored value exact, the store's fill ending in region 1 (the
+  CPU with the last chunk has its last code there and a checked edge from region 1), links into the other region made
+  checked (through the dispatcher) and counted (`k1.regions` = [regions, this CPU's last code's]; `unified.links_checked`),
+  copies made, no flush but the driver's first.
 - `--store-test` (shared-code plan chunk 2; natemu only; system case `k1-store`, with `regions`): the store (the code
   area all vCPUs map, `cache::store`) is STORE_REGIONS regions (`--shared-code`), and the resident's test hook
   (NATEMU_STORE_TEST=1) is on: each CPU writes its own tail slot (`movk x0, #(cpu + 1), lsl #48`; `b` to its dispatcher's
@@ -2264,8 +2266,8 @@ def run(a, prog, extra, host=None, runtime=None, tag='', check=True, page_mode=N
     if prog.get('low_cr3'):
         env['NATEMU_LOW_CR3'] = prog['low_cr3']
     env.pop('NATEMU_REGION_CAP', None)
-    if regions:
-        env['NATEMU_REGION_CAP'] = str(REGION_CAP[bool(extra)])
+    if regions:   # (one store for all CPUs, whose chains are their own code: the fill per region grows with them)
+        env['NATEMU_REGION_CAP'] = str(REGION_CAP[bool(extra)] * len(prog['cpus']))
     elif r3:
         env['NATEMU_REGION_CAP'] = REGION4_CAP
     if prog['name'].startswith('k1-regions-guard@') or (prog['name'].startswith('k1-guard-hits@') and not check):
@@ -2923,23 +2925,30 @@ def main():
                     edges = ev.get('checked_edges', [])
                     if not any(e['source_rip'] == d_v + GS and e['target_rip'] == d_v + PY and e['slot_active_for_source_ctx'] for e in edges):
                         problems.append(f'cpu{v} pge-slot-ctx missing active CHECKED edge GS->PY across PGE flush: {edges}')
-                # Regions: the row is two regions, the fill ended in the second, links into the other region were met and made
-                # checked (natemu_abi::pic::count CHECKED_LINKS: with NATEMU_PIC=off no other link is), the tail's alias was a
-                # copy, and nothing flushed (the tail and the blocks after it were placed last: in region 1).
+                # Regions: the row is two regions, the store's fill ended in the second, links into the other region were met
+                # and made checked (with NATEMU_PIC=off no other link is), the tail's alias was a copy, and nothing flushed (the
+                # tail and the blocks after it were placed last: in region 1). One store serves every CPU (U2): the fill point
+                # is the store's, so the CPU whose chunk is last has its last code in region 1 and a checked edge from region
+                # 1 into region 1's alias of its slot; the others' last chunk may be in region 0. Each CPU's chain is its own
+                # code (its own frames), so each made its own checked links and copies.
                 if out and name == 'regions':
+                    ends, edges = [], []
                     for v, c in enumerate(out['cpus']):
                         k1 = c['stats']['k1']
-                        row, at = k1['regions']  # [store regions, region of the last code] (U1 dropped the far-link count)
+                        row, at = k1['regions']  # [store regions, region of this CPU's last code] (U1 dropped the far-link count)
                         cross = k1.get('unified', {}).get('links_checked', 0)  # (U3: the store's checked links)
                         ev = k1.get('region_evidence') or {}
-                        r1_edge = any(
+                        ends.append(at)
+                        edges.append(any(
                             e['source_region'] == 1 and e['slot_region'] == 1 and e['slot_active_for_source_ctx']
                             for e in ev.get('checked_edges', [])
-                        )
-                        # (expected to fail until U3: links_checked_cross and the region-1 edge are checked-link counters)
-                        if (row, at) != (2, 1) or cross < 1 or k1['reuse']['copies'] < 1 or c['stats']['flushes'] != 1 or not r1_edge:
-                            problems.append(f"cpu{v} regions {[row, at]} cross={cross} r1_edge={r1_edge} links={c['stats']['links']} "
-                                            f"checked links {k1['pic'][28]}, copies {k1['reuse']['copies']}, flushes {c['stats']['flushes']}, code used {k1['used'][0]:#x}")
+                        ))
+                        if row != 2 or cross < 1 or k1['reuse']['copies'] < 1 or c['stats']['flushes'] != 1:
+                            problems.append(f"cpu{v} regions {[row, at]} cross={cross} links={c['stats']['links']} "
+                                            f"copies {k1['reuse']['copies']}, flushes {c['stats']['flushes']}, code used {k1['used'][0]:#x}")
+                    if out['cpus'] and (max(ends) != 1 or not any(edges)):
+                        problems.append(f'regions: last code by CPU in regions {ends}, region-1 checked edge by CPU {edges} '
+                                        '(want the fill ended in region 1, an edge there)')
                 # The store's test hook: a row of STORE_REGIONS regions; one CPU wrote the trampoline, and every CPU's entries
                 # through it reached its own head's miss in the last region (so the others ran a word the writer wrote).
                 if a.store_test:
