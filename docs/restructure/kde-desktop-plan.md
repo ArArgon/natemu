@@ -547,6 +547,14 @@ reproduction defects block.
     block's stub (forwarding); 24.3M linker trips for 10.7M links; 1.6M links deferred by `synced`. (`adoptions` counts
     every L1 fill of a peer's block, not first adoptions per block: to be split.)
 
+- **First loop, the rest** (same machine and commit, runs `20261130-033601-5ea1`, `-033647-31ea`, `-034206-23a2`
+  against `20261127-152634-3439`, `-155550-6ef8`): `guest-build` at 4 vCPUs 8.342 → 7.744 s (-7.2%; no repeat, noise
+  unknown; `cold_exits` 45 → 538); `guest-hackbench` at 4 vCPUs 8.876 → 9.723 s (+9.5%, ±0.13); `guest-locks` at 4
+  vCPUs 13.581 → 17.324 s (+27.6%, ±0.48); standalone `speedometer-natemu` (plain build) 3.157 → 2.993 and 2.965
+  (-5 to -6%, two runs). So the desktop `perf` case's Speedometer gain needs the plain-build desktop pair to confirm
+  it, and the lock- and switch-heavy cases lose about what `main`'s A1 low-CR3 plain links gave (L6.4: -21% on
+  `guest-locks`): U6's first targets with the kernel edges' code TLB.
+
 ### U6 Iterate on the data
 
 - **Work:** take the largest cost the loop shows, change the design or the code that causes it (U0's hypotheses first,
