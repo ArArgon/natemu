@@ -3413,9 +3413,8 @@ pub unsafe fn returned(frame_ptr: *mut NativeFrame, kind: u64, esr: u64, far: u6
             }
             // (Frame-keyed plan 8.2: a guard stub's miss, x0 = the RIP as at the dispatcher's.)
             svc::MISS if head == guard_miss => {
-                let c = cache::control();
-                c.guard_misses += 1;
-                c.guard_miss_elr = elr;
+                cache::guard_missed(frame.x[1]);
+                cache::control().guard_miss_elr = elr;
                 miss_fast(frame);
                 missed(frame)
             }

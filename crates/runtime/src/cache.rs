@@ -1112,6 +1112,8 @@ fn compact_l1_arena(need: u64) -> bool {
     }
     clear_touched_page_l1_heads();
     lin_clear(true);
+    // (U3: the code TLB's items go with the arena, so its entries go too: a stub misses once and is filled again.)
+    ctlb_clear_all();
     let arena = unsafe { core::slice::from_raw_parts_mut(l1_arena_item(0), area::L1_ARENA_ITEMS) };
     let mut used = 0u64;
     for t in 0..area::L1_TABLES {
@@ -1245,6 +1247,7 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
                 crate::study::clear_all_evicts();
                 clear_touched_page_l1_heads();
                 lin_clear(true);
+                ctlb_clear_all();
                 let c = control();
                 c.l1_arena_used = 0;
                 c.l1_arena_resets += 1;
@@ -1547,7 +1550,7 @@ pub fn target_frame_peek(
                 {
                     if b.flags & GUARDED != 0 && target == block_guard_entry(code_of(b)) {
                         let ctlb_ok = unsafe { ctlb_table().add(area::ctlb_slot(rip)).read() }
-                            == area::ctlb_entry(rip, b.source_gpa[0]);
+                            == area::ctlb_entry(rip, b.source_gpa[0], b.page_generations[0]);
                         let page_ok = answer(rip & !0xfff).is_some_and(|(g, _)| g == b.source_gpa[0]);
                         return (ctlb_ok || page_ok).then_some(b.source_gpa[0]);
                     }
@@ -2529,14 +2532,34 @@ pub fn ctlb_fill(b: &Block, walked: u32) {
     if b.flags & GUARDED == 0 || b.flags & DEAD != 0 || !guards_on() {
         return;
     }
-    let c = control();
     let slot = area::ctlb_slot(b.rip);
-    let entry = area::ctlb_entry(b.rip, b.source_gpa[0]);
+    // U3 (guard A): the entry holds the frame's generation as this vCPU read it after its mark: `admit` just found it
+    // equal to the record's, so the record's it is. Filled under the same rules as an L1 entry, and listed on the
+    // frame's chain like one, so a kill of the frame drains it (sequence E).
+    let entry = area::ctlb_entry(b.rip, b.source_gpa[0], b.page_generations[0]);
     let at = ctlb_table().wrapping_add(slot);
     let old = unsafe { at.read() };
     if old == entry {
         return;
     }
+    let page = (b.source_gpa[0] >> 12) as usize;
+    if page < pages() {
+        // (No room even after the arena is rebuilt, which empties the code TLB: the stub misses until a fill finds
+        // room; the block itself is entered at its body by the resident.)
+        if control().l1_arena_used + 1 > area::L1_ARENA_ITEMS as u64 && !compact_l1_arena(1) {
+            return;
+        }
+        let arena = unsafe { core::slice::from_raw_parts_mut(l1_arena_item(0), area::L1_ARENA_ITEMS) };
+        let (mut h, mut used) = (unsafe { head(page).read() }, control().l1_arena_used);
+        crate::cache_s1::l1_arena_push(&mut h, arena, &mut used, area::CTLB_ITEM as usize, 0, slot as u32);
+        control().l1_arena_used = used;
+        unsafe {
+            head(page).write(h);
+            *summary(area::CODE_PAGES).add(page / MASK_PAGES_PER_WORD / 64) |= 1 << (page / MASK_PAGES_PER_WORD % 64);
+        }
+    }
+    let c = control();
+    let old = unsafe { at.read() };
     if old == 0 {
         if (c.ctlb_listed as usize) < area::CTLB_LIST_ENTRIES {
             unsafe { ctlb_list().add(c.ctlb_listed as usize).write(slot as u32) };
@@ -2568,6 +2591,32 @@ fn ctlb_clear() {
     }
     (c.ctlb_listed, c.ctlb_regions) = (0, [0; 16]);
     c.ctlb_clears += 1;
+}
+/// U3 (guard A): every code-TLB entry, when the frame chains that list them are rebuilt or dropped.
+fn ctlb_clear_all() {
+    let c = control();
+    if c.ctlb_listed != 0 {
+        unsafe { ptr::write_bytes(ctlb_table(), 0, area::CTLB_ENTRIES) };
+        (c.ctlb_listed, c.ctlb_regions) = (0, [0; 16]);
+        c.ctlb_clears += 1;
+    }
+}
+/// U3 (guard A): a guard stub missed, and its `adr` left its own address (`x1`, the stub's word at
+/// [`area::GUARD_MISS_ADR`]) for this: counted, and apart when the stub's block is dead by generation (its page was
+/// written since: the miss is the kill taking effect, and the dispatcher finds the page's new block), which is what
+/// forwarding would remove.
+pub fn guard_missed(x1: u64) {
+    let c = control();
+    c.guard_misses += 1;
+    c.unified.guard_misses += 1;
+    let Some(b) = block_at(x1) else { return };
+    #[cfg(feature = "link-check")]
+    if b.flags & GUARDED == 0 || x1 != block_guard_entry(b) + area::GUARD_MISS_ADR {
+        crate::execution::halt_native([x1, u64::from(id_of(b)), u64::from(b.flags)], natemu_abi::execution::stop::LINK_CHECK);
+    }
+    if b.flags & GUARDED != 0 && is_dead(b) {
+        control().unified.guard_miss_dead += 1;
+    }
 }
 /// Frame-keyed plan 8.2: INVLPG or #PF at `address` (SDM Vol.3 4.10.4.1): the slot of its page, whatever page it holds (a
 /// slot may hold another page's entry: emptying it is only conservative), and every slot of its 2 MiB region when a large
@@ -2621,6 +2670,7 @@ fn write_guard(b: &Block) {
         block_entry(b) - exec_code_va(),
         b.rip,
         b.source_gpa[0],
+        b.page_generations[0],
         control().guest_state_va,
     );
     let base = code_write_va();
@@ -3890,8 +3940,7 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
             && target.rip == to,
         local: crate::cache_s1::local_pairs(target.rip, target.source_gpa, source.rip, source.source_gpa),
         pic_local: code.flags & (PIC | TRANSLATION) != 0 && code.code_size != 0 && same_frames && to >> 12 == here >> 12,
-        // (Guard A's stub, with the generation, is piece 8's: until then no link enters a stub.)
-        target_guarded: false,
+        target_guarded: code.flags & GUARDED != 0,
         spec_ok: code.spec == 0 || code.spec == source.spec,
         rep_exit: source.links.iter().any(|p| named(p) && source.rep_exit(u64::from(p.offset))),
         has_slot: true,
@@ -4143,15 +4192,20 @@ fn drain_l1_for_page(page: usize) {
     let mut emptied = 0u64;
     // U2 (sequence E): data only. No block record is read: while this vCPU is away a reclamation may have reused the
     // items' record ids, and a peer's kill is of every block of the frame whatever they were.
+    let mut ctlb_emptied = 0u64;
     crate::cache_s1::l1_arena_drain_page(&mut h, arena, |t, slot, block_id| {
+        if t == area::CTLB_ITEM as usize {
+            // U3 (guard A): a code-TLB slot this frame was filled into, if it still holds the frame: after it every
+            // stub of the frame's old generation misses, and a refill carries the new one.
+            let cslot = ctlb_table().wrapping_add(block_id as usize & (area::CTLB_ENTRIES - 1));
+            if area::ctlb_frame(unsafe { cslot.read() }) == Some(page as u64) {
+                unsafe { cslot.write(0) };
+                ctlb_emptied += 1;
+            }
+            return;
+        }
         if l1_block(t, slot) == block_id {
             let tag = unsafe { dl1(t, slot).read()[0] };
-            // (The code TLB's entry of the entry's page, until guard A lists the slot itself, U3.)
-            let cslot = unsafe { ctlb_table().add(area::ctlb_slot(tag)) };
-            let entry = unsafe { cslot.read() };
-            if entry != 0 && (entry.wrapping_sub(1) >> 28) == (tag >> 27) {
-                unsafe { cslot.write(0) };
-            }
             crate::study::clear_cr3_evict_id(block_id, tag, control().l1_contexts[t]);
             empty_l1(t, slot);
             emptied += 1;
@@ -4162,6 +4216,7 @@ fn drain_l1_for_page(page: usize) {
     c.unvalidated += emptied;
     c.unified.drains += 1;
     c.unified.drained_entries += emptied;
+    c.unified.ctlb_drained += ctlb_emptied;
     c.unified.l1_emptied[area::unified::KILL] += emptied;
 }
 /// Drains this vCPU's L1 entries of `gpa`'s page through its frame index (`PAGE_L1_HEADS`, `L1_ARENA`); its own
@@ -4186,7 +4241,7 @@ pub fn drop_own_entries(id: u32) {
     crate::study::clear_cr3_evict_id(id, b.rip, b.context);
     if b.flags & GUARDED != 0 {
         let slot = unsafe { ctlb_table().add(area::ctlb_slot(b.rip)) };
-        if unsafe { slot.read() } == area::ctlb_entry(b.rip, b.source_gpa[0]) {
+        if area::ctlb_names(unsafe { slot.read() }, b.rip, b.source_gpa[0]) {
             unsafe { slot.write(0) };
         }
     }

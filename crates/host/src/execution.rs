@@ -2515,8 +2515,15 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
     // Frame-keyed plan 8.2: each guarded block's stub is the one its record makes (review S4: the host recomputes it).
     for t in blocks.iter().filter(|t| t.flags & cache::GUARDED != 0 && t.flags & cache::DEAD == 0) {
         let at = u64::from(t.code) - u64::from(cache::GUARD_LEAD);
-        let want = cache::guard_words(at, t.entry() - cache::CODE_VA, t.rip, t.source_gpa[0], control.guest_state_va);
-        if (0..12).any(|k| word(at + 4 * k as u64) != want[k]) {
+        let want = cache::guard_words(
+            at,
+            t.entry() - cache::CODE_VA,
+            t.rip,
+            t.source_gpa[0],
+            t.page_generations[0],
+            control.guest_state_va,
+        );
+        if (0..want.len()).any(|k| word(at + 4 * k as u64) != want[k]) {
             return Err(format!("the guard stub of the block at {:#x} is not its record's", t.rip));
         }
     }
@@ -7871,10 +7878,10 @@ mod tests {
 
     #[test]
     fn shared_mode_rejects_mismatched_abi_version() {
-        assert_eq!(exec::MODE, 43);
+        assert_eq!(exec::MODE, 44);
         assert!(!exec::mode_accepted(38));
-        assert!(!exec::mode_accepted(42));
-        assert!(!exec::mode_accepted(44));
+        assert!(!exec::mode_accepted(43));
+        assert!(!exec::mode_accepted(45));
         assert!(!exec::mode_accepted(0));
         assert!(exec::mode_accepted(exec::MODE));
     }

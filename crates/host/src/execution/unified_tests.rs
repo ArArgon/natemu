@@ -425,3 +425,53 @@ fn every_link_word_pair_is_patchable_and_a_movz_is_not() {
     assert_eq!(s1::branch_in_reach(0, (1 << 27) - 4), Some(0x1400_0000 | 0x01ff_ffff));
     assert_eq!(s1::branch_in_reach(0, 6), None);
 }
+
+/// Piece 8 (guard A, sequence E): a frame's chain lists its L1 entries and the code-TLB slots it was filled into. Its
+/// drain empties each slot that still holds the frame, and no other; the mutation (the code-TLB items skipped) leaves
+/// an entry that an old stub passes.
+#[test]
+fn guard_a_a_frames_drain_empties_its_code_tlb_slots() {
+    let frame = 0x1234_5000u64;
+    let other = 0x0777_7000u64;
+    let va = 0x7f00_1234_5000u64;
+    let mut ctlb = vec![0u64; cache::CTLB_ENTRIES];
+    let mut arena = vec![cache::L1FrameItem::default(); 16];
+    let (mut head, mut used) = (0u32, 0u64);
+    let slot = cache::ctlb_slot(va);
+    // The frame filled at generation 7: one L1 entry and its page's code-TLB slot; a second slot, since refilled by
+    // another frame's page.
+    ctlb[slot] = cache::ctlb_entry(va, frame, 7);
+    s1::l1_arena_push(&mut head, &mut arena, &mut used, 1, 42, 900);
+    s1::l1_arena_push(&mut head, &mut arena, &mut used, cache::CTLB_ITEM as usize, 0, slot as u32);
+    let reused = cache::ctlb_slot(va + 0x9000);
+    ctlb[reused] = cache::ctlb_entry(va + 0x9000, other, 3);
+    s1::l1_arena_push(&mut head, &mut arena, &mut used, cache::CTLB_ITEM as usize, 0, reused as u32);
+    let stub_of = |generation: u32| cache::ctlb_entry(va, frame, generation);
+    assert_eq!(ctlb[slot], stub_of(7), "the stub placed at generation 7 passes");
+    let drain = |ctlb: &mut [u64], head: &mut u32, skip_ctlb: bool| {
+        let (mut l1, mut emptied) = (Vec::new(), 0);
+        s1::l1_arena_drain_page(head, &arena, |t, s, id| {
+            if t == cache::CTLB_ITEM as usize {
+                if !skip_ctlb && cache::ctlb_frame(ctlb[id as usize]) == Some(frame >> 12) {
+                    ctlb[id as usize] = 0;
+                    emptied += 1;
+                }
+            } else {
+                l1.push((t, s, id));
+            }
+        });
+        (l1, emptied)
+    };
+    // The mutation first, on a copy: the entry stays, and the dead block's stub still passes.
+    let (mut ctlb_m, mut head_m) = (ctlb.clone(), head);
+    assert_eq!(drain(&mut ctlb_m, &mut head_m, true), (vec![(1, 42, 900)], 0));
+    assert_eq!(ctlb_m[slot], stub_of(7), "a drain that skips the code TLB leaves the old stub passing");
+    // The drain: the frame's slot is emptied, the reused one kept, the L1 entry handed over, the chain gone.
+    assert_eq!(drain(&mut ctlb, &mut head, false), (vec![(1, 42, 900)], 1));
+    assert_eq!((ctlb[slot], head), (0, 0));
+    assert_eq!(ctlb[reused], cache::ctlb_entry(va + 0x9000, other, 3));
+    // Filled again after the kill, with the generation the write left: the old stub misses, the new block's passes.
+    ctlb[slot] = cache::ctlb_entry(va, frame, 8);
+    assert_ne!(ctlb[slot], stub_of(7));
+    assert_eq!(ctlb[slot], stub_of(8));
+}
