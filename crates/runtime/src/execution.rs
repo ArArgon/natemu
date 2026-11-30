@@ -3054,6 +3054,11 @@ unsafe fn try_enter(s: &mut State, target_id: Option<u32>) {
         let is_step = block.flags & cache::STEP != 0;
         let code = cache::code_of(block);
         let code_id = (!is_step).then(|| cache::id_of(code));
+        // U4 rung 2: every entry is into a ready record, and a guarded one's stub is its record's.
+        #[cfg(feature = "link-check")]
+        if !is_step {
+            cache::check_entry(code);
+        }
         (is_step, code_id, cache::block_entry(code))
     };
     s.shadow_entry = if shadowed { pc } else { 0 };

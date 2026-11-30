@@ -4009,6 +4009,49 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
     }
     Linked::Made(made)
 }
+/// `link-check` builds (rung 2), at every entry from the resident: the record is ready, and a guarded block's stub is
+/// the 16 words its record makes (its page's generation among them).
+#[cfg(feature = "link-check")]
+pub fn check_entry(code: &Block) {
+    let mut bad = state_acquire(code) & BLOCK_READY == 0;
+    if code.flags & (GUARDED | TAIL_FLAG) == GUARDED {
+        let at = u64::from(code.code) - u64::from(GUARD_LEAD);
+        let want = area::guard_words(
+            at,
+            block_entry(code) - exec_code_va(),
+            code.rip,
+            code.source_gpa[0],
+            code.page_generations[0],
+            control().guest_state_va,
+        );
+        // (Word 0 is the forwarding slot: a `nop`, or once forwarding is built a `b`.)
+        bad |= (1..want.len()).any(|k| word(at + 4 * k as u64) != want[k]);
+    }
+    if bad {
+        crate::execution::halt_native([u64::from(id_of(code)), u64::from(code.flags), code.rip], natemu_abi::execution::stop::LINK_CHECK);
+    }
+}
+/// `link-check` builds (rung 2), after a drain of `page`: no L1 entry of this vCPU names a block of that frame and no
+/// code-TLB slot holds it (a full scan: what the frame's chain replaces).
+#[cfg(feature = "link-check")]
+fn check_drained(page: usize) {
+    if is_away() {
+        return; // (record ids may be another epoch's)
+    }
+    for t in 0..area::L1_TABLES {
+        for i in 0..area::L1_ENTRIES {
+            let id = if area::segment_slot(t, i) { 0 } else { l1_block(t, i) };
+            if id != 0 && block_by_id(id).source_gpa.iter().any(|&g| g != u64::MAX && (g >> 12) as usize == page) {
+                crate::execution::halt_native([page as u64, u64::from(id), (t * area::L1_ENTRIES + i) as u64], natemu_abi::execution::stop::LINK_CHECK);
+            }
+        }
+    }
+    for k in 0..area::CTLB_ENTRIES {
+        if area::ctlb_frame(unsafe { ctlb_table().add(k).read() }) == Some(page as u64) {
+            crate::execution::halt_native([page as u64, k as u64, 1], natemu_abi::execution::stop::LINK_CHECK);
+        }
+    }
+}
 /// U3: counts the exit of `b` at native `offset` (a stop landed on it: one sample of the transfers out of generated
 /// code) by its form as its words stand now and by privilege ([`area::Unified::transfers`]).
 pub fn sample_transfer(b: &Block, offset: u64) {
@@ -4218,6 +4261,8 @@ fn drain_l1_for_page(page: usize) {
     control().drain_serial += 1;
     let mut h = unsafe { head(page).read() };
     if h == 0 {
+        #[cfg(feature = "link-check")]
+        check_drained(page);
         return;
     }
     let arena = unsafe { core::slice::from_raw_parts(l1_arena_item(0), area::L1_ARENA_ITEMS) };
@@ -4250,6 +4295,8 @@ fn drain_l1_for_page(page: usize) {
     c.unified.drained_entries += emptied;
     c.unified.ctlb_drained += ctlb_emptied;
     c.unified.l1_emptied[area::unified::KILL] += emptied;
+    #[cfg(feature = "link-check")]
+    check_drained(page);
 }
 /// Drains this vCPU's L1 entries of `gpa`'s page through its frame index (`PAGE_L1_HEADS`, `L1_ARENA`); its own
 /// `CODE_PAGES` bit stays (R4).
