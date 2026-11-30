@@ -1485,7 +1485,9 @@ unsafe fn miss_fast(frame: &NativeFrame) {
         cache::control().remapped = remapped;
         return decline_fast(fast_decline::NO_BLOCK);
     }
-    let target_entry = if target.flags & cache::GUARDED != 0 {
+    // (U6: a position-independent translation, guarded or not, is entered at its full entry: x0 is its page base's
+    // source.)
+    let target_entry = if target.flags & (cache::GUARDED | cache::PIC) == cache::GUARDED {
         cache::block_entry(target)
     } else {
         cache::block_full_entry(cache::code_of(target))
@@ -3673,11 +3675,22 @@ unsafe fn resume_boundary(
     }
     unsafe { dispatch(&mut s) }
 }
+/// Frame-keyed plan 8.2, D5: `elr` is in guarded block `b`'s stub (its 16 words; a position-independent translation's
+/// own lead lies between its stub and its code).
+fn in_stub(b: &Block, elr: u64) -> bool {
+    let stub = cache::block_guard_entry(b);
+    b.flags & cache::GUARDED != 0 && elr >= stub && elr < stub + u64::from(natemu_abi::execution::cache::GUARD_LEAD)
+}
 /// Target guest RIP for an entry stop at `elr` in `b`, plus the PIC entry slot index (`0..=2`) if `b` is shared.
 fn entered_rip(frame: &NativeFrame, b: &Block, elr: u64) -> (u64, Option<usize>) {
     let full = cache::block_full_entry(b);
     let code = cache::block_code_va(b);
     let entry = cache::block_entry(b);
+    // U6: in a position-independent translation's guard stub nothing of the block ran and x0 is the RIP it was
+    // entered for (no stub word writes x0).
+    if b.flags & (cache::PIC | cache::GUARDED) == cache::PIC | cache::GUARDED && in_stub(b, elr) {
+        return (frame.x[0], None);
+    }
     if b.flags & cache::PIC != 0 && [full, code, entry].contains(&elr) {
         let word = [full, code, entry]
             .iter()
@@ -3705,12 +3718,8 @@ unsafe fn resume_interrupted(s: &State, frame: &NativeFrame, elr: u64, spsr: u64
         }
         let pc = probe_returns_to(frame, elr);
         let Some(b) = cache::block_at(pc) else { halt(s, stop::BAD_STOP) };
-        if pc == elr
-            && b.flags & cache::GUARDED != 0
-            && elr >= cache::block_guard_entry(b)
-            && elr < cache::block_code_va(b)
-        {
-            unsafe { resume_boundary(*s, frame, elr, b.rip, false) }
+        if pc == elr && in_stub(b, elr) {
+            unsafe { resume_boundary(*s, frame, elr, entered_rip(frame, b, elr).0, false) }
         }
         cache::control().rearms += 1;
         if b.flags & (cache::TAIL_FLAG | cache::STEP) == 0 {
@@ -4153,9 +4162,7 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring:
                 && elr >= s.shadow_entry
                 && elr <= entry));
     // (Frame-keyed plan 8.2, D5: a guarded block's stub is before its first word: nothing of it ran, the RIP is its own.)
-    let in_guard = b.flags & cache::GUARDED != 0
-        && elr >= cache::block_guard_entry(b)
-        && elr < cache::block_code_va(b);
+    let in_guard = in_stub(b, elr);
     let at_entry = elr == entry || (b.flags & cache::PIC != 0 && elr < entry && elr >= full);
     let rf_pc = cache::control().rf_entry_pc;
     let rf_entry = at_entry

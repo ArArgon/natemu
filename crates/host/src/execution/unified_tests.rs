@@ -368,11 +368,21 @@ fn link_decide_gives_direct_forms_only_where_every_vcpu_may_take_them() {
         local: true,
         pic_local: false,
         target_guarded: true,
+        target_pic_guarded: false,
         spec_ok: true,
         rep_exit: false,
         has_slot: true,
     };
     assert_eq!(link_decide(base), Form::Local);
+    // U6: into a guarded position-independent translation, from absolute and from position-independent code alike;
+    // a local link still wins, an x87 guess the source lacks and a REP self-exit still refuse it.
+    let to_pic = LinkFacts { target_absolute: false, local: false, target_guarded: false, target_pic_guarded: true, ..base };
+    assert_eq!(link_decide(to_pic), Form::GuardedPic);
+    assert_eq!(link_decide(LinkFacts { source_pic: true, ..to_pic }), Form::GuardedPic);
+    assert_eq!(link_decide(LinkFacts { source_pic: true, pic_local: true, ..to_pic }), Form::Local);
+    assert_eq!(link_decide(LinkFacts { spec_ok: false, ..to_pic }), Form::Checked);
+    assert_eq!(link_decide(LinkFacts { rep_exit: true, ..to_pic }), Form::None);
+    assert_eq!(link_decide(LinkFacts { target_pic_guarded: false, ..to_pic }), Form::Checked);
     assert_eq!(link_decide(LinkFacts { local: false, ..base }), Form::Guarded, "another page: through its stub");
     assert_eq!(link_decide(LinkFacts { local: false, target_guarded: false, ..base }), Form::Checked);
     // A position-independent source runs at several addresses: never a guarded link, a local one only by its own rule.

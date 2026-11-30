@@ -449,6 +449,14 @@ fn limited(rip: u64, bytes: u32) -> bool {
         bytes,
     )
 }
+/// U6: whether any vCPU has published a limit at all (a link into position-independent code is taken at addresses
+/// the linker cannot list, so one limit anywhere holds it off).
+fn any_limit() -> bool {
+    let vcpus = unsafe { (&raw const (*(STATE_VA as *const State)).vcpus).read_volatile() as usize }.min(MAX_VCPUS);
+    (0..vcpus).any(|v| {
+        (0..area::store::LIMITS).any(|k| limit_words(v, k)[0].load(SeqCst) < limit_words(v, k)[1].load(SeqCst))
+    })
+}
 /// D10/D11 (U3's linker reads it): the vCPUs with an enabled instruction breakpoint (`store::Header::armed`).
 fn armed_count() -> &'static AtomicU64 {
     unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).armed) }
@@ -1286,7 +1294,7 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
     let (context, flags, guest_bytes, source_gpa, entry, guard_va) = {
         let b = block_by_id(id);
         assert!(b.flags & area::BLOCK_UNUSED_FLAGS == 0);
-        ctlb_fill(b, walked);
+        ctlb_fill(b, rip, walked);
         let code_blk = code_of(b);
         (
             b.context,
@@ -1295,7 +1303,14 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
             b.source_gpa,
             // (U6: a global page's guarded block is entered at its body, as an unguarded global block is: this
             // entry is listed and emptied as global entries are, and only direct links use the stub.)
-            if b.flags & GUARDED != 0 && area::guard_global(b.rip) { block_entry(code_blk) } else { block_full_entry(code_blk) },
+            // (U6: a guarded position-independent translation's at its stub, which takes the page from x0.)
+            if b.flags & GUARDED != 0 && area::guard_global(b.rip) {
+                block_entry(code_blk)
+            } else if b.flags & (GUARDED | PIC) == GUARDED | PIC {
+                block_guard_entry(code_blk)
+            } else {
+                block_full_entry(code_blk)
+            },
             block_guard_entry(code_blk),
         )
     };
@@ -2510,14 +2525,28 @@ pub fn share(
         unsafe { crate::cache_s1::mark_unshareable(block_ptr_by_id(t_id)) };
         return ShareOutcome::Ineligible;
     }
+    // U6: a translation of a user context whose bytes lie on one page of a frame a code-TLB entry can name gets a
+    // guard stub before its lead ([`area::guard_words_pic`]): links from any page and its L1 entries enter there.
+    let guarded = {
+        let t = block_by_id(t_id);
+        // (Not 32-bit code: its translations may run below 16 MiB, where the entry's bit for position-independent
+        // code, a 64-bit rule, is clear and the stub would miss every time.)
+        guards_on()
+            && user(t.context)
+            && !bits32(t.context)
+            && t.source_gpa[1] == u64::MAX
+            && t.rip >> 12 == t.rip.wrapping_add(u64::from(t.guest_bytes).max(1) - 1) >> 12
+            && area::ctlb_frame_ok(0, t.source_gpa[0])
+    };
+    let pic_lead = PIC_LEAD + if guarded { GUARD_LEAD } else { 0 };
     let (claim, start, code, code_end, from, size, tail_bytes) = {
         let t = block_by_id(t_id);
         let tail_bytes = size_of::<Site>() * t.sites_count as usize + 4 * relocs(t).len();
         let rec_need = (size_of::<Block>() + tail_bytes) as u64;
-        if !fits_empty_store_code(u64::from(t.code_size), PIC_LEAD, rec_need) {
+        if !fits_empty_store_code(u64::from(t.code_size), pic_lead, rec_need) {
             return ShareOutcome::TooBig;
         }
-        let Some(claim) = reserve_store_code(u64::from(t.code_size), PIC_LEAD, 0) else {
+        let Some(claim) = reserve_store_code(u64::from(t.code_size), pic_lead, 0) else {
             return ShareOutcome::Full;
         };
         (
@@ -2612,6 +2641,7 @@ pub fn share(
                 point_probes(code, sites(t).iter().copied(), t.context);
                 let flags = TRANSLATION
                     | PIC
+                    | if guarded { GUARDED } else { 0 }
                     | t.flags & (RELOCATABLE | MAX_RELOCS << RELOCS_SHIFT | STI_FIRST);
                 let gens = fetch_gen.unwrap_or(t.page_generations);
                 let record = Block {
@@ -2631,6 +2661,7 @@ pub fn share(
                     ],
                     ..*t
                 };
+                write_guard(&record);
                 (false, Some(record), sites(t).as_ptr().cast(), tail_bytes)
             }
         }
@@ -2747,7 +2778,10 @@ fn ctlb_list() -> *mut u32 {
 }
 /// Frame-keyed plan 8.2: the code TLB gets guarded block `b`'s page when current validated `walked` evidence confirms
 /// it; `WALK_LARGE` comes strictly from the caller's validated walk (`walked`), never retained `L1_OWNERS`.
-pub fn ctlb_fill(b: &Block, walked: u32) {
+///
+/// U6: `rip` is the address the block is entered at: its own, or for a position-independent translation the
+/// address of this entry (its page is the one the stub will ask for).
+pub fn ctlb_fill(b: &Block, rip: u64, walked: u32) {
     if b.flags & GUARDED == 0 || b.flags & DEAD != 0 || !guards_on() {
         return;
     }
@@ -2759,11 +2793,14 @@ pub fn ctlb_fill(b: &Block, walked: u32) {
     if area::guard_global(b.rip) {
         return gtlb_fill(b, walked);
     }
-    let slot = area::ctlb_slot(b.rip);
+    if !area::ctlb_frame_ok(rip, b.source_gpa[0]) {
+        return;
+    }
+    let slot = area::ctlb_slot(rip);
     // U3 (guard A): the entry holds the frame's generation as this vCPU read it after its mark: `admit` just found it
     // equal to the record's, so the record's it is. Filled under the same rules as an L1 entry, and listed on the
     // frame's chain like one, so a kill of the frame drains it (sequence E).
-    let entry = area::ctlb_entry(b.rip, b.source_gpa[0], b.page_generations[0]);
+    let entry = area::ctlb_entry(rip, b.source_gpa[0], b.page_generations[0]);
     let at = ctlb_table().wrapping_add(slot);
     let old = unsafe { at.read() };
     if old == entry {
@@ -2796,7 +2833,7 @@ pub fn ctlb_fill(b: &Block, walked: u32) {
         c.ctlb_conflicts += 1;
     }
     if walked & WALK_LARGE != 0 {
-        let (w, bit) = region(b.rip >> 21);
+        let (w, bit) = region(rip >> 21);
         c.ctlb_regions[w] |= bit;
     }
     unsafe { at.write(entry) };
@@ -2840,7 +2877,7 @@ pub fn guard_missed(x1: u64) {
     c.guard_dead_stub = 0;
     let Some(b) = block_at(x1) else { return };
     #[cfg(feature = "link-check")]
-    if b.flags & GUARDED == 0 || x1 != block_guard_entry(b) + area::GUARD_MISS_ADR {
+    if b.flags & GUARDED == 0 || x1 != block_guard_entry(b) + b.guard_miss_adr() {
         crate::execution::halt_native([x1, u64::from(id_of(b)), u64::from(b.flags)], natemu_abi::execution::stop::LINK_CHECK);
     }
     let c = control();
@@ -2850,10 +2887,13 @@ pub fn guard_missed(x1: u64) {
     if area::guard_global(b.rip) {
         c.unified.guard_misses_global += 1;
     }
+    if b.flags & PIC != 0 {
+        c.unified.guard_misses_pic += 1;
+    }
     if is_dead(b) {
         c.unified.guard_miss_dead += 1;
         // U6: remembered until the miss finds the page's live block ([`ctlb_fill`], [`forward`]).
-        c.guard_dead_stub = u64::from(b.code) - u64::from(GUARD_LEAD);
+        c.guard_dead_stub = u64::from(b.code) - u64::from(b.guard_lead());
     }
 }
 /// U6 (plan U3, forwarding): the guard stub at code-area offset `stub` belongs to a block that is dead by generation,
@@ -2872,11 +2912,17 @@ pub fn guard_missed(x1: u64) {
 fn forward(stub: u64, live: &Block) {
     let live = code_of(live);
     let Some(dead) = block_at(exec_code_va() + stub) else { return };
-    let to = u64::from(live.code).wrapping_sub(u64::from(GUARD_LEAD));
+    let to = u64::from(live.code).wrapping_sub(u64::from(live.guard_lead()));
+    // (U6: stub to stub of one kind. An absolute block's forwards to the live block of its RIP. A
+    // position-independent translation's, which is entered with x0 = the RIP to run at, forwards to the live
+    // translation of its page offset: that stub checks x0's page against its own frame. Never across kinds: an
+    // absolute stub is reached by trampolines that leave no RIP in x0, and checks one page only.)
+    let pic = dead.flags & PIC != 0;
     let successor = dead.flags & (GUARDED | TAIL_FLAG) == GUARDED
-        && stub == u64::from(dead.code) - u64::from(GUARD_LEAD)
-        && live.flags & (GUARDED | TAIL_FLAG | PIC | TRANSLATION | INSTANCE) == GUARDED
-        && dead.rip == live.rip
+        && stub == u64::from(dead.code) - u64::from(dead.guard_lead())
+        && live.flags & (GUARDED | TAIL_FLAG | INSTANCE) == GUARDED
+        && live.flags & PIC == dead.flags & PIC
+        && (if pic { (dead.rip ^ live.rip) & 0xfff == 0 } else { dead.rip == live.rip })
         && dead.context == live.context
         && (live.spec == 0 || live.spec == dead.spec)
         && !core::ptr::eq(dead, live)
@@ -2891,7 +2937,7 @@ fn forward(stub: u64, live: &Block) {
     }
     // (As [`link`]: counted before the limits are read.)
     unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).direct_links) }.fetch_add(1, SeqCst);
-    if armed_count().load(SeqCst) != 0 || limited(live.rip, live.guest_bytes) {
+    if armed_count().load(SeqCst) != 0 || if pic { any_limit() } else { limited(live.rip, live.guest_bytes) } {
         control().unified.forward_none[1] += 1;
         return;
     }
@@ -2913,9 +2959,9 @@ fn forward(stub: u64, live: &Block) {
 fn gtlb_table() -> *mut u64 {
     lookup_area::<u64>(area::GTLB)
 }
-/// U6: whether blocks of global pages get guard stubs (`NATEMU_GTLB=off`: none).
+/// U6: whether blocks of global pages get guard stubs (wherever guards are on).
 pub fn gtlb_on() -> bool {
-    guards_on() && control().gtlb_off == 0
+    guards_on()
 }
 /// U6: the global-page code TLB gets guarded supervisor block `b`'s page, when this vCPU's walk of it (`walked`) found
 /// a global leaf: the same evidence, at the same moment, as a global L1 entry is filled on ([`fill_l1`]), and emptied
@@ -3047,15 +3093,9 @@ fn write_guard(b: &Block) {
     if b.flags & GUARDED == 0 {
         return;
     }
-    let at = u64::from(b.code) - u64::from(GUARD_LEAD);
-    let words = area::guard_words(
-        at,
-        block_entry(b) - exec_code_va(),
-        b.rip,
-        b.source_gpa[0],
-        b.page_generations[0],
-        control().guest_state_va,
-    );
+    // (U6: a position-independent translation's stub is [`area::guard_words_pic`]'s, before its own lead.)
+    let at = u64::from(b.code) - u64::from(b.guard_lead());
+    let words = b.guard_stub(control().guest_state_va);
     let base = code_write_va();
     for (k, w) in words.into_iter().enumerate() {
         unsafe { ((base + at + 4 * k as u64) as *mut u32).write(w) };
@@ -4329,17 +4369,20 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
             && target.rip == to,
         local: crate::cache_s1::local_pairs(target.rip, target.source_gpa, source.rip, source.source_gpa),
         pic_local: code.flags & (PIC | TRANSLATION) != 0 && code.code_size != 0 && same_frames && to >> 12 == here >> 12,
-        target_guarded: code.flags & GUARDED != 0,
+        target_guarded: code.flags & (GUARDED | PIC) == GUARDED,
+        target_pic_guarded: code.flags & (GUARDED | PIC | TAIL_FLAG) == GUARDED | PIC
+            && code.code_size != 0
+            && (code.rip ^ to) & 0xfff == 0,
         spec_ok: code.spec == 0 || code.spec == source.spec,
         rep_exit: source.links.iter().any(|p| named(p) && source.rep_exit(u64::from(p.offset))),
         has_slot: true,
     };
     let mut form = crate::cache_s1::link_decide(facts);
-    let mut direct = matches!(form, Form::Local | Form::Guarded);
+    let mut direct = matches!(form, Form::Local | Form::Guarded | Form::GuardedPic);
     let mut stuck = false;
     let mut dest = match form {
         Form::Local => link_entry(source, code),
-        Form::Guarded => block_guard_entry(code) - exec_code_va(),
+        Form::Guarded | Form::GuardedPic => block_guard_entry(code) - exec_code_va(),
         Form::Checked => match vm_slot(source.context) {
             0 => {
                 control().unified.link_none[area::unified::NO_FORM] += 1;
@@ -4358,7 +4401,14 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
         unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).direct_links) }.fetch_add(1, SeqCst);
         // (A vCPU's instruction breakpoints, anywhere; or its stop RIP or a host fence in this target: its own blocks
         // are cut there, and a link is everyone's.)
-        if armed_count().load(SeqCst) != 0 || limited(target.rip, target.guest_bytes) {
+        // (U6: a position-independent target runs at the exit's RIP, and from a position-independent source at
+        // addresses the linker cannot list.)
+        let held = match form {
+            Form::GuardedPic if source_pic => any_limit(),
+            Form::GuardedPic => limited(to, target.guest_bytes),
+            _ => limited(target.rip, target.guest_bytes),
+        };
+        if armed_count().load(SeqCst) != 0 || held {
             control().unified.links_armed += 1;
             return Linked::Armed;
         }
@@ -4381,7 +4431,9 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
     for p in source.links.iter().filter(|p| named(p)) {
         // L-b: the exit's trampoline, where its word may change under execution (`b` to the cold exit).
         let (at_b, admitted) = (source.link_at(p.offset), source.admitted_at(p));
-        if direct && natemu_abi::shared::patchable(admitted, 0x1400_0000) {
+        // (Not into a position-independent translation's stub: it needs the RIP in x0, which the move after the
+        // trampoline makes.)
+        if direct && form != Form::GuardedPic && natemu_abi::shared::patchable(admitted, 0x1400_0000) {
             match crate::cache_s1::branch_in_reach(at_b, dest) {
                 Some(b) => {
                     #[cfg(feature = "link-check")]
@@ -4436,6 +4488,10 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
                 c.unified.links_guarded_sup += made;
             }
         }
+        Form::GuardedPic => {
+            c.unified.links_guarded += made;
+            c.unified.links_guarded_pic += made;
+        }
         _ => {
             c.unified.links_checked += made;
             // U6: why the exit is checked ([`area::unified::CHECKED_BY`]).
@@ -4460,12 +4516,13 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
     }
     // (The PIC study's counters, which the K1 report keeps: a checked link with a position-independent end, and links
     // by class.)
-    if form == Form::Checked && (source_pic || target_pic) {
+    // (U6: a guarded link into a translation is one too: checked at every transfer, by the stub.)
+    if matches!(form, Form::Checked | Form::GuardedPic) && (source_pic || target_pic) {
         counted(count::CHECKED_LINKS);
     }
     if form == Form::Local && source_pic {
         counted(count::LINKS + pic::Class::SamePage as usize);
-    } else if form == Form::Checked && !source_pic && target_pic {
+    } else if matches!(form, Form::Checked | Form::GuardedPic) && !source_pic && target_pic {
         counted(count::LINKS + pic::Class::AbsoluteToShared as usize);
     }
     Linked::Made(made)
@@ -4524,16 +4581,9 @@ pub fn drain_links(generation: u64) -> u64 {
 pub fn check_entry(code: &Block) {
     let mut bad = state_acquire(code) & BLOCK_READY == 0;
     if code.flags & (GUARDED | TAIL_FLAG) == GUARDED {
-        let at = u64::from(code.code) - u64::from(GUARD_LEAD);
-        let want = area::guard_words(
-            at,
-            block_entry(code) - exec_code_va(),
-            code.rip,
-            code.source_gpa[0],
-            code.page_generations[0],
-            control().guest_state_va,
-        );
-        // (Word 0 is the forwarding slot: a `nop`, or once forwarding is built a `b`.)
+        let at = u64::from(code.code) - u64::from(code.guard_lead());
+        let want = code.guard_stub(control().guest_state_va);
+        // (Word 0 is the forwarding slot: a `nop`, or once forwarded a `b`.)
         bad |= (1..want.len()).any(|k| word(at + 4 * k as u64) != want[k]);
     }
     if bad {
@@ -4579,7 +4629,7 @@ pub fn sample_transfer(b: &Block, offset: u64) {
         (w >> 26 == 5).then(|| {
             let to = at.wrapping_add((((w << 6) as i32 >> 6) as i64 * 4) as u64);
             let stub = block_at(exec_code_va() + to)
-                .is_some_and(|t| t.flags & GUARDED != 0 && to == u64::from(t.code) - u64::from(GUARD_LEAD));
+                .is_some_and(|t| t.flags & GUARDED != 0 && to == u64::from(t.code) - u64::from(t.guard_lead()));
             (area::store::in_region(to) < area::REGION_HEAD, stub)
         })
     };
@@ -4659,9 +4709,15 @@ fn check_patch(source: &Block, code: &Block, form: crate::cache_s1::Form, dest: 
             Form::Guarded => {
                 behind(code.stamp) == 0
                     && armed_count().load(SeqCst) == 0
-                    && code.flags & GUARDED != 0
+                    && code.flags & (GUARDED | PIC) == GUARDED
                     && source.flags & (PIC | TRANSLATION | INSTANCE) == 0
                     && dest == u64::from(code.code) - u64::from(GUARD_LEAD)
+            }
+            Form::GuardedPic => {
+                behind(code.stamp) == 0
+                    && armed_count().load(SeqCst) == 0
+                    && code.flags & (GUARDED | PIC) == GUARDED | PIC
+                    && dest == u64::from(code.code) - u64::from(code.guard_lead())
             }
             Form::Checked => {
                 let k = vm_slot(source.context);

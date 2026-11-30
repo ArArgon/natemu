@@ -1741,6 +1741,8 @@ struct K1Unified {
     gtlb_invalidated: u64,
     gtlb_drained: u64,
     links_guarded_sup: u64,
+    links_guarded_pic: u64,
+    guard_misses_pic: u64,
     synced_kicks: u64,
     transfers_checked_far: [u64; 2],
     links_queued: u64,
@@ -1802,6 +1804,8 @@ impl From<&cache::Unified> for K1Unified {
             gtlb_invalidated: u.gtlb_invalidated,
             gtlb_drained: u.gtlb_drained,
             links_guarded_sup: u.links_guarded_sup,
+            links_guarded_pic: u.links_guarded_pic,
+            guard_misses_pic: u.guard_misses_pic,
             synced_kicks: u.synced_kicks,
             transfers_checked_far: u.transfers_checked_far,
             links_queued: u.links_queued,
@@ -2309,7 +2313,7 @@ fn region_evidence(area: Area) -> Option<K1RegionEvidence> {
         entries_at.insert(e, t.rip);
         entries_at.insert(e + 8, t.rip);
         if t.flags & cache::GUARDED != 0 {
-            stubs_at.insert(u64::from(t.code) - u64::from(cache::GUARD_LEAD), t.rip);
+            stubs_at.insert(u64::from(t.code) - u64::from(t.guard_lead()), t.rip);
         }
     }
     let branch_to = |at: u64| {
@@ -2644,22 +2648,20 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
         .collect();
     // Frame-keyed plan 8.2: each guarded block's stub is the one its record makes (review S4: the host recomputes it).
     for t in blocks.iter().filter(|t| t.flags & cache::GUARDED != 0 && t.flags & cache::DEAD == 0) {
-        let at = u64::from(t.code) - u64::from(cache::GUARD_LEAD);
-        let want = cache::guard_words(
-            at,
-            t.entry() - cache::CODE_VA,
-            t.rip,
-            t.source_gpa[0],
-            t.page_generations[0],
-            control.guest_state_va,
-        );
+        // (U6: a position-independent translation's is `guard_words_pic`'s, before its own lead.)
+        let at = u64::from(t.code) - u64::from(t.guard_lead());
+        let want = t.guard_stub(control.guest_state_va);
         // (U6: word 0 is the forwarding slot: the `nop`, or a `b` to the stub of a guarded block of the same RIP and
         // context, which a vCPU wrote once this block was dead by generation.)
         let w0 = word(at);
         let forward = (w0 >> 26 == 5).then(|| at.wrapping_add((((w0 << 6) as i32 >> 6) as i64 * 4) as u64));
         let forwarded = forward.is_some_and(|to| {
             every_guarded.iter().any(|n| {
-                n.rip == t.rip && n.context == t.context && to == u64::from(n.code) - u64::from(cache::GUARD_LEAD)
+                let pic = t.flags & cache::PIC != 0;
+                (n.flags ^ t.flags) & cache::PIC == 0
+                    && (if pic { (n.rip ^ t.rip) & 0xfff == 0 } else { n.rip == t.rip })
+                    && n.context == t.context
+                    && to == u64::from(n.code) - u64::from(n.guard_lead())
             })
         });
         if (w0 != want[0] && !forwarded) || (1..want.len()).any(|k| word(at + 4 * k as u64) != want[k]) {
@@ -2679,7 +2681,7 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
         .filter(|t| t.flags & (cache::INSTANCE | cache::SYSTEM) == 0 && t.code_size != 0)
         .flat_map(|t| {
             let e = t.entry() - cache::CODE_VA;
-            let stub = (t.flags & cache::GUARDED != 0).then(|| u64::from(t.code) - u64::from(cache::GUARD_LEAD));
+            let stub = (t.flags & cache::GUARDED != 0).then(|| u64::from(t.code) - u64::from(t.guard_lead()));
             [Some(e), Some(e + 8), stub].into_iter().flatten()
         })
         .collect();
@@ -6082,11 +6084,6 @@ pub fn run(
         control + std::mem::offset_of!(cache::Control, guards_off),
         u64::from(std::env::var("NATEMU_GUARDS").as_deref() == Ok("off")),
     );
-    // U6 (A/B and the K1 case's other side): NATEMU_GTLB=off places no global-page guard stub (supervisor edges checked).
-    area.write_record(
-        control + std::mem::offset_of!(cache::Control, gtlb_off),
-        u64::from(std::env::var("NATEMU_GTLB").as_deref() == Ok("off")),
-    );
     // Tests only (M2 Part 2): NATEMU_INTERPRETER=off stops a vCPU at the boot-time interpreter's entry, as before it ran.
     area.write_record(
         control + std::mem::offset_of!(cache::Control, interpreter_off),
@@ -8032,7 +8029,7 @@ mod tests {
 
     #[test]
     fn shared_mode_rejects_mismatched_abi_version() {
-        assert_eq!(exec::MODE, 49);
+        assert_eq!(exec::MODE, 50);
         assert!(!exec::mode_accepted(38));
         assert!(!exec::mode_accepted(45));
         assert!(!exec::mode_accepted(47));

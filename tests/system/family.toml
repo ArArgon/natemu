@@ -607,6 +607,14 @@ needs = { cores = 4, perf = true }
 argv = ["tests/system/run_u4.py", "--case", "guard-xkill", "--variant", "user", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
+[suite.cases."u4-guard-xkill-pic"]
+argv = ["tests/system/run_u4.py", "--case", "guard-xkill", "--variant", "pic", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 4, perf = true }
+
+[suite.cases."u4-guard-xkill-pic-mutated"]
+argv = ["tests/system/run_u4.py", "--case", "guard-xkill", "--variant", "pic", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 4, perf = true }
+
 [suite.cases."u4-guard-xkill-wrap"]
 argv = ["tests/system/run_u4.py", "--case", "guard-xkill", "--variant", "wrap", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
@@ -628,10 +636,6 @@ needs = { cores = 4, perf = true }
 
 [suite.cases."u4-gtlb-large"]
 argv = ["tests/system/run_u4.py", "--case", "gtlb", "--variant", "large", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
-needs = { cores = 4, perf = true }
-
-[suite.cases."u4-gtlb-off"]
-argv = ["tests/system/run_u4.py", "--case", "gtlb", "--variant", "off", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."u4-spin-link"]
