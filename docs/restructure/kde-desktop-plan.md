@@ -555,6 +555,13 @@ reproduction defects block.
   it, and the lock- and switch-heavy cases lose about what `main`'s A1 low-CR3 plain links gave (L6.4: -21% on
   `guest-locks`): U6's first targets with the kernel edges' code TLB.
 
+- **Plain-build desktop pair** (Mac mini M4, `desktop-kde-browser`, 4 vCPUs, `main` `29426291` run
+  `20261130-035146-91bc` against prototype `u23` @`385fc86f` (review S1, M2 fixed) run `20261130-035643-bc43`, one run
+  each): boot 1 288.77 → 240.36 s (-16.8%), `session:shell` 21.30 → 19.98 s (-6.2%, within its ±2), `session:idle-ready`
+  26.24 → 22.19 s (-15.4%), `app-chromium-1:start` 7.79 → 6.44 s (-17.2%), `app-chromium-2:start` 3.79 → 2.67 s (-29.7%,
+  just inside twice the noise), `app-firefox-1:start` 9.03 → 7.74 s (-14.3%), `app-firefox-2:start` 4.08 → 2.32 s
+  (-43.2%), Speedometer 2.97 → 4.17 (+40%). The `perf` case's gain was not a logging artefact: the plain build gains more.
+
 ### U6 Iterate on the data
 
 - **Work:** take the largest cost the loop shows, change the design or the code that causes it (U0's hypotheses first,
