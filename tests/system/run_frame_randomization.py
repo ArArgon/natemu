@@ -132,8 +132,8 @@ def transition_judge(got, n, alias=None):
 
 # The dispatcher's data tables beside the alias: each shadow space maps only its own class's 2 MiB block (supervisor
 # tables at CPL 0, user tables at CPL 3) in the 2 MiB after the alias's, or before it when the alias is in its GiB's
-# last 2 MiB. The code TLB (frame-keyed plan 8.2, `cache::ctlb_block`) is one more 2 MiB block, EL0 read-only in the user
-# space only: two after the alias's, or one before when that runs past the GiB (alias in block 510), or two before when
+# last 2 MiB. The code TLB (frame-keyed plan 8.2, `cache::ctlb_block`) is one more 2 MiB block, EL0 read-only in both
+# spaces (U6: the guards of global pages' blocks read its global-page part in the supervisor space too): two after the alias's, or one before when that runs past the GiB (alias in block 510), or two before when
 # the tables are before it. Aliases: (tag, alias, the tables' block, the code TLB's block, addresses that must #GP at
 # both CPLs: other blocks of that GiB, where the tables and a removed study's block used to be, and the next GiB).
 TABLE_ALIASES = [('after', strict.FRAME, 0xffff400000200000, 0xffff400000400000, [0xffff400000600000, 0xffff400000a00000]),
@@ -247,9 +247,11 @@ def main():
                 errors = ([f'prefix/probe failed: {rc0}/{rc}'] if not before or before['stop'] != 'reached' or not got
                           else alias_errors(got, alias) + strict.judge(c, before, got, at, end))
                 record(name, errors, classification='architectural GP')
-        # The code TLB's block: a known deviation for CPL 3 loads only (frame-keyed plan 2.3: the frames of the space's own
-        # user code pages, the same class as the readable tables). A CPL 0 load and a CPL 3 store still #GP without effects.
-        for kind, cpl, store in [('load', 0, False), ('load', 3, False), ('store', 3, True)]:
+        # The code TLB's block: a known deviation for loads (frame-keyed plan 2.3: the frames of the vCPU's own translations'
+        # pages, the same class as the readable tables; at CPL 0 since U6, `crates/host/src/memory.rs` `guest_state_alias`).
+        # The slot is non-canonical, and generated code makes no canonical check of its own: x86 would #GP. A store at
+        # either CPL still #GPs without effects (the block is read-only).
+        for kind, cpl, store in [('load', 0, False), ('load', 3, False), ('store', 0, True), ('store', 3, True)]:
             name = f'tables-{tag}-ctlb-{kind}-cpl{cpl}'
             if a.only not in name:
                 continue
@@ -260,13 +262,13 @@ def main():
             got, rc = execute(a, text, a.out / name / 'probe', alias)
             if not before or before['stop'] != 'reached' or not got:
                 record(name, [f'prefix/probe failed: {rc0}/{rc}'])
-            elif cpl == 3 and not store:
+            elif not store:
                 cpu = got.get('cpus', [got])[0]
                 errors = alias_errors(got, alias)
                 if cpu['stop'] != 'reached' or strict.ref.num(cpu['rip']) != end:
-                    errors.append(f'CPL 3 load of the code TLB did not complete: {cpu["stop"]} {cpu.get("fault")} '
+                    errors.append(f'CPL {cpl} load of the code TLB did not complete: {cpu["stop"]} {cpu.get("fault")} '
                                   '(known deviation changed)')
-                record(name, errors, classification="known deviation: user code reads its space's code TLB")
+                record(name, errors, classification="known deviation: a space reads its code TLB (a non-canonical address)")
             else:
                 record(name, alias_errors(got, alias) + strict.judge(c, before, got, at, end), classification='architectural GP')
     for i in range(a.samples):
