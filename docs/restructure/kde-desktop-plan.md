@@ -669,6 +669,13 @@ reproduction defects block.
   (a falling-through check in place of the stub) was bounded by an unsound build at about 1 ns of the round and is not
   built; what remains of `guest-locks` against `main` is per system call and more guest thread switches.
 
+- **A/B 7: `u6-locks-sys` @`acca6257`** (the system-decode cache holds 32 decodes slotted by more of the RIP; at 8
+  slots glibc's two futex system calls evicted each other, 30% of `guest-locks`' system calls missing, 3% now).
+  Mac mini M4, three interleaved rounds of `main` (`~/natemu-ubase`), the tip `60053f93` (`~/natemu-u6lk`) and the
+  change (`~/natemu-u6s`), runs `20261130-085501-bfe6` … `-090027-23d5`; means of six passes:
+  `guest-locks` 4v `main` 5.73, tip 6.25, change 5.98 s (+4.4% against `main`); `guest-hackbench` 4v `main` 3.27, tip
+  3.49, change 3.30 s (level with `main`); `guest-locks` and `guest-build` at 1 vCPU unchanged. **Kept.**
+
 ### U7 Land
 
 - **Work:** section 9's full mutation set; the gate at the exact commit (a mosaic allowed); the scorecard against `main`
