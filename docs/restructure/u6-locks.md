@@ -100,7 +100,27 @@ case: 1 vCPU 3.59 / 3.59 s (run `20261130-081328-ab72`) to 3.43 / 3.36 s (`20261
 6.71 / 7.65 and 6.76 / 6.36 s (`20261130-081327-eb49`, `20261130-081328-3f09`) to 6.50 / 6.17 and 6.24 / 6.19 s
 (`20261130-081316-f34d`, `-46c8`).
 
-## 5. Tests
+## 5. The system-call trip
+
+What finding 6 left: the resident's time a trip. Read from the code first (the prototype's `sys_fast` against
+`main`'s), then counted.
+
+- **The decode cache's slots collided.** `Control::sys_current` (U6: the system-call decodes a vCPU validated, used
+  with no lookup and no `admit`) had 8 slots, the slot from the RIP's bits 0-2 and 12-14. glibc's two futex system
+  calls, `__lll_lock_wait`'s at 0x4106a9 and `__lll_lock_wake`'s at 0x410711, share a slot, and a contended round
+  makes one after the other. Bench `guest-locks`, 4 vCPUs, counter `sys_current_misses`: 31.1M and 35.4M of about 105M
+  and 116M trips (runs `20261130-084552-7de4`, `-b8d4`, at `e6f672ac`); with 32 slots from bits 0-4, 4-8 and 12-16
+  (`dba8f9ae`) 3.69M and 3.72M (`-398f`, `-fa9f`). A miss pays a page-record peek, a shared-table lookup and `admit`.
+- **The misses left are not system calls:** the other system instructions that enter through `sys_fast` and are not
+  kept for their kind (0.80M at 1 vCPU before and after). Not changed.
+- **Thread switches** (WRGSBASE a run) were already at `main`'s count with (a): 325k to 342k against 304k to 337k.
+  Halts and the time from a post to the wake are the same on both sides in the sampled pair (about 2,500 halts a
+  vCPU, about 4 us). So the extra switches of finding 6 were the guest reacting to timing, not a later wake-up.
+- **Still more work a trip than `main`, by reading, each a few loads** (not measured apart): `is_dead` of the block that
+  ran (its record's state, the generations of its frames, the wrap latch); `block_at`'s read of the record limit;
+  the barrier request word; two reads of the counter and two stores for `synced`; `try_enter`, which is not inlined.
+
+## 6. Tests
 
 - Unit: `low_cr3_classifier_warmup_transitions_and_overrides` (the rule, from `main`).
 - K1 (`tests/system`, `run_u4.py --case l1-direct`, at 1, 2 and 4 vCPUs, block sizes default and 1): every vCPU at
