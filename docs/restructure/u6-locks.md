@@ -120,6 +120,16 @@ What finding 6 left: the resident's time a trip. Read from the code first (the p
   ran (its record's state, the generations of its frames, the wrap latch); `block_at`'s read of the record limit;
   the barrier request word; two reads of the counter and two stores for `synced`; `try_enter`, which is not inlined.
 
+- **State.** With (a) and the 32 slots the Mac mini's interleaved A/B (plan U6, A/B 7) has `guest-locks` at 4 vCPUs
+  about 4% above `main` and `guest-hackbench` level with it. What is left, none of it measured apart:
+  - the two guarded calls of each round, at most 5.8% of the contention-free round (section 3 (b));
+  - the kernel's global guard stubs, 5.6% of kernel block samples in the sampled pair, where `main` has plain links;
+  - the few loads a trip listed above;
+  - the system instructions `sys_fast` looks up and declines (3.7M a run).
+
+  Contention multiplies each of them (finding 5), and the prototype's runs spread widely at 4 vCPUs (the same build
+  made 46.8M and 59.1M system calls in two runs), so each needs interleaved repeats to see.
+
 ## 6. Tests
 
 - Unit: `low_cr3_classifier_warmup_transitions_and_overrides` (the rule, from `main`).
@@ -135,6 +145,8 @@ What finding 6 left: the resident's time a trip. Read from the code first (the p
     (300 of 1,200 calls run the old frame's T).
   - A resident broken on purpose (`dce05380`, never to land: a body entry gets no linear items) fails `u4-l1-direct`
     and `-rate` in every run (150 and 10 of 1,200 calls; rented M4 run `20261130-081353-f2e9`).
+- The 32 slots have no case of their own: the cache's contents are checked as before (a decode is used only under its
+  four stamps), and `sys_current_misses` is in every bench record.
 - At `fe773977` (rented M4): `tests/system -k "u4- or k1- or regions or shared-stop"` 1,576 passed, 2 failed
   (`k1-regions@4#2`, `k1-page-counts@4-diff`; run `20261130-081316-61a8`), the two that `8c2ae5c4` fails as well (run
   `20261130-081328-4be2`). `tests/unit -k rust` 1,208 passed (M2 Max).
