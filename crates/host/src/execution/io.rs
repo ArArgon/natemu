@@ -134,24 +134,9 @@ pub(super) fn store_bump_gen(
         memory,
         hdr_off + offset_of!(cache::store::Header, gen_wrapped),
     );
-    let mut cur = atom.load(SeqCst);
-    loop {
-        if cur == cache::store::GEN_ROLLED {
-            wrapped.store(1, SeqCst);
-            return true;
-        }
-        let next = cur + 1;
-        match atom.compare_exchange_weak(cur, next, SeqCst, SeqCst) {
-            Ok(_) => {
-                if next == cache::store::GEN_ROLLED {
-                    wrapped.store(1, SeqCst);
-                    return true;
-                }
-                return false;
-            }
-            Err(actual) => cur = actual,
-        }
-    }
+    // U2 (sequence D), as the resident's `store_bump_gen`: a bump that wraps the low 16 bits or saturates sets the
+    // latch before it installs the value. True: the caller asks every vCPU for the flush that clears it.
+    natemu_abi::shared::bump_latched(atom, wrapped)
 }
 
 /// Called only inside a granted window, before any RAM mutation. All residents are parked:

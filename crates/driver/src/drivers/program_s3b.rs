@@ -346,6 +346,8 @@ pub(super) fn run(
         #[cfg(feature = "io-test-hooks")]
         "store-gen-rolled-dma" => run_store_gen_rolled_dma(spec, backing, ended),
         #[cfg(feature = "io-test-hooks")]
+        "gen-preset" => run_gen_preset(spec, backing, ended),
+        #[cfg(feature = "io-test-hooks")]
         "mmio-ones-page-race" => run_mmio_ones_page_race(spec, backing, ended, hook),
         #[cfg(feature = "io-test-hooks")]
         "linker-pages-race" => run_linker_pages_race(spec, backing, ended),
@@ -1389,15 +1391,18 @@ fn run_store_epoch_rollover(spec: &Spec, backing: &Backing, ended: &AtomicBool) 
 #[cfg(feature = "io-test-hooks")]
 fn run_store_gen_rolled_dma(spec: &Spec, backing: &Backing, ended: &AtomicBool) -> Result<Value, String> {
     use natemu::execution::io_test::Hooks;
-    let [sig0, go0, target_gpa, new_imm] = spec.args[..] else {
-        return Err("store-gen-rolled-dma requires SIG0,GO0,TARGET_GPA,NEW_IMM".into());
+    // (U2: an optional fifth argument, the generation to preset; `GEN_ROLLED - 1` without it.)
+    let (sig0, go0, target_gpa, new_imm, value) = match spec.args[..] {
+        [sig0, go0, target_gpa, new_imm] => (sig0, go0, target_gpa, new_imm, u64::from(cache::store::GEN_ROLLED - 1)),
+        [sig0, go0, target_gpa, new_imm, value] if value <= u64::from(u32::MAX) => (sig0, go0, target_gpa, new_imm, value),
+        _ => return Err("store-gen-rolled-dma requires SIG0,GO0,TARGET_GPA,NEW_IMM[,VALUE]".into()),
     };
     let h = Hooks::new(backing);
     let timeout = Duration::from_secs(15);
     wait_until(backing, ended, timeout, || {
         ram_u64(backing, sig0).unwrap_or(0) == 1 && h.code_marked(0, target_gpa)
     })?;
-    if !backing.set_store_page_gen((target_gpa >> 12) as usize, cache::store::GEN_ROLLED - 1) {
+    if !backing.set_store_page_gen((target_gpa >> 12) as usize, value as u32) {
         return Err("store-gen-rolled-dma set_store_page_gen failed".into());
     }
     write_ram_u64(backing, go0, 1)?;
@@ -1411,6 +1416,40 @@ fn run_store_gen_rolled_dma(spec: &Spec, backing: &Backing, ended: &AtomicBool) 
     wait_until(backing, ended, timeout, || ram_u64(backing, sig0).unwrap_or(0) == 3)?;
     Ok(json!({
         "mode": "store-gen-rolled-dma",
+        "epoch": backing.store_epoch(),
+    }))
+}
+
+/// U2 (docs/restructure/u2-u3-impl.md, piece 5): `gen-preset,SIG,GO,TARGET,VALUE`. When the guest raises `[SIG] = 1`,
+/// stores VALUE as the code generation of TARGET's page and answers `[GO] = 1`; the guest's own writes then do the
+/// bumps (so a case presets `0xFFFC` and wraps the low 16 bits on its fourth kill). The page must hold no vCPU's code
+/// mark then: a preset under live code would be a kill that posts nobody. Reports the generation when the guest raises
+/// `[SIG] = 2`, or when the run ends.
+#[cfg(feature = "io-test-hooks")]
+fn run_gen_preset(spec: &Spec, backing: &Backing, ended: &AtomicBool) -> Result<Value, String> {
+    use natemu::execution::io_test::Hooks;
+    let [sig, go, target_gpa, value] = spec.args[..] else {
+        return Err("gen-preset requires SIG,GO,TARGET_GPA,VALUE".into());
+    };
+    if value > u64::from(u32::MAX) {
+        return Err(format!("gen-preset: VALUE {value:#x} is not a 32-bit generation"));
+    }
+    let h = Hooks::new(backing);
+    let page = (target_gpa >> 12) as usize;
+    wait_until(backing, ended, Duration::from_secs(15), || ram_u64(backing, sig).unwrap_or(0) == 1)?;
+    if let Some(v) = (0..backing.vcpus()).find(|&v| h.code_marked(v, target_gpa)) {
+        return Err(format!("gen-preset: vCPU {v} holds a code mark of {target_gpa:#x}: raise SIG before the page is first executed"));
+    }
+    if !backing.set_store_page_gen(page, value as u32) {
+        return Err("gen-preset set_store_page_gen failed".into());
+    }
+    write_ram_u64(backing, go, 1)?;
+    // (The guest may never raise 2: the generation is then read when the run ends.)
+    let _ = wait_until(backing, ended, Duration::from_secs(120), || ram_u64(backing, sig).unwrap_or(0) == 2);
+    Ok(json!({
+        "mode": "gen-preset",
+        "value": value,
+        "gen_after": backing.store_page_gen(page),
         "epoch": backing.store_epoch(),
     }))
 }

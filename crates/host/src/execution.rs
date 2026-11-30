@@ -317,6 +317,17 @@ impl Backing {
         }
         .store(count, SeqCst);
     }
+    /// A guest-physical page's code generation in the store (`None`: no such page).
+    #[cfg(feature = "testing")]
+    pub fn store_page_gen(&self, page: usize) -> Option<u32> {
+        let store = self.store;
+        if page as u64 >= store.guest_pages {
+            return None;
+        }
+        let off = self.store_offset + store.lookup_at() as usize + store.generations_offset() as usize + page * 4;
+        // SAFETY: `page < store.guest_pages`, 4-byte aligned (`store::PAGE_GENS`).
+        Some(unsafe { AtomicU32::from_ptr(self.memory.0.add(off).cast()) }.load(SeqCst))
+    }
     #[cfg(feature = "testing")]
     pub fn set_store_page_gen(&self, page: usize, page_gen: u32) -> bool {
         let store = self.store;
