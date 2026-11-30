@@ -2307,9 +2307,11 @@ pub mod cache {
             (self.active != 0, entered)
         }
     }
-    pub const SYS_CURRENT: usize = 8;
+    /// (32, and the slot from the RIP's bits 0-4, 4-8 and 12-16: with 8 slots and bits 0-2 and 12-14, glibc's two futex
+    /// system calls, `__lll_lock_wait`'s and `__lll_lock_wake`'s, 0x68 bytes apart, shared a slot and evicted each other.)
+    pub const SYS_CURRENT: usize = 32;
     pub const fn sys_current_slot(rip: u64) -> usize {
-        ((rip ^ rip >> 12) as usize) & (SYS_CURRENT - 1)
+        ((rip ^ rip >> 4 ^ rip >> 12) as usize) & (SYS_CURRENT - 1)
     }
     /// U2/U3's counters (docs/restructure/u2-u3-impl.md section 6), per vCPU; the host reports their sums under
     /// `unified`, every field always.
