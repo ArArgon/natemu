@@ -190,7 +190,12 @@ Rented M4, experiments (one run each; counts, not timings).
 | bench `guest-hackbench`, 4 vCPUs (same runs) | checked links from supervisor code | 27.5k | 375 (50.2k guarded) |
 | | links deferred by `synced` | 94.3k | 7.5k (964 kicks) |
 
-That run of `speedometer-profile` also emptied 1.2M global-table slots at INVLPG and #PF, nearly all user #PFs whose
+At the tip (`91c10b66`, run `20261130-061221-c946`, with sections 4 and 5): 10.61M linker trips (10.92M at the base),
+489k links deferred of which 454k queued and 426k made from the queue, 6.4k kicks, none given up as stuck;
+70k global-table slots emptied at INVLPG (the boot's), 174k misses at global stubs; `lookup` 12.5 vCPU-s (the other
+track's change set is merged in).
+
+The earlier run of `speedometer-profile` also emptied 1.2M global-table slots at INVLPG and #PF, nearly all user #PFs whose
 page number shares its low bits with a kernel page (210k misses at global stubs); `2956bf7e` leaves the table alone
 for lower-half addresses.
 
@@ -207,9 +212,9 @@ the standalone Speedometer and the desktop (dead-stub misses gone), `guest-build
   would serve position-independent targets from any source; an absolute target from a position-independent source
   needs an x0 compare the absolute stub has no room for. Its larger effect is on L1: such a block's L1 entry would
   enter the stub and survive CR3 loads (34.3M entries emptied on this case), which is the other U6 track's ground.
-- **Links out of `b` reach:** 85 to 89 thousand made checked on `speedometer-profile` (none on the guest benchmarks,
-  whose stores stay inside one region). `transfers_checked_far` samples them from here on. A three-word veneer
-  (`adrp; add; br`, its `br` its own) needs a place in the store and stops that know it.
+- **Links out of `b` reach: not worth a mechanism.** 85 to 89 thousand are made checked on `speedometer-profile` (none
+  on the guest benchmarks, whose stores stay inside one region), but they are 116 of the 5,086 sampled user checked
+  exits (`transfers_checked_far`, run `20261130-061221-c946` at `91c10b66`).
 - **Not next:** the deferred-link queue (section 4), and re-pointing forwarding chains (13k forwards for 57k kills).
 
 ## 8. Tests
