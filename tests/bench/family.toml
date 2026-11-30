@@ -272,6 +272,14 @@ argv = ["python3", "tests/bench/sample_report.py", "--profile", "{out}/build-sam
         "--kernel", "{kernel}", "--initrd", "{bench_image}", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_profile}",
         "--compile-cache", "off", "--sample-us", "{sample_us}"]
 
+# guest-locks at 4 vCPUs under the sampler (U6, docs/restructure/u6-locks.md): where the four lock threads are, by block word
+# and dispatcher target, to place samples inside and outside the mutex's critical section.
+[suite.cases.guest-locks-sample-4]
+argv = ["python3", "tests/bench/sample_report.py", "--profile", "{out}/locks-sample-4", "--markers", "{out}/locks-sample-4.markers.tsv", "--perf", "{out}/locks-sample-4.perf", "--kernel-symbols", "{kernel_symbols}", "--boots", "{kernel}", "--image", "{bench_image}",
+        "--", "python3", "tools/bench/run.py", "--out", "{out}", "--name", "locks-sample-4", "--emu", "natemu", "--vcpus", "4", "--bench", "locks",
+        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_profile}",
+        "--compile-cache", "off", "--sample-us", "{sample_us}"]
+
 # The sampler's validity case (the plan's chunk 0): the image's sampler_check program (bench=sampler-check: a one-block loop,
 # an indirect call, a page-crossing store, cache-missing loads, the control port's stop and start), sampled every 250 us,
 # then sample_report.py and tests/bench/sampler_check_judge.py, which places the samples by the program's marks: at least
