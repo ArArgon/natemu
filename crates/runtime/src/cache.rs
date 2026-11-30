@@ -347,6 +347,24 @@ fn behind(stamp: u64) -> u64 {
     let me = vcpu();
     (0..vcpus).filter(|&v| v != me && synced_of(v).load(SeqCst) <= stamp).fold(0, |bits, v| bits | 1 << v)
 }
+/// U6: a direct link (or a forward) into code of `stamp` waits for the vCPUs `bits` ([`behind`]). One that has been
+/// in generated code for longer than [`area::SYNCED_KICK_TICKS`] is kicked, once for that stay: it passes its
+/// resident (a doorbell stop at its next block boundary, as a kill's kick; the guest sees nothing), its `synced`
+/// word moves past the stamp, and the link is made at this exit's next trip. Without it a vCPU that spins in linked
+/// code with no interrupt to take holds every other vCPU's new links back for as long as it spins.
+fn nudge_behind(bits: u64) {
+    let now = stamp_now();
+    for v in (0..MAX_VCPUS).filter(|v| bits & 1 << v != 0) {
+        let since = synced_of(v).load(SeqCst);
+        // (`MAX`: it is in its resident by now. A stay already kicked: the kick is on its way.)
+        if since == u64::MAX || now.wrapping_sub(since) < area::SYNCED_KICK_TICKS || control().synced_kicked[v] == since {
+            continue;
+        }
+        control().synced_kicked[v] = since;
+        kick(v);
+        control().unified.synced_kicks += 1;
+    }
+}
 /// U3: vCPU `v`'s published limit `k` ([`area::store::limits_at`]): two words, start and stop.
 fn limit_words(v: usize, k: usize) -> &'static [AtomicU64; 2] {
     unsafe { &*((area::store::LOOKUP_VA + area::store::limits_at(v) + 16 * k as u64) as *const [AtomicU64; 2]) }
@@ -2757,8 +2775,10 @@ fn forward(stub: u64, live: &Block) {
         control().unified.forward_none[1] += 1;
         return;
     }
-    if live.stamp == 0 || behind(live.stamp) != 0 {
+    let waits = if live.stamp == 0 { 0 } else { behind(live.stamp) };
+    if live.stamp == 0 || waits != 0 {
         control().unified.forward_none[2] += 1;
+        nudge_behind(waits);
         return;
     }
     const NOP: u32 = 0xd503_201f;
@@ -4216,8 +4236,10 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
             control().unified.links_armed += 1;
             return Linked::Armed;
         }
-        if code.stamp == 0 || behind(code.stamp) != 0 {
+        let waits = if code.stamp == 0 { 0 } else { behind(code.stamp) };
+        if code.stamp == 0 || waits != 0 {
             control().unified.links_deferred_synced += 1;
+            nudge_behind(waits);
             return Linked::Deferred;
         }
     }

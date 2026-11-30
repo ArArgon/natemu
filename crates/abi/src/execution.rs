@@ -36,7 +36,7 @@ use crate::{
 /// `transfers_checked_pic`, `cold_exits_by`).
 /// 48: U6 experiment 1: forwarding at dead guard stubs (`Control::guard_dead_stub`) and the global-page code TLB
 /// ([`cache::GTLB`]: supervisor blocks of global pages get guard stubs, the supervisor space maps the code TLB's
-/// block too), with their counters.
+/// block too), with their counters; `Control::synced_kicked`.
 pub const MODE: u64 = 48;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
@@ -1165,6 +1165,11 @@ pub mod cache {
         pub lnext: u32,
     }
     /// U3: an item's `entry >> 16` for a code-TLB slot (its `block_id` field holds the slot), on a frame chain only.
+    /// U6: how long (counter ticks; about 85 us at 24 MHz) a vCPU may stay in generated code, behind a block's stamp,
+    /// before a vCPU whose direct link waits for it kicks it through its resident. A guest's timer tick does that
+    /// anyway every few milliseconds; a vCPU that spins with no interrupt at all never would, and every link into
+    /// code newer than its last entry would wait for good.
+    pub const SYNCED_KICK_TICKS: u64 = 2048;
     pub const CTLB_ITEM: u32 = 0xffff;
     /// U6: the same for a slot of the global-page code TLB ([`GTLB`]).
     pub const GTLB_ITEM: u32 = 0xfffe;
@@ -1964,6 +1969,9 @@ pub mod cache {
         pub gtlb_any: u64,
         /// U6 (`NATEMU_GTLB=off`): 1 places no global-page guard stub (the A/B's other side).
         pub gtlb_off: u64,
+        /// U6: per vCPU, the `synced` value it had when this vCPU last kicked it for being behind a stamp (one kick
+        /// for each stay of a peer in generated code, [`SYNCED_KICK_TICKS`]).
+        pub synced_kicked: [u64; MAX_VCPUS],
         pub r3_linker_traps: u64,
         pub r3_split_completions: u64,
         pub irq_dispatch_sample: [u64; 3],
@@ -2145,6 +2153,9 @@ pub mod cache {
         pub gtlb_invalidated: u64,
         pub gtlb_drained: u64,
         pub links_guarded_sup: u64,
+        /// U6: kicks sent to a vCPU that had stayed in generated code past [`SYNCED_KICK_TICKS`] while a direct link
+        /// (or a forward) waited for it.
+        pub synced_kicks: u64,
     }
     pub mod unified {
         /// [`super::Unified::link_none`]'s causes: the boundary moved before the link (a system instruction ran, an
