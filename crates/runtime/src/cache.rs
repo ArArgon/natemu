@@ -1886,8 +1886,10 @@ pub fn tlb(global: bool) {
         (c.epoch, c.global_epoch, c.global_flushes) = (epoch, global_epoch, global_flushes);
         // (Review M4: a linear head keeps 32 bits of the epoch: where they wrap, every head goes, so one of 2^32 loads
         // ago never reads as current.)
+        // (U7 review: the non-global heads only. The global ones carry no epoch, and their entries outlive a CR3
+        // load: with their chains gone an INVLPG would no longer find them.)
         if epoch & 0xffff_ffff == 0 {
-            lin_clear(true);
+            unsafe { ptr::write_bytes(lookup_area::<u64>(area::LIN_LOCAL), 0, area::LIN_BUCKETS) };
         }
         old
     };
@@ -5101,8 +5103,8 @@ fn region(r: u64) -> (usize, u64) {
     ((r % 1024 / 64) as usize, 1 << (r % 64))
 }
 /// S3: INVLPG or #PF on `address`: invalidates `page_record` and `CTLB`, then checks non-global (`L1_PAGES`, `l1_regions`)
-/// and global (`L1_GLOBAL_PAGES`, `l1_global_regions`) private filters before scanning `L1_LISTS` across active tables,
-/// matching `dl1[0]` tag pages (and `L1_LARGE` 2 MiB regions) while skipping active guarded `DL1` entries.
+/// and global (`L1_GLOBAL_PAGES`, `l1_global_regions`) private filters before walking the page's and its region's linear
+/// chains (piece L), matching `dl1[0]` tag pages (and `L1_LARGE` 2 MiB regions); entries into guard stubs have no items.
 pub fn invlpg(address: u64, fault: bool) {
     crate::execution::page_record::invalidated(address);
     ctlb_invalidate(address);
@@ -5172,7 +5174,7 @@ pub fn invlpg(address: u64, fault: bool) {
     #[cfg(feature = "link-check")]
     check_invlpg(address);
 }
-/// `link-check` builds, after [`invlpg`]: a scan of every listed entry (what the linear chains replace) finds none
+/// `link-check` builds, after [`invlpg`]: a scan of every entry (what the linear chains replace) finds none
 /// left that covers `address`'s page, or was filled through a large leaf over it.
 #[cfg(feature = "link-check")]
 fn check_invlpg(address: u64) {
@@ -5184,8 +5186,11 @@ fn check_invlpg(address: u64) {
         if control().l1_contexts[t] == area::NO_CONTEXT {
             continue;
         }
-        for k in 0..control().l1_listed[t] as usize {
-            let i = unsafe { l1_list(t, k).read() } as usize;
+        // (U7: every slot, not the list: a global entry is not listed and is found by its linear chain alone.)
+        for i in 0..area::L1_ENTRIES {
+            if area::segment_slot(t, i) {
+                continue;
+            }
             let o = unsafe { l1_owner(t, i).read() };
             let id = o & area::L1_ID_MASK;
             if id == 0 {
