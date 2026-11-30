@@ -6032,6 +6032,13 @@ pub fn run(
         control + std::mem::offset_of!(cache::Control, interpreter_off),
         u64::from(std::env::var("NATEMU_INTERPRETER").as_deref() == Ok("off")),
     );
+    // Tests only (U4, review S1's check): NATEMU_L1_ARENA_CAP=<items> lowers the L1 arena's capacity, so a few blocks
+    // fill it and its compaction fails.
+    let arena_cap = match std::env::var("NATEMU_L1_ARENA_CAP") {
+        Ok(v) => v.parse::<u64>().map_err(|e| format!("NATEMU_L1_ARENA_CAP={v}: {e}"))?,
+        Err(_) => 0,
+    };
+    area.write_record(control + std::mem::offset_of!(cache::Control, l1_arena_cap), arena_cap);
     // Fault-around plan chunk 1 (A/B measurement): the flag's value, overridden by NATEMU_WRITABLE_ON_READ=on|off (every driver reads it).
     let writable = match std::env::var("NATEMU_WRITABLE_ON_READ") {
         Ok(v) => parse_writable_on_read(&v)?,

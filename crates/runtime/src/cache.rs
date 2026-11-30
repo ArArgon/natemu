@@ -1131,6 +1131,13 @@ fn arena_pages(source_gpa: [u64; 2], pages_cap: usize) -> [Option<usize>; 2] {
     let (a, b) = (page(source_gpa[0]), page(source_gpa[1]));
     [a, b.filter(|&q| a != Some(q))]
 }
+/// The L1 arena's capacity in items: all of it, or less for a test (`Control::l1_arena_cap`).
+fn l1_arena_cap() -> u64 {
+    match control().l1_arena_cap {
+        0 => area::L1_ARENA_ITEMS as u64,
+        cap => cap.min(area::L1_ARENA_ITEMS as u64),
+    }
+}
 /// Rebuilds `L1_ARENA` from the live L1 entries of every table, so that items of entries since overwritten (most of a
 /// full arena) are dropped without emptying the tables. False, with nothing changed, when the live entries' items and
 /// `need` more would not fit: the caller clears the tables instead.
@@ -1157,7 +1164,7 @@ fn compact_l1_arena(need: u64) -> bool {
             }
         }
     }
-    if total > area::L1_ARENA_ITEMS as u64 {
+    if total > l1_arena_cap() {
         return false;
     }
     clear_touched_page_l1_heads();
@@ -1299,7 +1306,7 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
         if need > 0 {
             // A full arena holds mostly items of entries since overwritten: rebuild it from the live entries first
             // (S4a perf plan, L1 arena), and clear the tables only when even those do not fit.
-            if control().l1_arena_used + need > area::L1_ARENA_ITEMS as u64
+            if control().l1_arena_used + need > l1_arena_cap()
                 && !compact_l1_arena(need)
             {
                 for tbl in 0..area::L1_TABLES {
@@ -2617,7 +2624,7 @@ pub fn ctlb_fill(b: &Block, walked: u32) {
     if page < pages() {
         // (No room even after the arena is rebuilt, which empties the code TLB: the stub misses until a fill finds
         // room; the block itself is entered at its body by the resident.)
-        if control().l1_arena_used + 1 > area::L1_ARENA_ITEMS as u64 && !compact_l1_arena(1) {
+        if control().l1_arena_used + 1 > l1_arena_cap() && !compact_l1_arena(1) {
             return;
         }
         let arena = unsafe { core::slice::from_raw_parts_mut(l1_arena_item(0), area::L1_ARENA_ITEMS) };

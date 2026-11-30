@@ -2116,6 +2116,93 @@ def pcid_runtime(a):
     return out
 
 
+def link_check_runtime(a):
+    """The resident with its `link-check` feature (U4 rung 2's invariant asserts), built into its own target directory."""
+    target = ROOT / 'target' / 'link-check'
+    out = target / 'aarch64-unknown-none/release/natemu-runtime'
+    cargo = ['cargo', '+1.97.0', 'build', '--offline', '--locked', '--release', '-p', 'natemu-runtime',
+             '--target', 'aarch64-unknown-none', '--features', 'link-check']
+    stamp = target / 'natemu-link-check.key'
+    target.mkdir(parents=True, exist_ok=True)
+    with open(target / 'natemu-link-check.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        key = sources_key([cargo])
+        made = stamp.read_text() if stamp.exists() else None
+        if not (os.environ.get('NATEMU_PREBUILT') == '1' and out.exists() and made == key):
+            stamp.unlink(missing_ok=True)
+            subprocess.run(cargo, cwd=ROOT, env=dict(os.environ, CARGO_TARGET_DIR=str(target)), check=True)
+            if sources_key([cargo]) == key:
+                stamp.write_text(key)
+    return out
+
+
+ARENA_CAPS = range(1, 49)   # `arena-full`: the L1 arena capacities swept (NATEMU_L1_ARENA_CAP, items)
+
+
+def arena_full(a):
+    """U2 review S1 under the `link-check` resident: an L1 entry rewritten when its arena is full and cannot be compacted
+    gets its frame items again. Page records off (every lookup walks, so the walk sees the new PTE). S (`jmp X`) and X (`mov eax, 1; jmp r13`) on page P; an instruction breakpoint armed
+    elsewhere keeps S's exit unlinked, so every run of S looks X up through the linker. Three rounds of S; after the
+    first, P's PTE gains G (PGE on, no INVLPG): the second round's lookup refills X's entry, there already, with only its
+    leaf bits changed. Then a store to X's frame kills X: its drain must leave no L1 entry naming it (`check_drained`,
+    else the run halts `link_check`), and S then returns X's new value. The arena's capacity is swept (ARENA_CAPS) so
+    that one of the runs finds the arena full at that refill with more live items than it holds (the failed
+    compaction: every table cleared, `l1_arena_resets`); without the fix, that run halts."""
+    a.out.mkdir(parents=True, exist_ok=True)
+    host = a.host or vm.build()[0]
+    runtime = link_check_runtime(a)
+    d = P.SYS_D(0)
+    page = d + F1
+    s_at, x_at = page, page + 0x40
+    start = P.SYS_CODE(0)
+    leaf = P.sys_leaf(0, 0, page)
+    body = ('    mov rax, cr4\n    bts rax, 7\n    mov cr4, rax\n'
+            f'    mov rax, {d + 0x7f00:#x}\n    mov dr0, rax\n    mov eax, 1\n    mov dr7, rax\n'
+            '    xor r8d, r8d\n    mov r14d, 3\n.l:\n' + call('s', f'{s_at:#x}') + '    add r8, rax\n'
+            f'    mov rax, {page | P.LEAF | G:#x}\n    mov [{leaf:#x}], rax\n'
+            '    dec r14d\n    jnz .l\n'
+            f'    mov byte [{x_at + 1:#x}], 2\n' + call('t', f'{s_at:#x}') + '    mov r9, rax\n'
+            '    xor eax, eax\n    mov dr7, rax\n')
+    prog = {
+        'format': 'natemu-smp-v1', 'name': 'arena-full', 'ncpu': 1, 'system': True, 'params': {},
+        'bodies': [P.body(start, P.sys_text(0, body))],
+        'cpus': [dict(P.cpu(0, start), cpl=0)],
+        'memory': P.sys_tables(0, 0, 1, {}) + [
+            P.zero(d, 0x1000), dict(P.zero(d + P.SAVE, 8), capture=False),
+            {'addr': f'0x{s_at:x}', 'data': P.asm(f'org {s_at:#x}\njmp {x_at:#x}').hex(), 'capture': False},
+            {'addr': f'0x{x_at:x}', 'data': CODE(1).hex(), 'capture': False},
+        ],
+    }
+    report, problems, failed_compactions = [], [], 0
+    for cap in ARENA_CAPS:
+        env = dict(os.environ, NATEMU_PIC='off', NATEMU_L1_ARENA_CAP=str(cap))
+        for k in ('NATEMU_PIC_TEST', 'NATEMU_STOP_TEST', 'NATEMU_STORE_TEST'):
+            env.pop(k, None)
+        rc, out, err = s3.driver(host, runtime, a.fexc, s3.smp_description(prog), a.out / 'arena-full' / str(cap),
+                                 ['--page-currency', 'off'], timeout=a.timeout, env=env, shape=False)
+        probs = []
+        if rc != 0 or not out:
+            probs.append(f'driver exit {rc}: {err[-600:]}')
+        else:
+            got = out['cpus'][0]
+            end = s3.body_end(prog, start)
+            if got['stop'] != 'reached' or smp.num(got['rip']) != end:
+                probs.append(f"stopped {got['stop']} {got['reason']} at {got['rip']} (end {end:#x})")
+            for reg, want in (('r8', 3), ('r9', 2)):
+                if (val := smp.num(got['gpr'][P.REGS.index(reg)])) != want:
+                    probs.append(f'{reg} = {val:#x}, want {want:#x}')
+            if got['stop'] == 'reached':
+                failed_compactions += got['stats']['k1']['l1_arena_resets'] > 0
+        report.append({'cap': cap, 'problems': probs})
+        print(json.dumps(report[-1]), flush=True)
+        problems += [f'cap {cap}: {p}' for p in probs]
+    if not failed_compactions:
+        problems.append('no run cleared its L1 tables for a full arena (l1_arena_resets 0 at every cap)')
+    print(json.dumps({'name': 'arena-full', 'failed_compaction_runs': failed_compactions, 'problems': problems}), flush=True)
+    s3.write_results(a.out, [('arena-full', problems)])
+    return int(bool(problems))
+
+
 def pcid_study_checks(a):
     """Verify `pcid_study` first-use vs genuine CR3 refill vs INVLPG/slot-reuse exclusion."""
     a.out.mkdir(parents=True, exist_ok=True)
@@ -2753,6 +2840,7 @@ def main():
     ap.add_argument('--guard-stub-records', action='store_true', help='run the exact guard-stop regression')
     ap.add_argument('--regions-irq', action='store_true', help='run the region-3 dispatcher IRQ test')
     ap.add_argument('--pcid-study', action='store_true', help='run the pcid-study resident refill vs INVLPG/slot-reuse checks')
+    ap.add_argument('--arena-full', action='store_true', help='run the full-L1-arena refill check under the link-check resident (U2 review S1)')
     ap.add_argument('--check-block-at', action='store_true', help='force NATEMU_CHECK_BLOCK_AT=1 on every run and assert oracle checks')
     ap.add_argument('--store-test', action='store_true', help='the store\'s test hook (NATEMU_STORE_TEST=1) with a store of '
                     'STORE_REGIONS regions: every other block entry through a word one CPU wrote in its last region')
@@ -2766,6 +2854,8 @@ def main():
         return regions_irq(a)
     if a.pcid_study:
         return pcid_study_checks(a)
+    if a.arena_full:
+        return arena_full(a)
     a.out.mkdir(parents=True, exist_ok=True)
     if not (a.host and a.runtime): a.host, a.runtime = vm.build()
     import k1_expected   # (the expected states: written from the programs, tests/system/k1_expected.py)
