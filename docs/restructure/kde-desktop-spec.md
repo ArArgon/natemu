@@ -6,10 +6,26 @@ reviews (GPT-6.2 Astra, section 7) and the owner's answers on targets. The plan 
 [fault-around-plan.md](fault-around-plan.md) or [shared-code-plan.md](shared-code-plan.md) on goals, order or
 acceptance, this page holds; their mechanisms stay as written there unless section 5 changes them.
 
-**Superseded in part (November 30, 2026).** The owner replaced the staged store with a prototype-first build that
-replaces the per-vCPU code path completely ([kde-desktop-plan.md](kde-desktop-plan.md), draft 7, M4-M6). Until that
-plan's step U7 reconciles this page, the plan holds over section 2.2 (the milestones M2-M5) and over the decisions in
-section 5.2 that it names (D4, D9, D12, D14).
+**Reconciled with the plan (November 30, 2026, plan step U7).** The owner replaced the staged store with a
+prototype-first build that replaced the per-vCPU code path completely ([kde-desktop-plan.md](kde-desktop-plan.md),
+draft 7, M4-M6). What was built differs from this page in these places; the plan's steps hold the details:
+
+- **Milestones (2.2).** M2 and M3 (S1-S3b) were built as written; S4a was built and superseded. M4 and M5 became the
+  plan's M4 (U0-U3: the old path deleted, adoption and kills, local links and guard A, with an unusable tree allowed),
+  M5 (U4-U5: the concurrency ladder and the iteration loop; a barrier) and M6 (U6-U7: changes chosen from the loop's
+  data, then the gate, the standing set, `docs/benchmarks.md` and the PR; the deliverable).
+- **D4.** No link records in the store, as written, but the lock-free links came at U3, not at the end: local links
+  inside a page, guard A (a generation-checked code-TLB stub) on cross-page links, forwarding at a dead block's stub
+  and the global-page code TLB (plan U3, U6 A/B 3).
+- **D9.** The budget sizes the store only; a host that cannot fit the wanted size runs a smaller store with more
+  capacity flushes.
+- **D12.** Dropped: shared blocks are linked from U3 on, with no interim exit form.
+- **D14.** As written, with S4b gone: the VM-wide flush barrier (S3b) drives reclamation, and the head's writable
+  private alias stays.
+- **Added by the loop's data** (plan U6, U7): the PIC translation guard, low-CR3 L1 body entries, the 32-slot system
+  decode cache with region-scoped drops, the shared L2 key with the RIP's page (`hash_at`) and one shared template a
+  frame key, and global L1 entries kept off the CR3 list. Tried and not kept: plain cross-page links (unsound in a
+  shared store), PAuth-signed links, refill, the peek walk, the hint-only template and the falling-through guard check.
 
 ## In one page
 
