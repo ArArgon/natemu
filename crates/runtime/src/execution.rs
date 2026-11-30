@@ -186,7 +186,6 @@ pub unsafe fn start() -> ! {
     #[cfg(feature = "page-study")]
     page_study::init();
     cache::read_ctr_el0();
-    cache::read_cntfrq_el0();
     // The entry frame's fields `enter` never writes are zero ([`enter`]).
     unsafe { (*shared()).initial = NativeFrame::ZERO };
     fp::reset();
@@ -1007,65 +1006,22 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
             }
         };
         let generation = s.generation;
-        // Relink plan, step 1: whether `find` found the target current as it was (it revalidated and placed nothing).
-        let (revalidated, blocks) = {
-            let c = cache::control();
-            (c.revalidated, c.blocks)
-        };
-        let link_mark = crate::perf::link_mark();
         // A target killed as it was placed is neither linked to nor entered: its instruction is stepped.
-        let Some((target, target_walked)) = find(&mut s) else {
+        let Some((target, _target_walked)) = find(&mut s) else {
             if source.is_some() {
                 s.stale_links += 1;
             }
             step(&mut s)
         };
-        let target_flags = target.flags;
-        let target_global = target_walked & cache::WALK_GLOBAL != 0;
-        let target_id = (target_flags & cache::STEP == 0).then(|| cache::id_of(target));
-        match source {
-            // Flushed, or its page invalidated (queued), while the target was found.
-            Some(src) if s.generation != generation || cache::is_dead(cache::block_by_id(src)) => {
-                s.stale_links += 1
-            }
-            Some(_) if is_store => {}
-            Some(_) if s.cpu.rip != exit => {}
-            Some(_) if target_flags & cache::STEP != 0 => {}
-            Some(_) if at_breakpoint(&s.cpu, s.cpu.rip) => {}
-            Some(src)
-                if target_flags & cache::block_by_id(src).flags & cache::STI_FIRST != 0 && s.cpu.rip == here => {}
-            Some(src) => {
-                let Some(target_id) = target_id else {
-                    halt(&s, stop::BAD_LINK);
-                };
-                match {
-                    let p = crate::perf::enter(crate::perf::PATCH);
-                    let rip = s.cpu.rip;
-                    let linked = cache::link(&mut s, src, target_id, here, rip, target_global);
-                    crate::perf::leave(p);
-                    linked
-                } {
-                    cache::Link::Linked(n) => {
-                        s.links += n;
-                        let c = cache::control();
-                        if n != 0 && c.revalidated == revalidated && c.blocks == blocks {
-                            c.linked_current += 1;
-                            c.linked_current_ticks += crate::perf::link_since(link_mark);
-                        }
-                    }
-                    cache::Link::Stale => {
-                        s.stale_links += 1;
-                        step(&mut s)
-                    }
-                    cache::Link::Flushed => {
-                        s.stale_links += 1;
-                        dispatch(&mut s)
-                    }
-                    cache::Link::Bad => halt(&s, stop::BAD_LINK),
-                }
-            }
-            None => {}
+        let target_id = (target.flags & cache::STEP == 0).then(|| cache::id_of(target));
+        // Flushed, or its page invalidated (queued), while the target was found.
+        if let Some(src) = source
+            && (s.generation != generation || cache::is_dead(cache::block_by_id(src)))
+        {
+            s.stale_links += 1;
         }
+        // U3 makes links in shared code here (the L-b and L-s forms and guarded links, through `patchable`); until then
+        // every literal exit leaves through the linker, which enters its target unlinked.
         try_enter(&mut s, target_id);
         dispatch(&mut s)
     }
@@ -2607,7 +2563,7 @@ impl CodePages for FetchWrites<'_> {
     fn code_write(&mut self, gpa: u64) {
         let s = &mut *self.0;
         match cache::written(gpa) {
-            Some(n) => (s.invalidations, s.unlinks) = (s.invalidations + 1, s.unlinks + n),
+            Some(_) => s.invalidations += 1,
             None => halt(s, stop::BAD_LINK),
         }
     }
@@ -2761,13 +2717,9 @@ fn finish_invalidations(s: &mut State, pending: u64, barrier_e: Option<u64>, for
     }
 }
 
-/// Drops every block of this vCPU's private cache, undoing all links first.
+/// Drops this vCPU's private state of the cache (its L1, its lookup tables, its claims on the store).
 fn local_flush(s: &mut State) {
     let t0 = ticks();
-    match cache::unlink_all() {
-        Some(n) if cache::links_restored() => s.unlinks += n,
-        _ => halt(s, stop::BAD_LINK),
-    }
     cache::reset();
     let c = cache::control();
     c.flushes += 1;
@@ -2848,7 +2800,7 @@ fn tlb(s: &mut State, global: bool) {
     let p = crate::perf::enter(crate::perf::TLB);
     let t0 = ticks();
     match cache::tlb(global) {
-        Some(n) => s.unlinks += n,
+        Some(_) => {}
         None => halt(s, stop::BAD_LINK),
     }
     if global || tables::reset_cr3() {
@@ -2879,7 +2831,7 @@ pub(super) fn page_faulted(s: &mut State, cr2: u64) {
     #[cfg(feature = "perf")]
     let scanned = cache::control().scanned;
     match cache::invlpg(cr2) {
-        Some(n) => s.unlinks += n,
+        Some(_) => {}
         None => halt(s, stop::BAD_LINK),
     }
     if tables::unmap(cr2).is_err() {
@@ -4000,7 +3952,7 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring:
     let random_stop = ring == Ring::Test && matches!(cache::control().stop_test, area::STOP_TEST_TAIL | area::STOP_TEST_STEP);
     if random_stop && cache::control().stop_rounds % 8 == 0 && b.flags & (cache::DEAD | cache::STEP) == 0 {
         match cache::invalidate_stop_test(b.source_gpa[0]) {
-            Some(n) => (s.invalidations, s.unlinks) = (s.invalidations + 1, s.unlinks + n),
+            Some(_) => s.invalidations += 1,
             None => halt(&s, stop::BAD_LINK),
         }
         b = cache::block_at(pc).unwrap_or_else(|| bad(s));
@@ -4711,7 +4663,7 @@ fn transaction(s: &mut State, i: System) -> Result<(), [u64; 3]> {
                 cache::control().invlpgs += 1;
                 crate::study::invalidated(address, true);
                 match cache::invlpg(address) {
-                    Some(n) => s.unlinks += n,
+                    Some(_) => {}
                     None => halt(s, stop::BAD_LINK),
                 }
                 cache::control().invlpg_ticks += ticks() - t0;
@@ -5095,7 +5047,7 @@ fn code_written(s: &mut State, f: &NativeFrame, b: &Block, site: &Site, gpa: u64
         step_from(*s, f, b, site)
     }
     match cache::written(gpa) {
-        Some(n) => (s.invalidations, s.unlinks) = (s.invalidations + 1, s.unlinks + n),
+        Some(_) => s.invalidations += 1,
         None => halt(s, stop::BAD_LINK),
     }
 }
@@ -5672,7 +5624,7 @@ fn x87_guess_miss(mut s: State, word: usize, bit: u64, retire_id: Option<u32>) -
     // (Counted as an invalidation: the RIP is requested again. A relocated tail retires its cached origin.)
     if let Some(id) = retire_id {
         match cache::discard_id(id) {
-            Some(n) => (s.invalidations, s.unlinks) = (s.invalidations + 1, s.unlinks + n),
+            Some(_) => s.invalidations += 1,
             None => halt(&s, stop::BAD_LINK),
         }
     }

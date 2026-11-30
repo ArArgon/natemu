@@ -472,7 +472,7 @@ pub(super) fn wait_mailbox(s: &mut State) -> bool {
             // The acknowledgement, a store through the alias with the code-write protocol (peers' marks: other waiting APs).
             if cache::translated(gpa) {
                 match cache::written(gpa) {
-                    Some(n) => (s.invalidations, s.unlinks) = (s.invalidations + 1, s.unlinks + n),
+                    Some(_) => s.invalidations += 1,
                     None => halt(s, stop::BAD_LINK),
                 }
             }

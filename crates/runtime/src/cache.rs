@@ -19,7 +19,7 @@ use natemu_abi::code_object::{Header, Reloc, Site};
 pub use crate::cache_s1::{MappedPage, PublishOutcome, state_acquire};
 pub use natemu_abi::execution::cache::{
     BLOCK_DEAD, BLOCK_READY, BLOCK_UNSHAREABLE, Block, CODE_VA, DEAD, DISPATCH, DISPATCH_MISS,
-    FLUSH, GUARDED, GUARD_LEAD, INSTANCE, LEAF_DIRTY, LOCAL_INBOUND, MAX_VCPUS, PAGES, PIC,
+    FLUSH, GUARDED, GUARD_LEAD, INSTANCE, LEAF_DIRTY, MAX_VCPUS, PAGES, PIC,
     PIC_LEAD, PIC_TEST_AND, PIC_TEST_BODY, PIC_TEST_FORGE, PIC_TEST_FORGE_HALF,
     PIC_TEST_FORGE_NONCANONICAL, PIC_TEST_STR, PIC_TEST_SVC, RELOCATABLE, REUSE_CHECK, REUSE_OFF,
     SHADOWS, STEP, DROPS, DROP_SLOTS, STI_FIRST, SYSTEM, TAIL_FLAG, TRANSLATION, UNSHAREABLE,
@@ -30,7 +30,7 @@ use natemu_abi::execution::cache::{MAX_RELOCS, RELOCS_SHIFT};
 use natemu_abi::execution::{
     LinkPoint, MAX_LINK_POINTS, STATE_VA, STOP_WORD, State, System,
     cache::{
-        self as area, Control, CpuMask, LinkRecord, MASK_PAGES_PER_WORD, Record, SLOT, SLOT_BYTES,
+        self as area, Control, CpuMask, MASK_PAGES_PER_WORD, Record, SLOT, SLOT_BYTES,
         SLOT_WRITE_VA,
     },
 };
@@ -230,18 +230,6 @@ pub fn run_return(b: &Block) -> Option<(u64, u32, Option<u32>)> {
     let at = code + e + 36;
     let hot = (b.hot_size != 0).then(|| branch(at, b.hot_body() + u64::from(natemu_abi::execution::ENTRY_OFFSET) + 8));
     Some((e + 36, natemu_abi::execution::run_return_word(e), hot))
-}
-fn link_at(b: &Block, offset: u64) -> u64 {
-    b.link_at(offset as u32)
-}
-/// The word a link from code-area offset `at` to `to` writes: `b`, or `nop` when `to` is the next word (a split block's
-/// trampoline with its target's hot copy right after it).
-fn link_word(at: u64, to: u64) -> u32 {
-    if to == at + 4 { NOP } else { branch(at, to) }
-}
-const NOP: u32 = 0xd503_201f;
-fn admitted_at(b: &Block, p: &LinkPoint) -> u32 {
-    b.admitted_at(p)
 }
 /// The native offset in `b` (its code's) of `pc`, a PC [`block_at`] found in it: in its hot copy (a trampoline stands for
 /// its exit word) or its code.
@@ -600,9 +588,6 @@ pub fn block_or_step(id: u32) -> &'static Block {
         block_by_id(id)
     }
 }
-fn record(i: usize) -> *mut LinkRecord {
-    (area::LINKS_VA as *mut LinkRecord).wrapping_add(i)
-}
 fn global<T>(offset: usize) -> *mut T {
     (area::GLOBAL_VA + offset as u64) as *mut T
 }
@@ -704,7 +689,7 @@ fn interp_hash(linear: u64, key: u64) -> usize {
 }
 
 /// Empties the cache: bump pointers, L1, lookup tables, block index, link records and this vCPU's code-page bits.
-/// Called with no generated code live and the state banked (links already undone, see [`unlink_all`]).
+/// Called with no generated code live and the state banked.
 pub fn reset() {
     {
         let c = control();
@@ -723,16 +708,7 @@ pub fn reset() {
         let had_store_work = c.store_code_chunk != u64::MAX
             || c.sys_rec_chunks_used != 0
             || c.l1_arena_used != 0;
-        (
-            c.code_used,
-            c.meta_used,
-            c.blocks,
-            c.links,
-            c.links_susp,
-            c.links_cr3,
-            c.links_tlb,
-            c.links_local,
-        ) = (area::HEAD_BYTES as u64, area::FIRST_RECORD_OFFSET, 0, 0, 0, 0, 0, 0);
+        (c.code_used, c.meta_used, c.blocks) = (area::HEAD_BYTES as u64, area::FIRST_RECORD_OFFSET, 0);
         c.store_row_end = c.store_regions * area::REGION_BYTES;
         c.store_code_chunk = u64::MAX;
         c.store_code_used = 0;
@@ -1537,7 +1513,7 @@ pub fn target_frame_peek(
 /// S3: TLB flush of this vCPU (`global`: global entries too). `tlb(false)` clears non-global `L1_PAGES`/`l1_regions`,
 /// clears `CTLB`, retains guarded `DL1` stubs (removing `L1_LISTED`) and `L1_GLOBAL` entries, and drops all other L1 entries;
 /// `tlb(true)` clears all L1 tables (preserving `segment_slot` tags and `slot_contexts`), both `L1_PAGES` and `L1_GLOBAL_PAGES`,
-/// `CTLB`, and `study` CR3 eviction history. Under D3 only `LOCAL` and `CHECKED` links exist, so no link records are touched.
+/// `CTLB`, and `study` CR3 eviction history.
 pub fn tlb(global: bool) -> Option<u64> {
     // `link-check` audits follow this vCPU's record IDs into the store. While away (an `io_checkpoint` of a parked or
     // waiting vCPU, before its barrier catch-up) a reclamation may have reused them for other blocks: the private state
@@ -1547,7 +1523,6 @@ pub fn tlb(global: bool) -> Option<u64> {
     #[cfg(feature = "link-check")]
     if audit {
         check_l1_lists();
-        check_out_slots();
     }
     let old_epoch = {
         let (mut epoch, mut global_epoch, mut global_flushes) = {
@@ -1630,37 +1605,8 @@ pub fn tlb(global: bool) -> Option<u64> {
     #[cfg(feature = "link-check")]
     if audit {
         check_l1_lists();
-        check_out_slots();
-        check_no_dead_links();
     }
     Some(0)
-}
-/// `link-check` builds, at the start and the end of every TLB flush: every outbound slot of every block names a live record of its
-/// source and point, and every live record is named by its source's slot for its point. Halts `stop::LINK_CHECK` otherwise.
-#[cfg(feature = "link-check")]
-#[track_caller]
-fn check_out_slots() {
-    let line = u64::from(core::panic::Location::caller().line());
-    let c = control();
-    for n in 0..c.blocks as usize {
-        let id = record_id(u64::from(unsafe { *index(n) }));
-        for k in 0..MAX_LINK_POINTS {
-            let slot = u64::from(block(n).out[k]);
-            let named = slot
-                .checked_sub(1)
-                .filter(|&i| i < c.links)
-                .map(|i| unsafe { record(i as usize).read() });
-            if slot != 0 && !named.is_some_and(|r| r.source == id && r.point() == k) {
-                crate::execution::halt_native([line, n as u64, slot], natemu_abi::execution::stop::LINK_CHECK)
-            }
-        }
-    }
-    for i in 0..c.links {
-        let r = unsafe { record(i as usize).read() };
-        if unsafe { *out_slot(&r) } != i as u32 + 1 {
-            crate::execution::halt_native([line, i, u64::from(r.source)], natemu_abi::execution::stop::LINK_CHECK)
-        }
-    }
 }
 /// `link-check` builds: validates `L1_LISTS`, `L1_LISTED`, `L1_GLOBAL`/`L1_LARGE` consistency, and `L1_PAGES`/`L1_GLOBAL_PAGES`.
 #[cfg(feature = "link-check")]
@@ -2207,8 +2153,6 @@ pub fn place(
         rep_exits: rep_exits as u32,
         links,
         shared: 0,
-        inbound: 0,
-        out: [0; MAX_LINK_POINTS],
         hot: if hot != u64::MAX { hot as u32 } else { claim.next_seg.hot_used as u32 },
         hot_size: 0,
         hot_body: 0,
@@ -2452,8 +2396,6 @@ pub fn share(
                     flags,
                     links,
                     shared: 0,
-                    inbound: 0,
-                    out: [0; MAX_LINK_POINTS],
                     hot: claim.next_seg.hot_used as u32,
                     hot_size: 0,
                     hot_body: 0,
@@ -2563,8 +2505,6 @@ pub fn virtual_instance(t: &Block, rip: u64, source_gpa: [u64; 2], _walked: u32)
         dispatch_exit: 0,
         links,
         shared: id_of(t),
-        inbound: 0,
-        out: [0; MAX_LINK_POINTS],
         hot: 0,
         hot_size: 0,
         hot_body: 0,
@@ -3015,8 +2955,6 @@ pub fn copy(
         owner: vcpu() as u32,
         flags,
         links,
-        inbound: 0,
-        out: [0; MAX_LINK_POINTS],
         hot: if hot != u64::MAX { hot as u32 } else { claim.next_seg.hot_used as u32 },
         hot_size: 0,
         hot_body: 0,
@@ -3164,8 +3102,6 @@ pub fn copy_pooled(
         rep_exits: e.rep_exits,
         links,
         shared: 0,
-        inbound: 0,
-        out: [0; MAX_LINK_POINTS],
         hot: if hot != u64::MAX { hot as u32 } else { claim.next_seg.hot_used as u32 },
         hot_size: 0,
         hot_body: 0,
@@ -3252,8 +3188,6 @@ pub fn place_system(
         rep_exits: 0,
         links,
         shared: 0,
-        inbound: 0,
-        out: [0; MAX_LINK_POINTS],
         hot: 0,
         hot_size: 0,
         hot_body: 0,
@@ -3308,8 +3242,6 @@ pub fn place_interpreted(linear: u64, key: u64, i: &Insn) -> Option<()> {
         rep_exits: 0,
         links: [LinkPoint::NONE; MAX_LINK_POINTS],
         shared: 0,
-        inbound: 0,
-        out: [0; MAX_LINK_POINTS],
         hot: 0,
         hot_size: 0,
         hot_body: 0,
@@ -3552,8 +3484,6 @@ pub fn place_step(
         rep_exits: rep_exits as u32,
         links,
         shared: 0,
-        inbound: 0,
-        out: [0; MAX_LINK_POINTS],
         hot: 0,
         hot_size: 0,
         hot_body: 0,
@@ -3841,39 +3771,11 @@ pub fn read_ctr_el0() {
     unsafe { asm!("mrs {0}, ctr_el0", out(reg) ctr) };
     control().ctr_el0 = ctr;
 }
-/// Reads CNTFRQ_EL0 once into [`Control::low_cr3`] at start-up so low-CR3 rate windows scale with hardware timer frequency.
-pub fn read_cntfrq_el0() {
-    let hz: u64;
-    unsafe { asm!("mrs {0}, cntfrq_el0", out(reg) hz, options(nomem, nostack)) };
-    control().low_cr3.cntfrq_el0 = hz;
-}
 /// CTR_EL0.IDC = 1: a data cache clean to the point of unification is not required for instruction-to-data coherence, so
 /// `dc cvau` is skipped and a store-ordering barrier suffices (as Linux's `caches_clean_inval_pou`); CTR_EL0.DIC = 1:
 /// `ic ivau` is not required either (only `dsb ish; isb`).
 const CTR_IDC: u64 = 1 << 28;
 const CTR_DIC: u64 = 1 << 29;
-/// Cleans the line at `a` to the point of unification, unless `ctr` says that is not needed (IDC).
-fn clean_pou(ctr: u64, a: u64) {
-    if ctr & CTR_IDC == 0 {
-        unsafe { asm!("dc cvau, {0}", in(reg) a) };
-    }
-}
-/// The barrier after the cleans: with IDC only the code stores must be ordered before the invalidates.
-fn clean_barrier(ctr: u64) {
-    unsafe {
-        if ctr & CTR_IDC == 0 {
-            asm!("dsb ish");
-        } else {
-            asm!("dsb ishst");
-        }
-    }
-}
-/// Invalidates the instruction line at `a` to the point of unification, unless `ctr` says that is not needed (DIC).
-fn invalidate_pou(ctr: u64, a: u64) {
-    if ctr & CTR_DIC == 0 {
-        unsafe { asm!("ic ivau, {0}", in(reg) a) };
-    }
-}
 
 /// Code-area word at `offset` (read through the writable alias: the same memory).
 pub(crate) fn word(offset: u64) -> u32 {
@@ -3904,17 +3806,12 @@ fn branch(from: u64, to: u64) -> u32 {
 fn relocate(code: u64, dispatch_exit: u64, to: u64) {
     if dispatch_exit != 0 {
         let at = code + dispatch_exit;
-        // PIC study (`pic-count` builds only): through a counting stub ([`computed`]).
-        #[cfg(feature = "pic-count")]
-        let to = computed(to);
         unsafe { ((code_write_va() + at) as *mut u32).write_volatile(branch(at, area::head_at(at, to))) };
     }
 }
 fn relocate_head(code: u64, dispatch_exit: u64, to: u64) {
     if dispatch_exit != 0 {
         let at = code + dispatch_exit;
-        #[cfg(feature = "pic-count")]
-        let to = computed(to);
         unsafe { ((head_write_va() + at) as *mut u32).write_volatile(branch(at, area::head_at(at, to))) };
     }
 }
@@ -4065,30 +3962,6 @@ pub fn in_tail(pc: u64) -> bool {
     t.flags & TAIL_FLAG != 0
         && pc.checked_sub(block_code_va(t)).is_some_and(|o| o < u64::from(t.code_size))
 }
-/// Words written through the writable alias at code-area `offsets` (in any order; the iterator is walked twice) become visible
-/// to instruction fetch: every line cleaned, one barrier, every line invalidated, a barrier and `isb`. The one place a batch of
-/// word writes is synchronized (relinking); the CTR_EL0 shortcuts are [`clean_pou`],
-/// [`clean_barrier`] and [`invalidate_pou`].
-fn synchronize_offsets(offsets: impl Iterator<Item = u64> + Clone) {
-    let ctr = control().ctr_el0;
-    let exec = exec_code_va();
-    for o in offsets.clone() {
-        clean_pou(ctr, write_ptr_for_offset(o) as u64);
-    }
-    clean_barrier(ctr);
-    for o in offsets {
-        invalidate_pou(ctr, exec + o);
-    }
-    unsafe { asm!("dsb ish", "isb") };
-}
-/// The link point's words are its admitted form: the first word of its RIP move, and the `svc #LINK` after it (PIC study
-/// stage 2: a link into a [`PIC`] block may patch that word instead, [`link`]).
-fn unlinked(b: &Block, p: &LinkPoint) -> bool {
-    let base = u64::from(b.code);
-    word(link_at(b, u64::from(p.offset))) == admitted_at(b, p)
-        && word(base + u64::from(p.offset)) == p.word
-        && word(base + svc_slot(b, p)) == pic::SVC_LINK
-}
 /// PIC study stage 2: link point `p` of `b` is linked in its `svc` word ([`link`]).
 pub fn linked_svc(b: &Block, p: &LinkPoint) -> bool {
     word(u64::from(b.code) + svc_slot(b, p)) != pic::SVC_LINK
@@ -4098,16 +3971,6 @@ pub fn svc_slot(b: &Block, p: &LinkPoint) -> u64 {
     pic::svc_slot(|o| word(u64::from(b.code) + o), p)
 }
 
-pub enum Link {
-    /// This many link points now branch to the target.
-    Linked(u64),
-    /// `source` has no link point to the target, or one holds a word the cache did not put there.
-    Bad,
-    /// `share(target)` saw a generation mismatch or stale mark: abort without patching or entering saved ID.
-    Stale,
-    /// `share(target)` drained invalidations that triggered a flush: abort without patching or entering saved ID.
-    Flushed,
-}
 /// M2 task 4, the second entry: whether `code` (a block with code) begins with the test for an open x87 run (`ldrb w0,
 /// [x28, #X87_RUN]; cbnz w0, <the run's end, behind the body>`: fexc puts it there, and only there, in a unit of 32-bit code
 /// that has no x87 instruction and an SSE instruction that needs the run closed; the host's code shape check pins the run's
@@ -4118,823 +3981,6 @@ fn run_tested(code: &Block) -> bool {
         && code.flags & (SYSTEM | STEP) == 0
         && natemu_abi::execution::run_test_end(|o| word(u64::from(code.code) + o), u64::from(code.code_size)).is_some()
 }
-/// Where a plain link from `source`'s code enters `code` (code-area offset): its body entry, or, from a block that leaves
-/// with no x87 run open into a block that begins with the test for one, the word after the test's two ([`run_tested`]:
-/// the test would find nothing). A property of the two blocks' words alone, so the same whenever the link is made, checked
-/// or made again. Every other entry into a block runs its test: the dispatcher and L1, the resident's own entries, a link
-/// through a dispatcher slot, a link from any other block.
-fn link_entry(source: &Block, code: &Block) -> u64 {
-    let skip = if run_tested(code_of(source)) && run_tested(code) { 8 } else { 0 };
-    block_entry(code) - exec_code_va() + skip
-}
-/// Links every link point of `source` to `target.rip` (in the same context) to `target`: its first word becomes `b`
-/// to the target's entry, recorded with the original word in the segment of its kind ([`Control::links_tlb`]: local,
-/// else by the target's [`GLOBAL`], which stays as it is while the target is current, that is while the link is there).
-/// Link points already branching there stay, unless the record area is full: then links are dropped first.
-pub fn link(
-    s: &mut natemu_abi::execution::State,
-    source_id: u32,
-    target_id: u32,
-    at: u64,
-    to: u64,
-    target_global: bool,
-) -> Link {
-    {
-        let source = block_by_id(source_id);
-        let target = block_by_id(target_id);
-        if state_acquire(source) & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
-            || !gens_live(source)
-            || source.flags & DEAD != 0
-            || state_acquire(target) & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
-            || !gens_live(target)
-            || target.flags & DEAD != 0
-        {
-            return Link::Stale;
-        }
-    }
-    let (shared, now_id, local_shared, local_abs, far) = {
-        let (shared, need_share, target_rip, target_gpa, target_ctx, local_ok) = {
-            let source = block_by_id(source_id);
-            let target = block_by_id(target_id);
-            let named = |p: &LinkPoint| {
-                p.offset != 0 && pic::moved(p.target, source.rip, at, bits32(source.context)) == to
-            };
-            if source.context != target.context || !source.links.iter().any(named) {
-                return Link::Bad;
-            }
-            let shared = source.flags & PIC != 0;
-            let same_frames = |code: &Block, source: &Block| {
-                code.source_gpa[0] == source.source_gpa[0]
-                    && (code.source_gpa[1] == u64::MAX || code.source_gpa[1] == source.source_gpa[1])
-            };
-            let (reuse, pic_check_local, pic_test) = {
-                let c = control();
-                (c.reuse, c.pic_check_local, c.pic_test)
-            };
-            let local_ok = shared
-                && (reuse != REUSE_CHECK || pic_check_local != 0)
-                && pic_test != natemu_abi::execution::cache::PIC_TEST_NOLOCAL
-                && to >> 12 == at >> 12;
-            // S3: check `target_global` BEFORE `need_share` (before any `TRANSLATION` lookup or `share` call).
-            let need_share = !target_global
-                && local_ok
-                && target.flags & (INSTANCE | PIC | SYSTEM | STEP | DEAD | UNSHAREABLE) == 0
-                && state_acquire(target) & BLOCK_UNSHAREABLE == 0
-                && target.flags & RELOCATABLE != 0
-                && same_frames(target, source)
-                && shares(target.context);
-            (
-                shared,
-                need_share,
-                target.rip,
-                target.source_gpa,
-                target.context,
-                local_ok,
-            )
-        };
-        let now_id = if need_share {
-            let existing = template(target_rip, target_gpa[0], target_ctx, |_| {
-                if target_gpa[1] == u64::MAX {
-                    MappedPage::No
-                } else {
-                    MappedPage::Ok(target_gpa[1], 0)
-                }
-            })
-            .0
-            .filter(|t| {
-                t.flags & TRANSLATION != 0
-                    && t.source_gpa == target_gpa
-                    && t.context == target_ctx
-                    && state_acquire(t) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
-                    && gens_live(t)
-            })
-            .map(id_of);
-            if let Some(t_id) = existing {
-                Some(t_id)
-            } else {
-                match share(s, Some(source_id), target_id, target_global) {
-                    ShareOutcome::Ready(t_id) => Some(t_id),
-                    ShareOutcome::Ineligible => None,
-                    ShareOutcome::Full | ShareOutcome::TooBig => return Link::Linked(0),
-                    ShareOutcome::Stale => return Link::Stale,
-                    ShareOutcome::Flushed => return Link::Flushed,
-                }
-            }
-        } else {
-            None
-        };
-        let source = block_by_id(source_id);
-        let target = block_by_id(target_id);
-        if state_acquire(source) & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
-            || !gens_live(source)
-            || source.flags & DEAD != 0
-            || state_acquire(target) & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
-            || !gens_live(target)
-            || target.flags & DEAD != 0
-        {
-            return Link::Stale;
-        }
-        let same_frames = |code: &Block, source: &Block| {
-            code.source_gpa[0] == source.source_gpa[0]
-                && (code.source_gpa[1] == u64::MAX || code.source_gpa[1] == source.source_gpa[1])
-        };
-        let code = now_id.map(block_by_id).unwrap_or_else(|| code_of(target));
-        let far = area::region(link_entry(source, code)) != area::region(u64::from(source.code));
-        let local_shared = !far
-            && local_ok
-            && (target.flags & (INSTANCE | TRANSLATION) != 0 || now_id.is_some())
-            && same_frames(code, source);
-        let local_abs = !far
-            && !shared
-            && target.flags & (INSTANCE | TRANSLATION) == 0
-            && local(target, source);
-        (shared, now_id, local_shared, local_abs, far)
-    };
-    if far {
-        control().far_links += 1;
-    }
-    let (checked, segment, inbound, dest, code_id, pic_checked, pic_meta, ntodo) = {
-        let source = block_by_id(source_id);
-        let target = block_by_id(target_id);
-        let named = |p: &LinkPoint| {
-            p.offset != 0 && pic::moved(p.target, source.rip, at, bits32(source.context)) == to
-        };
-        let points = || source.links.iter().filter(move |p| named(p));
-        let code = now_id.map(block_by_id).unwrap_or_else(|| code_of(target));
-        let code_id = id_of(code);
-        let checked = !local_shared
-            && (shared
-                || target.flags & (INSTANCE | TRANSLATION) != 0
-                || !local(target, source)
-                || far);
-        if checked && points().any(|p| source.rep_exit(u64::from(p.offset))) {
-            return Link::Linked(0);
-        }
-        let entry = if checked {
-            match dispatcher_for(source.context) {
-                d if d == area::DISPATCH_MISS as u64 => return Link::Linked(0),
-                d => area::head_at(u64::from(source.code), d),
-            }
-        } else {
-            link_entry(source, code)
-        };
-        let offset_of = |p: &LinkPoint| if checked { svc_slot(source, p) } else { u64::from(p.offset) };
-        let word_at = |p: &LinkPoint| {
-            if checked {
-                u64::from(source.code) + offset_of(p)
-            } else {
-                link_at(source, offset_of(p))
-            }
-        };
-        let links = control().links;
-        let body_target = local_shared
-            || (!shared
-                && !far
-                && code.flags & (INSTANCE | TRANSLATION) == 0
-                && local(code, source));
-        let same_frames = |t: &Block, source: &Block| {
-            t.source_gpa[0] == source.source_gpa[0]
-                && (t.source_gpa[1] == u64::MAX || t.source_gpa[1] == source.source_gpa[1])
-        };
-        let in_some_form = |k: usize, p: &LinkPoint| {
-            links_to(word_at(p), entry)
-                || (body_target && links_to(link_at(source, u64::from(p.offset)), link_entry(source, code)))
-                || {
-                    let svc = u64::from(source.code) + svc_slot(source, p);
-                    let to = destination(svc);
-                    word(svc) & 0xfc00_0000 == 0x1400_0000
-                        && area::checked_slot_valid(svc, to, &control().slot_contexts, source.context)
-                }
-                || u64::from(source.out[k]).checked_sub(1).is_some_and(|idx| {
-                    idx < links && {
-                        let r = unsafe { record(idx as usize).read() };
-                        r.target & area::CHECKED == 0 && {
-                            let t = block_by_id(r.target);
-                            state_acquire(t) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
-                                && t.flags & DEAD == 0
-                                && gens_live(t)
-                                && t.context == source.context
-                                && area::region(u64::from(t.code)) == area::region(u64::from(source.code))
-                                && links_to(link_at(source, u64::from(p.offset)), link_entry(source, t))
-                                && if shared {
-                                    t.flags & TRANSLATION != 0
-                                        && (t.rip & 0xfff) == (p.target & 0xfff)
-                                        && same_frames(t, source)
-                                        && (p.target >> 12) == (source.rip >> 12)
-                                } else {
-                                    t.rip == p.target
-                                        && t.flags & (INSTANCE | TRANSLATION) == 0
-                                        && local(t, source)
-                                }
-                        }
-                    }
-                })
-        };
-        let mut pending = 0usize;
-        for (k, p) in source.links.iter().enumerate().filter(|(_, p)| named(p)) {
-            if unlinked(source, p) {
-                pending += 1;
-            } else if !in_some_form(k, p) {
-                return Link::Bad;
-            }
-        }
-        let (segment, inbound) = if checked {
-            (CHECKED, 0)
-        } else {
-            debug_assert!(local_shared || local_abs);
-            (LOCAL, LOCAL_INBOUND)
-        };
-        #[cfg(feature = "pic-count")]
-        let class = {
-            let class = pic::class(shared, at, code.flags & PIC != 0, to);
-            if class == pic::Class::Absolute && segment != LOCAL {
-                pic::Class::CrossPage
-            } else {
-                class
-            }
-        };
-        #[cfg(feature = "pic-count")]
-        let dest = if pending != 0 { stub(entry, class) } else { entry };
-        #[cfg(not(feature = "pic-count"))]
-        let dest = entry;
-        let pic_checked = checked && (shared || target.flags & (INSTANCE | TRANSLATION) != 0);
-        #[cfg(feature = "pic-count")]
-        let pic_meta = {
-            let same_frames = |code: &Block, source: &Block| {
-                code.source_gpa[0] == source.source_gpa[0]
-                    && (code.source_gpa[1] == u64::MAX || code.source_gpa[1] == source.source_gpa[1])
-            };
-            (
-                class,
-                code.flags & PIC == 0 && dest >> 12 == at >> 12 && same_frames(code, source),
-            )
-        };
-        #[cfg(not(feature = "pic-count"))]
-        let pic_meta = ();
-        (
-            checked,
-            segment,
-            inbound,
-            dest,
-            code_id,
-            pic_checked,
-            pic_meta,
-            pending,
-        )
-    };
-    if ntodo == 0 {
-        return Link::Linked(0);
-    }
-    let (links, link_cap) = {
-        let c = control();
-        (c.links, c.link_cap)
-    };
-    let cap = area::link_cap(link_cap);
-    if area::links_full(links as usize, cap) || (links as usize) + ntodo > cap {
-        let floor = area::reclaim_floor(cap).min(cap.saturating_sub(ntodo));
-        let Some(dropped) = reclaim_to(floor) else {
-            return Link::Bad;
-        };
-        let c = control();
-        c.reclaims += 1;
-        c.reclaimed += dropped;
-    }
-    let mut todo = [(0usize, 0u64, 0u64, 0u32); MAX_LINK_POINTS];
-    let mut count_todo = 0usize;
-    {
-        let source = block_by_id(source_id);
-        let named = |p: &LinkPoint| {
-            p.offset != 0 && pic::moved(p.target, source.rip, at, bits32(source.context)) == to
-        };
-        let offset_of = |p: &LinkPoint| if checked { svc_slot(source, p) } else { u64::from(p.offset) };
-        let word_at = |p: &LinkPoint| {
-            if checked {
-                u64::from(source.code) + offset_of(p)
-            } else {
-                link_at(source, offset_of(p))
-            }
-        };
-        for (k, p) in source.links.iter().enumerate().filter(|&(_, p)| named(p) && unlinked(source, p)) {
-            let patch_at = word_at(p);
-            todo[count_todo] = (k, offset_of(p), patch_at, word(patch_at));
-            count_todo += 1;
-        }
-    }
-    let mut linked = 0;
-    for &(k, offset, patch_at, original) in &todo[..count_todo] {
-        rewrite(patch_at, link_word(patch_at, dest));
-        insert(
-            LinkRecord {
-                source: source_id,
-                offset_point: LinkRecord::pack(offset as u32, k),
-                original,
-                target: if checked { area::CHECKED } else { code_id },
-                prev_in: 0,
-                next_in: 0,
-            },
-            segment,
-        );
-        if inbound != 0 {
-            unsafe { (*block_ptr_by_id(code_id)).flags |= inbound };
-        }
-        linked += 1;
-    }
-    let c = control();
-    if linked != 0 && checked && !pic_checked {
-        c.links_checked_cross += linked;
-    }
-    if linked != 0 && checked && far {
-        let src = block_by_id(source_id);
-        let tgt = block_by_id(code_id);
-        let src_r = area::region(u64::from(src.code));
-        if c.far_checked_sample[0] == 0 || src_r == 3 {
-            c.far_checked_sample = [src.rip, tgt.rip, src_r, area::region(u64::from(tgt.code)), dest];
-        }
-    }
-    if linked != 0 && pic_checked {
-        counted(count::CHECKED_LINKS);
-    }
-    #[cfg(not(feature = "pic-count"))]
-    if linked != 0 && (local_shared || pic_checked && !shared) {
-        counted(
-            count::LINKS
-                + if local_shared {
-                    pic::Class::SamePage
-                } else {
-                    pic::Class::AbsoluteToShared
-                } as usize,
-        );
-    }
-    // (Study, `pic-count` builds: links by class, and a shared source's into an absolute block on its own page and
-    // frame, which sharing the target at link time would make local.)
-    #[cfg(not(feature = "pic-count"))]
-    let _ = pic_meta;
-    #[cfg(feature = "pic-count")]
-    if linked != 0 {
-        let (class, shareable) = pic_meta;
-        counted(count::LINKS + class as usize);
-        if shared && shareable {
-            counted(count::SHAREABLE_TARGETS);
-        }
-    }
-    Link::Linked(linked)
-}
-/// The destination of the `b` at code-area offset `at`, through a counting stub's (`pic-count` builds, [`stub`]).
-fn destination(at: u64) -> u64 {
-    let to = branch_to(at);
-    #[cfg(feature = "pic-count")]
-    if to >= area::HEAD_BYTES as u64 && stub_placed(to) && stub_load(word(to)) {
-        return branch_to(to + 12);
-    }
-    to
-}
-/// The destination of the `b` at code-area offset `at`.
-fn branch_to(at: u64) -> u64 {
-    at.wrapping_add((((word(at) << 6) as i32 >> 6) as i64 * 4) as u64)
-}
-/// The word at `at` is a link into `entry`: `b` to it, or (`pic-count` builds) to a counting stub ending in one.
-fn links_to(at: u64, entry: u64) -> bool {
-    if area::region(at) != area::region(entry) {
-        return false;
-    }
-    if word(at) == link_word(at, entry) {
-        return true;
-    }
-    #[cfg(feature = "pic-count")]
-    {
-        let s = branch_to(at);
-        if word(at) & 0xfc00_0000 == 0x1400_0000
-            && stub_placed(s)
-            && s >= area::HEAD_BYTES as u64
-            && stub_load(word(s))
-            && word(s + 12) == branch(s + 12, entry)
-        {
-            return true;
-        }
-    }
-    false
-}
-/// PIC study (`pic-count` builds): the live block a counting stub holding native address `pc` enters ([`stub`]): `pc`
-/// in no block, the stub's first word a counter load and its last a `b` to a live block's entry.
-#[cfg(feature = "pic-count")]
-pub fn stub_target(pc: u64) -> Option<Option<&'static Block>> {
-    if block_at(pc).is_some() {
-        return None;
-    }
-    let s = pc.checked_sub(area::CODE_VA)? & !15;
-    if s < area::HEAD_BYTES as u64 || !stub_placed(s) || !stub_load(word(s)) {
-        return None;
-    }
-    let to = branch_to(s + 12);
-    // (A checked link's stub enters a dispatcher slot: the address is x0's.)
-    if (area::DISPATCH as u64..area::HEAD_BYTES as u64).contains(&area::head_offset(to)) {
-        return Some(None);
-    }
-    let b = block_at(area::CODE_VA + to)?;
-    (b.flags & DEAD == 0 && [b.entry(), b.full_entry()].contains(&(area::CODE_VA + to)))
-        .then_some(Some(b))
-}
-/// PIC study (`pic-count` builds): a stub at the code area's fill point counting the transitions of class `class` (but
-/// [`pic::Class::Absolute`]) in a guest-state field no generated code uses (FEX's header, deferred-signal count, PF/AF
-/// pair and call-return stack pointer; read by the host after the run), then entering `entry`: `ldr x1, [x28, #c]; add x1,
-/// x1, #1; str x1, [x28, #c]; b entry` (x1 is dead at every exit: no static register, and the dispatcher writes it). The
-/// code area holds it until the next flush; full: `entry` itself.
-#[cfg(feature = "pic-count")]
-fn stub(entry: u64, class: pic::Class) -> u64 {
-    let field = match class {
-        pic::Class::Absolute => return entry,
-        pic::Class::SamePage => 0x0u32,
-        pic::Class::CrossPage => 0x8,
-        pic::Class::SharedToAbsolute => 0x10,
-        pic::Class::AbsoluteToShared => 0xb0,
-    };
-    counting(entry, field, true)
-}
-/// PIC study (`pic-count` builds): the stub before the dispatcher slot (or miss) `to` that counts computed exits, in 32
-/// bits (wrapping) in FEX's flag bytes 28-31, which no code uses (between the NZCV word and the x87 flags). One per
-/// dispatcher entry, made once and kept ([`Control::computed_stubs`]): taken from the code area's top (blocks are placed
-/// below it, so a block placed after can never overwrite it; the area is smaller by 16 bytes per stub).
-#[cfg(feature = "pic-count")]
-fn computed(to: u64) -> u64 {
-    let c = control();
-    let Some(k) = area::head_offset(to)
-        .checked_sub(area::DISPATCH as u64)
-        .map(|o| o as usize / 16)
-        .filter(|&k| k < c.computed_stubs.len())
-    else {
-        return to;
-    };
-    if c.computed_stubs[k] == 0 {
-        let at = (c.code_bytes - 16) & !15;
-        // (The block being placed lies above the fill point, below its end: a margin no block reaches.)
-        if at < c.code_used + (1 << 20) {
-            return to;
-        }
-        let used = c.code_used;
-        c.code_used = at;
-        let s = counting(to, natemu_abi::execution::frame::FLAGS + 28, false);
-        (c.code_used, c.code_bytes) = (used, at);
-        if s == to {
-            return to;
-        }
-        c.computed_stubs[k] = s as u32;
-    }
-    u64::from(c.computed_stubs[k])
-}
-/// A counting stub may be at code-area offset `s`: below the fill point (a link's), or above the area's end (a computed
-/// exit's, [`computed`]).
-#[cfg(feature = "pic-count")]
-fn stub_placed(s: u64) -> bool {
-    let c = control();
-    s + 16 <= c.code_used || s >= c.code_bytes
-}
-/// The first word of a counting stub: `ldr x1` or `ldr w1, [x28, #c]`.
-#[cfg(feature = "pic-count")]
-fn stub_load(w: u32) -> bool {
-    w & 0xbfc0_03ff == 0xb940_0381
-}
-#[cfg(feature = "pic-count")]
-fn counting(entry: u64, field: u32, wide: bool) -> u64 {
-    let c = control();
-    let at = c.code_used.next_multiple_of(16);
-    if at + 16 > c.code_bytes {
-        return entry;
-    }
-    let (ldr, add, str, scale) = if wide {
-        (0xf940_0000, 0x9100_0421, 0xf900_0000, 8)
-    } else {
-        (0xb940_0000, 0x1100_0421, 0xb900_0000, 4)
-    };
-    let imm = field / scale << 10 | 28 << 5 | 1;
-    let words = [ldr | imm, add, str | imm, branch(at + 12, entry)];
-    unsafe {
-        copy_record(
-            (area::CODE_WRITE_VA + at) as *mut u8,
-            words.as_ptr().cast(),
-            16,
-        )
-    };
-    synchronize_code(area::CODE_WRITE_VA + at, area::CODE_VA + at, 16);
-    c.code_used = at + 16;
-    at
-}
-/// Perf chunk 8: a link from `source` into `target` is local when every linear page of `target` is a page of `source`
-/// translated from the same guest-physical page. It may then stay while `target` is not current: `source` runs only
-/// under a translation of its pages that is valid now (it was entered current, or by a local link from a block that
-/// was), and `target` reads only those pages, through the same frames, in the same context (CPL and gating).
-fn local(target: &Block, source: &Block) -> bool {
-    let pages = |b: &Block| {
-        [
-            (b.rip >> 12, b.source_gpa[0]),
-            ((b.rip >> 12).wrapping_add(1), b.source_gpa[1]),
-        ]
-    };
-    pages(target)
-        .iter()
-        .all(|&(p, g)| g == u64::MAX || pages(source).contains(&(p, g)))
-}
-/// S3 unconditional D3 link segments: `[0, links_local)` (`LOCAL`) and `[links_local, links)` (`CHECKED`).
-const LOCAL: usize = 0;
-const CHECKED: usize = 1;
-fn ends(c: &mut Control) -> [&mut u64; 2] {
-    [&mut c.links_local, &mut c.links]
-}
-/// The inbound lists ([`LinkRecord::next_in`]): record `i` is named `i + 1` (0: none), so a list survives records moving.
-/// A checked link is on none (its `target` is not a block).
-fn listed(r: &LinkRecord) -> bool {
-    r.target & area::CHECKED == 0
-}
-fn inbound_head(id: u32) -> *mut u32 {
-    unsafe { &raw mut (*block_ptr_by_id(id)).inbound }
-}
-/// Puts record `i` (already in place) at the front of its target's list.
-fn list_add(i: usize) {
-    unsafe {
-        let r = record(i);
-        let h = inbound_head((*r).target);
-        ((*r).prev_in, (*r).next_in) = (0, *h);
-        if *h != 0 {
-            (*record(*h as usize - 1)).prev_in = i as u32 + 1;
-        }
-        *h = i as u32 + 1;
-    }
-}
-/// Takes record `i` out of its target's list.
-fn list_del(i: usize) {
-    unsafe {
-        let r = record(i).read();
-        if !listed(&r) {
-            return;
-        }
-        if r.prev_in != 0 {
-            (*record(r.prev_in as usize - 1)).next_in = r.next_in;
-        } else {
-            *inbound_head(r.target) = r.next_in;
-        }
-        if r.next_in != 0 {
-            (*record(r.next_in as usize - 1)).prev_in = r.prev_in;
-        }
-    }
-}
-/// The slot of block `source`'s [`Block::out`] for the link point of record `r`.
-fn out_slot(r: &LinkRecord) -> *mut u32 {
-    unsafe { &raw mut (*block_ptr_by_id(r.source)).out[r.point()] }
-}
-/// `link-check` builds: halts `stop::LINK_CHECK` (with the line, the slot's value and the value it should hold) when an
-/// outbound slot does not name the record it is said to; other builds leave it to the writes.
-#[cfg(feature = "link-check")]
-#[track_caller]
-fn out_check(slot: *mut u32, named: u32) {
-    let value = unsafe { *slot };
-    if value != named {
-        let line = u64::from(core::panic::Location::caller().line());
-        crate::execution::halt_native([line, u64::from(value), u64::from(named)], natemu_abi::execution::stop::LINK_CHECK)
-    }
-}
-/// Names record `i` (already in place) in its source's slot for its link point.
-fn out_add(i: usize) {
-    let slot = out_slot(unsafe { &*record(i) });
-    #[cfg(feature = "link-check")]
-    out_check(slot, 0);
-    unsafe { *slot = i as u32 + 1 };
-}
-/// Clears record `i`'s slot in its source's [`Block::out`].
-fn out_del(i: usize) {
-    let slot = out_slot(unsafe { &*record(i) });
-    #[cfg(feature = "link-check")]
-    out_check(slot, i as u32 + 1);
-    unsafe { *slot = 0 };
-}
-/// The record now at `to` was at `from` (another record's old place): its neighbours (or its target's head) name it
-/// again, and so does its source's outbound slot (the one write that keeps [`Block::out`] right). A record that does not
-/// move (`from == to`: a removed or stale one) is left alone.
-fn list_moved(from: u64, to: u64) {
-    if from == to {
-        return;
-    }
-    // (Relink plan: a suspended record is named by no slot: its point's slot is empty or names a live record, which is another one.)
-    let slot = out_slot(unsafe { &*record(to as usize) });
-    if unsafe { *slot } == from as u32 + 1 {
-        unsafe { *slot = to as u32 + 1 };
-    }
-    unsafe {
-        let r = record(to as usize).read();
-        if !listed(&r) {
-            return;
-        }
-        let to = to as u32 + 1;
-        if r.prev_in != 0 {
-            (*record(r.prev_in as usize - 1)).next_in = to;
-        } else {
-            *inbound_head(r.target) = to;
-        }
-        if r.next_in != 0 {
-            (*record(r.next_in as usize - 1)).prev_in = to;
-        }
-    }
-}
-/// The segment holding record `i`.
-fn segment_of(i: u64) -> usize {
-    usize::from(i >= control().links_local)
-}
-/// Appends `r` to segment `k`: each later segment's first record moves to that segment's end.
-fn insert(r: LinkRecord, k: usize) {
-    let mut end = ends(control()).map(|e| *e);
-    let mut hole = end[CHECKED];
-    for j in (k + 1..=CHECKED).rev() {
-        let first = end[j - 1];
-        unsafe { record(hole as usize).write(record(first as usize).read()) };
-        list_moved(first, hole);
-        hole = first;
-    }
-    unsafe { record(hole as usize).write(r) };
-    out_add(hole as usize);
-    if listed(&r) {
-        list_add(hole as usize);
-    }
-    for e in &mut end[k..] {
-        *e += 1;
-    }
-    for (dst, src) in ends(control()).into_iter().zip(end) {
-        *dst = src;
-    }
-}
-/// Drops record `i` of segment `k`: its segment's last record fills it, then each later segment's last record fills the
-/// slot so freed. `follow` (a record's index + 1, or 0) is kept pointing at its record if that moves.
-fn remove(i: u64, k: usize, follow: &mut u32) {
-    list_del(i as usize);
-    out_del(i as usize);
-    let mut end = ends(control()).map(|e| *e);
-    let mut hole = i;
-    for e in &mut end[k..] {
-        *e -= 1;
-        unsafe { record(hole as usize).write(record(*e as usize).read()) };
-        list_moved(*e, hole);
-        if hole != *e && *follow == *e as u32 + 1 {
-            *follow = hole as u32 + 1;
-        }
-        hole = *e;
-    }
-    for (dst, src) in ends(control()).into_iter().zip(end) {
-        *dst = src;
-    }
-}
-/// Synchronized bounded link reclamation: restores original branch words via `unlink_word`, flushes/invalidates
-/// instruction caches in batch (`clean_pou` / `clean_barrier` / `invalidate_pou` / `dsb ish; isb`), removes from
-/// `out` and (ONLY for `LOCAL` records, never `CHECKED` sentinels) target inbound lists, and compacts down to `floor`.
-fn reclaim_to(floor: usize) -> Option<u64> {
-    if floor == 0 {
-        return unlink_all();
-    }
-    let (ctr, links, links_local) = {
-        let c = control();
-        (c.ctr_el0, c.links, c.links_local)
-    };
-    let floor = floor as u64;
-    if links <= floor {
-        return Some(0);
-    }
-    let drop = links - floor;
-    let d_local = drop.min(links_local);
-    let d_checked = drop - d_local;
-    for i in (0..d_local).chain(links_local..links_local + d_checked) {
-        let r = unsafe { record(i as usize).read() };
-        let at = unlink_word(r)?;
-        clean_pou(ctr, area::CODE_WRITE_VA + at);
-    }
-    clean_barrier(ctr);
-    for i in (0..d_local).chain(links_local..links_local + d_checked) {
-        let r = unsafe { record(i as usize).read() };
-        let source = block_by_id(r.source);
-        let at = if r.target & area::CHECKED != 0 {
-            u64::from(source.code) + u64::from(r.offset())
-        } else {
-            link_at(source, u64::from(r.offset()))
-        };
-        invalidate_pou(ctr, area::CODE_VA + at);
-        out_del(i as usize);
-        if i < links_local {
-            list_del(i as usize);
-        }
-    }
-    unsafe { asm!("dsb ish", "isb") };
-    let mut w = 0u64;
-    for i in d_local..links_local {
-        if w != i {
-            let r = unsafe { record(i as usize).read() };
-            unsafe { record(w as usize).write(r) };
-            list_moved(i, w);
-        }
-        w += 1;
-    }
-    let new_local = w;
-    for i in (links_local + d_checked)..links {
-        if w != i {
-            let r = unsafe { record(i as usize).read() };
-            unsafe { record(w as usize).write(r) };
-            list_moved(i, w);
-        }
-        w += 1;
-    }
-    let c = control();
-    (c.links_local, c.links) = (new_local, w);
-    Some(drop)
-}
-/// Undoes all `LOCAL` inbound links on dead block `id` and drops their records.
-fn unlink_inbound(id: u32) -> Option<u64> {
-    let mut undone = 0;
-    let mut at = block_by_id(id).inbound;
-    while at != 0 {
-        let i = at as u64 - 1;
-        let r = unsafe { record(i as usize).read() };
-        at = r.next_in;
-        unlink(r)?;
-        undone += 1;
-        remove(i, segment_of(i), &mut at);
-    }
-    Some(undone)
-}
-/// Undoes the links out of block `id` (dead) by its [`Block::out`] slots and drops their records. Returns the links undone;
-/// `None` if a record does not describe its word.
-fn unlink_outbound(id: u32) -> Option<u64> {
-    let mut undone = 0;
-    for k in 0..MAX_LINK_POINTS {
-        let Some(i) = (block_by_id(id).out[k] as u64).checked_sub(1) else {
-            continue;
-        };
-        unlink(unsafe { record(i as usize).read() })?;
-        undone += 1;
-        remove(i, segment_of(i), &mut 0);
-    }
-    Some(undone)
-}
-/// Restores every linked point's original word and drops every record (the invalidation of all blocks at a flush).
-/// `None` if a record does not describe its word (it is not left as is).
-pub fn unlink_all() -> Option<u64> {
-    let links = control().links;
-    for i in 0..links as usize {
-        let r = unsafe { record(i).read() };
-        unlink(r)?;
-        if listed(&r) {
-            unsafe { *inbound_head(r.target) = 0 };
-        }
-        unsafe { *out_slot(&r) = 0 };
-    }
-    {
-        let c = control();
-        (c.links, c.links_susp, c.links_cr3, c.links_tlb, c.links_local) = (0, 0, 0, 0, 0);
-    }
-    Some(links)
-}
-/// Restores the original word of the link point `r` describes, if it holds the branch `r` says, and makes it visible.
-fn unlink(r: LinkRecord) -> Option<()> {
-    let at = unlink_word(r)?;
-    synchronize_offsets(core::iter::once(at));
-    Some(())
-}
-/// [`unlink`]'s write alone: the word is restored but not yet visible to instruction fetch (the caller synchronizes the
-/// code-area offset returned, [`synchronize_offsets`]). `None` (nothing written) when the word is not the branch `r` says.
-/// (PIC study stage 2: a record of an `svc`-word link, its original word `svc #LINK`, names the target's full entry.)
-fn unlink_word(r: LinkRecord) -> Option<u64> {
-    let source = block_by_id(r.source);
-    let at = if r.target & area::CHECKED != 0 {
-        u64::from(source.code) + u64::from(r.offset())
-    } else {
-        link_at(source, u64::from(r.offset()))
-    };
-    let restore = |at: u64| {
-        unsafe { (write_ptr_for_offset(at) as *mut u32).write_volatile(r.original) };
-        at
-    };
-    // (A checked link's word is `b` to a dispatcher slot, [`area::CHECKED`].)
-    if r.target & area::CHECKED != 0 {
-        if r.target != area::CHECKED {
-            return None;
-        }
-        let to = destination(at);
-        let into = word(at) & 0xfc00_0000 == 0x1400_0000
-            && area::checked_slot_valid(at, to, &control().slot_contexts, source.context);
-        return (into && r.original == pic::SVC_LINK).then(|| restore(at));
-    }
-    let target = block_by_id(r.target);
-    if area::region(u64::from(target.code)) != area::region(u64::from(source.code)) {
-        return None;
-    }
-    let entry = link_entry(source, target);
-    let ok_d3 = if source.flags & PIC != 0 {
-        target.flags & TRANSLATION != 0
-            && target.source_gpa[0] == source.source_gpa[0]
-            && (target.source_gpa[1] == u64::MAX || target.source_gpa[1] == source.source_gpa[1])
-            && source
-                .links
-                .get(r.point())
-                .is_some_and(|p| p.target >> 12 == source.rip >> 12)
-    } else {
-        target.flags & (INSTANCE | TRANSLATION) == 0 && local(target, source)
-    };
-    (ok_d3 && links_to(at, entry)).then(|| restore(at))
-}
-
 /// Store-mode S4a `STOP_TEST_FLUSH` handoff: record retired `origin` before `finish_invalidations` / `flush`.
 pub(crate) fn publish_test_retired_origin(origin: &Block) {
     if store_regions() != 0 {
@@ -5255,96 +4301,22 @@ pub fn invlpg(address: u64) -> Option<u64> {
 /// `set_block_dead` sets `BLOCK_DEAD` in `b.state` for non-write permanent kills, while `invalidate` leaves `BLOCK_READY`
 /// and bumps `PAGE_GENS` instead.
 fn cut_with(doomed: impl Iterator<Item = u32>, _dead: bool, set_block_dead: bool) -> Option<u64> {
-    let mut undone = 0;
     for id in doomed {
-        if cut_one(id, set_block_dead).is_some() {
-            undone += unlink_inbound(id)?;
-        }
-        // A dead block's own links out, from its outbound slots (cost: its own links, not the area's records).
-        if block_by_id(id).out != [0; MAX_LINK_POINTS] {
-            undone += unlink_outbound(id)?;
-        }
-        #[cfg(feature = "link-check")]
-        check_inbound(id);
+        cut_one(id, set_block_dead);
     }
-    #[cfg(feature = "link-check")]
-    if crate::cache_s1::should_check_no_dead_links(true, control().gen_wrapped) {
-        check_no_dead_links();
-    }
-    Some(undone)
-}
-/// `link-check` builds, after a cut that killed blocks.
-#[cfg(feature = "link-check")]
-#[track_caller]
-fn check_no_dead_links() {
-    let line = u64::from(core::panic::Location::caller().line());
-    let (links, links_susp, links_cr3, links_tlb, links_local) = {
-        let c = control();
-        (c.links, c.links_susp, c.links_cr3, c.links_tlb, c.links_local)
-    };
-    if links_susp != 0 || links_cr3 != 0 || links_tlb != 0 {
-        crate::execution::halt_native(
-            [line, links_susp, links_tlb],
-            natemu_abi::execution::stop::LINK_CHECK,
-        )
-    }
-    let live = |id: u32| {
-        let b = block_by_id(id);
-        state_acquire(b) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
-            && b.flags & DEAD == 0
-            && gens_live(b)
-    };
-    for i in 0..links as usize {
-        let r = unsafe { record(i).read() };
-        let mut bad = !live(r.source);
-        if !bad && r.target & area::CHECKED != 0 {
-            bad = r.target != area::CHECKED || (i as u64) < links_local;
-        } else if !bad {
-            let t = block_by_id(r.target);
-            let s = block_by_id(r.source);
-            bad = !live(r.target)
-                || (i as u64) >= links_local
-                || area::region(u64::from(t.code)) != area::region(u64::from(s.code))
-                || t.context != s.context
-                || if s.flags & PIC != 0 {
-                    t.flags & TRANSLATION == 0
-                        || t.source_gpa[0] != s.source_gpa[0]
-                        || (t.source_gpa[1] != u64::MAX && t.source_gpa[1] != s.source_gpa[1])
-                } else {
-                    t.flags & (INSTANCE | TRANSLATION) != 0 || !local(t, s)
-                };
-        }
-        if bad {
-            crate::execution::halt_native(
-                [line, i as u64, u64::from(r.source)],
-                natemu_abi::execution::stop::LINK_CHECK,
-            )
-        }
-    }
-}
-/// `link-check` builds: block `id`'s inbound list, after its death (must be empty).
-#[cfg(feature = "link-check")]
-#[track_caller]
-fn check_inbound(id: u32) {
-    let at = block_by_id(id).inbound;
-    if at == 0 {
-        return;
-    }
-    let line = u64::from(core::panic::Location::caller().line());
-    crate::execution::halt_native([line, u64::from(at), u64::from(id)], natemu_abi::execution::stop::LINK_CHECK)
+    Some(0)
 }
 /// [`cut_with`]'s work on dead block `id` (`record_id`): sets `DEAD` (`BLOCK_DEAD` if `set_block_dead`), clears matching
 /// `CTLB` slot if `GUARDED`, sweeps active L1 tables (all `8` congruent sets for `TRANSLATION`s), and clears `study` evicts.
-fn cut_one(id: u32, set_block_dead: bool) -> Option<()> {
+fn cut_one(id: u32, set_block_dead: bool) {
     let b_ptr = block_ptr_by_id(id);
     if set_block_dead && state_acquire(block_by_id(id)) & BLOCK_DEAD == 0 {
         unsafe { crate::cache_s1::mark_block_dead(b_ptr) };
     }
     let b = *block_by_id(id);
     if b.flags & DEAD != 0 {
-        return None;
+        return;
     }
-    let scope = (b.flags & INSTANCE == 0 && b.flags & LOCAL_INBOUND != 0).then_some(());
     unsafe { (*b_ptr).flags |= DEAD };
     control().killed += 1;
     crate::study::clear_cr3_evict_id(id, b.rip, b.context);
@@ -5367,20 +4339,7 @@ fn cut_one(id: u32, set_block_dead: bool) -> Option<()> {
             }
         }
     }
-    scope
 }
-/// Self-check: every link point of every placed block holds its admitted word (after [`unlink_all`]).
-pub fn links_restored() -> bool {
-    (0..control().blocks as usize).all(|n| {
-        let b = block(n);
-        b.flags & INSTANCE != 0
-            || b.links
-                .iter()
-                .filter(|p| p.offset != 0)
-                .all(|p| unlinked(b, p))
-    })
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OracleAt {
     Step,

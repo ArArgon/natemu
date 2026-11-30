@@ -12,11 +12,9 @@
 //! self-checked ([`execution::check_links`]). Run-time defence checks, which corrupt what admission or the resident
 //! would never produce, on vCPU `--tamper-vcpu V` (default 0): `--forge-exit` makes every literal exit move another RIP than its link
 //! point's target into x0, the last word of its move altered (the resident refuses the reply: `bad_reply`); `--tamper KIND` corrupts the cache when the
-//! next block will not fit and the resident is about to flush (KIND `offset`: a link point outside the code, so the reply
-//! is refused; `word`: a linked point's branch; `record`: a link record),
-//! and the unlink must halt (`bad_link`); `--tamper-after KIND` (not `offset`) corrupts after the run, and the host's
-//! self-check must refuse (`links_check`; KIND `probe-adr`: a split block's probing stub's `adr`, re-pointed at its hot
-//! copy, aimed one word further); `--forge-stop` writes the stop word (`exec::STOP_WORD`) over the first
+//! next block will not fit (KIND `offset`: a link point outside the code, so the reply is refused); `--tamper-after
+//! probe-adr` corrupts after the run, and the host's self-check must refuse (`links_check`: a split block's probing stub's
+//! `adr`, re-pointed at its hot copy, aimed one word further); `--forge-stop` writes the stop word (`exec::STOP_WORD`) over the first
 //! block's entry, a stop nobody armed (the resident must halt: `bad_stop`); `--forge-entry W[,W..]` writes those A64
 //! words there instead (generated code runs at EL0, so a system instruction must halt `trapped` and an access to the
 //! private window `private_access`); `--tamper target` changes a link point's target alone (its move unchanged: the reply
@@ -1028,30 +1026,6 @@ fn forge_exit(object: &mut [u8]) {
     }
 }
 
-/// The first link record and its source block, if the vCPU has linked anything.
-fn first_link(area: Area) -> Option<(cache::Block, cache::LinkRecord)> {
-    let control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
-    (control.links > 0).then(|| {
-        let r = execution::link_record(area, 0);
-        let blocks = execution::placed_blocks(area);
-        let b = execution::block_for_id(area, &blocks, r.source)
-            .expect("link record source id must name a placed block");
-        (b, r)
-    })
-}
-/// The resident is about to flush: the staged block does not fit (as `cache::place` computes) and links exist.
-fn flushing_next(area: Area) -> bool {
-    let control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
-    let h: natemu_abi::code_object::Header = area.read_record(exec::STAGING_OFFSET);
-    control.links > 0
-        && control.code_used.next_multiple_of(64) + u64::from(h.code_size) > control.code_bytes
-}
-#[derive(Clone, Copy)]
-enum Corrupt {
-    Word,
-    Record,
-    ProbeAdr,
-}
 /// Split-check plan step A (`--tamper-after probe-adr`): the first probing split stub of a split block whose `adr` the
 /// resident re-pointed at its hot copy is aimed one word further (the probe would return past the word after the check);
 /// false when there is none.
@@ -1079,28 +1053,6 @@ fn corrupt_probe_adr(area: Area) -> bool {
         }
     }
     false
-}
-/// Corrupts the first linked point or its record; false when nothing is linked yet.
-fn corrupt(area: Area, kind: Corrupt) -> bool {
-    if let Corrupt::ProbeAdr = kind {
-        return corrupt_probe_adr(area);
-    }
-    let Some((b, r)) = first_link(area) else {
-        return false;
-    };
-    let at = cache::code_at(u64::from(b.code) + u64::from(r.offset()));
-    match kind {
-        Corrupt::Word => area.copy(at, &0x1400_0001u32.to_le_bytes()), // b .+4
-        Corrupt::ProbeAdr => unreachable!(),
-        Corrupt::Record => {
-            let record = cache::LinkRecord {
-                original: r.original ^ 1 << 5,
-                ..r
-            };
-            area.write_record(cache::LINKS_OFFSET, record); // another immediate
-        }
-    }
-    true
 }
 fn tamper_offset(area: Area, state: &mut State) -> bool {
     if !admitted(state) {
@@ -1219,13 +1171,6 @@ fn tamper_dispatch(_: Area, state: &mut State) -> bool {
     }
     reply
 }
-fn tamper_word(area: Area, state: &mut State) -> bool {
-    admitted(state) && flushing_next(area) && corrupt(area, Corrupt::Word)
-}
-fn tamper_record(area: Area, state: &mut State) -> bool {
-    admitted(state) && flushing_next(area) && corrupt(area, Corrupt::Record)
-}
-
 /// Signals sent to a vCPU's compile server (`--kill-compiler`, `--stall-compiler`); macOS numbers.
 const SIGKILL: i32 = 9;
 const SIGSTOP: i32 = 17;
@@ -1980,8 +1925,6 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
     let device_tamper = args.tamper.as_deref() == Some("mmio");
     let tamper: Option<Tamper> = args.tamper.as_deref().map(|kind| match kind {
         "offset" => tamper_offset,
-        "word" => tamper_word,
-        "record" => tamper_record,
         "system" => tamper_system,
         "mmio" => tamper_mmio,
         "next-page" => tamper_next_page,
@@ -1990,13 +1933,8 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
         "dispatch" => tamper_dispatch,
         _ => tamper_target,
     });
-    let tamper_after = args.tamper_after.as_deref().map(|kind| {
-        match kind {
-            "word" => Corrupt::Word,
-            "probe-adr" => Corrupt::ProbeAdr,
-            _ => Corrupt::Record,
-        }
-    });
+    // (Links are not made until U3: the only cache word left to corrupt after a run is a probing stub's `adr`.)
+    let tamper_after = args.tamper_after.as_deref().filter(|&kind| kind == "probe-adr");
     let forged_entry = if forge_stop {
         Some(vec![exec::STOP_WORD])
     } else {
@@ -2532,8 +2470,6 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
         compiler.check_reuse = code_shape || check_reuse;
         compiler.page_currency = page_currency;
         compiler.accurate_fp = fp;
-        // (Local links stay under the code-shape check: the programs' values test them; `--check-reuse` alone makes none.)
-        compiler.pic_check_local = code_shape;
         // PIC study: the test programs run at CPL 0 too; every privilege level's templates are shared when a second address
         // needs them, so the suites run shared code (`NATEMU_PIC` overrides).
         compiler.pic = cache::PIC_ALL;
@@ -3379,7 +3315,7 @@ fn report(
     log: u64,
     ran: Ran,
     tampering: bool,
-    tamper_after: Option<Corrupt>,
+    tamper_after: Option<&str>,
 ) -> Result<CpuResult> {
     let mut s: State = area.read_record(exec::STATE_OFFSET);
     let mut delivered = None;
@@ -3421,8 +3357,8 @@ fn report(
     }
     let shared: Shared = area.read_record(SHARED_OFFSET);
     let mut tampered = ran.tampered;
-    if let Some(kind) = tamper_after {
-        tampered = corrupt(area, kind);
+    if tamper_after.is_some() {
+        tampered = corrupt_probe_adr(area);
     }
     let (link_points, linked, links_check) = match execution::check_links(area) {
         Ok((points, linked)) => (points, linked, "ok".to_string()),
@@ -3617,7 +3553,6 @@ fn report(
             splits: s.splits,
             linker: s.linker,
             links: s.links,
-            unlinks: s.unlinks,
             stale_links: s.stale_links,
             full_links: s.full_links,
             link_points,
@@ -3845,7 +3780,6 @@ struct CpuStats {
     splits: u64,
     linker: u64,
     links: u64,
-    unlinks: u64,
     stale_links: u64,
     full_links: u64,
     link_points: u64,
@@ -4404,7 +4338,6 @@ mod json_tests {
                 splits: next(),
                 linker: next(),
                 links: next(),
-                unlinks: next(),
                 stale_links: next(),
                 full_links: next(),
                 link_points: next(),
@@ -4569,7 +4502,7 @@ mod json_tests {
         });
         let _ = write!(
             out,
-            "],\"stats\":{{\"blocks\":{},\"l2_hits\":{},\"requests\":{},\"distinct\":{},\"distinct_mappings\":{},\"ordinary_requests\":{},\"host_requests\":{},\"flushes\":{},\"compiles\":{},\"compile_max_us\":{},\"steps\":{},\"shootdowns\":{},\"stops\":{},\"systems\":{},\"invalidations\":{},\"retries\":{},\"upgrades\":{},\"evictions\":{},\"shadow_resets\":{},\"splits\":{},\"linker\":{},\"links\":{},\"unlinks\":{},\"stale_links\":{},\"full_links\":{},\"link_points\":{},\"linked\":{},\"dispatch_exits\":{},\"interrupts\":{},\"nmis\":{},\"halts\":{},\"shadow_steps\":{},\"debug_steps\":{},\"debug_traps\":{},\"code_breaks\":{},\"watch_hits\":{},\"watchpoints\":{},\"fp_traps\":{},\"fp_steps\":{},\"mailbox\":[{},{},{},{}],\"decode_exits\":{},\"decodes\":{{{}}},\"entropy_exits\":{},\"k1\":{}}},\"fault\":[{}],\"native\":[{}],\"frame_intact\":{},\"tampered\":{},\"links_check\":\"{}\",\"block_rips\":[{}]{}}}",
+            "],\"stats\":{{\"blocks\":{},\"l2_hits\":{},\"requests\":{},\"distinct\":{},\"distinct_mappings\":{},\"ordinary_requests\":{},\"host_requests\":{},\"flushes\":{},\"compiles\":{},\"compile_max_us\":{},\"steps\":{},\"shootdowns\":{},\"stops\":{},\"systems\":{},\"invalidations\":{},\"retries\":{},\"upgrades\":{},\"evictions\":{},\"shadow_resets\":{},\"splits\":{},\"linker\":{},\"links\":{},\"stale_links\":{},\"full_links\":{},\"link_points\":{},\"linked\":{},\"dispatch_exits\":{},\"interrupts\":{},\"nmis\":{},\"halts\":{},\"shadow_steps\":{},\"debug_steps\":{},\"debug_traps\":{},\"code_breaks\":{},\"watch_hits\":{},\"watchpoints\":{},\"fp_traps\":{},\"fp_steps\":{},\"mailbox\":[{},{},{},{}],\"decode_exits\":{},\"decodes\":{{{}}},\"entropy_exits\":{},\"k1\":{}}},\"fault\":[{}],\"native\":[{}],\"frame_intact\":{},\"tampered\":{},\"links_check\":\"{}\",\"block_rips\":[{}]{}}}",
             s.blocks,
             s.l2_hits,
             s.requests,
@@ -4592,7 +4525,6 @@ mod json_tests {
             s.splits,
             s.linker,
             s.links,
-            s.unlinks,
             s.stale_links,
             s.full_links,
             s.link_points,

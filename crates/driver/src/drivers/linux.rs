@@ -601,7 +601,6 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
             invalidations: s.invalidations,
             steps: s.steps,
             links: s.links,
-            unlinks: s.unlinks,
             k1: execution::k1_stats(backing.vcpu(0)),
         },
         devices: devices.report(),
@@ -704,7 +703,6 @@ struct Stats {
     invalidations: u64,
     steps: u64,
     links: u64,
-    unlinks: u64,
     k1: execution::K1,
 }
 /// M1 pool use.
@@ -1022,7 +1020,6 @@ mod tests {
                     invalidations: 14,
                     steps: 15,
                     links: 16,
-                    unlinks: 17,
                     k1: execution::K1::default(),
                 },
                 devices: Default::default(),
@@ -1068,7 +1065,7 @@ mod tests {
                 ),
             ];
             let old = format!(
-                "{},\"stop\":\"{kind}\",\"reason\":\"{}\",\"state\":{},\"stats\":{{\"blocks\":{},\"compiles\":{compiles},\"systems\":{},\"flushes\":{},\"interrupts\":{},\"evictions\":{},\"retries\":{},\"shadow_resets\":{},\"cache\":{{\"code_used\":{},\"code_bytes\":{},\"meta_used\":{},\"blocks\":{}}},\"seconds\":{:.3},\"requests\":{},\"invalidations\":{},\"steps\":{},\"links\":{},\"unlinks\":{},\"k1\":{}}},{},\"serial_bytes\":{},\"serial_error\":{},\"ticks\":{{\"pit\":{},\"rtc\":{},\"lapic\":{{\"fired\":{},\"missed\":{},\"reinjected\":{}}}}},\"ended_first\":{},\"vcpus\":[{}]}}",
+                "{},\"stop\":\"{kind}\",\"reason\":\"{}\",\"state\":{},\"stats\":{{\"blocks\":{},\"compiles\":{compiles},\"systems\":{},\"flushes\":{},\"interrupts\":{},\"evictions\":{},\"retries\":{},\"shadow_resets\":{},\"cache\":{{\"code_used\":{},\"code_bytes\":{},\"meta_used\":{},\"blocks\":{}}},\"seconds\":{:.3},\"requests\":{},\"invalidations\":{},\"steps\":{},\"links\":{},\"k1\":{}}},{},\"serial_bytes\":{},\"serial_error\":{},\"ticks\":{{\"pit\":{},\"rtc\":{},\"lapic\":{{\"fired\":{},\"missed\":{},\"reinjected\":{}}}}},\"ended_first\":{},\"vcpus\":[{}]}}",
                 placement(&r.placement, &map, None, &entry),
                 r.reason.replace('"', "'"),
                 cpu_json(&state),
@@ -1088,7 +1085,6 @@ mod tests {
                 st.invalidations,
                 st.steps,
                 st.links,
-                st.unlinks,
                 serde_json::to_string(&st.k1).unwrap(),
                 "\"ports\":[],\"unassigned_pages\":[]",
                 r.serial_bytes,

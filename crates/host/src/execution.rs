@@ -546,7 +546,7 @@ impl Blocks {
         text
     }
     /// The performance log's `snapc` line, beside each `snap` (desktop profile, tests/bench/run_desktop.py: CR3 loads and
-    /// link suspensions per window): `snapc NS` and, per vCPU, the counters [`SNAP_COUNTERS`] names (`cache::Control`'s
+    /// TLB events per window): `snapc NS` and, per vCPU, the counters [`SNAP_COUNTERS`] names (`cache::Control`'s
     /// plain counters, every build) then the resident's entries per bucket (`perf::BUCKETS` values; zero without a `perf`
     /// resident).
     pub(crate) fn snap_counts(&self) -> String {
@@ -554,7 +554,7 @@ impl Blocks {
         let mut text = format!("snapc {}", crate::perf::now());
         for v in 0..self.n {
             let c: cache::Control = self.memory.read_record(v * self.stride + cache::LOOKUP_OFFSET + cache::CONTROL);
-            for x in [c.cr3_loads, c.global_flushes, c.invlpgs, c.page_faults, c.suspended, c.relinked] {
+            for x in [c.cr3_loads, c.global_flushes, c.invlpgs, c.page_faults] {
                 text += &format!(" {x}");
             }
             let p: rp::Perf = self.memory.read_record(v * self.stride + rp::OFFSET);
@@ -566,7 +566,7 @@ impl Blocks {
     }
 }
 /// The counters of a `snapc` line, per vCPU, before the bucket entries ([`Blocks::snap_counts`]).
-pub const SNAP_COUNTERS: [&str; 6] = ["cr3_loads", "global_flushes", "invlpgs", "page_faults", "suspended", "relinked"];
+pub const SNAP_COUNTERS: [&str; 4] = ["cr3_loads", "global_flushes", "invlpgs", "page_faults"];
 /// One vCPU's own part of the backing: offsets are those of block 0 (`exec`/`cache`), relocated to its block.
 #[derive(Clone, Copy)]
 pub struct Area<'a> {
@@ -836,18 +836,6 @@ fn store_layout_with_off(
     });
     Ok((layout, answer_cap))
 }
-fn validate_link_form(val: Option<&str>, _store_regions: u64) -> Result<u64> {
-    match val {
-        Some("checked") => Ok(2),
-        Some("") | None => Ok(0),
-        Some("plain") => {
-            Err("NATEMU_LINK_FORM=plain was retired in S3 (unconditional D3 checked/local links)".into())
-        }
-        Some(other) => Err(format!(
-            "NATEMU_LINK_FORM={other}: checked or unset (plain retired in S3)"
-        )),
-    }
-}
 fn shared_code_error(mib: usize) -> String {
     let most = cache::store::MAX_REGIONS * cache::store::REGION_CODE >> 20;
     format!("{mib}: from 1 to {most} MiB (whole regions of {} MiB, at most {})", cache::store::REGION_CODE >> 20, cache::store::MAX_REGIONS)
@@ -1077,12 +1065,6 @@ fn prepare_at_alias_with_store(
                 (cache::META_VA - PRIVATE) as usize,
                 cache::META_BYTES,
                 base + cache::META_OFFSET,
-            ),
-            // Frame-keyed plan 8.1: the link records, a span of their own.
-            Span::data(
-                (cache::LINKS_VA - PRIVATE) as usize,
-                cache::LINKS_BYTES,
-                base + cache::LINKS_OFFSET,
             ),
             Span::data(
                 (cache::LOOKUP_VA - PRIVATE) as usize,
@@ -1662,7 +1644,6 @@ pub struct K1 {
     used: [u64; 3],
     peak: [u64; 3],
     capacity: [u64; 3],
-    reclaims: [u64; 2],
     reuse: K1Reuse,
     pool: K1Pool,
     slot_writes: u64,
@@ -1695,9 +1676,6 @@ pub struct K1 {
     page: K1Page,
     #[serde(skip_serializing_if = "K1FastMiss::is_empty")]
     fast_miss: K1FastMiss,
-    /// Relink plan (docs/restructure/relink-plan.md): absent while every counter is zero.
-    #[serde(skip_serializing_if = "K1Relink::is_empty")]
-    relink: K1Relink,
     /// Frame-keyed plan: absent while every counter is zero.
     #[serde(skip_serializing_if = "K1Fkeys::is_empty")]
     fkeys: K1Fkeys,
@@ -1717,9 +1695,8 @@ pub struct K1 {
     /// Fault-around plan chunk 2 (`natemu_abi::fault_around::count`, by name): absent while every counter is zero.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     fault_around: std::collections::BTreeMap<&'static str, u64>,
-    /// Regions (shared-code plan chunk 2): the regions of the vCPU's code area, the one the fill point is in, and the
-    /// linker entries whose target lay in another region (`Control::far_links`: linked through the dispatcher instead).
-    regions: [u64; 3],
+    /// Regions (shared-code plan chunk 2): the regions of the vCPU's code area, and the one the fill point is in.
+    regions: [u64; 2],
     /// The store (shared-code plan chunk 2, `cache::store`): its regions (`Control::store_regions`), and the test hook's
     /// counts (`NATEMU_STORE_TEST`): whether this vCPU wrote the trampoline, the misses its own head served from the
     /// store's last region, and those that were not (`Control::store_wrote`, `store_entries`, `store_foreign`).
@@ -1734,12 +1711,6 @@ pub struct K1 {
     store_test_watch_hits: [u64; 2],
     #[serde(skip_serializing_if = "u64s_zero")]
     store_test_shared: [u64; 4],
-    #[serde(skip_serializing_if = "u64s_zero")]
-    demoted_sample: [u64; 3],
-    #[serde(skip_serializing_if = "u64s_zero")]
-    low_cr3_sample: [u64; 4],
-    #[serde(skip_serializing_if = "u64s_zero")]
-    far_checked_sample: [u64; 5],
     #[serde(skip_serializing_if = "u64s_zero")]
     irq_dispatch_sample: [u64; 3],
     #[serde(skip_serializing_if = "u64s_zero")]
@@ -1778,15 +1749,6 @@ struct K1RegionEvidence {
     probing_stubs: Vec<K1ProbingStub>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     guarded_targets: Vec<K1GuardedTarget>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    local_edges: Vec<K1LocalEdge>,
-}
-#[derive(Debug, Default, serde::Serialize)]
-struct K1LocalEdge {
-    source_rip: u64,
-    target_rip: u64,
-    target_local_inbound: bool,
-    enters_body: bool,
 }
 #[derive(Debug, Default, serde::Serialize)]
 struct K1GuardedTarget {
@@ -1838,41 +1800,20 @@ impl K1Mapped {
 fn writers_empty(w: &[u64; natemu_abi::writers::count::COUNT]) -> bool {
     w.iter().all(|&n| n == 0)
 }
-/// The relink plan's counters: linker entries that linked a target found current as it was (`linked_current`, and those entries'
-/// `link` bucket time, `perf` residents only).
-#[derive(Debug, Default, serde::Serialize)]
-struct K1Relink {
-    linked_current: u64,
-    linked_current_us: u64,
-    /// Records suspended at TLB events, relinked at revalidations, and dropped by a relink; the suspended segment's length now.
-    suspended: u64,
-    relinked: u64,
-    relink_dropped: u64,
-    links_susp: u64,
-}
 /// The frame-keyed plan's counters (docs/restructure/frame-keyed-plan.md): the frame-keyed table's live entries, templates
-/// found there, of them those the old hint table had lost, templates not entered (the table at its cap); suspended links
-/// whose target an absolute-block guard could serve (user, non-global, unshared, one page).
+/// found there, of them those the old hint table had lost, and templates not entered (the table at its cap).
 #[derive(Debug, Default, serde::Serialize)]
 struct K1Fkeys {
     entries: u64,
     found: u64,
     lost: u64,
     full: u64,
-    suspended_guardable: u64,
     /// Step 1b: INVLPG and #PF scans of the L1 fill lists for shared translations' entries, the list slots looked at, the
     /// entries emptied.
     tl1_scans: u64,
     tl1_scanned: u64,
     tl1_emptied: u64,
-    /// Plan 8.1: of the reclaimed links, the suspended records dropped (no code written); suspended records dropped at a TLB
-    /// event for their own bound.
-    reclaimed_suspended: u64,
-    suspended_dropped: u64,
-    /// Step 1c: link points linked in the checked form only because their link is not local.
-    links_checked_cross: u64,
-    /// Plan 8.2: link points linked to a guarded block's stub; the code TLB's fills, conflicts, whole clears, page clears.
-    links_guarded: u64,
+    /// Plan 8.2: guard stubs that missed; the code TLB's fills, conflicts, whole clears, page clears.
     guard_misses: u64,
     #[serde(skip_serializing_if = "u64_zero")]
     guard_miss_elr: u64,
@@ -1880,14 +1821,6 @@ struct K1Fkeys {
     ctlb_conflicts: u64,
     ctlb_clears: u64,
     ctlb_invalidated: u64,
-    /// Low-CR3 plain links: cross-page links made plainly in `CR3`, suspended `CR3` records dropped for upgrade,
-    /// `0 -> 1` mode entries, pre-existing cross-page guarded links demoted on entry, and whether low-CR3 plain mode
-    /// was active at the last sample.
-    links_plain_low_cr3: u64,
-    relink_upgraded: u64,
-    low_cr3_entries: u64,
-    guarded_demoted: u64,
-    low_cr3_active: u64,
 }
 impl K1Fkeys {
     fn is_empty(&self) -> bool {
@@ -1895,31 +1828,16 @@ impl K1Fkeys {
             | self.found
             | self.lost
             | self.full
-            | self.suspended_guardable
             | self.tl1_scans
             | self.tl1_scanned
             | self.tl1_emptied
-            | self.reclaimed_suspended
-            | self.suspended_dropped
-            | self.links_checked_cross
-            | self.links_guarded
             | self.guard_misses
             | self.guard_miss_elr
             | self.ctlb_fills
             | self.ctlb_conflicts
             | self.ctlb_clears
             | self.ctlb_invalidated
-            | self.links_plain_low_cr3
-            | self.relink_upgraded
-            | self.low_cr3_entries
-            | self.guarded_demoted
-            | self.low_cr3_active
             == 0
-    }
-}
-impl K1Relink {
-    fn is_empty(&self) -> bool {
-        self.linked_current | self.linked_current_us | self.suspended | self.relinked | self.relink_dropped | self.links_susp == 0
     }
 }
 /// `Control::pages` and its counters: fetch walks made, record hits, check-mode differences, 2 MiB leaves not recorded.
@@ -2125,7 +2043,6 @@ impl K1 {
                 cache::META_BYTES as u64,
                 cache::MAX_BLOCKS as u64,
             ],
-            reclaims: [c.reclaims, c.reclaimed],
             reuse: K1Reuse {
                 copies: c.reuse_copies,
                 refused: c.reuse_refused,
@@ -2179,38 +2096,20 @@ impl K1 {
                     .filter(|&(_, n)| n != 0)
                     .collect(),
             },
-            relink: K1Relink {
-                linked_current: c.linked_current,
-                linked_current_us: us(c.linked_current_ticks),
-                suspended: c.suspended,
-                relinked: c.relinked,
-                relink_dropped: c.relink_dropped,
-                links_susp: c.links_susp,
-            },
             fkeys: K1Fkeys {
                 entries: c.fkey_entries,
                 found: c.fkey_found,
                 lost: c.fkey_lost,
                 full: c.fkey_full,
-                suspended_guardable: c.suspended_guardable,
                 tl1_scans: c.tl1_scans,
                 tl1_scanned: c.tl1_scanned,
                 tl1_emptied: c.tl1_emptied,
-                reclaimed_suspended: c.reclaimed_suspended,
-                suspended_dropped: c.suspended_dropped,
-                links_checked_cross: c.links_checked_cross,
-                links_guarded: c.links_guarded,
                 guard_misses: c.guard_misses,
                 guard_miss_elr: c.guard_miss_elr,
                 ctlb_fills: c.ctlb_fills,
                 ctlb_conflicts: c.ctlb_conflicts,
                 ctlb_clears: c.ctlb_clears,
                 ctlb_invalidated: c.ctlb_invalidated,
-                links_plain_low_cr3: c.links_plain_low_cr3,
-                relink_upgraded: c.relink_upgraded,
-                low_cr3_entries: c.low_cr3_entries,
-                guarded_demoted: c.guarded_demoted,
-                low_cr3_active: u64::from(c.low_cr3.active),
             },
             writers: c.writers,
             page_fault_scanned: c.page_fault_scanned,
@@ -2239,7 +2138,6 @@ impl K1 {
                     })
                     .saturating_sub(1),
                 ),
-                c.far_links,
             ],
             store: [c.store_regions, c.store_wrote, c.store_entries, c.store_foreign],
             ctr_el0: c.ctr_el0,
@@ -2247,9 +2145,6 @@ impl K1 {
             r3_split_completions: c.r3_split_completions,
             store_test_watch_hits: c.store_test_watch_hits,
             store_test_shared: c.store_test_shared,
-            demoted_sample: c.demoted_sample,
-            low_cr3_sample: c.low_cr3_sample,
-            far_checked_sample: c.far_checked_sample,
             irq_dispatch_sample: c.irq_dispatch_sample,
             guard_stop_break: c.guard_stop_break,
             dispatch_merged: c.dispatch_merged,
@@ -2288,7 +2183,7 @@ fn region_evidence(area: Area) -> Option<K1RegionEvidence> {
     let control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
     let code_bytes = area.store.map_or(control.code_bytes, |s| s.code_end());
     let many_regions = cache::regions(code_bytes) > 1;
-    if !many_regions && control.links == 0 {
+    if !many_regions {
         return None;
     }
     let word = |offset: u64| read_cache_word(area, offset);
@@ -2444,42 +2339,10 @@ fn region_evidence(area: Area) -> Option<K1RegionEvidence> {
             });
         }
     }
-    let mut local_edges = Vec::new();
-    if control.links <= 4096 {
-        for i in 0..control.links as usize {
-            if local_edges.len() >= 1024 {
-                break;
-            }
-            let r = link_record(area, i);
-            if r.target & cache::CHECKED != 0 {
-                continue;
-            }
-            let (Some(&src_idx), Some(&tgt_idx)) = (id_to_index.get(&r.source), id_to_index.get(&r.target)) else {
-                continue;
-            };
-            let source = &blocks[src_idx];
-            let target = &blocks[tgt_idx];
-            if source.flags & (cache::SYSTEM | cache::DEAD) != 0 || target.flags & (cache::SYSTEM | cache::DEAD) != 0 {
-                continue;
-            }
-            let at = source.link_at(r.offset());
-            let w = word(at);
-            let dest = (w & 0xfc00_0000 == 0x1400_0000)
-                .then(|| at.wrapping_add((((w << 6) as i32 >> 6) as i64 * 4) as u64))
-                .or((source.hot_size != 0 && w == 0xd503_201f).then_some(at + 4));
-            let body_entry = target.entry() - cache::CODE_VA;
-            local_edges.push(K1LocalEdge {
-                source_rip: source.rip,
-                target_rip: target.rip,
-                target_local_inbound: target.flags & cache::LOCAL_INBOUND != 0,
-                enters_body: dest.is_some_and(|to| to == body_entry || to == body_entry + 8),
-            });
-        }
-    }
-    if !many_regions && checked_edges.is_empty() && local_edges.is_empty() {
+    if !many_regions && checked_edges.is_empty() {
         None
     } else {
-        Some(K1RegionEvidence { checked_edges, probing_stubs, guarded_targets, local_edges })
+        Some(K1RegionEvidence { checked_edges, probing_stubs, guarded_targets })
     }
 }
 /// Guest RAM was written by the host (only while every vCPU is stopped): each vCPU drops its cached code before it
@@ -2704,15 +2567,9 @@ pub fn block_for_id(area: Area, blocks: &[cache::Block], id: u32) -> Option<cach
     })?;
     blocks.get(n).copied()
 }
-/// The link record `i` (written by the resident's linker).
-pub fn link_record(area: Area, i: usize) -> cache::LinkRecord {
-    area.read_record(cache::LINKS_OFFSET + i * size_of::<cache::LinkRecord>())
-}
-
 /// Self-check of the vCPU's cache after a run (the contract's rule (d), independent of the resident): every link point of
-/// every placed block holds its admitted word (the first word of its RIP move) or `b` to the entry of a placed block
-/// keyed (target, the block's context), and the resident's link records describe exactly the linked ones (a stop patches
-/// no placed word: it runs in the tail, a copy). Returns (link points, linked).
+/// every placed block holds its admitted words (no link is made until U3; a stop patches no placed word: it runs in the
+/// tail, a copy), every guard stub is its record's, and the probes are pointed right. Returns (link points, linked).
 pub fn check_links(area: Area) -> Result<(u64, u64)> {
     let is_store = area.store.is_some();
     let word = |offset: u64| read_cache_word(area, offset);
@@ -2724,43 +2581,20 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
         id_to_index.insert(id, n);
     }
     let control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
-    let slot_contexts = control.slot_contexts;
     let state: State = area.read_record(exec::STATE_OFFSET);
-    // Each block's entry (the first in placement order, as a scan would find it).
-    let mut entries_map = HashMap::new();
-    for (i, t) in blocks.iter().enumerate().filter(|(_, t)| t.flags & (cache::SYSTEM | cache::INSTANCE) == 0) {
-        entries_map.entry(t.entry() - cache::CODE_VA).or_insert(i);
-    }
-    // Frame-keyed plan 8.2: a link from another page into a guarded block enters its guard stub (no x87 run-test skip: review
-    // S1), and each guarded block's stub is the one its record makes (review S4: the host recomputes it).
-    let mut stubs = HashMap::new();
-    for (i, t) in blocks.iter().enumerate().filter(|(_, t)| t.flags & cache::GUARDED != 0 && t.flags & cache::DEAD == 0) {
+    // Frame-keyed plan 8.2: each guarded block's stub is the one its record makes (review S4: the host recomputes it).
+    for t in blocks.iter().filter(|t| t.flags & cache::GUARDED != 0 && t.flags & cache::DEAD == 0) {
         let at = u64::from(t.code) - u64::from(cache::GUARD_LEAD);
         let want = cache::guard_words(at, t.entry() - cache::CODE_VA, t.rip, t.source_gpa[0], control.guest_state_va);
         if (0..12).any(|k| word(at + 4 * k as u64) != want[k]) {
             return Err(format!("the guard stub of the block at {:#x} is not its record's", t.rip));
         }
-        stubs.insert(at, i);
     }
-    let is_local = |target: &cache::Block, source: &cache::Block| {
-        let pages = |b: &cache::Block| {
-            [(b.rip >> 12, b.source_gpa[0]), ((b.rip >> 12).wrapping_add(1), b.source_gpa[1])]
-        };
-        pages(target)
-            .iter()
-            .all(|&(p, g)| g == u64::MAX || pages(source).contains(&(p, g)))
-    };
-    let mut linked = HashMap::new();
     let mut points = 0;
-    // PIC study stage 3: an instance's link points are its translation's (which holds the words); the dispatcher slots.
-    for (b_idx, b) in blocks
-        .iter()
-        .enumerate()
-        .filter(|(_, b)| b.flags & (cache::INSTANCE | cache::SYSTEM) == 0)
-    {
-        let src_id = record_ids[b_idx];
-        // Hot/cold layout: a split block's links patch its trampolines (below, as link points); its computed exit's
-        // trampoline is `b` where the exit's `b` goes, and its exit words in its code stay as admitted.
+    // No link is made (U3 builds links in shared code): every link point holds its admitted words, the first word of its
+    // RIP move and the `svc #LINK` after it. PIC study stage 3: an instance's link points are its translation's.
+    for b in blocks.iter().filter(|b| b.flags & (cache::INSTANCE | cache::SYSTEM) == 0) {
+        // Hot/cold layout: a split block's trampolines stand for its exit words as admitted.
         for (from, at) in b.trampolines() {
             let point = b.links.iter().find(|p| p.offset != 0 && u64::from(b.code) + u64::from(p.offset) == from);
             let ok = match point {
@@ -2773,112 +2607,23 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
         }
         for p in b.links.iter().filter(|p| p.offset != 0) {
             points += 1;
-            let at = b.link_at(p.offset);
-            let w = word(at);
-            let bad = || {
-                format!(
-                    "link point {:#x} of the block at {:#x}: word {w:#010x}",
-                    p.offset, b.rip
-                )
-            };
-            // (A trampoline linked to the block right after it: `nop`.)
-            let branch = |at: u64, w: u32| {
-                (w & 0xfc00_0000 == 0x1400_0000)
-                    .then(|| at.wrapping_add((((w << 6) as i32 >> 6) as i64 * 4) as u64))
-                    .or((b.hot_size != 0 && w == 0xd503_201f).then_some(at + 4))
-            };
-            if w == b.admitted_at(p) {
-                // Its `svc` word: as admitted, or a checked link's `b`.
-                let svc = u64::from(b.code)
-                    + natemu_abi::pic::svc_slot(|o| word(u64::from(b.code) + o), p);
-                let w = word(svc);
-                if is_store {
-                    // No link is made in the store yet (U3 builds them): every literal exit is `svc #LINK` as admitted.
-                    if w != natemu_abi::pic::SVC_LINK {
-                        return Err(format!(
-                            "store exit patched at {:#x} of block at {:#x}: word {w:#010x} (expected SVC_LINK)",
-                            p.offset, b.rip
-                        ));
-                    }
-                    continue;
-                } else if w == natemu_abi::pic::SVC_LINK {
-                    continue;
-                }
-                // A checked link: `b` to an active dispatcher slot for the source block's context in its region.
-                let slot = |to: u64| {
-                    cache::checked_slot_valid(svc, to, &slot_contexts, b.context)
-                };
-                if !branch(svc, w).is_some_and(slot) {
-                    let hdr_epoch = area.store.map_or(0, |s| {
-                        area.memory
-                            .read_record::<cache::store::Header>(
-                                area.store_offset + s.lookup_at() as usize,
-                            )
-                            .epoch
-                    });
-                    return Err(format!(
-                        "{} (svc={svc:#x} sw={w:#010x} to={:?} ctx={:#x} store={is_store} hdr_epoch={hdr_epoch} fl={})",
-                        bad(),
-                        branch(svc, w),
-                        b.context,
-                        control.flushes,
-                    ));
-                }
-                linked.insert((src_id, (svc - u64::from(b.code)) as u32), (cache::CHECKED, false));
-                continue;
-            }
-            if is_store {
+            let w = word(b.link_at(p.offset));
+            if w != b.admitted_at(p) {
                 return Err(format!(
-                    "store link point patched at {:#x} of block at {:#x}: word {w:#010x} (expected {:#010x})",
-                    p.offset, b.rip, b.admitted_at(p)
+                    "link point patched at {:#x} of block at {:#x}: word {w:#010x} (expected {:#010x})",
+                    p.offset,
+                    b.rip,
+                    b.admitted_at(p)
                 ));
             }
-            // Its first word: `b` to a block's body. From absolute code, an absolute block keyed (target, context); from
-            // shared code, a shared translation of the frame it starts on, at the target's page offset (local).
-            let pic = |t: &cache::Block| t.flags & cache::PIC != 0;
-            let fits = |t: &cache::Block| {
-                t.context == b.context
-                    && if pic(b) {
-                        pic(t)
-                            && t.source_gpa[0] == b.source_gpa[0]
-                            && p.target >> 12 == b.rip >> 12
-                            && t.rip & 0xfff == p.target & 0xfff
-                    } else {
-                        !pic(t) && t.rip == p.target
-                    }
-            };
-            // M2 task 4, the second entry: between two blocks that begin with the test for an open x87 run the link goes
-            // behind the target's test (its two words; the resident's `link_entry`), and between no others.
-            let run_tested =
-                |t: &cache::Block| t.code_size != 0 && exec::run_test_end(|o| word(u64::from(t.code) + o), u64::from(t.code_size)).is_some();
-            let target = branch(at, w)
-                .filter(|&to| cache::region(to) == cache::region(at))
-                .and_then(|to| {
-                entries_map
-                    .get(&to)
-                    .copied()
-                    .filter(|&t| !(run_tested(b) && run_tested(&blocks[t])))
-                    .or_else(|| {
-                        entries_map
-                            .get(&to.wrapping_sub(8))
-                            .copied()
-                            .filter(|&t| run_tested(b) && run_tested(&blocks[t]))
-                    })
-                    .map(|t| (t, false))
-                    // (A guarded target's stub: only from absolute code that is not local, when D3 is off; under D3 we still
-                    // match it here so the link-record check below reports the exact guard-stub violation.)
-                    .or_else(|| {
-                        stubs
-                            .get(&to)
-                            .copied()
-                            .filter(|&t| !pic(b) && !is_local(&blocks[t], b))
-                            .map(|t| (t, true))
-                    })
-            });
-            match target {
-                Some((t, is_stub)) if fits(&blocks[t]) => linked.insert((src_id, p.offset), (record_ids[t], is_stub)),
-                _ => return Err(bad()),
-            };
+            let svc = u64::from(b.code) + natemu_abi::pic::svc_slot(|o| word(u64::from(b.code) + o), p);
+            let w = word(svc);
+            if w != natemu_abi::pic::SVC_LINK {
+                return Err(format!(
+                    "exit patched at {:#x} of block at {:#x}: word {w:#010x} (expected SVC_LINK)",
+                    p.offset, b.rip
+                ));
+            }
         }
     }
     // M2 task 4: the one word of a block's code the resident changes besides its link points: the return of the run's end
@@ -2948,201 +2693,7 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
         }
     }
     if is_store {
-        if control.links != 0
-            || control.links_susp != 0
-            || control.links_cr3 != 0
-            || control.links_tlb != 0
-            || control.links_local != 0
-            || control.links_guarded != 0
-            || control.links_plain_low_cr3 != 0
-            || control.suspended != 0
-            || control.relinked != 0
-        {
-            return Err(format!(
-                "store link audit failed: links={}, susp={}, cr3={}, tlb={}, local={}, guarded={}, plain_low_cr3={}, suspended={}, relinked={}",
-                control.links,
-                control.links_susp,
-                control.links_cr3,
-                control.links_tlb,
-                control.links_local,
-                control.links_guarded,
-                control.links_plain_low_cr3,
-                control.suspended,
-                control.relinked,
-            ));
-        }
         return Ok((points, 0));
-    }
-    let records: Vec<cache::LinkRecord> = (0..control.links as usize)
-        .map(|i| link_record(area, i))
-        .collect();
-    if control.links_susp != 0
-        || control.links_cr3 != 0
-        || control.links_tlb != 0
-        || control.links_local > control.links
-        || control.links_guarded != 0
-        || control.links_plain_low_cr3 != 0
-        || control.suspended != 0
-        || control.relinked != 0
-    {
-        return Err(format!(
-            "D3 link audit failed: susp={}, cr3={}, tlb={}, local={}, links={}, guarded={}, plain_low_cr3={}, suspended={}, relinked={}",
-            control.links_susp,
-            control.links_cr3,
-            control.links_tlb,
-            control.links_local,
-            control.links,
-            control.links_guarded,
-            control.links_plain_low_cr3,
-            control.suspended,
-            control.relinked,
-        ));
-    }
-    let live = &records[..];
-    // Each record also holds the patched word as admitted: the point's first word, or (checked) `svc #LINK`.
-    let described = live.iter().all(|r| {
-        let Some(&src_idx) = id_to_index.get(&r.source) else {
-            return false;
-        };
-        let b = &blocks[src_idx];
-        let checked = r.target & cache::CHECKED != 0;
-        let svc = |p: &exec::LinkPoint| {
-            natemu_abi::pic::svc_slot(|o| word(u64::from(b.code) + o), p) == u64::from(r.offset())
-        };
-        // (The point its record names: `Block::links[r.point()]`.)
-        let point = b.links.get(r.point()).filter(|p| {
-            p.offset != 0
-                && if checked {
-                    svc(p)
-                } else {
-                    p.offset == r.offset()
-                }
-        });
-        linked.get(&(r.source, r.offset())).map(|&(t, _)| t) == Some(r.target)
-            && point.is_some_and(|p| {
-                r.original
-                    == if checked {
-                        natemu_abi::pic::SVC_LINK
-                    } else {
-                        b.admitted_at(p)
-                    }
-            })
-    });
-    if !described || live.len() != linked.len() {
-        return Err(format!(
-            "{} live link records for {} linked points",
-            live.len(),
-            linked.len()
-        ));
-    }
-    // The inbound lists: each block's chain holds exactly the records naming it (checked ones on none), doubly linked.
-    let mut on_lists = 0;
-    for (n, b) in blocks.iter().enumerate() {
-        let tgt_id = record_ids[n];
-        let (mut at, mut prev) = (b.inbound, 0);
-        while at != 0 {
-            let r = records
-                .get(at as usize - 1)
-                .filter(|r| {
-                    r.target == tgt_id && r.prev_in == prev && on_lists <= records.len()
-                })
-                .ok_or_else(|| format!("block {n}'s inbound list is broken at record {}", at - 1))?;
-            (prev, at, on_lists) = (at, r.next_in, on_lists + 1);
-        }
-    }
-    for (i, r) in records.iter().enumerate() {
-        if r.target & cache::CHECKED != 0 {
-            if r.target != cache::CHECKED || (i as u64) < control.links_local {
-                return Err(format!(
-                    "checked record {i} invalid (target={:#x}, links_local={})",
-                    r.target, control.links_local
-                ));
-            }
-            continue;
-        }
-        if (i as u64) >= control.links_local {
-            return Err(format!(
-                "unchecked record {i} lies at or after links_local {}",
-                control.links_local
-            ));
-        }
-        let Some(&t_idx) = id_to_index.get(&r.target) else {
-            return Err(format!("record {i} names invalid target id {}", r.target));
-        };
-        let t = &blocks[t_idx];
-        if t.flags & cache::LOCAL_INBOUND == 0 {
-            return Err(format!(
-                "local record {i} into block at {:#x} missing LOCAL_INBOUND (flags {:#x})",
-                t.rip, t.flags
-            ));
-        }
-        if let Some(&src_idx) = id_to_index.get(&r.source) {
-            let source = &blocks[src_idx];
-            let is_stub = linked.get(&(r.source, r.offset())).is_some_and(|&(_, stub)| stub);
-            if is_stub {
-                return Err(format!(
-                    "D3 link record {i} from {:#x} enters a guard stub",
-                    source.rip
-                ));
-            }
-            if cache::region(u64::from(t.code)) != cache::region(u64::from(source.code)) {
-                return Err(format!(
-                    "D3 local record {i} crosses code regions ({:#x} -> {:#x})",
-                    source.rip, t.rip
-                ));
-            }
-            if source.flags & cache::PIC != 0 {
-                let same_frames = t.source_gpa[0] == source.source_gpa[0]
-                    && (t.source_gpa[1] == u64::MAX
-                        || t.source_gpa[1] == source.source_gpa[1]);
-                if t.flags & cache::TRANSLATION == 0 || !same_frames {
-                    return Err(format!(
-                        "D3 PIC local record {i} from {:#x} targets invalid block at {:#x} (flags {:#x})",
-                        source.rip, t.rip, t.flags
-                    ));
-                }
-            } else if t.flags & (cache::INSTANCE | cache::TRANSLATION) != 0
-                || !is_local(t, source)
-            {
-                return Err(format!(
-                    "D3 non-PIC local record {i} from {:#x} targets invalid block at {:#x} (flags {:#x})",
-                    source.rip, t.rip, t.flags
-                ));
-            }
-        }
-    }
-    let unchecked = records.iter().filter(|r| r.target & cache::CHECKED == 0).count();
-    if on_lists != unchecked {
-        return Err(format!(
-            "{on_lists} records on inbound lists, {unchecked} unchecked links"
-        ));
-    }
-    // A dead block has no link into or out of it (its death undid them): no record names one.
-    let dead = |id: u32| {
-        id_to_index
-            .get(&id)
-            .is_none_or(|&idx| blocks[idx].flags & cache::DEAD != 0)
-    };
-    if let Some(i) = records.iter().position(|r| {
-        dead(r.source) || r.target & cache::CHECKED == 0 && dead(r.target)
-    }) {
-        return Err(format!("record {i} names a dead block"));
-    }
-    // The outbound slots: each block's slot k names a live record of its point k (checked ones too) or none, and every live record
-    // is named by its source's slot.
-    let mut named = 0;
-    for (n, b) in blocks.iter().enumerate() {
-        let src_id = record_ids[n];
-        for (k, &slot) in b.out.iter().enumerate().filter(|&(_, &s)| s != 0) {
-            records
-                .get(slot as usize - 1)
-                .filter(|r| r.source == src_id && r.point() == k)
-                .ok_or_else(|| format!("block {n}'s outbound slot {k} is broken at record {}", slot - 1))?;
-            named += 1;
-        }
-    }
-    if named != live.len() {
-        return Err(format!("{named} records in outbound slots, {} live links", live.len()));
     }
     // S3: private L1 filter & L1_OWNERS consistency audit.
     const FILTER_WORDS: usize = cache::L1_FILTER_BYTES / 8;
@@ -3268,7 +2819,7 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
             }
         }
     }
-    Ok((points, linked.len() as u64))
+    Ok((points, 0))
 }
 
 /// Why execution stopped.
@@ -4965,8 +4516,6 @@ pub struct Compiler {
     /// PIC study stage 2: the resident's [`cache::Control::pic`] ([`cache::PIC_USER`] by default; the program driver's
     /// [`cache::PIC_ALL`]); `NATEMU_PIC=off|user|user64|all` overrides it (`user64`: 32-bit code not shared, copied).
     pub pic: u64,
-    /// PIC study: [`cache::Control::pic_check_local`] (the program driver's code-shape runs: local links under the check).
-    pub pic_check_local: bool,
     /// How long one request may wait for the server's whole reply (the first one includes the server's start); then the
     /// server is killed and the run fails with a host error ([`COMPILE_DEADLINE`] by default).
     pub deadline: Duration,
@@ -5213,7 +4762,6 @@ impl Compiler {
             fault_around: natemu_abi::fault_around::DEFAULT_WINDOW,
             inline_gather: true,
             pic: cache::PIC_USER,
-            pic_check_local: false,
             deadline: COMPILE_DEADLINE,
             slowest: Duration::ZERO,
             shape: false,
@@ -6366,20 +5914,6 @@ pub struct Requests {
     pub interpreted: u64,
 }
 
-/// `NATEMU_LINK_CAP`: the link record area's capacity ([`cache::Control::link_cap`]), a test hook for K1's `link-full`.
-/// Unset: 0 (the resident then uses [`cache::MAX_LINKS`]); otherwise a number within
-/// [`cache::MIN_LINK_CAP`]..=[`cache::MAX_LINKS`] (an environment variable is input: nothing else reaches the resident).
-fn link_cap_from(var: Option<&str>) -> Result<u64> {
-    let Some(v) = var else { return Ok(0) };
-    match v.parse::<usize>() {
-        Ok(n) if (cache::MIN_LINK_CAP..=cache::MAX_LINKS).contains(&n) => Ok(n as u64),
-        _ => Err(format!(
-            "NATEMU_LINK_CAP={v}: {} to {}",
-            cache::MIN_LINK_CAP,
-            cache::MAX_LINKS
-        )),
-    }
-}
 /// `NATEMU_REGION_CAP`: the code bytes placed in each region of the code area ([`cache::Control::region_cap`]), a test hook
 /// for K1's `regions` (a small program then places blocks in several regions). Unset: 0 (regions are filled whole);
 /// otherwise a multiple of 16 from [`cache::MIN_REGION_CAP`] up to a region's size.
@@ -6594,10 +6128,6 @@ pub fn run(
         Err(_) => compiler.pic,
     };
     area.write_record(control + std::mem::offset_of!(cache::Control, pic), pic);
-    area.write_record(
-        control + std::mem::offset_of!(cache::Control, pic_check_local),
-        u64::from(compiler.pic_check_local),
-    );
     // PIC study stage 2 tests (`cache::Control::pic_test`).
     let test = match std::env::var("NATEMU_PIC_TEST").as_deref() {
         Err(_) | Ok("") => 0,
@@ -6608,7 +6138,6 @@ pub fn run(
         Ok("forge") => cache::PIC_TEST_FORGE,
         Ok("forge-noncanonical") => cache::PIC_TEST_FORGE_NONCANONICAL,
         Ok("forge-half") => cache::PIC_TEST_FORGE_HALF,
-        Ok("nolocal") => cache::PIC_TEST_NOLOCAL,
         Ok(other) => {
             return Err(format!(
                 "NATEMU_PIC_TEST={other}: and, str, body, svc, forge, forge-noncanonical or forge-half"
@@ -6639,41 +6168,6 @@ pub fn run(
         control + std::mem::offset_of!(cache::Control, reuse_fences),
         fences,
     );
-    // K1 `link-full`: a smaller link record area (`NATEMU_LINK_CAP`; unset: the full `cache::MAX_LINKS`).
-    let var = match std::env::var("NATEMU_LINK_CAP") {
-        Ok(v) => Some(v),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(e) => return Err(format!("NATEMU_LINK_CAP: {e}")),
-    };
-    let cap = link_cap_from(var.as_deref())?;
-    if let Some(v) = &var {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| eprintln!("natemu: NATEMU_LINK_CAP={v}: link record area capacity reduced (test hook)"));
-    }
-    area.write_record(control + std::mem::offset_of!(cache::Control, link_cap), cap);
-    let store_regions: u64 = area.read_record(control + std::mem::offset_of!(cache::Control, store_regions));
-    // Frame-keyed plan step 1c: every link that is not local is checked by default; `NATEMU_LINK_FORM=plain` (a debug key)
-    // makes them plain again, undone at TLB events and relinked.
-    // Step 1d: by default only links into non-global blocks are checked; `NATEMU_LINK_FORM=checked` checks every link that
-    // is not local (step 1c's form), `plain` none.
-    let link_form_var = match std::env::var("NATEMU_LINK_FORM") {
-        Ok(v) => Some(v),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(e) => return Err(format!("NATEMU_LINK_FORM: {e}")),
-    };
-    let plain = validate_link_form(link_form_var.as_deref(), store_regions)?;
-    if plain != 0 {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| eprintln!("natemu: NATEMU_LINK_FORM set: link forms changed (debug key)"));
-    }
-    area.write_record(control + std::mem::offset_of!(cache::Control, link_form_plain), plain);
-    let low_cr3_off = match std::env::var("NATEMU_LOW_CR3").as_deref() {
-        Ok("off") => 1u64,
-        Ok("on") | Ok("") | Err(std::env::VarError::NotPresent) => 0,
-        Ok(other) => return Err(format!("NATEMU_LOW_CR3={other}: on or off")),
-        Err(e) => return Err(format!("NATEMU_LOW_CR3: {e}")),
-    };
-    area.write_record(control + std::mem::offset_of!(cache::Control, low_cr3_off), low_cr3_off);
     // K1 `regions`: each region of the code area takes only so much code (`NATEMU_REGION_CAP`; unset: all of it).
     let var = match std::env::var("NATEMU_REGION_CAP") {
         Ok(v) => Some(v),
@@ -6686,6 +6180,7 @@ pub fn run(
         SAID.call_once(|| eprintln!("natemu: NATEMU_REGION_CAP={v}: code placed per region reduced (test hook)"));
     }
     area.write_record(control + std::mem::offset_of!(cache::Control, region_cap), cap);
+    let store_regions: u64 = area.read_record(control + std::mem::offset_of!(cache::Control, store_regions));
     // K1 `store`: the store's test hook (`NATEMU_STORE_TEST=1`; unset or 0: off), `Control::store_test`.
     let test = match std::env::var("NATEMU_STORE_TEST") {
         Ok(v) => validate_store_test(Some(v.as_str()), store_regions, stop_test)?,
@@ -7401,19 +6896,6 @@ mod tests {
     use super::*;
     use crate::publisher::Published;
     #[test]
-    fn link_cap_env_is_validated() {
-        assert_eq!(link_cap_from(None), Ok(0));
-        assert_eq!(link_cap_from(Some("16384")), Ok(16384));
-        assert_eq!(
-            link_cap_from(Some(&cache::MAX_LINKS.to_string())),
-            Ok(cache::MAX_LINKS as u64)
-        );
-        let over = (cache::MAX_LINKS + 1).to_string();
-        for bad in ["", "0", "-1", "x", "4095", &over, "99999999999999999999"] {
-            assert!(link_cap_from(Some(bad)).is_err(), "{bad}");
-        }
-    }
-    #[test]
     fn mapping_frames_excludes_unused_second_page() {
         assert_eq!(mapping_frames(0x1ff0, 16, [0x1000, 0x2000]), [0x1000, u64::MAX]);
         assert_eq!(mapping_frames(0x1ff0, 17, [0x1000, 0x2000]), [0x1000, 0x2000]);
@@ -7498,7 +6980,7 @@ mod tests {
             })
             .collect();
         format!(
-            "{{\"cr3_loads\":{},\"global_flushes\":{},\"invlpgs\":{},\"revalidated\":{},\"remapped\":{},\"capacity_flushes\":{},\"killed\":{},\"unvalidated\":{},\"tlb_us\":{},\"invlpg_us\":{},\"page_faults\":{},\"page_fault_us\":{},\"scanned\":{},\"memory_types\":{{{}}},\"uncached\":{{\"steps\":{},\"resident\":{}}},\"l1_switches\":{},\"l1_clears\":{},\"flushes\":{},\"flush_us\":{},\"full\":{:?},\"used\":[{},{},{}],\"peak\":{:?},\"capacity\":[{},{},{}],\"reclaims\":[{},{}],\"reuse\":{{\"copies\":{},\"refused\":{:?},\"checks\":{}}},\"slot_writes\":{},\"kept_resets\":{},\"l1_counts\":{:?},\"dispatch_misses\":0,\"systems\":{{\"kinds\":{{{}}},\"from\":{{{}}},\"chained\":{},\"declined\":{{{}}}}},\"pic\":{:?},\"pic_transitions\":{:?}}}",
+            "{{\"cr3_loads\":{},\"global_flushes\":{},\"invlpgs\":{},\"revalidated\":{},\"remapped\":{},\"capacity_flushes\":{},\"killed\":{},\"unvalidated\":{},\"tlb_us\":{},\"invlpg_us\":{},\"page_faults\":{},\"page_fault_us\":{},\"scanned\":{},\"memory_types\":{{{}}},\"uncached\":{{\"steps\":{},\"resident\":{}}},\"l1_switches\":{},\"l1_clears\":{},\"flushes\":{},\"flush_us\":{},\"full\":{:?},\"used\":[{},{},{}],\"peak\":{:?},\"capacity\":[{},{},{}],\"reuse\":{{\"copies\":{},\"refused\":{:?},\"checks\":{}}},\"slot_writes\":{},\"kept_resets\":{},\"l1_counts\":{:?},\"dispatch_misses\":0,\"systems\":{{\"kinds\":{{{}}},\"from\":{{{}}},\"chained\":{},\"declined\":{{{}}}}},\"pic\":{:?},\"pic_transitions\":{:?}}}",
             c.cr3_loads,
             c.global_flushes,
             c.invlpgs,
@@ -7531,8 +7013,6 @@ mod tests {
             c.code_bytes,
             cache::META_BYTES,
             cache::MAX_BLOCKS,
-            c.reclaims,
-            c.reclaimed,
             c.reuse_copies,
             c.reuse_refused,
             c.reuse_checks,
@@ -7670,8 +7150,6 @@ mod tests {
             &mut c.meta_used,
             &mut c.blocks,
             &mut c.code_bytes,
-            &mut c.reclaims,
-            &mut c.reclaimed,
             &mut c.reuse_copies,
             &mut c.reuse_checks,
             &mut c.slot_writes,
@@ -13974,19 +13452,6 @@ mod tests {
     }
 
     #[test]
-    fn validate_link_form_rejects_plain_unconditionally() {
-        assert_eq!(validate_link_form(None, 0), Ok(0));
-        assert_eq!(validate_link_form(Some(""), 2), Ok(0));
-        assert_eq!(validate_link_form(Some("checked"), 0), Ok(2));
-        assert_eq!(validate_link_form(Some("checked"), 2), Ok(2));
-        for regions in [0, 1] {
-            let err = validate_link_form(Some("plain"), regions).unwrap_err();
-            assert!(err.contains("retired in S3"), "regions={regions}: {err}");
-        }
-        assert!(validate_link_form(Some("bogus"), 0).is_err());
-    }
-
-    #[test]
     fn store_off_hook_disables_store_layout() {
         assert_eq!(store_off_from(None), Ok(false));
         assert_eq!(store_off_from(Some("")), Ok(false));
@@ -14010,7 +13475,7 @@ mod tests {
     }
 
     #[test]
-    fn checked_slot_valid_and_check_links_d3_audit() {
+    fn checked_slot_valid_names_only_the_contexts_slot() {
         let mut slot_contexts = [cache::NO_CONTEXT; cache::DISPATCH_SLOTS];
         slot_contexts[1] = 3;
         slot_contexts[2] = 7;
@@ -14028,184 +13493,6 @@ mod tests {
             3
         ));
 
-        let code_end = cache::row_end(cache::CODE_BYTES);
-        let memory = Memory::with_size(exec::BACKING_BYTES + cache::backing_bytes(code_end)).unwrap();
-        let area = Area {
-            memory: &memory,
-            vcpu: 0,
-            vcpus: 1,
-            epoch: 0,
-            base: 0,
-            ram: unsafe { GuestRam::new(0, 0, 0) },
-            store: None,
-            store_offset: 0,
-        };
-        let mut control: cache::Control = unsafe { core::mem::zeroed() };
-        control.code_bytes = code_end;
-        control.store_regions = 1;
-        control.blocks = 2;
-        control.epoch = 1;
-        control.slot_contexts = slot_contexts;
-        control.guest_state_va = exec::GUEST_STATE_SLOT.start;
-
-        let b_branch = |from: u64, to: u64| -> u32 {
-            0x1400_0000 | ((((to.wrapping_sub(from) as i64) >> 2) as u32) & 0x03ff_ffff)
-        };
-        let meta0 = cache::FIRST_RECORD_OFFSET as u32;
-        let meta1 = meta0 + 1024;
-        let id0 = meta0 >> 4;
-        let id1 = meta1 >> 4;
-        let code0 = cache::HEAD_BYTES as u32;
-        let code1 = code0 + 0x200;
-
-        let mut b0 = test_block(0x1000, 0x1_0000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
-        b0.code = code0;
-        b0.code_size = 32;
-        b0.links[0] = exec::LinkPoint {
-            offset: 8,
-            target: 0x2000,
-            word: 0xd280_0000,
-        };
-        b0.out[0] = 1;
-
-        let mut b1 = test_block(0x2000, 0x2_0000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
-        b1.code = code1;
-        b1.code_size = 16;
-
-        area.write_record(cache::LOOKUP_OFFSET + cache::INDEX, meta0);
-        area.write_record(cache::LOOKUP_OFFSET + cache::INDEX + 4, meta1);
-
-        for i in 0..exec::probe::THUNKS as u32 {
-            let at = exec::probe::offset(i);
-            for (k, &w) in exec::probe::words(i).iter().enumerate() {
-                area.write_record(cache::code_at(at + 4 * k as u64), w);
-            }
-        }
-        let svc_off = u64::from(code0) + 12;
-        area.write_record(cache::code_at(u64::from(code0) + 8), 0xd280_0000u32);
-        area.write_record(cache::code_at(svc_off), b_branch(svc_off, slot1));
-
-        // 1) Valid D3 checked link targeting active slot 1 for context 3 succeeds.
-        control.links = 1;
-        control.links_local = 0;
-        area.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, control);
-        area.write_record(cache::META_OFFSET + meta0 as usize, b0);
-        area.write_record(cache::META_OFFSET + meta1 as usize, b1);
-        area.write_record(
-            cache::LINKS_OFFSET,
-            cache::LinkRecord {
-                source: id0,
-                offset_point: cache::LinkRecord::pack(12, 0),
-                original: natemu_abi::pic::SVC_LINK,
-                target: cache::CHECKED,
-                prev_in: 0,
-                next_in: 0,
-            },
-        );
-        assert_eq!(check_links(area), Ok((1, 1)));
-
-        // 2) Wrong-context slot 2 must fail D3 audit.
-        area.write_record(cache::code_at(svc_off), b_branch(svc_off, slot2));
-        assert!(check_links(area).is_err());
-
-        // 3) Interior offset inside slot 1 must fail D3 audit.
-        area.write_record(cache::code_at(svc_off), b_branch(svc_off, slot1 + 4));
-        assert!(check_links(area).is_err());
-
-        // 4) Valid same-page local link under D3 succeeds (with proper inbound & outbound links).
-        area.write_record(cache::code_at(svc_off), natemu_abi::pic::SVC_LINK);
-        b0.rip = 0x2000;
-        b0.source_gpa = [0x2_0000, u64::MAX];
-        b0.links[0].target = 0x2080;
-        b0.out[0] = 1;
-        b1.rip = 0x2080;
-        b1.source_gpa = [0x2_0000, u64::MAX];
-        b1.flags = cache::LOCAL_INBOUND;
-        b1.inbound = 1;
-        control.links = 1;
-        control.links_local = 1;
-        area.write_record(
-            cache::code_at(u64::from(code0) + 8),
-            b_branch(u64::from(code0) + 8, b1.entry() - cache::CODE_VA),
-        );
-        area.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, control);
-        area.write_record(cache::META_OFFSET + meta0 as usize, b0);
-        area.write_record(cache::META_OFFSET + meta1 as usize, b1);
-        area.write_record(
-            cache::LINKS_OFFSET,
-            cache::LinkRecord {
-                source: id0,
-                offset_point: cache::LinkRecord::pack(8, 0),
-                original: 0xd280_0000,
-                target: id1,
-                prev_in: 0,
-                next_in: 0,
-            },
-        );
-        assert_eq!(check_links(area), Ok((1, 1)));
-
-        // 5) Forged non-local body link fails D3 audit unconditionally (`store_regions == 1` and `== 0`).
-        b1.rip = 0x3000;
-        b1.source_gpa = [0x3_0000, u64::MAX];
-        b0.links[0].target = 0x3000;
-        area.write_record(cache::META_OFFSET + meta0 as usize, b0);
-        area.write_record(cache::META_OFFSET + meta1 as usize, b1);
-        let d3_body_err = check_links(area).unwrap_err();
-        assert!(
-            d3_body_err.contains("D3 non-PIC local record") && d3_body_err.contains("targets invalid block"),
-            "{d3_body_err}"
-        );
-        control.store_regions = 0;
-        area.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, control);
-        let zero_store_d3_err = check_links(area).unwrap_err();
-        assert!(
-            zero_store_d3_err.contains("D3 non-PIC local record") && zero_store_d3_err.contains("targets invalid block"),
-            "{zero_store_d3_err}"
-        );
-        control.store_regions = 1;
-        area.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, control);
-
-        // 6) Forged guard stub link under D3 fails audit with explicit guard-stub error.
-        b1.flags = cache::GUARDED | cache::LOCAL_INBOUND;
-        let stub_at = u64::from(b1.code) - u64::from(cache::GUARD_LEAD);
-        let words = cache::guard_words(
-            stub_at,
-            b1.entry() - cache::CODE_VA,
-            b1.rip,
-            b1.source_gpa[0],
-            control.guest_state_va,
-        );
-        for (k, &w) in words.iter().enumerate() {
-            area.write_record(cache::code_at(stub_at + 4 * k as u64), w);
-        }
-        area.write_record(
-            cache::code_at(u64::from(code0) + 8),
-            b_branch(u64::from(code0) + 8, b1.guard_entry() - cache::CODE_VA),
-        );
-        area.write_record(cache::META_OFFSET + meta1 as usize, b1);
-        let stub_err = check_links(area).unwrap_err();
-        assert!(
-            stub_err.contains("enters a guard stub"),
-            "{stub_err}"
-        );
-
-        // 7) S3 L1 filter audit rejects dirty L1_GLOBAL_PAGES when CR4.PGE == 0.
-        b0.rip = 0x2000;
-        b0.source_gpa = [0x2_0000, u64::MAX];
-        b0.links[0].target = 0x2080;
-        b1.rip = 0x2080;
-        b1.source_gpa = [0x2_0000, u64::MAX];
-        b1.flags = cache::LOCAL_INBOUND;
-        area.write_record(
-            cache::code_at(u64::from(code0) + 8),
-            b_branch(u64::from(code0) + 8, b1.entry() - cache::CODE_VA),
-        );
-        area.write_record(cache::META_OFFSET + meta0 as usize, b0);
-        area.write_record(cache::META_OFFSET + meta1 as usize, b1);
-        control.l1_global_any = 1;
-        area.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, control);
-        let pge_err = check_links(area).unwrap_err();
-        assert!(pge_err.contains("CR4.PGE == 0"), "{pge_err}");
     }
 
     #[test]
@@ -14283,55 +13570,6 @@ mod tests {
             },
         );
         assert_eq!(post_mut, Ok((None, false)), "post-walk PAGE_GENS mutation inside mapped must reject neighbor");
-    }
-
-    #[test]
-    fn page_gen_rollover_skips_link_check_and_flushes() {
-        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Acquire, SeqCst}};
-        use natemu_abi::shared::Table;
-        use super::runtime_cache_s1::{
-            advance_shared_epoch, drain_pending_with_rollover, gens_live_in,
-            invalidate_page_gen, should_check_no_dead_links,
-        };
-
-        let page_a = 10usize;
-        let page_b = 20usize;
-        let gens: Vec<AtomicU32> = (0..32).map(|_| AtomicU32::new(1)).collect();
-        gens[page_a].store(u32::MAX, SeqCst);
-
-        let block_b = test_block(
-            0x2000,
-            (page_b as u64) << 12,
-            u64::MAX,
-            3,
-            0,
-            [1, 0],
-            cache::BLOCK_READY,
-        );
-        let mut gen_wrapped = 0u64;
-        assert!(gens_live_in(&gens, &block_b, gen_wrapped));
-        assert!(should_check_no_dead_links(true, gen_wrapped));
-
-        // Invalidating page A wraps PAGE_GENS[page_a] to 0 and latches gen_wrapped = 1.
-        invalidate_page_gen(&gens, (page_a as u64) << 12, &mut gen_wrapped);
-        assert_eq!(gens[page_a].load(Acquire), 0);
-        assert_eq!(gen_wrapped, 1);
-
-        // Before finish_invalidations -> flush(s), block_b fails gens_live_in, so cut_with must
-        // skip check_no_dead_links until flush clears all links and resets gen_wrapped.
-        assert!(!gens_live_in(&gens, &block_b, gen_wrapped));
-        assert!(!should_check_no_dead_links(true, gen_wrapped));
-
-        let pending = drain_pending_with_rollover(cache::PAGES, gen_wrapped);
-        assert_ne!(pending & cache::FLUSH, 0);
-
-        let slots: Vec<AtomicU64> = (0..64).map(|_| AtomicU64::new(0)).collect();
-        let table = Table { slots: &slots, epoch: 1, window: 64 };
-        let mut shared_epoch = 1u64;
-        advance_shared_epoch(&table, &mut shared_epoch, &mut gen_wrapped);
-        assert_eq!(shared_epoch, 2);
-        assert_eq!(gen_wrapped, 0);
-        assert!(should_check_no_dead_links(true, gen_wrapped));
     }
 
     #[test]

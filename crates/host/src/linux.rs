@@ -1344,7 +1344,6 @@ impl Prepared {
                     evictions: s.evictions,
                     linker: s.linker,
                     links: s.links,
-                    unlinks: s.unlinks,
                     invalidations: s.invalidations,
                     steps: s.steps,
                     shootdowns: s.shootdowns,
@@ -1381,7 +1380,7 @@ impl Prepared {
         };
         // Perf chunk 14: with the log on, every 5 ms each vCPU's resident time so far by bucket (the current one counted to
         // now; zero without a `perf` resident): `snap NS` and `perf::BUCKETS` ns values per vCPU; then `snapc NS`, its CR3
-        // loads, flushes, faults, link suspensions and relinks and entries per bucket (`Blocks::snap_counts`).
+        // loads, flushes and faults and entries per bucket (`Blocks::snap_counts`).
         let sampling = AtomicBool::new(crate::perf::on());
         // EL0 sampler: its ringing and drain threads end once every vCPU has.
         let sampler_done = AtomicBool::new(false);
@@ -2016,7 +2015,6 @@ struct VcpuState {
     evictions: u64,
     linker: u64,
     links: u64,
-    unlinks: u64,
     invalidations: u64,
     steps: u64,
     shootdowns: u64,
@@ -2063,7 +2061,6 @@ mod report_tests {
             evictions: next(),
             linker: next(),
             links: next(),
-            unlinks: next(),
             invalidations: next(),
             steps: next(),
             shootdowns: next(),
@@ -2089,7 +2086,7 @@ mod report_tests {
             pool: Default::default(),
         };
         let old = format!(
-            "{{\"blocks\":{},\"l2_hits\":{},\"requests\":{},\"retries\":{},\"upgrades\":{},\"evictions\":{},\"linker\":{},\"links\":{},\"unlinks\":{},\"invalidations\":{},\"steps\":{},\"shootdowns\":{},\"systems\":{},\"halts\":{},\"interrupts\":{},\"deliveries\":{},\"stops\":{},\"shadow_resets\":{},\"compiles\":{},\"hits\":{},\"disk_hits\":{},\"relocated\":{},\"relocation_refused\":{},\"relocation_fallbacks\":{},\"reuse_checks\":{},\"hits_by_source\":{:?},\"duplicates\":{},\"lock_wait\":[{},{}],\"recompiled\":[{},{}]}}",
+            "{{\"blocks\":{},\"l2_hits\":{},\"requests\":{},\"retries\":{},\"upgrades\":{},\"evictions\":{},\"linker\":{},\"links\":{},\"invalidations\":{},\"steps\":{},\"shootdowns\":{},\"systems\":{},\"halts\":{},\"interrupts\":{},\"deliveries\":{},\"stops\":{},\"shadow_resets\":{},\"compiles\":{},\"hits\":{},\"disk_hits\":{},\"relocated\":{},\"relocation_refused\":{},\"relocation_fallbacks\":{},\"reuse_checks\":{},\"hits_by_source\":{:?},\"duplicates\":{},\"lock_wait\":[{},{}],\"recompiled\":[{},{}]}}",
             v.blocks,
             v.l2_hits,
             v.requests,
@@ -2098,7 +2095,6 @@ mod report_tests {
             v.evictions,
             v.linker,
             v.links,
-            v.unlinks,
             v.invalidations,
             v.steps,
             v.shootdowns,

@@ -222,14 +222,6 @@ pub const fn drain_pending_with_rollover(pending: u64, gen_wrapped: u64) -> u64 
     }
 }
 
-/// Whether `cut_with` should run `check_no_dead_links` in `link-check` builds: skipped when
-/// `gen_wrapped != 0` because `finish_invalidations` immediately flushes the cache and retires all links.
-#[allow(dead_code)]
-#[inline(always)]
-pub const fn should_check_no_dead_links(dead: bool, gen_wrapped: u64) -> bool {
-    dead && gen_wrapped == 0
-}
-
 /// Probe predicate for `shared::Table::publish`, allowing absolute templates, `TRANSLATION`s, and copies to coexist.
 pub fn publish_probe(new: &Block, cand: &Block, gens: &[AtomicU32], gen_wrapped: u64) -> Probe {
     let st = state_acquire(cand);
