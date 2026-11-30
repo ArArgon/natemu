@@ -496,6 +496,12 @@ reproduction defects block.
   review of U1-U3 together by a model other than their authors.
 - **Done when:** the ladder through rung 8 is clean and the review's substantive findings are fixed.
 
+- **Ladder status** (`u23` @`ebc73ac2`, [stress-u4.md](stress-u4.md)): rung 6 (`x3-stress` 6/6, `l4a-stress` 2/2,
+  `io-campaign` 9/9 including `io-stress-n2`/`-n4`) and rung 7 (stress-ng, all 18 parts at smoke size at 4 vCPUs: 151 of
+  153 stressor runs pass and the 2 others are the listed expected failures; `code1`, `split`, `ipc1` again at
+  `scale=0.25`: all pass) found no shared-store defect. Rented M4 and M2 Max. Rungs 3-5: [ladder-u1.md](ladder-u1.md)
+  and the `u4-fix` work.
+
 ### U5 The iteration loop
 
 - **Work:** one loop that turns a change into numbers and a profile, with everything from framework cases:
