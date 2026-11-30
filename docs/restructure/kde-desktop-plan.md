@@ -590,6 +590,19 @@ reproduction defects block.
   - **no-go:** the counts meet the aim, per-call costs are at `main`'s level, and the rows are still not better. The
     design loses, and the branch is parked with this record.
 
+- **A/B 1: `u6-lookup` @`4a156d7c`** (lookup hit path without `remap_record`, `sys_fast` entering from L1; Mac mini M4,
+  one run each, runs `20261130-044930-af57`, `-045111-64e9`, `-045128-a5e4`, `-045624-bf94` in `~/natemu-u6l`):
+  - against the prototype at `be33f16c`: `guest-hackbench` 4v 10.136 → 8.841 s (-12.8%, ±0.13), `guest-locks` 4v
+    15.327 → 16.792 s (+9.6%; pass 1 +22%, pass 2 -4%: the prototype's `guest-locks` passes spread by about ±0.7 s
+    across its three runs, more than `main`'s ±0.48, so one run does not decide it), `guest-build` 4v 8.134 → 7.763 s,
+    `speedometer-natemu` 2.93 → 3.02;
+  - against `main`: `guest-hackbench` 4v -0.4% (level), `guest-build` 1v +0.7% (within the bar), 4v -6.9%,
+    `speedometer-natemu` 3.02 against the same day's 3.34 (-9.6%), plain desktop boot 1 288.77 → 249.03 s (-13.8%),
+    `app-chromium-1:start` -16.9%, Speedometer in the desktop 2.97 → 4.25 (+42.9%);
+  - against the plain desktop at `385fc86f`: boot 1 240.36 → 249.03 s (+3.6%), `session:idle-ready` +2.3 s. Between the
+    two commits are the review fixes and this change set. Suspect, unmeasured: M3's `dsb ish` before every `eret` (one
+    per resident trip). To be measured in the same build with and without it.
+
 ### U7 Land
 
 - **Work:** section 9's full mutation set; the gate at the exact commit (a mosaic allowed); the scorecard against `main`
