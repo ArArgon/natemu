@@ -1743,6 +1743,8 @@ struct K1Unified {
     links_guarded_sup: u64,
     synced_kicks: u64,
     transfers_checked_far: [u64; 2],
+    links_queued: u64,
+    links_queue_made: u64,
 }
 /// [`cache::Unified`] as the K1 report writes it, on one line.
 pub fn unified_json(u: &cache::Unified) -> String {
@@ -1802,6 +1804,8 @@ impl From<&cache::Unified> for K1Unified {
             links_guarded_sup: u.links_guarded_sup,
             synced_kicks: u.synced_kicks,
             transfers_checked_far: u.transfers_checked_far,
+            links_queued: u.links_queued,
+            links_queue_made: u.links_queue_made,
         }
     }
 }

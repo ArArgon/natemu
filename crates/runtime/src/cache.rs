@@ -854,6 +854,7 @@ pub fn reset() {
     ctlb_clear();
     gtlb_clear();
     control().guard_dead_stub = 0;
+    control().link_queue = [[0; 5]; area::LINK_QUEUE];
     crate::study::clear_all_evicts();
     {
         let c = control();
@@ -4473,6 +4474,54 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
         counted(count::LINKS + pic::Class::AbsoluteToShared as usize);
     }
     Linked::Made(made)
+}
+/// U6 (hypothesis C): [`link`] deferred the exit of `source_id` to `target_id` for `synced`. Kept, to be made at this
+/// vCPU's next linker trips and misses ([`drain_links`]) instead of at this exit's own next trip: a peer that was in
+/// its resident when the target was stamped has usually left it by then, and the exit's next pass is linked.
+pub fn queue_link(source_id: u32, target_id: u32, here: u64, to: u64, generation: u64) {
+    let c = control();
+    let key = u64::from(source_id) | u64::from(target_id) << 32;
+    if c.link_queue.iter().any(|e| e[0] == key && e[1] == here && e[2] == to) {
+        return;
+    }
+    let at = (c.link_queue_next as usize) % area::LINK_QUEUE;
+    c.link_queue[at] = [key, here, to, generation, 0];
+    c.link_queue_next += 1;
+    c.unified.links_queued += 1;
+}
+/// U6: tries the queued links again (the same [`link`], with every check it makes at a linker trip: both blocks live
+/// by generation, the armed count, the limits, `synced`). An entry of another flush generation is dropped (its ids
+/// are that epoch's), as is one tried [`area::LINK_QUEUE_TRIES`] times. The words linked.
+pub fn drain_links(generation: u64) -> u64 {
+    if control().link_queue.iter().all(|e| e[0] == 0) {
+        return 0;
+    }
+    let mut made = 0;
+    for k in 0..area::LINK_QUEUE {
+        let [key, here, to, of, tries] = control().link_queue[k];
+        if key == 0 {
+            continue;
+        }
+        control().link_queue[k][0] = 0;
+        if of != generation {
+            continue;
+        }
+        // (A retry is not another deferral: the counter keeps counting exits that had to wait.)
+        let deferred = control().unified.links_deferred_synced;
+        let r = link(key as u32, (key >> 32) as u32, here, to);
+        control().unified.links_deferred_synced = deferred;
+        match r {
+            Linked::Made(n) => {
+                made += n;
+                control().unified.links_queue_made += 1;
+            }
+            Linked::Deferred if tries + 1 < area::LINK_QUEUE_TRIES => {
+                control().link_queue[k] = [key, here, to, of, tries + 1];
+            }
+            _ => {}
+        }
+    }
+    made
 }
 /// `link-check` builds (rung 2), at every entry from the resident: the record is ready, and a guarded block's stub is
 /// the 16 words its record makes (its page's generation among them).

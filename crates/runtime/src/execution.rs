@@ -1082,6 +1082,8 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
                 halt(&s, stop::BAD_LINK)
             }
         };
+        // U6: the links deferred at earlier trips, before anything of this one changes the cache.
+        s.links += cache::drain_links(s.generation);
         let generation = s.generation;
         // A target killed as it was placed is neither linked to nor entered: its instruction is stepped.
         let Some((target, _target_walked)) = find(&mut s) else {
@@ -1108,8 +1110,11 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
             && !(target.flags & cache::block_by_id(src).flags & cache::STI_FIRST != 0 && s.cpu.rip == here)
         {
             let p = crate::perf::enter(crate::perf::PATCH);
-            if let cache::Linked::Made(n) = cache::link(src, tgt, here, exit) {
-                s.links += n;
+            match cache::link(src, tgt, here, exit) {
+                cache::Linked::Made(n) => s.links += n,
+                // (U6: kept, and made at a later trip of any exit.)
+                cache::Linked::Deferred => cache::queue_link(src, tgt, here, exit, s.generation),
+                _ => {}
             }
             crate::perf::leave(p);
         } else {
@@ -3551,6 +3556,8 @@ unsafe fn missed(frame: &NativeFrame) -> ! {
     bank(&mut s.cpu, frame, frame.nzcv, true);
     completed(&mut s);
     s.cpu.rip = frame.x[0];
+    // U6: the links deferred at earlier trips.
+    s.links += cache::drain_links(s.generation);
     #[cfg(feature = "dispatch-study")]
     cache::count_miss(s.cpu.rip, s.cpu.code_context());
     // PIC study (`pic-count` builds only): the miss by what it needs (no walk: as the dispatcher would have found it).

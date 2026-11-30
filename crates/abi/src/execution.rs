@@ -1176,6 +1176,9 @@ pub mod cache {
     /// (the word says when it was last seen in its resident, not that it left), which is why the bound is long:
     /// `links_checked_by.stuck` counts the exits it costs.
     pub const SYNCED_STUCK_TICKS: u64 = 2_400_000;
+    /// U6: the deferred links a vCPU keeps ([`Control::link_queue`]), and how many later trips each is tried at.
+    pub const LINK_QUEUE: usize = 8;
+    pub const LINK_QUEUE_TRIES: u64 = 16;
     pub const CTLB_ITEM: u32 = 0xffff;
     /// U6: the same for a slot of the global-page code TLB ([`GTLB`]).
     pub const GTLB_ITEM: u32 = 0xfffe;
@@ -1978,6 +1981,11 @@ pub mod cache {
         /// U6: per vCPU, the `synced` value it had when this vCPU last kicked it for being behind a stamp (one kick
         /// for each stay of a peer in generated code, [`SYNCED_KICK_TICKS`]).
         pub synced_kicked: [u64; MAX_VCPUS],
+        /// U6 (hypothesis C): the direct links this vCPU deferred for `synced` and has not made yet, each `[source id |
+        /// target id << 32 (0: free), the address the source ran at, the exit's RIP, the flush generation, tries]`:
+        /// made at its next linker trip or miss, whichever exit that is ([`LINK_QUEUE`] of them, the oldest replaced).
+        pub link_queue: [[u64; 5]; LINK_QUEUE],
+        pub link_queue_next: u64,
         /// U6: and the counter at that kick ([`SYNCED_STUCK_TICKS`] counts from it).
         pub synced_kick_at: [u64; MAX_VCPUS],
         pub r3_linker_traps: u64,
@@ -2179,6 +2187,9 @@ pub mod cache {
         /// U6: the sampled checked transfers that leave an absolute source for a guarded block its L1 holds (a link
         /// that would be guarded but for `b` reach), `[supervisor, user]`.
         pub transfers_checked_far: [u64; 2],
+        /// U6: deferred links queued, and those made from the queue at a later trip.
+        pub links_queued: u64,
+        pub links_queue_made: u64,
     }
     pub mod unified {
         /// [`super::Unified::link_none`]'s causes: the boundary moved before the link (a system instruction ran, an
