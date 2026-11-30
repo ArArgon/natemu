@@ -1543,6 +1543,29 @@ pub fn lookup(
     Ok(Some((b, matched_walked)))
 }
 
+/// U6 ([`Control::sys_current`]): the stamps a system-call decode's entry carries, as they are now.
+fn sys_current_stamps(global: bool, generation: u64) -> [u64; 4] {
+    let c = control();
+    [if global { c.global_epoch } else { c.epoch }, c.invlpg_serial, c.drain_serial, generation]
+}
+/// U6: the system-call decode `sys_fast` validated for (`rip`, `context`) and may use again with no lookup: nothing
+/// since has flushed the cache (`generation`, the vCPU's), loaded CR3 (a non-global decode), invalidated a page or
+/// drained an invalidation of this vCPU. The caller still declines on a posted invalidation or a barrier
+/// ([`pending_or_barrier`]), as it does after a lookup.
+pub fn sys_current(rip: u64, context: u64, generation: u64) -> Option<&'static Block> {
+    let e = control().sys_current[area::sys_current_slot(rip)];
+    if e[2] == 0 || e[0] != rip || e[1] != context || e[4..8] != sys_current_stamps(e[3] != 0, generation) {
+        return None;
+    }
+    Some(block_by_id(e[2] as u32))
+}
+/// U6: `b`, the decode at (`rip`, `context`) that a lookup just found and `admit` admitted, fetched through a global
+/// leaf or not, is remembered for [`sys_current`].
+pub fn sys_current_note(rip: u64, context: u64, b: &Block, global: bool, generation: u64) {
+    let stamps = sys_current_stamps(global, generation);
+    control().sys_current[area::sys_current_slot(rip)] =
+        [rip, context, u64::from(id_of(b)), u64::from(global), stamps[0], stamps[1], stamps[2], stamps[3]];
+}
 /// U6: the block the dispatcher's L1 holds for `rip` in the current table (the one [`select_l1`] just chose for
 /// `context`), when generated code would enter it from a computed exit: its entry is there (so `admit` admitted it for
 /// this vCPU and nothing has drained it, and no TLB event or INVLPG has emptied it), and, for an entry into a guard
