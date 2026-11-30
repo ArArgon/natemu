@@ -1437,11 +1437,23 @@ fn run_gen_preset(spec: &Spec, backing: &Backing, ended: &AtomicBool) -> Result<
     let h = Hooks::new(backing);
     let page = (target_gpa >> 12) as usize;
     wait_until(backing, ended, Duration::from_secs(15), || ram_u64(backing, sig).unwrap_or(0) == 1)?;
-    if let Some(v) = (0..backing.vcpus()).find(|&v| h.code_marked(v, target_gpa)) {
+    let marked = || (0..backing.vcpus()).find(|&v| h.code_marked(v, target_gpa));
+    if let Some(v) = marked() {
         return Err(format!("gen-preset: vCPU {v} holds a code mark of {target_gpa:#x}: raise SIG before the page is first executed"));
     }
-    if !backing.set_store_page_gen(page, value as u32) {
-        return Err("gen-preset set_store_page_gen failed".into());
+    // (Review M7.) Only forward and inside the current 16-bit window: going back would make a dead record's generation
+    // current again, and crossing a window (or landing on its first value) needs the wrap latch and its flush, which
+    // only a real bump takes.
+    let current = backing.store_page_gen(page).ok_or("gen-preset: no such page")?;
+    let value = value as u32;
+    if value <= current || value >> 16 != current >> 16 || value & 0xffff == 0 {
+        return Err(format!("gen-preset: VALUE {value:#x} must be above the page's generation {current:#x} and in its 16-bit window"));
+    }
+    if !backing.advance_store_page_gen(page, current, value) {
+        return Err("gen-preset: the page's generation moved under the preset".into());
+    }
+    if let Some(v) = marked() {
+        return Err(format!("gen-preset: vCPU {v} marked {target_gpa:#x} during the preset"));
     }
     write_ram_u64(backing, go, 1)?;
     // (The guest may never raise 2: the generation is then read when the run ends.)
@@ -1449,6 +1461,7 @@ fn run_gen_preset(spec: &Spec, backing: &Backing, ended: &AtomicBool) -> Result<
     Ok(json!({
         "mode": "gen-preset",
         "value": value,
+        "gen16_wraps": backing.store_gen16_wraps(),
         "gen_after": backing.store_page_gen(page),
         "epoch": backing.store_epoch(),
     }))

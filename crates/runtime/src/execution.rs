@@ -216,7 +216,7 @@ pub unsafe fn start() -> ! {
     if dispatcher().len() + cache::DISPATCH != cache::DISPATCH_MISS + 4 {
         halt(&s, stop::UNSUPPORTED_MODE)
     }
-    // The head first: the reset then binds the current table's context to a dispatcher slot (perf chunk 12).
+    // The head first: the slots a reset empties are written from it (the lookup binds the current table's, D10).
     if !cache::fill_head(dispatcher()) {
         halt(&s, stop::UNSUPPORTED_MODE)
     }
@@ -472,7 +472,7 @@ unsafe fn find_from(
             Some((b, _)) if b.flags & cache::SYSTEM != 0 => {
                 // (U2: a decode kept by any vCPU, used only once this vCPU holds its frames' marks.)
                 let i = cache::system_of(b);
-                match admit(s, cache::id_of(b), missed, true) {
+                match admit(s, cache::id_of(b), s.cpu.rip, missed, true) {
                     cache::Admit::Yes => {}
                     cache::Admit::Flushed => continue,
                     cache::Admit::Stale => return None,
@@ -711,7 +711,7 @@ unsafe fn find_from(
         // U2 (shared-code plan section 4): a peer's block is cut at the peer's limits, not this vCPU's. One whose range
         // holds an armed instruction breakpoint, the stop RIP or a host fence of this vCPU is not used: the instruction
         // runs alone, in the step slot (debugging speed, by design). This vCPU's own are cut at its own already.
-        if block.owner != s.vcpu as u32 && debug_refuses(s, block) {
+        if block.owner != s.vcpu as u32 && debug_refuses(s, s.cpu.rip, block, false) {
             cache::control().unified.refusals_debug += 1;
             match unsafe { step_here(s) } {
                 Some(block) => return Some((block, 0)),
@@ -722,7 +722,7 @@ unsafe fn find_from(
         let id = cache::id_of(block);
         // U2: found or placed, by this vCPU or a peer: entered only once admitted (a write that raced it: the
         // instruction is stepped, as for a placement a write killed).
-        match admit(s, id, missed, true) {
+        match admit(s, id, s.cpu.rip, missed, true) {
             cache::Admit::Yes => {}
             cache::Admit::Flushed => continue,
             cache::Admit::Stale => return None,
@@ -869,10 +869,10 @@ fn debug_exception(s: &mut State, hits: u64, event: Event) {
 /// U2: whether `block`, placed by a peer, holds one of this vCPU's limits inside its guest range (after its first
 /// byte: a limit at its start is taken before the lookup): an armed instruction breakpoint, the stop RIP, or a host
 /// fence (any overlap: the host would have cut there).
-fn debug_refuses(s: &State, block: &Block) -> bool {
-    let rip = s.cpu.rip;
+fn debug_refuses(s: &State, rip: u64, block: &Block, at_start: bool) -> bool {
     let end = rip.wrapping_add(u64::from(block.guest_bytes).max(1));
-    let inside = |a: u64| a > rip && a < end;
+    // (`at_start`: the caller has not looked for a limit at the block's first byte, as the full lookup does.)
+    let inside = |a: u64| (a > rip || at_start && a == rip) && a < end;
     (s.cpu.dr[5] & DR7_ENABLES != 0 && s.cpu.code_breakpoints().any(inside))
         || inside(s.stop_at)
         || cache::control().reuse_fences.iter().any(|&[start, stop]| start < end && rip < stop)
@@ -889,18 +889,27 @@ fn debug_refuses(s: &State, block: &Block) -> bool {
 ///
 /// The caller fills its L1 at once: nothing drains between step 3 and the fill, so a write that clears the marks after
 /// step 3 posts this vCPU, and its drain finds the entry on the frames' chains.
-fn admit(s: &mut State, id: u32, missed: u64, may_mark: bool) -> cache::Admit {
-    let frames = cache::block_by_id(id).source_gpa;
+fn admit(s: &mut State, id: u32, rip: u64, missed: u64, may_mark: bool) -> cache::Admit {
+    let block = cache::block_by_id(id);
+    let frames = block.source_gpa;
+    // (Review M8: the fast paths have no step to fall back to, and no look at the block's first byte: a peer's block
+    // that holds one of this vCPU's limits is left to the full path, which runs the instruction alone.)
+    if !may_mark && block.owner != s.vcpu as u32 && debug_refuses(s, rip, block, true) {
+        return cache::Admit::Stale;
+    }
     for g in frames {
         if g != u64::MAX && !cache::marked(g) {
             if !may_mark {
-                cache::control().unified.admit_stale += 1;
+                // (Not a write that got in: the full path marks. Review M9: not counted as stale.)
                 return cache::Admit::Stale;
             }
             mark(s, g);
         }
     }
-    let outcome = if s.generation != missed { cache::Admit::Flushed } else { cache::admit(id) };
+    // (Review M1: while a flush barrier is asked for, a peer that has made its private state ready has dropped its code
+    // marks, so a write no longer bumps for it; nothing is admitted until this vCPU has joined and the store is emptied.)
+    let barrier = cache::store_barrier(s.vcpus as usize).pending(cache::control().barrier_epoch).is_some();
+    let outcome = if s.generation != missed || barrier { cache::Admit::Flushed } else { cache::admit(id) };
     let c = cache::control();
     match outcome {
         cache::Admit::Yes => (c.admitted_id, c.admitted_serial) = (u64::from(id), c.drain_serial),
@@ -948,7 +957,7 @@ fn kept_system(s: &mut State, walks: &mut WalkCache) -> Option<System> {
     }
     // (U2: any vCPU's decode, used only once admitted; else the host decodes the step.)
     let missed = s.generation;
-    if admit(s, cache::id_of(b), missed, true) != cache::Admit::Yes {
+    if admit(s, cache::id_of(b), s.cpu.rip, missed, true) != cache::Admit::Yes {
         return None;
     }
     // Perf chunk 12: a run of no-operation instructions is several instructions: a step runs the first alone (the host's).
@@ -1156,10 +1165,10 @@ unsafe fn sys_fast(frame: &NativeFrame, elr: u64) {
     let generation = s.generation;
     let Some((i, sys_pages)) = found
         .filter(|b| b.flags & cache::SYSTEM != 0)
+        .filter(|b| matches!(cache::system_of(b).kind, system::SYSCALL | system::SYSRET | system::SYSENTER | system::INT | system::IRET))
         // (U2: a peer's decode of frames this vCPU has not marked goes the full way, which marks them.)
-        .filter(|b| admit(s, cache::id_of(b), generation, false) == cache::Admit::Yes)
+        .filter(|b| admit(s, cache::id_of(b), rip, generation, false) == cache::Admit::Yes)
         .map(|b| (cache::system_of(b), 1 + u64::from(b.source_gpa[1] != u64::MAX)))
-        .filter(|(i, _)| matches!(i.kind, system::SYSCALL | system::SYSRET | system::SYSENTER | system::INT | system::IRET))
     else {
         return declined(s, rip, SysFastDecline::NotCurrent);
     };
@@ -1267,7 +1276,7 @@ unsafe fn sys_commit(
     };
     let target_id = cache::id_of(target);
     // (U2: a peer's block of frames this vCPU has not marked is entered the full way.)
-    if admit(s, target_id, s.generation, false) != cache::Admit::Yes {
+    if admit(s, target_id, s.cpu.rip, s.generation, false) != cache::Admit::Yes {
         declined(s, rip, SysFastDecline::After);
         unsafe { after_system(ran, generation, None) }
     }
@@ -1412,7 +1421,7 @@ unsafe fn miss_fast(frame: &NativeFrame) {
     }
     let target_id = cache::id_of(target);
     // (U2: a peer's block of frames this vCPU has not marked is entered the full way.)
-    if admit(s, target_id, s.generation, false) != cache::Admit::Yes {
+    if admit(s, target_id, rip, s.generation, false) != cache::Admit::Yes {
         cache::control().remapped = remapped;
         return decline_fast(fast_decline::NO_BLOCK);
     }

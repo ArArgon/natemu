@@ -1653,6 +1653,11 @@ pub fn tlb(global: bool) {
         crate::cache_s1::tlb_flush_state(global, &mut epoch, &mut global_epoch, &mut global_flushes);
         let c = control();
         (c.epoch, c.global_epoch, c.global_flushes) = (epoch, global_epoch, global_flushes);
+        // (Review M4: a linear head keeps 32 bits of the epoch: where they wrap, every head goes, so one of 2^32 loads
+        // ago never reads as current.)
+        if epoch & 0xffff_ffff == 0 {
+            lin_clear(true);
+        }
         old
     };
     ctlb_clear();

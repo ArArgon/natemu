@@ -201,9 +201,11 @@ resume_exception:
     ldr x9, ={synced_ptr}
     ldr x9, [x9]
     cbz x9, 2f
-    isb
     mrs x10, cntvct_el0
     str x10, [x9]
+    // (Review M3: visible to every linker before this vCPU runs generated code again: a linker that still read all
+    // ones could link into a block synchronized after this return.)
+    dsb ish
 2:
     mov x16, x0
     ldr x9, [x16, #{sp_offset}]

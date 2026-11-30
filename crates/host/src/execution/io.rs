@@ -136,7 +136,12 @@ pub(super) fn store_bump_gen(
     );
     // U2 (sequence D), as the resident's `store_bump_gen`: a bump that wraps the low 16 bits or saturates sets the
     // latch before it installs the value. True: the caller asks every vCPU for the flush that clears it.
-    natemu_abi::shared::bump_latched(atom, wrapped)
+    let wraps = natemu_abi::shared::bump_latched(atom, wrapped);
+    if wraps {
+        // (Review M5: the VM's count, which a vCPU's own bumps also raise; the K1 report shows it.)
+        memory_u64(memory, hdr_off + offset_of!(cache::store::Header, gen16_wraps)).fetch_add(1, SeqCst);
+    }
+    wraps
 }
 
 /// Called only inside a granted window, before any RAM mutation. All residents are parked:
