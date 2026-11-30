@@ -693,6 +693,15 @@ reproduction defects block.
   `main` stays: the kernel's guard stubs between global pages and per-trip costs ([u7-compat.md](u7-compat.md)).
   **Kept.**
 
+- **A/B 9: `u7-io5` @`7f87af8d`** (shared L2 files a record under its own address, `hash_at`; templates from a
+  per-vCPU hint table only; record [u7-io5.md] on its branch). Mac mini M4, one run each against the U7 candidate
+  `b0be4cc2`, runs in `~/natemu-u7i`: `io5-solo32` use, compared, 454.4 → 290.0 s (`main` 313.6, so -7.5%);
+  `guest-build` 1v -1.0%, 4v +2.6%. But the plain desktop regresses (`20261130-123340-0dd5` against
+  `-101019-…`/`-103652-f3fd`): boot 1 235.1 → 240.2 s, `session:idle-ready` 20.5 → 24.9 s (+21%), Chromium 2nd start
+  2.62 → 3.22 s, Firefox 2nd start 2.11 → 3.37 s (+60%); perf desktop `pool` 4.25 → 8.87 vCPU-s, `reuse` 5.28 → 2.88:
+  the per-vCPU template hint gives up cross-vCPU and cross-process template copies. **Not kept as is;** being redone
+  with a bounded shared template index by frame key next to `hash_at`.
+
 ### U7 Land
 
 - **Work:** section 9's full mutation set; the gate at the exact commit (a mosaic allowed); the scorecard against `main`
