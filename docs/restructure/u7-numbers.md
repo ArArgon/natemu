@@ -317,3 +317,10 @@ One more run of each side of the plain `desktop-kde`, Mac mini M4, same day: `ma
 
 With each side's repeat this close, the ±0.295 s bound taken for Konsole's first start was too wide: every cold start
 row of the scorecard is now clearly better than `main`.
+
+## `guest-cray-strict` at 4 vCPUs, interleaved (orchestrator, November 30, 13:18)
+
+Mac mini M4, three interleaved rounds, `main` `29426291` (`~/natemu-ubase`) against the prototype at `87451616`
+(`~/natemu-u7cr`), runs `20261130-131800-67a5` … `-131830-d0a4`: passes `main` 0.972/0.998, 1.007/0.972, 1.040/0.933 s
+(mean 0.987), prototype 1.000/0.937, 1.001/1.012, 1.048/0.940 s (mean 0.990). **Level**: the +5.6% above was the
+case's own spread (about ±0.05 s a pass when interleaved), not a regression, as `u7-small.md` found on the rented M4.
