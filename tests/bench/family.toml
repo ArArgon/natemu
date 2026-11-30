@@ -505,6 +505,10 @@ params = { timeout = 1500 }
 [suite.cases.mixed-far-natemu]
 argv = ["python3", "tools/bench/smp/smp.py", "mixed-cost", "--out", "{out}", "--natemu", "{host}", "{runtime}", "{fexc}"]
 
+# (A profile, not a timing: the `perf` resident, whose counters and time per system-instruction kind go to OUT/stats-N.json.)
+[suite.cases.mixed-far-natemu-profile]
+argv = ["python3", "tools/bench/smp/smp.py", "mixed-cost", "--out", "{out}", "--natemu", "{host}", "{runtime_perf}", "{fexc}"]
+
 [suite.cases.mixed-far-qemu]
 argv = ["python3", "tools/bench/smp/smp.py", "mixed-cost", "--out", "{out}"]
 env = { NATEMU_QEMU_SYSTEM = "{qemu_system}" }
