@@ -242,6 +242,12 @@ argv = ["python3", "tests/bench/sample_report.py", "--profile", "{out}/hackbench
         "--kernel", "{kernel}", "--initrd", "{bench_image}", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_profile}",
         "--compile-cache", "off", "--sample-us", "{sample_us}"]
 
+[suite.cases.guest-mem-sample]
+argv = ["python3", "tests/bench/sample_report.py", "--profile", "{out}/mem-sample", "--markers", "{out}/mem-sample.markers.tsv", "--perf", "{out}/mem-sample.perf", "--kernel-symbols", "{kernel_symbols}", "--boots", "{kernel}", "--image", "{bench_image}",
+        "--", "python3", "tools/bench/run.py", "--out", "{out}", "--name", "mem-sample", "--emu", "natemu", "--vcpus", "1", "--bench", "mem",
+        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_profile}",
+        "--compile-cache", "off", "--sample-us", "{sample_us}"]
+
 [suite.cases.guest-luajit-sample]
 argv = ["python3", "tests/bench/sample_report.py", "--profile", "{out}/luajit-sample", "--markers", "{out}/luajit-sample.markers.tsv", "--perf", "{out}/luajit-sample.perf", "--kernel-symbols", "{kernel_symbols}", "--boots", "{kernel}", "--image", "{bench_image}",
         "--", "python3", "tools/bench/run.py", "--out", "{out}", "--name", "luajit-sample", "--emu", "natemu", "--vcpus", "1", "--bench", "luajit",
