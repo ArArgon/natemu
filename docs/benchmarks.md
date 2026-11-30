@@ -6,7 +6,7 @@ natemu compared with QEMU TCG, both running the same x86 Linux guest on the same
 | --- | --- |
 | 64-bit programs, 12 items, 1 vCPU | **5.9×** (geometric mean; 1.4× to 41×) |
 | 64-bit programs, 11 items, 4 vCPUs | **5.3×** (1.5× to 41×) |
-| 64-bit, the 1-vCPU items with the CPython configure and build (4 vCPUs), 14 items | **5.3×** |
+| 64-bit, the 1-vCPU items with the CPython configure and build (4 vCPUs), 14 items | **5.4×** |
 | 32-bit programs, 8 items, 1 vCPU (the CPython build at 4) | **5.4×** (geometric mean; 0.97× to 84×; **4.4×** without the x87 builds) |
 | Debian cloud image: package installs and a build (io5), 4 vCPUs, November 14 | **1.7×** |
 | OpenGL on the CPU (glmark2 on llvmpipe), 4 vCPUs, the glmark2 score | **14×** (AVX2); **23×** (SSE4.1) |
@@ -17,8 +17,7 @@ SciMark's five kernels) counts as one item, the geometric mean of its ratios. At
 alone and SciMark, a 1-vCPU program, is not counted. The 32-bit items are the CPython configure and build, `hackbench32`,
 `hackbench32-int80`, `sqlite32`, `startup32`, c-ray (its three small scenes, the ones QEMU ran) and SciMark (ten kernels:
 the x87 and the SSE2 build); without the x87 builds, the c-ray and SciMark items are their SSE2 builds alone. Every item
-is a row of a table below. The CPython configure and build are the only items from an older natemu build (see
-[Setup](#setup)).
+is a row of a table below.
 
 This page shows each benchmark's latest numbers. Each table names its bench case (`tests/bench/family.toml`, run by
 `tools/natemu-test run --tier bench`), the machine, the natemu commit and the date. QEMU and real x86 are the control
@@ -29,10 +28,9 @@ much, is in the commit messages and the pages of the work that moved it.
 ## Setup
 
 - **Host:** Apple M4 (4 performance cores, 16 GiB), macOS 26. Each case ran alone on the machine, with no other VM.
-- **natemu:** d56894a0 (November 30, 2026), one run of each bench case, for every table except three. The 32-bit
-  CPython build (`io5-solo32`) keeps e5b3cf39 (November 27, 2026): the `d56894a0` run recorded only the length of the
-  whole workload, not its four steps. The Debian cloud-image workload (io5) and the mitigations table keep their
-  November 13-14 builds, which no bench case has measured since.
+- **natemu:** d56894a0 (November 30, 2026), one run of each bench case, for every table except two: the Debian
+  cloud-image workload (io5) and the mitigations table keep their November 13-14 builds, which no bench case has
+  measured since.
 - **QEMU:** 11.1.2, `qemu-system-x86_64 -accel tcg,thread=multi`, on the same M4. Its CPU model is matched to the
   features natemu offers, so both guests run the same code paths. QEMU's `-cpu max` was slower on 9 of 10 tests we
   compared, so it is not used. Its numbers are older than natemu's; each table says when they were measured.
@@ -179,19 +177,18 @@ identical between the two emulators.
 
 The same CPython 3.13 source as the workload above, configured and built (`make -j4`) first by the 64-bit
 Debian userland and then by a Debian i386 userland in a chroot, in one boot of the cloud image (bench case `io5-solo32`,
-4 vCPUs, 8 GiB). Apple M4; natemu e5b3cf39; November 27, 2026; one run. QEMU: case `io5-solo32-qemu`
+4 vCPUs, 8 GiB). Apple M4; natemu d56894a0; November 30, 2026; one run. QEMU: case `io5-solo32-qemu`
 on the same M4, one run, November 21-22, 2026. Real x86: case `io5-solo32-reference`, the same disk and kernel under KVM
 on the Ryzen, November 21-22, 2026 (three runs within 0.3 s). Seconds:
 
 | | i386 configure | i386 make | 64-bit configure | 64-bit make |
 | --- | ---: | ---: | ---: | ---: |
-| natemu | 45.0 | 107.8 | 45.4 | 88.8 |
+| natemu | 45.0 | 94.1 | 38.8 | 81.5 |
 | QEMU 11.1.2 TCG | 110.9 | 464.0 | 94.9 | 357.6 |
-| speed-up | 2.5× | 4.3× | 2.1× | 4.0× |
+| speed-up | 2.5× | 4.9× | 2.4× | 4.4× |
 | real x86-64, Ryzen 7 8845HS | 17.5 | 38.2 | 13.3 | 33.0 |
 
-The M1 changes (which include cross-page guard stubs, checked links, low-CR3-rate plain links, shadow fault-around and the disk and answer-map caps;
-individual mechanisms were not isolated on this workload) moved these times. The i386 steps come this close to the
+The unified code store ([the plan](restructure/kde-desktop-plan.md)) moved these times. The i386 steps come this close to the
 64-bit ones because natemu reuses translated 32-bit code across processes and addresses, shares it between processes,
 and walks only current blocks on a page fault ([32-bit reuse](restructure/m2-reuse32-findings.md),
 [sharing](restructure/m2-pic32-findings.md), [page-fault chains](restructure/m2-pfchain-findings.md)).
