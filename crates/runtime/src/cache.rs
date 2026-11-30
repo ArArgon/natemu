@@ -3995,6 +3995,21 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
             }
         }
     }
+    // A direct link's target out of `b` reach (another region): the exit is made checked instead, in its `svc` word.
+    let mut form = form;
+    if far && direct && made == 0 && !facts.rep_exit {
+        let k = vm_slot(source.context);
+        for p in source.links.iter().filter(|p| k != 0 && named(p)) {
+            let at_s = u64::from(source.code) + svc_slot(source, p);
+            let slot = area::head_at(u64::from(source.code), slot_at(k));
+            if word(at_s) == pic::SVC_LINK
+                && let Some(b) = crate::cache_s1::branch_in_reach(at_s, slot)
+            {
+                made += u64::from(patch(at_s, pic::SVC_LINK, b));
+                form = Form::Checked;
+            }
+        }
+    }
     let c = control();
     if far {
         c.unified.links_far += 1;
@@ -4002,10 +4017,21 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
     if made == 0 {
         return Linked::None;
     }
+    let target_pic = target.flags & (INSTANCE | TRANSLATION) != 0;
     match form {
         Form::Local => c.unified.links_local += made,
         Form::Guarded => c.unified.links_guarded += made,
         _ => c.unified.links_checked += made,
+    }
+    // (The PIC study's counters, which the K1 report keeps: a checked link with a position-independent end, and links
+    // by class.)
+    if form == Form::Checked && (source_pic || target_pic) {
+        counted(count::CHECKED_LINKS);
+    }
+    if form == Form::Local && source_pic {
+        counted(count::LINKS + pic::Class::SamePage as usize);
+    } else if form == Form::Checked && !source_pic && target_pic {
+        counted(count::LINKS + pic::Class::AbsoluteToShared as usize);
     }
     Linked::Made(made)
 }

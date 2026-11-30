@@ -2930,7 +2930,7 @@ def main():
                     for v, c in enumerate(out['cpus']):
                         k1 = c['stats']['k1']
                         row, at = k1['regions']  # [store regions, region of the last code] (U1 dropped the far-link count)
-                        cross = k1.get('fkeys', {}).get('links_checked_cross', 0)
+                        cross = k1.get('unified', {}).get('links_checked', 0)  # (U3: the store's checked links)
                         ev = k1.get('region_evidence') or {}
                         r1_edge = any(
                             e['source_region'] == 1 and e['slot_region'] == 1 and e['slot_active_for_source_ctx']
