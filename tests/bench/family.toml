@@ -186,6 +186,12 @@ argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "hackbench3
         "--kernel", "{kernel}", "--initrd", "{bench_image}", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_perf}",
         "--compile-cache", "off", "--perf-log", "--append", "vdso32=0"]
 
+# (U7: `guest-mem`'s profile: stress-ng's vm, mmap and fork phases, 1 vCPU.)
+[suite.cases.guest-mem-profile]
+argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "mem-profile", "--emu", "natemu", "--vcpus", "1", "--bench", "mem",
+        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_perf}",
+        "--compile-cache", "off", "--perf-log"]
+
 [suite.cases.guest-scimark-profile]
 argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "scimark-profile", "--emu", "natemu", "--vcpus", "1", "--bench", "scimark",
         "--kernel", "{kernel}", "--initrd", "{bench_image}", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_perf}",
