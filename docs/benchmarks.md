@@ -4,20 +4,21 @@ natemu compared with QEMU TCG, both running the same x86 Linux guest on the same
 
 | | natemu speed-up over QEMU |
 | --- | --- |
-| 64-bit programs, 12 items, 1 vCPU | **6.0×** (geometric mean; 1.5× to 41×) |
-| 64-bit programs, 11 items, 4 vCPUs | **5.2×** (1.6× to 41×) |
-| 64-bit, the 1-vCPU items with the CPython configure and build (4 vCPUs), 14 items | **5.4×** |
-| 32-bit programs, 8 items, 1 vCPU (the CPython build at 4) | **5.3×** (geometric mean; 0.95× to 85×; **4.3×** without the x87 builds) |
+| 64-bit programs, 12 items, 1 vCPU | **5.9×** (geometric mean; 1.4× to 41×) |
+| 64-bit programs, 11 items, 4 vCPUs | **5.3×** (1.5× to 41×) |
+| 64-bit, the 1-vCPU items with the CPython configure and build (4 vCPUs), 14 items | **5.3×** |
+| 32-bit programs, 8 items, 1 vCPU (the CPython build at 4) | **5.4×** (geometric mean; 0.97× to 84×; **4.4×** without the x87 builds) |
 | Debian cloud image: package installs and a build (io5), 4 vCPUs, November 14 | **1.7×** |
 | OpenGL on the CPU (glmark2 on llvmpipe), 4 vCPUs, the glmark2 score | **14×** (AVX2); **23×** (SSE4.1) |
-| Web browsing (Speedometer 3.1 in Firefox), 4 vCPUs, the Speedometer score | **2.2×** |
+| Web browsing (Speedometer 3.1 in Firefox), 4 vCPUs, the Speedometer score | **2.4×** |
 
 32-bit and 64-bit code are summarised separately. A program measured in several builds or kernels (c-ray's builds,
 SciMark's five kernels) counts as one item, the geometric mean of its ratios. At 4 vCPUs the c-ray item is `cray`
 alone and SciMark, a 1-vCPU program, is not counted. The 32-bit items are the CPython configure and build, `hackbench32`,
 `hackbench32-int80`, `sqlite32`, `startup32`, c-ray (its three small scenes, the ones QEMU ran) and SciMark (ten kernels:
 the x87 and the SSE2 build); without the x87 builds, the c-ray and SciMark items are their SSE2 builds alone. Every item
-is a row of a table below.
+is a row of a table below. The CPython configure and build are the only items from an older natemu build (see
+[Setup](#setup)).
 
 This page shows each benchmark's latest numbers. Each table names its bench case (`tests/bench/family.toml`, run by
 `tools/natemu-test run --tier bench`), the machine, the natemu commit and the date. QEMU and real x86 are the control
@@ -28,16 +29,10 @@ much, is in the commit messages and the pages of the work that moved it.
 ## Setup
 
 - **Host:** Apple M4 (4 performance cores, 16 GiB), macOS 26. Each case ran alone on the machine, with no other VM.
-- **natemu:** each table names its commit: e5b3cf39 (November 27, 2026) for the moved 64-bit and 32-bit rows
-  (4-vCPU `build`, `locks`, 1-vCPU `luajit-interp`, `sqlite`, `sqlite32`, `startup32`), the 32-bit CPython build
-  (`io5-solo32`), Paper, OpenGL on the CPU, Web browsing (cold and warm) and Desktop experience; ecb5717e (runtime
-  91fe2a1b, November 27, 2026) for `mem` (not re-run at `e5b3cf39`); 3b13c1d0 (November 24, 2026) for the remaining
-  64-bit and 32-bit programs (including SciMark) and the display; 670fab60 (November 23, 2026) for the 32-bit segment
-  cases. `hackbench` keeps `3b13c1d0`'s three-boot median (its two `e5b3cf39` first runs straddle the `be88e684` control),
-  and cases not re-measured at `e5b3cf39` (plus 1-vCPU `build`, within 2.4% of `3b13c1d0`) keep `3b13c1d0` / `670fab60` /
-  `ecb5717e`;
-  [frame-keyed-plan.md](restructure/frame-keyed-plan.md#l64-a1-low-cr3-rate-plain-links-and-m4-confirmation-e5b3cf39)
-  lists all `e5b3cf39` M4 confirmation readings.
+- **natemu:** d56894a0 (November 30, 2026), one run of each bench case, for every table except three. The 32-bit
+  CPython build (`io5-solo32`) keeps e5b3cf39 (November 27, 2026): the `d56894a0` run recorded only the length of the
+  whole workload, not its four steps. The Debian cloud-image workload (io5) and the mitigations table keep their
+  November 13-14 builds, which no bench case has measured since.
 - **QEMU:** 11.1.2, `qemu-system-x86_64 -accel tcg,thread=multi`, on the same M4. Its CPU model is matched to the
   features natemu offers, so both guests run the same code paths. QEMU's `-cpu max` was slower on 9 of 10 tests we
   compared, so it is not used. Its numbers are older than natemu's; each table says when they were measured.
@@ -50,12 +45,10 @@ much, is in the commit messages and the pages of the work that moved it.
 
 Every program is an existing, unmodified open-source program, run from a RAM-only Debian userland.
 Each is timed on the host between markers it prints on the serial console, so boot time is
-excluded, and its output is checked. A bench case boots the guest once and runs its program twice; for the
-`3b13c1d0` rows its time here is the median of the first runs of 3 boots, for the moved `e5b3cf39` rows one boot's
-first run (the mean of two boots' first runs for 4-vCPU `locks`), and for `mem` (`ecb5717e`) one boot's first run,
-with natemu's translation cache off (`--compile-cache off`), so the first run translates everything it runs.
-A second run in the same boot is up to 7% faster on natemu at 1 vCPU and up to 17% at 4 vCPUs, and 20% and 40% faster
-for `build` (22% and 38% at `e5b3cf39`).
+excluded, and its output is checked. A bench case boots the guest once and runs its program twice; its time here is
+the first run of one boot, with natemu's translation cache off (`--compile-cache off`), so the first run translates
+everything it runs. A second run in the same boot is up to 5% faster on natemu at 1 vCPU and up to 16% at 4 vCPUs,
+and 20% and 35% faster for `build`.
 
 | Program | What it runs |
 | --- | --- |
@@ -73,49 +66,46 @@ for `build` (22% and 38% at `e5b3cf39`).
 | `avx` | x264 0.164 encoding 300 CIF frames on its AVX2 paths |
 | `scimark` | SciMark 2.0's five kernels (FFT, SOR, Monte Carlo, sparse matrix multiply, LU), each for at least 2 s, in Mflops |
 
-Bench cases `guest-build` to `guest-scimark` (at 4 vCPUs with `TESTKIT_BENCH_VCPUS=4`); Apple M4; natemu 3b13c1d0
-(November 24, 2026, the median of 3 boots' first runs), except 4-vCPU `build`, `locks`, 1-vCPU `luajit-interp`, and
-`sqlite`, which are natemu e5b3cf39 (November 27, 2026; one boot's first run, and the mean of two boots' first runs
-`5.545` and `6.026` for 4-vCPU `locks`), and `mem`, which is natemu ecb5717e (runtime 91fe2a1b, November 27, 2026, one
-boot's first run). QEMU 11.1.2 on the same M4: November 14, 2026, the median of 3 boots' first runs
+Bench cases `guest-build` to `guest-scimark` (at 4 vCPUs with `TESTKIT_BENCH_VCPUS=4`); Apple M4; natemu d56894a0
+(November 30, 2026, one boot's first run). QEMU 11.1.2 on the same M4: November 14, 2026, the median of 3 boots' first runs
 (`tools/bench/run.py`, the script the bench cases run, before they existed); `cray-strict` and SciMark November 21-22,
 2026, one boot's first run (cases `guest-cray-strict-qemu` and `guest-scimark-qemu`, 1 vCPU). Seconds, lower is better:
 
 | Program | natemu, 1 vCPU | QEMU, 1 vCPU | speed-up | natemu, 4 vCPUs | QEMU, 4 vCPUs | speed-up |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `build` | 7.252 | 29.34 | 4.0× | 3.501 | 12.35 | 3.5× |
-| `zstd` | 2.635 | 29.78 | 11.3× | 1.321 | 11.09 | 8.4× |
-| `hackbench` | 11.099 | 16.34 | 1.5× | 3.267 | 5.39 | 1.6× |
-| `locks` | 3.526 | 11.08 | 3.1× | 5.786 | 27.55 | 4.8× |
-| `luajit` | 2.983 | 18.38 | 6.2× | 1.083 | 5.32 | 4.9× |
-| `luajit-interp` | 3.621 | 30.34 | 8.4× | 1.036 | 9.05 | 8.7× |
-| `mem` | 6.489 | 16.64 | 2.6× | 2.226 | 4.99 | 2.2× |
-| `cray` | 3.077 | 130.35 | 42.4× | 1.035 | 42.14 | 40.7× |
-| `cray-strict` | 3.274 | 132.40 | 40.4× | 1.053 | not run | |
-| `7zip` | 3.595 | 20.80 | 5.8× | 1.612 | 6.44 | 4.0× |
-| `sqlite` | 5.673 | 22.82 | 4.0× | 5.695 | 22.76 | 4.0× |
-| `avx` | 8.004 | 45.12 | 5.6× | 3.245 | 16.56 | 5.1× |
+| `build` | 6.839 | 29.34 | 4.3× | 3.219 | 12.35 | 3.8× |
+| `zstd` | 2.601 | 29.78 | 11.4× | 1.253 | 11.09 | 8.9× |
+| `hackbench` | 11.288 | 16.34 | 1.4× | 3.673 | 5.39 | 1.5× |
+| `locks` | 3.555 | 11.08 | 3.1× | 5.881 | 27.55 | 4.7× |
+| `luajit` | 2.931 | 18.38 | 6.3× | 0.992 | 5.32 | 5.4× |
+| `luajit-interp` | 3.620 | 30.34 | 8.4× | 1.022 | 9.05 | 8.9× |
+| `mem` | 6.541 | 16.64 | 2.5× | 2.238 | 4.99 | 2.2× |
+| `cray` | 3.077 | 130.35 | 42.4× | 1.028 | 42.14 | 41.0× |
+| `cray-strict` | 3.329 | 132.40 | 39.8× | 1.026 | not run | |
+| `7zip` | 3.635 | 20.80 | 5.7× | 1.545 | 6.44 | 4.2× |
+| `sqlite` | 5.714 | 22.82 | 4.0× | 5.736 | 22.76 | 4.0× |
+| `avx` | 7.695 | 45.12 | 5.9× | 2.957 | 16.56 | 5.6× |
 
 SciMark (`guest-scimark`, 1 vCPU) times its own kernels, each for at least 2 s, so its result is the Mflops it prints,
-not its run time: higher is better, per kernel the median of the 3 boots' first runs. QEMU's is one boot's first run;
-real x86's is the same binary on the Ryzen (November 20-21, 2026):
+not its run time: higher is better, per kernel one boot's first run, as QEMU's; real x86's is the same binary on the
+Ryzen (November 20-21, 2026):
 
 | SciMark, 64-bit | FFT | SOR | Monte Carlo | sparse | LU |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| natemu | 3163 | 4294 | 863 | 3290 | 6775 |
+| natemu | 1089 | 4240 | 870 | 3268 | 6883 |
 | QEMU | 167 | 293 | 80 | 322 | 458 |
-| speed-up | 18.9× | 14.7× | 10.8× | 10.2× | 14.8× |
+| speed-up | 6.5× | 14.5× | 10.9× | 10.1× | 15.0× |
 | real x86 | 4213 | 2877 | 983 | 5499 | 11639 |
 
-FFT varies from run to run: its first runs read 3163, 3198 and 1777 Mflops in the three boots, and its second runs
-1716 to 3105.
+FFT varies widely from run to run: the second run in the same boot read 1417 Mflops, so a single FFT number says little.
 
 The gap is largest for floating-point and vector code (`cray`, `zstd`, `luajit-interp`), which
 natemu runs as native ARM64 instructions. It is smallest where the guest kernel does most of the
 work (`hackbench`, `mem`): context switches, page faults and system calls still cost natemu a trip
 through its in-VM runtime. `sqlite` is single-threaded, so it does not speed up with more vCPUs.
 `locks` slows down with more vCPUs on both emulators, as it does on real hardware: it measures
-lock hand-off between cores.
+lock hand-off between cores. The unified code store ([the plan](restructure/kde-desktop-plan.md)) moved `build`, at 1
+and at 4 vCPUs.
 
 ## 32-bit programs
 
@@ -131,39 +121,38 @@ unless the case says SSE2, run by the same 64-bit kernel at 1 vCPU:
 | `cray32`, `cray32-strict`, `cray32-sse2` | c-ray built as `cray` and as `cray-strict` (x87), and for SSE2; `-small`: the scene at 320×240, 1/16 of the pixels |
 | `scimark32`, `scimark32-sse2` | SciMark, the x87 and the SSE2 build |
 
-Bench cases `guest-hackbench32` to `guest-scimark32-sse2`; Apple M4; natemu 3b13c1d0 (November 24, 2026, the median of 3
-boots' first runs), except `sqlite32` and `startup32`, which are natemu e5b3cf39 (November 27, 2026,
-one boot's first run). QEMU 11.1.2 on the same M4 (the cases with `-qemu`): November 21-22, 2026, one boot's first run,
+Bench cases `guest-hackbench32` to `guest-scimark32-sse2`; Apple M4; natemu d56894a0 (November 30, 2026, one boot's
+first run). QEMU 11.1.2 on the same M4 (the cases with `-qemu`): November 21-22, 2026, one boot's first run,
 the small c-ray scenes only. Real x86: the same binary on the Ryzen, November 20-21, 2026, where measured:
 
 | Program | natemu | QEMU | speed-up | real x86 |
 | --- | ---: | ---: | ---: | ---: |
-| `hackbench32` | 11.006 | 17.79 | 1.6× | |
-| `hackbench32-int80` | 25.671 | 24.48 | 0.95× | |
-| `sqlite32` | 7.488 | 33.70 | 4.5× | |
-| `startup32` | 7.080 | 29.15 | 4.1× | |
-| `cray32-small` | 0.643 | 80.92 | 126× | 0.58 |
-| `cray32-strict-small` | 0.600 | 86.50 | 144× | 0.61 |
-| `cray32-sse2-small` | 0.308 | 10.27 | 33.3× | 0.25 |
-| `cray32` | 9.230 | not run | | 9.19 |
-| `cray32-strict` | 8.791 | not run | | 9.63 |
-| `cray32-sse2` | 3.915 | not run | | 3.91 |
+| `hackbench32` | 10.905 | 17.79 | 1.6× | |
+| `hackbench32-int80` | 25.138 | 24.48 | 0.97× | |
+| `sqlite32` | 7.400 | 33.70 | 4.6× | |
+| `startup32` | 6.982 | 29.15 | 4.2× | |
+| `cray32-small` | 0.669 | 80.92 | 121× | 0.58 |
+| `cray32-strict-small` | 0.578 | 86.50 | 150× | 0.61 |
+| `cray32-sse2-small` | 0.315 | 10.27 | 32.6× | 0.25 |
+| `cray32` | 9.131 | not run | | 9.19 |
+| `cray32-strict` | 8.744 | not run | | 9.63 |
+| `cray32-sse2` | 3.920 | not run | | 3.91 |
 
 QEMU runs x87 code in software, which is why the x87 rows are so large; they say more about QEMU than about natemu.
 `hackbench32-int80` is level with QEMU: natemu has no fast path yet for system calls made by INT 0x80.
 
-SciMark, as for 64-bit code (Mflops, higher is better; per kernel the median of the 3 boots' first runs; QEMU's one
-boot's first run; real x86 the same binaries on the Ryzen, November 20-21, 2026):
+SciMark, as for 64-bit code (Mflops, higher is better; per kernel one boot's first run, as QEMU's; real x86 the same
+binaries on the Ryzen, November 20-21, 2026):
 
 | SciMark, 32-bit | FFT | SOR | Monte Carlo | sparse | LU |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| x87: natemu | 1298 | 1643 | 292 | 1186 | 1938 |
+| x87: natemu | 903 | 1722 | 293 | 1195 | 1946 |
 | x87: QEMU | 10.9 | 30.6 | 15.9 | 26.2 | 21.6 |
-| x87: speed-up | 119× | 54× | 18× | 45× | 90× |
+| x87: speed-up | 83× | 56× | 18× | 46× | 90× |
 | x87: real x86 | 1869 | 1226 | 852 | 4378 | 4571 |
-| SSE2: natemu | 2649 | 3887 | 257 | 2911 | 6693 |
+| SSE2: natemu | 2621 | 4170 | 260 | 3086 | 6773 |
 | SSE2: QEMU | 149 | 312 | 33 | 297 | 434 |
-| SSE2: speed-up | 18× | 12× | 7.8× | 9.8× | 15× |
+| SSE2: speed-up | 18× | 13× | 7.9× | 10× | 16× |
 | SSE2: real x86 | 4098 | 2887 | 796 | 5541 | 10276 |
 
 ## Whole-system workloads
@@ -228,16 +217,16 @@ add to memory, compare with a constant, a byte load, an SSE load). Each is timed
 accesses (2,000,000 for the mixed loop), the median of 3 samples. The loop's accesses overlap in the processor, so these
 are averages per access, not the time one access takes.
 
-Bench case `compat-tls-natemu`; Apple M4; natemu 670fab60; November 23, 2026. Nanoseconds per access, lower is better:
+Bench case `compat-tls-natemu`; Apple M4; natemu d56894a0; November 30, 2026. Nanoseconds per access, lower is better:
 
 | Loop | flat DS | FS, 4 GiB limit | FS, 4 KiB limit | GS, 4 KiB limit |
 | --- | ---: | ---: | ---: | ---: |
-| dword load and store | 0.173 | 0.179 | 0.564 | 0.557 |
-| mixed forms | 0.219 | 0.254 | 0.626 | not run |
+| dword load and store | 0.171 | 0.180 | 0.540 | 0.540 |
+| mixed forms | 0.217 | 0.246 | 0.625 | not run |
 
 Checking the limit costs about 0.4 ns per access. Through Linux's 4 GiB FS, which compiles to the same
 code as on main (no check, the base added from the loaded segment), the dword loop is level with flat DS and the mixed
-loop about 15% slower, beyond the samples' spread: that is the base addition, not the limit check. A read-only or expand-down FS or GS segment (no known program uses one) is
+loop about 13% slower, beyond the samples' spread: that is the base addition, not the limit check. A read-only or expand-down FS or GS segment (no known program uses one) is
 checked by natemu's in-VM runtime on every access instead, which is far slower; [the checkpoint C
 findings](restructure/m2-checkpoint-c-findings.md#performance) say by how much.
 
@@ -247,14 +236,14 @@ from 64-bit into 32-bit code, one from there back into 64-bit code, and the two 
 instructions. It is timed on the host as the difference between 1 and 2 million iterations, so start-up and translation
 drop out; the median of 3 such pairs.
 
-Bench case `mixed-far-natemu`; Apple M4; natemu 670fab60; November 23, 2026:
+Bench case `mixed-far-natemu`; Apple M4; natemu d56894a0; November 30, 2026:
 
 | | Time |
 | --- | ---: |
-| One iteration (4 far transfers) | 1,813 ns |
-| Per far transfer, at most | about 450 ns |
+| One iteration (4 far transfers) | 1,760 ns |
+| Per far transfer, at most | about 440 ns |
 
-The three pairs read 1,793 to 1,823 ns per iteration.
+The three pairs read 1,754 to 1,765 ns per iteration.
 
 ## Paper (Minecraft server) start
 
@@ -267,35 +256,34 @@ the same files. A start is timed from `java -jar` to Paper's "Done" line, after 
 has no internet at any point it is measured, and Paper needs none: its launcher finds Mojang's server jar already in
 place. `tests/bench/run_paper.py` describes the case in full.
 
-Bench case `guest-paper`; Apple M4; natemu e5b3cf39; November 27, 2026; seconds, the median of 3 boots:
+Bench case `guest-paper`; Apple M4; natemu d56894a0; November 30, 2026; seconds, the median of 3 boots:
 
 | Start in the boot | Time | The 3 boots | Paper's own "Done" | The 3 boots |
 | --- | ---: | ---: | ---: | ---: |
-| first | 21.4 | 20.94–21.56 | 19.06 | 19.06, 19.18, 18.66 |
-| second | 20.24 | 20.08–20.27 | 18.50 | 18.51, 18.50, 18.25 |
+| first | 19.55 | 19.39–19.75 | 17.58 | 17.41, 17.58, 17.77 |
+| second | 19.64 | 19.57–19.74 | 18.05 | 18.00, 18.05, 18.16 |
 
-The M1 runtime changes (cross-page guard stubs, checked links, low-CR3-rate plain links, shadow fault-around and the caps; not isolated
-individually on Paper) moved these times.
+The unified code store ([the plan](restructure/kde-desktop-plan.md)) moved these times.
 
 ## Display
 
 The Bochs display (`[display] device = "bochs"`): the guest's `bochs` DRM driver sets the 1024 x 768 mode, and
 `kms_pattern bench` (`tests/devices/kms_pattern.c`) copies 1 GiB of full frames into the framebuffer through the dumb
 buffer's own mapping, then the same amount into a buffer in guest RAM. The framebuffer is mapped device memory, so the
-guest writes it natively: it runs at the speed of RAM. Then the program holds the pattern on the screen, and under
+guest writes it natively: it runs at about the speed of RAM. Then the program holds the pattern on the screen, and under
 natemu the runner takes 100 PNG snapshots of it through the control socket (`snapshot`, timed as a client sees it: the
 copy, the PNG, the base64 JSON line and the client's decoding). The control group is QEMU's `bochs-display` on the same
 Mac (TCG), the same guest and program. 1 vCPU, 2 GiB, one run each (`tests/devices/run_display.py bench`).
 
-Bench cases `display-fill` and `display-fill-qemu`; Apple M4; November 24, 2026; natemu 3b13c1d0, QEMU with natemu 45bdaa88's
-run:
+Bench cases `display-fill` and `display-fill-qemu`; Apple M4; natemu d56894a0, November 30, 2026; QEMU November 24,
+2026, with natemu 45bdaa88's run:
 
 | | natemu | QEMU |
 | --- | ---: | ---: |
-| 1 GiB into the framebuffer | 0.026 s (38.3 GiB/s) | 0.301 s (3.3 GiB/s) |
-| 1 GiB into guest RAM | 0.027 s (37.6 GiB/s) | 0.289 s (3.5 GiB/s) |
-| framebuffer / RAM | 0.98 | 1.04 |
-| a 1024 x 768 snapshot | 4.6 ms | |
+| 1 GiB into the framebuffer | 0.028 s (35.4 GiB/s) | 0.301 s (3.3 GiB/s) |
+| 1 GiB into guest RAM | 0.026 s (39.0 GiB/s) | 0.289 s (3.5 GiB/s) |
+| framebuffer / RAM | 1.10 | 1.04 |
+| a 1024 x 768 snapshot | 4.5 ms | |
 
 The pattern's PNG is 27 KB; a busier picture compresses less and takes longer to encode.
 
@@ -311,23 +299,21 @@ pixels with AVX2's gather instructions); the SSE4.1 columns hold it to SSE4.1 (`
 own check of the pictures (`--validate`), which passes on every scene that has one.
 
 Bench cases `glmark2-natemu` and `glmark2-natemu-sse41` (4 vCPUs, 4 GiB, translation cache off); Apple M4; natemu
-e5b3cf39; November 27, 2026. QEMU 11.1.2 on the same M4 (TCG, the CPU model of the other guest benchmarks): cases
+d56894a0; November 30, 2026. QEMU 11.1.2 on the same M4 (TCG, the CPU model of the other guest benchmarks): cases
 `glmark2-qemu` and `glmark2-qemu-sse41`, November 25, 2026. Real x86: cases `glmark2-kvm` and `glmark2-kvm-sse41`, the same
 kernel and pinned Debian userland recipe under KVM on the Ryzen with the same CPU model, November 25, 2026.
-Score (mean FPS of the ten scenes), higher is better, the median of 5 boots (per-scene FPS await extraction from
-`e5b3cf39`'s run record):
+Score (mean FPS of the ten scenes), higher is better, the median of 5 boots:
 
 | | natemu, AVX2 | natemu, SSE4.1 | QEMU, AVX2 | QEMU, SSE4.1 | real x86, AVX2 | real x86, SSE4.1 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **score** | **534** | **843** | **38** | **37** | **1109** | **931** |
-| the 5 boots | 529 to 561 | 831 to 857 | 33 to 42 | 36 to 40 | 1104 to 1117 | 925 to 947 |
+| **score** | **541** | **843** | **38** | **37** | **1109** | **931** |
+| the 5 boots | 536 to 549 | 839 to 851 | 33 to 42 | 36 to 40 | 1104 to 1117 | 925 to 947 |
 
 natemu is **14×** as fast as QEMU on AVX2 and **23×** on SSE4.1.
 
 Real x86 gains 19% from AVX2; natemu runs each 256-bit AVX2 operation as two 128-bit halves, so AVX2 brings it little
 here (it scores lower than its own SSE4.1 run), and its gathers, now run inside the translated code, are still a load
-per element. (Both `glmark2` cases at `e5b3cf39` overlap `535ca1e9`'s five-boot spreads;
-see [frame-keyed-plan.md](restructure/frame-keyed-plan.md#l64-a1-low-cr3-rate-plain-links-and-m4-confirmation-e5b3cf39).)
+per element.
 
 ## Web browsing (Speedometer 3.1)
 
@@ -341,26 +327,24 @@ that server, which prints them on the console. Firefox starts with a fresh profi
 translates the browser from nothing. Each boot runs Speedometer's 20 suites 5 times (`iterationCount=5`); its score is
 the mean of the 5 iterations' scores.
 
-Bench case `speedometer-natemu` (4 vCPUs, 4 GiB, translation cache off); Apple M4; natemu e5b3cf39;
-November 27, 2026. QEMU 11.1.2 on the same M4 (TCG, the CPU model of the other guest benchmarks): case `speedometer-qemu`,
+Bench case `speedometer-natemu` (4 vCPUs, 4 GiB, translation cache off); Apple M4; natemu d56894a0;
+November 30, 2026. QEMU 11.1.2 on the same M4 (TCG, the CPU model of the other guest benchmarks): case `speedometer-qemu`,
 November 25, 2026. Real x86: case `speedometer-kvm`, the same kernel and guest under KVM on the Ryzen with the same CPU
 model, November 25, 2026. The median of 3 boots:
 
 | | Speedometer score | the 3 boots |
 | --- | ---: | ---: |
-| natemu | **3.16** | 3.03 to 3.23 |
+| natemu | **3.40** | 3.38 to 3.44 |
 | QEMU | **1.43** | 1.39 to 1.45 |
 | real x86 | **16.1** | 16.1 to 16.2 |
 
-natemu is 2.2 times as fast as QEMU here (the real x86 control on the Ryzen is shown for reference, not as a cross-machine
-ratio; natemu's 20-suite geometric mean time is 321.2 ms, and per-suite times await extraction from `e5b3cf39`'s run record).
-The M1 changes (cross-page guard stubs, checked links, low-CR3-rate plain links, shadow fault-around and the caps; not isolated
-individually on Speedometer) moved natemu's numbers.
+natemu is 2.4 times as fast as QEMU here (the real x86 control on the Ryzen is shown for reference, not as a cross-machine
+ratio; natemu's 20-suite geometric mean time is 297.8 ms).
 
-**With the translation cache warm** (bench case `speedometer-natemu-warm`, the same M4, natemu e5b3cf39,
-November 27, 2026): natemu keeps its translated code on disk across boots, as a desktop keeps it across sessions. One
-untimed boot fills the cache, then 3 timed boots reuse it. The score is **3.17** (3.170 to 3.181; geometric mean 319.6 ms),
-matching cold.
+**With the translation cache warm** (bench case `speedometer-natemu-warm`, the same M4, natemu d56894a0,
+November 30, 2026): natemu keeps its translated code on disk across boots, as a desktop keeps it across sessions. One
+untimed boot fills the cache, then 3 timed boots reuse it. The score is **3.44** (3.40 to 3.45; geometric mean 294.8 ms),
+matching cold. The unified code store ([the plan](restructure/kde-desktop-plan.md)) moved the warm score.
 The disk cache no longer looks up or stores code on pages the guest writes at run time (such as what Firefox's JavaScript
 compiler writes), and an answer cached for one address is moved to the address that asks for it; the debug tier's
 `speedometer-profile-warm` shows where the warm boots' time goes.
@@ -377,26 +361,25 @@ resident (no request log), 4 vCPUs, 8 GiB, `--speculation-barriers` and natemu's
 and `desktop-kde-browser` in `tests/bench/family.toml`). Each starts an application cold, closes it and starts it a
 second time in the same boot; `desktop-kde-browser` ends with Speedometer 3.1 in Chromium (5 iterations).
 
-Bench cases `desktop-kde` and `desktop-kde-browser`; Apple M4; natemu e5b3cf39; November 27, 2026;
-one run each (no QEMU desktop control has been measured yet; `shell_mapped`, application totals, and Chromium's
-third start await extraction from `e5b3cf39`'s run records):
+Bench cases `desktop-kde` and `desktop-kde-browser`; Apple M4; natemu d56894a0; November 30, 2026;
+one run each (no QEMU desktop control has been measured yet):
 
 | Phase or application | Metric | `desktop-kde` | `desktop-kde-browser` |
 | --- | --- | ---: | ---: |
-| Session start | `idle_desktop`, s | 25.5 | 25.3 |
-| Konsole | 1st start, s | 1.618 | |
-| | 2nd start, s | 0.976 | |
-| Dolphin | 1st start, s | 1.62 | |
-| | 2nd start, s | 1.211 | |
-| Chromium | 1st start, s | | 8.097 |
-| | 2nd start, s | | 3.969 |
-| Firefox ESR | 1st start, s | | 9.459 |
-| | 2nd start, s | | 4.811 |
-| Chromium (Speedometer 3.1) | score (5 iterations) | | **2.90 ± 0.59** |
+| Session start | `idle_desktop`, s | 22.6 | 23.0 |
+| Konsole | 1st start, s | 1.030 | |
+| | 2nd start, s | 0.554 | |
+| Dolphin | 1st start, s | 0.921 | |
+| | 2nd start, s | 0.601 | |
+| Chromium | 1st start, s | | 6.223 |
+| | 2nd start, s | | 2.477 |
+| Firefox ESR | 1st start, s | | 7.381 |
+| | 2nd start, s | | 1.960 |
+| Chromium (Speedometer 3.1) | score (5 iterations) | | **4.30 ± 0.89** |
 
-The M1 changes (cross-page guard stubs, checked links, low-CR3-rate plain links, shadow fault-around and the caps; not isolated individually on
-the desktop) moved session start, warm browser starts and Speedometer. UI frame rates stay in the diagnostic record until
-a presentation counter replaces today's display notifications, which are capped at one per 50 ms.
+The unified code store ([the plan](restructure/kde-desktop-plan.md)) moved session start, every application start and
+Speedometer. UI frame rates stay in the diagnostic record until a presentation counter replaces today's display
+notifications, which are capped at one per 50 ms.
 
 ## CPU vulnerability mitigations
 
