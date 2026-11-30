@@ -717,6 +717,16 @@ reproduction defects block.
   Chromium's second start 2.62 → 2.49 s, Firefox's 2.11 → 2.02 s (A/B 9: 3.37), Speedometer 4.35; `guest-build` 1v
   level (7.02 / 5.58 s against 6.93 / 5.57), 4v 3.15 / 2.15 s (A/B 9 3.28 / 2.19). **Kept**, MODE 55 at the merge.
 
+- **A/B 12: `u7-fallthru` @`9bbd7c10`** (an absolute guarded block's guard as a nine-word check that falls into its
+  body, its miss path in the lead; [u7-fallthru.md] on its branch), stacked on `d886e7da` as `u7-ft-ab` `7c807c83`.
+  Mac mini M4, two interleaved rounds against `d886e7da` (`~/natemu-u7c`, `~/natemu-u7cr`, runs
+  `20261130-134950-74a8` … `-135623-bf2e`): `guest-7zip` 1v 3.65 / 3.68 → 3.67 / 3.69 s (the case it was for: level),
+  `guest-mem`, `guest-build` 1v and 4v level, `guest-locks` and `guest-hackbench` 4v inside their spread;
+  `speedometer-natemu` 3.46 / 3.40 → 3.53 / 3.52 (one run each, `-135658-40b8`, `-140126-aa9c`); plain desktop
+  (`-140551-1754`, one run) boot 1 235.8 → 226.8 s, but Chromium's second start 2.49 → 3.14 s and Firefox's 2.02 →
+  2.99 s; `shared-stop::tail` fails on the stack (M2 run `20261130-135027-8d6d`). **Not kept:** no gain on 7-Zip, and
+  the residual +2.6% there is left as a trade-off candidate.
+
 ### U7 Land
 
 - **Work:** section 9's full mutation set; the gate at the exact commit (a mosaic allowed); the scorecard against `main`
