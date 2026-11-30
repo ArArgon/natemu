@@ -3010,9 +3010,15 @@ def main():
                     if name == 'pic-global-nonpoison':
                         ev = k1.get('region_evidence') or {}
                         local_edges = ev.get('local_edges', [])
-                        if not any(e['source_rip'] in (RV1 + 0x800, RV3 + 0x800, RV3 + 0x804) and e['target_rip'] == RV3 and e['enters_body'] is True for e in local_edges):
-                            high = [(hex(e['source_rip']), hex(e['target_rip'])) for e in local_edges if e['source_rip'] >= RV1 or e['target_rip'] >= RV1]
-                            problems.append(f'cpu{v} pic-global-nonpoison missing LOCAL edge ->RV3 (total={len(local_edges)}, high={high[:16]})')
+                        # U3: the translation's `jmp 0` is linked locally only into a translation of its page; Y at
+                        # offset 0 was placed absolute (for `np4`), and nothing is shared at link time (the per-vCPU
+                        # linker's `need_share` is not built), so that exit is a checked link, in the translation's own
+                        # addresses (its page base), until Y is a translation.
+                        checked = ev.get('checked_edges', [])
+                        if not (any(e['source_rip'] in (RV1 + 0x800, RV3 + 0x800, RV3 + 0x804) and e['target_rip'] == RV3 and e['enters_body'] is True for e in local_edges)
+                                or any(e['source_rip'] in (RV1 + 0x800, RV3 + 0x800, RV3 + 0x804) and e['source_translation'] and e['target_rip'] == e['source_rip'] & ~0xfff for e in checked)):
+                            high = [(hex(e['source_rip']), hex(e['target_rip'])) for e in local_edges + checked if e['source_rip'] >= RV1 or e['target_rip'] >= RV1]
+                            problems.append(f'cpu{v} pic-global-nonpoison missing LOCAL or CHECKED edge from the translation\'s `jmp 0` (total={len(local_edges)}, high={high[:16]})')
                     if name == 'pic-flush' and c['stats']['flushes'] < 2:
                         problems.append(f"cpu{v} flushes {c['stats']['flushes']}, want the driver's and the program's")
                 for v, c in enumerate(out['cpus'] if out and name == 'place-global' and not os.environ.get('NATEMU_PIC_TEST') else []):
