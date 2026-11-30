@@ -3,7 +3,8 @@
 The S4a regression on the KDE desktop (`desktop-kde-browser-profile`, Mac mini M4, 4 vCPUs) has three parts. (A), the
 full `INDEX` scan in zero-store `invalidate_own`, is fixed separately (diagnostic `cc6d0eaf`, handed to the `s4a-fix`
 branch). This page designs the two store-on fixes the owner chose (November 29, 2026): (1) store sizing and (2) the
-owner-only lookup. No code yet.
+owner-only lookup. Revised after Codex's review (accept-with-fixes, six P1s adopted, two P2s noted for S5); the
+code is on branch `s4a-perf`, stacked on `s4a-fix`.
 
 ## The evidence these fixes answer
 
@@ -29,29 +30,37 @@ at `cc6d0eaf` (338.6 s boot 1, Speedometer 2.43 ± 0.45).
 
 ## (1) Store sizing: the store replaces the private code rows
 
-**Mechanism.** When the budget chooses store mode, each vCPU's private row shrinks to its head plus one block's
-worth, and the store gets the memory the rows held: at least as much code as the private rows it replaces.
+**Mechanism.** When the budget chooses store mode, each vCPU's private row shrinks to its head, and the store gets
+the memory the rows held: at least as much code as the private rows it replaces.
 
-- **Private row in store mode.** The row is sized with capacity `MAX_BLOCK_BYTES` (32 KiB), so
-  `row_end(MAX_BLOCK_BYTES)` is `HEAD_BYTES + 32 KiB` and one 2 MiB mapping block backs it. The head (dispatcher,
-  step `SLOT`, `PROBES`, `TAIL`) stays, together with its private writable alias, as D14 requires. Nothing else is
-  placed in the private row in store mode today: `code_used` stays at the head's end. The step block's code lives at
-  `SLOT`, inside the head.
-- **Private `META` in store mode.** Only interpreter records filed through `file_private_interp` (and the step record)
-  use `META` in store mode (16 bytes used on the desktop). A new `Control::meta_limit` replaces the
-  `area::META_BYTES` comparison in `file_unready` and `file_private_interp`. The host sets it to `META_BYTES` with
-  the store off and to `STORE_META_RESERVE` (8 MiB) in store mode. Overflow takes the existing `full[1]` flush path.
-  The layout constant `META_BYTES` stays; only the budget and the limit change.
+- **Private row in store mode.** The row is sized with capacity 0 (`STORE_PRIVATE_CAPACITY`), so `row_end(0)` is
+  `HEAD_BYTES` and one 2 MiB mapping block backs it. The head (dispatcher, step `SLOT`, `PROBES`, `TAIL`) stays,
+  together with its private writable alias, as D14 requires. Nothing else is placed in the private row in store mode
+  today: `code_used` stays at the head's end, and the step block's code lives at `SLOT`, inside the head. With no
+  spare capacity, any private reservation in store mode fails outright (review P2.1: a 32 KiB spare could hide a
+  misrouted 64-byte reservation).
+- **Private `META` in store mode.** Only interpreter records filed through `file_private_interp` use `META` in store
+  mode (16 bytes used on the desktop); the step record lives in `LOOKUP`. Their number is bounded by `INTERP_MAX`
+  (16,384) between resets, which also reset `meta_used`. So `META` in store mode never exceeds
+  `FIRST_RECORD_OFFSET + INTERP_MAX × (Block + Insn, 16-aligned)`, about 4.25 MiB. A compile-time assertion checks
+  that bound against `STORE_META_RESERVE` (8 MiB), and the budget counts the reserve. No new `Control` field, so no
+  ABI mode change (review P1.3: an appended field an old host leaves at zero would make the first interpreter
+  allocation fail). The layout constant `META_BYTES` stays.
 - **Budget** (`crates/abi/src/execution.rs`, `budget_inputs` / `budget` / `budget_for_regions`):
-  - `budget_inputs` takes a `store: bool`. In store mode, `per_vcpu` counts `backing_bytes(row_end(MAX_BLOCK_BYTES))`
-    in place of `private_code`, and `STORE_META_RESERVE` in place of `META_BYTES`.
+  - `budget_inputs` takes a `store: bool`. In store mode, `per_vcpu` counts `backing_bytes(row_end(0))` in place of
+    `private_code`, and `STORE_META_RESERVE` in place of `META_BYTES`.
   - `budget` gets a floor: `r_min = ceil(n_vcpus × code_bytes / REGION_CODE)`, the store code that matches the
-    private rows it replaces (5 regions for 4 × 128 MiB). It caps `r_min` at `MAX_REGIONS` and at the `valid()`
-    bound.
+    private rows it replaces (5 regions for 4 × 128 MiB). It is computed unclamped. If no valid layout reaches it
+    (`r_min > MAX_REGIONS`, or `Layout::new(r_min).valid()` false), the budget is store off; it is never clamped to a
+    smaller store (review P1.1: a 3 GiB private cache on one vCPU needs 25 regions).
   - It then tries, in order:
     1. `r` from `max(want, r_min)` down to `r_min` with the desired answer cap;
     2. `r_min` with the answer cap trimmed toward its floor (`clamp_ans`);
-    3. otherwise store off (`store_regions = 0`), computed again with store-off `per_vcpu`.
+    3. otherwise store off.
+  - Store off is one function, `budget_off`: `store_regions = 0`, store-off `per_vcpu` (full rows and `META`), and the
+    answer cap clamped from that `avail`. The automatic fallback and a forced store off (`NATEMU_STORE_OFF=1`) both
+    use it, chosen before any answer allowance is taken (review P1.2: today the forced path keeps the answer cap of a
+    store budget whose private charge was smaller).
   - The rule no longer drops to fewer than `r_min` regions. The measurement shows that a store smaller than the rows
     it replaces loses to store off.
   - `budget_for_regions` (an explicit `--shared-code` value) keeps the operator's region count, but uses the
@@ -64,9 +73,9 @@ worth, and the store gets the memory the rows held: at least as much code as the
 - **Host** (`crates/host/src/execution.rs` `prepare_at_alias`, lines 952-1000). Today the vCPU stride
   (`BACKING_BYTES + backing_bytes(code_end)`, line 961) is computed before the store layout (line 981). The order
   reverses:
-  1. Decide the budget (store on or off) first.
-  2. Set `code_end = row_end(if store { MAX_BLOCK_BYTES } else { code_bytes })`.
-  3. Then compute the stride, `control.code_bytes` (line 1084) and `meta_limit`.
+  1. Decide the budget (store on, or `budget_off` for a forced or automatic store off) first.
+  2. Set `code_end = row_end(if store { STORE_PRIVATE_CAPACITY } else { code_bytes })`.
+  3. Then compute the stride and `control.code_bytes` (line 1084) from it.
 
   Every host reader of private code goes through `control.code_bytes` / `code_at`, and line 2238 already switches to
   `store.code_end()` when the store exists. The `NATEMU_STORE_OFF=1` path and the budget's own fallback to store off
@@ -79,7 +88,7 @@ worth, and the store gets the memory the rows held: at least as much code as the
   already written for any region count, and tested at 1 and several regions (`run_s4a.py` region cap,
   `NATEMU_STORE_REGION_CAP`).
 - The private row's only users in store mode are the head and the step slot, both inside the head. Any private code
-  reservation in store mode is a bug. `Seg::reserve` against a 32 KiB capacity then fails and takes the `full[0]`
+  reservation in store mode is a bug. `Seg::reserve` against capacity 0 then always fails and takes the `full[0]`
   flush, so a mistake is a flush loop, not a wild write. A test watches for it (below).
 
 **Alternatives rejected.**
@@ -99,11 +108,15 @@ worth, and the store gets the memory the rows held: at least as much code as the
 **Tests.**
 - abi unit test `budget_store_floor`:
   - 16 GiB host, 8 GiB guest, 4 vCPUs, 128 MiB code: `store_regions ≥ 5`, and `per_vcpu` counts the head-only row.
-    Today's code returns 1 region, so the test fails on `f27e293f` and passes with the fix.
-  - With `avail` too small for `r_min`, the budget returns `store_regions = 0`. Today it returns 1.
-- Host test (beside line 12461): `prepare_at_alias` in store mode gives a stride with the head-only row,
-  `control.code_bytes == row_end(MAX_BLOCK_BYTES)`, and `meta_limit == STORE_META_RESERVE`. With
-  `NATEMU_STORE_OFF=1` it gives the full row.
+    Today's code returns 1 region, so the test fails on the base and passes with the fix.
+  - With `avail` too small for `r_min`, the budget returns `budget_off`'s result. Today it returns 1 region.
+  - The floor's edge: `n × code` exactly `16 × REGION_CODE` gives 16 regions on a large host; one byte more gives
+    store off, never a clamped 16 (review P1.1).
+  - The D9 matrix (`d9_budget_accounts_for_all_private_spans_trims_and_falls_back`) gets its new expected rows.
+- Host test: `prepare` in store mode gives a stride with the head-only row and `control.code_bytes == HEAD_BYTES`;
+  with the store forced off it gives the full row and `budget_off`'s answer cap (review P1.2).
+  - The existing row-of-regions mapping test (`the_code_area_is_a_row_of_regions_behind_head_aliases`) is pinned to
+    store off, with its page-table checks kept (review P1.4).
   - Mutation check: keep the old stride and the test must fail.
 - Runtime check: `store-test-reclaim` and the S4a system family (`tests/system/run_s4a.py`) at the new default size,
   plus one case with `NATEMU_STORE_REGION_CAP=1` so the full and reclaim path still runs.
@@ -161,6 +174,12 @@ keep the salted key.
 - With no unshareable blocks, S5 drops the salted find altogether.
 - So S5 either reuses the helper with a different owner argument or deletes the salt; nothing in the table format has
   to be undone.
+- Review P2.2, for S5's own design: key selection and adoption need separate rules. A published template can become
+  `BLOCK_UNSHAREABLE` after publication (cache.rs ~2411) and stay visible at its unsalted slot, so finds and adoption
+  must check specialization and current state, not only the key. Passing `None` as the owner today also turns off
+  the `GEN_ROLLED` rejection in several probes (`gens_live_in_mode(.., only_owner.is_some())`), so rollover handling
+  must be chosen from store mode, not from the owner argument. The salt helper stays pure (it only computes a key).
+  S5's planned post-store generation-order check for resident writes and windowless DMA comes before peers execute.
 
 **Alternatives rejected.**
 - *Owner bits in the slot word* (6 of the 24 tag bits). Peers are skipped without a record read, but all n copies
@@ -180,12 +199,18 @@ keep the salted key.
 
 **Tests.**
 - cache_s1 host unit test `owner_salted_find`: one Table, the same `(gpa0, rip, context)` published for owners 0 to 3.
-  A find for owner 2 returns owner 2's record, calls the probe once, and leaves `peer_skipped == 0`. With
-  `salt = 0` (the mutation) it skips 2 peers or more and calls the probe 3 times, so the test fails on today's code.
-- `owner_guard_on_collision`: two owners whose salted keys are forced onto one slot with equal tags (a test-only
-  `salt` override). The find for one owner never returns the other's record.
-- Existing: NC3a's unready-record skip (execution.rs 8738-8850) and the collision-chain test (14131) moved onto
-  `store_key`, the S4a system family, K1, and the x3/SMP smoke with the store on.
+  A find for owner 2 returns owner 2's record, and leaves `peer_skipped == 0`. Unsalted (today's code) it skips the
+  peers published before it, so the test fails on the base.
+- `owner_guard_on_collision` (review P1.4, no production salt override): seed a peer's record at the target owner's
+  salted home slot with the target's tag. A find for the target owner first misses (the owner guard rejects the
+  peer); the owner's publication returns `Published::Here`, not `Adopt` of the peer; a second find hits that exact
+  owner record id. Removing the owner guard from the probes makes it fail.
+- Existing: NC3a's unready-record skip and the collision-chain host tests keep the unsalted key, which is the
+  zero-store key (`store_key(.., None)` equals `fkeys::hash`).
+- System fixtures (`tests/system/run_s4a.py`, review P1.4): `owner-only` and `owner-only-unshareable` no longer
+  require `peer_blocks_skipped >= 1`, which a correct salt makes 0. They require instead what owner-only means: each
+  vCPU placed its own copy of the shared functions (their RIPs in every vCPU's `block_rips`), the guest results are
+  right, and `foreign_entries == 0`.
 - Desktop counter (deciding run): `peer_blocks_skipped` per vCPU from about 5.2e8 to under 1e5.
 
 ## Deciding measurement
@@ -197,28 +222,31 @@ run each, store on (the default):
 
 Short case first: `guest-build`, then the desktop.
 
-**Baseline.**
+**Baseline** (review P1.5). Same machine, same case options and vCPU count, built with (A) fixed:
 - Desktop: store off with (A) fixed, run `20261129-194110-5305` (`cc6d0eaf`): 338.6 s boot 1, Speedometer
-  2.43 ± 0.45, idle desktop 33.1 s. It is reused, not measured again.
-- `guest-build`: the stored store-off run at `f27e293f` (16.37 s; (A) does not touch it). Run it again only if the
-  store-on result is within twice its noise.
+  2.43 ± 0.45, idle desktop 33.1 s. Reused, not measured again.
+- `guest-build`: store off with (A) fixed, two runs for its noise (the coordinator is taking them on the M4). The
+  stored `f27e293f` run predates (A), which changes zero-store L1 fills and record filing, so it is not the baseline.
+- Noise: same-build repeats only. The S2/S3/S3b spread (311 to 359 s) spans different builds and is not noise. A
+  difference within about twice the same-build noise gets a second run of the change.
 
 **Decision.**
-- Store on at or under the baseline within noise keeps store mode the default. The noise to use is the S2/S3/S3b
-  spread on the M4: boot 1 from 311 to 359 s, Speedometer ±0.5.
-- If store on is still worse:
-  1. Check the counters first: `capacity_flushes` and `barrier_epoch` no higher than store off's,
-     `peer_blocks_skipped` about 0, and host translate requests near store off's 12.9M.
-  2. Once those hold, the rest is D12.
+- Store on at or under the baseline within noise keeps store mode the default.
+- If store on is still worse, check the counters first: store-on flush participation and barrier wait time against
+  store off's private flushes (store off never advances `barrier_epoch`, so compare `flushes` and `flush_us`),
+  `peer_blocks_skipped` about 0, and host translate requests near store off's 12.9M.
 
-## What remains of D12 to measure after (1) and (2)
+## What this A/B measures, and D12 (review P1.6)
 
-With flushes and peer reads gone, store on against store off differs by D12's checked exits alone:
-- the exits that reach the dispatcher: enter count 116M → 214M and enter_copy 106M → 210M in `c7d2`;
-- the extra L1 probes and misses they cause: lookup 368M → 651M and miss 169M → 404M, both partly flushes today;
-- revalidate (142M → 249M);
-- minus the link and patch work they save (link 48.5 s, patch 7.7 s).
+Store on against store off, after (1) and (2), is **S4a's combined cost**, not D12's alone. Even with equal
+translation and flush counts the two modes differ in:
+- D12's checked exits (dispatcher entries, extra L1 probes and misses, revalidation, minus the link and patch work
+  they save: link 48.5 s, patch 7.7 s in `8b76`);
+- the flush protocol: a store flush waits for every peer at the barrier, a private flush completes locally;
+- publication: store publication probes every occupied slot on its way to find reusable dead records
+  (`Table::publish_capped`), which `peer_blocks_skipped` does not count (it counts execute and template finds only).
 
-Report those buckets against the baseline from the same deciding run. Add the 1-vCPU `guest-build-sample` profile split
-(dispatch against block bodies; on the rented M4 it was 4.8 s against 1.6 s in dispatch, an experiment). Then D12's
-cost is known before S5 compares adoption on and off (D12's own rule).
+Report the A/B as S4a's cost, with those buckets and counters beside it. If a decision needs D12's cost alone, it
+takes another A/B that holds the layout and budget fixed (store on) and varies only the exit form; that is not part
+of this change. The 1-vCPU `guest-build-sample` split (dispatch against block bodies: 4.8 s against 1.6 s in
+dispatch on the rented M4, an experiment) gives a first view.
