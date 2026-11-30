@@ -1036,6 +1036,9 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
             && cache::cold_exit(b, o)
         {
             cache::control().cold_exits += 1;
+            // U6: with the `svc` word a link by now, a peer linked the exit after this vCPU passed its trampoline.
+            let raced = cache::readable_word(elr.wrapping_sub(4)) != Some(natemu_abi::pic::SVC_LINK);
+            cache::control().unified.cold_exits_by[usize::from(!raced)] += 1;
         }
         // PIC study stage 3: shared code runs for the address its page-base slot names ([`cache::running_rip`]); its link
         // points' targets are its translation's, moved there (x0, built from the same slot, is the same).
@@ -1111,6 +1114,17 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
                 s.links += n;
             }
             crate::perf::leave(p);
+        } else {
+            // U6: why this trip links nothing ([`natemu_abi::execution::cache::unified::NO_LINK`]).
+            use natemu_abi::execution::cache::unified::{NO_MOVED, NO_SOURCE, NO_TARGET};
+            let cause = if s.generation != generation || s.cpu.rip != exit {
+                NO_MOVED
+            } else if source.is_none() {
+                NO_SOURCE
+            } else {
+                NO_TARGET
+            };
+            cache::control().unified.link_none[cause] += 1;
         }
         try_enter(&mut s, target_id);
         dispatch(&mut s)

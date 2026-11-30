@@ -1726,6 +1726,16 @@ struct K1Unified {
     guard_misses: u64,
     guard_miss_dead: u64,
     transfers: std::collections::BTreeMap<&'static str, [u64; 2]>,
+    /// U6 experiment 1 (`cache::unified::{NO_LINK, CHECKED_BY, CHECKED_TO, COLD_EXITS}`).
+    link_none: std::collections::BTreeMap<&'static str, u64>,
+    links_checked_by: std::collections::BTreeMap<&'static str, u64>,
+    transfers_checked: std::collections::BTreeMap<&'static str, [u64; 2]>,
+    transfers_checked_pic: [u64; 2],
+    cold_exits_by: std::collections::BTreeMap<&'static str, u64>,
+}
+/// [`cache::Unified`] as the K1 report writes it, on one line.
+pub fn unified_json(u: &cache::Unified) -> String {
+    serde_json::to_string(&K1Unified::from(u)).expect("counters serialize")
 }
 impl Default for K1Unified {
     fn default() -> Self {
@@ -1765,6 +1775,11 @@ impl From<&cache::Unified> for K1Unified {
             guard_misses: u.guard_misses,
             guard_miss_dead: u.guard_miss_dead,
             transfers: cache::unified::FORMS.into_iter().zip(u.transfers).collect(),
+            link_none: cache::unified::NO_LINK.into_iter().zip(u.link_none).collect(),
+            links_checked_by: cache::unified::CHECKED_BY.into_iter().zip(u.links_checked_by).collect(),
+            transfers_checked: cache::unified::CHECKED_TO.into_iter().zip(u.transfers_checked).collect(),
+            transfers_checked_pic: u.transfers_checked_pic,
+            cold_exits_by: cache::unified::COLD_EXITS.into_iter().zip(u.cold_exits_by).collect(),
         }
     }
 }

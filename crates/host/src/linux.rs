@@ -1496,6 +1496,9 @@ impl Prepared {
                 // split-check plan step A: linker entries through a split block's cold code (`cold_exits`).
                 let kinds: Vec<String> = (0..128).filter(|&k| c.system_counts[k] != 0).map(|k| format!("{k:x}:{}", c.system_counts[k])).collect();
                 eprintln!("natemu-system-counts vcpu {v} stack {} kinds {} cold_exits {}", c.stack_checks, kinds.join(","), c.cold_exits);
+                // U6: the unified store's counters of this vCPU as the K1 report names them, for the guest benchmarks'
+                // records (`tools/bench/run.py` sums them over the vCPUs).
+                eprintln!("natemu-unified vcpu {v} {}", crate::execution::unified_json(&c.unified));
             }
         }
         if let Some(e) = supervision.error {

@@ -3997,6 +3997,7 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
     let source = block_by_id(source_id);
     let target = block_by_id(target_id);
     if is_dead(source) || is_dead(target) || source.context != target.context {
+        control().unified.link_none[area::unified::NO_DEAD] += 1;
         return Linked::None;
     }
     let code = code_of(target);
@@ -4022,10 +4023,16 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
         Form::Local => link_entry(source, code),
         Form::Guarded => block_guard_entry(code) - exec_code_va(),
         Form::Checked => match vm_slot(source.context) {
-            0 => return Linked::None,
+            0 => {
+                control().unified.link_none[area::unified::NO_FORM] += 1;
+                return Linked::None;
+            }
             k => area::head_at(u64::from(source.code), slot_at(k)),
         },
-        Form::None => return Linked::None,
+        Form::None => {
+            control().unified.link_none[area::unified::NO_FORM] += 1;
+            return Linked::None;
+        }
     };
     if direct {
         // (Counted before the limits are read: a vCPU that publishes new limits and then reads 0 here knows no direct
@@ -4091,13 +4098,32 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
         c.unified.links_far += 1;
     }
     if made == 0 {
+        c.unified.link_none[area::unified::NO_ALREADY] += 1;
         return Linked::None;
     }
     let target_pic = target.flags & (INSTANCE | TRANSLATION) != 0;
     match form {
         Form::Local => c.unified.links_local += made,
         Form::Guarded => c.unified.links_guarded += made,
-        _ => c.unified.links_checked += made,
+        _ => {
+            c.unified.links_checked += made;
+            // U6: why the exit is checked ([`area::unified::CHECKED_BY`]).
+            let one_page = facts.target_absolute && target.source_gpa[1] == u64::MAX;
+            let by = if far {
+                6
+            } else if !user(source.context) {
+                usize::from(!one_page || source_pic)
+            } else if source_pic {
+                2
+            } else if !facts.target_absolute {
+                3
+            } else if !facts.spec_ok {
+                5
+            } else {
+                4
+            };
+            c.unified.links_checked_by[by] += made;
+        }
     }
     // (The PIC study's counters, which the K1 report keeps: a checked link with a position-independent end, and links
     // by class.)
@@ -4184,7 +4210,39 @@ pub fn sample_transfer(b: &Block, offset: u64) {
         }
         None => return,
     };
-    control().unified.transfers[form][usize::from(user(origin.context))] += 1;
+    let cpl = usize::from(user(origin.context));
+    control().unified.transfers[form][cpl] += 1;
+    // U6: a checked exit, by what the slot's probe would find for its target in this vCPU's table now
+    // ([`area::unified::CHECKED_TO`]), and whether its source is position-independent.
+    if let (true, Some(p)) = (form == area::unified::CHECKED, point) {
+        let to = pic::moved(p.target, origin.rip, running_rip(origin), bits32(origin.context));
+        let t = control().l1_table as usize;
+        let (w0, w1) = area::l1_slots_of(to);
+        let held = (control().l1_contexts[t] == origin.context)
+            .then(|| [w0, w1].into_iter().find(|&w| !area::segment_slot(t, w) && unsafe { dl1(t, w).read() }[0] == to))
+            .flatten()
+            .filter(|&w| l1_block(t, w) != 0);
+        let class = match held {
+            None => 5,
+            Some(w) => {
+                let target = block_by_id(l1_block(t, w));
+                if target.flags & (SYSTEM | STEP) != 0 || target.code_size == 0 {
+                    4
+                } else if target.flags & (PIC | TRANSLATION | INSTANCE) != 0 {
+                    3
+                } else if target.source_gpa[1] != u64::MAX {
+                    2
+                } else {
+                    usize::from(unsafe { l1_owner(t, w).read() } & area::L1_GLOBAL == 0)
+                }
+            }
+        };
+        let u = &mut control().unified;
+        u.transfers_checked[class][cpl] += 1;
+        if origin.flags & (PIC | TRANSLATION | INSTANCE) != 0 {
+            u.transfers_checked_pic[cpl] += 1;
+        }
+    }
 }
 /// `link-check` builds (rung 2), at every patch: nothing is behind the target's stamp, nobody is armed, both blocks
 /// are ready, and the destination is what the form says (the target's entry for frames the source has, its stub at

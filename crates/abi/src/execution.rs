@@ -32,7 +32,9 @@ use crate::{
 /// ([`cache::guard_words`], [`cache::ctlb_entry`], `GUARD_LEAD` 64).
 /// 45: U3: each vCPU's stop RIP and host fences published beside `synced` ([`cache::store::limits_at`]).
 /// 46: `Block::adopters`, `Unified::adoption_refills`.
-pub const MODE: u64 = 46;
+/// 47: U6 experiment 1's counters (`Unified::link_none`, `links_checked_by`, `transfers_checked`,
+/// `transfers_checked_pic`, `cold_exits_by`).
+pub const MODE: u64 = 47;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -2052,8 +2054,44 @@ pub mod cache {
         pub transfers: [[u64; 2]; 5],
         /// L1 fills of a peer's block this vCPU had adopted before (its entry was emptied or evicted since).
         pub adoption_refills: u64,
+        /// U6: linker trips that made no link and are in none of `links_deferred_synced`, `links_armed`, by cause
+        /// ([`unified::NO_LINK`]).
+        pub link_none: [u64; 6],
+        /// U6: the checked links made, by why the exit is not direct ([`unified::CHECKED_BY`]).
+        pub links_checked_by: [u64; 7],
+        /// U6: the sampled checked transfers (`transfers[CHECKED]`) by what this vCPU's L1 held for the exit's
+        /// target at the stop ([`unified::CHECKED_TO`]), each `[supervisor, user]`.
+        pub transfers_checked: [[u64; 2]; 6],
+        /// U6: those of them whose source is position-independent code, `[supervisor, user]`.
+        pub transfers_checked_pic: [u64; 2],
+        /// U6: `Control::cold_exits` by what the exit's `svc` word held when the linker looked
+        /// ([`unified::COLD_EXITS`]).
+        pub cold_exits_by: [u64; 2],
     }
     pub mod unified {
+        /// [`super::Unified::link_none`]'s causes: the boundary moved before the link (a system instruction ran, an
+        /// event was delivered, the cache was flushed); no source to link (the step block, a dead block); the target
+        /// is not linked to (the step block, a breakpoint, an STI-first self-exit); a dead end or another context;
+        /// no form (a REP self-exit, no dispatcher slot); every word held a link already (a peer made it).
+        pub const NO_LINK: [&str; 6] = ["moved", "source", "target", "context", "form", "already"];
+        pub const NO_MOVED: usize = 0;
+        pub const NO_SOURCE: usize = 1;
+        pub const NO_TARGET: usize = 2;
+        pub const NO_DEAD: usize = 3;
+        pub const NO_FORM: usize = 4;
+        pub const NO_ALREADY: usize = 5;
+        /// [`super::Unified::links_checked_by`]'s reasons: a supervisor context's exit to an absolute block on one
+        /// page (what a global-page code TLB could guard) and its other exits; a user context's exit from
+        /// position-independent code, from absolute code into position-independent code, into an absolute block
+        /// with no guard stub, and across an x87 guess; and a direct link out of `b` reach.
+        pub const CHECKED_BY: [&str; 7] = ["sup_abs1", "sup_other", "pic_source", "pic_target", "unguarded", "spec", "far"];
+        /// [`super::Unified::transfers_checked`]'s classes: the target's L1 entry enters an absolute block on one
+        /// page through a global leaf, through a non-global one, an absolute block on two pages, a
+        /// position-independent one, anything else; or the table holds no entry for it (the slot misses).
+        pub const CHECKED_TO: [&str; 6] = ["abs1_global", "abs1", "abs2", "pic", "other", "miss"];
+        /// [`super::Unified::cold_exits_by`]: the `svc` word was a link by then (a peer linked the exit after this
+        /// vCPU passed its trampoline), or still the `svc`.
+        pub const COLD_EXITS: [&str; 2] = ["raced", "svc_left"];
         /// [`super::Unified::l1_emptied`]'s causes, in order.
         pub const EMPTIED: [&str; 6] = ["cr3", "invlpg", "fault", "kill", "arena", "evicted"];
         pub const CR3: usize = 0;

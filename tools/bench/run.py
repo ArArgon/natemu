@@ -76,6 +76,20 @@ def system_counts(stderr):
     return dict(stack=sum(int(l[0]) for l in lines), kinds=kinds, cold_exits=sum(cold) if len(cold) == len(lines) else None)
 
 
+def unified_counts(stderr):
+    """The unified store's counters (docs/restructure/u2-u3-impl.md section 6), summed over the vCPUs' `natemu-unified vcpu N
+    {json}` lines: numbers added, objects by key, lists element by element. None when the build prints none."""
+    def add(a, b):
+        if isinstance(b, dict): return {k: add((a or {}).get(k), v) for k, v in b.items()}
+        if isinstance(b, list): return [add(x, y) for x, y in zip(a or [None] * len(b), b)]
+        return (a or 0) + b
+    out = None
+    for line in re.findall(r'natemu-unified vcpu \d+ (\{.*\})', stderr):
+        try: out = add(out, json.loads(line))
+        except ValueError: pass
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     for name in ('--out', '--name', '--emu', '--vcpus', '--bench', '--kernel', '--initrd'): ap.add_argument(name, required=True)
@@ -196,6 +210,7 @@ def main():
     if a.sample_us: rec['sample_us'] = a.sample_us
     rec['fp_traps'] = fp_traps(pathlib.Path(f'{out}/{name}.stderr').read_text())
     rec['system_counts'] = system_counts(pathlib.Path(f'{out}/{name}.stderr').read_text())
+    if (u := unified_counts(pathlib.Path(f'{out}/{name}.stderr').read_text())) is not None: rec['unified'] = u
     if emu != 'natemu':
         rec['qemu'] = dict(version=subprocess.run([a.qemu, '--version'], capture_output=True, text=True).stdout.splitlines()[0], machine=QMACHINE, cpu=cmd[cmd.index('-cpu') + 1])
     # A boot stopped by the cap: which run it was in and how long that run had lasted, a lower bound on its time ("> cap").
