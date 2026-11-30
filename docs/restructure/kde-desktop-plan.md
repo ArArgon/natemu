@@ -357,18 +357,30 @@ reproduction defects block.
      `link` bucket).
   6. **With one vCPU the design is all cost.**
   7. **Kicks multiply:** every write to a hot JIT page kicks every vCPU that ever ran it (unmeasured).
-- **Hypotheses**, each with the measurement that decides it in U6 (none is built before its data says so):
-  - **A. A guard that checks generations**, in place of D3's checked links: the code-TLB entry carries the frame's 16-bit
-    generation, cross-page links become `svc`→`b stub` and are never undone, a second code TLB covers global pages, and
-    a dead block's stub forwards to its live successor. Decided by transfers by exit form and the dispatcher's share of
-    `guest` time.
+- **Hypotheses**, each with the measurement that decides it (A on S2's data, in U3; the rest in U6, none built before
+  its data says so):
+  - **A. A guard that checks generations**, in place of D3's checked links. Already decided by data: S2 measured D3's
+    checked links (`guest` +16.9 s, `guest-build` +14.5%), so U3 builds A's minimal form. Its later parts (a global-page
+    code TLB, re-pointing forwarding chains) are decided by the exit-form counters, split by CPL.
   - **B. Stable and volatile region classes, reclaimed separately.** Decided by flushes by cause, and requests in the
     second after a flush.
   - **C. A deferred-link queue** for links the `synced` rule blocks, and no `isb` before `mrs cntvct_el0`. Decided by
     links deferred by `synced` and the trips they cost.
-  - **Plain links at one vCPU.** Decided by `guest-build` at 1 vCPU against `main`.
+  - **Plain cross-page links: rejected** (Fable, follow-up). In a shared store a plain link asserts one vCPU's
+    page-to-frame mapping under one address space, while the same shared source runs validly under others (forked
+    processes, a library at the same address). So eager undo through records breaks peers (R3), and no undo is wrong.
+    A lazy undo needs a check in the path, which is a guard. At one vCPU a lazy reset at lookup would need the per-page
+    block lists U1 deletes: a second mechanism. If guard time shows in the counters, the next forms are links inside one
+    2 MiB leaf (sound without records; but each `text_poke` would kill the leaf's blocks VM-wide, so count those first),
+    then per-vCPU pads.
+  - **Pointer authentication for link invalidation: rejected** (Fable, follow-up). A false accept silently runs wrong
+    code: at the 15 PAC bits of 48-bit addresses, about 460 per boot at S2's 15M relinks, and never zero at any address
+    width. A signed slot is also tied to one address space and one vCPU's key, so code shared between processes is
+    re-signed at every switch. As a filter in front of an exact check it only adds cost, since the exact check is guard
+    A. Whether HVF exposes PAuth stays unknown; the probe belongs to `return-prediction-plan.md` 4.6, if ever.
   - **Slimmer records.** Decided by which span fills first at a flush.
-  - **D. Per-vCPU link pads** on shared exits: parked unless A's stub shows in the profile.
+  - **D. Per-vCPU link pads** (a per-address-space code view) on shared exits: parked unless A's stub shows in the
+    profile.
   - **The staging costs of S1-S3b** (finding 3): the stored runs' buckets are compared first, with no new runs.
 
 ### U1 Clean-up: the old design removed (the tree need not run)
@@ -407,32 +419,77 @@ reproduction defects block.
   mutation set runs before landing (U7).
 - **Done when:** those cases pass at 1-4 vCPUs (targeted cases, not whole families).
 
-### U3 Links in shared code, in the forms that exist (D3, D4, D10)
+### U3 Links in shared code: local links and guard A (D3, D4, D10)
 
-- **Work:** S2's link rule (D3: local links, and checked links everywhere else) made safe in code peers are running,
-  per shared-code plan section 4:
+- **Work:** shared-code plan section 4, with D3's cross-page rule replaced by guard A's minimal form (Fable, follow-up):
   - the L-b and L-s forms written through the one patch function (`patchable`; `stop::BAD_LINK` halts on any other
-    pair);
-  - the `synced[v]` and `stamp` rule for every local link;
-  - checked links into VM-wide dispatcher slots (D10);
-  - the armed-breakpoint count;
-  - no link undone before a flush.
+    pair), the `synced[v]` and `stamp` rule for every direct link, and no link undone before a flush;
+  - **the generation in the code-TLB entry:** (page tag, frame, low 16 bits of the generation); the stub gains a fourth
+    `movk`. A 16-word stub reserves a leading `nop` and an `adr x1, .` in its miss path for forwarding;
+  - **code-TLB fills through the adopter protocol:** `mark(F)`, then `g = label(gen[F])`, the record's generations
+    compared, `kept`, then the entry written with that same g and `{ctlb slot}` appended to F's frame-index chain;
+  - **the drain:** a kill of F zeroes each listed code-TLB slot whose frame is still F, beside F's L1 items. A full arena
+    clears the whole code TLB. A page whose low 16 bits wrap to 0 requests a full store flush;
+  - **guarded links:** the linker patches `svc`→`b stub` when the target is guarded, live, of the same specialization as
+    the source, and in reach. The armed-breakpoint count applies to guarded links as to local ones;
+  - checked links into VM-wide dispatcher slots (D10) stay for computed exits, kernel edges (until a global-page code
+    TLB) and unguardable targets;
+  - counters: transfers by exit form split by CPL, guard misses, `guard_miss_dead` (a guard missing because its block
+    died). Forwarding (about 40 lines in the resident) is built as soon as `guard_miss_dead` is non-trivial, expected on
+    the first Speedometer run, since V8 writes new code into pages that hold live code.
+- **Correctness of the code-TLB entry** (Fable): it is a per-page capability ("v holds F's bit at generation g"),
+  filled and emptied under the same rules as an L1 entry, so plan section 6's argument carries over:
+  - a pre-store write (`written`: clear, bump, post) refuses a fill whose `kept` ran after the clear. A fill whose
+    `kept` ran before it is posted and drained. A mark between the clear and the bump is caught when the writer's
+    writable install faults again and clears again;
+  - a post-store recheck (fence, bump, clear, post) leaves a later label reading g+1, and a vCPU that labelled earlier
+    is posted;
+  - until the kick lands, a vCPU can pass an old stub into dead code, as through a stale L1 entry today;
+  - after the drain and a refill, the entry holds g+1, so every old stub misses. This closes D3's hole.
 
-  The other link forms (A, C, plain links at one vCPU) are U6's experiments.
-- **Tests:** a `movz` word linked and a local link written without the `synced` test, both shown to fail; the
-  paired-stop sweep at a link made by a peer.
+  Rejected: loading the shared `gen[page]` in the stub (a second load from a line writers bump, a stub of about 18
+  words), and clearing the whole code TLB on every drain (thrashes under V8).
+- **Tests:** a `movz` word linked, a direct link written without the `synced` test, and a code-TLB drain skipped, each
+  shown to fail; D5's stop tests extended to the new stub words; the paired-stop sweep at a link made by a peer;
+  `relink-mutations`' successor for guard A.
 - **Done when:** those pass.
 
 ---
 
 ## M5 Ready for fast iteration (a barrier: the loop works)
 
-### U4 It boots and runs right
+### U4 It runs right: the concurrency ladder, then the desktop
 
-- **Work:** debug until, at 4 vCPUs, `desktop-kde-browser-profile` completes with every row and UI check, `guest-build`
-  passes at 1 and 4 vCPUs, and `--tier smoke` passes on the families the store touches (system, smp, faults, boot,
-  programs, io). One code review of U1-U3 together, by a model other than their authors.
-- **Done when:** those runs are clean and the review's substantive findings are fixed.
+- **Work:** debug from the fastest case that can catch a bug up, never from a desktop boot (Fable, follow-up). Rungs:
+  1. `tests/unit` Rust: the `shared` tests and mutations (seconds);
+  2. invariant asserts in the `link-check` build, run under rung 3: `behind() == 0` and `patchable` at every patch,
+     live by generation at every L1 and code-TLB fill, `BLOCK_READY` at every entry;
+  3. K1 programs in `run_k1.py` / `run_s4a.py` at 2-4 vCPUs, block sizes default and 1, each also with a one-region
+     store so reclamation runs constantly (seconds each);
+  4. `flush-store`, `s3b-*`, `shared-stop*`, `mmio-flush-return` (tens of seconds);
+  5. `tests/smp`: `coherence`, `sharedpt`, `kicks`, `corpora-c2` (minutes);
+  6. `x3-stress`, `l4a-stress`, `io-stress-n4` (minutes);
+  7. stress-ng's `code1` family (`icache`, `far-branch`, `funccall`), then `split` and `ipc1`;
+  8. `guest-build` at 1 and 4 vCPUs, then `desktop-kde-browser-profile`, which is for performance only.
+
+  The seeded delay hooks (`S3bHook`, `DeferControl`) widen races at four points: before `BLOCK_READY`, between clear
+  and bump, before a link patch, before the barrier acknowledgement.
+- **New K1 cases for the gaps** (each shown to fail on a mutation):
+  - `xsmc-storm`: one vCPU cycles an immediate in a function while others execute it; the value never goes backwards
+    and is final after an IPI handshake. Variants: in-page link, guarded link, computed exit, crossing block, RAM-alias
+    write, DMA, one-region store;
+  - `herd`: N vCPUs released together into the same never-seen chain of tiny functions, checksummed, repeated across
+    forced flushes; adoptions and lost CASes above 0;
+  - `link-peer`: vCPU 1 loops S while vCPU 0 places T and links; results right and link trips reach 0;
+  - `spec-mix`: two vCPUs with different x87 guesses run the same compat32 code; per-vCPU reference results, at least
+    one refusal, forward progress;
+  - `bp-adopt`: a peer arms DR7 inside a block another vCPU placed and linked into, and takes #DB;
+  - `guard-xkill`: vCPU 1 loops A→B over a guarded link while vCPU 0 rewrites B's page, with a preset-generation
+    variant for the wrap;
+  - `xas-link`: two vCPUs under different CR3s map S alike and T's page to different frames; each gets its own T.
+- **Then:** `--tier smoke` on the families the store touches (system, smp, faults, boot, programs, io), and one code
+  review of U1-U3 together by a model other than their authors.
+- **Done when:** the ladder through rung 8 is clean and the review's substantive findings are fixed.
 
 ### U5 The iteration loop
 
