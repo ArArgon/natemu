@@ -30,7 +30,8 @@ use crate::{
 /// `Block::spec`/`stamp`, `L1FrameItem::lnext` with the linear heads ([`cache::LIN_LOCAL`]), `Control`'s unified counters.
 /// 44: U3 guard A (piece 8): the guard stub is 16 words and compares its page's code generation
 /// ([`cache::guard_words`], [`cache::ctlb_entry`], `GUARD_LEAD` 64).
-pub const MODE: u64 = 44;
+/// 45: U3: each vCPU's stop RIP and host fences published beside `synced` ([`cache::store::limits_at`]).
+pub const MODE: u64 = 45;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -779,6 +780,9 @@ pub mod cache {
             pub armed: u64,
             /// U2/U3: bumps that wrapped a page generation's low 16 bits (or saturated it), VM-wide.
             pub gen16_wraps: u64,
+            /// U3: direct links tried since the store was last emptied (raised BEFORE the linker reads the limits): a
+            /// vCPU whose limits change flushes only if this is not 0 when read AFTER it published them.
+            pub direct_links: u64,
         }
         /// U2/U3 (shared-code plan section 4): `synced[v]`, an `AtomicU64` at lookup-span offset
         /// `SYNCED_OFFSET + SYNCED_STRIDE * v`, a cache line of its own a vCPU: all ones while v is in its resident, else
@@ -788,9 +792,21 @@ pub mod cache {
         pub const fn synced_at(v: usize) -> u64 {
             SYNCED_OFFSET + SYNCED_STRIDE * v as u64
         }
+        /// U3: each vCPU's limits, [`LIMITS`] ranges `[start, stop)` of `u64` pairs at lookup-span offset
+        /// [`limits_at`]: its stop RIP (as `[rip, rip + 1)`) and the host's fences ([`super::Control::reuse_fences`]);
+        /// `start >= stop`: none. The host cuts that vCPU's own blocks there, and it refuses a peer's block that holds
+        /// one; a direct link is everyone's, so nobody links directly into a block that overlaps any vCPU's limit. A
+        /// vCPU whose limits change publishes them and then asks for the VM-wide flush, which takes the links made
+        /// before.
+        pub const LIMITS_OFFSET: u64 = SYNCED_OFFSET + SYNCED_STRIDE * super::MAX_VCPUS as u64;
+        pub const LIMITS: usize = 5;
+        pub const fn limits_at(v: usize) -> u64 {
+            LIMITS_OFFSET + (16 * LIMITS * v) as u64
+        }
         const _: () = assert!(
             core::mem::size_of::<Header>() as u64 <= SYNCED_OFFSET
                 && SYNCED_OFFSET + SYNCED_STRIDE * super::MAX_VCPUS as u64 <= BLOCK as u64
+                && limits_at(super::MAX_VCPUS) <= BLOCK as u64
         );
         /// Where the test hook's trampoline lies: the first code word of the last region (`regions` regions).
         pub const fn trampoline(regions: u64) -> u64 {
@@ -1982,6 +1998,8 @@ pub mod cache {
         pub table_epoch: u64,
         /// The counter at this vCPU's last cache reset ([`Unified::pool_calls_after_reset`]).
         pub reset_at: u64,
+        /// U3: this vCPU's limits as it last published them (`store::limits_at`).
+        pub limits: [[u64; 2]; store::LIMITS],
         /// U3: the address of this vCPU's `synced` word (`store::synced_at`), which the resident's `eret` path stores the
         /// counter in; 0 before the head is filled.
         pub synced_ptr: u64,
@@ -7979,7 +7997,7 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 44);
+        assert_eq!(MODE, 45);
         assert_eq!(cache::SPLIT_GEN_LEN, 256);
         assert_eq!(cache::SPLIT_GEN, cache::HOST_AWAY + cache::MAX_VCPUS * 8);
         assert_eq!(cache::SPLIT_GEN % 8, 0);

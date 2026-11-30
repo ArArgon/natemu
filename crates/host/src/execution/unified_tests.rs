@@ -475,3 +475,14 @@ fn guard_a_a_frames_drain_empties_its_code_tlb_slots() {
     assert_ne!(ctlb[slot], stub_of(7));
     assert_eq!(ctlb[slot], stub_of(8));
 }
+
+/// U3: a direct link is refused into a block that overlaps any vCPU's stop RIP or fence, its first byte included.
+#[test]
+fn a_block_overlapping_any_vcpus_limit_takes_no_direct_link() {
+    let limits = || [[0x1010u64, 0x1011], [0, 0], [0x3000, 0x4000], [5, 5]].into_iter();
+    assert!(s1::limited(limits(), 0x1000, 0x20), "the stop RIP inside");
+    assert!(s1::limited(limits(), 0x1010, 4), "at its first byte: a link skips the lookup that stops there");
+    assert!(!s1::limited(limits(), 0x1011, 4) && !s1::limited(limits(), 0x1000, 0x10), "beside it");
+    assert!(s1::limited(limits(), 0x2ff0, 0x20) && s1::limited(limits(), 0x3ffc, 8), "a fence's edges");
+    assert!(!s1::limited(limits(), 0x4000, 8) && !s1::limited(limits(), 0, 0x1000), "empty ranges limit nothing");
+}

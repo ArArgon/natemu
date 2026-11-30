@@ -347,6 +347,48 @@ fn behind(stamp: u64) -> u64 {
     let me = vcpu();
     (0..vcpus).filter(|&v| v != me && synced_of(v).load(SeqCst) <= stamp).fold(0, |bits, v| bits | 1 << v)
 }
+/// U3: vCPU `v`'s published limit `k` ([`area::store::limits_at`]): two words, start and stop.
+fn limit_words(v: usize, k: usize) -> &'static [AtomicU64; 2] {
+    unsafe { &*((area::store::LOOKUP_VA + area::store::limits_at(v) + 16 * k as u64) as *const [AtomicU64; 2]) }
+}
+/// U3: publishes this vCPU's limits (its stop RIP and the host's fences) if they are not the ones it published last.
+/// True: they changed, and the caller asks for the VM-wide flush AFTER this (a linker reads the limits before it
+/// patches, so a direct link the new limits forbid is either refused or made before the flush that takes it).
+pub fn publish_limits(stop_at: u64) -> bool {
+    let c = control();
+    let mut now = [[0u64; 2]; area::store::LIMITS];
+    if stop_at != u64::MAX {
+        now[0] = [stop_at, stop_at.wrapping_add(1)];
+    }
+    now[1..].copy_from_slice(&c.reuse_fences);
+    if now == c.limits {
+        return false;
+    }
+    c.limits = now;
+    let v = vcpu();
+    for (k, range) in now.iter().enumerate() {
+        // (An emptied range first loses its stop, a new one gains its start first: never a range wider than either.)
+        limit_words(v, k)[1].store(0, SeqCst);
+        limit_words(v, k)[0].store(range[0], SeqCst);
+        limit_words(v, k)[1].store(range[1], SeqCst);
+    }
+    true
+}
+/// U3: whether any vCPU has tried a direct link since the store was last emptied (read after publishing limits).
+pub fn direct_links_made() -> bool {
+    unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).direct_links) }.load(SeqCst) != 0
+}
+/// U3: whether a block of `bytes` at `rip` overlaps any vCPU's published limit ([`crate::cache_s1::limited`]).
+fn limited(rip: u64, bytes: u32) -> bool {
+    let vcpus = unsafe { (&raw const (*(STATE_VA as *const State)).vcpus).read_volatile() as usize }.min(MAX_VCPUS);
+    crate::cache_s1::limited(
+        (0..vcpus).flat_map(|v| {
+            (0..area::store::LIMITS).map(move |k| [limit_words(v, k)[0].load(SeqCst), limit_words(v, k)[1].load(SeqCst)])
+        }),
+        rip,
+        bytes,
+    )
+}
 /// D10/D11 (U3's linker reads it): the vCPUs with an enabled instruction breakpoint (`store::Header::armed`).
 fn armed_count() -> &'static AtomicU64 {
     unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).armed) }
@@ -3957,7 +3999,12 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
         Form::None => return Linked::None,
     };
     if direct {
-        if armed_count().load(SeqCst) != 0 {
+        // (Counted before the limits are read: a vCPU that publishes new limits and then reads 0 here knows no direct
+        // link was made under the old ones, [`direct_links_made`].)
+        unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).direct_links) }.fetch_add(1, SeqCst);
+        // (A vCPU's instruction breakpoints, anywhere; or its stop RIP or a host fence in this target: its own blocks
+        // are cut there, and a link is everyone's.)
+        if armed_count().load(SeqCst) != 0 || limited(target.rip, target.guest_bytes) {
             control().unified.links_armed += 1;
             return Linked::Armed;
         }
@@ -4192,6 +4239,7 @@ pub(crate) fn reclaim_store_stopped(preclaim: u8) {
         (*h).code_fill = 0;
         (*h).record_fill = 0;
         AtomicU64::from_ptr(&raw mut (*h).l2_live).store(0, SeqCst);
+        AtomicU64::from_ptr(&raw mut (*h).direct_links).store(0, SeqCst);
         // D10: the VM-wide slot numbers go with the blocks that encode them.
         for slot in vm_slots() {
             slot.store(area::NO_CONTEXT, SeqCst);

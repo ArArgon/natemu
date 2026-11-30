@@ -138,6 +138,9 @@ fn halt(s: &State, reason: u64) -> ! {
     }
     served(&mut s);
     reset_shadows(&mut s);
+    // U3: a stopped vCPU runs no code: its armed breakpoints hold up nobody's links (it raises its share again, with
+    // the flush, if the host runs it again: `find_from`).
+    cache::set_armed(false);
     cache::barrier_leave_halt(s.vcpus as usize);
     s.stop = reason;
     unsafe { write_record(record(), &s) };
@@ -380,6 +383,19 @@ unsafe fn find_from(
         }
         io_checkpoint(s);
         take_invalidations(s);
+        // U3: what cuts this vCPU's blocks and nobody else's: an armed instruction breakpoint (its share of the VM's
+        // count, lowered while it was stopped), its stop RIP and the host's fences (published for every linker). Each
+        // is made known first, then a VM-wide flush takes the direct links made before.
+        {
+            let armed = s.cpu.dr[5] & DR7_ENABLES != 0 && s.cpu.code_breakpoints().next().is_some();
+            let rearmed = armed && cache::control().bp_armed == 0;
+            cache::set_armed(armed);
+            // (New limits with no direct link made yet under the old ones need no flush: the first run's own.)
+            if (cache::publish_limits(s.stop_at) && cache::direct_links_made()) || rearmed {
+                cache::control().reset_cause = area::unified::RESET_BREAKPOINT as u64 + 1;
+                flush(s);
+            }
+        }
         // X3: the LAPIC timer's expiries due by now (its virtual-timer doorbell only stopped the vCPU).
         lapic::poll(s);
         // S4 (one test on the common path): a pending trap, TF or an armed breakpoint.

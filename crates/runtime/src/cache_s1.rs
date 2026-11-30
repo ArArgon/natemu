@@ -133,6 +133,14 @@ pub const fn exit_form(computed: bool, trampoline: Option<(bool, bool)>, svc: Op
         (None, None) => UNLINKED,
     }
 }
+/// U3: whether a block of `bytes` guest bytes at `rip` overlaps one of `limits` (ranges `[start, stop)`; `start >=
+/// stop`: none): some vCPU's stop RIP or host fence, its first byte included (a direct link skips the lookup that
+/// would stop a vCPU at a limit on the block's first instruction).
+pub fn limited(limits: impl Iterator<Item = [u64; 2]>, rip: u64, bytes: u32) -> bool {
+    let end = rip.wrapping_add(if bytes == 0 { 1 } else { bytes as u64 });
+    let mut limits = limits;
+    limits.any(|[start, stop]| start < stop && start < end && rip < stop)
+}
 /// U3: `b` from code-area offset `at` to `to`, if in reach (±128 MiB).
 pub const fn branch_in_reach(at: u64, to: u64) -> Option<u32> {
     let d = to.wrapping_sub(at) as i64;

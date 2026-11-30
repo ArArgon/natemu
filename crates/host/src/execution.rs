@@ -397,6 +397,7 @@ fn reset_store_header(memory: &Memory, store_offset: usize, store: cache::store:
         std::mem::offset_of!(cache::store::Header, code_fill),
         std::mem::offset_of!(cache::store::Header, record_fill),
         std::mem::offset_of!(cache::store::Header, l2_live),
+        std::mem::offset_of!(cache::store::Header, direct_links),
         std::mem::offset_of!(cache::store::Header, test_retired_epoch),
         std::mem::offset_of!(cache::store::Header, test_retired_id),
     ] {
@@ -7881,10 +7882,10 @@ mod tests {
 
     #[test]
     fn shared_mode_rejects_mismatched_abi_version() {
-        assert_eq!(exec::MODE, 44);
+        assert_eq!(exec::MODE, 45);
         assert!(!exec::mode_accepted(38));
-        assert!(!exec::mode_accepted(43));
-        assert!(!exec::mode_accepted(45));
+        assert!(!exec::mode_accepted(44));
+        assert!(!exec::mode_accepted(46));
         assert!(!exec::mode_accepted(0));
         assert!(exec::mode_accepted(exec::MODE));
     }
