@@ -164,8 +164,9 @@ Perf chunk 11 (natemu only):
   that fills region 0 and goes on in region 1, ending in a tail placed there: an 8-byte store across a page (its shared
   probe, reached through region 1's alias of the head) and `jmp r13` (the dispatcher through that alias: a miss, then L1
   hits); the tail's frame is mapped again at the next page and run there too, a copy placed in region 1 (its computed exit
-  and probe pointed again, the reuse check comparing them). The test fill is REGION_CAP per CPU (one store for all CPUs,
-  each running its own chain). Three passes: the count and the stored value exact, the store's fill ending in region 1 (the
+  and probe pointed again, the reuse check comparing them). One store serves all CPUs, each running its own chain, and
+  hands its code out in whole chunks of 256 KiB, one CPU's at a time: the test fill is 2n - 1 chunks a region for n CPUs
+  (`region_cap`). Three passes: the count and the stored value exact, the store's fill ending in region 1 (the
   CPU with the last chunk has its last code there and a checked edge from region 1), links into the other region made
   checked (through the dispatcher) and counted (`k1.regions` = [regions, this CPU's last code's]; `unified.links_checked`),
   copies made, no flush but the driver's first.
@@ -983,12 +984,19 @@ def page_study_problems(name, ps, block1=False):
 
 # Regions (`regions`, natemu only; module docstring). The program's blocks (the 4096 of RG = 2 pages, the tail and the glue)
 # take 462 KiB of code with their hot copies, 272 KiB at block size 1 (system case `k1-regions`, M3, November 26: `k1.used[0]`
-# less the head with everything in region 0): more than one region's test fill and less than two, so the fill ends in
-# region 1, the row's last region, where a head branch that left for a region above would fault. A change of the
-# translation's size by a third either way needs these again (the case then fails on `k1.regions` or on a flush).
+# less the head with everything in region 0). The store hands code out in chunks of STORE_CHUNK, one CPU's at a time
+# (`cache::claim_code_chunk`; a CPU claims its next one when a block no longer fits its own): each CPU's program, more
+# than one chunk and at most two, takes exactly two whichever CPU claims first. A region's test fill of 2n - 1 whole
+# chunks for n CPUs (never a part chunk: a claim cut at the cap would make the count depend on who got it) holds all
+# but the last of the 2n, so the fill ends in region 1, the row's last region, where a head branch that left for a
+# region above would fault, with 2n - 2 chunks to spare there. (A fill scaled by the CPUs, 192 KiB each at block size
+# 1, gave 4 CPUs 3 chunks a region for their 8: a capacity flush in every run, `k1-regions@4#2`.) A change of the
+# translation's size that takes a CPU's program out of (1, 2] chunks needs this again (the case then fails on
+# `k1.regions` or on a flush).
 FC, FE = 0x9000, 0xc000
 RG = 2
-REGION_CAP = {False: 320 << 10, True: 192 << 10}   # by block size 1
+STORE_CHUNK = 256 << 10           # natemu_abi::execution::cache::store::CHUNK_BYTES
+region_cap = lambda cpus: (2 * cpus - 1) * STORE_CHUNK
 REGIONS_CODE = ['--code-cache', str(192 << 20), '--shared-code', '192']   # above one region's worth (128 MiB less the head): a row of two
 REGIONS4_CODE = ['--code-cache', str(400 << 20), '--shared-code', '400']  # four regions (regions 0..3)
 REGION4_CAP = str(128 << 10)
@@ -2362,7 +2370,7 @@ def run(a, prog, extra, host=None, runtime=None, tag='', check=True, page_mode=N
         env['NATEMU_LOW_CR3'] = prog['low_cr3']
     env.pop('NATEMU_REGION_CAP', None)
     if regions:   # (one store for all CPUs, whose chains are their own code: the fill per region grows with them)
-        env['NATEMU_REGION_CAP'] = str(REGION_CAP[bool(extra)] * len(prog['cpus']))
+        env['NATEMU_REGION_CAP'] = str(region_cap(len(prog['cpus'])))
     elif r3:
         env['NATEMU_REGION_CAP'] = REGION4_CAP
     if prog['name'].startswith('k1-regions-guard@') or (prog['name'].startswith('k1-guard-hits@') and not check):
