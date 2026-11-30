@@ -1096,6 +1096,46 @@ pub fn select_l1(context: u64) {
     };
     control().l1_table = t as u64;
 }
+/// The guest-physical pages of `source_gpa` that hold `L1_ARENA` items for an L1 entry (store mode): each distinct one
+/// below the VM's page count.
+fn arena_pages(source_gpa: [u64; 2], pages_cap: usize) -> [Option<usize>; 2] {
+    let page = |g: u64| (g != u64::MAX && ((g >> 12) as usize) < pages_cap).then_some((g >> 12) as usize);
+    let (a, b) = (page(source_gpa[0]), page(source_gpa[1]));
+    [a, b.filter(|&q| a != Some(q))]
+}
+/// Rebuilds `L1_ARENA` from the live L1 entries of every table, so that items of entries since overwritten (most of a
+/// full arena) are dropped without emptying the tables. False, with nothing changed, when the live entries' items and
+/// `need` more would not fit: the caller clears the tables instead.
+fn compact_l1_arena(need: u64) -> bool {
+    let pages_cap = pages();
+    let live = |t: usize, i: usize| (!area::segment_slot(t, i)).then(|| l1_block(t, i)).filter(|&id| id != 0);
+    let mut total = need;
+    for t in 0..area::L1_TABLES {
+        for i in 0..area::L1_ENTRIES {
+            if let Some(id) = live(t, i) {
+                total += arena_pages(block_by_id(id).source_gpa, pages_cap).iter().flatten().count() as u64;
+            }
+        }
+    }
+    if total > area::L1_ARENA_ITEMS as u64 {
+        return false;
+    }
+    clear_touched_page_l1_heads();
+    let arena = unsafe { core::slice::from_raw_parts_mut(l1_arena_item(0), area::L1_ARENA_ITEMS) };
+    let mut used = 0u64;
+    for t in 0..area::L1_TABLES {
+        for i in 0..area::L1_ENTRIES {
+            let Some(id) = live(t, i) else { continue };
+            for page in arena_pages(block_by_id(id).source_gpa, pages_cap).into_iter().flatten() {
+                let mut h = unsafe { head(page).read() };
+                crate::cache_s1::l1_arena_push(&mut h, arena, &mut used, t, i, id);
+                unsafe { head(page).write(h) };
+            }
+        }
+    }
+    control().l1_arena_used = used;
+    true
+}
 /// Enters block `id` for `rip` in the dispatcher's L1 table if the block's context is the table's ([`select_l1`] ran for
 /// it before the lookup that found it), recording `L1_GLOBAL`/`L1_LARGE` and updating `L1_PAGES`/`L1_GLOBAL_PAGES`.
 pub fn fill_l1(rip: u64, id: u32, walked: u32) {
@@ -1178,7 +1218,11 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
             need += 1;
         }
         if need > 0 {
-            if control().l1_arena_used + need > area::L1_ARENA_ITEMS as u64 {
+            // A full arena holds mostly items of entries since overwritten: rebuild it from the live entries first
+            // (S4a perf plan, L1 arena), and clear the tables only when even those do not fit.
+            if control().l1_arena_used + need > area::L1_ARENA_ITEMS as u64
+                && !compact_l1_arena(need)
+            {
                 for tbl in 0..area::L1_TABLES {
                     clear_l1(tbl);
                 }
