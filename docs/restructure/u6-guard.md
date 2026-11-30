@@ -165,7 +165,45 @@ synchronized after it. That is a store and a barrier on every resident trip (109
   trip, 1.2%); bench `guest-locks` 3.79 and 3.73 s against 3.83 and 3.75 s (12.5M trips: about 2.6 ns). At 4 vCPUs
   the same machine cannot resolve it in single runs (`guest-locks` does 51 to 62M system calls depending on the run).
 
-## 6. Tests
+## 6. What the counts moved
+
+Rented M4, experiments (one run each; counts, not timings).
+
+| Case | Counter | Base | With sections 2 and 3 |
+|---|---|---|---|
+| debug `speedometer-profile` (runs `-041357-d7a7`, `-042627-906a`) | guard misses at a dead stub | 9.82M | 18.4k (13.0k forwards) |
+| | guard misses | 18.04M | 8.55M |
+| | checked links made from supervisor code to one-page blocks | 41.8k | 372 (74.0k guarded supervisor links) |
+| | sampled supervisor checked exits | 794 | 24 |
+| | buckets `guest` / `lookup` / `miss` (vCPU-s) | 76.3 / 17.4 / 14.8 | 73.2 / 16.9 / 14.6 |
+| bench `guest-locks`, 4 vCPUs (runs `-040410-eeef`, `-045917-7be2`) | checked links from supervisor code | 27.6k | 375 (50.5k guarded) |
+| | links deferred by `synced` | 70.5k | 7.9k (1,053 kicks) |
+| bench `guest-hackbench`, 4 vCPUs (same runs) | checked links from supervisor code | 27.5k | 375 (50.2k guarded) |
+| | links deferred by `synced` | 94.3k | 7.5k (964 kicks) |
+
+That run of `speedometer-profile` also emptied 1.2M global-table slots at INVLPG and #PF, nearly all user #PFs whose
+page number shares its low bits with a kernel page (210k misses at global stubs); `2956bf7e` leaves the table alone
+for lower-half addresses.
+
+The timing A/B is the Mac mini's. Expected to move: `guest-locks` and `guest-hackbench` at 4 vCPUs (every direct
+cross-page kernel transfer loses the dispatcher slot and its shared `br`; no barrier and one store less a trip),
+the standalone Speedometer and the desktop (dead-stub misses gone), `guest-build` little.
+
+## 7. Next, by the counts
+
+- **A guard for position-independent translations** (page from x0). On `speedometer-profile` the user checked exits
+  are theirs: 3,390 of 5,197 sampled leave a position-independent source and 2,577 enter a position-independent
+  target (links made: 127k and 210k), against 1,622 sampled guarded exits. A stub that takes the page from x0 fits
+  the 16 words (slot index and tag from x0, one constant for frame and generation: 12 words and a 2-word miss). It
+  would serve position-independent targets from any source; an absolute target from a position-independent source
+  needs an x0 compare the absolute stub has no room for. Its larger effect is on L1: such a block's L1 entry would
+  enter the stub and survive CR3 loads (34.3M entries emptied on this case), which is the other U6 track's ground.
+- **Links out of `b` reach:** 85 to 89 thousand made checked on `speedometer-profile` (none on the guest benchmarks,
+  whose stores stay inside one region). `transfers_checked_far` samples them from here on. A three-word veneer
+  (`adrp; add; br`, its `br` its own) needs a place in the store and stops that know it.
+- **Not next:** the deferred-link queue (section 4), and re-pointing forwarding chains (13k forwards for 57k kills).
+
+## 8. Tests
 
 - Unit (`tests/unit -k rust`): the global stub's words decoded (`global_guard_words_read_the_global_table_...`), the
   entry's packing.
