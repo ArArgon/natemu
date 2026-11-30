@@ -8,7 +8,7 @@ acceptance, this page holds; their mechanisms stay as written there unless secti
 
 **Superseded in part (November 30, 2026).** The owner replaced the staged store with a prototype-first build that
 replaces the per-vCPU code path completely ([kde-desktop-plan.md](kde-desktop-plan.md), draft 7, M4-M6). Until that
-plan's step U0 reconciles this page, the plan holds over section 2.2 (the milestones M2-M5) and over the decisions in
+plan's step U7 reconciles this page, the plan holds over section 2.2 (the milestones M2-M5) and over the decisions in
 section 5.2 that it names (D4, D9, D12, D14).
 
 ## In one page

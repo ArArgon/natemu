@@ -3,10 +3,11 @@
 Status: draft 7 (November 30, 2026). The owner replaced draft 6's staged store (S4a-S4b, M4 and M5) with a
 prototype-first build. The unified code store replaces the per-vCPU code path completely, with no compatibility mode,
 on branch `unified-store`. The tree may be unusable while it is built (M4 below), and the prototype is then measured
-against `main` (M5) and either optimized into the deliverable or discarded (M6).
+against `main` in a loop built for fast iteration (M5). Design choices are then made from its data and
+profiles until the store is either the deliverable or discarded (M6).
 [kde-desktop-spec.md](kde-desktop-spec.md) keeps the goal (1), the testing and benchmark cadence (3), management (4) and
 the store's requirements R1-R7 (5.1). Where its milestones (2.2) or its decisions D1-D14 (5.2) disagree with M4-M6 below,
-this plan holds until step U0 reconciles the spec. Branch names are local; nothing is pushed without the owner.
+this plan holds until step U7 reconciles the spec. Branch names are local; nothing is pushed without the owner.
 
 **Goal:** the KDE desktop scorecard clearly better than `main`, cold first, with no standing benchmark worse except an
 accepted trade-off.
@@ -311,45 +312,42 @@ its code (Fable or Astra), and its code by a model other than its author.
 - **Dropped by M4:** owner-only execution; the owner-salted keys of `s4a-perf-plan.md` (2), which exist only because
   every vCPU published its own copy; D12's interim exits; the store-off path.
 - **Open:** 44 failures in the full `tests/system` run at `661801d1` were never triaged, and the base's full run at
-  `f27e293f` never finished. U1 triages those in code it keeps.
+  `f27e293f` never finished. U4 meets whatever remains of them in the new code.
 
 Draft 6's S4b, M4 (S5) and M5 (S6) are replaced by M4-M6 below.
 
 ---
 
-## M4 The unified store, built in place (not a barrier; the tree may be unusable)
+## M4 The unified store, the shortest way to a running prototype (not a barrier; the tree may be unusable)
 
-Base: `unified-store` at `s4a-perf` (`03586c15`). One line: each step starts from the last one's tip. No tripwire or
-smoke run until U4. Reviews: U0 reviews the design before any code, and U4 reviews U1-U3's code together; only
-substantive correctness, execution or reproduction defects block.
+Base: `unified-store` at `s4a-perf` (`03586c15`). One line: each step starts from the last one's tip. **The first
+priority is a state ready for fast iteration** (owner, November 30). So M4 builds the end state from mechanisms that
+already exist, with the fewest new ones, and design choices are made later from data and profiles (U6), not up front.
+No tripwire or smoke run until U4. U4 reviews U1-U3's code together; only substantive correctness, execution or
+reproduction defects block.
 
-### U0 The end-state design, grilled and decided
+### U0 The design review: hypotheses for the data
 
-- **Work:** an adversarial review of the end state by a model other than the plan's author (Fable). It covers
-  shared-code plan sections 3-8 and 11, and spec section 5, set against L5's cold-row breakdown and S1-S4a's measured
-  costs. It names what each block entry, lookup, link and exit costs compared with `main`'s private caches, proposes
-  better designs, lists the S1-S3b mechanisms that were staging only, and drafts U5's measurement bar. The owner
-  decides each proposed change. Accepted changes go into spec section 5 (decisions changed or dropped) and into U1-U3.
-- **Already decided** (owner, November 30):
+- **Decided** (owner, November 30):
   - one code path, the store, with no private fallback;
   - D12 dropped: shared blocks are linked from U3 on;
   - D4's lock-free links are built in U3, not deferred to the end;
   - D9 and R6: the budget sizes the store only. A host that cannot fit the wanted size runs a smaller store with more
     capacity flushes;
-  - D14: S4b is gone, and the head's writable private alias stays.
+  - D14: S4b is gone, and the head's writable private alias stays;
+  - design changes are decided by data and profiling results, not by review.
 - **The review** (Fable, November 30; read-only, nothing run). Verdict: the end state as written (shared-code plan plus
-  D3) loses to `main`. Its costs fall on every cross-page transfer, on every vCPU, while L5 caps its benefit. It can
-  win only if cross-page links are direct again, reclamation stops being all or nothing, and one vCPU pays nothing.
-  Findings, ranked:
+  D3) loses to `main`. Its costs fall on every cross-page transfer, on every vCPU, while L5 caps its benefit. Findings,
+  ranked:
   1. **D3's checked link is the largest design cost.** A checked cross-page exit runs the dispatcher slot (13 words,
      two loads, a shared `br x1`; `cache.rs` `write_slot`), and its L1 entry then enters the guard stub (12 words;
      `execution.rs` `guard_words`), so it pays both checks. Measured at S2: `guest` +16.9 s (174.5 to 191.4 s), which
-     only cancelled the relink, TLB, link and patch savings; `guest-build` +14.5%. It also means an adopted block arrives
-     linked only inside its page.
+     only cancelled the relink, TLB, link and patch savings; `guest-build` +14.5%. An adopted block also arrives linked
+     only inside its page.
   2. **The benefit ceiling is small and partly unmeasured.** Confirmed peer-live requests take 7.0-11.9% of pool and
      host time on the cold rows (L5.4). `peer_unknown` is 88-93%, because the diagnostic's presence table evicts.
      First-seen compiles (40-71% of host time) are untouched by any store.
-  3. **The base is already behind `main` before any sharing, and part of it is unexplained.** Speedometer: 3.10 at M1
+  3. **The base is behind `main` before any sharing, and part of it is unexplained.** Speedometer: 3.10 at M1
      (`91fe2a1b`, `perf` build, L5), 2.75 at S1, about 2.45 at S3b, 2.43 at S4a store-off. Nothing attributes the
      roughly 24 s of boot 1 between S2 and S3b (S3 removed A1's low-CR3 plain links; S3b added `away` stores,
      `SPLIT_GEN` and `Mem::check` replay).
@@ -358,47 +356,41 @@ substantive correctness, execution or reproduction defects block.
   5. **The `synced` rule adds a second trip to most links into fresh blocks** (estimate: up to +5-15 s of a 36.9 s
      `link` bucket).
   6. **With one vCPU the design is all cost.**
-  7. **Kicks multiply:** every write to a hot JIT page kicks every vCPU that ever ran it (unmeasured; count it).
-- **Proposed changes** (owner to decide; coordinator's recommendation in brackets):
-  - **A. A guard that checks generations** in place of D3's checked links. The code-TLB entry carries the frame's
-    16-bit generation (one more `movk` in the stub). Cross-page links become `svc`→`b stub`, a legal pair, never
-    undone. A second code TLB for global pages survives CR3 loads. A dead block's stub forwards (`nop`→`b T'.stub`) to
-    its live successor. A guard pass equals an L1 hit, and a kill makes old stubs miss, which closes D3's hole.
-    [adopt, in U3]
-  - **B. Stable and volatile region classes, reclaimed separately.** Blocks from pages already killed once go to
-    volatile regions, flushed under the barrier without emptying stable code. No direct link goes from stable into
-    volatile. [defer: build after U5's counters show flushes and refills by class]
-  - **C. A deferred-link queue.** A link that `synced` blocks is queued privately and made at a later resident entry
-    after revalidation. The `isb` before `mrs cntvct_el0` is dropped (the `eret` already synchronizes). [adopt, in U3]
-  - **One vCPU:** plain links when `n_vcpus == 1`, one predicate. [adopt, in U3]
-  - **D. Per-vCPU link pads** on shared exits. [park]
-  - **Before code** (no conflict with U1, run beside it): attribute S2-to-S3b's boot 1 from the stored runs' buckets,
-    with no new runs, and list the S1-S3b mechanisms U1 should delete as staging. Make L5's peer-live counter exact (a
-    presence table that does not evict) and run it once on `main`. [adopt]
-  - **D-decisions:** D3 becomes local plus guarded, with checked links only into volatile code, out of reach, or where
-    no guard is legal; D4 keeps "no link records" and adds C's queue; D12 and D1's per-vCPU table instances are dropped;
-    D9 slims the records; D14 and shared-code plan section 8 become per-class reclamation if B is adopted.
-  - **U5's bar** on event counts, as the review proposes (draft, below in U5). [adopt]
-- **Done when:** every finding is answered and the owner's decisions are recorded here and in the spec.
+  7. **Kicks multiply:** every write to a hot JIT page kicks every vCPU that ever ran it (unmeasured).
+- **Hypotheses**, each with the measurement that decides it in U6 (none is built before its data says so):
+  - **A. A guard that checks generations**, in place of D3's checked links: the code-TLB entry carries the frame's 16-bit
+    generation, cross-page links become `svc`→`b stub` and are never undone, a second code TLB covers global pages, and
+    a dead block's stub forwards to its live successor. Decided by transfers by exit form and the dispatcher's share of
+    `guest` time.
+  - **B. Stable and volatile region classes, reclaimed separately.** Decided by flushes by cause, and requests in the
+    second after a flush.
+  - **C. A deferred-link queue** for links the `synced` rule blocks, and no `isb` before `mrs cntvct_el0`. Decided by
+    links deferred by `synced` and the trips they cost.
+  - **Plain links at one vCPU.** Decided by `guest-build` at 1 vCPU against `main`.
+  - **Slimmer records.** Decided by which span fills first at a flush.
+  - **D. Per-vCPU link pads** on shared exits: parked unless A's stub shows in the profile.
+  - **The staging costs of S1-S3b** (finding 3): the stored runs' buckets are compared first, with no new runs.
 
-### U1 One code path: the per-vCPU code path deleted
+### U1 Clean-up: the old design removed (the tree need not run)
 
-- **Work:** delete every choice between private code and the store:
-  - the private code rows and their write aliases (the head and its writable alias stay);
-  - `NATEMU_STORE_OFF`, `budget_off` and the budget's fallback to store off;
-  - owner-only mode: `only_owner`, the owner checks in the probes, and the owner-salted keys;
+- **Work:** remove the old design outright, before anything new is built. Nothing is kept working for a later step:
+  where U2 or U3 builds the replacement, the old code goes now, and the tree is not expected to boot until U4.
+  - the per-vCPU code path: the private code rows and their write aliases (the head and its writable alias stay), the
+    private `META` reserve (`STORE_META_RESERVE`), and the zero-store table;
+  - store-off: `NATEMU_STORE_OFF`, `budget_off` and the budget's fallback; the host keeps one layout and one budget;
+  - owner-only mode: `only_owner`, the owner checks in the probes, the owner-salted keys, and `peer_blocks_skipped`;
   - D12's interim exit selection;
-  - P1's private link records (`LINKS_VA`), relink and unlink, as far as U3's lock-free links replace them;
-  - the private kill path (`PAGE_BLOCKS`, `invalidate_own`) as far as U2's generation kill replaces it, and a stub
-    until then;
-  - tests and fixtures that exist only for parity: store-off chains, owner-only fixtures, and the private-row mapping
-    tests.
+  - P1's private link records (`LINKS_VA`), relink and unlink;
+  - the private kill path: `PAGE_BLOCKS`, `Block::next`, `cut_one` and `invalidate_own`;
+  - what only served the staged comparisons: environment switches, counters and diagnostic modes for store on against
+    off;
+  - the tests, fixtures and test-family entries of everything above (store-off chains, owner-only fixtures, private-row
+    mapping tests, parity checks), and the docs' references to them.
 
-  The host keeps one layout and one budget. Triage the 44 `tests/system` failures at `661801d1` in the code this step
-  keeps.
-- **Tests:** the unit tests of what is touched (`tests/unit -k rust`) and every `cargo check` configuration. System
-  tests may fail until U4.
-- **Done when:** no code selects between private code and the store, and the tree builds.
+  The 44 `tests/system` failures at `661801d1` are not triaged here; U4 meets whatever remains in the new code.
+- **Tests:** none beyond every `cargo check` configuration. The unit tests of code this step keeps unchanged still
+  pass.
+- **Done when:** a search for each item above finds nothing, and every `cargo check` configuration builds.
 
 ### U2 Every vCPU runs every live block, and a write kills it for all (D1, D11, R4)
 
@@ -410,86 +402,78 @@ substantive correctness, execution or reproduction defects block.
   - guest stores and host DMA bump the page's generation and drain every vCPU's L1 entries of that frame through its
     frame index, in R4's order;
   - a safe generation rollover.
-
-  Counters: adoptions, kills and drains per vCPU, because V8 rewrites its own code constantly.
-- **Tests:** section 9's stale-code and write-ordering mutations; self-modifying code at 2-4 vCPUs; host DMA into code
-  pages, parked and live; a competing reader of a record not yet ready; a specialization mismatch that makes forward
-  progress; a near-wrap generation unit case.
+- **Tests:** the ones a measurement must be able to trust: self-modifying code at 2-4 vCPUs; host DMA into code pages,
+  parked and live; a competing reader of a record not yet ready; a near-wrap generation unit case. Section 9's full
+  mutation set runs before landing (U7).
 - **Done when:** those cases pass at 1-4 vCPUs (targeted cases, not whole families).
 
-### U3 Links in shared code (D4, D10)
+### U3 Links in shared code, in the forms that exist (D3, D4, D10)
 
-- **Work:** shared-code plan section 4:
+- **Work:** S2's link rule (D3: local links, and checked links everywhere else) made safe in code peers are running,
+  per shared-code plan section 4:
   - the L-b and L-s forms written through the one patch function (`patchable`; `stop::BAD_LINK` halts on any other
     pair);
   - the `synced[v]` and `stamp` rule for every local link;
   - checked links into VM-wide dispatcher slots (D10);
   - the armed-breakpoint count;
-  - no link undone before a flush;
-  - whatever U0 accepts in place of D3's rule (for example a cross-page guard that checks generations).
-- **Tests:** section 9's link mutations (a `movz` word linked, a local link written without the `synced` test, a linked
-  `svc` word left unpatched); the paired-stop sweep at a link made by a peer; slot acquisition in opposite orders, and
-  exhaustion.
+  - no link undone before a flush.
+
+  The other link forms (A, C, plain links at one vCPU) are U6's experiments.
+- **Tests:** a `movz` word linked and a local link written without the `synced` test, both shown to fail; the
+  paired-stop sweep at a link made by a peer.
 - **Done when:** those pass.
 
 ---
 
-## M5 The prototype runs and is measured (a barrier: go / no-go)
+## M5 Ready for fast iteration (a barrier: the loop works)
 
 ### U4 It boots and runs right
 
 - **Work:** debug until, at 4 vCPUs, `desktop-kde-browser-profile` completes with every row and UI check, `guest-build`
-  passes, and `--tier smoke` passes on the families the store touches (system, smp, faults, boot, programs, io). One
-  code review of U1-U3 together, by a model other than their authors.
-- **Done when:** those runs are clean and the review's findings are answered.
+  passes at 1 and 4 vCPUs, and `--tier smoke` passes on the families the store touches (system, smp, faults, boot,
+  programs, io). One code review of U1-U3 together, by a model other than their authors.
+- **Done when:** those runs are clean and the review's substantive findings are fixed.
 
-### U5 The measurement
+### U5 The iteration loop
 
-- **Runs** (the M4, alone, one run each): `guest-build` first, to fail fast; then `desktop-kde-browser-profile` and
-  `desktop-kde-profile` in their `perf` builds. They are compared with the M4's stored runs of `main` (`29426291`) with
-  the same cases and options, and `main` is run once where no such run exists. The prototype gets a second run only when
-  its difference is within about twice the noise.
-- **Counters beside the times:** adoptions against host translate requests; capacity flushes and barrier wait; kills
-  and drains per vCPU; linker trips, links deferred by `synced`, and checked against local transfers; L2 probe lengths;
-  the buckets (lookup, miss, link, host, pool, guest).
-- **Also run** (U0's review): `guest-build` at 1 vCPU as the control with nothing to share; `guest-hackbench` and
-  `guest-locks` at 4 vCPUs; `speedometer-natemu`. Extra counters: transfers by exit form (sampled at stops), guard
-  misses and code-TLB refills; lost compile races; flushes by class and requests in the second after a flush; kicks
-  per kill.
-- **Count bar** (U0's review; draft, to be fixed at U0). The design fixes event counts, the implementation fixes time
-  per event:
-  - `guest-build` at 1 vCPU within 3% of `main`;
-  - repeat requests at or below `main`'s less the confirmed peer-live share (21-30%);
-  - VM-wide flushes × vCPUs at or below `main`'s private flushes (60-80);
-  - checked transfers under 5% of cross-page transfers;
-  - links taking a second trip under 10%;
-  - `guest` seconds within 2% of `main`.
-
-  Counts met but resident buckets costlier per call than `main`'s: unoptimized, go to U6. Counts missed, or `guest`
-  plus refills after flushes plus kicks exceeding what adoption removed with per-call costs at `main`'s level: the
-  design loses.
-- **Bar** (fixed at U0, before any run; draft):
-  - **go:** the cold start rows (`app-chromium-1:start`, `session:idle-ready`) better than `main` beyond twice their
-    noise, and Speedometer not worse beyond noise;
-  - **optimize, then decide:** adoptions replace most requests a peer held live, but the rows are not yet better, and
-    the counters name a fixable cost at least as large as the gap. M6's U6 removes it, and U5 is run again;
-  - **no-go:** sharing works as designed (requests and flushes fall), and the rows are still not better, with no named
-    cost to remove. The design loses, and the branch is parked with this record.
-- **Done when:** the verdict and its numbers are in this section and the owner has decided.
+- **Work:** one loop that turns a change into numbers and a profile, with everything from framework cases:
+  - **cases**, short first so a bad change fails fast: `guest-build` at 1 vCPU (nothing to share: the control) and at 4;
+    then `desktop-kde-browser-profile` in its `perf` build (the cold rows and Speedometer);
+  - **counters in the cases' reports**, not a scratch script: adoptions against host translate requests, lost compile
+    races; capacity flushes by cause, barrier wait, requests in the second after a flush; kills, drains and kicks per
+    kill; linker trips, links deferred by `synced`; transfers by exit form (sampled at stops), guard misses and
+    code-TLB refills; L2 probe lengths; the buckets (lookup, miss, link, host, pool, guest);
+  - **a profile** of the one case concerned (buckets, the EL0 sampler, guest `perf`), labelled an experiment;
+  - **the baseline:** the M4's stored runs of `main` (`29426291`) with the same cases and options, and one run of
+    `main` where none exists. L5's peer-live counter made exact (a presence table that does not evict) and run once on
+    `main`, so the ceiling is known.
+- **Done when:** the loop's first run, the prototype against `main`, is in this section with its counters, and one turn
+  of the loop (build, short cases, desktop, report) takes under an hour on the M4 (estimate; the desktop case is most of
+  it).
 
 ---
 
 ## M6 Store complete (a barrier; the deliverable)
 
-### U6 Optimize and debug
+### U6 Iterate on the data
 
-- **Work:** each change names the cost it removes (a counter or a profile bucket), and gets one A/B on the M4 against
-  the prototype's last run per change set. This includes the S1-S3b staging costs that U0 lists.
+- **Work:** take the largest cost the loop shows, change the design or the code that causes it (U0's hypotheses first,
+  where their deciding measurement points at them), and run the loop again. One A/B per change set, against the
+  prototype's last run on the M4. Each experiment's numbers and result are recorded here, kept or not.
+- **Go / no-go**, judged on event counts after the experiments, not on the first run (the design fixes counts, the
+  implementation fixes time per event):
+  - **go:** the cold start rows (`app-chromium-1:start`, `session:idle-ready`) better than `main` beyond twice their
+    noise, Speedometer not worse beyond noise, and `guest-build` at 1 vCPU within 3% of `main`;
+  - **keep iterating:** the counts meet the design's aim, so repeat requests fall by the peer-live share, flushes ×
+    vCPUs stay at or below `main`'s private flushes, and checked transfers stay a small share of cross-page transfers.
+    But the resident buckets still cost more per call than `main`'s;
+  - **no-go:** the counts meet the aim, per-call costs are at `main`'s level, and the rows are still not better. The
+    design loses, and the branch is parked with this record.
 
 ### U7 Land
 
-- **Work:** the gate at the exact commit (a mosaic allowed); the scorecard against `main` (spec 3.1), confirmed with the
-  plain-build cases; the standing set in full; `docs/benchmarks.md`; the PR.
+- **Work:** section 9's full mutation set; the gate at the exact commit (a mosaic allowed); the scorecard against `main`
+  (spec 3.1), confirmed with the plain-build cases; the standing set in full; `docs/benchmarks.md`; the PR.
 - **Done when:** the owner approves the PR. **The project's deliverable.**
 
 ---
@@ -520,5 +504,5 @@ The M4 runs only timed cases, alone. Its disk is kept above 15 GB free before a 
 ## Review
 
 - Reviews 1-4 of drafts 1-4 (GPT-6.2 Astra): spec section 7.
-- [x] Draft 7: Fable's design grill (U0), November 30: findings and proposals in U0; decisions pending.
+- [x] Draft 7: Fable's design grill (U0), November 30. Its proposals are hypotheses that U6 decides from data (owner).
 - [ ] The owner.
