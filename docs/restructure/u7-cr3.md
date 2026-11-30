@@ -119,3 +119,6 @@ spread. Not measured here: the cases at 4 vCPUs and the desktop, where a load wa
   - Two residents broken on purpose (never to land; M2 Max) fail `u4-cr3-list` in every run: the walk leaving
     `L1_LISTED` on the slot it takes off the list (2,394 of 3,000 calls a vCPU; run `20261130-120540-80cf`), and
     INVLPG's stale test still asking `L1_LISTED` of a global item (600 of 3,000; run `20261130-120553-c6bd`).
+- At `f1551746`: `tests/system -k "u4- or k1- or regions or shared-stop or flush or away-link-check"` 1,663 passed,
+  none failed (rented M4, run `20261130-122445-1861`; the same without `away-link-check` at `8eaf81a5`: 1,662 passed,
+  run `20261130-121606-7893`). `tests/unit -k rust` passed at `f1551746` (M2 Max, run `20261130-121956-efcb`; 1,208 passed at `8eaf81a5`). Not run: the gate.
