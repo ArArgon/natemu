@@ -165,7 +165,11 @@ def stop_fp(a, report):
 
 
 def stop_rep(a, report):
-    """LODSB has an unlinked self-exit per iteration, including the one consuming the last byte."""
+    """D12's REP self-exit after another instruction (`mov ecx, N` then `rep lodsb`) is the production `svc #LINK`; a
+    ring there (the doorbell taken exactly as an IRQ, at the `svc` or after replaying the RIP move) must bank the REP's
+    boundary: between iterations with RF, or after the last element the next instruction with RCX 0 (the second REP,
+    RCX 1, ends in that first pass). Later passes loop in the block starting at the REP (its body branch), so each REP
+    rings once. With 1-instruction blocks every REP starts its block: no ring, the run must still end right."""
     text = ('rip 0x100000\nrflags 0x2\ncpl 0\nif 0\nregion 0x3e0000 0x10000\n'
             'gpr 0 0 0 0 0x3f0000 0 0 0 0 0 0 0 0 0 0 0\n')
     code = ref.assemble('mov esi, 0x3e0100\nmov ecx, 4\nrep lodsb\nmov ecx, 1\nrep lodsb\nnop')
@@ -176,9 +180,10 @@ def stop_rep(a, report):
             rc, out, err = s3.driver(a.host, a.runtime, a.fexc, text + f'code {code.hex()}\n',
                                      a.out / f'{mode}-{block}', [block] if block else [], timeout=120, env=env)
             tails = (out or {}).get('stats', {}).get('k1', {}).get('tail', [])
+            rings = (2, 1) if block is None else (0, 0)
             ok = (out and out['stop'] == 'reached' and int(out['gpr'][6], 0) == 0x3e0105 and int(out['gpr'][1], 0) == 0
-                  and len(tails) > 17 and tails[15] == 5 and tails[17] == 2
-                  and tails[8 if mode == 'rep-move' else 11] == 5)
+                  and len(tails) > 17 and tails[15] == rings[0] and tails[17] == rings[1]
+                  and tails[8 if mode == 'rep-move' else 11] == rings[0])
             row = {'case': mode, 'block': block, 'ok': bool(ok), 'rc': rc, 'stop': (out or {}).get('stop'),
                    'reason': (out or {}).get('reason'), 'tails': tails, 'error': err[-400:]}
             print(row, flush=True)

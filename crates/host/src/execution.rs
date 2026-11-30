@@ -2749,15 +2749,28 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
                     + natemu_abi::pic::svc_slot(|o| word(u64::from(b.code) + o), p);
                 let w = word(svc);
                 if is_store {
-                    // D12: `svc #LINK` for a REP self-exit and an STI-first slow self-exit; every other literal exit
-                    // (a same-RIP one included) a checked `b` into the context's slot, never a body branch.
-                    if b.rep_exit(u64::from(p.offset)) || (b.flags & cache::STI_FIRST != 0 && p.target == b.rip) {
+                    // D12: `svc #LINK` for an STI-first slow self-exit and a REP self-exit past the block's start; a
+                    // REP self-exit at the block's start a direct `b` to its body; every other literal exit (a same-RIP
+                    // one included) a checked `b` into the context's slot.
+                    let rep = b.rep_exit(u64::from(p.offset));
+                    if b.flags & cache::STI_FIRST != 0 && p.target == b.rip || rep && p.target != b.rip {
                         if w != natemu_abi::pic::SVC_LINK {
                             return Err(format!(
                                 "D12 ineligible store exit at {:#x} of block at {:#x}: word {w:#010x} (expected SVC_LINK)",
                                 p.offset, b.rip
                             ));
                         }
+                        continue;
+                    }
+                    if rep {
+                        let entry_off = b.entry_at(0);
+                        if branch(svc, w) != Some(entry_off) {
+                            return Err(format!(
+                                "D12 store REP self-loop at {:#x} of block at {:#x}: word {w:#010x} (expected b {entry_off:#x})",
+                                p.offset, b.rip
+                            ));
+                        }
+                        store_checked_links += 1;
                         continue;
                     }
                     if !slot_contexts[1..].contains(&b.context) {
@@ -14518,19 +14531,25 @@ mod tests {
         assert!(check_links(area_1).is_err());
         mem_1.write_record(store_off_1 + 12, natemu_abi::pic::SVC_LINK);
         assert!(check_links(area_1).is_err());
-        // A REP string's self-exit keeps `SVC_LINK` (its last element's boundary is the next instruction), whether the
-        // REP starts the block or follows another instruction, and with no stop test.
-        for target in [sb.rip, sb.rip + 4] {
-            sb.links[0].target = target;
-            sb.rep_exits = 1;
-            mem_1.write_record(store_off_1 + store_1.records_at() as usize + rec_off_1 as usize, sb);
-            mem_1.write_record(store_off_1 + 12, natemu_abi::pic::SVC_LINK);
-            assert_eq!(check_links(area_1), Ok((1, 0)));
-            mem_1.write_record(store_off_1 + 12, b_self);
-            assert!(check_links(area_1).is_err());
-            mem_1.write_record(store_off_1 + 12, b_slot1);
-            assert!(check_links(area_1).is_err());
-        }
+        // A REP string's self-exit at the block's start loops on the body (`b entry`); one after another instruction
+        // keeps `SVC_LINK` (its first pass may end the string: the boundary is then the next instruction).
+        sb.links[0].target = sb.rip;
+        sb.rep_exits = 1;
+        mem_1.write_record(store_off_1 + store_1.records_at() as usize + rec_off_1 as usize, sb);
+        mem_1.write_record(store_off_1 + 12, b_self);
+        assert_eq!(check_links(area_1), Ok((1, 1)));
+        mem_1.write_record(store_off_1 + 12, natemu_abi::pic::SVC_LINK);
+        assert!(check_links(area_1).is_err());
+        mem_1.write_record(store_off_1 + 12, b_slot1);
+        assert!(check_links(area_1).is_err());
+        sb.links[0].target = sb.rip + 4;
+        mem_1.write_record(store_off_1 + store_1.records_at() as usize + rec_off_1 as usize, sb);
+        mem_1.write_record(store_off_1 + 12, natemu_abi::pic::SVC_LINK);
+        assert_eq!(check_links(area_1), Ok((1, 0)));
+        mem_1.write_record(store_off_1 + 12, b_self);
+        assert!(check_links(area_1).is_err());
+        mem_1.write_record(store_off_1 + 12, b_slot1);
+        assert!(check_links(area_1).is_err());
         // `STI_FIRST` self-exit requires `SVC_LINK` even when `stop_test == 0` and `rep_exits == 0`.
         sb.links[0].target = sb.rip;
         sb.rep_exits = 0;
