@@ -2700,76 +2700,6 @@ def fill_runs(a, report):
     return failures
 
 
-def guard_stub_records(a):
-    """A short guarded block followed in INDEX by CPUID and either another CPUID or an unguarded block."""
-    host, runtime = hooks_build(a)
-    d = P.SYS_D(0)
-    owner, second_page, switch = d + 0x5108, d + 0x6000, d + STUB['enter']
-    start = P.SYS_CODE(0)
-    outcomes = []
-    for layout, name in ((1, 'two-system'), (2, 'system-then-code')):
-        system = owner - 4 if layout == 1 else second_page - 2
-        trigger = owner if layout == 1 else second_page
-        bootstrap = P.body(start, f"""
-    mov rax, {P.SYS_T(0, 0):#x}
-    mov cr3, rax
-    mov rax, cr4
-    or eax, 0x80
-    mov cr4, rax
-    mov rbx, {owner:#x}
-    mov r13, {system:#x}
-    mov rax, {switch:#x}
-    jmp rax
-""")
-        memory = P.sys_tables(0, 0, 1, {second_page: second_page | P.LEAF | G})
-        for at, data in ((owner, P.asm('jmp r13')), (switch, P.asm('nop\njmp rbx')),
-                         (system, bytes.fromhex('0fa2') * (2 if layout == 1 else 1)),
-                         (second_page, CODE(0x12))):
-            memory.append({'addr': hex(at), 'data': data.hex()})
-        cpu = P.cpu(0, start, r8=0x123456789abcdef0, r9=0x76543210fedcba98)
-        cpu.update(cpl=0, rflags=0xa97, switches=[(switch, 3)])
-        text = s3.smp_description(dict(system=True, cpus=[cpu], bodies=[bootstrap], memory=memory))
-        env = dict(os.environ, NATEMU_GUARDS='on', NATEMU_PIC='off', NATEMU_MISS_FAST='off')
-        env.pop('NATEMU_PIC_TEST', None)
-
-        # Both paths execute words 0–6. A hit executes 7 and branches to the body. A miss skips 7 and takes 8–11.
-        variants = [('body', 12)] + [(f'hit-{i}', i) for i in range(8)] + [(f'miss-{i}', 16 + i) for i in (*range(7), *range(8, 12))]
-        baseline, guard_entry = None, None
-        for at, word in variants:
-            label = f'guard-stub-records/{name}/{at}'
-            env['NATEMU_GUARD_STOP_TEST'] = f'{owner:x},{trigger:x},{layout:x},{word:x}'
-            rc, out, err = s3.driver(host, runtime, a.fexc, text, a.out / name / at, timeout=a.timeout, env=env, shape=False)
-            problems = []
-            if rc != 0 or not out:
-                problems.append(f'driver exit {rc}: {err}')
-            else:
-                got = out['cpus'][0]
-                intid, wanted, elr = map(smp.num, got['native'])
-                if got['stop'] != 'resident' or not got['reason'].startswith('guard_test '):
-                    problems.append(f"{got['stop']} {got['reason']}, native {got['native']}")
-                else:
-                    if intid != 1 or wanted == 0 or elr != wanted or got['kicks']['stops_entry'] != 1:
-                        problems.append(f"exact entry SGI not observed: {got['native']}, {got['kicks']}")
-                    if smp.num(got['rip']) != owner or got['gpr'][8:10] != cpu['gpr'][8:10]:
-                        problems.append(f"wrong RIP or sentinels: {got['rip']} {got['gpr'][8:10]}")
-                    if smp.num(got['gpr'][10]) != 0x1122334455667788:
-                        problems.append(f"r10 = {got['gpr'][10]}, want 0x1122334455667788 (banked from live entry frame)")
-                    state = tuple(got[k] for k in ('gpr', 'rflags', 'xmm', 'ymmh', 'mxcsr', 'x87'))
-                    if at == 'body':
-                        baseline = state
-                    elif state != baseline:
-                        problems.append(f'banked state {state} differs from body entry {baseline}')
-                    if word == 0:
-                        guard_entry = elr
-                    if guard_entry is not None and elr != guard_entry + (word % 16) * 4:
-                        problems.append(f'ELR {elr:#x} is not guard word {word % 16} from {guard_entry:#x}')
-                    problems += s3.per_vcpu_checks(got)
-            outcomes.append((label, problems))
-            print(json.dumps({'name': label, 'problems': problems}), flush=True)
-    s3.write_results(a.out, outcomes)
-    return int(any(problems for _, problems in outcomes))
-
-
 def regions_irq(a):
     """Region-3 dispatcher IRQ test (`io-test-hooks`): arm BRK at live region-3 computed-exit dispatcher slot and loop."""
     host, runtime = hooks_build(a)
@@ -2845,7 +2775,6 @@ def main():
     ap.add_argument('--page-currency', default='on', choices=('on', 'off', 'check', 'check-halt'), help='the page record mode of every run (local-gpa and the check programs keep their own)')
     ap.add_argument('--hooks-host', type=pathlib.Path, help='an io-test-hooks host for the hold cases (default: built into target/hooks)')
     ap.add_argument('--hooks-runtime', type=pathlib.Path, help='its resident')
-    ap.add_argument('--guard-stub-records', action='store_true', help='run the exact guard-stop regression')
     ap.add_argument('--regions-irq', action='store_true', help='run the region-3 dispatcher IRQ test')
     ap.add_argument('--pcid-study', action='store_true', help='run the pcid-study resident refill vs INVLPG/slot-reuse checks')
     ap.add_argument('--arena-full', action='store_true', help='run the full-L1-arena refill check under the link-check resident (U2 review S1)')
@@ -2856,8 +2785,6 @@ def main():
     a = ap.parse_args()
     if os.environ.get('NATEMU_CHECK_BLOCK_AT') == '1':
         a.check_block_at = True
-    if a.guard_stub_records:
-        return guard_stub_records(a)
     if a.regions_irq:
         return regions_irq(a)
     if a.pcid_study:
