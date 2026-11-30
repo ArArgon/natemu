@@ -337,6 +337,48 @@ substantive correctness, execution or reproduction defects block.
   - D9 and R6: the budget sizes the store only. A host that cannot fit the wanted size runs a smaller store with more
     capacity flushes;
   - D14: S4b is gone, and the head's writable private alias stays.
+- **The review** (Fable, November 30; read-only, nothing run). Verdict: the end state as written (shared-code plan plus
+  D3) loses to `main`. Its costs fall on every cross-page transfer, on every vCPU, while L5 caps its benefit. It can
+  win only if cross-page links are direct again, reclamation stops being all or nothing, and one vCPU pays nothing.
+  Findings, ranked:
+  1. **D3's checked link is the largest design cost.** A checked cross-page exit runs the dispatcher slot (13 words,
+     two loads, a shared `br x1`; `cache.rs` `write_slot`), and its L1 entry then enters the guard stub (12 words;
+     `execution.rs` `guard_words`), so it pays both checks. Measured at S2: `guest` +16.9 s (174.5 to 191.4 s), which
+     only cancelled the relink, TLB, link and patch savings; `guest-build` +14.5%. It also means an adopted block arrives
+     linked only inside its page.
+  2. **The benefit ceiling is small and partly unmeasured.** Confirmed peer-live requests take 7.0-11.9% of pool and
+     host time on the cold rows (L5.4). `peer_unknown` is 88-93%, because the diagnostic's presence table evicts.
+     First-seen compiles (40-71% of host time) are untouched by any store.
+  3. **The base is already behind `main` before any sharing, and part of it is unexplained.** Speedometer: 3.10 at M1
+     (`91fe2a1b`, `perf` build, L5), 2.75 at S1, about 2.45 at S3b, 2.43 at S4a store-off. Nothing attributes the
+     roughly 24 s of boot 1 between S2 and S3b (S3 removed A1's low-CR3 plain links; S3b added `away` stores,
+     `SPLIT_GEN` and `Mem::check` replay).
+  4. **An all-or-nothing VM-wide flush turns one core's JIT churn into every vCPU's refill.** The record span fills
+     first (265 bytes of record per 164 bytes of code) and sets the flush rate.
+  5. **The `synced` rule adds a second trip to most links into fresh blocks** (estimate: up to +5-15 s of a 36.9 s
+     `link` bucket).
+  6. **With one vCPU the design is all cost.**
+  7. **Kicks multiply:** every write to a hot JIT page kicks every vCPU that ever ran it (unmeasured; count it).
+- **Proposed changes** (owner to decide; coordinator's recommendation in brackets):
+  - **A. A guard that checks generations** in place of D3's checked links. The code-TLB entry carries the frame's
+    16-bit generation (one more `movk` in the stub). Cross-page links become `svc`→`b stub`, a legal pair, never
+    undone. A second code TLB for global pages survives CR3 loads. A dead block's stub forwards (`nop`→`b T'.stub`) to
+    its live successor. A guard pass equals an L1 hit, and a kill makes old stubs miss, which closes D3's hole.
+    [adopt, in U3]
+  - **B. Stable and volatile region classes, reclaimed separately.** Blocks from pages already killed once go to
+    volatile regions, flushed under the barrier without emptying stable code. No direct link goes from stable into
+    volatile. [defer: build after U5's counters show flushes and refills by class]
+  - **C. A deferred-link queue.** A link that `synced` blocks is queued privately and made at a later resident entry
+    after revalidation. The `isb` before `mrs cntvct_el0` is dropped (the `eret` already synchronizes). [adopt, in U3]
+  - **One vCPU:** plain links when `n_vcpus == 1`, one predicate. [adopt, in U3]
+  - **D. Per-vCPU link pads** on shared exits. [park]
+  - **Before code** (no conflict with U1, run beside it): attribute S2-to-S3b's boot 1 from the stored runs' buckets,
+    with no new runs, and list the S1-S3b mechanisms U1 should delete as staging. Make L5's peer-live counter exact (a
+    presence table that does not evict) and run it once on `main`. [adopt]
+  - **D-decisions:** D3 becomes local plus guarded, with checked links only into volatile code, out of reach, or where
+    no guard is legal; D4 keeps "no link records" and adds C's queue; D12 and D1's per-vCPU table instances are dropped;
+    D9 slims the records; D14 and shared-code plan section 8 become per-class reclamation if B is adopted.
+  - **U5's bar** on event counts, as the review proposes (draft, below in U5). [adopt]
 - **Done when:** every finding is answered and the owner's decisions are recorded here and in the spec.
 
 ### U1 One code path: the per-vCPU code path deleted
@@ -410,6 +452,22 @@ substantive correctness, execution or reproduction defects block.
 - **Counters beside the times:** adoptions against host translate requests; capacity flushes and barrier wait; kills
   and drains per vCPU; linker trips, links deferred by `synced`, and checked against local transfers; L2 probe lengths;
   the buckets (lookup, miss, link, host, pool, guest).
+- **Also run** (U0's review): `guest-build` at 1 vCPU as the control with nothing to share; `guest-hackbench` and
+  `guest-locks` at 4 vCPUs; `speedometer-natemu`. Extra counters: transfers by exit form (sampled at stops), guard
+  misses and code-TLB refills; lost compile races; flushes by class and requests in the second after a flush; kicks
+  per kill.
+- **Count bar** (U0's review; draft, to be fixed at U0). The design fixes event counts, the implementation fixes time
+  per event:
+  - `guest-build` at 1 vCPU within 3% of `main`;
+  - repeat requests at or below `main`'s less the confirmed peer-live share (21-30%);
+  - VM-wide flushes × vCPUs at or below `main`'s private flushes (60-80);
+  - checked transfers under 5% of cross-page transfers;
+  - links taking a second trip under 10%;
+  - `guest` seconds within 2% of `main`.
+
+  Counts met but resident buckets costlier per call than `main`'s: unoptimized, go to U6. Counts missed, or `guest`
+  plus refills after flushes plus kicks exceeding what adoption removed with per-call costs at `main`'s level: the
+  design loses.
 - **Bar** (fixed at U0, before any run; draft):
   - **go:** the cold start rows (`app-chromium-1:start`, `session:idle-ready`) better than `main` beyond twice their
     noise, and Speedometer not worse beyond noise;
@@ -462,5 +520,5 @@ The M4 runs only timed cases, alone. Its disk is kept above 15 GB free before a 
 ## Review
 
 - Reviews 1-4 of drafts 1-4 (GPT-6.2 Astra): spec section 7.
-- [ ] Draft 7: Fable's design grill (U0).
+- [x] Draft 7: Fable's design grill (U0), November 30: findings and proposals in U0; decisions pending.
 - [ ] The owner.
