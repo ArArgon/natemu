@@ -1749,6 +1749,7 @@ struct K1Unified {
     links_queue_made: u64,
     low_cr3_entries: u64,
     l1_direct_fills: u64,
+    sys_current_misses: u64,
 }
 /// [`cache::Unified`] as the K1 report writes it, on one line.
 pub fn unified_json(u: &cache::Unified) -> String {
@@ -1814,6 +1815,7 @@ impl From<&cache::Unified> for K1Unified {
             links_queue_made: u.links_queue_made,
             low_cr3_entries: u.low_cr3_entries,
             l1_direct_fills: u.l1_direct_fills,
+            sys_current_misses: u.sys_current_misses,
         }
     }
 }
@@ -8043,7 +8045,7 @@ mod tests {
 
     #[test]
     fn shared_mode_rejects_mismatched_abi_version() {
-        assert_eq!(exec::MODE, 51);
+        assert_eq!(exec::MODE, 52);
         assert!(!exec::mode_accepted(38));
         assert!(!exec::mode_accepted(45));
         assert!(!exec::mode_accepted(47));

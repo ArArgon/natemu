@@ -1181,6 +1181,9 @@ unsafe fn sys_fast(frame: &NativeFrame, elr: u64) {
     let current = cache::sys_current(rip, context, generation)
         .filter(|b| b.owner == s.vcpu as u32 || !debug_refuses(s, rip, b, true));
     let mut global = false;
+    if current.is_none() {
+        cache::control().unified.sys_current_misses += 1;
+    }
     let found = current.or_else(|| {
         page_record::answer_peek(s, rip & !4095).and_then(|(gpa0, flags0)| {
             global = leaves(s, [flags0, cache::WALK_GLOBAL]) & cache::WALK_GLOBAL != 0;

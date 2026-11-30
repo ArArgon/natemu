@@ -42,7 +42,8 @@ use crate::{
 /// a stub before its lead ([`cache::guard_words_pic`]); `Control::gtlb_off` removed.
 /// 51: U6 (docs/restructure/u6-locks.md): `Control::low_cr3_off`, `Control::low_cr3`; `Unified::low_cr3_entries`,
 /// `l1_direct_fills`.
-pub const MODE: u64 = 51;
+/// 52: `Unified::sys_current_misses`; [`cache::SYS_CURRENT`] 32.
+pub const MODE: u64 = 52;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -2396,6 +2397,9 @@ pub mod cache {
         /// its body (made in such a period).
         pub low_cr3_entries: u64,
         pub l1_direct_fills: u64,
+        /// U6 (u6-locks): `sys_fast` trips whose decode [`Control::sys_current`] did not hold (a lookup and an
+        /// `admit` instead).
+        pub sys_current_misses: u64,
     }
     pub mod unified {
         /// [`super::Unified::link_none`]'s causes: the boundary moved before the link (a system instruction ran, an
@@ -8632,7 +8636,7 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 51);
+        assert_eq!(MODE, 52);
         assert_eq!(cache::SPLIT_GEN_LEN, 256);
         assert_eq!(cache::SPLIT_GEN, cache::HOST_AWAY + cache::MAX_VCPUS * 8);
         assert_eq!(cache::SPLIT_GEN % 8, 0);
