@@ -1170,10 +1170,12 @@ pub mod cache {
     /// anyway every few milliseconds; a vCPU that spins with no interrupt at all never would, and every link into
     /// code newer than its last entry would wait for good.
     pub const SYNCED_KICK_TICKS: u64 = 2048;
-    /// U6: how long after its kick (counter ticks; about 10 ms at 24 MHz) a vCPU that is still in the same stay is
-    /// given up on: the waiting exit is linked checked. Only a vCPU whose doorbell is off or whose
-    /// host thread has not run for that long gets there.
-    pub const SYNCED_STUCK_TICKS: u64 = 240_000;
+    /// U6: how long after its kick (counter ticks; about 100 ms at 24 MHz) a vCPU whose word has not moved is given up
+    /// on: the waiting exit is linked checked, for good. A vCPU whose doorbell is off gets there. So can one whose
+    /// host thread macOS has not run for that long, or one that sits in its resident that long without being away
+    /// (the word says when it was last seen in its resident, not that it left), which is why the bound is long:
+    /// `links_checked_by.stuck` counts the exits it costs.
+    pub const SYNCED_STUCK_TICKS: u64 = 2_400_000;
     pub const CTLB_ITEM: u32 = 0xffff;
     /// U6: the same for a slot of the global-page code TLB ([`GTLB`]).
     pub const GTLB_ITEM: u32 = 0xfffe;

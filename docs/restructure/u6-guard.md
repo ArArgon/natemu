@@ -99,6 +99,9 @@ guarded-direct (`b stub`) instead of checked.
 - **A vCPU whose walk finds the page non-global** fills nothing: the stub misses and the resident enters the block.
   Right, and slow only if a guest maps kernel text global on some CPUs only.
 - **`NATEMU_GTLB=off`** places no such stub (the A/B's other side).
+- **Known gap, shared with the L1's global regions and the user code TLB** (review): the region bits are per 2 MiB,
+  so an INVLPG in another 2 MiB part of a 1 GiB leaf leaves a slot that leaf filled, where the SDM drops the whole
+  translation. Code under a 1 GiB global leaf is not something Linux maps; not fixed here.
 - **Not chosen: plain links inside one 2 MiB leaf** (U0's alternative). They would cost nothing per transfer, but a
   leaf split or remapped under a link needs the link undone or checked, and a kill would have to take the whole
   leaf's blocks. The stub costs 9 words and one load, all branches direct.
@@ -116,40 +119,48 @@ linker trip a pass.
 - **The kick:** on a deferral (a link, or a forward) the linker kicks each vCPU that is behind and has been in
   generated code longer than `SYNCED_KICK_TICKS` (2048 counter ticks, about 85 us), once for that stay. The kick
   is a doorbell stop at its next block boundary, as a kill's; the guest sees nothing. `synced_kicks`.
-- **The fallback:** a vCPU still in the same stay 10 ms after its kick (`SYNCED_STUCK_TICKS`: its doorbell is off, or
-  its host thread does not run) is given up on: the waiting exit is linked checked, which needs nothing of the
-  peer (`links_checked_by.stuck`). It stays checked.
+- **The fallback:** a vCPU whose word has not moved 100 ms after its kick (`SYNCED_STUCK_TICKS`: its doorbell is off,
+  or its host thread has not run for that long) is given up on: the waiting exit is linked checked, which needs
+  nothing of the peer (`links_checked_by.stuck`). It stays checked, which is why the bound is long; the A/B reports
+  the count (0 on every run so far outside `contain`).
+- **Kicks that buy nothing** (review, performance only): the word says when a vCPU was last seen in its resident, so
+  one that is still there is kicked too; and a forward's kick helps only the stub's next miss.
 - **No queue** (hypothesis C): with the kick, `guest-locks` and `guest-hackbench` at 4 vCPUs defer 7.5 to 9.2
   thousand links a run (70 to 94 thousand before) against 2.5 to 3.2M trips.
 - **After:** `u4-spin-link` 17 to 437 trips and 1 to 31 kicks; `contain`'s legit spin at 10 s ends in under a second,
   `unacked-v1`, `-v2`, `-v3` are green (rented M4 run `20261130-051812-5fe6`, M2 Max run `20261130-051205-8b38`).
 
-## 5. `synced` stamps the entry, not the exit
+## 5. `synced` needs no barrier on a trip
 
 Review fix M3 had put `dsb ish` after the `synced` store before every `eret`: with all ones meaning "in its resident"
 and the counter stored on the way out, a linker could read a stale all-ones after the `eret` and link into code
 synchronized after it. That is a store and a barrier on every resident trip (109M on `guest-locks`).
 
-- **Now:** `synced[v]` is the counter read at vCPU v's last entry into its resident (`cache::synced_enter`, one plain
-  store), or all ones while v is away (a host exit, a `wfi` wait, its end). `resume_exception` stores nothing.
+- **Now:** `synced[v]` is the counter at a moment vCPU v was last in its resident: read at each entry
+  (`cache::synced_enter`) and again just before each `eret` (`resume_exception`), two plain stores; or all ones while
+  v is away (a host exit, a `wfi` wait, its end). No all-ones for a stay in the resident, so no stale all-ones.
 - **The rule is the same:** a direct link into a block of stamp s is written only when every other vCPU's word is
   above s.
 - **Why it is the B2 rule** (shared-code plan section 4: a vCPU follows a link into words only after a context
   synchronization event later than their synchronization):
   - a counter e > s was read inside the resident after the block's synchronization completed, so every run of
     generated code that vCPU starts from then on begins with an `eret` later than s. A stale read gives an older
-    entry's counter, which only defers;
+    counter, which only defers;
   - all ones: the vCPU is away, or on its way back with its store of the counter (`cache::synced_back`) not yet
     complete. That store is followed by `dsb ish` before anything else, so the linker's read (itself later than s)
     precedes the barrier's end, and the `eret` follows it. This is the one barrier left, once per return from a wait.
 - **A vCPU starts all ones** (the host's value) and is stamped by the start's `barrier_return`. (Stamping it earlier
   made waiting APs look behind every block of the boot: 81M deferred links and a 32 s boot, run
   `20261130-050534-7c9d`; fixed in `e0dc9ffb`.)
-- **What it costs in links:** a peer that entered its resident before s and is still there used to pass (all ones);
-  now the link waits for its next entry. Deferrals on `guest-locks` and `guest-hackbench` at 4 vCPUs: 7.5 to 7.9
-  thousand with the exit stamp, 8.6 to 9.2 thousand with the entry stamp.
+- **It stands on** one clock for every vCPU (the host sets each virtual-timer offset to 0) and on exception entry and
+  `eret` being synchronization events (SCTLR_EL1's EIS and EOS).
+- **What it costs in links:** a peer that was in its resident at s used to pass (all ones); now the link waits until
+  it leaves. With the entry's stamp alone it waited for the peer's next entry, which K1 at 4 vCPUs showed (17 to 29
+  deferrals in 50 trips of `k1-place-global`), so the stamp before the `eret` stayed. Deferrals on `guest-locks` and
+  `guest-hackbench` at 4 vCPUs: 7.5 to 7.9 thousand before, 8.6 to 9.2 thousand with the entry's stamp alone.
 - **The barrier's price** (experiment, rented M4, 1 vCPU so the work is fixed, one run each; run
   `20261130-052207-c2dd` at `e0dc9ffb` against `-4dbc` at `1814c293`, the same code with the exit store and `dsb`):
+  (the tip's build measured here had the entry's stamp only; the second plain store is not priced)
   bench `guest-hackbench` passes 13.14 and 13.11 s against 13.35 and 13.22 s (64.0M system-call trips: about 2.5 ns a
   trip, 1.2%); bench `guest-locks` 3.79 and 3.73 s against 3.83 and 3.75 s (12.5M trips: about 2.6 ns). At 4 vCPUs
   the same machine cannot resolve it in single runs (`guest-locks` does 51 to 62M system calls depending on the run).

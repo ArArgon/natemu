@@ -334,6 +334,11 @@ pub fn store_epoch() -> u64 {
 ///   complete; that store is followed by `dsb ish` before anything else, so the linker's read, itself later than
 ///   s, precedes the barrier's end, and the `eret` comes after it.
 ///
+/// Two things this stands on. The counter is one clock for every vCPU: the host gives each the virtual-timer
+/// offset 0 (`crates/host/src/vm.rs`), so `cntvct_el0` compares across vCPUs, as the stamp's comparison always
+/// assumed. And an exception entry and an `eret` are context synchronization events here (SCTLR_EL1's EIS and EOS
+/// are set), which is what makes "an `eret` later than s" enough.
+///
 /// Before U6 the word was all ones for every stay in the resident and the counter at the `eret`: a store and a
 /// `dsb ish` on every trip's way out (review M3: without the barrier a linker could read a stale all-ones after the
 /// `eret`). With no all-ones for a stay in the resident, the stores need no barrier: two plain stores a trip, and
@@ -2879,7 +2884,10 @@ fn forward(stub: u64, live: &Block) {
         && dead.context == live.context
         && (live.spec == 0 || live.spec == dead.spec)
         && !core::ptr::eq(dead, live)
-        && is_dead(dead)
+        // (Dead by generation, which is for good: a record that is ready and whose frame was written since. Not one
+        // that is merely not ready, as a record placed at this offset after a reclamation could be.)
+        && state_acquire(dead) & BLOCK_READY != 0
+        && !gens_live(dead)
         && !is_dead(live);
     if !successor {
         control().unified.forward_none[0] += 1;
@@ -2935,7 +2943,7 @@ fn gtlb_fill(b: &Block, walked: u32) {
     if page < pages() {
         // (No room even after the arena is rebuilt, which empties both code TLBs: the stub misses until a fill finds
         // room.)
-        if control().l1_arena_used + 1 > area::L1_ARENA_ITEMS as u64 && !compact_l1_arena(1) {
+        if control().l1_arena_used + 1 > l1_arena_cap() && !compact_l1_arena(1) {
             return;
         }
         let arena = unsafe { core::slice::from_raw_parts_mut(l1_arena_item(0), area::L1_ARENA_ITEMS) };
