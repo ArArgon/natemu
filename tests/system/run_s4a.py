@@ -151,8 +151,9 @@ def case_block_at_oracle(a, _host, _runtime):
 def case_owner_only(a, host, runtime):
     """Owner-only execution + `BLOCK_READY | BLOCK_UNSHAREABLE`: every vCPU places its own copy of the shared functions
     (their RIPs in each vCPU's `block_rips`), the results are right and `foreign_entries == 0`. A peer's copy is no longer
-    read on a lookup (S4a perf plan (2): owner-salted L2 keys), so `peer_blocks_skipped` is not required. No private code
-    is placed in store mode (S4a perf plan (1): `used[0] == peak[0]`, the head's end)."""
+    read on a lookup (S4a perf plan (2): owner-salted L2 keys), so `peer_blocks_skipped` is not required. (No private
+    code can be placed in store mode: the private row's capacity is 0, S4a perf plan (1), checked by the host's
+    `the_store_replaces_the_private_code_rows`; `k1.peak[0]` follows the store's allocator since 67ef529b.)"""
     failures, rows = [], []
     out_dir = a.out / 'owner-only'
     fn1, fn2 = 0x120000, 0x120400
@@ -195,8 +196,6 @@ def case_owner_only(a, host, runtime):
                 placed = {smp.num(x) for x in c.get('block_rips', [])}
                 if not {fn1, fn2} <= placed:
                     probs.append(f'cpu{v} placed {sorted(hex(r) for r in placed)}, want its own {fn1:#x} and {fn2:#x}')
-                if k1['used'][0] != k1['peak'][0]:
-                    probs.append(f'cpu{v} private code used/peak={k1["used"][0]}/{k1["peak"][0]}: placed outside the store')
             g0 = [smp.num(x) for x in out['cpus'][0]['gpr']]
             if (g0[8], g0[9]) != (6, 10):
                 probs.append(f'cpu0 gpr8/9={(g0[8], g0[9])}, want (6, 10)')
