@@ -6,6 +6,11 @@ reviews (GPT-6.2 Astra, section 7) and the owner's answers on targets. The plan 
 [fault-around-plan.md](fault-around-plan.md) or [shared-code-plan.md](shared-code-plan.md) on goals, order or
 acceptance, this page holds; their mechanisms stay as written there unless section 5 changes them.
 
+**Superseded in part (November 30, 2026).** The owner replaced the staged store with a prototype-first build that
+replaces the per-vCPU code path completely ([kde-desktop-plan.md](kde-desktop-plan.md), draft 7, M4-M6). Until that
+plan's step U0 reconciles this page, the plan holds over section 2.2 (the milestones M2-M5) and over the decisions in
+section 5.2 that it names (D4, D9, D12, D14).
+
 ## In one page
 
 - **Goal:** the representative KDE desktop with Chromium clearly faster than `main`, cold first; aspiration a third of

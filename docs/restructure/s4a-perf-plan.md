@@ -1,5 +1,9 @@
 # S4a performance plan
 
+**Superseded (November 30, 2026).** S4a's owner-only form is dropped ([kde-desktop-plan.md](kde-desktop-plan.md)
+draft 7). Fix (1), the store sizing, is kept in the unified store. Fix (2), the owner-salted keys, goes with owner-only
+mode. This page stays as the record of S4a's regression.
+
 The S4a regression on the KDE desktop (`desktop-kde-browser-profile`, Mac mini M4, 4 vCPUs) has three parts. (A), the
 full `INDEX` scan in zero-store `invalidate_own`, is fixed separately (diagnostic `cc6d0eaf`, handed to the `s4a-fix`
 branch). This page designs the two store-on fixes the owner chose (November 29, 2026): (1) store sizing and (2) the
