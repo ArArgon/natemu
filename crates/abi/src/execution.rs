@@ -1952,6 +1952,9 @@ pub mod cache {
         pub table_epoch: u64,
         /// The counter at this vCPU's last cache reset ([`Unified::pool_calls_after_reset`]).
         pub reset_at: u64,
+        /// Why this vCPU's next cache reset comes: [`unified::RESETS`]' index + 1, or 0, the host's request (nothing
+        /// named another: a full span names its own, in [`Control::full`]'s order); 0 again after each reset.
+        pub reset_cause: u64,
         pub unified: Unified,
     }
     /// U2/U3's counters (docs/restructure/u2-u3-impl.md section 6), per vCPU; the host reports their sums under

@@ -403,7 +403,16 @@ pub fn gens_live(b: &Block) -> bool {
 fn store_bump_gen(gpa: u64) {
     let header = store_header();
     let gw = unsafe { AtomicU64::from_ptr(&raw mut (*header).gen_wrapped) };
-    if crate::cache_s1::invalidate_store_gen(page_gens(), gpa, gw) {
+    let Some(generation) = page_gens().get((gpa >> 12) as usize) else {
+        return;
+    };
+    control().unified.kills += 1;
+    // U2, sequence D: a bump that wraps the low 16 bits (a guard stub of 65,536 bumps ago would compare equal again)
+    // or saturates sets the latch before it installs the value; nothing is admitted or published until the VM-wide
+    // flush asked for here has cleared it.
+    if natemu_abi::shared::bump_latched(generation, gw) {
+        control().unified.gen16_wraps += 1;
+        unsafe { AtomicU64::from_ptr(&raw mut (*header).gen16_wraps) }.fetch_add(1, SeqCst);
         let vcpus = unsafe { (&raw const (*(STATE_VA as *const State)).vcpus).read_volatile() as usize };
         let me = vcpu();
         for v in 0..vcpus.min(MAX_VCPUS) {
@@ -1856,6 +1865,7 @@ fn reserve_store_code(size: u64, lead: u32, want: u64) -> Option<StoreCodeClaim>
         Some(v) => v,
         None => {
             control().full[0] += 1;
+        control().reset_cause = 1;
             return None;
         }
     };
@@ -1865,6 +1875,7 @@ fn reserve_store_code(size: u64, lead: u32, want: u64) -> Option<StoreCodeClaim>
     let Some((start, hot)) = seg.reserve(&mut used, end, 0, total, want)
     else {
         c.full[0] += 1;
+        c.reset_cause = 1;
         return None;
     };
     Some(StoreCodeClaim {
@@ -1977,6 +1988,7 @@ fn publish(
         PublishOutcome::Flushed => PlaceOutcome::Flushed,
         PublishOutcome::Full => {
             control().full[2] += 1;
+        control().reset_cause = 3;
             PlaceOutcome::Full
         }
     }
@@ -3073,6 +3085,7 @@ pub fn place_interpreted(linear: u64, key: u64, i: &Insn) -> Option<()> {
     }
     if control().interp_entries >= area::INTERP_MAX as u64 {
         control().full[2] += 1;
+        control().reset_cause = 3;
         return None;
     }
     let record = Block { spec: 0, _pad_spec: 0, stamp: 0,
@@ -3145,6 +3158,7 @@ unsafe fn file_private_interp(record: Block, tail: *const u8, tail_bytes: usize)
     let meta_end = meta + (size_of::<Block>() + tail_bytes) as u64;
     if meta_end > area::META_BYTES as u64 {
         c.full[1] += 1;
+        c.reset_cause = 2;
         return None;
     }
     let id = record_id(meta);
@@ -3171,6 +3185,7 @@ unsafe fn file_unready_code(
             Some(v) => v,
             None => {
                 control().full[1] += 1;
+        control().reset_cause = 2;
                 return None;
             }
         };
@@ -3179,6 +3194,7 @@ unsafe fn file_unready_code(
     let rec_end = (rec + need).next_multiple_of(area::RECORD_ALIGN);
     if rec_end > control().store_rec_end {
         control().full[1] += 1;
+        control().reset_cause = 2;
         return None;
     }
     let id = record_id(rec);
@@ -3200,6 +3216,7 @@ unsafe fn file_unready_sys(record: Block, tail: *const u8, tail_bytes: usize) ->
             Some(v) => v,
             None => {
                 control().full[1] += 1;
+        control().reset_cause = 2;
                 return None;
             }
         };
@@ -3843,6 +3860,7 @@ fn post(peers: CpuMask, gpa: u64) {
         summary_word(v, page / 64 / 64).fetch_or(1 << (page / 64 % 64), SeqCst);
         record_word(v, None).fetch_or(PAGES, SeqCst);
         kick(v);
+        control().unified.kill_kicks += 1;
     }
 }
 /// Rings vCPU `v`'s doorbell (SGI to its grouped Arm affinity): it stops at its next block boundary and
@@ -3863,39 +3881,33 @@ fn drain_l1_for_page(page: usize) {
     // (U2: `admit` checks that no drain ran between its last look at its marks and its fill.)
     control().drain_serial += 1;
     let mut h = unsafe { head(page).read() };
+    if h == 0 {
+        return;
+    }
     let arena = unsafe { core::slice::from_raw_parts(l1_arena_item(0), area::L1_ARENA_ITEMS) };
-    let away_store = is_away();
+    let mut emptied = 0u64;
+    // U2 (sequence E): data only. No block record is read: while this vCPU is away a reclamation may have reused the
+    // items' record ids, and a peer's kill is of every block of the frame whatever they were.
     crate::cache_s1::l1_arena_drain_page(&mut h, arena, |t, slot, block_id| {
         if l1_block(t, slot) == block_id {
             let tag = unsafe { dl1(t, slot).read()[0] };
-            if away_store {
-                // While `away` (e.g. MMIO PENDING), a barrier winner may have reclaimed/reused `block_id`.
-                let cslot = unsafe { ctlb_table().add(area::ctlb_slot(tag)) };
-                let entry = unsafe { cslot.read() };
-                if entry != 0 && (entry.wrapping_sub(1) >> 28) == (tag >> 27) {
-                    unsafe { cslot.write(0) };
-                }
-                let ctx = if t != 0 {
-                    control().slot_contexts[t]
-                } else {
-                    area::NO_CONTEXT
-                };
-                crate::study::clear_cr3_evict_id(block_id, tag, ctx);
-            } else {
-                let b = block_by_id(block_id);
-                if b.flags & GUARDED != 0 {
-                    let cslot = unsafe { ctlb_table().add(area::ctlb_slot(b.rip)) };
-                    if unsafe { cslot.read() } == area::ctlb_entry(b.rip, b.source_gpa[0]) {
-                        unsafe { cslot.write(0) };
-                    }
-                }
-                crate::study::clear_cr3_evict_id(block_id, tag, b.context);
+            // (The code TLB's entry of the entry's page, until guard A lists the slot itself, U3.)
+            let cslot = unsafe { ctlb_table().add(area::ctlb_slot(tag)) };
+            let entry = unsafe { cslot.read() };
+            if entry != 0 && (entry.wrapping_sub(1) >> 28) == (tag >> 27) {
+                unsafe { cslot.write(0) };
             }
+            crate::study::clear_cr3_evict_id(block_id, tag, control().l1_contexts[t]);
             empty_l1(t, slot);
-            control().unvalidated += 1;
+            emptied += 1;
         }
     });
     unsafe { head(page).write(h) };
+    let c = control();
+    c.unvalidated += emptied;
+    c.unified.drains += 1;
+    c.unified.drained_entries += emptied;
+    c.unified.l1_emptied[area::unified::KILL] += emptied;
 }
 /// Drains this vCPU's L1 entries of `gpa`'s page through its frame index (`PAGE_L1_HEADS`, `L1_ARENA`); its own
 /// `CODE_PAGES` bit stays (R4).
@@ -3910,10 +3922,11 @@ pub fn invalidate_stop_test(gpa: u64) {
     store_bump_gen(gpa);
     invalidate(gpa);
 }
-/// Invalidates the live block `id` alone (non-write permanent kill: sets `BLOCK_DEAD` and sweeps L1/CTLB).
-pub fn discard_id(id: u32) {
-    let b_ptr = block_ptr_by_id(id);
-    unsafe { crate::cache_s1::mark_block_dead(b_ptr) };
+/// U2: this vCPU gives up its own L1 entries (and code-TLB entry) of block `id`, which stays as it is for every other
+/// vCPU. A published block is never killed alone: peers run it and are linked into it, and no link is ever undone; it
+/// dies with its page's generation or at the flush. (Before U2 this set `BLOCK_DEAD`, which took a block that was
+/// right for its placer away from it.)
+pub fn drop_own_entries(id: u32) {
     let b = block_by_id(id);
     crate::study::clear_cr3_evict_id(id, b.rip, b.context);
     if b.flags & GUARDED != 0 {

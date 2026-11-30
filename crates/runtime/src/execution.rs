@@ -343,6 +343,7 @@ fn handle_store_full(s: &mut State, full_retries: &mut u32, preclaim: u8) -> boo
         natemu_abi::execution::cache::io_test::BEFORE_STORE_FALLBACK,
     );
     cache::control().store_full_fallbacks += 1;
+    cache::control().reset_cause = 0; // (no reset follows this one)
     false
 }
 /// A lookup's epoch lost to a reclamation (`ReuseOutcome::Flushed`: a pooled answer's validation or a copy saw the
@@ -1693,6 +1694,7 @@ fn sample_fetch_gen(s: &mut State, gpa: u64, is_second: bool) -> u32 {
     use core::sync::atomic::Ordering::SeqCst;
     let mut g = cache::page_gen(gpa).load(SeqCst);
     while g == area::store::GEN_ROLLED {
+        cache::control().reset_cause = area::unified::RESET_WRAP as u64 + 1;
         flush(s);
         if is_second && s.fetch[0] != u64::MAX {
             let mut g0 = cache::page_gen(s.fetch[0]).load(SeqCst);
@@ -2123,7 +2125,17 @@ unsafe fn pool_lookup(
         cache::control().pool_refused[why::OFF] += 1;
         return None;
     }
-    cache::control().pool_probes += 1;
+    {
+        // U2: pool calls, and those within a second of this vCPU's last cache reset (the refill it costs).
+        let c = cache::control();
+        c.pool_probes += 1;
+        c.unified.pool_calls += 1;
+        let hz: u64;
+        unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) hz, options(nomem, nostack)) };
+        if c.reset_at != 0 && ticks().wrapping_sub(c.reset_at) < hz {
+            c.unified.pool_calls_after_reset += 1;
+        }
+    }
     let page_off = (rip & 4095) as usize;
     let avail = (4096 - page_off).min(LEAD);
     let mut lead = [0u8; LEAD];
@@ -2716,6 +2728,9 @@ pub(crate) fn take_invalidations(s: &mut State) {
         )
     };
     let force_flush = pending & cache::FLUSH != 0 || wrapped != 0;
+    if wrapped != 0 {
+        cache::control().reset_cause = area::unified::RESET_WRAP as u64 + 1;
+    }
     finish_invalidations(s, pending, barrier_e, force_flush);
 }
 /// The page cuts in `cache::drain` leave records in place. A full flush here retires them.
@@ -2743,12 +2758,21 @@ fn local_flush(s: &mut State) {
     let c = cache::control();
     c.flushes += 1;
     c.flush_ticks += ticks() - t0;
+    // U2: resets by cause (the host's request unless a caller named another), and when, for the pool calls that follow.
+    let cause = match c.reset_cause as usize {
+        n @ 1..=7 => n - 1,
+        _ => area::unified::RESET_HOST,
+    };
+    c.unified.resets[cause] += 1;
+    c.reset_cause = 0;
+    c.reset_at = t0.max(1);
     s.generation += 1;
     s.shadow_generation += 1;
     c.shadow_generation += 1;
 }
 /// Joins a VM-wide flush barrier at epoch `e` as an active or catching-up peer.
 pub(crate) fn peer_flush(s: &mut State, e: u64) {
+    cache::control().reset_cause = area::unified::RESET_PEER as u64 + 1;
     local_flush(s);
     let v = s.vcpu as usize;
     let vcpus = s.vcpus as usize;
@@ -5616,9 +5640,12 @@ unsafe fn aborted(f: &NativeFrame) -> ! {
 #[inline(never)]
 fn x87_guess_miss(mut s: State, word: usize, bit: u64, retire_id: Option<u32>) -> ! {
     cache::control().x87_varied[word] |= bit;
-    // (Counted as an invalidation: the RIP is requested again. A relocated tail retires its cached origin.)
+    cache::control().unified.spec_misses += 1;
+    // U2 (D11): the unit stays, right for the vCPUs whose x87 state it was compiled for; this vCPU drops its own
+    // entries of it and, its RIP now noted, asks for a unit without a guess. (Counted as an invalidation: the RIP is
+    // requested again. A relocated tail gives up its cached origin.)
     if let Some(id) = retire_id {
-        cache::discard_id(id);
+        cache::drop_own_entries(id);
         s.invalidations += 1;
     }
     // The instructions before the test's completed. At the unit's first instruction too: the unit was reached from another
