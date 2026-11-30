@@ -347,9 +347,10 @@ def main():
             if state['stop'] != 'reached' or ref.num(state['rip']) != end: diffs.insert(0, f"stopped {state['stop']} at {state['rip']}")
             if st['flushes'] < 3 or not filled[full] or any(filled[k] for k in range(3) if k != full) or st['requests'] <= st['distinct']:
                 diffs.append(f"expected flushes at a full {['code span', 'records span', 'index'][full]}: flushes {st['flushes']}, full {filled}, requests {st['requests']} for {st['distinct']} blocks")
-            # The code span filled to its limit, within its largest block (`peak[0]` is a row offset: the region's head
-            # alias, 2 MiB, comes first). The report has no peak of the store's records.
-            if full == 0 and not span_limit - 32768 <= st['k1']['peak'][0] - REGION_HEAD <= span_limit:
+            # The code span filled to its limit, within its last chunk (256 KiB: a placement that does not fit the
+            # chunk's rest claims the next, which the limit refuses; `peak[0]` is a row offset: the region's head alias,
+            # 2 MiB, comes first). The report has no peak of the store's records.
+            if full == 0 and not span_limit - (256 << 10) <= st['k1']['peak'][0] - REGION_HEAD <= span_limit:
                 diffs.append(f"expected the code span filled to its limit {span_limit}, peak {st['k1']['peak'][0] - REGION_HEAD}")
         failures += bool(diffs)
         out.append({'name': program['name'], 'args': args, 'stats': state and state['stats'], 'diffs': diffs, 'stderr': err})
