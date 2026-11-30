@@ -24,8 +24,9 @@ draft 7, M4-M6). What was built differs from this page in these places; the plan
   private alias stays.
 - **Added by the loop's data** (plan U6, U7): the PIC translation guard, low-CR3 L1 body entries, the 32-slot system
   decode cache with region-scoped drops, the shared L2 key with the RIP's page (`hash_at`) and one shared template a
-  frame key, and global L1 entries kept off the CR3 list. Tried and not kept: plain cross-page links (unsound in a
-  shared store), PAuth-signed links, refill, the peek walk, the hint-only template and the falling-through guard check.
+  frame key, and global L1 entries kept off the CR3 list. Rejected in review: plain cross-page links (unsound in a
+  shared store) and PAuth-signed links (false accepts). Measured and not kept: the L1 refill, the peek walk, the
+  hint-only template and the falling-through guard check.
 
 ## In one page
 
