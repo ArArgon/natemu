@@ -179,6 +179,25 @@ pub fn invalidate_page_gen(gens: &[AtomicU32], gpa: u64, gen_wrapped: &mut u64) 
     }
 }
 
+/// R4's post-store recheck of one page's code marks, for a store to RAM that has already completed (the resident's
+/// `rechecked` after an EL1 RAM-alias store, the host's windowless DMA after its copy): a full fence, then, when any of
+/// `bits` is marked, the page's generation bump (`bump`) BEFORE the marks are cleared, and the bits actually removed
+/// returned (the caller posts and kicks those vCPUs). A vCPU that marks between the bump and the clear reads the new
+/// generation and is posted; one marking after the clear reads the new generation and the stored bytes. Clearing first
+/// would let a mark between the clear and the bump validate the old generation, fill its L1 and never be posted.
+/// (`between` is a test seam between the two steps.) The pre-store order (`written`) stays clear, then bump.
+#[allow(dead_code)]
+#[inline(always)]
+pub fn recheck_after_store(mask: &AtomicU64, bits: u64, bump: impl FnOnce(), between: impl FnOnce()) -> u64 {
+    core::sync::atomic::fence(Ordering::SeqCst);
+    if mask.load(Ordering::SeqCst) & bits == 0 {
+        return 0;
+    }
+    bump();
+    between();
+    mask.fetch_and(!bits, Ordering::SeqCst) & bits
+}
+
 /// S4a saturating `store::PAGE_GENS` bump (`SeqCst` CAS loop saturating at `GEN_ROLLED = u32::MAX`).
 /// Returns `true` when the page reaches or is already at `GEN_ROLLED` (latching `gen_wrapped = 1`).
 #[allow(dead_code)]

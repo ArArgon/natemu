@@ -14553,6 +14553,33 @@ mod tests {
     }
 
     #[test]
+    fn s4a_r4_post_store_recheck_bumps_before_clear() {
+        use super::runtime_cache_s1::recheck_after_store;
+        use std::sync::atomic::AtomicU64;
+        // The resident's `rechecked` (vCPU 0 writing; peers 1-2): vCPU 1 marked; vCPU 2 marks between the two steps.
+        let mask = AtomicU64::new(0b010);
+        let order = std::cell::RefCell::new(Vec::new());
+        let removed = recheck_after_store(
+            &mask,
+            !1,
+            || order.borrow_mut().push("bump"),
+            || {
+                order.borrow_mut().push("between");
+                mask.fetch_or(0b100, SeqCst);
+            },
+        );
+        assert_eq!(*order.borrow(), ["bump", "between"]);
+        assert_eq!(removed, 0b110, "a mark between bump and clear is removed and so posted");
+        assert_eq!(mask.load(SeqCst), 0);
+        // Nothing marked (own bit only): no bump, nothing removed.
+        let mask = AtomicU64::new(0b001);
+        let bumped = std::cell::Cell::new(false);
+        assert_eq!(recheck_after_store(&mask, !1, || bumped.set(true), || {}), 0);
+        assert!(!bumped.get());
+        assert_eq!(mask.load(SeqCst), 1);
+    }
+
+    #[test]
     fn s4a_reject_rolled_predicate() {
         use super::runtime_cache_s1::{
             ExecuteStep, Mapped, MappedPage, execute_match_owned, publish_probe_owned,

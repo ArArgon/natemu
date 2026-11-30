@@ -187,6 +187,18 @@ pub(super) fn clear_marks(memory: &Memory, page: usize) -> cache::CpuMask {
     )
 }
 
+/// R4's post-store recheck of one page's mark word, as the resident's (`cache_s1::recheck_after_store`, the same steps):
+/// fence, then when any of `bits` is marked, `bump` the page's generation BEFORE clearing them; the bits removed.
+pub(super) fn recheck_after_store(mask: &AtomicU64, bits: u64, bump: impl FnOnce(), between: impl FnOnce()) -> u64 {
+    fence(SeqCst);
+    if mask.load(SeqCst) & bits == 0 {
+        return 0;
+    }
+    bump();
+    between();
+    mask.fetch_and(!bits, SeqCst) & bits
+}
+
 /// Posts `page` to each vCPU in `peers` as the resident's `post` does: stale bit, then summary
 /// bit, then `PAGES` (its drain relies on that order). The caller kicks, if needed, afterwards.
 pub(super) fn post_page(memory: &Memory, page: usize, peers: cache::CpuMask, n: usize) {
@@ -776,7 +788,7 @@ impl Backing {
         }
         counters.windowless.fetch_add(1, Relaxed);
         let mut posted = Vec::new();
-        if self.post_written(&pages, &mut posted, &mut kick, true)? {
+        if self.post_written(&pages, &mut posted, &mut kick, true, &mut point)? {
             return self.window_with_flush(&spans, deadline, None, true, |v, a| kick(v, as_window(a)));
         }
         point(cache::io_test::AFTER_PRECHECK);
@@ -786,11 +798,11 @@ impl Backing {
         // whole (`copy_span`), and the barriers below order them as virtio requires.
         unsafe { copy_spans(body) };
         point(cache::io_test::BEFORE_RECHECK);
-        // As the resident's `rechecked`: a vCPU that marked a page after the check above (or
-        // after its mark was cleared) may have compiled torn bytes; it is posted like the rest.
-        fence(SeqCst);
+        // As the resident's `rechecked` (R4's post-store order: fence, bump, clear): a vCPU that
+        // marked a page after the check above (or after its mark was cleared) may have compiled
+        // torn bytes; it is posted like the rest.
         let before = posted.len();
-        if self.post_written(&written_pages(body), &mut posted, &mut kick, false)? {
+        if self.post_written(&written_pages(body), &mut posted, &mut kick, false, &mut point)? {
             return self.window_with_flush(publication, deadline, None, true, |v, a| kick(v, as_window(a)));
         }
         counters
@@ -821,7 +833,7 @@ impl Backing {
         // A mark of the used ring's page taken now executes a ring the device writes (a guest
         // race): post it, with no wait (the completion is already visible).
         let before = posted.len();
-        let pub_rolled = self.post_written(&written_pages(publication), &mut posted, &mut kick, false)?;
+        let pub_rolled = self.post_written(&written_pages(publication), &mut posted, &mut kick, false, &mut point)?;
         counters
             .recheck_holders
             .fetch_add((posted.len() - before) as u64, Relaxed);
@@ -834,27 +846,50 @@ impl Backing {
     /// Clears the code marks of every page in `pages`, posts each page to its holders, then
     /// rings each posted vCPU once unless it is halted (posting before kicking, as the resident
     /// does; a halted vCPU drains when it withdraws). Appends `(vCPU, page)` per vCPU to await.
-    /// `owed`: also await every vCPU that still owes a drain of the page from an earlier writer
-    /// (a resident's `written`, another batch or a window cleared the mark first, so this batch
-    /// finds none, but that holder may still run blocks of the old bytes).
+    /// `owed` (the pre-copy check): also await every vCPU that still owes a drain of the page from
+    /// an earlier writer (a resident's `written`, another batch or a window cleared the mark first,
+    /// so this batch finds none, but that holder may still run blocks of the old bytes); its order
+    /// is clear, then bump (R4's pre-store order). Otherwise the copy is complete and R4's
+    /// post-store order applies ([`recheck_after_store`]: fence, bump when
+    /// marked, then clear; `point(RECHECK_BETWEEN)` between the two).
     fn post_written(
         &self,
         pages: &[u64],
         posted: &mut Vec<(usize, usize)>,
         kick: &mut impl FnMut(usize, Peer) -> Result<bool>,
         owed: bool,
+        point: &mut impl FnMut(u64),
     ) -> Result<bool> {
         let mut ring: cache::CpuMask = 0;
         let mut rolled = false;
         for &page in pages {
             let page = page as usize;
-            let mut peers = clear_marks(&self.memory, page);
-            if peers != 0
-                && let Some(store) = self.store
-                && store_bump_gen(&self.memory, self.store_offset, store, page)
-            {
-                rolled = true;
-            }
+            let mut peers = if owed {
+                let peers = clear_marks(&self.memory, page);
+                if peers != 0
+                    && let Some(store) = self.store
+                    && store_bump_gen(&self.memory, self.store_offset, store, page)
+                {
+                    rolled = true;
+                }
+                peers
+            } else {
+                let (index, shift) = cache::mask_location(page);
+                let mask = global_u64(&self.memory, cache::CODE_PAGES + index * 8);
+                let removed = recheck_after_store(
+                    mask,
+                    cache::CpuMask::MAX << shift,
+                    || {
+                        if let Some(store) = self.store
+                            && store_bump_gen(&self.memory, self.store_offset, store, page)
+                        {
+                            rolled = true;
+                        }
+                    },
+                    || point(cache::io_test::RECHECK_BETWEEN),
+                );
+                cache::mask_peers(removed, shift)
+            };
             if peers != 0 {
                 post_page(&self.memory, page, peers, self.n);
             }
@@ -2528,5 +2563,40 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(page1_gen().load(SeqCst), 0);
         assert_eq!(b.io_window_counts().granted, 2);
+
+        // 5) R4's post-store order: vCPU 0's mark makes the recheck needed; vCPU 1 marks between the recheck's two steps
+        // (it would read the generation then). The bump must precede the clear, so vCPU 1's mark is removed and the
+        // page posted to it (clearing first would leave vCPU 1 marked, unposted, with the old generation).
+        page0_gen().store(5, SeqCst);
+        let rung = std::cell::RefCell::new(Vec::new());
+        let gen_at_mark = std::cell::Cell::new(0);
+        let mut avail5 = [0; 4];
+        b.windowless(
+            BUDGET,
+            DRAIN,
+            &mut completion(&[5], &mut avail5),
+            1,
+            &CopyPermit::new(),
+            |v, ready| {
+                if ready == Peer::Ring {
+                    rung.borrow_mut().push(v);
+                    record_word(&b.memory, v, Some(0)).store(0, SeqCst);
+                }
+                Ok(true)
+            },
+            |point| {
+                if point == cache::io_test::BEFORE_RECHECK {
+                    code_mark(&b, 0).store(1, SeqCst);
+                }
+                if point == cache::io_test::RECHECK_BETWEEN && gen_at_mark.get() == 0 {
+                    code_mark(&b, 0).fetch_or(2, SeqCst);
+                    gen_at_mark.set(page0_gen().load(SeqCst));
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(gen_at_mark.get(), 6, "the mark between the steps must see the bumped generation");
+        assert_eq!(code_mark(&b, 0).load(SeqCst), 0);
+        assert!(rung.borrow().contains(&1), "vCPU 1, marked between bump and clear, must be posted: {:?}", rung.borrow());
     }
 }

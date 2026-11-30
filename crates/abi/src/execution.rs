@@ -1459,6 +1459,9 @@ pub mod cache {
         pub const BEFORE_LINKER_SOURCE: u64 = 22;
         /// S4a: a pooled answer's validation, after its byte compare and before the drain that checks its generation.
         pub const POOLED_BEFORE_DRAIN: u64 = 23;
+        /// R4: the host's post-copy recheck, between its generation bump and its clear of the marks (a unit-test seam of
+        /// `windowless`'s point callback; no vCPU hook).
+        pub const RECHECK_BETWEEN: u64 = 24;
         const _: () = assert!(
             READY + 8 == HEADER_ACCESSES
                 && HEADER_ACCESSES + 8 == MARK_AWAY_WAITS

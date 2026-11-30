@@ -5096,17 +5096,24 @@ pub fn written(gpa: u64) -> Option<u64> {
     post(masked & !own(), gpa);
     invalidate_own(gpa, store_regions() == 0)
 }
-/// This vCPU wrote `gpa`'s page through the RAM alias (a split store's part, a walker's A/D update): clears peers'
-/// marks FIRST (`SeqCst`), then bumps `store::PAGE_GENS` and posts the page to every cleared peer.
+/// This vCPU wrote `gpa`'s page through the RAM alias (a split store's part, a walker's A/D update), the store already
+/// complete: R4's post-store order ([`crate::cache_s1::recheck_after_store`]): fence, bump `store::PAGE_GENS` when a peer
+/// marked the page, THEN clear peers' marks, and post the page to every peer whose mark was removed.
 pub fn rechecked(gpa: u64) {
     if let Some((m, shift)) = code_page(gpa) {
-        core::sync::atomic::fence(SeqCst);
         let others = !own();
-        let m_peers = peers(m.fetch_and(!(u64::from(others) << shift), SeqCst), shift) & others;
+        let removed = crate::cache_s1::recheck_after_store(
+            m,
+            u64::from(others) << shift,
+            || {
+                if store_regions() != 0 {
+                    store_bump_gen(gpa);
+                }
+            },
+            || {},
+        );
+        let m_peers = peers(removed, shift) & others;
         if m_peers != 0 {
-            if store_regions() != 0 {
-                store_bump_gen(gpa);
-            }
             post(m_peers, gpa);
         }
     }
