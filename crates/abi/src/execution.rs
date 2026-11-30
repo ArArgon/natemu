@@ -842,7 +842,9 @@ pub mod cache {
     /// The dispatcher, copied from the resident: slot 0's words fall through to its `svc #MISS` with the next RIP in x0.
     /// Its `svc #MISS` at [`DISPATCH_MISS`] enters the resident. Perf chunk 12: copies of its first four words follow in
     /// [`DISPATCH_SLOTS`] - 1 slots of [`DISPATCH_SLOT_BYTES`] (slot k at `DISPATCH + k * DISPATCH_SLOT_BYTES`, k >= 1), one
-    /// per code context seen since the last flush ([`Control::slot_contexts`]): a block's computed exit branches to its
+    /// per code context seen since the last flush. D10: slot numbers are VM-wide (`store::Header::slot_contexts`, each
+    /// claimed by compare-and-swap and kept until the store's reclamation), so a block means the same slot on every vCPU
+    /// that runs it; [`Control::slot_contexts`] says which of them this vCPU has bound. A block's computed exit branches to its
     /// context's slot (its `b` relocated at placement), whose `adrp` names the L1 table holding that context, or which
     /// starts with `b` to [`DISPATCH_MISS`] while no table does; a context without a slot exits to [`DISPATCH_MISS`]. So
     /// a change of context rewrites no code: only giving a table to another context does (two slots).
@@ -1054,7 +1056,8 @@ pub mod cache {
     pub const REMAP_OVERFLOW_BYTES: usize = REMAP_INDEX_SETS / 8; // 4 KiB = 1 bit per set
     /// S4a private frame-to-L1 `{entry, block_id, next}` arena, headed per guest-physical page in [`PAGE_L1_HEADS`].
     pub const L1_ARENA: usize = (REMAP_OVERFLOW + REMAP_OVERFLOW_BYTES).next_multiple_of(4096);
-    pub const L1_ARENA_ITEMS: usize = 262_144;
+    /// (U2 piece L: twice the L1 entries' count, an entry holding an item a frame and one a linear page or region.)
+    pub const L1_ARENA_ITEMS: usize = 524_288;
     #[repr(C)]
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct L1FrameItem {
@@ -1932,11 +1935,15 @@ pub mod cache {
         pub oracle_ids_used: u32,
         pub block_at_oracle_checks: u64,
         pub block_at_oracle_mismatches: u64,
-        /// U2/U3 (docs/restructure/u2-u3-impl.md), appended. This vCPU's L1 table (+ 1; 0: none) of VM-wide dispatcher
-        /// slot k (`store::Header::slot_contexts`).
-        pub slot_tables: [u64; DISPATCH_SLOTS],
+        /// U2/U3 (docs/restructure/u2-u3-impl.md), appended. D10: 1 once every VM-wide dispatcher slot
+        /// (`store::Header::slot_contexts`) was found taken, until this vCPU's next reset (no claim is tried again).
+        pub slots_full: u64,
         /// Moves at every drain of a frame's items: `admit` checks none ran between its `kept` and its fill.
         pub drain_serial: u64,
+        /// `link-check`: the record `admit` last admitted and [`Control::drain_serial`] then: an L1 fill is of that
+        /// record, with no drain since.
+        pub admitted_id: u64,
+        pub admitted_serial: u64,
         /// 1 while this vCPU has an enabled instruction breakpoint (its share of `store::Header::armed`).
         pub bp_armed: u64,
         /// The shared L2 as this vCPU last read it from the header (refreshed at each epoch change).
@@ -7907,7 +7914,7 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 42);
+        assert_eq!(MODE, 43);
         assert_eq!(cache::SPLIT_GEN_LEN, 256);
         assert_eq!(cache::SPLIT_GEN, cache::HOST_AWAY + cache::MAX_VCPUS * 8);
         assert_eq!(cache::SPLIT_GEN % 8, 0);
@@ -7929,7 +7936,8 @@ mod tests {
         assert_eq!(core::mem::size_of::<cache::Block>() % 16, 0);
         assert_eq!(core::mem::align_of::<cache::Block>(), 16);
         // (72 MiB: the lookup area lost the zero-store table, the block index and the private page generations in U1.)
-        assert_eq!(cache::LOOKUP_BYTES, 72 * 1024 * 1024);
+        // (78 MiB: U2 piece L doubled the L1 item arena, to 8 MiB, and added the linear heads.)
+        assert_eq!(cache::LOOKUP_BYTES, 78 * 1024 * 1024);
         let worst_block_rec = core::mem::size_of::<cache::Block>()
             + crate::execution::STAGING_BYTES
             + 4 * (cache::MAX_RELOCS as usize)

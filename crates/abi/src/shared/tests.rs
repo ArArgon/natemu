@@ -866,8 +866,8 @@ fn publish_capped_enforces_limit_and_refunds_on_cas_loss() {
 }
 
 /// U2 (sequence D): a labeller racing the bump that wraps the low 16 bits (or saturates) never gets the wrapped value
-/// with the latch clear. `latch_first` false is the mutation (the value installed before the latch).
-fn wrap_race(start: u32, latch_first: bool) -> bool {
+/// with the latch clear.
+fn wrap_race(start: u32) -> bool {
     use std::sync::Arc;
     for _ in 0..2000 {
         let generation = Arc::new(AtomicU32::new(start));
@@ -883,16 +883,7 @@ fn wrap_race(start: u32, latch_first: bool) -> bool {
             bad
         });
         for _ in 0..3 {
-            if latch_first {
-                bump_latched(&generation, &latch);
-            } else {
-                let next = generation.load(SeqCst).saturating_add(1);
-                generation.store(next, SeqCst);
-                std::thread::yield_now();
-                if next & 0xffff == 0 || next == ROLLED {
-                    latch.store(1, SeqCst);
-                }
-            }
+            bump_latched(&generation, &latch);
         }
         if reader.join().unwrap() {
             return false;
@@ -902,9 +893,20 @@ fn wrap_race(start: u32, latch_first: bool) -> bool {
 }
 #[test]
 fn a_wrapped_generation_is_never_labelled_before_its_flush() {
-    assert!(wrap_race(0xfffd, true));
-    assert!(wrap_race(0x0003_fffd, true));
-    assert!(wrap_race(ROLLED - 3, true));
+    assert!(wrap_race(0xfffd));
+    assert!(wrap_race(0x0003_fffd));
+    assert!(wrap_race(ROLLED - 3));
+    // The mutation, at the point it opens: the wrapped value installed before the latch is set. A labeller there takes
+    // it, and a guard stub of 65,536 bumps ago compares equal to what it fills.
+    let (g, l) = (AtomicU32::new(0xffff), AtomicU64::new(0));
+    g.store(0x1_0000, SeqCst);
+    assert_eq!(label_latched(&g, &l), Some(0x1_0000), "value first: labelled before the latch");
+    // And a reader that looks at the latch first, then the generation, across a right bump.
+    let (g, l) = (AtomicU32::new(0xffff), AtomicU64::new(0));
+    let latch_seen_first = l.load(SeqCst);
+    assert!(bump_latched(&g, &l));
+    assert!(latch_seen_first == 0 && g.load(SeqCst) == 0x1_0000, "latch first: the wrapped value is used");
+    assert_eq!(label_latched(&g, &l), None);
 }
 #[test]
 fn bump_latched_reports_wraps_and_saturates() {

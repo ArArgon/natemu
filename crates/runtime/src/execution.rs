@@ -453,13 +453,20 @@ unsafe fn find_from(
         let (block, block_walked) = match found {
             // K2: a system instruction's decode, kept when it was translated: executed with no host exit.
             Some((b, _)) if b.flags & cache::SYSTEM != 0 => {
+                // (U2: a decode kept by any vCPU, used only once this vCPU holds its frames' marks.)
+                let i = cache::system_of(b);
+                match admit(s, cache::id_of(b), missed, true) {
+                    cache::Admit::Yes => {}
+                    cache::Admit::Flushed => continue,
+                    cache::Admit::Stale => return None,
+                }
                 s.l2_hits += 1;
                 #[cfg(feature = "perf")]
                 {
                     cache::control().system_chained += chained as u64;
                     chained = true;
                 }
-                match unsafe { executed(s, cache::system_of(b)) } {
+                match unsafe { executed(s, i) } {
                     Some(block) => return Some((block, 0)),
                     None => continue,
                 }
@@ -686,6 +693,13 @@ unsafe fn find_from(
         }
         // S4: a block at an armed instruction breakpoint is entered only from here, after the check above.
         let id = cache::id_of(block);
+        // U2: found or placed, by this vCPU or a peer: entered only once admitted (a write that raced it: the
+        // instruction is stepped, as for a placement a write killed).
+        match admit(s, id, missed, true) {
+            cache::Admit::Yes => {}
+            cache::Admit::Flushed => continue,
+            cache::Admit::Stale => return None,
+        }
         if !at_breakpoint(&s.cpu, s.cpu.rip) {
             cache::fill_l1(s.cpu.rip, id, block_walked);
         }
@@ -823,6 +837,39 @@ fn debug_exception(s: &mut State, hits: u64, event: Event) {
     // here, and this keeps it out of the guest's DR6 whatever a later path does.)
     s.cpu.dr[4] = s.cpu.dr[4] & !0xf | matched | hits & !debug::INTERPRET;
     deliver(s, event);
+}
+
+/// U2 (docs/restructure/u2-u3-impl.md, sequence A): whether this vCPU may enter record `id` and keep an L1 entry of it.
+/// Every block a lookup or a placement hands to the dispatcher passes here first, whichever vCPU placed it.
+///
+/// 1. For each source frame this vCPU has no mark of: [`mark`] (its code bit, then no writable shadow left anywhere).
+///    It may wait, and drain this vCPU's invalidations meanwhile. `may_mark` false (the fast paths, which must not
+///    drain): an unmarked frame refuses, and the full path does it.
+/// 2. A flush drained meanwhile (`missed`: the generation the lookup began under): [`cache::Admit::Flushed`].
+/// 3. [`cache::admit`]: the record ready, its generations as read now (after the marks) the record's, the wrap latch
+///    clear, and this vCPU's marks still set.
+///
+/// The caller fills its L1 at once: nothing drains between step 3 and the fill, so a write that clears the marks after
+/// step 3 posts this vCPU, and its drain finds the entry on the frames' chains.
+fn admit(s: &mut State, id: u32, missed: u64, may_mark: bool) -> cache::Admit {
+    let frames = cache::block_by_id(id).source_gpa;
+    for g in frames {
+        if g != u64::MAX && !cache::marked(g) {
+            if !may_mark {
+                cache::control().unified.admit_stale += 1;
+                return cache::Admit::Stale;
+            }
+            mark(s, g);
+        }
+    }
+    let outcome = if s.generation != missed { cache::Admit::Flushed } else { cache::admit(id) };
+    let c = cache::control();
+    match outcome {
+        cache::Admit::Yes => (c.admitted_id, c.admitted_serial) = (u64::from(id), c.drain_serial),
+        cache::Admit::Stale => c.unified.admit_stale += 1,
+        cache::Admit::Flushed => c.unified.admit_flushed += 1,
+    }
+    outcome
 }
 
 /// Frame-keyed plan step 1b: shared translation `t_id` entered at `s.cpu.rip` with no record.
@@ -1049,8 +1096,11 @@ unsafe fn sys_fast(frame: &NativeFrame, elr: u64) {
         .map(|(b, _)| b)
     });
     crate::perf::leave(p);
+    let generation = s.generation;
     let Some((i, sys_pages)) = found
         .filter(|b| b.flags & cache::SYSTEM != 0)
+        // (U2: a peer's decode of frames this vCPU has not marked goes the full way, which marks them.)
+        .filter(|b| admit(s, cache::id_of(b), generation, false) == cache::Admit::Yes)
         .map(|b| (cache::system_of(b), 1 + u64::from(b.source_gpa[1] != u64::MAX)))
         .filter(|(i, _)| matches!(i.kind, system::SYSCALL | system::SYSRET | system::SYSENTER | system::INT | system::IRET))
     else {
@@ -1159,6 +1209,11 @@ unsafe fn sys_commit(
         unsafe { after_system(ran, generation, Some((s.cpu.rip, context, s.cpu.cr3, s.generation, tlb_epoch, invlpg_serial, walks))) }
     };
     let target_id = cache::id_of(target);
+    // (U2: a peer's block of frames this vCPU has not marked is entered the full way.)
+    if admit(s, target_id, s.generation, false) != cache::Admit::Yes {
+        declined(s, rip, SysFastDecline::After);
+        unsafe { after_system(ran, generation, None) }
+    }
     s.l2_hits += 1;
     // As `linker` counts it: the exit's block killed meanwhile (an A write of the target's revalidation walk).
     if ran.is_some_and(|id| s.generation != generation || cache::block_by_id(id).flags & cache::DEAD != 0) {
@@ -1299,6 +1354,11 @@ unsafe fn miss_fast(frame: &NativeFrame) {
         return decline_fast(fast_decline::STEP);
     }
     let target_id = cache::id_of(target);
+    // (U2: a peer's block of frames this vCPU has not marked is entered the full way.)
+    if admit(s, target_id, s.generation, false) != cache::Admit::Yes {
+        cache::control().remapped = remapped;
+        return decline_fast(fast_decline::NO_BLOCK);
+    }
     let target_entry = if target.flags & cache::GUARDED != 0 {
         cache::block_entry(target)
     } else {
@@ -2782,7 +2842,7 @@ pub(super) fn page_faulted(s: &mut State, cr2: u64) {
     crate::study::invalidated(cr2, false);
     #[cfg(feature = "perf")]
     let scanned = cache::control().scanned;
-    cache::invlpg(cr2);
+    cache::invlpg(cr2, true);
     if tables::unmap(cr2).is_err() {
         halt(s, stop::SHADOW)
     }
@@ -4609,7 +4669,7 @@ fn transaction(s: &mut State, i: System) -> Result<(), [u64; 3]> {
                 }
                 cache::control().invlpgs += 1;
                 crate::study::invalidated(address, true);
-                cache::invlpg(address);
+                cache::invlpg(address, false);
                 cache::control().invlpg_ticks += ticks() - t0;
             }
             false

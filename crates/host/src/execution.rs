@@ -32,6 +32,9 @@ pub mod io_test;
 #[cfg(test)]
 #[path = "../../runtime/src/cache_s1.rs"]
 mod runtime_cache_s1;
+/// U2/U3's pure pieces (docs/restructure/u2-u3-impl.md), on threads.
+#[cfg(test)]
+mod unified_tests;
 
 /// The execution mode's backing for `n` vCPUs. Block 0 holds vCPU 0's window, its lookup area, the global area, its
 /// metadata arena and its code area (the `exec`/`cache` offsets); block v (`v * stride` further) holds vCPU v's own
@@ -373,6 +376,11 @@ fn reset_store_header(memory: &Memory, store_offset: usize, store: cache::store:
             let atom = unsafe { std::sync::atomic::AtomicU32::from_ptr(memory.0.add(gen_base + p * 4).cast()) };
             let _ = atom.compare_exchange(cache::store::GEN_ROLLED, 0, SeqCst, SeqCst);
         }
+    }
+    // D10: the VM-wide dispatcher slot numbers go with the blocks that encode them.
+    for k in 0..cache::DISPATCH_SLOTS {
+        memory_u64(memory, header + std::mem::offset_of!(cache::store::Header, slot_contexts) + 8 * k)
+            .store(cache::NO_CONTEXT, SeqCst);
     }
     for off in [
         std::mem::offset_of!(cache::store::Header, code_fill),
@@ -6910,6 +6918,8 @@ mod tests {
         assert_eq!(now.as_object_mut().unwrap().remove("regions"), Some(serde_json::json!([0, 0])));
         // (And the store's: no regions, the test hook's counts zero.)
         assert_eq!(now.as_object_mut().unwrap().remove("store"), Some(serde_json::json!([0, 0, 0, 0])));
+        // (And U2/U3's counters, always written: `k1_always_reports_every_unified_counter`.)
+        assert!(now.as_object_mut().unwrap().remove("unified").is_some());
         assert_eq!(empty, now);
         let offset = cache::LOOKUP_OFFSET + cache::CONTROL;
         let mut c: cache::Control = area.read_record(offset);
@@ -6975,6 +6985,7 @@ mod tests {
         }
         new.as_object_mut().unwrap().remove("regions");
         new.as_object_mut().unwrap().remove("store");
+        new.as_object_mut().unwrap().remove("unified");
         assert_eq!(old, new);
     }
 
@@ -7808,10 +7819,10 @@ mod tests {
 
     #[test]
     fn shared_mode_rejects_mismatched_abi_version() {
-        assert_eq!(exec::MODE, 42);
+        assert_eq!(exec::MODE, 43);
         assert!(!exec::mode_accepted(38));
-        assert!(!exec::mode_accepted(41));
-        assert!(!exec::mode_accepted(43));
+        assert!(!exec::mode_accepted(42));
+        assert!(!exec::mode_accepted(44));
         assert!(!exec::mode_accepted(0));
         assert!(exec::mode_accepted(exec::MODE));
     }

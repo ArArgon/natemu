@@ -1,0 +1,321 @@
+//! U2/U3 (docs/restructure/u2-u3-impl.md): the resident's pure lock-free pieces (`cache_s1`), run on threads.
+use super::runtime_cache_s1 as s1;
+use natemu_abi::execution::cache;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+
+fn slots() -> Vec<AtomicU64> {
+    (0..cache::DISPATCH_SLOTS).map(|_| AtomicU64::new(cache::NO_CONTEXT)).collect()
+}
+
+/// D10: two vCPUs claiming the same contexts in opposite orders agree on every slot number, and no two contexts share
+/// a slot.
+#[test]
+fn d10_opposite_claim_orders_agree_on_slot_numbers() {
+    for round in 0..200u64 {
+        let table = slots();
+        let contexts: Vec<u64> = (0..40).map(|i| 0x1000 + round * 64 + i).collect();
+        let (a, b) = std::thread::scope(|s| {
+            let a = s.spawn(|| contexts.iter().map(|&c| s1::claim_slot(&table, c)).collect::<Vec<_>>());
+            let b = s.spawn(|| contexts.iter().rev().map(|&c| s1::claim_slot(&table, c)).collect::<Vec<_>>());
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        let b: Vec<usize> = b.into_iter().rev().collect();
+        assert_eq!(a, b, "round {round}");
+        let mut seen = std::collections::HashSet::new();
+        for (&k, &c) in a.iter().zip(&contexts) {
+            assert!(k >= 1 && seen.insert(k), "slot {k} twice");
+            assert_eq!(table[k].load(SeqCst), c);
+            assert_eq!(s1::claim_slot(&table, c), k, "a claimed context keeps its slot");
+        }
+        assert_eq!(table[0].load(SeqCst), cache::NO_CONTEXT, "slot 0 is the dispatcher itself");
+    }
+}
+
+/// D10: with every slot taken a new context gets none (its blocks exit to the miss), a held one keeps its own, and
+/// emptying the slots (the store's reclamation) starts the numbering again.
+#[test]
+fn d10_exhaustion_gives_no_slot_and_a_reclamation_frees_them() {
+    let table = slots();
+    for c in 0..cache::DISPATCH_SLOTS as u64 - 1 {
+        assert_eq!(s1::claim_slot(&table, c), c as usize + 1);
+    }
+    assert_eq!(s1::claim_slot(&table, 9999), 0);
+    assert_eq!(s1::claim_slot(&table, 5), 6);
+    for s in &table {
+        s.store(cache::NO_CONTEXT, SeqCst);
+    }
+    assert_eq!(s1::claim_slot(&table, 9999), 1);
+}
+
+/// Piece L: a model of the resident's linear index over an L1 of `(tag, block, large)` entries by `(table, slot)`.
+struct Lin {
+    arena: Vec<cache::L1FrameItem>,
+    used: u64,
+    heads: Vec<u64>,
+    epoch: u64,
+    entries: std::collections::HashMap<(usize, usize), (u64, u32, bool)>,
+}
+impl Lin {
+    fn new() -> Self {
+        Self {
+            arena: vec![cache::L1FrameItem::default(); 4096],
+            used: 0,
+            heads: vec![0; cache::LIN_BUCKETS],
+            epoch: 7,
+            entries: Default::default(),
+        }
+    }
+    fn fill(&mut self, t: usize, slot: usize, tag: u64, id: u32, bytes: u32, large: bool) {
+        self.entries.insert((t, slot), (tag, id, large));
+        for key in s1::lin_keys(tag, bytes, large).into_iter().flatten() {
+            s1::lin_push(&mut self.heads[cache::lin_bucket(key)], self.epoch, &mut self.arena, &mut self.used, t, slot, id);
+        }
+    }
+    /// INVLPG of `address`: the entries emptied, and the items visited.
+    fn invlpg(&mut self, address: u64) -> (Vec<(usize, usize)>, u64) {
+        let (mut gone, mut walked) = (Vec::new(), 0);
+        for key in [address >> 12, cache::LIN_REGION | address >> 21] {
+            let entries = &mut self.entries;
+            walked += s1::lin_walk(&mut self.heads[cache::lin_bucket(key)], self.epoch, &mut self.arena, |t, slot, id| {
+                match entries.get(&(t, slot)) {
+                    Some(&(tag, held, large)) if held == id => {
+                        if s1::lin_covers(tag, large, key) {
+                            entries.remove(&(t, slot));
+                            gone.push((t, slot));
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                    _ => false,
+                }
+            });
+        }
+        gone.sort();
+        (gone, walked)
+    }
+}
+
+#[test]
+fn lin_an_entry_is_found_from_each_page_it_covers_and_from_no_other() {
+    let mut l = Lin::new();
+    l.fill(0, 1, 0x40_1ff0, 10, 0x20, false); // crosses into 0x402000
+    l.fill(0, 2, 0x40_3000, 11, 0x10, false);
+    l.fill(1, 3, 0x7fff_0000_0040, 12, 8, false);
+    assert_eq!(l.invlpg(0x40_5000).0, vec![]);
+    assert_eq!(l.invlpg(0x40_2abc).0, vec![(0, 1)], "from its second page");
+    assert_eq!(l.invlpg(0x40_1000).0, vec![], "already gone: its other item is stale and unlinked");
+    l.fill(0, 1, 0x40_1ff0, 10, 0x20, false);
+    assert_eq!(l.invlpg(0x40_1000).0, vec![(0, 1)], "from its first page");
+    assert_eq!(l.invlpg(0x40_3fff).0, vec![(0, 2)]);
+    assert_eq!(l.invlpg(0x7fff_0000_0000).0, vec![(1, 3)]);
+    assert!(l.entries.is_empty());
+}
+
+#[test]
+fn lin_a_large_leaf_entry_goes_with_any_page_of_its_region() {
+    let mut l = Lin::new();
+    l.fill(0, 1, 0xffff_ffff_8120_0040, 20, 0x30, true);
+    l.fill(0, 2, 0xffff_ffff_8120_1040, 21, 0x30, false);
+    l.fill(0, 3, 0xffff_ffff_813f_fff8, 22, 0x10, true); // crosses into the next region
+    assert_eq!(l.invlpg(0xffff_ffff_8100_0000).0, vec![], "another region");
+    assert_eq!(l.invlpg(0xffff_ffff_8140_5000).0, vec![(0, 3)], "its second region");
+    assert_eq!(l.invlpg(0xffff_ffff_8130_0000).0, vec![(0, 1)], "a page it has no code in");
+    assert_eq!(l.entries.len(), 1, "the 4 KiB entry of the region stays: {:?}", l.entries);
+    assert_eq!(l.invlpg(0xffff_ffff_8120_1000).0, vec![(0, 2)]);
+}
+
+#[test]
+fn lin_a_reused_slot_is_not_emptied_through_its_old_item() {
+    let mut l = Lin::new();
+    l.fill(0, 5, 0x1000, 30, 4, false);
+    l.fill(0, 5, 0x8_0000, 31, 4, false); // the same way, another block and page
+    assert_eq!(l.invlpg(0x1000).0, vec![]);
+    assert_eq!(l.entries[&(0, 5)], (0x8_0000, 31, false));
+    assert_eq!(l.invlpg(0x8_0123).0, vec![(0, 5)]);
+}
+
+#[test]
+fn lin_a_walk_visits_only_its_buckets_and_drops_stale_items() {
+    let mut l = Lin::new();
+    for i in 0..500u64 {
+        l.fill(0, i as usize, 0x10_0000 + (i << 12), 100 + i as u32, 4, false);
+    }
+    for round in 0..3 {
+        l.fill(1, 9, 0x5000, 40 + round, 4, false); // three fills of one slot: two stale items
+    }
+    let (gone, walked) = l.invlpg(0x5000);
+    assert_eq!(gone, vec![(1, 9)]);
+    assert!(walked <= 8, "{walked} items walked for one page of 500 entries");
+    assert_eq!(l.invlpg(0x5000), (vec![], 0), "the chain is empty again");
+}
+
+#[test]
+fn lin_a_head_of_another_epoch_is_empty() {
+    let mut l = Lin::new();
+    l.fill(0, 1, 0x1000, 50, 4, false);
+    l.epoch += 1; // a CR3 load: every non-global entry went with it
+    l.entries.clear();
+    assert_eq!(l.invlpg(0x1000), (vec![], 0));
+    l.fill(0, 2, 0x1000, 51, 4, false);
+    assert_eq!(s1::lin_first(l.heads[cache::lin_bucket(1)], l.epoch - 1), 0);
+    assert_eq!(l.invlpg(0x1000), (vec![(0, 2)], 1), "the old epoch's item is not on the new chain");
+}
+
+/// Piece 2 (sequence A): one page's shared state, an adopter (bit 1) of a block the placer (bit 0) labelled `G`, and a
+/// writer, stepped by hand in every order that matters.
+struct Page {
+    mask: AtomicU64,
+    gens: Vec<std::sync::atomic::AtomicU32>,
+    latch: AtomicU64,
+    /// The vCPUs a writer's clear removed: each is posted, and drains its L1 entries of the page.
+    posted: AtomicU64,
+}
+const G: u32 = 5;
+const PLACER: u64 = 1;
+const ADOPTER: u64 = 2;
+impl Page {
+    fn new() -> Self {
+        Self {
+            mask: AtomicU64::new(PLACER),
+            gens: vec![std::sync::atomic::AtomicU32::new(G)],
+            latch: AtomicU64::new(0),
+            posted: AtomicU64::new(0),
+        }
+    }
+    fn mark(&self) {
+        self.mask.fetch_or(ADOPTER, SeqCst);
+    }
+    fn admit(&self) -> s1::Admit {
+        s1::admit_in([0, u64::MAX], [G, 0], &self.gens, &self.latch, |_| self.mask.load(SeqCst) & ADOPTER != 0)
+    }
+    /// `written`'s two steps (R4, pre-store): clear, then bump.
+    fn clear(&self) {
+        self.posted.fetch_or(natemu_abi::shared::clear(&self.mask), SeqCst);
+    }
+    fn bump(&self) {
+        natemu_abi::shared::bump_latched(&self.gens[0], &self.latch);
+    }
+    /// The writer's writable install after `written`: it reads the marks again, and a mark set since takes the write
+    /// path again.
+    fn install(&self) {
+        if self.mask.load(SeqCst) != 0 {
+            self.clear();
+            self.bump();
+        }
+    }
+    /// `rechecked` (R4, post-store): fence, and if any bit is set, bump, then clear.
+    fn recheck(&self) {
+        if self.mask.load(SeqCst) != 0 {
+            self.bump();
+            self.clear();
+        }
+    }
+    /// The adopter holds an L1 entry of a dead block and nobody will tell it.
+    fn stale(&self, filled: bool) -> bool {
+        filled && self.gens[0].load(SeqCst) != G && self.posted.load(SeqCst) & ADOPTER == 0
+    }
+}
+
+#[test]
+fn admit_refuses_or_is_posted_in_every_order_against_a_pre_store_write() {
+    use s1::Admit::*;
+    // The write wholly before the mark: the generation moved.
+    let p = Page::new();
+    (p.clear(), p.bump(), p.install(), p.mark());
+    assert_eq!(p.admit(), Stale);
+    // The mark before the clear, the label and the last look after the bump: refused twice over.
+    let p = Page::new();
+    (p.mark(), p.clear(), p.bump());
+    assert_eq!(p.admit(), Stale);
+    // Everything before the write: admitted, and the clear posts it.
+    let p = Page::new();
+    p.mark();
+    assert_eq!(p.admit(), Yes);
+    (p.clear(), p.bump(), p.install());
+    assert!(!p.stale(true));
+    // The mark between the clear and the bump, admitted before the bump: the writer's install sees the mark and clears
+    // again.
+    let p = Page::new();
+    (p.clear(), p.mark());
+    assert_eq!(p.admit(), Yes, "the hole a second clear closes");
+    (p.bump(), p.install());
+    assert!(!p.stale(true));
+}
+
+#[test]
+fn admit_refuses_or_is_posted_in_every_order_against_a_post_store_recheck() {
+    use s1::Admit::*;
+    // Marked before the recheck: admitted, then posted by its clear.
+    let p = Page::new();
+    p.mark();
+    assert_eq!(p.admit(), Yes);
+    p.recheck();
+    assert!(!p.stale(true));
+    // Marked between its bump and its clear: the label reads the new generation.
+    let p = Page::new();
+    (p.bump(), p.mark());
+    assert_eq!(p.admit(), Stale);
+    p.clear();
+    // Marked after it: the same.
+    let p = Page::new();
+    (p.recheck(), p.mark());
+    assert_eq!(p.admit(), Stale);
+}
+
+/// The mutation sequence A forbids: the generation read BEFORE the mark (what a lookup's own check is). A recheck
+/// between the two kills the block, clears only the placer, and the adopter fills an entry nobody drains.
+#[test]
+fn admit_with_the_label_before_the_mark_keeps_a_dead_block() {
+    let p = Page::new();
+    let early = p.gens[0].load(SeqCst);
+    p.recheck();
+    p.mark();
+    let admitted = early == G && p.mask.load(SeqCst) & ADOPTER != 0;
+    assert!(admitted && p.stale(true), "the mutated order admits a block that died unposted");
+    // The right order at the same point refuses.
+    assert_eq!(p.admit(), s1::Admit::Stale);
+}
+
+/// A wrap waiting for its flush admits nothing, whatever the generations say.
+#[test]
+fn admit_refuses_everything_while_the_wrap_latch_is_set() {
+    let p = Page::new();
+    p.mark();
+    p.latch.store(1, SeqCst);
+    assert_eq!(p.admit(), s1::Admit::Flushed);
+    p.latch.store(0, SeqCst);
+    assert_eq!(p.admit(), s1::Admit::Yes);
+    p.gens[0].store(natemu_abi::shared::ROLLED, SeqCst);
+    assert_eq!(
+        s1::admit_in([0, u64::MAX], [natemu_abi::shared::ROLLED, 0], &p.gens, &p.latch, |_| true),
+        s1::Admit::Stale
+    );
+}
+
+/// On threads: an adopter and writers of both kinds, many rounds. An admitted block is live, or its adopter posted.
+#[test]
+fn admit_never_keeps_a_dead_block_unposted_under_racing_writes() {
+    for round in 0..4000u32 {
+        let p = Page::new();
+        let filled = std::thread::scope(|s| {
+            let adopter = s.spawn(|| {
+                p.mark();
+                p.admit() == s1::Admit::Yes
+            });
+            s.spawn(|| {
+                if round % 2 == 0 {
+                    (p.clear(), p.bump());
+                } else {
+                    p.recheck();
+                }
+            });
+            adopter.join().unwrap()
+        });
+        // (The pre-store writer's install, once both are done: the store itself comes after it.)
+        if round % 2 == 0 {
+            p.install();
+        }
+        assert!(!p.stale(filled), "round {round}");
+    }
+}

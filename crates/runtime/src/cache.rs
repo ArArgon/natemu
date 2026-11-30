@@ -320,6 +320,19 @@ fn store_layout() -> area::store::Layout {
 pub fn store_epoch() -> u64 {
     unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).epoch) }.load(SeqCst)
 }
+/// U2, sequence A's steps 4 to 7 ([`crate::cache_s1::admit_in`]) for record `id`, whose source frames this vCPU has
+/// marked: ready, not given up, its generations current as read now, and this vCPU's marks still set.
+pub fn admit(id: u32) -> crate::cache_s1::Admit {
+    let (frames, record_gens, state, flags) = {
+        let b = block_by_id(id);
+        (b.source_gpa, b.page_generations, state_acquire(b), b.flags)
+    };
+    if state & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY || flags & DEAD != 0 {
+        return crate::cache_s1::Admit::Stale;
+    }
+    let latch = unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).gen_wrapped) };
+    crate::cache_s1::admit_in(frames, record_gens, page_gens(), latch, marked)
+}
 pub fn gen_wrapped() -> u64 {
     unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).gen_wrapped) }.load(SeqCst)
 }
@@ -630,13 +643,13 @@ pub fn reset() {
             write_slot(k, None);
         }
     }
-    let now_ctx = {
+    // (D10: no slot is bound here. This reset may be a barrier's local part, before the reclamation that empties the
+    // VM-wide slot numbers: a claim now would be of the old numbering. [`select_l1`] binds the current table's again
+    // at the next lookup, which comes after the barrier.)
+    {
         let c = control();
         c.l1_slots = [0; area::L1_TABLES];
-        c.l1_contexts[now]
-    };
-    if now_ctx != area::NO_CONTEXT {
-        bind_slot(now, now_ctx);
+        c.slots_full = 0;
     }
     {
         let c = control();
@@ -674,6 +687,7 @@ pub fn reset() {
     }
     // The reverse map's heads: only pages this vCPU marked (its code summary) can hold one.
     clear_touched_page_l1_heads();
+    lin_clear(true);
     clear_own(area::CODE_PAGES);
 }
 fn clear_touched_page_l1_heads() {
@@ -689,6 +703,36 @@ fn clear_touched_page_l1_heads() {
 /// The frame-to-L1 reverse map's head of guest-physical page `page` ([`area::PAGE_L1_HEADS`]).
 fn head(page: usize) -> *mut u32 {
     lookup_area::<u32>(area::PAGE_L1_HEADS).wrapping_add(page)
+}
+/// U2 piece L: the head of `key`'s linear chain ([`area::LIN_LOCAL`]; `global`: [`area::LIN_GLOBAL`]).
+fn lin_head(global: bool, key: u64) -> *mut u64 {
+    lookup_area::<u64>(if global { area::LIN_GLOBAL } else { area::LIN_LOCAL }).wrapping_add(area::lin_bucket(key))
+}
+/// U2 piece L: the epoch a linear head is of: the TLB epoch for the non-global chains (a CR3 load empties them by
+/// moving it), 0 for the global ones (emptied by [`lin_clear`]).
+fn lin_epoch(global: bool) -> u64 {
+    if global { 0 } else { control().epoch }
+}
+/// U2 piece L: empties every linear chain (`global` only: the global ones; the others go with the TLB epoch).
+fn lin_clear(local_too: bool) {
+    unsafe {
+        ptr::write_bytes(lookup_area::<u64>(area::LIN_GLOBAL), 0, area::LIN_BUCKETS);
+        if local_too {
+            ptr::write_bytes(lookup_area::<u64>(area::LIN_LOCAL), 0, area::LIN_BUCKETS);
+        }
+    }
+}
+/// U2 piece L: puts L1 entry `(t, slot)` (tagged `rip`, holding `id`) on its linear chains.
+fn lin_add(t: usize, slot: usize, id: u32, rip: u64, guest_bytes: u32, global: bool, large: bool) {
+    let arena = unsafe { core::slice::from_raw_parts_mut(l1_arena_item(0), area::L1_ARENA_ITEMS) };
+    let epoch = lin_epoch(global);
+    for key in crate::cache_s1::lin_keys(rip, guest_bytes, large).into_iter().flatten() {
+        let at = lin_head(global, key);
+        let (mut h, mut used) = (unsafe { at.read() }, control().l1_arena_used);
+        crate::cache_s1::lin_push(&mut h, epoch, arena, &mut used, t, slot, id);
+        control().l1_arena_used = used;
+        unsafe { at.write(h) };
+    }
 }
 fn l1_arena_item(idx: usize) -> *mut area::L1FrameItem {
     lookup_area::<area::L1FrameItem>(area::L1_ARENA).wrapping_add(idx)
@@ -845,20 +889,39 @@ fn write_slot(k: usize, t: Option<usize>) {
     synchronize_head(at, size_of_val(&words));
     control().slot_writes += 1;
 }
+/// D10: the VM-wide dispatcher slots' contexts (`store::Header::slot_contexts`).
+fn vm_slots() -> &'static [AtomicU64] {
+    unsafe {
+        core::slice::from_raw_parts(
+            (&raw const (*store_header()).slot_contexts).cast::<AtomicU64>(),
+            area::DISPATCH_SLOTS,
+        )
+    }
+}
+/// D10: `context`'s VM-wide dispatcher slot, claimed if it has none ([`crate::cache_s1::claim_slot`]); 0: none is free.
+fn vm_slot(context: u64) -> usize {
+    crate::cache_s1::claim_slot(vm_slots(), context)
+}
 /// Perf chunk 12: table `t` now holds `context`'s entries: its slot (bound before, else a free one; none free: 0, its
 /// blocks exit to the miss) names `t`.
 fn bind_slot(t: usize, context: u64) {
-    let k = {
+    // D10: the slot's number is the VM's ([`vm_slot`]); which table it names here is this vCPU's.
+    let k = if control().slots_full != 0 { 0 } else { vm_slot(context) };
+    {
         let c = control();
-        let k = (1..area::DISPATCH_SLOTS)
-            .find(|&k| c.slot_contexts[k] == context)
-            .or_else(|| (1..area::DISPATCH_SLOTS).find(|&k| c.slot_contexts[k] == area::NO_CONTEXT))
-            .unwrap_or(0);
         if k != 0 {
+            #[cfg(feature = "link-check")]
+            if c.slot_contexts[k] != area::NO_CONTEXT && c.slot_contexts[k] != context {
+                crate::execution::halt_native(
+                    [k as u64, c.slot_contexts[k], context],
+                    natemu_abi::execution::stop::LINK_CHECK,
+                );
+            }
             c.slot_contexts[k] = context;
+        } else {
+            c.slots_full = 1;
         }
-        k
-    };
+    }
     if k != 0 {
         write_slot(k, Some(t));
         // No other table names it any more (a context holds one table).
@@ -897,6 +960,10 @@ pub fn select_l1(context: u64) {
         let c = control();
         let now = c.l1_table as usize;
         if c.l1_contexts[now] == context {
+            // (D10: its slot went with the last reset, [`reset`].)
+            if c.l1_slots[now] == 0 && c.slots_full == 0 {
+                bind_slot(now, context);
+            }
             return;
         }
         c.l1_switches += 1;
@@ -946,11 +1013,23 @@ fn arena_pages(source_gpa: [u64; 2], pages_cap: usize) -> [Option<usize>; 2] {
 fn compact_l1_arena(need: u64) -> bool {
     let pages_cap = pages();
     let live = |t: usize, i: usize| (!area::segment_slot(t, i)).then(|| l1_block(t, i)).filter(|&id| id != 0);
+    // U2 piece L: a listed entry's linear items (its tag, the bits of its owner word, its block's length); an entry
+    // that enters a guard stub has none ([`fill_l1`]).
+    let linear = |t: usize, i: usize, id: u32| {
+        let o = unsafe { l1_owner(t, i).read() };
+        let [tag, target] = unsafe { dl1(t, i).read() };
+        let b = block_by_id(id);
+        let stub = b.flags & GUARDED != 0 && target == block_guard_entry(code_of(b));
+        (o & area::L1_LISTED != 0 && !stub).then(|| (tag, b.guest_bytes, o & area::L1_GLOBAL != 0, o & area::L1_LARGE != 0))
+    };
     let mut total = need;
     for t in 0..area::L1_TABLES {
         for i in 0..area::L1_ENTRIES {
             if let Some(id) = live(t, i) {
                 total += arena_pages(block_by_id(id).source_gpa, pages_cap).iter().flatten().count() as u64;
+                if let Some((tag, bytes, _, large)) = linear(t, i, id) {
+                    total += crate::cache_s1::lin_keys(tag, bytes, large).iter().flatten().count() as u64;
+                }
             }
         }
     }
@@ -958,6 +1037,7 @@ fn compact_l1_arena(need: u64) -> bool {
         return false;
     }
     clear_touched_page_l1_heads();
+    lin_clear(true);
     let arena = unsafe { core::slice::from_raw_parts_mut(l1_arena_item(0), area::L1_ARENA_ITEMS) };
     let mut used = 0u64;
     for t in 0..area::L1_TABLES {
@@ -968,6 +1048,11 @@ fn compact_l1_arena(need: u64) -> bool {
                 crate::cache_s1::l1_arena_push(&mut h, arena, &mut used, t, i, id);
                 unsafe { head(page).write(h) };
             }
+            control().l1_arena_used = used;
+            if let Some((tag, bytes, global, large)) = linear(t, i, id) {
+                lin_add(t, i, id, tag, bytes, global, large);
+            }
+            used = control().l1_arena_used;
         }
     }
     control().l1_arena_used = used;
@@ -977,6 +1062,23 @@ fn compact_l1_arena(need: u64) -> bool {
 /// it before the lookup that found it), recording `L1_GLOBAL`/`L1_LARGE` and updating `L1_PAGES`/`L1_GLOBAL_PAGES`.
 pub fn fill_l1(rip: u64, id: u32, walked: u32) {
     assert!(id != 0 && id != area::L1_ID_MASK);
+    // U2 (rung 2): every fill is of the record `admit` just admitted (ready, live by generations read after this
+    // vCPU's marks, the marks kept), with no drain of this vCPU's invalidations since.
+    #[cfg(feature = "link-check")]
+    {
+        let c = control();
+        let b = block_by_id(id);
+        if c.admitted_id != u64::from(id)
+            || c.admitted_serial != c.drain_serial
+            || state_acquire(b) & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
+            || !b.source_gpa.iter().all(|&g| g == u64::MAX || marked(g))
+        {
+            crate::execution::halt_native(
+                [u64::from(id), c.admitted_id, c.admitted_serial ^ c.drain_serial],
+                natemu_abi::execution::stop::LINK_CHECK,
+            );
+        }
+    }
     let (context, flags, guest_bytes, source_gpa, entry, guard_va) = {
         let b = block_by_id(id);
         assert!(b.flags & area::BLOCK_UNUSED_FLAGS == 0);
@@ -1026,13 +1128,25 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
     };
     let (mut o0, mut o1, mut f) = pick_slot(t);
     let old_id = [o0, o1][f.way] & area::L1_ID_MASK;
-    if !(f.there && old_id == id) {
+    // U2 piece L: the entry's linear items, unless its slot holds them already (the same block under the same tag and
+    // leaf bits). An entry that enters a guard stub has none: INVLPG empties its code-TLB slot, found by the address.
+    let lin_bits = area::L1_LISTED | global_bit | large_bit;
+    let lin_fresh = !guarded_incoming
+        && !(f.there && old_id == id && [o0, o1][f.way] & (area::L1_LISTED | area::L1_GLOBAL | area::L1_LARGE) == lin_bits);
+    let lin_need = if lin_fresh {
+        crate::cache_s1::lin_keys(rip, guest_bytes, large_bit != 0).iter().flatten().count() as u64
+    } else {
+        0
+    };
+    if !(f.there && old_id == id) || lin_need != 0 {
+        let frames = !(f.there && old_id == id);
         let pages_cap = pages();
         let p0 = source_gpa[0];
         let p1 = source_gpa[1];
-        let mut need = 0u64;
-        let has0 = p0 != u64::MAX && ((p0 >> 12) as usize) < pages_cap;
-        let has1 = p1 != u64::MAX
+        let mut need = lin_need;
+        let has0 = frames && p0 != u64::MAX && ((p0 >> 12) as usize) < pages_cap;
+        let has1 = frames
+            && p1 != u64::MAX
             && ((p1 >> 12) as usize) < pages_cap
             && (!has0 || (p1 >> 12) != (p0 >> 12));
         if has0 {
@@ -1053,6 +1167,7 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
                 l1_filter_clear_all();
                 crate::study::clear_all_evicts();
                 clear_touched_page_l1_heads();
+                lin_clear(true);
                 let c = control();
                 c.l1_arena_used = 0;
                 c.l1_arena_resets += 1;
@@ -1115,6 +1230,9 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
         }
     }
     unsafe { dl1(t, i).write([rip, entry]) };
+    if lin_fresh {
+        lin_add(t, i, id, rip, guest_bytes, global_bit != 0, large_bit != 0);
+    }
     let epoch = control().epoch;
     crate::study::on_fill_l1(id, rip, context, global_bit != 0, epoch);
 }
@@ -1219,7 +1337,7 @@ pub fn has_lookup_candidate(rip: u64, gpa0: u64, context: u64) -> bool {
     crate::cache_s1::has_lookup_candidate_remap_in(ways, tag32, rec_limit, matches)
 }
 
-pub use crate::cache_s1::{BlockSnapshot, LookupBail, Mapped};
+pub use crate::cache_s1::{Admit, BlockSnapshot, LookupBail, Mapped};
 
 /// Verifies `snap.page_generations` against `PAGE_GENS` using active `gen_wrapped`.
 pub fn gens_live_snap(snap: &BlockSnapshot) -> bool {
@@ -1399,6 +1517,7 @@ pub fn tlb(global: bool) {
             }
         }
         l1_filter_clear_all();
+        lin_clear(false);
         crate::study::clear_all_evicts();
     } else {
         control().cr3_loads += 1;
@@ -1420,27 +1539,28 @@ pub fn tlb(global: bool) {
                     unsafe { l1_owner(t, i).write(o & area::L1_NEXT) };
                     continue;
                 }
-                let b = block_by_id(id);
-                let dl1_entry = unsafe { dl1(t, i).read() };
-                if b.flags & GUARDED != 0 && dl1_entry[1] == block_guard_entry(code_of(b)) {
-                    // Retain guarded DL1 stub across CR3; remove from L1_LISTS[t] and clear L1_LISTED.
-                    unsafe { l1_owner(t, i).write(o & !area::L1_LISTED) };
-                    continue;
-                }
+                // U2 piece L: no block record is read here (a CR3 load walks every listed entry). A listed slot since
+                // refilled with an entry into a guard stub goes too: it costs that entry one miss.
                 if o & area::L1_GLOBAL != 0 {
                     unsafe { l1_list(t, kept).write(i as u32) };
                     kept += 1;
                 } else {
+                    #[cfg(feature = "pcid-study")]
+                    let guest_bytes = block_by_id(id).guest_bytes;
+                    #[cfg(not(feature = "pcid-study"))]
+                    let guest_bytes = 0;
                     crate::study::note_cr3_evict(
                         id,
-                        dl1_entry[0],
+                        unsafe { dl1(t, i).read() }[0],
                         ctx,
                         old_epoch,
-                        b.guest_bytes,
+                        guest_bytes,
                         o & area::L1_LARGE != 0,
                     );
                     empty_l1(t, i);
-                    control().unvalidated += 1;
+                    let c = control();
+                    c.unvalidated += 1;
+                    c.unified.l1_emptied[area::unified::CR3] += 1;
                     unsafe { l1_owner(t, i).write(l1_owner(t, i).read() & area::L1_NEXT) };
                 }
             }
@@ -3650,6 +3770,10 @@ pub(crate) fn reclaim_store_stopped(preclaim: u8) {
         (*h).code_fill = 0;
         (*h).record_fill = 0;
         AtomicU64::from_ptr(&raw mut (*h).l2_live).store(0, SeqCst);
+        // D10: the VM-wide slot numbers go with the blocks that encode them.
+        for slot in vm_slots() {
+            slot.store(area::NO_CONTEXT, SeqCst);
+        }
         if old_epoch == u64::MAX {
             shared_table().clear();
             let num_chunks = (regions * area::store::CHUNKS_PER_REGION) as usize;
@@ -3736,6 +3860,8 @@ pub fn kick(v: usize) {
 }
 
 fn drain_l1_for_page(page: usize) {
+    // (U2: `admit` checks that no drain ran between its last look at its marks and its fill.)
+    control().drain_serial += 1;
     let mut h = unsafe { head(page).read() };
     let arena = unsafe { core::slice::from_raw_parts(l1_arena_item(0), area::L1_ARENA_ITEMS) };
     let away_store = is_away();
@@ -3817,14 +3943,14 @@ fn region(r: u64) -> (usize, u64) {
 /// S3: INVLPG or #PF on `address`: invalidates `page_record` and `CTLB`, then checks non-global (`L1_PAGES`, `l1_regions`)
 /// and global (`L1_GLOBAL_PAGES`, `l1_global_regions`) private filters before scanning `L1_LISTS` across active tables,
 /// matching `dl1[0]` tag pages (and `L1_LARGE` 2 MiB regions) while skipping active guarded `DL1` entries.
-pub fn invlpg(address: u64) {
+pub fn invlpg(address: u64, fault: bool) {
     crate::execution::page_record::invalidated(address);
     ctlb_invalidate(address);
     crate::study::clear_cr3_evicts_at(address);
     let page = address >> 12;
     let r = address >> 21;
     let (w, bit) = region(r);
-    let (check_local, check_global, l1_contexts, l1_listed) = {
+    let (check_local, check_global) = {
         let c = control();
         c.invlpg_serial = c.invlpg_serial.wrapping_add(1);
         let local_hit = c.l1_any != 0
@@ -3833,51 +3959,86 @@ pub fn invlpg(address: u64) {
         let global_hit = c.l1_global_any != 0
             && (unsafe { *l1_word(area::L1_GLOBAL_PAGES, page) } & l1_bit(page) != 0
                 || c.l1_global_regions[w] & bit != 0);
-        (local_hit, global_hit, c.l1_contexts, c.l1_listed)
+        (local_hit, global_hit)
     };
     if !check_local && !check_global {
         return;
     }
+    // U2 piece L: the entries of this page, and those filled through a large leaf over it, from their linear chains
+    // (at most four: page and region, non-global and global). No table is scanned and no block record read.
     control().tl1_scans += 1;
-    let mut scanned = 0u64;
+    let arena = unsafe { core::slice::from_raw_parts_mut(l1_arena_item(0), area::L1_ARENA_ITEMS) };
+    let mut walked = 0u64;
     let mut emptied = 0u64;
-    for t in 0..area::L1_TABLES {
-        if l1_contexts[t] == area::NO_CONTEXT {
+    for global in [false, true] {
+        if !(if global { check_global } else { check_local }) {
             continue;
         }
-        for k in 0..l1_listed[t] as usize {
+        let epoch = lin_epoch(global);
+        for key in [page, area::LIN_REGION | r] {
+            let at = lin_head(global, key);
+            let mut h = unsafe { at.read() };
+            walked += crate::cache_s1::lin_walk(&mut h, epoch, arena, |t, i, id| {
+                let o = unsafe { l1_owner(t, i).read() };
+                if o & area::L1_ID_MASK != id || o & area::L1_LISTED == 0 || (o & area::L1_GLOBAL != 0) != global {
+                    return false; // stale: the slot was emptied, or refilled (with items of its own)
+                }
+                let tag = unsafe { dl1(t, i).read() }[0];
+                if !crate::cache_s1::lin_covers(tag, o & area::L1_LARGE != 0, key) {
+                    return true;
+                }
+                #[cfg(feature = "pcid-study")]
+                crate::study::clear_cr3_evict_id(id, tag, block_by_id(id).context);
+                empty_l1(t, i);
+                emptied += 1;
+                false
+            });
+            unsafe { at.write(h) };
+        }
+    }
+    let c = control();
+    c.tl1_scanned += walked;
+    c.unified.lin_walked += walked;
+    if emptied != 0 {
+        c.tl1_emptied += emptied;
+        c.unvalidated += emptied;
+        c.unified.l1_emptied[if fault { area::unified::FAULT } else { area::unified::INVLPG }] += emptied;
+    }
+    #[cfg(feature = "link-check")]
+    check_invlpg(address);
+}
+/// `link-check` builds, after [`invlpg`]: a scan of every listed entry (what the linear chains replace) finds none
+/// left that covers `address`'s page, or was filled through a large leaf over it.
+#[cfg(feature = "link-check")]
+fn check_invlpg(address: u64) {
+    if is_away() {
+        return; // (record ids may be another epoch's: `tlb`'s audit skips there too)
+    }
+    let (page, r) = (address >> 12, address >> 21);
+    for t in 0..area::L1_TABLES {
+        if control().l1_contexts[t] == area::NO_CONTEXT {
+            continue;
+        }
+        for k in 0..control().l1_listed[t] as usize {
             let i = unsafe { l1_list(t, k).read() } as usize;
-            scanned += 1;
             let o = unsafe { l1_owner(t, i).read() };
             let id = o & area::L1_ID_MASK;
             if id == 0 {
                 continue;
             }
-            let is_global = o & area::L1_GLOBAL != 0;
-            if (is_global && !check_global) || (!is_global && !check_local) {
-                continue;
-            }
             let b = block_by_id(id);
-            let dl1_entry = unsafe { dl1(t, i).read() };
-            if b.flags & GUARDED != 0 && dl1_entry[1] == code_of(b).guard_entry() {
+            let [tag, target] = unsafe { dl1(t, i).read() };
+            if b.flags & GUARDED != 0 && target == block_guard_entry(code_of(b)) {
                 continue;
             }
-            let tag = dl1_entry[0];
             let last = tag.wrapping_add(u64::from(b.guest_bytes).max(1) - 1);
-            let matches_page = (tag >> 12) == page || (last >> 12) == page;
-            let matches_large = (o & area::L1_LARGE != 0) && ((tag >> 21) == r || (last >> 21) == r);
-            if matches_page || matches_large {
-                crate::study::clear_cr3_evict_id(id, tag, b.context);
-                empty_l1(t, i);
-                emptied += 1;
+            if tag >> 12 == page
+                || last >> 12 == page
+                || o & area::L1_LARGE != 0 && (tag >> 21 == r || last >> 21 == r)
+            {
+                crate::execution::halt_native([address, tag, u64::from(o)], natemu_abi::execution::stop::LINK_CHECK);
             }
         }
-    }
-    let c = control();
-    c.tl1_scanned += scanned;
-    if emptied != 0 {
-        c.tl1_emptied += emptied;
-        c.unvalidated += emptied;
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
