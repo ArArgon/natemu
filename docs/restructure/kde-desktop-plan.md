@@ -737,6 +737,15 @@ reproduction defects block.
   `io5-solo32-profile`: `lookup` 26.9 to 315.2 vCPU-s, `place` 2.8 to 73.9). Built: a record that runs at one address
   is filed under it; one shared absolute template a frame key, then the vCPU's hint (first form, hint alone: configure
   132.6 to 39.8 s against `main`'s 40.3; the use launch 450.8 to 282.8 s against 304.7). Mac mini: A/B 9 and A/B 11.
+- **The gate at `d56894a0`** (a mosaic, each family on one machine, November 30): M2 Max `20261130-142953-8cdf` (unit,
+  static, interp, correctness, diag, smp, bench: 28,936 passed; the one `needs afp` variant ran on the M3), M3
+  `20261130-142958-ebc4` (devices, fp and the unit AFP variants: 5,181 passed), Mac mini M4 `20261130-142957-68ff` (boot,
+  io, programs: 3,420 passed), and system and faults on the M2 `20261130-145708-48ae` (70,589 passed; `shared-stop-d5`
+  failed its `step-dispatch-merge` race at load 16 and passed alone twice at load 5). The rented M4's system and faults
+  run (`20261130-142957-ff9b`) failed only the `k2-*` kick cases (its throttled host kicker) and `shared-flush-store`
+  (a load flake that passed alone at `d886e7da`); both pass in the M2's run. Load flakes to fix after landing:
+  `shared-stop-d5` (`spurious-resume`, `step-dispatch-merge`), `shared-flush-store` (`store-gen-rolled-dma`),
+  `k1-place-global@3` (one extra revalidation).
 - **Done when:** the owner approves the PR. **The project's deliverable.**
 - **The standing set's three 1-vCPU regressions: `u7-compat`** ([u7-compat.md](u7-compat.md); experiments on the
   rented M4, both sides there, one run each). `mixed-far-natemu` (1,735 → 2,390 ns an iteration) and
