@@ -87,11 +87,16 @@ After the fix (section 4) the counters say what a probe reads (use launch, summe
   mixed in; `cache_s1::record_key` gives a translation the frame's key and every other record `hash_at`. The three
   lookups for a block to run (`find_executable`, `lookup_peek`, `has_lookup_candidate`) probe `hash_at`;
   `find_template` probes the frame's key, where it now meets translations only.
-- **An absolute template is the vCPU's hint.** No probe meets an absolute record at another address any more.
-  `cache::template` takes the candidate from the vCPU's hint table (`cache::hint`, one record a frame key, already
-  there and written at every publication), and `find_template` checks it with `template_match`, the check a probe's
-  candidate gets. The hint is now also written when a vCPU first adopts a peer's block, and the table is cleared at
-  every reset.
+- **One shared absolute template a frame key.** A relocatable absolute record, once published under its address,
+  also takes a slot under the frame's key, unless a live template of that key (the same frames, context, page offset
+  and half, and x87 guess) holds one already (`cache_s1::template_probe`, in `publish_record_capped`). So the frame's
+  chain holds its translation and one absolute template (two from a race), whatever the number of addresses, and a
+  dead template's slot is taken in place by the next alias published. Any vCPU's `find_template` finds it there, as
+  before. The slot is best effort: none is made in the last quarter of the L2's limit, which stays for records.
+- **Then the vCPU's hint.** Where the shared template does not serve (its second page is another frame at this
+  address, or no slot was made), `cache::template` gives `find_template` the vCPU's own last one for the frame key
+  (`cache::hint`, written at every publication and now at first adoption of a peer's block, cleared at every
+  reset), checked with `template_match` as a probe's candidate is.
 - **Counters:** `unified.l2_finds` and `unified.l2_read`, each by `lookup`, `template` and `publish`: the probes of
   the shared L2 and the records they read. MODE 53.
 
@@ -108,16 +113,53 @@ After the fix (section 4) the counters say what a probe reads (use launch, summe
   slot's compare-and-swap lets one win.
 - The table's own rule (a slot is never emptied, so a probe that stops at an empty slot missed no live record) does
   not depend on the hash.
+- The shared template's slot is a second way to a record that is already published (ready, its code synchronized,
+  found under its own address): R7's sequence is done before it is made, and nothing waits on it. Whoever follows the
+  slot checks the record as before (`template_match`: state, frames, context, generations, before and after the
+  second page's walk), and the reuse path checks it again after taking invalidations. A template killed by its page's
+  generation is dead to every probe at once, and its slot is one the table may reuse, like any dead record's.
 - A hint names a record of the store's current epoch: it is written with the number of a record this vCPU published
   or admitted, and every reset (each vCPU's part of a store flush, before it uses the cache again) clears the table.
   What it names is then checked as any candidate, and the reuse path checks it again after taking invalidations, as it
   did for a probe's.
 - Kills, drains, links and guards do not use the key.
 
-**What it gives up.** On the prototype a vCPU could copy an absolute template that only a peer had ever run. Now that
-is a pool lookup or a host request, as on `main`. On this case: `reuse.copies` 11.08M to 11.01M, pool lookups 2.62M
-to 3.56M (0.11M to 0.89M hits), host translate requests 3.84M to 4.02M (28.9 to 28.0 s), `place` entries 2.51M to
-2.66M. The fix's run had one capacity flush of the store's code span, the prototype's none (it ended at 94% full).
+**The first form, and why the shared template.** The first form of this fix (`7f87af8d`) had the hint alone. It
+fixed this case but cost the desktop (plan U7, A/B 9, Mac mini: `session:idle-ready` 20.5 to 24.9 s, Firefox's second
+start 2.11 to 3.37 s, `pool` 4.25 to 8.87 vCPU-s): a vCPU could no longer copy a template that only a peer, or
+another process on a peer, had run. The same loss shows here on debug case `speedometer-profile` (one run each,
+`unified-store` `a1386743` run `20261130-130013-c3a3`, the first form `187564cf` run `-130455-fc9f`, this commit's
+code run `-125636-2242`):
+
+| | Base | Hint alone | Shared template |
+|---|---|---|---|
+| `reuse.copies` | 8.71M | 5.87M | 8.67M |
+| pool lookups (hits) | 2.75M (0.73M) | 3.17M (1.06M) | 2.76M (0.73M) |
+| host translate requests | 2.052M | 2.134M | 2.064M |
+| `pool`, `reuse` (vCPU-s) | 2.8, 1.4 | 3.9, 0.8 | 2.8, 1.3 |
+| `lookup`, `miss` (vCPU-s) | 6.9, 14.5 | 5.3, 16.8 | 6.5, 16.1 |
+| Speedometer | 3.56 | 3.45 | 3.43 |
+
+and on bench `guest-build` at 4 vCPUs (runs `-124913-c491`, `-125230-7b77`, `-124542-9eca`): pool lookups 210,026,
+225,432 and 209,933. With the shared template the copies, the pool lookups and the host requests are back at the
+base's. (`miss` is +1.6 vCPU-s and the score 0.13 lower than the base's in this one pair, at the case's known spread;
+the Mac mini's desktop A/B decides.)
+
+**The Mac mini's A/B** (Mac mini M4, one run each of this commit `25d42054`, checkout `~/natemu-u7i`, against the stored
+runs of the U7 candidate `b0be4cc2` and the first form `7f87af8d`):
+
+| | Candidate | Hint alone | Shared template |
+|---|---|---|---|
+| `io5-solo32` use, compared (s) | 454.4 | 290.0 | 279.3 (`20261130-133541-6646`; `main` 313.6) |
+| desktop boot 1 (s) | 235.1 | 240.2 | 235.8 (`desktop-kde-browser`, `20261130-134248-cd7b`) |
+| `session:idle-ready` (s) | 20.5 | 24.9 | 21.4 |
+| Chromium's second start (s) | 2.62 | 3.22 | 2.49 |
+| Firefox's second start (s) | 2.11 | 3.37 | 2.02 |
+| `guest-build` 1 vCPU, wall / wall2 (s) | 6.93 / 5.57 | 6.78 / 5.39 | 7.02 / 5.58 (`-134656-abdc`) |
+| `guest-build` 4 vCPUs, wall / wall2 (s) | | 3.28 / 2.19 | 3.15 / 2.15 (`-134647-e371`) |
+
+io5 keeps the first form's gain (-11% against `main`) and the desktop is back at the candidate's, every row inside
+its noise (boot ±5 s, second starts ±0.6 s).
 
 **The controls** (bench `guest-build`, `guest-hackbench`, `guest-locks`, the timing build, the fix against `177daaaa`
 built in the same checkout, two interleaved rounds; fix runs `20261130-104910-e25c`, `-105336-7bc8` (1 vCPU),
@@ -137,9 +179,10 @@ in both rounds, inside the prototype's spread on that case. A lookup there reads
 ## 5. Tests
 
 - Unit (`tests/unit -k rust`): `u7_a_frames_aliases_are_not_one_probe_chain`. 64 aliases of one frame: the lookups
-  read at most 72 records and the publications at most 8 others; an address never run reads at most one; a template
-  comes from the hint, checked (another frame's record and a written page's are refused), and a translation from the
-  frame's key without one.
+  read at most 72 records and the publications a bounded few (their own and the key's template); the frame's key
+  holds one template, found by any vCPU with one record read, and replaced in place once dead; an address never run
+  reads at most one record; the hint serves when the shared template is dead, checked (another frame's record and a
+  written page's are refused); a translation comes first.
 - System (`tests/system`): `u4-alias-chain`, with its negative control `u4-alias-chain-mutated`. One function's frame
   at 200 addresses in every vCPU's tables; each of 30 rounds loads CR3 and calls all 200; 1, 2 and 4 vCPUs, block
   sizes default and 1. Strict on `l2_read.lookup` (at most 4 a call), `l2_read.publish` and `reuse.copies`. As built
@@ -154,5 +197,3 @@ in both rounds, inside the prototype's spread on that case. A lookup there reads
   `desktop-kde-browser-profile`) is one run of that case at the base with these counters; the rented M4 cannot build
   the desktop image.
 - `miss` after the fix (52.1 against `main`'s 36.9 vCPU-seconds on this case): the L1 refills after CR3 loads.
-- A shared hint (one template a frame key in the store) would give back the peer's-template copies, if the pool and
-  host requests above show in a profile.
