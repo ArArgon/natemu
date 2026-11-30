@@ -606,26 +606,53 @@ def run_d5_guard(a, host, runtime):
     print(f"d5/guard-rf: {'FAIL ' + '; '.join(problems) if problems else 'ok'}", flush=True)
     failures += [f'guard-rf: {p}' for p in problems]
 
-    # Sub-case 2: 2 vCPUs; CPU 0 runs TF=1 STEP loop then 200k DISPATCH indirect-jump loop, CPU 1 sends SGI IPIs.
+    # Sub-case 2: 2 vCPUs; CPU 0 runs a TF=1 STEP loop, a DISPATCH indirect-jump loop of short blocks, then one of long
+    # blocks, with IF = 0; CPU 1 sends it SGI IPIs. A vector already pending in the IRR merges into it, with no doorbell
+    # (U7: CPU 1's back-to-back IPIs of one vector stopped CPU 0 at every step block entry, faster than it stepped one, a
+    # livelock), so every IPI has a vector not sent before: while CPU 0 steps, bursts of 4 back to back (0x20-0x5f); in
+    # the short-block loop one IPI_GAP rounds after another (0x60-0x9f), each landing where CPU 0 runs, mostly the
+    # dispatcher; in the long-block loop pairs back to back (0xa0-0xff): the first mostly lands inside a block (a stop
+    # wanted, served at its tail's exit) and the second, one SGI send later, while CPU 0 serves it, and is taken at the
+    # `eret` into the tail (the merges). CPU 0 publishes its phase at `phase` and runs each loop on until CPU 1 has sent
+    # `want[phase]` groups there (`sent[phase]`; bounded).
     sync_page = d0 + 0x5000
     done_flag = sync_page
     ready_flag = sync_page + 8
+    phase = sync_page + 16
+    sent = {k: sync_page + 16 + 8 * k for k in (1, 2, 3)}
+    group = {1: (0x20, 0x60, 4), 2: (0x60, 0xa0, 1), 3: (0xa0, 0x100, 2)}  # (first vector, end, IPIs a group)
+    want, IPI_GAP = {1: 8, 2: 64, 3: 48}, 20000
+    more = lambda k, reg, label, rounds: (f'    cmp qword [{sent[k]:#x}], {want[k]}\n    jae {label}\n    inc {reg}\n'
+                                          f'    cmp {reg}, {rounds}\n    jae {label}\n')
+    dloop = lambda n, body, rounds, reg: (
+        f'    mov qword [{phase:#x}], {n}\n'
+        f'    lea rax, [rel .a{n}]\n    lea rbx, [rel .b{n}]\n    mov ecx, 20000\n.l{n}:\n    xchg rax, rbx\n    jmp rax\n'
+        f'.a{n}:\n{body}    dec ecx\n    jnz .l{n}\n    jmp .c{n}\n.b{n}:\n{body}    dec ecx\n    jnz .l{n}\n'
+        f'.c{n}:\n' + more(n, reg, f'.e{n}', rounds) + f'    mov ecx, 1000\n    jmp .l{n}\n.e{n}:\n')
     c0_body = ('    cli\n' + _install_idt(d0, 1, '.h_db')
                + '    mov ecx, 0x1b\n    rdmsr\n    or eax, 0xc00\n    wrmsr\n'
                + '    mov ecx, 0x80f\n    mov eax, 0x1ff\n    xor edx, edx\n    wrmsr\n'
                + f'.wready:\n    cmp qword [{ready_flag:#x}], 0\n    je .wready\n'
+               + f'    mov qword [{phase:#x}], 1\n    xor r9d, r9d\n    xor r10d, r10d\n    xor r12d, r12d\n'
                + '    pushfq\n    or qword [rsp], 0x100\n    popfq\n'
                + '    lea rbx, [rel .t]\n    mov ecx, 400\n.sloop:\n    jmp rbx\n.t:\n    dec ecx\n    jnz .sloop\n'
+               + more(1, 'r9', '.sdone', 200) + '    mov ecx, 100\n    jmp .sloop\n.sdone:\n'
                + '    pushfq\n    and qword [rsp], ~0x100\n    popfq\n'
-               + '    lea rax, [rel .t2a]\n    lea rbx, [rel .t2b]\n    mov ecx, 200000\n.dloop:\n    xchg rax, rbx\n    jmp rax\n.t2a:\n'
-               + ('    inc r8\n' * 16) + '    dec ecx\n    jnz .dloop\n    jmp .dloop_done\n.t2b:\n'
-               + ('    inc r8\n' * 16) + '    dec ecx\n    jnz .dloop\n.dloop_done:\n'
-               + f'    mov qword [{done_flag:#x}], 1\n    jmp .sdone\n.h_db:\n    iretq\n.sdone:\n')
+               + dloop(2, '    inc r8\n', 40000, 'r10') + dloop(3, '    inc r8\n' * 16, 40000, 'r12')
+               + f'    mov qword [{done_flag:#x}], 1\n    jmp .fin\n.h_db:\n    iretq\n.fin:\n')
     c1_body = ('    mov ecx, 0x1b\n    rdmsr\n    or eax, 0xc00\n    wrmsr\n'
                '    mov ecx, 0x80f\n    mov eax, 0x1ff\n    xor edx, edx\n    wrmsr\n'
                f'    mov qword [{ready_flag:#x}], 1\n'
+               '    mov edi, 0x20\n    mov r11d, 0x60\n    mov r13d, 0xa0\n'
                f'.ploop:\n    cmp qword [{done_flag:#x}], 0\n    jne .pdone\n'
-               '    mov ecx, 0x830\n    mov eax, 0x45\n    xor edx, edx\n    wrmsr\n    jmp .ploop\n.pdone:\n')
+               f'    mov rax, [{phase:#x}]\n    cmp rax, 1\n    je .p1\n    cmp rax, 2\n    je .p2\n    cmp rax, 3\n    je .p3\n'
+               '    jmp .ploop\n')
+    for k, reg in ((1, 'edi'), (2, 'r11d'), (3, 'r13d')):
+        _, end, n = group[k]
+        c1_body += (f'.p{k}:\n    cmp {reg}, {end:#x}\n    jae .ploop\n'
+                    + f'    mov ecx, 0x830\n    mov eax, {reg}\n    xor edx, edx\n    wrmsr\n    inc {reg}\n' * n
+                    + f'    lock inc qword [{sent[k]:#x}]\n    jmp .gap\n')
+    c1_body += f'.gap:\n    mov esi, {IPI_GAP}\n.gl:\n    dec esi\n    jnz .gl\n    jmp .ploop\n.pdone:\n'
     merge_prog = {
         'format': 'natemu-smp-v1', 'name': 'd5-step-dispatch-merge', 'ncpu': 2, 'system': True, 'params': {},
         'bodies': [P.body(s0, P.sys_text(0, c0_body)), P.body(s1, P.sys_text(1, c1_body))],
@@ -640,8 +667,13 @@ def run_d5_guard(a, host, runtime):
                                  env=_clean_env(NATEMU_PIC='off'))
     if cpus:
         k0 = cpus[0]['kicks']
+        sp = _mem_map(cpus[0]).get(sync_page, bytes(64))
+        sent_n = [int.from_bytes(sp[16 + 8 * k:24 + 8 * k], 'little') for k in (1, 2, 3)]
+        past = [smp.num(cpus[0]['gpr'][P.REGS.index(r)]) for r in ('r9', 'r10', 'r12')]
         if k0['irqs_step'] < 1 or k0['merged'] < 1 or k0['stops_dispatch'] < 1:
-            problems.append(f"want irqs_step/merged/stops_dispatch >= 1, got { {x: k0[x] for x in ('irqs_step', 'merged', 'stops_dispatch', 'stops', 'irqs', 'irq_sgis')} }")
+            problems.append(f"want irqs_step/merged/stops_dispatch >= 1, got { {x: k0[x] for x in ('irqs_step', 'merged', 'stops_dispatch', 'stops', 'irqs', 'irq_sgis')} } "
+                            f"(groups sent {sent_n}, rounds past each loop's first {past}; "
+                            f"kicks {[x['kicks'] for x in cpus]})")
         if k0['stops'] + k0['merged'] != k0['irqs']:
             problems.append(f"stops {k0['stops']} + merged {k0['merged']} != irqs {k0['irqs']}")
     print(f"d5/step-dispatch-merge: {'FAIL ' + '; '.join(problems) if problems else 'ok'}", flush=True)
@@ -653,11 +685,13 @@ def run_d5_guard(a, host, runtime):
     # taken at the first word after every `eret` (stops_entry = irqs), never in the dispatcher (U7).
     # CPU 0's loop runs on (1000 rounds at a time, 40M at most) until CPU 1 has sent `dm_sgis` IPIs since it began (CPU 1
     # counts them at `sent`): a loop of fixed length ended before CPU 1's thread sent one on a loaded machine (U7).
-    sent, dm_sgis, IPI_GAP = sync_page + 16, 64, 20000
+    # CPU 0 has IF = 0, so a vector sent stays pending and a second one merges into it without a doorbell: CPU 1 sends
+    # vectors 0x20 up, one not sent before each time (224 at most, the loop waits for 64), from CPU 0's `go` on.
+    sent, go, dm_sgis, IPI_GAP = sync_page + 16, sync_page + 24, 64, 20000
     d0_body = ('    cli\n    mov ecx, 0x1b\n    rdmsr\n    or eax, 0xc00\n    wrmsr\n'
                '    mov ecx, 0x80f\n    mov eax, 0x1ff\n    xor edx, edx\n    wrmsr\n'
                f'.wd:\n    cmp qword [{ready_flag:#x}], 0\n    je .wd\n'
-               f'    mov rsi, [{sent:#x}]\n    add rsi, {dm_sgis}\n    xor r9d, r9d\n'
+               f'    mov rsi, [{sent:#x}]\n    add rsi, {dm_sgis}\n    xor r9d, r9d\n    mov qword [{go:#x}], 1\n'
                '    lea rax, [rel .d2a]\n    lea rbx, [rel .d2b]\n    mov ecx, 40000\n.dm:\n    xchg rax, rbx\n    jmp rax\n'
                '.d2a:\n    dec ecx\n    jnz .dm\n    jmp .dmc\n.d2b:\n    dec ecx\n    jnz .dm\n'
                f'.dmc:\n    cmp [{sent:#x}], rsi\n    jae .dmd\n    inc r9\n    cmp r9, 40000\n    jae .dmd\n    mov ecx, 1000\n    jmp .dm\n.dmd:\n'
@@ -665,8 +699,10 @@ def run_d5_guard(a, host, runtime):
     c1_dm = ('    mov ecx, 0x1b\n    rdmsr\n    or eax, 0xc00\n    wrmsr\n'
              '    mov ecx, 0x80f\n    mov eax, 0x1ff\n    xor edx, edx\n    wrmsr\n'
              f'    mov qword [{ready_flag:#x}], 1\n'
+             f'.wg:\n    cmp qword [{go:#x}], 0\n    je .wg\n    mov edi, 0x20\n'
              f'.pl:\n    cmp qword [{done_flag:#x}], 0\n    jne .pd\n'
-             '    mov ecx, 0x830\n    mov eax, 0x45\n    xor edx, edx\n    wrmsr\n'
+             '    cmp edi, 0x100\n    jae .pl\n'
+             '    mov ecx, 0x830\n    mov eax, edi\n    xor edx, edx\n    wrmsr\n    inc edi\n'
              f'    lock inc qword [{sent:#x}]\n'
              f'    mov esi, {IPI_GAP}\n.dl:\n    dec esi\n    jnz .dl\n    jmp .pl\n.pd:\n')
     dm_prog = {

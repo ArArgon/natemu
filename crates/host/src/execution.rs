@@ -1320,6 +1320,11 @@ fn event_word(memory: &Memory, v: usize, field: usize) -> &AtomicU64 {
         cache::EVENTS + v * size_of::<cache::Events>() + field,
     )
 }
+/// Test drivers: vCPU `v`'s event record (IRR, pending word, halted, posts...), each word read atomically.
+#[cfg(feature = "testing")]
+pub fn events_snapshot(memory: &Memory, v: usize) -> [u64; size_of::<cache::Events>() / 8] {
+    std::array::from_fn(|i| event_word(memory, v, 8 * i).load(SeqCst))
+}
 /// `post` value of an NMI (else an interrupt vector, 0..=255).
 pub const NMI: u64 = 256;
 /// `post` value of an INIT (M2 Part 2; test drivers' event sources): sent as a peer's APIC sends it

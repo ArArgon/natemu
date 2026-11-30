@@ -79,10 +79,12 @@ fn tmr_word(v: u64, w: usize) -> &'static AtomicU64 {
 /// Accepts edge-triggered `vector` into vCPU `v`'s IRR (11.8.4): its TMR bit cleared, then the IRR bit set (the host's
 /// `post` order). Every resident source is edge-triggered (LVT timer and error, IPIs: the trigger of a fixed IPI is
 /// ignored, 11.6.1), so a vector last accepted level-triggered must not keep TMR = 1 (its EOI would broadcast).
-fn accept_edge(v: u64, vector: u64) {
+/// Whether the IRR bit was clear before: a vector already pending merges into the one in the IRR (11.8.4), and nothing
+/// the target could take has changed.
+fn accept_edge(v: u64, vector: u64) -> bool {
     let (w, bit) = (vector as usize / 64, 1 << (vector % 64));
     tmr_word(v, w).fetch_and(!bit, SeqCst);
-    irr_word(v, w).fetch_or(bit, SeqCst);
+    irr_word(v, w).fetch_or(bit, SeqCst) & bit == 0
 }
 fn word_of(v: u64) -> u64 {
     event_word(v, core::mem::offset_of!(Events, apic)).load(SeqCst)
@@ -739,9 +741,13 @@ fn send(s: &mut State, icr: u64, x2apic: bool) {
             let accepting = (0..s.vcpus)
                 .filter(|&t| targets >> t & 1 != 0 && word_of(t) & apic::SW_ENABLED != 0);
             // Lowest priority: the lowest-numbered member of the set (the arbitration is model specific, 11.6.2.4).
+            // A vector the target has pending already merges into it (11.8.4): no post and no doorbell, as the sender
+            // that set the bit posts and rings. (Each doorbell stops the target: back-to-back IPIs of one vector to a
+            // vCPU with IF = 0 stopped it at every block entry, faster than it stepped one, U7.)
             for t in accepting.take(if mode == icr::LOWEST { 1 } else { 64 }) {
-                accept_edge(t, vector);
-                ring(t);
+                if accept_edge(t, vector) {
+                    ring(t);
+                }
             }
         }
         icr::NMI => {

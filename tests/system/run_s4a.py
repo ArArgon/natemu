@@ -73,7 +73,10 @@ def _run_raw(host, runtime, fexc, text, work, extra=(), env=None, timeout=180):
 def _run_checked(host, runtime, fexc, text, work, ends, extra=(), env=None, timeout=180):
     rc, out, err = _run_raw(host, runtime, fexc, text, work, extra=extra, env=env, timeout=timeout)
     if rc or not out:
-        return None, err, [f'driver exit {rc}: {err[-400:]}']
+        # (The whole of it in the case's folder: an S3b wait's message gives every vCPU's events and the barrier.)
+        pathlib.Path(work).mkdir(parents=True, exist_ok=True)
+        (pathlib.Path(work) / 'driver.stderr').write_text(err or '')
+        return None, err, [f'driver exit {rc}: {err[-400:]} (all of it: {pathlib.Path(work) / "driver.stderr"})']
     cpus = out.get('cpus') or [out]
     problems = []
     for v, c in enumerate(cpus):

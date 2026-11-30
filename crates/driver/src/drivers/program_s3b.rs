@@ -152,10 +152,19 @@ fn wait_until(
             let states: Vec<String> = (0..backing.vcpus())
                 .map(|v| {
                     let st: State = backing.vcpu(v).read_record(exec::STATE_OFFSET);
-                    format!("v{v} stop={} rip={:#x}", st.stop, st.cpu.rip)
+                    let ev = execution::events_snapshot(backing.memory(), v);
+                    let c: cache::Control = backing.vcpu(v).read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
+                    format!(
+                        "v{v} stop={} rip={:#x} rflags={:#x} events={ev:x?} irqs={} sgis_in={} sgis_out={} halts={}",
+                        st.stop, st.cpu.rip, st.cpu.rflags, c.irqs, c.irq_sgis, c.sgis, st.halts
+                    )
                 })
                 .collect();
-            return Err(format!("VM ended while waiting for S3b condition ({})", states.join("; ")));
+            return Err(format!(
+                "VM ended while waiting for S3b condition ({}; barrier {:?})",
+                states.join("; "),
+                backing.store_barrier_snapshot()
+            ));
         }
         if start.elapsed() >= limit {
             return Err("timed out waiting for S3b condition".into());
