@@ -43,9 +43,10 @@ evictions on some vCPU (the driver's per-vCPU `evictions`): the full-pool reset 
 (`boot-startup-small-pool`, N = 285, the least a launch may set; busybox alone never fills it).
 `--regions N` (with `startup`; 2 to 4): each vCPU's code area is a row of N regions (boot-linux's `--code-cache` above one
 region's worth; shared-code plan chunk 2) of which each takes only REGION_CAP bytes of code (the host's test hook
-NATEMU_REGION_CAP), so the boot's code fills region 0 and goes on in the later ones, flushing when the row is full. Each
-boot must then also show, on the BSP, code placed in the row's last region (the driver's `k1.peak[0]`, the highest fill
-point, a code-area offset: at least N - 1 regions' 128 MiB) and at least one flush of the row beside the driver's first:
+NATEMU_REGION_CAP; in store mode the store has exactly N regions, `--shared-code`, of REGION_CAP each,
+NATEMU_STORE_REGION_CAP), so the boot's code fills region 0 and goes on in the later ones, flushing when the row is full. Each
+boot must then also show, on the BSP, code placed in the row's last region (the driver's `k1.peak[0]`, the active
+allocator's highest fill point across reclamations, a code-area offset: at least N - 1 regions' 128 MiB) and at least one flush of the row beside the driver's first:
 a real SMP boot runs its dispatcher, probes and linker through the regions' head aliases (`boot-startup-regions`, N = 2:
 a head branch that left the last region for one above would fault, where with more regions it lands on the head again
 from an odd region).
@@ -250,6 +251,7 @@ def startup_judge(n, mailbox, rep, fields):
 
 REGION_BYTES = 128 << 20          # natemu_abi::execution::cache::REGION_BYTES
 REGION_CAP = 4 << 20              # code bytes a region takes under `--regions` (NATEMU_REGION_CAP)
+STORE_CHUNK_BYTES = 256 << 10      # natemu_abi::execution::cache::store::CHUNK_BYTES (NATEMU_STORE_REGION_CAP counts them)
 
 
 def startup(a, n, mailbox):
@@ -271,11 +273,15 @@ def startup(a, n, mailbox):
            '--vcpus', str(n), '--serial', serial, *([] if mailbox else ['--no-mailbox']),
            *(['--shadow-pool-pages', str(pool)] if pool else []),
            # (More than N - 1 regions' worth of code and less than N's.)
-           *(['--code-cache', str((a.regions - 1) * REGION_BYTES + (64 << 20))] if a.regions else [])]
+           *(['--code-cache', str((a.regions - 1) * REGION_BYTES + (64 << 20))] if a.regions else []),
+           # (The store, where code is placed: exactly N regions of 126 MiB, each taking REGION_CAP of code.)
+           *(['--shared-code', str(a.regions * 126)] if a.regions else [])]
     env = dict(os.environ)
     env.pop('NATEMU_REGION_CAP', None)
+    env.pop('NATEMU_STORE_REGION_CAP', None)
     if a.regions:
         env['NATEMU_REGION_CAP'] = str(REGION_CAP)
+        env['NATEMU_STORE_REGION_CAP'] = str(REGION_CAP // STORE_CHUNK_BYTES)
     t0 = time.monotonic()
     try:
         r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, timeout=a.timeout, env=env)

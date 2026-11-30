@@ -717,7 +717,9 @@ pub fn reset() {
     unsafe { (*lookup_area::<Block>(area::TAIL_RECORD)).flags = 0 };
     let (old_blocks, had_store_work, now) = {
         let c = control();
-        for (p, used) in c.peak.iter_mut().zip([c.code_used, c.meta_used, c.blocks]) {
+        // (Code: the active allocator's cursor, the store's in store mode, so the peak spans its reclamations.)
+        let code_used = if c.store_regions != 0 { c.store_code_used } else { c.code_used };
+        for (p, used) in c.peak.iter_mut().zip([code_used, c.meta_used, c.blocks]) {
             *p = (*p).max(used);
         }
         let old_blocks = c.blocks;

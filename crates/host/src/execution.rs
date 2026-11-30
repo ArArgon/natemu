@@ -2074,8 +2074,9 @@ impl K1 {
             full: c.full,
             segments: c.seg.stats,
             used: [c.code_used, c.meta_used, c.blocks],
+            // (The active code allocator's high-water mark across reclamations: the store's in store mode.)
             peak: [
-                c.peak[0].max(c.code_used),
+                c.peak[0].max(if c.store_regions != 0 { c.store_code_used } else { c.code_used }),
                 c.peak[1].max(c.meta_used),
                 c.peak[2].max(c.blocks),
             ],
@@ -7515,7 +7516,7 @@ mod tests {
             c.meta_used,
             c.blocks,
             [
-                c.peak[0].max(c.code_used),
+                c.peak[0].max(if c.store_regions != 0 { c.store_code_used } else { c.code_used }),
                 c.peak[1].max(c.meta_used),
                 c.peak[2].max(c.blocks)
             ],
