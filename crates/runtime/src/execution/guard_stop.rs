@@ -67,7 +67,7 @@ pub(super) fn entry(s: &mut State, _f: &mut NativeFrame, code_id: Option<u32>) -
         {
             fail(s, 15, u64::from(GUARDED), u64::from(owner_block.flags));
         }
-        // (The guard as this vCPU executes it: the store's code in store mode, through its writable alias.)
+        // (The guard as this vCPU executes it: the store's code, through its writable alias.)
         let pc = cache::block_guard_entry(owner_block);
         let offset = pc - cache::exec_code_va();
         let original = cache::word(offset);

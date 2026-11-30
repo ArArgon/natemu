@@ -128,9 +128,9 @@ class Switches(unittest.TestCase):
 
     def test_counters_between_two_snapc_lines(self):
         per = len(rd.SNAP_COUNTERS) + 2
-        sc = [(0, [0] * per * 2), (100, [5, 0, 0, 1, 2, 3, 7, 8] + [1, 0, 0, 0, 0, 0, 0, 0]), (200, [9, 0, 0, 1, 2, 4, 7, 8] * 2)]
+        sc = [(0, [0] * per * 2), (100, [5, 0, 0, 1, 7, 8] + [1, 0, 0, 2, 0, 0]), (200, [9, 0, 0, 1, 7, 8] * 2)]
         c, entries = rd.counts_between(sc, 0, 100, 2)
-        self.assertEqual((c['cr3_loads'], c['relinked'], entries), (6, 3, [7, 8]))
+        self.assertEqual((c['cr3_loads'], c['page_faults'], entries), (6, 3, [7, 8]))
         c, _ = rd.counts_between(sc, 100, 200, 2)
         self.assertEqual(c['cr3_loads'], 12)
         self.assertIsNone(rd.counts_between(sc, 150, 160, 2))

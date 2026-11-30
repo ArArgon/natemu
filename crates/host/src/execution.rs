@@ -6829,8 +6829,8 @@ mod tests {
         for k in ["page_fault_scanned", "scanned_instances", "scanned_stale", "chain_dropped", "relisted", "ctr_el0", "barrier_epoch", "barrier_requests", "barrier_joins"] {
             assert_eq!(now.as_object_mut().unwrap().remove(k), Some(serde_json::json!(0)), "{k}");
         }
-        // (And the regions' record: no row, no fill point, no far link.)
-        assert_eq!(now.as_object_mut().unwrap().remove("regions"), Some(serde_json::json!([0, 0, 0])));
+        // (And the regions' record: no store regions, no fill point.)
+        assert_eq!(now.as_object_mut().unwrap().remove("regions"), Some(serde_json::json!([0, 0])));
         // (And the store's: no regions, the test hook's counts zero.)
         assert_eq!(now.as_object_mut().unwrap().remove("store"), Some(serde_json::json!([0, 0, 0, 0])));
         assert_eq!(empty, now);

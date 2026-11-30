@@ -933,7 +933,7 @@ pub fn select_l1(context: u64) {
     };
     control().l1_table = t as u64;
 }
-/// The guest-physical pages of `source_gpa` that hold `L1_ARENA` items for an L1 entry (store mode): each distinct one
+/// The guest-physical pages of `source_gpa` that hold `L1_ARENA` items for an L1 entry: each distinct one
 /// below the VM's page count.
 fn arena_pages(source_gpa: [u64; 2], pages_cap: usize) -> [Option<usize>; 2] {
     let page = |g: u64| (g != u64::MAX && ((g >> 12) as usize) < pages_cap).then_some((g >> 12) as usize);
@@ -3612,7 +3612,7 @@ fn run_tested(code: &Block) -> bool {
         && code.flags & (SYSTEM | STEP) == 0
         && natemu_abi::execution::run_test_end(|o| word(u64::from(code.code) + o), u64::from(code.code_size)).is_some()
 }
-/// Store-mode S4a `STOP_TEST_FLUSH` handoff: record retired `origin` before `finish_invalidations` / `flush`.
+/// S4a `STOP_TEST_FLUSH` handoff: record retired `origin` before `finish_invalidations` / `flush`.
 pub(crate) fn publish_test_retired_origin(origin: &Block) {
     let h = store_header();
     unsafe {

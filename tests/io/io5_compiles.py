@@ -13,7 +13,7 @@ import collections, json
 
 d = pathlib.Path(sys.argv[1])
 BUCKETS = ('start guest host halted mailbox link miss division helper stop irq abort place system tlb delivery revalidate '
-           'shadow fetch shootdown lookup patch enter l1 enter_copy reuse pool relink').split()
+           'shadow fetch shootdown lookup patch enter l1 enter_copy reuse pool').split()
 steps = []
 for line in (d / 'markers-use.tsv').read_text().splitlines():
     t, text = line.split('\t'); m = text.split()

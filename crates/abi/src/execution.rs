@@ -7805,7 +7805,8 @@ mod tests {
         assert_eq!(store::MAX_SYSTEM_CHUNKS, 16 * 2 * (store::CHUNKS_PER_REGION as usize));
         assert_eq!(core::mem::size_of::<cache::Block>() % 16, 0);
         assert_eq!(core::mem::align_of::<cache::Block>(), 16);
-        assert_eq!(cache::LOOKUP_BYTES, 128 * 1024 * 1024);
+        // (72 MiB: the lookup area lost the zero-store table, the block index and the private page generations in U1.)
+        assert_eq!(cache::LOOKUP_BYTES, 72 * 1024 * 1024);
         let worst_block_rec = core::mem::size_of::<cache::Block>()
             + crate::execution::STAGING_BYTES
             + 4 * (cache::MAX_RELOCS as usize)

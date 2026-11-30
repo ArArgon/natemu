@@ -44,7 +44,7 @@ import argparse, json, math, re, statistics, subprocess
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 NAME = 'coldtrip'
 BUCKETS = ('start guest host halted mailbox link miss division helper stop irq abort place system tlb delivery revalidate '
-           'shadow fetch shootdown lookup patch enter l1 enter_copy reuse pool relink').split()   # natemu_abi::execution::perf::NAMES
+           'shadow fetch shootdown lookup patch enter l1 enter_copy reuse pool').split()   # natemu_abi::execution::perf::NAMES
 GUEST, HALTED = BUCKETS.index('guest'), BUCKETS.index('halted')
 IDLE = 0.8                      # a snapshot interval is halted when `halted` took at least this share of it
 EARLY_NS = 30_000_000           # how much earlier than its phase a stretch may start (host work merged in)

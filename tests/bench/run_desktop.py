@@ -490,8 +490,8 @@ def snaps(perf):
     return out
 
 
-SNAP_COUNTERS = ('cr3_loads', 'global_flushes', 'invlpgs', 'page_faults', 'suspended', 'relinked')   # = host SNAP_COUNTERS
-SWITCH_BUCKETS = ('tlb', 'relink', 'link', 'abort', 'shadow', 'revalidate')
+SNAP_COUNTERS = ('cr3_loads', 'global_flushes', 'invlpgs', 'page_faults')   # = host SNAP_COUNTERS
+SWITCH_BUCKETS = ('tlb', 'link', 'abort', 'shadow', 'revalidate')
 
 
 def snapc(perf):

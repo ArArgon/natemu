@@ -346,7 +346,7 @@ fn handle_store_full(s: &mut State, full_retries: &mut u32, preclaim: u8) -> boo
     false
 }
 /// A lookup's epoch lost to a reclamation (`ReuseOutcome::Flushed`: a pooled answer's validation or a copy saw the
-/// generation change): in store mode it counts against [`handle_store_full`]'s per-instruction budget, so the first is
+/// generation change): it counts against [`handle_store_full`]'s per-instruction budget, so the first is
 /// retried and the next takes the step slot (`false`).
 fn lost_epoch(full_retries: &mut u32) -> bool {
     let c = cache::control();
