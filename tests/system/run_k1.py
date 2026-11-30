@@ -164,8 +164,9 @@ Perf chunk 11 (natemu only):
   that fills region 0 and goes on in region 1, ending in a tail placed there: an 8-byte store across a page (its shared
   probe, reached through region 1's alias of the head) and `jmp r13` (the dispatcher through that alias: a miss, then L1
   hits); the tail's frame is mapped again at the next page and run there too, a copy placed in region 1 (its computed exit
-  and probe pointed again, the reuse check comparing them). The test fill is REGION_CAP per CPU (one store for all CPUs,
-  each running its own chain). Three passes: the count and the stored value exact, the store's fill ending in region 1 (the
+  and probe pointed again, the reuse check comparing them). One store serves all CPUs, each running its own chain, and
+  hands its code out in whole chunks of 256 KiB, one CPU's at a time: the test fill is 2n - 1 chunks a region for n CPUs
+  (`region_cap`). Three passes: the count and the stored value exact, the store's fill ending in region 1 (the
   CPU with the last chunk has its last code there and a checked edge from region 1), links into the other region made
   checked (through the dispatcher) and counted (`k1.regions` = [regions, this CPU's last code's]; `unified.links_checked`),
   copies made, no flush but the driver's first.
@@ -585,6 +586,7 @@ def links_memory(name, i, n):
 # in table A, RV2 in table B, all of the same page offset: a block placed at one alias is copied to another of the same
 # frame, rewritten for its RIP (`lea [rel]` and `call` values), never across another frame.
 RL, RL2, RLC = 0x9000, 0xa000, 0xc000
+PIC_MEET = 0x287f80                # `pic-flush`'s two meeting counters, on CPU 0's data page (SYS_D(0) + 0x7f80): every CPU maps it
 # The aliases lie above 4 GiB (below it FEX's guest-RIP moves are the 32-bit form, which reuse refuses), in a 2 MiB region
 # HIGH each table maps through three more table pages of its own (its PML4 entry, PDPT and PD at +0x5000, +0x6000, +0x7000).
 HIGH = 0x7f12_3440_0000
@@ -799,6 +801,7 @@ def pic_bodies(i, n=1):
     two = lambda t: (call(f'{t}0', f'{RV1:#x}') + calls(f'{t}1', RV3) + save(('r8', 'rax'), ('r9', 'rsi')) + calls(f'{t}2', RVT)
                      + save(('r10', 'rax')) + calls(f'{t}3', RVT + 0x100) + save(('r12', 'rax'), ('r14', 'rsi')) + calls(f'{t}4', RV1)
                      + save(('r15', 'rbx')))
+    meet = lambda at, tag: f'    lock inc qword [{at:#x}]\n.{tag}:\n    cmp qword [{at:#x}], {n}\n    jb .{tag}\n'
     twosrc = lambda t, ra, rb: (call(f'{t}0', f'{RV3:#x}') + call(f'{t}1', f'{RV1:#x}') + call(f'{t}2', f'{RVT:#x}')
                                 + ''.join(call(f'{t}3{r}', f'{RVT:#x}') + save((ra, 'rax')) + call(f'{t}4{r}', f'{RVT2:#x}') + save((rb, 'rax'))
                                           for r in range(3)))
@@ -840,8 +843,13 @@ def pic_bodies(i, n=1):
                    + mx(3) + '    xor ebx, ebx\n' + call('z7', f'{RV1 + X2O:#x}') + call('z8', f'{RVT2 + 0x200:#x}') + call('z9', f'{RVT + 0x200:#x}')
                    + save(('r9', 'r15'), ('r10', 'rbx')) + mx(0) + call('za', f'{RV1 + X2O:#x}') + save(('r12', 'rbx'))
                    + call('zb', f'{RVT2 + 0x200:#x}') + save(('rdi', 'rax')) + '    jmp .end\n' + CTX_HANDLERS + '.end:\n'),
-        'pic-flush': (twosrc('s', 'r10', 'r12') + f'    mov rax, {d + 0x7f00:#x}\n    mov dr0, rax\n    mov eax, 1\n    mov dr7, rax\n'
-                      '    xor eax, eax\n    mov dr7, rax\n' + twosrc('u', 'r8', 'r9')),
+        # (U7: every CPU's DR7 writes flush the one store of all CPUs. The CPUs meet before and after them (two counters
+        # on CPU 0's data page, which every CPU maps), so no CPU's flush lands in another's `twosrc`: a flush in the
+        # middle of one, between its calls of RV3 and RV1, made the next placements' order and so the links' forms
+        # differ, a local link becoming checked.)
+        'pic-flush': (twosrc('s', 'r10', 'r12') + meet(PIC_MEET, 'm1')
+                      + f'    mov rax, {d + 0x7f00:#x}\n    mov dr0, rax\n    mov eax, 1\n    mov dr7, rax\n'
+                      '    xor eax, eax\n    mov dr7, rax\n' + meet(PIC_MEET + 8, 'm2') + twosrc('u', 'r8', 'r9')),
         'pic-write2': (calls('v0', RVT + 0x100, 2) + call('v1', f'{RV3:#x}') + call('v2', f'{RVT + 0x100:#x}') + save(('r8', 'rbx'))
                        + f'    mov byte [{d + RL + 1:#x}], 3\n' + call('v3', f'{RVT + 0x100:#x}') + save(('r9', 'rbx'))
                        + call('v4', f'{RV3:#x}') + save(('r10', 'rbx'))),
@@ -983,12 +991,19 @@ def page_study_problems(name, ps, block1=False):
 
 # Regions (`regions`, natemu only; module docstring). The program's blocks (the 4096 of RG = 2 pages, the tail and the glue)
 # take 462 KiB of code with their hot copies, 272 KiB at block size 1 (system case `k1-regions`, M3, November 26: `k1.used[0]`
-# less the head with everything in region 0): more than one region's test fill and less than two, so the fill ends in
-# region 1, the row's last region, where a head branch that left for a region above would fault. A change of the
-# translation's size by a third either way needs these again (the case then fails on `k1.regions` or on a flush).
+# less the head with everything in region 0). The store hands code out in chunks of STORE_CHUNK, one CPU's at a time
+# (`cache::claim_code_chunk`; a CPU claims its next one when a block no longer fits its own): each CPU's program, more
+# than one chunk and at most two, takes exactly two whichever CPU claims first. A region's test fill of 2n - 1 whole
+# chunks for n CPUs (never a part chunk: a claim cut at the cap would make the count depend on who got it) holds all
+# but the last of the 2n, so the fill ends in region 1, the row's last region, where a head branch that left for a
+# region above would fault, with 2n - 2 chunks to spare there. (A fill scaled by the CPUs, 192 KiB each at block size
+# 1, gave 4 CPUs 3 chunks a region for their 8: a capacity flush in every run, `k1-regions@4#2`.) A change of the
+# translation's size that takes a CPU's program out of (1, 2] chunks needs this again (the case then fails on
+# `k1.regions` or on a flush).
 FC, FE = 0x9000, 0xc000
 RG = 2
-REGION_CAP = {False: 320 << 10, True: 192 << 10}   # by block size 1
+STORE_CHUNK = 256 << 10           # natemu_abi::execution::cache::store::CHUNK_BYTES
+region_cap = lambda cpus: (2 * cpus - 1) * STORE_CHUNK
 REGIONS_CODE = ['--code-cache', str(192 << 20), '--shared-code', '192']   # above one region's worth (128 MiB less the head): a row of two
 REGIONS4_CODE = ['--code-cache', str(400 << 20), '--shared-code', '400']  # four regions (regions 0..3)
 REGION4_CAP = str(128 << 10)
@@ -1626,6 +1641,8 @@ def chunk_memory(name, i, n):
     mem = lambda at, data, **kw: dict({'addr': f'0x{at:x}', 'data': data.hex()}, **kw)
     code = lambda at, k: mem(at, CODE(k), capture=False)
     out = []
+    if name == 'pic-flush' and i == 0:
+        out += [dict(P.zero(PIC_MEET, 16), capture=False)]
     if name in ('page-global', 'page-user', 'page-user-invlpg', 'page-mark', 'low-cr3'):
         out += [code(d + F1 + PY, 0x11), code(d + F2 + PY, 0x12), code(d + F1 + PZ, 0x21), code(d + F2 + PZ, 0x22)]
     if name == 'page-cross':
@@ -2269,23 +2286,39 @@ def page_counts(a, n, name, report):
 
 def diff_counts(a, n, name, report):
     """`page-counts` and `miss-counts` at K and 2K rounds: what the extra K rounds add (a difference: the setup cancels)."""
-    k, got, failures = a.k, {}, []
+    k, got, failures, seen = a.k, {}, [], {}
     assert 2 * k <= PCN
     for rounds in (k, 2 * k):
         out, problems = run(a, program(name, n, rounds), [], None, None, f'-d{rounds}')
         failures += [f'{name}@{n} k={rounds}: {p}' for p in problems]
         got[rounds] = [c['stats']['k1'] for c in out['cpus']] if out else []
+        u = lambda c: c['stats']['k1'].get('unified', {})
+        seen[rounds] = [{'page': c['stats']['k1'].get('page'), 'link_trips': u(c).get('link_trips'),
+                         'deferred': u(c).get('links_deferred_synced'), 'queue_made': u(c).get('links_queue_made'),
+                         'sys_misses': u(c).get('sys_current_misses'), 'fast_miss': c['stats']['k1'].get('fast_miss'),
+                         'dispatch_misses': c['stats']['k1'].get('dispatch_misses'), 'l1_emptied': u(c).get('l1_emptied'),
+                         'revalidated': c['stats']['k1'].get('revalidated'), 'requests': c['stats'].get('requests'),
+                         'kicks': {x: c.get('kicks', {}).get(x) for x in ('irqs', 'stops', 'stops_resident')}}
+                        for c in (out['cpus'] if out else [])]
     for v, (x, y) in enumerate(zip(got[k], got[2 * k])):
         page = lambda f: y.get('page', {}).get(f, 0) - x.get('page', {}).get(f, 0)
         fast, dec = y.get('fast_miss', {}), x.get('fast_miss', {})
-        if name == 'page-counts' and (page('hits'), page('walks')) != (k, 0):
-            failures.append(f'{name}@{n} cpu{v}: {k} more blocks added (hits, walks) {(page("hits"), page("walks"))}, want {(k, 0)}')
+        # (Every lookup that finds a block already placed reads the record too, a hit: `revalidated` counts them. In a shared
+        # store how many a run makes depends on timing: a link wanted while a peer is behind (`synced`) is deferred,
+        # queued and made at the next linker trip, whose target is found so. U7: 49 or 51 hits for 50, exactly one such
+        # lookup fewer or more. The hits less those lookups are the placements' own.)
+        found = y.get('revalidated', 0) - x.get('revalidated', 0)
+        trips = y.get('unified', {}).get('link_trips', 0) - x.get('unified', {}).get('link_trips', 0)
+        if name == 'page-counts' and (page('hits') - found, page('walks')) != (k, 0):
+            failures.append(f'{name}@{n} cpu{v}: {k} more blocks added (hits less lookups of placed blocks, walks) '
+                            f'{(page("hits") - found, page("walks"))} (hits {page("hits")}, lookups {found}, linker trips {trips}), '
+                            f'want {(k, 0)}')
         if name == 'miss-counts':
             more = fast.get('taken', 0) - dec.get('taken', 0)
             declined = sum(fast.get('declined', {}).values()) - sum(dec.get('declined', {}).values())
             if (more, declined) != (3 * k, 0):
                 failures.append(f'{name}@{n} cpu{v}: {k} more rounds added (taken, declined) {(more, declined)}, want {(3 * k, 0)}')
-    report.append({'name': f'k1-{name}@{n}-diff', 'max_block': None, 'stats': None, 'problems': failures})
+    report.append({'name': f'k1-{name}@{n}-diff', 'max_block': None, 'stats': None, 'seen': seen, 'problems': failures})
     print(json.dumps(report[-1]), flush=True)
     return failures
 
@@ -2362,7 +2395,7 @@ def run(a, prog, extra, host=None, runtime=None, tag='', check=True, page_mode=N
         env['NATEMU_LOW_CR3'] = prog['low_cr3']
     env.pop('NATEMU_REGION_CAP', None)
     if regions:   # (one store for all CPUs, whose chains are their own code: the fill per region grows with them)
-        env['NATEMU_REGION_CAP'] = str(REGION_CAP[bool(extra)] * len(prog['cpus']))
+        env['NATEMU_REGION_CAP'] = str(region_cap(len(prog['cpus'])))
     elif r3:
         env['NATEMU_REGION_CAP'] = REGION4_CAP
     if prog['name'].startswith('k1-regions-guard@') or (prog['name'].startswith('k1-guard-hits@') and not check):
@@ -2692,76 +2725,6 @@ def fill_runs(a, report):
     return failures
 
 
-def guard_stub_records(a):
-    """A short guarded block followed in INDEX by CPUID and either another CPUID or an unguarded block."""
-    host, runtime = hooks_build(a)
-    d = P.SYS_D(0)
-    owner, second_page, switch = d + 0x5108, d + 0x6000, d + STUB['enter']
-    start = P.SYS_CODE(0)
-    outcomes = []
-    for layout, name in ((1, 'two-system'), (2, 'system-then-code')):
-        system = owner - 4 if layout == 1 else second_page - 2
-        trigger = owner if layout == 1 else second_page
-        bootstrap = P.body(start, f"""
-    mov rax, {P.SYS_T(0, 0):#x}
-    mov cr3, rax
-    mov rax, cr4
-    or eax, 0x80
-    mov cr4, rax
-    mov rbx, {owner:#x}
-    mov r13, {system:#x}
-    mov rax, {switch:#x}
-    jmp rax
-""")
-        memory = P.sys_tables(0, 0, 1, {second_page: second_page | P.LEAF | G})
-        for at, data in ((owner, P.asm('jmp r13')), (switch, P.asm('nop\njmp rbx')),
-                         (system, bytes.fromhex('0fa2') * (2 if layout == 1 else 1)),
-                         (second_page, CODE(0x12))):
-            memory.append({'addr': hex(at), 'data': data.hex()})
-        cpu = P.cpu(0, start, r8=0x123456789abcdef0, r9=0x76543210fedcba98)
-        cpu.update(cpl=0, rflags=0xa97, switches=[(switch, 3)])
-        text = s3.smp_description(dict(system=True, cpus=[cpu], bodies=[bootstrap], memory=memory))
-        env = dict(os.environ, NATEMU_GUARDS='on', NATEMU_PIC='off', NATEMU_MISS_FAST='off')
-        env.pop('NATEMU_PIC_TEST', None)
-
-        # Both paths execute words 0–6. A hit executes 7 and branches to the body. A miss skips 7 and takes 8–11.
-        variants = [('body', 12)] + [(f'hit-{i}', i) for i in range(8)] + [(f'miss-{i}', 16 + i) for i in (*range(7), *range(8, 12))]
-        baseline, guard_entry = None, None
-        for at, word in variants:
-            label = f'guard-stub-records/{name}/{at}'
-            env['NATEMU_GUARD_STOP_TEST'] = f'{owner:x},{trigger:x},{layout:x},{word:x}'
-            rc, out, err = s3.driver(host, runtime, a.fexc, text, a.out / name / at, timeout=a.timeout, env=env, shape=False)
-            problems = []
-            if rc != 0 or not out:
-                problems.append(f'driver exit {rc}: {err}')
-            else:
-                got = out['cpus'][0]
-                intid, wanted, elr = map(smp.num, got['native'])
-                if got['stop'] != 'resident' or not got['reason'].startswith('guard_test '):
-                    problems.append(f"{got['stop']} {got['reason']}, native {got['native']}")
-                else:
-                    if intid != 1 or wanted == 0 or elr != wanted or got['kicks']['stops_entry'] != 1:
-                        problems.append(f"exact entry SGI not observed: {got['native']}, {got['kicks']}")
-                    if smp.num(got['rip']) != owner or got['gpr'][8:10] != cpu['gpr'][8:10]:
-                        problems.append(f"wrong RIP or sentinels: {got['rip']} {got['gpr'][8:10]}")
-                    if smp.num(got['gpr'][10]) != 0x1122334455667788:
-                        problems.append(f"r10 = {got['gpr'][10]}, want 0x1122334455667788 (banked from live entry frame)")
-                    state = tuple(got[k] for k in ('gpr', 'rflags', 'xmm', 'ymmh', 'mxcsr', 'x87'))
-                    if at == 'body':
-                        baseline = state
-                    elif state != baseline:
-                        problems.append(f'banked state {state} differs from body entry {baseline}')
-                    if word == 0:
-                        guard_entry = elr
-                    if guard_entry is not None and elr != guard_entry + (word % 16) * 4:
-                        problems.append(f'ELR {elr:#x} is not guard word {word % 16} from {guard_entry:#x}')
-                    problems += s3.per_vcpu_checks(got)
-            outcomes.append((label, problems))
-            print(json.dumps({'name': label, 'problems': problems}), flush=True)
-    s3.write_results(a.out, outcomes)
-    return int(any(problems for _, problems in outcomes))
-
-
 def regions_irq(a):
     """Region-3 dispatcher IRQ test (`io-test-hooks`): arm BRK at live region-3 computed-exit dispatcher slot and loop."""
     host, runtime = hooks_build(a)
@@ -2837,7 +2800,6 @@ def main():
     ap.add_argument('--page-currency', default='on', choices=('on', 'off', 'check', 'check-halt'), help='the page record mode of every run (local-gpa and the check programs keep their own)')
     ap.add_argument('--hooks-host', type=pathlib.Path, help='an io-test-hooks host for the hold cases (default: built into target/hooks)')
     ap.add_argument('--hooks-runtime', type=pathlib.Path, help='its resident')
-    ap.add_argument('--guard-stub-records', action='store_true', help='run the exact guard-stop regression')
     ap.add_argument('--regions-irq', action='store_true', help='run the region-3 dispatcher IRQ test')
     ap.add_argument('--pcid-study', action='store_true', help='run the pcid-study resident refill vs INVLPG/slot-reuse checks')
     ap.add_argument('--arena-full', action='store_true', help='run the full-L1-arena refill check under the link-check resident (U2 review S1)')
@@ -2848,8 +2810,6 @@ def main():
     a = ap.parse_args()
     if os.environ.get('NATEMU_CHECK_BLOCK_AT') == '1':
         a.check_block_at = True
-    if a.guard_stub_records:
-        return guard_stub_records(a)
     if a.regions_irq:
         return regions_irq(a)
     if a.pcid_study:

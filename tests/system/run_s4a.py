@@ -677,8 +677,15 @@ lh2: pause
         g0 = [smp.num(x) for x in out['cpus'][0]['gpr']]
         if (g0[12], g0[13], g0[14]) != (0x11111111, 0x11111111, 0x22222222):
             probs.append(f'r12/r13/r14={(hex(g0[12]), hex(g0[13]), hex(g0[14]))}')
-        if out['cpus'][0]['stats']['k1']['barrier_requests'] < 1:
-            probs.append(f"barrier_requests={out['cpus'][0]['stats']['k1']['barrier_requests']}, want >= 1")
+        # The roll latches `gen_wrapped`, and the first vCPU to look then asks the VM's flush barrier: CPU 0 at its next
+        # fetch of the page, or CPU 1 at any drain (`drain_pending_with_rollover`) if it is in its resident first, when
+        # CPU 0 joins (U7: CPU 0's own request alone was 0 under load). A request by either (the driver's flush at the start
+        # is the host's, no vCPU's request; the barrier stops every vCPU).
+        k1s = [c['stats']['k1'] for c in out['cpus']]
+        asked, joined = [k['barrier_requests'] for k in k1s], [k['barrier_joins'] for k in k1s]
+        print(f'store-gen-rolled-dma: barrier_requests {asked}, barrier_joins {joined}', flush=True)
+        if sum(asked) < 1:
+            probs.append(f"barrier_requests={asked} (barrier_joins={joined}), want a request by a vCPU")
     record('store-gen-rolled-dma', probs)
 
     # 10. Linker `PAGES`-only race (`linker-pages-race`).

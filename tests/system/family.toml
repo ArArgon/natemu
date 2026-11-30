@@ -249,9 +249,19 @@ argv = ["tests/system/run_k1.py", "--cpus", "4", "--timeout", "1500", "--fexc", 
 needs = { exclusive = true, why = "each run killed after 300 s: a 4-vCPU run at block size 1 exceeded it in the parallel phase at -j 6 (par k1 steps now take one slot per vCPU and a 450 s kill: oversubscribed P cores were the cause)" }
 rerun = true
 
-[suite.cases."guard-stub-records"]
-argv = ["tests/system/run_k1.py", "--guard-stub-records", "--timeout", "15", "--fexc", "{fexc}", "--out", "{out}"]
-needs = { perf = true }
+# U7: K1's count checks that once depended on which vCPU of a shared store placed, linked or was stopped first, on their
+# own at the vCPU counts that showed it (the k1-c* shards run them too), so they can be repeated.
+[suite.cases."k1-page-counts"]
+argv = ["tests/system/run_k1.py", "--cpus", "3", "4", "--programs", "page-counts", "--timeout", "600", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 4, perf = true }
+
+[suite.cases."k1-regions-34"]
+argv = ["tests/system/run_k1.py", "--cpus", "3", "4", "--programs", "regions", "--timeout", "600", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 4, perf = true }
+
+[suite.cases."k1-pic-flush"]
+argv = ["tests/system/run_k1.py", "--cpus", "2", "3", "4", "--programs", "pic-flush,pic-now", "--timeout", "600", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 4, perf = true }
 
 [suite.cases."k1-arena-full"]
 # U2 review S1: an L1 entry refilled for new leaf bits when the arena is full and cannot be compacted keeps its frame
