@@ -586,10 +586,11 @@ pub fn template_match<'a>(
     }
 }
 
-/// Queries `table` for a `TRANSLATION` at `(rip, gpa0, context)` (filed under the frame's key, [`fkeys::hash`]: it
-/// runs at any address of its frames), then asks whether `hint` is a `RELOCATABLE` template of the key (U7: an
-/// absolute record is filed under its own address, [`fkeys::hash_at`], so no probe meets one at another address; the
-/// caller remembers one a frame key, `cache::hint`). Returns the winning `record_id` after re-verifying any fallback
+/// Queries `table` for a `TRANSLATION` or the frame key's `RELOCATABLE` template at `(rip, gpa0, context)` (under
+/// the frame's key, [`fkeys::hash`]: a translation, and the one absolute record a key that
+/// [`publish_record_capped`] gives a slot there), then asks whether `hint` is a template of the key (U7: an absolute
+/// record is filed under its own address, [`fkeys::hash_at`]; when the shared slot was not made or its record does
+/// not fit this address, the caller's own last one, `cache::hint`). Returns the winning `record_id` after re-verifying any fallback
 /// `best_abs` post-probe. `hint` is any record of the table's epoch (or `None`): every field is checked here.
 #[allow(clippy::too_many_arguments)]
 pub fn find_template<'a>(
@@ -748,6 +749,37 @@ pub fn record_key(b: &Block) -> u64 {
     }
 }
 
+/// U7: a record [`template_match`] can give as an absolute template (relocatable, placed code that runs at its own
+/// address).
+pub fn is_template(b: &Block) -> bool {
+    b.flags & (TRANSLATION | STEP | TAIL_FLAG | INTERPRETED | INSTANCE | SYSTEM | DEAD | RELOCATABLE) == RELOCATABLE
+}
+/// U7: what `cand` is to `new`'s slot under the frame's key: a live template of the same frames, context, page
+/// offset and half and x87 guess is the key's template already (`Match`: `new` takes no slot); a dead record's slot
+/// may be taken.
+pub fn template_probe(new: &Block, cand: &Block, gens: &[AtomicU32], gen_wrapped: u64) -> Probe {
+    let st = state_acquire(cand);
+    if st & BLOCK_DEAD != 0 {
+        return Probe::Dead;
+    }
+    if st & BLOCK_READY == 0 {
+        return Probe::Other;
+    }
+    if !gens_live_in(gens, cand, gen_wrapped) {
+        return Probe::Dead;
+    }
+    if is_template(cand)
+        && cand.spec == new.spec
+        && cand.source_gpa == new.source_gpa
+        && cand.context == new.context
+        && (cand.rip ^ new.rip) & ((1 << 63) | 0xfff) == 0
+    {
+        Probe::Match
+    } else {
+        Probe::Other
+    }
+}
+
 /// R7 steps 3-5: drains invalidations, checks flush BEFORE touching `new_id`, checks marks and generations, stores
 /// `BLOCK_READY` (`Release`), and publishes `new_id` into `table` (validating any adopted winner).
 #[allow(clippy::too_many_arguments)]
@@ -803,7 +835,25 @@ pub fn publish_record_capped<'a>(
         }
     };
     match published {
-        Published::Here => PublishOutcome::Ready(new_id),
+        Published::Here => {
+            // U7: the frame key's shared template. A relocatable absolute record also takes a slot under the frame's
+            // key ([`fkeys::hash`], where [`find_template`] probes), unless a live template of that key holds one
+            // already: at most one a key (two from a race), whatever the number of addresses the frame runs at, and
+            // a dead one's slot is taken in place. The record is published already (ready, found under its own
+            // address); this slot is one more way to it, and whoever follows it checks the record
+            // ([`template_match`]). Best effort: not made in the last quarter of the L2's limit, which is kept for
+            // records.
+            let b = block_by_id(new_id);
+            if is_template(b) {
+                let key = fkeys::hash(b.source_gpa[0], b.rip, b.context);
+                let probe = |cand_id| template_probe(b, block_by_id(cand_id), gens, gen_wrapped());
+                let _ = match l2_cap {
+                    Some((l2_live, l2_limit)) => table.publish_capped(key, new_id, l2_live, l2_limit - l2_limit / 4, probe),
+                    None => table.publish(key, new_id, probe),
+                };
+            }
+            PublishOutcome::Ready(new_id)
+        }
         Published::Adopt(existing_id) => {
             retire(new_id);
             let existing = block_by_id(existing_id);

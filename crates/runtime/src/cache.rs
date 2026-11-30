@@ -3382,8 +3382,9 @@ pub fn template(
     context: u64,
     mut page1: impl FnMut(u64) -> MappedPage,
 ) -> (Option<&'static Block>, bool) {
-    // U7: an absolute template is not in the frame's probe chain (it is filed under its own address): the one this
-    // vCPU last published or adopted for the frame key is remembered in its hint table, which a reset empties, so an
+    // U7: the frame's probe chain holds one absolute template a key (every other alias is filed under its own
+    // address alone). Where that one does not serve (its second page is another frame here, no slot was made), the
+    // one this vCPU last published or adopted for the frame key, from its hint table, which a reset empties, so an
     // entry names a record of this epoch.
     let hint = Some(unsafe { hint(gpa0, rip, context).read() })
         .filter(|&id| id != 0 && (u64::from(id) << 4) < active_record_limit());
