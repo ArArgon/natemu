@@ -29,6 +29,9 @@ CODE = lambda i: BODY0 + 0x4000 * i
 APIC = 0xfee00000
 LOG_BYTES, RING_BYTES = 0x4000, 0x8000
 NMI, GP = 2, 13
+# `head`'s `late` for the programs that make one CPU's APIC enable late on purpose: rounds of a two-instruction loop,
+# tens of milliseconds in generated code, far longer than a peer needs to reach its first send.
+LATE = 1 << 26
 # Registers (xAPIC offset / 16).
 ID, VER, TPR, APR, PPR, EOI, LDR, DFR, SVR, ISR, TMR, IRR, ESR = 0x2, 0x3, 0x8, 0x9, 0xa, 0xb, 0xd, 0xe, 0xf, 0x10, 0x18, 0x20, 0x28
 ICR, ICR2, LVT_TIMER, LVT_THERMAL, LVT_PMC, LVT_LINT0, LVT_LINT1, LVT_ERROR = 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37
@@ -78,10 +81,15 @@ MAP_APIC = f"""    mov rax, {TABLES + 0x1000 | 0x27:#x}
 """
 
 
-def head(m, i):
-    """IDT, IF = 0, the APIC page (xAPIC), the mode and software enable (SVR 0x1ff), TPR 0."""
+def head(m, i, late=0):
+    """IDT, IF = 0, the APIC page (xAPIC), the mode and software enable (SVR 0x1ff), TPR 0. `late`: a loop of that many
+    rounds first, so this CPU's APIC is software disabled for that long after its peers enabled theirs: a fixed interrupt
+    sent to it meanwhile is discarded (SDM Vol.3 11.4.7.2; `run_x3.py` `svr-disabled`), which is how a program that sends
+    to a CPU it has not seen ready loses its first interrupt on a host that starts that vCPU's thread late."""
     f = dict(idtr=A(i) + 0x1000)
     text = f"    lidt [{f['idtr']:#x}]\n    cli\n"
+    if late:
+        text += f'    mov rcx, {late}\nap_late:\n    dec rcx\n    jnz ap_late\n'
     if m == 'x':
         text += MAP_APIC
     else:
@@ -174,9 +182,9 @@ ap_log0:
     return '\n'.join(out)
 
 
-def build(name, m, texts, vectors, bodies=None, memory=(), capture_ring=False, indirect=False):
+def build(name, m, texts, vectors, bodies=None, memory=(), capture_ring=False, indirect=False, late=None):
     """A natemu-smp-v1 program: CPU i runs head + texts[i] + the handlers; `bodies` {vector: text} per CPU or shared
-    (key -v: before the log entry; v: before the EOI; v + 0x100: after it)."""
+    (key -v: before the log entry; v: before the EOI; v + 0x100: after it); `late` {CPU: rounds}: `head`'s delay."""
     n = len(texts)
     bodies = bodies or {}
     progs, labels = {'name': f'{name}@{n}', 'ncpu': n, 'system': True, 'format': 'natemu-smp-v1', 'params': {},
@@ -186,7 +194,7 @@ def build(name, m, texts, vectors, bodies=None, memory=(), capture_ring=False, i
         b = bodies[i] if isinstance(bodies, list) else bodies
         fmt = dict(i=i, data=DATA(i), counts=COUNTS(i), ring=RING(i), shared=SHARED)
         b = {v: t2.format(**fmt) for v, t2 in b.items()}
-        text = head(m, i) + t.format(**fmt) + '\n    jmp ap_end\n' + handlers(m, i, vectors, b, indirect) + 'ap_end:\n    cmp r11, r11\n'
+        text = head(m, i, (late or {}).get(i, 0)) + t.format(**fmt) + '\n    jmp ap_end\n' + handlers(m, i, vectors, b, indirect) + 'ap_end:\n    cmp r11, r11\n'
         code, lab = ref_assemble(local_labels(text))
         assert len(code) <= 0x4000, f'{name}: CPU {i} code {len(code)} bytes'
         gates = b''
@@ -469,7 +477,7 @@ def timer_program(name, m, rounds=2, count=None):
     return prog, labels
 
 
-def stress_program(n, m, iterations=2000, period=1200):
+def stress_program(n, m, iterations=2000, period=1200, late=LATE):
     """Random IPIs and timers at n CPUs: CPU s sends `iterations` IPIs, each to a random peer t with its own vector
     V(s, t) = 0x50 + 0x10 s + t (classes 5..8 by sender), each once the previous one of that flow was counted (so none
     may merge: counts are exact); every CPU
@@ -477,12 +485,16 @@ def stress_program(n, m, iterations=2000, period=1200):
     moment, so higher classes nest. Every handler checks at entry that its vector is the highest in service and the only
     one of its class or above (11.8.4), counting violations at DATA + 0x800. Each CPU ends when every CPU has sent its
     IPIs and every flow is complete. RECV(t, s) at SHARED + 0x200 + 8 (4 t + s), SENT(s, t) at SHARED + 0x300 + ..."""
-    done = SHARED + 0x100
+    done, ready = SHARED + 0x100, SHARED
     recv = lambda t, s: SHARED + 0x200 + 8 * (4 * t + s)
     sent = lambda s, t: SHARED + 0x300 + 8 * (4 * s + t)
     texts, bodies = [], []
     for s in range(n):
-        lines = [start_timer(m, 0x20041, 0xb, period), '    sti', f'    mov r8d, {iterations}', f'    mov r9, {0x9e3779b97f4a7c15 + s:#x}', 'loop:',
+        # No CPU sends before every CPU's APIC is software enabled (READY(i) at SHARED + 8 i, set after `head`): a fixed
+        # IPI to a software-disabled APIC is discarded (SDM Vol.3 11.4.7.2), and its flow would then wait for good.
+        lines = [f'    mov qword [{ready + 8 * s:#x}], 1', 'st_ready:', '    pause']
+        lines += [f'    cmp qword [{ready + 8 * j:#x}], 1\n    jne st_ready' for j in range(n)]
+        lines += [start_timer(m, 0x20041, 0xb, period), '    sti', f'    mov r8d, {iterations}', f'    mov r9, {0x9e3779b97f4a7c15 + s:#x}', 'loop:',
                  '    mov rax, 6364136223846793005', '    imul r9, rax', '    mov rax, 1442695040888963407', '    add r9, rax', '    mov rax, r9', '    shr rax, 40',
                  '    xor edx, edx', f'    mov ecx, {n - 1}', '    div rcx', f'    lea r10, [rdx + 1 + {s}]', f'    cmp r10, {n}', '    jb 1f', f'    sub r10, {n}', '1:']
         lines[lines.index('loop:')] = 'st_loop:'
@@ -508,7 +520,9 @@ def stress_program(n, m, iterations=2000, period=1200):
                 b[v] = priority_check(m, s, v) + f'\n    inc qword [{recv(s, u):#x}]\n    sti\n    pause\n    pause\n    cli'
         bodies.append(b)
     vectors = sorted({0x41} | {0x50 + 0x10 * u + s for s in range(n) for u in range(n) if u != s})
-    prog, labels = build(f'apic-stress-{m}', m, texts, vectors, bodies)
+    # CPU 1 enables its APIC `late` rounds after the others (`head`), so the handshake is needed in every run, not only
+    # on a host that starts CPU 1's thread late (without it flow 0->1 loses its first IPI: "sent 1, received 0").
+    prog, labels = build(f'apic-stress-{m}', m, texts, vectors, bodies, late={1: late})
     prog['params'] = {'stress': True, 'iterations': iterations, 'period': period}
     return prog, labels
 

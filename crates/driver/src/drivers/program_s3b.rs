@@ -1215,18 +1215,27 @@ fn run_store_contended_retry(spec: &Spec, backing: &Backing, ended: &AtomicBool)
     };
     let h = Hooks::new(backing);
     let timeout = Duration::from_secs(15);
+    // vCPU 0 parked in its HLT first (U7): until then its APIC may still be software disabled, and the IPI vCPU 1 sends at
+    // `go0` is discarded (SDM Vol.3 11.4.7.2), or the hook armed below is reached by its prologue's own reclamations.
     wait_until(backing, ended, timeout, || {
-        ram_u64(backing, sig1).unwrap_or(0) >= 1 && backing.store_code_fill() >= 262_144
-    })?;
+        ram_u64(backing, sig1).unwrap_or(0) >= 1
+            && backing.store_code_fill() >= 262_144
+            && execution::idle(execution::park_state(backing.memory(), 0))
+    })
+    .map_err(|e| format!("start: {e}"))?;
     let tag = h.arm(0, AFTER_STORE_RETRY)?;
+    // U7 diagnostics: vCPU 0's event record (its published APIC word, `halted`) as vCPU 1 is told to send.
+    let at_go = format!("at go0 v0 events={:x?}", execution::events_snapshot(backing.memory(), 0));
     write_ram_u64(backing, go0, 1)?;
-    wait_until(backing, ended, timeout, || h.get(0, REACHED) == tag)?;
+    wait_until(backing, ended, timeout, || h.get(0, REACHED) == tag).map_err(|e| format!("reach: {e}; {at_go}"))?;
     if h.get(0, TIMEOUT) != 0 {
         return Err("store-contended-retry AFTER_STORE_RETRY timed out".into());
     }
-    wait_until(backing, ended, timeout, || backing.store_code_fill() >= 262_144)?;
+    wait_until(backing, ended, timeout, || backing.store_code_fill() >= 262_144)
+        .map_err(|e| format!("refill: {e}; {at_go}"))?;
     h.release(0, tag);
-    wait_until(backing, ended, timeout, || ram_u64(backing, sig0).unwrap_or(0) == 2)?;
+    wait_until(backing, ended, timeout, || ram_u64(backing, sig0).unwrap_or(0) == 2)
+        .map_err(|e| format!("sig0==2: {e}; {at_go}"))?;
     write_ram_u64(backing, done1, 1)?;
     Ok(json!({
         "mode": "store-contended-retry",
@@ -1242,17 +1251,22 @@ fn run_store_fallback_step(spec: &Spec, backing: &Backing, ended: &AtomicBool) -
     };
     let h = Hooks::new(backing);
     let timeout = Duration::from_secs(15);
+    // vCPU 0 parked in its HLT first (U7, as in `run_store_contended_retry`).
     wait_until(backing, ended, timeout, || {
-        ram_u64(backing, sig1).unwrap_or(0) == 1 && backing.store_l2_live() == 1
-    })?;
+        ram_u64(backing, sig1).unwrap_or(0) == 1
+            && backing.store_l2_live() == 1
+            && execution::idle(execution::park_state(backing.memory(), 0))
+    })
+    .map_err(|e| format!("store-fallback-step start: {e}"))?;
     // One reclamation per guest instruction (`handle_store_full`): the peer takes the freed L2 entry once, and the
     // requester's next `Full` goes to the step slot.
     const RECLAIMS: u64 = 1;
     let mut tag = h.arm(0, AFTER_STORE_RETRY)?;
+    let at_go = format!("at go0 v0 events={:x?}", execution::events_snapshot(backing.memory(), 0));
     write_ram_u64(backing, go0, 1)?;
     for round in 1..=RECLAIMS {
         wait_until(backing, ended, timeout, || h.get(0, REACHED) == tag)
-            .map_err(|e| format!("store-fallback-step round {round} reach: {e}"))?;
+            .map_err(|e| format!("store-fallback-step round {round} reach: {e}; {at_go}"))?;
         if h.get(0, TIMEOUT) != 0 {
             return Err(format!("store-fallback-step round {round} timed out"));
         }
@@ -1267,7 +1281,7 @@ fn run_store_fallback_step(spec: &Spec, backing: &Backing, ended: &AtomicBool) -
         tag = next;
     }
     wait_until(backing, ended, timeout, || h.get(0, REACHED) == tag)
-        .map_err(|e| format!("store-fallback-step BEFORE_STORE_FALLBACK reach: {e}"))?;
+        .map_err(|e| format!("store-fallback-step BEFORE_STORE_FALLBACK reach: {e}; {at_go}"))?;
     if h.get(0, TIMEOUT) != 0 {
         return Err("store-fallback-step BEFORE_STORE_FALLBACK timed out".into());
     }
@@ -1287,7 +1301,7 @@ fn run_store_fallback_step(spec: &Spec, backing: &Backing, ended: &AtomicBool) -
     }
     h.release(0, tag);
     wait_until(backing, ended, timeout, || ram_u64(backing, sig0).unwrap_or(0) == 2)
-        .map_err(|e| format!("store-fallback-step sig0==2: {e} (sig0={:?})", ram_u64(backing, sig0)))?;
+        .map_err(|e| format!("store-fallback-step sig0==2: {e} (sig0={:?}); {at_go}", ram_u64(backing, sig0)))?;
     write_ram_u64(backing, done1, 1)?;
     Ok(json!({
         "mode": "store-fallback-step",
