@@ -650,6 +650,8 @@ lh2: pause
         extra=['--code-cache', str(2 << 20), '--s3b-test', f'page-catchup,{pc_sig:x},{pc_go:x},{pc_target:x}'],
         env=_clean_env(NATEMU_STORE_CODE_LIMIT='524288'), timeout=240,
     )
+    report = _parse_kv_json(_err, 's3b: ')
+    print(f'away-link-check report: {report}', flush=True)
     if not probs and out:
         g1 = [smp.num(x) for x in out['cpus'][1]['gpr']]
         if (g1[14], g1[15]) != (0x13572468, 0x13572468):
@@ -675,6 +677,8 @@ lh2: pause
         extra=['--compile-deadline-ms', '30000', '--s3b-test', f'mmio-ones-page-race,{mo_target:x},22222222'],
         env=_clean_env(), timeout=120,
     )
+    report = _parse_kv_json(_err, 's3b: ')
+    print(f'away-link-check report: {report}', flush=True)
     if not probs and out:
         g1 = [smp.num(x) for x in out['cpus'][1]['gpr']]
         if (g1[0], g1[14]) != (0xffffffff, 0x22222222):
@@ -1111,6 +1115,103 @@ def case_zero_store_dma(a, _host, _runtime):
     return rows, failures
 
 
+def _hooks_link_check(a):
+    """The io-test-hooks host (as `_hooks`) and a resident with `io-test-hooks,link-check`, in target/hooks-lc."""
+    if hasattr(a, 'hooks_lc_runtime'):
+        return a.hooks_lc_runtime
+    import fcntl
+    from run_k1 import sources_key
+    target = ROOT / 'target' / 'hooks-lc'
+    cargo = ['cargo', '+1.97.0', 'build', '--offline', '--locked', '--release', '-p', 'natemu-runtime',
+             '--target', 'aarch64-unknown-none', '--features', 'io-test-hooks,link-check']
+    out = target / 'aarch64-unknown-none/release/natemu-runtime'
+    stamp = target / 'natemu-hooks-lc.key'
+    target.mkdir(parents=True, exist_ok=True)
+    with open(target / 'natemu-hooks-lc.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        key = sources_key([cargo])
+        made = stamp.read_text() if stamp.exists() else None
+        if not (os.environ.get('NATEMU_PREBUILT') == '1' and out.exists() and made == key):
+            stamp.unlink(missing_ok=True)
+            subprocess.run(cargo, cwd=ROOT, env=dict(os.environ, CARGO_TARGET_DIR=str(target)), check=True)
+            if sources_key([cargo]) == key:
+                stamp.write_text(key)
+    a.hooks_lc_runtime = out
+    return out
+
+
+def case_away_link_check(a, _host, _runtime):
+    """Codex P1-3: vCPU 1 parked (away) with a populated L1 across a host flush window that reclaims the store and writes
+    one of its page-table entries; vCPU 0 then reuses the reclaimed records; vCPU 1 wakes, and its `io_checkpoint`'s
+    `tlb(true)` runs before its barrier catch-up. Under the `link-check` resident its audit must not follow the stale IDs
+    (a `LINK_CHECK` halt), and vCPU 1 must see the new mapping."""
+    hooks_host, _ = _hooks(a)
+    runtime = _hooks_link_check(a)
+    out_dir = a.out / 'away-link-check'
+    sig, go0, placed = SYNC_BASE + 0xd00, SYNC_BASE + 0xd08, SYNC_BASE + 0xd10
+    pml4, pdpt, pd, pt = 0x500000, 0x501000, 0x502000, 0x503000
+    v_data, page_a, page_b = 0x250000, 0x260000, 0x261000
+    pte_gpa = pt + 8 * ((v_data >> 12) & 511)
+    pt_entries = '\n'.join(
+        f'    mov qword [{pt + 8 * k:#x}], {((page_a if 0x200000 + k * 4096 == v_data else 0x200000 + k * 4096) | 0x27):#x}'
+        for k in range(512))
+    # vCPU 1: its own tables, several blocks in L1 (a loop over 16 calls), park; after the wake read through the
+    # rewritten entry. vCPU 0: wait, then 64 distinct blocks (new records in the reclaimed chunks).
+    calls = ''.join(f'    call al_f{k}\n' for k in range(16))
+    funcs = ''.join(f'al_f{k}:\n    add r9, {k + 1}\n    ret\n' for k in range(16))
+    c1 = f"""    mov qword [{pml4:#x}], {pdpt | 0x27:#x}
+    mov qword [{pdpt:#x}], {pd | 0x27:#x}
+    mov qword [{pd:#x}], 0xe7
+    mov qword [{pd + 8:#x}], {pt | 0x27:#x}
+    mov qword [{pd + 16:#x}], 0x4000e7
+    mov qword [{pd + 24:#x}], 0x6000e7
+{pt_entries}
+    mov rax, {pml4:#x}
+    mov cr3, rax
+    mov r12, [{v_data:#x}]
+    mov ecx, 4
+al_l1:
+{calls}    dec ecx
+    jnz al_l1
+    mov qword [{sig:#x}], 1
+    sti
+    hlt
+    cli
+    mov r14, [{v_data:#x}]
+    jmp al_end
+{funcs}al_end:"""
+    jumps = ''.join(f'al_j{k}: jmp al_j{k + 1}\n' for k in range(64))
+    # (Another code context for vCPU 0's new blocks: CR0.TS set, so a stale ID names a foreign context.)
+    c0 = f"""al_w0: pause
+    cmp qword [{go0:#x}], 1
+    jne al_w0
+    mov rax, cr0
+    or rax, 8
+    mov cr0, rax
+{jumps}al_j64:
+    mov qword [{placed:#x}], 1"""
+    prog, _ = apic.build('s4a-away-link-check', 'x2', [c0, c1], [0x50])
+    mem = (f'region {pml4:#x} 0x4000\nregion 0x260000 0x2000\n'
+           f'memory {page_a:#x} {0x1111222233334444.to_bytes(8, "little").hex()}\n'
+           f'memory {page_b:#x} {0xaaaabbbbccccdddd.to_bytes(8, "little").hex()}\n')
+    text = mem + events.description(prog, [[], []])
+    out, _err, probs = _run_checked(
+        hooks_host, runtime, a.fexc, text, out_dir,
+        [s3.body_end(prog, apic.CODE(i)) for i in range(2)],
+        extra=['--compile-deadline-ms', '30000',
+               '--s3b-test', f'away-link-check,{sig:x},{go0:x},{placed:x},{pte_gpa:x},{page_b | 0x27:x}'],
+        env=_clean_env(), timeout=240,
+    )
+    report = _parse_kv_json(_err, 's3b: ')
+    print(f'away-link-check report: {report}', flush=True)
+    if not probs and out:
+        g1 = [smp.num(x) for x in out['cpus'][1]['gpr']]
+        if (g1[12], g1[14], g1[9]) != (0x1111222233334444, 0xaaaabbbbccccdddd, 4 * sum(range(1, 17))):
+            probs.append(f'cpu1 r12/r14/r9 = {(hex(g1[12]), hex(g1[14]), g1[9])}')
+    print(f"away-link-check: {'ok' if not probs else probs}", flush=True)
+    return [{'name': 'away-link-check', 'ok': not probs, 'problems': probs}], [f'away-link-check: {p}' for p in probs]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--fexc', required=True)
@@ -1126,6 +1227,7 @@ def main():
         'owner-only': case_owner_only,
         'flush-store': case_flush_store,
         'zero-store-dma': case_zero_store_dma,
+        'away-link-check': case_away_link_check,
     }
     results, failed = [], []
     for name in [c.strip() for c in a.only.split(',') if c.strip()]:

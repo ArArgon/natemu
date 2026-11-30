@@ -1534,8 +1534,13 @@ pub fn target_frame_peek(
 /// `tlb(true)` clears all L1 tables (preserving `segment_slot` tags and `slot_contexts`), both `L1_PAGES` and `L1_GLOBAL_PAGES`,
 /// `CTLB`, and `study` CR3 eviction history. Under D3 only `LOCAL` and `CHECKED` links exist, so no link records are touched.
 pub fn tlb(global: bool) -> Option<u64> {
+    // `link-check` audits follow this vCPU's record IDs into the store. While away (an `io_checkpoint` of a parked or
+    // waiting vCPU, before its barrier catch-up) a reclamation may have reused them for other blocks: the private state
+    // is cleared without them, and the next TLB flush after the catch-up audits again.
     #[cfg(feature = "link-check")]
-    {
+    let audit = !is_away();
+    #[cfg(feature = "link-check")]
+    if audit {
         check_l1_lists();
         check_out_slots();
     }
@@ -1618,7 +1623,7 @@ pub fn tlb(global: bool) -> Option<u64> {
         }
     }
     #[cfg(feature = "link-check")]
-    {
+    if audit {
         check_l1_lists();
         check_out_slots();
         check_no_dead_links();

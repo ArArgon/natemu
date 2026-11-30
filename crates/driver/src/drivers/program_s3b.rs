@@ -247,6 +247,12 @@ pub(super) fn run(
             #[cfg(feature = "io-test-hooks")]
             run_host_flush_window(spec, backing, machine, stops, ended)
         }
+        "away-link-check" => {
+            #[cfg(not(feature = "io-test-hooks"))]
+            return Err("away-link-check requires io-test-hooks build".into());
+            #[cfg(feature = "io-test-hooks")]
+            run_away_link_check(spec, backing, machine, stops, ended)
+        }
         "init-repark" => {
             // Args: [SIG, GO]
             let [sig, go] = spec.args[..] else {
@@ -499,6 +505,79 @@ fn run_host_flush_window(
         "req_before": req0,
         "req_after": req1,
         "bjoins_before": bjoins_before,
+    }))
+}
+
+/// S4a (Codex P1-3): vCPU 1, parked in HLT (away) with a populated L1, misses a store reclamation (a host flush window
+/// whose copy writes a page-table entry, so `tables_written`); vCPU 0 then places new blocks into the reclaimed record
+/// chunks, reusing vCPU 1's record IDs. vCPU 1 is woken: its `io_checkpoint` runs `tlb(true)` before its barrier
+/// catch-up, and a `link-check` resident's audit there must not follow the stale IDs.
+#[cfg(feature = "io-test-hooks")]
+fn run_away_link_check(
+    spec: &Spec,
+    backing: &Backing,
+    machine: &Machine,
+    stops: &Stops,
+    ended: &AtomicBool,
+) -> Result<Value, String> {
+    let [sig, go0, placed, pte_gpa, new_pte] = spec.args[..] else {
+        return Err("away-link-check requires SIG,GO0,PLACED,PTE_GPA,NEW_PTE".into());
+    };
+    let timeout = Duration::from_secs(15);
+    wait_until(backing, ended, timeout, || {
+        ram_u64(backing, sig).unwrap_or(0) == 1
+            && execution::idle(execution::park_state(backing.memory(), 1))
+    })?;
+    let epoch0 = backing.store_epoch().ok_or("away-link-check requires positive store")?;
+    let (_, _, _, away0) = backing.store_barrier_snapshot().ok_or("away-link-check requires positive store")?;
+    if away0[1] == 0 {
+        return Err("vCPU 1 not away while parked in HLT".into());
+    }
+    // vCPU 1 may see the window while still in HLT (a doorbell wakes its wait loop): hold it right after its
+    // acknowledgement, so its `tlb(true)` comes after vCPU 0's placements whenever it acknowledges.
+    use natemu::execution::io_test::{AFTER_ACK, Hooks, REACHED, TIMEOUT};
+    let h = Hooks::new(backing);
+    let tag = h.arm(1, AFTER_ACK)?;
+    let pte_bytes = new_pte.to_le_bytes();
+    let mut transfers = [execution::io::Transfer::Write { gpa: pte_gpa, bytes: &pte_bytes }];
+    backing
+        .host_flush_window(machine, stops, Duration::from_secs(10), &mut transfers)
+        .map_err(|e| format!("host_flush_window failed: {e}"))?;
+    let epoch1 = backing.store_epoch().unwrap_or(0);
+    if epoch1 == epoch0 || backing.io_window_status().tables_written == 0 {
+        return Err(format!("no reclamation with a table write: epoch {epoch0} -> {epoch1}"));
+    }
+    // vCPU 0's next record chunk is vCPU 1's last one (still named by vCPU 1's L1): its new blocks reuse those IDs.
+    let rec_end = ctl_u64(backing, 1, std::mem::offset_of!(cache::Control, store_rec_end));
+    let rec_start = rec_end.saturating_sub(cache::store::RECORD_CHUNK_BYTES);
+    if rec_end == 0 || !backing.set_store_record_fill(rec_start) {
+        return Err(format!("away-link-check: vCPU 1 has no record chunk (end {rec_end:#x})"));
+    }
+    write_ram_u64(backing, go0, 1)?;
+    wait_until(backing, ended, timeout, || ram_u64(backing, placed).unwrap_or(0) == 1)?;
+    let held = h.get(1, REACHED) == tag;
+    let (_, _, _, away1) = backing.store_barrier_snapshot().unwrap();
+    if away1[1] == 0 {
+        return Err("vCPU 1 left HLT before vCPU 0 reused its records".into());
+    }
+    if !execution::post(backing.memory(), 1, 0x50, false) {
+        return Err("failed to post wake vector 0x50 to vCPU 1".into());
+    }
+    stops
+        .kick(machine, 1)
+        .map_err(|e| format!("failed to kick vCPU 1: {e}"))?;
+    wait_until(backing, ended, timeout, || h.get(1, REACHED) == tag)
+        .map_err(|e| format!("away-link-check: vCPU 1 never acknowledged the window: {e}"))?;
+    h.release(1, tag);
+    if h.get(1, TIMEOUT) == tag {
+        return Err("away-link-check: vCPU 1's hold timed out".into());
+    }
+    Ok(json!({
+        "mode": "away-link-check",
+        "held_in_hlt": held,
+        "reused_chunk": rec_start,
+        "epoch_before": epoch0,
+        "epoch_after": epoch1,
     }))
 }
 

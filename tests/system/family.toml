@@ -559,3 +559,7 @@ needs = { perf = true }
 [suite.cases."zero-store-dma"]
 argv = ["tests/system/run_s4a.py", "--only", "zero-store-dma", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
+
+[suite.cases."away-link-check"]
+argv = ["tests/system/run_s4a.py", "--only", "away-link-check", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { perf = true }

@@ -288,6 +288,12 @@ impl Backing {
         Some(memory_u64(&self.memory, off + std::mem::offset_of!(cache::store::ChunkTable, epoch)).load(SeqCst))
     }
     #[cfg(feature = "testing")]
+    pub fn set_store_record_fill(&self, fill: u64) -> bool {
+        let Some(h) = self.store_header_offset() else { return false };
+        memory_u64(&self.memory, h + std::mem::offset_of!(cache::store::Header, record_fill)).store(fill, SeqCst);
+        true
+    }
+    #[cfg(feature = "testing")]
     pub fn set_store_code_fill(&self, fill: u64) -> bool {
         let Some(h) = self.store_header_offset() else { return false };
         memory_u64(&self.memory, h + std::mem::offset_of!(cache::store::Header, code_fill)).store(fill, SeqCst);
