@@ -78,6 +78,8 @@ mini M4). `main`'s baseline there is run `20261130-014520-72d5`: boot 1 291.2 s,
   partly the scan's evictions and partly A1's removal. `transfers` (piece 10) and `l1_emptied` by cause (piece L)
   split it.
 - **Counters asked for:** resets by cause, and pool calls per reset (section 6).
+- **The ceiling** (plan U0 finding 2, now exact): confirmed peer-live work is 18-21% of pool and host seconds. That
+  is the most `adoptions` can remove; the pieces are not sized for more.
 
 ## 2. Order
 
@@ -277,6 +279,14 @@ that crosses a page has two items, as it has two frames.
 - Unit cases (`abi/shared/tests`): a page preset to `0xfffe`, `0xffff_fffd`; a labeller racing the wrapping bump on
   threads never returns the wrapped value with the latch clear. K1's preset-generation variant uses the host's
   `set_store_page_gen` (`host/exec` 332).
+- **The preset hook** (`crates/driver/src/drivers/program_s3b.rs`). Today's only one, `--s3b-test
+  store-gen-rolled-dma` (`run_store_gen_rolled_dma`, 1393), presets `GEN_ROLLED - 1` and then writes by DMA, so the
+  16-bit wrap is never reached. Added: mode `gen-preset,SIG,GO,TARGET,VALUE`. It waits for `[SIG] == 1`, checks that
+  no vCPU holds the target page's code mark (`Hooks::code_marked`; an error if one does: a preset under live code
+  would be a kill with no post), stores VALUE through `Backing::set_store_page_gen`, writes `[GO] = 1` and reports
+  `{mode, value, gen_after, epoch}` when the run ends. The guest's own writes then do the bumps, so
+  `u4-guard-xkill-wrap` presets `0xFFFC` and wraps on its fourth kill. `store-gen-rolled-dma` also takes an optional
+  fifth argument VALUE (default `GEN_ROLLED - 1`). Usable from piece 5 on; the stub side of the wrap needs piece 8.
 - Counter: `Header::gen16_wraps`, reported once per VM.
 
 ### After U2, for U3
@@ -364,7 +374,10 @@ that crosses a page has two items, as it has two frames.
 ## 6. Counters, as the reports name them
 
 Per vCPU in `cache::Control`; the host reports them summed under `unified` in each K1 and bench report, and per vCPU
-where a report already splits. A `u4-k1` case reads these names.
+where a report already splits. The K1 cases (`tests/system/run_u4.py`, family entries `u4-*`, on `unified-store`) read
+these names and treat a missing field as skipped. So **every field is always written, zeros included**: no
+`skip_serializing_if` on `unified` or anything in it, from piece 0 on (a counter whose piece is not built yet reads
+0).
 
 | Report name | Meaning | Piece |
 |---|---|---|
