@@ -119,3 +119,10 @@ Same machine and cases, `main` as in section 1, the change at `35b49fe4` (A, B, 
 - Unit: `global_area_split_gen_and_io_test_layout` (the filter's bit is one a 2 MiB region), MODE 53 in both ABI tests.
 - New bench cases, profiles and not timings: `guest-mem-profile`, `guest-mem-sample`, `mixed-far-natemu-profile`
   (`mixed-cost` writes each run's resident counters to `stats-N.json`).
+- At `892527e6` (M2 Max): `tests/unit -k rust` 1,205 passed (run `20261130-105937-a28f`);
+  `tests/system -k "u4- or k1- or regions or shared-stop or compat32 or mixed"` 3,285 passed, 2 failed (run
+  `20261130-110747-0c01`): `k1-regions@4#2` and `k1-page-counts@2-diff` (49 page hits for 50). The same selection at
+  `e3844a92`, before the two ways, failed `k1-regions@4#2` alone (run `20261130-101758-4eb0`), and a rerun of the
+  `k1-c2` units passed `page-counts` and failed `k1-pic-two@2` (no local link made; run `20261130-114401-5bc2`). All
+  three are failures the base has ([gate-rehearsal.md](gate-rehearsal.md) items 3 and 4: hits one or two off, a local
+  link not made), at 2 or more vCPUs and not in every run. Not run: the 32-bit campaigns (`i386`, `x86st`) and the gate.
