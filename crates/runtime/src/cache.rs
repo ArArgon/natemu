@@ -1161,8 +1161,12 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
         let p0 = source_gpa[0];
         let p1 = source_gpa[1];
         let mut need = 0u64;
-        let has0 = p0 != u64::MAX && ((p0 >> 12) as usize) < pages_cap;
-        let has1 = p1 != u64::MAX
+        // (Store mode only: zero-store mode chains blocks per page at filing instead, [`file_unready`], and a kill
+        // clears the block's own L1 slots, `cut_one`.)
+        let store = store_regions() != 0;
+        let has0 = store && p0 != u64::MAX && ((p0 >> 12) as usize) < pages_cap;
+        let has1 = store
+            && p1 != u64::MAX
             && ((p1 >> 12) as usize) < pages_cap
             && (!has0 || (p1 >> 12) != (p0 >> 12));
         if has0 {
@@ -2259,7 +2263,7 @@ pub fn place(
         rip: h.guest_rip,
         context,
         source_gpa,
-        stamp: 0,
+        next: [0; 2],
         code: code as u32,
         code_size: size,
         sites_count: h.sites_count,
@@ -2532,7 +2536,7 @@ pub fn share(
                 );
                 let gens = fetch_gen.unwrap_or(t.page_generations);
                 let record = Block {
-                    stamp: 0,
+                    next: [0; 2],
                     code: code as u32,
                     owner: vcpu() as u32,
                     flags,
@@ -2642,7 +2646,7 @@ pub fn virtual_instance(t: &Block, rip: u64, source_gpa: [u64; 2], _walked: u32)
     Block {
         rip,
         source_gpa,
-        stamp: 0,
+        next: [0; 2],
         code_size: 0,
         sites_count: 0,
         flags: INSTANCE | t.flags & STI_FIRST,
@@ -3103,7 +3107,7 @@ pub fn copy(
     let mut record = Block {
         rip,
         source_gpa,
-        stamp: 0,
+        next: [0; 2],
         code: code as u32,
         owner: vcpu() as u32,
         flags,
@@ -3255,7 +3259,7 @@ pub fn copy_pooled(
         rip,
         context,
         source_gpa,
-        stamp: 0,
+        next: [0; 2],
         code: code as u32,
         code_size: len as u32,
         sites_count: e.sites_count() as u32,
@@ -3352,7 +3356,7 @@ pub fn place_system(
         rip,
         context,
         source_gpa,
-        stamp: 0,
+        next: [0; 2],
         code,
         code_size: 0,
         sites_count: 0,
@@ -3408,7 +3412,7 @@ pub fn place_interpreted(linear: u64, key: u64, i: &Insn) -> Option<()> {
         rip: linear,
         context: key,
         source_gpa: [u64::MAX; 2],
-        stamp: 0,
+        next: [0; 2],
         code: control().code_used as u32,
         code_size: 0,
         sites_count: 0,
@@ -3588,14 +3592,38 @@ unsafe fn file_unready(
     unsafe {
         let at = (area::META_VA + meta) as *mut Block;
         assert!(record.flags & area::BLOCK_UNUSED_FLAGS == 0);
+        // Zero-store mode's per-page chains (as S3's `PAGE_BLOCKS`): the block goes at the head of each source page's
+        // chain while still unready, so a write racing its placement kills it too (`cut_one` sets `DEAD`, and
+        // publication then refuses it: `publish_record_capped`). Records are never reused before a flush, which clears
+        // the heads (their summary bits, `clear_touched_page_l1_heads`).
+        let pages_cap = pages();
+        let chained = |g: u64| g != u64::MAX && ((g >> 12) as usize) < pages_cap;
+        let mut next = [0u32; 2];
+        for (k, &g) in record.source_gpa.iter().enumerate() {
+            if chained(g) {
+                next[k] = head((g >> 12) as usize).read();
+            }
+        }
         at.write(Block {
             hot: if record.hot_size != 0 { record.hot } else { hot_used },
             flags: record.flags,
             state: area::BLOCK_UNREADY,
+            next,
             ..record
         });
         if tail_bytes != 0 {
             copy_record(at.add(1).cast(), tail, tail_bytes);
+        }
+        for (k, &g) in record.source_gpa.iter().enumerate() {
+            if chained(g) {
+                let page = (g >> 12) as usize;
+                head(page).write(id);
+                // (A page's first block since the last flush: its head is cleared by the next one.)
+                if next[k] == 0 {
+                    *summary(area::CODE_PAGES).add(page / MASK_PAGES_PER_WORD / 64) |=
+                        1 << (page / MASK_PAGES_PER_WORD % 64);
+                }
+            }
         }
         index(n).write(meta as u32);
         let c = control();
@@ -3628,7 +3656,7 @@ pub fn place_step(
         rip: h.guest_rip,
         context,
         source_gpa,
-        stamp: 0,
+        next: [0; 2],
         code: SLOT as u32,
         code_size: h.code_size,
         sites_count: h.sites_count,
@@ -5206,17 +5234,16 @@ fn invalidate_own(gpa: u64, is_zero_store: bool) -> Option<u64> {
     }
     if is_zero_store {
         crate::cache_s1::invalidate_page_gen(page_gens(), gpa, &mut control().gen_wrapped);
-        drain_l1_for_page(page);
-        let page_gpa = (page as u64) << 12;
-        let count = control().blocks as usize;
-        let doomed = (0..count).filter_map(|n| {
-            let b = block(n);
-            (state_acquire(b) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
-                && b.flags & DEAD == 0
-                && (b.source_gpa[0] == page_gpa || b.source_gpa[1] == page_gpa))
-                .then(|| id_of(b))
+        // The page's chain ([`file_unready`]): each block, unready ones included, is cut (its L1 slots cleared by
+        // `cut_one`); a block on two pages links on through the half for this page.
+        let first = unsafe { head(page).read() };
+        let chain = core::iter::successors(Some(first).filter(|&x| x != 0), |&id| {
+            let b = block_by_id(id);
+            let k = usize::from(b.source_gpa[0] >> 12 != page as u64);
+            Some(b.next[k]).filter(|&y| y != 0)
         });
-        let unlinked = cut_with(doomed, true, false)?;
+        let unlinked = cut_with(chain, true, false)?;
+        unsafe { head(page).write(0) };
         if let Some((m, shift)) = code_page(gpa) {
             m.fetch_and(!(u64::from(own()) << shift), SeqCst);
         }
@@ -5228,7 +5255,7 @@ fn invalidate_own(gpa: u64, is_zero_store: bool) -> Option<u64> {
     }
 }
 /// Drains invalidations for `gpa`'s page: in `store_regions != 0` drains `PAGE_L1_HEADS` + `L1_ARENA` (preserving own
-/// `CODE_PAGES` bit); in `store_regions == 0` bumps private `PAGE_GENS`, drains `L1_ARENA`, and cuts live blocks via `INDEX`.
+/// `CODE_PAGES` bit); in `store_regions == 0` bumps private `PAGE_GENS` and cuts the page's chain of blocks.
 pub fn invalidate(gpa: u64) -> Option<u64> {
     invalidate_own(gpa, store_regions() == 0)
 }

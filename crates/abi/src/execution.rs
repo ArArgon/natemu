@@ -2527,8 +2527,10 @@ pub mod cache {
         pub context: u64,
         /// Guest-physical source pages (`u64::MAX` = unused).
         pub source_gpa: [u64; 2],
-        /// S4a/S5 stamp (replaces S3 `next: [u32; 2]`).
-        pub stamp: u64,
+        /// Zero-store mode (`NATEMU_STORE_OFF`): the next block of this vCPU's per-page chains of `source_gpa[0]` and
+        /// `[1]` (id, 0: none), headed in `PAGE_L1_HEADS` (which store mode uses for the frame-to-L1 arena instead), so a
+        /// code-page write kills the page's blocks without a scan of every block. Unused (0) in store records.
+        pub next: [u32; 2],
         /// Offset of the FEX block (its 4-byte `JITCodeHeader` first) in the code area (the step block's: [`SLOT`]), and
         /// its size.
         pub code: u32,

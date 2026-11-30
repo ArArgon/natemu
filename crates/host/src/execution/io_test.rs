@@ -141,8 +141,9 @@ impl<'a> Hooks<'a> {
             .backing
             .vcpu(v)
             .read_record::<u32>(cache::LOOKUP_OFFSET + cache::PAGE_L1_HEADS + 4 * page);
-        if head == 0 {
-            return 0;
+        // (Zero-store mode: the head is the page's first block, `Block::next`'s chain.)
+        if head == 0 || self.backing.store.is_none() {
+            return head;
         }
         self.backing
             .vcpu(v)
