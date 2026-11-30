@@ -367,8 +367,8 @@ def storm(n, variant, mutate):
     else:
         counters = [('unified', 'kills', '>=', 1)]
         counters += [('unified', 'kill_kicks', '>=', 1), ('unified', 'drains', '>=', 1)] if n > 1 else []
-    if variant == 'checked':
-        counters += [('unified', 'links_checked', '>=', 1)]
+    if variant == 'checked':   # (CPL 0: no guarded link anywhere; the writer's own are checked too)
+        counters += [('unified', 'links_checked', '>=', 1), ('unified', 'links_guarded', '<=', 0)]
     if variant == 'guarded' and n > 1:
         counters += [('unified', 'links_guarded', '>=', 1), ('unified', 'guard_miss_dead', '>=', 1)]
     if variant == 'in-page':
@@ -558,8 +558,8 @@ def guard_xkill(n, variant, mutate):
             if g[v]['r9'] or g[v]['r10'] or g[v]['r8'] < 1:
                 p.append(f"cpu{v}: {g[v]['r9']} values went backwards, {g[v]['r10']} above the stored immediate ({g[v]['r8']} calls)")
         return p
-    if variant == 'base':
-        counters = [('unified', 'links_checked', '>=', 1)]
+    if variant == 'base':   # (CPL 0: no guarded link anywhere)
+        counters = [('unified', 'links_checked', '>=', 1), ('unified', 'links_guarded', '<=', 0)]
     else:
         counters = [('unified', 'links_guarded', '>=', 1), ('unified', 'guard_miss_dead', '>=', 1)] if n > 1 else []
     if variant == 'wrap':
@@ -591,7 +591,8 @@ def xas_link(n, variant, mutate):
     def judge(g):
         return [f"cpu{v}: {g[v]['r9']} of {g[v]['r8']} calls ran another vCPU's T (want 0 of {K})"
                 for v in range(n) if g[v]['r9'] or g[v]['r8'] != K]
-    counters = [('unified', 'links_guarded' if variant == 'user' else 'links_checked', '>=', 1)]
+    counters = ([('unified', 'links_guarded', '>=', 1)] if variant == 'user'
+                else [('unified', 'links_checked', '>=', 1), ('unified', 'links_guarded', '<=', 0)])
     return [dict(tag=variant, bodies=bodies, funcs=funcs, memory=mem, cr3=cr3, env={'NATEMU_PIC': 'off'}, shape=False,
                  judge=judge, counters=counters)]
 
