@@ -683,6 +683,16 @@ reproduction defects block.
   `guest-locks` 4v `main` 5.73, tip 6.25, change 5.98 s (+4.4% against `main`); `guest-hackbench` 4v `main` 3.27, tip
   3.49, change 3.30 s (level with `main`); `guest-locks` and `guest-build` at 1 vCPU unchanged. **Kept.**
 
+- **A/B 8: `u7-compat` @`29b2481e`** (system-decode cache: INVLPG and #PF drop only their 2 MiB region, two ways a set;
+  `miss_fast` probes it first and admits what it looks up; far JMP/CALL/RET join `sys_fast`; record
+  [u7-compat.md](u7-compat.md)). Mac mini M4, two interleaved rounds against the U7 candidate `b0be4cc2`
+  (`~/natemu-u7`, `~/natemu-u7c`, runs `20261130-112549-c238` … `-113701-8a05`): `mixed-far-natemu` 2,410 / 2,465 →
+  1,767 / 1,767 ns an iteration (`main` 1,783: level); `guest-hackbench32-int80` 27.86 / 29.46 → 26.80 / 26.60 s (-7%;
+  `main` 25.37, so +5% left); `guest-mem`, `guest-build`, `guest-hackbench`, `guest-7zip` at 1 vCPU level (the change's
+  first round was slower on every case at once, a disturbed round; the second is level). `guest-mem`'s +8% against
+  `main` stays: the kernel's guard stubs between global pages and per-trip costs ([u7-compat.md](u7-compat.md)).
+  **Kept.**
+
 ### U7 Land
 
 - **Work:** section 9's full mutation set; the gate at the exact commit (a mosaic allowed); the scorecard against `main`
