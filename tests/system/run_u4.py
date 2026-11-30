@@ -20,7 +20,7 @@ Cases (vCPU 0 is the writer or coordinator; the others are readers):
   `in-page` (through S on F's page: a local link), `guarded` (through A on another page, `jmp F`; absolute code), `computed`
   (`call rax`), `crossing` (the immediate on the second page of a block crossing pages), `ram-alias` (the immediate
   written by an 8-byte store crossing the page end: the resident's split store through the RAM alias, `rechecked`),
-  `dma` (the host rewrites it, windowless DMA: `--s3b-test zero-store-dma`, io-test-hooks build; values 1, 0x100, 0x200)
+  `dma` (the host rewrites it, windowless DMA: `--s3b-test store-dma`, io-test-hooks build; values 1, 0x100, 0x200)
   and `one-region` (a store of one region capped at one chunk of code, one of records and 64 lookup slots, which the
   dead copies fill: reclamation all the time; K = 1500).
 - `herd`: all vCPUs released at once into the same never-seen chain of 512 tiny functions (`rol; add; jmp`), the
@@ -302,7 +302,7 @@ def storm(n, variant, mutate):
     if variant == 'dma':
         I1, I2 = 0x100, 0x200
         final = I2
-        s3b = f'zero-store-dma,{SIG:x},{GO:x},{IMM:x},{I1:x},{IMM:x},{I2 if not mutate else I1 - 1:x}'
+        s3b = f'store-dma,{SIG:x},{GO:x},{IMM:x},{I1:x},{IMM:x},{I2 if not mutate else I1 - 1:x}'
         w = (wait_readers(n) + f'    xor r9d, r9d\n{call}\n' + check(1, 0x10001) + f'    mov qword [{SIG:#x}], 1\n' + wait_go(1)
              + f'{call}\n' + check(I1, 0x10002) + f'    mov qword [{SIG:#x}], 2\n' + wait_go(2) + f'{call}\n' + check(I2, 0x10003))
     else:
