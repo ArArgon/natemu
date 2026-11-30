@@ -247,6 +247,23 @@ links, 918k of them into position-independent targets and 507k from position-ind
   checks one page; a compare of x0 with its RIP has no room in 16 words).
 - **`NATEMU_GTLB` and `u4-gtlb-off` are removed.**
 
+Counts, debug case `speedometer-profile` on the rented M4 (experiment; `91c10b66`, run `20261130-061221-c946`, against
+`0eca232c` with the guard, run `20261130-072516-1c30`; one boot each):
+
+| Counter | Before | With the guard |
+|---|---|---|
+| L1 entries emptied by CR3 loads | 33.81M | 0.92M |
+| L1 fills of a peer's block adopted before (`adoption_refills`) | 47.1M | 20.5M |
+| checked links made | 443k | 232k (203k guarded links into translations) |
+| sampled user exits: checked / guarded | 5,086 / 1,785 | 2,189 / 4,422 |
+| guard misses | 8.58M | 10.66M (4.20M at translations' stubs: a page's first use after a CR3 load) |
+| buckets `lookup` / `miss` / `guest` (vCPU-s) | 12.5 / 15.7 / 72.0 | 6.5 / 14.0 / 65.6 |
+| the boot | 95.2 s | 87.3 s |
+
+What is left checked on that case: a position-independent source's exit into an absolute guarded block (1,555 of
+the 2,189 sampled user checked exits enter an absolute one-page block; 65k such links), and links out of `b` reach
+(146k made, 122 of the sampled exits).
+
 ## 9. Tests
 
 - Unit (`tests/unit -k rust`): the global stub's words decoded (`global_guard_words_read_the_global_table_...`), the
@@ -262,6 +279,11 @@ links, 918k of them into position-independent targets and 507k from position-ind
   - `u4-gtlb-mutated`: the negative control. vCPU 0 drops no translation; the oracle must fail in every run
     (`--mutate --expect-fail`): 300 of 600 calls run the old frame's T.
   - `u4-spin-link` (section 4): strict on `link_trips` (at most a tenth of the passes) and `synced_kicks`.
+  - `u4-guard-xkill-pic` (section 8): the kill storm with A's and B's frames at two more user addresses, the readers
+    at CPL 3 calling A at one and the other in turn: translations of both, a guarded link into B's translation
+    (counted at block size 1), dead stubs of both kinds. `u4-guard-xkill-pic-mutated` is its negative control (the
+    last immediate written stale: the oracle must fail). The `k1-pic-*` cases run at CPL 0, where translations get
+    no stub: they do not reach it.
 - Unit: the translation's stub run on a model of x0-x2 and one slot (`pic_guard_words_take_the_page_from_x0`): it
   passes exactly for x0's page from its frame at its generation on a page fit for position-independent code;
   `pic_page` agrees with `pic::reaches`; `link_decide`'s table with the new form.
