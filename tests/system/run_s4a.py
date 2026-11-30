@@ -4,7 +4,7 @@
     tests/system/run_s4a.py --fexc FEXC --out DIR [--only block-at-oracle,owner-only,flush-store,zero-store-dma]
 
 - `block-at-oracle`: independent `block_at` oracle across store and zero-store K1 stops (`NATEMU_CHECK_BLOCK_AT=1`).
-- `owner-only`: 2-4 vCPUs executing shared guest code (`peer_blocks_skipped >= 1`, `foreign_entries == 0`), plus owner
+- `owner-only`: 2-4 vCPUs executing shared guest code (each vCPU places its own copy, `foreign_entries == 0`), plus owner
   execution and peer skip on a `BLOCK_READY | BLOCK_UNSHAREABLE` record.
 - `flush-store`: 2-4 vCPU store reclamation across code/record/`l2_limit` exhaustion with running peers, HLT/cold AP/INIT
   re-park across epochs, held host reply (`active-peers`), non-idempotent `TestDevice` read + MMIO `PENDING` eviction
@@ -149,7 +149,10 @@ def case_block_at_oracle(a, _host, _runtime):
 
 
 def case_owner_only(a, host, runtime):
-    """Owner-only execution (`peer_blocks_skipped >= 1`, `foreign_entries == 0`) + `BLOCK_READY | BLOCK_UNSHAREABLE`."""
+    """Owner-only execution + `BLOCK_READY | BLOCK_UNSHAREABLE`: every vCPU places its own copy of the shared functions
+    (their RIPs in each vCPU's `block_rips`), the results are right and `foreign_entries == 0`. A peer's copy is no longer
+    read on a lookup (S4a perf plan (2): owner-salted L2 keys), so `peer_blocks_skipped` is not required. No private code
+    is placed in store mode (S4a perf plan (1): `used[0] == peak[0]`, the head's end)."""
     failures, rows = [], []
     out_dir = a.out / 'owner-only'
     fn1, fn2 = 0x120000, 0x120400
@@ -183,16 +186,17 @@ def case_owner_only(a, host, runtime):
         out, _err, probs = _run_checked(host, runtime, a.fexc, text, out_dir / f'n{n}', ends,
                                         env=_clean_env())
         if not probs and out:
-            skips = []
             for v, c in enumerate(out['cpus']):
                 k1 = c['stats']['k1']
                 if k1['store'][0] < 1:
                     probs.append(f'cpu{v} store_regions={k1["store"][0]}')
                 if k1.get('foreign_entries', 0) != 0:
                     probs.append(f'cpu{v} foreign_entries={k1["foreign_entries"]}')
-                skips.append(k1.get('peer_blocks_skipped', 0))
-                if v >= 1 and k1.get('peer_blocks_skipped', 0) < 1:
-                    probs.append(f'cpu{v} peer_blocks_skipped={k1.get("peer_blocks_skipped", 0)}')
+                placed = {smp.num(x) for x in c.get('block_rips', [])}
+                if not {fn1, fn2} <= placed:
+                    probs.append(f'cpu{v} placed {sorted(hex(r) for r in placed)}, want its own {fn1:#x} and {fn2:#x}')
+                if k1['used'][0] != k1['peak'][0]:
+                    probs.append(f'cpu{v} private code used/peak={k1["used"][0]}/{k1["peak"][0]}: placed outside the store')
             g0 = [smp.num(x) for x in out['cpus'][0]['gpr']]
             if (g0[8], g0[9]) != (6, 10):
                 probs.append(f'cpu0 gpr8/9={(g0[8], g0[9])}, want (6, 10)')
@@ -279,8 +283,10 @@ def case_owner_only(a, host, runtime):
             )
         if sum(k0['pic'][4:8]) + k0['pic'][19] < 1:  # refusal::ONE_WORD..PLACE or UNPROVED -> mark_unshareable
             probs.append(f'cpu0 expected pic refusal/UNPROVED >= 1, got {k0["pic"][4:8]} / {k0["pic"][19]}')
-        if k1.get('peer_blocks_skipped', 0) < 1:
-            probs.append(f'cpu1 peer_blocks_skipped={k1.get("peer_blocks_skipped", 0)}, want >= 1')
+        for v in (0, 1):
+            placed = {smp.num(x) for x in out['cpus'][v].get('block_rips', [])}
+            if va_t not in placed:
+                probs.append(f'cpu{v} placed {sorted(hex(r) for r in placed)}, want its own {va_t:#x}')
         if k0.get('foreign_entries', 0) != 0 or k1.get('foreign_entries', 0) != 0:
             probs.append(f'foreign_entries={(k0.get("foreign_entries"), k1.get("foreign_entries"))}')
         if (g0[8], g0[9], g1[8]) != (3, 2, 1):
