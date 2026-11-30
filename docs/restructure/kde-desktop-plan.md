@@ -347,6 +347,11 @@ reproduction defects block.
   2. **The benefit ceiling is small and partly unmeasured.** Confirmed peer-live requests take 7.0-11.9% of pool and
      host time on the cold rows (L5.4). `peer_unknown` is 88-93%, because the diagnostic's presence table evicts.
      First-seen compiles (40-71% of host time) are untouched by any store.
+     **Measured since** ([peer-live-exact.md](peer-live-exact.md), M4, diagnostic build, run `20261130-015636-0721`):
+     with the classification made exact, `peer_unknown` falls to 0.5-1.0%, and confirmed peer-live work is 18-21% of
+     pool and host seconds (42-48% of requests). L5.5's ranges become: `app-chromium-1:start` 0.73-2.25 s of 8.14 s,
+     `session:idle-ready` 1.11-3.72 s, `session:shell` 0.95-3.19 s, `app-firefox-1:start` 0.76-1.86 s (before the
+     store's own lookup and link costs).
   3. **The base is behind `main` before any sharing, and part of it is unexplained.** Speedometer: 3.10 at M1
      (`91fe2a1b`, `perf` build, L5), 2.75 at S1, about 2.45 at S3b, 2.43 at S4a store-off. Nothing attributes the
      roughly 24 s of boot 1 between S2 and S3b (S3 removed A1's low-CR3 plain links; S3b added `away` stores,
@@ -502,8 +507,9 @@ reproduction defects block.
     code-TLB refills; L2 probe lengths; the buckets (lookup, miss, link, host, pool, guest);
   - **a profile** of the one case concerned (buckets, the EL0 sampler, guest `perf`), labelled an experiment;
   - **the baseline:** the M4's stored runs of `main` (`29426291`) with the same cases and options, and one run of
-    `main` where none exists. L5's peer-live counter made exact (a presence table that does not evict) and run once on
-    `main`, so the ceiling is known.
+    `main` where none exists: done, [u-baselines.md](u-baselines.md) (`desktop-kde-browser-profile` at `main`: boot 1
+    291.2 s, Speedometer 3.00, run `20261130-014520-72d5`). L5's peer-live counter made exact and run once on `main`:
+    done, U0 finding 2.
 - **Done when:** the loop's first run, the prototype against `main`, is in this section with its counters, and one turn
   of the loop (build, short cases, desktop, report) takes under an hour on the M4 (estimate; the desktop case is most of
   it).
