@@ -82,9 +82,9 @@ SF, UCODE = 0x17F000, (lambda v: 0x180000 + 0x1000 * v)  # spec-mix
 VEC_IPI = 0x50
 GPR = ('rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi', 'r8', 'r9', 'r10', 'r11', 'r12', 'r13', 'r14', 'r15')
 
-CASES = {'xsmc-storm': ('direct', 'in-page', 'guarded', 'computed', 'crossing', 'ram-alias', 'dma', 'one-region'),
+CASES = {'xsmc-storm': ('direct', 'in-page', 'checked', 'guarded', 'computed', 'crossing', 'ram-alias', 'dma', 'one-region'),
          'herd': ('base',), 'link-peer': ('base',), 'spec-mix': ('base',), 'bp-adopt': ('base',),
-         'guard-xkill': ('base', 'wrap'), 'xas-link': ('base',)}
+         'guard-xkill': ('base', 'user', 'wrap'), 'xas-link': ('base', 'user')}
 
 
 def gate(addr, dpl=0):
@@ -262,6 +262,33 @@ def gprs(c):
     return {r: smp.num(x) for r, x in zip(GPR, c['gpr'])}
 
 
+def user_mode(v):
+    """(memory, CPL 0 text loading them): vCPU v's GDT (0x08 code64, 0x10 data, 0x18 data DPL 3, 0x20 code64 DPL 3, 0x28
+    code32 DPL 3, 0x30 its TSS) and TSS (RSP0: interrupts from CPL 3 run there), and both stacks' pages."""
+    gdt = {0x08: sm.code(), 0x10: sm.data(), 0x18: sm.data(3), 0x20: sm.code(3), 0x28: sm.code(3, l=0, d=1)}
+    image = bytearray(0x40)
+    for sel, raw in gdt.items():
+        image[sel:sel + 8] = raw.to_bytes(8, 'little')
+    image[0x30:0x40] = sm.system_descriptor(TSS(v), 0x67, 9)
+    tss = bytearray(0x68)
+    tss[4:12] = RSP0(v).to_bytes(8, 'little')
+    mem = [(GDT(v), bytes(image)), (GDT(v) + 0x100, (0x3f).to_bytes(2, 'little') + GDT(v).to_bytes(8, 'little')),
+           (TSS(v), bytes(tss)), (RSP0(v) - 0x1000, bytes(0x1000)), (USTACK(v) - 0x1000, bytes(0x1000))]
+    return mem, f'    lgdt [{GDT(v) + 0x100:#x}]\n    mov eax, 0x30\n    ltr ax\n'
+
+
+def to_user(v, target, cs=0x23, rflags=0x3202):
+    """IRETQ to `target` at CPL 3 (64-bit by default; RFLAGS IF = 1, IOPL = 3: the readers' STI and CLI run there)."""
+    return (f'    push 0x1b\n    mov rax, {USTACK(v):#x}\n    push rax\n    push {rflags:#x}\n    push {cs:#x}\n    mov rax, {target}\n'
+            '    push rax\n    iretq\n')
+
+
+def user_body(v, text):
+    """`text` run at CPL 3 in vCPU v's own code page (user, non-global like every page here), ended by INT 0x80."""
+    mem, setup = user_mode(v)
+    return mem, setup + to_user(v, 'u4_user') + 'u4_user:\n' + text + '    int 0x80\n'
+
+
 # ---- Cases: each returns a list of runs {tag, text, ends, extra, env, hooks, shape, s3b, judge, counters} -------------
 def storm(n, variant, mutate):
     K = 400
@@ -282,7 +309,7 @@ def storm(n, variant, mutate):
         s = FP + 0x100
         page[0x100:0x105] = b'\xe9' + (F - (s + 5)).to_bytes(4, 'little', signed=True)
         call = f'    call {s:#x}'
-    elif variant == 'guarded':
+    elif variant in ('checked', 'guarded'):
         funcs.append((PA, b'\xe9' + (F - (PA + 5)).to_bytes(4, 'little', signed=True)))
         call = f'    call {PA:#x}'
         env['NATEMU_PIC'], shape = 'off', False
@@ -313,7 +340,13 @@ def storm(n, variant, mutate):
         if mutate:   # a stale value written last
             w += f'    mov r11d, {K - 1}\n' + write('r11')
     w += ipi_handshake(n) + f'{call}\n    mov r13d, eax\n' + wait_readers(n, DONE) + (f'    mov qword [{SIG:#x}], 3\n' if variant == 'dma' else '')
-    bodies = [w] + [reader(v, call, IMM) for v in range(1, n)]
+    mem = []
+    if variant == 'guarded':    # readers at CPL 3: guard A's links (user context, non-global leaves)
+        users = [user_body(v, reader(v, call, IMM)) for v in range(1, n)]
+        mem = [x for m, _ in users for x in m]
+        bodies = [w] + [b for _, b in users]
+    else:
+        bodies = [w] + [reader(v, call, IMM) for v in range(1, n)]
 
     def judge(g):
         p = []
@@ -332,13 +365,18 @@ def storm(n, variant, mutate):
     counters = [('unified', 'kills', '>=', 1)]
     if n > 1:
         counters += [('unified', 'kill_kicks', '>=', 1), ('unified', 'drains', '>=', 1)]
-    if variant == 'guarded':
-        counters += [('unified', 'links_guarded', '>=', 1)]
+    if variant == 'checked':
+        counters += [('unified', 'links_checked', '>=', 1)]
+    if variant == 'guarded' and n > 1:
+        counters += [('unified', 'links_guarded', '>=', 1), ('unified', 'guard_miss_dead', '>=', 1)]
     if variant == 'in-page':
         counters += [('unified', 'links_local', '>=', 1)]
     if variant == 'one-region':
-        counters += [('stats', 'flushes', '>=', n + 1), ('unified', 'resets.l2', '>=', 1)] + ([('k1', 'barrier_requests', '>=', 1)] if n > 1 else [])
-    return [dict(tag=variant, bodies=bodies, funcs=funcs, extra=extra, env=env, shape=shape, s3b=s3b, judge=judge, counters=counters)]
+        # (Whichever span fills first: at one vCPU the records do.)
+        counters += [('stats', 'flushes', '>=', n + 1), ('unified', 'resets.code+resets.records+resets.l2', '>=', 1)]
+        counters += [('k1', 'barrier_requests', '>=', 1)] if n > 1 else []
+    return [dict(tag=variant, bodies=bodies, funcs=funcs, memory=mem, extra=extra, env=env, shape=shape, s3b=s3b, judge=judge,
+                 counters=counters)]
 
 
 def chain(mutate):
@@ -400,8 +438,11 @@ def link_peer(n, variant, mutate):
             if got != (r9, d8) or (v and g[v]['r12'] < 1):
                 p.append(f"cpu{v}: T ran {got[0]} times and S {got[1]} with the exit taken, want {r9} and {d8} (S before: {g[v]['r12']})")
         return p
-    counters = [('unified', 'links_local', '>=', 1), ('unified', 'link_trips', '<=', 16 * n)]
-    return [dict(tag='base', bodies=[w] + [peer(v) for v in range(1, n)], funcs=[(LP, bytes(page))], judge=judge, counters=counters)]
+    # (Trips are reported, not bounded: a reader spinning in generated code stays behind T's stamp until its next timer
+    # interrupt, so links into fresh blocks wait (design hypothesis C).)
+    counters = [('unified', 'links_local', '>=', 1)]
+    return [dict(tag='base', bodies=[w] + [peer(v) for v in range(1, n)], funcs=[(LP, bytes(page))], judge=judge, counters=counters,
+                 metrics=[('unified', 'link_trips'), ('unified', 'links_deferred_synced')])]
 
 
 def spec_values(v):
@@ -413,24 +454,17 @@ def spec_mix(n, variant, mutate):
     sf = P.asm(f'org {SF:#x}\nbits 32\n    fld st0\n    fadd st0, st{1 if mutate else 2}\n    fistp dword [ebx]\n    add esi, [ebx]\n    ret')
     mem, bodies, funcs = [], [], [(SF, sf)]
     for v in range(n):
-        gdt = {0x08: sm.code(), 0x10: sm.data(), 0x18: sm.data(3), 0x20: sm.code(3), 0x28: sm.code(3, l=0, d=1)}
-        image = bytearray(0x40)
-        for sel, raw in gdt.items():
-            image[sel:sel + 8] = raw.to_bytes(8, 'little')
-        image[0x30:0x40] = sm.system_descriptor(TSS(v), 0x67, 9)
-        tss = bytearray(0x68)
-        tss[4:12] = RSP0(v).to_bytes(8, 'little')
+        umem, setup = user_mode(v)
+        mem += umem
         vals = spec_values(v)
-        mem += [(GDT(v), bytes(image)), (GDT(v) + 0x100, (0x3f).to_bytes(2, 'little') + GDT(v).to_bytes(8, 'little')),
-                (TSS(v), bytes(tss)), (VALS(v), b''.join(x.to_bytes(4, 'little') for x in vals))]
+        mem.append((VALS(v), b''.join(x.to_bytes(4, 'little') for x in vals)))
         user = P.asm(f'org {UCODE(v):#x}\nbits 32\n    mov ebx, {RES(v):#x}\n    xor esi, esi\n    mov ecx, {K}\n.l:\n    call {SF:#x}\n'
                      '    dec ecx\n    jnz .l\n    int 0x80')
         funcs.append((UCODE(v), user))
-        mem += [(RSP0(v) - 0x1000, bytes(0x1000)), (USTACK(v) - 0x1000, bytes(0x1000))]
-        bodies.append(f'    lgdt [{GDT(v) + 0x100:#x}]\n    mov eax, 0x30\n    ltr ax\n    fninit\n'
+        bodies.append(setup + '    fninit\n'
                       + ''.join(f'    fild dword [{VALS(v) + 4 * k:#x}]\n' for k in range(len(vals)))
                       + f'    mov eax, 0x1b\n    mov ds, eax\n    mov es, eax\n    xor eax, eax\n    mov fs, eax\n    mov gs, eax\n'
-                      f'    push 0x1b\n    mov rax, {USTACK(v):#x}\n    push rax\n    push 2\n    push 0x2b\n    mov rax, {UCODE(v):#x}\n    push rax\n    iretq\n')
+                      + to_user(v, hex(UCODE(v)), cs=0x2b, rflags=2))
 
     def judge(g):
         p = []
@@ -440,7 +474,8 @@ def spec_mix(n, variant, mutate):
             if g[v]['rsi'] != want or g[v]['rcx'] != 0:
                 p.append(f"cpu{v} (x87 depth {len(vals)}): sum {g[v]['rsi']}, want {want} (ecx {g[v]['rcx']})")
         return p
-    counters = [('unified', 'refusals', '>=', 1)] if n > 1 else []
+    # (D11 refusals need a guess test: a one-instruction block has none.)
+    counters = [('unified', 'refusals', '>=', 1, 'default-block')] if n > 1 else []
     return [dict(tag='base', bodies=bodies, funcs=funcs, memory=mem, judge=judge, counters=counters)]
 
 
@@ -477,7 +512,8 @@ def bp_adopt(n, variant, mutate):
             elif x['r14']:
                 p.append(f"cpu{v} (not armed): took #DB {x['r14']} times")
         return p
-    counters = [('unified', 'refusals_debug', '>=', 1)] if n > 1 else []
+    # (A one-instruction block has no later instruction to hold the breakpoint: nothing to refuse.)
+    counters = [('unified', 'refusals_debug', '>=', 1, 'default-block')] if n > 1 else []
     return [dict(tag='base', bodies=bodies, funcs=[(BA, bytes(page))], judge=judge, counters=counters)]
 
 
@@ -494,14 +530,20 @@ def guard_xkill(n, variant, mutate):
             f'    cmp r8d, {W + 1}\n    jne {lw}\n')
     final, s3b = W >> 3, None
     stale = f'    mov dword [{IMMB:#x}], {final - 1}\n' if mutate else ''
+    w = '    xor r9d, r9d\n'
     if variant == 'wrap':
-        final = 0x1000
-        s3b = f'store-gen-rolled-dma,{SIG:x},{GO:x},{IMMB:x},{final if not mutate else W >> 3:x}'
-        w = (wait_readers(n) + f'    xor r9d, r9d\n{call}\n    mov qword [{SIG:#x}], 1\n' + wait_go(1) + loop
-             + f'{call}\n    mov qword [{SIG:#x}], 2\n' + wait_go(2) + f'{call}\n' + check(final, 0x10003))
-    else:
-        w = wait_readers(n) + '    xor r9d, r9d\n' + loop + stale
-    w += ipi_handshake(n) + f'{call}\n    mov r13d, eax\n' + wait_readers(n, DONE) + (f'    mov qword [{SIG:#x}], 3\n' if variant == 'wrap' else '')
+        # B's page preset to generation 0xFFFC before anyone executes from it (the hook refuses a page with a code mark):
+        # its low 16 bits wrap at the fourth kill, under live guarded links.
+        s3b = f'gen-preset,{SIG:x},{GO:x},{IMMB:x},fffc'
+        w += f'    mov qword [{SIG:#x}], 1\n' + wait_eq(GO, 1)
+    w += wait_readers(n) + loop + stale
+    w += ipi_handshake(n) + f'{call}\n    mov r13d, eax\n' + wait_readers(n, DONE) + (f'    mov qword [{SIG:#x}], 2\n' if variant == 'wrap' else '')
+    gate_go = wait_eq(GO, 1) if variant == 'wrap' else ''
+    if variant == 'base':
+        readers, mem = [gate_go + reader(v, call, IMMB) for v in range(1, n)], []
+    else:   # readers at CPL 3: guard A's links (user context, non-global leaves)
+        users = [user_body(v, gate_go + reader(v, call, IMMB)) for v in range(1, n)]
+        readers, mem = [b for _, b in users], [x for m, _ in users for x in m]
 
     def judge(g):
         p = []
@@ -514,11 +556,14 @@ def guard_xkill(n, variant, mutate):
             if g[v]['r9'] or g[v]['r10'] or g[v]['r8'] < 1:
                 p.append(f"cpu{v}: {g[v]['r9']} values went backwards, {g[v]['r10']} above the stored immediate ({g[v]['r8']} calls)")
         return p
-    counters = [('unified', 'links_guarded', '>=', 1)] + ([('unified', 'guard_miss_dead', '>=', 1)] if n > 1 else [])
+    if variant == 'base':
+        counters = [('unified', 'links_checked', '>=', 1)]
+    else:
+        counters = [('unified', 'links_guarded', '>=', 1), ('unified', 'guard_miss_dead', '>=', 1)] if n > 1 else []
     if variant == 'wrap':
-        counters += [('k1', 'barrier_requests', '>=', 1), ('unified', 'gen16_wraps', '>=', 1), ('unified', 'resets.wrap', '>=', 1)]
-    return [dict(tag=variant, bodies=[w] + [reader(v, call, IMMB) for v in range(1, n)], funcs=funcs,
-                 env={'NATEMU_PIC': 'off'}, shape=False, s3b=s3b, judge=judge, counters=counters)]
+        counters += [('unified', 'gen16_wraps', '>=', 1), ('unified', 'resets.wrap', '>=', 1)]
+    return [dict(tag=variant, bodies=[w] + readers, funcs=funcs, memory=mem, env={'NATEMU_PIC': 'off'}, shape=False, s3b=s3b,
+                 judge=judge, counters=counters)]
 
 
 def xas_link(n, variant, mutate):
@@ -532,15 +577,21 @@ def xas_link(n, variant, mutate):
         funcs.append((XT(v), bytes(t)))
     mem, cr3 = tables(n, lambda v: {1: XS, 2: XT(0 if mutate else v)})
     l = lab('x')
-    bodies = [f'    mov qword [{READY + 8 * v:#x}], 1\n' + ''.join(wait_eq(READY + 8 * j, 1) for j in range(n))
-              + f'    xor r8d, r8d\n    xor r9d, r9d\n    mov ecx, {K}\n{l}:\n    mov rdx, {HI + 0x1100:#x}\n    call rdx\n    inc r8\n'
-              f'    cmp eax, {0x5000 + v:#x}\n    je {l}_ok\n    inc r9\n{l}_ok:\n    dec ecx\n    jnz {l}\n' for v in range(n)]
+    loops = [f'    mov qword [{READY + 8 * v:#x}], 1\n' + ''.join(wait_eq(READY + 8 * j, 1) for j in range(n))
+             + f'    xor r8d, r8d\n    xor r9d, r9d\n    mov ecx, {K}\n{l}:\n    mov rdx, {HI + 0x1100:#x}\n    call rdx\n    inc r8\n'
+             f'    cmp eax, {0x5000 + v:#x}\n    je {l}_ok\n    inc r9\n{l}_ok:\n    dec ecx\n    jnz {l}\n' for v in range(n)]
+    if variant == 'user':   # every vCPU at CPL 3: S's link to T is guarded (T's page is user and non-global)
+        users = [user_body(v, loops[v]) for v in range(n)]
+        bodies, mem = [b for _, b in users], mem + [x for m, _ in users for x in m]
+    else:
+        bodies = loops
 
     def judge(g):
         return [f"cpu{v}: {g[v]['r9']} of {g[v]['r8']} calls ran another vCPU's T (want 0 of {K})"
                 for v in range(n) if g[v]['r9'] or g[v]['r8'] != K]
-    return [dict(tag='base', bodies=bodies, funcs=funcs, memory=mem, cr3=cr3, env={'NATEMU_PIC': 'off'}, shape=False,
-                 judge=judge, counters=[('unified', 'links_guarded', '>=', 1)])]
+    counters = [('unified', 'links_guarded' if variant == 'user' else 'links_checked', '>=', 1)]
+    return [dict(tag=variant, bodies=bodies, funcs=funcs, memory=mem, cr3=cr3, env={'NATEMU_PIC': 'off'}, shape=False,
+                 judge=judge, counters=counters)]
 
 
 BUILD = {'xsmc-storm': storm, 'herd': herd, 'link-peer': link_peer, 'spec-mix': spec_mix, 'bp-adopt': bp_adopt,
@@ -554,14 +605,18 @@ CLEAR = ('NATEMU_STOP_TEST', 'NATEMU_PIC_TEST', 'NATEMU_STORE_TEST', 'NATEMU_STO
 
 
 def field(obj, name):
-    """A dotted name inside nested objects (`resets.breakpoint`); a list ([supervisor, user]) counts as its sum."""
+    """A dotted name inside nested objects (`resets.breakpoint`), or a sum of such (`resets.code+resets.l2`); a list
+    ([supervisor, user]) counts as its sum. None when any part is absent."""
+    if '+' in name:
+        parts = [field(obj, x) for x in name.split('+')]
+        return None if None in parts else sum(parts)
     for part in name.split('.'):
         obj = obj.get(part) if isinstance(obj, dict) else None
     return sum(obj) if isinstance(obj, list) else obj if isinstance(obj, int) else None
 
 
 def counter_value(out, cpus, where, name):
-    """Summed over vCPUs; None when absent. `unified`: the run's object, or each vCPU's (stats or stats.k1)."""
+    """Summed over vCPUs; None when absent. `unified`: the run's object, or each vCPU's (`stats.k1.unified` on u23)."""
     if where == 'unified':
         if isinstance(out.get('unified'), dict):
             return field(out['unified'], name)
@@ -569,16 +624,18 @@ def counter_value(out, cpus, where, name):
         found = [f for f in found if isinstance(f, dict)]
         if not found or any(field(f, name) is None for f in found):
             return None
-        # (One VM-wide object, repeated in every vCPU's report, counts once; per-vCPU objects are summed.)
-        return field(found[0], name) if all(f == found[0] for f in found) else sum(field(f, name) for f in found)
+        return sum(field(f, name) for f in found)
     vals = [field(c['stats'] if where == 'stats' else c['stats'].get('k1', {}), name) for c in cpus]
     return None if None in vals else sum(vals)
 
 
-def counter_checks(out, checks):
+def counter_checks(out, checks, block):
+    """Each check (where, name, op, bound[, 'default-block']); the last form only at the default block size."""
     cpus = out.get('cpus') or [out]
     res = {}
-    for where, name, op, bound in checks:
+    for where, name, op, bound, *only in checks:
+        if only and block:
+            continue
         got = counter_value(out, cpus, where, name)
         key = f'{where}.{name} {op} {bound}'
         if got is None:
@@ -605,7 +662,7 @@ def run_one(a, case, n, block, r):
         extra += ['--s3b-test', r['s3b']]
     rc, out, err = s3.driver(host, runtime, a.fexc, text, work, extra + ([str(block)] if block else []), timeout=a.timeout,
                              env=env, shape=r.get('shape', True))
-    problems, counters = [], {}
+    problems, counters, metrics = [], {}, {}
     if rc != 0 or not out:
         problems.append(f'driver exit {rc}: {err.strip()[-600:]}')
     else:
@@ -616,11 +673,13 @@ def run_one(a, case, n, block, r):
             problems += [f'cpu{v} {p}' for p in s3.per_vcpu_checks(c) if 'host requests' not in p]
         if not problems:
             problems += r['judge']([gprs(c) for c in cpus])
-        counters = counter_checks(out, r['counters'])
+        counters = counter_checks(out, r['counters'], block)
+        cpus_ = out.get('cpus') or [out]
+        metrics = {f'{w}.{m}': counter_value(out, cpus_, w, m) for w, m in r.get('metrics', [])}
         if a.strict_counters:
             problems += [f'counter {k}: {v}' for k, v in counters.items() if v.startswith('fail')]
-    print(f"{name}: {'ok' if not problems else problems} counters {counters}", flush=True)
-    return {'name': name, 'problems': problems, 'counters': counters}
+    print(f"{name}: {'ok' if not problems else problems} counters {counters}" + (f' metrics {metrics}' if metrics else ''), flush=True)
+    return {'name': name, 'problems': problems, 'counters': counters, 'metrics': metrics}
 
 
 def main():
