@@ -1248,6 +1248,34 @@ unsafe fn sys_commit(
     }
     let context = s.cpu.code_context();
     cache::select_l1(context);
+    // U6: the target as the dispatcher would find it. An L1 entry of this RIP in the context's table is a block this
+    // vCPU admitted and has not drained since, under a mapping no TLB event has taken (a guard stub's entry: checked
+    // against the code TLB here, as the stub would): generated code enters it from a computed exit with no further
+    // check, and so does this. No shared-table lookup, no walk, no `admit`, no fill. (`main`'s `sys_fast` took a
+    // current block the same way.) Anything else goes the long way below, which fills the entry.
+    if s.cpu.rip != s.stop_at {
+        let p = crate::perf::enter(crate::perf::LOOKUP);
+        let hit = cache::l1_current(s.cpu.rip, context).filter(|&id| {
+            let b = cache::block_by_id(id);
+            b.flags & cache::SYSTEM == 0
+                && !(s.cpu.rflags & RFLAGS_RF != 0 && (b.flags & cache::STI_FIRST != 0 || first_test_fires(b)))
+        });
+        crate::perf::leave(p);
+        if let Some(target_id) = hit {
+            s.l2_hits += 1;
+            if ran.is_some_and(|id| s.generation != generation || cache::block_by_id(id).flags & cache::DEAD != 0) {
+                s.stale_links += 1;
+            }
+            #[cfg(feature = "perf")]
+            {
+                cache::control().system_from[SYS_FAST] += 1;
+            }
+            unsafe {
+                try_enter(s, Some(target_id));
+                dispatch(s)
+            }
+        }
+    }
     let p = crate::perf::enter(crate::perf::LOOKUP);
     let mut walks = WalkCache::new();
     let found = if s.cpu.rip == s.stop_at {

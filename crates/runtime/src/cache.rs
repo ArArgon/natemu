@@ -1543,6 +1543,39 @@ pub fn lookup(
     Ok(Some((b, matched_walked)))
 }
 
+/// U6: the block the dispatcher's L1 holds for `rip` in the current table (the one [`select_l1`] just chose for
+/// `context`), when generated code would enter it from a computed exit: its entry is there (so `admit` admitted it for
+/// this vCPU and nothing has drained it, and no TLB event or INVLPG has emptied it), and, for an entry into a guard
+/// stub, the code TLB holds its page with the block's frame and generation (the stub's own test: such an entry
+/// outlives CR3 loads, the code TLB does not). The resident may then enter the block's body as the stub would.
+pub fn l1_current(rip: u64, context: u64) -> Option<u32> {
+    let c = control();
+    let t = c.l1_table as usize;
+    if c.l1_contexts[t] != context || c.pic_test != 0 {
+        return None;
+    }
+    let (w0, w1) = area::l1_slots_of(rip);
+    for i in [w0, w1] {
+        if area::segment_slot(t, i) {
+            continue;
+        }
+        let [tag, target] = unsafe { dl1(t, i).read() };
+        if tag != rip {
+            continue;
+        }
+        let id = l1_block(t, i);
+        if id == 0 {
+            return None;
+        }
+        let b = block_by_id(id);
+        if b.flags & GUARDED != 0 && target == block_guard_entry(code_of(b)) {
+            let held = unsafe { ctlb_table().add(area::ctlb_slot(rip)).read() };
+            return (guards_on() && held == area::ctlb_entry(rip, b.source_gpa[0], b.page_generations[0])).then_some(id);
+        }
+        return Some(id);
+    }
+    None
+}
 /// Read-only `shared::Table` probe for `sys_fast` / `bell::Here::target` (zero `Control`/`REMAP_INDEX` mutation).
 pub fn lookup_peek(
     rip: u64,
