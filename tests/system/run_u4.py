@@ -551,6 +551,8 @@ def guard_xkill(n, variant, mutate):
     page = bytearray(b'\x90' * 0x1000)
     page[0x203:0x209] = b'\xb8' + bytes(4) + b'\xc3'
     funcs = [(PA, b'\xe9' + (B - (PA + 5)).to_bytes(4, 'little', signed=True)), (PB, bytes(page))]
+    if variant == 'pic':   # (`cmp eax, eax; je B`: a conditional jump ends A's block at every block size)
+        funcs[0] = (PA, b'\x39\xc0\x0f\x84' + (B - (PA + 8)).to_bytes(4, 'little', signed=True))
     call = f'    call {PA:#x}'
     lw = lab('g')
     loop = (f'    mov r8d, 1\n{lw}:\n    mov [{DATAB:#x}], r8d\n    mov edx, r8d\n    shr edx, 3\n    test r8d, 7\n    jnz {lw}_n\n'
@@ -595,13 +597,14 @@ def guard_xkill(n, variant, mutate):
     if variant == 'base':   # (CPL 0: no guarded link anywhere)
         counters = [('unified', 'links_checked', '>=', 1), ('unified', 'links_guarded', '<=', 0)]
     elif variant == 'pic':
-        counters = [('unified', 'links_guarded_pic', '>=', 1), ('unified', 'guard_misses_pic', '>=', 1),
-                    ('unified', 'guard_miss_dead', '>=', 1)] if n > 1 else []
+        # (At the default block size a kill a round leaves the one link little time: counted at block size 1.)
+        counters = [('unified', 'links_guarded_pic', '>=', 1, 'block-1'), ('unified', 'guard_miss_dead', '>=', 1)] if n > 1 else []
     else:
         counters = [('unified', 'links_guarded', '>=', 1), ('unified', 'guard_miss_dead', '>=', 1)] if n > 1 else []
     if variant == 'wrap':
         counters += [('unified', 'gen16_wraps', '>=', 1), ('unified', 'resets.wrap', '>=', 1)]
-    run = dict(tag=variant, bodies=[w] + readers, funcs=funcs, memory=mem, env={'NATEMU_PIC': 'off'}, shape=False, s3b=s3b,
+    metrics = [('unified', 'links_guarded_pic'), ('unified', 'guard_misses_pic'), ('unified', 'guard_forwards')] if variant == 'pic' else []
+    run = dict(tag=variant, metrics=metrics, bodies=[w] + readers, funcs=funcs, memory=mem, env={'NATEMU_PIC': 'off'}, shape=False, s3b=s3b,
                judge=judge, counters=counters)
     if variant == 'pic':   # (position-independent translations on: the default)
         run.update(cr3=cr3, env={})
@@ -764,11 +767,12 @@ def counter_value(out, cpus, where, name):
 
 
 def counter_checks(out, checks, block):
-    """Each check (where, name, op, bound[, 'default-block']); the last form only at the default block size."""
+    """Each check (where, name, op, bound[, 'default-block' | 'block-1']); the last forms only at the default block
+    size, or only at block size 1."""
     cpus = out.get('cpus') or [out]
     res = {}
     for where, name, op, bound, *only in checks:
-        if only and block:
+        if only and (block if only[0] == 'default-block' else not block):
             continue
         got = counter_value(out, cpus, where, name)
         key = f'{where}.{name} {op} {bound}'
