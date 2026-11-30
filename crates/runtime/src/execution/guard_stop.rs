@@ -70,10 +70,11 @@ pub(super) fn entry(s: &mut State, f: &mut NativeFrame, code_id: Option<u32>) ->
         {
             fail(s, 15, u64::from(GUARDED), u64::from(owner_block.flags));
         }
-        let pc = owner_block.guard_entry();
+        // (The guard as this vCPU executes it: the store's code in store mode, through its writable alias.)
+        let pc = cache::block_guard_entry(owner_block);
         let offset = pc - cache::exec_code_va();
         let original = cache::word(offset);
-        if head_offset(offset) != offset || region(offset) != 0 {
+        if head_word(offset) {
             cache::rewrite_head(offset, BRK_WORD);
         } else {
             cache::rewrite(offset, BRK_WORD);
@@ -156,7 +157,7 @@ pub(super) fn entry(s: &mut State, f: &mut NativeFrame, code_id: Option<u32>) ->
     if cache::state_acquire(b) & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY || b.flags & DEAD != 0 {
         fail(s, 6, expected, slot);
     }
-    let pc = if word == BODY { b.entry() } else { b.guard_entry() + word * 4 };
+    let pc = if word == BODY { cache::block_entry(b) } else { cache::block_guard_entry(b) + word * 4 };
     let offset = pc - cache::exec_code_va();
     let hint = cache::control().pc_hints[(offset >> 2) as usize % PC_HINTS];
     if hint == cache::id_of(b) {
@@ -168,7 +169,15 @@ pub(super) fn entry(s: &mut State, f: &mut NativeFrame, code_id: Option<u32>) ->
     // Seed a live register in the entry frame without changing `s.cpu`: if an exact SGI at a guard word skips
     // banking (`at_once`), the recorded state keeps the stale `r10` instead of `LIVE_R10`.
     f.x[SRA[10] as usize] = LIVE_R10;
-    Some(b.guard_entry())
+    Some(cache::block_guard_entry(b))
+}
+/// Whether code-area offset `off` is a head word (a region's head alias): the store's layout in store mode.
+fn head_word(off: u64) -> bool {
+    if cache::store_regions() != 0 {
+        natemu_abi::execution::cache::store::in_region(off) < natemu_abi::execution::cache::REGION_HEAD
+    } else {
+        head_offset(off) != off || region(off) != 0
+    }
 }
 
 #[inline(never)] // Like `interrupted`, this path banks its own exception-stack state.
@@ -200,7 +209,7 @@ pub(super) fn interrupt(s: &State, intid: u64, elr: u64) -> bool {
         halt(&s, stop::BAD_REPLY)
     }
     let off = pc - cache::exec_code_va();
-    if head_offset(off) != off || region(off) != 0 {
+    if head_word(off) {
         cache::rewrite_head(off, original as u32);
     } else {
         cache::rewrite(off, original as u32);

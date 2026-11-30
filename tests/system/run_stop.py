@@ -534,8 +534,9 @@ def run_d5_guard(a, host, runtime):
             problems.append(f'r8={r8} r9={r9} r10={r10}, want equal in [{n_iters}, {max_iters}]')
         if k1.get('store', [0])[0] < 1:
             problems.append(f"store={k1.get('store')}, want store_regions >= 1")
-        if fk.get('links_guarded', 0) != 0 or fk.get('links_checked_cross', 0) < 1:
-            problems.append(f'fkeys={fk}, want links_guarded == 0 and links_checked_cross >= 1')
+        # (Store mode places D12's checked exits with the block: no dynamic link, so `links_checked_cross` stays 0.)
+        if fk.get('links_guarded', 0) != 0:
+            problems.append(f'fkeys={fk}, want links_guarded == 0')
         if c['kicks']['stops_entry'] < 1:
             problems.append(f"stops_entry={c['kicks']['stops_entry']}, want >= 1 (in_guard doorbell)")
         sp = _mem_map(c)[sync_page]
@@ -588,7 +589,10 @@ def run_d5_guard(a, host, runtime):
                 problems.append(f"guard-rf-stub SGI mismatch: native={got['native']} kicks={got['kicks']}")
             if smp.num(got['rip']) != owner or (smp.num(got['rflags']) & 0x10000) != 0:
                 problems.append(f"guard-rf-stub rip={got['rip']} rflags={got['rflags']}, want owner {owner:#x} and RF==0")
-            if gk1.get('store', [0])[0] < 1 or gfk.get('links_guarded', 0) != 0 or gfk.get('links_checked_cross', 0) < 1:
+            # Store mode: no dynamic link is made (D12's checked exits are placed with the block), so
+            # `links_checked_cross` stays 0; the SGI at the guard's breakpoint (elr == wanted, above) is what shows the
+            # checked exit reached the intended guard.
+            if gk1.get('store', [0])[0] < 1 or gfk.get('links_guarded', 0) != 0:
                 problems.append(f'guard-rf-stub store={gk1.get("store")} fkeys={gfk}')
             if gk1.get('guard_stop_break', [0, 0, 0]) != [0, 0, 0]:
                 problems.append(f"guard-rf-stub guard_stop_break={gk1.get('guard_stop_break')}")
