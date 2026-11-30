@@ -743,7 +743,10 @@ sw1: pause
 sw2: pause
     cmp qword [{sc_done1:#x}], 1
     jne sw2"""
-    sc_prog, _ = apic.build('s4a-contended-retry', 'x2', [sc_c0, sc_c1], [0x50])
+    # CPU 0 enables its APIC late (`apic.head`'s `late`): the driver must wait for it to be parked in its HLT before it
+    # lets CPU 1 send (U7: on a host where CPU 0's prologue was the slower one, the IPI met a software-disabled APIC and
+    # was discarded, and CPU 0 halted for good).
+    sc_prog, _ = apic.build('s4a-contended-retry', 'x2', [sc_c0, sc_c1], [0x50], late={0: apic.LATE})
     sc_prog['bodies'].append({'addr': hex(sc_fn), 'code': ref.assemble('ret').hex()})
     sc_text = events.description(sc_prog, [[], []])
     out, _err, probs = _run_checked(
@@ -800,7 +803,7 @@ fw2: mov rax, [{fb_ipi_sent:#x}]
     jne fw2"""
     fb_prog, _ = apic.build(
         's4a-fallback-step', 'x', [fb_c0, fb_c1], [0x50, 0x51],
-        bodies={0x51: f'    inc qword [{fb_ipi_count:#x}]'},
+        bodies={0x51: f'    inc qword [{fb_ipi_count:#x}]'}, late={0: apic.LATE},  # as `store-contended-retry`
     )
     fb_prog['bodies'].append({'addr': hex(fb_fn), 'code': fb_fn_bytes.hex()})
     fb_text = f'region {fb_fn:#x} 0x1000\n' + events.description(fb_prog, [[], []])

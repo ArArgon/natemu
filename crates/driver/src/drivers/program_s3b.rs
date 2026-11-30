@@ -1215,9 +1215,14 @@ fn run_store_contended_retry(spec: &Spec, backing: &Backing, ended: &AtomicBool)
     };
     let h = Hooks::new(backing);
     let timeout = Duration::from_secs(15);
+    // vCPU 0 parked in its HLT first (U7): until then its APIC may still be software disabled, and the IPI vCPU 1 sends at
+    // `go0` is discarded (SDM Vol.3 11.4.7.2), or the hook armed below is reached by its prologue's own reclamations.
     wait_until(backing, ended, timeout, || {
-        ram_u64(backing, sig1).unwrap_or(0) >= 1 && backing.store_code_fill() >= 262_144
-    })?;
+        ram_u64(backing, sig1).unwrap_or(0) >= 1
+            && backing.store_code_fill() >= 262_144
+            && execution::idle(execution::park_state(backing.memory(), 0))
+    })
+    .map_err(|e| format!("start: {e}"))?;
     let tag = h.arm(0, AFTER_STORE_RETRY)?;
     // U7 diagnostics: vCPU 0's event record (its published APIC word, `halted`) as vCPU 1 is told to send.
     let at_go = format!("at go0 v0 events={:x?}", execution::events_snapshot(backing.memory(), 0));
@@ -1246,9 +1251,13 @@ fn run_store_fallback_step(spec: &Spec, backing: &Backing, ended: &AtomicBool) -
     };
     let h = Hooks::new(backing);
     let timeout = Duration::from_secs(15);
+    // vCPU 0 parked in its HLT first (U7, as in `run_store_contended_retry`).
     wait_until(backing, ended, timeout, || {
-        ram_u64(backing, sig1).unwrap_or(0) == 1 && backing.store_l2_live() == 1
-    })?;
+        ram_u64(backing, sig1).unwrap_or(0) == 1
+            && backing.store_l2_live() == 1
+            && execution::idle(execution::park_state(backing.memory(), 0))
+    })
+    .map_err(|e| format!("store-fallback-step start: {e}"))?;
     // One reclamation per guest instruction (`handle_store_full`): the peer takes the freed L2 entry once, and the
     // requester's next `Full` goes to the step slot.
     const RECLAIMS: u64 = 1;

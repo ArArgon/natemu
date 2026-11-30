@@ -254,18 +254,23 @@ def dest_expected(n):
 SOURCE = 0x510
 
 
-def stress_program(n, k=300, m='x'):
+def stress_program(n, k=300, m='x', late=apic.LATE):
     """Asynchronous lines across n CPUs: CPU i owns GSI 16 + i, routed (pin 16 + i, vector 0x70 + i, physical) to CPU
     (i + 1) % n. Each round asks the host's test source for the line after a pseudo-random 0..255 us, then waits for the
     target's handler to report it done: k edge rounds, then k level rounds (the target's handler deasserts the line
     through the source's port +4 before its EOI). Each target counts every delivery and every completion per source.
     IOREGSEL/IOWIN is one shared index pair: entries are written under a guest lock with IF = 0 (as Linux's
-    `ioapic_lock`), and handlers learn the trigger mode from the source's flag, never from the I/O APIC."""
-    texts, lock = [], SHARED + 0x400
+    `ioapic_lock`), and handlers learn the trigger mode from the source's flag, never from the I/O APIC.
+    No CPU asks for a line before every CPU's APIC is software enabled (READY(i) at SHARED + 8 i): an edge routed to a
+    software-disabled APIC is discarded (SDM Vol.3 11.4.7.2), and its source would wait for good. CPU 1 enables its APIC
+    `late` rounds after the others (`apic.head`), so every run needs the handshake (without it source 0's first edge to
+    CPU 1 is lost)."""
+    texts, lock, ready = [], SHARED + 0x400, SHARED
     for i in range(n):
         tgt, v, pin = (i + 1) % n, 0x70 + i, 16 + i
         done, level = SHARED + 0x200 + 8 * i, SHARED + 0x300 + 8 * i
-        t = [map_pages(), f'    mov r15, {0x9e3779b97f4a7c15 ^ (i + 1):#x}']
+        t = [map_pages(), f'    mov r15, {0x9e3779b97f4a7c15 ^ (i + 1):#x}', f'    mov qword [{ready + 8 * i:#x}], 1', '5:', '    pause']
+        t += [f'    cmp qword [{ready + 8 * j:#x}], 1\n    jne 5b' for j in range(n)]
         for phase, (low, flag) in enumerate(((v, 0), (0x8000 | v, 0x100))):
             t += ['    cli', '3:', '    mov eax, 1', f'    xchg [{lock:#x}], eax', '    test eax, eax', '    jnz 3b',
                   entry(pin, low, tgt << 24), f'    mov qword [{lock:#x}], 0', f'    mov qword [{level:#x}], {phase}', '    sti',
@@ -287,7 +292,7 @@ def stress_program(n, k=300, m='x'):
         level = f'    mov eax, {pin:#x}\n    mov edx, {SOURCE + 4:#x}\n    out dx, eax'
         bodies.append({v: '\n'.join([f'    cmp qword [{SHARED + 0x300 + 8 * src:#x}], 0', '    je 1f', level, '1:']),
                        v + 0x100: f'    inc qword [{SHARED + 0x200 + 8 * src:#x}]'})   # done, after the EOI
-    progs, labels = build(f'l4a-stress-{m}', m, texts, [0x70 + i for i in range(n)], bodies)
+    progs, labels = build(f'l4a-stress-{m}', m, texts, [0x70 + i for i in range(n)], bodies, late={1: late})
     return progs, labels
 
 
