@@ -1010,8 +1010,9 @@ pub fn fill_head(dispatcher: &[u8]) -> bool {
         }
     }
     synchronize_head(area::DISPATCH as u64, area::DISPATCH_BYTES);
-    // U6: in its resident now, as at an entry from generated code (its first `eret` comes after this).
-    synced_back();
+    // U6: all ones, as the host left it: a vCPU starts away (it may wait long for its mailbox or a SIPI), and the
+    // start's `barrier_return` stamps it before its first block ([`synced_back`]).
+    synced_away();
     control().synced_ptr = synced_own() as *const AtomicU64 as u64;
     control().l1_table == 0 && form
 }
