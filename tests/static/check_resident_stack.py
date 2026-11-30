@@ -27,7 +27,9 @@ the source (which calls each function makes before it halts), not derived from t
 the declared calls exist and sums their depths. The gate bound plus that path must fit too, and the boot path its reservation, with the same headroom.
 
 ERET path. The only ERET is resume_exception's last instruction, restoring every GPR, Q register, FPCR, FPSR and SP_EL0
-from the frame at the NativeFrame offsets (x16, the base, last) with ELR/SPSR from x1/x2 and SP_EL1 reset to its top;
+from the frame at the NativeFrame offsets (x16, the base, last) with ELR/SPSR from x1/x2 and SP_EL1 reset to its top,
+after U6's `synced` stamp (CNTVCT stored through `Control::synced_ptr`, in the vCPU's lookup area, in x9-x11 only, and
+completed by `dsb ish` when the word held all ones; both skips land on `mov x16, x0`);
 only ERET_CALLERS branch to it (or to enter_allocated). Each gate saves the full native state in that layout before any
 scratch use and calls `finish` with its kind; the vectors are 16 branches at 128-byte spacing, the tenth (lower EL
 AArch64, IRQ: generated code runs at EL0) to the IRQ gate, the others to the capture gate (lower EL synchronous: generated
@@ -63,6 +65,10 @@ NESTED = {'exception_capture': (['finish', R + 'returned', R + 'resident_fault']
 # prologue of its own: counts the target's depth without its frame.
 SHARED_BODIES = set()
 PROFILE_RESUME_TIME = ['mrs x10, cntvct_el0', 'ldr x9, LIT', 'str x10, [x9]']
+# U6 (docs/restructure/u6-guard.md section 5): `synced[v]` stamped with CNTVCT before the ERET, through the pointer at
+# `Control::synced_ptr` (0: not yet set, skipped); a word that held all ones is completed by `dsb ish`. x9-x11 and NZCV only.
+SYNCED_STAMP = ['ldr x9, LIT', 'ldr x9, [x9]', 'cbz x9, SKIP', 'ldr x11, [x9]', 'mrs x10, cntvct_el0', 'str x10, [x9]',
+                'cmn x11, #0x1', 'b.ne SKIP', 'dsb ish']
 CALL_LIKE = re.compile(r'^(bl|b|b\.\w+|cbn?z|tbn?z)$')
 
 
@@ -236,7 +242,7 @@ def skip_targets(name, body, lands):
     sequence checks see a skip's target only as SKIP, which would accept any."""
     problems, insns = [], [i for _, i in body]
     for k, (addr, ins) in enumerate(body):
-        m = re.match(r'(cbz|tbz) .*?0x([0-9a-f]+) <', ins)
+        m = re.match(r'(cbz|tbz|b\.ne) .*?0x([0-9a-f]+) <', ins)
         if not m: continue
         form = re.sub(r' 0x[0-9a-f]+ <.*>$', ' SKIP', ins)
         if form not in lands or lands[form] not in insns[k:]:
@@ -258,19 +264,19 @@ def eret_problems(funcs, words, tops, profile=False):
     o = lambda n: f'#{n:#x}'
     # X2: first, x3 != 0 sets SCTLR_EL1.A (x86 alignment checking for the code entered).
     want = (['cbz x3, SKIP', 'mrs x9, sctlr_el1', 'orr x9, x9, #0x2', 'msr sctlr_el1, x9', 'isb',
-             'msr elr_el1, x1', 'msr spsr_el1, x2', 'mov x16, x0', 'ldr x9, [x16, #0xf8]', 'msr sp_el0, x9',
+             'msr elr_el1, x1', 'msr spsr_el1, x2'] + SYNCED_STAMP + ['mov x16, x0', 'ldr x9, [x16, #0xf8]', 'msr sp_el0, x9',
              'ldr x9, LIT', 'mov sp, x9', 'ldr x9, [x16, #0x308]', 'msr fpcr, x9', 'ldr x9, [x16, #0x310]',
              'msr fpsr, x9'] + [f'ldp q{2 * i}, q{2 * i + 1}, [x16, {o(256 + 32 * i)}]' for i in range(16)] +
             [f'ldp x{r}, x{r + 1}, [x16{", " + o(8 * r) if r else ""}]' for r in range(0, 16, 2)] + ['ldr x17, [x16, #0x88]'] +
             [f'ldp x{r}, x{r + 1}, [x16, {o(8 * r)}]' for r in range(18, 30, 2)] +
             ['ldr x30, [x16, #0xf0]', 'ldr x16, [x16, #0x80]', 'eret'])    # (trip-cost plan step 1.1: pairs, x16 the base last)
-    skip = lambda n, i: re.sub(rf' 0x[0-9a-f]+ <{n}\+0x[0-9a-f]+>$', ' SKIP', i) if re.match(r'(cbz|tbz) ', i) else i
+    skip = lambda n, i: re.sub(rf' 0x[0-9a-f]+ <{n}\+0x[0-9a-f]+>$', ' SKIP', i) if re.match(r'(cbz|tbz|b\.ne) ', i) else i
     got = [skip('resume_exception', re.sub(r'^ldr x9, 0x[0-9a-f]+ <.*', 'ldr x9, LIT', i)) for _, i in body]
     # The EL0 sampler's resident (`profile` feature): CNTVCT stored to `Head::resume_time` after the SPSR, before `mov sp`,
     # in x9 and x10 only (both loaded from the frame below). Only this exact store is allowed there, only in a `profile`
     # build (--profile), and only to Head::resume_time: in the vCPU's lookup area, at its offset in the study part's
     # first page (the study part is page-aligned; its exact offset is a chain of struct sizes the sources do not spell).
-    sp_literal = 11
+    synced_literal, sp_literal = 8, 11 + len(SYNCED_STAMP)
     if profile:
         if got[7:10] != PROFILE_RESUME_TIME:
             problems.append(f'resume_exception: no resume-time store after the SPSR ({got[7:10]}), want {PROFILE_RESUME_TIME}')
@@ -286,7 +292,12 @@ def eret_problems(funcs, words, tops, profile=False):
         problems.append(f'resume_exception restore sequence differs: {diff}')
     else:
         # X2's alignment skip lands on the ELR write, right after the SCTLR_EL1.A set it skips.
-        problems += skip_targets('resume_exception', body, {'cbz x3, SKIP': 'msr elr_el1, x1'})
+        problems += skip_targets('resume_exception', body, {'cbz x3, SKIP': 'msr elr_el1, x1', 'cbz x9, SKIP': 'mov x16, x0',
+                                                            'b.ne SKIP': 'mov x16, x0'})
+        at, (lo, hi) = literal(words, body, synced_literal), tops['LOOKUP']
+        if at is None or not lo <= at < hi or at % 8:
+            problems.append(f'resume_exception: the synced stamp\'s pointer is read from {at and hex(at)}, not Control::synced_ptr '
+                            f'(lookup area {lo:#x}-{hi:#x})')
         if literal(words, body, sp_literal) != tops['EXCEPTION_STACK_TOP']:
             problems.append('resume_exception does not reset SP_EL1 to EXCEPTION_STACK_TOP')
     callers = {n for n, insns in funcs.items() for _, i in insns

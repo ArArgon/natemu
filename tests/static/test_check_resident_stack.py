@@ -87,13 +87,14 @@ class Binary(unittest.TestCase):
         return c.check(text, profile=profile)[1]
 
     def resume_time_store(self, store, at=None):
-        """The EL0 sampler's resume-time store (`profile` builds) put into this runtime's resume_exception before `mov x16, x0`,
+        """The EL0 sampler's resume-time store (`profile` builds) put into this runtime's resume_exception after the SPSR write
+        (where gates.S puts it, before the `synced` stamp),
         its literal (at 0xfff000) the address `at` (default: Head::resume_time in the study part's first page, 0x7000 into
         the lookup area: a page-aligned offset)."""
         tops = c.constants()[0]
         at = tops['LOOKUP'][0] + 0x7000 + tops['HEAD_RESUME_TIME'] if at is None else at
-        text = self.mutate(r'(<resume_exception>:\n(?:.*\n)*?)(\s*[0-9a-f]+:\s+)(mov\tx16, x0)$',
-                           rf'\1\2mrs\tx10, cntvct_el0\n\2ldr\tx9, 0xfff000 <x>\n\2{store}\n\2\3')
+        text = self.mutate(r'(<resume_exception>:\n(?:.*\n)*?)(\s*[0-9a-f]+:\s+)((?i:msr\tspsr_el1, x2))$',
+                           rf'\1\2\3\n\2mrs\tx10, cntvct_el0\n\2ldr\tx9, 0xfff000 <x>\n\2{store}')
         return text + f'\n  fff000: 00 00 00 00 \t.word\t{at & 0xffffffff:#010x}\n  fff004: 00 00 00 00 \t.word\t{at >> 32:#010x}\n'
 
     def test_the_samplers_resume_time_store_only_in_a_profile_build_and_only_to_resume_time(self):
@@ -117,6 +118,12 @@ class Binary(unittest.TestCase):
             # A conditional skip landing anywhere but right after what it skips (the alignment checks, X2).
             'the restore\'s alignment skip landing elsewhere': (r'(cbz\tx3, )0x[0-9a-f]+( <resume_exception\+0x[0-9a-f]+>)', r'\g<1>0x1000\2'),
             'a gate\'s alignment skip landing elsewhere': (r'(<exception_capture>:\n(?:.*\n)*?.*\ttbz\tw9, #0x1, )0x[0-9a-f]+', r'\g<1>0x1000'),
+            # U6's synced stamp: the stamp from another register, no barrier after all ones, the pointer read from outside
+            # the lookup area (the exception stack's top literal).
+            'the synced stamp from another register': (r'(<resume_exception>:\n(?:.*\n)*?.*\t)str\tx10, \[x9\]', r'\g<1>str\tx11, [x9]'),
+            'no barrier after all ones': (r'(<resume_exception>:\n(?:.*\n)*?)\s*[0-9a-f]+:\s+dsb\tish\n', r'\1'),
+            'the synced pointer from the wrong literal': (r'(<resume_exception>:\n(?:.*\n)*?.*\tmsr\tSPSR_EL1, x2\n\s*[0-9a-f]+:\s+ldr\tx9, )(0x[0-9a-f]+ <[^>]*>)((?:.*\n)*?.*\tmsr\tSP_EL0, x9\n\s*[0-9a-f]+:\s+ldr\tx9, )(0x[0-9a-f]+ <[^>]*>)',
+                                                          r'\g<1>\g<4>\g<3>\g<4>'),
             'x16 before x17': (r'^(\s*[0-9a-f]+:\s+)ldr\tx17, \[x16, #0x88\]$', r'\1ldr\tx16, [x16, #0x80]'),
             'a second ERET': (r'^(\s*[0-9a-f]+:\s+)mov\tx16, x0$', r'\1eret'),
             'an unsaved register in a gate': (r'^.*stp\tq30, q31, \[sp, #0x2e0\]\n', ''),
@@ -132,6 +139,15 @@ class Binary(unittest.TestCase):
         for name, (pattern, replacement) in cases.items():
             with self.subTest(name):
                 self.assertTrue(self.problems(self.mutate(pattern, replacement)), name)
+
+    def test_the_synced_skips_land_right_after_the_stamp(self):
+        """U6's synced stamp: each of its skips landing one instruction past `mov x16, x0`, still inside resume_exception
+        (a target outside it is refused anyway, as a branch into another function)."""
+        for skip in (r'cbz\tx9, ', r'b\.ne\t'):
+            with self.subTest(f'the synced skip {skip} landing past mov x16, x0'):
+                late = lambda m: f'{m[1]}{int(m[2], 16) + 4:#x} <resume_exception+{int(m[3], 16) + 4:#x}>'
+                text = self.mutate(rf'(\t{skip})0x([0-9a-f]+) <resume_exception\+0x([0-9a-f]+)>', late)
+                self.assertTrue(self.problems(text))
 
 
 if __name__ == '__main__':
