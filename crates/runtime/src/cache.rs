@@ -2828,7 +2828,9 @@ fn gtlb_clear() {
 /// there (the slots of a region's 512 pages are 512 different ones).
 fn gtlb_invalidate(address: u64) {
     let c = control();
-    if c.gtlb_any == 0 {
+    // (Only an upper-half address has entries here, [`area::gtlb_frame_ok`]: a user address's #PF, by far the most of
+    // these events, would only empty the slot of a kernel page that shares its low page-number bits.)
+    if c.gtlb_any == 0 || !area::guard_global(address) {
         return;
     }
     unsafe { gtlb_table().add(area::gtlb_slot(address)).write(0) };
