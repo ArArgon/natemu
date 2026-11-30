@@ -55,6 +55,30 @@ Each is applied in the pieces below.
 13. **Residual, not fixed:** a link S→T with `T.spec == S.spec != 0` can send a vCPU whose x87 state moved into T's
     test on every transfer (right result, a resident trip each time). Counted (`spec_misses`); U6 decides.
 
+## 1a. What the M4 attribution adds
+
+From [u-baselines.md](u-baselines.md) (`unified-store` at `05785359`; `desktop-kde-browser-profile`, `perf` build, Mac
+mini M4). `main`'s baseline there is run `20261130-014520-72d5`: boot 1 291.2 s, Speedometer 3.00, with buckets `tlb`
+4.41 s, `delivery` 2.97 s and `system` 5.41 s.
+
+- **S3's L1 invalidation by scan costs about 42 vCPU-s of boot 1** (`tlb` +18.2, `delivery` +14.3, `system` +9.7).
+  The event counts are flat and the cost per event grew: a CR3 load 18 → 76 µs, a #PF 0.36 → 5.1 µs, an INVLPG 1.35
+  → 8.7 µs. Read in the code here:
+  - `cache::invlpg` (`rt/cache` 5353), called for every #PF and INVLPG, scans every listed L1 entry of every active
+    table once its hashed page filter or a 2 MiB region bit hits, and reads each entry's block record (5393);
+  - the CR3-load path has the same shape: `cache::tlb(false)` (1586, loop at 1630-1672) walks every listed entry of
+    every table and reads each block record, for a `GUARDED` test that can never be true of a listed entry (a
+    guarded entry is filled unlisted, `fill_l1` 1271-1283) and for a study note.
+
+  Piece L below replaces both. It comes right after piece 1, since every boot pays it.
+- **`main` → S1 costs 60.6 vCPU-s,** mostly `lookup` +32.3 (74 → 170 ns a lookup) and `host` +11.3 (24% more fexc
+  compiles). What this design adds to a lookup hit, and what it removes, is in piece 2 ("The lookup path"). The rest
+  is U6's.
+- **`guest` +11.4 from S2 to S3b** (21M more entries into generated code, 24M more misses, 57M more revalidations),
+  partly the scan's evictions and partly A1's removal. `transfers` (piece 10) and `l1_emptied` by cause (piece L)
+  split it.
+- **Counters asked for:** resets by cause, and pool calls per reset (section 6).
+
 ## 2. Order
 
 A guest boots at 1 vCPU after piece 1 and at N vCPUs after piece 2, with no links and no guards (every literal exit
@@ -64,6 +88,7 @@ trips the linker; slow, right). U4's rungs 1-3 can start there.
 |---|---|---|---|---|
 | 0 | both | ABI commit: `MODE` 42, every field and counter of U2 and U3 | 250 | no (layout only) |
 | 1 | U2 | D10: VM-wide dispatcher slots | 150 | 1 vCPU |
+| L | U2 | the linear-page index: INVLPG, #PF and CR3 loads without a scan | 220 | |
 | 2 | U2 | `admit`: the adopter protocol before every L1 fill | 250 | N vCPUs |
 | 3 | U2 | kills: one bump function, drains, counters, no single kills | 150 | |
 | 4 | U2 | D11 (`spec`) and breakpoint, stop-RIP and fence refusals | 200 | |
@@ -74,7 +99,7 @@ trips the linker; slow, right). U4's rungs 1-3 can start there.
 | 9 | U3 | guarded links, checked links into D10 slots | 150 | |
 | 10 | U3 | transfer sampling, host report and audit, the remaining asserts | 300 + 250 host | U3 done |
 
-About 2,500 lines. Each piece is one commit on `u23`, with its unit tests (rung 1) in the same commit.
+About 2,700 lines. Each piece is one commit on `u23`, with its unit tests (rung 1) in the same commit.
 
 ## 3. Piece 0: the ABI, once
 
@@ -112,11 +137,15 @@ One commit so `u4-k1` can read names and offsets at once. `abi/exec`:
   ```
 - **The code-TLB entry:** `ctlb_entry(va, gpa, generation) = (((gpa >> 12) | (va >> 27) << 28) + 1) | (generation &
   0xffff) << 48` (1058); `ctlb_frame(entry) = ((entry & (1 << 48) - 1) - 1) & ((1 << 28) - 1)`. Never 0.
-- **The frame index:** `L1FrameItem` (1132) unchanged in size. `entry >> 16 == CTLB_ITEM` (`0xffff`) marks a code-TLB
-  item, whose `block_id` field holds the slot.
+- **The index items:** `L1FrameItem` (1132) grows from 12 to 16 bytes with `lnext: u32`, its link on a linear chain
+  (piece L); `L1_ARENA` goes from 3 to 4 MiB and `SYS_REC_CHUNKS` moves up by 1 MiB. `entry >> 16 == CTLB_ITEM`
+  (`0xffff`) marks a code-TLB item, whose `block_id` field holds the slot (on a frame chain only).
+- **The linear heads:** `LIN_LOCAL` and `LIN_GLOBAL` after `SYS_REC_CHUNKS`' end, each `LIN_BUCKETS = 1 << 15` words
+  of `u64` (256 KiB each): `{TLB epoch (high 32 bits), first item + 1 (low 32)}`. `lin_bucket(key)` hashes a linear
+  page number, or `LIN_REGION | (page >> 9)` for an entry of a 2 MiB leaf.
 - **`Control`** (1620), appended in this order (all `u64` unless shown): `slot_tables: [u64; DISPATCH_SLOTS]` (this
-  vCPU's table for VM slot k; replaces the private `slot_contexts`), `drain_serial`, `bp_armed`, then the counters of
-  section 6.
+  vCPU's table for VM slot k; replaces the private `slot_contexts`), `drain_serial`, `bp_armed`, `table_slots`,
+  `table_window`, `table_base` (piece 2's cached L2 view), then the counters of section 6.
 - `abi/shared`: `bump_latched(generation, latch) -> bool` (sequence D) and `label_latched(generation, latch) ->
   Option<u32>`; the old `bump` and `label` go. Both the resident and the host's DMA path (`host/io` 879) call them.
 - `host/exec`: `prepare` writes every `Header::slot_contexts` as `NO_CONTEXT` and zeroes the `synced` page;
@@ -135,6 +164,33 @@ One commit so `u4-k1` can read names and offsets at once. `abi/exec`:
   `cache::reset` (711) already rewrites its head slots to the miss.
 - Invariant (link-check): at a slot bind, `Header::slot_contexts[k] == context`; at placement, the relocated computed
   exit targets `head_at(code, slot_at(k))` of that k.
+
+### Piece L: the linear-page index
+
+One item per (L1 entry, page k of its block), on two chains: frame F_k's (as today) and linear page P_k's. A block
+that crosses a page has two items, as it has two frames.
+
+- `fill_l1` (`rt/cache` 1140): where it pushes the frame items (1241-1258), each item also goes on the linear chain
+  of its key: the entry's tag page plus k, or the 2 MiB region for an `L1_LARGE` entry; in `LIN_GLOBAL` for an
+  `L1_GLOBAL` entry, else `LIN_LOCAL`. A local head whose epoch is not `Control::epoch` is empty and is restarted. A
+  guarded-incoming entry (U3) gets no linear item: its stub checks the code TLB, and the code TLB's slot is found by
+  the address alone (`ctlb_invalidate`, 2799, already without a scan).
+- `invlpg` (5353) walks at most four chains: the page's and the region's, local and global. An item counts if
+  `l1_block(t, slot) == block_id`, the owner word's global bit is the chain's class, and the entry's tag puts the
+  page or region in its range (`tag >> 12 == page`, or `+ 1` for a second-page item; no block record is read). Such
+  an entry is emptied. Stale items are unlinked during the walk, so a chain stays as long as its live entries. The
+  hashed filters (`L1_PAGES`, `L1_GLOBAL_PAGES`, `l1_regions`) and `tl1_scans` go: an empty head is the filter.
+- `tlb(false)` (1630-1672): the loop keeps its list walk (it is the set to empty) and loses the block read. It reads
+  the owner word only; the study note moves under its feature. The local heads empty by the epoch moving, at no
+  cost. `tlb(true)` clears `LIN_GLOBAL` (512 KiB with the local ones; a global flush already clears four L1 tables).
+- In U2 every user entry is listed (no guards), so a CR3 load still walks them all, without the record reads. Guard A
+  (piece 8) takes user entries off the lists, which is where `main`'s 18 µs comes from.
+- `compact_l1_arena` (1109) rebuilds both chains; a reset clears both head tables.
+- Counters: `l1_emptied` by cause, `lin_walked` (items visited by `invlpg`).
+- Invariant (link-check): after `invlpg(address)`, a full scan finds no listed entry of the page or of a large leaf
+  over it; after `tlb(false)`, no listed entry without `L1_GLOBAL`.
+- Unit tests (`rt/s1`, pure chain functions): a crossing entry found from either page, a large entry from any page
+  of its region, a reused L1 way not emptied through its old item, an old epoch's head read as empty.
 
 ### Piece 2: `admit`, the adopter protocol
 
@@ -162,6 +218,18 @@ One commit so `u4-k1` can read names and offsets at once. `abi/exec`:
   the item is listed before v can drain. A mark between a writer's clear and bump is caught by the writer's writable
   install (it reads the marks again) or by `rechecked`. A post-store recheck bumps first, so A4 reads the new value.
 - Counters: `adoptions` (admitted, `R.owner != v`, first fill of R by v), `admit_stale`, `admit_flushed`.
+- **The lookup path** (74 ns at `main`, 170 ns since S1). `admit` adds to a hit: one or two mask loads (A1), one or
+  two generation loads and the latch (A4), one or two mask loads (A7), and the `spec` compare on a record line
+  already read. In exchange, since `admit` is the check that counts, three earlier ones go:
+  - `execute_match_owned`'s second pass after the walk (`rt/s1` 381-394: state, generations, flags again);
+  - `gens_live_snap` in the `mapped` callback (`rt/exec` 293) and the `BlockSnapshot` copy it needs;
+  - `shared_table()` rebuilt from the header on every call (`rt/cache` 441: four header loads and `store_layout()`):
+    the slot count, window and base are cached in `Control` and refreshed at each epoch change.
+
+  Net: about the same number of loads as now, fewer of them on shared lines. Not cut here, for U6 with the `lookup`
+  bucket: `remap_record` on every hit (1467), the full-key compare order, the 24-bit tag. The 24% more compiles are
+  not explained by anything in this design; adoption should lower them, and `adoptions` against host requests shows
+  it.
 
 ### Piece 3: kills
 
@@ -176,8 +244,12 @@ One commit so `u4-k1` can read names and offsets at once. `abi/exec`:
   the head is 0 and `drain_serial += 1`. It reads no block record (so the `away` branch goes).
 - `x87_guess_miss` (`rt/exec` 5691) no longer calls `discard_id`: it sets `x87_varied`, empties this vCPU's L1 entry
   of the block (through `cache::drop_own_entry(id, rip)`), counts `spec_misses`. `discard_id` goes.
+- Resets by cause: `handle_store_full` (`rt/exec` 327) passes which span was full (`PlaceOutcome::Full` gains the
+  span), `flush_with_preclaim` (2817) and `peer_flush` (2797) count the cause; `pool_lookup` (2113) counts its calls
+  and those within one second (`cntvct_el0`) of this vCPU's last reset.
 - Counters: `kills` (bumps this vCPU made), `kill_kicks` (kicks `post` sent for them; kicks per kill is their
-  quotient), `drains` (frames drained from posts), `drained_entries`.
+  quotient), `drains` (frames drained from posts), `drained_entries`, `resets`, `pool_calls`,
+  `pool_calls_after_reset`.
 
 ### Piece 4: D11 and the armed vCPU
 
@@ -306,6 +378,10 @@ where a report already splits. A `u4-k1` case reads these names.
 | `kill_kicks` | kicks sent for them (kicks per kill = `kill_kicks / kills`) | 3 |
 | `drains`, `drained_entries`, `ctlb_drained` | frames drained from posts; L1 entries and code-TLB slots emptied | 3, 8 |
 | `gen16_wraps` | wrapping bumps (VM-wide, from the header) | 5 |
+| `l1_emptied` | L1 entries emptied: `{cr3, invlpg, fault, kill, arena, evicted}` | L |
+| `lin_walked` | linear-chain items visited by INVLPG and #PF | L |
+| `resets` | this vCPU's cache resets: `{code, records, l2, wrap, breakpoint, host, peer}` (the first three: the span that was full; `peer`: joined another vCPU's) | 3 |
+| `pool_calls`, `pool_calls_after_reset` | pool lookups; those in the second after a reset (per reset: over `resets`) | 3 |
 | `link_trips` | linker entries | 7 |
 | `links_local`, `links_guarded`, `links_checked` | links made, by form | 7, 9 |
 | `links_deferred_synced` | direct links not made because a peer was behind the stamp | 7 |
