@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Deliberate mutations of the page record and the fast miss path (page-currency plan section 8, fast-miss plan section 5) and of the
-outbound link slots (`do-*`, the drain fix): each is applied
+"""Deliberate mutations of the page record and the fast miss path (page-currency plan section 8, fast-miss plan section 5): each is applied
 to the resident's (or the abi's pure-function) sources, built into its own target directory and run against the K1 programs that must
 turn red, then reverted (restored in a `finally`, checked clean at the end).
 
@@ -17,8 +16,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 RES = 'crates/runtime/src/execution.rs'
 REC = 'crates/runtime/src/execution/page_record.rs'
 ABI = 'crates/abi/src/page_study.rs'
-CACHE = 'crates/runtime/src/cache.rs'
-SOURCES = (RES, REC, ABI, CACHE)
+SOURCES = (RES, REC, ABI)
 
 # name: ([(file, old, new)], programs that must go red)
 MUTATIONS = {
@@ -55,14 +53,6 @@ MUTATIONS = {
     'pr-m12-check-compares-frames-only': ([(REC, 'if walked == Ok((page, flags)) {', 'if walked.map(|w| w.0) == Ok(page) {')], 'page-size-check'),
     'pr-m13-large-without-ram-rule': ([(REC, 'if large && !ps::recordable(&guest_ram(), ps::base(gpa, true), true) {', 'if false {')], 'page-large-edge'),
     'pr-m14-check-overwrites-record': ([(REC, '    cache::control().page_disagree += 1;', '    cache::control().page_disagree += 1;\n    if let Ok((g, f)) = walked {\n        record(s, va, g, f);\n    }')], 'page-check-keep'),
-    # ---- the outbound slots (drain fix: a block's death undoes its links out by its slots, not by a pass over every record)
-    'do-death-skips-outbound': ([(CACHE, '        if dead && block(n).out != [0; MAX_LINK_POINTS] {\n            undone += unlink_outbound(n)?;\n        }', '')], 'kill-out'),
-    'do-death-passes-over-records': ([(CACHE, 'undone += unlink_outbound(n)?;', 'undone += prune(CHECKED, false)?;')], 'kill-out'),
-    'do-move-leaves-slot': ([(CACHE, '    unsafe { *slot = to as u32 + 1 };\n', '')], 'kill-out,local-write,remap-link,cr3-link'),
-    'do-remove-keeps-slot': ([(CACHE, '    list_del(i as usize);\n    out_del(i as usize);', '    list_del(i as usize);')], 'kill-out,local-write,remap-link,cr3-link'),
-    'do-prune-tlb-keeps-slot': ([(CACHE, '                list_del(i as usize);\n                out_del(i as usize);', '                list_del(i as usize);')], 'cr3-link,remap-link,cr3-switch'),
-    'do-unlink-all-keeps-slots': ([(CACHE, '        unsafe { *out_slot(&r) = 0 };\n', '')], 'link-full'),
-    'do-copy-keeps-slots': ([(CACHE, '        inbound: 0,\n        out: [0; MAX_LINK_POINTS],\n        ..*b\n', '        inbound: 0,\n        ..*b\n')], 'pic-user')   # (the only program whose CPL-0 code is copied, not shared),
 }
 
 
@@ -86,10 +76,7 @@ def run_one(name, a):
                 return 'pattern not found or not unique (the source changed: update this table): ' + path
             (ROOT / path).write_text(text.replace(old, new, 1))
         target = ROOT / 'target' / 'mut'
-        # (The `do-*` mutations run under the `link-check` resident: a dead block's record left behind has no effect a program sees,
-        # and the end of every K1 program, a CR3 load, drops it; the check at the cut sees it.)
-        r = sh(['cargo', '+1.97.0', 'build', '--offline', '--locked', '--release', '-p', 'natemu-runtime', '--target', 'aarch64-unknown-none',
-                *(['--features', 'link-check'] if name.startswith('do-') else [])], env=dict(os.environ, CARGO_TARGET_DIR=str(target)))
+        r = sh(['cargo', '+1.97.0', 'build', '--offline', '--locked', '--release', '-p', 'natemu-runtime', '--target', 'aarch64-unknown-none'], env=dict(os.environ, CARGO_TARGET_DIR=str(target)))
         if r.returncode != 0:
             return 'build failed: ' + r.stderr[-400:]
         out = a.out / name

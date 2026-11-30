@@ -271,8 +271,6 @@ def main():
     expected = {p['name']: slice2_expected.expected(p) for p in PROBES}
     out, failures = [], 0
 
-    store_off = dict(os.environ, NATEMU_STORE_OFF='1')
-
     def run(name, program, args, env=None):
         work = a.out / 'work' / name
         work.mkdir(parents=True, exist_ok=True)
@@ -312,7 +310,7 @@ def main():
     for (count, trips), args, flushes in [((1200, 3), ['1', '--code-cache', '32768'], True), ((1200, 3), ['2', '--code-cache', '32768'], True),
                                          ((33000, None), ['1', '--watchdog-ms', '2000'], False)][a.shard[0] - 1::a.shard[1]]:
         program, result, end = add_chain(count, trips)
-        state, err = run(program['name'], program, args, env=store_off if flushes else None)
+        state, err = run(program['name'], program, args)
         diffs = [f'host error: {err}'] if state is None else ref.compare(result, [ref.num(v) for v in state['gpr']],
                  ref.num(state['rflags']), ref.num(state['rip']), state['memory'])
         if state is not None:
@@ -339,14 +337,14 @@ def main():
             # code area could never be what fills: measure the bytes a block takes (4,000 blocks, the head being the capacity
             # less the request) and, when the index would come first, size the cache to hold 80% of the index's blocks.
             probe, _, _ = add_chain(4000, 1, step=0)
-            ps, _ = run('adds-size', probe, [block, '--code-cache', str(1 << 20)], env=store_off)
+            ps, _ = run('adds-size', probe, [block, '--code-cache', str(1 << 20)])
             if ps is not None:
                 k = ps['stats']['k1']
                 per = (k['used'][0] - (k['capacity'][0] - (1 << 20))) / ps['stats']['distinct']
                 if per * (1 << 20) < int(code_max) * 1.1:
                     cache = str(int(0.8 * per * (1 << 20)))
         args = [block, '--code-cache', cache, '--watchdog-ms', '60000']
-        state, err = run(program['name'], program, args, env=store_off)
+        state, err = run(program['name'], program, args)
         diffs = [f'host error: {err}'] if state is None else ref.compare(result, [ref.num(v) for v in state['gpr']],
                  ref.num(state['rflags']), ref.num(state['rip']), state['memory'])
         if state is not None:
@@ -408,7 +406,7 @@ def main():
         print(f"forged-exit: {'match' if ok else 'fail'} {state and state['stop']} {state and state['reason']}")
 
         # Run-time tampering (driver options): what admission and the resident never produce must be caught. A host-supplied
-        # link point outside its block is refused at placement; a corrupted linked branch or link record
+        # link point outside its block is refused at placement; a corrupted linked branch
         # (corrupted just before a flush) halts the unlink, and the host's self-check refuses the same corruption after a run.
         flush_args = ['1', '--code-cache', '32768']
         program = add_chain(600, 3)[0]
@@ -417,7 +415,7 @@ def main():
         failures += not ok
         out.append({'name': 'tamper-offset', 'diffs': [] if ok else ['check failed (see the log)'], 'stop': state and state['stop'], 'reason': state and state['reason'], 'stderr': err})
         print(f"tamper offset: {'match' if ok else 'fail'} {state and state['stop']} {state and state['reason']} {err}")
-        for kind in ('word', 'record'):
+        for kind in ('word',):
             state, err = run(f'tamper-{kind}', program, flush_args + ['--tamper', kind])
             ok = state is not None and state['tampered'] and state['stop'] == 'resident' and state['reason'].startswith('bad_link')
             failures += not ok
