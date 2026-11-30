@@ -100,7 +100,37 @@ case: 1 vCPU 3.59 / 3.59 s (run `20261130-081328-ab72`) to 3.43 / 3.36 s (`20261
 6.71 / 7.65 and 6.76 / 6.36 s (`20261130-081327-eb49`, `20261130-081328-3f09`) to 6.50 / 6.17 and 6.24 / 6.19 s
 (`20261130-081316-f34d`, `-46c8`).
 
-## 5. Tests
+## 5. The system-call trip
+
+What finding 6 left: the resident's time a trip. Read from the code first (the prototype's `sys_fast` against
+`main`'s), then counted.
+
+- **The decode cache's slots collided.** `Control::sys_current` (U6: the system-call decodes a vCPU validated, used
+  with no lookup and no `admit`) had 8 slots, the slot from the RIP's bits 0-2 and 12-14. glibc's two futex system
+  calls, `__lll_lock_wait`'s at 0x4106a9 and `__lll_lock_wake`'s at 0x410711, share a slot, and a contended round
+  makes one after the other. Bench `guest-locks`, 4 vCPUs, counter `sys_current_misses`: 31.1M and 35.4M of about 105M
+  and 116M trips (runs `20261130-084552-7de4`, `-b8d4`, at `e6f672ac`); with 32 slots from bits 0-4, 4-8 and 12-16
+  (`dba8f9ae`) 3.69M and 3.72M (`-398f`, `-fa9f`). A miss pays a page-record peek, a shared-table lookup and `admit`.
+- **The misses left are not system calls:** the other system instructions that enter through `sys_fast` and are not
+  kept for their kind (0.80M at 1 vCPU before and after). Not changed.
+- **Thread switches** (WRGSBASE a run) were already at `main`'s count with (a): 325k to 342k against 304k to 337k.
+  Halts and the time from a post to the wake are the same on both sides in the sampled pair (about 2,500 halts a
+  vCPU, about 4 us). So the extra switches of finding 6 were the guest reacting to timing, not a later wake-up.
+- **Still more work a trip than `main`, by reading, each a few loads** (not measured apart): `is_dead` of the block that
+  ran (its record's state, the generations of its frames, the wrap latch); `block_at`'s read of the record limit;
+  the barrier request word; two reads of the counter and two stores for `synced`; `try_enter`, which is not inlined.
+
+- **State.** With (a) and the 32 slots the Mac mini's interleaved A/B (plan U6, A/B 7) has `guest-locks` at 4 vCPUs
+  about 4% above `main` and `guest-hackbench` level with it. What is left, none of it measured apart:
+  - the two guarded calls of each round, at most 5.8% of the contention-free round (section 3 (b));
+  - the kernel's global guard stubs, 5.6% of kernel block samples in the sampled pair, where `main` has plain links;
+  - the few loads a trip listed above;
+  - the system instructions `sys_fast` looks up and declines (3.7M a run).
+
+  Contention multiplies each of them (finding 5), and the prototype's runs spread widely at 4 vCPUs (the same build
+  made 46.8M and 59.1M system calls in two runs), so each needs interleaved repeats to see.
+
+## 6. Tests
 
 - Unit: `low_cr3_classifier_warmup_transitions_and_overrides` (the rule, from `main`).
 - K1 (`tests/system`, `run_u4.py --case l1-direct`, at 1, 2 and 4 vCPUs, block sizes default and 1): every vCPU at
@@ -115,6 +145,8 @@ case: 1 vCPU 3.59 / 3.59 s (run `20261130-081328-ab72`) to 3.43 / 3.36 s (`20261
     (300 of 1,200 calls run the old frame's T).
   - A resident broken on purpose (`dce05380`, never to land: a body entry gets no linear items) fails `u4-l1-direct`
     and `-rate` in every run (150 and 10 of 1,200 calls; rented M4 run `20261130-081353-f2e9`).
+- The 32 slots have no case of their own: the cache's contents are checked as before (a decode is used only under its
+  four stamps), and `sys_current_misses` is in every bench record.
 - At `fe773977` (rented M4): `tests/system -k "u4- or k1- or regions or shared-stop"` 1,576 passed, 2 failed
   (`k1-regions@4#2`, `k1-page-counts@4-diff`; run `20261130-081316-61a8`), the two that `8c2ae5c4` fails as well (run
   `20261130-081328-4be2`). `tests/unit -k rust` 1,208 passed (M2 Max).

@@ -42,7 +42,8 @@ use crate::{
 /// a stub before its lead ([`cache::guard_words_pic`]); `Control::gtlb_off` removed.
 /// 51: U6 (docs/restructure/u6-locks.md): `Control::low_cr3_off`, `Control::low_cr3`; `Unified::low_cr3_entries`,
 /// `l1_direct_fills`.
-pub const MODE: u64 = 51;
+/// 52: `Unified::sys_current_misses`; [`cache::SYS_CURRENT`] 32.
+pub const MODE: u64 = 52;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -2306,9 +2307,11 @@ pub mod cache {
             (self.active != 0, entered)
         }
     }
-    pub const SYS_CURRENT: usize = 8;
+    /// (32, and the slot from the RIP's bits 0-4, 4-8 and 12-16: with 8 slots and bits 0-2 and 12-14, glibc's two futex
+    /// system calls, `__lll_lock_wait`'s and `__lll_lock_wake`'s, 0x68 bytes apart, shared a slot and evicted each other.)
+    pub const SYS_CURRENT: usize = 32;
     pub const fn sys_current_slot(rip: u64) -> usize {
-        ((rip ^ rip >> 12) as usize) & (SYS_CURRENT - 1)
+        ((rip ^ rip >> 4 ^ rip >> 12) as usize) & (SYS_CURRENT - 1)
     }
     /// U2/U3's counters (docs/restructure/u2-u3-impl.md section 6), per vCPU; the host reports their sums under
     /// `unified`, every field always.
@@ -2396,6 +2399,9 @@ pub mod cache {
         /// its body (made in such a period).
         pub low_cr3_entries: u64,
         pub l1_direct_fills: u64,
+        /// U6 (u6-locks): `sys_fast` trips whose decode [`Control::sys_current`] did not hold (a lookup and an
+        /// `admit` instead).
+        pub sys_current_misses: u64,
     }
     pub mod unified {
         /// [`super::Unified::link_none`]'s causes: the boundary moved before the link (a system instruction ran, an
@@ -8632,7 +8638,7 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 51);
+        assert_eq!(MODE, 52);
         assert_eq!(cache::SPLIT_GEN_LEN, 256);
         assert_eq!(cache::SPLIT_GEN, cache::HOST_AWAY + cache::MAX_VCPUS * 8);
         assert_eq!(cache::SPLIT_GEN % 8, 0);
