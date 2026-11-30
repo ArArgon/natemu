@@ -603,6 +603,13 @@ reproduction defects block.
     two commits are the review fixes and this change set. Suspect, unmeasured: M3's `dsb ish` before every `eret` (one
     per resident trip). To be measured in the same build with and without it.
 
+- **A/B 2: `u6-refill` @`046a523c`** (refill at a translation's address first; a fill gives its page back the L1
+  entries the last CR3 load emptied; the fast miss path walks to fill the page record; Mac mini M4, one run each, runs
+  `20261130-060658-7322`, `-060826-0245`, `-060843-624f`, `-061339-35b4` in `~/natemu-u6r`), against A/B 1's runs:
+  `guest-hackbench` 4v 8.841 → 9.519 s (+7.7%, beyond ±0.13), `guest-locks` 4v 16.79 → 17.10 s, `guest-build` 4v
+  +2.6%, 1v 15.154 → 15.459 s (+2.0%), plain desktop boot 1 249.0 → 249.8 s (level), `speedometer-natemu` 3.02 → 2.97.
+  The counts it moved (misses -20%, full entries -40% on `speedometer-profile`) did not become time: **not kept**.
+
 ### U7 Land
 
 - **Work:** section 9's full mutation set; the gate at the exact commit (a mosaic allowed); the scorecard against `main`
