@@ -17,7 +17,8 @@ Cases (vCPU 0 is the writer or coordinator; the others are readers):
   (same-CPU self-modifying code: exactly the value just stored); readers call F in a loop: the value never goes backwards
   and never exceeds the immediate read as data right after; after the writer's IPI handshake (SDM 9.1.3's protocol)
   each reader's next call returns K. Variants by the way into F or the write: `direct` (a cross-page direct call),
-  `in-page` (through S on F's page: a local link), `guarded` (through A on another page, `jmp F`; absolute code), `computed`
+  `in-page` (through S on F's page: a local link), `checked` (through A on another page, `jmp F`; absolute code at CPL 0:
+  a checked link), `guarded` (the same with the readers at CPL 3: guard A, which needs user code on non-global leaves), `computed`
   (`call rax`), `crossing` (the immediate on the second page of a block crossing pages), `ram-alias` (the immediate
   written by an 8-byte store crossing the page end: the resident's split store through the RAM alias, `rechecked`),
   `dma` (the host rewrites it, windowless DMA: `--s3b-test store-dma`, io-test-hooks build; values 1, 0x100, 0x200)
@@ -31,17 +32,21 @@ Cases (vCPU 0 is the writer or coordinator; the others are readers):
   a different x87 stack depth (2 or 3: another x87 guess, D11): each vCPU's sum is its own reference.
 - `bp-adopt`: vCPU 0 places A (`add r8, 1; jmp B`) and B and links A to B, and keeps calling A; vCPU 1 arms DR0 at
   B's second instruction and calls A: #DB there each time, at that RIP; disarmed, none. Nobody else takes a #DB.
-- `guard-xkill`: readers call A on page PA (`jmp B`, B on page PB: a guarded link in absolute code) while the writer
-  stores into PB, a data word each round and B's immediate every eighth: the storm's oracle. Variant `wrap`: the page's
-  generation preset near its end first (`--s3b-test store-gen-rolled-dma`, io-test-hooks build; today it can preset only
-  `GEN_ROLLED - 1`), the last value written by host DMA.
+- `guard-xkill`: readers call A on page PA (`jmp B`, B on page PB, absolute code) while the writer stores into PB, a data
+  word each round and B's immediate every eighth: the storm's oracle. `base` at CPL 0 (checked links); `user` with the
+  readers at CPL 3 (guarded links, and guard misses into the killed B); `wrap` as `user` with B's page preset to
+  generation 0xFFFC before anyone executes from it (`--s3b-test gen-preset`, io-test-hooks build): its low 16 bits wrap
+  at the fourth kill.
 - `xas-link`: every vCPU has its own CR3; S (`jmp T`, T on the next page) maps the same frame in every space, T's page
-  another frame per vCPU (`mov eax, 0x5000 + v; ret`): each vCPU calls S K times and gets its own T every time.
+  another frame per vCPU (`mov eax, 0x5000 + v; ret`): each vCPU calls S K times and gets its own T every time. `base`
+  at CPL 0 (checked links), `user` at CPL 3 (guarded).
 
-Counters (optional, separate from the verdict): the U2/U3 counters (`unified`, summed over vCPUs: `adoptions`,
-`lost_cases`, `refusals`, `refusals_debug`, `kills`, `link_trips`, `links_local`, `links_guarded`, `guard_miss_dead`,
-`gen16_wraps`, ...) and a few existing ones (`k1.barrier_requests`, `stats.flushes`). A check whose object or field is
-absent is skipped ("counter absent"); `--strict-counters` makes a failed (not a skipped) counter check fail the case.
+Counters (separate from the verdict): the U2/U3 counters (each vCPU's `stats.k1.unified`, summed: `adoptions`,
+`lost_cases`, `refusals`, `refusals_debug`, `kills`, `drains`, `links_local`, `links_guarded`, `links_checked`,
+`guard_miss_dead`, `gen16_wraps`, `resets.*`, ...) and a few older ones (`k1.barrier_requests`, `stats.flushes`). A check
+whose object or field is absent is skipped ("counter absent"); `--strict-counters` (every family entry) makes a failed
+one fail the case. The D11 and debug refusals are checked at the default block size only (a one-instruction block has
+no guess test and no later instruction). `link-peer` reports `link_trips` and `links_deferred_synced` as metrics.
 
 `--mutate` is the negative control: each case's program is changed so that its oracle must fail (a stale value written
 last, a wrong chain constant, T counting twice, SF reading another stack register, DR7 written disabled, B's last
