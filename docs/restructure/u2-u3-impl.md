@@ -464,3 +464,33 @@ Where the code on `u23` differs from the list above.
   built: the asserts at every bump and every publication, and at the flush release.
 - **Counters:** `unified` is per vCPU under `stats.k1.unified`. `gen16_wraps` is counted on the bumping vCPU.
   `resets.host` also takes every reset no caller named.
+
+## 10. The first loop run (U5), Mac mini M4, November 30
+
+Prototype: `u23` at `85dbe06e` (natemu `c431c66cafb3`). Baseline: `main` (`29426291`), the stored runs of
+[u-baselines.md](u-baselines.md). One run each side; noise from u-baselines.md section 1. Compared with
+`tests/bench/loop_compare.py`.
+
+| Case | Row | `main` | Prototype | Difference | Noise |
+|---|---|---|---|---|---|
+| bench `guest-build`, 1 vCPU (run `20261130-032248-898e` against `20261127-153100-7c60`) | total | 15.044 s | 16.025 s | +6.5% | ±0.07 s |
+| | pass 1 / pass 2 | 7.075 / 5.522 s | 7.249 / 5.872 s | +2.5% / +6.3% | ±0.07 s |
+| bench `desktop-kde-browser-profile`, 4 vCPUs (run `20261130-032344-b7ac` against `20261130-014520-72d5`) | boot 1 | 291.22 s | 264.27 s | -9.3% | ±2.5 s |
+| | `session:idle-ready` | 27.51 s | 26.31 s | -4.4% | ±2 s |
+| | `app-chromium-1:start` | 8.14 s | 6.88 s | -15.4% | ±0.6 s |
+| | Speedometer | 3.00 | 4.10 | +37% | ±0.13 |
+
+Buckets of boot 1 that moved beyond noise (vCPU-seconds, `main` → prototype): `pool` 44.96 → 3.18, `host` 95.75 →
+64.12, `link` 37.87 → 11.55, `relink` 8.57 → 0, `place` 13.62 → 6.31, `patch` 7.48 → 1.60; worse: `lookup` 23.56 →
+42.15, `miss` 22.80 → 33.82. All buckets: 521.8 → 423.8.
+
+Counters of that boot, summed over vCPUs: L1 entries emptied by CR3 loads 78.5M (223k loads: about 350 an entry
+walk each); guard misses 23.2M, of them 2.4M at a dead block's stub; linker trips 24.3M for 10.7M links made (5.6M
+local, 3.1M guarded, 1.9M checked), 1.6M deferred by `synced`; 23,900 kills, 19,740 kicks, 29,150 drains; 12 resets
+(2 for a full code span, 10 joined). `adoptions` reads 89.8M: it counts every L1 fill of a block a peer placed, not
+the first one per block, so it is not yet the number to set against host requests.
+
+What this says for U6, in order of size: the CR3-load walk and the misses that follow it (`lookup`, `miss`); guard
+misses (the code TLB is emptied at every CR3 load); `guest-build` at 1 vCPU, which sharing cannot help and which is
+6.5% behind (the go rule asks for 3%). The `guest-build` and `guest-hackbench`/`guest-locks` runs at 4 vCPUs are not
+run yet.
