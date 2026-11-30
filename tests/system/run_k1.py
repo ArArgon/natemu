@@ -2966,7 +2966,10 @@ def main():
                     want_elr = CODE_VA + (8 << 30) + 3 * REGION_BYTES + GUARD_MISS + 4
                     if k1['store'][0] < 1 or k1['regions'][:2] != [4, 3] or c['stats']['flushes'] != 1:
                         problems.append(f"regions-guard store={k1['store']} regions={k1['regions']} flushes={c['stats']['flushes']} (want store>=1, [4, 3, ...] and 1 flush)")
-                    if (f.get('links_guarded', 0) != 0 or f.get('links_checked_cross', 0) < 1
+                    # (U3, guard A: a cross-page link is guarded where the target has a stub in reach, else checked; the
+                    # store's counters are `unified`'s.)
+                    u = k1.get('unified', {})
+                    if (u.get('links_guarded', 0) + u.get('links_checked', 0) < 1
                             or f.get('links_plain_low_cr3', 0) != 0 or f.get('low_cr3_entries', 0) != 0
                             or f.get('guarded_demoted', 0) != 0
                             or f.get('low_cr3_active', 0) != 0 or f.get('ctlb_fills', 0) < 1
