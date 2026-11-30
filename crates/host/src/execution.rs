@@ -1742,6 +1742,7 @@ struct K1Unified {
     gtlb_drained: u64,
     links_guarded_sup: u64,
     synced_kicks: u64,
+    transfers_checked_far: [u64; 2],
 }
 /// [`cache::Unified`] as the K1 report writes it, on one line.
 pub fn unified_json(u: &cache::Unified) -> String {
@@ -1800,6 +1801,7 @@ impl From<&cache::Unified> for K1Unified {
             gtlb_drained: u.gtlb_drained,
             links_guarded_sup: u.links_guarded_sup,
             synced_kicks: u.synced_kicks,
+            transfers_checked_far: u.transfers_checked_far,
         }
     }
 }

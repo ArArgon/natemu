@@ -2156,6 +2156,9 @@ pub mod cache {
         /// U6: kicks sent to a vCPU that had stayed in generated code past [`SYNCED_KICK_TICKS`] while a direct link
         /// (or a forward) waited for it.
         pub synced_kicks: u64,
+        /// U6: the sampled checked transfers that leave an absolute source for a guarded block its L1 holds (a link
+        /// that would be guarded but for `b` reach), `[supervisor, user]`.
+        pub transfers_checked_far: [u64; 2],
     }
     pub mod unified {
         /// [`super::Unified::link_none`]'s causes: the boundary moved before the link (a system instruction ran, an

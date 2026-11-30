@@ -4426,6 +4426,15 @@ pub fn sample_transfer(b: &Block, offset: u64) {
             .then(|| [w0, w1].into_iter().find(|&w| !area::segment_slot(t, w) && unsafe { dl1(t, w).read() }[0] == to))
             .flatten()
             .filter(|&w| l1_block(t, w) != 0);
+        let far = held.is_some_and(|w| {
+            let target = block_by_id(l1_block(t, w));
+            target.flags & (GUARDED | PIC | TRANSLATION | INSTANCE) == GUARDED
+                && origin.flags & (PIC | TRANSLATION | INSTANCE) == 0
+                && (target.spec == 0 || target.spec == origin.spec)
+        });
+        if far {
+            control().unified.transfers_checked_far[cpl] += 1;
+        }
         let class = match held {
             None => 5,
             Some(w) => {
