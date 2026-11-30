@@ -186,6 +186,12 @@ argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "hackbench3
         "--kernel", "{kernel}", "--initrd", "{bench_image}", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_perf}",
         "--compile-cache", "off", "--perf-log", "--append", "vdso32=0"]
 
+# (U7: `guest-mem`'s profile: stress-ng's vm, mmap and fork phases, 1 vCPU.)
+[suite.cases.guest-mem-profile]
+argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "mem-profile", "--emu", "natemu", "--vcpus", "1", "--bench", "mem",
+        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_perf}",
+        "--compile-cache", "off", "--perf-log"]
+
 [suite.cases.guest-scimark-profile]
 argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "scimark-profile", "--emu", "natemu", "--vcpus", "1", "--bench", "scimark",
         "--kernel", "{kernel}", "--initrd", "{bench_image}", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_perf}",
@@ -233,6 +239,12 @@ argv = ["python3", "tests/bench/sample_report.py", "--profile", "{out}/build-sam
 [suite.cases.guest-hackbench-sample]
 argv = ["python3", "tests/bench/sample_report.py", "--profile", "{out}/hackbench-sample", "--markers", "{out}/hackbench-sample.markers.tsv", "--perf", "{out}/hackbench-sample.perf", "--kernel-symbols", "{kernel_symbols}", "--boots", "{kernel}", "--image", "{bench_image}",
         "--", "python3", "tools/bench/run.py", "--out", "{out}", "--name", "hackbench-sample", "--emu", "natemu", "--vcpus", "1", "--bench", "hackbench",
+        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_profile}",
+        "--compile-cache", "off", "--sample-us", "{sample_us}"]
+
+[suite.cases.guest-mem-sample]
+argv = ["python3", "tests/bench/sample_report.py", "--profile", "{out}/mem-sample", "--markers", "{out}/mem-sample.markers.tsv", "--perf", "{out}/mem-sample.perf", "--kernel-symbols", "{kernel_symbols}", "--boots", "{kernel}", "--image", "{bench_image}",
+        "--", "python3", "tools/bench/run.py", "--out", "{out}", "--name", "mem-sample", "--emu", "natemu", "--vcpus", "1", "--bench", "mem",
         "--kernel", "{kernel}", "--initrd", "{bench_image}", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_profile}",
         "--compile-cache", "off", "--sample-us", "{sample_us}"]
 
@@ -498,6 +510,10 @@ params = { timeout = 1500 }
 
 [suite.cases.mixed-far-natemu]
 argv = ["python3", "tools/bench/smp/smp.py", "mixed-cost", "--out", "{out}", "--natemu", "{host}", "{runtime}", "{fexc}"]
+
+# (A profile, not a timing: the `perf` resident, whose counters and time per system-instruction kind go to OUT/stats-N.json.)
+[suite.cases.mixed-far-natemu-profile]
+argv = ["python3", "tools/bench/smp/smp.py", "mixed-cost", "--out", "{out}", "--natemu", "{host}", "{runtime_perf}", "{fexc}"]
 
 [suite.cases.mixed-far-qemu]
 argv = ["python3", "tools/bench/smp/smp.py", "mixed-cost", "--out", "{out}"]

@@ -1650,18 +1650,29 @@ pub fn lookup(
     Ok(Some((b, matched_walked)))
 }
 
-/// U6 ([`Control::sys_current`]): the stamps a system-call decode's entry carries, as they are now.
-fn sys_current_stamps(global: bool, generation: u64) -> [u64; 4] {
+/// U6 ([`Control::sys_current`]): the stamps a system decode's entry carries, as they are now: the TLB's, the
+/// drains' and the flushes'.
+fn sys_current_stamps(global: bool, generation: u64) -> [u64; 3] {
     let c = control();
-    [if global { c.global_epoch } else { c.epoch }, c.invlpg_serial, c.drain_serial, generation]
+    [if global { c.global_epoch } else { c.epoch }, c.drain_serial, generation]
 }
-/// U6: the system-call decode `sys_fast` validated for (`rip`, `context`) and may use again with no lookup: nothing
-/// since has flushed the cache (`generation`, the vCPU's), loaded CR3 (a non-global decode), invalidated a page or
-/// drained an invalidation of this vCPU. The caller still declines on a posted invalidation or a barrier
-/// ([`pending_or_barrier`]), as it does after a lookup.
+/// U6: the system decode this vCPU validated for (`rip`, `context`) and may use again with no lookup: nothing
+/// since has flushed the cache (`generation`, the vCPU's), loaded CR3 (a non-global decode), invalidated its page
+/// (INVLPG, #PF: [`sys_current_invlpg`]) or drained an invalidation of this vCPU. The caller still declines on a
+/// posted invalidation or a barrier ([`pending_or_barrier`]), as it does after a lookup.
 pub fn sys_current(rip: u64, context: u64, generation: u64) -> Option<&'static Block> {
-    let e = control().sys_current[area::sys_current_slot(rip)];
-    if e[2] == 0 || e[0] != rip || e[1] != context || e[4..8] != sys_current_stamps(e[3] != 0, generation) {
+    let c = control();
+    let set = area::sys_current_slot(rip);
+    let holds = |e: &[u64; 8]| e[2] != 0 && e[0] == rip && e[1] == context;
+    // (U7: two ways; a hit in the second makes it the first, so a note replaces the one used longest ago.)
+    if !holds(&c.sys_current[set]) {
+        if !holds(&c.sys_current[set + 1]) {
+            return None;
+        }
+        c.sys_current.swap(set, set + 1);
+    }
+    let e = &c.sys_current[set];
+    if [e[4], e[6], e[7]] != sys_current_stamps(e[3] != 0, generation) {
         return None;
     }
     Some(block_by_id(e[2] as u32))
@@ -1670,8 +1681,37 @@ pub fn sys_current(rip: u64, context: u64, generation: u64) -> Option<&'static B
 /// leaf or not, is remembered for [`sys_current`].
 pub fn sys_current_note(rip: u64, context: u64, b: &Block, global: bool, generation: u64) {
     let stamps = sys_current_stamps(global, generation);
-    control().sys_current[area::sys_current_slot(rip)] =
-        [rip, context, u64::from(id_of(b)), u64::from(global), stamps[0], stamps[1], stamps[2], stamps[3]];
+    let c = control();
+    let set = area::sys_current_slot(rip);
+    // (The first way: a stale entry of this decode there is replaced, [`sys_current`] having moved it there; any
+    // other moves to the second way, whose entry, the one used longest ago, goes.)
+    let first = c.sys_current[set];
+    if first[2] != 0 && (first[0] != rip || first[1] != context) {
+        c.sys_current[set + 1] = first;
+    }
+    c.sys_current[set] = [rip, context, u64::from(id_of(b)), u64::from(global), stamps[0], 0, stamps[1], stamps[2]];
+    c.sys_regions |= area::sys_region_bit(rip);
+}
+/// U7: INVLPG or #PF of `address`: the decodes [`sys_current`] holds in its 2 MiB region go. That is the page's own
+/// and those fetched through a large leaf over the page, the rule the L1's linear chains follow (`lin_covers`); every
+/// other entry's translation is one the event leaves in a TLB (SDM Vol.3 4.10.4.1: INVLPG and a #PF invalidate the
+/// entries of the address's page), so it stays, as the L1 entries of other pages do. Before, every such event
+/// emptied the whole cache by a serial: a workload that faults between its system calls (bench `guest-mem`) then
+/// looked every decode up again.
+fn sys_current_invlpg(address: u64) {
+    let c = control();
+    if c.sys_regions & area::sys_region_bit(address) == 0 {
+        return;
+    }
+    let mut left = 0;
+    for e in c.sys_current.iter_mut().filter(|e| e[2] != 0) {
+        if e[0] >> 21 == address >> 21 {
+            e[2] = 0;
+        } else {
+            left |= area::sys_region_bit(e[0]);
+        }
+    }
+    c.sys_regions = left;
 }
 /// U6: the block the dispatcher's L1 holds for `rip` in the current table (the one [`select_l1`] just chose for
 /// `context`), when generated code would enter it from a computed exit: its entry is there (so `admit` admitted it for
@@ -5053,6 +5093,7 @@ fn region(r: u64) -> (usize, u64) {
 pub fn invlpg(address: u64, fault: bool) {
     crate::execution::page_record::invalidated(address);
     ctlb_invalidate(address);
+    sys_current_invlpg(address);
     crate::study::clear_cr3_evicts_at(address);
     let page = address >> 12;
     let r = address >> 21;

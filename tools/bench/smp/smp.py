@@ -306,6 +306,8 @@ def cmd_mixed_cost(a):
                 if cpu['stop'] != 'reached' or num(cpu['rip']) != end:
                     raise RuntimeError(f'natemu N={n}: {cpu["stop"]} {cpu["reason"]} at {cpu["rip"]}')
                 state = vm_state(prog, record)
+                # (The resident's counters of this run, beside the timing: what a slope is made of.)
+                (out / f'stats-{n}.json').write_text(json.dumps(cpu.get('stats'), indent=1) + '\n')
             else:
                 rc, err, dump, _ = _run_image(prog, inputs[n], work, 'multi', timeout=150)
                 if rc != 1:

@@ -667,6 +667,16 @@ needs = { cores = 4, perf = true }
 argv = ["tests/system/run_u4.py", "--case", "l1-direct", "--variant", "base", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
+# U7 (docs/restructure/u7-compat.md): the system-decode cache drops a decode whose page's translation its vCPU dropped
+# (INVLPG, a CR3 load); `-mutated` is the negative control: no vCPU drops its translation.
+[suite.cases."u4-sys-drop"]
+argv = ["tests/system/run_u4.py", "--case", "sys-drop", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 4, perf = true }
+
+[suite.cases."u4-sys-drop-mutated"]
+argv = ["tests/system/run_u4.py", "--case", "sys-drop", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 4, perf = true }
+
 [suite.cases."u4-spin-link"]
 argv = ["tests/system/run_u4.py", "--case", "spin-link", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
