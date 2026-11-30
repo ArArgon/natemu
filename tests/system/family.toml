@@ -638,6 +638,25 @@ needs = { cores = 4, perf = true }
 argv = ["tests/system/run_u4.py", "--case", "gtlb", "--variant", "large", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
+# U6 (docs/restructure/u6-locks.md): L1 entries that enter a user guarded block's body in a low-CR3 period, against
+# INVLPG, CR3 loads and kills of the block's frame. `-mutated` is the negative control: no vCPU drops its translation.
+
+[suite.cases."u4-l1-direct"]
+argv = ["tests/system/run_u4.py", "--case", "l1-direct", "--variant", "base", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 4, perf = true }
+
+[suite.cases."u4-l1-direct-off"]
+argv = ["tests/system/run_u4.py", "--case", "l1-direct", "--variant", "off", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 4, perf = true }
+
+[suite.cases."u4-l1-direct-rate"]
+argv = ["tests/system/run_u4.py", "--case", "l1-direct", "--variant", "rate", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 4, perf = true }
+
+[suite.cases."u4-l1-direct-mutated"]
+argv = ["tests/system/run_u4.py", "--case", "l1-direct", "--variant", "base", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 4, perf = true }
+
 [suite.cases."u4-spin-link"]
 argv = ["tests/system/run_u4.py", "--case", "spin-link", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }

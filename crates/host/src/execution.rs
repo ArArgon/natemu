@@ -1747,6 +1747,8 @@ struct K1Unified {
     transfers_checked_far: [u64; 2],
     links_queued: u64,
     links_queue_made: u64,
+    low_cr3_entries: u64,
+    l1_direct_fills: u64,
 }
 /// [`cache::Unified`] as the K1 report writes it, on one line.
 pub fn unified_json(u: &cache::Unified) -> String {
@@ -1810,6 +1812,8 @@ impl From<&cache::Unified> for K1Unified {
             transfers_checked_far: u.transfers_checked_far,
             links_queued: u.links_queued,
             links_queue_made: u.links_queue_made,
+            low_cr3_entries: u.low_cr3_entries,
+            l1_direct_fills: u.l1_direct_fills,
         }
     }
 }
@@ -6084,6 +6088,16 @@ pub fn run(
         control + std::mem::offset_of!(cache::Control, guards_off),
         u64::from(std::env::var("NATEMU_GUARDS").as_deref() == Ok("off")),
     );
+    // U6 (u6-locks; K1's cases): NATEMU_LOW_CR3=off keeps every user guarded block's L1 entry on its stub; =always
+    // enters the body at every such fill (unset: by the vCPU's CR3 load rate).
+    let low_cr3 = match std::env::var("NATEMU_LOW_CR3").as_deref() {
+        Ok("off") => 1u64,
+        Ok("always") => 2,
+        Ok("on") | Err(std::env::VarError::NotPresent) => 0,
+        Ok(other) => return Err(format!("NATEMU_LOW_CR3={other}: on, off or always")),
+        Err(e) => return Err(format!("NATEMU_LOW_CR3: {e}")),
+    };
+    area.write_record(control + std::mem::offset_of!(cache::Control, low_cr3_off), low_cr3);
     // Tests only (M2 Part 2): NATEMU_INTERPRETER=off stops a vCPU at the boot-time interpreter's entry, as before it ran.
     area.write_record(
         control + std::mem::offset_of!(cache::Control, interpreter_off),

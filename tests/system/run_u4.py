@@ -60,6 +60,15 @@ Cases (vCPU 0 is the writer or coordinator; the others are readers):
   page table whose only difference is T's page, and back. Leaving the leaf, its INVLPG names the region's first page,
   not T's (it drops the large translation: every slot the leaf filled); leaving the table, T's own page.
 
+- `l1-direct` (U6, docs/restructure/u6-locks.md: L1 entries that enter a user guarded block's body in a low-CR3
+  period): every vCPU at CPL 3 with its own tables calls T and W (`mov eax, imm; ret`, user pages, one frame each)
+  through computed calls, so through its L1. Each of K rounds it maps T's page to the other of two frames by a store
+  into its page table and drops the old translation at CPL 0 (INT 0x81: INVLPG and a CR3 load in turn), and stores the
+  round into W's immediate (a kill of W's frame); T must return the new frame's value and W the round, twice each. An
+  entry that outlived the INVLPG, the CR3 load or the kill would run the old code. `base`: `NATEMU_LOW_CR3=always`
+  (every such fill enters the body; strict on `l1_direct_fills` and on the entries emptied by each event); `off`:
+  `NATEMU_LOW_CR3=off` (the stubs; no such fill); `rate`: the vCPU's own rule, after its warm-up's CR3 loads.
+
 Counters (separate from the verdict): the U2/U3 counters (each vCPU's `stats.k1.unified`, summed: `adoptions`,
 `lost_cases`, `refusals`, `refusals_debug`, `kills`, `drains`, `links_local`, `links_guarded`, `links_checked`,
 `guard_miss_dead`, `gen16_wraps`, `resets.*`, ...) and a few older ones (`k1.barrier_requests`, `stats.flushes`). A check
@@ -69,7 +78,8 @@ no guess test and no later instruction). `link-peer` reports `link_trips` and `l
 
 `--mutate` is the negative control: each case's program is changed so that its oracle must fail (a stale value written
 last, a wrong chain constant, T counting twice, SF reading another stack register, DR7 written disabled, B's last
-immediate stale, every vCPU's T on vCPU 0's frame, vCPU 0 never dropping T's old translation); the run must then end
+immediate stale, every vCPU's T on vCPU 0's frame, vCPU 0 never dropping T's old translation, `l1-direct`'s vCPUs never dropping
+theirs); the run must then end
 red. `--expect-fail` (with `--mutate`: the family's negative-control entries) passes exactly when every run's oracle
 found a problem and no run failed any other way.
 
@@ -87,6 +97,7 @@ from run_k1 import hooks_build  # noqa: E402
 # ---- Layout (all below 4 MiB, guest-physical = linear except the `xas-link` high pages) ----------------------------
 CODE = lambda v: 0x110000 + 0x4000 * v        # vCPU v's program (handlers at fixed offsets, its end last)
 H_IPI, H_DB, H_EXIT, H_END = 0x3800, 0x3880, 0x3900, 0x3980
+H_SVC, VEC_SVC = 0x3700, 0x81                  # a case's own CPL 0 service for its CPL 3 code (`svc`: INT 0x81)
 AREA = lambda v: 0x300000 + 0x10000 * v       # +0 IDT, +0x1000 IDTR, +0x2000 counts by vector (+0x800 the last #DB RIP),
 IDT, IDTR, CNT = (lambda v: AREA(v)), (lambda v: AREA(v) + 0x1000), (lambda v: AREA(v) + 0x2000)
 GDT, TSS, RSP0 = (lambda v: AREA(v) + 0x3000), (lambda v: AREA(v) + 0x4000), (lambda v: AREA(v) + 0x6000)
@@ -110,7 +121,8 @@ GPR = ('rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi', 'r8', 'r9', 'r10'
 
 CASES = {'xsmc-storm': ('direct', 'in-page', 'checked', 'guarded', 'computed', 'crossing', 'ram-alias', 'dma', 'one-region'),
          'herd': ('base',), 'link-peer': ('base',), 'spec-mix': ('base',), 'bp-adopt': ('base',),
-         'guard-xkill': ('base', 'user', 'wrap', 'pic'), 'xas-link': ('base', 'user'), 'gtlb': ('base', 'large'), 'spin-link': ('base',)}
+         'guard-xkill': ('base', 'user', 'wrap', 'pic'), 'xas-link': ('base', 'user'), 'gtlb': ('base', 'large'), 'spin-link': ('base',),
+         'l1-direct': ('base', 'off', 'rate')}
 
 
 def gate(addr, dpl=0):
@@ -139,9 +151,11 @@ def tables(n, high=None):
     return mem, cr3
 
 
-def program(v, cr3, body):
-    """vCPU v's code: tables, IDT, stack, x2APIC, `body`, then its end; the handlers at fixed offsets before the end."""
+def program(v, cr3, body, svc=None):
+    """vCPU v's code: tables, IDT, stack, x2APIC, `body`, then its end; the handlers at fixed offsets before the end.
+    `svc`: the text of the case's INT 0x81 handler (it may use rax), ended here by IRETQ."""
     cnt = CNT(v)
+    service = f'    times {H_SVC:#x} - ($ - $$) int3\n{svc}    iretq\n' if svc is not None else ''
     text = f"""org {CODE(v):#x}
     mov rax, {cr3:#x}
     mov cr3, rax
@@ -158,7 +172,7 @@ def program(v, cr3, body):
 u4_main:
 {body}
     jmp u4_end
-    times {H_IPI:#x} - ($ - $$) int3
+{service}    times {H_IPI:#x} - ($ - $$) int3
     push rax
     push rcx
     push rdx
@@ -189,17 +203,19 @@ u4_end:
     return P.asm(text)
 
 
-def idt(v):
+def idt(v, svc=False):
     gates = {1: gate(CODE(v) + H_DB), VEC_IPI: gate(CODE(v) + H_IPI), 0x80: gate(CODE(v) + H_EXIT, 3)}
+    if svc:
+        gates[VEC_SVC] = gate(CODE(v) + H_SVC, 3)
     table = b''.join(gates.get(k, bytes(16)) for k in range(256))
     return [(IDT(v), table), (IDTR(v), (0xfff).to_bytes(2, 'little') + IDT(v).to_bytes(8, 'little'))]
 
 
-def description(n, bodies, cr3, memory=(), funcs=()):
+def description(n, bodies, cr3, memory=(), funcs=(), svc=False):
     """The driver's text: identity space, the programs, functions (`funcs`: (addr, bytes)), memory; one `cpu` per vCPU."""
     lines = ['identity'] + [f'body {CODE(v):#x} {bodies[v].hex()}' for v in range(n)]
     lines += [f'body {a:#x} {b.hex()}' for a, b in funcs]
-    items = list(memory) + [x for v in range(n) for x in idt(v)]
+    items = list(memory) + [x for v in range(n) for x in idt(v, svc)]
     lines += [f'memory {a:#x} {b.hex()}' for a, b in items]
     lines += [f'region {CNT(v):#x} 0x1000' for v in range(n)] + [f'region {STACK(v) - 0x1000:#x} 0x1000' for v in range(n)]
     lines.append(f'region {SHARED:#x} 0x1000')
@@ -731,7 +747,57 @@ def spin_link(n, variant, mutate):
                                                                         ('unified', 'synced_kicks')])]
 
 
-BUILD = {'spin-link': spin_link, 'gtlb': gtlb, 'xsmc-storm': storm, 'herd': herd, 'link-peer': link_peer, 'spec-mix': spec_mix, 'bp-adopt': bp_adopt,
+def l1_direct(n, variant, mutate):
+    K = 300
+    T, W = HI + 0x2100, HI + 0x3100
+    FA, FB, FW = (lambda v: XT(3 * v)), (lambda v: XT(3 * v + 1)), (lambda v: XT(3 * v + 2))
+    VA, VB = (lambda v: 0x5000 + 2 * v), (lambda v: 0x5001 + 2 * v)
+    funcs = []
+    for v in range(n):
+        for frame, value in ((FA(v), VA(v)), (FB(v), VB(v)), (FW(v), 0)):
+            t = bytearray(b'\x90' * 0x200)
+            t[0x100:0x106] = b'\xb8' + value.to_bytes(4, 'little') + b'\xc3'
+            funcs.append((frame, bytes(t)))
+    mem, cr3 = tables(n, lambda v: {2: FA(v), 3: FW(v)})
+    bodies = []
+    for v in range(n):
+        entry = HIGH_TABLES + 0x4000 * v + 0x3000 + 16
+        l = lab('d')
+        called = lambda f, want, k: (f'    mov rdx, {f:#x}\n    call rdx\n    inc r8\n    cmp eax, {want}\n    je {l}_ok{k}\n    inc r9\n'
+                                     + FIRST.format(l=f'{l}_ok{k}', tag='r12d') + f'{l}_ok{k}:\n')
+        # Round r12 = 1..K, all at CPL 3 but the service: T's page to frame B (odd) or A (even), by a store into its own
+        # page table (user-writable here); the old translation dropped at CPL 0 (INT 0x81: INVLPG when bit 1 of the
+        # round is set, a CR3 load otherwise); W's immediate stored through its own page (a kill of its frame). Then T
+        # and W twice each through computed calls: the new frame's value, and the round.
+        text = (f'    xor r8d, r8d\n    xor r9d, r9d\n    mov r12d, 1\n{l}:\n'
+                f'    mov rax, {FA(v) | LEAF4K:#x}\n    mov ebx, {VA(v):#x}\n    test r12d, 1\n    jz {l}_a\n'
+                f'    mov rax, {FB(v) | LEAF4K:#x}\n    mov ebx, {VB(v):#x}\n{l}_a:\n    mov [{entry:#x}], rax\n'
+                + ('' if mutate else f'    int {VEC_SVC:#x}\n') + f'    mov [{W + 1:#x}], r12d\n'
+                + called(T, 'ebx', 1) + called(T, 'ebx', 2) + called(W, 'r12d', 3) + called(W, 'r12d', 4)
+                + f'    inc r12d\n    cmp r12d, {K + 1}\n    jne {l}\n')
+        umem, body = user_body(v, text)
+        mem += umem
+        # (`rate`: the vCPU's own rule decides. Its warm-up's CR3 loads first; the rounds' loads then keep the rate high
+        # or not as the host's speed has it: the oracle holds either way.)
+        warm = '    mov rax, cr3\n    mov cr3, rax\n' * 8 if variant == 'rate' else ''
+        bodies.append(warm + body)
+    ls = lab('d')
+    svc = (f'    test r12d, 2\n    jz {ls}\n    mov rax, {T:#x}\n    invlpg [rax]\n    iretq\n{ls}:\n'
+           '    mov rax, cr3\n    mov cr3, rax\n')
+
+    def judge(g):
+        return [f"cpu{v}: {g[v]['r9']} of {g[v]['r8']} calls ran a translation its vCPU had dropped or a killed block "
+                f"(want 0 of {4 * K}; first in round {g[v]['r14']}: {g[v]['r15']:#x})"
+                for v in range(n) if g[v]['r9'] or g[v]['r8'] != 4 * K]
+    counters = {'base': [('unified', 'l1_direct_fills', '>=', K), ('unified', 'l1_emptied.invlpg', '>=', K // 4),
+                         ('unified', 'l1_emptied.cr3', '>=', K // 4), ('unified', 'l1_emptied.kill', '>=', K // 2)],
+                'off': [('unified', 'l1_direct_fills', '<=', 0)], 'rate': []}[variant]
+    env = {'NATEMU_PIC': 'off'} | {'base': {'NATEMU_LOW_CR3': 'always'}, 'off': {'NATEMU_LOW_CR3': 'off'}, 'rate': {}}[variant]
+    return [dict(tag=variant, bodies=bodies, funcs=funcs, memory=mem, cr3=cr3, env=env, shape=False, svc=svc, judge=judge,
+                 counters=counters, metrics=[('unified', 'l1_direct_fills'), ('unified', 'low_cr3_entries'), ('unified', 'guard_misses')])]
+
+
+BUILD = {'l1-direct': l1_direct, 'spin-link': spin_link, 'gtlb': gtlb, 'xsmc-storm': storm, 'herd': herd, 'link-peer': link_peer, 'spec-mix': spec_mix, 'bp-adopt': bp_adopt,
          'guard-xkill': guard_xkill, 'xas-link': xas_link}
 
 
@@ -787,8 +853,8 @@ def counter_checks(out, checks, block):
 def run_one(a, case, n, block, r):
     mem, cr3 = (r['memory'], r['cr3']) if 'cr3' in r else tables(n)
     mem = mem + ([] if 'cr3' in r else r.get('memory', []))
-    bodies = [program(v, cr3[v], body) for v, body in enumerate(r['bodies'])]
-    text, ends = description(n, bodies, cr3, mem, r['funcs'])
+    bodies = [program(v, cr3[v], body, r.get('svc')) for v, body in enumerate(r['bodies'])]
+    text, ends = description(n, bodies, cr3, mem, r['funcs'], svc='svc' in r)
     name = f"{case}-{r['tag']}/n{n}/b{block}"
     work = a.out / 'work' / name.replace('/', '-')
     env = {k: v for k, v in os.environ.items() if k not in CLEAR}
