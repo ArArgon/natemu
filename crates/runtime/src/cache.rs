@@ -381,18 +381,29 @@ fn behind(stamp: u64) -> u64 {
 /// resident (a doorbell stop at its next block boundary, as a kill's kick; the guest sees nothing), its `synced`
 /// word moves past the stamp, and the link is made at this exit's next trip. Without it a vCPU that spins in linked
 /// code with no interrupt to take holds every other vCPU's new links back for as long as it spins.
-fn nudge_behind(bits: u64) {
+///
+/// True: one of them was kicked for this very stay [`area::SYNCED_STUCK_TICKS`] ago and is still in it (a kick
+/// lands within microseconds on a vCPU that runs): the caller stops waiting for it.
+fn nudge_behind(bits: u64) -> bool {
     let now = stamp_now();
+    let mut stuck = false;
     for v in (0..MAX_VCPUS).filter(|v| bits & 1 << v != 0) {
         let since = synced_of(v).load(SeqCst);
-        // (`MAX`: it is away by now; 0: not started. A stay already kicked: the kick is on its way.)
-        if since == u64::MAX || since == 0 || now.wrapping_sub(since) < area::SYNCED_KICK_TICKS || control().synced_kicked[v] == since {
+        // (`MAX`: it is away by now; 0: not started.)
+        if since == u64::MAX || since == 0 || now.wrapping_sub(since) < area::SYNCED_KICK_TICKS {
+            continue;
+        }
+        if control().synced_kicked[v] == since {
+            // (The kick is on its way, or unheard.)
+            stuck |= now.wrapping_sub(control().synced_kick_at[v]) >= area::SYNCED_STUCK_TICKS;
             continue;
         }
         control().synced_kicked[v] = since;
+        control().synced_kick_at[v] = now;
         kick(v);
         control().unified.synced_kicks += 1;
     }
+    stuck
 }
 /// U3: vCPU `v`'s published limit `k` ([`area::store::limits_at`]): two words, start and stop.
 fn limit_words(v: usize, k: usize) -> &'static [AtomicU64; 2] {
@@ -4243,9 +4254,10 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
         rep_exit: source.links.iter().any(|p| named(p) && source.rep_exit(u64::from(p.offset))),
         has_slot: true,
     };
-    let form = crate::cache_s1::link_decide(facts);
-    let direct = matches!(form, Form::Local | Form::Guarded);
-    let dest = match form {
+    let mut form = crate::cache_s1::link_decide(facts);
+    let mut direct = matches!(form, Form::Local | Form::Guarded);
+    let mut stuck = false;
+    let mut dest = match form {
         Form::Local => link_entry(source, code),
         Form::Guarded => block_guard_entry(code) - exec_code_va(),
         Form::Checked => match vm_slot(source.context) {
@@ -4273,8 +4285,15 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
         let waits = if code.stamp == 0 { 0 } else { behind(code.stamp) };
         if code.stamp == 0 || waits != 0 {
             control().unified.links_deferred_synced += 1;
-            nudge_behind(waits);
-            return Linked::Deferred;
+            // A peer that stays behind long after its kick (its doorbell is off, or its thread is not running) would
+            // hold this exit at a linker trip a pass for as long as it does: the exit is made checked instead (it
+            // enters through the taker's own L1, which needs nothing of the peer), for good.
+            let slot = if facts.rep_exit { 0 } else { vm_slot(source.context) };
+            if !nudge_behind(waits) || slot == 0 {
+                return Linked::Deferred;
+            }
+            (form, direct, stuck) = (Form::Checked, false, true);
+            dest = area::head_at(u64::from(source.code), slot_at(slot));
         }
     }
     let mut made = 0;
@@ -4307,7 +4326,6 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
         }
     }
     // A direct link's target out of `b` reach (another region): the exit is made checked instead, in its `svc` word.
-    let mut form = form;
     if far && direct && made == 0 && !facts.rep_exit {
         let k = vm_slot(source.context);
         for p in source.links.iter().filter(|p| k != 0 && named(p)) {
@@ -4342,7 +4360,9 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
             c.unified.links_checked += made;
             // U6: why the exit is checked ([`area::unified::CHECKED_BY`]).
             let one_page = facts.target_absolute && target.source_gpa[1] == u64::MAX;
-            let by = if far {
+            let by = if stuck {
+                7
+            } else if far {
                 6
             } else if !user(source.context) {
                 usize::from(!one_page || source_pic)

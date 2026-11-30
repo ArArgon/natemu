@@ -1170,6 +1170,10 @@ pub mod cache {
     /// anyway every few milliseconds; a vCPU that spins with no interrupt at all never would, and every link into
     /// code newer than its last entry would wait for good.
     pub const SYNCED_KICK_TICKS: u64 = 2048;
+    /// U6: how long after its kick (counter ticks; about 10 ms at 24 MHz) a vCPU that is still in the same stay is
+    /// given up on: the waiting exit is linked checked. Only a vCPU whose doorbell is off or whose
+    /// host thread has not run for that long gets there.
+    pub const SYNCED_STUCK_TICKS: u64 = 240_000;
     pub const CTLB_ITEM: u32 = 0xffff;
     /// U6: the same for a slot of the global-page code TLB ([`GTLB`]).
     pub const GTLB_ITEM: u32 = 0xfffe;
@@ -1972,6 +1976,8 @@ pub mod cache {
         /// U6: per vCPU, the `synced` value it had when this vCPU last kicked it for being behind a stamp (one kick
         /// for each stay of a peer in generated code, [`SYNCED_KICK_TICKS`]).
         pub synced_kicked: [u64; MAX_VCPUS],
+        /// U6: and the counter at that kick ([`SYNCED_STUCK_TICKS`] counts from it).
+        pub synced_kick_at: [u64; MAX_VCPUS],
         pub r3_linker_traps: u64,
         pub r3_split_completions: u64,
         pub irq_dispatch_sample: [u64; 3],
@@ -2129,7 +2135,7 @@ pub mod cache {
         /// ([`unified::NO_LINK`]).
         pub link_none: [u64; 6],
         /// U6: the checked links made, by why the exit is not direct ([`unified::CHECKED_BY`]).
-        pub links_checked_by: [u64; 7],
+        pub links_checked_by: [u64; 8],
         /// U6: the sampled checked transfers (`transfers[CHECKED]`) by what this vCPU's L1 held for the exit's
         /// target at the stop ([`unified::CHECKED_TO`]), each `[supervisor, user]`.
         pub transfers_checked: [[u64; 2]; 6],
@@ -2176,7 +2182,9 @@ pub mod cache {
         /// page (what a global-page code TLB could guard) and its other exits; a user context's exit from
         /// position-independent code, from absolute code into position-independent code, into an absolute block
         /// with no guard stub, and across an x87 guess; and a direct link out of `b` reach.
-        pub const CHECKED_BY: [&str; 7] = ["sup_abs1", "sup_other", "pic_source", "pic_target", "unguarded", "spec", "far"];
+        /// And a direct link given up on because a peer stayed behind its target's stamp past its kick
+        /// ([`super::SYNCED_STUCK_TICKS`]).
+        pub const CHECKED_BY: [&str; 8] = ["sup_abs1", "sup_other", "pic_source", "pic_target", "unguarded", "spec", "far", "stuck"];
         /// [`super::Unified::transfers_checked`]'s classes: the target's L1 entry enters an absolute block on one
         /// page through a global leaf, through a non-global one, an absolute block on two pages, a
         /// position-independent one, anything else; or the table holds no entry for it (the slot misses).
