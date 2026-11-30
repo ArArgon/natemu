@@ -510,6 +510,22 @@ reproduction defects block.
     `main` where none exists: done, [u-baselines.md](u-baselines.md) (`desktop-kde-browser-profile` at `main`: boot 1
     291.2 s, Speedometer 3.00, run `20261130-014520-72d5`). L5's peer-live counter made exact and run once on `main`:
     done, U0 finding 2.
+- **The loop, as run** (Mac mini M4, in the prototype's checkout; P1, P4 and PD are the run ids `tools/natemu-test`
+  prints; stop at the first `** worse` far beyond the noise and find its cause before the next case):
+
+  ```sh
+  ulimit -n 61440; eval "$(/opt/homebrew/bin/brew shellenv)"   # an ssh login: open files and Homebrew (docs/testing.md)
+  tools/natemu-test run --tier bench tests/bench/family.toml::bench/guest-build                # 1 vCPU: run P1
+  python3 tests/bench/loop_compare.py .natemu/runs/P1 ~/natemu-m1-low-cr3/.natemu/runs/20261127-153100-7c60 --case guest-build
+  TESTKIT_BENCH_VCPUS=4 tools/natemu-test run --tier bench tests/bench/family.toml::bench/guest-build tests/bench/family.toml::bench/guest-hackbench tests/bench/family.toml::bench/guest-locks   # run P4
+  python3 tests/bench/loop_compare.py .natemu/runs/P4 ~/natemu-m1-low-cr3/.natemu/runs/20261127-152634-3439
+  tools/natemu-test run tests/bench -k "desktop-kde-browser-profile and not warm"              # the perf case: run PD
+  python3 tests/bench/loop_compare.py .natemu/runs/PD ~/natemu-ubase/.natemu/runs/20261130-014520-72d5
+  touch .natemu/runs/{P1,P4,PD}/keep                                                           # kept past the 20 newest
+  ```
+
+  `loop_compare.py` prints each row with baseline, prototype, difference and the M4 noise of u-baselines.md section 1,
+  and refuses runs from different machines.
 - **Done when:** the loop's first run, the prototype against `main`, is in this section with its counters, and one turn
   of the loop (build, short cases, desktop, report) takes under an hour on the M4 (estimate; the desktop case is most of
   it).
