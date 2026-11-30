@@ -28,7 +28,7 @@
 //! compiles, shootdowns asked and mailbox record ([GPA still waited on, sleeps, the guest TSC at its acknowledgement, us
 //! spent marking the page]).
 //! `--ram` is installed RAM (default 2 GiB); low RAM ends at 3 GiB and additional RAM starts at 4 GiB.
-//! `--code-cache BYTES` sets the code cache (default: one region, `CODE_BYTES_MAX` less its head; more makes the code area a row of regions, `cache::row_end`). `--load-only` loads into host memory and runs nothing (no VM: RUNTIME and FEXC are not opened).
+//! `--code-cache BYTES` sets the code each vCPU wants room for in the store (the D9 budget's floor, `cache::store::floor_regions`). `--load-only` loads into host memory and runs nothing (no VM: RUNTIME and FEXC are not opened).
 //! `--dump FILE` writes what the loader wrote into guest RAM (before any run) as records `[u64 gpa][u64 length][bytes]`,
 //! one per write ([`Loaded::writes`]; guest RAM is zero elsewhere). `--stop-at ADDR` ends the run when the BSP is about to
 //! execute linear ADDR (the execution mode's stop RIP: a block boundary, nothing fetched there). `--save` writes guest-physical
@@ -591,17 +591,15 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
             retries: s.retries,
             shadow_resets: execution::shadow_resets(backing.vcpu(0)),
             cache: CacheUse {
-                code_used: c.code_used,
-                code_bytes: c.code_bytes,
+                code_used: c.store_code_used,
+                code_bytes: c.store_regions * natemu_abi::execution::cache::store::REGION_CODE,
                 meta_used: c.meta_used,
-                blocks: c.blocks,
             },
             seconds: three_decimals(started.elapsed().as_secs_f64()),
             requests: s.requests,
             invalidations: s.invalidations,
             steps: s.steps,
             links: s.links,
-            unlinks: s.unlinks,
             k1: execution::k1_stats(backing.vcpu(0)),
         },
         devices: devices.report(),
@@ -704,16 +702,14 @@ struct Stats {
     invalidations: u64,
     steps: u64,
     links: u64,
-    unlinks: u64,
     k1: execution::K1,
 }
-/// M1 pool use.
+/// M1 pool use: vCPU 0's code fill point in its store chunks, the store's code, and its metadata arena's bytes.
 #[derive(Serialize)]
 struct CacheUse {
     code_used: u64,
     code_bytes: u64,
     meta_used: u64,
-    blocks: u64,
 }
 #[derive(Serialize)]
 struct Ticks<'a> {
@@ -1015,14 +1011,12 @@ mod tests {
                         code_used: 9,
                         code_bytes: 10,
                         meta_used: 11,
-                        blocks: 12,
                     },
                     seconds: three_decimals(seconds),
                     requests: 13,
                     invalidations: 14,
                     steps: 15,
                     links: 16,
-                    unlinks: 17,
                     k1: execution::K1::default(),
                 },
                 devices: Default::default(),
@@ -1068,7 +1062,7 @@ mod tests {
                 ),
             ];
             let old = format!(
-                "{},\"stop\":\"{kind}\",\"reason\":\"{}\",\"state\":{},\"stats\":{{\"blocks\":{},\"compiles\":{compiles},\"systems\":{},\"flushes\":{},\"interrupts\":{},\"evictions\":{},\"retries\":{},\"shadow_resets\":{},\"cache\":{{\"code_used\":{},\"code_bytes\":{},\"meta_used\":{},\"blocks\":{}}},\"seconds\":{:.3},\"requests\":{},\"invalidations\":{},\"steps\":{},\"links\":{},\"unlinks\":{},\"k1\":{}}},{},\"serial_bytes\":{},\"serial_error\":{},\"ticks\":{{\"pit\":{},\"rtc\":{},\"lapic\":{{\"fired\":{},\"missed\":{},\"reinjected\":{}}}}},\"ended_first\":{},\"vcpus\":[{}]}}",
+                "{},\"stop\":\"{kind}\",\"reason\":\"{}\",\"state\":{},\"stats\":{{\"blocks\":{},\"compiles\":{compiles},\"systems\":{},\"flushes\":{},\"interrupts\":{},\"evictions\":{},\"retries\":{},\"shadow_resets\":{},\"cache\":{{\"code_used\":{},\"code_bytes\":{},\"meta_used\":{}}},\"seconds\":{:.3},\"requests\":{},\"invalidations\":{},\"steps\":{},\"links\":{},\"k1\":{}}},{},\"serial_bytes\":{},\"serial_error\":{},\"ticks\":{{\"pit\":{},\"rtc\":{},\"lapic\":{{\"fired\":{},\"missed\":{},\"reinjected\":{}}}}},\"ended_first\":{},\"vcpus\":[{}]}}",
                 placement(&r.placement, &map, None, &entry),
                 r.reason.replace('"', "'"),
                 cpu_json(&state),
@@ -1082,13 +1076,11 @@ mod tests {
                 cache.code_used,
                 cache.code_bytes,
                 cache.meta_used,
-                cache.blocks,
                 seconds,
                 st.requests,
                 st.invalidations,
                 st.steps,
                 st.links,
-                st.unlinks,
                 serde_json::to_string(&st.k1).unwrap(),
                 "\"ports\":[],\"unassigned_pages\":[]",
                 r.serial_bytes,

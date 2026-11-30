@@ -272,24 +272,14 @@ fn physical(area: Area, c: &Cpu, va: u64) -> Option<u64> {
 /// access; between sites, a range of guest instructions.
 fn locate(area: Area, pc: u64, x0: Option<u64>) -> Option<(u64, String)> {
     // A PC in the dispatcher or a dispatcher slot, in any region's head alias of either row: an exit on its way to the
-    // next block, whose RIP x0 holds (the dispatcher uses only x1 and x2). Since D12 a block's exit to itself leaves
-    // through its slot, so a loop is often caught here.
+    // next block, whose RIP x0 holds (the dispatcher uses only x1 and x2).
     if cache::is_dispatch_pc(pc) {
         let rip = x0?;
         return Some((rip, format!("exact: in the dispatcher, entering RIP {rip:#x}")));
     }
     let control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
-    let (code_va, code_end) = match area.store {
-        Some(store) => (cache::store::CODE_VA, store.code_end()),
-        None => (
-            cache::CODE_VA,
-            if control.code_bytes != 0 {
-                control.code_bytes
-            } else {
-                cache::ROW_BYTES
-            },
-        ),
-    };
+    let store = area.store;
+    let (code_va, code_end) = (cache::store::CODE_VA, store.code_end());
     let tail: cache::Block = area.read_record(cache::LOOKUP_OFFSET + cache::TAIL_RECORD);
     let tail_va = tail.code_va_at(code_va);
     let (b, sites_at, native, base, prefix, reclaimed_note) = if tail.flags & cache::TAIL_FLAG != 0
@@ -309,7 +299,7 @@ fn locate(area: Area, pc: u64, x0: Option<u64>) -> Option<(u64, String)> {
         };
         let (sites_at, reclaimed) = if tail.sites_count == 0 {
             (None, false)
-        } else if let Some(store) = area.store {
+        } else {
             let hdr: cache::store::Header =
                 area.memory.read_record(area.store_offset + store.lookup_at() as usize);
             let rec_limit = hdr.record_limit.min(store.records_bytes());
@@ -329,29 +319,12 @@ fn locate(area: Area, pc: u64, x0: Option<u64>) -> Option<(u64, String)> {
                     let rec_off = area.store_offset + store.records_at() as usize + off as usize;
                     let origin: cache::Block = area.memory.read_record(rec_off);
                     let same = control.tail_origin_epoch == hdr.epoch
-                        && origin.owner == area.vcpu as u32
                         && origin.rip == tail.rip
                         && origin.sites_count == tail.sites_count;
                     same.then_some(rec_off + size_of::<cache::Block>())
                 });
             (valid_at, valid_at.is_none())
-        } else {
-            let sites_bytes = (u64::from(tail.sites_count)).saturating_mul(size_of::<Site>() as u64);
-            let valid_at = control.tail_origin.checked_sub(cache::META_VA).filter(|&off| {
-                (off as usize).is_multiple_of(align_of::<cache::Block>())
-                    && off
-                        .checked_add(size_of::<cache::Block>() as u64)
-                        .and_then(|e| e.checked_add(sites_bytes))
-                        .is_some_and(|end| end <= cache::META_BYTES as u64)
-            });
-            (
-                valid_at.map(|off| area.base + cache::META_OFFSET + off as usize + size_of::<cache::Block>()),
-                false,
-            )
         };
-        if tail.sites_count != 0 && sites_at.is_none() && area.store.is_none() {
-            return None;
-        }
         (tail, sites_at, native, base, "tail ", reclaimed)
     } else {
         let offset = pc.checked_sub(code_va).filter(|&o| o < code_end)?;
@@ -360,7 +333,7 @@ fn locate(area: Area, pc: u64, x0: Option<u64>) -> Option<(u64, String)> {
             return (b.flags & cache::STEP != 0 && offset < u64::from(b.code_size))
                 .then(|| (b.rip, "exact: the single-step block".into()));
         }
-        let (b, sites_at) = if let Some(store) = area.store {
+        let (b, sites_at) = {
             if cache::store::in_region(offset) < cache::REGION_HEAD as u64 {
                 return None;
             }
@@ -427,14 +400,6 @@ fn locate(area: Area, pc: u64, x0: Option<u64>) -> Option<(u64, String)> {
                 return None;
             }
             found
-        } else {
-            (0..control.blocks as usize).rev().find_map(|n| {
-                let meta = u32::from_le_bytes(area.read::<4>(cache::LOOKUP_OFFSET + cache::INDEX + 4 * n)) as usize;
-                let b: cache::Block = area.read_record(cache::META_OFFSET + meta);
-                let own = u64::from(b.start()) <= offset && offset < u64::from(b.code) + u64::from(b.code_size);
-                (b.code_size != 0 && (own || hot(&b, offset)))
-                    .then_some((b, area.base + cache::META_OFFSET + meta + size_of::<cache::Block>()))
-            })?
         };
         let native = if hot(&b, offset) {
             match b.trampolines().find(|&(_, t)| t == offset) {
@@ -496,97 +461,6 @@ fn hot(b: &cache::Block, x: u64) -> bool {
 mod tests {
     use super::*;
 
-    /// A block of two access sites: a PC inside an instruction's translation up to its access is exact; anywhere else in
-    /// the block it is the range between the sites around it.
-    #[test]
-    fn native_pc_maps_through_the_sites() {
-        let memory = Memory::with_size(exec::BACKING_BYTES + (2 << 20)).unwrap();
-        let ram = unsafe { GuestRam::new(0, 2 << 20, memory.0 as u64 + exec::BACKING_BYTES as u64) };
-        let area = Area { memory: &memory, vcpu: 0, vcpus: 1, epoch: 0, base: 0, ram, store: None, store_offset: 0 };
-        let at = cache::LOOKUP_OFFSET + cache::CONTROL;
-        let mut control: cache::Control = area.read_record(at);
-        control.blocks = 1;
-        area.write_record(at, control);
-        area.write_record(cache::LOOKUP_OFFSET + cache::INDEX, 0u32);
-        let mut b: cache::Block = unsafe { std::mem::zeroed() };
-        (b.rip, b.code, b.code_size, b.sites_count, b.guest_bytes) = (0x5000, 0x2_0000, 0x100, 3, 12);
-        area.write_record(cache::META_OFFSET, b);
-        // Two inline sites, and the check stub of the first instruction in the tail (sorted by native offset).
-        let stub = natemu_abi::code_object::kind::GUARD;
-        for (i, (insn, native, guest, kind)) in [(0x10, 0x18, 2, 0), (0x40, 0x48, 7, 0), (0x10, 0xc0, 2, stub)].into_iter().enumerate() {
-            let mut s: Site = unsafe { std::mem::zeroed() };
-            (s.insn_native_offset, s.native_offset, s.guest_offset, s.kind) = (insn, native, guest, kind);
-            area.write_record(cache::META_OFFSET + size_of::<cache::Block>() + i * size_of::<Site>(), s);
-        }
-        let pc = |o: u64| cache::CODE_VA + 0x2_0000 + o;
-        for (o, rip) in [(0x14, 0x5002), (0x44, 0x5007), (0xc0, 0x5002), (0xc8, 0x5002)] {
-            let (r, note) = locate(area, pc(o), None).unwrap();
-            assert!(r == rip && note.starts_with("exact"), "{o:#x}: {note}");
-        }
-        // (0x60: past the second instruction's access, before the stub: not exact, though the stub's instruction starts before.)
-        for (o, low, high) in [(0x8, 0x5000, 0x5002), (0x30, 0x5002, 0x5007), (0x60, 0x5007, 0x500c)] {
-            let (rip, note) = locate(area, pc(o), None).unwrap();
-            assert!(rip == low && note.contains(&format!("[{low:#x}, {high:#x})")), "{o:#x}: {note}");
-        }
-        assert!(locate(area, pc(0x100), None).is_none());
-    }
-
-    #[test]
-    fn native_pc_locates_pic_tail_across_regions_and_rejects_wrong_aliases() {
-        let memory = Memory::with_size(exec::BACKING_BYTES + (2 << 20)).unwrap();
-        let ram = unsafe { GuestRam::new(0, 2 << 20, memory.0 as u64 + exec::BACKING_BYTES as u64) };
-        let area = Area { memory: &memory, vcpu: 0, vcpus: 1, epoch: 0, base: 0, ram, store: None, store_offset: 0 };
-        let origin_at = 0x40usize;
-        let mut origin: cache::Block = unsafe { std::mem::zeroed() };
-        origin.rip = 0x5000_0234;
-        origin.code = (3 * cache::REGION_BYTES + cache::REGION_HEAD) as u32;
-        origin.code_size = 0x40;
-        origin.sites_count = 1;
-        origin.guest_bytes = 10;
-        origin.flags = cache::PIC | cache::TRANSLATION;
-        area.write_record(cache::META_OFFSET + origin_at, origin);
-        let mut s: Site = unsafe { std::mem::zeroed() };
-        (s.insn_native_offset, s.native_offset, s.guest_offset, s.kind) = (0x10, 0x18, 4, 0);
-        area.write_record(cache::META_OFFSET + origin_at + size_of::<cache::Block>(), s);
-
-        let mut tail = origin;
-        tail.code = cache::head_at(u64::from(origin.code), cache::TAIL as u64) as u32;
-        tail.flags = (origin.flags & !(cache::RELOCATABLE | cache::GUARDED)) | cache::TAIL_FLAG;
-        area.write_record(cache::LOOKUP_OFFSET + cache::TAIL_RECORD, tail);
-
-        let mut control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
-        control.tail_origin = cache::META_VA + origin_at as u64;
-        area.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, control);
-
-        let slot_base = 0x0000_7f12_3456_7000u64;
-        area.write_record(exec::FRAME_OFFSET + exec::frame::PAGE_BASE as usize, slot_base);
-
-        // At STORE_BASE (`tail.code_va()`): requires live x0 (None -> None, Some(x0) -> alias RIP).
-        assert_eq!(locate(area, tail.code_va(), None), None);
-        let (r0, note0) = locate(area, tail.code_va(), Some(0x0000_7abc_def0_1234)).unwrap();
-        assert_eq!(r0, 0x0000_7abc_def0_1234);
-        assert!(note0.contains("tail block at 0x7abcdef01234"), "{note0}");
-
-        // Past STORE_BASE: uses `PAGE_BASE` + site lookup.
-        let (r1, note1) = locate(area, tail.code_va() + 0x14, None).unwrap();
-        assert_eq!(r1, 0x0000_7f12_3456_7238);
-        assert!(note1.starts_with("exact") && note1.contains("tail block at 0x7f1234567234"), "{note1}");
-
-        // Wrong-region TAIL alias, store::CODE_VA TAIL alias, and past tail end must return None.
-        assert_eq!(locate(area, cache::TAIL_VA + 0x14, None), None);
-        assert_eq!(locate(area, cache::store::CODE_VA + 3 * cache::REGION_BYTES + cache::TAIL as u64 + 0x14, None), None);
-        assert_eq!(locate(area, tail.code_va() + u64::from(tail.code_size), None), None);
-
-        // Compat32 PIC tail truncates resolved RIP to 32 bits.
-        let mut tail32 = tail;
-        tail32.context = (exec::CodeMode::Compat32 as u64) << 2;
-        area.write_record(cache::LOOKUP_OFFSET + cache::TAIL_RECORD, tail32);
-        let (r32_entry, _) = locate(area, tail32.code_va(), Some(0xffff_0000_0040_2234)).unwrap();
-        assert_eq!(r32_entry, 0x0040_2234);
-        let (r32_post, _) = locate(area, tail32.code_va() + 0x14, None).unwrap();
-        assert_eq!(r32_post, 0x3456_7238);
-    }
-
     /// M2 Part 2: an interpreter's typed stop is reported with its mode, bytes, operation and record; other stops add no
     /// line.
     #[test]
@@ -626,7 +500,7 @@ mod tests {
             epoch: 0,
             base: 0,
             ram,
-            store: Some(store),
+            store,
             store_offset,
         };
         let hdr_off = store_offset + store.lookup_at() as usize;
@@ -721,7 +595,6 @@ mod tests {
         let mut ctl: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
         ctl.tail_origin = cache::store::RECORDS_VA + rec_off;
         ctl.tail_origin_epoch = 2; // stale epoch != hdr.epoch (3)
-        ctl.tail_origin_owner = 0;
         area.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, ctl);
         let (t_rip, t_note) = locate(area, cache::store::CODE_VA + cache::TAIL as u64 + 4, None).unwrap();
         assert_eq!(t_rip, 0x7000);

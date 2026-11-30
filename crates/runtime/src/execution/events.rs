@@ -471,10 +471,8 @@ pub(super) fn wait_mailbox(s: &mut State) -> bool {
             cache::barrier_return_wait(s, prev);
             // The acknowledgement, a store through the alias with the code-write protocol (peers' marks: other waiting APs).
             if cache::translated(gpa) {
-                match cache::written(gpa) {
-                    Some(n) => (s.invalidations, s.unlinks) = (s.invalidations + 1, s.unlinks + n),
-                    None => halt(s, stop::BAD_LINK),
-                }
+                cache::written(gpa);
+                s.invalidations += 1;
             }
             unsafe { core::sync::atomic::AtomicU16::from_ptr(p.cast()) }.store(0, SeqCst);
             cache::rechecked(gpa);

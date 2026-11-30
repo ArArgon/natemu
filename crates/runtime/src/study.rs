@@ -27,7 +27,7 @@ mod on {
     const TABLES: usize = 4096 + RING;
     /// Buckets a refill's entry would keep (or that are another matter), and the ones a refill itself is.
     const KEPT: u64 = 1 << HOST | 1 << HALTED | 1 << MAILBOX | 1 << SHOOTDOWN | 1 << TLB | 1 << SYSTEM | 1 << DELIVERY | 1 << PLACE;
-    const OWN: u64 = 1 << REVALIDATE | 1 << RELINK | 1 << SHADOW | 1 << LOOKUP;
+    const OWN: u64 = 1 << REVALIDATE | 1 << SHADOW | 1 << LOOKUP;
     #[repr(C)]
     struct Region {
         /// `generation << 32 | 1 << 31 | region`; another generation's is free.

@@ -23,8 +23,10 @@ use crate::{
 /// 38: S3b VM-wide flush barrier (`Control::away`, `shadow_generation`, `barrier_epoch`, `barrier_requests`, `barrier_joins`).
 /// 39: S3b `GLOBAL_VA` layout (`HOST_AWAY` + `SPLIT_SEQ` before `EVENTS`, `io_test` stride 128).
 /// 40: S3b 256-stripe per-page seqlock `SPLIT_GEN[256]` replacing global `SPLIT_SEQ`.
-/// 41: S4a shared-store placement (owner-only), `ChunkTable`, `PAGE_L1_HEADS` + `L1_ARENA`, `SYS_REC_CHUNKS`, D12, D14.
-pub const MODE: u64 = 41;
+/// 41: S4a shared-store placement, `ChunkTable`, `PAGE_L1_HEADS` + `L1_ARENA`, `SYS_REC_CHUNKS`, D14.
+/// 42: U1, the unified store's clean-up: one layout (the store always on, each vCPU's private code its head alone) and the
+/// mechanisms of the staged design removed (`Control`, `Block` and the lookup area's layout change).
+pub const MODE: u64 = 42;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -401,29 +403,6 @@ pub mod cache {
     pub const fn code_at(o: u64) -> usize {
         CODE_OFFSET + backing(o)
     }
-    /// The most code a launch may ask for ([`row_end`]): every region full.
-    pub const CODE_CAPACITY_MAX: usize =
-        CODE_BYTES_MAX - HEAD_BYTES + (MAX_REGIONS - 1) * (CODE_BYTES_MAX - REGION_HEAD as usize);
-    /// [`Control::code_bytes`] of a code area holding `capacity` bytes of blocks: the row's linear end. Up to one
-    /// region's worth it is the head and the capacity, as before regions; more fills further regions, each after its
-    /// head alias.
-    pub const fn row_end(capacity: usize) -> u64 {
-        let (first, each) = (REGION_BYTES - HEAD_BYTES as u64, REGION_BYTES - REGION_HEAD);
-        let c = capacity as u64;
-        if c <= first {
-            return HEAD_BYTES as u64 + c;
-        }
-        let (full, rest) = ((c - first) / each, (c - first) % each);
-        (1 + full) * REGION_BYTES + if rest != 0 { REGION_HEAD + rest } else { 0 }
-    }
-    /// Regions of a row ending at `end` ([`row_end`]).
-    pub const fn regions(end: u64) -> u64 {
-        end.div_ceil(REGION_BYTES)
-    }
-    /// Bytes of code backing a row ending at `end` needs, in whole mapping blocks.
-    pub const fn backing_bytes(end: u64) -> usize {
-        (backing(end - 1) + 1).next_multiple_of(BLOCK)
-    }
     /// The store (shared-code plan section 3): the code area, records and lookup that every vCPU maps at the same
     /// addresses, beside its private areas. Chunk 2 lays it out, sizes it and maps it; nothing is placed in it yet (the
     /// test hook [`Control::store_test`] alone runs a word of it).
@@ -624,12 +603,10 @@ pub mod cache {
             ram: u64,
             host_memory: u64,
             n_vcpus: u64,
-            code_bytes: u64,
             shadow_pool_pages: u64,
             pool_bytes: u64,
             desired_answer_cap: u64,
             min_answer_cap: u64,
-            store: bool,
         ) -> (u64, u64, u64, u64, u64) {
             let phys_end = crate::execution::ram_end(ram);
             let floor_ans = if min_answer_cap <= desired_answer_cap {
@@ -637,21 +614,14 @@ pub mod cache {
             } else {
                 desired_answer_cap
             };
-            // S4a perf plan (1): in store mode the store replaces the private code row (its head stays) and all of
-            // `META` but the interpreter's records.
-            let (capacity, meta) = if store {
-                (super::STORE_PRIVATE_CAPACITY, super::STORE_META_RESERVE)
-            } else {
-                (code_bytes as usize, super::META_BYTES)
-            };
-            let private_code = super::backing_bytes(super::row_end(capacity)) as u64;
+            // S4a perf plan (1): each vCPU's private code row is its head alone, and its metadata arena holds the
+            // interpreter's records only; the store holds every block.
             let per_vcpu = crate::resident::TEXT_END as u64
                 + super::LOOKUP_BYTES as u64
-                + meta as u64
-                + super::LINKS_BYTES as u64
+                + super::META_BYTES as u64
                 + super::REGION_TABLES_BYTES as u64
                 + shadow_pool_pages.saturating_mul(4096)
-                + private_code;
+                + super::PRIVATE_CODE_BYTES as u64;
             let fixed = ram
                 .saturating_add(MACOS_BYTES)
                 .saturating_add(pool_bytes)
@@ -659,47 +629,17 @@ pub mod cache {
             let avail = host_memory.saturating_sub(fixed.saturating_add(n_vcpus.saturating_mul(per_vcpu)));
             (phys_end, floor_ans, desired_answer_cap, avail, per_vcpu)
         }
-        /// The store regions that hold the private code `n_vcpus` rows of `code_bytes` would (S4a perf plan (1)): the
-        /// smallest store the budget picks. Unclamped: above [`MAX_REGIONS`] no layout reaches it.
+        /// The store regions that hold the code `n_vcpus` vCPUs of `code_bytes` each would (S4a perf plan (1)): the
+        /// size the budget wants at least. Unclamped: above [`MAX_REGIONS`] no layout reaches it.
         pub const fn floor_regions(n_vcpus: u64, code_bytes: u64) -> u64 {
             n_vcpus.saturating_mul(code_bytes).div_ceil(REGION_CODE)
         }
-        /// D9 with the store off (`store_regions = 0`): every vCPU's full private row and `META`, and the answer cap
-        /// clamped from what remains. The budget's own fallback and a forced store off (`NATEMU_STORE_OFF=1`) both.
-        #[allow(clippy::too_many_arguments)]
-        pub const fn budget_off(
-            ram: u64,
-            host_memory: u64,
-            n_vcpus: u64,
-            code_bytes: u64,
-            shadow_pool_pages: u64,
-            pool_bytes: u64,
-            desired_answer_cap: u64,
-            min_answer_cap: u64,
-        ) -> Budget {
-            let (_, floor_ans, ceil_ans, avail, per_vcpu) = budget_inputs(
-                ram,
-                host_memory,
-                n_vcpus,
-                code_bytes,
-                shadow_pool_pages,
-                pool_bytes,
-                desired_answer_cap,
-                min_answer_cap,
-                false,
-            );
-            Budget {
-                store_regions: 0,
-                answer_cap: clamp_ans(avail, floor_ans, ceil_ans),
-                over_budget: false,
-                avail,
-                per_vcpu,
-            }
-        }
-        /// Automatic D9 budget: accounts for guest RAM, macOS, pool, global state, all `n_vcpus` private spans (in
-        /// store mode their heads and interpreter records only), elastic answer cache (`desired_answer_cap` trimmed
-        /// toward `min_answer_cap`), and `store::Layout`. The store has at least [`floor_regions`] regions; when that
-        /// floor cannot be laid out or does not fit at the answer floor, the store is off ([`budget_off`]).
+        /// Automatic D9 budget: accounts for guest RAM, macOS, pool, global state, all `n_vcpus` private spans (their
+        /// heads and interpreter records), the elastic answer cache (`desired_answer_cap` trimmed toward
+        /// `min_answer_cap`), and `store::Layout`. The store wants at least [`floor_regions`] regions (at most
+        /// [`MAX_REGIONS`]) and more for a large guest; a host that cannot fit that runs a smaller store (more capacity
+        /// flushes), down to one region, which is over budget when even it does not fit (D9, R6: the budget sizes the
+        /// store only; there is no other code path).
         #[allow(clippy::too_many_arguments)]
         pub const fn budget(
             ram: u64,
@@ -711,32 +651,23 @@ pub mod cache {
             desired_answer_cap: u64,
             min_answer_cap: u64,
         ) -> Budget {
-            let off = budget_off(
-                ram,
-                host_memory,
-                n_vcpus,
-                code_bytes,
-                shadow_pool_pages,
-                pool_bytes,
-                desired_answer_cap,
-                min_answer_cap,
-            );
             let (phys_end, floor_ans, ceil_ans, avail, per_vcpu) = budget_inputs(
                 ram,
                 host_memory,
                 n_vcpus,
-                code_bytes,
                 shadow_pool_pages,
                 pool_bytes,
                 desired_answer_cap,
                 min_answer_cap,
-                true,
             );
             let floor = floor_regions(n_vcpus, code_bytes);
-            if floor > MAX_REGIONS || !Layout::new(floor, phys_end).valid() {
-                return off;
-            }
-            let floor = if floor < 1 { 1 } else { floor };
+            let floor = if floor < 1 {
+                1
+            } else if floor > MAX_REGIONS {
+                MAX_REGIONS
+            } else {
+                floor
+            };
             let want_raw = ram / 8 / REGION_CODE;
             let want = if want_raw < floor {
                 floor
@@ -745,33 +676,27 @@ pub mod cache {
             } else {
                 want_raw
             };
+            // The wanted size down to the floor with the desired answer cap; then the floor down to one region with the
+            // answer cap trimmed toward its floor.
             let mut r = want;
             while r >= floor {
                 let l = Layout::new(r, phys_end);
                 let cost = l.backing_bytes();
                 if l.valid() && avail >= ceil_ans && cost <= avail - ceil_ans {
-                    return Budget {
-                        store_regions: r,
-                        answer_cap: ceil_ans,
-                        over_budget: false,
-                        avail,
-                        per_vcpu,
-                    };
+                    return Budget { store_regions: r, answer_cap: ceil_ans, over_budget: false, avail, per_vcpu };
                 }
                 r -= 1;
             }
-            let cost = Layout::new(floor, phys_end).backing_bytes();
-            if avail >= cost && avail - cost >= floor_ans {
-                Budget {
-                    store_regions: floor,
-                    answer_cap: avail - cost,
-                    over_budget: false,
-                    avail,
-                    per_vcpu,
+            let mut r = floor;
+            while r >= 1 {
+                let l = Layout::new(r, phys_end);
+                let cost = l.backing_bytes();
+                if l.valid() && avail >= cost && avail - cost >= floor_ans {
+                    return Budget { store_regions: r, answer_cap: clamp_ans(avail - cost, floor_ans, ceil_ans), over_budget: false, avail, per_vcpu };
                 }
-            } else {
-                off
+                r -= 1;
             }
+            Budget { store_regions: 1, answer_cap: floor_ans, over_budget: true, avail, per_vcpu }
         }
         /// Explicit `--shared-code` override D9 budget for `regions` store regions (`1..=MAX_REGIONS`).
         #[allow(clippy::too_many_arguments)]
@@ -780,7 +705,6 @@ pub mod cache {
             ram: u64,
             host_memory: u64,
             n_vcpus: u64,
-            code_bytes: u64,
             shadow_pool_pages: u64,
             pool_bytes: u64,
             desired_answer_cap: u64,
@@ -790,12 +714,10 @@ pub mod cache {
                 ram,
                 host_memory,
                 n_vcpus,
-                code_bytes,
                 shadow_pool_pages,
                 pool_bytes,
                 desired_answer_cap,
                 min_answer_cap,
-                true,
             );
             let store_cost = Layout::new(regions, phys_end).backing_bytes();
             let over_budget = store_cost > avail || floor_ans > avail.saturating_sub(store_cost);
@@ -978,38 +900,25 @@ pub mod cache {
     pub const TAIL_BYTES: usize = 0x10000;
     pub const TAIL_VA: u64 = CODE_VA + TAIL as u64;
     pub const TAIL_WRITE_VA: u64 = CODE_WRITE_VA + TAIL as u64;
-    /// Blocks are placed from here.
+    /// The head's size: blocks are placed in the store, never in the private row.
     pub const HEAD_BYTES: usize = TAIL + TAIL_BYTES;
+    /// The private code row's backing: the head alone, one mapping block, which every region of the store's row aliases.
+    pub const PRIVATE_CODE_BYTES: usize = BLOCK;
+    const _: () = assert!(HEAD_BYTES <= PRIVATE_CODE_BYTES);
     /// The largest block admitted; the code area holds at least one.
     pub const MAX_BLOCK_BYTES: usize = 32 * 1024;
-    /// Pool sizes: the Debian kernel's early boot averaged 261 code and 230 metadata bytes per block (M1), so the arena
-    /// holds about [`MAX_BLOCKS`] (K1: 256 Ki, after the reverse map ended invalidation's scan of every block; a boot
-    /// into user space overflowed 128 Ki) blocks, which fill about 68 MiB of code. Perf chunk 23: 128 MiB and 512 Ki
-    /// (the VA room up to [`LOOKUP_VA`]). The `build` benchmark filled the 64 MiB arena five times at N = 1 with about
-    /// 243 Ki blocks, every one live (none dead, nine in ten not current: other processes' code, asked for again after
-    /// each flush); the arena and the index now fill together at about 490 Ki blocks (about 270 bytes of record each).
-    /// November 10: a CPython build with guest ASLR relocates millions of blocks and filled the 128 MiB arena about 30
-    /// times per vCPU, each fill wiping the cache. META_VA moved down to just above the code write alias
-    /// (`CODE_WRITE_VA + CODE_BYTES_MAX`) for 256 MiB, and `L2_ENTRIES` doubled so [`MAX_BLOCKS`] is 1 Mi. Wipes 122 -> 62,
-    /// full build 294.5 -> 260.7 s, 88-command slice 40.3 -> 35.9 s (4 vCPUs). The code area (128 MiB, branch range) is now
-    /// the limit: it fills first, with the arena at about 83% and the blocks at about 78%.
     pub const META_VA: u64 = PRIVATE + 0x2800_0000;
-    pub const META_BYTES: usize = 256 * MIB;
+    /// The metadata arena holds the boot-time interpreter's records only (blocks' records are in the store), at most
+    /// [`INTERP_MAX`] between the resets that also reset `meta_used` (about 4.25 MiB).
+    pub const META_BYTES: usize = 8 * MIB;
     pub const RECORD_ALIGN: u64 = 16;
     pub const FIRST_RECORD_OFFSET: u64 = 16;
-    /// S4a perf plan (1): a vCPU's private code capacity in store mode. None: its row is its head ([`row_end`]`(0)`, one
-    /// mapping block), which every store region aliases; blocks are placed in the store, so any private reservation fails.
-    pub const STORE_PRIVATE_CAPACITY: usize = 0;
-    /// S4a perf plan (1): the part of a vCPU's `META` store mode uses, which the D9 budget counts in place of
-    /// [`META_BYTES`]. Only the interpreter's records are filed there in store mode, at most [`INTERP_MAX`] between the
-    /// resets that also reset `meta_used` (about 4.25 MiB).
-    pub const STORE_META_RESERVE: usize = 8 * MIB;
     const _: () = assert!(
         FIRST_RECORD_OFFSET as usize
             + INTERP_MAX
                 * (core::mem::size_of::<Block>() + core::mem::size_of::<crate::interp::Insn>())
                     .next_multiple_of(RECORD_ALIGN as usize)
-            <= STORE_META_RESERVE
+            <= META_BYTES
     );
     pub const LOOKUP_VA: u64 = PRIVATE + 0x3800_0000;
     pub const LOOKUP_BYTES: usize = (CTLB + CTLB_BYTES).next_multiple_of(BLOCK);
@@ -1124,7 +1033,7 @@ pub mod cache {
     pub const REMAP_INDEX_ENTRIES: usize = REMAP_INDEX_SETS * REMAP_INDEX_WAYS;
     pub const REMAP_OVERFLOW: usize = REMAP_INDEX + 8 * REMAP_INDEX_ENTRIES;
     pub const REMAP_OVERFLOW_BYTES: usize = REMAP_INDEX_SETS / 8; // 4 KiB = 1 bit per set
-    /// S4a private frame-to-L1 `{entry, block_id, next}` arena (replacing `Block::next` / `PAGE_BLOCKS`).
+    /// S4a private frame-to-L1 `{entry, block_id, next}` arena, headed per guest-physical page in [`PAGE_L1_HEADS`].
     pub const L1_ARENA: usize = (REMAP_OVERFLOW + REMAP_OVERFLOW_BYTES).next_multiple_of(4096);
     pub const L1_ARENA_ITEMS: usize = 262_144;
     #[repr(C)]
@@ -1168,15 +1077,12 @@ pub mod cache {
     pub const CHECKED_AT: usize = (L1_GLOBAL_PAGES + L1_FILTER_BYTES).next_multiple_of(4096);
     pub const CHECKED_ENTRIES: usize = 1 << 14;
     pub const CHECKED_WAYS: usize = 4;
-    /// Per-page physical code generations (`AtomicU32` per 4 KiB page up to 35 GiB), replacing [`FKEYS`].
-    pub const PAGE_GENS: usize = (PAGE_STAMPS + crate::page_study::BYTES).next_multiple_of(4096);
-    pub const PAGE_GENS_BYTES: usize = 4 * super::MAX_GUEST_PAGES;
     /// S3 private linear page filters (`page & (L1_FILTER_BITS - 1)`): non-global ([`L1_PAGES`], cleared on every
     /// `tlb(false)`/`tlb(true)`/`reset`) and global ([`L1_GLOBAL_PAGES`], cleared only on `tlb(true)`/`reset`) unguarded
     /// active L1 entries.
     pub const L1_FILTER_BITS: usize = 1 << 15;
     pub const L1_FILTER_BYTES: usize = L1_FILTER_BITS / 8;
-    pub const L1_PAGES: usize = (PAGE_GENS + PAGE_GENS_BYTES).next_multiple_of(4096);
+    pub const L1_PAGES: usize = (PAGE_STAMPS + crate::page_study::BYTES).next_multiple_of(4096);
     pub const L1_GLOBAL_PAGES: usize = L1_PAGES + L1_FILTER_BYTES;
     pub const PCID_STUDY_BYTES: usize = 17 * MIB;
     /// EL0 sampler (`profile` resident builds): the study part holds the sample ring ([`crate::sample`]).
@@ -1185,7 +1091,7 @@ pub mod cache {
     /// alone took; `REFILL_GLOBAL`: a kept global shadow a CR3 load's full reset took); spaces cleared because the guest
     /// left them for a kernel-only root (Linux's flush of a lazily held space); resident entries holding a data refill, a
     /// code refill, and only first uses (each: count, ticks of the entry without host, halt, flush, system and delivery
-    /// work when the entry was a miss, a link or an abort, and the ticks of its lookup, revalidation, relink and shadow
+    /// work when the entry was a miss, a link or an abort, and the ticks of its lookup, revalidation and shadow
     /// walk alone); sets found full and the most regions one held.
     pub mod pcid_study {
         pub const KNOWN: usize = 0;
@@ -1226,11 +1132,10 @@ pub mod cache {
     pub const LOOKUP_OFFSET: usize = crate::shadow::POOL_END;
     pub const GLOBAL_OFFSET: usize = LOOKUP_OFFSET + LOOKUP_BYTES;
     pub const META_OFFSET: usize = GLOBAL_OFFSET + GLOBAL_BYTES;
-    pub const LINKS_OFFSET: usize = META_OFFSET + META_BYTES;
     /// The level-2 tables of the region row: one page per GiB of the executable alias, then of the writable one
     /// ([`region_table`]). Written by the host; never mapped in the resident. (Not window pages: the window's table
     /// pages are what bounds guest RAM, [`super::PRIVATE_GIBS`].)
-    pub const REGION_TABLES_OFFSET: usize = LINKS_OFFSET + LINKS_BYTES;
+    pub const REGION_TABLES_OFFSET: usize = META_OFFSET + META_BYTES;
     pub const REGION_TABLES_BYTES: usize = BLOCK;
     /// GiBs of each alias of the row.
     pub const ROW_GIBS: usize = (ROW_BYTES as usize).div_ceil(1 << 30);
@@ -1299,61 +1204,12 @@ pub mod cache {
             l1_fill(o0, o1, block)
         }
     }
-    /// Unified shared L2 table (`crate::shared::Table`: `AtomicU64` slots keyed by `fkeys::hash(gpa, rip, context)`).
-    pub const SHARED_TABLE: usize = (L1_LISTS + 4 * L1_ENTRIES * L1_TABLES).next_multiple_of(0x1_0000);
-    pub const SHARED_TABLE_ENTRIES: usize = 1 << 21;
-    /// Boot-time interpreter L2 (`[linear, record_id as u64]`), isolated from `SHARED_TABLE`.
-    pub const INTERP_L2: usize = SHARED_TABLE + 8 * SHARED_TABLE_ENTRIES;
+    /// Boot-time interpreter L2 (`[linear, record_id as u64]`), isolated from the store's L2.
+    pub const INTERP_L2: usize = (L1_LISTS + 4 * L1_ENTRIES * L1_TABLES).next_multiple_of(0x1_0000);
     pub const INTERP_L2_ENTRIES: usize = 1 << 15;
     pub const INTERP_MAX: usize = INTERP_L2_ENTRIES / 2;
-    /// Block index: metadata offsets of the blocks in placement (= code address) order.
-    pub const INDEX: usize = INTERP_L2 + 16 * INTERP_L2_ENTRIES;
-    /// At most half of `SHARED_TABLE`, so probes stay short.
-    pub const MAX_BLOCKS: usize = SHARED_TABLE_ENTRIES / 2;
-    /// Link records ([`LinkRecord`]), one per patched link point; a full area drops links (`cache::link`). Perf chunk 11:
-    /// one per block of the index (64 Ki before): the `build` benchmark's metadata arena fills (about 238 Ki blocks) before
-    /// it does, while 64 Ki filled with links into current kernel blocks. Perf chunk 23: kept at 256 Ki when the index
-    /// doubled (`build` N = 1 then fills it twice a run, each fill amortised as above). Chunk 1b: 512 Ki (a CPython `make -j4`
-    /// reclaimed about 100 times per vCPU, undoing 71 M links, at 256 Ki). Frame-keyed plan 8.1: no longer in the lookup area
-    /// but in a span of their own at [`LINKS_VA`] ([`LINKS_OFFSET`] in the backing), as many as the live blocks' link points
-    /// can name (every live record holds one [`Block::out`] slot) and one block's more, so only the suspended records (on top,
-    /// bounded by [`MAX_SUSPENDED`]) can fill it: at 512 Ki a desktop's fewer capacity flushes left it full 1-2 times per vCPU,
-    /// each reclaim undoing 0.3-0.8 M links.
-    pub const MAX_LINKS: usize = MAX_BLOCKS * super::MAX_LINK_POINTS + super::MAX_LINK_POINTS;
-    /// Frame-keyed plan 8.1: suspended records beyond this many are dropped at the next TLB event (their words are restored:
-    /// no code is written; their targets' revalidations then relink nothing).
-    pub const MAX_SUSPENDED: usize = 1 << 20;
-    /// The link records' span: in the window's room between the code area and its write alias (and, in P2's layout, below the
-    /// metadata arena), EL1 read/write, never executable, backed as touched.
-    pub const LINKS_VA: u64 = PRIVATE + 0x1800_0000;
-    pub const LINKS_BYTES: usize = (MAX_LINKS * core::mem::size_of::<LinkRecord>()).next_multiple_of(BLOCK);
-    const _: () = assert!(
-        LINKS_VA % BLOCK as u64 == 0
-            && crate::shadow::POOL_END as u64 <= LINKS_VA - PRIVATE
-            && LINKS_VA + LINKS_BYTES as u64 <= META_VA
-            && CODE_WRITE_VA >= CODE_VA + ((ROW_GIBS as u64) << 30)
-    );
-    /// Least test-only link capacity ([`Control::link_cap`]): a full area must free at least a quarter of itself again.
-    pub const MIN_LINK_CAP: usize = 4096;
-    /// The record area's effective capacity: [`Control::link_cap`] if set (by the host's `NATEMU_LINK_CAP`, K1's `link-full`
-    /// only) and within [`MIN_LINK_CAP`]..=[`MAX_LINKS`], else [`MAX_LINKS`] (0: unset; the host rejects the rest).
-    pub const fn link_cap(field: u64) -> usize {
-        if field >= MIN_LINK_CAP as u64 && field <= MAX_LINKS as u64 {
-            field as usize
-        } else {
-            MAX_LINKS
-        }
-    }
-    /// The linker finds the area full when a block's links (at most [`super::MAX_LINK_POINTS`]) no longer fit in `cap`.
-    pub const fn links_full(links: usize, cap: usize) -> bool {
-        links + super::MAX_LINK_POINTS > cap
-    }
-    /// After the local links go, every link goes too when more than this many remain (less than a quarter of `cap` free).
-    pub const fn reclaim_floor(cap: usize) -> usize {
-        cap - cap / 4
-    }
     /// The single-step block's record (its code is in the slot, `SLOT_VA`) and its access sites after it.
-    pub const STEP_RECORD: usize = INDEX + 4 * MAX_BLOCKS;
+    pub const STEP_RECORD: usize = INTERP_L2 + 16 * INTERP_L2_ENTRIES;
     pub const STEP_RECORD_BYTES: usize = 0x3_b000;
     /// The tail's record ([`TAIL`]): its origin's record with its code in [`TAIL`] and no hot copy; its sites are
     /// its origin's ([`Control::tail_origin`]), read where they are.
@@ -1613,25 +1469,19 @@ pub mod cache {
         let h = rip.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52;
         ((h >> 6) as usize, 1 << (h & 63))
     }
-    /// Per-vCPU cache bookkeeping at [`CONTROL`]. The host sets `code_bytes` (the code area's size, head included) and
-    /// `ram_bytes` (the VM's guest RAM, R) and `guest_state_va` at prepare; the resident owns the rest.
+    /// Per-vCPU cache bookkeeping at [`CONTROL`]. The host sets `ram_bytes` (the VM's guest RAM, R), `store_regions` and
+    /// `guest_state_va` at prepare; the resident owns the rest.
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Control {
-        pub code_bytes: u64,
-        /// Bump pointers of the code area (from [`HEAD_BYTES`]) and the metadata arena, and blocks placed since the
-        /// last flush.
-        pub code_used: u64,
+        /// Bump pointer of the metadata arena (the interpreter's records, [`META_VA`]).
         pub meta_used: u64,
-        pub blocks: u64,
         /// The L1 table the dispatcher probes; per table, the context word ([`super::Cpu::code_context`]) its entries were
         /// filled under ([`NO_CONTEXT`]: none) and the `l1_switches` count when it was last left (the least recent is
         /// reused first).
         pub l1_table: u64,
         pub l1_contexts: [u64; L1_TABLES],
         pub l1_used: [u64; L1_TABLES],
-        /// Link records in use.
-        pub links: u64,
         /// Doorbells: IRQs acknowledged (spurious ones excluded), of which SGIs, and the CNTVCT ticks spent in their
         /// acknowledge and end (`ICC_IAR1_EL1` read to `ICC_EOIR1_EL1` write); SGIs sent to peers and the ticks of
         /// their `ICC_SGI1R_EL1` writes.
@@ -1708,30 +1558,16 @@ pub mod cache {
         pub l1_switches: u64,
         pub l1_clears: u64,
         /// Whole-cache flushes (every reason: capacity, an invalidation request's [`FLUSH`], a new instruction breakpoint)
-        /// and their CNTVCT ticks (links undone, the reset); the placements that found the code area, the metadata arena or
-        /// the block index full (`full`, in that order); and the most of each used before a reset (`peak`: code bytes,
-        /// metadata bytes, blocks).
+        /// and their CNTVCT ticks (the reset); the placements that found the store's code, its records or its L2 full
+        /// (`full`, in that order); and the most of each used before a reset (`peak`: the store's code fill point in this
+        /// vCPU's chunks, metadata bytes).
         pub flushes: u64,
         pub flush_ticks: u64,
         pub full: [u64; 3],
-        pub peak: [u64; 3],
-        /// Perf chunk 8: the link records' segments (relink plan: after the suspended ones, `links_susp`, below). `[links_susp, links_cr3)` are links from another page into non-global targets
-        /// (a CR3 load looks at them), `[links_cr3, links_tlb)` from another page into [`GLOBAL`] targets (every other
-        /// TLB event looks at both), `[links_tlb, links_local)` local links: each linear page of the target is a page of the
-        /// source translated from the same guest-physical page (only a death or a flush looks at them); PIC study stage 3:
-        /// `[links_local, links)` checked links ([`CHECKED`]), an exit's `svc` word branching to its context's dispatcher
-        /// slot: only a death of their source and a flush look at them.
-        pub links_cr3: u64,
-        pub links_tlb: u64,
-        pub links_local: u64,
+        pub peak: [u64; 2],
         /// The last request's fetch walks: byte i holds page i's leaf's [`WALK_GLOBAL`] (masked by CR4.PGE), [`WALK_LARGE`] and [`LEAF_DIRTY`]
         /// (its D bit).
         pub fetched: u64,
-        /// Perf chunk 8: the link records found full, so the local links into blocks not current were undone (as every link
-        /// into them was before chunk 8), and how many; since perf chunk 11 every link is undone too when that leaves less
-        /// than a quarter of the capacity ([`MAX_LINKS`], or `link_cap`) free (counted with them).
-        pub reclaims: u64,
-        pub reclaimed: u64,
         /// Perf chunk 10, reuse inside the resident, set by the host before the vCPU runs: [`REUSE_OFF`], [`REUSE_ON`] or
         /// [`REUSE_CHECK`] (each copy is also asked of the host and must equal its answer); and up to four linear ranges
         /// `[start, end)` the host answers or cuts blocks at (a test driver's hooks): no copy is made whose fetch would
@@ -1801,10 +1637,6 @@ pub mod cache {
         /// PIC study forge tests ([`PIC_TEST_FORGE`] and its variants): entries made with a forged slot so far; only the
         /// run's first [`PIC_FORGES`] are (the programs then run clean, their values exact again).
         pub pic_forged: u64,
-        /// PIC study: under the check ([`REUSE_CHECK`]) local links are still made when set (the program driver's
-        /// code-shape runs, whose programs check their values: the K1 programs are local links' tests); unset (the
-        /// `--check-reuse` boots), none is made: code reached only through one would never be compared at its address.
-        pub pic_check_local: u64,
         /// Crash tripwire: the last [`TRIP_ENTRIES`] user-mode faults in generated code that look like a crash (#UD, #GP, a #PF below 64
         /// KiB) as delivered (`cache::trip`): RIP, vector | error << 8, CR2, the block found current at RIP (its
         /// flags | translation << 32, its code's RIP), the page-base slot, CR3, and its link points' targets' low 16 bits
@@ -1813,9 +1645,6 @@ pub mod cache {
         pub trip_count: u64,
         /// Dispatch study counters (`dispatch-study` resident builds only, zero otherwise; [`L1_EVICTED`] and the rest). Appended.
         pub l1_counts: [u64; L1_COUNTS],
-        /// K1 `link-full` only (the host's `NATEMU_LINK_CAP`, set before the vCPU runs): the link record area's capacity
-        /// ([`link_cap`]); 0: [`MAX_LINKS`]. Appended.
-        pub link_cap: u64,
         /// CTR_EL0, read once by the resident at start-up (`cache::read_ctr_el0`) for code synchronization. Appended.
         pub ctr_el0: u64,
         /// Page-currency chunk 0 (`page-study` resident builds only, zero otherwise; [`crate::page_study::Counts`]). Appended.
@@ -1859,26 +1688,8 @@ pub mod cache {
         /// nonzero turns off installing a shadow writable at a demand read (a read installs read-only, as before the chunk).
         /// Appended.
         pub writable_on_read_off: u64,
-        /// Relink plan, step 1 (docs/restructure/relink-plan.md): linker entries that made a link into a target the search found
-        /// current as it was (it neither revalidated nor placed a block): the upper bound on the traps relink-on-revalidation can
-        /// save (first links are in it). `linked_current_ticks`: those entries' `link` bucket ticks (written by `perf` residents
-        /// only). Plain counters in every build. Appended.
-        pub linked_current: u64,
-        pub linked_current_ticks: u64,
-        /// Relink plan, step 2: the suspension segment's end. The link records are five segments in this order:
-        /// `[0, links_susp)` suspended (a CR3 load or global flush restored the word and kept the record, on its target's inbound
-        /// list: relinked when a revalidation makes the target current again), then `[links_susp, links_cr3)`, `[links_cr3,
-        /// links_tlb)`, `[links_tlb, links_local)` and `[links_local, links)` as the fields above say. Appended.
-        pub links_susp: u64,
-        /// Records suspended (restored at a TLB event, kept), relinked (patched again at a revalidation) and dropped by a
-        /// relink (source dead, or its word no longer in its admitted form). Plain counters in every build. Appended.
-        pub suspended: u64,
-        pub relinked: u64,
-        pub relink_dropped: u64,
         /// PCID gain study ([`pcid_study`]; `pcid-study` resident builds only, zero otherwise). Appended.
         pub pcid_study: [u64; pcid_study::COUNT],
-        /// Hot/cold layout: where the current segment's hot copies and code are filled ([`SegFill`]). Appended.
-        pub seg: SegFill,
         /// The reverse map of writable shadows (`crate::writers`): its epochs (full, cr3, lossy) and counters
         /// (`crate::writers::count`).
         pub writer_epochs: [u64; 3],
@@ -1929,13 +1740,11 @@ pub mod cache {
         /// ([`crate::shadow::pool_pages_valid`]; the resident does not start with another value). Appended.
         pub shadow_pool_pages: u64,
         /// Frame-keyed plan step 1a: live entries of [`FKEYS`]; templates found there (by [`crate::execution`]'s reuse path), and of
-        /// them those the old hint table would not have given (its entry overwritten); links suspended whose target an
-        /// absolute-block guard could serve (user, non-global, not shared, one linear page: the plan's step 2 evidence). Plain
-        /// counters in every build. Appended.
+        /// them those the old hint table would not have given (its entry overwritten). Plain counters in every build.
+        /// Appended.
         pub fkey_entries: u64,
         pub fkey_found: u64,
         pub fkey_lost: u64,
-        pub suspended_guardable: u64,
         /// Templates not entered in [`FKEYS`] because it held [`FKEY_MAX`] entries. Appended.
         pub fkey_full: u64,
         /// S3: separate non-global (`l1_regions`, `l1_any`; cleared on `tlb(false)`/`tlb(true)`/`reset`) and global
@@ -1964,23 +1773,8 @@ pub mod cache {
         pub ctlb_conflicts: u64,
         pub ctlb_clears: u64,
         pub ctlb_invalidated: u64,
-        /// Link points linked to a guarded block's stub; guard stubs that missed (their exit at [`GUARD_MISS`]). Appended.
-        pub links_guarded: u64,
+        /// Guard stubs that missed (their exit at [`GUARD_MISS`]). Appended.
         pub guard_misses: u64,
-        /// Frame-keyed plan 8.1: of [`Self::reclaimed`], the suspended records dropped (no code written); and the suspended
-        /// records dropped at a TLB event for [`MAX_SUSPENDED`]. Appended.
-        pub reclaimed_suspended: u64,
-        pub suspended_dropped: u64,
-        /// Frame-keyed plan step 1c (shared-code plan chunk 4's A/B, 650bebb2): 0, the default: a link that is not local
-        /// ([`crate::execution::cache`]'s linker, `local`) is made in the checked form (its `svc` word becomes `b` to its
-        /// context's dispatcher slot, which probes L1 at the RIP the exit built), so no TLB event undoes it; nonzero (the
-        /// host's `NATEMU_LINK_FORM=plain`, a debug key): such links are plain, undone at TLB events and patched again
-        /// (the relink plan). Step 1d: at 0 a link into a global block stays plain (no CR3 load undoes it); 2
-        /// (`NATEMU_LINK_FORM=checked`) checks those too, as step 1c did. Appended.
-        pub link_form_plain: u64,
-        /// Frame-keyed plan step 1c: link points linked in the checked form only because their link is not local (neither end
-        /// shared code). Appended.
-        pub links_checked_cross: u64,
         /// Fault-around plan chunk 2 (docs/restructure/fault-around-plan.md), set by the host before the vCPU runs
         /// (`--fault-around`, `NATEMU_FAULT_AROUND`): the window W in pages ([`crate::fault_around::WINDOWS`]; 0: off). At a
         /// demand shadow install the resident also installs the shadows of the window's other pages that the guest's leaf
@@ -1992,25 +1786,10 @@ pub mod cache {
         pub guard_stop_test: [u64; 4],
         /// Native PC, original word and whether the fixture's breakpoint has rung the SGI. Zero PC when inactive.
         pub guard_stop_break: [u64; 3],
-        /// Low-CR3 plain links: disabled by host (`NATEMU_LOW_CR3=off`), per-vCPU CR3 switch-rate classifier state,
-        /// link points linked plainly in `CR3` under low-CR3 policy, suspended `CR3` records dropped in `relink`
-        /// because high-CR3 policy requires guarded/checked upgrading, `0 -> 1` mode entries, and pre-existing
-        /// cross-page guarded links demoted on entry. Appended.
-        pub low_cr3_off: u64,
-        pub low_cr3: LowCr3,
-        pub links_plain_low_cr3: u64,
-        pub relink_upgraded: u64,
-        pub low_cr3_entries: u64,
-        pub guarded_demoted: u64,
-        pub demoted_pending: u64,
         /// Test only: code bytes placed in each region before the fill goes on to the next ([`region_limit`]; the host's
         /// `NATEMU_REGION_CAP`, at least [`MIN_REGION_CAP`]), so a small program places blocks in several regions; 0, the
         /// default: a region is filled whole. Appended.
         pub region_cap: u64,
-        /// Linker entries whose target lay in another region than the link point (`cache::link`: one `b` does not reach
-        /// it; the link is made checked, through the source context's dispatcher slot, or not at all where a checked link
-        /// is not made). A plain counter in every build. Appended.
-        pub far_links: u64,
         /// The store's regions ([`store::Layout::regions`]), set by the host at prepare. Appended.
         pub store_regions: u64,
         /// Test only (the host's `NATEMU_STORE_TEST`; 0, the default: off): the store's test hook. At start-up each vCPU
@@ -2038,9 +1817,6 @@ pub mod cache {
         pub guard_miss_elr: u64,
         pub r3_linker_traps: u64,
         pub r3_split_completions: u64,
-        pub demoted_sample: [u64; 3],
-        pub low_cr3_sample: [u64; 4],
-        pub far_checked_sample: [u64; 5],
         pub irq_dispatch_sample: [u64; 3],
         /// Shared-code plan chunk 3, the private tail: the record (its address) the tail ([`TAIL_RECORD`]) was copied
         /// from, whose sites it reads. Appended.
@@ -2067,18 +1843,12 @@ pub mod cache {
         pub dispatch_merged: u64,
         /// First region-3 `PROBES` `into_tail` sample: `[elr, to, tail_va, tail_end, first_pc, stop_pc, block_rip]`.
         pub probe_return_sample: [u64; 7],
-        /// S1 unified `shared::Table` flush epoch (`shared_table().clear()` runs when `% EPOCHS == 0`).
-        pub shared_epoch: u64,
         /// Live entries in `INTERP_L2` (`<= INTERP_MAX`).
         pub interp_entries: u64,
         /// Live entries in `SYS_L2` (`<= SYS_L2_MAX`).
         pub sys_l2_entries: u64,
         /// Count of syscall-class decodes omitted after `SYS_L2` filled to `SYS_L2_MAX` (reported in `K1Systems::dropped` when nonzero).
         pub sys_l2_dropped: u64,
-        /// Nonzero when a `PAGE_GENS` increment wrapped a page generation to `0`; triggers flush on next drain.
-        pub gen_wrapped: u64,
-        /// `STOP_TEST_FLUSH` retired origin address (`META_VA + offset`) captured before `cache::reset()`.
-        pub retired_test_origin: u64,
         /// `PAGE_GENS` values sampled after `mark`/`drop_writable` and before guest byte reads (`fetch_page`).
         pub fetch_gen: [u32; 2],
         /// Monotonic single-page invalidation serial bumped by `cache::invlpg` to invalidate carried walk caches.
@@ -2093,10 +1863,6 @@ pub mod cache {
         pub barrier_requests: u64,
         /// S3b: number of VM-wide barriers joined via `peer_flush` (active or `Barrier::back`). Never cleared by `cache::reset()`.
         pub barrier_joins: u64,
-        /// S4a: owner-only peer records skipped in lookup/template/publish.
-        pub peer_blocks_skipped: u64,
-        /// S4a: foreign record entries caught before execution (`BAD_STOP` guard).
-        pub foreign_entries: u64,
         /// S4a: store-full / contention / fallback counters (D14 & §5.2).
         pub store_full_retries: u64,
         pub store_contended_retries: u64,
@@ -2121,9 +1887,8 @@ pub mod cache {
         pub store_rec_end: u64,
         pub store_sys_rec_used: u64,
         pub store_sys_rec_end: u64,
-        /// S4a: `TAIL_ORIGIN` epoch and owner for safe cross-epoch host symbolization.
+        /// S4a: `TAIL_ORIGIN` epoch for safe cross-epoch host symbolization.
         pub tail_origin_epoch: u64,
-        pub tail_origin_owner: u32,
         /// S4a: live entries in private `SYS_REC_CHUNKS`.
         pub sys_rec_chunks_used: u32,
         /// S4a: armed flag for one-shot `store_test` entry accounting.
@@ -2133,123 +1898,6 @@ pub mod cache {
         pub oracle_ids_used: u32,
         pub block_at_oracle_checks: u64,
         pub block_at_oracle_mismatches: u64,
-    }
-    /// Minimum non-global CR3 loads before low-CR3 plain links can activate (keeps bare-metal guard tests deterministic).
-    pub const LOW_CR3_WARMUP: u64 = 8;
-    /// Sliding-window bucket divisor of `cntfrq_el0` (`cntfrq_el0 / 5` = 200 ms at 24 MHz).
-    pub const LOW_CR3_WINDOW_DIV: u64 = 5;
-    /// Maximum weighted CR3 loads in one `200 ms` window to enter low-CR3 mode (`<= 3` = `<= 15 Hz`).
-    pub const LOW_CR3_ENTER_MAX: u64 = 3;
-    /// Minimum weighted CR3 loads in one `200 ms` window to exit low-CR3 mode (`>= 10` = `>= 50 Hz`).
-    pub const LOW_CR3_EXIT_MIN: u64 = 10;
-    /// Cap on per-bucket CR3 load counts so division-free `u64` numerator math never overflows.
-    const LOW_CR3_CAP: u32 = 1024;
-    /// Per-vCPU two-bucket sliding-window CR3 switch-rate classifier.
-    ///
-    /// Tracks recent `MOV CR3` rate over `[now - W, now]` with hysteresis (`LOW_CR3_ENTER_MAX` vs `LOW_CR3_EXIT_MIN`)
-    /// so single-process workloads after boot transition into plain `CR3`-segment links and direct L1 entries without
-    /// flapping during high-switch workloads. Comparisons use exact division-free `u64` scaling by `W`.
-    #[repr(C)]
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct LowCr3 {
-        pub cntfrq_el0: u64,
-        pub win_start: u64,
-        pub win_cur: u32,
-        pub win_prev: u32,
-        pub active: u32,
-        pub initialized: u32,
-    }
-    impl LowCr3 {
-        fn window(&self) -> Option<u64> {
-            let w = self.cntfrq_el0 / LOW_CR3_WINDOW_DIV;
-            (w != 0).then_some(w)
-        }
-        fn advance(&mut self, now: u64, window: u64) -> u64 {
-            if self.initialized == 0 || now < self.win_start {
-                (self.win_start, self.win_cur, self.win_prev, self.initialized) = (now, 0, 0, 1);
-                return 0;
-            }
-            let mut dt = now - self.win_start;
-            if dt >= 2 * window {
-                (self.win_start, self.win_cur, self.win_prev) = (now, 0, 0);
-                return 0;
-            }
-            if dt >= window {
-                self.win_prev = self.win_cur;
-                self.win_cur = 0;
-                self.win_start += window;
-                dt -= window;
-            }
-            let cur = u64::from(self.win_cur.min(LOW_CR3_CAP));
-            let prev = u64::from(self.win_prev.min(LOW_CR3_CAP));
-            cur.saturating_mul(window)
-                .saturating_add(prev.saturating_mul(window - dt))
-        }
-        fn update_active(
-            &mut self,
-            weighted_num: u64,
-            window: u64,
-            total_cr3_loads: u64,
-            can_enter: bool,
-        ) -> bool {
-            if total_cr3_loads < LOW_CR3_WARMUP {
-                self.active = 0;
-                return false;
-            }
-            if self.active != 0 {
-                if weighted_num >= LOW_CR3_EXIT_MIN.saturating_mul(window) {
-                    self.active = 0;
-                }
-                return false;
-            }
-            if can_enter && weighted_num <= LOW_CR3_ENTER_MAX.saturating_mul(window) {
-                self.active = 1;
-                return true;
-            }
-            false
-        }
-        /// Records one CR3 load (`total_cr3_loads` already includes it), updates `active`, and returns whether
-        /// `active` transitioned `0 -> 1`. Skips timer read (`now`) when `disabled` is true.
-        pub fn on_cr3_load(
-            &mut self,
-            now: impl FnOnce() -> u64,
-            total_cr3_loads: u64,
-            disabled: bool,
-            can_enter: bool,
-        ) -> bool {
-            if disabled {
-                self.active = 0;
-                return false;
-            }
-            let Some(window) = self.window() else {
-                self.active = 0;
-                return false;
-            };
-            let weighted_num = self.advance(now(), window).saturating_add(window);
-            self.win_cur = self.win_cur.saturating_add(1).min(LOW_CR3_CAP);
-            self.update_active(weighted_num, window, total_cr3_loads, can_enter)
-        }
-        /// Evaluates whether low-CR3 plain links are currently enabled at `now` (advancing quiet periods too),
-        /// returning `(active, entered_0_to_1)`. Skips timer read (`now`) when `disabled` is true.
-        pub fn evaluate(
-            &mut self,
-            now: impl FnOnce() -> u64,
-            total_cr3_loads: u64,
-            disabled: bool,
-            can_enter: bool,
-        ) -> (bool, bool) {
-            if disabled {
-                self.active = 0;
-                return (false, false);
-            }
-            let Some(window) = self.window() else {
-                self.active = 0;
-                return (false, false);
-            };
-            let weighted_num = self.advance(now(), window);
-            let entered = self.update_active(weighted_num, window, total_cr3_loads, can_enter);
-            (self.active != 0, entered)
-        }
     }
     /// [`Control::stop_test`]: at every block entry from the resident, generated code runs a few instructions by software
     /// step (1 to [`STOP_TEST_STEPS`], one more each round), then takes a doorbell there exactly as an IRQ (the resident's
@@ -2521,15 +2169,10 @@ pub mod cache {
     pub const PIC_FORGES: u64 = 4;
     /// [`Control::trip`]'s entries.
     pub const TRIP_ENTRIES: usize = 8;
-    /// A diagnosis mode: no local link is made (every link with shared code goes through the dispatcher slot).
-    pub const PIC_TEST_NOLOCAL: u64 = 8;
     /// As [`PIC_TEST_FORGE`], the slot's bit 47 flipped (a non-canonical base).
     pub const PIC_TEST_FORGE_NONCANONICAL: u64 = 6;
     /// As [`PIC_TEST_FORGE`], bits 47-63 flipped (a base in the other half).
     pub const PIC_TEST_FORGE_HALF: u64 = 7;
-    /// PIC study stage 3: a checked link's record ([`LinkRecord::target`]): its `svc` word branches to its source context's
-    /// dispatcher slot (an L1 probe at the address the exit built).
-    pub const CHECKED: u32 = 1 << 31;
     /// [`Control::pic`].
     pub const PIC_OFF: u64 = 0;
     pub const PIC_USER: u64 = 1;
@@ -2594,17 +2237,13 @@ pub mod cache {
         pub context: u64,
         /// Guest-physical source pages (`u64::MAX` = unused).
         pub source_gpa: [u64; 2],
-        /// Zero-store mode (`NATEMU_STORE_OFF`): the next block of this vCPU's per-page chains of `source_gpa[0]` and
-        /// `[1]` (id, 0: none), headed in `PAGE_L1_HEADS` (which store mode uses for the frame-to-L1 arena instead), so a
-        /// code-page write kills the page's blocks without a scan of every block. Unused (0) in store records.
-        pub next: [u32; 2],
         /// Offset of the FEX block (its 4-byte `JITCodeHeader` first) in the code area (the step block's: [`SLOT`]), and
         /// its size.
         pub code: u32,
         pub code_size: u32,
         pub sites_count: u32,
         pub guest_bytes: u32,
-        /// S4a owning vCPU ID (replaces `number`; `0` in zero-store mode).
+        /// The vCPU that placed it (in its own chunk: the per-chunk PC ownership, `store::ChunkTable::owner`).
         pub owner: u32,
         /// [`DEAD`], [`STEP`].
         pub flags: u32,
@@ -2617,13 +2256,6 @@ pub mod cache {
         pub links: [super::LinkPoint; super::MAX_LINK_POINTS],
         /// PIC study stage 3: an [`INSTANCE`]'s translation (`record_id`), whose code it runs; 0 otherwise.
         pub shared: u32,
-        /// Head of its inbound list: the record (index + 1; 0: none) of the newest link into it, from the records'
-        /// `next_in` chain ([`LinkRecord`]). Checked links are on no list.
-        pub inbound: u32,
-        /// Per link point (the index in `links`): the record (index + 1; 0: none) of the link out of that point, checked or
-        /// not. A record names its point ([`LinkRecord::point`]), so a record that moves updates exactly one slot. Killing
-        /// the block undoes its links out by these, with no scan of the records.
-        pub out: [u32; super::MAX_LINK_POINTS],
         /// Hot/cold layout: when `hot_size` is not 0, a copy of its words
         /// `[ENTRY_OFFSET, hot_size)` at code-area offset `hot + ENTRY_OFFSET` (branches out of them re-encoded to the code
         /// at `code`), then one trampoline word standing for its word at `hot_size` (its first exit), is where it is entered.
@@ -2671,8 +2303,6 @@ pub mod cache {
     /// shadow stacks, whose non-writable pages carry D (Linux moves a non-writable page's D to its software SavedDirty
     /// bit); neither is code a run makes again.
     pub const LEAF_DIRTY: u32 = 1;
-    /// Perf chunk 8: a local link (records `[Control::links_tlb, Control::links)`) may enter it (never cleared: only its death prunes those links).
-    pub const LOCAL_INBOUND: u32 = 64;
     /// Perf chunk 10: the block may be copied to another RIP of its half and page offset (the host's template rule, kept
     /// for its copies): its packed relocations ([`crate::execution::RELOC_MOVE`]) follow its sites, as many as its flags
     /// hold at [`RELOCS_SHIFT`].
@@ -2850,44 +2480,6 @@ pub mod cache {
                 .any(|(k, p)| self.rep_exits >> k & 1 != 0 && p.offset != 0 && p.target == self.rip)
         }
     }
-    /// A patched link point: the first word of link point `offset` of block `source` (block numbers) was `original`
-    /// (the first word of its RIP move) and is now `b` to the entry of block `target`.
-    #[repr(C)]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct LinkRecord {
-        pub source: u32,
-        /// The native offset of the patched word in `source`'s code, in the low [`POINT_SHIFT`] bits; above them the index
-        /// of its link point in [`Block::links`]. Read it only through [`LinkRecord::offset`] and [`LinkRecord::point`], build
-        /// it with [`LinkRecord::pack`] (the raw field is not the offset).
-        pub offset_point: u32,
-        pub original: u32,
-        pub target: u32,
-        /// The inbound list of `target` (not for a checked link, [`CHECKED`]): the neighbours' record indices + 1 (0: the
-        /// list's end; `prev_in` 0: this record is the head, [`Block::inbound`]). Records move within the area
-        /// (`cache::insert`, `remove`), which fix the neighbours.
-        pub prev_in: u32,
-        pub next_in: u32,
-    }
-    /// [`LinkRecord::offset`]'s bits above the native offset hold the link point's index.
-    pub const POINT_SHIFT: u32 = 28;
-    impl LinkRecord {
-        /// The native offset of the patched word in `source`'s code.
-        pub const fn offset(&self) -> u32 {
-            self.offset_point & ((1 << POINT_SHIFT) - 1)
-        }
-        /// The index of the link point (`Block::links`, `Block::out`) the record is of.
-        pub const fn point(&self) -> usize {
-            (self.offset_point >> POINT_SHIFT) as usize
-        }
-        /// A record's `offset_point` field for native offset `at` of link point `point`.
-        pub const fn pack(at: u32, point: usize) -> u32 {
-            at | (point as u32) << POINT_SHIFT
-        }
-    }
-    const _: () = assert!(super::MAX_LINK_POINTS <= 1 << (32 - POINT_SHIFT));
-    const _: () = assert!(core::mem::size_of::<LinkRecord>() == 24);
-    // (A native offset is within its block: no more than MAX_BLOCK_BYTES.)
-    const _: () = assert!(MAX_BLOCK_BYTES < 1 << POINT_SHIFT);
     /// Invalidation requests to one vCPU, drained at each of its resident entries. Producers only set bits (atomic
     /// OR), the page's `stale` bit, then its word's `summary` bit, before `pending`; the consumer swaps `pending` to 0, then
     /// each `summary` word and the `stale` words it names, so no entry is lost, nothing overflows and a drain visits only
@@ -3000,8 +2592,6 @@ pub mod cache {
         REGION_BYTES % BLOCK as u64 == 0
             && (HEAD_BYTES as u64) <= REGION_HEAD
             && MIN_REGION_CAP >= (SEG_BYTES + MAX_BLOCK_BYTES as u64 + PIC_LEAD as u64).next_multiple_of(64)
-            && row_end(CODE_CAPACITY_MAX) == ROW_BYTES
-            && row_end(CODE_BYTES_MAX - HEAD_BYTES) == REGION_BYTES
     );
     const _: () = assert!(LOOKUP_VA + LOOKUP_BYTES as u64 <= GLOBAL_VA);
     const _: () = assert!(GLOBAL_VA + GLOBAL_BYTES as u64 <= POOL_VA);
@@ -3014,9 +2604,7 @@ pub mod cache {
     const _: () = assert!(CODE_OFFSET % BLOCK == 0 && META_BYTES % BLOCK == 0);
     const _: () = assert!(
         core::mem::size_of::<Control>() <= L1_OWNERS
-            && L1_LISTS + 4 * L1_ENTRIES * L1_TABLES <= SHARED_TABLE
-            && SHARED_TABLE + 8 * SHARED_TABLE_ENTRIES <= INTERP_L2
-            && INTERP_L2 + 16 * INTERP_L2_ENTRIES <= INDEX
+            && L1_LISTS + 4 * L1_ENTRIES * L1_TABLES <= INTERP_L2
             && core::mem::size_of::<Block>() % 16 == 0
             && core::mem::align_of::<Block>() == 16
             && (META_BYTES >> 4) < (1 << crate::shared::RECORD_BITS)
@@ -3039,7 +2627,6 @@ pub mod cache {
     };
     const _: () = assert!(
         (META_BYTES >> 4) < L1_GLOBAL as usize
-            && MAX_BLOCKS < L1_GLOBAL as usize
             && L1_GLOBAL as usize == (1 << crate::shared::RECORD_BITS)
             && (L1_ID_MASK ^ L1_FLAGS) == u32::MAX
             && L1_META_FLAGS == (L1_LISTED | L1_NEXT)
@@ -3051,9 +2638,7 @@ pub mod cache {
             && HINTS + 4 * HINT_ENTRIES <= PIC_FRAMES
             && PIC_FRAMES + 16 * PIC_FRAME_ENTRIES <= PAGE_STAMPS
             && PAGE_STAMPS % 64 == 0
-            && PAGE_STAMPS + crate::page_study::BYTES <= PAGE_GENS
-            && PAGE_GENS % 4096 == 0
-            && PAGE_GENS + PAGE_GENS_BYTES <= L1_PAGES
+            && PAGE_STAMPS + crate::page_study::BYTES <= L1_PAGES
             && L1_PAGES + L1_FILTER_BYTES <= L1_GLOBAL_PAGES
             && L1_GLOBAL_PAGES + L1_FILTER_BYTES <= CHECKED_AT
             && CHECKED_AT + 16 * CHECKED_ENTRIES <= ENTERED_AT
@@ -3067,7 +2652,7 @@ pub mod cache {
                 + store::MAX_SYSTEM_CHUNKS * core::mem::size_of::<SysRecChunk>()
                 <= DL1
             && DL1 + DL1_BYTES <= CTLB
-            && LOOKUP_BYTES == 128 * MIB
+            && LOOKUP_BYTES <= 128 * MIB
     );
     // The dispatcher's form: its `and` takes the mask as a logical immediate.
     const _: () = assert!(
@@ -3078,7 +2663,6 @@ pub mod cache {
     );
     const _: () =
         assert!(HEAD_BYTES % 4096 == 0 && HEAD_BYTES < 1 << 27);
-    const _: () = assert!(INDEX + MAX_BLOCKS * 4 <= STEP_RECORD);
     const _: () = assert!(
         STEP_RECORD + STEP_RECORD_BYTES <= TAIL_RECORD
             && TAIL_RECORD + TAIL_RECORD_BYTES <= CODE_SUMMARY
@@ -3119,10 +2703,10 @@ pub const BACKING_BYTES: usize = cache::CODE_OFFSET;
 // Every vCPU's window starts below IPA + 1 GiB: `_start` runs with the MMU just enabled through the host's temporary
 // identity alias, one 1 GiB block at [IPA, IPA + 1 GiB) (host `memory::private_space`). Perf chunk 6: a 256 MiB arena put
 // vCPU 3's window past it, and that vCPU faulted at its first instruction (an AP that never comes up at N = 4).
-// (Regions: with every vCPU's code area the longest row.)
+// (Each vCPU's private code is its head alone, `cache::PRIVATE_CODE_BYTES`; the store follows the last vCPU's block.)
 const _: () = assert!(
     crate::IPA
-        + ((cache::MAX_VCPUS - 1) * (BACKING_BYTES + cache::backing_bytes(cache::ROW_BYTES)) + 2 * crate::RAM_SIZE)
+        + ((cache::MAX_VCPUS - 1) * (BACKING_BYTES + cache::PRIVATE_CODE_BYTES) + 2 * crate::RAM_SIZE)
             as u64
         <= 1 << 39
 );
@@ -5572,12 +5156,10 @@ pub struct State {
     pub upgrades: u64,
     pub evictions: u64,
     pub splits: u64,
-    /// Linker entries (literal exits not yet linked); link points patched and restored; linker entries that did not
-    /// link because the cache was flushed while the target was found or requested (`full_links`: none since perf
-    /// chunk 11, a full record area drops links instead).
+    /// Linker entries (literal exits not yet linked); link points patched; linker entries that did not link because the
+    /// cache was flushed while the target was found or requested (`full_links`: none since perf chunk 11).
     pub linker: u64,
     pub links: u64,
-    pub unlinks: u64,
     pub stale_links: u64,
     pub full_links: u64,
     /// Writes to pages holding translations that invalidated the page's blocks (stores, split stores, walker A/D
@@ -5773,7 +5355,6 @@ impl State {
             splits: 0,
             linker: 0,
             links: 0,
-            unlinks: 0,
             stale_links: 0,
             full_links: 0,
             invalidations: 0,
@@ -5946,7 +5527,7 @@ pub mod perf {
         pub count: [u64; BUCKETS],
     }
     pub const MAGIC: u64 = 0x7065_7266_0001;
-    pub const BUCKETS: usize = 28;
+    pub const BUCKETS: usize = 27;
     pub const OFFSET: usize = super::STATE_OFFSET + 0xe18;
     pub const VA: u64 = crate::PRIVATE + OFFSET as u64;
     const _: () = assert!(super::MMIO_OFFSET + size_of::<super::Mmio>() <= OFFSET);
@@ -5997,9 +5578,6 @@ pub mod perf {
     /// Cross-vCPU reuse (chunk 3): a lookup in the template pool (probes, copy of an entry, its checks and its placement; the
     /// second page's walk is `fetch`).
     pub const POOL: u64 = 26;
-    /// Relink plan, step 2: re-patching a target's suspended inbound links when a revalidation makes it current (`cache::relink`;
-    /// inside `lookup`'s time, charged alone).
-    pub const RELINK: u64 = 27;
     /// Perf chunk 14: a `perf` resident's halt wake-ups (`events::park`), each kind's count, summed and largest CNTVCT ticks
     /// and a histogram by microseconds (bins `< 1, < 4, < 16, < 64, < 256, < 1024, >= 1024`). Kinds: [`POST_WAKE`] a post
     /// (IPI or host interrupt, from `Events::rung`) to the first return from the wait after it; [`POST_RUN`] the same post to
@@ -6051,7 +5629,6 @@ pub mod perf {
         "enter_copy",
         "reuse",
         "pool",
-        "relink",
     ];
     /// `Control::system_from`'s slots past the buckets (a `perf` resident writes them; 0 otherwise): the system calls'
     /// SYSCALLs and SYSRETs the resident's fast path ran to the end (perf chunk 22, reported as `"?"`), and the trip-cost
@@ -6266,18 +5843,6 @@ mod tests {
             assert!(lost * 100 < placed * 3, "{name}: {lost} bytes unused of {placed} placed in {} segments", f.stats[0]);
         }
     }
-    /// A link record's `offset` carries its link point's index above the native offset, for every point of a block.
-    #[test]
-    fn a_link_record_names_its_point() {
-        use super::cache::{LinkRecord, POINT_SHIFT};
-        for k in 0..super::MAX_LINK_POINTS {
-            for at in [0, 4, 0x1234, (1 << POINT_SHIFT) - 4] {
-                let r = LinkRecord { source: 1, offset_point: LinkRecord::pack(at, k), original: 2, target: 3, prev_in: 0, next_in: 0 };
-                assert_eq!((r.offset(), r.point()), (at, k));
-            }
-        }
-        assert_eq!(core::mem::size_of::<LinkRecord>(), 24);
-    }
     /// Regions: a code-area offset is linear over the row; the head is every region's first bytes and one memory; a
     /// later region's own code follows its head alias in the backing, in order, with no byte shared and none skipped.
     #[test]
@@ -6311,19 +5876,6 @@ mod tests {
             assert_eq!(backing((k + 1) * r - 1), (r + k * each) as usize - 1);
         }
         assert_eq!(code_at(r + REGION_HEAD + 8), CODE_OFFSET + r as usize + 8);
-        // The row's end from a capacity: one region is the area as it was; more are whole regions and a rest.
-        let first = CODE_BYTES_MAX - HEAD_BYTES;
-        assert_eq!(row_end(CODE_BYTES), (HEAD_BYTES + CODE_BYTES) as u64);
-        assert_eq!((row_end(first), regions(row_end(first))), (r, 1));
-        assert_eq!((row_end(first + 1), regions(row_end(first + 1))), (r + REGION_HEAD + 1, 2));
-        assert_eq!(row_end(first + each as usize), 2 * r);
-        assert_eq!(row_end(first + 2 * each as usize + 4096), 3 * r + REGION_HEAD + 4096);
-        assert_eq!((row_end(CODE_CAPACITY_MAX), regions(ROW_BYTES)), (ROW_BYTES, MAX_REGIONS as u64));
-        // Its backing, in mapping blocks: as before regions for one; every region's code and no more for several.
-        assert_eq!(backing_bytes(row_end(CODE_BYTES)), (HEAD_BYTES + CODE_BYTES).next_multiple_of(BLOCK));
-        assert_eq!(backing_bytes(r), r as usize);
-        assert_eq!(backing_bytes(r + REGION_HEAD + 1), r as usize + BLOCK);
-        assert_eq!(backing_bytes(3 * r), (r + 2 * each) as usize);
         // Both aliases: bit 47 set and nothing above it, so no x86 address (canonical ones repeat bit 47 upward).
         for va in [CODE_VA, CODE_VA + ROW_BYTES - 1, CODE_WRITE_VA, CODE_WRITE_VA + ROW_BYTES - 1] {
             assert!(va >> 47 == 1 && !crate::paging::canonical(va), "{va:#x}");
@@ -6373,7 +5925,7 @@ mod tests {
             ((300 * k / 128 + 15) & !15, if *x >> 20 & 3 == 0 { 0 } else { 120 * k / 128 & !3 })
         };
         // One region, whole and small: placement by placement as before regions, to the same end.
-        for bytes in [row_end(1 << 20), REGION_BYTES] {
+        for bytes in [HEAD_BYTES as u64 + (1 << 20), REGION_BYTES] {
             let (mut f, mut g, mut used, mut used_old, mut x) = (SegFill::default(), SegFill::default(), HEAD_BYTES as u64, HEAD_BYTES as u64, 7);
             f.reset(used);
             g.reset(used_old);
@@ -6413,11 +5965,11 @@ mod tests {
                 (used, last) = (at + size, at);
             }
             let room = |r: u64| region_limit(r, cap).min(bytes).saturating_sub(r * REGION_BYTES + region_start(r));
-            for r in 0..regions(bytes) {
+            for r in 0..bytes.div_ceil(REGION_BYTES) {
                 // (Hot zones take the rest; a region is left when a block does not fit its last bytes.)
                 assert!(placed[r as usize] * 2 > room(r) && placed[r as usize] <= room(r), "region {r}: {} of {}", placed[r as usize], room(r));
             }
-            assert_eq!(placed[regions(bytes) as usize..].iter().sum::<u64>(), 0);
+            assert_eq!(placed[bytes.div_ceil(REGION_BYTES) as usize..].iter().sum::<u64>(), 0);
         }
         // The rule alone: a fill point in a head alias moves to the region's code; a block that would cross the end of
         // the region's fill begins the next region's code; one that ends exactly there stays.
@@ -6503,20 +6055,30 @@ mod tests {
         }
         assert_eq!((table(CODE_VA), table(END_VA - 1)), (table(CODE_VA), table(CODE_VA) + (GIBS - 1) * 4096));
     }
-    /// S4a perf plan (1): a store the budget picks holds at least the private code it replaces
-    /// (`ceil(n × code / REGION_CODE)` regions), never fewer; when that floor does not fit or cannot be laid out, the
-    /// store is off. The floor's edge: exactly 16 regions' worth gives 16, one byte more gives none (never a clamped 16).
+    /// S4a perf plan (1) and D9 after U1: the store is the only code path. The budget wants at least
+    /// `ceil(n × code / REGION_CODE)` regions (at most [`MAX_REGIONS`]); a host that cannot fit them gets a smaller store,
+    /// down to one region, over budget only when even that does not fit at the answer floor.
     #[test]
-    fn budget_store_floor_replaces_the_private_rows() {
+    fn budget_store_floor_shrinks_to_what_fits() {
         use super::cache::store::*;
         use super::cache::{CODE_BYTES_MAX, HEAD_BYTES};
         const GIB: u64 = 1 << 30;
         let pool = crate::pool::PRODUCTION.mapped_bytes() as u64;
         let shadow = crate::shadow::POOL_MAX_PAGES as u64;
         let code_1reg = (CODE_BYTES_MAX - HEAD_BYTES) as u64;
-        // The M4 desktop: 16 GiB host, 8 GiB guest, 4 vCPUs, the default private cache.
+        // The M4 desktop: 16 GiB host, 8 GiB guest, 4 vCPUs, the default code per vCPU.
         let m4 = budget(8 * GIB, 16 * GIB, 4, code_1reg, shadow, pool, 2 * GIB, GIB);
-        assert!(m4.store_regions >= 5, "{m4:?}");
+        assert!(m4.store_regions >= 5 && !m4.over_budget, "{m4:?}");
+        // Each vCPU's private span: its head-only code row and an interpreter-only metadata arena.
+        assert_eq!(
+            m4.per_vcpu,
+            (crate::resident::TEXT_END
+                + super::cache::LOOKUP_BYTES
+                + super::cache::META_BYTES
+                + super::cache::REGION_TABLES_BYTES
+                + super::cache::PRIVATE_CODE_BYTES) as u64
+                + shadow * 4096
+        );
         for host in [8 * GIB, 12 * GIB, 16 * GIB, 24 * GIB, 32 * GIB, 64 * GIB, 128 * GIB] {
             for ram in [GIB, 2 * GIB, 4 * GIB, 8 * GIB, 16 * GIB, 32 * GIB] {
                 for n in [1u64, 2, 4, 8] {
@@ -6524,108 +6086,56 @@ mod tests {
                         let min_ans = GIB.min(host / 16);
                         let desired = (ram / 4).min(host.saturating_sub(ram).saturating_sub(3 * GIB)).max(min_ans);
                         let b = budget(ram, host, n, code, shadow, pool, desired, min_ans);
-                        let floor = (n * code).div_ceil(REGION_CODE);
-                        assert!(
-                            b.store_regions == 0 || b.store_regions >= floor,
-                            "host={host} ram={ram} n={n} code={code}: {} regions under the floor {floor}",
-                            b.store_regions
-                        );
+                        let at = |r: u64| Layout::new(r, crate::execution::ram_end(ram)).backing_bytes();
+                        let floor = (n * code).div_ceil(REGION_CODE).clamp(1, MAX_REGIONS);
+                        assert!((1..=MAX_REGIONS).contains(&b.store_regions), "host={host} ram={ram} n={n} code={code}: {b:?}");
+                        if b.over_budget {
+                            // Even one region does not fit at the answer floor.
+                            assert!(b.store_regions == 1 && b.avail < at(1).saturating_add(min_ans), "host={host} ram={ram} n={n} code={code}: {b:?}");
+                        } else {
+                            assert!(at(b.store_regions) + b.answer_cap <= b.avail, "host={host} ram={ram} n={n} code={code}: {b:?}");
+                            assert!((min_ans..=desired).contains(&b.answer_cap), "host={host} ram={ram} n={n} code={code}: {b:?}");
+                            // Under the floor only when the floor does not fit at the answer floor.
+                            assert!(
+                                b.store_regions >= floor || b.avail < at(floor).saturating_add(min_ans),
+                                "host={host} ram={ram} n={n} code={code}: {b:?}"
+                            );
+                        }
                     }
                 }
             }
         }
-        // Store off is `budget_off`, whose private spans are full; a store's `per_vcpu` is the head-only row's.
-        let off = budget(8 * GIB, 16 * GIB, 4, 2 * code_1reg, shadow, pool, 2 * GIB, GIB);
-        assert_eq!(off, budget_off(8 * GIB, 16 * GIB, 4, 2 * code_1reg, shadow, pool, 2 * GIB, GIB));
-        let full = budget_off(8 * GIB, 16 * GIB, 4, code_1reg, shadow, pool, 2 * GIB, GIB).per_vcpu;
-        let row = |c: usize| super::cache::backing_bytes(super::cache::row_end(c)) as u64;
-        assert_eq!(
-            full - m4.per_vcpu,
-            row(code_1reg as usize) - row(super::cache::STORE_PRIVATE_CAPACITY)
-                + (super::cache::META_BYTES - super::cache::STORE_META_RESERVE) as u64
-        );
+        // More code than the largest store holds: the largest store.
         let big = |code: u64| budget(8 * GIB, 128 * GIB, 1, code, shadow, pool, 2 * GIB, GIB).store_regions;
         assert_eq!(big(MAX_REGIONS * REGION_CODE), MAX_REGIONS);
-        assert_eq!(big(MAX_REGIONS * REGION_CODE + 1), 0);
+        assert_eq!(big(MAX_REGIONS * REGION_CODE + 1), MAX_REGIONS);
     }
     #[test]
-    fn d9_budget_accounts_for_all_private_spans_trims_and_falls_back() {
+    fn d9_budget_for_regions_keeps_the_size_and_reports_over_budget() {
         use super::cache::store::*;
-        use super::cache::{CODE_BYTES_MAX, HEAD_BYTES, REGION_BYTES, REGION_HEAD};
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
         let pool = crate::pool::PRODUCTION.mapped_bytes() as u64;
         let shadow = crate::shadow::POOL_MAX_PAGES as u64;
-        let code_1reg = (CODE_BYTES_MAX - HEAD_BYTES) as u64;
-        let code_2reg = code_1reg + (REGION_BYTES - REGION_HEAD);
-        let bounds = |host: u64, ram: u64, mb_ov: Option<u64>| -> (u64, u64) {
-            if let Some(ov) = mb_ov {
-                return (ov, ov);
-            }
-            let min_ans = GIB.min(host / 16);
-            let desired = (ram / 4)
-                .min(host.saturating_sub(ram).saturating_sub(3 * GIB))
-                .max(min_ans);
-            (desired, min_ans)
-        };
-        // All 13 rows from D9 verified outcomes table (`pool = 274 MiB`, `shadow = 64 MiB`, `LOOKUP_BYTES = 128 MiB`), with
-        // S4a perf plan (1): a store-mode `avail` counts each vCPU's head-only row and `STORE_META_RESERVE` (374 MiB less a
-        // vCPU than the full row and `META`); a store holds at least `floor_regions`, else the store is off (`budget_off`'s
-        // `avail`, as the 0-region rows):
-        let rows: &[(u64, u64, u64, u64, Option<u64>, Option<u64>, u64, u64, u64, bool)] = &[
-            (8 * GIB, 4 * GIB, 4, code_1reg, None, None, 0, 0, 512 * MIB, false),
-            (8 * GIB, 4 * GIB, 1, code_1reg, None, Some(0), 0, 0, 0, false),
-            (8 * GIB, 4 * GIB, 1, code_1reg, None, Some(16 * MIB), 0, 0, 16 * MIB, false),
-            (8 * GIB, 2 * GIB, 1, code_1reg, None, None, 2278 * MIB, 2, 512 * MIB, false),
-            (8 * GIB, 2 * GIB, 4, code_1reg, None, None, 0, 0, 512 * MIB, false),
-            (16 * GIB, 4 * GIB, 4, code_1reg, None, None, 7504 * MIB, 5, 1024 * MIB, false),
-            (16 * GIB, 8 * GIB, 2, code_1reg, None, None, 4020 * MIB, 4, 2048 * MIB, false),
-            (16 * GIB, 8 * GIB, 4, code_1reg, None, None, 3408 * MIB, 5, 1338 * MIB, false),
-            (16 * GIB, 8 * GIB, 4, code_1reg, Some(252), None, 3408 * MIB, 2, 2048 * MIB, false),
-            (16 * GIB, 8 * GIB, 4, code_1reg, Some(252), Some(u64::MAX), 3408 * MIB, 2, u64::MAX, true),
-            (16 * GIB, 8 * GIB, 4, code_2reg, None, None, 1408 * MIB, 0, 1408 * MIB, false),
-            (16 * GIB, 8 * GIB, 8, code_1reg, None, None, 0, 0, 1024 * MIB, false),
-            (64 * GIB, 32 * GIB, 8, code_1reg, None, None, 26760 * MIB, 16, 8192 * MIB, false),
-        ];
-        for &(host, ram, n, code, shared_mib, mb_ov, exp_avail, exp_r, exp_ans, exp_over) in rows {
-            let (desired, min_ans) = bounds(host, ram, mb_ov);
-            let b = match shared_mib {
-                Some(mib) => budget_for_regions(
-                    regions_for_mib(mib).unwrap(),
-                    ram,
-                    host,
-                    n,
-                    code,
-                    shadow,
-                    pool,
-                    desired,
-                    min_ans,
-                ),
-                None => budget(ram, host, n, code, shadow, pool, desired, min_ans),
-            };
-            assert_eq!(
-                (b.avail, b.store_regions, b.answer_cap, b.over_budget),
-                (exp_avail, exp_r, exp_ans, exp_over),
-                "host={}G ram={}G n={n} code={}M shared={shared_mib:?} mb={mb_ov:?}",
-                host / GIB,
-                ram / GIB,
-                code / MIB
-            );
+        for (host, ram, n, mib) in [(16 * GIB, 8 * GIB, 4, 252), (8 * GIB, 4 * GIB, 1, 126), (64 * GIB, 32 * GIB, 8, 2016)] {
+            let r = regions_for_mib(mib).unwrap();
+            let b = budget_for_regions(r, ram, host, n, shadow, pool, 2 * GIB, GIB);
+            let cost = Layout::new(r, crate::execution::ram_end(ram)).backing_bytes();
+            assert_eq!(b.store_regions, r);
+            assert_eq!(b.over_budget, cost > b.avail || GIB > b.avail.saturating_sub(cost), "{b:?}");
         }
-        // Extreme override values (`u64::MAX - MIB + 1`, `17592186044415`, `17592186044416`):
+        // Extreme override values (`u64::MAX - MIB + 1`, `17592186044415`, `17592186044416`): nothing fits.
         for ov in [
             u64::MAX - MIB + 1,
             17_592_186_044_415u64.saturating_mul(MIB),
             17_592_186_044_416u64.saturating_mul(MIB),
         ] {
-            let b = budget(4 * GIB, 16 * GIB, 4, code_1reg, shadow, pool, ov, ov);
-            assert_eq!((b.store_regions, b.answer_cap, b.over_budget), (0, ov, false));
-            let b_ov = budget_for_regions(2, 8 * GIB, 16 * GIB, 4, code_1reg, shadow, pool, ov, ov);
+            let b = budget(4 * GIB, 16 * GIB, 4, 126 * MIB, shadow, pool, ov, ov);
+            assert_eq!((b.store_regions, b.answer_cap, b.over_budget), (1, ov, true));
+            let b_ov = budget_for_regions(2, 8 * GIB, 16 * GIB, 4, shadow, pool, ov, ov);
             assert_eq!((b_ov.store_regions, b_ov.answer_cap, b_ov.over_budget), (2, ov, true));
         }
     }
-    /// The record area's capacity is [`cache::MAX_LINKS`] unless a value in range is set; a full area is found at the cap
-    /// (not before a block's links stop fitting), and what remains after the local links are undone is judged against it.
     #[test]
     fn ctlb_entry_packs_frame_and_page_and_is_never_empty() {
         use super::cache::{CTLB_ENTRIES, ctlb_entry, ctlb_frame_ok, ctlb_slot};
@@ -6737,30 +6247,6 @@ mod tests {
         }
     }
     #[test]
-    fn link_records_hold_every_live_link_point() {
-        // (Frame-keyed plan 8.1: every live record holds one outbound slot of a live block, so the area fills only with suspended
-        // records, which a reclaim drops with no code written.)
-        use super::cache::{MAX_BLOCKS, MAX_LINKS, MAX_SUSPENDED, links_full};
-        assert!(!links_full(MAX_BLOCKS * super::MAX_LINK_POINTS, MAX_LINKS));
-        assert!(MAX_SUSPENDED < MAX_LINKS);
-    }
-    #[test]
-    fn link_cap_defaults_to_max_and_bounds_the_overflow() {
-        use super::cache::{MAX_LINKS, MIN_LINK_CAP, link_cap, links_full, reclaim_floor};
-        assert_eq!(link_cap(0), MAX_LINKS);
-        assert_eq!(link_cap(MAX_LINKS as u64), MAX_LINKS);
-        assert_eq!(link_cap(MIN_LINK_CAP as u64), MIN_LINK_CAP);
-        assert_eq!(link_cap(16 * 1024), 16 * 1024);
-        assert_eq!(link_cap(MIN_LINK_CAP as u64 - 1), MAX_LINKS);
-        assert_eq!(link_cap(MAX_LINKS as u64 + 1), MAX_LINKS);
-        let cap = link_cap(16 * 1024);
-        assert!(!links_full(cap - super::MAX_LINK_POINTS, cap));
-        assert!(links_full(cap - super::MAX_LINK_POINTS + 1, cap));
-        assert_eq!(reclaim_floor(cap), 12 * 1024);
-        assert!(!links_full(0, MIN_LINK_CAP));
-    }
-
-    #[test]
     fn tail_word_moves_only_branches_and_known_probe_returns() {
         let (from, to, hot) = (0x2_0010, cache::TAIL as u64 + 0x10, 0x1_e000);
         let map = |target| if target == hot { to + 0x24 } else { target };
@@ -6851,10 +6337,9 @@ mod tests {
         assert_eq!(L1_META_FLAGS, L1_LISTED | L1_NEXT);
         assert_eq!(L1_ID_MASK ^ L1_FLAGS, u32::MAX);
         assert!((META_BYTES >> 4) < L1_GLOBAL as usize);
-        assert!((MAX_BLOCKS as u32 + 1) & L1_FLAGS == 0);
         assert_eq!(core::mem::size_of::<Block>() % 16, 0);
         assert_eq!(
-            BLOCK_UNUSED_FLAGS & (DEAD | STEP | SYSTEM | LOCAL_INBOUND | RELOCATABLE | STI_FIRST | PIC | UNSHAREABLE | TRANSLATION | INSTANCE | INTERPRETED | GUARDED | TAIL_FLAG),
+            BLOCK_UNUSED_FLAGS & (DEAD | STEP | SYSTEM | RELOCATABLE | STI_FIRST | PIC | UNSHAREABLE | TRANSLATION | INSTANCE | INTERPRETED | GUARDED | TAIL_FLAG),
             0
         );
         // The data tables: two words (the RIP, the address to branch to) per slot, a set's two ways 32 bytes, one 2 MiB
@@ -6927,7 +6412,7 @@ mod tests {
         use cache::*;
         assert_eq!(SEGMENT_SLOTS.map(|i| i * 16), [48, 80]);
         // The host puts all guest/device RAM after all vCPU strides and the pool. The
-        // minimum stride is BACKING_BYTES; the owner-only lookup alias lies inside that stride.
+        // minimum stride is BACKING_BYTES; the vCPU's lookup alias lies inside that stride.
         let user_table = LOOKUP_OFFSET + DL1 + SEGMENT_TABLE * L1_ENTRIES * 16;
         assert!(SEGMENT_SLOTS.into_iter().all(|slot| user_table + (slot + 1) * 16 <= super::BACKING_BYTES));
         for table in 0..L1_TABLES {
@@ -8298,121 +7783,8 @@ mod tests {
     }
 
     #[test]
-    fn low_cr3_classifier_warmup_transitions_and_overrides() {
-        const HZ: u64 = 24_000_000;
-        const W: u64 = HZ / cache::LOW_CR3_WINDOW_DIV;
-        assert_eq!(W, 4_800_000);
-
-        let mut lc = cache::LowCr3 { cntfrq_el0: HZ, ..Default::default() };
-        // Loads 1..7 never activate even if widely spaced (`0` timestamp sentinel safe).
-        let mut total = 0u64;
-        for i in 0..(cache::LOW_CR3_WARMUP - 1) {
-            total += 1;
-            assert!(!lc.on_cr3_load(|| i * 10 * W, total, false, true));
-            assert_eq!(lc.evaluate(|| i * 10 * W, total, false, true), (false, false));
-        }
-        // Load 8 spaced far past 2*W activates cleanly and reports 0 -> 1 entry.
-        total += 1;
-        let t_base = cache::LOW_CR3_WARMUP * 10 * W;
-        assert!(lc.on_cr3_load(|| t_base, total, false, true));
-        assert_eq!(lc.evaluate(|| t_base, total, false, true), (true, false));
-
-        // Burst of 8 loads in < 1 ms suppresses activation during warmup and stays inactive.
-        let mut burst = cache::LowCr3 { cntfrq_el0: HZ, ..Default::default() };
-        for i in 0..cache::LOW_CR3_WARMUP {
-            assert!(!burst.on_cr3_load(|| 1_000 + i * 100, i + 1, false, true));
-        }
-        assert_eq!(
-            burst.evaluate(|| 1_000 + cache::LOW_CR3_WARMUP * 100, cache::LOW_CR3_WARMUP, false, true),
-            (false, false)
-        );
-
-        // Quiet period decays across W and activates once weighted_num <= ENTER_MAX * W (3 * W).
-        // At 1*W + W/2, prev=8 has weight 8 * 0.5 = 4 > 3.
-        let t_still_high = 1_000 + W + W / 2;
-        assert_eq!(burst.evaluate(|| t_still_high, cache::LOW_CR3_WARMUP, false, true), (false, false));
-        // At 1*W + (W - W/16), prev=8 has weight 8 / 16 = 0.5 <= 3.
-        let t_decayed = 1_000 + W + (W - W / 16);
-        assert_eq!(burst.evaluate(|| t_decayed, cache::LOW_CR3_WARMUP, false, true), (true, true));
-        assert_eq!(burst.evaluate(|| t_decayed, cache::LOW_CR3_WARMUP, false, true), (true, false));
-
-        // Exact rational boundary (no integer-floor distortion):
-        // prev=3, cur=0 at dt = 0 -> 3*W <= 3*W enters; prev=3, cur=1 at dt = 0.5*W -> 2.5*W <= 3*W enters;
-        // prev=3, cur=1 at dt = 0.25*W -> 3.25*W > 3*W does not enter.
-        let mut eq_lc = cache::LowCr3 {
-            cntfrq_el0: HZ,
-            win_start: 10 * W,
-            win_cur: 0,
-            win_prev: 3,
-            active: 0,
-            initialized: 1,
-        };
-        assert_eq!(eq_lc.evaluate(|| 10 * W, cache::LOW_CR3_WARMUP, false, true), (true, true));
-
-        let mut exact_lc = cache::LowCr3 { cntfrq_el0: HZ, ..Default::default() };
-        assert!(!exact_lc.on_cr3_load(|| 0, cache::LOW_CR3_WARMUP, false, false)); // deferred by can_enter=false
-        exact_lc.win_cur = 1;
-        exact_lc.win_prev = 3;
-        exact_lc.win_start = 10 * W;
-        assert_eq!(exact_lc.evaluate(|| 10 * W + W / 4, cache::LOW_CR3_WARMUP, false, true), (false, false));
-        assert_eq!(exact_lc.evaluate(|| 10 * W + W / 2, cache::LOW_CR3_WARMUP, false, true), (true, true));
-
-        // Deferral when can_enter=false: active stays 0 until can_enter=true.
-        let mut armed_lc = cache::LowCr3 { cntfrq_el0: HZ, ..Default::default() };
-        assert!(!armed_lc.on_cr3_load(|| 100, cache::LOW_CR3_WARMUP, false, false));
-        assert_eq!(armed_lc.evaluate(|| 100, cache::LOW_CR3_WARMUP, false, false), (false, false));
-        assert_eq!(armed_lc.evaluate(|| 100, cache::LOW_CR3_WARMUP, false, true), (true, true));
-
-        // Hysteresis: active stays true for 9 loads in W (< 10), demotes on 10th (>= EXIT_MIN).
-        let t0 = t_decayed + 2 * W;
-        assert_eq!(burst.evaluate(|| t0, cache::LOW_CR3_WARMUP, false, true), (true, false));
-        for k in 1..=9u64 {
-            assert!(!burst.on_cr3_load(|| t0 + k * 100, cache::LOW_CR3_WARMUP + k, false, true));
-            assert_eq!(burst.evaluate(|| t0 + k * 100, cache::LOW_CR3_WARMUP + k, false, true), (true, false));
-        }
-        assert!(!burst.on_cr3_load(|| t0 + 1_000, cache::LOW_CR3_WARMUP + 10, false, true));
-        assert_eq!(burst.evaluate(|| t0 + 1_000, cache::LOW_CR3_WARMUP + 10, false, true), (false, false));
-
-        // Cap at 1024 prevents u64 overflow even for huge burst counts.
-        let mut cap_lc = cache::LowCr3 { cntfrq_el0: HZ, ..Default::default() };
-        for i in 0..2048u64 {
-            assert!(!cap_lc.on_cr3_load(|| 5_000 + i, i + 1, false, true));
-        }
-        assert_eq!(cap_lc.win_cur, 1024);
-        assert_eq!(cap_lc.evaluate(|| 5_000 + 2048 + W, 2048, false, true), (false, false));
-
-        // 2*W silence re-activates with zero CR3 loads; timestamp regression resets safely.
-        let t_quiet = t0 + 1_000 + 2 * W;
-        assert_eq!(burst.evaluate(|| t_quiet, cache::LOW_CR3_WARMUP + 10, false, true), (true, true));
-        assert_eq!(burst.evaluate(|| t_quiet - 10, cache::LOW_CR3_WARMUP + 10, false, true), (true, false));
-
-        // Disabled flag clears active and skips the clock closure.
-        assert_eq!(
-            burst.evaluate(
-                || panic!("timer read when disabled"),
-                cache::LOW_CR3_WARMUP + 10,
-                true,
-                true,
-            ),
-            (false, false)
-        );
-        assert!(!burst.on_cr3_load(
-            || panic!("timer read when disabled"),
-            cache::LOW_CR3_WARMUP + 11,
-            true,
-            true,
-        ));
-        assert_eq!(burst.active, 0);
-
-        // Uninitialized frequency disables safely.
-        let mut zero_hz = cache::LowCr3::default();
-        assert!(!zero_hz.on_cr3_load(|| 100, 64, false, true));
-        assert_eq!(zero_hz.evaluate(|| 100, 64, false, true), (false, false));
-    }
-
-    #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 41);
+        assert_eq!(MODE, 42);
         assert_eq!(cache::SPLIT_GEN_LEN, 256);
         assert_eq!(cache::SPLIT_GEN, cache::HOST_AWAY + cache::MAX_VCPUS * 8);
         assert_eq!(cache::SPLIT_GEN % 8, 0);
@@ -8433,7 +7805,8 @@ mod tests {
         assert_eq!(store::MAX_SYSTEM_CHUNKS, 16 * 2 * (store::CHUNKS_PER_REGION as usize));
         assert_eq!(core::mem::size_of::<cache::Block>() % 16, 0);
         assert_eq!(core::mem::align_of::<cache::Block>(), 16);
-        assert_eq!(cache::LOOKUP_BYTES, 128 * 1024 * 1024);
+        // (72 MiB: the lookup area lost the zero-store table, the block index and the private page generations in U1.)
+        assert_eq!(cache::LOOKUP_BYTES, 72 * 1024 * 1024);
         let worst_block_rec = core::mem::size_of::<cache::Block>()
             + crate::execution::STAGING_BYTES
             + 4 * (cache::MAX_RELOCS as usize)

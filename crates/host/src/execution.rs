@@ -47,10 +47,9 @@ pub struct Backing {
     pub(crate) memory: Arc<Memory>,
     pub(crate) n: usize,
     stride: usize,
-    /// The store (`cache::store`): its size and its backing's offset (after the last vCPU's block, before the pool),
-    /// or `None` when the D9 budget falls back to `store_regions == 0` while private code rows exist.
+    /// The store (`cache::store`): its size and its backing's offset (after the last vCPU's block, before the pool).
     #[allow(dead_code)]
-    pub(crate) store: Option<cache::store::Layout>,
+    pub(crate) store: cache::store::Layout,
     #[allow(dead_code)]
     pub(crate) store_offset: usize,
     /// Shared answer-cache byte allowance across all vCPU maps for this backing (D9).
@@ -189,6 +188,10 @@ impl Backing {
         let ram_offset = self.ram.range(0, 1)? as usize - self.memory.0 as usize;
         (start <= gpa && gpa + N as u64 <= end).then(|| self.memory.read::<N>(ram_offset + gpa as usize))
     }
+    /// The VM's vCPU count.
+    pub fn vcpus(&self) -> usize {
+        self.n
+    }
     /// vCPU `v`'s view.
     pub fn vcpu(&self, v: usize) -> Area<'_> {
         assert!(v < self.n);
@@ -203,17 +206,13 @@ impl Backing {
             store_offset: self.store_offset,
         }
     }
-    /// Advances the VM-wide flush barrier (`Header::request` then `Header::released`) when the store is mapped,
-    /// resetting store allocation cursors, wrapping `GEN_ROLLED` generations if signaled, and advancing `Header::epoch`,
-    /// or marks `Record[v].FLUSH` via `guest_ram_written` when `store` is `None`.
+    /// Advances the VM-wide flush barrier (`Header::request` then `Header::released`), resetting store allocation cursors,
+    /// wrapping `GEN_ROLLED` generations if signaled, and advancing `Header::epoch`.
     ///
     /// Valid ONLY under pre-boot exclusive ownership (before any vCPU enters execution) OR while holding an
     /// admitted, serialized `IoWindow` continuously across both `request` and `released` stores.
     pub fn host_flush(&self) {
-        let Some(store) = self.store else {
-            guest_ram_written(&self.memory);
-            return;
-        };
+        let store = self.store;
         let header = self.store_offset + store.lookup_at() as usize;
         let request = memory_u64(
             &self.memory,
@@ -230,10 +229,10 @@ impl Backing {
         reset_store_header(&self.memory, self.store_offset, store);
         released.store(e, SeqCst);
     }
-    /// Store header byte offset in `memory` (`None` when `store_regions == 0`), for test drivers.
+    /// Store header byte offset in `memory`, for test drivers.
     #[cfg(feature = "testing")]
-    pub fn store_header_offset(&self) -> Option<usize> {
-        self.store.map(|s| self.store_offset + s.lookup_at() as usize)
+    pub fn store_header_offset(&self) -> usize {
+        self.store_offset + self.store.lookup_at() as usize
     }
     /// Backing byte offset of vCPU `v`'s private area, for test drivers.
     #[cfg(feature = "testing")]
@@ -248,74 +247,61 @@ impl Backing {
     }
     /// Snapshot of `store::Header`'s `Barrier` words `(request, released, ack, away)` for test drivers.
     #[cfg(feature = "testing")]
-    pub fn store_barrier_snapshot(
-        &self,
-    ) -> Option<(u64, u64, [u64; cache::MAX_VCPUS], [u64; cache::MAX_VCPUS])> {
-        Some(store_barrier_snapshot_at(
-            &self.memory,
-            self.store_header_offset()?,
-        ))
+    pub fn store_barrier_snapshot(&self) -> (u64, u64, [u64; cache::MAX_VCPUS], [u64; cache::MAX_VCPUS]) {
+        store_barrier_snapshot_at(&self.memory, self.store_header_offset())
     }
     /// Reads/writes store header/chunk/page-gen fields for deterministic S4a `--s3b-test` verification.
     #[cfg(feature = "testing")]
-    pub fn store_code_fill(&self) -> Option<u64> {
-        let h = self.store_header_offset()?;
-        Some(memory_u64(&self.memory, h + std::mem::offset_of!(cache::store::Header, code_fill)).load(SeqCst))
+    fn header_word(&self, offset: usize) -> &AtomicU64 {
+        memory_u64(&self.memory, self.store_header_offset() + offset)
     }
     #[cfg(feature = "testing")]
-    pub fn store_l2_live(&self) -> Option<u64> {
-        let h = self.store_header_offset()?;
-        Some(memory_u64(&self.memory, h + std::mem::offset_of!(cache::store::Header, l2_live)).load(SeqCst))
+    pub fn store_code_fill(&self) -> u64 {
+        self.header_word(std::mem::offset_of!(cache::store::Header, code_fill)).load(SeqCst)
     }
     #[cfg(feature = "testing")]
-    pub fn store_epoch(&self) -> Option<u64> {
-        let h = self.store_header_offset()?;
-        Some(memory_u64(&self.memory, h + std::mem::offset_of!(cache::store::Header, epoch)).load(SeqCst))
+    pub fn store_l2_live(&self) -> u64 {
+        self.header_word(std::mem::offset_of!(cache::store::Header, l2_live)).load(SeqCst)
     }
     #[cfg(feature = "testing")]
-    pub fn set_store_epoch(&self, epoch: u64) -> bool {
-        let Some(h) = self.store_header_offset() else { return false };
-        memory_u64(&self.memory, h + std::mem::offset_of!(cache::store::Header, epoch)).store(epoch, SeqCst);
-        true
+    pub fn store_epoch(&self) -> u64 {
+        self.header_word(std::mem::offset_of!(cache::store::Header, epoch)).load(SeqCst)
     }
     #[cfg(feature = "testing")]
-    pub fn store_chunk_epoch(&self, idx: usize) -> Option<u64> {
-        let store = self.store?;
-        let off = self.store_offset
-            + store.records_at() as usize
-            + store.chunks_offset() as usize
-            + idx * std::mem::size_of::<cache::store::ChunkTable>();
-        Some(memory_u64(&self.memory, off + std::mem::offset_of!(cache::store::ChunkTable, epoch)).load(SeqCst))
+    pub fn set_store_epoch(&self, epoch: u64) {
+        self.header_word(std::mem::offset_of!(cache::store::Header, epoch)).store(epoch, SeqCst);
     }
     #[cfg(feature = "testing")]
-    pub fn set_store_record_fill(&self, fill: u64) -> bool {
-        let Some(h) = self.store_header_offset() else { return false };
-        memory_u64(&self.memory, h + std::mem::offset_of!(cache::store::Header, record_fill)).store(fill, SeqCst);
-        true
+    fn chunk_table_offset(&self, idx: usize) -> usize {
+        self.store_offset
+            + self.store.records_at() as usize
+            + self.store.chunks_offset() as usize
+            + idx * std::mem::size_of::<cache::store::ChunkTable>()
     }
     #[cfg(feature = "testing")]
-    pub fn set_store_code_fill(&self, fill: u64) -> bool {
-        let Some(h) = self.store_header_offset() else { return false };
-        memory_u64(&self.memory, h + std::mem::offset_of!(cache::store::Header, code_fill)).store(fill, SeqCst);
-        true
+    pub fn store_chunk_epoch(&self, idx: usize) -> u64 {
+        let off = self.chunk_table_offset(idx);
+        memory_u64(&self.memory, off + std::mem::offset_of!(cache::store::ChunkTable, epoch)).load(SeqCst)
     }
     #[cfg(feature = "testing")]
-    pub fn set_store_code_limit(&self, limit: u64) -> bool {
-        let Some(h) = self.store_header_offset() else { return false };
-        memory_u64(&self.memory, h + std::mem::offset_of!(cache::store::Header, code_limit)).store(limit, SeqCst);
-        true
+    pub fn set_store_record_fill(&self, fill: u64) {
+        self.header_word(std::mem::offset_of!(cache::store::Header, record_fill)).store(fill, SeqCst);
     }
     #[cfg(feature = "testing")]
-    pub fn store_regions(&self) -> Option<u64> {
-        Some(self.store?.regions)
+    pub fn set_store_code_fill(&self, fill: u64) {
+        self.header_word(std::mem::offset_of!(cache::store::Header, code_fill)).store(fill, SeqCst);
     }
     #[cfg(feature = "testing")]
-    pub fn set_store_chunk_epoch(&self, idx: usize, epoch: u64, count: u32) -> bool {
-        let Some(store) = self.store else { return false };
-        let off = self.store_offset
-            + store.records_at() as usize
-            + store.chunks_offset() as usize
-            + idx * std::mem::size_of::<cache::store::ChunkTable>();
+    pub fn set_store_code_limit(&self, limit: u64) {
+        self.header_word(std::mem::offset_of!(cache::store::Header, code_limit)).store(limit, SeqCst);
+    }
+    #[cfg(feature = "testing")]
+    pub fn store_regions(&self) -> u64 {
+        self.store.regions
+    }
+    #[cfg(feature = "testing")]
+    pub fn set_store_chunk_epoch(&self, idx: usize, epoch: u64, count: u32) {
+        let off = self.chunk_table_offset(idx);
         memory_u64(&self.memory, off + std::mem::offset_of!(cache::store::ChunkTable, epoch)).store(epoch, SeqCst);
         // SAFETY: `ChunkTable::count` is 4-byte aligned within `records` backing.
         unsafe {
@@ -327,11 +313,10 @@ impl Backing {
             )
         }
         .store(count, SeqCst);
-        true
     }
     #[cfg(feature = "testing")]
     pub fn set_store_page_gen(&self, page: usize, page_gen: u32) -> bool {
-        let Some(store) = self.store else { return false };
+        let store = self.store;
         if page as u64 >= store.guest_pages {
             return false;
         }
@@ -343,14 +328,12 @@ impl Backing {
     }
     /// Verifies the store-test trampoline word at `store::trampoline(regions)` in store code backing.
     #[cfg(feature = "testing")]
-    pub fn store_trampoline_ok(&self) -> Option<bool> {
-        let store = self.store?;
-        let at = cache::store::trampoline(store.regions);
+    pub fn store_trampoline_ok(&self) -> bool {
+        let at = cache::store::trampoline(self.store.regions);
         let to = cache::store::head_at(at, cache::TAIL as u64);
         let expected = 0x1400_0000 | (to.wrapping_sub(at) >> 2) as u32 & 0x03ff_ffff;
         let off = self.store_offset + cache::store::backing(at) as usize;
-        let actual = u32::from_le_bytes(self.memory.read::<4>(off));
-        Some(actual == expected)
+        u32::from_le_bytes(self.memory.read::<4>(off)) == expected
     }
 }
 fn parse_store_bound_str(name: &str, val: Option<&str>, default: u64, min: u64, max: u64) -> Result<u64> {
@@ -496,7 +479,7 @@ pub(crate) struct Blocks {
     n: usize,
     stride: usize,
     #[allow(dead_code)]
-    store: Option<cache::store::Layout>,
+    store: cache::store::Layout,
     #[allow(dead_code)]
     store_offset: usize,
 }
@@ -508,7 +491,7 @@ impl Blocks {
             memory,
             n,
             stride,
-            store: None,
+            store: cache::store::Layout::new(1, 0),
             store_offset: 0,
         }
     }
@@ -546,7 +529,7 @@ impl Blocks {
         text
     }
     /// The performance log's `snapc` line, beside each `snap` (desktop profile, tests/bench/run_desktop.py: CR3 loads and
-    /// link suspensions per window): `snapc NS` and, per vCPU, the counters [`SNAP_COUNTERS`] names (`cache::Control`'s
+    /// TLB events per window): `snapc NS` and, per vCPU, the counters [`SNAP_COUNTERS`] names (`cache::Control`'s
     /// plain counters, every build) then the resident's entries per bucket (`perf::BUCKETS` values; zero without a `perf`
     /// resident).
     pub(crate) fn snap_counts(&self) -> String {
@@ -554,7 +537,7 @@ impl Blocks {
         let mut text = format!("snapc {}", crate::perf::now());
         for v in 0..self.n {
             let c: cache::Control = self.memory.read_record(v * self.stride + cache::LOOKUP_OFFSET + cache::CONTROL);
-            for x in [c.cr3_loads, c.global_flushes, c.invlpgs, c.page_faults, c.suspended, c.relinked] {
+            for x in [c.cr3_loads, c.global_flushes, c.invlpgs, c.page_faults] {
                 text += &format!(" {x}");
             }
             let p: rp::Perf = self.memory.read_record(v * self.stride + rp::OFFSET);
@@ -566,7 +549,7 @@ impl Blocks {
     }
 }
 /// The counters of a `snapc` line, per vCPU, before the bucket entries ([`Blocks::snap_counts`]).
-pub const SNAP_COUNTERS: [&str; 6] = ["cr3_loads", "global_flushes", "invlpgs", "page_faults", "suspended", "relinked"];
+pub const SNAP_COUNTERS: [&str; 4] = ["cr3_loads", "global_flushes", "invlpgs", "page_faults"];
 /// One vCPU's own part of the backing: offsets are those of block 0 (`exec`/`cache`), relocated to its block.
 #[derive(Clone, Copy)]
 pub struct Area<'a> {
@@ -579,8 +562,8 @@ pub struct Area<'a> {
     pub(crate) base: usize,
     /// The VM's guest RAM and its firmware image ([`Backing::readable`]): read only (code to translate, reports).
     pub(crate) ram: GuestRam,
-    /// The VM's shared store layout, if `store_regions != 0`.
-    pub(crate) store: Option<cache::store::Layout>,
+    /// The VM's shared store layout.
+    pub(crate) store: cache::store::Layout,
     /// Byte offset of the shared store inside `memory`.
     pub(crate) store_offset: usize,
 }
@@ -593,9 +576,6 @@ impl<'a> Area<'a> {
     }
     pub fn epoch(&self) -> u64 {
         self.epoch
-    }
-    pub fn is_store(&self) -> bool {
-        self.store.is_some()
     }
     pub fn read_record<T: Copy>(&self, offset: usize) -> T {
         self.memory.read_record(self.base + offset)
@@ -614,6 +594,19 @@ impl<'a> Area<'a> {
     pub fn copy(&self, offset: usize, bytes: &[u8]) {
         self.memory.copy(self.base + offset, bytes)
     }
+    /// The word at store-row offset `offset` as this vCPU runs it (its head in a head alias, else the store's code).
+    pub fn cache_word(&self, offset: u64) -> u32 {
+        read_cache_word(*self, offset)
+    }
+    /// A record at backing offset `offset` of the VM's memory (not of this vCPU's block: a store record's sites).
+    pub fn read_backing<T: Copy>(&self, offset: usize) -> T {
+        self.memory.read_record(offset)
+    }
+    /// Writes the store's code word at store-row offset `offset` (not in a head alias).
+    pub fn write_store_word(&self, offset: u64, w: u32) {
+        assert!(cache::store::in_region(offset) >= cache::REGION_HEAD);
+        self.memory.copy(self.store_offset + cache::store::backing(offset) as usize, &w.to_le_bytes())
+    }
     /// vCPU 0 of one, over the whole of `memory` as its block and its guest RAM (a driver's unit tests).
     pub fn over(memory: &'a Memory) -> Self {
         // SAFETY: `memory` is mapped for its length and outlives the area.
@@ -624,7 +617,7 @@ impl<'a> Area<'a> {
             epoch: 0,
             base: 0,
             ram: unsafe { GuestRam::new(0, memory.1 as u64, memory.0 as u64) },
-            store: None,
+            store: cache::store::Layout::new(1, 0),
             store_offset: 0,
         }
     }
@@ -669,9 +662,8 @@ fn pool_layout_from_env() -> Result<natemu_abi::pool::Layout> {
 
 /// Backing for the execution mode with `n` vCPUs (1..=`cache::MAX_VCPUS`) and `ram_bytes` of guest RAM (a 2 MiB
 /// multiple, at most `exec::MAX_GUEST_RAM_BYTES`): the resident loaded into each vCPU's window, each vCPU's private
-/// address space and shared record in place; guest RAM is zero. Each vCPU's code cache holds `code_bytes` of generated
-/// code: up to one region's worth (`cache::CODE_BYTES_MAX` less the head) in one region, as before regions; more in a
-/// row of regions (`cache::row_end`; at most `cache::CODE_CAPACITY_MAX`).
+/// address space and shared record in place; guest RAM is zero. Blocks are placed in the store (`cache::store`), sized
+/// by the D9 budget to hold at least `code_bytes` of generated code per vCPU where the host allows ([`store_budget`]).
 pub fn prepare(resident: &str, code_bytes: usize, n: usize, ram_bytes: usize) -> Result<Backing> {
     prepare_with_pool(resident, code_bytes, n, ram_bytes, false)
 }
@@ -729,7 +721,7 @@ fn host_memory() -> u64 {
 }
 /// The unified D9 budget for a guest of `ram_bytes` on this host: `shared_code_mib` in whole regions
 /// (`machine.shared_code_mib`), else the automatic D9 rule accounting for guest RAM, macOS, pool, global state,
-/// `n` vCPUs' private spans, elastic answer cap, and store backing (falling back to `0` regions when `< 1` region fits).
+/// `n` vCPUs' private spans, elastic answer cap, and store backing (a smaller store when the wanted one does not fit).
 pub fn store_budget(
     ram_bytes: usize,
     n: usize,
@@ -767,7 +759,6 @@ fn store_budget_with_answer_mb(
                 ram_bytes as u64,
                 host,
                 n as u64,
-                code_bytes as u64,
                 shadow_pool_pages as u64,
                 pool_bytes as u64,
                 desired_ans,
@@ -786,14 +777,8 @@ fn store_budget_with_answer_mb(
         )),
     }
 }
-fn store_off_from(val: Option<&str>) -> Result<bool> {
-    match val {
-        None | Some("") | Some("0") => Ok(false),
-        Some("1") => Ok(true),
-        Some(other) => Err(format!("NATEMU_STORE_OFF={other}: 0 or 1")),
-    }
-}
-fn store_layout_with_off(
+/// The store's layout and the answer cap the budget leaves ([`store_budget_with_answer_mb`]).
+fn store_layout(
     ram_bytes: usize,
     n: usize,
     code_bytes: usize,
@@ -801,52 +786,13 @@ fn store_layout_with_off(
     pool_bytes: usize,
     shared_code_mib: Option<usize>,
     answer_mb_bytes: Option<u64>,
-    store_off: bool,
-) -> Result<(Option<cache::store::Layout>, usize)> {
-    // S4a perf plan (1): a forced store off takes the store-off budget (full private rows) before any answer allowance,
-    // as the automatic fallback does (`cache::store::budget_off`).
-    let budget = if store_off {
-        let (desired_ans, min_ans) = answer_cap_bounds(host_memory(), Some(ram_bytes as u64), answer_mb_bytes);
-        cache::store::budget_off(
-            ram_bytes as u64,
-            host_memory(),
-            n as u64,
-            code_bytes as u64,
-            shadow_pool_pages as u64,
-            pool_bytes as u64,
-            desired_ans,
-            min_ans,
-        )
-    } else {
-        store_budget_with_answer_mb(
-            ram_bytes,
-            n,
-            code_bytes,
-            shadow_pool_pages,
-            pool_bytes,
-            shared_code_mib,
-            answer_mb_bytes,
-        )?
-    };
+) -> Result<(cache::store::Layout, usize)> {
+    let budget =
+        store_budget_with_answer_mb(ram_bytes, n, code_bytes, shadow_pool_pages, pool_bytes, shared_code_mib, answer_mb_bytes)?;
     let answer_cap = usize::try_from(budget.answer_cap).unwrap_or(usize::MAX);
-    let layout = (budget.store_regions != 0).then(|| {
-        let l = cache::store::Layout::new(budget.store_regions, exec::ram_end(ram_bytes as u64));
-        assert!(l.valid());
-        l
-    });
+    let layout = cache::store::Layout::new(budget.store_regions, exec::ram_end(ram_bytes as u64));
+    assert!(layout.valid());
     Ok((layout, answer_cap))
-}
-fn validate_link_form(val: Option<&str>, _store_regions: u64) -> Result<u64> {
-    match val {
-        Some("checked") => Ok(2),
-        Some("") | None => Ok(0),
-        Some("plain") => {
-            Err("NATEMU_LINK_FORM=plain was retired in S3 (unconditional D3 checked/local links)".into())
-        }
-        Some(other) => Err(format!(
-            "NATEMU_LINK_FORM={other}: checked or unset (plain retired in S3)"
-        )),
-    }
 }
 fn shared_code_error(mib: usize) -> String {
     let most = cache::store::MAX_REGIONS * cache::store::REGION_CODE >> 20;
@@ -941,36 +887,6 @@ fn prepare_at_alias_with_answer_mb(
     shared_code_mib: Option<usize>,
     answer_mb_bytes: Option<u64>,
 ) -> Result<Backing> {
-    prepare_at_alias_with_store(
-        resident,
-        code_bytes,
-        n,
-        ram_bytes,
-        va,
-        pool,
-        image,
-        shadow_pool_pages,
-        shared_code_mib,
-        answer_mb_bytes,
-        None,
-    )
-}
-
-/// [`prepare_at_alias_with_answer_mb`], with the store forced off (`Some(true)`) or left to `NATEMU_STORE_OFF` (`None`).
-#[allow(clippy::too_many_arguments)]
-fn prepare_at_alias_with_store(
-    resident: &str,
-    code_bytes: usize,
-    n: usize,
-    ram_bytes: usize,
-    va: u64,
-    pool: bool,
-    image: &[u8],
-    shadow_pool_pages: usize,
-    shared_code_mib: Option<usize>,
-    answer_mb_bytes: Option<u64>,
-    store_off_override: Option<bool>,
-) -> Result<Backing> {
     if !shadow::pool_pages_valid(shadow_pool_pages as u64) {
         return Err(shadow_pool_error(shadow_pool_pages));
     }
@@ -998,11 +914,12 @@ fn prepare_at_alias_with_store(
             exec::MAX_FIRMWARE_BYTES
         ));
     }
-    if !(cache::MAX_BLOCK_BYTES..=cache::CODE_CAPACITY_MAX).contains(&code_bytes) {
+    let most_code = (cache::store::MAX_REGIONS * cache::store::REGION_CODE) as usize;
+    if !(cache::MAX_BLOCK_BYTES..=most_code).contains(&code_bytes) {
         return Err(format!(
-            "code cache of {code_bytes} bytes: it must hold the largest block ({} bytes) and at most {} bytes",
+            "code cache of {code_bytes} bytes: it must hold the largest block ({} bytes) and at most {most_code} bytes (the \
+             largest store)",
             cache::MAX_BLOCK_BYTES,
-            cache::CODE_CAPACITY_MAX
         ));
     }
     let pool_layout = if pool {
@@ -1011,36 +928,14 @@ fn prepare_at_alias_with_store(
         natemu_abi::pool::PRODUCTION
     };
     let pool_bytes = if pool { pool_layout.mapped_bytes() } else { 0 };
-    // The store follows the last block: its code, records and lookup spans, one for the VM (or skipped if 0 regions).
-    let store_off_val = match std::env::var("NATEMU_STORE_OFF") {
-        Ok(v) => Some(v),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(e) => return Err(format!("NATEMU_STORE_OFF: {e}")),
-    };
-    let store_off = store_off_override.unwrap_or(store_off_from(store_off_val.as_deref())?);
-    if store_off {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            eprintln!("natemu: NATEMU_STORE_OFF=1: shared translation store disabled (test hook)")
-        });
-    }
-    let (store, answer_cap) = store_layout_with_off(
-        ram_bytes,
-        n,
-        code_bytes,
-        shadow_pool_pages,
-        pool_bytes,
-        shared_code_mib,
-        answer_mb_bytes,
-        store_off,
-    )?;
-    // The code area's linear end (one region, or a row of them) and its backing: the head once, then each region's code.
-    // S4a perf plan (1): with the store, the private row is the head alone (`cache::STORE_PRIVATE_CAPACITY`).
-    let code_end = cache::row_end(if store.is_some() { cache::STORE_PRIVATE_CAPACITY } else { code_bytes });
-    let stride = exec::BACKING_BYTES + cache::backing_bytes(code_end);
+    // The store follows the last block: its code, records and lookup spans, one for the VM.
+    let (store, answer_cap) =
+        store_layout(ram_bytes, n, code_bytes, shadow_pool_pages, pool_bytes, shared_code_mib, answer_mb_bytes)?;
+    // Each vCPU's private code row is its head alone (one mapping block), which every region of the store's row aliases.
+    let stride = exec::BACKING_BYTES + cache::PRIVATE_CODE_BYTES;
     let store_offset = n * stride;
     // The pool's span follows the store and precedes guest RAM, so RAM stays the backing's last bytes (N7).
-    let pool_offset = store_offset + store.map_or(0, |l| l.backing_bytes() as usize);
+    let pool_offset = store_offset + store.backing_bytes() as usize;
     let ram_offset = pool_offset + pool_bytes;
     let ram_span = exec::ram_end(ram_bytes as u64) as usize;
     // (A firmware image lies below 4 GiB, at its guest-physical offset in the span.)
@@ -1077,12 +972,6 @@ fn prepare_at_alias_with_store(
                 (cache::META_VA - PRIVATE) as usize,
                 cache::META_BYTES,
                 base + cache::META_OFFSET,
-            ),
-            // Frame-keyed plan 8.1: the link records, a span of their own.
-            Span::data(
-                (cache::LINKS_VA - PRIVATE) as usize,
-                cache::LINKS_BYTES,
-                base + cache::LINKS_OFFSET,
             ),
             Span::data(
                 (cache::LOOKUP_VA - PRIVATE) as usize,
@@ -1122,21 +1011,18 @@ fn prepare_at_alias_with_store(
         }
         private_space(&memory, base, &spans, true);
         // Generated code runs at EL0 from the code area (EL0 execute-only); the resident writes it through its alias.
-        crate::memory::map_regions(&memory, base, code_end);
-        // The store, at the same addresses in every vCPU, each region behind this vCPU's own head (when >= 1 region).
-        if let Some(store) = store {
-            crate::memory::map_store(&memory, base, store_offset, store);
-        }
+        crate::memory::map_head(&memory, base);
+        // The store, at the same addresses in every vCPU, each region behind this vCPU's own head.
+        crate::memory::map_store(&memory, base, store_offset, store);
         // The guest-state page's EL0 alias (x28 of generated code), backed by the frame page (G1).
         guest_state_alias(&memory, base, base + exec::FRAME_OFFSET, va, Some(base + cache::LOOKUP_OFFSET + cache::DL1));
         // SAFETY: Control is plain integers; the resident owns everything but the capacity.
         let mut control: cache::Control = unsafe { std::mem::zeroed() };
-        control.code_bytes = code_end;
         control.ram_bytes = ram_bytes as u64;
         control.firmware_bytes = firmware;
         control.guest_state_va = va;
         control.shadow_pool_pages = shadow_pool_pages as u64;
-        control.store_regions = store.map_or(0, |s| s.regions);
+        control.store_regions = store.regions;
         control.meta_used = cache::FIRST_RECORD_OFFSET;
         control.away = 1;
         memory.write_record(base + cache::LOOKUP_OFFSET + cache::CONTROL, control);
@@ -1150,47 +1036,45 @@ fn prepare_at_alias_with_store(
         }
     }
     // The store's header (`cache::store::Header`): its size, away = 1 per vCPU, epoch = 1, limits, and dispatcher slots.
-    if let Some(store) = store {
-        let code_limit = parse_store_bound_u64("NATEMU_STORE_CODE_LIMIT", store.code_bytes(), 1, store.code_bytes())?;
-        let min_record_limit = cache::FIRST_RECORD_OFFSET + size_of::<cache::Block>() as u64;
-        let record_limit = parse_store_bound_u64(
-            "NATEMU_STORE_RECORD_LIMIT",
-            store.records_bytes(),
-            min_record_limit,
-            store.records_bytes(),
-        )?;
-        let l2_slots = store.l2_bytes() / 8;
-        let l2_limit = parse_store_bound_u64("NATEMU_STORE_L2_LIMIT", l2_slots / 2, 1, l2_slots)?;
-        let l2_window = parse_store_bound_u64("NATEMU_STORE_L2_WINDOW", l2_slots, 1, l2_slots)?;
-        let region_chunk_cap = parse_store_bound_u64(
-            "NATEMU_STORE_REGION_CAP",
-            cache::store::CHUNKS_PER_REGION,
-            1,
-            cache::store::CHUNKS_PER_REGION,
-        )?;
-        let store_test = match std::env::var("NATEMU_STORE_TEST") {
-            Ok(v) => !v.is_empty() && v != "0",
-            Err(std::env::VarError::NotPresent) => false,
-            Err(e) => return Err(format!("NATEMU_STORE_TEST: {e}")),
-        };
-        // SAFETY: Header is plain integers; all-zero is its empty value.
-        let mut header: cache::store::Header = unsafe { std::mem::zeroed() };
-        (header.regions, header.guest_pages, header.away, header.slot_contexts) = (
-            store.regions,
-            store.guest_pages,
-            [1; cache::MAX_VCPUS],
-            [cache::NO_CONTEXT; cache::DISPATCH_SLOTS],
-        );
-        header.epoch = 1;
-        header.code_limit = code_limit;
-        header.record_limit = record_limit;
-        header.l2_slots = l2_slots;
-        header.l2_limit = l2_limit;
-        header.l2_window = l2_window;
-        header.region_chunk_cap = region_chunk_cap;
-        header.test_reserved = u64::from(store_test);
-        memory.write_record(store_offset + store.lookup_at() as usize, header);
-    }
+    let code_limit = parse_store_bound_u64("NATEMU_STORE_CODE_LIMIT", store.code_bytes(), 1, store.code_bytes())?;
+    let min_record_limit = cache::FIRST_RECORD_OFFSET + size_of::<cache::Block>() as u64;
+    let record_limit = parse_store_bound_u64(
+        "NATEMU_STORE_RECORD_LIMIT",
+        store.records_bytes(),
+        min_record_limit,
+        store.records_bytes(),
+    )?;
+    let l2_slots = store.l2_bytes() / 8;
+    let l2_limit = parse_store_bound_u64("NATEMU_STORE_L2_LIMIT", l2_slots / 2, 1, l2_slots)?;
+    let l2_window = parse_store_bound_u64("NATEMU_STORE_L2_WINDOW", l2_slots, 1, l2_slots)?;
+    let region_chunk_cap = parse_store_bound_u64(
+        "NATEMU_STORE_REGION_CAP",
+        cache::store::CHUNKS_PER_REGION,
+        1,
+        cache::store::CHUNKS_PER_REGION,
+    )?;
+    let store_test = match std::env::var("NATEMU_STORE_TEST") {
+        Ok(v) => !v.is_empty() && v != "0",
+        Err(std::env::VarError::NotPresent) => false,
+        Err(e) => return Err(format!("NATEMU_STORE_TEST: {e}")),
+    };
+    // SAFETY: Header is plain integers; all-zero is its empty value.
+    let mut header: cache::store::Header = unsafe { std::mem::zeroed() };
+    (header.regions, header.guest_pages, header.away, header.slot_contexts) = (
+        store.regions,
+        store.guest_pages,
+        [1; cache::MAX_VCPUS],
+        [cache::NO_CONTEXT; cache::DISPATCH_SLOTS],
+    );
+    header.epoch = 1;
+    header.code_limit = code_limit;
+    header.record_limit = record_limit;
+    header.l2_slots = l2_slots;
+    header.l2_limit = l2_limit;
+    header.l2_window = l2_window;
+    header.region_chunk_cap = region_chunk_cap;
+    header.test_reserved = u64::from(store_test);
+    memory.write_record(store_offset + store.lookup_at() as usize, header);
     // Before any vCPU runs: the image's bytes, through the backing (the guest's view of them is read-only).
     if firmware != 0 {
         memory.copy(ram_offset + (exec::FIRMWARE_END - firmware) as usize, image);
@@ -1604,14 +1488,14 @@ pub fn k1_stats(area: Area) -> K1 {
     for b in placed_blocks(area) {
         if b.flags & (cache::INSTANCE | cache::SYSTEM | cache::STEP | cache::DEAD) == 0
             && b.code_size != 0
-            && (area.store.is_none() || b.state & (cache::BLOCK_READY | cache::BLOCK_DEAD) == cache::BLOCK_READY)
+            && b.state & (cache::BLOCK_READY | cache::BLOCK_DEAD) == cache::BLOCK_READY
         {
             k.code_size[0] += 1;
             k.code_size[1] += u64::from(b.guest_bytes);
             k.code_size[2] += u64::from(b.code_size);
             k.code_size[3] += u64::from(if b.hot_size != 0 { b.hot_size } else { b.code_size });
             k.code_size[4] += u64::from(b.hot_size != 0);
-            if area.store.is_some() && b.state & cache::BLOCK_UNSHAREABLE != 0 {
+            if b.state & cache::BLOCK_UNSHAREABLE != 0 {
                 k.unshareable_blocks += 1;
             }
         }
@@ -1657,12 +1541,13 @@ pub struct K1 {
     flushes: u64,
     flush_us: u64,
     full: [u64; 3],
-    /// [`Control::seg_stats`]: segments opened, hot bytes abandoned, cold bytes abandoned, bytes placed.
+    /// The store's segment fill (`Control::store_seg`'s stats since the last flush): segments opened, hot bytes abandoned,
+    /// cold bytes abandoned, bytes placed.
     segments: [u64; 4],
-    used: [u64; 3],
-    peak: [u64; 3],
-    capacity: [u64; 3],
-    reclaims: [u64; 2],
+    /// The store's code fill point in this vCPU's chunks and the metadata arena's bytes: now, at most, and their spans.
+    used: [u64; 2],
+    peak: [u64; 2],
+    capacity: [u64; 2],
     reuse: K1Reuse,
     pool: K1Pool,
     slot_writes: u64,
@@ -1695,9 +1580,6 @@ pub struct K1 {
     page: K1Page,
     #[serde(skip_serializing_if = "K1FastMiss::is_empty")]
     fast_miss: K1FastMiss,
-    /// Relink plan (docs/restructure/relink-plan.md): absent while every counter is zero.
-    #[serde(skip_serializing_if = "K1Relink::is_empty")]
-    relink: K1Relink,
     /// Frame-keyed plan: absent while every counter is zero.
     #[serde(skip_serializing_if = "K1Fkeys::is_empty")]
     fkeys: K1Fkeys,
@@ -1717,9 +1599,8 @@ pub struct K1 {
     /// Fault-around plan chunk 2 (`natemu_abi::fault_around::count`, by name): absent while every counter is zero.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     fault_around: std::collections::BTreeMap<&'static str, u64>,
-    /// Regions (shared-code plan chunk 2): the regions of the vCPU's code area, the one the fill point is in, and the
-    /// linker entries whose target lay in another region (`Control::far_links`: linked through the dispatcher instead).
-    regions: [u64; 3],
+    /// Regions (shared-code plan chunk 2): the regions of the vCPU's code area, and the one the fill point is in.
+    regions: [u64; 2],
     /// The store (shared-code plan chunk 2, `cache::store`): its regions (`Control::store_regions`), and the test hook's
     /// counts (`NATEMU_STORE_TEST`): whether this vCPU wrote the trampoline, the misses its own head served from the
     /// store's last region, and those that were not (`Control::store_wrote`, `store_entries`, `store_foreign`).
@@ -1735,12 +1616,6 @@ pub struct K1 {
     #[serde(skip_serializing_if = "u64s_zero")]
     store_test_shared: [u64; 4],
     #[serde(skip_serializing_if = "u64s_zero")]
-    demoted_sample: [u64; 3],
-    #[serde(skip_serializing_if = "u64s_zero")]
-    low_cr3_sample: [u64; 4],
-    #[serde(skip_serializing_if = "u64s_zero")]
-    far_checked_sample: [u64; 5],
-    #[serde(skip_serializing_if = "u64s_zero")]
     irq_dispatch_sample: [u64; 3],
     #[serde(skip_serializing_if = "u64s_zero")]
     guard_stop_break: [u64; 3],
@@ -1753,10 +1628,6 @@ pub struct K1 {
     barrier_epoch: u64,
     barrier_requests: u64,
     barrier_joins: u64,
-    #[serde(skip_serializing_if = "u64_zero")]
-    peer_blocks_skipped: u64,
-    #[serde(skip_serializing_if = "u64_zero")]
-    foreign_entries: u64,
     #[serde(skip_serializing_if = "u64_zero")]
     store_full_retries: u64,
     #[serde(skip_serializing_if = "u64_zero")]
@@ -1782,15 +1653,6 @@ struct K1RegionEvidence {
     probing_stubs: Vec<K1ProbingStub>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     guarded_targets: Vec<K1GuardedTarget>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    local_edges: Vec<K1LocalEdge>,
-}
-#[derive(Debug, Default, serde::Serialize)]
-struct K1LocalEdge {
-    source_rip: u64,
-    target_rip: u64,
-    target_local_inbound: bool,
-    enters_body: bool,
 }
 #[derive(Debug, Default, serde::Serialize)]
 struct K1GuardedTarget {
@@ -1842,41 +1704,20 @@ impl K1Mapped {
 fn writers_empty(w: &[u64; natemu_abi::writers::count::COUNT]) -> bool {
     w.iter().all(|&n| n == 0)
 }
-/// The relink plan's counters: linker entries that linked a target found current as it was (`linked_current`, and those entries'
-/// `link` bucket time, `perf` residents only).
-#[derive(Debug, Default, serde::Serialize)]
-struct K1Relink {
-    linked_current: u64,
-    linked_current_us: u64,
-    /// Records suspended at TLB events, relinked at revalidations, and dropped by a relink; the suspended segment's length now.
-    suspended: u64,
-    relinked: u64,
-    relink_dropped: u64,
-    links_susp: u64,
-}
 /// The frame-keyed plan's counters (docs/restructure/frame-keyed-plan.md): the frame-keyed table's live entries, templates
-/// found there, of them those the old hint table had lost, templates not entered (the table at its cap); suspended links
-/// whose target an absolute-block guard could serve (user, non-global, unshared, one page).
+/// found there, of them those the old hint table had lost, and templates not entered (the table at its cap).
 #[derive(Debug, Default, serde::Serialize)]
 struct K1Fkeys {
     entries: u64,
     found: u64,
     lost: u64,
     full: u64,
-    suspended_guardable: u64,
     /// Step 1b: INVLPG and #PF scans of the L1 fill lists for shared translations' entries, the list slots looked at, the
     /// entries emptied.
     tl1_scans: u64,
     tl1_scanned: u64,
     tl1_emptied: u64,
-    /// Plan 8.1: of the reclaimed links, the suspended records dropped (no code written); suspended records dropped at a TLB
-    /// event for their own bound.
-    reclaimed_suspended: u64,
-    suspended_dropped: u64,
-    /// Step 1c: link points linked in the checked form only because their link is not local.
-    links_checked_cross: u64,
-    /// Plan 8.2: link points linked to a guarded block's stub; the code TLB's fills, conflicts, whole clears, page clears.
-    links_guarded: u64,
+    /// Plan 8.2: guard stubs that missed; the code TLB's fills, conflicts, whole clears, page clears.
     guard_misses: u64,
     #[serde(skip_serializing_if = "u64_zero")]
     guard_miss_elr: u64,
@@ -1884,14 +1725,6 @@ struct K1Fkeys {
     ctlb_conflicts: u64,
     ctlb_clears: u64,
     ctlb_invalidated: u64,
-    /// Low-CR3 plain links: cross-page links made plainly in `CR3`, suspended `CR3` records dropped for upgrade,
-    /// `0 -> 1` mode entries, pre-existing cross-page guarded links demoted on entry, and whether low-CR3 plain mode
-    /// was active at the last sample.
-    links_plain_low_cr3: u64,
-    relink_upgraded: u64,
-    low_cr3_entries: u64,
-    guarded_demoted: u64,
-    low_cr3_active: u64,
 }
 impl K1Fkeys {
     fn is_empty(&self) -> bool {
@@ -1899,31 +1732,16 @@ impl K1Fkeys {
             | self.found
             | self.lost
             | self.full
-            | self.suspended_guardable
             | self.tl1_scans
             | self.tl1_scanned
             | self.tl1_emptied
-            | self.reclaimed_suspended
-            | self.suspended_dropped
-            | self.links_checked_cross
-            | self.links_guarded
             | self.guard_misses
             | self.guard_miss_elr
             | self.ctlb_fills
             | self.ctlb_conflicts
             | self.ctlb_clears
             | self.ctlb_invalidated
-            | self.links_plain_low_cr3
-            | self.relink_upgraded
-            | self.low_cr3_entries
-            | self.guarded_demoted
-            | self.low_cr3_active
             == 0
-    }
-}
-impl K1Relink {
-    fn is_empty(&self) -> bool {
-        self.linked_current | self.linked_current_us | self.suspended | self.relinked | self.relink_dropped | self.links_susp == 0
     }
 }
 /// `Control::pages` and its counters: fetch walks made, record hits, check-mode differences, 2 MiB leaves not recorded.
@@ -2116,20 +1934,11 @@ impl K1 {
             flushes: c.flushes,
             flush_us: us(c.flush_ticks),
             full: c.full,
-            segments: c.seg.stats,
-            used: [c.code_used, c.meta_used, c.blocks],
-            // (The active code allocator's high-water mark across reclamations: the store's in store mode.)
-            peak: [
-                c.peak[0].max(if c.store_regions != 0 { c.store_code_used } else { c.code_used }),
-                c.peak[1].max(c.meta_used),
-                c.peak[2].max(c.blocks),
-            ],
-            capacity: [
-                c.code_bytes,
-                cache::META_BYTES as u64,
-                cache::MAX_BLOCKS as u64,
-            ],
-            reclaims: [c.reclaims, c.reclaimed],
+            segments: c.store_seg.stats,
+            used: [c.store_code_used, c.meta_used],
+            // (The store's code allocator's high-water mark across reclamations.)
+            peak: [c.peak[0].max(c.store_code_used), c.peak[1].max(c.meta_used)],
+            capacity: [c.store_regions * cache::store::REGION_CODE, cache::META_BYTES as u64],
             reuse: K1Reuse {
                 copies: c.reuse_copies,
                 refused: c.reuse_refused,
@@ -2183,38 +1992,20 @@ impl K1 {
                     .filter(|&(_, n)| n != 0)
                     .collect(),
             },
-            relink: K1Relink {
-                linked_current: c.linked_current,
-                linked_current_us: us(c.linked_current_ticks),
-                suspended: c.suspended,
-                relinked: c.relinked,
-                relink_dropped: c.relink_dropped,
-                links_susp: c.links_susp,
-            },
             fkeys: K1Fkeys {
                 entries: c.fkey_entries,
                 found: c.fkey_found,
                 lost: c.fkey_lost,
                 full: c.fkey_full,
-                suspended_guardable: c.suspended_guardable,
                 tl1_scans: c.tl1_scans,
                 tl1_scanned: c.tl1_scanned,
                 tl1_emptied: c.tl1_emptied,
-                reclaimed_suspended: c.reclaimed_suspended,
-                suspended_dropped: c.suspended_dropped,
-                links_checked_cross: c.links_checked_cross,
-                links_guarded: c.links_guarded,
                 guard_misses: c.guard_misses,
                 guard_miss_elr: c.guard_miss_elr,
                 ctlb_fills: c.ctlb_fills,
                 ctlb_conflicts: c.ctlb_conflicts,
                 ctlb_clears: c.ctlb_clears,
                 ctlb_invalidated: c.ctlb_invalidated,
-                links_plain_low_cr3: c.links_plain_low_cr3,
-                relink_upgraded: c.relink_upgraded,
-                low_cr3_entries: c.low_cr3_entries,
-                guarded_demoted: c.guarded_demoted,
-                low_cr3_active: u64::from(c.low_cr3.active),
             },
             writers: c.writers,
             page_fault_scanned: c.page_fault_scanned,
@@ -2229,31 +2020,13 @@ impl K1 {
                 .filter(|&(_, n)| n != 0)
                 .collect(),
             // (The region of the last byte placed: a fill point at a region's very end is still that region's.)
-            regions: [
-                if c.store_regions != 0 {
-                    c.store_regions
-                } else {
-                    cache::regions(c.code_bytes)
-                },
-                cache::region(
-                    (if c.store_regions != 0 {
-                        c.store_code_used
-                    } else {
-                        c.code_used
-                    })
-                    .saturating_sub(1),
-                ),
-                c.far_links,
-            ],
+            regions: [c.store_regions, cache::region(c.store_code_used.saturating_sub(1))],
             store: [c.store_regions, c.store_wrote, c.store_entries, c.store_foreign],
             ctr_el0: c.ctr_el0,
             r3_linker_traps: c.r3_linker_traps,
             r3_split_completions: c.r3_split_completions,
             store_test_watch_hits: c.store_test_watch_hits,
             store_test_shared: c.store_test_shared,
-            demoted_sample: c.demoted_sample,
-            low_cr3_sample: c.low_cr3_sample,
-            far_checked_sample: c.far_checked_sample,
             irq_dispatch_sample: c.irq_dispatch_sample,
             guard_stop_break: c.guard_stop_break,
             dispatch_merged: c.dispatch_merged,
@@ -2262,8 +2035,6 @@ impl K1 {
             barrier_epoch: c.barrier_epoch,
             barrier_requests: c.barrier_requests,
             barrier_joins: c.barrier_joins,
-            peer_blocks_skipped: c.peer_blocks_skipped,
-            foreign_entries: c.foreign_entries,
             store_full_retries: c.store_full_retries,
             store_contended_retries: c.store_contended_retries,
             store_full_fallbacks: c.store_full_fallbacks,
@@ -2276,25 +2047,21 @@ impl K1 {
         }
     }
 }
+/// The word at store-row offset `offset` as this vCPU runs it: its own head in a head alias, else the store's code.
 fn read_cache_word(area: Area, offset: u64) -> u32 {
-    if let Some(store) = area.store {
-        let in_reg = cache::store::in_region(offset);
-        if in_reg < cache::REGION_HEAD as u64 {
-            return u32::from_le_bytes(area.read::<4>(cache::code_at(in_reg)));
-        }
-        let b = cache::store::backing(offset) as usize;
-        assert!(b + 4 <= store.code_bytes() as usize);
-        u32::from_le_bytes(area.memory.read::<4>(area.store_offset + b))
-    } else {
-        u32::from_le_bytes(area.read::<4>(cache::code_at(offset)))
+    let in_reg = cache::store::in_region(offset);
+    if in_reg < cache::REGION_HEAD as u64 {
+        return u32::from_le_bytes(area.read::<4>(cache::code_at(in_reg)));
     }
+    let b = cache::store::backing(offset) as usize;
+    assert!(b + 4 <= area.store.code_bytes() as usize);
+    u32::from_le_bytes(area.memory.read::<4>(area.store_offset + b))
 }
 
 fn region_evidence(area: Area) -> Option<K1RegionEvidence> {
     let control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
-    let code_bytes = area.store.map_or(control.code_bytes, |s| s.code_end());
-    let many_regions = cache::regions(code_bytes) > 1;
-    if !many_regions && control.links == 0 {
+    let many_regions = area.store.regions > 1;
+    if !many_regions {
         return None;
     }
     let word = |offset: u64| read_cache_word(area, offset);
@@ -2450,42 +2217,10 @@ fn region_evidence(area: Area) -> Option<K1RegionEvidence> {
             });
         }
     }
-    let mut local_edges = Vec::new();
-    if control.links <= 4096 {
-        for i in 0..control.links as usize {
-            if local_edges.len() >= 1024 {
-                break;
-            }
-            let r = link_record(area, i);
-            if r.target & cache::CHECKED != 0 {
-                continue;
-            }
-            let (Some(&src_idx), Some(&tgt_idx)) = (id_to_index.get(&r.source), id_to_index.get(&r.target)) else {
-                continue;
-            };
-            let source = &blocks[src_idx];
-            let target = &blocks[tgt_idx];
-            if source.flags & (cache::SYSTEM | cache::DEAD) != 0 || target.flags & (cache::SYSTEM | cache::DEAD) != 0 {
-                continue;
-            }
-            let at = source.link_at(r.offset());
-            let w = word(at);
-            let dest = (w & 0xfc00_0000 == 0x1400_0000)
-                .then(|| at.wrapping_add((((w << 6) as i32 >> 6) as i64 * 4) as u64))
-                .or((source.hot_size != 0 && w == 0xd503_201f).then_some(at + 4));
-            let body_entry = target.entry() - cache::CODE_VA;
-            local_edges.push(K1LocalEdge {
-                source_rip: source.rip,
-                target_rip: target.rip,
-                target_local_inbound: target.flags & cache::LOCAL_INBOUND != 0,
-                enters_body: dest.is_some_and(|to| to == body_entry || to == body_entry + 8),
-            });
-        }
-    }
-    if !many_regions && checked_edges.is_empty() && local_edges.is_empty() {
+    if !many_regions && checked_edges.is_empty() {
         None
     } else {
-        Some(K1RegionEvidence { checked_edges, probing_stubs, guarded_targets, local_edges })
+        Some(K1RegionEvidence { checked_edges, probing_stubs, guarded_targets })
     }
 }
 /// Guest RAM was written by the host (only while every vCPU is stopped): each vCPU drops its cached code before it
@@ -2625,23 +2360,10 @@ impl Stops {
     }
 }
 
-fn placed_entries(area: Area) -> Vec<(u32, cache::Block, usize)> {
-    let Some(store) = area.store else {
-        let control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
-        return (0..control.blocks as usize)
-            .map(|n| {
-                let meta =
-                    u32::from_le_bytes(area.read::<4>(cache::LOOKUP_OFFSET + cache::INDEX + 4 * n));
-                let id = meta >> 4;
-                let b = area.read_record(cache::META_OFFSET + meta as usize);
-                (
-                    id,
-                    b,
-                    area.base + cache::META_OFFSET + meta as usize + size_of::<cache::Block>(),
-                )
-            })
-            .collect();
-    };
+/// This vCPU's placed blocks (the records of the store chunks it claimed in the current epoch, the per-chunk PC
+/// ownership), each with its id and its sites' backing offset.
+pub fn placed_entries(area: Area) -> Vec<(u32, cache::Block, usize)> {
+    let store = area.store;
     let hdr_off = area.store_offset + store.lookup_at() as usize;
     if hdr_off + size_of::<cache::store::Header>() > area.memory.1 {
         return Vec::new();
@@ -2678,96 +2400,31 @@ fn placed_entries(area: Area) -> Vec<(u32, cache::Block, usize)> {
     out
 }
 
-/// The vCPU's placed blocks, in placement order (read from its metadata arena or active-epoch store chunks).
+/// The vCPU's placed blocks, in placement order (its active-epoch store chunks).
 pub fn placed_blocks(area: Area) -> Vec<cache::Block> {
     placed_entries(area).into_iter().map(|(_, b, _)| b).collect()
 }
-pub fn block_for_id(area: Area, blocks: &[cache::Block], id: u32) -> Option<cache::Block> {
-    if id == 0 {
-        return None;
-    }
-    if let Some(store) = area.store {
-        let hdr_off = area.store_offset + store.lookup_at() as usize;
-        if hdr_off + size_of::<cache::store::Header>() > area.memory.1 {
-            return None;
-        }
-        let hdr: cache::store::Header = area.memory.read_record(hdr_off);
-        let rec_limit = hdr.record_limit.min(store.records_bytes());
-        let off = u64::from(id) << 4;
-        if off < cache::FIRST_RECORD_OFFSET
-            || off + size_of::<cache::Block>() as u64 > rec_limit
-        {
-            return None;
-        }
-        let b: cache::Block =
-            area.memory.read_record(area.store_offset + store.records_at() as usize + off as usize);
-        return (b.owner == area.vcpu as u32 && b.state & cache::BLOCK_READY != 0).then_some(b);
-    }
-    let want_meta = id.checked_mul(16)?;
-    let control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
-    let n = (0..control.blocks as usize).find(|&n| {
-        u32::from_le_bytes(area.read::<4>(cache::LOOKUP_OFFSET + cache::INDEX + 4 * n)) == want_meta
-    })?;
-    blocks.get(n).copied()
-}
-/// The link record `i` (written by the resident's linker).
-pub fn link_record(area: Area, i: usize) -> cache::LinkRecord {
-    area.read_record(cache::LINKS_OFFSET + i * size_of::<cache::LinkRecord>())
-}
-
 /// Self-check of the vCPU's cache after a run (the contract's rule (d), independent of the resident): every link point of
-/// every placed block holds its admitted word (the first word of its RIP move) or `b` to the entry of a placed block
-/// keyed (target, the block's context), and the resident's link records describe exactly the linked ones (a stop patches
-/// no placed word: it runs in the tail, a copy). Returns (link points, linked).
+/// every placed block holds its admitted words (no link is made until U3; a stop patches no placed word: it runs in the
+/// tail, a copy), every guard stub is its record's, and the probes are pointed right. Returns (link points, linked).
 pub fn check_links(area: Area) -> Result<(u64, u64)> {
-    let is_store = area.store.is_some();
     let word = |offset: u64| read_cache_word(area, offset);
     let entries = placed_entries(area);
     let blocks: Vec<cache::Block> = entries.iter().map(|&(_, b, _)| b).collect();
-    let record_ids: Vec<u32> = entries.iter().map(|&(id, _, _)| id).collect();
-    let mut id_to_index = HashMap::with_capacity(blocks.len());
-    for (n, &id) in record_ids.iter().enumerate() {
-        id_to_index.insert(id, n);
-    }
     let control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
-    let slot_contexts = control.slot_contexts;
-    let state: State = area.read_record(exec::STATE_OFFSET);
-    // Each block's entry (the first in placement order, as a scan would find it).
-    let mut entries_map = HashMap::new();
-    for (i, t) in blocks.iter().enumerate().filter(|(_, t)| t.flags & (cache::SYSTEM | cache::INSTANCE) == 0) {
-        entries_map.entry(t.entry() - cache::CODE_VA).or_insert(i);
-    }
-    // Frame-keyed plan 8.2: a link from another page into a guarded block enters its guard stub (no x87 run-test skip: review
-    // S1), and each guarded block's stub is the one its record makes (review S4: the host recomputes it).
-    let mut stubs = HashMap::new();
-    for (i, t) in blocks.iter().enumerate().filter(|(_, t)| t.flags & cache::GUARDED != 0 && t.flags & cache::DEAD == 0) {
+    // Frame-keyed plan 8.2: each guarded block's stub is the one its record makes (review S4: the host recomputes it).
+    for t in blocks.iter().filter(|t| t.flags & cache::GUARDED != 0 && t.flags & cache::DEAD == 0) {
         let at = u64::from(t.code) - u64::from(cache::GUARD_LEAD);
         let want = cache::guard_words(at, t.entry() - cache::CODE_VA, t.rip, t.source_gpa[0], control.guest_state_va);
         if (0..12).any(|k| word(at + 4 * k as u64) != want[k]) {
             return Err(format!("the guard stub of the block at {:#x} is not its record's", t.rip));
         }
-        stubs.insert(at, i);
     }
-    let is_local = |target: &cache::Block, source: &cache::Block| {
-        let pages = |b: &cache::Block| {
-            [(b.rip >> 12, b.source_gpa[0]), ((b.rip >> 12).wrapping_add(1), b.source_gpa[1])]
-        };
-        pages(target)
-            .iter()
-            .all(|&(p, g)| g == u64::MAX || pages(source).contains(&(p, g)))
-    };
-    let mut linked = HashMap::new();
     let mut points = 0;
-    let mut store_checked_links = 0u64;
-    // PIC study stage 3: an instance's link points are its translation's (which holds the words); the dispatcher slots.
-    for (b_idx, b) in blocks
-        .iter()
-        .enumerate()
-        .filter(|(_, b)| b.flags & (cache::INSTANCE | cache::SYSTEM) == 0)
-    {
-        let src_id = record_ids[b_idx];
-        // Hot/cold layout: a split block's links patch its trampolines (below, as link points); its computed exit's
-        // trampoline is `b` where the exit's `b` goes, and its exit words in its code stay as admitted.
+    // No link is made (U3 builds links in shared code): every link point holds its admitted words, the first word of its
+    // RIP move and the `svc #LINK` after it. PIC study stage 3: an instance's link points are its translation's.
+    for b in blocks.iter().filter(|b| b.flags & (cache::INSTANCE | cache::SYSTEM) == 0) {
+        // Hot/cold layout: a split block's trampolines stand for its exit words as admitted.
         for (from, at) in b.trampolines() {
             let point = b.links.iter().find(|p| p.offset != 0 && u64::from(b.code) + u64::from(p.offset) == from);
             let ok = match point {
@@ -2780,141 +2437,23 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
         }
         for p in b.links.iter().filter(|p| p.offset != 0) {
             points += 1;
-            let at = b.link_at(p.offset);
-            let w = word(at);
-            let bad = || {
-                format!(
-                    "link point {:#x} of the block at {:#x}: word {w:#010x}",
-                    p.offset, b.rip
-                )
-            };
-            // (A trampoline linked to the block right after it: `nop`.)
-            let branch = |at: u64, w: u32| {
-                (w & 0xfc00_0000 == 0x1400_0000)
-                    .then(|| at.wrapping_add((((w << 6) as i32 >> 6) as i64 * 4) as u64))
-                    .or((b.hot_size != 0 && w == 0xd503_201f).then_some(at + 4))
-            };
-            if w == b.admitted_at(p) {
-                // Its `svc` word: as admitted, or a checked link's `b`.
-                let svc = u64::from(b.code)
-                    + natemu_abi::pic::svc_slot(|o| word(u64::from(b.code) + o), p);
-                let w = word(svc);
-                if is_store {
-                    // D12: `svc #LINK` for an STI-first slow self-exit and a REP self-exit past the block's start; a
-                    // REP self-exit at the block's start a direct `b` to its body; every other literal exit (a same-RIP
-                    // one included) a checked `b` into the context's slot.
-                    let rep = b.rep_exit(u64::from(p.offset));
-                    if b.flags & cache::STI_FIRST != 0 && p.target == b.rip || rep && p.target != b.rip {
-                        if w != natemu_abi::pic::SVC_LINK {
-                            return Err(format!(
-                                "D12 ineligible store exit at {:#x} of block at {:#x}: word {w:#010x} (expected SVC_LINK)",
-                                p.offset, b.rip
-                            ));
-                        }
-                        continue;
-                    }
-                    if rep {
-                        let entry_off = b.entry_at(0);
-                        if branch(svc, w) != Some(entry_off) {
-                            return Err(format!(
-                                "D12 store REP self-loop at {:#x} of block at {:#x}: word {w:#010x} (expected b {entry_off:#x})",
-                                p.offset, b.rip
-                            ));
-                        }
-                        store_checked_links += 1;
-                        continue;
-                    }
-                    if !slot_contexts[1..].contains(&b.context) {
-                        if w != natemu_abi::pic::SVC_LINK {
-                            return Err(format!(
-                                "D12 unslotted store exit at {:#x} of block at {:#x}: word {w:#010x} (expected SVC_LINK)",
-                                p.offset, b.rip
-                            ));
-                        }
-                        continue;
-                    }
-                } else if w == natemu_abi::pic::SVC_LINK {
-                    continue;
-                }
-                // A checked link: `b` to an active dispatcher slot for the source block's context in its region.
-                let slot = |to: u64| {
-                    cache::checked_slot_valid(svc, to, &slot_contexts, b.context)
-                };
-                if !branch(svc, w).is_some_and(slot) {
-                    let hdr_epoch = area.store.map_or(0, |s| {
-                        area.memory
-                            .read_record::<cache::store::Header>(
-                                area.store_offset + s.lookup_at() as usize,
-                            )
-                            .epoch
-                    });
-                    return Err(format!(
-                        "{} (svc={svc:#x} sw={w:#010x} to={:?} ctx={:#x} store={is_store} hdr_epoch={hdr_epoch} fl={})",
-                        bad(),
-                        branch(svc, w),
-                        b.context,
-                        control.flushes,
-                    ));
-                }
-                if is_store {
-                    store_checked_links += 1;
-                } else {
-                    linked.insert((src_id, (svc - u64::from(b.code)) as u32), (cache::CHECKED, false));
-                }
-                continue;
-            }
-            if is_store {
+            let w = word(b.link_at(p.offset));
+            if w != b.admitted_at(p) {
                 return Err(format!(
-                    "D12 store exit patched at {:#x} of block at {:#x}: word {w:#010x} (expected {:#010x})",
-                    p.offset, b.rip, b.admitted_at(p)
+                    "link point patched at {:#x} of block at {:#x}: word {w:#010x} (expected {:#010x})",
+                    p.offset,
+                    b.rip,
+                    b.admitted_at(p)
                 ));
             }
-            // Its first word: `b` to a block's body. From absolute code, an absolute block keyed (target, context); from
-            // shared code, a shared translation of the frame it starts on, at the target's page offset (local).
-            let pic = |t: &cache::Block| t.flags & cache::PIC != 0;
-            let fits = |t: &cache::Block| {
-                t.context == b.context
-                    && if pic(b) {
-                        pic(t)
-                            && t.source_gpa[0] == b.source_gpa[0]
-                            && p.target >> 12 == b.rip >> 12
-                            && t.rip & 0xfff == p.target & 0xfff
-                    } else {
-                        !pic(t) && t.rip == p.target
-                    }
-            };
-            // M2 task 4, the second entry: between two blocks that begin with the test for an open x87 run the link goes
-            // behind the target's test (its two words; the resident's `link_entry`), and between no others.
-            let run_tested =
-                |t: &cache::Block| t.code_size != 0 && exec::run_test_end(|o| word(u64::from(t.code) + o), u64::from(t.code_size)).is_some();
-            let target = branch(at, w)
-                .filter(|&to| cache::region(to) == cache::region(at))
-                .and_then(|to| {
-                entries_map
-                    .get(&to)
-                    .copied()
-                    .filter(|&t| !(run_tested(b) && run_tested(&blocks[t])))
-                    .or_else(|| {
-                        entries_map
-                            .get(&to.wrapping_sub(8))
-                            .copied()
-                            .filter(|&t| run_tested(b) && run_tested(&blocks[t]))
-                    })
-                    .map(|t| (t, false))
-                    // (A guarded target's stub: only from absolute code that is not local, when D3 is off; under D3 we still
-                    // match it here so the link-record check below reports the exact guard-stub violation.)
-                    .or_else(|| {
-                        stubs
-                            .get(&to)
-                            .copied()
-                            .filter(|&t| !pic(b) && !is_local(&blocks[t], b))
-                            .map(|t| (t, true))
-                    })
-            });
-            match target {
-                Some((t, is_stub)) if fits(&blocks[t]) => linked.insert((src_id, p.offset), (record_ids[t], is_stub)),
-                _ => return Err(bad()),
-            };
+            let svc = u64::from(b.code) + natemu_abi::pic::svc_slot(|o| word(u64::from(b.code) + o), p);
+            let w = word(svc);
+            if w != natemu_abi::pic::SVC_LINK {
+                return Err(format!(
+                    "exit patched at {:#x} of block at {:#x}: word {w:#010x} (expected SVC_LINK)",
+                    p.offset, b.rip
+                ));
+            }
         }
     }
     // M2 task 4: the one word of a block's code the resident changes besides its link points: the return of the run's end
@@ -2983,328 +2522,7 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
             }
         }
     }
-    if is_store {
-        if control.links != 0
-            || control.links_susp != 0
-            || control.links_cr3 != 0
-            || control.links_tlb != 0
-            || control.links_local != 0
-            || control.links_guarded != 0
-            || control.links_plain_low_cr3 != 0
-            || control.suspended != 0
-            || control.relinked != 0
-        {
-            return Err(format!(
-                "D12 store link audit failed: links={}, susp={}, cr3={}, tlb={}, local={}, guarded={}, plain_low_cr3={}, suspended={}, relinked={}",
-                control.links,
-                control.links_susp,
-                control.links_cr3,
-                control.links_tlb,
-                control.links_local,
-                control.links_guarded,
-                control.links_plain_low_cr3,
-                control.suspended,
-                control.relinked,
-            ));
-        }
-        return Ok((points, store_checked_links));
-    }
-    let records: Vec<cache::LinkRecord> = (0..control.links as usize)
-        .map(|i| link_record(area, i))
-        .collect();
-    if control.links_susp != 0
-        || control.links_cr3 != 0
-        || control.links_tlb != 0
-        || control.links_local > control.links
-        || control.links_guarded != 0
-        || control.links_plain_low_cr3 != 0
-        || control.suspended != 0
-        || control.relinked != 0
-    {
-        return Err(format!(
-            "D3 link audit failed: susp={}, cr3={}, tlb={}, local={}, links={}, guarded={}, plain_low_cr3={}, suspended={}, relinked={}",
-            control.links_susp,
-            control.links_cr3,
-            control.links_tlb,
-            control.links_local,
-            control.links,
-            control.links_guarded,
-            control.links_plain_low_cr3,
-            control.suspended,
-            control.relinked,
-        ));
-    }
-    let live = &records[..];
-    // Each record also holds the patched word as admitted: the point's first word, or (checked) `svc #LINK`.
-    let described = live.iter().all(|r| {
-        let Some(&src_idx) = id_to_index.get(&r.source) else {
-            return false;
-        };
-        let b = &blocks[src_idx];
-        let checked = r.target & cache::CHECKED != 0;
-        let svc = |p: &exec::LinkPoint| {
-            natemu_abi::pic::svc_slot(|o| word(u64::from(b.code) + o), p) == u64::from(r.offset())
-        };
-        // (The point its record names: `Block::links[r.point()]`.)
-        let point = b.links.get(r.point()).filter(|p| {
-            p.offset != 0
-                && if checked {
-                    svc(p)
-                } else {
-                    p.offset == r.offset()
-                }
-        });
-        linked.get(&(r.source, r.offset())).map(|&(t, _)| t) == Some(r.target)
-            && point.is_some_and(|p| {
-                r.original
-                    == if checked {
-                        natemu_abi::pic::SVC_LINK
-                    } else {
-                        b.admitted_at(p)
-                    }
-            })
-    });
-    if !described || live.len() != linked.len() {
-        return Err(format!(
-            "{} live link records for {} linked points",
-            live.len(),
-            linked.len()
-        ));
-    }
-    // The inbound lists: each block's chain holds exactly the records naming it (checked ones on none), doubly linked.
-    let mut on_lists = 0;
-    for (n, b) in blocks.iter().enumerate() {
-        let tgt_id = record_ids[n];
-        let (mut at, mut prev) = (b.inbound, 0);
-        while at != 0 {
-            let r = records
-                .get(at as usize - 1)
-                .filter(|r| {
-                    r.target == tgt_id && r.prev_in == prev && on_lists <= records.len()
-                })
-                .ok_or_else(|| format!("block {n}'s inbound list is broken at record {}", at - 1))?;
-            (prev, at, on_lists) = (at, r.next_in, on_lists + 1);
-        }
-    }
-    for (i, r) in records.iter().enumerate() {
-        if r.target & cache::CHECKED != 0 {
-            if r.target != cache::CHECKED || (i as u64) < control.links_local {
-                return Err(format!(
-                    "checked record {i} invalid (target={:#x}, links_local={})",
-                    r.target, control.links_local
-                ));
-            }
-            continue;
-        }
-        if (i as u64) >= control.links_local {
-            return Err(format!(
-                "unchecked record {i} lies at or after links_local {}",
-                control.links_local
-            ));
-        }
-        let Some(&t_idx) = id_to_index.get(&r.target) else {
-            return Err(format!("record {i} names invalid target id {}", r.target));
-        };
-        let t = &blocks[t_idx];
-        if t.flags & cache::LOCAL_INBOUND == 0 {
-            return Err(format!(
-                "local record {i} into block at {:#x} missing LOCAL_INBOUND (flags {:#x})",
-                t.rip, t.flags
-            ));
-        }
-        if let Some(&src_idx) = id_to_index.get(&r.source) {
-            let source = &blocks[src_idx];
-            let is_stub = linked.get(&(r.source, r.offset())).is_some_and(|&(_, stub)| stub);
-            if is_stub {
-                return Err(format!(
-                    "D3 link record {i} from {:#x} enters a guard stub",
-                    source.rip
-                ));
-            }
-            if cache::region(u64::from(t.code)) != cache::region(u64::from(source.code)) {
-                return Err(format!(
-                    "D3 local record {i} crosses code regions ({:#x} -> {:#x})",
-                    source.rip, t.rip
-                ));
-            }
-            if source.flags & cache::PIC != 0 {
-                let same_frames = t.source_gpa[0] == source.source_gpa[0]
-                    && (t.source_gpa[1] == u64::MAX
-                        || t.source_gpa[1] == source.source_gpa[1]);
-                if t.flags & cache::TRANSLATION == 0 || !same_frames {
-                    return Err(format!(
-                        "D3 PIC local record {i} from {:#x} targets invalid block at {:#x} (flags {:#x})",
-                        source.rip, t.rip, t.flags
-                    ));
-                }
-            } else if t.flags & (cache::INSTANCE | cache::TRANSLATION) != 0
-                || !is_local(t, source)
-            {
-                return Err(format!(
-                    "D3 non-PIC local record {i} from {:#x} targets invalid block at {:#x} (flags {:#x})",
-                    source.rip, t.rip, t.flags
-                ));
-            }
-        }
-    }
-    let unchecked = records.iter().filter(|r| r.target & cache::CHECKED == 0).count();
-    if on_lists != unchecked {
-        return Err(format!(
-            "{on_lists} records on inbound lists, {unchecked} unchecked links"
-        ));
-    }
-    // A dead block has no link into or out of it (its death undid them): no record names one.
-    let dead = |id: u32| {
-        id_to_index
-            .get(&id)
-            .is_none_or(|&idx| blocks[idx].flags & cache::DEAD != 0)
-    };
-    if let Some(i) = records.iter().position(|r| {
-        dead(r.source) || r.target & cache::CHECKED == 0 && dead(r.target)
-    }) {
-        return Err(format!("record {i} names a dead block"));
-    }
-    // The outbound slots: each block's slot k names a live record of its point k (checked ones too) or none, and every live record
-    // is named by its source's slot.
-    let mut named = 0;
-    for (n, b) in blocks.iter().enumerate() {
-        let src_id = record_ids[n];
-        for (k, &slot) in b.out.iter().enumerate().filter(|&(_, &s)| s != 0) {
-            records
-                .get(slot as usize - 1)
-                .filter(|r| r.source == src_id && r.point() == k)
-                .ok_or_else(|| format!("block {n}'s outbound slot {k} is broken at record {}", slot - 1))?;
-            named += 1;
-        }
-    }
-    if named != live.len() {
-        return Err(format!("{named} records in outbound slots, {} live links", live.len()));
-    }
-    // S3: private L1 filter & L1_OWNERS consistency audit.
-    const FILTER_WORDS: usize = cache::L1_FILTER_BYTES / 8;
-    let l1_pages: [u64; FILTER_WORDS] = area.read_record(cache::LOOKUP_OFFSET + cache::L1_PAGES);
-    let l1_global_pages: [u64; FILTER_WORDS] =
-        area.read_record(cache::LOOKUP_OFFSET + cache::L1_GLOBAL_PAGES);
-    if control.l1_any == 0
-        && (control.l1_regions != [0; 16] || l1_pages.iter().any(|&w| w != 0))
-    {
-        return Err("S3 audit: l1_any == 0 with non-zero L1_PAGES or l1_regions".into());
-    }
-    if control.l1_global_any == 0
-        && (control.l1_global_regions != [0; 16] || l1_global_pages.iter().any(|&w| w != 0))
-    {
-        return Err("S3 audit: l1_global_any == 0 with non-zero L1_GLOBAL_PAGES or l1_global_regions".into());
-    }
-    if state.cpu.cr4 & exec::CR4_PGE == 0
-        && (control.l1_global_any != 0
-            || control.l1_global_regions != [0; 16]
-            || l1_global_pages.iter().any(|&w| w != 0))
-    {
-        return Err("S3 audit: CR4.PGE == 0 with non-empty global L1 filter".into());
-    }
-    let filter_bit = |words: &[u64; FILTER_WORDS], page: u64| -> bool {
-        let bit_idx = (page as usize) & (cache::L1_FILTER_BITS - 1);
-        (words[bit_idx / 64] >> (page % 64)) & 1 != 0
-    };
-    for t in 0..cache::L1_TABLES {
-        let listed = control.l1_listed[t] as usize;
-        if listed > cache::L1_ENTRIES {
-            return Err(format!("S3 audit: l1_listed[{t}]={listed} > {}", cache::L1_ENTRIES));
-        }
-        let mut on_list = vec![false; cache::L1_ENTRIES];
-        for k in 0..listed {
-            let slot = u32::from_le_bytes(area.read::<4>(
-                cache::LOOKUP_OFFSET + cache::L1_LISTS + 4 * (t * cache::L1_ENTRIES + k),
-            )) as usize;
-            if slot >= cache::L1_ENTRIES || on_list[slot] {
-                return Err(format!("S3 audit: invalid or duplicate L1_LISTS[{t}][{k}]={slot}"));
-            }
-            on_list[slot] = true;
-        }
-        for i in 0..cache::L1_ENTRIES {
-            let owner = u32::from_le_bytes(area.read::<4>(
-                cache::LOOKUP_OFFSET + cache::L1_OWNERS + 4 * (t * cache::L1_ENTRIES + i),
-            ));
-            if (owner & cache::L1_LISTED != 0) != on_list[i] {
-                return Err(format!("S3 audit: L1_LISTED mismatch at table {t} slot {i}"));
-            }
-            if cache::segment_slot(t, i) {
-                if owner != 0 {
-                    return Err(format!("S3 audit: segment slot ({t},{i}) has nonzero owner {owner:#x}"));
-                }
-                continue;
-            }
-            if control.l1_contexts[t] == cache::NO_CONTEXT {
-                continue;
-            }
-            let id = owner & cache::L1_ID_MASK;
-            if id == 0 {
-                if owner & (cache::L1_GLOBAL | cache::L1_LARGE) != 0 {
-                    return Err(format!("S3 audit: empty slot ({t},{i}) has flags {owner:#x}"));
-                }
-                continue;
-            }
-            let Some(&b_idx) = id_to_index.get(&id) else {
-                return Err(format!("S3 audit: L1 slot ({t},{i}) names unknown block id {id}"));
-            };
-            let b = &blocks[b_idx];
-            if b.flags & cache::DEAD != 0
-                || b.flags & cache::BLOCK_UNUSED_FLAGS != 0
-                || b.context != control.l1_contexts[t]
-            {
-                return Err(format!(
-                    "S3 audit: L1 slot ({t},{i}) block {id} invalid (flags={:#x}, ctx={:#x} vs {:#x})",
-                    b.flags, b.context, control.l1_contexts[t]
-                ));
-            }
-            let dl1: [u64; 2] =
-                area.read_record(cache::LOOKUP_OFFSET + cache::DL1 + 16 * (t * cache::L1_ENTRIES + i));
-            let body = if b.flags & cache::INSTANCE != 0 {
-                id_to_index.get(&b.shared).map(|&idx| &blocks[idx]).unwrap_or(b)
-            } else {
-                b
-            };
-            let guarded_stub = body.flags & cache::GUARDED != 0 && dl1[1] == body.guard_entry();
-            if guarded_stub {
-                if owner & cache::L1_GLOBAL != 0 {
-                    return Err(format!("S3 audit: guarded stub ({t},{i}) has L1_GLOBAL"));
-                }
-            } else {
-                if owner & cache::L1_LISTED == 0 {
-                    return Err(format!("S3 audit: unguarded slot ({t},{i}) missing L1_LISTED"));
-                }
-                let is_global = owner & cache::L1_GLOBAL != 0;
-                if is_global && state.cpu.cr4 & exec::CR4_PGE == 0 {
-                    return Err(format!("S3 audit: global L1 slot ({t},{i}) while CR4.PGE == 0"));
-                }
-                let tag = dl1[0];
-                let last = tag.wrapping_add(u64::from(b.guest_bytes).max(1) - 1);
-                let (any, bytes, regs) = if is_global {
-                    (control.l1_global_any, &l1_global_pages, &control.l1_global_regions)
-                } else {
-                    (control.l1_any, &l1_pages, &control.l1_regions)
-                };
-                if any == 0 {
-                    return Err(format!("S3 audit: filter any == 0 with active slot ({t},{i})"));
-                }
-                for page in [tag >> 12, last >> 12] {
-                    if !filter_bit(bytes, page) {
-                        return Err(format!("S3 audit: page {page:#x} missing in L1 filter for ({t},{i})"));
-                    }
-                }
-                if owner & cache::L1_LARGE != 0 {
-                    for r in [tag >> 21, last >> 21] {
-                        let w = (r % 1024 / 64) as usize;
-                        let bit = 1u64 << (r % 64);
-                        if regs[w] & bit == 0 {
-                            return Err(format!("S3 audit: large region {r:#x} missing in L1 filter for ({t},{i})"));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok((points, linked.len() as u64))
+    Ok((points, 0))
 }
 
 /// Why execution stopped.
@@ -5001,8 +4219,6 @@ pub struct Compiler {
     /// PIC study stage 2: the resident's [`cache::Control::pic`] ([`cache::PIC_USER`] by default; the program driver's
     /// [`cache::PIC_ALL`]); `NATEMU_PIC=off|user|user64|all` overrides it (`user64`: 32-bit code not shared, copied).
     pub pic: u64,
-    /// PIC study: [`cache::Control::pic_check_local`] (the program driver's code-shape runs: local links under the check).
-    pub pic_check_local: bool,
     /// How long one request may wait for the server's whole reply (the first one includes the server's start); then the
     /// server is killed and the run fails with a host error ([`COMPILE_DEADLINE`] by default).
     pub deadline: Duration,
@@ -5249,7 +4465,6 @@ impl Compiler {
             fault_around: natemu_abi::fault_around::DEFAULT_WINDOW,
             inline_gather: true,
             pic: cache::PIC_USER,
-            pic_check_local: false,
             deadline: COMPILE_DEADLINE,
             slowest: Duration::ZERO,
             shape: false,
@@ -6402,20 +5617,6 @@ pub struct Requests {
     pub interpreted: u64,
 }
 
-/// `NATEMU_LINK_CAP`: the link record area's capacity ([`cache::Control::link_cap`]), a test hook for K1's `link-full`.
-/// Unset: 0 (the resident then uses [`cache::MAX_LINKS`]); otherwise a number within
-/// [`cache::MIN_LINK_CAP`]..=[`cache::MAX_LINKS`] (an environment variable is input: nothing else reaches the resident).
-fn link_cap_from(var: Option<&str>) -> Result<u64> {
-    let Some(v) = var else { return Ok(0) };
-    match v.parse::<usize>() {
-        Ok(n) if (cache::MIN_LINK_CAP..=cache::MAX_LINKS).contains(&n) => Ok(n as u64),
-        _ => Err(format!(
-            "NATEMU_LINK_CAP={v}: {} to {}",
-            cache::MIN_LINK_CAP,
-            cache::MAX_LINKS
-        )),
-    }
-}
 /// `NATEMU_REGION_CAP`: the code bytes placed in each region of the code area ([`cache::Control::region_cap`]), a test hook
 /// for K1's `regions` (a small program then places blocks in several regions). Unset: 0 (regions are filled whole);
 /// otherwise a multiple of 16 from [`cache::MIN_REGION_CAP`] up to a region's size.
@@ -6430,15 +5631,12 @@ fn region_cap_from(var: Option<&str>) -> Result<u64> {
         )),
     }
 }
-fn validate_store_test(val: Option<&str>, store_regions: u64, stop_test: u64) -> Result<u64> {
+fn validate_store_test(val: Option<&str>, stop_test: u64) -> Result<u64> {
     match val {
         None | Some("0") => Ok(0),
         Some("1") => {
             if stop_test != 0 {
                 return Err("NATEMU_STORE_TEST=1 cannot be used together with NATEMU_STOP_TEST".into());
-            }
-            if store_regions == 0 {
-                return Err("NATEMU_STORE_TEST=1 requires store_regions >= 1 (D9 budget left 0 store regions)".into());
             }
             Ok(1)
         }
@@ -6556,6 +5754,10 @@ pub fn run(
         let [owner, trigger, layout, word] = fields.as_slice() else {
             return Err("NATEMU_GUARD_STOP_TEST needs four hexadecimal fields".into());
         };
+        // (Layouts 1 and 2 checked the private placement order, gone with the private code rows: 3 and 4 remain.)
+        if !matches!(layout, 3 | 4) {
+            return Err(format!("NATEMU_GUARD_STOP_TEST: layout {layout:x}: 3 or 4"));
+        }
         area.write_record(
             control + std::mem::offset_of!(cache::Control, guard_stop_test),
             [*owner, *trigger, *layout, *word],
@@ -6572,10 +5774,11 @@ pub fn run(
             let gen_val = u32::from_str_radix(gen_s.trim_start_matches("0x"), 16)
                 .map_err(|e| format!("NATEMU_PAGE_GEN_SEED gen {gen_s:?}: {e}"))?;
             let page = (gpa >> 12) as usize;
-            if page >= exec::MAX_GUEST_PAGES {
+            if page as u64 >= area.store.guest_pages {
                 return Err(format!("NATEMU_PAGE_GEN_SEED page {page} out of range"));
             }
-            area.write_record(cache::LOOKUP_OFFSET + cache::PAGE_GENS + 4 * page, gen_val);
+            let gens = area.store_offset + (area.store.lookup_at() + area.store.generations_offset()) as usize;
+            area.memory.write_record(gens + 4 * page, gen_val);
         }
     }
     area.write_record(control + std::mem::offset_of!(cache::Control, reuse), mode);
@@ -6630,10 +5833,6 @@ pub fn run(
         Err(_) => compiler.pic,
     };
     area.write_record(control + std::mem::offset_of!(cache::Control, pic), pic);
-    area.write_record(
-        control + std::mem::offset_of!(cache::Control, pic_check_local),
-        u64::from(compiler.pic_check_local),
-    );
     // PIC study stage 2 tests (`cache::Control::pic_test`).
     let test = match std::env::var("NATEMU_PIC_TEST").as_deref() {
         Err(_) | Ok("") => 0,
@@ -6644,7 +5843,6 @@ pub fn run(
         Ok("forge") => cache::PIC_TEST_FORGE,
         Ok("forge-noncanonical") => cache::PIC_TEST_FORGE_NONCANONICAL,
         Ok("forge-half") => cache::PIC_TEST_FORGE_HALF,
-        Ok("nolocal") => cache::PIC_TEST_NOLOCAL,
         Ok(other) => {
             return Err(format!(
                 "NATEMU_PIC_TEST={other}: and, str, body, svc, forge, forge-noncanonical or forge-half"
@@ -6675,41 +5873,6 @@ pub fn run(
         control + std::mem::offset_of!(cache::Control, reuse_fences),
         fences,
     );
-    // K1 `link-full`: a smaller link record area (`NATEMU_LINK_CAP`; unset: the full `cache::MAX_LINKS`).
-    let var = match std::env::var("NATEMU_LINK_CAP") {
-        Ok(v) => Some(v),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(e) => return Err(format!("NATEMU_LINK_CAP: {e}")),
-    };
-    let cap = link_cap_from(var.as_deref())?;
-    if let Some(v) = &var {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| eprintln!("natemu: NATEMU_LINK_CAP={v}: link record area capacity reduced (test hook)"));
-    }
-    area.write_record(control + std::mem::offset_of!(cache::Control, link_cap), cap);
-    let store_regions: u64 = area.read_record(control + std::mem::offset_of!(cache::Control, store_regions));
-    // Frame-keyed plan step 1c: every link that is not local is checked by default; `NATEMU_LINK_FORM=plain` (a debug key)
-    // makes them plain again, undone at TLB events and relinked.
-    // Step 1d: by default only links into non-global blocks are checked; `NATEMU_LINK_FORM=checked` checks every link that
-    // is not local (step 1c's form), `plain` none.
-    let link_form_var = match std::env::var("NATEMU_LINK_FORM") {
-        Ok(v) => Some(v),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(e) => return Err(format!("NATEMU_LINK_FORM: {e}")),
-    };
-    let plain = validate_link_form(link_form_var.as_deref(), store_regions)?;
-    if plain != 0 {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| eprintln!("natemu: NATEMU_LINK_FORM set: link forms changed (debug key)"));
-    }
-    area.write_record(control + std::mem::offset_of!(cache::Control, link_form_plain), plain);
-    let low_cr3_off = match std::env::var("NATEMU_LOW_CR3").as_deref() {
-        Ok("off") => 1u64,
-        Ok("on") | Ok("") | Err(std::env::VarError::NotPresent) => 0,
-        Ok(other) => return Err(format!("NATEMU_LOW_CR3={other}: on or off")),
-        Err(e) => return Err(format!("NATEMU_LOW_CR3: {e}")),
-    };
-    area.write_record(control + std::mem::offset_of!(cache::Control, low_cr3_off), low_cr3_off);
     // K1 `regions`: each region of the code area takes only so much code (`NATEMU_REGION_CAP`; unset: all of it).
     let var = match std::env::var("NATEMU_REGION_CAP") {
         Ok(v) => Some(v),
@@ -6724,7 +5887,7 @@ pub fn run(
     area.write_record(control + std::mem::offset_of!(cache::Control, region_cap), cap);
     // K1 `store`: the store's test hook (`NATEMU_STORE_TEST=1`; unset or 0: off), `Control::store_test`.
     let test = match std::env::var("NATEMU_STORE_TEST") {
-        Ok(v) => validate_store_test(Some(v.as_str()), store_regions, stop_test)?,
+        Ok(v) => validate_store_test(Some(v.as_str()), stop_test)?,
         Err(std::env::VarError::NotPresent) => 0,
         Err(e) => return Err(format!("NATEMU_STORE_TEST: {e}")),
     };
@@ -7435,20 +6598,24 @@ fn translation(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::publisher::Published;
-    #[test]
-    fn link_cap_env_is_validated() {
-        assert_eq!(link_cap_from(None), Ok(0));
-        assert_eq!(link_cap_from(Some("16384")), Ok(16384));
-        assert_eq!(
-            link_cap_from(Some(&cache::MAX_LINKS.to_string())),
-            Ok(cache::MAX_LINKS as u64)
-        );
-        let over = (cache::MAX_LINKS + 1).to_string();
-        for bad in ["", "0", "-1", "x", "4095", &over, "99999999999999999999"] {
-            assert!(link_cap_from(Some(bad)).is_err(), "{bad}");
+    /// Test scaffolding for the S1 protocol tests: a page's generation bumped (latching `gen_wrapped` when it wraps to 0).
+    fn invalidate_page_gen(gens: &[AtomicU32], gpa: u64, gen_wrapped: &mut u64) {
+        if let Some(g) = gens.get((gpa >> 12) as usize)
+            && g.fetch_add(1, SeqCst).wrapping_add(1) == 0
+        {
+            *gen_wrapped = 1;
         }
     }
+    /// Test scaffolding: a table's epoch advanced as a reclamation does (`cache::reclaim_store_stopped`), the table cleared
+    /// when the epoch reaches a multiple of `EPOCHS`.
+    fn advance_shared_epoch(table: &natemu_abi::shared::Table<'_>, epoch: &mut u64, gen_wrapped: &mut u64) {
+        *epoch = epoch.wrapping_add(1);
+        if *epoch % natemu_abi::shared::EPOCHS == 0 {
+            table.clear();
+        }
+        *gen_wrapped = 0;
+    }
+    use crate::publisher::Published;
     #[test]
     fn mapping_frames_excludes_unused_second_page() {
         assert_eq!(mapping_frames(0x1ff0, 16, [0x1000, 0x2000]), [0x1000, u64::MAX]);
@@ -7534,7 +6701,7 @@ mod tests {
             })
             .collect();
         format!(
-            "{{\"cr3_loads\":{},\"global_flushes\":{},\"invlpgs\":{},\"revalidated\":{},\"remapped\":{},\"capacity_flushes\":{},\"killed\":{},\"unvalidated\":{},\"tlb_us\":{},\"invlpg_us\":{},\"page_faults\":{},\"page_fault_us\":{},\"scanned\":{},\"memory_types\":{{{}}},\"uncached\":{{\"steps\":{},\"resident\":{}}},\"l1_switches\":{},\"l1_clears\":{},\"flushes\":{},\"flush_us\":{},\"full\":{:?},\"used\":[{},{},{}],\"peak\":{:?},\"capacity\":[{},{},{}],\"reclaims\":[{},{}],\"reuse\":{{\"copies\":{},\"refused\":{:?},\"checks\":{}}},\"slot_writes\":{},\"kept_resets\":{},\"l1_counts\":{:?},\"dispatch_misses\":0,\"systems\":{{\"kinds\":{{{}}},\"from\":{{{}}},\"chained\":{},\"declined\":{{{}}}}},\"pic\":{:?},\"pic_transitions\":{:?}}}",
+            "{{\"cr3_loads\":{},\"global_flushes\":{},\"invlpgs\":{},\"revalidated\":{},\"remapped\":{},\"capacity_flushes\":{},\"killed\":{},\"unvalidated\":{},\"tlb_us\":{},\"invlpg_us\":{},\"page_faults\":{},\"page_fault_us\":{},\"scanned\":{},\"memory_types\":{{{}}},\"uncached\":{{\"steps\":{},\"resident\":{}}},\"l1_switches\":{},\"l1_clears\":{},\"flushes\":{},\"flush_us\":{},\"full\":{:?},\"used\":[{},{}],\"peak\":{:?},\"capacity\":[{},{}],\"reuse\":{{\"copies\":{},\"refused\":{:?},\"checks\":{}}},\"slot_writes\":{},\"kept_resets\":{},\"l1_counts\":{:?},\"dispatch_misses\":0,\"systems\":{{\"kinds\":{{{}}},\"from\":{{{}}},\"chained\":{},\"declined\":{{{}}}}},\"pic\":{:?},\"pic_transitions\":{:?}}}",
             c.cr3_loads,
             c.global_flushes,
             c.invlpgs,
@@ -7556,19 +6723,11 @@ mod tests {
             c.flushes,
             ticks_ns(c.flush_ticks) / 1000,
             c.full,
-            c.code_used,
+            c.store_code_used,
             c.meta_used,
-            c.blocks,
-            [
-                c.peak[0].max(if c.store_regions != 0 { c.store_code_used } else { c.code_used }),
-                c.peak[1].max(c.meta_used),
-                c.peak[2].max(c.blocks)
-            ],
-            c.code_bytes,
+            [c.peak[0].max(c.store_code_used), c.peak[1].max(c.meta_used)],
+            c.store_regions * cache::store::REGION_CODE,
             cache::META_BYTES,
-            cache::MAX_BLOCKS,
-            c.reclaims,
-            c.reclaimed,
             c.reuse_copies,
             c.reuse_refused,
             c.reuse_checks,
@@ -7596,7 +6755,7 @@ mod tests {
             epoch: 0,
             base: 0,
             ram,
-            store: None,
+            store: cache::store::Layout::new(1, 0),
             store_offset: 0,
         };
         let offset = cache::LOOKUP_OFFSET + cache::CONTROL;
@@ -7655,7 +6814,7 @@ mod tests {
             epoch: 0,
             base: 0,
             ram,
-            store: None,
+            store: cache::store::Layout::new(1, 0),
             store_offset: 0,
         };
         let empty: serde_json::Value = serde_json::from_str(&old_k1_stats(area)).unwrap();
@@ -7670,8 +6829,8 @@ mod tests {
         for k in ["page_fault_scanned", "scanned_instances", "scanned_stale", "chain_dropped", "relisted", "ctr_el0", "barrier_epoch", "barrier_requests", "barrier_joins"] {
             assert_eq!(now.as_object_mut().unwrap().remove(k), Some(serde_json::json!(0)), "{k}");
         }
-        // (And the regions' record: no row, no fill point, no far link.)
-        assert_eq!(now.as_object_mut().unwrap().remove("regions"), Some(serde_json::json!([0, 0, 0])));
+        // (And the regions' record: no store regions, no fill point.)
+        assert_eq!(now.as_object_mut().unwrap().remove("regions"), Some(serde_json::json!([0, 0])));
         // (And the store's: no regions, the test hook's counts zero.)
         assert_eq!(now.as_object_mut().unwrap().remove("store"), Some(serde_json::json!([0, 0, 0, 0])));
         assert_eq!(empty, now);
@@ -7702,12 +6861,9 @@ mod tests {
             &mut c.l1_clears,
             &mut c.flushes,
             &mut c.flush_ticks,
-            &mut c.code_used,
+            &mut c.store_code_used,
             &mut c.meta_used,
-            &mut c.blocks,
-            &mut c.code_bytes,
-            &mut c.reclaims,
-            &mut c.reclaimed,
+            &mut c.store_regions,
             &mut c.reuse_copies,
             &mut c.reuse_checks,
             &mut c.slot_writes,
@@ -7718,7 +6874,7 @@ mod tests {
         }
         c.tails = std::array::from_fn(|_| next());
         c.full = [1, 0, 1];
-        c.peak = [u64::MAX, 0, 7];
+        c.peak = [u64::MAX, 0];
         c.reuse_refused = [1, 2, 3, 4, 5];
         c.sys_fast_declined = [9, 0, 8, 7];
         (c.memory_types[0], c.memory_types[6], c.memory_types[7]) = (3, 4, 5);
@@ -7759,7 +6915,7 @@ mod tests {
             epoch: 0,
             base: 0,
             ram,
-            store: None,
+            store: cache::store::Layout::new(1, 0),
             store_offset: 0,
         };
         assert!(
@@ -7898,7 +7054,7 @@ mod tests {
             epoch: 0,
             base: 0,
             ram,
-            store: None,
+            store: cache::store::Layout::new(1, 0),
             store_offset: 0,
         };
         let zero_json = serde_json::to_value(k1_stats(area)).unwrap();
@@ -8521,22 +7677,20 @@ mod tests {
     }
 
     #[test]
-    fn store_test_rejects_zero_store_regions_and_stop_test() {
-        let err = validate_store_test(Some("1"), 0, 0).err().unwrap();
-        assert!(err.contains("store_regions >= 1"), "{err}");
-        let err = validate_store_test(Some("1"), 2, cache::STOP_TEST_TAIL).err().unwrap();
+    fn store_test_rejects_stop_test() {
+        let err = validate_store_test(Some("1"), cache::STOP_TEST_TAIL).err().unwrap();
         assert!(err.contains("NATEMU_STOP_TEST"), "{err}");
-        assert_eq!(validate_store_test(Some("1"), 1, 0).unwrap(), 1);
-        assert_eq!(validate_store_test(Some("0"), 0, cache::STOP_TEST_TAIL).unwrap(), 0);
-        assert_eq!(validate_store_test(None, 0, cache::STOP_TEST_TAIL).unwrap(), 0);
+        assert_eq!(validate_store_test(Some("1"), 0).unwrap(), 1);
+        assert_eq!(validate_store_test(Some("0"), cache::STOP_TEST_TAIL).unwrap(), 0);
+        assert_eq!(validate_store_test(None, cache::STOP_TEST_TAIL).unwrap(), 0);
     }
 
     #[test]
     fn shared_mode_rejects_mismatched_abi_version() {
-        assert_eq!(exec::MODE, 41);
+        assert_eq!(exec::MODE, 42);
         assert!(!exec::mode_accepted(38));
-        assert!(!exec::mode_accepted(40));
-        assert!(!exec::mode_accepted(42));
+        assert!(!exec::mode_accepted(41));
+        assert!(!exec::mode_accepted(43));
         assert!(!exec::mode_accepted(0));
         assert!(exec::mode_accepted(exec::MODE));
     }
@@ -8566,7 +7720,7 @@ mod tests {
     fn shared_table_template_and_translation_coexist() {
         use super::runtime_cache_s1::{
             ExecuteStep, Mapped, MappedPage, PublishOutcome, execute_match, find_executable,
-            find_template, invalidate_page_gen, mark_block_dead, publish_probe, publish_record,
+            find_template, mark_block_dead, publish_probe, publish_record,
             shared_at_ok, template_match,
         };
         use natemu_abi::shared::{Probe, Table};
@@ -9258,8 +8412,8 @@ mod tests {
     #[test]
     fn publish_readiness_and_generation_protocol() {
         use super::runtime_cache_s1::{
-            Mapped, MappedPage, PublishOutcome, advance_shared_epoch, drain_pending_with_rollover,
-            find_executable, find_template, gens_live_in, invalidate_page_gen, mark_block_dead,
+            Mapped, MappedPage, PublishOutcome, drain_pending_with_rollover,
+            find_executable, find_template, gens_live_in, mark_block_dead,
             publish_record, state_acquire,
         };
         use natemu_abi::shared::{EPOCHS, Table};
@@ -12520,7 +11674,8 @@ mod tests {
             (Some(1), 1, 2, None, None),
             (Some(16 * 126), 16, 2, None, None),
             (None, auto_regions, 2, None, None),
-            (None, 0, 1, parse_answer_cache_mb("17592186044416"), Some(usize::MAX)),
+            // (Nothing fits beside that answer cap: the smallest store, over budget.)
+            (None, 1, 1, parse_answer_cache_mb("17592186044416"), Some(usize::MAX)),
             (Some(252), 2, 1, parse_answer_cache_mb("17592186044416"), Some(usize::MAX)),
         ] {
             let b = prepare_at_alias_with_answer_mb(resident, cache::CODE_BYTES, n, ram, exec::GUEST_STATE_SLOT.start, false, &[], shadow::POOL_MAX_PAGES, mib, ans_mb).unwrap();
@@ -12528,29 +11683,7 @@ mod tests {
                 assert_eq!(b.answer_cap(), exp);
             }
             assert_eq!(b.store_offset, n * b.stride);
-            if regions == 0 {
-                assert!(b.store.is_none());
-                assert!(b.store_offset + exec::ram_end(ram as u64) as usize <= b.memory.1, "before guest RAM");
-                for v in 0..n {
-                    let base = v * b.stride;
-                    let c: cache::Control = b.vcpu(v).read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
-                    assert_eq!(c.store_regions, 0);
-                    assert_eq!(c.away, 1);
-                    assert_eq!((c.shadow_generation, c.barrier_epoch, c.barrier_requests, c.barrier_joins), (0, 0, 0, 0));
-                    let word = |offset: usize| u64::from_le_bytes(b.memory.read::<8>(base + offset));
-                    for at in (0..st::ROW_BYTES).step_by(cache::BLOCK) {
-                        assert_eq!(word(0x12000 + 8 * (1 + ((st::CODE_VA + at - PRIVATE) / GIB) as usize)), 0);
-                        assert_eq!(word(0x12000 + 8 * (1 + ((st::CODE_WRITE_VA + at - PRIVATE) / GIB) as usize)), 0);
-                    }
-                    for (va, max) in [(st::RECORDS_VA, st::RECORDS_MAX), (st::LOOKUP_VA, st::LOOKUP_MAX)] {
-                        for o in (0..max).step_by(cache::BLOCK) {
-                            assert_eq!(word(0x12000 + 8 * (1 + ((va + o - PRIVATE) / GIB) as usize)), 0);
-                        }
-                    }
-                }
-                continue;
-            }
-            let l = b.store.unwrap();
+            let l = b.store;
             assert_eq!((l.regions, l, b.store_offset), (regions, st::Layout::new(regions, 4 << 30), n * b.stride));
             assert!(b.store_offset + l.backing_bytes() as usize + exec::ram_end(ram as u64) as usize <= b.memory.1, "before guest RAM");
             let h: st::Header = b.memory.read_record(b.store_offset + l.lookup_at() as usize);
@@ -12625,153 +11758,61 @@ mod tests {
         }
         std::fs::remove_file(&path).ok();
     }
-    /// S4a perf plan (1): with the store each vCPU's private row is its head alone (one mapping block); with the store
-    /// forced off it is the whole code area, and the answer cap is the store-off budget's (`cache::store::budget_off`).
+    /// S4a perf plan (1): each vCPU's private code row is its head alone, one mapping block, at both aliases (EL0
+    /// execute-only and EL1 read/write) in the first table of each, and nothing else of the row is mapped. Whatever
+    /// code a launch asks for sizes the store, never the private row; more than the largest store holds is refused.
     #[test]
-    fn the_store_replaces_the_private_code_rows() {
+    fn the_private_row_is_the_head_alone() {
+        const GIB: usize = 1 << 30;
         let path = std::env::temp_dir().join(format!("natemu-store-rows-{}.elf", std::process::id()));
         std::fs::write(&path, crate::memory::tests::resident_elf(&[(crate::PRIVATE, 4)])).unwrap();
         let resident = path.to_str().unwrap();
-        let (code, n, ram) = (cache::CODE_BYTES_MAX - cache::HEAD_BYTES, 2, 64 << 20);
-        let at = |off: Option<bool>, mib: Option<usize>| {
-            prepare_at_alias_with_store(
-                resident,
-                code,
-                n,
-                ram,
-                exec::GUEST_STATE_SLOT.start,
-                false,
-                &[],
-                shadow::POOL_MAX_PAGES,
-                mib,
-                Some(1 << 30),
-                off,
-            )
-            .unwrap()
-        };
-        let on = at(None, Some(126));
-        assert_eq!(on.store.map(|l| l.regions), Some(1));
-        assert_eq!(on.stride, exec::BACKING_BYTES + cache::backing_bytes(cache::HEAD_BYTES as u64));
-        assert_eq!(on.stride, exec::BACKING_BYTES + cache::BLOCK, "the head's one mapping block");
-        for v in 0..n {
-            let c: cache::Control = on.vcpu(v).read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
-            assert_eq!((c.code_bytes, c.store_regions), (cache::HEAD_BYTES as u64, 1));
-        }
-        let off = at(Some(true), Some(126));
-        assert!(off.store.is_none());
-        assert_eq!(off.stride, exec::BACKING_BYTES + cache::backing_bytes(cache::row_end(code)));
-        // A forced store off charges the full private rows before the answer cap (review P1.2): find vCPUs enough that
-        // the full rows leave no room while a store's head-only rows still leave the desired cap, then the forced-off
-        // cap must be `budget_off`'s, below the store budget's.
-        let host = host_memory();
-        let big_ram = ((host / 2) as usize).min(exec::MAX_GUEST_RAM_BYTES) & !(cache::BLOCK - 1);
-        let big_code = cache::CODE_CAPACITY_MAX;
-        let (desired, min_ans) = answer_cap_bounds(host, Some(big_ram as u64), None);
-        let shadow = shadow::POOL_MAX_PAGES as u64;
-        let case = (1..=cache::MAX_VCPUS).find_map(|v| {
-            let off = cache::store::budget_off(big_ram as u64, host, v as u64, big_code as u64, shadow, 0, desired, min_ans);
-            let on = cache::store::budget_for_regions(1, big_ram as u64, host, v as u64, big_code as u64, shadow, 0, desired, min_ans);
-            (off.answer_cap < on.answer_cap).then_some((v, off.answer_cap))
-        });
-        let Some((v, expect)) = case else {
-            panic!("no vCPU count separates the store-off and store budgets' answer caps on a {host}-byte host");
-        };
-        let forced = prepare_at_alias_with_store(
-            resident,
-            big_code,
-            v,
-            big_ram,
-            exec::GUEST_STATE_SLOT.start,
-            false,
-            &[],
-            shadow::POOL_MAX_PAGES,
-            Some(126),
-            None,
-            Some(true),
-        )
-        .unwrap();
-        assert!(forced.store.is_none());
-        assert_eq!(forced.answer_cap() as u64, expect, "{v} vCPUs");
-        std::fs::remove_file(&path).ok();
-    }
-    #[test]
-    fn the_code_area_is_a_row_of_regions_behind_head_aliases() {
-        const GIB: usize = 1 << 30;
-        let path = std::env::temp_dir().join(format!("natemu-regions-{}.elf", std::process::id()));
-        std::fs::write(&path, crate::memory::tests::resident_elf(&[(crate::PRIVATE, 4)])).unwrap();
-        let resident = path.to_str().unwrap();
-        let (first, each) = (cache::CODE_BYTES_MAX - cache::HEAD_BYTES, (cache::REGION_BYTES - cache::REGION_HEAD) as usize);
-        let e = prepare(resident, cache::CODE_CAPACITY_MAX + 1, 1, 4 << 20).err().unwrap();
+        let most = (cache::store::MAX_REGIONS * cache::store::REGION_CODE) as usize;
+        let e = prepare(resident, most + 1, 1, 4 << 20).err().unwrap();
         assert!(e.contains("code cache"), "{e}");
-        for (code, regions, n) in [
-            (cache::CODE_BYTES, 1, 2),
-            (first, 1, 1),
-            (first + 1, 2, 2),
-            (first + each + (3 << 20), 3, 2),
-            (first + 8 * each, 9, 1),
-            (cache::CODE_CAPACITY_MAX, cache::MAX_REGIONS as u64, 1),
-        ] {
-            // (Store off: the private row is the whole code area. With the store it is the head alone, below.)
-            let b = prepare_at_alias_with_store(
+        for (code, n) in [(cache::CODE_BYTES, 2), (cache::CODE_BYTES_MAX - cache::HEAD_BYTES, 1), (most, 1)] {
+            let b = prepare_at_alias_with_answer_mb(
                 resident,
                 code,
                 n,
-                4 << 20,
+                64 << 20,
                 exec::GUEST_STATE_SLOT.start,
                 false,
                 &[],
                 shadow::POOL_MAX_PAGES,
                 None,
-                None,
-                Some(true),
+                Some(1 << 30),
             )
             .unwrap();
-            let end = cache::row_end(code);
-            assert_eq!(cache::regions(end), regions);
-            assert_eq!(b.stride, exec::BACKING_BYTES + cache::backing_bytes(end));
-            if regions == 1 {
-                assert_eq!((end, b.stride), ((cache::HEAD_BYTES + code) as u64, exec::BACKING_BYTES + (cache::HEAD_BYTES + code).next_multiple_of(cache::BLOCK)));
-            }
-            let mapped = (end as usize).next_multiple_of(cache::BLOCK);
+            assert_eq!(b.stride, exec::BACKING_BYTES + cache::PRIVATE_CODE_BYTES, "the head's one mapping block");
+            assert!(b.store.regions >= 1);
             for v in 0..n {
                 let base = v * b.stride;
                 let c: cache::Control = b.vcpu(v).read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
-                assert_eq!(c.code_bytes, end);
+                assert_eq!(c.store_regions, b.store.regions);
                 let word = |offset: usize| u64::from_le_bytes(b.memory.read::<8>(base + offset));
-                let mut targets = std::collections::HashSet::new();
                 for (write, va) in [(false, cache::CODE_VA), (true, cache::CODE_WRITE_VA)] {
                     for g in 0..cache::ROW_GIBS {
-                        // The window's level-1 table: entry 1 + g maps PRIVATE + g GiB.
                         let l1 = word(0x12000 + 8 * (1 + (va - PRIVATE) as usize / GIB + g));
                         let table = cache::region_table(write, g);
-                        if g * GIB >= mapped {
-                            assert_eq!(l1, 0, "no table past the row");
+                        if g != 0 {
+                            assert_eq!(l1, 0, "no table past the head");
                             continue;
                         }
                         assert_eq!(l1, crate::IPA + (base + table) as u64 + 3, "a table of the vCPU's own block");
                         for i in 0..512 {
-                            let (at, d) = (g * GIB + i * cache::BLOCK, word(table + i * 8));
-                            if at >= mapped {
-                                assert_eq!(d, 0, "{at:#x}: past the row's end");
+                            let d = word(table + i * 8);
+                            if i != 0 {
+                                assert_eq!(d, 0, "block {i}: past the head");
                                 continue;
                             }
-                            assert_eq!(d & 3, 1, "a block descriptor");
-                            assert_eq!(d >> 10 & 3, 3, "accessed, not global");
+                            assert_eq!((d & 3, d >> 10 & 3), (1, 3), "a block descriptor, accessed, not global");
                             let rights = if write { (3, 0) } else { (1, 2) };
                             assert_eq!((d >> 53 & 3, d >> 6 & 3), rights, "EL1 read/write never executable, or EL0 execute-only");
-                            let target = (d & 0x0000_ffff_ffe0_0000) as usize - crate::IPA as usize - base;
-                            let (r, x) = (at / cache::REGION_BYTES as usize, at % cache::REGION_BYTES as usize);
-                            if x == 0 {
-                                assert_eq!(target, cache::CODE_OFFSET, "region {r} begins with the head");
-                            } else {
-                                assert_eq!(target, cache::CODE_OFFSET + r * each + x, "region {r}'s own code");
-                                assert!(target + cache::BLOCK <= b.stride, "inside the vCPU's block");
-                                assert!(targets.insert((write, target)), "{at:#x}: backed twice");
-                            }
+                            assert_eq!((d & 0x0000_ffff_ffe0_0000) as usize - crate::IPA as usize - base, cache::CODE_OFFSET);
                         }
                     }
                 }
-                assert_eq!(targets.len(), 2 * (mapped / cache::BLOCK - regions as usize));
             }
         }
         std::fs::remove_file(&path).unwrap();
@@ -12881,7 +11922,7 @@ mod tests {
             let b = prepare_with_pool(resident, cache::CODE_BYTES, 2, ram, pool).unwrap();
             let span = if pool { cache::POOL_BYTES } else { 0 };
             // (After the two vCPUs' blocks and the store.)
-            let pool_offset = 2 * b.stride + b.store.map_or(0, |l| l.backing_bytes() as usize);
+            let pool_offset = 2 * b.stride + b.store.backing_bytes() as usize;
             let ram_offset = pool_offset + span;
             assert_eq!(b.memory.1, ram_offset + exec::ram_end(ram as u64) as usize);
             // Guest RAM's alias starts at the end of the span, whatever is before it.
@@ -13286,7 +12327,7 @@ mod tests {
             epoch: 0,
             base: 0,
             ram: unsafe { GuestRam::new(0, 0, memory.0 as u64) },
-            store: None,
+            store: cache::store::Layout::new(1, 0),
             store_offset: 0,
         };
         let fetched = cache::LOOKUP_OFFSET + cache::CONTROL + std::mem::offset_of!(cache::Control, fetched);
@@ -13325,7 +12366,7 @@ mod tests {
             epoch: 0,
             base: 0,
             ram,
-            store: None,
+            store: cache::store::Layout::new(1, 0),
             store_offset: 0,
         };
         let fetched = cache::LOOKUP_OFFSET + cache::CONTROL + std::mem::offset_of!(cache::Control, fetched);
@@ -13382,7 +12423,7 @@ mod tests {
             epoch: 0,
             base: 0,
             ram,
-            store: None,
+            store: cache::store::Layout::new(1, 0),
             store_offset: 0,
         };
         let mut code = vec![0x48, 0x01, 0xd8, 0xc3];
@@ -13508,7 +12549,7 @@ mod tests {
                 .unwrap();
             let span = if pool { cache::POOL_BYTES } else { 0 };
             // (The store lies between the vCPU's block and the pool.)
-            let ram_offset = b.stride + b.store.map_or(0, |l| l.backing_bytes() as usize) + span;
+            let ram_offset = b.stride + b.store.backing_bytes() as usize + span;
             assert_eq!(b.memory.1, ram_offset + exec::ram_end(ram as u64) as usize);
             // The high alias's first block: the third GiB table is RAM's low part, the high part starts 4 GiB up.
             let high = (exec::GUEST_RAM_VA - PRIVATE + exec::HIGH_RAM_START) as usize;
@@ -13884,7 +12925,7 @@ mod tests {
             epoch: 0,
             base: 0,
             ram,
-            store: None,
+            store: cache::store::Layout::new(1, 0),
             store_offset: 0,
         };
         let mut s = State::new(
@@ -14010,43 +13051,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_link_form_rejects_plain_unconditionally() {
-        assert_eq!(validate_link_form(None, 0), Ok(0));
-        assert_eq!(validate_link_form(Some(""), 2), Ok(0));
-        assert_eq!(validate_link_form(Some("checked"), 0), Ok(2));
-        assert_eq!(validate_link_form(Some("checked"), 2), Ok(2));
-        for regions in [0, 1] {
-            let err = validate_link_form(Some("plain"), regions).unwrap_err();
-            assert!(err.contains("retired in S3"), "regions={regions}: {err}");
-        }
-        assert!(validate_link_form(Some("bogus"), 0).is_err());
-    }
-
-    #[test]
-    fn store_off_hook_disables_store_layout() {
-        assert_eq!(store_off_from(None), Ok(false));
-        assert_eq!(store_off_from(Some("")), Ok(false));
-        assert_eq!(store_off_from(Some("0")), Ok(false));
-        assert_eq!(store_off_from(Some("1")), Ok(true));
-        assert!(store_off_from(Some("2")).is_err());
-
-        let (off_layout, cap_off) = store_layout_with_off(
-            256 << 20,
-            1,
-            cache::CODE_BYTES,
-            shadow::POOL_MAX_PAGES,
-            natemu_abi::pool::PRODUCTION.mapped_bytes(),
-            Some(32),
-            None,
-            true,
-        )
-        .unwrap();
-        assert!(off_layout.is_none());
-        assert!(cap_off > 0);
-    }
-
-    #[test]
-    fn checked_slot_valid_and_check_links_d3_audit() {
+    fn checked_slot_valid_names_only_the_contexts_slot() {
         let mut slot_contexts = [cache::NO_CONTEXT; cache::DISPATCH_SLOTS];
         slot_contexts[1] = 3;
         slot_contexts[2] = 7;
@@ -14064,184 +13069,6 @@ mod tests {
             3
         ));
 
-        let code_end = cache::row_end(cache::CODE_BYTES);
-        let memory = Memory::with_size(exec::BACKING_BYTES + cache::backing_bytes(code_end)).unwrap();
-        let area = Area {
-            memory: &memory,
-            vcpu: 0,
-            vcpus: 1,
-            epoch: 0,
-            base: 0,
-            ram: unsafe { GuestRam::new(0, 0, 0) },
-            store: None,
-            store_offset: 0,
-        };
-        let mut control: cache::Control = unsafe { core::mem::zeroed() };
-        control.code_bytes = code_end;
-        control.store_regions = 1;
-        control.blocks = 2;
-        control.epoch = 1;
-        control.slot_contexts = slot_contexts;
-        control.guest_state_va = exec::GUEST_STATE_SLOT.start;
-
-        let b_branch = |from: u64, to: u64| -> u32 {
-            0x1400_0000 | ((((to.wrapping_sub(from) as i64) >> 2) as u32) & 0x03ff_ffff)
-        };
-        let meta0 = cache::FIRST_RECORD_OFFSET as u32;
-        let meta1 = meta0 + 1024;
-        let id0 = meta0 >> 4;
-        let id1 = meta1 >> 4;
-        let code0 = cache::HEAD_BYTES as u32;
-        let code1 = code0 + 0x200;
-
-        let mut b0 = test_block(0x1000, 0x1_0000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
-        b0.code = code0;
-        b0.code_size = 32;
-        b0.links[0] = exec::LinkPoint {
-            offset: 8,
-            target: 0x2000,
-            word: 0xd280_0000,
-        };
-        b0.out[0] = 1;
-
-        let mut b1 = test_block(0x2000, 0x2_0000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
-        b1.code = code1;
-        b1.code_size = 16;
-
-        area.write_record(cache::LOOKUP_OFFSET + cache::INDEX, meta0);
-        area.write_record(cache::LOOKUP_OFFSET + cache::INDEX + 4, meta1);
-
-        for i in 0..exec::probe::THUNKS as u32 {
-            let at = exec::probe::offset(i);
-            for (k, &w) in exec::probe::words(i).iter().enumerate() {
-                area.write_record(cache::code_at(at + 4 * k as u64), w);
-            }
-        }
-        let svc_off = u64::from(code0) + 12;
-        area.write_record(cache::code_at(u64::from(code0) + 8), 0xd280_0000u32);
-        area.write_record(cache::code_at(svc_off), b_branch(svc_off, slot1));
-
-        // 1) Valid D3 checked link targeting active slot 1 for context 3 succeeds.
-        control.links = 1;
-        control.links_local = 0;
-        area.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, control);
-        area.write_record(cache::META_OFFSET + meta0 as usize, b0);
-        area.write_record(cache::META_OFFSET + meta1 as usize, b1);
-        area.write_record(
-            cache::LINKS_OFFSET,
-            cache::LinkRecord {
-                source: id0,
-                offset_point: cache::LinkRecord::pack(12, 0),
-                original: natemu_abi::pic::SVC_LINK,
-                target: cache::CHECKED,
-                prev_in: 0,
-                next_in: 0,
-            },
-        );
-        assert_eq!(check_links(area), Ok((1, 1)));
-
-        // 2) Wrong-context slot 2 must fail D3 audit.
-        area.write_record(cache::code_at(svc_off), b_branch(svc_off, slot2));
-        assert!(check_links(area).is_err());
-
-        // 3) Interior offset inside slot 1 must fail D3 audit.
-        area.write_record(cache::code_at(svc_off), b_branch(svc_off, slot1 + 4));
-        assert!(check_links(area).is_err());
-
-        // 4) Valid same-page local link under D3 succeeds (with proper inbound & outbound links).
-        area.write_record(cache::code_at(svc_off), natemu_abi::pic::SVC_LINK);
-        b0.rip = 0x2000;
-        b0.source_gpa = [0x2_0000, u64::MAX];
-        b0.links[0].target = 0x2080;
-        b0.out[0] = 1;
-        b1.rip = 0x2080;
-        b1.source_gpa = [0x2_0000, u64::MAX];
-        b1.flags = cache::LOCAL_INBOUND;
-        b1.inbound = 1;
-        control.links = 1;
-        control.links_local = 1;
-        area.write_record(
-            cache::code_at(u64::from(code0) + 8),
-            b_branch(u64::from(code0) + 8, b1.entry() - cache::CODE_VA),
-        );
-        area.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, control);
-        area.write_record(cache::META_OFFSET + meta0 as usize, b0);
-        area.write_record(cache::META_OFFSET + meta1 as usize, b1);
-        area.write_record(
-            cache::LINKS_OFFSET,
-            cache::LinkRecord {
-                source: id0,
-                offset_point: cache::LinkRecord::pack(8, 0),
-                original: 0xd280_0000,
-                target: id1,
-                prev_in: 0,
-                next_in: 0,
-            },
-        );
-        assert_eq!(check_links(area), Ok((1, 1)));
-
-        // 5) Forged non-local body link fails D3 audit unconditionally (`store_regions == 1` and `== 0`).
-        b1.rip = 0x3000;
-        b1.source_gpa = [0x3_0000, u64::MAX];
-        b0.links[0].target = 0x3000;
-        area.write_record(cache::META_OFFSET + meta0 as usize, b0);
-        area.write_record(cache::META_OFFSET + meta1 as usize, b1);
-        let d3_body_err = check_links(area).unwrap_err();
-        assert!(
-            d3_body_err.contains("D3 non-PIC local record") && d3_body_err.contains("targets invalid block"),
-            "{d3_body_err}"
-        );
-        control.store_regions = 0;
-        area.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, control);
-        let zero_store_d3_err = check_links(area).unwrap_err();
-        assert!(
-            zero_store_d3_err.contains("D3 non-PIC local record") && zero_store_d3_err.contains("targets invalid block"),
-            "{zero_store_d3_err}"
-        );
-        control.store_regions = 1;
-        area.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, control);
-
-        // 6) Forged guard stub link under D3 fails audit with explicit guard-stub error.
-        b1.flags = cache::GUARDED | cache::LOCAL_INBOUND;
-        let stub_at = u64::from(b1.code) - u64::from(cache::GUARD_LEAD);
-        let words = cache::guard_words(
-            stub_at,
-            b1.entry() - cache::CODE_VA,
-            b1.rip,
-            b1.source_gpa[0],
-            control.guest_state_va,
-        );
-        for (k, &w) in words.iter().enumerate() {
-            area.write_record(cache::code_at(stub_at + 4 * k as u64), w);
-        }
-        area.write_record(
-            cache::code_at(u64::from(code0) + 8),
-            b_branch(u64::from(code0) + 8, b1.guard_entry() - cache::CODE_VA),
-        );
-        area.write_record(cache::META_OFFSET + meta1 as usize, b1);
-        let stub_err = check_links(area).unwrap_err();
-        assert!(
-            stub_err.contains("enters a guard stub"),
-            "{stub_err}"
-        );
-
-        // 7) S3 L1 filter audit rejects dirty L1_GLOBAL_PAGES when CR4.PGE == 0.
-        b0.rip = 0x2000;
-        b0.source_gpa = [0x2_0000, u64::MAX];
-        b0.links[0].target = 0x2080;
-        b1.rip = 0x2080;
-        b1.source_gpa = [0x2_0000, u64::MAX];
-        b1.flags = cache::LOCAL_INBOUND;
-        area.write_record(
-            cache::code_at(u64::from(code0) + 8),
-            b_branch(u64::from(code0) + 8, b1.entry() - cache::CODE_VA),
-        );
-        area.write_record(cache::META_OFFSET + meta0 as usize, b0);
-        area.write_record(cache::META_OFFSET + meta1 as usize, b1);
-        control.l1_global_any = 1;
-        area.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, control);
-        let pge_err = check_links(area).unwrap_err();
-        assert!(pge_err.contains("CR4.PGE == 0"), "{pge_err}");
     }
 
     #[test]
@@ -14322,56 +13149,7 @@ mod tests {
     }
 
     #[test]
-    fn page_gen_rollover_skips_link_check_and_flushes() {
-        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Acquire, SeqCst}};
-        use natemu_abi::shared::Table;
-        use super::runtime_cache_s1::{
-            advance_shared_epoch, drain_pending_with_rollover, gens_live_in,
-            invalidate_page_gen, should_check_no_dead_links,
-        };
-
-        let page_a = 10usize;
-        let page_b = 20usize;
-        let gens: Vec<AtomicU32> = (0..32).map(|_| AtomicU32::new(1)).collect();
-        gens[page_a].store(u32::MAX, SeqCst);
-
-        let block_b = test_block(
-            0x2000,
-            (page_b as u64) << 12,
-            u64::MAX,
-            3,
-            0,
-            [1, 0],
-            cache::BLOCK_READY,
-        );
-        let mut gen_wrapped = 0u64;
-        assert!(gens_live_in(&gens, &block_b, gen_wrapped));
-        assert!(should_check_no_dead_links(true, gen_wrapped));
-
-        // Invalidating page A wraps PAGE_GENS[page_a] to 0 and latches gen_wrapped = 1.
-        invalidate_page_gen(&gens, (page_a as u64) << 12, &mut gen_wrapped);
-        assert_eq!(gens[page_a].load(Acquire), 0);
-        assert_eq!(gen_wrapped, 1);
-
-        // Before finish_invalidations -> flush(s), block_b fails gens_live_in, so cut_with must
-        // skip check_no_dead_links until flush clears all links and resets gen_wrapped.
-        assert!(!gens_live_in(&gens, &block_b, gen_wrapped));
-        assert!(!should_check_no_dead_links(true, gen_wrapped));
-
-        let pending = drain_pending_with_rollover(cache::PAGES, gen_wrapped);
-        assert_ne!(pending & cache::FLUSH, 0);
-
-        let slots: Vec<AtomicU64> = (0..64).map(|_| AtomicU64::new(0)).collect();
-        let table = Table { slots: &slots, epoch: 1, window: 64 };
-        let mut shared_epoch = 1u64;
-        advance_shared_epoch(&table, &mut shared_epoch, &mut gen_wrapped);
-        assert_eq!(shared_epoch, 2);
-        assert_eq!(gen_wrapped, 0);
-        assert!(should_check_no_dead_links(true, gen_wrapped));
-    }
-
-    #[test]
-    fn host_flush_uses_barrier_with_store_and_falls_back_without_store() {
+    fn host_flush_uses_the_store_barrier() {
         let path = std::env::temp_dir().join(format!("natemu-test-resident-{}.elf", std::process::id()));
         struct Remove(std::path::PathBuf);
         impl Drop for Remove {
@@ -14397,8 +13175,8 @@ mod tests {
         let _cleanup = Remove(path.clone());
         let resident = path.to_str().unwrap();
         let ram = cache::BLOCK;
-        // Positive store (`store_regions >= 1`): `host_flush` advances `Header::request` and `Header::released`
-        // without setting `Record[v].FLUSH`, while keeping `Header::away = [1; MAX_VCPUS]`.
+        // `host_flush` advances `Header::request` and `Header::released` without setting `Record[v].FLUSH`, while keeping
+        // `Header::away = [1; MAX_VCPUS]`.
         let with_store = prepare_at_alias_with_answer_mb(
             resident,
             cache::CODE_BYTES,
@@ -14412,9 +13190,8 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(with_store.store.is_some());
-        let store_layout = with_store.store.unwrap();
-        let hdr_off = with_store.store_header_offset().unwrap();
+        let store_layout = with_store.store;
+        let hdr_off = with_store.store_header_offset();
         let hdr0: cache::store::Header = with_store.memory.read_record(hdr_off);
         assert_eq!(hdr0.epoch, 1);
         assert_eq!(hdr0.code_limit, store_layout.code_bytes());
@@ -14423,12 +13200,12 @@ mod tests {
         assert_eq!(hdr0.l2_limit, hdr0.l2_slots / 2);
         assert_eq!(hdr0.l2_window, hdr0.l2_slots);
         assert_eq!(hdr0.region_chunk_cap, cache::store::CHUNKS_PER_REGION);
-        let (req0, rel0, ack0, away0) = with_store.store_barrier_snapshot().unwrap();
+        let (req0, rel0, ack0, away0) = with_store.store_barrier_snapshot();
         assert_eq!((req0, rel0), (0, 0));
         assert_eq!(ack0, [0; cache::MAX_VCPUS]);
         assert_eq!(away0, [1; cache::MAX_VCPUS]);
         with_store.host_flush();
-        let (req1, rel1, _, _) = with_store.store_barrier_snapshot().unwrap();
+        let (req1, rel1, _, _) = with_store.store_barrier_snapshot();
         assert_eq!((req1, rel1), (1, 1));
         let hdr1: cache::store::Header = with_store.memory.read_record(hdr_off);
         assert_eq!(hdr1.epoch, 2);
@@ -14462,109 +13239,6 @@ mod tests {
         assert_eq!(with_store.memory.read_record::<u32>(gen0_off), 0);
         let ct0_after: cache::store::ChunkTable = with_store.memory.read_record(ct0_off);
         assert_eq!((ct0_after.epoch, ct0_after.count), (0, 0));
-
-        // Zero-store (`store_regions == 0` via budget fallback): `host_flush` falls back to `Record[v].FLUSH`
-        // without any store mapping (`store_barrier_snapshot() == None`).
-        let no_store = prepare_at_alias_with_answer_mb(
-            resident,
-            cache::CODE_BYTES,
-            2,
-            ram,
-            exec::GUEST_STATE_SLOT.start,
-            false,
-            &[],
-            shadow::POOL_MAX_PAGES,
-            None,
-            parse_answer_cache_mb("17592186044416"),
-        )
-        .unwrap();
-        assert!(no_store.store.is_none());
-        assert!(no_store.store_barrier_snapshot().is_none());
-        no_store.host_flush();
-        for v in 0..2 {
-            assert_ne!(record_word(&no_store.memory, v, None).load(SeqCst) & cache::FLUSH, 0);
-            let c: cache::Control = no_store.vcpu(v).read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
-            assert_eq!((c.store_regions, c.away), (0, 1));
-        }
-    }
-
-    /// S4a perf plan (2): owner-salted L2 keys. Four owners' copies of one block: each owner's find returns its own
-    /// copy without reading a peer's record (no peer skipped). A peer's record seeded at an owner's salted home slot with
-    /// its tag (a forced collision) is refused by the owner checks: the owner's find misses, its publication is placed
-    /// (not an adoption of the peer's) and its next find hits its own record. The zero-store key is unsalted.
-    #[test]
-    fn owner_salted_l2_keys() {
-        use super::runtime_cache_s1::{Mapped, PublishOutcome, find_executable_owned, publish_record_capped, store_key};
-        use natemu_abi::shared::{Probe, Published, Table};
-        use std::cell::UnsafeCell;
-        let (rip, gpa0, context) = (0x0000_0000_1000_0040u64, 5u64 << 12, 3u64);
-        assert_eq!(store_key(gpa0, rip, context, None), natemu_abi::fkeys::hash(gpa0, rip, context));
-        let gens: Vec<AtomicU32> = (0..64).map(|_| AtomicU32::new(1)).collect();
-        // Ids 1..=4: owners 0..=3; id 5: owner 0's copy seeded at owner 1's key; id 6: owner 1's own copy.
-        let owners = [0u32, 0, 1, 2, 3, 0, 1];
-        let blocks: Vec<UnsafeCell<cache::Block>> = owners
-            .iter()
-            .map(|&o| {
-                let mut b = test_block(rip, gpa0, u64::MAX, context, 0, [1, 0], cache::BLOCK_UNREADY);
-                b.owner = o;
-                UnsafeCell::new(b)
-            })
-            .collect();
-        let by_id = |id: u32| unsafe { &*blocks[id as usize].get() };
-        let ptr_by_id = |id: u32| blocks[id as usize].get();
-        let publish = |table: &Table<'_>, id: u32| {
-            publish_record_capped(
-                table,
-                by_id,
-                ptr_by_id,
-                &gens,
-                &|| 0,
-                id,
-                1,
-                1,
-                Some(owners[id as usize]),
-                None,
-                |_| true,
-                || true,
-                || 1,
-                || {},
-                |_| {},
-                |_| {},
-            )
-        };
-        let find = |table: &Table<'_>, owner: u32| {
-            let mut skipped = 0u64;
-            let (found, _) = find_executable_owned(
-                table,
-                by_id,
-                rip,
-                gpa0,
-                context,
-                &gens,
-                &|| 0,
-                Some(owner),
-                &mut skipped,
-                &mut |_| Mapped::Yes(0),
-            )
-            .unwrap();
-            (found.map(|(id, _)| id), skipped)
-        };
-        let slots: Vec<AtomicU64> = (0..1024).map(|_| AtomicU64::new(0)).collect();
-        let table = Table { slots: &slots, epoch: 1, window: 1024 };
-        for id in 1..=4 {
-            assert_eq!(publish(&table, id), PublishOutcome::Ready(id));
-        }
-        for owner in 0..4u32 {
-            assert_eq!(find(&table, owner), (Some(owner + 1), 0), "owner {owner}");
-        }
-        // The forced collision.
-        let slots2: Vec<AtomicU64> = (0..1024).map(|_| AtomicU64::new(0)).collect();
-        let table2 = Table { slots: &slots2, epoch: 1, window: 1024 };
-        unsafe { (*ptr_by_id(5)).state = cache::BLOCK_READY };
-        assert_eq!(table2.publish(store_key(gpa0, rip, context, Some(1)), 5, |_| Probe::Other), Published::Here);
-        assert_eq!(find(&table2, 1), (None, 1), "the peer's record at the owner's key is refused");
-        assert_eq!(publish(&table2, 6), PublishOutcome::Ready(6), "placed, not adopted from the peer");
-        assert_eq!(find(&table2, 1), (Some(6), 1));
     }
 
     #[test]
@@ -14621,7 +13295,6 @@ mod tests {
             1,
             1,
             1,
-            None,
             Some((&l2_live, 8)),
             |_| true,
             || true,
@@ -14680,7 +13353,7 @@ mod tests {
         assert!(sys_rec_chunks_find(&chunks, |id| &vec_blocks[id as usize], |b| b.rip == 0x5000).is_some());
         assert!(sys_rec_chunks_find(&chunks, |id| &vec_blocks[id as usize], |b| b.rip == 0x6000).is_none());
 
-        // 5) D12 `check_links`: rejects eligible exit left as `SVC_LINK` and ineligible `rep_exit` patched to `b slot_k`.
+        // 5) `check_links` in the store: no link is made yet (U3), so every literal exit keeps `SVC_LINK` as admitted.
         let store_1 = cache::store::Layout::new(1, 2 << 20);
         let ram_1 = 2 << 20;
         let store_off_1 = exec::BACKING_BYTES;
@@ -14693,7 +13366,7 @@ mod tests {
             epoch: 0,
             base: 0,
             ram: gram_1,
-            store: Some(store_1),
+            store: store_1,
             store_offset: store_off_1,
         };
         let mut hdr_1: cache::store::Header = unsafe { std::mem::zeroed() };
@@ -14729,58 +13402,12 @@ mod tests {
         let b_to = |to: u64| 0x1400_0000u32 | ((((to.wrapping_sub(svc_1) as i64) >> 2) as u32) & 0x03ff_ffff);
         let b_slot1 = b_to(slot1_off);
         let b_self = b_to(sb.entry_at(0));
-        mem_1.write_record(store_off_1 + 12, b_slot1);
-        assert_eq!(check_links(area_1), Ok((1, 1)));
-        // Ordinary exit left as SVC_LINK fails D12 audit.
-        mem_1.write_record(store_off_1 + 12, natemu_abi::pic::SVC_LINK);
-        assert!(check_links(area_1).is_err());
-        // A same-RIP exit (`jmp self`) goes through the checked slot too, never a direct body branch: the dispatcher's
-        // L1 lookup is what keeps an armed execution breakpoint's block from being re-entered without a check.
-        sb.links[0].target = sb.rip;
-        mem_1.write_record(store_off_1 + store_1.records_at() as usize + rec_off_1 as usize, sb);
-        mem_1.write_record(store_off_1 + 12, b_slot1);
-        assert_eq!(check_links(area_1), Ok((1, 1)));
-        mem_1.write_record(store_off_1 + 12, b_self);
-        assert!(check_links(area_1).is_err());
-        mem_1.write_record(store_off_1 + 12, natemu_abi::pic::SVC_LINK);
-        assert!(check_links(area_1).is_err());
-        // A REP string's self-exit at the block's start loops on the body (`b entry`); one after another instruction
-        // keeps `SVC_LINK` (its first pass may end the string: the boundary is then the next instruction).
-        sb.links[0].target = sb.rip;
-        sb.rep_exits = 1;
-        mem_1.write_record(store_off_1 + store_1.records_at() as usize + rec_off_1 as usize, sb);
-        mem_1.write_record(store_off_1 + 12, b_self);
-        assert_eq!(check_links(area_1), Ok((1, 1)));
-        mem_1.write_record(store_off_1 + 12, natemu_abi::pic::SVC_LINK);
-        assert!(check_links(area_1).is_err());
-        mem_1.write_record(store_off_1 + 12, b_slot1);
-        assert!(check_links(area_1).is_err());
-        sb.links[0].target = sb.rip + 4;
-        mem_1.write_record(store_off_1 + store_1.records_at() as usize + rec_off_1 as usize, sb);
         mem_1.write_record(store_off_1 + 12, natemu_abi::pic::SVC_LINK);
         assert_eq!(check_links(area_1), Ok((1, 0)));
+        // A patched exit (into a dispatcher slot, or a self-loop) fails the audit.
+        mem_1.write_record(store_off_1 + 12, b_slot1);
+        assert!(check_links(area_1).is_err());
         mem_1.write_record(store_off_1 + 12, b_self);
-        assert!(check_links(area_1).is_err());
-        mem_1.write_record(store_off_1 + 12, b_slot1);
-        assert!(check_links(area_1).is_err());
-        // `STI_FIRST` self-exit requires `SVC_LINK` even when `stop_test == 0` and `rep_exits == 0`.
-        sb.links[0].target = sb.rip;
-        sb.rep_exits = 0;
-        sb.flags |= cache::STI_FIRST;
-        mem_1.write_record(store_off_1 + store_1.records_at() as usize + rec_off_1 as usize, sb);
-        mem_1.write_record(store_off_1 + 12, natemu_abi::pic::SVC_LINK);
-        assert_eq!(check_links(area_1), Ok((1, 0)));
-        mem_1.write_record(store_off_1 + 12, b_self);
-        assert!(check_links(area_1).is_err());
-        mem_1.write_record(store_off_1 + 12, b_slot1);
-        assert!(check_links(area_1).is_err());
-        // A context with no dispatcher slot keeps `SVC_LINK`.
-        sb.flags &= !cache::STI_FIRST;
-        (sb.context, sb.links[0].target) = (4, 0x2000);
-        mem_1.write_record(store_off_1 + store_1.records_at() as usize + rec_off_1 as usize, sb);
-        mem_1.write_record(store_off_1 + 12, natemu_abi::pic::SVC_LINK);
-        assert_eq!(check_links(area_1), Ok((1, 0)));
-        mem_1.write_record(store_off_1 + 12, b_slot1);
         assert!(check_links(area_1).is_err());
     }
 
@@ -14813,10 +13440,7 @@ mod tests {
 
     #[test]
     fn s4a_reject_rolled_predicate() {
-        use super::runtime_cache_s1::{
-            ExecuteStep, Mapped, MappedPage, execute_match_owned, publish_probe_owned,
-            template_match_owned,
-        };
+        use super::runtime_cache_s1::{ExecuteStep, Mapped, MappedPage, execute_match, publish_probe, template_match};
         use natemu_abi::shared::Probe;
         use std::sync::atomic::AtomicU32;
 
@@ -14826,33 +13450,18 @@ mod tests {
         let mut t = b;
         t.flags = cache::TRANSLATION | cache::PIC | cache::RELOCATABLE;
 
-        // Store mode (`only_owner = Some(0)`): must reject `GEN_ROLLED` even when `gen_wrapped == 0`.
-        assert_eq!(publish_probe_owned(&b, &b, &gens, 0, Some(0)), Probe::Dead);
+        // Every probe rejects `GEN_ROLLED` even when `gen_wrapped == 0`.
+        assert_eq!(publish_probe(&b, &b, &gens, 0), Probe::Dead);
         assert!(matches!(
-            execute_match_owned(|_| &b, 1, 0x1000, 0x1000, 3, &gens, &|| 0, Some(0), &mut |_| Mapped::Yes(0)),
+            execute_match(|_| &b, 1, 0x1000, 0x1000, 3, &gens, &|| 0, &mut |_| Mapped::Yes(0)),
             ExecuteStep::Dead
         ));
-        let (mut skipped, mut best, mut wrong_p1) = (0, None, false);
+        let (mut best, mut wrong_p1) = (None, false);
         assert_eq!(
-            template_match_owned(
-                |_| &t, 1, 0x1000, 0x1000, 3, cache::PIC_ALL, &gens, &|| 0, Some(0), &mut skipped,
-                |_| MappedPage::No, &mut best, &mut wrong_p1,
+            template_match(
+                |_| &t, 1, 0x1000, 0x1000, 3, cache::PIC_ALL, &gens, &|| 0, |_| MappedPage::No, &mut best, &mut wrong_p1,
             ),
             Probe::Dead
-        );
-
-        // Private mode (`only_owner = None`): must accept `u32::MAX` when `gen_wrapped == 0`.
-        assert_eq!(publish_probe_owned(&b, &b, &gens, 0, None), Probe::Match);
-        assert!(matches!(
-            execute_match_owned(|_| &b, 1, 0x1000, 0x1000, 3, &gens, &|| 0, None, &mut |_| Mapped::Yes(0)),
-            ExecuteStep::Match(0)
-        ));
-        assert_eq!(
-            template_match_owned(
-                |_| &t, 1, 0x1000, 0x1000, 3, cache::PIC_ALL, &gens, &|| 0, None, &mut skipped,
-                |_| MappedPage::No, &mut best, &mut wrong_p1,
-            ),
-            Probe::Match
         );
     }
 }

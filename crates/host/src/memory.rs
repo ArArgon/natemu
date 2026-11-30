@@ -363,28 +363,17 @@ pub(crate) fn map_private(memory: &Memory, window: usize, spans: &[Span]) {
     }
 }
 
-/// The code area of the owner whose block of the backing starts at `window`, a row of regions ending at code-area offset
-/// `end` (`cache::row_end`): its executable alias (EL0 execute-only, as [`Rights::Code`]) and its writable one (EL1
-/// read/write), in 2 MiB blocks. Each region begins with the head, the code backing's first 2 MiB mapped again, and
-/// continues with its own code (`cache::code_at`). The row lies above the private window in the same level-1 table, so
-/// every root that links the window maps it; its level-2 tables are pages of the owner's block
-/// (`cache::region_table`), one per GiB of each alias in use: 8 bytes per 2 MiB mapped, 1 KiB a region for both aliases.
-pub(crate) fn map_regions(memory: &Memory, window: usize, end: u64) {
+/// The private code row of the owner whose block of the backing starts at `window`: its head alone (`cache::HEAD_BYTES`
+/// in one 2 MiB block, `cache::PRIVATE_CODE_BYTES`), at its executable alias (EL0 execute-only, as [`Rights::Code`]) and its
+/// writable one (EL1 read/write). The row lies above the private window in the same level-1 table, so every root that
+/// links the window maps it; its level-2 tables are pages of the owner's block (`cache::region_table`). Every region of the
+/// store's row aliases the same head ([`map_store`]).
+pub(crate) fn map_head(memory: &Memory, window: usize) {
     use natemu_abi::execution::cache;
-    const GIB: usize = 1 << 30;
-    let blocks = (end as usize).next_multiple_of(cache::BLOCK);
-    assert!(end <= cache::ROW_BYTES);
     for (write, va, rights) in [(false, cache::CODE_VA, Rights::Code), (true, cache::CODE_WRITE_VA, Rights::Data)] {
-        for at in (0..blocks).step_by(cache::BLOCK) {
-            let table = window + cache::region_table(write, at / GIB);
-            if at % GIB == 0 {
-                memory.word(window + 0x12000 + 8 * (1 + (va - PRIVATE) as usize / GIB + at / GIB), IPA + table as u64 + 3);
-            }
-            memory.word(
-                table + at % GIB / cache::BLOCK * 8,
-                (IPA + (window + cache::code_at(at as u64)) as u64) | BLOCK | rights.protection(),
-            );
-        }
+        let table = window + cache::region_table(write, 0);
+        memory.word(window + 0x12000 + 8 * (1 + (va - PRIVATE) as usize / (1 << 30)), IPA + table as u64 + 3);
+        memory.word(table, (IPA + (window + cache::code_at(0)) as u64) | BLOCK | rights.protection());
     }
 }
 
