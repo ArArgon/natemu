@@ -4099,7 +4099,7 @@ fn check_patch(source: &Block, code: &Block, form: crate::cache_s1::Form, dest: 
                     && armed_count().load(SeqCst) == 0
                     && dest >= u64::from(code.code)
                     && dest < u64::from(code.code) + u64::from(code.code_size)
-                    && code.source_gpa[0] == source.source_gpa[0]
+                    && source.source_gpa.contains(&code.source_gpa[0])
             }
             Form::Guarded => {
                 behind(code.stamp) == 0

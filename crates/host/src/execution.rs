@@ -2532,7 +2532,10 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
     // U3: where a link may lead. A direct one: the entry of a placed block with code (its first word, or the word after
     // an x87 run test's two), or a guarded block's stub. A checked one: a dispatcher slot's first word, in the head
     // alias of the source's own region.
-    let link_targets: std::collections::HashSet<u64> = blocks
+    // (Any vCPU's blocks: a link is made by whichever vCPU first takes the exit, into a block any of them placed.)
+    let every: Vec<cache::Block> =
+        (0..area.vcpus).flat_map(|v| placed_entries(Area { vcpu: v, ..area })).map(|(_, b, _)| b).collect();
+    let link_targets: std::collections::HashSet<u64> = every
         .iter()
         .filter(|t| t.flags & (cache::INSTANCE | cache::SYSTEM) == 0 && t.code_size != 0)
         .flat_map(|t| {
