@@ -681,6 +681,20 @@ reproduction defects block.
 - **Work:** section 9's full mutation set; the gate at the exact commit (a mosaic allowed); the scorecard against `main`
   (spec 3.1), confirmed with the plain-build cases; the standing set in full; `docs/benchmarks.md`; the PR.
 - **Done when:** the owner approves the PR. **The project's deliverable.**
+- **The standing set's three 1-vCPU regressions: `u7-compat`** ([u7-compat.md](u7-compat.md); experiments on the
+  rented M4, both sides there, one run each). `mixed-far-natemu` (1,735 → 2,390 ns an iteration) and
+  `guest-hackbench32-int80` (25.4 → 27.7 s) were the far transfers and the kernel's IRET reached by computed exits:
+  dispatcher misses whose decode the fast miss path looked up in the shared table every time, and for a far transfer
+  left to the full path. `guest-mem` (5.99 → 6.31 s) had its decode cache emptied by every page fault, which turned
+  out not to be its time.
+  - **Built:** the fast miss path uses the decode cache and admits what it looks up; JMP, CALL and RET far run in
+    `sys_fast` and from the fast miss path; INVLPG and #PF empty the decode cache's entries of their 2 MiB region
+    only; the cache has two ways. MODE 53. K1 `u4-sys-drop` and its negative control.
+  - **Result:** `mixed-far-natemu` level with `main` (1,730 to 1,762 ns), `guest-hackbench32-int80` 2 to 3% above it
+    (25.9 to 26.2 s), `guest-mem` unchanged. The Mac mini's A/B decides.
+  - **Open:** `guest-mem`'s gap is the kernel's guard stubs between global pages (961 samples of bench
+    `guest-mem-sample`, none on `main`) and three resident costs (`shadow` +20 ns a fault, the `sys_fast` trip
+    +22 ns, the CR3 load, which is the `u7-io5` track's).
 
 ---
 
