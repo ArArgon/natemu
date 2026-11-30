@@ -193,7 +193,8 @@ def lock_counter(n):
 # I3: LOCK NEG under contention. Every CPU negates one shared qword (starting at 1) NR times, so some compare-and-swaps lose
 # races and their instruction exits to its own RIP and runs again (patch 0016); `neg-private` is the same loop on a word of
 # each CPU's own (no race). Final word 1 (n * NR negations, NR even). The runner (`smp`) requires the race's self-exit link
-# point to have been taken: some CPU links more exits than any CPU of `neg-private` at the same n.
+# point to have been taken: a run links more words than any run of `neg-private` at the same n (summed over its CPUs:
+# U3's one store links each exit once, by whichever CPU takes it first).
 # A start barrier first (each CPU LOCK INCs the dword at NR_C + 0x1c0, r14, then waits for it to reach n), so the loops
 # overlap and the race happens whatever the vCPUs' start skew. The wait is one loop of at least 1,000 rounds (ecx counts
 # down to 0 and stays; the loop goes on while ecx or the wait is not done): every CPU takes both of its exits, so the

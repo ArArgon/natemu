@@ -398,9 +398,12 @@ def cmd_smp(a, host, runtime):
     # The lost race below needs the CPUs' NEG loops to overlap; a host that deschedules all but one for the loop's few ms
     # misses it (3 of about 2,400 neg-race runs to Nov 17, all beside other heavy host work). A run without it repeats neg-race@N, up to
     # four more runs, each judged as above, before the check counts it.
+    # (U3: the CPUs share one store, so each exit is linked once, by whichever CPU takes it first: a run's links are the
+    # sum over its CPUs, where the per-vCPU design compared the CPU that linked most.)
+    def linked(name):
+        return [sum(s['linked'] for s in e['stats']) for e in entries if e['name'] == name and e.get('stats')]
     def raced(n):
-        race = [s['linked'] for e in entries if e['name'] == f'neg-race@{n}' for s in e.get('stats', [])]
-        free = [s['linked'] for e in entries if e['name'] == f'neg-private@{n}' for s in e.get('stats', [])]
+        race, free = linked(f'neg-race@{n}'), linked(f'neg-private@{n}')
         return not (race and free) or max(race) > max(free)
     for n in a.cpus:
         for retry in range(4):
@@ -417,10 +420,9 @@ def cmd_smp(a, host, runtime):
     # race-free loop ever takes (the same code; its other exits are taken in both).
     lost, entries_lost = 0, []
     for n in a.cpus:
-        race = [s['linked'] for e in entries if e['name'] == f'neg-race@{n}' for s in e['stats']]
-        free = [s['linked'] for e in entries if e['name'] == f'neg-private@{n}' for s in e['stats']]
+        race, free = linked(f'neg-race@{n}'), linked(f'neg-private@{n}')
         if race and free:
-            print(f"neg-race@{n}: linked exits per CPU {sorted(set(race))}, race-free {sorted(set(free))}", flush=True)
+            print(f"neg-race@{n}: linked words per run {sorted(set(race))}, race-free {sorted(set(free))}", flush=True)
             if max(race) <= max(free): lost += 1; print(f'neg-race@{n}: no CPU took the lost-race self-exit')
             if max(race) <= max(free): entries_lost.append((f'neg-race@{n}', ['no CPU took the lost-race self-exit']))
     write_results(a.out, [(e['name'], e['diffs']) for e in entries] + entries_lost)
