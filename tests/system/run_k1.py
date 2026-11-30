@@ -586,6 +586,7 @@ def links_memory(name, i, n):
 # in table A, RV2 in table B, all of the same page offset: a block placed at one alias is copied to another of the same
 # frame, rewritten for its RIP (`lea [rel]` and `call` values), never across another frame.
 RL, RL2, RLC = 0x9000, 0xa000, 0xc000
+PIC_MEET = 0x287f80                # `pic-flush`'s two meeting counters, on CPU 0's data page (SYS_D(0) + 0x7f80): every CPU maps it
 # The aliases lie above 4 GiB (below it FEX's guest-RIP moves are the 32-bit form, which reuse refuses), in a 2 MiB region
 # HIGH each table maps through three more table pages of its own (its PML4 entry, PDPT and PD at +0x5000, +0x6000, +0x7000).
 HIGH = 0x7f12_3440_0000
@@ -800,6 +801,7 @@ def pic_bodies(i, n=1):
     two = lambda t: (call(f'{t}0', f'{RV1:#x}') + calls(f'{t}1', RV3) + save(('r8', 'rax'), ('r9', 'rsi')) + calls(f'{t}2', RVT)
                      + save(('r10', 'rax')) + calls(f'{t}3', RVT + 0x100) + save(('r12', 'rax'), ('r14', 'rsi')) + calls(f'{t}4', RV1)
                      + save(('r15', 'rbx')))
+    meet = lambda at, tag: f'    lock inc qword [{at:#x}]\n.{tag}:\n    cmp qword [{at:#x}], {n}\n    jb .{tag}\n'
     twosrc = lambda t, ra, rb: (call(f'{t}0', f'{RV3:#x}') + call(f'{t}1', f'{RV1:#x}') + call(f'{t}2', f'{RVT:#x}')
                                 + ''.join(call(f'{t}3{r}', f'{RVT:#x}') + save((ra, 'rax')) + call(f'{t}4{r}', f'{RVT2:#x}') + save((rb, 'rax'))
                                           for r in range(3)))
@@ -841,8 +843,13 @@ def pic_bodies(i, n=1):
                    + mx(3) + '    xor ebx, ebx\n' + call('z7', f'{RV1 + X2O:#x}') + call('z8', f'{RVT2 + 0x200:#x}') + call('z9', f'{RVT + 0x200:#x}')
                    + save(('r9', 'r15'), ('r10', 'rbx')) + mx(0) + call('za', f'{RV1 + X2O:#x}') + save(('r12', 'rbx'))
                    + call('zb', f'{RVT2 + 0x200:#x}') + save(('rdi', 'rax')) + '    jmp .end\n' + CTX_HANDLERS + '.end:\n'),
-        'pic-flush': (twosrc('s', 'r10', 'r12') + f'    mov rax, {d + 0x7f00:#x}\n    mov dr0, rax\n    mov eax, 1\n    mov dr7, rax\n'
-                      '    xor eax, eax\n    mov dr7, rax\n' + twosrc('u', 'r8', 'r9')),
+        # (U7: every CPU's DR7 writes flush the one store of all CPUs. The CPUs meet before and after them (two counters
+        # on CPU 0's data page, which every CPU maps), so no CPU's flush lands in another's `twosrc`: a flush in the
+        # middle of one, between its calls of RV3 and RV1, made the next placements' order and so the links' forms
+        # differ, a local link becoming checked.)
+        'pic-flush': (twosrc('s', 'r10', 'r12') + meet(PIC_MEET, 'm1')
+                      + f'    mov rax, {d + 0x7f00:#x}\n    mov dr0, rax\n    mov eax, 1\n    mov dr7, rax\n'
+                      '    xor eax, eax\n    mov dr7, rax\n' + meet(PIC_MEET + 8, 'm2') + twosrc('u', 'r8', 'r9')),
         'pic-write2': (calls('v0', RVT + 0x100, 2) + call('v1', f'{RV3:#x}') + call('v2', f'{RVT + 0x100:#x}') + save(('r8', 'rbx'))
                        + f'    mov byte [{d + RL + 1:#x}], 3\n' + call('v3', f'{RVT + 0x100:#x}') + save(('r9', 'rbx'))
                        + call('v4', f'{RV3:#x}') + save(('r10', 'rbx'))),
@@ -1634,6 +1641,8 @@ def chunk_memory(name, i, n):
     mem = lambda at, data, **kw: dict({'addr': f'0x{at:x}', 'data': data.hex()}, **kw)
     code = lambda at, k: mem(at, CODE(k), capture=False)
     out = []
+    if name == 'pic-flush' and i == 0:
+        out += [dict(P.zero(PIC_MEET, 16), capture=False)]
     if name in ('page-global', 'page-user', 'page-user-invlpg', 'page-mark', 'low-cr3'):
         out += [code(d + F1 + PY, 0x11), code(d + F2 + PY, 0x12), code(d + F1 + PZ, 0x21), code(d + F2 + PZ, 0x22)]
     if name == 'page-cross':
