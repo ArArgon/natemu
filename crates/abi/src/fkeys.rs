@@ -18,6 +18,17 @@ pub const fn hash(gpa: u64, rip: u64, context: u64) -> u64 {
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^ (z >> 31)
 }
+/// The hash of an executable record's key in the shared L2 (frame `gpa`, the whole `rip`, `context`): [`hash`]'s key
+/// with the RIP's page mixed in. A record that runs at one address only (every record but a shared translation) is
+/// filed under this, so the aliases of one frame (the same code mapped at another address by each process that
+/// execs it) do not share a probe chain: under [`hash`] each alias is a live record of the same home slot and tag,
+/// and a lookup reads every one of them (io5's regression, docs/restructure/u7-io5.md).
+pub const fn hash_at(gpa: u64, rip: u64, context: u64) -> u64 {
+    let mut z = hash(gpa, rip, context) ^ (rip >> 12).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
 /// The home slot of hash `h` in a table of `len` (a power of two) slots.
 pub const fn home(h: u64, len: usize) -> usize {
     (h >> (64 - len.trailing_zeros())) as usize

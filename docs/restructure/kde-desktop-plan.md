@@ -710,10 +710,23 @@ reproduction defects block.
   cases' noise); plain desktop boot 1 231.5 → 223.4 s (inside its ±5 s), every row level. **Kept** (correct, removes a
   scan, no cost).
 
+- **A/B 11: `u7-io5` @`25d42054`** (A/B 9's redo: besides `hash_at`, one shared absolute template a frame key in the
+  L2, then the vCPU's hint; [u7-io5.md](u7-io5.md)). Mac mini M4, one run each in `~/natemu-u7i` against the stored runs
+  of the candidate `b0be4cc2` and of A/B 9: `io5-solo32` use, compared, 454.4 → 279.3 s (`20261130-133541-6646`;
+  `main` 313.6, so -11%); plain desktop (`-134248-cd7b`) boot 1 235.1 → 235.8 s, `session:idle-ready` 20.5 → 21.4 s,
+  Chromium's second start 2.62 → 2.49 s, Firefox's 2.11 → 2.02 s (A/B 9: 3.37), Speedometer 4.35; `guest-build` 1v
+  level (7.02 / 5.58 s against 6.93 / 5.57), 4v 3.15 / 2.15 s (A/B 9 3.28 / 2.19). **Kept**, MODE 55 at the merge.
+
 ### U7 Land
 
 - **Work:** section 9's full mutation set; the gate at the exact commit (a mosaic allowed); the scorecard against `main`
   (spec 3.1), confirmed with the plain-build cases; the standing set in full; `docs/benchmarks.md`; the PR.
+- **`io5-solo32`: `u7-io5`** ([u7-io5.md](u7-io5.md); experiments on the rented M4, all sides there). The standing
+  set's largest regression was the shared L2's key: it left out the RIP's page, so every address a frame's code ran
+  at (one per exec'd process) was a live record in one probe chain, and a lookup read them all (bench
+  `io5-solo32-profile`: `lookup` 26.9 to 315.2 vCPU-s, `place` 2.8 to 73.9). Built: a record that runs at one address
+  is filed under it; one shared absolute template a frame key, then the vCPU's hint (first form, hint alone: configure
+  132.6 to 39.8 s against `main`'s 40.3; the use launch 450.8 to 282.8 s against 304.7). Mac mini: A/B 9 and A/B 11.
 - **Done when:** the owner approves the PR. **The project's deliverable.**
 - **The standing set's three 1-vCPU regressions: `u7-compat`** ([u7-compat.md](u7-compat.md); experiments on the
   rented M4, both sides there, one run each). `mixed-far-natemu` (1,735 → 2,390 ns an iteration) and

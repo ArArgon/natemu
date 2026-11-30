@@ -77,6 +77,12 @@ Cases (vCPU 0 is the writer or coordinator; the others are readers):
   that load eax with their own value). Each of K rounds maps the page to the other frame and drops the old
   translation at CPL 0 (INT 0x81: INVLPG and a CR3 load in turn). A decode that outlived either would run the old
   frame's INT. `off`: under `NATEMU_LOW_CR3=off`, the same oracle.
+- `alias-chain` (U7, docs/restructure/u7-io5.md: the shared L2's probe chains): one function's frame mapped at 200
+  linear pages in every vCPU's tables (what a frame of libc is to the processes that exec it). Each of 30 rounds a
+  vCPU loads CR3 (its L1 empties) and calls the function at every one of them through a computed call: its value each
+  time. Every call is then a lookup in the shared L2, and the counters say what a lookup reads: its own record
+  (`l2_read.lookup` against `l2_finds.lookup`), not every alias of the frame; a publication reads no alias; and the
+  aliases are copies of a template (`reuse.copies`), found without a probe chain of them.
 
 - `cr3-list` (U7, docs/restructure/u7-cr3.md: a global L1 entry is not on the list a CR3 load walks): every vCPU at
   CPL 0 with its own tables calls T (`mov eax, imm; ret`, an upper-half page) through computed calls, so through its
@@ -95,7 +101,7 @@ one fail the case. The D11 and debug refusals are checked at the default block s
 no guess test and no later instruction). `link-peer` reports `link_trips` and `links_deferred_synced` as metrics.
 
 `--mutate` is the negative control: each case's program is changed so that its oracle must fail (a stale value written
-last, a wrong chain constant, T counting twice, SF reading another stack register, DR7 written disabled, B's last
+last, a wrong chain constant, one of `alias-chain`'s pages on another frame, T counting twice, SF reading another stack register, DR7 written disabled, B's last
 immediate stale, every vCPU's T on vCPU 0's frame, vCPU 0 never dropping T's old translation, `l1-direct`'s and `sys-drop`'s
 vCPUs never dropping theirs, `cr3-list`'s never loading CR3 in step (e)); the run must then end
 red. `--expect-fail` (with `--mutate`: the family's negative-control entries) passes exactly when every run's oracle
@@ -140,7 +146,7 @@ GPR = ('rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi', 'r8', 'r9', 'r10'
 CASES = {'xsmc-storm': ('direct', 'in-page', 'checked', 'guarded', 'computed', 'crossing', 'ram-alias', 'dma', 'one-region'),
          'herd': ('base',), 'link-peer': ('base',), 'spec-mix': ('base',), 'bp-adopt': ('base',),
          'guard-xkill': ('base', 'user', 'wrap', 'pic'), 'xas-link': ('base', 'user'), 'gtlb': ('base', 'large'), 'spin-link': ('base',),
-         'l1-direct': ('base', 'off', 'rate'), 'sys-drop': ('base',), 'cr3-list': ('base',)}
+         'l1-direct': ('base', 'off', 'rate'), 'sys-drop': ('base',), 'cr3-list': ('base',), 'alias-chain': ('base',)}
 
 
 def gate(addr, dpl=0):
@@ -924,7 +930,39 @@ def cr3_list(n, variant, mutate):
                  judge=judge, counters=counters, metrics=[('unified', 'l1_emptied.cr3'), ('unified', 'l1_emptied.invlpg')])]
 
 
-BUILD = {'cr3-list': cr3_list, 'sys-drop': sys_drop, 'l1-direct': l1_direct, 'spin-link': spin_link, 'gtlb': gtlb, 'xsmc-storm': storm, 'herd': herd, 'link-peer': link_peer, 'spec-mix': spec_mix, 'bp-adopt': bp_adopt,
+AF, AF2 = 0x17D000, 0x17E000                   # alias-chain: the function's frame, and the mutation's
+
+
+def alias_chain(n, variant, mutate):
+    N, R, VALUE = 200, 30, 0x5a5a
+    funcs = []
+    for frame, value in ((AF, VALUE), (AF2, VALUE + 1)):
+        t = bytearray(b'\x90' * 0x200)
+        t[0x100:0x106] = b'\xb8' + value.to_bytes(4, 'little') + b'\xc3'
+        funcs.append((frame, bytes(t)))
+    # (The mutation: one of the N pages maps another frame, whose function returns another value.)
+    mem, cr3 = tables(n, lambda v: {k: AF2 if mutate and k == N // 2 else AF for k in range(1, N + 1)})
+    l = lab('a')
+    body = (f'    xor r8d, r8d\n    xor r9d, r9d\n    mov r12d, {R}\n{l}:\n    mov rax, cr3\n    mov cr3, rax\n'
+            f'    mov rbx, {HI + 0x1100:#x}\n    mov r13d, {N}\n{l}_n:\n    call rbx\n    inc r8\n    cmp eax, {VALUE:#x}\n'
+            f'    je {l}_ok\n    inc r9\n{l}_ok:\n    add rbx, 0x1000\n    dec r13d\n    jnz {l}_n\n    dec r12d\n    jnz {l}\n')
+
+    def judge(g):
+        return [f"cpu{v}: {g[v]['r9']} of {g[v]['r8']} calls returned another value (want 0 of {R * N})"
+                for v in range(n) if g[v]['r9'] or g[v]['r8'] != R * N]
+    # Every round's CR3 load empties the vCPU's L1, so each call is a lookup in the shared L2: about n * R * N of
+    # them (twice that at one instruction a block), each reading its own record. With every alias in one probe chain
+    # a lookup reads N / 2 of them. And the aliases are copies of a template (the vCPU's hint), not compiled again.
+    counters = [('unified', 'l2_finds.lookup', '>=', n * R * N // 2), ('unified', 'l2_read.lookup', '<=', 4 * n * R * N),
+                ('unified', 'l2_read.publish', '<=', 8 * n * N), ('k1', 'reuse.copies', '>=', N // 2)]
+    return [dict(tag=variant, bodies=[body] * n, funcs=funcs, memory=mem, cr3=cr3, env={'NATEMU_PIC': 'off'}, shape=False,
+                 judge=judge, counters=counters,
+                 metrics=[('unified', 'l2_finds.lookup'), ('unified', 'l2_read.lookup'), ('unified', 'l2_finds.publish'),
+                          ('unified', 'l2_read.publish'), ('unified', 'l2_finds.template'), ('unified', 'l2_read.template'),
+                          ('k1', 'reuse.copies'), ('unified', 'adoptions')])]
+
+
+BUILD = {'alias-chain': alias_chain, 'cr3-list': cr3_list, 'sys-drop': sys_drop, 'l1-direct': l1_direct, 'spin-link': spin_link, 'gtlb': gtlb, 'xsmc-storm': storm, 'herd': herd, 'link-peer': link_peer, 'spec-mix': spec_mix, 'bp-adopt': bp_adopt,
          'guard-xkill': guard_xkill, 'xas-link': xas_link}
 
 

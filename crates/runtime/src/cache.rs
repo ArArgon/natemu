@@ -870,11 +870,11 @@ pub fn reset() {
             c.entered_any = 0;
         }
     }
+    // (U7: the hints at every reset: [`template`] follows an entry to its record, and a record number of an earlier
+    // epoch names whatever the store placed there since.)
+    unsafe { ptr::write_bytes(lookup_area::<u8>(area::HINTS), 0, area::HINT_ENTRIES * 4) };
     if had_store_work {
-        unsafe {
-            ptr::write_bytes(lookup_area::<u8>(area::HINTS), 0, area::HINT_ENTRIES * 4);
-            ptr::write_bytes(lookup_area::<u8>(area::REMAP_INDEX), 0, area::REMAP_INDEX_ENTRIES * 8);
-        }
+        unsafe { ptr::write_bytes(lookup_area::<u8>(area::REMAP_INDEX), 0, area::REMAP_INDEX_ENTRIES * 8) };
     }
     // The reverse map's heads: only pages this vCPU marked (its code summary) can hold one.
     clear_touched_page_l1_heads();
@@ -1395,6 +1395,10 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
                 if flags & (TRANSLATION | area::INTERPRETED | STEP) == 0 {
                     remap_record(block_by_id(id), id);
                 }
+                // U7: and its hint table, as at publication: a peer's absolute template is not found by a probe.
+                if flags & (RELOCATABLE | TRANSLATION) == RELOCATABLE {
+                    unsafe { hint(source_gpa[0], rip, context).write(id) };
+                }
             }
         }
         let pages_cap = pages();
@@ -1592,16 +1596,19 @@ pub fn has_lookup_candidate(rip: u64, gpa0: u64, context: u64) -> bool {
             && b.rip == rip
             && b.context == context
     };
-    if shared_table()
-        .find(natemu_abi::fkeys::hash(gpa0, rip, context), |id| {
+    let read = core::cell::Cell::new(0u64);
+    let hit = shared_table()
+        .find(natemu_abi::fkeys::hash_at(gpa0, rip, context), |id| {
+            read.set(read.get() + 1);
             if matches(id) {
                 natemu_abi::shared::Probe::Match
             } else {
                 natemu_abi::shared::Probe::Other
             }
         })
-        .is_some()
-    {
+        .is_some();
+    l2_probed(area::unified::L2_LOOKUP, read.get());
+    if hit {
         return true;
     }
     let (set_idx, tag32) = remap_set_and_tag(rip, context);
@@ -1634,16 +1641,25 @@ pub fn lookup(
     // (`admit` reads the generations and then the latch, after this vCPU's marks), so a latch set during the probe is
     // seen there. The latch's header line is one every direct link writes (`direct_links`).
     let latch = gen_wrapped();
-    let (found, remapped) = crate::cache_s1::find_executable(
+    // (U7: the records this probe reads, counted once each: `execute_match` reads a candidate again after its walk.)
+    let (read, last) = (core::cell::Cell::new(0u64), core::cell::Cell::new(0u32));
+    let res = crate::cache_s1::find_executable(
         &shared_table(),
-        block_by_id,
+        |id| {
+            if last.replace(id) != id {
+                read.set(read.get() + 1);
+            }
+            block_by_id(id)
+        },
         rip,
         gpa0,
         context,
         page_gens(),
         &|| latch,
         &mut mapped,
-    )?;
+    );
+    l2_probed(area::unified::L2_LOOKUP, read.get());
+    let (found, remapped) = res?;
     if remapped || (found.is_none() && count_remap && remap_check(rip, context, gpa0)) {
         control().remapped += 1;
     }
@@ -1768,7 +1784,9 @@ pub fn lookup_peek(
     let gens = page_gens();
     let gw = gen_wrapped();
     let mut matched_f1 = None;
-    let found = shared_table().find(natemu_abi::fkeys::hash(gpa0, rip, context), |cand_id| {
+    let mut read = 0u64;
+    let found = shared_table().find(natemu_abi::fkeys::hash_at(gpa0, rip, context), |cand_id| {
+        read += 1;
         let src_gpa1 = {
             let b = block_by_id(cand_id);
             let st = state_acquire(b);
@@ -1814,6 +1832,7 @@ pub fn lookup_peek(
         matched_f1 = f1;
         natemu_abi::shared::Probe::Match
     });
+    l2_probed(area::unified::L2_LOOKUP, read);
     found.map(|id| (block_by_id(id), matched_f1))
 }
 
@@ -2325,9 +2344,16 @@ fn publish(
     // U3 (sequence F): its code is written and synchronized (R7) and nobody can reach the record yet: the stamp a
     // direct link into it is measured against.
     unsafe { (*block_ptr_by_id(new_id)).stamp = stamp_now() };
+    // (U7: the other records the publication's probe reads on its way.)
+    let read = core::cell::Cell::new(0u64);
     let outcome = crate::cache_s1::publish_record_capped(
         &shared_table(),
-        block_by_id,
+        |id| {
+            if id != new_id {
+                read.set(read.get() + 1);
+            }
+            block_by_id(id)
+        },
         block_ptr_by_id,
         page_gens(),
         &gen_wrapped,
@@ -2371,6 +2397,7 @@ fn publish(
         |_| {},
         |loser_id| unsafe { crate::cache_s1::mark_block_dead(block_ptr_by_id(loser_id)) },
     );
+    l2_probed(area::unified::L2_PUBLISH, read.get());
     match outcome {
         PublishOutcome::Ready(winner_id) => {
             // (U2: the L2's compare-and-swap lost to a live record of the key; this vCPU's copy is left dead.)
@@ -2378,7 +2405,9 @@ fn publish(
                 control().unified.lost_cases += 1;
             }
             let winner = block_by_id(winner_id);
-            if winner.flags & RELOCATABLE != 0 {
+            // (U7: the frame key's absolute template for this vCPU's later misses at other addresses,
+            // [`template`]. A translation is found in the table.)
+            if winner.flags & (RELOCATABLE | TRANSLATION) == RELOCATABLE {
                 unsafe { hint(winner.source_gpa[0], winner.rip, winner.context).write(winner_id) };
             }
             if winner.flags & (SYSTEM | area::INTERPRETED) == SYSTEM {
@@ -3355,6 +3384,12 @@ pub fn frame_met(b: &Block) {
     }
     unsafe { at.write(now) };
 }
+/// U7: one probe of the shared L2 of kind `k` ([`area::unified::L2_PROBES`]) that read `read` records.
+fn l2_probed(k: usize, read: u64) {
+    let u = &mut control().unified;
+    u.l2_finds[k] += 1;
+    u.l2_read[k] += read;
+}
 /// Unified `shared::Table` template/translation lookup for `(rip, gpa0, context)`.
 pub fn template(
     rip: u64,
@@ -3362,9 +3397,21 @@ pub fn template(
     context: u64,
     mut page1: impl FnMut(u64) -> MappedPage,
 ) -> (Option<&'static Block>, bool) {
+    // U7: the frame's probe chain holds one absolute template a key (every other alias is filed under its own
+    // address alone). Where that one does not serve (its second page is another frame here, no slot was made), the
+    // one this vCPU last published or adopted for the frame key, from its hint table, which a reset empties, so an
+    // entry names a record of this epoch.
+    let hint = Some(unsafe { hint(gpa0, rip, context).read() })
+        .filter(|&id| id != 0 && (u64::from(id) << 4) < active_record_limit());
+    let (read, last) = (core::cell::Cell::new(0u64), core::cell::Cell::new(0u32));
     let (id, saw_wrong_page1) = crate::cache_s1::find_template(
         &shared_table(),
-        block_by_id,
+        |id| {
+            if last.replace(id) != id {
+                read.set(read.get() + 1);
+            }
+            block_by_id(id)
+        },
         rip,
         gpa0,
         context,
@@ -3372,7 +3419,9 @@ pub fn template(
         page_gens(),
         &gen_wrapped,
         &mut page1,
+        hint,
     );
+    l2_probed(area::unified::L2_TEMPLATE, read.get());
     (id.map(block_by_id), saw_wrong_page1)
 }
 /// Frame-keyed plan step 1a: what the old hint table would have given for the same key: whether its entry still names a block
@@ -3390,7 +3439,8 @@ pub fn hinted(rip: u64, gpa: u64, context: u64) -> bool {
         && b.context == context
         && (b.rip ^ rip) & (1 << 63 | 0xfff) == 0
 }
-/// The old hint table's entry for (`gpa`'s frame, `rip`'s half and page offset, `context`), kept for [`hinted`].
+/// The hint table's entry for (`gpa`'s frame, `rip`'s half and page offset, `context`): the absolute template this
+/// vCPU last published or adopted for the frame key (U7: [`template`]'s candidate; [`hinted`] counts with it).
 fn hint(gpa: u64, rip: u64, context: u64) -> *mut u32 {
     let key = (gpa & !0xfff | rip & 0xfff) ^ (rip >> 63) << 62 ^ context.rotate_left(29);
     let i = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - area::HINT_ENTRIES.trailing_zeros()))

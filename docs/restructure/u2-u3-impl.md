@@ -401,6 +401,7 @@ these names and treat a missing field as skipped. So **every field is always wri
 | `links_armed`, `links_lost`, `links_far` | not made for an armed breakpoint; lost to a peer's patch; local out of reach | 7 |
 | `guard_misses`, `guard_miss_dead` | stub misses; those whose block was dead by generation | 8 |
 | `transfers` | `{local, guarded, checked, computed, unlinked}`, each `[supervisor, user]`, sampled at stops | 10 |
+| `l2_finds`, `l2_read` | probes of the shared L2 and the records they read, each `{lookup, template, publish}` (U7, [u7-io5.md](u7-io5.md)) | U7 |
 
 ## 7. Debug invariants (`link-check` build, U4 rung 2)
 
