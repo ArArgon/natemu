@@ -1379,9 +1379,11 @@ pub mod cache {
     /// K1: the block each L1 entry enters (u32 block number + 1; 0: empty; table t's at `L1_OWNERS + 4 * L1_ENTRIES * t`),
     /// so a CR3 load empties only the entries of blocks it makes stale.
     pub const L1_OWNERS: usize = 0x1_0000;
-    /// S3: per L1 table, the indices of its entries filled with an unguarded block (global or non-global) since the table was
-    /// last cleared or compacted (`Control::l1_listed[t]` of them, table t's at `L1_LISTS + 4 * L1_ENTRIES * t`; an owner
-    /// word's [`L1_LISTED`] bit says its index is on the list, so it is there once).
+    /// S3: per L1 table, the indices of its entries filled at a non-global body (an unguarded block's, or a guarded
+    /// one's entered directly) since the table was last cleared or its vCPU last loaded CR3: the set a CR3 load empties
+    /// (`Control::l1_listed[t]` of them, table t's at `L1_LISTS + 4 * L1_ENTRIES * t`; an owner word's [`L1_LISTED`]
+    /// bit says its index is on the list, so it is there once). U7 (u7-cr3): a global entry is not listed (a CR3 load
+    /// keeps it; INVLPG finds it by its linear chain); a slot refilled with one stays listed until the next CR3 load.
     pub const L1_LISTS: usize = L1_OWNERS + 4 * L1_ENTRIES * L1_TABLES;
     /// Low 28 bits of an `L1_OWNERS` word hold the `record_id` (`0` = empty slot).
     pub const L1_ID_MASK: u32 = (1 << crate::shared::RECORD_BITS) - 1;

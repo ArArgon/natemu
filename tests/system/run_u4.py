@@ -78,6 +78,15 @@ Cases (vCPU 0 is the writer or coordinator; the others are readers):
   translation at CPL 0 (INT 0x81: INVLPG and a CR3 load in turn). A decode that outlived either would run the old
   frame's INT. `off`: under `NATEMU_LOW_CR3=off`, the same oracle.
 
+- `cr3-list` (U7, docs/restructure/u7-cr3.md: a global L1 entry is not on the list a CR3 load walks): every vCPU at
+  CPL 0 with its own tables calls T (`mov eax, imm; ret`, an upper-half page) through computed calls, so through its
+  L1, and each of K rounds takes T's page through five steps by stores into its page table: (a) frame A through a
+  non-global leaf, INVLPG; (b) the same frame through a global leaf, INVLPG (the L1 slot, on the list since (a), now
+  holds a global entry); (c) a CR3 load (the entry stays, SDM Vol.3 4.10.4.1, and its slot leaves the list); (d) frame B
+  through a non-global leaf, INVLPG (the global entry, no longer listed, is found by its linear chain; the slot's new
+  entry must be listed again); (e) frame A, non-global, and a CR3 load alone. T must return the mapped frame's value
+  after every step: an entry of (d) that the list had lost would outlive (e)'s CR3 load and run frame B's T.
+
 Counters (separate from the verdict): the U2/U3 counters (each vCPU's `stats.k1.unified`, summed: `adoptions`,
 `lost_cases`, `refusals`, `refusals_debug`, `kills`, `drains`, `links_local`, `links_guarded`, `links_checked`,
 `guard_miss_dead`, `gen16_wraps`, `resets.*`, ...) and a few older ones (`k1.barrier_requests`, `stats.flushes`). A check
@@ -88,7 +97,7 @@ no guess test and no later instruction). `link-peer` reports `link_trips` and `l
 `--mutate` is the negative control: each case's program is changed so that its oracle must fail (a stale value written
 last, a wrong chain constant, T counting twice, SF reading another stack register, DR7 written disabled, B's last
 immediate stale, every vCPU's T on vCPU 0's frame, vCPU 0 never dropping T's old translation, `l1-direct`'s and `sys-drop`'s
-vCPUs never dropping theirs); the run must then end
+vCPUs never dropping theirs, `cr3-list`'s never loading CR3 in step (e)); the run must then end
 red. `--expect-fail` (with `--mutate`: the family's negative-control entries) passes exactly when every run's oracle
 found a problem and no run failed any other way.
 
@@ -131,7 +140,7 @@ GPR = ('rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi', 'r8', 'r9', 'r10'
 CASES = {'xsmc-storm': ('direct', 'in-page', 'checked', 'guarded', 'computed', 'crossing', 'ram-alias', 'dma', 'one-region'),
          'herd': ('base',), 'link-peer': ('base',), 'spec-mix': ('base',), 'bp-adopt': ('base',),
          'guard-xkill': ('base', 'user', 'wrap', 'pic'), 'xas-link': ('base', 'user'), 'gtlb': ('base', 'large'), 'spin-link': ('base',),
-         'l1-direct': ('base', 'off', 'rate'), 'sys-drop': ('base',)}
+         'l1-direct': ('base', 'off', 'rate'), 'sys-drop': ('base',), 'cr3-list': ('base',)}
 
 
 def gate(addr, dpl=0):
@@ -861,7 +870,61 @@ def sys_drop(n, variant, mutate):
                  gates={0x82: H82, 0x83: H83}, judge=judge, counters=counters, metrics=[('unified', 'sys_current_misses')])]
 
 
-BUILD = {'sys-drop': sys_drop, 'l1-direct': l1_direct, 'spin-link': spin_link, 'gtlb': gtlb, 'xsmc-storm': storm, 'herd': herd, 'link-peer': link_peer, 'spec-mix': spec_mix, 'bp-adopt': bp_adopt,
+def cr3_list(n, variant, mutate):
+    K = 300
+    T = KHI + 0x2100
+    FA, FB = (lambda v: XT(2 * v)), (lambda v: XT(2 * v + 1))
+    VA, VB = (lambda v: 0x6000 + 2 * v), (lambda v: 0x6001 + 2 * v)
+    funcs = []
+    for v in range(n):
+        for frame, value in ((FA(v), VA(v)), (FB(v), VB(v))):
+            t = bytearray(b'\x90' * 0x200)
+            t[0x100:0x106] = b'\xb8' + value.to_bytes(4, 'little') + b'\xc3'
+            funcs.append((frame, bytes(t)))
+    # Every vCPU its own tables, as `gtlb`'s: PML4[511] -> PDPT[0] -> PD[0] -> a table whose page 2 is T's.
+    pdpt_low = TABLES + 0x1000
+    mem, cr3, bodies = tables(n)[0][:3], [], []
+    for v in range(n):
+        b = HIGH_TABLES + 0x4000 * v
+        mem += [(b, qwords({0: pdpt_low | NONLEAF, 511: (b + 0x1000) | NONLEAF})), (b + 0x1000, qwords({0: (b + 0x2000) | NONLEAF})),
+                (b + 0x2000, qwords({0: (b + 0x3000) | NONLEAF})), (b + 0x3000, qwords({2: FA(v) | LEAF4K}))]
+        cr3.append(b)
+        entry = b + 0x3000 + 16
+        l = lab('g')
+        k = [0]
+
+        def called(want, times=2):
+            text = ''
+            for _ in range(times):
+                k[0] += 1
+                text += (f'    mov rdx, {T:#x}\n    call rdx\n    inc r8\n    cmp eax, {want:#x}\n    je {l}_ok{k[0]}\n    inc r9\n'
+                         + FIRST.format(l=f'{l}_ok{k[0]}', tag=f'r12d') + f'{l}_ok{k[0]}:\n')
+            return text
+        leaf = lambda pte: f'    mov rax, {pte:#x}\n    mov [{entry:#x}], rax\n'
+        invlpg = f'    mov rax, {T:#x}\n    invlpg [rax]\n'
+        load = '    mov rax, cr3\n    mov cr3, rax\n'
+        text = ('    mov rax, cr4\n    or rax, 0x80\n    mov cr4, rax\n'
+                f'    xor r8d, r8d\n    xor r9d, r9d\n    mov r12d, 1\n{l}:\n'
+                + leaf(FA(v) | LEAF4K) + invlpg + called(VA(v))                    # (a)
+                + leaf(FA(v) | LEAF4K | GLOBAL) + invlpg + called(VA(v))           # (b)
+                + load + called(VA(v))                                             # (c)
+                + leaf(FB(v) | LEAF4K) + invlpg + called(VB(v))                    # (d)
+                + leaf(FA(v) | LEAF4K) + ('' if mutate else load) + called(VA(v))  # (e)
+                + f'    inc r12d\n    cmp r12d, {K + 1}\n    jne {l}\n')
+        bodies.append(text)
+
+    def judge(g):
+        return [f"cpu{v}: {g[v]['r9']} of {g[v]['r8']} calls ran T of a frame its page no longer maps "
+                f"(want 0 of {10 * K}; first in round {g[v]['r14']}: {g[v]['r15']:#x})"
+                for v in range(n) if g[v]['r9'] or g[v]['r8'] != 10 * K]
+    # (Strict: T's entry is an L1 body entry that each event empties: (e)'s CR3 load one a round, the INVLPGs three,
+    # but the first round's first, which finds none.)
+    counters = [('unified', 'l1_emptied.cr3', '>=', K * n), ('unified', 'l1_emptied.invlpg', '>=', (3 * K - 1) * n)]
+    return [dict(tag=variant, bodies=bodies, funcs=funcs, memory=mem, cr3=cr3, env={'NATEMU_PIC': 'off'}, shape=False,
+                 judge=judge, counters=counters, metrics=[('unified', 'l1_emptied.cr3'), ('unified', 'l1_emptied.invlpg')])]
+
+
+BUILD = {'cr3-list': cr3_list, 'sys-drop': sys_drop, 'l1-direct': l1_direct, 'spin-link': spin_link, 'gtlb': gtlb, 'xsmc-storm': storm, 'herd': herd, 'link-peer': link_peer, 'spec-mix': spec_mix, 'bp-adopt': bp_adopt,
          'guard-xkill': guard_xkill, 'xas-link': xas_link}
 
 

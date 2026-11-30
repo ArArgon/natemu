@@ -1223,14 +1223,16 @@ fn l1_arena_cap() -> u64 {
 fn compact_l1_arena(need: u64) -> bool {
     let pages_cap = pages();
     let live = |t: usize, i: usize| (!area::segment_slot(t, i)).then(|| l1_block(t, i)).filter(|&id| id != 0);
-    // U2 piece L: a listed entry's linear items (its tag, the bits of its owner word, its block's length); an entry
-    // that enters a guard stub has none ([`fill_l1`]).
+    // U2 piece L: a body entry's linear items (its tag, the bits of its owner word, its block's length); an entry
+    // that enters a guard stub has none ([`fill_l1`]). (U7: a global entry is known by `L1_GLOBAL`, a non-global one
+    // by `L1_LISTED`, which a stub entry may hold from its slot's earlier occupant.)
     let linear = |t: usize, i: usize, id: u32| {
         let o = unsafe { l1_owner(t, i).read() };
         let [tag, target] = unsafe { dl1(t, i).read() };
         let b = block_by_id(id);
         let stub = b.flags & GUARDED != 0 && target == block_guard_entry(code_of(b));
-        (o & area::L1_LISTED != 0 && !stub).then(|| (tag, b.guest_bytes, o & area::L1_GLOBAL != 0, o & area::L1_LARGE != 0))
+        (o & (area::L1_LISTED | area::L1_GLOBAL) != 0 && !stub)
+            .then(|| (tag, b.guest_bytes, o & area::L1_GLOBAL != 0, o & area::L1_LARGE != 0))
     };
     let mut total = need;
     for t in 0..area::L1_TABLES {
@@ -1361,7 +1363,10 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
     let old_id = [o0, o1][f.way] & area::L1_ID_MASK;
     // U2 piece L: the entry's linear items, unless its slot holds them already (the same block under the same tag and
     // leaf bits). An entry that enters a guard stub has none: INVLPG empties its code-TLB slot, found by the address.
-    let lin_bits = area::L1_LISTED | global_bit | large_bit;
+    // (U7: a global entry is not on its table's list, and its slot's `L1_LISTED` is an earlier occupant's: its own
+    // bits are `L1_GLOBAL` and `L1_LARGE` alone.)
+    let lin_mask = area::L1_GLOBAL | area::L1_LARGE | if global_bit == 0 { area::L1_LISTED } else { 0 };
+    let lin_bits = global_bit | large_bit | if global_bit == 0 { area::L1_LISTED } else { 0 };
     // (U6, u6-locks: nor does a slot that holds this block's stub entry: its `L1_LISTED` may be an earlier
     // occupant's, and a body entry without its own items would outlive an INVLPG of its page.)
     let old_target = unsafe { dl1(t, [w0, w1][f.way]).read()[1] };
@@ -1369,7 +1374,7 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
         && !(f.there
             && old_id == id
             && old_target == entry
-            && [o0, o1][f.way] & (area::L1_LISTED | area::L1_GLOBAL | area::L1_LARGE) == lin_bits);
+            && [o0, o1][f.way] & lin_mask == lin_bits);
     let lin_need = if lin_fresh {
         crate::cache_s1::lin_keys(rip, guest_bytes, large_bit != 0).iter().flatten().count() as u64
     } else {
@@ -1469,13 +1474,18 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
     }
     let flip = if f.victim { area::L1_NEXT } else { 0 };
     let old_listed = [o0, o1][f.way] & area::L1_LISTED;
-    let listed = if !guarded_incoming {
+    if !guarded_incoming {
+        l1_filter_mark(global_bit != 0, large_bit != 0, rip, guest_bytes);
+    }
+    // U7 (u7-cr3): the list is the set a CR3 load empties: the entries that enter a non-global body. A global entry
+    // survives CR3 loads (SDM Vol.3 4.10.4.1) and is found for INVLPG by its linear chain, so it is not listed: a CR3
+    // load then walks what was filled since the last one, not every kernel entry of every table.
+    let listed = if !guarded_incoming && global_bit == 0 {
         if old_listed == 0 {
             let c = control();
             unsafe { l1_list(t, c.l1_listed[t] as usize).write(i as u32) };
             c.l1_listed[t] += 1;
         }
-        l1_filter_mark(global_bit != 0, large_bit != 0, rip, guest_bytes);
         area::L1_LISTED
     } else {
         // Preserve `L1_LISTED` if overwriting an already-listed slot until `tlb(false)` removes it from `L1_LISTS[t]`.
@@ -1851,7 +1861,8 @@ pub fn target_frame_peek(
 }
 
 /// S3: TLB flush of this vCPU (`global`: global entries too). `tlb(false)` clears non-global `L1_PAGES`/`l1_regions`,
-/// clears `CTLB`, retains guarded `DL1` stubs (removing `L1_LISTED`) and `L1_GLOBAL` entries, and drops all other L1 entries;
+/// clears `CTLB`, and empties every listed L1 entry (the non-global body entries filled since the last one; U7: global
+/// entries are not listed and stay, as do the unlisted entries into guard stubs);
 /// `tlb(true)` clears all L1 tables (preserving `segment_slot` tags and `slot_contexts`), both `L1_PAGES` and `L1_GLOBAL_PAGES`,
 /// `CTLB`, and `study` CR3 eviction history.
 pub fn tlb(global: bool) {
@@ -1875,8 +1886,10 @@ pub fn tlb(global: bool) {
         (c.epoch, c.global_epoch, c.global_flushes) = (epoch, global_epoch, global_flushes);
         // (Review M4: a linear head keeps 32 bits of the epoch: where they wrap, every head goes, so one of 2^32 loads
         // ago never reads as current.)
+        // (U7 review: the non-global heads only. The global ones carry no epoch, and their entries outlive a CR3
+        // load: with their chains gone an INVLPG would no longer find them.)
         if epoch & 0xffff_ffff == 0 {
-            lin_clear(true);
+            unsafe { ptr::write_bytes(lookup_area::<u64>(area::LIN_LOCAL), 0, area::LIN_BUCKETS) };
         }
         old
     };
@@ -1922,7 +1935,6 @@ pub fn tlb(global: bool) {
             if ctx == area::NO_CONTEXT || listed == 0 {
                 continue;
             }
-            let mut kept = 0usize;
             for k in 0..listed {
                 let i = unsafe { l1_list(t, k).read() } as usize;
                 let o = unsafe { l1_owner(t, i).read() };
@@ -1933,9 +1945,11 @@ pub fn tlb(global: bool) {
                 }
                 // U2 piece L: no block record is read here (a CR3 load walks every listed entry). A listed slot since
                 // refilled with an entry into a guard stub goes too: it costs that entry one miss.
+                // U7 (u7-cr3): a listed slot since refilled with a global entry keeps the entry and leaves the list
+                // (its bit with it, so a later non-global fill of the slot lists it again): the list is empty after
+                // every CR3 load.
                 if o & area::L1_GLOBAL != 0 {
-                    unsafe { l1_list(t, kept).write(i as u32) };
-                    kept += 1;
+                    unsafe { l1_owner(t, i).write(o & !area::L1_LISTED) };
                 } else {
                     #[cfg(feature = "pcid-study")]
                     let guest_bytes = block_by_id(id).guest_bytes;
@@ -1956,7 +1970,7 @@ pub fn tlb(global: bool) {
                     unsafe { l1_owner(t, i).write(l1_owner(t, i).read() & area::L1_NEXT) };
                 }
             }
-            control().l1_listed[t] = kept as u64;
+            control().l1_listed[t] = 0;
         }
     }
     #[cfg(feature = "link-check")]
@@ -2042,7 +2056,8 @@ fn check_l1_lists() {
                         bad = Some(i);
                     }
                 } else {
-                    if o & area::L1_LISTED == 0 {
+                    // (U7: a non-global body entry is on the list; a global one need not be.)
+                    if o & (area::L1_LISTED | area::L1_GLOBAL) == 0 {
                         bad = Some(i);
                     }
                     let last = tag.wrapping_add(u64::from(b.guest_bytes).max(1) - 1);
@@ -5088,8 +5103,8 @@ fn region(r: u64) -> (usize, u64) {
     ((r % 1024 / 64) as usize, 1 << (r % 64))
 }
 /// S3: INVLPG or #PF on `address`: invalidates `page_record` and `CTLB`, then checks non-global (`L1_PAGES`, `l1_regions`)
-/// and global (`L1_GLOBAL_PAGES`, `l1_global_regions`) private filters before scanning `L1_LISTS` across active tables,
-/// matching `dl1[0]` tag pages (and `L1_LARGE` 2 MiB regions) while skipping active guarded `DL1` entries.
+/// and global (`L1_GLOBAL_PAGES`, `l1_global_regions`) private filters before walking the page's and its region's linear
+/// chains (piece L), matching `dl1[0]` tag pages (and `L1_LARGE` 2 MiB regions); entries into guard stubs have no items.
 pub fn invlpg(address: u64, fault: bool) {
     crate::execution::page_record::invalidated(address);
     ctlb_invalidate(address);
@@ -5128,7 +5143,11 @@ pub fn invlpg(address: u64, fault: bool) {
             let mut h = unsafe { at.read() };
             walked += crate::cache_s1::lin_walk(&mut h, epoch, arena, |t, i, id| {
                 let o = unsafe { l1_owner(t, i).read() };
-                if o & area::L1_ID_MASK != id || o & area::L1_LISTED == 0 || (o & area::L1_GLOBAL != 0) != global {
+                // (U7: a global entry is known by `L1_GLOBAL` alone; a non-global body entry is listed.)
+                if o & area::L1_ID_MASK != id
+                    || (o & area::L1_GLOBAL != 0) != global
+                    || (!global && o & area::L1_LISTED == 0)
+                {
                     return false; // stale: the slot was emptied, or refilled (with items of its own)
                 }
                 let tag = unsafe { dl1(t, i).read() }[0];
@@ -5155,7 +5174,7 @@ pub fn invlpg(address: u64, fault: bool) {
     #[cfg(feature = "link-check")]
     check_invlpg(address);
 }
-/// `link-check` builds, after [`invlpg`]: a scan of every listed entry (what the linear chains replace) finds none
+/// `link-check` builds, after [`invlpg`]: a scan of every entry (what the linear chains replace) finds none
 /// left that covers `address`'s page, or was filled through a large leaf over it.
 #[cfg(feature = "link-check")]
 fn check_invlpg(address: u64) {
@@ -5167,8 +5186,11 @@ fn check_invlpg(address: u64) {
         if control().l1_contexts[t] == area::NO_CONTEXT {
             continue;
         }
-        for k in 0..control().l1_listed[t] as usize {
-            let i = unsafe { l1_list(t, k).read() } as usize;
+        // (U7: every slot, not the list: a global entry is not listed and is found by its linear chain alone.)
+        for i in 0..area::L1_ENTRIES {
+            if area::segment_slot(t, i) {
+                continue;
+            }
             let o = unsafe { l1_owner(t, i).read() };
             let id = o & area::L1_ID_MASK;
             if id == 0 {
