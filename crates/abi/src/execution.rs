@@ -629,6 +629,7 @@ pub mod cache {
             pool_bytes: u64,
             desired_answer_cap: u64,
             min_answer_cap: u64,
+            store: bool,
         ) -> (u64, u64, u64, u64, u64) {
             let phys_end = crate::execution::ram_end(ram);
             let floor_ans = if min_answer_cap <= desired_answer_cap {
@@ -636,10 +637,17 @@ pub mod cache {
             } else {
                 desired_answer_cap
             };
-            let private_code = super::backing_bytes(super::row_end(code_bytes as usize)) as u64;
+            // S4a perf plan (1): in store mode the store replaces the private code row (its head stays) and all of
+            // `META` but the interpreter's records.
+            let (capacity, meta) = if store {
+                (super::STORE_PRIVATE_CAPACITY, super::STORE_META_RESERVE)
+            } else {
+                (code_bytes as usize, super::META_BYTES)
+            };
+            let private_code = super::backing_bytes(super::row_end(capacity)) as u64;
             let per_vcpu = crate::resident::TEXT_END as u64
                 + super::LOOKUP_BYTES as u64
-                + super::META_BYTES as u64
+                + meta as u64
                 + super::LINKS_BYTES as u64
                 + super::REGION_TABLES_BYTES as u64
                 + shadow_pool_pages.saturating_mul(4096)
@@ -651,9 +659,47 @@ pub mod cache {
             let avail = host_memory.saturating_sub(fixed.saturating_add(n_vcpus.saturating_mul(per_vcpu)));
             (phys_end, floor_ans, desired_answer_cap, avail, per_vcpu)
         }
-        /// Automatic D9 budget: accounts for guest RAM, macOS, pool, global state, all `n_vcpus` private spans,
-        /// elastic answer cache (`desired_answer_cap` trimmed toward `min_answer_cap`), and `store::Layout`, falling back
-        /// to `store_regions = 0` when `< 1` region fits at floor.
+        /// The store regions that hold the private code `n_vcpus` rows of `code_bytes` would (S4a perf plan (1)): the
+        /// smallest store the budget picks. Unclamped: above [`MAX_REGIONS`] no layout reaches it.
+        pub const fn floor_regions(n_vcpus: u64, code_bytes: u64) -> u64 {
+            n_vcpus.saturating_mul(code_bytes).div_ceil(REGION_CODE)
+        }
+        /// D9 with the store off (`store_regions = 0`): every vCPU's full private row and `META`, and the answer cap
+        /// clamped from what remains. The budget's own fallback and a forced store off (`NATEMU_STORE_OFF=1`) both.
+        #[allow(clippy::too_many_arguments)]
+        pub const fn budget_off(
+            ram: u64,
+            host_memory: u64,
+            n_vcpus: u64,
+            code_bytes: u64,
+            shadow_pool_pages: u64,
+            pool_bytes: u64,
+            desired_answer_cap: u64,
+            min_answer_cap: u64,
+        ) -> Budget {
+            let (_, floor_ans, ceil_ans, avail, per_vcpu) = budget_inputs(
+                ram,
+                host_memory,
+                n_vcpus,
+                code_bytes,
+                shadow_pool_pages,
+                pool_bytes,
+                desired_answer_cap,
+                min_answer_cap,
+                false,
+            );
+            Budget {
+                store_regions: 0,
+                answer_cap: clamp_ans(avail, floor_ans, ceil_ans),
+                over_budget: false,
+                avail,
+                per_vcpu,
+            }
+        }
+        /// Automatic D9 budget: accounts for guest RAM, macOS, pool, global state, all `n_vcpus` private spans (in
+        /// store mode their heads and interpreter records only), elastic answer cache (`desired_answer_cap` trimmed
+        /// toward `min_answer_cap`), and `store::Layout`. The store has at least [`floor_regions`] regions; when that
+        /// floor cannot be laid out or does not fit at the answer floor, the store is off ([`budget_off`]).
         #[allow(clippy::too_many_arguments)]
         pub const fn budget(
             ram: u64,
@@ -665,7 +711,7 @@ pub mod cache {
             desired_answer_cap: u64,
             min_answer_cap: u64,
         ) -> Budget {
-            let (phys_end, floor_ans, ceil_ans, avail, per_vcpu) = budget_inputs(
+            let off = budget_off(
                 ram,
                 host_memory,
                 n_vcpus,
@@ -675,50 +721,56 @@ pub mod cache {
                 desired_answer_cap,
                 min_answer_cap,
             );
+            let (phys_end, floor_ans, ceil_ans, avail, per_vcpu) = budget_inputs(
+                ram,
+                host_memory,
+                n_vcpus,
+                code_bytes,
+                shadow_pool_pages,
+                pool_bytes,
+                desired_answer_cap,
+                min_answer_cap,
+                true,
+            );
+            let floor = floor_regions(n_vcpus, code_bytes);
+            if floor > MAX_REGIONS || !Layout::new(floor, phys_end).valid() {
+                return off;
+            }
+            let floor = if floor < 1 { 1 } else { floor };
             let want_raw = ram / 8 / REGION_CODE;
-            let want = if want_raw < 1 {
-                1
+            let want = if want_raw < floor {
+                floor
             } else if want_raw > MAX_REGIONS {
                 MAX_REGIONS
             } else {
                 want_raw
             };
-            let mut r_des = 0u64;
             let mut r = want;
-            while r >= 1 {
-                let cost = Layout::new(r, phys_end).backing_bytes();
-                if avail >= ceil_ans && cost <= avail - ceil_ans {
-                    r_des = r;
-                    break;
+            while r >= floor {
+                let l = Layout::new(r, phys_end);
+                let cost = l.backing_bytes();
+                if l.valid() && avail >= ceil_ans && cost <= avail - ceil_ans {
+                    return Budget {
+                        store_regions: r,
+                        answer_cap: ceil_ans,
+                        over_budget: false,
+                        avail,
+                        per_vcpu,
+                    };
                 }
                 r -= 1;
             }
-            if r_des >= 1 {
-                return Budget {
-                    store_regions: r_des,
-                    answer_cap: ceil_ans,
-                    over_budget: false,
-                    avail,
-                    per_vcpu,
-                };
-            }
-            let r1 = Layout::new(1, phys_end).backing_bytes();
-            if avail >= r1 && avail - r1 >= floor_ans {
+            let cost = Layout::new(floor, phys_end).backing_bytes();
+            if avail >= cost && avail - cost >= floor_ans {
                 Budget {
-                    store_regions: 1,
-                    answer_cap: avail - r1,
+                    store_regions: floor,
+                    answer_cap: avail - cost,
                     over_budget: false,
                     avail,
                     per_vcpu,
                 }
             } else {
-                Budget {
-                    store_regions: 0,
-                    answer_cap: clamp_ans(avail, floor_ans, ceil_ans),
-                    over_budget: false,
-                    avail,
-                    per_vcpu,
-                }
+                off
             }
         }
         /// Explicit `--shared-code` override D9 budget for `regions` store regions (`1..=MAX_REGIONS`).
@@ -743,6 +795,7 @@ pub mod cache {
                 pool_bytes,
                 desired_answer_cap,
                 min_answer_cap,
+                true,
             );
             let store_cost = Layout::new(regions, phys_end).backing_bytes();
             let over_budget = store_cost > avail || floor_ans > avail.saturating_sub(store_cost);
@@ -944,6 +997,20 @@ pub mod cache {
     pub const META_BYTES: usize = 256 * MIB;
     pub const RECORD_ALIGN: u64 = 16;
     pub const FIRST_RECORD_OFFSET: u64 = 16;
+    /// S4a perf plan (1): a vCPU's private code capacity in store mode. None: its row is its head ([`row_end`]`(0)`, one
+    /// mapping block), which every store region aliases; blocks are placed in the store, so any private reservation fails.
+    pub const STORE_PRIVATE_CAPACITY: usize = 0;
+    /// S4a perf plan (1): the part of a vCPU's `META` store mode uses, which the D9 budget counts in place of
+    /// [`META_BYTES`]. Only the interpreter's records are filed there in store mode, at most [`INTERP_MAX`] between the
+    /// resets that also reset `meta_used` (about 4.25 MiB).
+    pub const STORE_META_RESERVE: usize = 8 * MIB;
+    const _: () = assert!(
+        FIRST_RECORD_OFFSET as usize
+            + INTERP_MAX
+                * (core::mem::size_of::<Block>() + core::mem::size_of::<crate::interp::Insn>())
+                    .next_multiple_of(RECORD_ALIGN as usize)
+            <= STORE_META_RESERVE
+    );
     pub const LOOKUP_VA: u64 = PRIVATE + 0x3800_0000;
     pub const LOOKUP_BYTES: usize = (CTLB + CTLB_BYTES).next_multiple_of(BLOCK);
     /// Frame-keyed plan 8.2: the code TLB, user-class fetch translations as an ITLB holds them, one 2 MiB block after the
@@ -6436,6 +6503,51 @@ mod tests {
         }
         assert_eq!((table(CODE_VA), table(END_VA - 1)), (table(CODE_VA), table(CODE_VA) + (GIBS - 1) * 4096));
     }
+    /// S4a perf plan (1): a store the budget picks holds at least the private code it replaces
+    /// (`ceil(n × code / REGION_CODE)` regions), never fewer; when that floor does not fit or cannot be laid out, the
+    /// store is off. The floor's edge: exactly 16 regions' worth gives 16, one byte more gives none (never a clamped 16).
+    #[test]
+    fn budget_store_floor_replaces_the_private_rows() {
+        use super::cache::store::*;
+        use super::cache::{CODE_BYTES_MAX, HEAD_BYTES};
+        const GIB: u64 = 1 << 30;
+        let pool = crate::pool::PRODUCTION.mapped_bytes() as u64;
+        let shadow = crate::shadow::POOL_MAX_PAGES as u64;
+        let code_1reg = (CODE_BYTES_MAX - HEAD_BYTES) as u64;
+        // The M4 desktop: 16 GiB host, 8 GiB guest, 4 vCPUs, the default private cache.
+        let m4 = budget(8 * GIB, 16 * GIB, 4, code_1reg, shadow, pool, 2 * GIB, GIB);
+        assert!(m4.store_regions >= 5, "{m4:?}");
+        for host in [8 * GIB, 12 * GIB, 16 * GIB, 24 * GIB, 32 * GIB, 64 * GIB, 128 * GIB] {
+            for ram in [GIB, 2 * GIB, 4 * GIB, 8 * GIB, 16 * GIB, 32 * GIB] {
+                for n in [1u64, 2, 4, 8] {
+                    for code in [code_1reg / 4, code_1reg, 2 * code_1reg, 8 * code_1reg] {
+                        let min_ans = GIB.min(host / 16);
+                        let desired = (ram / 4).min(host.saturating_sub(ram).saturating_sub(3 * GIB)).max(min_ans);
+                        let b = budget(ram, host, n, code, shadow, pool, desired, min_ans);
+                        let floor = (n * code).div_ceil(REGION_CODE);
+                        assert!(
+                            b.store_regions == 0 || b.store_regions >= floor,
+                            "host={host} ram={ram} n={n} code={code}: {} regions under the floor {floor}",
+                            b.store_regions
+                        );
+                    }
+                }
+            }
+        }
+        // Store off is `budget_off`, whose private spans are full; a store's `per_vcpu` is the head-only row's.
+        let off = budget(8 * GIB, 16 * GIB, 4, 2 * code_1reg, shadow, pool, 2 * GIB, GIB);
+        assert_eq!(off, budget_off(8 * GIB, 16 * GIB, 4, 2 * code_1reg, shadow, pool, 2 * GIB, GIB));
+        let full = budget_off(8 * GIB, 16 * GIB, 4, code_1reg, shadow, pool, 2 * GIB, GIB).per_vcpu;
+        let row = |c: usize| super::cache::backing_bytes(super::cache::row_end(c)) as u64;
+        assert_eq!(
+            full - m4.per_vcpu,
+            row(code_1reg as usize) - row(super::cache::STORE_PRIVATE_CAPACITY)
+                + (super::cache::META_BYTES - super::cache::STORE_META_RESERVE) as u64
+        );
+        let big = |code: u64| budget(8 * GIB, 128 * GIB, 1, code, shadow, pool, 2 * GIB, GIB).store_regions;
+        assert_eq!(big(MAX_REGIONS * REGION_CODE), MAX_REGIONS);
+        assert_eq!(big(MAX_REGIONS * REGION_CODE + 1), 0);
+    }
     #[test]
     fn d9_budget_accounts_for_all_private_spans_trims_and_falls_back() {
         use super::cache::store::*;
@@ -6456,21 +6568,24 @@ mod tests {
                 .max(min_ans);
             (desired, min_ans)
         };
-        // All 13 rows from D9 verified outcomes table (`pool = 274 MiB`, `shadow = 64 MiB`, `LOOKUP_BYTES = 128 MiB`):
+        // All 13 rows from D9 verified outcomes table (`pool = 274 MiB`, `shadow = 64 MiB`, `LOOKUP_BYTES = 128 MiB`), with
+        // S4a perf plan (1): a store-mode `avail` counts each vCPU's head-only row and `STORE_META_RESERVE` (374 MiB less a
+        // vCPU than the full row and `META`); a store holds at least `floor_regions`, else the store is off (`budget_off`'s
+        // `avail`, as the 0-region rows):
         let rows: &[(u64, u64, u64, u64, Option<u64>, Option<u64>, u64, u64, u64, bool)] = &[
             (8 * GIB, 4 * GIB, 4, code_1reg, None, None, 0, 0, 512 * MIB, false),
             (8 * GIB, 4 * GIB, 1, code_1reg, None, Some(0), 0, 0, 0, false),
             (8 * GIB, 4 * GIB, 1, code_1reg, None, Some(16 * MIB), 0, 0, 16 * MIB, false),
-            (8 * GIB, 2 * GIB, 1, code_1reg, None, None, 1904 * MIB, 2, 512 * MIB, false),
+            (8 * GIB, 2 * GIB, 1, code_1reg, None, None, 2278 * MIB, 2, 512 * MIB, false),
             (8 * GIB, 2 * GIB, 4, code_1reg, None, None, 0, 0, 512 * MIB, false),
-            (16 * GIB, 4 * GIB, 4, code_1reg, None, None, 6008 * MIB, 4, 1024 * MIB, false),
-            (16 * GIB, 8 * GIB, 2, code_1reg, None, None, 3272 * MIB, 2, 2048 * MIB, false),
-            (16 * GIB, 8 * GIB, 4, code_1reg, None, None, 1912 * MIB, 1, 1498 * MIB, false),
-            (16 * GIB, 8 * GIB, 4, code_1reg, Some(252), None, 1912 * MIB, 2, 1096 * MIB, false),
-            (16 * GIB, 8 * GIB, 4, code_1reg, Some(252), Some(u64::MAX), 1912 * MIB, 2, u64::MAX, true),
+            (16 * GIB, 4 * GIB, 4, code_1reg, None, None, 7504 * MIB, 5, 1024 * MIB, false),
+            (16 * GIB, 8 * GIB, 2, code_1reg, None, None, 4020 * MIB, 4, 2048 * MIB, false),
+            (16 * GIB, 8 * GIB, 4, code_1reg, None, None, 3408 * MIB, 5, 1338 * MIB, false),
+            (16 * GIB, 8 * GIB, 4, code_1reg, Some(252), None, 3408 * MIB, 2, 2048 * MIB, false),
+            (16 * GIB, 8 * GIB, 4, code_1reg, Some(252), Some(u64::MAX), 3408 * MIB, 2, u64::MAX, true),
             (16 * GIB, 8 * GIB, 4, code_2reg, None, None, 1408 * MIB, 0, 1408 * MIB, false),
             (16 * GIB, 8 * GIB, 8, code_1reg, None, None, 0, 0, 1024 * MIB, false),
-            (64 * GIB, 32 * GIB, 8, code_1reg, None, None, 23768 * MIB, 16, 8192 * MIB, false),
+            (64 * GIB, 32 * GIB, 8, code_1reg, None, None, 26760 * MIB, 16, 8192 * MIB, false),
         ];
         for &(host, ram, n, code, shared_mib, mb_ov, exp_avail, exp_r, exp_ans, exp_over) in rows {
             let (desired, min_ans) = bounds(host, ram, mb_ov);

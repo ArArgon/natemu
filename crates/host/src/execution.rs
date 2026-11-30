@@ -803,19 +803,32 @@ fn store_layout_with_off(
     answer_mb_bytes: Option<u64>,
     store_off: bool,
 ) -> Result<(Option<cache::store::Layout>, usize)> {
-    let budget = store_budget_with_answer_mb(
-        ram_bytes,
-        n,
-        code_bytes,
-        shadow_pool_pages,
-        pool_bytes,
-        shared_code_mib,
-        answer_mb_bytes,
-    )?;
+    // S4a perf plan (1): a forced store off takes the store-off budget (full private rows) before any answer allowance,
+    // as the automatic fallback does (`cache::store::budget_off`).
+    let budget = if store_off {
+        let (desired_ans, min_ans) = answer_cap_bounds(host_memory(), Some(ram_bytes as u64), answer_mb_bytes);
+        cache::store::budget_off(
+            ram_bytes as u64,
+            host_memory(),
+            n as u64,
+            code_bytes as u64,
+            shadow_pool_pages as u64,
+            pool_bytes as u64,
+            desired_ans,
+            min_ans,
+        )
+    } else {
+        store_budget_with_answer_mb(
+            ram_bytes,
+            n,
+            code_bytes,
+            shadow_pool_pages,
+            pool_bytes,
+            shared_code_mib,
+            answer_mb_bytes,
+        )?
+    };
     let answer_cap = usize::try_from(budget.answer_cap).unwrap_or(usize::MAX);
-    if store_off {
-        return Ok((None, answer_cap));
-    }
     let layout = (budget.store_regions != 0).then(|| {
         let l = cache::store::Layout::new(budget.store_regions, exec::ram_end(ram_bytes as u64));
         assert!(l.valid());
@@ -928,6 +941,36 @@ fn prepare_at_alias_with_answer_mb(
     shared_code_mib: Option<usize>,
     answer_mb_bytes: Option<u64>,
 ) -> Result<Backing> {
+    prepare_at_alias_with_store(
+        resident,
+        code_bytes,
+        n,
+        ram_bytes,
+        va,
+        pool,
+        image,
+        shadow_pool_pages,
+        shared_code_mib,
+        answer_mb_bytes,
+        None,
+    )
+}
+
+/// [`prepare_at_alias_with_answer_mb`], with the store forced off (`Some(true)`) or left to `NATEMU_STORE_OFF` (`None`).
+#[allow(clippy::too_many_arguments)]
+fn prepare_at_alias_with_store(
+    resident: &str,
+    code_bytes: usize,
+    n: usize,
+    ram_bytes: usize,
+    va: u64,
+    pool: bool,
+    image: &[u8],
+    shadow_pool_pages: usize,
+    shared_code_mib: Option<usize>,
+    answer_mb_bytes: Option<u64>,
+    store_off_override: Option<bool>,
+) -> Result<Backing> {
     if !shadow::pool_pages_valid(shadow_pool_pages as u64) {
         return Err(shadow_pool_error(shadow_pool_pages));
     }
@@ -962,9 +1005,6 @@ fn prepare_at_alias_with_answer_mb(
             cache::CODE_CAPACITY_MAX
         ));
     }
-    // The code area's linear end (one region, or a row of them) and its backing: the head once, then each region's code.
-    let code_end = cache::row_end(code_bytes);
-    let stride = exec::BACKING_BYTES + cache::backing_bytes(code_end);
     let pool_layout = if pool {
         pool_layout_from_env()?
     } else {
@@ -977,7 +1017,7 @@ fn prepare_at_alias_with_answer_mb(
         Err(std::env::VarError::NotPresent) => None,
         Err(e) => return Err(format!("NATEMU_STORE_OFF: {e}")),
     };
-    let store_off = store_off_from(store_off_val.as_deref())?;
+    let store_off = store_off_override.unwrap_or(store_off_from(store_off_val.as_deref())?);
     if store_off {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -994,6 +1034,10 @@ fn prepare_at_alias_with_answer_mb(
         answer_mb_bytes,
         store_off,
     )?;
+    // The code area's linear end (one region, or a row of them) and its backing: the head once, then each region's code.
+    // S4a perf plan (1): with the store, the private row is the head alone (`cache::STORE_PRIVATE_CAPACITY`).
+    let code_end = cache::row_end(if store.is_some() { cache::STORE_PRIVATE_CAPACITY } else { code_bytes });
+    let stride = exec::BACKING_BYTES + cache::backing_bytes(code_end);
     let store_offset = n * stride;
     // The pool's span follows the store and precedes guest RAM, so RAM stays the backing's last bytes (N7).
     let pool_offset = store_offset + store.map_or(0, |l| l.backing_bytes() as usize);
@@ -12581,6 +12625,75 @@ mod tests {
         }
         std::fs::remove_file(&path).ok();
     }
+    /// S4a perf plan (1): with the store each vCPU's private row is its head alone (one mapping block); with the store
+    /// forced off it is the whole code area, and the answer cap is the store-off budget's (`cache::store::budget_off`).
+    #[test]
+    fn the_store_replaces_the_private_code_rows() {
+        let path = std::env::temp_dir().join(format!("natemu-store-rows-{}.elf", std::process::id()));
+        std::fs::write(&path, crate::memory::tests::resident_elf(&[(crate::PRIVATE, 4)])).unwrap();
+        let resident = path.to_str().unwrap();
+        let (code, n, ram) = (cache::CODE_BYTES_MAX - cache::HEAD_BYTES, 2, 64 << 20);
+        let at = |off: Option<bool>, mib: Option<usize>| {
+            prepare_at_alias_with_store(
+                resident,
+                code,
+                n,
+                ram,
+                exec::GUEST_STATE_SLOT.start,
+                false,
+                &[],
+                shadow::POOL_MAX_PAGES,
+                mib,
+                Some(1 << 30),
+                off,
+            )
+            .unwrap()
+        };
+        let on = at(None, Some(126));
+        assert_eq!(on.store.map(|l| l.regions), Some(1));
+        assert_eq!(on.stride, exec::BACKING_BYTES + cache::backing_bytes(cache::HEAD_BYTES as u64));
+        assert_eq!(on.stride, exec::BACKING_BYTES + cache::BLOCK, "the head's one mapping block");
+        for v in 0..n {
+            let c: cache::Control = on.vcpu(v).read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
+            assert_eq!((c.code_bytes, c.store_regions), (cache::HEAD_BYTES as u64, 1));
+        }
+        let off = at(Some(true), Some(126));
+        assert!(off.store.is_none());
+        assert_eq!(off.stride, exec::BACKING_BYTES + cache::backing_bytes(cache::row_end(code)));
+        // A forced store off charges the full private rows before the answer cap (review P1.2): find vCPUs enough that
+        // the full rows leave no room while a store's head-only rows still leave the desired cap, then the forced-off
+        // cap must be `budget_off`'s, below the store budget's.
+        let host = host_memory();
+        let big_ram = ((host / 2) as usize).min(exec::MAX_GUEST_RAM_BYTES) & !(cache::BLOCK - 1);
+        let big_code = cache::CODE_CAPACITY_MAX;
+        let (desired, min_ans) = answer_cap_bounds(host, Some(big_ram as u64), None);
+        let shadow = shadow::POOL_MAX_PAGES as u64;
+        let case = (1..=cache::MAX_VCPUS).find_map(|v| {
+            let off = cache::store::budget_off(big_ram as u64, host, v as u64, big_code as u64, shadow, 0, desired, min_ans);
+            let on = cache::store::budget_for_regions(1, big_ram as u64, host, v as u64, big_code as u64, shadow, 0, desired, min_ans);
+            (off.answer_cap < on.answer_cap).then_some((v, off.answer_cap))
+        });
+        let Some((v, expect)) = case else {
+            panic!("no vCPU count separates the store-off and store budgets' answer caps on a {host}-byte host");
+        };
+        let forced = prepare_at_alias_with_store(
+            resident,
+            big_code,
+            v,
+            big_ram,
+            exec::GUEST_STATE_SLOT.start,
+            false,
+            &[],
+            shadow::POOL_MAX_PAGES,
+            Some(126),
+            None,
+            Some(true),
+        )
+        .unwrap();
+        assert!(forced.store.is_none());
+        assert_eq!(forced.answer_cap() as u64, expect, "{v} vCPUs");
+        std::fs::remove_file(&path).ok();
+    }
     #[test]
     fn the_code_area_is_a_row_of_regions_behind_head_aliases() {
         const GIB: usize = 1 << 30;
@@ -12598,7 +12711,21 @@ mod tests {
             (first + 8 * each, 9, 1),
             (cache::CODE_CAPACITY_MAX, cache::MAX_REGIONS as u64, 1),
         ] {
-            let b = prepare(resident, code, n, 4 << 20).unwrap();
+            // (Store off: the private row is the whole code area. With the store it is the head alone, below.)
+            let b = prepare_at_alias_with_store(
+                resident,
+                code,
+                n,
+                4 << 20,
+                exec::GUEST_STATE_SLOT.start,
+                false,
+                &[],
+                shadow::POOL_MAX_PAGES,
+                None,
+                None,
+                Some(true),
+            )
+            .unwrap();
             let end = cache::row_end(code);
             assert_eq!(cache::regions(end), regions);
             assert_eq!(b.stride, exec::BACKING_BYTES + cache::backing_bytes(end));
