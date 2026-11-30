@@ -103,7 +103,58 @@ guarded-direct (`b stub`) instead of checked.
   leaf split or remapped under a link needs the link undone or checked, and a kill would have to take the whole
   leaf's blocks. The stub costs 9 words and one load, all branches direct.
 
-## 4. Tests
+## 4. Links that waited for a vCPU that never came
+
+The `synced` rule defers a direct link into a block until every other vCPU has passed its resident since the
+block's code was synchronized. The plan assumed a timer interrupt does that within milliseconds. A vCPU that spins
+in linked code with no interrupt never does, and every other vCPU's link into newer code then waits for good: a
+linker trip a pass.
+
+- **Seen:** `smp/contain`'s legit spin at a 10 s watchdog and its `unacked` cases (base failures), and the new K1 case
+  `u4-spin-link` at the commit before the fix (`ced14c9e`, rented M4, run `20261130-045719-0a93`): 204,702 linker
+  trips for 200,000 passes at 2 vCPUs, 9.57M at 4.
+- **The kick:** on a deferral (a link, or a forward) the linker kicks each vCPU that is behind and has been in
+  generated code longer than `SYNCED_KICK_TICKS` (2048 counter ticks, about 85 us), once for that stay. The kick
+  is a doorbell stop at its next block boundary, as a kill's; the guest sees nothing. `synced_kicks`.
+- **The fallback:** a vCPU still in the same stay 10 ms after its kick (`SYNCED_STUCK_TICKS`: its doorbell is off, or
+  its host thread does not run) is given up on: the waiting exit is linked checked, which needs nothing of the
+  peer (`links_checked_by.stuck`). It stays checked.
+- **No queue** (hypothesis C): with the kick, `guest-locks` and `guest-hackbench` at 4 vCPUs defer 7.5 to 9.2
+  thousand links a run (70 to 94 thousand before) against 2.5 to 3.2M trips.
+- **After:** `u4-spin-link` 17 to 437 trips and 1 to 31 kicks; `contain`'s legit spin at 10 s ends in under a second,
+  `unacked-v1`, `-v2`, `-v3` are green (rented M4 run `20261130-051812-5fe6`, M2 Max run `20261130-051205-8b38`).
+
+## 5. `synced` stamps the entry, not the exit
+
+Review fix M3 had put `dsb ish` after the `synced` store before every `eret`: with all ones meaning "in its resident"
+and the counter stored on the way out, a linker could read a stale all-ones after the `eret` and link into code
+synchronized after it. That is a store and a barrier on every resident trip (109M on `guest-locks`).
+
+- **Now:** `synced[v]` is the counter read at vCPU v's last entry into its resident (`cache::synced_enter`, one plain
+  store), or all ones while v is away (a host exit, a `wfi` wait, its end). `resume_exception` stores nothing.
+- **The rule is the same:** a direct link into a block of stamp s is written only when every other vCPU's word is
+  above s.
+- **Why it is the B2 rule** (shared-code plan section 4: a vCPU follows a link into words only after a context
+  synchronization event later than their synchronization):
+  - a counter e > s was read inside the resident after the block's synchronization completed, so every run of
+    generated code that vCPU starts from then on begins with an `eret` later than s. A stale read gives an older
+    entry's counter, which only defers;
+  - all ones: the vCPU is away, or on its way back with its store of the counter (`cache::synced_back`) not yet
+    complete. That store is followed by `dsb ish` before anything else, so the linker's read (itself later than s)
+    precedes the barrier's end, and the `eret` follows it. This is the one barrier left, once per return from a wait.
+- **A vCPU starts all ones** (the host's value) and is stamped by the start's `barrier_return`. (Stamping it earlier
+  made waiting APs look behind every block of the boot: 81M deferred links and a 32 s boot, run
+  `20261130-050534-7c9d`; fixed in `e0dc9ffb`.)
+- **What it costs in links:** a peer that entered its resident before s and is still there used to pass (all ones);
+  now the link waits for its next entry. Deferrals on `guest-locks` and `guest-hackbench` at 4 vCPUs: 7.5 to 7.9
+  thousand with the exit stamp, 8.6 to 9.2 thousand with the entry stamp.
+- **The barrier's price** (experiment, rented M4, 1 vCPU so the work is fixed, one run each; run
+  `20261130-052207-c2dd` at `e0dc9ffb` against `-4dbc` at `1814c293`, the same code with the exit store and `dsb`):
+  bench `guest-hackbench` passes 13.14 and 13.11 s against 13.35 and 13.22 s (64.0M system-call trips: about 2.5 ns a
+  trip, 1.2%); bench `guest-locks` 3.79 and 3.73 s against 3.83 and 3.75 s (12.5M trips: about 2.6 ns). At 4 vCPUs
+  the same machine cannot resolve it in single runs (`guest-locks` does 51 to 62M system calls depending on the run).
+
+## 6. Tests
 
 - Unit (`tests/unit -k rust`): the global stub's words decoded (`global_guard_words_read_the_global_table_...`), the
   entry's packing.
@@ -118,3 +169,5 @@ guarded-direct (`b stub`) instead of checked.
   - `u4-gtlb-off`: `NATEMU_GTLB=off`, the same oracle through checked links.
   - `u4-gtlb-mutated`: the negative control. vCPU 0 drops no translation; the oracle must fail in every run
     (`--mutate --expect-fail`): 300 of 600 calls run the old frame's T.
+  - `u4-spin-link` (section 4): strict on `link_trips` (at most a tenth of the passes) and `synced_kicks`.
+- `NATEMU_GTLB=off` and `u4-gtlb-off` are for the experiment's A/B and go before the change set lands.
