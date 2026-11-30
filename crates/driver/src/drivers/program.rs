@@ -14,7 +14,7 @@
 //! point's target into x0, the last word of its move altered (the resident refuses the reply: `bad_reply`); `--tamper KIND` corrupts the cache when the
 //! next block will not fit (KIND `offset`: a link point outside the code, so the reply is refused); `--tamper-after
 //! KIND` corrupts after the run, and the host's self-check must refuse (`links_check`; KIND `word`: a linked word of a
-//! link point made `b .+4`, a link to nothing; `probe-adr`: a split block's probing stub's
+//! link point made `b .`, a link to nothing; `probe-adr`: a split block's probing stub's
 //! `adr`, re-pointed at its hot copy, aimed one word further; a link word has no run-time tamper since U3: nothing
 //! reads one back before a flush); `--forge-stop` writes the stop word (`exec::STOP_WORD`) over the first
 //! block's entry, a stop nobody armed (the resident must halt: `bad_stop`); `--forge-entry W[,W..]` writes those A64
@@ -1029,7 +1029,8 @@ fn forge_exit(object: &mut [u8]) {
 }
 
 /// `--tamper-after word`: the first linked word of a placed block's link point (U3: its trampoline, L-b, or its `svc`
-/// word, L-s) becomes `b .+4`, a branch to no block's entry, guard stub or dispatcher slot (the host's audit,
+/// word, L-s) becomes `b .`, a branch to itself: no block's entry, guard stub or dispatcher slot (`b .+4` could be the
+/// next block's entry, right after the block's last `svc`). The host's audit,
 /// [`execution::check_links`], must refuse it); false when no link was made.
 fn corrupt_link_word(area: Area) -> bool {
     let word = |at: u64| area.cache_word(at);
@@ -1042,7 +1043,7 @@ fn corrupt_link_word(area: Area) -> bool {
             let at_s = u64::from(b.code) + natemu_abi::pic::svc_slot(|o| word(u64::from(b.code) + o), p);
             let linked = [(at_b, word(at_b) != b.admitted_at(p)), (at_s, word(at_s) != natemu_abi::pic::SVC_LINK)];
             if let Some(&(at, _)) = linked.iter().find(|&&(_, l)| l) {
-                area.write_store_word(at, 0x1400_0001); // b .+4
+                area.write_store_word(at, 0x1400_0000); // b .
                 return true;
             }
         }
