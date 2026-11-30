@@ -2521,8 +2521,34 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
         }
     }
     let mut points = 0;
-    // No link is made (U3 builds links in shared code): every link point holds its admitted words, the first word of its
-    // RIP move and the `svc #LINK` after it. PIC study stage 3: an instance's link points are its translation's.
+    let mut linked = 0;
+    // U3: where a link may lead. A direct one: the entry of a placed block with code (its first word, or the word after
+    // an x87 run test's two), or a guarded block's stub. A checked one: a dispatcher slot's first word, in the head
+    // alias of the source's own region.
+    let link_targets: std::collections::HashSet<u64> = blocks
+        .iter()
+        .filter(|t| t.flags & (cache::INSTANCE | cache::SYSTEM) == 0 && t.code_size != 0)
+        .flat_map(|t| {
+            let e = t.entry() - cache::CODE_VA;
+            let stub = (t.flags & cache::GUARDED != 0).then(|| u64::from(t.code) - u64::from(cache::GUARD_LEAD));
+            [Some(e), Some(e + 8), stub].into_iter().flatten()
+        })
+        .collect();
+    let branch = |at: u64| {
+        let w = word(at);
+        (w >> 26 == 5).then(|| at.wrapping_add((((w << 6) as i32 >> 6) as i64 * 4) as u64))
+    };
+    let slot = |from: u64, to: u64| {
+        let head = cache::store::in_region(to);
+        cache::store::region(to) == cache::store::region(from)
+            && head > cache::DISPATCH as u64
+            && head < (cache::DISPATCH + cache::DISPATCH_BYTES) as u64
+            && (head - cache::DISPATCH as u64) % cache::DISPATCH_SLOT_BYTES as u64 == 0
+    };
+    // Every link point holds its admitted words (the first word of its RIP move, or its trampoline's `b` to it, and
+    // the `svc #LINK` after the move) or a link the resident's one patch function may write there (shared-code plan
+    // section 4: L-b in a trampoline, L-s in the `svc` word; never the move's first word). PIC study stage 3: an
+    // instance's link points are its translation's.
     for b in blocks.iter().filter(|b| b.flags & (cache::INSTANCE | cache::SYSTEM) == 0) {
         // Hot/cold layout: a split block's trampolines stand for its exit words as admitted.
         for (from, at) in b.trampolines() {
@@ -2531,28 +2557,39 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
                 Some(p) => word(from) == p.word,
                 None => word(at) == exec::trampoline_word(word(from), from, at),
             };
+            // (A link point's trampoline is checked below with its point: it may hold a link.)
             if !ok {
                 return Err(format!("trampoline of the block at {:#x}: word {:#010x}, its exit word {:#010x}", b.rip, word(at), word(from)));
             }
         }
         for p in b.links.iter().filter(|p| p.offset != 0) {
             points += 1;
-            let w = word(b.link_at(p.offset));
+            let at = b.link_at(p.offset);
+            let w = word(at);
             if w != b.admitted_at(p) {
-                return Err(format!(
-                    "link point patched at {:#x} of block at {:#x}: word {w:#010x} (expected {:#010x})",
-                    p.offset,
-                    b.rip,
-                    b.admitted_at(p)
-                ));
+                // L-b: only where the admitted word is itself a `b` (a trampoline), and only to a block's entry or stub.
+                let direct = natemu_abi::shared::patchable(b.admitted_at(p), w) && branch(at).is_some_and(|to| link_targets.contains(&to));
+                if !direct {
+                    return Err(format!(
+                        "link point patched at {:#x} of block at {:#x}: word {w:#010x} (admitted {:#010x}) is no link to a block's entry",
+                        p.offset,
+                        b.rip,
+                        b.admitted_at(p)
+                    ));
+                }
+                linked += 1;
             }
             let svc = u64::from(b.code) + natemu_abi::pic::svc_slot(|o| word(u64::from(b.code) + o), p);
             let w = word(svc);
             if w != natemu_abi::pic::SVC_LINK {
-                return Err(format!(
-                    "exit patched at {:#x} of block at {:#x}: word {w:#010x} (expected SVC_LINK)",
-                    p.offset, b.rip
-                ));
+                // L-s: a direct link, or a checked one into a dispatcher slot of the block's own region.
+                if !branch(svc).is_some_and(|to| link_targets.contains(&to) || slot(svc, to)) {
+                    return Err(format!(
+                        "exit patched at {:#x} of block at {:#x}: word {w:#010x} is neither SVC_LINK nor a link",
+                        p.offset, b.rip
+                    ));
+                }
+                linked += 1;
             }
         }
     }
@@ -2622,7 +2659,7 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
             }
         }
     }
-    Ok((points, 0))
+    Ok((points, linked))
 }
 
 /// Why execution stopped.
@@ -13551,10 +13588,25 @@ mod tests {
         let b_self = b_to(sb.entry_at(0));
         mem_1.write_record(store_off_1 + 12, natemu_abi::pic::SVC_LINK);
         assert_eq!(check_links(area_1), Ok((1, 0)));
-        // A patched exit (into a dispatcher slot, or a self-loop) fails the audit.
-        mem_1.write_record(store_off_1 + 12, b_slot1);
-        assert!(check_links(area_1).is_err());
+        // U3: an exit linked in its `svc` word passes: into a dispatcher slot of the block's own region (checked), or
+        // to a block's entry (direct; here its own).
+        mem_1.write_record(store_off_1 + 12, b_to(cache::store::head_at(svc_1, slot1_off)));
+        assert_eq!(check_links(area_1), Ok((1, 1)));
         mem_1.write_record(store_off_1 + 12, b_self);
+        assert_eq!(check_links(area_1), Ok((1, 1)));
+        // Not a slot of its own region, not a slot's first word, not an entry, not a branch: each fails.
+        assert_eq!(b_slot1, b_to(cache::store::head_at(svc_1, slot1_off)));
+        mem_1.write_record(store_off_1 + 12, b_to(slot1_off + cache::REGION_BYTES));
+        assert!(check_links(area_1).is_err(), "another region's head");
+        mem_1.write_record(store_off_1 + 12, b_to(cache::store::head_at(svc_1, slot1_off + 4)));
+        assert!(check_links(area_1).is_err());
+        mem_1.write_record(store_off_1 + 12, b_to(sb.entry_at(0) + 4));
+        assert!(check_links(area_1).is_err());
+        mem_1.write_record(store_off_1 + 12, 0xd280_0000u32);
+        assert!(check_links(area_1).is_err());
+        // The first word of a RIP move is never a link (the mutation the patch function refuses).
+        mem_1.write_record(store_off_1 + 12, natemu_abi::pic::SVC_LINK);
+        mem_1.write_record(store_off_1 + 8, b_self);
         assert!(check_links(area_1).is_err());
     }
 
