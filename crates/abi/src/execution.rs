@@ -33,7 +33,11 @@ use crate::{
 /// 45: U3: each vCPU's stop RIP and host fences published beside `synced` ([`cache::store::limits_at`]).
 /// 46: `Block::adopters`, `Unified::adoption_refills`.
 /// 47: U6: `Control::sys_current`.
-pub const MODE: u64 = 47;
+/// 49: U6 experiment 1 (its branch's 47 and 48, renumbered over the other U6 track's 47): the counters
+/// (`Unified::link_none`, `links_checked_by`, `transfers_checked`, `cold_exits_by`, ...), forwarding at dead guard
+/// stubs (`Control::guard_dead_stub`), the global-page code TLB ([`cache::GTLB`]: supervisor blocks of global pages
+/// get guard stubs, the supervisor space maps the code TLB's block too), `Control::synced_kicked`.
+pub const MODE: u64 = 49;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -973,6 +977,44 @@ pub mod cache {
     pub const CTLB_ENTRIES: usize = 1 << 15;
     pub const CTLB_LIST: usize = CTLB + 8 * CTLB_ENTRIES;
     pub const CTLB_LIST_ENTRIES: usize = 4096;
+    /// U6: the global-page code TLB, in the code TLB's block after its list: supervisor fetch translations through
+    /// global leaves, as a TLB holds its global entries. [`GTLB_ENTRIES`] u64 (0: empty), slot [`gtlb_slot`], entry
+    /// [`gtlb_entry`]. A CR3 load leaves it; a flush of global translations, a reset and a rebuilt frame arena empty
+    /// it; INVLPG and #PF empty the page's slot (its 2 MiB region's when a large leaf filled one there); a kill of a
+    /// frame empties the slots that hold it ([`GTLB_ITEM`]). The stub of a guarded supervisor block reads it
+    /// ([`guard_words`]); both shadow spaces map the block read-only.
+    pub const GTLB: usize = CTLB_LIST + 4 * CTLB_LIST_ENTRIES + 16 * 1024;
+    pub const GTLB_ENTRIES: usize = 1 << 14;
+    const _: () = assert!(GTLB % 4096 == 0 && GTLB + 8 * GTLB_ENTRIES <= ORACLE_IDS);
+    /// U6: whether a guarded block at `rip` is guarded by the global-page code TLB (an address of the upper half; the
+    /// user code TLB serves the lower one, [`ctlb_frame_ok`]).
+    pub const fn guard_global(rip: u64) -> bool {
+        rip >> 63 != 0
+    }
+    /// The global-page code TLB's slot of linear address `va`'s page: its page number's low 14 bits.
+    pub const fn gtlb_slot(va: u64) -> usize {
+        (va >> 12) as usize & (GTLB_ENTRIES - 1)
+    }
+    /// The entry that says the upper-half page of `va` is fetched from the 4 KiB frame at `gpa`: the frame's page
+    /// number (below 2^27 - 1, [`gtlb_frame_ok`]) and the address's bits 26-46 (the ones above the slot's; bit 47 and
+    /// up are ones), packed to 48 bits, plus one (0 is empty), with the low 16 bits of the frame's code generation in
+    /// bits 48-63 as in [`ctlb_entry`].
+    pub const fn gtlb_entry(va: u64, gpa: u64, generation: u32) -> u64 {
+        (((gpa >> 12) | (va >> 26 & 0x1f_ffff) << 27) + 1) | (generation as u64 & 0xffff) << 48
+    }
+    /// The frame (its page number) a global-page code-TLB entry names; an empty one names none.
+    pub const fn gtlb_frame(entry: u64) -> Option<u64> {
+        if entry == 0 { None } else { Some(((entry & ((1 << 48) - 1)) - 1) & ((1 << 27) - 1)) }
+    }
+    /// Whether a global-page code-TLB entry is `va`'s page from the frame at `gpa`, under any generation.
+    pub const fn gtlb_names(entry: u64, va: u64, gpa: u64) -> bool {
+        entry & ((1 << 48) - 1) == gtlb_entry(va, gpa, 0)
+    }
+    /// A block of the page at `va` from the frame at `gpa` can have a global-page code-TLB entry: a canonical address
+    /// of the upper half and a frame page number below 2^27 - 1 (so the entry plus one stays below 2^48).
+    pub const fn gtlb_frame_ok(va: u64, gpa: u64) -> bool {
+        gpa >> 12 < (1 << 27) - 1 && va >> 47 == 0x1_ffff
+    }
     /// S4a oracle: independent block ID log placed in unused [`CTLB`] tail (outside `ctlb_clear()`), populated
     /// before `ChunkTable` publication when `Control::check_block_at != 0`.
     pub const ORACLE_IDS: usize = CTLB + 512 * 1024;
@@ -1039,15 +1081,22 @@ pub mod cache {
     /// +32 cbnz x1, +40
     /// +36 b entry
     /// +40 adr x1, .                             names the stub to the resident ([`GUARD_MISS_ADR`])
-    /// +44 movz x0, #r0;  movk x0, #r1, lsl #16;  movk x0, #r2, lsl #32
+    /// +44 movz x0, #r0;  movk x0, #r1, lsl #16;  movk x0, #r2, lsl #32      (`movn x0, #!r0` first for an upper-half RIP)
     /// +56 b GUARD_MISS
     /// +60 brk #0                                never reached
     /// ```
     pub const fn guard_words(at: u64, entry: u64, rip: u64, gpa: u64, generation: u32, guest_state_va: u64) -> [u32; 16] {
-        let a = ctlb_delta(guest_state_va) + 8 * ctlb_slot(rip) as i64;
+        // U6: a block of the upper half reads the global-page code TLB, and its miss rebuilds its RIP with a `movn`
+        // (bits 48-63 are ones).
+        let global = guard_global(rip);
+        let a = if global {
+            ctlb_delta(guest_state_va) + (GTLB - CTLB) as i64 + 8 * gtlb_slot(rip) as i64
+        } else {
+            ctlb_delta(guest_state_va) + 8 * ctlb_slot(rip) as i64
+        };
         let off = a.rem_euclid(4096) as u32;
         let pages = if a >= 0 { 0x9140_0000u32 | ((a >> 12) as u32) << 10 } else { 0xd140_0000 | (((off as i64 - a) >> 12) as u32) << 10 };
-        let e = ctlb_entry(rip, gpa, generation);
+        let e = if global { gtlb_entry(rip, gpa, generation) } else { ctlb_entry(rip, gpa, generation) };
         const fn mov(keep: bool, hw: u32, v: u64, rd: u32) -> u32 {
             (if keep { 0xf280_0000u32 } else { 0xd280_0000 }) | hw << 21 | ((v >> (16 * hw)) as u32 & 0xffff) << 5 | rd
         }
@@ -1066,7 +1115,7 @@ pub mod cache {
             0xb500_0001 | 2 << 5,
             b(at + 36, entry),
             0x1000_0001,
-            mov(false, 0, rip, 0),
+            if global { 0x9280_0000 | (!rip as u32 & 0xffff) << 5 } else { mov(false, 0, rip, 0) },
             mov(true, 1, rip, 0),
             mov(true, 2, rip, 0),
             b(at + 56, head_at(at + 56, GUARD_MISS as u64)),
@@ -1116,7 +1165,23 @@ pub mod cache {
         pub lnext: u32,
     }
     /// U3: an item's `entry >> 16` for a code-TLB slot (its `block_id` field holds the slot), on a frame chain only.
+    /// U6: how long (counter ticks; about 85 us at 24 MHz) a vCPU may stay in generated code, behind a block's stamp,
+    /// before a vCPU whose direct link waits for it kicks it through its resident. A guest's timer tick does that
+    /// anyway every few milliseconds; a vCPU that spins with no interrupt at all never would, and every link into
+    /// code newer than its last entry would wait for good.
+    pub const SYNCED_KICK_TICKS: u64 = 2048;
+    /// U6: how long after its kick (counter ticks; about 100 ms at 24 MHz) a vCPU whose word has not moved is given up
+    /// on: the waiting exit is linked checked, for good. A vCPU whose doorbell is off gets there. So can one whose
+    /// host thread macOS has not run for that long, or one that sits in its resident that long without being away
+    /// (the word says when it was last seen in its resident, not that it left), which is why the bound is long:
+    /// `links_checked_by.stuck` counts the exits it costs.
+    pub const SYNCED_STUCK_TICKS: u64 = 2_400_000;
+    /// U6: the deferred links a vCPU keeps ([`Control::link_queue`]), and how many later trips each is tried at.
+    pub const LINK_QUEUE: usize = 8;
+    pub const LINK_QUEUE_TRIES: u64 = 16;
     pub const CTLB_ITEM: u32 = 0xffff;
+    /// U6: the same for a slot of the global-page code TLB ([`GTLB`]).
+    pub const GTLB_ITEM: u32 = 0xfffe;
     /// U2 piece L: the heads of the linear chains of this vCPU's L1 items, [`LIN_BUCKETS`] `u64` words each: `{TLB epoch
     /// (high 32 bits, [`Control::epoch`]'s low ones; the global heads keep 0), first item + 1 (low 32)}`. A bucket is
     /// [`lin_bucket`] of a linear page number, or of [`LIN_REGION`]` | page >> 9` for an entry filled through a 2 MiB
@@ -1904,6 +1969,25 @@ pub mod cache {
         pub store_test_in_shared: [u64; 3],
         /// I2 region-3 observability fields (`GUARD_MISS` ELR, region-3 linker traps & split completions, live samples). Appended.
         pub guard_miss_elr: u64,
+        /// U6: the code-area offset of the dead guard stub the last guard miss came from (0: none, or a live one):
+        /// the next code-TLB fill of a block of its RIP makes it forward there ([`Unified::guard_forwards`]).
+        pub guard_dead_stub: u64,
+        /// U6: the 2 MiB regions a large leaf filled a slot of the global-page code TLB in (as `ctlb_regions`), and
+        /// whether it holds any entry.
+        pub gtlb_regions: [u64; 16],
+        pub gtlb_any: u64,
+        /// U6 (`NATEMU_GTLB=off`): 1 places no global-page guard stub (the A/B's other side).
+        pub gtlb_off: u64,
+        /// U6: per vCPU, the `synced` value it had when this vCPU last kicked it for being behind a stamp (one kick
+        /// for each stay of a peer in generated code, [`SYNCED_KICK_TICKS`]).
+        pub synced_kicked: [u64; MAX_VCPUS],
+        /// U6 (hypothesis C): the direct links this vCPU deferred for `synced` and has not made yet, each `[source id |
+        /// target id << 32 (0: free), the address the source ran at, the exit's RIP, the flush generation, tries]`:
+        /// made at its next linker trip or miss, whichever exit that is ([`LINK_QUEUE`] of them, the oldest replaced).
+        pub link_queue: [[u64; 5]; LINK_QUEUE],
+        pub link_queue_next: u64,
+        /// U6: and the counter at that kick ([`SYNCED_STUCK_TICKS`] counts from it).
+        pub synced_kick_at: [u64; MAX_VCPUS],
         pub r3_linker_traps: u64,
         pub r3_split_completions: u64,
         pub irq_dispatch_sample: [u64; 3],
@@ -2069,8 +2153,74 @@ pub mod cache {
         pub transfers: [[u64; 2]; 5],
         /// L1 fills of a peer's block this vCPU had adopted before (its entry was emptied or evicted since).
         pub adoption_refills: u64,
+        /// U6: linker trips that made no link and are in none of `links_deferred_synced`, `links_armed`, by cause
+        /// ([`unified::NO_LINK`]).
+        pub link_none: [u64; 6],
+        /// U6: the checked links made, by why the exit is not direct ([`unified::CHECKED_BY`]).
+        pub links_checked_by: [u64; 8],
+        /// U6: the sampled checked transfers (`transfers[CHECKED]`) by what this vCPU's L1 held for the exit's
+        /// target at the stop ([`unified::CHECKED_TO`]), each `[supervisor, user]`.
+        pub transfers_checked: [[u64; 2]; 6],
+        /// U6: those of them whose source is position-independent code, `[supervisor, user]`.
+        pub transfers_checked_pic: [u64; 2],
+        /// U6: `Control::cold_exits` by what the exit's `svc` word held when the linker looked
+        /// ([`unified::COLD_EXITS`]).
+        pub cold_exits_by: [u64; 2],
+        /// U6: dead guard stubs made to forward to their page's live block of the same RIP (`nop` -> `b` its stub).
+        pub guard_forwards: u64,
+        /// U6: forwards not made, [`unified::NO_FORWARD`].
+        pub forward_none: [u64; 4],
+        /// U6: guard misses at a global-page stub (among `guard_misses`); global-page code-TLB fills; fills not made
+        /// because this vCPU's walk of the page found no global leaf; the table emptied (a global flush, a reset, the
+        /// arena); INVLPG and #PF that emptied a slot of it; its slots emptied by kills; guarded links made from
+        /// supervisor code (among `links_guarded`).
+        pub guard_misses_global: u64,
+        pub gtlb_fills: u64,
+        pub gtlb_unfilled: u64,
+        pub gtlb_clears: u64,
+        pub gtlb_invalidated: u64,
+        pub gtlb_drained: u64,
+        pub links_guarded_sup: u64,
+        /// U6: kicks sent to a vCPU that had stayed in generated code past [`SYNCED_KICK_TICKS`] while a direct link
+        /// (or a forward) waited for it.
+        pub synced_kicks: u64,
+        /// U6: the sampled checked transfers that leave an absolute source for a guarded block its L1 holds (a link
+        /// that would be guarded but for `b` reach), `[supervisor, user]`.
+        pub transfers_checked_far: [u64; 2],
+        /// U6: deferred links queued, and those made from the queue at a later trip.
+        pub links_queued: u64,
+        pub links_queue_made: u64,
     }
     pub mod unified {
+        /// [`super::Unified::link_none`]'s causes: the boundary moved before the link (a system instruction ran, an
+        /// event was delivered, the cache was flushed); no source to link (the step block, a dead block); the target
+        /// is not linked to (the step block, a breakpoint, an STI-first self-exit); a dead end or another context;
+        /// no form (a REP self-exit, no dispatcher slot); every word held a link already (a peer made it).
+        pub const NO_LINK: [&str; 6] = ["moved", "source", "target", "context", "form", "already"];
+        pub const NO_MOVED: usize = 0;
+        pub const NO_SOURCE: usize = 1;
+        pub const NO_TARGET: usize = 2;
+        pub const NO_DEAD: usize = 3;
+        pub const NO_FORM: usize = 4;
+        pub const NO_ALREADY: usize = 5;
+        /// [`super::Unified::links_checked_by`]'s reasons: a supervisor context's exit to an absolute block on one
+        /// page (what a global-page code TLB could guard) and its other exits; a user context's exit from
+        /// position-independent code, from absolute code into position-independent code, into an absolute block
+        /// with no guard stub, and across an x87 guess; and a direct link out of `b` reach.
+        /// And a direct link given up on because a peer stayed behind its target's stamp past its kick
+        /// ([`super::SYNCED_STUCK_TICKS`]).
+        pub const CHECKED_BY: [&str; 8] = ["sup_abs1", "sup_other", "pic_source", "pic_target", "unguarded", "spec", "far", "stuck"];
+        /// [`super::Unified::transfers_checked`]'s classes: the target's L1 entry enters an absolute block on one
+        /// page through a global leaf, through a non-global one, an absolute block on two pages, a
+        /// position-independent one, anything else; or the table holds no entry for it (the slot misses).
+        pub const CHECKED_TO: [&str; 6] = ["abs1_global", "abs1", "abs2", "pic", "other", "miss"];
+        /// [`super::Unified::cold_exits_by`]: the `svc` word was a link by then (a peer linked the exit after this
+        /// vCPU passed its trampoline), or still the `svc`.
+        pub const COLD_EXITS: [&str; 2] = ["raced", "svc_left"];
+        /// [`super::Unified::forward_none`]: the block found is no successor of the dead stub's (another RIP or
+        /// context, no stub, an x87 guess the stub's sources may lack); a vCPU has a breakpoint armed or a limit in
+        /// the block; a peer is behind its stamp; the stub forwards already or is out of reach.
+        pub const NO_FORWARD: [&str; 4] = ["other", "armed", "synced", "lost"];
         /// [`super::Unified::l1_emptied`]'s causes, in order.
         pub const EMPTIED: [&str; 6] = ["cr3", "invlpg", "fault", "kill", "arena", "evicted"];
         pub const CR3: usize = 0;
@@ -6438,6 +6588,62 @@ mod tests {
         }
     }
     #[test]
+    fn global_guard_words_read_the_global_table_and_rebuild_an_upper_half_rip() {
+        // U6: the stub of a block of the upper half, decoded as the CPU runs it: the slot is the global-page code
+        // TLB's, the compared value its entry, and the miss leaves the whole 64-bit RIP in x0.
+        use super::cache::{
+            CTLB, GTLB, GTLB_ENTRIES, ctlb_delta, ctlb_entry, ctlb_slot, gtlb_entry, gtlb_frame, gtlb_frame_ok,
+            gtlb_names, gtlb_slot, guard_global, guard_words,
+        };
+        let gpa = 0x1234_5000u64;
+        for block in [0u64, 1, 300, 509, 510, 511] {
+            let gsv = 0xffff_8f00_0000_0000u64 | block << 21 | 0x7000;
+            for rip in [0xffff_ffff_8100_0000u64, 0xffff_ffff_81ab_cdef, 0xffff_ffff_c012_3456, 0xffff_8000_0000_0000, u64::MAX - 15] {
+                assert!(guard_global(rip) && gtlb_frame_ok(rip, gpa));
+                for generation in [0u32, 1, 0xfffe, 0x1_0000, 0x1234_abcd] {
+                    let w = guard_words(0x3_0000, 0x3_0400, rip, gpa, generation, gsv);
+                    assert_eq!(w[0], 0xd503_201f);
+                    let pages = u64::from(w[1] >> 10 & 0xfff) << 12;
+                    let x1 = if w[1] & 0xff00_0000 == 0x9100_0000 { gsv.wrapping_add(pages) } else { gsv.wrapping_sub(pages) };
+                    let slot = x1 + u64::from(w[2] >> 10 & 0xfff) * 8;
+                    assert_eq!(slot as i64 - gsv as i64, ctlb_delta(gsv) + (GTLB - CTLB) as i64 + 8 * gtlb_slot(rip) as i64);
+                    let e = (3..7).fold(0u64, |v, k| v | u64::from(w[k] >> 5 & 0xffff) << (16 * (k - 3)));
+                    assert_eq!(e, gtlb_entry(rip, gpa, generation));
+                    assert_eq!(w[11] & 0xffe0_001f, 0x9280_0000, "movn x0");
+                    let mut x0 = !u64::from(w[11] >> 5 & 0xffff);
+                    for (k, hw) in [(12, 1u32), (13, 2)] {
+                        assert_eq!(w[k] & 0xffe0_001f, 0xf280_0000 | hw << 21, "movk x0");
+                        x0 = x0 & !(0xffff << (16 * hw)) | u64::from(w[k] >> 5 & 0xffff) << (16 * hw);
+                    }
+                    assert_eq!(x0, rip);
+                    assert!((1..16).all(|k| !crate::shared::patchable(w[k], 0x1400_0000) || k == 9 || k == 14));
+                }
+            }
+        }
+        // The entry: never empty, 48 bits before the generation, and two pages of one slot, two frames or two
+        // generations differ. A user address or a frame too high has none.
+        let va = 0xffff_ffff_8123_4000u64;
+        let other = va - (GTLB_ENTRIES as u64) * 4096;
+        assert_eq!(gtlb_slot(va), gtlb_slot(other));
+        assert_ne!(gtlb_entry(va, gpa, 0), gtlb_entry(other, gpa, 0));
+        assert_ne!(gtlb_entry(va, gpa, 0), gtlb_entry(va, gpa + 4096, 0));
+        assert_ne!(gtlb_entry(va, gpa, 7), gtlb_entry(va, gpa, 8));
+        assert_ne!(gtlb_entry(0xffff_8000_0000_0000, 0, 0), 0);
+        let top = ((1u64 << 27) - 2) << 12;
+        assert!(gtlb_frame_ok(u64::MAX, top) && !gtlb_frame_ok(u64::MAX, top + 4096));
+        assert!(gtlb_entry(u64::MAX, top, 0) < 1 << 48);
+        assert!(!gtlb_frame_ok(0x7fff_ffff_f000, gpa) && !gtlb_frame_ok(0xfffe_ffff_ffff_f000, gpa) && !guard_global(0x7fff_ffff_f000));
+        for generation in [0, 0xffff, 0x1234_5678] {
+            let e = gtlb_entry(va, gpa, generation);
+            assert_eq!(gtlb_frame(e), Some(gpa >> 12));
+            assert!(gtlb_names(e, va, gpa) && !gtlb_names(e, other, gpa) && !gtlb_names(e, va, gpa + 4096));
+        }
+        assert_eq!(gtlb_frame(0), None);
+        // The two tables are apart: a user stub and a global one never read the same slot.
+        assert!(GTLB >= CTLB + 8 * super::cache::CTLB_ENTRIES + 4 * super::cache::CTLB_LIST_ENTRIES);
+        let _ = (ctlb_entry(0, 0, 0), ctlb_slot(0));
+    }
+    #[test]
     fn is_dispatch_pc_normalizes_all_regions() {
         use super::cache::{
             CODE_VA, DISPATCH_BYTES, DISPATCH_MISS, DISPATCH_VA, HEAD_BYTES, REGION_BYTES, REGION_HEAD, TAIL,
@@ -8024,7 +8230,7 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 47);
+        assert_eq!(MODE, 49);
         assert_eq!(cache::SPLIT_GEN_LEN, 256);
         assert_eq!(cache::SPLIT_GEN, cache::HOST_AWAY + cache::MAX_VCPUS * 8);
         assert_eq!(cache::SPLIT_GEN % 8, 0);

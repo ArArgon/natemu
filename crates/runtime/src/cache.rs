@@ -320,18 +320,49 @@ fn store_layout() -> area::store::Layout {
 pub fn store_epoch() -> u64 {
     unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).epoch) }.load(SeqCst)
 }
-/// U3 (shared-code plan section 4): vCPU `v`'s `synced` word: all ones while it is in its resident (stored at every
-/// entry from generated code, [`synced_enter`]) or away, else the counter at its last `eret` into generated code (the
-/// gate's `resume_exception` stores it).
+/// U3 (shared-code plan section 4), U6: vCPU `v`'s `synced` word: the counter at a moment it was last known to be in
+/// its resident (read at each entry from generated code, [`synced_enter`], and again just before each `eret`, the
+/// gate's `resume_exception`), or all ones while it is away in a wait or a host exit ([`synced_away`]).
+///
+/// The linker's rule ([`behind`]): a direct link into a block of stamp s is written only when every other vCPU's
+/// word is above s. Why that is the B2 rule (a vCPU follows a link into words only after a context synchronization
+/// event later than their synchronization):
+/// - **A counter e > s:** the vCPU read e inside its resident, after the block's synchronization completed, so every
+///   run of generated code it starts from then on begins with an `eret` later than s (the read before an `eret`
+///   too: the `eret` follows it). A stale read gives an older counter, which only defers.
+/// - **All ones:** the vCPU is away, or back in its resident after being away during this stay, or on its way out
+///   with its store of the counter not complete. That one store (the gate finds all ones in the word) is followed by
+///   `dsb ish` before the `eret`, so the linker's read, itself later than s, precedes the barrier's end, and the
+///   `eret` comes after it.
+///
+/// Two things this stands on. The counter is one clock for every vCPU: the host gives each the virtual-timer
+/// offset 0 (`crates/host/src/vm.rs`), so `cntvct_el0` compares across vCPUs, as the stamp's comparison always
+/// assumed. And an exception entry and an `eret` are context synchronization events here (SCTLR_EL1's EIS and EOS
+/// are set), which is what makes "an `eret` later than s" enough.
+///
+/// Before U6 the word was all ones for every stay in the resident and the counter at the `eret`: a store and a
+/// `dsb ish` on every trip's way out (review M3: without the barrier a linker could read a stale all-ones after the
+/// `eret`). With no all-ones for an ordinary stay in the resident, the stores need no barrier: two plain stores a
+/// trip, and the barrier only at the end of a stay that went away (a host exit or a wait: a long trip already). (The entry's store alone would do; the exit's lets a link through as
+/// soon as a peer that was in its resident at the stamp leaves it, instead of at its next entry.)
 fn synced_of(v: usize) -> &'static AtomicU64 {
     unsafe { &*((area::store::LOOKUP_VA + area::store::synced_at(v)) as *const AtomicU64) }
 }
 fn synced_own() -> &'static AtomicU64 {
     synced_of(vcpu())
 }
-/// U3: this vCPU has left generated code: until its next `eret` it runs none, so any block may be linked under it.
+/// U6: this vCPU has entered its resident from generated code: the counter, read here (after the exception entry;
+/// any later `eret` is later than it), in its `synced` word. A plain store: a reader that misses it sees an older
+/// entry.
 #[inline(always)]
 pub fn synced_enter() {
+    let t: u64;
+    unsafe { asm!("mrs {t}, cntvct_el0", t = out(reg) t, options(nomem, nostack, preserves_flags)) };
+    synced_own().store(t, core::sync::atomic::Ordering::Relaxed);
+}
+/// U6: this vCPU goes away (a host exit, a `wfi` wait, its end): it runs no generated code before the `eret` that
+/// ends this stay, so nothing waits for it. (A reader that misses the store sees its last entry and only defers.)
+fn synced_away() {
     synced_own().store(u64::MAX, SeqCst);
 }
 /// U3: the counter, read after a context synchronization: a block's `stamp` once its code is synchronized.
@@ -346,6 +377,35 @@ fn behind(stamp: u64) -> u64 {
     let vcpus = unsafe { (&raw const (*(STATE_VA as *const State)).vcpus).read_volatile() as usize }.min(MAX_VCPUS);
     let me = vcpu();
     (0..vcpus).filter(|&v| v != me && synced_of(v).load(SeqCst) <= stamp).fold(0, |bits, v| bits | 1 << v)
+}
+/// U6: a direct link (or a forward) into code of `stamp` waits for the vCPUs `bits` ([`behind`]). One that has been
+/// in generated code for longer than [`area::SYNCED_KICK_TICKS`] is kicked, once for that stay: it passes its
+/// resident (a doorbell stop at its next block boundary, as a kill's kick; the guest sees nothing), its `synced`
+/// word moves past the stamp, and the link is made at this exit's next trip. Without it a vCPU that spins in linked
+/// code with no interrupt to take holds every other vCPU's new links back for as long as it spins.
+///
+/// True: one of them was kicked for this very stay [`area::SYNCED_STUCK_TICKS`] ago and is still in it (a kick
+/// lands within microseconds on a vCPU that runs): the caller stops waiting for it.
+fn nudge_behind(bits: u64) -> bool {
+    let now = stamp_now();
+    let mut stuck = false;
+    for v in (0..MAX_VCPUS).filter(|v| bits & 1 << v != 0) {
+        let since = synced_of(v).load(SeqCst);
+        // (`MAX`: it is away by now; 0: not started.)
+        if since == u64::MAX || since == 0 || now.wrapping_sub(since) < area::SYNCED_KICK_TICKS {
+            continue;
+        }
+        if control().synced_kicked[v] == since {
+            // (The kick is on its way, or unheard.)
+            stuck |= now.wrapping_sub(control().synced_kick_at[v]) >= area::SYNCED_STUCK_TICKS;
+            continue;
+        }
+        control().synced_kicked[v] = since;
+        control().synced_kick_at[v] = now;
+        kick(v);
+        control().unified.synced_kicks += 1;
+    }
+    stuck
 }
 /// U3: vCPU `v`'s published limit `k` ([`area::store::limits_at`]): two words, start and stop.
 fn limit_words(v: usize, k: usize) -> &'static [AtomicU64; 2] {
@@ -787,6 +847,9 @@ pub fn reset() {
     }
     l1_filter_clear_all();
     ctlb_clear();
+    gtlb_clear();
+    control().guard_dead_stub = 0;
+    control().link_queue = [[0; 5]; area::LINK_QUEUE];
     crate::study::clear_all_evicts();
     {
         let c = control();
@@ -957,8 +1020,9 @@ pub fn fill_head(dispatcher: &[u8]) -> bool {
         }
     }
     synchronize_head(area::DISPATCH as u64, area::DISPATCH_BYTES);
-    // U3: from here on the `eret` path stores the counter in this vCPU's `synced` word (it is in its resident now).
-    synced_own().store(u64::MAX, SeqCst);
+    // U6: all ones, as the host left it: a vCPU starts away (it may wait long for its mailbox or a SIPI), and the
+    // gate stamps it, and completes the store, before its first `eret`.
+    synced_away();
     control().synced_ptr = synced_own() as *const AtomicU64 as u64;
     control().l1_table == 0 && form
 }
@@ -1229,7 +1293,9 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
             b.flags,
             b.guest_bytes,
             b.source_gpa,
-            block_full_entry(code_blk),
+            // (U6: a global page's guarded block is entered at its body, as an unguarded global block is: this
+            // entry is listed and emptied as global entries are, and only direct links use the stub.)
+            if b.flags & GUARDED != 0 && area::guard_global(b.rip) { block_entry(code_blk) } else { block_full_entry(code_blk) },
             block_guard_entry(code_blk),
         )
     };
@@ -1742,6 +1808,8 @@ pub fn tlb(global: bool) {
     };
     ctlb_clear();
     if global {
+        // (U6: the global-page code TLB lives as this vCPU's global L1 entries do: a CR3 load leaves both.)
+        gtlb_clear();
         let now = control().l1_table as usize;
         for t in 0..area::L1_TABLES {
             clear_l1(t);
@@ -2683,6 +2751,14 @@ pub fn ctlb_fill(b: &Block, walked: u32) {
     if b.flags & GUARDED == 0 || b.flags & DEAD != 0 || !guards_on() {
         return;
     }
+    // U6: the dead stub the last guard miss came from forwards to this block, if it is its successor.
+    let dead = core::mem::take(&mut control().guard_dead_stub);
+    if dead != 0 {
+        forward(dead, b);
+    }
+    if area::guard_global(b.rip) {
+        return gtlb_fill(b, walked);
+    }
     let slot = area::ctlb_slot(b.rip);
     // U3 (guard A): the entry holds the frame's generation as this vCPU read it after its mark: `admit` just found it
     // equal to the record's, so the record's it is. Filled under the same rules as an L1 entry, and listed on the
@@ -2745,6 +2821,7 @@ fn ctlb_clear() {
 }
 /// U3 (guard A): every code-TLB entry, when the frame chains that list them are rebuilt or dropped.
 fn ctlb_clear_all() {
+    gtlb_clear();
     let c = control();
     if c.ctlb_listed != 0 {
         unsafe { ptr::write_bytes(ctlb_table(), 0, area::CTLB_ENTRIES) };
@@ -2760,19 +2837,164 @@ pub fn guard_missed(x1: u64) {
     let c = control();
     c.guard_misses += 1;
     c.unified.guard_misses += 1;
+    c.guard_dead_stub = 0;
     let Some(b) = block_at(x1) else { return };
     #[cfg(feature = "link-check")]
     if b.flags & GUARDED == 0 || x1 != block_guard_entry(b) + area::GUARD_MISS_ADR {
         crate::execution::halt_native([x1, u64::from(id_of(b)), u64::from(b.flags)], natemu_abi::execution::stop::LINK_CHECK);
     }
-    if b.flags & GUARDED != 0 && is_dead(b) {
-        control().unified.guard_miss_dead += 1;
+    let c = control();
+    if b.flags & (GUARDED | TAIL_FLAG) != GUARDED {
+        return;
     }
+    if area::guard_global(b.rip) {
+        c.unified.guard_misses_global += 1;
+    }
+    if is_dead(b) {
+        c.unified.guard_miss_dead += 1;
+        // U6: remembered until the miss finds the page's live block ([`ctlb_fill`], [`forward`]).
+        c.guard_dead_stub = u64::from(b.code) - u64::from(GUARD_LEAD);
+    }
+}
+/// U6 (plan U3, forwarding): the guard stub at code-area offset `stub` belongs to a block that is dead by generation,
+/// and `live` is the block this vCPU just admitted after a miss there. If `live` is its successor (the same RIP and
+/// context, guarded, and of an x87 guess every source linked to the dead block admits), the stub's first word, the
+/// reserved `nop`, becomes `b live's stub`: a source still linked to the dead block then reaches the live one's check
+/// with no resident trip.
+///
+/// Sound: whoever branches to the dead stub runs in its context to enter its RIP (a link's source is of the target's
+/// context; the dead block's L1 entries are drained and never filled again), and the live stub checks everything
+/// about entering `live` on the vCPU that arrives (its page, frame and generation in that vCPU's code TLB). Only a
+/// dead stub forwards: a live one that missed for a remap still serves the address spaces it is right for. Dead by
+/// generation is for good (until the flush that takes both blocks). The word is written as a direct link is
+/// ([`link`], sequence G): by [`patch`], only while no vCPU has a breakpoint armed or a limit in `live`, and only
+/// once every other vCPU has passed its resident since `live`'s code was synchronized.
+fn forward(stub: u64, live: &Block) {
+    let live = code_of(live);
+    let Some(dead) = block_at(exec_code_va() + stub) else { return };
+    let to = u64::from(live.code).wrapping_sub(u64::from(GUARD_LEAD));
+    let successor = dead.flags & (GUARDED | TAIL_FLAG) == GUARDED
+        && stub == u64::from(dead.code) - u64::from(GUARD_LEAD)
+        && live.flags & (GUARDED | TAIL_FLAG | PIC | TRANSLATION | INSTANCE) == GUARDED
+        && dead.rip == live.rip
+        && dead.context == live.context
+        && (live.spec == 0 || live.spec == dead.spec)
+        && !core::ptr::eq(dead, live)
+        // (Dead by generation, which is for good: a record that is ready and whose frame was written since. Not one
+        // that is merely not ready, as a record placed at this offset after a reclamation could be.)
+        && state_acquire(dead) & BLOCK_READY != 0
+        && !gens_live(dead)
+        && !is_dead(live);
+    if !successor {
+        control().unified.forward_none[0] += 1;
+        return;
+    }
+    // (As [`link`]: counted before the limits are read.)
+    unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).direct_links) }.fetch_add(1, SeqCst);
+    if armed_count().load(SeqCst) != 0 || limited(live.rip, live.guest_bytes) {
+        control().unified.forward_none[1] += 1;
+        return;
+    }
+    let waits = if live.stamp == 0 { 0 } else { behind(live.stamp) };
+    if live.stamp == 0 || waits != 0 {
+        control().unified.forward_none[2] += 1;
+        nudge_behind(waits);
+        return;
+    }
+    const NOP: u32 = 0xd503_201f;
+    let made = word(stub) == NOP && crate::cache_s1::branch_in_reach(stub, to).is_some_and(|b| patch(stub, NOP, b));
+    let u = &mut control().unified;
+    if made {
+        u.guard_forwards += 1;
+    } else {
+        u.forward_none[3] += 1;
+    }
+}
+fn gtlb_table() -> *mut u64 {
+    lookup_area::<u64>(area::GTLB)
+}
+/// U6: whether blocks of global pages get guard stubs (`NATEMU_GTLB=off`: none).
+pub fn gtlb_on() -> bool {
+    guards_on() && control().gtlb_off == 0
+}
+/// U6: the global-page code TLB gets guarded supervisor block `b`'s page, when this vCPU's walk of it (`walked`) found
+/// a global leaf: the same evidence, at the same moment, as a global L1 entry is filled on ([`fill_l1`]), and emptied
+/// by every event that empties one (INVLPG and #PF of the page or its large leaf's region, a flush of global
+/// translations, a reset), so a slot says no more than "this vCPU's TLB may hold this global translation for a
+/// supervisor fetch". It carries the frame's generation as the user code TLB's entry does, is listed on the frame's
+/// chain, and is drained with it. A walk that found no global leaf (the kernel's text mapped non-global on this
+/// vCPU) fills nothing: the stub misses and the resident enters the block as it would any unguarded one.
+fn gtlb_fill(b: &Block, walked: u32) {
+    if walked & WALK_GLOBAL == 0 || user(b.context) || !area::gtlb_frame_ok(b.rip, b.source_gpa[0]) {
+        control().unified.gtlb_unfilled += 1;
+        return;
+    }
+    let slot = area::gtlb_slot(b.rip);
+    let entry = area::gtlb_entry(b.rip, b.source_gpa[0], b.page_generations[0]);
+    let at = gtlb_table().wrapping_add(slot);
+    if unsafe { at.read() } == entry {
+        return;
+    }
+    let page = (b.source_gpa[0] >> 12) as usize;
+    if page < pages() {
+        // (No room even after the arena is rebuilt, which empties both code TLBs: the stub misses until a fill finds
+        // room.)
+        if control().l1_arena_used + 1 > l1_arena_cap() && !compact_l1_arena(1) {
+            return;
+        }
+        let arena = unsafe { core::slice::from_raw_parts_mut(l1_arena_item(0), area::L1_ARENA_ITEMS) };
+        let (mut h, mut used) = (unsafe { head(page).read() }, control().l1_arena_used);
+        crate::cache_s1::l1_arena_push(&mut h, arena, &mut used, area::GTLB_ITEM as usize, 0, slot as u32);
+        control().l1_arena_used = used;
+        unsafe {
+            head(page).write(h);
+            *summary(area::CODE_PAGES).add(page / MASK_PAGES_PER_WORD / 64) |= 1 << (page / MASK_PAGES_PER_WORD % 64);
+        }
+    }
+    let c = control();
+    if walked & WALK_LARGE != 0 {
+        let (w, bit) = region(b.rip >> 21);
+        c.gtlb_regions[w] |= bit;
+    }
+    c.gtlb_any = 1;
+    unsafe { at.write(entry) };
+    c.unified.gtlb_fills += 1;
+}
+/// U6: the global-page code TLB emptied: a flush of global translations ([`tlb`]), a reset, or the frame arena
+/// rebuilt or dropped (its items went with it).
+fn gtlb_clear() {
+    let c = control();
+    if c.gtlb_any != 0 {
+        unsafe { ptr::write_bytes(gtlb_table(), 0, area::GTLB_ENTRIES) };
+        (c.gtlb_any, c.gtlb_regions) = (0, [0; 16]);
+        c.unified.gtlb_clears += 1;
+    }
+}
+/// U6: INVLPG or #PF at `address` (SDM Vol.3 4.10.4.1: both drop the address's translations, global ones included):
+/// the slot of its page, whatever page it holds, and every slot of its 2 MiB region when a large leaf filled one
+/// there (the slots of a region's 512 pages are 512 different ones).
+fn gtlb_invalidate(address: u64) {
+    let c = control();
+    // (Only an upper-half address has entries here, [`area::gtlb_frame_ok`]: a user address's #PF, by far the most of
+    // these events, would only empty the slot of a kernel page that shares its low page-number bits.)
+    if c.gtlb_any == 0 || !area::guard_global(address) {
+        return;
+    }
+    unsafe { gtlb_table().add(area::gtlb_slot(address)).write(0) };
+    let (w, bit) = region(address >> 21);
+    if c.gtlb_regions[w] & bit != 0 {
+        let base = address & !((2 << 20) - 1);
+        for page in 0..512u64 {
+            unsafe { gtlb_table().add(area::gtlb_slot(base + (page << 12))).write(0) };
+        }
+    }
+    c.unified.gtlb_invalidated += 1;
 }
 /// Frame-keyed plan 8.2: INVLPG or #PF at `address` (SDM Vol.3 4.10.4.1): the slot of its page, whatever page it holds (a
 /// slot may hold another page's entry: emptying it is only conservative), and every slot of its 2 MiB region when a large
 /// leaf filled one there. Unconditional: a guarded block not current is reachable through the table alone.
 fn ctlb_invalidate(address: u64) {
+    gtlb_invalidate(address);
     let c = control();
     if c.ctlb_listed == 0 {
         return;
@@ -2798,7 +3020,17 @@ fn guard_lead(rip: u64, guest_bytes: u32, context: u64, source_gpa: [u64; 2], wa
         && one_page
         && source_gpa[1] == u64::MAX
         && area::ctlb_frame_ok(rip, source_gpa[0]);
-    if fits { GUARD_LEAD } else { 0 }
+    // U6: or a block of a supervisor context on one upper-half page through a global leaf, guarded by the
+    // global-page code TLB ([`gtlb_fill`]). (64-bit code only: 32-bit code has no upper half.)
+    let global = gtlb_on()
+        && !user(context)
+        && !bits32(context)
+        && walked & WALK_GLOBAL != 0
+        && one_page
+        && source_gpa[1] == u64::MAX
+        && area::guard_global(rip)
+        && area::gtlb_frame_ok(rip, source_gpa[0]);
+    if fits || global { GUARD_LEAD } else { 0 }
 }
 /// Frame-keyed plan 8.2: writes guarded block `b`'s stub (its record as it is filed: `code`, its entry) in the [`GUARD_LEAD`]
 /// bytes before its code. It loads the code-TLB slot of `b`'s page (x28 + the table's distance, [`area::ctlb_delta`]) and
@@ -3643,6 +3875,7 @@ pub(crate) fn barrier_leave_host(s: &mut natemu_abi::execution::State) -> u64 {
     if prev & area::AWAY_BARRIER == 0 {
         control().away |= area::AWAY_BARRIER;
         store_barrier(vcpus).leave(v);
+        synced_away();
     }
     prev
 }
@@ -3669,6 +3902,7 @@ pub(crate) fn barrier_leave_wait(s: &mut natemu_abi::execution::State) -> u64 {
         let vcpus = s.vcpus as usize;
         control().away |= area::AWAY_BARRIER;
         store_barrier(vcpus).leave(v);
+        synced_away();
     }
     prev
 }
@@ -3691,6 +3925,7 @@ pub(crate) fn barrier_leave_halt(vcpus: usize) {
     if control().away & area::AWAY_BARRIER == 0 {
         control().away |= area::AWAY_BARRIER;
         store_barrier(vcpus).leave(v);
+        synced_away();
     }
     let _ = take_shadows();
     for i in 0..natemu_abi::execution::cache::DROP_SLOTS {
@@ -3710,6 +3945,8 @@ pub(crate) fn barrier_return(s: &mut natemu_abi::execution::State) {
     let seen = control().barrier_epoch;
     let mut catchup = store_barrier(vcpus).back(v, seen);
     control().away &= !area::AWAY_BARRIER;
+    // (U6: its `synced` word stays all ones to the end of this stay in the resident: the gate's `eret` path stamps
+    // it and completes that store, [`synced_of`].)
     while let Some(e) = catchup {
         crate::execution::peer_flush(s, e);
         let next_seen = control().barrier_epoch;
@@ -4077,6 +4314,7 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
     let source = block_by_id(source_id);
     let target = block_by_id(target_id);
     if is_dead(source) || is_dead(target) || source.context != target.context {
+        control().unified.link_none[area::unified::NO_DEAD] += 1;
         return Linked::None;
     }
     let code = code_of(target);
@@ -4096,16 +4334,23 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
         rep_exit: source.links.iter().any(|p| named(p) && source.rep_exit(u64::from(p.offset))),
         has_slot: true,
     };
-    let form = crate::cache_s1::link_decide(facts);
-    let direct = matches!(form, Form::Local | Form::Guarded);
-    let dest = match form {
+    let mut form = crate::cache_s1::link_decide(facts);
+    let mut direct = matches!(form, Form::Local | Form::Guarded);
+    let mut stuck = false;
+    let mut dest = match form {
         Form::Local => link_entry(source, code),
         Form::Guarded => block_guard_entry(code) - exec_code_va(),
         Form::Checked => match vm_slot(source.context) {
-            0 => return Linked::None,
+            0 => {
+                control().unified.link_none[area::unified::NO_FORM] += 1;
+                return Linked::None;
+            }
             k => area::head_at(u64::from(source.code), slot_at(k)),
         },
-        Form::None => return Linked::None,
+        Form::None => {
+            control().unified.link_none[area::unified::NO_FORM] += 1;
+            return Linked::None;
+        }
     };
     if direct {
         // (Counted before the limits are read: a vCPU that publishes new limits and then reads 0 here knows no direct
@@ -4117,9 +4362,18 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
             control().unified.links_armed += 1;
             return Linked::Armed;
         }
-        if code.stamp == 0 || behind(code.stamp) != 0 {
+        let waits = if code.stamp == 0 { 0 } else { behind(code.stamp) };
+        if code.stamp == 0 || waits != 0 {
             control().unified.links_deferred_synced += 1;
-            return Linked::Deferred;
+            // A peer that stays behind long after its kick (its doorbell is off, or its thread is not running) would
+            // hold this exit at a linker trip a pass for as long as it does: the exit is made checked instead (it
+            // enters through the taker's own L1, which needs nothing of the peer), for good.
+            let slot = if facts.rep_exit { 0 } else { vm_slot(source.context) };
+            if !nudge_behind(waits) || slot == 0 {
+                return Linked::Deferred;
+            }
+            (form, direct, stuck) = (Form::Checked, false, true);
+            dest = area::head_at(u64::from(source.code), slot_at(slot));
         }
     }
     let mut made = 0;
@@ -4152,7 +4406,6 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
         }
     }
     // A direct link's target out of `b` reach (another region): the exit is made checked instead, in its `svc` word.
-    let mut form = form;
     if far && direct && made == 0 && !facts.rep_exit {
         let k = vm_slot(source.context);
         for p in source.links.iter().filter(|p| k != 0 && named(p)) {
@@ -4171,13 +4424,39 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
         c.unified.links_far += 1;
     }
     if made == 0 {
+        c.unified.link_none[area::unified::NO_ALREADY] += 1;
         return Linked::None;
     }
     let target_pic = target.flags & (INSTANCE | TRANSLATION) != 0;
     match form {
         Form::Local => c.unified.links_local += made,
-        Form::Guarded => c.unified.links_guarded += made,
-        _ => c.unified.links_checked += made,
+        Form::Guarded => {
+            c.unified.links_guarded += made;
+            if !user(source.context) {
+                c.unified.links_guarded_sup += made;
+            }
+        }
+        _ => {
+            c.unified.links_checked += made;
+            // U6: why the exit is checked ([`area::unified::CHECKED_BY`]).
+            let one_page = facts.target_absolute && target.source_gpa[1] == u64::MAX;
+            let by = if stuck {
+                7
+            } else if far {
+                6
+            } else if !user(source.context) {
+                usize::from(!one_page || source_pic)
+            } else if source_pic {
+                2
+            } else if !facts.target_absolute {
+                3
+            } else if !facts.spec_ok {
+                5
+            } else {
+                4
+            };
+            c.unified.links_checked_by[by] += made;
+        }
     }
     // (The PIC study's counters, which the K1 report keeps: a checked link with a position-independent end, and links
     // by class.)
@@ -4190,6 +4469,54 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
         counted(count::LINKS + pic::Class::AbsoluteToShared as usize);
     }
     Linked::Made(made)
+}
+/// U6 (hypothesis C): [`link`] deferred the exit of `source_id` to `target_id` for `synced`. Kept, to be made at this
+/// vCPU's next linker trips and misses ([`drain_links`]) instead of at this exit's own next trip: a peer that was in
+/// its resident when the target was stamped has usually left it by then, and the exit's next pass is linked.
+pub fn queue_link(source_id: u32, target_id: u32, here: u64, to: u64, generation: u64) {
+    let c = control();
+    let key = u64::from(source_id) | u64::from(target_id) << 32;
+    if c.link_queue.iter().any(|e| e[0] == key && e[1] == here && e[2] == to) {
+        return;
+    }
+    let at = (c.link_queue_next as usize) % area::LINK_QUEUE;
+    c.link_queue[at] = [key, here, to, generation, 0];
+    c.link_queue_next += 1;
+    c.unified.links_queued += 1;
+}
+/// U6: tries the queued links again (the same [`link`], with every check it makes at a linker trip: both blocks live
+/// by generation, the armed count, the limits, `synced`). An entry of another flush generation is dropped (its ids
+/// are that epoch's), as is one tried [`area::LINK_QUEUE_TRIES`] times. The words linked.
+pub fn drain_links(generation: u64) -> u64 {
+    if control().link_queue.iter().all(|e| e[0] == 0) {
+        return 0;
+    }
+    let mut made = 0;
+    for k in 0..area::LINK_QUEUE {
+        let [key, here, to, of, tries] = control().link_queue[k];
+        if key == 0 {
+            continue;
+        }
+        control().link_queue[k][0] = 0;
+        if of != generation {
+            continue;
+        }
+        // (A retry is not another deferral: the counter keeps counting exits that had to wait.)
+        let deferred = control().unified.links_deferred_synced;
+        let r = link(key as u32, (key >> 32) as u32, here, to);
+        control().unified.links_deferred_synced = deferred;
+        match r {
+            Linked::Made(n) => {
+                made += n;
+                control().unified.links_queue_made += 1;
+            }
+            Linked::Deferred if tries + 1 < area::LINK_QUEUE_TRIES => {
+                control().link_queue[k] = [key, here, to, of, tries + 1];
+            }
+            _ => {}
+        }
+    }
+    made
 }
 /// `link-check` builds (rung 2), at every entry from the resident: the record is ready, and a guarded block's stub is
 /// the 16 words its record makes (its page's generation among them).
@@ -4233,6 +4560,11 @@ fn check_drained(page: usize) {
             crate::execution::halt_native([page as u64, k as u64, 1], natemu_abi::execution::stop::LINK_CHECK);
         }
     }
+    for k in 0..area::GTLB_ENTRIES {
+        if area::gtlb_frame(unsafe { gtlb_table().add(k).read() }) == Some(page as u64) {
+            crate::execution::halt_native([page as u64, k as u64, 2], natemu_abi::execution::stop::LINK_CHECK);
+        }
+    }
 }
 /// U3: counts the exit of `b` at native `offset` (a stop landed on it: one sample of the transfers out of generated
 /// code) by its form as its words stand now and by privilege ([`area::Unified::transfers`]).
@@ -4264,7 +4596,48 @@ pub fn sample_transfer(b: &Block, offset: u64) {
         }
         None => return,
     };
-    control().unified.transfers[form][usize::from(user(origin.context))] += 1;
+    let cpl = usize::from(user(origin.context));
+    control().unified.transfers[form][cpl] += 1;
+    // U6: a checked exit, by what the slot's probe would find for its target in this vCPU's table now
+    // ([`area::unified::CHECKED_TO`]), and whether its source is position-independent.
+    if let (true, Some(p)) = (form == area::unified::CHECKED, point) {
+        let to = pic::moved(p.target, origin.rip, running_rip(origin), bits32(origin.context));
+        let t = control().l1_table as usize;
+        let (w0, w1) = area::l1_slots_of(to);
+        let held = (control().l1_contexts[t] == origin.context)
+            .then(|| [w0, w1].into_iter().find(|&w| !area::segment_slot(t, w) && unsafe { dl1(t, w).read() }[0] == to))
+            .flatten()
+            .filter(|&w| l1_block(t, w) != 0);
+        let far = held.is_some_and(|w| {
+            let target = block_by_id(l1_block(t, w));
+            target.flags & (GUARDED | PIC | TRANSLATION | INSTANCE) == GUARDED
+                && origin.flags & (PIC | TRANSLATION | INSTANCE) == 0
+                && (target.spec == 0 || target.spec == origin.spec)
+        });
+        if far {
+            control().unified.transfers_checked_far[cpl] += 1;
+        }
+        let class = match held {
+            None => 5,
+            Some(w) => {
+                let target = block_by_id(l1_block(t, w));
+                if target.flags & (SYSTEM | STEP) != 0 || target.code_size == 0 {
+                    4
+                } else if target.flags & (PIC | TRANSLATION | INSTANCE) != 0 {
+                    3
+                } else if target.source_gpa[1] != u64::MAX {
+                    2
+                } else {
+                    usize::from(unsafe { l1_owner(t, w).read() } & area::L1_GLOBAL == 0)
+                }
+            }
+        };
+        let u = &mut control().unified;
+        u.transfers_checked[class][cpl] += 1;
+        if origin.flags & (PIC | TRANSLATION | INSTANCE) != 0 {
+            u.transfers_checked_pic[cpl] += 1;
+        }
+    }
 }
 /// `link-check` builds (rung 2), at every patch: nothing is behind the target's stamp, nobody is armed, both blocks
 /// are ready, and the destination is what the form says (the target's entry for frames the source has, its stub at
@@ -4453,6 +4826,7 @@ fn drain_l1_for_page(page: usize) {
     // U2 (sequence E): data only. No block record is read: while this vCPU is away a reclamation may have reused the
     // items' record ids, and a peer's kill is of every block of the frame whatever they were.
     let mut ctlb_emptied = 0u64;
+    let mut gtlb_emptied = 0u64;
     crate::cache_s1::l1_arena_drain_page(&mut h, arena, |t, slot, block_id| {
         if t == area::CTLB_ITEM as usize {
             // U3 (guard A): a code-TLB slot this frame was filled into, if it still holds the frame: after it every
@@ -4461,6 +4835,15 @@ fn drain_l1_for_page(page: usize) {
             if area::ctlb_frame(unsafe { cslot.read() }) == Some(page as u64) {
                 unsafe { cslot.write(0) };
                 ctlb_emptied += 1;
+            }
+            return;
+        }
+        if t == area::GTLB_ITEM as usize {
+            // (U6: the same for a slot of the global-page code TLB.)
+            let gslot = gtlb_table().wrapping_add(block_id as usize & (area::GTLB_ENTRIES - 1));
+            if area::gtlb_frame(unsafe { gslot.read() }) == Some(page as u64) {
+                unsafe { gslot.write(0) };
+                gtlb_emptied += 1;
             }
             return;
         }
@@ -4477,6 +4860,7 @@ fn drain_l1_for_page(page: usize) {
     c.unified.drains += 1;
     c.unified.drained_entries += emptied;
     c.unified.ctlb_drained += ctlb_emptied;
+    c.unified.gtlb_drained += gtlb_emptied;
     c.unified.l1_emptied[area::unified::KILL] += emptied;
     #[cfg(feature = "link-check")]
     check_drained(page);
@@ -4501,7 +4885,12 @@ pub fn invalidate_stop_test(gpa: u64) {
 pub fn drop_own_entries(id: u32) {
     let b = block_by_id(id);
     crate::study::clear_cr3_evict_id(id, b.rip, b.context);
-    if b.flags & GUARDED != 0 {
+    if b.flags & GUARDED != 0 && area::guard_global(b.rip) {
+        let slot = unsafe { gtlb_table().add(area::gtlb_slot(b.rip)) };
+        if area::gtlb_names(unsafe { slot.read() }, b.rip, b.source_gpa[0]) {
+            unsafe { slot.write(0) };
+        }
+    } else if b.flags & GUARDED != 0 {
         let slot = unsafe { ctlb_table().add(area::ctlb_slot(b.rip)) };
         if area::ctlb_names(unsafe { slot.read() }, b.rip, b.source_gpa[0]) {
             unsafe { slot.write(0) };

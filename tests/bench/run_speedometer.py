@@ -201,6 +201,11 @@ def run(args) -> int:
             r['problems'] = problems(r, args.iterations, args.vcpus) + (['capped'] if r['capped'] else [])
             if perf:
                 r['perf'] = gu.perf_summary(perf.read_text(errors='replace')) if perf.exists() else None
+                # (U6: the unified store's counters over the boot, summed over the vCPUs, as the desktop case records them.)
+                import run_desktop
+                if r['perf'] and (u := run_desktop.unified_summary(perf.read_text(errors='replace'))) is not None:
+                    r['perf']['unified'] = u
+                    for line in run_desktop.unified_lines(u): print('  ' + line)
                 if not r['perf']: r['problems'].append('the timing log has no vcpu lines')
             if fill: filled = r
             else: boots.append(r)

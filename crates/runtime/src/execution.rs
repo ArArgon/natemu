@@ -1034,6 +1034,9 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
             && cache::cold_exit(b, o)
         {
             cache::control().cold_exits += 1;
+            // U6: with the `svc` word a link by now, a peer linked the exit after this vCPU passed its trampoline.
+            let raced = cache::readable_word(elr.wrapping_sub(4)) != Some(natemu_abi::pic::SVC_LINK);
+            cache::control().unified.cold_exits_by[usize::from(!raced)] += 1;
         }
         // PIC study stage 3: shared code runs for the address its page-base slot names ([`cache::running_rip`]); its link
         // points' targets are its translation's, moved there (x0, built from the same slot, is the same).
@@ -1079,6 +1082,8 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
                 halt(&s, stop::BAD_LINK)
             }
         };
+        // U6: the links deferred at earlier trips, before anything of this one changes the cache.
+        s.links += cache::drain_links(s.generation);
         let generation = s.generation;
         // A target killed as it was placed is neither linked to nor entered: its instruction is stepped.
         let Some((target, _target_walked)) = find(&mut s) else {
@@ -1105,10 +1110,24 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
             && !(target.flags & cache::block_by_id(src).flags & cache::STI_FIRST != 0 && s.cpu.rip == here)
         {
             let p = crate::perf::enter(crate::perf::PATCH);
-            if let cache::Linked::Made(n) = cache::link(src, tgt, here, exit) {
-                s.links += n;
+            match cache::link(src, tgt, here, exit) {
+                cache::Linked::Made(n) => s.links += n,
+                // (U6: kept, and made at a later trip of any exit.)
+                cache::Linked::Deferred => cache::queue_link(src, tgt, here, exit, s.generation),
+                _ => {}
             }
             crate::perf::leave(p);
+        } else {
+            // U6: why this trip links nothing ([`natemu_abi::execution::cache::unified::NO_LINK`]).
+            use natemu_abi::execution::cache::unified::{NO_MOVED, NO_SOURCE, NO_TARGET};
+            let cause = if s.generation != generation || s.cpu.rip != exit {
+                NO_MOVED
+            } else if source.is_none() {
+                NO_SOURCE
+            } else {
+                NO_TARGET
+            };
+            cache::control().unified.link_none[cause] += 1;
         }
         try_enter(&mut s, target_id);
         dispatch(&mut s)
@@ -3537,6 +3556,8 @@ unsafe fn missed(frame: &NativeFrame) -> ! {
     bank(&mut s.cpu, frame, frame.nzcv, true);
     completed(&mut s);
     s.cpu.rip = frame.x[0];
+    // U6: the links deferred at earlier trips.
+    s.links += cache::drain_links(s.generation);
     #[cfg(feature = "dispatch-study")]
     cache::count_miss(s.cpu.rip, s.cpu.code_context());
     // PIC study (`pic-count` builds only): the miss by what it needs (no walk: as the dispatcher would have found it).
