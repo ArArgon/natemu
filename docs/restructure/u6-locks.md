@@ -95,6 +95,11 @@ Bench `guest-locks`, prototype with (a) at `ebe14080` (before the rebase onto `8
 At 1 vCPU (a) takes back 0.12 of the 0.26 s; at 4 vCPUs about 0.4 of the 1.56 s, inside the prototype's spread there.
 The runs made 8,358 and 9,221 direct fills in 12 and 10 periods.
 
+After the rebase onto `8c2ae5c4` (the position-independent guard), `fe773977` against `8c2ae5c4`, same machine and
+case: 1 vCPU 3.59 / 3.59 s (run `20261130-081328-ab72`) to 3.43 / 3.36 s (`20261130-081316-a5ef`); 4 vCPUs
+6.71 / 7.65 and 6.76 / 6.36 s (`20261130-081327-eb49`, `20261130-081328-3f09`) to 6.50 / 6.17 and 6.24 / 6.19 s
+(`20261130-081316-f34d`, `-46c8`).
+
 ## 5. Tests
 
 - Unit: `low_cr3_classifier_warmup_transitions_and_overrides` (the rule, from `main`).
@@ -108,3 +113,8 @@ The runs made 8,358 and 9,221 direct fills in 12 and 10 periods.
     the rounds' loads end it.
   - `u4-l1-direct-mutated`: the negative control. No vCPU drops its translation; the oracle must fail in every run
     (300 of 1,200 calls run the old frame's T).
+  - A resident broken on purpose (`dce05380`, never to land: a body entry gets no linear items) fails `u4-l1-direct`
+    and `-rate` in every run (150 and 10 of 1,200 calls; rented M4 run `20261130-081353-f2e9`).
+- At `fe773977` (rented M4): `tests/system -k "u4- or k1- or regions or shared-stop"` 1,576 passed, 2 failed
+  (`k1-regions@4#2`, `k1-page-counts@4-diff`; run `20261130-081316-61a8`), the two that `8c2ae5c4` fails as well (run
+  `20261130-081328-4be2`). `tests/unit -k rust` 1,208 passed (M2 Max).
