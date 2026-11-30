@@ -5,8 +5,9 @@
   unsupported  MOV DR7 arming an I/O breakpoint with CR4.DE clear (natemu stops: unsupported_system): the stop's report,
                exact RIP at the MOV, its bytes, RAX as set.
   spin         `inc rax; jmp` back: SIGINFO until two inspections find it in translated code with different RAX (the run
-               goes on after each), then the watchdog's report: the RIP mapped from the native PC (approximate), RAX from the
-               Arm registers.
+               goes on after each), then the watchdog's report: the RIP mapped from the native PC (approximate, in the
+               block; or exact, the RIP it enters, when the PC is in the dispatcher: since D12 the loop's `jmp` back leaves
+               the block through its dispatcher slot every iteration), RAX from the Arm registers.
   host-wait    `out dx, al` in a loop to COM1 on a standard output nobody reads: the pipe fills and the vCPU waits in the
                host's write. SIGINFO until an inspection finds it there, then one report of the host-side progress check
                while the run goes on; then SIGTERM, standard output drained, and the run ends cancelled.
@@ -110,12 +111,17 @@ def main():
     expect = {
         'unsupported': ['stop Resident { stop: 12', '(unsupported_system)', 'stopped at an instruction boundary', '(exact), 64-bit mode, CPL 0',
                         'bytes at rip: 0f 23 f8', 'rax 0x0000000000020001', 'code identity 0x'],
-        'spin': ['stop Watchdog', 'in translated code at native pc', '(approximate: an instruction in [', 'the block has no access sites',
-                 'bytes at rip: 48 ff c0 eb fb', 'code identity 0x'],
+        'spin': ['stop Watchdog', 'in translated code at native pc', 'bytes at rip: 48 ff c0 eb fb', 'code identity 0x'],
         'host-wait': [HOST_CHECK, '(the run goes on)', 'serving a port access', '(exact, as of that exit)',
                       'bytes at rip: ee eb fd', 'rdx 0x00000000000003f8', 'code identity 0x'],
     }[a.case]
     problems += [f'final report lacks {e!r}' for e in expect if e not in last]
+    if a.case == 'spin':
+        # In the block (approximate, between its sites) or in its dispatcher slot (exact: the RIP x0 enters).
+        forms = [['(approximate: an instruction in [', 'the block has no access sites'],
+                 ['rip 0x1000200 (exact: in the dispatcher, entering RIP 0x1000200)']]
+        if not any(all(e in last for e in f) for f in forms):
+            problems.append(f'final report has neither form of the mapped RIP: {forms}')
     if a.case == 'spin' and rax(last) in (None, 0):
         problems.append('the watchdog report has no RAX count')
     if a.case == 'host-wait' and text().count(HOST_CHECK) != 1:
