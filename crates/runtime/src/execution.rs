@@ -1365,10 +1365,6 @@ unsafe fn miss_fast(frame: &NativeFrame) {
     if target.flags & cache::STEP != 0 {
         return decline_fast(fast_decline::STEP);
     }
-    if cache::store_regions() != 0 && target.owner != s.vcpu as u32 {
-        cache::control().foreign_entries += 1;
-        halt(s, stop::BAD_STOP);
-    }
     let target_id = cache::id_of(target);
     let target_entry = if target.flags & cache::GUARDED != 0 {
         cache::block_entry(target)
@@ -3030,10 +3026,6 @@ unsafe fn try_enter(s: &mut State, target_id: Option<u32>) {
     let (is_step, code_id, mut pc) = {
         let block = cache::block_or_step(target_id.unwrap_or(u32::MAX));
         let is_step = block.flags & cache::STEP != 0;
-        if !is_step && cache::store_regions() != 0 && block.owner != s.vcpu as u32 {
-            cache::control().foreign_entries += 1;
-            halt(s, stop::BAD_STOP);
-        }
         let code = cache::code_of(block);
         let code_id = (!is_step).then(|| cache::id_of(code));
         (is_step, code_id, cache::block_entry(code))

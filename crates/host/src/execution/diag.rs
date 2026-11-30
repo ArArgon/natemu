@@ -720,7 +720,6 @@ mod tests {
         let mut ctl: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
         ctl.tail_origin = cache::store::RECORDS_VA + rec_off;
         ctl.tail_origin_epoch = 2; // stale epoch != hdr.epoch (3)
-        ctl.tail_origin_owner = 0;
         area.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, ctl);
         let (t_rip, t_note) = locate(area, cache::store::CODE_VA + cache::TAIL as u64 + 4, None).unwrap();
         assert_eq!(t_rip, 0x7000);

@@ -24,7 +24,9 @@ use crate::{
 /// 39: S3b `GLOBAL_VA` layout (`HOST_AWAY` + `SPLIT_SEQ` before `EVENTS`, `io_test` stride 128).
 /// 40: S3b 256-stripe per-page seqlock `SPLIT_GEN[256]` replacing global `SPLIT_SEQ`.
 /// 41: S4a shared-store placement (owner-only), `ChunkTable`, `PAGE_L1_HEADS` + `L1_ARENA`, `SYS_REC_CHUNKS`, D12, D14.
-pub const MODE: u64 = 41;
+/// 42: U1, the unified store's clean-up: one layout (the store always on, no private code rows), owner-only mode, D12, the
+/// private link records and the private kill path removed (`Control`, `Block` and the lookup area's layout change).
+pub const MODE: u64 = 42;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -2093,10 +2095,6 @@ pub mod cache {
         pub barrier_requests: u64,
         /// S3b: number of VM-wide barriers joined via `peer_flush` (active or `Barrier::back`). Never cleared by `cache::reset()`.
         pub barrier_joins: u64,
-        /// S4a: owner-only peer records skipped in lookup/template/publish.
-        pub peer_blocks_skipped: u64,
-        /// S4a: foreign record entries caught before execution (`BAD_STOP` guard).
-        pub foreign_entries: u64,
         /// S4a: store-full / contention / fallback counters (D14 & §5.2).
         pub store_full_retries: u64,
         pub store_contended_retries: u64,
@@ -2121,9 +2119,8 @@ pub mod cache {
         pub store_rec_end: u64,
         pub store_sys_rec_used: u64,
         pub store_sys_rec_end: u64,
-        /// S4a: `TAIL_ORIGIN` epoch and owner for safe cross-epoch host symbolization.
+        /// S4a: `TAIL_ORIGIN` epoch for safe cross-epoch host symbolization.
         pub tail_origin_epoch: u64,
-        pub tail_origin_owner: u32,
         /// S4a: live entries in private `SYS_REC_CHUNKS`.
         pub sys_rec_chunks_used: u32,
         /// S4a: armed flag for one-shot `store_test` entry accounting.
@@ -8412,7 +8409,7 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 41);
+        assert_eq!(MODE, 42);
         assert_eq!(cache::SPLIT_GEN_LEN, 256);
         assert_eq!(cache::SPLIT_GEN, cache::HOST_AWAY + cache::MAX_VCPUS * 8);
         assert_eq!(cache::SPLIT_GEN % 8, 0);

@@ -306,9 +306,6 @@ pub fn code_write_va() -> u64 {
 pub fn head_write_va() -> u64 {
     area::CODE_WRITE_VA
 }
-fn only_owner() -> Option<u32> {
-    (store_regions() != 0).then_some(vcpu() as u32)
-}
 pub fn write_ptr_for_offset(o: u64) -> *mut u8 {
     if store_regions() == 0 {
         (area::CODE_WRITE_VA + o) as *mut u8
@@ -487,7 +484,7 @@ pub fn page_gen(gpa: u64) -> &'static AtomicU32 {
     &gens[page]
 }
 pub fn gens_live(b: &Block) -> bool {
-    crate::cache_s1::gens_live_in_mode(page_gens(), b, gen_wrapped(), store_regions() != 0)
+    crate::cache_s1::gens_live_in(page_gens(), b, gen_wrapped())
 }
 fn store_bump_gen(gpa: u64) {
     let header = store_header();
@@ -1140,20 +1137,12 @@ fn compact_l1_arena(need: u64) -> bool {
 /// it before the lookup that found it), recording `L1_GLOBAL`/`L1_LARGE` and updating `L1_PAGES`/`L1_GLOBAL_PAGES`.
 pub fn fill_l1(rip: u64, id: u32, walked: u32) {
     assert!(id != 0 && id != area::L1_ID_MASK);
-    let (owner, context, flags, guest_bytes, source_gpa, entry, guard_va) = {
+    let (context, flags, guest_bytes, source_gpa, entry, guard_va) = {
         let b = block_by_id(id);
         assert!(b.flags & area::BLOCK_UNUSED_FLAGS == 0);
-        if store_regions() != 0 && b.owner != vcpu() as u32 {
-            control().foreign_entries += 1;
-            crate::execution::halt_native(
-                [u64::from(id), u64::from(b.owner), vcpu() as u64],
-                natemu_abi::execution::stop::BAD_STOP,
-            );
-        }
         ctlb_fill(b, walked);
         let code_blk = code_of(b);
         (
-            b.owner,
             b.context,
             b.flags,
             b.guest_bytes,
@@ -1162,7 +1151,6 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
             block_guard_entry(code_blk),
         )
     };
-    let _ = owner;
     let t = control().l1_table as usize;
     // (PIC study test [`PIC_TEST_SVC`]: none, so every computed exit and checked link enters the resident, which then
     // enters blocks in a tail after their links are made.)
@@ -1334,10 +1322,8 @@ pub fn kept_at(rip: u64, context: u64) -> Option<&'static Block> {
     #[cfg(feature = "pic-count")]
     {
         if store_regions() != 0 {
-            let me = vcpu() as u32;
             let matches = |b: &Block| {
                 state_acquire(b) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
-                    && b.owner == me
                     && b.rip == rip
                     && b.context == context
                     && b.flags & (DEAD | TRANSLATION | area::INTERPRETED) == 0
@@ -1354,9 +1340,7 @@ pub fn kept_at(rip: u64, context: u64) -> Option<&'static Block> {
             let num_chunks = (store_regions() * area::store::CHUNKS_PER_REGION) as usize;
             for idx in (0..num_chunks).rev() {
                 let ct = store_chunk_table(idx);
-                if unsafe { AtomicU64::from_ptr((&raw const (*ct).epoch).cast_mut()) }.load(Acquire) != epoch
-                    || ct.owner != me
-                {
+                if unsafe { AtomicU64::from_ptr((&raw const (*ct).epoch).cast_mut()) }.load(Acquire) != epoch {
                     continue;
                 }
                 let count = (unsafe { AtomicU32::from_ptr((&raw const (*ct).count).cast_mut()) }.load(Acquire) as usize)
@@ -1388,17 +1372,15 @@ pub fn kept_at(rip: u64, context: u64) -> Option<&'static Block> {
 /// Whether `shared_table()` or `REMAP_INDEX` holds a ready executable block for `(rip, context)` (`page-study`).
 #[cfg_attr(not(feature = "page-study"), allow(dead_code))]
 pub fn has_lookup_candidate(rip: u64, gpa0: u64, context: u64) -> bool {
-    let owner = only_owner();
     let matches = |id: u32| {
         let b = block_by_id(id);
         state_acquire(b) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
-            && owner.is_none_or(|me| b.owner == me)
             && b.flags & (DEAD | TRANSLATION | area::INTERPRETED) == 0
             && b.rip == rip
             && b.context == context
     };
     if shared_table()
-        .find(crate::cache_s1::store_key(gpa0, rip, context, owner), |id| {
+        .find(natemu_abi::fkeys::hash(gpa0, rip, context), |id| {
             if matches(id) {
                 natemu_abi::shared::Probe::Match
             } else {
@@ -1420,17 +1402,11 @@ pub use crate::cache_s1::{BlockSnapshot, LookupBail, Mapped};
 
 /// Verifies `snap.page_generations` against `PAGE_GENS` using active `gen_wrapped`.
 pub fn gens_live_snap(snap: &BlockSnapshot) -> bool {
-    crate::cache_s1::pages_live_in_mode(
-        page_gens(),
-        [snap.paddr, snap.paddr2],
-        snap.page_generations,
-        gen_wrapped(),
-        store_regions() != 0,
-    )
+    crate::cache_s1::pages_live_in(page_gens(), [snap.paddr, snap.paddr2], snap.page_generations, gen_wrapped())
 }
 
 /// Borrow-safe unified `shared::Table` lookup for `(rip, context, gpa0)`: delegates candidate filtering,
-/// `&BlockSnapshot` extraction, `mapped(&snap)` callback, and post-walk re-acquisition to `cache_s1::find_executable_owned`.
+/// `&BlockSnapshot` extraction, `mapped(&snap)` callback, and post-walk re-acquisition to `cache_s1::find_executable`.
 pub fn lookup(
     rip: u64,
     context: u64,
@@ -1438,22 +1414,8 @@ pub fn lookup(
     count_remap: bool,
     mapped: &mut impl FnMut(&BlockSnapshot) -> Mapped,
 ) -> Result<Option<(&'static Block, u32)>, LookupBail> {
-    let mut peer_skipped = 0u64;
-    let (found, remapped) = crate::cache_s1::find_executable_owned(
-        &shared_table(),
-        block_by_id,
-        rip,
-        gpa0,
-        context,
-        page_gens(),
-        &gen_wrapped,
-        only_owner(),
-        &mut peer_skipped,
-        mapped,
-    )?;
-    if peer_skipped != 0 {
-        control().peer_blocks_skipped += peer_skipped;
-    }
+    let (found, remapped) =
+        crate::cache_s1::find_executable(&shared_table(), block_by_id, rip, gpa0, context, page_gens(), &gen_wrapped, mapped)?;
     if remapped || (found.is_none() && count_remap && remap_check(rip, context, gpa0)) {
         control().remapped += 1;
     }
@@ -1479,9 +1441,8 @@ pub fn lookup_peek(
     let page0 = gpa0 & !0xfff;
     let gens = page_gens();
     let gw = gen_wrapped();
-    let owner = only_owner();
     let mut matched_f1 = None;
-    let found = shared_table().find(crate::cache_s1::store_key(gpa0, rip, context, owner), |cand_id| {
+    let found = shared_table().find(natemu_abi::fkeys::hash(gpa0, rip, context), |cand_id| {
         let src_gpa1 = {
             let b = block_by_id(cand_id);
             let st = state_acquire(b);
@@ -1489,9 +1450,6 @@ pub fn lookup_peek(
                 return natemu_abi::shared::Probe::Dead;
             }
             if st & BLOCK_READY == 0 {
-                return natemu_abi::shared::Probe::Other;
-            }
-            if owner.is_some_and(|me| b.owner != me) {
                 return natemu_abi::shared::Probe::Other;
             }
             assert!(b.flags & area::BLOCK_UNUSED_FLAGS == 0);
@@ -1503,7 +1461,7 @@ pub fn lookup_peek(
             {
                 return natemu_abi::shared::Probe::Other;
             }
-            if !crate::cache_s1::gens_live_in_mode(gens, b, gw, owner.is_some()) {
+            if !crate::cache_s1::gens_live_in(gens, b, gw) {
                 return natemu_abi::shared::Probe::Dead;
             }
             b.source_gpa[1]
@@ -1521,13 +1479,10 @@ pub fn lookup_peek(
         };
         let b = block_by_id(cand_id);
         let st_after = state_acquire(b);
-        if st_after & BLOCK_DEAD != 0 || !crate::cache_s1::gens_live_in_mode(gens, b, gw, owner.is_some()) {
+        if st_after & BLOCK_DEAD != 0 || !crate::cache_s1::gens_live_in(gens, b, gw) {
             return natemu_abi::shared::Probe::Dead;
         }
-        if st_after & BLOCK_READY == 0
-            || owner.is_some_and(|me| b.owner != me)
-            || b.flags & DEAD != 0
-        {
+        if st_after & BLOCK_READY == 0 || b.flags & DEAD != 0 {
             return natemu_abi::shared::Probe::Other;
         }
         matched_f1 = f1;
@@ -2079,7 +2034,6 @@ fn publish_id_mode(
         new_id,
         placed_epoch,
         missed,
-        only_owner(),
         l2_cap,
         marked,
         extra_live,
@@ -2941,8 +2895,7 @@ pub fn template(
     context: u64,
     mut page1: impl FnMut(u64) -> MappedPage,
 ) -> (Option<&'static Block>, bool) {
-    let mut peer_skipped = 0u64;
-    let (id, saw_wrong_page1) = crate::cache_s1::find_template_owned(
+    let (id, saw_wrong_page1) = crate::cache_s1::find_template(
         &shared_table(),
         block_by_id,
         rip,
@@ -2951,13 +2904,8 @@ pub fn template(
         control().pic,
         page_gens(),
         &gen_wrapped,
-        only_owner(),
-        &mut peer_skipped,
         &mut page1,
     );
-    if peer_skipped != 0 {
-        control().peer_blocks_skipped += peer_skipped;
-    }
     (id.map(block_by_id), saw_wrong_page1)
 }
 /// Frame-keyed plan step 1a: what the old hint table would have given for the same key: whether its entry still names a block
@@ -2969,7 +2917,6 @@ pub fn hinted(rip: u64, gpa: u64, context: u64) -> bool {
     }
     let b = block_by_id(id);
     state_acquire(b) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
-        && only_owner().is_none_or(|me| b.owner == me)
         && gens_live(b)
         && b.flags & (DEAD | SYSTEM | STEP | RELOCATABLE) == RELOCATABLE
         && b.source_gpa[0] & !0xfff == gpa & !0xfff
@@ -4083,11 +4030,9 @@ pub fn tail(b: &Block, all: bool) -> Option<&'static Block> {
         s.kind == natemu_abi::code_object::kind::SPLIT && probe_branch(code + u64::from(s.native_offset) + 4)
     });
     let origin_epoch = store_epoch();
-    let origin_owner = if store_regions() != 0 { b.owner } else { vcpu() as u32 };
     let c = control();
     c.tail_origin = b as *const Block as u64;
     c.tail_origin_epoch = origin_epoch;
-    c.tail_origin_owner = origin_owner;
     c.tails[count::BUILT] += 1;
     c.tails[count::DEAD] += u64::from(is_dead(b));
     c.tails[count::REP] += u64::from(b.rep_exits != 0);

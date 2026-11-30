@@ -1754,10 +1754,6 @@ pub struct K1 {
     barrier_requests: u64,
     barrier_joins: u64,
     #[serde(skip_serializing_if = "u64_zero")]
-    peer_blocks_skipped: u64,
-    #[serde(skip_serializing_if = "u64_zero")]
-    foreign_entries: u64,
-    #[serde(skip_serializing_if = "u64_zero")]
     store_full_retries: u64,
     #[serde(skip_serializing_if = "u64_zero")]
     store_contended_retries: u64,
@@ -2262,8 +2258,6 @@ impl K1 {
             barrier_epoch: c.barrier_epoch,
             barrier_requests: c.barrier_requests,
             barrier_joins: c.barrier_joins,
-            peer_blocks_skipped: c.peer_blocks_skipped,
-            foreign_entries: c.foreign_entries,
             store_full_retries: c.store_full_retries,
             store_contended_retries: c.store_contended_retries,
             store_full_fallbacks: c.store_full_fallbacks,
@@ -8503,10 +8497,10 @@ mod tests {
 
     #[test]
     fn shared_mode_rejects_mismatched_abi_version() {
-        assert_eq!(exec::MODE, 41);
+        assert_eq!(exec::MODE, 42);
         assert!(!exec::mode_accepted(38));
-        assert!(!exec::mode_accepted(40));
-        assert!(!exec::mode_accepted(42));
+        assert!(!exec::mode_accepted(41));
+        assert!(!exec::mode_accepted(43));
         assert!(!exec::mode_accepted(0));
         assert!(exec::mode_accepted(exec::MODE));
     }
@@ -14458,85 +14452,6 @@ mod tests {
         }
     }
 
-    /// S4a perf plan (2): owner-salted L2 keys. Four owners' copies of one block: each owner's find returns its own
-    /// copy without reading a peer's record (no peer skipped). A peer's record seeded at an owner's salted home slot with
-    /// its tag (a forced collision) is refused by the owner checks: the owner's find misses, its publication is placed
-    /// (not an adoption of the peer's) and its next find hits its own record. The zero-store key is unsalted.
-    #[test]
-    fn owner_salted_l2_keys() {
-        use super::runtime_cache_s1::{Mapped, PublishOutcome, find_executable_owned, publish_record_capped, store_key};
-        use natemu_abi::shared::{Probe, Published, Table};
-        use std::cell::UnsafeCell;
-        let (rip, gpa0, context) = (0x0000_0000_1000_0040u64, 5u64 << 12, 3u64);
-        assert_eq!(store_key(gpa0, rip, context, None), natemu_abi::fkeys::hash(gpa0, rip, context));
-        let gens: Vec<AtomicU32> = (0..64).map(|_| AtomicU32::new(1)).collect();
-        // Ids 1..=4: owners 0..=3; id 5: owner 0's copy seeded at owner 1's key; id 6: owner 1's own copy.
-        let owners = [0u32, 0, 1, 2, 3, 0, 1];
-        let blocks: Vec<UnsafeCell<cache::Block>> = owners
-            .iter()
-            .map(|&o| {
-                let mut b = test_block(rip, gpa0, u64::MAX, context, 0, [1, 0], cache::BLOCK_UNREADY);
-                b.owner = o;
-                UnsafeCell::new(b)
-            })
-            .collect();
-        let by_id = |id: u32| unsafe { &*blocks[id as usize].get() };
-        let ptr_by_id = |id: u32| blocks[id as usize].get();
-        let publish = |table: &Table<'_>, id: u32| {
-            publish_record_capped(
-                table,
-                by_id,
-                ptr_by_id,
-                &gens,
-                &|| 0,
-                id,
-                1,
-                1,
-                Some(owners[id as usize]),
-                None,
-                |_| true,
-                || true,
-                || 1,
-                || {},
-                |_| {},
-                |_| {},
-            )
-        };
-        let find = |table: &Table<'_>, owner: u32| {
-            let mut skipped = 0u64;
-            let (found, _) = find_executable_owned(
-                table,
-                by_id,
-                rip,
-                gpa0,
-                context,
-                &gens,
-                &|| 0,
-                Some(owner),
-                &mut skipped,
-                &mut |_| Mapped::Yes(0),
-            )
-            .unwrap();
-            (found.map(|(id, _)| id), skipped)
-        };
-        let slots: Vec<AtomicU64> = (0..1024).map(|_| AtomicU64::new(0)).collect();
-        let table = Table { slots: &slots, epoch: 1, window: 1024 };
-        for id in 1..=4 {
-            assert_eq!(publish(&table, id), PublishOutcome::Ready(id));
-        }
-        for owner in 0..4u32 {
-            assert_eq!(find(&table, owner), (Some(owner + 1), 0), "owner {owner}");
-        }
-        // The forced collision.
-        let slots2: Vec<AtomicU64> = (0..1024).map(|_| AtomicU64::new(0)).collect();
-        let table2 = Table { slots: &slots2, epoch: 1, window: 1024 };
-        unsafe { (*ptr_by_id(5)).state = cache::BLOCK_READY };
-        assert_eq!(table2.publish(store_key(gpa0, rip, context, Some(1)), 5, |_| Probe::Other), Published::Here);
-        assert_eq!(find(&table2, 1), (None, 1), "the peer's record at the owner's key is refused");
-        assert_eq!(publish(&table2, 6), PublishOutcome::Ready(6), "placed, not adopted from the peer");
-        assert_eq!(find(&table2, 1), (Some(6), 1));
-    }
-
     #[test]
     fn s4a_r7_chunk_publish_cap_l1_arena_and_sys_rec_chunks() {
         use super::runtime_cache_s1::{
@@ -14591,7 +14506,6 @@ mod tests {
             1,
             1,
             1,
-            None,
             Some((&l2_live, 8)),
             |_| true,
             || true,
@@ -14737,10 +14651,7 @@ mod tests {
 
     #[test]
     fn s4a_reject_rolled_predicate() {
-        use super::runtime_cache_s1::{
-            ExecuteStep, Mapped, MappedPage, execute_match_owned, publish_probe_owned,
-            template_match_owned,
-        };
+        use super::runtime_cache_s1::{ExecuteStep, Mapped, MappedPage, execute_match, publish_probe, template_match};
         use natemu_abi::shared::Probe;
         use std::sync::atomic::AtomicU32;
 
@@ -14750,33 +14661,18 @@ mod tests {
         let mut t = b;
         t.flags = cache::TRANSLATION | cache::PIC | cache::RELOCATABLE;
 
-        // Store mode (`only_owner = Some(0)`): must reject `GEN_ROLLED` even when `gen_wrapped == 0`.
-        assert_eq!(publish_probe_owned(&b, &b, &gens, 0, Some(0)), Probe::Dead);
+        // Every probe rejects `GEN_ROLLED` even when `gen_wrapped == 0`.
+        assert_eq!(publish_probe(&b, &b, &gens, 0), Probe::Dead);
         assert!(matches!(
-            execute_match_owned(|_| &b, 1, 0x1000, 0x1000, 3, &gens, &|| 0, Some(0), &mut |_| Mapped::Yes(0)),
+            execute_match(|_| &b, 1, 0x1000, 0x1000, 3, &gens, &|| 0, &mut |_| Mapped::Yes(0)),
             ExecuteStep::Dead
         ));
-        let (mut skipped, mut best, mut wrong_p1) = (0, None, false);
+        let (mut best, mut wrong_p1) = (None, false);
         assert_eq!(
-            template_match_owned(
-                |_| &t, 1, 0x1000, 0x1000, 3, cache::PIC_ALL, &gens, &|| 0, Some(0), &mut skipped,
-                |_| MappedPage::No, &mut best, &mut wrong_p1,
+            template_match(
+                |_| &t, 1, 0x1000, 0x1000, 3, cache::PIC_ALL, &gens, &|| 0, |_| MappedPage::No, &mut best, &mut wrong_p1,
             ),
             Probe::Dead
-        );
-
-        // Private mode (`only_owner = None`): must accept `u32::MAX` when `gen_wrapped == 0`.
-        assert_eq!(publish_probe_owned(&b, &b, &gens, 0, None), Probe::Match);
-        assert!(matches!(
-            execute_match_owned(|_| &b, 1, 0x1000, 0x1000, 3, &gens, &|| 0, None, &mut |_| Mapped::Yes(0)),
-            ExecuteStep::Match(0)
-        ));
-        assert_eq!(
-            template_match_owned(
-                |_| &t, 1, 0x1000, 0x1000, 3, cache::PIC_ALL, &gens, &|| 0, None, &mut skipped,
-                |_| MappedPage::No, &mut best, &mut wrong_p1,
-            ),
-            Probe::Match
         );
     }
 }
