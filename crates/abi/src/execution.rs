@@ -26,7 +26,13 @@ use crate::{
 /// 41: S4a shared-store placement, `ChunkTable`, `PAGE_L1_HEADS` + `L1_ARENA`, `SYS_REC_CHUNKS`, D14.
 /// 42: U1, the unified store's clean-up: one layout (the store always on, each vCPU's private code its head alone) and the
 /// mechanisms of the staged design removed (`Control`, `Block` and the lookup area's layout change).
-pub const MODE: u64 = 42;
+/// 43: U2/U3 (docs/restructure/u2-u3-impl.md, piece 0): `store::Header::armed`/`gen16_wraps` and the `synced` page,
+/// `Block::spec`/`stamp`, `L1FrameItem::lnext` with the linear heads ([`cache::LIN_LOCAL`]), `Control`'s unified counters.
+/// 44: U3 guard A (piece 8): the guard stub is 16 words and compares its page's code generation
+/// ([`cache::guard_words`], [`cache::ctlb_entry`], `GUARD_LEAD` 64).
+/// 45: U3: each vCPU's stop RIP and host fences published beside `synced` ([`cache::store::limits_at`]).
+/// 46: `Block::adopters`, `Unified::adoption_refills`.
+pub const MODE: u64 = 46;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -751,7 +757,8 @@ pub mod cache {
             pub released: u64,
             pub ack: [u64; super::MAX_VCPUS],
             pub away: [u64; super::MAX_VCPUS],
-            pub synced: [u64; super::MAX_VCPUS],
+            /// Unused (U2/U3 piece 0): `synced[v]` lies at [`SYNCED_OFFSET`], a line a vCPU.
+            pub _reserved_synced: [u64; super::MAX_VCPUS],
             pub slot_contexts: [u64; super::DISPATCH_SLOTS],
             /// The test hook ([`super::Control::store_test`]): the vCPU (+ 1) that won the trampoline's writing, and 1 once
             /// it has written and synchronized it (a release store; an entry through it loads it first).
@@ -770,7 +777,38 @@ pub mod cache {
             pub test_retired_epoch: u64,
             pub test_retired_id: u32,
             pub _pad_retired: u32,
+            /// U2/U3: the vCPUs with an enabled instruction breakpoint (while not 0, no direct link is made).
+            pub armed: u64,
+            /// U2/U3: bumps that wrapped a page generation's low 16 bits (or saturated it), VM-wide.
+            pub gen16_wraps: u64,
+            /// U3: direct links tried since the store was last emptied (raised BEFORE the linker reads the limits): a
+            /// vCPU whose limits change flushes only if this is not 0 when read AFTER it published them.
+            pub direct_links: u64,
         }
+        /// U2/U3 (shared-code plan section 4): `synced[v]`, an `AtomicU64` at lookup-span offset
+        /// `SYNCED_OFFSET + SYNCED_STRIDE * v`, a cache line of its own a vCPU: all ones while v is in its resident, else
+        /// the counter at its last return to generated code.
+        pub const SYNCED_OFFSET: u64 = 0x2000;
+        pub const SYNCED_STRIDE: u64 = 128;
+        pub const fn synced_at(v: usize) -> u64 {
+            SYNCED_OFFSET + SYNCED_STRIDE * v as u64
+        }
+        /// U3: each vCPU's limits, [`LIMITS`] ranges `[start, stop)` of `u64` pairs at lookup-span offset
+        /// [`limits_at`]: its stop RIP (as `[rip, rip + 1)`) and the host's fences ([`super::Control::reuse_fences`]);
+        /// `start >= stop`: none. The host cuts that vCPU's own blocks there, and it refuses a peer's block that holds
+        /// one; a direct link is everyone's, so nobody links directly into a block that overlaps any vCPU's limit. A
+        /// vCPU whose limits change publishes them and then asks for the VM-wide flush, which takes the links made
+        /// before.
+        pub const LIMITS_OFFSET: u64 = SYNCED_OFFSET + SYNCED_STRIDE * super::MAX_VCPUS as u64;
+        pub const LIMITS: usize = 5;
+        pub const fn limits_at(v: usize) -> u64 {
+            LIMITS_OFFSET + (16 * LIMITS * v) as u64
+        }
+        const _: () = assert!(
+            core::mem::size_of::<Header>() as u64 <= SYNCED_OFFSET
+                && SYNCED_OFFSET + SYNCED_STRIDE * super::MAX_VCPUS as u64 <= BLOCK as u64
+                && limits_at(super::MAX_VCPUS) <= BLOCK as u64
+        );
         /// Where the test hook's trampoline lies: the first code word of the last region (`regions` regions).
         pub const fn trampoline(regions: u64) -> u64 {
             assert!(regions >= 1);
@@ -823,7 +861,9 @@ pub mod cache {
     /// The dispatcher, copied from the resident: slot 0's words fall through to its `svc #MISS` with the next RIP in x0.
     /// Its `svc #MISS` at [`DISPATCH_MISS`] enters the resident. Perf chunk 12: copies of its first four words follow in
     /// [`DISPATCH_SLOTS`] - 1 slots of [`DISPATCH_SLOT_BYTES`] (slot k at `DISPATCH + k * DISPATCH_SLOT_BYTES`, k >= 1), one
-    /// per code context seen since the last flush ([`Control::slot_contexts`]): a block's computed exit branches to its
+    /// per code context seen since the last flush. D10: slot numbers are VM-wide (`store::Header::slot_contexts`, each
+    /// claimed by compare-and-swap and kept until the store's reclamation), so a block means the same slot on every vCPU
+    /// that runs it; [`Control::slot_contexts`] says which of them this vCPU has bound. A block's computed exit branches to its
     /// context's slot (its `b` relocated at placement), whose `adrp` names the L1 table holding that context, or which
     /// starts with `b` to [`DISPATCH_MISS`] while no table does; a context without a slot exits to [`DISPATCH_MISS`]. So
     /// a change of context rewrites no code: only giving a table to another context does (two slots).
@@ -964,25 +1004,49 @@ pub mod cache {
     /// The entry that says `va`'s page is fetched from the 4 KiB frame at `gpa`: the frame's page number (below 2^28,
     /// [`ctlb_frame_ok`]) and the page number's bits above the slot's (below 2^20 for a user address below 2^47), packed to
     /// 48 bits, plus one (0 is empty): three move words build it.
-    pub const fn ctlb_entry(va: u64, gpa: u64) -> u64 {
-        ((gpa >> 12) | (va >> 27) << 28) + 1
+    ///
+    /// U3 (guard A): bits 48-63 hold the low 16 bits of the frame's code generation as the filling vCPU read it after
+    /// its mark (`generation`): a stub placed under an earlier generation of the frame does not compare equal, so a
+    /// block killed by a write is not entered through its stub once the slot was drained and filled again. (A bump
+    /// that wraps those 16 bits asks for a flush of the whole store first, `shared::bump_latched`.) A fourth move
+    /// word builds them.
+    pub const fn ctlb_entry(va: u64, gpa: u64, generation: u32) -> u64 {
+        (((gpa >> 12) | (va >> 27) << 28) + 1) | (generation as u64 & 0xffff) << 48
     }
-    /// Frame-keyed plan 8.2: the 12 words of the guard stub of a guarded block at `rip` (frame `gpa`), placed at code-area
+    /// The frame (its page number) a code-TLB entry names; an empty one names none.
+    pub const fn ctlb_frame(entry: u64) -> Option<u64> {
+        if entry == 0 { None } else { Some(((entry & ((1 << 48) - 1)) - 1) & ((1 << 28) - 1)) }
+    }
+    /// Whether a code-TLB entry is `va`'s page from the frame at `gpa`, under any generation.
+    pub const fn ctlb_names(entry: u64, va: u64, gpa: u64) -> bool {
+        entry & ((1 << 48) - 1) == ctlb_entry(va, gpa, 0)
+    }
+    /// U3 (guard A): the stub's word (its offset) whose `adr x1, .` names the stub to the resident at a miss.
+    pub const GUARD_MISS_ADR: u64 = 40;
+    /// Frame-keyed plan 8.2, U3 guard A: the 16 words of the guard stub of a guarded block at `rip` (frame `gpa`, under its code `generation`), placed at code-area
     /// offset `at` (its code at `at + GUARD_LEAD`), its entry at code-area offset `entry`, for the guest-state alias
     /// `guest_state_va` (x28): load the code-TLB slot of `rip`'s page, compare it with the entry of its page and frame, and
     /// enter, or exit to [`GUARD_MISS`] (the dispatcher's miss, counted apart) with x0 = `rip`. No word writes NZCV; x1 and x2 are
     /// its only scratch.
     ///
     /// ```text
-    /// add/sub x1, x28, #pages, lsl #12;  ldr x1, [x1, #off]
-    /// movz x2, #e0;  movk x2, #e1, lsl #16;  movk x2, #e2, lsl #32;  eor x1, x1, x2;  cbnz x1, miss;  b entry
-    /// miss: movz x0, #r0;  movk x0, #r1, lsl #16;  movk x0, #r2, lsl #32;  b GUARD_MISS
+    ///  +0 nop                                   links and L1 entries enter here; reserved for forwarding (nop -> b)
+    ///  +4 add/sub x1, x28, #pages, lsl #12
+    ///  +8 ldr x1, [x1, #off]
+    /// +12 movz x2, #e0;  movk x2, #e1, lsl #16;  movk x2, #e2, lsl #32;  movk x2, #g16, lsl #48
+    /// +28 eor x1, x1, x2
+    /// +32 cbnz x1, +40
+    /// +36 b entry
+    /// +40 adr x1, .                             names the stub to the resident ([`GUARD_MISS_ADR`])
+    /// +44 movz x0, #r0;  movk x0, #r1, lsl #16;  movk x0, #r2, lsl #32
+    /// +56 b GUARD_MISS
+    /// +60 brk #0                                never reached
     /// ```
-    pub const fn guard_words(at: u64, entry: u64, rip: u64, gpa: u64, guest_state_va: u64) -> [u32; 12] {
+    pub const fn guard_words(at: u64, entry: u64, rip: u64, gpa: u64, generation: u32, guest_state_va: u64) -> [u32; 16] {
         let a = ctlb_delta(guest_state_va) + 8 * ctlb_slot(rip) as i64;
         let off = a.rem_euclid(4096) as u32;
         let pages = if a >= 0 { 0x9140_0000u32 | ((a >> 12) as u32) << 10 } else { 0xd140_0000 | (((off as i64 - a) >> 12) as u32) << 10 };
-        let e = ctlb_entry(rip, gpa);
+        let e = ctlb_entry(rip, gpa, generation);
         const fn mov(keep: bool, hw: u32, v: u64, rd: u32) -> u32 {
             (if keep { 0xf280_0000u32 } else { 0xd280_0000 }) | hw << 21 | ((v >> (16 * hw)) as u32 & 0xffff) << 5 | rd
         }
@@ -990,18 +1054,22 @@ pub mod cache {
             0x1400_0000 | (to.wrapping_sub(from) >> 2) as u32 & 0x03ff_ffff
         }
         [
+            0xd503_201f,
             pages | 28 << 5 | 1,
             0xf940_0000 | (off >> 3) << 10 | 1 << 5 | 1,
             mov(false, 0, e, 2),
             mov(true, 1, e, 2),
             mov(true, 2, e, 2),
+            mov(true, 3, e, 2),
             0xca02_0021,
             0xb500_0001 | 2 << 5,
-            b(at + 28, entry),
+            b(at + 36, entry),
+            0x1000_0001,
             mov(false, 0, rip, 0),
             mov(true, 1, rip, 0),
             mov(true, 2, rip, 0),
-            b(at + 44, head_at(at + 44, GUARD_MISS as u64)),
+            b(at + 56, head_at(at + 56, GUARD_MISS as u64)),
+            0xd420_0000,
         ]
     }
     /// A block of a user page at `va` from the frame at `gpa` can have a code-TLB entry: the frame's page number fits 28
@@ -1035,17 +1103,33 @@ pub mod cache {
     pub const REMAP_OVERFLOW_BYTES: usize = REMAP_INDEX_SETS / 8; // 4 KiB = 1 bit per set
     /// S4a private frame-to-L1 `{entry, block_id, next}` arena, headed per guest-physical page in [`PAGE_L1_HEADS`].
     pub const L1_ARENA: usize = (REMAP_OVERFLOW + REMAP_OVERFLOW_BYTES).next_multiple_of(4096);
-    pub const L1_ARENA_ITEMS: usize = 262_144;
+    /// (U2 piece L: twice the L1 entries' count, an entry holding an item a frame and one a linear page or region.)
+    pub const L1_ARENA_ITEMS: usize = 524_288;
     #[repr(C)]
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct L1FrameItem {
         pub entry: u32,
         pub block_id: u32,
         pub next: u32,
+        /// U2 piece L: the next item (index + 1; 0: none) of its linear chain ([`LIN_LOCAL`], [`LIN_GLOBAL`]).
+        pub lnext: u32,
+    }
+    /// U3: an item's `entry >> 16` for a code-TLB slot (its `block_id` field holds the slot), on a frame chain only.
+    pub const CTLB_ITEM: u32 = 0xffff;
+    /// U2 piece L: the heads of the linear chains of this vCPU's L1 items, [`LIN_BUCKETS`] `u64` words each: `{TLB epoch
+    /// (high 32 bits, [`Control::epoch`]'s low ones; the global heads keep 0), first item + 1 (low 32)}`. A bucket is
+    /// [`lin_bucket`] of a linear page number, or of [`LIN_REGION`]` | page >> 9` for an entry filled through a 2 MiB
+    /// leaf. Non-global entries' items are on [`LIN_LOCAL`]'s chains (a head of another epoch is empty: a CR3 load
+    /// empties them all by moving the epoch), global ones' on [`LIN_GLOBAL`]'s.
+    pub const LIN_LOCAL: usize = (L1_ARENA + L1_ARENA_ITEMS * core::mem::size_of::<L1FrameItem>()).next_multiple_of(4096);
+    pub const LIN_BUCKETS: usize = 1 << 15;
+    pub const LIN_GLOBAL: usize = LIN_LOCAL + 8 * LIN_BUCKETS;
+    pub const LIN_REGION: u64 = 1 << 52;
+    pub const fn lin_bucket(key: u64) -> usize {
+        (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - LIN_BUCKETS.trailing_zeros())) as usize
     }
     /// S4a private walk-free system-record chunk directory (`[0..count)` committed prefix per chunk).
-    pub const SYS_REC_CHUNKS: usize =
-        L1_ARENA + L1_ARENA_ITEMS * core::mem::size_of::<L1FrameItem>();
+    pub const SYS_REC_CHUNKS: usize = LIN_GLOBAL + 8 * LIN_BUCKETS;
     #[repr(C)]
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct SysRecChunk {
@@ -1898,6 +1982,103 @@ pub mod cache {
         pub oracle_ids_used: u32,
         pub block_at_oracle_checks: u64,
         pub block_at_oracle_mismatches: u64,
+        /// U2/U3 (docs/restructure/u2-u3-impl.md), appended. D10: 1 once every VM-wide dispatcher slot
+        /// (`store::Header::slot_contexts`) was found taken, until this vCPU's next reset (no claim is tried again).
+        pub slots_full: u64,
+        /// Moves at every drain of a frame's items: `admit` checks none ran between its `kept` and its fill.
+        pub drain_serial: u64,
+        /// `link-check`: the record `admit` last admitted and [`Control::drain_serial`] then: an L1 fill is of that
+        /// record, with no drain since.
+        pub admitted_id: u64,
+        pub admitted_serial: u64,
+        /// 1 while this vCPU has an enabled instruction breakpoint (its share of `store::Header::armed`).
+        pub bp_armed: u64,
+        /// The shared L2 as this vCPU last read it from the header (refreshed at each epoch change).
+        pub table_slots: u64,
+        pub table_window: u64,
+        pub table_epoch: u64,
+        /// The counter at this vCPU's last cache reset ([`Unified::pool_calls_after_reset`]).
+        pub reset_at: u64,
+        /// D10: dispatcher slots bound again after a reset took them ([`Control::slots_full`]'s neighbour).
+        pub slot_rebinds: u64,
+        /// U3: this vCPU's limits as it last published them (`store::limits_at`).
+        pub limits: [[u64; 2]; store::LIMITS],
+        /// U3: the address of this vCPU's `synced` word (`store::synced_at`), which the resident's `eret` path stores the
+        /// counter in; 0 before the head is filled.
+        pub synced_ptr: u64,
+        /// Why this vCPU's next cache reset comes: [`unified::RESETS`]' index + 1, or 0, the host's request (nothing
+        /// named another: a full span names its own, in [`Control::full`]'s order); 0 again after each reset.
+        pub reset_cause: u64,
+        pub unified: Unified,
+    }
+    /// U2/U3's counters (docs/restructure/u2-u3-impl.md section 6), per vCPU; the host reports their sums under
+    /// `unified`, every field always.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Unified {
+        /// Blocks a peer placed that this vCPU took for the first time (each a request it did not make).
+        pub adoptions: u64,
+        pub lost_cases: u64,
+        pub admit_stale: u64,
+        pub admit_flushed: u64,
+        pub refusals: u64,
+        pub refusals_debug: u64,
+        pub spec_misses: u64,
+        pub kills: u64,
+        pub kill_kicks: u64,
+        pub drains: u64,
+        pub drained_entries: u64,
+        pub ctlb_drained: u64,
+        /// Bumps this vCPU made that wrapped a generation's low 16 bits or saturated it.
+        pub gen16_wraps: u64,
+        /// [`unified::EMPTIED`].
+        pub l1_emptied: [u64; 6],
+        pub lin_walked: u64,
+        /// [`unified::RESETS`].
+        pub resets: [u64; 7],
+        pub pool_calls: u64,
+        pub pool_calls_after_reset: u64,
+        pub link_trips: u64,
+        pub links_local: u64,
+        pub links_guarded: u64,
+        pub links_checked: u64,
+        pub links_deferred_synced: u64,
+        pub links_armed: u64,
+        pub links_lost: u64,
+        pub links_far: u64,
+        pub guard_misses: u64,
+        pub guard_miss_dead: u64,
+        /// [`unified::FORMS`], each `[supervisor, user]`, sampled at stops.
+        pub transfers: [[u64; 2]; 5],
+        /// L1 fills of a peer's block this vCPU had adopted before (its entry was emptied or evicted since).
+        pub adoption_refills: u64,
+    }
+    pub mod unified {
+        /// [`super::Unified::l1_emptied`]'s causes, in order.
+        pub const EMPTIED: [&str; 6] = ["cr3", "invlpg", "fault", "kill", "arena", "evicted"];
+        pub const CR3: usize = 0;
+        pub const INVLPG: usize = 1;
+        pub const FAULT: usize = 2;
+        pub const KILL: usize = 3;
+        pub const ARENA: usize = 4;
+        pub const EVICTED: usize = 5;
+        /// [`super::Unified::resets`]'s causes: the store span that was full (code, records, the L2), a generation
+        /// wrap, a breakpoint armed, the host's request, and a reset joined for another vCPU's.
+        pub const RESETS: [&str; 7] = ["code", "records", "l2", "wrap", "breakpoint", "host", "peer"];
+        pub const RESET_CODE: usize = 0;
+        pub const RESET_RECORDS: usize = 1;
+        pub const RESET_L2: usize = 2;
+        pub const RESET_WRAP: usize = 3;
+        pub const RESET_BREAKPOINT: usize = 4;
+        pub const RESET_HOST: usize = 5;
+        pub const RESET_PEER: usize = 6;
+        /// [`super::Unified::transfers`]'s exit forms.
+        pub const FORMS: [&str; 5] = ["local", "guarded", "checked", "computed", "unlinked"];
+        pub const LOCAL: usize = 0;
+        pub const GUARDED: usize = 1;
+        pub const CHECKED: usize = 2;
+        pub const COMPUTED: usize = 3;
+        pub const UNLINKED: usize = 4;
     }
     /// [`Control::stop_test`]: at every block entry from the resident, generated code runs a few instructions by software
     /// step (1 to [`STOP_TEST_STEPS`], one more each round), then takes a doorbell there exactly as an IRQ (the resident's
@@ -2270,6 +2451,19 @@ pub mod cache {
         pub state: u32,
         /// `PAGE_GENS` values sampled before guest bytes were read for `source_gpa[0]` and `source_gpa[1]`.
         pub page_generations: [u32; 2],
+        /// U2 (D11): 1 when its code was compiled for one x87 stack top and tag byte ([`super::State::x87_guess`]: it has
+        /// an `X87GUESS` site, whose test fires under any other); 0: right under any x87 state. A vCPU on which that
+        /// test fired at its RIP ([`Control::x87_varied`]) never uses it again: it places a copy without a guess, and both
+        /// stay in the L2 under one key.
+        pub spec: u32,
+        pub _pad_spec: u32,
+        /// U3: the counter read after its code's synchronization completed (shared-code plan section 4): a direct link
+        /// into it is written only when every other vCPU's `synced` is beyond it.
+        pub stamp: u64,
+        /// U2: the vCPUs (bits) other than its placer that have adopted it (an `AtomicU64`, set once a vCPU): what tells a
+        /// first adoption, a host or pool request saved, from a later L1 refill of the same block.
+        pub adopters: u64,
+        pub _pad_adopters: u64,
     }
     pub const BLOCK_UNREADY: u32 = 0;
     pub const BLOCK_READY: u32 = 1 << 0;
@@ -2340,7 +2534,7 @@ pub mod cache {
     pub const GUARDED: u32 = 1 << 24;
     const _: () = assert!(TAIL_FLAG & (GUARDED | (MAX_RELOCS << RELOCS_SHIFT) | 0xffff) == 0);
     /// The guard stub's bytes (12 words), before a [`GUARDED`] block's code, keeping it 16-byte aligned.
-    pub const GUARD_LEAD: u32 = 48;
+    pub const GUARD_LEAD: u32 = 64;
     /// Bytes before a position-independent block's `code`: three words left zero (`udf`) and the `and`, keeping FEX's
     /// code 16-byte aligned as placed blocks are (its literal slots; x86 AC runs generated code with SCTLR_EL1.A): the
     /// design's 16-byte shift of FEX's body.
@@ -2647,7 +2841,9 @@ pub mod cache {
             && SYS_L2 + 16 * SYS_L2_ENTRIES <= REMAP_INDEX
             && REMAP_INDEX + 8 * REMAP_INDEX_ENTRIES <= REMAP_OVERFLOW
             && REMAP_OVERFLOW + REMAP_OVERFLOW_BYTES <= L1_ARENA
-            && L1_ARENA + L1_ARENA_ITEMS * core::mem::size_of::<L1FrameItem>() <= SYS_REC_CHUNKS
+            && L1_ARENA + L1_ARENA_ITEMS * core::mem::size_of::<L1FrameItem>() <= LIN_LOCAL
+            && LIN_GLOBAL + 8 * LIN_BUCKETS <= SYS_REC_CHUNKS
+            && core::mem::size_of::<L1FrameItem>() == 16
             && SYS_REC_CHUNKS
                 + store::MAX_SYSTEM_CHUNKS * core::mem::size_of::<SysRecChunk>()
                 <= DL1
@@ -6142,14 +6338,27 @@ mod tests {
         let (va, gpa) = (0x7fff_1234_5000u64, 0xff_ffff_f000u64);
         assert!(ctlb_frame_ok(va, gpa - 4096) && !ctlb_frame_ok(1 << 47, gpa) && !ctlb_frame_ok(va, 1 << 40) && !ctlb_frame_ok(va, gpa));
         // The largest entry a placement can make still fits 48 bits and is not empty.
-        assert!(ctlb_entry((1 << 47) - 4096, gpa - 4096) < 1 << 48);
-        assert_eq!(ctlb_entry(0, 0), 1, "0 is empty");
-        assert!(ctlb_entry(va, gpa) < 1 << 48, "three move words");
+        assert!(ctlb_entry((1 << 47) - 4096, gpa - 4096, 0) < 1 << 48);
+        assert_eq!(ctlb_entry(0, 0, 0), 1, "0 is empty");
+        assert!(ctlb_entry(va, gpa, 0) < 1 << 48, "three move words, and a fourth for the generation");
         // Two pages of one slot, or two frames, give two entries.
         let other = va + (CTLB_ENTRIES as u64) * 4096;
         assert_eq!(ctlb_slot(va), ctlb_slot(other));
-        assert_ne!(ctlb_entry(va, gpa), ctlb_entry(other, gpa));
-        assert_ne!(ctlb_entry(va, gpa), ctlb_entry(va, gpa - 4096));
+        assert_ne!(ctlb_entry(va, gpa, 0), ctlb_entry(other, gpa, 0));
+        assert_ne!(ctlb_entry(va, gpa, 0), ctlb_entry(va, gpa - 4096, 0));
+        // U3 (guard A): two generations of one page and frame give two entries, down to 65,536 apart, where the bump
+        // that gets there asks for a flush first; the frame and the page read back whatever the generation.
+        use super::cache::{ctlb_frame, ctlb_names};
+        assert_ne!(ctlb_entry(va, gpa - 4096, 7), ctlb_entry(va, gpa - 4096, 8));
+        assert_ne!(ctlb_entry(va, gpa - 4096, 0xffff), ctlb_entry(va, gpa - 4096, 0x1_0000));
+        assert_eq!(ctlb_entry(va, gpa - 4096, 7), ctlb_entry(va, gpa - 4096, 0x1_0007), "the wrap");
+        assert_ne!(ctlb_entry(0, 0, 0xffff), 0);
+        for generation in [0, 1, 0xffff, 0x1234_5678] {
+            let e = ctlb_entry(va, gpa - 4096, generation);
+            assert_eq!(ctlb_frame(e), Some((gpa - 4096) >> 12));
+            assert!(ctlb_names(e, va, gpa - 4096) && !ctlb_names(e, other, gpa - 4096) && !ctlb_names(e, va, gpa - 8192));
+        }
+        assert_eq!(ctlb_frame(0), None);
     }
     #[test]
     fn block_size_alignment_and_record_id_bounds() {
@@ -6176,22 +6385,36 @@ mod tests {
                     let at = if r == 0 { 0x3_0000u64 } else { r * REGION_BYTES + REGION_HEAD };
                     let entry = at + 0x400;
                     let gpa = 0x1234_5000u64;
-                    let w = guard_words(at, entry, rip, gpa, gsv);
-                    let pages = u64::from(w[0] >> 10 & 0xfff) << 12;
-                    let x1 = if w[0] & 0xff00_0000 == 0x9100_0000 { gsv.wrapping_add(pages) } else { gsv.wrapping_sub(pages) };
-                    assert!(w[0] & 0x3f80_001f == 0x1100_0001 && w[0] >> 22 & 1 == 1 && w[0] >> 5 & 31 == 28, "add/sub x1, x28, #pages, lsl #12");
-                    assert_eq!(w[1] & 0xffc0_03ff, 0xf940_0021, "ldr x1, [x1, #off]");
-                    let slot = x1 + u64::from(w[1] >> 10 & 0xfff) * 8;
-                    assert_eq!(slot as i64 - gsv as i64, ctlb_delta(gsv) + 8 * ctlb_slot(rip) as i64, "{block} {rip:#x}");
-                    let e = (2..5).fold(0u64, |v, k| v | u64::from(w[k] >> 5 & 0xffff) << (16 * (k - 2)));
-                    assert_eq!(e, ctlb_entry(rip, gpa));
-                    assert_eq!(w[5], 0xca02_0021);
-                    assert_eq!(w[6] & 0xff00_001f, 0xb500_0001);
-                    assert_eq!(at + 24 + u64::from(w[6] >> 5 & 0x7_ffff) * 4, at + 32, "cbnz to the miss words");
-                    assert_eq!(branch(w[7], at + 28), entry);
-                    let r_imm = (8..11).fold(0u64, |v, k| v | u64::from(w[k] >> 5 & 0xffff) << (16 * (k - 8)));
-                    assert_eq!(r_imm, rip);
-                    assert_eq!(branch(w[11], at + 44), head_at(at + 44, GUARD_MISS as u64), "region {r}");
+                    for generation in [0u32, 1, 0xfffe, 0x1_0000, 0x1234_abcd] {
+                        let w = guard_words(at, entry, rip, gpa, generation, gsv);
+                        assert_eq!(w[0], 0xd503_201f, "nop: the only word a forwarding patch may change");
+                        let pages = u64::from(w[1] >> 10 & 0xfff) << 12;
+                        let x1 = if w[1] & 0xff00_0000 == 0x9100_0000 { gsv.wrapping_add(pages) } else { gsv.wrapping_sub(pages) };
+                        assert!(w[1] & 0x3f80_001f == 0x1100_0001 && w[1] >> 22 & 1 == 1 && w[1] >> 5 & 31 == 28, "add/sub x1, x28, #pages, lsl #12");
+                        assert_eq!(w[2] & 0xffc0_03ff, 0xf940_0021, "ldr x1, [x1, #off]");
+                        let slot = x1 + u64::from(w[2] >> 10 & 0xfff) * 8;
+                        assert_eq!(slot as i64 - gsv as i64, ctlb_delta(gsv) + 8 * ctlb_slot(rip) as i64, "{block} {rip:#x}");
+                        assert_eq!(w[3] & 0xffe0_001f, 0xd280_0002, "movz x2");
+                        for (k, hw) in [(4, 1), (5, 2), (6, 3)] {
+                            assert_eq!(w[k] & 0xffe0_001f, 0xf280_0002 | hw << 21, "movk x2, lsl #{}", 16 * hw);
+                        }
+                        let e = (3..7).fold(0u64, |v, k| v | u64::from(w[k] >> 5 & 0xffff) << (16 * (k - 3)));
+                        assert_eq!(e, ctlb_entry(rip, gpa, generation));
+                        assert_eq!(e >> 48, u64::from(generation & 0xffff), "the generation's low 16 bits");
+                        assert_eq!(w[7], 0xca02_0021);
+                        assert_eq!(w[8] & 0xff00_001f, 0xb500_0001);
+                        assert_eq!(at + 32 + u64::from(w[8] >> 5 & 0x7_ffff) * 4, at + super::cache::GUARD_MISS_ADR, "cbnz to the miss words");
+                        assert_eq!(branch(w[9], at + 36), entry);
+                        assert_eq!(w[10], 0x1000_0001, "adr x1, .");
+                        let r_imm = (11..14).fold(0u64, |v, k| v | u64::from(w[k] >> 5 & 0xffff) << (16 * (k - 11)));
+                        assert_eq!(r_imm, rip);
+                        assert_eq!(branch(w[14], at + 56), head_at(at + 56, GUARD_MISS as u64), "region {r}");
+                        assert_eq!(w[15] & 0xffe0_001f, 0xd420_0000, "brk");
+                        // No word writes NZCV, and only word 0 is of the set that may change under execution.
+                        assert!((1..16).all(|k| !crate::shared::patchable(w[k], 0x1400_0000) || k == 9 || k == 14));
+                        assert!(crate::shared::patchable(w[0], 0x1400_0000));
+                        assert_eq!(16 * 4, super::cache::GUARD_LEAD);
+                    }
                     assert!(ctlb_delta(gsv).unsigned_abs() < 4 * BLOCK as u64);
                 }
             }
@@ -7784,7 +8007,7 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 42);
+        assert_eq!(MODE, 46);
         assert_eq!(cache::SPLIT_GEN_LEN, 256);
         assert_eq!(cache::SPLIT_GEN, cache::HOST_AWAY + cache::MAX_VCPUS * 8);
         assert_eq!(cache::SPLIT_GEN % 8, 0);
@@ -7806,7 +8029,8 @@ mod tests {
         assert_eq!(core::mem::size_of::<cache::Block>() % 16, 0);
         assert_eq!(core::mem::align_of::<cache::Block>(), 16);
         // (72 MiB: the lookup area lost the zero-store table, the block index and the private page generations in U1.)
-        assert_eq!(cache::LOOKUP_BYTES, 72 * 1024 * 1024);
+        // (78 MiB: U2 piece L doubled the L1 item arena, to 8 MiB, and added the linear heads.)
+        assert_eq!(cache::LOOKUP_BYTES, 78 * 1024 * 1024);
         let worst_block_rec = core::mem::size_of::<cache::Block>()
             + crate::execution::STAGING_BYTES
             + 4 * (cache::MAX_RELOCS as usize)

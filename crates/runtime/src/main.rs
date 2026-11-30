@@ -38,6 +38,9 @@ global_asm!(include_str!("gates.S"),
     profile=const cfg!(feature = "profile") as u64,
     resume_time=const natemu_abi::execution::cache::LOOKUP_VA
         + (natemu_abi::execution::cache::PCID_STUDY + natemu_abi::sample::HEAD_RESUME_TIME) as u64,
+    synced_ptr=const natemu_abi::execution::cache::LOOKUP_VA
+        + (natemu_abi::execution::cache::CONTROL
+            + offset_of!(natemu_abi::execution::cache::Control, synced_ptr)) as u64,
 );
 
 fn shared() -> *mut Shared {
@@ -106,6 +109,8 @@ unsafe extern "C" fn finish(frame: *const NativeFrame, fault: u64, esr: u64, far
             copy_frame(&raw mut (*s).captured, frame);
         }
         if natemu_abi::execution::mode_accepted(ptr::read_volatile(&raw const (*s).mode)) {
+            // U3 (shared-code plan section 4): out of generated code until the next `eret`.
+            cache::synced_enter();
             execution::returned(frame as *mut NativeFrame, fault, esr, far, elr);
         }
         stop(PANIC, 11);

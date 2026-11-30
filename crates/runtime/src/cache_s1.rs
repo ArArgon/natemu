@@ -14,6 +14,27 @@ use natemu_abi::{
     shared::{Probe, Published, Table},
 };
 
+/// D10: the VM-wide dispatcher slot (1 and up) of `context` in `slots` (`store::Header::slot_contexts`): the one that
+/// holds it, else the first empty one, claimed by compare-and-swap (a lost claim is read again: a peer may have claimed
+/// it for the same context). 0 when every slot holds another context. A slot keeps its context until the store's
+/// reclamation empties them all, with every vCPU stopped.
+pub fn claim_slot(slots: &[AtomicU64], context: u64) -> usize {
+    use natemu_abi::execution::cache::NO_CONTEXT;
+    for (k, slot) in slots.iter().enumerate().skip(1) {
+        let mut cur = slot.load(Ordering::SeqCst);
+        if cur == NO_CONTEXT {
+            cur = match slot.compare_exchange(NO_CONTEXT, context, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return k,
+                Err(now) => now,
+            };
+        }
+        if cur == context {
+            return k;
+        }
+    }
+    0
+}
+
 /// Result of resolving a candidate block's mapping in `find_executable` / `execute_match`.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +48,158 @@ pub enum Mapped {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LookupBail;
 
+/// U3 (shared-code plan section 4, with guard A): the form of a link from a source's exit to a target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Form {
+    /// A direct `b` to the target's entry: right for every vCPU and address space that runs the source, since every
+    /// linear page and frame of the target is one of the source's.
+    Local,
+    /// A direct `b` to the target's guard stub, which enters it only where its page, frame and generation are in the
+    /// running vCPU's code TLB.
+    Guarded,
+    /// A `b` to the source context's VM-wide dispatcher slot (x0 holds the target RIP): through the taker's own L1.
+    Checked,
+    /// No link: the exit keeps entering the resident.
+    None,
+}
+/// What [`link_decide`] goes by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinkFacts {
+    /// The source is position-independent code (it runs at several addresses).
+    pub source_pic: bool,
+    /// The target is an absolute block with code, and the exit's RIP is its RIP.
+    pub target_absolute: bool,
+    /// Every (linear page, frame) pair of the target is one of the source's ([`local_pairs`]).
+    pub local: bool,
+    /// Both position-independent, the target's frames the source's, the exit on the page the source runs at.
+    pub pic_local: bool,
+    /// The target has a guard stub (guard A's: with its page's generation).
+    pub target_guarded: bool,
+    /// The target was compiled without an x87 guess, or the source with one too ([`spec_admits`] decides entering).
+    pub spec_ok: bool,
+    /// The exit is a REP string's self-exit.
+    pub rep_exit: bool,
+    /// The source's context has a VM-wide dispatcher slot.
+    pub has_slot: bool,
+}
+/// U3: the one rule for the form of a link. Direct forms only where they hold for EVERY vCPU that can run the source:
+/// - local, when the target's pages and frames are the source's (a write that kills the target kills the source);
+/// - guarded, from absolute code only (a position-independent source's other addresses exit to other RIPs, and the
+///   stub checks only the target's own page);
+/// - a target compiled for an x87 guess only from a source compiled for one.
+/// Everything else is checked, unless the exit is a REP self-exit (it must reach the resident) or the context has no
+/// slot.
+pub const fn link_decide(f: LinkFacts) -> Form {
+    if f.spec_ok && ((!f.source_pic && f.target_absolute && f.local) || (f.source_pic && f.pic_local)) {
+        Form::Local
+    } else if f.spec_ok && !f.source_pic && f.target_absolute && f.target_guarded {
+        Form::Guarded
+    } else if f.has_slot && !f.rep_exit {
+        Form::Checked
+    } else {
+        Form::None
+    }
+}
+/// U3: every (linear page, frame) pair of an absolute target at `t_rip` is one of an absolute source's at `s_rip`
+/// (`*_gpa`: their source frames, `u64::MAX` for no second page). Equal frames alone would admit aliases that later
+/// remap apart.
+pub fn local_pairs(t_rip: u64, t_gpa: [u64; 2], s_rip: u64, s_gpa: [u64; 2]) -> bool {
+    let (tp, sp) = (t_rip >> 12, s_rip >> 12);
+    let has = |page: u64, gpa: u64| {
+        gpa != u64::MAX
+            && ((page == sp && gpa == s_gpa[0]) || (page == sp.wrapping_add(1) && s_gpa[1] != u64::MAX && gpa == s_gpa[1]))
+    };
+    has(tp, t_gpa[0]) && (t_gpa[1] == u64::MAX || has(tp.wrapping_add(1), t_gpa[1]))
+}
+/// U3: the form of an exit as its words stand ([`natemu_abi::execution::cache::unified::FORMS`]' index): the computed
+/// exit; else by the exit's trampoline (`trampoline`: its word differs from the admitted one, and where it leads) and
+/// its `svc` word (`svc`: the same). A branch `into_head` is a checked link, one to a guard `stub` a guarded link,
+/// any other a local one. A linked trampoline is what runs, so it decides first.
+pub const fn exit_form(computed: bool, trampoline: Option<(bool, bool)>, svc: Option<(bool, bool)>) -> usize {
+    use natemu_abi::execution::cache::unified::{CHECKED, COMPUTED, GUARDED, LOCAL, UNLINKED};
+    if computed {
+        return COMPUTED;
+    }
+    match (trampoline, svc) {
+        (Some((into_head, stub)), _) | (None, Some((into_head, stub))) => {
+            if into_head {
+                CHECKED
+            } else if stub {
+                GUARDED
+            } else {
+                LOCAL
+            }
+        }
+        (None, None) => UNLINKED,
+    }
+}
+/// U3: whether a block of `bytes` guest bytes at `rip` overlaps one of `limits` (ranges `[start, stop)`; `start >=
+/// stop`: none): some vCPU's stop RIP or host fence, its first byte included (a direct link skips the lookup that
+/// would stop a vCPU at a limit on the block's first instruction).
+pub fn limited(limits: impl Iterator<Item = [u64; 2]>, rip: u64, bytes: u32) -> bool {
+    let end = rip.wrapping_add(if bytes == 0 { 1 } else { bytes as u64 });
+    let mut limits = limits;
+    limits.any(|[start, stop]| start < stop && start < end && rip < stop)
+}
+/// U3: `b` from code-area offset `at` to `to`, if in reach (±128 MiB).
+pub const fn branch_in_reach(at: u64, to: u64) -> Option<u32> {
+    let d = to.wrapping_sub(at) as i64;
+    if d % 4 == 0 && d >= -(1 << 27) && d < (1 << 27) { Some(0x1400_0000 | (d >> 2) as u32 & 0x03ff_ffff) } else { None }
+}
+
+/// U2 (docs/restructure/u2-u3-impl.md, sequence A): what [`admit_in`] says of a record a lookup found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admit {
+    /// This vCPU may enter the block and keep an L1 entry of it: the generations it read after its own marks are the
+    /// record's, and its marks were still set afterwards.
+    Yes,
+    /// A write got in (a generation moved, or this vCPU's mark was cleared): the block is not used.
+    Stale,
+    /// A generation wrap waits for its flush: nothing is admitted until then.
+    Flushed,
+}
+/// U2, sequence A's steps 4 to 7, for a record of source `frames` labelled `record_gens`, by a vCPU that has ALREADY set
+/// its code bit of every frame (and made sure no writable shadow of them is left): loads each frame's generation, then
+/// the wrap latch, compares the generations with the record's, and last loads its own bit of each frame (`kept`).
+/// The caller fills its L1 (and lists the entry on the frames' chains) with no drain of its invalidations in between.
+///
+/// Why this order (shared-code plan section 6): a pre-store write clears the bits, then bumps. If its clear came before
+/// `kept`, this refuses; if after, this vCPU's bit was in it, so it is posted and drains the entry it is about to list. A
+/// post-store recheck bumps before it clears: a vCPU that marked before the bump is in the clear, and one that marked
+/// after reads the new generation here. Reading the generation before the mark would admit a block killed in between
+/// with nobody posted.
+pub fn admit_in(
+    frames: [u64; 2],
+    record_gens: [u32; 2],
+    gens: &[AtomicU32],
+    latch: &AtomicU64,
+    kept: impl Fn(u64) -> bool,
+) -> Admit {
+    let mut now = [0u32; 2];
+    for k in 0..2 {
+        if frames[k] != u64::MAX {
+            let Some(g) = gens.get((frames[k] >> 12) as usize) else {
+                return Admit::Stale;
+            };
+            now[k] = g.load(Ordering::SeqCst);
+        }
+    }
+    if latch.load(Ordering::SeqCst) != 0 {
+        return Admit::Flushed;
+    }
+    for k in 0..2 {
+        if frames[k] != u64::MAX && (now[k] != record_gens[k] || now[k] == GEN_ROLLED) {
+            return Admit::Stale;
+        }
+    }
+    for k in 0..2 {
+        if frames[k] != u64::MAX && !kept(frames[k]) {
+            return Admit::Stale;
+        }
+    }
+    Admit::Yes
+}
+
 /// Borrow-safe snapshot of an executable candidate's metadata passed into `mapped` callbacks.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
@@ -39,6 +212,16 @@ pub struct BlockSnapshot {
     pub flags: u32,
     pub guest_bytes: u32,
     pub page_generations: [u32; 2],
+    /// U2 (D11): [`Block::spec`].
+    pub spec: u32,
+}
+/// U2 (D11): whether a vCPU uses a block of `spec` ([`Block::spec`]): one compiled without an x87 guess always; one
+/// compiled for a guess unless that guess's test has fired on this vCPU at the block's RIP (`varied`,
+/// `Control::x87_varied`). So a vCPU meets a mismatched block's test once at most, then passes it over at every
+/// lookup (the probe goes on to the next record of the key) and never links into it.
+#[inline(always)]
+pub const fn spec_admits(spec: u32, varied: bool) -> bool {
+    spec == 0 || !varied
 }
 
 /// Outcome of probing one candidate slot in [`execute_match`].
@@ -215,6 +398,11 @@ pub fn publish_probe(new: &Block, cand: &Block, gens: &[AtomicU32], gen_wrapped:
     if (cand.flags ^ new.flags) & TRANSLATION != 0 {
         return Probe::Other;
     }
+    // U2 (D11): a copy compiled for an x87 guess and one compiled without are both kept (each vCPU's lookup takes the
+    // first it uses, [`spec_admits`]).
+    if cand.spec != new.spec {
+        return Probe::Other;
+    }
     if new.flags & TRANSLATION != 0 {
         if cand.source_gpa == new.source_gpa
             && cand.context == new.context
@@ -279,6 +467,7 @@ pub fn execute_match<'a>(
             flags: b.flags,
             guest_bytes: b.guest_bytes,
             page_generations: b.page_generations,
+            spec: b.spec,
         }
     };
     let walked = match mapped(&snap) {
@@ -978,8 +1167,97 @@ pub fn l1_arena_push(
         entry: ((t as u32) << 16) | (slot as u32),
         block_id,
         next: prev,
+        lnext: 0,
     };
     *head = (idx + 1) as u32;
+}
+
+/// U2 piece L: a linear head's word ([`natemu_abi::execution::cache::LIN_LOCAL`]): the TLB epoch its chain is of (0
+/// for the global heads) and the chain's first item (index + 1; 0: none).
+#[inline(always)]
+pub const fn lin_head(epoch: u64, first: u32) -> u64 {
+    (epoch & 0xffff_ffff) << 32 | first as u64
+}
+/// U2 piece L: the first item of `head`'s chain in `epoch` (a head of another epoch is empty).
+#[inline(always)]
+pub const fn lin_first(head: u64, epoch: u64) -> u32 {
+    if head >> 32 == epoch & 0xffff_ffff { head as u32 } else { 0 }
+}
+/// U2 piece L: pushes the linear item of L1 entry `(t, slot)` holding `block_id` onto `*head`'s chain in `epoch`.
+#[inline(always)]
+pub fn lin_push(
+    head: &mut u64,
+    epoch: u64,
+    arena: &mut [natemu_abi::execution::cache::L1FrameItem],
+    arena_used: &mut u64,
+    t: usize,
+    slot: usize,
+    block_id: u32,
+) {
+    let idx = *arena_used as usize;
+    *arena_used += 1;
+    arena[idx] = natemu_abi::execution::cache::L1FrameItem {
+        entry: ((t as u32) << 16) | (slot as u32),
+        block_id,
+        next: 0,
+        lnext: lin_first(*head, epoch),
+    };
+    *head = lin_head(epoch, (idx + 1) as u32);
+}
+/// U2 piece L: walks `*head`'s chain in `epoch`, asking `keep(t, slot, block_id)` of each item; an item it refuses
+/// (stale: its entry holds another block now; or just emptied) is unlinked, so a chain stays as long as its live
+/// entries. Returns the items visited.
+#[inline(always)]
+pub fn lin_walk(
+    head: &mut u64,
+    epoch: u64,
+    arena: &mut [natemu_abi::execution::cache::L1FrameItem],
+    mut keep: impl FnMut(usize, usize, u32) -> bool,
+) -> u64 {
+    let mut cur = lin_first(*head, epoch);
+    let (mut first, mut last, mut visited) = (0u32, 0u32, 0u64);
+    while cur != 0 {
+        let item = arena[cur as usize - 1];
+        visited += 1;
+        if keep((item.entry >> 16) as usize, (item.entry & 0xffff) as usize, item.block_id) {
+            if last == 0 {
+                first = cur;
+            } else {
+                arena[last as usize - 1].lnext = cur;
+            }
+            last = cur;
+        }
+        cur = item.lnext;
+    }
+    if last != 0 {
+        arena[last as usize - 1].lnext = 0;
+    }
+    *head = lin_head(epoch, first);
+    visited
+}
+/// U2 piece L: the keys of the linear chains an L1 entry tagged `rip` for a block of `guest_bytes` belongs on: its
+/// 2 MiB regions when it was filled through a large leaf (an INVLPG anywhere in the region drops it), else its pages.
+#[inline(always)]
+pub const fn lin_keys(rip: u64, guest_bytes: u32, large: bool) -> [Option<u64>; 2] {
+    use natemu_abi::execution::cache::LIN_REGION;
+    let bytes = if guest_bytes == 0 { 1 } else { guest_bytes as u64 };
+    let last = rip.wrapping_add(bytes - 1);
+    let (a, b) = if large { (LIN_REGION | rip >> 21, LIN_REGION | last >> 21) } else { (rip >> 12, last >> 12) };
+    [Some(a), if a != b { Some(b) } else { None }]
+}
+/// U2 piece L: whether an entry tagged `tag` (`large`: filled through a large leaf) may cover `key`'s page or region.
+/// The second page is taken for covered whether or not the block reaches it (no record is read): emptying an entry
+/// too many costs a miss, never a result.
+#[inline(always)]
+pub const fn lin_covers(tag: u64, large: bool, key: u64) -> bool {
+    use natemu_abi::execution::cache::LIN_REGION;
+    let (p0, p1) = (tag >> 12, (tag >> 12).wrapping_add(1));
+    if key & LIN_REGION != 0 {
+        let r = key & (LIN_REGION - 1);
+        large && (p0 >> 9 == r || p1 >> 9 == r)
+    } else {
+        p0 == key || p1 == key
+    }
 }
 
 /// Walks a page's `L1_ARENA` list from `*head`, invokes `on_item(t, slot, block_id)` for each valid entry, and clears `*head`.
@@ -995,7 +1273,8 @@ pub fn l1_arena_drain_page(
         let item = arena[cur as usize - 1];
         let t = (item.entry >> 16) as usize;
         let slot = (item.entry & 0xffff) as usize;
-        if t < L1_TABLES && slot < L1_ENTRIES {
+        // (U3: a code-TLB item names the slot in its `block_id` field; the caller tells by the table number.)
+        if (t < L1_TABLES && slot < L1_ENTRIES) || t == natemu_abi::execution::cache::CTLB_ITEM as usize {
             on_item(t, slot, item.block_id);
         }
         cur = item.next;

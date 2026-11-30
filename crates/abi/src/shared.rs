@@ -232,6 +232,37 @@ pub fn clear(mask: &AtomicU64) -> u64 {
 pub fn bump(generation: &AtomicU32) {
     generation.fetch_add(1, SeqCst);
 }
+/// The generation at which a page's count stays for good (the runtime's `store::GEN_ROLLED`).
+pub const ROLLED: u32 = u32::MAX;
+/// U2 (docs/restructure/u2-u3-impl.md, sequence D): [`bump`] for the store, with the wrap latch. Advances the page's
+/// generation by one; when the new value's low 16 bits are 0 (a guard stub of 65,536 bumps ago would compare equal
+/// again) or it reaches [`ROLLED`] (where it stays), it stores 1 in `latch` BEFORE installing the value, and returns
+/// true: the caller asks for the VM-wide flush, which clears the latch with every vCPU stopped. A reader loads the
+/// generation first and the latch second ([`label_latched`]), so none uses a wrapped value before that flush.
+pub fn bump_latched(generation: &AtomicU32, latch: &AtomicU64) -> bool {
+    let mut cur = generation.load(SeqCst);
+    loop {
+        if cur == ROLLED {
+            latch.store(1, SeqCst);
+            return true;
+        }
+        let next = cur + 1;
+        let wraps = next & 0xffff == 0 || next == ROLLED;
+        if wraps {
+            latch.store(1, SeqCst);
+        }
+        match generation.compare_exchange(cur, next, SeqCst, SeqCst) {
+            Ok(_) => return wraps,
+            Err(now) => cur = now,
+        }
+    }
+}
+/// [`label`] for the store: the page's generation, then the latch; `None` while a wrap waits for its flush (nothing is
+/// placed, published or admitted then).
+pub fn label_latched(generation: &AtomicU32, latch: &AtomicU64) -> Option<u32> {
+    let g = generation.load(SeqCst);
+    (latch.load(SeqCst) == 0 && g != ROLLED).then_some(g)
+}
 /// A page's generation as a placer or an adopter reads it: after its bit of the page is set (and, for a placer, no vCPU
 /// keeps a writable shadow), before the bytes are read or the record's generation is compared.
 pub fn label(generation: &AtomicU32) -> u32 {

@@ -138,6 +138,9 @@ fn halt(s: &State, reason: u64) -> ! {
     }
     served(&mut s);
     reset_shadows(&mut s);
+    // U3: a stopped vCPU runs no code: its armed breakpoints hold up nobody's links (it raises its share again, with
+    // the flush, if the host runs it again: `find_from`).
+    cache::set_armed(false);
     cache::barrier_leave_halt(s.vcpus as usize);
     s.stop = reason;
     unsafe { write_record(record(), &s) };
@@ -213,7 +216,7 @@ pub unsafe fn start() -> ! {
     if dispatcher().len() + cache::DISPATCH != cache::DISPATCH_MISS + 4 {
         halt(&s, stop::UNSUPPORTED_MODE)
     }
-    // The head first: the reset then binds the current table's context to a dispatcher slot (perf chunk 12).
+    // The head first: the slots a reset empties are written from it (the lookup binds the current table's, D10).
     if !cache::fill_head(dispatcher()) {
         halt(&s, stop::UNSUPPORTED_MODE)
     }
@@ -343,6 +346,7 @@ fn handle_store_full(s: &mut State, full_retries: &mut u32, preclaim: u8) -> boo
         natemu_abi::execution::cache::io_test::BEFORE_STORE_FALLBACK,
     );
     cache::control().store_full_fallbacks += 1;
+    cache::control().reset_cause = 0; // (no reset follows this one)
     false
 }
 /// A lookup's epoch lost to a reclamation (`ReuseOutcome::Flushed`: a pooled answer's validation or a copy saw the
@@ -379,6 +383,19 @@ unsafe fn find_from(
         }
         io_checkpoint(s);
         take_invalidations(s);
+        // U3: what cuts this vCPU's blocks and nobody else's: an armed instruction breakpoint (its share of the VM's
+        // count, lowered while it was stopped), its stop RIP and the host's fences (published for every linker). Each
+        // is made known first, then a VM-wide flush takes the direct links made before.
+        {
+            let armed = s.cpu.dr[5] & DR7_ENABLES != 0 && s.cpu.code_breakpoints().next().is_some();
+            let rearmed = armed && cache::control().bp_armed == 0;
+            cache::set_armed(armed);
+            // (New limits with no direct link made yet under the old ones need no flush: the first run's own.)
+            if (cache::publish_limits(s.stop_at) && cache::direct_links_made()) || rearmed {
+                cache::control().reset_cause = area::unified::RESET_BREAKPOINT as u64 + 1;
+                flush(s);
+            }
+        }
         // X3: the LAPIC timer's expiries due by now (its virtual-timer doorbell only stopped the vCPU).
         lapic::poll(s);
         // S4 (one test on the common path): a pending trap, TF or an armed breakpoint.
@@ -453,13 +470,20 @@ unsafe fn find_from(
         let (block, block_walked) = match found {
             // K2: a system instruction's decode, kept when it was translated: executed with no host exit.
             Some((b, _)) if b.flags & cache::SYSTEM != 0 => {
+                // (U2: a decode kept by any vCPU, used only once this vCPU holds its frames' marks.)
+                let i = cache::system_of(b);
+                match admit(s, cache::id_of(b), s.cpu.rip, missed, true) {
+                    cache::Admit::Yes => {}
+                    cache::Admit::Flushed => continue,
+                    cache::Admit::Stale => return None,
+                }
                 s.l2_hits += 1;
                 #[cfg(feature = "perf")]
                 {
                     cache::control().system_chained += chained as u64;
                     chained = true;
                 }
-                match unsafe { executed(s, cache::system_of(b)) } {
+                match unsafe { executed(s, i) } {
                     Some(block) => return Some((block, 0)),
                     None => continue,
                 }
@@ -684,8 +708,25 @@ unsafe fn find_from(
                 None => continue,
             }
         }
+        // U2 (shared-code plan section 4): a peer's block is cut at the peer's limits, not this vCPU's. One whose range
+        // holds an armed instruction breakpoint, the stop RIP or a host fence of this vCPU is not used: the instruction
+        // runs alone, in the step slot (debugging speed, by design). This vCPU's own are cut at its own already.
+        if block.owner != s.vcpu as u32 && debug_refuses(s, s.cpu.rip, block, false) {
+            cache::control().unified.refusals_debug += 1;
+            match unsafe { step_here(s) } {
+                Some(block) => return Some((block, 0)),
+                None => continue,
+            }
+        }
         // S4: a block at an armed instruction breakpoint is entered only from here, after the check above.
         let id = cache::id_of(block);
+        // U2: found or placed, by this vCPU or a peer: entered only once admitted (a write that raced it: the
+        // instruction is stepped, as for a placement a write killed).
+        match admit(s, id, s.cpu.rip, missed, true) {
+            cache::Admit::Yes => {}
+            cache::Admit::Flushed => continue,
+            cache::Admit::Stale => return None,
+        }
         if !at_breakpoint(&s.cpu, s.cpu.rip) {
             cache::fill_l1(s.cpu.rip, id, block_walked);
         }
@@ -825,6 +866,59 @@ fn debug_exception(s: &mut State, hits: u64, event: Event) {
     deliver(s, event);
 }
 
+/// U2: whether `block`, placed by a peer, holds one of this vCPU's limits inside its guest range (after its first
+/// byte: a limit at its start is taken before the lookup): an armed instruction breakpoint, the stop RIP, or a host
+/// fence (any overlap: the host would have cut there).
+fn debug_refuses(s: &State, rip: u64, block: &Block, at_start: bool) -> bool {
+    let end = rip.wrapping_add(u64::from(block.guest_bytes).max(1));
+    // (`at_start`: the caller has not looked for a limit at the block's first byte, as the full lookup does.)
+    let inside = |a: u64| (a > rip || at_start && a == rip) && a < end;
+    (s.cpu.dr[5] & DR7_ENABLES != 0 && s.cpu.code_breakpoints().any(inside))
+        || inside(s.stop_at)
+        || cache::control().reuse_fences.iter().any(|&[start, stop]| start < end && rip < stop)
+}
+/// U2 (docs/restructure/u2-u3-impl.md, sequence A): whether this vCPU may enter record `id` and keep an L1 entry of it.
+/// Every block a lookup or a placement hands to the dispatcher passes here first, whichever vCPU placed it.
+///
+/// 1. For each source frame this vCPU has no mark of: [`mark`] (its code bit, then no writable shadow left anywhere).
+///    It may wait, and drain this vCPU's invalidations meanwhile. `may_mark` false (the fast paths, which must not
+///    drain): an unmarked frame refuses, and the full path does it.
+/// 2. A flush drained meanwhile (`missed`: the generation the lookup began under): [`cache::Admit::Flushed`].
+/// 3. [`cache::admit`]: the record ready, its generations as read now (after the marks) the record's, the wrap latch
+///    clear, and this vCPU's marks still set.
+///
+/// The caller fills its L1 at once: nothing drains between step 3 and the fill, so a write that clears the marks after
+/// step 3 posts this vCPU, and its drain finds the entry on the frames' chains.
+fn admit(s: &mut State, id: u32, rip: u64, missed: u64, may_mark: bool) -> cache::Admit {
+    let block = cache::block_by_id(id);
+    let frames = block.source_gpa;
+    // (Review M8: the fast paths have no step to fall back to, and no look at the block's first byte: a peer's block
+    // that holds one of this vCPU's limits is left to the full path, which runs the instruction alone.)
+    if !may_mark && block.owner != s.vcpu as u32 && debug_refuses(s, rip, block, true) {
+        return cache::Admit::Stale;
+    }
+    for g in frames {
+        if g != u64::MAX && !cache::marked(g) {
+            if !may_mark {
+                // (Not a write that got in: the full path marks. Review M9: not counted as stale.)
+                return cache::Admit::Stale;
+            }
+            mark(s, g);
+        }
+    }
+    // (Review M1: while a flush barrier is asked for, a peer that has made its private state ready has dropped its code
+    // marks, so a write no longer bumps for it; nothing is admitted until this vCPU has joined and the store is emptied.)
+    let barrier = cache::store_barrier(s.vcpus as usize).pending(cache::control().barrier_epoch).is_some();
+    let outcome = if s.generation != missed || barrier { cache::Admit::Flushed } else { cache::admit(id) };
+    let c = cache::control();
+    match outcome {
+        cache::Admit::Yes => (c.admitted_id, c.admitted_serial) = (u64::from(id), c.drain_serial),
+        cache::Admit::Stale => c.unified.admit_stale += 1,
+        cache::Admit::Flushed => c.unified.admit_flushed += 1,
+    }
+    outcome
+}
+
 /// Frame-keyed plan step 1b: shared translation `t_id` entered at `s.cpu.rip` with no record.
 fn entered_shared(s: &mut State, t_id: u32, missed: u64) -> bool {
     take_invalidations(s);
@@ -859,6 +953,11 @@ fn kept_system(s: &mut State, walks: &mut WalkCache) -> Option<System> {
     };
     let b = found.filter(|b| b.flags & cache::SYSTEM != 0)?;
     if s.plain_step != 0 {
+        return None;
+    }
+    // (U2: any vCPU's decode, used only once admitted; else the host decodes the step.)
+    let missed = s.generation;
+    if admit(s, cache::id_of(b), s.cpu.rip, missed, true) != cache::Admit::Yes {
         return None;
     }
     // Perf chunk 12: a run of no-operation instructions is several instructions: a step runs the first alone (the host's).
@@ -997,8 +1096,22 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
         {
             s.stale_links += 1;
         }
-        // U3 makes links in shared code here (the L-b and L-s forms and guarded links, through `patchable`); until then
-        // every literal exit leaves through the linker, which enters its target unlinked.
+        cache::control().unified.link_trips += 1;
+        // U3 (sequence G): the exit is linked, by this vCPU for every vCPU that runs the source. Not when the boundary
+        // moved on (a system instruction ran, an event was delivered), into the step block, at an armed breakpoint, or
+        // an STI-first block's exit to its own start (which must reach the resident to serve a held event).
+        if let (Some(src), Some(tgt)) = (source, target_id)
+            && s.generation == generation
+            && s.cpu.rip == exit
+            && !at_breakpoint(&s.cpu, s.cpu.rip)
+            && !(target.flags & cache::block_by_id(src).flags & cache::STI_FIRST != 0 && s.cpu.rip == here)
+        {
+            let p = crate::perf::enter(crate::perf::PATCH);
+            if let cache::Linked::Made(n) = cache::link(src, tgt, here, exit) {
+                s.links += n;
+            }
+            crate::perf::leave(p);
+        }
         try_enter(&mut s, target_id);
         dispatch(&mut s)
     }
@@ -1049,10 +1162,13 @@ unsafe fn sys_fast(frame: &NativeFrame, elr: u64) {
         .map(|(b, _)| b)
     });
     crate::perf::leave(p);
+    let generation = s.generation;
     let Some((i, sys_pages)) = found
         .filter(|b| b.flags & cache::SYSTEM != 0)
+        .filter(|b| matches!(cache::system_of(b).kind, system::SYSCALL | system::SYSRET | system::SYSENTER | system::INT | system::IRET))
+        // (U2: a peer's decode of frames this vCPU has not marked goes the full way, which marks them.)
+        .filter(|b| admit(s, cache::id_of(b), rip, generation, false) == cache::Admit::Yes)
         .map(|b| (cache::system_of(b), 1 + u64::from(b.source_gpa[1] != u64::MAX)))
-        .filter(|(i, _)| matches!(i.kind, system::SYSCALL | system::SYSRET | system::SYSENTER | system::INT | system::IRET))
     else {
         return declined(s, rip, SysFastDecline::NotCurrent);
     };
@@ -1159,6 +1275,11 @@ unsafe fn sys_commit(
         unsafe { after_system(ran, generation, Some((s.cpu.rip, context, s.cpu.cr3, s.generation, tlb_epoch, invlpg_serial, walks))) }
     };
     let target_id = cache::id_of(target);
+    // (U2: a peer's block of frames this vCPU has not marked is entered the full way.)
+    if admit(s, target_id, s.cpu.rip, s.generation, false) != cache::Admit::Yes {
+        declined(s, rip, SysFastDecline::After);
+        unsafe { after_system(ran, generation, None) }
+    }
     s.l2_hits += 1;
     // As `linker` counts it: the exit's block killed meanwhile (an A write of the target's revalidation walk).
     if ran.is_some_and(|id| s.generation != generation || cache::block_by_id(id).flags & cache::DEAD != 0) {
@@ -1299,6 +1420,11 @@ unsafe fn miss_fast(frame: &NativeFrame) {
         return decline_fast(fast_decline::STEP);
     }
     let target_id = cache::id_of(target);
+    // (U2: a peer's block of frames this vCPU has not marked is entered the full way.)
+    if admit(s, target_id, rip, s.generation, false) != cache::Admit::Yes {
+        cache::control().remapped = remapped;
+        return decline_fast(fast_decline::NO_BLOCK);
+    }
     let target_entry = if target.flags & cache::GUARDED != 0 {
         cache::block_entry(target)
     } else {
@@ -1633,6 +1759,7 @@ fn sample_fetch_gen(s: &mut State, gpa: u64, is_second: bool) -> u32 {
     use core::sync::atomic::Ordering::SeqCst;
     let mut g = cache::page_gen(gpa).load(SeqCst);
     while g == area::store::GEN_ROLLED {
+        cache::control().reset_cause = area::unified::RESET_WRAP as u64 + 1;
         flush(s);
         if is_second && s.fetch[0] != u64::MAX {
             let mut g0 = cache::page_gen(s.fetch[0]).load(SeqCst);
@@ -1870,7 +1997,8 @@ unsafe fn reused(
             cache::control().remapped += 1;
         }
     }
-    if let Some(b) = template {
+    // (U2, D11: a template compiled for an x87 guess whose test fired here is no template for this vCPU.)
+    if let Some(b) = template.filter(|b| cache::spec_admits(b.spec, rip)) {
         let b_id = cache::id_of(b);
         let guest_bytes = b.guest_bytes;
         cache::control().fkey_found += 1;
@@ -2063,7 +2191,17 @@ unsafe fn pool_lookup(
         cache::control().pool_refused[why::OFF] += 1;
         return None;
     }
-    cache::control().pool_probes += 1;
+    {
+        // U2: pool calls, and those within a second of this vCPU's last cache reset (the refill it costs).
+        let c = cache::control();
+        c.pool_probes += 1;
+        c.unified.pool_calls += 1;
+        let hz: u64;
+        unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) hz, options(nomem, nostack)) };
+        if c.reset_at != 0 && ticks().wrapping_sub(c.reset_at) < hz {
+            c.unified.pool_calls_after_reset += 1;
+        }
+    }
     let page_off = (rip & 4095) as usize;
     let avail = (4096 - page_off).min(LEAD);
     let mut lead = [0u8; LEAD];
@@ -2406,6 +2544,8 @@ unsafe fn checked(s: &mut State, target: CheckedTarget) -> bool {
                         || run.is_some_and(|(o, admitted, split)| 4 * k == o && staged(k) == admitted && Some(code(k)) == split)
                         // (split-check plan step A: a probing stub's `adr` re-pointed at the hot copy, as the word it stands for)
                         || cache::admitted_adr(t, 4 * k) == Some(staged(k))
+                        // (U3: a link point's `svc` word a link was patched into, as the word it was admitted as)
+                        || cache::unlinked_word(t, 4 * k as usize) == staged(k)
                 })
             };
             // (A shared translation's link points hold the rewritten moves' first word.)
@@ -2656,6 +2796,9 @@ pub(crate) fn take_invalidations(s: &mut State) {
         )
     };
     let force_flush = pending & cache::FLUSH != 0 || wrapped != 0;
+    if wrapped != 0 {
+        cache::control().reset_cause = area::unified::RESET_WRAP as u64 + 1;
+    }
     finish_invalidations(s, pending, barrier_e, force_flush);
 }
 /// The page cuts in `cache::drain` leave records in place. A full flush here retires them.
@@ -2683,12 +2826,21 @@ fn local_flush(s: &mut State) {
     let c = cache::control();
     c.flushes += 1;
     c.flush_ticks += ticks() - t0;
+    // U2: resets by cause (the host's request unless a caller named another), and when, for the pool calls that follow.
+    let cause = match c.reset_cause as usize {
+        n @ 1..=7 => n - 1,
+        _ => area::unified::RESET_HOST,
+    };
+    c.unified.resets[cause] += 1;
+    c.reset_cause = 0;
+    c.reset_at = t0.max(1);
     s.generation += 1;
     s.shadow_generation += 1;
     c.shadow_generation += 1;
 }
 /// Joins a VM-wide flush barrier at epoch `e` as an active or catching-up peer.
 pub(crate) fn peer_flush(s: &mut State, e: u64) {
+    cache::control().reset_cause = area::unified::RESET_PEER as u64 + 1;
     local_flush(s);
     let v = s.vcpu as usize;
     let vcpus = s.vcpus as usize;
@@ -2782,7 +2934,7 @@ pub(super) fn page_faulted(s: &mut State, cr2: u64) {
     crate::study::invalidated(cr2, false);
     #[cfg(feature = "perf")]
     let scanned = cache::control().scanned;
-    cache::invlpg(cr2);
+    cache::invlpg(cr2, true);
     if tables::unmap(cr2).is_err() {
         halt(s, stop::SHADOW)
     }
@@ -2929,6 +3081,11 @@ unsafe fn try_enter(s: &mut State, target_id: Option<u32>) {
         let is_step = block.flags & cache::STEP != 0;
         let code = cache::code_of(block);
         let code_id = (!is_step).then(|| cache::id_of(code));
+        // U4 rung 2: every entry is into a ready record, and a guarded one's stub is its record's.
+        #[cfg(feature = "link-check")]
+        if !is_step {
+            cache::check_entry(code);
+        }
         (is_step, code_id, cache::block_entry(code))
     };
     s.shadow_entry = if shadowed { pc } else { 0 };
@@ -3288,9 +3445,8 @@ pub unsafe fn returned(frame_ptr: *mut NativeFrame, kind: u64, esr: u64, far: u6
             }
             // (Frame-keyed plan 8.2: a guard stub's miss, x0 = the RIP as at the dispatcher's.)
             svc::MISS if head == guard_miss => {
-                let c = cache::control();
-                c.guard_misses += 1;
-                c.guard_miss_elr = elr;
+                cache::guard_missed(frame.x[1]);
+                cache::control().guard_miss_elr = elr;
                 miss_fast(frame);
                 missed(frame)
             }
@@ -4056,6 +4212,8 @@ unsafe fn stopped(frame: &NativeFrame, elr: u64, spsr: u64) -> ! {
 /// self-exit (X2: between two of its iterations), and re-dispatches.
 unsafe fn stop_at_exit(mut s: State, frame: &NativeFrame, b: &Block, offset: u64) -> ! {
     let Some((rip, rep)) = exit_boundary(b, offset, frame) else { halt(&s, stop::BAD_STOP) };
+    // U3: a stop at an exit is a sample of the transfers between blocks, by the exit's form.
+    cache::sample_transfer(b, offset);
     bank(&mut s.cpu, frame, frame.nzcv, true);
     s.cpu.rip = rip;
     if rep {
@@ -4590,8 +4748,13 @@ fn transaction(s: &mut State, i: System) -> Result<(), [u64; 3]> {
                 {
                     // Code breakpoints in DR0..3/DR7 are per-vCPU architectural state,
                     // requiring a store-epoch flush when shared-store is enabled.
+                    // U2: this vCPU's share of the armed count goes up first (no direct link is made from here on),
+                    // then the flush takes every link made before.
+                    cache::set_armed(true);
+                    cache::control().reset_cause = area::unified::RESET_BREAKPOINT as u64 + 1;
                     flush(s);
                 }
+                cache::set_armed(s.cpu.code_breakpoints().next().is_some());
                 watch::program(s);
             }
             false
@@ -4609,7 +4772,7 @@ fn transaction(s: &mut State, i: System) -> Result<(), [u64; 3]> {
                 }
                 cache::control().invlpgs += 1;
                 crate::study::invalidated(address, true);
-                cache::invlpg(address);
+                cache::invlpg(address, false);
                 cache::control().invlpg_ticks += ticks() - t0;
             }
             false
@@ -5556,9 +5719,12 @@ unsafe fn aborted(f: &NativeFrame) -> ! {
 #[inline(never)]
 fn x87_guess_miss(mut s: State, word: usize, bit: u64, retire_id: Option<u32>) -> ! {
     cache::control().x87_varied[word] |= bit;
-    // (Counted as an invalidation: the RIP is requested again. A relocated tail retires its cached origin.)
+    cache::control().unified.spec_misses += 1;
+    // U2 (D11): the unit stays, right for the vCPUs whose x87 state it was compiled for; this vCPU drops its own
+    // entries of it and, its RIP now noted, asks for a unit without a guess. (Counted as an invalidation: the RIP is
+    // requested again. A relocated tail gives up its cached origin.)
     if let Some(id) = retire_id {
-        cache::discard_id(id);
+        cache::drop_own_entries(id);
         s.invalidations += 1;
     }
     // The instructions before the test's completed. At the unit's first instruction too: the unit was reached from another

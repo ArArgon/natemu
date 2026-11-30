@@ -164,9 +164,11 @@ Perf chunk 11 (natemu only):
   that fills region 0 and goes on in region 1, ending in a tail placed there: an 8-byte store across a page (its shared
   probe, reached through region 1's alias of the head) and `jmp r13` (the dispatcher through that alias: a miss, then L1
   hits); the tail's frame is mapped again at the next page and run there too, a copy placed in region 1 (its computed exit
-  and probe pointed again, the reuse check comparing them). Three passes: the count and the stored value exact, the fill
-  point in region 1, links into the other region made checked (through the dispatcher) and counted (`k1.regions` =
-  [regions, the fill point's]; `k1.fkeys.links_checked_cross`, checked links), copies made, no flush but the driver's first.
+  and probe pointed again, the reuse check comparing them). The test fill is REGION_CAP per CPU (one store for all CPUs,
+  each running its own chain). Three passes: the count and the stored value exact, the store's fill ending in region 1 (the
+  CPU with the last chunk has its last code there and a checked edge from region 1), links into the other region made
+  checked (through the dispatcher) and counted (`k1.regions` = [regions, this CPU's last code's]; `unified.links_checked`),
+  copies made, no flush but the driver's first.
 - `--store-test` (shared-code plan chunk 2; natemu only; system case `k1-store`, with `regions`): the store (the code
   area all vCPUs map, `cache::store`) is STORE_REGIONS regions (`--shared-code`), and the resident's test hook
   (NATEMU_STORE_TEST=1) is on: each CPU writes its own tail slot (`movk x0, #(cpu + 1), lsl #48`; `b` to its dispatcher's
@@ -233,6 +235,12 @@ upgrade), `fa-fill-user` (U/S at CPL 3 and the space a CPL 0 fill goes to: #PF 5
 Writes DIR/k1.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import argparse, fcntl, hashlib, json, os, pathlib, subprocess, sys
+
+
+def cross_links(k1):
+    """U3: the links between pages the store made, guarded (guard A) or checked (`unified`'s counters)."""
+    u = k1.get('unified', {})
+    return u.get('links_guarded', 0) + u.get('links_checked', 0)
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
@@ -2264,8 +2272,8 @@ def run(a, prog, extra, host=None, runtime=None, tag='', check=True, page_mode=N
     if prog.get('low_cr3'):
         env['NATEMU_LOW_CR3'] = prog['low_cr3']
     env.pop('NATEMU_REGION_CAP', None)
-    if regions:
-        env['NATEMU_REGION_CAP'] = str(REGION_CAP[bool(extra)])
+    if regions:   # (one store for all CPUs, whose chains are their own code: the fill per region grows with them)
+        env['NATEMU_REGION_CAP'] = str(REGION_CAP[bool(extra)] * len(prog['cpus']))
     elif r3:
         env['NATEMU_REGION_CAP'] = REGION4_CAP
     if prog['name'].startswith('k1-regions-guard@') or (prog['name'].startswith('k1-guard-hits@') and not check):
@@ -2807,8 +2815,8 @@ def main():
                     f = k1.get('fkeys', {})
                     if k1['store'][0] < 1:
                         problems.append(f"cpu{v} store={k1['store']}, want at least one store region")
-                    if (f.get('links_guarded', 0) != 0
-                            or f.get('links_checked_cross', 0) < 1
+                    if (False
+                            or cross_links(k1) < 1
                             or f.get('links_plain_low_cr3', 0) != 0
                             or f.get('low_cr3_entries', 0) != 0
                             or f.get('guarded_demoted', 0) != 0
@@ -2844,8 +2852,8 @@ def main():
                         fk = k1.get('fkeys', {})
                         if k1['store'][0] < 1:
                             problems.append(f"cpu{v} store={k1['store']}, want at least one store region")
-                        if (fk.get('links_guarded', 0) != 0
-                                or fk.get('links_checked_cross', 0) < 1
+                        if (False
+                                or cross_links(k1) < 1
                                 or fk.get('links_plain_low_cr3', 0) != 0
                                 or fk.get('low_cr3_entries', 0) != 0
                                 or fk.get('guarded_demoted', 0) != 0
@@ -2862,16 +2870,16 @@ def main():
                         gs_pre_rip = d_v + GS
                         has_gs_pre = any(e['source_rip'] == gs_pre_rip and e['target_rip'] == d_v + PY and e['slot_active_for_source_ctx'] for e in edges)
                         has_gs2_post = any(e['source_rip'] == d_v + GS2 and e['target_rip'] == d_v + PY and e['slot_active_for_source_ctx'] for e in edges)
-                        cross_ok = fk.get('links_checked_cross', 0) >= 2
-                        if (k1['store'][0] < 1 or fk.get('links_guarded', 0) != 0 or not cross_ok
+                        cross_ok = cross_links(k1) >= 2
+                        if (k1['store'][0] < 1 or False or not cross_ok
                                 or not (has_gs_pre and has_gs2_post)):
                             problems.append(f'cpu{v} link-two-forms store={k1["store"]} links={c["stats"]["links"]} fkeys={fk} has_gs_pre={has_gs_pre} has_gs2_post={has_gs2_post} edges={edges}')
                 if out and name == 'alias-remap' and not os.environ.get('NATEMU_PIC_TEST'):
                     for v, c in enumerate(out['cpus']):
                         k1 = c['stats']['k1']
                         fk = k1.get('fkeys', {})
-                        cross_ok = fk.get('links_checked_cross', 0) >= 1
-                        if k1['store'][0] < 1 or fk.get('links_guarded', 0) != 0 or not cross_ok:
+                        cross_ok = cross_links(k1) >= 1
+                        if k1['store'][0] < 1 or False or not cross_ok:
                             problems.append(f'cpu{v} alias-remap store={k1["store"]} links={c["stats"]["links"]} fkeys={fk}')
                 # Cross-vCPU reuse: the blocks copied from the pool, and the refusals by reason, per CPU.
                 for v, c in enumerate(out['cpus'] if out and name in POOL else []):
@@ -2923,23 +2931,30 @@ def main():
                     edges = ev.get('checked_edges', [])
                     if not any(e['source_rip'] == d_v + GS and e['target_rip'] == d_v + PY and e['slot_active_for_source_ctx'] for e in edges):
                         problems.append(f'cpu{v} pge-slot-ctx missing active CHECKED edge GS->PY across PGE flush: {edges}')
-                # Regions: the row is two regions, the fill ended in the second, links into the other region were met and made
-                # checked (natemu_abi::pic::count CHECKED_LINKS: with NATEMU_PIC=off no other link is), the tail's alias was a
-                # copy, and nothing flushed (the tail and the blocks after it were placed last: in region 1).
+                # Regions: the row is two regions, the store's fill ended in the second, links into the other region were met
+                # and made checked (with NATEMU_PIC=off no other link is), the tail's alias was a copy, and nothing flushed (the
+                # tail and the blocks after it were placed last: in region 1). One store serves every CPU (U2): the fill point
+                # is the store's, so the CPU whose chunk is last has its last code in region 1 and a checked edge from region
+                # 1 into region 1's alias of its slot; the others' last chunk may be in region 0. Each CPU's chain is its own
+                # code (its own frames), so each made its own checked links and copies.
                 if out and name == 'regions':
+                    ends, edges = [], []
                     for v, c in enumerate(out['cpus']):
                         k1 = c['stats']['k1']
-                        row, at = k1['regions']  # [store regions, region of the last code] (U1 dropped the far-link count)
-                        cross = k1.get('fkeys', {}).get('links_checked_cross', 0)
+                        row, at = k1['regions']  # [store regions, region of this CPU's last code] (U1 dropped the far-link count)
+                        cross = k1.get('unified', {}).get('links_checked', 0)  # (U3: the store's checked links)
                         ev = k1.get('region_evidence') or {}
-                        r1_edge = any(
+                        ends.append(at)
+                        edges.append(any(
                             e['source_region'] == 1 and e['slot_region'] == 1 and e['slot_active_for_source_ctx']
                             for e in ev.get('checked_edges', [])
-                        )
-                        # (expected to fail until U3: links_checked_cross and the region-1 edge are checked-link counters)
-                        if (row, at) != (2, 1) or cross < 1 or k1['reuse']['copies'] < 1 or c['stats']['flushes'] != 1 or not r1_edge:
-                            problems.append(f"cpu{v} regions {[row, at]} cross={cross} r1_edge={r1_edge} links={c['stats']['links']} "
-                                            f"checked links {k1['pic'][28]}, copies {k1['reuse']['copies']}, flushes {c['stats']['flushes']}, code used {k1['used'][0]:#x}")
+                        ))
+                        if row != 2 or cross < 1 or k1['reuse']['copies'] < 1 or c['stats']['flushes'] != 1:
+                            problems.append(f"cpu{v} regions {[row, at]} cross={cross} links={c['stats']['links']} "
+                                            f"copies {k1['reuse']['copies']}, flushes {c['stats']['flushes']}, code used {k1['used'][0]:#x}")
+                    if out['cpus'] and (max(ends) != 1 or not any(edges)):
+                        problems.append(f'regions: last code by CPU in regions {ends}, region-1 checked edge by CPU {edges} '
+                                        '(want the fill ended in region 1, an edge there)')
                 # The store's test hook: a row of STORE_REGIONS regions; one CPU wrote the trampoline, and every CPU's entries
                 # through it reached its own head's miss in the last region (so the others ran a word the writer wrote).
                 if a.store_test:
@@ -2966,7 +2981,10 @@ def main():
                     want_elr = CODE_VA + (8 << 30) + 3 * REGION_BYTES + GUARD_MISS + 4
                     if k1['store'][0] < 1 or k1['regions'][:2] != [4, 3] or c['stats']['flushes'] != 1:
                         problems.append(f"regions-guard store={k1['store']} regions={k1['regions']} flushes={c['stats']['flushes']} (want store>=1, [4, 3, ...] and 1 flush)")
-                    if (f.get('links_guarded', 0) != 0 or f.get('links_checked_cross', 0) < 1
+                    # (U3, guard A: a cross-page link is guarded where the target has a stub in reach, else checked; the
+                    # store's counters are `unified`'s.)
+                    u = k1.get('unified', {})
+                    if (u.get('links_guarded', 0) + u.get('links_checked', 0) < 1
                             or f.get('links_plain_low_cr3', 0) != 0 or f.get('low_cr3_entries', 0) != 0
                             or f.get('guarded_demoted', 0) != 0
                             or f.get('low_cr3_active', 0) != 0 or f.get('ctlb_fills', 0) < 1

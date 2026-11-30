@@ -32,6 +32,9 @@ pub mod io_test;
 #[cfg(test)]
 #[path = "../../runtime/src/cache_s1.rs"]
 mod runtime_cache_s1;
+/// U2/U3's pure pieces (docs/restructure/u2-u3-impl.md), on threads.
+#[cfg(test)]
+mod unified_tests;
 
 /// The execution mode's backing for `n` vCPUs. Block 0 holds vCPU 0's window, its lookup area, the global area, its
 /// metadata arena and its code area (the `exec`/`cache` offsets); block v (`v * stride` further) holds vCPU v's own
@@ -314,6 +317,36 @@ impl Backing {
         }
         .store(count, SeqCst);
     }
+    /// A guest-physical page's code generation in the store (`None`: no such page).
+    #[cfg(feature = "testing")]
+    pub fn store_page_gen(&self, page: usize) -> Option<u32> {
+        let store = self.store;
+        if page as u64 >= store.guest_pages {
+            return None;
+        }
+        let off = self.store_offset + store.lookup_at() as usize + store.generations_offset() as usize + page * 4;
+        // SAFETY: `page < store.guest_pages`, 4-byte aligned (`store::PAGE_GENS`).
+        Some(unsafe { AtomicU32::from_ptr(self.memory.0.add(off).cast()) }.load(SeqCst))
+    }
+    /// Moves a page's code generation from `from` to `to` (false: it was not `from`, or no such page).
+    #[cfg(feature = "testing")]
+    pub fn advance_store_page_gen(&self, page: usize, from: u32, to: u32) -> bool {
+        let store = self.store;
+        if page as u64 >= store.guest_pages {
+            return false;
+        }
+        let off = self.store_offset + store.lookup_at() as usize + store.generations_offset() as usize + page * 4;
+        // SAFETY: `page < store.guest_pages`, 4-byte aligned (`store::PAGE_GENS`).
+        unsafe { AtomicU32::from_ptr(self.memory.0.add(off).cast()) }.compare_exchange(from, to, SeqCst, SeqCst).is_ok()
+    }
+    /// The VM's count of generation bumps that wrapped the low 16 bits or saturated (`store::Header::gen16_wraps`).
+    pub fn store_gen16_wraps(&self) -> u64 {
+        memory_u64(
+            &self.memory,
+            self.store_offset + self.store.lookup_at() as usize + std::mem::offset_of!(cache::store::Header, gen16_wraps),
+        )
+        .load(SeqCst)
+    }
     #[cfg(feature = "testing")]
     pub fn set_store_page_gen(&self, page: usize, page_gen: u32) -> bool {
         let store = self.store;
@@ -374,10 +407,16 @@ fn reset_store_header(memory: &Memory, store_offset: usize, store: cache::store:
             let _ = atom.compare_exchange(cache::store::GEN_ROLLED, 0, SeqCst, SeqCst);
         }
     }
+    // D10: the VM-wide dispatcher slot numbers go with the blocks that encode them.
+    for k in 0..cache::DISPATCH_SLOTS {
+        memory_u64(memory, header + std::mem::offset_of!(cache::store::Header, slot_contexts) + 8 * k)
+            .store(cache::NO_CONTEXT, SeqCst);
+    }
     for off in [
         std::mem::offset_of!(cache::store::Header, code_fill),
         std::mem::offset_of!(cache::store::Header, record_fill),
         std::mem::offset_of!(cache::store::Header, l2_live),
+        std::mem::offset_of!(cache::store::Header, direct_links),
         std::mem::offset_of!(cache::store::Header, test_retired_epoch),
         std::mem::offset_of!(cache::store::Header, test_retired_id),
     ] {
@@ -1075,6 +1114,10 @@ fn prepare_at_alias_with_answer_mb(
     header.region_chunk_cap = region_chunk_cap;
     header.test_reserved = u64::from(store_test);
     memory.write_record(store_offset + store.lookup_at() as usize, header);
+    // U3: `synced[v]` all ones: a vCPU that has not started (or is in its resident) holds up no link.
+    for v in 0..cache::MAX_VCPUS {
+        memory_u64(&memory, store_offset + store.lookup_at() as usize + cache::store::synced_at(v) as usize).store(u64::MAX, SeqCst);
+    }
     // Before any vCPU runs: the image's bytes, through the backing (the guest's view of them is read-only).
     if firmware != 0 {
         memory.copy(ram_offset + (exec::FIRMWARE_END - firmware) as usize, image);
@@ -1646,6 +1689,84 @@ pub struct K1 {
     block_at_oracle_mismatches: u64,
     #[serde(skip_serializing_if = "u64_zero")]
     unshareable_blocks: u64,
+    /// U2/U3's counters (docs/restructure/u2-u3-impl.md section 6): every field always written, zeros included (the
+    /// `u4-*` cases treat a missing field as skipped).
+    unified: K1Unified,
+}
+/// [`cache::Unified`] by name.
+#[derive(Debug, serde::Serialize)]
+struct K1Unified {
+    adoptions: u64,
+    adoption_refills: u64,
+    lost_cases: u64,
+    admit_stale: u64,
+    admit_flushed: u64,
+    refusals: u64,
+    refusals_debug: u64,
+    spec_misses: u64,
+    kills: u64,
+    kill_kicks: u64,
+    drains: u64,
+    drained_entries: u64,
+    ctlb_drained: u64,
+    gen16_wraps: u64,
+    l1_emptied: std::collections::BTreeMap<&'static str, u64>,
+    lin_walked: u64,
+    resets: std::collections::BTreeMap<&'static str, u64>,
+    pool_calls: u64,
+    pool_calls_after_reset: u64,
+    link_trips: u64,
+    links_local: u64,
+    links_guarded: u64,
+    links_checked: u64,
+    links_deferred_synced: u64,
+    links_armed: u64,
+    links_lost: u64,
+    links_far: u64,
+    guard_misses: u64,
+    guard_miss_dead: u64,
+    transfers: std::collections::BTreeMap<&'static str, [u64; 2]>,
+}
+impl Default for K1Unified {
+    fn default() -> Self {
+        Self::from(&cache::Unified::default())
+    }
+}
+impl From<&cache::Unified> for K1Unified {
+    fn from(u: &cache::Unified) -> Self {
+        Self {
+            adoptions: u.adoptions,
+            adoption_refills: u.adoption_refills,
+            lost_cases: u.lost_cases,
+            admit_stale: u.admit_stale,
+            admit_flushed: u.admit_flushed,
+            refusals: u.refusals,
+            refusals_debug: u.refusals_debug,
+            spec_misses: u.spec_misses,
+            kills: u.kills,
+            kill_kicks: u.kill_kicks,
+            drains: u.drains,
+            drained_entries: u.drained_entries,
+            ctlb_drained: u.ctlb_drained,
+            gen16_wraps: u.gen16_wraps,
+            l1_emptied: cache::unified::EMPTIED.into_iter().zip(u.l1_emptied).collect(),
+            lin_walked: u.lin_walked,
+            resets: cache::unified::RESETS.into_iter().zip(u.resets).collect(),
+            pool_calls: u.pool_calls,
+            pool_calls_after_reset: u.pool_calls_after_reset,
+            link_trips: u.link_trips,
+            links_local: u.links_local,
+            links_guarded: u.links_guarded,
+            links_checked: u.links_checked,
+            links_deferred_synced: u.links_deferred_synced,
+            links_armed: u.links_armed,
+            links_lost: u.links_lost,
+            links_far: u.links_far,
+            guard_misses: u.guard_misses,
+            guard_miss_dead: u.guard_miss_dead,
+            transfers: cache::unified::FORMS.into_iter().zip(u.transfers).collect(),
+        }
+    }
 }
 #[derive(Debug, Default, serde::Serialize)]
 struct K1RegionEvidence {
@@ -2044,6 +2165,7 @@ impl K1 {
             block_at_oracle_checks: c.block_at_oracle_checks,
             block_at_oracle_mismatches: c.block_at_oracle_mismatches,
             unshareable_blocks: 0,
+            unified: K1Unified::from(&c.unified),
         }
     }
 }
@@ -2415,14 +2537,50 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
     // Frame-keyed plan 8.2: each guarded block's stub is the one its record makes (review S4: the host recomputes it).
     for t in blocks.iter().filter(|t| t.flags & cache::GUARDED != 0 && t.flags & cache::DEAD == 0) {
         let at = u64::from(t.code) - u64::from(cache::GUARD_LEAD);
-        let want = cache::guard_words(at, t.entry() - cache::CODE_VA, t.rip, t.source_gpa[0], control.guest_state_va);
-        if (0..12).any(|k| word(at + 4 * k as u64) != want[k]) {
+        let want = cache::guard_words(
+            at,
+            t.entry() - cache::CODE_VA,
+            t.rip,
+            t.source_gpa[0],
+            t.page_generations[0],
+            control.guest_state_va,
+        );
+        if (0..want.len()).any(|k| word(at + 4 * k as u64) != want[k]) {
             return Err(format!("the guard stub of the block at {:#x} is not its record's", t.rip));
         }
     }
     let mut points = 0;
-    // No link is made (U3 builds links in shared code): every link point holds its admitted words, the first word of its
-    // RIP move and the `svc #LINK` after it. PIC study stage 3: an instance's link points are its translation's.
+    let mut linked = 0;
+    // U3: where a link may lead. A direct one: the entry of a placed block with code (its first word, or the word after
+    // an x87 run test's two), or a guarded block's stub. A checked one: a dispatcher slot's first word, in the head
+    // alias of the source's own region.
+    // (Any vCPU's blocks: a link is made by whichever vCPU first takes the exit, into a block any of them placed.)
+    let every: Vec<cache::Block> =
+        (0..area.vcpus).flat_map(|v| placed_entries(Area { vcpu: v, ..area })).map(|(_, b, _)| b).collect();
+    let link_targets: std::collections::HashSet<u64> = every
+        .iter()
+        .filter(|t| t.flags & (cache::INSTANCE | cache::SYSTEM) == 0 && t.code_size != 0)
+        .flat_map(|t| {
+            let e = t.entry() - cache::CODE_VA;
+            let stub = (t.flags & cache::GUARDED != 0).then(|| u64::from(t.code) - u64::from(cache::GUARD_LEAD));
+            [Some(e), Some(e + 8), stub].into_iter().flatten()
+        })
+        .collect();
+    let branch = |at: u64| {
+        let w = word(at);
+        (w >> 26 == 5).then(|| at.wrapping_add((((w << 6) as i32 >> 6) as i64 * 4) as u64))
+    };
+    let slot = |from: u64, to: u64| {
+        let head = cache::store::in_region(to);
+        cache::store::region(to) == cache::store::region(from)
+            && head > cache::DISPATCH as u64
+            && head < (cache::DISPATCH + cache::DISPATCH_BYTES) as u64
+            && (head - cache::DISPATCH as u64) % cache::DISPATCH_SLOT_BYTES as u64 == 0
+    };
+    // Every link point holds its admitted words (the first word of its RIP move, or its trampoline's `b` to it, and
+    // the `svc #LINK` after the move) or a link the resident's one patch function may write there (shared-code plan
+    // section 4: L-b in a trampoline, L-s in the `svc` word; never the move's first word). PIC study stage 3: an
+    // instance's link points are its translation's.
     for b in blocks.iter().filter(|b| b.flags & (cache::INSTANCE | cache::SYSTEM) == 0) {
         // Hot/cold layout: a split block's trampolines stand for its exit words as admitted.
         for (from, at) in b.trampolines() {
@@ -2431,28 +2589,39 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
                 Some(p) => word(from) == p.word,
                 None => word(at) == exec::trampoline_word(word(from), from, at),
             };
+            // (A link point's trampoline is checked below with its point: it may hold a link.)
             if !ok {
                 return Err(format!("trampoline of the block at {:#x}: word {:#010x}, its exit word {:#010x}", b.rip, word(at), word(from)));
             }
         }
         for p in b.links.iter().filter(|p| p.offset != 0) {
             points += 1;
-            let w = word(b.link_at(p.offset));
+            let at = b.link_at(p.offset);
+            let w = word(at);
             if w != b.admitted_at(p) {
-                return Err(format!(
-                    "link point patched at {:#x} of block at {:#x}: word {w:#010x} (expected {:#010x})",
-                    p.offset,
-                    b.rip,
-                    b.admitted_at(p)
-                ));
+                // L-b: only where the admitted word is itself a `b` (a trampoline), and only to a block's entry or stub.
+                let direct = natemu_abi::shared::patchable(b.admitted_at(p), w) && branch(at).is_some_and(|to| link_targets.contains(&to));
+                if !direct {
+                    return Err(format!(
+                        "link point patched at {:#x} of block at {:#x}: word {w:#010x} (admitted {:#010x}) is no link to a block's entry",
+                        p.offset,
+                        b.rip,
+                        b.admitted_at(p)
+                    ));
+                }
+                linked += 1;
             }
             let svc = u64::from(b.code) + natemu_abi::pic::svc_slot(|o| word(u64::from(b.code) + o), p);
             let w = word(svc);
             if w != natemu_abi::pic::SVC_LINK {
-                return Err(format!(
-                    "exit patched at {:#x} of block at {:#x}: word {w:#010x} (expected SVC_LINK)",
-                    p.offset, b.rip
-                ));
+                // L-s: a direct link, or a checked one into a dispatcher slot of the block's own region.
+                if !branch(svc).is_some_and(|to| link_targets.contains(&to) || slot(svc, to)) {
+                    return Err(format!(
+                        "exit patched at {:#x} of block at {:#x}: word {w:#010x} is neither SVC_LINK nor a link",
+                        p.offset, b.rip
+                    ));
+                }
+                linked += 1;
             }
         }
     }
@@ -2522,7 +2691,7 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
             }
         }
     }
-    Ok((points, 0))
+    Ok((points, linked))
 }
 
 /// Why execution stopped.
@@ -6833,6 +7002,8 @@ mod tests {
         assert_eq!(now.as_object_mut().unwrap().remove("regions"), Some(serde_json::json!([0, 0])));
         // (And the store's: no regions, the test hook's counts zero.)
         assert_eq!(now.as_object_mut().unwrap().remove("store"), Some(serde_json::json!([0, 0, 0, 0])));
+        // (And U2/U3's counters, always written: `k1_always_reports_every_unified_counter`.)
+        assert!(now.as_object_mut().unwrap().remove("unified").is_some());
         assert_eq!(empty, now);
         let offset = cache::LOOKUP_OFFSET + cache::CONTROL;
         let mut c: cache::Control = area.read_record(offset);
@@ -6898,11 +7069,56 @@ mod tests {
         }
         new.as_object_mut().unwrap().remove("regions");
         new.as_object_mut().unwrap().remove("store");
+        new.as_object_mut().unwrap().remove("unified");
         assert_eq!(old, new);
     }
 
     /// Page-currency chunk 0: the study's counters appear in the K1 stats only when a `page-study` resident wrote some (so every
     /// other build's stats keep their form), by caller, in the order `natemu_abi::page_study::Counts` documents.
+    #[test]
+    fn k1_always_reports_every_unified_counter() {
+        let memory = Memory::with_size(exec::BACKING_BYTES).unwrap();
+        let ram = unsafe { GuestRam::new(0, 0, memory.0 as u64) };
+        let area = Area {
+            memory: &memory,
+            vcpu: 0,
+            vcpus: 1,
+            epoch: 0,
+            base: 0,
+            ram,
+            store: cache::store::Layout::new(1, 0),
+            store_offset: 0,
+        };
+        let offset = cache::LOOKUP_OFFSET + cache::CONTROL;
+        let v = serde_json::to_value(k1_stats(area)).unwrap();
+        let u = v.get("unified").expect("unified, with every counter zero");
+        for name in [
+            "adoptions", "adoption_refills", "lost_cases", "admit_stale", "admit_flushed", "refusals", "refusals_debug", "spec_misses", "kills",
+            "kill_kicks", "drains", "drained_entries", "ctlb_drained", "gen16_wraps", "lin_walked", "pool_calls",
+            "pool_calls_after_reset", "link_trips", "links_local", "links_guarded", "links_checked", "links_deferred_synced",
+            "links_armed", "links_lost", "links_far", "guard_misses", "guard_miss_dead",
+        ] {
+            assert_eq!(u[name], 0, "{name}");
+        }
+        for cause in cache::unified::EMPTIED {
+            assert_eq!(u["l1_emptied"][cause], 0, "{cause}");
+        }
+        for cause in cache::unified::RESETS {
+            assert_eq!(u["resets"][cause], 0, "{cause}");
+        }
+        for form in cache::unified::FORMS {
+            assert_eq!(u["transfers"][form], serde_json::json!([0, 0]), "{form}");
+        }
+        let mut c: cache::Control = area.read_record(offset);
+        c.unified.adoptions = 3;
+        c.unified.resets[cache::unified::RESET_L2] = 2;
+        c.unified.transfers[cache::unified::GUARDED] = [4, 5];
+        area.write_record(offset, c);
+        let v = serde_json::to_value(k1_stats(area)).unwrap();
+        assert_eq!(v["unified"]["adoptions"], 3);
+        assert_eq!(v["unified"]["resets"]["l2"], 2);
+        assert_eq!(v["unified"]["transfers"]["guarded"], serde_json::json!([4, 5]));
+    }
     #[test]
     fn k1_reports_the_page_study_counters_only_when_written() {
         use natemu_abi::page_study::{B_ALL, B_GLOBAL, C_USER, PLACE, REVAL};
@@ -7687,10 +7903,10 @@ mod tests {
 
     #[test]
     fn shared_mode_rejects_mismatched_abi_version() {
-        assert_eq!(exec::MODE, 42);
+        assert_eq!(exec::MODE, 46);
         assert!(!exec::mode_accepted(38));
-        assert!(!exec::mode_accepted(41));
-        assert!(!exec::mode_accepted(43));
+        assert!(!exec::mode_accepted(45));
+        assert!(!exec::mode_accepted(47));
         assert!(!exec::mode_accepted(0));
         assert!(exec::mode_accepted(exec::MODE));
     }
@@ -13404,10 +13620,25 @@ mod tests {
         let b_self = b_to(sb.entry_at(0));
         mem_1.write_record(store_off_1 + 12, natemu_abi::pic::SVC_LINK);
         assert_eq!(check_links(area_1), Ok((1, 0)));
-        // A patched exit (into a dispatcher slot, or a self-loop) fails the audit.
-        mem_1.write_record(store_off_1 + 12, b_slot1);
-        assert!(check_links(area_1).is_err());
+        // U3: an exit linked in its `svc` word passes: into a dispatcher slot of the block's own region (checked), or
+        // to a block's entry (direct; here its own).
+        mem_1.write_record(store_off_1 + 12, b_to(cache::store::head_at(svc_1, slot1_off)));
+        assert_eq!(check_links(area_1), Ok((1, 1)));
         mem_1.write_record(store_off_1 + 12, b_self);
+        assert_eq!(check_links(area_1), Ok((1, 1)));
+        // Not a slot of its own region, not a slot's first word, not an entry, not a branch: each fails.
+        assert_eq!(b_slot1, b_to(cache::store::head_at(svc_1, slot1_off)));
+        mem_1.write_record(store_off_1 + 12, b_to(slot1_off + cache::REGION_BYTES));
+        assert!(check_links(area_1).is_err(), "another region's head");
+        mem_1.write_record(store_off_1 + 12, b_to(cache::store::head_at(svc_1, slot1_off + 4)));
+        assert!(check_links(area_1).is_err());
+        mem_1.write_record(store_off_1 + 12, b_to(sb.entry_at(0) + 4));
+        assert!(check_links(area_1).is_err());
+        mem_1.write_record(store_off_1 + 12, 0xd280_0000u32);
+        assert!(check_links(area_1).is_err());
+        // The first word of a RIP move is never a link (the mutation the patch function refuses).
+        mem_1.write_record(store_off_1 + 12, natemu_abi::pic::SVC_LINK);
+        mem_1.write_record(store_off_1 + 8, b_self);
         assert!(check_links(area_1).is_err());
     }
 
