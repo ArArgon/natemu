@@ -2192,7 +2192,7 @@ def arena_full(a):
                 if (val := smp.num(got['gpr'][P.REGS.index(reg)])) != want:
                     probs.append(f'{reg} = {val:#x}, want {want:#x}')
             if got['stop'] == 'reached':
-                failed_compactions += got['stats']['k1']['l1_arena_resets'] > 0
+                failed_compactions += got['stats']['k1'].get('l1_arena_resets', 0) > 0   # (omitted when 0)
         report.append({'cap': cap, 'problems': probs})
         print(json.dumps(report[-1]), flush=True)
         problems += [f'cap {cap}: {p}' for p in probs]
