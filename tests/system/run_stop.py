@@ -648,9 +648,12 @@ def run_d5_guard(a, host, runtime):
     failures += [f'step-dispatch-merge: {p}' for p in problems]
 
     # Sub-case 3: 2 vCPUs; CPU 0 enters DISPATCH with stop_wanted = 1 (`STOP_TEST=fp-step`) while CPU 1 sends 0x45 SGI -> `at_once` merges.
+    # CPU 1 waits IPI_GAP rounds between IPIs: more than CPU 0's stop and return (3 to 4 us), so its SGIs land where CPU 0
+    # runs. 400 rounds apart (about 0.2 us, less than one SGI's 1.4 us) each came while CPU 0 was still serving the last:
+    # taken at the first word after every `eret` (stops_entry = irqs), never in the dispatcher (U7).
     # CPU 0's loop runs on (1000 rounds at a time, 40M at most) until CPU 1 has sent `dm_sgis` IPIs since it began (CPU 1
     # counts them at `sent`): a loop of fixed length ended before CPU 1's thread sent one on a loaded machine (U7).
-    sent, dm_sgis = sync_page + 16, 64
+    sent, dm_sgis, IPI_GAP = sync_page + 16, 64, 20000
     d0_body = ('    cli\n    mov ecx, 0x1b\n    rdmsr\n    or eax, 0xc00\n    wrmsr\n'
                '    mov ecx, 0x80f\n    mov eax, 0x1ff\n    xor edx, edx\n    wrmsr\n'
                f'.wd:\n    cmp qword [{ready_flag:#x}], 0\n    je .wd\n'
@@ -665,7 +668,7 @@ def run_d5_guard(a, host, runtime):
              f'.pl:\n    cmp qword [{done_flag:#x}], 0\n    jne .pd\n'
              '    mov ecx, 0x830\n    mov eax, 0x45\n    xor edx, edx\n    wrmsr\n'
              f'    lock inc qword [{sent:#x}]\n'
-             '    mov esi, 400\n.dl:\n    dec esi\n    jnz .dl\n    jmp .pl\n.pd:\n')
+             f'    mov esi, {IPI_GAP}\n.dl:\n    dec esi\n    jnz .dl\n    jmp .pl\n.pd:\n')
     dm_prog = {
         'format': 'natemu-smp-v1', 'name': 'd5-dispatch-merge', 'ncpu': 2, 'system': True, 'params': {},
         'bodies': [P.body(s0, P.sys_text(0, d0_body)), P.body(s1, P.sys_text(1, c1_dm))],
@@ -800,8 +803,11 @@ def run_d5_guard(a, host, runtime):
     if cpus2:
         k0 = cpus2[0]['kicks']
         if k0['irqs'] != 0 or k0['merged'] != 0 or k0['stops_dispatch'] < 1:
+            u0 = cpus2[0]['stats']['k1'].get('unified', {})
             problems.append(f"spurious dispatch: irqs={k0['irqs']} merged={k0['merged']} stops_dispatch={k0['stops_dispatch']} "
-                            f"(kicks {[c['kicks'] for c in cpus2]})")
+                            f"(kicks {[c['kicks'] for c in cpus2]}; cpu0 links {cpus2[0]['stats'].get('links')} "
+                            f"{ {x: u0.get(x) for x in ('links_local', 'links_guarded', 'links_checked', 'links_checked_by', 'transfers', 'links_deferred_synced', 'l1_direct_fills', 'low_cr3_entries', 'synced_kicks')} } "
+                            f"tail {cpus2[0]['stats']['k1'].get('tail')} dispatch_misses {cpus2[0]['stats']['k1'].get('dispatch_misses')} fkeys {cpus2[0]['stats']['k1'].get('fkeys')})")
     print(f"d5/spurious-resume: {'FAIL ' + '; '.join(problems) if problems else 'ok'}", flush=True)
     failures += [f'spurious-resume: {p}' for p in problems]
     return failures
