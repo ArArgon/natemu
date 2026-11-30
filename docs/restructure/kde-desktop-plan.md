@@ -502,6 +502,13 @@ reproduction defects block.
   `scale=0.25`: all pass) found no shared-store defect. Rented M4 and M2 Max. Rungs 3-5: [ladder-u1.md](ladder-u1.md)
   and the `u4-fix` work.
 
+- **U4 done** (November 30): the ladder's rungs 1-7 pass at the tip; the `--tier smoke` mosaic on every family
+  ([smoke-u4.md](smoke-u4.md), rented M4, M3, M2 Max) passes after its follow-ups (`smp/kicks` forged stops reworked
+  for a shared store, the resident stack checker taught the `synced` stamp, the `synced` starvation fixed in U6), and
+  the code reviews of U1-U3 and of `u6-guard` found no open substantive defect. Known gap kept: INVLPG inside a 1 GiB
+  page drops only the 2 MiB region of the address (L1 global regions and both code TLBs), recorded in
+  [u6-guard.md](u6-guard.md).
+
 ### U5 The iteration loop
 
 - **Work:** one loop that turns a change into numbers and a profile, with everything from framework cases:
