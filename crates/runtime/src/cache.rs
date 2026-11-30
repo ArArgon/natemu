@@ -320,6 +320,41 @@ fn store_layout() -> area::store::Layout {
 pub fn store_epoch() -> u64 {
     unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).epoch) }.load(SeqCst)
 }
+/// D10/D11 (U3's linker reads it): the vCPUs with an enabled instruction breakpoint (`store::Header::armed`).
+fn armed_count() -> &'static AtomicU64 {
+    unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).armed) }
+}
+/// U2: this vCPU has (`armed`) or no longer has an enabled instruction breakpoint: its share of the VM's count, which
+/// is raised BEFORE the flush an arming asks for (shared-code plan section 4: while it is not 0 nobody makes a direct
+/// link, and the flush takes the ones made before).
+pub fn set_armed(armed: bool) {
+    let c = control();
+    if (c.bp_armed != 0) != armed {
+        c.bp_armed = u64::from(armed);
+        if armed {
+            armed_count().fetch_add(1, SeqCst);
+        } else {
+            armed_count().fetch_sub(1, SeqCst);
+        }
+    }
+}
+/// U2 (D11): [`Block::spec`] of a block with these sites: 1 when one is an x87 guess's test.
+fn guess_spec(mut sites: impl Iterator<Item = Site>) -> u32 {
+    u32::from(sites.any(|s| s.kind == natemu_abi::code_object::kind::X87GUESS))
+}
+/// U2 (D11): whether this vCPU uses a block of `spec` at `rip` ([`crate::cache_s1::spec_admits`]); a refusal is counted.
+pub fn spec_admits(spec: u32, rip: u64) -> bool {
+    if spec == 0 {
+        return true;
+    }
+    let (word, bit) = area::x87_varied_bit(rip);
+    let c = control();
+    let ok = crate::cache_s1::spec_admits(spec, c.x87_varied[word] & bit != 0);
+    if !ok {
+        c.unified.refusals += 1;
+    }
+    ok
+}
 /// U2, sequence A's steps 4 to 7 ([`crate::cache_s1::admit_in`]) for record `id`, whose source frames this vCPU has
 /// marked: ready, not given up, its generations current as read now, and this vCPU's marks still set.
 pub fn admit(id: u32) -> crate::cache_s1::Admit {
@@ -1362,8 +1397,19 @@ pub fn lookup(
     count_remap: bool,
     mapped: &mut impl FnMut(&BlockSnapshot) -> Mapped,
 ) -> Result<Option<(&'static Block, u32)>, LookupBail> {
-    let (found, remapped) =
-        crate::cache_s1::find_executable(&shared_table(), block_by_id, rip, gpa0, context, page_gens(), &gen_wrapped, mapped)?;
+    // U2 (D11): a record compiled for an x87 guess whose test fired on this vCPU is passed over, so the probe reaches
+    // the copy compiled without one.
+    let mut mapped = |snap: &BlockSnapshot| if spec_admits(snap.spec, snap.rip) { mapped(snap) } else { Mapped::No };
+    let (found, remapped) = crate::cache_s1::find_executable(
+        &shared_table(),
+        block_by_id,
+        rip,
+        gpa0,
+        context,
+        page_gens(),
+        &gen_wrapped,
+        &mut mapped,
+    )?;
     if remapped || (found.is_none() && count_remap && remap_check(rip, context, gpa0)) {
         control().remapped += 1;
     }
@@ -2056,7 +2102,7 @@ pub fn place(
         return PlaceOutcome::Full;
     };
     let (start, code, hot) = (claim.start, claim.code, claim.hot);
-    let mut record = Block { spec: 0, _pad_spec: 0, stamp: 0,
+    let mut record = Block { spec: guess_spec(staged_sites.iter().copied()), _pad_spec: 0, stamp: 0,
         rip: h.guest_rip,
         context,
         source_gpa,
@@ -2965,7 +3011,7 @@ pub fn copy_pooled(
         relocate(code, u64::from(e.dispatch_exit), dispatcher_for(context));
         point_probes(code, (0..e.sites_count()).map(|i| e.site(i)), context);
     }
-    let mut record = Block { spec: 0, _pad_spec: 0, stamp: 0,
+    let mut record = Block { spec: guess_spec((0..e.sites_count()).map(|i| e.site(i))), _pad_spec: 0, stamp: 0,
         rip,
         context,
         source_gpa,

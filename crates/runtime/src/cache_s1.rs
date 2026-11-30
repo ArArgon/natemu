@@ -113,6 +113,16 @@ pub struct BlockSnapshot {
     pub flags: u32,
     pub guest_bytes: u32,
     pub page_generations: [u32; 2],
+    /// U2 (D11): [`Block::spec`].
+    pub spec: u32,
+}
+/// U2 (D11): whether a vCPU uses a block of `spec` ([`Block::spec`]): one compiled without an x87 guess always; one
+/// compiled for a guess unless that guess's test has fired on this vCPU at the block's RIP (`varied`,
+/// `Control::x87_varied`). So a vCPU meets a mismatched block's test once at most, then passes it over at every
+/// lookup (the probe goes on to the next record of the key) and never links into it.
+#[inline(always)]
+pub const fn spec_admits(spec: u32, varied: bool) -> bool {
+    spec == 0 || !varied
 }
 
 /// Outcome of probing one candidate slot in [`execute_match`].
@@ -289,6 +299,11 @@ pub fn publish_probe(new: &Block, cand: &Block, gens: &[AtomicU32], gen_wrapped:
     if (cand.flags ^ new.flags) & TRANSLATION != 0 {
         return Probe::Other;
     }
+    // U2 (D11): a copy compiled for an x87 guess and one compiled without are both kept (each vCPU's lookup takes the
+    // first it uses, [`spec_admits`]).
+    if cand.spec != new.spec {
+        return Probe::Other;
+    }
     if new.flags & TRANSLATION != 0 {
         if cand.source_gpa == new.source_gpa
             && cand.context == new.context
@@ -353,6 +368,7 @@ pub fn execute_match<'a>(
             flags: b.flags,
             guest_bytes: b.guest_bytes,
             page_generations: b.page_generations,
+            spec: b.spec,
         }
     };
     let walked = match mapped(&snap) {

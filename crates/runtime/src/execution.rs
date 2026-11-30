@@ -692,6 +692,16 @@ unsafe fn find_from(
                 None => continue,
             }
         }
+        // U2 (shared-code plan section 4): a peer's block is cut at the peer's limits, not this vCPU's. One whose range
+        // holds an armed instruction breakpoint, the stop RIP or a host fence of this vCPU is not used: the instruction
+        // runs alone, in the step slot (debugging speed, by design). This vCPU's own are cut at its own already.
+        if block.owner != s.vcpu as u32 && debug_refuses(s, block) {
+            cache::control().unified.refusals_debug += 1;
+            match unsafe { step_here(s) } {
+                Some(block) => return Some((block, 0)),
+                None => continue,
+            }
+        }
         // S4: a block at an armed instruction breakpoint is entered only from here, after the check above.
         let id = cache::id_of(block);
         // U2: found or placed, by this vCPU or a peer: entered only once admitted (a write that raced it: the
@@ -840,6 +850,17 @@ fn debug_exception(s: &mut State, hits: u64, event: Event) {
     deliver(s, event);
 }
 
+/// U2: whether `block`, placed by a peer, holds one of this vCPU's limits inside its guest range (after its first
+/// byte: a limit at its start is taken before the lookup): an armed instruction breakpoint, the stop RIP, or a host
+/// fence (any overlap: the host would have cut there).
+fn debug_refuses(s: &State, block: &Block) -> bool {
+    let rip = s.cpu.rip;
+    let end = rip.wrapping_add(u64::from(block.guest_bytes).max(1));
+    let inside = |a: u64| a > rip && a < end;
+    (s.cpu.dr[5] & DR7_ENABLES != 0 && s.cpu.code_breakpoints().any(inside))
+        || inside(s.stop_at)
+        || cache::control().reuse_fences.iter().any(|&[start, stop]| start < end && rip < stop)
+}
 /// U2 (docs/restructure/u2-u3-impl.md, sequence A): whether this vCPU may enter record `id` and keep an L1 entry of it.
 /// Every block a lookup or a placement hands to the dispatcher passes here first, whichever vCPU placed it.
 ///
@@ -907,6 +928,11 @@ fn kept_system(s: &mut State, walks: &mut WalkCache) -> Option<System> {
     };
     let b = found.filter(|b| b.flags & cache::SYSTEM != 0)?;
     if s.plain_step != 0 {
+        return None;
+    }
+    // (U2: any vCPU's decode, used only once admitted; else the host decodes the step.)
+    let missed = s.generation;
+    if admit(s, cache::id_of(b), missed, true) != cache::Admit::Yes {
         return None;
     }
     // Perf chunk 12: a run of no-operation instructions is several instructions: a step runs the first alone (the host's).
@@ -1932,7 +1958,8 @@ unsafe fn reused(
             cache::control().remapped += 1;
         }
     }
-    if let Some(b) = template {
+    // (U2, D11: a template compiled for an x87 guess whose test fired here is no template for this vCPU.)
+    if let Some(b) = template.filter(|b| cache::spec_admits(b.spec, rip)) {
         let b_id = cache::id_of(b);
         let guest_bytes = b.guest_bytes;
         cache::control().fkey_found += 1;
@@ -4674,8 +4701,13 @@ fn transaction(s: &mut State, i: System) -> Result<(), [u64; 3]> {
                 {
                     // Code breakpoints in DR0..3/DR7 are per-vCPU architectural state,
                     // requiring a store-epoch flush when shared-store is enabled.
+                    // U2: this vCPU's share of the armed count goes up first (no direct link is made from here on),
+                    // then the flush takes every link made before.
+                    cache::set_armed(true);
+                    cache::control().reset_cause = area::unified::RESET_BREAKPOINT as u64 + 1;
                     flush(s);
                 }
+                cache::set_armed(s.cpu.code_breakpoints().next().is_some());
                 watch::program(s);
             }
             false

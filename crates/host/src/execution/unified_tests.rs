@@ -319,3 +319,41 @@ fn admit_never_keeps_a_dead_block_unposted_under_racing_writes() {
         assert!(!p.stale(filled), "round {round}");
     }
 }
+
+/// Piece 4 (D11): a block compiled without an x87 guess is anyone's; a guessed one is used until its test has fired on
+/// this vCPU at its RIP, never after.
+#[test]
+fn d11_a_guessed_block_is_refused_once_its_test_fired_here() {
+    assert!(s1::spec_admits(0, false) && s1::spec_admits(0, true));
+    assert!(s1::spec_admits(1, false));
+    assert!(!s1::spec_admits(1, true));
+}
+
+/// Piece 4 (D11): the guessed copy and the copy without a guess are both published under one key (neither adopts the
+/// other), and each vCPU's lookup takes the first it uses: the vCPU the guess is wrong for is never offered the
+/// guessed one again, and the vCPU it is right for keeps it.
+#[test]
+fn d11_guessed_and_plain_copies_coexist_under_one_key() {
+    use natemu_abi::shared::{Probe, Published, Table};
+    let gens: Vec<std::sync::atomic::AtomicU32> = (0..4).map(|_| std::sync::atomic::AtomicU32::new(0)).collect();
+    let block = |spec: u32| {
+        // SAFETY: `Block` is plain integers; all-zero is a valid one.
+        let mut b: cache::Block = unsafe { std::mem::zeroed() };
+        (b.rip, b.context, b.source_gpa, b.spec, b.state) = (0x8048_000, 3, [0x1000, u64::MAX], spec, cache::BLOCK_READY);
+        b
+    };
+    let records = [block(0), block(1), block(0), block(1)]; // ids 1 (guessed, vCPU A's) and 2 (plain, vCPU B's)
+    let slots: Vec<AtomicU64> = (0..64).map(|_| AtomicU64::new(0)).collect();
+    let table = Table { slots: &slots, epoch: 1, window: 64 };
+    let hash = natemu_abi::fkeys::hash(0x1000, 0x8048_000, 3);
+    let publish = |id: u32| table.publish(hash, id, |cand| s1::publish_probe(&records[id as usize], &records[cand as usize], &gens, 0));
+    assert_eq!(publish(1), Published::Here);
+    assert_eq!(publish(2), Published::Here, "the plain copy does not adopt the guessed one");
+    assert_eq!(publish(3), Published::Adopt(1), "a second guessed copy does");
+    let find = |varied: bool| {
+        table.find(hash, |cand| if s1::spec_admits(records[cand as usize].spec, varied) { Probe::Match } else { Probe::Other })
+    };
+    assert_eq!(find(false), Some(1), "the vCPU the guess holds for keeps its copy");
+    assert_eq!(find(true), Some(2), "the vCPU it failed on passes it over, every time");
+    assert_eq!(find(true), Some(2));
+}

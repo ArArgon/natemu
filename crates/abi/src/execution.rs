@@ -2394,8 +2394,10 @@ pub mod cache {
         pub state: u32,
         /// `PAGE_GENS` values sampled before guest bytes were read for `source_gpa[0]` and `source_gpa[1]`.
         pub page_generations: [u32; 2],
-        /// U2 (D11): the compat32 x87 guess its code was compiled for ([`super::State::x87_guess`]); 0: right under any
-        /// x87 state. A vCPU whose state differs never adopts it.
+        /// U2 (D11): 1 when its code was compiled for one x87 stack top and tag byte ([`super::State::x87_guess`]: it has
+        /// an `X87GUESS` site, whose test fires under any other); 0: right under any x87 state. A vCPU on which that
+        /// test fired at its RIP ([`Control::x87_varied`]) never uses it again: it places a copy without a guess, and both
+        /// stay in the L2 under one key.
         pub spec: u32,
         pub _pad_spec: u32,
         /// U3: the counter read after its code's synchronization completed (shared-code plan section 4): a direct link
