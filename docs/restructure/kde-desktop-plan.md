@@ -631,6 +631,11 @@ reproduction defects block.
   `b` reach; `links_checked_by.stuck` 0; 1.70M deferred links, 111k kicks. `NATEMU_GTLB` and `u4-gtlb-off` are
   experiment knobs to remove before landing.
 
+- **A/B 4: `u6-peek-only` @`e768c2f9`** (only the fast miss path's write-free page walk; Mac mini M4, runs in
+  `~/natemu-u6p`), against A/B 3: `guest-hackbench` 4v 8.542 → 9.005 s (+5.4%, beyond ±0.13), `guest-locks` 4v level,
+  `guest-build` 1v +0.7%, plain desktop rows -1 to -8% but boot 1 +2.3% (inside the plain case's ±5 s), `speedometer-natemu`
+  3.19 → 3.18. No gain where it was aimed and a loss on the process-heavy case: **not kept**.
+
 ### U7 Land
 
 - **Work:** section 9's full mutation set; the gate at the exact commit (a mosaic allowed); the scorecard against `main`
