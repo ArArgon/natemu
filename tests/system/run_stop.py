@@ -164,7 +164,10 @@ def run_r3_probe(a, host, runtime):
                 problems.append(f'tail[{label}]={tails[idx]}, want 0')
         prs = k1.get('probe_return_sample', [0] * 7)
         elr, to, tail_va, tail_end, first_pc, stop_pc, sample_rip = prs
-        r3_probes = K.CODE_VA + 3 * K.REGION_BYTES + K.PROBES
+        # (U1: the probes and tails are the store's region 3 head, which runs at the store's code alias, 8 GiB above
+        # the private row's.)
+        code_va = K.CODE_VA + (8 << 30) if k1['store'][0] >= 1 else K.CODE_VA
+        r3_probes = code_va + 3 * K.REGION_BYTES + K.PROBES
         r3_tail = r3_probes + K.PROBES_BYTES
         cont = p3_stubs[0]['continuation_offset'] if p3_stubs else 0
         if (

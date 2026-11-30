@@ -3714,6 +3714,10 @@ unsafe fn into_tail(f: *mut NativeFrame, elr: u64, pc: u64, b: &Block, t: &Block
 /// Replay an actual unlinked REP self-exit's RIP move for the two focused schedules. The move only writes x0;
 /// its first word defines x0 from scratch. Replaying it leaves the guest, flags and every other native register as
 /// the real SVC saw them. Ring directly at the SVC, or single-step the move's first word and ring after it.
+///
+/// Not at the self-exit of a block that starts with its REP (to its own RIP): the linker links that one to the block's
+/// body at its first trip (U3, a local link), so later passes stay in generated code; a ring's step never reaches the
+/// linker, so ringing there would keep it unlinked and ring at every pass, which no run without the hook does.
 unsafe fn ring_rep_exit(frame: &NativeFrame, next: u64, spsr: u64) {
     let svc = next - 4;
     let Some(b) = cache::block_at(svc) else { return };
@@ -3723,6 +3727,9 @@ unsafe fn ring_rep_exit(frame: &NativeFrame, next: u64, spsr: u64) {
         return;
     }
     let Some(p) = b.links.iter().find(|p| u64::from(p.offset) == point) else { return };
+    if p.target == b.rip {
+        return;
+    }
     if unsafe { (cache::write_ptr_for_offset(u64::from(b.code) + point) as *const u32).read_volatile() } != p.word {
         return;
     }
