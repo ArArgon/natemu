@@ -562,6 +562,13 @@ reproduction defects block.
   just inside twice the noise), `app-firefox-1:start` 9.03 → 7.74 s (-14.3%), `app-firefox-2:start` 4.08 → 2.32 s
   (-43.2%), Speedometer 2.97 → 4.17 (+40%). The `perf` case's gain was not a logging artefact: the plain build gains more.
 
+- **After the review fixes** (Mac mini M4, `unified-store` @`be33f16c`, one run each): `guest-build` at 1 vCPU
+  15.044 → 14.925 s (-0.8%, within the 3% bar; `cold_exits` 54 → 0; run `20261130-040646-ff8f`); at 4 vCPUs
+  (`20261130-040505-4713`) `guest-build` 8.342 → 8.134 s (-2.5%), `guest-hackbench` 8.876 → 10.136 s (+14.2%, ±0.13),
+  `guest-locks` 13.581 → 15.327 s (+12.9%, ±0.48); standalone `speedometer-natemu` 3.157 → 2.931 (-7.2%; three prototype
+  runs 2.93-2.99, run `20261130-040736-9d9a`). Open: the switch-heavy 4-vCPU cases and the standalone Speedometer, whose
+  steady state (JIT execution, not cold compiles) is what U6's link and guard work targets.
+
 ### U6 Iterate on the data
 
 - **Work:** take the largest cost the loop shows, change the design or the code that causes it (U0's hypotheses first,
