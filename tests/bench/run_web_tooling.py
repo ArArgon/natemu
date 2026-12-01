@@ -4,7 +4,7 @@ resident, reporting where the time goes (docs/testing.md, "The debug tier").
 
     tests/bench/run_web_tooling.py run --emu natemu --kernel BZIMAGE --inputs WEB_TOOLING_INPUTS --out DIR
         --fexc FEXC --natemu NATEMU --runtime RUNTIME [--perf-log] [--sample-us N] [--vcpus 4] [--ram 4] [--cap 1500]
-        [--natemu-set KEY=VALUE ...]
+        [--natemu-set KEY=VALUE ...] [--runs N] [--mitigations off|on]
 
 The guest is the Debian 6.12.107 kernel the other guest benchmarks boot and an initramfs: the input web-tooling-inputs
 (tools/bench/web-tooling: Debian 13's Node.js 20 and the benchmark v0.5.3's bundle /wtb/cli.js) with this script's init
@@ -25,6 +25,14 @@ sampler every N us into OUT/NAME.samples and OUT/NAME.objects, the console's WTB
 stamped on arrival in OUT/NAME.markers.tsv (as NATEMU-BENCH-START, -END, -KTEXT: the report's boot, run1 and after phases
 and the kernel's _text), and the userland's ELF files as OUT/userland.cpio, for tests/bench/sample_report.py, which the
 case runs around this script (its --image).
+--runs N (web-tooling-rerun; implies --perf-log): the benchmark N times in ONE Node process, as clicking the browser
+page's start button again does: the init patches the bundle's last line (`suite.run();`) so the suite runs again when
+it completes (RERUN_SED), and each run prints `RUN-BEGIN n` first. The runner stamps those lines on arrival
+(OUT/NAME.runs.tsv) and splits the timing log's 5 ms `snap` and `snapc` lines at them: per run its wall seconds, each
+tool's runs/s and the geometric mean, the resident's buckets and their entries, CR3 loads, flushes, INVLPGs and page
+faults (result.json `runs`, and the report). A boot that hits the cap still reports the runs it has. --mitigations on:
+the guest kernel's speculation mitigations at their defaults (a desktop's; with --natemu-set
+engine.speculation_barriers=true the owner's desktop configuration, as speedometer-desktop-profile).
 Exit 0 when every tool ran and the timing log (if asked for) has its vCPU lines; 3 when another VM ran during the
 boot (contended); 1 otherwise."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
@@ -32,6 +40,7 @@ import argparse
 import re
 import signal
 import stat
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -42,7 +51,13 @@ from io_common import digest, write_json
 TOOLS = ['acorn', 'babel', 'babel-minify', 'babylon', 'buble', 'chai', 'coffeescript', 'espree', 'esprima', 'jshint',
          'lebab', 'postcss', 'prepack', 'prettier', 'source-map', 'terser', 'typescript', 'uglify-js']
 INIT = 'wtb-init'
-CMDLINE = f'console=ttyS0 mitigations=off nokaslr rdinit=/{INIT}'
+
+
+
+def cmdline(mitigations: str = 'off') -> str:
+    return f'console=ttyS0 {"mitigations=off " if mitigations == "off" else ""}nokaslr rdinit=/{INIT}'
+
+
 GUEST = r'''#!/bin/sh
 # wtb-init: the Web Tooling Benchmark on Node.js, then power off. Markers "WTB..." on the console.
 B=/bin/busybox
@@ -50,7 +65,9 @@ $B mount -t proc proc /proc; $B mount -t sysfs sys /sys; $B mount -t devtmpfs de
 export HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin
 echo "WTB-KTEXT $($B grep ' _text$' /proc/kallsyms | $B cut -d' ' -f1)"
 echo "WTB-BEGIN cpus=$(nproc) node=$(node --version) $(grep MemTotal /proc/meminfo | tr -s ' ')"
-{ node -r /wtb/rss.js /wtb/cli.js; echo "rc=$?"; } 2>&1 | $B sed 's/^/WTB /'
+CLI=/wtb/cli.js
+if [ -f /wtb/rerun.sed ]; then $B sed -f /wtb/rerun.sed $CLI > /tmp/cli.js; CLI=/tmp/cli.js; fi
+{ node -r /wtb/rss.js $CLI; echo "rc=$?"; } 2>&1 | $B sed 's/^/WTB /'
 echo "WTB-END uptime=$(cut -d' ' -f1 /proc/uptime)"
 $B sync; $B poweroff -f
 '''
@@ -59,8 +76,14 @@ MARKS = [(r'^WTB-KTEXT ([0-9a-f]+)', r'NATEMU-BENCH-KTEXT \1'), (r'^WTB-BEGIN ',
 RSS = b'// Preloaded with node -r: the peak resident set at exit.\nprocess.on("exit", () => console.log(`WTB-MAXRSS ${Math.round(process.resourceUsage().maxRSS / 1024)} MiB`));\n'
 
 
-def tail() -> bytes:
-    return gu.tail_cpio([(INIT, stat.S_IFREG | 0o755, GUEST.encode()), ('wtb/rss.js', stat.S_IFREG | 0o644, RSS)])
+# --runs N: the bundle's last statement, `suite.run();` on a line of its own, becomes N runs of the same suite object.
+RERUN_SED = ('s|^suite\\.run();$|let wtbRun = 1; suite.on("complete", () => { if (wtbRun < %d) setTimeout(() => '
+             '{ console.log(`RUN-BEGIN ${++wtbRun}`); suite.run(); }, 0); }); console.log("RUN-BEGIN 1"); suite.run();|\n')
+
+
+def tail(runs: int = 1) -> bytes:
+    return gu.tail_cpio([(INIT, stat.S_IFREG | 0o755, GUEST.encode()), ('wtb/rss.js', stat.S_IFREG | 0o644, RSS)] +
+                        ([('wtb/rerun.sed', stat.S_IFREG | 0o644, (RERUN_SED % runs).encode())] if runs > 1 else []))
 
 
 def parse(serial: str) -> dict:
@@ -74,6 +97,60 @@ def parse(serial: str) -> dict:
     return {'tools': tools, 'geomean': float(gm.group(1)) if gm else None, 'max_rss_mib': int(rss.group(1)) if rss else None,
             'rc': int(rc.group(1)) if rc else None, 'cpus': int(begin.group(1)) if begin else None,
             'node': begin.group(2) if begin else None, 'uptime': float(end.group(1)) if end else None}
+
+
+def split_runs(serial: str) -> list:
+    """--runs: the console cut at its `WTB RUN-BEGIN n` lines: per run its tools' runs/s and geometric mean."""
+    parts = re.split(r'^WTB RUN-BEGIN (\d+)\s*$', serial, flags=re.M)
+    out = []
+    for n, text in zip(parts[1::2], parts[2::2]):
+        r = parse(text)
+        out.append({'run': int(n), 'tools': r['tools'], 'geomean': r['geomean']})
+    return out
+
+
+def run_windows(runs: list, stamps: Path, perf: Path, end_ns: int) -> None:
+    """Adds to each run its window from the stamped RUN-BEGIN lines (the last run ends at WTB-END, or at `end_ns` when
+    the boot was stopped first): wall seconds, the buckets' seconds and entries and the snapc counters in it."""
+    from run_desktop import snaps, snapc, counts_between, bucket_names
+    from sample_report import buckets_between
+    marks = {}
+    for line in stamps.read_text().splitlines():
+        ns, text = line.split('\t'); marks[text] = int(ns)
+    names, sl, sc = bucket_names(), snaps(perf), snapc(perf)
+    for i, r in enumerate(runs):
+        t0 = marks.get(f'RUN {r["run"]}')
+        t1 = marks.get(f'RUN {r["run"] + 1}') or marks.get('END') or end_ns
+        if t0 is None: continue
+        r['complete'] = f'RUN {r["run"] + 1}' in marks or 'END' in marks
+        r['wall_s'] = round((t1 - t0) / 1e9, 2)
+        b = buckets_between(sl, t0, t1, names)
+        c = counts_between(sc, t0, t1, len(names))
+        if b:
+            busy = sum(v for k, v in b.items() if k != 'halted')
+            r['busy_s'] = round(busy, 2)
+            r['buckets_s'] = {k: round(v, 3) for k, v in sorted(b.items(), key=lambda kv: -kv[1]) if v >= 0.0005}
+        if c:
+            r['counters'] = c[0]
+            r['entries'] = {k: n for k, n in zip(names, c[1]) if n}
+
+
+def runs_lines(runs: list) -> list:
+    out = []
+    for r in runs:
+        out.append(f'run {r["run"]}: geometric mean {r["geomean"]} runs/s, {len(r["tools"])} tools, wall {r.get("wall_s")} s'
+                   f'{"" if r.get("complete", True) else " (not finished)"}, busy {r.get("busy_s")} s')
+        for k, v in (r.get('buckets_s') or {}).items():
+            if v >= 0.005 * (r.get('busy_s') or 1) or k == 'halted':
+                out.append(f'    {k:12} {v:9.2f} s  {r.get("entries", {}).get(k, 0):>13,} entries')
+        if r.get('counters'): out.append('    ' + ', '.join(f'{k} {v:,}' for k, v in r['counters'].items()))
+    if len(runs) > 1:
+        out.append('  tool           ' + '  '.join(f'run {r["run"]:>2}' for r in runs) + '   last/first')
+        for t in TOOLS:
+            v = [r['tools'].get(t) for r in runs]
+            ratio = f'{v[-1] / v[0]:.2f}' if v[0] and v[-1] else '-'
+            out.append(f'  {t:13} ' + '  '.join(f'{x if x is not None else "-":>6}' for x in v) + f'   {ratio}')
+    return out
 
 
 def problems(r: dict, vcpus: int) -> list:
@@ -95,35 +172,50 @@ def report(result: dict) -> str:
     lines += [f'| {t} | {result["tools"].get(t)} |' for t in TOOLS]
     lines += [f'| **geometric mean** | **{result["geomean"]}** |', '', f'Node peak RSS {result["max_rss_mib"]} MiB.', '',
               '```', *gu.perf_lines(result.get('perf')), '```', '']
+    if result.get('runs'): lines += ['```', *runs_lines(result['runs']), '```', '']
     return '\n'.join(lines)
 
 
 def run(args) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     initrd = args.out / 'initrd.img'
-    made = gu.make_initrd(args.inputs, initrd, tail())
-    perf = args.out / f'{args.name}.perf' if args.perf_log or args.sample_us else None
+    made = gu.make_initrd(args.inputs, initrd, tail(args.runs))
+    perf = args.out / f'{args.name}.perf' if args.perf_log or args.sample_us or args.runs > 1 else None
     sample = (args.out / args.name, args.sample_us) if args.sample_us else None
+    stamps = args.out / f'{args.name}.runs.tsv'
+    if sample and args.runs > 1: raise SystemExit('--runs and --sample-us: one or the other')
     stamper = gu.Stamper(args.out / f'{args.name}.markers.tsv', MARKS) if sample else None
+    if args.runs > 1:
+        stamper = gu.Stamper(stamps, [(rf'^WTB RUN-BEGIN {n}\s*$', f'RUN {n}') for n in range(1, args.runs + 1)] + [(r'^WTB-END ', 'END')])
     if sample: gu.elf_image(args.inputs / 'userland.cpio.zst', args.out / 'userland.cpio')
     try:
-        b = gu.boot_local(args.out, 1, gu.natemu_command(args, initrd, CMDLINE, args.out / 'boot-1.serial', perf, sample=sample),
+        b = gu.boot_local(args.out, 1, gu.natemu_command(args, initrd, cmdline(args.mitigations), args.out / 'boot-1.serial', perf, sample=sample),
                           args.cap, stamper)
     finally:
         initrd.unlink(missing_ok=True)
-    r = parse(b.pop('text'))
+    end_ns = time.clock_gettime_ns(time.CLOCK_UPTIME_RAW)
+    text = b.pop('text')
+    runs = split_runs(text) if args.runs > 1 else None
+    # one run's console is the whole verdict; with --runs every run must have every tool and the last one's lines are `r`
+    r = parse(text if not runs else text[:text.find('WTB RUN-BEGIN')] + text[text.rfind('WTB RUN-BEGIN'):])
     bad = problems(r, args.vcpus) + (['capped'] if b['capped'] else [])
+    if runs is not None:
+        if len(runs) != args.runs: bad.append(f'{len(runs)} of {args.runs} runs began')
+        bad += [f'run {x["run"]}: {len(x["tools"])} of {len(TOOLS)} tools' for x in runs[:-1] if len(x['tools']) != len(TOOLS)]
+        if perf and perf.exists(): run_windows(runs, stamps, perf, end_ns)
     summary = gu.perf_summary(perf.read_text(errors='replace')) if perf and perf.exists() else None
     if perf and not summary: bad.append('the timing log has no vcpu lines')
     result = {'name': args.name, 'emu': 'natemu', 'vcpus': args.vcpus, 'ram_gib': args.ram, 'inputs': made,
               'kernel': digest(args.kernel), 'natemu': digest(args.natemu), 'runtime': digest(args.runtime),
-              **r, **b, 'problems': bad, 'pass': not bad, 'perf': summary}
+              'mitigations': args.mitigations, 'natemu_set': args.natemu_set,
+              **r, **b, 'problems': bad, 'pass': not bad, 'perf': summary, **({'runs': runs} if runs is not None else {})}
     write_json(args.out / 'result.json', result)
-    if not bad: (args.out / 'report.md').write_text(report(result))
+    if not bad or runs: (args.out / 'report.md').write_text(report(result))
     print(f'boot: {b["seconds"]} s, geometric mean {r["geomean"]} runs/s, Node peak RSS {r["max_rss_mib"]} MiB' +
           (f'; problems: {"; ".join(bad)}' if bad else '') + (f'; contended by {b["contended"]}' if b['contended'] else ''))
     for t in TOOLS: print(f'  {t:13} {r["tools"].get(t)} runs/s')
     for line in gu.perf_lines(summary) if perf else []: print(line)
+    for line in runs_lines(runs or []): print(line)
     print('PASS' if not bad else 'FAIL', args.out, flush=True)
     if bad: return 1
     return 3 if b['contended'] else 0
@@ -144,6 +236,9 @@ def main():
     r.add_argument('--cap', type=float, default=1500, help='seconds for the boot')
     r.add_argument('--fexc', type=Path, required=True); r.add_argument('--natemu', type=Path, required=True)
     r.add_argument('--runtime', type=Path, required=True)
+    r.add_argument('--runs', type=int, default=1, help='the benchmark N times in one Node process, split per run (implies --perf-log)')
+    r.add_argument('--mitigations', choices=('off', 'on'), default='off',
+                   help="the guest kernel's speculation mitigations: off (mitigations=off, the benchmarks') or on (its defaults, a desktop's)")
     r.add_argument('--natemu-set', action='append', default=[], metavar='KEY=VALUE', help='passed on as --set KEY=VALUE (the bench harness turns the platform devices off with it)')
     args = a.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))

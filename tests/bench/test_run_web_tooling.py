@@ -33,6 +33,23 @@ class Parse(unittest.TestCase):
         self.assertEqual(w.problems(w.parse(console(tools=w.TOOLS + ['jquery'])), 4), ['unknown tools: jquery'])
 
 
+class Rerun(unittest.TestCase):
+    def test_the_console_is_cut_at_each_runs_begin_line(self):
+        one = console().splitlines()
+        text = '\n'.join([one[0], 'WTB RUN-BEGIN 1', *one[1:-3], 'WTB RUN-BEGIN 2', *one[1:9]]) + '\n'
+        runs = w.split_runs(text)
+        self.assertEqual([(r['run'], len(r['tools']), r['geomean']) for r in runs], [(1, 18, 2.35), (2, 6, None)])
+        self.assertIn('lebab', runs[0]['tools']); self.assertNotIn('lebab', runs[1]['tools'])
+        self.assertIn('0.00', w.runs_lines([{**runs[0]}, {**runs[1], 'tools': {'acorn': 0.001}}])[-18])
+
+    def test_the_bundle_runs_its_suite_again_when_it_completes(self):
+        import re
+        pat, rep = (w.RERUN_SED % 3).strip().split('|')[1:3]
+        out = re.sub(pat, lambda _: rep, 'x;\nsuite.run();\n', flags=re.M)
+        self.assertIn('if (wtbRun < 3)', out); self.assertEqual(out.count('suite.run();'), 2)
+        self.assertIn(b'wtb/rerun.sed', w.tail(2)); self.assertNotIn(b'wtb/rerun.sed', w.tail())
+
+
 def vcpu(i, cpu, shadow, abort, halted, resets, cr3, tlb):
     return 'vcpu ' + json.dumps({'vcpu': i, 'cpu_ns': cpu, 'host': {'translate': [100 * (i + 1), 2], 'run': [5, 1], 'log': [10, 1], 'port': [0, 0]},
                                  'parts': {'fexc': 600 * (i + 1), 'admit': 100}, 'sources': [1, i, 1],

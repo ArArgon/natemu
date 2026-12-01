@@ -665,6 +665,15 @@ argv = ["python3", "tests/bench/run_web_tooling.py", "run", "--emu", "natemu", "
         "--out", "{out}", "--name", "web-tooling-profile", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_perf}",
         "--perf-log"]
 
+# web-tooling-rerun: the benchmark twice in one Node process (run_web_tooling.py --runs 2: the suite run again when it
+# completes, as the browser page's start button does), as the owner's desktop boots its guest (mitigations on, natemu's
+# speculation barriers, as speedometer-desktop-profile); each run's tools, wall time, buckets and counters split at the
+# stamped RUN-BEGIN lines. The boot is capped at 2000 s: a second run that crawls still reports the tools it finished.
+[suite.cases.web-tooling-rerun]
+argv = ["python3", "tests/bench/run_web_tooling.py", "run", "--emu", "natemu", "--kernel", "{kernel}", "--inputs", "{web_tooling_inputs}",
+        "--out", "{out}", "--name", "web-tooling-rerun", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_perf}",
+        "--runs", "2", "--cap", "2000", "--mitigations", "on", "--natemu-set", "engine.speculation_barriers=true"]
+
 [suite.cases.speedometer-profile]
 argv = ["python3", "tests/bench/run_speedometer.py", "run", "--emu", "natemu", "--kernel", "{kernel}", "--inputs", "{speedometer_inputs}",
         "--out", "{out}", "--name", "speedometer-profile", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_perf}",
