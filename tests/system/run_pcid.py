@@ -784,6 +784,122 @@ def smc(n, variant, mutate):
                  cpus=2 if two else None)]
 
 
+def smp(n, variant, mutate):
+    """Two vCPUs on one address space: both load vCPU 0's root P with PCID 1 (and each its own Q, PCID 2, mapping V
+    onto the frame as code). The writer (vCPU 0, `shared`; vCPU 1, `swap`) stores the round through D under P and
+    switches to Q with bit 63 (its P slot waits, holding a writable shadow of the frame); the other vCPU reads D under P
+    (bit 63: its own P slot), then calls V under its Q (translating the frame: the writer's waiting slot must lose its
+    writable shadow, through the peer's request); the writer stores the round + 1000 under P (bit 63), which must reach
+    the translation."""
+    if n < 2:
+        return []
+    R = 60
+    flag, ack = U.SHARED + 0x300, U.SHARED + 0x308
+    writer = 0 if variant == 'shared' else 1
+    mem, bodies, checks = [], [], []
+    code = bytearray(b'\x90' * 0x200)
+    code[0x100:0x106] = b'\xb8' + (0).to_bytes(4, 'little') + b'\xc3'
+    mem.append((FS, bytes(code)))
+    shared_p4 = None
+    for v in range(n):
+        m, p4, q4, p1, q1, h1 = roots(v)
+        m = [(a, qwords({1: FS | LEAF, 2: FR(v, FAD) | LEAF})) if a == q1 else
+             (a, qwords({1: FR(v, FAC) | LEAF, 2: FS | LEAF})) if a == p1 else (a, b) for a, b in m]
+        mem += m
+        if v == 0:
+            shared_p4 = p4
+        c = Checks(v, mutate)
+        l = U.lab('m')
+        if v == writer:
+            text = (f'    mov r12d, 1\n{l}:\n'
+                    + set_cr3(shared_p4 | 1 | NOFLUSH) + mov('rdx', D + 0x101) + '    mov [rdx], r12d\n'
+                    + set_cr3(q4 | 2 | NOFLUSH)
+                    + f'    lea eax, [r12d * 2]\n    mov [{flag:#x}], rax\n{l}_w1:\n    pause\n    cmp [{ack:#x}], rax\n    jne {l}_w1\n'
+                    + set_cr3(shared_p4 | 1 | NOFLUSH) + mov('rdx', D + 0x101) + '    lea eax, [r12d + 1000]\n    mov [rdx], eax\n'
+                    + set_cr3(q4 | 2 | NOFLUSH)
+                    + f'    lea eax, [r12d * 2 + 1]\n    mov [{flag:#x}], rax\n{l}_w2:\n    pause\n    cmp [{ack:#x}], rax\n    jne {l}_w2\n'
+                    + f'    inc r12d\n    cmp r12d, {R + 1}\n    jne {l}\n')
+        else:
+            imm = mov('rdx', D + 0x101) + '    mov eax, [rdx]\n    sub eax, r12d\n'
+            text = (f'    mov r12d, 1\n{l}:\n'
+                    + f'    lea ebx, [r12d * 2]\n{l}_w1:\n    pause\n    cmp [{flag:#x}], rbx\n    jne {l}_w1\n    xor eax, eax\n    cpuid\n'
+                    + set_cr3(shared_p4 | 1 | NOFLUSH) + c.value(imm, [0], 'D under P: the round')
+                    + set_cr3(q4 | 2 | NOFLUSH) + c.value(call_v() + '    sub eax, r12d\n', [0], 'V under Q: the round, stored by the other vCPU')
+                    + f'    lea eax, [r12d * 2]\n    mov [{ack:#x}], rax\n'
+                    + f'    lea ebx, [r12d * 2 + 1]\n{l}_w2:\n    pause\n    cmp [{flag:#x}], rbx\n    jne {l}_w2\n    xor eax, eax\n    cpuid\n'
+                    + c.value(call_v() + '    sub eax, r12d\n', [1000], 'V under Q: the round + 1000, stored after the call')
+                    + f'    lea eax, [r12d * 2 + 1]\n    mov [{ack:#x}], rax\n'
+                    + f'    inc r12d\n    cmp r12d, {R + 1}\n    jne {l}\n')
+            c.count *= R
+        checks.append(c)
+        pre = cr4_or(PCIDE | PGE) + set_cr3(q4 | 2)
+        bodies.append(program(v, p4, pre + text))
+    counters = [('k1', 'pcid.switch.drop_writer', '>=', R // 2), ('k1', 'pcid.switch.restored', '>=', R)]
+    return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters)]
+
+
+D32 = 0x4000_2000                               # pcid-compat: a page below 4 GiB, each root's own
+CR3TAB = lambda v: AREA(v) + 0x9300             # pcid-compat: the CR3 values its 32-bit code loads (INT 0x81, EBX)
+CHK, BAD, FIRSTB = (lambda v: AREA(v) + 0x9400), (lambda v: AREA(v) + 0x9408), (lambda v: AREA(v) + 0x9410)
+
+
+def compat(n, variant, mutate):
+    """pcid-flush's rounds from 32-bit user code (CPL 3, a compatibility-mode segment: the compat root, which shares the
+    user space's shadows below 4 GiB through its level-1 copies, saved and restored with each slot): D32 below 4 GiB maps
+    a frame of P's or of Q's; the loads go through INT 0x81 (EBX indexes the CR3 values). After a load without bit 63 the
+    new frame; with it P's old or new, never Q's."""
+    R = 20
+    mem, bodies, checks = [], [], []
+    for v in range(n):
+        m, p4, q4, p1, q1, h1 = roots(v)
+        b = TBM(v)
+        pc3, pc2, pc1, qc3, qc2, qc1 = (b + 0x1000 * k for k in range(6))
+        ident_pd = U.TABLES + 0x2000
+        m = [(a, qwords({0: pc3 | NONLEAF, 1: p4 + 0x1000 | NONLEAF, 511: h1 - 0x2000 | NONLEAF})) if a == p4 else
+             (a, qwords({0: qc3 | NONLEAF, 1: q4 + 0x1000 | NONLEAF, 511: h1 - 0x2000 | NONLEAF})) if a == q4 else (a, bb)
+             for a, bb in m]
+        m += [(pc3, qwords({0: ident_pd | NONLEAF, 1: pc2 | NONLEAF})), (pc2, qwords({0: pc1 | NONLEAF})),
+              (pc1, qwords({2: FR(v, FAD) | LEAF})),
+              (qc3, qwords({0: ident_pd | NONLEAF, 1: qc2 | NONLEAF})), (qc2, qwords({0: qc1 | NONLEAF})),
+              (qc1, qwords({2: FR(v, FBD) | LEAF}))]
+        loads = [p4 | 1, q4 | 2, p4 | 1 | NOFLUSH, q4 | 2 | NOFLUSH]
+        m.append((CR3TAB(v), b''.join((x & (1 << 64) - 1).to_bytes(8, 'little') for x in loads)))
+        m.append((CHK(v), bytes(24)))
+        mem += m
+        tags, count, text = {}, 0, ''
+
+        def check(wants, what):
+            nonlocal count
+            count += 1
+            tags[count] = what
+            l = U.lab('c')
+            s = f'    mov eax, [{D32 + 0x100:#x}]\n    inc dword [{CHK(v):#x}]\n'
+            s += ''.join(f'    cmp eax, {VAL(v, k):#x}\n    je {l}_ok\n' for k in ([x ^ 0 for x in wants] if not (mutate and count == 3) else []))
+            return s + (f'    inc dword [{BAD(v):#x}]\n    cmp dword [{FIRSTB(v):#x}], 0\n    jne {l}_ok\n'
+                        f'    mov dword [{FIRSTB(v):#x}], {count}\n{l}_ok:\n')
+        load = lambda k: f'    mov ebx, {k}\n    int {VEC_SVC:#x}\n'
+        leaf = lambda f: f'    mov dword [{pc1 + 16:#x}], {FR(v, f) | LEAF:#x}\n'
+        for r in range(R):
+            text += (load(0) + check([FAD], "P's frame, flushed") + load(1) + check([FBD], "Q's frame, flushed")
+                     + load(2) + check([FAD], "P's frame, no flush (never Q's)")
+                     + leaf(FA2D) + load(0) + check([FA2D], "P's new frame, flushed")
+                     + load(3) + check([FBD], "Q's frame, no flush (never P's)")
+                     + load(2) + check([FA2D], "P's new frame, no flush")
+                     + leaf(FAD) + load(3) + load(2) + check([FAD, FA2D], "P's old or new frame, no flush")
+                     + load(0) + check([FAD], "P's frame, flushed"))
+        svc = (f'    mov ebx, ebx\n    cmp rbx, 99\n    je svc_end{v}\n    mov rax, [{CR3TAB(v):#x} + rbx * 8]\n    mov cr3, rax\n    iretq\n'
+               f'svc_end{v}:\n    mov r8d, [{CHK(v):#x}]\n    mov r9d, [{BAD(v):#x}]\n    mov r14d, [{FIRSTB(v):#x}]\n'
+               '    xor r15d, r15d\n    add rsp, 40\n    jmp pcid_end\n')
+        body = (cr4_or(PCIDE) + U.to_user(v, 'pcid_c32', cs=0x2b) + '    bits 32\npcid_c32:\n' + text
+                + load(99) + '    bits 64\n')
+        bodies.append(program(v, p4, body, svc=svc))
+        c = Checks(v, mutate)
+        c.count, c.tags = count, tags
+        checks.append(c)
+    counters = [('k1', 'pcid.switch.restored', '>=', 2 * R * n)]
+    return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters)]
+
+
 XU = HIGH + 0x6000                              # pcid-smc `user-upper`: an upper-half user page onto the frame
 
 
@@ -821,10 +937,11 @@ def smc_user_upper(n, mutate):
 CASES = {'pcid-arch': ('base', 'user', 'interp-pg', 'interp-cr3', 'interp-nolma'), 'pcid-flush': ('base', 'user'),
          'pcid-invpcid': ('base',), 'pcid-pcide': ('base',), 'pcid-controls': ('base',),
          'pcid-recycle': ('base', 'pool'), 'pcid-root-swap': ('base',), 'pcid-global': ('high', 'low'),
-         'pcid-nonglobal-kept': ('base',), 'pcid-smc': ('base', 'peer', 'kept', 'user-upper')}
+         'pcid-nonglobal-kept': ('base',), 'pcid-smc': ('base', 'peer', 'kept', 'user-upper'),
+         'pcid-smp': ('shared', 'swap'), 'pcid-compat': ('base',)}
 BUILD = {'pcid-arch': arch, 'pcid-flush': flush, 'pcid-invpcid': invpcid_case, 'pcid-pcide': pcide, 'pcid-controls': controls,
          'pcid-recycle': recycle, 'pcid-root-swap': root_swap, 'pcid-global': global_pages, 'pcid-nonglobal-kept': nonglobal_kept,
-         'pcid-smc': smc}
+         'pcid-smc': smc, 'pcid-smp': smp, 'pcid-compat': compat}
 
 
 def run_one(a, case, n, block, r):

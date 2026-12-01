@@ -77,8 +77,11 @@ MUTATIONS = {
                               '                    let evicted = free.is_none();')], ('pcid-recycle', 'base')),
     'kept-list-kept': ([(SHADOW, '        for i in 0..self.get(STATE_OFFSET, LISTED) as usize {\n            match self.leaf(self.get(STATE_OFFSET, LIST + i), false) {\n                Ok(Some((table, index))) => self.set(table, index, 0),\n                Ok(None) => {}\n                Err(_) => {\n                    self.reset();\n                    return Switch::Reset;',
                           '        for i in 0..0 {\n            match self.leaf(self.get(STATE_OFFSET, LIST + i), false) {\n                Ok(Some((table, index))) => self.set(table, index, 0),\n                Ok(None) => {}\n                Err(_) => {\n                    self.reset();\n                    return Switch::Reset;')], ('pcid-nonglobal-kept', 'base')),
-    'globals-ignored': ([(SHADOW, '        if self.slots() == 1 || self.get(STATE_OFFSET, GLOBALS) >> ((va >> 21) & 63) & 1 == 0 {',
-                          '        if true {')], ('pcid-global', 'low')),
+    'globals-ignored': ([(SHADOW, 'self.record(slot, SLOT_GLOBALS) & bit != 0 {', 'false {')], ('pcid-global', 'low')),
+    'globals-not-saved': ([(SHADOW, '        self.set_record(slot, SLOT_GLOBALS, self.get(STATE_OFFSET, GLOBALS));\n', '')], ('pcid-global', 'low')),
+    'compat-not-unlinked': ([(SHADOW, '        self.unlink_compat();\n        self.set(STATE_OFFSET, BOTTOM, 0);\n        self.set(STATE_OFFSET, GLOBALS, 0);',
+                              '        self.set(STATE_OFFSET, BOTTOM, 0);\n        self.set(STATE_OFFSET, GLOBALS, 0);')], ('pcid-compat', 'base')),
+    'writer-elsewhere-ignored-smp': ([(CACHE, '        |slot| elsewhere |= 1 << slot,', '        |_| {},')], ('pcid-smp', 'shared', 2)),
     'invpcid-other-ignored': ([(SHADOW, '            Some(slot) => {\n                self.drop_record(slot);\n                1 << slot\n            }',
                                 '            Some(slot) => 1 << slot,')], ('pcid-invpcid', 'base')),
     'invpcid3-others-ignored': ([(SHADOW, '    pub fn drop_others(&mut self) -> u64 {\n        let current = self.current_slot();',
@@ -105,9 +108,9 @@ def sh(cmd, **kw):
     return subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, **kw)
 
 
-def run_case(a, out, runtime, case, variant):
+def run_case(a, out, runtime, case, variant, cpus=1):
     r = sh([sys.executable, 'tests/system/run_pcid.py', '--fexc', str(a.fexc), '--out', str(out), '--case', case, '--variant', variant,
-            '--cpus', '1', '--blocks', '0', '--host', str(a.host), '--runtime', str(runtime), '--slots', '8'])
+            '--cpus', str(cpus), '--blocks', '0', '--host', str(a.host), '--runtime', str(runtime), '--slots', '8'])
     return r
 
 
@@ -119,14 +122,14 @@ def run_one(name, a):
         if r.returncode != 0:
             return 'build failed: ' + r.stderr[-400:]
         logs, bad = [], []
-        for case, variant in BASELINE:
-            r = run_case(a, a.out / 'baseline' / f'{case}-{variant}', target / 'aarch64-unknown-none/release/natemu-runtime', case, variant)
+        for case, variant, *cpus in BASELINE:
+            r = run_case(a, a.out / 'baseline' / f'{case}-{variant}', target / 'aarch64-unknown-none/release/natemu-runtime', case, variant, *cpus)
             logs.append(r.stdout[-4000:] + r.stderr[-1000:])
             if r.returncode != 0:
                 bad.append(f'{case} {variant}')
         (a.out / 'baseline.log').write_text('\n'.join(logs))
         return 'green' if not bad else f'RED (the baseline fails: {bad})'
-    edits, (case, variant) = MUTATIONS[name]
+    edits, (case, variant, *cpus) = MUTATIONS[name]
     saved = {}
     try:
         for path, old, new in edits:
@@ -141,7 +144,7 @@ def run_one(name, a):
                env=dict(os.environ, CARGO_TARGET_DIR=str(target)))
         if r.returncode != 0:
             return 'build failed: ' + r.stderr[-400:]
-        r = run_case(a, a.out / name, target / 'aarch64-unknown-none/release/natemu-runtime', case, variant)
+        r = run_case(a, a.out / name, target / 'aarch64-unknown-none/release/natemu-runtime', case, variant, *cpus)
         (a.out / f'{name}.log').write_text(r.stdout[-8000:] + r.stderr[-2000:])
         return 'red' if r.returncode != 0 else 'GREEN'
     finally:

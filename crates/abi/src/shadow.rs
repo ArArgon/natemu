@@ -48,10 +48,11 @@ const LISTED: usize = 3;
 const LIST: usize = 4;
 /// PCID stage 2 (docs/restructure/pcid-design.md section 2): the state page's words past the kept half's list. `SLOTS`:
 /// the number of slots K (0 or 1: one, the layout before PCID: every CR3 load empties it), set by the resident at start
-/// ([`Space::init_slots`]); `CURRENT` the slot the roots hold; `GLOBALS` a filter of the 2 MiB regions (bit
-/// `(va >> 21) % 64`) in which a slot holds a shadow of a global translation outside the kept half (design 2.7: an
-/// INVLPG of one, under any PCID, must reach every slot's); `CLOCK` the slots' use counter; then [`SLOT_WORDS`] words a
-/// slot ([`SLOT_PCID`] ..).
+/// ([`Space::init_slots`]); `CURRENT` the slot the roots hold; `GLOBALS` the current slot's filter of the 2 MiB regions
+/// (bit `(va >> 21) % 64`) in which it holds (or may hold) a shadow of a global translation outside the kept half
+/// (design 2.7: an INVLPG of one, under any PCID, must reach every slot's); each waiting slot's own filter is in its
+/// record ([`SLOT_GLOBALS`]), saved and restored with its tables and cleared with them, so a filter never outlives the
+/// shadows it describes; `CLOCK` the slots' use counter; then [`SLOT_WORDS`] words a slot ([`SLOT_PCID`] ..).
 const SLOTS: usize = LIST + LIST_MAX;
 const CURRENT: usize = SLOTS + 1;
 const GLOBALS: usize = SLOTS + 2;
@@ -67,7 +68,8 @@ const SLOT_USED: usize = 1;
 const SLOT_COUNT: usize = 2;
 const SLOT_NSAVED: usize = 3;
 const SLOT_COMPAT: usize = 4;
-const SLOT_WORDS: usize = 8;
+const SLOT_GLOBALS: usize = 8;
+const SLOT_WORDS: usize = 9;
 pub const SLOT_SAVED_MAX: usize = 255;
 /// The most slots a vCPU has (the state page holds their records).
 pub const SLOTS_MAX: usize = 8;
@@ -620,7 +622,7 @@ impl<M: Maintenance> Space<M> {
     }
     /// Forgets slot `slot`: no PCID, no tables (its sub-pool returns), nothing saved.
     fn drop_record(&mut self, slot: usize) {
-        for word in [SLOT_PCID, SLOT_USED, SLOT_COUNT] {
+        for word in [SLOT_PCID, SLOT_USED, SLOT_COUNT, SLOT_GLOBALS] {
             self.set_record(slot, word, 0);
         }
         self.set_record(slot, SLOT_NSAVED, u64::MAX);
@@ -644,17 +646,15 @@ impl<M: Maintenance> Space<M> {
         let g = self.get(STATE_OFFSET, GLOBALS);
         self.set(STATE_OFFSET, GLOBALS, g | 1 << ((va >> 21) & 63));
     }
-    /// Design 2.7: an INVLPG (or #PF, INVPCID type 0) of `va`'s region, which a slot not current may hold a global
-    /// translation of (the [`GLOBALS`] filter): every slot but the current one is dropped (their tables are walked by
-    /// nothing). The slots dropped (bit per slot).
+    /// Design 2.7: an INVLPG (or #PF, INVPCID type 0) of `va`'s region: every waiting slot whose filter
+    /// ([`SLOT_GLOBALS`]) says it may hold a global translation there is dropped (their tables are walked by nothing).
+    /// The current slot's own are the caller's unmap. The slots dropped (bit per slot).
     pub fn drop_globals_elsewhere(&mut self, va: u64) -> u64 {
-        if self.slots() == 1 || self.get(STATE_OFFSET, GLOBALS) >> ((va >> 21) & 63) & 1 == 0 {
-            return 0;
-        }
+        let bit = 1u64 << ((va >> 21) & 63);
         let current = self.current_slot();
         let mut dropped = 0;
         for slot in (0..self.slots()).filter(|&s| s != current) {
-            if self.record(slot, SLOT_PCID) != 0 {
+            if self.record(slot, SLOT_PCID) != 0 && self.record(slot, SLOT_GLOBALS) & bit != 0 {
                 self.drop_record(slot);
                 dropped |= 1 << slot;
             }
@@ -703,6 +703,7 @@ impl<M: Maintenance> Space<M> {
         }
         self.unlink_compat();
         self.set(STATE_OFFSET, BOTTOM, 0);
+        self.set(STATE_OFFSET, GLOBALS, 0);
     }
     /// The page of slot `slot`'s saved root entries (its sub-pool's first page).
     fn save_page(&self, slot: usize) -> usize {
@@ -744,6 +745,7 @@ impl<M: Maintenance> Space<M> {
         }
         self.set_record(slot, SLOT_NSAVED, n as u64);
         self.set_record(slot, SLOT_COUNT, self.count(BOTTOM) as u64);
+        self.set_record(slot, SLOT_GLOBALS, self.get(STATE_OFFSET, GLOBALS));
         self.empty_current();
         true
     }
@@ -754,8 +756,10 @@ impl<M: Maintenance> Space<M> {
         let n = self.record(slot, SLOT_NSAVED);
         if n == u64::MAX {
             self.set(STATE_OFFSET, BOTTOM, 0);
+            self.set(STATE_OFFSET, GLOBALS, 0);
             return;
         }
+        self.set(STATE_OFFSET, GLOBALS, self.record(slot, SLOT_GLOBALS));
         self.set(STATE_OFFSET, BOTTOM, self.record(slot, SLOT_COUNT));
         let page = self.save_page(slot);
         for i in 0..(n as usize).min(SLOT_SAVED_MAX) {
@@ -836,6 +840,16 @@ impl<M: Maintenance> Space<M> {
             self.set_record(slot, SLOT_PCID, pcid + 1);
         }
         self.set_record(self.current_slot(), SLOT_USED, clock);
+        // Break-before-make: the root entries went from the outgoing slot's tables to 0 (saved) and then to the
+        // incoming slot's (restored) with no TLB maintenance between, then one invalidation of every ASID of the vCPU.
+        // Arm requires an invalid entry and a TLBI between two different valid table descriptors only against a walk
+        // that could use both; none can here: the guest halves of these roots are walked only for guest addresses,
+        // which generated code alone accesses, at EL0, and it does not run between the stores and the `eret` that
+        // follows this invalidation (the resident at EL1 reaches guest memory through its own alias, never through the
+        // shadow halves, and walks only the private region's entry, index 256, which no switch writes). The TLBI ASIDE1
+        // of all three ASIDs, completed (`dsb ish; isb`), removes every entry, intermediate walk entries included,
+        // that the outgoing tables (or the kept half's listed non-global shadows) could have left before any walk
+        // under the incoming ones.
         self.tlb.invalidate_all();
         out
     }
@@ -1722,7 +1736,9 @@ mod tests {
         // A global user page in PCID 2's slot: an INVLPG of its region under PCID 3 drops every other slot.
         s.map_global(USER_VA, T2, true).unwrap();
         s.switch(3, false);
-        assert_eq!(s.drop_globals_elsewhere(USER_VA + 0x5000).count_ones(), 2);
+        // (Only the slot holding it: PCID 1's, which holds none, stays.)
+        assert_eq!(s.drop_globals_elsewhere(USER_VA + 0x5000).count_ones(), 1);
+        assert_eq!(s.drop_globals_elsewhere(USER_VA + 0x5000), 0);
         assert!(matches!(s.switch(2, true), Switch::New { .. }));
         assert_eq!(s.descriptor(USER_VA), 0);
         s.map(USER_VA, T1, true).unwrap();
