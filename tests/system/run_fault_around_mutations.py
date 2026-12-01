@@ -47,6 +47,9 @@ MUTATIONS = {
     'b2-supervisor-writable': ([(FILL, '        if page.writable && !user && !fa::SUPERVISOR_WRITABLE {', '        if false {')], 'fa-fill-user'),   # (counter-only: the rule is not guest-visible)
     'm3-kept-non-global': ([(FILL, 'if !user && va >> 47 != 0 && !global {', 'if false {'), (SHADOW, '&& !(kept && !e.global)', '&& true')], 'fa-fill-kept'),
     'batch-skips-tlbi': ([(TABLES, '                unsafe { asm!("tlbi vae1, {0}", in(reg) page | self.asid) };\n', '')], 'fa-fill-invlpg'),
+    # Shadow-cost fix (DC ZVA zeroing of a new table page, `Tlb::zero_table`): a quarter of the page zeroed, or none of it.
+    'zva-stride': ([(TABLES, '            at += block;', '            at += 4 * block;')], 'fa-fill-reuse'),
+    'zva-early-return': ([(TABLES, '        let mut at = page as usize;', '        if true {\n            return;\n        }\n        let mut at = page as usize;')], 'fa-fill-reuse'),
 }
 
 

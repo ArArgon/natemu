@@ -18,6 +18,13 @@
   of X (`mov esi, 1` -> 2) after a delay, then sets a flag; vCPU 0 runs X in a loop until it sees the flag, executes
   CPUID (serializing) and runs X once more: RSI must be 2. Alone: vCPU 0 runs X, rewrites it and runs it again: RSI 2.
   Block sizes default and 1.
+- `high-ram` (the shadow-cost fix's arithmetic IPA, docs/restructure/shadow-fault-cost.md): at R = 3 GiB + 4 MiB, an
+  identity space with words preloaded at 3 GiB - 4 KiB (low RAM's last page), 4 GiB (high RAM's first) and 4 GiB + 4 MiB -
+  4 KiB (its last): each read back, then a store and a load at each. A shadow onto the wrong frame reads another word. Run
+  as natemu runs by default and with NATEMU_RAM_IPA=check (every arithmetic IPA also made by AT, a mismatch stops
+  `ram_ipa`); when NATEMU_RAM_IPA is set already (the `m1-ram-ipa-off` case: every IPA by AT), once with it.
+
+`--only NAME[,NAME]`: only the cases whose names start with one of these.
 
 Writes DIR/m1.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
@@ -37,11 +44,14 @@ def gprs(values):
     return 'gpr ' + ' '.join(f'{v:#x}' for v in g)
 
 
-def run(a, name, text, extra=()):
+def run(a, name, text, extra=(), env=None):
+    if a.only and not any(name.startswith(o) for o in a.only):
+        return {'stop': 'skipped', 'reason': ''}  # (`--only`: no VM; `main` leaves the case out)
     w = a.out / name
     w.mkdir(parents=True, exist_ok=True)
     (w / 'program.txt').write_text(text)
-    r = subprocess.run([a.host, a.runtime, 'run-program', a.fexc, w / 'program.txt', w, *(hex(e) if isinstance(e, int) else e for e in extra)], capture_output=True, text=True, timeout=600)
+    r = subprocess.run([a.host, a.runtime, 'run-program', a.fexc, w / 'program.txt', w, *(hex(e) if isinstance(e, int) else e for e in extra)], capture_output=True, text=True, timeout=600,
+                       env=None if env is None else {**os.environ, **env})
     return json.loads(r.stdout) if r.returncode == 0 else {'stop': 'driver', 'reason': r.stderr.strip().splitlines()[-1] if r.stderr.strip() else ''}
 
 
@@ -96,6 +106,19 @@ def cases(a):
                 f'lea r13, [rip + done]\nmov rax, {X:#x}\njmp rax\ndone:').hex()
     space = f'body {X:#x} {x}\nmemory 0x100f00 00\nregion {FLAG:#x} 0x1000\n'
     high = int(os.environ.get('NATEMU_RAM', '0x80000000'), 16) - MIB
+    # high-ram: low RAM's last page, high RAM's first and last (R = 3 GiB + 4 MiB), read, then written and read again.
+    ram = 3 * GIB + 4 * MIB
+    words = {3 * GIB - 4096: 0x1111_2222_3333_4444, 4 * GIB: 0x5555_6666_7777_8888, 4 * GIB + 4 * MIB - 4096: 0x9999_aaaa_bbbb_cccc}
+    probe = ''.join(f'mov rbx, {at:#x}\nmov {r}, qword ptr [rbx]\nmov qword ptr [rbx + 8], rbx\nmov {s}, qword ptr [rbx + 8]\n'
+                    for (at, r, s) in zip(words, ('r8', 'r9', 'r10'), ('r11', 'r12', 'r14')))
+    text = 'identity\n' + f'rip {CODE:#x}\nrflags 0x2\ncode {asm(probe).hex()}\ncpl 0\n' + ''.join(
+        f'memory {at:#x} {v.to_bytes(8, "little").hex()}\n' for at, v in words.items())
+    modes = [None] if os.environ.get('NATEMU_RAM_IPA') else [None, 'check']
+    for mode in modes:
+        name = f'high-ram{"-" + mode if mode else ""}'
+        c = first(run(a, name, text, ['--ram', ram], env={'NATEMU_RAM_IPA': mode} if mode else None))
+        got = [int(c['gpr'][k], 0) for k in (8, 9, 10, 11, 12, 14)] if c.get('stop') == 'reached' else None
+        yield name, got == [*words.values(), *words], c
     for block in (None, 1):
         limit = [str(block)] if block else []
         out = run(a, f'xmc-high-{block}', f'body {CODE:#x} {c0}\nbody {PEER:#x} {c1}\n{space}cpu\nrip {CODE:#x}\nrflags 0x2\ncpl 0\n'
@@ -113,10 +136,12 @@ def main():
     ap.add_argument('--out', type=pathlib.Path, required=True)
     ap.add_argument('--host')
     ap.add_argument('--runtime')
+    ap.add_argument('--only', type=lambda s: s.split(','), help='only the cases whose names start with these')
     a = ap.parse_args()
     if not (a.host and a.runtime): a.host, a.runtime = vm.build()
     results, failures = [], []
     for name, ok, detail in cases(a):
+        if a.only and not any(name.startswith(o) for o in a.only): continue
         keep = {k: detail.get(k) for k in ('stop', 'reason', 'rip', 'mmio')} if isinstance(detail, dict) else [
             {k: c.get(k) for k in ('stop', 'reason', 'rip')} for c in detail]
         results.append({'case': name, 'ok': ok, 'detail': keep})
