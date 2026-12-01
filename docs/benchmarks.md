@@ -390,8 +390,7 @@ notifications, which are capped at one per 50 ms.
 
 The numbers above use `mitigations=off`, except the Paper start and the KDE desktop, which keep the default kernel
 command line and turn PTI off with `--speculation-barriers`. On a default kernel command line natemu reports its virtual
-CPU as affected by Meltdown, so Linux turns on page table isolation (PTI). natemu has no fast path
-for PTI's page-table switches yet. The cloud-image workload above, on the M4 with an earlier natemu build
+CPU as affected by Meltdown, so Linux turns on page table isolation (PTI). The cloud-image workload above, on the M4 with an earlier natemu build
 (November 13, 2026):
 
 | Guest configuration | Time |
@@ -403,11 +402,22 @@ for PTI's page-table switches yet. The cloud-image workload above, on the M4 wit
 The PTI run used an earlier version of the test script. On individual programs, Linux's other
 mitigations cost about 1% once PTI is off.
 
-The PTI canary, bench case `guest-hackbench-pti` (`hackbench` at 1 vCPU with the kernel's default mitigations and
-`pti=on`; Mac mini M4, natemu 9271ac3b, December 1, 2026, one boot's first run): 661 s, against `hackbench`'s 11.3 s
-with `mitigations=off` in the same session. Every system call switches page tables twice, and each switch costs what
-a process switch does. See the
-[README](../README.md#performance-and-cpu-vulnerability-mitigations) for how to avoid the cost.
+PTI's cost on individual programs, bench cases `guest-hackbench-pti`, `guest-build-pti`, `guest-mem-pti` (1 vCPU) and
+`speedometer-natemu-pti` (one boot), each with the kernel's default mitigations and `pti=on`, against their
+`mitigations=off` twins (Mac mini M4, natemu 1ee9923c, December 1, 2026, one session; seconds of one boot's first run,
+Speedometer's score higher is better). natemu presents PCID, so the two page-table copies of each process keep their
+translations across the two switches every system call makes
+([PCID](restructure/pcid-stage3.md#ptis-cost-mac-mini-m4-the-same-session)):
+
+| Case | `mitigations=off` | PTI on |
+| --- | ---: | ---: |
+| `hackbench` | 11.18 s | 561.8 s |
+| `build` | 6.36 s | 16.60 s |
+| `mem` | 6.53 s | 109.6 s |
+| Speedometer 3.1 (score) | 3.55 | 2.04 |
+
+Every system call still pays for refilling natemu's dispatcher and the kernel's own (non-global under PTI) shadows. See
+the [README](../README.md#performance-and-cpu-vulnerability-mitigations) for how to avoid the cost.
 
 ## Reproducing
 

@@ -100,6 +100,10 @@ Debug case `speedometer-profile`: base origin/batch4 23492b61, stage 2 66941224,
 | code TLB saves / restores / entries restored | | | 66,468 / 51,170 / 30.95M (605 a restore) |
 | refused: overflowed / stale tags / killed entries | | | 77 / 184 / 130 |
 
+At the fixed tips, the same case and machine: 1ee9923c (12:55) busy 137.55, `miss` + `lookup` 11.56 + 5.65 = 17.21,
+`tlb` 0.356; 81b68e2e (14:25, every fix below) busy 140.37, 11.82 + 5.74 = 17.56, `tlb` 0.370: the fixes cost
+nothing beyond the profile's spread.
+
 **Stop rule** (design section 5: revert if `miss` + `lookup` fall by less than half of h x 3.7 vCPU-s): they fall by
 4.77 vCPU-s from stage 2, against 1.44 asked and 2.9 estimated. **Go.** The copy costs 0.19 vCPU-s in `tlb`; busy time
 falls 6.05 vCPU-s (4.1%) from stage 2 and 14.6 (9.5%) from the base. `shadow` + `abort` at 9.89 is within stage 2's
@@ -131,9 +135,72 @@ a sub-pool, from 30), with `NATEMU_PCID_SLOTS`. The gate runs check mode with a 
 slots in `tests/system` `pcid-{flush,invpcid,recycle,global,nonglobal-kept,smc,smp,kill}-check`, `tests/io`
 `io-coverage-pcid-check` and `tests/boot` `boot-startup-pcid-check` (about 4 minutes together on the M2 Max).
 
-## A/B
+## A/B (Mac mini M4, one session, 12:58-14:25, December 1)
 
-(Below, once measured.)
+PCID stages 1-3 at the fixed tip 1ee9923c against the base origin/batch4 23492b61 (`TESTKIT_BENCH_AT`), one run a
+side, the tip first in each group. Seconds of one boot's first run, lower is better, unless the row says otherwise.
+(An earlier A/B the same afternoon, of bbf91f02/d21a1764 with the stage 2 bug, is superseded.)
+
+| Case | base | tip | change |
+|---|---:|---:|---:|
+| `guest-build` | 6.354 | 6.359 | +0.1% |
+| `guest-startup32` | 5.013 | 5.048 | +0.7% |
+| `guest-mem` | 6.483 | 6.534 | +0.8% |
+| `guest-sqlite32` | 5.523 | 5.519 | -0.1% |
+| `guest-hackbench` | 11.114 | 11.181 | +0.6% |
+| `guest-hackbench32-int80` | 25.956 | 26.029 | +0.3% |
+| `guest-7zip` | 3.622 | 3.714 | +2.5% |
+| `guest-locks` | 3.446 | 3.521 | +2.2% |
+| `guest-hackbench-pti` (the PTI canary) | 620.2 | 561.8 | -9.4% |
+| `guest-build`, 4 vCPUs | 3.091 | 3.016 | -2.4% |
+| `guest-hackbench`, 4 vCPUs | 3.453 | 3.426 | -0.8% |
+| `guest-locks`, 4 vCPUs | 6.459 | 5.677 | -12.1% |
+| `guest-scimark` (seconds) | 30.735 | 30.514 | -0.7% |
+| `speedometer-natemu`, score (higher is better, median of 3) | 3.523 | 3.549 | +0.8% |
+| `desktop-kde-browser`, Speedometer in Chromium (higher is better) | 4.48 | 4.84 | +8.1% |
+| `desktop-kde-browser`, the boot | 225.4 | 220.9 | -2.0% |
+| `desktop-kde`, the boot | 138.4 | 137.9 | -0.4% |
+| second pair, 14:23-14:25: `guest-hackbench32-int80` | 25.848 | 26.831 | +3.8% |
+| second pair: `guest-mem` | 6.547 | 6.640 | +1.4% |
+
+`guest-7zip` and `guest-locks` at 1 vCPU move by about their run-to-run spread (stage 2's A/B: -1.7% and +1.9% on the
+same code path; locks at 4 vCPUs swings both ways by 10%). `guest-hackbench32-int80` read +2.1% (superseded A/B), +0.3%
+and +3.8%; `guest-mem` +1.5%, +0.8% and +1.4%. One round of diagnosis, the profile cases at the tip (81b68e2e) and the
+base, Mac mini M4, 14:49-14:54:
+
+- `guest-hackbench32-int80-profile`: the tip ran 23.93 s, the base 25.73 s; busy 50.1 against 53.3 vCPU-s, no bucket
+  larger at the tip beyond 0.2 vCPU-s (`abort` 5.37 against 5.18, `tlb` 0.073 against 0.052; the code TLB is saved
+  55,602 times and restored 2,196, 12,293 entries: nothing to gain, nothing to pay). The timing case's loss is not in
+  natemu's work; its spread on the mini is about 4% (stage 2's hackbench at 1 vCPU, the same evening).
+- `guest-mem-profile`, two pairs: busy 15.19 against 14.81 vCPU-s, then 14.96 against 14.81, with `shadow` + `abort`
+  3.49 against 3.17, then 3.36 against 3.21, the event counts level; `k1.page_fault_us` 205 against 160 ms. The same
+  session with one slot (`NATEMU_PCID_SLOTS=1`, the tip): `guest-mem` 6.456 s, the tip 6.528, the base 6.375; busy
+  14.74. So about 1% of `guest-mem` is the slots' shadow work (each event a little dearer, none more often: a
+  sub-pool per slot touches more memory than the one hot pool prefix a single slot reuses), not the code TLB (`tlb`
+  +4 ms). No cheap rule removes it; left as a lead (a shared free list of table pages).
+
+## PTI's cost (Mac mini M4, the same session)
+
+The four PTI cases (the kernel's default mitigations and `pti=on`; `speedometer-natemu-pti` one boot; each confirms
+"Mitigation: PTI" for Meltdown) against their `mitigations=off` twins above, at the base (no PCID presented: every
+system call's two CR3 loads flush) and at the tip (PCID: they keep both copies' shadows and code TLBs).
+
+| Case | off, tip | PTI, base | PTI, tip | PTI's cost, base | PTI's cost, tip |
+|---|---:|---:|---:|---:|---:|
+| `hackbench` (s) | 11.18 | 620.2 | 561.8 | 56x | 50x |
+| `build` (s) | 6.36 | 20.54 | 16.60 | 3.2x | 2.6x |
+| `mem` (s) | 6.53 | 113.3 | 109.6 | 17x | 17x |
+| Speedometer (score, higher is better) | 3.55 | 1.28 | 2.04 | -64% | -42% |
+
+PCID halves Speedometer's loss to PTI and takes a fifth off the build's, little of hackbench's and mem's. Where a PTI
+system call's time goes, `guest-hackbench-pti-profile` (the tip 81b68e2e, Mac mini M4; 616 s, 64.8M CR3 loads, 63.4M of
+them restoring the PCID's slot, h 0.98): `guest` 389 vCPU-s, `miss` + `lookup` 256, `shadow` + `abort` 379, `tlb` 85,
+`link` 67. Per CR3 load: 3.9 us of dispatcher misses (2.12G listed L1 entries emptied, 33 a load, and as many
+dispatcher misses: the user L1 tables are not per slot), 5.9 us of shadow faults (with PTI Linux maps its own image
+non-global: the kept half's non-global shadows, listed or past the list a full reset, go at every load and fault back
+in), 1.3 us for the switch itself (the code TLB's save and restore, 3 entries a load). The two not built pieces of the
+design are what is left: user L1 tables per slot (design 2.4) and the kept half per slot for PTI guests (pcid-plan
+3.6's split by top-level entry).
 
 ## Not built
 

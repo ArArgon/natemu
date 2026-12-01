@@ -195,8 +195,8 @@ Each running VM needs its own host ports. The full rules, UDP limits and file-co
 ## Performance and CPU vulnerability mitigations
 
 Linux protects itself from the Meltdown CPU flaw by switching page tables on every system call and interrupt (PTI).
-natemu has no fast path for that yet, so with a default kernel command line a busy Debian guest runs more than twice as
-slowly ([numbers](docs/benchmarks.md#cpu-vulnerability-mitigations)). Two ways to avoid it:
+Those switches are still slow under natemu, so with a default kernel command line a busy Debian guest runs more than
+twice as slowly ([numbers](docs/benchmarks.md#cpu-vulnerability-mitigations)). Two ways to avoid it:
 
 - **`--speculation-barriers` (recommended).** natemu protects guest memory itself, tells the guest its CPU is not
   affected, and Linux skips PTI. All other protections stay on. natemu refuses this option on a Mac that lacks the CPU
