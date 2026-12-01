@@ -3046,6 +3046,14 @@ fn forward(stub: u64, live: &Block) {
         control().unified.forward_none[0] += 1;
         return;
     }
+    // (Out of reach first: the checked word is no direct link, and needs neither the limits nor the peers' sync, as a
+    // checked link does not in [`link`].)
+    let reach = crate::cache_s1::branch_in_reach(stub, to);
+    let Some(b) = reach else {
+        control().unified.forward_none[4] += 1;
+        check_stub(dead, stub);
+        return;
+    };
     // (As [`link`]: counted before the limits are read.)
     unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).direct_links) }.fetch_add(1, SeqCst);
     if armed_count().load(SeqCst) != 0 || if pic { any_limit() } else { limited(live.rip, live.guest_bytes) } {
@@ -3059,11 +3067,6 @@ fn forward(stub: u64, live: &Block) {
         return;
     }
     const NOP: u32 = 0xd503_201f;
-    let Some(b) = crate::cache_s1::branch_in_reach(stub, to) else {
-        control().unified.forward_none[4] += 1;
-        check_stub(dead, stub);
-        return;
-    };
     let made = word(stub) == NOP && patch(stub, NOP, b);
     let u = &mut control().unified;
     if made {
@@ -3083,7 +3086,12 @@ fn forward(stub: u64, live: &Block) {
 /// vCPU's L1 only what the resident filled for it there, and misses to the same resident path otherwise. Both words
 /// are `b` (`patchable`), written once by [`patch`]; dead by generation is for good, so the stub is never entered for
 /// its own block again. A stub that a REP self-exit links reached the resident by `GUARD_MISS`'s miss already, which
-/// does not see the self-exit either.
+/// does not see the self-exit either. Neither the limits nor the peers' sync are asked ([`forward`]): the word is no
+/// direct link, and the slot it reaches is the head's, synchronized since the start.
+///
+/// Not a hang: a peer whose L1 still holds `dead`'s entry (the kill drains it at the kick it sends, which takes a
+/// moment to land) may go round slot -> its L1 entry -> the dead stub's guard miss -> slot for as long as that kick
+/// takes, microseconds; the kick stops it, its resident drains the entry, and the next pass misses to the resident.
 fn check_stub(dead: &Block, stub: u64) {
     let at = stub + if dead.flags & PIC != 0 { 60 } else { 56 };
     let k = vm_slot(dead.context);
