@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""I6b checks: PCMPxSTRx and the x87 transcendental, remainder, scale and extract forms, run by the resident through `svc`
-(boot-features plan, chunk I6b).
+"""I6b checks: PCMPxSTRx (inline in the block; the resident's `svc #STRING` under NATEMU_INLINE_STRING=off) and the x87
+transcendental, remainder, scale and extract forms, run by the resident through `svc` (boot-features plan, chunk I6b).
 
     tests/faults/run_i6b.py corpus --fexc FEXC --out DIR PROGRAMS.json EXPECTED.json [--max-block N]
     tests/faults/run_i6b.py cases --fexc FEXC --out DIR [--max-block N] [--only TEXT]
@@ -15,7 +15,9 @@ FSINCOS raise no flag): the C2 out-of-range rule at and around 2^63, FPREM/FPREM
 underflow and overflow for every form with the masked responses, the exception word (IE ZE OE UE PE), invalid operands, and
 for PCMPxSTRx the memory faults (#PF not present and crossing, #GP/#SS non-canonical, no alignment fault), each with the state
 at the fault equal to the state before the instruction; and `helper-counts` (trip-cost plan step 0): under the `perf` resident, the
-helper entries counted by kind (`x87`, `string`) equal the FSINs and PCMPISTRIs a program ran.
+helper entries counted by kind (`x87`, `string`) equal the FSINs and PCMPISTRIs a program ran (no string entry inline); and
+`string-forms`: every imm8 of seven PCMPxSTRx forms (legacy and VEX, implicit and explicit, 32- and 64-bit lengths) on edge
+inputs, inline and through `svc #STRING`, the two equal and equal to the SDM model.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import argparse, json, pathlib, struct, subprocess, sys
@@ -291,23 +293,142 @@ HELPER_COUNTS = {'x87': 37, 'string': 23}   # distinct, so a swap or a merge of 
 def helper_counts(a, host):
     """Trip-cost plan step 0 (docs/restructure/trip-cost-plan.md, T11): under the `perf` resident, the `helper` bucket's
     entries split by kind (K1 `systems.from`'s `x87` and `string`) count exactly the FSINs and PCMPISTRIs the program ran,
-    each in a loop of its own (the counter in R8: PCMPISTRI writes ECX)."""
-    import run_k1
+    each in a loop of its own (the counter in R8: PCMPISTRI writes ECX). PCMPISTRI is inline by default (no entry); with
+    NATEMU_INLINE_STRING=off each is the resident's `svc #STRING`, counted."""
+    import os, run_k1
     runtime = run_k1.perf_runtime(argparse.Namespace(perf_runtime=None))
     lines = ['fninit', f'mov r8d, {HELPER_COUNTS["x87"]}', '1:', 'fld1', 'fsin', 'fstp st(0)', 'dec r8d', 'jnz 1b',
              'movdqu xmm1, xmmword ptr [rdi]', 'movdqu xmm2, xmmword ptr [rdi + 16]',
              f'mov r8d, {HELPER_COUNTS["string"]}', '2:', 'pcmpistri xmm1, xmm2, 0x0c', 'dec r8d', 'jnz 2b']   # (the program ends where its code does)
     code = ref.assemble('\n'.join(lines))
-    work = a.out / 'work' / 'helper-counts'; work.mkdir(parents=True, exist_ok=True)
-    text, _ = f6.description({'setup': [], 'cpl': 0}, code)
-    (work / 'program.txt').write_text(text)
-    run = subprocess.run([host, runtime, 'run-program', a.fexc, work / 'program.txt', work] + ([str(a.max_block)] if a.max_block else []) +
-                         vm1.CODE_SHAPE, capture_output=True, text=True)
-    if run.returncode: return [f'driver: {run.stderr.strip()[-300:]}']
-    vm = json.loads(run.stdout)
-    if vm['stop'] != 'reached': return [f"stopped {vm['stop']} {vm['reason']} at {vm['rip']}"]
-    got = vm['stats']['k1']['systems']['from']
-    return [f'helper entries {k} {got.get(k, 0)}, want {n} (K1 systems.from {got})' for k, n in HELPER_COUNTS.items() if got.get(k, 0) != n]
+    problems = []
+    for mode, want in (('on', {**HELPER_COUNTS, 'string': 0}), ('off', HELPER_COUNTS)):
+        work = a.out / 'work' / f'helper-counts-{mode}'; work.mkdir(parents=True, exist_ok=True)
+        text, _ = f6.description({'setup': [], 'cpl': 0}, code)
+        (work / 'program.txt').write_text(text)
+        run = subprocess.run([host, runtime, 'run-program', a.fexc, work / 'program.txt', work] + ([str(a.max_block)] if a.max_block else []) +
+                             vm1.CODE_SHAPE, capture_output=True, text=True, env={**os.environ, 'NATEMU_INLINE_STRING': mode})
+        if run.returncode: problems.append(f'{mode}: driver: {run.stderr.strip()[-300:]}'); continue
+        vm = json.loads(run.stdout)
+        if vm['stop'] != 'reached': problems.append(f"{mode}: stopped {vm['stop']} {vm['reason']} at {vm['rip']}"); continue
+        got = vm['stats']['k1']['systems']['from']
+        problems += [f'inline {mode}: helper entries {k} {got.get(k, 0)}, want {n} (K1 systems.from {got})' for k, n in want.items() if got.get(k, 0) != n]
+    return problems
+
+
+# string-forms: every imm8 of seven forms on edge inputs, inline (fexc's default) and through the resident's `svc #STRING`
+# (NATEMU_INLINE_STRING=off: fexc --string-svc, the oracle); per site a hash of what the instruction wrote and of its
+# inputs after it (unchanged), equal in both runs and to the SDM model's.
+STRING_FORMS = [   # (name, instruction with imm8 0, explicit, wide: REX.W/VEX.W, writes ECX, VEX)
+    ('pcmpistrm', 'pcmpistrm xmm1, xmm2, 0', False, False, False, False),
+    ('pcmpistri', 'pcmpistri xmm1, xmmword ptr [rsi + 16], 0', False, False, True, False),
+    ('pcmpestrm', 'pcmpestrm xmm1, xmm2, 0', True, False, False, False),
+    ('pcmpestri', 'pcmpestri xmm1, xmmword ptr [rsi + 16], 0', True, False, True, False),
+    ('pcmpestrm-w', 'pcmpestrm xmm1, xmm2, 0', True, True, False, False),
+    ('vpcmpistri', 'vpcmpistri xmm1, xmm2, 0', False, False, True, True),
+    ('vpcmpestrm-w', 'vpcmpestrm xmm1, xmmword ptr [rsi + 16], 0', True, True, False, True),
+]
+STRING_INPUTS, STRING_RESULTS = D + 0x400, D + 0x1000
+
+
+def string_inputs():
+    """(lhs, rhs, rax, rdx): empty and full strings, zero elements at the ends, bytes that are zero inside nonzero words,
+    signed and unsigned extremes, range pairs with a dangling element, a prefix running off the vector's end; lengths
+    zero, saturating, negative, at INT_MIN, and with upper bits only REX.W/VEX.W reads."""
+    b = lambda t: (t.encode('latin-1') if isinstance(t, str) else bytes(t)).ljust(16, b'\0')[:16]
+    full = bytes(range(0x41, 0x51))
+    vecs = [
+        (b(''), b('')), (b(''), full), (full, b('')), (full, full), (full, full[::-1]),
+        (b('abc'), b('xyzb')), (b('b'), b('abcabcabcabcabcb')), (b('az'), b('Mz{a`AZ09~')),
+        (b('a\0z'), b('abz')), (b('AZaz0'), b('hello, World 42!')),
+        (b([0x80, 0x7f, 0xff, 0x01]), b([0x7f, 0x80, 0x01, 0xff, 0x00, 0x80])),
+        (b([0x00, 0x80, 0xff, 0x7f, 0x01, 0x80, 0xff, 0x7f]), b([0x00, 0x80, 0x01, 0x80, 0xff, 0x7f, 0xfe, 0x7f, 0x00, 0x80])),
+        (b('abcd'), b('xxxxxxxxxxxxxxab')), (b('abcd'), b('xxxxxxxxxxxxabcd')), (b('xab'), b('xabxabxa')),
+        (b('abcdefghijklmno'), b('abcdefghijklmno')), (b('abcdefghijklmnop'), b('bcdefghijklmnop')),
+        (b([1, 0, 2, 0, 3, 0]), b([1, 1, 2, 0, 3, 0, 0, 1])), (b([0, 1, 0, 2]), b([0, 1, 0, 2, 0, 3])),
+        (b('ab' * 8), b('ba' * 8)), (b('a'), b('a')), (b('aaaa'), b('aaaaaaaaaaaaaaaa')),
+        (bytes(range(0xf0, 0x100)), bytes(range(0xff, 0xef, -1))), (b('zz'), b('z')),
+    ]
+    lens = [(0, 0), (16, 16), (17, 2**64 - 17), (2**64 - 1, 5), (8, 9), (15, 16), (2**64 - 2**31, 2**31 - 1),
+            (2**32 + 3, 2**63), (100, 2**64 - 100), (3, 0), (0, 3), (7, 8), (2**63 + 2**31 + 5, 2**32 + 2**31),
+            (2**64 - 8, 2**64 - 9), (4, 16), (16, 4), (1, 1), (2, 12), (9, 9), (2**64 - 16, 16), (5, 2**64 - 3),
+            (12, 2), (6, 7), (2**32, 1)]
+    return [(l, r) + lens[i % len(lens)] for i, (l, r) in enumerate(vecs)]
+
+
+def string_program(form):
+    name, text, explicit, wide, index, vex = form
+    code = bytearray(ref.assemble(text))
+    if wide and vex: code[2] |= 0x80
+    elif wide: code[1:1] = b'\x48'
+    k = len(string_inputs())
+    lines = []
+    for imm in range(256):
+        code[-1] = imm
+        lines += [f'mov esi, {STRING_INPUTS:#x}', f'mov r9d, {k}', 'xor r10d, r10d', '1:',
+                  'movdqu xmm1, xmmword ptr [rsi]', 'movdqu xmm2, xmmword ptr [rsi + 16]', 'mov rax, qword ptr [rsi + 32]',
+                  'mov rdx, qword ptr [rsi + 40]', '.byte ' + ', '.join(f'{c:#x}' for c in code), 'mov r11, rax', 'lahf', 'seto al',
+                  'movzx eax, ax', 'rol r10, 5', 'xor r10, rax']
+        if index: lines += ['rol r10, 5', 'xor r10, rcx']
+        else:
+            lines += ['movq rbx, xmm0', 'rol r10, 5', 'xor r10, rbx', 'pextrq rbx, xmm0, 1', 'rol r10, 5', 'xor r10, rbx']
+            if vex: lines += ['vextractf128 xmm3, ymm0, 1', 'movq rbx, xmm3', 'rol r10, 5', 'xor r10, rbx', 'pextrq rbx, xmm3, 1',
+                              'rol r10, 5', 'xor r10, rbx']
+        lines += ['rol r10, 5', 'xor r10, r11', 'rol r10, 5', 'xor r10, rdx']   # the inputs unchanged: RAX, RDX, XMM1, XMM2
+        for x in ('xmm1', 'xmm2'): lines += [f'movq rbx, {x}', 'rol r10, 5', 'xor r10, rbx', f'pextrq rbx, {x}, 1', 'rol r10, 5', 'xor r10, rbx']
+        lines += ['add rsi, 48', 'dec r9d', 'jnz 1b', f'mov qword ptr [{STRING_RESULTS + 8 * imm:#x}], r10']
+    return ref.assemble('\n'.join(lines))
+
+
+def string_want(form, imm):
+    """The SDM model's hash of one site (string_program's)."""
+    name, text, explicit, wide, index, vex = form
+    rol = lambda x: (x << 5 | x >> 59) & (2**64 - 1)
+    h = 0
+    for lhs, rhs, rax, rdx in string_inputs():
+        res, cf, zf, sf, of = sdm_pcmp(lhs, rhs, imm, rax, rdx, explicit, wide)
+        n = 8 if imm & 1 else 16
+        h = rol(h) ^ ((sf << 7 | zf << 6 | 1 << 1 | cf) << 8 | of)   # LAHF (AF = PF = 0), SETO
+        if index:
+            h = rol(h) ^ ((res.bit_length() - 1 if imm & 0x40 else (res & -res).bit_length() - 1) if res else n)
+        else:
+            w = 16 // n
+            m = sum(((1 << 8 * w) - 1) << 8 * w * j for j in range(n) if res >> j & 1) if imm & 0x40 else res
+            h = rol(rol(h) ^ (m & (2**64 - 1))) ^ (m >> 64)
+            if vex: h = rol(rol(h))   # the upper half zeroed
+        h = rol(rol(h) ^ rax) ^ rdx
+        for v in (lhs, rhs): h = rol(rol(h) ^ int.from_bytes(v[:8], 'little')) ^ int.from_bytes(v[8:], 'little')
+    return h
+
+
+def string_forms(a, host, runtime):
+    import os
+    problems = []
+    data = b''.join(l + r + rax.to_bytes(8, 'little') + rdx.to_bytes(8, 'little') for l, r, rax, rdx in string_inputs())
+    for form in STRING_FORMS:
+        code = string_program(form)
+        got = {}
+        for mode in ('on', 'off'):
+            work = a.out / 'work' / f'string-forms-{form[0]}-{mode}'; work.mkdir(parents=True, exist_ok=True)
+            setup = (['xcr0 7'] if form[5] else []) + [f'memory {STRING_INPUTS:#x} {data.hex()}']
+            text, _ = f6.description({'setup': setup, 'cpl': 3}, code)
+            (work / 'program.txt').write_text(text)
+            run = subprocess.run([host, runtime, 'run-program', a.fexc, work / 'program.txt', work] + ([str(a.max_block)] if a.max_block else []) +
+                                 vm1.CODE_SHAPE, capture_output=True, text=True, env={**os.environ, 'NATEMU_INLINE_STRING': mode})
+            if run.returncode:
+                problems.append(f'{form[0]} {mode}: driver: {run.stderr.strip()[-300:]}'); break
+            vm = json.loads(run.stdout)
+            if vm['stop'] != 'reached':
+                problems.append(f"{form[0]} {mode}: stopped {vm['stop']} {vm['reason']} at {vm['rip']}"); break
+            mem = bytes.fromhex(vm['memory'][0]['data'])
+            o = STRING_RESULTS - D
+            got[mode] = [int.from_bytes(mem[o + 8 * i:o + 8 * i + 8], 'little') for i in range(256)]
+        if len(got) < 2: continue
+        for imm in range(256):
+            want = string_want(form, imm)
+            if got['on'][imm] != got['off'][imm] or got['on'][imm] != want:
+                problems.append(f"{form[0]} imm {imm:#04x}: inline {got['on'][imm]:#x}, svc #STRING {got['off'][imm]:#x}, SDM {want:#x}")
+    return problems
 
 
 def cases(a, host, runtime):
@@ -317,6 +438,11 @@ def cases(a, host, runtime):
         bad += bool(problems)
         results.append({'name': 'helper-counts', 'ok': not problems, 'problems': problems})
         if problems: print('FAIL helper-counts', '; '.join(problems)[:400])
+    if not a.only or a.only in 'string-forms':
+        problems = string_forms(a, host, runtime)
+        bad += bool(problems)
+        results.append({'name': 'string-forms', 'ok': not problems, 'problems': problems})
+        if problems: print('FAIL string-forms', len(problems), '; '.join(problems[:8])[:1200])
     for c in cases_list():
         if a.only and a.only not in c['name']: continue
         code, labels = ref.assemble('\n'.join(f'{l}\nl{i}:' if not l.endswith(':') else l for i, l in enumerate(c['lines'])), labels=True)

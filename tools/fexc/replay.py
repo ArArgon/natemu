@@ -308,6 +308,21 @@ def only_inline_gather(old, new, answer_without):
     return None if only_probes(old, without) is None else 'differs without the inline gathers too'
 
 
+SVC_STRING = 0xd400_0001 | 6 << 5   # `svc #STRING` (fexc_hook.h FEXC_SVC_STRING; crates/host admission's SVC_STRING)
+
+
+def only_inline_string(old, new, answer_without):
+    """Inline PCMPxSTRx (fexc_sites.inc FexcStringSvc): an intended change of 64-bit output, bounded here. None when OLD's
+    reply holds `svc #STRING`, NEW's none, and NEW's reply to the same request with `--string-svc` (each PCMPxSTRx the
+    resident's, as before) is OLD's, or differs from it only as only_probes allows; else what differs. So every other word
+    of the reply is OLD's."""
+    words = lambda r: (lambda p: {struct.unpack_from('<I', p[3], o)[0] for o in range(0, len(p[3]) - 3, 4)} if p else set())(parse(r))
+    if SVC_STRING not in words(old) or SVC_STRING in words(new): return 'not an inline string compare'
+    without = answer_without()
+    if without == old: return None
+    return None if only_probes(old, without) is None else 'differs with --string-svc too'
+
+
 def only_bulk_read(old, new):
     """Bulk REP plan (section 14): NEW reads `--bulk` for every REP MOVSB/MOVSQ it decodes (a request without the flag: a
     step, alignment gating; or with it, for an instruction decoded past the block's final end), so its args_read may also
@@ -448,7 +463,7 @@ def main():
     stream = a.stream or record(a)
     old, new = serve(a.old), serve(a.fexc)
     old32 = serve(a.old32) if a.old32 else None
-    n = differ = n32 = probes = movs = gathers = 0
+    n = differ = n32 = probes = movs = gathers = strings = 0
     same32 = moves32 = differ32 = uncaught = 0
     size32 = [0, 0]   # the 32-bit replies' code bytes, OLD32's and NEW's
     code_size = lambda r: (lambda p: len(p[3]) if p else 0)(parse(r))
@@ -486,6 +501,9 @@ def main():
             if ro != rn and b'--bulk\0' in args and only_inline_gather(ro, rn, lambda: answer(new, with_arg(rec, b'--no-inline-gather\0'))) is None:
                 gathers += 1
                 continue
+            if ro != rn and only_inline_string(ro, rn, lambda: answer(new, with_arg(rec, b'--string-svc\0'))) is None:
+                strings += 1
+                continue
             if ro != rn and (why := only_probes(ro, rn)) is not None:
                 differ += 1
                 if differ <= 5:
@@ -498,7 +516,8 @@ def main():
     print(f'replay: {n} requests ({stream.stat().st_size >> 20} MiB), {differ} differences' +
           (f'; {probes} more replies differ only by split stubs that probe (M2 task 4: only_probes)' if probes else '') +
           (f'; {movs} more differ only by bulk REP MOVS (only_bulk_movs, only_bulk_read)' if movs else '') +
-          (f'; {gathers} more differ only by inline gathers (only_inline_gather)' if gathers else '') + (' (OLD is NEW: the self-check only)' if same else '') +
+          (f'; {gathers} more differ only by inline gathers (only_inline_gather)' if gathers else '') +
+          (f'; {strings} more differ only by inline string compares (only_inline_string)' if strings else '') + (' (OLD is NEW: the self-check only)' if same else '') +
           (f'; {n32} of them for 32-bit code, answered by NEW only (none compared: --old32 compares them)' if n32 and not old32 else ''))
     if old32:
         growth = 100 * (size32[1] - size32[0]) / max(size32[0], 1)

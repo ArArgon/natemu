@@ -434,28 +434,207 @@ DEF_OP(FexcX87Svc) {
   movz(ARMEmitter::Size::i32Bit, TMP1, Op->Function);
   svc(FEXC_SVC_X87);
 }
-// I6b (I5c): PCMPxSTRx's intermediate result (FEX's VPCMPISTRX/VPCMPESTRX, a host helper otherwise) by the resident: v0 = xmm1,
-// v1 = xmm2/m128 (FEX's VTMP1/VTMP2), x1 = RAX, x2 = RDX for the explicit forms, then `movz w0, #control; svc #STRING` with
-// control = imm8 | REX.W << 8 (FEX's own bit 8) | explicit << 9; w0 out (IntRes2 and the flags in bits 31:28, as FEX's helper).
-// The resident changes only x0; temporaries x0-x2 and v0/v1 hold no allocated value.
+// I6b (I5c): PCMPxSTRx's intermediate result (FEX's VPCMPISTRX/VPCMPESTRX, a host helper otherwise): w = IntRes2 (bits 15:0)
+// with SF ZF CF OF in bits 31:28, as FEX's helper and the resident's `natemu_abi::strings::pcmpstr` (the oracle).
+// Inline (the default): specialized on the control word (imm8 | REX.W << 8, FEX's own bit 8; imm8 bits 7:6 only select the
+// output form, which FEX's IR derives from w). Temporaries only: x0-x3 (TMP1-4), v0/v1 (VTMP1/2), the destination once the
+// lengths are read; LHS/RHS/RAX/RDX are read. Forward branches only. NZCV is clobbered (cmp/csel), unlike the trip, and the op
+// is not ImplicitFlagClobber: the instruction starts with the guest flags flushed (FEX's flush at every instruction), reads
+// none of them, and replaces all four after this op (SetNZCV); its one access, the m128 load, and its site come before it,
+// so no site sees NZCV written. Lane masks: a compare's lanes narrowed by `shrn #4` to 4 bits per byte lane or 8 per word lane of
+// a 64-bit GPR, compacted to one bit per lane last.
+// --string-svc (tests: the resident as the oracle, NATEMU_INLINE_STRING=off): v0 = xmm1, v1 = xmm2/m128, x1 = RAX, x2 = RDX
+// for the explicit forms, then `movz w0, #control | explicit << 9; svc #STRING`; w0 out. The resident changes only x0.
 void Arm64JITCore::FexcStringSvc(const IR::IROp_Header* IROp, IR::Ref Node) {
+  using Sz = ARMEmitter::Size;
+  using Sub = ARMEmitter::SubRegSize;
+  using Cond = ARMEmitter::Condition;
+  using Shift = ARMEmitter::ShiftType;
+  const bool Explicit = IROp->Op == IR::OP_VPCMPESTRX;
   uint32_t Control;
-  if (IROp->Op == IR::OP_VPCMPESTRX) {
+  ARMEmitter::VRegister LHS = VTMP1, RHS = VTMP1;
+  ARMEmitter::Register RAX = TMP1, RDX = TMP1;
+  if (Explicit) {
     const auto Op = IROp->C<IR::IROp_VPCMPESTRX>();
-    mov(VTMP1.Q(), GetVReg(Op->LHS).Q());
-    mov(VTMP2.Q(), GetVReg(Op->RHS).Q());
-    mov(TMP2, GetReg(Op->RAX).X());
-    mov(TMP3, GetReg(Op->RDX).X());
-    Control = uint32_t(Op->Control) | 1u << 9;
+    LHS = GetVReg(Op->LHS); RHS = GetVReg(Op->RHS); RAX = GetReg(Op->RAX); RDX = GetReg(Op->RDX);
+    Control = Op->Control;
   } else {
     const auto Op = IROp->C<IR::IROp_VPCMPISTRX>();
-    mov(VTMP1.Q(), GetVReg(Op->LHS).Q());
-    mov(VTMP2.Q(), GetVReg(Op->RHS).Q());
+    LHS = GetVReg(Op->LHS); RHS = GetVReg(Op->RHS);
     Control = Op->Control;
   }
-  movz(ARMEmitter::Size::i32Bit, TMP1, Control);
-  svc(FEXC_SVC_STRING);
-  mov(GetReg(Node).W(), TMP1.W());
+  const auto Dst = GetReg(Node);
+  if (fexc_string_svc) {
+    mov(VTMP1.Q(), LHS.Q());
+    mov(VTMP2.Q(), RHS.Q());
+    if (Explicit) { mov(TMP2, RAX.X()); mov(TMP3, RDX.X()); }
+    movz(Sz::i32Bit, TMP1, Control | uint32_t(Explicit) << 9);
+    svc(FEXC_SVC_STRING);
+    mov(Dst.W(), TMP1.W());
+    return;
+  }
+  const bool Words = Control & 1, Signed = Control & 2, Wide = Control & 1u << 8;
+  const uint32_t Agg = Control >> 2 & 3, Pol = Control >> 4 & 3;
+  const Sub E = Words ? Sub::i16Bit : Sub::i8Bit;
+  const uint32_t N = Words ? 8 : 16, W = Words ? 8 : 4;   // lanes; bits per lane in a lane mask
+  const uint32_t All = (1u << N) - 1;
+  const auto L1 = TMP2, L2 = TMP3, R = TMP1, T = TMP4;   // the lengths, the result, a temporary
+  // A compare's lanes (all ones or zero) to a lane mask in Out (clobbers V).
+  const auto LaneMask = [&](ARMEmitter::VRegister V, ARMEmitter::Register Out) {
+    shrn(Sub::i8Bit, V.D(), V.D(), 4);
+    fmov(Sz::i64Bit, Out, V.D());
+  };
+  // A lane mask to one bit per lane (bits N-1:0), in place.
+  const auto Compact = [&](ARMEmitter::Register X) {
+    if (Words) {
+      and_(Sz::i64Bit, X, X, 0x0101010101010101ULL);
+      orr(Sz::i64Bit, X, X, X, Shift::LSR, 7);
+      and_(Sz::i64Bit, X, X, 0x0003000300030003ULL);
+      orr(Sz::i64Bit, X, X, X, Shift::LSR, 14);
+      orr(Sz::i64Bit, X, X, X, Shift::LSR, 28);
+      and_(Sz::i32Bit, X, X, 0xffULL);
+    } else {
+      and_(Sz::i64Bit, X, X, 0x1111111111111111ULL);
+      orr(Sz::i64Bit, X, X, X, Shift::LSR, 3);
+      and_(Sz::i64Bit, X, X, 0x0303030303030303ULL);
+      orr(Sz::i64Bit, X, X, X, Shift::LSR, 6);
+      and_(Sz::i64Bit, X, X, 0x000f000f000f000fULL);
+      orr(Sz::i64Bit, X, X, X, Shift::LSR, 12);
+      orr(Sz::i64Bit, X, X, X, Shift::LSR, 24);
+      and_(Sz::i32Bit, X, X, 0xffffULL);
+    }
+  };
+  // (1 << Len) - 1: the valid elements of a length (at most 16).
+  const auto Valid = [&](ARMEmitter::Register Out, ARMEmitter::Register Len) {
+    movz(Sz::i32Bit, Out, 1);
+    lslv(Sz::i32Bit, Out, Out, Len);
+    sub(Sz::i32Bit, Out, Out, 1);
+  };
+  // The lengths, 0..N: explicit |EAX| / |RAX| (REX.W) saturated to N, implicit the index of the first zero element (N if none).
+  if (Explicit) {
+    const Sz LenSz = Wide ? Sz::i64Bit : Sz::i32Bit;
+    movz(Sz::i32Bit, TMP1, N);
+    for (auto [Len, Reg] : {std::pair {L1, RAX}, std::pair {L2, RDX}}) {
+      cmp(LenSz, Reg, 0);
+      cneg(LenSz, Len, Reg, Cond::CC_MI);
+      cmp(LenSz, Len, TMP1);
+      csel(LenSz, Len, Len, TMP1, Cond::CC_LS);
+    }
+  } else {
+    for (auto [Len, V] : {std::pair {L1, LHS}, std::pair {L2, RHS}}) {
+      cmeq(E, VTMP1.Q(), V.Q());
+      LaneMask(VTMP1, TMP1);
+      rbit(Sz::i64Bit, TMP1, TMP1);
+      clz(Sz::i64Bit, Len, TMP1);
+      lsr(Sz::i64Bit, Len, Len, Words ? 3 : 2);
+    }
+  }
+  // IntRes1 in R (bits N-1:0); Dst and T are free.
+  ARMEmitter::ForwardLabel Done;
+  if (Agg == 0) {   // equal any: RHS[j] (j < len2) equals some LHS[i], i < len1
+    ARMEmitter::ForwardLabel Gathered;
+    movz(Sz::i32Bit, R, 0);
+    (void)cbz(Sz::i32Bit, L1, &Done);
+    dup(E, VTMP1.Q(), LHS.Q(), 0);
+    cmeq(E, VTMP2.Q(), RHS.Q(), VTMP1.Q());
+    for (uint32_t i = 1; i < N; ++i) {
+      cmp(Sz::i32Bit, L1, i);
+      (void)b(Cond::CC_LS, &Gathered);
+      dup(E, VTMP1.Q(), LHS.Q(), i);
+      cmeq(E, VTMP1.Q(), RHS.Q(), VTMP1.Q());
+      orr(VTMP2.Q(), VTMP2.Q(), VTMP1.Q());
+    }
+    (void)Bind(&Gathered);
+    LaneMask(VTMP2, R);
+    Compact(R);
+    Valid(T, L2);
+    and_(Sz::i32Bit, R, R, T);
+  } else if (Agg == 1) {   // ranges: LHS[2k] <= RHS[j] <= LHS[2k + 1] for a complete pair (2k + 1 < len1), j < len2
+    ARMEmitter::ForwardLabel Gathered;
+    lsr(Sz::i32Bit, Dst, L1, 1);
+    movz(Sz::i64Bit, T, 0);
+    (void)cbz(Sz::i32Bit, Dst, &Gathered);
+    for (uint32_t k = 0; k < N / 2; ++k) {
+      if (k) {
+        cmp(Sz::i32Bit, Dst, k);
+        (void)b(Cond::CC_LS, &Gathered);
+      }
+      dup(E, VTMP1.Q(), LHS.Q(), 2 * k);
+      if (Signed) cmge(E, VTMP1.Q(), RHS.Q(), VTMP1.Q()); else cmhs(E, VTMP1.Q(), RHS.Q(), VTMP1.Q());
+      dup(E, VTMP2.Q(), LHS.Q(), 2 * k + 1);
+      if (Signed) cmge(E, VTMP2.Q(), VTMP2.Q(), RHS.Q()); else cmhs(E, VTMP2.Q(), VTMP2.Q(), RHS.Q());
+      and_(VTMP1.Q(), VTMP1.Q(), VTMP2.Q());
+      LaneMask(VTMP1, R);
+      orr(Sz::i64Bit, T, T, R);
+    }
+    (void)Bind(&Gathered);
+    mov(Sz::i64Bit, R, T);
+    Compact(R);
+    Valid(T, L2);
+    and_(Sz::i32Bit, R, R, T);
+  } else if (Agg == 2) {   // equal each: both valid and equal, or both invalid
+    cmeq(E, VTMP1.Q(), LHS.Q(), RHS.Q());
+    LaneMask(VTMP1, R);
+    Compact(R);
+    Valid(T, L1);
+    Valid(Dst, L2);
+    orn(Sz::i32Bit, R, R, T);    // E | !valid1
+    eor(Sz::i32Bit, T, T, Dst);  // exactly one valid
+    bic(Sz::i32Bit, R, R, T);
+    and_(Sz::i32Bit, R, R, uint64_t(All));
+  } else {   // equal ordered: for every i < min(len1, N - j): j + i < len2 and LHS[i] == RHS[j + i]
+    // The equalities as lane masks: lane j of row i is RHS[j + i] (a rotate by i lanes, the lanes past the vector's end
+    // set: not compared). Validity afterwards: the rows are a prefix of len1 and len2 a prefix, so the j + i < len2 of every
+    // row holds when it holds for the last one: j + min(len1, N - j) <= len2, i.e. j <= len2 - len1 or len2 = N.
+    ARMEmitter::ForwardLabel Gathered;
+    movz(Sz::i32Bit, R, All);
+    (void)cbz(Sz::i32Bit, L1, &Done);   // no LHS element: every j matches
+    for (uint32_t i = 0; i < N; ++i) {
+      if (i) {
+        cmp(Sz::i32Bit, L1, i);
+        (void)b(Cond::CC_LS, &Gathered);
+      }
+      dup(E, VTMP1.Q(), LHS.Q(), i);
+      cmeq(E, VTMP1.Q(), RHS.Q(), VTMP1.Q());
+      if (!i) {
+        LaneMask(VTMP1, R);
+      } else {
+        LaneMask(VTMP1, T);
+        orr(Sz::i64Bit, T, T, (1ULL << W * i) - 1);
+        and_(Sz::i64Bit, R, R, T, Shift::ROR, W * i);
+      }
+      (void)cbz(Sz::i64Bit, R, &Gathered);
+    }
+    (void)Bind(&Gathered);
+    Compact(R);
+    subs(Sz::i32Bit, Dst, L2, L1);
+    movz(Sz::i32Bit, T, 2);
+    lslv(Sz::i32Bit, T, T, Dst);
+    sub(Sz::i32Bit, T, T, 1);
+    csel(Sz::i32Bit, T, T, ARMEmitter::Reg::zr, Cond::CC_GE);   // j <= len2 - len1
+    cmp(Sz::i32Bit, L2, N);
+    csinv(Sz::i32Bit, T, T, ARMEmitter::Reg::zr, Cond::CC_NE);  // len2 = N: every j
+    and_(Sz::i32Bit, R, R, T);
+  }
+  (void)Bind(&Done);
+  // IntRes2 by the polarity, then the flags: SF = len1 < N, ZF = len2 < N, CF = IntRes2 != 0, OF = IntRes2[0].
+  if (Pol == 1) {
+    eor(Sz::i32Bit, R, R, uint64_t(All));
+  } else if (Pol == 3) {
+    Valid(T, L2);
+    eor(Sz::i32Bit, R, R, T);
+  }
+  sub(Sz::i32Bit, Dst, L1, N);
+  and_(Sz::i32Bit, Dst, Dst, 0x80000000ULL);
+  sub(Sz::i32Bit, T, L2, N);
+  lsr(Sz::i32Bit, T, T, 31);
+  orr(Sz::i32Bit, Dst, Dst, T, Shift::LSL, 30);
+  cmp(Sz::i32Bit, R, 0);
+  cset(Sz::i32Bit, T, Cond::CC_NE);
+  orr(Sz::i32Bit, Dst, Dst, T, Shift::LSL, 29);
+  and_(Sz::i32Bit, T, R, 1ULL);
+  orr(Sz::i32Bit, Dst, Dst, T, Shift::LSL, 28);
+  orr(Sz::i32Bit, Dst, Dst, R);
 }
 
 void Arm64JITCore::FexcX87End() {
