@@ -495,14 +495,19 @@ def pcide(n, variant, mutate):
         dg = lambda fd, fg, what: (c.value(read(D) + '    mov eax, eax\n', [VAL(v, k) for k in fd], f'D: {what}')
                                    + c.value(read(G) + '    mov eax, eax\n', [VAL(v, k) for k in fg], f'G: {what}'))
         to = lambda fd, fg: pte(p1, 2, FR(v, fd) | LEAF) + pte(h1, 3, FR(v, fg) | 0x63 | GLOBAL)
+        qd = lambda fd, what: c.value(read(D) + '    mov eax, eax\n', [VAL(v, k) for k in fd], f'D: {what}')
         l = U.lab('e')
         r = (f'    mov r12d, 1\n{l}:\n'
              + set_cr3(p4) + cr4_or(PCIDE) + set_cr3(p4 | 1) + dg([FAD], [FG1], 'under PCID 1')
-             + set_cr3(q4 | 2) + set_cr3(p4 | 1 | NOFLUSH) + dg([FAD], [FG1], 'under PCID 1 after Q')
-             + to(FA2D, FG2) + cr4_clear(PCIDE) + dg([FA2D], [FG2], 'new frames after PCIDE 1 to 0')
+             + set_cr3(q4 | 2) + qd([FBD], 'under PCID 2')
+             + set_cr3(p4 | 1 | NOFLUSH) + dg([FAD], [FG1], 'under PCID 1 after Q')
+             + to(FA2D, FG2) + pte(q1, 2, FR(v, FA2D) | LEAF) + cr4_clear(PCIDE) + dg([FA2D], [FG2], 'new frames after PCIDE 1 to 0')
              + set_cr3(p4) + to(FAD, FG1) + cr4_or(PCIDE) + dg([FAD, FA2D], [FG1, FG2], 'old or new after PCIDE 0 to 1')
              # PCID 1's entries all went at PCIDE 1 to 0 and it was not current since: a no-flush load of it walks.
              + set_cr3(p4 | 1 | NOFLUSH) + dg([FAD], [FG1, FG2], 'PCID 1 after PCIDE 1 to 0 and 0 to 1: nothing of before')
+             # So did PCID 2's, which was not current at the change (a waiting slot).
+             + set_cr3(q4 | 2 | NOFLUSH) + qd([FA2D], 'PCID 2 after PCIDE 1 to 0 and 0 to 1: nothing of before')
+             + pte(q1, 2, FR(v, FBD) | LEAF) + set_cr3(p4 | 1)
              + invpcid_all(v) + dg([FAD], [FG1], 'new frames after INVPCID type 2') + cr4_clear(PCIDE)
              + f'    inc r12d\n    cmp r12d, {K + 1}\n    jne {l}\n')
         c.count *= K
