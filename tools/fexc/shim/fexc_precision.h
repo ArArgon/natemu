@@ -7,6 +7,7 @@
 #include <FEXCore/Core/X86Enums.h>
 #include "Interface/IR/RegisterAllocationData.h"
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <initializer_list>
 #include <set>
@@ -18,7 +19,9 @@
 
 namespace FexcPrecision {
 // IR ops that access guest memory and are recorded as sites (PushTwo/PopTwo only arise post-RA, and not under slice1).
-inline bool GuestMemOp(FEXCore::IR::IROps Op) {
+// (The predicates below are asked of every IR op by flag elimination, register allocation and the JIT's hooks: each is answered
+// from one table by op number, OpClasses, built at compile time from these case lists.)
+constexpr bool GuestMemOpCase(FEXCore::IR::IROps Op) {
   using namespace FEXCore::IR;
   switch (Op) {
   case OP_LOADMEM: case OP_LOADMEMTSO: case OP_STOREMEM: case OP_STOREMEMTSO: case OP_LOADMEMPAIR: case OP_STOREMEMPAIR:
@@ -37,7 +40,7 @@ inline bool GuestMemOp(FEXCore::IR::IROps Op) {
 // (`swpal`, `ld<op>al`). After a synchronous abort a load's destination is UNKNOWN (DDI0487 D1.4.1.4), so register
 // allocation never prefers a static register for it (the result reaches the guest register by a move after the site).
 // CAS/CASP are not listed: their compared-and-loaded register is restored on an abort (DDI0487 C6.2 CAS, CASP).
-inline bool LoadsInto(FEXCore::IR::IROps Op) {
+constexpr bool LoadsIntoCase(FEXCore::IR::IROps Op) {
   using namespace FEXCore::IR;
   switch (Op) {
   case OP_LOADMEM: case OP_LOADMEMTSO: case OP_ATOMICSWAP: case OP_ATOMICFETCHADD: case OP_ATOMICFETCHSUB: case OP_ATOMICFETCHAND:
@@ -51,17 +54,32 @@ inline bool LoadsInto(FEXCore::IR::IROps Op) {
 // I5c: the floating-point exception checks (PlaceFPChecks below): a fault point too, and, for register allocation, an access of
 // every static register (no value is coalesced into its static register across one), so at their stub the guest state is the
 // state before the instruction.
-inline bool CheckOp(FEXCore::IR::IROps Op) {
+constexpr bool CheckOpCase(FEXCore::IR::IROps Op) {
   return Op == FEXCore::IR::OP_FEXCSEGMENTBASE || Op == FEXCore::IR::OP_FEXCSIMDCHECK || Op == FEXCore::IR::OP_FEXCX87CHECK || Op == FEXCore::IR::OP_FEXCSIMDCHECKDE ||
          Op == FEXCore::IR::OP_FEXCX87CHECKDE || Op == FEXCore::IR::OP_FEXCFLDCW || Op == FEXCore::IR::OP_FEXCX87TAG || Op == FEXCore::IR::OP_FEXCX87GUESS;   // (FLDCW's stub, the x87 stack check's: M2 task 4)
 }
 // AFP accurate plan, chunk 4: the FMA NaN check is no fault point (the resident resumes after it, no guest exception comes of it), but for
 // register allocation it is as a check: no value is coalesced into its static register across it (the guest register is written only after
 // the check, and the operands it names are still in theirs).
-inline bool StaticBarrier(FEXCore::IR::IROps Op) { return CheckOp(Op) || Op == FEXCore::IR::OP_FEXCFMACHECK; }
-inline bool FaultPoint(FEXCore::IR::IROps Op) {
-  return GuestMemOp(Op) || Op == FEXCore::IR::OP_DIV || Op == FEXCore::IR::OP_UDIV || CheckOp(Op);
+constexpr bool StaticBarrierCase(FEXCore::IR::IROps Op) { return CheckOpCase(Op) || Op == FEXCore::IR::OP_FEXCFMACHECK; }
+constexpr bool FaultPointCase(FEXCore::IR::IROps Op) {
+  return GuestMemOpCase(Op) || Op == FEXCore::IR::OP_DIV || Op == FEXCore::IR::OP_UDIV || CheckOpCase(Op);
 }
+enum : uint8_t { OpGuestMem = 1, OpLoadsInto = 2, OpCheck = 4, OpStaticBarrier = 8, OpFaultPoint = 16 };
+inline constexpr auto OpClasses = [] {
+  std::array<uint8_t, FEXCore::IR::IROps::OP_LAST + 1> T {};
+  for (size_t i = 0; i < T.size(); ++i) {
+    const auto Op = FEXCore::IR::IROps(i);
+    T[i] = (GuestMemOpCase(Op) ? OpGuestMem : 0) | (LoadsIntoCase(Op) ? OpLoadsInto : 0) | (CheckOpCase(Op) ? OpCheck : 0) |
+           (StaticBarrierCase(Op) ? OpStaticBarrier : 0) | (FaultPointCase(Op) ? OpFaultPoint : 0);
+  }
+  return T;
+}();
+inline bool GuestMemOp(FEXCore::IR::IROps Op) { return OpClasses[Op] & OpGuestMem; }
+inline bool LoadsInto(FEXCore::IR::IROps Op) { return OpClasses[Op] & OpLoadsInto; }
+inline bool CheckOp(FEXCore::IR::IROps Op) { return OpClasses[Op] & OpCheck; }
+inline bool StaticBarrier(FEXCore::IR::IROps Op) { return OpClasses[Op] & OpStaticBarrier; }
+inline bool FaultPoint(FEXCore::IR::IROps Op) { return OpClasses[Op] & OpFaultPoint; }
 // Register holding the instruction's incoming NZCV (patch 5): `mrs x25, nzcv` at the instruction start. x25 is FEX's
 // call-return stack pointer, which profile slice1 never uses (exits go through the resident), so the register
 // allocator never hands it out and no other word writes it (admission checks this).
