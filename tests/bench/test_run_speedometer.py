@@ -67,7 +67,7 @@ def args(out, **kw):
     import argparse
     a = dict(emu='natemu', name='sp', kernel=out / 'k', inputs=out / 'in', out=out / 'o', boots=3, iterations=5, vcpus=4, ram=4,
              cap=900, fexc=out / 'fexc', natemu=out / 'natemu', runtime=out / 'rt', perf_log=False, compile_cache='off',
-             compile_cache_mb=8192, natemu_set=[], qemu=None, sample_us=None, mitigations='off')
+             compile_cache_mb=8192, natemu_set=[], qemu=None, sample_us=None, mitigations='off', append='')
     a.update(kw)
     return argparse.Namespace(**a)
 
