@@ -101,7 +101,7 @@ class ControlBits(unittest.TestCase):
         self.assertEqual(P.cr4_valid_mask(), bitset(2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 16, 17, 18, 20))   # PCIDE since PCID stage 1
         self.assertEqual(P.efer_valid_mask(), bitset(0, 8, 10, 11))
         self.assertFalse(P.feature('1.edx.MCE'))
-        for name in ('VME', 'PVI', 'LA57', 'VMXE', 'SMXE', 'PCIDE', 'SMAP', 'PKE', 'CET', 'PKS', 'UINTR', 'KL'):
+        for name in ('VME', 'PVI', 'LA57', 'VMXE', 'SMXE', 'SMAP', 'PKE', 'CET', 'PKS', 'UINTR', 'KL'):
             self.assertFalse(RAW['control']['cr4']['bits'][name]['valid'], name)
 
     def test_xcr0(self):
