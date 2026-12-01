@@ -19,8 +19,14 @@ pub struct Tlb {
     all: [u64; 3],
 }
 impl Maintenance for Tlb {
+    /// Shadow-cost experiment (docs/restructure/shadow-fault-cost.md): no `isb`. A publish makes an empty slot (or a link
+    /// to a zeroed table) valid, which needs no TLB maintenance (an invalid descriptor is never cached); the `dsb ishst`
+    /// completes the store for the walker. Nothing at EL1 translates a guest address through the shadow tables (the
+    /// resident reaches guest memory through its alias, whose tables no install changes), so the only instructions that
+    /// use the new entry are generated code's after the `eret`, a context synchronization event (SCTLR_EL1.EOS, checked at
+    /// start: docs/restructure/isb-eret.md).
     fn publish(&mut self) {
-        unsafe { asm!("dsb ishst", "isb") }
+        unsafe { asm!("dsb ishst") }
     }
     fn invalidate(&mut self, va: u64) {
         // TLBI VAE1 takes VA[55:12] and the ASID. M2 checkpoint C: a user shadow below 4 GiB is also reached through the
