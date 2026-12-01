@@ -10,7 +10,8 @@ memory-type and MISC_ENABLE rules) all come from the profile, so a CR4 bit is va
 advertised (SDM Vol. 3 2.5). 64-bit mode (CS.L = 1, EFER.LMA = 1) is assumed. x2APIC MSR indices (0x800-0x8ff) belong
 to the LAPIC owner and raise ValueError, like the unmodelled 0f 01 forms.
 
-`fault(code, gpr, cpl, cr0, cr4, efer, dr7)` -> (vector, error code) the instruction at the start of `code` raises, or None.
+`fault(code, gpr, cpl, cr0, cr4, efer, dr7, cr3)` -> (vector, error code) the instruction at the start of `code` raises, or
+None (`cr3`, default 0: CR4.PCIDE's rules, SDM Vol.3A 5.5.2 and 5.10.1, read its bits 11:0).
 
 Order of the checks where the SDM lists several without a priority: decode-class #UD first (LOCK, CR1/CR5..7/CR9..15,
 DR8..DR15 through REX.R), then #GP(0) at CPL > 0, then for MOV DR the CR4.DE #UD of DR4/DR5 (the SDM gives no order
@@ -41,7 +42,7 @@ UD, GP, DB = (6, 0), (13, 0), (1, 0)
 _C = PROFILE.d['control']
 CR0 = {n: v['bit'] for n, v in _C['cr0']['bits'].items()}
 CR4_ALL = {n: v['bit'] for n, v in _C['cr4']['bits'].items()}
-# CR4 bits whose CPUID feature the profile advertises (everything else, PCIDE and SMAP included, is reserved).
+# CR4 bits whose CPUID feature the profile advertises (everything else, SMAP included, is reserved).
 CR4_PROFILE = {n: v['bit'] for n, v in _C['cr4']['bits'].items() if v['valid']}
 EFER = {n: v['bit'] for n, v in _C['efer']['bits'].items()}
 MAXPHYADDR = PROFILE.d['identity']['maxphyaddr']
@@ -68,7 +69,7 @@ def dr_write(n, value):
     return value & 0xE00F | 0xFFFF0FF0 if n == 6 else value & 0xFFFF23FF | 0x400
 
 
-def fault(code, gpr, cpl, cr0, cr4, efer, dr7=0x400):
+def fault(code, gpr, cpl, cr0, cr4, efer, dr7=0x400, cr3=0):
     lock, rex, op, modrm = decode(code)
     if lock: return UD                                                   # LOCK on a non-lockable instruction
     if op in (0x20, 0x21, 0x22, 0x23):
@@ -90,11 +91,13 @@ def fault(code, gpr, cpl, cr0, cr4, efer, dr7=0x400):
             if v >> CR0['PG'] & 1 and not v >> CR0['PE'] & 1: return GP
             if v >> CR0['NW'] & 1 and not v >> CR0['CD'] & 1: return GP
             if not v >> CR0['PG'] & 1: return GP                         # clearing PG in 64-bit mode
-        if cr == 3 and v >> MAXPHYADDR: return GP                        # bits 63:MAXPHYADDR (PCIDE = 0: bit 63 too)
+        pcide = cr4 >> CR4_ALL['PCIDE'] & 1
+        if cr == 3 and (v & ~(1 << 63) if pcide else v) >> MAXPHYADDR: return GP   # bits 63:MAXPHYADDR (bit 63 with PCIDE = 0)
         if cr == 8 and v >> 4: return GP                                 # TPR class: bits 63:4 reserved
         if cr == 4:
             if v & ~bits(CR4_PROFILE): return GP
             if (v ^ cr4) & (1 << CR4_ALL['PAE'] | 1 << CR4_ALL['LA57']): return GP   # with EFER.LMA = 1
+            if v >> CR4_ALL['PCIDE'] & 1 and not pcide and cr3 & 0xFFF: return GP   # PCIDE 0 to 1 needs CR3[11:0] = 0
     if op in (0x30, 0x32):
         idx = gpr[1] & 0xFFFFFFFF
         if op == 0x32:

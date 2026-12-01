@@ -16,8 +16,8 @@ def regs(**r):
 
 
 class SystemFaultModel(unittest.TestCase):
-    def check(self, code, want, cpl=0, cr4=CR4, dr7=0x400, **r):
-        self.assertEqual(fault(bytes.fromhex(code), regs(**r), cpl, CR0, cr4, EFER, dr7), want, code)
+    def check(self, code, want, cpl=0, cr4=CR4, dr7=0x400, cr3=0, **r):
+        self.assertEqual(fault(bytes.fromhex(code), regs(**r), cpl, CR0, cr4, EFER, dr7, cr3), want, code)
 
     def test_mov_to_control_registers(self):
         self.check('0f22c0', None, rax=CR0 & ~0x10000)       # mov cr0, rax: WP off
@@ -26,8 +26,14 @@ class SystemFaultModel(unittest.TestCase):
         self.check('0f22c0', GP, rax=CR0 & ~(1 << 31))        # PG cleared in 64-bit mode
         self.check('0f22c0', GP, rax=CR0 | 1 << 29)           # NW without CD
         self.check('0f22e0', None, rax=CR4 | 1 << 20)         # mov cr4, rax: SMEP
-        for bit in (5, 15, 17, 21, 32):                       # PAE cleared; reserved, PCIDE, SMAP, bit 32
+        for bit in (5, 15, 21, 32):                           # PAE cleared; reserved, SMAP, bit 32
             self.check('0f22e0', GP, rax=CR4 ^ 1 << bit)
+        self.check('0f22e0', None, rax=CR4 | 1 << 17)         # PCIDE with CR3[11:0] = 0
+        self.check('0f22e0', GP, rax=CR4 | 1 << 17, cr3=0x1008)   # ... and not
+        self.check('0f22e0', None, rax=CR4, cr4=CR4 | 1 << 17, cr3=0x1008)   # cleared with any
+        self.check('0f22d8', GP, rax=0x1000 | 1 << 63)        # bit 63 with PCIDE = 0
+        self.check('0f22d8', None, rax=0x1000 | 1 << 63, cr4=CR4 | 1 << 17)   # the no-flush bit with PCIDE = 1
+        self.check('0f22d8', GP, rax=0x1000 | 1 << 62, cr4=CR4 | 1 << 17)
         self.check('0f22d8', None, rax=0x1000 | 0xfff)        # mov cr3, rax: low bits
         self.check('0f22d8', GP, rax=1 << 40)
         self.check('0f22d8', GP, cpl=3, rax=0x1000)

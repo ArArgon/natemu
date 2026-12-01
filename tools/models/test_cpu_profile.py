@@ -24,8 +24,8 @@ class Cpuid(unittest.TestCase):
         self.assertEqual(eax, 0x000306C3)                                              # family 6, model 0x3c, stepping 3
         # CPU 16: EDX FPU DE PSE TSC MSR PAE MTRR CX8 APIC(dyn) SEP PGE CMOV PAT PSE36 CLFSH MMX FXSR SSE SSE2; HT conditional
         self.assertEqual(edx, bitset(0, 2, 3, 4, 5, 6, 8, 11, 12, 13, 15, 16, 17, 19, 23, 24, 25, 26) | 1 << 9)
-        # ECX SSE3 PCLMUL SSSE3 FMA CX16 SSE4.1 SSE4.2 x2APIC MOVBE POPCNT AES XSAVE AVX F16C RDRAND hypervisor; OSXSAVE dynamic
-        self.assertEqual(ecx, bitset(0, 1, 9, 12, 13, 19, 20, 21, 22, 23, 25, 26, 28, 29, 30, 31))
+        # ECX SSE3 PCLMUL SSSE3 FMA CX16 PCID SSE4.1 SSE4.2 x2APIC MOVBE POPCNT AES XSAVE AVX F16C RDRAND hypervisor; OSXSAVE dynamic
+        self.assertEqual(ecx, bitset(0, 1, 9, 12, 13, 17, 19, 20, 21, 22, 23, 25, 26, 28, 29, 30, 31))
 
     def test_leaf1_dynamic(self):
         _, ebx, ecx, edx = P.cpuid(1, n=4, vcpu=3, cr4=1 << 18, apic_en=False)
@@ -54,7 +54,7 @@ class Cpuid(unittest.TestCase):
         self.assertEqual(P.cpuid(0xB, 9, vcpu=2), (0, 0, 9, 2))
 
     def test_leaf7_and_extended_state(self):
-        self.assertEqual(P.cpuid(7, 0), (0, bitset(0, 3, 5, 7, 8, 19, 23, 24, 29), bitset(2), bitset(29)))   # FSGSBASE BMI1 AVX2 SMEP BMI2 ADX CLFLUSHOPT CLWB SHA; UMIP; ARCH_CAPABILITIES only
+        self.assertEqual(P.cpuid(7, 0), (0, bitset(0, 3, 5, 7, 8, 10, 19, 23, 24, 29), bitset(2), bitset(29)))   # FSGSBASE BMI1 AVX2 SMEP BMI2 INVPCID ADX CLFLUSHOPT CLWB SHA; UMIP; ARCH_CAPABILITIES only
         self.assertEqual(P.cpuid(7, 1), (0, 0, 0, 0))
         self.assertEqual(P.cpuid(0xD, 0, xcr0=7), (7, 832, 832, 0))
         self.assertEqual(P.cpuid(0xD, 0, xcr0=3)[1], 576)
@@ -98,7 +98,7 @@ class ControlBits(unittest.TestCase):
         self.assertEqual(P.cr0_valid_mask(), bitset(0, 1, 2, 3, 4, 5, 16, 18, 29, 30, 31))
         # plan section 1 CR4 row: DE TSD PSE PAE PGE PCE OSFXSR OSXMMEXCPT FSGSBASE OSXSAVE SMEP; UMIP (November 3); MCE
         # without CPUID.1:EDX.MCE (the recorded deviation, November 22)
-        self.assertEqual(P.cr4_valid_mask(), bitset(2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 16, 18, 20))
+        self.assertEqual(P.cr4_valid_mask(), bitset(2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 16, 17, 18, 20))   # PCIDE since PCID stage 1
         self.assertEqual(P.efer_valid_mask(), bitset(0, 8, 10, 11))
         self.assertFalse(P.feature('1.edx.MCE'))
         for name in ('VME', 'PVI', 'LA57', 'VMXE', 'SMXE', 'PCIDE', 'SMAP', 'PKE', 'CET', 'PKS', 'UINTR', 'KL'):
@@ -432,7 +432,7 @@ class Catalogue(unittest.TestCase):
         self.fires(self.mutate('NX', baseline=1), 'NX', 'baseline')
 
     def test_generated_lists(self):
-        self.assertEqual(P.startup_names(), ['adx', 'aes', 'clflushopt', 'clwb', 'fsgsbase', 'pclmulqdq', 'rdrand', 'rdtscp', 'sha',
+        self.assertEqual(P.startup_names(), ['adx', 'aes', 'clflushopt', 'clwb', 'fsgsbase', 'invpcid', 'pcid', 'pclmulqdq', 'rdrand', 'rdtscp', 'sha',
                                             'smep', 'umip', 'xsavec', 'xsaveopt'])
         self.assertEqual(P.host_required(), ['aes', 'atomics_lse', 'crc32', 'pmull128', 'sha'])     # built features only: not wfxt
         self.assertEqual({f['name'] for f in P.gated('resident')}, set())

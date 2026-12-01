@@ -2540,7 +2540,7 @@ mod tests {
     }
 
     /// PCID stage 1: INVPCID r, m128 (the type register in `reg`, its width in `size`: 64 bits in 64-bit mode whatever
-    /// REX.W, 32 in 32-bit code), any memory operand; LOCK kept for the resident's #UD; FS/GS overrides kept.
+    /// REX.W, 32 in 32-bit code), any memory operand; LOCK and the register form #UD; FS/GS overrides kept.
     #[test]
     fn invpcid_operands() {
         let inv = |reg: u32, size: u32, base: u32, length: u32| System {
@@ -2557,7 +2557,7 @@ mod tests {
             d("646566440f388208"),
             Some(System { segment: SREG_GS as u32, ..inv(9, 8, 0, 8) })
         ); // GS override
-        assert_eq!(d("f0660f388200").map(|s| (s.kind, s.lock)), Some((INVPCID, 1)));
+        assert_eq!(d("f0660f388200").map(|s| s.kind), Some(UD)); // LOCK: iced finds no instruction
         assert_eq!(d("660f3882c0").map(|s| s.kind), Some(UD)); // register form
         assert_eq!(
             super::decode(&[0x66, 0x0f, 0x38, 0x82, 0x03], 32).unwrap().map(|s| (s.kind, s.reg, s.size)),

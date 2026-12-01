@@ -937,7 +937,7 @@ def ref_assemble(text):
 SYS_FAULTS = {
     'cr4-reserved-15': 'mov rax, cr4\n    bts rax, 15\n    mov cr4, rax',
     'cr4-reserved-32': 'mov rax, cr4\n    bts rax, 32\n    mov cr4, rax',
-    'cr4-pcide': 'mov rax, cr4\n    bts rax, 17\n    mov cr4, rax',
+    # (cr4-pcide left with PCID stage 1: PCIDE is valid; its rules are tests/system pcid-arch's.)
     'cr4-smap': 'mov rax, cr4\n    bts rax, 21\n    mov cr4, rax',
     'cr4-pae-clear': 'mov rax, cr4\n    btr rax, 5\n    mov cr4, rax',
     # Profile cases (tools/models/cpu_profile.json via system_fault_model): CR4 bits whose CPUID feature is clear (not UMIP: advertised since 9b845e8, its cases are run_x1.py `umip-*`; not MCE, valid as a recorded deviation: SYS `cr4-mce`), and WRMSR/RDMSR the profile refuses.
