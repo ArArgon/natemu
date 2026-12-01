@@ -2987,9 +2987,17 @@ def main():
                     # PGE on. At max-block 1 the function's second block (`jmp r13`) is entered over the local link from its
                     # first: U3 keeps links in shared code until a flush, where the per-vCPU design suspended them at the
                     # reload and revalidated that block too (2).
-                    reval = c['stats']['k1']['revalidated']
-                    if reval != 1:
-                        problems.append(f'cpu{v} place-global revalidated = {reval}, want 1 (global L1 must survive CR3 switch without refill)')
+                    # U7: a peer whose direct link waits for this vCPU kicks it when it has stayed in generated code too long
+                    # (`synced_kicks`; a loaded Mac deschedules its thread there): it stops at its next block boundary and
+                    # the resident finds the next block in the store, one revalidation more (M2 at load 14-16: cpu1 2, cpu0
+                    # `synced_kicks` 1). Such stops are this vCPU's doorbell stops (the program sends no interrupts): a vCPU
+                    # with none must make exactly 1, one with some at most one more each.
+                    reval, kicked = c['stats']['k1']['revalidated'], c.get('kicks', {}).get('stops', 0)
+                    if not 1 <= reval <= 1 + kicked:
+                        problems.append(f'cpu{v} place-global revalidated = {reval}, want 1 (global L1 must survive CR3 switch without refill)'
+                                        + (f', at most 1 + {kicked} (its stops by peer kicks)' if kicked else ''))
+                    elif kicked:
+                        print(f'k1-place-global@{n}{" (max-block 1)" if extra else ""}: cpu{v} revalidated {reval} with {kicked} stops by peer kicks', flush=True)
                     if extra and c['stats']['k1']['unified']['links_local'] < 1:
                         problems.append(f"cpu{v} place-global local links {c['stats']['k1']['unified']['links_local']}, want at least 1 at max-block 1")
                 for v, c in enumerate(out['cpus'] if out and name == 'pge-slot-ctx' and not os.environ.get('NATEMU_PIC_TEST') else []):

@@ -643,7 +643,16 @@ lh2: pause
     record('store-test-reclaim', probs)
 
     # 9. Windowless DMA near-wrap (`GEN_ROLLED`, `store-gen-rolled-dma`).
+    # The roll's flush request is posted to every vCPU (`FLUSH` in its record word, `store_bump_gen`) besides the
+    # latch. A vCPU that is away then (CPU 1 still in the host for its first compile) catches up with the latch's
+    # barrier when it comes back but keeps its `FLUSH`, and asks a second barrier at its next drain (U7: barrier
+    # (3, 3, [3, 1]), CPU 1 never a peer). Landing after CPU 0's call of the rolled page, that flush took CPU 0's code
+    # mark of it, so the driver waited for `code_marked` until the 10 s watchdog stopped a spinning vCPU (1 run in 12 at
+    # low load, M2 Max). So after its write CPU 0 waits for two of CPU 1's rounds, each a resident trip (CPUID) that
+    # drains its record word, and makes one trip itself: every flush the roll asks for is over before CPU 0 calls the
+    # page again.
     gr_sig0, gr_go0, gr_fn = SYNC_BASE + 0x800, SYNC_BASE + 0x808, 0x120000
+    gr_rounds = SYNC_BASE + 0x810
     gr_col_a, gr_col_b = 0x128000, 0x130000
     gr_fn_bytes = ref.assemble('mov r14d, 0x11111111\nret')
     gr_col_bytes = ref.assemble('ret')
@@ -653,6 +662,9 @@ lh2: pause
         f'mov qword ptr [{gr_sig0:#x}], 1\n'
         f'1: pause\ncmp qword ptr [{gr_go0:#x}], 1\njne 1b\n'
         f'mov dword ptr [{gr_fn + 0x800:#x}], 1\n'  # same page as gr_fn -> GEN_ROLLED-1 -> GEN_ROLLED
+        f'mov rsi, qword ptr [{gr_rounds:#x}]\nadd rsi, 2\n'
+        f'3: pause\ncmp qword ptr [{gr_rounds:#x}], rsi\njb 3b\n'
+        f'xor eax, eax\ncpuid\n'
         f'mov eax, {gr_fn:#x}\ncall rax\nmov r13d, r14d\n'
         f'mov eax, {gr_col_a:#x}\ncall rax\n'     # evict gr_fn from 2-way L1 set so next call hits miss_fast/drain
         f'mov eax, {gr_col_b:#x}\ncall rax\n'
@@ -661,7 +673,8 @@ lh2: pause
         f'mov eax, {gr_fn:#x}\ncall rax\n'
         f'mov qword ptr [{gr_sig0:#x}], 3\n'
     )
-    gr_c1 = ref.assemble(f'1: pause\ncmp qword ptr [{gr_sig0:#x}], 3\njne 1b\n')
+    gr_c1 = ref.assemble(f'1: xor eax, eax\ncpuid\nlock inc qword ptr [{gr_rounds:#x}]\n'
+                         f'cmp qword ptr [{gr_sig0:#x}], 3\njne 1b\n')
     gr_text = (
         f'identity\nregion {SYNC_BASE:#x} 0x4000\nregion {gr_fn:#x} 0x1000\n'
         f'memory {gr_fn:#x} {gr_fn_bytes.hex()}\n'

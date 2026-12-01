@@ -546,9 +546,11 @@ needs = { perf = true }
 argv = ["tests/system/run_s4a.py", "--only", "block-at-oracle", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
+# Its code-exhaust-n4 boots 4 vCPUs: claiming one core let two copies oversubscribe a 4-performance-core M4 and time
+# out (docs/restructure/u7-flakes2.md).
 [suite.cases."shared-flush-store"]
 argv = ["tests/system/run_s4a.py", "--only", "flush-store", "--fexc", "{fexc}", "--out", "{out}"]
-needs = { perf = true }
+needs = { cores = 4, perf = true }
 
 [suite.cases."away-link-check"]
 argv = ["tests/system/run_s4a.py", "--only", "away-link-check", "--fexc", "{fexc}", "--out", "{out}"]
