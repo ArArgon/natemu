@@ -704,12 +704,24 @@ static bool Attempt(Context::ContextImpl* impl, Core::InternalThreadState* threa
       return false;
     }
   }
-  auto DebugData = fextl::make_unique<Core::DebugData>();
+  // One DebugData for every attempt, in a fresh one's state but for its vectors' storage (they grew by doubling every attempt):
+  // the hook copies what it needs, nothing keeps a pointer to it. (Never freed: no destructor runs at exit.)
+  static Core::DebugData& DebugData = *new Core::DebugData();
+  {
+    auto Subblocks = std::move(DebugData.Subblocks);
+    auto GuestOpcodes = std::move(DebugData.GuestOpcodes);
+    auto Prologues = std::move(DebugData.FexcEntryPrologues);
+    DebugData = Core::DebugData();
+    Subblocks.clear(); GuestOpcodes.clear(); Prologues.clear();
+    DebugData.Subblocks = std::move(Subblocks);
+    DebugData.GuestOpcodes = std::move(GuestOpcodes);
+    DebugData.FexcEntryPrologues = std::move(Prologues);
+  }
   const bool TFSet = thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC];
-  auto Code = thread->CPUBackend->CompileCode(rip, Length, TotalInstructions == 1, &*IRView, DebugData.get(), TFSet);
+  auto Code = thread->CPUBackend->CompileCode(rip, Length, TotalInstructions == 1, &*IRView, &DebugData, TFSet);
   if (fexc_compile_hook)
     fexc_compile_hook(thread, FexcCompileInfo {rip, StartAddr, Length, TotalInstructions, TotalInstructionsLength}, Code.BlockBegin,
-                      Code.Size, *DebugData);
+                      Code.Size, DebugData);
   thread->OpDispatcher->DelayedDisownBuffer();
   thread->FrontendDecoder->ValidateDisownedOrFree();
   thread->OpDispatcher->ValidateDisownedOrFree();
