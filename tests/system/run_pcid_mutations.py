@@ -23,19 +23,21 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXEC = 'crates/runtime/src/execution.rs'
 ABI = 'crates/abi/src/execution.rs'
 RULES = 'crates/abi/src/interp/system.rs'
-SOURCES = (EXEC, ABI, RULES)
+SHADOW = 'crates/abi/src/shadow.rs'
+CACHE = 'crates/runtime/src/cache.rs'
+SOURCES = (EXEC, ABI, RULES, SHADOW, CACHE)
 
 # name: ([(file, old, new)], (case, variant) that must go red)
 MUTATIONS = {
     # MOV to CR3 (pcid-flush, pcid-arch)
-    'noflush-keeps': ([(EXEC, '    tlb(s, false); // a load of the same value too\n    let c = cache::control();\n    if c.pcid_seen',
-                        '    if !noflush {\n        tlb(s, false);\n    }\n    let c = cache::control();\n    if c.pcid_seen')],
+    'noflush-keeps': ([(EXEC, '    tlb_load(s, p, noflush); // a load of the same value too\n    let c = cache::control();\n    if c.pcid_seen',
+                        '    if !noflush {\n        tlb_load(s, p, false);\n    }\n    let c = cache::control();\n    if c.pcid_seen')],
                       ('pcid-flush', 'base')),
-    'noflush-keeps-user': ([(EXEC, '    tlb(s, false); // a load of the same value too\n    let c = cache::control();\n    if c.pcid_seen',
-                             '    if !noflush {\n        tlb(s, false);\n    }\n    let c = cache::control();\n    if c.pcid_seen')],
+    'noflush-keeps-user': ([(EXEC, '    tlb_load(s, p, noflush); // a load of the same value too\n    let c = cache::control();\n    if c.pcid_seen',
+                             '    if !noflush {\n        tlb_load(s, p, false);\n    }\n    let c = cache::control();\n    if c.pcid_seen')],
                            ('pcid-flush', 'user')),
-    'flush-ignored': ([(EXEC, '    tlb(s, false); // a load of the same value too\n    let c = cache::control();\n    if c.pcid_seen',
-                        '    if s.cpu.cr4 & CR4_PCIDE == 0 {\n        tlb(s, false);\n    }\n    let c = cache::control();\n    if c.pcid_seen')],
+    'flush-ignored': ([(EXEC, '    tlb_load(s, p, noflush); // a load of the same value too\n    let c = cache::control();\n    if c.pcid_seen',
+                        '    if s.cpu.cr4 & CR4_PCIDE == 0 {\n        tlb_load(s, p, false);\n    }\n    let c = cache::control();\n    if c.pcid_seen')],
                       ('pcid-flush', 'base')),
     'bit63-stored': ([(ABI, '    Some((v, noflush))\n}', '    Some((v | if noflush { CR3_NOFLUSH } else { 0 }, noflush))\n}')], ('pcid-arch', 'base')),
     'bit63-without-pcide': ([(ABI, 'let noflush = cr4 & CR4_PCIDE != 0 && v & CR3_NOFLUSH != 0;', 'let noflush = v & CR3_NOFLUSH != 0;')],
@@ -60,10 +62,31 @@ MUTATIONS = {
                                      '                &mut d[..8],\n                false,\n                false,\n                segments::operand_range(&i),')],
                                    ('pcid-arch', 'base')),
     # INVPCID's invalidations (pcid-invpcid)
-    'invpcid-type0-ignored': ([(EXEC, '                0 => {\n                    invlpg(s, address);\n                    false\n                }',
-                                '                0 => false,')], ('pcid-invpcid', 'base')),
+    'invpcid-type0-ignored': ([(EXEC, '                0 if pcid == now => {\n                    invlpg(s, address);\n                    false\n                }',
+                                '                0 if pcid == now => false,')], ('pcid-invpcid', 'base')),
     'invpcid-type1-ignored': ([(EXEC, '                1 | 3 => {', '                1 => false,\n                3 => {')], ('pcid-invpcid', 'base')),
     'invpcid-type3-ignored': ([(EXEC, '                1 | 3 => {', '                3 => false,\n                1 => {')], ('pcid-invpcid', 'base')),
+    # Stage 2: the slots (crates/abi/src/shadow.rs, the writable map)
+    'flush-keeps-slot': ([(SHADOW, '            if keep && k > 1 {', '            if k > 1 {'),
+                          (SHADOW, '                Some(s) if keep && self.record(s, SLOT_NSAVED) != u64::MAX => {',
+                           '                Some(s) if self.record(s, SLOT_NSAVED) != u64::MAX => {')], ('pcid-flush', 'base')),
+    'switch-not-emptied': ([(SHADOW, '        self.set_record(slot, SLOT_COUNT, self.count(BOTTOM) as u64);\n        self.empty_current();\n        true',
+                            '        self.set_record(slot, SLOT_COUNT, self.count(BOTTOM) as u64);\n        true')], ('pcid-flush', 'base')),
+    'recycled-not-emptied': ([(SHADOW, '                    let evicted = free.is_none();\n                    self.drop_record(s);',
+                              '                    let evicted = free.is_none();')], ('pcid-recycle', 'base')),
+    'kept-list-kept': ([(SHADOW, '        for i in 0..self.get(STATE_OFFSET, LISTED) as usize {\n            match self.leaf(self.get(STATE_OFFSET, LIST + i), false) {\n                Ok(Some((table, index))) => self.set(table, index, 0),\n                Ok(None) => {}\n                Err(_) => {\n                    self.reset();\n                    return Switch::Reset;',
+                          '        for i in 0..0 {\n            match self.leaf(self.get(STATE_OFFSET, LIST + i), false) {\n                Ok(Some((table, index))) => self.set(table, index, 0),\n                Ok(None) => {}\n                Err(_) => {\n                    self.reset();\n                    return Switch::Reset;')], ('pcid-nonglobal-kept', 'base')),
+    'globals-ignored': ([(SHADOW, '        if self.slots() == 1 || self.get(STATE_OFFSET, GLOBALS) >> ((va >> 21) & 63) & 1 == 0 {',
+                          '        if true {')], ('pcid-global', 'low')),
+    'invpcid-other-ignored': ([(SHADOW, '            Some(slot) => {\n                self.drop_record(slot);\n                1 << slot\n            }',
+                                '            Some(slot) => 1 << slot,')], ('pcid-invpcid', 'base')),
+    'invpcid3-others-ignored': ([(SHADOW, '    pub fn drop_others(&mut self) -> u64 {\n        let current = self.current_slot();',
+                                  '    pub fn drop_others(&mut self) -> u64 {\n        return 0;\n        let current = self.current_slot();')], ('pcid-invpcid', 'base')),
+    'writer-elsewhere-ignored': ([(CACHE, '        |slot| elsewhere |= 1 << slot,', '        |_| {},')], ('pcid-smc', 'base')),
+    'reset-current-only': ([(SHADOW, '        for slot in 0..SLOTS_MAX {\n            self.drop_record(slot);\n        }\n        self.tlb.invalidate_all();',
+                             '        self.tlb.invalidate_all();')], ('pcid-pcide', 'base')),
+    'reset-current-only-controls': ([(SHADOW, '        for slot in 0..SLOTS_MAX {\n            self.drop_record(slot);\n        }\n        self.tlb.invalidate_all();',
+                                      '        self.tlb.invalidate_all();')], ('pcid-controls', 'base')),
     'invpcid-type2-not-global': ([(EXEC, '                _ => true, // [`tlb`]`(s, true)`', '                _ => {\n                    tlb(s, false);\n                    false\n                } // [`tlb`]`(s, true)`')],
                                  ('pcid-invpcid', 'base')),
     # Control changes (pcid-pcide, pcid-controls)
@@ -82,7 +105,7 @@ def sh(cmd, **kw):
 
 def run_case(a, out, runtime, case, variant):
     r = sh([sys.executable, 'tests/system/run_pcid.py', '--fexc', str(a.fexc), '--out', str(out), '--case', case, '--variant', variant,
-            '--cpus', '1', '--blocks', '0', '--host', str(a.host), '--runtime', str(runtime)])
+            '--cpus', '1', '--blocks', '0', '--host', str(a.host), '--runtime', str(runtime), '--slots', '8'])
     return r
 
 

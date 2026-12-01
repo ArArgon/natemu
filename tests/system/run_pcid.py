@@ -63,7 +63,7 @@ FV, FE, FC = (lambda v: AREA(v) + 0x9000), (lambda v: AREA(v) + 0x9008), (lambda
 DESC = lambda v: AREA(v) + 0x9100              # INVPCID descriptors (16 bytes each, from here)
 FARP = lambda v: AREA(v) + 0x9200              # far pointers (m16:32)
 TB = lambda v: 0x340000 + 0x10000 * v          # vCPU v's tables: P's PML4, PDPT, PD, PT; Q's; the shared high PDPT, PD, PT
-FR = lambda v, k: 0x380000 + 0x8000 * v + 0x1000 * k   # vCPU v's frames
+FR = lambda v, k: 0x380000 + 0x10000 * v + 0x1000 * k  # vCPU v's frames (12; two vCPUs at most below the stacks)
 LOW_PDPT = U.TABLES + 0x1000                   # run_u4's identity map (0x100000-0x3fffff), shared by every root
 NONLEAF, LEAF, GLOBAL = 0x27, 0x67, 0x100      # P RW US A; P RW US A D; G
 XD = 1 << 63
@@ -732,12 +732,15 @@ def smc(n, variant, mutate):
     mem, bodies, checks = [], [], []
     code = bytearray(b'\x90' * 0x200)
     code[0x100:0x106] = b'\xb8' + (0).to_bytes(4, 'little') + b'\xc3'
-    mem.append((FS, bytes(code)))
+    # (`base`: each vCPU its own frame; the others share FS.)
+    for v in range(1 if two else n):
+        mem.append((FS + 0x1000 * v, bytes(code)))
     flag, ack = U.SHARED + 0x300, U.SHARED + 0x308
     for v in range(n):
         m, p4, q4, p1, q1, h1 = roots(v)
-        m = [(a, qwords({1: FS | LEAF, 2: FR(v, FAD) | LEAF})) if a == q1 else
-             (a, qwords({1: FR(v, FAC) | LEAF, 2: FS | LEAF})) if a == p1 else
+        fs = FS if two else FS + 0x1000 * v
+        m = [(a, qwords({1: fs | LEAF, 2: FR(v, FAD) | LEAF})) if a == q1 else
+             (a, qwords({1: FR(v, FAC) | LEAF, 2: fs | LEAF})) if a == p1 else
              (a, qwords({3: FR(v, FG1) | 0x163 | GLOBAL, 5: FS | 0x163 | GLOBAL})) if a == h1 else (a, b) for a, b in m]
         mem += m
         c = Checks(v, mutate)
