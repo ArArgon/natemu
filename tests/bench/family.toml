@@ -197,6 +197,13 @@ argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "hackbench3
         "--compile-cache", "off", "--perf-log", "--append", "vdso32=0"]
 
 # (U7: `guest-mem`'s profile: stress-ng's vm, mmap and fork phases, 1 vCPU.)
+# guest-hackbench-profile: guest-hackbench at 1 vCPU with the `perf` resident and its timing log (from exp-shadow-cost):
+# where a process-switching workload's time goes, its CR3 loads by form and its INVPCIDs (PCID stage 2's diagnosis).
+[suite.cases.guest-hackbench-profile]
+argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "hackbench-profile", "--emu", "natemu", "--vcpus", "1", "--bench", "hackbench",
+        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_perf}",
+        "--compile-cache", "off", "--perf-log"]
+
 [suite.cases.guest-mem-profile]
 argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "mem-profile", "--emu", "natemu", "--vcpus", "1", "--bench", "mem",
         "--kernel", "{kernel}", "--initrd", "{bench_image}", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_perf}",

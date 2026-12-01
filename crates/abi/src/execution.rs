@@ -50,8 +50,10 @@ use crate::{
 /// under [`crate::fkeys::hash`]); `Unified::l2_finds`, `l2_read`.
 /// 58: the guard-dead change (`Control::guard_far_test`, `Unified::forward_none` 5 entries, `guard_checked`); 56 and 57 were
 /// unlanded branches (`xpage-memory`).
-/// 59: PCID stage 1 (docs/restructure/pcid-design.md section 5): `Control::pcid`, `pcid_held`, `pcid_seen`; [`system::INVPCID`].
-pub const MODE: u64 = 59;
+/// 59: `Control::ram_ipa` (the shadow-cost fix, exp-shadow-ipa).
+/// 60: PCID stages 1 and 2 (docs/restructure/pcid-design.md section 5): `Control::pcid`, `pcid_held`, `pcid_seen`;
+/// [`system::INVPCID`].
+pub const MODE: u64 = 60;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -8778,7 +8780,7 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 59);
+        assert_eq!(MODE, 60);
         // U7: one filter bit a 2 MiB region, whatever the address inside it (an INVLPG of any page of a large leaf).
         assert_eq!(cache::sys_region_bit(0xffff_ffff_8120_0000), cache::sys_region_bit(0xffff_ffff_813f_ffff));
         assert_eq!(cache::sys_region_bit(0x40_1000).count_ones(), 1);
