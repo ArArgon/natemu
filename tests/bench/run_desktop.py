@@ -775,8 +775,8 @@ def wtb_results(stamps, perf: Path | None, end_ns: int | None = None):
     per run of the suite on the page its tools' runs/s and geometric mean as the page shows them, its window (from the
     click to the next run's click, the hook's /done, or DE-WTB-END when the phase's cap came first) and each tool's
     (from the tool before it, or the click, to its result; a tool still running when the phase ended is `complete`:
-    False with the iterations it had begun): wall seconds, the seconds per iteration (the median of the gaps between the
-    page's "Running iteration K" lines), and with a timing log the buckets, their entries and the snapc counters
+    False with the iterations it had begun): wall seconds, the seconds per iteration (the median over the gaps between the
+    page's "Running iteration K" lines the hook saw, each divided by the iterations it spans), and with a timing log the buckets, their entries and the snapc counters
     (run_web_tooling.perf_windows). None when the hook printed nothing."""
     from run_web_tooling import perf_windows
     ev = []
@@ -792,8 +792,11 @@ def wtb_results(stamps, perf: Path | None, end_ns: int | None = None):
 
     def close_tool(name, ns, complete):
         w = window(last, ns)
-        gaps = [(b - a) / 1e9 for a, b in zip(iters, iters[1:] + ([ns] if complete else []))]
-        w.update(complete=complete, iterations=len(iters), iter_s_median=round(statistics.median(gaps), 2) if gaps else None,
+        # (ns, K) of the page's "Running iteration K" lines: the hook's 250 ms poll misses fast iterations, so a gap is
+        # divided by the iterations it spans; a finished tool's last iteration ends at its result
+        pts = iters + ([(ns, iters[-1][1] + 1)] if complete and iters else [])
+        gaps = [(b - a) / 1e9 / (kb - ka) for (a, ka), (b, kb) in zip(pts, pts[1:]) if kb > ka]
+        w.update(complete=complete, iterations=iters[-1][1] if iters else 0, iter_s_median=round(statistics.median(gaps), 2) if gaps else None,
                  iter_s_last=round(gaps[-1], 2) if gaps else None)
         cur['windows'][name] = w
 
@@ -811,7 +814,7 @@ def wtb_results(stamps, perf: Path | None, end_ns: int | None = None):
         elif cur is None or 't0' not in cur: continue
         elif kind == 'iter':
             if d.get('tool') != cur.get('tool'): cur['tool'] = d.get('tool'); iters = []
-            iters.append(ns)
+            iters.append((ns, int(d.get('iter') or len(iters) + 1)))
         elif kind == 'tool':
             if d.get('tool') == 'geomean': cur['geomean'] = d.get('hz')
             else:

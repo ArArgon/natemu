@@ -802,6 +802,14 @@ argv = ["python3", "tests/bench/run_desktop.py", "run", "--emu", "natemu", "--ke
         "--out", "{out}", "--name", "desktop-kde-webtooling-profile", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_perf}",
         "--phases", "idle,webtooling", "--perf-log", "--web-tooling-inputs", "{web_tooling_inputs}", "--wtb-cap", "1800", "--cap", "3300"]
 
+# -warm: with the compile cache as a desktop has it (natemu's default cap), filled by an untimed boot of the same two
+# runs, as desktop-kde-browser-profile-warm.
+[suite.cases.desktop-kde-webtooling-profile-warm]
+argv = ["python3", "tests/bench/run_desktop.py", "run", "--emu", "natemu", "--kernel", "{kernel}", "--inputs", "{desktop_inputs}",
+        "--out", "{out}", "--name", "desktop-kde-webtooling-profile-warm", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_perf}",
+        "--phases", "idle,webtooling", "--perf-log", "--web-tooling-inputs", "{web_tooling_inputs}", "--wtb-cap", "1800", "--cap", "3300",
+        "--compile-cache", "warm"]
+
 [suite.cases.desktop-kde-browser-profile-warm]
 argv = ["python3", "tests/bench/run_desktop.py", "run", "--emu", "natemu", "--kernel", "{kernel}", "--inputs", "{desktop_inputs}",
         "--out", "{out}", "--name", "desktop-kde-browser-profile-warm", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_perf}",
