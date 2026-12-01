@@ -53,7 +53,8 @@ use crate::{
 /// 59: a guest-RAM page's IPA by arithmetic (`Control::ram_ipa`, docs/restructure/shadow-fault-cost.md).
 /// 60: PCID stages 1 and 2 (docs/restructure/pcid-design.md section 5): `Control::pcid`, `pcid_held`, `pcid_seen`,
 /// `pcid_slots`, `writer_slots`, `pcid_switch`; [`system::INVPCID`].
-pub const MODE: u64 = 60;
+/// 61: PCID stage 3, the code TLB per slot: `Control::ctlb_gen`, `pcid_code`.
+pub const MODE: u64 = 61;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -2235,6 +2236,23 @@ pub mod cache {
         pub writer_slots: [u64; crate::shadow::SLOTS_MAX],
         /// PCID stage 2's counters ([`pcid_switch`]). Appended.
         pub pcid_switch: [u64; pcid_switch::COUNT],
+        /// PCID stage 3: moves at every code-side reset of this vCPU (a cache reset, a rebuilt or dropped frame arena:
+        /// `cache::ctlb_clear_all`), which a slot's saved code TLB must not outlive; and the code TLB's saves and
+        /// restores ([`pcid_code`]). Appended.
+        pub ctlb_gen: u64,
+        pub pcid_code: [u64; pcid_code::COUNT],
+    }
+    /// [`Control::pcid_code`]'s counters (PCID stage 3, the code TLB per slot): saves at a switch, saves refused (the list
+    /// had overflowed), restores, entries restored, restores refused (a tag moved: the slot's shadows went, a code-side
+    /// reset).
+    pub mod pcid_code {
+        pub const SAVES: usize = 0;
+        pub const OVERFLOWED: usize = 1;
+        pub const RESTORES: usize = 2;
+        pub const ENTRIES: usize = 3;
+        pub const STALE: usize = 4;
+        pub const COUNT: usize = 5;
+        pub const NAMES: [&str; COUNT] = ["saves", "overflowed", "restores", "entries", "stale"];
     }
     /// PCID stage 2: the shadow slots a launch gives each vCPU when `NATEMU_PCID_SLOTS` is unset.
     pub const PCID_SLOTS_DEFAULT: u64 = 8;
@@ -8824,7 +8842,7 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 60);
+        assert_eq!(MODE, 61);
         // U7: one filter bit a 2 MiB region, whatever the address inside it (an INVLPG of any page of a large leaf).
         assert_eq!(cache::sys_region_bit(0xffff_ffff_8120_0000), cache::sys_region_bit(0xffff_ffff_813f_ffff));
         assert_eq!(cache::sys_region_bit(0x40_1000).count_ones(), 1);

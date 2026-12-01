@@ -3056,6 +3056,11 @@ fn tlb_load(s: &mut State, pcid: u64, keep: bool) {
     // A UC page shadowed for the step block before this instruction is in the outgoing slot: it goes now, not at the
     // next entry (which would look for it in the incoming slot).
     uncached_end(s);
+    // PCID stage 3: the outgoing slot's code TLB is saved before the load empties it.
+    let outgoing = tables::current_slot();
+    if let Some(save) = tables::code_save(outgoing) {
+        cache::ctlb_save(save, code_tags(outgoing));
+    }
     cache::tlb(false);
     let switch = tables::switch(pcid, keep);
     let kind = match switch {
@@ -3083,10 +3088,22 @@ fn tlb_load(s: &mut State, pcid: u64, keep: bool) {
         cache::writers_dropped(dropped);
         s.shadow_generation += 1;
         cache::control().shadow_generation += 1;
+        // PCID stage 3: a slot whose entries stayed gets its code TLB back (unless its tags moved since its save).
+        if let shadow::Switch::Restored { slot, .. } | shadow::Switch::Kept { slot } = switch {
+            if let Some(save) = tables::code_save(slot) {
+                cache::ctlb_restore(save, code_tags(slot));
+            }
+        }
     }
     cache::control().tlb_ticks += ticks() - t0;
     crate::study::flushed(false, ticks() - t0);
     crate::perf::leave(p);
+}
+/// PCID stage 3: the tags of slot `slot`'s saved code TLB: the full shadow epoch and the slot's (they move whenever the
+/// slot's PCID loses entries: every drop and empty of it, every reset), and the code side's reset count.
+fn code_tags(slot: usize) -> [u64; 3] {
+    let c = cache::control();
+    [c.writer_epochs[0], c.writer_slots[slot % c.writer_slots.len()], c.ctlb_gen]
 }
 /// PCID stage 2: slots `dropped` (bit per slot) went outside a switch (INVPCID, an INVLPG of a region with global
 /// translations in slots): their writable-shadow entries die; counted under `cause`.

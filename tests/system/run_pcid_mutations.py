@@ -89,6 +89,13 @@ MUTATIONS = {
     'kept-covers-slot': ([(WRITERS, '        if w[0] == first[0] && page_of(w) == page & 0xffff_ffff {',
                             '        if w[0] & !KEPT & !(7 << 2) == first[0] & !KEPT & !(7 << 2) && page_of(w) == page & 0xffff_ffff && (w[0] & KEPT != 0 || first[0] & KEPT == 0) {')],
                          ('pcid-smc', 'user-upper')),
+    # Stage 3: the code TLB per slot (crates/runtime/src/cache.rs)
+    'ctlb-restore-ignores-tags': ([(CACHE, '    if (0..3).any(|i| unsafe { save.add(SAVE_TAGS + i).read() } != tags[i]) {', '    if false {')],
+                                  ('pcid-kill', 'global')),
+    'ctlb-global-unmarked': ([(CACHE, '    if walked & WALK_GLOBAL != 0 {\n        crate::tables::mark_global(rip);\n    }\n', '')], ('pcid-kill', 'global')),
+    'ctlb-restore-refreshes-generation': ([(CACHE, '                at.write(entry);\n                ctlb_list()',
+                                            '                at.write(entry & ((1 << 48) - 1) | u64::from(page_gen(area::ctlb_frame(entry).unwrap_or(0) << 12).load(SeqCst) & 0xffff) << 48);\n                ctlb_list()')],
+                                          ('pcid-kill', 'base')),
     'writer-elsewhere-ignored': ([(CACHE, '        |slot| elsewhere |= 1 << slot,', '        |_| {},')], ('pcid-smc', 'base')),
     'reset-current-only': ([(SHADOW, '        for slot in 0..SLOTS_MAX {\n            self.drop_record(slot);\n        }\n', '')], ('pcid-pcide', 'base')),
     'reset-current-only-controls': ([(SHADOW, '        for slot in 0..SLOTS_MAX {\n            self.drop_record(slot);\n        }\n', '')], ('pcid-controls', 'base')),

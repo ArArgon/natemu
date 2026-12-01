@@ -902,6 +902,70 @@ def compat(n, variant, mutate):
     return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters)]
 
 
+CL = LOW + 0x9000                               # pcid-kill: a user code page that calls V directly (a linked transfer)
+
+
+def kill(n, variant, mutate):
+    """Stage 3 (the code TLB per slot): user code (CPL 3, 64-bit) calls V, whose block is guarded, through a computed
+    call and through C, a block on another page that calls V directly (a guarded link: V's stub compares the code TLB's
+    entry with the page's frame and code generation). `base`: under P, the calls; under Q (bit 63: P's slot waits with its
+    code TLB saved), a store into V's frame through Q's D (a kill: the frame's generation moves); under P again (bit 63:
+    its code TLB restored, the entry of the old generation), both calls must return the round just stored. `global`: V's
+    leaf global (CR4.PGE): under Q, P's PTE for V moves to another frame and INVLPG V (it ends a global translation under
+    every PCID: P's slot, its saved code TLB with it, goes); under P with bit 63 both calls return the new frame's value.
+    `arena`: `base` with a frame arena of 64 items (NATEMU_L1_ARENA_CAP), rebuilt all the time: saved code TLBs refused."""
+    R = 40
+    mem, bodies, checks = [], [], []
+    for v in range(n):
+        m, p4, q4, p1, q1, h1 = roots(v)
+        fv = FR(v, FAC)
+        g = variant == 'global'
+        vleaf = lambda f: f | LEAF | (GLOBAL if g else 0)
+        m = [(a, qwords({1: vleaf(fv), 2: FR(v, FAD) | LEAF, 9: FR(v, FCR) | LEAF})) if a == p1 else
+             (a, qwords({1: FR(v, FBC) | LEAF, 2: fv | LEAF})) if a == q1 else (a, b) for a, b in m]
+        mem += m
+        c_code = bytearray(b'\x90' * 0x200)
+        rel = (V + 0x100) - (CL + 0x100 + 5)
+        c_code[0x100:0x106] = b'\xe8' + (rel & 0xffffffff).to_bytes(4, 'little') + b'\xc3'
+        mem.append((FR(v, FCR), bytes(c_code)))
+        c = Checks(v, mutate)
+        load = lambda value: mov('rax', value) + '    xor ebx, ebx\n' + f'    int {VEC_SVC:#x}\n'
+        inv = mov('rax', V) + '    mov ebx, 1\n' + f'    int {VEC_SVC:#x}\n'
+        calls = lambda want, what: (c.value(call_v() + want, [0], f'V, computed: {what}')
+                                    + c.value(call_v(CL) + want, [0], f'V through C, linked: {what}'))
+        l = U.lab('k')
+        if g:
+            cur = [FAC]
+            def toggle():
+                cur[0] = FA2C if cur[0] == FAC else FAC
+            text = f'    mov r12d, 1\n    mov r13d, {VAL(v, FAC):#x}\n{l}:\n'
+            text += (load(p4 | 1 | NOFLUSH) + calls('    sub eax, r13d\n', 'the frame mapped')
+                     + load(q4 | 2 | NOFLUSH)
+                     # V's PTE to the other frame (r13d: its value), and INVLPG V under Q.
+                     + f'    mov eax, {vleaf(FR(v, FA2C)):#x}\n    mov ecx, {VAL(v, FA2C):#x}\n    cmp r13d, {VAL(v, FAC):#x}\n'
+                     + f'    je {l}_a\n    mov eax, {vleaf(fv):#x}\n    mov ecx, {VAL(v, FAC):#x}\n{l}_a:\n'
+                     + f'    mov [{p1 + 8:#x}], rax\n    mov r13d, ecx\n' + inv
+                     + load(p4 | 1 | NOFLUSH) + calls('    sub eax, r13d\n', 'the new frame after INVLPG under Q')
+                     + f'    inc r12d\n    cmp r12d, {R + 1}\n    jne {l}\n')
+        else:
+            text = (f'    mov r12d, 1\n{l}:\n'
+                    + load(p4 | 1 | NOFLUSH) + call_v() + call_v(CL)
+                    + load(q4 | 2 | NOFLUSH) + mov('rdx', D + 0x101) + '    mov [rdx], r12d\n'
+                    + load(p4 | 1 | NOFLUSH) + calls('    sub eax, r12d\n', 'the round, stored under Q')
+                    + f'    inc r12d\n    cmp r12d, {R + 1}\n    jne {l}\n')
+        c.count *= R
+        checks.append(c)
+        svc = f'    test rbx, rbx\n    jnz svc_inv{v}\n    mov cr3, rax\n    iretq\nsvc_inv{v}:\n    invlpg [rax]\n'
+        body = (cr4_or(PCIDE | (PGE if g else 0)) + set_cr3(p4 | 1) + U.to_user(v, 'pcid_user') + 'pcid_user:\n'
+                + text + '    int 0x80\n')
+        bodies.append(program(v, p4, body, svc=svc))
+    counters = {'base': [('k1', 'pcid.code.restores', '>=', R * n // 2), ('k1', 'pcid.code.entries', '>=', R * n // 2)],
+                'global': [('k1', 'pcid.switch.drop_global', '>=', R * n // 2)],
+                'arena': [('k1', 'pcid.code.stale', '>=', 1)]}[variant]
+    env = {'NATEMU_L1_ARENA_CAP': '64'} if variant == 'arena' else {}
+    return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters, env=env)]
+
+
 XU = HIGH + 0x6000                              # pcid-smc `user-upper`: an upper-half user page onto the frame
 
 
@@ -940,10 +1004,10 @@ CASES = {'pcid-arch': ('base', 'user', 'interp-pg', 'interp-cr3', 'interp-nolma'
          'pcid-invpcid': ('base',), 'pcid-pcide': ('base',), 'pcid-controls': ('base',),
          'pcid-recycle': ('base', 'pool'), 'pcid-root-swap': ('base',), 'pcid-global': ('high', 'low'),
          'pcid-nonglobal-kept': ('base',), 'pcid-smc': ('base', 'peer', 'kept', 'user-upper'),
-         'pcid-smp': ('shared', 'swap'), 'pcid-compat': ('base',)}
+         'pcid-smp': ('shared', 'swap'), 'pcid-compat': ('base',), 'pcid-kill': ('base', 'global', 'arena')}
 BUILD = {'pcid-arch': arch, 'pcid-flush': flush, 'pcid-invpcid': invpcid_case, 'pcid-pcide': pcide, 'pcid-controls': controls,
          'pcid-recycle': recycle, 'pcid-root-swap': root_swap, 'pcid-global': global_pages, 'pcid-nonglobal-kept': nonglobal_kept,
-         'pcid-smc': smc, 'pcid-smp': smp_case, 'pcid-compat': compat}
+         'pcid-smc': smc, 'pcid-smp': smp_case, 'pcid-compat': compat, 'pcid-kill': kill}
 
 
 def run_one(a, case, n, block, r):
@@ -953,6 +1017,7 @@ def run_one(a, case, n, block, r):
     env = {k: v for k, v in os.environ.items() if k not in U.CLEAR}
     env['NATEMU_PIC'] = 'off'
     env['NATEMU_PCID_SLOTS'] = str(a.slots)
+    env.update(r.get('env', {}))
     extra = ['--compile-deadline-ms', '30000'] + list(r.get('extra', [])) + ([str(block)] if block else [])
     rc, out, err = s3.driver(a.host, a.runtime, a.fexc, text, work, extra, timeout=a.timeout, env=env, shape=False)
     problems, counters, oracle = [], {}, []

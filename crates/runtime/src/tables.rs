@@ -300,6 +300,10 @@ pub fn init_slots(k: usize) {
 pub fn switch(pcid: u64, keep: bool) -> Switch {
     space(false).switch(pcid, keep)
 }
+/// PCID stage 3: slot `slot`'s saved code TLB ([`Space::code_save`]).
+pub fn code_save(slot: usize) -> Option<*mut u64> {
+    space(false).code_save(slot)
+}
 /// The slot the roots hold.
 pub fn current_slot() -> usize {
     space(false).current_slot()

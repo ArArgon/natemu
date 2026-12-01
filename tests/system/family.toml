@@ -844,3 +844,14 @@ smoke = true
 [suite.cases."pcid-invpcid-one-slot"]
 argv = ["tests/system/run_pcid.py", "--case", "pcid-invpcid", "--slots", "1", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
+
+# PCID stage 3 (docs/restructure/pcid-stage3.md): the code TLB saved and restored with its slot. pcid-kill: a guarded
+# block's frame killed under another PCID, or (`global`) its global leaf moved and INVLPG'd there, before a no-flush load
+# back; `arena`: with the frame arena rebuilt all the time.
+[suite.cases."pcid-kill"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-kill", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
+
+[suite.cases."pcid-kill-mutated"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-kill", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 2, perf = true }

@@ -71,6 +71,9 @@ const SLOT_COMPAT: usize = 4;
 const SLOT_GLOBALS: usize = 8;
 const SLOT_WORDS: usize = 9;
 pub const SLOT_SAVED_MAX: usize = 255;
+/// PCID stage 3: the pages of a slot's saved code TLB (its sub-pool's after the root save page): a header page (the
+/// count, the tags, the 2 MiB region filter), the slots (u32, four pages), the entries (u64, eight pages).
+pub const CODE_SAVE_PAGES: usize = 13;
 /// The most slots a vCPU has (the state page holds their records).
 pub const SLOTS_MAX: usize = 8;
 const _: () = assert!(SLOT_BASE + SLOTS_MAX * SLOT_WORDS <= 512);
@@ -310,9 +313,16 @@ impl<M: Maintenance> Space<M> {
         let k = self.slots();
         if k == 1 { self.pool_pages } else { self.pool_pages - k * (self.pool_pages * 3 / 4 / k) }
     }
-    /// The pages at the start of each sub-pool that hold its slot's saved root entries (none with one slot).
+    /// The pages at the start of each sub-pool that hold its slot's saved root entries (one) and its saved code TLB
+    /// ([`CODE_SAVE_PAGES`], PCID stage 3; none with one slot).
     fn save_pages(&self) -> usize {
-        usize::from(self.slots() > 1)
+        if self.slots() > 1 { 1 + CODE_SAVE_PAGES } else { 0 }
+    }
+    /// PCID stage 3: the [`CODE_SAVE_PAGES`] pages of slot `slot`'s saved code TLB (after its root save page); `None`
+    /// with one slot.
+    pub fn code_save(&self, slot: usize) -> Option<*mut u64> {
+        (self.slots() > 1 && slot < self.slots())
+            .then(|| self.window.wrapping_add(POOL_OFFSET + (self.sub_pool(slot).0 + 1) * 4096).cast())
     }
     /// Whether the current slot's sub-pool has no free page (K slots only).
     pub fn current_full(&self) -> bool {

@@ -776,6 +776,8 @@ fn interp_hash(linear: u64, key: u64) -> usize {
 /// Empties the cache: bump pointers, L1, lookup tables, block index, link records and this vCPU's code-page bits.
 /// Called with no generated code live and the state banked.
 pub fn reset() {
+    // PCID stage 3: no slot's saved code TLB outlives a reset (a store flush, a VM-wide flush after a generation wrap).
+    control().ctlb_gen += 1;
     // (No tail outlives its origin's record.)
     unsafe { (*lookup_area::<Block>(area::TAIL_RECORD)).flags = 0 };
     let (had_store_work, now) = {
@@ -2949,6 +2951,92 @@ pub fn ctlb_fill(b: &Block, rip: u64, walked: u32) {
     }
     unsafe { at.write(entry) };
     c.ctlb_fills += 1;
+    // PCID stage 3 (design 2.7): a fetch translation through a global leaf may be saved with its slot; an INVLPG of its
+    // region under any PCID must reach it (the slot's global filter, which drops the slot whole).
+    if walked & WALK_GLOBAL != 0 {
+        crate::tables::mark_global(rip);
+    }
+}
+/// PCID stage 3: the saved code TLB's header words (in the slot's save pages, [`natemu_abi::shadow::code_save`]): the
+/// count (`u64::MAX`: nothing saved), three tags, the 2 MiB region filter; the slots at byte 4096 (u32), the entries at
+/// byte 5 * 4096 (u64).
+const SAVE_COUNT: usize = 0;
+const SAVE_TAGS: usize = 1;
+const SAVE_REGIONS: usize = 4;
+const SAVE_SLOTS: usize = 4096;
+const SAVE_ENTRIES: usize = 5 * 4096;
+/// PCID stage 3 (docs/restructure/pcid-stage3.md): this vCPU's code TLB at a CR3 load that leaves the slot it is for (the
+/// caller empties the table after, as at every load), saved at `save` with `tags`: the listed slots' entries (a slot
+/// since emptied by an INVLPG, a #PF or a kill is left out) and the region filter; nothing when the list overflowed.
+pub fn ctlb_save(save: *mut u64, tags: [u64; 3]) {
+    use area::pcid_code::*;
+    let c = control();
+    let listed = c.ctlb_listed as usize;
+    if listed > area::CTLB_LIST_ENTRIES {
+        unsafe { save.add(SAVE_COUNT).write(u64::MAX) };
+        c.pcid_code[OVERFLOWED] += 1;
+        return;
+    }
+    let slots = save.cast::<u8>().wrapping_add(SAVE_SLOTS).cast::<u32>();
+    let entries = save.cast::<u8>().wrapping_add(SAVE_ENTRIES).cast::<u64>();
+    let mut n = 0;
+    for k in 0..listed {
+        let slot = unsafe { ctlb_list().add(k).read() };
+        let entry = unsafe { ctlb_table().add(slot as usize).read() };
+        if entry != 0 {
+            unsafe {
+                slots.add(n).write(slot);
+                entries.add(n).write(entry);
+            }
+            n += 1;
+        }
+    }
+    unsafe {
+        for (i, t) in tags.into_iter().enumerate() {
+            save.add(SAVE_TAGS + i).write(t);
+        }
+        for (i, r) in c.ctlb_regions.into_iter().enumerate() {
+            save.add(SAVE_REGIONS + i).write(r);
+        }
+        save.add(SAVE_COUNT).write(n as u64);
+    }
+    c.pcid_code[SAVES] += 1;
+}
+/// PCID stage 3: restores the code TLB saved at `save` into this vCPU's (empty after the load's clear) when its tags
+/// are `tags` (the vCPU's full shadow epoch, the slot's epoch, [`Control::ctlb_gen`]: nothing of the slot went since,
+/// and no code-side reset came): its entries, listed again, and its region filter. Each entry names a page, a frame and
+/// that frame's code generation, which every guard stub compares, so a frame killed meanwhile makes its entry miss.
+pub fn ctlb_restore(save: *mut u64, tags: [u64; 3]) {
+    use area::pcid_code::*;
+    let n = unsafe { save.add(SAVE_COUNT).read() };
+    if n == u64::MAX || n as usize > area::CTLB_LIST_ENTRIES {
+        return;
+    }
+    let c = control();
+    if (0..3).any(|i| unsafe { save.add(SAVE_TAGS + i).read() } != tags[i]) {
+        unsafe { save.add(SAVE_COUNT).write(u64::MAX) };
+        c.pcid_code[STALE] += 1;
+        return;
+    }
+    let slots = save.cast::<u8>().wrapping_add(SAVE_SLOTS).cast::<u32>();
+    let entries = save.cast::<u8>().wrapping_add(SAVE_ENTRIES).cast::<u64>();
+    for k in 0..n as usize {
+        let (slot, entry) = unsafe { (slots.add(k).read(), entries.add(k).read()) };
+        let at = ctlb_table().wrapping_add(slot as usize & (area::CTLB_ENTRIES - 1));
+        if unsafe { at.read() } == 0 && (c.ctlb_listed as usize) < area::CTLB_LIST_ENTRIES {
+            unsafe {
+                at.write(entry);
+                ctlb_list().add(c.ctlb_listed as usize).write(slot);
+            }
+            c.ctlb_listed += 1;
+        }
+    }
+    for i in 0..16 {
+        c.ctlb_regions[i] |= unsafe { save.add(SAVE_REGIONS + i).read() };
+    }
+    unsafe { save.add(SAVE_COUNT).write(u64::MAX) };
+    c.pcid_code[RESTORES] += 1;
+    c.pcid_code[ENTRIES] += n;
 }
 /// Frame-keyed plan 8.2: the code TLB emptied (a CR3 load, a global flush, a reset): the listed slots, or the whole table when
 /// the list overflowed.
@@ -2967,10 +3055,12 @@ fn ctlb_clear() {
     (c.ctlb_listed, c.ctlb_regions) = (0, [0; 16]);
     c.ctlb_clears += 1;
 }
-/// U3 (guard A): every code-TLB entry, when the frame chains that list them are rebuilt or dropped.
+/// U3 (guard A): every code-TLB entry, when the frame chains that list them are rebuilt or dropped. PCID stage 3: no
+/// slot's saved code TLB outlives it either ([`Control::ctlb_gen`]).
 fn ctlb_clear_all() {
     gtlb_clear();
     let c = control();
+    c.ctlb_gen += 1;
     if c.ctlb_listed != 0 {
         unsafe { ptr::write_bytes(ctlb_table(), 0, area::CTLB_ENTRIES) };
         (c.ctlb_listed, c.ctlb_regions) = (0, [0; 16]);

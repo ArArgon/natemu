@@ -1987,9 +1987,16 @@ struct K1Pcid {
     /// PCID stage 2: the shadow slots (`Control::pcid_slots`) and what CR3 loads did with them (`cache::pcid_switch`).
     slots: u64,
     switch: Members<&'static str, u64>,
+    /// PCID stage 3: the code TLB's saves and restores (`cache::pcid_code`).
+    code: Members<&'static str, u64>,
 }
 impl K1Pcid {
-    fn new(c: &[u64; cache::pcid::COUNT], slots: u64, switch: &[u64; cache::pcid_switch::COUNT]) -> Self {
+    fn new(
+        c: &[u64; cache::pcid::COUNT],
+        slots: u64,
+        switch: &[u64; cache::pcid_switch::COUNT],
+        code: &[u64; cache::pcid_code::COUNT],
+    ) -> Self {
         use cache::pcid::*;
         let forms = || FORMS.into_iter();
         Self {
@@ -2002,6 +2009,7 @@ impl K1Pcid {
             distinct: c[DISTINCT],
             slots,
             switch: cache::pcid_switch::NAMES.into_iter().zip(switch.iter().copied()).collect(),
+            code: cache::pcid_code::NAMES.into_iter().zip(code.iter().copied()).collect(),
         }
     }
     fn is_empty(&self) -> bool {
@@ -2224,7 +2232,7 @@ impl K1 {
                 disagree: c.page_disagree,
                 split_2m: c.page_split_2m,
             },
-            pcid: K1Pcid::new(&c.pcid, c.pcid_slots, &c.pcid_switch),
+            pcid: K1Pcid::new(&c.pcid, c.pcid_slots, &c.pcid_switch, &c.pcid_code),
             fast_miss: K1FastMiss {
                 taken: c.fast_taken,
                 declined: cache::fast_decline::NAMES
@@ -8182,8 +8190,8 @@ mod tests {
 
     #[test]
     fn shared_mode_rejects_mismatched_abi_version() {
-        assert_eq!(exec::MODE, 60);
-        assert!(!exec::mode_accepted(59));
+        assert_eq!(exec::MODE, 61);
+        assert!(!exec::mode_accepted(60));
         assert!(!exec::mode_accepted(55));
         assert!(!exec::mode_accepted(52));
         assert!(!exec::mode_accepted(53));
