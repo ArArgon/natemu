@@ -356,6 +356,9 @@ template<class Emitter> struct SoftDe {
     return IR->_VExtractToGPR(OpSize::i128Bit, OpSize::i32Bit, M, 0);
   }
 };
+// The FexcSimdSkip ops PlaceFPChecks placed in the attempt's IR (it zeroes the count first; no other code places one). Zero: the
+// backend's per-unit plan of the screen's constants (FexcHoistPlan, shim/fexc_sites.inc) has nothing to plan and skips its IR walk.
+inline uint32_t SimdSkips = 0;
 // The test of the SSE/AVX op at `Node` (rule `R`): a GPR, 0 or nonzero, placed before the op.
 // `Spanned` (accurate mode's masked DE, chunk 2 B): the test is placed inside a span that FexcSimdSkip opens, which skips it when no
 // examined lane of a source is a zero or denormal (exponent field zero); the caller closes the span (FexcSimdSkipEnd) after the flag's
@@ -375,6 +378,7 @@ template<class Emitter> inline FEXCore::IR::Ref BuildSimdDe(Emitter* IREmit, FEX
     for (int i = 0; i < N; ++i) if (!(Skip >> i & 1)) Kept[M++] = Arg(i);
     if (!M) return nullptr;   // every operand known: nothing can set DE
     IREmit->_FexcSimdSkip(Kept[0], M > 1 ? Kept[1] : Kept[0], M > 2 ? Kept[2] : Kept[0], M | (R.Scalar ? 1u << 8 : 0u) | (R.E == 8 ? 1u << 9 : 0u));
+    ++SimdSkips;
     *Spanned = true;
   }
   SoftDe<Emitter> D(IREmit, R.E, R.B, R.Scalar);
@@ -579,6 +583,7 @@ inline bool NzcvWriterOp(FEXCore::IR::IROps Op) {
 // instruction whose floating-point op follows its first commit has no exact check point: the compile fails (a producer bug).
 template<class Emitter> inline void PlaceFPChecks(Emitter* IREmit) {   // (a template: IREmitter is complete only in its caller)
   using namespace FEXCore::IR;
+  SimdSkips = 0;   // (this attempt's IR: only this pass places FexcSimdSkip ops)
   auto IR = IREmit->ViewIR();
   if (!AnyFpWork(IR)) return;   // (every instruction's Finish would return at once: no floating-point op, no x87 instruction)
   const uint64_t Rip0 = IR.GetHeader()->OriginalRIP;
@@ -681,6 +686,7 @@ template<class Emitter> inline void PlaceFPChecks(Emitter* IREmit) {   // (a tem
               IREmit->SetWriteCursorBefore(Insn[FirstFp].first);
               Ref A = IR.GetNode(Op->Args[R.Arg[0]]);
               IREmit->_FexcSimdSkip(A, A, A, 1u << 10);   // the check: exit (before this instruction) when the handler left a denormal result
+              ++SimdSkips;
               Dirty = false;
             }
           }

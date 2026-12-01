@@ -571,7 +571,7 @@ void Arm64JITCore::FexcHoistPlan() {
       for (auto [Node, IROp] : IR->GetCode(BlockNode)) fexc_x87_run_top |= FexcRunSensitive(IROp->Op);
   }
   FexcHoist = {};
-  if (SpillSlots) return;
+  if (SpillSlots || !FexcPrecision::SimdSkips) return;   // (no FexcSimdSkip op in the unit: no screen reads the plan)
   uint32_t Used = 0, Count[2] = {};
   for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
     for (auto [Node, IROp] : IR->GetCode(BlockNode)) {
