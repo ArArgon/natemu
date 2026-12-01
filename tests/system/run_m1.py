@@ -46,7 +46,7 @@ def gprs(values):
 
 def run(a, name, text, extra=(), env=None):
     if a.only and not any(name.startswith(o) for o in a.only):
-        return {'stop': 'skipped', 'reason': ''}  # (`--only`: no VM; `main` leaves the case out)
+        return {'stop': 'skipped', 'reason': 'skipped'}  # (`--only`: no VM; `main` leaves the case out)
     w = a.out / name
     w.mkdir(parents=True, exist_ok=True)
     (w / 'program.txt').write_text(text)
