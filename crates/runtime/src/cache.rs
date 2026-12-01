@@ -2909,6 +2909,13 @@ pub fn ctlb_fill(b: &Block, rip: u64, walked: u32) {
     if !area::ctlb_frame_ok(rip, b.source_gpa[0]) {
         return;
     }
+    // PCID stage 3 (design 2.7): a fetch translation through a global leaf may be saved with its slot; an INVLPG of its
+    // region under any PCID must reach it (the slot's global filter, which drops the slot whole). Marked before the
+    // entry is looked at: an entry already there may have been filled through a non-global leaf.
+    if walked & WALK_GLOBAL != 0 {
+        control().ctlb_globals |= 1 << ((rip >> 21) & 63);
+        crate::tables::mark_global(rip);
+    }
     let slot = area::ctlb_slot(rip);
     // U3 (guard A): the entry holds the frame's generation as this vCPU read it after its mark: `admit` just found it
     // equal to the record's, so the record's it is. Filled under the same rules as an L1 entry, and listed on the
@@ -2951,18 +2958,14 @@ pub fn ctlb_fill(b: &Block, rip: u64, walked: u32) {
     }
     unsafe { at.write(entry) };
     c.ctlb_fills += 1;
-    // PCID stage 3 (design 2.7): a fetch translation through a global leaf may be saved with its slot; an INVLPG of its
-    // region under any PCID must reach it (the slot's global filter, which drops the slot whole).
-    if walked & WALK_GLOBAL != 0 {
-        crate::tables::mark_global(rip);
-    }
 }
 /// PCID stage 3: the saved code TLB's header words (in the slot's save pages, [`natemu_abi::shadow::code_save`]): the
-/// count (`u64::MAX`: nothing saved), three tags, the 2 MiB region filter; the slots at byte 4096 (u32), the entries at
-/// byte 5 * 4096 (u64).
+/// count (`u64::MAX`: nothing saved), three tags, the 2 MiB region filter, the regions filled through global leaves
+/// ([`Control::ctlb_globals`]); the slots at byte 4096 (u32), the entries at byte 5 * 4096 (u64).
 const SAVE_COUNT: usize = 0;
 const SAVE_TAGS: usize = 1;
 const SAVE_REGIONS: usize = 4;
+const SAVE_GLOBALS: usize = 20;
 const SAVE_SLOTS: usize = 4096;
 const SAVE_ENTRIES: usize = 5 * 4096;
 /// PCID stage 3 (docs/restructure/pcid-stage3.md): this vCPU's code TLB at a CR3 load that leaves the slot it is for (the
@@ -2972,6 +2975,12 @@ pub fn ctlb_save(save: *mut u64, tags: [u64; 3]) {
     use area::pcid_code::*;
     let c = control();
     let listed = c.ctlb_listed as usize;
+    if listed == 0 {
+        unsafe { save.add(SAVE_COUNT).write(u64::MAX) };
+        return;
+    }
+    // (The outgoing slot's filter covers its code TLB's global fills: saved with its record by the switch after.)
+    crate::tables::mark_globals(c.ctlb_globals);
     if listed > area::CTLB_LIST_ENTRIES {
         unsafe { save.add(SAVE_COUNT).write(u64::MAX) };
         c.pcid_code[OVERFLOWED] += 1;
@@ -2998,6 +3007,7 @@ pub fn ctlb_save(save: *mut u64, tags: [u64; 3]) {
         for (i, r) in c.ctlb_regions.into_iter().enumerate() {
             save.add(SAVE_REGIONS + i).write(r);
         }
+        save.add(SAVE_GLOBALS).write(c.ctlb_globals);
         save.add(SAVE_COUNT).write(n as u64);
     }
     c.pcid_code[SAVES] += 1;
@@ -3037,6 +3047,7 @@ pub fn ctlb_restore(save: *mut u64, tags: [u64; 3]) {
                 }) && marked(f << 12)
             })
     };
+    let mut restored = 0;
     for k in 0..n as usize {
         let (slot, entry) = unsafe { (slots.add(k).read(), entries.add(k).read()) };
         if !live(entry) {
@@ -3051,10 +3062,14 @@ pub fn ctlb_restore(save: *mut u64, tags: [u64; 3]) {
             }
             c.ctlb_listed += 1;
             c.pcid_code[ENTRIES] += 1;
+            restored += 1;
         }
     }
-    for i in 0..16 {
-        c.ctlb_regions[i] |= unsafe { save.add(SAVE_REGIONS + i).read() };
+    if restored != 0 {
+        for i in 0..16 {
+            c.ctlb_regions[i] |= unsafe { save.add(SAVE_REGIONS + i).read() };
+        }
+        c.ctlb_globals |= unsafe { save.add(SAVE_GLOBALS).read() };
     }
     unsafe { save.add(SAVE_COUNT).write(u64::MAX) };
     c.pcid_code[RESTORES] += 1;
@@ -3063,7 +3078,9 @@ pub fn ctlb_restore(save: *mut u64, tags: [u64; 3]) {
 /// the list overflowed.
 fn ctlb_clear() {
     let c = control();
+    c.ctlb_globals = 0;
     if c.ctlb_listed == 0 {
+        c.ctlb_regions = [0; 16];
         return;
     }
     if c.ctlb_listed as usize > area::CTLB_LIST_ENTRIES {
@@ -3082,6 +3099,7 @@ fn ctlb_clear_all() {
     gtlb_clear();
     let c = control();
     c.ctlb_gen += 1;
+    c.ctlb_globals = 0;
     if c.ctlb_listed != 0 {
         unsafe { ptr::write_bytes(ctlb_table(), 0, area::CTLB_ENTRIES) };
         (c.ctlb_listed, c.ctlb_regions) = (0, [0; 16]);

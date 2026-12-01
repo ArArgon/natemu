@@ -3056,9 +3056,10 @@ fn tlb_load(s: &mut State, pcid: u64, keep: bool) {
     // A UC page shadowed for the step block before this instruction is in the outgoing slot: it goes now, not at the
     // next entry (which would look for it in the incoming slot).
     uncached_end(s);
-    // PCID stage 3: the outgoing slot's code TLB is saved before the load empties it.
+    // PCID stage 3: the outgoing slot's code TLB is saved before the load empties it (with CR4.PCIDE 0 no load keeps
+    // a slot, so nothing would restore it).
     let outgoing = tables::current_slot();
-    if let Some(save) = tables::code_save(outgoing) {
+    if let Some(save) = tables::code_save(outgoing).filter(|_| s.cpu.cr4 & CR4_PCIDE != 0) {
         cache::ctlb_save(save, code_tags(outgoing));
     }
     cache::tlb(false);

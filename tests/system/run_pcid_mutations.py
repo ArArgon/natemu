@@ -92,7 +92,9 @@ MUTATIONS = {
     # Stage 3: the code TLB per slot (crates/runtime/src/cache.rs)
     'ctlb-restore-ignores-tags': ([(CACHE, '    if (0..3).any(|i| unsafe { save.add(SAVE_TAGS + i).read() } != tags[i]) {', '    if false {')],
                                   ('pcid-kill', 'arena')),
-    'ctlb-global-unmarked': ([(CACHE, '    if walked & WALK_GLOBAL != 0 {\n        crate::tables::mark_global(rip);\n    }\n', '')], ('pcid-kill', 'global')),
+    'ctlb-global-unmarked': ([(CACHE, '        control().ctlb_globals |= 1 << ((rip >> 21) & 63);\n        crate::tables::mark_global(rip);\n', '')],
+                             ('pcid-kill', 'global')),
+    'ctlb-globals-not-saved': ([(CACHE, '    crate::tables::mark_globals(c.ctlb_globals);\n', '')], ('pcid-kill', 'global-capacity')),
     'ctlb-restore-ignores-generation': ([(CACHE, '        if !live(entry) {', '        if false {')], ('pcid-kill', 'base')),
     'writer-elsewhere-ignored': ([(CACHE, '        |slot| elsewhere |= 1 << slot,', '        |_| {},')], ('pcid-smc', 'base')),
     'reset-current-only': ([(SHADOW, '        for slot in 0..SLOTS_MAX {\n            self.drop_record(slot);\n        }\n', '')], ('pcid-pcide', 'base')),

@@ -917,7 +917,10 @@ def kill(n, variant, mutate):
     block placed through a non-global leaf (a user block is guarded only then), under P its leaf made global (CR4.PGE)
     and INVLPG V, so the code TLB is filled through a global translation; under Q, P's PTE for V moves to another frame
     (not global) and INVLPG V (it ends a global translation under every PCID: P's slot, its saved code TLB with it,
-    goes); under P with bit 63 both calls return the new frame's value.
+    goes); under P with bit 63 both calls return the new frame's value. `global-capacity`: `global` with a pool of 704
+    pages and, after the global fill under P, reads of 80 2 MiB regions (one guest PT behind 80 PD entries) that fill P's
+    sub-pool: its capacity empty clears its tables' global filter while the code TLB keeps V's entry, which the filter
+    saved with the slot must still cover.
     `arena`: a frame arena of 64 items (NATEMU_L1_ARENA_CAP); under Q, 100 computed calls into Z (a page of 100 blocks)
     rebuild it, which drops the chain items of P's saved entries; under P again (bit 63) a store into V's frame through
     P's alias of it (a kill under P, drained by the frame's chain), then both calls must return the round just stored:
@@ -927,10 +930,16 @@ def kill(n, variant, mutate):
     for v in range(n):
         m, p4, q4, p1, q1, h1 = roots(v)
         fv = FR(v, FAC)
-        g = variant == 'global'
+        g = variant in ('global', 'global-capacity')
+        cap = variant == 'global-capacity'
         m = [(a, qwords({1: fv | LEAF, 2: FR(v, FAD) | LEAF, 4: fv | LEAF, 9: CF(v) | LEAF})) if a == p1 else
              (a, qwords({1: FR(v, FBC) | LEAF, 2: fv | LEAF, 3: ZF(v) | LEAF})) if a == q1 else (a, b) for a, b in m]
         mem += m
+        if cap:     # P's PD entries 1-80 onto one PT (PZ) of one data page
+            pz, p2 = TB(v) + 0xE000, p1 - 0x1000
+            mem[:] = [(a, qwords({0: p1 | NONLEAF, **{i: pz | NONLEAF for i in range(1, 81)}})) if a == p2 else (a, b)
+                      for a, b in mem]
+            mem.append((pz, qwords({0: FR(v, FAD) | LEAF})))
         z_code = bytearray(b'\x90' * 0x1000)
         for k in range(100):
             z_code[8 * k:8 * k + 6] = b'\xb8' + k.to_bytes(4, 'little') + b'\xc3'
@@ -962,6 +971,8 @@ def kill(n, variant, mutate):
             text += (load(p4 | 1 | NOFLUSH)
                      + pick(here, 'g') + f'    mov [{p1 + 8:#x}], rax\n' + inv
                      + calls('    sub eax, r13d\n', 'the frame mapped, its leaf global')
+                     + (f'    mov esi, 1\n{l}_r:\n    mov rdx, rsi\n    shl rdx, 21\n' + mov('rcx', LOW + 0x100)
+                        + f'    add rdx, rcx\n    mov eax, [rdx]\n    inc esi\n    cmp esi, 81\n    jne {l}_r\n' if cap else '')
                      + load(q4 | 2 | NOFLUSH)
                      + pick(other, 'o') + f'    mov [{p1 + 8:#x}], rax\n    mov r13d, ecx\n' + inv
                      + load(p4 | 1 | NOFLUSH) + calls('    sub eax, r13d\n', 'the new frame after INVLPG under Q')
@@ -990,9 +1001,11 @@ def kill(n, variant, mutate):
     counters = {'base': [('k1', 'pcid.code.restores', '>=', R * n // 2), ('k1', 'pcid.code.entries', '>=', R * n // 2),
                          ('k1', 'pcid.code.killed', '>=', R * n // 2)],
                 'global': [('k1', 'pcid.switch.drop_global', '>=', R * n)],
+                'global-capacity': [('k1', 'pcid.switch.drop_global', '>=', R * n), ('k1', 'pcid.switch.capacity', '>=', R * n)],
                 'arena': [('k1', 'pcid.code.stale', '>=', R * n // 2)]}[variant]
     env = {'NATEMU_L1_ARENA_CAP': '64'} if variant == 'arena' else {}
-    return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters, env=env)]
+    extra = ['--shadow-pool-pages', '704'] if variant == 'global-capacity' else []
+    return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters, env=env, extra=extra)]
 
 
 XU = HIGH + 0x6000                              # pcid-smc `user-upper`: an upper-half user page onto the frame
@@ -1033,7 +1046,7 @@ CASES = {'pcid-arch': ('base', 'user', 'interp-pg', 'interp-cr3', 'interp-nolma'
          'pcid-invpcid': ('base',), 'pcid-pcide': ('base',), 'pcid-controls': ('base',),
          'pcid-recycle': ('base', 'pool'), 'pcid-root-swap': ('base',), 'pcid-global': ('high', 'low'),
          'pcid-nonglobal-kept': ('base',), 'pcid-smc': ('base', 'peer', 'kept', 'user-upper'),
-         'pcid-smp': ('shared', 'swap'), 'pcid-compat': ('base',), 'pcid-kill': ('base', 'global', 'arena')}
+         'pcid-smp': ('shared', 'swap'), 'pcid-compat': ('base',), 'pcid-kill': ('base', 'global', 'global-capacity', 'arena')}
 BUILD = {'pcid-arch': arch, 'pcid-flush': flush, 'pcid-invpcid': invpcid_case, 'pcid-pcide': pcide, 'pcid-controls': controls,
          'pcid-recycle': recycle, 'pcid-root-swap': root_swap, 'pcid-global': global_pages, 'pcid-nonglobal-kept': nonglobal_kept,
          'pcid-smc': smc, 'pcid-smp': smp_case, 'pcid-compat': compat, 'pcid-kill': kill}

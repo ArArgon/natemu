@@ -53,7 +53,7 @@ use crate::{
 /// 59: a guest-RAM page's IPA by arithmetic (`Control::ram_ipa`, docs/restructure/shadow-fault-cost.md).
 /// 60: PCID stages 1 and 2 (docs/restructure/pcid-design.md section 5): `Control::pcid`, `pcid_held`, `pcid_seen`,
 /// `pcid_slots`, `writer_slots`, `pcid_switch`; [`system::INVPCID`].
-/// 61: PCID stage 3, the code TLB per slot: `Control::ctlb_gen`, `pcid_code`.
+/// 61: PCID stage 3, the code TLB per slot: `Control::ctlb_gen`, `pcid_code`, `ctlb_globals`.
 pub const MODE: u64 = 61;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
@@ -2241,6 +2241,11 @@ pub mod cache {
         /// restores ([`pcid_code`]). Appended.
         pub ctlb_gen: u64,
         pub pcid_code: [u64; pcid_code::COUNT],
+        /// PCID stage 3: the 2 MiB regions (bit `(va >> 21) & 63`, the shadow slots' global filter's) of the user code
+        /// TLB's entries filled through a global leaf, set by every such fill and cleared only with the code TLB's
+        /// entries, so the filter of the slot it is saved with covers them even after the slot's own tables (and their
+        /// filter) were emptied meanwhile (a capacity empty, a full reset). Appended.
+        pub ctlb_globals: u64,
     }
     /// [`Control::pcid_code`]'s counters (PCID stage 3, the code TLB per slot): saves at a switch, saves refused (the list
     /// had overflowed), restores, entries restored, restores refused (a tag moved: the slot's shadows went, a code-side

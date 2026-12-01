@@ -649,6 +649,11 @@ impl<M: Maintenance> Space<M> {
     }
     /// A filter bit for `va`'s 2 MiB region: a slot holds (or may hold) a global translation there, outside the kept half
     /// (which every slot shares). Callers with a translation whose G they do not know (an all-ones or ROM shadow) mark it.
+    /// PCID stage 3: the current slot's filter gains the regions `mask` (bits as [`mark_global`]'s).
+    pub fn mark_globals(&mut self, mask: u64) {
+        let g = self.get(STATE_OFFSET, GLOBALS);
+        self.set(STATE_OFFSET, GLOBALS, g | mask);
+    }
     pub fn mark_global(&mut self, va: u64) {
         if self.kept(va) {
             return;

@@ -245,6 +245,10 @@ fn retry_capacity(space: &mut Space<Tlb>, mut install: impl FnMut(&mut Space<Tlb
 pub fn mark_global(va: u64) {
     space(false).mark_global(va)
 }
+/// PCID stage 3: the current slot's global filter gains `mask` ([`Space::mark_globals`]).
+pub fn mark_globals(mask: u64) {
+    space(false).mark_globals(mask)
+}
 /// The IPA of guest-physical page `gpa` of `ram` (its resident alias's, through the resident's own mapping), `None` outside it.
 pub fn ipa(ram: &GuestRam, gpa: u64) -> Option<u64> {
     native(ram.range(gpa & !4095, 4096)? as u64)
