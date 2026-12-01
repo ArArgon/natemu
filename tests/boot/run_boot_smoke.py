@@ -46,8 +46,10 @@ region's worth; shared-code plan chunk 2) of which each takes only REGION_CAP by
 NATEMU_REGION_CAP; in store mode the store has exactly N regions, `--shared-code`, of REGION_CAP each,
 NATEMU_STORE_REGION_CAP), so the boot's code fills region 0 and goes on in the later ones, flushing when the row is full. Each
 boot must then also show, on the BSP, code placed in the row's last region (the driver's `k1.peak[0]`, the active
-allocator's highest fill point across reclamations, a code-area offset: at least N - 1 regions' 128 MiB) and at least one flush of the row beside the driver's first:
-a real SMP boot runs its dispatcher, probes and linker through the regions' head aliases (`boot-startup-regions`, N = 2:
+allocator's highest fill point across reclamations, a code-area offset: at least N - 1 regions' 128 MiB) and at least one flush
+beside the driver's first, and, on some vCPU, a flush because the row was full (`resets.code` in the `natemu-unified vcpu V`
+lines NATEMU_FP_TRAP_COUNTS prints: the store is shared, so whichever vCPU's code first finds it full flushes it and the
+others join that flush; which one that is depends on timing): a real SMP boot runs its dispatcher, probes and linker through the regions' head aliases (`boot-startup-regions`, N = 2:
 a head branch that left the last region for one above would fault, where with more regions it lands on the head again
 from an odd region).
 
@@ -280,6 +282,7 @@ def startup(a, n, mailbox):
     env.pop('NATEMU_REGION_CAP', None)
     env.pop('NATEMU_STORE_REGION_CAP', None)
     if a.regions:
+        env['NATEMU_FP_TRAP_COUNTS'] = '1'   # (each vCPU's unified counters on stderr at the end: its resets by cause)
         env['NATEMU_REGION_CAP'] = str(REGION_CAP)
         env['NATEMU_STORE_REGION_CAP'] = str(REGION_CAP // STORE_CHUNK_BYTES)
     t0 = time.monotonic()
@@ -307,14 +310,17 @@ def startup(a, n, mailbox):
             diffs.append(f"sparse-rc: {fields.get('sparse-rc')!r}, want '42' (tests/boot/sparse_static.asm)")
         if not sum(e or 0 for e in evictions):
             diffs.append(f'evictions {evictions!r} with a pool of {pool} pages, want some (the full-pool reset untested)')
-    # Regions (`--regions`): the BSP's row is N regions and its code reached a later one after exhausting the row at least once.
+    # Regions (`--regions`): the BSP's row is N regions and its code reached a later one, and the row was found full and
+    # flushed at least once, by whichever vCPU's code found it full first (the others join that flush as peers).
     k1 = rep.get('stats', {}).get('k1', {})
+    code_resets = [json.loads(line.split(' ', 3)[3]).get('resets', {}).get('code', 0)
+                   for line in err.splitlines() if line.startswith('natemu-unified vcpu ')]
     regions = dict(regions=k1.get('regions'), peak=(k1.get('peak') or [None])[0], flushes=k1.get('flushes'),
-                   full=(k1.get('full') or [0])[0], ctr_el0=k1.get('ctr_el0'))
+                   full=(k1.get('full') or [0])[0], code_resets=code_resets, ctr_el0=k1.get('ctr_el0'))
     if a.regions and ((regions['regions'] or [0])[0] != a.regions or (regions['peak'] or 0) < (a.regions - 1) * REGION_BYTES
-                      or (regions['flushes'] or 0) < 2 or regions['full'] < 1):
+                      or (regions['flushes'] or 0) < 2 or len(code_resets) != n or sum(code_resets) < 1):
         diffs.append(f'regions {regions!r}: want a row of {a.regions}, code placed past {(a.regions - 1) * REGION_BYTES:#x} (the last region), '
-                     'full[0] >= 1 and a flush of the full row')
+                     f'and a flush of the full row on some vCPU (code_resets, one per vCPU, summing to 1 or more)')
     cmos = {x['port']: [x['reads'], x['writes']] for x in rep.get('ports', []) if x['port'] in ('0x70', '0x71')}
     return dict(case=name, vcpus=n, mailbox=mailbox, ok=not diffs, diffs=diffs, wall_s=wall, evictions=evictions, code=regions,
                 run_s=rep.get('stats', {}).get('seconds'), uptime_s=fields.get('uptime'),
