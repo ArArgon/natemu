@@ -2251,8 +2251,11 @@ pub mod cache {
         pub const RESTORES: usize = 2;
         pub const ENTRIES: usize = 3;
         pub const STALE: usize = 4;
-        pub const COUNT: usize = 5;
-        pub const NAMES: [&str; COUNT] = ["saves", "overflowed", "restores", "entries", "stale"];
+        /// Saved entries left out at a restore: their frame's code generation moved since (a kill while the slot
+        /// waited drained the tables then current, not the saved copy), or this vCPU no longer marks the frame.
+        pub const KILLED: usize = 5;
+        pub const COUNT: usize = 6;
+        pub const NAMES: [&str; COUNT] = ["saves", "overflowed", "restores", "entries", "stale", "killed"];
     }
     /// PCID stage 2: the shadow slots a launch gives each vCPU when `NATEMU_PCID_SLOTS` is unset.
     pub const PCID_SLOTS_DEFAULT: u64 = 8;

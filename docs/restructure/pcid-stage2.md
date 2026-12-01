@@ -21,7 +21,11 @@ chunks not built (below).
   (paging controls, MTRR, remaps, peers' `SHADOWS`, a lossy writable map, pool capacity, the uncached list); a writable
   shadow of a frame turned code found in it (the writable map's entries carry their slot and an epoch per slot; a peer's
   `DROPS` the same); an INVLPG or #PF of a 2 MiB region where a slot holds a global translation outside the kept half
-  (design 2.7's filter, also set by every all-ones and ROM shadow, whose leaf's G the install does not see).
+  (design 2.7's filter, also set by every all-ones and ROM shadow, whose leaf's G the install does not see). The filter
+  is the slot's own: saved in its record at a switch, loaded with it, and cleared only with the slot's tables (an empty,
+  a drop, a reset). That is sound because a bit can only be stale in the safe direction: it says the slot may hold a
+  global translation in that region, and while the tables it describes are kept nothing of them goes without the bit;
+  when they go, the bit goes with them.
 - **Capacity**: a full sub-pool empties its own slot and retries once; a full kept half (or a second failure) resets
   everything, as before.
 - A UC page shadowed for a step goes before the switch (it is in the outgoing slot).
@@ -35,8 +39,11 @@ no-flush load accept either frame where the SDM does, so they exercise retention
 `pcid-invpcid` (types 0 and 3 under another PCID before a no-flush load) and `pcid-pcide` (nothing of before PCIDE 1 to
 0 comes back); new: `pcid-recycle` (10 PCIDs on 8 slots; `pool`: a 704-page pool, slots filling), `pcid-root-swap`,
 `pcid-global` (`high`, `low`), `pcid-nonglobal-kept`, `pcid-smc` (`base`, `peer`, `kept`, `user-upper`), each with a
-`-mutated` twin. Unit tests: the slot machinery and the writable map's slots (`shadow.rs`, `writers.rs`). Resident
-mutations: `tests/system/run_pcid_mutations.py`.
+`-mutated` twin; `pcid-smp` (`shared`, `swap`: 2 and 4 vCPUs switching PCIDs over shared tables, a peer's write
+dropping a waiting slot) and `pcid-compat` (32-bit user code under a no-flush load, its compat level-1 copies saved and
+restored); `pcid-flush-one-slot` and `pcid-invpcid-one-slot` (`NATEMU_PCID_SLOTS=1`: the same oracles with every load
+emptying). Unit tests: the slot machinery and the writable map's slots (`shadow.rs`, `writers.rs`). Resident mutations:
+`tests/system/run_pcid_mutations.py`.
 
 ## Profile (Mac mini M4, one boot each, December 1)
 
@@ -127,7 +134,11 @@ An independent review of 6b1380ab..82106394 (December 1) found three substantive
 writable map's dedupe let a kept-half entry cover a slot's CPL 3 shadow of the same upper-half page (so `mark` could
 miss it in a waiting slot; now exact entries only, case `pcid-smc user-upper`, mutation `kept-covers-slot`); all-ones
 and ROM shadows of global leaves did not set the global filter (now every such install does); a full sub-pool reset
-every slot (now it empties its own, design 2.2). Its minor points taken: a reset keeps the current slot's PCID. Left:
-`GLOBALS` cleared only by a full reset; the break-before-make argument at the switch (nothing at EL1 makes an access to
-a guest address between the root stores and the ASID invalidation, which removes any conflicting entry before the
-`eret`) deserves a comment in the code; no `pcid-smp` migration storm and no compat32 case; no system case at one slot.
+every slot (now it empties its own, design 2.2). Its minor points taken: a reset keeps the current slot's PCID. Its
+leftovers, done in 26284f94: `GLOBALS` was one word for every slot, cleared only by a full reset (now each slot's own,
+above); the break-before-make argument at the switch (nothing at EL1 makes an access to a guest address between the
+root stores and the ASID invalidation, which removes any conflicting entry before the `eret`) is a comment at
+`Space::switch`; `pcid-smp` and `pcid-compat` were added (mutations `writer-elsewhere-ignored-smp`,
+`compat-not-unlinked`, `globals-not-saved`); the one-slot cases run the stage 1 oracles at `NATEMU_PCID_SLOTS=1`.
+
+Stage 3 (the code side per slot) continues on this branch: [pcid-stage3.md](pcid-stage3.md).

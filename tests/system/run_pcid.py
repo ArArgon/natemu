@@ -903,6 +903,9 @@ def compat(n, variant, mutate):
 
 
 CL = LOW + 0x9000                               # pcid-kill: a user code page that calls V directly (a linked transfer)
+CF = lambda v: 0x3BC000 + 0x1000 * v            # pcid-kill: CL's frame (outside FR: frames() writes those last)
+ZF = lambda v: 0x3BE000 + 0x1000 * v            # pcid-kill `arena`: Z's frame, 100 blocks `mov eax, k; ret` 8 bytes apart
+Z, VX = LOW + 0x3000, LOW + 0x4000              # pcid-kill `arena`: Z under Q; P's writable alias of V's frame
 
 
 def kill(n, variant, mutate):
@@ -911,42 +914,67 @@ def kill(n, variant, mutate):
     entry with the page's frame and code generation). `base`: under P, the calls; under Q (bit 63: P's slot waits with its
     code TLB saved), a store into V's frame through Q's D (a kill: the frame's generation moves); under P again (bit 63:
     its code TLB restored, the entry of the old generation), both calls must return the round just stored. `global`: V's
-    leaf global (CR4.PGE): under Q, P's PTE for V moves to another frame and INVLPG V (it ends a global translation under
-    every PCID: P's slot, its saved code TLB with it, goes); under P with bit 63 both calls return the new frame's value.
-    `arena`: `base` with a frame arena of 64 items (NATEMU_L1_ARENA_CAP), rebuilt all the time: saved code TLBs refused."""
+    block placed through a non-global leaf (a user block is guarded only then), under P its leaf made global (CR4.PGE)
+    and INVLPG V, so the code TLB is filled through a global translation; under Q, P's PTE for V moves to another frame
+    (not global) and INVLPG V (it ends a global translation under every PCID: P's slot, its saved code TLB with it,
+    goes); under P with bit 63 both calls return the new frame's value.
+    `arena`: a frame arena of 64 items (NATEMU_L1_ARENA_CAP); under Q, 100 computed calls into Z (a page of 100 blocks)
+    rebuild it, which drops the chain items of P's saved entries; under P again (bit 63) a store into V's frame through
+    P's alias of it (a kill under P, drained by the frame's chain), then both calls must return the round just stored:
+    a saved code TLB restored after a rebuild would keep V's entry past that kill."""
     R = 40
     mem, bodies, checks = [], [], []
     for v in range(n):
         m, p4, q4, p1, q1, h1 = roots(v)
         fv = FR(v, FAC)
         g = variant == 'global'
-        vleaf = lambda f: f | LEAF | (GLOBAL if g else 0)
-        m = [(a, qwords({1: vleaf(fv), 2: FR(v, FAD) | LEAF, 9: FR(v, FCR) | LEAF})) if a == p1 else
-             (a, qwords({1: FR(v, FBC) | LEAF, 2: fv | LEAF})) if a == q1 else (a, b) for a, b in m]
+        m = [(a, qwords({1: fv | LEAF, 2: FR(v, FAD) | LEAF, 4: fv | LEAF, 9: CF(v) | LEAF})) if a == p1 else
+             (a, qwords({1: FR(v, FBC) | LEAF, 2: fv | LEAF, 3: ZF(v) | LEAF})) if a == q1 else (a, b) for a, b in m]
         mem += m
+        z_code = bytearray(b'\x90' * 0x1000)
+        for k in range(100):
+            z_code[8 * k:8 * k + 6] = b'\xb8' + k.to_bytes(4, 'little') + b'\xc3'
+        mem.append((ZF(v), bytes(z_code)))
         c_code = bytearray(b'\x90' * 0x200)
         rel = (V + 0x100) - (CL + 0x100 + 5)
         c_code[0x100:0x106] = b'\xe8' + (rel & 0xffffffff).to_bytes(4, 'little') + b'\xc3'
-        mem.append((FR(v, FCR), bytes(c_code)))
+        mem.append((CF(v), bytes(c_code)))
         c = Checks(v, mutate)
         load = lambda value: mov('rax', value) + '    xor ebx, ebx\n' + f'    int {VEC_SVC:#x}\n'
         inv = mov('rax', V) + '    mov ebx, 1\n' + f'    int {VEC_SVC:#x}\n'
-        calls = lambda want, what: (c.value(call_v() + want, [0], f'V, computed: {what}')
-                                    + c.value(call_v(CL) + want, [0], f'V through C, linked: {what}'))
+        # The linked call first: a computed call fills the code TLB entry afresh (the dispatcher walks), which would
+        # hide a stale restored entry from the linked one after it.
+        calls = lambda want, what: (c.value(call_v(CL) + want, [0], f'V through C, linked: {what}')
+                                    + c.value(call_v() + want, [0], f'V, computed: {what}'))
         l = U.lab('k')
         if g:
-            cur = [FAC]
-            def toggle():
-                cur[0] = FA2C if cur[0] == FAC else FAC
-            text = f'    mov r12d, 1\n    mov r13d, {VAL(v, FAC):#x}\n{l}:\n'
-            text += (load(p4 | 1 | NOFLUSH) + calls('    sub eax, r13d\n', 'the frame mapped')
+            # r13d: the value of V's frame now. `pick(pte, x)`: eax `pte(k)` for the frame now (k), ecx the other
+            # frame's value (labels `x`).
+            def pick(pte, x):
+                return (f'    cmp r13d, {VAL(v, FAC):#x}\n    jne {l}_{x}\n    mov eax, {pte(FAC):#x}\n'
+                        f'    mov ecx, {VAL(v, FA2C):#x}\n    jmp {l}_{x}e\n{l}_{x}:\n    mov eax, {pte(FA2C):#x}\n'
+                        f'    mov ecx, {VAL(v, FAC):#x}\n{l}_{x}e:\n')
+            here = lambda k: FR(v, k) | LEAF | GLOBAL
+            other = lambda k: FR(v, FA2C if k == FAC else FAC) | LEAF
+            # (V's block on its first frame placed through the non-global leaf first, so both frames' are guarded.)
+            text = load(p4 | 1 | NOFLUSH) + call_v(CL) + call_v()
+            text += f'    mov r12d, 1\n    mov r13d, {VAL(v, FAC):#x}\n{l}:\n'
+            text += (load(p4 | 1 | NOFLUSH)
+                     + pick(here, 'g') + f'    mov [{p1 + 8:#x}], rax\n' + inv
+                     + calls('    sub eax, r13d\n', 'the frame mapped, its leaf global')
                      + load(q4 | 2 | NOFLUSH)
-                     # V's PTE to the other frame (r13d: its value), and INVLPG V under Q.
-                     + f'    mov eax, {vleaf(FR(v, FA2C)):#x}\n    mov ecx, {VAL(v, FA2C):#x}\n    cmp r13d, {VAL(v, FAC):#x}\n'
-                     + f'    je {l}_a\n    mov eax, {vleaf(fv):#x}\n    mov ecx, {VAL(v, FAC):#x}\n{l}_a:\n'
-                     + f'    mov [{p1 + 8:#x}], rax\n    mov r13d, ecx\n' + inv
+                     + pick(other, 'o') + f'    mov [{p1 + 8:#x}], rax\n    mov r13d, ecx\n' + inv
                      + load(p4 | 1 | NOFLUSH) + calls('    sub eax, r13d\n', 'the new frame after INVLPG under Q')
                      + f'    inc r12d\n    cmp r12d, {R + 1}\n    jne {l}\n')
+        elif variant == 'arena':
+            text = (f'    mov r12d, 1\n{l}:\n'
+                    + load(p4 | 1 | NOFLUSH) + call_v(CL) + call_v()
+                    + load(q4 | 2 | NOFLUSH)
+                    + f'    xor esi, esi\n{l}_z:\n' + mov('rdx', Z) + '    lea rdx, [rdx + rsi * 8]\n    call rdx\n'
+                    + f'    inc esi\n    cmp esi, 100\n    jne {l}_z\n'
+                    + load(p4 | 1 | NOFLUSH) + mov('rdx', VX + 0x101) + '    mov [rdx], r12d\n'
+                    + calls('    sub eax, r12d\n', 'the round, stored under P after a rebuild under Q')
+                    + f'    inc r12d\n    cmp r12d, {R + 1}\n    jne {l}\n')
         else:
             text = (f'    mov r12d, 1\n{l}:\n'
                     + load(p4 | 1 | NOFLUSH) + call_v() + call_v(CL)
@@ -959,9 +987,10 @@ def kill(n, variant, mutate):
         body = (cr4_or(PCIDE | (PGE if g else 0)) + set_cr3(p4 | 1) + U.to_user(v, 'pcid_user') + 'pcid_user:\n'
                 + text + '    int 0x80\n')
         bodies.append(program(v, p4, body, svc=svc))
-    counters = {'base': [('k1', 'pcid.code.restores', '>=', R * n // 2), ('k1', 'pcid.code.entries', '>=', R * n // 2)],
-                'global': [('k1', 'pcid.switch.drop_global', '>=', R * n // 2)],
-                'arena': [('k1', 'pcid.code.stale', '>=', 1)]}[variant]
+    counters = {'base': [('k1', 'pcid.code.restores', '>=', R * n // 2), ('k1', 'pcid.code.entries', '>=', R * n // 2),
+                         ('k1', 'pcid.code.killed', '>=', R * n // 2)],
+                'global': [('k1', 'pcid.switch.drop_global', '>=', R * n)],
+                'arena': [('k1', 'pcid.code.stale', '>=', R * n // 2)]}[variant]
     env = {'NATEMU_L1_ARENA_CAP': '64'} if variant == 'arena' else {}
     return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters, env=env)]
 

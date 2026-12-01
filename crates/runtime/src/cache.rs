@@ -3004,8 +3004,14 @@ pub fn ctlb_save(save: *mut u64, tags: [u64; 3]) {
 }
 /// PCID stage 3: restores the code TLB saved at `save` into this vCPU's (empty after the load's clear) when its tags
 /// are `tags` (the vCPU's full shadow epoch, the slot's epoch, [`Control::ctlb_gen`]: nothing of the slot went since,
-/// and no code-side reset came): its entries, listed again, and its region filter. Each entry names a page, a frame and
-/// that frame's code generation, which every guard stub compares, so a frame killed meanwhile makes its entry miss.
+/// and no code-side reset came): its entries, listed again, and its region filter.
+///
+/// Each entry is admitted again as `admit` admits a record: its frame's code generation now (low 16 bits) must be the
+/// one it holds, no wrap latched, and the frame still marked by this vCPU. A guard stub compares an entry with the
+/// generation it was placed under, not the frame's current one: a kill protects through the drain of the tables then
+/// current (sequence E), which never reaches a saved copy, so an entry of a frame killed while its slot waited would
+/// enter the dead block. A kill that bumps after this read kicks this vCPU, whose drain finds the entry by the frame's
+/// chain: its items stay until a drain of that frame (after a bump) or an arena rebuild (which moves `ctlb_gen`).
 pub fn ctlb_restore(save: *mut u64, tags: [u64; 3]) {
     use area::pcid_code::*;
     let n = unsafe { save.add(SAVE_COUNT).read() };
@@ -3020,8 +3026,23 @@ pub fn ctlb_restore(save: *mut u64, tags: [u64; 3]) {
     }
     let slots = save.cast::<u8>().wrapping_add(SAVE_SLOTS).cast::<u32>();
     let entries = save.cast::<u8>().wrapping_add(SAVE_ENTRIES).cast::<u64>();
+    let gens = page_gens();
+    let wrapped = gen_wrapped() != 0;
+    let live = |entry: u64| {
+        !wrapped
+            && area::ctlb_frame(entry).is_some_and(|f| {
+                gens.get(f as usize).is_some_and(|g| {
+                    let g = g.load(SeqCst);
+                    g != area::store::GEN_ROLLED && u64::from(g) & 0xffff == entry >> 48
+                }) && marked(f << 12)
+            })
+    };
     for k in 0..n as usize {
         let (slot, entry) = unsafe { (slots.add(k).read(), entries.add(k).read()) };
+        if !live(entry) {
+            c.pcid_code[KILLED] += 1;
+            continue;
+        }
         let at = ctlb_table().wrapping_add(slot as usize & (area::CTLB_ENTRIES - 1));
         if unsafe { at.read() } == 0 && (c.ctlb_listed as usize) < area::CTLB_LIST_ENTRIES {
             unsafe {
@@ -3029,6 +3050,7 @@ pub fn ctlb_restore(save: *mut u64, tags: [u64; 3]) {
                 ctlb_list().add(c.ctlb_listed as usize).write(slot);
             }
             c.ctlb_listed += 1;
+            c.pcid_code[ENTRIES] += 1;
         }
     }
     for i in 0..16 {
@@ -3036,7 +3058,6 @@ pub fn ctlb_restore(save: *mut u64, tags: [u64; 3]) {
     }
     unsafe { save.add(SAVE_COUNT).write(u64::MAX) };
     c.pcid_code[RESTORES] += 1;
-    c.pcid_code[ENTRIES] += n;
 }
 /// Frame-keyed plan 8.2: the code TLB emptied (a CR3 load, a global flush, a reset): the listed slots, or the whole table when
 /// the list overflowed.
