@@ -5516,8 +5516,10 @@ fn writers_table() -> &'static mut [[u64; 2]] {
     unsafe { core::slice::from_raw_parts_mut(lookup_area(area::WRITERS), natemu_abi::writers::ENTRIES) }
 }
 fn writer_epochs() -> natemu_abi::writers::Epochs {
-    let [full, cr3, lossy] = control().writer_epochs;
-    natemu_abi::writers::Epochs { full, cr3, lossy }
+    let c = control();
+    let [full, _, lossy] = c.writer_epochs;
+    let slot = crate::tables::current_slot();
+    natemu_abi::writers::Epochs { full, cr3: c.writer_slots[slot], lossy, slot, others: c.writer_slots }
 }
 /// Records that this vCPU installed a writable shadow of `va` (in the space of `user`) onto `gpa`'s page; a full probe
 /// window makes the map lossy until the next full reset.
@@ -5535,9 +5537,14 @@ pub fn writable_installed(user: bool, va: u64, gpa: u64) {
 pub fn writers_reset() {
     control().writer_epochs[0] += 1;
 }
-/// A CR3 load removed every shadow but the kept half's: the other entries die.
-pub fn writers_cr3() {
-    control().writer_epochs[1] += 1;
+/// PCID stage 2: the shadows of the slots `dropped` names (bit per slot) went: their entries die.
+pub fn writers_dropped(dropped: u64) {
+    let c = control();
+    for slot in 0..c.writer_slots.len() {
+        if dropped >> slot & 1 != 0 {
+            c.writer_slots[slot] += 1;
+        }
+    }
 }
 /// Removes this vCPU's writable shadows of `gpa`'s page (both spaces, with their TLB entries) and then its writable bit
 /// of the page; `false` (nothing done) when the map is lossy: the caller resets every shadow instead.
@@ -5549,13 +5556,32 @@ pub fn drop_writable(gpa: u64) -> Result<bool, natemu_abi::shadow::Error> {
         return Ok(false);
     }
     let mut failed = None;
-    let n = drop_page(writers_table(), &e, gpa >> 12, |va| {
-        if let Err(err) = crate::tables::unmap(va) {
-            failed = Some(err);
-        }
-    });
+    let mut elsewhere = 0u64;
+    let n = drop_page(
+        writers_table(),
+        &e,
+        gpa >> 12,
+        |va| {
+            if let Err(err) = crate::tables::unmap(va) {
+                failed = Some(err);
+            }
+        },
+        |slot| elsewhere |= 1 << slot,
+    );
     if let Some(err) = failed {
         return Err(err);
+    }
+    // PCID stage 2: a writable shadow in a slot not current: that slot's shadows go (none of it is walked or cached:
+    // one-ASID slots), and its entries die.
+    if elsewhere != 0 {
+        let mut dropped = 0u64;
+        for slot in 0..natemu_abi::shadow::SLOTS_MAX {
+            if elsewhere >> slot & 1 != 0 && crate::tables::drop_slot(slot) {
+                dropped |= 1 << slot;
+            }
+        }
+        writers_dropped(elsewhere);
+        control().pcid_switch[area::pcid_switch::DROP_WRITER] += u64::from(dropped.count_ones());
     }
     {
         let c = control();

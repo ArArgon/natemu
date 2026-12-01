@@ -1984,9 +1984,12 @@ struct K1Pcid {
     installs: Members<&'static str, u64>,
     invpcid: [u64; 4],
     distinct: u64,
+    /// PCID stage 2: the shadow slots (`Control::pcid_slots`) and what CR3 loads did with them (`cache::pcid_switch`).
+    slots: u64,
+    switch: Members<&'static str, u64>,
 }
 impl K1Pcid {
-    fn new(c: &[u64; cache::pcid::COUNT]) -> Self {
+    fn new(c: &[u64; cache::pcid::COUNT], slots: u64, switch: &[u64; cache::pcid_switch::COUNT]) -> Self {
         use cache::pcid::*;
         let forms = || FORMS.into_iter();
         Self {
@@ -1997,10 +2000,14 @@ impl K1Pcid {
                 .collect(),
             invpcid: c[INVPCID..INVPCID + 4].try_into().unwrap(),
             distinct: c[DISTINCT],
+            slots,
+            switch: cache::pcid_switch::NAMES.into_iter().zip(switch.iter().copied()).collect(),
         }
     }
     fn is_empty(&self) -> bool {
-        self.loads.0.iter().chain(&self.installs.0).all(|&(_, n)| n == 0) && self.invpcid == [0; 4] && self.distinct == 0
+        self.loads.0.iter().chain(&self.installs.0).chain(&self.switch.0).all(|&(_, n)| n == 0)
+            && self.invpcid == [0; 4]
+            && self.distinct == 0
     }
 }
 /// Page-currency plan chunk 0 (`natemu_abi::page_study::Counts`): fetch walks by caller (`[revalidation, placement]`) with the
@@ -2217,7 +2224,7 @@ impl K1 {
                 disagree: c.page_disagree,
                 split_2m: c.page_split_2m,
             },
-            pcid: K1Pcid::new(&c.pcid),
+            pcid: K1Pcid::new(&c.pcid, c.pcid_slots, &c.pcid_switch),
             fast_miss: K1FastMiss {
                 taken: c.fast_taken,
                 declined: cache::fast_decline::NAMES
@@ -6198,6 +6205,17 @@ pub fn run(
         Err(e) => return Err(format!("NATEMU_LOW_CR3: {e}")),
     };
     area.write_record(control + std::mem::offset_of!(cache::Control, low_cr3_off), low_cr3);
+    // PCID stage 2: NATEMU_PCID_SLOTS=K gives each vCPU K shadow slots (1 to natemu_abi::shadow::SLOTS_MAX; 1: one, every
+    // CR3 load empties it); unset, cache::PCID_SLOTS_DEFAULT.
+    let slots = match std::env::var("NATEMU_PCID_SLOTS") {
+        Ok(v) => match v.parse::<u64>() {
+            Ok(k) if (1..=natemu_abi::shadow::SLOTS_MAX as u64).contains(&k) => k,
+            _ => return Err(format!("NATEMU_PCID_SLOTS={v}: 1 to {}", natemu_abi::shadow::SLOTS_MAX)),
+        },
+        Err(std::env::VarError::NotPresent) => cache::PCID_SLOTS_DEFAULT,
+        Err(e) => return Err(format!("NATEMU_PCID_SLOTS: {e}")),
+    };
+    area.write_record(control + std::mem::offset_of!(cache::Control, pcid_slots), slots);
     // U6, test only (K1's `u4-guard-xkill-far*`): NATEMU_GUARD_FAR_TEST=1 takes every dead guard stub's successor as out
     // of `b` reach, so the stub is made checked (`cache::Control::guard_far_test`).
     let guard_far = match std::env::var("NATEMU_GUARD_FAR_TEST").as_deref() {

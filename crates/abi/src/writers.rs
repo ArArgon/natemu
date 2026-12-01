@@ -1,10 +1,11 @@
 //! Per-vCPU reverse map of the writable shadows a vCPU installed (docs/writable-drop.md), so that `mark` can remove its
 //! own writable shadows of one guest-physical page instead of every shadow it holds.
 //!
-//! An entry is two words: `[va | KEPT | VALID, page | full tag << 32 | cr3 tag << 48]` (`va` page-aligned, `page` the
-//! guest-physical page number). It is *live* while its tags equal the vCPU's epochs ([`Epochs`]): the full epoch moves
-//! at every full shadow reset, the cr3 epoch at every CR3 load that kept the kept half (the supervisor space's upper
-//! half), which outlives the latter. A live entry is never evicted; an insert that finds no slot in its probe window
+//! An entry is two words: `[va | slot << 2 | KEPT | VALID, page | full tag << 32 | slot tag << 48]` (`va` page-aligned,
+//! `page` the guest-physical page number). It is *live* while its tags equal the vCPU's epochs ([`Epochs`]): the full
+//! epoch moves at every full shadow reset, a slot's epoch (PCID stage 2: the shadow slot the entry's shadow is in,
+//! `natemu_abi::shadow::Space::switch`) whenever that slot's shadows go (a CR3 load that empties it, its eviction, its
+//! drop), and a kept-half entry (the supervisor space's upper half, shared by every slot) outlives them all. A live entry is never evicted; an insert that finds no slot in its probe window
 //! makes the map lossy for the current full epoch, and a lossy map answers no drop (the caller resets everything).
 //!
 //! Over-approximation is always allowed (a dead entry looking live, an entry whose shadow was removed by an INVLPG): it
@@ -20,12 +21,26 @@ pub const VALID: u64 = 1;
 pub const KEPT: u64 = 2;
 const TAG_MASK: u64 = 0xffff;
 
-/// The vCPU's epochs and the lossy mark (`lossy == full + 1` while the current full epoch is lossy).
+/// The vCPU's epochs and the lossy mark (`lossy == full + 1` while the current full epoch is lossy): `cr3` is the
+/// current slot's (`slot`) epoch, `others` every slot's (`others[slot]` is not read).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Epochs {
     pub full: u64,
     pub cr3: u64,
     pub lossy: u64,
+    pub slot: usize,
+    pub others: [u64; SLOTS],
+}
+/// Slots an entry may name ([`crate::shadow::SLOTS_MAX`]).
+pub const SLOTS: usize = crate::shadow::SLOTS_MAX;
+const SLOT_SHIFT: u64 = 2;
+const SLOT_MASK: u64 = 7;
+const _: () = assert!(SLOTS as u64 <= SLOT_MASK + 1);
+impl Epochs {
+    /// The epoch of slot `slot`.
+    fn of(&self, slot: usize) -> u64 {
+        if slot == self.slot { self.cr3 } else { self.others[slot % SLOTS] }
+    }
 }
 impl Epochs {
     pub fn lossy(&self) -> bool {
@@ -49,11 +64,15 @@ fn slot(home: usize, i: usize) -> usize {
 fn second(page: u64, e: &Epochs) -> u64 {
     (page & 0xffff_ffff) | (e.full & TAG_MASK) << 32 | (e.cr3 & TAG_MASK) << 48
 }
+/// The slot entry `w`'s shadow is in (a kept entry's: any).
+pub fn slot_of(w: [u64; 2]) -> usize {
+    ((w[0] >> SLOT_SHIFT) & SLOT_MASK) as usize
+}
 /// Whether entry `w` is live under epochs `e`.
 pub fn live(w: [u64; 2], e: &Epochs) -> bool {
     w[0] & VALID != 0
         && (w[1] >> 32) & TAG_MASK == e.full & TAG_MASK
-        && (w[0] & KEPT != 0 || (w[1] >> 48) & TAG_MASK == e.cr3 & TAG_MASK)
+        && (w[0] & KEPT != 0 || (w[1] >> 48) & TAG_MASK == e.of(slot_of(w)) & TAG_MASK)
 }
 fn page_of(w: [u64; 2]) -> u64 {
     w[1] & 0xffff_ffff
@@ -64,7 +83,7 @@ fn page_of(w: [u64; 2]) -> u64 {
 /// (a slot before it died since) is not, so a shadow may be recorded twice: an over-approximation that costs only a
 /// second unmap at its drop. Returns false when the window was full of live entries: the caller marks the map lossy.
 pub fn insert(table: &mut [[u64; 2]], e: &Epochs, user: bool, va: u64, page: u64) -> bool {
-    let first = [va & !4095 | if kept(user, va) { KEPT } else { 0 } | VALID, second(page, e)];
+    let first = [va & !4095 | (e.slot as u64 & SLOT_MASK) << SLOT_SHIFT | if kept(user, va) { KEPT } else { 0 } | VALID, second(page, e)];
     let h = home(page);
     for i in 0..WINDOW {
         let s = slot(h, i);
@@ -73,7 +92,7 @@ pub fn insert(table: &mut [[u64; 2]], e: &Epochs, user: bool, va: u64, page: u64
             table[s] = first;
             return true;
         }
-        // Same shadow already recorded; a kept entry also covers a non-kept one of the same va.
+        // Same shadow already recorded (in the same slot); a kept entry also covers a non-kept one of the same va.
         if w[0] & !KEPT == first[0] & !KEPT
             && page_of(w) == page & 0xffff_ffff
             && (w[0] & KEPT != 0 || first[0] & KEPT == 0)
@@ -84,15 +103,27 @@ pub fn insert(table: &mut [[u64; 2]], e: &Epochs, user: bool, va: u64, page: u64
     false
 }
 
-/// Calls `unmap(va)` for every live entry of guest page `page` and invalidates it. Returns how many.
-pub fn drop_page(table: &mut [[u64; 2]], e: &Epochs, page: u64, mut unmap: impl FnMut(u64)) -> usize {
+/// For every live entry of guest page `page`: `unmap(va)` when its shadow is in the current slot or the kept half, else
+/// `elsewhere(slot)` (PCID stage 2: the slot not current that holds it; the caller drops that slot's shadows); the entry
+/// is invalidated. Returns how many.
+pub fn drop_page(
+    table: &mut [[u64; 2]],
+    e: &Epochs,
+    page: u64,
+    mut unmap: impl FnMut(u64),
+    mut elsewhere: impl FnMut(usize),
+) -> usize {
     let h = home(page);
     let mut n = 0;
     for i in 0..WINDOW {
         let s = slot(h, i);
         let w = table[s];
         if live(w, e) && page_of(w) == page & 0xffff_ffff {
-            unmap(w[0] & !4095);
+            if w[0] & KEPT != 0 || slot_of(w) == e.slot {
+                unmap(w[0] & !4095);
+            } else {
+                elsewhere(slot_of(w));
+            }
             table[s] = [0, 0];
             n += 1;
         }
@@ -128,7 +159,7 @@ mod tests {
     }
     fn dropped(t: &mut [[u64; 2]], e: &Epochs, page: u64) -> Vec<u64> {
         let mut v = Vec::new();
-        drop_page(t, e, page, |va| v.push(va));
+        drop_page(t, e, page, |va| v.push(va), |slot| panic!("slot {slot}"));
         v.sort();
         v
     }
@@ -142,7 +173,7 @@ mod tests {
     #[test]
     fn every_alias_of_a_page_is_dropped_once_and_only_its_own() {
         let mut t = table();
-        let e = Epochs { full: 3, cr3: 7, lossy: 0 };
+        let e = Epochs { full: 3, cr3: 7, lossy: 0, ..Epochs::default() };
         let physmap = 0xffff_8880_0123_4000;
         assert!(insert(&mut t, &e, true, 0x7f00_0000_1000, 42));
         assert!(insert(&mut t, &e, false, physmap, 42));
@@ -156,7 +187,7 @@ mod tests {
     #[test]
     fn a_full_reset_kills_every_entry_and_a_cr3_load_only_the_unkept() {
         let mut t = table();
-        let mut e = Epochs { full: 1, cr3: 1, lossy: 0 };
+        let mut e = Epochs { full: 1, cr3: 1, lossy: 0, ..Epochs::default() };
         let kernel = 0xffff_8880_0000_5000;
         assert!(insert(&mut t, &e, true, 0x1000, 9)); // user space: not kept
         assert!(insert(&mut t, &e, false, 0x2000, 9)); // supervisor lower half: not kept
@@ -170,7 +201,7 @@ mod tests {
     #[test]
     fn a_dead_slot_is_reused_and_a_live_one_never() {
         let mut t = table();
-        let mut e = Epochs { full: 1, cr3: 1, lossy: 0 };
+        let mut e = Epochs { full: 1, cr3: 1, lossy: 0, ..Epochs::default() };
         // Fill page 5's window with live entries of pages sharing its home.
         let h = home(5);
         let mut same: Vec<u64> = (0..1u64 << 24).filter(|&p| home(p) == h).take(WINDOW).collect();
@@ -189,7 +220,7 @@ mod tests {
     #[test]
     fn an_insert_takes_the_first_free_slot_so_a_shadow_after_a_hole_is_recorded_twice() {
         let mut t = table();
-        let e = Epochs { full: 1, cr3: 1, lossy: 0 };
+        let e = Epochs { full: 1, cr3: 1, lossy: 0, ..Epochs::default() };
         let h = home(5);
         let q = (6..).find(|&p| home(p) == h).unwrap();
         assert!(insert(&mut t, &e, true, 0x1000, 5)); // slot 0
@@ -204,7 +235,7 @@ mod tests {
     fn entries_outside_the_window_never_hide_a_live_one() {
         // A live entry is always inside its own page's window, so a drop that probes the window sees it.
         let mut t = table();
-        let e = Epochs { full: 2, cr3: 2, lossy: 0 };
+        let e = Epochs { full: 2, cr3: 2, lossy: 0, ..Epochs::default() };
         for p in 0..20_000u64 {
             if !insert(&mut t, &e, p % 2 == 0, 0x4000_0000 + 4096 * p, p) {
                 continue;
@@ -222,9 +253,33 @@ mod tests {
         assert!(n > 19_000);
     }
 
+    /// PCID stage 2: an entry names its slot; a drop unmaps the current slot's and the kept half's, names the others'
+    /// slots, and a slot's epoch kills only its own entries.
+    #[test]
+    fn entries_belong_to_their_slot() {
+        let mut t = table();
+        let mut e = Epochs { full: 1, cr3: 5, lossy: 0, slot: 2, others: [1; SLOTS] };
+        let kernel = 0xffff_8880_0000_5000;
+        assert!(insert(&mut t, &e, true, 0x1000, 9)); // slot 2
+        assert!(insert(&mut t, &e, false, kernel, 9)); // kept: every slot's
+        // Slot 2 is no longer current: its epoch is in `others`.
+        e.others[2] = e.cr3;
+        (e.slot, e.cr3) = (3, 7);
+        assert!(insert(&mut t, &e, true, 0x2000, 9)); // slot 3
+        let (mut unmapped, mut others) = (Vec::new(), Vec::new());
+        assert_eq!(drop_page(&mut t.clone(), &e, 9, |va| unmapped.push(va), |s| others.push(s)), 3);
+        unmapped.sort();
+        assert_eq!((unmapped, others), (vec![0x2000, kernel], vec![2]));
+        // Slot 2 dropped: its entry dies, the others live.
+        e.others[2] += 1;
+        let (mut unmapped, mut others) = (Vec::new(), Vec::new());
+        assert_eq!(drop_page(&mut t, &e, 9, |va| unmapped.push(va), |s| others.push(s)), 2);
+        assert!(others.is_empty() && unmapped.len() == 2);
+    }
+
     #[test]
     fn lossy_is_per_full_epoch() {
-        let mut e = Epochs { full: 4, cr3: 0, lossy: 0 };
+        let mut e = Epochs { full: 4, cr3: 0, lossy: 0, ..Epochs::default() };
         assert!(!e.lossy());
         e.lossy = e.full + 1;
         assert!(e.lossy());

@@ -191,6 +191,8 @@ pub unsafe fn start() -> ! {
     cache::read_ctr_el0();
     cache::read_cntfrq_el0();
     tables::init_ram_ipa();
+    // PCID stage 2: the launch's shadow slots (the host's `NATEMU_PCID_SLOTS`), everything reset.
+    tables::init_slots(cache::control().pcid_slots as usize);
     // The entry frame's fields `enter` never writes are zero ([`enter`]).
     unsafe { (*shared()).initial = NativeFrame::ZERO };
     fp::reset();
@@ -3018,29 +3020,81 @@ fn flush_with_preclaim(s: &mut State, preclaim: u8) {
 /// K1: a TLB flush (a CR3 load; `global`: a paging control change or an MTRR write, global entries too): every shadow
 /// goes (the data TLB) and blocks no longer current leave L1 and their links ([`cache::tlb`]); no translation is dropped.
 /// Perf chunk 14: a CR3 load keeps the supervisor space's upper-half shadows of global translations (as the TLB keeps
-/// global entries, SDM Vol.3 4.10.4.1; [`tables::reset_cr3`]: the non-global ones there go, listed). This vCPU's writable bits
+/// global entries, SDM Vol.3 4.10.4.1; [`tables::switch`]: the non-global ones there go, listed). This vCPU's writable bits
 /// then stay as they were (a superset of its writable shadows; a peer's mark may ask it for a full reset it did not need)
 /// and its reset counter does not move (a peer waiting for its writable shadows to go waits for a full reset).
 fn tlb(s: &mut State, global: bool) {
+    if !global {
+        let pcid = current_pcid(s.cpu.cr3, s.cpu.cr4);
+        return tlb_load(s, pcid, false);
+    }
     let p = crate::perf::enter(crate::perf::TLB);
     let t0 = ticks();
-    if global {
-        pcid_forget(s, None);
-    }
-    cache::tlb(global);
-    if global || tables::reset_cr3() {
-        crate::study::holding(!global); // a CR3 load's own full reset is what the study asks about
+    pcid_forget(s, None);
+    cache::tlb(true);
+    reset_shadows(s);
+    cache::control().tlb_ticks += ticks() - t0;
+    crate::study::flushed(true, ticks() - t0);
+    crate::perf::leave(p);
+}
+/// PCID stage 2 (docs/restructure/pcid-design.md section 2, the one-ASID form): a CR3 load of PCID `pcid` (0 without
+/// PCIDE), or an invalidation of the current PCID's non-global entries as one (INVPCID types 1 and 3), `keep` when
+/// its entries may stay (bit 63 set). The code side goes as at every CR3 load ([`cache::tlb`]: the listed L1 entries,
+/// the user code TLB; design stage 2 keeps it so). The shadows ([`tables::switch`]): the kept half's non-global ones
+/// go; with `keep` and a slot holding `pcid`, that slot's stay (current, or restored); else `pcid`'s slot starts empty
+/// (bit 63 clear, a PCID no slot holds: a free slot or the least recently used other's). A slot not current keeps its
+/// tables unlinked and walked by nothing (every switch invalidates the vCPU's ASIDs after), so every invalidation that
+/// applies to its PCID while it waits (INVPCID naming it, types 2 and 3, a global flush, natemu's own resets, a
+/// writable shadow of a frame turned code, an INVLPG of a region holding a global translation in a slot) drops it
+/// whole. The writable-shadow map's entries of the slots whose shadows went die ([`cache::writers_dropped`]); this
+/// vCPU's writable bits stay (a superset) and its reset counter does not move. One slot: every load empties it, the
+/// layout before PCID.
+fn tlb_load(s: &mut State, pcid: u64, keep: bool) {
+    use area::pcid_switch::*;
+    let p = crate::perf::enter(crate::perf::TLB);
+    let t0 = ticks();
+    // A UC page shadowed for the step block before this instruction is in the outgoing slot: it goes now, not at the
+    // next entry (which would look for it in the incoming slot).
+    uncached_end(s);
+    cache::tlb(false);
+    let switch = tables::switch(pcid, keep);
+    let kind = match switch {
+        shadow::Switch::Reset => RESET,
+        shadow::Switch::Kept { .. } => KEPT,
+        shadow::Switch::Restored { .. } => RESTORED,
+        shadow::Switch::Emptied { .. } => EMPTIED,
+        shadow::Switch::New { evicted: false, .. } => NEW,
+        shadow::Switch::New { evicted: true, .. } => EVICTED,
+    };
+    cache::control().pcid_switch[kind] += 1;
+    if switch == shadow::Switch::Reset {
+        crate::study::holding(true); // a CR3 load's own full reset is what the study asks about
         reset_shadows(s);
         crate::study::holding(false);
     } else {
+        let dropped = switch.dropped();
+        let unsaved = match switch {
+            shadow::Switch::Restored { dropped, slot } | shadow::Switch::New { dropped, slot, .. }
+            | shadow::Switch::Emptied { dropped, slot } => dropped & !(1 << slot) != 0,
+            _ => false,
+        };
+        cache::control().pcid_switch[UNSAVED] += u64::from(unsaved);
         cache::control().kept_resets += 1;
-        cache::writers_cr3();
+        cache::writers_dropped(dropped);
         s.shadow_generation += 1;
         cache::control().shadow_generation += 1;
     }
     cache::control().tlb_ticks += ticks() - t0;
-    crate::study::flushed(global, ticks() - t0);
+    crate::study::flushed(false, ticks() - t0);
     crate::perf::leave(p);
+}
+/// PCID stage 2: slots `dropped` (bit per slot) went outside a switch (INVPCID, an INVLPG of a region with global
+/// translations in slots): their writable-shadow entries die; counted under `cause`.
+fn slots_dropped(dropped: u64, cause: usize) {
+    if dropped != 0 {
+        cache::writers_dropped(dropped);
+        cache::control().pcid_switch[cause] += u64::from(dropped.count_ones());
+    }
 }
 fn ticks() -> u64 {
     let t: u64;
@@ -3076,7 +3130,7 @@ fn load_cr3(s: &mut State, v: u64, noflush: bool) {
     // next dispatch recomputes the context and selects its table; both variants stay in the pool). A process that
     // trips the check `STACK_TRAP_LIMIT` times costs only its own space, not the vCPU's later code, kernel included.
     s.cpu.stack_traps = 0;
-    tlb(s, false); // a load of the same value too
+    tlb_load(s, p, noflush); // a load of the same value too
     let c = cache::control();
     if c.pcid_seen[w] & bit == 0 {
         c.pcid[DISTINCT] += 1;
@@ -3106,6 +3160,7 @@ fn invlpg(s: &mut State, address: u64) {
         if tables::unmap_large(start).is_err() {
             halt(s, stop::SHADOW)
         }
+        slots_dropped(tables::drop_globals_elsewhere(address), area::pcid_switch::DROP_GLOBAL);
         cache::control().invlpgs += 1;
         crate::study::invalidated(address, true);
         cache::invlpg(address, false);
@@ -3124,6 +3179,7 @@ pub(super) fn page_faulted(s: &mut State, cr2: u64) {
     if tables::unmap(cr2).is_err() {
         halt(s, stop::SHADOW)
     }
+    slots_dropped(tables::drop_globals_elsewhere(cr2), area::pcid_switch::DROP_GLOBAL);
     let c = cache::control();
     c.page_faults += 1;
     c.page_fault_ticks += ticks() - t0;
@@ -4966,10 +5022,10 @@ fn transaction(s: &mut State, i: System) -> Result<(), [u64; 3]> {
         // the SDM's pseudocode (pcid-plan 2.3; #UD, LOCK's included, and CPL > 0 above): the descriptor's read (#GP or
         // #SS for a non-canonical operand, #PF), then the type (the whole register: > 3 is #GP), then the descriptor:
         // bits 63:12 reserved for every type, a non-zero PCID with PCIDE = 0 for types 0 and 1, a non-canonical address
-        // for type 0. No entry of a PCID outlives a CR3 load here (every load flushes, [`load_cr3`]), so each type does at
-        // least what it asks, whatever PCID it names: type 0 INVLPG's work on the address (the current PCID's and
-        // global entries; another PCID's non-global ones do not exist), types 1 and 3 a CR3 load's flush (global entries
-        // kept), type 2 the global flush.
+        // for type 0. PCID stage 2: type 0 for the current PCID does INVLPG's work on the address (its non-global and
+        // the global entries), for another its slot goes whole; type 1 for the current PCID empties its slot (as a CR3
+        // load without bit 63, [`tlb_load`]), for another its slot goes; type 3 both, every other slot going; type 2 the
+        // global flush. Global entries stay at types 0, 1 and 3 but where INVLPG's work drops them too (allowed).
         system::INVPCID => {
             let mut d = [0u8; 16];
             segments::linear(
@@ -4991,13 +5047,22 @@ fn transaction(s: &mut State, i: System) -> Result<(), [u64; 3]> {
                 return Err(GP);
             }
             cache::control().pcid[area::pcid::INVPCID + kind as usize] += 1;
+            let now = current_pcid(c.cr3, c.cr4);
             match kind {
-                0 => {
+                0 if pcid == now => {
                     invlpg(s, address);
                     false
                 }
+                0 | 1 if pcid != now => {
+                    slots_dropped(tables::drop_pcid(pcid), area::pcid_switch::DROP_INVPCID);
+                    pcid_forget(s, Some(pcid));
+                    false
+                }
                 1 | 3 => {
-                    tlb(s, false);
+                    tlb_load(s, now, false);
+                    if kind == 3 {
+                        slots_dropped(tables::drop_others(), area::pcid_switch::DROP_INVPCID);
+                    }
                     pcid_forget(s, if kind == 1 { Some(pcid) } else { None });
                     false
                 }

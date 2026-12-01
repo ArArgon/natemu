@@ -258,8 +258,13 @@ def pcid_summary(vcpus: list, buckets: dict) -> dict | None:
     sa = sum(buckets.get(k, [0, 0])[0] for k in ('shadow', 'abort'))
     per_install_ns = sa / total_installs if total_installs else None
     held, noflush = installs['held'], installs['held'] + installs['cold']
+    switch = {}
+    for x in p:
+        for k, n in (x.get('switch') or {}).items(): switch[k] = switch.get(k, 0) + n
     return {'loads': loads, 'installs': installs, 'invpcid': [sum(x['invpcid'][k] for x in p) for k in range(4)],
-            'distinct': [x['distinct'] for x in p],
+            'distinct': [x['distinct'] for x in p], 'slots': [x.get('slots') for x in p], 'switch': switch,
+            'aborts_per_load': round(buckets.get('abort', [0, 0])[1] / total_loads, 1) if total_loads else None,
+            'installs_per_load': round(total_installs / total_loads, 1) if total_loads else None,
             'h': round(loads['held'] / total_loads, 4) if total_loads else None,
             'noflush_share': round((loads['held'] + loads['cold']) / total_loads, 4) if total_loads else None,
             'shadow_abort_ns_per_install': round(per_install_ns) if per_install_ns else None,
@@ -333,6 +338,8 @@ def perf_lines(s: dict | None) -> list:
     if p := s.get('pcid'):
         out.append('PCID: loads ' + ', '.join(f'{f} {n:,}' for f, n in p['loads'].items()) + f' (h {p["h"]}); installs after them ' +
                    ', '.join(f'{f} {n:,}' for f, n in p['installs'].items()) + f'; INVPCID by type {p["invpcid"]}; distinct PCIDs {p["distinct"]}')
+        out.append(f'  slots {p["slots"]}: ' + ', '.join(f'{k} {n:,}' for k, n in p['switch'].items()) +
+                   f'; installs per load {p["installs_per_load"]}, aborts per load {p["aborts_per_load"]}')
         out.append(f'  installs after held no-flush loads: {p["held_install_s"]["at_1.39_us"]} vCPU-s at {PCID_INSTALL_US} us, '
                    f'{p["held_install_s"]["at_this_run"]} at this run\'s {p["shadow_abort_ns_per_install"]} ns (shadow + abort per install)')
     return out

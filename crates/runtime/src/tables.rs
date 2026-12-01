@@ -5,7 +5,7 @@
 //! M2 checkpoint C: user code that is not 64-bit code runs under a third pair of roots with a third ASID, which reach the
 //! user space's shadows below 4 GiB and no other guest address (`shadow::COMPAT_LOWER_ROOT`).
 use super::*;
-use natemu_abi::shadow::{CLASS_ROOTS, Error, Fill, Maintenance, Space, asids, pool_pages};
+use natemu_abi::shadow::{CLASS_ROOTS, Error, Fill, Maintenance, Space, Switch, asids, pool_pages};
 
 const OUTPUT: u64 = 0x0000_ffff_ffff_f000;
 
@@ -196,7 +196,7 @@ fn at(va: u64) -> Option<u64> {
 
 /// Shadow guest linear page `va` with guest-physical page `gpa` of `ram` in the space of `cpl` (whose rights the walk
 /// granted), read-only unless `writable` (the walk granted W and D is set); `global`: the walk's translation is global
-/// (its leaf's G with CR4.PGE), so the shadow may outlive a CR3 load ([`reset_cr3`]).
+/// (its leaf's G with CR4.PGE), so the shadow may outlive a CR3 load ([`switch`]).
 pub fn install(
     cpl: u64,
     va: u64,
@@ -258,10 +258,34 @@ pub fn unmap(va: u64) -> Result<(), Error> {
 pub fn reset() {
     space(false).reset()
 }
-/// Perf chunk 14: a CR3 load's reset (`Space::reset_cr3`): the supervisor space's global upper-half shadows stay, its
-/// non-global ones go (listed; a full reset past `LIST_MAX`). Whether every shadow went.
-pub fn reset_cr3() -> bool {
-    space(false).reset_cr3()
+/// PCID stage 2: `k` shadow slots ([`Space::init_slots`], at start; everything reset).
+pub fn init_slots(k: usize) {
+    space(false).init_slots(k)
+}
+/// PCID stage 2: a CR3 load of PCID `pcid` that may keep its entries (`keep`): [`Space::switch`].
+pub fn switch(pcid: u64, keep: bool) -> Switch {
+    space(false).switch(pcid, keep)
+}
+/// The slot the roots hold.
+pub fn current_slot() -> usize {
+    space(false).current_slot()
+}
+/// Drops slot `slot` if it is not current ([`Space::drop_slot`]).
+pub fn drop_slot(slot: usize) -> bool {
+    space(false).drop_slot(slot)
+}
+/// Drops PCID `pcid`'s slot if it is not current; the slots dropped ([`Space::drop_pcid`]).
+pub fn drop_pcid(pcid: u64) -> u64 {
+    space(false).drop_pcid(pcid)
+}
+/// Drops every slot but the current one; the slots dropped ([`Space::drop_others`]).
+pub fn drop_others() -> u64 {
+    space(false).drop_others()
+}
+/// An INVLPG or #PF of `va`: the other slots go when one may hold a global translation in its region
+/// ([`Space::drop_globals_elsewhere`]); the slots dropped.
+pub fn drop_globals_elsewhere(va: u64) -> u64 {
+    space(false).drop_globals_elsewhere(va)
 }
 /// The native leaf descriptor shadowing `va` in the space of `cpl` (0 when none).
 pub fn descriptor(cpl: u64, va: u64) -> u64 {

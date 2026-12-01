@@ -2221,6 +2221,35 @@ pub mod cache {
         pub pcid: [u64; pcid::COUNT],
         pub pcid_held: [u64; 64],
         pub pcid_seen: [u64; 64],
+        /// PCID stage 2, set by the host before the vCPU runs (`NATEMU_PCID_SLOTS`, [`PCID_SLOTS_DEFAULT`] unset): the
+        /// shadow slots K ([`crate::shadow::Space::init_slots`]; 0 or 1: one, every CR3 load empties it). Appended.
+        pub pcid_slots: u64,
+        /// The writable-shadow map's epoch of each slot (`crate::writers::Epochs::cr3` is the current slot's). Appended.
+        pub writer_slots: [u64; crate::shadow::SLOTS_MAX],
+        /// PCID stage 2's counters ([`pcid_switch`]). Appended.
+        pub pcid_switch: [u64; pcid_switch::COUNT],
+    }
+    /// PCID stage 2: the shadow slots a launch gives each vCPU when `NATEMU_PCID_SLOTS` is unset.
+    pub const PCID_SLOTS_DEFAULT: u64 = 1;
+    /// [`Control::pcid_switch`]'s counters: CR3 loads by what the shadow slots did ([`crate::shadow::Switch`]: the PCID's
+    /// slot kept current, another restored, the PCID's slot emptied, a new slot from a free one or by evicting the least
+    /// recently used, everything reset), slots whose tables could not be saved (too many root entries), slots dropped by
+    /// INVPCID (types 0, 1 and 3 for PCIDs not current), by a writable shadow of a frame turned code found in them, and by
+    /// an INVLPG or #PF of a region holding global translations in slots.
+    pub mod pcid_switch {
+        pub const KEPT: usize = 0;
+        pub const RESTORED: usize = 1;
+        pub const EMPTIED: usize = 2;
+        pub const NEW: usize = 3;
+        pub const EVICTED: usize = 4;
+        pub const RESET: usize = 5;
+        pub const UNSAVED: usize = 6;
+        pub const DROP_INVPCID: usize = 7;
+        pub const DROP_WRITER: usize = 8;
+        pub const DROP_GLOBAL: usize = 9;
+        pub const COUNT: usize = 10;
+        pub const NAMES: [&str; COUNT] =
+            ["kept", "restored", "emptied", "new", "evicted", "reset", "unsaved", "drop_invpcid", "drop_writer", "drop_global"];
     }
     /// [`Control::pcid`]'s counters. CR3 loads by form ([`LOADS`] + form): `HELD` bit 63 set (PCIDE = 1) to a PCID held
     /// since its last invalidation ([`Control::pcid_held`]: made current since, with no INVPCID of type 1 naming it, of
