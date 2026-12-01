@@ -187,7 +187,7 @@ def description(n, bodies, memory):
     items = U.tables(1)[0] + list(memory) + [x for v in range(n) for x in idt(v) + gdt_tss(v)[0] + frames(v)]
     items += [(FV(v), bytes(0x100)) for v in range(n)]
     lines += [f'memory {a:#x} {b.hex()}' for a, b in items]
-    lines += [f'region {STACK(v) - 0x1000:#x} 0x1000' for v in range(n)]
+    lines += [f'region {STACK(v) - 0x1000:#x} 0x1000' for v in range(n)] + [f'region {U.SHARED:#x} 0x1000']
     for v in range(n):
         lines += ['cpu', f'rip {CODE(v):#x}', 'rflags 0x2', 'cpl 0', 'if 0',
                   'gpr ' + ' '.join(hex(STACK(v)) if r == 'rsp' else '0x0' for r in GPR)]
@@ -463,6 +463,12 @@ def invpcid_case(n, variant, mutate):
              + set_cr3(q4 | 2) + vd([FBC], [FBD], "Q's frame")
              + to(FA2C, FA2D) + invpcid(1, d1) + set_cr3(p4 | 1 | NOFLUSH)
              + vd([FA2C], [FA2D], 'new frame after INVPCID type 1 (P) under Q and a no-flush load of P')
+             # Type 0 naming PCID 1 under Q, before a no-flush load of P (stage 2: P's slot is dropped).
+             + set_cr3(q4 | 2 | NOFLUSH) + pte(p1, 2, FR(v, FAD) | LEAF) + invpcid(0, dD) + set_cr3(p4 | 1 | NOFLUSH)
+             + c.value(read(D) + '    mov eax, eax\n', [VAL(v, FAD)], 'D: new frame after INVPCID type 0 (P) under Q and a no-flush load of P')
+             # Type 3 under Q, before a no-flush load of P.
+             + set_cr3(q4 | 2 | NOFLUSH) + to(FA2C, FA2D) + invpcid(3, d0) + set_cr3(p4 | 1 | NOFLUSH)
+             + vd([FA2C], [FA2D], 'new frame after INVPCID type 3 under Q and a no-flush load of P')
              # Type 3: non-global entries of every PCID; G's old frame stays allowed.
              + to(FAC, FAD) + gto(FG2) + invpcid(3, d0) + vd([FAC], [FAD], 'new frame after INVPCID type 3')
              + g([FG1, FG2], 'old or new after INVPCID type 3 (global)')
@@ -475,7 +481,7 @@ def invpcid_case(n, variant, mutate):
         c.count *= K
         checks.append(c)
         bodies.append(program(v, p4, cr4_or(PCIDE | PGE) + r))
-    counters = [('k1', f'pcid.invpcid', '>=', 7 * K * n)]
+    counters = [('k1', 'pcid.invpcid', '>=', 9 * K * n)]
     return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters)]
 
 
@@ -495,6 +501,8 @@ def pcide(n, variant, mutate):
              + set_cr3(q4 | 2) + set_cr3(p4 | 1 | NOFLUSH) + dg([FAD], [FG1], 'under PCID 1 after Q')
              + to(FA2D, FG2) + cr4_clear(PCIDE) + dg([FA2D], [FG2], 'new frames after PCIDE 1 to 0')
              + set_cr3(p4) + to(FAD, FG1) + cr4_or(PCIDE) + dg([FAD, FA2D], [FG1, FG2], 'old or new after PCIDE 0 to 1')
+             # PCID 1's entries all went at PCIDE 1 to 0 and it was not current since: a no-flush load of it walks.
+             + set_cr3(p4 | 1 | NOFLUSH) + dg([FAD], [FG1, FG2], 'PCID 1 after PCIDE 1 to 0 and 0 to 1: nothing of before')
              + invpcid_all(v) + dg([FAD], [FG1], 'new frames after INVPCID type 2') + cr4_clear(PCIDE)
              + f'    inc r12d\n    cmp r12d, {K + 1}\n    jne {l}\n')
         c.count *= K
@@ -556,9 +564,227 @@ def controls(n, variant, mutate):
     return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters)]
 
 
+# ---- Stage 2's cases: entries kept per PCID (docs/restructure/pcid-design.md section 3.2) ------------------------------
+TBM = lambda v: 0x200000 + 0x40000 * v          # pcid-recycle: vCPU v's N roots (4 pages each), then 2 frames a PCID
+FS = 0x3B8000                                   # pcid-smc: the frame both its addresses reach (code `mov eax, imm; ret`)
+GK = HIGH + 0x5000                              # pcid-smc `kept`: FS's global kernel alias
+NG = HIGH + 0x4000                              # pcid-nonglobal-kept: a non-global kernel-half page
+LG = LOW + 0x8000                               # pcid-global `low`: a global lower-half page
+LOWL = LOW + (1 << 30)                          # pcid-recycle `pool`: 2 MiB guest leaves, all onto 0x200000
+MARK, MARK_AT = 0x6d61726b, 0x2f0000            # their value, at 0x2f0000 (offset 0xf0000 of every one)
+
+
+def roots_many(v, n, large=False):
+    """(memory, [(root, PT, frames A and B)] for PCIDs 1..n): each its own PML4, PDPT, PD and PT, D onto frame A;
+    PML4[0] the identity map. `large`: PDPT[1] links one PD of 2 MiB leaves onto 0x200000 (LOWL's 1 GiB)."""
+    mem, out = [], []
+    base = TBM(v)
+    pd_large = base + 0x1000 * (4 * n)
+    if large:
+        mem.append((pd_large, qwords({k: 0x200000 | 0xE7 for k in range(512)})))
+    for i in range(n):
+        r4, r3, r2, r1 = (base + 0x1000 * (4 * i + k) for k in range(4))
+        fa, fb = base + 0x1000 * (4 * n + 1 + 2 * i), base + 0x1000 * (4 * n + 2 + 2 * i)
+        mem += [(r4, qwords({0: LOW_PDPT | NONLEAF, 1: r3 | NONLEAF})),
+                (r3, qwords({0: r2 | NONLEAF, **({1: pd_large | NONLEAF} if large else {})})),
+                (r2, qwords({0: r1 | NONLEAF})), (r1, qwords({2: fa | LEAF}))]
+        for f in (fa, fb):
+            mem.append((f, bytes(0x100) + f.to_bytes(4, 'little') + bytes(0xefc)))
+        out.append((r4, r1, fa, fb))
+    assert base + 0x1000 * (4 * n + 1 + 2 * n) <= TBM(v + 1)
+    return mem, out
+
+
+def recycle(n, variant, mutate):
+    """K + 2 PCIDs (K = 8 slots): a hot set of three cycled, then all ten; every third load remaps its PCID's D to
+    its other frame and loads without bit 63, the others with it. Each load must read its own current frame (the
+    flushing load ended the old one), never another PCID's: recycled slots start empty. `pool`: a pool of 704 pages
+    (sub-pools of 66) and every load also reads 70 of its PCID's 2 MiB guest leaves: slots fill, evict and reset."""
+    N, R = 10, 6 if variant == 'pool' else 12
+    mem, bodies, checks = [], [], []
+    for v in range(n):
+        m, spaces = roots_many(v, N, large=variant == 'pool')
+        mem += m
+        c = Checks(v, mutate)
+        current = [s[2] for s in spaces]
+        text, step = '', 0
+        for r in range(R):
+            for i in [0, 1, 2, 0, 1, 2, 0, 1, 2] + list(range(N)):
+                r4, r1, fa, fb = spaces[i]
+                step += 1
+                if step % 3 == 0:
+                    current[i] = fb if current[i] == fa else fa
+                    text += pte(r1, 2, current[i] | LEAF) + set_cr3(r4 | (i + 1))
+                else:
+                    text += set_cr3(r4 | (i + 1) | NOFLUSH)
+                text += c.value(read(D) + '    mov eax, eax\n', [current[i]], f'PCID {i + 1}: its own current frame')
+                if variant == 'pool':
+                    l = U.lab('p')
+                    text += (f'    mov rdx, {LOWL + 0xf0000:#x}\n    mov ecx, 70\n{l}:\n    cmp dword [rdx], {MARK:#x}\n'
+                             f'    je {l}_ok\n    inc r9\n{l}_ok:\n    add rdx, 0x200000\n    dec ecx\n    jnz {l}\n')
+        checks.append(c)
+        bodies.append(program(v, spaces[0][0], cr4_or(PCIDE) + text))
+    if variant == 'pool':
+        mem.append((MARK_AT, MARK.to_bytes(4, 'little')))
+    counters = [('k1', 'pcid.switch.restored', '>=', 2 * R * n), ('k1', 'pcid.switch.evicted', '>=', R * n)]
+    extra = ['--shadow-pool-pages', '704'] if variant == 'pool' else []
+    if variant == 'pool':
+        counters = [('stats', 'evictions', '>=', 1)]
+    return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters, extra=extra)]
+
+
+def root_swap(n, variant, mutate):
+    """PCID 1 loaded with Q's root and bit 63 set: P's old frame or Q's (entries belong to the PCID); after a flushing
+    load, Q's; back on P's root with bit 63, either; flushing, P's."""
+    K = 40
+    mem, bodies, checks = [], [], []
+    for v in range(n):
+        m, p4, q4, p1, q1, h1 = roots(v)
+        mem += m
+        c = Checks(v, mutate)
+        d = lambda fs, what: c.value(read(D) + '    mov eax, eax\n', [VAL(v, k) for k in fs], f'D: {what}')
+        l = U.lab('w')
+        r = (f'    mov r12d, 1\n{l}:\n'
+             + set_cr3(p4 | 1) + d([FAD], "P's root, flushed")
+             + set_cr3(q4 | 1 | NOFLUSH) + d([FAD, FBD], "Q's root, PCID 1 kept: P's or Q's")
+             + set_cr3(q4 | 1) + d([FBD], "Q's root, flushed")
+             + set_cr3(p4 | 1 | NOFLUSH) + d([FAD, FBD], "P's root, PCID 1 kept: either")
+             + f'    inc r12d\n    cmp r12d, {K + 1}\n    jne {l}\n')
+        c.count *= K
+        checks.append(c)
+        bodies.append(program(v, p4, cr4_or(PCIDE) + r))
+    counters = [('k1', 'pcid.switch.kept', '>=', 2 * K * n)]
+    return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters)]
+
+
+def global_pages(n, variant, mutate):
+    """A global page read under P, its PTE changed and INVLPG under Q, then a no-flush load of P: the new frame (INVLPG
+    reaches a global entry under every PCID). `high`: the kernel half's (G in the shared high table); `low`: a
+    lower-half supervisor page with G in P's own table (a global translation in a slot: design 2.7's filter)."""
+    K = 40
+    mem, bodies, checks = [], [], []
+    for v in range(n):
+        m, p4, q4, p1, q1, h1 = roots(v)
+        if variant == 'low':
+            m = [(a, b) if a != p1 else (a, qwords({1: FR(v, FAC) | LEAF, 2: FR(v, FAD) | LEAF, 8: FR(v, FG1) | 0x163}))
+                 for a, b in m]
+            table, index, addr = p1, 8, LG
+        else:
+            table, index, addr = h1, 3, G
+        mem += m
+        c = Checks(v, mutate)
+        g = lambda fs, what: c.value(read(addr) + '    mov eax, eax\n', [VAL(v, k) for k in fs], what)
+        leaf = lambda f: pte(table, index, FR(v, f) | 0x163)
+        l = U.lab('o')
+        r = (f'    mov r12d, 1\n{l}:\n'
+             + set_cr3(p4 | 1) + g([FG1], 'under P')
+             + set_cr3(q4 | 2 | NOFLUSH) + (g([FG1], 'under Q') if variant == 'high' else '')
+             + leaf(FG2) + mov('rax', addr) + '    invlpg [rax]\n'
+             + set_cr3(p4 | 1 | NOFLUSH) + g([FG2], 'new frame under P after INVLPG under Q')
+             + leaf(FG1) + mov('rax', addr) + '    invlpg [rax]\n' + g([FG1], 'new frame after INVLPG under P')
+             + f'    inc r12d\n    cmp r12d, {K + 1}\n    jne {l}\n')
+        c.count *= K
+        checks.append(c)
+        bodies.append(program(v, p4, cr4_or(PCIDE | PGE) + r))
+    counters = [('k1', 'pcid.switch.drop_global', '>=', K * n)] if variant == 'low' else [('k1', 'pcid.switch.restored', '>=', 0)]
+    return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters)]
+
+
+def nonglobal_kept(n, variant, mutate):
+    """A non-global kernel-half page, onto frame X1 in P's tables and X2 in Q's (their own high tables): under Q, X2,
+    never P's X1 (the kept half's non-global shadows go at every switch); back under P with bit 63, X1."""
+    K = 40
+    mem, bodies, checks = [], [], []
+    for v in range(n):
+        m, p4, q4, p1, q1, h1 = roots(v)
+        b = TB(v)
+        g3, g2, g1 = b + 0xb000, b + 0xc000, b + 0xd000      # Q's own high tables (P's: the shared ones, NG added)
+        m = [(a, qwords({0: LOW_PDPT | NONLEAF, 1: q4 + 0x1000 | NONLEAF, 511: g3 | NONLEAF})) if a == q4 else
+             (a, qwords({3: FR(v, FG1) | 0x163 | GLOBAL, 4: FR(v, FRO) | 0x63})) if a == h1 else (a, bb) for a, bb in m]
+        m += [(g3, qwords({0: g2 | NONLEAF})), (g2, qwords({0: g1 | NONLEAF})), (g1, qwords({4: FR(v, FXD) | 0x63}))]
+        mem += m
+        c = Checks(v, mutate)
+        x = lambda f, what: c.value(read(NG) + '    mov eax, eax\n', [VAL(v, f)], what)
+        l = U.lab('n')
+        r = (f'    mov r12d, 1\n{l}:\n'
+             + set_cr3(p4 | 1 | NOFLUSH) + x(FRO, "P's frame")
+             + set_cr3(q4 | 2 | NOFLUSH) + x(FXD, "Q's frame, never P's")
+             + f'    inc r12d\n    cmp r12d, {K + 1}\n    jne {l}\n')
+        c.count *= K
+        checks.append(c)
+        bodies.append(program(v, p4, cr4_or(PCIDE | PGE) + r))
+    counters = [('k1', 'pcid.switch.restored', '>=', K * n)]
+    return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters)]
+
+
+def smc(n, variant, mutate):
+    """Invariant 4 (design 3.1): no writable shadow of a frame a block was translated from, in any slot. Frame FS holds
+    `mov eax, imm; ret`; P maps D onto it (data), Q maps V onto it (code). `base`: under P a store of the round to the
+    immediate (a writable shadow in P's slot); under Q (bit 63: P's slot waits) a call of V (translates FS: the
+    writable shadow must go, from the slot not current); under P again (bit 63) a store of the round + 1000, which must
+    reach the translation; under Q the call returns it. `peer`: vCPU 0 stores, vCPU 1 calls (its own Q): the peer's
+    request reaches vCPU 0's waiting slot. `kept`: as `peer`, the stores through FS's global kernel alias (the kept half,
+    every slot's), under P and under Q."""
+    R = 60
+    two = variant in ('peer', 'kept')
+    if two and n < 2:
+        return []
+    mem, bodies, checks = [], [], []
+    code = bytearray(b'\x90' * 0x200)
+    code[0x100:0x106] = b'\xb8' + (0).to_bytes(4, 'little') + b'\xc3'
+    mem.append((FS, bytes(code)))
+    flag, ack = U.SHARED + 0x300, U.SHARED + 0x308
+    for v in range(n):
+        m, p4, q4, p1, q1, h1 = roots(v)
+        m = [(a, qwords({1: FS | LEAF, 2: FR(v, FAD) | LEAF})) if a == q1 else
+             (a, qwords({1: FR(v, FAC) | LEAF, 2: FS | LEAF})) if a == p1 else
+             (a, qwords({3: FR(v, FG1) | 0x163 | GLOBAL, 5: FS | 0x163 | GLOBAL})) if a == h1 else (a, b) for a, b in m]
+        mem += m
+        c = Checks(v, mutate)
+        l = U.lab('s')
+        if not two:
+            text = (f'    mov r12d, 1\n{l}:\n'
+                    + set_cr3(p4 | 1 | NOFLUSH) + mov('rdx', D + 0x101) + '    mov [rdx], r12d\n'
+                    + set_cr3(q4 | 2 | NOFLUSH) + c.value(call_v() + '    sub eax, r12d\n', [0], 'V: the round, stored under P')
+                    + set_cr3(p4 | 1 | NOFLUSH) + mov('rdx', D + 0x101) + '    lea eax, [r12d + 1000]\n    mov [rdx], eax\n'
+                    + set_cr3(q4 | 2 | NOFLUSH) + c.value(call_v() + '    sub eax, r12d\n', [1000], 'V: the round + 1000, stored under P after the call')
+                    + f'    inc r12d\n    cmp r12d, {R + 1}\n    jne {l}\n')
+            c.count *= R
+        elif v == 0:
+            via = D if variant == 'peer' else GK
+            text = (f'    mov r12d, 1\n{l}:\n'
+                    + set_cr3(p4 | 1 | NOFLUSH) + (mov('rdx', via + 0x101) + '    mov [rdx], r12d\n')
+                    + set_cr3(q4 | 2 | NOFLUSH) + ((mov('rdx', via + 0x101) + '    mov [rdx], r12d\n') if variant == 'kept' else '')
+                    + f'    lea eax, [r12d * 2]\n    mov [{flag:#x}], rax\n{l}_w1:\n    pause\n    cmp [{ack:#x}], rax\n    jne {l}_w1\n'
+                    + set_cr3((q4 | 2 if variant == 'kept' else p4 | 1) | NOFLUSH)
+                    + mov('rdx', via + 0x101) + '    lea eax, [r12d + 1000]\n    mov [rdx], eax\n'
+                    + f'    lea eax, [r12d * 2 + 1]\n    mov [{flag:#x}], rax\n{l}_w2:\n    pause\n    cmp [{ack:#x}], rax\n    jne {l}_w2\n'
+                    + f'    inc r12d\n    cmp r12d, {R + 1}\n    jne {l}\n')
+        else:
+            text = (f'    mov r12d, 1\n' + set_cr3(q4 | 2) + f'{l}:\n'
+                    + f'    lea ebx, [r12d * 2]\n{l}_w1:\n    pause\n    cmp [{flag:#x}], rbx\n    jne {l}_w1\n    xor eax, eax\n    cpuid\n'
+                    + c.value(call_v() + '    sub eax, r12d\n', [0], 'V: the round, stored by vCPU 0')
+                    + f'    lea eax, [r12d * 2]\n    mov [{ack:#x}], rax\n'
+                    + f'    lea ebx, [r12d * 2 + 1]\n{l}_w2:\n    pause\n    cmp [{flag:#x}], rbx\n    jne {l}_w2\n    xor eax, eax\n    cpuid\n'
+                    + c.value(call_v() + '    sub eax, r12d\n', [1000], 'V: the round + 1000, stored by vCPU 0 after the call')
+                    + f'    lea eax, [r12d * 2 + 1]\n    mov [{ack:#x}], rax\n'
+                    + f'    inc r12d\n    cmp r12d, {R + 1}\n    jne {l}\n')
+            c.count *= R
+        checks.append(c)
+        pre = cr4_or(PCIDE | PGE) + (set_cr3(p4 | 1) if v == 0 or not two else '')
+        bodies.append(program(v, p4, pre + text))
+    counters = [('k1', 'pcid.switch.drop_writer', '>=', R // 2)] if variant != 'kept' else []
+    return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters,
+                 cpus=2 if two else None)]
+
+
 CASES = {'pcid-arch': ('base', 'user', 'interp-pg', 'interp-cr3', 'interp-nolma'), 'pcid-flush': ('base', 'user'),
-         'pcid-invpcid': ('base',), 'pcid-pcide': ('base',), 'pcid-controls': ('base',)}
-BUILD = {'pcid-arch': arch, 'pcid-flush': flush, 'pcid-invpcid': invpcid_case, 'pcid-pcide': pcide, 'pcid-controls': controls}
+         'pcid-invpcid': ('base',), 'pcid-pcide': ('base',), 'pcid-controls': ('base',),
+         'pcid-recycle': ('base', 'pool'), 'pcid-root-swap': ('base',), 'pcid-global': ('high', 'low'),
+         'pcid-nonglobal-kept': ('base',), 'pcid-smc': ('base', 'peer', 'kept')}
+BUILD = {'pcid-arch': arch, 'pcid-flush': flush, 'pcid-invpcid': invpcid_case, 'pcid-pcide': pcide, 'pcid-controls': controls,
+         'pcid-recycle': recycle, 'pcid-root-swap': root_swap, 'pcid-global': global_pages, 'pcid-nonglobal-kept': nonglobal_kept,
+         'pcid-smc': smc}
 
 
 def run_one(a, case, n, block, r):
@@ -567,7 +793,8 @@ def run_one(a, case, n, block, r):
     work = a.out / 'work' / name.replace('/', '-')
     env = {k: v for k, v in os.environ.items() if k not in U.CLEAR}
     env['NATEMU_PIC'] = 'off'
-    extra = ['--compile-deadline-ms', '30000'] + ([str(block)] if block else [])
+    env['NATEMU_PCID_SLOTS'] = str(a.slots)
+    extra = ['--compile-deadline-ms', '30000'] + list(r.get('extra', [])) + ([str(block)] if block else [])
     rc, out, err = s3.driver(a.host, a.runtime, a.fexc, text, work, extra, timeout=a.timeout, env=env, shape=False)
     problems, counters, oracle = [], {}, []
     if rc != 0 or not out:
@@ -608,6 +835,7 @@ def main():
     ap.add_argument('--mutate', action='store_true', help='the negative control: the oracle must fail')
     ap.add_argument('--expect-fail', action='store_true', help="with --mutate: pass exactly when every run's oracle failed and nothing else did")
     ap.add_argument('--timeout', type=int, default=300)
+    ap.add_argument('--slots', type=int, default=8, help='shadow slots a vCPU (NATEMU_PCID_SLOTS): 8, stage 2; 1, every load empties')
     ap.add_argument('--host', type=pathlib.Path)
     ap.add_argument('--runtime', type=pathlib.Path)
     a = ap.parse_args()

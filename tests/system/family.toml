@@ -763,3 +763,48 @@ needs = { cores = 2, perf = true }
 [suite.cases."pcid-controls-mutated"]
 argv = ["tests/system/run_pcid.py", "--case", "pcid-controls", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
+
+# PCID stage 2 (docs/restructure/pcid-design.md section 3.2; tests/system/run_pcid.py, NATEMU_PCID_SLOTS=8): shadows kept
+# per PCID. pcid-recycle (more PCIDs than slots; `pool`: a 704-page pool, slots filling and evicting), pcid-root-swap,
+# pcid-global (INVLPG of a global page under another PCID: the kept half's, `high`, and a slot's, `low`),
+# pcid-nonglobal-kept, pcid-smc (no writable shadow of a code frame in any slot: one vCPU, a peer's request, the kept
+# half). The stage 1 cases above run with the slots too.
+[suite.cases."pcid-recycle"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-recycle", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
+
+[suite.cases."pcid-recycle-mutated"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-recycle", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
+
+[suite.cases."pcid-root-swap"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-root-swap", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
+
+[suite.cases."pcid-root-swap-mutated"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-root-swap", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
+
+[suite.cases."pcid-global"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-global", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
+
+[suite.cases."pcid-global-mutated"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-global", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
+
+[suite.cases."pcid-nonglobal-kept"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-nonglobal-kept", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
+
+[suite.cases."pcid-nonglobal-kept-mutated"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-nonglobal-kept", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
+
+[suite.cases."pcid-smc"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-smc", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
+
+[suite.cases."pcid-smc-mutated"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-smc", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
