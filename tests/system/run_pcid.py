@@ -599,7 +599,7 @@ def recycle(n, variant, mutate):
     """K + 2 PCIDs (K = 8 slots): a hot set of three cycled, then all ten; every third load remaps its PCID's D to
     its other frame and loads without bit 63, the others with it. Each load must read its own current frame (the
     flushing load ended the old one), never another PCID's: recycled slots start empty. `pool`: a pool of 704 pages
-    (sub-pools of 66) and every load also reads 70 of its PCID's 2 MiB guest leaves: slots fill, evict and reset."""
+    (sub-pools of 66) and every load also reads 70 of its PCID's 2 MiB guest leaves: slots fill and empty themselves."""
     N, R = 10, 6 if variant == 'pool' else 12
     mem, bodies, checks = [], [], []
     for v in range(n):
@@ -629,7 +629,7 @@ def recycle(n, variant, mutate):
     counters = [('k1', 'pcid.switch.restored', '>=', 2 * R * n), ('k1', 'pcid.switch.evicted', '>=', R * n)]
     extra = ['--shadow-pool-pages', '704'] if variant == 'pool' else []
     if variant == 'pool':
-        counters = [('stats', 'evictions', '>=', 1)]
+        counters = [('k1', 'pcid.switch.capacity', '>=', 1)]   # a full sub-pool empties its own slot
     return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters, extra=extra)]
 
 
@@ -724,8 +724,11 @@ def smc(n, variant, mutate):
     writable shadow must go, from the slot not current); under P again (bit 63) a store of the round + 1000, which must
     reach the translation; under Q the call returns it. `peer`: vCPU 0 stores, vCPU 1 calls (its own Q): the peer's
     request reaches vCPU 0's waiting slot. `kept`: as `peer`, the stores through FS's global kernel alias (the kept half,
-    every slot's), under P and under Q."""
+    every slot's), under P and under Q. `user-upper`: as `base`, the stores to an upper-half user page X onto the frame,
+    both through the kept half (at CPL 0) and through P's slot (at CPL 3): the slot's writable shadow must go too."""
     R = 60
+    if variant == 'user-upper':
+        return smc_user_upper(n, mutate)
     two = variant in ('peer', 'kept')
     if two and n < 2:
         return []
@@ -781,10 +784,44 @@ def smc(n, variant, mutate):
                  cpus=2 if two else None)]
 
 
+XU = HIGH + 0x6000                              # pcid-smc `user-upper`: an upper-half user page onto the frame
+
+
+def smc_user_upper(n, mutate):
+    R = 40
+    mem, bodies, checks = [], [], []
+    code = bytearray(b'\x90' * 0x200)
+    code[0x100:0x106] = b'\xb8' + (0).to_bytes(4, 'little') + b'\xc3'
+    for v in range(n):
+        fs = FS + 0x1000 * v
+        mem.append((fs, bytes(code)))
+        m, p4, q4, p1, q1, h1 = roots(v)
+        m = [(a, qwords({1: fs | LEAF, 2: FR(v, FAD) | LEAF})) if a == q1 else
+             (a, qwords({3: FR(v, FG1) | 0x163 | GLOBAL, 6: fs | LEAF})) if a == h1 else (a, b) for a, b in m]
+        mem += m
+        c = Checks(v, mutate)
+        load = lambda value: mov('rax', value) + '    xor ebx, ebx\n' + f'    int {VEC_SVC:#x}\n'
+        cpl0_store = mov('rdx', XU + 0x101) + '    mov eax, r12d\n    mov ebx, 1\n' + f'    int {VEC_SVC:#x}\n'
+        cpl3_store = lambda expr: mov('rdx', XU + 0x101) + f'    lea eax, [{expr}]\n    mov [rdx], eax\n'
+        l = U.lab('u')
+        text = (f'    mov r12d, 1\n{l}:\n'
+                + load(p4 | 1 | NOFLUSH) + cpl0_store + cpl3_store('r12d')
+                + load(q4 | 2 | NOFLUSH) + c.value(call_v() + '    sub eax, r12d\n', [0], 'V: the round, stored under P')
+                + load(p4 | 1 | NOFLUSH) + cpl3_store('r12d + 1000')
+                + load(q4 | 2 | NOFLUSH) + c.value(call_v() + '    sub eax, r12d\n', [1000], 'V: the round + 1000, stored at CPL 3 under P')
+                + f'    inc r12d\n    cmp r12d, {R + 1}\n    jne {l}\n')
+        c.count *= R
+        checks.append(c)
+        svc = f'    test rbx, rbx\n    jnz svc_store{v}\n    mov cr3, rax\n    iretq\nsvc_store{v}:\n    mov [rdx], eax\n'
+        body = cr4_or(PCIDE | PGE) + set_cr3(p4 | 1) + U.to_user(v, 'pcid_user') + 'pcid_user:\n' + text + '    int 0x80\n'
+        bodies.append(program(v, p4, body, svc=svc))
+    return [dict(tag='user-upper', bodies=bodies, memory=mem, judge=judge_of(checks), counters=[])]
+
+
 CASES = {'pcid-arch': ('base', 'user', 'interp-pg', 'interp-cr3', 'interp-nolma'), 'pcid-flush': ('base', 'user'),
          'pcid-invpcid': ('base',), 'pcid-pcide': ('base',), 'pcid-controls': ('base',),
          'pcid-recycle': ('base', 'pool'), 'pcid-root-swap': ('base',), 'pcid-global': ('high', 'low'),
-         'pcid-nonglobal-kept': ('base',), 'pcid-smc': ('base', 'peer', 'kept')}
+         'pcid-nonglobal-kept': ('base',), 'pcid-smc': ('base', 'peer', 'kept', 'user-upper')}
 BUILD = {'pcid-arch': arch, 'pcid-flush': flush, 'pcid-invpcid': invpcid_case, 'pcid-pcide': pcide, 'pcid-controls': controls,
          'pcid-recycle': recycle, 'pcid-root-swap': root_swap, 'pcid-global': global_pages, 'pcid-nonglobal-kept': nonglobal_kept,
          'pcid-smc': smc}

@@ -25,7 +25,8 @@ ABI = 'crates/abi/src/execution.rs'
 RULES = 'crates/abi/src/interp/system.rs'
 SHADOW = 'crates/abi/src/shadow.rs'
 CACHE = 'crates/runtime/src/cache.rs'
-SOURCES = (EXEC, ABI, RULES, SHADOW, CACHE)
+WRITERS = 'crates/abi/src/writers.rs'
+SOURCES = (EXEC, ABI, RULES, SHADOW, CACHE, WRITERS)
 
 # name: ([(file, old, new)], (case, variant) that must go red)
 MUTATIONS = {
@@ -82,11 +83,12 @@ MUTATIONS = {
                                 '            Some(slot) => 1 << slot,')], ('pcid-invpcid', 'base')),
     'invpcid3-others-ignored': ([(SHADOW, '    pub fn drop_others(&mut self) -> u64 {\n        let current = self.current_slot();',
                                   '    pub fn drop_others(&mut self) -> u64 {\n        return 0;\n        let current = self.current_slot();')], ('pcid-invpcid', 'base')),
+    'kept-covers-slot': ([(WRITERS, '        if w[0] == first[0] && page_of(w) == page & 0xffff_ffff {',
+                            '        if w[0] & !KEPT & !(7 << 2) == first[0] & !KEPT & !(7 << 2) && page_of(w) == page & 0xffff_ffff && (w[0] & KEPT != 0 || first[0] & KEPT == 0) {')],
+                         ('pcid-smc', 'user-upper')),
     'writer-elsewhere-ignored': ([(CACHE, '        |slot| elsewhere |= 1 << slot,', '        |_| {},')], ('pcid-smc', 'base')),
-    'reset-current-only': ([(SHADOW, '        for slot in 0..SLOTS_MAX {\n            self.drop_record(slot);\n        }\n        self.tlb.invalidate_all();',
-                             '        self.tlb.invalidate_all();')], ('pcid-pcide', 'base')),
-    'reset-current-only-controls': ([(SHADOW, '        for slot in 0..SLOTS_MAX {\n            self.drop_record(slot);\n        }\n        self.tlb.invalidate_all();',
-                                      '        self.tlb.invalidate_all();')], ('pcid-controls', 'base')),
+    'reset-current-only': ([(SHADOW, '        for slot in 0..SLOTS_MAX {\n            self.drop_record(slot);\n        }\n', '')], ('pcid-pcide', 'base')),
+    'reset-current-only-controls': ([(SHADOW, '        for slot in 0..SLOTS_MAX {\n            self.drop_record(slot);\n        }\n', '')], ('pcid-controls', 'base')),
     'invpcid-type2-not-global': ([(EXEC, '                _ => true, // [`tlb`]`(s, true)`', '                _ => {\n                    tlb(s, false);\n                    false\n                } // [`tlb`]`(s, true)`')],
                                  ('pcid-invpcid', 'base')),
     # Control changes (pcid-pcide, pcid-controls)
