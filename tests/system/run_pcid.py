@@ -36,7 +36,10 @@ Cases:
   every PCID goes, global ones too); set again with CR3[11:0] = 0 (no invalidation required: either).
 - `pcid-controls`: CR0.WP, EFER.NXE and CR4.SMEP changed under P with no CR3 load, and under Q before a load of P with
   bit 63: the rights are walked again (a supervisor write to a read-only page, a read of a page with XD set and NXE
-  clear, a CPL-0 fetch from a user page), not the old ones.
+  clear, a CPL-0 fetch from a user page), not the old ones. natemu's policy, stricter than the SDM's minimum (which asks
+  for an invalidation only at SMEP 0 to 1, of the current PCID: Vol.3A 5.10.4.1): its shadows bake these rights in, so
+  every change of them drops everything (pcid-design.md 3.1, "everything dropped"), and stage 2 keeps that rule for
+  every slot. Not a reference for hardware.
 
 `--mutate` is the negative control (the family's `-mutated` entries): each case's program expects one wrong value (P's
 new frame where Q's is due, no fault where one is due, the interpreter's stop at the next instruction), so its oracle

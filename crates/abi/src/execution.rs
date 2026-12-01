@@ -2216,12 +2216,13 @@ pub mod cache {
         pub pcid_seen: [u64; 64],
     }
     /// [`Control::pcid`]'s counters. CR3 loads by form ([`LOADS`] + form): `HELD` bit 63 set (PCIDE = 1) to a PCID held
-    /// since its last invalidation ([`Control::pcid_held`]: made current since, with no INVPCID, PCIDE or PGE change,
-    /// global flush or full shadow reset between), `COLD` bit 63 set to another, `FLUSH` bit 63 clear (or PCIDE = 0) with
+    /// since its last invalidation ([`Control::pcid_held`]: made current since, with no INVPCID of type 1 naming it, of
+    /// type 2 or 3, no global flush (a PCIDE or PGE change among them) or full shadow reset between), `COLD` bit 63 set to another, `FLUSH` bit 63 clear (or PCIDE = 0) with
     /// another value than CR3's, `SAME` bit 63 clear with CR3's value (Linux's full local flush). Demand shadow installs
     /// ([`INSTALLS`] + [`Control::pcid`]`[LAST]`), each charged to the form of the vCPU's last CR3 load (`LAST` holds form
     /// + 1; 0, before the first, is `INSTALLS`' own entry): what stage 2 would save after the no-flush loads. INVPCIDs by
-    /// type ([`INVPCID`] + type, those that completed), and the distinct PCIDs this vCPU made current ([`DISTINCT`]).
+    /// type ([`INVPCID`] + type, those that completed; types 1 and 3 run a CR3 load's flush, so `Control::cr3_loads`
+    /// counts them too), and the distinct PCIDs this vCPU made current ([`DISTINCT`]).
     pub mod pcid {
         pub const HELD: usize = 0;
         pub const COLD: usize = 1;
