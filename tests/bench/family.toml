@@ -665,6 +665,15 @@ argv = ["python3", "tests/bench/run_web_tooling.py", "run", "--emu", "natemu", "
         "--out", "{out}", "--name", "web-tooling-profile", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_perf}",
         "--perf-log"]
 
+# web-tooling-rerun: the benchmark twice in one Node process (run_web_tooling.py --runs 2: the suite run again when it
+# completes, as the browser page's start button does), as the owner's desktop boots its guest (mitigations on, natemu's
+# speculation barriers, as speedometer-desktop-profile); each run's tools, wall time, buckets and counters split at the
+# stamped RUN-BEGIN lines. The boot is capped at 2000 s: a second run that crawls still reports the tools it finished.
+[suite.cases.web-tooling-rerun]
+argv = ["python3", "tests/bench/run_web_tooling.py", "run", "--emu", "natemu", "--kernel", "{kernel}", "--inputs", "{web_tooling_inputs}",
+        "--out", "{out}", "--name", "web-tooling-rerun", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_perf}",
+        "--runs", "2", "--cap", "2000", "--mitigations", "on", "--natemu-set", "engine.speculation_barriers=true"]
+
 [suite.cases.speedometer-profile]
 argv = ["python3", "tests/bench/run_speedometer.py", "run", "--emu", "natemu", "--kernel", "{kernel}", "--inputs", "{speedometer_inputs}",
         "--out", "{out}", "--name", "speedometer-profile", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_perf}",
@@ -783,6 +792,23 @@ argv = ["python3", "tests/bench/run_desktop.py", "run", "--emu", "natemu", "--ke
 argv = ["python3", "tests/bench/run_desktop.py", "run", "--emu", "natemu", "--kernel", "{kernel}", "--inputs", "{desktop_inputs}",
         "--out", "{out}", "--name", "desktop-kde-browser-profile", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_perf}",
         "--phases", "idle,browsers,speedometer", "--perf-log"]
+
+# desktop-kde-webtooling-profile: the Web Tooling Benchmark's browser page in Chromium, run twice on the same page
+# (phase webtooling: wtb-hook.js clicks "Start test", then "Test again"; the page is web-tooling-inputs' browser build),
+# for at most 1800 guest seconds: each run's and each tool's runs/s, wall time, seconds per iteration and buckets, from
+# the hook's lines. A second run the cap cuts short reports the rate it had.
+[suite.cases.desktop-kde-webtooling-profile]
+argv = ["python3", "tests/bench/run_desktop.py", "run", "--emu", "natemu", "--kernel", "{kernel}", "--inputs", "{desktop_inputs}",
+        "--out", "{out}", "--name", "desktop-kde-webtooling-profile", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_perf}",
+        "--phases", "idle,webtooling", "--perf-log", "--web-tooling-inputs", "{web_tooling_inputs}", "--wtb-cap", "1800", "--cap", "3300"]
+
+# -warm: with the compile cache as a desktop has it (natemu's default cap), filled by an untimed boot of the same two
+# runs, as desktop-kde-browser-profile-warm.
+[suite.cases.desktop-kde-webtooling-profile-warm]
+argv = ["python3", "tests/bench/run_desktop.py", "run", "--emu", "natemu", "--kernel", "{kernel}", "--inputs", "{desktop_inputs}",
+        "--out", "{out}", "--name", "desktop-kde-webtooling-profile-warm", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_perf}",
+        "--phases", "idle,webtooling", "--perf-log", "--web-tooling-inputs", "{web_tooling_inputs}", "--wtb-cap", "1800", "--cap", "3300",
+        "--compile-cache", "warm"]
 
 [suite.cases.desktop-kde-browser-profile-warm]
 argv = ["python3", "tests/bench/run_desktop.py", "run", "--emu", "natemu", "--kernel", "{kernel}", "--inputs", "{desktop_inputs}",

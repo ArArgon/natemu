@@ -1738,6 +1738,7 @@ struct K1Unified {
     transfers_checked_pic: [u64; 2],
     cold_exits_by: std::collections::BTreeMap<&'static str, u64>,
     guard_forwards: u64,
+    guard_checked: u64,
     forward_none: std::collections::BTreeMap<&'static str, u64>,
     guard_misses_global: u64,
     gtlb_fills: u64,
@@ -1806,6 +1807,7 @@ impl From<&cache::Unified> for K1Unified {
             transfers_checked_pic: u.transfers_checked_pic,
             cold_exits_by: cache::unified::COLD_EXITS.into_iter().zip(u.cold_exits_by).collect(),
             guard_forwards: u.guard_forwards,
+            guard_checked: u.guard_checked,
             forward_none: cache::unified::NO_FORWARD.into_iter().zip(u.forward_none).collect(),
             guard_misses_global: u.guard_misses_global,
             gtlb_fills: u.gtlb_fills,
@@ -2648,6 +2650,31 @@ pub fn placed_entries(area: Area) -> Vec<(u32, cache::Block, usize)> {
 pub fn placed_blocks(area: Area) -> Vec<cache::Block> {
     placed_entries(area).into_iter().map(|(_, b, _)| b).collect()
 }
+/// D10: the context VM-wide dispatcher slot `k` is bound to (the store header's `slot_contexts`); `None`: no such slot.
+fn store_slot_context(area: Area, k: usize) -> Option<u64> {
+    let at = area.store_offset + area.store.lookup_at() as usize + std::mem::offset_of!(cache::store::Header, slot_contexts);
+    (k < cache::DISPATCH_SLOTS && at + 8 * (k + 1) <= area.memory.1).then(|| memory_u64(area.memory, at + 8 * k).load(SeqCst))
+}
+/// U2: whether block `b`'s source pages are at the code generations it was made under, as the resident's `gens_live`
+/// asks (no latched wrap, neither generation rolled, each page's current one its record's).
+fn store_gens_live(area: Area, b: &cache::Block) -> bool {
+    let header = area.store_offset + area.store.lookup_at() as usize;
+    let gens = header + area.store.generations_offset() as usize;
+    if header + size_of::<cache::store::Header>() > area.memory.1
+        || memory_u64(area.memory, header + std::mem::offset_of!(cache::store::Header, gen_wrapped)).load(SeqCst) != 0
+    {
+        return false;
+    }
+    b.source_gpa.iter().zip(b.page_generations).all(|(&gpa, made)| {
+        let page = (gpa >> 12) as usize;
+        gpa == u64::MAX
+            || (made != cache::store::GEN_ROLLED
+                && (page as u64) < area.store.guest_pages
+                && gens + 4 * page + 4 <= area.memory.1
+                // SAFETY: inside the backing (checked above), 4-byte aligned (`store::PAGE_GENS`).
+                && unsafe { AtomicU32::from_ptr(area.memory.0.add(gens + 4 * page).cast()) }.load(SeqCst) == made)
+    })
+}
 /// Self-check of the vCPU's cache after a run (the contract's rule (d), independent of the resident): every link point of
 /// every placed block holds its admitted words (no link is made until U3; a stop patches no placed word: it runs in the
 /// tail, a copy), every guard stub is its record's, and the probes are pointed right. Returns (link points, linked).
@@ -2679,7 +2706,25 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
                     && to == u64::from(n.code) - u64::from(n.guard_lead())
             })
         });
-        if (w0 != want[0] && !forwarded) || (1..want.len()).any(|k| word(at + 4 * k as u64) != want[k]) {
+        // (U6: the miss's last word, `b GUARD_MISS`, may be a `b` to a dispatcher slot of the stub's own region: a dead
+        // stub whose successor was out of reach, made checked. Only a stub dead by generation, and only to its own
+        // context's slot, the store header's `slot_contexts`.)
+        let miss = if t.flags & cache::PIC != 0 { 15 } else { 14 };
+        let checked = |k: usize| {
+            let (from, w) = (at + 4 * k as u64, word(at + 4 * k as u64));
+            let to = from.wrapping_add((((w << 6) as i32 >> 6) as i64 * 4) as u64);
+            let head = cache::store::in_region(to);
+            let slot = (head.wrapping_sub(cache::DISPATCH as u64) / cache::DISPATCH_SLOT_BYTES as u64) as usize;
+            k == miss
+                && w >> 26 == 5
+                && cache::store::region(to) == cache::store::region(from)
+                && head > cache::DISPATCH as u64
+                && head < (cache::DISPATCH + cache::DISPATCH_BYTES) as u64
+                && (head - cache::DISPATCH as u64) % cache::DISPATCH_SLOT_BYTES as u64 == 0
+                && store_slot_context(area, slot) == Some(t.context)
+                && !store_gens_live(area, t)
+        };
+        if (w0 != want[0] && !forwarded) || (1..want.len()).any(|k| word(at + 4 * k as u64) != want[k] && !checked(k)) {
             return Err(format!("the guard stub of the block at {:#x} is not its record's", t.rip));
         }
     }
@@ -6120,6 +6165,15 @@ pub fn run(
         Err(e) => return Err(format!("NATEMU_LOW_CR3: {e}")),
     };
     area.write_record(control + std::mem::offset_of!(cache::Control, low_cr3_off), low_cr3);
+    // U6, test only (K1's `u4-guard-xkill-far*`): NATEMU_GUARD_FAR_TEST=1 takes every dead guard stub's successor as out
+    // of `b` reach, so the stub is made checked (`cache::Control::guard_far_test`).
+    let guard_far = match std::env::var("NATEMU_GUARD_FAR_TEST").as_deref() {
+        Ok("1") => 1u64,
+        Ok("0") | Ok("") | Err(std::env::VarError::NotPresent) => 0,
+        Ok(other) => return Err(format!("NATEMU_GUARD_FAR_TEST={other}: 0 or 1")),
+        Err(e) => return Err(format!("NATEMU_GUARD_FAR_TEST: {e}")),
+    };
+    area.write_record(control + std::mem::offset_of!(cache::Control, guard_far_test), guard_far);
     // Tests only (M2 Part 2): NATEMU_INTERPRETER=off stops a vCPU at the boot-time interpreter's entry, as before it ran.
     area.write_record(
         control + std::mem::offset_of!(cache::Control, interpreter_off),
@@ -13815,6 +13869,86 @@ mod tests {
         mem_1.write_record(store_off_1 + 12, natemu_abi::pic::SVC_LINK);
         mem_1.write_record(store_off_1 + 8, b_self);
         assert!(check_links(area_1).is_err());
+    }
+
+    /// U6: `check_links` accepts a guard stub whose miss word (`b GUARD_MISS`) became `b` a dispatcher slot (a dead
+    /// stub whose successor was out of reach, made checked: the resident's `check_stub`) only when the stub's block is
+    /// dead by generation and the slot is its own context's in the store header; absolute and position-independent.
+    #[test]
+    fn u6_check_links_checked_dead_stub() {
+        for pic in [false, true] {
+            let store = cache::store::Layout::new(1, 2 << 20);
+            let ram = 2 << 20;
+            let store_off = exec::BACKING_BYTES;
+            let mem = Memory::with_size(store_off + store.backing_bytes() as usize + ram).unwrap();
+            let gram = unsafe { GuestRam::new(0, ram as u64, mem.0 as u64 + store_off as u64 + store.backing_bytes() as u64) };
+            let area = Area { memory: &mem, vcpu: 0, vcpus: 1, epoch: 0, base: 0, ram: gram, store, store_offset: store_off };
+            let hdr_off = store_off + store.lookup_at() as usize;
+            let mut hdr: cache::store::Header = unsafe { std::mem::zeroed() };
+            (hdr.regions, hdr.guest_pages, hdr.epoch, hdr.code_limit, hdr.record_limit) =
+                (1, store.guest_pages, 1, store.code_bytes(), store.records_bytes());
+            hdr.slot_contexts = [cache::NO_CONTEXT; cache::DISPATCH_SLOTS];
+            hdr.slot_contexts[1] = 3;
+            hdr.slot_contexts[2] = 4;
+            mem.write_record(hdr_off, hdr);
+            let mut ctl: cache::Control = unsafe { std::mem::zeroed() };
+            ctl.store_regions = 1;
+            ctl.slot_contexts = [cache::NO_CONTEXT; cache::DISPATCH_SLOTS];
+            area.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, ctl);
+            for i in 0..exec::probe::THUNKS as u32 {
+                let at = exec::probe::offset(i);
+                for (k, &w) in exec::probe::words(i).iter().enumerate() {
+                    area.write_record(cache::code_at(at + 4 * k as u64), w);
+                }
+            }
+            // A guarded block of context 3 on page 1 (generation 1), its stub at the region's first code word.
+            let flags = cache::GUARDED | if pic { cache::PIC } else { 0 };
+            let mut t = test_block(0x1000, 0x1000, u64::MAX, 3, flags, [1, 0], cache::BLOCK_READY);
+            (t.code, t.code_size, t.owner) = (cache::REGION_HEAD as u32 + t.guard_lead(), 32, 0);
+            let rec_off = cache::FIRST_RECORD_OFFSET;
+            mem.write_record(store_off + store.records_at() as usize + rec_off as usize, t);
+            let ct = store_off + store.records_at() as usize + store.chunks_offset() as usize;
+            mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, epoch), 1u64);
+            mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, owner), 0u32);
+            mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, count), 1u32);
+            mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, records), (rec_off >> 4) as u32);
+            let stub = cache::REGION_HEAD;
+            for (k, w) in t.guard_stub(0).into_iter().enumerate() {
+                mem.write_record(store_off + 4 * k, w);
+            }
+            let gen1 = hdr_off + store.generations_offset() as usize + 4;
+            mem.write_record(gen1, 1u32);
+            let miss = if pic { 15 } else { 14 };
+            let b = |k: usize, slot: usize| {
+                let from = stub + 4 * k as u64;
+                let to = cache::store::head_at(from, (cache::DISPATCH + slot * cache::DISPATCH_SLOT_BYTES) as u64);
+                0x1400_0000u32 | ((to.wrapping_sub(from) >> 2) as u32 & 0x03ff_ffff)
+            };
+            let want = t.guard_stub(0)[miss];
+            assert_eq!(check_links(area), Ok((0, 0)), "pic {pic}: the stub as made");
+            // Live (page 1 still at generation 1): the miss word must be `b GUARD_MISS`.
+            mem.write_record(store_off + 4 * miss, b(miss, 1));
+            assert!(check_links(area).is_err(), "pic {pic}: a live stub made checked");
+            // Dead by generation: its own context's slot passes; another context's, an unbound slot, the dispatcher's own
+            // slot 0 or another word of the stub fail.
+            mem.write_record(gen1, 2u32);
+            assert_eq!(check_links(area), Ok((0, 0)), "pic {pic}: a dead stub to its context's slot");
+            mem.write_record(store_off + 4 * miss, b(miss, 2));
+            assert!(check_links(area).is_err(), "pic {pic}: another context's slot");
+            mem.write_record(store_off + 4 * miss, b(miss, 5));
+            assert!(check_links(area).is_err(), "pic {pic}: an unbound slot");
+            mem.write_record(store_off + 4 * miss, b(miss, 0));
+            assert!(check_links(area).is_err(), "pic {pic}: the dispatcher's slot 0");
+            mem.write_record(store_off + 4 * miss, want);
+            mem.write_record(store_off + 4 * (miss - 1), b(miss - 1, 1));
+            assert!(check_links(area).is_err(), "pic {pic}: another word of the stub");
+            mem.write_record(store_off + 4 * (miss - 1), t.guard_stub(0)[miss - 1]);
+            // The slot's context rebound to another: fails again.
+            mem.write_record(store_off + 4 * miss, b(miss, 1));
+            assert_eq!(check_links(area), Ok((0, 0)));
+            memory_u64(&mem, hdr_off + std::mem::offset_of!(cache::store::Header, slot_contexts) + 8).store(4, SeqCst);
+            assert!(check_links(area).is_err(), "pic {pic}: the slot rebound");
+        }
     }
 
     #[test]

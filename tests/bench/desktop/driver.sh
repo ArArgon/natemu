@@ -13,6 +13,8 @@
 #             the process's creation, its first window
 #   browsers  Chromium and Firefox ESR on about:blank: each first start, closed, second start, closed
 #   speedometer  Speedometer 3.1 in Chromium (de.spiter iterations), its results printed by serve.py ("SP /done ...")
+#   webtooling  the Web Tooling Benchmark's browser page in Chromium, run de.wtbruns times on the same page (wtb-hook.js
+#             clicks "Start test", then "Test again"), for at most de.wtbcap seconds; serve.py prints the hook's lines
 # Every line it prints starts with DE- and ends with the guest's uptime (t=SECONDS): BEGIN NAME / END NAME around each
 # measured window, MAPPED (an app's first window, at KWin's own time of the window's arrival, at=), SETTLED (the CPUs
 # quiet again after a start), SNAP NAME (the runner takes a PNG of the display then), STAT (the guest's own counters:
@@ -27,6 +29,8 @@ arg() { tr ' ' '\n' < /proc/cmdline | sed -n "s/^$1=//p" | head -1; }
 PHASES=",$(arg de.phases),"
 GPERF=$(arg de.guestperf)
 SPITER=$(arg de.spiter); SPITER=${SPITER:-5}
+WTBRUNS=$(arg de.wtbruns); WTBRUNS=${WTBRUNS:-2}
+WTBCAP=$(arg de.wtbcap); WTBCAP=${WTBCAP:-1500}
 has() { case $PHASES in *,$1,*) return 0;; esac; return 1; }
 up() { local u; read -r u _ < /proc/uptime; echo "$u"; }
 UP0=$(up); RT0=$(date +%s.%N)
@@ -428,6 +432,28 @@ if has speedometer; then
     echo "DE-INFO chromium-gpu maps $(grep -oE '[^/ ]*(swiftshader|GLESv2|EGL|gallium|vulkan|LLVM|dri)[^/ ]*$' /proc/$p/maps | sort -u | tr '\n' ' ')"
   done
   ps_cpu speedometer
+  START_PID=$CP; close chromium
+fi
+
+if has webtooling; then
+  # serve.py serves /sp: the page (the runner's copy of the input's browser build, the hook added) goes under it
+  mkdir -p /sp; rm -rf /sp/wtb; cp -r $H/wtb /sp/wtb
+  grep -q '<script src="wtb-hook.js"></script>' /sp/wtb/index.html && [ -s /sp/wtb/wtb-hook.js ] && [ -s /sp/wtb/browser.js ] || say WTB-NO-PAGE
+  python3 $H/serve.py & SRV=$!
+  sleep 1
+  say WTB-BEGIN runs=$WTBRUNS cap=$WTBCAP
+  start chromium 4 chromium $CH "http://127.0.0.1:8080/wtb/index.html?runs=$WTBRUNS"
+  CP=$START_PID
+  end=$(( $(date +%s) + WTBCAP ))
+  k=0; next=$(( $(date +%s) + 20 ))
+  while [ -d /proc/$SRV ] && [ "$(date +%s)" -lt $end ]; do
+    sleep 2
+    if [ "$(date +%s)" -ge $next ]; then k=$((k + 1)); say SNAP webtooling-$k; next=$(( $(date +%s) + 120 )); fi
+  done
+  [ -d /proc/$SRV ] && { say WTB-TIMEOUT; kill $SRV; }
+  say WTB-END
+  snap webtooling-end
+  ps_cpu webtooling
   START_PID=$CP; close chromium
 fi
 

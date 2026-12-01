@@ -3046,6 +3046,14 @@ fn forward(stub: u64, live: &Block) {
         control().unified.forward_none[0] += 1;
         return;
     }
+    // (Out of reach first: the checked word is no direct link, and needs neither the limits nor the peers' sync, as a
+    // checked link does not in [`link`]. `NATEMU_GUARD_FAR_TEST` takes every successor as out of reach.)
+    let reach = if control().guard_far_test != 0 { None } else { crate::cache_s1::branch_in_reach(stub, to) };
+    let Some(b) = reach else {
+        control().unified.forward_none[4] += 1;
+        check_stub(dead, stub);
+        return;
+    };
     // (As [`link`]: counted before the limits are read.)
     unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).direct_links) }.fetch_add(1, SeqCst);
     if armed_count().load(SeqCst) != 0 || if pic { any_limit() } else { limited(live.rip, live.guest_bytes) } {
@@ -3059,12 +3067,44 @@ fn forward(stub: u64, live: &Block) {
         return;
     }
     const NOP: u32 = 0xd503_201f;
-    let made = word(stub) == NOP && crate::cache_s1::branch_in_reach(stub, to).is_some_and(|b| patch(stub, NOP, b));
+    let made = word(stub) == NOP && patch(stub, NOP, b);
     let u = &mut control().unified;
     if made {
         u.guard_forwards += 1;
     } else {
         u.forward_none[3] += 1;
+    }
+}
+/// U6: dead guard stub `stub` (of `dead`, a successor's forward found out of `b` reach: the store placed the page's
+/// new code in another region) is made checked: its miss's last word, `b GUARD_MISS` (x0 the RIP by then, x1 and x2
+/// scratch), becomes `b` the dispatcher slot of `dead`'s context in the head of the stub's own region. Its sources
+/// then look the RIP up in the arriving vCPU's L1, as a checked exit does, instead of a resident trip at every pass.
+///
+/// Sound as a checked link is ([`link`], the far case): whoever reaches the stub runs in `dead`'s context (a link's
+/// source is of its target's context; `dead`'s L1 entries are drained and never filled again), at a block boundary
+/// with x0 the RIP to run at, exactly as at `GUARD_MISS`, which is the dispatcher's own miss; the slot finds in this
+/// vCPU's L1 only what the resident filled for it there, and misses to the same resident path otherwise. Both words
+/// are `b` (`patchable`), written once by [`patch`]; dead by generation is for good, so the stub is never entered for
+/// its own block again. A stub that a REP self-exit links reached the resident by `GUARD_MISS`'s miss already, which
+/// does not see the self-exit either. Neither the limits nor the peers' sync are asked ([`forward`]): the word is no
+/// direct link, and the slot it reaches is the head's, synchronized since the start.
+///
+/// Not a hang: a peer whose L1 still holds `dead`'s entry (the kill drains it at the kick it sends, which takes a
+/// moment to land) may go round slot -> its L1 entry -> the dead stub's guard miss -> slot for as long as that kick
+/// takes, microseconds; the kick stops it, its resident drains the entry, and the next pass misses to the resident.
+fn check_stub(dead: &Block, stub: u64) {
+    let at = stub + if dead.flags & PIC != 0 { 60 } else { 56 };
+    let k = vm_slot(dead.context);
+    if k == 0 {
+        return;
+    }
+    let reach = crate::cache_s1::branch_in_reach;
+    if let (Some(miss), Some(slot)) =
+        (reach(at, area::head_at(at, area::GUARD_MISS as u64)), reach(at, area::head_at(at, slot_at(k))))
+        && word(at) == miss
+        && patch(at, miss, slot)
+    {
+        control().unified.guard_checked += 1;
     }
 }
 fn gtlb_table() -> *mut u64 {

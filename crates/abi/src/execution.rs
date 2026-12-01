@@ -2199,6 +2199,11 @@ pub mod cache {
         /// enters the body at every such fill, whatever the rate.
         pub low_cr3_off: u64,
         pub low_cr3: LowCr3,
+        /// U6, test only (the host's `NATEMU_GUARD_FAR_TEST=1`; 0, the default: off): a dead guard stub's forward takes
+        /// its live successor's stub as out of `b` reach wherever it is, so the dead stub is made checked
+        /// ([`Unified::guard_checked`]) at every forward, not only when the store placed the successor in another
+        /// region. Appended.
+        pub guard_far_test: u64,
     }
     /// U6 (docs/restructure/u6-locks.md): minimum non-global CR3 loads before a vCPU's low-CR3 period can begin (keeps
     /// bare-metal guard tests deterministic).
@@ -2390,7 +2395,10 @@ pub mod cache {
         /// U6: dead guard stubs made to forward to their page's live block of the same RIP (`nop` -> `b` its stub).
         pub guard_forwards: u64,
         /// U6: forwards not made, [`unified::NO_FORWARD`].
-        pub forward_none: [u64; 4],
+        pub forward_none: [u64; 5],
+        /// U6: dead guard stubs whose successor is out of `b` reach made checked: their miss's `b GUARD_MISS` became
+        /// `b` their context's dispatcher slot.
+        pub guard_checked: u64,
         /// U6: guard misses at a global-page stub (among `guard_misses`); global-page code-TLB fills; fills not made
         /// because this vCPU's walk of the page found no global leaf; the table emptied (a global flush, a reset, the
         /// arena); INVLPG and #PF that emptied a slot of it; its slots emptied by kills; guarded links made from
@@ -2462,8 +2470,9 @@ pub mod cache {
         pub const COLD_EXITS: [&str; 2] = ["raced", "svc_left"];
         /// [`super::Unified::forward_none`]: the block found is no successor of the dead stub's (another RIP or
         /// context, no stub, an x87 guess the stub's sources may lack); a vCPU has a breakpoint armed or a limit in
-        /// the block; a peer is behind its stamp; the stub forwards already or is out of reach.
-        pub const NO_FORWARD: [&str; 4] = ["other", "armed", "synced", "lost"];
+        /// the block; a peer is behind its stamp; the stub forwards already (or a peer's write won); the live block's
+        /// stub is out of `b` reach (another region).
+        pub const NO_FORWARD: [&str; 5] = ["other", "armed", "synced", "lost", "far"];
         /// [`super::Unified::l1_emptied`]'s causes, in order.
         pub const EMPTIED: [&str; 6] = ["cr3", "invlpg", "fault", "kill", "arena", "evicted"];
         pub const CR3: usize = 0;

@@ -19,7 +19,10 @@ starts the session (startplasma-wayland); KWin draws on the Bochs display throug
 (kms_swrast), 1920 x 1080. The driver (de-bench.service, root; tests/bench/desktop/driver.sh) waits for the shell, then
 runs the phases: `idle` (20 s), `ui` (the launcher, the Overview, the virtual desktops), `apps` (Konsole and Dolphin, each
 started twice; window moves, resizes, maximize, switches), `browsers` (Chromium and Firefox ESR, each started twice),
-`speedometer` (Speedometer in Chromium). Its console lines (DE-...) carry the guest's uptime.
+`speedometer` (Speedometer in Chromium), `webtooling` (the Web Tooling Benchmark's browser page in Chromium, run
+--wtb-runs times on the same page by its "Start test" and "Test again" links, for at most --wtb-cap guest seconds: the
+page is --web-tooling-inputs' browser/ folder with tests/bench/desktop/wtb-hook.js added, whose lines wtb_results() cuts
+into runs and tools). Its console lines (DE-...) carry the guest's uptime.
 
 **natemu's machine**: 4 vCPUs, 8 GiB, the disk and the entropy device on PCI (what a configuration file gives), the
 Bochs display (`--set display.device=bochs`, display.width/height) with the control socket (`--set control.socket`),
@@ -91,7 +94,9 @@ HARNESS = HERE / 'desktop'
 SPEEDOMETER = HERE / 'speedometer'
 KVER = '6.12.107+deb13-amd64'
 WIDTH, HEIGHT = 1920, 1080
-PHASES = ('idle', 'ui', 'apps', 'click', 'browsers', 'speedometer')
+PHASES = ('idle', 'ui', 'apps', 'click', 'browsers', 'speedometer', 'webtooling')
+WTB_PAGE = ('index.html', 'browser.js', 'style.css', 'Logo.png')      # web-tooling-inputs' browser/ (tools/bench/web-tooling)
+WTB_HOOK = '<script src="wtb-hook.js"></script>'
 NATEMU_SETS = ['display.device=bochs', f'display.width={WIDTH}', f'display.height={HEIGHT}', 'engine.speculation_barriers=true',
                'machine.ps2=true']     # the keyboard the click phase types on (natemu_sets: in place of the harness's machine.ps2=false)
 POLL = 0.02                  # s between reads of the console
@@ -102,12 +107,14 @@ def cmdline(args) -> str:
     where nothing outside types, the guest's own uinput keyboard for the click phase)."""
     return (f'root=/dev/vda rw console=ttyS0 quiet loglevel=4 systemd.show_status=false nokaslr '
             f'de.phases={",".join(args.phases)} de.spiter={args.sp_iterations} de.guestperf={int(bool(args.guest_perf))}'
+            + (f' de.wtbruns={args.wtb_runs} de.wtbcap={args.wtb_cap}' if 'webtooling' in args.phases else '')
             + (' de.input=uinput' if args.emu == 'kvm' else '') + (' norandmaps' if args.norandmaps else ''))
 
 
-def tail() -> bytes:
+def tail(wtb: Path | None = None) -> bytes:
     """The harness as an uncompressed newc cpio appended to the initramfs: /de-harness, which the image's init-bottom
-    script copies to the root's /run."""
+    script copies to the root's /run. `wtb` (the webtooling phase): web-tooling-inputs' browser/ folder, the Web Tooling
+    Benchmark's page, as /de-harness/wtb with wtb-hook.js loaded after its browser.js."""
     out, ino = io.BytesIO(), 0
     items = [('de-harness', stat.S_IFDIR | 0o755, b'')]
     for p in sorted(HARNESS.rglob('*')):
@@ -116,18 +123,27 @@ def tail() -> bytes:
         else: items.append((rel, stat.S_IFREG | (0o755 if p.suffix == '.sh' else 0o644), p.read_bytes()))
     for n in ('serve.py', 'hook.js'):
         items.append((f'de-harness/{n}', stat.S_IFREG | 0o644, (SPEEDOMETER / n).read_bytes()))
+    if wtb:
+        items.append(('de-harness/wtb', stat.S_IFDIR | 0o755, b''))
+        for n in WTB_PAGE:
+            data = (wtb / n).read_bytes()
+            if n == 'index.html':
+                if data.count(b'</head>') != 1: raise SystemExit(f'{wtb / n}: not one </head> to add the hook before')
+                data = data.replace(b'</head>', WTB_HOOK.encode() + b'</head>')
+            items.append((f'de-harness/wtb/{n}', stat.S_IFREG | 0o644, data))
+        items.append(('de-harness/wtb/wtb-hook.js', stat.S_IFREG | 0o644, (HARNESS / 'wtb-hook.js').read_bytes()))
     for ino, (name, mode, data) in enumerate(items, 1): entry(out, ino, name, mode, data)
     entry(out, 0, 'TRAILER!!!', 0)
     return out.getvalue()
 
 
-def make_initrd(inputs: Path, dest: Path) -> dict:
-    """dest: the input's initrd.img (an APFS clone), zero-padded to 4 bytes, then the harness (tail())."""
+def make_initrd(inputs: Path, dest: Path, wtb: Path | None = None) -> dict:
+    """dest: the input's initrd.img (an APFS clone), zero-padded to 4 bytes, then the harness (tail(wtb))."""
     src = inputs / 'initrd.img'
     dest.unlink(missing_ok=True)
     clone(src, dest)
     with open(dest, 'ab') as f:
-        f.write(b'\0' * (-dest.stat().st_size % 4)); f.write(tail())
+        f.write(b'\0' * (-dest.stat().st_size % 4)); f.write(tail(wtb))
     recorded = json.loads((inputs / 'provenance.json').read_text())
     versions = inputs / 'versions.txt'
     return {'disk_raw_sha256': recorded.get('disk_raw_sha256'), 'initrd_sha256': recorded.get('initrd_sha256'),
@@ -754,6 +770,63 @@ def sp_results(lines):
             'webgl': gpu, 'page_errors': [d for d in logs if 'error' in d][:10]} if (res or gpu) else None
 
 
+def wtb_results(stamps, perf: Path | None, end_ns: int | None = None):
+    """The webtooling phase from wtb-hook.js's lines (`SP /log {"wtb": ...}`, stamped on arrival; `stamps`: [(ns, text)]):
+    per run of the suite on the page its tools' runs/s and geometric mean as the page shows them, its window (from the
+    click to the next run's click, the hook's /done, or DE-WTB-END when the phase's cap came first) and each tool's
+    (from the tool before it, or the click, to its result; a tool still running when the phase ended is `complete`:
+    False with the iterations it had begun): wall seconds, the seconds per iteration (the median over the gaps between the
+    page's "Running iteration K" lines the hook saw, each divided by the iterations it spans), and with a timing log the buckets, their entries and the snapc counters
+    (run_web_tooling.perf_windows). None when the hook printed nothing."""
+    from run_web_tooling import perf_windows
+    ev = []
+    for ns, text in stamps:
+        if text.startswith(('SP /log ', 'SP /done ')):
+            try: d = json.loads(text.split(' ', 2)[2])
+            except ValueError: continue
+            if isinstance(d, dict) and 'wtb' in d: ev.append((ns, d))
+        elif text.startswith('DE-WTB-END'): ev.append((ns, {'wtb': 'end'}))
+    if not ev: return None
+    window = perf_windows(perf if perf and perf.exists() else None)
+    runs, cur, last, iters = [], None, None, []
+
+    def close_tool(name, ns, complete):
+        w = window(last, ns)
+        # (ns, K) of the page's "Running iteration K" lines: the hook's 250 ms poll misses fast iterations, so a gap is
+        # divided by the iterations it spans; a finished tool's last iteration ends at its result
+        pts = iters + ([(ns, iters[-1][1] + 1)] if complete and iters else [])
+        gaps = [(b - a) / 1e9 / (kb - ka) for (a, ka), (b, kb) in zip(pts, pts[1:]) if kb > ka]
+        w.update(complete=complete, iterations=iters[-1][1] if iters else 0, iter_s_median=round(statistics.median(gaps), 2) if gaps else None,
+                 iter_s_last=round(gaps[-1], 2) if gaps else None)
+        cur['windows'][name] = w
+
+    def close_run(ns, complete):
+        if iters and cur.get('tool') and cur['tool'] not in cur['windows']: close_tool(cur['tool'], ns, False)
+        cur.update(window(cur.pop('t0'), ns), complete=complete); cur.pop('tool', None)
+    errors, done = [], False
+    for ns, d in ev:
+        kind = d['wtb']
+        if kind == 'run':
+            if cur: close_run(ns, True)
+            cur = {'run': d.get('run'), 'link': d.get('link'), 'tools': {}, 'geomean': None, 'windows': {}, 't0': ns}
+            runs.append(cur); last, iters = ns, []
+        elif kind == 'error': errors.append(d.get('error'))
+        elif cur is None or 't0' not in cur: continue
+        elif kind == 'iter':
+            if d.get('tool') != cur.get('tool'): cur['tool'] = d.get('tool'); iters = []
+            iters.append((ns, int(d.get('iter') or len(iters) + 1)))
+        elif kind == 'tool':
+            if d.get('tool') == 'geomean': cur['geomean'] = d.get('hz')
+            else:
+                cur['tools'][d['tool']] = d.get('hz')
+                close_tool(d['tool'], ns, True); last, iters = ns, []
+        elif kind in ('done', 'end'):
+            done = done or kind == 'done'
+            close_run(ns, kind == 'done' or cur.get('geomean') is not None); cur = None
+    if cur and 't0' in cur: close_run(end_ns or ev[-1][0], False)
+    return {'runs': runs, 'done': done, 'errors': errors[:10]}
+
+
 EXPECTED_WINDOWS = {
     'idle': ('idle',),
     'ui': ('ui-launcher-open', 'ui-launcher-close', 'ui-overview-open', 'ui-overview-close',
@@ -773,6 +846,7 @@ EXPECTED_WINDOWS = {
                  'app-firefox-1:start', 'app-firefox-1:settle', 'app-firefox-1',
                  'app-firefox-2:start', 'app-firefox-2:settle', 'app-firefox-2'),
     'speedometer': ('app-chromium-3:start', 'app-chromium-3:settle', 'app-chromium-3'),
+    'webtooling': ('app-chromium-4:start', 'app-chromium-4:settle', 'app-chromium-4'),
 }
 
 
@@ -853,7 +927,7 @@ def problems(args, b, a) -> list:
             out.append(f'ui timeout: {w[1]} (quiet={kv(t).get("quiet", "missing")})')
         if len(w) >= 2 and w[0] == 'DE-SETTLED':
             q = kv(t).get('quiet')
-            if w[1] == 'app-chromium-3':
+            if w[1] in ('app-chromium-3', 'app-chromium-4'):       # the benchmark is running: never quiet
                 if q not in ('ok', 'timeout'): out.append(f'settle error: {w[1]} (quiet={q or "missing"})')
             elif q != 'ok':
                 out.append(f'settle timeout: {w[1]} (quiet={q or "missing"})')
@@ -893,6 +967,12 @@ def problems(args, b, a) -> list:
                 out.append(f'ui no-op: {name} ({recs[0].get("effect", "unchanged")})')
     a['ui_effects_verified'] = bool(driver_v >= 2)
     if 'speedometer' in args.phases and not (a.get('speedometer') or {}).get('score'): out.append('Speedometer: no score')
+    if 'webtooling' in args.phases:
+        # a later run that the phase's cap cut short is the measurement (its rate is reported), not a failure
+        wt = a.get('webtooling') or {}
+        if any(t.startswith('DE-WTB-NO-PAGE') for t in texts): out.append('Web Tooling: page or hook missing (DE-WTB-NO-PAGE)')
+        if not wt.get('runs') or wt['runs'][0].get('geomean') is None: out.append('Web Tooling: the first run did not finish')
+        if wt.get('errors'): out.append(f'Web Tooling: page errors: {wt["errors"][:3]}')
     if b.get('capped'): out.append('capped')
     return out
 
@@ -931,6 +1011,9 @@ def report_md(result) -> str:
         a = b.get('analysis') or {}
         if a.get('session'): out.append('session: ' + ', '.join(f'{k} {v}' for k, v in a['session'].items()))
         if b.get('speedometer'): out.append(f'Speedometer: {b["speedometer"].get("score_text")} (webgl {b["speedometer"].get("webgl")})')
+        if (a.get('webtooling') or {}).get('runs'):
+            from run_web_tooling import runs_lines
+            out += ['', 'Web Tooling Benchmark, runs on the same page:', '```', *runs_lines(a['webtooling']['runs']), '```']
         out += unified_lines((b.get('perf') or {}).get('unified'))
         out += ['', '| window | s | busy vCPU-s | guest | host | halted | shadow+abort | translate n | host s | fexc s | first-seen | mem/disk/fexc | faults (maj) | disk MiB / busy ms | frames | CR3/s | switch s (of busy) | one-busy s / switch share |',
                 '|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|']
@@ -1045,6 +1128,7 @@ def analyse(args) -> int:
                 if 'translate' not in w and 'translate' in prev_wins.get(w['name'], {}):
                     w['translate'] = prev_wins[w['name']]['translate']
         a['speedometer'] = sp_results(b['lines'])
+        if 'webtooling' in pargs.phases: a['webtooling'] = wtb_results(b['stamps'], perf)
         r['analysis'], r['speedometer'] = a, a['speedometer']
         r['problems'] = problems(pargs, b, a)
     ok = bool(result['boots']) and not any(r['problems'] for r in result['boots'])
@@ -1060,7 +1144,7 @@ def analyse(args) -> int:
 def run(args) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     initrd = args.out / 'initrd.img'
-    made = make_initrd(args.inputs, initrd)
+    made = make_initrd(args.inputs, initrd, args.web_tooling_inputs / 'browser' if 'webtooling' in args.phases else None)
     args.cache_dir = args.out / 'compile-cache' if args.compile_cache == 'warm' else None
     if args.cache_dir and args.cache_dir.exists(): shutil.rmtree(args.cache_dir)
     first = 0 if args.cache_dir else 1
@@ -1075,6 +1159,7 @@ def run(args) -> int:
             (args.out / f'boot-{i}.markers.json').write_text(json.dumps(b['stamps']))
             a = analyse_boot(b, perf)
             a['speedometer'] = sp_results(b['lines'])
+            if 'webtooling' in args.phases: a['webtooling'] = wtb_results(b['stamps'], perf)
             if args.sample_us and i > 0: markers_for_sampler(args.out / f'{args.name}.markers.tsv', b, a)
             write_guest_perf(args.out, i, b['lines'])
             r = {'boot': i, 'fill': i == 0, 'seconds': b['seconds'], 'exit': b['exit'], 'capped': b['capped'],
@@ -1093,6 +1178,9 @@ def run(args) -> int:
                   (f'; problems: {"; ".join(r["problems"])}' if r['problems'] else '') +
                   (f'; contended by {b["contended"]}' if b['contended'] else ''), flush=True)
             for line in (gu.perf_lines(r.get('perf')) + unified_lines((r.get('perf') or {}).get('unified'))) if perf else []: print('  ' + line)
+            if (a.get('webtooling') or {}).get('runs'):
+                from run_web_tooling import runs_lines
+                for line in runs_lines(a['webtooling']['runs']): print('  ' + line)
     finally:
         initrd.unlink(missing_ok=True)
         if args.cache_dir: shutil.rmtree(args.cache_dir, ignore_errors=True)
@@ -1123,6 +1211,9 @@ def main():
     r.add_argument('--vcpus', type=int, default=4); r.add_argument('--ram', type=int, default=8, help='GiB')
     r.add_argument('--cap', type=float, default=2400, help='seconds per boot')
     r.add_argument('--sp-iterations', type=int, default=5)
+    r.add_argument('--web-tooling-inputs', type=Path, help='the web-tooling-inputs folder (its browser/ page: the webtooling phase)')
+    r.add_argument('--wtb-runs', type=int, default=2, help='webtooling: runs of the suite on the same page')
+    r.add_argument('--wtb-cap', type=int, default=1500, help='webtooling: seconds (guest) before the phase ends, finished or not')
     r.add_argument('--fexc', type=Path); r.add_argument('--natemu', type=Path); r.add_argument('--runtime', type=Path)
     r.add_argument('--perf-log', action='store_true')
     r.add_argument('--sample-us', type=int)
@@ -1137,6 +1228,7 @@ def main():
     if args.cmd == 'analyse': return analyse(args)
     if bad := [p for p in args.phases if p not in PHASES]: a.error(f'unknown phases {bad}: {PHASES}')
     if args.emu == 'natemu' and not (args.fexc and args.natemu and args.runtime): a.error('--emu natemu needs --fexc, --natemu and --runtime')
+    if 'webtooling' in args.phases and not args.web_tooling_inputs: a.error('the webtooling phase needs --web-tooling-inputs')
     if args.emu == 'kvm' and (args.perf_log or args.sample_us or args.compile_cache != 'off'): a.error('kvm: no --perf-log, --sample-us or --compile-cache')
     if args.sample_us is not None:
         if args.sample_us < 1 or args.boots != 1 or args.compile_cache != 'off': a.error('--sample-us N: N at least 1, --boots 1, no compile cache')
