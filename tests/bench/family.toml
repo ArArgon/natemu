@@ -278,6 +278,14 @@ argv = ["python3", "tests/bench/sample_report.py", "--profile", "{out}/scimark32
         "--kernel", "{kernel}", "--initrd", "{bench_image}", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_profile}",
         "--compile-cache", "off", "--sample-us", "{sample_us}"]
 
+# 64-bit SciMark 2.0 at 1 vCPU under the sampler (docs/restructure/u7-scimark.md): where sparse's and montecarlo's time goes
+# on the unified store against main's fast and slow boots.
+[suite.cases.guest-scimark-sample]
+argv = ["python3", "tests/bench/sample_report.py", "--profile", "{out}/scimark-sample", "--markers", "{out}/scimark-sample.markers.tsv", "--perf", "{out}/scimark-sample.perf", "--kernel-symbols", "{kernel_symbols}", "--boots", "{kernel}", "--image", "{bench_image}",
+        "--", "python3", "tools/bench/run.py", "--out", "{out}", "--name", "scimark-sample", "--emu", "natemu", "--vcpus", "1", "--bench", "scimark",
+        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_profile}",
+        "--compile-cache", "off", "--sample-us", "{sample_us}"]
+
 [suite.cases.guest-build-sample-4]
 argv = ["python3", "tests/bench/sample_report.py", "--profile", "{out}/build-sample-4", "--markers", "{out}/build-sample-4.markers.tsv", "--perf", "{out}/build-sample-4.perf", "--kernel-symbols", "{kernel_symbols}", "--boots", "{kernel}", "--image", "{bench_image}",
         "--", "python3", "tools/bench/run.py", "--out", "{out}", "--name", "build-sample-4", "--emu", "natemu", "--vcpus", "4", "--bench", "build",
