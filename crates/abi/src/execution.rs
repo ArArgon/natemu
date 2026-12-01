@@ -48,7 +48,9 @@ use crate::{
 /// ([`cache::SYS_CURRENT`] 64).
 /// 54: U7 (docs/restructure/u7-io5.md): the shared L2 files a record that runs at one address under [`crate::fkeys::hash_at`] (a translation stays
 /// under [`crate::fkeys::hash`]); `Unified::l2_finds`, `l2_read`.
-pub const MODE: u64 = 55;
+/// 58: the guard-dead change (`Control::guard_far_test`, `Unified::forward_none` 5 entries, `guard_checked`); 56 and 57 were
+/// unlanded branches (`xpage-memory`).
+pub const MODE: u64 = 58;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -8678,7 +8680,7 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 55);
+        assert_eq!(MODE, 58);
         // U7: one filter bit a 2 MiB region, whatever the address inside it (an INVLPG of any page of a large leaf).
         assert_eq!(cache::sys_region_bit(0xffff_ffff_8120_0000), cache::sys_region_bit(0xffff_ffff_813f_ffff));
         assert_eq!(cache::sys_region_bit(0x40_1000).count_ones(), 1);
