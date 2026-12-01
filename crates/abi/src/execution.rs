@@ -2253,6 +2253,10 @@ pub mod cache {
         /// writer epoch and each slot's at the last check. Appended.
         pub pcid_check: u64,
         pub pcid_checks: [u64; 2],
+        /// Check mode: each slot's first difference at its last check, (linear page, what the slot held), not yet an
+        /// error: another vCPU running the same tables may have changed them and not yet sent its flush (a fork on
+        /// another CPU between its write-protect and its shootdown). The same difference at the slot's next check is.
+        pub pcid_check_pending: [[u64; 2]; 8],
         pub pcid_check_epochs: [u64; 9],
         /// PCID small limits (tests only; 0: the built-in): the kept half's list length (`NATEMU_PCID_LIST_MAX`, at
         /// most its 64) and a slot's sub-pool in pages (`NATEMU_PCID_SUBPOOL`, at most the computed one), so that the
@@ -5842,7 +5846,8 @@ pub mod stop {
     /// its AT S1E1R. `native`: the alias address, the arithmetic IPA, AT's (0 when it faulted).
     pub const RAM_IPA: u64 = 88;
     /// `NATEMU_PCID_CHECK=on` (tests only, `cache::Control::pcid_check`): a kept or restored shadow slot disagreed with
-    /// the guest's tables, or its label with the loaded PCID, or a writer epoch fell. `native`: the linear page (or 0),
+    /// the guest's tables at two of its checks in a row (the first may be a peer's change whose flush is on its way),
+    /// or its label with the loaded PCID, or a writer epoch fell. `native`: the linear page (or 0),
     /// what the slot held, the kind in bits 7:0 (1 a shadow of a page the walk finds not present, 2 of another frame
     /// (the walk's frame in bits 63:12), 3 writable where the walk is not, 4 a code-TLB entry of another frame or of an
     /// unmapped page, 5 the label, 6 an epoch).

@@ -7108,9 +7108,10 @@ fn pcid_check_label(pcid: u64) {
 /// under the loaded CR3 (reads only: no accessed or dirty bit is written): every shadow of a guest-RAM page must map the
 /// frame the walk finds, writable only where the walk grants writes, and every restored user code-TLB entry the frame
 /// the walk finds. A no-flush load keeps entries only the guest has not invalidated: Linux flushes every change that
-/// removes a translation or a right, so a difference is natemu's (stop [`stop::PCID_CHECK`], kinds 1 to 4). Not a
-/// reference for other guests: one that changes its page tables on another CPU while this load runs could differ
-/// legitimately.
+/// removes a translation or a right. A difference may still be on its way out (another CPU running the same tables
+/// changed them and sends its shootdown after this load), so it is an error only when the slot's next check finds it
+/// again (stop [`stop::PCID_CHECK`], kinds 1 to 4): by then the flush, or a flushing load of the PCID, removed it.
+/// For Linux-like guests: one that leaves a removed translation in its TLB on purpose would stop.
 fn pcid_check_slot(s: &State) {
     let ram = guest_ram();
     let read = |gpa: u64| ram.range(gpa, 8).map(|p| unsafe { p.cast::<u64>().read_volatile() });
@@ -7133,39 +7134,47 @@ fn pcid_check_slot(s: &State) {
         None
     };
     let base = cache::control().ram_ipa;
-    let mut bad = None;
+    let slot = tables::current_slot() % 8;
+    let pending = cache::control().pcid_check_pending[slot];
+    // Each difference: (linear page, what the slot held, the stop's record). The first becomes the slot's pending one;
+    // the pending one found again is the stop.
+    let (mut first, mut again) = (None, None);
+    let mut differ = |held: [u64; 2], record: [u64; 3]| {
+        first.get_or_insert(held);
+        if held == pending && again.is_none() {
+            again = Some(record);
+        }
+    };
     let mut compared = 0u64;
     if base != 0 {
         tables::slot_leaves(|va, d| {
             let ipa = d & 0x0000_ffff_ffff_f000;
-            if bad.is_some() || ipa < base || ram.range(ipa - base, 4096).is_none() {
+            if ipa < base || ram.range(ipa - base, 4096).is_none() {
                 return; // the all-ones page, a ROM or mapped region's page: not guest RAM
             }
             compared += 1;
             let gpa = ipa - base;
-            bad = match walk(va) {
-                None => Some([va, gpa, 1]),
-                Some((g, ..)) if g != gpa => Some([va, gpa, 2 | g]),
-                Some((_, false, _, e)) if d & shadow::READ_ONLY == 0 => Some([va, e, 3]),
-                _ => None,
-            };
+            match walk(va) {
+                None => differ([va, d], [va, gpa, 1]),
+                Some((g, ..)) if g != gpa => differ([va, d], [va, gpa, 2 | g]),
+                Some((_, false, _, e)) if d & shadow::READ_ONLY == 0 => differ([va, d], [va, e, 3]),
+                _ => {}
+            }
         });
     }
     cache::ctlb_entries(|va, frame| {
-        if bad.is_some() {
-            return;
-        }
         compared += 1;
-        bad = match walk(va) {
-            Some((g, _, true, _)) if g >> 12 == frame => None,
-            Some((g, ..)) => Some([va, frame << 12, 4 | g]),
-            None => Some([va, frame << 12, 4]),
-        };
+        match walk(va) {
+            Some((g, _, true, _)) if g >> 12 == frame => {}
+            Some((g, ..)) => differ([va | 1, frame], [va, frame << 12, 4 | g]),
+            None => differ([va | 1, frame], [va, frame << 12, 4]),
+        }
     });
     let c = cache::control();
     c.pcid_checks[0] += 1;
     c.pcid_checks[1] += compared;
-    if let Some(b) = bad {
+    c.pcid_check_pending[slot] = first.unwrap_or([0, 0]);
+    if let Some(b) = again {
         halt_native(b, stop::PCID_CHECK)
     }
 }
