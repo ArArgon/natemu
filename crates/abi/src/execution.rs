@@ -2230,7 +2230,7 @@ pub mod cache {
         pub pcid_switch: [u64; pcid_switch::COUNT],
     }
     /// PCID stage 2: the shadow slots a launch gives each vCPU when `NATEMU_PCID_SLOTS` is unset.
-    pub const PCID_SLOTS_DEFAULT: u64 = 1;
+    pub const PCID_SLOTS_DEFAULT: u64 = 8;
     /// [`Control::pcid_switch`]'s counters: CR3 loads by what the shadow slots did ([`crate::shadow::Switch`]: the PCID's
     /// slot kept current, another restored, the PCID's slot emptied, a new slot from a free one or by evicting the least
     /// recently used, everything reset), slots whose tables could not be saved (too many root entries), slots dropped by
