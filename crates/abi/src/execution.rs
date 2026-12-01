@@ -2246,6 +2246,19 @@ pub mod cache {
         /// entries, so the filter of the slot it is saved with covers them even after the slot's own tables (and their
         /// filter) were emptied meanwhile (a capacity empty, a full reset). Appended.
         pub ctlb_globals: u64,
+        /// PCID check mode (`NATEMU_PCID_CHECK=on`, tests only; 0 off): at every load that keeps or restores a slot, each
+        /// of its shadows and restored code-TLB entries is compared with a walk of the guest's tables, the current slot's
+        /// label with the loaded PCID, the writer epochs with their last values (none falls); the first difference is
+        /// stop [`stop::PCID_CHECK`]. `pcid_checks`: loads checked, entries compared. `pcid_check_epochs`: the full
+        /// writer epoch and each slot's at the last check. Appended.
+        pub pcid_check: u64,
+        pub pcid_checks: [u64; 2],
+        pub pcid_check_epochs: [u64; 9],
+        /// PCID small limits (tests only; 0: the built-in): the kept half's list length (`NATEMU_PCID_LIST_MAX`, at
+        /// most its 64) and a slot's sub-pool in pages (`NATEMU_PCID_SUBPOOL`, at most the computed one), so that the
+        /// overflow, capacity and eviction paths run all the time. Appended.
+        pub pcid_list_max: u64,
+        pub pcid_subpool: u64,
     }
     /// [`Control::pcid_code`]'s counters (PCID stage 3, the code TLB per slot): saves at a switch, saves refused (the list
     /// had overflowed), restores, entries restored, restores refused (a tag moved: the slot's shadows went, a code-side
@@ -5828,6 +5841,12 @@ pub mod stop {
     /// `NATEMU_RAM_IPA=check` (tests only, `cache::Control::ram_ipa_mode`): a guest-RAM page's arithmetic IPA differed from
     /// its AT S1E1R. `native`: the alias address, the arithmetic IPA, AT's (0 when it faulted).
     pub const RAM_IPA: u64 = 88;
+    /// `NATEMU_PCID_CHECK=on` (tests only, `cache::Control::pcid_check`): a kept or restored shadow slot disagreed with
+    /// the guest's tables, or its label with the loaded PCID, or a writer epoch fell. `native`: the linear page (or 0),
+    /// what the slot held, the kind in bits 7:0 (1 a shadow of a page the walk finds not present, 2 of another frame
+    /// (the walk's frame in bits 63:12), 3 writable where the walk is not, 4 a code-TLB entry of another frame or of an
+    /// unmapped page, 5 the label, 6 an epoch).
+    pub const PCID_CHECK: u64 = 89;
     /// The details of the interpreter's stops (`State::native[0]` bits 31:24).
     pub mod interp {
         pub const GATE: u64 = 6;
@@ -5885,6 +5904,7 @@ pub mod stop {
             INTERP_BUG => "interp_bug",
             GUARD_TEST => "guard_test",
             RAM_IPA => "ram_ipa",
+            PCID_CHECK => "pcid_check",
             _ => "none",
         }
     }

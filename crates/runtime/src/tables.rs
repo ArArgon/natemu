@@ -245,6 +245,10 @@ fn retry_capacity(space: &mut Space<Tlb>, mut install: impl FnMut(&mut Space<Tlb
 pub fn mark_global(va: u64) {
     space(false).mark_global(va)
 }
+/// [`mark_global`] in the space of `cpl` (a CPL 3 upper-half shadow is outside the supervisor space's kept half).
+pub fn mark_global_in(cpl: u64, va: u64) {
+    space(user(cpl)).mark_global(va)
+}
 /// PCID stage 3: the current slot's global filter gains `mask` ([`Space::mark_globals`]).
 pub fn mark_globals(mask: u64) {
     space(false).mark_globals(mask)
@@ -292,9 +296,9 @@ pub fn unmap(va: u64) -> Result<(), Error> {
     }
     Ok(())
 }
-/// Removes every shadow of both spaces.
-pub fn reset() {
-    space(false).reset()
+/// Removes every shadow of both spaces; the current slot holds PCID `pcid`'s from now on ([`Space::reset`]).
+pub fn reset(pcid: u64) {
+    space(false).reset(pcid)
 }
 /// PCID stage 2: `k` shadow slots ([`Space::init_slots`], at start; everything reset).
 pub fn init_slots(k: usize) {
@@ -332,4 +336,19 @@ pub fn drop_globals_elsewhere(va: u64) -> u64 {
 /// The native leaf descriptor shadowing `va` in the space of `cpl` (0 when none).
 pub fn descriptor(cpl: u64, va: u64) -> u64 {
     space(user(cpl)).descriptor(va)
+}
+/// PCID check mode: the current slot's leaves ([`Space::slot_leaves`]).
+pub fn slot_leaves(f: impl FnMut(u64, u64)) {
+    space(false).slot_leaves(f)
+}
+/// PCID check mode: the current slot's label ([`Space::current_label`]); its number of slots.
+pub fn current_label() -> u64 {
+    space(false).current_label()
+}
+pub fn slots() -> usize {
+    space(false).slots()
+}
+/// Small limits (tests only, [`Space::set_limits`]).
+pub fn set_limits(list: usize, subpool: usize) {
+    space(false).set_limits(list, subpool)
 }

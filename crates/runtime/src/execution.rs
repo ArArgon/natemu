@@ -193,6 +193,12 @@ pub unsafe fn start() -> ! {
     tables::init_ram_ipa();
     // PCID stage 2: the launch's shadow slots (the host's `NATEMU_PCID_SLOTS`), everything reset.
     tables::init_slots(cache::control().pcid_slots as usize);
+    {
+        let c = cache::control();
+        if c.pcid_list_max != 0 || c.pcid_subpool != 0 {
+            tables::set_limits(c.pcid_list_max as usize, c.pcid_subpool as usize);
+        }
+    }
     // The entry frame's fields `enter` never writes are zero ([`enter`]).
     unsafe { (*shared()).initial = NativeFrame::ZERO };
     fp::reset();
@@ -3094,7 +3100,13 @@ fn tlb_load(s: &mut State, pcid: u64, keep: bool) {
             if let Some(save) = tables::code_save(slot) {
                 cache::ctlb_restore(save, code_tags(slot));
             }
+            if cache::control().pcid_check != 0 {
+                pcid_check_slot(s);
+            }
         }
+    }
+    if cache::control().pcid_check != 0 || cfg!(debug_assertions) {
+        pcid_check_label(pcid);
     }
     cache::control().tlb_ticks += ticks() - t0;
     crate::study::flushed(false, ticks() - t0);
@@ -3210,7 +3222,7 @@ pub(super) fn page_faulted(s: &mut State, cr2: u64) {
 fn reset_shadows(s: &mut State) {
     crate::study::reset();
     pcid_forget(s, None); // (stage 2's reset-all reaches every slot)
-    tables::reset();
+    tables::reset(current_pcid(s.cpu.cr3, s.cpu.cr4)); // (the current slot's label is the current PCID after it)
     cache::writers_reset();
     cache::shadows_reset();
     s.shadow_generation += 1;
@@ -6218,6 +6230,10 @@ unsafe fn access_aborted(
     // the no-progress test (the abort repeats until the walk wins; the watchdog contains a livelock). M3: a device page
     // among them (walked, so every fault it owes came first) takes the device path instead of a retry.
     let (mut device, mut uncached, mut mapped) = ([None; 2], false, false);
+    // A reset or a capacity empty while the touched pages are shadowed may take an earlier page's new shadow (a 2 MiB
+    // crossing access whose second page found the sub-pool full): the retry then faults where this one did, which is
+    // progress, not a loop.
+    let before = (s.shadow_generation, cache::control().pcid_switch[area::pcid_switch::CAPACITY]);
     for (k, va) in touched.into_iter().flatten().enumerate() {
         let p = crate::perf::enter(crate::perf::SHADOW);
         let translated = translate(&mut s, f, b, site, va, access);
@@ -6271,12 +6287,11 @@ unsafe fn access_aborted(
         }
         unsafe { asm!("dmb ish") };
     }
-    s.last_retry = [
-        elr,
-        far,
-        tables::descriptor(s.cpu.cpl, far),
-        s.shadow_generation,
-    ];
+    s.last_retry = if (s.shadow_generation, cache::control().pcid_switch[area::pcid_switch::CAPACITY]) != before {
+        [0; 4]
+    } else {
+        [elr, far, tables::descriptor(s.cpu.cpl, far), s.shadow_generation]
+    };
     s.retries += 1;
     unsafe {
         write_record(record(), &s);
@@ -7016,7 +7031,7 @@ fn install_mapped(s: &mut State, va: u64, t: &paging::Translation, access: Acces
 /// memory; its stores never reach the shadow). Whatever the memory type: the image never changes, so the order of its reads
 /// cannot be seen. No writable bit or code mark is involved. On table capacity exhaustion, as [`install`].
 fn install_rom(s: &mut State, va: u64, gpa: u64, global: bool) {
-    tables::mark_global(va); // (its leaf's G is not passed here: an INVLPG of its region reaches every slot)
+    tables::mark_global_in(s.cpu.cpl, va); // (as install_ones: the install does not see its leaf's G, so the slot's filter says it may be global)
     let image = mmio::roms();
     if tables::install(s.cpu.cpl, va, &image, gpa, false, global).is_ok() {
         return;
@@ -7068,5 +7083,89 @@ fn install(s: &mut State, va: u64, gpa: u64, writable: bool, global: bool) {
             crate::study::installed(s.cpu.cpl == 3, va, writable, global);
         }
         Err(_) => halt(s, stop::SHADOW),
+    }
+}
+
+/// PCID check mode (`Control::pcid_check`) and debug builds: after a CR3 load the current slot is labelled with the
+/// loaded PCID, and no writer epoch fell since the last load (stop [`stop::PCID_CHECK`], kinds 5 and 6).
+fn pcid_check_label(pcid: u64) {
+    let label = tables::current_label();
+    if label != pcid + 1 {
+        halt_native([0, label, 5 | (pcid + 1) << 12], stop::PCID_CHECK)
+    }
+    let c = cache::control();
+    let mut now = [0u64; 9];
+    now[0] = c.writer_epochs[0];
+    now[1..].copy_from_slice(&c.writer_slots);
+    for (i, (&n, &last)) in now.iter().zip(&c.pcid_check_epochs).enumerate() {
+        if n < last {
+            halt_native([i as u64, last, 6 | n << 12], stop::PCID_CHECK)
+        }
+    }
+    c.pcid_check_epochs = now;
+}
+/// PCID check mode: the current slot, just kept or restored by a no-flush load, against a walk of the guest's tables
+/// under the loaded CR3 (reads only: no accessed or dirty bit is written): every shadow of a guest-RAM page must map the
+/// frame the walk finds, writable only where the walk grants writes, and every restored user code-TLB entry the frame
+/// the walk finds. A no-flush load keeps entries only the guest has not invalidated: Linux flushes every change that
+/// removes a translation or a right, so a difference is natemu's (stop [`stop::PCID_CHECK`], kinds 1 to 4). Not a
+/// reference for other guests: one that changes its page tables on another CPU while this load runs could differ
+/// legitimately.
+fn pcid_check_slot(s: &State) {
+    let ram = guest_ram();
+    let read = |gpa: u64| ram.range(gpa, 8).map(|p| unsafe { p.cast::<u64>().read_volatile() });
+    let cr3 = s.cpu.cr3 & paging::PA_MASK;
+    let walk = |va: u64| -> Option<(u64, bool, bool, u64)> {
+        let (mut table, mut rw, mut user) = (cr3, true, true);
+        for level in (1..=4u32).rev() {
+            let e = read(table + ((va >> (12 + 9 * (level - 1))) & 511) * 8)?;
+            if e & 1 == 0 {
+                return None;
+            }
+            (rw, user) = (rw && e & 2 != 0, user && e & 4 != 0);
+            let pa = e & paging::PA_MASK & !0xfff;
+            if level == 1 || (level <= 3 && e & 0x80 != 0) {
+                let size = 1u64 << (12 + 9 * (level - 1));
+                return Some(((pa & !(size - 1)) + (va & (size - 1) & !4095), rw, user, e));
+            }
+            table = pa;
+        }
+        None
+    };
+    let base = cache::control().ram_ipa;
+    let mut bad = None;
+    let mut compared = 0u64;
+    if base != 0 {
+        tables::slot_leaves(|va, d| {
+            let ipa = d & 0x0000_ffff_ffff_f000;
+            if bad.is_some() || ipa < base || ram.range(ipa - base, 4096).is_none() {
+                return; // the all-ones page, a ROM or mapped region's page: not guest RAM
+            }
+            compared += 1;
+            let gpa = ipa - base;
+            bad = match walk(va) {
+                None => Some([va, gpa, 1]),
+                Some((g, ..)) if g != gpa => Some([va, gpa, 2 | g]),
+                Some((_, false, _, e)) if d & shadow::READ_ONLY == 0 => Some([va, e, 3]),
+                _ => None,
+            };
+        });
+    }
+    cache::ctlb_entries(|va, frame| {
+        if bad.is_some() {
+            return;
+        }
+        compared += 1;
+        bad = match walk(va) {
+            Some((g, _, true, _)) if g >> 12 == frame => None,
+            Some((g, ..)) => Some([va, frame << 12, 4 | g]),
+            None => Some([va, frame << 12, 4]),
+        };
+    });
+    let c = cache::control();
+    c.pcid_checks[0] += 1;
+    c.pcid_checks[1] += compared;
+    if let Some(b) = bad {
+        halt_native(b, stop::PCID_CHECK)
     }
 }

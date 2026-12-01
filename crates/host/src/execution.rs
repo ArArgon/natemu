@@ -1989,6 +1989,8 @@ struct K1Pcid {
     switch: Members<&'static str, u64>,
     /// PCID stage 3: the code TLB's saves and restores (`cache::pcid_code`).
     code: Members<&'static str, u64>,
+    /// PCID check mode (`NATEMU_PCID_CHECK=on`): loads checked and entries compared (`Control::pcid_checks`).
+    check: [u64; 2],
 }
 impl K1Pcid {
     fn new(
@@ -1996,6 +1998,7 @@ impl K1Pcid {
         slots: u64,
         switch: &[u64; cache::pcid_switch::COUNT],
         code: &[u64; cache::pcid_code::COUNT],
+        check: [u64; 2],
     ) -> Self {
         use cache::pcid::*;
         let forms = || FORMS.into_iter();
@@ -2010,6 +2013,7 @@ impl K1Pcid {
             slots,
             switch: cache::pcid_switch::NAMES.into_iter().zip(switch.iter().copied()).collect(),
             code: cache::pcid_code::NAMES.into_iter().zip(code.iter().copied()).collect(),
+            check,
         }
     }
     fn is_empty(&self) -> bool {
@@ -2232,7 +2236,7 @@ impl K1 {
                 disagree: c.page_disagree,
                 split_2m: c.page_split_2m,
             },
-            pcid: K1Pcid::new(&c.pcid, c.pcid_slots, &c.pcid_switch, &c.pcid_code),
+            pcid: K1Pcid::new(&c.pcid, c.pcid_slots, &c.pcid_switch, &c.pcid_code, c.pcid_checks),
             fast_miss: K1FastMiss {
                 taken: c.fast_taken,
                 declined: cache::fast_decline::NAMES
@@ -6224,6 +6228,28 @@ pub fn run(
         Err(e) => return Err(format!("NATEMU_PCID_SLOTS: {e}")),
     };
     area.write_record(control + std::mem::offset_of!(cache::Control, pcid_slots), slots);
+    // PCID check mode and small limits (tests only): NATEMU_PCID_CHECK=on compares every kept or restored slot with the
+    // guest's tables; NATEMU_PCID_LIST_MAX=N (1 to 64) shortens the kept half's list of non-global shadows;
+    // NATEMU_PCID_SUBPOOL=N (32 or more pages) shrinks each slot's sub-pool below the computed size.
+    let check = match std::env::var("NATEMU_PCID_CHECK").as_deref() {
+        Err(_) | Ok("off") => 0u64,
+        Ok("on") => 1,
+        Ok(v) => return Err(format!("NATEMU_PCID_CHECK={v}: on or off")),
+    };
+    area.write_record(control + std::mem::offset_of!(cache::Control, pcid_check), check);
+    let limit = |name: &str, range: std::ops::RangeInclusive<u64>| -> std::result::Result<u64, String> {
+        match std::env::var(name) {
+            Ok(v) => match v.parse::<u64>() {
+                Ok(n) if range.contains(&n) => Ok(n),
+                _ => Err(format!("{name}={v}: {} to {}", range.start(), range.end())),
+            },
+            Err(_) => Ok(0),
+        }
+    };
+    let list_max = limit("NATEMU_PCID_LIST_MAX", 1..=natemu_abi::shadow::LIST_MAX as u64)?;
+    area.write_record(control + std::mem::offset_of!(cache::Control, pcid_list_max), list_max);
+    let subpool = limit("NATEMU_PCID_SUBPOOL", natemu_abi::shadow::SUBPOOL_MIN as u64..=u64::from(u32::MAX))?;
+    area.write_record(control + std::mem::offset_of!(cache::Control, pcid_subpool), subpool);
     // U6, test only (K1's `u4-guard-xkill-far*`): NATEMU_GUARD_FAR_TEST=1 takes every dead guard stub's successor as out
     // of `b` reach, so the stub is made checked (`cache::Control::guard_far_test`).
     let guard_far = match std::env::var("NATEMU_GUARD_FAR_TEST").as_deref() {

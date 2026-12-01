@@ -910,7 +910,7 @@ pub(crate) mod tests {
         assert_eq!((full, space.used()), (shadow::Error::Capacity, shadow::POOL_MAX_PAGES));
         let leaf = IPA | shadow::PAGE | shadow::NOT_GLOBAL;
         assert!((0..regions).all(|r| space.descriptor(base + r * 2 * RAM_SIZE as u64) == leaf));
-        space.reset();
+        space.reset(0);
         assert_eq!((space.used(), space.descriptor(base)), (0, 0));
         // Without `upper` (TCR.EPD1 set) the upper half is refused; the lower
         // half grows from the pool.

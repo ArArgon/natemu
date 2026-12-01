@@ -58,6 +58,12 @@ const CURRENT: usize = SLOTS + 1;
 const GLOBALS: usize = SLOTS + 2;
 const CLOCK: usize = SLOTS + 3;
 const SLOT_BASE: usize = SLOTS + 4;
+/// Small limits (tests only; 0: none): the kept half's list length (at most [`LIST_MAX`]) and a slot's sub-pool in
+/// pages (at most the computed size, at least [`SUBPOOL_MIN`]); set at start ([`Space::set_limits`]), kept by resets.
+const LIST_LIMIT: usize = 500;
+const SUBPOOL_LIMIT: usize = 501;
+/// The smallest sub-pool [`Space::set_limits`] takes: the save pages and 16 table pages.
+pub const SUBPOOL_MIN: usize = 1 + CODE_SAVE_PAGES + 16;
 /// A slot's record: its PCID + 1 (0: none), its last use ([`CLOCK`]), its table pages (its sub-pool's count, while it is
 /// not current: the current slot's is the state's `BOTTOM`), how many root entries it holds while not current
 /// (`u64::MAX`: none, its tables were dropped; the entries themselves, pairs of (root slot, descriptor), up to
@@ -76,14 +82,14 @@ pub const SLOT_SAVED_MAX: usize = 255;
 pub const CODE_SAVE_PAGES: usize = 13;
 /// The most slots a vCPU has (the state page holds their records).
 pub const SLOTS_MAX: usize = 8;
-const _: () = assert!(SLOT_BASE + SLOTS_MAX * SLOT_WORDS <= 512);
+const _: () = assert!(SLOT_BASE + SLOTS_MAX * SLOT_WORDS <= LIST_LIMIT);
 /// Root entry keys of a slot's saved descriptors: `root_class * 512 + index`, root classes [`SLOT_ROOTS`]' order.
 const SLOT_ROOTS: [(usize, core::ops::Range<usize>); 3] =
     [(LOWER_ROOT, 0..256), (USER_LOWER_ROOT, 0..256), (USER_UPPER_ROOT, 256..512)];
 /// IO5 (November 13): Linux maps some of its direct map non-global (4 KiB, G clear, with CR4.PGE): under configure 80-97 k
 /// such shadows a vCPU, a few per CR3 load, made 58-68% of the loads reset the kept half whole. Listed, a load removes
 /// only them (what the load must drop); past this many it resets everything, as before.
-const LIST_MAX: usize = 64;
+pub const LIST_MAX: usize = 64;
 /// Intermediate/leaf table pages allocated on demand; never freed except by `reset` (a full pool resets: the vCPU's
 /// `evictions`). M1 put 288 pages (285 after checkpoint C's compat tables) at the end of the window's 2 MiB: a leaf table
 /// per 2 MiB of linear addresses spans ~560 MiB when the working set is dense, but node's V8 (and SpiderMonkey) place
@@ -305,13 +311,34 @@ impl<M: Maintenance> Space<M> {
         if k == 1 {
             return (0, self.pool_pages);
         }
-        let size = self.pool_pages * 3 / 4 / k;
+        let size = self.sub_pool_size();
         (slot * size, size)
+    }
+    /// K slots: a sub-pool's pages, K equal parts of three quarters of the pool, or the smaller test limit.
+    fn sub_pool_size(&self) -> usize {
+        let size = self.pool_pages * 3 / 4 / self.slots();
+        match self.get(STATE_OFFSET, SUBPOOL_LIMIT) as usize {
+            0 => size,
+            limit => size.min(limit.max(SUBPOOL_MIN)),
+        }
+    }
+    /// Small limits (tests only, 0: none): the kept half's list length and a slot's sub-pool in pages. Called at start,
+    /// after [`Space::init_slots`]; everything is reset (the sub-pools move).
+    pub fn set_limits(&mut self, list: usize, subpool: usize) {
+        self.set(STATE_OFFSET, LIST_LIMIT, list.min(LIST_MAX) as u64);
+        self.set(STATE_OFFSET, SUBPOOL_LIMIT, subpool as u64);
+        self.reset(0);
+    }
+    fn list_max(&self) -> usize {
+        match self.get(STATE_OFFSET, LIST_LIMIT) as usize {
+            0 => LIST_MAX,
+            n => n.min(LIST_MAX),
+        }
     }
     /// The pages at the pool's top the kept half may take.
     fn kept_pages(&self) -> usize {
         let k = self.slots();
-        if k == 1 { self.pool_pages } else { self.pool_pages - k * (self.pool_pages * 3 / 4 / k) }
+        if k == 1 { self.pool_pages } else { self.pool_pages - k * self.sub_pool_size() }
     }
     /// The pages at the start of each sub-pool that hold its slot's saved root entries (one) and its saved code TLB
     /// ([`CODE_SAVE_PAGES`], PCID stage 3; none with one slot).
@@ -452,7 +479,7 @@ impl<M: Maintenance> Space<M> {
         if !global && self.kept(va) && self.get(STATE_OFFSET, NOT_ALL_GLOBAL) == 0 {
             let n = self.get(STATE_OFFSET, LISTED) as usize;
             if !(0..n).any(|i| self.get(STATE_OFFSET, LIST + i) == va) {
-                if n < LIST_MAX {
+                if n < self.list_max() {
                     self.set(STATE_OFFSET, LIST + n, va);
                     self.set(STATE_OFFSET, LISTED, n as u64 + 1);
                 } else {
@@ -560,7 +587,13 @@ impl<M: Maintenance> Space<M> {
     /// Evict everything in both spaces: unlink every guest half and return the
     /// pool. Tables the host pre-linked are dropped too; later maps allocate
     /// from the pool.
-    pub fn reset(&mut self) {
+    /// Every shadow goes; the current slot, emptied, holds PCID `pcid`'s from now on (its record says so): the
+    /// caller's current PCID, so that after every reset the current slot's label is the current PCID (a slot never
+    /// holds shadows under another PCID's label).
+    pub fn reset(&mut self, pcid: u64) {
+        self.reset_labelled(pcid + 1);
+    }
+    fn reset_labelled(&mut self, label: u64) {
         for (root, indices) in self.halves() {
             for index in indices {
                 self.set(root, index, 0);
@@ -571,21 +604,21 @@ impl<M: Maintenance> Space<M> {
             self.set(STATE_OFFSET, word, 0);
         }
         // Every slot's tables return with the pool. (A slot not current is walked by nothing: in one-ASID slots every
-        // switch invalidates the vCPU's ASIDs, so none of its entries is cached.) The current slot keeps its PCID: its
-        // tables are empty, and the next shadows are its PCID's.
+        // switch invalidates the vCPU's ASIDs, so none of its entries is cached.) The current slot takes the caller's
+        // label: its tables are empty, and the next shadows are that PCID's.
         let current = self.current_slot();
-        let pcid = self.record(current, SLOT_PCID);
         for slot in 0..SLOTS_MAX {
             self.drop_record(slot);
         }
-        self.set_record(current, SLOT_PCID, pcid);
+        self.set_record(current, SLOT_PCID, label);
         self.tlb.invalidate_all();
     }
     /// A CR3 load (no PCID): every shadow goes but the kept half's while it holds global translations only (else
     /// everything goes, [`Space::reset`]); the bottom of the pool returns. Whether everything went.
     pub fn reset_cr3(&mut self) -> bool {
+        let label = self.record(self.current_slot(), SLOT_PCID);
         if self.get(STATE_OFFSET, NOT_ALL_GLOBAL) != 0 || !self.upper {
-            self.reset();
+            self.reset_labelled(label);
             return true;
         }
         // The kept half's non-global shadows go (the invalidation below covers them); its global ones stay.
@@ -594,7 +627,7 @@ impl<M: Maintenance> Space<M> {
                 Ok(Some((table, index))) => self.set(table, index, 0),
                 Ok(None) => {}
                 Err(_) => {
-                    self.reset();
+                    self.reset_labelled(label);
                     return true;
                 }
             }
@@ -637,6 +670,32 @@ impl<M: Maintenance> Space<M> {
         }
         self.set_record(slot, SLOT_NSAVED, u64::MAX);
     }
+    /// PCID check mode: every valid 4 KiB leaf the current slot's roots reach (the guest halves a slot saves, not the
+    /// kept half): its linear address and descriptor.
+    pub fn slot_leaves(&mut self, mut f: impl FnMut(u64, u64)) {
+        for (root, indices) in SLOT_ROOTS {
+            for i0 in indices {
+                let Ok(Some(t1)) = self.next(self.get(root, i0)) else { continue };
+                for i1 in 0..512 {
+                    let Ok(Some(t2)) = self.next(self.get(t1, i1)) else { continue };
+                    for i2 in 0..512 {
+                        let Ok(Some(t3)) = self.next(self.get(t2, i2)) else { continue };
+                        for i3 in 0..512 {
+                            let d = self.get(t3, i3);
+                            if d & 1 != 0 {
+                                let va = (i0 as u64) << 39 | (i1 as u64) << 30 | (i2 as u64) << 21 | (i3 as u64) << 12;
+                                f(if i0 >= 256 { va | 0xffff_0000_0000_0000 } else { va }, d);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    /// PCID check mode: the current slot's label (its PCID + 1; 0 none).
+    pub fn current_label(&self) -> u64 {
+        self.record(self.current_slot(), SLOT_PCID)
+    }
     /// The resident's start-up (and every INIT's, through [`Space::reset`]'s caller): `k` slots (clamped to
     /// 1..=[`SLOTS_MAX`]; 1 is the layout before PCID), none holding a PCID, slot 0 current, everything reset.
     /// A pool too small for K sub-pools of 64 pages each gets one.
@@ -645,7 +704,7 @@ impl<M: Maintenance> Space<M> {
         self.set(STATE_OFFSET, SLOTS, k as u64);
         self.set(STATE_OFFSET, CURRENT, 0);
         self.set(STATE_OFFSET, CLOCK, 0);
-        self.reset();
+        self.reset(0);
     }
     /// A filter bit for `va`'s 2 MiB region: a slot holds (or may hold) a global translation there, outside the kept half
     /// (which every slot shares). Callers with a translation whose G they do not know (an all-ones or ROM shadow) mark it.
@@ -795,11 +854,9 @@ impl<M: Maintenance> Space<M> {
     /// complete first. One slot: every load empties it, as [`Space::reset_cr3`].
     pub fn switch(&mut self, pcid: u64, keep: bool) -> Switch {
         if self.get(STATE_OFFSET, NOT_ALL_GLOBAL) != 0 || !self.upper {
-            // The current slot, emptied, is the incoming PCID's: a reset keeps the current slot's PCID, which here is
-            // the outgoing one's, and a later no-flush load of that PCID would find this slot (the incoming PCID's
-            // shadows) as its own.
-            self.reset();
-            self.set_record(self.current_slot(), SLOT_PCID, pcid + 1);
+            // The current slot, emptied, is the incoming PCID's (else a later no-flush load of the outgoing PCID would
+            // find this slot, the incoming PCID's shadows, as its own).
+            self.reset(pcid);
             return Switch::Reset;
         }
         for i in 0..self.get(STATE_OFFSET, LISTED) as usize {
@@ -807,7 +864,7 @@ impl<M: Maintenance> Space<M> {
                 Ok(Some((table, index))) => self.set(table, index, 0),
                 Ok(None) => {}
                 Err(_) => {
-                    self.reset();
+                    self.reset(pcid);
                     return Switch::Reset;
                 }
             }
@@ -991,7 +1048,7 @@ mod tests {
             s.user = true;
             s.map(0x4000_0000, target, false).unwrap();
             assert_ne!(copies(&m)[1], 0);
-            assert!(if full { s.reset(); true } else { !s.reset_cr3() });
+            assert!(if full { s.reset(0); true } else { !s.reset_cr3() });
             assert_eq!(copies(&m), [0; 5]);
         }
         let mut s = space(&mut m, POOL_MAX_PAGES);
@@ -1186,7 +1243,7 @@ mod tests {
         // The partially linked path stays valid and needs no new page later.
         assert_eq!(s.map(0x4000_0000, 0x4000_0000, true), Err(Error::Capacity));
         assert_eq!(s.descriptor(0), 0x4000_0000 | LEAF);
-        s.reset();
+        s.reset(0);
         assert_eq!((s.used(), s.descriptor(0)), (0, 0));
         assert_eq!(s.tlb.0.last(), Some(&ALL));
         s.map(0x4000_0000, 0x4000_0000, true).unwrap();
@@ -1253,7 +1310,7 @@ mod tests {
         assert_eq!(s.descriptor(0x10_0000), 0);
         s.user = true;
         assert_eq!(s.descriptor(0x10_0000), 0x4008_0000 | LEAF | READ_ONLY);
-        s.reset();
+        s.reset(0);
         assert_eq!(
             (
                 s.used(),
@@ -1271,7 +1328,7 @@ mod tests {
             m[upper / 8 + alias] = 9;
         }
         let mut s = space(&mut m, POOL_MAX_PAGES);
-        s.reset();
+        s.reset(0);
         drop(s);
         for [lower, upper] in ROOTS {
             assert!((0..256).all(|i| word(&m, lower + i * 8) == 0));
@@ -1316,7 +1373,7 @@ mod tests {
             assert_eq!(s.descriptor(va), 0);
         }
         s.map(0x10_0000, 0x4000_0000, true).unwrap();
-        s.reset();
+        s.reset(0);
         drop(s);
         assert!(
             m[UPPER_ROOT / 8..(UPPER_LEAF + 4096) / 8]
@@ -1422,13 +1479,13 @@ mod tests {
         assert_eq!(s.descriptor(kernel), 0x4007_0000 | LEAF | READ_ONLY);
         // A full reset returns the top of the pool too.
         assert_eq!(s.used(), 3);
-        s.reset();
+        s.reset(0);
         assert_eq!((s.used(), s.descriptor(kernel)), (0, 0));
         // A full reset clears the overflow mark too.
         for i in 0..=LIST_MAX as u64 {
             s.map(HIGH_BASE + 0x100_0000 + 4096 * i, 0x400c_0000, false).unwrap();
         }
-        s.reset();
+        s.reset(0);
         s.map_global(kernel, 0x4007_0000, false).unwrap();
         assert!(!s.reset_cr3());
         // Without the upper half there is nothing to keep: a full reset.
@@ -1457,7 +1514,7 @@ mod tests {
         fill(&mut s, HIGH_BASE + 0x200_0000, 1);
         assert!(!s.reset_cr3()); // the count went back to zero
         fill(&mut s, HIGH_BASE + 0x100_0000, LIST_MAX as u64);
-        s.reset();
+        s.reset(0);
         fill(&mut s, HIGH_BASE + 0x200_0000, 1);
         assert!(!s.reset_cr3()); // a full reset empties the list too
         assert_eq!(s.descriptor(kernel), 0);
@@ -1501,7 +1558,7 @@ mod tests {
                     s.map(0x20_0000, target, false).unwrap_or_else(|e| panic!("{target:#x}: {e:?}"));
                     assert_eq!(s.descriptor(0x20_0000), target | LEAF | READ_ONLY);
                 }
-                s.reset();
+                s.reset(0);
             }
         }
         // The old window pool, named: refused although no table lives there now.
@@ -1528,20 +1585,20 @@ mod tests {
             let (kept, e) = fill(&mut s, HIGH_BASE + (1 << 39), true);
             assert_eq!((e, s.used()), (Error::Capacity, pages));
             assert!(kept as usize > pages - pages / 256 - 3, "{kept} regions: the kept half alone fills the pool");
-            s.reset();
+            s.reset(0);
             assert_eq!((s.used(), s.descriptor(HIGH_BASE + (1 << 39))), (0, 0));
             drop(s);
             // The kept half's first level-1 table was the pool's last page: returned, so a link to it is corrupt.
             m[LOWER_ROOT / 8] = (IPA + (end - 4096) as u64) | TABLE;
             let mut s = space(&mut m, pages);
             assert_eq!(s.map(0x1000, 0x4000_0000, true), Err(Error::Corrupt));
-            s.reset();
+            s.reset(0);
             // About half from each end, then everything from the bottom.
             for r in 0..pages as u64 / 2 {
                 s.map_global(HIGH_BASE + (1 << 39) + r * 0x20_0000, 0x4000_0000, true).unwrap();
             }
             assert_eq!((fill(&mut s, 1 << 39, false).1, s.used()), (Error::Capacity, pages));
-            s.reset();
+            s.reset(0);
             assert_eq!(s.used(), 0);
             let (regions, e) = fill(&mut s, 1 << 39, false);
             assert_eq!((e, s.used()), (Error::Capacity, pages));
@@ -1672,6 +1729,31 @@ mod tests {
         assert_eq!(s.descriptor(USER_VA), T2 | LEAF);
     }
 
+    /// The same through the listed loop's corrupt link: the reset that answers it labels the current slot too.
+    #[test]
+    fn a_corrupt_kept_link_resets_and_labels_the_incoming_pcid() {
+        let mut m = window();
+        let mut s = slotted(&mut m, 4);
+        assert!(matches!(s.switch(1, false), Switch::New { .. }));
+        s.map(HIGH_BASE, T2, false).unwrap();
+        assert_eq!(s.get(STATE_OFFSET, LISTED), 1);
+        s.set(UPPER_ROOT, ((HIGH_BASE >> 39) & 511) as usize, 0x1234_5000 | TABLE);
+        assert_eq!(s.switch(2, false), Switch::Reset);
+        assert_eq!(s.record(s.current_slot(), SLOT_PCID), 3);
+    }
+    /// A reset outside a load (INIT's, with CR3 and CR4 zero) labels the current slot with the PCID it is given, whatever
+    /// the slot held before.
+    #[test]
+    fn a_reset_takes_the_given_label() {
+        let mut m = window();
+        let mut s = slotted(&mut m, 4);
+        assert!(matches!(s.switch(5, false), Switch::New { .. }));
+        assert_eq!(s.record(s.current_slot(), SLOT_PCID), 6);
+        s.reset(0);
+        assert_eq!(s.record(s.current_slot(), SLOT_PCID), 1);
+        assert!(!matches!(s.switch(5, true), Switch::Kept { .. } | Switch::Restored { .. }));
+    }
+
     /// K slots: a no-flush load of a PCID a slot holds finds its tables (current or restored), another PCID never sees
     /// them, a load without bit 63 empties the PCID's slot, and every switch invalidates the ASIDs after its stores.
     #[test]
@@ -1779,7 +1861,7 @@ mod tests {
         assert_eq!(s.descriptor(USER_VA), 0);
         s.map(USER_VA, T1, true).unwrap();
         s.switch(4, true);
-        s.reset();
+        s.reset(0);
         assert!(matches!(s.switch(2, true), Switch::New { evicted: false, .. }));
         assert_eq!(s.descriptor(USER_VA), 0);
     }
@@ -1832,7 +1914,7 @@ mod tests {
         let mut m = window();
         let mut s = slotted(&mut m, 8);
         s.switch(1, false);
-        s.reset();
+        s.reset(0);
         s.map(USER_VA, T1, true).unwrap();
         assert_eq!(s.switch(1, true), Switch::Kept { slot: s.current_slot() });
         assert_eq!(s.descriptor(USER_VA), T1 | LEAF);

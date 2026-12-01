@@ -3074,6 +3074,23 @@ pub fn ctlb_restore(save: *mut u64, tags: [u64; 3]) {
     unsafe { save.add(SAVE_COUNT).write(u64::MAX) };
     c.pcid_code[RESTORES] += 1;
 }
+/// PCID check mode: each listed user code-TLB entry's linear page and frame (its page number), the list not overflowed.
+pub fn ctlb_entries(mut f: impl FnMut(u64, u64)) {
+    let c = control();
+    let listed = c.ctlb_listed as usize;
+    if listed > area::CTLB_LIST_ENTRIES {
+        return;
+    }
+    for k in 0..listed {
+        let slot = unsafe { ctlb_list().add(k).read() } as u64;
+        let entry = unsafe { ctlb_table().add(slot as usize).read() };
+        if entry == 0 {
+            continue;
+        }
+        let x = (entry & ((1 << 48) - 1)) - 1;
+        f((x >> 28) << 27 | slot << 12, x & ((1 << 27) - 1));
+    }
+}
 /// Frame-keyed plan 8.2: the code TLB emptied (a CR3 load, a global flush, a reset): the listed slots, or the whole table when
 /// the list overflowed.
 fn ctlb_clear() {
