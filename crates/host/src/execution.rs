@@ -6195,6 +6195,15 @@ pub fn run(
         control + std::mem::offset_of!(cache::Control, writable_on_read_off),
         u64::from(!writable),
     );
+    // Shadow-cost fix, tests only: NATEMU_RAM_IPA=on (the default) | off (every guest-RAM page's IPA through AT) | check
+    // (the arithmetic IPA checked against AT at every use; a mismatch stops `ram_ipa`). Every driver reads it.
+    let ram_ipa_mode = match std::env::var("NATEMU_RAM_IPA").as_deref() {
+        Err(_) | Ok("on") => 0,
+        Ok("off") => cache::RAM_IPA_OFF,
+        Ok("check") => cache::RAM_IPA_CHECK,
+        Ok(v) => return Err(format!("NATEMU_RAM_IPA={v}: on, off or check")),
+    };
+    area.write_record(control + std::mem::offset_of!(cache::Control, ram_ipa_mode), ram_ipa_mode);
     // Fault-around plan chunk 2 (A/B measurement): the window, overridden by NATEMU_FAULT_AROUND=off|8|16|32|64|512.
     let fault_around = match std::env::var("NATEMU_FAULT_AROUND") {
         Ok(v) => parse_fault_around(&v)?,
@@ -8122,7 +8131,8 @@ mod tests {
 
     #[test]
     fn shared_mode_rejects_mismatched_abi_version() {
-        assert_eq!(exec::MODE, 58);
+        assert_eq!(exec::MODE, 59);
+        assert!(!exec::mode_accepted(58));
         assert!(!exec::mode_accepted(55));
         assert!(!exec::mode_accepted(52));
         assert!(!exec::mode_accepted(53));
@@ -13086,6 +13096,45 @@ mod tests {
             }
             assert_eq!(snapshot(window), expected, "window {v}: only the region slots changed");
         }
+    }
+
+    /// Shadow-cost fix (docs/restructure/shadow-fault-cost.md): the resident computes a guest-RAM page's IPA as a constant
+    /// plus its address (`Control::ram_ipa`). That holds because `prepare` maps the alias's low and high RAM spans
+    /// IPA-linearly: every 2 MiB alias descriptor of `[0, min(R, 3 GiB))` and `[4 GiB, 4 GiB + R - 3 GiB)` is a block
+    /// whose output is `IPA + ram_offset + off`, in every vCPU's window, with and without a firmware image.
+    #[test]
+    fn ram_alias_is_ipa_linear() {
+        let path = std::env::temp_dir().join(format!("natemu-ram-ipa-{}.elf", std::process::id()));
+        std::fs::write(&path, crate::memory::tests::resident_elf(&[(crate::PRIVATE, 4)])).unwrap();
+        let image = vec![0xcc; 64 << 10];
+        let word = |at: usize| exec::RAM_TABLES_OFFSET + ((at >> 30) - 1) * 4096 + (at % (1 << 30)) / cache::BLOCK * 8;
+        for ram in [4 << 20, exec::LOW_RAM_END as usize, exec::LOW_RAM_END as usize + (4 << 20)] {
+            for firmware in [&[][..], &image[..]] {
+                let b = prepare_with_firmware(path.to_str().unwrap(), cache::CODE_BYTES, 2, ram, false, firmware, shadow::POOL_MAX_PAGES, None)
+                    .unwrap();
+                let ram_offset = b.ram.range(0, 1).unwrap() as usize - b.memory.0 as usize;
+                let low = 0..ram.min(exec::LOW_RAM_END as usize);
+                let high = exec::HIGH_RAM_START as usize..exec::HIGH_RAM_START as usize + ram.saturating_sub(exec::LOW_RAM_END as usize);
+                let mut blocks = 0;
+                for v in 0..b.n {
+                    let window = v * b.stride;
+                    for off in low.clone().step_by(cache::BLOCK).chain(high.clone().step_by(cache::BLOCK)) {
+                        let alias = (exec::GUEST_RAM_VA - PRIVATE) as usize + off;
+                        let d = u64::from_le_bytes(b.memory.read::<8>(window + word(alias)));
+                        assert_eq!(d & 3, 1, "R {ram:#x}, firmware {}: a block descriptor at {off:#x}", firmware.len());
+                        assert_eq!(
+                            d & 0x0000_ffff_ffe0_0000,
+                            crate::IPA + (ram_offset + off) as u64,
+                            "R {ram:#x}, firmware {}: the alias of {off:#x} in window {v}",
+                            firmware.len()
+                        );
+                        blocks += 1;
+                    }
+                }
+                assert_eq!(blocks, b.n * (low.len() + high.len()) / cache::BLOCK);
+            }
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     /// The legacy ROM page (SMBIOS's entry point at F0000H) in a prepared backing: the bytes land in the hole's backing,

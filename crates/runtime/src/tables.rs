@@ -141,14 +141,19 @@ pub fn select(cpl: u64, compat: bool) {
     }
 }
 
-/// Shadow-cost fix (docs/restructure/shadow-fault-cost.md): sets `Control::ram_ipa` when the guest-RAM alias's RAM spans
-/// are IPA-linear: AT S1E1R of the first and last page of low RAM and of high RAM (the spans the host maps at
-/// `ram_offset + gpa`, the whole backing at one IPA range) all equal the first page's IPA plus their offset. Else it
-/// stays 0 and [`native`] keeps using AT for every page.
+/// Shadow-cost fix (docs/restructure/shadow-fault-cost.md): sets `Control::ram_ipa`, the IPA of guest-physical 0 through
+/// the guest-RAM alias. The guarantee is the host's: `prepare` maps the whole backing at one IPA range
+/// (`hv_vm_map(base, IPA, bytes)`) and the alias's low and high RAM spans as data spans at `ram_offset + gpa`, so every
+/// RAM page's IPA is that constant plus its address (host test `ram_alias_is_ipa_linear`). AT S1E1R of the first page
+/// gives the constant; the first and last page of each span, probed the same way, are a sanity check: a mismatch leaves
+/// `ram_ipa` 0 and [`native`] keeps using AT for every page, as it does when the host asks so (`RAM_IPA_OFF`).
 pub fn init_ram_ipa() {
     use natemu_abi::execution::{GUEST_RAM_VA, HIGH_RAM_START, LOW_RAM_END};
     let c = crate::cache::control();
     c.ram_ipa = 0;
+    if c.ram_ipa_mode == natemu_abi::execution::cache::RAM_IPA_OFF {
+        return;
+    }
     let ram = c.ram_bytes;
     let low = ram.min(LOW_RAM_END);
     if low < 4096 {
@@ -182,7 +187,14 @@ fn native(va: u64) -> Option<u64> {
     let c = crate::cache::control();
     if c.ram_ipa != 0 {
         if let Some(off) = ram_offset(va, c.ram_bytes) {
-            return Some(c.ram_ipa + off);
+            let ipa = c.ram_ipa + off;
+            if c.ram_ipa_mode == natemu_abi::execution::cache::RAM_IPA_CHECK {
+                let checked = at(va);
+                if checked != Some(ipa) {
+                    crate::execution::halt_native([va, ipa, checked.unwrap_or(0)], natemu_abi::execution::stop::RAM_IPA)
+                }
+            }
+            return Some(ipa);
         }
     }
     at(va)
