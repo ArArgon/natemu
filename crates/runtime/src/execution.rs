@@ -190,6 +190,7 @@ pub unsafe fn start() -> ! {
     page_study::init();
     cache::read_ctr_el0();
     cache::read_cntfrq_el0();
+    tables::init_ram_ipa();
     // The entry frame's fields `enter` never writes are zero ([`enter`]).
     unsafe { (*shared()).initial = NativeFrame::ZERO };
     fp::reset();

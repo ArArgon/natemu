@@ -19,8 +19,34 @@ pub struct Tlb {
     all: [u64; 3],
 }
 impl Maintenance for Tlb {
+    /// Shadow-cost experiment (docs/restructure/shadow-fault-cost.md): no `isb`. A publish makes an empty slot (or a link
+    /// to a zeroed table) valid, which needs no TLB maintenance (an invalid descriptor is never cached); the `dsb ishst`
+    /// completes the store for the walker. Nothing at EL1 translates a guest address through the shadow tables (the
+    /// resident reaches guest memory through its alias, whose tables no install changes), so the only instructions that
+    /// use the new entry are generated code's after the `eret`, a context synchronization event (SCTLR_EL1.EOS, checked at
+    /// start: docs/restructure/isb-eret.md).
     fn publish(&mut self) {
-        unsafe { asm!("dsb ishst", "isb") }
+        unsafe { asm!("dsb ishst") }
+    }
+    /// Shadow-cost experiment: DC ZVA by the block size DCZID_EL0 gives (64 bytes on Apple silicon), unless DC ZVA is
+    /// prohibited (DZP) or the block is outside 16..=2048 bytes: then the default stores. The window is Normal write-back
+    /// memory, so DC ZVA zeroes it like stores; the `dsb ishst` of the publish that links the table completes both alike.
+    fn zero_table(&mut self, page: *mut u64) {
+        let dczid: u64;
+        unsafe { asm!("mrs {0}, dczid_el0", out(reg) dczid, options(nomem, nostack)) };
+        let block = 4usize << (dczid & 15);
+        if dczid & 16 != 0 || !(16..=2048).contains(&block) {
+            for index in 0..512 {
+                unsafe { page.add(index).write_volatile(0) }
+            }
+            return;
+        }
+        let mut at = page as usize;
+        let end = at + 4096;
+        while at < end {
+            unsafe { asm!("dc zva, {0}", in(reg) at, options(nostack, preserves_flags)) };
+            at += block;
+        }
     }
     fn invalidate(&mut self, va: u64) {
         // TLBI VAE1 takes VA[55:12] and the ASID. M2 checkpoint C: a user shadow below 4 GiB is also reached through the
@@ -115,8 +141,54 @@ pub fn select(cpl: u64, compat: bool) {
     }
 }
 
-/// IPA behind resident address `va`, from the resident's own private mapping.
+/// Shadow-cost fix (docs/restructure/shadow-fault-cost.md): sets `Control::ram_ipa` when the guest-RAM alias's RAM spans
+/// are IPA-linear: AT S1E1R of the first and last page of low RAM and of high RAM (the spans the host maps at
+/// `ram_offset + gpa`, the whole backing at one IPA range) all equal the first page's IPA plus their offset. Else it
+/// stays 0 and [`native`] keeps using AT for every page.
+pub fn init_ram_ipa() {
+    use natemu_abi::execution::{GUEST_RAM_VA, HIGH_RAM_START, LOW_RAM_END};
+    let c = crate::cache::control();
+    c.ram_ipa = 0;
+    let ram = c.ram_bytes;
+    let low = ram.min(LOW_RAM_END);
+    if low < 4096 {
+        return;
+    }
+    let Some(base) = at(GUEST_RAM_VA) else { return };
+    let mut probes = [low - 4096; 3];
+    if ram > LOW_RAM_END {
+        probes[1] = HIGH_RAM_START;
+        probes[2] = HIGH_RAM_START + (ram - LOW_RAM_END) - 4096;
+    }
+    for offset in probes {
+        if at(GUEST_RAM_VA + offset) != Some(base + offset) {
+            return;
+        }
+    }
+    c.ram_ipa = base;
+}
+/// Whether resident address `va` lies in the guest-RAM alias's RAM spans (low RAM `[0, min(R, 3 GiB))`, high RAM
+/// `[4 GiB, 4 GiB + R - 3 GiB)`): its offset from `GUEST_RAM_VA` if so. Not the firmware blocks or mapped regions between.
+#[inline(always)]
+fn ram_offset(va: u64, ram: u64) -> Option<u64> {
+    use natemu_abi::execution::{GUEST_RAM_VA, HIGH_RAM_START, LOW_RAM_END};
+    let off = va.wrapping_sub(GUEST_RAM_VA);
+    (off < ram.min(LOW_RAM_END) || (off >= HIGH_RAM_START && ram > LOW_RAM_END && off - HIGH_RAM_START < ram - LOW_RAM_END))
+        .then_some(off)
+}
+/// IPA behind resident address `va`: a guest-RAM page by arithmetic when [`init_ram_ipa`] found the spans linear, else
+/// from the resident's own private mapping ([`at`]).
 fn native(va: u64) -> Option<u64> {
+    let c = crate::cache::control();
+    if c.ram_ipa != 0 {
+        if let Some(off) = ram_offset(va, c.ram_bytes) {
+            return Some(c.ram_ipa + off);
+        }
+    }
+    at(va)
+}
+/// IPA behind resident address `va` by AT S1E1R, from the resident's own private mapping.
+fn at(va: u64) -> Option<u64> {
     let par: u64;
     unsafe { asm!("at s1e1r, {0}", "isb", "mrs {1}, par_el1", in(reg) va, out(reg) par) };
     (par & 1 == 0).then_some((par & OUTPUT) | (va & 4095))

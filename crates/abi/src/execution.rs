@@ -2207,6 +2207,11 @@ pub mod cache {
         /// ([`Unified::guard_checked`]) at every forward, not only when the store placed the successor in another
         /// region. Appended.
         pub guard_far_test: u64,
+        /// Shadow-cost fix (docs/restructure/shadow-fault-cost.md): the IPA of guest-physical 0 through the guest-RAM alias,
+        /// which the resident sets at start (`tables::init_ram_ipa`) when its AT S1E1R of the alias's RAM spans finds them
+        /// IPA-linear (the host maps the whole backing at one IPA range, and the RAM spans at `ram_offset + gpa`): a RAM
+        /// page's IPA is then this plus its address, with no AT. 0: every page through AT. Appended.
+        pub ram_ipa: u64,
         /// PCID stage 1 (docs/restructure/pcid-design.md section 5): the counters of [`pcid`] (plain increments in every
         /// build), and the PCIDs (bit `p % 64` of word `p / 64`) this vCPU has made current since their last invalidation
         /// (`pcid_held`: what a resident that kept a PCID's entries would still hold, stage 2's slots without their count
