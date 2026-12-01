@@ -32,11 +32,11 @@ much, is in the commit messages and the pages of the work that moved it.
   cloud-image workload (io5) and the mitigations table keep their November 13-14 builds, which no bench case has
   measured since. The rows that the compile-cost fixes and the address-space switch change
   ([fexc compile cost](fexc-compile-cost.md)) moved are natemu 2306e685 (November 30, 2026, same M4): `build` at 4
-  vCPUs, `hackbench` and `mem` at 1 vCPU and Speedometer (cold); `build`, `hackbench` and Speedometer are the mean of
-  two runs. The rows that the next batch (string comparisons compiled inline, cheaper translation metadata, links to
+  vCPUs, `hackbench` at 1 vCPU and Speedometer (cold); `build`, `hackbench` and Speedometer are the mean of two runs. The rows that the next batch (string comparisons compiled inline, cheaper translation metadata, links to
   dead blocks) moved are natemu 3a45a219 (December 1, 2026, same M4): `build` at 1 vCPU, `hackbench` at 4 vCPUs (the
-  mean of two runs), `sqlite` at 1 and 4 vCPUs, `sqlite32` and `startup32`. Every other row is d56894a0, whose cases
-  these changes left level.
+  mean of two runs), `sqlite` at 1 and 4 vCPUs, `sqlite32` and `startup32`. `mem` at 1 and 4 vCPUs, which cheaper
+  shadow page-table installs moved ([shadow fault cost](restructure/shadow-fault-cost.md)), is natemu 56dd2999 (December
+  1, 2026, same M4, the mean of two runs). Every other row is d56894a0, whose cases these changes left level.
 - **QEMU:** 11.1.2, `qemu-system-x86_64 -accel tcg,thread=multi`, on the same M4. Its CPU model is matched to the
   features natemu offers, so both guests run the same code paths. QEMU's `-cpu max` was slower on 9 of 10 tests we
   compared, so it is not used. Its numbers are older than natemu's; each table says when they were measured.
@@ -71,7 +71,7 @@ and 20% and 35% faster for `build`.
 | `scimark` | SciMark 2.0's five kernels (FFT, SOR, Monte Carlo, sparse matrix multiply, LU), each for at least 2 s, in Mflops |
 
 Bench cases `guest-build` to `guest-scimark` (at 4 vCPUs with `TESTKIT_BENCH_VCPUS=4`); Apple M4; natemu d56894a0
-(November 30, 2026, one boot's first run), except the rows named in [Setup](#setup) (2306e685 and 3a45a219). QEMU 11.1.2 on the same M4: November 14, 2026, the median of 3 boots' first runs
+(November 30, 2026, one boot's first run), except the rows named in [Setup](#setup) (2306e685, 3a45a219 and 56dd2999). QEMU 11.1.2 on the same M4: November 14, 2026, the median of 3 boots' first runs
 (`tools/bench/run.py`, the script the bench cases run, before they existed); `cray-strict` and SciMark November 21-22,
 2026, one boot's first run (cases `guest-cray-strict-qemu` and `guest-scimark-qemu`, 1 vCPU). Seconds, lower is better:
 
@@ -83,7 +83,7 @@ Bench cases `guest-build` to `guest-scimark` (at 4 vCPUs with `TESTKIT_BENCH_VCP
 | `locks` | 3.555 | 11.08 | 3.1× | 5.881 | 27.55 | 4.7× |
 | `luajit` | 2.931 | 18.38 | 6.3× | 0.992 | 5.32 | 5.4× |
 | `luajit-interp` | 3.620 | 30.34 | 8.4× | 1.022 | 9.05 | 8.9× |
-| `mem` | 6.417 | 16.64 | 2.6× | 2.238 | 4.99 | 2.2× |
+| `mem` | 6.479 | 16.64 | 2.6× | 2.097 | 4.99 | 2.4× |
 | `cray` | 3.077 | 130.35 | 42.4× | 1.028 | 42.14 | 41.0× |
 | `cray-strict` | 3.329 | 132.40 | 39.8× | 1.026 | not run | |
 | `7zip` | 3.635 | 20.80 | 5.7× | 1.545 | 6.44 | 4.2× |
