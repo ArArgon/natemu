@@ -704,6 +704,13 @@ argv = ["python3", "tests/bench/run_speedometer.py", "run", "--emu", "natemu", "
         "--out", "{out}", "--name", "speedometer-pcid-study", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_pcid}",
         "--perf-log", "--boots", "1"]
 
+# speedometer-profile-fa-off: speedometer-profile with fault-around off (from exp-shadow-cost): beside it, the share of
+# fault-around's neighbours that are used, (retries off - retries on) / neighbours (docs/restructure/shadow-fault-cost.md 3).
+[suite.cases.speedometer-profile-fa-off]
+argv = ["python3", "tests/bench/run_speedometer.py", "run", "--emu", "natemu", "--kernel", "{kernel}", "--inputs", "{speedometer_inputs}",
+        "--out", "{out}", "--name", "speedometer-profile-fa-off", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_perf}",
+        "--perf-log", "--boots", "1", "--natemu-set", "debug.fault_around=off"]
+
 [suite.cases.speedometer-profile-warm]
 argv = ["python3", "tests/bench/run_speedometer.py", "run", "--emu", "natemu", "--kernel", "{kernel}", "--inputs", "{speedometer_inputs}",
         "--out", "{out}", "--name", "speedometer-profile-warm", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_perf}",
