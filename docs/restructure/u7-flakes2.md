@@ -18,6 +18,11 @@ M4 the rented M4. "Loaded" means beside a `tests/smp` run (load 10-35).
 - **Fix** (`tests/system/run_k1.py`). A vCPU with no kick stops must still make exactly 1. One with kick stops may make at
   most one more per stop. The 1-vCPU case has no peers and always gets the exact check. Mutation (want 2): fails on
   every vCPU (M4 `-160116-cd34`).
+- **Why the check still means something.** If `g1`'s block were refilled after the CR3 switch, every vCPU would make 2,
+  kicked or not. Kicks are rare: in 27 of the 30 loaded runs no vCPU had one, and in the other 3 only one of the three
+  vCPUs did. So the vCPUs without kicks, and the 1-vCPU case, still fail. Negative control: the page's PTE without G, so
+  the block is not global and is refilled at the reload. Every vCPU fails with `revalidated = 2, want 1`, alongside
+  `r9 = 0x2` (M4 `-162233-7825`).
 
 ## `shared-stop-d5`: two sub-cases that needed a race won
 
@@ -52,7 +57,24 @@ M4 the rented M4. "Loaded" means beside a `tests/smp` run (load 10-35).
   (one request by each vCPU). It is invisible to the guest and rare: one roll per 65,536 kills of a page. It is a
   candidate for clearing the posted `FLUSH` bits when the latch's barrier resets the store.
 
+## Loaded runs at `ac6bba2e`
+
+| case | runs | result |
+|---|---|---|
+| `shared-stop-d5` | M2 `-160307-d2fb` (load 41), `-162206-77e4` (11-15), `-163130-0ea5` (5-10), beside other agents' runs | all sub-cases pass, the merge sub-case on its first run |
+| `k1-c3@3` | M2 `-160307-d2fb`; M4 `-160330-61fc`, `-160330-f682` (two copies at once), `-161441-5a23` (beside the other k1 shards) | pass |
+| `shared-flush-store` `store-gen-rolled-dma` | the same M2 and M4 runs | passes every time, `barrier_requests [1, 1]` |
+
+`shared-flush-store` as a whole failed in `-d2fb`, `-61fc` and `-f682` on another sub-case, `code-exhaust-n4` (below).
+
 ## Also seen, not fixed here
+
+`shared-flush-store` `code-exhaust-n4`: `driver exit timeout: killed after 240 s` in the three most loaded runs above.
+Its program is slow even at low load: about 140 s on the M2 in `-152309-240f` (from its folders' times). It is a 4-vCPU
+VM in a case that claims one core (`needs = { perf = true }`), so two copies on the M4's 4 performance cores
+oversubscribe it. It needs its own look: is the program slow, or is the store's reclamation slow with 4 vCPUs?
+
+
 
 `k1-l1-pic@3`: `misses over 50 more rounds (want 0: the pair fits) = [0, 1, 0]`, under load (M2 `-153953-077c`). This is
 probably the same kind of timing (a vCPU one miss off at one of the two round counts); the counts do not say whether it
