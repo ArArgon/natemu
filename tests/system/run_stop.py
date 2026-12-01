@@ -662,20 +662,33 @@ def run_d5_guard(a, host, runtime):
             dict(P.zero(d0 + P.SAVE, 8), capture=False), dict(P.zero(d1 + P.SAVE, 8), capture=False),
         ],
     }
-    cpus, problems = _run_driver(host, runtime, a.fexc, merge_prog, a.out / 'd5' / 'step-dispatch-merge',
-                                 extra=('--kick-vcpu', '0', '--kicks', '100', '--kick-every-us', '0'),
-                                 env=_clean_env(NATEMU_PIC='off'))
-    if cpus:
+    # A merge needs CPU 1's second IPI to come while CPU 0 still serves the first (3 to 4 us): a race the program sets up
+    # some hundred times a run, at normal load won 36 to 40 times. At load 14-16 (U7, M2 Max: a send 4.4 us against 1.5,
+    # its thread on a slow core or off one) a run won none of them. The race is run again, up to MERGE_RUNS runs, until a
+    # run takes all three kinds; every run must end exactly and account for every IRQ (`stops + merged == irqs`).
+    MERGE_RUNS = 4
+    for attempt in range(MERGE_RUNS):
+        cpus, problems = _run_driver(host, runtime, a.fexc, merge_prog, a.out / 'd5' / f'step-dispatch-merge-{attempt}',
+                                     extra=('--kick-vcpu', '0', '--kicks', '100', '--kick-every-us', '0'),
+                                     env=_clean_env(NATEMU_PIC='off'))
+        if not cpus:
+            break
         k0 = cpus[0]['kicks']
         sp = _mem_map(cpus[0]).get(sync_page, bytes(64))
         sent_n = [int.from_bytes(sp[16 + 8 * k:24 + 8 * k], 'little') for k in (1, 2, 3)]
         past = [smp.num(cpus[0]['gpr'][P.REGS.index(r)]) for r in ('r9', 'r10', 'r12')]
-        if k0['irqs_step'] < 1 or k0['merged'] < 1 or k0['stops_dispatch'] < 1:
-            problems.append(f"want irqs_step/merged/stops_dispatch >= 1, got { {x: k0[x] for x in ('irqs_step', 'merged', 'stops_dispatch', 'stops', 'irqs', 'irq_sgis')} } "
-                            f"(groups sent {sent_n}, rounds past each loop's first {past}; "
-                            f"kicks {[x['kicks'] for x in cpus]})")
         if k0['stops'] + k0['merged'] != k0['irqs']:
             problems.append(f"stops {k0['stops']} + merged {k0['merged']} != irqs {k0['irqs']}")
+        if problems:
+            break
+        if k0['irqs_step'] >= 1 and k0['merged'] >= 1 and k0['stops_dispatch'] >= 1:
+            break
+        got = {x: k0[x] for x in ('irqs_step', 'merged', 'stops_dispatch', 'stops', 'irqs', 'irq_sgis')}
+        miss = (f"want irqs_step/merged/stops_dispatch >= 1, got {got} (groups sent {sent_n}, rounds past each loop's "
+                f"first {past}; kicks {[x['kicks'] for x in cpus]})")
+        print(f'd5/step-dispatch-merge: run {attempt + 1} of {MERGE_RUNS}: {miss}', flush=True)
+        if attempt == MERGE_RUNS - 1:
+            problems.append(f'in {MERGE_RUNS} runs: {miss}')
     print(f"d5/step-dispatch-merge: {'FAIL ' + '; '.join(problems) if problems else 'ok'}", flush=True)
     failures += [f'step-dispatch-merge: {p}' for p in problems]
 
@@ -784,7 +797,13 @@ def run_d5_guard(a, host, runtime):
     failures += [f'self-link-rf: {p}' for p in problems]
 
     # Sub-case 5: `resume_interrupted` with `stop_wanted = 1` at guard stub and in `DISPATCH` via spurious INTID (io-test-hooks).
-    sp_min_iters, sp_max_iters = 20000, 500000
+    # CPU 0 runs on until an IRQ was taken at `owner` (after sp_min_iters rounds). One comes there only while CPU 1's
+    # IPIs keep one pending as CPU 0 re-enters through the guard (normally 9,000 in 20,000 rounds); a loop of fixed length
+    # (500,000 rounds) ended at load 14-16 with CPU 1 descheduled, its 14,669 ICR writes 224 doorbells, none at `owner`
+    # (U7, M2 Max). So the loop's bound is CPU 1's writes (it counts them at `sp_sent`), sp_max_sent of them: 3 times a
+    # normal run's whole count; sp_max_iters only bounds a CPU 1 that never runs.
+    sp_min_iters, sp_max_iters, sp_max_sent = 20000, 50_000_000, 2_000_000
+    sp_sent = guard_sync + 64
     sp_p_bytes = P.asm(f'org {p_addr:#x}\njmp {owner:#x}')
     sp_u_body = (f'{_call_reg("warm", owner)}'
                  + '    mov ecx, 16\n.wpl:\n' + _call_reg('wp', p_addr) + '    dec ecx\n    jnz .wpl\n'
@@ -798,9 +817,10 @@ def run_d5_guard(a, host, runtime):
                  + f'    mov rax, {p_addr:#x}\n    push rax\n    iretq\n.sp_one:\n'
                  + '    xor ecx, ecx\n.sploop:\n' + _call_reg('sp', p_addr)
                  + '    inc ecx\n'
-                 + f'    cmp ecx, {sp_max_iters}\n    jae .spdone\n'
                  + f'    cmp ecx, {sp_min_iters}\n    jb .sploop\n'
-                 + f'    cmp qword [{owner_hits:#x}], 1\n    jb .sploop\n'
+                 + f'    cmp qword [{owner_hits:#x}], 1\n    jae .spdone\n'
+                 + f'    cmp qword [{sp_sent:#x}], {sp_max_sent}\n    jae .spdone\n'
+                 + f'    cmp ecx, {sp_max_iters}\n    jb .sploop\n'
                  + '.spdone:\n'
                  + '    cli\n'
                  + f'    mov rax, {sw_exit:#x}\n    jmp rax\n')
@@ -809,7 +829,8 @@ def run_d5_guard(a, host, runtime):
              f'.wc0:\n    cmp qword [{g_go:#x}], 0\n    je .wc0\n'
              f'    mov qword [{g_ready:#x}], 1\n'
              f'.ploop:\n    cmp qword [{g_done:#x}], 0\n    jne .pdone\n'
-             '    mov ecx, 0x830\n    mov eax, 0x45\n    xor edx, edx\n    wrmsr\n    jmp .ploop\n.pdone:\n')
+             '    mov ecx, 0x830\n    mov eax, 0x45\n    xor edx, edx\n    wrmsr\n'
+             f'    inc qword [{sp_sent:#x}]\n    jmp .ploop\n.pdone:\n')
     sp_guard_prog = {
         'format': 'natemu-smp-v1', 'name': 'd5-spurious-guard', 'ncpu': 2, 'system': True, 'params': {},
         'bodies': [P.body(s0, P.sys_text(0, c0_guard)), P.body(s1, P.sys_text(1, sp_c1))],
@@ -833,6 +854,7 @@ def run_d5_guard(a, host, runtime):
         oh, brf = int.from_bytes(sp[16:24], 'little'), int.from_bytes(sp[24:32], 'little')
         if k0['irqs'] != 0 or k0['merged'] != 0 or k0['stops_entry'] < 1 or oh < 1 or brf != 0:
             problems.append(f"spurious guard: irqs={k0['irqs']} merged={k0['merged']} stops_entry={k0['stops_entry']} oh={oh} brf={brf} "
+                            f"(CPU 1's ICR writes {int.from_bytes(sp[64:72], 'little')}) "
                             f"(kicks {[c['kicks'] for c in cpus]})")
     cpus2, p2 = _run_driver(h_host, h_rt, a.fexc, dm_prog, a.out / 'd5' / 'spurious-dispatch', env=_clean_env(NATEMU_PIC='off', NATEMU_STOP_TEST='spurious'))
     problems += p2
