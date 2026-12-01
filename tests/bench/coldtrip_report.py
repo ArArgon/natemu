@@ -2,7 +2,7 @@
 """The cost of one resident trip to guest code (docs/restructure/el0-sampler-plan.md, chunk 3; bench case
 guest-coldtrip-profile).
 
-    coldtrip_report.py run --out DIR --kernel K --initrd CPIO --fexc F --natemu N --runtime PERF_RESIDENT [--append WORDS]
+    coldtrip_report.py run --out DIR --kernel K --initrd CPIO --fexc F --natemu N --runtime PERF_RESIDENT [--append WORDS] [--natemu-set KEY=VALUE ...]  (passed on to run.py)
     coldtrip_report.py report DIR
 
 `run` boots the bench image's coldtrip program once (tools/bench/run.py --bench coldtrip --perf-log, 1 vCPU: two runs of
@@ -278,12 +278,14 @@ def main() -> int:
     for o in ('--out', '--kernel', '--initrd', '--fexc', '--natemu', '--runtime'): r.add_argument(o, required=True)
     r.add_argument('--append', default='', help='more kernel command-line words (passed to run.py)')
     r.add_argument('--cap', default='900')
+    r.add_argument('--natemu-set', action='append', default=[], metavar='KEY=VALUE', help='natemu: passed on as --set KEY=VALUE (the bench harness turns the platform devices off with it)')
     sub.add_parser('report').add_argument('dir')
     a = ap.parse_args()
     if a.cmd == 'report': return report(pathlib.Path(a.dir))
     cmd = [sys.executable, str(ROOT / 'tools/bench/run.py'), '--out', a.out, '--name', NAME, '--emu', 'natemu', '--vcpus', '1',
            '--bench', 'coldtrip', '--kernel', a.kernel, '--initrd', a.initrd, '--fexc', a.fexc, '--natemu', a.natemu,
-           '--runtime', a.runtime, '--compile-cache', 'off', '--perf-log', '--cap', a.cap, *(['--append', a.append] if a.append else [])]
+           '--runtime', a.runtime, '--compile-cache', 'off', '--perf-log', '--cap', a.cap, *(['--append', a.append] if a.append else []),
+           *(w for kv in a.natemu_set for w in ('--natemu-set', kv))]
     print(' '.join(cmd), flush=True)
     rc = subprocess.run(cmd).returncode
     if rc not in (0, 1): return rc                # 3: contended
