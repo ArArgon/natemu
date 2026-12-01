@@ -288,7 +288,7 @@
    "subleaf": null,
    "eax": "0x306c3",
    "ebx": "0x800",
-   "ecx": "0xf6f83203",
+   "ecx": "0xf6fa3203",
    "edx": "0x78bb97d",
    "source": "CPU 16 (CLM-03-01-16)",
    "dynamic": {
@@ -474,11 +474,21 @@
      },
      "17": {
       "name": "PCID",
-      "state": "clear",
+      "state": "advertised",
       "cr4": [
        "PCIDE"
       ],
-      "source": "cr4: SDM Vol.3 sec. 2.5 (the control register bit is reserved without the feature)"
+      "resident": [
+       "MOV to CR3 and CR4 (crates/runtime/src/execution.rs, crates/abi/src/interp/system.rs): the PCID forms of SDM Vol.3A 5.5.2 and 5.10.1; nothing is kept across a CR3 load (docs/restructure/pcid-design.md stage 1)"
+      ],
+      "exceptions": [
+       "none"
+      ],
+      "simd_fp": false,
+      "tests": [
+       "tests/system/run_pcid.py"
+      ],
+      "source": "cr4: SDM Vol.3 sec. 2.5 (the control register bit is reserved without the feature); advertised by docs/restructure/pcid-design.md stage 1 (December 1, 2026)"
      },
      "18": {
       "name": "DCA",
@@ -1224,7 +1234,7 @@
    "leaf": "0x7",
    "subleaf": 0,
    "eax": "0x0",
-   "ebx": "0x218801a9",
+   "ebx": "0x218805a9",
    "ecx": "0x4",
    "edx": "0x20000000",
    "source": "CPU 16 (CLM-03-01-16); ECX.UMIP by owner decision November 3 (boot-features plan, Built (UMIP)); EDX.ARCH_CAPABILITIES[29] by the PCID plan P1 (owner policy: accurate not-vulnerable bits, November 5)",
@@ -1350,10 +1360,18 @@
      },
      "10": {
       "name": "INVPCID",
-      "state": "clear",
+      "state": "advertised",
       "gates": [
        "system"
-      ]
+      ],
+      "exceptions": [
+       "SYS"
+      ],
+      "simd_fp": false,
+      "tests": [
+       "tests/system/run_pcid.py"
+      ],
+      "source": "advertised by docs/restructure/pcid-design.md stage 1 (December 1, 2026): the resident's INVPCID transaction (64-bit mode; types 0 to 3)"
      },
      "11": {
       "name": "RTM",
@@ -2439,7 +2457,7 @@
     "PCIDE": {
      "bit": 17,
      "gate": "1.ecx.PCID",
-     "valid": false
+     "valid": true
     },
     "OSXSAVE": {
      "bit": 18,
@@ -2523,7 +2541,7 @@
    ]
   },
   "cr3": {
-   "reserved_above": "MAXPHYADDR (bit 40 and up) with PCIDE=0; low bits ignored",
+   "reserved_above": "MAXPHYADDR (bit 40 and up; bit 63 with PCIDE=0, with PCIDE=1 the no-flush bit, never stored); bits 11:0 ignored with PCIDE=0, the PCID with PCIDE=1",
    "source": [
     "CPU 12 (CLM-03-01-12)"
    ]

@@ -59,7 +59,7 @@ pub const GATES: [(&str, Feature, bool); 38] = [
     ("FSGSBASE", GF_FSGSBASE, true),
     ("SGX", GF_SGX, false),
     ("HLE", GF_HLE, false),
-    ("INVPCID", GF_INVPCID, false),
+    ("INVPCID", GF_INVPCID, true),
     ("RTM", GF_RTM, false),
     ("RDSEED", GF_RDSEED, false),
     ("ADX", GF_ADX, true),
@@ -86,7 +86,7 @@ pub const GATES: [(&str, Feature, bool); 38] = [
     ("RDTSCP", GF_RDTSCP, true),
 ];
 /// The advertised capability bits beyond x86-64-v3 and the platform baseline: the startup line's `+name` list.
-pub const ADVERTISED_BEYOND_V3: [&str; 13] = ["adx", "aes", "clflushopt", "clwb", "fsgsbase", "pclmulqdq", "rdrand", "rdtscp", "sha", "smep", "umip", "xsavec", "xsaveopt"];
+pub const ADVERTISED_BEYOND_V3: [&str; 15] = ["adx", "aes", "clflushopt", "clwb", "fsgsbase", "invpcid", "pcid", "pclmulqdq", "rdrand", "rdtscp", "sha", "smep", "umip", "xsavec", "xsaveopt"];
 /// The host floor of `cpu_profile.py` (fexc Arm feature names), tied to `admission::FEATURES`' `floor` flags.
 pub const FLOOR: [&str; 12] = ["aes", "atomics_lse", "crc32", "dotprod", "fcma", "flagm", "flagm2", "frintts", "lrcpc", "lrcpc2", "pmull128", "sha"];
 /// The Arm features the built guest features require (an any-of group contributes every member), tied to the `Required` rows.

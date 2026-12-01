@@ -50,7 +50,8 @@ use crate::{
 /// under [`crate::fkeys::hash`]); `Unified::l2_finds`, `l2_read`.
 /// 58: the guard-dead change (`Control::guard_far_test`, `Unified::forward_none` 5 entries, `guard_checked`); 56 and 57 were
 /// unlanded branches (`xpage-memory`).
-pub const MODE: u64 = 58;
+/// 59: PCID stage 1 (docs/restructure/pcid-design.md section 5): `Control::pcid`, `pcid_held`, `pcid_seen`; [`system::INVPCID`].
+pub const MODE: u64 = 59;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -2206,6 +2207,34 @@ pub mod cache {
         /// ([`Unified::guard_checked`]) at every forward, not only when the store placed the successor in another
         /// region. Appended.
         pub guard_far_test: u64,
+        /// PCID stage 1 (docs/restructure/pcid-design.md section 5): the counters of [`pcid`] (plain increments in every
+        /// build), and the PCIDs (bit `p % 64` of word `p / 64`) this vCPU has made current since their last invalidation
+        /// (`pcid_held`: what a resident that kept a PCID's entries would still hold, stage 2's slots without their count
+        /// limit) and ever (`pcid_seen`). Appended.
+        pub pcid: [u64; pcid::COUNT],
+        pub pcid_held: [u64; 64],
+        pub pcid_seen: [u64; 64],
+    }
+    /// [`Control::pcid`]'s counters. CR3 loads by form ([`LOADS`] + form): `HELD` bit 63 set (PCIDE = 1) to a PCID held
+    /// since its last invalidation ([`Control::pcid_held`]: made current since, with no INVPCID, PCIDE or PGE change,
+    /// global flush or full shadow reset between), `COLD` bit 63 set to another, `FLUSH` bit 63 clear (or PCIDE = 0) with
+    /// another value than CR3's, `SAME` bit 63 clear with CR3's value (Linux's full local flush). Demand shadow installs
+    /// ([`INSTALLS`] + [`Control::pcid`]`[LAST]`), each charged to the form of the vCPU's last CR3 load (`LAST` holds form
+    /// + 1; 0, before the first, is `INSTALLS`' own entry): what stage 2 would save after the no-flush loads. INVPCIDs by
+    /// type ([`INVPCID`] + type, those that completed), and the distinct PCIDs this vCPU made current ([`DISTINCT`]).
+    pub mod pcid {
+        pub const HELD: usize = 0;
+        pub const COLD: usize = 1;
+        pub const FLUSH: usize = 2;
+        pub const SAME: usize = 3;
+        pub const LOADS: usize = 0;
+        pub const INSTALLS: usize = 4;
+        pub const INVPCID: usize = 9;
+        pub const DISTINCT: usize = 13;
+        pub const LAST: usize = 14;
+        pub const COUNT: usize = 15;
+        /// The forms' names, in their order.
+        pub const FORMS: [&str; 4] = ["held", "cold", "flush", "same"];
     }
     /// U6 (docs/restructure/u6-locks.md): minimum non-global CR3 loads before a vCPU's low-CR3 period can begin (keeps
     /// bare-metal guard tests deterministic).
@@ -4710,6 +4739,38 @@ pub const DR_RESET: [u64; 6] = [0, 0, 0, 0, DR6_FIXED, DR7_FIXED];
 /// CR3 bits that do not change a 4-level walk without PCIDE (kept in CR3): 2:0 and 11:5 are ignored; PWT/PCD (4:3)
 /// select the PAT entry for the PML4 table's read (SDM Vol.3 5.9.2), which reads coherent guest RAM like every table (M2).
 pub const CR3_IGNORED: u64 = 0xfff;
+/// PCID stage 1 (docs/restructure/pcid-design.md section 5): with CR4.PCIDE = 1, bits 11:0 of CR3 are the current PCID
+/// (SDM Vol.3A 5.5.2, Table 5-13), and bit 63 of a MOV to CR3's source asks for no invalidation (5.10.4.1); bit 63 is never
+/// written to CR3 (Vol.2B MOV CR: it reads 0).
+pub const CR3_PCID: u64 = 0xfff;
+pub const CR3_NOFLUSH: u64 = 1 << 63;
+/// MOV to CR3 := `v` under `cr4` (SDM Vol.2B MOV CR, Vol.3A 5.5.2 and 5.10.4.1): `None` for #GP(0), a reserved bit set
+/// (bits 63:MAXPHYADDR; bit 63 with PCIDE = 0 among them; with PCIDE = 1 it is the no-flush bit, not reserved); else
+/// the value CR3 holds afterwards (bit 63 clear) and whether bit 63 asked for no invalidation (PCIDE = 1 only). Bits
+/// 11:0 are not checked: ignored (PWT/PCD among them) without PCIDE, the PCID with it. The 64-bit transaction and the
+/// boot-time interpreter both load CR3 through this rule.
+pub const fn cr3_write(cr4: u64, v: u64) -> Option<(u64, bool)> {
+    let noflush = cr4 & CR4_PCIDE != 0 && v & CR3_NOFLUSH != 0;
+    let v = if noflush { v & !CR3_NOFLUSH } else { v };
+    if v & !(paging::PA_MASK | CR3_IGNORED) != 0 {
+        return None;
+    }
+    Some((v, noflush))
+}
+/// The current PCID (SDM Vol.3A 5.10.1): CR3[11:0] with CR4.PCIDE = 1, else 0.
+pub const fn current_pcid(cr3: u64, cr4: u64) -> u64 {
+    if cr4 & CR4_PCIDE != 0 { cr3 & CR3_PCID } else { 0 }
+}
+/// MOV to CR4 := `v` (SDM Vol.2B MOV CR, Vol.3A 2.5 and 5.10.1), the checks of every mode: #GP(0) (`false`) for a bit
+/// the presented CPU does not support ([`crate::cpu_profile::CR4_VALID`]), for a change of PAE or LA57 while IA-32e mode
+/// is active, and for setting PCIDE (0 to 1) while IA-32e mode is not active or CR3[11:0] is not 0. The 64-bit
+/// transaction and the boot-time interpreter both check CR4 through this rule.
+pub const fn cr4_write_ok(cr3: u64, cr4: u64, efer: u64, v: u64) -> bool {
+    let lma = efer & EFER_LMA != 0;
+    v & !crate::cpu_profile::CR4_VALID == 0
+        && !(lma && (v ^ cr4) & (CR4_PAE | CR4_LA57) != 0)
+        && !(v & !cr4 & CR4_PCIDE != 0 && (!lma || cr3 & CR3_PCID != 0))
+}
 pub const EFER_SCE: u64 = 1;
 pub const EFER_LME: u64 = 1 << 8;
 pub const EFER_LMA: u64 = 1 << 10;
@@ -5177,6 +5238,10 @@ pub mod system {
     /// An MMX instruction (EMMS included; I9: fexc cut it, `--x87-gated`) under CR0.EM (#UD) or CR0.TS (#NM), from the bank's
     /// controls (SDM Vol.3 Table 12-1; CR4.OSFXSR does not gate MMX forms; `length` is not used).
     pub const MMX_GATED: u32 = 52;
+    /// PCID stage 1: INVPCID r, m128 (`66 0f 38 82 /r`, a memory operand only: the register form is #UD; SDM Vol.2A
+    /// INVPCID): `reg` the type register, `size` its width (8 in 64-bit mode, else 4); the 16-byte descriptor (bits 11:0
+    /// the PCID, 63:12 reserved, 127:64 the linear address) is the memory operand.
+    pub const INVPCID: u32 = 53;
     /// S3: SWAPGS (`0f 01 f8`), SYSCALL (`0f 05`), SYSRET (`0f 07`, `size` 8 with REX.W, else 4: compatibility mode).
     pub const SWAPGS: u32 = 34;
     pub const SYSCALL: u32 = 35;
@@ -5395,6 +5460,7 @@ pub mod system {
                     INVLPG => {
                         address && !matches!(self.segment as usize, super::SREG_FS | super::SREG_GS)
                     }
+                    INVPCID => self.memory == 1 && address && reg(self.reg) && matches!(self.size, 4 | 8),
                     RDMSR | WRMSR | CPUID | RDTSC | RDTSCP | RDPMC => true,
                     SET_CPL => matches!(self.cr, 0 | 3),
                     LGDT..=SIDT => self.memory == 1 && address && matches!(self.size, 2 | 4 | 8),
@@ -8326,6 +8392,32 @@ mod tests {
         }
     }
 
+    /// PCID stage 1: MOV to CR3's reserved bits and no-flush bit (SDM Vol.2B MOV CR, Vol.3A 5.5.2, 5.10.4.1) and
+    /// MOV to CR4's PCIDE rule (5.10.1).
+    #[test]
+    fn pcid_control_register_rules() {
+        use super::{CR3_NOFLUSH, CR4_PAE, CR4_PCIDE, EFER_LMA, EFER_LME, cr3_write, cr4_write_ok, current_pcid};
+        let (pae, pcide) = (CR4_PAE, CR4_PAE | CR4_PCIDE);
+        // PCIDE = 0: bit 63 reserved, bits 11:0 ignored and kept, bits 62:40 reserved.
+        assert_eq!(cr3_write(pae, 0x1018), Some((0x1018, false)));
+        assert_eq!(cr3_write(pae, 0x1000 | CR3_NOFLUSH), None);
+        assert_eq!(cr3_write(pae, 0x1000 | 1 << 40), None);
+        assert_eq!(cr3_write(pae, 0xff_ffff_f000), Some((0xff_ffff_f000, false)));
+        // PCIDE = 1: bit 63 the no-flush bit, never stored; bits 62:40 still reserved; bits 11:0 the PCID.
+        assert_eq!(cr3_write(pcide, 0x1005 | CR3_NOFLUSH), Some((0x1005, true)));
+        assert_eq!(cr3_write(pcide, 0x1fff), Some((0x1fff, false)));
+        assert_eq!(cr3_write(pcide, 0x1000 | CR3_NOFLUSH | 1 << 62), None);
+        assert_eq!(cr3_write(pcide, 0x1000 | 1 << 61), None);
+        assert_eq!((current_pcid(0x1005, pcide), current_pcid(0x1005, pae)), (5, 0));
+        let lma = EFER_LME | EFER_LMA;
+        assert!(cr4_write_ok(0x1000, pae, lma, pcide));
+        assert!(!cr4_write_ok(0x1001, pae, lma, pcide)); // CR3[11:0] != 0
+        assert!(!cr4_write_ok(0x1000, pae, EFER_LME, pcide)); // LMA = 0
+        assert!(cr4_write_ok(0x1001, pcide, lma, pcide)); // no 0 to 1 change
+        assert!(cr4_write_ok(0x1001, pcide, lma, pae)); // cleared
+        assert!(!cr4_write_ok(0x1000, pcide, lma, CR4_PCIDE)); // PAE cleared in IA-32e mode
+    }
+
     /// M2 task 1: the code mode comes from CS.L and CS.D alone (paging does not depend on it), and is the code
     /// identity's field in bits 4:2, 64-bit's value the bit 2 every identity had before.
     #[test]
@@ -8680,7 +8772,7 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 58);
+        assert_eq!(MODE, 59);
         // U7: one filter bit a 2 MiB region, whatever the address inside it (an INVLPG of any page of a large leaf).
         assert_eq!(cache::sys_region_bit(0xffff_ffff_8120_0000), cache::sys_region_bit(0xffff_ffff_813f_ffff));
         assert_eq!(cache::sys_region_bit(0x40_1000).count_ones(), 1);

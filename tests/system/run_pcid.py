@@ -1,0 +1,634 @@
+#!/usr/bin/env python3
+"""PCID stage 1's K1 cases (docs/restructure/pcid-design.md section 5, its rules in section 3.1, its cases in 3.2):
+PCID and INVPCID presented exactly, and nothing kept across a CR3 load, so every case must hold whatever a load keeps.
+
+    tests/system/run_pcid.py --fexc FEXC --out DIR --case CASE [--variant V] [--cpus 1 2] [--blocks 0 1]
+        [--strict-counters] [--mutate --expect-fail]
+
+Each vCPU runs a small bare-metal program (K1's program driver, `run-program`; run_u4.py's layout: its code, IDT, GDT and
+stacks) with its own page tables: two roots P and Q, which map the same linear pages, V (code: `mov eax, imm; ret`) and D
+(data), to frames of their own (PCIDs 1 and 2), and share one global kernel-half page G (CR4.PGE) and the identity map
+of the program. #UD, #SS, #GP and #PF are caught: the handler records the vector, the error code (and CR2) and resumes at
+the address the probe put in r10. Every check counts in r8; a failed one in r9, the first in r14 (its tag) and r15 (the
+value seen). The verdict is the guest's oracle: every vCPU at its end with r9 = 0 and r8 its checks. Where the SDM lets a
+TLB keep an entry (a load with bit 63 set, INVPCID type 3 for a global page) either frame passes; where it requires an
+invalidation (SDM Vol.3A 5.10.4.1) only the new one.
+
+Cases:
+- `pcid-arch` (one vCPU): the architectural rules with no reference but the SDM's (QEMU's TCG has no PCID): CPUID.1:ECX
+  bit 17 and CPUID.(7,0):EBX bit 10; MOV to CR3 with bit 63 or a bit above MAXPHYADDR (#GP, CR3 unchanged), its read-back
+  (bit 63 never stored, bits 11:0 kept: PWT/PCD or the PCID); MOV to CR4 setting PCIDE with CR3[11:0] not 0 (#GP, CR4
+  unchanged) and clearing it with any; INVPCID's faults: LOCK and the register form (#UD), the type (the whole register,
+  > 3), reserved descriptor bits (every type), a non-zero PCID with PCIDE = 0 (types 0 and 1 only), a non-canonical
+  address (type 0 only), a non-canonical operand through DS (#GP(0)) and through RBP (SS: #SS(0)), a descriptor crossing
+  into an absent page (#PF, CR2 that page); the fields types 2 and 3 (PCID) and 1 to 3 (address) ignore. `user`: at CPL 3
+  MOV to and from CR3 and CR4 and INVPCID are #GP(0), INVPCID through a non-canonical RBP too (the CPL is checked before
+  the operand). `interp-pg`, `interp-cr3`, `interp-nolma`: the boot-time interpreter (compatibility mode at CPL 0, and
+  protected mode without paging): clearing CR0.PG with PCIDE = 1, setting PCIDE with CR3[11:0] not 0, and setting it
+  with IA-32e mode inactive are #GP(0), the interpreter's typed stop at that instruction.
+- `pcid-flush`: K rounds of loads of P and Q, with and without bit 63, and P's PTEs for V and D changed between them: after
+  a load without bit 63 the new frame; after one with bit 63 P's old or new frame, never Q's. `base` at CPL 0; `user`
+  with V and D used at CPL 3 (the loads through INT 0x81), so through the user space and its L1 tables.
+- `pcid-invpcid`: each type on V, D and G: type 0 (the current PCID's address) and 1 (the current PCID, and another one
+  before a load of it with bit 63) make the new frame required; type 3 leaves G's old frame allowed, type 2 does not;
+  INVLPG ends a global page's old frame.
+- `pcid-pcide`: D and G changed under P (PCID 1) with no invalidation, then PCIDE cleared: both new (SDM: every entry of
+  every PCID goes, global ones too); set again with CR3[11:0] = 0 (no invalidation required: either).
+- `pcid-controls`: CR0.WP, EFER.NXE and CR4.SMEP changed under P with no CR3 load, and under Q before a load of P with
+  bit 63: the rights are walked again (a supervisor write to a read-only page, a read of a page with XD set and NXE
+  clear, a CPL-0 fetch from a user page), not the old ones.
+
+`--mutate` is the negative control (the family's `-mutated` entries): each case's program expects one wrong value (P's
+new frame where Q's is due, no fault where one is due, the interpreter's stop at the next instruction), so its oracle
+must fail. The architectural mutations, residents broken on purpose, are tests/system/run_pcid_mutations.py's.
+
+Counters (`--strict-counters`): each vCPU's `stats.k1.pcid` (crates/host K1Pcid): its CR3 loads by form and INVPCIDs by
+type, what each case makes. Writes DIR/pcid.json and DIR/results.json; exit status 1 on any failure."""
+import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import argparse, json, os
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
+import run_slice1_vm as vm, run_slice3_vm as s3, smp, programs as P  # noqa: E402
+from models import segment_model as sm  # noqa: E402
+import case_results  # noqa: E402
+import run_u4 as U  # noqa: E402
+
+# ---- Layout (run_u4.py's for the program, IDT, GDT, TSS and stacks; below 4 MiB, identity-mapped) ----------------------
+CODE, AREA, IDT, IDTR, GDT, TSS, RSP0, USTACK, STACK = U.CODE, U.AREA, U.IDT, U.IDTR, U.GDT, U.TSS, U.RSP0, U.USTACK, U.STACK
+FV, FE, FC = (lambda v: AREA(v) + 0x9000), (lambda v: AREA(v) + 0x9008), (lambda v: AREA(v) + 0x9010)   # fault vector, error, CR2
+DESC = lambda v: AREA(v) + 0x9100              # INVPCID descriptors (16 bytes each, from here)
+FARP = lambda v: AREA(v) + 0x9200              # far pointers (m16:32)
+TB = lambda v: 0x340000 + 0x10000 * v          # vCPU v's tables: P's PML4, PDPT, PD, PT; Q's; the shared high PDPT, PD, PT
+FR = lambda v, k: 0x380000 + 0x8000 * v + 0x1000 * k   # vCPU v's frames
+LOW_PDPT = U.TABLES + 0x1000                   # run_u4's identity map (0x100000-0x3fffff), shared by every root
+NONLEAF, LEAF, GLOBAL = 0x27, 0x67, 0x100      # P RW US A; P RW US A D; G
+XD = 1 << 63
+LOW = 0x80_0000_0000                           # PML4[1]: each root's own pages
+V, D, NOTP, CROSS = LOW + 0x1000, LOW + 0x2000, LOW + 0x7000, LOW + 0x6000   # code, data; an absent page and the one before
+R, X, UC = LOW + 0x3000, LOW + 0x4000, LOW + 0x5000   # pcid-controls: read-only, XD, a user code page
+HIGH = 0xffff_ff80_0000_0000                   # PML4[511]: shared
+G = HIGH + 0x3000                              # the global page
+NOFLUSH = 1 << 63
+PCIDE, PGE, SMEP, WP, NXE = 1 << 17, 1 << 7, 1 << 20, 1 << 16, 1 << 11
+H_UD, H_SS, H_GP, H_PF, H_SVC = 0x3600, 0x3640, 0x3680, 0x36c0, 0x3740
+VEC_SVC = 0x81
+# Frames: code A, A2, B (`mov eax, value; ret` at +0x100), data A, A2, B (the value at +0x100), G1, G2 (G's), R, X, U, cross.
+FAC, FA2C, FBC, FAD, FA2D, FBD, FG1, FG2, FRO, FXD, FUC, FCR = range(12)
+VAL = lambda v, k: 0x10000 * (v + 1) + 0x100 + k
+GPR = U.GPR
+
+
+def qwords(d):
+    return U.qwords(d)
+
+
+def roots(v, supervisor=False):
+    """(memory, P's root, Q's root, P's PT, Q's PT, the shared high PT): P and Q map V, D (and the pcid-controls pages) to
+    their own frames; G (global) is the shared high table's; PML4[0] is the identity map of every program (run_u4.py's,
+    whose 4 KiB pages are user pages; `supervisor`: a copy of it whose 4 KiB pages, the program's code, are supervisor
+    pages, so a CPL 0 fetch from them passes SMEP)."""
+    b = TB(v)
+    p4, p3, p2, p1, q4, q3, q2, q1, h3, h2, h1, s3, s2, s1 = (b + 0x1000 * k for k in range(14))
+    low = LOW_PDPT
+    extra = []
+    if supervisor:
+        low = s3
+        extra = [(s3, qwords({0: s2 | NONLEAF})), (s2, qwords({0: s1 | NONLEAF, 1: 0x200000 | 0xE7})),
+                 (s1, qwords({k: (k << 12) | 0x63 for k in range(256, 512)}))]
+    own = lambda c, d: {1: FR(v, c) | LEAF, 2: FR(v, d) | LEAF, 3: FR(v, FRO) | 0x65, 4: FR(v, FXD) | LEAF | XD,
+                        5: FR(v, FUC) | LEAF, 6: FR(v, FCR) | LEAF}
+    mem = extra + [(p4, qwords({0: low | NONLEAF, 1: p3 | NONLEAF, 511: h3 | NONLEAF})), (p3, qwords({0: p2 | NONLEAF})),
+           (p2, qwords({0: p1 | NONLEAF})), (p1, qwords(own(FAC, FAD))),
+           (q4, qwords({0: low | NONLEAF, 1: q3 | NONLEAF, 511: h3 | NONLEAF})), (q3, qwords({0: q2 | NONLEAF})),
+           (q2, qwords({0: q1 | NONLEAF})), (q1, qwords(own(FBC, FBD))),
+           (h3, qwords({0: h2 | NONLEAF})), (h2, qwords({0: h1 | NONLEAF})), (h1, qwords({3: FR(v, FG1) | 0x63 | GLOBAL}))]
+    return mem, p4, q4, p1, q1, h1
+
+
+def frames(v):
+    """(addr, bytes) of vCPU v's frames: code frames return their value, data frames hold it at +0x100."""
+    out = []
+    for k in range(12):
+        t = bytearray(b'\x90' * 0x200)
+        if k in (FAC, FA2C, FBC, FUC):
+            t[0x100:0x106] = b'\xb8' + VAL(v, k).to_bytes(4, 'little') + b'\xc3'
+        else:
+            t[0x100:0x104] = VAL(v, k).to_bytes(4, 'little')
+        out.append((FR(v, k), bytes(t)))
+    return out
+
+
+def gdt_tss(v):
+    """vCPU v's GDT (0x08 code64, 0x10 data, 0x18 data DPL 3, 0x20 code64 DPL 3, 0x28 code32 DPL 3, 0x30 its TSS, 0x40
+    code32 DPL 0) and TSS (RSP0), and the CPL 0 text loading them."""
+    gdt = {0x08: sm.code(), 0x10: sm.data(), 0x18: sm.data(3), 0x20: sm.code(3), 0x28: sm.code(3, l=0, d=1),
+           0x40: sm.code(0, l=0, d=1)}
+    image = bytearray(0x48)
+    for sel, raw in gdt.items():
+        image[sel:sel + 8] = raw.to_bytes(8, 'little')
+    image[0x30:0x40] = sm.system_descriptor(TSS(v), 0x67, 9)
+    tss = bytearray(0x68)
+    tss[4:12] = RSP0(v).to_bytes(8, 'little')
+    mem = [(GDT(v), bytes(image)), (GDT(v) + 0x100, (0x47).to_bytes(2, 'little') + GDT(v).to_bytes(8, 'little')),
+           (TSS(v), bytes(tss)), (RSP0(v) - 0x1000, bytes(0x1000)), (USTACK(v) - 0x1000, bytes(0x1000))]
+    return mem, f'    lgdt [{GDT(v) + 0x100:#x}]\n    mov eax, 0x30\n    ltr ax\n'
+
+
+def program(v, cr3, body, svc=''):
+    """vCPU v's code: its root, IDT, GDT and TSS, stack, `body`, then its end; the fault handlers and the INT 0x81 service
+    (`svc`, the caller's text, ended here by IRETQ) at fixed offsets before the end."""
+    def handler(vector, error, cr2=False):
+        text = f'    mov qword [{FV(v):#x}], {vector}\n'
+        text += f'    pop qword [{FE(v):#x}]\n' if error else f'    mov qword [{FE(v):#x}], 0\n'
+        if cr2:
+            text += f'    push rax\n    mov rax, cr2\n    mov [{FC(v):#x}], rax\n    pop rax\n'
+        return text + '    mov [rsp], r10\n    iretq\n'
+    _, load = gdt_tss(v)
+    text = f"""org {CODE(v):#x}
+    mov rax, {cr3:#x}
+    mov cr3, rax
+    lidt [{IDTR(v):#x}]
+    mov rsp, {STACK(v):#x}
+{load}    xor r8d, r8d
+    xor r9d, r9d
+    xor r14d, r14d
+    xor r15d, r15d
+pcid_main:
+{body}
+    jmp pcid_end
+    times {H_UD:#x} - ($ - $$) int3
+{handler(6, False)}    times {H_SS:#x} - ($ - $$) int3
+{handler(12, True)}    times {H_GP:#x} - ($ - $$) int3
+{handler(13, True)}    times {H_PF:#x} - ($ - $$) int3
+{handler(14, True, True)}    times {H_SVC:#x} - ($ - $$) int3
+{svc}    iretq
+    times {U.H_EXIT:#x} - ($ - $$) int3
+    add rsp, 40
+    jmp pcid_end
+    times {U.H_END:#x} - ($ - $$) int3
+pcid_end:
+    nop
+"""
+    return P.asm(text)
+
+
+def idt(v):
+    gates = {6: H_UD, 12: H_SS, 13: H_GP, 14: H_PF, VEC_SVC: H_SVC, 0x80: U.H_EXIT}
+    table = b''.join(U.gate(CODE(v) + gates[k], 3) if k in gates else bytes(16) for k in range(256))
+    return [(IDT(v), table), (IDTR(v), (0xfff).to_bytes(2, 'little') + IDT(v).to_bytes(8, 'little'))]
+
+
+def description(n, bodies, memory):
+    lines = ['identity'] + [f'body {CODE(v):#x} {bodies[v].hex()}' for v in range(n)]
+    items = U.tables(1)[0] + list(memory) + [x for v in range(n) for x in idt(v) + gdt_tss(v)[0] + frames(v)]
+    items += [(FV(v), bytes(0x100)) for v in range(n)]
+    lines += [f'memory {a:#x} {b.hex()}' for a, b in items]
+    lines += [f'region {STACK(v) - 0x1000:#x} 0x1000' for v in range(n)]
+    for v in range(n):
+        lines += ['cpu', f'rip {CODE(v):#x}', 'rflags 0x2', 'cpl 0', 'if 0',
+                  'gpr ' + ' '.join(hex(STACK(v)) if r == 'rsp' else '0x0' for r in GPR)]
+    return '\n'.join(lines) + '\n', [CODE(v) + len(bodies[v]) for v in range(n)]
+
+
+# ---- Guest snippets: each check counts in r8; a failure counts in r9, the first is r14 (tag) and r15 (eax) -----------
+class Checks:
+    """A program's checks: `tags` describes each by its number (r14 of the first failure)."""
+    def __init__(self, v, mutate=False, mutate_at=None):
+        self.v, self.tags, self.count, self.mutate, self.mutate_at = v, {}, 0, mutate, mutate_at
+
+    def _tag(self, what):
+        self.count += 1
+        self.tags[self.count] = what
+        return self.count
+
+    def _wrong(self, tag):
+        # The negative control: the one check `mutate_at` names (the first by default) expects a wrong answer.
+        return self.mutate and tag == (self.mutate_at or 1)
+
+    def _verdict(self, tag, ok_jumps):
+        l = U.lab('k')
+        return (ok_jumps.format(ok=f'{l}_ok') + '    inc r9\n' + U.FIRST.format(l=f'{l}_ok', tag=tag) + f'{l}_ok:\n')
+
+    def value(self, code, wants, what):
+        """`code` leaves a value in rax: it must be one of `wants` (64-bit compares)."""
+        tag = self._tag(what)
+        if self._wrong(tag):
+            wants = [w ^ 0x5a5a for w in wants]
+        jumps = ''.join(f'    mov rcx, {w & (1 << 64) - 1:#x}\n    cmp rax, rcx\n    je {{ok}}\n' for w in wants)
+        return code + '    inc r8\n' + self._verdict(tag, jumps)
+
+    def fault(self, code, vector, what, error=None, cr2=None, pop=0):
+        """`code` must raise `vector` (None: nothing) with `error` (and CR2 `cr2`); r10 is its resume point. `pop`: bytes
+        the fault left on the stack (a CALL whose target's fetch faulted)."""
+        tag = self._tag(what)
+        if self._wrong(tag):
+            vector = None if vector is not None else 13
+        l = U.lab('f')
+        want = -1 if vector is None else vector
+        text = (f'    mov qword [{FV(self.v):#x}], -1\n    lea r10, [rel {l}_r]\n{code}    jmp {l}_n\n{l}_r:\n'
+                + (f'    add rsp, {pop}\n' if pop else '') + f'{l}_n:\n    inc r8\n    mov rax, [{FV(self.v):#x}]\n')
+        jumps = f'    cmp rax, {want}\n    jne {l}_bad\n'
+        if error is not None and vector is not None:
+            jumps += f'    cmp qword [{FE(self.v):#x}], {error}\n    jne {l}_bad\n'
+        if cr2 is not None and vector is not None:
+            jumps += f'    mov rcx, {cr2:#x}\n    cmp [{FC(self.v):#x}], rcx\n    jne {l}_bad\n'
+        return text + self._verdict(tag, jumps + '    jmp {ok}\n' + f'{l}_bad:\n')
+
+
+def mov(reg, value):
+    return f'    mov {reg}, {value & (1 << 64) - 1:#x}\n'
+
+
+def set_cr3(value):
+    return mov('rax', value) + '    mov cr3, rax\n'
+
+
+def cr4_or(bits):
+    return '    mov rax, cr4\n' + mov('rcx', bits) + '    or rax, rcx\n    mov cr4, rax\n'
+
+
+def cr4_clear(bits):
+    return '    mov rax, cr4\n' + mov('rcx', ~bits) + '    and rax, rcx\n    mov cr4, rax\n'
+
+
+def desc(v, k, pcid, address):
+    """(memory item, address) of INVPCID descriptor k."""
+    at = DESC(v) + 16 * k
+    return (at, pcid.to_bytes(8, 'little') + (address & (1 << 64) - 1).to_bytes(8, 'little')), at
+
+
+def invpcid(kind, at, reg='rdi'):
+    return mov('rax', kind) + mov(reg, at) + f'    invpcid rax, [{reg}]\n'
+
+
+def pte(table, index, value):
+    return mov('rax', value) + f'    mov [{table + 8 * index:#x}], rax\n'
+
+
+def call_v(addr=V):
+    return mov('rdx', addr + 0x100) + '    call rdx\n'
+
+
+def read(addr):
+    return mov('rdx', addr + 0x100) + '    mov eax, [rdx]\n'
+
+
+# ---- Cases: each returns a list of runs {tag, bodies, memory, judge, counters, end} ------------------------------------
+def judge_of(checks):
+    def judge(g):
+        out = []
+        for v, c in enumerate(checks):
+            if g[v]['r9'] or g[v]['r8'] != c.count:
+                first = c.tags.get(g[v]['r14'], '?')
+                out.append(f"cpu{v}: {g[v]['r9']} of {g[v]['r8']} checks failed (want 0 of {c.count}); first: "
+                           f"#{g[v]['r14']} {first} (eax {g[v]['r15']:#x})")
+        return out
+    return judge
+
+
+def arch(n, variant, mutate):
+    if variant.startswith('interp'):
+        return interp(variant, mutate)
+    v = 0
+    mem, p4, q4, p1, q1, h1 = roots(v)
+    c = Checks(v, mutate)
+    items = [desc(v, k, pcid, a) for k, (pcid, a) in enumerate([
+        (0, 0), (5, 0), (0x1000, 0), (0, 1 << 63), (0x123, 1 << 63), (5, D)])]
+    mem += [m for m, _ in items]
+    d = [at for _, at in items]
+    gp, ud, ss, pf = 13, 6, 12, 14
+    if variant == 'user':
+        t = ''
+        t += c.fault('    mov rax, cr3\n', gp, 'MOV from CR3 at CPL 3', error=0)
+        t += c.fault(set_cr3(p4), gp, 'MOV to CR3 at CPL 3', error=0)
+        t += c.fault('    mov rax, cr4\n', gp, 'MOV from CR4 at CPL 3', error=0)
+        t += c.fault('    xor eax, eax\n    mov cr4, rax\n', gp, 'MOV to CR4 at CPL 3', error=0)
+        t += c.fault(invpcid(2, d[0]), gp, 'INVPCID at CPL 3', error=0)
+        t += c.fault(mov('rax', 2) + mov('rbp', 1 << 63) + '    invpcid rax, [rbp]\n', gp,
+                     'INVPCID at CPL 3 through a non-canonical RBP: #GP (the CPL first), not #SS', error=0)
+        t += c.fault(invpcid(9, d[0]), gp, 'INVPCID type 9 at CPL 3', error=0)
+        body = U.to_user(v, 'pcid_user') + 'pcid_user:\n' + t + '    int 0x80\n'
+        return [dict(tag=variant, bodies=[program(v, p4, body)], memory=mem, judge=judge_of([c]), counters=[])]
+    t = ''
+    # CPUID: PCID and INVPCID presented.
+    t += c.value('    mov eax, 1\n    cpuid\n    mov eax, ecx\n    shr eax, 17\n    and eax, 1\n', [1], 'CPUID.1:ECX.PCID')
+    t += c.value('    mov eax, 7\n    xor ecx, ecx\n    cpuid\n    mov eax, ebx\n    shr eax, 10\n    and eax, 1\n', [1],
+                 'CPUID.(7,0):EBX.INVPCID')
+    rd3, rd4 = '    mov rax, cr3\n', '    mov rax, cr4\n'
+    # PCIDE = 0: bit 63 and bits above MAXPHYADDR reserved; bits 11:0 kept (PWT/PCD and ignored ones).
+    t += c.fault(set_cr3(p4 | NOFLUSH), gp, 'MOV CR3 bit 63 with PCIDE = 0', error=0)
+    t += c.fault(set_cr3(p4 | 1 << 40), gp, 'MOV CR3 bit 40 with PCIDE = 0', error=0)
+    t += c.value(rd3, [p4], 'CR3 unchanged after the #GPs')
+    t += set_cr3(p4 | 0x18) + c.value(rd3, [p4 | 0x18], 'CR3 keeps PWT/PCD with PCIDE = 0')
+    # PCIDE set with CR3[11:0] not 0: #GP, CR4 unchanged.
+    t += '    mov rbx, cr4\n'
+    t += c.fault(cr4_or(PCIDE), gp, 'PCIDE 0 to 1 with CR3[11:0] = 0x18', error=0)
+    t += c.value(rd4 + '    xor rax, rbx\n', [0], 'CR4 unchanged after that #GP')
+    t += set_cr3(p4) + c.fault(cr4_or(PCIDE), None, 'PCIDE 0 to 1 with CR3[11:0] = 0')
+    t += c.value(rd4 + '    shr rax, 17\n    and eax, 1\n', [1], 'CR4.PCIDE reads 1')
+    # PCIDE = 1: bit 63 is the no-flush bit and is never stored; bits 11:0 the PCID; bits 62:40 reserved.
+    t += set_cr3(p4 | 5 | NOFLUSH) + c.value(rd3, [p4 | 5], 'CR3 after a load with bit 63: no bit 63, PCID 5')
+    t += set_cr3(p4 | 0xabc) + c.value(rd3, [p4 | 0xabc], 'CR3 with PCID 0xabc')
+    t += c.fault(set_cr3(p4 | 1 << 62 | NOFLUSH), gp, 'MOV CR3 bit 62 with PCIDE = 1', error=0)
+    t += c.fault(set_cr3(p4 | 1 << 40), gp, 'MOV CR3 bit 40 with PCIDE = 1', error=0)
+    t += c.value(rd3, [p4 | 0xabc], 'CR3 unchanged after the #GPs (PCIDE = 1)')
+    # INVPCID with PCIDE = 1: the types, the descriptor's reserved bits, its ignored fields; LOCK and the register form.
+    t += c.fault(invpcid(4, d[0]), gp, 'INVPCID type 4', error=0)
+    t += c.fault(invpcid(1 << 32, d[0]), gp, 'INVPCID type 1 << 32 (the whole register)', error=0)
+    t += c.fault(invpcid(1, d[2]), gp, 'INVPCID type 1, descriptor bit 12', error=0)
+    t += c.fault(invpcid(2, d[2]), gp, 'INVPCID type 2, descriptor bit 12', error=0)
+    t += c.fault(invpcid(3, d[2]), gp, 'INVPCID type 3, descriptor bit 12', error=0)
+    t += c.fault(invpcid(0, d[3]), gp, 'INVPCID type 0, a non-canonical address', error=0)
+    t += c.fault(invpcid(1, d[3]), None, 'INVPCID type 1 ignores the address')
+    t += c.fault(invpcid(2, d[4]), None, 'INVPCID type 2 ignores PCID and address')
+    t += c.fault(invpcid(3, d[4]), None, 'INVPCID type 3 ignores PCID and address')
+    t += c.fault(invpcid(0, d[5]), None, 'INVPCID type 0, PCID 5 (PCIDE = 1)')
+    t += c.fault(invpcid(1, d[1]), None, 'INVPCID type 1, PCID 5 (PCIDE = 1)')
+    t += c.fault(mov('rax', 2) + mov('rdi', d[0]) + '    db 0xf0, 0x66, 0x0f, 0x38, 0x82, 0x07\n', ud, 'LOCK INVPCID')
+    t += c.fault(mov('rax', 2) + '    db 0x66, 0x0f, 0x38, 0x82, 0xc7\n', ud, 'INVPCID with a register operand')
+    t += c.fault(mov('rax', 2) + mov('rdi', 1 << 63) + '    invpcid rax, [rdi]\n', gp, 'INVPCID, a non-canonical [rdi]', error=0)
+    t += c.fault(mov('rax', 2) + mov('rbp', 1 << 63) + '    invpcid rax, [rbp]\n', ss, 'INVPCID, a non-canonical [rbp]', error=0)
+    t += c.fault(invpcid(2, CROSS + 0xff8), pf, 'INVPCID, a descriptor crossing into an absent page', error=0, cr2=NOTP)
+    # Clearing PCIDE with CR3[11:0] not 0 is allowed; setting it then is not.
+    t += c.fault(cr4_clear(PCIDE), None, 'PCIDE 1 to 0 with CR3[11:0] = 0xabc')
+    t += c.value(rd4 + '    shr rax, 17\n    and eax, 1\n', [0], 'CR4.PCIDE reads 0')
+    t += c.value(rd3, [p4 | 0xabc], 'CR3 keeps its bits 11:0 when PCIDE goes')
+    t += c.fault(cr4_or(PCIDE), gp, 'PCIDE 0 to 1 with CR3[11:0] = 0xabc', error=0)
+    # INVPCID with PCIDE = 0: a non-zero PCID is #GP for types 0 and 1 only.
+    t += c.fault(invpcid(0, d[5]), gp, 'INVPCID type 0, PCID 5, PCIDE = 0', error=0)
+    t += c.fault(invpcid(1, d[1]), gp, 'INVPCID type 1, PCID 5, PCIDE = 0', error=0)
+    t += c.fault(invpcid(2, d[1]), None, 'INVPCID type 2, PCID 5, PCIDE = 0')
+    t += c.fault(invpcid(3, d[1]), None, 'INVPCID type 3, PCID 5, PCIDE = 0')
+    t += c.fault(invpcid(1, d[0]), None, 'INVPCID type 1, PCID 0, PCIDE = 0')
+    t += c.fault(invpcid(0, d[0]), None, 'INVPCID type 0, PCID 0, address 0, PCIDE = 0')
+    t += set_cr3(p4)
+    counters = [('k1', 'pcid.invpcid', '>=', 9), ('k1', 'pcid.loads.held', '<=', 0), ('k1', 'pcid.loads.cold', '>=', 1)]
+    return [dict(tag=variant, bodies=[program(v, p4, t)], memory=mem, judge=judge_of([c]), counters=counters)]
+
+
+def interp(variant, mutate):
+    """The boot-time interpreter's rules, each run ending in its typed stop (#GP(0) at the instruction `pcid_fault`)."""
+    v = 0
+    mem, p4, q4, p1, q1, h1 = roots(v)
+    mem.append((FARP(v), (0).to_bytes(4, 'little') + (0x40).to_bytes(2, 'little')))   # offset patched below
+    pre = set_cr3(p4) + (cr4_or(PCIDE) if variant == 'interp-pg' else '')
+    compat = {'interp-pg': '    mov eax, cr0\n    and eax, 0x7fffffff\npcid_fault:\n    mov cr0, eax\n',
+              'interp-cr3': f'    mov eax, {p4 | 8:#x}\n    mov cr3, eax\n    mov eax, cr4\n    or eax, {PCIDE:#x}\npcid_fault:\n    mov cr4, eax\n',
+              'interp-nolma': (f'    mov eax, cr0\n    and eax, 0x7fffffff\n    mov cr0, eax\n    mov eax, cr4\n    or eax, {PCIDE:#x}\n'
+                               'pcid_fault:\n    mov cr4, eax\n')}[variant]
+    if mutate:   # the negative control: the stop expected one instruction later
+        compat = compat.replace('pcid_fault:\n', '') + 'pcid_fault:\n'
+    body = pre + f'    jmp far dword [{FARP(v):#x}]\n    bits 32\npcid_compat:\n{compat}    ud2\n    bits 64\n'
+    code = program(v, p4, body)
+    # The far pointer's offset: pcid_compat's address, found by assembling the program again with a marker.
+    marker = program(v, p4, body.replace('pcid_compat:\n', 'pcid_compat:\n    db 0xf1, 0xf1, 0xf1, 0xf1\n'))
+    compat_at = CODE(v) + marker.index(b'\xf1\xf1\xf1\xf1')
+    fault_at = CODE(v) + program(v, p4, body.replace('pcid_fault:\n', 'pcid_fault:\n    db 0xf1, 0xf1, 0xf1, 0xf1\n')).index(b'\xf1\xf1\xf1\xf1')
+    if mutate:
+        fault_at = -1
+    mem[-1] = (FARP(v), compat_at.to_bytes(4, 'little') + (0x40).to_bytes(2, 'little'))
+    return [dict(tag=variant, bodies=[code], memory=mem, judge=None, counters=[], end=('interp', 13, fault_at))]
+
+
+def flush(n, variant, mutate):
+    K = 60
+    user = variant == 'user'
+    mem, bodies, checks = [], [], []
+    for v in range(n):
+        m, p4, q4, p1, q1, h1 = roots(v)
+        mem += m
+        c = Checks(v, mutate, mutate_at=3)
+        if user:
+            load = lambda value: mov('rax', value) + f'    int {VEC_SVC:#x}\n'
+        else:
+            load = set_cr3
+        both = lambda fc, fd, what: (c.value(call_v() + '    mov eax, eax\n', [VAL(v, k) for k in fc], f'V: {what}')
+                                     + c.value(read(D) + '    mov eax, eax\n', [VAL(v, k) for k in fd], f'D: {what}'))
+        l = U.lab('r')
+        r = (f'    mov r12d, 1\n{l}:\n'
+             + load(p4 | 1) + both([FAC], [FAD], "P's frame after a flushing load of P")
+             + load(q4 | 2) + both([FBC], [FBD], "Q's frame after a flushing load of Q")
+             + load(p4 | 1 | NOFLUSH) + both([FAC], [FAD], "P's frame after a no-flush load of P (never Q's)")
+             + pte(p1, 1, FR(v, FA2C) | LEAF) + pte(p1, 2, FR(v, FA2D) | LEAF)
+             + load(p4 | 1) + both([FA2C], [FA2D], "P's new frame after its PTEs changed and a flushing load")
+             + load(q4 | 2 | NOFLUSH) + both([FBC], [FBD], "Q's frame after a no-flush load of Q (never P's)")
+             + load(p4 | 1 | NOFLUSH) + both([FA2C], [FA2D], "P's new frame after a no-flush load of P")
+             + pte(p1, 1, FR(v, FAC) | LEAF) + pte(p1, 2, FR(v, FAD) | LEAF)
+             + load(q4 | 2 | NOFLUSH) + load(p4 | 1 | NOFLUSH)
+             + both([FAC, FA2C], [FAD, FA2D], "P's old or new frame after PTE changes and no-flush loads")
+             + load(p4 | 1) + both([FAC], [FAD], "P's new frame after a flushing load")
+             + f'    inc r12d\n    cmp r12d, {K + 1}\n    jne {l}\n')
+        body = cr4_or(PCIDE)
+        if user:
+            body += U.to_user(v, 'pcid_user') + 'pcid_user:\n' + r + '    int 0x80\n'
+        else:
+            body += r
+        # Each check of the round's text runs K times.
+        c.count *= K
+        checks.append(c)
+        bodies.append(program(v, p4, body, svc='    mov cr3, rax\n' if user else ''))
+    # (A round's flushing loads of P follow P's no-flush ones, so all but its first are of CR3's value: `same`.)
+    counters = [('k1', 'pcid.loads.held', '>=', 5 * K * n), ('k1', 'pcid.loads.flush', '>=', K * n), ('k1', 'pcid.loads.same', '>=', 2 * K * n),
+                ('k1', 'pcid.loads.cold', '<=', 0), ('k1', 'pcid.distinct', '>=', 2 * n)]
+    return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters)]
+
+
+def invpcid_case(n, variant, mutate):
+    K = 40
+    mem, bodies, checks = [], [], []
+    for v in range(n):
+        m, p4, q4, p1, q1, h1 = roots(v)
+        items = [desc(v, k, pcid, a) for k, (pcid, a) in enumerate([(1, D), (1, V), (1, 0), (2, 0), (1, G), (0, 0)])]
+        m += [x for x, _ in items]
+        dD, dV, d1, d2, dG, d0 = (at for _, at in items)
+        mem += m
+        c = Checks(v, mutate)
+        vd = lambda fc, fd, what: (c.value(call_v() + '    mov eax, eax\n', [VAL(v, k) for k in fc], f'V: {what}')
+                                   + c.value(read(D) + '    mov eax, eax\n', [VAL(v, k) for k in fd], f'D: {what}'))
+        g = lambda fs, what: c.value(read(G) + '    mov eax, eax\n', [VAL(v, k) for k in fs], f'G: {what}')
+        to = lambda cf, df: pte(p1, 1, FR(v, cf) | LEAF) + pte(p1, 2, FR(v, df) | LEAF)
+        gto = lambda f: pte(h1, 3, FR(v, f) | 0x63 | GLOBAL)
+        l = U.lab('i')
+        r = (f'    mov r12d, 1\n{l}:\n'
+             + set_cr3(p4 | 1) + vd([FAC], [FAD], 'after a flushing load') + g([FG1], 'after a flushing load')
+             # Type 0, the current PCID: the page's new frame.
+             + to(FA2C, FA2D) + invpcid(0, dD) + invpcid(0, dV) + vd([FA2C], [FA2D], 'new frame after INVPCID type 0 (P, page)')
+             # Type 1, the current PCID.
+             + to(FAC, FAD) + invpcid(1, d1) + vd([FAC], [FAD], 'new frame after INVPCID type 1 (P, current)')
+             # Type 1, another PCID, before a no-flush load of it.
+             + set_cr3(q4 | 2) + vd([FBC], [FBD], "Q's frame")
+             + to(FA2C, FA2D) + invpcid(1, d1) + set_cr3(p4 | 1 | NOFLUSH)
+             + vd([FA2C], [FA2D], 'new frame after INVPCID type 1 (P) under Q and a no-flush load of P')
+             # Type 3: non-global entries of every PCID; G's old frame stays allowed.
+             + to(FAC, FAD) + gto(FG2) + invpcid(3, d0) + vd([FAC], [FAD], 'new frame after INVPCID type 3')
+             + g([FG1, FG2], 'old or new after INVPCID type 3 (global)')
+             # Type 2: every entry, global ones too.
+             + invpcid(2, d0) + g([FG2], 'new frame after INVPCID type 2')
+             # Type 0 on a global page: global entries are not its; INVLPG's are.
+             + gto(FG1) + invpcid(0, dG) + g([FG1, FG2], 'old or new after INVPCID type 0 (global page)')
+             + mov('rax', G) + '    invlpg [rax]\n' + g([FG1], 'new frame after INVLPG (global page)')
+             + f'    inc r12d\n    cmp r12d, {K + 1}\n    jne {l}\n')
+        c.count *= K
+        checks.append(c)
+        bodies.append(program(v, p4, cr4_or(PCIDE | PGE) + r))
+    counters = [('k1', f'pcid.invpcid', '>=', 7 * K * n)]
+    return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters)]
+
+
+def pcide(n, variant, mutate):
+    K = 40
+    mem, bodies, checks = [], [], []
+    for v in range(n):
+        m, p4, q4, p1, q1, h1 = roots(v)
+        mem += m
+        c = Checks(v, mutate)
+        dg = lambda fd, fg, what: (c.value(read(D) + '    mov eax, eax\n', [VAL(v, k) for k in fd], f'D: {what}')
+                                   + c.value(read(G) + '    mov eax, eax\n', [VAL(v, k) for k in fg], f'G: {what}'))
+        to = lambda fd, fg: pte(p1, 2, FR(v, fd) | LEAF) + pte(h1, 3, FR(v, fg) | 0x63 | GLOBAL)
+        l = U.lab('e')
+        r = (f'    mov r12d, 1\n{l}:\n'
+             + set_cr3(p4) + cr4_or(PCIDE) + set_cr3(p4 | 1) + dg([FAD], [FG1], 'under PCID 1')
+             + set_cr3(q4 | 2) + set_cr3(p4 | 1 | NOFLUSH) + dg([FAD], [FG1], 'under PCID 1 after Q')
+             + to(FA2D, FG2) + cr4_clear(PCIDE) + dg([FA2D], [FG2], 'new frames after PCIDE 1 to 0')
+             + set_cr3(p4) + to(FAD, FG1) + cr4_or(PCIDE) + dg([FAD, FA2D], [FG1, FG2], 'old or new after PCIDE 0 to 1')
+             + invpcid_all(v) + dg([FAD], [FG1], 'new frames after INVPCID type 2') + cr4_clear(PCIDE)
+             + f'    inc r12d\n    cmp r12d, {K + 1}\n    jne {l}\n')
+        c.count *= K
+        checks.append(c)
+        mem.append(desc(v, 0, 0, 0)[0])
+        bodies.append(program(v, p4, cr4_or(PGE) + r))
+    counters = [('k1', 'global_flushes', '>=', 3 * K * n)]
+    return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters)]
+
+
+def invpcid_all(v):
+    return invpcid(2, desc(v, 0, 0, 0)[1])
+
+
+def controls(n, variant, mutate):
+    K = 30
+    mem, bodies, checks = [], [], []
+    for v in range(n):
+        m, p4, q4, p1, q1, h1 = roots(v, supervisor=True)
+        mem += m
+        c = Checks(v, mutate)
+        write_r = mov('rdx', R + 0x100) + '    mov dword [rdx], 0x77\n'
+        efer = lambda op: (f'    mov ecx, 0xc0000080\n    rdmsr\n    '
+                           + (f'or eax, {NXE:#x}' if op == 'or' else f'and eax, {~NXE & 0xffff_ffff:#x}') + '\n    wrmsr\n')
+        cr0 = lambda op, bits: '    mov rax, cr0\n' + mov('rcx', bits) + f'    {op} rax, rcx\n    mov cr0, rax\n'
+        smep_call = mov('rdx', UC + 0x100) + '    call rdx\n'
+        # (#PF error codes: 3 a supervisor write to a present page; 9 a read meeting a reserved bit; 0x11 a supervisor
+        # fetch from a present page.)
+        l = U.lab('c')
+        r = (f'    mov r12d, 1\n{l}:\n'
+             + set_cr3(p4 | 1)
+             # CR0.WP under P, no load between.
+             + cr0('and', ~WP & (1 << 64) - 1) + c.fault(write_r, None, 'a supervisor write to a read-only page, WP = 0')
+             + cr0('or', WP) + c.fault(write_r, 14, 'the same write after WP 0 to 1 (no CR3 load)', error=3, cr2=R + 0x100)
+             # ... and changed under Q, before a no-flush load of P.
+             + cr0('and', ~WP & (1 << 64) - 1) + c.fault(write_r, None, 'the write with WP = 0 again')
+             + set_cr3(q4 | 2) + cr0('or', WP) + set_cr3(p4 | 1 | NOFLUSH)
+             + c.fault(write_r, 14, 'the write after WP 0 to 1 under Q and a no-flush load of P', error=3, cr2=R + 0x100)
+             + cr0('and', ~WP & (1 << 64) - 1)
+             # EFER.NXE: with it, a page with XD set is readable; without it, XD is a reserved bit.
+             + efer('or') + c.fault(read(X), None, 'a read of an XD page, NXE = 1')
+             + efer('and') + c.fault(read(X), 14, 'the read after NXE 1 to 0 (no CR3 load)', error=9, cr2=X + 0x100)
+             + efer('or') + c.fault(read(X), None, 'the read with NXE = 1 again')
+             + set_cr3(q4 | 2) + efer('and') + set_cr3(p4 | 1 | NOFLUSH)
+             + c.fault(read(X), 14, 'the read after NXE 1 to 0 under Q and a no-flush load of P', error=9, cr2=X + 0x100)
+             + efer('or')
+             # CR4.SMEP: a CPL 0 fetch from a user page.
+             + c.fault(smep_call, None, 'a CPL 0 call into a user page, SMEP = 0', pop=8)
+             + cr4_or(SMEP) + c.fault(smep_call, 14, 'the call after SMEP 0 to 1 (no CR3 load)', error=0x11, cr2=UC + 0x100, pop=8)
+             + cr4_clear(SMEP) + c.fault(smep_call, None, 'the call with SMEP = 0 again', pop=8)
+             + set_cr3(q4 | 2) + cr4_or(SMEP) + set_cr3(p4 | 1 | NOFLUSH)
+             + c.fault(smep_call, 14, 'the call after SMEP 0 to 1 under Q and a no-flush load of P', error=0x11, cr2=UC + 0x100, pop=8)
+             + cr4_clear(SMEP)
+             + f'    inc r12d\n    cmp r12d, {K + 1}\n    jne {l}\n')
+        c.count *= K
+        checks.append(c)
+        bodies.append(program(v, p4, cr4_or(PCIDE) + r))
+    counters = [('k1', 'global_flushes', '>=', 9 * K * n)]
+    return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters)]
+
+
+CASES = {'pcid-arch': ('base', 'user', 'interp-pg', 'interp-cr3', 'interp-nolma'), 'pcid-flush': ('base', 'user'),
+         'pcid-invpcid': ('base',), 'pcid-pcide': ('base',), 'pcid-controls': ('base',)}
+BUILD = {'pcid-arch': arch, 'pcid-flush': flush, 'pcid-invpcid': invpcid_case, 'pcid-pcide': pcide, 'pcid-controls': controls}
+
+
+def run_one(a, case, n, block, r):
+    text, ends = description(n, r['bodies'], r['memory'])
+    name = f"{case}-{r['tag']}/n{n}/b{block}"
+    work = a.out / 'work' / name.replace('/', '-')
+    env = {k: v for k, v in os.environ.items() if k not in U.CLEAR}
+    env['NATEMU_PIC'] = 'off'
+    extra = ['--compile-deadline-ms', '30000'] + ([str(block)] if block else [])
+    rc, out, err = s3.driver(a.host, a.runtime, a.fexc, text, work, extra, timeout=a.timeout, env=env, shape=False)
+    problems, counters, oracle = [], {}, []
+    if rc != 0 or not out:
+        problems.append(f'driver exit {rc}: {err.strip()[-600:]}')
+    else:
+        cpus = out.get('cpus') or [out]
+        end = r.get('end')
+        for v, c in enumerate(cpus):
+            if end:     # an interpreter's typed stop: #GP(0) at `pcid_fault`
+                fault = [smp.num(x) for x in c.get('fault', [])] if c.get('fault') else []
+                got = (c['stop'], 'interp' in c.get('reason', ''), fault[:2], smp.num(c['rip']))
+                if not (c['stop'] == 'resident' and got[1] and fault[:2] == [end[1], 0] and got[3] == end[2]):
+                    oracle.append(f"cpu{v} stopped {c['stop']} {c.get('reason')} fault {fault} at {c['rip']} "
+                                  f"(want the interpreter's #GP(0) at {end[2]:#x})")
+                continue
+            if c['stop'] != 'reached' or smp.num(c['rip']) != ends[v]:
+                problems.append(f"cpu{v} stopped {c['stop']} {c['reason']} at {c['rip']} (end {ends[v]:#x})")
+            problems += [f'cpu{v} {p}' for p in s3.per_vcpu_checks(c) if 'host requests' not in p]
+        if not problems and r['judge']:
+            oracle = r['judge']([U.gprs(c) for c in cpus])
+        problems += oracle
+        counters = U.counter_checks(out, r['counters'], block)
+        if a.strict_counters:
+            problems += [f'counter {k}: {v}' for k, v in counters.items() if v.startswith('fail')]
+    print(f"{name}: {'ok' if not problems else problems} counters {counters}", flush=True)
+    return {'name': name, 'problems': problems, 'counters': counters, 'oracle': oracle}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--fexc', type=pathlib.Path, required=True)
+    ap.add_argument('--out', type=pathlib.Path, required=True)
+    ap.add_argument('--case', required=True, choices=sorted(CASES))
+    ap.add_argument('--variant', help="one variant (default: all of the case's)")
+    ap.add_argument('--cpus', type=int, nargs='+', default=[1, 2])
+    ap.add_argument('--blocks', type=int, nargs='+', default=[0, 1], help='block size limits (0: the default)')
+    ap.add_argument('--strict-counters', action='store_true', help='a failed counter check fails the case')
+    ap.add_argument('--mutate', action='store_true', help='the negative control: the oracle must fail')
+    ap.add_argument('--expect-fail', action='store_true', help="with --mutate: pass exactly when every run's oracle failed and nothing else did")
+    ap.add_argument('--timeout', type=int, default=300)
+    ap.add_argument('--host', type=pathlib.Path)
+    ap.add_argument('--runtime', type=pathlib.Path)
+    a = ap.parse_args()
+    a.out.mkdir(parents=True, exist_ok=True)
+    if not (a.host and a.runtime):
+        a.host, a.runtime = vm.build()
+    report = []
+    for variant in ([a.variant] if a.variant else CASES[a.case]):
+        one_cpu = a.case == 'pcid-arch'
+        for n in ([1] if one_cpu else a.cpus):
+            for block in a.blocks:
+                for r in BUILD[a.case](n, variant, a.mutate):
+                    report.append(run_one(a, a.case, n, block, r))
+    failures = [f"{e['name']}: {p}" for e in report for p in e['problems']]
+    if a.expect_fail:
+        for e in report:
+            other = [p for p in e['problems'] if p not in e['oracle']]
+            e['problems'] = ['the oracle found nothing'] if not e['oracle'] and not other else [f'not the oracle: {p}' for p in other]
+        failures = [f"{e['name']}: {p}" for e in report for p in e['problems']]
+    (a.out / 'pcid.json').write_text(json.dumps({'case': a.case, 'mutate': a.mutate, 'report': report}, indent=1) + '\n')
+    case_results.write_report(a.out, report, failures)
+    return int(bool(failures))
+
+
+if __name__ == '__main__':
+    testenv.require_framework(__file__)
+    sys.exit(main())

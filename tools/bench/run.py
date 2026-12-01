@@ -4,8 +4,11 @@ measurement, verification and record are that script's, natemu now runs as the `
 
     python3 tools/bench/run.py --out DIR --name NAME --emu natemu|qemu-multi|qemu-single|qemu-multi-max --vcpus N
         --bench BENCH --kernel BZIMAGE --initrd CPIO [--jobs J] [--fexc FEXC] [--natemu STUB] [--runtime FILE]
-        [--compile-cache DIR|off] [--cap SECONDS] [--qemu QEMU] [--append WORDS] [--perf-log] [--natemu-set KEY=VALUE ...]
-        [--sample-us N]
+        [--compile-cache DIR|off] [--cap SECONDS] [--qemu QEMU] [--append WORDS] [--mitigations off|on] [--perf-log]
+        [--natemu-set KEY=VALUE ...] [--sample-us N]
+
+The kernel command line has `mitigations=off` unless `--mitigations on` (the kernel's defaults: natemu's default guest
+then isolates its page tables, PTI, as natemu presents no RDCL_NO without its speculation barriers).
 
 The guest runs the benchmark twice (run 1 cold, run 2 warm), each timed on the host from its NATEMU-BENCH-START line to its
 NATEMU-BENCH-END line on the serial console (START2/END2 for run 2; boot excluded) and verified (VERIFY / VERIFY2). A
@@ -102,6 +105,8 @@ def main():
     ap.add_argument('--cap', type=float, default=600)
     ap.add_argument('--perf-log', action='store_true', help='natemu: write its timing log to OUT/NAME.perf (a profile, not a timing: pass a `perf` resident as --runtime)')
     ap.add_argument('--append', default='', help='more words for the kernel command line (e.g. vdso32=0: 32-bit programs then make their system calls by INT 0x80)')
+    ap.add_argument('--mitigations', choices=('off', 'on'), default='off',
+                    help="the guest kernel's speculation mitigations: off (mitigations=off, the benchmarks') or on (its defaults: natemu's default guest isolates its page tables, PTI)")
     ap.add_argument('--qemu', default='/opt/homebrew/bin/qemu-system-x86_64')
     ap.add_argument('--natemu-set', action='append', default=[], metavar='KEY=VALUE', help='natemu: passed on as --set KEY=VALUE (the bench harness turns the platform devices off with it)')
     ap.add_argument('--sample-us', type=int, help='natemu: sample every vCPU every N us into OUT/NAME.samples and OUT/NAME.objects (a profile; implies --perf-log; pass a `perf,profile` resident as --runtime)')
@@ -113,7 +118,7 @@ def main():
     if a.ram < 2 or a.ram % 2: ap.error('--ram must be a positive multiple of 2 MiB')
     out, name, emu, n, bench, cap = a.out, a.name, a.emu, a.vcpus, a.bench, a.cap
     jobs = a.jobs or n
-    cmdline = f'console=ttyS0 earlyprintk=serial mitigations=off nokaslr bench={bench} jobs={jobs}' + (' ' + a.append if a.append else '') + \
+    cmdline = f'console=ttyS0 earlyprintk=serial {"mitigations=off " if a.mitigations == "off" else ""}nokaslr bench={bench} jobs={jobs}' + (' ' + a.append if a.append else '') + \
         (' natemu.profile=1' if a.sample_us else '')
     os.makedirs(out, exist_ok=True)
     serial = f'{out}/{name}.serial'

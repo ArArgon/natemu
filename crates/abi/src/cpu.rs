@@ -730,7 +730,7 @@ mod tests {
             profile::MSRS.iter().filter(|m| read_ok(m)).count()
         );
         // CR4: the profile's mask (bits whose CPUID feature is advertised, and MCE: the recorded deviation).
-        assert_eq!(profile::CR4_VALID, 0x150ffc);
+        assert_eq!(profile::CR4_VALID, 0x170ffc); // PCIDE (bit 17) since PCID stage 1
     }
     /// Power-on: the firmware MTRRs are what `reset_msrs` adds; without them every MTRR is 0 (disabled: all RAM UC), the
     /// rest as `reset_msrs`, the BSP flag on vCPU 0 only.

@@ -239,6 +239,36 @@ COUNTERS = [('state', 'evictions'), ('state', 'shadow_resets'), ('state', 'compi
             ('k1', 'killed'), ('k1', 'tlb_us'), ('k1', 'page_fault_us'), ('k1', 'invlpg_us')]
 
 
+PCID_FORMS = ('held', 'cold', 'flush', 'same')
+# docs/restructure/pcid-design.md section 1.1: `shadow` + `abort` per demand install on the Speedometer profile (rented M4,
+# an experiment); the stage 1 gate prices installs at it. Each run's own price (its buckets over its installs) is beside it.
+PCID_INSTALL_US = 1.39
+
+
+def pcid_summary(vcpus: list, buckets: dict) -> dict | None:
+    """PCID stage 1's counters (each vCPU's `k1.pcid`, crates/host K1Pcid) summed over the vCPUs, with what the gate of
+    docs/restructure/pcid-design.md section 5 reads: h, the share of CR3 loads with bit 63 set to a PCID made current since
+    its last invalidation (`held`), and the demand installs after those loads in vCPU-s, at PCID_INSTALL_US each and at this
+    run's own `shadow` + `abort` per install. None when no vCPU reports them (a resident before stage 1)."""
+    p = [v['k1']['pcid'] for v in vcpus if v.get('k1', {}).get('pcid')]
+    if not p: return None
+    loads = {f: sum(x['loads'].get(f, 0) for x in p) for f in PCID_FORMS}
+    installs = {f: sum(x['installs'].get(f, 0) for x in p) for f in ('before',) + PCID_FORMS}
+    total_loads, total_installs = sum(loads.values()), sum(installs.values())
+    sa = sum(buckets.get(k, [0, 0])[0] for k in ('shadow', 'abort'))
+    per_install_ns = sa / total_installs if total_installs else None
+    held, noflush = installs['held'], installs['held'] + installs['cold']
+    return {'loads': loads, 'installs': installs, 'invpcid': [sum(x['invpcid'][k] for x in p) for k in range(4)],
+            'distinct': [x['distinct'] for x in p],
+            'h': round(loads['held'] / total_loads, 4) if total_loads else None,
+            'noflush_share': round((loads['held'] + loads['cold']) / total_loads, 4) if total_loads else None,
+            'shadow_abort_ns_per_install': round(per_install_ns) if per_install_ns else None,
+            'held_install_s': {'at_1.39_us': round(held * PCID_INSTALL_US / 1e6, 3),
+                               'at_this_run': round(held * per_install_ns / 1e9, 3) if per_install_ns else None},
+            'noflush_install_s': {'at_1.39_us': round(noflush * PCID_INSTALL_US / 1e6, 3),
+                                  'at_this_run': round(noflush * per_install_ns / 1e9, 3) if per_install_ns else None}}
+
+
 def perf_summary(text: str) -> dict | None:
     """The timing log's `vcpu` lines summed over the vCPUs (module docstring); None if it has none (no `perf` resident,
     or natemu did not exit cleanly)."""
@@ -268,8 +298,10 @@ def perf_summary(text: str) -> dict | None:
     split['unaccounted'] = {'ns': hb - sum(parts_h.values()), 'of_host': round((hb - sum(parts_h.values())) / hb, 4) if hb else None}
     loads = counters['k1.cr3_loads'] + counters['k1.global_flushes']
     study = [v['k1']['pcid_study'] for v in vcpus if v.get('k1', {}).get('pcid_study')]
+    pcid = pcid_summary(vcpus, buckets)
     return {'vcpus': len(vcpus), 'cpu_ns': cpu, 'halted_ns': halted[0], 'buckets': shares,
             **({'pcid_study': [sum(c) for c in zip(*study)]} if study else {}),
+            **({'pcid': pcid} if pcid else {}),
             'host': {k: {'ns': ns, 'count': n} for k, (ns, n) in host.items()}, 'host_split': split,
             'translate': {'ns': host.get('translate', [0, 0])[0], 'count': host.get('translate', [0, 0])[1],
                           'parts_ns': dict(sorted(parts.items(), key=lambda kv: -kv[1])),
@@ -298,4 +330,9 @@ def perf_lines(s: dict | None) -> list:
     out.append(f'CR3 loads {c["loads"]:,}: tlb bucket {c["tlb_ns"] / 1e9:.2f} s ({100 * (c["tlb_share"] or 0):.1f}% of cpu_ns)' +
                (f', {c["ns_per_flush"]:,} ns per flush' if c['ns_per_flush'] else ''))
     out += [f'  {k:20} {v:>14,}' for k, v in s['counters'].items()]
+    if p := s.get('pcid'):
+        out.append('PCID: loads ' + ', '.join(f'{f} {n:,}' for f, n in p['loads'].items()) + f' (h {p["h"]}); installs after them ' +
+                   ', '.join(f'{f} {n:,}' for f, n in p['installs'].items()) + f'; INVPCID by type {p["invpcid"]}; distinct PCIDs {p["distinct"]}')
+        out.append(f'  installs after held no-flush loads: {p["held_install_s"]["at_1.39_us"]} vCPU-s at {PCID_INSTALL_US} us, '
+                   f'{p["held_install_s"]["at_this_run"]} at this run\'s {p["shadow_abort_ns_per_install"]} ns (shadow + abort per install)')
     return out

@@ -148,6 +148,12 @@ pub(crate) fn decode(bytes: &[u8], bitness: u32) -> Result<Option<System>, Trunc
         // An FS/GS override on INVLPG: not decoded.
         Invlpg_m if matches!(i.segment_prefix(), Register::FS | Register::GS) => return Ok(None),
         Invlpg_m => (INVLPG, 0),
+        // PCID stage 1: INVPCID r64 (64-bit mode) or r32, m128; the register form is no instruction (#UD above), and
+        // without the profile's CPUID bit every form is #UD ([`available`]).
+        Invpcid_r64_m128 | Invpcid_r32_m128 => {
+            s.reg = gpr(0);
+            (INVPCID, width(0))
+        }
         Rdmsr => (RDMSR, 0),
         Wrmsr => (WRMSR, 0),
         Rdpmc => (RDPMC, 0),
@@ -1175,7 +1181,6 @@ mod x1c_tests {
             ("f30fc7f8", &[GF_RDPID]),
             ("0fc72b", &[GF_XSAVES]),
             ("0fc71b", &[GF_XSAVES]),
-            ("660f388200", &[GF_INVPCID]),
             ("660f388000", &[GF_VMX]),
             ("660f388100", &[GF_VMX]),
             ("0f38f608", &[GF_CET_SS]),
@@ -1211,6 +1216,7 @@ mod x1c_tests {
             ("0f01f9", GF_RDTSCP, system::RDTSCP),
             ("f3480faec0", GF_FSGSBASE, system::RDFSBASE),
             ("0fc7f0", GF_RDRAND, system::RDRAND),
+            ("660f388200", GF_INVPCID, system::INVPCID),
         ] {
             let got = kind(hex);
             assert_eq!(
@@ -2533,6 +2539,32 @@ mod tests {
         ); // [eax] (I10)
     }
 
+    /// PCID stage 1: INVPCID r, m128 (the type register in `reg`, its width in `size`: 64 bits in 64-bit mode whatever
+    /// REX.W, 32 in 32-bit code), any memory operand; LOCK kept for the resident's #UD; FS/GS overrides kept.
+    #[test]
+    fn invpcid_operands() {
+        let inv = |reg: u32, size: u32, base: u32, length: u32| System {
+            kind: INVPCID,
+            reg,
+            size,
+            ..invlpg(base, NO_REG, 0, 0, length)
+        };
+        assert_eq!(d("660f388200"), Some(inv(0, 8, 0, 5))); // invpcid rax, [rax]
+        assert_eq!(d("66440f38820f"), Some(inv(9, 8, 7, 6))); // invpcid r9, [rdi]
+        assert_eq!(d("66480f388201"), Some(inv(0, 8, 1, 6))); // REX.W changes nothing
+        assert_eq!(d("66410f38820c24"), Some(inv(1, 8, 12, 7))); // invpcid rcx, [r12]
+        assert_eq!(
+            d("646566440f388208"),
+            Some(System { segment: SREG_GS as u32, ..inv(9, 8, 0, 8) })
+        ); // GS override
+        assert_eq!(d("f0660f388200").map(|s| (s.kind, s.lock)), Some((INVPCID, 1)));
+        assert_eq!(d("660f3882c0").map(|s| s.kind), Some(UD)); // register form
+        assert_eq!(
+            super::decode(&[0x66, 0x0f, 0x38, 0x82, 0x03], 32).unwrap().map(|s| (s.kind, s.reg, s.size)),
+            Some((INVPCID, 0, 4))
+        ); // 32-bit code: invpcid eax, [ebx]
+    }
+
     #[test]
     fn unsupported_forms_are_refused() {
         let bytes = |hex: &str| -> Vec<u8> {
@@ -2857,14 +2889,11 @@ mod tests {
             super::dec(&[0xf2, 0x41, 0x0f, 0x79, 0xc0, 0x90, 0x90, 0x90, 0x90], 64).map(|s| s.kind),
             Some(UD)
         );
+        // PCID stage 1: INVPCID's register form (mod 11) is #UD; LOCK on the memory form is the resident's #UD.
         assert_eq!(
-            super::dec(
-                &[0x66, 0x0f, 0x38, 0x82, 0x00, 0x90, 0x90, 0x90, 0x90, 0x90],
-                64
-            )
-            .map(|s| s.kind),
+            super::dec(&[0x66, 0x0f, 0x38, 0x82, 0xc1, 0x90, 0x90, 0x90, 0x90, 0x90], 64).map(|s| s.kind),
             Some(UD)
-        ); // invpcid
+        );
         // I9: MOVBE register forms, WRUSS: #UD; a memory MOVBE and CRC32 are never decoded here. ADCX/ADOX and SHA: #UD
         // exactly while the profile does not advertise them.
         assert_eq!(

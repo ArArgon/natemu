@@ -1628,6 +1628,9 @@ pub struct K1 {
     page: K1Page,
     #[serde(skip_serializing_if = "K1FastMiss::is_empty")]
     fast_miss: K1FastMiss,
+    /// PCID stage 1 (`natemu_abi::execution::cache::pcid`): absent while every counter is zero.
+    #[serde(skip_serializing_if = "K1Pcid::is_empty")]
+    pcid: K1Pcid,
     /// Frame-keyed plan: absent while every counter is zero.
     #[serde(skip_serializing_if = "K1Fkeys::is_empty")]
     fkeys: K1Fkeys,
@@ -1971,6 +1974,35 @@ impl K1FastMiss {
         self.taken == 0 && self.declined.0.is_empty()
     }
 }
+/// PCID stage 1 (docs/restructure/pcid-design.md section 5, `natemu_abi::execution::cache::pcid`): CR3 loads by form
+/// (`held`: bit 63 set to a PCID made current since its last invalidation; `cold`: bit 63 set to another; `flush`: bit 63
+/// clear, another value; `same`: bit 63 clear, CR3's value), the demand shadow installs after each form's loads (until the
+/// vCPU's next load; `before`: before its first), INVPCIDs by type 0..3, and the distinct PCIDs made current.
+#[derive(Debug, Default, serde::Serialize)]
+struct K1Pcid {
+    loads: Members<&'static str, u64>,
+    installs: Members<&'static str, u64>,
+    invpcid: [u64; 4],
+    distinct: u64,
+}
+impl K1Pcid {
+    fn new(c: &[u64; cache::pcid::COUNT]) -> Self {
+        use cache::pcid::*;
+        let forms = || FORMS.into_iter();
+        Self {
+            loads: forms().zip(c[LOADS..LOADS + 4].iter().copied()).collect(),
+            installs: core::iter::once("before")
+                .chain(forms())
+                .zip(c[INSTALLS..INSTALLS + 5].iter().copied())
+                .collect(),
+            invpcid: c[INVPCID..INVPCID + 4].try_into().unwrap(),
+            distinct: c[DISTINCT],
+        }
+    }
+    fn is_empty(&self) -> bool {
+        self.loads.0.iter().chain(&self.installs.0).all(|&(_, n)| n == 0) && self.invpcid == [0; 4] && self.distinct == 0
+    }
+}
 /// Page-currency plan chunk 0 (`natemu_abi::page_study::Counts`): fetch walks by caller (`[revalidation, placement]`) with the
 /// record's would-be answers, its disagreements with the walk, and the walk and probe times in ns (`walk_ns[caller][hit]`: the
 /// walks the record would not / would have answered). `class_*[caller]` are `[global, large, user]`; `blocks*` are
@@ -2185,6 +2217,7 @@ impl K1 {
                 disagree: c.page_disagree,
                 split_2m: c.page_split_2m,
             },
+            pcid: K1Pcid::new(&c.pcid),
             fast_miss: K1FastMiss {
                 taken: c.fast_taken,
                 declined: cache::fast_decline::NAMES

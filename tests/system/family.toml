@@ -719,3 +719,47 @@ needs = { cores = 4, perf = true }
 [suite.cases."u4-gtlb-mutated"]
 argv = ["tests/system/run_u4.py", "--case", "gtlb", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
+
+# PCID stage 1 (docs/restructure/pcid-design.md section 5, tests/system/run_pcid.py): PCID and INVPCID presented exactly,
+# nothing kept across a CR3 load. pcid-arch: the fault matrix and read-backs of MOV CR3/CR4 and INVPCID (CPL 0 and 3,
+# and the boot-time interpreter's); pcid-flush, -invpcid, -pcide, -controls: each invalidation the SDM requires seen at
+# 1 and 2 vCPUs, block sizes default and 1. `-mutated`: the negative controls (each program expects one wrong value);
+# the architectural mutations of the resident are tests/system/run_pcid_mutations.py's.
+[suite.cases."pcid-arch"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-arch", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+smoke = true
+
+[suite.cases."pcid-arch-mutated"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-arch", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+
+[suite.cases."pcid-flush"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-flush", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
+
+[suite.cases."pcid-flush-mutated"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-flush", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
+
+[suite.cases."pcid-invpcid"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-invpcid", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
+
+[suite.cases."pcid-invpcid-mutated"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-invpcid", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
+
+[suite.cases."pcid-pcide"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-pcide", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
+
+[suite.cases."pcid-pcide-mutated"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-pcide", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
+
+[suite.cases."pcid-controls"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-controls", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
+
+[suite.cases."pcid-controls-mutated"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-controls", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 2, perf = true }

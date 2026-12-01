@@ -7,10 +7,10 @@
 //! ignored while EFER.LMA = 0 (a code descriptor with L = D = 1 is a 32-bit segment there), and a null SS is #GP(0) at
 //! every CPL. The resident's 64-bit functions (`segments::far_target`, `load_data`) keep the 64-bit rules for their own
 //! callers.
-use crate::cpu_profile::{CR0_VALID, CR4_VALID};
+use crate::cpu_profile::CR0_VALID;
 use crate::execution::{
-    ATTR_L, ATTR_P, CR0_ET, CR0_PE, CR0_PG, CR4_PAE, Cpu, EFER_LMA, EFER_LME, SREG_CS, SREG_SS,
-    Segment,
+    ATTR_L, ATTR_P, CR0_ET, CR0_PE, CR0_PG, CR4_PAE, CR4_PCIDE, Cpu, EFER_LMA, EFER_LME, SREG_CS,
+    SREG_SS, Segment, cr4_write_ok,
 };
 
 const CR0_NW: u64 = 1 << 29;
@@ -191,7 +191,9 @@ pub fn load(cpu: &Cpu, sreg: usize, selector: u16, raw: u64) -> Result<Segment, 
 /// 12.9; `modes_model`): the new CR0 and EFER. Reserved bits are not written and ET reads 1 (modes_model M3); PG without
 /// PE and NW without CD are #GP(0). Setting PG: without EFER.LME [`Check::Paging`]; with it, IA-32e mode is activated
 /// (LMA := 1), #GP(0) without CR4.PAE, with CS.L = 1 or with a 16-bit TSS in TR (the Intel profile, modes_model M5).
-/// Clearing PG deactivates it (LMA := 0; from compatibility mode: 64-bit mode never interprets, so its #GP is not here).
+/// Clearing PG deactivates it (LMA := 0; from compatibility mode: 64-bit mode never interprets, so its #GP is not here),
+/// and is #GP(0) while CR4.PCIDE = 1 (SDM Vol.2B MOV CR; Vol.3A 5.10.1: PCIDE can be set in 64-bit mode, then a CPL-0
+/// compatibility segment reaches this path).
 pub fn cr0(cpu: &Cpu, value: u32) -> Result<(u64, u64), Check> {
     let (old, new) = (cpu.cr0, u64::from(value) & CR0_VALID | CR0_ET);
     if new & CR0_PG != 0 && new & CR0_PE == 0 || new & (CR0_NW | CR0_CD) == CR0_NW {
@@ -210,17 +212,21 @@ pub fn cr0(cpu: &Cpu, value: u32) -> Result<(u64, u64), Check> {
         }
         efer |= EFER_LMA;
     } else if old & CR0_PG != 0 && new & CR0_PG == 0 {
+        if cpu.cr4 & CR4_PCIDE != 0 {
+            return Err(GP0);
+        }
         efer &= !EFER_LMA;
     }
     Ok((new, efer))
 }
 
-/// MOV CR4 := `value` outside 64-bit mode: #GP(0) for a bit the presented CPU does not support (`CR4_VALID`: LA57,
-/// PCIDE and SMAP among them; MCE is valid though CPUID does not present it, a recorded deviation, as in the 64-bit
-/// transaction, which uses the same mask) and for a change of PAE while IA-32e mode is active.
+/// MOV CR4 := `value` outside 64-bit mode: the 64-bit transaction's rule ([`cr4_write_ok`]): #GP(0) for a bit the
+/// presented CPU does not support (`CR4_VALID`: LA57 and SMAP among them; MCE is valid though CPUID does not present
+/// it, a recorded deviation), for a change of PAE while IA-32e mode is active, and for setting PCIDE outside IA-32e mode
+/// or with CR3[11:0] not 0.
 pub fn cr4(cpu: &Cpu, value: u32) -> Result<u64, Check> {
     let v = u64::from(value);
-    if v & !CR4_VALID != 0 || (cpu.efer & EFER_LMA != 0 && (v ^ cpu.cr4) & CR4_PAE != 0) {
+    if !cr4_write_ok(cpu.cr3, cpu.cr4, cpu.efer, v) {
         return Err(GP0);
     }
     Ok(v)
@@ -381,5 +387,19 @@ mod tests {
         assert_eq!(cr4(&p, 0), Ok(0));
         assert_eq!(cr4(&c, 0), Err(GP0));
         assert_eq!(cr4(&c, 0xa0), Ok(0xa0));
+        // PCID stage 1: PCIDE set only in IA-32e mode with CR3[11:0] = 0; cleared anywhere; PG not cleared under it.
+        let pcide = CR4_PCIDE as u32;
+        assert_eq!(cr4(&p, pcide), Err(GP0)); // LMA = 0
+        let mut c = protected(true);
+        assert_eq!(cr4(&c, 0x20 | pcide), Ok(0x20 | u64::from(pcide)));
+        c.cr3 = 0x1001;
+        assert_eq!(cr4(&c, 0x20 | pcide), Err(GP0)); // CR3[11:0] = 1
+        c.cr3 = 0x1000;
+        c.cr4 = 0x20 | CR4_PCIDE;
+        assert_eq!(cr4(&c, 0x20 | pcide), Ok(0x20 | u64::from(pcide))); // kept: not a 0 to 1 change
+        c.cr3 = 0x1005;
+        assert_eq!(cr4(&c, 0x20), Ok(0x20)); // cleared whatever CR3[11:0]
+        assert_eq!(cr0(&c, 0x11), Err(GP0)); // PG cleared with PCIDE = 1
+        assert_eq!(cr0(&c, 0x8001_0011), Ok((0x8001_0011, EFER_LME | EFER_LMA))); // PG kept
     }
 }

@@ -3023,6 +3023,9 @@ fn flush_with_preclaim(s: &mut State, preclaim: u8) {
 fn tlb(s: &mut State, global: bool) {
     let p = crate::perf::enter(crate::perf::TLB);
     let t0 = ticks();
+    if global {
+        pcid_forget(s, None);
+    }
     cache::tlb(global);
     if global || tables::reset_cr3() {
         crate::study::holding(!global); // a CR3 load's own full reset is what the study asks about
@@ -3042,6 +3045,71 @@ fn ticks() -> u64 {
     let t: u64;
     unsafe { asm!("isb", "mrs {0}, cntvct_el0", out(reg) t) };
     t
+}
+/// A MOV to CR3 that passed its checks ([`cr3_write`]; the 64-bit transaction's and the boot-time interpreter's): CR3
+/// := `v` (bit 63 clear) and a CR3 load's flush ([`tlb`]: the non-global entries go) whatever bit 63 asked (`noflush`).
+/// PCID stage 1 (docs/restructure/pcid-design.md section 5): every load does a flushing load's work, which the SDM
+/// allows (a processor may invalidate any entry at any time, Vol.3A 5.10.4.1's end), so no entry of any PCID outlives a
+/// load. The load is counted by its form ([`area::pcid`]) for stage 2's decision: a no-flush load to a PCID made current
+/// since its last invalidation is one whose entries a resident keeping them would still have; the demand installs up
+/// to the next load are charged to its form.
+fn load_cr3(s: &mut State, v: u64, noflush: bool) {
+    use area::pcid::*;
+    let p = current_pcid(v, s.cpu.cr4);
+    let (w, bit) = ((p >> 6) as usize, 1u64 << (p & 63));
+    let old = s.cpu.cr3;
+    {
+        let c = cache::control();
+        let form = match (noflush, c.pcid_held[w] & bit != 0) {
+            (true, true) => HELD,
+            (true, false) => COLD,
+            _ if v == old => SAME,
+            _ => FLUSH,
+        };
+        c.pcid[LOADS + form] += 1;
+        c.pcid[LAST] = form as u64 + 1;
+    }
+    s.cpu.cr3 = v;
+    x87::address_space(old, v); // M2 task 4: the integer kept for a FISTP m64 is one address space's
+    // A new address space starts with the shared stack check again: the count and so code context bit 33 clear (the
+    // next dispatch recomputes the context and selects its table; both variants stay in the pool). A process that
+    // trips the check `STACK_TRAP_LIMIT` times costs only its own space, not the vCPU's later code, kernel included.
+    s.cpu.stack_traps = 0;
+    tlb(s, false); // a load of the same value too
+    let c = cache::control();
+    if c.pcid_seen[w] & bit == 0 {
+        c.pcid[DISTINCT] += 1;
+    }
+    c.pcid_seen[w] |= bit;
+    c.pcid_held[w] |= bit; // current: made current after its last invalidation
+}
+/// PCID stage 1's count ([`load_cr3`]): the PCIDs whose entries an invalidation took (`Some(p)`: INVPCID type 1's; `None`:
+/// every PCID's, at INVPCID types 2 and 3, a global flush, a full shadow reset) are no longer held, but for the current
+/// one, which is in use again at once.
+fn pcid_forget(s: &State, pcid: Option<u64>) {
+    let c = cache::control();
+    let now = current_pcid(s.cpu.cr3, s.cpu.cr4);
+    match pcid {
+        Some(p) => c.pcid_held[(p >> 6) as usize] &= !(1u64 << (p & 63)),
+        None => c.pcid_held = [0; 64],
+    }
+    c.pcid_held[(now >> 6) as usize] |= 1u64 << (now & 63);
+}
+/// INVLPG's work at `address` (SDM Vol.3A 5.10.4.1: the page's entries under the current PCID and its global ones): the
+/// shadows of its 2 MiB region (both spaces) and the blocks fetched through it ([`cache::invlpg`]). A non-canonical
+/// address invalidates nothing.
+fn invlpg(s: &mut State, address: u64) {
+    if paging::canonical(address) {
+        let t0 = ticks();
+        let start = address & !(LARGE_PAGE - 1);
+        if tables::unmap_large(start).is_err() {
+            halt(s, stop::SHADOW)
+        }
+        cache::control().invlpgs += 1;
+        crate::study::invalidated(address, true);
+        cache::invlpg(address, false);
+        cache::control().invlpg_ticks += ticks() - t0;
+    }
 }
 /// K1: a #PF invalidates the TLB entries of its linear address (SDM Vol.3 4.10.4.1): the blocks with bytes on `cr2`'s
 /// page, or in its 2 MiB page, stop being current, as for INVLPG ([`cache::invlpg`]), and its shadow goes from both
@@ -3066,6 +3134,7 @@ pub(super) fn page_faulted(s: &mut State, cr2: u64) {
 /// Removes every shadow of this vCPU (both spaces) and its writable bits, and counts the reset.
 fn reset_shadows(s: &mut State) {
     crate::study::reset();
+    pcid_forget(s, None); // (stage 2's reset-all reaches every slot)
     tables::reset();
     cache::writers_reset();
     cache::shadows_reset();
@@ -4748,28 +4817,24 @@ fn transaction(s: &mut State, i: System) -> Result<(), [u64; 3]> {
                     s.cpu.cr0 = new;
                 }
                 3 => {
-                    // Without PCIDE, bits 63:MAXPHYADDR are reserved (bit 63 included); PWT/PCD are kept ([`CR3_IGNORED`]).
-                    if v & !(paging::PA_MASK | CR3_IGNORED) != 0 {
+                    // Bits 63:MAXPHYADDR are reserved, bit 63 too without PCIDE; with it bit 63 asks for no invalidation
+                    // and is not stored ([`cr3_write`]). Bits 11:0 are kept: PWT/PCD and ignored bits, or the PCID.
+                    let Some((v, noflush)) = cr3_write(c.cr4, v) else {
                         return Err(GP);
-                    }
+                    };
                     crate::study::cr3(s.cpu.cr3 & paging::PA_MASK, v & paging::PA_MASK, || {
                         // No user half: a kernel-only root (Linux's init_mm).
                         guest_ram().range(v & paging::PA_MASK, 2048).is_some_and(|p| {
                             (0..256).all(|i| unsafe { p.cast::<u64>().add(i).read() } == 0)
                         })
                     });
-                    let old = s.cpu.cr3 & !(1 << 63);
-                    s.cpu.cr3 = v;
-                    x87::address_space(old, v & !(1 << 63)); // M2 task 4: the integer kept for a FISTP m64 is one address space's
-                    // A new address space starts with the shared stack check again: the count and so code context bit 33 clear (the
-                    // next dispatch recomputes the context and selects its table; both variants stay in the pool). A process that
-                    // trips the check `STACK_TRAP_LIMIT` times costs only its own space, not the vCPU's later code, kernel included.
-                    s.cpu.stack_traps = 0;
-                    tlb(s, false); // a load of the same value too
+                    load_cr3(s, v, noflush);
                     return Ok(commit(s, i, false));
                 }
                 4 => {
-                    if v & !cpu_profile::CR4_VALID != 0 || (v ^ c.cr4) & (CR4_PAE | CR4_LA57) != 0 {
+                    // [`cr4_write_ok`]: the profile's bits, PAE and LA57 fixed in IA-32e mode, PCIDE set only with
+                    // CR3[11:0] = 0 (SDM Vol.3A 5.10.1). A PCIDE change is in [`CR4_PAGING`]: everything is dropped.
+                    if !cr4_write_ok(c.cr3, c.cr4, c.efer, v) {
                         return Err(GP);
                     }
                     s.cpu.cr4 = v;
@@ -4893,20 +4958,50 @@ fn transaction(s: &mut State, i: System) -> Result<(), [u64; 3]> {
         // The profile has no performance counters (CPUID.0AH = 0): every ECX names an invalid counter (SDM Vol.2 RDPMC).
         system::RDPMC => return Err(GP),
         system::INVLPG => {
-            let address = segments::offset(&c, &i); // INVLPG drops segment overrides (system::decode)
-            // A non-canonical address invalidates nothing.
-            if paging::canonical(address) {
-                let t0 = ticks();
-                let start = address & !(LARGE_PAGE - 1);
-                if tables::unmap_large(start).is_err() {
-                    halt(s, stop::SHADOW)
-                }
-                cache::control().invlpgs += 1;
-                crate::study::invalidated(address, true);
-                cache::invlpg(address, false);
-                cache::control().invlpg_ticks += ticks() - t0;
-            }
+            invlpg(s, segments::offset(&c, &i)); // INVLPG drops segment overrides (system::decode)
             false
+        }
+        // PCID stage 1 (docs/restructure/pcid-design.md section 5; SDM Vol.2A INVPCID, Vol.3A 5.10.4.1): in the order of
+        // the SDM's pseudocode (pcid-plan 2.3; #UD, LOCK's included, and CPL > 0 above): the descriptor's read (#GP or
+        // #SS for a non-canonical operand, #PF), then the type (the whole register: > 3 is #GP), then the descriptor:
+        // bits 63:12 reserved for every type, a non-zero PCID with PCIDE = 0 for types 0 and 1, a non-canonical address
+        // for type 0. No entry of a PCID outlives a CR3 load here (every load flushes, [`load_cr3`]), so each type does at
+        // least what it asks, whatever PCID it names: type 0 INVLPG's work on the address (the current PCID's and
+        // global entries; another PCID's non-global ones do not exist), types 1 and 3 a CR3 load's flush (global entries
+        // kept), type 2 the global flush.
+        system::INVPCID => {
+            let mut d = [0u8; 16];
+            segments::linear(
+                s,
+                segments::address(&c, &i, 16, false)?,
+                &mut d,
+                false,
+                false,
+                segments::operand_range(&i),
+            )?;
+            let kind = if i.size == 4 { gpr(i.reg) & 0xffff_ffff } else { gpr(i.reg) };
+            let pcid = u64::from_le_bytes(d[..8].try_into().unwrap());
+            let address = u64::from_le_bytes(d[8..].try_into().unwrap());
+            if kind > 3
+                || pcid >> 12 != 0
+                || (kind <= 1 && pcid != 0 && c.cr4 & CR4_PCIDE == 0)
+                || (kind == 0 && !paging::canonical(address))
+            {
+                return Err(GP);
+            }
+            cache::control().pcid[area::pcid::INVPCID + kind as usize] += 1;
+            match kind {
+                0 => {
+                    invlpg(s, address);
+                    false
+                }
+                1 | 3 => {
+                    tlb(s, false);
+                    pcid_forget(s, if kind == 1 { Some(pcid) } else { None });
+                    false
+                }
+                _ => true, // [`tlb`]`(s, true)` at the commit, which forgets every PCID
+            }
         }
         system::CPUID => {
             let d = cpu::Dynamic {
@@ -5547,6 +5642,10 @@ fn translate(
                 s.upgrades += 1;
             }
             install(s, va, t.gpa, writable, t.global && s.cpu.cr4 & CR4_PGE != 0);
+            {
+                let c = cache::control();
+                c.pcid[area::pcid::INSTALLS + c.pcid[area::pcid::LAST] as usize] += 1; // PCID stage 1: by the last load's form
+            }
             // Fault-around plan chunk 2: the window's neighbours the guest's leaf already justifies (not for a UC page,
             // shadowed only for its step block).
             if !uncached {

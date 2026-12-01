@@ -182,12 +182,8 @@ pub(super) fn mov_to_cr(s: &mut State, i: &Insn, cr: u8, value: u32) -> Result<(
             }
         }
         2 => s.cpu.cr2 = u64::from(value),
-        3 => {
-            s.cpu.cr3 = u64::from(value);
-            x87::address_space(c.cr3 & !(1 << 63), s.cpu.cr3);
-            s.cpu.stack_traps = 0;
-            tlb(s, false); // a load of the same value too
-        }
+        // A 32-bit source has no reserved bit and no bit 63: always a flushing load ([`load_cr3`], counted by its form).
+        3 => load_cr3(s, u64::from(value), false),
         4 => {
             s.cpu.cr4 = rules::cr4(&c, value).map_err(checked)?;
             if (s.cpu.cr4 ^ c.cr4) & CR4_PAGING != 0 {

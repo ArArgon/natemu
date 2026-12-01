@@ -50,6 +50,15 @@ argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "hackbench"
         "--kernel", "{kernel}", "--initrd", "{bench_image}", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime}",
         "--compile-cache", "off"]
 
+# guest-hackbench-pti: the PTI canary of docs/restructure/pcid-design.md (section 6, risk 3): guest-hackbench on natemu's
+# default guest command line, the kernel's mitigations at their defaults and `pti=on` (natemu presents no RDCL_NO without
+# its speculation barriers, so Linux isolates its page tables anyway): every system call loads CR3 twice, and with PCID
+# presented Linux gives the two copies two PCIDs and stops mapping its own image global.
+[suite.cases.guest-hackbench-pti]
+argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "hackbench-pti", "--emu", "natemu", "--vcpus", "{vcpus}", "--bench", "hackbench",
+        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime}",
+        "--compile-cache", "off", "--mitigations", "on", "--append", "pti=on"]
+
 [suite.cases.guest-locks]
 argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "locks", "--emu", "natemu", "--vcpus", "{vcpus}", "--bench", "locks",
         "--kernel", "{kernel}", "--initrd", "{bench_image}", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime}",
