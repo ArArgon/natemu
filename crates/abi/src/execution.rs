@@ -2206,6 +2206,11 @@ pub mod cache {
         /// ([`Unified::guard_checked`]) at every forward, not only when the store placed the successor in another
         /// region. Appended.
         pub guard_far_test: u64,
+        /// Shadow-cost fix (docs/restructure/shadow-fault-cost.md): the IPA of guest-physical 0 through the guest-RAM alias,
+        /// which the resident sets at start (`tables::init_ram_ipa`) when its AT S1E1R of the alias's RAM spans finds them
+        /// IPA-linear (the host maps the whole backing at one IPA range, and the RAM spans at `ram_offset + gpa`): a RAM
+        /// page's IPA is then this plus its address, with no AT. 0: every page through AT. Appended.
+        pub ram_ipa: u64,
     }
     /// U6 (docs/restructure/u6-locks.md): minimum non-global CR3 loads before a vCPU's low-CR3 period can begin (keeps
     /// bare-metal guard tests deterministic).
