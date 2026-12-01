@@ -104,16 +104,55 @@ bool FexcIsOtherMemoryOp(std::string_view n) {
   for (auto s : names) if (s == n) return true;
   return false;
 }
-// The two name tests above by op number, built once from the op names (FexcRecordOp asks for every IR op it sees, most of which
-// are neither: 39 string compares each).
-struct FexcOpNames { bool nzcv_writer[IR::IROps::OP_LAST + 1]; bool other_memory[IR::IROps::OP_LAST + 1]; };
+// The ops of FexcX87Op's, FexcQuietOp's and FexcTinyCheck's case lists (below), and FexcRunSensitive's test, by op number.
+constexpr bool FexcX87OpCase(IR::IROps Op) {
+  using IR::IROps;
+  switch (Op) {
+  case IROps::OP_VFADD: case IROps::OP_VFSUB: case IROps::OP_VFMUL: case IROps::OP_VFDIV: case IROps::OP_VFSQRT:
+  case IROps::OP_FLOAT_FTOF: case IROps::OP_FLOAT_FROMGPR_S: case IROps::OP_FLOAT_TOGPR_S: case IROps::OP_FLOAT_TOGPR_ZS:
+  case IROps::OP_VECTOR_FTOZS: case IROps::OP_VECTOR_FTOS: case IROps::OP_VECTOR_FTOI: case IROps::OP_FCMP: return true;
+  default: return false;
+  }
+}
+constexpr bool FexcQuietOpCase(IR::IROps Op) {
+  using IR::IROps;
+  return Op == IROps::OP_VFRECP || Op == IROps::OP_VFRSQRT || Op == IROps::OP_VFRECPSCALARINSERT || Op == IROps::OP_VFRSQRTSCALARINSERT;
+}
+constexpr bool FexcTinyOpCase(IR::IROps Op) {   // (the cases of FexcTinyCheck's switch, which returns for any other op)
+  using IR::IROps;
+  switch (Op) {
+  case IROps::OP_VFADD: case IROps::OP_VFSUB: case IROps::OP_VFMUL: case IROps::OP_VFDIV: case IROps::OP_VFADDP: case IROps::OP_VFCADD:
+  case IROps::OP_VFMLA: case IROps::OP_VFMLS: case IROps::OP_VFNMLA: case IROps::OP_VFNMLS:
+  case IROps::OP_VFADDV: case IROps::OP_VFADDSCALARINSERT: case IROps::OP_VFSUBSCALARINSERT: case IROps::OP_VFMULSCALARINSERT:
+  case IROps::OP_VFDIVSCALARINSERT: case IROps::OP_VFMLASCALARINSERT: case IROps::OP_VFMLSSCALARINSERT: case IROps::OP_VFNMLASCALARINSERT:
+  case IROps::OP_VFNMLSSCALARINSERT: case IROps::OP_VFTOFSCALARINSERT: case IROps::OP_FLOAT_FTOF: case IROps::OP_VECTOR_FTOF:
+  case IROps::OP_VFCVTN2: return true;
+  default: return false;
+  }
+}
+bool FexcRunSensitiveName(IR::IROps Op) {
+  const std::string_view Name = IR::GetName(Op);
+  return Op != IR::IROps::OP_FEXCX87SLOT && Op != IR::IROps::OP_FEXCX87MAP &&
+         (FexcPrecision::SimdFPOp(Op) || Name.starts_with("Fexc") || Name.find("RoundingMode") != Name.npos);
+}
+// The tests above by op number, built once (the JIT's per-op hooks ask them of every IR op, most of which none names: the name
+// tests were 39 string compares each, the others a keyed set lookup per op before the op test).
+struct FexcOpNames {
+  bool nzcv_writer[IR::IROps::OP_LAST + 1]; bool other_memory[IR::IROps::OP_LAST + 1];
+  bool x87[IR::IROps::OP_LAST + 1], quiet[IR::IROps::OP_LAST + 1], tiny[IR::IROps::OP_LAST + 1], run_sensitive[IR::IROps::OP_LAST + 1];
+};
 const FexcOpNames& FexcNamesByOp() {
   static const FexcOpNames T = [] {
     FexcOpNames t {};
     for (int i = 0; i <= int(IR::IROps::OP_LAST); ++i) {
-      const std::string_view n = IR::GetName(IR::IROps(i));
+      const auto Op = IR::IROps(i);
+      const std::string_view n = IR::GetName(Op);
       t.nzcv_writer[i] = FexcIsNzcvWriter(n);
       t.other_memory[i] = FexcIsOtherMemoryOp(n);
+      t.x87[i] = FexcX87OpCase(Op);
+      t.quiet[i] = FexcQuietOpCase(Op);
+      t.tiny[i] = FexcTinyOpCase(Op);
+      t.run_sensitive[i] = FexcRunSensitiveName(Op);
     }
     return t;
   }();
@@ -124,9 +163,7 @@ const FexcOpNames& FexcNamesByOp() {
 // I5a: RCPPS/RCPSS/RSQRTPS/RSQRTSS raise no SIMD exception on x86; FEX's exact division would (ZE, PE, IE): FPSR around it.
 bool Arm64JITCore::FexcQuietOp(const IR::IROp_Header* IROp) {
   using IR::IROps;
-  return fexc_slice1 && fexc_fp_quiet.count(Entry + FexcGuest) &&
-         (IROp->Op == IROps::OP_VFRECP || IROp->Op == IROps::OP_VFRSQRT || IROp->Op == IROps::OP_VFRECPSCALARINSERT ||
-          IROp->Op == IROps::OP_VFRSQRTSCALARINSERT);
+  return fexc_slice1 && FexcNamesByOp().quiet[IROp->Op] && fexc_fp_quiet.count(Entry + FexcGuest);   // (FexcQuietOpCase)
 }
 // The same instructions' fixed results (Intel SDM, RCPPS/RSQRTPS; tools/run_approx_special.py): FEX computes 1/x and 1/sqrt(x)
 // exactly, but x86 treats a denormal source as 0.0 of its sign (RCP and RSQRT give the infinity of that sign) and RCP flushes a tiny
@@ -181,15 +218,8 @@ void Arm64JITCore::FexcRoundEnd(IR::RoundMode Mode) {
 // I6: the floating-point ops of an admitted x87 instruction (reduced precision: scalar doubles). Each runs with FPSR cleared
 // (x3 keeps MXCSR's flags) and, when the host gave one, under the x87 FPCR (x2 keeps MXCSR's); after it, its FPSR flags go into
 // pending flags committed at instruction completion (x0, x1 are free between ops). None uses x0..x3 itself (FEX's TMP1..TMP4).
-bool Arm64JITCore::FexcX87Op(const IR::IROp_Header* IROp) {
-  using IR::IROps;
-  if (!fexc_slice1 || !fexc_x87.count(Entry + FexcGuest)) return false;
-  switch (IROp->Op) {
-  case IROps::OP_VFADD: case IROps::OP_VFSUB: case IROps::OP_VFMUL: case IROps::OP_VFDIV: case IROps::OP_VFSQRT:
-  case IROps::OP_FLOAT_FTOF: case IROps::OP_FLOAT_FROMGPR_S: case IROps::OP_FLOAT_TOGPR_S: case IROps::OP_FLOAT_TOGPR_ZS:
-  case IROps::OP_VECTOR_FTOZS: case IROps::OP_VECTOR_FTOS: case IROps::OP_VECTOR_FTOI: case IROps::OP_FCMP: return true;
-  default: return false;
-  }
+bool Arm64JITCore::FexcX87Op(const IR::IROp_Header* IROp) {   // (the ops: FexcX87OpCase)
+  return fexc_slice1 && FexcNamesByOp().x87[IROp->Op] && fexc_x87.count(Entry + FexcGuest);
 }
 // M2 task 4 (fexc_hook.h, "x87 runs"): whether x87 ops run in runs here; the start and the end of a run (x0 and x1 are free
 // before an op). `fexc_x87_run`: what is known at the emit cursor, FEXC_RUN_CLOSED, _OPEN, or (32-bit code, at an IR block's
@@ -556,11 +586,7 @@ static ARMEmitter::ForwardLabel FexcRunEndStub;
 static ARMEmitter::BackwardLabel FexcRunEndBack;
 static bool FexcRunEndUsed = false;
 // Whether `Op`, of an instruction that is no x87 instruction, needs the x87 run closed before it (FexcBeforeOp).
-static bool FexcRunSensitive(IR::IROps Op) {
-  const std::string_view Name = IR::GetName(Op);
-  return Op != IR::IROps::OP_FEXCX87SLOT && Op != IR::IROps::OP_FEXCX87MAP &&
-         (FexcPrecision::SimdFPOp(Op) || Name.starts_with("Fexc") || Name.find("RoundingMode") != Name.npos);
-}
+static bool FexcRunSensitive(IR::IROps Op) { return FexcNamesByOp().run_sensitive[Op]; }   // (FexcRunSensitiveName)
 void Arm64JITCore::FexcHoistPlan() {
   // (Per JIT attempt: the run state of the unit's entry again, and whether its test stands at the top, fexc_hook.h.)
   fexc_x87_run = fexc_x87_run_entry;
@@ -1060,6 +1086,7 @@ void Arm64JITCore::FexcPendingCheck() {
 // conversions; x87: FST m32's narrowing (FST m64's test is the stack pass's, register results have the double's range only).
 void Arm64JITCore::FexcTinyCheck(const IR::IROp_Header* IROp, IR::Ref Node) {
   using IR::IROps;
+  if (!FexcNamesByOp().tiny[IROp->Op]) return;   // (no case of the switch below: FexcTinyOpCase)
   const uint64_t Rip = Entry + FexcGuest;
   const bool X87 = fexc_x87.count(Rip) != 0;
   if (X87 ? !fexc_x87_store.count(Rip) : !fexc_simd_checked.count(Rip)) return;
@@ -1304,6 +1331,13 @@ void Arm64JITCore::FexcRecordOp(const IR::IROp_Header* IROp, IR::Ref Node, uint3
     }
     return;
   }
+  // The switch below records GuestMemOp's ops (its cases) and FexcIsOtherMemoryOp's; any other op only notes an NZCV write (its
+  // default case), before the record is built.
+  const auto& Names = FexcNamesByOp();
+  if (!FexcPrecision::GuestMemOp(IROp->Op) && !Names.other_memory[IROp->Op]) {
+    if (Names.nzcv_writer[IROp->Op] || (fexc_slice1 && IR::ImplicitFlagClobber(IROp->Op))) FexcNzcvWritten = true;
+    return;
+  }
 
   FexcSiteInfo S {};
   S.guest_offset = FexcGuest;
@@ -1439,8 +1473,8 @@ void Arm64JITCore::FexcRecordOp(const IR::IROp_Header* IROp, IR::Ref Node, uint3
   }
   default:
     Record = false;
-    if (FexcNamesByOp().nzcv_writer[IROp->Op] || (fexc_slice1 && IR::ImplicitFlagClobber(IROp->Op))) FexcNzcvWritten = true;
-    if (FexcNamesByOp().other_memory[IROp->Op]) { S.kind = FEXC_SITE_OTHER; Record = true; }
+    if (Names.nzcv_writer[IROp->Op] || (fexc_slice1 && IR::ImplicitFlagClobber(IROp->Op))) FexcNzcvWritten = true;
+    if (Names.other_memory[IROp->Op]) { S.kind = FEXC_SITE_OTHER; Record = true; }
     break;
   }
   if (!Record) return;
@@ -1570,6 +1604,7 @@ ARMEmitter::ForwardLabel* Arm64JITCore::FexcStub(uint8_t Kind, bool Link) {
 // After the node FexcPrecision::Prescan chose (the target's definition, or the instruction's GuestOpcode), check the indirect exit's
 // target: in its register (a static register for jmp/call reg), or at compile time for a materialised constant.
 void Arm64JITCore::FexcCheckTarget(IR::Ref Node) {
+  if (FexcTargetsDone == fexc_target_check.size()) return;   // (every target checked: each node comes once)
   const auto it = fexc_target_check.find(IR->GetID(Node).Value);
   if (it == fexc_target_check.end()) return;
   ++FexcTargetsDone;
@@ -1657,6 +1692,7 @@ void Arm64JITCore::FexcBeforeOp(const IR::IROp_Header* IROp, IR::Ref Node) {
   int64_t Imm = 0;
   uint32_t W = IR::OpSizeToSize(IROp->Size);
   bool Store = false, Pair = false;
+  if (!FexcPrecision::FaultPoint(IROp->Op)) return;   // (the cases below are fault points; the default returns)
   switch (IROp->Op) {
 #define FEXC_MEM(OP, T, ST) \
   case IROps::OP: { const auto Op = IROp->C<IR::T>(); Addr = &Op->Addr; Offset = &Op->Offset; Type = Op->OffsetType; \
