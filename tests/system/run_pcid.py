@@ -660,12 +660,15 @@ def root_swap(n, variant, mutate):
 def global_pages(n, variant, mutate):
     """A global page read under P, its PTE changed and INVLPG under Q, then a no-flush load of P: the new frame (INVLPG
     reaches a global entry under every PCID). `high`: the kernel half's (G in the shared high table); `low`: a
-    lower-half supervisor page with G in P's own table (a global translation in a slot: design 2.7's filter)."""
+    lower-half supervisor page with G in P's own table (a global translation in a slot: design 2.7's filter). `pf`:
+    `low` with the PTE changed under Q and no INVLPG, but a read of the page under Q (which maps nothing there) faults:
+    the #PF invalidates the global translation under every PCID (SDM Vol.3A 4.10.4.1), so P's no-flush load finds the
+    new frame."""
     K = 40
     mem, bodies, checks = [], [], []
     for v in range(n):
         m, p4, q4, p1, q1, h1 = roots(v)
-        if variant == 'low':
+        if variant in ('low', 'pf'):
             m = [(a, b) if a != p1 else (a, qwords({1: FR(v, FAC) | LEAF, 2: FR(v, FAD) | LEAF, 8: FR(v, FG1) | 0x163}))
                  for a, b in m]
             table, index, addr = p1, 8, LG
@@ -676,6 +679,17 @@ def global_pages(n, variant, mutate):
         g = lambda fs, what: c.value(read(addr) + '    mov eax, eax\n', [VAL(v, k) for k in fs], what)
         leaf = lambda f: pte(table, index, FR(v, f) | 0x163)
         l = U.lab('o')
+        if variant == 'pf':
+            r = (f'    mov r12d, 1\n{l}:\n'
+                 + set_cr3(p4 | 1) + g([FG1], 'under P')
+                 + set_cr3(q4 | 2 | NOFLUSH) + leaf(FG2) + c.fault(read(addr), 14, '#PF at the page under Q', error=0)
+                 + set_cr3(p4 | 1 | NOFLUSH) + g([FG2], 'new frame under P after a #PF under Q')
+                 + leaf(FG1) + mov('rax', addr) + '    invlpg [rax]\n'
+                 + f'    inc r12d\n    cmp r12d, {K + 1}\n    jne {l}\n')
+            c.count *= K
+            checks.append(c)
+            bodies.append(program(v, p4, cr4_or(PCIDE | PGE) + r))
+            continue
         r = (f'    mov r12d, 1\n{l}:\n'
              + set_cr3(p4 | 1) + g([FG1], 'under P')
              + set_cr3(q4 | 2 | NOFLUSH) + (g([FG1], 'under Q') if variant == 'high' else '')
@@ -686,7 +700,8 @@ def global_pages(n, variant, mutate):
         c.count *= K
         checks.append(c)
         bodies.append(program(v, p4, cr4_or(PCIDE | PGE) + r))
-    counters = [('k1', 'pcid.switch.drop_global', '>=', K * n)] if variant == 'low' else [('k1', 'pcid.switch.restored', '>=', 0)]
+    counters = ([('k1', 'pcid.switch.drop_global', '>=', K * n)] if variant in ('low', 'pf')
+                else [('k1', 'pcid.switch.restored', '>=', 0)])
     return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters)]
 
 
@@ -1022,6 +1037,35 @@ def kill(n, variant, mutate):
     return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters, env=env, extra=extra)]
 
 
+def capacity(n, variant, mutate):
+    """`cross`: a 704-page pool (eight sub-pools of 66 pages, 52 for tables); for k = 30 to 60, a flushing load of P,
+    reads of k 2 MiB regions (P's PD entries 1-80 onto one PT, PZ), then an 8-byte read across the boundary of two
+    regions not yet shadowed. One k leaves the sub-pool room for the first page's table alone: the second's install
+    empties the slot (the capacity rule), the first page's new shadow with it, and the retry faults where the access
+    did. That is progress (no `no_progress` stop), and the read returns the two pages' bytes."""
+    K0, K1 = 30, 60
+    mem, bodies, checks = [], [], []
+    for v in range(n):
+        m, p4, q4, p1, q1, h1 = roots(v)
+        pz, p2 = TB(v) + 0xE000, p1 - 0x1000
+        m = [(a, qwords({0: p1 | NONLEAF, **{i: pz | NONLEAF for i in range(1, 81)}})) if a == p2 else (a, b) for a, b in m]
+        mem += m + [(pz, qwords({0: FR(v, FAD) | LEAF, 511: FR(v, FAD) | LEAF}))]
+        c = Checks(v, mutate)
+        l = U.lab('c')
+        want = 0x90909090 << 32      # FAD's last dword (0) and its first (the frame's NOPs)
+        cross = ('    lea rdx, [r13 + 2]\n    shl rdx, 21\n' + mov('rax', LOW - 4) + '    add rdx, rax\n    mov rax, [rdx]\n')
+        r = (f'    mov r13d, {K0}\n{l}:\n' + set_cr3(p4 | 1)
+             + f'    mov ecx, 1\n{l}_t:\n    mov rdx, rcx\n    shl rdx, 21\n' + mov('rax', LOW + 0x100)
+             + f'    add rdx, rax\n    mov eax, [rdx]\n    inc ecx\n    cmp ecx, r13d\n    jbe {l}_t\n'
+             + c.value(cross, [want], 'the read across two new regions')
+             + f'    inc r13d\n    cmp r13d, {K1 + 1}\n    jne {l}\n')
+        c.count *= K1 - K0 + 1
+        checks.append(c)
+        bodies.append(program(v, p4, cr4_or(PCIDE) + r))
+    counters = [('k1', 'pcid.switch.capacity', '>=', n)]
+    return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters,
+                 extra=['--shadow-pool-pages', '704'])]
+
 XU = HIGH + 0x6000                              # pcid-smc `user-upper`: an upper-half user page onto the frame
 
 
@@ -1058,12 +1102,12 @@ def smc_user_upper(n, mutate):
 
 CASES = {'pcid-arch': ('base', 'user', 'interp-pg', 'interp-cr3', 'interp-nolma'), 'pcid-flush': ('base', 'user'),
          'pcid-invpcid': ('base',), 'pcid-pcide': ('base',), 'pcid-controls': ('base',),
-         'pcid-recycle': ('base', 'pool'), 'pcid-root-swap': ('base',), 'pcid-global': ('high', 'low'),
+         'pcid-recycle': ('base', 'pool'), 'pcid-root-swap': ('base',), 'pcid-global': ('high', 'low', 'pf'),
          'pcid-nonglobal-kept': ('base', 'reset'), 'pcid-smc': ('base', 'peer', 'kept', 'user-upper'),
-         'pcid-smp': ('shared', 'swap'), 'pcid-compat': ('base',), 'pcid-kill': ('base', 'global', 'global-capacity', 'arena')}
+         'pcid-smp': ('shared', 'swap'), 'pcid-compat': ('base',), 'pcid-kill': ('base', 'global', 'global-capacity', 'arena'), 'pcid-capacity': ('cross',)}
 BUILD = {'pcid-arch': arch, 'pcid-flush': flush, 'pcid-invpcid': invpcid_case, 'pcid-pcide': pcide, 'pcid-controls': controls,
          'pcid-recycle': recycle, 'pcid-root-swap': root_swap, 'pcid-global': global_pages, 'pcid-nonglobal-kept': nonglobal_kept,
-         'pcid-smc': smc, 'pcid-smp': smp_case, 'pcid-compat': compat, 'pcid-kill': kill}
+         'pcid-smc': smc, 'pcid-smp': smp_case, 'pcid-compat': compat, 'pcid-kill': kill, 'pcid-capacity': capacity}
 
 
 def run_one(a, case, n, block, r):

@@ -1754,6 +1754,30 @@ mod tests {
         assert!(!matches!(s.switch(5, true), Switch::Kept { .. } | Switch::Restored { .. }));
     }
 
+    /// Small limits (tests only): a list of 2 overflows at the third non-global kept-half shadow, and a sub-pool of
+    /// SUBPOOL_MIN pages holds its save pages and 16 tables; both survive resets.
+    #[test]
+    fn small_limits_shorten_the_list_and_the_sub_pools() {
+        let mut m = window();
+        let mut s = slotted(&mut m, 4);
+        s.set_limits(2, SUBPOOL_MIN);
+        assert_eq!(s.sub_pool(1), (SUBPOOL_MIN, SUBPOOL_MIN));
+        for i in 0..2 {
+            s.map(HIGH_BASE + 4096 * i, T2, false).unwrap();
+        }
+        assert_eq!(s.get(STATE_OFFSET, NOT_ALL_GLOBAL), 0);
+        s.map(HIGH_BASE + 8192, T2, false).unwrap();
+        assert_eq!(s.get(STATE_OFFSET, NOT_ALL_GLOBAL), 1);
+        s.reset(0);
+        assert_eq!(s.sub_pool(1), (SUBPOOL_MIN, SUBPOOL_MIN), "a reset keeps the limits");
+        // Lower-half regions, one leaf table each (and the first's two upper levels): the sub-pool's 16 tables run out.
+        let mut regions = 0;
+        while s.map(0x4000_0000 + regions * 0x20_0000, T1, true).is_ok() {
+            regions += 1;
+        }
+        assert_eq!(regions, 16 - 2);
+    }
+
     /// K slots: a no-flush load of a PCID a slot holds finds its tables (current or restored), another PCID never sees
     /// them, a load without bit 63 empties the PCID's slot, and every switch invalidates the ASIDs after its stores.
     #[test]
@@ -1848,7 +1872,7 @@ mod tests {
         assert_ne!(s.drop_pcid(1), 0);
         assert!(matches!(s.switch(1, true), Switch::New { .. }));
         assert_eq!(s.descriptor(USER_VA), 0);
-        assert_eq!(s.drop_others().count_ones(), 2); // PCIDs 2 and 3
+        assert_eq!(s.drop_others().count_ones(), 3); // PCIDs 0 (the start-up slot, labelled with CR3 0), 2 and 3
         s.switch(2, true);
         assert_eq!(s.descriptor(USER_VA), 0);
         // A global user page in PCID 2's slot: an INVLPG of its region under PCID 3 drops every other slot.
@@ -1861,7 +1885,7 @@ mod tests {
         assert_eq!(s.descriptor(USER_VA), 0);
         s.map(USER_VA, T1, true).unwrap();
         s.switch(4, true);
-        s.reset(0);
+        s.reset(4);
         assert!(matches!(s.switch(2, true), Switch::New { evicted: false, .. }));
         assert_eq!(s.descriptor(USER_VA), 0);
     }
@@ -1908,13 +1932,13 @@ mod tests {
         assert_eq!(s.descriptor(USER_VA), T1 | LEAF);
     }
 
-    /// A reset keeps the current slot's PCID: the next no-flush load of it keeps the (refilled) tables.
+    /// A reset labelled with the current PCID: the next no-flush load of it keeps the (refilled) tables.
     #[test]
     fn a_reset_keeps_the_current_pcid() {
         let mut m = window();
         let mut s = slotted(&mut m, 8);
         s.switch(1, false);
-        s.reset(0);
+        s.reset(1);
         s.map(USER_VA, T1, true).unwrap();
         assert_eq!(s.switch(1, true), Switch::Kept { slot: s.current_slot() });
         assert_eq!(s.descriptor(USER_VA), T1 | LEAF);

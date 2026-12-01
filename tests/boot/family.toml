@@ -50,6 +50,13 @@ argv = ["tests/boot/run_boot_smoke.py", "--only", "startup", "--host", "{natemu_
         "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
+# The `startup` boots (2 vCPUs) under PCID check mode and small limits (tests/system's `pcid-*-check`).
+[suite.cases."boot-startup-pcid-check"]
+argv = ["tests/boot/run_boot_smoke.py", "--only", "startup", "--vcpus", "2", "--host", "{natemu_host}", "--runtime", "{natemu_runtime}",
+        "--fexc", "{fexc}", "--out", "{out}"]
+env = { NATEMU_PCID_CHECK = "on", NATEMU_PCID_LIST_MAX = "4", NATEMU_PCID_SUBPOOL = "40", NATEMU_PCID_SLOTS = "4" }
+needs = { cores = 2, perf = true }
+
 # The shadow pool's full reset on an SMP Linux boot: the `startup` boots with a pool of 285 pages (the least a launch may
 # set; the default 16,384 never fills), with tests/boot/sparse_static.asm run by the script to fill it: each boot also needs
 # its read-back right and evictions on some vCPU.

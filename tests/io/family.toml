@@ -26,6 +26,13 @@ argv = ["tests/io/run_io_coverage.py", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 smoke = true
 
+# io-coverage under PCID check mode and small limits (tests/system's `pcid-*-check`): a Linux guest forking busybox
+# shells on 2 vCPUs, every kept or restored shadow slot compared with the guest's tables.
+[suite.cases."io-coverage-pcid-check"]
+argv = ["tests/io/run_io_coverage.py", "--fexc", "{fexc}", "--out", "{out}"]
+env = { NATEMU_PCID_CHECK = "on", NATEMU_PCID_LIST_MAX = "4", NATEMU_PCID_SUBPOOL = "40", NATEMU_PCID_SLOTS = "4" }
+needs = { perf = true }
+
 [suite.cases."io-coverage-pci"]
 argv = ["tests/io/run_io_coverage.py", "--transport", "pci", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }

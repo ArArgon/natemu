@@ -217,6 +217,13 @@ argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "hackbench-
         "--kernel", "{kernel}", "--initrd", "{bench_image}", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_perf}",
         "--compile-cache", "off", "--perf-log"]
 
+# guest-hackbench-pti-profile: guest-hackbench-pti (the kernel's default mitigations and `pti=on`, 1 vCPU) with the `perf`
+# resident and its timing log: where a page-table-isolated system call's time goes (two CR3 loads each).
+[suite.cases.guest-hackbench-pti-profile]
+argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "hackbench-pti-profile", "--emu", "natemu", "--vcpus", "1", "--bench", "hackbench",
+        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_perf}",
+        "--compile-cache", "off", "--perf-log", "--mitigations", "on", "--append", "pti=on", "--cap", "3000"]
+
 [suite.cases.guest-mem-profile]
 argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "mem-profile", "--emu", "natemu", "--vcpus", "1", "--bench", "mem",
         "--kernel", "{kernel}", "--initrd", "{bench_image}", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_perf}",

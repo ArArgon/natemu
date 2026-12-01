@@ -856,6 +856,62 @@ needs = { cores = 2, perf = true }
 argv = ["tests/system/run_pcid.py", "--case", "pcid-kill", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
+# pcid-capacity (run_pcid.py `capacity`): a 2 MiB-crossing read whose second page empties the slot for capacity after
+# its first page's install: progress, not a no_progress stop.
+[suite.cases."pcid-capacity"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-capacity", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
+
+[suite.cases."pcid-capacity-mutated"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-capacity", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
+
 [suite.cases."pcid-kill-one-slot"]
 argv = ["tests/system/run_pcid.py", "--case", "pcid-kill", "--variant", "base", "--slots", "1", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
+
+# PCID check mode (crates/runtime/src/execution.rs `pcid_check_slot`): the PCID cases that keep translations Linux-like
+# (every change that removes one is flushed) with NATEMU_PCID_CHECK=on and small limits (a kept-half list of 4, sub-pools of
+# 40 pages, 4 slots), so that the list overflow, the capacity empty and the eviction paths run all the time and every
+# kept or restored slot is compared with a walk of the guest's tables, its label with the PCID, its epochs with their last
+# values. Their counters are the default limits' (not checked here).
+
+[suite.cases."pcid-flush-check"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-flush", "--slots", "4", "--fexc", "{fexc}", "--out", "{out}"]
+env = { NATEMU_PCID_CHECK = "on", NATEMU_PCID_LIST_MAX = "4", NATEMU_PCID_SUBPOOL = "40", NATEMU_PCID_SLOTS = "4" }
+needs = { cores = 2, perf = true }
+
+[suite.cases."pcid-invpcid-check"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-invpcid", "--slots", "4", "--fexc", "{fexc}", "--out", "{out}"]
+env = { NATEMU_PCID_CHECK = "on", NATEMU_PCID_LIST_MAX = "4", NATEMU_PCID_SUBPOOL = "40", NATEMU_PCID_SLOTS = "4" }
+needs = { cores = 2, perf = true }
+
+[suite.cases."pcid-recycle-check"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-recycle", "--slots", "4", "--fexc", "{fexc}", "--out", "{out}"]
+env = { NATEMU_PCID_CHECK = "on", NATEMU_PCID_LIST_MAX = "4", NATEMU_PCID_SUBPOOL = "40", NATEMU_PCID_SLOTS = "4" }
+needs = { cores = 2, perf = true }
+
+[suite.cases."pcid-global-check"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-global", "--slots", "4", "--fexc", "{fexc}", "--out", "{out}"]
+env = { NATEMU_PCID_CHECK = "on", NATEMU_PCID_LIST_MAX = "4", NATEMU_PCID_SUBPOOL = "40", NATEMU_PCID_SLOTS = "4" }
+needs = { cores = 2, perf = true }
+
+[suite.cases."pcid-nonglobal-kept-check"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-nonglobal-kept", "--slots", "4", "--fexc", "{fexc}", "--out", "{out}"]
+env = { NATEMU_PCID_CHECK = "on", NATEMU_PCID_LIST_MAX = "4", NATEMU_PCID_SUBPOOL = "40", NATEMU_PCID_SLOTS = "4" }
+needs = { cores = 2, perf = true }
+
+[suite.cases."pcid-smc-check"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-smc", "--slots", "4", "--fexc", "{fexc}", "--out", "{out}"]
+env = { NATEMU_PCID_CHECK = "on", NATEMU_PCID_LIST_MAX = "4", NATEMU_PCID_SUBPOOL = "40", NATEMU_PCID_SLOTS = "4" }
+needs = { cores = 2, perf = true }
+
+[suite.cases."pcid-smp-check"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-smp", "--slots", "4", "--fexc", "{fexc}", "--out", "{out}"]
+env = { NATEMU_PCID_CHECK = "on", NATEMU_PCID_LIST_MAX = "4", NATEMU_PCID_SUBPOOL = "40", NATEMU_PCID_SLOTS = "4" }
+needs = { cores = 2, perf = true }
+
+[suite.cases."pcid-kill-check"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-kill", "--slots", "4", "--fexc", "{fexc}", "--out", "{out}"]
+env = { NATEMU_PCID_CHECK = "on", NATEMU_PCID_LIST_MAX = "4", NATEMU_PCID_SUBPOOL = "40", NATEMU_PCID_SLOTS = "4" }
 needs = { cores = 2, perf = true }

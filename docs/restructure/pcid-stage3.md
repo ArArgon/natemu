@@ -105,6 +105,32 @@ Debug case `speedometer-profile`: base origin/batch4 23492b61, stage 2 66941224,
 falls 6.05 vCPU-s (4.1%) from stage 2 and 14.6 (9.5%) from the base. `shadow` + `abort` at 9.89 is within stage 2's
 two boots (9.95 and 9.15).
 
+## The wrong-PCID bug of stage 2, and check mode
+
+`--tier smoke` at the stage 3 tip failed `io-coverage`: a busybox `sha256sum` segfaulted at `ip 0` in every run on the
+M2 Max, at stage 2's tip (66941224) too, never at the base. A debug check (an experiment: each restored shadow compared
+with a walk of the guest's tables) and an event ring found it: a CR3 load that resets every shadow (the kept half's list
+of non-global shadows overflowed) left the emptied current slot labelled with the outgoing PCID, so the outgoing PCID's
+next no-flush load kept the incoming one's shadows: one process read another's frames. Fixed in 1ee9923c (case
+`pcid-nonglobal-kept reset`, mutation `reset-load-keeps-label`), and made structural after the second review (below):
+`Space::reset` takes the current PCID, every caller passes it, so after every reset the current slot's label is the
+current PCID.
+
+**Check mode** (`NATEMU_PCID_CHECK=on`, tests only, off by default and free when off): at every load that keeps or
+restores a slot, each of its shadows of a guest-RAM page and each restored user code-TLB entry is compared with a
+read-only walk of the guest's tables under the loaded CR3 (frame, writability, presence); after every load the current
+slot's label must be the loaded PCID and no writer epoch may have fallen; a failure is stop `pcid_check` (89), its
+record naming the page, what the slot held and the kind. A difference counts only when the slot's next check finds it
+again: the first check found a legitimate one in io-coverage, a fork on another vCPU that had write-protected the shared
+tables and not yet sent its shootdown to the vCPU just loading them. Experiments on the M2 Max with the fix reverted in
+`Space::reset` (labels kept): io-coverage stopped `pcid_check` kind 5 (the label); with lower-half INVLPGs skipped: kind 3
+on io-coverage's shells. The fixed tip runs `io-coverage` and every pcid case clean under check mode.
+
+**Small limits** (tests only): `NATEMU_PCID_LIST_MAX` (the kept half's list, 1 to 64), `NATEMU_PCID_SUBPOOL` (pages
+a sub-pool, from 30), with `NATEMU_PCID_SLOTS`. The gate runs check mode with a list of 4, sub-pools of 40 pages and 4
+slots in `tests/system` `pcid-{flush,invpcid,recycle,global,nonglobal-kept,smc,smp,kill}-check`, `tests/io`
+`io-coverage-pcid-check` and `tests/boot` `boot-startup-pcid-check` (about 4 minutes together on the M2 Max).
+
 ## A/B
 
 (Below, once measured.)
@@ -118,6 +144,18 @@ two boots (9.95 and 9.15).
   (`stale`: 184 of 51,354 on Speedometer).
 
 ## Review
+
+A second independent review of the whole PCID diff (23492b61..1ee9923c) found, all fixed after 1ee9923c: the listed
+loop's corrupt-link reset in `Space::switch` had the same missing label (now through the labelled reset); a capacity
+empty between a 2 MiB-crossing access's two pages could end in a `no_progress` stop (the record of the last retry is
+cleared when a reset or a capacity empty fell inside the access; case `pcid-capacity cross`, mutation
+`capacity-cross-no-progress`); INIT's reset kept a stale label (labelled resets; unit tests); a CPL 3 ROM shadow in the
+upper half did not mark its space's filter. Mutations added: `pf-globals-ignored` (case `pcid-global pf`: a #PF under
+another PCID ends a global translation) and the label one above. Removing `retry_capacity`'s `writers_dropped` is not
+added: the stale entries it leaves only over-approximate (an extra unmap, or a waiting slot dropped), which no oracle can
+see.
+
+The first review, of stage 3a:
 
 An independent review of 66941224..bbf91f02 (December 1) found one substantive point: a capacity empty (or full reset)
 of the current slot cleared its global filter while the code TLB kept an entry filled through a global leaf, so an

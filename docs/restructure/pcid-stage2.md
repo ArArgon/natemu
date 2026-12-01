@@ -141,4 +141,10 @@ root stores and the ASID invalidation, which removes any conflicting entry befor
 `Space::switch`; `pcid-smp` and `pcid-compat` were added (mutations `writer-elsewhere-ignored-smp`,
 `compat-not-unlinked`, `globals-not-saved`); the one-slot cases run the stage 1 oracles at `NATEMU_PCID_SLOTS=1`.
 
+A defect both reviews missed, found by `--tier smoke` at stage 3 (`io-coverage`): a load that resets every shadow left
+the current slot labelled with the outgoing PCID, so another process's shadows came back at that PCID's next no-flush
+load (fixed in 1ee9923c, then by labelled resets; check mode added to catch the class:
+[pcid-stage3.md](pcid-stage3.md#the-wrong-pcid-bug-of-stage-2-and-check-mode)). The profile and A/B above are of the
+defective build; stage 3's page has them again at the fixed tip.
+
 Stage 3 (the code side per slot) continues on this branch: [pcid-stage3.md](pcid-stage3.md).
