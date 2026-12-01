@@ -267,7 +267,9 @@ def perf_summary(text: str) -> dict | None:
     split = {k: {'ns': ns, 'of_host': round(ns / hb, 4) if hb else None} for k, ns in parts_h.items()}
     split['unaccounted'] = {'ns': hb - sum(parts_h.values()), 'of_host': round((hb - sum(parts_h.values())) / hb, 4) if hb else None}
     loads = counters['k1.cr3_loads'] + counters['k1.global_flushes']
+    study = [v['k1']['pcid_study'] for v in vcpus if v.get('k1', {}).get('pcid_study')]
     return {'vcpus': len(vcpus), 'cpu_ns': cpu, 'halted_ns': halted[0], 'buckets': shares,
+            **({'pcid_study': [sum(c) for c in zip(*study)]} if study else {}),
             'host': {k: {'ns': ns, 'count': n} for k, (ns, n) in host.items()}, 'host_split': split,
             'translate': {'ns': host.get('translate', [0, 0])[0], 'count': host.get('translate', [0, 0])[1],
                           'parts_ns': dict(sorted(parts.items(), key=lambda kv: -kv[1])),

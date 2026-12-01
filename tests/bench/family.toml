@@ -679,6 +679,14 @@ argv = ["python3", "tests/bench/run_speedometer.py", "run", "--emu", "natemu", "
         "--out", "{out}", "--name", "speedometer-profile", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_perf}",
         "--perf-log", "--boots", "1"]
 
+# speedometer-pcid-study: speedometer-profile with the `pcid-study` resident ({runtime_pcid}, docs/restructure/pcid-stage0.md):
+# per CR3 load, the shadow misses and revalidations that re-created what the address space held before the load, in the
+# timing log's k1.pcid_study counters. A measurement build: its buckets are perturbed and decide nothing.
+[suite.cases.speedometer-pcid-study]
+argv = ["python3", "tests/bench/run_speedometer.py", "run", "--emu", "natemu", "--kernel", "{kernel}", "--inputs", "{speedometer_inputs}",
+        "--out", "{out}", "--name", "speedometer-pcid-study", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_pcid}",
+        "--perf-log", "--boots", "1"]
+
 [suite.cases.speedometer-profile-warm]
 argv = ["python3", "tests/bench/run_speedometer.py", "run", "--emu", "natemu", "--kernel", "{kernel}", "--inputs", "{speedometer_inputs}",
         "--out", "{out}", "--name", "speedometer-profile-warm", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_perf}",

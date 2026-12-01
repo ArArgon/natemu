@@ -13,6 +13,7 @@ when a case of the suite uses it (and then prepared before the run starts):
     {runtime_profile}   the resident built with its `perf` and `profile` features (artifacts.profile_runtime), for
                         sampling cases (the EL0 sampler: `--sample-us`)
                         (both at the revision of a TESTKIT_BENCH_AT round, as its host and fexc: artifacts.runtime_at)
+    {runtime_pcid}      the resident built with its `pcid-study` feature (artifacts.pcid_runtime), for the PCID study case
     {sample_us}         the sampling cases' interval in us: SAMPLE_US, or TESTKIT_SAMPLE_US for one run
     {natemu_entry}      this checkout's natemu build folder, laid out like cargo's target folder (artifacts.natemu)
     {natemu_baseline}   the same for the case's `baseline` revision (artifacts.natemu_at)
@@ -189,6 +190,7 @@ class Bench:
             if _uses(spec, 'bench_image'): reqs.append(Requirement('artifact', 'bench-image'))
             if _uses(spec, 'runtime_perf'): reqs.append(Requirement('artifact', 'perf-runtime'))
             if _uses(spec, 'runtime_profile'): reqs.append(Requirement('artifact', 'profile-runtime'))
+            if _uses(spec, 'runtime_pcid'): reqs.append(Requirement('artifact', 'pcid-runtime'))
             if _uses(spec, 'natemu_baseline'): reqs.append(Requirement('natemu-at', spec['baseline']))
             reqs += [Requirement('input', n) for p, n in INPUTS.items() if _uses(spec, p)]
             if _uses(spec, 'qemu_img') or _uses(spec, 'qemu_system'): reqs.append(Requirement('artifact', 'qemu-system'))
@@ -213,6 +215,7 @@ class Bench:
         if _uses(spec, 'runtime_perf'): vals['runtime_perf'] = artifacts.runtime_at(rev, 'perf-runtime') if rev else artifacts.perf_runtime()
         if _uses(spec, 'runtime_profile'):
             vals['runtime_profile'] = artifacts.runtime_at(rev, 'profile-runtime') if rev else artifacts.profile_runtime()
+        if _uses(spec, 'runtime_pcid'): vals['runtime_pcid'] = artifacts.pcid_runtime()
         if _uses(spec, 'natemu_baseline'): vals['natemu_baseline'] = artifacts.natemu_at(spec['baseline']).entry
         if _uses(spec, 'qemu_system'): vals['qemu_system'] = artifacts.qemu_system() / 'qemu-system-x86_64'
         if _uses(spec, 'qemu_img'): vals['qemu_img'] = artifacts.qemu_system() / 'qemu-img'

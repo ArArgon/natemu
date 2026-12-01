@@ -159,6 +159,26 @@ def profile_runtime() -> pathlib.Path:
     return f
 
 
+def pcid_runtime() -> pathlib.Path:
+    """The resident built with its `pcid-study` feature (which implies `perf`; crates/runtime/src/study.rs: models the TLB a
+    PCID guest would keep across CR3 loads and counts the shadow misses that were refills, docs/restructure/pcid-design.md
+    stage 0): a study run passes it as `--runtime` with a performance log. A measurement build, never a timing one."""
+    if p := _pinned('pcid-runtime'): return pathlib.Path(p)
+    k = source_key(NATEMU_SOURCES, 'natemu-pcid-runtime-v1')
+    root = paths.repo_root()
+    rel = 'aarch64-unknown-none/release/natemu-runtime'
+
+    def build(out: pathlib.Path):
+        target = paths.cache_root() / 'build-tmp' / ('target-' + hashlib.sha256(str(root).encode()).hexdigest()[:12] + '-pcid')
+        _run(CARGO + ['-p', 'natemu-runtime', '--target', 'aarch64-unknown-none', '--features', 'pcid-study'], cwd=root,
+             env=dict(os.environ, CARGO_TARGET_DIR=str(target)))
+        cache.clone(target / rel, out / 'natemu-runtime')
+
+    f = cache.get_or_build('natemu-pcid-runtime', k, build) / 'natemu-runtime'
+    pin_for_run('pcid-runtime', str(f))
+    return f
+
+
 def natemu_at(rev: str) -> Natemu:
     """natemu as committed at `rev` (an older build to compare with: the M1 performance check's baseline). The same three
     binaries as natemu(), built by the same cargo commands and toolchain pin and signed the same way, from `git archive
@@ -612,7 +632,8 @@ RESOLVERS = {'natemu': lambda: [natemu().entry], 'fexc': lambda: [fexc()], 'next
              'qemu-user': lambda: [qemu_user()], 'bench-image': lambda: [bench_image()],
              'qemu-system': lambda: [qemu_system()], 'fex-asm': lambda: [fex_asm()],
              'perf-runtime': lambda: [perf_runtime()], 'qemu-plugins': lambda: [qemu_plugins()],
-             'census-plugin': lambda: [census_plugin()], 'profile-runtime': lambda: [profile_runtime()]}
+             'census-plugin': lambda: [census_plugin()], 'profile-runtime': lambda: [profile_runtime()],
+             'pcid-runtime': lambda: [pcid_runtime()]}
 
 
 def resolve(name: str) -> list[pathlib.Path]:
