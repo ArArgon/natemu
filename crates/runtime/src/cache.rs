@@ -3059,7 +3059,11 @@ fn forward(stub: u64, live: &Block) {
         return;
     }
     const NOP: u32 = 0xd503_201f;
-    let made = word(stub) == NOP && crate::cache_s1::branch_in_reach(stub, to).is_some_and(|b| patch(stub, NOP, b));
+    let Some(b) = crate::cache_s1::branch_in_reach(stub, to) else {
+        control().unified.forward_none[4] += 1;
+        return;
+    };
+    let made = word(stub) == NOP && patch(stub, NOP, b);
     let u = &mut control().unified;
     if made {
         u.guard_forwards += 1;
