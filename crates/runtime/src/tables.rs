@@ -28,6 +28,26 @@ impl Maintenance for Tlb {
     fn publish(&mut self) {
         unsafe { asm!("dsb ishst") }
     }
+    /// Shadow-cost experiment: DC ZVA by the block size DCZID_EL0 gives (64 bytes on Apple silicon), unless DC ZVA is
+    /// prohibited (DZP) or the block is outside 16..=2048 bytes: then the default stores. The window is Normal write-back
+    /// memory, so DC ZVA zeroes it like stores; the `dsb ishst` of the publish that links the table completes both alike.
+    fn zero_table(&mut self, page: *mut u64) {
+        let dczid: u64;
+        unsafe { asm!("mrs {0}, dczid_el0", out(reg) dczid, options(nomem, nostack)) };
+        let block = 4usize << (dczid & 15);
+        if dczid & 16 != 0 || !(16..=2048).contains(&block) {
+            for index in 0..512 {
+                unsafe { page.add(index).write_volatile(0) }
+            }
+            return;
+        }
+        let mut at = page as usize;
+        let end = at + 4096;
+        while at < end {
+            unsafe { asm!("dc zva, {0}", in(reg) at, options(nostack, preserves_flags)) };
+            at += block;
+        }
+    }
     fn invalidate(&mut self, va: u64) {
         // TLBI VAE1 takes VA[55:12] and the ASID. M2 checkpoint C: a user shadow below 4 GiB is also reached through the
         // compat root (the same leaf entry, `shadow::COMPAT_L1`), under its ASID.

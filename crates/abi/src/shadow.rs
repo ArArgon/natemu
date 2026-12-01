@@ -159,6 +159,13 @@ pub trait Maintenance {
     fn invalidate(&mut self, va: u64);
     /// The same for every translation of both of the owner's spaces.
     fn invalidate_all(&mut self);
+    /// Zeroes the 4 KiB table page at `page` (page-aligned, not yet linked: no walker reaches it). By default 512 volatile
+    /// 8-byte stores; the resident uses DC ZVA (shadow-cost experiment).
+    fn zero_table(&mut self, page: *mut u64) {
+        for index in 0..512 {
+            unsafe { page.add(index).write_volatile(0) }
+        }
+    }
     /// [`Maintenance::invalidate`] of the pages of the 2 MiB region at `base` whose bits `pages` holds (bit `i` of word
     /// `i / 64`: page `base + 4096 i`), as one: complete prior table stores once, invalidate each page, complete the
     /// invalidations once, then ISB (fault-around plan chunk 2: an INVLPG's region drop no longer pays a full barrier
@@ -257,9 +264,7 @@ impl<M: Maintenance> Space<M> {
             true => (POOL_OFFSET + (self.pool_pages - 1 - top) * 4096, TOP, top),
             false => (POOL_OFFSET + bottom * 4096, BOTTOM, bottom),
         };
-        for index in 0..512 {
-            self.set(table, index, 0);
-        }
+        self.tlb.zero_table(self.slot(table, 0));
         self.set(STATE_OFFSET, end, used as u64 + 1);
         Ok(table)
     }
