@@ -60,6 +60,19 @@ argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "hackbench-
         "--kernel", "{kernel}", "--initrd", "{bench_image}", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime}",
         "--compile-cache", "off", "--mitigations", "on", "--append", "pti=on", "--cap", "1800"]
 
+# guest-build-pti, guest-mem-pti: guest-build and guest-mem as guest-hackbench-pti runs guest-hackbench (the kernel's
+# default mitigations and `pti=on`): what page-table isolation costs a compile and a memory benchmark beside their
+# mitigations=off twins (docs/benchmarks.md, "CPU vulnerability mitigations").
+[suite.cases.guest-build-pti]
+argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "build-pti", "--emu", "natemu", "--vcpus", "{vcpus}", "--bench", "build",
+        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime}",
+        "--compile-cache", "off", "--mitigations", "on", "--append", "pti=on", "--cap", "1800"]
+
+[suite.cases.guest-mem-pti]
+argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "mem-pti", "--emu", "natemu", "--vcpus", "{vcpus}", "--bench", "mem",
+        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime}",
+        "--compile-cache", "off", "--mitigations", "on", "--append", "pti=on", "--cap", "1800"]
+
 [suite.cases.guest-locks]
 argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "locks", "--emu", "natemu", "--vcpus", "{vcpus}", "--bench", "locks",
         "--kernel", "{kernel}", "--initrd", "{bench_image}", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime}",
@@ -635,6 +648,13 @@ params = { timeout = 1800 }
 [suite.cases.speedometer-natemu]
 argv = ["python3", "tests/bench/run_speedometer.py", "run", "--emu", "natemu", "--kernel", "{kernel}", "--inputs", "{speedometer_inputs}",
         "--out", "{out}", "--name", "speedometer-natemu", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime}"]
+
+# speedometer-natemu-pti: speedometer-natemu with the kernel's default mitigations and `pti=on` (page-table isolation
+# forced on: result.json's vulnerabilities say "Mitigation: PTI" for meltdown), one boot capped at 1500 s.
+[suite.cases.speedometer-natemu-pti]
+argv = ["python3", "tests/bench/run_speedometer.py", "run", "--emu", "natemu", "--kernel", "{kernel}", "--inputs", "{speedometer_inputs}",
+        "--out", "{out}", "--name", "speedometer-natemu-pti", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime}",
+        "--mitigations", "on", "--append", "pti=on", "--boots", "1", "--cap", "1500"]
 
 [suite.cases.speedometer-qemu]
 argv = ["python3", "tests/bench/run_speedometer.py", "run", "--emu", "qemu", "--kernel", "{kernel}", "--inputs", "{speedometer_inputs}",

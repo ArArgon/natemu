@@ -152,6 +152,7 @@ class CompileCache(unittest.TestCase):
     def test_the_mitigations_off_by_default_or_at_the_kernels_defaults_and_the_barriers_through_natemu_set(self):
         self.assertEqual(sp.cmdline('off', 5), 'console=ttyS0 mitigations=off nokaslr rdinit=/sp-init spiter=5')
         self.assertEqual(sp.cmdline('on', 3), 'console=ttyS0 nokaslr rdinit=/sp-init spiter=3')
+        self.assertEqual(sp.cmdline('on', 5, 'pti=on'), 'console=ttyS0 nokaslr rdinit=/sp-init spiter=5 pti=on')
         rc, _, r, _ = self.run_with('off', boots=1)
         cmd = self.cmds[0]
         self.assertIn('mitigations=off', cmd[cmd.index('--cmdline') + 1])

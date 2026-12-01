@@ -692,7 +692,10 @@ def global_pages(n, variant, mutate):
 
 def nonglobal_kept(n, variant, mutate):
     """A non-global kernel-half page, onto frame X1 in P's tables and X2 in Q's (their own high tables): under Q, X2,
-    never P's X1 (the kept half's non-global shadows go at every switch); back under P with bit 63, X1."""
+    never P's X1 (the kept half's non-global shadows go at every switch); back under P with bit 63, X1. `reset`: under
+    Q, 70 more non-global kernel-half pages read (more than the kept half lists, so the next load resets every shadow);
+    then under P with bit 63 (the reset load) D read, and under Q with bit 63 D must be Q's frame: the reset gave the
+    current slot to P's PCID, so Q's load finds no slot of its own."""
     K = 40
     mem, bodies, checks = [], [], []
     for v in range(n):
@@ -701,19 +704,30 @@ def nonglobal_kept(n, variant, mutate):
         g3, g2, g1 = b + 0xb000, b + 0xc000, b + 0xd000      # Q's own high tables (P's: the shared ones, NG added)
         m = [(a, qwords({0: LOW_PDPT | NONLEAF, 1: q4 + 0x1000 | NONLEAF, 511: g3 | NONLEAF})) if a == q4 else
              (a, qwords({3: FR(v, FG1) | 0x163 | GLOBAL, 4: FR(v, FRO) | 0x63})) if a == h1 else (a, bb) for a, bb in m]
-        m += [(g3, qwords({0: g2 | NONLEAF})), (g2, qwords({0: g1 | NONLEAF})), (g1, qwords({4: FR(v, FXD) | 0x63}))]
+        many = {i: FR(v, FXD) | 0x63 for i in range(5, 75)} if variant == 'reset' else {}
+        m += [(g3, qwords({0: g2 | NONLEAF})), (g2, qwords({0: g1 | NONLEAF})), (g1, qwords({4: FR(v, FXD) | 0x63, **many}))]
         mem += m
         c = Checks(v, mutate)
         x = lambda f, what: c.value(read(NG) + '    mov eax, eax\n', [VAL(v, f)], what)
         l = U.lab('n')
-        r = (f'    mov r12d, 1\n{l}:\n'
-             + set_cr3(p4 | 1 | NOFLUSH) + x(FRO, "P's frame")
-             + set_cr3(q4 | 2 | NOFLUSH) + x(FXD, "Q's frame, never P's")
-             + f'    inc r12d\n    cmp r12d, {K + 1}\n    jne {l}\n')
+        if variant == 'reset':
+            d = lambda f, what: c.value(read(D) + '    mov eax, eax\n', [VAL(v, f)], what)
+            r = (f'    mov r12d, 1\n{l}:\n'
+                 + set_cr3(p4 | 1 | NOFLUSH) + d(FAD, "P's D after the reset load")
+                 + set_cr3(q4 | 2 | NOFLUSH) + d(FBD, "Q's D, never P's")
+                 + mov('rsi', NG + 0x1100) + f'    mov ecx, 70\n{l}_t:\n    mov eax, [rsi]\n    add rsi, 0x1000\n'
+                 + f'    dec ecx\n    jnz {l}_t\n'
+                 + f'    inc r12d\n    cmp r12d, {K + 1}\n    jne {l}\n')
+        else:
+            r = (f'    mov r12d, 1\n{l}:\n'
+                 + set_cr3(p4 | 1 | NOFLUSH) + x(FRO, "P's frame")
+                 + set_cr3(q4 | 2 | NOFLUSH) + x(FXD, "Q's frame, never P's")
+                 + f'    inc r12d\n    cmp r12d, {K + 1}\n    jne {l}\n')
         c.count *= K
         checks.append(c)
         bodies.append(program(v, p4, cr4_or(PCIDE | PGE) + r))
-    counters = [('k1', 'pcid.switch.restored', '>=', K * n)]
+    counters = ([('k1', 'pcid.switch.reset', '>=', (K - 1) * n)] if variant == 'reset'
+                else [('k1', 'pcid.switch.restored', '>=', K * n)])
     return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters)]
 
 
@@ -1045,7 +1059,7 @@ def smc_user_upper(n, mutate):
 CASES = {'pcid-arch': ('base', 'user', 'interp-pg', 'interp-cr3', 'interp-nolma'), 'pcid-flush': ('base', 'user'),
          'pcid-invpcid': ('base',), 'pcid-pcide': ('base',), 'pcid-controls': ('base',),
          'pcid-recycle': ('base', 'pool'), 'pcid-root-swap': ('base',), 'pcid-global': ('high', 'low'),
-         'pcid-nonglobal-kept': ('base',), 'pcid-smc': ('base', 'peer', 'kept', 'user-upper'),
+         'pcid-nonglobal-kept': ('base', 'reset'), 'pcid-smc': ('base', 'peer', 'kept', 'user-upper'),
          'pcid-smp': ('shared', 'swap'), 'pcid-compat': ('base',), 'pcid-kill': ('base', 'global', 'global-capacity', 'arena')}
 BUILD = {'pcid-arch': arch, 'pcid-flush': flush, 'pcid-invpcid': invpcid_case, 'pcid-pcide': pcide, 'pcid-controls': controls,
          'pcid-recycle': recycle, 'pcid-root-swap': root_swap, 'pcid-global': global_pages, 'pcid-nonglobal-kept': nonglobal_kept,

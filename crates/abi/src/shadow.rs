@@ -795,7 +795,11 @@ impl<M: Maintenance> Space<M> {
     /// complete first. One slot: every load empties it, as [`Space::reset_cr3`].
     pub fn switch(&mut self, pcid: u64, keep: bool) -> Switch {
         if self.get(STATE_OFFSET, NOT_ALL_GLOBAL) != 0 || !self.upper {
+            // The current slot, emptied, is the incoming PCID's: a reset keeps the current slot's PCID, which here is
+            // the outgoing one's, and a later no-flush load of that PCID would find this slot (the incoming PCID's
+            // shadows) as its own.
             self.reset();
+            self.set_record(self.current_slot(), SLOT_PCID, pcid + 1);
             return Switch::Reset;
         }
         for i in 0..self.get(STATE_OFFSET, LISTED) as usize {
@@ -1649,6 +1653,23 @@ mod tests {
             assert_eq!(s.tlb.0, [ALL]);
             assert_eq!((s.descriptor(USER_VA), s.descriptor(HIGH_BASE) & OUTPUT), (0, T2));
         }
+    }
+
+    /// A load that resets every shadow (the kept half's list overflowed) gives the emptied current slot to the
+    /// incoming PCID: the outgoing PCID's next no-flush load must not find the incoming one's shadows.
+    #[test]
+    fn a_reset_load_gives_the_current_slot_to_the_incoming_pcid() {
+        let mut m = window();
+        let mut s = slotted(&mut m, 4);
+        assert!(matches!(s.switch(2, false), Switch::New { .. }));
+        s.map(USER_VA, T1, true).unwrap();
+        s.set(STATE_OFFSET, NOT_ALL_GLOBAL, 1);
+        assert_eq!(s.switch(1, true), Switch::Reset);
+        s.map(USER_VA, T2, true).unwrap();
+        assert!(matches!(s.switch(2, true), Switch::New { .. }));
+        assert_eq!(s.descriptor(USER_VA), 0, "PCID 2 sees nothing of PCID 1's");
+        assert!(matches!(s.switch(1, true), Switch::Restored { .. }));
+        assert_eq!(s.descriptor(USER_VA), T2 | LEAF);
     }
 
     /// K slots: a no-flush load of a PCID a slot holds finds its tables (current or restored), another PCID never sees

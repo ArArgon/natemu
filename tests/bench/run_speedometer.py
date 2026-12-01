@@ -3,7 +3,7 @@
 reference, KVM on the x86 machine (docs/benchmarks.md, "Web browsing"); speedometer-profile, its debug-tier profile.
 
     tests/bench/run_speedometer.py run --emu natemu|qemu|kvm --kernel BZIMAGE --inputs SPEEDOMETER_INPUTS --out DIR
-        [--boots 3] [--iterations 5] [--vcpus 4] [--ram 4] [--cap 900] [--mitigations off|on]
+        [--boots 3] [--iterations 5] [--vcpus 4] [--ram 4] [--cap 900] [--mitigations off|on] [--append ARGS]
         [--fexc FEXC --natemu NATEMU --runtime RUNTIME [--perf-log] [--sample-us N] [--compile-cache off|warm [--compile-cache-mb 8192]]
          [--natemu-set KEY=VALUE ...]]                                                                 (natemu)
         [--qemu QEMU_SYSTEM]                                                                           (qemu)
@@ -41,6 +41,7 @@ every benchmark boots it) or on (the kernel's defaults, as a desktop boots: spee
 on natemu's speculation barriers with --natemu-set engine.speculation_barriers=true, so natemu advertises RDCL_NO on a
 host with FEAT_CSV3 and the guest leaves PTI off). Either way the init prints the guest's
 /sys/devices/system/cpu/vulnerabilities/* (SP-VULN lines) and /proc/cpuinfo's bugs before SP-BEGIN; result.json holds them.
+--append: more guest kernel arguments (speedometer-natemu-pti: `pti=on`, page-table isolation forced on).
 QEMU: the pinned qemu-system-x86_64, TCG thread=multi, the other guest benchmarks' board and CPU model. kvm: the x86
 machine NATEMU_X86_HOST boots the same kernel and initramfs under KVM, the same CPU model (guest_userland.boots_kvm).
 Exit 0 when every boot finished every iteration; 3 when another VM ran during a boot (contended: not comparable); 1
@@ -71,9 +72,11 @@ HARNESS = HERE / 'speedometer'           # hook.js, serve.py, user.js, policies.
 INIT = 'sp-init'
 
 
-def cmdline(mitigations: str, iterations: int) -> str:
-    """The guest kernel's command line: its mitigations off (`mitigations=off`, the benchmarks') or at its defaults ('on')."""
-    return f'console=ttyS0 {"mitigations=off " if mitigations == "off" else ""}nokaslr rdinit=/{INIT} spiter={iterations}'
+def cmdline(mitigations: str, iterations: int, append: str = '') -> str:
+    """The guest kernel's command line: its mitigations off (`mitigations=off`, the benchmarks') or at its defaults ('on'),
+    then `append`."""
+    return (f'console=ttyS0 {"mitigations=off " if mitigations == "off" else ""}nokaslr rdinit=/{INIT} spiter={iterations}'
+            + (f' {append}' if append else ''))
 
 
 GUEST = r'''#!/bin/sh
@@ -175,7 +178,7 @@ def run(args) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     initrd = args.out / 'initrd.img'
     made = gu.make_initrd(args.inputs, initrd, tail())
-    cmd = cmdline(args.mitigations, args.iterations)
+    cmd = cmdline(args.mitigations, args.iterations, args.append)
     (args.out / 'bench.jsonl').unlink(missing_ok=True)
     boots, filled = [], None
     cache = args.out / 'compile-cache' if args.compile_cache == 'warm' else 'off'
@@ -267,6 +270,7 @@ def main():
                    help="natemu: off (every boot translates from nothing) or warm (an untimed boot fills a persistent cache in OUT that the timed boots reuse)")
     r.add_argument('--compile-cache-mb', type=int, default=8192, help='natemu, warm: the persistent cache\'s cap in MiB')
     r.add_argument('--natemu-set', action='append', default=[], metavar='KEY=VALUE', help='natemu: passed on as --set KEY=VALUE (the bench harness turns the platform devices off with it)')
+    r.add_argument('--append', default='', help='more guest kernel arguments, after the rest (e.g. pti=on)')
     r.add_argument('--mitigations', choices=('off', 'on'), default='off',
                    help="the guest kernel's speculation mitigations: off (mitigations=off, the benchmarks') or on (its defaults, a desktop's)")
     r.add_argument('--qemu', type=Path)

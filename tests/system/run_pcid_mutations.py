@@ -97,6 +97,8 @@ MUTATIONS = {
     'ctlb-globals-not-saved': ([(CACHE, '    crate::tables::mark_globals(c.ctlb_globals);\n', '')], ('pcid-kill', 'global-capacity')),
     'ctlb-restore-ignores-generation': ([(CACHE, '        if !live(entry) {', '        if false {')], ('pcid-kill', 'base')),
     'writer-elsewhere-ignored': ([(CACHE, '        |slot| elsewhere |= 1 << slot,', '        |_| {},')], ('pcid-smc', 'base')),
+    'reset-load-keeps-label': ([(SHADOW, '            self.set_record(self.current_slot(), SLOT_PCID, pcid + 1);\n            return Switch::Reset;', '            return Switch::Reset;')],
+                               ('pcid-nonglobal-kept', 'reset')),
     'reset-current-only': ([(SHADOW, '        for slot in 0..SLOTS_MAX {\n            self.drop_record(slot);\n        }\n', '')], ('pcid-pcide', 'base')),
     'reset-current-only-controls': ([(SHADOW, '        for slot in 0..SLOTS_MAX {\n            self.drop_record(slot);\n        }\n', '')], ('pcid-controls', 'base')),
     'invpcid-type2-not-global': ([(EXEC, '                _ => true, // [`tlb`]`(s, true)`', '                _ => {\n                    tlb(s, false);\n                    false\n                } // [`tlb`]`(s, true)`')],
