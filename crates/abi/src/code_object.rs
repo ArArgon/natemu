@@ -1,7 +1,9 @@
-//! Binary code object written by `tools/fexc --object` (JSON format `natemu-fexc-v2`, object version 3).
+//! Binary code object written by `tools/fexc --object` (JSON format `natemu-fexc-v2`, object version 5; 32-bit code 8).
 //!
 //! Little-endian, fixed-width, no pointers. One file: [`Header`], the FEX block's code bytes (relocation
-//! literal slots zeroed), then the [`Site`], [`PcEntry`] and [`Reloc`] tables at the offsets the header names.
+//! literal slots zeroed), then the [`Site`] and [`Reloc`] tables at the offsets the header names. The PC entries (where each
+//! guest instruction's translation starts) are FEX's own RIP-reconstruction stream in the code's tail, read by
+//! [`pc_entries`]; until version 4 (32-bit: 7) the object repeated them as a table of its own.
 //! Offsets into the code are from the start of the code bytes, which is the start of FEX's block (its 4-byte
 //! header included), the same origin as the JSON. This module only defines the layout; admission (bounds,
 //! sorting, version, feature checks) belongs to the consumer.
@@ -9,10 +11,11 @@
 //! Numeric codes are shared with `tools/fexc/shim/fexc_hook.h`; keep them in sync.
 
 pub const MAGIC: [u8; 8] = *b"NFXOBJ\0\x01";
-pub const VERSION: u32 = 4;
-/// 32-bit objects: 7 is the generic FS/GS operand check (M2 checkpoint C: one [`kind::SEGMENT`] check per instruction under a
+/// 5: no PC table (lazy-exceptions A0: the PC entries are read from FEX's stream, [`pc_entries`]); 4 had one.
+pub const VERSION: u32 = 5;
+/// 32-bit objects: 8 is 7 without the PC table (as [`VERSION`] 5); 7 is the generic FS/GS operand check (M2 checkpoint C: one [`kind::SEGMENT`] check per instruction under a
 /// limited segment, FS/GS tags on access sites); 6 was the per-opcode check.
-pub const COMPAT_VERSION: u32 = 7;
+pub const COMPAT_VERSION: u32 = 8;
 /// "No value" for a u32 offset field.
 pub const NONE32: u32 = u32::MAX;
 pub const NO_REG: u8 = 0xff;
@@ -216,11 +219,6 @@ pub mod end_reason {
     pub const OTHER: u8 = 255;
 }
 
-/// [`PcEntry::cf_inverted`].
-pub const CF_NORMAL: u8 = 0;
-pub const CF_INVERTED: u8 = 1;
-pub const CF_UNKNOWN: u8 = 2;
-
 /// [`Reloc::kind`].
 pub const RELOC_GUEST_RIP_LITERAL: u8 = 1;
 pub const RELOC_NAMED_SYMBOL_LITERAL: u8 = 2;
@@ -259,8 +257,8 @@ pub struct Header {
     pub spill_bytes: u32,
     pub sites_offset: u32,
     pub sites_count: u32,
-    pub pcs_offset: u32,
-    pub pcs_count: u32,
+    /// Zero (until version 4, the PC table's offset and count).
+    pub reserved_pcs: [u32; 2],
     pub relocs_offset: u32,
     pub relocs_count: u32,
     /// Native register numbers of RAX..R15, PF, AF in x86 order (first `sra_count` entries).
@@ -294,7 +292,7 @@ pub struct Site {
     /// Push/pop pairs: the second guest instruction. Split stubs: the native offset of the access site they cover.
     /// Else (a branch-target guard included) [`NONE32`].
     pub guest_offset2: u32,
-    /// Where that guest instruction's translation starts (its PC-table entry).
+    /// Where that guest instruction's translation starts (its PC entry, [`pc_entries`]).
     pub insn_native_offset: u32,
     /// Constant address offset from the base register as it is before the access, read from the emitted instruction
     /// (pre-index writeback: equals `writeback_delta`; post-index: 0; 0 when an index register is used).
@@ -327,13 +325,67 @@ pub struct Site {
     pub located: u8,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One entry of FEX's RIP-reconstruction stream ([`pc_entries`]): the native instruction (an offset from the code start) where
+/// the translation of the guest instruction at `guest_offset` (from the block RIP) begins. FEX's `DebugData.GuestOpcodes` in
+/// emission order: the block entry, every guest instruction, the block end when code follows the last instruction (guest
+/// offset = guest bytes); an instruction with no code has its successor's native offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct PcEntry {
     pub native_offset: u32,
     pub guest_offset: u32,
-    pub cf_inverted: u8,
-    pub reserved: [u8; 3],
+}
+
+/// FEX's `JITCodeTail` (FEXCore `CPUBackend.h`) at the code region's end: its RIP-entry count at +24 and the entries' offset
+/// from the tail at +28.
+pub const TAIL_ENTRY_COUNT: usize = 24;
+pub const TAIL_ENTRY_OFFSET: usize = 28;
+pub const TAIL_BYTES: usize = 40;
+
+/// The PC entries of the code bytes `code` (the object's code, its head word FEX's tail offset `region`), decoded from FEX's
+/// RIP-reconstruction stream (FEXCore `Utils/variable_length_integer.h`, `vl64pair`: per entry the native and guest deltas
+/// from the previous one, from (0, 0)), each passed to `each` in order; returns how many. `Err` for a tail or stream that
+/// does not lie inside `code`, or an offset outside `u32` (entries before the error were passed). Nothing about the entries
+/// is checked here: that is the consumer's admission.
+pub fn pc_entries(code: &[u8], region: u32, mut each: impl FnMut(PcEntry)) -> Result<u32, &'static str> {
+    let region = region as usize;
+    let u32_at = |o: usize| code.get(o..o.checked_add(4)?).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let (Some(count), Some(offset)) = (u32_at(region + TAIL_ENTRY_COUNT), u32_at(region + TAIL_ENTRY_OFFSET)) else {
+        return Err("no tail");
+    };
+    if region + TAIL_BYTES > code.len() || (offset as usize) < TAIL_BYTES {
+        return Err("tail");
+    }
+    let mut at = region + offset as usize;
+    // (At least one byte per entry: a count past the code is refused before anything is reserved for it.)
+    if count as usize > code.len().saturating_sub(at) {
+        return Err("RIP entries past the code");
+    }
+    let (mut native, mut guest) = (0i64, 0i64);
+    for _ in 0..count {
+        let t = *code.get(at).ok_or("RIP entries past the code")?;
+        let bytes = |n: usize| code.get(at + 1..at + 1 + n).ok_or("RIP entries past the code");
+        let (dn, dg, size) = if t >> 7 == 0 {
+            // 8-bit: bits 3:0 the native delta / 4 - 1, bits 6:4 the guest delta - 1.
+            (((i64::from(t) & 15) + 1) << 2, (i64::from(t) >> 4 & 7) + 1, 1)
+        } else if t >> 6 == 2 {
+            // 16-bit: bits 5:0 the guest delta (signed), the next byte the native delta / 4 (signed).
+            (i64::from(bytes(1)?[0] as i8) << 2, i64::from(((t << 2) as i8) >> 2), 2)
+        } else if t >> 5 == 6 {
+            let b = bytes(8)?;
+            (i64::from(i32::from_le_bytes(b[..4].try_into().unwrap())), i64::from(i32::from_le_bytes(b[4..].try_into().unwrap())), 9)
+        } else {
+            let b = bytes(16)?;
+            (i64::from_le_bytes(b[..8].try_into().unwrap()), i64::from_le_bytes(b[8..].try_into().unwrap()), 17)
+        };
+        native = native.checked_add(dn).ok_or("RIP entry out of range")?;
+        guest = guest.checked_add(dg).ok_or("RIP entry out of range")?;
+        let (Ok(native_offset), Ok(guest_offset)) = (u32::try_from(native), u32::try_from(guest)) else {
+            return Err("RIP entry out of range");
+        };
+        each(PcEntry { native_offset, guest_offset });
+        at += size;
+    }
+    Ok(count)
 }
 
 #[repr(C)]
@@ -398,9 +450,31 @@ pub fn completion(site: &Site) -> Option<Completion> {
     (shape && site.rmw == RMW_NONE && operands).then_some(c)
 }
 
+/// One entry's deltas from the previous entry as FEX encodes them (`vl64pair::Encode`, its smallest form), in the first
+/// `.1` bytes of `.0`. (For tests and tools that write a stream; fexc never needs it: FEX writes the stream.)
+pub fn pc_delta_bytes(native: i64, guest: i64) -> ([u8; 17], usize) {
+    let mut b = [0u8; 17];
+    if (4..=64).contains(&native) && native % 4 == 0 && (1..=8).contains(&guest) {
+        b[0] = ((guest - 1) << 4 | ((native - 1) >> 2)) as u8;
+        (b, 1)
+    } else if (-512..=508).contains(&native) && native % 4 == 0 && (-32..=31).contains(&guest) {
+        (b[0], b[1]) = (0x80 | (guest as u8 & 63), (native >> 2) as i8 as u8);
+        (b, 2)
+    } else if let (Ok(n), Ok(g)) = (i32::try_from(native), i32::try_from(guest)) {
+        b[0] = 0xc0;
+        b[1..5].copy_from_slice(&n.to_le_bytes());
+        b[5..9].copy_from_slice(&g.to_le_bytes());
+        (b, 9)
+    } else {
+        b[0] = 0xe0;
+        b[1..9].copy_from_slice(&native.to_le_bytes());
+        b[9..17].copy_from_slice(&guest.to_le_bytes());
+        (b, 17)
+    }
+}
+
 const _: () = assert!(core::mem::size_of::<Header>() == 128);
 const _: () = assert!(core::mem::size_of::<Site>() == 40);
-const _: () = assert!(core::mem::size_of::<PcEntry>() == 12);
 const _: () = assert!(core::mem::size_of::<Reloc>() == 16);
 const _: () = assert!(core::mem::align_of::<Header>() == 8);
 const _: () = assert!(core::mem::align_of::<Site>() == 4);
@@ -408,7 +482,9 @@ const _: () = assert!(core::mem::align_of::<Reloc>() == 8);
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
+    use std::{vec, vec::Vec};
     use core::mem::offset_of;
 
     #[test]
@@ -429,8 +505,7 @@ mod tests {
         assert_eq!(offset_of!(Header, spill_bytes), 60);
         assert_eq!(offset_of!(Header, sites_offset), 64);
         assert_eq!(offset_of!(Header, sites_count), 68);
-        assert_eq!(offset_of!(Header, pcs_offset), 72);
-        assert_eq!(offset_of!(Header, pcs_count), 76);
+        assert_eq!(offset_of!(Header, reserved_pcs), 72);
         assert_eq!(offset_of!(Header, relocs_offset), 80);
         assert_eq!(offset_of!(Header, relocs_count), 84);
         assert_eq!(offset_of!(Header, sra_gpr), 88);
@@ -540,9 +615,6 @@ mod tests {
 
     #[test]
     fn table_entry_layout() {
-        assert_eq!(offset_of!(PcEntry, native_offset), 0);
-        assert_eq!(offset_of!(PcEntry, guest_offset), 4);
-        assert_eq!(offset_of!(PcEntry, cf_inverted), 8);
         assert_eq!(offset_of!(Reloc, offset), 0);
         assert_eq!(offset_of!(Reloc, kind), 4);
         assert_eq!(offset_of!(Reloc, register), 5);
@@ -553,6 +625,50 @@ mod tests {
     #[test]
     fn magic_and_version() {
         assert_eq!(&MAGIC[..6], b"NFXOBJ");
-        assert_eq!(VERSION, 4);
+        assert_eq!(VERSION, 5);
+    }
+
+    fn encode(out: &mut Vec<u8>, dn: i64, dg: i64) {
+        let (b, n) = pc_delta_bytes(dn, dg);
+        out.extend(&b[..n]);
+    }
+
+    #[test]
+    fn rip_stream() {
+        // Every form: 8-bit, 16-bit (a zero and a negative guest delta, a zero native one), 32-bit and 64-bit; the bytes of the
+        // first four as FEX's encoder writes them (vl64pair: 8-bit (dg - 1) << 4 | (dn - 1) >> 2; 16-bit 0b10 << 6 | dg, dn / 4).
+        assert_eq!(pc_delta_bytes(8, 1).0[..1], [0x01]);
+        assert_eq!(pc_delta_bytes(64, 8).0[..1], [0x7f]);
+        assert_eq!(pc_delta_bytes(0, 0).0[..2], [0x80, 0]);
+        assert_eq!(pc_delta_bytes(-8, -2).0[..2], [0xbe, 0xfe]);
+        assert_eq!(pc_delta_bytes(1 << 40, 0).1, 17);
+        let want = [(8u32, 0u32), (12, 3), (12, 3), (300, 3), (296, 40), (296 + 4096, 40 + 100), (296 + 4100, 40 + 101), (296 + 4104, 40 + 99)];
+        let mut stream = Vec::new();
+        let (mut n, mut g) = (0i64, 0i64);
+        for &(a, b) in &want {
+            encode(&mut stream, i64::from(a) - n, i64::from(b) - g);
+            (n, g) = (i64::from(a), i64::from(b));
+        }
+        let mut code = vec![0u8; 16];
+        let mut tail = [0u8; TAIL_BYTES];
+        tail[TAIL_ENTRY_COUNT..][..4].copy_from_slice(&(want.len() as u32).to_le_bytes());
+        tail[TAIL_ENTRY_OFFSET..][..4].copy_from_slice(&(TAIL_BYTES as u32).to_le_bytes());
+        code.extend(tail);
+        code.extend(&stream);
+        let mut got = Vec::new();
+        assert_eq!(pc_entries(&code, 16, |p| got.push((p.native_offset, p.guest_offset))), Ok(want.len() as u32));
+        assert_eq!(got, want);
+        // Truncated anywhere, a count past the code, a tail past it, an entry below 0: refused.
+        for cut in 16 + TAIL_BYTES..code.len() {
+            assert!(pc_entries(&code[..cut], 16, |_| {}).is_err(), "{cut}");
+        }
+        assert!(pc_entries(&code, 20, |_| {}).is_err());
+        let mut big = code.clone();
+        big[16 + TAIL_ENTRY_COUNT..][..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(pc_entries(&big, 16, |_| {}).is_err());
+        let mut neg = code[..16 + TAIL_BYTES].to_vec();
+        neg[16 + TAIL_ENTRY_COUNT] = 1;
+        encode(&mut neg, -4, 0);
+        assert!(pc_entries(&neg, 16, |_| {}).is_err());
     }
 }

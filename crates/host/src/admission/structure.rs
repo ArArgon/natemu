@@ -4634,13 +4634,11 @@ mod tests {
         assert!(e.contains("direct target of the branch"), "{e}");
         // The jmp's PC entry moved to its taken exit's offset (40): its own exit (28) lies in the `inc`'s code, entered by falling through.
         object[at..at + 4].copy_from_slice(&eq_taken.to_le_bytes());
-        let pcs = h.pcs_offset as usize;
-        let last = (0..h.pcs_count as usize).map(|i| pcs + i * size_of::<PcEntry>()).find(|&p| {
-            u32::from_le_bytes(object[p + 4..p + 8].try_into().unwrap()) == 5
+        let object = super::super::with_pc_entries(&object, |pcs| {
+            let last = pcs.iter_mut().find(|p| p.guest_offset == 5).expect("the jmp's PC entry");
+            assert_eq!(last.native_offset, 28);
+            last.native_offset = 40;
         });
-        let last = last.expect("the jmp's PC entry");
-        assert_eq!(u32::from_le_bytes(object[last..last + 4].try_into().unwrap()), 28);
-        object[last..last + 4].copy_from_slice(&40u32.to_le_bytes());
         let e = admit((&object, &source)).expect_err("a fall-through exit of a middle instruction admitted");
         assert!(e.contains("reached by falling through"), "{e}");
     }
@@ -5472,7 +5470,10 @@ mod tests {
         let two = compile("4065ff03c3", &[]);
         admit(&two, true, [true, false]).unwrap();
         let t: Header = super::super::record(&two.1, 0);
-        let first = super::super::record::<PcEntry>(&two.1, t.pcs_offset as usize).native_offset;
+        let code = &two.1[t.code_offset as usize..][..t.code_size as usize];
+        let mut first = None;
+        object::pc_entries(code, t.code_region_end, |p| _ = first.get_or_insert(p.native_offset)).unwrap();
+        let first = first.expect("a PC entry");
         let mut o = two.1.clone();
         o[t.code_offset as usize + first as usize..][..4].copy_from_slice(&(load(frame::FS_BASE)).to_le_bytes());
         refused(admit(&(two.0.clone(), o), true, [true, false]), "base of a limited FS or GS");

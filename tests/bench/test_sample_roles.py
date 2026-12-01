@@ -21,19 +21,26 @@ def reloc(off, kind, reg=0, size=0, value=0):
 
 
 def code_object(words, sites=(), pcs=((4, 0),), relocs=(), sra=SRA, rip=0x40_1000, bits=64):
-    """A code object: header, the code (word 0 its length, as FEX's header word), then the site, PC and relocation tables."""
-    code = struct.pack(f'<{len(words) + 1}I', 4 * (len(words) + 1), *words)
+    """A code object: header, the code (word 0 its region's length, as FEX's header word; then FEX's tail and its RIP stream
+    of `pcs`, 32-bit entries), then the site and relocation tables."""
+    region = 4 * (len(words) + 1)
+    stream, n, g = b'', 0, 0
+    for a, b in pcs:
+        stream += b'\xc0' + struct.pack('<ii', a - n, b - g)
+        n, g = a, b
+    tail = struct.pack('<QQQII', 0, 0, 0, len(pcs), 40).ljust(40, b'\0') + stream
+    code = struct.pack(f'<{len(words) + 1}I', region, *words) + tail
+    code += bytes(-len(code) % 16)
     so = 128 + len(code)
-    pc = b''.join(struct.pack('<IIB3x', n, g, 0) for n, g in pcs)
     st = b''.join(sites)
-    ro = so + len(st) + len(pc)
+    ro = so + len(st)
     ro += -ro % 8
     rl = b''.join(relocs)
     total = ro + len(rl)
-    h = struct.pack('<8s4IQ' + 'I' * 14 + '20s4BQ2B2sI', R.CODE_MAGIC, 4, 128, total, bits, rip, 16, 2, 128, len(code), 4,
-                    0xffff_ffff, len(code), 0, so, len(sites), so + len(st), len(pcs), ro, len(relocs),
+    h = struct.pack('<8s4IQ' + 'I' * 14 + '20s4BQ2B2sI', R.CODE_MAGIC, 5, 128, total, bits, rip, 16, 2, 128, len(code), 4,
+                    0xffff_ffff, region, 0, so, len(sites), 0, 0, ro, len(relocs),
                     bytes(sra) + bytes(20 - len(sra)), len(sra), 1, 2, 4, 0, 0, 0, b'\0\0', 0xffff_ffff)
-    obj = h + code + st + pc
+    obj = h + code + st
     return obj + bytes(ro - len(obj)) + rl
 
 

@@ -845,8 +845,8 @@ The site's `imm`, `writeback` and `writeback_delta` (address = base register val
 equals `writeback_delta`, post-index: `imm` is 0) are read from the emitted instruction word (FEX's `Push` with
 `NeedsMoveAfterwards` emits `stur [base,#-n]` and updates the base with a later `sub`, which is no writeback of the access).
 
-`--object FILE` (only when the status is `ok`) writes the binary form, version 4 (v2 plus `pre_nzcv_register` at byte 124, the register of the pre-NZCV save, 25 under slice1 and `NONE32` otherwise; version 3 had the frame offset 1032 there; relocation kind 4 is a `dispatch_branch`): a 128-byte header, the code (relocation
-slots zeroed), then site, PC-entry and relocation tables, layout in `crates/abi/src/code_object.rs`. Besides what the JSON
+`--object FILE` (only when the status is `ok`) writes the binary form, version 5 (32-bit code: 8; version 4 had a PC-entry table, which repeated FEX's RIP stream in the code's tail: the consumers decode that stream now, `code_object::pc_entries`; v2 plus `pre_nzcv_register` at byte 124, the register of the pre-NZCV save, 25 under slice1 and `NONE32` otherwise; version 3 had the frame offset 1032 there; relocation kind 4 is a `dispatch_branch`): a 128-byte header, the code (relocation
+slots zeroed; FEX's tail with its RIP stream after the code region), then site and relocation tables, layout in `crates/abi/src/code_object.rs`. Besides what the JSON
 carries per site (including `located`), the header records the profile, the `settings` bits (TSO, multiblock, dense PC, end
 marker), the end reason code (the `guest.end.reason` string), the feature profile (`feature_bits`: bit i is the i-th member
 of `features.host_features`, plus count and DCacheLineLog2). `check_sites.py` and `test_fexc.py` assert object and JSON agree.

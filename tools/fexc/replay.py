@@ -10,7 +10,9 @@ Without --stream it records one first: the Debian kernel and installer initrd bo
 (run_boot_smoke.py's boot) with the persistent cache off, so every request reaches the compiler, under
 NATEMU_FEXC_RECORD (the host appends each request body as it posts it: u32 length, then the body). Both compilers then
 answer the stream as `fexc --serve` over the pipe (the channel transport has its own check, test_channel.py).
-Exit 1 unless the stream holds requests and no reply differs; OLD and NEW the same binary is the self-check. The stream is
+Exit 1 unless the stream holds requests and no reply differs; OLD and NEW the same binary is the self-check. (An OLD
+from before lazy-exceptions A0 writes a PC table NEW does not: its replies are compared as A0 would write them,
+without_pc_table.) The stream is
 several hundred MiB: it stays in DIR, which the framework deletes after a pass.
 
 --program32 FILE.asm (M2): the recording boot also runs that static 32-bit program (assembled with nasm, appended to
@@ -241,6 +243,32 @@ def rip_entries(code, at, n):
         host, guest, at = host + dh, guest + dg, at + size
         out.append((host, guest))
     return out, at
+
+
+def without_pc_table(reply):
+    """Lazy-exceptions A0 (object version 5, 32-bit 8): an intended change of the object, bounded here. A reply of a compiler
+    before it (object version 4 or 7, with a PC table of its own) as A0's compiler writes it: the PC table dropped, header
+    words +72 and +76 zero, the relocations moved up to its place, the version one higher and the sizes fixed; everything
+    else byte for byte. Only when the table is FEX's RIP stream in the code's tail entry for entry (native and guest offsets;
+    its CF byte 0, 1 or 2): any other reply is returned as it is, and so differs from NEW's. A reply of A0's compiler and one
+    with no object are returned as they are too (after A0 reaches main both compilers write version 5: nothing changes)."""
+    u32 = lambda b, o: struct.unpack_from('<I', b, o)[0]
+    if len(reply) < 20 or u32(reply, 0) != 0: return reply
+    at = 20 + u32(reply, 4)
+    o = reply[at:]
+    if len(o) < 128 or o[:8] != MAGIC or len(o) != u32(reply, 8) or u32(o, 8) not in (4, 7): return reply
+    po, pn, ro, rn = u32(o, 72), u32(o, 76), u32(o, 80), u32(o, 84)
+    if po < u32(o, 64) + 40 * u32(o, 68) or ro < po + 12 * pn or ro + 16 * rn != len(o): return reply
+    pcs = [struct.unpack_from('<IIB3x', o, po + 12 * k) for k in range(pn)]
+    code = o[u32(o, 40):][:u32(o, 44)]
+    if len(code) < 4 or len(code) < u32(code, 0) + 40: return reply
+    tail = u32(code, 0)   # (FEX's block header word: its tail's offset)
+    entries, _ = rip_entries(code, tail + u32(code, tail + 28), u32(code, tail + 24))
+    if entries != [(n, g) for n, g, _ in pcs] or any(c > 2 for _, _, c in pcs): return reply
+    new = bytearray(o[:po] + o[ro:])
+    struct.pack_into('<I', new, 8, u32(o, 8) + 1); struct.pack_into('<III', new, 72, 0, 0, po); struct.pack_into('<I', new, 16, len(new))
+    head = bytearray(reply[:at]); struct.pack_into('<I', head, 8, len(new))
+    return bytes(head) + bytes(new)
 
 
 def parse(reply):
@@ -476,7 +504,7 @@ def main():
                             uncaught += 1
                             if uncaught <= 5: print(f'request {n} (32-bit): mutations {missed} not reported')
                 continue
-            ro, rn = answer(old, rec), answer(new, rec)
+            ro, rn = without_pc_table(answer(old, rec)), answer(new, rec)
             if ro != rn and b'--bulk\0' in args and only_bulk_movs(ro, rn, lambda: answer(new, with_arg(rec, b'--no-bulk-movs\0'))) is None:
                 movs += 1
                 continue

@@ -206,7 +206,7 @@ class FexcStructure(unittest.TestCase):
             self.assertEqual(rc, 0)
             f = o.read_bytes()
             magic, version, hsize, total, bitness, rip = struct.unpack_from('<8sIIIIQ', f, 0)
-            self.assertEqual((magic, version, hsize, total, bitness, rip), (b'NFXOBJ\0\x01', 4, 128, len(f), 64, 0x102000))
+            self.assertEqual((magic, version, hsize, total, bitness, rip), (b'NFXOBJ\0\x01', 5, 128, len(f), 64, 0x102000))
             sys.path.insert(0, str(HERE))
             import check_sites
             obj = check_sites.read_object(o)

@@ -3,7 +3,7 @@
 //! leave admission's answers alone (a faster form of the same checks) is shown to: each object is admitted under the modes
 //! admission tells apart (the code-shape check off, as in production, and on; for 32-bit code the CPL-3 and limited-FS/GS
 //! variants), and so is each of a set of mutants of it (bytes of its header, tables and code and of its guest bytes
-//! changed, PC-table and site fields moved, a literal slot fallen or branched into or moved into the code region), most of
+//! changed, PC entries and site fields moved, a literal slot fallen or branched into or moved into the code region), most of
 //! them refused: a result is the admitted form (object, link points and
 //! every other field) or the refusal's message.
 //!
@@ -11,7 +11,7 @@
 //! `NATEMU_ADMISSION_CORPUS_RESEED=1 cargo test -p natemu-host --lib recorded_corpus` rewrites the file (and fails, so a
 //! reseed is never a silent pass); the change says why in its commit.
 use super::{Admitted, User32, admit_user, record};
-use natemu_abi::code_object::{self as object, Header, PcEntry, Reloc, Site};
+use natemu_abi::code_object::{self as object, Header, Reloc, Site};
 use std::io::Read;
 
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/admission-corpus");
@@ -101,13 +101,23 @@ fn mutants(e: &Entry) -> Vec<(Vec<u8>, Vec<u8>)> {
             out.push((flip(o, at, &mut rng), e.source.clone()));
         }
     }
-    // A field of a PC-table entry or a site moved by a small amount (the PC table and the sites' offsets, which the scans
-    // and searches over them read).
-    let table = |offset: u32, count: u32, size: usize| (offset as usize, count as usize, size);
-    for (offset, count, size) in [table(h.pcs_offset, h.pcs_count, size_of::<PcEntry>()), table(h.sites_offset, h.sites_count, size_of::<Site>())] {
-        if count == 0 || offset + count * size > o.len() {
-            continue;
+    // A PC entry (FEX's RIP stream, rewritten in its encoding) or a field of a site moved by a small amount (the PC entries'
+    // and the sites' offsets, which the scans and searches over them read).
+    let mut pcs = 0;
+    let stream = object::pc_entries(o.get(code..code_end).unwrap_or(&[]), h.code_region_end, |_| pcs += 1).is_ok();
+    if stream && pcs != 0 {
+        for _ in 0..3 {
+            let (k, guest) = (rng.below(pcs), rng.below(2) == 1);
+            let delta = [1u32, 4, u32::MAX, u32::MAX - 3][rng.below(4)];
+            let m = super::with_pc_entries(o, |p| {
+                let f = if guest { &mut p[k].guest_offset } else { &mut p[k].native_offset };
+                *f = f.wrapping_add(delta);
+            });
+            out.push((m, e.source.clone()));
         }
+    }
+    let (offset, count, size) = (h.sites_offset as usize, h.sites_count as usize, size_of::<Site>());
+    if count != 0 && offset + count * size <= o.len() {
         for _ in 0..3 {
             let at = offset + rng.below(count) * size + 4 * rng.below(size.min(16) / 4);
             let mut m = o.clone();

@@ -219,7 +219,10 @@ Capture::X86Mem MemOperand(const X86Tables::DecodedInst& d) {
   return m;
 }
 
-// CF inversion at the start of the guest instruction whose PC-table entry is (guest, native): 1/0, or -1 if the entry
+// The guest offsets of the access sites (JoinSites fills it, MmioRecord counts in it).
+static std::vector<uint32_t> MmioAccesses;
+
+// CF inversion at the start of the guest instruction whose PC entry is (guest, native), for the report's pc_table: 1/0, or -1 if the entry
 // is not an instruction start. The block entry (prologue) is in the ABI state, inverted.
 int CfInverted(uint64_t guest, uint64_t native) {
   for (auto& i : Cap.insn_info) if (i.guest_offset == guest && i.native_offset == native) return i.cf_inverted;
@@ -244,14 +247,30 @@ int SegmentOverride(uint32_t flags) {
 // Guard/split/alignment stubs (slice1) take the width, intent, segment and data registers of the access they cover (their own
 // base_reg + imm is the address as it is at the stub); a branch-target guard (no access) has its target register in
 // base_reg and is DS (#GP(0)).
+// (A0: each join below finds its partner through an index sorted by the key it searched for, the first match in the old
+// scan's order kept by a stable sort, where it scanned every instruction or site per site.)
+template <class Key> void SortedIndex(std::vector<std::pair<Key, uint32_t>>& v) {
+  if (!std::is_sorted(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.first < b.first; }))
+    std::stable_sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+}
+// The first entry of `v` (SortedIndex'd) with key `k`, or nullptr.
+template <class Key> const std::pair<Key, uint32_t>* FirstOf(const std::vector<std::pair<Key, uint32_t>>& v, Key k) {
+  auto it = std::lower_bound(v.begin(), v.end(), k, [](const auto& a, Key b) { return a.first < b; });
+  return it != v.end() && it->first == k ? &*it : nullptr;
+}
 void JoinSites(uint64_t rip) {
   uint32_t last_load_instruction = FEXC_NONE32;
+  static std::vector<std::pair<uint64_t, uint32_t>> insn_at;   // (guest offset, index in Cap.insts); kept, as `code`
+  insn_at.clear();
+  for (uint32_t k = 0; k < Cap.insts.size(); ++k) insn_at.push_back({Cap.insts[k].pc - rip, k});
+  SortedIndex(insn_at);
   for (auto& s : Cap.sites) {
     if (s.kind == FEXC_SITE_SEGMENT) continue;   // below, once its instruction's access sites are joined
     s.segment = (s.kind == FEXC_SITE_PUSH || s.kind == FEXC_SITE_POP || s.kind == FEXC_SITE_PUSH_PAIR || s.kind == FEXC_SITE_POP_PAIR) ? 1 : 0;
     if (s.kind == FEXC_SITE_LOAD || s.kind == FEXC_SITE_STORE || s.kind == FEXC_SITE_SWAP || s.kind == FEXC_SITE_ATOMIC ||
         s.kind == FEXC_SITE_LOAD_PAIR || s.kind == FEXC_SITE_STORE_PAIR)   // (I5a: MOVAPS m128's X pair: its operand's segment)
-      for (auto& i : Cap.insts) if (i.pc - rip == s.guest_offset) {
+      if (const auto* f = FirstOf<uint64_t>(insn_at, s.guest_offset)) {
+        const auto& i = Cap.insts[f->second];
         if (i.mem.present) {
           // M2 checkpoint C: in 32-bit code an FS or GS operand's sites say so (4, 5): an access of theirs that runs across
           // 4 GiB is the segment's to judge, not a flat segment's limit fault.
@@ -271,7 +290,6 @@ void JoinSites(uint64_t rip) {
           }
         }
         if (s.kind == FEXC_SITE_LOAD) last_load_instruction = s.insn_native_offset;
-        break;
       }
   }
   // M2 checkpoint C: the operand check of an instruction (FexcSegmentBase) takes its width and intent from the instruction's
@@ -294,16 +312,33 @@ void JoinSites(uint64_t rip) {
     w |= uint32_t(s.width) << 10;
     std::memcpy(Cap.code.data() + s.access_native_offset, &w, 4);
   }
-  for (auto& s : Cap.sites) {
-    const auto stub = [](uint8_t k) { return k == FEXC_SITE_GUARD || k == FEXC_SITE_SPLIT || k == FEXC_SITE_ALIGN || k == FEXC_SITE_STACK; };
-    if (!stub(s.kind) || s.access_native_offset == FEXC_NONE32) continue;
-    for (auto& a : Cap.sites) {
-      if (a.native_offset != s.access_native_offset || stub(a.kind)) continue;
-      s.width = a.width; s.intent = a.intent; s.rmw = a.rmw; s.segment = a.segment; s.data_reg[0] = a.data_reg[0];
-      s.data_reg[1] = a.data_reg[1]; s.data_class = a.data_class; s.ordering = a.ordering;
-      break;
+  const auto stub = [](uint8_t k) { return k == FEXC_SITE_GUARD || k == FEXC_SITE_SPLIT || k == FEXC_SITE_ALIGN || k == FEXC_SITE_STACK; };
+  static std::vector<std::pair<uint32_t, uint32_t>> access_at;   // (native offset, index in Cap.sites) of the sites no stub
+  access_at.clear();
+  bool stubs = false;
+  for (uint32_t k = 0; k < Cap.sites.size(); ++k) {
+    if (!stub(Cap.sites[k].kind)) access_at.push_back({Cap.sites[k].native_offset, k});
+    else stubs |= Cap.sites[k].access_native_offset != FEXC_NONE32;
+  }
+  if (stubs) {
+    SortedIndex(access_at);
+    for (auto& s : Cap.sites) {
+      if (!stub(s.kind) || s.access_native_offset == FEXC_NONE32) continue;
+      if (const auto* f = FirstOf<uint32_t>(access_at, s.access_native_offset)) {
+        const auto& a = Cap.sites[f->second];
+        s.width = a.width; s.intent = a.intent; s.rmw = a.rmw; s.segment = a.segment; s.data_reg[0] = a.data_reg[0];
+        s.data_reg[1] = a.data_reg[1]; s.data_class = a.data_class; s.ordering = a.ordering;
+      }
     }
   }
+  // MmioRecord's count: the guest offsets of the sites that are accesses (no stub, no check), sorted. (Kind and guest offset
+  // no longer change after the joins above.)
+  MmioAccesses.clear();
+  for (auto& a : Cap.sites)
+    if (a.kind != FEXC_SITE_SEGMENT && a.kind != FEXC_SITE_GUARD && a.kind != FEXC_SITE_SPLIT && a.kind != FEXC_SITE_ALIGN && a.kind != FEXC_SITE_STACK &&
+        a.kind != FEXC_SITE_DIVIDE && a.kind < FEXC_SITE_SIMD)
+      MmioAccesses.push_back(a.guest_offset);
+  if (!std::is_sorted(MmioAccesses.begin(), MmioAccesses.end())) std::sort(MmioAccesses.begin(), MmioAccesses.end());
 }
 // M3: the completion record of a load or store site (shim/fexc_mmio.inc), or 0: its instruction's record when the site is
 // that instruction's only access, a plain one (not half of a read-modify-write, a general register) of the recorded width
@@ -312,9 +347,8 @@ uint32_t MmioRecord(const FexcSiteInfo& s, uint64_t rip) {
   if ((s.kind != FEXC_SITE_LOAD && s.kind != FEXC_SITE_STORE) || s.rmw != 0 || s.data_class != 0) return 0;
   const auto it = fexc_mmio.find(rip + s.guest_offset);
   if (it == fexc_mmio.end()) return 0;
-  int accesses = 0;
-  for (auto& a : Cap.sites) accesses += a.kind != FEXC_SITE_SEGMENT && a.guest_offset == s.guest_offset && a.kind != FEXC_SITE_GUARD && a.kind != FEXC_SITE_SPLIT && a.kind != FEXC_SITE_ALIGN && a.kind != FEXC_SITE_STACK && a.kind != FEXC_SITE_DIVIDE &&
-                                                       a.kind < FEXC_SITE_SIMD;
+  const auto [lo, hi] = std::equal_range(MmioAccesses.begin(), MmioAccesses.end(), s.guest_offset);
+  const auto accesses = hi - lo;
   const uint32_t r = it->second;
   return accesses == 1 && (1u << ((r >> 12) & 3)) == s.width && ((r >> 4) & 1) == uint32_t(s.kind == FEXC_SITE_STORE) ? r : 0;
 }
@@ -1149,7 +1183,7 @@ static int CompileRequest(const Setup& s, uint64_t rip, const uint8_t* data, siz
     auto pad = [&](size_t a) { while (f.size() % a) f.push_back(0); };
     auto push = [&](uint64_t v, int n) { for (int i = 0; i < n; ++i) f.push_back(uint8_t(v >> (8 * i))); };
     memcpy(f.data(), "NFXOBJ\0\x01", 8);
-    put(8, bitness == 32 ? 7 : 4, 4); put(12, 128, 4); put(20, bitness, 4); put(24, rip, 8);
+    put(8, bitness == 32 ? 8 : 5, 4); put(12, 128, 4); put(20, bitness, 4); put(24, rip, 8);
     put(32, Cap.info.TotalLength, 4); put(36, Cap.info.TotalInstructions, 4);
     put(40, f.size(), 4); put(44, code.size(), 4);
     put(48, Cap.prologues[0].second, 4); put(52, marker == UINT64_MAX ? 0xFFFFFFFFull : marker, 4);
@@ -1189,15 +1223,8 @@ static int CompileRequest(const Setup& s, uint64_t rip, const uint8_t* data, siz
       std::memcpy(p + 20, b, 20);
     }
     pad(8);
-    put(72, f.size(), 4); put(76, Cap.pcs.size(), 4);
-    at = f.size();
-    f.resize(at + Cap.pcs.size() * 12);
-    for (auto& pc : Cap.pcs) {
-      const int cf = CfInverted(pc.first, pc.second);
-      uint8_t* p = f.data() + at; at += 12;
-      put32(p, uint32_t(pc.second)); put32(p + 4, uint32_t(pc.first)); put32(p + 8, uint32_t(cf < 0 ? 2 : cf));
-    }
-    pad(8);
+    // (Object versions 5 and 8: no PC table. Words 72 and 76, its offset and count until then, stay 0: the PC entries are FEX's
+    // RIP-reconstruction stream in the code's tail, the same DebugData.GuestOpcodes, which the consumers decode.)
     put(80, f.size(), 4); put(84, Cap.relocs.size() + Cap.dispatch_exits.size() + Cap.probe_branches.size(), 4);
     for (auto& r : Cap.relocs) {
       using T = CPU::RelocationTypes;

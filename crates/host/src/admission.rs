@@ -269,6 +269,45 @@ fn table<T: Copy>(
     Ok(())
 }
 
+/// Tests: `object` with its PC entries (FEX's RIP stream in the code's tail) changed by `f` and written back in FEX's encoding
+/// where the stream was; when the new stream is longer than the code after it, the code grows (by 16-byte steps, zeros),
+/// and the site and relocation tables and the sizes move with it.
+#[cfg(test)]
+pub(crate) fn with_pc_entries(object: &[u8], f: impl FnOnce(&mut Vec<PcEntry>)) -> Vec<u8> {
+    let h: Header = record(object, 0);
+    let (code, size, region) = (h.code_offset as usize, h.code_size as usize, h.code_region_end as usize);
+    let mut pcs = Vec::new();
+    object::pc_entries(&object[code..code + size], h.code_region_end, |p| pcs.push(p)).expect("the object's PC entries");
+    f(&mut pcs);
+    let mut stream = Vec::new();
+    let (mut n, mut g) = (0i64, 0i64);
+    for p in &pcs {
+        let (b, k) = object::pc_delta_bytes(i64::from(p.native_offset) - n, i64::from(p.guest_offset) - g);
+        stream.extend(&b[..k]);
+        (n, g) = (i64::from(p.native_offset), i64::from(p.guest_offset));
+    }
+    let tail = code + region;
+    let start = tail + u32::from_le_bytes(object[tail + object::TAIL_ENTRY_OFFSET..][..4].try_into().unwrap()) as usize;
+    let grow = (start + stream.len()).saturating_sub(code + size).next_multiple_of(16);
+    let mut out = object[..code + size].to_vec();
+    out.resize(code + size + grow, 0);
+    out.extend(&object[code + size..]);
+    out[start..code + size + grow].fill(0);
+    out[start..start + stream.len()].copy_from_slice(&stream);
+    out[tail + object::TAIL_ENTRY_COUNT..][..4].copy_from_slice(&(pcs.len() as u32).to_le_bytes());
+    let mut h2 = h;
+    h2.code_size += grow as u32;
+    h2.total_size += grow as u32;
+    for at in [&mut h2.sites_offset, &mut h2.relocs_offset] {
+        if *at as usize >= code + size {
+            *at += grow as u32;
+        }
+    }
+    let raw = unsafe { std::slice::from_raw_parts((&raw const h2).cast::<u8>(), size_of::<Header>()) };
+    out[..size_of::<Header>()].copy_from_slice(raw);
+    out
+}
+
 /// Feature bit of FlagM (the contract requires it: FEX emits CFINV/RMIF).
 const FLAGM: u64 = 1 << index("flagm");
 
@@ -725,7 +764,13 @@ fn admit_records(
     }
     let (mut sites, mut pcs, mut relocs) = (emptied(&mut s.sites), emptied(&mut s.pcs), emptied(&mut s.relocs));
     table(&mut sites, bytes, h.sites_offset, h.sites_count, code_end, bytes.len())?;
-    table(&mut pcs, bytes, h.pcs_offset, h.pcs_count, code_end, bytes.len())?;
+    // The PC entries: FEX's RIP-reconstruction stream in the code's tail (object version 5: no table of its own).
+    if h.reserved_pcs != [0; 2] {
+        return fail("PC table");
+    }
+    if let Err(e) = object::pc_entries(&bytes[code..code_end], region, |p| pcs.push(p)) {
+        return fail(&format!("PC entries: {e}"));
+    }
     table(
         &mut relocs,
         bytes,
@@ -735,7 +780,8 @@ fn admit_records(
         bytes.len(),
     )?;
     // Dense, in emission order: the block entry, every guest instruction, and the
-    // block end when code follows the last instruction (guest offset = guest bytes).
+    // block end when code follows the last instruction (guest offset = guest bytes). (Each in the code region: the stream is
+    // FEX's, but nothing in it is trusted.)
     // (Perf chunk 25: the first entry is the block's start, guest offset 0, so an STI there is always seen and marked.)
     if pcs.len() <= h.guest_insns as usize
         || pcs.first().map(|p| p.guest_offset) != Some(0)
@@ -1192,13 +1238,14 @@ mod tests {
         let words: [u32; 8] = [
             24, 0xf9000380, 0xf9400280, 0xf9000f80, 0xf945b781, 0xd61f0020, 0, 0,
         ];
-        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let pc = |native_offset| PcEntry {
-            native_offset,
-            guest_offset: 0,
-            cf_inverted: 1,
-            reserved: [0; 3],
-        };
+        let mut code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        // FEX's tail at the region's end (24; its first 8 bytes are the literal slot here): 40 bytes, then the RIP stream,
+        // two entries (native 4, guest 0) and (8, 0), each a 16-bit vl64pair (native +4, guest +0).
+        code.resize(24 + object::TAIL_BYTES, 0);
+        code[24 + object::TAIL_ENTRY_COUNT] = 2;
+        code[24 + object::TAIL_ENTRY_OFFSET] = object::TAIL_BYTES as u8;
+        code.extend([0x80, 1, 0x80, 1]);
+        code.resize(code.len().next_multiple_of(16), 0);
         let reloc = Reloc {
             offset: 24,
             kind: object::RELOC_GUEST_RIP_LITERAL,
@@ -1213,7 +1260,7 @@ mod tests {
             magic: object::MAGIC,
             version: object::VERSION,
             header_size: 128,
-            total_size: (tables + 24 + 16) as u32,
+            total_size: (tables + 16) as u32,
             guest_bitness: 64,
             guest_rip: RIP,
             guest_bytes: 3,
@@ -1226,9 +1273,8 @@ mod tests {
             spill_bytes: 0,
             sites_offset: sites_offset as u32,
             sites_count: sites.len() as u32,
-            pcs_offset: tables as u32,
-            pcs_count: 2,
-            relocs_offset: tables as u32 + 24,
+            reserved_pcs: [0; 2],
+            relocs_offset: tables as u32,
             relocs_count: 1,
             sra_gpr: [
                 4, 7, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 29, 26, 27, 0, 0,
@@ -1255,9 +1301,7 @@ mod tests {
         for (i, site) in sites.iter().enumerate() {
             put(&mut out, sites_offset + 40 * i, raw(site));
         }
-        put(&mut out, tables, raw(&pc(4)));
-        put(&mut out, tables + 12, raw(&pc(8)));
-        put(&mut out, tables + 24, raw(&reloc));
+        put(&mut out, tables, raw(&reloc));
         out
     }
     fn with<T: Copy>(mut bytes: Vec<u8>, at: usize, f: impl FnOnce(&mut T)) -> Vec<u8> {

@@ -239,11 +239,18 @@ def run(hexs, rip, tmp, *extra):
 def read_object(path):
     f = Path(path).read_bytes()
     h = struct.unpack_from('<8sIIIIQ14I20sBBBBQBB2sI', f, 0)
-    assert h[0] == b'NFXOBJ\0\x01' and h[1] in (2, 3, 4, 5, 6, 7) and h[2] == 128 and h[3] == len(f)   # 2: builds before the pre-NZCV header field; 4: pre-NZCV register (series11 on)
+    assert h[0] == b'NFXOBJ\0\x01' and h[1] in (5, 8) and h[2] == 128 and h[3] == len(f)   # 5 (32-bit code 8): no PC table, the PC entries are FEX's RIP stream
     (_, _, _, _, bitness, rip, gbytes, ginsns, coff, csize, body, marker, region_end, spill, soff, scount, poff, pcount, roff, rcount,
      sra, nsra, profile, end_reason, settings, fbits, fcount, dcache, _, pre_nzcv) = h
+    assert (poff, pcount) == (0, 0)
     sites = [struct.unpack_from('<IIIIi20B', f, soff + 40 * i) for i in range(scount)]
-    return dict(code=f[coff:coff + csize], sites=sites, body=body, spill=spill, rip=rip, bitness=bitness, nsra=nsra, pcs=pcount, relocs=rcount,
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from replay import rip_entries
+    code = f[coff:coff + csize]
+    n, at = struct.unpack_from('<II', code, region_end + 24)
+    pcs, end = rip_entries(code, region_end + at, n)
+    assert pcs is not None, 'RIP entries past the code'
+    return dict(code=code, sites=sites, body=body, spill=spill, rip=rip, bitness=bitness, nsra=nsra, pcs=pcs, relocs=rcount,
                 gbytes=gbytes, ginsns=ginsns, profile=profile, end_reason=end_reason, settings=settings, fbits=fbits, fcount=fcount, dcache=dcache, pre_nzcv=pre_nzcv, version=h[1])
 
 
@@ -262,10 +269,8 @@ def object_vs_json(o, d):
             ('fbits', sum(1 << i for i, v in enumerate(d['features']['host_features'].values()) if v)),
             ('fcount', len(d['features']['host_features'])), ('dcache', d['features']['dcache_line_log2']),
             ('pre_nzcv', d['state_abi']['state_offsets'].get('natemu_pre_nzcv_register', 0xFFFFFFFF)),
-            ('pcs', len(d['pc_table']['entries'])), ('relocs', len(d['code']['relocations']))]
+            ('pcs', [(e['native_offset'], e['guest_offset']) for e in d['pc_table']['entries']]), ('relocs', len(d['code']['relocations']))]
     for k, v in want:
-        if k == 'pre_nzcv' and o['version'] < 4:
-            continue
         if o[k] != v:
             out.append(f'object {k}={o[k]} but JSON says {v}')
     return out

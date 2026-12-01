@@ -110,13 +110,43 @@ on the build stream (9,106 → 8,970 ns).
 The pre-NZCV scan was not folded into flag elimination's walk: it runs forward over the IR before any elimination, with
 state that crosses IR blocks, while flag elimination walks each block backwards over the CFG and removes writers.
 
+## A0: no PC table, indexed joins
+
+Stage A0 of the lazy-exceptions design (branch `lazy-exc`, `docs/restructure/lazy-exceptions.md`). The object no longer
+carries natemu's PC table (`PcEntry`, 12 bytes an entry, 1.11 entries per guest instruction): it repeated, entry for
+entry, FEX's own RIP-reconstruction stream in the code's tail (`DebugData.GuestOpcodes`, both written from the same
+vector; checked equal on every reply of both streams, and on every object of the admission corpus and the test fixtures).
+Its CF byte had no reader. Admission, the sampler's role tool (`tests/bench/sample_roles.py`), `check_sites.py` and the
+replay gate read the stream instead (`code_object::pc_entries`); object version 5 (32-bit code 8); the generated code is
+unchanged word for word. `JoinSites` and `MmioRecord` find their partners through a sorted index (`CfInverted` is left
+only in the `--report` JSON). The objects are 13.6 bytes per guest instruction smaller (78.5 to 64.9 on build).
+
+Every reply of both streams is identical to `main`'s once the base's PC table is dropped (`tools/fexc/replay.py`'s
+`without_pc_table`); every admission result of the corpus entries (code, sites, relocations, link points, refusals) is
+too. Replay time (an **experiment**: alternating replays in one batch, median of five, including the stdin replay's I/O,
+M2 Max; beside it the instructions retired, `/usr/bin/time -l`, median of three):
+
+| | build ns/request | change | instructions | startup32 ns/request | change | instructions |
+|---|---|---|---|---|---|---|
+| `main` 4fc4cd68 | 9,473 | | | 9,434 | | |
+| A0 | 9,381 | -1.0% | -0.8% | 9,274 | -1.7% | -1.0% |
+| A1 sizing prototype (below) | 9,297 | -1.9% | -1.6% | 9,183 | -2.7% | -1.6% |
+
+Batches of three on a busier machine spread by 3% (A0 between +0.5% and -3.1%).
+
+**A1 (compact access records) does not clear its bar.** The design asks for 3% of fexc time beyond A0 on both streams.
+A prototype that bounds it from above (not admissible, not wired): every 64-bit unit qualifies, no completion record is
+computed (`FexcMmioRecord` and the join skipped), and every in-body general-register access row (76% of rows on build,
+58% on startup32) is written as a 4-byte record instead of 40 bytes; the code identical on every reply. It saves 0.9 and
+1.0% of replay time beyond A0 (0.8 and 0.6% of instructions): the recorder and the joins, which A1 keeps, are where the
+rows' cost is.
+
 ## Left as it is
 
 - Discarded attempts still pay for decoding and IR building. Avoiding that means deciding the cut from the decoded
   instructions.
 - FEX's code buffer, decoder buffers, dispatcher jump-block map and backend label maps still allocate per compile
   (flag elimination's CFG and the debug data no longer do).
-- describe's and the object's joins (`JoinSites`, `CfInverted`, `MmioRecord`) still search linearly per row.
 - What remains is mostly FEX's own decoder, IR builder, passes, register allocator and code generator.
 - Compile-ahead (compiling a block's exits before they run) was prototyped on November 4 and not shipped (no gain: the
   extra compiles slowed the vCPUs' own). On this Paper start 79% of fresh compiles were a known exit of an earlier block,

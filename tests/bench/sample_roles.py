@@ -1,5 +1,5 @@
 """The role of each word of a served code object (docs/restructure/el0-sampler-plan.md chunk 1): what a sampled word is for,
-from the object's own records first (crates/abi/src/code_object.rs: its sites, PC table and relocations), patterns of the A64
+from the object's own records first (crates/abi/src/code_object.rs: its sites, PC entries and relocations), patterns of the A64
 encodings fexc emits under profile slice1 for the rest (the anatomy of docs/restructure/guest-code-review-20261114.md
 section 2). No disassembler: the classes come from the encodings.
 
@@ -30,9 +30,28 @@ import struct
 CODE_MAGIC = b'NFXOBJ\0\x01'
 HEADER = struct.Struct('<8s4IQ' + 'I' * 14 + '20s4BQ2B2sI')
 SITE = struct.Struct('<IIIIiBBBBBBBBBBbBBBBBBBBB')
-PC = struct.Struct('<IIB3x')
 RELOC = struct.Struct('<IBBBBQ')
-assert (HEADER.size, SITE.size, PC.size, RELOC.size) == (128, 40, 12, 16)
+assert (HEADER.size, SITE.size, RELOC.size) == (128, 40, 16)
+
+
+def rip_entries(code: bytes, region: int):
+    """The PC entries (native offset, guest offset) of `code` (an object's code, FEX's tail at `region`): FEX's RIP stream
+    (code_object.rs `pc_entries`; vl64pair: per entry the deltas from the previous one); ValueError if it is not in `code`."""
+    if region + 40 > len(code): raise ValueError('no tail')
+    n, at = struct.unpack_from('<II', code, region + 24)
+    at += region
+    out, host, guest = [], 0, 0
+    try:
+        for _ in range(n):
+            t = code[at]
+            if t >> 7 == 0: dh, dg, size = ((t & 15) + 1) << 2, (t >> 4 & 7) + 1, 1
+            elif t >> 6 == 2: dg, dh, size = (t & 63) - (64 if t & 32 else 0), struct.unpack_from('<b', code, at + 1)[0] << 2, 2
+            elif t >> 5 == 6: (dh, dg), size = struct.unpack_from('<ii', code, at + 1), 9
+            else: (dh, dg), size = struct.unpack_from('<qq', code, at + 1), 17
+            host, guest, at = host + dh, guest + dg, at + size
+            out.append((host, guest))
+    except (IndexError, struct.error): raise ValueError('RIP entries past the code')
+    return out
 
 # code_object.rs `kind`
 LOAD, STORE, LOAD_PAIR, STORE_PAIR, PUSH, POP, GUARD, SPLIT, PUSH_PAIR, POP_PAIR, OTHER, DIVIDE, SWAP, ATOMIC, ALIGN, SIMD, \
@@ -69,7 +88,7 @@ class Code:
         if len(obj) < HEADER.size or obj[:8] != CODE_MAGIC: raise ValueError('not a code object')
         h = HEADER.unpack_from(obj, 0)
         (_, self.version, _, self.total_size, self.bitness, self.rip, self.guest_bytes, self.guest_insns, self.code_offset,
-         self.code_size, self.body_offset, self.end_marker, self.region_end, _, so, sc, po, pc, ro, rc, sra, self.sra_count,
+         self.code_size, self.body_offset, self.end_marker, self.region_end, _, so, sc, _, _, ro, rc, sra, self.sra_count,
          *_) = h
         self.sra = list(sra[:self.sra_count])
         if self.code_offset + self.region_end > len(obj) or self.region_end > self.code_size or self.region_end % 4:
@@ -81,7 +100,8 @@ class Code:
             if off + n * s.size > len(obj): raise ValueError('table outside the object')
             return [s.unpack_from(obj, off + i * s.size) for i in range(n)]
         self.sites = table(SITE, so, sc)
-        self.pcs = sorted((n, g) for n, g, _ in table(PC, po, pc))
+        if self.code_offset + self.code_size > len(obj): raise ValueError('code outside the object')
+        self.pcs = sorted(rip_entries(obj[self.code_offset:self.code_offset + self.code_size], self.region_end))
         self.relocs = table(RELOC, ro, rc)
         # The PF and AF registers: the two entries after the general registers (RAX..R15 in 64-bit code, EAX..EDI in 32-bit
         # code), when the object has them.
@@ -89,7 +109,7 @@ class Code:
         self.flag_regs = set(self.sra[gprs:gprs + 2]) if gprs else set()
 
     def word_insns(self):
-        """Per word, the guest offset of the instruction its native offset lies in (its PC-table entry; None before the first)."""
+        """Per word, the guest offset of the instruction its native offset lies in (its PC entry; None before the first)."""
         out, k, g = [], 0, None
         for i in range(len(self.words)):
             while k < len(self.pcs) and self.pcs[k][0] <= 4 * i: g = self.pcs[k][1]; k += 1

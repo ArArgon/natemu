@@ -1,6 +1,7 @@
 """Self-test of tools/fexc/replay.py's only_moves (32-bit code's one guest-RIP move form) on synthetic replies, with a
 non-zero shift: OLD's two-word move against NEW's three-word twin, a cbz over the move. The real streams' self-check
-(fexc-replay-order) compares a compiler with itself, where every shift is 0."""
+(fexc-replay-order) compares a compiler with itself, where every shift is 0. And of without_pc_table (lazy-exceptions A0:
+a version-4 reply rewritten without its PC table only when the table is the tail's RIP stream)."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import importlib.util, struct, unittest
 
@@ -73,6 +74,34 @@ class OnlyMoves(unittest.TestCase):
             self.assertIsNotNone(r.only_moves(OLD, bad))
         for k, m in enumerate(r.mutations(NEW)):
             self.assertIsNotNone(r.only_moves(OLD, m), k)
+
+
+def versioned(reply_bytes, version, pc=None):
+    """`reply_bytes` (one of reply()'s) with object version `version`, and its one PC-table entry set to `pc`, or (version 5)
+    without the table: header words +72/+76 zero, the relocations at the table's place."""
+    u32 = lambda b, o: struct.unpack_from('<I', b, o)[0]
+    at = 20 + u32(reply_bytes, 4)
+    o = bytearray(reply_bytes[at:])
+    struct.pack_into('<I', o, 8, version)
+    po = u32(o, 72)
+    if pc is not None:
+        struct.pack_into('<II', o, po, *pc)
+    else:
+        o = o[:po] + o[po + 12:]
+        struct.pack_into('<III', o, 72, 0, 0, po); struct.pack_into('<I', o, 16, len(o))
+    head = bytearray(reply_bytes[:at]); struct.pack_into('<I', head, 8, len(o))
+    return bytes(head) + bytes(o)
+
+
+class WithoutPcTable(unittest.TestCase):
+    # reply()'s tail holds one RIP entry, the byte 0x00: native +4, guest +1.
+    def test_the_table_of_the_stream_is_dropped(self):
+        self.assertEqual(r.without_pc_table(versioned(OLD, 4, (4, 1))), versioned(OLD, 5))
+
+    def test_other_replies_are_left_as_they_are(self):
+        for other in (versioned(OLD, 4, (4, 0)), versioned(OLD, 4, (8, 1)), versioned(OLD, 5), versioned(OLD, 3, (4, 1))):
+            self.assertEqual(r.without_pc_table(other), other)
+        self.assertNotEqual(r.without_pc_table(versioned(OLD, 4, (4, 0))), versioned(OLD, 5))
 
 
 if __name__ == '__main__':

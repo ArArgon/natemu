@@ -11196,14 +11196,12 @@ mod tests {
             admission::admit(&o, 0x1000, &[0xfb, 0x90, 0xc3], u64::MAX, true, true)
                 .is_ok_and(|a| a.sti_first)
         );
-        for k in 0..h.pcs_count as usize {
-            let at = h.pcs_offset as usize
-                + k * size_of::<natemu_abi::code_object::PcEntry>()
-                + std::mem::offset_of!(natemu_abi::code_object::PcEntry, guest_offset);
-            if o[at..at + 4] == [0; 4] {
-                o[at..at + 4].copy_from_slice(&1u32.to_le_bytes());
+        let _ = h;
+        o = admission::with_pc_entries(&o, |pcs| {
+            for p in pcs.iter_mut().filter(|p| p.guest_offset == 0) {
+                p.guest_offset = 1;
             }
-        }
+        });
         assert!(
             admission::admit(&o, 0x1000, &[0xfb, 0x90, 0xc3], u64::MAX, true, true)
                 .err()
