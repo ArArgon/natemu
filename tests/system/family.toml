@@ -393,6 +393,13 @@ argv = ["tests/system/run_m1.py", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 smoke = true
 
+# The shadow-cost fix's fallback (docs/restructure/shadow-fault-cost.md): every guest-RAM page's IPA by AT S1E1R
+# (NATEMU_RAM_IPA=off, `Control::ram_ipa` 0), as before the fix: RAM's top at 4 MiB and 3 GiB and the high RAM case.
+[suite.cases."m1-ram-ipa-off"]
+argv = ["env", "NATEMU_RAM_IPA=off", "python3", "tests/system/run_m1.py", "--only", "top-,high-ram", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { perf = true }
+smoke = true
+
 # The shadow pool's full reset (`run-program --shadow-pool-pages 285`): pages in 300 regions 1 GiB apart fill the least
 # pool a launch may set; the default pool never fills (tests/system/run_shadow_pool.py).
 [suite.cases."shadow-pool"]

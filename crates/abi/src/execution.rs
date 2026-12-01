@@ -50,9 +50,9 @@ use crate::{
 /// under [`crate::fkeys::hash`]); `Unified::l2_finds`, `l2_read`.
 /// 58: the guard-dead change (`Control::guard_far_test`, `Unified::forward_none` 5 entries, `guard_checked`); 56 and 57 were
 /// unlanded branches (`xpage-memory`).
-/// 59: `Control::ram_ipa` (the shadow-cost fix, exp-shadow-ipa).
-/// 60: PCID stages 1 and 2 (docs/restructure/pcid-design.md section 5): `Control::pcid`, `pcid_held`, `pcid_seen`;
-/// [`system::INVPCID`].
+/// 59: a guest-RAM page's IPA by arithmetic (`Control::ram_ipa`, docs/restructure/shadow-fault-cost.md).
+/// 60: PCID stages 1 and 2 (docs/restructure/pcid-design.md section 5): `Control::pcid`, `pcid_held`, `pcid_seen`,
+/// `pcid_slots`, `writer_slots`, `pcid_switch`; [`system::INVPCID`].
 pub const MODE: u64 = 60;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
@@ -1351,6 +1351,9 @@ pub mod cache {
         pub const BULK_PAGES: usize = 27;
         pub const COUNT: usize = 28;
     }
+    /// `Control::ram_ipa_mode`'s values besides 0 (on).
+    pub const RAM_IPA_OFF: u64 = 1;
+    pub const RAM_IPA_CHECK: u64 = 2;
     pub const GLOBAL_VA: u64 = PRIVATE + (1 << 30);
     pub const GLOBAL_BYTES: usize = (TABLE_PAGES + TABLE_PAGE_BYTES).next_multiple_of(BLOCK);
     /// The template pool ([`crate::pool`], cross-vCPU reuse plan chunk 2): one span shared by all vCPUs like the global
@@ -2214,6 +2217,10 @@ pub mod cache {
         /// IPA-linear (the host maps the whole backing at one IPA range, and the RAM spans at `ram_offset + gpa`): a RAM
         /// page's IPA is then this plus its address, with no AT. 0: every page through AT. Appended.
         pub ram_ipa: u64,
+        /// Tests only, set by the host from `NATEMU_RAM_IPA` (`on`, the default: 0): [`RAM_IPA_OFF`] keeps `ram_ipa` 0 (every
+        /// page through AT); [`RAM_IPA_CHECK`] also makes the AT for every page the arithmetic serves and stops
+        /// (`stop::RAM_IPA`) on a mismatch. Appended.
+        pub ram_ipa_mode: u64,
         /// PCID stage 1 (docs/restructure/pcid-design.md section 5): the counters of [`pcid`] (plain increments in every
         /// build), and the PCIDs (bit `p % 64` of word `p / 64`) this vCPU has made current since their last invalidation
         /// (`pcid_held`: what a resident that kept a PCID's entries would still hold, stage 2's slots without their count
@@ -5792,6 +5799,9 @@ pub mod stop {
     pub const INTERP_BUG: u64 = 86;
     /// The K1 guard-stop fixture banked state at the requested exact SGI (`io-test-hooks` only).
     pub const GUARD_TEST: u64 = 87;
+    /// `NATEMU_RAM_IPA=check` (tests only, `cache::Control::ram_ipa_mode`): a guest-RAM page's arithmetic IPA differed from
+    /// its AT S1E1R. `native`: the alias address, the arithmetic IPA, AT's (0 when it faulted).
+    pub const RAM_IPA: u64 = 88;
     /// The details of the interpreter's stops (`State::native[0]` bits 31:24).
     pub mod interp {
         pub const GATE: u64 = 6;
@@ -5848,6 +5858,7 @@ pub mod stop {
             INTERP_MODE => "interp_mode",
             INTERP_BUG => "interp_bug",
             GUARD_TEST => "guard_test",
+            RAM_IPA => "ram_ipa",
             _ => "none",
         }
     }

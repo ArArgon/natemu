@@ -2637,6 +2637,27 @@ def fa_fill_setup():
     loop = lambda pages: (f'mov rsi, {FA_W[w]:#x}\nmov ecx, {pages}\n.l:\nmov rax, [rsi]\nadd rsi, 0x1000\ndec ecx\njnz .l\njmp r13')
     for name, pages in (('fa-fill-counts', 32), ('fa-fill-counts-1', 1)):
         out[name] = (fa_c3(d, 0, uf(0)), [loop(pages)], {FA_W[w]: ptes, FA_W[w] + 0x10000: ptes2}, [zero(FA_W[w], 0x20000)], None, None)
+    # fa-fill-reuse (shadow-cost fix, DC ZVA zeroing of new shadow table pages, docs/restructure/shadow-fault-cost.md): a CR3 load
+    # returns the pool's bottom, so the next installs take the same table pages again, in order, and each must be zeroed. 20
+    # user 2 MiB regions (PD entries 2-21 of table A, each its own leaf table PT_r in CPU 1's unused table area), every leaf
+    # entry onto one frame: CPL 3 reads leaf indices 8, 40 and 511 of every region, CPL 0 clears those PTEs (no INVLPG) and
+    # reloads CR3, CPL 3 reads index 0 of every region in the same order, then index 40 of region 10: #PF 4 at that address.
+    # A table page reused without zeroing keeps its 8, 40 and 511 (some region's, whatever the order) and the last read
+    # succeeds instead (mutations `zva-stride`, `zva-early-return` in tests/system/run_fault_around_mutations.py).
+    regions, frame = 20, d + 0x1000
+    va = lambda r, j=0: 0x400000 + 0x200000 * r + 0x1000 * j
+    pt = lambda r: P.SYS_T(1, 0) + 0x1000 * r
+    pd = P.SYS_T(0, 0) + 0x2000
+    leaf = frame | PRES | RWB | USB | AB | DB
+    rmem = [{'addr': f'0x{pd + 16:x}', 'data': b''.join((pt(r) | PRES | RWB | USB | AB).to_bytes(8, 'little') for r in range(regions)).hex(),
+             'capture': False}]
+    rmem += [{'addr': f'0x{pt(r):x}', 'data': b''.join((leaf if j in (0, 8, 40, 511) else 0).to_bytes(8, 'little') for j in range(512)).hex(),
+              'capture': False} for r in range(regions)]
+    first = ''.join(f'mov rax, [{va(r, j):#x}]\n' for r in range(regions) for j in (8, 40, 511)) + 'jmp r13'
+    second = ''.join(f'mov rax, [{va(r):#x}]\n' for r in range(regions)) + f'mov rax, [{va(10, 40):#x}]\njmp r13'
+    clear = ''.join(f'    mov qword [{pt(r) + 8 * j:#x}], 0\n' for r in range(regions) for j in (8, 40, 511))
+    out['fa-fill-reuse'] = (fa_c3(d, 0, uf(0)) + clear + '    mov rax, cr3\n    mov cr3, rax\n' + fa_c3(d, 1, uf(1)), [first, second], {},
+                            rmem, None, (14, va(10, 40), 4))
     return out
 
 
