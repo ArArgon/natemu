@@ -92,11 +92,9 @@ pub fn insert(table: &mut [[u64; 2]], e: &Epochs, user: bool, va: u64, page: u64
             table[s] = first;
             return true;
         }
-        // Same shadow already recorded (in the same slot); a kept entry also covers a non-kept one of the same va.
-        if w[0] & !KEPT == first[0] & !KEPT
-            && page_of(w) == page & 0xffff_ffff
-            && (w[0] & KEPT != 0 || first[0] & KEPT == 0)
-        {
+        // Same shadow already recorded (the same space's half, the same slot). PCID stage 2: a kept entry no longer
+        // covers a non-kept one of the same va (a CPL 3 shadow of an upper-half page is a slot's, and must name it).
+        if w[0] == first[0] && page_of(w) == page & 0xffff_ffff {
             return true;
         }
     }
@@ -275,6 +273,21 @@ mod tests {
         let (mut unmapped, mut others) = (Vec::new(), Vec::new());
         assert_eq!(drop_page(&mut t, &e, 9, |va| unmapped.push(va), |s| others.push(s)), 2);
         assert!(others.is_empty() && unmapped.len() == 2);
+    }
+
+    /// A CPL 3 shadow of an upper-half page beside the kept half's of it: two entries, the user one naming its slot.
+    #[test]
+    fn a_kept_entry_does_not_cover_a_slots_own() {
+        let mut t = table();
+        let mut e = Epochs { full: 1, cr3: 1, lossy: 0, slot: 4, others: [1; SLOTS] };
+        let x = 0xffff_8880_0000_7000;
+        assert!(insert(&mut t, &e, false, x, 11)); // kept
+        assert!(insert(&mut t, &e, true, x, 11)); // slot 4's user space
+        e.others[4] = e.cr3;
+        (e.slot, e.cr3) = (5, 9);
+        let (mut unmapped, mut others) = (Vec::new(), Vec::new());
+        drop_page(&mut t, &e, 11, |va| unmapped.push(va), |s| others.push(s));
+        assert_eq!((unmapped, others), (vec![x], vec![4]));
     }
 
     #[test]

@@ -2247,9 +2247,13 @@ pub mod cache {
         pub const DROP_INVPCID: usize = 7;
         pub const DROP_WRITER: usize = 8;
         pub const DROP_GLOBAL: usize = 9;
-        pub const COUNT: usize = 10;
-        pub const NAMES: [&str; COUNT] =
-            ["kept", "restored", "emptied", "new", "evicted", "reset", "unsaved", "drop_invpcid", "drop_writer", "drop_global"];
+        /// Installs that found the current slot's sub-pool full and emptied it (design 2.2's capacity rule).
+        pub const CAPACITY: usize = 10;
+        pub const COUNT: usize = 11;
+        pub const NAMES: [&str; COUNT] = [
+            "kept", "restored", "emptied", "new", "evicted", "reset", "unsaved", "drop_invpcid", "drop_writer", "drop_global",
+            "capacity",
+        ];
     }
     /// [`Control::pcid`]'s counters. CR3 loads by form ([`LOADS`] + form): `HELD` bit 63 set (PCIDE = 1) to a PCID held
     /// since its last invalidation ([`Control::pcid_held`]: made current since, with no INVPCID of type 1 naming it, of

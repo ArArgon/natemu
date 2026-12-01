@@ -6998,6 +6998,7 @@ fn install_mapped(s: &mut State, va: u64, t: &paging::Translation, access: Acces
 /// memory; its stores never reach the shadow). Whatever the memory type: the image never changes, so the order of its reads
 /// cannot be seen. No writable bit or code mark is involved. On table capacity exhaustion, as [`install`].
 fn install_rom(s: &mut State, va: u64, gpa: u64, global: bool) {
+    tables::mark_global(va); // (its leaf's G is not passed here: an INVLPG of its region reaches every slot)
     let image = mmio::roms();
     if tables::install(s.cpu.cpl, va, &image, gpa, false, global).is_ok() {
         return;

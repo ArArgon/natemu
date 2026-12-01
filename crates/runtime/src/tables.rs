@@ -208,10 +208,30 @@ pub fn install(
     let page = ram.range(gpa & !4095, 4096).ok_or(Error::OutsideRam)?;
     let ipa = native(page as u64).ok_or(Error::OutsideRam)?;
     let mut space = space(user(cpl));
-    match global {
+    let install = |space: &mut Space<Tlb>| match global {
         true => space.map_global(va & !4095, ipa, writable),
         false => space.map(va & !4095, ipa, writable),
+    };
+    retry_capacity(&mut space, install)
+}
+/// PCID stage 2 (design 2.2's capacity rule): an install that found the current slot's sub-pool full empties that slot
+/// alone and tries once more ([`Space::empty_current_for_capacity`]; the writable-shadow map's entries of the slot die);
+/// a second failure, or a full kept half, is the caller's (every shadow reset).
+fn retry_capacity(space: &mut Space<Tlb>, mut install: impl FnMut(&mut Space<Tlb>) -> Result<(), Error>) -> Result<(), Error> {
+    match install(space) {
+        Err(Error::Capacity) if space.current_full() => {
+            let slot = space.empty_current_for_capacity();
+            crate::cache::writers_dropped(1 << slot);
+            crate::cache::control().pcid_switch[natemu_abi::execution::cache::pcid_switch::CAPACITY] += 1;
+            install(space)
+        }
+        other => other,
     }
+}
+/// PCID stage 2: `va` may hold a global translation in a slot (an all-ones or ROM shadow, whose leaf's G is not known):
+/// [`Space::mark_global`].
+pub fn mark_global(va: u64) {
+    space(false).mark_global(va)
 }
 /// The IPA of guest-physical page `gpa` of `ram` (its resident alias's, through the resident's own mapping), `None` outside it.
 pub fn ipa(ram: &GuestRam, gpa: u64) -> Option<u64> {
@@ -231,7 +251,9 @@ pub fn valid_slots(cpl: u64, va: u64, range: core::ops::Range<usize>) -> Result<
 /// L3 (amendment): shadow guest linear page `va`, which maps an unassigned guest-physical page, read-only onto the shared
 /// all-ones page (`natemu_abi::ALL_ONES_IPA`, read-only at stage 2 too; never executable: `PAGE` has PXN/UXN).
 pub fn install_ones(cpl: u64, va: u64) -> Result<(), Error> {
-    space(user(cpl)).map(va & !4095, natemu_abi::ALL_ONES_IPA, false)
+    let mut space = space(user(cpl));
+    space.mark_global(va);
+    retry_capacity(&mut space, |space| space.map(va & !4095, natemu_abi::ALL_ONES_IPA, false))
 }
 /// Removes the shadows of the 2 MiB-aligned range holding `va` from both spaces (an INVLPG). An address no space can map
 /// (the gap, or the upper half with TTBR1 walks off) has no shadow: nothing to remove.
