@@ -75,11 +75,48 @@ reads `--accurate` (nor `--daz`, `--ftz`, `--simd-unmasked` where those were rea
 discarded attempt's code generation no longer adds its reads. Such blocks can now be shared between floating-point
 modes in the cache.
 
+## December
+
+A second profile (November 30, M2 Max, offline replays of two recorded streams: `guest-build`, 154,109 requests, and
+`guest-startup32`, 64,177) found these plainly wasted per request, now removed:
+
+- **No screen-constant plan without a screen.** `FexcHoistPlan` walked every IR op to plan the SIMD DE screen's
+  constants; it now returns unless the precision pass placed a `FexcSimdSkip` op (`FexcPrecision::SimdSkips`).
+- **Flag elimination keeps its worklist and block map** (FEX fork) across compiles instead of allocating a deque and a
+  predecessor vector per IR block each time; the map grows to the largest unit's block count.
+- **One `DebugData`** for every attempt, its vectors' storage kept.
+- **No instruction-cache maintenance** (FEX fork) of the code `CompileCode` emits: fexc never runs it; the resident does
+  its own maintenance where it places a block (`synchronize_code`, `crates/runtime/src/cache.rs`).
+- **Per-op tests by table.** The fault-point and access predicates (`FexcPrecision::OpClasses`) and the JIT hooks' op
+  tests (`FexcNamesByOp`) are tables by IR op number, asked before any per-instruction set lookup; `FexcRecordOp` builds
+  no site record for an op that is no site, and the access switch runs for fault points only.
+
+Every reply of both streams is identical to `main`'s (code, JSON, object, extent and `args_read`). Replay time per
+request (an **experiment**: medians of three alternating replays in one batch, including the stdin replay's I/O, M2 Max):
+
+| commit (cumulative) | build ns/request | change | startup32 ns/request | change |
+|---|---|---|---|---|
+| `main` deeb2701 | 10,531 | | 10,505 | |
+| no screen-constant plan | 10,367 | -1.6% | 10,301 | -1.9% |
+| flag elimination's worklist and map kept | 10,118 | -3.9% | 10,065 | -4.2% |
+| one `DebugData` | 9,788 | -7.1% | 9,762 | -7.1% |
+| no instruction-cache maintenance | 9,584 | -9.0% | 9,562 | -9.0% |
+| predicates by table | 9,307 | -11.6% | 9,356 | -10.9% |
+| hooks' op tests by table | 9,300 | **-11.7%** | 9,225 | **-12.2%** |
+
+That batch ran beside other agents' work (runs spread up to 3%); in a quieter batch the hooks' table was 1.5% on its own
+on the build stream (9,106 → 8,970 ns).
+
+The pre-NZCV scan was not folded into flag elimination's walk: it runs forward over the IR before any elimination, with
+state that crosses IR blocks, while flag elimination walks each block backwards over the CFG and removes writers.
+
 ## Left as it is
 
 - Discarded attempts still pay for decoding and IR building. Avoiding that means deciding the cut from the decoded
   instructions.
-- FEX's control-flow graph, debug data, code buffer and decoder buffers allocate per compile (about 7% of samples).
+- FEX's code buffer, decoder buffers, dispatcher jump-block map and backend label maps still allocate per compile
+  (flag elimination's CFG and the debug data no longer do).
+- describe's and the object's joins (`JoinSites`, `CfInverted`, `MmioRecord`) still search linearly per row.
 - What remains is mostly FEX's own decoder, IR builder, passes, register allocator and code generator.
 - Compile-ahead (compiling a block's exits before they run) was prototyped on November 4 and not shipped (no gain: the
   extra compiles slowed the vCPUs' own). On this Paper start 79% of fresh compiles were a known exit of an earlier block,
