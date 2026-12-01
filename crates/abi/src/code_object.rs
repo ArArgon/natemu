@@ -370,7 +370,8 @@ pub fn pc_entries(code: &[u8], region: u32, mut each: impl FnMut(PcEntry)) -> Re
         } else if t >> 6 == 2 {
             // 16-bit: bits 5:0 the guest delta (signed), the next byte the native delta / 4 (signed).
             (i64::from(bytes(1)?[0] as i8) << 2, i64::from(((t << 2) as i8) >> 2), 2)
-        } else if t >> 5 == 6 {
+        } else if t == 0xc0 {
+            // 32-bit: exactly 0b110 << 5 (FEX's Decode takes any other byte from 0xc0 up as the 64-bit form).
             let b = bytes(8)?;
             (i64::from(i32::from_le_bytes(b[..4].try_into().unwrap())), i64::from(i32::from_le_bytes(b[4..].try_into().unwrap())), 9)
         } else {

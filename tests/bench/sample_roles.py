@@ -36,8 +36,9 @@ assert (HEADER.size, SITE.size, RELOC.size) == (128, 40, 16)
 
 def rip_entries(code: bytes, region: int):
     """The PC entries (native offset, guest offset) of `code` (an object's code, FEX's tail at `region`): FEX's RIP stream
-    (code_object.rs `pc_entries`; vl64pair: per entry the deltas from the previous one); ValueError if it is not in `code`."""
-    if region + 40 > len(code): raise ValueError('no tail')
+    (code_object.rs `pc_entries`; vl64pair: per entry the deltas from the previous one); none when `code` has no tail after
+    its region (a hand-made object's), ValueError when the stream does not lie in `code`."""
+    if region + 40 > len(code): return []
     n, at = struct.unpack_from('<II', code, region + 24)
     at += region
     out, host, guest = [], 0, 0
@@ -46,7 +47,7 @@ def rip_entries(code: bytes, region: int):
             t = code[at]
             if t >> 7 == 0: dh, dg, size = ((t & 15) + 1) << 2, (t >> 4 & 7) + 1, 1
             elif t >> 6 == 2: dg, dh, size = (t & 63) - (64 if t & 32 else 0), struct.unpack_from('<b', code, at + 1)[0] << 2, 2
-            elif t >> 5 == 6: (dh, dg), size = struct.unpack_from('<ii', code, at + 1), 9
+            elif t == 0xc0: (dh, dg), size = struct.unpack_from('<ii', code, at + 1), 9
             else: (dh, dg), size = struct.unpack_from('<qq', code, at + 1), 17
             host, guest, at = host + dh, guest + dg, at + size
             out.append((host, guest))

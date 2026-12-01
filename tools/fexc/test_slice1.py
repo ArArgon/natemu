@@ -715,7 +715,7 @@ class Slice1Cutting(unittest.TestCase):
                             end = data['code']['layout']['code_region_end']
                             self.assertFalse([o for o in range(4, end, 4) if struct.unpack_from('<I', code, o)[0] & ~31 in load])
                             obj = check_sites.read_object(path)
-                            self.assertEqual(obj['version'], 7)
+                            self.assertEqual(obj['version'], 8)
                             self.assertEqual(check_sites.object_vs_json(obj, data), [])
                             self.assertEqual(verify_precision.verify(data, Path(t))[0], [])
                             binary = path.read_bytes()

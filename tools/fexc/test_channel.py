@@ -80,8 +80,8 @@ def main():
         check(got == pipe_replies(fexc, mode, reqs), f'{mode}: {len(reqs)} replies equal the pipe\'s')
         c.post(b'')
         check(c.exit() == 0, f'{mode}: an empty request ends the server')
-    c = Chan(fexc, ['--channel-reply-cap', '405'])   # reqs[0]'s reply is 412 bytes, reqs[3]'s 401
-    c.post(reqs[0]); r = c.reply()
+    c = Chan(fexc, ['--channel-reply-cap', '405'])   # reqs[1]'s reply is 421 bytes, reqs[3]'s 401 (object version 5)
+    c.post(reqs[1]); r = c.reply()
     code, jl = struct.unpack_from('<iI', r)
     check(code == 2 and b'exceeds the channel' in r[20:20 + jl], f'a reply over the cap is an error reply: {r[20:20 + jl]!r}')
     c.post(reqs[3]); r = c.reply()
