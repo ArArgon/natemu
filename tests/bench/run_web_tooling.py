@@ -186,11 +186,11 @@ def runs_lines(runs: list) -> list:
         for t in TOOLS:
             for r in runs:
                 w = (r.get('windows') or {}).get(t)
-                if not w or not w.get('buckets_s'): continue
+                if not w: continue
                 busy = w.get('busy_s') or 1
                 it = f', iterations {w["iterations"]} at {w["iter_s_median"]} s (median)' if w.get('iterations') else ''
-                out.append(f'  {t} run {r["run"]}{"" if w.get("complete", True) else " (not finished)"}: wall {w["wall_s"]} s{it}, busy {busy} s: ' + ', '.join(
-                    f'{k} {v:.1f} s/{w.get("entries", {}).get(k, 0):,}' for k, v in w['buckets_s'].items() if k != 'halted' and v >= 0.03 * busy) +
+                out.append(f'  {t} run {r["run"]}{"" if w.get("complete", True) else " (not finished)"}: wall {w["wall_s"]} s{it}, busy {w.get("busy_s")} s: ' + ', '.join(
+                    f'{k} {v:.1f} s/{w.get("entries", {}).get(k, 0):,}' for k, v in (w.get('buckets_s') or {}).items() if k != 'halted' and v >= 0.03 * busy) +
                     '; ' + ', '.join(f'{k} {v:,}' for k, v in (w.get('counters') or {}).items()))
     return out
 
