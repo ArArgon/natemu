@@ -736,6 +736,14 @@ reproduction defects block.
   `guest-hackbench` and `guest-locks` 4v level. **Not kept:** no gain beyond the noise on the Mac mini for a new path.
   `guest-mem` 1v stays about +5% against `main` (the kernel's guard stubs between global pages: a design change).
 
+- **SciMark at the final build** ([u7-scimark.md](u7-scimark.md); new bench case `guest-scimark-sample`; rented M4
+  experiments). Sparse: placement only (the same hot code and words on both sides, no store mechanism in its samples;
+  the store's 3,183-3,562 Mflops inside `main`'s 3,145-3,963). Monte Carlo: about -10% from the guard stub on its two
+  cross-page calls into `Random_nextDouble` an iteration (8-9.5% of its samples, none on `main`), plus a per-boot
+  placement mode on both sides (the callee's hot entry at 4 mod 8: about -10%). Both fixes are design work: the
+  check that falls into the body did not move `guest-7zip` or `guest-mem` (A/B 12), and 8-byte hot entries need a
+  rule for the hot zone's shared first word.
+
 ### U7 Land
 
 - **Work:** section 9's full mutation set; the gate at the exact commit (a mosaic allowed); the scorecard against `main`
