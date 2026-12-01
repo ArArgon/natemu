@@ -4519,6 +4519,10 @@ pub struct Compiler {
     /// resident's transaction), as in a step (the CLI's `[debug] inline_gather` or `--set debug.inline_gather`; NATEMU_INLINE_GATHER=on|off overrides it for every driver, [`run`]). Fixed for
     /// the process: the argument is part of the request, so of the persistent cache's key.
     pub inline_gather: bool,
+    /// PCMPxSTRx inside the block (the default); false sends fexc `--string-svc`, under which each one is the resident's
+    /// `svc #STRING` (the oracle the i6b cases compare the inline code with). Tests only: NATEMU_INLINE_STRING=on|off, [`run`].
+    /// Part of the request, so of the persistent cache's key.
+    pub inline_string: bool,
     /// PIC study stage 2: the resident's [`cache::Control::pic`] ([`cache::PIC_USER`] by default; the program driver's
     /// [`cache::PIC_ALL`]); `NATEMU_PIC=off|user|user64|all` overrides it (`user64`: 32-bit code not shared, copied).
     pub pic: u64,
@@ -4767,6 +4771,7 @@ impl Compiler {
             writable_on_read: true,
             fault_around: natemu_abi::fault_around::DEFAULT_WINDOW,
             inline_gather: true,
+            inline_string: true,
             pic: cache::PIC_USER,
             deadline: COMPILE_DEADLINE,
             slowest: Duration::ZERO,
@@ -5584,7 +5589,7 @@ impl Compiler {
             arg(&mut body, b"--x87-guess");
             arg(&mut body, format!("{:#x}", self.x87_guess).as_bytes());
         }
-        for (on, a) in [(self.cpl0, &b"--cpl0"[..]), (self.tsc, b"--tsc"), (self.bulk, b"--bulk"), (!self.inline_gather, b"--no-inline-gather")] {
+        for (on, a) in [(self.cpl0, &b"--cpl0"[..]), (self.tsc, b"--tsc"), (self.bulk, b"--bulk"), (!self.inline_gather, b"--no-inline-gather"), (!self.inline_string, b"--string-svc")] {
             if on {
                 arg(&mut body, a);
             }
@@ -5969,6 +5974,12 @@ pub fn parse_inline_gather(text: &str) -> std::result::Result<bool, String> {
     }
 }
 
+/// `NATEMU_INLINE_STRING`'s value (tests only): whether PCMPxSTRx runs inside the block (on, the default) or through the
+/// resident's `svc #STRING` (off: fexc's `--string-svc`).
+pub fn parse_inline_string(text: &str) -> std::result::Result<bool, String> {
+    parse_inline_gather(text).map_err(|_| format!("NATEMU_INLINE_STRING={text}: on or off"))
+}
+
 /// `--writable-on-read`'s (and `NATEMU_WRITABLE_ON_READ`'s) value: whether a demand read installs the shadow writable (chunk 1 of the
 /// fault-around plan) or read-only (before it).
 pub fn parse_writable_on_read(text: &str) -> std::result::Result<bool, String> {
@@ -6143,6 +6154,9 @@ pub fn run(
     // inline_gather`).
     if let Ok(v) = std::env::var("NATEMU_INLINE_GATHER") {
         compiler.inline_gather = parse_inline_gather(&v)?;
+    }
+    if let Ok(v) = std::env::var("NATEMU_INLINE_STRING") {
+        compiler.inline_string = parse_inline_string(&v)?;
     }
     let pic = match std::env::var("NATEMU_PIC").as_deref() {
         Ok("off") => cache::PIC_OFF,
@@ -10474,7 +10488,7 @@ mod tests {
                 }
             }
             args.extend(c.x87.iter().cloned());
-            for (on, a) in [(c.cpl0, "--cpl0"), (c.tsc, "--tsc"), (c.bulk, "--bulk"), (!c.inline_gather, "--no-inline-gather")] {
+            for (on, a) in [(c.cpl0, "--cpl0"), (c.tsc, "--tsc"), (c.bulk, "--bulk"), (!c.inline_gather, "--no-inline-gather"), (!c.inline_string, "--string-svc")] {
                 if on {
                     args.push(a.into());
                 }

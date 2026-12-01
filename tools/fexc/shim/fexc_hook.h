@@ -289,6 +289,8 @@ inline bool fexc_no_bulk_movs;
 // FS or GS runs inside the block (AVX128_VPGATHER: one FexcGatherLoad per element). Not a FexcArg: fixed for the host process,
 // and part of the request (so of the persistent cache's key).
 inline bool fexc_no_inline_gather;
+// --string-svc (tests only): PCMPxSTRx through the resident (`svc #STRING`, the oracle) instead of inline (FexcStringSvc).
+inline bool fexc_string_svc;
 // Profile slice1 (perf chunk 15): the request is at CPL 0 (`--cpl0`, from the host; never for a single-instruction step):
 // the one-byte CLI and STI are translated inline (patch 0031, `FexcInterruptFlagOp`; the rules are `Cut`'s).
 inline FexcArg<bool, FEXC_ARG_CPL0> fexc_cpl0;
