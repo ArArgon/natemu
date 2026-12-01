@@ -397,7 +397,12 @@ for PTI's page-table switches yet. The cloud-image workload above, on the M4 wit
 | `mitigations=off` | 705 s |
 
 The PTI run used an earlier version of the test script. On individual programs, Linux's other
-mitigations cost about 1% once PTI is off. See the
+mitigations cost about 1% once PTI is off.
+
+The PTI canary, bench case `guest-hackbench-pti` (`hackbench` at 1 vCPU with the kernel's default mitigations and
+`pti=on`; Mac mini M4, natemu 9271ac3b, December 1, 2026, one boot's first run): 661 s, against `hackbench`'s 11.3 s
+with `mitigations=off` in the same session. Every system call switches page tables twice, and each switch costs what
+a process switch does. See the
 [README](../README.md#performance-and-cpu-vulnerability-mitigations) for how to avoid the cost.
 
 ## Reproducing
