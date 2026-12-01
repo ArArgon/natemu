@@ -727,6 +727,15 @@ reproduction defects block.
   2.99 s; `shared-stop::tail` fails on the stack (M2 run `20261130-135027-8d6d`). **Not kept:** no gain on 7-Zip, and
   the residual +2.6% there is left as a trade-off candidate.
 
+- **A/B 13: `u7-trip` @`428fdd07`** (`find_from` takes a current system decode or L1 block before the full lookup;
+  [u7-trip.md] on its branch; rented M4 experiment: shared-L2 lookups 5.92M → 0.41M on `guest-mem-profile`,
+  `guest-mem` -2.7% on a shared machine). Mac mini M4, against `d56894a0` (`~/natemu-u7c`, `~/natemu-u7cr`; one run
+  `20261130-163345-5db8` … `-163641-c1dd`, then two interleaved rounds `-163722-38c0` … `-164054-dc99`): `guest-mem` 1v
+  6.524 / 6.531 → 6.443 / 6.450 s (-1.2%; the base's five runs today spread 6.50-6.55), `guest-hackbench32-int80`
+  25.31 / 25.73 → 25.80 / 25.78 s (+1.4%, inside the base's 25.14-25.73), `guest-build` 1v, `guest-mem` 4v,
+  `guest-hackbench` and `guest-locks` 4v level. **Not kept:** no gain beyond the noise on the Mac mini for a new path.
+  `guest-mem` 1v stays about +5% against `main` (the kernel's guard stubs between global pages: a design change).
+
 ### U7 Land
 
 - **Work:** section 9's full mutation set; the gate at the exact commit (a mosaic allowed); the scorecard against `main`
