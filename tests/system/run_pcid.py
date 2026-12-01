@@ -784,7 +784,7 @@ def smc(n, variant, mutate):
                  cpus=2 if two else None)]
 
 
-def smp(n, variant, mutate):
+def smp_case(n, variant, mutate):
     """Two vCPUs on one address space: both load vCPU 0's root P with PCID 1 (and each its own Q, PCID 2, mapping V
     onto the frame as code). The writer (vCPU 0, `shared`; vCPU 1, `swap`) stores the round through D under P and
     switches to Q with bit 63 (its P slot waits, holding a writable shadow of the frame); the other vCPU reads D under P
@@ -890,7 +890,9 @@ def compat(n, variant, mutate):
         svc = (f'    mov ebx, ebx\n    cmp rbx, 99\n    je svc_end{v}\n    mov rax, [{CR3TAB(v):#x} + rbx * 8]\n    mov cr3, rax\n    iretq\n'
                f'svc_end{v}:\n    mov r8d, [{CHK(v):#x}]\n    mov r9d, [{BAD(v):#x}]\n    mov r14d, [{FIRSTB(v):#x}]\n'
                '    xor r15d, r15d\n    add rsp, 40\n    jmp pcid_end\n')
-        body = (cr4_or(PCIDE) + U.to_user(v, 'pcid_c32', cs=0x2b) + '    bits 32\npcid_c32:\n' + text
+        # (Compatibility mode uses DS and ES: the DPL 3 data segment, FS and GS null.)
+        segs = '    mov eax, 0x1b\n    mov ds, eax\n    mov es, eax\n    xor eax, eax\n    mov fs, eax\n    mov gs, eax\n'
+        body = (cr4_or(PCIDE) + segs + U.to_user(v, 'pcid_c32', cs=0x2b) + '    bits 32\npcid_c32:\n' + text
                 + load(99) + '    bits 64\n')
         bodies.append(program(v, p4, body, svc=svc))
         c = Checks(v, mutate)
@@ -941,7 +943,7 @@ CASES = {'pcid-arch': ('base', 'user', 'interp-pg', 'interp-cr3', 'interp-nolma'
          'pcid-smp': ('shared', 'swap'), 'pcid-compat': ('base',)}
 BUILD = {'pcid-arch': arch, 'pcid-flush': flush, 'pcid-invpcid': invpcid_case, 'pcid-pcide': pcide, 'pcid-controls': controls,
          'pcid-recycle': recycle, 'pcid-root-swap': root_swap, 'pcid-global': global_pages, 'pcid-nonglobal-kept': nonglobal_kept,
-         'pcid-smc': smc, 'pcid-smp': smp, 'pcid-compat': compat}
+         'pcid-smc': smc, 'pcid-smp': smp_case, 'pcid-compat': compat}
 
 
 def run_one(a, case, n, block, r):
