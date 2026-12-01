@@ -635,6 +635,14 @@ needs = { cores = 4, perf = true }
 argv = ["tests/system/run_u4.py", "--case", "guard-xkill", "--variant", "far", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
+[suite.cases."u4-guard-xkill-far-pic"]
+argv = ["tests/system/run_u4.py", "--case", "guard-xkill", "--variant", "far-pic", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 4, perf = true }
+
+[suite.cases."u4-guard-xkill-far-global"]
+argv = ["tests/system/run_u4.py", "--case", "guard-xkill", "--variant", "far-global", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 4, perf = true }
+
 [suite.cases."u4-xas-link"]
 argv = ["tests/system/run_u4.py", "--case", "xas-link", "--variant", "base", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }

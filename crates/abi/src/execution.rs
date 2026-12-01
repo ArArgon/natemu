@@ -2199,6 +2199,11 @@ pub mod cache {
         /// enters the body at every such fill, whatever the rate.
         pub low_cr3_off: u64,
         pub low_cr3: LowCr3,
+        /// U6, test only (the host's `NATEMU_GUARD_FAR_TEST=1`; 0, the default: off): a dead guard stub's forward takes
+        /// its live successor's stub as out of `b` reach wherever it is, so the dead stub is made checked
+        /// ([`Unified::guard_checked`]) at every forward, not only when the store placed the successor in another
+        /// region. Appended.
+        pub guard_far_test: u64,
     }
     /// U6 (docs/restructure/u6-locks.md): minimum non-global CR3 loads before a vCPU's low-CR3 period can begin (keeps
     /// bare-metal guard tests deterministic).

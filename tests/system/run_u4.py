@@ -39,10 +39,16 @@ Cases (vCPU 0 is the writer or coordinator; the others are readers):
   at the fourth kill. `pic` (U6) as `user` with A's and B's frames mapped at two more places and the readers calling A
   at those two in turn: the second place makes position-independent translations of A and B, A's link to B is a
   guarded one into B's translation (its stub takes the page from x0), and the kills leave dead stubs of both kinds.
-  `far` (U6) as `user` in a store of four regions that take one chunk of code each (`NATEMU_STORE_REGION_CAP`): B's
-  next copy is placed in another region, at times out of `b` reach of the dead stub, which is then made checked (its
-  miss goes to the dispatcher slot); 3200 rounds. `forward_none.far` and `guard_checked` are metrics only: whether a
-  copy lands two regions on depends on which vCPU places it (no deterministic trigger yet).
+  `far` (U6) as `user` in a store of four regions that take one chunk of code each (`NATEMU_STORE_REGION_CAP`), and
+  under `NATEMU_GUARD_FAR_TEST=1`, which takes every dead stub's live successor as out of `b` reach (the store's own
+  placement does so only when a copy lands two regions on, which depends on which vCPU places it): each dead stub is
+  then made checked, its miss's last word `b` its context's dispatcher slot in its own region's head, and passes
+  through it no longer trap. Strict: `guard_checked` >= 1, `guard_forwards` <= 0, `forward_none.far` at most 4 a
+  vCPU (a stub's first misses, before it is made checked; without it every call through the dead stub is one) and
+  `guard_miss_dead` at most 4 per kill and vCPU; `NATEMU_CHECK_LINKS` set, every vCPU's `check_links` must pass (the host accepts the checked word only at a
+  dead stub, to its own context's slot). `far-pic` the same over `pic`'s layout (the position-independent stub's
+  miss word, +60); `far-global` at CPL 0 with A's and B's frames at upper-half addresses through global leaves (CR4.PGE
+  set), so A's link to B is guarded by the global-page code TLB and the dead stubs are global ones.
 - `xas-link`: every vCPU has its own CR3; S (`jmp T`, T on the next page) maps the same frame in every space, T's page
   another frame per vCPU (`mov eax, 0x5000 + v; ret`): each vCPU calls S K times and gets its own T every time. `base`
   at CPL 0 (checked links), `user` at CPL 3 (guarded).
@@ -149,7 +155,7 @@ GPR = ('rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi', 'r8', 'r9', 'r10'
 
 CASES = {'xsmc-storm': ('direct', 'in-page', 'checked', 'guarded', 'computed', 'crossing', 'ram-alias', 'dma', 'one-region'),
          'herd': ('base',), 'link-peer': ('base',), 'spec-mix': ('base',), 'bp-adopt': ('base',),
-         'guard-xkill': ('base', 'user', 'wrap', 'pic', 'far'), 'xas-link': ('base', 'user'), 'gtlb': ('base', 'large'), 'spin-link': ('base',),
+         'guard-xkill': ('base', 'user', 'wrap', 'pic', 'far', 'far-pic', 'far-global'), 'xas-link': ('base', 'user'), 'gtlb': ('base', 'large'), 'spin-link': ('base',),
          'l1-direct': ('base', 'off', 'rate'), 'sys-drop': ('base',), 'cr3-list': ('base',), 'alias-chain': ('base',)}
 
 
@@ -593,21 +599,26 @@ def bp_adopt(n, variant, mutate):
 
 
 def guard_xkill(n, variant, mutate):
+    far = variant.startswith('far')
     W = 3200 if variant == 'far' else 400   # (`far`: enough kills that B's copies fill several regions' chunks)
     B, IMMB, DATAB = PB + 0x203, PB + 0x204, PB + 0x800
     page = bytearray(b'\x90' * 0x1000)
     page[0x203:0x209] = b'\xb8' + bytes(4) + b'\xc3'
     funcs = [(PA, b'\xe9' + (B - (PA + 5)).to_bytes(4, 'little', signed=True)), (PB, bytes(page))]
-    if variant == 'pic':   # (`cmp eax, eax; je B`: a conditional jump ends A's block at every block size)
+    if variant in ('pic', 'far-pic'):   # (`cmp eax, eax; je B`: a conditional jump ends A's block at every block size)
         funcs[0] = (PA, b'\x39\xc0\x0f\x84' + (B - (PA + 8)).to_bytes(4, 'little', signed=True))
     call = f'    call {PA:#x}'
+    pge = ''
+    if variant == 'far-global':   # (A at KHI + 0x1000, B at KHI + 0x2000: the jump between them is unchanged; rsi, as the
+        # writer's edx holds the value it wants)
+        call, pge = f'    mov rsi, {KHI + 0x1000:#x}\n    call rsi', '    mov rax, cr4\n    or rax, 0x80\n    mov cr4, rax\n'
     lw = lab('g')
     loop = (f'    mov r8d, 1\n{lw}:\n    mov [{DATAB:#x}], r8d\n    mov edx, r8d\n    shr edx, 3\n    test r8d, 7\n    jnz {lw}_n\n'
             f'    mov [{IMMB:#x}], edx\n{lw}_n:\n{call}\n    cmp eax, edx\n    je {lw}_ok\n    inc r9\n' + FIRST.format(l=f'{lw}_ok', tag='r8d') + f'{lw}_ok:\n    inc r8d\n'
             f'    cmp r8d, {W + 1}\n    jne {lw}\n')
     final, s3b = W >> 3, None
     stale = f'    mov dword [{IMMB:#x}], {final - 1}\n' if mutate else ''
-    w = '    xor r9d, r9d\n'
+    w = pge + '    xor r9d, r9d\n'
     if variant == 'wrap':
         # B's page preset to generation 0xFFFC before anyone executes from it (the hook refuses a page with a code mark):
         # its low 16 bits wrap at the fourth kill, under live guarded links.
@@ -619,13 +630,23 @@ def guard_xkill(n, variant, mutate):
     cr3 = None
     if variant == 'base':
         readers, mem = [gate_go + reader(v, call, IMMB) for v in range(1, n)], []
-    elif variant == 'pic':
+    elif variant in ('pic', 'far-pic'):
         # A and B at HI and at HI + 0x10000 too (every vCPU's tables alike): the readers call A there, one place and
         # the other in turn (r8 counts their calls).
         mem, cr3 = tables(n, lambda v: {0: PA, 1: PB, 16: PA, 17: PB})
         alias = f'    mov rdx, {HI:#x}\n    mov rax, r8\n    and eax, 1\n    shl rax, 16\n    add rdx, rax\n    call rdx'
         users = [user_body(v, reader(v, alias, IMMB)) for v in range(1, n)]
         readers, mem = [b for _, b in users], mem + [x for m, _ in users for x in m]
+    elif variant == 'far-global':
+        # Every vCPU its own PML4: the low tables, and PML4[511] -> PDPT -> PD -> a table of two 4 KiB global leaves
+        # (page 1: A's frame, page 2: B's).
+        mem, cr3 = tables(n)[0][:3], []
+        for v in range(n):
+            b = HIGH_TABLES + 0x4000 * v
+            mem += [(b, qwords({0: (TABLES + 0x1000) | NONLEAF, 511: (b + 0x1000) | NONLEAF})), (b + 0x1000, qwords({0: (b + 0x2000) | NONLEAF})),
+                    (b + 0x2000, qwords({0: (b + 0x3000) | NONLEAF})), (b + 0x3000, qwords({1: PA | LEAF4K | GLOBAL, 2: PB | LEAF4K | GLOBAL}))]
+            cr3.append(b)
+        readers = [pge + reader(v, call, IMMB) for v in range(1, n)]
     else:   # readers at CPL 3: guard A's links (user context, non-global leaves)
         users = [user_body(v, gate_go + reader(v, call, IMMB)) for v in range(1, n)]
         readers, mem = [b for _, b in users], [x for m, _ in users for x in m]
@@ -643,21 +664,35 @@ def guard_xkill(n, variant, mutate):
         return p
     if variant == 'base':   # (CPL 0: no guarded link anywhere)
         counters = [('unified', 'links_checked', '>=', 1), ('unified', 'links_guarded', '<=', 0)]
-    elif variant == 'pic':
+    elif variant in ('pic', 'far-pic'):
         # (At the default block size a kill a round leaves the one link little time: counted at block size 1.)
         counters = [('unified', 'links_guarded_pic', '>=', 1, 'block-1'), ('unified', 'guard_miss_dead', '>=', 1)] if n > 1 else []
+    elif variant == 'far-global':
+        counters = [('unified', 'links_guarded_sup', '>=', 1), ('unified', 'guard_misses_global', '>=', 1)] if n > 1 else []
     else:
         counters = [('unified', 'links_guarded', '>=', 1), ('unified', 'guard_miss_dead', '>=', 1)] if n > 1 else []
     if variant == 'wrap':
         counters += [('unified', 'gen16_wraps', '>=', 1), ('unified', 'resets.wrap', '>=', 1)]
     metrics = [('unified', 'links_guarded_pic'), ('unified', 'guard_misses_pic'), ('unified', 'guard_forwards')] if variant == 'pic' else []
-    metrics += [('unified', 'guard_forwards'), ('unified', 'forward_none.far'), ('unified', 'guard_checked')] if variant == 'far' else []
+    if far and n > 1:
+        # (Every dead stub made checked, none forwarded. A link's dead stub reaches the forward once a vCPU or so, then
+        # sends its passes to the slot: `forward_none.far` a few per vCPU, not one per call through it; and the dead
+        # misses, which include the stubs that peers' L1 entries enter until a kill's kick lands, a few per kill and
+        # vCPU.)
+        counters += [('unified', 'guard_checked', '>=', 1), ('unified', 'guard_forwards', '<=', 0),
+                     ('unified', 'forward_none.far', '<=', 4 * n), ('unified', 'guard_miss_dead', '<=', ('unified', 'kills', 4 * n))]
+    metrics += [('unified', 'guard_forwards'), ('unified', 'forward_none.far'), ('unified', 'guard_checked'), ('unified', 'guard_miss_dead'),
+                ('unified', 'kills')] if far else []
     run = dict(tag=variant, metrics=metrics, bodies=[w] + readers, funcs=funcs, memory=mem, env={'NATEMU_PIC': 'off'}, shape=False, s3b=s3b,
                judge=judge, counters=counters)
     if variant == 'far':   # (four regions of 126 MiB, one 256 KiB chunk of code each)
         run.update(extra=['--shared-code', '504'], env={'NATEMU_PIC': 'off', 'NATEMU_STORE_REGION_CAP': '1'})
-    if variant == 'pic':   # (position-independent translations on: the default)
+    if variant in ('pic', 'far-pic'):   # (position-independent translations on: the default)
         run.update(cr3=cr3, env={})
+    if variant == 'far-global':
+        run.update(cr3=cr3)
+    if far:   # (the test hook; the host's self-check of every stub after the run)
+        run.update(env=dict(run['env'], NATEMU_GUARD_FAR_TEST='1', NATEMU_CHECK_LINKS='1'), check_links=True)
     return [run]
 
 
@@ -976,7 +1011,8 @@ BUILD = {'alias-chain': alias_chain, 'cr3-list': cr3_list, 'sys-drop': sys_drop,
 # ---- Running and judging ------------------------------------------------------------------------------------------
 CLEAR = ('NATEMU_STOP_TEST', 'NATEMU_PIC_TEST', 'NATEMU_STORE_TEST', 'NATEMU_STORE_TEST_WATCH', 'NATEMU_STORE_OFF',
          'NATEMU_STORE_CODE_LIMIT', 'NATEMU_STORE_RECORD_LIMIT', 'NATEMU_STORE_L2_LIMIT', 'NATEMU_STORE_L2_WINDOW',
-         'NATEMU_STORE_REGION_CAP', 'NATEMU_CHECK_BLOCK_AT', 'NATEMU_LINK_FORM', 'NATEMU_GUARDS', 'NATEMU_PIC', 'NATEMU_LOW_CR3')
+         'NATEMU_STORE_REGION_CAP', 'NATEMU_CHECK_BLOCK_AT', 'NATEMU_LINK_FORM', 'NATEMU_GUARDS', 'NATEMU_PIC', 'NATEMU_LOW_CR3',
+         'NATEMU_GUARD_FAR_TEST', 'NATEMU_CHECK_LINKS')
 
 
 def field(obj, name):
@@ -1013,8 +1049,14 @@ def counter_checks(out, checks, block):
         if only and (block if only[0] == 'default-block' else not block):
             continue
         got = counter_value(out, cpus, where, name)
-        key = f'{where}.{name} {op} {bound}'
-        if got is None:
+        if isinstance(bound, tuple):   # (another counter times a factor)
+            bw, bn, factor = bound
+            other = counter_value(out, cpus, bw, bn)
+            key = f'{where}.{name} {op} {factor} * {bw}.{bn}'
+            bound = None if other is None else factor * other
+        else:
+            key = f'{where}.{name} {op} {bound}'
+        if got is None or bound is None:
             res[key] = 'skip: counter absent'
         else:
             ok = got >= bound if op == '>=' else got <= bound
@@ -1047,6 +1089,10 @@ def run_one(a, case, n, block, r):
             if c['stop'] != 'reached' or smp.num(c['rip']) != ends[v]:
                 problems.append(f"cpu{v} stopped {c['stop']} {c['reason']} at {c['rip']} (end {ends[v]:#x})")
             problems += [f'cpu{v} {p}' for p in s3.per_vcpu_checks(c) if 'host requests' not in p]
+        if r.get('check_links'):   # (`NATEMU_CHECK_LINKS`: the host's self-check, one line a vCPU)
+            ok, failed = err.count('check_links ok'), err.count('check_links FAILED')
+            if failed or ok != len(cpus):
+                problems.append(f'check_links: {ok} of {len(cpus)} vCPUs ok, {failed} failed')
         if not problems:
             oracle = r['judge']([gprs(c) for c in cpus])
             problems += oracle

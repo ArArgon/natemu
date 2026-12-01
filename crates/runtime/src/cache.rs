@@ -3047,8 +3047,8 @@ fn forward(stub: u64, live: &Block) {
         return;
     }
     // (Out of reach first: the checked word is no direct link, and needs neither the limits nor the peers' sync, as a
-    // checked link does not in [`link`].)
-    let reach = crate::cache_s1::branch_in_reach(stub, to);
+    // checked link does not in [`link`]. `NATEMU_GUARD_FAR_TEST` takes every successor as out of reach.)
+    let reach = if control().guard_far_test != 0 { None } else { crate::cache_s1::branch_in_reach(stub, to) };
     let Some(b) = reach else {
         control().unified.forward_none[4] += 1;
         check_stub(dead, stub);

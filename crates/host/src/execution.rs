@@ -6154,6 +6154,15 @@ pub fn run(
         Err(e) => return Err(format!("NATEMU_LOW_CR3: {e}")),
     };
     area.write_record(control + std::mem::offset_of!(cache::Control, low_cr3_off), low_cr3);
+    // U6, test only (K1's `u4-guard-xkill-far*`): NATEMU_GUARD_FAR_TEST=1 takes every dead guard stub's successor as out
+    // of `b` reach, so the stub is made checked (`cache::Control::guard_far_test`).
+    let guard_far = match std::env::var("NATEMU_GUARD_FAR_TEST").as_deref() {
+        Ok("1") => 1u64,
+        Ok("0") | Ok("") | Err(std::env::VarError::NotPresent) => 0,
+        Ok(other) => return Err(format!("NATEMU_GUARD_FAR_TEST={other}: 0 or 1")),
+        Err(e) => return Err(format!("NATEMU_GUARD_FAR_TEST: {e}")),
+    };
+    area.write_record(control + std::mem::offset_of!(cache::Control, guard_far_test), guard_far);
     // Tests only (M2 Part 2): NATEMU_INTERPRETER=off stops a vCPU at the boot-time interpreter's entry, as before it ran.
     area.write_record(
         control + std::mem::offset_of!(cache::Control, interpreter_off),
