@@ -1,7 +1,8 @@
 #!/bin/bash
 # container.sh: the Web Tooling Benchmark's guest userland (debug case web-tooling-profile,
 # tests/bench/run_web_tooling.py): Debian 13's Node.js and BusyBox, and the V8 team's Web Tooling Benchmark v0.5.3
-# (v8/web-tooling-benchmark at WTB_COMMIT) built to its single-file bundle /wtb/cli.js, as one zstd-compressed newc cpio.
+# (v8/web-tooling-benchmark at WTB_COMMIT) built to its single-file bundle /wtb/cli.js, as one zstd-compressed newc cpio,
+# and the same build's browser page as the folder /work/browser (the desktop profile's webtooling phase).
 # testkit runs it in the amd64 Debian builder (testkit/inputs.py:web_tooling_inputs); /recipe is this folder
 # (read-only), /work the output: userland.cpio.zst, packages.txt and versions.txt.
 #
@@ -33,8 +34,15 @@ cd /build && git checkout -q "$WTB_COMMIT" && test "$(git rev-parse HEAD)" = "$W
 npm ci --no-audit --no-fund >/build/npm.log 2>&1 || { tail -40 /build/npm.log >&2; exit 1; }
 test -s dist/cli.js || { echo 'npm ci wrote no dist/cli.js' >&2; tail -40 /build/npm.log >&2; exit 1; }
 mkdir -p /wtb && cp dist/cli.js /wtb/cli.js
+# The same build's browser page (dist/index.html, browser.js, style.css, Logo.png), beside the userland, not in it:
+# /work/browser, which the desktop profile's webtooling phase serves to Chromium (tests/bench/run_desktop.py).
+for f in index.html browser.js style.css Logo.png; do
+  test -s dist/$f || { echo "the build wrote no dist/$f" >&2; tail -40 /build/npm.log >&2; exit 1; }
+done
+grep -q 'src="browser.js"' dist/index.html || { echo 'dist/index.html does not load browser.js' >&2; exit 1; }
+rm -rf /work/browser && mkdir -p /work/browser && cp dist/index.html dist/browser.js dist/style.css dist/Logo.png /work/browser/
 { echo "wtb $(git rev-parse HEAD)"; echo "node $(node --version)"; echo "npm $(npm --version)"
-  echo "cli.js $(sha256sum /wtb/cli.js | cut -d' ' -f1)"; } > /work/versions.txt
+  echo "cli.js $(sha256sum /wtb/cli.js | cut -d' ' -f1)"; echo "browser.js $(sha256sum /work/browser/browser.js | cut -d' ' -f1)"; } > /work/versions.txt
 cd / && rm -rf /build /root/.npm /root/.cache /root/.config
 apt-get purge -y -qq npm git ca-certificates >/dev/null
 apt-get autoremove -y -qq --purge >/dev/null

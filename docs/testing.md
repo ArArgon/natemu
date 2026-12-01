@@ -463,7 +463,12 @@ untimed boot of the same workload and the measured one, as a desktop's next sess
 nothing reaches; `-norandmaps` is an experiment, the guest's address-space randomization off. `desktop-kde-click-*` start
 Konsole and Dolphin as a user does, through natemu's PS/2 keyboard (the launcher, the name, Enter: Plasma's launcher, KIO
 and a systemd app unit), timed from the key through the launcher's D-Bus call to systemd and the process's creation to its
-first window. `desktop-kde-browser-*` are the browsers' starts and Speedometer's (the sampled one without Speedometer:
+first window. `desktop-kde-webtooling-profile` runs the Web Tooling Benchmark's browser page in Chromium twice on the
+same page (the page's "Start test", then "Test again"; the page is `web-tooling-inputs`' browser build), reporting each
+run's and each tool's runs per second, wall time and seconds per iteration; `web-tooling-rerun` in the `debug` suite is
+the same on Node.js (two runs of the suite in one process). The benchmark itself is slower the second time (acorn and
+babel several times, on any machine), so compare a run with the same run elsewhere, not with the first.
+`desktop-kde-browser-*` are the browsers' starts and Speedometer's (the sampled one without Speedometer:
 V8's code makes the sampler's objects file outgrow a 16 GB Mac's free disk). Each window also gets its CR3 loads per
 second, the switch-related buckets (`tlb`, `relink`, `link`, `abort`, `shadow`, `revalidate`) and link suspensions and
 relinks (the timing log's `snapc` lines), and the split of its 5 ms intervals by how many vCPUs were busy (about one: the

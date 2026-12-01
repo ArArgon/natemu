@@ -793,6 +793,15 @@ argv = ["python3", "tests/bench/run_desktop.py", "run", "--emu", "natemu", "--ke
         "--out", "{out}", "--name", "desktop-kde-browser-profile", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_perf}",
         "--phases", "idle,browsers,speedometer", "--perf-log"]
 
+# desktop-kde-webtooling-profile: the Web Tooling Benchmark's browser page in Chromium, run twice on the same page
+# (phase webtooling: wtb-hook.js clicks "Start test", then "Test again"; the page is web-tooling-inputs' browser build),
+# for at most 1800 guest seconds: each run's and each tool's runs/s, wall time, seconds per iteration and buckets, from
+# the hook's lines. A second run the cap cuts short reports the rate it had.
+[suite.cases.desktop-kde-webtooling-profile]
+argv = ["python3", "tests/bench/run_desktop.py", "run", "--emu", "natemu", "--kernel", "{kernel}", "--inputs", "{desktop_inputs}",
+        "--out", "{out}", "--name", "desktop-kde-webtooling-profile", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_perf}",
+        "--phases", "idle,webtooling", "--perf-log", "--web-tooling-inputs", "{web_tooling_inputs}", "--wtb-cap", "1800", "--cap", "3300"]
+
 [suite.cases.desktop-kde-browser-profile-warm]
 argv = ["python3", "tests/bench/run_desktop.py", "run", "--emu", "natemu", "--kernel", "{kernel}", "--inputs", "{desktop_inputs}",
         "--out", "{out}", "--name", "desktop-kde-browser-profile-warm", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_perf}",

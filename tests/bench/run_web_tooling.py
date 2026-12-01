@@ -109,36 +109,68 @@ def split_runs(serial: str) -> list:
     return out
 
 
-def run_windows(runs: list, stamps: Path, perf: Path, end_ns: int) -> None:
-    """Adds to each run its window from the stamped RUN-BEGIN lines (the last run ends at WTB-END, or at `end_ns` when
-    the boot was stopped first): wall seconds, the buckets' seconds and entries and the snapc counters in it."""
+class LineStamper:
+    """--runs: every console line that begins a run, ends a tool or ends the boot, stamped on arrival (CLOCK_UPTIME_RAW
+    ns, the timing log's clock) into `path` as `NS TAB LINE`; fed as gu.Stamper."""
+    RX = re.compile(r'^WTB (RUN-BEGIN \d+\s*$| *[\w-]+: +[0-9.]+ runs/s)|^WTB-END ')
+
+    def __init__(self, path: Path):
+        self.f, self.lines = open(path, 'w'), 0
+
+    def feed(self, text: str, ns: int | None = None):
+        lines = text[:text.rfind('\n') + 1].splitlines()
+        ns = time.clock_gettime_ns(time.CLOCK_UPTIME_RAW) if ns is None else ns
+        for line in lines[self.lines:]:
+            if self.RX.search(line): self.f.write(f'{ns}\t{line.strip()}\n')
+        self.lines = len(lines); self.f.flush()
+
+    def close(self): self.f.close()
+
+
+def perf_windows(perf: Path | None):
+    """window(t0, t1) over a timing log's 5 ms `snap` and `snapc` lines (host ns): wall seconds and, with a log, the
+    buckets' seconds summed over the vCPUs (`busy_s` all but halted), their entries and the snapc counters."""
     from run_desktop import snaps, snapc, counts_between, bucket_names
     from sample_report import buckets_between
-    marks = {}
-    for line in stamps.read_text().splitlines():
-        ns, text = line.split('\t'); marks[text] = int(ns)
-    names, sl, sc = bucket_names(), snaps(perf), snapc(perf)
-    for i, r in enumerate(runs):
-        t0 = marks.get(f'RUN {r["run"]}')
-        t1 = marks.get(f'RUN {r["run"] + 1}') or marks.get('END') or end_ns
-        if t0 is None: continue
-        r['complete'] = f'RUN {r["run"] + 1}' in marks or 'END' in marks
-        r['wall_s'] = round((t1 - t0) / 1e9, 2)
-        b = buckets_between(sl, t0, t1, names)
-        c = counts_between(sc, t0, t1, len(names))
+    names, sl, sc = (bucket_names(), snaps(perf), snapc(perf)) if perf else ([], [], [])
+
+    def window(t0, t1):
+        w = {'wall_s': round((t1 - t0) / 1e9, 2)}
+        b = buckets_between(sl, t0, t1, names) if sl else None
+        c = counts_between(sc, t0, t1, len(names)) if sc else None
         if b:
-            busy = sum(v for k, v in b.items() if k != 'halted')
-            r['busy_s'] = round(busy, 2)
-            r['buckets_s'] = {k: round(v, 3) for k, v in sorted(b.items(), key=lambda kv: -kv[1]) if v >= 0.0005}
-        if c:
-            r['counters'] = c[0]
-            r['entries'] = {k: n for k, n in zip(names, c[1]) if n}
+            w['busy_s'] = round(sum(v for k, v in b.items() if k != 'halted'), 2)
+            w['buckets_s'] = {k: round(v, 3) for k, v in sorted(b.items(), key=lambda kv: -kv[1]) if v >= 0.0005}
+        if c: w['counters'] = c[0]; w['entries'] = {k: n for k, n in zip(names, c[1]) if n}
+        return w
+    return window
+
+
+def run_windows(runs: list, stamps: Path, perf: Path, end_ns: int) -> None:
+    """Adds to each run its window from the stamped lines (a run ends where the next begins, the last at WTB-END, or at
+    `end_ns` when the boot was stopped first): wall seconds, the buckets' seconds and entries and the snapc counters in
+    it; and the same per tool (`windows`: from the line before the tool's to its own; the stamps are 0.25 s coarse)."""
+    window = perf_windows(perf)
+    events = [(int(ns), text) for ns, text in (l.split('\t') for l in stamps.read_text().splitlines())]
+    by_run = {r['run']: r for r in runs}
+    cur, last = None, None
+    for k, (ns, text) in enumerate(events):
+        if m := re.match(r'WTB RUN-BEGIN (\d+)', text):
+            if cur: cur.update(window(cur.pop('t0'), ns), complete=True)
+            cur = by_run.get(int(m[1]))
+            if cur is not None: cur['t0'] = ns; cur['windows'] = {}
+        elif text.startswith('WTB-END'):
+            if cur: cur.update(window(cur.pop('t0'), ns), complete=True); cur = None
+        elif cur is not None and (m := re.match(r'WTB +([\w-]+):', text)):
+            cur['windows'][m[1]] = window(last, ns)
+        last = ns
+    if cur: cur.update(window(cur.pop('t0'), end_ns), complete=False)
 
 
 def runs_lines(runs: list) -> list:
     out = []
     for r in runs:
-        out.append(f'run {r["run"]}: geometric mean {r["geomean"]} runs/s, {len(r["tools"])} tools, wall {r.get("wall_s")} s'
+        out.append(f'run {r["run"]}: geometric mean {r.get("geomean")} runs/s, {len(r["tools"])} tools, wall {r.get("wall_s")} s'
                    f'{"" if r.get("complete", True) else " (not finished)"}, busy {r.get("busy_s")} s')
         for k, v in (r.get('buckets_s') or {}).items():
             if v >= 0.005 * (r.get('busy_s') or 1) or k == 'halted':
@@ -150,6 +182,16 @@ def runs_lines(runs: list) -> list:
             v = [r['tools'].get(t) for r in runs]
             ratio = f'{v[-1] / v[0]:.2f}' if v[0] and v[-1] else '-'
             out.append(f'  {t:13} ' + '  '.join(f'{x if x is not None else "-":>6}' for x in v) + f'   {ratio}')
+        # each tool's window per run: wall, then the buckets of at least 3% of its busy time, with their entries
+        for t in TOOLS:
+            for r in runs:
+                w = (r.get('windows') or {}).get(t)
+                if not w or not w.get('buckets_s'): continue
+                busy = w.get('busy_s') or 1
+                it = f', iterations {w["iterations"]} at {w["iter_s_median"]} s (median)' if w.get('iterations') else ''
+                out.append(f'  {t} run {r["run"]}{"" if w.get("complete", True) else " (not finished)"}: wall {w["wall_s"]} s{it}, busy {busy} s: ' + ', '.join(
+                    f'{k} {v:.1f} s/{w.get("entries", {}).get(k, 0):,}' for k, v in w['buckets_s'].items() if k != 'halted' and v >= 0.03 * busy) +
+                    '; ' + ', '.join(f'{k} {v:,}' for k, v in (w.get('counters') or {}).items()))
     return out
 
 
@@ -186,7 +228,7 @@ def run(args) -> int:
     if sample and args.runs > 1: raise SystemExit('--runs and --sample-us: one or the other')
     stamper = gu.Stamper(args.out / f'{args.name}.markers.tsv', MARKS) if sample else None
     if args.runs > 1:
-        stamper = gu.Stamper(stamps, [(rf'^WTB RUN-BEGIN {n}\s*$', f'RUN {n}') for n in range(1, args.runs + 1)] + [(r'^WTB-END ', 'END')])
+        stamper = LineStamper(stamps)
     if sample: gu.elf_image(args.inputs / 'userland.cpio.zst', args.out / 'userland.cpio')
     try:
         b = gu.boot_local(args.out, 1, gu.natemu_command(args, initrd, cmdline(args.mitigations), args.out / 'boot-1.serial', perf, sample=sample),

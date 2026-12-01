@@ -10,6 +10,9 @@ import sample_symbols
 OFF = 5_000_000_000            # host ns at guest uptime 0
 
 
+SIX = rd.PHASES[:6]      # the phases full_console() writes; webtooling has its own tests (WebTooling)
+
+
 def stamps(lines, late=0.01):
     """(host ns, text) as the runner stamps the driver's lines: each arrives `late` s after its t=."""
     out = []
@@ -220,7 +223,7 @@ class Harness(unittest.TestCase):
             self.assertIn(n, names)
 
 
-def full_console(phases=rd.PHASES, v2=True):
+def full_console(phases=SIX, v2=True):
     lines = [
         f'DE-DRIVER {"v=2 " if v2 else ""}phases=,{",".join(phases)}, t=10.0',
         'DE-KTEXT ffffffff81000000',
@@ -283,7 +286,7 @@ def full_console(phases=rd.PHASES, v2=True):
     return lines
 
 
-def eval_problems(lines, phases=rd.PHASES, exit_code=0, capped=False):
+def eval_problems(lines, phases=SIX, exit_code=0, capped=False):
     b = {'stamps': stamps(lines), 'display': [], 'lines': lines, 'exit': exit_code, 'capped': capped}
     a = rd.analyse_boot(b, None)
     a['speedometer'] = rd.sp_results(lines)
@@ -292,7 +295,7 @@ def eval_problems(lines, phases=rd.PHASES, exit_code=0, capped=False):
 
 class ProblemsAndAnalyse(unittest.TestCase):
     def test_valid_full_v2_and_legacy_boots_pass(self):
-        self.assertEqual(eval_problems(full_console(rd.PHASES, v2=True)), [])
+        self.assertEqual(eval_problems(full_console(SIX, v2=True)), [])
         self.assertEqual(eval_problems(full_console(('idle', 'ui', 'apps'), v2=False), phases=('idle', 'ui', 'apps')), [])
 
     def test_missing_rows_fail(self):
@@ -419,6 +422,79 @@ class ProblemsAndAnalyse(unittest.TestCase):
             self.assertNotIn('{runtime_perf}', argv)
             self.assertNotIn('--perf-log', argv)
             self.assertEqual(argv[argv.index('--phases') + 1], phases)
+
+
+class WebTooling(unittest.TestCase):
+    """The webtooling phase: the page in the harness, the hook's lines cut into runs and tools, the verdict."""
+
+    def hook_lines(self):
+        j = json.dumps
+        ev = [(100, 'DE-WTB-BEGIN runs=2 cap=1500 t=90.0'), (110, 'SP /log ' + j({'wtb': 'loaded', 'runs': 2})),
+              (111, 'SP /log ' + j({'wtb': 'run', 'run': 1, 'link': 'Start test'})),
+              (111, 'SP /log ' + j({'wtb': 'iter', 'run': 1, 'tool': 'acorn', 'iter': 1})),
+              (112, 'SP /log ' + j({'wtb': 'iter', 'run': 1, 'tool': 'acorn', 'iter': 2})),
+              (113, 'SP /log ' + j({'wtb': 'tool', 'run': 1, 'tool': 'acorn', 'hz': 10.0})),
+              (113, 'SP /log ' + j({'wtb': 'iter', 'run': 1, 'tool': 'babel', 'iter': 1})),
+              (117, 'SP /log ' + j({'wtb': 'tool', 'run': 1, 'tool': 'babel', 'hz': 5.0})),
+              (117, 'SP /log ' + j({'wtb': 'tool', 'run': 1, 'tool': 'geomean', 'hz': 7.07})),
+              (118, 'SP /log ' + j({'wtb': 'run', 'run': 2, 'link': 'Test again'})),
+              (118, 'SP /log ' + j({'wtb': 'iter', 'run': 2, 'tool': 'acorn', 'iter': 1})),
+              (128, 'SP /log ' + j({'wtb': 'iter', 'run': 2, 'tool': 'acorn', 'iter': 2})),
+              (138, 'SP /log ' + j({'wtb': 'tool', 'run': 2, 'tool': 'acorn', 'hz': 0.1})),
+              (138, 'SP /log ' + j({'wtb': 'iter', 'run': 2, 'tool': 'babel', 'iter': 1})),
+              (168, 'SP /log ' + j({'wtb': 'iter', 'run': 2, 'tool': 'babel', 'iter': 2}))]
+        return [(s * 10**9, t) for s, t in ev]
+
+    def test_runs_and_tools_are_cut_at_the_hooks_lines(self):
+        cut = self.hook_lines() + [(200 * 10**9, 'DE-WTB-TIMEOUT t=190.0'), (200 * 10**9, 'DE-WTB-END t=190.0')]
+        r = rd.wtb_results(cut, None)
+        one, two = r['runs']
+        self.assertEqual((one['tools'], one['geomean'], one['wall_s'], one['complete'], one['link']),
+                         ({'acorn': 10.0, 'babel': 5.0}, 7.07, 7.0, True, 'Start test'))
+        self.assertEqual((one['windows']['acorn']['wall_s'], one['windows']['acorn']['iter_s_median'], one['windows']['babel']['wall_s']), (2.0, 1.0, 4.0))
+        # the second run: acorn finished (10 s an iteration), babel was in its second iteration when the cap came
+        self.assertEqual((two['tools'], two['geomean'], two['wall_s'], two['complete'], two['link']), ({'acorn': 0.1}, None, 82.0, False, 'Test again'))
+        self.assertEqual((two['windows']['acorn']['iter_s_median'], two['windows']['babel']['complete'], two['windows']['babel']['iterations'],
+                          two['windows']['babel']['iter_s_median'], two['windows']['babel']['wall_s']), (10.0, False, 2, 30.0, 62.0))
+        self.assertFalse(r['done'])
+        from run_web_tooling import runs_lines
+        text = '\n'.join(runs_lines(r['runs']))
+        self.assertIn('babel run 2 (not finished): wall 62.0 s, iterations 2 at 30.0 s (median)', text)
+        self.assertIn('run 2: geometric mean None runs/s, 1 tools, wall 82.0 s (not finished)', text)
+        done = rd.wtb_results(self.hook_lines()[:9] + [(119 * 10**9, 'SP /done {"wtb": "done", "runs": 1}')], None)
+        self.assertEqual((done['done'], done['runs'][0]['complete'], done['runs'][0]['wall_s']), (True, True, 8.0))
+        self.assertIsNone(rd.wtb_results([(1, 'SP /log {"suite": "x"}')], None))
+
+    def test_the_first_run_must_finish_and_a_cut_second_run_is_not_a_failure(self):
+        lines = full_console(('idle',)) [:-1]
+        t = 100.0
+        lines += [f'DE-BEGIN app-chromium-4 t={t}', f'DE-MAPPED app-chromium-4 at={t + 2.0} started={t + 0.1} pid=901 t={t + 2.2}',
+                  f'DE-SETTLED app-chromium-4 quiet=timeout t={t + 92.0}', f'DE-END app-chromium-4 t={t + 92.5}', f'DE-END-ALL t={t + 99}']
+        lines[0] = lines[0].replace('phases=,idle,', 'phases=,idle,webtooling,')
+        def verdict(hook):
+            b = {'stamps': stamps(lines) + hook, 'display': [], 'lines': lines, 'exit': 0, 'capped': False}
+            a = rd.analyse_boot(b, None); a['speedometer'] = None
+            a['webtooling'] = rd.wtb_results(b['stamps'], None)
+            return rd.problems(types.SimpleNamespace(phases=['idle', 'webtooling']), b, a)
+        self.assertEqual(verdict(self.hook_lines()), [])
+        self.assertEqual(verdict(self.hook_lines()[:6]), ['Web Tooling: the first run did not finish'])
+        self.assertEqual(verdict([]), ['Web Tooling: the first run did not finish'])
+
+    def test_the_page_goes_into_the_harness_with_the_hook(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            for n in rd.WTB_PAGE: (d / n).write_bytes(b'<html><head><script src="browser.js"></script></head></html>' if n == 'index.html' else n.encode())
+            data = rd.tail(d)
+            names = sample_symbols.cpio_files(data)
+            for n in (*rd.WTB_PAGE, 'wtb-hook.js'): self.assertIn(f'de-harness/wtb/{n}', names)
+            off, size = names['de-harness/wtb/index.html']
+            self.assertIn(b'<script src="browser.js"></script><script src="wtb-hook.js"></script></head>', data[off:off + size])
+            (d / 'index.html').write_bytes(b'<html></html>')
+            with self.assertRaises(SystemExit): rd.tail(d)
+        self.assertNotIn('de-harness/wtb/index.html', sample_symbols.cpio_files(rd.tail()))
+        args = types.SimpleNamespace(phases=['idle', 'webtooling'], sp_iterations=5, guest_perf=False, emu='natemu', norandmaps=False, wtb_runs=2, wtb_cap=900)
+        self.assertIn(' de.wtbruns=2 de.wtbcap=900', rd.cmdline(args))
 
 
 if __name__ == '__main__':

@@ -42,12 +42,37 @@ class Rerun(unittest.TestCase):
         self.assertIn('lebab', runs[0]['tools']); self.assertNotIn('lebab', runs[1]['tools'])
         self.assertIn('0.00', w.runs_lines([{**runs[0]}, {**runs[1], 'tools': {'acorn': 0.001}}])[-18])
 
+    def test_stamped_lines_cut_the_timing_log_per_run_and_per_tool(self):
+        import tempfile
+        from sample_report import bucket_names
+        nb = len(bucket_names()); g = bucket_names().index('guest')
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            st = w.LineStamper(d / 'runs.tsv')
+            text = ''
+            for ns, line in ((10, 'WTB RUN-BEGIN 1'), (20, 'WTB          acorn: 15.60 runs/s'), (20, 'WTB noise'), (30, 'WTB RUN-BEGIN 2'),
+                             (50, 'WTB          acorn:  4.14 runs/s'), (60, 'WTB-END uptime=1')):
+                text += line + '\n'; st.feed(text, ns * 10**9)
+            st.close()
+            self.assertEqual(len((d / 'runs.tsv').read_text().splitlines()), 5)
+            # one vCPU: `guest` holds the time so far, and its entries count 1 per second
+            (d / 'perf').write_text(''.join(
+                f'snap {t * 10**9} ' + ' '.join(str(t * 10**9 if x == g else 0) for x in range(nb)) + '\n' +
+                f'snapc {t * 10**9} {t} 0 0 {2 * t} ' + ' '.join(str(t if x == g else 0) for x in range(nb)) + '\n' for t in range(0, 71, 5)))
+            runs = w.split_runs(text)
+            w.run_windows(runs, d / 'runs.tsv', d / 'perf', 70 * 10**9)
+        self.assertEqual([(r['wall_s'], r['complete'], r['buckets_s'], r['counters']['cr3_loads'], r['entries']) for r in runs],
+                         [(20.0, True, {'guest': 20.0}, 20, {'guest': 20}), (30.0, True, {'guest': 30.0}, 30, {'guest': 30})])
+        self.assertEqual([r['windows']['acorn']['wall_s'] for r in runs], [10.0, 20.0])
+        self.assertEqual(runs[1]['windows']['acorn']['counters']['page_faults'], 40)
+        self.assertTrue(any(l.startswith('  acorn run 2: wall 20.0 s') for l in w.runs_lines(runs)))
+
     def test_the_bundle_runs_its_suite_again_when_it_completes(self):
         import re
         pat, rep = (w.RERUN_SED % 3).strip().split('|')[1:3]
-        out = re.sub(pat, lambda _: rep, 'x;\nsuite.run();\n', flags=re.M)
+        out = re.sub(pat.replace('()', r'\(\)'), lambda _: rep, 'x;\nsuite.run();\n', flags=re.M)   # sed's basic syntax: ( ) literal
         self.assertIn('if (wtbRun < 3)', out); self.assertEqual(out.count('suite.run();'), 2)
-        self.assertIn(b'wtb/rerun.sed', w.tail(2)); self.assertNotIn(b'wtb/rerun.sed', w.tail())
+        self.assertIn(b'wtb/rerun.sed\0', w.tail(2)); self.assertNotIn(b'wtb/rerun.sed\0', w.tail())
 
 
 def vcpu(i, cpu, shadow, abort, halted, resets, cr3, tlb):
@@ -150,7 +175,7 @@ class Tail(unittest.TestCase):
         t = w.tail()
         self.assertEqual(len(t) % 4, 0)
         for name in (b'dev/console', b'wtb-init', b'wtb/rss.js', b'TRAILER!!!'): self.assertIn(name + b'\0', t)
-        self.assertIn(b'node -r /wtb/rss.js /wtb/cli.js', t)
+        self.assertIn(b'node -r /wtb/rss.js $CLI', t)
 
 
 if __name__ == '__main__':
