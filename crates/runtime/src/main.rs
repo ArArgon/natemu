@@ -78,7 +78,9 @@ unsafe extern "C" fn runtime_main() -> ! {
              out(reg) saved, out(reg) back, in(reg) natemu_abi::FPTRAPS_MASK);
         let _ = saved;
         ptr::write_volatile(&raw mut (*s).fpcr_traps, back);
-        if current_el != 4 || sctlr & 0x1005 != 0x1005 || actlr & 2 != 2 {
+        // M, C, I, and EOS (bit 11): an `eret` is a context synchronization event, which `tables::select` relies on to
+        // make its last TCR_EL1 write visible to generated code (docs/restructure/isb-eret.md).
+        if current_el != 4 || sctlr & 0x1805 != 0x1805 || actlr & 2 != 2 {
             stop(PANIC, 10);
         }
         if back & natemu_abi::FPTRAPS_MASK != natemu_abi::FPTRAPS_MASK {

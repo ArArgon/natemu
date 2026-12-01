@@ -93,8 +93,10 @@ fn user(cpl: u64) -> bool {
 /// and all upper roots the guest-state page's EL0 alias (G1, `cache::Control::guest_state_va`, an upper-root entry below 256
 /// that no shadow uses). TTBR1 carries no ASID (TCR_EL1.A1 = 0: TTBR0's tags both halves), so TTBR1 walks are disabled
 /// (EPD1) while the roots change: no walk ever pairs one space's upper root with the other's ASID. EPD1 is set only
-/// inside this function, at EL1 with generated code not running, and cleared before it returns, so the alias is
-/// walkable whenever generated code runs.
+/// inside this function, at EL1 with generated code not running, and its clear is written before it returns, so the alias is
+/// walkable whenever generated code runs. That clear has no `isb` of its own (docs/restructure/isb-eret.md): every caller
+/// goes on to the `eret` into generated code, a context synchronization event (SCTLR_EL1.EOS, checked at start), and
+/// nothing at EL1 in between walks TTBR1 or reads TCR_EL1 but directly: the resident lives in the lower half, IRQs masked.
 pub fn select(cpl: u64, compat: bool) {
     let root: u64;
     unsafe { asm!("mrs {0}, ttbr0_el1", out(reg) root) };
@@ -108,7 +110,7 @@ pub fn select(cpl: u64, compat: bool) {
     let (ttbr0, ttbr1) = ((ipa + lower as u64) | all[class] << 48, ipa + upper as u64);
     unsafe {
         asm!("mrs {t}, tcr_el1", "orr {d}, {t}, #0x800000", "msr tcr_el1, {d}", "isb",
-             "msr ttbr1_el1, {t1}", "msr ttbr0_el1, {t0}", "isb", "msr tcr_el1, {t}", "isb",
+             "msr ttbr1_el1, {t1}", "msr ttbr0_el1, {t0}", "isb", "msr tcr_el1, {t}",
              t = out(reg) _, d = out(reg) _, t0 = in(reg) ttbr0, t1 = in(reg) ttbr1);
     }
 }
