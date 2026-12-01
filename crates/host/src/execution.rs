@@ -2681,7 +2681,21 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
                     && to == u64::from(n.code) - u64::from(n.guard_lead())
             })
         });
-        if (w0 != want[0] && !forwarded) || (1..want.len()).any(|k| word(at + 4 * k as u64) != want[k]) {
+        // (U6: the miss's last word, `b GUARD_MISS`, may be a `b` to a dispatcher slot of the stub's own region: a dead
+        // stub whose successor was out of reach, made checked.)
+        let miss = if t.flags & cache::PIC != 0 { 15 } else { 14 };
+        let checked = |k: usize| {
+            let (from, w) = (at + 4 * k as u64, word(at + 4 * k as u64));
+            let to = from.wrapping_add((((w << 6) as i32 >> 6) as i64 * 4) as u64);
+            let head = cache::store::in_region(to);
+            k == miss
+                && w >> 26 == 5
+                && cache::store::region(to) == cache::store::region(from)
+                && head > cache::DISPATCH as u64
+                && head < (cache::DISPATCH + cache::DISPATCH_BYTES) as u64
+                && (head - cache::DISPATCH as u64) % cache::DISPATCH_SLOT_BYTES as u64 == 0
+        };
+        if (w0 != want[0] && !forwarded) || (1..want.len()).any(|k| word(at + 4 * k as u64) != want[k] && !checked(k)) {
             return Err(format!("the guard stub of the block at {:#x} is not its record's", t.rip));
         }
     }

@@ -39,6 +39,10 @@ Cases (vCPU 0 is the writer or coordinator; the others are readers):
   at the fourth kill. `pic` (U6) as `user` with A's and B's frames mapped at two more places and the readers calling A
   at those two in turn: the second place makes position-independent translations of A and B, A's link to B is a
   guarded one into B's translation (its stub takes the page from x0), and the kills leave dead stubs of both kinds.
+  `far` (U6) as `user` in a store of four regions that take one chunk of code each (`NATEMU_STORE_REGION_CAP`): B's
+  next copy is placed in another region, at times out of `b` reach of the dead stub, which is then made checked (its
+  miss goes to the dispatcher slot); 3200 rounds. `forward_none.far` and `guard_checked` are metrics only: whether a
+  copy lands two regions on depends on which vCPU places it (no deterministic trigger yet).
 - `xas-link`: every vCPU has its own CR3; S (`jmp T`, T on the next page) maps the same frame in every space, T's page
   another frame per vCPU (`mov eax, 0x5000 + v; ret`): each vCPU calls S K times and gets its own T every time. `base`
   at CPL 0 (checked links), `user` at CPL 3 (guarded).
@@ -145,7 +149,7 @@ GPR = ('rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi', 'r8', 'r9', 'r10'
 
 CASES = {'xsmc-storm': ('direct', 'in-page', 'checked', 'guarded', 'computed', 'crossing', 'ram-alias', 'dma', 'one-region'),
          'herd': ('base',), 'link-peer': ('base',), 'spec-mix': ('base',), 'bp-adopt': ('base',),
-         'guard-xkill': ('base', 'user', 'wrap', 'pic'), 'xas-link': ('base', 'user'), 'gtlb': ('base', 'large'), 'spin-link': ('base',),
+         'guard-xkill': ('base', 'user', 'wrap', 'pic', 'far'), 'xas-link': ('base', 'user'), 'gtlb': ('base', 'large'), 'spin-link': ('base',),
          'l1-direct': ('base', 'off', 'rate'), 'sys-drop': ('base',), 'cr3-list': ('base',), 'alias-chain': ('base',)}
 
 
@@ -589,7 +593,7 @@ def bp_adopt(n, variant, mutate):
 
 
 def guard_xkill(n, variant, mutate):
-    W = 400
+    W = 3200 if variant == 'far' else 400   # (`far`: enough kills that B's copies fill several regions' chunks)
     B, IMMB, DATAB = PB + 0x203, PB + 0x204, PB + 0x800
     page = bytearray(b'\x90' * 0x1000)
     page[0x203:0x209] = b'\xb8' + bytes(4) + b'\xc3'
@@ -647,8 +651,11 @@ def guard_xkill(n, variant, mutate):
     if variant == 'wrap':
         counters += [('unified', 'gen16_wraps', '>=', 1), ('unified', 'resets.wrap', '>=', 1)]
     metrics = [('unified', 'links_guarded_pic'), ('unified', 'guard_misses_pic'), ('unified', 'guard_forwards')] if variant == 'pic' else []
+    metrics += [('unified', 'guard_forwards'), ('unified', 'forward_none.far'), ('unified', 'guard_checked')] if variant == 'far' else []
     run = dict(tag=variant, metrics=metrics, bodies=[w] + readers, funcs=funcs, memory=mem, env={'NATEMU_PIC': 'off'}, shape=False, s3b=s3b,
                judge=judge, counters=counters)
+    if variant == 'far':   # (four regions of 126 MiB, one 256 KiB chunk of code each)
+        run.update(extra=['--shared-code', '504'], env={'NATEMU_PIC': 'off', 'NATEMU_STORE_REGION_CAP': '1'})
     if variant == 'pic':   # (position-independent translations on: the default)
         run.update(cr3=cr3, env={})
     return [run]
