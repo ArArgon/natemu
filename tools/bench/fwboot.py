@@ -15,7 +15,9 @@ from process start, then SIGINT at the last line. The times, seconds from proces
   login      the getty's "login: " prompt
 and every other line of EVENTS, as a timeline of where the time goes. The debug console (port 402H) is never on: OVMF's debug log
 is not part of what is timed. COM1 is the only console on both sides (QEMU: -nodefaults, no display; natemu: no display device),
-no network, no entropy device, one virtio-blk disk on PCI.
+no network, no entropy device, one virtio-blk disk on PCI. The image's first boot would stop at systemd-firstboot's questions
+("Please configure your system!"): the four answers run_io5.py gives on the command line are written into /etc/credstore of each boot's
+clone first (seed_first_boot), the same on both sides.
 natemu: the stub with `--firmware`; --phases cold (`--compile-cache off`: nothing persisted, nothing reused) and warm (a cache
 directory in DIR filled by one untimed boot of the same workload, then the timed boot reuses it); --natemu-set KEY=VALUE as
 boot.py. QEMU (the pinned 11.1.2, `-accel tcg,thread=multi`, machine `pc` as boot.py's board, the stock image as the BIOS ROM
@@ -73,6 +75,28 @@ def events(text):
 def clone_disk(src, dest):
     dest.unlink(missing_ok=True)
     if subprocess.run(['cp', '-c', str(src), str(dest)], capture_output=True).returncode != 0: shutil.copyfile(src, dest)
+    dest.chmod(0o644)                    # the cache's image is read-only; the guest writes its clone
+
+
+E2 = pathlib.Path('/opt/homebrew/opt/e2fsprogs/sbin')           # the framework's declared e2fsprogs (testkit.inputs.e2fsprogs)
+ROOT_OFFSET = 262144 * 512                                       # partition 1 of the image's GPT (tests/io/run_io5.py)
+# What systemd-firstboot would ask on the console ("Please configure your system! -- Press any key"), answered as run_io5.py
+# answers it (there on the kernel command line) but as files in /etc/credstore, which the firmware boot's GRUB command line
+# cannot carry: the same four credentials, written into this boot's clone before it starts (untimed).
+CREDENTIALS = {'firstboot.locale': 'C.UTF-8', 'firstboot.timezone': 'UTC', 'firstboot.keymap': 'us', 'passwd.plaintext-password.root': 'natemu'}
+
+
+def seed_first_boot(disk, work):
+    """Write CREDENTIALS into the root file system of the clone `disk` (never the cached image)."""
+    script = ['mkdir /etc/credstore', 'sif /etc/credstore mode 040700']      # the image has the (empty) directory: mkdir then says so
+    for k, v in CREDENTIALS.items():
+        f = work / f'cred-{k}'; f.write_text(v)
+        script += [f'write {f} /etc/credstore/{k}', f'sif /etc/credstore/{k} mode 0100600']
+    r = subprocess.run([str(E2 / 'debugfs'), '-w', '-f', '-', f'{disk}?offset={ROOT_OFFSET}'], input='\n'.join(script) + '\n',
+                       capture_output=True, text=True)
+    for k in CREDENTIALS: (work / f'cred-{k}').unlink(missing_ok=True)
+    check = subprocess.run([str(E2 / 'debugfs'), '-R', 'ls -l /etc/credstore', f'{disk}?offset={ROOT_OFFSET}'], capture_output=True, text=True).stdout
+    if not all(k in check for k in CREDENTIALS): raise SystemExit(f'debugfs could not seed /etc/credstore in {disk}: {r.stderr[-300:]} {r.stdout[-300:]}')
 
 
 def one_boot(a, emu, fw, n, tag, cache, timed):
@@ -81,6 +105,7 @@ def one_boot(a, emu, fw, n, tag, cache, timed):
     name = f'{emu}-{n}cpu-{tag}'
     disk, serial = out / f'{name}.disk', out / f'{name}.serial'
     clone_disk(a.disk, disk)
+    seed_first_boot(disk, out)
     serial.unlink(missing_ok=True)
     cmd = [str(c) for c in (qemu_command(a, fw, disk, serial, n) if emu == 'qemu' else natemu_command(a, fw, disk, serial, n, cache))]
     env = dict(os.environ); env.pop('NATEMU_PERF_LOG', None)

@@ -963,7 +963,7 @@ params = { timeout = 7200 }
 
 [suite.cases.fw-boot-qemu]
 argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "qemu", "--firmware", "{ovmf}/OVMF.fd",
-        "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1,4", "--qemu", "{qemu_system}"]
+        "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1,4", "--cap", "400", "--qemu", "{qemu_system}"]
 
 [suite.cases.fw-boot-natemu]
 argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "natemu", "--firmware", "{ovmf}/OVMF.fd",
