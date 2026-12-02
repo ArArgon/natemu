@@ -94,8 +94,9 @@ def preseed() -> str:
         'd-i grub-installer/bootdev string /dev/vdb',      # `default` is the first disk, the read-only ISO: grub-install fails there
         # The installer's own log lines about the boot loader and failures, copied to COM1 (prefix S5A-LOG): what the
         # installer did to the ESP and the variables, and why a step failed, without its fourth console.
-        'd-i preseed/early_command string (tail -f /var/log/syslog | grep -E "grub-install|efibootmgr|grub-installer|EFI|[Ee]rror|[Ff]ail" '
-        '| sed "s/^/S5A-LOG /" > /dev/ttyS0 2>&1 < /dev/null &)',
+        # Every descriptor of the background job is redirected: the installer waits for its command's output to close.
+        "d-i preseed/early_command string sh -c 'tail -f /var/log/syslog | grep -E \"grub-install|efibootmgr|grub-installer|EFI|[Ee]rror|[Ff]ail\" "
+        "| sed \"s/^/S5A-LOG /\" > /dev/ttyS0 2>&1' > /dev/null 2>&1 < /dev/null &",
         'd-i cdrom-detect/eject boolean false',
         'd-i finish-install/reboot_in_progress note',
         ''])
