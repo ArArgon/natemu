@@ -1,0 +1,423 @@
+#!/usr/bin/env python3
+"""An installer run to its end under QEMU with the stock OVMF as ROM, then a fresh boot of the installed disk (OVMF plan stage 5,
+experiment S5a: is persistent variable storage needed for M3's exit?).
+
+    tests/boot/run_fw_install.py --distro debian --out DIR [--vcpus N] [--iso-device virtio|cdrom] [--keep-disk]
+
+The reference only: the pinned QEMU 11.1.2 (NATEMU_QEMU_SYSTEM) under TCG, machine `pc`, `-bios OVMF.fd` (NATEMU_INPUT_OVMF):
+the image is ROM, so OVMF keeps its variables in RAM and loses them at power-off (finding U13), exactly natemu's situation.
+2 GiB, no network device, COM1 the console, `-no-reboot` (the installer's reboot ends QEMU).
+
+1. Install. The ISO is a READ-ONLY virtio-blk disk (no CD-ROM device: natemu has none; `--iso-device cdrom` puts it on an IDE
+   CD-ROM instead, only to document a difference), then a fresh empty sparse target disk (10 GiB raw, virtio-blk), then a small
+   read-only seed disk with the answers (below). The run types the installer's kernel line at GRUB's command line, as
+   fw-installer-qemu does, with a serial console, and waits until QEMU ends by itself (the installer's reboot).
+   - debian (13.7.0 netinst, NATEMU_INPUT_DEBIAN_NETINST): the answers are a preseed file (`preseed()`), offline from the ISO
+     alone (no network, no mirror, no tasks). The seed disk is a raw newc cpio holding /preseed.cfg, which GRUB loads as a
+     second initrd by block list (`initrd /install.amd/initrd.gz (hdN)0+K`): debian-installer reads /preseed.cfg from its
+     initrd at start. No file system, no tool.
+2. The ESP the installer wrote, listed from the target disk (GPT or MBR, then FAT12/16/32, read here): DIR/esp.txt.
+3. A SECOND launch with the target disk alone and new (empty) RAM variables: does OVMF boot the installed system (its
+   removable-media path \\EFI\\BOOT\\BOOTX64.EFI, the only one a firmware without the installer's boot entry tries) to a
+   login prompt on COM1? If OVMF ends in its shell instead, the run records the boot manager's words and, as a diagnostic,
+   starts the distribution's own loader from the shell (`FS0:\\EFI\\<dir>\\shimx64.efi`), which shows whether only the boot
+   entry was missing.
+
+Results (DIR/results.json): `<case>/install` (the installer ended by itself after its last step), `<case>/fresh-boot` (the
+installed disk reached a login prompt with no variables: the answer S5a asks, judged against `--expect-fresh-boot`), and,
+when the shell came up, `<case>/shell-launch` (recorded, not judged). DIR/summary.json has the answers and times; each launch's
+COM1 log and what the run typed are in DIR/install/ and DIR/boot/ (serial.log, transcript.txt). The target disk is deleted at the end unless --keep-disk."""
+import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import argparse, json, os, re, shutil, time, uuid
+
+import run_fw_boot as fb        # Session (a VM on a pty), plain(): the boot cases' own
+import fwboot                   # CREDENTIALS: the root password the boot cases use
+
+RAM_MIB = 2048
+TARGET_BYTES = 10 << 30
+ROOT_PASSWORD = fwboot.CREDENTIALS['passwd.plaintext-password.root']
+
+
+# --- the answers -------------------------------------------------------------------------------------------------------
+
+def preseed() -> str:
+    """Debian 13's installer, offline from the netinst ISO: no network, no mirror, no tasks, the whole target disk (vdb) in
+    one ext4 partition plus the ESP and swap (partman's `atomic` recipe), GRUB as the installer installs it by default
+    (`grub-installer/force-efi-extra-removable` is NOT set: S5a asks what the default does)."""
+    return '\n'.join([
+        'd-i debian-installer/locale string en_US.UTF-8',
+        'd-i debian-installer/language string en',
+        'd-i debian-installer/country string US',
+        'd-i keyboard-configuration/xkb-keymap select us',
+        'd-i netcfg/enable boolean false',
+        'd-i netcfg/hostname string s5a',
+        'd-i netcfg/get_hostname string s5a',
+        'd-i netcfg/get_domain string',
+        'd-i hw-detect/load_firmware boolean false',
+        'd-i passwd/root-login boolean true',
+        f'd-i passwd/root-password password {ROOT_PASSWORD}',
+        f'd-i passwd/root-password-again password {ROOT_PASSWORD}',
+        'd-i passwd/make-user boolean false',
+        'd-i user-setup/allow-password-weak boolean true',
+        'd-i clock-setup/utc boolean true',
+        'd-i time/zone string UTC',
+        'd-i clock-setup/ntp boolean false',
+        'd-i partman-auto/disk string /dev/vdb',
+        'd-i partman-auto/method string regular',
+        'd-i partman-auto/choose_recipe select atomic',
+        'd-i partman-partitioning/confirm_write_new_label boolean true',
+        'd-i partman-partitioning/choose_label select gpt',
+        'd-i partman-partitioning/default_label string gpt',
+        'd-i partman/choose_partition select finish',
+        'd-i partman/confirm boolean true',
+        'd-i partman/confirm_nooverwrite boolean true',
+        'd-i partman-efi/non_efi_system boolean true',
+        'd-i partman-lvm/device_remove_lvm boolean true',
+        'd-i partman-md/device_remove_md boolean true',
+        'd-i apt-setup/use_mirror boolean false',
+        'd-i apt-setup/no_mirror boolean true',
+        'd-i apt-setup/cdrom/set-first boolean false',
+        'd-i apt-setup/cdrom/set-next boolean false',
+        'd-i apt-setup/cdrom/set-failed boolean false',
+        'd-i apt-setup/non-free-firmware boolean false',
+        'd-i apt-setup/services-select multiselect',
+        'd-i apt-setup/disable-cdrom-entries boolean true',
+        'd-i base-installer/kernel/image string linux-image-amd64',
+        'tasksel tasksel/first multiselect',
+        'd-i pkgsel/run_tasksel boolean false',
+        'd-i pkgsel/upgrade select none',
+        'd-i pkgsel/update-policy select none',
+        'd-i pkgsel/updatedb boolean false',
+        'popularity-contest popularity-contest/participate boolean false',
+        'd-i grub-installer/only_debian boolean true',
+        'd-i grub-installer/with_other_os boolean false',
+        'd-i grub-installer/bootdev string default',
+        'd-i cdrom-detect/eject boolean false',
+        'd-i finish-install/reboot_in_progress note',
+        ''])
+
+
+def newc(files: dict) -> bytes:
+    """A newc ("070701") cpio archive of regular files {name: bytes}, as the kernel's initramfs unpacker reads it."""
+    out, ino = bytearray(), 1
+    for name, data, mode in [*((n, d, 0o100644) for n, d in files.items()), ('TRAILER!!!', b'', 0)]:
+        nb = name.encode() + b'\0'
+        hdr = '070701' + ''.join(f'{v:08x}' for v in (ino, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(nb), 0))
+        out += hdr.encode() + nb; out += b'\0' * (-len(out) % 4)
+        out += data; out += b'\0' * (-len(out) % 4)
+        ino += 1
+    return bytes(out)
+
+
+# --- the ESP, read from the target disk ----------------------------------------------------------------------------------
+
+ESP_GUID = uuid.UUID('C12A7328-F81F-11D2-BA4B-00A0C93EC93B').bytes_le
+
+
+def _u16(b, o): return int.from_bytes(b[o:o + 2], 'little')
+def _u32(b, o): return int.from_bytes(b[o:o + 4], 'little')
+
+
+def esp_offset(f) -> int:
+    """The ESP's byte offset: the GPT entry of type C12A7328-... or the MBR entry of type EFH."""
+    f.seek(512); hdr = f.read(92)
+    if hdr[:8] == b'EFI PART':
+        lba, n, size = int.from_bytes(hdr[72:80], 'little'), _u32(hdr, 80), _u32(hdr, 84)
+        f.seek(lba * 512); raw = f.read(n * size)
+        for i in range(n):
+            e = raw[i * size:(i + 1) * size]
+            if e[:16] == ESP_GUID: return int.from_bytes(e[32:40], 'little') * 512
+        raise ValueError('the GPT has no EFI system partition')
+    f.seek(0); mbr = f.read(512)
+    if mbr[510:512] != b'\x55\xaa': raise ValueError('no GPT and no MBR on the disk (nothing was installed?)')
+    for i in range(4):
+        p = mbr[446 + 16 * i:462 + 16 * i]
+        if p[4] == 0xEF: return _u32(p, 8) * 512
+    raise ValueError('the MBR has no EFI system partition (type EFH)')
+
+
+class Fat:
+    """A read-only FAT12/16/32 volume at byte offset `off` of the open file `f`."""
+
+    def __init__(self, f, off: int):
+        self.f, self.off = f, off
+        f.seek(off); b = f.read(512)
+        self.bps, self.spc, rsvd, nfats, rootent = _u16(b, 11), b[13], _u16(b, 14), b[16], _u16(b, 17)
+        total, fatsz = _u16(b, 19) or _u32(b, 32), _u16(b, 22) or _u32(b, 36)
+        if not self.bps or not self.spc or not fatsz: raise ValueError('the ESP has no FAT boot sector')
+        self.root_sec, rootsecs = rsvd + nfats * fatsz, (rootent * 32 + self.bps - 1) // self.bps
+        self.data_sec = self.root_sec + rootsecs
+        clusters = (total - self.data_sec) // self.spc
+        self.bits = 12 if clusters < 4085 else 16 if clusters < 65525 else 32
+        self.root_clus, self.rootsecs = (_u32(b, 44) if self.bits == 32 else None), rootsecs
+        f.seek(off + rsvd * self.bps); self.fat = f.read(fatsz * self.bps)
+
+    def _next(self, c: int) -> int | None:
+        if self.bits == 12:
+            v = _u16(self.fat, c + c // 2); v = v >> 4 if c & 1 else v & 0xFFF
+            return None if v >= 0xFF8 or v < 2 else v
+        if self.bits == 16:
+            v = _u16(self.fat, 2 * c); return None if v >= 0xFFF8 or v < 2 else v
+        v = _u32(self.fat, 4 * c) & 0x0FFFFFFF; return None if v >= 0x0FFFFFF8 or v < 2 else v
+
+    def _chain(self, c: int) -> bytes:
+        out, n = bytearray(), 0
+        while c is not None and n < len(self.fat):
+            self.f.seek(self.off + (self.data_sec + (c - 2) * self.spc) * self.bps); out += self.f.read(self.spc * self.bps)
+            c, n = self._next(c), n + 1
+        return bytes(out)
+
+    def _entries(self, data: bytes):
+        lfn = []
+        for i in range(0, len(data) - 31, 32):
+            e = data[i:i + 32]
+            if e[0] == 0: return
+            if e[0] == 0xE5: lfn = []; continue
+            if e[11] == 0x0F:
+                part = (e[1:11] + e[14:26] + e[28:32]).decode('utf-16-le', 'replace').split('\x00')[0].replace('￿', '')
+                lfn = [part] if e[0] & 0x40 else lfn + [part]     # the last part comes first, ordinal 40H set
+                continue
+            if e[11] & 0x08: lfn = []; continue          # the volume label
+            base, ext = e[0:8].decode('ascii', 'replace').rstrip(), e[8:11].decode('ascii', 'replace').rstrip()
+            if e[12] & 0x08: base = base.lower()
+            if e[12] & 0x10: ext = ext.lower()
+            name = ''.join(reversed(lfn)) if lfn else base + ('.' + ext if ext else '')
+            lfn = []
+            if name in ('.', '..'): continue
+            yield name, bool(e[11] & 0x10), (_u16(e, 20) << 16) | _u16(e, 26), _u32(e, 28)
+
+    def walk(self, data: bytes | None = None, prefix: str = '', depth: int = 0):
+        if data is None:
+            if self.root_clus is not None: data = self._chain(self.root_clus)
+            else: self.f.seek(self.off + self.root_sec * self.bps); data = self.f.read(self.rootsecs * self.bps)
+        for name, is_dir, clus, size in self._entries(data):
+            path = prefix + '\\' + name
+            if is_dir:
+                yield path + '\\', None
+                if depth < 8 and clus >= 2: yield from self.walk(self._chain(clus), path, depth + 1)
+            else: yield path, size
+
+
+def list_esp(disk: pathlib.Path) -> list:
+    """[(path, size or None for a folder)] of the ESP on `disk`."""
+    with open(disk, 'rb') as f:
+        return list(Fat(f, esp_offset(f)).walk())
+
+
+# --- the distributions ---------------------------------------------------------------------------------------------------
+
+class Debian:
+    name, iso_env, iso_file = 'debian', 'NATEMU_INPUT_DEBIAN_NETINST', 'netinst.iso'
+    loader_dir = 'debian'
+
+    def seed(self, work: pathlib.Path) -> pathlib.Path:
+        (work / 'preseed.cfg').write_text(preseed())
+        data = newc({'preseed.cfg': (work / 'preseed.cfg').read_bytes()})
+        data += b'\0' * (-len(data) % 512)
+        p = work / 'seed.cpio'; p.write_bytes(data)
+        return p
+
+    def drive(self, s, seed: pathlib.Path, timeout: float) -> list:
+        """GRUB's command line (its menu has no serial console): find the seed disk (the one whose first sector reads as a
+        newc header), then the installer's kernel with a serial console (and the same console for the installed system, after
+        `---`) and the preseed cpio as a second initrd."""
+        if not s.expect(r'GNU GRUB\s+version', timeout): return ['no GRUB menu on COM1']
+        s.mark('GRUB menu seen'); s.send('c', 1.5)
+        if not s.expect(r'grub> ', 30): return ['no grub> prompt after c']
+        dev = None
+        for d in ('hd2', 'hd1', 'hd3', 'hd0'):
+            s.send(f'cat ({d})0+1\r', 1.0)
+            if not s.expect(r'grub> ', 30): return [f'no grub> prompt after cat ({d})0+1']
+            if '070701' in s.text()[-3000:].split(f'cat ({d})0+1')[-1]: dev = d; break
+        if not dev: return ['GRUB finds no disk whose first sector is the seed cpio (hd0-hd3)']
+        s.mark(f'seed disk is ({dev})')
+        sectors = seed.stat().st_size // 512
+        for line, wait in (('linux /install.amd/vmlinuz console=ttyS0,115200n8 priority=critical --- console=ttyS0,115200n8', 30),
+                           (f'initrd /install.amd/initrd.gz ({dev})0+{sectors}', 90)):
+            s.send(line + '\r', 0.5)
+            if not s.expect(r'grub> ', wait): return [f'no grub> prompt after {line!r}']
+        s.send('boot\r', 0.5)
+        return []
+
+    # The installer's last steps (its progress screens' titles) and the kernel's reboot line.
+    finished_re = r'Finishing the installation'
+    reboot_re = r'reboot: Restarting system|reboot: Power down'
+
+
+DISTROS = {'debian': Debian}
+
+
+# --- the runs ------------------------------------------------------------------------------------------------------------
+
+def qemu(args, ovmf: pathlib.Path, disks: list) -> list:
+    """disks: [(path, readonly, kind)], kind 'virtio' or 'cdrom' (an IDE CD-ROM, only for --iso-device cdrom)."""
+    q = os.environ.get('NATEMU_QEMU_SYSTEM')
+    if not q: raise SystemExit('NATEMU_QEMU_SYSTEM is not set: the framework gives the pinned QEMU build')
+    cmd = [q, '-accel', 'tcg,thread=multi', '-cpu', 'max,-pcid,-smap', '-smp', str(args.vcpus), '-m', str(RAM_MIB), '-machine', 'pc',
+           '-display', 'none', '-nodefaults', '-monitor', 'none', '-serial', 'stdio', '-no-reboot', '-bios', str(ovmf)]
+    for i, (path, ro, kind) in enumerate(disks):
+        if kind == 'cdrom':
+            cmd += ['-drive', f'file={path},format=raw,if=none,id=d{i},media=cdrom,readonly=on', '-device', f'ide-cd,drive=d{i}']
+        else:
+            cmd += ['-drive', f'file={path},format=raw,if=none,id=d{i},cache=writeback,aio=threads' + (',readonly=on' if ro else ''),
+                    '-device', f'virtio-blk-pci,drive=d{i}']
+    return cmd
+
+
+def launch(cmd, work: pathlib.Path, tag: str):
+    (work / f'{tag}.command.txt').write_text(' '.join(str(c) for c in cmd) + '\n')
+    print(f'{tag}:', ' '.join(str(c) for c in cmd), flush=True)
+    sub = work / tag; sub.mkdir(exist_ok=True)
+    return fb.Session(cmd, sub, env=dict(os.environ))
+
+
+def wait_exit(s, cap: float, stall: float) -> str:
+    """Pump COM1 until QEMU ends by itself ('exited'), `cap` seconds pass ('cap') or COM1 is silent for `stall` ('stall')."""
+    end, last, n = time.time() + cap, time.time(), len(s.raw)
+    while time.time() < end:
+        if s.p.poll() is not None:
+            while s.pump(0.2): pass
+            return 'exited'
+        s.pump(2.0)
+        if len(s.raw) != n: n, last = len(s.raw), time.time()
+        elif time.time() - last > stall: return 'stall'
+    return 'cap'
+
+
+TITLE = re.compile(r'\[!+\] ([^\n]+?)\s+t?q{2,}|^ *[┌]┤ \[!+\] (.+?) ├', re.M)
+
+
+def dialog_titles(text: str) -> list:
+    """debian-installer's dialog titles ("[!] Partition disks"), in order, each once in a row."""
+    out = []
+    for m in TITLE.finditer(re.sub(r'\(0|\(B', '', text)):
+        t = (m[1] or m[2] or '').strip()
+        if t and (not out or out[-1] != t): out.append(t)
+    return out
+
+
+def tail(text: str, n: int = 4000) -> str:
+    return '\n'.join(l for l in text.splitlines() if l.strip())[-n:]
+
+
+def install(args, d, ovmf, iso, target, seed, work) -> dict:
+    disks = [(iso, True, args.iso_device), (target, False, 'virtio'), (seed, True, 'virtio')]
+    s = launch(qemu(args, ovmf, disks), work, 'install')
+    t0 = time.time()
+    try:
+        diffs = d.drive(s, seed, args.grub_timeout)
+        how = wait_exit(s, args.install_cap, args.stall) if not diffs else 'drive'
+    finally:
+        rc = s.close()
+    secs = time.time() - t0
+    text = s.text()
+    titles = dialog_titles(text)
+    (work / 'install.dialogs.txt').write_text('\n'.join(titles) + '\n')
+    if not diffs:
+        if how != 'exited': diffs.append(f'the installer did not end by itself ({how} after {secs:.0f} s); last dialog {titles[-1:]!r}')
+        if not re.search(d.finished_re, text): diffs.append(f'COM1 never showed the installer\'s last step ({d.finished_re!r})')
+        if not re.search(d.reboot_re, text): diffs.append(f'no reboot line from the kernel at the end ({d.reboot_re!r})')
+    (work / 'install.tail.txt').write_text(tail(text) + '\n')
+    return {'diffs': diffs, 'seconds': round(secs), 'end': how, 'rc': rc, 'dialogs': titles[-12:]}
+
+
+SHELL_RE = r'Shell> |UEFI Interactive Shell'
+BOOT_LINE = r'BdsDxe: (?:loading|starting|failed)[^\n]*'
+
+
+def fresh_boot(args, d, ovmf, target, work, esp: list) -> dict:
+    """The target disk alone, new RAM variables: the firmware's boot lines, a login prompt (booted) or the shell (not)."""
+    s = launch(qemu(args, ovmf, [(target, False, 'virtio')]), work, 'boot')
+    t0, out = time.time(), {}
+    try:
+        got = None
+        end = time.time() + args.boot_cap
+        while time.time() < end and s.p.poll() is None:
+            s.pump(1.0)
+            t = s.text()
+            k = re.search(fb.KERNEL_RE, t)
+            if k and re.search(fb.LOGIN_RE, t[k.end():]): got = 'login'; break
+            if re.search(r'Shell> ', t): got = 'shell'; break
+        out['reached'] = got or ('exited' if s.p.poll() is not None else 'cap')
+        out['seconds'] = round(time.time() - t0)
+        if got == 'shell':
+            loaders = [p for p, sz in esp if sz and re.fullmatch(rf'\\EFI\\{d.loader_dir}\\(shim|grub)x64\.efi', p, re.I)]
+            loaders.sort(key=lambda p: 'shim' not in p.lower())
+            out['shell_tried'] = loaders[:1]
+            if loaders:
+                time.sleep(2.0); s.send('map -r\r', 3.0); s.expect(r'Shell> ', 30)
+                s.send('FS0:\r', 2.0); s.expect(r'FS0:\\> ', 30)
+                s.send(loaders[0] + '\r', 1.0)
+                k0 = len(s.text())
+                end = time.time() + args.boot_cap
+                while time.time() < end and s.p.poll() is None:
+                    s.pump(1.0)
+                    t = s.text()[k0:]
+                    k = re.search(fb.KERNEL_RE, t)
+                    if k and re.search(fb.LOGIN_RE, t[k.end():]): out['shell_launch'] = 'login'; break
+                else: out['shell_launch'] = 'no login prompt'
+                out.setdefault('shell_launch', 'no login prompt')
+    finally:
+        s.close()
+    text = s.text()
+    out['firmware_lines'] = sorted(set(re.findall(BOOT_LINE, text)), key=text.find)[:12]
+    (work / 'boot.tail.txt').write_text(tail(text) + '\n')
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--distro', choices=sorted(DISTROS), required=True)
+    ap.add_argument('--vcpus', type=int, default=2)
+    ap.add_argument('--iso-device', choices=('virtio', 'cdrom'), default='virtio')
+    ap.add_argument('--expect-fresh-boot', choices=('login', 'no-login'), default='login',
+                    help='the answer the fresh boot (no variables) must give: login (the default) or no-login (a known need)')
+    ap.add_argument('--grub-timeout', type=int, default=600, help='seconds to the ISO\'s GRUB menu')
+    ap.add_argument('--install-cap', type=int, default=6000, help='seconds the installation may take')
+    ap.add_argument('--stall', type=int, default=1200, help='seconds of COM1 silence that end the installation as stuck')
+    ap.add_argument('--boot-cap', type=int, default=600, help='seconds to a login prompt or the shell on the fresh boot')
+    ap.add_argument('--keep-disk', action='store_true', help='keep the target disk (DIR/target.raw)')
+    ap.add_argument('--out', type=pathlib.Path, required=True)
+    args = ap.parse_args()
+    work = args.out; work.mkdir(parents=True, exist_ok=True)
+    d = DISTROS[args.distro]()
+    ovmf = pathlib.Path(os.environ['NATEMU_INPUT_OVMF']) / 'OVMF.fd'
+    iso = pathlib.Path(os.environ[d.iso_env]) / d.iso_file
+    target = work / 'target.raw'
+    target.unlink(missing_ok=True)
+    with open(target, 'wb') as f: f.truncate(TARGET_BYTES)        # sparse: no block is written until the installer writes
+    seed = d.seed(work)
+    case = f'fw-install-{d.name}-qemu' + ('-cdrom' if args.iso_device == 'cdrom' else '')
+    results, summary = [], {'case': case, 'iso': str(iso), 'iso_device': args.iso_device, 'vcpus': args.vcpus, 'ram_mib': RAM_MIB}
+    try:
+        inst = install(args, d, ovmf, iso, target, seed, work)
+        summary['install'] = {k: v for k, v in inst.items() if k != 'diffs'}
+        results.append({'name': f'{case}/install', 'outcome': 'fail' if inst['diffs'] else 'match', 'diffs': inst['diffs']})
+        try: esp = list_esp(target)
+        except (ValueError, OSError) as e: esp, summary['esp_error'] = [], str(e)
+        (work / 'esp.txt').write_text(''.join(f'{p}\t{"" if sz is None else sz}\n' for p, sz in esp))
+        summary['esp'] = [p for p, sz in esp if sz is not None and p.lower().endswith(('.efi', '.csv'))]
+        print('ESP:', summary['esp'] or summary.get('esp_error'), flush=True)
+        if not inst['diffs']:
+            boot = fresh_boot(args, d, ovmf, target, work, esp)
+            summary['fresh_boot'] = boot
+            ok = boot['reached'] == 'login'
+            want = args.expect_fresh_boot == 'login'
+            diffs = [] if ok == want else [
+                f"fresh boot with no variables: {boot['reached']} (want {args.expect_fresh_boot}); firmware: {' | '.join(boot['firmware_lines'])[:500]}"]
+            results.append({'name': f'{case}/fresh-boot', 'outcome': 'fail' if diffs else 'match', 'diffs': diffs})
+            if 'shell_launch' in boot:
+                results.append({'name': f'{case}/shell-launch', 'outcome': 'match' if boot['shell_launch'] == 'login' else 'fail',
+                                'diffs': [] if boot['shell_launch'] == 'login' else [f"{boot['shell_tried']} from the shell: {boot['shell_launch']}"]})
+    finally:
+        if not args.keep_disk: target.unlink(missing_ok=True)
+    (work / 'summary.json').write_text(json.dumps(summary, indent=1) + '\n')
+    (work / 'results.json').write_text(json.dumps({'results': results}, indent=1) + '\n')
+    for r in results: print(f"{r['name']}: {'pass' if r['outcome'] == 'match' else 'FAIL ' + '; '.join(r['diffs'])}", flush=True)
+    print('summary:', json.dumps(summary), flush=True)
+    return 0 if all(r['outcome'] == 'match' for r in results) else 1
+
+
+if __name__ == '__main__':
+    testenv.require_framework(__file__)
+    sys.exit(main())

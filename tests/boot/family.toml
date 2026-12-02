@@ -337,3 +337,21 @@ needs = { cores = 2 }
 argv = ["tests/boot/run_fw_boot.py", "--image", "installer", "--backend", "natemu", "--fexc", "{fexc}", "--stub", "{natemu_stub}",
         "--runtime", "{natemu_runtime}", "--out", "{out}"]
 needs = { cores = 1, perf = true }
+
+# fw-install (OVMF plan stage 5, experiment S5a): an installer run to its end under the reference with the stock OVMF as ROM
+# (variables in RAM, lost at power-off: U13, natemu's situation), then the installed disk booted on a fresh launch with no
+# variables (tests/boot/run_fw_install.py): whether M3 needs persistent variables. The ISO is a read-only virtio disk, the target
+# an empty sparse 10 GiB disk, the answers on a third read-only disk. References, not gate material: an installation under TCG
+# takes most of an hour, so the suite is in the campaign tier, run only when named
+# (`tools/natemu-test run --tier campaign tests/boot -k fw-install`).
+[[suite]]
+name = "fw-install"
+kind = "judged"
+harness = "built_inputs.py:Runner"
+tier = "campaign"
+inputs = ["ovmf", "debian-netinst"]
+params = { timeout = 7800 }
+
+[suite.cases."fw-install-debian-qemu"]
+argv = ["tests/boot/run_fw_install.py", "--distro", "debian", "--out", "{out}"]
+needs = { cores = 2 }
