@@ -868,8 +868,8 @@ mod tests {
         assert_eq!(b.devices.power(), 0);
     }
 
-    /// Without PS/2 (`clock::install` with `ps2` false and no 8042) port 64H is `pm`'s reset-only register: it reads 0,
-    /// FEH requests the reset, 60H is unassigned. With `ps2` true `clock::install` leaves 64H to the 8042.
+    /// Without PS/2 (`clock::install` with `ps2` false and no 8042) port 64H is `pm`'s reset-only register: it reads FFH
+    /// (as unassigned: firmware takes that as no controller), FEH requests the reset, 60H is unassigned. With `ps2` true `clock::install` leaves 64H to the 8042.
     #[test]
     fn disabled_ps2_keeps_reset_only_port() {
         let memory = Arc::new(crate::memory::Memory::with_size(4096).unwrap());
@@ -877,7 +877,7 @@ mod tests {
         let mut devices = Devices::new(1 << 30);
         let irqs = crate::irq::install(&mut devices, &memory, 0, &uart).unwrap();
         let board = crate::clock::install(&mut devices, &irqs, crate::clock::LostTicks::DEFAULT, &uart, false).unwrap();
-        assert_eq!(devices.port(0, COMMAND_PORT, 1, None), Ok(0));
+        assert_eq!(devices.port(0, COMMAND_PORT, 1, None), Ok(0xff), "no controller");
         assert_eq!(devices.port(0, DATA_PORT, 1, None), Ok(0xff));
         assert_eq!(devices.port(0, COMMAND_PORT, 1, Some(0x20)), Ok(0));
         assert_eq!(devices.port(0, DATA_PORT, 1, None), Ok(0xff), "no command byte");

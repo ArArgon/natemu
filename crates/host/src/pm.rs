@@ -26,8 +26,13 @@
 //! off: `clock::install` registers this register only then; with it, port 64H is the 8042's, `crate::ps2`, whose reset
 //! pulse and output-port reset bit make the same request): the FADT says there is no 8042, but writing its pulse-reset
 //! command FEH there ends the run the same way, so every guest reboot method that reaches a device ends with `reset`
-//! after the disk drain; other writes do nothing; it reads 0 (both buffers empty, so a guest's wait for the input buffer
-//! ends at once). A guest reboot ends the run: natemu does not reboot.
+//! after the disk drain; other writes do nothing. It reads FFH, as a port nothing decodes does (QEMU's unassigned I/O
+//! read): firmware takes an all-ones status as no controller (OVMF's Ps2KeyboardDxe then skips the 8042's self-test,
+//! which otherwise times out six times, about 1.27 s each, per firmware boot; OVMF plan U11). It read 0 until
+//! December 2026 (both buffers empty, chosen November 11 so Linux's `reboot=k` wait for the input buffer ends at once):
+//! with FFH that wait (`kb_wait`, 65536 polls 2 us apart) runs out after about 131 ms and the FEH that follows ends the
+//! run as before. Kernel boots read 64H only then: the FADT says there is no 8042, so Linux's i8042 driver finds no
+//! controller and never probes it. A guest reboot ends the run: natemu does not reboot.
 //!
 //! Widths: every register is reached by bytes, a wider access being its bytes (QEMU decodes PM1 at 16 and the timer at
 //! 32 bits, which are the widths ACPI uses).
@@ -116,6 +121,8 @@ impl Pm {
             0 => u32::from(self.status()) | u32::from(self.en) << 16,
             CNT => u32::from(self.cnt),
             TIMER => (self.ticks() & 0xff_ffff) as u32,
+            // Port 64H without the 8042: all-ones, as an unassigned port (the module's comment says why).
+            KBD_REG => 0xff,
             _ => 0,
         }
     }
