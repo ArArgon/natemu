@@ -46,6 +46,13 @@ everything, and these are the differences from hardware measured with Debian's i
   in the x87, so `hypot(5e298, 0)` is infinite.
 - glibc's i386 `exp`, `expm1`, `sinh`, `cosh` and `tgamma` are off by tens to hundreds of units in the last place for
   large arguments; for ordinary arguments results agree with hardware to ten digits and more.
+- musl's i386 libm is hit harder: it assumes the x87's 64-bit precision (`FLT_EVAL_METHOD` 2). Its argument reduction
+  (`__rem_pio2`) rounds to the nearest multiple of π/2 by adding and subtracting `1.5/LDBL_EPSILON`, which gives an
+  integer only with 64 bits, so `sin`, `cos` and `tan` of an argument that needs reducing are wrong, not imprecise:
+  `cos(-8.79645943005142)` is −5.449 (hardware: −0.809), `cos(pi)` is 2.5e-10 off, and `lgamma`/`gamma` near negative
+  integers are far off. `log2(2**1023)` is infinite and `ldexp(6993274598585239, -1126)` is 0 instead of 1e-323
+  (observed; their mechanism not traced). Seen as 5 of CPython's 89 `test_math` tests failing in Alpine 3.24's i386
+  userland; the same userland passes natively (distro-boot design, section 1b).
 - The precision-control field of the x87 control word does nothing. A program that sets it to double (CPython does,
   around float formatting) gets the same results as on hardware.
 
