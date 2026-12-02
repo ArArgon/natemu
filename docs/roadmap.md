@@ -14,7 +14,7 @@ on review convergence.
 
 ## Where we are
 
-As of December 1, 2026, M1 and M2 are closed (each section below says on what evidence).
+As of December 2, 2026, M1, M2 and M3 are closed (each section below says on what evidence).
 Debian 13 runs from raw or qcow2 disks with a configuration file, 32-bit programs run
 inside it, and the boot-time interpreter takes firmware code from the reset vector to
 64-bit mode. Every test runs through one framework, `tools/natemu-test`
@@ -25,8 +25,8 @@ userlands boot since commit `a899956a`
 
 The current performance work targets a KDE Plasma desktop with a browser, measured with
 Speedometer 3.1 and the desktop bench cases ([benchmarks.md](benchmarks.md)). M3 (UEFI
-boot) is next; its platform prerequisites (multi-BAR PCI, PS/2 input with `send_input`,
-the Bochs display) are on main.
+boot) is done on branch `m3-uefi`: stock OVMF boots Debian and Fedora installers and their installed disks, with
+persistent EFI variables; MU (usability) is next, then M4 (Windows).
 
 ## Priority order
 
@@ -219,6 +219,23 @@ weeks for a first demonstration.
   non-flat default 32-bit segments ([the M2 design](restructure/m2-32bit-design.md)).
 
 ## M3 — UEFI boot
+
+**Closed December 2, 2026** (branch `m3-uefi`, [plan](restructure/ovmf-plan.md), [prototype findings](restructure/ovmf-prototype-findings.md),
+[installers](restructure/ovmf-installers.md)). Stock OVMF (`OvmfPkgX64`, edk2-stable202608, built with natemu's 24 MHz
+APIC rate) boots on natemu's i440FX board: fw_cfg with QEMU's memory map and table loader (natemu's ACPI and SMBIOS),
+the PIIX3/PIIX4 functions with CF9H, a PCI window per boot, the Bochs display and PS/2 under the firmware. Users boot
+through `[boot.uefi]` (an image path they give; [configuration](configuration.md)); a guest reset restarts the machine;
+EFI variables persist in a per-VM file saved whenever natemu stops the machine (`[boot.uefi] nvram`). Exit met: the
+named installers, Debian 13.7 netinst and Fedora 45 Server (owner, December 2), boot from their ISOs on a read-only
+virtio disk (no CD-ROM device needed), install to the end offline and from the network, and their installed disks boot
+by the installers' own entries (campaign cases `fw-install-*-natemu`, `fw-installer-*`, `fw-installer-gui-*`; never in
+the gate). Firmware boot to login: 17.8 s at 1 vCPU on the Mac mini M4 (QEMU 38.6 s), after the 64H fix and the
+speculation barriers on by default ([benchmarks](benchmarks.md)). Decided: no Secure Boot in M3 (an unprotected
+Secure-Boot build is cheap on the variables file; protected variables need SMM or a host-mediated store); the
+Windows PE probe reached its command prompt and the Windows 10 IoT LTSC ISO reached Setup, after the FADT access sizes
+and the CPU profile's MCE/MCA and three MSRs, which landed in M3. Left for M4: Windows install to a disk (a storage driver
+or virtio drivers), keyboard input after the desktop, Secure Boot. Recorded, not M3: a pre-existing race in the
+windowless guest copy (a device can publish before stale code is drained).
 
 - **P1** A UEFI firmware (a build of the open-source reference firmware; writing our own
   is not worth it) and the platform pieces it expects: ACPI tables, a firmware-config
