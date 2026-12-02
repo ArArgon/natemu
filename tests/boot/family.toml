@@ -384,17 +384,48 @@ argv = ["tests/boot/run_fw_install.py", "--distro", "debian", "--removable", "no
         "--fexc", "{fexc}", "--stub", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
+# fw-install-debian-qemu's installation on natemu (plan stage 5), with the VM's variables file: the installer's defaults (its boot
+# entry and the removable-media loader), the fresh launch boots the installed system by the entry it wrote, to the login prompt,
+# then logs in as root and checks the machine (SMBIOS vendor natemu, every vCPU online, root on /dev/vda, the FADT's access sizes).
+[suite.cases."fw-install-debian-natemu"]
+argv = ["tests/boot/run_fw_install.py", "--distro", "debian", "--guest-checks", "--backend", "natemu",
+        "--fexc", "{fexc}", "--stub", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
+
+# NETWORK, NOT REPRODUCIBLE: the same with a NIC (natemu's slirp NAT) and Debian's own mirror (deb.debian.org, its security and
+# updates services, the `standard` task, the mirror's upgrades): a web-connected installation as a user makes it. What it
+# installs depends on the mirror on the day, and its time on the host's network; evidence that the network path works, never a
+# number to compare.
+[suite.cases."fw-install-debian-net-natemu"]
+argv = ["tests/boot/run_fw_install.py", "--distro", "debian", "--net", "--guest-checks", "--backend", "natemu",
+        "--fexc", "{fexc}", "--stub", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
+
 [[suite]]
 name = "fw-install-fedora"
 kind = "judged"
 harness = "built_inputs.py:Runner"
 tier = "campaign"
-inputs = ["ovmf", "fedora-server"]
+inputs = ["ovmf", "ovmf-24mhz", "fedora-server"]
 params = { timeout = 7800 }
 
 [suite.cases."fw-install-fedora-qemu"]
 argv = ["tests/boot/run_fw_install.py", "--distro", "fedora", "--out", "{out}"]
 needs = { cores = 2 }
+
+# fw-install-fedora-qemu's installation on natemu with the VM's variables file; the fresh launch boots by the entry Anaconda
+# wrote ("Fedora") to the login prompt, then the machine checks as fw-install-debian-natemu.
+[suite.cases."fw-install-fedora-natemu"]
+argv = ["tests/boot/run_fw_install.py", "--distro", "fedora", "--guest-checks", "--backend", "natemu",
+        "--fexc", "{fexc}", "--stub", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
+
+# NETWORK, NOT REPRODUCIBLE: the same with a NIC (slirp) and the packages from Fedora's mirrors (the release and updates
+# repositories by mirror list; Anaconda's stage 2 still from the DVD). Evidence that the network path works, never a number.
+[suite.cases."fw-install-fedora-net-natemu"]
+argv = ["tests/boot/run_fw_install.py", "--distro", "fedora", "--net", "--guest-checks", "--backend", "natemu",
+        "--fexc", "{fexc}", "--stub", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
 
 # fw-installer-fedora: Fedora 45 Server's DVD ISO (the S5a resource) as a read-only virtio disk: its stock menu entry ("Install Fedora 45"),
 # edited for a serial console and text mode; pass = Anaconda's installation source is the mounted media. Campaign tier like fw-installer.

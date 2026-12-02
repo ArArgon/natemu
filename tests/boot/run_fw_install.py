@@ -10,6 +10,10 @@ NATEMU_INPUT_OVMF_24MHZ, a config file in DIR with `machine.on_reset = "exit"` a
 file for the VM (`[boot.uefi] nvram`, DIR/vm.nvram): natemu creates it at the installation's start and saves the firmware's
 variables into it when the installer's reboot ends the run, so the boot entry the installer wrote is there at the second
 launch, which must boot the installed system by it (case fw-install-debian-noremovable-natemu: no removable-media loader).
+`--guest-checks` then logs in at that login prompt as root and checks the machine as the fw-debian cases do
+(run_fw_boot.GUEST_SCRIPT: SMBIOS vendor, nproc, root on /dev/vda, ...): result `<case>/guest`. `--net` gives the VM a NIC
+(natemu's slirp NAT, QEMU's user network) and answers that install from the distribution's own mirrors: a network install,
+not reproducible (the mirrors change); its cases are labelled so.
 
 The reference only: the pinned QEMU 11.1.2 (NATEMU_QEMU_SYSTEM) under TCG, machine `pc`, `-bios OVMF.fd` (NATEMU_INPUT_OVMF):
 the image is ROM, so OVMF keeps its variables in RAM and loses them at power-off (finding U13), exactly natemu's situation.
@@ -49,16 +53,29 @@ ROOT_PASSWORD = fwboot.CREDENTIALS['passwd.plaintext-password.root']
 
 # --- the answers -------------------------------------------------------------------------------------------------------
 
-def preseed(removable: bool | None = None) -> str:
+def preseed(removable: bool | None = None, net: bool = False) -> str:
     """Debian 13's installer, offline from the netinst ISO: no network, no mirror, no tasks, the whole target disk (vdb) in
     one ext4 partition plus the ESP and swap (partman's `atomic` recipe), GRUB as the installer installs it by default
-    (`grub-installer/force-efi-extra-removable` is set only by `removable`: S5a asks what the default does)."""
+    (`grub-installer/force-efi-extra-removable` is set only by `removable`: S5a asks what the default does).
+    `net`: the network install instead (DHCP on the VM's NIC, Debian's own mirror deb.debian.org with its security and
+    updates services, the `standard` task and the upgrades the mirror has): what a user with a network gets. Not
+    reproducible: the mirror changes."""
+    if net:
+        network = ['d-i netcfg/enable boolean true', 'd-i netcfg/choose_interface select auto', 'd-i netcfg/dhcp_timeout string 60']
+        mirror = ['d-i mirror/country string manual', 'd-i mirror/http/hostname string deb.debian.org',
+                  'd-i mirror/http/directory string /debian', 'd-i mirror/http/proxy string', 'd-i apt-setup/use_mirror boolean true',
+                  'd-i apt-setup/services-select multiselect security, updates']
+        tasks = ['tasksel tasksel/first multiselect standard', 'd-i pkgsel/run_tasksel boolean true', 'd-i pkgsel/upgrade select safe-upgrade']
+    else:
+        network = ['d-i netcfg/enable boolean false']
+        mirror = ['d-i apt-setup/use_mirror boolean false', 'd-i apt-setup/no_mirror boolean true', 'd-i apt-setup/services-select multiselect']
+        tasks = ['tasksel tasksel/first multiselect', 'd-i pkgsel/run_tasksel boolean false', 'd-i pkgsel/upgrade select none']
     return '\n'.join([
         'd-i debian-installer/locale string en_US.UTF-8',
         'd-i debian-installer/language string en',
         'd-i debian-installer/country string US',
         'd-i keyboard-configuration/xkb-keymap select us',
-        'd-i netcfg/enable boolean false',
+        *network,
         'd-i netcfg/hostname string s5a',
         'd-i netcfg/get_hostname string s5a',
         'd-i netcfg/get_domain string',
@@ -83,18 +100,14 @@ def preseed(removable: bool | None = None) -> str:
         'd-i partman-efi/non_efi_system boolean true',
         'd-i partman-lvm/device_remove_lvm boolean true',
         'd-i partman-md/device_remove_md boolean true',
-        'd-i apt-setup/use_mirror boolean false',
-        'd-i apt-setup/no_mirror boolean true',
+        *mirror,
         'd-i apt-setup/cdrom/set-first boolean false',
         'd-i apt-setup/cdrom/set-next boolean false',
         'd-i apt-setup/cdrom/set-failed boolean false',
         'd-i apt-setup/non-free-firmware boolean false',
-        'd-i apt-setup/services-select multiselect',
         'd-i apt-setup/disable-cdrom-entries boolean true',
         'd-i base-installer/kernel/image string linux-image-amd64',
-        'tasksel tasksel/first multiselect',
-        'd-i pkgsel/run_tasksel boolean false',
-        'd-i pkgsel/upgrade select none',
+        *tasks,
         'd-i pkgsel/update-policy select none',
         'd-i pkgsel/updatedb boolean false',
         'popularity-contest popularity-contest/participate boolean false',
@@ -256,10 +269,10 @@ def list_esp(disk: pathlib.Path) -> list:
 
 class Debian:
     name, iso_env, iso_file = 'debian', 'NATEMU_INPUT_DEBIAN_NETINST', 'netinst.iso'
-    loader_dir = 'debian'
+    loader_dir, entry = 'debian', 'debian'          # the ESP folder; the boot entry's description (grub-install's --bootloader-id)
 
     def seed(self, work: pathlib.Path) -> pathlib.Path:
-        (work / 'preseed.cfg').write_text(preseed(self.removable))
+        (work / 'preseed.cfg').write_text(preseed(self.removable, self.net))
         data = newc({'preseed.cfg': (work / 'preseed.cfg').read_bytes()})
         data += b'\0' * (-len(data) % 512)
         p = work / 'seed.cpio'; p.write_bytes(data)
@@ -311,17 +324,21 @@ def iso_label(iso: pathlib.Path) -> str:
     return pvd[40:72].decode('ascii').strip()
 
 
-def kickstart() -> str:
+def kickstart(net: bool = False) -> str:
     """Fedora Server's kickstart (Anaconda), offline from the DVD (the repository on the ISO disk, `inst.repo`): command-line
     mode (it stops on a missing answer instead of asking), the 10 GiB disk alone (found by its size in %pre: the ISO and seed
-    disks are not touched), automatic plain partitions, @core only, root's password, the boot loader as Anaconda installs it."""
+    disks are not touched), automatic plain partitions, @core only, root's password, the boot loader as Anaconda installs it.
+    `net`: the packages from Fedora's mirrors instead (the release and updates repositories by mirror list, DHCP on the VM's
+    NIC; stage 2 still from the DVD): a network install. Not reproducible: the mirrors change."""
+    rel = 'https://mirrors.fedoraproject.org/mirrorlist?arch=x86_64&repo='
     return '\n'.join([
         'cmdline',
+        *([f'url --mirrorlist="{rel}fedora-45"', f'repo --name=updates --mirrorlist="{rel}updates-released-f45"'] if net else []),
         'lang en_US.UTF-8',
         'keyboard us',
         'timezone UTC --utc',
         f'rootpw --plaintext {ROOT_PASSWORD}',
-        'network --hostname=s5a',
+        'network --hostname=s5a' + (' --bootproto=dhcp --activate' if net else ''),
         'firstboot --disable',
         'skipx',
         '%include /tmp/s5a-disk.ks',
@@ -341,14 +358,14 @@ def kickstart() -> str:
 
 class Fedora:
     name, iso_env, iso_file = 'fedora', 'NATEMU_INPUT_FEDORA_SERVER', 'server-dvd.iso'
-    loader_dir = 'fedora'
+    loader_dir, entry = 'fedora', 'Fedora'          # the ESP folder; the boot entry Anaconda writes (efibootmgr --label Fedora)
     finished_re = r'(?i:installation complete|Installing boot ?loader|Performing post-installation setup tasks)'
     reboot_re = r'reboot: Restarting system|reboot: Power down'
 
     def seed(self, work: pathlib.Path) -> pathlib.Path:
         """The kickstart on a FAT volume labelled OEMDRV (also named by inst.ks)."""
-        (work / 'ks.cfg').write_text(kickstart())
-        p = work / 'seed.img'; p.write_bytes(fat12_image('OEMDRV', {'ks.cfg': kickstart().encode()}))
+        (work / 'ks.cfg').write_text(kickstart(self.net))
+        p = work / 'seed.img'; p.write_bytes(fat12_image('OEMDRV', {'ks.cfg': kickstart(self.net).encode()}))
         return p
 
     def drive(self, s, seed: pathlib.Path, timeout: float) -> list:
@@ -356,7 +373,8 @@ class Fedora:
         serial console."""
         if (e := grub_prompt(s, timeout)): return e
         label = iso_label(self.iso).replace(' ', '\\x20')
-        return grub_boot(s, f'linux /images/pxeboot/vmlinuz inst.repo=hd:LABEL={label} inst.ks=hd:LABEL=OEMDRV:/ks.cfg '
+        src = f'inst.stage2=hd:LABEL={label} ip=dhcp' if self.net else f'inst.repo=hd:LABEL={label}'
+        return grub_boot(s, f'linux /images/pxeboot/vmlinuz {src} inst.ks=hd:LABEL=OEMDRV:/ks.cfg '
                             'console=ttyS0,115200n8 inst.notmux',
                          'initrd /images/pxeboot/initrd.img')
 
@@ -378,6 +396,7 @@ def qemu(args, ovmf: pathlib.Path, disks: list) -> list:
         else:
             cmd += ['-drive', f'file={path},format=raw,if=none,id=d{i},cache=writeback,aio=threads' + (',readonly=on' if ro else ''),
                     '-device', f'virtio-blk-pci,drive=d{i}']
+    if args.net: cmd += ['-netdev', 'user,id=n0', '-device', 'virtio-net-pci,netdev=n0']
     return cmd
 
 
@@ -391,6 +410,7 @@ def natemu(args, ovmf: pathlib.Path, disks: list, work: pathlib.Path, tag: str) 
     for i, (path, ro, kind) in enumerate(disks):
         if kind != 'virtio': raise SystemExit('natemu has no CD-ROM device: --iso-device virtio')
         cfg.append(f'[[disk]]\nid = "d{i}"\npath = "{path}"\n' + ('readonly = true\n' if ro else ''))
+    if args.net: cfg.append('[[nic]]\nid = "net0"\n')                # slirp: the host's network, NAT
     (work / f'{tag}.natemu.toml').write_text('\n'.join(cfg))
     return [args.stub, '--config', work / f'{tag}.natemu.toml']
 
@@ -487,7 +507,12 @@ def fresh_boot(args, d, ovmf, target, work, esp: list) -> dict:
         while time.time() < end and s.p.poll() is None:
             s.pump(1.0)
             t = s.text()
-            if re.search(LOGIN_RE, t): got = 'login'; break
+            if re.search(LOGIN_RE, t):
+                got = 'login'
+                if args.guest_checks:
+                    s.pos = len(t); fb.guest_checks(s)
+                    out['guest'] = fb.guest_fields(s.text()[len(t):])
+                break
             if re.search(r'Shell> ', t): got = 'shell'; break
             if re.search(NO_BOOT_RE, t): got = 'no bootable option'; break
         out['reached'] = got or ('exited' if s.p.poll() is not None else 'cap')
@@ -533,6 +558,9 @@ def main():
     ap.add_argument('--boot-cap', type=int, default=600, help='seconds to a login prompt or the shell on the fresh boot')
     ap.add_argument('--removable', choices=('default', 'yes', 'no'), default='default',
                     help='debian: answer "Force GRUB installation to the EFI removable media path?" (default: the installer\'s own)')
+    ap.add_argument('--guest-checks', action='store_true',
+                    help='at the fresh boot\'s login prompt, log in as root and check the machine (run_fw_boot.GUEST_SCRIPT)')
+    ap.add_argument('--net', action='store_true', help='a NIC on the host\'s network and the distribution\'s own mirror (not reproducible)')
     ap.add_argument('--keep-disk', action='store_true', help='keep the target disk (DIR/target.raw), the seed disk and the variables file')
     ap.add_argument('--backend', choices=('qemu', 'natemu'), default='qemu')
     ap.add_argument('--fexc'); ap.add_argument('--stub'); ap.add_argument('--runtime')
@@ -542,6 +570,7 @@ def main():
     work = args.out; work.mkdir(parents=True, exist_ok=True)
     d = DISTROS[args.distro]()
     d.removable = {'default': None, 'yes': True, 'no': False}[args.removable]
+    d.net = args.net
     ovmf = pathlib.Path(os.environ['NATEMU_INPUT_OVMF_24MHZ' if args.backend == 'natemu' else 'NATEMU_INPUT_OVMF']) / 'OVMF.fd'
     (work / 'vm.nvram').unlink(missing_ok=True)          # natemu's: a new VM, created from the image's variables
     iso = d.iso = pathlib.Path(os.environ[d.iso_env]) / d.iso_file
@@ -549,7 +578,7 @@ def main():
     target.unlink(missing_ok=True)
     with open(target, 'wb') as f: f.truncate(TARGET_BYTES)        # sparse: no block is written until the installer writes
     seed = d.seed(work)
-    case = f'fw-install-{d.name}' + ('-noremovable' if args.removable == 'no' else '') + f'-{args.backend}' + ('-cdrom' if args.iso_device == 'cdrom' else '')
+    case = f'fw-install-{d.name}' + ('-noremovable' if args.removable == 'no' else '') + ('-net' if args.net else '') + f'-{args.backend}' + ('-cdrom' if args.iso_device == 'cdrom' else '')
     results, summary = [], {'case': case, 'iso': str(iso), 'iso_device': args.iso_device, 'vcpus': args.vcpus, 'ram_mib': RAM_MIB}
     try:
         inst = install(args, d, ovmf, iso, target, seed, work)
@@ -568,15 +597,19 @@ def main():
             what = 'with the variables the installation left' if args.backend == 'natemu' else 'with no variables'
             diffs = [] if ok == want else [
                 f"fresh boot {what}: {boot['reached']} (want {args.expect_fresh_boot}); firmware: {' | '.join(boot['firmware_lines'])[:500]}"]
-            # natemu: the boot manager started exactly the installer's own entry ("debian", its loader in \EFI\debian),
-            # first and alone, and the disk has no removable-media loader it could have fallen back to.
+            # natemu: the boot manager started exactly the installer's own entry (its description, e.g. "debian" or "Fedora",
+            # with its loader under \\EFI\\<loader_dir>), first and alone; when the installer was told not to write the
+            # removable-media path, the disk must not have that loader to fall back to.
             if args.backend == 'natemu' and ok:
                 starts = [l for l in boot['firmware_lines'] if l.startswith('BdsDxe: starting ')]
-                if len(starts) != 1 or not re.match(rf'BdsDxe: starting Boot[0-9A-F]{{4}} "{d.loader_dir}" from .*\\EFI\\{d.loader_dir}\\', starts[0]):
-                    diffs.append(f"the fresh boot did not start the installer's entry \"{d.loader_dir}\" alone: {boot['firmware_lines']}")
-                if any(p.upper() == '\\EFI\\BOOT\\BOOTX64.EFI' for p, _ in esp):
+                if len(starts) != 1 or not re.match(rf'BdsDxe: starting Boot[0-9A-F]{{4}} "{d.entry}" from .*\\EFI\\{d.loader_dir}\\', starts[0], re.I):
+                    diffs.append(f"the fresh boot did not start the installer's entry \"{d.entry}\" alone: {boot['firmware_lines']}")
+                if args.removable == 'no' and any(p.upper() == '\\EFI\\BOOT\\BOOTX64.EFI' for p, _ in esp):
                     diffs.append('the ESP has the removable-media loader \\EFI\\BOOT\\BOOTX64.EFI: the fresh boot does not show the entry was needed')
             results.append({'name': f'{case}/fresh-boot', 'outcome': 'fail' if diffs else 'match', 'diffs': diffs})
+            if args.guest_checks and ok:
+                g = fb.judge_guest(boot.get('guest', {}), fb.VENDOR[args.backend], args.vcpus, fb.FADT_GAS.get(args.backend))
+                results.append({'name': f'{case}/guest', 'outcome': 'fail' if g else 'match', 'diffs': g})
             if 'shell_launch' in boot:
                 results.append({'name': f'{case}/shell-launch', 'outcome': 'match' if boot['shell_launch'] == 'login' else 'fail',
                                 'diffs': [] if boot['shell_launch'] == 'login' else [f"{boot['shell_tried']} from the shell: {boot['shell_launch']}"]})
