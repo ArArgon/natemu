@@ -248,7 +248,9 @@ mod tests {
     fn tables(vcpus: usize, pci: bool, board: Board) -> Tables {
         let functions = [(2u8, 10u32), (3, 11)];
         // OVMF's window at 3 GiB of low RAM: C0000000H-FBFFFFFFH.
-        let window = crate::pci::platform::Window::firmware(3 << 30, crate::pci::platform::Window::PC_TOP).unwrap();
+        let window =
+            crate::pci::platform::Window::firmware(3 << 30, crate::pci::platform::Window::PC_TOP)
+                .unwrap();
         let root = RootBridge {
             functions: &functions,
             io_window: false,
@@ -494,28 +496,41 @@ mod tests {
         }
     }
 
-    /// Replayed at the address the builder would have used, the files are byte for byte the tables built there: the
-    /// script restores every pointer and checksum.
+    /// Replayed at the address the builder would have used, the files are byte for byte the tables the builder itself
+    /// builds at that base (the same devices and window, no mailbox): the script restores every pointer and checksum.
+    /// The expectation comes from the builder, not from the loader's list of pointer fields, so a field the walk missed
+    /// would show here.
     #[test]
     fn replay_reproduces_the_built_tables() {
-        let t = tables(
-            4,
-            true,
-            Board {
-                pvpanic: true,
-                ps2: true,
-            },
-        );
-        let devices = served(&t);
+        let board = Board {
+            pvpanic: true,
+            ps2: true,
+        };
+        let functions = [(2u8, 10u32), (3, 11)];
+        let root = RootBridge {
+            functions: &functions,
+            io_window: false,
+            window: crate::pci::platform::Window::firmware(
+                3 << 30,
+                crate::pci::platform::Window::PC_TOP,
+            )
+            .unwrap(),
+        };
+        let devices = served(&acpi::build_firmware(4, Some(root), board));
         let (tables_at, rsdp_at) = (0x7ff0_0000u64, 0x7fef_f000u64);
         let (blobs, _) = harvest(&devices, &[tables_at, rsdp_at]);
         // The builder puts the XSDT, the first table, 64 bytes after the RSDP.
-        let shift = tables_at - 64;
-        let rebuilt = rebase(&t, shift);
-        let rsdp = &rebuilt.iter().find(|(a, _)| *a == shift).unwrap().1;
-        assert_eq!(&blobs[RSDP].bytes, rsdp);
+        let expected = acpi::build_tables(4, tables_at - 64, &[], Some(root), false, board);
+        assert_eq!(expected.mailbox, 0);
+        assert_eq!(
+            expected.blobs.len(),
+            6,
+            "RSDP, XSDT, FACP, FACS, DSDT, APIC"
+        );
+        assert_eq!(&blobs[RSDP].bytes, &expected.blobs[0].1, "the RSDP");
+        assert_eq!(expected.blobs[0].0, expected.rsdp);
         let tb = &blobs[TABLES];
-        for (a, b) in rebuilt.iter().filter(|(a, _)| *a != shift) {
+        for (a, b) in &expected.blobs[1..] {
             let at = (a - tb.base) as usize;
             assert_eq!(
                 &tb.bytes[at..at + b.len()],
@@ -524,42 +539,18 @@ mod tests {
                 String::from_utf8_lossy(&b[..4])
             );
         }
-    }
-
-    /// `t`'s blobs moved by `shift`: every pointer the builder writes (RSDP's XSDT, XSDT entries, FADT's FACS and DSDT
-    /// fields) adjusted and every checksum recomputed, independently of [`files`].
-    fn rebase(t: &Tables, shift: u64) -> Vec<(u64, Vec<u8>)> {
-        let fix = |b: &mut Vec<u8>, at: usize, size: usize| {
-            let v = read(b, at, size);
-            if v != 0 {
-                write(b, at, size, v + shift);
-            }
-        };
-        t.blobs
+        let end = expected
+            .blobs
             .iter()
-            .map(|(a, b)| {
-                let mut b = b.clone();
-                match &b[..4] {
-                    b"RSD " => {
-                        fix(&mut b, 24, 8);
-                        b[8] = 0;
-                        b[8] = 0u8.wrapping_sub(sum(&b[..20]));
-                        b[32] = 0;
-                        b[32] = 0u8.wrapping_sub(sum(&b));
-                    }
-                    b"XSDT" => (36..b.len()).step_by(8).for_each(|o| fix(&mut b, o, 8)),
-                    b"FACP" => [(36, 4), (40, 4), (132, 8), (140, 8)]
-                        .into_iter()
-                        .for_each(|(o, s)| fix(&mut b, o, s)),
-                    _ => {}
-                }
-                if &b[..4] != b"FACS" && &b[..4] != b"RSD " {
-                    b[9] = 0;
-                    b[9] = 0u8.wrapping_sub(sum(&b));
-                }
-                (a + shift, b)
-            })
-            .collect()
+            .map(|(a, b)| a + b.len() as u64)
+            .max()
+            .unwrap();
+        assert_eq!(
+            tb.bytes.len() as u64,
+            end - tables_at,
+            "nothing else in etc/acpi/tables"
+        );
+        assert_eq!(expected.blobs[1].0, tables_at, "the XSDT first");
     }
 
     /// The script's commands: two ALLOCATEs first (tables 64-byte aligned in the high zone, RSDP 16-byte aligned in the
