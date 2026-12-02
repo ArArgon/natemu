@@ -155,10 +155,15 @@ starts Debian after five seconds, and then Linux boots to the same login prompt 
 restarts the machine: you see the firmware, GRUB and Linux again, and natemu keeps running. `poweroff` ends natemu.
 
 If your firmware came as two files, `OVMF_CODE.fd` and `OVMF_VARS.fd`, give both: `--uefi OVMF_CODE.fd,OVMF_VARS.fd`.
-natemu only reads these files. The firmware's settings, such as its boot order, live in the guest's memory: what
-the running system changes in them (a boot entry an installer adds, a "boot this next" request) is gone when the
-machine restarts or natemu exits. The disk's contents are kept as always, and the firmware finds the system on the
-disk again by its standard place.
+natemu only reads these files.
+
+The firmware keeps settings, such as its boot order and the boot entries an installer adds, in what UEFI calls
+variables. To keep them for this VM from one run to the next, add `--set boot.uefi.nvram=debian.nvram`: natemu
+creates that file the first time, from the firmware's own settings, and writes the firmware's current settings into
+it each time the machine stops (the guest powers off or restarts, or you end natemu with Ctrl-C). Use one such file
+per VM. Without it, what the running system changes in them (a boot entry an installer adds, a "boot this next"
+request) is gone when the machine restarts or natemu exits; the disk's contents are kept as always, and the firmware
+finds the system on the disk again by its standard place.
 
 ## Running a small RAM-only system
 

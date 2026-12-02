@@ -40,7 +40,9 @@ Boot0042 entry for the disk's \\EFI\\debian\\shimx64.efi (vars_load_option: the 
 BootNext = 0042, and reboots: after natemu's in-process restart the variable is back and BootCurrent is 0042 (what was
 saved at the reset); it writes the next value and powers off. B, the same file: the value from A's power-off, BootNext gone,
 Boot0042 as written; writes again and panics (pvpanic: natemu's panic stop). C: the value written before the panic. D, the
-negative control: a new file, and the variable and Boot0042 are absent.
+negative control: a new file and a new clone, and the variable and Boot0042 are absent. Each value a launch reads was written
+after that boot's firmware last ran, so it cannot have come from the NvVars file OVMF writes on the ESP at each boot (and
+reads back only into a store without its NvVars marker, a new one: hence D's new clone).
 Writes DIR/results.json (one result per run), DIR/serial.log (COM1 as the guest wrote it), DIR/transcript.txt (what the run
 sent and when), DIR/media.txt (the installer's, below)."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
@@ -189,19 +191,21 @@ VARS_DIR = '/etc/natemu-vars'
 VARS_SCRIPT = f'''#!/bin/sh
 V=/sys/firmware/efi/efivars; N=NatemuVar-{VARS_GUID}; G={EFI_GLOBAL}; D={VARS_DIR}
 mountpoint -q $V || mount -t efivarfs efivarfs $V
-step=$(tail -c +5 $V/$N 2>/dev/null); step=${{step:-absent}}
+data() {{ cat "$1" 2>/dev/null | tail -c +5; }}       # a variable's data after its attributes (tail on the file itself reads nothing from efivarfs)
+step=$(data $V/$N); step=${{step:-absent}}
 cur=$(od -An -tx1 -j4 $V/BootCurrent-$G 2>/dev/null | tr -d ' \n')
 next=absent; [ -e $V/BootNext-$G ] && next=present
 entry=absent
-if [ -e $V/Boot0042-$G ]; then tail -c +5 $V/Boot0042-$G > /run/b42; entry=differs; cmp -s /run/b42 $D/boot0042.data && entry=as-written; fi
-put() {{ cat $D/attrs > /run/v; printf %s "$1" >> /run/v; cat /run/v > $V/$N; }}
+if [ -e $V/Boot0042-$G ]; then data $V/Boot0042-$G > /run/b42; entry=differs; cmp -s /run/b42 $D/boot0042.data && entry=as-written || entry="differs:$(wc -c < /run/b42):$(cmp /run/b42 $D/boot0042.data 2>&1 | tr ' ' _)"; fi
+# efivarfs makes a variable it does not know immutable (chattr -i first) and takes no O_TRUNC (dd's notrunc)
+put() {{ cat $D/attrs > /run/v; printf %s "$1" >> /run/v; [ -e $V/$N ] && chattr -i $V/$N; dd if=/run/v of=$V/$N bs=64 conv=notrunc 2>/dev/null; }}
 do=poweroff
 if [ -e $D/control ]; then do=poweroff
 elif [ $step = absent ]; then put step-1; cat $D/boot0042 > $V/Boot0042-$G; cat $D/bootnext > $V/BootNext-$G; do=reboot
 elif [ $step = step-1 ]; then put step-2
 elif [ $step = step-2 ]; then put step-3; do=panic
 fi
-echo "FWVAR var=$step bootcurrent=$cur bootnext=$next boot0042=$entry then=$do now=$(tail -c +5 $V/$N 2>/dev/null)" > /dev/ttyS0
+echo "FWVAR var=$step bootcurrent=$cur bootnext=$next boot0042=$entry then=$do now=$(data $V/$N)" > /dev/ttyS0
 sleep 1
 case $do in
 reboot) reboot -ff ;;
@@ -263,7 +267,8 @@ def judge_vars(launch: str, want: list, got: list, rc, killed: bool, stderr: str
     elif rc != want_rc or stop not in stderr: d.append(f'launch {launch}: natemu ended with status {rc}, want {want_rc} and {stop!r}')
     saved = len(re.findall(r'natemu: UEFI variables (?:saved to|unchanged in) ', stderr))
     if not killed and saved != len(want): d.append(f'launch {launch}: {saved} saves said on standard error, want {len(want)} (one per stop of the machine)')
-    if m := re.search(r'natemu: UEFI variables: [^\n]*', stderr): d.append(f'launch {launch}: {m[0][:300]}')
+    # no store found, several, a failed write (not the line saying the file was created)
+    if m := re.search(r'natemu: UEFI variables: (?!created )[^\n]*', stderr): d.append(f'launch {launch}: {m[0][:300]}')
     return d
 
 
@@ -272,13 +277,15 @@ def vars_run(args, ovmf: pathlib.Path, disk: pathlib.Path, work: pathlib.Path) -
     error kept per launch as serial-X.log and stderr-X.log)."""
     diffs, env = [], {k: v for k, v in os.environ.items() if k != 'NATEMU_COMPILE_CACHE'}
     for launch, nvram, control, want, want_rc, stop in VARS_PLAN:
-        if control: seed_files(disk, work, {f'{VARS_DIR}/control': b'1\n'})
+        if control:      # a new clone too: OVMF restores variables from the NvVars file it writes on the ESP when its store is new
+            disk.unlink(); cloud_clone(disk, work, True, True)
+            seed_files(disk, work, {f'{VARS_DIR}/control': b'1\n'})
         cmd = natemu_cmd(args, ovmf, disk, False, work, nvram=work / f'{nvram}.nvram')
         (work / f'command-{launch}.txt').write_text(' '.join(str(c) for c in cmd) + '\n')
         print(f'launch {launch}:', ' '.join(str(c) for c in cmd), flush=True)
         s = Session(cmd, work, env=env)
         end = time.time() + args.timeout
-        while s.p.poll() is None and time.time() < end: s.pump(1.0)
+        while s.p.poll() is None and time.time() < end and len(vars_fields(s.text())) <= len(want): s.pump(1.0)
         rc = s.close()
         for name in ('serial.log', 'stderr.log', 'transcript.txt'):
             (work / name).rename(work / name.replace('.', f'-{launch}.'))
@@ -290,6 +297,15 @@ def vars_run(args, ovmf: pathlib.Path, disk: pathlib.Path, work: pathlib.Path) -
         diffs += d
         if s.killed: break
     return diffs
+
+
+def cloud_clone(disk: pathlib.Path, work: pathlib.Path, checks: bool, vars: bool = False) -> None:
+    """A clone of the Debian cloud image at `disk` with the first boot's answers and, in the checks mode, CHECK_FILES."""
+    import io_common
+    io_common.clone(pathlib.Path(os.environ['NATEMU_INPUT_DEBIAN_CLOUD']) / 'disk.raw', disk)
+    disk.chmod(0o644)
+    fwboot.seed_first_boot(disk, work)      # systemd-firstboot's four answers into /etc/credstore, untimed: else no login prompt
+    if checks: seed_checks(disk, work, vars)
 
 
 def checks_unit_run(s: 'Session', end: float) -> None:
@@ -577,19 +593,18 @@ def main():
     work = args.out; work.mkdir(parents=True, exist_ok=True)
     ovmf = pathlib.Path(os.environ['NATEMU_INPUT_OVMF_24MHZ' if args.backend == 'natemu' else 'NATEMU_INPUT_OVMF']) / 'OVMF.fd'
     if args.image == 'cloud':
-        import io_common
         disk = work / 'disk.raw'
-        io_common.clone(pathlib.Path(os.environ['NATEMU_INPUT_DEBIAN_CLOUD']) / 'disk.raw', disk)
-        disk.chmod(0o644)
-        fwboot.seed_first_boot(disk, work)      # systemd-firstboot's four answers into /etc/credstore, untimed: else no login prompt
-        if args.mode == 'checks': seed_checks(disk, work, args.vars)
+        cloud_clone(disk, work, args.mode == 'checks', args.vars)
     elif args.image == 'fedora':
         disk = pathlib.Path(os.environ['NATEMU_INPUT_FEDORA_SERVER']) / 'server-dvd.iso'
     else:
         disk = pathlib.Path(os.environ['NATEMU_INPUT_DEBIAN_NETINST']) / 'netinst.iso'
     readonly = args.image != 'cloud'
     if args.vars:
-        diffs = vars_run(args, ovmf, disk, work)
+        try: diffs = vars_run(args, ovmf, disk, work)
+        finally:      # the clone and the variables files are the run's temporaries (owner): kept only when outputs are
+            if os.environ.get('TESTKIT_KEEP_OUTPUTS') != '1':
+                for f in [disk, *work.glob('*.nvram')]: f.unlink(missing_ok=True)
         print(f"fw-debian-vars-natemu-{args.vcpus}: {'pass' if not diffs else 'FAIL ' + '; '.join(diffs)}", flush=True)
         (work / 'results.json').write_text(json.dumps({'results': [{'name': f'fw-debian-vars-natemu-{args.vcpus}', 'outcome': 'fail' if diffs else 'match', 'diffs': diffs}]}, indent=1) + '\n')
         return 1 if diffs else 0

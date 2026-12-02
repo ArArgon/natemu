@@ -238,8 +238,8 @@ variables region, the first 528 KiB of a 4 MiB `OVMF.fd`, or the whole `OVMF_VAR
   then on the firmware starts with the file's contents instead of the image's. `image`, `code` and `vars` are only
   read, never written; naming one of them as `nvram` is refused.
 - natemu saves the variables to the file whenever it stops the machine: when the guest powers it off, when the guest
-  resets it (before the machine starts again, so the next start sees them), when the guest's kernel panics (Linux
-  writes its crash record to a variable just before, where the kernel is set up to), and when natemu ends the run itself
+  resets it (before the machine starts again, so the next start sees them), when the guest's kernel panics (a Linux
+  with `efi_pstore` writes its crash record to a variable just before), and when natemu ends the run itself
   (`quit` on the control socket, Ctrl-A x, Ctrl-C or SIGTERM once, a stuck guest, an instruction natemu cannot run, a
   host error). It finds OVMF's variable store in the guest's memory by its header and writes a new file beside the
   old one, then puts it in its place, so the file is always one whole store. It prints
@@ -266,7 +266,7 @@ guest reset included, from the image's:
   those to a file named `NvVars` on a disk's EFI system partition when it can write there, and reads the file at
   its next start (edk2's `PlatformBootManagerLib`; natemu has no test of it).
 
-After either, the firmware boots a disk by its standard loader, `\EFI\BOOT\BOOTX64.EFI` on the disk's EFI system
+Either way, without the file the firmware boots a disk by its standard loader, `\EFI\BOOT\BOOTX64.EFI` on the disk's EFI system
 partition (the Debian cloud image has one).
 
 **What the firmware sees.** The disks, the network device, the entropy device and the consoles, on PCI only (OVMF

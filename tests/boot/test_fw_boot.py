@@ -132,7 +132,8 @@ def test_the_vars_judge():
     got = fw.vars_fields(text)
     assert got[1]['bootcurrent'] == '4200' and got[0]['now'] == 'step-1'
     _, _, _, want, rc, stop = fw.VARS_PLAN[0]
-    good = 'natemu: UEFI variables saved to vm.nvram\nnatemu: UEFI variables saved to vm.nvram\nnatemu: Power(1)\n'
+    good = ('natemu: UEFI variables: created vm.nvram from the firmware\'s\nnatemu: UEFI variables saved to vm.nvram\n'
+            'natemu: UEFI variables saved to vm.nvram\nnatemu: Power(1)\n')
     assert fw.judge_vars('A', want, got, 0, False, good, rc, stop) == []
     wrong = [dict(got[0]), dict(got[1], bootcurrent='0100')]
     assert any('bootcurrent' in d for d in fw.judge_vars('A', want, wrong, 0, False, good, rc, stop))
