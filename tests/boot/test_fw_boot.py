@@ -1,0 +1,54 @@
+"""The judge and the serial text handling of tests/boot/run_fw_boot.py (cases fw-debian-*, fw-installer-*)."""
+import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+
+import run_fw_boot as fw
+
+GOOD = ('BdsDxe: loading Boot0001 "UEFI Misc Device"\r\n\x1b[2J\x1b[01;00H  GNU GRUB  version 2.12-9\r\n'
+        'Loading Linux 6.12.107+deb13-amd64 ...\r\nLoading initial ramdisk ...\r\n'
+        '[    0.000000] Linux version 6.12.107+deb13-amd64 (debian)\r\n'
+        'debian login: ')
+
+
+def test_escapes_and_carriage_returns_are_dropped():
+    assert fw.plain(b'\x1b[1;1H\x1b[0mGNU GRUB\x1b[K  version\r\n') == 'GNU GRUB  version\n'
+
+
+def test_a_good_cloud_boot_passes():
+    assert fw.judge('cloud', fw.plain(GOOD.encode())) == []
+
+
+def test_each_missing_piece_fails_the_cloud_boot():
+    text = fw.plain(GOOD.encode())
+    assert any('GRUB' in d for d in fw.judge('cloud', text.replace('GNU GRUB  version', 'x').replace('Loading', 'x')))
+    assert any('kernel' in d for d in fw.judge('cloud', text.replace('Linux version', 'x')))
+    assert any('login' in d for d in fw.judge('cloud', text.replace('login: ', 'x')))
+    assert any('boot manager' in d for d in fw.judge('cloud', text.replace('BdsDxe: loading Boot', 'x')))
+    assert any('login' in d for d in fw.judge('cloud', text, login='no such marker'))
+    assert any('login' in d for d in fw.judge('cloud', 'login: ' + text.replace('login: ', '')))   # a login before the kernel is not one
+
+
+def test_the_kernel_before_grub_fails():
+    assert any('before any GRUB' in d for d in fw.judge('cloud', 'BdsDxe: loading Boot0001\n[ 0.0] Linux version 6.12\nGNU GRUB  version 2\nlogin: '))
+
+
+def test_the_installer_needs_no_login():
+    text = fw.plain(GOOD.encode()).replace('login: ', '')
+    assert fw.judge('installer', text) == []
+    assert fw.judge('installer', text.replace('Linux version', 'x')) != []
+
+
+GUEST = ('echo FWCHK vendor=$(cat /sys/class/dmi/id/sys_vendor)\r\n'      # the command line's echo
+         'FWCHK vendor=natemu\r\nFWCHK bios=EDK II\r\nFWCHK tables=APIC,DSDT,FACP,FACS,\r\nFWCHK nproc=4\r\n'
+         'FWCHK disk=up\r\nFWCHK acpi=1\r\nFWCHK-END-42\r\n')
+
+
+def test_the_guest_checks_pass_and_each_wrong_value_fails():
+    f = fw.guest_fields(fw.plain(GUEST.encode()))
+    assert f['vendor'] == 'natemu' and f['tables'] == 'APIC,DSDT,FACP,FACS,'
+    assert fw.judge_guest(f, 'natemu', 4) == []
+    assert any('sys_vendor' in d for d in fw.judge_guest(f, 'QEMU', 4))
+    assert any('nproc' in d for d in fw.judge_guest(f, 'natemu', 2))
+    assert any('lacks' in d for d in fw.judge_guest(dict(f, tables='FACP,DSDT,'), 'natemu', 4))
+    assert any('vda' in d for d in fw.judge_guest(dict(f, disk='missing'), 'natemu', 4))
+    assert any('ACPI' in d for d in fw.judge_guest(dict(f, acpi='0'), 'natemu', 4))
+    assert fw.judge_guest({}, 'natemu', 4)

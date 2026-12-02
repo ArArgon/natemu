@@ -106,7 +106,30 @@ def ovmf_24mhz() -> pathlib.Path:
                               inspect.getsource(build) + inspect.getsource(provenance), *srcs])
 
 
-BUILDERS = {'kvm-unit-tests': kvm_unit_tests, 'ovmf': ovmf, 'ovmf-24mhz': ovmf_24mhz}
+def _provenance(out: pathlib.Path, resource: str) -> None:
+    (out / 'provenance.json').write_text(json.dumps(
+        {'upstream': {'sources': {resource: resources.declarations()[resource]['sha256']}}}, indent=1) + '\n')
+
+
+def debian_cloud() -> pathlib.Path:
+    """The Debian 13 nocloud image's folder (disk.raw: its GPT ESP holds shim and GRUB at \\EFI\\BOOT; vmlinuz, initrd.img),
+    the io5 inputs' entry itself (testkit.inputs.io5_inputs): one copy of the image per machine. The cases clone disk.raw and
+    never write it."""
+    return inputs.io5_inputs()
+
+
+def _debian_netinst_recipe(out: pathlib.Path, ins: list) -> None:
+    cache.clone(pathlib.Path(ins[0]), out / 'netinst.iso')
+    _provenance(out, 'debian-netinst-iso')
+
+
+def debian_netinst() -> pathlib.Path:
+    """The Debian 13.7.0 netinst ISO (resource debian-netinst-iso) as netinst.iso: a read-only disk for the cases."""
+    return resources.derived('boot-debian-netinst', _debian_netinst_recipe, [str(resources.fetch('debian-netinst-iso'))])
+
+
+BUILDERS = {'kvm-unit-tests': kvm_unit_tests, 'ovmf': ovmf, 'ovmf-24mhz': ovmf_24mhz,
+            'debian-cloud': debian_cloud, 'debian-netinst': debian_netinst}
 
 
 def env_name(name: str) -> str:

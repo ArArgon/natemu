@@ -210,3 +210,53 @@ params = { timeout = 300 }
 [suite.cases."ovmf-24mhz-pcd"]
 argv = ["tests/boot/run_ovmf_24mhz.py", "--out", "{out}"]
 needs = { cores = 1 }
+
+# A distribution's own UEFI boot through the stock OVMF (milestone P-B of docs/restructure/ovmf-plan.md, tests/boot/run_fw_boot.py),
+# the disk a virtio-blk disk and the only boot device (natemu has no CD-ROM device), 2 GiB, COM1 the console. The -qemu cases are
+# the reference (the pinned QEMU 11.1.2 under TCG, machine pc, -bios OVMF.fd: what a real firmware does on the same inputs); the
+# -natemu cases are the prototype's goal and fail until natemu's firmware boot has its board (they end at natemu's own refusal).
+# fw-debian: the Debian 13 cloud image's own ESP (shim, GRUB), Linux to its login prompt on COM1.
+[[suite]]
+name = "fw-debian"
+kind = "judged"
+harness = "built_inputs.py:Runner"
+inputs = ["ovmf", "debian-cloud"]
+params = { timeout = 1200 }
+
+[suite.cases."fw-debian-qemu"]
+argv = ["tests/boot/run_fw_boot.py", "--image", "cloud", "--backend", "qemu", "--out", "{out}"]
+needs = { cores = 2 }
+
+[suite.cases."fw-debian-natemu-1"]
+argv = ["tests/boot/run_fw_boot.py", "--image", "cloud", "--backend", "natemu", "--vcpus", "1", "--fexc", "{fexc}", "--stub", "{natemu_stub}",
+        "--runtime", "{natemu_runtime}", "--out", "{out}"]
+needs = { cores = 1, perf = true }
+
+[suite.cases."fw-debian-natemu-2"]
+argv = ["tests/boot/run_fw_boot.py", "--image", "cloud", "--backend", "natemu", "--vcpus", "2", "--fexc", "{fexc}", "--stub", "{natemu_stub}",
+        "--runtime", "{natemu_runtime}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
+
+[suite.cases."fw-debian-natemu-4"]
+argv = ["tests/boot/run_fw_boot.py", "--image", "cloud", "--backend", "natemu", "--vcpus", "4", "--fexc", "{fexc}", "--stub", "{natemu_stub}",
+        "--runtime", "{natemu_runtime}", "--out", "{out}"]
+needs = { cores = 4, perf = true }
+
+# fw-installer: the Debian 13.7.0 netinst ISO as a read-only virtio disk (its hybrid image's EFI partition holds shim and GRUB):
+# GRUB's menu on COM1 and the installer kernel's first line, the kernel started from GRUB's command line with a serial console;
+# whether the installer finds its media on that disk (U10) goes to media.txt.
+[[suite]]
+name = "fw-installer"
+kind = "judged"
+harness = "built_inputs.py:Runner"
+inputs = ["ovmf", "debian-netinst"]
+params = { timeout = 1500 }
+
+[suite.cases."fw-installer-qemu"]
+argv = ["tests/boot/run_fw_boot.py", "--image", "installer", "--backend", "qemu", "--out", "{out}"]
+needs = { cores = 2 }
+
+[suite.cases."fw-installer-natemu"]
+argv = ["tests/boot/run_fw_boot.py", "--image", "installer", "--backend", "natemu", "--fexc", "{fexc}", "--stub", "{natemu_stub}",
+        "--runtime", "{natemu_runtime}", "--out", "{out}"]
+needs = { cores = 1, perf = true }
