@@ -393,7 +393,7 @@ entry for `\EFI\debian\shimx64.efi` and `BootNext` written through efivarfs surv
 being 0042, a power-off and a guest panic; a new file has none of them); campaign case `fw-install-debian-noremovable-natemu`
 (the installer's own entry boots the installed system on a fresh launch).
 
-Evidence: `fw-debian-vars-natemu` passed (M2 Max, run 20261202-135702-d2ee, commit 932ff2e2 less its docs);
+Evidence: `fw-debian-vars-natemu` passed (M2 Max, run 20261202-135702-d2ee, the tree of commit 932ff2e2);
 `fw-install-debian-noremovable-natemu` passed (rented M4, run 20261202-135231-f67b, commit 807f2b0f): the Debian 13.7.0
 installation, declining the removable path, ended by itself after 154 s (its QEMU reference took 396 s there), natemu saved
 the variables when the installer's reboot ended the run, and the fresh launch with the same file booted `Boot0006 "debian"`
