@@ -19,6 +19,7 @@ pub mod devices;
 pub mod display;
 mod disk;
 pub mod execution;
+pub mod fw_cfg;
 mod interp;
 mod ioapic;
 pub mod irq;

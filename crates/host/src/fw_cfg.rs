@@ -1,0 +1,339 @@
+//! QEMU's firmware-config device (fw_cfg) for firmware boots (OVMF plan, P3 and P6): the traditional I/O-port
+//! interface of QEMU's `docs/specs/fw_cfg.rst`, read as a specification only (no code adapted). OVMF's reader
+//! (`OvmfPkg/Library/QemuFwCfgLib`) is the ground truth for what is served.
+//!
+//! **Ports.** Selector 510H: a 16-bit write selects an item and rewinds its read offset to 0. Data 511H: each byte
+//! read returns the selected item's next byte and advances (OVMF reads with `IoReadFifo8`, REP INSB). A read past an
+//! item's end, and every read of a selector no item has, returns 0: every selector is claimed, so natemu's unassigned
+//! all-ones never reaches the firmware (the stock build's `QemuKernelLoaderFsDxe` reads the kernel, initrd and
+//! command-line size items and would take all-ones as 4 GiB blobs). No DMA (the feature word leaves bit 1 clear, so
+//! OVMF never touches 514H) and no writes: a data write, and a selector write of another width, is accepted and
+//! ignored (as QEMU has done since 2.4 for data writes); a read of the selector port returns 0.
+//!
+//! **Items.** 0000H the signature "QEMU"; 0001H the feature word, 1 (traditional interface only); 0005H the boot CPU
+//! count and 000FH the maximum CPU count, both 16-bit little-endian (OVMF's `PlatformMaxCpuCountInitialization` reads
+//! 0005H, so MpInitLib waits for exactly that many CPUs instead of a 50 ms broadcast timeout); 0019H the file
+//! directory: a big-endian 32-bit count, then per file a big-endian 32-bit size, a big-endian 16-bit selector, 16
+//! reserved bits and a 56-byte NUL-padded name; files from 0020H in the order they were added.
+//!
+//! **API (for the board).**
+//! - [`FwCfg::new`]`(cpus)`: the device with its fixed items.
+//! - [`FwCfg::add_file`]`(name, bytes)`: a named file (at most 55 bytes of name, unique); returns its selector.
+//! - [`e820`]`(low_end, high)`: the bytes of `etc/e820` in QEMU's shape (below).
+//! - [`FwCfg::install`]`(self, &mut Devices)`: registers ports 510H-511H.
+//!
+//! **`etc/e820`** is QEMU's map, not the kernel boot's ([`crate::boot::Layout::e820`]): one RAM entry `[0, low_end)`
+//! and, with high RAM, one `[4 GiB, 4 GiB + high)`, nothing else; each entry 20 bytes, packed little-endian (address,
+//! length, type), as OVMF's `EFI_E820_ENTRY64`. OVMF counts low RAM only from RAM entries starting exactly at its
+//! running total from 0 (`PlatformInitLib/MemDetect.c`, `PlatformGetLowMemoryCB`) and turns other RAM entries into
+//! high-memory resource HOBs; the kernel boot's reserved page 0 and 1-16 MiB carve-outs would leave it no low RAM. The
+//! firmware keeps the legacy hole out of its own map.
+use crate::devices::{Device, Devices};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+/// The selector port (16-bit writes).
+pub const SELECTOR: u16 = 0x510;
+/// The data port (byte reads).
+pub const DATA: u16 = 0x511;
+
+pub const SIGNATURE: u16 = 0x0000;
+pub const ID: u16 = 0x0001;
+pub const NB_CPUS: u16 = 0x0005;
+pub const MAX_CPUS: u16 = 0x000f;
+pub const FILE_DIR: u16 = 0x0019;
+pub const FILE_FIRST: u16 = 0x0020;
+/// Selectors from here on carry QEMU's write bit (4000H); files stay below it.
+const FILE_END: u16 = 0x4000;
+/// The feature word: bit 0, the traditional interface; bit 1 (DMA) clear.
+const FEATURES: u32 = 1;
+/// A directory entry's name field, NUL included.
+pub const NAME_SIZE: usize = 56;
+
+/// The device before it is installed: the fixed items and the files.
+pub struct FwCfg {
+    items: BTreeMap<u16, Vec<u8>>,
+    files: Vec<(String, u16)>,
+}
+
+impl FwCfg {
+    /// The device with its fixed items for `cpus` vCPUs (boot and maximum count alike: natemu has no CPU hotplug).
+    pub fn new(cpus: u16) -> Self {
+        let mut items = BTreeMap::new();
+        items.insert(SIGNATURE, b"QEMU".to_vec());
+        items.insert(ID, FEATURES.to_le_bytes().to_vec());
+        items.insert(NB_CPUS, cpus.to_le_bytes().to_vec());
+        items.insert(MAX_CPUS, cpus.to_le_bytes().to_vec());
+        Self {
+            items,
+            files: Vec::new(),
+        }
+    }
+
+    /// Adds the file `name` with contents `bytes`; returns its selector. Refused: an empty name, one of more than 55
+    /// bytes or with a NUL, a name already added, a file of 4 GiB or more, or more files than selectors below 4000H.
+    pub fn add_file(&mut self, name: &str, bytes: Vec<u8>) -> crate::Result<u16> {
+        if name.is_empty() || name.len() >= NAME_SIZE || name.contains('\0') {
+            return Err(format!(
+                "fw_cfg file {name:?}: 1 to {} bytes, no NUL",
+                NAME_SIZE - 1
+            ));
+        }
+        if self.files.iter().any(|(n, _)| n == name) {
+            return Err(format!("fw_cfg file {name:?} added twice"));
+        }
+        if u32::try_from(bytes.len()).is_err() {
+            return Err(format!(
+                "fw_cfg file {name:?}: {} bytes, over 4 GiB",
+                bytes.len()
+            ));
+        }
+        let select = FILE_FIRST + self.files.len() as u16;
+        if select >= FILE_END {
+            return Err(format!("fw_cfg file {name:?}: no selector left"));
+        }
+        self.items.insert(select, bytes);
+        self.files.push((name.to_owned(), select));
+        Ok(select)
+    }
+
+    /// The file directory (item 0019H) of the files added so far.
+    fn directory(&self) -> Vec<u8> {
+        let mut dir = (self.files.len() as u32).to_be_bytes().to_vec();
+        for (name, select) in &self.files {
+            dir.extend((self.items[select].len() as u32).to_be_bytes());
+            dir.extend(select.to_be_bytes());
+            dir.extend([0, 0]);
+            let mut field = [0u8; NAME_SIZE];
+            field[..name.len()].copy_from_slice(name.as_bytes());
+            dir.extend(field);
+        }
+        dir
+    }
+
+    /// The device with its directory built from the files added so far.
+    fn into_port(mut self) -> Port {
+        let dir = self.directory();
+        self.items.insert(FILE_DIR, dir);
+        Port {
+            items: self.items,
+            selected: 0,
+            offset: 0,
+        }
+    }
+
+    /// Registers the device at ports 510H-511H of `devices`.
+    pub fn install(self, devices: &mut Devices) -> crate::Result<()> {
+        devices.register_ports(SELECTOR.into(), 2, Arc::new(Mutex::new(self.into_port())))
+    }
+}
+
+/// The bytes of `etc/e820` for low RAM ending at `low_end` and `high` bytes of RAM from 4 GiB (module comment).
+pub fn e820(low_end: u64, high: u64) -> Vec<u8> {
+    const RAM: u32 = 1;
+    let mut map = Vec::new();
+    let mut entry = |addr: u64, len: u64| {
+        map.extend(addr.to_le_bytes());
+        map.extend(len.to_le_bytes());
+        map.extend(RAM.to_le_bytes());
+    };
+    entry(0, low_end);
+    if high > 0 {
+        entry(4 << 30, high);
+    }
+    map
+}
+
+/// Ports 510H (offset 0) and 511H (offset 1).
+struct Port {
+    items: BTreeMap<u16, Vec<u8>>,
+    selected: u16,
+    offset: usize,
+}
+
+impl Device for Port {
+    fn read(&mut self, _vcpu: usize, offset: u64, size: u64) -> Option<u64> {
+        if offset != 1 {
+            return Some(0);
+        }
+        // Inside the range a read at 511H is one byte; a wider one crosses 512H and reaches here byte by byte.
+        debug_assert_eq!(size, 1);
+        let byte = self
+            .items
+            .get(&self.selected)
+            .and_then(|item| item.get(self.offset))
+            .copied()
+            .unwrap_or(0);
+        self.offset = self.offset.saturating_add(1);
+        Some(byte.into())
+    }
+
+    fn write(&mut self, _vcpu: usize, offset: u64, size: u64, value: u64) -> bool {
+        if offset == 0 && size == 2 {
+            self.selected = value as u16;
+            self.offset = 0;
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: u64 = 1 << 30;
+
+    fn board(fw: FwCfg) -> Devices {
+        let mut devices = Devices::new(GIB);
+        fw.install(&mut devices).unwrap();
+        devices
+    }
+
+    fn select(devices: &Devices, item: u16) {
+        assert_eq!(devices.port(0, SELECTOR, 2, Some(item.into())), Ok(0));
+    }
+
+    fn read(devices: &Devices, n: usize) -> Vec<u8> {
+        (0..n)
+            .map(|_| devices.port(0, DATA, 1, None).unwrap() as u8)
+            .collect()
+    }
+
+    /// The fixed items byte-exact, and reads past their end are zeros.
+    #[test]
+    fn fixed_items() {
+        let devices = board(FwCfg::new(4));
+        select(&devices, SIGNATURE);
+        assert_eq!(read(&devices, 6), b"QEMU\0\0");
+        select(&devices, ID);
+        assert_eq!(read(&devices, 5), [1, 0, 0, 0, 0]);
+        select(&devices, NB_CPUS);
+        assert_eq!(read(&devices, 3), [4, 0, 0]);
+        select(&devices, MAX_CPUS);
+        assert_eq!(read(&devices, 2), [4, 0]);
+        // Selecting again rewinds.
+        select(&devices, SIGNATURE);
+        assert_eq!(read(&devices, 2), b"QE");
+        select(&devices, SIGNATURE);
+        assert_eq!(read(&devices, 4), b"QEMU");
+    }
+
+    /// Unknown selectors (the kernel, initrd and command-line items among them) read as zeros, never all-ones.
+    #[test]
+    fn unknown_selectors_read_zero() {
+        let devices = board(FwCfg::new(1));
+        for item in [
+            0x0002, 0x0003, 0x0008, 0x000b, 0x0014, 0x0017, 0x0020, 0x3fff, 0x8000, 0xffff,
+        ] {
+            select(&devices, item);
+            assert_eq!(read(&devices, 8), [0; 8], "{item:#x}");
+        }
+    }
+
+    /// The directory and file reads byte-exact, as OVMF's `QemuFwCfgFindFile` parses them.
+    #[test]
+    fn directory_and_files() {
+        let mut fw = FwCfg::new(2);
+        assert_eq!(fw.add_file("etc/e820", e820(256 << 20, 0)), Ok(0x20));
+        assert_eq!(fw.add_file("opt/x", vec![1, 2, 3]), Ok(0x21));
+        assert!(fw.add_file("opt/x", vec![]).is_err());
+        assert!(fw.add_file(&"n".repeat(NAME_SIZE), vec![]).is_err());
+        assert!(fw.add_file("", vec![]).is_err());
+        let devices = board(fw);
+
+        select(&devices, FILE_DIR);
+        let dir = read(&devices, 4 + 2 * 64 + 4);
+        assert_eq!(dir[..4], [0, 0, 0, 2]);
+        let mut first = vec![0, 0, 0, 20, 0, 0x20, 0, 0];
+        first.extend(b"etc/e820");
+        first.resize(64, 0);
+        assert_eq!(dir[4..68], first);
+        let mut second = vec![0, 0, 0, 3, 0, 0x21, 0, 0];
+        second.extend(b"opt/x");
+        second.resize(64, 0);
+        assert_eq!(dir[68..132], second);
+        assert_eq!(dir[132..], [0; 4], "past the end");
+
+        select(&devices, 0x21);
+        assert_eq!(read(&devices, 5), [1, 2, 3, 0, 0]);
+        select(&devices, 0x20);
+        assert_eq!(read(&devices, 20), e820(256 << 20, 0));
+    }
+
+    /// An empty directory is a zero count.
+    #[test]
+    fn empty_directory() {
+        let devices = board(FwCfg::new(1));
+        select(&devices, FILE_DIR);
+        assert_eq!(read(&devices, 8), [0; 8]);
+    }
+
+    /// Port widths: the selector port reads 0; data writes and byte selector writes change nothing; a wider data read
+    /// is made byte by byte, its 512H byte unassigned.
+    #[test]
+    fn other_accesses() {
+        let devices = board(FwCfg::new(1));
+        select(&devices, SIGNATURE);
+        assert_eq!(devices.port(0, SELECTOR, 2, None), Ok(0));
+        assert_eq!(devices.port(0, SELECTOR, 1, None), Ok(0));
+        assert_eq!(devices.port(0, DATA, 1, Some(0x55)), Ok(0));
+        assert_eq!(devices.port(0, SELECTOR, 1, Some(0x19)), Ok(0));
+        assert_eq!(read(&devices, 1), b"Q");
+        assert_eq!(
+            devices.port(0, DATA, 2, None),
+            Ok(0xff45),
+            "'E' then unassigned 512H"
+        );
+        assert_eq!(read(&devices, 2), b"MU");
+    }
+
+    fn entries(map: &[u8]) -> Vec<(u64, u64, u32)> {
+        assert_eq!(map.len() % 20, 0);
+        map.chunks(20)
+            .map(|e| {
+                (
+                    u64::from_le_bytes(e[0..8].try_into().unwrap()),
+                    u64::from_le_bytes(e[8..16].try_into().unwrap()),
+                    u32::from_le_bytes(e[16..20].try_into().unwrap()),
+                )
+            })
+            .collect()
+    }
+
+    /// `etc/e820` in QEMU's shape for 256 MiB, 2 GiB, 3 GiB and 3 GiB + 1 GiB high.
+    #[test]
+    fn e820_shapes() {
+        assert_eq!(entries(&e820(256 << 20, 0)), [(0, 256 << 20, 1)]);
+        assert_eq!(entries(&e820(2 * GIB, 0)), [(0, 2 * GIB, 1)]);
+        assert_eq!(entries(&e820(3 * GIB, 0)), [(0, 3 * GIB, 1)]);
+        assert_eq!(
+            entries(&e820(3 * GIB, GIB)),
+            [(0, 3 * GIB, 1), (4 * GIB, GIB, 1)]
+        );
+        // Byte layout of one entry: address, length, type, packed little-endian.
+        let mut one = vec![0; 8];
+        one.extend((256u64 << 20).to_le_bytes());
+        one.extend([1, 0, 0, 0]);
+        assert_eq!(e820(256 << 20, 0), one);
+    }
+
+    /// OVMF's low-memory scan (`PlatformGetLowMemoryCB`: RAM entries extending a running total from 0) finds all of low
+    /// RAM, and its first non-address (`PlatformGetFirstNonAddressCB`) is the top of RAM.
+    #[test]
+    fn e820_as_ovmf_scans_it() {
+        for (low, high) in [(256 << 20, 0), (2 * GIB, 0), (3 * GIB, 0), (3 * GIB, GIB)] {
+            let map = entries(&e820(low, high));
+            let mut low_memory = 0;
+            let mut first_non = 0;
+            for &(base, len, kind) in &map {
+                assert_eq!(kind, 1);
+                if base == low_memory {
+                    low_memory += len;
+                }
+                first_non = first_non.max(base + len);
+            }
+            assert_eq!(low_memory, low);
+            assert_eq!(first_non, if high > 0 { 4 * GIB + high } else { low });
+        }
+    }
+}
