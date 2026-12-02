@@ -4,7 +4,7 @@ P8; the pattern and the polling are tools/bench/boot.py's).
 
     python3 tools/bench/fwboot.py --out DIR --emu natemu|qemu --firmware OVMF.fd --disk DISK.raw --vcpus 1,4
         [--phases cold,warm] [--reps N] [--cap SECONDS] [--ram 2048]
-        [--qemu QEMU] [--fexc FEXC] [--natemu STUB] [--runtime FILE] [--natemu-set KEY=VALUE ...]
+        [--arch x86_64|arm64] [--qemu QEMU] [--fexc FEXC] [--natemu STUB] [--runtime FILE] [--natemu-set KEY=VALUE ...]
 
 One boot: the firmware image (the framework's `ovmf` input, OVMF.fd) from the reset vector, the disk an APFS clone of DISK made
 for this boot and removed after it (the image in the cache is never written), COM1 into DIR/<name>.serial, polled every 50 ms
@@ -22,7 +22,11 @@ natemu: the stub with `--firmware`; --phases cold (`--compile-cache off`: nothin
 directory in DIR filled by one untimed boot of the same workload, then the timed boot reuses it); --natemu-set KEY=VALUE as
 boot.py. QEMU (the pinned 11.1.2, `-accel tcg,thread=multi`, machine `pc` as boot.py's board, the stock image as the BIOS ROM
 exactly as natemu maps it, variables in RAM on both): no translation cache survives a process, so there is one phase, `cold`.
-Exit 0 every boot reached login, 1 one did not (the record says where each stopped, and for a process that exited, its status
+--arch arm64 (--emu qemu only) is the reference of case fw-boot-qemu-arm64-hvf: the Debian 13 arm64 image of the same build, QEMU's `virt`
+machine with `-accel hvf -cpu host` (the guest runs natively on the Mac: its kernel and userland are not x86 code, so only
+the firmware phase compares with the x86-64 cases), edk2's ArmVirtQemu (QEMU 11.1.2's bundled edk2-aarch64-code.fd, pflash
+with a blank variable store), the PL011 as the only console, the same markers and credentials (the arm64 image's root
+partition is at the same offset). Exit 0 every boot reached login, 1 one did not (the record says where each stopped, and for a process that exited, its status
 and the end of its stderr), 3 all reached but a foreign VM process ran (`contended`). Appends one JSON line per boot to
 DIR/fwboot.jsonl and writes DIR/fwboot.json (the table). Run it under the VM lock with no other VM running.
 """
@@ -52,6 +56,18 @@ RAM_MB = 2048
 def qemu_command(a, fw, disk, serial, n):
     return [a.qemu, '-nodefaults', '-machine', 'pc,hpet=off,i8042=off,vmport=off', '-accel', 'tcg,thread=multi', '-cpu', boot.QCPU,
             '-m', str(a.ram), '-smp', str(n), '-bios', str(fw),
+            '-drive', f'file={disk},format=raw,if=none,id=d,cache=writeback,aio=threads', '-device', 'virtio-blk-pci,drive=d',
+            '-display', 'none', '-monitor', 'none', '-serial', f'file:{serial}', '-no-reboot']
+
+
+def qemu_arm64_command(a, fw, disk, serial, n):
+    """The reference boot of the arm64 guest: QEMU's `virt` machine on the Hypervisor framework (the guest's instructions run on
+    the host's cores, no translation), edk2's ArmVirtQemu as the pflash code image (read-only) with a blank variable store, the
+    same disk on virtio-blk (PCIe), COM1's counterpart (the PL011) as the only console."""
+    vars_ = pathlib.Path(a.out) / f'arm64-{n}cpu.vars'
+    with open(vars_, 'wb') as f: f.truncate(64 * 1024 * 1024)             # the code image's size: a blank store (all zero)
+    return [a.qemu, '-nodefaults', '-machine', 'virt', '-accel', 'hvf', '-cpu', 'host', '-m', str(a.ram), '-smp', str(n),
+            '-drive', f'if=pflash,format=raw,unit=0,readonly=on,file={fw}', '-drive', f'if=pflash,format=raw,unit=1,file={vars_}',
             '-drive', f'file={disk},format=raw,if=none,id=d,cache=writeback,aio=threads', '-device', 'virtio-blk-pci,drive=d',
             '-display', 'none', '-monitor', 'none', '-serial', f'file:{serial}', '-no-reboot']
 
@@ -107,7 +123,8 @@ def one_boot(a, emu, fw, n, tag, cache, timed):
     clone_disk(a.disk, disk)
     seed_first_boot(disk, out)
     serial.unlink(missing_ok=True)
-    cmd = [str(c) for c in (qemu_command(a, fw, disk, serial, n) if emu == 'qemu' else natemu_command(a, fw, disk, serial, n, cache))]
+    cmd = [str(c) for c in (natemu_command(a, fw, disk, serial, n, cache) if emu == 'natemu' else qemu_arm64_command(a, fw, disk, serial, n) if a.arch == 'arm64'
+                                else qemu_command(a, fw, disk, serial, n))]
     env = dict(os.environ); env.pop('NATEMU_PERF_LOG', None)
     t0 = time.monotonic()
     p = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=open(out / f'{name}.stdout', 'w'), stderr=open(out / f'{name}.stderr', 'w'))
@@ -132,7 +149,8 @@ def one_boot(a, emu, fw, n, tag, cache, timed):
     stderr = open(out / f'{name}.stderr', errors='replace').read()
     disk.unlink(missing_ok=True)
     reached = GUEST_LAST in seen
-    rec = dict(name=name, emu=emu, vcpus=n, phase=tag, timed=timed, reached=reached, times={k: round(v, 2) for k, v in seen.items()},
+    (out / f'arm64-{n}cpu.vars').unlink(missing_ok=True)
+    rec = dict(name=name, emu=emu, arch=a.arch, vcpus=n, phase=tag, timed=timed, reached=reached, times={k: round(v, 2) for k, v in seen.items()},
                stopped_after=None if reached else round(time.monotonic() - t0, 1), process_exited=exited and not reached,
                rc=rc, contended=sorted(others), serial_bytes=len(text.encode()), cmd=cmd, stderr=stderr[-600:],
                serial_tail=text[-300:] if not reached else '')
@@ -149,6 +167,7 @@ def one_boot(a, emu, fw, n, tag, cache, timed):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     for k in ('--out', '--emu', '--firmware', '--disk', '--vcpus'): ap.add_argument(k, required=True)
+    ap.add_argument('--arch', default='x86_64', choices=('x86_64', 'arm64'), help='arm64: QEMU only, a different guest architecture (--qemu is then qemu-system-aarch64, --firmware its edk2-aarch64-code.fd): a reference whose firmware phase alone compares')
     ap.add_argument('--phases', default='cold,warm')
     ap.add_argument('--reps', type=int, default=1)
     ap.add_argument('--cap', type=float, default=900)
@@ -160,6 +179,7 @@ def main():
     ap.add_argument('--natemu-set', action='append', default=[], metavar='KEY=VALUE')
     a = ap.parse_args()
     if a.emu not in ('natemu', 'qemu'): ap.error('--emu natemu|qemu')
+    if a.arch == 'arm64' and a.emu != 'qemu': ap.error('--arch arm64 is a QEMU reference: --emu qemu')
     if a.emu == 'natemu' and not a.fexc: ap.error('--emu natemu needs --fexc')
     a.out = pathlib.Path(a.out); a.out.mkdir(parents=True, exist_ok=True)
     fw = pathlib.Path(a.firmware)
@@ -178,7 +198,7 @@ def main():
                 if cache: shutil.rmtree(cache, ignore_errors=True)
     table = []
     for r in recs:
-        row = {'emu': r['emu'], 'vcpus': r['vcpus'], 'phase': r['phase'], 'reached': r['reached'], 'contended': r['contended']}
+        row = {'emu': r['emu'], 'arch': r['arch'], 'vcpus': r['vcpus'], 'phase': r['phase'], 'reached': r['reached'], 'contended': r['contended']}
         row.update({k: r['times'].get(e) for k, e in HEADLINE.items()})
         table.append(row)
     (a.out / 'fwboot.json').write_text(json.dumps({'markers': {k: dict(EVENTS)[e] for k, e in HEADLINE.items()}, 'rows': table,

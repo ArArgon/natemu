@@ -128,8 +128,59 @@ def debian_netinst() -> pathlib.Path:
     return resources.derived('boot-debian-netinst', _debian_netinst_recipe, [str(resources.fetch('debian-netinst-iso'))])
 
 
+ARM64_IMAGE_SHA512 = ('49603bded47cb52f9d11a19116b2ed23f698c756664f6cd840f93b70ef7444dccb31e2993ebf45d5f1d38be143c9636536e9e6886cb0a57631a293ac688b2351')
+
+
+def _debian_cloud_arm64_recipe(out: pathlib.Path, ins: list) -> None:
+    """disk.raw of the pinned arm64 nocloud tarball (the file's sha512 is the build's SHA512SUMS entry, checked)."""
+    import subprocess
+    tar = pathlib.Path(ins[0])
+    if hashlib.sha512(tar.read_bytes()).hexdigest() != ARM64_IMAGE_SHA512:
+        raise inputs.BuildFailure('debian-cloud-arm64', 'the tarball does not match the build\'s SHA512SUMS entry')
+    subprocess.run(['tar', '-xf', str(tar), '-C', str(out), 'disk.raw'], check=True)
+    _provenance(out, 'debian-cloud-nocloud-arm64')
+
+
+def debian_cloud_arm64() -> pathlib.Path:
+    """The Debian 13 nocloud arm64 image's folder: disk.raw (GPT: p1 root at sector 262144 as the amd64 image, p15 the ESP
+    with GRUB at \\EFI\\BOOT\\BOOTAA64.EFI) and provenance.json. The cases clone disk.raw and never write it."""
+    return resources.derived('boot-debian-cloud-arm64', _debian_cloud_arm64_recipe,
+                             [str(resources.fetch('debian-cloud-nocloud-arm64'))])
+
+
+# QEMU 11.1.2 (the pinned tarball of the control group, resource qemu-src) with the Arm system emulator and the Hypervisor
+# framework accelerator: the arm64 guest of fw-boot-qemu-arm64-hvf runs natively on the Apple Silicon host. The control
+# group's own build (artifacts.qemu_system) has only x86_64-softmmu and stays untouched; this entry has its own cache key.
+# Its share/qemu holds the release's edk2-aarch64-code.fd (edk2's ArmVirtQemu build, shipped in the tarball's pc-bios).
+QEMU_ARM64_TARGETS = ['x86_64-softmmu', 'aarch64-softmmu']     # artifacts._qemu_tree_build checks for qemu-system-x86_64
+QEMU_ARM64_CONFIGURE = [('--target-list=' + ','.join(QEMU_ARM64_TARGETS) if a.startswith('--target-list=') else a)
+                        for a in artifacts.QEMU_CONFIGURE] + ['--enable-hvf', '--enable-fdt=system']
+QEMU_ARM64_DEPS = ['dtc']      # Homebrew's libfdt (the Arm machines need it; the tarball does not ship dtc), beside artifacts.QEMU_BUILD_DEPS
+
+
+def _qemu_arm64_recipe(out: pathlib.Path, ins: list) -> None:
+    import shutil as _sh, subprocess
+    brew = _sh.which('brew') or '/opt/homebrew/bin/brew'
+    if not os.access(brew, os.X_OK) or subprocess.run([brew, '--prefix', *QEMU_ARM64_DEPS], capture_output=True).returncode:
+        raise inputs.BuildFailure('qemu-arm64', 'needs Homebrew\'s ' + ' '.join(QEMU_ARM64_DEPS) + ' (libfdt) beside the QEMU build dependencies: brew install ' + ' '.join(QEMU_ARM64_DEPS))
+    prefix = subprocess.run([brew, '--prefix'], capture_output=True, text=True, check=True).stdout.strip()
+    # Homebrew's libraries are outside the compiler's default search path: configure's `find_library('fdt')` needs them named
+    configure = QEMU_ARM64_CONFIGURE + [f'--extra-cflags=-I{prefix}/include', f'--extra-ldflags=-L{prefix}/lib']
+    artifacts._qemu_tree_build('qemu-arm64', 'boot-qemu-arm64', configure, out)
+    for f in ('bin/qemu-system-aarch64', 'share/qemu/edk2-aarch64-code.fd'):
+        if not (out / f).is_file(): raise inputs.BuildFailure('qemu-arm64', f'make install left no {f}')
+
+
+def qemu_arm64() -> pathlib.Path:
+    """The entry of the Arm-capable QEMU 11.1.2 (above): bin/qemu-system-aarch64, share/qemu/edk2-aarch64-code.fd, build-info.txt."""
+    decls = resources.declarations()
+    srcs = [str(resources.fetch(r)) for r in ('qemu-src', *artifacts.QEMU_WHEELS)]
+    return resources.derived('boot-qemu-arm64', _qemu_arm64_recipe,
+                             [' '.join(QEMU_ARM64_CONFIGURE), inspect.getsource(artifacts._qemu_tree_build), *srcs])
+
+
 BUILDERS = {'kvm-unit-tests': kvm_unit_tests, 'ovmf': ovmf, 'ovmf-24mhz': ovmf_24mhz,
-            'debian-cloud': debian_cloud, 'debian-netinst': debian_netinst}
+            'debian-cloud': debian_cloud, 'debian-cloud-arm64': debian_cloud_arm64, 'qemu-arm64': qemu_arm64, 'debian-netinst': debian_netinst}
 
 
 def env_name(name: str) -> str:

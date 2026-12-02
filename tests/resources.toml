@@ -82,6 +82,14 @@ urls = ["https://cloud.debian.org/images/cloud/trixie/20260914-2601/debian-13-no
         "https://cdimage.debian.org/images/cloud/trixie/20260914-2601/debian-13-nocloud-amd64-20260914-2601.tar.xz"]
 sha256 = "f0da43fc318346cd2af1365b161db6bbbf650a124f8be35bd6acbd877679c290"
 
+[resource.debian-cloud-nocloud-arm64]
+# The Debian 13 cloud image of the same build as debian-cloud-nocloud, nocloud, arm64 (build 20260914-2601), as published: the
+# guest of the arm64 reference case fw-boot-qemu-arm64-hvf (tests/bench/family.toml). Its sha512 is the one in that build's
+# SHA512SUMS (49603bde...c2351); the sha256 is of that same file.
+urls = ["https://cloud.debian.org/images/cloud/trixie/20260914-2601/debian-13-nocloud-arm64-20260914-2601.tar.xz",
+        "https://cdimage.debian.org/images/cloud/trixie/20260914-2601/debian-13-nocloud-arm64-20260914-2601.tar.xz"]
+sha256 = "5ab31f6f3f5f6e85f7bd3e3d3e481a9f0282bb78b72777ef69c7718c3adfbda4"
+
 [resource.cpython-src]
 # The CPython 3.13.18 source tarball IO5 builds in its guest (tests/io/run_io5.py PYTHON_SHA, the same pin).
 urls = ["https://www.python.org/ftp/python/3.13.18/Python-3.13.18.tar.xz"]

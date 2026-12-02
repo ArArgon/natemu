@@ -25,11 +25,19 @@ def _built_inputs():
     return mod
 
 
+# The arm64 reference case's inputs (tests/boot/built_inputs.py BUILDERS name -> the placeholders that need it): {qemu_arm64} is the
+# Arm-capable QEMU 11.1.2's qemu-system-aarch64, {edk2_aarch64} its bundled edk2 firmware (ArmVirtQemu), {debian_arm64} the arm64
+# image's folder (disk.raw).
+ARM64 = {'qemu-arm64': ('qemu_arm64', 'edk2_aarch64'), 'debian-cloud-arm64': ('debian_arm64',)}
+
+
 class FwBoot(Bench):
     def requirements(self, fam, suite, variant):
         reqs = super().requirements(fam, suite, variant)
-        if any(_uses(spec, 'ovmf') for spec in suite.extra.get('cases', {}).values()):
-            reqs.append(Requirement(_built_inputs().KIND, 'ovmf'))
+        for spec in suite.extra.get('cases', {}).values():
+            if _uses(spec, 'ovmf'): reqs.append(Requirement(_built_inputs().KIND, 'ovmf'))
+            for name, placeholders in ARM64.items():
+                if any(_uses(spec, ph) for ph in placeholders): reqs.append(Requirement(_built_inputs().KIND, name))
         return list(dict.fromkeys(reqs))
 
     def resolve(self, req):
@@ -39,4 +47,8 @@ class FwBoot(Bench):
     def _values(self, spec, d, *args, **kw):
         vals = super()._values(spec, d, *args, **kw)
         if _uses(spec, 'ovmf'): vals['ovmf'] = _built_inputs().ovmf()
+        bi = _built_inputs()
+        if _uses(spec, 'qemu_arm64'): vals['qemu_arm64'] = bi.qemu_arm64() / 'bin' / 'qemu-system-aarch64'
+        if _uses(spec, 'edk2_aarch64'): vals['edk2_aarch64'] = bi.qemu_arm64() / 'share' / 'qemu' / 'edk2-aarch64-code.fd'
+        if _uses(spec, 'debian_arm64'): vals['debian_arm64'] = bi.debian_cloud_arm64()
         return vals

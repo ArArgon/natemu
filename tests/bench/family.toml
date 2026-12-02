@@ -965,6 +965,15 @@ params = { timeout = 7200 }
 argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "qemu", "--firmware", "{ovmf}/OVMF.fd",
         "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1,4", "--cap", "400", "--qemu", "{qemu_system}"]
 
+# fw-boot-qemu-arm64-hvf is a REFERENCE OF A DIFFERENT GUEST ARCHITECTURE, not a competitor of the two cases above: QEMU 11.1.2's `virt`
+# machine on the Hypervisor framework (`-accel hvf -cpu host`), edk2's Arm firmware (QEMU's bundled edk2-aarch64-code.fd), the Debian 13
+# arm64 image of the same build, virtio-blk, 2 GiB, 1 and 4 vCPUs, PL011 serial. The guest runs natively: only the `firmware` time is a
+# floor for a native-Arm-firmware idea (the kernel and login times measure another kernel build and userland). {qemu_arm64} is the pinned
+# QEMU tarball built with aarch64-softmmu and HVF (tests/boot/built_inputs.py), its own entry; the control group's build is untouched.
+[suite.cases.fw-boot-qemu-arm64-hvf]
+argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "qemu", "--arch", "arm64", "--firmware", "{edk2_aarch64}",
+        "--disk", "{debian_arm64}/disk.raw", "--vcpus", "1,4", "--cap", "400", "--qemu", "{qemu_arm64}"]
+
 [suite.cases.fw-boot-natemu]
 argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "natemu", "--firmware", "{ovmf}/OVMF.fd",
         "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1,4", "--phases", "cold,warm", "--fexc", "{fexc}", "--natemu", "{natemu}",
