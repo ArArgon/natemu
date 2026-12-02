@@ -877,6 +877,7 @@ impl Boot {
         bus_use: BusUse,
     ) -> Result<Prepared> {
         let lost = self.lost_ticks;
+        let acpi_board = self.board();
         // L3: COM1 and the unassigned rule.
         let uart = Arc::new(Mutex::new(uart::Uart::new()));
         uart.lock().unwrap().sink = self.serial;
@@ -909,18 +910,49 @@ impl Boot {
             crate::debugcon::install(&mut devices, path)?;
         }
         let sampler = sampler(&self.profile, self.vcpus, &backing, &mut devices)?;
+        // The PCI memory window: the kernel boot's fixed one, or (P5) where the firmware will place BARs, which depends
+        // on where low RAM ends.
+        let window = if bus_use == BusUse::Firmware {
+            use crate::pci::platform::Window;
+            Window::firmware(self.ram.min(exec::LOW_RAM_END), Window::PC_TOP)?
+        } else {
+            crate::pci::platform::Window::KERNEL
+        };
         if bus_use == BusUse::Firmware {
             // UEFI plan P3: what the firmware asks the machine through fw_cfg: the CPU count and the memory map (the
             // loader writes none into RAM).
+            // P6: natemu's ACPI tables (no mailbox, no virtio-MMIO devices; `_PRT` for each placed function with an INTx
+            // line) and, with `Boot::smbios`, its SMBIOS tables, which the firmware installs through QEMU's table loader.
             let layout = layout_of(placed, self.ram)?;
             let mut fw = crate::fw_cfg::FwCfg::new(self.vcpus as u16);
             fw.add_file("etc/e820", crate::fw_cfg::e820(layout.low_end, layout.high))?;
+            let mut functions: Vec<(u8, u32)> = placed
+                .iter()
+                .filter(|p| !matches!(p.kind, Kind::TestDev | Kind::MappedTestDev | Kind::Display))
+                .map(|p| (p.slot, p.intx))
+                .collect();
+            functions.sort_unstable();
+            let root = boot::acpi::RootBridge {
+                functions: &functions,
+                io_window: placed.iter().any(|p| p.kind == Kind::TestDev),
+                window,
+            };
+            let tables = boot::acpi::build_firmware(self.vcpus, Some(root), acpi_board);
+            fw.add_acpi(&tables)?;
+            if self.smbios {
+                fw.add_smbios(&boot::smbios::for_firmware(self.vcpus, layout))?;
+            }
             fw.install(&mut devices)?;
         }
         let mut virtio = Vec::new();
         let mut serials = Vec::new();
-        let mut bus = crate::pci::Bus::new();
+        let mut bus = crate::pci::Bus::with_window(window);
         let mut mapped = crate::pci::Mapped { regions: Vec::new(), publishes: Arc::default() };
+        if bus_use == BusUse::Firmware {
+            // UEFI plan P4: the chipset functions the firmware looks for (the ISA bridge, the PM function) and the reset
+            // control register.
+            crate::pci::chipset::install(&mut bus, &devices, CHIPSET_SLOT)?;
+        }
         let mut net = None;
         let mut display = None;
         for p in placed {
@@ -1905,7 +1937,8 @@ mod tests {
             d.port(0, 0xcfc, 4, None).unwrap()
         };
         let bare = firmware().prepare().unwrap();
-        assert!(bare.devices().find(crate::pci::platform::WINDOW.0.into()).is_some());
+        // The firmware's window (P5): 64 MiB of RAM, so [80000000H, FC000000H).
+        assert!(bare.devices().find(0x8000_0000).is_some() && bare.devices().find(0xfbff_f000).is_some());
         assert_eq!(id(&bare, 0), 0x1237_8086, "the host bridge");
         assert_eq!(id(&bare, 3), 0xffff_ffff);
         // fw_cfg (P3) is on the board: its signature item reads "QEMU".
@@ -1919,7 +1952,7 @@ mod tests {
         boot.transports.rng = Transport::Pci;
         let prepared = boot.prepare().unwrap();
         assert_eq!(id(&prepared, 3) & 0xffff, 0x1af4, "the entropy device at 00:03.0");
-        assert_ne!(id(&prepared, 1) & 0xffff, 0x1af4, "slot 1 is the chipset's");
+        assert_eq!(id(&prepared, 1), 0x7000_8086, "slot 1 is the chipset's: the PIIX3 ISA bridge");
         assert!(prepared.devices().find(crate::virtio::RNG_RESOURCE.base.into()).is_none());
         assert!(prepared.loaded().map.is_empty(), "no e820 map from the loader");
         drop(prepared);

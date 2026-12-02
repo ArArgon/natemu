@@ -72,7 +72,8 @@ The image is read as memory everywhere it can be reached, and a store to it is d
 - **vCPUs 1..N-1:** the power-on state with `power_on_msrs(false)` (APIC base FEE00800H), published waiting for a SIPI
   before any vCPU runs (`execution::wait_for_sipi`). No mailbox, no ACPI tables, no e820, nothing else in RAM.
 - **The board:** COM1, the I/O APIC and 8259s, the PIT, the RTC, the PM block (PM1a_CNT at B004H: power-off), the
-  debug-exit port if asked. No virtio device and no PCI bus (refused).
+  debug-exit port if asked. As built in November: no virtio device and no PCI bus (refused). Since the UEFI prototype
+  (section 7) it is the kernel boot's board.
 
 ## 4. The options
 
@@ -134,3 +135,28 @@ e21b0209 the walker was identical), one call fewer per table level; `maskmov::tr
 differ in scheduling only. The rest are cold paths (`mmio::device`, `mmio::ones`, `atomic_byte`, `accessed`, the
 interpreter) and literal-pool offsets (libm, x87 helpers). Without an image, the host's spans, backing size, `Control`
 values, MSRs and the kernel path are as before; a benchmark round on the final commit decides the rest.
+
+## 7. The board since the UEFI prototype (December 2, 2026)
+
+[The UEFI plan](ovmf-plan.md), stage P, tasks P1 to P6. A firmware boot's board is now built by the function the kernel
+boot uses (`linux.rs`, `Boot::board_and_devices`), so it has everything a kernel boot has, plus what OVMF's QEMU path
+reads:
+
+- **The PCI bus, always** (the firmware identifies the machine by the host bridge 8086:1237), with the chipset functions
+  at slot 01 (`pci::chipset`: PIIX3 ISA bridge 00:01.0, PIIX4 power management 00:01.3, the reset control register at
+  CF9H). Slot 01 is therefore kept free: the network device stays at 02, the entropy device at 03, the first disk moves
+  to 04 with the others after it, then the consoles; the test functions and the display take the lowest slot left.
+  Kernel boots keep their slots.
+- **Virtio devices on PCI only.** OVMF's X64 build does not look for virtio-mmio devices, and their pages at F0000000H
+  would lie inside the firmware's PCI window, so a device on `mmio` is refused, naming `machine.transport`.
+- **The PCI memory window is the firmware's** (`pci::platform::Window::firmware`): from C0000000H with low RAM above
+  2 GiB, from 80000000H otherwise, up to FC000000H.
+- **fw_cfg** (`fw_cfg.rs`, ports 510H and 511H): the CPU count, `etc/e820` (RAM only, in QEMU's shape), natemu's ACPI
+  tables for the firmware's table loader (no AP mailbox, `_CRS` the window above) and, with `machine.smbios`, its SMBIOS
+  tables. The loader itself still writes nothing into RAM.
+- **The debug console** at port 402H when `debug.debugcon` names a file (`debugcon.rs`; any boot kind).
+
+What runs (framework cases, M2 Max, run 20261202-002244-c4e2): `boot/fw-shell-natemu` (3 GiB) and
+`boot/fw-shell-natemu-2g` (`tests/boot/run_fw_shell.py`): the stock OVMF DEBUG image from the reset vector through BDS
+to the EFI shell at 1 vCPU, the prompt on COM1 and on the Bochs display, the boot manager's box and the shell driven
+from the PS/2 keyboard through the control API, `time` and `date` answered from the RTC.
