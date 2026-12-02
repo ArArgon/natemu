@@ -238,14 +238,18 @@ variables region, the first 528 KiB of a 4 MiB `OVMF.fd`, or the whole `OVMF_VAR
   then on the firmware starts with the file's contents instead of the image's. `image`, `code` and `vars` are only
   read, never written; naming one of them as `nvram` is refused.
 - natemu saves the variables to the file whenever it stops the machine: when the guest powers it off, when the guest
-  resets it (before the machine starts again, so the next start sees them), when the guest's kernel panics (a Linux
-  with `efi_pstore` writes its crash record to a variable just before), and when natemu ends the run itself
+  resets it (before the machine starts again, so the next start sees them), when the guest's kernel panics (what it
+  stored before; Linux reports the panic to the pvpanic device before it writes any crash record, so a record that
+  efi-pstore would write after it is not saved), and when natemu ends the run itself
   (`quit` on the control socket, Ctrl-A x, Ctrl-C or SIGTERM once, a stuck guest, an instruction natemu cannot run, a
-  host error). It finds OVMF's variable store in the guest's memory by its header and writes a new file beside the
-  old one, then puts it in its place, so the file is always one whole store. It prints
-  `natemu: UEFI variables saved to FILE` (or `unchanged in FILE`); if the guest's memory holds no store (the firmware
-  stopped before it made one, or the image is not OVMF) or more than one, it says so in one line and leaves the file
-  as it was.
+  host error). It finds OVMF's variable store in the guest's memory by its headers and writes a new file beside the
+  old one (with the old one's permissions), then puts it in its place, so the file is always one whole store. It
+  prints `natemu: UEFI variables saved to FILE` (or `unchanged in FILE`). It saves only a whole, settled store: if
+  the guest's memory holds none (the firmware stopped before it had one, for example while it was still copying the
+  file's contents in, or the image is not OVMF), a store in the middle of being rewritten, or more than one, it says
+  so in one line and leaves the file as it was. If the file cannot be written (a full disk, a folder made read-only),
+  natemu says so and ends with status 1, even after a guest's power-off, and does not start the machine again.
+- A symbolic link as `nvram` is followed once, at the start: natemu saves into the file it points to.
 - Nothing is saved while the machine runs. If natemu is killed outright (`kill -9`, a second Ctrl-C, the Mac losing
   power), the changes since the machine last started are lost, and the file has what the last stop saved.
 - A file is one VM's: natemu holds a lock on it while it runs, and a second natemu given the same file is refused
@@ -477,7 +481,8 @@ none) and the key. All of these are found before the VM starts, and the process 
 | `boot.uefi: image FILE holds only the firmware's variables (OVMF_VARS.fd): give the code too, as code and vars` | `image` names half a firmware (also `only the firmware's code`) |
 | `FILE is N bytes: a firmware image is at most 16 MiB (is it a disk image?)` | A firmware file (`[boot.uefi]` or `[boot.firmware]`) that is too large; nothing of it was read |
 | `boot.uefi: nvram FILE is in use by another natemu (two VMs cannot share a variables file)` | Another natemu runs with this variables file |
-| `boot.uefi: nvram FILE is not this firmware's variables (N bytes; this firmware's are M bytes ...)` | The file was made for another OVMF build, or is not a variables file |
+| `boot.uefi: nvram FILE is not this firmware's variables (N bytes; this firmware's are M bytes ...)` | The file was made for another OVMF build, is damaged, or is not a variables file |
+| `boot.uefi: nvram FILE is a symbolic link to T, which does not exist ...` | `nvram` is a link to nothing |
 | `boot.uefi: nvram FILE is the firmware's own file ...` | `nvram` names the image or `OVMF_VARS.fd`, which natemu never writes |
 | `c.toml: machine.on_reset: bad value "never": restart or exit` | `on_reset` is another word |
 | `c.toml: machine.on_reset = "restart": disk "d" is a snapshot disk, whose changes a restart would throw away` | A restart was asked for with a snapshot disk (also with a profile or a timing log) |

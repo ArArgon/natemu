@@ -460,6 +460,9 @@ def install(args, d, ovmf, iso, target, seed, work) -> dict:
     (work / 'install.tail.txt').write_text(tail(text) + '\n')
     if args.backend == 'natemu' and not diffs:
         err = (work / 'install' / 'stderr.log').read_text(errors='replace')
+        # the installer's reboot is a guest reset, which ends the run (on_reset = exit): status 2 and natemu's Power(2)
+        if rc != 2 or 'natemu: Power(2)' not in err:
+            diffs.append(f'the installation did not end by the guest\'s reset: status {rc}, ' + ' | '.join(err.splitlines()[-3:])[:300])
         if 'natemu: UEFI variables saved to' not in err:
             diffs.append('natemu did not save the variables when the installer\'s reboot ended the run: '
                          + ' | '.join(l for l in err.splitlines() if 'UEFI variables' in l)[:300])
@@ -565,9 +568,14 @@ def main():
             what = 'with the variables the installation left' if args.backend == 'natemu' else 'with no variables'
             diffs = [] if ok == want else [
                 f"fresh boot {what}: {boot['reached']} (want {args.expect_fresh_boot}); firmware: {' | '.join(boot['firmware_lines'])[:500]}"]
-            # natemu: the boot manager started the installer's own entry ("debian"), not a removable-media loader.
-            if args.backend == 'natemu' and ok and not any(f'"{d.loader_dir}"' in l for l in boot['firmware_lines']):
-                diffs.append(f"the fresh boot did not start the installer's entry \"{d.loader_dir}\": {boot['firmware_lines']}")
+            # natemu: the boot manager started exactly the installer's own entry ("debian", its loader in \EFI\debian),
+            # first and alone, and the disk has no removable-media loader it could have fallen back to.
+            if args.backend == 'natemu' and ok:
+                starts = [l for l in boot['firmware_lines'] if l.startswith('BdsDxe: starting ')]
+                if len(starts) != 1 or not re.match(rf'BdsDxe: starting Boot[0-9A-F]{{4}} "{d.loader_dir}" from .*\\EFI\\{d.loader_dir}\\', starts[0]):
+                    diffs.append(f"the fresh boot did not start the installer's entry \"{d.loader_dir}\" alone: {boot['firmware_lines']}")
+                if any(p.upper() == '\\EFI\\BOOT\\BOOTX64.EFI' for p, _ in esp):
+                    diffs.append('the ESP has the removable-media loader \\EFI\\BOOT\\BOOTX64.EFI: the fresh boot does not show the entry was needed')
             results.append({'name': f'{case}/fresh-boot', 'outcome': 'fail' if diffs else 'match', 'diffs': diffs})
             if 'shell_launch' in boot:
                 results.append({'name': f'{case}/shell-launch', 'outcome': 'match' if boot['shell_launch'] == 'login' else 'fail',

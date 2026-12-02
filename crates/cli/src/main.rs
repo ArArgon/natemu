@@ -817,17 +817,23 @@ fn run(launch: &mut Launch, starts: u32) -> natemu::Result<Stop> {
         Ok(outcome.each.swap_remove(first).unwrap().0)
     });
     // However the run ended (a power-off, a reset before the next start, a guest panic, a cancel, natemu's own stop or
-    // error), the firmware's variables go to the VM's file: guest RAM is still there until `prepared` is dropped.
-    if let Some(nvram) = &mut launch.nvram {
-        // SAFETY: used only here, while `prepared` (which owns the backing) is alive, and after its run returned.
-        let ram = unsafe { prepared.guest() };
-        // Where RAM can be: below 4 GiB, and above it as much as the machine has (holes read as not RAM).
-        let ranges = [(0, 1 << 32), (1 << 32, ram_bytes)];
-        eprintln!("{}", nvram.save_from(&ranges, |gpa, out| ram.copy_out(gpa, out)));
-    }
+    // error), the firmware's variables go to the VM's file: guest RAM is still there until `prepared` is dropped. A file
+    // that cannot be written ends natemu as a host error (status 1): no power-off reported as clean, no restart from
+    // the file's older contents.
+    let saved = match &mut launch.nvram {
+        Some(nvram) => {
+            // SAFETY: used only here, while `prepared` (which owns the backing) is alive, and after its run returned.
+            let ram = unsafe { prepared.guest() };
+            // Where RAM can be: below 4 GiB, and above it as much as the machine has (holes read as not RAM).
+            let ranges = [(0, 1 << 32), (1 << 32, ram_bytes)];
+            nvram.save_from(&ranges, |gpa, out| ram.copy_out(gpa, out)).map(|line| eprintln!("{line}"))
+        }
+        None => Ok(()),
+    };
     if let Some(server) = control {
         server.stopped(stop_reason(&stop));
     } // dropped: the socket is removed
+    saved.map_err(|e| format!("{e}; the guest's variables of this run are not saved (the machine is not started again)"))?;
     stop
 }
 

@@ -381,10 +381,15 @@ recommended for M3, D6) would add 6-10.
   only, and naming one of them as `nvram` is refused.
 - Whenever a run of the machine ends (power-off, reset before the in-process restart, pvpanic's panic stop, quit, Ctrl-C,
   SIGTERM, a watchdog or another stop of natemu's, a host error after the run), natemu scans guest RAM at page boundaries
-  for the store (NV-data GUID, `_FVH`, revision 2, this length, header checksum, the variable store's header formatted and
-  healthy); exactly one must be found (a found store is skipped whole: its FTW spare can hold a copy of its header), and it
-  goes to the file through a new file, synced, locked and renamed over the old. None or several: one line, the file kept.
-  A hard kill loses the run's changes.
+  for the store and saves it only when it is whole and settled: wholly in RAM; the image's own volume and store headers
+  (so the store's `Size` is exactly the image's); its variables walking cleanly to FFH up to the store's end (a store
+  still being copied in from the image by OVMF's forward REP MOVSQ has fresh RAM's zeros there); and the FTW working
+  header right after the store, where EmuVariableFvbRuntimeDxe puts the working block (`Fvb.c` 835-839; the spare's
+  copy of the store during a reclaim has erased bytes there). Exactly one must be found (a found store is skipped
+  whole). It goes to the file through a new file with the old one's permissions, synced, locked and renamed over the
+  old (the path's symbolic links resolved once at the start). None or several: one line, the file kept. A failed
+  write ends natemu with status 1 and no restart. A hard kill loses the run's changes. The pvpanic stop comes before
+  Linux writes any pstore crash record (Linux 6.12 notifies pvpanic first), so such a record is not saved.
 - The file is locked (flock) for the process; a second natemu is refused. A file of another build's length is refused.
 
 Tests: unit tests in `nvram.rs` (finding the store in synthetic RAM, first-use creation, refusals, the lock across a
