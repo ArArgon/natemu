@@ -356,6 +356,14 @@ params = { timeout = 7800 }
 argv = ["tests/boot/run_fw_install.py", "--distro", "debian", "--out", "{out}"]
 needs = { cores = 2 }
 
+# The same with "Force GRUB installation to the EFI removable media path?" answered no (Debian 13's default is yes): only the
+# boot entry the installer wrote, lost at power-off, would start the installed system, so the fresh boot must NOT reach the
+# login prompt; the runner then starts \EFI\debian\shimx64.efi from OVMF's shell (the shell-launch result). What persistent
+# variables would buy, and the fresh-boot check failing when it should.
+[suite.cases."fw-install-debian-noremovable-qemu"]
+argv = ["tests/boot/run_fw_install.py", "--distro", "debian", "--removable", "no", "--expect-fresh-boot", "no-login", "--out", "{out}"]
+needs = { cores = 2 }
+
 [[suite]]
 name = "fw-install-fedora"
 kind = "judged"

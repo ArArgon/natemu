@@ -40,10 +40,10 @@ ROOT_PASSWORD = fwboot.CREDENTIALS['passwd.plaintext-password.root']
 
 # --- the answers -------------------------------------------------------------------------------------------------------
 
-def preseed() -> str:
+def preseed(removable: bool | None = None) -> str:
     """Debian 13's installer, offline from the netinst ISO: no network, no mirror, no tasks, the whole target disk (vdb) in
     one ext4 partition plus the ESP and swap (partman's `atomic` recipe), GRUB as the installer installs it by default
-    (`grub-installer/force-efi-extra-removable` is NOT set: S5a asks what the default does)."""
+    (`grub-installer/force-efi-extra-removable` is set only by `removable`: S5a asks what the default does)."""
     return '\n'.join([
         'd-i debian-installer/locale string en_US.UTF-8',
         'd-i debian-installer/language string en',
@@ -91,6 +91,7 @@ def preseed() -> str:
         'popularity-contest popularity-contest/participate boolean false',
         'd-i grub-installer/only_debian boolean true',
         'd-i grub-installer/with_other_os boolean false',
+        *([f'd-i grub-installer/force-efi-extra-removable boolean {str(removable).lower()}'] if removable is not None else []),
         'd-i grub-installer/bootdev string /dev/vdb',      # `default` is the first disk, the read-only ISO: grub-install fails there
         'd-i cdrom-detect/eject boolean false',
         'd-i finish-install/reboot_in_progress note',
@@ -249,7 +250,7 @@ class Debian:
     loader_dir = 'debian'
 
     def seed(self, work: pathlib.Path) -> pathlib.Path:
-        (work / 'preseed.cfg').write_text(preseed())
+        (work / 'preseed.cfg').write_text(preseed(self.removable))
         data = newc({'preseed.cfg': (work / 'preseed.cfg').read_bytes()})
         data += b'\0' * (-len(data) % 512)
         p = work / 'seed.cpio'; p.write_bytes(data)
@@ -488,18 +489,21 @@ def main():
     ap.add_argument('--install-cap', type=int, default=6000, help='seconds the installation may take')
     ap.add_argument('--stall', type=int, default=1200, help='seconds of COM1 silence that end the installation as stuck')
     ap.add_argument('--boot-cap', type=int, default=600, help='seconds to a login prompt or the shell on the fresh boot')
+    ap.add_argument('--removable', choices=('default', 'yes', 'no'), default='default',
+                    help='debian: answer "Force GRUB installation to the EFI removable media path?" (default: the installer\'s own)')
     ap.add_argument('--keep-disk', action='store_true', help='keep the target disk (DIR/target.raw)')
     ap.add_argument('--out', type=pathlib.Path, required=True)
     args = ap.parse_args()
     work = args.out; work.mkdir(parents=True, exist_ok=True)
     d = DISTROS[args.distro]()
+    d.removable = {'default': None, 'yes': True, 'no': False}[args.removable]
     ovmf = pathlib.Path(os.environ['NATEMU_INPUT_OVMF']) / 'OVMF.fd'
     iso = d.iso = pathlib.Path(os.environ[d.iso_env]) / d.iso_file
     target = work / 'target.raw'
     target.unlink(missing_ok=True)
     with open(target, 'wb') as f: f.truncate(TARGET_BYTES)        # sparse: no block is written until the installer writes
     seed = d.seed(work)
-    case = f'fw-install-{d.name}-qemu' + ('-cdrom' if args.iso_device == 'cdrom' else '')
+    case = f'fw-install-{d.name}' + ('-noremovable' if args.removable == 'no' else '') + '-qemu' + ('-cdrom' if args.iso_device == 'cdrom' else '')
     results, summary = [], {'case': case, 'iso': str(iso), 'iso_device': args.iso_device, 'vcpus': args.vcpus, 'ram_mib': RAM_MIB}
     try:
         inst = install(args, d, ovmf, iso, target, seed, work)
