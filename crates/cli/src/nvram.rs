@@ -113,11 +113,9 @@ impl Layout {
             && u16::from_le_bytes([bytes[at], bytes[at + 1]]) == VARIABLE_START
         {
             let (name, data) = (u32_at(bytes, at + self.name_size), u32_at(bytes, at + self.name_size + 4));
-            let Some(next) = (at + self.var_header)
-                .checked_add(name)
-                .map(|n| n.next_multiple_of(4))
-                .and_then(|n| n.checked_add(data))
-                .map(|n| n.next_multiple_of(4))
+            // The name and the data follow the header unpadded (x64's ALIGNMENT is 1), the next header at a multiple of 4
+            // (`GetNextVariablePtr`, HEADER_ALIGN).
+            let Some(next) = (at + self.var_header).checked_add(name).and_then(|n| n.checked_add(data)).map(|n| n.next_multiple_of(4))
             else {
                 return false;
             };
@@ -416,7 +414,8 @@ mod tests {
         r
     }
 
-    /// An authenticated variable record named `name` holding `data`.
+    /// An authenticated variable record named `name` holding `data`, as edk2 lays it out on x64: the header, the name and the
+    /// data unpadded, the next header at a multiple of 4.
     fn variable(name: &str, data: &[u8]) -> Vec<u8> {
         let name: Vec<u8> = name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
         let mut v = vec![0u8; 60];
@@ -425,8 +424,7 @@ mod tests {
         v[4..8].copy_from_slice(&7u32.to_le_bytes());
         v[36..40].copy_from_slice(&(name.len() as u32).to_le_bytes());
         v[40..44].copy_from_slice(&(data.len() as u32).to_le_bytes());
-        v.extend(&name);
-        v.resize(v.len().next_multiple_of(4), 0xff);
+        v.extend(&name); // unpadded, as on x64 (ALIGNMENT 1)
         v.extend(data);
         v.resize(v.len().next_multiple_of(4), 0xff);
         v
@@ -449,9 +447,10 @@ mod tests {
         r
     }
 
-    /// A file's contents: the variables as saved (the working header comes along, as it does from RAM).
+    /// A file's contents: the variables as saved (the working header comes along, as it does from RAM). The first
+    /// variable's name and data (10 and 1 bytes) end off a multiple of 4: the walk must find the second where edk2 puts it.
     fn saved(mark: u8) -> Vec<u8> {
-        ram_region(&[("Mark", &[mark])])
+        ram_region(&[("Mark", &[mark]), ("PlatformLang", b"en\0")])
     }
 
     /// Synthetic guest RAM: regions of bytes at guest-physical starts.
