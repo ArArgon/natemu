@@ -101,9 +101,9 @@ def judge(debug: str, serial: str, returncode, last_line: str, error, notes: dic
 
 
 class Driver:
-    def __init__(self, out: pathlib.Path, sock: pathlib.Path, process, end: str, countdown: bool = False):
+    def __init__(self, out: pathlib.Path, sock: pathlib.Path, process, end: str, countdown: bool = False, esc_com1: bool = False):
         self.out, self.sock, self.process, self.end, self.notes, self.error = out, sock, process, end, {}, None
-        self.countdown = countdown
+        self.countdown, self.esc_com1 = countdown, esc_com1
 
     def serial(self) -> str:
         p = self.out / 'serial.log'
@@ -179,6 +179,7 @@ class Driver:
         prompt, and each step's first appearance."""
         steps, t0 = {}, None
         self.until(lambda: 'Press ESC in' in self.serial(), VM_SECONDS, 'the start-up countdown on COM1', poll=0.01)
+        if self.esc_com1: self.com1(b'\x1b')       # a lone ESC: the terminal driver waits its 2 s timer event for a sequence's rest
         while PROMPT not in (text := self.serial()):
             now = time.monotonic()
             for n in STEP.findall(text): steps.setdefault(int(n), now)
@@ -251,6 +252,7 @@ def main():
     ap.add_argument('--end', choices=sorted(ENDS), default='quit', help='how the run ends (see the module doc)')
     ap.add_argument('--image', choices=sorted(INPUTS), default='ovmf', help='the firmware input (default: the stock OVMF)')
     ap.add_argument('--countdown', action='store_true', help="time the shell's start-up countdown instead of pressing Escape")
+    ap.add_argument('--countdown-esc-com1', action='store_true', help='send a lone ESC on COM1 at the first countdown line: the countdown ends when the terminal driver, after its 2 s timer event (TerminalConIn.c:1293), delivers it, so the time is the APIC-timer-driven event\'s (to the next whole second: the shell polls once per Stall)')
     ap.add_argument('--countdown-bounds', help='LO,HI seconds the countdown must take (with --countdown)')
     ap.add_argument('--set', action='append', default=[], help='more natemu settings (KEY=VALUE)')
     a = ap.parse_args()
@@ -272,7 +274,7 @@ def main():
     try:
         with (out / 'stdout.log').open('wb') as so, (out / 'stderr.log').open('wb') as se:
             process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=so, stderr=se, env=env, start_new_session=True)
-            driver = Driver(out, sock, process, a.end, a.countdown)
+            driver = Driver(out, sock, process, a.end, a.countdown, a.countdown_esc_com1)
             if a.countdown_bounds: driver.notes['countdown_bounds'] = [float(x) for x in a.countdown_bounds.split(',')]
 
             def drive():
