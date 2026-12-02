@@ -262,6 +262,28 @@ with the change. Seeding uses Apple's `container` for QEMU (`container system st
 reference is `x86` need `NATEMU_X86_HOST=user@host` and are left without an answer otherwise, so they report
 stale-lock rather than pass.
 
+### A changed static-expectation program
+
+Some runners no longer ask QEMU: they judge by an expectation written from the program (K1: `tests/system/k1_expected.py`),
+and a unit test shows the expectation equals QEMU's answer, whose hash is kept in `tools/reference/crosscheck/<row>.json`
+(`tools/reference/crosscheck.py`). When a program changes, its answer key changes and the unit test fails with "no QEMU
+answer recorded for ..." until QEMU answers the new program. For K1 the seed-only cases `k1-qemu-reference-<program>`
+(`tests/system/run_k1_reference.py`) do it: they run only with `TESTKIT_SEED_ANSWERS=1`, never otherwise and never in a
+gate, run each program at 1-4 CPUs on the pinned QEMU and compare its answer with the expectation (a difference fails the
+case: stop, it is a real difference). `-k` selects by substring, so a subset is `-k "k1-qemu-reference and (l1 or miss)"`.
+On a machine with the pinned QEMU in its framework cache:
+
+```sh
+TESTKIT_SEED_ANSWERS=1 tools/natemu-test run tests/system -k "k1-qemu-reference and (l1 or miss)"   # twice: RUN1, RUN2
+tools/natemu-test lock tests/system --from-run RUN1 RUN2
+PYTHONPATH=. <natemu-test's venv>/bin/python tools/reference/crosscheck.py take tests/system k1 --from-run RUN1 RUN2
+```
+
+`take` moves those answers out of the lock into `crosscheck/k1.json` (older rows stay); commit that file (and the lock if
+it changed) with the program change, then run `tests/system/test_k1_expected.py`. The other crosscheck rows (`i5b`, `l3`,
+`m2`, `slice1`, `slice2`, `slice3`, `x4`) have no seed case yet: one is added the same way (a `seed_only = true` case whose
+script runs the programs through `smp.run_image`).
+
 ## Where amd64 inputs are built
 
 Inputs built for x86-64 (the recipes' Debian packages, the campaign images, stress-ng) build in one pinned amd64

@@ -43,3 +43,22 @@ def test_seed_logs_round_trip_into_the_family_lock(tmp_path):
     (tmp_path / 'r3' / 'answers' / 'c1.jsonl').write_text(entry('k/one', '99') + '\n')
     assert cli.lock_answers(fam, [str(tmp_path / 'r3')]) == 1                    # a changed answer is refused
     assert answers.read_lock(str(lock.path_of(fam)))['k/one'].sha256 == '11'
+
+
+def test_crosscheck_take_from_seeding_runs(tmp_path, monkeypatch):
+    """crosscheck.py take --from-run: the keys the seeding runs recorded (not their # and / derivations) leave the lock
+    for crosscheck/<row>.json, which keeps the older rows."""
+    import crosscheck
+    d = tmp_path / 'tests' / 'f'; d.mkdir(parents=True); (d / 'family.toml').write_text(FAMILY)
+    fam = family.load(d / 'family.toml')
+    a = tmp_path / 'r1' / 'answers'; a.mkdir(parents=True)
+    (a / 'c1.jsonl').write_text('\n'.join([entry('k1', '11'), entry('k1#exit', '33'), entry('k2', '22')]) + '\n')
+    (a / 'other.jsonl').write_text(entry('k9', '99') + '\n')
+    assert crosscheck.keys_of_runs(str(d), [str(tmp_path / 'r1')]) == ['k1', 'k2']
+    assert cli.lock_answers(fam, [str(tmp_path / 'r1')]) == 0
+    monkeypatch.setattr(crosscheck, 'DIR', tmp_path / 'cc')
+    (tmp_path / 'cc').mkdir()
+    (tmp_path / 'cc' / 'row.json').write_text(json.dumps({'pin': 'p', 'answers': {'old': 'ff'}}))
+    crosscheck.take(str(d), 'row', crosscheck.keys_of_runs(str(d), [str(tmp_path / 'r1')]))
+    assert json.loads((tmp_path / 'cc' / 'row.json').read_text())['answers'] == {'k1': '11', 'k2': '22', 'old': 'ff'}
+    assert not lock.read(fam).get('answers')                      # k1, k1#exit and k2 left the lock

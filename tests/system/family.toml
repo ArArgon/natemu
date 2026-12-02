@@ -915,3 +915,209 @@ needs = { cores = 2, perf = true }
 argv = ["tests/system/run_pcid.py", "--case", "pcid-kill", "--slots", "4", "--fexc", "{fexc}", "--out", "{out}"]
 env = { NATEMU_PCID_CHECK = "on", NATEMU_PCID_LIST_MAX = "4", NATEMU_PCID_SUBPOOL = "40", NATEMU_PCID_SLOTS = "4" }
 needs = { cores = 2, perf = true }
+
+# QEMU's answers for the K1 programs judged by a static expectation (tests/system/k1_expected.py; run_k1.py no longer
+# starts QEMU). Seed-only: excluded from every run but one with TESTKIT_SEED_ANSWERS=1, never in a gate. One case per
+# program (`-k "k1-qemu-reference and (l1 or miss)"` selects a subset; -k matches substrings, so `l1-pair` also takes
+# `l1-pair-cr3`), each at 1-4 CPUs. Each answer is compared with the expectation, then locked and moved into
+# tools/reference/crosscheck/k1.json: docs/testing.md, "Seeding and locks" (a changed static-expectation program).
+
+[suite.cases."k1-qemu-reference-remap-invlpg"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "remap-invlpg", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-remap-invlpg-a32"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "remap-invlpg-a32", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-remap-cr3"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "remap-cr3", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-cr3-switch"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "cr3-switch", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-dormant-write"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "dormant-write", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-remap-link"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "remap-link", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-cr3-link"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "cr3-link", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-cross"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "cross", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-straddle"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "straddle", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-cross-link"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "cross-link", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-local-write"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "local-write", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-kill-out"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "kill-out", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-l1-pair"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "l1-pair", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-l1-triple"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "l1-triple", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-l1-triple-d"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "l1-triple-d", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-l1-pair-invlpg"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "l1-pair-invlpg", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-l1-pair-cr3"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "l1-pair-cr3", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-l1-pair-write"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "l1-pair-write", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-l1-global"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "l1-global", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-page-cross"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "page-cross", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-miss-counts"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "miss-counts", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-miss-step"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "miss-step", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-miss-dr7"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "miss-dr7", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-miss-boundary"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "miss-boundary", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-adv-nx-invlpg"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "adv-nx-invlpg", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-adv-nx-cr3"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "adv-nx-cr3", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-adv-smep"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "adv-smep", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-adv-us-invlpg"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "adv-us-invlpg", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-adv-self-invlpg"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "adv-self-invlpg", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-adv-self-cr3"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "adv-self-cr3", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-adv-self-pge"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "adv-self-pge", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-adv-xmc-shared"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "adv-xmc-shared", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-adv-mixed-g0"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "adv-mixed-g0", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-adv-fa-read-code-r"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "adv-fa-read-code-r", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-adv-fa-read-code"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "adv-fa-read-code", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-adv-fa-read-smc"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "adv-fa-read-smc", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-adv-fa-ad0"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "adv-fa-ad0", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-adv-fa-rw"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "adv-fa-rw", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-adv-fa-ro-wp"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "adv-fa-ro-wp", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }
+
+[suite.cases."k1-qemu-reference-adv-fa-wt"]
+argv = ["tests/system/run_k1_reference.py", "--programs", "adv-fa-wt", "--out", "{out}"]
+seed_only = true
+needs = { cores = 4 }

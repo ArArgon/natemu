@@ -9,6 +9,11 @@ answered. No run reads them.
         moves the keys in KEYS.json (a JSON list) and every answer derived from them (key#..., key/...) out of the lock,
         the keys' own hashes into crosscheck/k1.json; [repro] sets no answer uses any more go too
 
+    ... take tests/system k1 --from-run RUN [RUN ...]
+        the same for the keys of the answers the seeding runs RUN recorded (<run>/answers/*.jsonl of the family's
+        cases; a run id or a folder), once `natemu-test lock tests/system --from-run RUN ...` has put them in the lock:
+        a program whose static expectation changed (docs/testing.md, "Seeding and locks")
+
 In a unit test: `crosscheck.agrees('k1', key, projection)` -> None, or why not."""
 import hashlib, json, pathlib, sys
 
@@ -25,6 +30,23 @@ def agrees(row, key, projection):
     got = load(row)['answers'].get(key)
     if got is None: return f'no QEMU answer recorded for {key} (the program changed since: check the expectation by other means)'
     return None if hashlib.sha256(projection).hexdigest() == got else f'differs from QEMU\'s answer {key}'
+
+
+def keys_of_runs(family_dir, runs):
+    """The answer keys (not their `#`/`/` derivations) that seeding runs recorded for the family's cases."""
+    sys.path.insert(0, str(HERE.parent.parent))
+    from testkit import family, paths
+    fam = family.load(pathlib.Path(family_dir).resolve() / 'family.toml')
+    mine = {c for s in fam.suites for c in s.extra.get('cases', {})}
+    keys = set()
+    if not runs: sys.exit('take --from-run: name the seeding runs')
+    for r in runs:
+        d = pathlib.Path(r) if '/' in r else paths.runs_dir() / r
+        logs = sorted(p for p in (d / 'answers').glob('*.jsonl') if p.stem in mine)
+        if not logs: sys.exit(f'{d}: no answer logs for {fam.name} (was it run with TESTKIT_SEED_ANSWERS=1?)')
+        for p in logs:
+            keys |= {k for k in (json.loads(l)['key'] for l in p.read_text().splitlines() if l.strip()) if '#' not in k and '/' not in k}
+    return sorted(keys)
 
 
 def take(family_dir, row, keys):
@@ -47,9 +69,10 @@ def take(family_dir, row, keys):
     used = {v['repro'].split(' ')[0] for v in data['answers'].values() if isinstance(v.get('repro'), str)}
     data['repro'] = {k: v for k, v in data.get('repro', {}).items() if k in used}
     lock.write(fam, data)
-    print(f'{fam.name}: {len(gone)} answers out of the lock ({len(keys)} recorded in {path.relative_to(HERE.parent.parent)}); {len(data["answers"])} left')
+    print(f'{fam.name}: {len(gone)} answers out of the lock ({len(keys)} recorded in {path.relative_to(HERE.parent.parent) if path.is_relative_to(HERE.parent.parent) else path}); {len(data["answers"])} left')
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 5 or sys.argv[1] != 'take': sys.exit(__doc__)
-    take(sys.argv[2], sys.argv[3], json.loads(pathlib.Path(sys.argv[4]).read_text()))
+    if len(sys.argv) < 5 or sys.argv[1] != 'take' or (len(sys.argv) != 5 and sys.argv[4] != '--from-run'): sys.exit(__doc__)
+    take(sys.argv[2], sys.argv[3], keys_of_runs(sys.argv[2], sys.argv[5:]) if sys.argv[4] == '--from-run'
+         else json.loads(pathlib.Path(sys.argv[4]).read_text()))

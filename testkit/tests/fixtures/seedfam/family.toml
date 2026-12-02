@@ -1,0 +1,13 @@
+[family]
+name = "seedfam"
+covers = ["fixtures-src/**"]
+
+[[suite]]
+name = "s"
+kind = "judged"
+harness = "harness.py:Echo"
+
+[suite.cases.plain]
+
+[suite.cases.record]
+seed_only = true

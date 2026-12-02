@@ -60,3 +60,21 @@ def test_m1_efficiency_cores_have_no_tso():
     from testkit import host
     assert host.efficiency_cores_lack_tso('Apple M1') and host.efficiency_cores_lack_tso('Apple M1 Max')
     assert not host.efficiency_cores_lack_tso('Apple M2') and not host.efficiency_cores_lack_tso('Apple M4 Pro')
+
+
+def test_a_seed_only_case_runs_only_when_seeding(pytester, family_dir, monkeypatch):
+    """`seed_only = true` (a case that records QEMU's answers and judges nothing): excluded in every run, a gate's too,
+    which still passes; selected and run with TESTKIT_SEED_ANSWERS=1."""
+    family_dir('seedfam')
+    args = ('-p', 'testkit.plugin', '--testkit-inprocess', '-rs', '-v', 'tests')
+    monkeypatch.delenv('TESTKIT_SEED_ANSWERS', raising=False)
+    r = pytester.runpytest_subprocess(*args)
+    out = r.stdout.str()
+    assert r.ret == 0 and '1 passed' in out and '1 excluded' in out, out
+    assert 'excluded: seed-only case' in out and 'record' in out
+    assert pytester.runpytest_subprocess('--gate', *args).ret == 0
+    monkeypatch.setenv('TESTKIT_SEED_ANSWERS', '1')
+    r = pytester.runpytest_subprocess(*args)
+    assert r.ret == 0 and '2 passed' in r.stdout.str() and 'excluded' not in r.stdout.str().replace('0 excluded', ''), r.stdout.str()
+    monkeypatch.setenv('TESTKIT_SEED_ANSWERS', '0')
+    assert '1 excluded' in pytester.runpytest_subprocess(*args).stdout.str()       # only "1" seeds

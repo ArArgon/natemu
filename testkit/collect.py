@@ -1,5 +1,6 @@
 """Collect `family.toml` files into pytest items: one CaseItem per (suite, case, variant). Exclusions, placement and
 lock state are decided here, so an item that will not run says why before anything starts (spec R2.13, R5.4)."""
+import os
 import pathlib
 
 import pytest
@@ -35,6 +36,15 @@ class FamilyFile(pytest.File):
                                                place=place, harness=harness, lock_status=status)
 
 
+def seed_only_skip(spec: dict, env=None) -> tuple[str, str] | None:
+    """A runner case declared `seed_only = true` records QEMU's answers for the lock and judges nothing: it is excluded
+    from every run that is not seeding (TESTKIT_SEED_ANSWERS=1), the gate included. Returns the skip, or None."""
+    env = os.environ if env is None else env
+    if spec.get('seed_only') is True and env.get('TESTKIT_SEED_ANSWERS') != '1':
+        return 'excluded', 'seed-only case: it runs only with TESTKIT_SEED_ANSWERS=1 (docs/testing.md, Seeding and locks)'
+    return None
+
+
 class CaseItem(pytest.Item):
     def __init__(self, *, fam, suite, case, variant, place, harness, lock_status, **kw):
         super().__init__(**kw)
@@ -48,6 +58,8 @@ class CaseItem(pytest.Item):
         skip = None
         if not place.runnable:
             skip = ('not-runnable', place.reason)
+        elif (skip := seed_only_skip(suite.extra.get('cases', {}).get(case, {}))):
+            pass
         elif lock_status != 'ok':
             skip = ('stale-lock', f'{suite.name}: lock {lock_status} (run natemu-test lock {fam.dir.name})')
         elif fam.rules and (why := fam.rules(suite.name, case, variant, dict(place.met))):
