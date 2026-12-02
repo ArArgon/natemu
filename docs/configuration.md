@@ -97,7 +97,7 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | | `fp` | `"fast"` | `"fast"` or `"accurate"` |
 | | `compile_cache` | the user cache folder | A folder, or `"off"` |
 | | `compile_cache_mb` | the guest's RAM, at most a tenth of the cache folder's free disk space, at least 1024 | Cache cap in MiB: when a run starts above 3/4 of it, other fexc builds' code goes first, then the code no run has used for longest ([why these numbers](restructure/disk-cache-cap-plan.md)) |
-| | `speculation_barriers` | `false` | Page-walk barriers (needs FEAT_SB) |
+| | `speculation_barriers` | on where the host has FEAT_SB and FEAT_CSV3, else off | Page-walk speculation barriers: with FEAT_CSV3 natemu reports the CPU not affected by Meltdown, so Linux skips PTI. `true` needs FEAT_SB (refused without it) |
 | `[boot.kernel]` | `image` | none (required) | The Linux bzImage |
 | | `initrd`, `cmdline` | none, empty | Initramfs and kernel command line |
 | `[boot.firmware]` | `image` | none (required) | A firmware image to boot instead of a kernel (`--firmware FILE`; see below) |

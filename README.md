@@ -113,12 +113,11 @@ FIRSTBOOT="$FIRSTBOOT systemd.set_credential=passwd.plaintext-password.root:CHAN
 
 ~/natemu/target/release/natemu --fexc ~/natemu-fexc/obj/fexc \
   --kernel vmlinuz --initrd initrd.img --disk disk.raw --net --rng \
-  --ram 4G --vcpus 4 --serial-stdin --speculation-barriers \
+  --ram 4G --vcpus 4 --serial-stdin \
   --cmdline "$ROOT ro console=ttyS0 consoleblank=0 $FIRSTBOOT"
 ```
 
 Later boots need only `--cmdline "$ROOT ro console=ttyS0 consoleblank=0"`.
-`--speculation-barriers` avoids a large slowdown (see [Performance](#performance-and-cpu-vulnerability-mitigations)).
 Log in as `root` on the console. To use the extra disk space, run
 `apt install cloud-guest-utils && growpart /dev/vda 1 && resize2fs /dev/vda1` once inside the guest.
 
@@ -199,14 +198,13 @@ Each running VM needs its own host ports. The full rules, UDP limits and file-co
 ## Performance and CPU vulnerability mitigations
 
 Linux protects itself from the Meltdown CPU flaw by switching page tables on every system call and interrupt (PTI).
-Those switches are still slow under natemu, so with a default kernel command line a busy Debian guest runs more than
-twice as slowly ([numbers](docs/benchmarks.md#cpu-vulnerability-mitigations)). Two ways to avoid it:
-
-- **`--speculation-barriers` (recommended).** natemu protects guest memory itself, tells the guest its CPU is not
-  affected, and Linux skips PTI. All other protections stay on. natemu refuses this option on a Mac that lacks the CPU
-  feature it needs.
-- **`mitigations=off` on the kernel command line.** Equally fast, but it turns off all of the guest's own protections, so
-  use it only when everything in the guest is trusted. The RAM-only system above uses it.
+Those switches are still slow under natemu: with them a busy Debian guest runs more than twice as slowly
+([numbers](docs/benchmarks.md#cpu-vulnerability-mitigations)). So by default natemu protects guest memory itself with
+speculation barriers, tells the guest its CPU is not affected, and Linux skips PTI; all its other protections stay on.
+This needs two CPU features; on a Mac without them the barriers stay off, and the startup line `natemu: meltdown:` says
+`none` instead of `speculation barriers`. There, `mitigations=off` on the kernel command line avoids the slowdown too,
+but it turns off all of the guest's own protections, so use it only when everything in the guest is trusted (the RAM-only
+system above uses it). `--set engine.speculation_barriers=false` turns the barriers off.
 
 ## Development
 

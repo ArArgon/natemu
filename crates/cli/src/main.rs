@@ -53,7 +53,9 @@
 //! guest` waits for the guest's start through its control port (F8H), SIGUSR1 turns sampling off and on;
 //! `--profile-objects=false` writes no answers to `NAME.objects` (what writing them costs).
 //! `--speculation-barriers` turns on the resident's page-walk barriers (refused without FEAT_SB; with FEAT_CSV3 they
-//! advertise RDCL_NO: `natemu::linux::Boot::speculation_barriers`).
+//! advertise RDCL_NO: `natemu::linux::Boot::speculation_barriers`). Not given, they are on where the host has FEAT_SB and
+//! FEAT_CSV3 and off elsewhere (`natemu::linux::Boot::speculation_barriers_by_default`; owner, December 2);
+//! `--set engine.speculation_barriers=false` turns them off.
 //!
 //! **Platform devices.** `machine.pvpanic` (default on; `--set machine.pvpanic=false` turns it off) adds the pvpanic device
 //! (`natemu::pvpanic`, `natemu::linux::Boot::pvpanic`): a guest kernel's panic ends the run with `Power(4)` (the
@@ -126,7 +128,7 @@ struct Cli {
     /// Feed standard input to COM1; Ctrl-A x cancels the run
     #[arg(long, env = "NATEMU_SERIAL_STDIN", value_parser = clap::builder::BoolishValueParser::new())]
     serial_stdin: bool,
-    /// The resident's page-walk speculation barriers (needs FEAT_SB)
+    /// The resident's page-walk speculation barriers (needs FEAT_SB; default: on where the host has FEAT_SB and FEAT_CSV3)
     #[arg(long, env = "NATEMU_SPECULATION_BARRIERS", value_parser = clap::builder::BoolishValueParser::new())]
     speculation_barriers: bool,
     /// Floating-point mode: fast (the default) or accurate (changes the generated code only on a host without FEAT_AFP)

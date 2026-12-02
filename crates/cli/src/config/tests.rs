@@ -129,7 +129,8 @@ fn legacy(cli: &Cli) -> Fields {
         cli.ram.unwrap_or(boot.ram),
     )
     .unwrap();
-    boot.speculation_barriers = cli.speculation_barriers;
+    // Not given: the host's default since December 2 (on with FEAT_SB and FEAT_CSV3), not the old `false`.
+    boot.speculation_barriers = cli.speculation_barriers || natemu::linux::Boot::speculation_barriers_by_default();
     boot.accurate_fp = cli.fp;
     boot.page_currency = cli.page_currency;
     boot.writable_on_read = cli.writable_on_read;

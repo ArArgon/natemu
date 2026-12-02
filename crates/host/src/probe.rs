@@ -189,6 +189,12 @@ fn machine(name: &str) -> Result<bool, String> {
 pub(crate) fn csv3() -> Result<bool, String> {
     machine("csv3")
 }
+/// Whether the speculation barriers are on by default (owner, December 2): this host has both FEAT_SB (the barriers' leaf
+/// instruction) and FEAT_CSV3 (so the barriers make RDCL_NO true and Linux skips PTI). A host lacking either, or whose
+/// ID registers cannot be read, runs without them and without an error.
+pub(crate) fn barriers_by_default() -> bool {
+    matches!((sb(), csv3()), (Ok(true), Ok(true)))
+}
 /// FEAT_SB (ID_AA64ISAR1_EL1[39:36]): the page-walk barriers' leaf instruction.
 pub(crate) fn sb() -> Result<bool, String> {
     machine("sb")

@@ -546,6 +546,11 @@ November 5: out of scope).
   at prepare; the resident's `paging::walk` reads it and picks, once per walk, the barrier-on (`walk_once::<_, true>`) or
   barrier-off (`walk_once::<_, false>`) monomorphisation of one source function (no two drifting code paths). With the
   switch on the host must have FEAT_SB (`Boot::prepare` refuses otherwise); off (the default) needs nothing.
+  **Default reversed (owner, December 2):** the `natemu` CLI turns the switch on where the host has FEAT_SB and FEAT_CSV3
+  (`Boot::speculation_barriers_by_default`), off elsewhere without an error; the coupling below is unchanged. Evidence:
+  a firmware boot of the Debian cloud image spent 42.1 s of systemd's userspace under PTI and 6.29 s with the barriers
+  (6.24 s with `mitigations=off`), debug-tier cases `fw-boot-analyze-natemu` and `-specbar-natemu`, Mac mini M4, runs
+  20261202-014126-fe8e and 20261202-014704-dc78 (OVMF plan U11).
 - **Honesty coupling.** RDCL_NO is advertised iff the switch is on and FEAT_CSV3 (host `set_cpu`): a guest never reads
   "not susceptible to Meltdown" without the barriers that make it true. With the default (off), RDCL_NO = 0 and Linux
   turns PTI on for a default command line — expected. All other confirmed bits are independent of the switch.

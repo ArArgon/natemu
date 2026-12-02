@@ -534,9 +534,11 @@ pub struct Boot {
     pub inline_gather: bool,
     /// Debug: admission's code-shape check on every object (`Compiler::shape`; the test driver's `boot-linux --code-shape`).
     pub code_shape: bool,
-    /// PCID plan P1 (owner, November 5): turn on the resident's page-walk speculation barriers. Off by default; on, the
-    /// host must have FEAT_SB (checked in [`Boot::prepare`]) and IA32_ARCH_CAPABILITIES advertises RDCL_NO when the host
-    /// also has FEAT_CSV3, so a default command line then boots with PTI off. `--speculation-barriers` / `NATEMU_SPECULATION_BARRIERS`.
+    /// PCID plan P1 (owner, November 5): turn on the resident's page-walk speculation barriers. Off in a `Boot` made by
+    /// [`Boot::new`]; the `natemu` CLI turns them on by default where [`Boot::speculation_barriers_by_default`] holds
+    /// (owner, December 2). On, the host must have FEAT_SB (checked in [`Boot::prepare`]) and IA32_ARCH_CAPABILITIES
+    /// advertises RDCL_NO when the host also has FEAT_CSV3, so a default command line then boots with PTI off.
+    /// `--speculation-barriers` / `engine.speculation_barriers`.
     pub speculation_barriers: bool,
     /// AFP accurate plan chunk 1: accurate floating-point mode (`Compiler::accurate_fp`; `--fp accurate` / `NATEMU_FP`). Default fast.
     pub accurate_fp: bool,
@@ -617,6 +619,11 @@ pub struct Boot {
 }
 
 impl Boot {
+    /// The CLI's default for [`Boot::speculation_barriers`] (owner, December 2): on where this host has FEAT_SB and
+    /// FEAT_CSV3, where the barriers make RDCL_NO true and the guest needs no PTI; off elsewhere, without an error.
+    pub fn speculation_barriers_by_default() -> bool {
+        crate::probe::barriers_by_default()
+    }
     pub fn new(runtime: impl Into<PathBuf>, fexc: impl Into<PathBuf>, kernel: Vec<u8>) -> Self {
         Self {
             runtime: runtime.into(),

@@ -66,7 +66,8 @@ pub struct Config {
     pub fp: bool,
     pub compile_cache: Option<PathBuf>, // a folder or the word `off`; None = the user cache folder
     pub compile_cache_mb: Option<u64>,
-    pub speculation_barriers: bool,
+    /// None: the host's default (`natemu::linux::Boot::speculation_barriers_by_default`); Some: set explicitly.
+    pub speculation_barriers: Option<bool>,
     pub kernel: Option<PathBuf>,
     /// The file has a `[boot.kernel]` table (its `image` may still come from `--kernel`).
     pub kernel_table: bool,
@@ -141,7 +142,7 @@ impl Config {
             fp: false,
             compile_cache: None,
             compile_cache_mb: None,
-            speculation_barriers: false,
+            speculation_barriers: None,
             kernel: None,
             kernel_table: false,
             firmware: None,
@@ -429,7 +430,7 @@ fn apply_file(cfg: &mut Config, f: FileConfig, base: &Path) -> Res<()> {
             }) // `off` is a word, not a path
             .or(cfg.compile_cache.take());
         cfg.compile_cache_mb = e.compile_cache_mb.or(cfg.compile_cache_mb);
-        cfg.speculation_barriers = e.speculation_barriers.unwrap_or(cfg.speculation_barriers);
+        cfg.speculation_barriers = e.speculation_barriers.or(cfg.speculation_barriers);
     }
     if let Some(b) = f.boot {
         let methods = usize::from(b.kernel.is_some()) + usize::from(b.firmware.is_some()) + usize::from(b.uefi.is_some());
@@ -664,7 +665,7 @@ fn apply_flags(
         cfg.serial_stdin = cli.serial_stdin;
     }
     if on("speculation_barriers", &["engine.speculation_barriers"]) {
-        cfg.speculation_barriers = cli.speculation_barriers;
+        cfg.speculation_barriers = Some(cli.speculation_barriers);
     }
     if on("fp", &["engine.fp"]) {
         cfg.fp = cli.fp;
@@ -956,7 +957,7 @@ fn set(cfg: &mut Config, arg: &str, seen: &mut BTreeSet<String>) -> Res<()> {
                     .map_err(|_| err(format!("bad count {text:?}")))?,
             )
         }
-        "engine.speculation_barriers" => cfg.speculation_barriers = boolish(text).map_err(err)?,
+        "engine.speculation_barriers" => cfg.speculation_barriers = Some(boolish(text).map_err(err)?),
         "boot.kernel.image" => cfg.kernel = Some(path()),
         "boot.kernel.initrd" => cfg.initrd = Some(path()),
         "boot.kernel.cmdline" => cfg.cmdline = text.to_string(), // a string stays a string: --set boot.kernel.cmdline=3
@@ -1224,7 +1225,9 @@ pub fn to_boot(
         cfg.compile_cache_mb,
         cfg.ram.unwrap_or(boot.ram),
     )?;
-    boot.speculation_barriers = cfg.speculation_barriers;
+    boot.speculation_barriers = cfg
+        .speculation_barriers
+        .unwrap_or_else(natemu::linux::Boot::speculation_barriers_by_default);
     boot.accurate_fp = cfg.fp;
     boot.page_currency = cfg.page_currency;
     boot.writable_on_read = cfg.writable_on_read;

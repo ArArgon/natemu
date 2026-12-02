@@ -390,9 +390,10 @@ notifications, which are capped at one per 50 ms.
 ## CPU vulnerability mitigations
 
 The numbers above use `mitigations=off`, except the Paper start and the KDE desktop, which keep the default kernel
-command line and turn PTI off with `--speculation-barriers`. On a default kernel command line natemu reports its virtual
-CPU as affected by Meltdown, so Linux turns on page table isolation (PTI). The cloud-image workload above, on the M4 with an earlier natemu build
-(November 13, 2026):
+command line and turn PTI off with `--speculation-barriers`. Without its speculation barriers natemu reports its virtual
+CPU as affected by Meltdown, so on a default kernel command line Linux turns on page table isolation (PTI). Since
+December 2 the barriers are on by default where the host has FEAT_SB and FEAT_CSV3 (the M4 that measures this page has both);
+the numbers on this page were measured before that, with the barriers off unless the case asked for them. The cloud-image workload above, on the M4 with an earlier natemu build (November 13, 2026):
 
 | Guest configuration | Time |
 | --- | ---: |
