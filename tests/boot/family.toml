@@ -320,12 +320,14 @@ argv = ["tests/boot/run_fw_boot.py", "--image", "cloud", "--backend", "natemu", 
 needs = { cores = 2, perf = true }
 
 # fw-installer: the Debian 13.7.0 netinst ISO as a read-only virtio disk (its hybrid image's EFI partition holds shim and GRUB):
-# GRUB's menu on COM1 and the installer kernel's first line, the kernel started from GRUB's command line with a serial console;
-# whether the installer finds its media on that disk (U10) goes to media.txt.
+# GRUB's menu on COM1, the installer's own "Install" entry edited for a serial console (not typed commands), and a pass only when
+# the installer's log shows it mounted the ISO and read its .disk/info. Campaign tier (owner, December 2: too expensive for the affected
+# tier or the gate): `tools/natemu-test run --tier campaign tests/boot -k fw-installer`.
 [[suite]]
 name = "fw-installer"
 kind = "judged"
 harness = "built_inputs.py:Runner"
+tier = "campaign"
 inputs = ["ovmf", "ovmf-24mhz", "debian-netinst"]
 params = { timeout = 1500 }
 
@@ -375,3 +377,22 @@ params = { timeout = 7800 }
 [suite.cases."fw-install-fedora-qemu"]
 argv = ["tests/boot/run_fw_install.py", "--distro", "fedora", "--out", "{out}"]
 needs = { cores = 2 }
+
+# fw-installer-fedora: Fedora 45 Server's DVD ISO (the S5a resource) as a read-only virtio disk: its stock menu entry ("Install Fedora 45"),
+# edited for a serial console and text mode; pass = Anaconda's installation source is the mounted media. Campaign tier like fw-installer.
+[[suite]]
+name = "fw-installer-fedora"
+kind = "judged"
+harness = "built_inputs.py:Runner"
+tier = "campaign"
+inputs = ["ovmf", "ovmf-24mhz", "fedora-server"]
+params = { timeout = 2400 }
+
+[suite.cases."fw-installer-fedora-qemu"]
+argv = ["tests/boot/run_fw_boot.py", "--image", "fedora", "--backend", "qemu", "--timeout", "2100", "--out", "{out}"]
+needs = { cores = 2 }
+
+[suite.cases."fw-installer-fedora-natemu"]
+argv = ["tests/boot/run_fw_boot.py", "--image", "fedora", "--backend", "natemu", "--timeout", "2100", "--fexc", "{fexc}", "--stub", "{natemu_stub}",
+        "--runtime", "{natemu_runtime}", "--out", "{out}"]
+needs = { cores = 1, perf = true }

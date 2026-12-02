@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """A distribution's own UEFI boot through OVMF, on COM1 (milestone P-B of docs/restructure/ovmf-plan.md; unknown U10).
 
-    tests/boot/run_fw_boot.py --image cloud|installer [--mode checks|login] --backend qemu --out DIR
-    tests/boot/run_fw_boot.py --image cloud|installer [--mode checks|login] --backend natemu --fexc FEXC --stub NATEMU
+    tests/boot/run_fw_boot.py --image cloud|installer|fedora [--mode checks|login] --backend qemu --out DIR
+    tests/boot/run_fw_boot.py --image cloud|installer|fedora [--mode checks|login] --backend natemu --fexc FEXC --stub NATEMU
                               --runtime RUNTIME [--vcpus N] [--reboot] --out DIR
 
 The firmware is OVMF.fd, variables in RAM (tests/boot/built_inputs.py): QEMU's the stock build (NATEMU_INPUT_OVMF), natemu's
@@ -17,11 +17,14 @@ disk, the only boot device (no CD-ROM device: natemu has none), with 2 GiB and n
   The image's first boot would stop at systemd-firstboot's questions, so in both modes its four answers are first written
   into /etc/credstore of the copy, as tools/bench/fwboot.py does.
 - installer: the Debian 13.7.0 netinst ISO (NATEMU_INPUT_DEBIAN_NETINST) as a READ-ONLY disk (GRUB's menu comes from the hybrid
-  image's EFI partition). Its menu has no serial console, so the run drives GRUB as a user at a serial terminal would: `c` at the
-  menu for GRUB's command line, then `linux /install.amd/vmlinuz console=ttyS0,115200n8 ---`, `initrd /install.amd/initrd.gz`
-  and `boot`. Pass: GRUB's menu on COM1 and the installer kernel's first line ("Linux version"). Whether the installer then finds
-  its media on that disk (U10) is recorded in DIR/media.txt, not judged: the run goes on for `--settle` seconds after the first
-  kernel line and keeps what the installer printed.
+  image's EFI partition). The run picks the installer's own stock entry, as a user at a serial terminal would: Down to "Install" (the
+  text installer), `e`, three Downs to the entry's `linux` line, Ctrl-E, ` console=ttyS0,115200n8 loglevel=7` appended (the entry has
+  no serial console and `quiet`), Ctrl-X. It answers the first three dialogs (Enter), switches the installer's terminal to its shell
+  (Ctrl-A 2) and reads the installer's own syslog. Pass: GRUB, the kernel's first line, and the installer's log saying cdrom-detect
+  mounted an iso9660 medium and read its .disk/info (`Detected CD 'Debian GNU/Linux 13.7.0 ...'`, --expect-media). Its "no media"
+  dialogs fail. A kernel-only transcript fails. --no-iso (qemu) starts without the ISO and --expect-media 13.8.0 expects a wrong
+  release: the demonstrations that the verdict can fail.
+- fedora: the Fedora 45 Server DVD (NATEMU_INPUT_FEDORA_SERVER), same disk arrangement; see drive_fedora.
 Backends: qemu, the pinned QEMU 11.1.2 (NATEMU_QEMU_SYSTEM) under TCG, machine `pc`, -bios OVMF.fd, the control for what a real
 firmware does on the same inputs; natemu, the UEFI boot (`[boot.uefi]`, a config file written to DIR) with the same disk
 as a virtio-PCI disk.
@@ -40,7 +43,7 @@ RAM_MIB = 2048
 ANSI = re.compile(r'\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[()][A-B0-2]|\x1b[=>78cM]')
 # GRUB's own words on a serial line: its menu header, its prompt, the lines it prints before it starts the kernel.
 FIRMWARE_RE = r'BdsDxe: (?:loading|starting) Boot'      # OVMF's boot manager on COM1 (its SEC/PEI/DXE debug lines go to port 402H, not here)
-GRUB_RE = r'GNU GRUB\s+version|Loading Linux |Loading initial ramdisk|grub> '
+GRUB_RE = r'GRUB\s+version|Loading Linux |Loading initial ramdisk|grub> '
 KERNEL_RE = r'Linux version \d'
 LOGIN_RE = r'login: '
 # The installer's first words (debian-installer's newt screens and its initramfs's own lines).
@@ -93,6 +96,7 @@ def judge(image: str, text: str, login: str = LOGIN_RE, mode: str = 'login') -> 
     if not grub: d.append('no GRUB output on COM1 (GNU GRUB version, Loading Linux, Loading initial ramdisk, grub> )')
     if not kernel: d.append(f'no kernel line on COM1 ({KERNEL_RE!r})')
     elif grub and kernel.start() < grub.start(): d.append('the kernel started before any GRUB output')
+    if image != 'cloud' and (panic := re.search(PANIC_RE, text)): d.append(f'the kernel panicked: {panic[0][:200]!r}')
     if image == 'cloud':
         after = text[kernel.end():] if kernel else ''
         if (panic := re.search(PANIC_RE, after)): d.append(f'the kernel panicked: {panic[0][:200]!r}')
@@ -234,8 +238,8 @@ def qemu_cmd(args, ovmf: pathlib.Path, disk: pathlib.Path, readonly: bool) -> li
     if not q: raise SystemExit('NATEMU_QEMU_SYSTEM is not set: the framework gives the pinned QEMU build')
     return [q, '-accel', 'tcg,thread=multi', '-cpu', 'max,-pcid,-smap', '-smp', str(args.vcpus), '-m', str(RAM_MIB), '-machine', 'pc',
             '-display', 'none', '-nodefaults', '-monitor', 'none', '-serial', 'stdio', '-no-reboot', '-bios', str(ovmf),
-            '-drive', f'file={disk},format=raw,if=none,id=d,cache=writeback,aio=threads' + (',readonly=on' if readonly else ''),
-            '-device', 'virtio-blk-pci,drive=d']
+            *([] if args.no_iso else ['-drive', f'file={disk},format=raw,if=none,id=d,cache=writeback,aio=threads' + (',readonly=on,file.locking=off' if readonly else ''),   # a shared ISO: other runs hold it open too
+            '-device', 'virtio-blk-pci,drive=d'])]
 
 
 def natemu_cmd(args, ovmf: pathlib.Path, disk: pathlib.Path, readonly: bool, work: pathlib.Path) -> list:
@@ -285,17 +289,86 @@ def judge_reboot(text: str, fields: dict, rc, killed: bool, stderr: str) -> list
     return d
 
 
+CTRL_X, CTRL_E, DOWN, UP = '\x18', '\x05', '\x1b[B', '\x1b[A'
+
+
 def drive_installer(s: Session, args) -> None:
-    """GRUB's menu on COM1, then its command line: the way a user starts a kernel with a serial console from the menu
-    without editing an entry (the entry's own line has none)."""
-    if not s.expect(r'GNU GRUB\s+version', args.grub_timeout): return
+    """GRUB's menu on COM1, then the installer's own stock entry, edited for a serial console: Down to "Install" (the text
+    installer; the first entry is "Graphical install"), `e` for GRUB's editor, three Downs to the entry's `linux` line (the editor shows `setparams`, an empty line, `set background_color`, `linux`), Ctrl-E (end of
+    line) and the console and log level appended, Ctrl-X to boot it. Nothing is typed into GRUB's command line."""
+    if not s.expect(r'GRUB\s+version', args.grub_timeout): return
     s.mark('GRUB menu seen')
-    s.send('c', 1.5)
-    if not s.expect(r'grub> ', 30): s.mark('no grub> prompt after c'); return
-    for line, wait in (('linux /install.amd/vmlinuz console=ttyS0,115200n8 ---', 30), ('initrd /install.amd/initrd.gz', 60)):
-        s.send(line + '\r', 0.5)
-        if not s.expect(r'grub> ', wait): s.mark(f'no grub> prompt after {line!r}'); return
-    s.send('boot\r', 0.5)
+    s.send(DOWN, 0.5); s.send('e', 1.5)
+    if not s.expect(r'set background_color=black', 30): s.mark('no entry editor after e'); return
+    s.send(DOWN * 3, 0.5); s.send(CTRL_E, 0.5); s.send(' console=ttyS0,115200n8 loglevel=7', 1.0)
+    if not s.expect(r'vmlinuz[^\n]*loglevel=7', 10): s.mark('the appended console is not on the linux line'); s.send('\x1b'); return
+    s.send(CTRL_X, 0.5)
+
+
+# What the installer's own log says about the media it mounted: cdrom-detect's "CD-ROM mount succeeded" and the name it read from the
+# ISO's .disk/info ("Detected CD '<.disk/info>'"). The installer's second screen window is a shell; the run greps syslog there and
+# prefixes the lines, so the typed command (which has no such prefix followed by those words) never matches.
+MEDIA_CMD = ("grep -o 'CD-ROM mount succeeded: device=[^ ]* fstype=[a-z0-9]*' /var/log/syslog | sed 's/^/MOUNT-OK: /'; "
+             "grep -o \"Detected CD 'Debian GNU/Linux [0-9.]*\" /var/log/syslog | sed 's/^/INFO-READ: /'; echo MEDIA-END-$((40+2))")
+
+
+def read_media_evidence(s: Session, args, seconds: float = 300) -> None:
+    """Switch the installer's terminal to its shell (Ctrl-A 2, Enter) and print the media lines of its syslog, again every 10 s
+    until both lines are there or `seconds` pass (the installer mounts its media some time after its first dialogs)."""
+    # natemu's serial input has QEMU's multiplexer escapes: one Ctrl-A is taken (Ctrl-A x cancels), Ctrl-A Ctrl-A passes one on
+    s.send('\x01' * (2 if args.backend == 'natemu' else 1), 0.3); s.send('2', 2.0); s.send('\r', 2.0)
+    end = time.time() + seconds
+    while True:
+        start = len(s.text())
+        s.send(MEDIA_CMD + '\r', 1.0)
+        s.expect(r'MEDIA-END-42', 30)
+        if len(re.findall(r'^(?:MOUNT-OK|INFO-READ): ', s.text()[start:], re.M)) >= 2 or time.time() > end or s.p.poll() is not None: break
+        s.settle(10)
+    s.mark('media evidence read')
+
+
+def judge_media(text: str, expect_media: str) -> list:
+    """Debian: the installer mounted the ISO (cdrom-detect's success line) and read its .disk/info (the media name it logged is the
+    expected release); its error dialogs for missing media fail the case."""
+    d = []
+    if not re.search(r'^MOUNT-OK: CD-ROM mount succeeded: device=\S+ fstype=iso9660', text, re.M): d.append('the installer did not log a successful mount of the ISO (cdrom-detect)')
+    if not re.search(rf"^INFO-READ: Detected CD 'Debian GNU/Linux {re.escape(expect_media)}", text, re.M): d.append(f"the installer did not log the media name read from .disk/info ('Debian GNU/Linux {expect_media}')")
+    if m := re.findall(MEDIA_MISSING, text): d.append(f'the installer reports missing media: {sorted(set(m))}')
+    return d
+
+
+def drive_fedora(s: Session, args, end: float) -> None:
+    """GRUB's menu on COM1, then Fedora's own first entry "Install Fedora 45" (the menu's default is the second, "Test this media"):
+    Up, `e`, two Downs to the entry's `linux` line (the editor shows `setparams`, an empty line, `linux`), Ctrl-E, ` console=ttyS0,115200n8
+    loglevel=7 inst.text` appended (Anaconda's text interface on the console; under QEMU also `no_timer_check`: on the M3 Fedora's 7.2 kernel panicked with "IO-APIC + timer doesn't work" under TCG without it), Ctrl-X. Then waits for Anaconda's hub on the console."""
+    if not s.expect(r'GRUB\s+version', args.grub_timeout): return
+    s.mark('GRUB menu seen')
+    s.send(UP, 0.5); s.send('e', 1.5)
+    if not s.expect(r'inst\.stage2=', 30): s.mark('no entry editor after e'); return
+    s.send(DOWN * 2, 0.5); s.send(CTRL_E, 0.5); s.send(' console=ttyS0,115200n8 loglevel=7' + (' no_timer_check' if args.backend == 'qemu' else '') + ' inst.text', 1.0)
+    if not s.expect(r'vmlinuz[^\n]*inst\.text', 10): s.mark('the appended console is not on the linux line'); s.send('\x1b'); return
+    s.send(CTRL_X, 0.5)
+    if s.expect(KERNEL_RE, max(1, end - time.time())): s.mark('kernel line seen')
+    if not s.expect(FEDORA_HUB, max(1, end - time.time())): return
+    s.mark('anaconda hub seen')
+    # the hub shows "(Setting up installation source...)" until Anaconda has looked at its media; 'r' redraws it
+    stop = time.time() + args.settle_hub
+    while time.time() < stop and s.p.poll() is None:
+        s.settle(20); s.send('r\r', 1.0)
+        if re.search(r'\[x\] Installation source', s.text()[-3000:]): break
+    s.settle(5)
+
+
+# Anaconda's text hub lists its spokes with their state once the source is set up ("Installation source" with "(Auto-detected source)").
+FEDORA_HUB = r'Installation [Ss]ource'
+
+
+def judge_fedora(text: str, want: str) -> list:
+    d = []
+    # the hub's item 3, set up (`[x]`), with its state on the next line: with no network, the only source Anaconda can auto-detect is the media
+    if not re.search(rf'\[x\] Installation source[^\n]*\n[^\n]*\({re.escape(want)}\)', text): d.append(f"Anaconda's hub does not show item 3 (Installation source) set up as '({want})'")
+    if m := re.findall(r'dracut-initqueue timeout|does not exist|Dropping to debug shell|No installation source|failed to mount', text): d.append(f'the installer reports a missing source: {sorted(set(m))}')
+    return d
 
 
 TITLE = re.compile(r'\[!!?\] ([^\n]{3,60}?)\s*(?:\(0t|$|\x1b)', re.M)
@@ -320,7 +393,7 @@ def answer_dialogs(s: Session, seconds: float, limit: int = 8) -> list:
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--image', choices=('cloud', 'installer'), required=True)
+    ap.add_argument('--image', choices=('cloud', 'installer', 'fedora'), required=True)
     ap.add_argument('--backend', choices=('qemu', 'natemu'), required=True)
     ap.add_argument('--vcpus', type=int, default=1)
     ap.add_argument('--fexc'); ap.add_argument('--stub'); ap.add_argument('--runtime')
@@ -330,6 +403,9 @@ def main():
                          'checks typed at the root shell')
     ap.add_argument('--login-marker', default=LOGIN_RE, help='the regular expression of the login prompt (cloud)')
     ap.add_argument('--expect-vendor', help='cloud: the SMBIOS system vendor the guest must read [default: the backend\'s: QEMU, natemu]')
+    ap.add_argument('--expect-media', default=None, help='installer (default 13.7.0) or fedora (default "Auto-detected source"): the release the installer must log from the ISO\'s .disk/info (a wrong value shows the check fails)')
+    ap.add_argument('--settle-hub', type=int, default=600, help='fedora: seconds the run waits, after the hub appears, for the installation source to be set up')
+    ap.add_argument('--no-iso', action='store_true', help='qemu, installer: start without the ISO (shows the check fails)')
     ap.add_argument('--timeout', type=int, default=420, help='seconds for the whole run')
     ap.add_argument('--grub-timeout', type=int, default=420, help='installer: seconds to GRUB\'s menu')
     ap.add_argument('--settle', type=int, default=300, help='installer: seconds the run goes on after the kernel\'s first line')
@@ -349,9 +425,11 @@ def main():
         disk.chmod(0o644)
         fwboot.seed_first_boot(disk, work)      # systemd-firstboot's four answers into /etc/credstore, untimed: else no login prompt
         if args.mode == 'checks': seed_checks(disk, work)
+    elif args.image == 'fedora':
+        disk = pathlib.Path(os.environ['NATEMU_INPUT_FEDORA_SERVER']) / 'server-dvd.iso'
     else:
         disk = pathlib.Path(os.environ['NATEMU_INPUT_DEBIAN_NETINST']) / 'netinst.iso'
-    readonly = args.image == 'installer'
+    readonly = args.image != 'cloud'
     cmd = qemu_cmd(args, ovmf, disk, readonly) if args.backend == 'qemu' else natemu_cmd(args, ovmf, disk, readonly, work)
     (work / 'command.txt').write_text(' '.join(str(c) for c in cmd) + '\n')
     print('run:', ' '.join(str(c) for c in cmd), flush=True)
@@ -370,16 +448,20 @@ def main():
                     s.mark('login wait ended' + ('' if got else ' (no login prompt, or a kernel panic)'))
                     if got: guest_checks(s)
                     if got and args.reboot: reboot_and_check(s, args, end)
+        elif args.image == 'fedora':
+            drive_fedora(s, args, end)
         else:
             drive_installer(s, args)
             if s.expect(KERNEL_RE, max(1, end - time.time())):
                 s.mark('kernel line seen')
                 dialogs = answer_dialogs(s, min(args.settle, max(1, end - time.time())))
-                s.settle(20)
+                read_media_evidence(s, args)
     finally:
         rc = s.close()
     text = s.text()
     diffs = judge(args.image, text, args.login_marker, args.mode)
+    if args.image == 'installer': diffs += judge_media(text, args.expect_media or '13.7.0')
+    if args.image == 'fedora': diffs += judge_fedora(text, args.expect_media or 'Auto-detected source')
     if args.image == 'cloud':
         f = guest_fields(text); (work / 'guest.json').write_text(json.dumps(f, indent=1) + '\n'); print('guest:', f, flush=True)
         if not any(w in ''.join(diffs) for w in ('login prompt', 'result line')):
@@ -390,13 +472,14 @@ def main():
     if diffs and not s.killed and not powered_off:       # the VM ended by itself: its own words come first (natemu's refusal, QEMU's error)
         diffs.insert(0, f'the VM exited with status {rc}: ' + ' | '.join(lines[-4:])[:700])
     elif diffs and lines: diffs.append('stderr: ' + ' | '.join(lines[-4:])[:400])
+    if args.image == 'fedora': (work / 'media.txt').write_text('\n'.join(l for l in text.splitlines() if l.strip())[-8000:] + '\n')
     if args.image == 'installer':
         (work / 'dialogs.txt').write_text('\n'.join(dialogs) + '\n')
         found, missing = (re.findall(p, text) for p in (MEDIA_FOUND, MEDIA_MISSING))
         tail = '\n'.join(l for l in text.splitlines() if l.strip())[-6000:]
         (work / 'media.txt').write_text(f'media-found-words: {sorted(set(found))}\nmedia-missing-words: {sorted(set(missing))}\n--- COM1 tail\n{tail}\n')
         print(f'installer media: found-words {sorted(set(found))} missing-words {sorted(set(missing))}', flush=True)
-    name = f'fw-{"debian" if args.image == "cloud" else "installer"}{"-reboot" if args.reboot else ""}-{args.backend}' + (f'-{args.vcpus}' if args.image == 'cloud' else '')
+    name = f'fw-{ {"cloud": "debian", "installer": "installer", "fedora": "installer-fedora"}[args.image] }{"-reboot" if args.reboot else ""}-{args.backend}' + (f'-{args.vcpus}' if args.image == 'cloud' else '')
     print(f"{name}: {'pass' if not diffs else 'FAIL ' + '; '.join(diffs)}", flush=True)
     (work / 'results.json').write_text(json.dumps({'results': [{'name': name, 'outcome': 'fail' if diffs else 'match', 'diffs': diffs}]}, indent=1) + '\n')
     return 1 if diffs else 0
