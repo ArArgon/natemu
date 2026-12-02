@@ -72,10 +72,6 @@ impl GuestRam {
         self.count += 1;
         self
     }
-    /// Each region's guest-physical start and size, in the order they were added.
-    pub fn regions(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.regions[..self.count].iter().map(|&[base, size, _]| (base, size))
-    }
     /// Resident pointer to `bytes` in-bounds bytes at `gpa`.
     pub fn range(&self, gpa: u64, bytes: u64) -> Option<*mut u8> {
         self.regions[..self.count]

@@ -750,6 +750,7 @@ fn run(launch: &mut Launch, starts: u32) -> natemu::Result<Stop> {
         natemu::boot::firmware::Firmware { image, start: cfg.firmware_start }
     });
     boot.restarted = starts > 0;
+    let ram_bytes = boot.ram;
     boot.serial = Some(match &launch.serial {
         Some(file) => Box::new(file.try_clone().map_err(|e| format!("--serial: {e}"))?),
         None => Box::new(std::io::stdout()),
@@ -820,7 +821,8 @@ fn run(launch: &mut Launch, starts: u32) -> natemu::Result<Stop> {
     if let Some(nvram) = &mut launch.nvram {
         // SAFETY: used only here, while `prepared` (which owns the backing) is alive, and after its run returned.
         let ram = unsafe { prepared.guest() };
-        let ranges: Vec<(u64, u64)> = ram.regions().collect();
+        // Where RAM can be: below 4 GiB, and above it as much as the machine has (holes read as not RAM).
+        let ranges = [(0, 1 << 32), (1 << 32, ram_bytes)];
         eprintln!("{}", nvram.save_from(&ranges, |gpa, out| ram.copy_out(gpa, out)));
     }
     if let Some(server) = control {
