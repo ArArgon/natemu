@@ -122,7 +122,7 @@ fn table(signature: &[u8; 4], revision: u8, body: &[u8]) -> Vec<u8> {
     t[9] = checksum(&t);
     t
 }
-/// Generic Address Structure (5.2.3.2): address space 1 = system I/O; access size 0 = undefined (legacy), 1 = byte.
+/// Generic Address Structure (5.2.3.2): address space 1 = system I/O; access size 0 = undefined (legacy), 1 = byte, 2 = word, 3 = dword.
 fn gas(bits: u8, access: u8, port: u16) -> [u8; 12] {
     let mut g = [0u8; 12];
     (g[0], g[1], g[2], g[3]) = (1, bits, 0, access);
@@ -131,8 +131,13 @@ fn gas(bits: u8, access: u8, port: u16) -> [u8; 12] {
 }
 
 /// The FADT (5.2.9, revision 6, minor 5: 276 bytes): not hardware-reduced (the PM1/PM timer registers of L4b exist).
-/// `ps2`: the board has the 8042 ([`Board::ps2`]).
-fn fadt(facs: u64, dsdt: u64, ps2: bool) -> Vec<u8> {
+/// `ps2`: the board has the 8042 ([`Board::ps2`]). `firmware`: a firmware boot, whose X_PM1a_EVT_BLK and X_PM1a_CNT_BLK give word
+/// access and X_PM_TMR_BLK dword access (5.2.3.2), the widths of the registers themselves (the PM1 status, enable and control
+/// registers are 16 bits, the PM timer 32): with the undefined size (0) Windows' HAL stopped with bugcheck 0x5C
+/// (HAL_INITIALIZATION_FAILED) in the exp-winpe experiment (December 2, 2026). (QEMU 11.1.2 leaves the size 0 in its revision-3
+/// FADT, hw/i386/acpi-build.c; its `pc` machine's is revision 1, without X_ registers.) Linux boots and powers off through these
+/// registers as before (`fw-debian-natemu` checks them), and a kernel boot's tables stay as they were.
+fn fadt(facs: u64, dsdt: u64, ps2: bool, firmware: bool) -> Vec<u8> {
     let mut f = vec![0u8; 276 - HEADER];
     let mut at = |o: usize, v: &[u8]| put(&mut f, o - HEADER, v);
     at(36, &(facs as u32).to_le_bytes()); // FIRMWARE_CTRL (X_FIRMWARE_CTRL stays 0: "must be zero" when this is used)
@@ -166,9 +171,10 @@ fn fadt(facs: u64, dsdt: u64, ps2: bool) -> Vec<u8> {
     at(128, &[RESET_VALUE]);
     at(131, &[5]); // FADT minor version
     at(140, &dsdt.to_le_bytes());
-    at(148, &gas(8 * PM1_EVT_LEN, 0, PM1A_EVT));
-    at(172, &gas(8 * PM1_CNT_LEN, 0, PM1A_CNT));
-    at(208, &gas(8 * PM_TMR_LEN, 0, PM_TMR));
+    let (word, dword) = if firmware { (2, 3) } else { (0, 0) };
+    at(148, &gas(8 * PM1_EVT_LEN, word, PM1A_EVT));
+    at(172, &gas(8 * PM1_CNT_LEN, word, PM1A_CNT));
+    at(208, &gas(8 * PM_TMR_LEN, dword, PM_TMR));
     table(b"FACP", 6, &f)
 }
 
@@ -602,7 +608,7 @@ fn build_in(
     let mut blobs = vec![
         (rsdp, r),
         (xsdt, table(b"XSDT", 1, &xsdt_body)),
-        (fadt_at, fadt(facs_at, dsdt_at, board.ps2)),
+        (fadt_at, fadt(facs_at, dsdt_at, board.ps2, firmware)),
         (facs_at, facs()),
         (dsdt_at, dsdt),
         (madt_at, madt),
@@ -1014,9 +1020,16 @@ mod tests {
         let same = build_firmware(4, Some(root(Window::KERNEL)), board).blobs;
         for ((_, a), (_, b)) in same.iter().zip(&kernel.blobs) {
             // the DSDT's content and the XSDT's pointer to the MADT, which sits further on
-            let moved = [&b"DSDT"[..], b"XSDT"].contains(&&a[..4]);
+            let moved = [&b"DSDT"[..], b"XSDT", b"FACP"].contains(&&a[..4]);
             assert_eq!(a == b, !moved, "{}", String::from_utf8_lossy(&a[..4]));
         }
+        // the FADT differs in the access sizes of X_PM1a_EVT_BLK, X_PM1a_CNT_BLK and X_PM_TMR_BLK only (word, word, dword), which
+        // Windows' HAL requires (bugcheck 0x5C otherwise), and the checksum
+        let fadt = |t: &[(u64, Vec<u8>)]| t.iter().find(|(_, b)| &b[..4] == b"FACP").unwrap().1.clone();
+        let (f, k) = (fadt(&same), fadt(&kernel.blobs));
+        let diff: Vec<usize> = (0..f.len()).filter(|&i| f[i] != k[i]).collect();
+        assert_eq!(diff, [9, 148 + 3, 172 + 3, 208 + 3], "FADT bytes that differ (checksum, then the three GAS access sizes)");
+        assert_eq!((f[151], f[175], f[211]), (2, 2, 3));
     }
 
     /// The two WordIO descriptors of a firmware boot (ResourceProducer, MinFixed, MaxFixed, PosDecode, EntireRange):
