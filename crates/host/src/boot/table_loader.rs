@@ -245,15 +245,16 @@ mod tests {
     use crate::fw_cfg::{self, FwCfg};
     use std::collections::{BTreeMap, BTreeSet};
 
-    const WINDOW: (u32, u32) = (0xC000_0000, 0xFC00_0000);
-
     fn tables(vcpus: usize, pci: bool, board: Board) -> Tables {
         let functions = [(2u8, 10u32), (3, 11)];
+        // OVMF's window at 3 GiB of low RAM: C0000000H-FBFFFFFFH.
+        let window = crate::pci::platform::Window::firmware(3 << 30, crate::pci::platform::Window::PC_TOP).unwrap();
         let root = RootBridge {
             functions: &functions,
             io_window: false,
+            window,
         };
-        acpi::build_firmware(vcpus, pci.then_some(root), WINDOW, board)
+        acpi::build_firmware(vcpus, pci.then_some(root), board)
     }
 
     fn u32_at(b: &[u8], o: usize) -> u32 {

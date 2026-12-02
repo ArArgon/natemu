@@ -1,14 +1,14 @@
 //! Launch-time BAR placement: the addresses a firmware would assign (natemu boots without one), chosen once before the
 //! registry freezes. Pure, so the rule is pinned by unit tests.
 //!
-//! - Memory: function 0's memory BAR0 of at most 64 KiB keeps [`platform::bar`] (the 64 KiB stride over the window's
-//!   first 2 MiB), so virtio layouts do not move. Every other memory BAR goes from [`platform::WINDOW`]`.0 + 2 MiB`
-//!   upward, naturally aligned, largest first; 32- and 64-bit memory BARs share the 32-bit window (a 64-bit BAR below
+//! - Memory, in the bus's window ([`Window`], a value per boot): function 0's memory BAR0 of at most 64 KiB keeps
+//!   [`Window::bar`] (the 64 KiB stride over the window's first 2 MiB), so virtio layouts do not move. Every other memory
+//!   BAR goes from the window's start + 2 MiB upward, naturally aligned, largest first; 32- and 64-bit memory BARs share the 32-bit window (a 64-bit BAR below
 //!   4 GiB is legal, PCI 3.0 6.2.5.1).
 //! - I/O: [`platform::IO_WINDOW`], naturally aligned, largest first.
 //!
 //! Ties (equal lengths) go lowest (slot, function, BAR) first. A BAR that does not fit is a launch error naming it.
-use super::{BARS, BarKind, FUNCTIONS, SLOTS, platform};
+use super::{BARS, BarKind, FUNCTIONS, SLOTS, platform, platform::Window};
 
 /// One launch-time BAR request: BAR `bar` of function `slot`.`function`, `len` bytes (a power of two, memory at least
 /// 16, I/O at least 4: PCI 3.0 6.2.5.1).
@@ -27,13 +27,14 @@ pub struct Placed {
     pub base: u64,
 }
 
-/// The stride region [`platform::bar`] covers: slots 0-31 at 64 KiB each.
+/// The stride region [`Window::bar`] covers: slots 0-31 at 64 KiB each.
 const STRIDE_REGION: u64 = 0x20_0000;
 /// The largest BAR0 that keeps its slot's stride address.
 const STRIDE: u64 = 0x1_0000;
 
-/// Bases for `requests`, in their order; `Err` naming the first BAR that is malformed or does not fit.
-pub fn place(requests: &[Request]) -> crate::Result<Vec<Placed>> {
+/// Bases for `requests` in the memory window `window` and the I/O window, in their order; `Err` naming the first BAR that
+/// is malformed or does not fit.
+pub fn place(requests: &[Request], window: Window) -> crate::Result<Vec<Placed>> {
     for r in requests {
         let min = if r.kind == BarKind::Io { 4 } else { 16 };
         let last = usize::from(r.bar) + usize::from(r.kind == BarKind::Mem64);
@@ -49,12 +50,12 @@ pub fn place(requests: &[Request]) -> crate::Result<Vec<Placed>> {
         .iter()
         .map(|r| {
             (r.kind != BarKind::Io && r.function == 0 && r.bar == 0 && r.len <= STRIDE)
-                .then(|| u64::from(platform::bar(r.slot)))
+                .then(|| u64::from(window.bar(r.slot)))
         })
         .collect();
     let memory = (
-        u64::from(platform::WINDOW.0) + STRIDE_REGION,
-        u64::from(platform::WINDOW.1),
+        u64::from(window.start) + STRIDE_REGION,
+        u64::from(window.end),
     );
     let io = (
         u64::from(platform::IO_WINDOW.0),
@@ -70,8 +71,9 @@ pub fn place(requests: &[Request]) -> crate::Result<Vec<Placed>> {
         });
         // Upward, largest first: after the first BAR, every later (smaller, power-of-two) BAR is aligned where the last
         // ended, so they follow without gaps. The first is aligned up from the window's start, which for memory
-        // (WINDOW.0 + 2 MiB) is only 2 MiB aligned: a larger first BAR leaves a hole below it that nothing fills (one
-        // 128 MiB BAR lands at E8000000H). Accepted: today's BARs are small (at most 64 KiB), so no hole arises.
+        // (start + 2 MiB) is only 2 MiB aligned: a larger first BAR leaves a hole below it that nothing fills (one
+        // 128 MiB BAR lands at E8000000H in the kernel window). Accepted: a direct kernel boot's BARs are small apart
+        // from the display's framebuffer, and a firmware assigns its own.
         let mut next = window.0;
         for i in order {
             let r = &requests[i];
@@ -120,18 +122,24 @@ mod tests {
         }
     }
     fn bases(requests: &[Request]) -> Vec<u64> {
-        place(requests).unwrap().iter().map(|p| p.base).collect()
+        place(requests, K).unwrap().iter().map(|p| p.base).collect()
     }
-    const W: u64 = platform::WINDOW.0 as u64;
-    /// No two placed BARs of one space overlap, and each is naturally aligned inside its window.
+    /// A direct kernel boot's window.
+    const K: Window = Window::KERNEL;
+    const W: u64 = K.start as u64;
+    /// No two placed BARs of one space overlap, and each is naturally aligned inside its window (memory: `K`).
     fn check(placed: &[Placed]) {
+        check_in(placed, K)
+    }
+    /// [`check`] in memory window `window`.
+    fn check_in(placed: &[Placed], window: Window) {
         for (i, a) in placed.iter().enumerate() {
             let (r, b) = (a.request, a.base);
             assert_eq!(b % r.len, 0, "{r:?} at {b:#x}: aligned");
             let (lo, hi) = if r.kind == BarKind::Io {
                 (0xc000, 0x1_0000)
             } else {
-                (W, u64::from(platform::WINDOW.1))
+                (u64::from(window.start), u64::from(window.end))
             };
             assert!(b >= lo && b + r.len <= hi, "{r:?} at {b:#x}: inside");
             for c in &placed[i + 1..] {
@@ -176,7 +184,7 @@ mod tests {
             req(3, 1, 2, BarKind::Mem64, 0x40_0000),
             req(3, 1, 0, BarKind::Mem32, 16),
         ];
-        let placed = place(&r).unwrap();
+        let placed = place(&r, K).unwrap();
         check(&placed);
         assert_eq!(placed[0].base, W + 0x3_0000, "the stride");
         assert_eq!(placed[2].base, W + 0x40_0000);
@@ -196,7 +204,7 @@ mod tests {
             req(2, 0, 1, BarKind::Mem32, 0x1_0000),
             req(2, 0, 0, BarKind::Io, 0x100),
         ];
-        let placed = place(&r).unwrap();
+        let placed = place(&r, K).unwrap();
         check(&placed);
         let up = W + 0x20_0000;
         // 128 KiB (02.0 BAR3 before 02.1 BAR1), 64 KiB, 256 bytes, 16 bytes; gap-free
@@ -215,7 +223,7 @@ mod tests {
             req(5, 0, 0, BarKind::Io, 4),
             req(6, 0, 4, BarKind::Io, 0x2000),
         ];
-        let placed = place(&r).unwrap();
+        let placed = place(&r, K).unwrap();
         check(&placed);
         assert_eq!(
             placed.iter().map(|p| p.base).collect::<Vec<_>>(),
@@ -235,7 +243,7 @@ mod tests {
             req(3, 0, 2, BarKind::Mem64, 0x800_0000),
             req(3, 2, 4, BarKind::Mem32, 0x800_0000),
         ];
-        let e = place(&r).unwrap_err();
+        let e = place(&r, K).unwrap_err();
         assert!(e.contains("PCI 03.2 BAR4"), "{e}");
         assert!(e.contains("memory window E0200000H-EFFFFFFFH"), "{e}");
         // I/O: 16 KiB, then one more port range
@@ -243,7 +251,7 @@ mod tests {
             req(7, 0, 0, BarKind::Io, 0x4000),
             req(7, 1, 3, BarKind::Io, 4),
         ];
-        let e = place(&r).unwrap_err();
+        let e = place(&r, K).unwrap_err();
         assert!(e.contains("PCI 07.1 BAR3") && e.contains("I/O window C000H-FFFFH"), "{e}");
         // malformed requests are named too
         for (bad, what) in [
@@ -254,12 +262,12 @@ mod tests {
             (req(2, 0, 6, BarKind::Mem32, 0x1000), "BAR6"),
             (req(2, 8, 0, BarKind::Mem32, 0x1000), "function 8"),
         ] {
-            let e = place(&[bad]).unwrap_err();
+            let e = place(&[bad], K).unwrap_err();
             let named = format!("PCI 02.{} BAR{}", bad.function, bad.bar);
             assert!(e.contains(&named), "{what}: {e}");
         }
         // a length no window holds fails without overflow
-        let e = place(&[req(2, 0, 1, BarKind::Mem64, 1 << 63)]).unwrap_err();
+        let e = place(&[req(2, 0, 1, BarKind::Mem64, 1 << 63)], K).unwrap_err();
         assert!(e.contains("PCI 02.0 BAR1"), "{e}");
     }
 }

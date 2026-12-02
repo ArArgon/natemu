@@ -28,19 +28,81 @@ use std::sync::{
 pub type Table = Arc<dyn std::ops::Deref<Target = MappedRegions> + Send + Sync>;
 
 pub mod platform {
-    /// The 32-bit memory window the bus forwards, `[start, end)`: natemu's choice, and the window the ACPI root
-    /// bridge's `_CRS` declares (`\_SB.PCI0`, ACPI 6.5 6.4.3.5). The registry is frozen at launch, so the bus
-    /// registers all of it as one range and decodes BARs itself; a BAR outside it never decodes, as the root bridge
-    /// forwards only what `_CRS` declares.
-    pub const WINDOW: (u32, u32) = (0xE000_0000, 0xF000_0000);
-    /// BAR0's launch-time address for the function in `slot`: the assignment a firmware would make (natemu boots
-    /// without one), at natemu's choice of a 64 KiB stride; BAR format and sizing are PCI 3.0 6.2.5.1.
-    pub const fn bar(slot: u8) -> u32 {
-        WINDOW.0 + 0x1_0000 * slot as u32
+    /// A 32-bit PCI memory window, `[start, end)`: what the bus forwards, and what the ACPI root bridge's `_CRS` declares
+    /// (`\_SB.PCI0`, ACPI 6.5 6.4.3.5). A value per boot (OVMF plan P5): the bus registers all of it as one range and
+    /// decodes BARs itself ([`super::Bus::with_window`]); a BAR outside it never decodes, as the root bridge forwards only
+    /// what `_CRS` declares. Nothing here knows a machine type: the window's end ([`Window::firmware`]'s `top`) is the
+    /// machine type's.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Window {
+        pub start: u32,
+        pub end: u32,
+    }
+    impl Window {
+        /// A direct kernel boot's window, E0000000H-EFFFFFFFH (256 MiB): natemu's choice, there being no firmware to
+        /// choose one. Kernel boots keep it whatever their RAM.
+        pub const KERNEL: Window = Window { start: 0xE000_0000, end: 0xF000_0000 };
+        /// The end of the 32-bit window OVMF gives the PCI host on QEMU's `pc` machine (i440FX): FC000000H, below the
+        /// I/O APIC's and the HPET's fixed pages (`OvmfPkg/Library/PlatformInitLib/Platform.c`, `PlatformMemMapInitialization`,
+        /// `PciSize = 0xFC000000 - PciBase`). On Q35 it is the ECAM base instead (`PcdPciExpressBaseAddress`).
+        pub const PC_TOP: u32 = 0xFC00_0000;
+        /// The smallest a window may be, past the 64 KiB stride's 2 MiB ([`Window::bar`]): room for one more 2 MiB.
+        const MIN_BYTES: u64 = 4 << 20;
+        /// `[start, end)` as a window: `start` 2 MiB aligned (the stride region and the natural alignment of every
+        /// smaller BAR follow from it), `end` page aligned, at least 4 MiB long. `Err` names the window.
+        pub fn new(start: u32, end: u32) -> crate::Result<Window> {
+            let w = Window { start, end };
+            if start % (2 << 20) != 0 || end % 4096 != 0 || end < start || w.len() < Self::MIN_BYTES {
+                return Err(format!(
+                    "PCI memory window {start:X}H-{end:X}H: a 2 MiB-aligned start, a page-aligned end, at least 4 MiB"
+                ));
+            }
+            Ok(w)
+        }
+        /// A firmware boot's window: the one OVMF assigns 32-bit BARs in, bottom up, for a machine whose low RAM (RAM
+        /// contiguous from address 0, as the firmware's `etc/e820` gives it) ends at `low_end` and whose window ends at
+        /// `top` ([`Window::PC_TOP`] on i440FX). OVMF's rule (`OvmfPkg/Library/PlatformInitLib/MemDetect.c`,
+        /// `PlatformQemuUc32BaseInitialization`): Uc32Size = the largest power of two not above 4 GiB - `low_end`, so one
+        /// variable MTRR covers [Uc32Base, 4 GiB) uncached; the window is [Uc32Base, `top`), Uc32Base = 4 GiB - Uc32Size
+        /// (`Platform.c`, `PlatformMemMapInitialization`: `PcdPciMmio32Base` = Uc32Base). So low RAM above 2 GiB (up to
+        /// natemu's 3 GiB) gives C0000000H, and 2 GiB or less gives 80000000H. `Err` when `low_end` is 0, above 3 GiB
+        /// (natemu's low RAM ends there, `natemu_abi::execution::LOW_RAM_END`) or not 2 MiB aligned, or when the window
+        /// would be empty.
+        pub fn firmware(low_end: u64, top: u32) -> crate::Result<Window> {
+            const GIB: u64 = 1 << 30;
+            if low_end == 0 || low_end > natemu_abi::execution::LOW_RAM_END || low_end % (2 << 20) != 0 {
+                return Err(format!(
+                    "low RAM end {low_end:#x}: a 2 MiB multiple, nonzero, at most {:#x}",
+                    natemu_abi::execution::LOW_RAM_END
+                ));
+            }
+            // 4 GiB - low_end is below 4 GiB (low_end > 0): its highest set bit is the power of two.
+            let size = 1u64 << (63 - (4 * GIB - low_end).leading_zeros());
+            let start = 4 * GIB - size;
+            if start >= u64::from(top) {
+                return Err(format!("PCI memory window from {start:X}H: at or above its end {top:X}H"));
+            }
+            Window::new(start as u32, top)
+        }
+        /// Its length in bytes.
+        pub const fn len(self) -> u64 {
+            (self.end - self.start) as u64
+        }
+        /// Whether `[base, base + len)` lies wholly inside it.
+        pub fn holds(self, base: u64, len: u64) -> bool {
+            base >= u64::from(self.start) && base.checked_add(len).is_some_and(|end| end <= u64::from(self.end))
+        }
+        /// BAR0's launch-time address for the function in `slot`: the assignment a firmware would make before a direct
+        /// kernel boot, at natemu's choice of a 64 KiB stride from the window's start; BAR format and sizing are PCI 3.0
+        /// 6.2.5.1. A firmware boot's firmware assigns its own.
+        pub const fn bar(self, slot: u8) -> u32 {
+            self.start + 0x1_0000 * slot as u32
+        }
     }
     /// The I/O window the bus forwards, inclusive: C000H-FFFFH (16 KiB), natemu's choice, free on this board (the PM
-    /// block at B000H, the debug and profile ports at F4H-FBH, pvpanic at 505H). The bus registers it, and the root
-    /// bridge's `_CRS` declares it, only when some function requests an I/O BAR ([`super::Bus::io_window`]).
+    /// block at B000H, the debug and profile ports at F4H-FBH, pvpanic at 505H), and OVMF's on i440FX too (`Platform.c`:
+    /// `PciIoBase` C000H, `PciIoSize` 4000H). The bus registers it, and the root bridge's `_CRS` declares it, only when
+    /// some function requests an I/O BAR ([`super::Bus::io_window`]).
     pub const IO_WINDOW: (u16, u16) = (0xC000, 0xFFFF);
 }
 
@@ -253,13 +315,14 @@ impl Function for HostBridge {
 
 type Slots = [[Option<Arc<dyn Function>>; FUNCTIONS]; SLOTS];
 
-/// The functions on bus 0, by slot and function (00:00.0 is the host bridge).
+/// The functions on bus 0, by slot and function (00:00.0 is the host bridge), and the memory window it forwards.
 pub struct Bus {
     slots: Slots,
     /// Where mapped BARs are published ([`Bus::publish_to`]).
     table: Option<Table>,
     /// The reset control register at CF9H, which sits inside the configuration address register's ports ([`Bus::reset_control`]).
     reset: Option<chipset::ResetControl>,
+    window: platform::Window,
 }
 impl Default for Bus {
     fn default() -> Self {
@@ -267,14 +330,25 @@ impl Default for Bus {
     }
 }
 impl Bus {
+    /// A direct kernel boot's bus: the window [`platform::Window::KERNEL`].
     pub fn new() -> Self {
+        Self::with_window(platform::Window::KERNEL)
+    }
+    /// A bus forwarding the memory window `window` (a firmware boot's: [`platform::Window::firmware`]): launch-time
+    /// placement, decoding, the mapped BARs' publishes and the registered range all follow it.
+    pub fn with_window(window: platform::Window) -> Self {
         let mut slots: Slots = std::array::from_fn(|_| std::array::from_fn(|_| None));
         slots[0][0] = Some(Arc::new(HostBridge::new()));
         Bus {
             slots,
             table: None,
             reset: None,
+            window,
         }
+    }
+    /// The memory window the bus forwards: the one the root bridge's `_CRS` must declare.
+    pub fn window(&self) -> platform::Window {
+        self.window
     }
     /// Function `function` of slot `slot`: slots 1-31 (slot 0 is the host bridge's), functions 0-7, function 0 before
     /// any other of its slot (PCI 3.0 6.2.1: a device implements function 0; software scans the others only when
@@ -339,13 +413,14 @@ impl Bus {
     /// publishes every entry disabled before any vCPU exists. From then on the configuration ports publish entry i (base,
     /// length, the resident's alias of it, `vm::mapping_plan`'s for this order, and whether it decodes) after each
     /// configuration write to its function that changes whether or where it decodes: memory decoding on, and the BAR
-    /// wholly inside [`platform::WINDOW`] (as the window decodes; a size probe's all-ones lies outside it). That handler
+    /// wholly inside the bus's window ([`Bus::window`], as the window decodes; a size probe's all-ones lies outside it). That handler
     /// runs in the writing vCPU's port exit, under the ports' registry lock (the single writer), so the resident's remap
     /// trigger sees each publish. `Err` when a mapped BAR is not a memory BAR of its object's length, when one already
     /// decodes, or when there is no table ([`Bus::publish_to`]).
     pub fn install(self, devices: &mut Devices) -> crate::Result<Mapped> {
         let requests = self.requests();
-        for p in place::place(&requests)? {
+        let w = self.window;
+        for p in place::place(&requests, w)? {
             let r = p.request;
             let f = self.slots[usize::from(r.slot)][usize::from(r.function)].as_ref();
             f.expect("a requesting function").assign(r.bar, p.base);
@@ -386,6 +461,7 @@ impl Bus {
                     })
                     .collect(),
                 publishes: publishes.clone(),
+                window: w,
             }),
         };
         let installed = Mapped {
@@ -396,12 +472,9 @@ impl Bus {
         let (mut ports, window, io_window) = self.into_parts();
         ports.mapped = mapped;
         devices.register_ports(0xcf8, 8, Arc::new(Mutex::new(ports)))?;
-        let size = u64::from(platform::WINDOW.1 - platform::WINDOW.0);
-        devices.register(
-            platform::WINDOW.0.into(),
-            size,
-            Arc::new(Mutex::new(window)),
-        )?;
+        devices
+            .register(w.start.into(), w.len(), Arc::new(Mutex::new(window)))
+            .map_err(|e| format!("PCI memory window {:X}H-{:X}H: {e}", w.start, w.end - 1))?;
         if io {
             let (first, last) = platform::IO_WINDOW;
             devices.register_ports(
@@ -412,7 +485,7 @@ impl Bus {
         }
         Ok(installed)
     }
-    fn into_parts(self) -> (ConfigPorts, Window, IoWindow) {
+    fn into_parts(self) -> (ConfigPorts, MemoryWindow, IoWindow) {
         // The present functions in (slot, function) order: the order the window decodes in.
         let mut present = Vec::new();
         for (s, functions) in self.slots.iter().enumerate() {
@@ -434,9 +507,10 @@ impl Bus {
                 mapped: None,
                 reset: self.reset,
             },
-            Window {
+            MemoryWindow {
                 slots,
                 present: present.clone(),
+                window: self.window,
             },
             IoWindow { present },
         )
@@ -468,6 +542,8 @@ struct MappedBars {
     table: Table,
     entries: Vec<MappedBar>,
     publishes: Arc<AtomicU64>,
+    /// The bus's window: a BAR decodes only wholly inside it.
+    window: platform::Window,
 }
 struct MappedBar {
     /// (slot, function).
@@ -484,7 +560,7 @@ impl MappedBars {
     fn update(&mut self, slots: &Slots, at: (usize, usize)) {
         for (i, e) in self.entries.iter_mut().enumerate().filter(|(_, e)| e.at == at) {
             let f = slots[at.0][at.1].as_ref().expect("a function with a mapped BAR");
-            let now = f.bars()[usize::from(e.bar)].filter(in_window).map(|b| b.base);
+            let now = f.bars()[usize::from(e.bar)].filter(|b| decodes(b, self.window)).map(|b| b.base);
             if now == e.decoding {
                 continue;
             }
@@ -502,10 +578,9 @@ impl MappedBars {
         }
     }
 }
-/// Whether memory BAR `bar` lies wholly inside [`platform::WINDOW`], so that it decodes.
-fn in_window(bar: &Bar) -> bool {
-    let (lo, hi) = (u64::from(platform::WINDOW.0), u64::from(platform::WINDOW.1));
-    bar.kind != BarKind::Io && bar.base >= lo && bar.base.checked_add(bar.len).is_some_and(|end| end <= hi)
+/// Whether memory BAR `bar` lies wholly inside `window`, so that it decodes.
+fn decodes(bar: &Bar, window: platform::Window) -> bool {
+    bar.kind != BarKind::Io && window.holds(bar.base, bar.len)
 }
 impl ConfigPorts {
     /// The function the address register selects: enabled (bit 31), bus 0 (23:16), slot (15:11) and function (10:8)
@@ -577,29 +652,31 @@ struct Present {
 /// so the registry never takes a mutex around a slow function; the function lists are immutable and
 /// `Function::bars` lock-free.
 #[derive(Clone)]
-struct Window {
+struct MemoryWindow {
     /// By slot and function, for polls.
     slots: Arc<Slots>,
     /// The present functions, lowest (slot, function) first, for decoding.
     present: Arc<[Present]>,
+    /// The window registered: an access's offset is from its start.
+    window: platform::Window,
 }
-impl Window {
+impl MemoryWindow {
     /// The function whose memory BAR decodes `[addr, addr + size)`, lowest (slot, function, BAR) first if BARs
     /// overlap (a guest error, kept deterministic): the function, its token prefix (slot << 6 | function << 3 | BAR),
     /// the BAR and the offset in it. A BAR not wholly inside the window does not decode; I/O BARs are not in it.
     fn decode(&self, addr: u64, size: u64) -> Option<(&Arc<dyn Function>, u64, u8, u64)> {
         self.present.iter().find_map(|p| {
             p.f.bars().iter().enumerate().find_map(|(i, bar)| {
-                let bar = bar.filter(in_window)?;
+                let bar = bar.filter(|b| decodes(b, self.window))?;
                 (addr >= bar.base && addr + size <= bar.base + bar.len)
                     .then(|| (&p.f, p.at << 3 | i as u64, i as u8, addr - bar.base))
             })
         })
     }
 }
-impl Direct for Window {
+impl Direct for MemoryWindow {
     fn access(&self, vcpu: usize, offset: u64, size: u64, value: Option<u64>) -> Access {
-        match self.decode(u64::from(platform::WINDOW.0) + offset, size) {
+        match self.decode(u64::from(self.window.start) + offset, size) {
             Some((f, prefix, bar, off)) => match f.bar_access(vcpu, bar, off, size, value) {
                 Access::Deferred(t) => {
                     assert!(
@@ -632,7 +709,7 @@ impl Direct for Window {
         }
     }
 }
-impl Device for Window {
+impl Device for MemoryWindow {
     fn read(&mut self, _: usize, _: u64, _: u64) -> Option<u64> {
         None
     }
@@ -909,13 +986,17 @@ mod tests {
         b.install(&mut d).unwrap();
         d
     }
-    fn win(fs: &[(u8, &Arc<Stub>)]) -> Window {
+    fn win(fs: &[(u8, &Arc<Stub>)]) -> MemoryWindow {
         let fs: Vec<_> = fs.iter().map(|&(s, f)| (s, 0, f.clone() as Arc<dyn Function>)).collect();
         win_at(&fs)
     }
     /// The window of a bus with functions (slot, function, f).
-    fn win_at(fs: &[(u8, u8, Arc<dyn Function>)]) -> Window {
-        let mut b = Bus::new();
+    fn win_at(fs: &[(u8, u8, Arc<dyn Function>)]) -> MemoryWindow {
+        win_in(platform::Window::KERNEL, fs)
+    }
+    /// [`win_at`] of a bus forwarding `window`.
+    fn win_in(window: platform::Window, fs: &[(u8, u8, Arc<dyn Function>)]) -> MemoryWindow {
+        let mut b = Bus::with_window(window);
         for (s, n, f) in fs {
             b.add(*s, *n, f.clone()).unwrap();
         }
@@ -930,16 +1011,16 @@ mod tests {
         b.into_parts().2
     }
     /// A read of `size` bytes at window address `addr`.
-    fn read(w: &Window, addr: u64, size: u64) -> u64 {
-        match w.access(0, addr - BASE, size, None) {
+    fn read(w: &MemoryWindow, addr: u64, size: u64) -> u64 {
+        match w.access(0, addr - u64::from(w.window.start), size, None) {
             Access::Completed(v) => v,
             other => panic!("read {addr:#x}: {other:?}"),
         }
     }
-    const BASE: u64 = platform::WINDOW.0 as u64;
+    const BASE: u64 = platform::Window::KERNEL.start as u64;
     const ONES: u64 = 0xffff_ffff;
     fn bar(slot: u8) -> u64 {
-        platform::bar(slot).into()
+        platform::Window::KERNEL.bar(slot).into()
     }
     /// Configuration address of register `reg` of slot.function.
     fn address(slot: u32, function: u32, reg: u32) -> u64 {
@@ -1376,7 +1457,7 @@ mod tests {
     fn install_registers_the_whole_window_with_the_registry() {
         let d = ports();
         assert!(d.find(BASE).is_some() && d.find(BASE + 0xfff_f000).is_some());
-        assert!(d.find(BASE - 0x1000).is_none() && d.find(platform::WINDOW.1.into()).is_none());
+        assert!(d.find(BASE - 0x1000).is_none() && d.find(platform::Window::KERNEL.end.into()).is_none());
     }
 
     /// The ports the registry gives to some device: every port that strict mode does not refuse.
@@ -1648,6 +1729,126 @@ mod tests {
         assert_eq!(calls(), [1; 5]);
     }
 
+    /// OVMF plan P5: the window per boot. A firmware boot's is OVMF's (`OvmfPkg/Library/PlatformInitLib/MemDetect.c`
+    /// `PlatformQemuUc32BaseInitialization`, `Platform.c` `PlatformMemMapInitialization`): from 4 GiB minus the largest
+    /// power of two not above 4 GiB - low RAM end, to the machine type's top.
+    mod window {
+        use super::*;
+        use platform::Window;
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        /// OVMF's window at 3 GiB of low RAM (natemu's most) and at 2 GiB (every smaller RAM).
+        fn at3() -> Window {
+            Window::firmware(3 * GIB, Window::PC_TOP).unwrap()
+        }
+        fn at2() -> Window {
+            Window::firmware(2 * GIB, Window::PC_TOP).unwrap()
+        }
+
+        #[test]
+        fn firmware_window_is_ovmfs() {
+            for (low_end, start) in [
+                (3 * GIB, 0xc000_0000u32),
+                (2 * GIB + GIB / 2, 0xc000_0000),
+                (2 * GIB + 2 * MIB, 0xc000_0000),
+                (2 * GIB, 0x8000_0000),
+                (GIB, 0x8000_0000),
+                (16 * MIB, 0x8000_0000),
+                (2 * MIB, 0x8000_0000),
+            ] {
+                let w = Window::firmware(low_end, Window::PC_TOP).unwrap();
+                assert_eq!((w.start, w.end), (start, 0xfc00_0000), "low RAM end {low_end:#x}");
+                assert!(u64::from(w.start) >= low_end, "above low RAM");
+            }
+            assert_eq!(at3().len(), 960 * MIB);
+            assert_eq!(at2().len(), 1984 * MIB);
+            // Q35's top (the ECAM base) bounds the same start; a top at or below the start is no window
+            let q35 = Window::firmware(3 * GIB, 0xe000_0000).unwrap();
+            assert_eq!((q35.start, q35.end), (0xc000_0000, 0xe000_0000));
+            assert!(Window::firmware(3 * GIB, 0xc000_0000).unwrap_err().contains("at or above its end"));
+            // low RAM ends natemu cannot have
+            for bad in [0, 3 * GIB + 2 * MIB, GIB + 4096] {
+                assert!(Window::firmware(bad, Window::PC_TOP).unwrap_err().contains("low RAM end"), "{bad:#x}");
+            }
+            // the kernel boot's window is a window, and malformed ones are refused, named
+            assert_eq!(Window::new(0xe000_0000, 0xf000_0000), Ok(Window::KERNEL));
+            for (start, end) in [(0xe010_0000, 0xf000_0000), (0xe000_0000, 0xf000_0800), (0xe000_0000, 0xe020_0000), (0xf000_0000, 0xe000_0000)] {
+                let e = Window::new(start, end).unwrap_err();
+                assert!(e.contains(&format!("{start:X}H-{end:X}H")), "{e}");
+            }
+        }
+
+        #[test]
+        fn holds_only_whole_ranges() {
+            let w = at3();
+            assert!(w.holds(0xc000_0000, 0x1000) && w.holds(0xfbff_f000, 0x1000) && w.holds(0xc000_0000, 960 * MIB));
+            assert!(!w.holds(0xbfff_f000, 0x1000) && !w.holds(0xfbff_f000, 0x2000) && !w.holds(0xfc00_0000, 16));
+            assert!(!w.holds(u64::MAX - 7, 16), "no overflow");
+        }
+
+        #[test]
+        fn bus_registers_and_decodes_its_own_window() {
+            for w in [Window::KERNEL, at3(), at2()] {
+                // the registry: the whole window, nothing either side
+                let mut b = Bus::with_window(w);
+                b.add(1, 0, Stub::new(1, 0)).unwrap();
+                assert_eq!(b.window(), w);
+                let mut d = Devices::new(GIB);
+                b.install(&mut d).unwrap();
+                let (start, end) = (u64::from(w.start), u64::from(w.end));
+                assert!(d.find(start).is_some() && d.find(end - 0x1000).is_some(), "{w:x?}");
+                assert!(d.find(start - 0x1000).is_none() && d.find(end).is_none(), "{w:x?}");
+                // decoding: a BAR at the window's first and last 32 KiB, and none straddling its end or below it
+                let a = Stub::new(1, start);
+                let fs: [(u8, u8, Arc<dyn Function>); 1] = [(1, 0, a.clone())];
+                let win = win_in(w, &fs);
+                assert_eq!(read(&win, start + 8, 4), 1 << 32 | 8, "{w:x?}");
+                a.base[0].store(end - 0x8000, SeqCst);
+                assert_eq!(read(&win, end - 0x8, 4), 1 << 32 | 0x7ff8, "{w:x?}");
+                a.base[0].store(end - 0x4000, SeqCst);
+                assert_eq!(read(&win, end - 0x4000, 4), ONES, "straddles the end: {w:x?}");
+                // the registry's offsets are from the window's start
+                assert_eq!(d.find(start + 0x10).unwrap().1, 0x10);
+            }
+            // where a BAR decodes depends on the window: 80000000H only in the 2 GiB shape, C0000000H in both firmware
+            // shapes, E0000000H (the kernel window's start) in all three
+            for (base, decodes_in) in [(0x8000_0000u64, [false, false, true]), (0xc000_0000, [false, true, true]), (0xe000_0000, [true, true, true])] {
+                for (w, want) in [Window::KERNEL, at3(), at2()].into_iter().zip(decodes_in) {
+                    let a = Stub::new(1, base);
+                    let fs: [(u8, u8, Arc<dyn Function>); 1] = [(1, 0, a)];
+                    let win = win_in(w, &fs);
+                    let got = win.decode(base, 4).is_some();
+                    assert_eq!(got, want, "BAR at {base:#x} in {w:x?}");
+                }
+            }
+        }
+
+        #[test]
+        fn a_window_over_ram_is_refused_naming_it() {
+            let mut b = Bus::with_window(at2());
+            b.add(1, 0, Stub::new(1, 0)).unwrap();
+            let e = b.install(&mut Devices::new(2 * GIB + 2 * MIB)).err().unwrap();
+            assert!(e.starts_with("PCI memory window 80000000H-FBFFFFFFH: "), "{e}");
+        }
+
+        #[test]
+        fn install_places_from_the_windows_start() {
+            for w in [at3(), at2()] {
+                let v = Live::new(1, &[(0, BarKind::Mem32, 0x8000, Window::KERNEL.bar(1).into())]);
+                let a = Live::new(2, &[(0, BarKind::Mem32, 0x1000, 0), (2, BarKind::Mem64, 0x1_0000, 0)]);
+                let mut b = Bus::with_window(w);
+                b.add(1, 0, v.clone()).unwrap();
+                b.add(3, 0, a.clone()).unwrap();
+                b.install(&mut Devices::new(GIB)).unwrap();
+                // BAR0s at the window's own stride (a virtio function's kernel-window address reprogrammed), the rest
+                // above its first 2 MiB
+                assert_eq!(v.reg(4), w.bar(1));
+                assert_eq!(a.reg(4), w.bar(3));
+                assert_eq!((a.reg(6), a.reg(7)), ((w.start + 0x20_0000) | 4, 0));
+            }
+        }
+    }
+
     /// Mapped BARs (docs/restructure/mapped-device-memory-plan.md): the bus publishes into the region table on each
     /// effective decode change, and only then.
     mod mapped {
@@ -1665,9 +1866,13 @@ mod tests {
         /// Two mapped test functions at slots 5 and 3 (added in that order), installed with a table of their own whose
         /// entries are published disabled, as `Backing::machine` does; the table, the bus's report and the devices.
         fn installed() -> (Arc<TestTable>, Mapped, Devices) {
+            installed_in(platform::Window::KERNEL)
+        }
+        /// [`installed`] on a bus forwarding `window`.
+        fn installed_in(window: platform::Window) -> (Arc<TestTable>, Mapped, Devices) {
             // SAFETY: a table of plain atomics, all zero (no region, seq 0).
             let table = Arc::new(TestTable(Box::new(unsafe { std::mem::zeroed() })));
-            let mut b = Bus::new();
+            let mut b = Bus::with_window(window);
             for slot in [5, 3] {
                 b.add(slot, 0, MappedTestDev::new().unwrap()).unwrap();
             }
@@ -1724,6 +1929,40 @@ mod tests {
             let (dev, off) = d.find(0xea00_0000).unwrap();
             let w = dev.lock().unwrap().direct().unwrap();
             assert!(matches!(w.access(0, off, 4, None), Access::Completed(0xffff_ffff)));
+        }
+
+        /// OVMF plan P5: a mapped BAR publishes wherever it decodes in the bus's window, a firmware boot's included
+        /// (OVMF's at 3 and at 2 GiB of low RAM, from C0000000H and 80000000H), with the alias it had: the resident
+        /// reaches the region through its alias whatever the guest-physical base. At the window's end it is disabled, as
+        /// in the kernel window.
+        #[test]
+        fn mapped_bar_publishes_anywhere_in_the_boots_window() {
+            let gib = 1u64 << 30;
+            for low_end in [3 * gib, 2 * gib] {
+                let w = platform::Window::firmware(low_end, platform::Window::PC_TOP).unwrap();
+                let (start, end) = (u64::from(w.start), u64::from(w.end));
+                let (t, m, d) = installed_in(w);
+                let b3 = bar0(&d, 3);
+                assert_eq!(b3, start + 0x20_0000, "placed above the stride region, 2 MiB aligned");
+                cfg_write(&d, 3, 1, 0, 2, 0b10);
+                assert_eq!(entry(&t, 0), (b3, REGION, MAPPED_VA, 1));
+                // the window's first and last 2 MiB, and the kernel window's start (inside both shapes)
+                for base in [start, end - REGION, 0xe000_0000] {
+                    cfg_write(&d, 3, 4, 0, 4, base | 0xc);
+                    assert_eq!(entry(&t, 0), (base, REGION, MAPPED_VA, 1), "{w:x?} at {base:#x}");
+                }
+                // at the window's end: disabled (a naturally aligned 2 MiB BAR cannot straddle its 2 MiB-aligned end)
+                cfg_write(&d, 3, 4, 0, 4, end | 0xc);
+                assert_eq!(entry(&t, 0).3, 0, "{w:x?} at its end");
+                assert_eq!(m.publishes.load(SeqCst), 5);
+            }
+            // the kernel window does not decode where a firmware window starts
+            let (t, _, d) = installed();
+            cfg_write(&d, 3, 1, 0, 2, 0b10);
+            for base in [0x8000_0000u64, 0xc000_0000] {
+                cfg_write(&d, 3, 4, 0, 4, base | 0xc);
+                assert_eq!(entry(&t, 0).3, 0, "kernel window at {base:#x}");
+            }
         }
 
         #[test]

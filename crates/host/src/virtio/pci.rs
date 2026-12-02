@@ -281,7 +281,8 @@ fn common(offset: u64, size: u64, value: Option<u64>) -> Option<u64> {
 }
 
 impl Virtio {
-    /// Make this device a virtio-PCI function for `slot` (for `pci::Bus::add`): BAR0 at `pci::platform::bar(slot)`
+    /// Make this device a virtio-PCI function for `slot` (for `pci::Bus::add`): BAR0 at the kernel window's stride address
+    /// for `slot` (`pci::platform::Window::bar`; `pci::Bus::install` programs it from the bus's own window)
     /// with memory decoding and bus mastering off, its interrupts on MSI-X or, until the driver enables MSI-X, on its
     /// GSI as INTx. Once per device; the MMIO front end must not be registered for it.
     pub fn pci(self: &Arc<Self>, slot: u8) -> Arc<dyn bus::Function> {
@@ -329,7 +330,7 @@ impl Virtio {
             PciBarRegionType::Memory32BitRegion,
             PciBarPrefetchable::NotPrefetchable,
         )
-        .set_address(bus::platform::bar(slot).into());
+        .set_address(bus::platform::Window::KERNEL.bar(slot).into());
         config.add_pci_bar(&bar).expect("BAR0");
         // Capabilities (PCI 3.0 6.7; add_capability sets the status register's Capabilities List bit): MSI-X with
         // table and PBA in BAR0 (PCI 3.0 6.8.2), then the virtio structures (virtio 1.2 4.1.4).
@@ -1453,7 +1454,7 @@ mod tests {
         let mut b = bus::Bus::new();
         b.add(1, 0, rig.f.clone()).unwrap();
         b.install(&mut devices).unwrap();
-        let base = u64::from(bus::platform::WINDOW.0);
+        let base = u64::from(bus::platform::Window::KERNEL.start);
         let direct = devices
             .find(base)
             .unwrap()

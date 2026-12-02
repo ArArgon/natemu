@@ -5,12 +5,14 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-/// The smallest region (the resident alias's block size) and the largest (the PCI memory window).
+/// The smallest region (the resident alias's block size) and the largest (`MAX_MAPPED_BYTES`, the regions' total: the
+/// alias slots it reserves, not the window, bound it). Any region fits in any boot's window, the kernel boot's being the
+/// smallest (a firmware boot's is at least 1 GiB - 64 MiB, `platform::Window::firmware`), and the resident reaches a
+/// region through its alias whatever guest-physical address its BAR decodes at (`vm::mapping_plan`).
 pub const MIN_BYTES: u64 = 2 << 20;
 pub const MAX_BYTES: u64 = natemu_abi::execution::MAX_MAPPED_BYTES;
 const _: () = assert!(
-    MAX_BYTES == (super::platform::WINDOW.1 - super::platform::WINDOW.0) as u64
-        && MIN_BYTES == natemu_abi::execution::cache::BLOCK as u64
+    MAX_BYTES <= super::platform::Window::KERNEL.len() && MIN_BYTES == natemu_abi::execution::cache::BLOCK as u64
 );
 
 /// A region of device memory: one shared-memory object of `len` bytes (a power of two from [`MIN_BYTES`] to

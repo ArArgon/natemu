@@ -716,7 +716,7 @@ mod tests {
         let with_display = |vram_mib: u64| {
             let mut r = others(31);
             r.extend(bochs::requests(vram_mib * MIB).into_iter().map(|q| at(31, 0, q)));
-            place(&r)
+            place(&r, crate::pci::platform::Window::KERNEL)
         };
         let placed = with_display(VRAM_MIB_MAX).unwrap();
         let bar0 = placed.iter().find(|p| p.request.slot == 31 && p.request.bar == 0).unwrap();
@@ -726,7 +726,7 @@ mod tests {
         let e = with_display(VRAM_MIB_MAX * 2).unwrap_err();
         assert!(e.starts_with("PCI 1e.0 BAR0 (Mem64, 0x200000 bytes): no room left in the memory window"), "{e}");
         let alone: Vec<_> = bochs::requests(VRAM_MIB_MAX * 2 * MIB).into_iter().map(|q| at(1, 0, q)).collect();
-        assert!(place(&alone).unwrap_err().contains("PCI 01.0 BAR2"), "128 MiB leaves no room even for BAR2");
+        assert!(place(&alone, crate::pci::platform::Window::KERNEL).unwrap_err().contains("PCI 01.0 BAR2"), "128 MiB leaves no room even for BAR2");
     }
 
     /// Writes 32-bit pixels at byte `at` (4-aligned) of the framebuffer through its word stores.

@@ -58,7 +58,7 @@ pub mod platform {
     pub(crate) const RTC_IRQ: u8 = 8;
     pub(crate) const RTC_CENTURY: u8 = 0x32;
 }
-use crate::pci::platform::{IO_WINDOW, WINDOW};
+use crate::pci::platform::{IO_WINDOW, Window};
 use platform::*;
 
 /// The built tables: the RSDP's address, the AP wakeup mailbox page (X4; 0 when the tables have none), and every blob at
@@ -260,18 +260,20 @@ mod aml {
     }
 }
 
-/// The PCI bus as the tables describe it: each INTx function's (slot, GSI) for `_PRT`, and whether the root bridge
-/// forwards the I/O window ([`IO_WINDOW`]: some function has an I/O BAR).
+/// The PCI bus as the tables describe it: each INTx function's (slot, GSI) for `_PRT`, whether the root bridge
+/// forwards the I/O window ([`IO_WINDOW`]: some function has an I/O BAR), and the memory window it forwards (the bus's,
+/// `pci::Bus::window`: [`Window::KERNEL`] in a direct kernel boot, `Window::firmware`'s in a firmware boot).
 #[derive(Clone, Copy, Debug)]
 pub struct RootBridge<'a> {
     pub functions: &'a [(u8, u32)],
     pub io_window: bool,
+    pub window: Window,
 }
 
 /// `\_SB.PCI0` (ACPI 6.5 6.1.5, 6.2.13; PCI Firmware 3.x 4.1): the root bridge of the one bus, with its resources and
-/// the interrupt routing of `root.functions`, each function's (slot, GSI). `window` is the 32-bit memory window
-/// `[start, end)` the bridge forwards: [`WINDOW`] in kernel boots, the firmware's in firmware boots ([`build_firmware`]).
-fn pci0(root: RootBridge, window: (u32, u32)) -> Vec<u8> {
+/// the interrupt routing of `root.functions`, each function's (slot, GSI), forwarding `root.window` (the kernel window
+/// in kernel boots, the firmware's in firmware boots: [`build_firmware`]).
+fn pci0(root: RootBridge) -> Vec<u8> {
     use aml::*;
     let pci = root.functions;
     // WordBusNumber (ResourceProducer, MinFixed, MaxFixed, PosDecode, 0, 0, 0, 0, 1): 6.4.3.5.3, type 2, flags 0x0c (bit 0 clear: producer).
@@ -281,10 +283,11 @@ fn pci0(root: RootBridge, window: (u32, u32)) -> Vec<u8> {
     // IO (Decode16, 0xCF8, 0xCF8, 1, 8): 6.4.2.5.
     let io = [0x47, 0x01, 0xf8, 0x0c, 0xf8, 0x0c, 0x01, 0x08];
     // DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite, 0, start, end - 1, 0,
-    // end - start; kernel boots: 0xE0000000, 0xEFFFFFFF, 0x10000000): 6.4.3.5.2, type 0, general flags 0x0c,
+    // end - start; the kernel window: 0xE0000000, 0xEFFFFFFF, 0x10000000): 6.4.3.5.2, type 0, general flags 0x0c,
     // type-specific flags 0x01.
     let mut mem = vec![0x87, 0x17, 0x00, 0x00, 0x0c, 0x01];
-    for v in [0, window.0, window.1 - 1, 0, window.1 - window.0] {
+    let w = root.window;
+    for v in [0, w.start, w.end - 1, 0, w.end - w.start] {
         mem.extend(v.to_le_bytes());
     }
     // With an I/O BAR: WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode, EntireRange, 0, 0xC000, 0xFFFF, 0,
@@ -323,14 +326,8 @@ fn pci0(root: RootBridge, window: (u32, u32)) -> Vec<u8> {
 }
 
 /// The DSDT (5.2.11.1, revision 2: 64-bit integers): `\_S5`, COM1, the RTC, the `board`'s optional devices and one
-/// processor device per vCPU; `window` is the root bridge's memory window ([`pci0`]).
-fn dsdt(
-    vcpus: usize,
-    virtio: &[VirtioMmio],
-    pci: Option<RootBridge>,
-    window: (u32, u32),
-    board: Board,
-) -> Vec<u8> {
+/// processor device per vCPU, and the root bridge `pci` ([`pci0`]).
+fn dsdt(vcpus: usize, virtio: &[VirtioMmio], pci: Option<RootBridge>, board: Board) -> Vec<u8> {
     use aml::*;
     // COM1's resources (6.4): IO (Decode16, 0x3f8, 0x3f8, 1, 8), IRQNoFlags () {4} (edge, active high), end tag.
     let [lo, hi] = COM1_PORT.to_le_bytes();
@@ -414,7 +411,7 @@ fn dsdt(
         ));
     }
     if let Some(root) = pci {
-        sb.push(pci0(root, window));
+        sb.push(pci0(root));
     }
     for d in virtio {
         // Memory32Fixed(ReadWrite, base, 4096), ExtendedInterrupt(ResourceConsumer,
@@ -494,7 +491,7 @@ pub fn build_with_virtio(vcpus: usize, base: u64, virtio: &[VirtioMmio]) -> Tabl
 }
 
 /// As [`build_with_virtio`], plus the PCI functions as (slot, GSI): `\_SB.PCI0` with a `_PRT` entry for each (none
-/// when `pci` is empty). A device is listed once: as a virtio-MMIO device or as a function.
+/// when `pci` is empty), forwarding the kernel boot's window. A device is listed once: as a virtio-MMIO device or as a function.
 pub fn build_with_devices(
     vcpus: usize,
     base: u64,
@@ -504,6 +501,7 @@ pub fn build_with_devices(
     let root = RootBridge {
         functions: pci,
         io_window: false,
+        window: Window::KERNEL,
     };
     build_tables(
         vcpus,
@@ -527,22 +525,17 @@ pub fn build_tables(
     mailbox: bool,
     board: Board,
 ) -> Tables {
-    build_in(vcpus, base, virtio, pci, WINDOW, mailbox, board)
+    build_in(vcpus, base, virtio, pci, mailbox, board)
 }
 
 /// The tables of a firmware boot (OVMF plan P6), for QEMU's table loader ([`super::table_loader`]): built at base 0,
 /// without the multiprocessor wakeup mailbox (the firmware parks its own APs; the OS starts them with INIT and SIPI) and
 /// without virtio-MMIO devices (OVMF discovers virtio on PCI only), with `\_SB.PCI0` when the boot has a bus (`pci`),
-/// whose `_CRS` forwards the 32-bit memory `window` `[start, end)` where the firmware places BARs; `board` as in
-/// [`build_tables`]. The PS/2, pvpanic, RTC and COM1 entries are those of a kernel boot.
-pub fn build_firmware(
-    vcpus: usize,
-    pci: Option<RootBridge>,
-    window: (u32, u32),
-    board: Board,
-) -> Tables {
-    assert!(window.0 < window.1, "an empty PCI window");
-    build_in(vcpus, 0, &[], pci, window, false, board)
+/// whose `_CRS` forwards the bus's 32-bit memory window where the firmware places BARs ([`RootBridge::window`]:
+/// `pci::platform::Window::firmware`'s, the bus's `pci::Bus::window`); `board` as in [`build_tables`]. The PS/2,
+/// pvpanic, RTC and COM1 entries are those of a kernel boot.
+pub fn build_firmware(vcpus: usize, pci: Option<RootBridge>, board: Board) -> Tables {
+    build_in(vcpus, 0, &[], pci, false, board)
 }
 
 fn build_in(
@@ -550,7 +543,6 @@ fn build_in(
     base: u64,
     virtio: &[VirtioMmio],
     pci: Option<RootBridge>,
-    window: (u32, u32),
     mailbox: bool,
     board: Board,
 ) -> Tables {
@@ -565,7 +557,7 @@ fn build_in(
     let fadt_at = next(xsdt, HEADER + 16, 64);
     let facs_at = next(fadt_at, 276, 64);
     let dsdt_at = next(facs_at, 64, 64);
-    let dsdt = dsdt(vcpus, virtio, pci, window, board);
+    let dsdt = dsdt(vcpus, virtio, pci, board);
     let madt_at = next(dsdt_at, dsdt.len(), 64);
     let madt_len = 44 + 8 * vcpus + 12 + 2 * 10 + 6 + if mailbox { 24 } else { 0 };
     let mailbox = mailbox.then(|| next(madt_at, madt_len, 4096));
@@ -957,27 +949,29 @@ mod tests {
     #[test]
     fn firmware_tables_take_the_window() {
         let functions = [(2, 10), (3, 11)];
-        let root = RootBridge {
+        let root = |window| RootBridge {
             functions: &functions,
             io_window: false,
+            window,
         };
         let board = Board {
             pvpanic: true,
             ps2: true,
         };
-        let kernel = build_tables(4, 0, &[], Some(root), false, board);
-        for window in [(0xC000_0000, 0xFC00_0000), (0x8000_0000, 0xFC00_0000), WINDOW] {
-            let t = build_firmware(4, Some(root), window, board);
+        let kernel = build_tables(4, 0, &[], Some(root(Window::KERNEL)), false, board);
+        let windows = [(0xC000_0000, 0xFC00_0000), (0x8000_0000, 0xFC00_0000), (0xE000_0000, 0xF000_0000)];
+        for window in windows.map(|(start, end)| Window::new(start, end).unwrap()) {
+            let t = build_firmware(4, Some(root(window)), board);
             assert_eq!((t.rsdp, t.mailbox), (0, 0));
             assert_eq!(t.blobs.len(), 6, "no mailbox page");
             let d = dsdt_of(&t);
             assert_eq!(sum(d), 0);
             let mut crs = PCI0_CRS;
-            for (i, v) in [window.0, window.1 - 1, 0, window.1 - window.0].iter().enumerate() {
+            for (i, v) in [window.start, window.end - 1, 0, window.len() as u32].iter().enumerate() {
                 put(&mut crs, 34 + 4 * i, &v.to_le_bytes());
             }
             assert!(has(d, &crs), "_CRS with {window:x?}");
-            assert_eq!(has(d, &PCI0_CRS), window == WINDOW);
+            assert_eq!(has(d, &PCI0_CRS), window == Window::KERNEL);
             for ((a, x), (b, y)) in t.blobs.iter().zip(&kernel.blobs) {
                 assert_eq!(a, b);
                 if &x[..4] != b"DSDT" {
@@ -988,7 +982,7 @@ mod tests {
             assert!(madt_entries(m).iter().all(|e| e[0] != 0x10), "no wakeup structure");
         }
         assert_eq!(
-            build_firmware(4, Some(root), WINDOW, board).blobs,
+            build_firmware(4, Some(root(Window::KERNEL)), board).blobs,
             kernel.blobs,
             "with the kernel boot's window: the same tables"
         );
@@ -1009,6 +1003,7 @@ mod tests {
             let root = RootBridge {
                 functions,
                 io_window: true,
+                window: Window::KERNEL,
             };
             let t = build_tables(1, ACPI_NVS.0, &[], Some(root), true, Board::default());
             let d = dsdt_of(&t);
@@ -1029,6 +1024,7 @@ mod tests {
             let root = RootBridge {
                 functions,
                 io_window: false,
+                window: Window::KERNEL,
             };
             let t = build_tables(2, ACPI_NVS.0, &[], Some(root), true, Board::default());
             let d = dsdt_of(&t);
@@ -1043,6 +1039,34 @@ mod tests {
         let t = build_tables(1, ACPI_NVS.0, &[], None, true, Board::default());
         assert!(!has(dsdt_of(&t), b"PCI0"));
         assert_eq!(t.blobs, build_with_devices(1, ACPI_NVS.0, &[], &[]).blobs);
+    }
+
+    /// A firmware boot's window (OVMF's at 3 and at 2 GiB of low RAM) in the root bridge's DWordMemory: its start,
+    /// its last byte and its length, the rest of `_CRS` as the kernel window's. The kernel window's bytes are
+    /// [`PCI0_CRS`]'s.
+    #[test]
+    fn pci0_crs_declares_the_boot_window() {
+        let dword = |w: Window| {
+            let mut d = PCI0_CRS[24..50].to_vec();
+            for (at, v) in [(10, w.start), (14, w.end - 1), (22, w.end - w.start)] {
+                d[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            d
+        };
+        assert_eq!(dword(Window::KERNEL), PCI0_CRS[24..50]);
+        let gib = 1u64 << 30;
+        for (low_end, start, len) in [(3 * gib, 0xc000_0000u32, 0x3c00_0000u32), (2 * gib, 0x8000_0000, 0x7c00_0000)] {
+            let window = Window::firmware(low_end, Window::PC_TOP).unwrap();
+            assert_eq!((window.start, window.end), (start, 0xfc00_0000));
+            let root = RootBridge { functions: &[(1, 16)], io_window: false, window };
+            let t = build_tables(1, ACPI_NVS.0, &[], Some(root), true, Board::default());
+            let d = dsdt_of(&t);
+            assert_eq!(sum(d), 0);
+            let crs = [&PCI0_CRS[..24], &dword(window), &PCI0_CRS[50..]].concat();
+            assert!(has(d, &[&b"\x08_CRS\x11\x37\x0a\x34"[..], &crs].concat()), "{window:x?}");
+            assert_eq!(dword(window)[22..26], len.to_le_bytes());
+            assert!(!has(d, &PCI0_CRS[24..50]), "not the kernel window");
+        }
     }
 
     /// FNV-1a 64 (fixed, so the digests below are stable across runs and toolchains).
