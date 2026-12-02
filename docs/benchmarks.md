@@ -10,7 +10,7 @@ natemu compared with QEMU TCG, both running the same x86 Linux guest on the same
 | 32-bit programs, 8 items, 1 vCPU (the CPython build at 4) | **5.9×** (geometric mean; 0.97× to 84×; **4.8×** without the x87 builds) |
 | Debian cloud image: package installs and a build (io5), 4 vCPUs, November 14 | **1.7×** |
 | OpenGL on the CPU (glmark2 on llvmpipe), 4 vCPUs, the glmark2 score | **14×** (AVX2); **23×** (SSE4.1) |
-| Web browsing (Speedometer 3.1 in Firefox), 4 vCPUs, the Speedometer score | **2.5×** |
+| Web browsing (Speedometer 3.1 in Firefox), 4 vCPUs, the Speedometer score | **2.6×** |
 
 32-bit and 64-bit code are summarised separately. A program measured in several builds or kernels (c-ray's builds,
 SciMark's five kernels) counts as one item, the geometric mean of its ratios. At 4 vCPUs the c-ray item is `cray`
@@ -331,19 +331,20 @@ that server, which prints them on the console. Firefox starts with a fresh profi
 translates the browser from nothing. Each boot runs Speedometer's 20 suites 5 times (`iterationCount=5`); its score is
 the mean of the 5 iterations' scores.
 
-Bench case `speedometer-natemu` (4 vCPUs, 4 GiB, translation cache off); Apple M4; natemu 2306e685;
-November 30, 2026, two runs of 3 boots. QEMU 11.1.2 on the same M4 (TCG, the CPU model of the other guest benchmarks): case `speedometer-qemu`,
+Bench case `speedometer-natemu` (4 vCPUs, 4 GiB, translation cache off); Apple M4; natemu a5867bbd;
+December 1, 2026, three runs of 3 boots. QEMU 11.1.2 on the same M4 (TCG, the CPU model of the other guest benchmarks): case `speedometer-qemu`,
 November 25, 2026. Real x86: case `speedometer-kvm`, the same kernel and guest under KVM on the Ryzen with the same CPU
-model, November 25, 2026. Each run's score is the median of its 3 boots; natemu's is the mean of the two runs' medians:
+model, November 25, 2026. Each run's score is the median of its 3 boots; natemu's is the mean of the three runs' medians:
 
 | | Speedometer score | the 3 boots |
 | --- | ---: | ---: |
-| natemu | **3.56** | 3.50 to 3.62 |
+| natemu | **3.71** | 3.53 to 3.78 |
 | QEMU | **1.43** | 1.39 to 1.45 |
 | real x86 | **16.1** | 16.1 to 16.2 |
 
-natemu is 2.5 times as fast as QEMU here (the real x86 control on the Ryzen is shown for reference, not as a cross-machine
-ratio; natemu's 20-suite geometric mean time is 284.9 ms). The compile-cost fixes and the address-space switch
+natemu is 2.6 times as fast as QEMU here (the real x86 control on the Ryzen is shown for reference, not as a cross-machine
+ratio; natemu's 20-suite geometric mean time is 274.1 ms). PCID (shadow page tables and the code TLB kept per
+address space) and the hashed dispatcher index moved this score, after the compile-cost fixes and the address-space switch
 ([fexc compile cost](fexc-compile-cost.md)) moved this score.
 
 **With the translation cache warm** (bench case `speedometer-natemu-warm`, the same M4, natemu d56894a0,
@@ -366,24 +367,24 @@ resident (no request log), 4 vCPUs, 8 GiB, `--speculation-barriers` and natemu's
 and `desktop-kde-browser` in `tests/bench/family.toml`). Each starts an application cold, closes it and starts it a
 second time in the same boot; `desktop-kde-browser` ends with Speedometer 3.1 in Chromium (5 iterations).
 
-Bench cases `desktop-kde` and `desktop-kde-browser`; Apple M4; natemu d56894a0; November 30, 2026;
-one run each (no QEMU desktop control has been measured yet):
+Bench cases `desktop-kde` (natemu d56894a0, November 30, 2026) and `desktop-kde-browser` (natemu a5867bbd,
+December 1, 2026); Apple M4; one run each (no QEMU desktop control has been measured yet):
 
 | Phase or application | Metric | `desktop-kde` | `desktop-kde-browser` |
 | --- | --- | ---: | ---: |
-| Session start | `idle_desktop`, s | 22.6 | 23.0 |
+| Session start | `idle_desktop`, s | 22.6 | 19.5 |
 | Konsole | 1st start, s | 1.030 | |
 | | 2nd start, s | 0.554 | |
 | Dolphin | 1st start, s | 0.921 | |
 | | 2nd start, s | 0.601 | |
-| Chromium | 1st start, s | | 6.223 |
-| | 2nd start, s | | 2.477 |
-| Firefox ESR | 1st start, s | | 7.381 |
-| | 2nd start, s | | 1.960 |
-| Chromium (Speedometer 3.1) | score (5 iterations) | | **4.30 ± 0.89** |
+| Chromium | 1st start, s | | 5.676 |
+| | 2nd start, s | | 2.358 |
+| Firefox ESR | 1st start, s | | 6.935 |
+| | 2nd start, s | | 1.908 |
+| Chromium (Speedometer 3.1) | score (5 iterations) | | **4.97 ± 1.2** |
 
 The unified code store ([the plan](restructure/kde-desktop-plan.md)) moved session start, every application start and
-Speedometer. UI frame rates stay in the diagnostic record until a presentation counter replaces today's display
+Speedometer; PCID and the hashed dispatcher index moved `desktop-kde-browser`'s column again. UI frame rates stay in the diagnostic record until a presentation counter replaces today's display
 notifications, which are capped at one per 50 ms.
 
 ## CPU vulnerability mitigations
