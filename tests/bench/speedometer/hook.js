@@ -1,7 +1,7 @@
 // The results hook of the Speedometer cases (tests/bench/run_speedometer.py; not part of Speedometer): the guest init
 // loads it before Speedometer's resources/main.mjs, so its DOMContentLoaded listener runs first and wraps the
 // benchmark client before prepareUI() starts the run (?startAutomatically). It POSTs progress (/log) and the results
-// (/done: the score, each iteration's, every suite's mean and values in ms) to serve.py, which prints them.
+// (/done: the score, each iteration's, every suite's mean and values in ms; /steps before it: every test and sync/async step's) to serve.py, which prints them.
 (function () {
     const t0 = performance.now();
     function post(path, obj) {
@@ -32,6 +32,14 @@
             const suites = {};
             for (const m of Object.values(metrics))
                 if (!m.parent && m.children.length > 0) suites[m.name] = { mean: m.mean, values: m.values };
+            // Every metric below a suite (its tests, and their sync and async parts, as Speedometer names them): a /steps line
+            // before /done, which ends the server. Never allowed to lose the results.
+            try {
+                const steps = {};
+                for (const m of Object.values(metrics))
+                    if (m.parent) steps[m.name] = { parent: typeof m.parent === "object" ? m.parent.name : m.parent, mean: m.mean, values: m.values };
+                post("/steps", { steps });
+            } catch (e) {}
             post("/done", {
                 score: s.mean, scoreText: s.formattedMeanAndDelta, perIteration: this._measuredValuesList.map((v) => v.score),
                 geomeanMs: metrics.Geomean ? metrics.Geomean.mean : null, suites, ua: navigator.userAgent,

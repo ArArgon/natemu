@@ -19,7 +19,9 @@ and exits, and the init powers off. Nothing leaves the guest: it has only the lo
 
 The numbers are Speedometer's own: per boot its score (the mean of the iterations' scores, higher is better), each
 iteration's score and each suite's mean time in ms. Each of BOOTS boots is one line of OUT/bench.jsonl; OUT/result.json
-holds the median of the boots' scores with their spread (min, max) and each suite's median of the boots' means. 3 boots
+holds the median of the boots' scores with their spread (min, max) and each suite's median of the boots' means, and every
+boot's iterations (`iteration_scores`, `suite_iterations`: each suite's ms per iteration, `steps`: the page's per-test and
+sync/async values) for tests/bench/speedometer_ab.py, which compares two sets of runs suite by suite. 3 boots
 of 5 iterations keep a case under about 10 minutes on an M4 (natemu about 140 s a boot, QEMU about 200 s).
 
 natemu: 4 vCPUs, 4 GiB, its translation cache off (as the other guest benchmarks): every boot translates Firefox from
@@ -60,6 +62,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import guest_userland as gu
+from speedometer_ab import parse_json_line
 from io_common import digest, write_json
 
 # Speedometer 3.1's 20 suites, in its order.
@@ -125,9 +128,10 @@ def tail() -> bytes:
 
 def parse(serial: str) -> dict:
     """One boot's results from its console: Speedometer's (the hook's /done), the page's errors, progress, the guest."""
-    done = re.search(r'^SP /done (\{.*\})\s*$', serial, re.M)
-    try: res = json.loads(done.group(1)) if done else None
-    except ValueError: res = {'error': 'unreadable /done line'}
+    # (the tag need not start a line: a long /steps line has been seen to lose its newline, /done following on the same line)
+    done = re.search(r'SP /done \{', serial)
+    res = parse_json_line(serial, '/done') if done else None
+    if done and res is None: res = {'error': 'unreadable /done line'}
     errors = []
     for m in re.finditer(r'^SP /log (\{.*\})\s*$', serial, re.M):
         try: d = json.loads(m.group(1))
@@ -137,9 +141,10 @@ def parse(serial: str) -> dict:
     bugs = re.search(r'^SP-BUGS (?:bugs\s*:\s*)?(.*)$', serial, re.M)
     begin = re.search(r'^SP-BEGIN cpus=(\d+) iter=(\d*)', serial, re.M)
     suites = (res or {}).get('suites') or {}
+    steps = (parse_json_line(serial, '/steps') or {}).get('steps')
     return {'score': (res or {}).get('score'), 'score_text': (res or {}).get('scoreText'),
             'per_iteration': (res or {}).get('perIteration'), 'geomean_ms': (res or {}).get('geomeanMs'),
-            'suites': {n: suites[n]['mean'] for n in SUITES if n in suites}, 'suite_values': {n: s.get('values') for n, s in suites.items()},
+            'suites': {n: suites[n]['mean'] for n in SUITES if n in suites}, 'suite_values': {n: s.get('values') for n, s in suites.items()}, 'steps': steps,
             'unknown_suites': sorted(set(suites) - set(SUITES)), 'error': (res or {}).get('error'), 'done': res is not None,
             'ua': (res or {}).get('ua'), 'page_errors': errors, 'hook': 'SP-NO-HOOK' not in serial,
             'firefox_exited': 'SP-FF-EXITED' in serial, 'cpus': int(begin.group(1)) if begin else None,
@@ -171,7 +176,12 @@ def summary(boots: list) -> dict:
     """The median and spread of the boots' scores and geomeans, each suite's median of the boots' means."""
     def stats(xs): return {'median': statistics.median(xs), 'min': min(xs), 'max': max(xs), 'all': xs}
     return {'score': stats([b['score'] for b in boots]), 'geomean_ms': stats([b['geomean_ms'] for b in boots]),
-            'score_text': [b['score_text'] for b in boots], 'suites': {n: stats([b['suites'][n] for b in boots]) for n in SUITES}}
+            'score_text': [b['score_text'] for b in boots], 'suites': {n: stats([b['suites'][n] for b in boots]) for n in SUITES},
+            # every boot's iterations (tests/bench/speedometer_ab.py compares runs with them): the scores, each suite's times
+            # in ms, and the page's per-test and sync/async step values when its hook gave them
+            'iteration_scores': [b['per_iteration'] for b in boots],
+            'suite_iterations': {n: [b['suite_values'][n] for b in boots] for n in SUITES},
+            'steps': [b.get('steps') for b in boots]}
 
 
 def run(args) -> int:

@@ -420,6 +420,40 @@ The image's expected outputs are recorded by whichever machine builds it, and ev
 Switching builders builds a new image rather than reusing the other one's. Not
 in the framework yet: the drift canary and stored baselines (`tools/bench/canary.py`), whose inputs still live in `natemu-raw`.
 
+### Comparing Speedometer runs
+
+Speedometer's own score hides which suites moved, and a single run is within a few percent of another run of the same
+build. Every Speedometer run therefore keeps its per-suite, per-iteration times: the Firefox cases
+(`speedometer-*`, `run_speedometer.py`) in `result.json` (`suite_iterations`: per suite, per boot, the five iterations'
+ms; `iteration_scores`; `steps`: the page's per-test and sync/async step values) and `bench.jsonl`; the Chromium cases
+(`desktop-kde-browser*`, `run_desktop.py`) in `result.json` (`speedometer.suites`: mean and iterations per suite;
+`speedometer.steps`) and as a table in `report.md`. Both read the one results line the page's hook prints on the console.
+
+```sh
+python3 tools/vmlock.py shared python3 tests/bench/speedometer_ab.py \
+    --base .natemu/runs/RUN1 .natemu/runs/RUN2 ... --change .natemu/runs/RUN3 .natemu/runs/RUN4 ... [--iterations all|skip-first|first]
+```
+
+Any number of runs a side, of one browser on one machine (the tool refuses otherwise); runs recorded before this tool
+existed work too, from their `boot-N.serial`. Per suite and side it takes the geometric mean of the time over every boot
+and iteration. The headline is the paired change over the 20 suites (the mean log ratio): a 95% confidence interval from
+Student's t over the suites, a second one from a bootstrap that resamples the boots and, inside each, the iterations
+2.. (the same way for every suite), the suites faster and slower, the score of each side, and the same paired change
+for iteration 1 alone (the cold costs: translation, JIT warm-up) and for iterations 2.. alone. `--iterations
+skip-first` leaves iteration 1 out of everything. A suite whose iterations 2.. spread more than 15% on a side is marked
+`! noisy`. The verdict is `beyond noise` only when the t interval excludes 0, and it says when the bootstrap interval
+does not.
+
+What the two intervals mean: the t interval measures how consistently the suites move together, so it is narrow
+whenever every suite shifts a little the same way, and it knows nothing of run-to-run noise. The bootstrap is the
+run-to-run noise (what another set of boots could have given) and is the wider one with few boots. Trust a change when
+both exclude 0. Three runs of three boots a side (the hash experiment: Firefox, natemu, 9 boots a side) left a 2.5%
+change with a t interval of -3.8..-1.3% and a bootstrap interval that still reached 0; the Chromium case runs one boot
+of 5 iterations, so a decision on it needs several runs a side (five or more) before the bootstrap says anything
+beyond the iterations of one boot. A single run a side only shows which suites move: it never makes a verdict. Run the
+two sides interleaved (A, B, A, B) on the same machine, as [Benchmarks](#benchmarks) says, so a drifting machine
+does not look like a change.
+
 ## The debug tier
 
 ```sh

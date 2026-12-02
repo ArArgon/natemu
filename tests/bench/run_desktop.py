@@ -754,19 +754,24 @@ def analyse_boot(b: dict, perf: Path | None) -> dict:
 
 
 def sp_results(lines):
-    done = next((l for l in lines if l.startswith('SP /done ')), None)
-    res = None
-    if done:
-        try: res = json.loads(done[len('SP /done '):])
-        except ValueError: res = {'error': 'unreadable /done line'}
+    from speedometer_ab import parse_json_line
+    text = '\n'.join(lines)
+    # (the tag need not start a line: a long /steps line has been seen to lose its newline, /done following on the same line)
+    res = parse_json_line(text, '/done')
+    if res is None and 'SP /done {' in text: res = {'error': 'unreadable /done line'}
     logs = []
     for l in lines:
         if l.startswith('SP /log '):
             try: logs.append(json.loads(l[len('SP /log '):]))
             except ValueError: pass
     gpu = next((d for d in logs if 'webgl' in d or 'webgl_error' in d), None)
+    suites = {n: {'mean': v.get('mean'), 'values': v.get('values')} for n, v in ((res or {}).get('suites') or {}).items() if isinstance(v, dict)}
+    steps = (parse_json_line(text, '/steps') or {}).get('steps')
     return {'score': (res or {}).get('score'), 'score_text': (res or {}).get('scoreText'),
             'per_iteration': (res or {}).get('perIteration'), 'error': (res or {}).get('error'), 'ua': (res or {}).get('ua'),
+            # each suite's mean ms and its iterations' (the page's own), and the per-test sync/async steps when the hook gave them
+            # (tests/bench/speedometer_ab.py compares runs with them)
+            'suites': suites or None, 'steps': steps,
             'webgl': gpu, 'page_errors': [d for d in logs if 'error' in d][:10]} if (res or gpu) else None
 
 
@@ -1001,6 +1006,16 @@ def markers_for_sampler(path: Path, b: dict, a: dict):
         for ns, text in sorted((r for r in rows if r[0] is not None), key=lambda r: r[0]): f.write(f'{ns}\t{text}\n')
 
 
+def speedometer_suite_lines(sp) -> list:
+    """Per suite the page's mean ms and each iteration's (iteration 1 carries the cold costs); [] without them."""
+    suites = (sp or {}).get('suites')
+    if not suites: return []
+    out = ['', '| Speedometer suite | mean ms | per iteration (ms) |', '|---|---:|---|']
+    for n, s in suites.items():
+        out.append(f'| {n} | {"-" if s.get("mean") is None else f"{s["mean"]:.1f}"} | {", ".join(f"{v:.0f}" for v in s.get("values") or [])} |')
+    return out + ['']
+
+
 def report_md(result) -> str:
     """result.json as text: per boot the session, then a table of the windows."""
     out = [f'# {result["name"]} ({result["emu"]})', '',
@@ -1011,6 +1026,7 @@ def report_md(result) -> str:
         a = b.get('analysis') or {}
         if a.get('session'): out.append('session: ' + ', '.join(f'{k} {v}' for k, v in a['session'].items()))
         if b.get('speedometer'): out.append(f'Speedometer: {b["speedometer"].get("score_text")} (webgl {b["speedometer"].get("webgl")})')
+        out += speedometer_suite_lines(b.get('speedometer'))
         if (a.get('webtooling') or {}).get('runs'):
             from run_web_tooling import runs_lines
             out += ['', 'Web Tooling Benchmark, runs on the same page:', '```', *runs_lines(a['webtooling']['runs']), '```']

@@ -9,7 +9,7 @@ class H(http.server.SimpleHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get('Content-Length', 0))).decode(errors='replace')
         self.send_response(204); self.end_headers()
-        print(f'SP {self.path} {body}', flush=True)
+        print(f'\nSP {self.path} {body}', flush=True)     # (a leading newline: a long line has lost its own end on the console)
         if self.path == '/done': os._exit(0)
 
 
