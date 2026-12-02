@@ -85,6 +85,9 @@ pub struct Config {
     pub uefi_image: Option<PathBuf>,
     pub uefi_code: Option<PathBuf>,
     pub uefi_vars: Option<PathBuf>,
+    /// `[boot.uefi] nvram`: the VM's variables file, which natemu creates from the image's variables on first use and
+    /// writes whenever the machine stops (`crate::nvram`); `None`: the variables live in guest memory only.
+    pub uefi_nvram: Option<PathBuf>,
     pub uefi_table: bool,
     /// What a guest reset does (`machine.on_reset`); `None`: by the boot method ([`Config::restarts`]).
     pub on_reset: Option<OnReset>,
@@ -167,7 +170,11 @@ impl Config {
     }
     /// A UEFI boot is asked for (a `[boot.uefi]` table, `--uefi` or a `boot.uefi.*` key), complete or not.
     fn uefi_asked(&self) -> bool {
-        self.uefi_table || self.uefi_image.is_some() || self.uefi_code.is_some() || self.uefi_vars.is_some()
+        self.uefi_table
+            || self.uefi_image.is_some()
+            || self.uefi_code.is_some()
+            || self.uefi_vars.is_some()
+            || self.uefi_nvram.is_some()
     }
     /// Whether a guest reset starts the machine again: `machine.on_reset`, by default yes in a UEFI boot (a firmware's
     /// boot manager, an installer's last step and a guest's `reboot` count on it) and no otherwise (a kernel boot and
@@ -220,6 +227,7 @@ impl Config {
             uefi_image: None,
             uefi_code: None,
             uefi_vars: None,
+            uefi_nvram: None,
             uefi_table: false,
             on_reset: None,
             initrd: None,
@@ -334,6 +342,7 @@ struct FUefi {
     image: Option<PathBuf>, // one of image, or code and vars, after merging with --uefi (see `validate`)
     code: Option<PathBuf>,
     vars: Option<PathBuf>,
+    nvram: Option<PathBuf>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -532,6 +541,7 @@ fn apply_file(cfg: &mut Config, f: FileConfig, base: &Path) -> Res<()> {
             cfg.uefi_image = u.image.map(|p| rel(base, &p));
             cfg.uefi_code = u.code.map(|p| rel(base, &p));
             cfg.uefi_vars = u.vars.map(|p| rel(base, &p));
+            cfg.uefi_nvram = u.nvram.map(|p| rel(base, &p));
         }
         if let Some(k) = b.kernel {
             cfg.kernel_table = true;
@@ -864,7 +874,7 @@ fn apply_flags(
 
 /// Every setting name `--set` accepts besides the per-device `disk.ID.*` and `nic.ID.*` (`set` has a handler for each; a test
 /// walks this table, and `apply_flags` asserts each name it claims is here or is a device key).
-const KEYS: [&str; 51] = [
+const KEYS: [&str; 52] = [
     "machine.ram",
     "machine.vcpus",
     "machine.transport",
@@ -895,6 +905,7 @@ const KEYS: [&str; 51] = [
     "boot.uefi.image",
     "boot.uefi.code",
     "boot.uefi.vars",
+    "boot.uefi.nvram",
     "debug.check_reuse",
     "debug.pool",
     "debug.pci_testdev",
@@ -1072,6 +1083,7 @@ fn set(cfg: &mut Config, arg: &str, seen: &mut BTreeSet<String>) -> Res<()> {
         "boot.uefi.image" => cfg.uefi_image = Some(path()),
         "boot.uefi.code" => cfg.uefi_code = Some(path()),
         "boot.uefi.vars" => cfg.uefi_vars = Some(path()),
+        "boot.uefi.nvram" => cfg.uefi_nvram = Some(path()),
         "debug.check_reuse" => cfg.check_reuse = boolish(text).map_err(err)?,
         "debug.pool" => cfg.pool = boolish(text).map_err(err)?,
         "debug.pci_testdev" => cfg.pci_testdev = boolish(text).map_err(err)?,

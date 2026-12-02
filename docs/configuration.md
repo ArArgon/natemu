@@ -104,6 +104,7 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | | `initrd`, `cmdline` | none, empty | Initramfs and kernel command line |
 | `[boot.uefi]` | `image` | none | UEFI firmware (OVMF) in one file, `OVMF.fd` (`--uefi FILE`; [below](#booting-through-uefi)) |
 | | `code`, `vars` | none | The same firmware as its two files, `OVMF_CODE.fd` and `OVMF_VARS.fd` (`--uefi CODE,VARS`); give `image`, or these two |
+| | `nvram` | none | The VM's variables file, which natemu creates on first use and saves whenever it stops the machine ([below](#booting-through-uefi)); none: the variables live in memory only |
 | `[boot.firmware]` | `image` | none (required) | A firmware image to boot instead of a kernel (`--firmware FILE`; see below) |
 | | `start` | `"reset"` | `"reset"` or `"flat32"`: where the first processor starts (see below) |
 | `[[disk]]` | `id`, `path` | required | A disk image |
@@ -173,6 +174,7 @@ fexc = "build/fexc"
 
 [boot.uefi]
 image = "OVMF.fd"                 # or: code = "OVMF_CODE.fd" and vars = "OVMF_VARS.fd"
+nvram = "debian.nvram"            # the VM's variables, kept from one start to the next (optional)
 
 [[disk]]
 id = "root"
@@ -227,21 +229,45 @@ Not supported:
 - Builds for another machine than QEMU's `pc` (i440FX) or for 32-bit processors: `OvmfPkgIa32`, the `microvm` and
   cloud-hypervisor builds, and firmware for other architectures.
 
-**Variables.** UEFI firmware keeps settings (the boot order, boot entries an installer adds) in variables. The
-image is read-only to the guest, so OVMF keeps them in the guest's memory, and natemu starts every start of the
-machine, a restart after a guest reset included, with empty memory and the image's contents. So:
+**Variables.** UEFI firmware keeps settings (the boot order, boot entries an installer adds, `BootNext`) in variables.
+The image is read-only to the guest, so OVMF keeps them in the guest's memory, starting from the image's own (its
+variables region, the first 528 KiB of a 4 MiB `OVMF.fd`, or the whole `OVMF_VARS.fd`) at every start of the machine.
+`nvram` keeps them for the VM in a file of its own:
 
-- A variable the operating system sets (`efibootmgr`, `BootNext`, an installer's boot entry, `systemctl reboot
-  --firmware-setup`) is lost at the next reset, before the restart it was meant for, and at natemu's exit. This
-  differs from QEMU with `-bios`, where memory and with it OVMF's variables survive a guest reset (not a power-off).
+- The first launch that names the file creates it from the image's variables (the same bytes as `OVMF_VARS.fd`). From
+  then on the firmware starts with the file's contents instead of the image's. `image`, `code` and `vars` are only
+  read, never written; naming one of them as `nvram` is refused.
+- natemu saves the variables to the file whenever it stops the machine: when the guest powers it off, when the guest
+  resets it (before the machine starts again, so the next start sees them), when the guest's kernel panics (Linux
+  writes its crash record to a variable just before, where the kernel is set up to), and when natemu ends the run itself
+  (`quit` on the control socket, Ctrl-A x, Ctrl-C or SIGTERM once, a stuck guest, an instruction natemu cannot run, a
+  host error). It finds OVMF's variable store in the guest's memory by its header and writes a new file beside the
+  old one, then puts it in its place, so the file is always one whole store. It prints
+  `natemu: UEFI variables saved to FILE` (or `unchanged in FILE`); if the guest's memory holds no store (the firmware
+  stopped before it made one, or the image is not OVMF) or more than one, it says so in one line and leaves the file
+  as it was.
+- Nothing is saved while the machine runs. If natemu is killed outright (`kill -9`, a second Ctrl-C, the Mac losing
+  power), the changes since the machine last started are lost, and the file has what the last stop saved.
+- A file is one VM's: natemu holds a lock on it while it runs, and a second natemu given the same file is refused
+  (`... is in use by another natemu`). A file made for another OVMF build (whose variables region has another size)
+  is refused too; delete it to start again from the image's variables.
+
+The file holds the firmware's whole variable store: OVMF's own settings, the boot entries and anything the operating
+system stored (`efibootmgr`, `systemctl reboot --firmware-setup`, `BootNext`). With `--uefi` on the command line, give
+it with `--set boot.uefi.nvram=FILE`.
+
+Without `nvram` the variables live in memory only, and natemu starts every start of the machine, a restart after a
+guest reset included, from the image's:
+
+- A variable the operating system sets is lost at the next reset, before the restart it was meant for, and at natemu's
+  exit. This differs from QEMU with `-bios`, where memory and with it OVMF's variables survive a guest reset (not a
+  power-off).
 - A variable set while the firmware itself runs (its setup screens, the EFI shell) can come back: OVMF writes
   those to a file named `NvVars` on a disk's EFI system partition when it can write there, and reads the file at
   its next start (edk2's `PlatformBootManagerLib`; natemu has no test of it).
 
 After either, the firmware boots a disk by its standard loader, `\EFI\BOOT\BOOTX64.EFI` on the disk's EFI system
-partition (the Debian cloud image has one). A later version will
-keep the variables in a file for each VM, made from the image's; `image`, `code` and `vars` will mean what they
-mean now, and the files they name will still never be written.
+partition (the Debian cloud image has one).
 
 **What the firmware sees.** The disks, the network device, the entropy device and the consoles, on PCI only (OVMF
 does not look for virtio-mmio devices; a UEFI boot's transport default is `pci`, and a device put on `mmio` is
@@ -274,7 +300,8 @@ keyboard controller's reset line or the reset control register at port CF9H):
   does for that request, and does not start the machine again. A client of the
   [control API](control-api.md) gets `stopped` with the reason `reset` and its connection ends; the socket is there
   again, at the same path, for the next start. Network connections of the guest end, and the forwards are set up
-  again. UEFI variables the guest stored are gone (above).
+  again. UEFI variables the guest stored are saved to the VM's variables file first, if it has one (`nvram`, above);
+without one they are gone.
 - `"exit"`: natemu ends with `natemu: Power(2)` and exit status 2, as QEMU does with `-no-reboot`.
 
 The default is `"restart"` in a UEFI boot and `"exit"` in a kernel boot and in a `[boot.firmware]` boot. A kernel
@@ -447,6 +474,9 @@ none) and the key. All of these are found before the VM starts, and the process 
 | `boot.uefi: vars FILE is a whole image, code and variables (which goes in image, alone)` | `vars` names a whole `OVMF.fd` |
 | `boot.uefi: image FILE holds only the firmware's variables (OVMF_VARS.fd): give the code too, as code and vars` | `image` names half a firmware (also `only the firmware's code`) |
 | `FILE is N bytes: a firmware image is at most 16 MiB (is it a disk image?)` | A firmware file (`[boot.uefi]` or `[boot.firmware]`) that is too large; nothing of it was read |
+| `boot.uefi: nvram FILE is in use by another natemu (two VMs cannot share a variables file)` | Another natemu runs with this variables file |
+| `boot.uefi: nvram FILE is not this firmware's variables (N bytes; this firmware's are M bytes ...)` | The file was made for another OVMF build, or is not a variables file |
+| `boot.uefi: nvram FILE is the firmware's own file ...` | `nvram` names the image or `OVMF_VARS.fd`, which natemu never writes |
 | `c.toml: machine.on_reset: bad value "never": restart or exit` | `on_reset` is another word |
 | `c.toml: machine.on_reset = "restart": disk "d" is a snapshot disk, whose changes a restart would throw away` | A restart was asked for with a snapshot disk (also with a profile or a timing log) |
 | `c.toml: [boot.kernel] needs image (or pass --kernel FILE)` | The table has no kernel |
@@ -496,8 +526,9 @@ none) and the key. All of these are found before the VM starts, and the process 
 - A console on MMIO needs one of the interrupt lines 16-23 that no other MMIO device holds, and one on
   PCI a slot after the disks'; a launch without one is refused, naming the console.
 - One display, of at most 64 MiB of video memory (see [A display](#a-display)).
-- A UEFI boot keeps the firmware's variables in memory, has no Secure Boot, and takes OVMF images that need no
-  System Management Mode ([Booting through UEFI](#booting-through-uefi)).
+- A UEFI boot keeps the firmware's variables in memory, saved to the VM's variables file (`nvram`) only when natemu
+  stops the machine; it has no Secure Boot, and takes OVMF images that need no System Management Mode
+  ([Booting through UEFI](#booting-through-uefi)).
 - Disk images are detected by content, not name (raw or qcow2; VMDK, VHDX, VDI, VHD and DMG are
   refused by name).
 - **Overlays.** A disk with `backing` is a qcow2 overlay over that base (raw or qcow2). If `path`

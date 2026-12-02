@@ -22,8 +22,11 @@
 //! holding the variables and the code (OVMF.fd), or `--uefi CODE,VARS` (`[boot.uefi] code` and `vars`) for the two parts
 //! (OVMF_CODE.fd and OVMF_VARS.fd), which natemu puts together as the one file has them (the variables below the code,
 //! [`uefi_image`]). It is the firmware boot above from the reset state, with PCI as the transport's default and a guest
-//! reset starting the machine again. The variables are kept in the guest's memory: what the guest stores is lost when the
-//! machine restarts or natemu exits (docs/configuration.md, "Booting through UEFI").
+//! reset starting the machine again. The firmware keeps its variables in the guest's memory; `[boot.uefi] nvram` (or
+//! `--set boot.uefi.nvram=FILE`) names the VM's variables file ([`nvram`]): created from the image's variables on first
+//! use, locked for the process, given to the firmware as its variables at every start, and saved from guest memory
+//! whenever a run of the machine ends, however it ends (a hard kill loses that run's changes). Without it what the guest
+//! stores is lost when the machine restarts or natemu exits (docs/configuration.md, "Booting through UEFI").
 //!
 //! **Guest reset.** `machine.on_reset`: `restart` starts the machine again in this process ([`boot`]'s loop: the
 //! configuration and the input files as first read, the disks as the guest left them, COM1's file and the debug
@@ -77,6 +80,7 @@
 //! controller with a PS/2 keyboard and mouse (`natemu::ps2`, `natemu::linux::Boot::ps2`); without it port 64H only
 //! takes the reset command FEH. Either way `reboot=k` ends the run with `Power(2)`.
 mod config;
+mod nvram;
 use clap::{CommandFactory, FromArgMatches};
 use natemu::execution::Stop;
 use natemu::linux::{Transport, Transports};
@@ -636,6 +640,9 @@ struct Launch {
     serial: Option<std::fs::File>,
     /// `--serial-stdin` in a launch that can start again.
     stdin: Option<StdinPump>,
+    /// `[boot.uefi] nvram`: the VM's variables file, locked for the process; each run's image gets its contents as the
+    /// variable region, and each run's end saves the firmware's store back ([`nvram`]).
+    nvram: Option<nvram::Nvram>,
 }
 impl Launch {
     /// The input files for the next run ([`Launch::inputs`]).
@@ -685,6 +692,17 @@ fn boot(cli: Cli) -> natemu::Result<Stop> {
         None => cfg.firmware.as_deref().map(read_firmware).transpose()?,
     };
     let initrd = cfg.initrd.as_deref().map(read).transpose()?;
+    // The VM's variables file: created from the image's variable region on first use, locked for this process.
+    let nvram = match (&cfg.uefi_nvram, &firmware, cfg.uefi()) {
+        (Some(path), Some(image), Some(files)) => {
+            let inputs: Vec<&Path> = match files {
+                config::Uefi::Image(image) => vec![image],
+                config::Uefi::Pair { code, vars } => vec![code, vars],
+            };
+            Some(nvram::Nvram::open(path, &image[..nvram::region_len(image)], &inputs)?)
+        }
+        _ => None,
+    };
     let serial = match &cfg.serial_output {
         Some(path) => Some(std::fs::File::create(path).map_err(|e| format!("--serial {}: {e}", path.display()))?),
         None => None,
@@ -698,6 +716,7 @@ fn boot(cli: Cli) -> natemu::Result<Stop> {
         inputs: Some(Inputs { kernel, firmware, initrd }),
         serial,
         stdin: None,
+        nvram,
     };
     let mut starts = 0;
     loop {
@@ -724,9 +743,11 @@ fn run(launch: &mut Launch, starts: u32) -> natemu::Result<Stop> {
     let inputs = launch.inputs();
     let cfg = &launch.cfg;
     let mut boot = config::to_boot(cfg, launch.runtime.clone(), inputs.kernel, inputs.initrd)?;
-    boot.firmware = inputs.firmware.map(|image| natemu::boot::firmware::Firmware {
-        image,
-        start: cfg.firmware_start,
+    boot.firmware = inputs.firmware.map(|mut image| {
+        if let Some(nvram) = &launch.nvram {
+            nvram.patch(&mut image);
+        }
+        natemu::boot::firmware::Firmware { image, start: cfg.firmware_start }
     });
     boot.restarted = starts > 0;
     boot.serial = Some(match &launch.serial {
@@ -794,6 +815,14 @@ fn run(launch: &mut Launch, starts: u32) -> natemu::Result<Stop> {
         };
         Ok(outcome.each.swap_remove(first).unwrap().0)
     });
+    // However the run ended (a power-off, a reset before the next start, a guest panic, a cancel, natemu's own stop or
+    // error), the firmware's variables go to the VM's file: guest RAM is still there until `prepared` is dropped.
+    if let Some(nvram) = &mut launch.nvram {
+        // SAFETY: used only here, while `prepared` (which owns the backing) is alive, and after its run returned.
+        let ram = unsafe { prepared.guest() };
+        let ranges: Vec<(u64, u64)> = ram.regions().collect();
+        eprintln!("{}", nvram.save_from(&ranges, |gpa, out| ram.copy_out(gpa, out)));
+    }
     if let Some(server) = control {
         server.stopped(stop_reason(&stop));
     } // dropped: the socket is removed
@@ -1280,6 +1309,7 @@ mod tests {
                 inputs: Some(super::Inputs { kernel: vec![1; 64], firmware: None, initrd: Some(vec![2; 64]) }),
                 serial: None,
                 stdin: None,
+                nvram: None,
             }
         };
         let mut once = launch(&["--kernel", "k"]);

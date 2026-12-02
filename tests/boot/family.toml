@@ -319,6 +319,16 @@ argv = ["tests/boot/run_fw_boot.py", "--image", "cloud", "--backend", "natemu", 
         "--fexc", "{fexc}", "--stub", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
+# The firmware's variables in a file per VM (plan stage 4, D1; `[boot.uefi] nvram`): run_fw_boot.py --vars, four launches of the
+# checks-mode clone: a variable, a Boot0042 entry and BootNext written from Linux through efivarfs survive the in-process restart
+# (BootCurrent is the entry), the power-off and a guest panic, each by natemu's save when it stops the machine; a new file has none
+# of them (the negative control).
+[suite.cases."fw-debian-vars-natemu"]
+argv = ["tests/boot/run_fw_boot.py", "--image", "cloud", "--backend", "natemu", "--vcpus", "2", "--vars", "--timeout", "300",
+        "--fexc", "{fexc}", "--stub", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
+timeout = 1500
+
 # fw-installer: the Debian 13.7.0 netinst ISO as a read-only virtio disk (its hybrid image's EFI partition holds shim and GRUB):
 # GRUB's menu on COM1, the installer's own "Install" entry edited for a serial console (not typed commands), and a pass only when
 # the installer's log shows it mounted the ISO and read its .disk/info. Campaign tier (owner, December 2: too expensive for the affected
@@ -351,7 +361,7 @@ name = "fw-install-debian"
 kind = "judged"
 harness = "built_inputs.py:Runner"
 tier = "campaign"
-inputs = ["ovmf", "debian-netinst"]
+inputs = ["ovmf", "ovmf-24mhz", "debian-netinst"]
 params = { timeout = 7800 }
 
 [suite.cases."fw-install-debian-qemu"]
@@ -365,6 +375,14 @@ needs = { cores = 2 }
 [suite.cases."fw-install-debian-noremovable-qemu"]
 argv = ["tests/boot/run_fw_install.py", "--distro", "debian", "--removable", "no", "--expect-fresh-boot", "no-login", "--out", "{out}"]
 needs = { cores = 2 }
+
+# The same installation on natemu with the VM's variables file (plan stage 4, D1; `[boot.uefi] nvram`): the boot entry the
+# installer wrote from Linux is saved when its reboot ends the run, and the fresh launch boots the installed system by it
+# ("debian"), to the login prompt, with no removable-media loader on the disk.
+[suite.cases."fw-install-debian-noremovable-natemu"]
+argv = ["tests/boot/run_fw_install.py", "--distro", "debian", "--removable", "no", "--expect-fresh-boot", "login", "--backend", "natemu",
+        "--fexc", "{fexc}", "--stub", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
 
 [[suite]]
 name = "fw-install-fedora"

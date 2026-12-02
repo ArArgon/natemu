@@ -1674,6 +1674,18 @@ fn uefi_boot() {
     let c = load_args(&["--fexc", "f", "--uefi", "a", "--disk", "d.raw"]).unwrap();
     let boot = to_boot(&c, "rt".into(), vec![], None).unwrap();
     assert_eq!((boot.disks.len(), boot.disks[0].transport, boot.cmdline.as_str()), (1, Pci, ""));
+    // The variables file: in the table (relative to the file's folder) or by --set; --uefi keeps it (it names only the
+    // firmware); alone it is no UEFI boot, and with a kernel it is a second boot method.
+    let (d, c) = load_file(&format!("{eng}[boot.uefi]\nimage = \"i\"\nnvram = \"vm.nvram\"\n"), &["--uefi", "x"]);
+    let c = c.unwrap();
+    assert_eq!((c.uefi(), c.uefi_nvram.clone()), (Some(Uefi::Image(Path::new("x"))), Some(d.join("vm.nvram"))));
+    let c = load_args(&["--fexc", "f", "--uefi", "a", "--set", "boot.uefi.nvram=my.nvram"]).unwrap();
+    assert_eq!(c.uefi_nvram, Some("my.nvram".into()));
+    assert_eq!(load_args(&["--fexc", "f", "--uefi", "a"]).unwrap().uefi_nvram, None);
+    let e = err(load_args(&["--fexc", "f", "--set", "boot.uefi.nvram=n"]));
+    assert!(e.contains("[boot.uefi] needs the firmware"), "{e}");
+    let e = err(load_args(&["--fexc", "f", "--kernel", "k", "--set", "boot.uefi.nvram=n"]));
+    assert!(e.contains("[boot.uefi] needs the firmware"), "{e}");
 }
 
 /// A UEFI boot's virtio devices are on PCI unless the launch says otherwise: without a configuration file too, where a

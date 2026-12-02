@@ -105,3 +105,40 @@ def test_the_checks_must_end_by_the_guests_power_off():
     assert fw.judge_power_off(2, False, 'natemu: Power(2)\n')
     assert fw.judge_power_off(0, False, 'natemu: cpu: x\n')
 
+
+
+def test_the_vars_entry_is_the_esps_partition_and_the_loader(tmp_path):
+    """--vars: the Boot0042 option names the GPT's EFI system partition (number, start, size, signature) and the loader."""
+    import struct, uuid
+    disk = tmp_path / 'disk.raw'
+    esp, sig = uuid.UUID('c12a7328-f81f-11d2-ba4b-00a0c93ec93b').bytes_le, bytes(range(16))
+    header = b'EFI PART' + bytes(64) + struct.pack('<QII', 2, 4, 128)
+    entries = bytes(128) * 2 + esp + sig + struct.pack('<QQ', 2048, 262143) + bytes(128 - 48) + bytes(128)
+    disk.write_bytes(bytes(512) + header.ljust(512, b'\0') + entries)
+    opt = fw.vars_load_option(disk)
+    attrs, length = struct.unpack_from('<IH', opt)
+    desc = 'natemu-vars\0'.encode('utf-16-le')
+    assert attrs == 1 and opt[6:6 + len(desc)] == desc and len(opt) == 6 + len(desc) + length
+    path = opt[6 + len(desc):]
+    assert struct.unpack_from('<BBHIQQ', path) == (4, 1, 42, 3, 2048, 260096) and path[24:40] == sig and path[40:42] == b'\2\2'
+    assert path[42:46] == struct.pack('<BBH', 4, 4, 4 + 2 * 24) and path[46:-4].decode('utf-16-le') == '\\EFI\\debian\\shimx64.efi\0'
+    assert path[-4:] == b'\x7f\xff\x04\x00'
+
+
+def test_the_vars_judge():
+    """--vars: each boot's FWVAR fields against the plan, `!X` as anything but X; natemu's end and one save per stop."""
+    text = fw.plain(b'[  1.0] x\r\nFWVAR var=absent bootcurrent=0100 bootnext=absent boot0042=absent then=reboot now=step-1\r\n'
+                    b'FWVAR var=step-1 bootcurrent=4200 bootnext=absent boot0042=as-written then=poweroff now=step-2\r\n')
+    got = fw.vars_fields(text)
+    assert got[1]['bootcurrent'] == '4200' and got[0]['now'] == 'step-1'
+    _, _, _, want, rc, stop = fw.VARS_PLAN[0]
+    good = 'natemu: UEFI variables saved to vm.nvram\nnatemu: UEFI variables saved to vm.nvram\nnatemu: Power(1)\n'
+    assert fw.judge_vars('A', want, got, 0, False, good, rc, stop) == []
+    wrong = [dict(got[0]), dict(got[1], bootcurrent='0100')]
+    assert any('bootcurrent' in d for d in fw.judge_vars('A', want, wrong, 0, False, good, rc, stop))
+    assert any('saves said' in d for d in fw.judge_vars('A', want, got, 0, False, good.replace('saved to', 'x', 1), rc, stop))
+    assert any('status 2' in d for d in fw.judge_vars('A', want, got, 2, False, good, rc, stop))
+    found = good + 'natemu: UEFI variables: no variable store in the guest\'s memory\n'
+    assert any('no variable store' in d for d in fw.judge_vars('A', want, got, 0, False, found, rc, stop))
+    _, _, _, want_d, rc_d, stop_d = fw.VARS_PLAN[3]
+    assert any('var=' in d for d in fw.judge_vars('D', want_d, [dict(got[1], then='poweroff')], 0, False, good.split('\n', 1)[1], rc_d, stop_d))

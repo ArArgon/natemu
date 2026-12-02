@@ -369,6 +369,30 @@ recommended for M3, D6) would add 6-10.
 
 ### Stage 4: persistent variables
 
+**Built (December 2) as D1 decided, not the flash route below**, which is kept as the record of the earlier design.
+`[boot.uefi] nvram = "FILE"` (or `--set boot.uefi.nvram=FILE`) is the VM's variables file (`crates/cli/src/nvram.rs`):
+
+- Created on first use from the image's variable region, the first firmware volume (its length from the volume header:
+  84000H in the 4 MiB builds natemu tests, 20000H in 1 and 2 MiB builds; with the pair, the whole `OVMF_VARS.fd`).
+  EmuVariableFvbRuntimeDxe takes `EMU_FVB_SIZE` = 2 x `PcdFlashNvStorageFtwSpareSize` (2 x 42000H = 84000H, 2 x 10000H =
+  20000H) from the template only when the template's `FvLength` equals it (`Fvb.c` `ValidateFvHeader`, 611): the variable
+  store, the event log block, the FTW working block and the spare (`OvmfPkgDefines.fdf.inc`, `VarStore.fdf.inc`).
+- Each start of the machine gets the file's contents as the image's variable region; `image`, `code` and `vars` are read
+  only, and naming one of them as `nvram` is refused.
+- Whenever a run of the machine ends (power-off, reset before the in-process restart, pvpanic's panic stop, quit, Ctrl-C,
+  SIGTERM, a watchdog or another stop of natemu's, a host error after the run), natemu scans guest RAM at page boundaries
+  for the store (NV-data GUID, `_FVH`, revision 2, this length, header checksum, the variable store's header formatted and
+  healthy); exactly one must be found (a found store is skipped whole: its FTW spare can hold a copy of its header), and it
+  goes to the file through a new file, synced, locked and renamed over the old. None or several: one line, the file kept.
+  A hard kill loses the run's changes.
+- The file is locked (flock) for the process; a second natemu is refused. A file of another build's length is refused.
+
+Tests: unit tests in `nvram.rs` (finding the store in synthetic RAM, first-use creation, refusals, the lock across a
+save, the save's atomic replacement) and `config/tests.rs`; case `boot/fw-debian-vars-natemu` (a variable, a `Boot0042`
+entry for `\EFI\debian\shimx64.efi` and `BootNext` written through efivarfs survive the in-process restart, BootCurrent
+being 0042, a power-off and a guest panic; a new file has none of them); campaign case `fw-install-debian-noremovable-natemu`
+(the installer's own entry boots the installed system on a fresh launch).
+
 U13: with the image as ROM, OVMF keeps variables in RAM. An installer writes its boot entry from Linux through the
 runtime services (`efibootmgr`), after the point where OVMF's fallback of saving variables to a file on the ESP stops
 working, so that entry is lost at power-off. Whether the named distributions boot anyway is stage 2's answer; the

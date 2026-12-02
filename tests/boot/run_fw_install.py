@@ -3,6 +3,13 @@
 experiment S5a: is persistent variable storage needed for M3's exit?).
 
     tests/boot/run_fw_install.py --distro debian --out DIR [--vcpus N] [--iso-device virtio|cdrom] [--keep-disk]
+    tests/boot/run_fw_install.py --distro debian --backend natemu --fexc FEXC --stub NATEMU --runtime RUNTIME --out DIR ...
+
+`--backend natemu` (plan stage 4, D1) runs both launches under natemu's UEFI boot instead (the 24 MHz image,
+NATEMU_INPUT_OVMF_24MHZ, a config file in DIR with `machine.on_reset = "exit"` as QEMU's `-no-reboot`) with one variables
+file for the VM (`[boot.uefi] nvram`, DIR/vm.nvram): natemu creates it at the installation's start and saves the firmware's
+variables into it when the installer's reboot ends the run, so the boot entry the installer wrote is there at the second
+launch, which must boot the installed system by it (case fw-install-debian-noremovable-natemu: no removable-media loader).
 
 The reference only: the pinned QEMU 11.1.2 (NATEMU_QEMU_SYSTEM) under TCG, machine `pc`, `-bios OVMF.fd` (NATEMU_INPUT_OVMF):
 the image is ROM, so OVMF keeps its variables in RAM and loses them at power-off (finding U13), exactly natemu's situation.
@@ -372,11 +379,29 @@ def qemu(args, ovmf: pathlib.Path, disks: list) -> list:
     return cmd
 
 
+def natemu(args, ovmf: pathlib.Path, disks: list, work: pathlib.Path, tag: str) -> list:
+    """natemu's UEFI boot of `disks` (virtio-PCI, in order) with the VM's variables file, a reset ending the run."""
+    cache = os.environ.get('NATEMU_COMPILE_CACHE')
+    cfg = [f'[machine]\nram = "{RAM_MIB}M"\nvcpus = {args.vcpus}\ntransport = "pci"\non_reset = "exit"\n',
+           '[serial]\noutput = "stdout"\nstdin = true\n',
+           f'[engine]\nfexc = "{args.fexc}"\nruntime = "{args.runtime}"\n' + (f'compile_cache = "{cache}"\n' if cache else ''),
+           f'[boot.uefi]\nimage = "{ovmf}"\nnvram = "{work / "vm.nvram"}"\n']
+    for i, (path, ro, kind) in enumerate(disks):
+        if kind != 'virtio': raise SystemExit('natemu has no CD-ROM device: --iso-device virtio')
+        cfg.append(f'[[disk]]\nid = "d{i}"\npath = "{path}"\n' + ('readonly = true\n' if ro else ''))
+    (work / f'{tag}.natemu.toml').write_text('\n'.join(cfg))
+    return [args.stub, '--config', work / f'{tag}.natemu.toml']
+
+
+def vm(args, ovmf: pathlib.Path, disks: list, work: pathlib.Path, tag: str) -> list:
+    return natemu(args, ovmf, disks, work, tag) if args.backend == 'natemu' else qemu(args, ovmf, disks)
+
+
 def launch(cmd, work: pathlib.Path, tag: str):
     (work / f'{tag}.command.txt').write_text(' '.join(str(c) for c in cmd) + '\n')
     print(f'{tag}:', ' '.join(str(c) for c in cmd), flush=True)
     sub = work / tag; sub.mkdir(exist_ok=True)
-    return fb.Session(cmd, sub, env=dict(os.environ))
+    return fb.Session(cmd, sub, env={k: v for k, v in os.environ.items() if k != 'NATEMU_COMPILE_CACHE'})   # natemu's config file carries it
 
 
 DIALOG_STALL = 180        # seconds a critical dialog ([!!]: an answer the preseed did not give, a failed step) may stand silent
@@ -415,7 +440,7 @@ def tail(text: str, n: int = 4000) -> str:
 
 def install(args, d, ovmf, iso, target, seed, work) -> dict:
     disks = [(iso, True, args.iso_device), (target, False, 'virtio'), (seed, True, 'virtio')]
-    s = launch(qemu(args, ovmf, disks), work, 'install')
+    s = launch(vm(args, ovmf, disks, work, 'install'), work, 'install')
     t0 = time.time()
     try:
         diffs = d.drive(s, seed, args.grub_timeout)
@@ -431,6 +456,11 @@ def install(args, d, ovmf, iso, target, seed, work) -> dict:
         if not re.search(d.finished_re, text): diffs.append(f'COM1 never showed the installer\'s last step ({d.finished_re!r})')
         if not re.search(d.reboot_re, text): diffs.append(f'no reboot line from the kernel at the end ({d.reboot_re!r})')
     (work / 'install.tail.txt').write_text(tail(text) + '\n')
+    if args.backend == 'natemu' and not diffs:
+        err = (work / 'install' / 'stderr.log').read_text(errors='replace')
+        if 'natemu: UEFI variables saved to' not in err:
+            diffs.append('natemu did not save the variables when the installer\'s reboot ended the run: '
+                         + ' | '.join(l for l in err.splitlines() if 'UEFI variables' in l)[:300])
     return {'diffs': diffs, 'seconds': round(secs), 'end': how, 'rc': rc, 'dialogs': titles[-12:]}
 
 
@@ -443,8 +473,8 @@ BOOT_LINE = r'BdsDxe: (?:loading|starting|failed)[^\n]*'
 
 
 def fresh_boot(args, d, ovmf, target, work, esp: list) -> dict:
-    """The target disk alone, new RAM variables: the firmware's boot lines, a login prompt (booted) or the shell (not)."""
-    s = launch(qemu(args, ovmf, [(target, False, 'virtio')]), work, 'boot')
+    """The target disk alone, new RAM variables (natemu: the VM's variables file): the firmware's boot lines, a login prompt (booted) or the shell (not)."""
+    s = launch(vm(args, ovmf, [(target, False, 'virtio')], work, 'boot'), work, 'boot')
     t0, out = time.time(), {}
     try:
         got = None
@@ -499,18 +529,22 @@ def main():
     ap.add_argument('--removable', choices=('default', 'yes', 'no'), default='default',
                     help='debian: answer "Force GRUB installation to the EFI removable media path?" (default: the installer\'s own)')
     ap.add_argument('--keep-disk', action='store_true', help='keep the target disk (DIR/target.raw)')
+    ap.add_argument('--backend', choices=('qemu', 'natemu'), default='qemu')
+    ap.add_argument('--fexc'); ap.add_argument('--stub'); ap.add_argument('--runtime')
     ap.add_argument('--out', type=pathlib.Path, required=True)
     args = ap.parse_args()
+    if args.backend == 'natemu' and not (args.fexc and args.stub and args.runtime): raise SystemExit('--backend natemu needs --fexc, --stub and --runtime')
     work = args.out; work.mkdir(parents=True, exist_ok=True)
     d = DISTROS[args.distro]()
     d.removable = {'default': None, 'yes': True, 'no': False}[args.removable]
-    ovmf = pathlib.Path(os.environ['NATEMU_INPUT_OVMF']) / 'OVMF.fd'
+    ovmf = pathlib.Path(os.environ['NATEMU_INPUT_OVMF_24MHZ' if args.backend == 'natemu' else 'NATEMU_INPUT_OVMF']) / 'OVMF.fd'
+    (work / 'vm.nvram').unlink(missing_ok=True)          # natemu's: a new VM, created from the image's variables
     iso = d.iso = pathlib.Path(os.environ[d.iso_env]) / d.iso_file
     target = work / 'target.raw'
     target.unlink(missing_ok=True)
     with open(target, 'wb') as f: f.truncate(TARGET_BYTES)        # sparse: no block is written until the installer writes
     seed = d.seed(work)
-    case = f'fw-install-{d.name}' + ('-noremovable' if args.removable == 'no' else '') + '-qemu' + ('-cdrom' if args.iso_device == 'cdrom' else '')
+    case = f'fw-install-{d.name}' + ('-noremovable' if args.removable == 'no' else '') + f'-{args.backend}' + ('-cdrom' if args.iso_device == 'cdrom' else '')
     results, summary = [], {'case': case, 'iso': str(iso), 'iso_device': args.iso_device, 'vcpus': args.vcpus, 'ram_mib': RAM_MIB}
     try:
         inst = install(args, d, ovmf, iso, target, seed, work)
@@ -526,8 +560,12 @@ def main():
             summary['fresh_boot'] = boot
             ok = boot['reached'] == 'login'
             want = args.expect_fresh_boot == 'login'
+            what = 'with the variables the installation left' if args.backend == 'natemu' else 'with no variables'
             diffs = [] if ok == want else [
-                f"fresh boot with no variables: {boot['reached']} (want {args.expect_fresh_boot}); firmware: {' | '.join(boot['firmware_lines'])[:500]}"]
+                f"fresh boot {what}: {boot['reached']} (want {args.expect_fresh_boot}); firmware: {' | '.join(boot['firmware_lines'])[:500]}"]
+            # natemu: the boot manager started the installer's own entry ("debian"), not a removable-media loader.
+            if args.backend == 'natemu' and ok and not any(f'"{d.loader_dir}"' in l for l in boot['firmware_lines']):
+                diffs.append(f"the fresh boot did not start the installer's entry \"{d.loader_dir}\": {boot['firmware_lines']}")
             results.append({'name': f'{case}/fresh-boot', 'outcome': 'fail' if diffs else 'match', 'diffs': diffs})
             if 'shell_launch' in boot:
                 results.append({'name': f'{case}/shell-launch', 'outcome': 'match' if boot['shell_launch'] == 'login' else 'fail',
