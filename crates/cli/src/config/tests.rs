@@ -313,10 +313,11 @@ fn numeric_cmdline_stays_a_string() {
 fn paths_resolve_against_the_file_or_the_working_directory() {
     let _env = lock();
     let (d, c) = load_file(
-        "[engine]\nfexc = \"../build/fexc\"\ncompile_cache = \"off\"\n[boot.kernel]\nimage = \"vmlinuz\"\ninitrd = \"sub/initrd\"\n[serial]\noutput = \"s.log\"\n[debug]\nperf_log = \"/abs/p.log\"\n",
+        "[engine]\nfexc = \"../build/fexc\"\ncompile_cache = \"off\"\n[boot.kernel]\nimage = \"vmlinuz\"\ninitrd = \"sub/initrd\"\n[serial]\noutput = \"s.log\"\n[debug]\nperf_log = \"/abs/p.log\"\ndebugcon = \"fw.log\"\n",
         &[],
     );
     let c = c.unwrap();
+    assert_eq!(c.debugcon, Some(d.join("fw.log")));
     assert_eq!(c.kernel, Some(d.join("vmlinuz")));
     assert_eq!(c.initrd, Some(d.join("sub/initrd")));
     assert_eq!(c.fexc, Some(d.join("../build/fexc")));

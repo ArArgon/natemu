@@ -94,6 +94,8 @@ pub struct Config {
     /// Gather plan: `natemu::linux::Boot::inline_gather` (the AVX2 gathers inside generated code; on by default).
     pub inline_gather: bool,
     pub perf_log: Option<PathBuf>,
+    /// Debugging aid: the debug console at port 402H, written to this file (`natemu::linux::Boot::debugcon`).
+    pub debugcon: Option<PathBuf>,
     /// SIGINFO (Ctrl-T) prints every vCPU's state and the run goes on (`natemu::execution::inspect_on_signal`).
     pub inspect: bool,
     /// Seconds a vCPU may stay in the guest without a host exit, or in the host outside a translation, before the run ends
@@ -160,6 +162,7 @@ impl Config {
             fault_around: natemu::execution::parse_fault_around("16").unwrap(),
             inline_gather: true,
             perf_log: None,
+            debugcon: None,
             inspect: true,
             watchdog: None,
             control_socket: None,
@@ -302,6 +305,7 @@ struct FDebug {
     fault_around: Option<String>,
     inline_gather: Option<bool>,
     perf_log: Option<PathBuf>,
+    debugcon: Option<PathBuf>,
     inspect: Option<bool>,
     watchdog: Option<u64>,
     profile: Option<PathBuf>,
@@ -508,6 +512,7 @@ fn apply_file(cfg: &mut Config, f: FileConfig, base: &Path) -> Res<()> {
         }
         cfg.inline_gather = d.inline_gather.unwrap_or(cfg.inline_gather);
         cfg.perf_log = d.perf_log.map(|p| rel(base, &p)).or(cfg.perf_log.take());
+        cfg.debugcon = d.debugcon.map(|p| rel(base, &p)).or(cfg.debugcon.take());
         cfg.inspect = d.inspect.unwrap_or(cfg.inspect);
         cfg.watchdog = d.watchdog.or(cfg.watchdog);
         cfg.profile = d.profile.map(|p| rel(base, &p)).or(cfg.profile.take());
@@ -760,7 +765,7 @@ fn apply_flags(
 
 /// Every setting name `--set` accepts besides the per-device `disk.ID.*` and `nic.ID.*` (`set` has a handler for each; a test
 /// walks this table, and `apply_flags` asserts each name it claims is here or is a device key).
-const KEYS: [&str; 46] = [
+const KEYS: [&str; 47] = [
     "machine.ram",
     "machine.vcpus",
     "machine.transport",
@@ -796,6 +801,7 @@ const KEYS: [&str; 46] = [
     "debug.fault_around",
     "debug.inline_gather",
     "debug.perf_log",
+    "debug.debugcon",
     "debug.inspect",
     "debug.watchdog",
     "control.socket",
@@ -973,6 +979,7 @@ fn set(cfg: &mut Config, arg: &str, seen: &mut BTreeSet<String>) -> Res<()> {
         }
         "debug.inline_gather" => cfg.inline_gather = boolish(text).map_err(err)?,
         "debug.perf_log" => cfg.perf_log = Some(path()),
+        "debug.debugcon" => cfg.debugcon = Some(path()),
         "debug.inspect" => cfg.inspect = boolish(text).map_err(err)?,
         "debug.watchdog" => {
             cfg.watchdog = Some(text.parse().map_err(|_| err(format!("bad seconds {text:?}")))?)
@@ -1246,6 +1253,7 @@ pub fn to_boot(
         .collect();
     boot.pool = cfg.pool;
     boot.pci_testdev = cfg.pci_testdev;
+    boot.debugcon = cfg.debugcon.clone();
     boot.mapped_testdev = cfg.mapped_testdev;
     boot.display = cfg.display_on.then_some(cfg.display);
     boot.check_reuse = cfg.check_reuse;

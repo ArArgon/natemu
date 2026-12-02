@@ -15,6 +15,7 @@ pub mod clock;
 pub mod compile_cache;
 pub mod control;
 pub mod debug_exit;
+pub mod debugcon;
 pub mod devices;
 pub mod display;
 mod disk;

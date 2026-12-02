@@ -124,6 +124,7 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | | `fault_around` | `"16"` | A string. At a shadow miss, also map the neighbouring pages (a window of this many pages) that the guest's page table already maps as accessed: `off`, 8, 16, 32, 64 or 512 (`NATEMU_FAULT_AROUND` overrides it; [the fault-around plan](restructure/fault-around-plan.md)) |
 | | `inline_gather` | `true` | Run the AVX2 gathers inside translated code; `false` keeps every gather in natemu's resident, element by element, as a single-instruction step does (`NATEMU_INLINE_GATHER=on\|off` overrides it; [the gather plan](restructure/gather-fast-path-plan.md)) |
 | | `perf_log` | none | Write the timing log to a file |
+| | `debugcon` | none | Debugging aid: a debug console at I/O port 402H, as QEMU's `isa-debugcon`; every byte the guest writes there is appended to this file (OVMF's DEBUG builds write their log there). Each byte is a trip out of the guest, so leave it off when timing |
 | | `inspect` | `true` | SIGINFO (Ctrl-T in a terminal, `kill -INFO`) prints every vCPU's state and the run goes on |
 | | `watchdog` | `60` | Seconds a vCPU may run guest code without a host exit before the run ends with its report; a vCPU waiting that long in the host (outside a compile) is reported once and the run goes on |
 | | `pci_testdev` | `false` | Test option: a PCI test device for guest test programs (see below) |

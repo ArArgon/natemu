@@ -543,6 +543,9 @@ pub struct Boot {
     /// ([`crate::debug_exit`]): a write ends the run with `Stop::Power(pm::DEBUG_EXIT)`, the value in
     /// [`Prepared::debug_exit`]. Default off.
     pub debug_exit: bool,
+    /// Debugging aid (`debug.debugcon`, OVMF plan P1): the debug console at port 402H ([`crate::debugcon`]), its bytes
+    /// written to this file as the guest sends them (OVMF's DEBUG builds log there). Any boot kind. Default none.
+    pub debugcon: Option<PathBuf>,
     /// The pvpanic device at port 505H ([`crate::pvpanic`]), listed in the DSDT as `\_SB.PEVT` (a firmware boot has no
     /// tables but the device): the guest's PANICKED write ends the run with `Stop::Power(pm::PANIC)`; its CRASH_LOADED
     /// writes are counted in [`Prepared::pvpanic`]. Default off (the `natemu` CLI turns it on, `machine.pvpanic`).
@@ -620,6 +623,7 @@ impl Boot {
             transports: Transports::all(Transport::Mmio),
             mailbox: true,
             debug_exit: false,
+            debugcon: None,
             pvpanic: false,
             smbios: false,
             ps2: false,
@@ -785,6 +789,9 @@ impl Boot {
         } else {
             None
         };
+        if let Some(path) = &self.debugcon {
+            crate::debugcon::install(&mut devices, path)?;
+        }
         let sampler = sampler(&self.profile, self.vcpus, &backing, &mut devices)?;
         let mut virtio = Vec::new();
         let mut serials = Vec::new();
@@ -996,6 +1003,9 @@ impl Boot {
         } else {
             None
         };
+        if let Some(path) = &self.debugcon {
+            crate::debugcon::install(&mut devices, path)?;
+        }
         let sampler = sampler(&self.profile, self.vcpus, &backing, &mut devices)?;
         devices.strict = self.strict_unassigned;
         Ok(Prepared {
