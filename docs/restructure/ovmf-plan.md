@@ -421,6 +421,11 @@ distribution; any unattended answers pinned in the repository, no package from a
   display snapshot of its first screen.
 - [ ] What an installer needs that natemu lacks is a finding: fixed if small, brought to the owner if it is a device.
 - [ ] Roadmap M3 P3, optional: a Windows PE boot probe, one run, findings only.
+  Experiment (branch `exp-winpe`, December 2, a local ISO, not a framework case): Windows PE reaches its prompt and the
+  Windows 10 IoT ISO its Setup once natemu gives two things, both now built without any Windows input: the firmware boot's
+  FADT with word access for the PM1 blocks and dword for the PM timer (Windows' HAL bugchecks 0x5C on the undefined size;
+  `acpi.rs` `firmware_tables_take_the_window`, the `fw-debian-natemu` checks' FADT_GAS), and the CPU's MCE and MCA with no
+  bank plus IA32_FEATURE_CONTROL and IA32_TSC_ADJUST (`cpu_profile.json` sources.WIN, case `cpu-model`).
 
 **Cost:** 20-35 agent hours for three distributions, plus machine time. Confidence: low: each installer is a new
 unknown.

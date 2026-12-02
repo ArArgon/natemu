@@ -6,7 +6,8 @@ plan](m2-boot-interpreter-plan.md) sections 4, 6 and 7, and the contracts [m2-ex
 (the exit test's firmware), [real-code-suites.md](real-code-suites.md) (OVMF) and
 [interp-integration.md](interp-integration.md) (the interpreter's memory layer). The exit test's firmware runs whole at
 1, 2 and 4 CPUs and OVMF's `main32` and `reset` entries reach SEC with KVM's registers (`reset` through its MOV CR4
-640H: CR4.MCE is accepted though natemu's CPU does not present MCE, a recorded deviation: section 5).
+640H: CR4.MCE was accepted though natemu's CPU did not present MCE, a recorded deviation until the CPU presented MCE on
+December 2: section 5).
 
 ## 1. The region and its mapping
 
@@ -115,7 +116,8 @@ The image is read as memory everywhere it can be reached, and a store to it is d
   confirmed minor deviations are fine as long as OS boots are unaffected), and built: natemu accepts CR4.MCE writes
   without presenting MCE in CPUID, a recorded deviation (`tools/models/cpu_profile.json` `control.cr4.bits.MCE`, so
   `CR4_VALID` holds it: the interpreter's CR4 rule and the 64-bit MOV CR4 transaction share the mask); the known bug is
-  gone.
+  gone. Since December 2 the CPU presents MCE (and MCA, with no bank: Windows requires both), so the bit is valid by its
+  feature and the deviation is retired (`cpu_profile.json` `control.cr4.bits.MCE`, case `cpu-model`).
 - **Default boots:** the families `boot`, `programs`, `system`, `smp`, `interp`, `static` and `unit` (the final report
   names the run).
 
