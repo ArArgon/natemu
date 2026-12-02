@@ -24,12 +24,13 @@ initrd through the program driver's `boot-linux` (`--host`, `--runtime`: the fra
 (default 2 and 4), with the ACPI wakeup mailbox (the default) and without it (`--no-mailbox`: each AP waits for INIT and
 SIPI, and Linux starts it through its real-mode trampoline, which the boot-time interpreter runs). Busybox mounts /proc
 and /sys and prints, as `natemu-KEY=VALUE` lines: the guest's uptime, the CPUs /proc/cpuinfo lists and the online mask;
-for each AP n, the online mask after `echo 0` and after `echo 1` to its `online` file (`refused` when the write fails:
-Linux disables offlining with a version-0 mailbox, since it cannot start a CPU twice through one); the CPUs listed at
+for each AP n, the online mask after `echo 0` and after `echo 1` to its `online` file (`refused` when the write fails;
+with natemu's version-1 mailbox Linux 6.11 and later offline through its reset vector, docs/restructure/
+distro-boot-design.md); the CPUs listed at
 the end; and how many times the kernel took its warm-reset path (`smpboot: Setting warm reset code and vector.`, a
 pr_debug turned on by `dyndbg`: once per AP start, each writing CMOS 0FH and the real-mode vector at 467H and restoring
-them once the AP is up), then `poweroff -f`. Pass per boot: every CPU online at boot and at the end; without the
-mailbox each AP offline and online again, with it offlining refused; the warm-reset path once per AP start; the run
+them once the AP is up), then `poweroff -f`. Pass per boot: every CPU online at boot and at the end; each AP offline
+and online again, mailbox or not; the warm-reset path once per AP start; the run
 ended by the guest's ACPI S5 (`poweroff`); each AP where Linux 6.12's shutdown leaves it (`native_stop_other_cpus`:
 the reboot vector, then `stop_this_cpu`'s HLT loop with IF = 0; 6.12 parks no CPU with INIT), reported `halted`.
 Each boot's run time (the driver's `stats.seconds`, VM start to S5), the guest's uptime and the CMOS ports' (70H, 71H)
@@ -238,10 +239,10 @@ def startup_judge(n, mailbox, rep, fields):
     every = cpu_list(range(n))
     want = {'cpus': str(n), 'online': every, 'cpus-end': str(n), 'script': 'done'}
     for c in range(1, n):
-        want[f'off-{c}'] = 'refused' if mailbox else cpu_list(set(range(n)) - {c})
+        want[f'off-{c}'] = cpu_list(set(range(n)) - {c})
         want[f'on-{c}'] = every
     # do_boot_cpu takes the warm-reset path at every AP start (smpboot.c, x86_platform.legacy.warm_reset), mailbox or not.
-    want['warm-reset'] = str((n - 1) * (1 if mailbox else 2))
+    want['warm-reset'] = str((n - 1) * 2)
     diffs = [f'{k}: {fields.get(k)!r}, want {v!r}' for k, v in want.items() if fields.get(k) != v]
     if rep.get('stop') != 'poweroff':
         diffs.append(f"run ended {rep.get('stop')!r} {rep.get('reason', '')!r}, want poweroff")
