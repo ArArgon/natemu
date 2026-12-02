@@ -262,7 +262,7 @@ mod aml {
 
 /// The PCI bus as the tables describe it: each INTx function's (slot, GSI) for `_PRT`, whether the root bridge
 /// forwards the I/O window ([`IO_WINDOW`]: some function has an I/O BAR), and the memory window it forwards (the bus's,
-/// `pci::Bus::window`: [`Window::KERNEL`] in a direct kernel boot, `Window::firmware`'s in a firmware boot).
+/// `pci::Bus::window`: [`Window::KERNEL`] in a direct kernel boot, `pci::chipset::window`'s in a firmware boot).
 #[derive(Clone, Copy, Debug)]
 pub struct RootBridge<'a> {
     pub functions: &'a [(u8, u32)],
@@ -550,7 +550,7 @@ pub fn build_tables(
 /// without the multiprocessor wakeup mailbox (the firmware parks its own APs; the OS starts them with INIT and SIPI) and
 /// without virtio-MMIO devices (OVMF discovers virtio on PCI only), with `\_SB.PCI0` when the boot has a bus (`pci`),
 /// whose `_CRS` forwards the bus's 32-bit memory window where the firmware places BARs ([`RootBridge::window`]:
-/// `pci::platform::Window::firmware`'s, the bus's `pci::Bus::window`); `board` as in [`build_tables`]. The PS/2,
+/// `pci::chipset::window`'s, the bus's `pci::Bus::window`); `board` as in [`build_tables`]. The PS/2,
 /// pvpanic, RTC and COM1 entries are those of a kernel boot. The root bridge's `_CRS` also declares the I/O space as
 /// QEMU's i440FX does (WordIO 0000H-0CF7H and 0D00H-FFFFH), whether or not a function has an I/O BAR.
 pub fn build_firmware(vcpus: usize, pci: Option<RootBridge>, board: Board) -> Tables {
@@ -1042,7 +1042,7 @@ mod tests {
             assert_eq!(count(d, &IO_WINDOW_CRS[..6]), 2, "two WordIO descriptors, not the C000H window");
             assert!(!has(d, &IO_WINDOW_CRS));
             // B000H-B03FH lies inside the second range
-            assert!(0x0d00 <= 0xb000 && 0xb03f <= 0xffff);
+            assert!(0x0d00 <= PM_BASE && u32::from(PM_BASE) + 0x3f <= 0xffff);
             let k = build_tables(1, ACPI_NVS.0, &[], Some(root), false, board);
             assert_eq!(count(dsdt_of(&k), &IO_WINDOW_CRS[..6]), usize::from(io_window));
         }
@@ -1116,7 +1116,7 @@ mod tests {
         assert_eq!(dword(Window::KERNEL), PCI0_CRS[24..50]);
         let gib = 1u64 << 30;
         for (low_end, start, len) in [(3 * gib, 0xc000_0000u32, 0x3c00_0000u32), (2 * gib, 0x8000_0000, 0x7c00_0000)] {
-            let window = Window::firmware(low_end, Window::PC_TOP).unwrap();
+            let window = crate::pci::chipset::window(low_end).unwrap();
             assert_eq!((window.start(), window.end()), (start, 0xfc00_0000));
             let root = RootBridge { functions: &[(1, 16)], io_window: false, window };
             let t = build_tables(1, ACPI_NVS.0, &[], Some(root), true, Board::default());

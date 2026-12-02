@@ -1,7 +1,10 @@
-//! The chipset functions firmware reads, config space only: QEMU `pc`'s PIIX3 ISA bridge (00:01.0) and PIIX4 power
-//! management function (00:01.3), and PIIX3's reset control register at port CF9H. QEMU's devices are the behaviour
-//! reference for the identities (no code copied); OVMF's reads are the specification of what must be there
-//! (`PlatformInitLib/Platform.c`, `AcpiTimerLib/BaseRomAcpiTimerLib.c`, `ResetSystemLib.c`).
+//! What a firmware boot's machine type adds to the bus, for the one machine type natemu has (QEMU's `pc`, i440FX): the
+//! chipset functions firmware reads, config space only, the PIIX3 ISA bridge (00:01.0) and PIIX4 power management
+//! function (00:01.3) at [`SLOT`]; PIIX3's reset control register at port CF9H; and the 32-bit PCI window OVMF assigns
+//! BARs in on this machine ([`window`]). Every i440FX constant of a firmware boot is here, so another machine type (Q35)
+//! is a module of its own beside it. QEMU's devices are the behaviour reference for the identities (no code copied);
+//! OVMF's reads are the specification of what must be there (`PlatformInitLib/Platform.c`, `PlatformInitLib/MemDetect.c`,
+//! `AcpiTimerLib/BaseRomAcpiTimerLib.c`, `ResetSystemLib.c`).
 //!
 //! **ISA bridge**: 8086H:7000H, class 0601H, header type 80H (the bus sets the multi-function bit of function 0 of a slot
 //! with other functions, so `config_read` here shows 00H and the guest 80H), Command 0007H (I/O, memory, bus master, as
@@ -17,15 +20,47 @@
 //! state, ending the run exactly as port 64H's FEH does. OVMF writes 06H here, then falls back to 64H. The register lies
 //! inside the configuration ports (0xCF8..0xD00), so the bus routes byte accesses at CF9H to it ([`Bus::reset_control`]).
 use super::configuration::{PciBridgeSubclass, PciClassCode, PciConfiguration, PciHeaderType};
+use super::platform::Window;
 use super::{BARS, Bar, BarKind, Bus, Function};
 use crate::devices::{Access, Devices};
 use crate::pm;
 use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
+/// The slot of the chipset functions: OVMF reads the PIIX4 PM function at 00:01.3 (`POWER_MGMT_REGISTER_PIIX4`), and
+/// the ISA bridge is function 0 of the same device. Placement keeps it free of natemu's devices in a firmware boot.
+pub const SLOT: u8 = 1;
+/// The end of the 32-bit window OVMF gives the PCI host on i440FX: FC000000H, below the I/O APIC's and the HPET's fixed
+/// pages (`Platform.c`, `PlatformMemMapInitialization`: `PciSize = 0xFC000000 - PciBase`).
+pub const WINDOW_TOP: u32 = 0xFC00_0000;
+
+/// A firmware boot's PCI memory window on i440FX: the one OVMF assigns 32-bit BARs in, bottom up, for low RAM (RAM
+/// contiguous from address 0, as the firmware's `etc/e820` gives it) ending at `low_end`. OVMF's rule (`MemDetect.c`,
+/// `PlatformQemuUc32BaseInitialization`, its i440FX branch): Uc32Size = the largest power of two not above 4 GiB -
+/// `low_end`, so one variable MTRR covers [Uc32Base, 4 GiB) uncached, Uc32Base = 4 GiB - Uc32Size; the window is
+/// [Uc32Base, [`WINDOW_TOP`]) (`Platform.c`, `PlatformMemMapInitialization`: `PcdPciMmio32Base` = Uc32Base). So low RAM
+/// above 2 GiB (up to natemu's 3 GiB) gives C0000000H, and 2 GiB or less gives 80000000H. (Q35's start follows its
+/// ECAM range instead.) `Err` when `low_end` is 0, above 3 GiB (natemu's low RAM ends there,
+/// `natemu_abi::execution::LOW_RAM_END`) or not 2 MiB aligned.
+pub fn window(low_end: u64) -> crate::Result<Window> {
+    const GIB: u64 = 1 << 30;
+    if low_end == 0 || low_end > natemu_abi::execution::LOW_RAM_END || low_end % (2 << 20) != 0 {
+        return Err(format!(
+            "low RAM end {low_end:#x}: a 2 MiB multiple, nonzero, at most {:#x}",
+            natemu_abi::execution::LOW_RAM_END
+        ));
+    }
+    // 4 GiB - low_end is below 4 GiB (low_end > 0): its highest set bit is the power of two, at least 1 GiB here, so
+    // the start lies at or below C0000000H, far below the top.
+    let size = 1u64 << (63 - (4 * GIB - low_end).leading_zeros());
+    Window::new((4 * GIB - size) as u32, WINDOW_TOP)
+}
+
 const VENDOR: u16 = 0x8086;
-/// PM base address and the register's I/O space indicator (bit 0), as OVMF's `PIIX4_PMBA_VALUE` plus the indicator.
-const PMBA: u32 = 0xb001;
+/// PM base address (natemu's PM block, which OVMF's `PIIX4_PMBA_VALUE` also names) and the register's I/O space
+/// indicator (bit 0).
+const PMBA: u32 = crate::boot::acpi::platform::PM_BASE as u32 | 1;
+const _: () = assert!(PMBA == 0xb001);
 const PMREGMISC_PMIOSE: u32 = 1;
 const PMBA_REG: usize = 0x40 / 4;
 const PMREGMISC_REG: usize = 0x80 / 4;
@@ -169,11 +204,11 @@ impl ResetControl {
     }
 }
 
-/// Puts the PIIX3 ISA bridge at `slot`.0 and the PIIX4 PM function at `slot`.3 (the pair OVMF finds at 00:01 on an
-/// i440FX machine), and the reset control register at CF9H (a byte-wide part of `bus`'s configuration ports).
-pub fn install(bus: &mut Bus, devices: &Devices, slot: u8) -> crate::Result<()> {
-    bus.add(slot, 0, Chipset::isa_bridge())?;
-    bus.add(slot, 3, Chipset::pm())?;
+/// Puts the PIIX3 ISA bridge at 00:[`SLOT`].0 and the PIIX4 PM function at 00:[`SLOT`].3, and the reset control
+/// register at CF9H (a byte-wide part of `bus`'s configuration ports).
+pub fn install(bus: &mut Bus, devices: &Devices) -> crate::Result<()> {
+    bus.add(SLOT, 0, Chipset::isa_bridge())?;
+    bus.add(SLOT, 3, Chipset::pm())?;
     bus.reset_control(ResetControl::new(devices.power.clone()));
     Ok(())
 }
@@ -182,12 +217,10 @@ pub fn install(bus: &mut Bus, devices: &Devices, slot: u8) -> crate::Result<()> 
 mod tests {
     use super::*;
 
-    const SLOT: u8 = 1;
-
     fn machine() -> Devices {
         let mut bus = Bus::new();
         let mut d = Devices::new(1 << 30);
-        install(&mut bus, &d, SLOT).unwrap();
+        install(&mut bus, &d).unwrap();
         bus.install(&mut d).unwrap();
         d
     }
@@ -269,11 +302,28 @@ mod tests {
         assert_eq!(d.power(), pm::RESET, "OVMF's 06H");
         assert_eq!(d.port(0, 0xcf9, 1, None), Ok(0x06));
     }
+    /// OVMF's window on i440FX (`MemDetect.c` `PlatformQemuUc32BaseInitialization`, `Platform.c`
+    /// `PlatformMemMapInitialization`): from 4 GiB minus the largest power of two not above 4 GiB - low RAM end, to
+    /// FC000000H, never over low RAM; low RAM ends natemu cannot have are refused.
     #[test]
-    fn slot_is_a_parameter() {
-        let mut bus = Bus::new();
-        let d = Devices::new(1 << 30);
-        install(&mut bus, &d, 7).unwrap();
-        assert!(install(&mut bus, &d, 7).is_err(), "slot taken");
+    fn window_is_ovmfs() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        for (low_end, start) in [
+            (3 * GIB, 0xc000_0000u32),
+            (2 * GIB + GIB / 2, 0xc000_0000),
+            (2 * GIB + 2 * MIB, 0xc000_0000),
+            (2 * GIB, 0x8000_0000),
+            (GIB, 0x8000_0000),
+            (16 * MIB, 0x8000_0000),
+            (2 * MIB, 0x8000_0000),
+        ] {
+            let w = window(low_end).unwrap();
+            assert_eq!((w.start(), w.end()), (start, 0xfc00_0000), "low RAM end {low_end:#x}");
+            assert!(u64::from(w.start()) >= low_end, "above low RAM");
+        }
+        for bad in [0, 3 * GIB + 2 * MIB, GIB + 4096] {
+            assert!(window(bad).unwrap_err().contains("low RAM end"), "{bad:#x}");
+        }
     }
 }

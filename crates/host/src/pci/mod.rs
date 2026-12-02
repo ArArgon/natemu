@@ -31,10 +31,10 @@ pub mod platform {
     /// A 32-bit PCI memory window, `[start, end)`: what the bus forwards, and what the ACPI root bridge's `_CRS` declares
     /// (`\_SB.PCI0`, ACPI 6.5 6.4.3.5). A value per boot (OVMF plan P5): the bus registers all of it as one range and
     /// decodes BARs itself ([`super::Bus::with_window`]); a BAR outside it never decodes, as the root bridge forwards only
-    /// what `_CRS` declares. Nothing here knows a machine type: the window's end ([`Window::firmware`]'s `top`) is the
-    /// machine type's.
-    /// Only [`Window::new`] and [`Window::firmware`] make one (and the constant [`Window::KERNEL`]), so every window has
-    /// passed their checks: the slot stride ([`Window::bar`]) and the placement above it lie inside.
+    /// what `_CRS` declares. Nothing here knows a machine type: a firmware boot's window is the machine type's rule
+    /// (i440FX's: [`super::chipset::window`]).
+    /// Only [`Window::new`] makes one (and the constant [`Window::KERNEL`]), so every window has passed its checks: the
+    /// slot stride ([`Window::bar`]) and the placement above it lie inside.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Window {
         start: u32,
@@ -44,10 +44,6 @@ pub mod platform {
         /// A direct kernel boot's window, E0000000H-EFFFFFFFH (256 MiB): natemu's choice, there being no firmware to
         /// choose one. Kernel boots keep it whatever their RAM.
         pub const KERNEL: Window = Window { start: 0xE000_0000, end: 0xF000_0000 };
-        /// The end of the 32-bit window OVMF gives the PCI host on QEMU's `pc` machine (i440FX): FC000000H, below the
-        /// I/O APIC's and the HPET's fixed pages (`OvmfPkg/Library/PlatformInitLib/Platform.c`, `PlatformMemMapInitialization`,
-        /// `PciSize = 0xFC000000 - PciBase`). On Q35 it is the ECAM base instead (`PcdPciExpressBaseAddress`).
-        pub const PC_TOP: u32 = 0xFC00_0000;
         /// The smallest a window may be, past the 64 KiB stride's 2 MiB ([`Window::bar`]): room for one more 2 MiB.
         const MIN_BYTES: u64 = 4 << 20;
         /// `[start, end)` as a window: `start` 2 MiB aligned (the stride region and the natural alignment of every
@@ -60,31 +56,6 @@ pub mod platform {
                 ));
             }
             Ok(w)
-        }
-        /// A firmware boot's window: the one OVMF assigns 32-bit BARs in, bottom up, for a machine whose low RAM (RAM
-        /// contiguous from address 0, as the firmware's `etc/e820` gives it) ends at `low_end` and whose window ends at
-        /// `top` ([`Window::PC_TOP`] on i440FX). OVMF's rule (`OvmfPkg/Library/PlatformInitLib/MemDetect.c`,
-        /// `PlatformQemuUc32BaseInitialization`): Uc32Size = the largest power of two not above 4 GiB - `low_end`, so one
-        /// variable MTRR covers [Uc32Base, 4 GiB) uncached; the window is [Uc32Base, `top`), Uc32Base = 4 GiB - Uc32Size
-        /// (`Platform.c`, `PlatformMemMapInitialization`: `PcdPciMmio32Base` = Uc32Base). So low RAM above 2 GiB (up to
-        /// natemu's 3 GiB) gives C0000000H, and 2 GiB or less gives 80000000H. `Err` when `low_end` is 0, above 3 GiB
-        /// (natemu's low RAM ends there, `natemu_abi::execution::LOW_RAM_END`) or not 2 MiB aligned, or when the window
-        /// would be empty.
-        pub fn firmware(low_end: u64, top: u32) -> crate::Result<Window> {
-            const GIB: u64 = 1 << 30;
-            if low_end == 0 || low_end > natemu_abi::execution::LOW_RAM_END || low_end % (2 << 20) != 0 {
-                return Err(format!(
-                    "low RAM end {low_end:#x}: a 2 MiB multiple, nonzero, at most {:#x}",
-                    natemu_abi::execution::LOW_RAM_END
-                ));
-            }
-            // 4 GiB - low_end is below 4 GiB (low_end > 0): its highest set bit is the power of two.
-            let size = 1u64 << (63 - (4 * GIB - low_end).leading_zeros());
-            let start = 4 * GIB - size;
-            if start >= u64::from(top) {
-                return Err(format!("PCI memory window from {start:X}H: at or above its end {top:X}H"));
-            }
-            Window::new(start as u32, top)
         }
         /// Its first byte.
         pub const fn start(self) -> u32 {
@@ -344,7 +315,7 @@ impl Bus {
     pub fn new() -> Self {
         Self::with_window(platform::Window::KERNEL)
     }
-    /// A bus forwarding the memory window `window` (a firmware boot's: [`platform::Window::firmware`]): launch-time
+    /// A bus forwarding the memory window `window` (a firmware boot's: [`chipset::window`]): launch-time
     /// placement, decoding, the mapped BARs' publishes and the registered range all follow it.
     pub fn with_window(window: platform::Window) -> Self {
         let mut slots: Slots = std::array::from_fn(|_| std::array::from_fn(|_| None));
@@ -1739,48 +1710,27 @@ mod tests {
         assert_eq!(calls(), [1; 5]);
     }
 
-    /// OVMF plan P5: the window per boot. A firmware boot's is OVMF's (`OvmfPkg/Library/PlatformInitLib/MemDetect.c`
-    /// `PlatformQemuUc32BaseInitialization`, `Platform.c` `PlatformMemMapInitialization`): from 4 GiB minus the largest
-    /// power of two not above 4 GiB - low RAM end, to the machine type's top.
+    /// OVMF plan P5: the window per boot: the bus registers, decodes and places in whichever window it is given (a
+    /// firmware boot's on i440FX: `chipset::window`).
     mod window {
         use super::*;
         use platform::Window;
         const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
-        /// OVMF's window at 3 GiB of low RAM (natemu's most) and at 2 GiB (every smaller RAM).
+        /// OVMF's window on i440FX at 3 GiB of low RAM (natemu's most) and at 2 GiB (every smaller RAM).
         fn at3() -> Window {
-            Window::firmware(3 * GIB, Window::PC_TOP).unwrap()
+            chipset::window(3 * GIB).unwrap()
         }
         fn at2() -> Window {
-            Window::firmware(2 * GIB, Window::PC_TOP).unwrap()
+            chipset::window(2 * GIB).unwrap()
         }
 
+        /// The kernel boot's window is a window, and malformed ones are refused, named. (A firmware boot's rule:
+        /// `chipset::tests`.)
         #[test]
-        fn firmware_window_is_ovmfs() {
-            for (low_end, start) in [
-                (3 * GIB, 0xc000_0000u32),
-                (2 * GIB + GIB / 2, 0xc000_0000),
-                (2 * GIB + 2 * MIB, 0xc000_0000),
-                (2 * GIB, 0x8000_0000),
-                (GIB, 0x8000_0000),
-                (16 * MIB, 0x8000_0000),
-                (2 * MIB, 0x8000_0000),
-            ] {
-                let w = Window::firmware(low_end, Window::PC_TOP).unwrap();
-                assert_eq!((w.start(), w.end()), (start, 0xfc00_0000), "low RAM end {low_end:#x}");
-                assert!(u64::from(w.start()) >= low_end, "above low RAM");
-            }
+        fn windows_are_checked() {
             assert_eq!(at3().len(), 960 * MIB);
             assert_eq!(at2().len(), 1984 * MIB);
-            // Q35's top (the ECAM base) bounds the same start; a top at or below the start is no window
-            let q35 = Window::firmware(3 * GIB, 0xe000_0000).unwrap();
-            assert_eq!((q35.start(), q35.end()), (0xc000_0000, 0xe000_0000));
-            assert!(Window::firmware(3 * GIB, 0xc000_0000).unwrap_err().contains("at or above its end"));
-            // low RAM ends natemu cannot have
-            for bad in [0, 3 * GIB + 2 * MIB, GIB + 4096] {
-                assert!(Window::firmware(bad, Window::PC_TOP).unwrap_err().contains("low RAM end"), "{bad:#x}");
-            }
-            // the kernel boot's window is a window, and malformed ones are refused, named
             assert_eq!(Window::new(0xe000_0000, 0xf000_0000), Ok(Window::KERNEL));
             for (start, end) in [(0xe010_0000, 0xf000_0000), (0xe000_0000, 0xf000_0800), (0xe000_0000, 0xe020_0000), (0xf000_0000, 0xe000_0000)] {
                 let e = Window::new(start, end).unwrap_err();
@@ -1949,7 +1899,7 @@ mod tests {
         fn mapped_bar_publishes_anywhere_in_the_boots_window() {
             let gib = 1u64 << 30;
             for low_end in [3 * gib, 2 * gib] {
-                let w = platform::Window::firmware(low_end, platform::Window::PC_TOP).unwrap();
+                let w = chipset::window(low_end).unwrap();
                 let (start, end) = (u64::from(w.start()), u64::from(w.end()));
                 let (t, m, d) = installed_in(w);
                 let b3 = bar0(&d, 3);

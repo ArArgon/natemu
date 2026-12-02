@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// The smallest region (the resident alias's block size) and the largest (`MAX_MAPPED_BYTES`, the regions' total: the
 /// alias slots it reserves, not the window, bound it). Any region fits in any boot's window, the kernel boot's being the
-/// smallest (a firmware boot's is at least 1 GiB - 64 MiB, `platform::Window::firmware`), and the resident reaches a
+/// smallest (a firmware boot's is at least 1 GiB - 64 MiB, `chipset::window`), and the resident reaches a
 /// region through its alias whatever guest-physical address its BAR decodes at (`vm::mapping_plan`).
 pub const MIN_BYTES: u64 = 2 << 20;
 pub const MAX_BYTES: u64 = natemu_abi::execution::MAX_MAPPED_BYTES;

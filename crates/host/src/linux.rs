@@ -63,7 +63,7 @@ impl Transports {
     }
 }
 /// PCI slots of the first disk, the network device and the entropy device (00:01.0, 00:02.0, 00:03.0); more disks follow.
-/// In a firmware boot slot 1 is the chipset's ([`CHIPSET_SLOT`]) and the disks start after these ([`disk_slots`]).
+/// In a firmware boot slot 1 is the chipset's (`pci::chipset::SLOT`) and the disks start after these ([`disk_slots`]).
 const BLOCK_SLOT: u8 = 1;
 const NET_SLOT: u8 = 2;
 const RNG_SLOT: u8 = 3;
@@ -132,10 +132,6 @@ fn unique_serial(id: &mut [u8; 20], used: &mut Vec<[u8; 20]>) {
 
 /// The most MMIO disks: each holds an exclusive interrupt line (16, then 19-23), and the controller has lines 16-23.
 const MAX_MMIO_DISKS: usize = 6;
-/// The slot of the chipset's functions in a firmware boot (UEFI plan P2, P4): the i440FX machine's PIIX3 ISA bridge
-/// 00:01.0 and PIIX4 power management 00:01.3, where OVMF looks for them. Another machine type names its own here (Q35:
-/// 1FH); placement only takes the number ([`Wanted::chipset`]).
-const CHIPSET_SLOT: u8 = 1;
 /// The slots PCI disks take, in order: 1 and 4-31 (slot 0 is the host bridge, 2 and 3 the network and entropy devices)
 /// without the chipset's (`chipset`, a firmware boot: the first disk is then at 4, the first free slot after the fixed
 /// ones). Consoles follow the disks in the same list.
@@ -162,8 +158,9 @@ struct Wanted {
     mapped_testdev: bool,
     /// The display ([`Boot::display`]).
     display: bool,
-    /// The slot the chipset's functions hold (a firmware boot: [`CHIPSET_SLOT`]), which no device here may take; `None`
-    /// in a kernel boot, whose board has no chipset functions.
+    /// The slot the machine type's chipset functions hold (a firmware boot: `pci::chipset::SLOT`), which no device here
+    /// may take (never the network or entropy device's fixed slot); `None` in a kernel boot, whose board has no chipset
+    /// functions.
     chipset: Option<u8>,
 }
 #[cfg(test)]
@@ -381,14 +378,16 @@ fn place_lines(w: &Wanted, shared: bool) -> Result<Vec<Placed>> {
     Ok(out)
 }
 
-/// Whether a board gets the PCI bus ([`Boot::board_and_devices`]).
+/// The board's PCI bus ([`Boot::board_and_devices`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BusUse {
     /// A kernel boot with every device on MMIO: no bus.
     Absent,
-    /// A kernel boot with a PCI function: the bus, whose I/O window must be the one the ACPI tables declared.
+    /// A kernel boot with a PCI function: the bus in the kernel window, whose I/O window must be the one the loaded
+    /// ACPI tables declare.
     Tables { io_window: bool },
-    /// A firmware boot: always the bus (no tables of the loader's to agree with).
+    /// A firmware boot: always the bus (the firmware finds the machine by its host bridge), in the firmware's window,
+    /// with the chipset functions; its tables (served through fw_cfg) declare the whole I/O space.
     Firmware,
 }
 
@@ -404,6 +403,19 @@ struct LaunchPlan {
     io_window: bool,
     tables: boot::acpi::Tables,
     layout: Layout,
+}
+
+/// Whether a placed device has an interrupt line (the test functions and the display have none, so no `_PRT` entry).
+fn has_line(kind: Kind) -> bool {
+    !matches!(kind, Kind::TestDev | Kind::MappedTestDev | Kind::Display)
+}
+/// What the root bridge describes of `placed` (every boot kind's tables): each PCI function with an interrupt line as
+/// (slot, GSI), sorted, for `_PRT`; and whether some function has an I/O BAR (only the test function has).
+fn pci_functions(placed: &[Placed]) -> (Vec<(u8, u32)>, bool) {
+    let mut functions: Vec<(u8, u32)> =
+        placed.iter().filter(|p| p.pci && has_line(p.kind)).map(|p| (p.slot, p.intx)).collect();
+    functions.sort_unstable();
+    (functions, placed.iter().any(|p| p.kind == Kind::TestDev))
 }
 
 /// The memory map for `ram` bytes; `Err` when it is not a valid one.
@@ -438,19 +450,8 @@ fn plan_tables_with(
     board: boot::acpi::Board,
 ) -> Result<LaunchPlan> {
     let layout = layout_of(placed, ram)?;
-    let (mut manifest, mut functions) = (Vec::new(), Vec::new());
-    for p in placed {
-        if matches!(p.kind, Kind::TestDev | Kind::MappedTestDev | Kind::Display) {
-            // no INTx line: no `_PRT` entry
-        } else if p.pci {
-            functions.push((p.slot, p.intx));
-        } else {
-            manifest.push(p.res);
-        }
-    }
-    functions.sort_unstable();
-    // Only the test function has I/O BARs.
-    let io_window = placed.iter().any(|p| p.kind == Kind::TestDev);
+    let manifest: Vec<_> = placed.iter().filter(|p| !p.pci && has_line(p.kind)).map(|p| p.res).collect();
+    let (functions, io_window) = pci_functions(placed);
     let root = boot::acpi::RootBridge {
         functions: &functions,
         io_window,
@@ -572,18 +573,19 @@ pub struct Boot {
     /// Debugging aid (`debug.debugcon`, OVMF plan P1): the debug console at port 402H ([`crate::debugcon`]), its bytes
     /// written to this file as the guest sends them (OVMF's DEBUG builds log there). Any boot kind. Default none.
     pub debugcon: Option<PathBuf>,
-    /// The pvpanic device at port 505H ([`crate::pvpanic`]), listed in the DSDT as `\_SB.PEVT` (a firmware boot has no
-    /// tables but the device): the guest's PANICKED write ends the run with `Stop::Power(pm::PANIC)`; its CRASH_LOADED
+    /// The pvpanic device at port 505H ([`crate::pvpanic`]), listed in the DSDT as `\_SB.PEVT` (in a firmware boot the
+    /// DSDT served through fw_cfg): the guest's PANICKED write ends the run with `Stop::Power(pm::PANIC)`; its CRASH_LOADED
     /// writes are counted in [`Prepared::pvpanic`]. Default off (the `natemu` CLI turns it on, `machine.pvpanic`).
     pub pvpanic: bool,
     /// SMBIOS 3.0 tables ([`boot::smbios`], platform-devices plan): the structure table after the ACPI tables in the ACPI
     /// NVS range, the entry point in a read-only legacy ROM page at F0000H (`execution::Backing::write_legacy_rom`), where
-    /// the guest's DMI scan finds it. A bzImage boot only: a Multiboot image gets no tables, and a firmware boot gets its
-    /// SMBIOS from its firmware. Default off (the `natemu` CLI turns it on, `machine.smbios`).
+    /// the guest's DMI scan finds it. Not for a Multiboot image (it gets no tables); a firmware boot serves the same
+    /// tables without type 0 through fw_cfg ([`boot::smbios::for_firmware`]), and the firmware publishes them. Default
+    /// off (the `natemu` CLI turns it on, `machine.smbios`).
     pub smbios: bool,
     /// The 8042 keyboard controller with a PS/2 keyboard and mouse ([`crate::ps2`]) at ports 60H and 64H, IRQ 1 and 12,
-    /// listed in the DSDT as `\_SB.KBD_` and `\_SB.MOU_` with the FADT's 8042 bit (a firmware boot has no tables but the
-    /// device); its host input handle is [`Prepared::ps2`]. Without it port 64H is `pm`'s reset-only register. Default
+    /// listed in the DSDT as `\_SB.KBD_` and `\_SB.MOU_` with the FADT's 8042 bit (a firmware boot's tables too); its
+    /// host input handle is [`Prepared::ps2`]. Without it port 64H is `pm`'s reset-only register. Default
     /// off (the `natemu` CLI turns it on, `machine.ps2`).
     pub ps2: bool,
     /// Test only (`[debug] pci_testdev`): the PCI test function ([`crate::pci::testdev`], QEMU's `pci-testdev`) as functions
@@ -606,8 +608,11 @@ pub struct Boot {
     /// M2 Part 2, the firmware boot mode (docs/restructure/firmware-mode.md; default none): boot this firmware image instead
     /// of a kernel. It lies at guest-physical [4 GiB - its size, 4 GiB), read and fetched as RAM, its stores dropped (x86's
     /// ROM); vCPU 0 starts in the SDM's power-on state at the reset vector ([`boot::firmware::Start`]), the others in the
-    /// power-on state waiting for a SIPI, all with the MTRRs at their power-on values. Nothing else is loaded (`kernel`,
-    /// `initrd` and `cmdline` must be empty: no ACPI tables, no e820 map, no mailbox) and the board has no virtio device.
+    /// power-on state waiting for a SIPI, all with the MTRRs at their power-on values. Nothing else is loaded into RAM
+    /// (`kernel`, `initrd` and `cmdline` must be empty: no ACPI tables, no e820 map, no mailbox): the firmware reads the
+    /// memory map, the CPU count and the ACPI and SMBIOS tables from fw_cfg ([`crate::fw_cfg`]). The board is a kernel
+    /// boot's with the PCI bus always present, every virtio device on it (`mmio` is refused), the machine type's chipset
+    /// functions and the firmware's PCI window ([`crate::pci::chipset`]); `rsdp` and `mailbox` are not read.
     pub firmware: Option<boot::firmware::Firmware>,
 }
 
@@ -661,7 +666,7 @@ impl Boot {
         }
     }
 
-    /// Where each device goes ([`place`]); in a firmware boot the chipset's slot is kept free ([`CHIPSET_SLOT`]).
+    /// Where each device goes ([`place`]); in a firmware boot the chipset's slot is kept free (`pci::chipset::SLOT`).
     fn placed(&self) -> Result<Vec<Placed>> {
         let t = self.transports;
         place(&Wanted {
@@ -676,7 +681,7 @@ impl Boot {
             testdev: self.pci_testdev,
             mapped_testdev: self.mapped_testdev,
             display: self.display.is_some(),
-            chipset: self.firmware.is_some().then_some(CHIPSET_SLOT),
+            chipset: self.firmware.is_some().then_some(crate::pci::chipset::SLOT),
         })
     }
 
@@ -702,11 +707,9 @@ impl Boot {
         Ok((plan.layout, plan.tables))
     }
 
-    /// Loads everything into a new backing and builds the devices; nothing runs yet.
-    pub fn prepare(self) -> Result<Prepared> {
-        if self.firmware.is_some() {
-            return self.prepare_firmware();
-        }
+    /// The checks of options every boot kind makes before allocating anything: the network options, the display's
+    /// mode, and the speculation barriers' host feature.
+    fn check_options(&self) -> Result<()> {
         if !self.net && (self.net_options.host_loopback || !self.net_options.forwards.is_empty()) {
             return Err("network: forwarding and host-loopback options require --net".into());
         }
@@ -722,6 +725,15 @@ impl Boot {
                     .into(),
             );
         }
+        Ok(())
+    }
+
+    /// Loads everything into a new backing and builds the devices; nothing runs yet.
+    pub fn prepare(self) -> Result<Prepared> {
+        if self.firmware.is_some() {
+            return self.prepare_firmware();
+        }
+        self.check_options()?;
         let placed = self.placed()?;
         layout_of(&placed, self.ram)?; // before require_vcpus and before allocating the RAM
         require_vcpus(self.vcpus)?;
@@ -812,13 +824,6 @@ impl Boot {
                     .into(),
             );
         }
-        if !self.net && (self.net_options.host_loopback || !self.net_options.forwards.is_empty()) {
-            return Err("network: forwarding and host-loopback options require --net".into());
-        }
-        self.net_options.validate()?;
-        if let Some(spec) = &self.display {
-            spec.check()?;
-        }
         if !exec::firmware_size(firmware.image.len() as u64) {
             return Err(format!(
                 "firmware image of {} bytes: whole 4 KiB pages, at most {} MiB",
@@ -826,12 +831,7 @@ impl Boot {
                 exec::MAX_FIRMWARE_BYTES >> 20
             ));
         }
-        if self.speculation_barriers && !crate::probe::sb()? {
-            return Err(
-                "--speculation-barriers: this host lacks FEAT_SB (ID_AA64ISAR1_EL1.SB)"
-                    .into(),
-            );
-        }
+        self.check_options()?;
         layout_of(&placed, self.ram)?; // the RAM size's checks, before allocating it
         require_vcpus(self.vcpus)?;
         let backing = execution::prepare_with_firmware(
@@ -866,7 +866,7 @@ impl Boot {
         self.board_and_devices(backing, loaded, &placed, BusUse::Firmware)
     }
 
-    /// The second half of [`Boot::prepare`], shared by every boot kind (UEFI plan P2: one function, so a firmware boot's
+    /// The second half of [`Boot::prepare`], shared by every boot kind (OVMF plan P2: one function, so a firmware boot's
     /// board is the kernel boot's): COM1, the interrupt controllers, the timers and the PM block, the optional platform
     /// devices, then each placed device in `placed`'s order and the PCI bus as `bus` says.
     fn board_and_devices(
@@ -910,33 +910,23 @@ impl Boot {
             crate::debugcon::install(&mut devices, path)?;
         }
         let sampler = sampler(&self.profile, self.vcpus, &backing, &mut devices)?;
-        // The PCI memory window: the kernel boot's fixed one, or (P5) where the firmware will place BARs, which depends
-        // on where low RAM ends.
+        // The PCI memory window: the kernel boot's fixed one, or where the firmware will place BARs (OVMF plan P5), which
+        // the machine type's rule computes from where low RAM ends.
         let window = if bus_use == BusUse::Firmware {
-            use crate::pci::platform::Window;
-            Window::firmware(self.ram.min(exec::LOW_RAM_END), Window::PC_TOP)?
+            crate::pci::chipset::window(self.ram.min(exec::LOW_RAM_END))?
         } else {
             crate::pci::platform::Window::KERNEL
         };
         if bus_use == BusUse::Firmware {
-            // UEFI plan P3: what the firmware asks the machine through fw_cfg: the CPU count and the memory map (the
+            // OVMF plan P3: what the firmware asks the machine through fw_cfg: the CPU count and the memory map (the
             // loader writes none into RAM).
             // P6: natemu's ACPI tables (no mailbox, no virtio-MMIO devices; `_PRT` for each placed function with an INTx
             // line) and, with `Boot::smbios`, its SMBIOS tables, which the firmware installs through QEMU's table loader.
             let layout = layout_of(placed, self.ram)?;
             let mut fw = crate::fw_cfg::FwCfg::new(self.vcpus as u16);
             fw.add_file("etc/e820", crate::fw_cfg::e820(layout.low_end, layout.high))?;
-            let mut functions: Vec<(u8, u32)> = placed
-                .iter()
-                .filter(|p| !matches!(p.kind, Kind::TestDev | Kind::MappedTestDev | Kind::Display))
-                .map(|p| (p.slot, p.intx))
-                .collect();
-            functions.sort_unstable();
-            let root = boot::acpi::RootBridge {
-                functions: &functions,
-                io_window: placed.iter().any(|p| p.kind == Kind::TestDev),
-                window,
-            };
+            let (functions, io_window) = pci_functions(placed);
+            let root = boot::acpi::RootBridge { functions: &functions, io_window, window };
             let tables = boot::acpi::build_firmware(self.vcpus, Some(root), acpi_board);
             fw.add_acpi(&tables)?;
             if self.smbios {
@@ -949,9 +939,9 @@ impl Boot {
         let mut bus = crate::pci::Bus::with_window(window);
         let mut mapped = crate::pci::Mapped { regions: Vec::new(), publishes: Arc::default() };
         if bus_use == BusUse::Firmware {
-            // UEFI plan P4: the chipset functions the firmware looks for (the ISA bridge, the PM function) and the reset
+            // OVMF plan P4: the chipset functions the firmware looks for (the ISA bridge, the PM function) and the reset
             // control register.
-            crate::pci::chipset::install(&mut bus, &devices, CHIPSET_SLOT)?;
+            crate::pci::chipset::install(&mut bus, &devices)?;
         }
         let mut net = None;
         let mut display = None;
@@ -1909,9 +1899,7 @@ mod tests {
         std::fs::remove_file(&resident).unwrap();
     }
 
-    /// The test function with every virtio device on MMIO: the bus at slot 1 (functions 0 and 1), the memory window and
-    /// the I/O window registered; without it neither.
-    /// UEFI plan P2: a firmware boot's board is the kernel boot's. The PCI bus is always there (the host bridge alone
+    /// OVMF plan P2: a firmware boot's board is the kernel boot's. The PCI bus is always there (the host bridge alone
     /// without a device), virtio devices on it at the firmware placement (the entropy device at 00:03.0, nothing of
     /// natemu's virtio devices at 00:01), and a device on MMIO is refused with the key to set.
     #[test]
@@ -1956,7 +1944,7 @@ mod tests {
         assert_eq!(id(&prepared, 3) & 0xffff, 0x1af4, "the entropy device at 00:03.0");
         // Its Subsystem Device ID is 40H + the virtio device ID (4), as OVMF's Virtio10 driver requires.
         let d = prepared.devices();
-        d.port(0, 0xcf8, 4, Some((1u64 << 31 | 3 << 11 | 0x2c))).unwrap();
+        d.port(0, 0xcf8, 4, Some(1u64 << 31 | 3 << 11 | 0x2c)).unwrap();
         assert_eq!(d.port(0, 0xcfc, 4, None).unwrap(), 0x0044_1af4);
         assert_eq!(id(&prepared, 1), 0x7000_8086, "slot 1 is the chipset's: the PIIX3 ISA bridge");
         assert!(prepared.loaded().map.is_empty(), "no e820 map from the loader");
@@ -1968,6 +1956,8 @@ mod tests {
         std::fs::remove_file(&resident).unwrap();
     }
 
+    /// The test function with every virtio device on MMIO: the bus at slot 1 (functions 0 and 1), the memory window and
+    /// the I/O window registered; without it neither.
     #[test]
     fn the_test_function_installs_the_bus_and_the_io_window() {
         let resident =
@@ -2058,6 +2048,65 @@ mod tests {
         assert!(prepared.devices().find(crate::pci::platform::Window::KERNEL.start().into()).is_some(), "the bus with every virtio device on MMIO");
         std::fs::remove_file(&resident).unwrap();
     }
+
+    /// A kernel boot's PCI configuration space is as at the base of the UEFI work (fc8d37e9): every register of every
+    /// slot and function, read through configuration mechanism #1 after `prepare`, for two device sets (every device on
+    /// PCI with the test functions and the display; a mix with disks and the entropy device on MMIO). The launch-plan
+    /// pins (`pin_tests`) cover the tables and the memory map; this covers what the bus shows: identities, header types,
+    /// BAR assignments, capabilities, interrupt lines. RECORDED by this same test, unmodified, in a worktree at fc8d37e9
+    /// (`tools/natemu-test run tests/unit -k rust` there, its failure message giving each digest).
+    #[test]
+    fn a_kernel_boots_pci_configuration_space_is_unchanged() {
+        let dir = std::env::temp_dir().join(format!("natemu-linux-cfgspace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let resident = dir.join("resident.elf");
+        std::fs::write(&resident, crate::memory::tests::resident_elf(&[(crate::PRIVATE, 4)])).unwrap();
+        let disk = |k: usize, transport| {
+            let path = dir.join(format!("disk{k}.raw"));
+            std::fs::write(&path, vec![0u8; 1 << 20]).unwrap();
+            DiskSpec { id: format!("disk{k}"), path, transport, readonly: false, backing: None, snapshot: false }
+        };
+        let describe = |all_pci: bool| {
+            let mut boot = Boot::new(&resident, "fexc", boot::tests::image(0x1000));
+            (boot.ram, boot.vcpus, boot.code_bytes) = (64 << 20, 2, exec::cache::MAX_BLOCK_BYTES);
+            let (some, other) = if all_pci { (Transport::Pci, Transport::Pci) } else { (Transport::Mmio, Transport::Pci) };
+            (boot.rng, boot.net) = (true, true);
+            boot.transports = Transports { disk: some, net: other, rng: some, console: other };
+            boot.disks = vec![disk(0, some), disk(1, Transport::Pci)];
+            boot.consoles = vec![ConsoleSpec {
+                id: "console0".into(),
+                backend: ConsoleBackend::Output(dir.join("console0.out")),
+                transport: other,
+            }];
+            (boot.pci_testdev, boot.mapped_testdev) = (all_pci, all_pci);
+            boot.display = Some(crate::display::Spec { vram_mib: 8, ..Default::default() });
+            let prepared = boot.prepare().unwrap();
+            let d = prepared.devices();
+            let (mut present, mut digest) = (Vec::new(), 0xcbf2_9ce4_8422_2325u64);
+            for slot in 0..32u64 {
+                for function in 0..8u64 {
+                    for reg in 0..64u64 {
+                        d.port(0, 0xcf8, 4, Some(1 << 31 | slot << 11 | function << 8 | reg << 2)).unwrap();
+                        let v = d.port(0, 0xcfc, 4, None).unwrap();
+                        if reg == 0 && v != 0xffff_ffff {
+                            present.push(format!("{slot:02x}.{function} {:04x}:{:04x}", v & 0xffff, v >> 16));
+                        }
+                        for b in (v as u32).to_le_bytes() {
+                            digest = (digest ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+                        }
+                    }
+                }
+            }
+            format!("{}|{digest}", present.join(","))
+        };
+        let got = [describe(true), describe(false)];
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got, EXPECTED_CONFIG_SPACE, "NATEMU-CFGSPACE {got:?}");
+    }
+    const EXPECTED_CONFIG_SPACE: [&str; 2] = [
+        "00.0 8086:1237,01.0 1af4:1042,02.0 1af4:1041,03.0 1af4:1044,04.0 1af4:1042,05.0 1af4:1043,06.0 1b36:0005,06.1 1b36:0005,07.0 1b36:0005,08.0 1234:1111|2001272264264240352",
+        "00.0 8086:1237,01.0 1af4:1042,02.0 1af4:1041,03.0 1234:1111,04.0 1af4:1043|833027347371579340",
+    ];
 
     /// R2's blocker: the chipset must post into the guest memory of the `Prepared` it ends up in, after `prepare`
     /// returned and the value moved (it once kept a pointer to `prepare`'s local backing). No VM: COM1's THRE interrupt
@@ -2500,7 +2549,7 @@ mod placement_tests {
             "display.device: PCI slots 1-31 are all used"
         );
     }
-    /// A firmware boot (UEFI plan P2): slot 1 is the chipset's, so nothing is placed there; the network and entropy
+    /// A firmware boot (OVMF plan P2): slot 1 is the chipset's, so nothing is placed there; the network and entropy
     /// devices keep slots 2 and 3 and their lines, the disks start at 4, the consoles follow them, and the test
     /// functions and the display take the lowest slot still free, which is never 1. Without the chipset's slot the
     /// placement is the kernel boot's.
@@ -2508,11 +2557,11 @@ mod placement_tests {
     fn a_firmware_boot_keeps_the_chipset_slot_free() {
         assert_eq!(disk_slots(None).count(), MAX_PCI_DISKS);
         assert_eq!(disk_slots(None).take(3).collect::<Vec<_>>(), [1, 4, 5]);
-        assert_eq!(disk_slots(Some(CHIPSET_SLOT)).take(3).collect::<Vec<_>>(), [4, 5, 6]);
+        assert_eq!(disk_slots(Some(crate::pci::chipset::SLOT)).take(3).collect::<Vec<_>>(), [4, 5, 6]);
         // Another machine type's slot (Q35's 1FH) leaves the first disk at 1.
         assert_eq!(disk_slots(Some(0x1f)).next(), Some(1));
         assert!(disk_slots(Some(0x1f)).all(|s| s != 0x1f));
-        let fw = |w: Wanted| Wanted { chipset: Some(CHIPSET_SLOT), ..w };
+        let fw = |w: Wanted| Wanted { chipset: Some(crate::pci::chipset::SLOT), ..w };
         let slots = |w: &Wanted| -> Vec<(Kind, u8, u32)> {
             place(w).unwrap().iter().map(|p| (p.kind, p.slot, p.intx)).collect()
         };
@@ -2548,7 +2597,7 @@ mod placement_tests {
         for n in [0, 1, 2, 5, 28] {
             let p = place(&fw(wanted(&vec![Pci; n], Pci))).unwrap();
             collision_free(&p);
-            assert!(p.iter().all(|p| p.pci && p.slot != CHIPSET_SLOT), "{n} disks");
+            assert!(p.iter().all(|p| p.pci && p.slot != crate::pci::chipset::SLOT), "{n} disks");
         }
         assert_eq!(
             place(&fw(wanted(&[Pci; 29], Pci))).unwrap_err(),

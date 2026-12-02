@@ -251,9 +251,7 @@ mod tests {
 
     fn tables(vcpus: usize, pci: bool, board: Board) -> Tables {
         let functions = [(2u8, 10u32), (3, 11)];
-        let window =
-            crate::pci::platform::Window::firmware(LOW_END, crate::pci::platform::Window::PC_TOP)
-                .unwrap();
+        let window = crate::pci::chipset::window(LOW_END).unwrap();
         let root = RootBridge {
             functions: &functions,
             io_window: false,
@@ -513,11 +511,7 @@ mod tests {
         let root = RootBridge {
             functions: &functions,
             io_window: false,
-            window: crate::pci::platform::Window::firmware(
-                3 << 30,
-                crate::pci::platform::Window::PC_TOP,
-            )
-            .unwrap(),
+            window: crate::pci::chipset::window(3 << 30).unwrap(),
         };
         let devices = served(&acpi::build_firmware(4, Some(root), board));
         let (tables_at, rsdp_at) = (0x7ff0_0000u64, 0x7fef_f000u64);
