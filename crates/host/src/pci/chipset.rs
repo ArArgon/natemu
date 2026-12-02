@@ -1,8 +1,9 @@
-//! What a firmware boot's machine type adds to the bus, for the one machine type natemu has (QEMU's `pc`, i440FX): the
-//! chipset functions firmware reads, config space only, the PIIX3 ISA bridge (00:01.0) and PIIX4 power management
-//! function (00:01.3) at [`SLOT`]; PIIX3's reset control register at port CF9H; and the 32-bit PCI window OVMF assigns
-//! BARs in on this machine ([`window`]). Every i440FX constant of a firmware boot is here, so another machine type (Q35)
-//! is a module of its own beside it. QEMU's devices are the behaviour reference for the identities (no code copied);
+//! The machine type's part of the bus, for the one machine type natemu has (QEMU's `pc`, i440FX): the host bridge's
+//! identity at 00:00.0 ([`HostBridge`], every boot kind; OVMF picks its chipset path from it) and, in firmware boots,
+//! the chipset functions firmware reads, config space only, the PIIX3 ISA bridge (00:01.0) and PIIX4 power management
+//! function (00:01.3) at [`SLOT`], PIIX3's reset control register at port CF9H, and the 32-bit PCI window OVMF assigns
+//! BARs in on this machine ([`window`]). Every i440FX constant is here, so another machine type (Q35) is a module of its
+//! own beside it. QEMU's devices are the behaviour reference for the identities (no code copied);
 //! OVMF's reads are the specification of what must be there (`PlatformInitLib/Platform.c`, `PlatformInitLib/MemDetect.c`,
 //! `AcpiTimerLib/BaseRomAcpiTimerLib.c`, `ResetSystemLib.c`).
 //!
@@ -36,11 +37,12 @@ pub const WINDOW_TOP: u32 = 0xFC00_0000;
 
 /// A firmware boot's PCI memory window on i440FX: the one OVMF assigns 32-bit BARs in, bottom up, for low RAM (RAM
 /// contiguous from address 0, as the firmware's `etc/e820` gives it) ending at `low_end`. OVMF's rule (`MemDetect.c`,
-/// `PlatformQemuUc32BaseInitialization`, its i440FX branch): Uc32Size = the largest power of two not above 4 GiB -
-/// `low_end`, so one variable MTRR covers [Uc32Base, 4 GiB) uncached, Uc32Base = 4 GiB - Uc32Size; the window is
-/// [Uc32Base, [`WINDOW_TOP`]) (`Platform.c`, `PlatformMemMapInitialization`: `PcdPciMmio32Base` = Uc32Base). So low RAM
-/// above 2 GiB (up to natemu's 3 GiB) gives C0000000H, and 2 GiB or less gives 80000000H. (Q35's start follows its
-/// ECAM range instead.) `Err` when `low_end` is 0, above 3 GiB (natemu's low RAM ends there,
+/// `PlatformQemuUc32BaseInitialization`, the same on both of QEMU's chipsets): Uc32Size = the largest power of two not
+/// above 4 GiB - `low_end`, so one variable MTRR covers [Uc32Base, 4 GiB) uncached, Uc32Base = 4 GiB - Uc32Size; the
+/// window starts there (`Platform.c`, `PlatformMemMapInitialization`: `PciBase` = Uc32Base) and ends, exclusive, at
+/// [`WINDOW_TOP`] on i440FX (`PciSize = 0xFC000000 - PciBase`); Q35's ends at its ECAM base instead
+/// (`PciSize = PciExBarBase - PciBase`). So low RAM above 2 GiB (up to natemu's 3 GiB) gives C0000000H, and 2 GiB or
+/// less gives 80000000H. `Err` when `low_end` is 0, above 3 GiB (natemu's low RAM ends there,
 /// `natemu_abi::execution::LOW_RAM_END`) or not 2 MiB aligned.
 pub fn window(low_end: u64) -> crate::Result<Window> {
     const GIB: u64 = 1 << 30;
@@ -81,6 +83,57 @@ struct State {
     header: PciConfiguration,
     /// Registers 40H-FFH (index from HEADER).
     rest: [u32; REGISTERS - HEADER],
+}
+
+/// The host bridge, 00:00.0: QEMU `pc`'s i440FX (vendor 0x8086 Intel, device 0x1237 "440FX - 82441FX PMC"), class 0x06
+/// (bridge), subclass 0x00 (host bridge) (PCI Code and ID Assignment spec, Base Class 06h), header type 0 (PCI 3.0
+/// 6.2.1), no BARs, no capabilities. Every boot kind's bus has it ([`Bus::with_window`]); OVMF picks its i440FX path
+/// from this ID.
+pub(super) struct HostBridge(Mutex<PciConfiguration>);
+impl HostBridge {
+    pub(super) fn new() -> Self {
+        HostBridge(Mutex::new(PciConfiguration::new(
+            0x8086,
+            0x1237,
+            0,
+            PciClassCode::BridgeDevice,
+            &PciBridgeSubclass::HostBridge,
+            None,
+            PciHeaderType::Device,
+            0,
+            0,
+            None,
+        )))
+    }
+}
+impl Function for HostBridge {
+    fn config_read(&self, reg_idx: usize) -> u32 {
+        let c = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        c.read_reg(reg_idx)
+    }
+    fn config_write(&self, reg_idx: usize, offset: u64, data: &[u8]) {
+        // No BARs, so there is no reprogramming to act on.
+        let mut c = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        c.write_config_register(reg_idx, offset, data);
+    }
+    fn bars(&self) -> [Option<Bar>; BARS] {
+        [None; BARS]
+    }
+    fn bar_requests(&self) -> Vec<(u8, BarKind, u64)> {
+        Vec::new()
+    }
+    fn assign(&self, index: u8, _: u64) {
+        panic!("the host bridge has no BAR {index}")
+    }
+    fn bar_access(&self, _: usize, _: u8, _: u64, _: u64, _: Option<u64>) -> Access {
+        Access::Refused
+    }
+    fn bar_poll(&self, _: usize, _: u8, _: u64) -> Access {
+        Access::Refused
+    }
+    fn quiesce(&self) -> crate::Result<bool> {
+        Ok(true)
+    }
 }
 
 /// One function: [`Chipset::isa_bridge`] or [`Chipset::pm`].

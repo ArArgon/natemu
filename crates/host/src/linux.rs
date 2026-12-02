@@ -29,12 +29,9 @@ use std::time::Duration;
 /// 2026, 2 vCPUs, against one queue): depth-1 4 KiB direct reads 75-77 -> 111 MB/s for 74 -> 46 us of host CPU per
 /// request (a request no longer wakes a second vCPU), four fio readers at depth 16 +37%; but one fio job at depth 16
 /// now submits and completes on one vCPU: mixed 4 KiB 54-56k -> 33-37k IOPS, sequential 128 KiB writes about -17%.
-fn disk_queues(vcpus: usize) -> usize {
-    let max = crate::virtio::MAX_QUEUES;
-    let asked = std::env::var("NATEMU_BLK_QUEUES")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok());
-    asked.unwrap_or(vcpus).clamp(1, max)
+/// `asked` is [`Boot::blk_queues`].
+fn disk_queues(vcpus: usize, asked: Option<usize>) -> usize {
+    asked.unwrap_or(vcpus).clamp(1, crate::virtio::MAX_QUEUES)
 }
 
 /// How a virtio device is attached to the guest.
@@ -275,7 +272,9 @@ fn place_lines(w: &Wanted, shared: bool) -> Result<Vec<Placed>> {
         Placed {
             kind: Kind::Disk(k),
             pci: t,
-            slot: disk_slots(w.chipset).nth(p.into()).expect("counted above"),
+            // A PCI disk takes the next disk slot; an MMIO disk has none (0, never read: only PCI placements' slots are),
+            // so an MMIO disk after the last PCI slot is taken still places.
+            slot: if t { disk_slots(w.chipset).nth(p.into()).expect("counted above") } else { 0 },
             res,
             intx: 0,
         }
@@ -546,6 +545,9 @@ pub struct Boot {
     pub rng: bool,
     /// The disks, in the order the guest sees them (each with its own transport; `transports.disk` is not read here).
     pub disks: Vec<DiskSpec>,
+    /// Request queues per PCI disk instead of one per vCPU ([`disk_queues`]); default `NATEMU_BLK_QUEUES` as
+    /// [`Boot::new`] finds it, else none. The number shows in each PCI disk's configuration space (its MSI-X table size).
+    pub blk_queues: Option<usize>,
     /// Expose the virtio network device on user-mode NAT ([`crate::virtio::Slirp`]).
     pub net: bool,
     /// Static localhost forwards and explicit host-loopback access; requires `net`.
@@ -658,6 +660,7 @@ impl Boot {
             accurate_fp: false,
             rng: false,
             disks: Vec::new(),
+            blk_queues: std::env::var("NATEMU_BLK_QUEUES").ok().and_then(|v| v.parse::<usize>().ok()),
             net: false,
             net_options: crate::virtio::SlirpOptions::default(),
             consoles: Vec::new(),
@@ -984,7 +987,7 @@ impl Boot {
                     let disk = crate::virtio::Virtio::block_image(irqs.clone(), gsi, image)?;
                     if p.pci {
                         // One request queue per vCPU: the guest then takes each completion on the vCPU that sent the request.
-                        disk.block_queues(disk_queues(self.vcpus))?;
+                        disk.block_queues(disk_queues(self.vcpus, self.blk_queues))?;
                     }
                     disk
                 }
@@ -2097,6 +2100,7 @@ mod tests {
         let describe = |all_pci: bool| {
             let mut boot = Boot::new(&resident, "fexc", boot::tests::image(0x1000));
             (boot.ram, boot.vcpus, boot.code_bytes) = (64 << 20, 2, exec::cache::MAX_BLOCK_BYTES);
+            boot.blk_queues = None; // one queue per vCPU whatever NATEMU_BLK_QUEUES says, as at the recording
             let (some, other) = if all_pci { (Transport::Pci, Transport::Pci) } else { (Transport::Mmio, Transport::Pci) };
             (boot.rng, boot.net) = (true, true);
             boot.transports = Transports { disk: some, net: other, rng: some, console: other };
@@ -2576,6 +2580,32 @@ mod placement_tests {
             place(&Wanted { display: true, ..wanted(&[Pci; 29], Pci) }).unwrap_err(),
             "display.device: PCI slots 1-31 are all used"
         );
+    }
+    /// An MMIO disk after the PCI disks have taken every disk slot (29 in a kernel boot, 28 with the chipset's slot kept)
+    /// places, at the first MMIO disk's page and line, as at the base (a placement once looked up a slot past the last
+    /// for it and panicked).
+    #[test]
+    fn an_mmio_disk_after_every_pci_disk_slot_places() {
+        for (chipset, n) in [(None, MAX_PCI_DISKS), (Some(crate::pci::chipset::SLOT), MAX_PCI_DISKS - 1)] {
+            let mut disks = vec![Pci; n];
+            disks.push(Mmio);
+            let p = place(&Wanted { chipset, ..wanted(&disks, Pci) }).unwrap();
+            collision_free(&p);
+            let last = p.iter().find(|q| q.kind == Kind::Disk(n)).unwrap();
+            assert!(!last.pci);
+            assert_eq!((last.res.base, last.res.gsi), (crate::virtio::BLOCK_RESOURCE.base, crate::virtio::BLOCK_RESOURCE.gsi));
+            let slots: Vec<u8> = p.iter().filter(|q| matches!(q.kind, Kind::Disk(_)) && q.pci).map(|q| q.slot).collect();
+            assert_eq!(slots, disk_slots(chipset).collect::<Vec<_>>(), "{chipset:?}");
+        }
+        // the base's mixed fixtures put the MMIO disk first; the same set the other way round is the same placement
+        let first = place(&wanted(&[Mmio, Pci, Pci], Pci)).unwrap();
+        let last = place(&wanted(&[Pci, Pci, Mmio], Pci)).unwrap();
+        let disk_at = |p: &[Placed]| -> Vec<(bool, u8)> {
+            let mut v: Vec<_> = p.iter().filter(|q| matches!(q.kind, Kind::Disk(_))).map(|q| (q.pci, if q.pci { q.slot } else { 0 })).collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(disk_at(&first), disk_at(&last));
     }
     /// A firmware boot (OVMF plan P2): slot 1 is the chipset's, so nothing is placed there; the network and entropy
     /// devices keep slots 2 and 3 and their lines, the disks start at 4, the consoles follow them, and the test

@@ -14,9 +14,7 @@ pub mod testdev;
 
 pub use memory::DeviceMemory;
 use crate::devices::{Access, Device, Devices, Direct, mask};
-use configuration::{
-    PciBarRegionType, PciBridgeSubclass, PciClassCode, PciConfiguration, PciHeaderType,
-};
+use configuration::{PciBarRegionType, PciConfiguration};
 use natemu_abi::execution::cache::{MappedRegion, MappedRegions};
 use std::sync::{
     Arc, Mutex,
@@ -244,56 +242,6 @@ impl Bars {
     }
 }
 
-/// The host bridge, 00:00.0: QEMU `pc`'s i440FX (vendor 0x8086 Intel, device 0x1237 "440FX - 82441FX PMC"), class 0x06
-/// (bridge), subclass 0x00 (host bridge) (PCI Code and ID Assignment spec, Base Class 06h), header type 0 (PCI 3.0
-/// 6.2.1), no BARs, no capabilities.
-struct HostBridge(Mutex<PciConfiguration>);
-impl HostBridge {
-    fn new() -> Self {
-        HostBridge(Mutex::new(PciConfiguration::new(
-            0x8086,
-            0x1237,
-            0,
-            PciClassCode::BridgeDevice,
-            &PciBridgeSubclass::HostBridge,
-            None,
-            PciHeaderType::Device,
-            0,
-            0,
-            None,
-        )))
-    }
-}
-impl Function for HostBridge {
-    fn config_read(&self, reg_idx: usize) -> u32 {
-        let c = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        c.read_reg(reg_idx)
-    }
-    fn config_write(&self, reg_idx: usize, offset: u64, data: &[u8]) {
-        // No BARs, so there is no reprogramming to act on.
-        let mut c = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        c.write_config_register(reg_idx, offset, data);
-    }
-    fn bars(&self) -> [Option<Bar>; BARS] {
-        [None; BARS]
-    }
-    fn bar_requests(&self) -> Vec<(u8, BarKind, u64)> {
-        Vec::new()
-    }
-    fn assign(&self, index: u8, _: u64) {
-        panic!("the host bridge has no BAR {index}")
-    }
-    fn bar_access(&self, _: usize, _: u8, _: u64, _: u64, _: Option<u64>) -> Access {
-        Access::Refused
-    }
-    fn bar_poll(&self, _: usize, _: u8, _: u64) -> Access {
-        Access::Refused
-    }
-    fn quiesce(&self) -> crate::Result<bool> {
-        Ok(true)
-    }
-}
-
 type Slots = [[Option<Arc<dyn Function>>; FUNCTIONS]; SLOTS];
 
 /// The functions on bus 0, by slot and function (00:00.0 is the host bridge), and the memory window it forwards.
@@ -319,7 +267,7 @@ impl Bus {
     /// placement, decoding, the mapped BARs' publishes and the registered range all follow it.
     pub fn with_window(window: platform::Window) -> Self {
         let mut slots: Slots = std::array::from_fn(|_| std::array::from_fn(|_| None));
-        slots[0][0] = Some(Arc::new(HostBridge::new()));
+        slots[0][0] = Some(Arc::new(chipset::HostBridge::new())); // the machine type's (i440FX's) identity
         Bus {
             slots,
             table: None,
@@ -773,7 +721,7 @@ impl Device for IoWindow {
 mod tests {
     use super::*;
     use crate::devices::{Device, Direct};
-    use configuration::{PciBarConfiguration, PciBarPrefetchable};
+    use configuration::{PciBarConfiguration, PciBarPrefetchable, PciBridgeSubclass, PciClassCode, PciHeaderType};
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 
     /// A function with movable BARs that records its accesses: writes are stored (`bar << 48 | offset << 8 | value`),
