@@ -33,7 +33,9 @@ the image is ROM, so OVMF keeps its variables in RAM and loses them at power-off
 Results (DIR/results.json): `<case>/install` (the installer ended by itself after its last step), `<case>/fresh-boot` (the
 installed disk reached a login prompt with no variables: the answer S5a asks, judged against `--expect-fresh-boot`), and,
 when the shell came up, `<case>/shell-launch` (recorded, not judged). DIR/summary.json has the answers and times; each launch's
-COM1 log and what the run typed are in DIR/install/ and DIR/boot/ (serial.log, transcript.txt). The target disk is deleted at the end unless --keep-disk."""
+COM1 log and what the run typed are in DIR/install/ and DIR/boot/ (serial.log, transcript.txt). At the end, pass or fail, the
+run's temporaries are deleted (owner): the target disk, the seed disk and its answers file, natemu's variables file; only logs,
+COM1 and results stay. --keep-disk, or a framework run that keeps outputs (TESTKIT_KEEP_OUTPUTS=1), keeps them."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import argparse, json, os, re, struct, time, uuid
 
@@ -382,7 +384,7 @@ def qemu(args, ovmf: pathlib.Path, disks: list) -> list:
 def natemu(args, ovmf: pathlib.Path, disks: list, work: pathlib.Path, tag: str) -> list:
     """natemu's UEFI boot of `disks` (virtio-PCI, in order) with the VM's variables file, a reset ending the run."""
     cache = os.environ.get('NATEMU_COMPILE_CACHE')
-    cfg = [f'[machine]\nram = "{RAM_MIB}M"\nvcpus = {args.vcpus}\ntransport = "pci"\non_reset = "exit"\n',
+    cfg = [f'[machine]\nram = "{RAM_MIB}M"\nvcpus = {args.vcpus}\non_reset = "exit"\n',
            '[serial]\noutput = "stdout"\nstdin = true\n',
            f'[engine]\nfexc = "{args.fexc}"\nruntime = "{args.runtime}"\n' + (f'compile_cache = "{cache}"\n' if cache else ''),
            f'[boot.uefi]\nimage = "{ovmf}"\nnvram = "{work / "vm.nvram"}"\n']
@@ -528,7 +530,7 @@ def main():
     ap.add_argument('--boot-cap', type=int, default=600, help='seconds to a login prompt or the shell on the fresh boot')
     ap.add_argument('--removable', choices=('default', 'yes', 'no'), default='default',
                     help='debian: answer "Force GRUB installation to the EFI removable media path?" (default: the installer\'s own)')
-    ap.add_argument('--keep-disk', action='store_true', help='keep the target disk (DIR/target.raw)')
+    ap.add_argument('--keep-disk', action='store_true', help='keep the target disk (DIR/target.raw), the seed disk and the variables file')
     ap.add_argument('--backend', choices=('qemu', 'natemu'), default='qemu')
     ap.add_argument('--fexc'); ap.add_argument('--stub'); ap.add_argument('--runtime')
     ap.add_argument('--out', type=pathlib.Path, required=True)
@@ -571,7 +573,8 @@ def main():
                 results.append({'name': f'{case}/shell-launch', 'outcome': 'match' if boot['shell_launch'] == 'login' else 'fail',
                                 'diffs': [] if boot['shell_launch'] == 'login' else [f"{boot['shell_tried']} from the shell: {boot['shell_launch']}"]})
     finally:
-        if not args.keep_disk: target.unlink(missing_ok=True)
+        if not (args.keep_disk or os.environ.get('TESTKIT_KEEP_OUTPUTS') == '1'):
+            for f in (target, seed, work / 'preseed.cfg', work / 'ks.cfg', work / 'vm.nvram'): f.unlink(missing_ok=True)
     (work / 'summary.json').write_text(json.dumps(summary, indent=1) + '\n')
     (work / 'results.json').write_text(json.dumps({'results': results}, indent=1) + '\n')
     for r in results: print(f"{r['name']}: {'pass' if r['outcome'] == 'match' else 'FAIL ' + '; '.join(r['diffs'])}", flush=True)
