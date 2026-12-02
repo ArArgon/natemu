@@ -149,7 +149,7 @@ reads:
   Kernel boots keep their slots.
 - **Virtio devices on PCI only.** OVMF's X64 build does not look for virtio-mmio devices, and their pages at F0000000H
   would lie inside the firmware's PCI window, so a device on `mmio` is refused, naming `machine.transport`.
-- **The PCI memory window is the firmware's** (`pci::platform::Window::firmware`): from C0000000H with low RAM above
+- **The PCI memory window is the firmware's** (`pci::chipset::window`): from C0000000H with low RAM above
   2 GiB, from 80000000H otherwise, up to FC000000H.
 - **fw_cfg** (`fw_cfg.rs`, ports 510H and 511H): the CPU count, `etc/e820` (RAM only, in QEMU's shape), natemu's ACPI
   tables for the firmware's table loader (no AP mailbox, `_CRS` the window above) and, with `machine.smbios`, its SMBIOS

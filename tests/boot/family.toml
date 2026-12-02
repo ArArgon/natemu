@@ -246,8 +246,8 @@ timeout = 420
 # A distribution's own UEFI boot through the stock OVMF (milestone P-B of docs/restructure/ovmf-plan.md, tests/boot/run_fw_boot.py),
 # the disk a virtio-blk disk and the only boot device (natemu has no CD-ROM device), 2 GiB, COM1 the console. The -qemu cases are
 # the reference (the pinned QEMU 11.1.2 under TCG, machine pc, -bios OVMF.fd: what a real firmware does on the same inputs); the
-# -natemu cases are the prototype's goal and fail until natemu's firmware boot has its board (they end at natemu's own refusal).
-# fw-debian: the Debian 13 cloud image's own ESP (shim, GRUB), Linux to its login prompt on COM1.
+# -natemu cases boot the same inputs through natemu's firmware boot (its board: docs/restructure/firmware-mode.md section 7).
+# fw-debian: the Debian 13 cloud image's own ESP (shim, GRUB), Linux to its login prompt on COM1, at 1, 2 and 4 vCPUs on natemu.
 [[suite]]
 name = "fw-debian"
 kind = "judged"

@@ -19,8 +19,7 @@ disk, the only boot device (no CD-ROM device: natemu has none), with 2 GiB and n
   kernel line and keeps what the installer printed.
 Backends: qemu, the pinned QEMU 11.1.2 (NATEMU_QEMU_SYSTEM) under TCG, machine `pc`, -bios OVMF.fd, the control for what a real
 firmware does on the same inputs; natemu, the firmware boot (`[boot.firmware]`, a config file written to DIR) with the same disk
-as a virtio-PCI disk. natemu cannot boot through the firmware yet: it ends at its own refusal, which the report shows as the
-reason, and the case fails.
+as a virtio-PCI disk.
 Writes DIR/results.json (one result per run), DIR/serial.log (COM1 as the guest wrote it), DIR/transcript.txt (what the run
 sent and when), DIR/media.txt (the installer's, below)."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)

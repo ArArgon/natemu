@@ -290,6 +290,40 @@ boot-time interpreter since M2 Part 2 (below). Checks: `run_slice3_vm.py system`
 syscall_model's `Deviation`, natemu only), the kernel x86 selftests sigreturn_64, single_step_syscall_64,
 syscall_arg_fault_64 and sysret_ss_attrs_64 ([correctness-nostop.md](correctness-nostop.md)).
 
+**Firmware boots through OVMF** ([the UEFI plan](ovmf-plan.md), [its prototype's findings](ovmf-prototype-findings.md),
+[firmware-mode.md](firmware-mode.md) section 7). A firmware boot gets a kernel boot's board (`linux::Boot::board_and_devices`)
+plus what OVMF reads on QEMU's `pc` machine, all in `crates/host/src/pci/chipset.rs` for i440FX: the PIIX3 ISA bridge
+(00:01.0) and PIIX4 PM function (00:01.3), config space only, PIIX3's reset control register at CF9H, and the window
+OVMF assigns BARs in (from 4 GiB minus the largest power of two not above 4 GiB - low RAM end, to FC000000H); fw_cfg
+serves the memory map, the CPU count and natemu's ACPI and SMBIOS tables (`crates/host/src/fw_cfg.rs`,
+`boot/table_loader.rs`). A kernel boot's devices, slots, interrupt lines, tables, memory map and PCI configuration
+space are as before (the `linux.rs` pins: `pin_tests`, `a_kernel_boots_pci_configuration_space_is_unchanged`).
+Recorded deviations, firmware boots only unless said:
+- virtio devices on `mmio` are refused (OVMF's X64 build does not look for them, and their pages would lie inside the
+  firmware's PCI window); the first disk moves to slot 4, since slot 1 is the chipset's (net stays at 2, the entropy
+  device at 3);
+- the PIIX4 PM function drops writes to its registers 40H (PMBA) and 80H (PMREGMISC): natemu's PM block stays at
+  B000H, and OVMF, seeing it already programmed, writes neither; the chip would let the guest move it;
+- the PIIX3 ISA bridge stores the PIRQ routing registers 60H-63H and ignores them: natemu's interrupt routing is its
+  `_PRT`;
+- port CF9H is claimed only when the board has the reset control register (firmware boots); a write with bit 2 set
+  ends the run with the reset power state, as port 64H's FEH does;
+- the virtio functions' Subsystem Device ID is 40H + the device ID (virtio 1.2 4.1.2.1's SHOULD; OVMF's Virtio10
+  driver binds only such functions); kernel boots keep the bare device ID, a deviation from that SHOULD;
+- the root bridge's `_CRS` declares the I/O space as QEMU's i440FX does (0000H-0CF7H and 0D00H-FFFFH) instead of
+  kernel boots' C000H-FFFFH window (present there only with an I/O BAR);
+- fw_cfg has no DMA interface and no writable item; a 32-bit read of port 510H reads byte by byte where QEMU returns 0
+  (OVMF makes no such read);
+- the debug console at 402H (`debug.debugcon`, any boot kind) costs one exit per byte: a debugging aid, never on in a
+  bench case;
+- variables live in RAM only (OVMF finds no flash and uses its emulated store): boot entries an installer writes are
+  lost at power-off (plan stage 4); a guest reset ends the run with status 2, as in kernel boots.
+
+Every boot kind: port 64H without the 8042 (`machine.ps2` off) reads FFH, as an unassigned port (QEMU's), so OVMF
+takes the controller as absent instead of timing out its self-test six times per boot (U11). Kernel boots read it only
+in a `reboot=k` reboot, whose wait for the input buffer then runs out after about 131 ms before the FEH that ends the
+run.
+
 **Typed refusals** (a stop naming the reason, never a silent wrong result; `crates/abi/src/execution.rs` stop kinds):
 (`unsupported_atomic`, a LOCKed access or an unlocked CMPXCHG8B crossing 16 bytes, is no longer a stop since November 6: split
 locks run atomically in the resident under a VM-wide split lock, [correctness-nostop.md](correctness-nostop.md) §3);
