@@ -449,12 +449,20 @@ design rests on a source reading the experiment has yet to confirm, and it touch
 
 ### Stage 5: installers on natemu
 
-**Files:** `tests/boot/run_fw_boot.py`, `tests/boot/family.toml`, `tests/resources.toml` (one pinned ISO per named
-distribution; any unattended answers pinned in the repository, no package from a mirror).
+**Files:** `tests/boot/run_fw_install.py`, `tests/boot/run_fw_boot.py`, `tests/boot/family.toml`, `tests/resources.toml`
+(one pinned ISO per named distribution; any unattended answers pinned in the repository, no package from a mirror,
+except the network cases, labelled as not reproducible).
 
-- [ ] Per named distribution (D4), in stage 2's order: the installation to its end on natemu onto an empty target,
+- [x] Per named distribution (D4), in stage 2's order: the installation to its end on natemu onto an empty target,
   the reset at its end (stage 3), then the installed disk alone booted to login through the entry the installer
   wrote (stage 4). In a `campaign` suite: installations are too long for the gate.
+  **Done (December 2):** 353b7f59 and 680065b2 on `m3-uefi-s5`. The cases are `fw-install-debian-natemu` (rented
+  M4, run 20261202-140341-1dc1: install 154 s against QEMU's 396 s there) and `fw-install-fedora-natemu` (M3, run
+  20261202-141243-9e32: install 348 s against QEMU's 1328-1752 s there). Both pass install, a fresh boot through
+  the entry the installer wrote, and the machine checks after logging in as root. The installers needed nothing
+  new from natemu. The network variants `fw-install-{debian,fedora}-net-natemu` (slirp and the distribution's
+  mirror, labelled not reproducible) pass too: M3 run 20261202-140508-a737 and M4 run 20261202-141335-e0c2.
+  Details: [ovmf-installers.md](ovmf-installers.md#on-natemu-stage-5).
 - [ ] Per named installer, one case of what a user sees: its default menu entry chosen with `send_input`, and a
   display snapshot of its first screen.
 - [ ] What an installer needs that natemu lacks is a finding: fixed if small, brought to the owner if it is a device.

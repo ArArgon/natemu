@@ -1,4 +1,4 @@
-# UEFI installers without persistent variables (experiment S5a)
+# UEFI installers: without persistent variables (experiment S5a), then on natemu (stage 5)
 
 Status: December 2, 2026, branch `ovmf-s5a` (on `m3-uefi` 479cd5d5). Stage 5 of [the UEFI plan](ovmf-plan.md) asks
 whether an installed system boots when the firmware keeps its variables in RAM only (finding U13 of
@@ -98,3 +98,45 @@ mode and installs `@core`. Neither answer file touches the boot-loader defaults,
   Debian does this when the question is answered no; other installers are not checked here.
 - Neither installer needed a CD-ROM device or a display; serial and virtio disks were enough. Both read their answers
   from a disk, with no network.
+
+## On natemu (stage 5)
+
+December 2, branch `m3-uefi-s5`, commit 680065b2. Each S5a case has a natemu twin in the same suite and the campaign
+tier: `fw-install-debian-natemu` and `fw-install-fedora-natemu`. The answers, disks and launches are the reference's. On
+top of that, natemu gets the VM's variables file (`[boot.uefi] nvram`, made for the run), so the boot entry the
+installer writes is still there on the fresh launch. At the login prompt the case logs in as root and checks the
+machine as the `fw-debian` cases do: SMBIOS vendor `natemu`, `nproc` 2, root on a partition of `/dev/vda`, and the
+FADT's access sizes 2, 2, 3. Like the QEMU cases, the run deletes its target disk, seed disk and variables file at
+the end and keeps only logs.
+
+| Case | Machine | Run | Install | Fresh boot to `s5a login:` | QEMU reference, same machine |
+|---|---|---|---|---|---|
+| `fw-install-debian-natemu` | rented M4 | 20261202-140341-1dc1 | 154 s | 14 s, `Boot0006 "debian"` | 396 s, login 20 s (20261202-014704-4f72) |
+| `fw-install-fedora-natemu` | MacBook Air M3 | 20261202-141243-9e32 | 348 s | 25 s, `Boot0006 "Fedora"` | 1328 s and 1752 s, login 42-44 s (20261202-013710-3eca, 20261202-020110-a323) |
+
+All three results pass in both runs: install, fresh boot and machine checks. These are single observations from
+campaign runs, not benchmark numbers. On the same machine, natemu's installs took 2.6x (Debian) and 3.8-5x
+(Fedora) less time than QEMU's TCG.
+
+- **What the installers needed from natemu:** nothing beyond the stages already built. The virtio disks were enough,
+  with the ISO as a read-only disk and no CD-ROM device. The reset at the end ends the run (`on_reset = "exit"`).
+  The variables file saves the entry each installer wrote from Linux (`efibootmgr`). On the fresh launch OVMF starts
+  that entry, `\EFI\<distro>\shimx64.efi`, rather than the removable-media path. No answer had to change for
+  natemu.
+- **Found on the way (fixed in the runner, not natemu):** Fedora 45's systemd prints an OSC 3008 escape sequence
+  before each command's first output line. `run_fw_boot.plain()` leaves it in place, so `FWCHK vendor=natemu` was
+  not at a line start. The Mac mini M4's first run (20261202-140346-a56f, install 297 s) failed only that check.
+  Since 680065b2 the run strips OSC sequences before it reads the fields.
+
+### With the network (not reproducible)
+
+Two more campaign cases give the VM a NIC (natemu's slirp NAT) and install from the distribution's own mirrors, as
+a user with a network would. What they install depends on the mirror that day, and their time depends on the host's
+network, so they are evidence that the network path works, never numbers to compare. Their suite comments say so.
+
+- `fw-install-debian-net-natemu`: DHCP, deb.debian.org with the security and updates services, the `standard` task
+  and the mirror's upgrades. MacBook Air M3, run 20261202-140508-a737: pass, install 268 s, login 16 s through
+  `Boot0007 "debian"`, machine checks pass.
+- `fw-install-fedora-net-natemu`: Anaconda's stage 2 from the DVD, `ip=dhcp`, and the packages from the `fedora-45`
+  and `updates-released-f45` mirror lists. Rented M4, run 20261202-141335-e0c2: pass. Anaconda downloaded 429 RPMs
+  (615 MiB) in about 4 min. Install 535 s, login 24 s through `Boot0007 "Fedora"`, machine checks pass.
