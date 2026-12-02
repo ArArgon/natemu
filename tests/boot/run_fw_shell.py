@@ -3,6 +3,7 @@
 reset vector to the EFI shell: milestone P-A of the UEFI plan (docs/restructure/ovmf-plan.md).
 
     tests/boot/run_fw_shell.py --natemu NATEMU --runtime RUNTIME --fexc FEXC --out DIR [--vcpus N] [--ram SIZE] [--end quit|poweroff|reset]
+                                [--image ovmf|ovmf-24mhz] [--countdown [--countdown-bounds LO,HI]]
 
 One VM through the `natemu` CLI: `--firmware OVMF.fd`, 1 vCPU, 3 GiB, no disk, the Bochs display, the debug console
 (`debug.debugcon`, port 402H) into DIR/debug.log, COM1 into DIR/serial.log, the control socket (docs/control-api.md).
@@ -24,6 +25,12 @@ Pass:
   `poweroff`, the shell's `reset -s` typed on the keyboard (the firmware writes SLP_TYP 0 and SLP_EN to PM1a control:
   `stopped: power_off`, `natemu: Power(1)`, status 0); `reset`, the shell's `reset` (the firmware writes 06H to the
   reset control register CF9H: `stopped: reset`, `natemu: Power(2)`, status 2; natemu ends the run at a reset).
+`--image ovmf-24mhz` boots the `ovmf-24mhz` input (PcdFSBClock=24000000) instead of the stock one. `--countdown` (unknown U1 of
+the plan: does the firmware's 1 GHz APIC-rate assumption stretch its timeouts?) lets the shell's start-up wait run out
+instead of pressing Escape: the host times, from the first "Press ESC in 5 seconds" line on COM1 to the shell prompt, the
+five-second countdown (`countdown_s`, with each step's time in `countdown_steps`). The shell counts with gBS->Stall(1000000)
+(ShellPkg/Application/Shell/Shell.c:1342), which waits on the Metronome (a TimerLib delay) and so on the ACPI PM timer
+(3.579545 MHz), not on the APIC timer. `--countdown-bounds LO,HI` fails the run when the time is outside them.
 Also recorded in DIR/fw-shell.json and printed: the seconds to the boot manager and to the prompt (an observation, not
 a benchmark), the firmware's PCI resource lines and error lines. A wait ends with a failure when neither log grows for
 60 s; the run is capped at 300 s.
@@ -35,6 +42,8 @@ from control_client import Control, RpcError, tap, type_text
 from io_common import stop_group
 
 INPUT = 'NATEMU_INPUT_OVMF'
+INPUTS = {'ovmf': 'NATEMU_INPUT_OVMF', 'ovmf-24mhz': 'NATEMU_INPUT_OVMF_24MHZ'}
+STEP = re.compile(r'Press ESC in (\d+) seconds')
 VM_SECONDS = 300                    # the whole run
 IDLE_SECONDS = 60                   # neither COM1 nor the debug log grows while the runner waits: the run is stuck
 ANSWER_SECONDS = 20                 # a typed command's answer
@@ -80,6 +89,10 @@ def judge(debug: str, serial: str, returncode, last_line: str, error, notes: dic
     if (bad := [l for l in debug.splitlines() if 'ASSERT' in l]): d.append(f'the firmware asserted: {bad[0][:200]!r}')
     if PROMPT not in serial: d.append(f'no shell prompt on COM1; its last line: {serial.strip().splitlines()[-1:]}')
     if error: d.append(f'driver: {error}')
+    if 'countdown_bounds' in notes:
+        lo, hi = notes['countdown_bounds']
+        t = notes.get('countdown_s')
+        if t is None or not lo <= t <= hi: d.append(f'the start-up countdown took {t} s, expected {lo} to {hi} s')
     _, reason, line, status = ENDS[end]
     if (notes.get('stopped'), returncode, last_line) != (reason, status, line):
         d.append(f'the run ended with `stopped: {notes.get("stopped")}`, status {returncode} and {last_line!r}; expected '
@@ -88,8 +101,9 @@ def judge(debug: str, serial: str, returncode, last_line: str, error, notes: dic
 
 
 class Driver:
-    def __init__(self, out: pathlib.Path, sock: pathlib.Path, process, end: str):
+    def __init__(self, out: pathlib.Path, sock: pathlib.Path, process, end: str, countdown: bool = False):
         self.out, self.sock, self.process, self.end, self.notes, self.error = out, sock, process, end, {}, None
+        self.countdown = countdown
 
     def serial(self) -> str:
         p = self.out / 'serial.log'
@@ -102,7 +116,7 @@ class Driver:
     def size(self) -> int:
         return sum((self.out / f).stat().st_size for f in ('serial.log', 'debug.log') if (self.out / f).exists())
 
-    def until(self, test, seconds: float, what: str):
+    def until(self, test, seconds: float, what: str, poll: float = 0.2):
         """Waits for test(); raises when natemu exits, the firmware asserts, `seconds` pass, or neither log grows for
         IDLE_SECONDS (a firmware that is waiting for the runner writes nothing, so every wait here follows a key)."""
         end, size, grew = time.monotonic() + seconds, self.size(), time.monotonic()
@@ -113,7 +127,7 @@ class Driver:
             if (n := self.size()) != size: size, grew = n, now
             if now >= end: raise RuntimeError(f'no {what} within {seconds} s')
             if now - grew >= IDLE_SECONDS: raise RuntimeError(f'no {what}: COM1 and the debug log stood still for {IDLE_SECONDS} s')
-            time.sleep(0.2)
+            time.sleep(poll)
 
     def settle(self, quiet: float = 1.5, seconds: float = 60) -> str:
         """COM1's text once nothing new came for `quiet` seconds."""
@@ -160,6 +174,23 @@ class Driver:
                 self.settle()
         return None
 
+    def count(self):
+        """Times the shell's start-up countdown on the host without a key: the first "Press ESC in N seconds" line to the
+        prompt, and each step's first appearance."""
+        steps, t0 = {}, None
+        self.until(lambda: 'Press ESC in' in self.serial(), VM_SECONDS, 'the start-up countdown on COM1', poll=0.01)
+        while PROMPT not in (text := self.serial()):
+            now = time.monotonic()
+            for n in STEP.findall(text): steps.setdefault(int(n), now)
+            if steps and t0 is None: t0 = min(steps.values())
+            if self.process.poll() is not None: raise RuntimeError('natemu exited during the countdown')
+            if now - (t0 or now) > 120: raise RuntimeError('the countdown ran over 120 s')
+            time.sleep(0.02)
+        end = time.monotonic()
+        for n in STEP.findall(text): steps.setdefault(int(n), t0)
+        self.notes['countdown_s'] = round(end - t0, 2)
+        self.notes['countdown_steps'] = {n: round(t - t0, 2) for n, t in sorted(steps.items(), reverse=True)}
+
     def raw(self) -> str:
         p = self.out / 'serial.log'
         return p.read_bytes().decode(errors='replace') if p.exists() else ''
@@ -183,7 +214,8 @@ class Driver:
                 raise RuntimeError(f'{SHELL!r} never selected; the box selected {entries()[-4:]}')
             # The shell waits five seconds for a key before startup.nsh; Escape skips the wait.
             self.key(vm, 'Enter', b'\r', 'boot the shell', lambda: 'Press ESC in' in self.serial() or PROMPT in self.serial())
-            if PROMPT not in self.serial(): self.key(vm, 'Escape', b'\x1b', 'skip startup.nsh', lambda: PROMPT in self.serial())
+            if self.countdown: self.count()
+            elif PROMPT not in self.serial(): self.key(vm, 'Escape', b'\x1b', 'skip startup.nsh', lambda: PROMPT in self.serial())
             self.until(lambda: PROMPT in self.serial(), VM_SECONDS, 'the shell prompt on COM1')
             self.notes['prompt_s'] = round(time.monotonic() - started, 1)
             try:
@@ -217,10 +249,14 @@ def main():
     ap.add_argument('--vcpus', type=int, default=1)
     ap.add_argument('--ram', default='3G')
     ap.add_argument('--end', choices=sorted(ENDS), default='quit', help='how the run ends (see the module doc)')
+    ap.add_argument('--image', choices=sorted(INPUTS), default='ovmf', help='the firmware input (default: the stock OVMF)')
+    ap.add_argument('--countdown', action='store_true', help="time the shell's start-up countdown instead of pressing Escape")
+    ap.add_argument('--countdown-bounds', help='LO,HI seconds the countdown must take (with --countdown)')
     ap.add_argument('--set', action='append', default=[], help='more natemu settings (KEY=VALUE)')
     a = ap.parse_args()
-    d = os.environ.get(INPUT)
-    if not d: raise SystemExit(f'{INPUT} is not set: the framework builds OVMF (tests/boot/built_inputs.py)')
+    var = INPUTS[a.image]
+    d = os.environ.get(var)
+    if not d: raise SystemExit(f'{var} is not set: the framework builds OVMF (tests/boot/built_inputs.py)')
     out = a.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     folder = pathlib.Path(tempfile.mkdtemp(prefix='nm-', dir='/tmp'))      # a short path: a socket's is at most 104 bytes
@@ -236,7 +272,8 @@ def main():
     try:
         with (out / 'stdout.log').open('wb') as so, (out / 'stderr.log').open('wb') as se:
             process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=so, stderr=se, env=env, start_new_session=True)
-            driver = Driver(out, sock, process, a.end)
+            driver = Driver(out, sock, process, a.end, a.countdown)
+            if a.countdown_bounds: driver.notes['countdown_bounds'] = [float(x) for x in a.countdown_bounds.split(',')]
 
             def drive():
                 try: driver.drive()
@@ -262,7 +299,7 @@ def main():
     stderr = (out / 'stderr.log').read_text(errors='replace')
     last = (stderr.strip().splitlines() or [''])[-1]
     diffs = judge(debug, serial, process.returncode, last, driver.error, driver.notes, a.end)
-    notes = dict(driver.notes, seconds=round(time.monotonic() - started, 1), debug_lines=len(debug.splitlines()),
+    notes = dict(driver.notes, image=a.image, seconds=round(time.monotonic() - started, 1), debug_lines=len(debug.splitlines()),
                  pci=[l for l in debug.splitlines() if re.search(r'PciBus: Resource Map|Base = 0x|PciHostBridge|Pci(Mem|Io)', l)][:80],
                  errors=[l for l in debug.splitlines() if re.search(r'ASSERT|ERROR|[Ee]rror|Unsupported|Device Error|fail', l)][:80])
     (out / 'fw-shell.json').write_text(json.dumps(notes, indent=1) + '\n')
