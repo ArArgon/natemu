@@ -91,7 +91,11 @@ def preseed() -> str:
         'popularity-contest popularity-contest/participate boolean false',
         'd-i grub-installer/only_debian boolean true',
         'd-i grub-installer/with_other_os boolean false',
-        'd-i grub-installer/bootdev string default',
+        'd-i grub-installer/bootdev string /dev/vdb',      # `default` is the first disk, the read-only ISO: grub-install fails there
+        # The installer's own log lines about the boot loader and failures, copied to COM1 (prefix S5A-LOG): what the
+        # installer did to the ESP and the variables, and why a step failed, without its fourth console.
+        'd-i preseed/early_command string (tail -f /var/log/syslog | grep -E "grub-install|efibootmgr|grub-installer|EFI|[Ee]rror|[Ff]ail" '
+        '| sed "s/^/S5A-LOG /" > /dev/ttyS0 2>&1 < /dev/null &)',
         'd-i cdrom-detect/eject boolean false',
         'd-i finish-install/reboot_in_progress note',
         ''])
@@ -377,8 +381,12 @@ def launch(cmd, work: pathlib.Path, tag: str):
     return fb.Session(cmd, sub, env=dict(os.environ))
 
 
+DIALOG_STALL = 180        # seconds a critical dialog ([!!]: an answer the preseed did not give, a failed step) may stand silent
+
+
 def wait_exit(s, cap: float, stall: float) -> str:
-    """Pump COM1 until QEMU ends by itself ('exited'), `cap` seconds pass ('cap') or COM1 is silent for `stall` ('stall')."""
+    """Pump COM1 until QEMU ends by itself ('exited'), `cap` seconds pass ('cap') or COM1 is silent for `stall` ('stall'), or
+    for DIALOG_STALL with a critical dialog on the screen ('dialog')."""
     end, last, n = time.time() + cap, time.time(), len(s.raw)
     while time.time() < end:
         if s.p.poll() is not None:
@@ -386,6 +394,7 @@ def wait_exit(s, cap: float, stall: float) -> str:
             return 'exited'
         s.pump(2.0)
         if len(s.raw) != n: n, last = len(s.raw), time.time()
+        elif time.time() - last > DIALOG_STALL and '[!!]' in s.text()[-3000:]: return 'dialog'
         elif time.time() - last > stall: return 'stall'
     return 'cap'
 
