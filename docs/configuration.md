@@ -219,7 +219,10 @@ Not supported:
 - An image built to need System Management Mode, which Secure Boot builds are (`OVMF_CODE.secboot.fd`,
   `OVMF_CODE_4M.ms.fd`, QEMU's `edk2-x86_64-secure-code.fd`). natemu's machine has no System Management Mode and no
   Secure Boot. natemu cannot tell such an image from its file (the parts that differ are compressed inside it), so it
-  is not refused: it stops early in its start-up, with nothing on the screen or COM1.
+  is not refused: it stops early in its start-up and loops there, with nothing on the screen or COM1, and after a
+  minute natemu ends the run with its report of a stuck guest (`natemu: Watchdog ...`, exit status 2). With
+  `debug.debugcon` set, the log of such a build ends with `no TSEG (SMRAM) on host bridge ... only ... (Q35) is
+  supported` (seen with QEMU 11.1.2's `edk2-x86_64-secure-code.fd` on an M2 Max; an experiment, not a test case).
 - Builds for another machine than QEMU's `pc` (i440FX) or for 32-bit processors: `OvmfPkgIa32`, the `microvm` and
   cloud-hypervisor builds, and firmware for other architectures.
 
@@ -230,9 +233,15 @@ gone when the machine restarts or natemu exits. The firmware then boots a disk b
 keep the variables in a file for each VM, made from the image's; `image`, `code` and `vars` will mean what they
 mean now, and the files they name will still never be written.
 
-**What the firmware sees.** The virtio devices on PCI only (OVMF does not look for virtio-mmio devices; a UEFI boot's
-transport default is `pci`, and a device put on `mmio` is refused), COM1, the PS/2 keyboard, and the display when
-`[display] device = "bochs"` is set. The firmware writes its boot manager and the EFI shell on both the display and
+**What the firmware sees.** The disks, the network device, the entropy device and the consoles, on PCI only (OVMF
+does not look for virtio-mmio devices; a UEFI boot's transport default is `pci`, and a device put on `mmio` is
+refused, the message naming `machine.transport = "pci"`); COM1; the PS/2 keyboard and the pvpanic device
+(`machine.ps2`, `machine.pvpanic`); natemu's SMBIOS tables (`machine.smbios`), which the firmware passes on with its
+own BIOS entry; the display when `[display] device = "bochs"` is set; and the debug console and the test functions of
+`[debug]`. `machine.mailbox` does nothing here: the firmware starts the other processors itself. On the PCI bus the
+network device is in slot 2, the entropy device in slot 3 and the first disk in slot 4, and the firmware places the
+devices' memory from C0000000H when the machine has more than 2 GiB of RAM below 4 GiB and from 80000000H
+otherwise, up to FC000000H. The firmware writes its boot manager and the EFI shell on both the display and
 COM1 and takes keys from the keyboard (through the [control API](control-api.md)) and from COM1. A debug build
 writes its log to the debug console (`debug.debugcon = "FILE"`).
 

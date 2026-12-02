@@ -21,7 +21,10 @@ regularly: the Linux kernels of Debian 10 to 12, Ubuntu 20.04 to 26.04, Fedora 4
 cloud images, and Fedora and Alpine can install packages and build software inside the guest (details in
 [docs/restructure/distro-boot-design.md](docs/restructure/distro-boot-design.md)). Not yet supported:
 
-- **Booting:** no BIOS or UEFI. natemu starts a Linux kernel directly, so installer ISOs and bootloaders do not work.
+- **Booting:** natemu starts a Linux kernel directly, or boots a disk image through UEFI firmware (the program a PC
+  runs first, which finds and starts the system on the disk) that you supply; see
+  [Booting a disk image through UEFI](#booting-a-disk-image-through-uefi). No BIOS and no Secure Boot, and the
+  firmware forgets its settings when natemu exits. Installing a system from an installer ISO is not tested yet.
 - **Devices:** serial console, network, disk images (raw or qcow2; several, some read-only, from a `--config` file, see
   [docs/configuration.md](docs/configuration.md)), a second console and a random-number device only. The second console,
   also set in the `--config` file, writes what the guest prints there to a file on the Mac, or lets a program on the
@@ -124,6 +127,37 @@ Log in as `root` on the console. To use the extra disk space, run
 This is the build natemu has been tested with. Newer builds should work the same way, since nothing
 above depends on the build. They are listed at <https://cloud.debian.org/images/cloud/trixie/>.
 
+## Booting a disk image through UEFI
+
+A disk image can also boot the way it boots on a PC: UEFI firmware starts first, finds the bootloader on the disk
+(GRUB, in Debian's image), and the bootloader starts the image's own kernel with its own settings. Nothing has to be
+copied out of the image.
+
+natemu does not come with firmware, so you need a firmware file. The firmware natemu works with is OVMF, the
+open-source UEFI firmware for virtual machines, as one file named `OVMF.fd`. natemu is tested with an OVMF built with
+one setting changed for natemu's timer; [docs/configuration.md](docs/configuration.md#booting-through-uefi) gives the
+few commands that build it on an x86-64 Linux machine. An OVMF file without that setting also boots (natemu's
+tests boot the one that comes with QEMU), but the firmware's own waits, such as a wait for a key, take about
+42 times as long. Files made for Secure Boot (their names usually contain `secboot` or `ms`) do not work.
+
+With `OVMF.fd` in the folder of the previous section, and the disk from there after its first boot (a Debian image
+that has never booted first shows "Please configure your system!" and waits for a key, because the first-boot answers
+of the previous section travel on the kernel command line, which this way of booting does not use):
+
+```sh
+~/natemu/target/release/natemu --fexc ~/natemu-fexc/obj/fexc \
+  --uefi OVMF.fd --disk disk.raw --net --rng \
+  --ram 4G --vcpus 4 --serial-stdin --speculation-barriers
+```
+
+First the firmware names the disk it boots from (two lines starting with `BdsDxe:`), then GRUB shows its menu and
+starts Debian after five seconds, and then Linux boots to the same login prompt as before. `reboot` inside the guest
+restarts the machine: you see the firmware, GRUB and Linux again, and natemu keeps running. `poweroff` ends natemu.
+
+If your firmware came as two files, `OVMF_CODE.fd` and `OVMF_VARS.fd`, give both: `--uefi OVMF_CODE.fd,OVMF_VARS.fd`.
+natemu only reads these files. Settings the firmware stores, such as its boot order, are kept in memory and are gone
+when the machine restarts or natemu exits; the disk's contents are kept as always.
+
 ## Running a small RAM-only system
 
 `tools/play` builds a minimal Debian 13 system (bash, Python, gcc, curl, tmux and more) that runs
@@ -171,7 +205,8 @@ programs on the Mac can take pictures of the screen, or type into the guest, thr
 [docs/control-api.md](docs/control-api.md).
 
 `target/release/natemu --help` lists every option. natemu exits 0 when the guest powers off,
-2 for any other stop (reset, crash, Ctrl-A x) and 1 on a host error. If the guest's Linux kernel has its pvpanic driver
+2 for any other stop (crash, Ctrl-A x, and a reboot when natemu started the kernel directly: only a boot through UEFI
+restarts the machine) and 1 on a host error. If the guest's Linux kernel has its pvpanic driver
 (Debian's kernels load it), a kernel panic ends the run at once with status 2; without the driver the panic leaves the
 guest hanging until the one-minute stop described below.
 
