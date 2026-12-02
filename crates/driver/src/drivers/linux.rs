@@ -512,6 +512,28 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
                 fault: format!("{:x?}", s.fault),
                 native: s.native.map(Hex),
                 state: CpuReport::new(&s.cpu),
+                apic: Some({
+                    // The local APIC and event record at the end (distro-boot design 2.4).
+                    let l = execution::lapic(backing.vcpu(v));
+                    let e = execution::events_snapshot(backing.vcpu(v).memory(), v);
+                    let w = |f: usize| e[f / 8];
+                    let irr = std::mem::offset_of!(exec::cache::Events, vectors);
+                    ApicReport {
+                        irr: [Hex(w(irr)), Hex(w(irr + 8)), Hex(w(irr + 16)), Hex(w(irr + 24))],
+                        isr: l.isr.map(Hex),
+                        tpr: Hex(s.cpu.cr8),
+                        svr: Hex(l.svr),
+                        lvt_timer: Hex(l.lvt[0]),
+                        initial: l.initial,
+                        deadline: Hex(l.deadline),
+                        spent: l.spent,
+                        fired: l.fired,
+                        pending: Hex(w(std::mem::offset_of!(exec::cache::Events, pending))),
+                        halted: Hex(w(std::mem::offset_of!(exec::cache::Events, halted))),
+                        posts: w(std::mem::offset_of!(exec::cache::Events, posts)),
+                        now: Hex(natemu::clock::now()),
+                    }
+                }),
             }
         })
         .collect();
@@ -753,6 +775,26 @@ struct VcpuReport {
     /// The resident's detail of its stop (`State::native`: e.g. a reuse mismatch's RIP, code offset and failed checks).
     native: [Hex; 3],
     state: CpuReport,
+    /// The local APIC and event record at the end (absent only in the format tests' hand-built reports).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    apic: Option<ApicReport>,
+}
+/// One vCPU's local APIC and event record at the end (distro-boot design 2.4).
+#[derive(Serialize)]
+struct ApicReport {
+    irr: [Hex; 4],
+    isr: [Hex; 4],
+    tpr: Hex,
+    svr: Hex,
+    lvt_timer: Hex,
+    initial: u64,
+    deadline: Hex,
+    spent: u64,
+    fired: u64,
+    pending: Hex,
+    halted: Hex,
+    posts: u64,
+    now: Hex,
 }
 /// The placement and the entry state.
 #[derive(Serialize)]
@@ -955,6 +997,7 @@ mod tests {
             fault: format!("{fault:x?}"),
             native: [Hex(1), Hex(0x22), Hex(0x333)],
             state: CpuReport::new(c),
+            apic: None,
         }
     }
 
