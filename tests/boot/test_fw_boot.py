@@ -39,7 +39,7 @@ def test_the_installer_needs_no_login():
 
 GUEST = ('echo FWCHK vendor=$(cat /sys/class/dmi/id/sys_vendor)\r\n'      # the command line's echo
          'FWCHK vendor=natemu\r\nFWCHK bios=EDK II\r\nFWCHK tables=APIC,DSDT,FACP,FACS,\r\nFWCHK nproc=4\r\n'
-         'FWCHK disk=up\r\nFWCHK acpi=1\r\nFWCHK root=/dev/vda1\r\nFWCHK-END-42\r\n')
+         'FWCHK disk=up\r\nFWCHK acpi=1\r\nFWCHK root=/dev/vda1\r\nFWCHK gas=,2,2,3,\r\nFWCHK-END-42\r\n')
 
 
 def test_the_guest_checks_pass_and_each_wrong_value_fails():
@@ -54,6 +54,9 @@ def test_the_guest_checks_pass_and_each_wrong_value_fails():
     assert any('root file system' in d for d in fw.judge_guest(dict(f, root='/dev/sda1'), 'natemu', 4))
     assert any('root file system' in d for d in fw.judge_guest({k: v for k, v in f.items() if k != 'root'}, 'natemu', 4))
     assert fw.judge_guest({}, 'natemu', 4)
+    assert fw.judge_guest(f, 'natemu', 4, fw.FADT_GAS['natemu']) == []
+    for wrong in (',0,0,0,', ',2,2,2,', ''):        # the FADT before December 2, one size wrong, a table with no X_ registers
+        assert any('FADT access sizes' in d for d in fw.judge_guest(dict(f, gas=wrong), 'natemu', 4, fw.FADT_GAS['natemu']))
 
 
 REBOOT = ('[    0.000000] Linux version 6.12 (a)\nlogin: \n[    0.000000] Linux version 6.12 (a)\nlogin: \n')
@@ -94,3 +97,11 @@ def test_the_seeded_unit_runs_the_same_checks_and_powers_off():
     assert 'DefaultDependencies=no' in unit and 'SuccessAction=poweroff-force' in unit and 'FailureAction=poweroff-force' in unit
     assert f'Requires={fw.CHECK_UNIT}' in target
     assert fw.CHECK_FILES['/boot/grub/custom.cfg'] == 'set timeout=0\n'
+
+
+def test_the_checks_must_end_by_the_guests_power_off():
+    assert fw.judge_power_off(0, False, 'natemu: cpu: x\nnatemu: Power(1)\n') == []
+    assert any('30 s' in d for d in fw.judge_power_off(None, True, ''))
+    assert fw.judge_power_off(2, False, 'natemu: Power(2)\n')
+    assert fw.judge_power_off(0, False, 'natemu: cpu: x\n')
+

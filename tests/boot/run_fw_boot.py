@@ -10,9 +10,10 @@ the build with natemu's APIC rate (NATEMU_INPUT_OVMF_24MHZ, the image natemu is 
 disk, the only boot device (no CD-ROM device: natemu has none), with 2 GiB and no network:
 - cloud: a copy of the Debian 13 nocloud image (NATEMU_INPUT_DEBIAN_CLOUD, the io5 inputs' folder; its ESP holds shim and GRUB at
   \\EFI\\BOOT\\BOOTX64.EFI). Pass: GRUB writes its menu or its "Loading Linux" lines on COM1, the kernel starts, and the guest
-  checks (GUEST_SCRIPT: the SMBIOS vendor, the ACPI tables, nproc, /dev/vda, the root file system, the RSDP line in dmesg) give
-  the machine's values. `--mode checks` (the default) writes CHECK_FILES into the copy: GRUB boots at once and systemd starts
-  only a unit that runs the checks from the mounted root, writes them on COM1 and powers off. `--mode login` boots the image
+  checks (GUEST_SCRIPT: the SMBIOS vendor, the ACPI tables, nproc, /dev/vda, the root file system, the RSDP line in dmesg, and on
+  natemu the FADT's access sizes, FADT_GAS) give the machine's values. `--mode checks` (the default) writes CHECK_FILES into
+  the copy: GRUB boots at once and systemd starts only a unit that runs the checks from the mounted root, writes them on COM1
+  and powers off; on natemu that power-off (S5 through the FADT's PM1a_CNT) must end the run (judge_power_off). `--mode login` boots the image
   as it is to the login prompt (`login: `, the marker tests/io/run_io5.py waits for) and types the checks at the root shell.
   The image's first boot would stop at systemd-firstboot's questions, so in both modes its four answers are first written
   into /etc/credstore of the copy, as tools/bench/fwboot.py does.
@@ -60,7 +61,14 @@ def plain(raw: bytes) -> str:
 GUEST_SCRIPT = ('echo FWCHK vendor=$(cat /sys/class/dmi/id/sys_vendor); echo FWCHK bios=$(cat /sys/class/dmi/id/bios_vendor); '
                 'echo FWCHK tables=$(ls /sys/firmware/acpi/tables | tr "\\n" ","); echo FWCHK nproc=$(nproc); '
                 'echo FWCHK disk=$(test -b /dev/vda && echo up || echo missing); echo FWCHK acpi=$(dmesg | grep -c "ACPI: RSDP"); '
-                'echo FWCHK root=$(findmnt -n -o SOURCE /); echo FWCHK-END-$((40+2))')
+                'echo FWCHK root=$(findmnt -n -o SOURCE /); '
+                'echo FWCHK gas=$(for o in 151 175 211; do od -An -tu1 -j$o -N1 /sys/firmware/acpi/tables/FACP; done | tr -s " \\n" ","); '
+                'echo FWCHK-END-$((40+2))')
+# The Access Size bytes of the FADT's X_PM1a_EVT_BLK, X_PM1a_CNT_BLK and X_PM_TMR_BLK (offsets 148, 172 and 208, each GAS's byte
+# 3; ACPI 6.5 5.2.3.2: 2 word, 3 dword) as Linux exposes the table, by backend: natemu's firmware-boot FADT (crates/host
+# boot/acpi.rs `fadt`), whose undefined (0) access sizes Windows' HAL refused with bugcheck 0x5C. QEMU's `pc` machine builds a
+# revision-1 FADT, which has no X_ registers: not judged.
+FADT_GAS = {'natemu': ',2,2,3,'}
 RESULT_RE = r'FWCHK-END-42'
 PANIC_RE = r'Kernel panic - not syncing[^\n]*'      # the kernel gave up: no wait for a line that cannot come
 VENDOR = {'qemu': 'QEMU', 'natemu': 'natemu'}          # SMBIOS system manufacturer: QEMU's own; natemu's (crates/host/src/boot/smbios.rs)
@@ -71,10 +79,10 @@ def guest_fields(text: str) -> dict:
     return {m[1]: m[2].strip() for m in re.finditer(r'^FWCHK (\w+)=([^$\n]*)$', text, re.M)}
 
 
-def judge_guest(f: dict, vendor: str, vcpus: int) -> list:
+def judge_guest(f: dict, vendor: str, vcpus: int, gas: str = None) -> list:
     """U9: natemu's (or QEMU's) tables reached Linux through the firmware: the SMBIOS system vendor is the machine's (the BIOS
     vendor is OVMF's own, EDK II, whatever the machine), the ACPI tables FACP, APIC and DSDT are exposed, every CPU is online, the
-    virtio disk is up."""
+    virtio disk is up; with `gas`, the FADT's three access sizes are those (FADT_GAS)."""
     d = []
     if not f: return ['the guest checks printed nothing (no root shell?)']
     if f.get('vendor') != vendor: d.append(f"sys_vendor {f.get('vendor')!r}, want {vendor!r}")
@@ -84,6 +92,7 @@ def judge_guest(f: dict, vendor: str, vcpus: int) -> list:
     if f.get('disk') != 'up': d.append('/dev/vda is not a block device')
     if not f.get('acpi', '0').isdigit() or int(f['acpi']) < 1: d.append('the kernel log has no ACPI RSDP line')
     if not f.get('root', '').startswith('/dev/vda'): d.append(f"the root file system is {f.get('root')!r}, want a partition of /dev/vda")
+    if gas is not None and f.get('gas') != gas: d.append(f"FADT access sizes {f.get('gas')!r}, want {gas!r} (X_PM1a_EVT, X_PM1a_CNT, X_PM_TMR)")
     return d
 
 
@@ -277,6 +286,15 @@ def reboot_and_check(s: Session, args, end: float) -> None:
     s.mark(f'after poweroff: natemu {"still runs" if s.p.poll() is None else f"exited {s.p.returncode}"}')
 
 
+def judge_power_off(rc, killed: bool, stderr: str) -> list:
+    """--mode checks on natemu: after the result line the unit powers the machine off (poweroff-force: S5 through the FADT's
+    PM1a_CNT); natemu must end by itself with that power-off, its `Power(1)` stop and status 0 (crates/cli: POWEROFF), not
+    be stopped by the runner 30 s on."""
+    if killed: return ['natemu still ran 30 s after the checks (no S5 power-off through PM1a_CNT; stopped by the runner)']
+    if rc != 0 or 'natemu: Power(1)' not in stderr: return [f'natemu ended with status {rc}, not by the guest\'s power-off (no `natemu: Power(1)`)']
+    return []
+
+
 def judge_reboot(text: str, fields: dict, rc, killed: bool, stderr: str) -> list:
     """`--reboot`'s differences from the pass: one restart said on standard error, two boots on COM1, the file written before
     the reboot read after it, and natemu's own exit with status 0 at the power-off."""
@@ -465,8 +483,10 @@ def main():
     if args.image == 'cloud':
         f = guest_fields(text); (work / 'guest.json').write_text(json.dumps(f, indent=1) + '\n'); print('guest:', f, flush=True)
         if not any(w in ''.join(diffs) for w in ('login prompt', 'result line')):
-            diffs += judge_guest(f, args.expect_vendor or VENDOR[args.backend], args.vcpus)
+            diffs += judge_guest(f, args.expect_vendor or VENDOR[args.backend], args.vcpus, FADT_GAS.get(args.backend))
         if args.reboot: diffs += judge_reboot(text, f, rc, s.killed, (work / 'stderr.log').read_text(errors='replace'))
+        if args.mode == 'checks' and args.backend == 'natemu' and re.search(RESULT_RE, text):
+            diffs += judge_power_off(rc, s.killed, (work / 'stderr.log').read_text(errors='replace'))
     lines = [l for l in (work / 'stderr.log').read_text(errors='replace').splitlines() if l.strip() and 'is deprecated' not in l]
     powered_off = args.image == 'cloud' and args.mode == 'checks' and re.search(RESULT_RE, text)   # the unit's own end
     if diffs and not s.killed and not powered_off:       # the VM ended by itself: its own words come first (natemu's refusal, QEMU's error)
