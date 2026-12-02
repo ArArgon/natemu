@@ -112,8 +112,10 @@ CREDENTIALS = {'firstboot.locale': 'C.UTF-8', 'firstboot.timezone': 'UTC', 'firs
 
 
 ANALYZE_SCRIPT = r'''#!/bin/sh
-# natemu fwboot.py --analyze: the boot's own account of its time, on the serial console once it has finished.
+# natemu fwboot.py --analyze: the boot's own account of its time, on the serial console once it has finished. Written to a
+# file first and copied to ttyS0 after the serial getty has started (its hangup of the line would cut a longer write).
 systemctl is-system-running --wait >/dev/null 2>&1
+f=/run/natemu-analyze.txt
 {
 echo NATEMU-ANALYZE-BEGIN
 cat /proc/uptime
@@ -126,11 +128,13 @@ systemd-analyze critical-chain --no-pager
 echo NATEMU-ANALYZE-WARNINGS
 journalctl -b -o short-monotonic --no-pager -p warning | tail -n 80
 echo NATEMU-ANALYZE-END
-} >/dev/ttyS0 2>&1
+} >$f 2>&1
+sleep 3
+cat $f >/dev/ttyS0
 '''
 ANALYZE_UNIT = '''[Unit]
 Description=natemu boot analysis (fwboot.py --analyze)
-After=multi-user.target
+After=multi-user.target getty.target serial-getty@ttyS0.service
 
 [Service]
 Type=simple
