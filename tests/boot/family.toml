@@ -176,3 +176,17 @@ timeout = 2400
 [suite.cases."ovmf-natemu"]
 argv = ["tests/boot/run_ovmf.py", "--backend", "natemu", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 1, perf = true }
+
+# The same OVMF with the APIC rate set for natemu (PcdFSBClock=24000000, natemu's 24 MHz crystal; OvmfPkgX64.dsc assumes
+# 1 GHz): `--pcd` overrides the DSC's fixed-at-build value (the generated AutoGen.h of the new build, and the report's PCD
+# section, hold 24000000 where the stock build's hold 1000000000), and the image is the stock one's size with other code.
+[[suite]]
+name = "ovmf-24mhz"
+kind = "judged"
+harness = "built_inputs.py:Runner"
+inputs = ["ovmf", "ovmf-24mhz"]
+params = { timeout = 300 }
+
+[suite.cases."ovmf-24mhz-pcd"]
+argv = ["tests/boot/run_ovmf_24mhz.py", "--out", "{out}"]
+needs = { cores = 1 }

@@ -83,7 +83,30 @@ def ovmf() -> pathlib.Path:
                              [recipe, artifacts.build_env(), inspect.getsource(build) + inspect.getsource(provenance), *srcs])
 
 
-BUILDERS = {'kvm-unit-tests': kvm_unit_tests, 'ovmf': ovmf}
+OVMF_24MHZ_OUTPUTS = ['OVMF.fd', 'SECFV.Fv.map', 'report.txt']
+
+
+def _ovmf_24mhz_recipe(out: pathlib.Path, ins: list) -> None:
+    """The wrapper (tools/boot/ovmf-24mhz) over the stock folder's script, staged as one recipe folder in `out`."""
+    stage = out / 'recipe'; stage.mkdir()
+    shutil.copy2(paths.repo_root() / 'tools' / 'boot' / 'ovmf' / 'container.sh', stage / 'stock.sh')
+    shutil.copy2(paths.repo_root() / 'tools' / 'boot' / 'ovmf' / 'debs.sha256', stage / 'debs.sha256')
+    shutil.copy2(paths.repo_root() / 'tools' / 'boot' / 'ovmf-24mhz' / 'container.sh', stage / 'container.sh')
+    build('ovmf-24mhz', stage, OVMF_SOURCES, OVMF_24MHZ_OUTPUTS, out, timeout=5400, memory='8g')
+    shutil.rmtree(stage)
+
+
+def ovmf_24mhz() -> pathlib.Path:
+    """The same OVMF with PcdFSBClock=24000000, natemu's 24 MHz APIC crystal (tools/boot/ovmf-24mhz over tools/boot/ovmf),
+    with provenance.json (its recipe is the staged wrapper folder, which differs from the stock recipe's)."""
+    base = paths.repo_root() / 'tools' / 'boot'
+    srcs = [str(resources.fetch(r)) for r in sorted(OVMF_SOURCES)]
+    return resources.derived('boot-ovmf-24mhz', _ovmf_24mhz_recipe,
+                             [base / 'ovmf', base / 'ovmf-24mhz', artifacts.build_env(),
+                              inspect.getsource(build) + inspect.getsource(provenance), *srcs])
+
+
+BUILDERS = {'kvm-unit-tests': kvm_unit_tests, 'ovmf': ovmf, 'ovmf-24mhz': ovmf_24mhz}
 
 
 def env_name(name: str) -> str:
