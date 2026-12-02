@@ -110,7 +110,9 @@ passed) and the window's constructors (378d7deb); they need the affected tier on
 - The second half of the affected tier (faults, interp, programs, static, system, fp on the M3): pending.
 - U10: a stronger media check (the installer's own menu entry, a file read from the mounted ISO); installers beyond
   Debian's; an installation run to its end (started: plan stage 2).
-- U13: persistent variables (plan stage 4).
+- U13: persistent variables. The named installers do not need them: Debian 13.7.0 and Fedora 45 Server write the
+  removable-media path, and the installed disk boots on a fresh launch with RAM variables ([S5a](ovmf-installers.md)); the
+  owner deferred them within M3 (D1).
 - U7: the device-access record of one shell boot was not pulled. U6 without fw_cfg's CPU count was not tried; natemu
   always gives the count, so it is dropped.
 - A guest reset ends natemu with status 2, the status of an error; an installer's final reboot does that (plan
