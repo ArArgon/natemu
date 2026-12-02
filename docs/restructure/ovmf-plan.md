@@ -5,7 +5,7 @@
 
 Status: December 2, 2026. **Stage P (the prototype) is done**: the stock OVMF image boots Debian through GRUB under
 natemu at 1, 2 and 4 vCPUs ([findings](ovmf-prototype-findings.md)). Stages 1-6 below are redrafted from those findings
-and revised after two independent reviews (their findings: the last section); the owner decided scope (stages 1-3 now) and D2, D4, D6 on December 2; D1 waits for stage 2. Drafted December 1, 2026 and revised the
+and revised after two independent reviews (their findings: the last section); the owner decided scope (stages 1-3 now) and D2, D4, D6 on December 2; D1 (persistent variables) is deferred within M3 and undecided. **Stages 1-3 are done (December 2)**: stage 1, the firmware board at merge quality (streamed virtio-blk, port 64H reads FFH, PCI config-space pin of kernel boots); stage 2, Debian 13.7.0 and Fedora 45 install offline under QEMU with RAM variables and the installer cases check the installer's own evidence; stage 3, `[boot.uefi]`/`--uefi`, restart on guest reset, README section. Stages 4-6 wait for the owner. Drafted December 1, 2026 and revised the
 same day after an independent review (`etc/e820` in QEMU's shape, every fw_cfg selector claimed, OVMF's reset path
 through CF9H, four more unknowns; fw_cfg before milestone P-A instead of CMOS, the table-loader script from walking the
 built tables, the natemu-rate firmware build not gating the board work). Owner direction (December 1, in discussion):
@@ -299,20 +299,22 @@ runs once, at the landing (stage 6).
 `prepare_firmware`), `crates/host/src/pci/chipset.rs`, `crates/host/src/pci/place.rs`, the 8042's port handler,
 `docs/restructure/boot-handoff.md`, `docs/configuration.md`, `tests/boot/family.toml`.
 
-- [ ] **Landing blocker:** virtio-blk's path for a driver without the limits (e6cb4f72) holds a host buffer of the
+- [x] **Landing blocker:** virtio-blk's path for a driver without the limits (e6cb4f72) holds a host buffer of the
   whole request (up to 1 GiB) outside the device's 4 MiB budget, and a large read can publish its completion before
   the invalidation of code on earlier payload pages is acknowledged. Stream within the budget (fix in progress); unit
   tests for a large read, a large write and concurrent requests; then the review closed.
-- [ ] Port 64H reads FFH when the 8042 is absent (U11: six 1.27 s self-test time-outs per firmware boot with
+- [x] Port 64H reads FFH when the 8042 is absent (U11: six 1.27 s self-test time-outs per firmware boot with
   `machine.ps2` off). A kernel-boot A/B decides it (being run); `fw-boot-natemu` once after it.
-- [ ] Independent review of the shared board function: a kernel boot's devices, slots, interrupt lines and tables as
+- [x] Independent review of the shared board function: a kernel boot's devices, slots, interrupt lines and tables as
   at the base. Reuse the existing direct-boot topology, ACPI and e820 fixtures (`linux.rs` tests) and add only the
   PCI config-space coverage they lack.
-- [ ] Audit against "no i440FX constants baked in": the chipset slot, CF9H, the PM function and the window formula
+- [x] Audit against "no i440FX constants baked in": the chipset slot, CF9H, the PM function and the window formula
   each behind one module. Fix what is not; no Q35 code.
-- [ ] Record the deviations of the findings page in `boot-handoff.md` and what a firmware boot accepts and refuses in
+- [x] Record the deviations of the findings page in `boot-handoff.md` and what a firmware boot accepts and refuses in
   `docs/configuration.md`; correct the `fw-debian` suite's comment (it still says the natemu cases fail).
-- [ ] The affected tier on the stage's head, both halves.
+- [x] The affected tier on the stage's head, both halves (final heads, below).
+
+**Done (December 2):** 7df6c705 "virtio-blk: a driver without the limits is streamed, not buffered" with review fixes 3f2d6e2f; ed539e5e "pm: port 64H without the 8042 reads FFH"; f75b40b9 "firmware board review: i440FX in pci::chipset alone; kernel boots' PCI config space pinned at the base" with docs 2d133bfa; review fixes 6a15402f. Each commit reviewed independently (Codex), all findings fixed. One older race is recorded, not fixed (a windowless copy can publish before stale code is drained; not M3 scope). Affected tier on the final heads: boot/devices/io/unit 2585 passed (rented M4, d2447939); system 15548 (Mac mini, e89e1a4e); faults/interp/programs/smp 84995 (Mac mini, e89e1a4e); static/fp 5109 and fexc-replay passed (M2, run 20261202-030915-d0a0); smp at c0bdd8ce still running.
 
 **Cost:** 8-16 agent hours. Confidence: medium-high; the unknown is what the board review finds.
 
@@ -323,16 +325,18 @@ too weak: it starts the kernel from GRUB's command line and accepts a kernel ban
 
 **Files:** `tests/boot/run_fw_boot.py`, `tests/boot/family.toml`, `tests/resources.toml`.
 
-- [ ] On QEMU (reference, `-bios`, so variables in RAM as on natemu today), each candidate of D4 installed to its
+- [x] On QEMU (reference, `-bios`, so variables in RAM as on natemu today), each candidate of D4 installed to its
   end, offline, onto an empty target disk, then relaunched from the installed disk alone. Running: Debian 13 on the
   rented M4, Fedora 45 on the M3 (Ubuntu dropped, D4). It answers, per distribution: does the installed system boot
   without persistent variables (a removable-media loader, or the `NvVars` file OVMF keeps on the ESP); does the
   installer need the display, a CD-ROM drive or anything else natemu lacks; how long an installation takes.
-- [ ] Tighten `fw-installer-*`: the installer's own menu entry selected (not `linux` and `initrd` typed at GRUB's
+- [x] Tighten `fw-installer-*`: the installer's own menu entry selected (not `linux` and `initrd` typed at GRUB's
   prompt), and a pass only when the installer reads a file from the mounted ISO (Debian: `.disk/info`); a
   kernel-only transcript or a failed mount fails. Shown to fail when it should. QEMU first, then natemu.
-- [ ] An installer that fails on a virtio disk: the same ISO on QEMU as virtio disk and as optical media, before a
+- [x] An installer that fails on a virtio disk: the same ISO on QEMU as virtio disk and as optical media, before a
   CD-ROM device is brought forward from M4.
+
+**Done (December 2):** 14ffc434 "fw-install-debian-qemu" and 137d422b/7c6af8b0 (Fedora kept, Ubuntu dropped), then 957b98a4 "S5a findings (ovmf-installers.md)". Evidence: fw-install-debian-qemu (rented M4, run 20261202-014704-4f72), fw-install-fedora-qemu (M3, runs 20261202-013710-3eca, 20261202-020110-a323), negative control fw-install-debian-noremovable-qemu (runs 20261202-015557-114a, 20261202-021324-c4bc). Tightened by c0bdd8ce "installer cases pick the installer's own menu entry and pass only on the installer's own evidence" (Debian: cdrom-detect's mount and the `.disk/info` media name; Fedora: Anaconda's auto-detected installation source): fw-installer-qemu (M3, 20261202-023054-9d8c), fw-installer-fedora-qemu (M3, 20261202-024142-db0c), fw-installer-natemu (M2 Max, 20261202-030234-7fee), fw-installer-fedora-natemu (M2 Max, 20261202-023828-3a59). The virtio-disk-versus-optical-media comparison was not needed: both installers read the ISO as the virtio disk the cases give them. All installer and install cases are in the campaign tier, not the required list (owner). D4 stays Debian and Fedora; D1 deferred within M3, undecided.
 
 **Cost:** 4-8 agent hours plus machine time. Confidence: medium.
 
@@ -344,19 +348,21 @@ as "planned (M3)"; and a guest reset ends natemu with status 2, the status of an
 **Files:** `crates/cli/src/config.rs`, `crates/cli/src/main.rs`, `tests/boot/built_inputs.py`, `tests/boot/family.toml`,
 `docs/configuration.md`, `README.md`.
 
-- [ ] `[boot.uefi]` and `--uefi`: an image the user names by path, either one file (`OVMF.fd`) or the code and
+- [x] `[boot.uefi]` and `--uefi`: an image the user names by path, either one file (`OVMF.fd`) or the code and
   variables pair (`OVMF_CODE.fd`, `OVMF_VARS.fd`; the `ovmf` inputs already output both), and with stage 4 a
   variables file per VM that natemu creates from the image's. A UEFI boot defaults to `transport = pci` (a CLI run
   without a file defaults to `mmio` today, which a firmware boot refuses). `--firmware` stays the development option.
-- [ ] The natemu cases move to `ovmf-24mhz` (decided above), the QEMU cases stay on the stock image; one natemu case
+- [x] The natemu cases move to `ovmf-24mhz` (decided above), the QEMU cases stay on the stock image; one natemu case
   stays on the stock image so a user's own build keeps working.
-- [ ] Guest reset: the CLI starts the machine again on a reset (the same process relaunching the run, disks kept;
+- [x] Guest reset: the CLI starts the machine again on a reset (the same process relaunching the run, disks kept;
   OS-written variables are lost at a reset until stage 4's variables file) instead of exiting with status 2; a case: the shell's `reset` comes back to the boot manager. An
   installer's last step and `reboot` in a guest depend on it.
-- [ ] A case booting an OVMF build natemu did not build (QEMU 11.1.2's bundled `edk2-x86_64-code.fd`), if D6 promises
+- [x] A case booting an OVMF build natemu did not build (QEMU 11.1.2's bundled `edk2-x86_64-code.fd`), if D6 promises
   that users' own images work; an image that requires SMM is refused or documented as unsupported.
-- [ ] README: how to boot a disk image through UEFI and what the user sees, by the README's rules; the recipe that
+- [x] README: how to boot a disk image through UEFI and what the user sees, by the README's rules; the recipe that
   builds the tested image.
+
+**Done (December 2):** cf3f2c11 "cli: a UEFI boot ([boot.uefi], --uefi FILE[,VARS]) and machine.on_reset", 1a281ddc "README, docs: booting a disk image through UEFI", 8e2c8543 "README: the UEFI command needs no --speculation-barriers", review fixes 50dc5717. Restart is the default reset action for UEFI boots, exit for kernel and `--firmware` boots; SMM images are documented unsupported. Cases fw-shell-natemu-2g, -reset-exit, -stock-pair, -qemu-edk2 (QEMU's bundled `edk2-x86_64-code.fd`) and fw-debian-reboot-natemu passed (M2 Max, run 20261202-023035-2cda). Variables-file creation waits for stage 4.
 
 **Cost:** 8-13 agent hours (of them 3-5 for the reset). Confidence: medium. Fetching an image for the user (not
 recommended for M3, D6) would add 6-10.

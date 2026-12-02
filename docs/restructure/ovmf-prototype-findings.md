@@ -52,7 +52,7 @@ debug console off. Seconds from launch.
   self-test (the profile run above). The bench cases run with `machine.ps2` off, and natemu answers a read of port 64H
   with 0 when the 8042 is absent; OVMF takes the controller as absent only when the status reads FFH, so each console
   connect self-tests it and times out. QEMU with its 8042 off, and natemu with PS/2 on, show no such gaps. The fix
-  (64H reads FFH when absent) is being validated against kernel boots; its numbers are **pending**. `ovmf-24mhz` shows
+  (64H reads FFH when absent) landed (ed539e5e). Final boot (`fw-boot-natemu`, Mac mini M4, run 20261202-020313-3783), 1 vCPU: boot manager 0.78 s, kernel's first line 7.42 s, login 17.82 s (were 8.69 / 15.28 / 68.25, run 20261202-005321-94f5); 4 vCPUs login 15.22 s (was 44.25). The rest of the login gain came from the speculation barriers, on by default where the host has FEAT_SB and FEAT_CSV3 (c081f2f7). The modern-only QEMU control `fw-boot-qemu-modern` takes 38.63 s / 25.80 s; the arm64 HVF reference `fw-boot-qemu-arm64-hvf` (M4, run 20261202-015322-75fe) reaches its boot manager in 5.57 s / 5.14 s. `ovmf-24mhz` shows
   the same six gaps, so the APIC rate is not this cost.
 - **From the boot manager to Linux's first line** (GRUB and the kernel's decompression) natemu takes 6.6 s where QEMU
   takes 8.7-8.8 s (differences of the table's columns).
@@ -98,23 +98,17 @@ debug console off. Seconds from launch.
 
 The plan's constraint is that the direct kernel boot is unchanged. The affected tier at 63fe00c8 on the Mac mini
 (families boot, devices, io, smp, unit): 25154 passed; the one failure was a unit test of the bring-up itself, fixed in
-a3f957c1. The other half (faults, interp, programs, static, system, fp) on the M3: **pending**. The commits after
-63fe00c8 that touch kernel boots are the virtio-blk change (its unit suite, M2 Max, run 20261202-004215-82aa: 1062
-passed) and the window's constructors (378d7deb); they need the affected tier once more before a merge (stage 6).
+a3f957c1. The other half is in the plan's stage 1: on the final heads boot/devices/io/unit 2585 passed (rented M4), system 15548 and faults/interp/programs/smp 84995 (Mac mini, e89e1a4e), static/fp 5109 plus fexc-replay (M2, run 20261202-030915-d0a0); smp at c0bdd8ce was still running.
 
 ## Open items
 
-- The virtio-blk fix for the review's two defects (in progress); it blocks landing.
-- U11: the 64H fix's numbers (pending); the matched QEMU control; why Linux's own boot (first line to login) takes
-  about twice QEMU's time in these cases.
-- The second half of the affected tier (faults, interp, programs, static, system, fp on the M3): pending.
+- One pre-existing race, recorded and not fixed: a windowless copy can publish before stale code is drained (not M3 scope).
+- U11: why Linux's own boot (first line to login) took about twice QEMU's time is answered: 64H's keyboard self-test timeouts and PTI (barriers now on by default); natemu's login is now 17.82 s against QEMU's 38.63 s.
 - U10: a stronger media check (the installer's own menu entry, a file read from the mounted ISO); installers beyond
-  Debian's; an installation run to its end (started: plan stage 2).
+  Debian's; an installation run to its end (done under QEMU: plan stage 2; on natemu: stage 5).
 - U13: persistent variables. The named installers do not need them: Debian 13.7.0 and Fedora 45 Server write the
   removable-media path, and the installed disk boots on a fresh launch with RAM variables ([S5a](ovmf-installers.md)); the
   owner deferred them within M3 (D1).
 - U7: the device-access record of one shell boot was not pulled. U6 without fw_cfg's CPU count was not tried; natemu
   always gives the count, so it is dropped.
-- A guest reset ends natemu with status 2, the status of an error; an installer's final reboot does that (plan
-  stage 3).
-- Not started in the prototype: Secure Boot, a user-facing `[boot.uefi]`, a Windows PE probe (roadmap M3, P3).
+- Not started in the prototype: Secure Boot, a Windows PE probe (roadmap M3, P3).
