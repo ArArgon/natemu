@@ -350,8 +350,8 @@ as "planned (M3)"; and a guest reset ends natemu with status 2, the status of an
   without a file defaults to `mmio` today, which a firmware boot refuses). `--firmware` stays the development option.
 - [ ] The natemu cases move to `ovmf-24mhz` (decided above), the QEMU cases stay on the stock image; one natemu case
   stays on the stock image so a user's own build keeps working.
-- [ ] Guest reset: the CLI starts the machine again on a reset (the same process relaunching the run, disks and
-  variables kept) instead of exiting with status 2; a case: the shell's `reset` comes back to the boot manager. An
+- [ ] Guest reset: the CLI starts the machine again on a reset (the same process relaunching the run, disks kept;
+  OS-written variables are lost at a reset until stage 4's variables file) instead of exiting with status 2; a case: the shell's `reset` comes back to the boot manager. An
   installer's last step and `reboot` in a guest depend on it.
 - [ ] A case booting an OVMF build natemu did not build (QEMU 11.1.2's bundled `edk2-x86_64-code.fd`), if D6 promises
   that users' own images work; an image that requires SMM is refused or documented as unsupported.
