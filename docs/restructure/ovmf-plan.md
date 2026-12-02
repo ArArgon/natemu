@@ -5,7 +5,7 @@
 
 Status: December 2, 2026. **Stage P (the prototype) is done**: the stock OVMF image boots Debian through GRUB under
 natemu at 1, 2 and 4 vCPUs ([findings](ovmf-prototype-findings.md)). Stages 1-6 below are redrafted from those findings
-and await an independent review, then the owner; nothing in them is started. Drafted December 1, 2026 and revised the
+and revised after two independent reviews (their findings: the last section); four decisions wait for the owner. Drafted December 1, 2026 and revised the
 same day after an independent review (`etc/e820` in QEMU's shape, every fw_cfg selector claimed, OVMF's reset path
 through CF9H, four more unknowns; fw_cfg before milestone P-A instead of CMOS, the table-loader script from walking the
 built tables, the natemu-rate firmware build not gating the board work). Owner direction (December 1, in discussion):
@@ -73,8 +73,7 @@ Four read-only source reviews of the candidates in the pinned edk2 found:
 **Done, December 2, 2026** (branch `m3-uefi`, commits cec27f74 to e6cb4f72). The stock image reaches its boot manager
 and EFI shell, draws on the Bochs display, takes PS/2 keys, powers off and resets, and boots the Debian 13 cloud image
 through shim and GRUB to login at 1, 2 and 4 vCPUs with natemu's ACPI and SMBIOS tables from fw_cfg; no firmware source
-patch, no stop or assert. Eleven of the thirteen unknowns have answers; U11 (time against QEMU) and the natemu half of
-U10's media question were still running. Not foreseen: two virtio conformance fixes (Subsystem Device ID, virtio-blk's
+patch, no stop or assert. All thirteen unknowns have answers (U11's cause has a fix being validated). Not foreseen: two virtio conformance fixes (Subsystem Device ID, virtio-blk's
 optional limits), and variables that live in RAM only (U13). Each answer with its case, run and machine, the
 deviations and the open items: [ovmf-prototype-findings.md](ovmf-prototype-findings.md). The tasks below are kept as
 the record of what was asked; the unticked ones are carried into stages 1-6.
@@ -252,220 +251,242 @@ Variables live in RAM in the prototype (U13): an installed system boots through 
 
 - [x] `docs/restructure/ovmf-prototype-findings.md`: each unknown's answer, each fix, the numbers with case and machine.
 - [x] Redraft stages 1-6 below from the findings.
-- [ ] Independent review of the redraft; then the owner.
+- [x] Independent review of the redraft (two; the plan's last section).
+- [ ] The owner's four decisions.
 
 **Rough cost (as guessed before the run):** 20-40 agent hours, most of it in P2, P5 and P6, plus one 90-minute
 firmware build. What happened: built between December 1 and 2 by parallel agents; the firmware build takes about 90
 seconds on the x86 box (observation), and the work the guess missed was in the two virtio fixes, not in P5.
 
-## Stages 1-6 (redrafted from the prototype's findings, December 2, 2026)
+## Stages 1-6 (redrafted from the prototype's findings, December 2, 2026; revised after two reviews)
 
 Each stage names its unknown-numbers (U1-U13) from [the findings](ovmf-prototype-findings.md). Branch `m3-uefi`
 continues; every stage stacks on its head. Each task ends with `tools/natemu-test run` on what it touched; the gate
-runs once per landing (stage 6).
+runs once, at the landing (stage 6).
 
 ### What the prototype settles
 
 - **Kept as it is** (reviewed, tested by framework cases): fw_cfg's port interface, `etc/e820` and the CPU count
-  (`fw_cfg.rs`, reviewed, fixes 01e8876a); the table loader built by walking the tables (`boot/table_loader.rs`,
-  reviewed, 80b676d3: the builder that records its own pointers is not needed); the per-boot PCI window
-  (`pci::platform::Window`, reviewed, 378d7deb); the chipset functions and CF9H (`pci/chipset.rs`); the debug console
-  (`debugcon.rs`); the cases `fw-shell-natemu`, `fw-shell-natemu-2g`, `fw-debian-*`, `fw-installer-*`,
-  `ovmf-24mhz-pcd` and the bench cases `fw-boot-qemu` and `fw-boot-natemu`.
-- **To bring to merge quality** (stage 1): the shared board function in `linux.rs` (the largest prototype change, not
-  yet reviewed as a whole); the virtio-blk change (review pending); the Subsystem Device ID's two values; the two
-  cosmetic ACPI fixes on their own branch; the deviation records and the configuration page.
-- **No longer needed:** the CMOS memory bytes (OVMF takes memory from `etc/e820`; no target reads CMOS); a refusal at
-  2 GiB of RAM (both windows work); a firmware source patch (none was needed); a CD-ROM device for Debian's installer
-  (U10: it finds its media on a read-only virtio disk under QEMU; natemu's own answer pending); fw_cfg's DMA interface,
-  unless U11's numbers say the byte interface costs time; the 90-minute rebuild (about 90 seconds, observation).
-- **New work:** persistent variables are now certain to be needed (U13: RAM only); the Subsystem Device ID for kernel
-  boots (a decision, D5); a user-facing way to boot through UEFI and to get a firmware image (the prototype uses the
-  development option `--firmware` and the test framework's built image; D6); the boot manager does not start the EFI
-  shell by itself, so boot order needs fw_cfg's `bootorder` once there is more than one disk; a run of an installer to
-  its end and a boot of what it installed (the prototype stops at the installer's media scan).
+  (`fw_cfg.rs`, 01e8876a); the table loader built by walking the tables (`boot/table_loader.rs`, 80b676d3: the
+  builder that records its own pointers is not needed); the per-boot PCI window (`pci::platform::Window`, 378d7deb);
+  the chipset functions and CF9H (`pci/chipset.rs`, with f6c97187's revision and I/O ranges); the debug console; the
+  `fw-shell`, `fw-countdown`, `fw-debian`, `fw-installer` and `ovmf-24mhz-pcd` cases and the `fw-boot` bench cases.
+- **To bring to merge quality** (stage 1): the virtio-blk change (two review defects); the shared board function in
+  `linux.rs` (not yet reviewed as a whole); the 8042's absent status (U11); the deviation records.
+- **No longer needed:** the CMOS memory bytes; a refusal at 2 GiB of RAM; a firmware source patch; a CD-ROM device for
+  Debian's installer (U10, on QEMU and on natemu); fw_cfg's DMA interface (cold and warm firmware time are equal and
+  the gap to QEMU has another cause, U11); fw_cfg's `bootorder` (review); a RELEASE firmware build (the firmware
+  phase's cost is not the firmware's code, U11); moving natemu's APIC timer to 1 GHz (U1).
+- **New work:** persistent variables (U13); a user-facing way to boot through UEFI; what happens when the guest
+  resets (natemu exits); installers run to their end and the installed disk booted.
+
+### Decided here (engineering calls, taken as the reviews recommend)
+
+- **The APIC rate (was D3):** natemu's APIC timer stays at 24 MHz (CPUID 15H's crystal, which every kernel boot's Linux
+  reads). The image natemu's cases and its documented recipe use becomes `ovmf-24mhz`; the stock image stays the QEMU
+  control's. A stock OVMF a user brings still boots, with EFI timer events about 41.7 times slow (U1): documented.
+- **Kernel boots (was D5):** unchanged for this landing. The PIIX functions are firmware-only, no CMOS memory bytes,
+  and kernel boots keep the bare Subsystem Device ID, so the byte-for-byte check of stage 1 holds. One Subsystem ID
+  for all boots is a later, separate, guest-visible change.
+- **How variables persist (was D1's mechanism):** a flash device for the variable region, the narrow variant below
+  (stage 4), not the paravirtual store and not a saved RAM block.
+- **Landing:** one landing, one gate on its exact commit, at the end of stage 6, unless the owner wants the
+  disk-image boot on main earlier.
 
 ### Stage 1: the firmware board, merge quality
 
-The prototype's code reviewed and finished, so that `m3-uefi` could land on main as it stands: a firmware boot of a
-disk image that carries its own boot loader, without persistence. No new behaviour except the two ACPI fixes and D5.
+**Files:** `crates/host/src/virtio/block.rs`, `crates/host/src/linux.rs` (`Boot::board_and_devices`,
+`prepare_firmware`), `crates/host/src/pci/chipset.rs`, `crates/host/src/pci/place.rs`, the 8042's port handler,
+`docs/restructure/boot-handoff.md`, `docs/configuration.md`, `tests/boot/family.toml`.
 
-**Files:** `crates/host/src/linux.rs` (`Boot::board_and_devices`, `prepare_firmware`), `crates/host/src/virtio/block.rs`,
-`crates/host/src/virtio/pci.rs`, `crates/host/src/pci/chipset.rs`, `crates/host/src/pci/place.rs`,
-`crates/host/src/boot/acpi.rs`, `docs/restructure/boot-handoff.md`, `docs/restructure/firmware-mode.md`,
-`docs/configuration.md`, `tests/boot/family.toml`.
-
-- [ ] Fold in the two cosmetic fixes from their branch: the PIIX4 PM function's revision 03H (Linux's "Found PM-Timer
-  Bug"), and the root bridge's I/O ranges 0000-0CF7 and 0D00-FFFF in a firmware boot's `_CRS` ("can't claim [io
-  0xb000-0xb03f]"); add both kernel lines to `fw-debian-natemu-*`'s in-guest checks as lines that must be absent.
-- [ ] Close the review of the virtio-blk change (e6cb4f72): substantive points fixed, each with a unit test.
-- [ ] Independent review of `linux.rs`'s shared board function against the kernel boot at the base: the same devices,
-  slots, interrupt lines and tables in a kernel boot, byte for byte (a unit test comparing a kernel boot's config
-  space, ACPI and e820 bytes with the base's, for the default board and one with every device).
-- [ ] D5, as decided. Recommended: kernel boots also take Subsystem Device ID 40H + device ID (one value, what the
-  virtio specification asks for; Linux does not read it), and do not take the PIIX functions (slot 01 would move
-  every kernel boot's first disk and nothing a kernel boot runs reads them). The CMOS memory bytes: dropped. If the
-  Subsystem ID changes for kernel boots: re-run the affected families and update the `lspci`-shaped expectations.
+- [ ] **Landing blocker:** virtio-blk's path for a driver without the limits (e6cb4f72) holds a host buffer of the
+  whole request (up to 1 GiB) outside the device's 4 MiB budget, and a large read can publish its completion before
+  the invalidation of code on earlier payload pages is acknowledged. Stream within the budget (fix in progress); unit
+  tests for a large read, a large write and concurrent requests; then the review closed.
+- [ ] Port 64H reads FFH when the 8042 is absent (U11: six 1.27 s self-test time-outs per firmware boot with
+  `machine.ps2` off). A kernel-boot A/B decides it (being run); `fw-boot-natemu` once after it.
+- [ ] Independent review of the shared board function: a kernel boot's devices, slots, interrupt lines and tables as
+  at the base. Reuse the existing direct-boot topology, ACPI and e820 fixtures (`linux.rs` tests) and add only the
+  PCI config-space coverage they lack.
 - [ ] Audit against "no i440FX constants baked in": the chipset slot, CF9H, the PM function and the window formula
-  are reached through one place each (`pci::chipset`, `pci::platform`), so a second machine type replaces a module, not
-  call sites. Fix what is not; no Q35 code.
-- [ ] Record the deviations of the findings page in `boot-handoff.md` ("Typed refusals" and its neighbours) and the
-  firmware board in `docs/configuration.md` (what a firmware boot accepts and refuses).
-- [ ] U7: pull the device-access record of one `fw-shell-natemu` boot and list the absent ports and pages the
-  firmware touches in the findings page. U6 without fw_cfg's count is dropped (natemu always gives the count).
-- [ ] The affected tier on the stage's head (both halves), then a decision whether stage 1 lands on main by itself
-  (stage 6's first landing).
+  each behind one module. Fix what is not; no Q35 code.
+- [ ] Record the deviations of the findings page in `boot-handoff.md` and what a firmware boot accepts and refuses in
+  `docs/configuration.md`; correct the `fw-debian` suite's comment (it still says the natemu cases fail).
+- [ ] The affected tier on the stage's head, both halves.
 
-**Cost:** 8-14 agent hours. Confidence: medium-high; the unknown is what the two reviews find.
+**Cost:** 8-16 agent hours. Confidence: medium-high; the unknown is what the board review finds.
 
-### Stage 2: fw_cfg finished
+### Stage 2: installer evidence first (started as S5a)
 
-**Files:** `crates/host/src/fw_cfg.rs`, `crates/host/src/linux.rs`, `crates/cli/src/config.rs`,
-`tests/boot/run_fw_shell.py` or a new case.
+Before the largest commitment (stage 4), find out what the named installers need. The prototype's installer verdict is
+too weak: it starts the kernel from GRUB's command line and accepts a kernel banner.
 
-- [ ] `bootorder`: the firmware's boot order from the config's device order (QEMU's device-path strings for a
-  virtio-blk PCI function; OVMF's `QemuBootOrderLib` is the consumer, read it first). Case: two disks, each bootable,
-  the configured one boots in either order.
-- [ ] `etc/boot-menu-wait` only if stage 5 needs the menu held open for a key; otherwise not built.
-- [ ] `etc/hardware-info`: only if D1 chooses the paravirtual store (stage 4).
-- [ ] DMA (port 514H): only if `fw-boot-natemu` shows the firmware phase measurably slower than QEMU's and a profile
-  puts the time in fw_cfg reads. The ACPI tables and the e820 file are a few kilobytes; expected: not built.
+**Files:** `tests/boot/run_fw_boot.py`, `tests/boot/family.toml`, `tests/resources.toml`.
 
-**Cost:** 3-6 agent hours without DMA; DMA adds 4-6. Confidence: medium (the device-path strings are fiddly).
+- [ ] On QEMU (reference, `-bios`, so variables in RAM as on natemu today), each candidate of D4 installed to its
+  end, offline, onto an empty target disk, then relaunched from the installed disk alone. Running: Debian 13 on the
+  rented M4, Ubuntu 26.04 and Fedora 45 on the M3. It answers, per distribution: does the installed system boot
+  without persistent variables (a removable-media loader, or the `NvVars` file OVMF keeps on the ESP); does the
+  installer need the display, a CD-ROM drive or anything else natemu lacks; how long an installation takes.
+- [ ] Tighten `fw-installer-*`: the installer's own menu entry selected (not `linux` and `initrd` typed at GRUB's
+  prompt), and a pass only when the installer reads a file from the mounted ISO (Debian: `.disk/info`); a
+  kernel-only transcript or a failed mount fails. Shown to fail when it should. QEMU first, then natemu.
+- [ ] An installer that fails on a virtio disk: the same ISO on QEMU as virtio disk and as optical media, before a
+  CD-ROM device is brought forward from M4.
+
+**Cost:** 4-8 agent hours plus machine time. Confidence: medium.
 
 ### Stage 3: the firmware image and the user's option
 
-Today a user must find or build an OVMF image and pass `--firmware`; `[boot.uefi]` is refused as "planned (M3)".
+Today a user must find or build an OVMF image and pass the development option `--firmware`; `[boot.uefi]` is refused
+as "planned (M3)"; and a guest reset ends natemu with status 2, the status of an error.
 
-**Files:** `tools/boot/ovmf/container.sh`, `tools/boot/ovmf-24mhz/container.sh`, `tests/boot/built_inputs.py`,
-`tests/resources.toml`, `crates/cli/src/config.rs`, `docs/configuration.md`, `README.md`, `tests/boot/family.toml`.
+**Files:** `crates/cli/src/config.rs`, `crates/cli/src/main.rs`, `tests/boot/built_inputs.py`, `tests/boot/family.toml`,
+`docs/configuration.md`, `README.md`.
 
-- [ ] U1's open half as a case: the stock image's tick against the host under natemu (a shell `stall` or the boot
-  manager's timeout, timed), with the 24 MHz image beside it. This is D3's evidence. The prototype's cases all pass
-  on the stock image, so the stretch does not break a boot; the question is only menu timeouts and the firmware's
-  timer events.
-- [ ] D3, as decided. If the 24 MHz build is kept, it becomes the image natemu's cases and users run, and the stock
-  image stays the QEMU control's; if natemu's APIC timer moves to 1 GHz, the `ovmf-24mhz` input is deleted.
-- [ ] A RELEASE build as a declared input (the DEBUG image stays for the cases that read the debug log); the bench
-  case states which it times.
-- [ ] D6, as decided: `[boot.uefi]` (and `--uefi`) as the user-facing firmware boot. Its image either a path the user
-  gives (their own OVMF; any stock build must work, which bears on D3) or one natemu fetches (a release asset built by
-  the recipe, its hash recorded, never required). `--firmware` stays the development option.
-- [ ] README: how to boot a disk image through UEFI and what the user sees, by the README's rules.
+- [ ] `[boot.uefi]` and `--uefi`: an image the user names by path, either one file (`OVMF.fd`) or the code and
+  variables pair (`OVMF_CODE.fd`, `OVMF_VARS.fd`; the `ovmf` inputs already output both), and with stage 4 a
+  variables file per VM that natemu creates from the image's. A UEFI boot defaults to `transport = pci` (a CLI run
+  without a file defaults to `mmio` today, which a firmware boot refuses). `--firmware` stays the development option.
+- [ ] The natemu cases move to `ovmf-24mhz` (decided above), the QEMU cases stay on the stock image; one natemu case
+  stays on the stock image so a user's own build keeps working.
+- [ ] Guest reset: the CLI starts the machine again on a reset (the same process relaunching the run, disks and
+  variables kept) instead of exiting with status 2; a case: the shell's `reset` comes back to the boot manager. An
+  installer's last step and `reboot` in a guest depend on it.
+- [ ] A case booting an OVMF build natemu did not build (QEMU 11.1.2's bundled `edk2-x86_64-code.fd`), if D6 promises
+  that users' own images work; an image that requires SMM is refused or documented as unsupported.
+- [ ] README: how to boot a disk image through UEFI and what the user sees, by the README's rules; the recipe that
+  builds the tested image.
 
-**Cost:** 6-10 agent hours. Confidence: medium; D3 and D6 are owner decisions that change the size.
+**Cost:** 8-13 agent hours (of them 3-5 for the reset). Confidence: medium. Fetching an image for the user (not
+recommended for M3, D6) would add 6-10.
 
 ### Stage 4: persistent variables
 
-U13: with the image as ROM, OVMF keeps variables in RAM and loses them at power-off. A cloud image does not care (it
-boots from the removable-media path). An installed system often does: an installer writes a boot entry and, on some
-distributions, installs no removable-media loader, so after a power-off the firmware would not find it. (From my
-knowledge of installers, to be confirmed by stage 5's first installation.)
+U13: with the image as ROM, OVMF keeps variables in RAM. An installer writes its boot entry from Linux through the
+runtime services (`efibootmgr`), after the point where OVMF's fallback of saving variables to a file on the ESP stops
+working, so that entry is lost at power-off. Whether the named distributions boot anyway is stage 2's answer; the
+roadmap lists persistent storage as P1, so this stage is built unless the owner defers it (D1).
 
-Three routes; D1 chooses. A short design with an independent review comes before code, whichever is chosen.
+**Design (to be reviewed before code):** a flash device for the variable region only; the code stays ROM.
 
-- **(a) A flash device for the variable region** (recommended). The image's first 84000H bytes (the variable store,
-  event log and spare area of the 4 MiB `OVMF.fd`) become a device that follows the CFI command set OVMF's
-  `QemuFlash.c` uses (read array, byte program, block erase, clear and read status), backed by a file per VM; the code
-  part stays ROM. Works with every stock OVMF and needs no fw_cfg change. The cost is in natemu's memory paths, not in
-  the device: today an image page is shadowed read-only and a store is dropped; here a store to the region must reach
-  a device, and while the device is not in read-array mode reads must reach it too (the shadows of those pages dropped
-  and restored). The firmware reads the store as memory, so read-array mode must stay mapped.
-- **(b) QEMU's paravirtual variable store** (`uefi-vars`, found through `etc/hardware-info`): the host implements the
-  variable services themselves, including authenticated writes, so it is the only route that could protect Secure
-  Boot variables without SMM (D2). It needs a firmware built for it (a build option, not a patch: unverified in the
-  pinned edk2) and a host-side implementation of the UEFI variable rules written from the specification (QEMU's is
-  GPL). Much larger than (a).
-- **(c) Saving OVMF's RAM store** (the pre-reserved block of U13's log) to a file at power-off: no device, but it
-  depends on an address the firmware chooses, loses everything on a crash, and is no specified interface. Rejected
-  unless (a) proves much more expensive than estimated.
-
-Tasks for (a):
+- The region is found, not assumed: the variable store's length from its firmware-volume header (20000H in 1 and
+  2 MiB builds, 84000H in the 4 MiB build), or the whole `OVMF_VARS.fd` mapped below the code with a split pair.
+- Reads stay as they are (the image's pages shadowed read-only), because OVMF reads the store as memory in read-array
+  mode. Stores to the region, which natemu drops today, go to the host's flash device instead, which follows the
+  command set of OVMF's `QemuFlash.c` (byte program, block erase, clear and read status, read array) and updates the
+  mapped bytes in place and the VM's variables file. By source reading only the flash probe reads outside read-array
+  mode; its two status reads are served by putting the status into the byte at the command's address until the next
+  write: a recorded deviation. So no shadow is dropped and restored, no read traps, and the interpreter is untouched
+  (PEI does not write the flash).
+- If the experiment below shows reads outside read-array mode that this cannot serve: trap reads and writes of the
+  region while it is not in read-array mode (the earlier draft's design, 20-35 hours).
 
 **Files:** new `crates/host/src/flash.rs`, `crates/host/src/execution.rs` (`prepare_with_firmware`),
-`crates/host/src/linux.rs`, the resident's `mmio` paths (`mmio::ones`, `mmio::device`, `copy_rom`, the interpreter's
-ROM class), `crates/cli/src/config.rs`, `docs/restructure/firmware-mode.md`, `tests/boot/`, `tests/interp/`.
+`crates/host/src/linux.rs`, the resident's ROM store arm (`mmio.rs`), `crates/cli/src/config.rs`,
+`docs/restructure/firmware-mode.md`, `tests/boot/`, `tests/interp/`.
 
-- [ ] Experiment first: with a stub that claims the region and logs, record which store and read forms OVMF's
-  `QemuFlash.c` and the variable driver use on the region, from PEI to the shell and through one `SetVariable` (the
-  prototype saw only the probe's two MOV stores). The design follows from that list.
-- [ ] The device model and its unit tests (the command sequences, the status register, a file that survives).
-- [ ] The memory paths: a region of the image with a device behind it, mapped read-only in read-array mode, trapped
-  otherwise, in the interpreter, the resident's `copy` and the shadows; the forms the experiment did not see stay
-  typed refusals. Cases in `tests/interp` as for the ROM (`r-rom-*`, `l64-rom*`).
-- [ ] A variables file per VM: created from the image's own region on first boot, named in the config.
-- [ ] Case `fw-vars-natemu`: set a variable in the shell, power off, boot again, read it; and the same boot entry
-  surviving a `reset`. The debug log says "QEMU Flash: detected" instead of U13's lines.
-- [ ] Kernel boots and firmware boots without a variables file are unchanged (the affected tier).
+- [ ] Experiment first: a stub that answers enough of the command set to pass OVMF's probe (a stub that only logs
+  selects the RAM store again) and records every store form and every read outside read-array mode, from PEI to the
+  shell, through a `SetVariable` in the shell, one from Linux through efivarfs, and a reclaim.
+- [ ] The device and its unit tests: the command sequences, erase and reclaim, the file reopened after an
+  acknowledged write (a write the guest saw complete is in the file even if natemu is killed next).
+- [ ] The store path in the resident, with `tests/interp` cases beside the ROM's (`l64-rom*`); the store forms the
+  experiment did not see stay typed refusals.
+- [ ] The variables file per VM, created from the image's region or its `OVMF_VARS.fd`.
+- [ ] Case, in `fw-debian-natemu`'s shape: Linux writes a non-volatile variable and a `Boot####` entry with a vendor
+  path through efivarfs; power off; natemu launched again with the same variables file; the value, `BootCurrent` and
+  the loader path are as written. Negative control: the same with a fresh variables file. The debug log says the
+  flash was detected.
+- [ ] Kernel boots, and firmware boots without a variables file, unchanged (the affected tier).
 
-**Cost:** (a) 20-35 agent hours; (b) 50-90. Confidence: low for both. (a)'s risk is the resident's memory paths, the
-part of natemu where a mistake costs most; the experiment in its first task is there to narrow it.
+**Cost:** 11-18 agent hours on this design; 20-35 if the experiment forces the fallback. Confidence: medium-low: the
+design rests on a source reading the experiment has yet to confirm, and it touches the resident's memory paths.
 
-### Stage 5: installers
-
-U10: Debian's netinst ISO boots as a read-only virtio disk and, on the reference, the installer finds its media there,
-so the CD-ROM device stays in M4 unless a named installer needs it. The prototype stops at the media scan.
+### Stage 5: installers on natemu
 
 **Files:** `tests/boot/run_fw_boot.py`, `tests/boot/family.toml`, `tests/resources.toml` (one pinned ISO per named
-distribution), `docs/restructure/ovmf-prototype-findings.md` or a new findings page.
+distribution; any unattended answers pinned in the repository, no package from a mirror).
 
-- [ ] Close U10 for natemu: `media.txt` of `fw-installer-natemu` says the installer found its media.
-- [ ] Debian to its end: the ISO and an empty target disk, the installation answered on COM1 (a preseed file where
-  the installer takes one), power-off, then a boot of the installed disk to login. With stage 4 this goes through the
-  entry the installer wrote; a case for each. The QEMU reference case first, as in the prototype.
-- [ ] The same for each named distribution (D4), one at a time, each first on QEMU. An installer that needs the
-  display is driven by snapshots and `send_input`. What each needs that natemu lacks is a finding, fixed if it is
-  small, brought to the owner if it is a device (a CD-ROM drive, USB, a second display mode).
-- [ ] Roadmap M3 P3 (recommended there): a Windows PE boot probe, one run, findings only.
+- [ ] Per named distribution (D4), in stage 2's order: the installation to its end on natemu onto an empty target,
+  the reset at its end (stage 3), then the installed disk alone booted to login through the entry the installer
+  wrote (stage 4). In a `campaign` suite: installations are too long for the gate.
+- [ ] Per named installer, one case of what a user sees: its default menu entry chosen with `send_input`, and a
+  display snapshot of its first screen.
+- [ ] What an installer needs that natemu lacks is a finding: fixed if small, brought to the owner if it is a device.
+- [ ] Roadmap M3 P3, optional: a Windows PE boot probe, one run, findings only.
 
-**Cost:** 10-20 agent hours for Debian and two more distributions, plus machine time (an installation under emulation
-is long; these are stress-tier cases, not gate cases). Confidence: low: each installer is a new unknown, and the
-prototype ran one of them to its first screen.
+**Cost:** 20-35 agent hours for three distributions, plus machine time. Confidence: low: each installer is a new
+unknown.
 
 ### Stage 6: tests, numbers, landing
 
-**Files:** `tests/boot/family.toml`, `tests/bench/family.toml`, `docs/benchmarks.md`, `docs/testing.md`,
-`docs/roadmap.md`, `docs/restructure/firmware-mode.md`.
+**Files:** `tests/boot/family.toml`, `tests/bench/family.toml`, `tools/bench/fwboot.py`, `tests/boot/run_fw_boot.py`,
+`docs/benchmarks.md`, `docs/testing.md`, `docs/roadmap.md`.
 
-- [ ] Tiers: `fw-shell-natemu` in smoke; the shell and `fw-debian-natemu-*` cases in the gate; the installer runs in
-  the stress tier. Each new check shown to fail when it should (the prototype's cases already are).
-- [ ] The cold-boot profile P8 left open, only if `fw-boot-natemu` is slower than the control beyond its noise.
-- [ ] `docs/benchmarks.md`: a firmware-boot table from `fw-boot-natemu` and `fw-boot-qemu`, both on the Mac mini M4,
-  with case, machine, commit and date; the control re-measured if its commit's inputs differ.
-- [ ] Landing, decided before any gate runs. Proposed: two landings, each with one gate on its exact commit: stages
-  1-3 (firmware boot of a disk image, no persistence), then stages 4-6. One landing at the end is the alternative if
-  the owner prefers a single gate.
-- [ ] Roadmap M3 brought up to date (what is built, what moved to M4).
+- [ ] Tiers: `fw-shell-natemu` in smoke; the shell, `fw-debian-natemu-*`, the tightened ISO check and the short
+  variables case in the gate; the `-qemu` reference cases and the installations outside it (`campaign`).
+- [ ] The matched control: `fw-boot-qemu` and the `-qemu` reference cases with a modern-only virtio-blk device (QEMU's
+  default on `pc` is transitional, which OVMF drives with another driver), and split flash for the variables
+  reference. Re-measure the control on the Mac mini M4, then `docs/benchmarks.md` gets a firmware-boot table from the
+  two bench cases with case, machine, commit and date.
+- [ ] Roadmap M3 brought up to date, with any deferral the owner approved.
+- [ ] The gate on the exact commit; one landing.
 
-**Cost:** 6-10 agent hours and two gates. Confidence: medium-high.
+**Cost:** 4-8 agent hours and one gate. Confidence: medium-high.
+
+### Not built unless a case needs it
+
+fw_cfg `bootorder` (when it matches, OVMF rewrites the guest's `BootOrder` and can delete the `Boot####` entries
+stage 4 preserves; if host priority is ever needed it is an explicit override, tested with both disks' PCI addresses
+fixed), `etc/boot-menu-wait`, `etc/hardware-info`, fw_cfg DMA, a RELEASE firmware build, a CD-ROM device, the
+paravirtual variable store.
 
 ### Order and total
 
-1, then 2 and 3 in parallel (both stack on 1), first landing; then 4 and 5 (5's Debian run can start on the cloud
-image's fallback path before 4 is done; its "boots through the installer's entry" case needs 4), then 6. With route
-(a): 53-95 agent hours; with route (b) about 30-55 more. Overall confidence: medium for stages 1-3 and 6 (the
-prototype ran that code), low for 4 and 5 (the prototype only showed they are needed and that they start).
+Stages 1, 2 and 3 run in parallel now (2 is running). Stage 4's experiment starts when stage 1's virtio-blk fix is
+in; its build follows stage 2's answer. Stage 5 needs 3 and 4. Then 6. **55-98 agent hours**, to about 115 if stage 4
+falls back to trapping reads; machine time for installations and one gate on top. Confidence: medium for stages 1-3
+and 6, medium-low for 4, low for 5. These are judgments, not measurements.
 
 ## Owner decisions
 
-- **D1** Persistent variables: (a) flash device, (b) paravirtual store, (c) saved RAM store (stage 4). **Ripe.** The
-  prototype found that the stock image runs with its flash as ROM and then keeps variables in RAM (U13), so M3 works
-  without persistence for images with a removable-media loader, and not reliably for installed systems. Recommended:
-  (a), with its experiment first.
-- **D2** Secure Boot in M3 or not. **Ripe, tied to D1.** The prototype's image is built without it
-  (`SECURE_BOOT_ENABLE=FALSE`) and nothing in the Linux boots needs it. Without SMM only route (b) protects the
-  variables from the guest. Recommended: not in M3; revisit with Windows (M4), which is the guest that asks for it.
-- **D3** The APIC timer rate: keep 24 MHz and build the firmware for it, keep 24 MHz and run stock images with a
-  stretched tick, or move natemu's APIC timer to 1 GHz. **Nearly ripe.** Found: the build option works (U1) and costs
-  a 90-second build (observation); every prototype case passes on the stock image, so the wrong rate breaks no boot.
-  Missing: how long the stretched tick makes the boot manager's timeouts (stage 3's first task). It also depends on
-  D6: if users bring their own OVMF, only the second and third options serve them.
-- **D4** Which installers are "named" for M3's exit. **Ripe.** Found: Debian 13's cloud image boots and its netinst
-  ISO starts without a CD-ROM device. Each further name costs a reference case, a natemu case and whatever it finds
-  (stage 5).
-- **D5** What kernel boots take from the firmware board. **Ripe.** Found: the CMOS memory bytes are not needed by
-  anything; the PIIX functions are needed only by the firmware; the Subsystem Device ID 40H + device ID is what the
-  virtio specification asks of every modern device, and kernel boots still present the bare ID. Recommended: the
-  Subsystem ID for all boots, the PIIX functions for firmware boots only, no CMOS bytes (stage 1).
-- **D6** (new) How a user boots through UEFI: `[boot.uefi]` with an image natemu fetches, an image the user supplies,
-  or both (stage 3). The prototype has only the development option `--firmware` and the test framework's own build.
+Only these four need the owner; the rest is decided above.
+
+- **D4** Which installers are "named" for M3's exit, and what "from disk" means for each. Recommended: Debian 13.7
+  netinst, Ubuntu 26.04 server and Fedora Server 45, each from its pinned ISO on a read-only virtio disk, installed to
+  an empty disk and booted from it; plus the Debian cloud image as the ready-made disk.
+- **D2** Secure Boot in M3. Recommended: no. A Secure-Boot-enabled build would run on the flash device, but without
+  System Management Mode its variables are not protected from the guest; revisit with Windows (M4).
+- **D1** Persistent variables in M3 (the roadmap's P1) or deferred. Recommended: build them (stage 4). Deferral is
+  only worth asking if stage 2 shows every named installation boots without them.
+- **D6** What natemu promises about the firmware image. Recommended: `[boot.uefi]` takes a path the user gives;
+  natemu documents the recipe for the image it tests; no download and no bundled image in M3.
+
+## Review of the redraft (December 2, 2026)
+
+Two independent reviews of 12db1edf (Opus; GPT-6.2), neither with a blocking defect. A = adopted, R = rebutted.
+
+| Finding | |
+|---|---|
+| Opus 1: flash without read traps or shadow changes | A: stage 4's design, the earlier one as fallback |
+| Opus 2: region size from the FV header; split code and variables images | A: stages 3 and 4 |
+| Opus 3, GPT 5: test what Linux writes at runtime, across a real relaunch, with a negative control | A: stage 4's case |
+| Opus 4: a guest reset ends natemu with an error's status | A: stage 3 |
+| Opus 5, GPT 1, 3: installer evidence before the variables work; a stock menu entry and a positive media read | A: stage 2 (running as S5a) |
+| Opus 6, GPT 7: `stall` does not measure the tick; no 1 GHz APIC | A: measured by a timer event (U1); 24 MHz kept |
+| Opus 7, GPT 4: cut `bootorder`, DMA, RELEASE build | A: "Not built unless a case needs it" |
+| Opus 8: a default-menu and display case per installer | A: stage 5 |
+| Opus 9, GPT 10: stage 5 under-estimated; conditional budget | A: 20-35 h; stage 4's range conditional on its experiment |
+| Opus 9: byte-for-byte fixtures captured at the base | R in part: the existing direct-boot fixtures are reused and extended (GPT 2); no cherry-pick onto the base |
+| Opus 10, GPT 8: D3, D5 and the variable mechanism are engineering calls | A: "Decided here" |
+| GPT 8: kernel boots keep the bare Subsystem ID for this landing | A, against the draft's recommendation |
+| Opus 10: Secure Boot working and variables protected are two things | A: D2's wording |
+| Opus 11, GPT 7: D6 as a concrete recommendation; a case on an image natemu did not build | A: D6, stage 3 |
+| GPT 2: virtio-blk's whole-request buffer as a landing blocker; drop U7's inventory from landing | A: stage 1 |
+| GPT 6: trap reads and writes of the region first | R: Opus 1's design is cheaper by source reading; GPT's is the stated fallback, chosen by the experiment |
+| GPT 6: RAM variables and the fallback loader as M3's route | R as the default (roadmap P1); kept as D1's deferral |
+| GPT 9: modern-only QEMU control, split flash, `campaign` not "stress" | A: stage 6 |
+| Opus 9 two landings; GPT 9 one | One landing (a gate is per exact commit and no one waits for the early half) |
+| GPT 1: two distributions | R: three, as S5a already runs them; D4 is the owner's |
+| Opus 12-14 (gate contents, reply buffer, stale comment) | A: stages 6 and 1 |
