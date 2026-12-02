@@ -5,12 +5,15 @@
 
     {ovmf_24mhz}  the framework's `ovmf-24mhz` input (the same image with PcdFSBClock=24000000, natemu's APIC rate)
 
-so `fw-boot-qemu` and `fw-boot-natemu` boot the same stock OVMF image the boot family's `ovmf` suite builds. The bench harness's
+so `fw-boot-qemu` and `fw-boot-natemu` boot the same stock OVMF image the boot family's `ovmf` suite builds. A case with
+`shared_cores = N` (an attribution case whose numbers are the guest's own account, not the machine's wall clock) claims N
+cores instead of the bench harness's exclusive window. The bench harness's
 own placeholders ({io5_inputs}: the Debian cloud image's disk.raw, {qemu_system}, {natemu}, ...) work unchanged. Loaded by testkit
 into its own process (testkit.family.harness_for), never run."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import importlib.util
 
+from testkit.family import Needs
 from testkit.harness import Requirement
 from testkit.harness.bench import Bench, _uses
 
@@ -34,6 +37,10 @@ ARM64 = {'qemu-arm64': ('qemu_arm64', 'edk2_aarch64'), 'debian-cloud-arm64': ('d
 
 
 class FwBoot(Bench):
+    def case_needs(self, fam, suite, case, variant=None):
+        n = self._spec(suite, case)[2].get('shared_cores')
+        return Needs(cores=int(n)) if n else super().case_needs(fam, suite, case, variant)
+
     def requirements(self, fam, suite, variant):
         reqs = super().requirements(fam, suite, variant)
         for spec in suite.extra.get('cases', {}).values():

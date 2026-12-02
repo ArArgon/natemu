@@ -1011,12 +1011,12 @@ argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "natemu",
 # blame and critical chain and the boot's warnings on ttyS0 once the boot has finished (fwboot.py --analyze: NAME.analyze.txt),
 # and every COM1 line stamped on the host as it arrives (NAME.serial.tsv). No debug console. -qemu is the control.
 [suite.cases.fw-boot-analyze-qemu]
-needs = { cores = 2 }   # the guest's own account, not a timing of the machine: no exclusive window
+shared_cores = 2   # the guest's own account, not a timing of the machine: two cores, no exclusive window (fw_boot.py)
 argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "qemu", "--firmware", "{ovmf}/OVMF.fd",
         "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1", "--cap", "400", "--qemu", "{qemu_system}", "--analyze"]
 
 [suite.cases.fw-boot-analyze-natemu]
-needs = { cores = 2 }   # the guest's own account, not a timing of the machine: no exclusive window
+shared_cores = 2   # the guest's own account, not a timing of the machine: two cores, no exclusive window (fw_boot.py)
 argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "natemu", "--firmware", "{ovmf}/OVMF.fd",
         "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1", "--phases", "cold", "--cap", "400", "--fexc", "{fexc}", "--natemu", "{natemu}",
         "--runtime", "{runtime}", "--analyze"]
@@ -1024,13 +1024,13 @@ argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "natemu",
 # -nomit: the same with `mitigations=off` appended to the image's GRUB entries (fwboot.py --kernel-args), an input change: what
 # Linux's CPU-vulnerability mitigations cost the boot on each side.
 [suite.cases.fw-boot-analyze-nomit-qemu]
-needs = { cores = 2 }   # the guest's own account, not a timing of the machine: no exclusive window
+shared_cores = 2   # the guest's own account, not a timing of the machine: two cores, no exclusive window (fw_boot.py)
 argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "qemu", "--firmware", "{ovmf}/OVMF.fd",
         "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1", "--cap", "400", "--qemu", "{qemu_system}", "--analyze",
         "--kernel-args", "mitigations=off"]
 
 [suite.cases.fw-boot-analyze-nomit-natemu]
-needs = { cores = 2 }   # the guest's own account, not a timing of the machine: no exclusive window
+shared_cores = 2   # the guest's own account, not a timing of the machine: two cores, no exclusive window (fw_boot.py)
 argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "natemu", "--firmware", "{ovmf}/OVMF.fd",
         "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1", "--phases", "cold", "--cap", "400", "--fexc", "{fexc}", "--natemu", "{natemu}",
         "--runtime", "{runtime}", "--analyze", "--kernel-args", "mitigations=off"]
@@ -1038,7 +1038,7 @@ argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "natemu",
 # -specbar-natemu: natemu with its speculation barriers (engine.speculation_barriers: RDCL_NO, so Linux leaves PTI off,
 # the README's advice); the image's command line unchanged.
 [suite.cases.fw-boot-analyze-specbar-natemu]
-needs = { cores = 2 }
+shared_cores = 2
 argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "natemu", "--firmware", "{ovmf}/OVMF.fd",
         "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1", "--phases", "cold", "--cap", "400", "--fexc", "{fexc}", "--natemu", "{natemu}",
         "--runtime", "{runtime}", "--analyze", "--natemu-set", "engine.speculation_barriers=true"]
