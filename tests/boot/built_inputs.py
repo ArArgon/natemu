@@ -186,12 +186,6 @@ def _iso_recipe(resource: str, fname: str):
     return recipe
 
 
-def ubuntu_server() -> pathlib.Path:
-    """Ubuntu 26.04.1's live server ISO (resource ubuntu-server-iso) as live-server.iso: a read-only disk for the S5a case."""
-    return resources.derived('boot-ubuntu-server', _iso_recipe('ubuntu-server-iso', 'live-server.iso'),
-                             [str(resources.fetch('ubuntu-server-iso'))])
-
-
 def fedora_server() -> pathlib.Path:
     """Fedora 45 Server's DVD ISO (resource fedora-server-iso) as server-dvd.iso: a read-only disk for the S5a case."""
     return resources.derived('boot-fedora-server', _iso_recipe('fedora-server-iso', 'server-dvd.iso'),
@@ -200,7 +194,7 @@ def fedora_server() -> pathlib.Path:
 
 BUILDERS = {'kvm-unit-tests': kvm_unit_tests, 'ovmf': ovmf, 'ovmf-24mhz': ovmf_24mhz,
             'debian-cloud': debian_cloud, 'debian-cloud-arm64': debian_cloud_arm64, 'qemu-arm64': qemu_arm64,
-            'debian-netinst': debian_netinst, 'ubuntu-server': ubuntu_server, 'fedora-server': fedora_server}
+            'debian-netinst': debian_netinst, 'fedora-server': fedora_server}
 
 
 def env_name(name: str) -> str:

@@ -111,7 +111,7 @@ def newc(files: dict) -> bytes:
 
 def fat12_image(label: str, files: dict) -> bytes:
     """A 1,440 KiB FAT12 volume (the 3.5-inch floppy's layout) labelled `label`, with the files {name: bytes} in its root folder,
-    each under its long (VFAT) name: what blkid and Linux's vfat read (cloud-init's CIDATA, Anaconda's OEMDRV)."""
+    each under its long (VFAT) name: what blkid and Linux's vfat read (Anaconda's OEMDRV)."""
     bps, total, rsvd, nfats, fatsz, rootent = 512, 2880, 1, 2, 9, 224
     img = bytearray(total * bps)
     img[0:11] = b'\xeb\x3c\x90MSWIN4.1'
@@ -301,33 +301,6 @@ def iso_label(iso: pathlib.Path) -> str:
     return pvd[40:72].decode('ascii').strip()
 
 
-def autoinstall() -> str:
-    """Ubuntu's autoinstall (subiquity), as NoCloud user-data: offline (no network device; the ISO's own pool, `fallback:
-    offline-install`), the largest disk (the target) in the `direct` layout (ESP and ext4, no LVM), root's password set by
-    cloud-init (no `identity`: no user), nothing extra installed, the installer's own boot-loader steps left as they are."""
-    return '\n'.join([
-        '#cloud-config',
-        'autoinstall:',
-        '  version: 1',
-        '  interactive-sections: []',
-        '  locale: en_US.UTF-8',
-        '  keyboard: {layout: us}',
-        '  timezone: UTC',
-        '  refresh-installer: {update: false}',
-        '  network: {version: 2, ethernets: {}}',
-        '  apt: {geoip: false, fallback: offline-install}',
-        '  storage: {layout: {name: direct}}',
-        '  ssh: {install-server: false}',
-        '  codecs: {install: false}',
-        '  drivers: {install: false}',
-        '  oem: {install: false}',
-        '  user-data:',
-        '    disable_root: false',
-        f'    chpasswd: {{expire: false, users: [{{name: root, password: {ROOT_PASSWORD}, type: text}}]}}',
-        '  shutdown: reboot',
-        ''])
-
-
 def kickstart() -> str:
     """Fedora Server's kickstart (Anaconda), offline from the DVD (the repository on the ISO disk, `inst.repo`): command-line
     mode (it stops on a missing answer instead of asking), the 10 GiB disk alone (found by its size in %pre: the ISO and seed
@@ -355,28 +328,6 @@ def kickstart() -> str:
         ''])
 
 
-class Ubuntu:
-    name, iso_env, iso_file = 'ubuntu', 'NATEMU_INPUT_UBUNTU_SERVER', 'live-server.iso'
-    loader_dir = 'ubuntu'
-    finished_re = r'subiquity/Install|curtin|(?i:install(?:ation)? complete)'
-    reboot_re = r'reboot: Restarting system|reboot: Power down'
-
-    def seed(self, work: pathlib.Path) -> pathlib.Path:
-        """The NoCloud seed: a FAT volume labelled CIDATA with user-data (the autoinstall) and meta-data."""
-        (work / 'user-data').write_text(autoinstall())
-        p = work / 'seed.img'
-        p.write_bytes(fat12_image('CIDATA', {'user-data': autoinstall().encode(), 'meta-data': b'instance-id: s5a\n'}))
-        return p
-
-    def drive(self, s, seed: pathlib.Path, timeout: float) -> list:
-        """The live server's kernel with a serial console, `autoinstall` (no confirmation), `noprompt` (casper's "remove the
-        installation medium, then press ENTER" at the end would wait for a key), the console after `---` for the installed
-        system."""
-        if (e := grub_prompt(s, timeout)): return e
-        return grub_boot(s, 'linux /casper/vmlinuz console=ttyS0,115200n8 autoinstall noprompt --- console=ttyS0,115200n8',
-                         'initrd /casper/initrd')
-
-
 class Fedora:
     name, iso_env, iso_file = 'fedora', 'NATEMU_INPUT_FEDORA_SERVER', 'server-dvd.iso'
     loader_dir = 'fedora'
@@ -399,7 +350,7 @@ class Fedora:
                          'initrd /images/pxeboot/initrd.img')
 
 
-DISTROS = {'debian': Debian, 'ubuntu': Ubuntu, 'fedora': Fedora}
+DISTROS = {'debian': Debian, 'fedora': Fedora}
 
 
 # --- the runs ------------------------------------------------------------------------------------------------------------

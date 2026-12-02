@@ -208,14 +208,6 @@ sha256 = "a815aa38874d2c82255f379a7ee1eb07cccbb439a7788ff14316fce52d61a516"
 urls = ["https://cdimage.debian.org/cdimage/archive/13.7.0/amd64/iso-cd/debian-13.7.0-amd64-netinst.iso"]
 sha256 = "a7ef94ac2fb9a7fec454552abd629b7cc9d5155c886165a45649f5ce6167e355"
 
-# Ubuntu 26.04 LTS's live server ISO, point release 26.04.1 (the installers experiment S5a, docs/restructure/ovmf-plan.md
-# stage 5). releases.ubuntu.com keeps only a release's newest point release beside its first; once 26.04.2 replaces this one
-# it moves to old-releases.ubuntu.com, the second URL. The sha256 is releases.ubuntu.com/26.04/SHA256SUMS (checked December 2, 2026).
-[resource.ubuntu-server-iso]
-urls = ["https://releases.ubuntu.com/26.04/ubuntu-26.04.1-live-server-amd64.iso",
-        "https://old-releases.ubuntu.com/releases/26.04.1/ubuntu-26.04.1-live-server-amd64.iso"]
-sha256 = "cc8a95cde20f6ced61a322420de00f10cc3c90ced545daa46cb9c1a117f1d927"
-
 # Fedora 45 Server's DVD ISO, compose 1.4 (S5a): from dl.fedoraproject.org while the release is supported, then the archive
 # tree (archives.fedoraproject.org keeps every release after its end of life). The sha256 is the release directory's
 # Fedora-Server-45-1.4-x86_64-CHECKSUM line (checked December 2, 2026).
