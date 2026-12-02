@@ -6,17 +6,24 @@ reset vector to the EFI shell: milestone P-A of the UEFI plan (docs/restructure/
 
 One VM through the `natemu` CLI: `--firmware OVMF.fd`, 1 vCPU, 3 GiB, no disk, the Bochs display, the debug console
 (`debug.debugcon`, port 402H) into DIR/debug.log, COM1 into DIR/serial.log, the control socket (docs/control-api.md).
-With nothing to boot, the firmware's boot manager ends in the EFI shell, which waits five seconds for a key before its
-start-up script and then prints its prompt on every console, COM1 included.
+With nothing to boot, the boot manager says so on every console and waits for a key, then shows BootManagerMenuApp's
+box of boot options, among them the EFI shell (an application: OVMF never boots it by itself). The runner presses a
+key, moves the highlight to "EFI Internal Shell" (read from what the box draws on COM1), presses Enter, and skips the
+shell's five-second wait before its start-up script with Escape. Each key goes to the PS/2 keyboard through the control
+API's `send_input`; only if COM1 shows no effect within 10 s is it sent to COM1 instead (`--serial-stdin`), and the
+record says which.
 
 Pass:
 - the debug log reaches BDS (the boot manager's `[Bds]` lines) with no `ASSERT` line;
 - the shell prompt `Shell> ` appears on COM1;
+- the display shows it too: a `snapshot` through the control API (DIR/shell.png) has more than one colour;
+- every key was taken from the PS/2 keyboard, and `ver`, `time` and `date` typed there are answered on COM1 (the
+  version line, the RTC's time and date);
+- no BAR in the firmware's 64-bit window (the debug log's resource map has no Mem64 line);
 - the run ends by the runner's `quit` (`natemu: Cancelled`, exit status 2).
-Recorded, not judged (DIR/fw-shell.json, and printed): the display at the prompt (a `snapshot` written to
-DIR/shell.png: its size and how many colours it has), and what the shell answers to `ver` and `time` typed through the
-control API's `send_input` (the firmware's PS/2 keyboard driver; the answers are read from COM1), and the firmware's
-PCI resource lines and errors from the debug log.
+Also recorded in DIR/fw-shell.json and printed: the seconds to the boot manager and to the prompt (an observation, not
+a benchmark), the firmware's PCI resource lines and error lines. A wait ends with a failure when neither log grows for
+60 s; the run is capped at 300 s.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import argparse, json, os, re, shutil, subprocess, tempfile, threading, time
@@ -25,9 +32,15 @@ from control_client import Control, RpcError, tap, type_text
 from io_common import stop_group
 
 INPUT = 'NATEMU_INPUT_OVMF'
-VM_SECONDS = 900                    # the whole run
-PROMPT_SECONDS = 780                # reset to the prompt
-ANSWER_SECONDS = 30                 # a typed command's answer
+VM_SECONDS = 300                    # the whole run
+IDLE_SECONDS = 60                   # neither COM1 nor the debug log grows while the runner waits: the run is stuck
+ANSWER_SECONDS = 20                 # a typed command's answer
+KEY_SECONDS = 10                    # a key's effect on COM1
+MENU = 'Please select boot device:' # BootManagerMenuApp's box
+SHELL = 'EFI Internal Shell'        # its entry
+# The entry the box last drew selected: white on black (SGR 40; the box and the other entries are on blue), the cursor
+# address, then the entry's text (BootManagerMenu.c, BootMenuSelectItem).
+HIGHLIGHT = re.compile(r'\x1b\[40m\x1b\[\d+;\d+H([^\x1b]+)')
 PROMPT = 'Shell> '
 BDS = '[Bds]'
 ESCAPES = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
@@ -47,9 +60,15 @@ def png_colours(data: bytes) -> tuple:
     return w, h, len(seen)
 
 
-def judge(debug: str, serial: str, returncode, last_line: str, error) -> list:
+def judge(debug: str, serial: str, returncode, last_line: str, error, notes: dict) -> list:
     """Differences from the pass (empty: pass)."""
     d = []
+    snap = notes.get('snapshot')
+    if not isinstance(snap, dict) or snap['colours'] < 2: d.append(f'the display at the prompt: {snap!r}, expected a picture with text')
+    if (com1 := [k for k, how in notes.get('keys', []) if how != 'ps2']): d.append(f'keys the firmware took only from COM1, not the PS/2 keyboard: {com1}')
+    for cmd in ('ver', 'time', 'date'):
+        if (notes.get(cmd) or {}).get('by') != 'ps2' and PROMPT in serial: d.append(f'`{cmd}` typed on the PS/2 keyboard: {notes.get(cmd)!r}')
+    if (m64 := [l for l in debug.splitlines() if re.search(r'Type = +P?Mem64', l)]): d.append(f"the firmware used its 64-bit PCI window: {m64[0][:160]!r}")
     if BDS not in debug: d.append(f'the debug log never reached BDS (no {BDS} line); its last line: {debug.strip().splitlines()[-1:]}')
     if (bad := [l for l in debug.splitlines() if 'ASSERT' in l]): d.append(f'the firmware asserted: {bad[0][:200]!r}')
     if PROMPT not in serial: d.append(f'no shell prompt on COM1; its last line: {serial.strip().splitlines()[-1:]}')
@@ -71,37 +90,92 @@ class Driver:
         p = self.out / 'debug.log'
         return p.read_text(errors='replace').replace('\r', '') if p.exists() else ''
 
+    def size(self) -> int:
+        return sum((self.out / f).stat().st_size for f in ('serial.log', 'debug.log') if (self.out / f).exists())
+
     def until(self, test, seconds: float, what: str):
-        end = time.monotonic() + seconds
+        """Waits for test(); raises when natemu exits, the firmware asserts, `seconds` pass, or neither log grows for
+        IDLE_SECONDS (a firmware that is waiting for the runner writes nothing, so every wait here follows a key)."""
+        end, size, grew = time.monotonic() + seconds, self.size(), time.monotonic()
         while not test():
             if self.process.poll() is not None: raise RuntimeError(f'natemu exited while waiting for {what}')
             if 'ASSERT' in self.debug(): raise RuntimeError(f'the firmware asserted while the runner waited for {what}')
-            if time.monotonic() >= end: raise RuntimeError(f'no {what} within {seconds} s')
+            now = time.monotonic()
+            if (n := self.size()) != size: size, grew = n, now
+            if now >= end: raise RuntimeError(f'no {what} within {seconds} s')
+            if now - grew >= IDLE_SECONDS: raise RuntimeError(f'no {what}: COM1 and the debug log stood still for {IDLE_SECONDS} s')
             time.sleep(0.2)
 
-    def typed(self, vm, text: str, answer: str) -> bool:
-        """Types `text` and Enter on the PS/2 keyboard; whether COM1 then shows a new `answer` line and a new prompt."""
-        before = self.serial()
-        type_text(vm, text + '\n')
+    def settle(self, quiet: float = 1.5, seconds: float = 60) -> str:
+        """COM1's text once nothing new came for `quiet` seconds."""
+        end, last, since = time.monotonic() + seconds, self.serial(), time.monotonic()
+        while time.monotonic() < end and time.monotonic() - since < quiet:
+            time.sleep(0.2)
+            now = self.serial()
+            if now != last: last, since = now, time.monotonic()
+        return last
+
+    def com1(self, data: bytes):
+        """Bytes to COM1's receiver (the firmware's serial terminal is a console input too)."""
+        self.process.stdin.write(data)
+        self.process.stdin.flush()
+
+    def key(self, vm, code: str, serial: bytes, what: str, done):
+        """One key: on the PS/2 keyboard first (`send_input`); if done() is not true within KEY_SECONDS, the same key on
+        COM1. Notes which one the firmware took."""
+        how = 'ps2'
         try:
-            self.until(lambda: re.search(answer, self.serial()[len(before):]) and self.serial()[len(before):].rstrip('\n').endswith(PROMPT.rstrip())
-                       , ANSWER_SECONDS, f'the answer to {text!r}')
-            return True
-        except RuntimeError as e:
-            if 'exited' in str(e): raise
-            return False
+            vm.send_input(tap(code))
+            self.until(done, KEY_SECONDS, what)
+        except (RpcError, RuntimeError) as e:
+            if 'exited' in str(e) or 'asserted' in str(e): raise
+            how = 'com1'
+            self.com1(serial)
+            self.until(done, KEY_SECONDS, f'{what} (after the key on COM1 too)')
+        self.notes.setdefault('keys', []).append([what, how])
+
+    def typed(self, vm, text: str, answer: str):
+        """Types `text` and Enter on the PS/2 keyboard (on COM1 if the shell shows no answer): the lines COM1 then
+        shows when they have an `answer` line and a new prompt, else None."""
+        for how in ('ps2', 'com1'):
+            before = self.serial()
+            if how == 'ps2': type_text(vm, text + '\n')
+            else: self.com1(text.encode() + b'\r')
+            got = lambda: self.serial()[len(before):]
+            try:
+                self.until(lambda: re.search(answer, got()) and got().rstrip().endswith(PROMPT.rstrip()), ANSWER_SECONDS, f'the answer to {text!r}')
+                return {'by': how, 'lines': [l for l in got().splitlines() if l.strip()][:8]}
+            except RuntimeError as e:
+                if 'exited' in str(e) or 'asserted' in str(e): raise
+                self.com1(b'\r')                # ends whatever part of the line arrived
+                self.settle()
+        return None
+
+    def raw(self) -> str:
+        p = self.out / 'serial.log'
+        return p.read_bytes().decode(errors='replace') if p.exists() else ''
 
     def drive(self):
         vm = Control.connect(self.sock, timeout=60, alive=lambda: self.process.poll() is None)
         started = time.monotonic()
         try:
-            # The shell's five-second wait before startup.nsh: any key but Escape runs the script at once, Escape skips it.
-            self.until(lambda: 'Press ESC in' in self.serial() or PROMPT in self.serial(), PROMPT_SECONDS, 'the EFI shell on COM1')
-            self.notes['shell_banner_s'] = round(time.monotonic() - started, 1)
-            if PROMPT not in self.serial():
-                try: vm.send_input(tap('Escape'))
-                except RpcError as e: self.notes['escape'] = f'send_input: {e}'
-            self.until(lambda: PROMPT in self.serial(), PROMPT_SECONDS, 'the shell prompt on COM1')
+            # With nothing to boot, the boot manager says so and waits for a key, then starts BootManagerMenuApp, a box
+            # of the boot options left: the shell is one of them (OVMF registers it as LOAD_OPTION_CATEGORY_APP, which
+            # automatic boot skips).
+            self.until(lambda: 'Press any key to enter the Boot Manager Menu' in self.serial(), VM_SECONDS, 'the boot manager on COM1')
+            self.notes['boot_manager_s'] = round(time.monotonic() - started, 1)
+            entries = lambda: [e.strip() for e in HIGHLIGHT.findall(self.raw()) if e.strip().startswith('EFI ')]
+            self.key(vm, 'Enter', b'\r', 'any key', lambda: MENU in self.serial() and entries())
+            for _ in range(8):
+                drawn = entries()
+                if drawn[-1] == SHELL: break
+                self.key(vm, 'ArrowDown', b'\x1b[B', 'down', lambda: len(entries()) > len(drawn))
+            else:
+                raise RuntimeError(f'{SHELL!r} never selected; the box selected {entries()[-4:]}')
+            # The shell waits five seconds for a key before startup.nsh; Escape skips the wait.
+            self.key(vm, 'Enter', b'\r', 'boot the shell', lambda: 'Press ESC in' in self.serial() or PROMPT in self.serial())
+            if PROMPT not in self.serial(): self.key(vm, 'Escape', b'\x1b', 'skip startup.nsh', lambda: PROMPT in self.serial())
+            self.until(lambda: PROMPT in self.serial(), VM_SECONDS, 'the shell prompt on COM1')
             self.notes['prompt_s'] = round(time.monotonic() - started, 1)
             try:
                 w, h, png = vm.snapshot(timeout=30)
@@ -109,12 +183,9 @@ class Driver:
                 self.notes['snapshot'] = dict(zip(('width', 'height', 'colours'), png_colours(png)))
             except (RpcError, TimeoutError, AssertionError) as e:
                 self.notes['snapshot'] = f'{type(e).__name__}: {e}'
-            try:
-                self.notes['ver_typed'] = self.typed(vm, 'ver', r'UEFI v\d')
-                self.notes['time_typed'] = self.typed(vm, 'time', r'\d\d:\d\d:\d\d')
-                self.notes['date_typed'] = self.typed(vm, 'date', r'\d\d/\d\d/\d{4}')
-            except RpcError as e:
-                self.notes['typed'] = f'send_input: {e}'
+            self.notes['ver'] = self.typed(vm, 'ver', r'UEFI v\d')
+            self.notes['time'] = self.typed(vm, 'time', r'\d\d:\d\d:\d\d')
+            self.notes['date'] = self.typed(vm, 'date', r'\d\d/\d\d/\d{4}')
         finally:
             if self.process.poll() is None:                 # also after a failure: end the VM now
                 vm.call('quit')
@@ -140,7 +211,7 @@ def main():
     sock = folder / 'c.sock'
     command = [str(a.natemu.resolve()), '--runtime', str(a.runtime.resolve()), '--fexc', str(a.fexc.resolve()),
                '--firmware', str(pathlib.Path(d) / 'OVMF.fd'), '--vcpus', str(a.vcpus), '--ram', a.ram, '--compile-cache', 'off',
-               '--serial', str(out / 'serial.log'), '--set', f'debug.debugcon={out / "debug.log"}',
+               '--serial', str(out / 'serial.log'), '--serial-stdin', '--set', f'debug.debugcon={out / "debug.log"}',
                '--set', 'display.device=bochs', '--set', f'control.socket={sock}']
     for s in a.set: command += ['--set', s]
     (out / 'command.json').write_text(json.dumps(command, indent=1) + '\n')
@@ -148,7 +219,7 @@ def main():
     started = time.monotonic()
     try:
         with (out / 'stdout.log').open('wb') as so, (out / 'stderr.log').open('wb') as se:
-            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=so, stderr=se, env=env, start_new_session=True)
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=so, stderr=se, env=env, start_new_session=True)
             driver = Driver(out, sock, process)
 
             def drive():
@@ -174,7 +245,7 @@ def main():
     debug, serial = driver.debug(), driver.serial()
     stderr = (out / 'stderr.log').read_text(errors='replace')
     last = (stderr.strip().splitlines() or [''])[-1]
-    diffs = judge(debug, serial, process.returncode, last, driver.error)
+    diffs = judge(debug, serial, process.returncode, last, driver.error, driver.notes)
     notes = dict(driver.notes, seconds=round(time.monotonic() - started, 1), debug_lines=len(debug.splitlines()),
                  pci=[l for l in debug.splitlines() if re.search(r'PciBus: Resource Map|Base = 0x|PciHostBridge|Pci(Mem|Io)', l)][:80],
                  errors=[l for l in debug.splitlines() if re.search(r'ASSERT|ERROR|[Ee]rror|Unsupported|Device Error|fail', l)][:80])
