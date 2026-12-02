@@ -8,7 +8,8 @@ Settings are layered, lowest first: built-in defaults, the file, the deprecated 
 variables, the flags, then `--set KEY=VALUE`. A later layer overrides an earlier one. Paths in the
 file are relative to the file's folder; paths in flags and `--set` are relative to the working
 directory. `--fexc` is only required when the file does not give `[engine] fexc`, and `--kernel` only when
-the file gives no `[boot.kernel] image` and no firmware image is booted (`--firmware` or `[boot.firmware]`).
+the file gives no `[boot.kernel] image` and the boot is not through UEFI (`--uefi` or `[boot.uefi]`) or a firmware
+image (`--firmware` or `[boot.firmware]`).
 
 ## An annotated example
 
@@ -83,11 +84,12 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | --- | --- | --- | --- |
 | `[machine]` | `ram` | `2G` | Guest RAM: a size string (as `--ram`) or an integer of bytes |
 | | `vcpus` | `1` | Processors |
-| | `transport` | all `pci` with a file | `disk`, `nic`, `rng`, `console`, each `"mmio"` or `"pci"` |
+| | `transport` | all `pci` with a file or in a UEFI boot | `disk`, `nic`, `rng`, `console`, each `"mmio"` or `"pci"` |
 | | `pvpanic` | `true` | The pvpanic device (ACPI `QEMU0001`, port 505H): a guest kernel panic ends the run (`natemu: Power(4)`, exit status 2) |
 | | `smbios` | `true` | SMBIOS 3.0 tables naming the machine `natemu` (what `dmidecode` and `/sys/class/dmi/id` show), the entry point at F0000H; a firmware boot or a Multiboot kernel ignores it |
 | | `ps2` | `true` | An 8042 controller with a PS/2 keyboard and mouse (no host input reaches them yet); `false` leaves port 64H a reset-only register |
 | | `mailbox` | `true` | The ACPI wakeup mailbox in the MADT: the other processors wait on it and the OS starts each by writing it, with no 16-bit code; `false` leaves it out, and each processor waits for INIT and a start-up IPI, as on a PC (Linux 5.19 and earlier ignore the mailbox and do that anyway) |
+| | `on_reset` | `"restart"` in a UEFI boot, `"exit"` otherwise | What a guest reset does: `"restart"` starts the machine again, `"exit"` ends natemu with status 2 ([below](#when-the-guest-resets)) |
 | | `shadow_pool_pages` | `16384` | The most 4 KiB page-table pages each processor may use to map the guest's memory ([below](#page-tables-for-guest-memory)) |
 | | `shared_code_mib` | an eighth of the guest's RAM, less on a Mac with little memory to spare | Room set aside for translated code all processors will share, in MiB, rounded up to whole 126 MiB parts (at most 16); nothing uses it yet ([below](#shared-code)) |
 | `[serial]` | `output` | standard output | A file path, or the word `stdout` |
@@ -100,6 +102,8 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | | `speculation_barriers` | on where the host has FEAT_SB and FEAT_CSV3, else off | Page-walk speculation barriers: with FEAT_CSV3 natemu reports the CPU not affected by Meltdown, so Linux skips PTI. `true` needs FEAT_SB (refused without it) |
 | `[boot.kernel]` | `image` | none (required) | The Linux bzImage |
 | | `initrd`, `cmdline` | none, empty | Initramfs and kernel command line |
+| `[boot.uefi]` | `image` | none | UEFI firmware (OVMF) in one file, `OVMF.fd` (`--uefi FILE`; [below](#booting-through-uefi)) |
+| | `code`, `vars` | none | The same firmware as its two files, `OVMF_CODE.fd` and `OVMF_VARS.fd` (`--uefi CODE,VARS`); give `image`, or these two |
 | `[boot.firmware]` | `image` | none (required) | A firmware image to boot instead of a kernel (`--firmware FILE`; see below) |
 | | `start` | `"reset"` | `"reset"` or `"flat32"`: where the first processor starts (see below) |
 | `[[disk]]` | `id`, `path` | required | A disk image |
@@ -151,8 +155,116 @@ the sum of the first region's contents and one fills it with a pattern. When it 
 standard error before the stop line, `natemu: mapped {...}`, with how often the guest moved the region and how the
 processors followed. The register layout is described in `crates/host/src/pci/mapped_testdev.rs`.
 
-`[boot]` must name exactly one boot method: `[boot.kernel]` or `[boot.firmware]`; `[boot.uefi]` is refused
-for now.
+`[boot]` must name exactly one boot method: `[boot.kernel]`, `[boot.uefi]` or `[boot.firmware]`.
+
+### Booting through UEFI
+
+`[boot.uefi]` (or `--uefi`) starts UEFI firmware instead of a Linux kernel. The firmware looks at the disks, finds a
+bootloader on one and starts it, as a PC does, so a disk image boots the way its distribution made it boot: through
+its own bootloader, with its own kernel and command line. natemu loads no kernel, initrd or command line in this mode
+(a launch that gives one is refused).
+
+```toml
+[machine]
+ram = "2G"
+
+[engine]
+fexc = "build/fexc"
+
+[boot.uefi]
+image = "OVMF.fd"                 # or: code = "OVMF_CODE.fd" and vars = "OVMF_VARS.fd"
+
+[[disk]]
+id = "root"
+path = "debian.raw"
+```
+
+The same from the command line: `natemu --fexc build/fexc --uefi OVMF.fd --disk debian.raw`, or
+`--uefi OVMF_CODE.fd,OVMF_VARS.fd` for the two files (a path with a comma in it needs the file).
+
+**The firmware image.** The firmware is OVMF, the UEFI firmware the edk2 project builds for virtual machines. natemu
+does not include an image and downloads none: `image` is a file you give. OVMF builds come as one file, `OVMF.fd`,
+or as two, the code (`OVMF_CODE.fd`) and the variables' initial contents (`OVMF_VARS.fd`); natemu takes either. The
+two files together are the one file: natemu puts the variables below the code, which is where `OVMF.fd` has them.
+natemu checks that each file starts as an OVMF file does and refuses a file of another kind, the two files given the
+other way round, and a whole `OVMF.fd` given as `code`. The image is at most 16 MiB.
+
+**The image natemu is tested with** is edk2's `OvmfPkgX64` platform at the tag `edk2-stable202608`, a debug build
+with one setting changed: `PcdFSBClock=24000000`. OVMF assumes the timer in each processor counts a billion times a
+second, as QEMU's does; natemu's counts 24 million times a second, and this setting tells the firmware so. On a Linux
+x86-64 machine with gcc, nasm, iasl, uuid-dev and python3:
+
+```sh
+git clone --branch edk2-stable202608 --recurse-submodules https://github.com/tianocore/edk2
+cd edk2 && make -C BaseTools && . ./edksetup.sh
+build -a X64 -t GCC -b DEBUG -p OvmfPkg/OvmfPkgX64.dsc --pcd gEfiMdePkgTokenSpaceGuid.PcdFSBClock=24000000
+# the image: Build/OvmfX64/DEBUG_GCC/FV/OVMF.fd (and OVMF_CODE.fd, OVMF_VARS.fd beside it)
+```
+
+natemu's tests build exactly this from pinned sources in a container (`tools/boot/ovmf/container.sh`, with
+`tools/boot/ovmf-24mhz/container.sh` adding the setting). On a Mac set up for the tests ([testing.md](testing.md)),
+`tools/natemu-test prepare tests/boot -k fw-shell-natemu` builds it into the tests' cache, in a folder named by a
+hash; this prints the folder's `provenance.json`, and `OVMF.fd` is beside it:
+
+```sh
+grep -l '"name": "ovmf-24mhz"' ~/Library/Caches/natemu/testkit/derived/*/provenance.json
+```
+
+**Other OVMF builds.** An `OvmfPkgX64` build without the setting boots too (tests: the stock build as two files,
+and the pair QEMU 11.1.2 installs, `edk2-x86_64-code.fd` with `edk2-i386-vars.fd`), with one difference: everything
+the firmware times with its timer events takes about 42 times as long (a wait for a key that should take 2 seconds
+takes over a minute); waits the firmware counts another way, such as the EFI shell's start-up countdown, are right.
+Not supported:
+
+- An image built to need System Management Mode, which Secure Boot builds are (`OVMF_CODE.secboot.fd`,
+  `OVMF_CODE_4M.ms.fd`, QEMU's `edk2-x86_64-secure-code.fd`). natemu's machine has no System Management Mode and no
+  Secure Boot. natemu cannot tell such an image from its file (the parts that differ are compressed inside it), so it
+  is not refused: it stops early in its start-up, with nothing on the screen or COM1.
+- Builds for another machine than QEMU's `pc` (i440FX) or for 32-bit processors: `OvmfPkgIa32`, the `microvm` and
+  cloud-hypervisor builds, and firmware for other architectures.
+
+**Variables.** UEFI firmware keeps settings (the boot order, boot entries an installer adds) in variables. natemu
+keeps them in the guest's memory: they start from the image's contents at every start, and what the guest stores is
+gone when the machine restarts or natemu exits. The firmware then boots a disk by its standard loader,
+`\EFI\BOOT\BOOTX64.EFI` on the disk's EFI system partition (the Debian cloud image has one). A later version will
+keep the variables in a file for each VM, made from the image's; `image`, `code` and `vars` will mean what they
+mean now, and the files they name will still never be written.
+
+**What the firmware sees.** The virtio devices on PCI only (OVMF does not look for virtio-mmio devices; a UEFI boot's
+transport default is `pci`, and a device put on `mmio` is refused), COM1, the PS/2 keyboard, and the display when
+`[display] device = "bochs"` is set. The firmware writes its boot manager and the EFI shell on both the display and
+COM1 and takes keys from the keyboard (through the [control API](control-api.md)) and from COM1. A debug build
+writes its log to the debug console (`debug.debugcon = "FILE"`).
+
+**Resets.** A guest reset (the firmware's own while it starts, `reset` in the EFI shell, `reboot` in a guest, an
+installer's last step) starts the machine again: see [When the guest resets](#when-the-guest-resets).
+
+How natemu's machine is put together for the firmware is in
+[docs/restructure/firmware-mode.md](restructure/firmware-mode.md).
+
+### When the guest resets
+
+`machine.on_reset` says what natemu does when the guest resets the machine (through the ACPI reset register, the
+keyboard controller's reset line or the reset control register at port CF9H):
+
+- `"restart"`: natemu starts the machine again, in the same process: the memory empty, every device as at power-on,
+  the firmware (or the kernel, initrd and command line) as natemu read them when it was launched, and the disks as
+  the guest left them. It prints `natemu: the guest reset the machine: starting it again (N)` to standard error. COM1
+  goes on in the same file or terminal, and the debug console's file is added to. A client of the
+  [control API](control-api.md) gets `stopped` with the reason `reset` and its connection ends; the socket is there
+  again, at the same path, for the next start. Network connections of the guest end, and the forwards are set up
+  again. UEFI variables the guest stored are gone (above).
+- `"exit"`: natemu ends with `natemu: Power(2)` and exit status 2, as QEMU does with `-no-reboot`.
+
+The default is `"restart"` in a UEFI boot and `"exit"` in a kernel boot and in a `[boot.firmware]` boot. A kernel
+boot has no bootloader to come back to, and scripts that boot a kernel use the guest's reset as the end of the run;
+`on_reset = "restart"` there loads the same kernel, initrd and command line again.
+
+Three things make a reset end the run even in a UEFI boot, with a line saying why: a snapshot disk (its changes
+exist only for one run of the machine, so a restart would lose them without a word), a profile (`--profile`) and a
+timing log (`--perf-log`), whose files one run writes. `on_reset = "restart"` together with one of them is refused at
+launch. A reset that comes again and again (firmware that cannot start and resets) restarts again and again: end it
+with Ctrl-C, or Ctrl-A x at the serial console.
 
 ### Booting a firmware image
 
@@ -172,8 +284,9 @@ interpreter, which does not yet run every instruction such code uses
 
 ### Transport default
 
-Virtio devices attach over PCI when a `--config` file is given and over MMIO when there is none
-(the old command lines). `machine.transport` or `--virtio-transport` overrides either.
+Virtio devices attach over PCI when a `--config` file is given or the boot is a UEFI boot, and over MMIO otherwise
+(the old command lines). `machine.transport` or `--virtio-transport` overrides either; in a UEFI boot without a file,
+a kind the command line does not name takes `pci`.
 
 ### Page tables for guest memory
 
@@ -303,13 +416,20 @@ none) and the key. All of these are found before the VM starts, and the process 
 | `c.toml: machine.ram: bad size 4X: bytes, 0x hex, or a K/M/G suffix` | `ram` is not a size |
 | `c.toml: machine.transport.disk: bad transport "usb": mmio or pci` | Transport is not `mmio` or `pci` |
 | `c.toml: [boot] needs exactly one boot method, [boot.kernel], [boot.firmware] or [boot.uefi]; found none` | `[boot]` without a method (also `found more`) |
-| `c.toml: [boot.uefi]: UEFI boot is planned (M3) and not built yet` | No UEFI boot yet |
+| `c.toml: [boot.uefi] needs the firmware: image (...), or code and vars (...); or pass --uefi FILE[,VARS]` | The table names no firmware |
+| `c.toml: boot.uefi: code needs vars, the firmware's variables file (OVMF_VARS.fd); ...` | Half of the pair (also `vars needs code`) |
+| `c.toml: boot.uefi: image is the whole firmware in one file; give it, or code and vars, not both` | Both shapes at once |
+| `boot.uefi: FILE is not UEFI firmware as OVMF builds it (it does not start with a firmware volume)` | The file is something else (a kernel, a disk image) |
+| `boot.uefi: vars FILE is not a variables file (OVMF_VARS.fd); are code and vars the other way round?` | The pair is swapped, or `vars` names a code file |
+| `boot.uefi: code FILE starts with the variables, so it is a variables file or a whole image (...)` | `code` names `OVMF_VARS.fd` or a whole `OVMF.fd` |
+| `c.toml: machine.on_reset: bad value "never": restart or exit` | `on_reset` is another word |
+| `c.toml: machine.on_reset = "restart": disk "d" is a snapshot disk, whose changes a restart would throw away` | A restart was asked for with a snapshot disk (also with a profile or a timing log) |
 | `c.toml: [boot.kernel] needs image (or pass --kernel FILE)` | The table has no kernel |
-| `c.toml: no boot method: --kernel FILE, or [boot.kernel] in a --config file (or a firmware image: --firmware FILE)` | No kernel or firmware anywhere |
-| `c.toml: two boot methods: a kernel and a firmware image (...)` | A kernel and a firmware image both given |
+| `c.toml: no boot method: --kernel FILE or --uefi FILE, or [boot.kernel] or [boot.uefi] in a --config file (...)` | No kernel or firmware anywhere |
+| `c.toml: two boot methods: give one of a kernel (...), UEFI firmware (...) and a firmware image (...)` | Two of a kernel, UEFI firmware and a firmware image given |
 | `c.toml: [boot.firmware] needs image (or pass --firmware FILE)` | The table has no image |
-| `c.toml: a firmware boot takes no initrd or kernel command line` | The firmware loads those itself |
-| `c.toml: a firmware boot finds virtio devices on PCI only (...), and the disk is on mmio: set machine.transport = "pci" (...)` | A firmware boot with a disk, nic, rng or console on `mmio`: OVMF only looks for them on PCI |
+| `c.toml: a UEFI boot takes no initrd or kernel command line` | The firmware's bootloader loads those itself (`a firmware boot ...` with `[boot.firmware]`) |
+| `c.toml: a UEFI boot finds virtio devices on PCI only (...), and the disk is on mmio: set machine.transport = "pci" (...)` | A UEFI or firmware boot with a disk, nic, rng or console on `mmio`: OVMF only looks for them on PCI |
 | `c.toml: no fexc: --fexc FILE, or [engine] fexc in a --config file` | No compiler anywhere |
 | `c.toml: device id "A b" must match [a-z0-9_-]+ (disk 1)` | An id has other characters |
 | `c.toml: device id "a" is used twice (disk 1 and nic 1)` | Ids are unique across all device kinds |
@@ -351,7 +471,8 @@ none) and the key. All of these are found before the VM starts, and the process 
 - A console on MMIO needs one of the interrupt lines 16-23 that no other MMIO device holds, and one on
   PCI a slot after the disks'; a launch without one is refused, naming the console.
 - One display, of at most 64 MiB of video memory (see [A display](#a-display)).
-- No `[boot.uefi]` yet.
+- A UEFI boot keeps the firmware's variables in memory, has no Secure Boot, and takes OVMF images that need no
+  System Management Mode ([Booting through UEFI](#booting-through-uefi)).
 - Disk images are detected by content, not name (raw or qcow2; VMDK, VHDX, VDI, VHD and DMG are
   refused by name).
 - **Overlays.** A disk with `backing` is a qcow2 overlay over that base (raw or qcow2). If `path`
@@ -388,5 +509,5 @@ none) and the key. All of these are found before the VM starts, and the process 
   flush still waits as long.
 - Two read-only disks on one file get different serials: the second use's serial starts with a
   letter after `f` (`g`, `h`, ...), so it matches no file's.
-- A file's `[boot.kernel]` must give `image` unless `--kernel` supplies it, and `[boot.firmware]` unless
-  `--firmware` does.
+- A file's `[boot.kernel]` must give `image` unless `--kernel` supplies it, `[boot.firmware]` unless
+  `--firmware` does, and `[boot.uefi]` its firmware unless `--uefi` does.

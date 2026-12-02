@@ -267,7 +267,7 @@ When the run ends, every connected client gets one notification, and then natemu
 | `reason` | The run ended because |
 | --- | --- |
 | `power_off` | the guest powered off |
-| `reset` | the guest reset the machine (natemu ends the run at a reset) |
+| `reset` | the guest reset the machine. Where natemu starts the machine again ([`machine.on_reset`](configuration.md#when-the-guest-resets), the default in a UEFI boot), the socket is there again at the same path once the next start is ready: connect again. Otherwise natemu exits |
 | `panic` | the guest kernel panicked (reported through the pvpanic device) |
 | `cancelled` | it was cancelled: `quit`, Ctrl-A x, Ctrl-C or SIGTERM |
 | `error` | anything else: a processor stopped on something natemu does not support, the watchdog, a host error |

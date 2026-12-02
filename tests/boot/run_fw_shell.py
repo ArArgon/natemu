@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""OVMF (the framework's `ovmf` input: edk2-stable202608, OvmfPkgX64, DEBUG) in natemu's firmware boot mode from the
-reset vector to the EFI shell: milestone P-A of the UEFI plan (docs/restructure/ovmf-plan.md).
+"""OVMF (the framework's `ovmf-24mhz` input: edk2-stable202608, OvmfPkgX64, DEBUG, the APIC rate natemu's) in natemu's UEFI
+boot from the reset vector to the EFI shell: milestone P-A of the UEFI plan (docs/restructure/ovmf-plan.md) and its stage 3.
 
-    tests/boot/run_fw_shell.py --natemu NATEMU --runtime RUNTIME --fexc FEXC --out DIR [--vcpus N] [--ram SIZE] [--end quit|poweroff|reset]
-                                [--image ovmf|ovmf-24mhz] [--countdown [--countdown-bounds LO,HI]]
+    tests/boot/run_fw_shell.py --natemu NATEMU --runtime RUNTIME --fexc FEXC --out DIR [--vcpus N] [--ram SIZE]
+                                [--end quit|poweroff|reset|reset-exit] [--image ovmf-24mhz|ovmf|ovmf-pair|qemu-edk2]
+                                [--countdown [--countdown-bounds LO,HI]]
 
-One VM through the `natemu` CLI: `--firmware OVMF.fd`, 1 vCPU, 3 GiB, no disk, the Bochs display, the debug console
+One VM through the `natemu` CLI: `--uefi OVMF.fd`, 1 vCPU, 3 GiB, no disk, the Bochs display, the debug console
 (`debug.debugcon`, port 402H) into DIR/debug.log, COM1 into DIR/serial.log, the control socket (docs/control-api.md).
 With nothing to boot, the boot manager says so on every console and waits for a key, then shows BootManagerMenuApp's
 box of boot options, among them the EFI shell (an application: OVMF never boots it by itself). The runner presses a
@@ -23,9 +24,19 @@ Pass:
 - no BAR in the firmware's 64-bit window (the debug log's resource map has no Mem64 line);
 - the run ends as `--end` says: `quit`, the runner's quit (`stopped: cancelled`, `natemu: Cancelled`, exit status 2);
   `poweroff`, the shell's `reset -s` typed on the keyboard (the firmware writes SLP_TYP 0 and SLP_EN to PM1a control:
-  `stopped: power_off`, `natemu: Power(1)`, status 0); `reset`, the shell's `reset` (the firmware writes 06H to the
-  reset control register CF9H: `stopped: reset`, `natemu: Power(2)`, status 2; natemu ends the run at a reset).
-`--image ovmf-24mhz` boots the `ovmf-24mhz` input (PcdFSBClock=24000000) instead of the stock one. `--countdown` (unknown U1 of
+  `stopped: power_off`, `natemu: Power(1)`, status 0); `reset-exit`, the shell's `reset` with `machine.on_reset=exit`
+  (the firmware writes 06H to the reset control register CF9H: `stopped: reset`, `natemu: Power(2)`, status 2);
+  `reset`, the shell's `reset` with natemu's default for a UEFI boot (stage 3 of the plan): the control connection gets
+  `stopped: reset`, natemu says it starts the machine again and stays the same process, the firmware comes up a second
+  time to its boot manager (COM1 and the debug log go on in the same files), the runner connects to the control socket
+  again, goes to the shell again with the PS/2 keyboard, and ends with `reset -s` as `poweroff` does.
+`--image` is the firmware: `ovmf-24mhz` (the default: the `ovmf-24mhz` input, PcdFSBClock=24000000, the image natemu is
+tested with); `ovmf`, the stock build (a user's own build: EFI timer events run about 42 times slow, U1); `ovmf-pair`,
+the stock build as its two files (`--uefi OVMF_CODE.fd,OVMF_VARS.fd`); `qemu-edk2`, a build natemu did not make: the
+pair QEMU 11.1.2 installs beside its binary (share/qemu/edk2-x86_64-code.fd and edk2-i386-vars.fd, the pair its
+firmware descriptor 60-edk2-x86_64.json names; QEMU's project built it from its own edk2 copy: it writes a debug log too,
+and with nothing to boot it starts the shell by itself, so the runner goes through no menu: `shell_by_itself` in the
+record). `--countdown` (unknown U1 of
 the plan: does the firmware's 1 GHz APIC-rate assumption stretch its timeouts?) lets the shell's start-up wait run out
 instead of pressing Escape: the host times, from the first "Press ESC in 5 seconds" line on COM1 to the shell prompt, the
 five-second countdown (`countdown_s`, with each step's time in `countdown_steps`). The shell counts with gBS->Stall(1000000)
@@ -41,17 +52,21 @@ import argparse, json, os, re, shutil, subprocess, tempfile, threading, time
 from control_client import Control, RpcError, tap, type_text
 from io_common import stop_group
 
-INPUT = 'NATEMU_INPUT_OVMF'
-INPUTS = {'ovmf': 'NATEMU_INPUT_OVMF', 'ovmf-24mhz': 'NATEMU_INPUT_OVMF_24MHZ'}
+INPUTS = {'ovmf': 'NATEMU_INPUT_OVMF', 'ovmf-24mhz': 'NATEMU_INPUT_OVMF_24MHZ', 'ovmf-pair': 'NATEMU_INPUT_OVMF',
+          'qemu-edk2': 'NATEMU_QEMU_SYSTEM'}
+QEMU_PAIR = ('edk2-x86_64-code.fd', 'edk2-i386-vars.fd')       # share/qemu/firmware/60-edk2-x86_64.json's executable and nvram-template
+RESTARTING = 'natemu: the guest reset the machine: starting it again (1)'
+BOOT_MANAGER = 'Press any key to enter the Boot Manager Menu'
 STEP = re.compile(r'Press ESC in (\d+) seconds')
 VM_SECONDS = 300                    # the whole run
 IDLE_SECONDS = 60                   # neither COM1 nor the debug log grows while the runner waits: the run is stuck
 ANSWER_SECONDS = 20                 # a typed command's answer
 KEY_SECONDS = 10                    # a key's effect on COM1
-# --end: the shell command typed (None: the runner's quit), the `stopped` reason, natemu's last line and exit status.
+# --end: the shell command typed last (None: the runner's quit), the `stopped` reason, natemu's last line and exit status.
 ENDS = {'quit': (None, 'cancelled', 'natemu: Cancelled', 2),
         'poweroff': ('reset -s', 'power_off', 'natemu: Power(1)', 0),
-        'reset': ('reset', 'reset', 'natemu: Power(2)', 2)}
+        'reset': ('reset -s', 'power_off', 'natemu: Power(1)', 0),         # after the shell's `reset` and the second start
+        'reset-exit': ('reset', 'reset', 'natemu: Power(2)', 2)}
 MENU = 'Please select boot device:' # BootManagerMenuApp's box
 SHELL = 'EFI Internal Shell'        # its entry
 # The entry the box last drew selected: white on black (SGR 40; the box and the other entries are on blue), the cursor
@@ -76,7 +91,7 @@ def png_colours(data: bytes) -> tuple:
     return w, h, len(seen)
 
 
-def judge(debug: str, serial: str, returncode, last_line: str, error, notes: dict, end: str = 'quit') -> list:
+def judge(debug: str, serial: str, returncode, last_line: str, error, notes: dict, end: str = 'quit', stderr: str = '') -> list:
     """Differences from the pass (empty: pass)."""
     d = []
     snap = notes.get('snapshot')
@@ -86,6 +101,16 @@ def judge(debug: str, serial: str, returncode, last_line: str, error, notes: dic
         if (notes.get(cmd) or {}).get('by') != 'ps2' and PROMPT in serial: d.append(f'`{cmd}` typed on the PS/2 keyboard: {notes.get(cmd)!r}')
     if (m64 := [l for l in debug.splitlines() if re.search(r'Type = +P?Mem64', l)]): d.append(f"the firmware used its 64-bit PCI window: {m64[0][:160]!r}")
     if BDS not in debug: d.append(f'the debug log never reached BDS (no {BDS} line); its last line: {debug.strip().splitlines()[-1:]}')
+    if end == 'reset':
+        # The machine started again in the same process: one natemu, two boot managers and two prompts on COM1, the debug
+        # log holding both starts, and the second shell answering the keyboard through the new control connection.
+        if notes.get('stopped_at_reset') != 'reset': d.append(f"the control connection at the shell's `reset`: stopped {notes.get('stopped_at_reset')!r}, expected 'reset'")
+        if stderr.count(RESTARTING) != 1: d.append(f'natemu did not say once that it starts the machine again ({RESTARTING!r})')
+        if (n := serial.count(BOOT_MANAGER)) != 2: d.append(f'COM1 shows the boot manager ({BOOT_MANAGER!r}) {n} times, expected 2: once per start')
+        if 'prompt_again_s' not in notes: d.append('no shell prompt on COM1 after the restart')
+        if (n := debug.count('SecCoreStartupWithStack')) != 2: d.append(f'the debug log holds {n} starts of the firmware (SecCoreStartupWithStack), expected 2 in one file')
+        if (notes.get('ver_again') or {}).get('by') != 'ps2': d.append(f'`ver` typed on the PS/2 keyboard after the restart: {notes.get("ver_again")!r}')
+    elif stderr.count('starting it again'): d.append('natemu started the machine again, which this end does not expect')
     if (bad := [l for l in debug.splitlines() if 'ASSERT' in l]): d.append(f'the firmware asserted: {bad[0][:200]!r}')
     if PROMPT not in serial: d.append(f'no shell prompt on COM1; its last line: {serial.strip().splitlines()[-1:]}')
     if error: d.append(f'driver: {error}')
@@ -104,10 +129,11 @@ class Driver:
     def __init__(self, out: pathlib.Path, sock: pathlib.Path, process, end: str, countdown: bool = False, esc_com1: bool = False):
         self.out, self.sock, self.process, self.end, self.notes, self.error = out, sock, process, end, {}, None
         self.countdown, self.esc_com1 = countdown, esc_com1
+        self.since = 0              # COM1's bytes before this belong to an earlier start of the machine
 
     def serial(self) -> str:
         p = self.out / 'serial.log'
-        return plain(p.read_bytes()) if p.exists() else ''
+        return plain(p.read_bytes()[self.since:]) if p.exists() else ''
 
     def debug(self) -> str:
         p = self.out / 'debug.log'
@@ -194,17 +220,19 @@ class Driver:
 
     def raw(self) -> str:
         p = self.out / 'serial.log'
-        return p.read_bytes().decode(errors='replace') if p.exists() else ''
+        return p.read_bytes()[self.since:].decode(errors='replace') if p.exists() else ''
 
-    def drive(self):
-        vm = Control.connect(self.sock, timeout=60, alive=lambda: self.process.poll() is None)
-        started = time.monotonic()
-        try:
-            # With nothing to boot, the boot manager says so and waits for a key, then starts BootManagerMenuApp, a box
-            # of the boot options left: the shell is one of them (OVMF registers it as LOAD_OPTION_CATEGORY_APP, which
-            # automatic boot skips).
-            self.until(lambda: 'Press any key to enter the Boot Manager Menu' in self.serial(), VM_SECONDS, 'the boot manager on COM1')
-            self.notes['boot_manager_s'] = round(time.monotonic() - started, 1)
+    def to_shell(self, vm, started: float, first: bool = True):
+        """From the firmware's start to the shell prompt, with the keyboard."""
+        # With nothing to boot, the boot manager says so and waits for a key, then starts BootManagerMenuApp, a box
+        # of the boot options left: the shell is one of them (OVMF registers it as LOAD_OPTION_CATEGORY_APP, which
+        # automatic boot skips).
+        # (A build that has the shell among its boot options, as QEMU's has, starts it by itself: no menu then.)
+        shell = lambda: 'Press ESC in' in self.serial() or PROMPT in self.serial()
+        self.until(lambda: BOOT_MANAGER in self.serial() or shell(), VM_SECONDS, 'the boot manager or the shell on COM1')
+        self.notes['boot_manager_s' if first else 'boot_manager_again_s'] = round(time.monotonic() - started, 1)
+        if shell(): self.notes['shell_by_itself'] = True
+        else:
             entries = lambda: [e.strip() for e in HIGHLIGHT.findall(self.raw()) if e.strip().startswith('EFI ')]
             self.key(vm, 'Enter', b'\r', 'any key', lambda: MENU in self.serial() and entries())
             for _ in range(8):
@@ -213,12 +241,30 @@ class Driver:
                 self.key(vm, 'ArrowDown', b'\x1b[B', 'down', lambda: len(entries()) > len(drawn))
             else:
                 raise RuntimeError(f'{SHELL!r} never selected; the box selected {entries()[-4:]}')
-            # The shell waits five seconds for a key before startup.nsh; Escape skips the wait.
-            self.key(vm, 'Enter', b'\r', 'boot the shell', lambda: 'Press ESC in' in self.serial() or PROMPT in self.serial())
-            if self.countdown: self.count()
-            elif PROMPT not in self.serial(): self.key(vm, 'Escape', b'\x1b', 'skip startup.nsh', lambda: PROMPT in self.serial())
-            self.until(lambda: PROMPT in self.serial(), VM_SECONDS, 'the shell prompt on COM1')
-            self.notes['prompt_s'] = round(time.monotonic() - started, 1)
+            self.key(vm, 'Enter', b'\r', 'boot the shell', shell)
+        # The shell waits five seconds for a key before startup.nsh; Escape skips the wait.
+        if self.countdown and first: self.count()
+        elif PROMPT not in self.serial(): self.key(vm, 'Escape', b'\x1b', 'skip startup.nsh', lambda: PROMPT in self.serial())
+        self.until(lambda: PROMPT in self.serial(), VM_SECONDS, 'the shell prompt on COM1')
+        self.notes['prompt_s' if first else 'prompt_again_s'] = round(time.monotonic() - started, 1)
+
+    def restart(self, vm):
+        """The shell's `reset` where natemu starts the machine again (`--end reset`): the old connection's `stopped`, natemu's
+        word on standard error (written after the first run's control socket is gone), then a connection to the second
+        run's socket at the same path."""
+        type_text(vm, 'reset\n')
+        self.notes['stopped_at_reset'] = vm.wait_stopped(timeout=KEY_SECONDS)
+        vm.close()
+        said = lambda: RESTARTING in (self.out / 'stderr.log').read_text(errors='replace')
+        self.until(said, 30, 'natemu saying it starts the machine again')
+        self.since = (self.out / 'serial.log').stat().st_size      # the first start is over; the second has yet to write
+        return Control.connect(self.sock, timeout=60, alive=lambda: self.process.poll() is None)
+
+    def drive(self):
+        vm = Control.connect(self.sock, timeout=60, alive=lambda: self.process.poll() is None)
+        started = time.monotonic()
+        try:
+            self.to_shell(vm, started)
             try:
                 w, h, png = vm.snapshot(timeout=30)
                 (self.out / 'shell.png').write_bytes(png)
@@ -228,17 +274,35 @@ class Driver:
             self.notes['ver'] = self.typed(vm, 'ver', r'UEFI v\d')
             self.notes['time'] = self.typed(vm, 'time', r'\d\d:\d\d:\d\d')
             self.notes['date'] = self.typed(vm, 'date', r'\d\d/\d\d/\d{4}')
+            if self.end == 'reset':
+                vm = self.restart(vm)
+                self.to_shell(vm, started, first=False)
+                self.notes['ver_again'] = self.typed(vm, 'ver', r'UEFI v\d')
             # The end (plan P7): the shell's own power-off or reset, typed on the PS/2 keyboard, or the runner's quit.
             if (command := ENDS[self.end][0]):
                 type_text(vm, command + '\n')
                 self.notes['stopped'] = vm.wait_stopped(timeout=KEY_SECONDS)
         finally:
+            self.since = 0
             if self.process.poll() is None:                 # also after a failure: end the VM now
                 try:
                     vm.call('quit', timeout=KEY_SECONDS)
                     self.notes.setdefault('stopped', vm.wait_stopped())
                 except (ConnectionError, OSError, TimeoutError): pass      # it ended meanwhile
             vm.close()
+
+
+def firmware(image: str) -> str:
+    """`--uefi`'s value for `image`: the one file, or CODE,VARS."""
+    var = INPUTS[image]
+    d = os.environ.get(var)
+    if not d: raise SystemExit(f'{var} is not set: the framework builds OVMF (tests/boot/built_inputs.py) and gives the pinned QEMU')
+    if image == 'qemu-edk2':
+        share = pathlib.Path(d).parent.parent / 'share' / 'qemu'          # <prefix>/bin/qemu-system-x86_64
+        code, nvram = (share / f for f in QEMU_PAIR)
+        return f'{code},{nvram}'
+    if image == 'ovmf-pair': return f'{pathlib.Path(d) / "OVMF_CODE.fd"},{pathlib.Path(d) / "OVMF_VARS.fd"}'
+    return str(pathlib.Path(d) / 'OVMF.fd')
 
 
 def main():
@@ -250,23 +314,22 @@ def main():
     ap.add_argument('--vcpus', type=int, default=1)
     ap.add_argument('--ram', default='3G')
     ap.add_argument('--end', choices=sorted(ENDS), default='quit', help='how the run ends (see the module doc)')
-    ap.add_argument('--image', choices=sorted(INPUTS), default='ovmf', help='the firmware input (default: the stock OVMF)')
+    ap.add_argument('--image', choices=sorted(INPUTS), default='ovmf-24mhz', help='the firmware (see the module doc; default: the 24 MHz OVMF)')
     ap.add_argument('--countdown', action='store_true', help="time the shell's start-up countdown instead of pressing Escape")
     ap.add_argument('--countdown-esc-com1', action='store_true', help='send a lone ESC on COM1 at the first countdown line: the countdown ends when the terminal driver, after its 2 s timer event (TerminalConIn.c:1293), delivers it, so the time is the APIC-timer-driven event\'s (to the next whole second: the shell polls once per Stall)')
     ap.add_argument('--countdown-bounds', help='LO,HI seconds the countdown must take (with --countdown)')
     ap.add_argument('--set', action='append', default=[], help='more natemu settings (KEY=VALUE)')
     a = ap.parse_args()
-    var = INPUTS[a.image]
-    d = os.environ.get(var)
-    if not d: raise SystemExit(f'{var} is not set: the framework builds OVMF (tests/boot/built_inputs.py)')
+    uefi = firmware(a.image)
     out = a.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     folder = pathlib.Path(tempfile.mkdtemp(prefix='nm-', dir='/tmp'))      # a short path: a socket's is at most 104 bytes
     sock = folder / 'c.sock'
     command = [str(a.natemu.resolve()), '--runtime', str(a.runtime.resolve()), '--fexc', str(a.fexc.resolve()),
-               '--firmware', str(pathlib.Path(d) / 'OVMF.fd'), '--vcpus', str(a.vcpus), '--ram', a.ram, '--compile-cache', 'off',
+               '--uefi', uefi, '--vcpus', str(a.vcpus), '--ram', a.ram, '--compile-cache', 'off',
                '--serial', str(out / 'serial.log'), '--serial-stdin', '--set', f'debug.debugcon={out / "debug.log"}',
                '--set', 'display.device=bochs', '--set', f'control.socket={sock}']
+    if a.end == 'reset-exit': command += ['--set', 'machine.on_reset=exit']
     for s in a.set: command += ['--set', s]
     (out / 'command.json').write_text(json.dumps(command, indent=1) + '\n')
     env = {k: v for k, v in os.environ.items() if k not in ('NATEMU_PERF_LOG', 'NATEMU_COMPILE_CACHE')}
@@ -300,7 +363,9 @@ def main():
     debug, serial = driver.debug(), driver.serial()
     stderr = (out / 'stderr.log').read_text(errors='replace')
     last = (stderr.strip().splitlines() or [''])[-1]
-    diffs = judge(debug, serial, process.returncode, last, driver.error, driver.notes, a.end)
+    diffs = judge(debug, serial, process.returncode, last, driver.error, driver.notes, a.end, stderr)
+    if (a.image == 'qemu-edk2') != bool(driver.notes.get('shell_by_itself')) and PROMPT in serial:
+        diffs.append(f"the shell started by itself: {driver.notes.get('shell_by_itself')!r}; expected only of QEMU's build")
     notes = dict(driver.notes, image=a.image, seconds=round(time.monotonic() - started, 1), debug_lines=len(debug.splitlines()),
                  pci=[l for l in debug.splitlines() if re.search(r'PciBus: Resource Map|Base = 0x|PciHostBridge|Pci(Mem|Io)', l)][:80],
                  errors=[l for l in debug.splitlines() if re.search(r'ASSERT|ERROR|[Ee]rror|Unsupported|Device Error|fail', l)][:80])

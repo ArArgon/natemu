@@ -76,6 +76,15 @@ pub struct Config {
     pub firmware: Option<PathBuf>,
     pub firmware_start: natemu::boot::firmware::Start,
     pub firmware_table: bool,
+    /// A UEFI boot (`[boot.uefi]`, `--uefi`): the firmware as one file (`image`: variables and code together, OVMF.fd), or
+    /// as its two parts (`code` and `vars`: OVMF_CODE.fd and OVMF_VARS.fd); the file has a `[boot.uefi]` table.
+    /// [`Config::uefi`] is the checked choice.
+    pub uefi_image: Option<PathBuf>,
+    pub uefi_code: Option<PathBuf>,
+    pub uefi_vars: Option<PathBuf>,
+    pub uefi_table: bool,
+    /// What a guest reset does (`machine.on_reset`); `None`: by the boot method ([`Config::restarts`]).
+    pub on_reset: Option<OnReset>,
     pub initrd: Option<PathBuf>,
     pub cmdline: String,
     pub disks: Vec<Disk>,
@@ -117,7 +126,63 @@ pub struct Config {
     pub profile_objects: bool,
 }
 
+/// `machine.on_reset`: what natemu does when the guest resets the machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnReset {
+    /// The machine starts again, as a PC does: the same process, the same configuration, the disks as the guest left them.
+    Restart,
+    /// The run ends with exit status 2 (as QEMU's `-no-reboot`).
+    Exit,
+}
+impl OnReset {
+    fn parse(text: &str) -> Res<Self> {
+        match text {
+            "restart" => Ok(OnReset::Restart),
+            "exit" => Ok(OnReset::Exit),
+            _ => Err(format!("bad value {text:?}: restart or exit")),
+        }
+    }
+}
+
+/// A UEFI boot's firmware files, as given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Uefi<'a> {
+    /// One file holding the variables and the code (OVMF.fd).
+    Image(&'a Path),
+    /// The code and the variables as two files (OVMF_CODE.fd, OVMF_VARS.fd).
+    Pair { code: &'a Path, vars: &'a Path },
+}
+
 impl Config {
+    /// The UEFI boot's firmware files, once [`validate`] passed; `None`: not a UEFI boot.
+    pub fn uefi(&self) -> Option<Uefi<'_>> {
+        match (&self.uefi_image, &self.uefi_code, &self.uefi_vars) {
+            (Some(image), None, None) => Some(Uefi::Image(image)),
+            (None, Some(code), Some(vars)) => Some(Uefi::Pair { code, vars }),
+            _ => None,
+        }
+    }
+    /// A UEFI boot is asked for (a `[boot.uefi]` table, `--uefi` or a `boot.uefi.*` key), complete or not.
+    fn uefi_asked(&self) -> bool {
+        self.uefi_table || self.uefi_image.is_some() || self.uefi_code.is_some() || self.uefi_vars.is_some()
+    }
+    /// Whether a guest reset starts the machine again: `machine.on_reset`, by default yes in a UEFI boot (a firmware's
+    /// boot manager, an installer's last step and a guest's `reboot` count on it) and no otherwise (a kernel boot and
+    /// the development firmware boot end the run, as before). Not with a snapshot disk, whose changes live only as long
+    /// as the run that made them, nor with a profile or a timing log, whose files one run writes.
+    pub fn restarts(&self) -> Result<bool, String> {
+        let asked = self.on_reset.unwrap_or(if self.uefi().is_some() { OnReset::Restart } else { OnReset::Exit });
+        if asked == OnReset::Exit {
+            return Ok(false);
+        }
+        if let Some(d) = self.disks.iter().find(|d| d.snapshot) {
+            return Err(format!("disk {:?} is a snapshot disk, whose changes a restart would throw away", d.id));
+        }
+        if self.profile.is_some() || self.perf_log.is_some() {
+            return Err("a profile (debug.profile) and a timing log (debug.perf_log) cover one run".into());
+        }
+        Ok(true)
+    }
     /// The defaults; the transport default is PCI with a config file and MMIO without one (the old command lines).
     fn new(file: Option<&Path>) -> Self {
         Config {
@@ -148,6 +213,11 @@ impl Config {
             firmware: None,
             firmware_start: natemu::boot::firmware::Start::Reset,
             firmware_table: false,
+            uefi_image: None,
+            uefi_code: None,
+            uefi_vars: None,
+            uefi_table: false,
+            on_reset: None,
             initrd: None,
             cmdline: String::new(),
             disks: vec![],
@@ -219,6 +289,7 @@ struct FMachine {
     smbios: Option<bool>,
     ps2: Option<bool>,
     mailbox: Option<bool>,
+    on_reset: Option<String>,
     shadow_pool_pages: Option<toml::Value>,
     shared_code_mib: Option<toml::Value>,
 }
@@ -251,7 +322,14 @@ struct FEngine {
 struct FBoot {
     kernel: Option<FKernel>,
     firmware: Option<FFirmware>,
-    uefi: Option<toml::Value>,
+    uefi: Option<FUefi>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FUefi {
+    image: Option<PathBuf>, // one of image, or code and vars, after merging with --uefi (see `validate`)
+    code: Option<PathBuf>,
+    vars: Option<PathBuf>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -376,6 +454,9 @@ fn apply_file(cfg: &mut Config, f: FileConfig, base: &Path) -> Res<()> {
         cfg.smbios = m.smbios.unwrap_or(cfg.smbios);
         cfg.ps2 = m.ps2.unwrap_or(cfg.ps2);
         cfg.mailbox = m.mailbox.unwrap_or(cfg.mailbox);
+        if let Some(v) = m.on_reset {
+            cfg.on_reset = Some(OnReset::parse(&v).map_err(|e| format!("{who}: machine.on_reset: {e}"))?);
+        }
         if let Some(v) = m.shadow_pool_pages {
             let text = match v {
                 toml::Value::Integer(n) => n.to_string(),
@@ -440,10 +521,11 @@ fn apply_file(cfg: &mut Config, f: FileConfig, base: &Path) -> Res<()> {
                 if methods == 0 { "none" } else { "more" }
             ));
         }
-        if b.uefi.is_some() {
-            return Err(format!(
-                "{who}: [boot.uefi]: UEFI boot is planned (M3) and not built yet"
-            ));
+        if let Some(u) = b.uefi {
+            cfg.uefi_table = true;
+            cfg.uefi_image = u.image.map(|p| rel(base, &p));
+            cfg.uefi_code = u.code.map(|p| rel(base, &p));
+            cfg.uefi_vars = u.vars.map(|p| rel(base, &p));
         }
         if let Some(k) = b.kernel {
             cfg.kernel_table = true;
@@ -646,6 +728,14 @@ fn apply_flags(
     if on("firmware", &["boot.firmware.image"]) {
         cfg.firmware = cli.firmware.clone();
     }
+    // --uefi names the whole firmware: it replaces what the file's table gave.
+    if on("uefi", &["boot.uefi.image", "boot.uefi.code", "boot.uefi.vars"]) {
+        let (first, vars) = cli.uefi.clone().unwrap();
+        match vars {
+            None => (cfg.uefi_image, cfg.uefi_code, cfg.uefi_vars) = (Some(first), None, None),
+            Some(vars) => (cfg.uefi_image, cfg.uefi_code, cfg.uefi_vars) = (None, Some(first), Some(vars)),
+        }
+    }
     if on("initrd", &["boot.kernel.initrd"]) {
         cfg.initrd = cli.initrd.clone();
     }
@@ -766,7 +856,7 @@ fn apply_flags(
 
 /// Every setting name `--set` accepts besides the per-device `disk.ID.*` and `nic.ID.*` (`set` has a handler for each; a test
 /// walks this table, and `apply_flags` asserts each name it claims is here or is a device key).
-const KEYS: [&str; 47] = [
+const KEYS: [&str; 51] = [
     "machine.ram",
     "machine.vcpus",
     "machine.transport",
@@ -778,6 +868,7 @@ const KEYS: [&str; 47] = [
     "machine.smbios",
     "machine.ps2",
     "machine.mailbox",
+    "machine.on_reset",
     "machine.shadow_pool_pages",
     "machine.shared_code_mib",
     "serial.output",
@@ -793,6 +884,9 @@ const KEYS: [&str; 47] = [
     "boot.kernel.cmdline",
     "boot.firmware.image",
     "boot.firmware.start",
+    "boot.uefi.image",
+    "boot.uefi.code",
+    "boot.uefi.vars",
     "debug.check_reuse",
     "debug.pool",
     "debug.pci_testdev",
@@ -943,6 +1037,7 @@ fn set(cfg: &mut Config, arg: &str, seen: &mut BTreeSet<String>) -> Res<()> {
         "machine.smbios" => cfg.smbios = boolish(text).map_err(err)?,
         "machine.ps2" => cfg.ps2 = boolish(text).map_err(err)?,
         "machine.mailbox" => cfg.mailbox = boolish(text).map_err(err)?,
+        "machine.on_reset" => cfg.on_reset = Some(OnReset::parse(text).map_err(err)?),
         "machine.shadow_pool_pages" => cfg.shadow_pool_pages = Some(natemu::execution::parse_shadow_pool_pages(text).map_err(err)?),
         "machine.shared_code_mib" => cfg.shared_code_mib = Some(natemu::execution::parse_shared_code_mib(text).map_err(err)?),
         "serial.output" => cfg.serial_output = (text != "stdout").then(path),
@@ -965,6 +1060,9 @@ fn set(cfg: &mut Config, arg: &str, seen: &mut BTreeSet<String>) -> Res<()> {
         "boot.firmware.start" => {
             cfg.firmware_start = natemu::boot::firmware::Start::parse(text).map_err(err)?
         }
+        "boot.uefi.image" => cfg.uefi_image = Some(path()),
+        "boot.uefi.code" => cfg.uefi_code = Some(path()),
+        "boot.uefi.vars" => cfg.uefi_vars = Some(path()),
         "debug.check_reuse" => cfg.check_reuse = boolish(text).map_err(err)?,
         "debug.pool" => cfg.pool = boolish(text).map_err(err)?,
         "debug.pci_testdev" => cfg.pci_testdev = boolish(text).map_err(err)?,
@@ -1026,24 +1124,45 @@ pub fn validate(cfg: &Config) -> Res<()> {
             "{who}: [boot.firmware] needs image (or pass --firmware FILE)"
         ));
     }
-    if cfg.kernel.is_some() && cfg.firmware.is_some() {
+    // A UEFI boot's firmware: one file, or the pair.
+    let uefi = cfg.uefi_asked();
+    if uefi && cfg.uefi().is_none() {
+        return Err(match (&cfg.uefi_image, &cfg.uefi_code, &cfg.uefi_vars) {
+            (None, None, None) => format!(
+                "{who}: [boot.uefi] needs the firmware: image (one file, OVMF.fd), or code and vars (OVMF_CODE.fd and OVMF_VARS.fd); or pass --uefi FILE[,VARS]"
+            ),
+            (Some(_), ..) => format!(
+                "{who}: boot.uefi: image is the whole firmware in one file; give it, or code and vars, not both"
+            ),
+            (None, Some(_), None) => format!(
+                "{who}: boot.uefi: code needs vars, the firmware's variables file (OVMF_VARS.fd); a single file that holds both is image"
+            ),
+            (None, None, Some(_)) | (None, Some(_), Some(_)) => {
+                format!("{who}: boot.uefi: vars needs code, the firmware's code file (OVMF_CODE.fd)")
+            }
+        });
+    }
+    let methods = usize::from(cfg.kernel.is_some()) + usize::from(cfg.firmware.is_some()) + usize::from(uefi);
+    if methods > 1 {
         return Err(format!(
-            "{who}: two boot methods: a kernel and a firmware image (--kernel or [boot.kernel], --firmware or [boot.firmware])"
+            "{who}: two boot methods: give one of a kernel (--kernel or [boot.kernel]), UEFI firmware (--uefi or [boot.uefi]) and a firmware image (--firmware or [boot.firmware])"
         ));
     }
-    if cfg.kernel.is_none() && cfg.firmware.is_none() {
+    if methods == 0 {
         return Err(format!(
-            "{who}: no boot method: --kernel FILE, or [boot.kernel] in a --config file (or a firmware image: --firmware FILE)"
+            "{who}: no boot method: --kernel FILE or --uefi FILE, or [boot.kernel] or [boot.uefi] in a --config file (or a firmware image: --firmware FILE)"
         ));
     }
     if cfg.firmware.is_none() && cfg.firmware_start != natemu::boot::firmware::Start::Reset {
         return Err(format!("{who}: boot.firmware.start without a firmware image (--firmware FILE or [boot.firmware] image)"));
     }
     // A firmware boot loads no initrd or command line, and finds its virtio devices on PCI only (UEFI plan P2).
-    if cfg.firmware.is_some() && (cfg.initrd.is_some() || !cfg.cmdline.is_empty()) {
-        return Err(format!("{who}: a firmware boot takes no initrd or kernel command line"));
+    let firmware = cfg.firmware.is_some() || uefi;
+    let boot = if uefi { "UEFI" } else { "firmware" };
+    if firmware && (cfg.initrd.is_some() || !cfg.cmdline.is_empty()) {
+        return Err(format!("{who}: a {boot} boot takes no initrd or kernel command line"));
     }
-    if cfg.firmware.is_some() {
+    if firmware {
         use natemu::linux::Transport::Mmio;
         let t = cfg.transports;
         for (what, key, on_mmio) in [
@@ -1054,10 +1173,14 @@ pub fn validate(cfg: &Config) -> Res<()> {
         ] {
             if on_mmio {
                 return Err(format!(
-                    "{who}: a firmware boot finds virtio devices on PCI only (OVMF does not look for virtio-mmio devices), and the {what} is on mmio: set machine.transport = \"pci\" (or machine.transport.{key})"
+                    "{who}: a {boot} boot finds virtio devices on PCI only (OVMF does not look for virtio-mmio devices), and the {what} is on mmio: set machine.transport = \"pci\" (or machine.transport.{key})"
                 ));
             }
         }
+    }
+    // `machine.on_reset = "restart"` where a restart cannot keep what the run made.
+    if cfg.on_reset == Some(OnReset::Restart) {
+        cfg.restarts().map_err(|e| format!("{who}: machine.on_reset = \"restart\": {e}"))?;
     }
     // [display]'s values, whether or not the device is on: the framebuffer's size and the preferred mode.
     cfg.display.check().map_err(|e| format!("{who}: {e}"))?;
@@ -1207,6 +1330,21 @@ pub fn load(cli: &Cli) -> Res<Config> {
     apply_flags(&mut cfg, cli, &cli.given.cmd, true, &mut seen)?;
     for arg in &cli.set {
         set(&mut cfg, arg, &mut seen)?;
+    }
+    // A UEFI boot without a file: PCI for every device kind the command line gave no transport (the firmware finds
+    // virtio devices nowhere else; with a file the default is PCI already).
+    if file.is_none() && cfg.uefi_asked() {
+        let all = seen.contains("machine.transport");
+        for (key, slot) in [
+            ("machine.transport.disk", &mut cfg.transports.disk),
+            ("machine.transport.nic", &mut cfg.transports.net),
+            ("machine.transport.rng", &mut cfg.transports.rng),
+            ("machine.transport.console", &mut cfg.transports.console),
+        ] {
+            if !all && !seen.contains(key) {
+                *slot = Transport::Pci;
+            }
+        }
     }
     validate(&cfg)?;
     Ok(cfg)

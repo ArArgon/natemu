@@ -820,10 +820,7 @@ fn boot_method_rules() {
     .1);
     assert!(e.contains("found more"), "{e}");
     let e = err(load_file(&format!("{eng}[boot.uefi]\nfirmware = \"x\"\n"), &[]).1);
-    assert!(
-        e.contains("UEFI boot is planned (M3) and not built yet"),
-        "{e}"
-    );
+    assert!(e.contains("boot.uefi.firmware: unknown field") && e.contains("image") && e.contains("vars"), "{e}");
     // No [boot] at all and no --kernel: no boot method; --kernel supplies one.
     assert!(err(load_file(eng, &[]).1).contains("no boot method"));
     assert_eq!(
@@ -1611,4 +1608,138 @@ fn display_keys() {
     assert!(e.contains("--set display.depth: unknown key"), "{e}");
     // A firmware boot takes the display (UEFI plan P2: its board has the PCI bus).
     assert!(load_args(&["--fexc", "f", "--firmware", "fw", "--set", "display.device=bochs"]).unwrap().display_on);
+}
+
+/// The UEFI boot: `[boot.uefi]` and `--uefi` name the firmware as one file or as the code and variables pair (paths
+/// from the file's folder); the refusals (half a pair, both shapes, two boot methods, an initrd or command line).
+#[test]
+fn uefi_boot() {
+    let _env = lock();
+    let eng = "[engine]\nfexc = \"f\"\n";
+    // One file.
+    let c = load_args(&["--fexc", "f", "--uefi", "OVMF.fd"]).unwrap();
+    assert_eq!(c.uefi(), Some(Uefi::Image(Path::new("OVMF.fd"))));
+    assert_eq!((&c.kernel, &c.firmware, c.firmware_start), (&None, &None, natemu::boot::firmware::Start::Reset));
+    let (d, c) = load_file(&format!("{eng}[boot.uefi]\nimage = \"fw/OVMF.fd\"\n"), &[]);
+    assert_eq!(c.unwrap().uefi(), Some(Uefi::Image(&d.join("fw/OVMF.fd"))));
+    // The pair.
+    let c = load_args(&["--fexc", "f", "--uefi", "OVMF_CODE.fd,my/OVMF_VARS.fd"]).unwrap();
+    assert_eq!(c.uefi(), Some(Uefi::Pair { code: Path::new("OVMF_CODE.fd"), vars: Path::new("my/OVMF_VARS.fd") }));
+    let (d, c) = load_file(&format!("{eng}[boot.uefi]\ncode = \"OVMF_CODE.fd\"\nvars = \"/abs/OVMF_VARS.fd\"\n"), &[]);
+    assert_eq!(c.unwrap().uefi(), Some(Uefi::Pair { code: &d.join("OVMF_CODE.fd"), vars: Path::new("/abs/OVMF_VARS.fd") }));
+    // --uefi names the whole firmware: it replaces the file's, in either shape; --set changes one key.
+    let pair = format!("{eng}[boot.uefi]\ncode = \"c\"\nvars = \"v\"\n");
+    assert_eq!(load_file(&pair, &["--uefi", "x.fd"]).1.unwrap().uefi(), Some(Uefi::Image(Path::new("x.fd"))));
+    let one = format!("{eng}[boot.uefi]\nimage = \"i\"\n");
+    assert_eq!(
+        load_file(&one, &["--uefi", "c2,v2"]).1.unwrap().uefi(),
+        Some(Uefi::Pair { code: Path::new("c2"), vars: Path::new("v2") })
+    );
+    let (d, c) = load_file(&pair, &["--set", "boot.uefi.vars=mine.fd"]);
+    assert_eq!(c.unwrap().uefi(), Some(Uefi::Pair { code: &d.join("c"), vars: Path::new("mine.fd") }));
+    // An empty table takes the firmware from --uefi or --set; without either it is refused.
+    let table = format!("{eng}[boot.uefi]\n");
+    assert_eq!(load_file(&table, &["--uefi", "x"]).1.unwrap().uefi(), Some(Uefi::Image(Path::new("x"))));
+    assert_eq!(load_file(&table, &["--set", "boot.uefi.image=y"]).1.unwrap().uefi(), Some(Uefi::Image(Path::new("y"))));
+    let e = err(load_file(&table, &[]).1);
+    assert!(e.contains("[boot.uefi] needs the firmware: image") && e.contains("--uefi FILE[,VARS]"), "{e}");
+    // Half a pair, and both shapes at once.
+    let e = err(load_file(&format!("{eng}[boot.uefi]\ncode = \"c\"\n"), &[]).1);
+    assert!(e.contains("boot.uefi: code needs vars"), "{e}");
+    let e = err(load_file(&format!("{eng}[boot.uefi]\nvars = \"v\"\n"), &[]).1);
+    assert!(e.contains("boot.uefi: vars needs code"), "{e}");
+    let e = err(load_file(&pair, &["--set", "boot.uefi.image=i"]).1);
+    assert!(e.contains("give it, or code and vars, not both"), "{e}");
+    let e = err(load_file(&format!("{eng}[boot.uefi]\nimage = \"i\"\nvars = \"v\"\n"), &[]).1);
+    assert!(e.contains("not both"), "{e}");
+    // The flag's spellings.
+    for bad in ["", ",v", "c,", "a,b,c"] {
+        assert!(err(load_args(&["--fexc", "f", "--uefi", bad])).contains("FILE, or CODE,VARS"), "{bad:?}");
+    }
+    // The flag and --set of one key: set twice.
+    assert!(err(load_args(&["--fexc", "f", "--uefi", "a", "--set", "boot.uefi.image=b"])).contains("set twice"));
+    // Two boot methods: clap's conflicts, and through the file.
+    for other in [["--kernel", "k"], ["--firmware", "fw"], ["--cmdline", "x"], ["--initrd", "i"]] {
+        assert!(err(load_args(&[&["--fexc", "f", "--uefi", "a"][..], &other[..]].concat())).contains("cannot be used with"));
+    }
+    assert!(err(load_file(MIN, &["--uefi", "a"]).1).contains("two boot methods"));
+    assert!(err(load_file(&one, &["--kernel", "k"]).1).contains("two boot methods"));
+    assert!(err(load_file(&one, &["--firmware", "fw"]).1).contains("two boot methods"));
+    assert!(err(load_file(&format!("{one}[boot.firmware]\nimage = \"f\"\n"), &[]).1).contains("found more"));
+    let e = err(load_args(&["--fexc", "f", "--uefi", "a", "--set", "boot.kernel.cmdline=x"]));
+    assert!(e.contains("a UEFI boot takes no initrd or kernel command line"), "{e}");
+    let e = err(load_args(&["--fexc", "f", "--uefi", "a", "--set", "boot.firmware.start=flat32"]));
+    assert!(e.contains("boot.firmware.start without a firmware image"), "{e}");
+    // The library's launch: nothing of a kernel boot.
+    let c = load_args(&["--fexc", "f", "--uefi", "a", "--disk", "d.raw"]).unwrap();
+    let boot = to_boot(&c, "rt".into(), vec![], None).unwrap();
+    assert_eq!((boot.disks.len(), boot.disks[0].transport, boot.cmdline.as_str()), (1, Pci, ""));
+}
+
+/// A UEFI boot's virtio devices are on PCI unless the launch says otherwise: without a configuration file too, where a
+/// kernel boot's default stays MMIO. A transport on MMIO that was asked for is refused only for a device that exists.
+#[test]
+fn uefi_boot_defaults_to_pci() {
+    let _env = lock();
+    let all = |t| Transports::all(t);
+    assert_eq!(load_old(&[]).unwrap().transports, all(Mmio));
+    assert_eq!(load_args(&["--fexc", "f", "--firmware", "fw"]).unwrap().transports, all(Mmio)); // the development option: as before
+    let uefi = |extra: &[&str]| load_args(&[&["--fexc", "f", "--uefi", "OVMF.fd"][..], extra].concat());
+    assert_eq!(uefi(&[]).unwrap().transports, all(Pci));
+    assert_eq!(uefi(&["--disk", "d.raw", "--net", "--rng"]).unwrap().transports, all(Pci));
+    assert_eq!(load_args(&["--fexc", "f", "--set", "boot.uefi.image=OVMF.fd"]).unwrap().transports, all(Pci));
+    // What the command line gave stays: the whole transport, or one kind's (the others take the UEFI default).
+    assert_eq!(uefi(&["--virtio-transport", "mmio"]).unwrap().transports, all(Mmio));
+    assert_eq!(uefi(&["--set", "machine.transport=mmio"]).unwrap().transports, all(Mmio));
+    assert_eq!(
+        uefi(&["--set", "machine.transport.rng=mmio"]).unwrap().transports,
+        Transports { rng: Mmio, ..all(Pci) }
+    );
+    let e = err(uefi(&["--virtio-transport", "mmio", "--disk", "d.raw"]));
+    assert!(e.contains("a UEFI boot finds virtio devices on PCI only") && e.contains("the disk is on mmio"), "{e}");
+    let e = err(uefi(&["--set", "machine.transport.rng=mmio", "--rng"]));
+    assert!(e.contains("the rng is on mmio") && e.contains("machine.transport.rng"), "{e}");
+    // With a file the default is PCI already, and the file's word stays.
+    let eng = "[engine]\nfexc = \"f\"\n[boot.uefi]\nimage = \"i\"\n";
+    assert_eq!(load_file(eng, &[]).1.unwrap().transports, all(Pci));
+    let e = err(load_file(&format!("[machine]\ntransport = {{ disk = \"mmio\" }}\n{eng}[[disk]]\nid = \"d\"\npath = \"d.raw\"\n"), &[]).1);
+    assert!(e.contains("the disk is on mmio"), "{e}");
+}
+
+/// `machine.on_reset`: a guest reset starts the machine again in a UEFI boot and ends the run in a kernel boot or a
+/// `--firmware` boot, unless the launch says otherwise; a snapshot disk, a profile or a timing log makes a reset end the run, and
+/// asking for a restart with one is refused.
+#[test]
+fn on_reset() {
+    let _env = lock();
+    let restarts = |args: &[&str]| load_args(&[&["--fexc", "f"][..], args].concat()).map(|c| c.restarts());
+    assert_eq!(restarts(&["--kernel", "k"]), Ok(Ok(false)));
+    assert_eq!(restarts(&["--firmware", "fw"]), Ok(Ok(false)));
+    assert_eq!(restarts(&["--uefi", "OVMF.fd"]), Ok(Ok(true)));
+    assert_eq!(restarts(&["--uefi", "OVMF.fd", "--set", "machine.on_reset=exit"]), Ok(Ok(false)));
+    assert_eq!(restarts(&["--kernel", "k", "--set", "machine.on_reset=restart"]), Ok(Ok(true)));
+    assert_eq!(restarts(&["--firmware", "fw", "--set", "machine.on_reset=restart"]), Ok(Ok(true)));
+    let e = restarts(&["--kernel", "k", "--set", "machine.on_reset=reboot"]).unwrap_err();
+    assert!(e.contains("--set machine.on_reset: bad value \"reboot\": restart or exit"), "{e}");
+    // The file's key.
+    let eng = "[engine]\nfexc = \"f\"\n[boot.uefi]\nimage = \"i\"\n";
+    assert_eq!(load_file(&format!("[machine]\non_reset = \"exit\"\n{eng}"), &[]).1.unwrap().restarts(), Ok(false));
+    assert_eq!(load_file(&format!("[machine]\non_reset = \"restart\"\n{MIN}"), &[]).1.unwrap().restarts(), Ok(true));
+    let e = err(load_file(&format!("[machine]\non_reset = \"never\"\n{eng}"), &[]).1);
+    assert!(e.contains("machine.on_reset: bad value \"never\": restart or exit"), "{e}");
+    // A snapshot disk: by default the reset ends the run (the reason is for the message); asked for, a refusal.
+    let snap = ["--uefi", "OVMF.fd", "--disk", "d.raw", "--set", "disk.disk0.snapshot=true"];
+    let why = restarts(&snap).unwrap().unwrap_err();
+    assert!(why.contains("disk \"disk0\" is a snapshot disk"), "{why}");
+    let e = restarts(&[&snap[..], &["--set", "machine.on_reset=restart"]].concat()).unwrap_err();
+    assert!(e.contains("machine.on_reset = \"restart\": disk \"disk0\" is a snapshot disk"), "{e}");
+    assert_eq!(restarts(&[&snap[..], &["--set", "machine.on_reset=exit"]].concat()), Ok(Ok(false)));
+    // A profile likewise.
+    let why = restarts(&["--uefi", "OVMF.fd", "--profile", "p"]).unwrap().unwrap_err();
+    assert!(why.contains("a profile"), "{why}");
+    assert!(restarts(&["--uefi", "OVMF.fd", "--profile", "p", "--set", "machine.on_reset=restart"]).is_err());
+    let d = dir();
+    let log = d.join("perf.log");
+    let why = restarts(&["--uefi", "OVMF.fd", "--perf-log", log.to_str().unwrap()]).unwrap().unwrap_err();
+    assert!(why.contains("a timing log"), "{why}");
 }

@@ -32,9 +32,15 @@ fn install_on(devices: &mut Devices, sink: impl Write + Send + 'static) -> crate
     devices.register_ports(PORT.into(), 1, Arc::new(Mutex::new(DebugCon { sink })))
 }
 
-/// Puts the device on `devices` at [`PORT`], its bytes going to the file `path` (created, or emptied).
-pub(crate) fn install(devices: &mut Devices, path: &Path) -> crate::Result<()> {
-    let file = std::fs::File::create(path)
+/// Puts the device on `devices` at [`PORT`], its bytes going to the file `path`: created, or emptied; with `append`
+/// (a machine started again, [`crate::linux::Boot::restarted`]) kept and added to.
+pub(crate) fn install(devices: &mut Devices, path: &Path, append: bool) -> crate::Result<()> {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(!append)
+        .append(append)
+        .open(path)
         .map_err(|e| format!("debug.debugcon: {}: {e}", path.display()))?;
     install_on(devices, file)
 }
@@ -61,13 +67,18 @@ mod tests {
         let path = dir.join("debug.log");
         std::fs::write(&path, "old").unwrap();
         let mut devices = Devices::new(1 << 30);
-        install(&mut devices, &path).unwrap();
+        install(&mut devices, &path, false).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"");
         for (i, b) in b"SecCoreStartupWithStack\r\n".iter().enumerate() {
             assert_eq!(devices.port(0, PORT, 1, Some((*b).into())), Ok(0));
             assert_eq!(std::fs::read(&path).unwrap().len(), i + 1);
         }
         assert_eq!(std::fs::read(&path).unwrap(), b"SecCoreStartupWithStack\r\n");
+        // A machine started again (`append`) keeps the first start's bytes and adds its own.
+        let mut again = Devices::new(1 << 30);
+        install(&mut again, &path, true).unwrap();
+        assert_eq!(again.port(0, PORT, 1, Some(b'S'.into())), Ok(0));
+        assert_eq!(std::fs::read(&path).unwrap(), b"SecCoreStartupWithStack\r\nS");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -75,7 +86,7 @@ mod tests {
     #[test]
     fn an_unwritable_path_is_refused() {
         let mut devices = Devices::new(1 << 30);
-        let e = install(&mut devices, Path::new("/nonexistent-dir/debug.log")).unwrap_err();
+        let e = install(&mut devices, Path::new("/nonexistent-dir/debug.log"), false).unwrap_err();
         assert!(e.starts_with("debug.debugcon: /nonexistent-dir/debug.log: "), "{e}");
     }
 }

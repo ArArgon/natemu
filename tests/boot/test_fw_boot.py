@@ -52,3 +52,19 @@ def test_the_guest_checks_pass_and_each_wrong_value_fails():
     assert any('vda' in d for d in fw.judge_guest(dict(f, disk='missing'), 'natemu', 4))
     assert any('ACPI' in d for d in fw.judge_guest(dict(f, acpi='0'), 'natemu', 4))
     assert fw.judge_guest({}, 'natemu', 4)
+
+
+REBOOT = ('[    0.000000] Linux version 6.12 (a)\nlogin: \n[    0.000000] Linux version 6.12 (a)\nlogin: \n')
+RESTARTED = 'natemu: cpu: x\n' + fw.RESTARTING + '\nnatemu: Power(1)\n'
+
+
+def test_a_reboot_passes_and_each_missing_piece_fails():
+    f = {'wrote': fw.REBOOT_MARK, 'again': fw.REBOOT_MARK}
+    assert fw.judge_reboot(REBOOT, f, 0, False, RESTARTED) == []
+    assert any('starts the machine again' in d for d in fw.judge_reboot(REBOOT, f, 0, False, 'natemu: Power(1)\n'))
+    assert any('starts the machine again' in d for d in fw.judge_reboot(REBOOT, f, 0, False, RESTARTED + fw.RESTARTING + '\n'))
+    assert any('1 kernel lines' in d for d in fw.judge_reboot(REBOOT.split('login', 1)[0], f, 0, False, RESTARTED))
+    assert any('read after the restart None' in d for d in fw.judge_reboot(REBOOT, {'wrote': fw.REBOOT_MARK}, 0, False, RESTARTED))
+    assert any('read after' in d for d in fw.judge_reboot(REBOOT, dict(f, again='cat: /root/reboot-mark: No such file'), 0, False, RESTARTED))
+    assert any('exit status 2' in d for d in fw.judge_reboot(REBOOT, f, 2, False, RESTARTED))
+    assert any('still running' in d for d in fw.judge_reboot(REBOOT, f, None, True, RESTARTED))

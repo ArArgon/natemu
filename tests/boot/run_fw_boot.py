@@ -3,9 +3,10 @@
 
     tests/boot/run_fw_boot.py --image cloud|installer --backend qemu --out DIR
     tests/boot/run_fw_boot.py --image cloud|installer --backend natemu --fexc FEXC --stub NATEMU --runtime RUNTIME
-                              [--vcpus N] --out DIR
+                              [--vcpus N] [--reboot] --out DIR
 
-The firmware is the stock OVMF.fd (NATEMU_INPUT_OVMF, tests/boot/built_inputs.py, variables in RAM). The disk is a virtio-blk
+The firmware is OVMF.fd, variables in RAM (tests/boot/built_inputs.py): QEMU's the stock build (NATEMU_INPUT_OVMF), natemu's
+the build with natemu's APIC rate (NATEMU_INPUT_OVMF_24MHZ, the image natemu is tested with). The disk is a virtio-blk
 disk, the only boot device (no CD-ROM device: natemu has none), with 2 GiB and no network:
 - cloud: a copy of the Debian 13 nocloud image (NATEMU_INPUT_DEBIAN_CLOUD, the io5 inputs' folder; its ESP holds shim and GRUB at
   \\EFI\\BOOT\\BOOTX64.EFI). Pass: GRUB writes its menu or its "Loading Linux" lines on COM1, the kernel starts, and Linux
@@ -18,8 +19,11 @@ disk, the only boot device (no CD-ROM device: natemu has none), with 2 GiB and n
   its media on that disk (U10) is recorded in DIR/media.txt, not judged: the run goes on for `--settle` seconds after the first
   kernel line and keeps what the installer printed.
 Backends: qemu, the pinned QEMU 11.1.2 (NATEMU_QEMU_SYSTEM) under TCG, machine `pc`, -bios OVMF.fd, the control for what a real
-firmware does on the same inputs; natemu, the firmware boot (`[boot.firmware]`, a config file written to DIR) with the same disk
+firmware does on the same inputs; natemu, the UEFI boot (`[boot.uefi]`, a config file written to DIR) with the same disk
 as a virtio-PCI disk.
+`--reboot` (cloud, natemu; stage 3 of the plan): after the guest checks the guest writes a file, syncs and runs `reboot`.
+natemu must start the machine again in the same process (its default in a UEFI boot), the firmware, GRUB and Linux come up a
+second time to the login prompt, the file is still on the disk, and `poweroff` there ends natemu with status 0.
 Writes DIR/results.json (one result per run), DIR/serial.log (COM1 as the guest wrote it), DIR/transcript.txt (what the run
 sent and when), DIR/media.txt (the installer's, below)."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
@@ -179,10 +183,44 @@ def natemu_cmd(args, ovmf: pathlib.Path, disk: pathlib.Path, readonly: bool, wor
     cfg = [f'[machine]\nram = "{RAM_MIB}M"\nvcpus = {args.vcpus}\ntransport = {{ disk = "pci" }}\n',
            '[serial]\noutput = "stdout"\nstdin = true\n',
            f'[engine]\nfexc = "{args.fexc}"\nruntime = "{args.runtime}"\n' + (f'compile_cache = "{cache}"\n' if cache else ''),
-           f'[boot.firmware]\nimage = "{ovmf}"\n',
+           f'[boot.uefi]\nimage = "{ovmf}"\n',
            f'[[disk]]\nid = "root"\npath = "{disk}"\n' + ('readonly = true\n' if readonly else '')]
     (work / 'natemu.toml').write_text('\n'.join(cfg))
     return [args.stub, '--config', work / 'natemu.toml']
+
+
+REBOOT_MARK = 'kept-across-the-restart'
+RESTARTING = 'natemu: the guest reset the machine: starting it again (1)'
+
+
+def reboot_and_check(s: Session, args, end: float) -> None:
+    """`--reboot`: a file onto the disk, `reboot`, the second boot to its login prompt, the file read back, `poweroff`."""
+    s.send(f'echo {REBOOT_MARK} > /root/reboot-mark; sync; echo FWCHK wrote=$(cat /root/reboot-mark); reboot\r', 0.5)
+    s.mark('reboot sent')
+    if not s.expect(KERNEL_RE, max(1, end - time.time())): s.mark('no second kernel line'); return
+    s.mark('second kernel line seen')
+    if not s.expect(args.login_marker, max(1, end - time.time())): s.mark('no second login prompt'); return
+    s.send('root\r', 1.0)
+    if not s.expect(r'Password: ', 60): s.mark('no Password: prompt after the reboot'); return
+    s.send(fwboot.CREDENTIALS['passwd.plaintext-password.root'] + '\r', 1.0)
+    if not s.expect(r'[#$] $', 120): s.mark('no shell prompt after the reboot'); return
+    s.send('echo FWCHK again=$(cat /root/reboot-mark); echo FWCHK-AGAIN-$((40+2)); poweroff\r', 0.5)
+    s.expect(r'FWCHK-AGAIN-42', 120)
+    end = time.time() + 120
+    while s.p.poll() is None and time.time() < end: s.pump(1.0)       # the power-off ends natemu by itself
+    s.mark(f'after poweroff: natemu {"still runs" if s.p.poll() is None else f"exited {s.p.returncode}"}')
+
+
+def judge_reboot(text: str, fields: dict, rc, killed: bool, stderr: str) -> list:
+    """`--reboot`'s differences from the pass: one restart said on standard error, two boots on COM1, the file written before
+    the reboot read after it, and natemu's own exit with status 0 at the power-off."""
+    d = []
+    if stderr.count(RESTARTING) != 1: d.append(f'natemu did not say once that it starts the machine again ({RESTARTING!r})')
+    if (n := len(re.findall(KERNEL_RE, text))) != 2: d.append(f'{n} kernel lines on COM1, expected 2: one per start')
+    if (fields.get('wrote'), fields.get('again')) != (REBOOT_MARK, REBOOT_MARK):
+        d.append(f"the file written before the reboot: wrote {fields.get('wrote')!r}, read after the restart {fields.get('again')!r}")
+    if killed or rc != 0: d.append(f'natemu after `poweroff`: {"still running (stopped by the runner)" if killed else f"exit status {rc}"}, expected status 0')
+    return d
 
 
 def drive_installer(s: Session, args) -> None:
@@ -229,11 +267,13 @@ def main():
     ap.add_argument('--timeout', type=int, default=420, help='seconds for the whole run')
     ap.add_argument('--grub-timeout', type=int, default=420, help='installer: seconds to GRUB\'s menu')
     ap.add_argument('--settle', type=int, default=300, help='installer: seconds the run goes on after the kernel\'s first line')
+    ap.add_argument('--reboot', action='store_true', help='cloud, natemu: reboot the guest and check the second boot (see the module doc)')
     ap.add_argument('--out', type=pathlib.Path, required=True)
     args = ap.parse_args()
+    if args.reboot and (args.image, args.backend) != ('cloud', 'natemu'): raise SystemExit('--reboot goes with --image cloud --backend natemu')
     if args.backend == 'natemu' and not (args.fexc and args.stub and args.runtime): raise SystemExit('--backend natemu needs --fexc, --stub and --runtime')
     work = args.out; work.mkdir(parents=True, exist_ok=True)
-    ovmf = pathlib.Path(os.environ['NATEMU_INPUT_OVMF']) / 'OVMF.fd'
+    ovmf = pathlib.Path(os.environ['NATEMU_INPUT_OVMF_24MHZ' if args.backend == 'natemu' else 'NATEMU_INPUT_OVMF']) / 'OVMF.fd'
     if args.image == 'cloud':
         import io_common
         disk = work / 'disk.raw'
@@ -257,6 +297,7 @@ def main():
                 got = s.expect(args.login_marker, max(1, end - time.time()))
                 s.mark('login wait ended')
                 if got: guest_checks(s)
+                if got and args.reboot: reboot_and_check(s, args, end)
         else:
             drive_installer(s, args)
             if s.expect(KERNEL_RE, max(1, end - time.time())):
@@ -270,6 +311,7 @@ def main():
     if args.image == 'cloud':
         f = guest_fields(text); (work / 'guest.json').write_text(json.dumps(f, indent=1) + '\n'); print('guest:', f, flush=True)
         if 'login' not in ''.join(diffs): diffs += judge_guest(f, args.expect_vendor or VENDOR[args.backend], args.vcpus)
+        if args.reboot: diffs += judge_reboot(text, f, rc, s.killed, (work / 'stderr.log').read_text(errors='replace'))
     lines = [l for l in (work / 'stderr.log').read_text(errors='replace').splitlines() if l.strip() and 'is deprecated' not in l]
     if diffs and not s.killed:       # the VM ended by itself: its own words come first (natemu's refusal, QEMU's error)
         diffs.insert(0, f'the VM exited with status {rc}: ' + ' | '.join(lines[-4:])[:700])
@@ -280,7 +322,7 @@ def main():
         tail = '\n'.join(l for l in text.splitlines() if l.strip())[-6000:]
         (work / 'media.txt').write_text(f'media-found-words: {sorted(set(found))}\nmedia-missing-words: {sorted(set(missing))}\n--- COM1 tail\n{tail}\n')
         print(f'installer media: found-words {sorted(set(found))} missing-words {sorted(set(missing))}', flush=True)
-    name = f'fw-{"debian" if args.image == "cloud" else "installer"}-{args.backend}' + (f'-{args.vcpus}' if args.image == 'cloud' else '')
+    name = f'fw-{"debian" if args.image == "cloud" else "installer"}{"-reboot" if args.reboot else ""}-{args.backend}' + (f'-{args.vcpus}' if args.image == 'cloud' else '')
     print(f"{name}: {'pass' if not diffs else 'FAIL ' + '; '.join(diffs)}", flush=True)
     (work / 'results.json').write_text(json.dumps({'results': [{'name': name, 'outcome': 'fail' if diffs else 'match', 'diffs': diffs}]}, indent=1) + '\n')
     return 1 if diffs else 0

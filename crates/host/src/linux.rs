@@ -575,6 +575,10 @@ pub struct Boot {
     /// Debugging aid (`debug.debugcon`, OVMF plan P1): the debug console at port 402H ([`crate::debugcon`]), its bytes
     /// written to this file as the guest sends them (OVMF's DEBUG builds log there). Any boot kind. Default none.
     pub debugcon: Option<PathBuf>,
+    /// This launch starts a machine again in the same process after its guest reset it (the `natemu` CLI's
+    /// `machine.on_reset = "restart"`): the debug console's file is appended to, not emptied, so it holds every start's
+    /// output (a console's output file is always appended to). Default off.
+    pub restarted: bool,
     /// The pvpanic device at port 505H ([`crate::pvpanic`]), listed in the DSDT as `\_SB.PEVT` (in a firmware boot the
     /// DSDT served through fw_cfg): the guest's PANICKED write ends the run with `Stop::Power(pm::PANIC)`; its CRASH_LOADED
     /// writes are counted in [`Prepared::pvpanic`]. Default off (the `natemu` CLI turns it on, `machine.pvpanic`).
@@ -662,6 +666,7 @@ impl Boot {
             mailbox: true,
             debug_exit: false,
             debugcon: None,
+            restarted: false,
             pvpanic: false,
             smbios: false,
             ps2: false,
@@ -914,7 +919,7 @@ impl Boot {
             None
         };
         if let Some(path) = &self.debugcon {
-            crate::debugcon::install(&mut devices, path)?;
+            crate::debugcon::install(&mut devices, path, self.restarted)?;
         }
         let sampler = sampler(&self.profile, self.vcpus, &backing, &mut devices)?;
         // The PCI memory window: the kernel boot's fixed one, or where the firmware will place BARs (OVMF plan P5), which
@@ -1168,11 +1173,15 @@ impl Canceller {
     pub(crate) fn detached() -> Canceller {
         Canceller(Arc::new(AtomicBool::new(false)))
     }
-    /// SIGINT and SIGTERM cancel the run from now on (a second one exits the process at once with 130): the handler only
-    /// sets a flag, a detached thread acts on it (`cancel` in the performance log). For a process's command-line entry
-    /// (the `natemu` stub, the test driver's `boot-linux`); once per process.
+    /// SIGINT and SIGTERM cancel this run from now on (a second one exits the process at once with 130): the handler
+    /// only sets a flag, a detached thread acts on it (`cancel` in the performance log). For a process's command-line
+    /// entry (the `natemu` stub, the test driver's `boot-linux`). Once per run: a process that starts its machine again
+    /// (a guest reset) calls it for each run, and the signals then cancel the latest one; a signal that came between
+    /// two runs cancels the next at this call.
     pub fn on_signals(self) {
         static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+        /// The run the signals cancel: the latest call's.
+        static TARGET: Mutex<Option<Canceller>> = Mutex::new(None);
         extern "C" fn interrupted(_: i32) {
             unsafe extern "C" {
                 fn _exit(status: i32) -> !;
@@ -1187,6 +1196,15 @@ impl Canceller {
         }
         const SIGINT: i32 = 2;
         const SIGTERM: i32 = 15;
+        let target = || TARGET.lock().unwrap_or_else(|e| e.into_inner());
+        if target().replace(self.clone()).is_some() {
+            // A later run: the handlers and the thread are there. It cancels whichever run is the target when it wakes;
+            // if it already woke, this run is cancelled here.
+            if INTERRUPTED.load(SeqCst) {
+                self.cancel();
+            }
+            return;
+        }
         unsafe {
             signal(SIGINT, interrupted);
             signal(SIGTERM, interrupted);
@@ -1196,7 +1214,10 @@ impl Canceller {
                 std::thread::sleep(Duration::from_millis(5));
             }
             crate::perf::mark("cancel");
-            self.cancel();
+            let run = target().clone();
+            if let Some(run) = run {
+                run.cancel();
+            }
         });
     }
 }
