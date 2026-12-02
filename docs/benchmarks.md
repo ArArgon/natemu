@@ -36,7 +36,9 @@ much, is in the commit messages and the pages of the work that moved it.
   dead blocks) moved are natemu 3a45a219 (December 1, 2026, same M4): `build` at 1 vCPU, `hackbench` at 4 vCPUs (the
   mean of two runs), `sqlite` at 1 and 4 vCPUs, `sqlite32` and `startup32`. `mem` at 1 and 4 vCPUs, which cheaper
   shadow page-table installs moved ([shadow fault cost](restructure/shadow-fault-cost.md)), is natemu 56dd2999 (December
-  1, 2026, same M4, the mean of two runs). Every other row is d56894a0, whose cases these changes left level.
+  1, 2026, same M4, the mean of two runs). `mem` at 1 and 4 vCPUs and `build` at 4 vCPUs, which natemu's speculation
+  barriers (on by default since December 2) moved, are natemu c081f2f7 (December 2, 2026, same M4; `mem` at 1 vCPU the
+  mean of two runs). Every other row is d56894a0, whose cases these changes left level.
 - **QEMU:** 11.1.2, `qemu-system-x86_64 -accel tcg,thread=multi`, on the same M4. Its CPU model is matched to the
   features natemu offers, so both guests run the same code paths. QEMU's `-cpu max` was slower on 9 of 10 tests we
   compared, so it is not used. Its numbers are older than natemu's; each table says when they were measured.
@@ -77,13 +79,13 @@ Bench cases `guest-build` to `guest-scimark` (at 4 vCPUs with `TESTKIT_BENCH_VCP
 
 | Program | natemu, 1 vCPU | QEMU, 1 vCPU | speed-up | natemu, 4 vCPUs | QEMU, 4 vCPUs | speed-up |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `build` | 6.380 | 29.34 | 4.6× | 3.096 | 12.35 | 4.0× |
+| `build` | 6.380 | 29.34 | 4.6× | 3.136 | 12.35 | 3.9× |
 | `zstd` | 2.601 | 29.78 | 11.4× | 1.253 | 11.09 | 8.9× |
 | `hackbench` | 10.431 | 16.34 | 1.6× | 3.110 | 5.39 | 1.7× |
 | `locks` | 3.555 | 11.08 | 3.1× | 5.881 | 27.55 | 4.7× |
 | `luajit` | 2.931 | 18.38 | 6.3× | 0.992 | 5.32 | 5.4× |
 | `luajit-interp` | 3.620 | 30.34 | 8.4× | 1.022 | 9.05 | 8.9× |
-| `mem` | 6.479 | 16.64 | 2.6× | 2.097 | 4.99 | 2.4× |
+| `mem` | 7.103 | 16.64 | 2.3× | 2.288 | 4.99 | 2.2× |
 | `cray` | 3.077 | 130.35 | 42.4× | 1.028 | 42.14 | 41.0× |
 | `cray-strict` | 3.329 | 132.40 | 39.8× | 1.026 | not run | |
 | `7zip` | 3.635 | 20.80 | 5.7× | 1.545 | 6.44 | 4.2× |
@@ -199,6 +201,23 @@ The unified code store ([the plan](restructure/kde-desktop-plan.md)) moved these
 64-bit ones because natemu reuses translated 32-bit code across processes and addresses, shares it between processes,
 and walks only current blocks on a page fault ([32-bit reuse](restructure/m2-reuse32-findings.md),
 [sharing](restructure/m2-pic32-findings.md), [page-fault chains](restructure/m2-pfchain-findings.md)).
+
+### Firmware boot of the Debian cloud image (UEFI)
+
+The Debian 13 cloud image booted as a PC boots it: the stock OVMF firmware (edk2-stable202608, its DEBUG build) from the
+reset vector, its boot manager, the image's own shim and GRUB, then Linux and systemd to the login prompt, 2 GiB, the
+serial console only, one virtio disk. The guest's kernel command line is the image's own (no `mitigations=off`): natemu's
+guest runs without PTI, which natemu's speculation barriers make unneeded ([mitigations](#cpu-vulnerability-mitigations)),
+while QEMU's CPU model makes its guest turn PTI on. GRUB waits about 5.4 s at its menu on both. Bench cases
+`fw-boot-natemu` (cold: no translation cache; warm: a cache filled by one untimed boot) and `fw-boot-qemu-modern`
+(QEMU 11.1.2 TCG, machine `pc`, the disk modern-only as natemu's); Apple M4; natemu c081f2f7; December 2, 2026; one boot
+each; seconds from launch:
+
+| | natemu 1 vCPU cold | warm | natemu 4 vCPUs cold | warm | QEMU 1 vCPU | QEMU 4 vCPUs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| boot manager starts the disk (`BdsDxe: loading Boot`) | 0.78 | 0.77 | 0.92 | 0.93 | 0.78 | 0.79 |
+| Linux's first line | 7.42 | 7.38 | 7.53 | 7.54 | 9.70 | 9.86 |
+| login prompt | 17.82 | 17.49 | 15.22 | 15.17 | 38.63 | 25.80 |
 
 ## 32-bit code: FS and GS accesses, and switching modes
 
@@ -393,7 +412,9 @@ The numbers above use `mitigations=off`, except the Paper start and the KDE desk
 command line and turn PTI off with `--speculation-barriers`. Without its speculation barriers natemu reports its virtual
 CPU as affected by Meltdown, so on a default kernel command line Linux turns on page table isolation (PTI). Since
 December 2 the barriers are on by default where the host has FEAT_SB and FEAT_CSV3 (the M4 that measures this page has both);
-the numbers on this page were measured before that, with the barriers off unless the case asked for them. The cloud-image workload above, on the M4 with an earlier natemu build (November 13, 2026):
+the rows the [setup](#setup) dates December 2 are measured with them, every other number before that, with the barriers
+off unless the case asked for them. The barriers cost page-fault-heavy work a few percent (`mem` about 5% at 1
+vCPU, `build` about 3% at 4 vCPUs) and the other cases measured nothing beyond their noise. The cloud-image workload above, on the M4 with an earlier natemu build (November 13, 2026):
 
 | Guest configuration | Time |
 | --- | ---: |
