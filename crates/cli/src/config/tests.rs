@@ -1258,6 +1258,21 @@ fn smbios_key_parses_and_set_turns_it_off() {
     assert!(err(load_old(&["--set", "machine.smbios=maybe"])).contains("--set machine.smbios: bad boolean"));
 }
 
+/// `machine.mailbox`: on by default, off from the file or with `--set machine.mailbox=false`, and the launch follows.
+#[test]
+fn mailbox_key_parses_and_set_turns_it_off() {
+    let _env = lock();
+    let boot = |c: &Config| to_boot(c, "r".into(), Vec::new(), None).unwrap().mailbox;
+    let c = load_old(&[]).unwrap();
+    assert!(c.mailbox && boot(&c));
+    let c = load_old(&["--set", "machine.mailbox=false"]).unwrap();
+    assert!(!c.mailbox && !boot(&c));
+    let (_, c) = load_file(&format!("[machine]\nmailbox = false\n{MIN}"), &[]);
+    let c = c.unwrap();
+    assert!(!c.mailbox && !boot(&c));
+    assert!(err(load_file(&format!("[machine]\nmailbox = \"no\"\n{MIN}"), &[]).1).contains("machine.mailbox"));
+}
+
 /// `machine.ps2`: on by default, off from the file or with `--set machine.ps2=false`, and the launch follows.
 #[test]
 fn ps2_key_parses_and_set_turns_it_off() {

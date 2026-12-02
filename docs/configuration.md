@@ -87,6 +87,7 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | | `pvpanic` | `true` | The pvpanic device (ACPI `QEMU0001`, port 505H): a guest kernel panic ends the run (`natemu: Power(4)`, exit status 2) |
 | | `smbios` | `true` | SMBIOS 3.0 tables naming the machine `natemu` (what `dmidecode` and `/sys/class/dmi/id` show), the entry point at F0000H; a firmware boot or a Multiboot kernel ignores it |
 | | `ps2` | `true` | An 8042 controller with a PS/2 keyboard and mouse (no host input reaches them yet); `false` leaves port 64H a reset-only register |
+| | `mailbox` | `true` | The ACPI wakeup mailbox in the MADT: the other processors wait on it and the OS starts each by writing it, with no 16-bit code; `false` leaves it out, and each processor waits for INIT and a start-up IPI, as on a PC (Linux 5.19 and earlier ignore the mailbox and do that anyway) |
 | | `shadow_pool_pages` | `16384` | The most 4 KiB page-table pages each processor may use to map the guest's memory ([below](#page-tables-for-guest-memory)) |
 | | `shared_code_mib` | an eighth of the guest's RAM, less on a Mac with little memory to spare | Room set aside for translated code all processors will share, in MiB, rounded up to whole 126 MiB parts (at most 16); nothing uses it yet ([below](#shared-code)) |
 | `[serial]` | `output` | standard output | A file path, or the word `stdout` |

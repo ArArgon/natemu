@@ -52,6 +52,9 @@ pub struct Config {
     pub smbios: bool,
     /// The 8042 with a PS/2 keyboard and mouse (`machine.ps2`, default on); off, port 64H only resets.
     pub ps2: bool,
+    /// The ACPI multiprocessor wakeup mailbox (`machine.mailbox`, default on): the other processors wait on it; off,
+    /// they wait for INIT and a start-up IPI, as on a PC.
+    pub mailbox: bool,
     /// Each vCPU's shadow-table pool in pages (`machine.shadow_pool_pages`); `None`: the whole reservation.
     pub shadow_pool_pages: Option<usize>,
     /// The code all vCPUs share, in MiB (`machine.shared_code_mib`); `None`: by the guest's RAM and the host's memory.
@@ -126,6 +129,7 @@ impl Config {
             pvpanic: true,
             smbios: true,
             ps2: true,
+            mailbox: true,
             shadow_pool_pages: None,
             shared_code_mib: None,
             serial_output: None,
@@ -210,6 +214,7 @@ struct FMachine {
     pvpanic: Option<bool>,
     smbios: Option<bool>,
     ps2: Option<bool>,
+    mailbox: Option<bool>,
     shadow_pool_pages: Option<toml::Value>,
     shared_code_mib: Option<toml::Value>,
 }
@@ -365,6 +370,7 @@ fn apply_file(cfg: &mut Config, f: FileConfig, base: &Path) -> Res<()> {
         cfg.pvpanic = m.pvpanic.unwrap_or(cfg.pvpanic);
         cfg.smbios = m.smbios.unwrap_or(cfg.smbios);
         cfg.ps2 = m.ps2.unwrap_or(cfg.ps2);
+        cfg.mailbox = m.mailbox.unwrap_or(cfg.mailbox);
         if let Some(v) = m.shadow_pool_pages {
             let text = match v {
                 toml::Value::Integer(n) => n.to_string(),
@@ -754,7 +760,7 @@ fn apply_flags(
 
 /// Every setting name `--set` accepts besides the per-device `disk.ID.*` and `nic.ID.*` (`set` has a handler for each; a test
 /// walks this table, and `apply_flags` asserts each name it claims is here or is a device key).
-const KEYS: [&str; 45] = [
+const KEYS: [&str; 46] = [
     "machine.ram",
     "machine.vcpus",
     "machine.transport",
@@ -765,6 +771,7 @@ const KEYS: [&str; 45] = [
     "machine.pvpanic",
     "machine.smbios",
     "machine.ps2",
+    "machine.mailbox",
     "machine.shadow_pool_pages",
     "machine.shared_code_mib",
     "serial.output",
@@ -928,6 +935,7 @@ fn set(cfg: &mut Config, arg: &str, seen: &mut BTreeSet<String>) -> Res<()> {
         "machine.pvpanic" => cfg.pvpanic = boolish(text).map_err(err)?,
         "machine.smbios" => cfg.smbios = boolish(text).map_err(err)?,
         "machine.ps2" => cfg.ps2 = boolish(text).map_err(err)?,
+        "machine.mailbox" => cfg.mailbox = boolish(text).map_err(err)?,
         "machine.shadow_pool_pages" => cfg.shadow_pool_pages = Some(natemu::execution::parse_shadow_pool_pages(text).map_err(err)?),
         "machine.shared_code_mib" => cfg.shared_code_mib = Some(natemu::execution::parse_shared_code_mib(text).map_err(err)?),
         "serial.output" => cfg.serial_output = (text != "stdout").then(path),
@@ -1251,6 +1259,7 @@ pub fn to_boot(
     boot.pvpanic = cfg.pvpanic;
     boot.smbios = cfg.smbios;
     boot.ps2 = cfg.ps2;
+    boot.mailbox = cfg.mailbox;
     if let Some(pages) = cfg.shadow_pool_pages {
         boot.shadow_pool_pages = pages;
     }
