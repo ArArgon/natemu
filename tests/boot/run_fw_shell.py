@@ -2,7 +2,7 @@
 """OVMF (the framework's `ovmf` input: edk2-stable202608, OvmfPkgX64, DEBUG) in natemu's firmware boot mode from the
 reset vector to the EFI shell: milestone P-A of the UEFI plan (docs/restructure/ovmf-plan.md).
 
-    tests/boot/run_fw_shell.py --natemu NATEMU --runtime RUNTIME --fexc FEXC --out DIR [--vcpus N] [--ram SIZE]
+    tests/boot/run_fw_shell.py --natemu NATEMU --runtime RUNTIME --fexc FEXC --out DIR [--vcpus N] [--ram SIZE] [--end quit|poweroff|reset]
 
 One VM through the `natemu` CLI: `--firmware OVMF.fd`, 1 vCPU, 3 GiB, no disk, the Bochs display, the debug console
 (`debug.debugcon`, port 402H) into DIR/debug.log, COM1 into DIR/serial.log, the control socket (docs/control-api.md).
@@ -20,7 +20,10 @@ Pass:
 - every key was taken from the PS/2 keyboard, and `ver`, `time` and `date` typed there are answered on COM1 (the
   version line, the RTC's time and date);
 - no BAR in the firmware's 64-bit window (the debug log's resource map has no Mem64 line);
-- the run ends by the runner's `quit` (`natemu: Cancelled`, exit status 2).
+- the run ends as `--end` says: `quit`, the runner's quit (`stopped: cancelled`, `natemu: Cancelled`, exit status 2);
+  `poweroff`, the shell's `reset -s` typed on the keyboard (the firmware writes SLP_TYP 0 and SLP_EN to PM1a control:
+  `stopped: power_off`, `natemu: Power(1)`, status 0); `reset`, the shell's `reset` (the firmware writes 06H to the
+  reset control register CF9H: `stopped: reset`, `natemu: Power(2)`, status 2; natemu ends the run at a reset).
 Also recorded in DIR/fw-shell.json and printed: the seconds to the boot manager and to the prompt (an observation, not
 a benchmark), the firmware's PCI resource lines and error lines. A wait ends with a failure when neither log grows for
 60 s; the run is capped at 300 s.
@@ -36,6 +39,10 @@ VM_SECONDS = 300                    # the whole run
 IDLE_SECONDS = 60                   # neither COM1 nor the debug log grows while the runner waits: the run is stuck
 ANSWER_SECONDS = 20                 # a typed command's answer
 KEY_SECONDS = 10                    # a key's effect on COM1
+# --end: the shell command typed (None: the runner's quit), the `stopped` reason, natemu's last line and exit status.
+ENDS = {'quit': (None, 'cancelled', 'natemu: Cancelled', 2),
+        'poweroff': ('reset -s', 'power_off', 'natemu: Power(1)', 0),
+        'reset': ('reset', 'reset', 'natemu: Power(2)', 2)}
 MENU = 'Please select boot device:' # BootManagerMenuApp's box
 SHELL = 'EFI Internal Shell'        # its entry
 # The entry the box last drew selected: white on black (SGR 40; the box and the other entries are on blue), the cursor
@@ -60,7 +67,7 @@ def png_colours(data: bytes) -> tuple:
     return w, h, len(seen)
 
 
-def judge(debug: str, serial: str, returncode, last_line: str, error, notes: dict) -> list:
+def judge(debug: str, serial: str, returncode, last_line: str, error, notes: dict, end: str = 'quit') -> list:
     """Differences from the pass (empty: pass)."""
     d = []
     snap = notes.get('snapshot')
@@ -73,14 +80,16 @@ def judge(debug: str, serial: str, returncode, last_line: str, error, notes: dic
     if (bad := [l for l in debug.splitlines() if 'ASSERT' in l]): d.append(f'the firmware asserted: {bad[0][:200]!r}')
     if PROMPT not in serial: d.append(f'no shell prompt on COM1; its last line: {serial.strip().splitlines()[-1:]}')
     if error: d.append(f'driver: {error}')
-    if (returncode, last_line) != (2, 'natemu: Cancelled'):
-        d.append(f'natemu ended with status {returncode} and {last_line!r}, expected 2 and "natemu: Cancelled" (the runner\'s quit)')
+    _, reason, line, status = ENDS[end]
+    if (notes.get('stopped'), returncode, last_line) != (reason, status, line):
+        d.append(f'the run ended with `stopped: {notes.get("stopped")}`, status {returncode} and {last_line!r}; expected '
+                 f'{reason}, {status} and {line!r} ({end})')
     return d
 
 
 class Driver:
-    def __init__(self, out: pathlib.Path, sock: pathlib.Path, process):
-        self.out, self.sock, self.process, self.notes, self.error = out, sock, process, {}, None
+    def __init__(self, out: pathlib.Path, sock: pathlib.Path, process, end: str):
+        self.out, self.sock, self.process, self.end, self.notes, self.error = out, sock, process, end, {}, None
 
     def serial(self) -> str:
         p = self.out / 'serial.log'
@@ -186,10 +195,16 @@ class Driver:
             self.notes['ver'] = self.typed(vm, 'ver', r'UEFI v\d')
             self.notes['time'] = self.typed(vm, 'time', r'\d\d:\d\d:\d\d')
             self.notes['date'] = self.typed(vm, 'date', r'\d\d/\d\d/\d{4}')
+            # The end (plan P7): the shell's own power-off or reset, typed on the PS/2 keyboard, or the runner's quit.
+            if (command := ENDS[self.end][0]):
+                type_text(vm, command + '\n')
+                self.notes['stopped'] = vm.wait_stopped(timeout=KEY_SECONDS)
         finally:
             if self.process.poll() is None:                 # also after a failure: end the VM now
-                vm.call('quit')
-                self.notes['stopped'] = vm.wait_stopped()
+                try:
+                    vm.call('quit', timeout=KEY_SECONDS)
+                    self.notes.setdefault('stopped', vm.wait_stopped())
+                except (ConnectionError, OSError, TimeoutError): pass      # it ended meanwhile
             vm.close()
 
 
@@ -201,6 +216,7 @@ def main():
     ap.add_argument('--out', type=pathlib.Path, required=True)
     ap.add_argument('--vcpus', type=int, default=1)
     ap.add_argument('--ram', default='3G')
+    ap.add_argument('--end', choices=sorted(ENDS), default='quit', help='how the run ends (see the module doc)')
     ap.add_argument('--set', action='append', default=[], help='more natemu settings (KEY=VALUE)')
     a = ap.parse_args()
     d = os.environ.get(INPUT)
@@ -220,7 +236,7 @@ def main():
     try:
         with (out / 'stdout.log').open('wb') as so, (out / 'stderr.log').open('wb') as se:
             process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=so, stderr=se, env=env, start_new_session=True)
-            driver = Driver(out, sock, process)
+            driver = Driver(out, sock, process, a.end)
 
             def drive():
                 try: driver.drive()
@@ -245,7 +261,7 @@ def main():
     debug, serial = driver.debug(), driver.serial()
     stderr = (out / 'stderr.log').read_text(errors='replace')
     last = (stderr.strip().splitlines() or [''])[-1]
-    diffs = judge(debug, serial, process.returncode, last, driver.error, driver.notes)
+    diffs = judge(debug, serial, process.returncode, last, driver.error, driver.notes, a.end)
     notes = dict(driver.notes, seconds=round(time.monotonic() - started, 1), debug_lines=len(debug.splitlines()),
                  pci=[l for l in debug.splitlines() if re.search(r'PciBus: Resource Map|Base = 0x|PciHostBridge|Pci(Mem|Io)', l)][:80],
                  errors=[l for l in debug.splitlines() if re.search(r'ASSERT|ERROR|[Ee]rror|Unsupported|Device Error|fail', l)][:80])
