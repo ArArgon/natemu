@@ -445,3 +445,31 @@ needs = { cores = 2 }
 argv = ["tests/boot/run_fw_boot.py", "--image", "fedora", "--backend", "natemu", "--timeout", "2100", "--fexc", "{fexc}", "--stub", "{natemu_stub}",
         "--runtime", "{natemu_runtime}", "--out", "{out}"]
 needs = { cores = 1, perf = true }
+
+# fw-installer-gui: what a user sees of each named installer's default graphical entry (OVMF plan stage 5; tests/boot/run_fw_gui.py): the ISO as a
+# read-only virtio disk, natemu's Bochs display and PS/2 keyboard, every key through the control API's `send_input`, `ovmf-24mhz`. Pass: Linux's
+# display driver took over the firmware's framebuffer (COM1's kernel log) and a snapshot shows the installer's first screen (many colours, not
+# GRUB's picture, unchanged for 30 s, the keyboard moves its selection). Campaign tier like the other installer cases (owner, December 2).
+[[suite]]
+name = "fw-installer-gui-debian"
+kind = "judged"
+harness = "built_inputs.py:Runner"
+tier = "campaign"
+inputs = ["ovmf-24mhz", "debian-netinst"]
+params = { timeout = 1800 }
+
+[suite.cases."fw-installer-gui-debian-natemu"]
+argv = ["tests/boot/run_fw_gui.py", "--installer", "debian", "--natemu", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
+
+[[suite]]
+name = "fw-installer-gui-fedora"
+kind = "judged"
+harness = "built_inputs.py:Runner"
+tier = "campaign"
+inputs = ["ovmf-24mhz", "fedora-server"]
+params = { timeout = 2700 }
+
+[suite.cases."fw-installer-gui-fedora-natemu"]
+argv = ["tests/boot/run_fw_gui.py", "--installer", "fedora", "--timeout", "2100", "--natemu", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
