@@ -56,7 +56,9 @@ use crate::{
 /// 61: PCID stage 3, the code TLB per slot: `Control::ctlb_gen`, `pcid_code`, `ctlb_globals`.
 /// 62: the re-armable ACPI mailbox (docs/restructure/distro-boot-design.md 2.2): each vCPU's [`Wake`] record at
 /// [`WAKE_OFFSET`], mapped by the host and read by the resident.
-pub const MODE: u64 = 62;
+/// 63: the L1 set index hashed ([`cache::l1_set_of`]: RIP bits 14:0 folded with 29:15 and 44:30), in the dispatcher's
+/// probe and every slot index the resident and the host compute.
+pub const MODE: u64 = 63;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -883,7 +885,7 @@ pub mod cache {
     pub const SLOT_VA: u64 = CODE_VA + SLOT as u64;
     pub const SLOT_WRITE_VA: u64 = CODE_WRITE_VA + SLOT as u64;
     /// The dispatcher, copied from the resident: slot 0's words fall through to its `svc #MISS` with the next RIP in x0.
-    /// Its `svc #MISS` at [`DISPATCH_MISS`] enters the resident. Perf chunk 12: copies of its first four words follow in
+    /// Its `svc #MISS` at [`DISPATCH_MISS`] enters the resident. Perf chunk 12: probes beginning with its hash words ([`L1_HASH_WORDS`]) follow in
     /// [`DISPATCH_SLOTS`] - 1 slots of [`DISPATCH_SLOT_BYTES`] (slot k at `DISPATCH + k * DISPATCH_SLOT_BYTES`, k >= 1), one
     /// per code context seen since the last flush. D10: slot numbers are VM-wide (`store::Header::slot_contexts`, each
     /// claimed by compare-and-swap and kept until the store's reclamation), so a block means the same slot on every vCPU
@@ -924,7 +926,7 @@ pub mod cache {
         slot_k < DISPATCH_SLOTS && slot_contexts[slot_k] == source_context
     }
     /// L1: [`L1_TABLES`] tables of two-way sets, kept as data ([`DL1`]). A set is [`L1_WAYS`] entries, indexed by
-    /// `rip & L1_SET_MASK` ([`L1_SET_BITS`] RIP bits). Each table holds entries of one code context
+    /// [`l1_set_of`]`(rip)`: [`L1_SET_BITS`] bits, RIP bits 14:0 folded with bits 29:15 and 44:30. Each table holds entries of one code context
     /// ([`Control::l1_contexts`]); a context's dispatcher slot names its table (perf chunk 5: a CPL change switches tables
     /// instead of clearing one). Perf chunk 19: 16 RIP bits indexed a direct-mapped table (12 before: most misses were two
     /// hot RIPs at the same page offset); now 15 index a set of two. Tables `0..L1_SPACE_TABLES` serve supervisor (CPL 0-2)
@@ -1411,9 +1413,30 @@ pub mod cache {
     /// Preserved across `empty_l1(t, i)` (keeps list membership and set replacement toggle while clearing owner ID/TLB flags).
     pub const L1_META_FLAGS: u32 = L1_LISTED | L1_NEXT;
     pub const L1_FLAGS: u32 = L1_LISTED | L1_NEXT | L1_GLOBAL | L1_LARGE;
-    /// The slots of the set `rip` indexes: (way 0, way 1).
+    /// The set `rip` indexes: `(rip ^ rip >> 15 ^ rip >> 30) & L1_SET_MASK`, as the dispatcher computes it
+    /// ([`L1_HASH_WORDS`], [`L1_SET_INSERT`]).
+    /// Before the hash the set was RIP bits 14:0, and RIPs 32 KiB apart (JIT code and a library's functions at the same
+    /// page offsets) piled into one set while most sets were empty (`speedometer-crit-study`). The hash is linear over
+    /// XOR: `rip` and `rip ^ d` share a set exactly when `l1_set_of(d) == 0`, e.g. `d = x | x << 15` for `x < 2^15`.
+    /// Every producer and consumer of an L1 slot index goes through this function (or [`l1_slots_of`]).
+    pub const fn l1_set_of(rip: u64) -> usize {
+        ((rip ^ rip >> 15 ^ rip >> 30) & L1_SET_MASK) as usize
+    }
+    /// [`l1_set_of`] as the dispatcher computes it from x0: the hash into x1 (the first two words of `gates.S`
+    /// `dispatch_template`, which the resident checks at start-up, `fill_head`: `eor x1, x0, x0, lsr #15; eor x1, x1, x0,
+    /// lsr #30`), then, once x2 holds the table's base, [`L1_SET_INSERT`] takes its low [`L1_SET_BITS`] bits as the set.
+    pub const L1_HASH_WORDS: [u32; 2] = [0xca40_3c01, 0xca40_7821];
+    /// `bfi x2, x1, #5, #L1_SET_BITS`: x2, a table's base, becomes its set's address (32 bytes a set). Exact because a
+    /// table's base is aligned to its size, `L1_SETS * 32` bytes ([`DL1`] is 2 MiB-aligned, a table 1 MiB, and a
+    /// dispatcher slot reaches its table by whole pages from x28 to the 2 MiB boundary: `write_slot`).
+    pub const L1_SET_INSERT: u32 = 0xb340_0022 | (64 - 5) << 16 | (L1_SET_BITS - 1) << 10;
+    const _: () = assert!(L1_SETS * L1_WAYS * 16 == 1 << (L1_SET_BITS + 5) && (1 << (L1_SET_BITS + 5)) == MIB && DL1 % (2 * MIB) == 0);
+    /// The slots of the set `rip` indexes ([`l1_set_of`]): (way 0, way 1).
     pub const fn l1_slots_of(rip: u64) -> (usize, usize) {
-        let set = (rip & L1_SET_MASK) as usize;
+        l1_set_slots(l1_set_of(rip))
+    }
+    /// The slots of set `set`: (way 0, way 1).
+    pub const fn l1_set_slots(set: usize) -> (usize, usize) {
         (set * L1_WAYS, set * L1_WAYS + 1)
     }
     /// What [`l1_fill`] decided: the way to write, whether the block is there already (no write but the code check), and
@@ -2881,8 +2904,8 @@ pub mod cache {
     /// or the table serves another code context than the guest's (its entry says nothing).
     pub const MISS_CONTEXT: usize = 5;
     /// (`perf` builds and above: one increment per replacement.) `fill_l1` replaced a way whose RIP differs from the filled
-    /// RIP in bit 15 alone among bits 15:0: a conflict the 16-bit direct-mapped index did not have, found in the set's
-    /// 15-bit index. Read from the victim's first word (`movz x2, #rip[15:0]`), a line the fill writes anyway.
+    /// RIP in bits 14:0: a conflict of the hashed index ([`l1_set_of`]) that the plain 15-bit index (RIP bits 14:0) did
+    /// not have. Read from the victim's tag, a line the fill writes anyway.
     pub const L1_NEW_CONFLICT: usize = 6;
     pub const L1_COUNTS: usize = 7;
     pub const PIC_TEST_AND: u64 = 1;
@@ -7299,14 +7322,58 @@ mod tests {
     fn l1_two_way_layout_and_words() {
         use super::cache::*;
         assert_eq!((L1_SETS, L1_WAYS, L1_ENTRIES), (1 << 15, 2, 1 << 16));
-        // The set is RIP bits 14:0, whatever the others; slots are 2 * set + way.
+        // The set is RIP bits 14:0 folded with bits 29:15 and 44:30; slots are 2 * set + way.
         for rip in [0, 0x1234, 0x7fff, 0x8000, 0xdead_beef_cafe, u64::MAX] {
-            let (w0, w1) = l1_slots_of(rip);
-            assert_eq!((w0, w1), (2 * (rip as usize & 0x7fff), 2 * (rip as usize & 0x7fff) + 1));
+            let set = ((rip ^ rip >> 15 ^ rip >> 30) & 0x7fff) as usize;
+            assert_eq!(l1_set_of(rip), set);
+            assert_eq!(l1_slots_of(rip), (2 * set, 2 * set + 1));
+            assert_eq!(l1_set_slots(set), l1_slots_of(rip));
         }
-        assert_eq!(l1_slots_of(0x1_0000), l1_slots_of(0x2_0000));
-        assert_eq!(l1_slots_of(0x1_0000), l1_slots_of(0x1_8000), "V and V + 32 KiB share a set");
-        assert_ne!(l1_slots_of(0x1_0000), l1_slots_of(0x1_4000));
+        // RIPs 32 KiB, 64 KiB, 128 KiB apart at one page offset (the unhashed index's conflicts) are in sets of their
+        // own; so are RIPs 1 GiB apart.
+        let v = 0x7f12_3440_b000u64;
+        let sets = [0, 0x8000, 0x1_0000, 0x2_0000, 0x1_8000, 0x4000_0000].map(|d| l1_set_of(v + d));
+        assert!((0..sets.len()).all(|a| (a + 1..sets.len()).all(|b| sets[a] != sets[b])), "{sets:x?}");
+        assert_eq!(v & L1_SET_MASK, (v + 0x8000) & L1_SET_MASK, "(the unhashed index put V and V + 32 KiB in one set)");
+        // The hash is linear over XOR: `rip ^ d` shares `rip`'s set exactly when `l1_set_of(d) == 0`.
+        for x in [1u64, 0x10, 0x1000, 0x7fff] {
+            for d in [x | x << 15, x << 15 | x << 30, x | x << 30] {
+                assert_eq!(l1_set_of(d), 0);
+                assert_eq!(l1_set_of(v ^ d), l1_set_of(v), "{d:#x}");
+            }
+        }
+        let mut r = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            r ^= r << 13;
+            r ^= r >> 7;
+            r ^= r << 17;
+            r
+        };
+        for _ in 0..4096 {
+            let (a, b) = (next(), next());
+            assert_eq!(l1_set_of(a ^ b), l1_set_of(a) ^ l1_set_of(b));
+        }
+        // Every set is reached by RIPs of one page offset: a translation's entries (any RIP of its offset) may be in
+        // any set (`drop_own_entries` visits them all).
+        let mut reached = [0u64; L1_SETS / 64];
+        for k in 0..1u64 << 15 {
+            let set = l1_set_of(0xa40 | k << 15);
+            reached[set / 64] |= 1 << (set % 64);
+        }
+        assert!(reached.iter().all(|&w| w == u64::MAX));
+        // The dispatcher's index words compute `l1_set_of`'s set address (decoded and run here on x0 = rip, x2 = a table
+        // base aligned to its 1 MiB, as `write_slot` reaches it).
+        assert_eq!(L1_SET_INSERT, 0xb37b_3822, "bfi x2, x1, #5, #15");
+        for rip in [0, 0x1234, 0x7fff, 0x8000, 0x1_8040, 0x4000_8000, 0xdead_beef_cafe, 0xffff_8000_0010_0000, u64::MAX] {
+            for base in [0u64, 0x10_0000, 0xffff_8f00_0030_0000] {
+                let mut x = [rip, 0x5a5a, base];
+                for w in L1_HASH_WORDS.into_iter().chain([L1_SET_INSERT]) {
+                    run_index_word(w, &mut x);
+                }
+                assert_eq!(x[0], rip, "x0 kept");
+                assert_eq!(x[2], base + 32 * l1_set_of(rip) as u64, "{rip:#x} {base:#x}");
+            }
+        }
         // The flags and the block number do not overlap.
         assert_eq!(L1_FLAGS, L1_LISTED | L1_NEXT | L1_GLOBAL | L1_LARGE);
         assert_eq!(L1_META_FLAGS, L1_LISTED | L1_NEXT);
@@ -7324,6 +7391,36 @@ mod tests {
         assert_eq!((DL1_BYTES, DL1 % BLOCK), (2 * BLOCK, 0));
         assert_eq!([0, 1, 2, 3].map(l1_user_table), [false, false, true, true]);
         assert_eq!(DL1_EMPTY >> 63, DL1_EMPTY >> 47 & 1, "the empty marker passes the computed exit's canonical check (bits 63 and 47)");
+    }
+
+    /// Runs one of the dispatcher's index words ([`super::cache::L1_HASH_WORDS`], [`super::cache::L1_SET_INSERT`]) on
+    /// registers x0-x2: `eor` (shifted register, 64-bit), `and` (immediate, 64-bit, N = 1: `imms + 1` ones rotated
+    /// right by `immr`) and `bfi` (`bfm`, 64-bit, `imms < immr`: `imms + 1` bits of Rn at bit `64 - immr` of Rd);
+    /// anything else fails the test.
+    fn run_index_word(w: u32, x: &mut [u64; 3]) {
+        let (rd, rn) = ((w & 31) as usize, (w >> 5 & 31) as usize);
+        if w & 0xff20_0000 == 0xca00_0000 {
+            let (shift, rm, amount) = (w >> 22 & 3, (w >> 16 & 31) as usize, w >> 10 & 63);
+            let m = match shift {
+                0 => x[rm] << amount,
+                1 => x[rm] >> amount,
+                2 => ((x[rm] as i64) >> amount) as u64,
+                _ => x[rm].rotate_right(amount),
+            };
+            x[rd] = x[rn] ^ m;
+        } else if w & 0xffc0_0000 == 0x9240_0000 {
+            let (immr, imms) = (w >> 16 & 63, w >> 10 & 63);
+            let ones = if imms == 63 { u64::MAX } else { (1u64 << (imms + 1)) - 1 };
+            x[rd] = x[rn] & ones.rotate_right(immr);
+        } else if w & 0xffc0_0000 == 0xb340_0000 {
+            let (immr, imms) = (w >> 16 & 63, w >> 10 & 63);
+            assert!(imms < immr, "bfi form only");
+            let (lsb, width) = (64 - immr, imms + 1);
+            let field = ((1u64 << width) - 1) << lsb;
+            x[rd] = x[rd] & !field | (x[rn] << lsb) & field;
+        } else {
+            panic!("not an index word: {w:#010x}");
+        }
     }
 
     /// `l1_fill` modelled as the resident drives it (owner words with the flags, the set's next-victim bit in way 0's
@@ -7392,7 +7489,7 @@ mod tests {
         assert!(SEGMENT_SLOTS.into_iter().all(|slot| user_table + (slot + 1) * 16 <= super::BACKING_BYTES));
         for table in 0..L1_TABLES {
             for set in 0..L1_SETS {
-                let (_, way1) = l1_slots_of(set as u64);
+                let (_, way1) = l1_set_slots(set);
                 let fill = l1_fill_set(table, way1, 7 | L1_NEXT, 0, 9);
                 if table == SEGMENT_TABLE && (set == 1 || set == 2) {
                     assert_eq!(fill, L1Fill { way: 0, there: false, victim: true });
@@ -8898,7 +8995,7 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 62);
+        assert_eq!(MODE, 63);
         // U7: one filter bit a 2 MiB region, whatever the address inside it (an INVLPG of any page of a large leaf).
         assert_eq!(cache::sys_region_bit(0xffff_ffff_8120_0000), cache::sys_region_bit(0xffff_ffff_813f_ffff));
         assert_eq!(cache::sys_region_bit(0x40_1000).count_ones(), 1);

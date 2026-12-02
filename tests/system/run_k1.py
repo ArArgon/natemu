@@ -186,17 +186,19 @@ Perf chunk 12 (natemu only):
   of a new instruction breakpoint, never reached, then three linked calls to V; odd rounds also run CLI, a kept record that
   takes a number and no code): every call runs (r8 = 12).
 
-The two-way L1 (docs/restructure/l1-two-way-plan.md, chunk 1; blocks A, B, C, D at W, W + 64 KiB, W + 128 KiB, W + 32 KiB,
-each `mov eax, k; jmp r13`: A, B, C share RIP bits 15:0, D differs in bit 15, so all four share an L1 set: RIP bits 14:0;
-W = `L1W(i)`, set 0 of the index). Values are compared with QEMU unless noted; the natemu counts (dispatcher misses, a
+The two-way L1 (docs/restructure/l1-two-way-plan.md, chunk 1; blocks A, B, C, D on the pages W, W + 64 KiB, W + 128 KiB,
+W + 32 KiB, each `mov eax, k; jmp r13`: B at its page's start, A, C and D at the page offsets that put all four in B's L1
+set under the hashed index (`P.l1_alias`; natemu_abi `l1_set_of`: RIP bits 14:0 folded with 29:15 and 44:30); W =
+`L1W(i)`). Values are compared with QEMU unless noted; the natemu counts (dispatcher misses, a
 difference of two runs of one program, from a `perf` resident: `--perf-runtime`, built here when not given) are judged
 beside them:
 - `l1-pair`: K rounds A, B then K rounds A, D: values; no dispatcher miss per round after the first (the pair fits).
 - `l1-triple`: K rounds A, B, C, then A, B once after C: exactly 3 misses per round (fill-order replacement); that tail
   costs exactly 2 misses more than the same tail before the triples (A replaces the older of the set's two, B the other;
   the tail's own return labels are cold either way) and a longer tail adds none; the variants `l1-triple-t0` (the tail
-  first) and `l1-triple-t3` (three tails) are only measured, never listed. `l1-triple-d`: A, B, D in
-  turn: 3 misses a round, and `L1_NEW_CONFLICT` counts them (replacements whose victim differs in bit 15).
+  first) and `l1-triple-t3` (three tails) are only measured, never listed; `L1_NEW_CONFLICT` counts all 3 a round
+  (replacements whose victim differs from the filled RIP in bits 14:0: conflicts of the hash, which the plain index did not
+  have). `l1-triple-d`: A, B, D in turn: 3 misses a round, all 3 counted by `L1_NEW_CONFLICT`.
 - `l1-pair-invlpg`: A in way 0, B in way 1; B's page remapped and INVLPG: the new frame's bytes; then A's, the roles swapped.
 - `l1-pair-cr3`: A, B warm under table A; CR3 to table B, where B maps other bytes: B's own; back under A: A's.
 - `l1-pair-write`: B's frame rewritten through its data alias, then A's (way 0); then C replaces A in way 0 (the set's
@@ -286,10 +288,15 @@ L1_ALL = L1_NAMES + L1_VARIANTS
 
 def l1_pages(i):
     """CPU i's blocks A, D, B, C (linear), the frames FA.. they map (also mapped at their own addresses: the data aliases),
-    second frames A2, B2 and PB (the page before B: a CPUID ends it, so its next RIP is B)."""
+    second frames A2, B2 and PB (the page before B: a CPUID ends it, so its next RIP is B). B is at its page's start; A, D
+    and C at the offsets of their pages that put them in B's L1 set (`P.l1_alias`: the index is hashed), and each frame
+    holds its block's code at its block's offset (FA, FB, .. A2, B2 name those addresses)."""
     w = L1W(i)
-    return dict(A=w, D=w + 0x8000, B=w + 0x10000, C=w + 0x20000, PB=w + 0xf000, FA=w + 0x1000, FD=w + 0x9000, FB=w + 0x11000,
-                FC=w + 0x21000, A2=w + 0x2000, B2=w + 0x12000)
+    B = w + 0x10000
+    A, D, C = (P.l1_alias(B, w + o) for o in (0, 0x8000, 0x20000))
+    at = lambda frame, block: frame + (block & 0xfff)
+    return dict(A=A, D=D, B=B, C=C, PB=w + 0xf000, FA=at(w + 0x1000, A), FD=at(w + 0x9000, D), FB=at(w + 0x11000, B),
+                FC=at(w + 0x21000, C), A2=at(w + 0x2000, A), B2=at(w + 0x12000, B))
 
 
 def l1_memory(name, i):
@@ -299,12 +306,13 @@ def l1_memory(name, i):
         return []
     pg = l1_pages(i)
     code = lambda at, v: {'addr': f'0x{at:x}', 'data': CODE(v).hex(), 'capture': False}
-    pte = lambda t, va, frame, bits=0: {'addr': f'0x{P.sys_leaf(i, t, va):x}', 'data': (frame | P.LEAF | bits).to_bytes(8, 'little').hex(), 'capture': False}
-    maps = {pg['A']: pg['FA'], pg['D']: pg['FD'], pg['B']: pg['FB'], pg['C']: pg['FC'], **{pg[x]: pg[x] for x in ('FA', 'FB', 'FC', 'FD', 'PB', 'A2', 'B2')}}
+    pte = lambda t, va, frame, bits=0: {'addr': f'0x{P.sys_leaf(i, t, va):x}', 'data': (frame & ~0xfff | P.LEAF | bits).to_bytes(8, 'little').hex(), 'capture': False}
+    pa = lambda x: pg[x] & ~0xfff
+    maps = {pa('A'): pa('FA'), pa('D'): pa('FD'), pa('B'): pa('FB'), pa('C'): pa('FC'), **{pa(x): pa(x) for x in ('FA', 'FB', 'FC', 'FD', 'PB', 'A2', 'B2')}}
     out = []
     for t in (0, 1):
-        m = {**maps, **({pg['B']: pg['B2']} if t else {})}
-        out += [pte(t, va, frame, 0x100 if name.startswith('l1-global') and va == pg['A'] else 0) for va, frame in m.items()]
+        m = {**maps, **({pa('B'): pa('B2')} if t else {})}
+        out += [pte(t, va, frame, 0x100 if name.startswith('l1-global') and va == pa('A') else 0) for va, frame in m.items()]
     return out + [code(pg['FA'], 1), code(pg['FB'], 2), code(pg['FC'], 3), code(pg['FD'], 4), code(pg['A2'], 0x11), code(pg['B2'], 0x22),
                   {'addr': f"0x{pg['PB'] + 0xffe:x}", 'data': '0fa2', 'capture': False}]   # (a CPUID ends PB: its next RIP is B)
 
@@ -319,7 +327,7 @@ def l1_bodies(k, i, n):
         label = f'.r{next(tag)}'
         return f'    mov {counter}, {count}\n{label}:\n{body}    dec {counter}\n    jnz {label}\n'
     leaf = lambda va: P.sys_leaf(i, 0, va)
-    put = lambda va, frame: f'    mov rax, {frame | P.LEAF:#x}\n    mov [{leaf(va):#x}], rax\n'
+    put = lambda va, frame: f'    mov rax, {frame & ~0xfff | P.LEAF:#x}\n    mov [{leaf(va):#x}], rax\n'
     inv = lambda va: f'    mov rax, {va:#x}\n    invlpg [rax]\n'
     cr3 = lambda t: f'    mov rax, {{{t}:#x}}\n    mov cr3, rax\n'
     pge = lambda on: f'    mov rax, cr4\n    {"bts" if on else "btr"} rax, 7\n    mov cr4, rax\n'
@@ -591,8 +599,14 @@ PIC_MEET = 0x287f80                # `pic-flush`'s two meeting counters, on CPU 
 # HIGH each table maps through three more table pages of its own (its PML4 entry, PDPT and PD at +0x5000, +0x6000, +0x7000).
 HIGH = 0x7f12_3440_0000
 RV1, RV2, RV3 = HIGH + 0xb000, HIGH + 0xd000, HIGH + 0xf000
-RV7 = RV1 + 0x10000              # `miss-pic`: a third alias of the set
-RV6 = RV1 + 0x8000                # `l1-pic`: RV1's partner in the two-way L1 (the same RIP bits 14:0, bit 15 differs)
+RVA = RV1 + 0x10000              # `pic-abs-alias`: a fourth alias of RL
+# `l1-pic`, `miss-pic`: RV1's partners in its L1 set at RV1's page offset. The index is hashed (`P.l1_set`), and `rip ^ d`
+# shares `rip`'s set when d = x | x << 15: x = 0x1000 and 0x2000 keep the page offset, in the 2 MiB regions HIGH ^ 128 MiB
+# and HIGH ^ 256 MiB, whose PDEs name HIGH's page table (`reuse_memory`: RV6 and RV7 use its PTEs of pages 0xa and 0x9).
+RV6 = RV1 ^ (0x1000 | 0x1000 << 15)
+RV7 = RV1 ^ (0x2000 | 0x2000 << 15)
+HIGH_ALIASES = (HIGH ^ 0x1000 << 15, HIGH ^ 0x2000 << 15)
+assert len({P.l1_set(RV1), P.l1_set(RV6), P.l1_set(RV7)}) == 1 and all(a & 0x1fffff == 0 and a >> 30 == HIGH >> 30 for a in HIGH_ALIASES)
 RX = 0xff7                       # `reuse-cross`: `lea rdx, [rel 0]` at RX, then `mov eax, imm32` across the page end
 LIB = lambda k: P.asm(f'mov ebx, {k}\nlea rax, [rel $$]\ncall .n\n.n:\npop rsi\njmp r13')   # rsi = alias + 17
 # PIC study stage 3 (module docstring): Y (rsi = alias + YN), X at XO, the trampoline page at RVT.
@@ -769,7 +783,7 @@ def reuse_bodies(i, n=1):
                         + save(('r10', 'rax'), ('r12', 'rdx')) + cr3('tb') + call('x2', f'{RV2 + RX:#x}') + save(('r14', 'rax'), ('r15', 'rdx'))
                         + cr3('ta')),
         'pic-abs-alias': (call('p5', f'{RV5:#x}') + call('p1a', f'{RV1:#x}') + call('p1b', f'{RV1:#x}') + save(('r8', 'rax'))
-                          + call('p3', f'{RV3:#x}') + save(('r9', 'rax')) + call('p7', f'{RV7:#x}')),
+                          + call('p3', f'{RV3:#x}') + save(('r9', 'rax')) + call('p7', f'{RVA:#x}')),
         **pic_bodies(i, n),
         **probe_bodies(i),
     }
@@ -1068,14 +1082,23 @@ def regions_filler_memory(i, pages=RG_FILL):
                      {'addr': f'0x{d + fill_fe:x}', 'data': P.asm('jmp r13').hex(), 'capture': False}]
 
 
+def rg_collide(d):
+    """`regions-guard`'s three blocks in one L1 set (the index is hashed, `P.l1_alias`): d + 0x10000 and the offsets of
+    d + 0x20000 and d + 0x30000 in its set."""
+    a = d + 0x10000
+    return a, P.l1_alias(a, d + 0x20000), P.l1_alias(a, d + 0x30000)
+
+
 def regions_guard_body(k, i):
     d = P.SYS_D(i)
     c3 = lambda tag, va: (f'    lea r12, [rel .k{tag}]\n    mov rbx, {va:#x}\n    mov r13, {d + STUB["exit"]:#x}\n'
                           f'    mov rax, {d + STUB["enter"]:#x}\n    jmp rax\n.k{tag}:\n')
     c0 = lambda tag, va: f'    lea r13, [rel .k{tag}]\n    mov rax, {va:#x}\n    jmp rax\n.k{tag}:\n'
-    # 1. Warmup in region 0: warm T0 once, cycle 3 colliding L1 blocks (d+0x10000/+0x20000/+0x30000 -> +0x10000) for fast_miss.taken >= 1, and pre-train `.loop`.
+    # 1. Warmup in region 0: warm T0 once, cycle 3 colliding L1 blocks (`rg_collide`: one set, on pages d+0x10000/+0x20000/+0x30000;
+    # back to the first) for fast_miss.taken >= 1, and pre-train `.loop`.
+    wa, wb, wc = rg_collide(d)
     warm = (c3('w0', d + GS3 + 0x200)
-            + c0('wa0', d + 0x10000) + c0('wb0', d + 0x20000) + c0('wc0', d + 0x30000) + c0('wa1', d + 0x10000)
+            + c0('wa0', wa) + c0('wb0', wb) + c0('wc0', wc) + c0('wa1', wa)
             + f'    mov ecx, 2\n    mov rbp, {d + GS3 + 0x100:#x}\n'
             + c3('w2', d + GS2))
     # 2. Fill regions 0..2 at CPL 0 so subsequent blocks land in region 3.
@@ -1118,9 +1141,7 @@ def regions_guard_memory(i):
         mem(d + GS, gs_page, capture=False),
         mem(d + GS2, gs2_page, capture=False),
         mem(d + GS3, gs3_page, capture=False),
-        mem(d + 0x10000, w_leaf, capture=False),
-        mem(d + 0x20000, w_leaf, capture=False),
-        mem(d + 0x30000, w_leaf, capture=False),
+        *(mem(at, w_leaf, capture=False) for at in rg_collide(d)),
         mem(d + F1 + PY, CODE(0x11), capture=False),
         mem(d + F2 + PY, CODE(0x12), capture=False),
         P.zero(d + 0x5000, 0x1000),
@@ -1158,7 +1179,7 @@ def reuse_tables(name, i):
     if name in ('pic-twosrc', 'pic-flush', 'pic-xm', 'pic-repexit'):
         return {RV1: RL, RV3: RL, RV5: RL, RVT: RT, RVT2: RT}, {}
     if name == 'pic-abs-alias':
-        return {RV1: RL, RV3: RL, RV5: RL, RV7: RL, RVT: RT, RVT2: RT}, {}
+        return {RV1: RL, RV3: RL, RV5: RL, RVA: RL, RVT: RT, RVT2: RT}, {}
     if name == 'indirect-sites':
         return {RV1: RL, RV3: RL, RV5: RL, RVT: RT, RVT2: RT}, {RV2: RL}
     if name == 'pic-twoframe':
@@ -1177,6 +1198,8 @@ def reuse_memory(name, i):
         base = P.SYS_T(i, k)
         tables += [entry(base + 8 * (HIGH >> 39 & 511), (base + 0x5000) | 0x27), entry(base + 0x5000 + 8 * (HIGH >> 30 & 511), (base + 0x6000) | 0x27),
                    entry(base + 0x6000 + 8 * (HIGH >> 21 & 511), (base + 0x7000) | 0x27)]
+        if name in ('l1-pic', 'miss-pic'):   # (RV6 and RV7's regions: HIGH's page table again)
+            tables += [entry(base + 0x6000 + 8 * (a >> 21 & 511), (base + 0x7000) | 0x27) for a in HIGH_ALIASES]
         tables += [entry(high_leaf(i, k, va), (d + f) | P.LEAF) for va, f in aliases.items()]
     if name == 'pool-wrap':
         return tables + [{'addr': f'0x{d + PW:x}', 'data': (b'\xff\xc3\x74\x00' * PW_BLOCKS).hex()},
@@ -1355,7 +1378,7 @@ def ctx_kept(i):
     load = lambda m: f'    ldmxcsr [{d + CD + 4 * m:#x}]\n'
     put = lambda frame: f'    mov rax, {frame | P.LEAF:#x}\n    mov [{P.sys_leaf(i, 0, V):#x}], rax\n'
     run = lambda tag, reg: load(0) + '    xor eax, eax\n' + call(f'k{tag}', f'{V:#x}') + f'    mov {reg}, rax\n'
-    # Perf chunk 19 (L1 indexed by 16 RIP bits): Q1 and Q2 (LP + 0x1f1000 and + 0x1d1000, one entry of every table) called
+    # Perf chunk 19 (L1 indexed by 16 RIP bits): Q1 and Q2 (LP + CQ1 and + CQ2, one set of every table) called
     # in turn under A three times: each runs its own code (rbx = 3, rsi = 0x30); under C, LP's large page remapped to
     # LF2 with a CR3 reload (no INVLPG); Q2 called under A must run LF2's code (rdi = 0x20): the reload reaches A's entry.
     q = lambda tag, at, reg: call(f'q{tag}', f'{LP + at:#x}') + f'    add {reg}, rax\n'
@@ -1368,7 +1391,9 @@ def ctx_kept(i):
             + load(1) + pde + '    mov rax, cr3\n    mov cr3, rax\n' + load(0) + q('c', CQ2, 'rdi') + q('d', CQ3, 'rbp'))
 
 CW1, CW2 = 0xb000, 0xc000                     # `contexts`: V's other frames (`mov eax, 2` and `mov eax, 4`)
-CQ1, CQ2, CQ3 = 0x1f1000, 0x1d1000, 0x1b1000  # `contexts`: Q1, Q2 and Q3 in LP (the same low 16 bits: one L1 set of the two-way table, three RIPs)
+# `contexts`: Q1, Q2 and Q3 in LP, on three pages at the offsets that put them in one L1 set of the two-way table (three RIPs).
+CQ1 = 0x1f1000
+CQ2, CQ3 = (P.l1_alias(LP + CQ1, LP + page) - LP for page in (0x1d1000, 0x1b1000))
 
 # #NM and #XM: counted, and the call returns (r13) with RAX 0 (its `mov eax, 1` not run).
 CTX_HANDLERS = '.h7:\n    inc r14\n    xor eax, eax\n    mov [rsp], r13\n    iretq\n.h19:\n    inc r15\n    xor eax, eax\n    mov [rsp], r13\n    iretq\n'
@@ -2362,10 +2387,10 @@ def l1_counts(a, n, name, report):
         # did before the store, so no dispatcher miss; D12's store made it a checked link through the dispatcher slot,
         # whose first entry missed once.)
         expect('misses of two more tails (want 0)', diff('l1-triple-t3', k, name, k), lambda g: g == 0)
-        expect('L1_NEW_CONFLICT over more rounds (want 0: A, B, C agree in bit 15)', diff(name, 2 * k, name, k, 1), lambda g: g == 0)
+        expect(f'L1_NEW_CONFLICT over more rounds (want {3 * k}: A, B, C differ in RIP bits 14:0)', diff(name, 2 * k, name, k, 1), lambda g: g == 3 * k)
     if name == 'l1-triple-d':
         expect(f'misses over {k} more rounds of A, B, D (want {3 * k})', diff(name, 2 * k, name, k), lambda g: g == 3 * k)
-        expect('L1_NEW_CONFLICT over more rounds (want some: D differs in bit 15)', diff(name, 2 * k, name, k, 1), lambda g: g > 0)
+        expect(f'L1_NEW_CONFLICT over more rounds (want {3 * k}: A, B, D differ in RIP bits 14:0)', diff(name, 2 * k, name, k, 1), lambda g: g == 3 * k)
     if name in ('l1-global', 'l1-dup'):
         expect('misses of the call of A a round against a call of B (want 0: A hits)', diff(name, k, name + '-x', k), lambda g: g == 0)
     report.append({'name': f'k1-{name}@{n}', 'max_block': None, 'stats': None, 'counts': {f'{p}/{r}': v for (p, r), v in seen.items()}, 'problems': failures})

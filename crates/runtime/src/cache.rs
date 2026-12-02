@@ -982,8 +982,8 @@ fn clear_l1(t: usize) {
 fn slot_at(k: usize) -> u64 {
     (area::DISPATCH + k * area::DISPATCH_SLOT_BYTES) as u64
 }
-/// Fills the code area's head once, before any block runs: the dispatcher's code (slot 0, whose `and` the bound slots
-/// copy and which falls through to the miss) and every other slot unbound (`b` to the miss). False if the dispatcher is
+/// Fills the code area's head once, before any block runs: the dispatcher's code (slot 0, whose hash words the bound
+/// slots copy and which falls through to the miss) and every other slot unbound (`b` to the miss). False if the dispatcher is
 /// not of that form.
 pub fn fill_head(dispatcher: &[u8]) -> bool {
     {
@@ -998,9 +998,10 @@ pub fn fill_head(dispatcher: &[u8]) -> bool {
             dispatcher.len(),
         )
     };
-    // The dispatcher's form: `and x1, x0, #L1_SET_MASK`, three `nop`s, the miss's `svc`.
-    let form = word(slot_at(0)) == 0x9240_0001 | (area::L1_SET_BITS - 1) << 10
-        && (1..4).all(|k| word(slot_at(0) + 4 * k) == 0xd503_201f)
+    // The dispatcher's form: the hash of the set index ([`area::L1_HASH_WORDS`], [`area::l1_set_of`]), two `nop`s, the
+    // miss's `svc`.
+    let form = (0..2).all(|k| word(slot_at(0) + 4 * k as u64) == area::L1_HASH_WORDS[k])
+        && (2..4).all(|k| word(slot_at(0) + 4 * k) == 0xd503_201f)
         && dispatcher.len() == 20;
     {
         let c = control();
@@ -1053,16 +1054,20 @@ fn write_slot(k: usize, t: Option<usize>) {
                 (if area::dl1_after(va) { 0x9140_0000 | (512 - page + after) << 10 } else { 0xd140_0000 | (page + before) << 10 }) | 28 << 5 | 2
             };
             let miss = |k: usize| 0xb500_0001 | ((area::DISPATCH_MISS as u64).wrapping_sub(at + 4 * k as u64) as u32 >> 2 & 0x7_ffff) << 5;
-            // Data tables: `and x1, x0, #mask; add x2, x28, #table; add x2, x2, x1, lsl #5; ldr x1, [x2]; eor x1, x1,
-            // x0; cbnz x1, way 1; ldr x1, [x2, #8]; br x1; way 1: ldr x1, [x2, #16]; eor x1, x1, x0; cbnz x1, miss; ldr x1,
-            // [x2, #24]; br x1`.
-            words[..13].copy_from_slice(&[
-                word(slot_at(0)),
+            // Data tables: the hash of the set index (slot 0's two words, [`area::L1_HASH_WORDS`]: `eor x1, x0, x0, lsr
+            // #15; eor x1, x1, x0, lsr #30`); `add x2, x28, #table` (independent of the hash); `bfi x2, x1, #5, #15`
+            // (the set's address: the table's base is 1 MiB-aligned, [`area::L1_SET_INSERT`]); `ldr x1, [x2]; eor x1,
+            // x1, x0; cbnz x1, way 1; ldr x1, [x2, #8]; br x1; way 1: ldr x1, [x2, #16]; eor x1, x1, x0; cbnz x1, miss;
+            // ldr x1, [x2, #24]; br x1`.
+            const _: () = assert!(TABLE_PAGES as usize * 4096 == 1 << (area::L1_SET_BITS + 5));
+            words[..14].copy_from_slice(&[
+                area::L1_HASH_WORDS[0],
+                area::L1_HASH_WORDS[1],
                 {
                     let k = (t % area::L1_SPACE_TABLES) as u32;
                     reach(TABLE_PAGES * k, 512 - TABLE_PAGES * k)
                 },
-                0x8b01_1442,
+                area::L1_SET_INSERT,
                 0xf940_0041,
                 0xca00_0021,
                 0xb500_0061,
@@ -1070,7 +1075,7 @@ fn write_slot(k: usize, t: Option<usize>) {
                 0xd61f_0020,
                 0xf940_0841,
                 0xca00_0021,
-                miss(10),
+                miss(11),
                 0xf940_0c41,
                 0xd61f_0020,
             ]);
@@ -1475,7 +1480,7 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
         control().l1_counts[area::L1_EVICTED] += 1;
     }
     #[cfg(feature = "perf")]
-    if f.victim && (unsafe { dl1(t, i).read()[0] } >> 15 & 1 != 0) != (rip >> 15 & 1 != 0) {
+    if f.victim && (unsafe { dl1(t, i).read()[0] } ^ rip) & area::L1_SET_MASK != 0 {
         control().l1_counts[area::L1_NEW_CONFLICT] += 1;
     }
     let flip = if f.victim { area::L1_NEXT } else { 0 };
@@ -2067,6 +2072,11 @@ fn check_l1_lists() {
                 }
                 let b = block_by_id(id);
                 let [tag, target] = unsafe { dl1(t, i).read() };
+                // The entry is in its tag's set ([`area::l1_set_of`]): the one the dispatcher's probe reads.
+                if area::l1_slots_of(tag).0 != i & !1 {
+                    bad = Some(i);
+                    continue;
+                }
                 if b.flags & DEAD != 0 || b.flags & area::BLOCK_UNUSED_FLAGS != 0 || b.context != c.l1_contexts[t] {
                     bad = Some(i);
                     continue;
@@ -5320,17 +5330,26 @@ pub fn drop_own_entries(id: u32) {
             unsafe { slot.write(0) };
         }
     }
-    let sets = if b.flags & TRANSLATION != 0 { 1 << (area::L1_SET_BITS - 12) } else { 1 };
-    for k in 0..sets {
-        let (w0, w1) = area::l1_slots_of(b.rip ^ (k << 12));
-        for t in 0..area::L1_TABLES {
-            for i in [w0, w1] {
-                if l1_block(t, i) == id {
-                    let tag = unsafe { dl1(t, i).read()[0] };
-                    crate::study::clear_cr3_evict_id(id, tag, b.context);
-                    empty_l1(t, i);
-                }
+    // A translation runs at any RIP of its page offset, and the hashed index ([`area::l1_set_of`]) puts those in any
+    // set: every slot of the tables holding its context is visited (a rare event: a retired unit's guess; a table
+    // holds only its context's entries, `check_l1_lists`). A block at one RIP is in its own set only.
+    let (w0, w1) = area::l1_slots_of(b.rip);
+    let translation = b.flags & TRANSLATION != 0;
+    for t in 0..area::L1_TABLES {
+        if translation && control().l1_contexts[t] != b.context {
+            continue;
+        }
+        let mut drop = |i: usize| {
+            if l1_block(t, i) == id {
+                let tag = unsafe { dl1(t, i).read()[0] };
+                crate::study::clear_cr3_evict_id(id, tag, b.context);
+                empty_l1(t, i);
             }
+        };
+        if translation {
+            (0..area::L1_ENTRIES).for_each(&mut drop);
+        } else {
+            [w0, w1].into_iter().for_each(&mut drop);
         }
     }
 }

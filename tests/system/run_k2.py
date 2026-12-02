@@ -107,15 +107,18 @@ COSTS = {
 }
 
 
-# The two-way L1 plan, chunk 1: the price of a way-1 hit. L1 sets are RIP bits 14:0, so P and P + 0x8000 share a set (two
-# ways) and P + 0x4000 does not. Each row is a function (run time: it assembles) of (body of the loop's block, registers,
-# extra program lines): the block ends in a computed jump, and `back` (the loop's `dec r8; jnz`) follows it in the code.
-L1_P, L1_S = 0x120800, 128    # first block (set 0x800); sets in the walk
+# The two-way L1 plan, chunk 1: the price of a way-1 hit. L1 sets are hashed (`P.l1_set`: RIP bits 14:0 folded with 29:15
+# and 44:30), so P and P + 0x8001 share a set (two ways: P ^ (1 | 1 << 15), bits 0 and 15 of P clear) and P + 0x4000 does
+# not. Each row is a function (run time: it assembles) of (body of the loop's block, registers, extra program lines): the
+# block ends in a computed jump, and `back` (the loop's `dec r8; jnz`) follows it in the code.
+L1_P, L1_S = 0x120800, 128    # first block; sets in the walk
+L1_PARTNER, L1_APART = 0x8001, 0x4000   # the offset of a block's partner in its set, and of one in another set
 
 
 def l1way1(shared):
     """loop -> P -> Q -> back, three computed jumps (dispatcher transits) per iteration; Q is in P's set (way 1) or not."""
-    q = L1_P + (0x8000 if shared else 0x4000)
+    q = L1_P + (L1_PARTNER if shared else L1_APART)
+    assert (P.l1_set(q) == P.l1_set(L1_P)) == shared
     body = f'mov rax, {L1_P:#x}\njmp rax'
     back = CODE + len(ref.assemble(body))
     blocks = {L1_P: f'mov rax, {q:#x}\njmp rax', q: f'mov rax, {back:#x}\njmp rax'}
@@ -127,7 +130,8 @@ def l1way1_rand(shared):
     and its partner in the same set) or, as the control, all in sets of their own (the partner 0x4000 on)."""
     import random
     table = DATA + 0x2000
-    ats = [L1_P + 64 * k + (0x8000 if shared else 0x4000) * half for k in range(L1_S) for half in (0, 1)]
+    ats = [L1_P + 64 * k + (L1_PARTNER if shared else L1_APART) * half for k in range(L1_S) for half in (0, 1)]
+    assert len({P.l1_set(a) for a in ats}) == (L1_S if shared else 2 * L1_S)
     random.Random(1).shuffle(ats)
     body = f'mov rax, [rsi + rcx*8]\nadd ecx, 1\nand ecx, {len(ats) - 1}\njmp rax'
     back = CODE + len(ref.assemble(body))

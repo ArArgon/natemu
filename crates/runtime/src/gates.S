@@ -264,15 +264,17 @@ enter_allocated:
     b resume_exception
 
 // The dispatcher, copied by the resident into the code area (`cache::DISPATCH`) so that computed exits reach it with
-// one `b`; it runs from there, never here. Its `and` is the form the bound dispatcher slots copy (`cache::write_slot`:
-// each probes its context's data table, `cache::DL1`); entered itself, it falls through to the `svc #MISS`
-// (`cache::DISPATCH_MISS`, the last word), which enters the resident with x0 = the next guest RIP. Uses only x0-x2
-// (FEX's temporaries at a block boundary) and keeps NZCV: no flag-setting instruction.
+// one `b`; it runs from there, never here. Its first two words, the hash of the L1 set index (`cache::l1_set_of`: RIP
+// bits 14:0 folded with 29:15 and 44:30; `cache::L1_HASH_WORDS`), are the form the bound dispatcher slots copy
+// (`cache::write_slot`: each probes its context's data table, `cache::DL1`, inserting the set into the table's base);
+// entered itself, it falls through to the `svc #MISS` (`cache::DISPATCH_MISS`, the last word), which enters the resident
+// with x0 = the next guest RIP. Uses only x0-x2 (FEX's temporaries at a block boundary) and keeps NZCV: no flag-setting
+// instruction.
 .global dispatch_template
 .global dispatch_template_end
 dispatch_template:
-    and x1, x0, #{l1_mask}
-    nop
+    eor x1, x0, x0, lsr #15
+    eor x1, x1, x0, lsr #30
     nop
     nop
     svc #{svc_miss}

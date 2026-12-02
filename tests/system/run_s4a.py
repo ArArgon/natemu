@@ -653,7 +653,9 @@ lh2: pause
     # page again.
     gr_sig0, gr_go0, gr_fn = SYNC_BASE + 0x800, SYNC_BASE + 0x808, 0x120000
     gr_rounds = SYNC_BASE + 0x810
-    gr_col_a, gr_col_b = 0x128000, 0x130000
+    # (gr_fn's partners in its L1 set: the index is hashed, `P.l1_set`; gr_fn ^ (x | x << 15) for x = 1, 2.)
+    gr_col_a, gr_col_b = gr_fn ^ (1 | 1 << 15), gr_fn ^ (2 | 2 << 15)
+    assert P.l1_set(gr_col_a) == P.l1_set(gr_col_b) == P.l1_set(gr_fn) and (gr_col_a, gr_col_b) == (0x128001, 0x130002)
     gr_fn_bytes = ref.assemble('mov r14d, 0x11111111\nret')
     gr_col_bytes = ref.assemble('ret')
     gr_target = gr_fn + 2

@@ -468,6 +468,20 @@ V, F1, F2, R, X, U, C, SAVE = 0x0, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x600
 P, RW, US, A, D, XD = 1, 2, 4, 0x20, 0x40, 1 << 63
 LEAF = P | RW | US | A | D
 
+def l1_set(rip):
+    """natemu's dispatcher L1 set of `rip` (natemu_abi::execution::cache::l1_set_of): RIP bits 14:0 folded with bits 29:15
+    and 44:30. Linear over XOR: `rip` and `rip ^ d` share a set exactly when `l1_set(d) == 0` (e.g. `d = x | x << 15`)."""
+    return (rip ^ rip >> 15 ^ rip >> 30) & 0x7fff
+
+def l1_alias(rip, page, length=16):
+    """The address on the 4 KiB page `page` in `rip`'s L1 set: page offset `l1_set(rip) ^ l1_set(page)`, which must leave
+    room in the page for `length` bytes of code (the offset fits when `rip ^ page` has no bits 12:14 and no bits 27:29 or
+    42:44)."""
+    assert page & 0xfff == 0, hex(page)
+    offset = l1_set(rip) ^ l1_set(page)
+    assert offset + length <= 0x1000, (hex(rip), hex(page), hex(offset), length)
+    return page + offset
+
 def sys_leaf(i, k, va):
     """Address of the PTE of `va` (below 4 MiB) in CPU i's table k."""
     return SYS_T(i, k) + 0x3000 + (va >> 12) * 8
