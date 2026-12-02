@@ -16,7 +16,10 @@ The x86 translator is [FEX](https://github.com/FEX-Emu/FEX)'s compiler, extended
 ## Status: experimental
 
 natemu boots the unmodified Debian 13 cloud image with networking and a disk. It is tested on an M4 Mac running macOS 26
-(an M2 passes the floating-point and networking checks); other distributions and kernels are untested. Not yet supported:
+(an M2 passes the floating-point and networking checks). Other distributions have been tried once rather than tested
+regularly: the Linux kernels of Debian 10 to 12, Ubuntu 20.04 to 26.04, Fedora 45 and Alpine 3.24 boot, so do Ubuntu's
+cloud images, and Fedora and Alpine can install packages and build software inside the guest (details in
+[docs/restructure/distro-boot-design.md](docs/restructure/distro-boot-design.md)). Not yet supported:
 
 - **Booting:** no BIOS or UEFI. natemu starts a Linux kernel directly, so installer ISOs and bootloaders do not work.
 - **Devices:** serial console, network, disk images (raw or qcow2; several, some read-only, from a `--config` file, see
@@ -29,7 +32,8 @@ natemu boots the unmodified Debian 13 cloud image with networking and a disk. It
 - **Networking:** IPv4 only, through NAT, with port forwarding. No IPv6 or bridged networking.
 - **CPU:** 64-bit and 32-bit (i386) Linux programs, including programs that switch between the two. Not 16-bit
   programs, nor 32-bit ones that use the old segmented memory model (16-bit Windows programs under Wine, DOS
-  emulators). No AVX-512. x87 floating point uses 64-bit rather than 80-bit precision.
+  emulators). No AVX-512. x87 floating point uses 64-bit rather than 80-bit precision, which makes some maths functions
+  in Alpine's 32-bit programs give wrong results.
 - **Performance:** Linux's default Meltdown protection is slow under natemu; see
   [Performance](#performance-and-cpu-vulnerability-mitigations) for the fix.
 

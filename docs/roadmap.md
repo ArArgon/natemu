@@ -1,6 +1,7 @@
 # natemu roadmap (tentative)
 
-Drafted November 16, 2026, revised the same day. This is the owner's direction, not an
+Drafted November 16, 2026, revised the same day; last revised December 1, 2026 (M1 and M2
+closed, "Where we are" brought up to date). This is the owner's direction, not an
 accepted plan: nothing here has an estimate beyond the rough ones quoted from existing
 notes, and later milestones are deliberately vague. Order and scope are revisited at each
 milestone's close. Only 64-bit guest operating systems are in scope; 32-bit support means
@@ -13,19 +14,19 @@ on review convergence.
 
 ## Where we are
 
-Stock Debian 13 cloud images boot and run real workloads on 1–N vCPUs: Hypervisor
-framework VM with a small kernel-mode shim, FEX-based translation to Arm, PCI with MSI-X,
-virtio disk/network/RNG, slirp networking with port forwarding, a CPU feature model
-(x86-64-v3 guest, M2-class floor) and an exact-vs-fast floating-point switch (accurate
-mode in progress). Faster than QEMU TCG on the benchmark set.
+As of December 1, 2026, M1 and M2 are closed (each section below says on what evidence).
+Debian 13 runs from raw or qcow2 disks with a configuration file, 32-bit programs run
+inside it, and the boot-time interpreter takes firmware code from the reset vector to
+64-bit mode. Every test runs through one framework, `tools/natemu-test`
+([testing.md](testing.md)), with a machine queue and tiers. Other distributions' kernels
+(Debian 10 to 13, Ubuntu 20.04 to 26.04, Fedora 45, Alpine 3.24) and Ubuntu's cloud
+userlands boot since commit `a899956a`
+([findings](restructure/distro-boot-design.md)).
 
-Two things now slow us down more than missing features:
-
-- **Disk.** The scratch area outside the repo holds about 86 GB in roughly 950 run
-  folders (one Debian snapshot alone is 15 GB); the machine's disk is at 95%.
-- **Tests.** About 70 separate test runners under `tools/`, about 55 files hard-wired to
-  that scratch area, no automated build/test service, and parallel agents queue on one
-  VM lock.
+The current performance work targets a KDE Plasma desktop with a browser, measured with
+Speedometer 3.1 and the desktop bench cases ([benchmarks.md](benchmarks.md)). M3 (UEFI
+boot) is next; its platform prerequisites (multi-BAR PCI, PS/2 input with `send_input`,
+the Bochs display) are on main.
 
 ## Priority order
 
@@ -141,6 +142,15 @@ left in MU. If a P3 item turns out to have a dependency, it is promoted to P1 or
 - **Exit:** Debian boots from qcow2 and from raw; the fast test tier and the full suite
   run through the queue without manual lock handling; results stay under an agreed size
   budget; benchmark round recorded.
+- **Closed** (December 1, 2026). Debian boots from qcow2 and from raw: cases
+  `io/io-coverage-qcow2` and `io/io-coverage-readonly` (`tests/io/family.toml`). The queue
+  and tiers are `tools/natemu-test` ([testing.md](testing.md)). Results stay within the
+  framework's own limits: the 20 newest runs are kept and the cache is capped at 100 GiB;
+  no separate size budget was agreed with the owner and recorded. Accurate floating point:
+  [the plan's progress, §10](restructure/afp-accurate-plan.md#10-progress), and
+  [floating-point.md](floating-point.md). Configuration file and multiple disks:
+  [the design, as built](m1-config-and-qcow2-design.md). Benchmark round:
+  [benchmarks.md](benchmarks.md).
 
 ## M2 — 32-bit programs in a 64-bit Linux
 
@@ -180,7 +190,12 @@ weeks for a first demonstration.
     image through to 64-bit mode, since the real firmware only arrives in M3. It passes
     at 1, 2 and 4 vCPUs, and OVMF's reset vector runs to SEC, its first 64-bit stage.
 - **P3** Other 64-bit distributions (Fedora, Alpine, Ubuntu...), which usually carry
-  32-bit code at boot or in their installers, to test the OS-agnostic claim.
+  32-bit code at boot or in their installers, to test the OS-agnostic claim. **Done**
+  (commit `a899956a`, December 1, 2026; [findings and design](restructure/distro-boot-design.md)):
+  nine kernels from Debian, Ubuntu, Fedora and Alpine boot at 2, 4 and 8 vCPUs, Ubuntu's
+  cloud userlands boot, and Alpine's and Fedora's userlands install packages and build
+  code. Still open: musl's 32-bit maths library gives wrong results under the 64-bit x87
+  precision (`x87-doubles`); the 80-bit x87 work is the fix.
 - **P3** Emulated USB controller with keyboard and mouse (HID). Nothing needs it while
   M3 provides PS/2 for firmware and installer input; promote it if PS/2 is dropped.
 - **P3** Translation-glue and exit-cost work, and warm start through the persistent code
@@ -194,6 +209,14 @@ weeks for a first demonstration.
 - **Exit:** a stock i386 userland (static and dynamically linked, threaded) runs under
   the Debian guest, including a 32-bit toolchain build; performance recorded against
   QEMU.
+- **Closed** (December 1, 2026). Checkpoint B: a Debian i386 userland builds CPython 3.13,
+  compared against QEMU ([findings](restructure/m2-checkpoint-b-findings.md)). The wasteful
+  design it found, 32-bit code compiled again in every process, is fixed
+  ([32-bit code reuse](restructure/m2-reuse32-findings.md)). Mixed 32/64-bit processes and
+  FS/GS limits: [checkpoint C's findings](restructure/m2-checkpoint-c-findings.md). The
+  boot-time interpreter: cases `exit-fw-natemu` and `ovmf-natemu` (`tests/boot/family.toml`),
+  [firmware-mode.md](restructure/firmware-mode.md). Deferred, as this section allows: task 6,
+  non-flat default 32-bit segments ([the M2 design](restructure/m2-32bit-design.md)).
 
 ## M3 — UEFI boot
 
@@ -213,8 +236,8 @@ weeks for a first demonstration.
   and mouse (built November 24, 2026: the control API's `send_input`, [control-api.md](control-api.md)), and
   SMBIOS tables for a firmware boot (a direct boot has them; the firmware's come with M3). The ACPI tables already include the PCI root bridge with resources and
   interrupt routing.
-- **P1** Multi-BAR, multi-function PCI. **Built** (branch `claude/pci-multibar-44dd6e`,
-  November 23, 2026, pending the integration gate;
+- **P1** Multi-BAR, multi-function PCI. **Landed** on main (built on branch
+  `claude/pci-multibar-44dd6e`, November 23, 2026; commits `f99234d6`, `83800173`;
   [the plan](restructure/pci-multibar-plan.md)): a PCI function may have up to six BARs
   of any kind (32- and 64-bit memory, I/O ports) and a slot up to eight functions.
   natemu places the BARs at launch and follows the guest when it moves them; I/O BARs go
