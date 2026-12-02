@@ -4,6 +4,7 @@
 //! whichever function's BAR currently decodes an address. A mapped BAR ([`Function::mapped`]) is not routed: the bus
 //! publishes where it decodes into the VM's region table ([`Table`]) and the guest reads and writes its device memory
 //! natively (docs/restructure/mapped-device-memory-plan.md).
+pub mod chipset;
 pub mod configuration;
 pub mod mapped_testdev;
 pub mod memory;
@@ -257,6 +258,8 @@ pub struct Bus {
     slots: Slots,
     /// Where mapped BARs are published ([`Bus::publish_to`]).
     table: Option<Table>,
+    /// The reset control register at CF9H, which sits inside the configuration address register's ports ([`Bus::reset_control`]).
+    reset: Option<chipset::ResetControl>,
 }
 impl Default for Bus {
     fn default() -> Self {
@@ -267,7 +270,11 @@ impl Bus {
     pub fn new() -> Self {
         let mut slots: Slots = std::array::from_fn(|_| std::array::from_fn(|_| None));
         slots[0][0] = Some(Arc::new(HostBridge::new()));
-        Bus { slots, table: None }
+        Bus {
+            slots,
+            table: None,
+            reset: None,
+        }
     }
     /// Function `function` of slot `slot`: slots 1-31 (slot 0 is the host bridge's), functions 0-7, function 0 before
     /// any other of its slot (PCI 3.0 6.2.1: a device implements function 0; software scans the others only when
@@ -313,6 +320,11 @@ impl Bus {
             }
         }
         requests
+    }
+    /// The reset control register: byte accesses to port CF9H, inside the configuration address register's ports
+    /// (0xCF8..0xCFC; the address register itself takes dword accesses only), go to it instead of being ignored.
+    pub fn reset_control(&mut self, reset: chipset::ResetControl) {
+        self.reset = Some(reset);
     }
     /// The region table mapped BARs are published into: required before [`Bus::install`] when some function has one.
     pub fn publish_to(&mut self, table: Table) {
@@ -420,6 +432,7 @@ impl Bus {
                 address: 0,
                 slots: slots.clone(),
                 mapped: None,
+                reset: self.reset,
             },
             Window {
                 slots,
@@ -439,6 +452,8 @@ struct ConfigPorts {
     slots: Arc<Slots>,
     /// The mapped BARs and where they decode as last published ([`Bus::install`]); `None`: none.
     mapped: Option<MappedBars>,
+    /// The reset control register at CF9H, when the machine has one.
+    reset: Option<chipset::ResetControl>,
 }
 
 /// What [`Bus::install`] gives the launch about mapped BARs.
@@ -510,6 +525,7 @@ impl Device for ConfigPorts {
     fn read(&mut self, _: usize, offset: u64, size: u64) -> Option<u64> {
         let ones = mask(size);
         Some(match offset {
+            1 if size == 1 && self.reset.is_some() => self.reset.as_ref().map_or(ones, |r| r.read().into()),
             // The address register is read as a dword; narrower reads are not claimed (3.2.2.3.2).
             0 if size == 4 => self.address.into(),
             4..=7 if offset - 4 + size <= 4 => match self.selected() {
@@ -527,6 +543,11 @@ impl Device for ConfigPorts {
     }
     fn write(&mut self, _: usize, offset: u64, size: u64, value: u64) -> bool {
         match offset {
+            1 if size == 1 && self.reset.is_some() => {
+                if let Some(r) = &mut self.reset {
+                    r.write(value as u8);
+                }
+            }
             // Only a dword write reaches the address register (3.2.2.3.2); narrower ones are ignored. It keeps
             // only the defined bits: enable, bus, device, function, register (bits 30:24 and 1:0 read 0). QEMU's
             // i440FX stores the raw value; this follows the specification.
