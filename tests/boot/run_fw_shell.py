@@ -75,6 +75,7 @@ class Driver:
         end = time.monotonic() + seconds
         while not test():
             if self.process.poll() is not None: raise RuntimeError(f'natemu exited while waiting for {what}')
+            if 'ASSERT' in self.debug(): raise RuntimeError(f'the firmware asserted while the runner waited for {what}')
             if time.monotonic() >= end: raise RuntimeError(f'no {what} within {seconds} s')
             time.sleep(0.2)
 
@@ -115,7 +116,7 @@ class Driver:
             except RpcError as e:
                 self.notes['typed'] = f'send_input: {e}'
         finally:
-            if self.process.poll() is None:
+            if self.process.poll() is None:                 # also after a failure: end the VM now
                 vm.call('quit')
                 self.notes['stopped'] = vm.wait_stopped()
             vm.close()
