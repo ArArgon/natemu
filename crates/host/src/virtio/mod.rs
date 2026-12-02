@@ -186,6 +186,9 @@ struct Waiting {
 
 #[derive(Default)]
 struct State {
+    /// Entropy: DRIVER_OK was set since the owner last looked ([`Virtio::went_live`]): it offers its ready queue to
+    /// admission once, which takes a ring that holds work and finds an empty one empty.
+    live_scan: bool,
     /// Network: used-buffer interrupts held back while the owner keeps working, and since when
     /// (raised when it goes idle, after [`COALESCE`] of them or [`COALESCE_TIME`], or when RX starves).
     owed: u32,
@@ -1056,6 +1059,7 @@ impl Virtio {
                 s.owed = 0;
                 s.owed_at = None;
                 s.owing = 0;
+                s.live_scan = false;
                 s.vectors = Default::default();
                 if let Some(pci) = self.pci.get() {
                     pci.clear_pending();
@@ -1294,12 +1298,26 @@ impl Virtio {
         if value & status::FAILED != 0 {
             s.notified = [false; MAX_QUEUES];
         }
-        if let Profile::Model(hosted) = &self.profile {
-            if old & status::DRIVER_OK == 0 && s.driver_ready() {
-                hosted.start(s.generation);
-            }
+        if old & status::DRIVER_OK == 0 && s.driver_ready() {
+            self.went_live(s);
         }
         Access::Completed(0)
+    }
+    /// The driver set DRIVER_OK (every device, both transports: the one status write). A model starts. The entropy
+    /// device's owner then looks at its queue once (distro-boot design 2.1; `live_scan`, taken in [`Self::next_work`]):
+    /// a notification before DRIVER_OK is ignored ([`Self::notify`]), as the device may (virtio 1.2 3.1.1), but Linux's
+    /// virtio-rng before 5.19 (228432551bd8) queues its first request before DRIVER_OK and waits for it with no timeout.
+    /// QEMU's virtio-rng processes its queue on this status change (`virtio_rng_set_status`), so such guests run there.
+    /// Nothing is marked pending here: the owner, which reads the ring, finds an empty one empty. The other devices stay
+    /// notification-driven, as QEMU's are (a ring the driver filled before DRIVER_OK is looked at on its first kick).
+    fn went_live(&self, s: &mut State) {
+        if let Profile::Model(hosted) = &self.profile {
+            hosted.start(s.generation);
+        }
+        if matches!(self.profile, Profile::Entropy) {
+            s.live_scan = true;
+            self.wake.ring();
+        }
     }
     /// A read of device-specific configuration, or None outside it.
     fn config_access(&self, offset: u64, size: u64, value: Option<u64>) -> Option<Access> {
@@ -1693,6 +1711,13 @@ impl Virtio {
             }
             if s.owed_at.is_some_and(|t| t.elapsed() >= COALESCE_TIME) {
                 self.raise(&mut s);
+            }
+            if std::mem::take(&mut s.live_scan) {
+                for q in 0..self.profile.queue_count() {
+                    if !self.profile.is_rx(q) && s.accepting(q) {
+                        s.notified[q] = true;
+                    }
+                }
             }
             if let Some(work) = self.admit(&mut s) {
                 return Ok(work);
@@ -2108,6 +2133,45 @@ mod tests {
         assert!(!s.in_flight.is_empty() && s.queues[0].ready && s.quiescing);
         assert!(!s.pending() && s.closing.is_none() && !s.drained && !s.stopped);
         assert_ne!(s.status, 0);
+    }
+    /// distro-boot design 2.1: Linux's virtio-rng before 5.19 (228432551bd8) queues its first request and notifies before
+    /// DRIVER_OK, then waits for it with no timeout. The early notification is ignored; setting DRIVER_OK marks nothing
+    /// pending but has the owner look once, which admits the queue (a ring with work is served, an empty one found
+    /// empty). The network device stays notification-driven.
+    #[test]
+    fn an_entropy_request_queued_before_driver_ok_is_admitted_once_it_is_set() {
+        let r = device();
+        negotiated(&r);
+        for (offset, value) in [(reg::QUEUE_SEL, 0), (reg::QUEUE_NUM, 8), (reg::QUEUE_DESC_LOW, 0x1000),
+                                (reg::QUEUE_DRIVER_LOW, 0x1800), (reg::QUEUE_DEVICE_LOW, 0x1c00), (reg::QUEUE_READY, 1)] {
+            write(&r, offset, value);
+        }
+        write(&r, reg::QUEUE_NOTIFY, 0);
+        assert!(!r.lock().pending(), "a notification before DRIVER_OK is ignored");
+        write(&r, reg::STATUS, 15);
+        {
+            let s = r.lock();
+            assert!(s.live_scan && !s.pending(), "DRIVER_OK: the owner looks once; nothing pending from the write");
+        }
+        // The owner's next look admits queue 0 (bounded: a cancel after 5 s ends a wait that never would).
+        let (cancel, done) = (AtomicBool::new(false), AtomicBool::new(false));
+        let work = std::thread::scope(|t| {
+            t.spawn(|| {
+                let t0 = Instant::now();
+                while !done.load(SeqCst) && t0.elapsed() < Duration::from_secs(5) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                cancel.store(true, SeqCst);
+            });
+            let work = r.next_work(&cancel);
+            done.store(true, SeqCst);
+            work
+        });
+        assert!(matches!(work, Ok(Work::Request { .. })), "the owner admits the queue after DRIVER_OK");
+        assert!(r.lock().in_flight.iter().any(|id| id.queue == 0) && !r.lock().live_scan);
+        let n = net();
+        live(&n, &[0, 1]);
+        assert!(!n.lock().live_scan, "the network device stays notification-driven");
     }
     /// Negotiate, lay out and enable `queues` (eight entries each), then set DRIVER_OK.
     pub(super) fn live(r: &Virtio, queues: &[u64]) {
