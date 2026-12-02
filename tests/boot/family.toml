@@ -177,6 +177,15 @@ timeout = 2400
 argv = ["tests/boot/run_ovmf.py", "--backend", "natemu", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 1, perf = true }
 
+# UEFI plan milestone P-A (docs/restructure/ovmf-plan.md): the same OVMF image from the reset vector to the EFI shell,
+# through the `natemu` CLI at 1 vCPU and 3 GiB with the Bochs display, the debug console (port 402H) and the control
+# socket: the debug log reaches BDS without an ASSERT and the shell prompt appears on COM1 (tests/boot/run_fw_shell.py;
+# it also records a snapshot of the display and what the shell answers to keys typed through the control API).
+[suite.cases."fw-shell-natemu"]
+argv = ["tests/boot/run_fw_shell.py", "--natemu", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 1, perf = true }
+timeout = 1200
+
 # The same OVMF with the APIC rate set for natemu (PcdFSBClock=24000000, natemu's 24 MHz crystal; OvmfPkgX64.dsc assumes
 # 1 GHz): `--pcd` overrides the DSC's fixed-at-build value (the generated AutoGen.h of the new build, and the report's PCD
 # section, hold 24000000 where the stock build's hold 1000000000), and the image is the stock one's size with other code.
