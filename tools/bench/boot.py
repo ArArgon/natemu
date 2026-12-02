@@ -22,7 +22,9 @@ import argparse, json, os, pathlib, re, signal, subprocess, sys, time
 ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 HERE = pathlib.Path(__file__).resolve().parent
 # natemu's /proc/cpuinfo flags but: QEMU lacks xsavec (TCG implements no XSAVEC), nonstop_tsc and tsc_known_freq (TCG offers
-# no invtsc and no leaf 15H).
+# no invtsc and no leaf 15H), and mce and mca: natemu presents them with no bank since December 2 (Windows requires them;
+# Linux's machine-check code then has nothing to poll), QEMU's TCG would present banks, so they stay off there and Linux's
+# machine-check work is nil on both.
 QCPU = 'Haswell,-pcid,-hle,-rtm,-invpcid,-tsc-deadline,-erms,-mca,-mce,+sha-ni,+adx,+clflushopt,+clwb,+smep,+umip'
 
 

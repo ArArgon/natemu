@@ -26,7 +26,8 @@ ACCESS = {'none': 'NONE', 'ro': 'RO', 'rw': 'RW', 'owned-by-LAPIC': 'LAPIC'}
 # Rules the resident checks itself; the others are implied by `access` and `writable` (always_gp*, reserved_gp,
 # ucode_low32_zero, misc_enable: a set bit outside the writable mask is #GP) or by the LAPIC owner (lapic_owner).
 RULE_BITS = {'canonical': 'CANONICAL', 'mtrr_type_low_byte': 'MTRR_TYPE_LOW_BYTE', 'mtrr_type_all_bytes': 'MTRR_TYPE_ALL_BYTES',
-             'pat_type_all_bytes': 'PAT_TYPE_ALL_BYTES', 'apic_base_extd_needs_en': 'APIC_BASE_EXTD_NEEDS_EN', 'efer': 'EFER'}
+             'pat_type_all_bytes': 'PAT_TYPE_ALL_BYTES', 'apic_base_extd_needs_en': 'APIC_BASE_EXTD_NEEDS_EN', 'efer': 'EFER',
+             'lock_bit0': 'LOCK_BIT0'}
 CR0_START, EFER_START = 0x80010011, 0xd00          # the drivers' long-mode start-up controls (EFER context of the vectors)
 
 # Inputs of the vectors.
@@ -150,6 +151,10 @@ def render():
     w(f'/// The virtual firmware\'s MTRR state (`parameters.mtrr_initial`, selected "{d["parameters"]["mtrr_initial"]["selected"]}":')
     w('/// RAM write-back, devices uncached; owner decision October 28), applied over the architectural reset.')
     w(f'pub const MTRR_INITIAL: [(u32, u64); {len(st)}] = [{", ".join(f"({h(k)}, {h(v)})" for k, v in sorted(st.items()))}];')
+    fw = p.firmware_values()
+    w('/// The other MSRs the virtual firmware leaves (`firmware` in the profile, e.g. IA32_FEATURE_CONTROL locked), applied with')
+    w('/// [`MTRR_INITIAL`] by `crate::cpu::reset_msrs`; a firmware boot starts at the reset values.')
+    w(f'pub const FIRMWARE: [(u32, u64); {len(fw)}] = [{", ".join(f"({h(k)}, {h(v)})" for k, v in sorted(fw.items()))}];')
     w('')
     # ---- vectors ----
     w('/// `cpu_profile.py`\'s answers, for `crate::cpu`\'s tests.')
@@ -176,6 +181,7 @@ def render():
     w('    /// IA32_MISC_ENABLE: accepted write -> value read back')
     w(f'    pub const MISC_ENABLE: [(u64, u64); {len(me)}] = [{", ".join(f"({h(v)}, {h(p.misc_enable_after_write(v))})" for v in me)}];')
     rs = [(i, I(p.msr(i)['reset'])) for i in sorted(p._msr) if p.msr(i)['access'] in ('rw', 'ro')]
+    st = {**st, **p.firmware_values()}
     rs = [(i, st.get(i, v), st.get(i, I(p.msr(i).get('reset_bsp', v)))) for i, v in rs]
     w('    /// Readable MSR -> value after reset and the firmware MTRR state: (index, AP, BSP)')
     w(f'    pub const RESET: [(u32, u64, u64); {len(rs)}] = [')

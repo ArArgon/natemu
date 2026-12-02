@@ -22,8 +22,9 @@ class Cpuid(unittest.TestCase):
         self.assertEqual(P.cpuid(0), (0x15, 0x756e6547, 0x6c65746e, 0x49656e69))     # GenuineIntel
         eax, ebx, ecx, edx = P.cpuid(1)
         self.assertEqual(eax, 0x000306C3)                                              # family 6, model 0x3c, stepping 3
-        # CPU 16: EDX FPU DE PSE TSC MSR PAE MTRR CX8 APIC(dyn) SEP PGE CMOV PAT PSE36 CLFSH MMX FXSR SSE SSE2; HT conditional
-        self.assertEqual(edx, bitset(0, 2, 3, 4, 5, 6, 8, 11, 12, 13, 15, 16, 17, 19, 23, 24, 25, 26) | 1 << 9)
+        # CPU 16: EDX FPU DE PSE TSC MSR PAE MTRR CX8 APIC(dyn) SEP PGE CMOV PAT PSE36 CLFSH MMX FXSR SSE SSE2; HT conditional;
+        # MCE (7) and MCA (14) since December 2 (sources.WIN)
+        self.assertEqual(edx, bitset(0, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14, 15, 16, 17, 19, 23, 24, 25, 26) | 1 << 9)
         # ECX SSE3 PCLMUL SSSE3 FMA CX16 PCID SSE4.1 SSE4.2 x2APIC MOVBE POPCNT AES XSAVE AVX F16C RDRAND hypervisor; OSXSAVE dynamic
         self.assertEqual(ecx, bitset(0, 1, 9, 12, 13, 17, 19, 20, 21, 22, 23, 25, 26, 28, 29, 30, 31))
 
@@ -97,10 +98,11 @@ class ControlBits(unittest.TestCase):
     def test_masks(self):
         self.assertEqual(P.cr0_valid_mask(), bitset(0, 1, 2, 3, 4, 5, 16, 18, 29, 30, 31))
         # plan section 1 CR4 row: DE TSD PSE PAE PGE PCE OSFXSR OSXMMEXCPT FSGSBASE OSXSAVE SMEP; UMIP (November 3); MCE
-        # without CPUID.1:EDX.MCE (the recorded deviation, November 22)
+        # (a recorded deviation without CPUID.1:EDX.MCE from November 22; with the feature since December 2)
         self.assertEqual(P.cr4_valid_mask(), bitset(2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 16, 17, 18, 20))   # PCIDE since PCID stage 1
         self.assertEqual(P.efer_valid_mask(), bitset(0, 8, 10, 11))
-        self.assertFalse(P.feature('1.edx.MCE'))
+        self.assertTrue(P.feature('1.edx.MCE'))
+        self.assertEqual(RAW['control']['cr4']['bits']['MCE']['gate'], '1.edx.MCE')
         for name in ('VME', 'PVI', 'LA57', 'VMXE', 'SMXE', 'SMAP', 'PKE', 'CET', 'PKS', 'UINTR', 'KL'):
             self.assertFalse(RAW['control']['cr4']['bits'][name]['valid'], name)
 
@@ -120,8 +122,25 @@ class Msrs(unittest.TestCase):
         self.assertEqual(P.arch_capabilities(False), bitset(6, 8, 13, 14, 15, 26, 27, 62))
         self.assertEqual(P.arch_capabilities(True), bitset(0, 6, 8, 13, 14, 15, 26, 27, 62))
 
+    def test_windows_registers(self):
+        # December 2 (sources.WIN): MCE and MCA (Windows' feature mask 789F3FDH, APIC bit 9 dynamic); IA32_FEATURE_CONTROL 0 at
+        # power-on with Lock alone writable, 1 (locked, nothing enabled) from the virtual firmware, every write #GP once locked
+        # (SDM Vol.4 Table 2-2 3AH); IA32_TSC_ADJUST 0, any value (Vol.3 17.17.3), its CPUID bit clear; IA32_MCG_CAP 0,
+        # read-only (15.3.1.1); IA32_MCG_STATUS 0, bits 2:0 writable (15.3.1.2).
+        self.assertEqual(P.cpuid(1)[3] & 0x789F3FD, 0x789F3FD)
+        self.assertTrue(P.feature('1.edx.MCA'))
+        self.assertFalse(P.feature('7.0.ebx.TSC_ADJUST'))
+        for idx, reset in ((0x3a, 0), (0x3b, 0), (0x179, 0), (0x17a, 0)):
+            self.assertTrue(P.msr_read_ok(idx), hex(idx))
+            self.assertEqual(cp._i(P.msr(idx)['reset']), reset, hex(idx))
+        self.assertEqual(P.firmware_values(), {0x3a: 1})
+        for b in range(64): (self.ok if b == 0 else self.gp)(0x3a, 1 << b, old=0)
+        for v in (0, 1, 5): self.gp(0x3a, v, old=1); self.gp(0x179, v)
+        for v in (0, 1, 1 << 63, cp.MASK64): self.ok(0x3b, v)
+        for b in range(64): (self.ok if b < 3 else self.gp)(0x17a, 1 << b)
+
     def test_absent_is_gp(self):
-        for idx in (0xce, 0x140, 0x79, 0x3b, 0x6e0, 0xda0, 0x48, 0x1d9, 0x179, 0x12345678, 0xc0000104):
+        for idx in (0xce, 0x140, 0x79, 0x6e0, 0xda0, 0x48, 0x1d9, 0x17b, 0x280, 0x400, 0x473, 0x4d0, 0x12345678, 0xc0000104):
             self.assertFalse(P.msr_read_ok(idx), hex(idx))
             self.gp(idx, 0)
 
@@ -382,7 +401,7 @@ class Catalogue(unittest.TestCase):
         self.fires(self.mutate('TSC_ADJUST', msrs=['0x10a']), 'TSC_ADJUST', 'clear but MSR 0x10a present')
 
     def test_msr_listed_under_an_advertised_feature_is_missing(self):
-        self.fires(self.mutate('RDTSCP', msrs=['0x3b']), 'RDTSCP', 'MSR 0x3b missing')
+        self.fires(self.mutate('RDTSCP', msrs=['0x6e0']), 'RDTSCP', 'MSR 0x6e0 missing')
 
     def test_cr4_listing_follows_the_control_gates(self):
         self.fires(self.mutate('UMIP', cr4=None), 'CR4.UMIP')

@@ -14,7 +14,7 @@ MASK64 = (1 << 64) - 1
 MTRR_TYPES = (0, 1, 4, 5, 6)           # UC, WC, WT, WP, WB (SDM Vol.3 11.11.2.1)
 PAT_TYPES = MTRR_TYPES + (7,)          # plus UC-  (SDM Vol.3 11.12.2)
 RULES = {'canonical', 'reserved_gp', 'apic_base_extd_needs_en', 'ucode_low32_zero', 'misc_enable', 'mtrr_type_low_byte',
-         'mtrr_type_all_bytes', 'pat_type_all_bytes', 'efer', 'always_gp', 'always_gp_on_write', 'lapic_owner'}
+         'mtrr_type_all_bytes', 'pat_type_all_bytes', 'efer', 'always_gp', 'always_gp_on_write', 'lapic_owner', 'lock_bit0'}
 # ---- the feature catalogue's judgement (cpu-features plan sec. 2.1) -------------------------------------------------------
 # Arm features the host provides on every supported machine: fexc feature names, copied from the plan's appendix
 # ("the host floor", the M1, M2 and M4 in common, ECV left out). The source of truth moves to `admission::FEATURES`' floor flags (chunk 2);
@@ -228,8 +228,9 @@ class Profile:
         if 'lapic_owner' in e['write_rules']: raise ValueError('x2APIC MSR: decided by the LAPIC owner')
         return True
 
-    def msr_write_ok(self, index, value, *, cr0=None, efer=None):
-        """False => #GP(0). Context (`cr0` for EFER.LME vs PG, `efer` the old value) is checked only when given."""
+    def msr_write_ok(self, index, value, *, cr0=None, efer=None, old=None):
+        """False => #GP(0). Context (`cr0` for EFER.LME vs PG, `efer` the old value; `old`, the MSR's current value, for a
+        `lock_bit0` register: locked while its bit 0 is set) is checked only when given."""
         e = self.msr(index)
         value &= MASK64
         if e is None or e['access'] in ('none', 'ro'): return False
@@ -239,12 +240,18 @@ class Profile:
             if value & ~_i(e['writable_mask']): return False
             return not (cr0 is not None and efer is not None and cr0 >> 31 & 1 and (value ^ efer) >> 8 & 1)
         if value & ~_i(e['writable_mask']): return False
+        if 'lock_bit0' in rules and old is not None and old & 1: return False
         if 'canonical' in rules and not canonical(value, self.d['identity']['maxlinaddr']): return False
         if 'mtrr_type_low_byte' in rules and value & 0xFF not in MTRR_TYPES: return False
         if 'mtrr_type_all_bytes' in rules and any(b not in MTRR_TYPES for b in value.to_bytes(8, 'little')): return False
         if 'pat_type_all_bytes' in rules and any(b not in PAT_TYPES for b in value.to_bytes(8, 'little')): return False
         if 'apic_base_extd_needs_en' in rules and value >> 10 & 1 and not value >> 11 & 1: return False
         return True
+
+    def firmware_values(self):
+        """{msr index: value} of the MSRs whose `firmware` value cpu::reset_msrs gives over the reset one (besides the MTRRs of
+        `mtrr_state`): what natemu's virtual firmware leaves for a kernel or program start; a firmware boot starts at reset."""
+        return {_i(e['index']): _i(e['firmware']) for e in self.d['msrs'] if 'firmware' in e}
 
     def arch_capabilities(self, csv3):
         """IA32_ARCH_CAPABILITIES as a host presents it: the profile's value, plus `host_bits` (RDCL_NO) when the host
@@ -462,6 +469,8 @@ class Profile:
             if self.feature('7.0.edx.MD_CLEAR') or _i(ac['reset']) >> 5 & 1: err('MD_CLEAR/MDS_NO set (owner decision November 5: both 0)')
         me = self._msr[0x1a0]
         if _i(me['reset']) != 0x1801 or _i(me['committed_bits']) != 1 << 0 | 1 << 22: err('MISC_ENABLE reset/committed bits')
+        for i, v in self.firmware_values().items():
+            if not self.msr_write_ok(i, v, old=_i(self.msr(i)['reset'])): err(f'MSR {i:#x}: firmware value {v:#x} is not writable from its reset')
         # 7 kernel sites
         for s in d['kernel_msr_sites']:
             m, g = _i(s['msr']), s['gate']

@@ -116,7 +116,7 @@ EXPECTED = (
     r'Cannot find an available gap in the 32-bit address range',
     r'PCI devices with unassigned 32-bit BARs may not work!',
     r'PCI: Fatal: No config space access function found',
-    # natemu: the CPU profile exposes no MCE/MCA.
+    # natemu before December 2 (the CPU profile exposed no MCE/MCA; QEMU's control runs with -mce,-mca, tools/bench/boot.py).
     r'mce: Unable to init MCE device \(rc: -5\)',
     # natemu: Linux zeroes the MADT wakeup structure's mailbox address after reading it (arch/x86/kernel/acpi/
     # madt_wakeup.c, acpi_mp_disable_offlining: a Linux convention against kexec) and ACPICA's later full verification

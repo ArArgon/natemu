@@ -5152,7 +5152,8 @@ fn transaction(s: &mut State, i: System) -> Result<(), [u64; 3]> {
                 false
             } else {
                 let v = gpr(2) << 32 | gpr(0) & 0xffff_ffff;
-                if !cpu::write_ok(&m, v, c.cr0, c.efer) {
+                // IA32_FEATURE_CONTROL once its Lock is set: every write (`cpu::locked`).
+                if !cpu::write_ok(&m, v, c.cr0, c.efer) || cpu::locked(&m, msr_get(at)) {
                     return Err(GP);
                 }
                 match index {
@@ -5160,7 +5161,13 @@ fn transaction(s: &mut State, i: System) -> Result<(), [u64; 3]> {
                     // The bank's bases, which every block entry writes into the guest-state page (I7): no flush.
                     cpu::MSR_FS_BASE => s.cpu.seg[SREG_FS].base = v,
                     cpu::MSR_GS_BASE => s.cpu.seg[SREG_GS].base = v,
-                    cpu::MSR_TSC => msr_set(at, v.wrapping_sub(tsc().wrapping_sub(msr_get(at)))),
+                    // The vCPU's TSC offset and IA32_TSC_ADJUST move together (SDM Vol.3 17.17.3, `cpu::tsc_write`).
+                    cpu::MSR_TSC | cpu::MSR_TSC_ADJUST => {
+                        let (t, a) = (slot(cpu::MSR_TSC), slot(cpu::MSR_TSC_ADJUST));
+                        let (offset, adjust) = cpu::tsc_write(index, v, tsc(), msr_get(t), msr_get(a));
+                        msr_set(t, offset);
+                        msr_set(a, adjust);
+                    }
                     cpu::MSR_MISC_ENABLE => msr_set(at, cpu::misc_enable_after_write(v)),
                     // EN/EXTD and the base select the LAPIC's mode and page (X3: its transitions, [`lapic::set_base`]).
                     cpu::MSR_APIC_BASE => lapic::set_base(s, v)?,

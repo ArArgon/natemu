@@ -39,6 +39,17 @@ argv = ["tests/system/run_frame_randomization.py", "--max-block", "1", "--fexc",
 argv = ["tests/system/run_cpu_forms.py", "--fexc", "{fexc}", "--out", "{out}"]
 smoke = true
 
+# The machine-check architecture and the MSRs Windows reads without a fault handler (tools/models/cpu_profile.json sources.WIN):
+# CPUID.1:EDX MCE and MCA, IA32_FEATURE_CONTROL, IA32_TSC_ADJUST (its coupling to the TSC), IA32_MCG_CAP and IA32_MCG_STATUS,
+# and what no bank leaves absent, against values written from the SDM (tests/system/run_cpu_model.py). `-mutated`: the
+# negative control (the first check expects a wrong value).
+[suite.cases."cpu-model"]
+argv = ["tests/system/run_cpu_model.py", "--fexc", "{fexc}", "--out", "{out}"]
+smoke = true
+
+[suite.cases."cpu-model-mutated"]
+argv = ["tests/system/run_cpu_model.py", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+
 [suite.cases."maskmovq"]
 argv = ["tests/system/run_maskmovq.py", "--no-build", "--fexc", "{fexc}", "--out", "{out}"]
 smoke = true

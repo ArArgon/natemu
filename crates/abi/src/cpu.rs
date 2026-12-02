@@ -6,6 +6,10 @@ use crate::cpu_profile::{self as profile, Msr, access, rule};
 
 pub const MSR_TSC: u32 = 0x10;
 pub const MSR_APIC_BASE: u32 = 0x1b;
+pub const MSR_FEATURE_CONTROL: u32 = 0x3a;
+pub const MSR_TSC_ADJUST: u32 = 0x3b;
+pub const MSR_MCG_CAP: u32 = 0x179;
+pub const MSR_MCG_STATUS: u32 = 0x17a;
 pub const MSR_SYSENTER_CS: u32 = 0x174;
 pub const MSR_SYSENTER_ESP: u32 = 0x175;
 pub const MSR_SYSENTER_EIP: u32 = 0x176;
@@ -269,6 +273,23 @@ pub fn write_ok(m: &Msr, value: u64, cr0: u64, efer: u64) -> bool {
         || has(rule::PAT_TYPE_ALL_BYTES) && !bytes(&|t| mtrr_type(t) || t == 7) // and UC- (11.12.2)
         || has(rule::APIC_BASE_EXTD_NEEDS_EN) && value >> 10 & 1 != 0 && value >> 11 & 1 == 0)
 }
+/// A WRMSR of the TSC or of IA32_TSC_ADJUST (`index`, already accepted by [`write_ok`]) of `value`, with `now` the vCPU's TSC
+/// before it, `offset` the TSC slot (what the vCPU adds to the common count) and `adjust` IA32_TSC_ADJUST: the slots' values
+/// after it. SDM Vol.3 17.17.3: a write adding X to the TSC adds X to IA32_TSC_ADJUST, and a write adding X to
+/// IA32_TSC_ADJUST adds X to the TSC, so TSC - IA32_TSC_ADJUST (the count since reset) runs on unchanged by either.
+pub const fn tsc_write(index: u32, value: u64, now: u64, offset: u64, adjust: u64) -> (u64, u64) {
+    let delta = if index == MSR_TSC_ADJUST {
+        value.wrapping_sub(adjust)
+    } else {
+        value.wrapping_sub(now)
+    };
+    (offset.wrapping_add(delta), adjust.wrapping_add(delta))
+}
+/// A register locked by its bit 0 (`rule::LOCK_BIT0`: IA32_FEATURE_CONTROL) holding `current` with that bit set: every WRMSR is
+/// #GP(0) whatever [`write_ok`] says of the value (SDM Vol.4 Table 2-2 3AH bit 0), until the next power-on.
+pub const fn locked(m: &Msr, current: u64) -> bool {
+    m.rules & rule::LOCK_BIT0 != 0 && current & 1 != 0
+}
 /// Canonical for the profile's linear-address width.
 pub fn canonical(v: u64) -> bool {
     let shift = 64 - profile::MAXLINADDR;
@@ -291,7 +312,8 @@ pub const fn arch_capabilities(rdcl_no: bool) -> u64 {
             0
         }
 }
-/// A vCPU's MSRs after reset (vCPU 0 is the BSP) with the virtual firmware's MTRR state applied.
+/// A vCPU's MSRs after reset (vCPU 0 is the BSP) with the virtual firmware's state applied: its MTRRs
+/// ([`profile::MTRR_INITIAL`]) and the other registers it leaves ([`profile::FIRMWARE`]: IA32_FEATURE_CONTROL locked).
 pub const fn reset_msrs(bsp: bool) -> Msrs {
     let mut out = power_on_msrs(bsp);
     let mut i = 0;
@@ -300,6 +322,13 @@ pub const fn reset_msrs(bsp: bool) -> Msrs {
         while k < profile::MTRR_INITIAL.len() {
             if profile::MTRR_INITIAL[k].0 == profile::MSRS[i].index {
                 out[i] = profile::MTRR_INITIAL[k].1;
+            }
+            k += 1;
+        }
+        k = 0;
+        while k < profile::FIRMWARE.len() {
+            if profile::FIRMWARE[k].0 == profile::MSRS[i].index {
+                out[i] = profile::FIRMWARE[k].1;
             }
             k += 1;
         }
@@ -637,6 +666,73 @@ mod tests {
         }
     }
 
+    /// The registers Windows reads without a fault handler and MCE/MCA (December 2, `cpu_profile.json` sources.WIN), as the
+    /// SDM defines them: CPUID.1:EDX MCE (7) and MCA (14) set, CPUID.(7,0):EBX TSC_ADJUST (1) clear; IA32_FEATURE_CONTROL 0 at
+    /// power-on, its Lock alone writable, locked with nothing enabled after the virtual firmware (Vol.4 Table 2-2 3AH); IA32_TSC_ADJUST 0 at reset, any value writable;
+    /// IA32_MCG_CAP 0 (no bank, Vol.3 15.3.1.1) and read-only; IA32_MCG_STATUS 0, RIPV/EIPV/MCIP writable, LMCE_S and 63:3
+    /// reserved (15.3.1.2); MCG_CTL, MCG_EXT_CTL, the banks and their CTL2 absent.
+    #[test]
+    fn machine_check_and_windows_registers_follow_the_sdm() {
+        let d = Dynamic {
+            vcpus: 1,
+            vcpu: 0,
+            cr4: 0,
+            apic_base: 0xfee0_0900,
+            misc_enable: 0x1801,
+            xcr0: 1,
+        };
+        let edx = cpuid(1, 0, &d)[3];
+        assert_eq!((edx >> 7 & 1, edx >> 14 & 1), (1, 1));
+        // Windows' KiInitializeProcessor feature mask (bugcheck 0x5D without every bit).
+        assert_eq!(edx & 0x789_f3fd, 0x789_f3fd);
+        assert_eq!(cpuid(7, 0, &d)[1] >> 1 & 1, 0, "TSC_ADJUST not enumerated");
+        assert_ne!(profile::CR4_VALID & 1 << 6, 0, "CR4.MCE");
+        let (ap, bsp) = (reset_msrs(false), reset_msrs(true));
+        let m = |index| profile::MSRS[slot(index)];
+        for (index, reset) in [(MSR_FEATURE_CONTROL, 1), (MSR_TSC_ADJUST, 0), (MSR_MCG_CAP, 0), (MSR_MCG_STATUS, 0)] {
+            assert!(read_ok(&m(index)), "{index:#x}");
+            assert_eq!((ap[slot(index)], bsp[slot(index)]), (reset, reset), "{index:#x}");
+        }
+        // IA32_FEATURE_CONTROL: 0 at power-on (a firmware boot), which may then set Lock and nothing else (no VMX, SMX, SGX
+        // or LMCE to enable); locked, as the virtual firmware leaves it for every other start, every write is #GP(0).
+        let fc = m(MSR_FEATURE_CONTROL);
+        for bsp in [false, true] {
+            assert_eq!(power_on_msrs(bsp)[slot(MSR_FEATURE_CONTROL)], 0);
+        }
+        assert!(!locked(&fc, 0) && locked(&fc, 1) && !locked(&m(MSR_MCG_STATUS), 1));
+        for bit in 0..64 {
+            assert_eq!(write_ok(&fc, 1 << bit, v::CR0, v::EFER), bit == 0, "3AH bit {bit} unlocked");
+        }
+        for v in [0, 1, 5, 1 << 20] {
+            assert!(!write_ok(&m(MSR_MCG_CAP), v, v::CR0, v::EFER), "179H <- {v:#x}");
+        }
+        for v in [0, 1, 1 << 63, u64::MAX] {
+            assert!(write_ok(&m(MSR_TSC_ADJUST), v, v::CR0, v::EFER), "3BH <- {v:#x}");
+        }
+        for bit in 0..64 {
+            assert_eq!(write_ok(&m(MSR_MCG_STATUS), 1 << bit, v::CR0, v::EFER), bit < 3, "17AH bit {bit}");
+        }
+        for index in [0x17b, 0x280, 0x29f, 0x400, 0x473, 0x4d0] {
+            assert!(msr(index).is_none(), "{index:#x} absent");
+        }
+    }
+
+    /// SDM Vol.3 17.17.3: writing the TSC moves IA32_TSC_ADJUST by the same amount, writing IA32_TSC_ADJUST moves the TSC.
+    #[test]
+    fn tsc_and_tsc_adjust_move_together() {
+        // The common count is 1000, the offset 5: the TSC reads 1005, TSC_ADJUST 0.
+        let (count, offset) = (1000u64, 5u64);
+        let (o, a) = tsc_write(MSR_TSC, 300, count + offset, offset, 0);
+        assert_eq!((count.wrapping_add(o), a), (300, 300u64.wrapping_sub(1005)));
+        let (o2, a2) = tsc_write(MSR_TSC_ADJUST, 40, count.wrapping_add(o), o, a);
+        assert_eq!((count.wrapping_add(o2), a2), (300u64.wrapping_add(40u64.wrapping_sub(a)), 40));
+        // TSC - TSC_ADJUST is the count plus the reset offset whatever was written.
+        for (o, a) in [(o, a), (o2, a2)] {
+            assert_eq!(count.wrapping_add(o).wrapping_sub(a), count + offset);
+        }
+        assert_eq!(tsc_write(MSR_TSC_ADJUST, 7, 0, 0, 7), (0, 7), "the same value: nothing moves");
+    }
+
     /// IA32_ARCH_CAPABILITIES (PCID plan P1): read-only (WRMSR #GP for every value), RDCL_NO (bit 0) only with the host's
     /// FEAT_CSV3, the other bits the profile's; CPUID.(7,0):EDX[29] enumerates it, MD_CLEAR (EDX[10]) stays clear.
     #[test]
@@ -739,7 +835,7 @@ mod tests {
         for bsp in [false, true] {
             let (on, fw) = (power_on_msrs(bsp), reset_msrs(bsp));
             for (i, m) in profile::MSRS.iter().enumerate() {
-                if is_mtrr(m.index) {
+                if is_mtrr(m.index) || m.index == MSR_FEATURE_CONTROL {
                     assert_eq!(on[i], 0, "{:#x}", m.index);
                 } else {
                     assert_eq!(on[i], fw[i], "{:#x}", m.index);

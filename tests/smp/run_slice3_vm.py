@@ -970,7 +970,9 @@ def profile_program(n):
     prog = {'format': 'natemu-smp-v1', 'name': f'profile@{n}', 'ncpu': n, 'system': True, 'bodies': bodies, 'cpus': cpus, 'memory': memory}
     # The firmware's MTRRs follow the VM's guest RAM (the driver's `--ram`/NATEMU_RAM, hex; default 2 GiB).
     ram = int(os.environ.get('NATEMU_RAM', '0x80000000').removeprefix('0x'), 16)
-    reset = {**{m: cp._i(P.msr(m)['reset']) for m in readable}, **P.mtrr_state(min(ram, 3 << 30))}
+    # The program driver starts every vCPU with the virtual firmware's MSRs (`cpu::reset_msrs`): its MTRRs, and the other
+    # registers it leaves (`firmware` values: IA32_FEATURE_CONTROL locked).
+    reset = {**{m: cp._i(P.msr(m)['reset']) for m in readable}, **P.mtrr_state(min(ram, 3 << 30)), **P.firmware_values()}
     # IA32_ARCH_CAPABILITIES: RDCL_NO is advertised only with the speculation-barrier switch on (and host FEAT_CSV3); the
     # program driver runs it off (PCID plan P1, "Measured (P1)"), so RDCL_NO is 0 here whatever the host.
     reset[0x10a] = P.arch_capabilities(False)

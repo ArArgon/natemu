@@ -12,7 +12,8 @@
   "SDM": "Intel SDM revision 092 volume/section named in each entry",
   "census": "experiments/track03/kernel-census/results.md and forms-kernel.tsv",
   "EXC": "`exceptions`/`simd_fp`/`tests` of a catalogue entry: the SDM exception class of the feature's instructions (Intel SDM Vol.2A sec. 2.4-2.8 \"Exception classes\" tables for the SSE and VEX Types, each instruction's \"Exceptions\" section for the others); `tests` lists the corpora under tools/ whose text contains forms of this feature and that judge faults of its class (#UD/#NM gating, memory faults, alignment, #AC, #XM); a built feature with none carries `test_gap` saying so instead of a decorative list. Legacy SSE classes are 1-5 and 7; 6, 8 and 11-13 are VEX-only",
-  "baseline": "`baseline: true` on an advertised capability bit: part of every x86-64 or PC platform (paging, MSRs, TSC, PAT, NX, x2APIC, ...); the startup line names the advertised features beyond x86-64-v3 except these"
+  "baseline": "`baseline: true` on an advertised capability bit: part of every x86-64 or PC platform (paging, MSRs, TSC, PAT, NX, x2APIC, ...); the startup line names the advertised features beyond x86-64-v3 except these",
+  "WIN": "Windows boot requirements found by the exp-winpe experiment (December 2, 2026; Windows PE to its prompt and the Windows 10 IoT ISO to Setup through OVMF): CPUID.1:EDX MCE and MCA, and RDMSR of 3AH, 3BH and 179H with no fault handler"
  },
  "identity": {
   "vendor": "GenuineIntel",
@@ -289,7 +290,7 @@
    "eax": "0x306c3",
    "ebx": "0x800",
    "ecx": "0xf6fa3203",
-   "edx": "0x78bb97d",
+   "edx": "0x78bf9fd",
    "source": "CPU 16 (CLM-03-01-16)",
    "dynamic": {
     "ebx": "bits 31:24 initial APIC ID (x2APIC ID & 0xff); bits 23:16 = N logical CPUs (CPU 16); bits 15:8 = 8 (CLFLUSH line 64 B / 8)",
@@ -833,8 +834,19 @@
      },
      "7": {
       "name": "MCE",
-      "state": "clear",
-      "source": "not advertised: natemu raises no machine check; CR4.MCE is valid nonetheless (control.cr4.bits.MCE, a recorded deviation)"
+      "state": "advertised",
+      "cr4": [
+       "MCE"
+      ],
+      "exceptions": [
+       "none"
+      ],
+      "simd_fp": false,
+      "tests": [
+       "tests/system/run_cpu_model.py"
+      ],
+      "baseline": true,
+      "source": "SDM Vol.2A CPUID (EDX bit 7: exception 18 defined, CR4.MCE controls it) and Vol.3 15.10.1; Windows: its kernel's KiInitializeProcessor bugchecks 0x5D (UNSUPPORTED_PROCESSOR) unless CPUID.1:EDX has every bit of 789F3FDH, MCE and MCA among them (experiment exp-winpe, December 2, 2026: Windows PE and the Windows 10 IoT installer through OVMF). natemu has no source of a machine check: #MC (vector 18) is never delivered, so CR4.MCE enables nothing (as before, when the bit was accepted without the feature: a deviation this retires)"
      },
      "8": {
       "name": "CX8",
@@ -922,11 +934,20 @@
      },
      "14": {
       "name": "MCA",
-      "state": "clear",
+      "state": "advertised",
       "msrs": [
-       "0x179"
+       "0x179",
+       "0x17a"
       ],
-      "source": "msrs: SDM Vol.4 ch.2 (the MSR exists only with the feature); moved from cpu_profile.py FEATURE_MSRS/ABSENT_WHEN_CLEAR"
+      "exceptions": [
+       "none"
+      ],
+      "simd_fp": false,
+      "tests": [
+       "tests/system/run_cpu_model.py"
+      ],
+      "baseline": true,
+      "source": "SDM Vol.2A CPUID (EDX bit 14: IA32_MCG_CAP gives the number of error-reporting banks) and Vol.3 15.3.1: IA32_MCG_CAP reads 0, no bank and no optional register (MCG_CTL, MCG_EXT_CTL, CMCI, LMCE), so the architecture is IA32_MCG_CAP and IA32_MCG_STATUS only; Windows: its kernel's KiInitializeProcessor bugchecks 0x5D (UNSUPPORTED_PROCESSOR) unless CPUID.1:EDX has every bit of 789F3FDH, MCE and MCA among them (experiment exp-winpe, December 2, 2026: Windows PE and the Windows 10 IoT installer through OVMF). Linux (K kernel/cpu/mce/core.c mcheck_cpu_init) reads both and idles with 0 banks"
      },
      "15": {
       "name": "CMOV",
@@ -1262,10 +1283,7 @@
      "1": {
       "name": "TSC_ADJUST",
       "state": "clear",
-      "msrs": [
-       "0x3b"
-      ],
-      "source": "msrs: SDM Vol.4 ch.2 (the MSR exists only with the feature); moved from cpu_profile.py FEATURE_MSRS/ABSENT_WHEN_CLEAR"
+      "source": "not advertised (Linux keeps its TSC_ADJUST code off: K kernel/tsc.c, kernel/tsc_sync.c). IA32_TSC_ADJUST (3BH) is present nonetheless (`msrs`: none of its own), a recorded deviation (December 2, 2026): the SDM enumerates the MSR by this bit (Vol.4 Table 2-2), Windows reads it without a fault handler (sources.WIN). It behaves as SDM Vol.3 17.17.3 says (msrs 0x3b)"
      },
      "2": {
       "name": "SGX",
@@ -2405,9 +2423,9 @@
     },
     "MCE": {
      "bit": 6,
-     "gate": "arch",
+     "gate": "1.edx.MCE",
      "valid": true,
-     "note": "A recorded deviation (M2 Part 2, November 22: decided by the session, under the owner's delegation; the owner later confirmed minor deviations are fine as long as OS boots are unaffected): MOV CR4 accepts MCE although CPUID.1:EDX.MCE is clear, where SDM Vol.3 2.5 makes the bit reserved (#GP(0)). Every x86-64 CPU has MCE, natemu never raises a machine check (the bit enables nothing), and firmware sets it unconditionally: OVMF's reset vector loads CR4 = 640H. QEMU's TCG accepts it the same way."
+     "note": "Valid with CPUID.1:EDX.MCE (SDM Vol.3 2.5), advertised since December 2, 2026 (Windows requires it). Before, the bit was accepted without the feature, a recorded deviation (M2 Part 2, November 22: OVMF's reset vector loads CR4 = 640H); the feature now makes it architectural. natemu never raises a machine check, so the bit enables nothing."
     },
     "PGE": {
      "bit": 7,
@@ -2575,7 +2593,7 @@
    "writable_mask": "0xffffffffffffffff",
    "write_rules": [],
    "side_effects": [
-    "write sets the per-vCPU offset; crystal and LAPIC countdown unchanged; read = common TSC + offset"
+    "write sets the per-vCPU offset and moves IA32_TSC_ADJUST by the same amount (SDM Vol.3 17.17.3); crystal and LAPIC countdown unchanged; read = common TSC + offset"
    ],
    "source": [
     "CPU 13 (CLM-03-01-13)",
@@ -2584,7 +2602,7 @@
    "kernel": [
     "reached as RDTSC/RDTSCP, not by a WRMSR in the fetched sources"
    ],
-   "note": "Linux boot sets TSC through tsc_adjust/sync only when TSC_ADJUST exists: not advertised"
+   "note": "Linux boot sets TSC through tsc_adjust/sync only when CPUID advertises TSC_ADJUST: not advertised (the MSR is present, a recorded deviation: 0x3b)"
   },
   {
    "index": "0x17",
@@ -2629,6 +2647,50 @@
     "apic.c:1180-1182,1965-1993,2465-2468"
    ],
    "note": "Reset 0xfee00900 for the BSP (BSP bit 8), 0xfee00800 for APs: SDM default base, not stated in a CPU record. Bit 8 is R/W (SDM Vol.4 Table 2-2; KVM's reserved mask is 0x2ff and the bits above MAXPHYADDR): writable, so the BSP may write back the value it reads."
+  },
+  {
+   "index": "0x3a",
+   "name": "IA32_FEATURE_CONTROL",
+   "scope": "per_vcpu",
+   "access": "rw",
+   "reset": "0x0",
+   "writable_mask": "0x1",
+   "write_rules": [
+    "reserved_gp",
+    "lock_bit0"
+   ],
+   "side_effects": [
+    "power-on 0 (SDM Vol.3 \"Enabling and Entering VMX Operation\": cleared at power-up), as a firmware boot starts; every other start (a kernel or program boot, where natemu plays the firmware: cpu::reset_msrs) begins with the firmware value 1: bit 0 (Lock) set, every enable clear (1, 2 VMX inside and outside SMX; 14:8, 15 SENTER; 17, 18 SGX; 20 LMCE). While unlocked a WRMSR may set Lock only (the enables need VMX, SMX, SGX or LMCE, none presented: #GP(0)); once Lock is set every WRMSR is #GP(0) until the next power-on (Vol.4 Table 2-2 3AH bit 0: \"when set, locks this MSR from being written\")"
+   ],
+   "source": [
+    "SDM Vol.4 Table 2-2 3AH (IA32_FEATURE_CONTROL) and Vol.3 \"Enabling and Entering VMX Operation\"",
+    "sources.WIN"
+   ],
+   "kernel": [
+    "K kernel/cpu/feat_ctl.c init_ia32_feat_ctl (rdmsrl_safe; locked: no write, sets the internal flag MSR_IA32_FEAT_CTL, which /proc/cpuinfo does not show; no VMX or SGX, so nothing else)"
+   ],
+   "note": "A recorded deviation (December 2, 2026): the SDM enumerates the MSR only with VMX, SMX, SGX or LMCE, none of which natemu presents; it is present anyway, as QEMU and KVM present it, because Windows reads it without a fault handler (sources.WIN). `firmware`: the value cpu::reset_msrs gives (what firmware leaves on real Intel cores, locked with nothing enabled); a firmware boot's own firmware may lock it.",
+   "firmware": "0x1"
+  },
+  {
+   "index": "0x3b",
+   "name": "IA32_TSC_ADJUST",
+   "scope": "per_vcpu",
+   "access": "rw",
+   "reset": "0x0",
+   "writable_mask": "0xffffffffffffffff",
+   "write_rules": [],
+   "side_effects": [
+    "0 at reset; SDM Vol.3 17.17.3: a WRMSR adding X to it adds X to the TSC, and a WRMSR to the TSC (10H) that adds X to the TSC adds X to it, so TSC - TSC_ADJUST runs on unchanged (the vCPU's TSC offset and this register move together, crates/abi cpu::tsc_write); INIT keeps it"
+   ],
+   "source": [
+    "SDM Vol.3 17.17.3 (Time-Stamp Counter Adjustment), Vol.4 Table 2-2 3BH",
+    "sources.WIN"
+   ],
+   "kernel": [
+    "K kernel/tsc_sync.c (gated on CPUID.7.0:EBX.TSC_ADJUST, clear: never reached)"
+   ],
+   "note": "Present without CPUID.(7,0):EBX[1] (not advertised): a recorded deviation (December 2, 2026), see that entry. Software that follows CPUID never touches it."
   },
   {
    "index": "0x79",
@@ -2738,7 +2800,7 @@
     "6": {
      "name": "IF_PSCHANGE_MC_NO",
      "value": 1,
-     "why": "no machine check is ever raised (MCE/MCA not presented); a code page's size change without invalidation is handled by the shadow and code caches, never a machine check"
+     "why": "no machine check is ever raised (MCE/MCA presented with no bank, IA32_MCG_CAP = 0); a code page's size change without invalidation is handled by the shadow and code caches, never a machine check"
     },
     "7": {
      "name": "TSX_CTRL",
@@ -2901,6 +2963,50 @@
     "K kernel/cpu/common.c:2019-2021 (unsafe, gated on SEP)",
     "common.c:2131-2139 (_safe)"
    ]
+  },
+  {
+   "index": "0x179",
+   "name": "IA32_MCG_CAP",
+   "scope": "per_vcpu",
+   "access": "ro",
+   "reset": "0x0",
+   "writable_mask": null,
+   "write_rules": [
+    "always_gp_on_write"
+   ],
+   "side_effects": [
+    "reads 0: Count (7:0) 0 banks, MCG_CTL_P, MCG_EXT_P, MCG_CMCI_P, MCG_TES_P, MCG_SER_P, MCG_EMC_P, MCG_ELOG_P, MCG_LMCE_P all clear (SDM Vol.3 15.3.1.1); read-only, WRMSR #GP(0)"
+   ],
+   "source": [
+    "SDM Vol.3 15.3.1.1, Vol.4 Table 2-2 179H (RO)",
+    "sources.WIN"
+   ],
+   "kernel": [
+    "K kernel/cpu/mce/core.c __mcheck_cpu_cap_init, __mcheck_cpu_init_generic (rdmsrl, gated on MCE and MCA)",
+    "kernel/cpu/mce/intel.c cmci_supported, lmce_supported (rdmsrl; no CMCI_P/LMCE_P: no further access)"
+   ],
+   "note": "No bank: IA32_MCi_CTL/STATUS/ADDR/MISC (400H-473H) and IA32_MCi_CTL2 (280H-29FH) are absent, as are MCG_CTL (17BH, MCG_CTL_P clear) and MCG_EXT_CTL (4D0H, MCG_LMCE_P clear)."
+  },
+  {
+   "index": "0x17a",
+   "name": "IA32_MCG_STATUS",
+   "scope": "per_vcpu",
+   "access": "rw",
+   "reset": "0x0",
+   "writable_mask": "0x7",
+   "write_rules": [
+    "reserved_gp"
+   ],
+   "side_effects": [
+    "0 at reset: RIPV, EIPV and MCIP (bits 2:0) describe a machine check in progress, and natemu delivers none, so they hold only what software wrote (a handler clearing MCIP); LMCE_S (bit 3) is reserved with MCG_LMCE_P clear and 63:3 are reserved: WRMSR setting one #GP(0)"
+   ],
+   "source": [
+    "SDM Vol.3 15.3.1.2 (Figure 15-3), Vol.4 Table 2-2 17AH"
+   ],
+   "kernel": [
+    "K kernel/cpu/mce/core.c mce_gather_info (mce_rdmsrl: a fault there panics), from machine_check_poll at init and on the poll timer; written only by the #MC handler"
+   ],
+   "note": "Exists with MCA (CPUID.1:EDX[14]); Linux reads it at every MCE poll, so advertising MCA without it would panic Linux."
   },
   {
    "index": "0x1a0",
@@ -3737,24 +3843,6 @@
  ],
  "absent_msrs": [
   {
-   "index": "0x3a",
-   "name": "IA32_FEATURE_CONTROL",
-   "reason": "VMX/SMX/SGX not advertised",
-   "source": "CPU 16 (CLM-03-01-16)",
-   "kernel": [
-    "K kernel/cpu/bugs.c:3149"
-   ]
-  },
-  {
-   "index": "0x3b",
-   "name": "IA32_TSC_ADJUST",
-   "reason": "CPUID.7.0.EBX[1] clear; no TSC_ADJUST",
-   "source": "CPU 9 (CLM-03-01-09), CPU 13 (CLM-03-01-13)",
-   "kernel": [
-    "K kernel/tsc.c:1100 (art, gated)"
-   ]
-  },
-  {
    "index": "0x4e",
    "name": "MSR_PPIN_CTL",
    "reason": "safe probe, #GP handled",
@@ -3834,13 +3922,6 @@
    "kernel": [
     "K kernel/cpu/intel.c:538 (_safe); process.c:344 (gated on CPUID_FAULT)"
    ]
-  },
-  {
-   "index": "0x179",
-   "name": "IA32_MCG_CAP",
-   "reason": "MCE/MCA not exposed",
-   "source": "CPU 16 (CLM-03-01-16)",
-   "kernel": []
   },
   {
    "index": "0x1c4",
@@ -3936,9 +4017,9 @@
   {
    "index": "0x400",
    "index_last": "0x473",
-   "name": "MCi_CTL/STATUS/ADDR/MISC banks and MCG_STATUS/CTL",
-   "reason": "MCE/MCA not exposed",
-   "source": "CPU 16 (CLM-03-01-16)",
+   "name": "IA32_MCi_CTL/STATUS/ADDR/MISC (the error-reporting banks)",
+   "reason": "IA32_MCG_CAP.Count = 0: no bank (SDM Vol.3 15.3.1.1)",
+   "source": "SDM Vol.3 15.3.2; sources.WIN",
    "kernel": []
   },
   {
@@ -3949,6 +4030,34 @@
    "source": "CPU 16 (CLM-03-01-16)",
    "kernel": [
     "K kernel/process.c:569-615,980 (AMD paths)"
+   ]
+  },
+  {
+   "index": "0x17b",
+   "name": "IA32_MCG_CTL",
+   "reason": "IA32_MCG_CAP.MCG_CTL_P = 0 (SDM Vol.3 15.3.1.3)",
+   "source": "SDM Vol.4 Table 2-2 17BH",
+   "kernel": [
+    "K kernel/cpu/mce/core.c __mcheck_cpu_init_generic (written only with MCG_CTL_P)"
+   ]
+  },
+  {
+   "index": "0x280",
+   "index_last": "0x29f",
+   "name": "IA32_MCi_CTL2",
+   "reason": "no bank, IA32_MCG_CAP.MCG_CMCI_P = 0 (SDM Vol.3 15.5.1)",
+   "source": "SDM Vol.4 Table 2-2 280H",
+   "kernel": [
+    "K kernel/cpu/mce/intel.c cmci_discover (only with MCG_CMCI_P)"
+   ]
+  },
+  {
+   "index": "0x4d0",
+   "name": "IA32_MCG_EXT_CTL",
+   "reason": "IA32_MCG_CAP.MCG_LMCE_P = 0 (SDM Vol.3 15.3.1.5)",
+   "source": "SDM Vol.4 Table 2-2 4D0H",
+   "kernel": [
+    "K kernel/cpu/mce/intel.c intel_init_lmce (only with MCG_SER_P and MCG_LMCE_P)"
    ]
   }
  ],
@@ -4234,6 +4343,24 @@
    "msr": "0x123",
    "safe": false,
    "gate": "cond:mitigation-feature"
+  },
+  {
+   "site": "kernel/cpu/feat_ctl.c init_ia32_feat_ctl",
+   "msr": "0x3a",
+   "safe": true,
+   "gate": null
+  },
+  {
+   "site": "kernel/cpu/mce/core.c __mcheck_cpu_cap_init",
+   "msr": "0x179",
+   "safe": false,
+   "gate": "1.edx.MCA"
+  },
+  {
+   "site": "kernel/cpu/mce/core.c mce_gather_info",
+   "msr": "0x17a",
+   "safe": false,
+   "gate": "1.edx.MCA"
   }
  ],
  "census_flags": [
