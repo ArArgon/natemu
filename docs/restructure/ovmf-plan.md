@@ -424,8 +424,9 @@ unknown.
 **Files:** `tests/boot/family.toml`, `tests/bench/family.toml`, `tools/bench/fwboot.py`, `tests/boot/run_fw_boot.py`,
 `docs/benchmarks.md`, `docs/testing.md`, `docs/roadmap.md`.
 
-- [ ] Tiers: `fw-shell-natemu` in smoke; the shell, `fw-debian-natemu-*`, the tightened ISO check and the short
-  variables case in the gate; the `-qemu` reference cases and the installations outside it (`campaign`).
+- [ ] Tiers: `fw-shell-natemu` in smoke; the shell cases and `fw-debian-natemu-*` (fast checks mode) in the gate;
+  every installer/live-ISO case (`fw-installer-*`, `fw-install-*`), the `-qemu` reference cases and the short
+  variables case outside it, in `campaign` (owner, December 2: installer ISOs are too expensive for the required list).
 - [ ] The matched control: `fw-boot-qemu` and the `-qemu` reference cases with a modern-only virtio-blk device (QEMU's
   default on `pc` is transitional, which OVMF drives with another driver), and split flash for the variables
   reference. Re-measure the control on the Mac mini M4, then `docs/benchmarks.md` gets a firmware-boot table from the
