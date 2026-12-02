@@ -140,3 +140,45 @@ network, so they are evidence that the network path works, never numbers to comp
 - `fw-install-fedora-net-natemu`: Anaconda's stage 2 from the DVD, `ip=dhcp`, and the packages from the `fedora-45`
   and `updates-released-f45` mirror lists. Rented M4, run 20261202-141335-e0c2: pass. Anaconda downloaded 429 RPMs
   (615 MiB) in about 4 min. Install 535 s, login 24 s through `Boot0007 "Fedora"`, machine checks pass.
+
+### What a user sees (stage 5)
+
+December 2, campaign cases `fw-installer-gui-debian-natemu` and `fw-installer-gui-fedora-natemu`
+(`tests/boot/run_fw_gui.py`). The ISO is a read-only virtio disk, the display is natemu's Bochs display, the
+keyboard is the PS/2 keyboard, and every key goes in through the control API's `send_input`. GRUB's menu of both ISOs
+is found as a picture that stands still (Debian's menu is graphical and writes nothing on COM1). The runner takes the
+installer's default graphical entry ("Graphical install"; Fedora's "Install Fedora 45", one Up from the menu's
+default "Test this media"), opens GRUB's editor with `e` and appends a serial console to the `linux` line, so the
+kernel's log is on COM1; it then boots the entry and takes a snapshot every 10 s.
+
+Pass: the kernel's command line has the appended console; `bochs-drm`, the driver of natemu's display device, binds
+and registers a frame buffer device after the firmware's framebuffer driver; the snapshot has more than 100
+distinct colours, is at least 640 x 480, differs from GRUB's picture and stands unchanged for 30 s; and ArrowDown
+then changes it (the installer reads the PS/2 keyboard). Each check fails on its own in `tests/boot/test_fw_gui.py`;
+`--no-display` (the run ends at once), `--expect-size 1x1` and `--timeout 12` failed as they should in real runs.
+
+| Case | Machine | Run | GRUB | Kernel | First screen | Picture |
+|---|---|---|---|---|---|---|
+| `fw-installer-gui-debian-natemu` | MacBook Air M3 | 20261202-144936-802f | 14.7 s | 21.7 s | 63 s: language list | 1024 x 768, 1954 colours |
+| `fw-installer-gui-debian-natemu` | Mac mini M4 | 20261202-144825-6217 | 13.9 s | 20.9 s | 62 s | the same digest as the M3's |
+| `fw-installer-gui-fedora-natemu` | MacBook Air M3 | 20261202-144936-802f | 14.6 s | 24.5 s | 138 s: Anaconda's welcome | 1024 x 768, 6598 colours |
+
+(Seconds from the start of natemu; one observation each, not benchmark numbers.)
+
+- **Linux's display driver:** on both ISOs the firmware's framebuffer (OVMF's GOP, the Bochs display in its VBE mode at
+  `c0000000`) is taken first by the kernel's own early driver (Debian `efifb`, "EFI VGA frame buffer device" at
+  about 2.0 s; Fedora `simpledrm`, 1.7 s). Then `bochs-drm` finds the device ("Found bochs VGA, ID 0xb0c5",
+  framebuffer 32 MiB, EDID blob), replaces it, and registers the frame buffer device for the console. natemu's
+  `display_changed` notifications show the mode changes. Debian: GRUB's graphical menu sets 800 x 600 (efifb
+  inherits it), `bochs-drm` sets 1024 x 768 and then flips pages (offset 3 MiB). Fedora: 1024 x 768 from the
+  firmware to the end (GRUB's menu is text, and the display turns off and on once at the driver handover).
+- **Two things about the installers, not natemu:** debian-installer starts its graphical frontend only when
+  `/dev/console` is the framebuffer console (it prints "Framebuffer not available; disabling graphical frontend"
+  and shows the text frontend otherwise), so the appended consoles are `console=ttyS0,115200n8 console=tty0` in
+  that order: the last one is `/dev/console`. Fedora 45's Anaconda chooses its text interface when the kernel has a
+  serial console ("setting display mode to TUI" in `/tmp/anaconda.log`), so its entry also gets `inst.graphical`.
+- **What the installers needed from natemu:** nothing. Anaconda's graphical interface (on
+  `bochs-drm`) starts and draws its welcome screen with the language list.
+- The key check differs in what it sees: on Debian ArrowDown moves the language list's selection to the next language
+  (5.6 % of the picture); on Fedora the search field has the focus, so ArrowDown moves the focus to the Quit button
+  (0.3 %).

@@ -463,8 +463,13 @@ except the network cases, labelled as not reproducible).
   new from natemu. The network variants `fw-install-{debian,fedora}-net-natemu` (slirp and the distribution's
   mirror, labelled not reproducible) pass too: M3 run 20261202-140508-a737 and M4 run 20261202-141335-e0c2.
   Details: [ovmf-installers.md](ovmf-installers.md#on-natemu-stage-5).
-- [ ] Per named installer, one case of what a user sees: its default menu entry chosen with `send_input`, and a
+- [x] Per named installer, one case of what a user sees: its default menu entry chosen with `send_input`, and a
   display snapshot of its first screen.
+  **Done (December 2):** `fw-installer-gui-debian-natemu` and `fw-installer-gui-fedora-natemu` (campaign tier,
+  `tests/boot/run_fw_gui.py`): the ISO as a read-only disk, natemu's Bochs display and PS/2 keyboard, every key
+  through `send_input`. Debian's graphical installer shows its language list (M3 run 20261202-144936-802f, Mac mini
+  run 20261202-144825-6217, the same picture byte for byte on both) and Fedora's Anaconda its welcome screen (M3, same
+  run). Details and what Linux's display driver did: [ovmf-installers.md](ovmf-installers.md#what-a-user-sees-stage-5).
 - [ ] What an installer needs that natemu lacks is a finding: fixed if small, brought to the owner if it is a device.
 - [ ] Roadmap M3 P3, optional: a Windows PE boot probe, one run, findings only.
   Experiment (branch `exp-winpe`, December 2, a local ISO, not a framework case): Windows PE reaches its prompt and the
