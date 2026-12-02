@@ -5,7 +5,7 @@
 
 Status: December 2, 2026. **Stage P (the prototype) is done**: the stock OVMF image boots Debian through GRUB under
 natemu at 1, 2 and 4 vCPUs ([findings](ovmf-prototype-findings.md)). Stages 1-6 below are redrafted from those findings
-and revised after two independent reviews (their findings: the last section); four decisions wait for the owner. Drafted December 1, 2026 and revised the
+and revised after two independent reviews (their findings: the last section); the owner decided scope (stages 1-3 now) and D2, D4, D6 on December 2; D1 waits for stage 2. Drafted December 1, 2026 and revised the
 same day after an independent review (`etc/e820` in QEMU's shape, every fw_cfg selector claimed, OVMF's reset path
 through CF9H, four more unknowns; fw_cfg before milestone P-A instead of CMOS, the table-loader script from walking the
 built tables, the natemu-rate firmware build not gating the board work). Owner direction (December 1, in discussion):
@@ -325,7 +325,7 @@ too weak: it starts the kernel from GRUB's command line and accepts a kernel ban
 
 - [ ] On QEMU (reference, `-bios`, so variables in RAM as on natemu today), each candidate of D4 installed to its
   end, offline, onto an empty target disk, then relaunched from the installed disk alone. Running: Debian 13 on the
-  rented M4, Ubuntu 26.04 and Fedora 45 on the M3. It answers, per distribution: does the installed system boot
+  rented M4, Fedora 45 on the M3 (Ubuntu dropped, D4). It answers, per distribution: does the installed system boot
   without persistent variables (a removable-media loader, or the `NvVars` file OVMF keeps on the ESP); does the
   installer need the display, a CD-ROM drive or anything else natemu lacks; how long an installation takes.
 - [ ] Tighten `fw-installer-*`: the installer's own menu entry selected (not `linux` and `initrd` typed at GRUB's
@@ -451,17 +451,17 @@ and 6, medium-low for 4, low for 5. These are judgments, not measurements.
 
 ## Owner decisions
 
-Only these four need the owner; the rest is decided above.
+Decided by the owner, December 2, 2026:
 
-- **D4** Which installers are "named" for M3's exit, and what "from disk" means for each. Recommended: Debian 13.7
-  netinst, Ubuntu 26.04 server and Fedora Server 45, each from its pinned ISO on a read-only virtio disk, installed to
-  an empty disk and booted from it; plus the Debian cloud image as the ready-made disk.
-- **D2** Secure Boot in M3. Recommended: no. A Secure-Boot-enabled build would run on the flash device, but without
-  System Management Mode its variables are not protected from the guest; revisit with Windows (M4).
-- **D1** Persistent variables in M3 (the roadmap's P1) or deferred. Recommended: build them (stage 4). Deferral is
-  only worth asking if stage 2 shows every named installation boots without them.
-- **D6** What natemu promises about the firmware image. Recommended: `[boot.uefi]` takes a path the user gives;
-  natemu documents the recipe for the image it tests; no download and no bundled image in M3.
+- **Scope now: stages 1-3 only.** Stages 4-6 (persistent variables, installers to their end on natemu, the landing)
+  wait for the owner's word after stage 3.
+- **D4** The named installers are **Debian and Fedora**: Debian 13.7 netinst and Fedora Server 45, each from its pinned
+  ISO on a read-only virtio disk, installed to an empty disk and booted from it; plus the Debian cloud image as the
+  ready-made disk. (Ubuntu dropped.)
+- **D2** Secure Boot: **not in M3**; revisit with Windows (M4).
+- **D6** The firmware image: **a path the user gives** to `[boot.uefi]`; natemu documents the recipe for the image it
+  tests; no download and no bundled image in M3.
+- **D1** Persistent variables: open until stage 2's installer evidence is in; recommended to build them (stage 4).
 
 ## Review of the redraft (December 2, 2026)
 
