@@ -278,7 +278,13 @@ timeout = 420
 # the reference (the pinned QEMU 11.1.2 under TCG, machine pc, -bios the stock OVMF.fd: what a real firmware does on the same
 # inputs); the -natemu cases boot the same disks through natemu's UEFI boot (`[boot.uefi]`; its board:
 # docs/restructure/firmware-mode.md section 7) with the 24 MHz image.
-# fw-debian: the Debian 13 cloud image's own ESP (shim, GRUB), Linux to its login prompt on COM1, at 1, 2 and 4 vCPUs on natemu.
+# fw-debian: the Debian 13 cloud image's own ESP (shim, GRUB) and kernel, at 1, 2 and 4 vCPUs on natemu, and the guest's checks
+# (SMBIOS vendor, ACPI tables, nproc, /dev/vda, root on /dev/vda, `ACPI: RSDP` in dmesg). The cases run `--mode checks` (the
+# runner's default): the clone, never the cached image, has GRUB's timeout at 0 and a default.target that starts only a unit
+# running the checks, printing them on COM1 and powering off (run_fw_boot.py, CHECK_FILES): firmware, GRUB, kernel, the mounted
+# root and the checks, without the rest of a multi-user boot. fw-debian-natemu-4 is the realism case (`--mode login`): the
+# image's normal boot, GRUB's 5 s menu and all of systemd to the login prompt, the checks typed at the root shell; so is
+# fw-debian-reboot-natemu (`--reboot` boots in login mode).
 [[suite]]
 name = "fw-debian"
 kind = "judged"
@@ -300,8 +306,8 @@ argv = ["tests/boot/run_fw_boot.py", "--image", "cloud", "--backend", "natemu", 
         "--runtime", "{natemu_runtime}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
-[suite.cases."fw-debian-natemu-4"]
-argv = ["tests/boot/run_fw_boot.py", "--image", "cloud", "--backend", "natemu", "--vcpus", "4", "--fexc", "{fexc}", "--stub", "{natemu_stub}",
+[suite.cases."fw-debian-natemu-4"]       # realism: the normal boot to the login prompt
+argv = ["tests/boot/run_fw_boot.py", "--image", "cloud", "--mode", "login", "--backend", "natemu", "--vcpus", "4", "--fexc", "{fexc}", "--stub", "{natemu_stub}",
         "--runtime", "{natemu_runtime}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 

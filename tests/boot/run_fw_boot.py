@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
 """A distribution's own UEFI boot through OVMF, on COM1 (milestone P-B of docs/restructure/ovmf-plan.md; unknown U10).
 
-    tests/boot/run_fw_boot.py --image cloud|installer --backend qemu --out DIR
-    tests/boot/run_fw_boot.py --image cloud|installer --backend natemu --fexc FEXC --stub NATEMU --runtime RUNTIME
-                              [--vcpus N] [--reboot] --out DIR
+    tests/boot/run_fw_boot.py --image cloud|installer [--mode checks|login] --backend qemu --out DIR
+    tests/boot/run_fw_boot.py --image cloud|installer [--mode checks|login] --backend natemu --fexc FEXC --stub NATEMU
+                              --runtime RUNTIME [--vcpus N] [--reboot] --out DIR
 
 The firmware is OVMF.fd, variables in RAM (tests/boot/built_inputs.py): QEMU's the stock build (NATEMU_INPUT_OVMF), natemu's
 the build with natemu's APIC rate (NATEMU_INPUT_OVMF_24MHZ, the image natemu is tested with). The disk is a virtio-blk
 disk, the only boot device (no CD-ROM device: natemu has none), with 2 GiB and no network:
 - cloud: a copy of the Debian 13 nocloud image (NATEMU_INPUT_DEBIAN_CLOUD, the io5 inputs' folder; its ESP holds shim and GRUB at
-  \\EFI\\BOOT\\BOOTX64.EFI). Pass: GRUB writes its menu or its "Loading Linux" lines on COM1, the kernel starts, and Linux
-  reaches the login prompt (`login: `, the marker tests/io/run_io5.py waits for; the image's first boot would stop at
-  systemd-firstboot's questions, so its four answers are first written into /etc/credstore of the copy, as tools/bench/fwboot.py does).
+  \\EFI\\BOOT\\BOOTX64.EFI). Pass: GRUB writes its menu or its "Loading Linux" lines on COM1, the kernel starts, and the guest
+  checks (GUEST_SCRIPT: the SMBIOS vendor, the ACPI tables, nproc, /dev/vda, the root file system, the RSDP line in dmesg) give
+  the machine's values. `--mode checks` (the default) writes CHECK_FILES into the copy: GRUB boots at once and systemd starts
+  only a unit that runs the checks from the mounted root, writes them on COM1 and powers off. `--mode login` boots the image
+  as it is to the login prompt (`login: `, the marker tests/io/run_io5.py waits for) and types the checks at the root shell.
+  The image's first boot would stop at systemd-firstboot's questions, so in both modes its four answers are first written
+  into /etc/credstore of the copy, as tools/bench/fwboot.py does.
 - installer: the Debian 13.7.0 netinst ISO (NATEMU_INPUT_DEBIAN_NETINST) as a READ-ONLY disk (GRUB's menu comes from the hybrid
   image's EFI partition). Its menu has no serial console, so the run drives GRUB as a user at a serial terminal would: `c` at the
   menu for GRUB's command line, then `linux /install.amd/vmlinuz console=ttyS0,115200n8 ---`, `initrd /install.amd/initrd.gz`
@@ -21,7 +25,7 @@ disk, the only boot device (no CD-ROM device: natemu has none), with 2 GiB and n
 Backends: qemu, the pinned QEMU 11.1.2 (NATEMU_QEMU_SYSTEM) under TCG, machine `pc`, -bios OVMF.fd, the control for what a real
 firmware does on the same inputs; natemu, the UEFI boot (`[boot.uefi]`, a config file written to DIR) with the same disk
 as a virtio-PCI disk.
-`--reboot` (cloud, natemu; stage 3 of the plan): after the guest checks the guest writes a file, syncs and runs `reboot`.
+`--reboot` (cloud, natemu, login mode; stage 3 of the plan): after the guest checks the guest writes a file, syncs and runs `reboot`.
 natemu must start the machine again in the same process (its default in a UEFI boot), the firmware, GRUB and Linux come up a
 second time to the login prompt, the file is still on the disk, and `poweroff` there ends natemu with status 0.
 Writes DIR/results.json (one result per run), DIR/serial.log (COM1 as the guest wrote it), DIR/transcript.txt (what the run
@@ -53,7 +57,9 @@ def plain(raw: bytes) -> str:
 GUEST_SCRIPT = ('echo FWCHK vendor=$(cat /sys/class/dmi/id/sys_vendor); echo FWCHK bios=$(cat /sys/class/dmi/id/bios_vendor); '
                 'echo FWCHK tables=$(ls /sys/firmware/acpi/tables | tr "\\n" ","); echo FWCHK nproc=$(nproc); '
                 'echo FWCHK disk=$(test -b /dev/vda && echo up || echo missing); echo FWCHK acpi=$(dmesg | grep -c "ACPI: RSDP"); '
-                'echo FWCHK-END-$((40+2))')
+                'echo FWCHK root=$(findmnt -n -o SOURCE /); echo FWCHK-END-$((40+2))')
+RESULT_RE = r'FWCHK-END-42'
+PANIC_RE = r'Kernel panic - not syncing[^\n]*'      # the kernel gave up: no wait for a line that cannot come
 VENDOR = {'qemu': 'QEMU', 'natemu': 'natemu'}          # SMBIOS system manufacturer: QEMU's own; natemu's (crates/host/src/boot/smbios.rs)
 
 
@@ -74,12 +80,13 @@ def judge_guest(f: dict, vendor: str, vcpus: int) -> list:
     if f.get('nproc') != str(vcpus): d.append(f"nproc {f.get('nproc')!r}, want {vcpus}")
     if f.get('disk') != 'up': d.append('/dev/vda is not a block device')
     if not f.get('acpi', '0').isdigit() or int(f['acpi']) < 1: d.append('the kernel log has no ACPI RSDP line')
+    if not f.get('root', '').startswith('/dev/vda'): d.append(f"the root file system is {f.get('root')!r}, want a partition of /dev/vda")
     return d
 
 
-def judge(image: str, text: str, login: str = LOGIN_RE) -> list:
+def judge(image: str, text: str, login: str = LOGIN_RE, mode: str = 'login') -> list:
     """Differences between COM1's text and the pass (empty: pass): GRUB before the kernel, the kernel before the login prompt
-    (cloud) or the installer's first kernel line (installer)."""
+    (cloud, --mode login), before the checks' result line (cloud, --mode checks), or the installer's first kernel line."""
     d = []
     if not re.search(FIRMWARE_RE, text): d.append(f'no boot manager line on COM1 ({FIRMWARE_RE!r})')
     grub, kernel = (re.search(p, text) for p in (GRUB_RE, KERNEL_RE))
@@ -87,9 +94,62 @@ def judge(image: str, text: str, login: str = LOGIN_RE) -> list:
     if not kernel: d.append(f'no kernel line on COM1 ({KERNEL_RE!r})')
     elif grub and kernel.start() < grub.start(): d.append('the kernel started before any GRUB output')
     if image == 'cloud':
-        m = re.search(login, text[kernel.end():] if kernel else '')
-        if not m: d.append(f'no login prompt on COM1 after the kernel ({login!r})')
+        after = text[kernel.end():] if kernel else ''
+        if (panic := re.search(PANIC_RE, after)): d.append(f'the kernel panicked: {panic[0][:200]!r}')
+        if mode == 'checks':
+            if not re.search(RESULT_RE, after): d.append(f"no result line of the guest checks' unit on COM1 after the kernel ({RESULT_RE!r})")
+        elif not re.search(login, after): d.append(f'no login prompt on COM1 after the kernel ({login!r})')
     return d
+
+
+# --mode checks: what is written into the clone (never the cached image) so that the boot ends at the guest checks. The
+# image's own GRUB entry, kernel, initramfs and root file system stay as they are; four things change:
+# - /boot/grub/custom.cfg sets GRUB's timeout to 0 (the image's grub.cfg sources it after its own `set timeout=5`, in
+#   41_custom): GRUB boots its default entry at once, printing its "Loading Linux" lines but no menu;
+# - /etc/systemd/system/default.target is a target of its own that wants only CHECK_UNIT: systemd, started from the
+#   mounted root by the initramfs, starts that unit and its implicit dependencies and nothing else (no sysinit.target,
+#   so no udev trigger, AppArmor, firstboot, getty, timers: nothing of a normal boot runs to compete with it);
+# - CHECK_UNIT runs GUEST_SCRIPT (the same checks the login mode types at the root shell; their prerequisites, sysfs, proc,
+#   devtmpfs and the mounted root, are there before PID 1 starts units), writes its lines on ttyS0 in one write and powers
+#   the machine off (SuccessAction=poweroff-force: no orderly stop of a normal boot's units, there are none);
+# - /etc/machine-id holds an id instead of the image's "uninitialized": systemd sees no first boot, so it neither applies
+#   every unit's preset (which fails anyway on the root still mounted read-only, after seconds of work) nor makes an id.
+CHECK_UNIT = 'natemu-fwcheck.service'
+CHECK_FILES = {
+    '/boot/grub/custom.cfg': 'set timeout=0\n',
+    '/etc/machine-id': '6e6174656d752d66772d636865636b73\n',
+    '/etc/natemu-fwcheck.sh': f'#!/bin/sh\n{{ {GUEST_SCRIPT}; }} > /run/natemu-fwcheck.out 2>&1\ncat /run/natemu-fwcheck.out > /dev/ttyS0\n',
+    f'/etc/systemd/system/{CHECK_UNIT}': ('[Unit]\nDescription=natemu firmware-boot guest checks\nDefaultDependencies=no\n'
+                                          'SuccessAction=poweroff-force\nFailureAction=poweroff-force\n\n'
+                                          '[Service]\nType=oneshot\nExecStart=/bin/sh /etc/natemu-fwcheck.sh\n'
+                                          'StandardOutput=null\nStandardError=null\n'),
+    '/etc/systemd/system/default.target': (f'[Unit]\nDescription=natemu firmware-boot checks only\nRequires={CHECK_UNIT}\n'
+                                           f'After={CHECK_UNIT}\nAllowIsolate=yes\n'),
+}
+
+
+def seed_checks(disk: pathlib.Path, work: pathlib.Path) -> None:
+    """Write CHECK_FILES into the root file system of the clone `disk` with debugfs, as fwboot.seed_first_boot does."""
+    script, local = [], []
+    for i, (path, body) in enumerate(CHECK_FILES.items()):
+        f = work / f'seed-{i}'; f.write_text(body); local.append(f)
+        script += [f'rm {path}', f'write {f} {path}', f'sif {path} mode 0100644', f'sif {path} uid 0', f'sif {path} gid 0']
+    target = f'{disk}?offset={fwboot.ROOT_OFFSET}'
+    r = subprocess.run([str(fwboot.E2 / 'debugfs'), '-w', '-f', '-', target], input='\n'.join(script) + '\n', capture_output=True, text=True)
+    for f in local: f.unlink(missing_ok=True)
+    for path, body in CHECK_FILES.items():      # read back: debugfs reports a failed write only in its own words
+        got = subprocess.run([str(fwboot.E2 / 'debugfs'), '-R', f'cat {path}', target], capture_output=True, text=True).stdout
+        if got != body: raise SystemExit(f'debugfs could not write {path} into {disk}: {r.stderr[-300:]} {r.stdout[-300:]}')
+
+
+def checks_unit_run(s: 'Session', end: float) -> None:
+    """--mode checks: the result line of CHECK_UNIT after the kernel's, then the machine's power-off (recorded, not judged)."""
+    if not s.expect(f'{RESULT_RE}|{PANIC_RE}', max(1, end - time.time())): s.mark('no result line'); return
+    if re.search(PANIC_RE, s.text()): s.mark('kernel panic: no result line to wait for'); return
+    s.mark('result line seen')
+    stop = time.time() + 30
+    while s.p.poll() is None and time.time() < stop: s.pump(0.5)
+    s.mark(f'after the result line: the VM {"still runs" if s.p.poll() is None else f"exited with status {s.p.returncode}"}')
 
 
 class Session:
@@ -128,12 +188,14 @@ class Session:
             if time.time() > end or self.p.poll() is not None and not self.pump(0.2): return False
             self.pump(1.0)
 
-    def send(self, text: str, pause: float = 0.3):
-        """Keys as a person types them, one at a time (GRUB's serial line has no flow control)."""
+    def send(self, text: str, pause: float = 0.3, key: float = 0.03):
+        """Keys as a person types them, one at a time `key` seconds apart (GRUB's serial line has no flow control); `key`
+        0 writes the text at once (Linux's tty: both UARTs take host input only as fast as their FIFO empties)."""
         self.sent.write(f'{time.time() - self.t0:8.1f}s send {text!r}\n'); self.sent.flush()
-        for ch in text:
+        if not key: os.write(self.master, text.encode()); self.pump(0.0)
+        for ch in text if key else '':
             os.write(self.master, ch.encode())
-            time.sleep(0.03)
+            time.sleep(key)
             self.pump(0.0)
         time.sleep(pause)
 
@@ -158,11 +220,11 @@ class Session:
 
 def guest_checks(s: Session) -> None:
     """Log in as root (the password is the credential fwboot.seed_first_boot wrote) and run GUEST_SCRIPT."""
-    s.send('root\r', 1.0)
+    s.send('root\r', 0, key=0)              # each send is followed by a wait for its answer: no pause of its own
     if not s.expect(r'Password: ', 60): s.mark('no Password: prompt'); return
-    s.send(fwboot.CREDENTIALS['passwd.plaintext-password.root'] + '\r', 1.0)
+    s.send(fwboot.CREDENTIALS['passwd.plaintext-password.root'] + '\r', 0, key=0)
     if not s.expect(r'[#$] $', 120): s.mark('no shell prompt'); return
-    s.send(GUEST_SCRIPT + '\r', 0.5)
+    s.send(GUEST_SCRIPT + '\r', 0, key=0)
     s.expect(r'FWCHK-END-42', 120)
     s.mark('guest checks done')
 
@@ -195,16 +257,16 @@ RESTARTING = 'natemu: the guest reset the machine: starting it again (1)'
 
 def reboot_and_check(s: Session, args, end: float) -> None:
     """`--reboot`: a file onto the disk, `reboot`, the second boot to its login prompt, the file read back, `poweroff`."""
-    s.send(f'echo {REBOOT_MARK} > /root/reboot-mark; sync; echo FWCHK wrote=$(cat /root/reboot-mark); reboot\r', 0.5)
+    s.send(f'echo {REBOOT_MARK} > /root/reboot-mark; sync; echo FWCHK wrote=$(cat /root/reboot-mark); reboot\r', 0, key=0)
     s.mark('reboot sent')
     if not s.expect(KERNEL_RE, max(1, end - time.time())): s.mark('no second kernel line'); return
     s.mark('second kernel line seen')
     if not s.expect(args.login_marker, max(1, end - time.time())): s.mark('no second login prompt'); return
-    s.send('root\r', 1.0)
+    s.send('root\r', 0, key=0)
     if not s.expect(r'Password: ', 60): s.mark('no Password: prompt after the reboot'); return
-    s.send(fwboot.CREDENTIALS['passwd.plaintext-password.root'] + '\r', 1.0)
+    s.send(fwboot.CREDENTIALS['passwd.plaintext-password.root'] + '\r', 0, key=0)
     if not s.expect(r'[#$] $', 120): s.mark('no shell prompt after the reboot'); return
-    s.send('echo FWCHK again=$(cat /root/reboot-mark); echo FWCHK-AGAIN-$((40+2)); poweroff\r', 0.5)
+    s.send('echo FWCHK again=$(cat /root/reboot-mark); echo FWCHK-AGAIN-$((40+2)); poweroff\r', 0, key=0)
     s.expect(r'FWCHK-AGAIN-42', 120)
     end = time.time() + 120
     while s.p.poll() is None and time.time() < end: s.pump(1.0)       # the power-off ends natemu by itself
@@ -262,6 +324,10 @@ def main():
     ap.add_argument('--backend', choices=('qemu', 'natemu'), required=True)
     ap.add_argument('--vcpus', type=int, default=1)
     ap.add_argument('--fexc'); ap.add_argument('--stub'); ap.add_argument('--runtime')
+    ap.add_argument('--mode', choices=('checks', 'login'),
+                    help='cloud: checks (the default), the clone boots straight to the guest checks and powers off (CHECK_FILES); '
+                         'login (the default with --reboot, which needs it), the image\'s normal boot to its login prompt, the '
+                         'checks typed at the root shell')
     ap.add_argument('--login-marker', default=LOGIN_RE, help='the regular expression of the login prompt (cloud)')
     ap.add_argument('--expect-vendor', help='cloud: the SMBIOS system vendor the guest must read [default: the backend\'s: QEMU, natemu]')
     ap.add_argument('--timeout', type=int, default=420, help='seconds for the whole run')
@@ -271,6 +337,8 @@ def main():
     ap.add_argument('--out', type=pathlib.Path, required=True)
     args = ap.parse_args()
     if args.reboot and (args.image, args.backend) != ('cloud', 'natemu'): raise SystemExit('--reboot goes with --image cloud --backend natemu')
+    if args.reboot and args.mode == 'checks': raise SystemExit('--reboot logs in on both boots: --mode login')
+    args.mode = args.mode or ('login' if args.reboot else 'checks')
     if args.backend == 'natemu' and not (args.fexc and args.stub and args.runtime): raise SystemExit('--backend natemu needs --fexc, --stub and --runtime')
     work = args.out; work.mkdir(parents=True, exist_ok=True)
     ovmf = pathlib.Path(os.environ['NATEMU_INPUT_OVMF_24MHZ' if args.backend == 'natemu' else 'NATEMU_INPUT_OVMF']) / 'OVMF.fd'
@@ -280,6 +348,7 @@ def main():
         io_common.clone(pathlib.Path(os.environ['NATEMU_INPUT_DEBIAN_CLOUD']) / 'disk.raw', disk)
         disk.chmod(0o644)
         fwboot.seed_first_boot(disk, work)      # systemd-firstboot's four answers into /etc/credstore, untimed: else no login prompt
+        if args.mode == 'checks': seed_checks(disk, work)
     else:
         disk = pathlib.Path(os.environ['NATEMU_INPUT_DEBIAN_NETINST']) / 'netinst.iso'
     readonly = args.image == 'installer'
@@ -294,10 +363,13 @@ def main():
         if args.image == 'cloud':
             if s.expect(KERNEL_RE, args.timeout):
                 s.mark('kernel line seen')
-                got = s.expect(args.login_marker, max(1, end - time.time()))
-                s.mark('login wait ended')
-                if got: guest_checks(s)
-                if got and args.reboot: reboot_and_check(s, args, end)
+                if args.mode == 'checks': checks_unit_run(s, end)
+                else:
+                    got = s.expect(f'(?:{args.login_marker})|{PANIC_RE}', max(1, end - time.time()))
+                    got = got and not re.search(PANIC_RE, s.text())
+                    s.mark('login wait ended' + ('' if got else ' (no login prompt, or a kernel panic)'))
+                    if got: guest_checks(s)
+                    if got and args.reboot: reboot_and_check(s, args, end)
         else:
             drive_installer(s, args)
             if s.expect(KERNEL_RE, max(1, end - time.time())):
@@ -307,13 +379,15 @@ def main():
     finally:
         rc = s.close()
     text = s.text()
-    diffs = judge(args.image, text, args.login_marker)
+    diffs = judge(args.image, text, args.login_marker, args.mode)
     if args.image == 'cloud':
         f = guest_fields(text); (work / 'guest.json').write_text(json.dumps(f, indent=1) + '\n'); print('guest:', f, flush=True)
-        if 'login' not in ''.join(diffs): diffs += judge_guest(f, args.expect_vendor or VENDOR[args.backend], args.vcpus)
+        if not any(w in ''.join(diffs) for w in ('login prompt', 'result line')):
+            diffs += judge_guest(f, args.expect_vendor or VENDOR[args.backend], args.vcpus)
         if args.reboot: diffs += judge_reboot(text, f, rc, s.killed, (work / 'stderr.log').read_text(errors='replace'))
     lines = [l for l in (work / 'stderr.log').read_text(errors='replace').splitlines() if l.strip() and 'is deprecated' not in l]
-    if diffs and not s.killed:       # the VM ended by itself: its own words come first (natemu's refusal, QEMU's error)
+    powered_off = args.image == 'cloud' and args.mode == 'checks' and re.search(RESULT_RE, text)   # the unit's own end
+    if diffs and not s.killed and not powered_off:       # the VM ended by itself: its own words come first (natemu's refusal, QEMU's error)
         diffs.insert(0, f'the VM exited with status {rc}: ' + ' | '.join(lines[-4:])[:700])
     elif diffs and lines: diffs.append('stderr: ' + ' | '.join(lines[-4:])[:400])
     if args.image == 'installer':

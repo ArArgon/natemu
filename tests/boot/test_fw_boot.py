@@ -39,7 +39,7 @@ def test_the_installer_needs_no_login():
 
 GUEST = ('echo FWCHK vendor=$(cat /sys/class/dmi/id/sys_vendor)\r\n'      # the command line's echo
          'FWCHK vendor=natemu\r\nFWCHK bios=EDK II\r\nFWCHK tables=APIC,DSDT,FACP,FACS,\r\nFWCHK nproc=4\r\n'
-         'FWCHK disk=up\r\nFWCHK acpi=1\r\nFWCHK-END-42\r\n')
+         'FWCHK disk=up\r\nFWCHK acpi=1\r\nFWCHK root=/dev/vda1\r\nFWCHK-END-42\r\n')
 
 
 def test_the_guest_checks_pass_and_each_wrong_value_fails():
@@ -51,6 +51,8 @@ def test_the_guest_checks_pass_and_each_wrong_value_fails():
     assert any('lacks' in d for d in fw.judge_guest(dict(f, tables='FACP,DSDT,'), 'natemu', 4))
     assert any('vda' in d for d in fw.judge_guest(dict(f, disk='missing'), 'natemu', 4))
     assert any('ACPI' in d for d in fw.judge_guest(dict(f, acpi='0'), 'natemu', 4))
+    assert any('root file system' in d for d in fw.judge_guest(dict(f, root='/dev/sda1'), 'natemu', 4))
+    assert any('root file system' in d for d in fw.judge_guest({k: v for k, v in f.items() if k != 'root'}, 'natemu', 4))
     assert fw.judge_guest({}, 'natemu', 4)
 
 
@@ -68,3 +70,27 @@ def test_a_reboot_passes_and_each_missing_piece_fails():
     assert any('read after' in d for d in fw.judge_reboot(REBOOT, dict(f, again='cat: /root/reboot-mark: No such file'), 0, False, RESTARTED))
     assert any('exit status 2' in d for d in fw.judge_reboot(REBOOT, f, 2, False, RESTARTED))
     assert any('still running' in d for d in fw.judge_reboot(REBOOT, f, None, True, RESTARTED))
+
+
+CHECKS = GOOD.replace('debian login: ', 'FWCHK vendor=natemu\r\nFWCHK-END-42\r\n')
+
+
+def test_the_checks_mode_needs_the_result_line_after_the_kernel_not_a_login():
+    text = fw.plain(CHECKS.encode())
+    assert fw.judge('cloud', text, mode='checks') == []
+    assert any('login' in d for d in fw.judge('cloud', text))                       # the login mode still wants its prompt
+    assert any('result line' in d for d in fw.judge('cloud', text.replace('FWCHK-END-42', 'x'), mode='checks'))
+    assert any('result line' in d for d in fw.judge('cloud', 'FWCHK-END-42\n' + text.replace('FWCHK-END-42', ''), mode='checks'))
+    assert any('result line' in d for d in fw.judge('cloud', fw.plain(GOOD.encode()), mode='checks'))   # a login prompt is not one
+    panic = text.replace('FWCHK vendor', '[ 0.03] Kernel panic - not syncing: IO-APIC + timer doesn\'t work!\nFWCHK vendor')
+    assert any('panicked' in d and 'IO-APIC' in d for d in fw.judge('cloud', panic, mode='checks'))
+    assert any('panicked' in d for d in fw.judge('cloud', fw.plain(GOOD.encode()).replace('login', 'Kernel panic - not syncing: x\nlogin')))
+
+
+def test_the_seeded_unit_runs_the_same_checks_and_powers_off():
+    script, unit, target = (fw.CHECK_FILES[k] for k in ('/etc/natemu-fwcheck.sh', f'/etc/systemd/system/{fw.CHECK_UNIT}',
+                                                         '/etc/systemd/system/default.target'))
+    assert fw.GUEST_SCRIPT in script and '/dev/ttyS0' in script
+    assert 'DefaultDependencies=no' in unit and 'SuccessAction=poweroff-force' in unit and 'FailureAction=poweroff-force' in unit
+    assert f'Requires={fw.CHECK_UNIT}' in target
+    assert fw.CHECK_FILES['/boot/grub/custom.cfg'] == 'set timeout=0\n'
