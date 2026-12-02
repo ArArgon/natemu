@@ -323,6 +323,11 @@ pub const ACPI_NVS: (u64, u64) = (0x60_0000, 0x80_0000);
 pub(crate) const SCRATCH_NVS: (u64, u64) = (0x80_0000, 0x100_0000);
 /// X4: the APs' GDT in the NVS boot scratch.
 pub(crate) const AP_GDT: u64 = SCRATCH_NVS.0;
+/// The re-armable mailbox (distro-boot design 2.2): the wakeup structure's ResetVector (version 1), a stub in the NVS boot scratch where
+/// an OS hands an offline AP back to the firmware: CLI; HLT; JMP back to the HLT. The AP then waits in the resident's
+/// re-armed mailbox (halted, IF = 0) for a Wakeup, and acknowledges a Test command.
+pub(crate) const AP_RESET: u64 = SCRATCH_NVS.0 + 0x1000;
+const AP_RESET_STUB: [u8; 4] = [0xfa, 0xf4, 0xeb, 0xfd];
 impl Layout {
     /// The default boot map: L = 2 GiB, H = 0 (M69).
     pub const DEFAULT: Layout = Layout {
@@ -600,6 +605,8 @@ pub fn load(ram: &GuestRam, layout: &Layout, inputs: &Inputs) -> Result<Loaded, 
             .flat_map(|e| e.to_le_bytes())
             .collect::<Vec<u8>>(),
     )?;
+    // The reset vector's stub (AP_RESET).
+    place(ram, &mut w, AP_RESET, &AP_RESET_STUB)?;
     // X4: the APs' GDT, a copy in the NVS boot scratch (the loader's lies in conventional RAM, which Linux reuses).
     place(
         ram,

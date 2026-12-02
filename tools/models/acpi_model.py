@@ -7,7 +7,7 @@
 
 Inputs are the driver's `--dump` records ([u64 gpa][u64 length][bytes], later records override earlier ones; guest RAM is
 zero elsewhere) and the vCPU count N. Expectations are derived from: ACPI 6.6 ch. 5 snapshot (layouts; the plan targets
-ACPI 6.5 and the version-0 16-byte multiprocessor wakeup structure of ACPI 6.4/6.5), ACPI ch. 19/20 AML grammar and
+ACPI 6.5 and the version-1 24-byte multiprocessor wakeup structure of ACPI 6.6, with its ResetVector), ACPI ch. 19/20 AML grammar and
 ch. 6.4 resource descriptors (from knowledge, not in the snapshot), CLM-03-03-22/23/24/69, the boot-features plan
 (§1a AP start / legacy island / idle states, §1e ACPI tables, L1/X3 notes), Linux v6.12 consumers
 (arch/x86/kernel/acpi/boot.c, madt_wakeup.c, drivers/acpi/processor_idle.c) and tools/models/cpu_profile, plus the
@@ -561,7 +561,7 @@ FADT_FLAGS = ['WBINVD', 'WBINVD_FLUSH', 'PROC_C1', 'P_LVL2_UP', 'PWR_BUTTON', 'S
               'USE_PLATFORM_CLOCK', 'S4_RTC_STS_VALID', 'REMOTE_POWER_ON_CAPABLE', 'FORCE_APIC_CLUSTER_MODEL',
               'FORCE_APIC_PHYSICAL_DESTINATION_MODE', 'HW_REDUCED_ACPI', 'LOW_POWER_S0_IDLE_CAPABLE']
 IAPC = ['LEGACY_DEVICES', '8042', 'VGA_NOT_PRESENT', 'MSI_NOT_SUPPORTED', 'PCIE_ASPM_CONTROLS', 'CMOS_RTC_NOT_PRESENT']
-MADT_LEN = {0: 8, 1: 12, 2: 10, 3: 8, 4: 6, 5: 12, 9: 16, 0xA: 12, 0x10: 16}
+MADT_LEN = {0: 8, 1: 12, 2: 10, 3: 8, 4: 6, 5: 12, 9: 16, 0xA: 12, 0x10: 24}
 
 
 def gas(b, o):
@@ -594,7 +594,7 @@ PCI0_MEMORY = ('DWordAddress', dict(rtype=0, flags=0x0C, tflags=0x01, gran=0, mi
 
 
 def check(dump, n, profile=None, corrupt=None, mailbox=True, pvpanic=False, ps2=False, pci=None):
-    """`mailbox`: the MADT has exactly one version-0 multiprocessor wakeup structure (the default), or, False, none
+    """`mailbox`: the MADT has exactly one version-1 multiprocessor wakeup structure (the default), or, False, none
     (boot-interpreter plan section 6: the OS starts its APs with INIT and SIPI). `pvpanic`: the DSDT has exactly one
     QEMU0001 device, whose `_CRS` is only IO (Decode16, 0x505, 0x505, 1, 1) and whose `_STA` is 0x0F, or, False (the
     default), none. `ps2`: the DSDT has exactly one PNP0303 device (`_CRS` IO (Decode16, 0x60, 0x60, 1, 1), IO (Decode16,
@@ -926,7 +926,8 @@ def check(dump, n, profile=None, corrupt=None, mailbox=True, pvpanic=False, ps2=
             elif t == 5:
                 viol('MADT', f'LAPIC address override at MADT+{o:#x}: the base fits 32 bits')
             elif t == 0x10:
-                wake.append(dict(version=u16(s, 2), reserved=u32(s, 4), mailbox=u64(s, 8), len=ln, off=o))
+                wake.append(dict(version=u16(s, 2), reserved=u32(s, 4), mailbox=u64(s, 8), len=ln, off=o,
+                                 reset=u64(s, 16) if ln >= 24 else None))
             o += ln
         info['MADT_structures'] = dict(procs=procs, ioapics=ioapics, isos=isos, wake=wake, nmis=nmis)
 
@@ -1014,13 +1015,16 @@ def check(dump, n, profile=None, corrupt=None, mailbox=True, pvpanic=False, ps2=
             else:
                 nf(f'MADT NMI source at +{o:#x}', raw, 'NMI source structure', 'FLAG: QEMU emits none')
 
-        # mailbox (ACPI 6.5 §5.2.12.19 version 0; CLM-03-03-69), or none when built without it
+        # mailbox (ACPI 6.6 §5.2.12.19 version 1, docs/restructure/distro-boot-design.md 2.2; CLM-03-03-69), or none
+        # when built without it
         if len(wake) != int(mailbox):
             viol('MADT-WAKEUP', f'{len(wake)} multiprocessor wakeup structures ({"exactly one" if mailbox else "none"})')
         for w in wake:
-            if w['len'] != 16 or w['version'] != 0:
+            if w['len'] != 24 or w['version'] != 1:
                 viol('MADT-WAKEUP', f'at MADT+{w["off"]:#x}: length {w["len"]} version {w["version"]} '
-                                    '(version 0, 16 bytes)')
+                                    '(version 1, 24 bytes)')
+            elif not (w['reset'] and (r := e820_of(w['reset'], 4)) and r[2] in (2, 4)):
+                viol('MADT-WAKEUP', f'at MADT+{w["off"]:#x}: ResetVector {w["reset"]:#x} not in reserved or NVS memory')
             if w['reserved']:
                 viol('MADT-WAKEUP', f'at MADT+{w["off"]:#x}: reserved {w["reserved"]:#x}')
             mb = w['mailbox']

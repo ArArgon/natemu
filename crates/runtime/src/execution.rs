@@ -784,6 +784,8 @@ fn at_breakpoint(c: &Cpu, rip: u64) -> bool {
 fn trap_due(s: &mut State) -> bool {
     // M2 Part 2: first the boot-time interpreter, when a transaction left a state only it runs ([`debug::INTERPRET`]).
     if s.debug & debug::INTERPRET != 0 {
+        // The re-armable mailbox: a Wakeup a halted AP saw is taken here, at the boundary ([`events::rewake_due`]).
+        events::rewake_due(s);
         return interpret::boundary(s);
     }
     let hits = s.debug & debug::TRAP;

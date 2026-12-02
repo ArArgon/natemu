@@ -30,10 +30,25 @@ class RunTests(unittest.TestCase):
         self.assertEqual(r['mailbox'], (0, 5, 0x1000))
 
     def test_reserved_command_ignored(self):
-        for c in (2, 3, 0xFFFF):
+        for c in (3, 0xFFFF):
             r = mm.run(2, [step(1, 0x1000, c), step(1, 0x2000)])
             self.assertEqual(r['acks'], [False, True])
             self.assertEqual(r['starts'][1], [0x2000])
+
+    def test_test_acknowledged_ap_keeps_waiting(self):
+        r = mm.run(2, [step(1, 0x1000, 2), step(1, 0x2000)])
+        self.assertEqual(r['acks'], [True, True])
+        self.assertEqual(r['starts'][1], [0x2000])
+
+    def test_test_for_started_ap_unacked(self):
+        r = mm.run(2, [step(1, 0x1000), step(1, 0x2000, 2)])
+        self.assertEqual(r['acks'], [True, False])
+
+    def test_parked_ap_takes_test_and_wakeup_again(self):
+        r = mm.run(3, [step(1, 0x1000), step(1, 0x2000, 2), step(1, 0x3000), step(2, 0x4000), step(2, 0x5000)],
+                   parks={1})
+        self.assertEqual(r['acks'], [True, True, True, True, False])
+        self.assertEqual((r['starts'][1], r['starts'][2]), ([0x1000, 0x3000], [0x4000]))
 
     def test_second_wakeup_unacked(self):
         r = mm.run(2, [step(1, 0x1000), step(1, 0x2000)])
@@ -82,8 +97,14 @@ class CheckTraceTests(unittest.TestCase):
         self.bad(ok + [('ap_start', 1, 0x1000)])
 
     def test_ack_of_reserved_or_noop(self):
-        self.bad([('os_write', 'apic_id', 1), ('os_write', 'command', 2), ('ap_ack', 1)])
+        self.bad([('os_write', 'apic_id', 1), ('os_write', 'command', 3), ('ap_ack', 1)])
         self.bad([('os_write', 'apic_id', 1), ('os_write', 'command', 0), ('ap_ack', 1)])
+
+    def test_test_ack(self):
+        test = [('os_write', 'apic_id', 1), ('os_write', 'command', 2)]
+        self.assertEqual(mm.check_trace(3, test + [('ap_ack', 1)]), [])
+        self.bad(test + [('ap_ack', 2)])
+        self.bad(test + [('ap_ack', 1), ('ap_start', 1, 0)])
 
     def test_new_command_while_unacked(self):
         self.bad(wake(1) + [('os_write', 'command', 1)])

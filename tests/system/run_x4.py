@@ -7,8 +7,13 @@
   runs an OS script from a table (per step: APIC ID, vector, command; it writes the APIC ID, the vector, then the command,
   waits up to 100 ms for the command to read Noop, else writes Noop itself). APs 1..N-1 wait on the mailbox
   (`mailbox GPA`). Scripts: `turns` (each AP in turn), `reverse` (each in turn, last first), `ignored` (a Wakeup for an
-  absent APIC ID, for the BSP's, and a reserved command for AP 1, then each AP in turn), `again` (each AP, then a second
-  Wakeup for AP 1), `partial` (only the last AP; at N = 2 none). The acknowledgements the BSP saw and the vectors each AP started at must equal the model's `run`;
+  absent APIC ID, for the BSP's, and a Test for AP 1 (version 1: acknowledged, AP 1 keeps waiting), then each AP in turn), `again` (each AP, then a second
+  Wakeup for AP 1), `partial` (only the last AP; at N = 2 none), `rearm` (the re-armable mailbox, distro-boot design 2.2:
+  AP 1 parks after its first start, halting with IF = 0 as an OS's offline CPU does; a Test for it is acknowledged and a
+  second Wakeup starts it again, in its first wake state, at a second entry in the same body (whose end the driver stops
+  it at); at N >= 3 AP 2 ends after its start, and a
+  second Wakeup for it stays unacknowledged). The model's `run` takes the parking APs; a parked AP's trace (two starts)
+  is the model's `run`'s to judge, not `check_trace`'s. The acknowledgements the BSP saw and the vectors each AP started at must equal the model's `run`;
   the trace (OS writes, each acknowledgement, the BSP overwriting the vector right after it, each start) must pass
   `check_trace`. The overwrite is only a probe: it shows a vector read after the acknowledgement only when it lands
   between the two, which a mutation showed it practically never does; the read-before-acknowledgement order is an
@@ -96,7 +101,7 @@ def bsp_code(nsteps):
 .done: cmp r11, r11"""
 
 
-def ap_code(i):
+def ap_code(i, park=False):
     s = SLOT(i)
     seg = lambda r, o: f'    mov ax, {r}\n    movzx eax, ax\n    mov [{s + o:#x}], rax\n'
     return f"""    lea rax, [rel $]
@@ -124,7 +129,7 @@ def ap_code(i):
     movzx eax, word [{MB:#x}]
     mov [{s + 0x60:#x}], rax
 {tsc()}    mov [{s + 0x68:#x}], rax
-    cmp r11, r11"""
+{"    hlt\n    jmp $ - 1" if park else "    cmp r11, r11"}"""
 
 
 def scripts(n):
@@ -133,7 +138,18 @@ def scripts(n):
             'ignored': [{'apic_id': n, 'vector': V(1), 'command': 1}, {'apic_id': 0, 'vector': V(1), 'command': 1},
                         {'apic_id': 1, 'vector': V(1), 'command': 2}] + each,
             'again': each + [{'apic_id': 1, 'vector': VA(1), 'command': 1}],
-            'partial': each[-1:] if n > 2 else []}
+            'partial': each[-1:] if n > 2 else [],
+            'rearm': [each[0], {'apic_id': 1, 'vector': V(1), 'command': 2}, {'apic_id': 1, 'vector': REWAKE(1), 'command': 1}]
+                     + ([each[1], {'apic_id': 2, 'vector': VA(2), 'command': 1}] if n > 2 else [])}
+
+
+PARKS = {'rearm': {1}}   # the APs that park (halt with IF = 0) after each start, by script
+
+
+def REWAKE(i):
+    """A parking AP's second entry: its body at V(i) is the parking code, then the plain code (`unit_description`), so
+    the driver's end of that body (where it stops the vCPU as reached) is where the second start ends."""
+    return V(i) + len(asm(ap_code(i, park=True)))
 
 
 def halting_description(n):
@@ -147,10 +163,11 @@ def halting_description(n):
     return unit_description(n, []).replace(f'body {BSP:#x} {asm(bsp_code(0)).hex()}', f'body {BSP:#x} {asm(bsp).hex()}')
 
 
-def unit_description(n, steps):
+def unit_description(n, steps, parks=()):
     table = b''.join(s['apic_id'].to_bytes(8, 'little') + s['vector'].to_bytes(8, 'little') + s['command'].to_bytes(8, 'little') for s in steps)
     lines = ['identity', f'body {BSP:#x} {asm(bsp_code(len(steps))).hex()}']
-    lines += [f'body {V(i):#x} {asm(ap_code(i)).hex()}' for i in range(1, n)]
+    lines += [f'body {V(i):#x} {(asm(ap_code(i, park=True)) + asm(ap_code(i)) if i in parks else asm(ap_code(i))).hex()}'
+              for i in range(1, n)]
     lines += [f'body {VA(i):#x} {asm(ap_code(i)).hex()}' for i in range(1, n)]
     lines += [f'memory {MB:#x} {bytes(16).hex()}',
               f'memory {SLOT(0):#x} {bytes(0x100 * n).hex()}', f'memory {R:#x} {bytes(0x800).hex() + table.hex()}']
@@ -159,11 +176,11 @@ def unit_description(n, steps):
     return '\n'.join(lines) + '\n'
 
 
-def judge_unit(n, steps, out):
+def judge_unit(n, steps, out, parks=()):
     problems, cpus = [], out['cpus']
     mem = {smp.num(m['addr']): bytes.fromhex(m['data']) for m in cpus[0]['memory']}
     q = lambda base, off: int.from_bytes(mem[base][off:off + 8], 'little')
-    want = mailbox_model.run(n, steps)
+    want = mailbox_model.run(n, steps, parks)
     acks = [q(R, 8 * k) == 1 for k in range(len(steps))]
     if acks != want['acks']:
         problems.append(f"acknowledgements {acks} != model {want['acks']}")
@@ -178,24 +195,26 @@ def judge_unit(n, steps, out):
         if acks[k]:
             i = s['apic_id']
             events += [('ap_ack', i), ('os_write', 'vector', POISON)]
-            if slot(i, 0x10):
+            if s['command'] == mailbox_model.WAKEUP and slot(i, 0x10):   # (a Test starts nothing)
                 events.append(('ap_start', i, slot(i, 8)))
-            acked = cpus[i]['stats']['mailbox'][2]
-            latency.append(acked - int.from_bytes(mem[R][0x100 + 8 * k:0x108 + 8 * k], 'little'))
+            if s['command'] == mailbox_model.WAKEUP:   # (the wake latency: a Test's acknowledgement is not recorded)
+                acked = cpus[i]['stats']['mailbox'][2]
+                latency.append(acked - int.from_bytes(mem[R][0x100 + 8 * k:0x108 + 8 * k], 'little'))
         else:
             events.append(('os_write', 'command', 0))
-    problems += ['trace: ' + v for v in mailbox_model.check_trace(n, events)]
+    if not parks:
+        problems += ['trace: ' + v for v in mailbox_model.check_trace(n, events)]
     for i in range(1, n):
         c, st = cpus[i], cpus[i]['stats']['mailbox']
         if want['starts'][i]:
-            vec = want['starts'][i][0]
+            vec = want['starts'][i][-1]   # (the last start: a parked AP's body at its first vector parks it)
             body_end = vec + len(asm(ap_code(i)))
             if c['stop'] != 'reached' or smp.num(c['rip']) != body_end:
                 problems.append(f"cpu{i} stopped {c['stop']} {c['reason']} at {c['rip']} (end {body_end:#x})")
             got = {'count': slot(i, 0x10), 'rip': slot(i, 8), 'if': slot(i, 0x18) >> 9 & 1, 'cr0_pg_pe': slot(i, 0x20) & 0x80000001,
                    'cr3': slot(i, 0x28), 'pae': slot(i, 0x30) >> 5 & 1, 'efer': slot(i, 0x38) & 0xd00, 'cs': slot(i, 0x40),
                    'apic': slot(i, 0x58), 'mailbox': st[0]}
-            exp = {'count': 1, 'rip': vec, 'if': 0, 'cr0_pg_pe': 0x80000001, 'cr3': q(R, 0x700), 'pae': 1, 'efer': 0xd00,
+            exp = {'count': len(want['starts'][i]), 'rip': vec, 'if': 0, 'cr0_pg_pe': 0x80000001, 'cr3': q(R, 0x700), 'pae': 1, 'efer': 0xd00,
                    'cs': q(R, 0x708), 'apic': i, 'mailbox': 0}
             problems += [f'cpu{i} {k}: {got[k]:#x} != {exp[k]:#x}' for k in exp if got[k] != exp[k]]
             problems += [f'cpu{i} ' + d for d in per_vcpu_checks(c)]
@@ -212,8 +231,9 @@ def cmd_units(a, report):
         for name, steps in scripts(n).items():
             for block in ([], [1]):
                 tag = f"{name}@{n}{'-1' if block else ''}"
-                rc, out, err = driver(a.host, a.runtime, a.fexc, unit_description(n, steps), a.out / 'units' / tag, block, timeout=120)
-                problems, latency, wakes = ([f'driver exit {rc}: {err.strip()[-400:]}'], [], []) if rc else judge_unit(n, steps, out)
+                parks = PARKS.get(name, set())
+                rc, out, err = driver(a.host, a.runtime, a.fexc, unit_description(n, steps, parks), a.out / 'units' / tag, block, timeout=120)
+                problems, latency, wakes = ([f'driver exit {rc}: {err.strip()[-400:]}'], [], []) if rc else judge_unit(n, steps, out, parks)
                 report.append({'name': tag, 'problems': problems, 'latency_ns': latency, 'wakes': wakes})
                 failures += [f'{tag}: {p}' for p in problems]
                 print(tag, 'ok' if not problems else problems[:3], 'latency_us', [round(x / 1000, 1) for x in latency], 'wakes', wakes, flush=True)

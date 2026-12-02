@@ -54,7 +54,9 @@ use crate::{
 /// 60: PCID stages 1 and 2 (docs/restructure/pcid-design.md section 5): `Control::pcid`, `pcid_held`, `pcid_seen`,
 /// `pcid_slots`, `writer_slots`, `pcid_switch`; [`system::INVPCID`].
 /// 61: PCID stage 3, the code TLB per slot: `Control::ctlb_gen`, `pcid_code`, `ctlb_globals`.
-pub const MODE: u64 = 61;
+/// 62: the re-armable ACPI mailbox (docs/restructure/distro-boot-design.md 2.2): each vCPU's [`Wake`] record at
+/// [`WAKE_OFFSET`], mapped by the host and read by the resident.
+pub const MODE: u64 = 62;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -6130,6 +6132,9 @@ pub mod mailbox {
     /// Command 1, Wakeup: the AP whose APIC ID matches jumps to the wakeup vector. 0 is Noop (and the acknowledgement);
     /// every other value is reserved in version 0 (ignored, not acknowledged).
     pub const WAKEUP: u64 = 1;
+    /// Command 2, Test (version 1): the OS asks whether the firmware holds the AP; acknowledged like a Wakeup, the AP
+    /// staying where it waits.
+    pub const TEST: u64 = 2;
     pub const VECTOR: u64 = 8;
 }
 impl State {
@@ -6214,6 +6219,24 @@ const _: () = assert!(MSRS_OFFSET + core::mem::size_of::<crate::cpu::Msrs>() <= 
 /// [`crate::lapic::RESET`] before the vCPU first runs, the resident owns it.
 pub const LAPIC_OFFSET: usize = STATE_OFFSET + 0xa00;
 pub const LAPIC_VA: u64 = PRIVATE + LAPIC_OFFSET as u64;
+/// The re-armable ACPI mailbox (docs/restructure/distro-boot-design.md 2.2): one record per vCPU in a page of its own
+/// (never copied with the state), written by the host before the vCPU first runs, read and counted by its resident.
+/// `mailbox` is the mailbox's guest-physical address (0: none) and `cpu` the firmware's wake state the AP had when the
+/// mailbox first woke it (RIP aside). An AP halted with IF = 0 in translated code watches the mailbox, whether the mailbox
+/// or a SIPI started it: a Test for its APIC ID is acknowledged; a Wakeup is noted in `vector` and taken at the next
+/// boundary (INIT's reset, then `cpu` at the vector, then the acknowledgement). `rearms` and `tests` count them.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Wake {
+    pub mailbox: u64,
+    pub vector: u64,
+    pub rearms: u64,
+    pub tests: u64,
+    pub cpu: Cpu,
+}
+pub const WAKE_OFFSET: usize = FRAME_OFFSET + frame::BYTES;
+pub const WAKE_VA: u64 = PRIVATE + WAKE_OFFSET as u64;
+const _: () = assert!(WAKE_OFFSET + 4096 <= RAM_TABLES_OFFSET && core::mem::size_of::<Wake>() <= 4096);
 const _: () = assert!(LAPIC_OFFSET + core::mem::size_of::<crate::lapic::Lapic>() <= ENTROPY_OFFSET);
 /// The vCPU's entropy service (S3, RDRAND): a pool of random words the host fills and the resident consumes, a record of
 /// its own in the state page. The host writes the record only while the vCPU is in the host (at reset and at each of its
@@ -8875,7 +8898,7 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 61);
+        assert_eq!(MODE, 62);
         // U7: one filter bit a 2 MiB region, whatever the address inside it (an INVLPG of any page of a large leaf).
         assert_eq!(cache::sys_region_bit(0xffff_ffff_8120_0000), cache::sys_region_bit(0xffff_ffff_813f_ffff));
         assert_eq!(cache::sys_region_bit(0x40_1000).count_ones(), 1);

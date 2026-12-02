@@ -466,8 +466,10 @@ fn madt(vcpus: usize, mailbox: Option<u64>) -> Vec<u8> {
     m.extend(SCI_FLAGS.to_le_bytes());
     m.extend([4, 6, 0xff, 0, 0, 1]);
     if let Some(mailbox) = mailbox {
-        m.extend([0x10, 16, 0, 0, 0, 0, 0, 0]);
+        // Version 1 (ACPI 6.6), 24 bytes: the ResetVector after the mailbox address.
+        m.extend([0x10, 24, 1, 0, 0, 0, 0, 0]);
         m.extend(mailbox.to_le_bytes());
+        m.extend(super::AP_RESET.to_le_bytes());
     }
     table(b"APIC", 6, &m)
 }
@@ -530,7 +532,7 @@ pub fn build_tables(
     let dsdt_at = next(facs_at, 64, 64);
     let dsdt = dsdt(vcpus, virtio, pci, board);
     let madt_at = next(dsdt_at, dsdt.len(), 64);
-    let madt_len = 44 + 8 * vcpus + 12 + 2 * 10 + 6 + if mailbox { 16 } else { 0 };
+    let madt_len = 44 + 8 * vcpus + 12 + 2 * 10 + 6 + if mailbox { 24 } else { 0 };
     let mailbox = mailbox.then(|| next(madt_at, madt_len, 4096));
     let madt = madt(vcpus, mailbox);
     debug_assert_eq!(madt.len(), madt_len);
@@ -726,9 +728,10 @@ mod tests {
             let wake: Vec<_> = e.iter().filter(|s| s[0] == 0x10).collect();
             assert_eq!(
                 (wake.len(), wake[0].len(), u64_at(wake[0], 8)),
-                (1, 16, t.mailbox)
+                (1, 24, t.mailbox)
             );
-            assert_eq!(&wake[0][2..8], &[0; 6], "mailbox version 0");
+            assert_eq!(&wake[0][2..8], &[1, 0, 0, 0, 0, 0], "mailbox version 1");
+            assert_eq!(u64_at(wake[0], 16), super::super::AP_RESET, "the reset vector");
             // e820: every blob (tables and mailbox) in the ACPI NVS extent; the APICs in the reserved aperture.
             for (gpa, b) in &t.blobs {
                 assert_eq!(kind(*gpa, b.len() as u64), Some(E820_NVS), "{gpa:#x}");
@@ -802,7 +805,7 @@ mod tests {
                 at(t, u64_at(x, 44)).to_vec()
             };
             let (m, m0) = (madt(&without), madt(&with));
-            assert_eq!((u32_at(&m, 4) as usize, m.len() + 16), (m.len(), m0.len()));
+            assert_eq!((u32_at(&m, 4) as usize, m.len() + 24), (m.len(), m0.len()));
             assert_eq!(checksum(&m), 0);
             let (e, e0) = (madt_entries(&m), madt_entries(&m0));
             assert!(e.iter().all(|s| s[0] != 0x10));
@@ -1009,15 +1012,18 @@ mod tests {
             high: 2 << 30,
             pci: false,
         }));
+        if got != DIGESTS {
+            eprintln!("NATEMU-REPIN DIGESTS {got:?}"); // (the values to pin, when the change is intended)
+        }
         assert_eq!(got, DIGESTS);
     }
     const DIGESTS: [u64; 8] = [
-        18415784877665836832,
-        3444692196014619991,
-        799404990717031835,
-        150797512702890517,
-        17257018383566105557,
-        14874300501981569566,
+        13821628437927992522,
+        18243817033286331741,
+        7486039430403762193,
+        16541631566896494581,
+        11688079508673579061,
+        16648615143367018618,
         11904427970829829364,
         10577683458271288932,
     ];

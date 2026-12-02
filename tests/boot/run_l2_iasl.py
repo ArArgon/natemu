@@ -21,12 +21,9 @@ Then the same for each N with `--rng --transport pci --pci-testdev` (`nN-pci`): 
 the test function, whose `\\_SB.PCI0._CRS` must also equal, byte for byte, the template iasl compiles from its ASL
 (the bus number, the CF8H ports, WordIO C000H-FFFFH and the memory window).
 
-The one exception: the MADT's multiprocessor wakeup structure is the 16-byte version-0 form of ACPI 6.5 (Table 5.43),
-which iasl 20260408 knows only in its 24-byte ACPI 6.6 form (version 1, with ResetVector), so the disassembly ends with
-"ACPI table terminates in the middle of a data structure!" right after that structure. Version 1 is not used: Linux
-6.12 takes a version >= 1 structure's ResetVector (here 0) for its offlining/kexec path (`madt_wakeup.c`
-`acpi_parse_mp_wake`). The check requires that diagnostic to follow a type 0x10, length 0x10, version 0 subtable at the
-table's end, and nothing else.
+The MADT's multiprocessor wakeup structure is the 24-byte version-1 form of ACPI 6.6, with its ResetVector
+(docs/restructure/distro-boot-design.md 2.2), which iasl 20260408 knows: the disassembly must show it as the last
+subtable (type 10, length 18 hex, mailbox version 0001), with no diagnostic.
 
 Writes DIR/l2-iasl.json; exit 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
@@ -47,7 +44,6 @@ PCI0_CRS_ASL = '''DefinitionBlock ("", "DSDT", 2, "NATEMU", "PCI0CRS ", 1) {
                      0xEFFFFFFF, 0x00000000, 0x10000000)
     })
 }'''
-MV0 = 'ACPI table terminates in the middle of a data structure!'
 # The driver's flags for the board's optional platform devices (all off by default), for the `nN-devices` dumps.
 DEVICES = ['--pvpanic', '--smbios', '--ps2']
 
@@ -114,14 +110,13 @@ def check_n(host, tool, work, n, rng=False, kernel=KERNEL, flags=(), pci=False):
         v += [f'{name}: {p}' for p in problems_in(log)]
         diags = [line for line in dsl.splitlines() if line.lstrip().startswith('/****')]
         if name == 'apic':
-            # The allowed exception: the last subtable is the version-0 wakeup structure (type 10, length 10 hex).
+            # The last subtable is the version-1 wakeup structure (type 10, length 18 hex), which iasl decodes whole.
             a = t['apic']
-            last = a[-16:]
-            ok_tail = last[0] == 0x10 and last[1] == 16 and last[2:4] == b'\0\0' and MV0 in dsl \
-                and re.search(r'Subtable Type : 10 \[Mutiprocessor Wakeup\]\s*\n.*Length : 10\s*\n.*Mailbox Version : 0000', dsl)
+            last = a[-24:]
+            ok_tail = last[0] == 0x10 and last[1] == 24 and last[2:4] == b'\1\0' \
+                and re.search(r'Subtable Type : 10 \[Mutiprocessor Wakeup\]\s*\n.*Length : 18\s*\n.*Mailbox Version : 0001', dsl)
             if not ok_tail:
-                v.append('apic: the version-0 wakeup structure is not the last subtable as expected')
-            diags = [d for d in diags if MV0 not in d]
+                v.append('apic: the version-1 wakeup structure is not the last subtable as expected')
         v += [f'{name}: {d.strip()}' for d in diags]
     # DSDT round trip: compile iasl's disassembly without optimisation, compare.
     if rng:

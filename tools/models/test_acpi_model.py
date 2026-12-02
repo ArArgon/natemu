@@ -72,6 +72,12 @@ class Controls(unittest.TestCase):
         got = {v.split(':')[0] for v in am.check(self.dump, 2, mailbox=False)['violations']}
         self.assertEqual(got, {'MADT-WAKEUP'})
 
+    def test_mailbox_reset_vector(self):
+        # Version 1's ResetVector (distro-boot design 2.2) must be set and point at reserved or NVS memory.
+        r = am.check(self.dump, 2)['info']['MADT_structures']['wake'][0]
+        self.assertIn('MADT-WAKEUP', self.run_with('madt', r['off'] + 16, struct.pack('<Q', 0)))
+        self.assertIn('MADT-WAKEUP', self.run_with('madt', r['off'] + 16, struct.pack('<Q', 0x2000000)))
+
     def test_mailbox_alignment(self):
         r = am.check(self.dump, 2)['info']['MADT_structures']['wake'][0]
         self.assertIn('MAILBOX', self.run_with('madt', r['off'] + 8, struct.pack('<Q', r['mailbox'] + 0x800)))

@@ -996,6 +996,7 @@ fn prepare_at_alias_with_answer_mb(
             own(SHARED_OFFSET, 4096),
             own(exec::STATE_OFFSET, 4096),
             own(exec::FRAME_OFFSET, exec::frame::BYTES),
+            own(exec::WAKE_OFFSET, 4096),
             own(
                 (STACK_TOP - PRIVATE) as usize - exec::STACK_BYTES,
                 exec::STACK_BYTES,
@@ -1252,6 +1253,23 @@ pub fn set_lapic(area: Area, l: natemu_abi::lapic::Lapic) {
         std::mem::offset_of!(cache::Events, apic),
     )
     .store(word, SeqCst);
+}
+/// The re-armable mailbox's record (before the vCPU first runs): the mailbox's address and the firmware's wake state.
+pub fn set_wake(area: Area, mailbox: u64, cpu: exec::Cpu) {
+    area.write_record(
+        exec::WAKE_OFFSET,
+        exec::Wake {
+            mailbox,
+            vector: 0,
+            rearms: 0,
+            tests: 0,
+            cpu,
+        },
+    );
+}
+/// The vCPU's re-armable mailbox record (its resident's counts once it runs).
+pub fn wake(area: Area) -> exec::Wake {
+    area.read_record(exec::WAKE_OFFSET)
 }
 /// The vCPU's local APIC record (X3; the resident's once it runs).
 pub fn lapic(area: Area) -> natemu_abi::lapic::Lapic {
@@ -8216,7 +8234,8 @@ mod tests {
 
     #[test]
     fn shared_mode_rejects_mismatched_abi_version() {
-        assert_eq!(exec::MODE, 61);
+        assert_eq!(exec::MODE, 62);
+        assert!(!exec::mode_accepted(61));
         assert!(!exec::mode_accepted(60));
         assert!(!exec::mode_accepted(55));
         assert!(!exec::mode_accepted(52));

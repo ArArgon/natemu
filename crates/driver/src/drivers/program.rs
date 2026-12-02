@@ -2448,6 +2448,7 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
             // X4: the firmware's wake state (`boot::ap_wake`, as `boot-linux`'s APs), over the section's paging and segments.
             state.cpu = crate::boot::ap_wake(state.cpu);
             state.cpu.rip = c.rip;
+            execution::set_wake(backing.vcpu(v), c.mailbox, state.cpu);
         }
         backing.vcpu(v).write_record(exec::STATE_OFFSET, state);
         if c.wait_sipi {

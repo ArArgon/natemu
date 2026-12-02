@@ -317,6 +317,8 @@ pub(super) fn park(s: &mut State) {
     }
     let (mut parked, mut woke, mut deadline) = (false, false, u64::MAX);
     let mut polled = None;
+    // The re-armable mailbox ([`Wake`]): halted with IF = 0 in translated code, an AP also watches it.
+    let watch = wake().mailbox != 0 && s.cpu.rflags & IF == 0 && s.cpu.interpreted_mode().is_none();
     let prev = cache::barrier_leave_wait(s);
     loop {
         doorbells(s);
@@ -330,6 +332,9 @@ pub(super) fn park(s: &mut State) {
         if next(s).is_some() {
             break;
         }
+        if watch && rearm_watch(s, true) {
+            break;
+        }
         // X3: armed, its own LAPIC timer wakes it (the host does not end it then).
         let wakes = lapic::can_wake(s);
         halted.store(
@@ -337,6 +342,11 @@ pub(super) fn park(s: &mut State) {
             SeqCst,
         );
         if !wakes && word(s, core::mem::offset_of!(Events, end)).load(SeqCst) != 0 {
+            // A Wakeup written before the host's decision to end (by a vCPU that then halted) is still served, as in
+            // `wait_mailbox` (review N2).
+            if watch && rearm_watch(s, false) {
+                break;
+            }
             // A peer's post may land between `next` and the load of `end`: look once more before ending.
             if next(s).is_some() {
                 break;
@@ -384,6 +394,99 @@ pub(super) fn park(s: &mut State) {
     halted.store(0, SeqCst);
     cache::barrier_return_wait(s, prev);
     crate::perf::leave(p);
+}
+
+/// The vCPU's re-armable mailbox record ([`WAKE_VA`]).
+fn wake() -> &'static mut Wake {
+    // SAFETY: this vCPU's own page, mapped at WAKE_VA; the host writes it only before the vCPU first runs.
+    unsafe { &mut *(WAKE_VA as *mut Wake) }
+}
+
+/// A command in the mailbox at `gpa` for this vCPU (its APIC ID: the vCPU number, L2).
+enum Command {
+    Nothing,
+    /// Wakeup: the mailbox's head word as read, and the vector (read after the command, acquire).
+    Wake(u64, u64),
+    /// Test: the head word as read.
+    Test(u64),
+}
+fn command(s: &State, gpa: u64) -> Command {
+    let Some(p) = guest_ram().range(gpa, 16) else {
+        return Command::Nothing;
+    };
+    // SAFETY: aligned loads of guest RAM through the resident's alias.
+    let head = unsafe { AtomicU64::from_ptr(p.cast()) }.load(SeqCst);
+    if head >> 32 != s.vcpu {
+        return Command::Nothing;
+    }
+    match head & 0xffff {
+        mailbox::WAKEUP => {
+            Command::Wake(head, unsafe { core::ptr::read_volatile(p.add(mailbox::VECTOR as usize).cast::<u64>()) })
+        }
+        mailbox::TEST => Command::Test(head),
+        _ => Command::Nothing,
+    }
+}
+/// The acknowledgement of the command read as `head`: its command field to Noop, only if the head is still that word
+/// (review N1: a late store must not erase the OS's next command), through the alias with the code-write protocol (peers'
+/// marks: other waiting APs).
+fn acknowledge_command(s: &mut State, gpa: u64, head: u64) {
+    let p = guest_ram().range(gpa, 16).unwrap();
+    if cache::translated(gpa) {
+        cache::written(gpa);
+        s.invalidations += 1;
+    }
+    let _ = unsafe { AtomicU64::from_ptr(p.cast()) }.compare_exchange(head, head & !0xffff, SeqCst, SeqCst);
+    cache::rechecked(gpa);
+}
+/// The re-armed watch of a halted AP: mark the mailbox page (`mark`: a later store rings this vCPU) when `marking`,
+/// then read it, as `wait_mailbox` does. A Test is acknowledged and the page marked and read again (the acknowledgement's
+/// store drops the mark). True for a Wakeup: its vector is noted for the next boundary ([`rewake_due`]), through the trap
+/// test ([`debug::INTERPRET`]), as after an INIT.
+fn rearm_watch(s: &mut State, marking: bool) -> bool {
+    let gpa = wake().mailbox;
+    loop {
+        if marking {
+            super::mark(s, gpa);
+        }
+        match command(s, gpa) {
+            Command::Nothing => return false,
+            Command::Test(head) => {
+                acknowledge_command(s, gpa, head);
+                wake().tests += 1;
+            }
+            Command::Wake(_, vector) => {
+                wake().vector = vector;
+                s.debug |= debug::INTERPRET;
+                return true;
+            }
+        }
+    }
+}
+/// At the boundary after a re-armed Wakeup ([`rearm_watch`]; the trap test, before the interpreter's look): the AP
+/// restarts as firmware that takes an offline CPU back would. An INIT pending first wins (it is taken next; the Wakeup
+/// is left unacknowledged). Else INIT's reset (`startup::reset`: the architectural state, the local APIC, every shadow
+/// and link), the wake state the AP first had (`Wake::cpu`; the host's per-run FP fields kept) at the vector, a global
+/// flush, then the acknowledgement of the Wakeup if it is still there.
+pub(super) fn rewake_due(s: &mut State) {
+    let w = wake();
+    if w.vector == 0 {
+        return;
+    }
+    let vector = core::mem::take(&mut w.vector);
+    if super::startup::init_pending(s) {
+        return;
+    }
+    let (no_afp, accurate_fp) = (s.cpu.no_afp, s.cpu.accurate_fp);
+    super::startup::reset(s);
+    s.cpu = wake().cpu;
+    (s.cpu.rip, s.cpu.no_afp, s.cpu.accurate_fp) = (vector, no_afp, accurate_fp);
+    super::tlb(s, true);
+    wake().rearms += 1;
+    let gpa = wake().mailbox;
+    if let Command::Wake(head, _) = command(s, gpa) {
+        acknowledge_command(s, gpa, head);
+    }
 }
 /// Doorbells that woke a waiting vCPU count as one stop taken at a resident entry (the others merged into it): the host's
 /// kickers wait for one, so it is made visible at once.
@@ -459,6 +562,12 @@ pub(super) fn wait_mailbox(s: &mut State) -> bool {
         s.mailbox_mark_ticks += ticks() - t0;
         // SAFETY: aligned loads of guest RAM through the resident's alias; the vector after the command (acquire).
         let head = unsafe { AtomicU64::from_ptr(p.cast()) }.load(SeqCst);
+        if head & 0xffff == mailbox::TEST && head >> 32 == s.vcpu {
+            // Version 1's Test (review N6): acknowledged, the AP still waiting; the page is marked again next pass.
+            acknowledge_command(s, gpa, head);
+            wake().tests += 1;
+            continue;
+        }
         if head & 0xffff == mailbox::WAKEUP && head >> 32 == s.vcpu {
             // ORDER (an invariant held by this code, checked by inspection; no test can see it, since the OS may write
             // the vector again only after the acknowledgement, and `run_x4.py`'s probe of that window rarely lands in
