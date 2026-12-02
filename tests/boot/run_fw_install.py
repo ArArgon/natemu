@@ -19,9 +19,9 @@ the image is ROM, so OVMF keeps its variables in RAM and loses them at power-off
 2. The ESP the installer wrote, listed from the target disk (GPT or MBR, then FAT12/16/32, read here): DIR/esp.txt.
 3. A SECOND launch with the target disk alone and new (empty) RAM variables: does OVMF boot the installed system (its
    removable-media path \\EFI\\BOOT\\BOOTX64.EFI, the only one a firmware without the installer's boot entry tries) to a
-   login prompt on COM1? If OVMF ends in its shell instead, the run records the boot manager's words and, as a diagnostic,
-   starts the distribution's own loader from the shell (`FS0:\\EFI\\<dir>\\shimx64.efi`), which shows whether only the boot
-   entry was missing.
+   login prompt on COM1? If not, the run records the boot manager's words: this OVMF says "No bootable option or device was
+   found" and, after a key, lists its Boot Manager Menu (recorded). Should it end in its shell instead, the run starts the
+   distribution's own loader from the shell (`FS0:\\EFI\\<dir>\\shimx64.efi`) as a diagnostic.
 
 Results (DIR/results.json): `<case>/install` (the installer ended by itself after its last step), `<case>/fresh-boot` (the
 installed disk reached a login prompt with no variables: the answer S5a asks, judged against `--expect-fresh-boot`), and,
@@ -435,6 +435,7 @@ def install(args, d, ovmf, iso, target, seed, work) -> dict:
 
 
 SHELL_RE = r'Shell> |UEFI Interactive Shell'
+NO_BOOT_RE = r'BdsDxe: No bootable option or device was found'     # this OVMF build does not fall to its shell by itself
 # The installed system's getty on COM1 ("s5a login: "). Its kernel boots `quiet` (Debian's default), so there may be no
 # "Linux version" line before it; the hostname is the one the answers set, so the installer's own screens never match.
 LOGIN_RE = r'\bs5a(?:\.\S+)? login: '
@@ -453,8 +454,14 @@ def fresh_boot(args, d, ovmf, target, work, esp: list) -> dict:
             t = s.text()
             if re.search(LOGIN_RE, t): got = 'login'; break
             if re.search(r'Shell> ', t): got = 'shell'; break
+            if re.search(NO_BOOT_RE, t): got = 'no bootable option'; break
         out['reached'] = got or ('exited' if s.p.poll() is not None else 'cap')
         out['seconds'] = round(time.time() - t0)
+        if got == 'no bootable option':
+            # OVMF waits for a key, then shows its Boot Manager Menu: what it would offer a user at the console.
+            k0 = len(s.text()); s.send('\r', 1.0); s.settle(15)
+            seen = re.findall(r'(?:UEFI|EFI) [A-Za-z][\w ()-]{2,60}', s.text()[k0:])
+            out['boot_manager'] = sorted(set(x.strip() for x in seen), key=seen.index)[:12]
         if got == 'shell':
             loaders = [p for p, sz in esp if sz and re.fullmatch(rf'\\EFI\\{d.loader_dir}\\(shim|grub)x64\.efi', p, re.I)]
             loaders.sort(key=lambda p: 'shim' not in p.lower())
