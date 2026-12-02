@@ -41,8 +41,21 @@ const _: () = assert!(
     MAX_REQUESTS <= crate::execution::io::MAX_SPANS
         && MAX_REQUESTS * BLOCK_QUEUE as usize * 16 <= crate::execution::io::MAX_BYTES
 );
-/// The driver must honour the segment limits below.
-pub(super) const REQUIRED: u64 = VERSION_1 | F_SIZE_MAX | F_SEG_MAX;
+/// What the driver must accept. SIZE_MAX and SEG_MAX are optional features (virtio 1.2 5.2.3): a driver that accepts
+/// both keeps its requests within the limits below, and every request of it takes the paths written for them; one
+/// that does not (OVMF's VirtioBlkDxe sends each transfer as one descriptor of up to 1 GiB) is served by the piecewise
+/// paths ([`LIMITS`], [`pieces`]).
+pub(super) const REQUIRED: u64 = VERSION_1;
+/// The two limit features: with both accepted a request's data is within [`MAX_SEGMENT`], [`MAX_SEGMENTS`] and so
+/// [`MAX_DATA`].
+const LIMITS: u64 = F_SIZE_MAX | F_SEG_MAX;
+/// The most data of one request of a driver that did not accept both limits: one buffer of this size is allocated for
+/// it (1 GiB, the most OVMF's driver asks for). More is answered IOERR.
+const UNLIMITED_DATA: usize = 1 << 30;
+/// The most data of one request under the accepted `features`.
+fn max_data(features: u64) -> usize {
+    if features & LIMITS == LIMITS { MAX_DATA } else { UNLIMITED_DATA }
+}
 
 /// Request types (§5.2.6).
 const T_IN: u32 = 0;
@@ -774,9 +787,33 @@ fn slice(extents: &[Extent], mut offset: usize, mut len: usize) -> Vec<Extent> {
 fn length(e: &[Extent]) -> usize {
     e.iter().map(|e| e.len).sum()
 }
-/// Within the advertised seg_max, size_max and total-data bounds.
-fn data_valid(e: &[Extent]) -> bool {
-    e.len() <= MAX_SEGMENTS && e.iter().all(|e| e.len <= MAX_SEGMENT) && length(e) <= MAX_DATA
+/// Within the bounds the driver accepted with `features`: seg_max (with SEG_MAX), size_max (with SIZE_MAX) and the
+/// total-data bound ([`max_data`]; with both limits it follows from them).
+fn data_valid(e: &[Extent], features: u64) -> bool {
+    (features & F_SEG_MAX == 0 || e.len() <= MAX_SEGMENTS)
+        && (features & F_SIZE_MAX == 0 || e.iter().all(|e| e.len <= MAX_SEGMENT))
+        && length(e) <= max_data(features)
+}
+
+/// `extents` cut into consecutive pieces of (address, length) runs, each piece within one copy window: at most
+/// [`MAX_DATA`] bytes and [`MAX_SEGMENTS`] runs (the bounds one request of a driver with the limits has), whatever the
+/// extents' lengths and number. For the requests of a driver without the limits.
+fn pieces(extents: &[Extent]) -> Vec<Vec<(u64, usize)>> {
+    let mut out: Vec<Vec<(u64, usize)>> = Vec::new();
+    let mut bytes = MAX_DATA;
+    for e in extents {
+        let (mut gpa, mut left) = (e.gpa, e.len);
+        while left != 0 {
+            if bytes == MAX_DATA || out.last().is_some_and(|p| p.len() == MAX_SEGMENTS) {
+                out.push(Vec::new());
+                bytes = 0;
+            }
+            let n = left.min(MAX_DATA - bytes);
+            out.last_mut().expect("pushed above").push((gpa, n));
+            (gpa, left, bytes) = (gpa + n as u64, left - n, bytes + n);
+        }
+    }
+    out
 }
 
 /// A chain split into its device-readable stream (header, then OUT data) and device-writable
@@ -825,8 +862,12 @@ impl Streams {
     /// The readable stream's length when it is gathered; zero when it is longer than any valid
     /// request (which is then answered IOERR unread).
     pub fn gathered_len(&self) -> usize {
+        self.gathered_within(MAX_DATA)
+    }
+    /// [`Self::gathered_len`] for a driver whose most data per request is `max` ([`max_data`]).
+    fn gathered_within(&self, max: usize) -> usize {
         let n = self.readable_len();
-        if n <= MAX_DATA + HEADER { n } else { 0 }
+        if n <= max + HEADER { n } else { 0 }
     }
     /// The owned bytes this request may hold: its gathered stream and its IN data.
     pub fn reservation(&self) -> usize {
@@ -860,7 +901,7 @@ impl Streams {
                 let past_end = offset
                     .checked_add(n as u64)
                     .is_none_or(|end| end > capacity);
-                if !data_valid(&data)
+                if !data_valid(&data, features)
                     || n as u64 % SECTOR != 0
                     || past_end
                     || kind == T_IN && !header_only
@@ -989,6 +1030,9 @@ struct Admitted {
     /// An IN request: a failed one reports no bytes.
     inbound: bool,
     reply: Option<Reply>,
+    /// The reply's data is already in the guest's buffers ([`Virtio::write_large`]: a request of a driver without the
+    /// limits, too large for one completion window): the completion writes the status alone.
+    written: bool,
 }
 /// A request's IN data (or GET_ID answer) and status.
 struct Reply {
@@ -1011,6 +1055,9 @@ impl Admitted {
         let len = self
             .streams
             .completion(&reply.data, &reply.status, &mut writes);
+        if self.written {
+            writes.drain(..writes.len() - 1); // the status write, last
+        }
         let failed_read = self.inbound && reply.status[0] != S_OK;
         (writes, if failed_read { 0 } else { len })
     }
@@ -1099,7 +1146,7 @@ enum Start {
 /// Decode a gathered request into its disk call or immediate answer. `bytes` is its gathered
 /// readable stream; a stream too long to gather (empty `bytes`) is answered IOERR.
 fn start(streams: &Streams, bytes: Vec<u8>, disk: &Disk, features: u64) -> Start {
-    let command = if streams.gathered_len() == streams.readable_len() {
+    let command = if streams.gathered_within(max_data(features)) == streams.readable_len() {
         streams.decode(bytes, disk.capacity, features)
     } else {
         Command::Status(S_IOERR)
@@ -1578,6 +1625,7 @@ impl Virtio {
                 // Set from the decoded command when the request starts.
                 inbound: false,
                 reply: None,
+                written: false,
             });
             next.next_avail = next.next_avail.wrapping_add(1);
             (count, reserved) = (count + 1, reserved + bytes);
@@ -1638,12 +1686,17 @@ impl Virtio {
         admitted: Vec<Admitted>,
         flag: Option<u64>,
     ) -> Result<()> {
+        let features = self.lock().features;
+        let limits = features & LIMITS == LIMITS;
         let mut readable: Vec<Vec<u8>> = admitted
             .iter()
-            .map(|r| vec![0; r.streams.gathered_len()])
+            .map(|r| vec![0; if limits { r.streams.gathered_len() } else { r.streams.gathered_within(UNLIMITED_DATA) }])
             .collect();
-        let (gathered, flagged) = self.gather_streams(guest, id, &admitted, &mut readable, flag)?;
-        let features = self.lock().features;
+        let (gathered, flagged) = if limits {
+            self.gather_streams(guest, id, &admitted, &mut readable, flag)?
+        } else {
+            self.gather_pieces(guest, id, &admitted, &mut readable, flag)?
+        };
         // Each gathered buffer moves into its decoded command (an OUT job keeps its payload).
         let starts: Vec<Start> = admitted[..gathered]
             .iter()
@@ -1749,6 +1802,74 @@ impl Virtio {
         }
         Ok((gathered, flagged))
     }
+    /// [`Self::gather_streams`] for a driver without the limits ([`LIMITS`]): a readable stream may be longer than a
+    /// copy window and its buffers of any length, so each request is read by itself, in [`pieces`], one copy each
+    /// (the first of all also writing NO_NOTIFY to `flag`).
+    fn gather_pieces(
+        &self,
+        guest: Guest<'_>,
+        id: Identity,
+        admitted: &[Admitted],
+        readable: &mut [Vec<u8>],
+        mut flag: Option<u64>,
+    ) -> Result<(usize, bool)> {
+        let mut flagged = false;
+        for (i, (request, bytes)) in admitted.iter().zip(readable.iter_mut()).enumerate() {
+            let extents = slice(&request.streams.readable, 0, bytes.len());
+            let mut rest = &mut bytes[..];
+            let mut parts = pieces(&extents);
+            if parts.is_empty() && flag.is_some() {
+                parts.push(Vec::new()); // nothing to read: the flag's copy alone
+            }
+            for part in parts {
+                let n = part.iter().map(|p| p.1).sum();
+                let (now, later) = rest.split_at_mut(n);
+                rest = later;
+                let mut spans = gather(part.into_iter(), now);
+                let flagging = flag.take();
+                if let Some(gpa) = flagging {
+                    spans.push(Transfer::Write {
+                        gpa,
+                        bytes: &NO_NOTIFY,
+                    });
+                }
+                if !self.copy(guest, id, &mut spans, None)? {
+                    return Ok((i, flagged));
+                }
+                flagged |= flagging.is_some();
+            }
+        }
+        Ok((admitted.len(), flagged))
+    }
+    /// Write the reply data of each request in `batch` that is too large for one completion window (only a driver
+    /// without the limits has such: [`LIMITS`]) into its buffers, in [`pieces`], one copy each, and mark it
+    /// [`Admitted::written`]: its completion then writes the status byte alone, after all its data. A reset
+    /// overtaking a piece ends the writes; the completion's own copy is then refused too and retires the batch.
+    fn write_large(&self, guest: Guest<'_>, batch: &mut [Admitted]) -> Result<()> {
+        for request in batch.iter_mut() {
+            let Some(reply) = &request.reply else { continue };
+            let extents = slice(&request.streams.writable, 0, reply.data.len());
+            if reply.data.len() <= MAX_DATA {
+                continue; // fits its completion window, as any request within the limits
+            }
+            let mut rest = &reply.data[..];
+            for part in pieces(&extents) {
+                let mut spans: Vec<Transfer<'_>> = part
+                    .into_iter()
+                    .map(|(gpa, n)| {
+                        let (now, later) = rest.split_at(n);
+                        rest = later;
+                        Transfer::Write { gpa, bytes: now }
+                    })
+                    .collect();
+                if !self.copy(guest, request.id, &mut spans, None)? {
+                    return Ok(());
+                }
+            }
+            request.written = true;
+        }
+        Ok(())
+    }
     /// Complete every answered request, in answering order, in as few windows as the window
     /// bounds allow. Each window publishes whole requests: their data and status, their used
     /// elements in the next used slots, one used index, then reads the available ring's flags
@@ -1807,10 +1928,14 @@ impl Virtio {
         guest: Guest<'_>,
         flight: &Flight,
         snapshot: &mut Snapshot,
-        batch: Vec<Admitted>,
+        mut batch: Vec<Admitted>,
         holds: &mut Holds,
     ) -> Result<()> {
         let id = batch[0].id;
+        // A driver with the limits never has a reply over MAX_DATA (its requests are decoded within them).
+        if batch.iter().any(|r| r.reply.as_ref().is_some_and(|r| r.data.len() > MAX_DATA)) {
+            self.write_large(guest, &mut batch)?;
+        }
         // Decided once for the batch: its interrupt is held, and so its queue's kicks stay suppressed ([`Hold`]).
         let hold =
             hold().is_some() && self.target_running(guest, id.queue) && holds.wants(id.queue);
@@ -2474,6 +2599,7 @@ mod tests {
             streams,
             inbound: true,
             reply: None,
+            written: false,
         }
     }
     fn ok(data: Vec<u8>) -> Done {
@@ -2594,13 +2720,13 @@ mod tests {
                 .collect()
         };
         let most = segments(MAX_SEGMENTS);
-        assert!(data_valid(&most));
+        assert!(data_valid(&most, FEATURES));
         assert_eq!(length(&most), MAX_DATA);
-        assert!(!data_valid(&segments(MAX_SEGMENTS + 1)));
+        assert!(!data_valid(&segments(MAX_SEGMENTS + 1), FEATURES));
         assert!(!data_valid(&[Extent {
             gpa: 0x10000,
             len: MAX_SEGMENT + 1
-        }]));
+        }], FEATURES));
         // With its header and status it takes 128 descriptors: half of the largest ring (`BLOCK_QUEUE`).
         assert_eq!(MAX_SEGMENTS + 2, 128);
     }
@@ -3007,20 +3133,35 @@ pub(in crate::virtio) mod owner_tests {
         }
         /// With two request queues the second's rings are at `Q1`, and the driver accepts VIRTIO_BLK_F_MQ.
         fn with_queues(name: &str, queues: usize) -> Self {
+            Self::build(name, queues, INDIRECT_DESC | F_SIZE_MAX | F_SEG_MAX, RAM, None)
+        }
+        /// A rig whose driver accepts `features` (and VERSION_1), with `ram` bytes of guest RAM. `file`: instead of
+        /// the scripted disk, the real calls on the rig's file, holding these bytes, opened read-only or not.
+        fn build(name: &str, queues: usize, features: u64, ram: usize, file: Option<(&[u8], bool)>) -> Self {
             assert!((1..=2).contains(&queues));
             let path = std::env::temp_dir()
                 .join(format!("natemu-owner-{}-{name}.raw", std::process::id()));
             File::create(&path).unwrap().set_len(1 << 20).unwrap();
             let irqs = super::super::tests::device().irqs.clone();
-            let r = Virtio::block(irqs, BLOCK_RESOURCE.gsi as usize, &path).unwrap();
             let disk = Arc::new(Held::default());
-            let Profile::Block(d) = &r.profile else {
-                unreachable!()
+            let r = match file {
+                None => {
+                    let r = Virtio::block(irqs, BLOCK_RESOURCE.gsi as usize, &path).unwrap();
+                    let Profile::Block(d) = &r.profile else {
+                        unreachable!()
+                    };
+                    *d.script.lock().unwrap() = Some(disk.clone());
+                    r
+                }
+                Some((bytes, read_only)) => {
+                    std::fs::write(&path, bytes).unwrap();
+                    let image = crate::disk::open(&path, read_only, None).unwrap();
+                    Virtio::block_image(irqs, BLOCK_RESOURCE.gsi as usize, image).unwrap()
+                }
             };
-            *d.script.lock().unwrap() = Some(disk.clone());
             r.block_queues(queues).unwrap();
             let rig = Self {
-                b: io::backing_with(1, RAM),
+                b: io::backing_with(1, ram),
                 r,
                 disk,
                 path,
@@ -3035,7 +3176,7 @@ pub(in crate::virtio) mod owner_tests {
                 (reg::DRIVER_FEATURES_SEL, 0),
                 (
                     reg::DRIVER_FEATURES,
-                    INDIRECT_DESC | F_SIZE_MAX | F_SEG_MAX | if queues > 1 { F_MQ } else { 0 },
+                    features | if queues > 1 { F_MQ } else { 0 },
                 ),
                 (reg::DRIVER_FEATURES_SEL, 1),
                 (reg::DRIVER_FEATURES, 1),
@@ -3222,6 +3363,201 @@ pub(in crate::virtio) mod owner_tests {
         fn by_worker(&self) -> Vec<bool> {
             self.disk.by_worker.lock().unwrap().clone()
         }
+        fn get(&self, gpa: u64, len: usize) -> Vec<u8> {
+            let at = self.b.ram.range(gpa, len as u64).unwrap();
+            // SAFETY: fixture RAM in bounds, read once the owner is done with it.
+            unsafe { std::slice::from_raw_parts(at, len) }.to_vec()
+        }
+        /// Lay out request 0 for a driver without the limits: its header (`kind`, `sector`) at `FREE_HEADER`, then
+        /// `buffers` (address, length, device-writable) as given, then the status byte at `STATUS`; descriptors 0 up.
+        /// A first buffer that is device-readable and starts at `FREE_HEADER` + 16 makes the header and it one
+        /// descriptor.
+        fn free_request(&self, kind: u32, sector: u64, buffers: &[(u64, usize, bool)]) -> u16 {
+            let mut h = [0; 16];
+            h[..4].copy_from_slice(&kind.to_le_bytes());
+            h[8..].copy_from_slice(&sector.to_le_bytes());
+            self.put(FREE_HEADER, &h);
+            let mut chain = vec![(FREE_HEADER, 16usize, false)];
+            for &(gpa, len, write) in buffers {
+                if !write && gpa == FREE_HEADER + 16 && chain.len() == 1 {
+                    chain[0].1 += len;
+                } else {
+                    chain.push((gpa, len, write));
+                }
+            }
+            chain.push((STATUS, 1, true));
+            let last = chain.len() - 1;
+            for (i, (gpa, len, write)) in chain.into_iter().enumerate() {
+                let flags = u16::from(i != last) | if write { 2 } else { 0 };
+                self.desc(i as u16, gpa, len as u32, flags, i as u16 + 1);
+            }
+            0
+        }
+        /// Run request 0 (laid out by `free_request`) to its completion: (status byte, used length, the bytes of
+        /// every copy in order as (span count, byte count, whether it wrote the status byte)).
+        fn complete_one(&self) -> (u8, u32, Vec<(usize, usize, bool)>) {
+            let copies = Arc::new(Mutex::new(Vec::new()));
+            let seen = copies.clone();
+            self.put(STATUS, &[0xee]);
+            self.on_copy(move |_, spans| {
+                let cost = Cost::of(spans);
+                let status = spans.iter().any(|t| matches!(t, Transfer::Write { gpa: STATUS, .. }));
+                seen.lock().unwrap().push((cost.spans, cost.bytes, status));
+            });
+            self.run(|rig| {
+                rig.publish(0);
+                assert!(rig.kick());
+                until("the request's completion", || rig.used_index() == 1);
+            });
+            let used = u32::from_le_bytes(self.get(USED + 8, 4).try_into().unwrap());
+            let copies = copies.lock().unwrap().clone();
+            (self.get(STATUS, 1)[0], used, copies)
+        }
+    }
+
+    /// Guest RAM of the rigs without the limits, their data buffers from `FREE` up, and their disk's bytes.
+    const FREE_RAM: usize = 8 << 20;
+    const FREE: u64 = 0x10_0000;
+    /// Their request's header (data may follow it in the same descriptor).
+    const FREE_HEADER: u64 = 0x70_0000;
+    fn disk_bytes() -> Vec<u8> {
+        (0..3usize << 20).map(|i| (i ^ (i >> 9) * 7 ^ (i >> 17) * 13) as u8).collect()
+    }
+    fn free_rig(name: &str, read_only: bool) -> (Rig, Vec<u8>) {
+        let bytes = disk_bytes();
+        // The driver accepts neither SIZE_MAX nor SEG_MAX (as OVMF's VirtioBlkDxe), and FEATURES_OK holds.
+        let features = if read_only { F_RO } else { F_FLUSH };
+        (Rig::build(name, 1, features, FREE_RAM, Some((&bytes, read_only))), bytes)
+    }
+    /// Every copy is within one window of a request with the limits, and the status byte is written once, by the
+    /// last copy that writes into the request's buffers.
+    fn check_copies(copies: &[(usize, usize, bool)]) {
+        assert!(copies.iter().all(|&(spans, bytes, _)| spans <= MAX_SEGMENTS + 8 && bytes <= MAX_DATA + 64), "{copies:?}");
+        assert_eq!(copies.iter().filter(|c| c.2).count(), 1, "{copies:?}");
+    }
+
+    /// virtio 1.2 5.2.3: SIZE_MAX and SEG_MAX are optional. A driver without them reads 1 MiB as one descriptor (the
+    /// shape OVMF's VirtioBlkDxe sends): the device writes it in pieces within its copy window, then the status.
+    #[test]
+    fn a_driver_without_the_limits_reads_one_mebibyte_as_one_descriptor() {
+        let (rig, disk) = free_rig("free-read", false);
+        let n = 1 << 20;
+        rig.free_request(T_IN, 8, &[(FREE, n, true)]);
+        let (status, used, copies) = rig.complete_one();
+        assert_eq!((status, used as usize), (S_OK, n + 1));
+        assert!(rig.get(FREE, n) == disk[8 * 512..][..n]);
+        check_copies(&copies);
+        let data: Vec<usize> = copies.iter().map(|c| c.1).filter(|&b| b >= 16384).collect();
+        assert_eq!(data, [MAX_DATA, MAX_DATA, n - 2 * MAX_DATA], "the data in pieces of the window's most");
+        assert!(copies.iter().rposition(|c| c.1 >= 16384) < copies.iter().position(|c| c.2), "status after all data");
+    }
+    /// Several data descriptors of any lengths, one longer than a window, the pieces crossing descriptor ends.
+    #[test]
+    fn a_driver_without_the_limits_reads_across_descriptors_and_windows() {
+        let (rig, disk) = free_rig("free-read-many", false);
+        let buffers = [(FREE, 300 << 10, true), (FREE + (2 << 20), 1000 << 10, true), (FREE + (4 << 20), 512, true), (FREE + (5 << 20), 200 << 10, true)];
+        rig.free_request(T_IN, 1, &buffers);
+        let (status, used, copies) = rig.complete_one();
+        let n: usize = buffers.iter().map(|b| b.1).sum();
+        assert_eq!((status, used as usize), (S_OK, n + 1));
+        let mut at = 512;
+        for (gpa, len, _) in buffers {
+            assert!(rig.get(gpa, len) == disk[at..at + len], "the buffer at {gpa:#x}");
+            at += len;
+        }
+        check_copies(&copies);
+    }
+    /// A write of more than a window: the header and the first data in one descriptor, the rest in another.
+    #[test]
+    fn a_driver_without_the_limits_writes_more_than_a_window() {
+        let (rig, disk) = free_rig("free-write", false);
+        let (first, rest) = (100 << 10, (1 << 20) + 512);
+        let data: Vec<u8> = (0..first + rest).map(|i| (i * 31 >> 3) as u8).collect();
+        rig.put(FREE_HEADER + 16, &data[..first]);
+        rig.put(FREE, &data[first..]);
+        rig.free_request(T_OUT, 16, &[(FREE_HEADER + 16, first, false), (FREE, rest, false)]);
+        let (status, used, copies) = rig.complete_one();
+        assert_eq!((status, used), (S_OK, 1));
+        check_copies(&copies);
+        let file = std::fs::read(&rig.path).unwrap();
+        assert!(file[16 * 512..][..data.len()] == data[..], "the data on the disk");
+        assert!(file[..16 * 512] == disk[..16 * 512] && file[16 * 512 + data.len()..] == disk[16 * 512 + data.len()..]);
+    }
+    /// A read past the disk's end is an I/O error: no data, used length 0, the buffer untouched.
+    #[test]
+    fn a_driver_without_the_limits_reads_past_the_end_and_gets_an_error() {
+        let (rig, disk) = free_rig("free-past", false);
+        let n = 1 << 20;
+        rig.put(FREE, &[0xa5; 4096]);
+        rig.free_request(T_IN, (disk.len() / 512 - 8) as u64, &[(FREE, n, true)]);
+        let (status, used, copies) = rig.complete_one();
+        assert_eq!((status, used), (S_IOERR, 0));
+        assert_eq!(rig.get(FREE, 4096), [0xa5; 4096]);
+        check_copies(&copies);
+    }
+    /// A read-only disk refuses a write of any shape, and the file is unchanged.
+    #[test]
+    fn a_driver_without_the_limits_cannot_write_a_read_only_disk() {
+        let (rig, disk) = free_rig("free-ro", true);
+        rig.put(FREE, &vec![0x77; 1 << 20]);
+        rig.free_request(T_OUT, 0, &[(FREE, 1 << 20, false)]);
+        let (status, used, copies) = rig.complete_one();
+        assert_eq!((status, used), (S_IOERR, 1));
+        check_copies(&copies);
+        assert!(std::fs::read(&rig.path).unwrap() == disk);
+    }
+    /// A failed disk call is an I/O error for the whole request: nothing of it reaches the guest's buffer.
+    #[test]
+    fn a_driver_without_the_limits_gets_an_error_for_a_failed_read_and_no_data() {
+        struct Fails;
+        impl Calls for Fails {
+            fn read(&self, _: &mut [u8], _: u64) -> std::io::Result<usize> {
+                Err(std::io::Error::other("injected read failure"))
+            }
+            fn write(&self, b: &[u8], _: u64) -> std::io::Result<usize> {
+                Ok(b.len())
+            }
+            fn sync(&self, _: bool) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn write_zeroes(&self, _: u64, _: u64) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (rig, _) = free_rig("free-fail", false);
+        let Profile::Block(d) = &rig.r.profile else {
+            unreachable!()
+        };
+        *d.script.lock().unwrap() = Some(Arc::new(Fails));
+        rig.put(FREE, &[0xa5; 4096]);
+        rig.free_request(T_IN, 0, &[(FREE, 1 << 20, true)]);
+        let (status, used, copies) = rig.complete_one();
+        assert_eq!((status, used), (S_IOERR, 0));
+        assert_eq!(rig.get(FREE, 4096), [0xa5; 4096]);
+        check_copies(&copies);
+    }
+    /// `pieces`: any extents, cut at the window's bytes and runs, in order and whole.
+    #[test]
+    fn pieces_cut_extents_within_a_window() {
+        let e = |gpa, len| Extent { gpa, len };
+        assert!(pieces(&[]).is_empty());
+        assert_eq!(pieces(&[e(0x1000, 512)]), [vec![(0x1000, 512)]]);
+        let big = pieces(&[e(0x10_0000, 2 * MAX_DATA + 100), e(0x90_0000, 50)]);
+        assert_eq!(
+            big,
+            [
+                vec![(0x10_0000, MAX_DATA)],
+                vec![(0x10_0000 + MAX_DATA as u64, MAX_DATA)],
+                vec![(0x10_0000 + 2 * MAX_DATA as u64, 100), (0x90_0000, 50)]
+            ]
+        );
+        let many: Vec<Extent> = (0..2 * MAX_SEGMENTS + 1).map(|i| e(0x1000 * i as u64, 16)).collect();
+        let cut = pieces(&many);
+        assert_eq!(cut.iter().map(Vec::len).collect::<Vec<_>>(), [MAX_SEGMENTS, MAX_SEGMENTS, 1]);
+        assert_eq!(cut.concat(), many.iter().map(|e| (e.gpa, e.len)).collect::<Vec<_>>());
+        // Within the limits a request is one piece: what its own window holds.
+        let most: Vec<Extent> = (0..MAX_SEGMENTS).map(|i| e(0x1000 * i as u64, MAX_SEGMENT)).collect();
+        assert_eq!(pieces(&most).len(), 1);
     }
 
     #[test]
