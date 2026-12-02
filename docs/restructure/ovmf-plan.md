@@ -473,11 +473,11 @@ Decided by the owner, December 2, 2026:
 - **D2** Secure Boot: **not in M3**; revisit with Windows (M4).
 - **D6** The firmware image: **a path the user gives** to `[boot.uefi]`; natemu documents the recipe for the image it
   tests; no download and no bundled image in M3.
-- **D1** Persistent variables: **deferred within M3, undecided** (owner, December 2). Stage 2's evidence: both named
-  installers, Debian 13.7 and Fedora 45, install offline under QEMU with OVMF as ROM (RAM-only variables, natemu's
-  situation) and their installed disks boot on a fresh launch through the default removable path, which both write by
-  default (cases `fw-install-debian-qemu`, rented M4, run 20261202-014704-4f72; `fw-install-fedora-qemu`, M3, run
-  20261202-013710-3eca). Stage 4 is not started until the owner decides.
+- **D1** Persistent variables: **build the minimal version now** (owner, December 2, after discussion): natemu saves
+  OVMF's in-RAM variable store (EmuVariableFvbRuntimeDxe, which loads its store from the image's variable region at
+  every cold boot, `Fvb.c:816-822`) into the VM's variables file whenever it stops the machine (guest power-off, guest
+  reset, quit/Ctrl-C/SIGTERM); no per-write or periodic flush, no flash device; a hard kill loses that boot's
+  changes. Replaces stage 4's flash route.
 
 ## Review of the redraft (December 2, 2026)
 
