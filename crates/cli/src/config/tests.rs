@@ -856,8 +856,13 @@ fn firmware_boot() {
     assert!(e.contains("two boot methods"), "{e}");
     let e = err(load_args(&["--fexc", "f", "--firmware", "a", "--set", "boot.kernel.cmdline=x"]));
     assert!(e.contains("no initrd or kernel command line"), "{e}");
-    let e = err(load_file(&format!("{eng}[boot.firmware]\nimage = \"a\"\n[[rng]]\nid = \"r\"\n"), &[]).1);
-    assert!(e.contains("no virtio devices"), "{e}");
+    let e = err(load_file(&format!("{eng}[boot.firmware]\nimage = \"a\"\n[[rng]]\nid = \"r\"\n"), &["--set", "machine.transport=mmio"]).1);
+    assert!(e.contains("on PCI only") && e.contains("the rng is on mmio") && e.contains("machine.transport.rng"), "{e}");
+    let c = load_file(
+        &format!("{eng}[boot.firmware]\nimage = \"a\"\n[[rng]]\nid = \"r\"\n[[disk]]\nid = \"d\"\npath = \"d.raw\"\n"),
+        &[],
+    ).1.unwrap();
+    assert_eq!((c.rngs.len(), c.disks.len()), (1, 1)); // a file's devices are on PCI by default
     let e = err(load_file(&format!("{eng}[boot.firmware]\nimage = \"a\"\nstart = \"main32\"\n"), &[]).1);
     assert!(e.contains("reset or flat32"), "{e}");
     assert!(err(load_file(&format!("{eng}[boot.firmware]\nimage = \"a\"\nentry = 1\n"), &[]).1).contains("unknown field"));
@@ -1603,6 +1608,6 @@ fn display_keys() {
     assert!(e.contains("config: display.vram_mib: 256"), "{e}");
     let e = err(load_old(&["--set", "display.depth=32"]));
     assert!(e.contains("--set display.depth: unknown key"), "{e}");
-    let e = err(load_args(&["--fexc", "f", "--firmware", "fw", "--set", "display.device=bochs"]));
-    assert!(e.contains("a firmware boot has no PCI bus for the display"), "{e}");
+    // A firmware boot takes the display (UEFI plan P2: its board has the PCI bus).
+    assert!(load_args(&["--fexc", "f", "--firmware", "fw", "--set", "display.device=bochs"]).unwrap().display_on);
 }

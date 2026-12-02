@@ -247,8 +247,7 @@ of the preferred size (`vram_mib` MiB at least 2 x width x height x 4 bytes), be
 twice. A graphical desktop needs more: a compositor (Weston, for example) keeps two buffers of its own besides the text
 console's, each a little taller than the picture, so give it 32 for 1920 x 1080 and 64 for 2560 x 1600 (with 16 at
 1920 x 1080 it fails to allocate its second buffer and the screen stays black). The default, 32, covers 1920 x 1080.
-These limits are checked when natemu starts, even with `device = "none"`. A
-firmware boot has no PCI bus, so it refuses the display.
+These limits are checked when natemu starts, even with `device = "none"`.
 
 ```toml
 [display]
@@ -309,7 +308,8 @@ none) and the key. All of these are found before the VM starts, and the process 
 | `c.toml: no boot method: --kernel FILE, or [boot.kernel] in a --config file (or a firmware image: --firmware FILE)` | No kernel or firmware anywhere |
 | `c.toml: two boot methods: a kernel and a firmware image (...)` | A kernel and a firmware image both given |
 | `c.toml: [boot.firmware] needs image (or pass --firmware FILE)` | The table has no image |
-| `c.toml: a firmware boot takes no initrd or kernel command line` | Also `has no virtio devices yet` for a disk, nic, rng or console |
+| `c.toml: a firmware boot takes no initrd or kernel command line` | The firmware loads those itself |
+| `c.toml: a firmware boot finds virtio devices on PCI only (...), and the disk is on mmio: set machine.transport = "pci" (...)` | A firmware boot with a disk, nic, rng or console on `mmio`: OVMF only looks for them on PCI |
 | `c.toml: no fexc: --fexc FILE, or [engine] fexc in a --config file` | No compiler anywhere |
 | `c.toml: device id "A b" must match [a-z0-9_-]+ (disk 1)` | An id has other characters |
 | `c.toml: device id "a" is used twice (disk 1 and nic 1)` | Ids are unique across all device kinds |
@@ -325,7 +325,6 @@ none) and the key. All of these are found before the VM starts, and the process 
 | `c.toml: display.vram_mib: 3: a power of two from 4 to 64 (MiB)` | `vram_mib` is not 4, 8, 16, 32 or 64 |
 | `c.toml: display.width, display.height: 63 x 768: not a mode the EDID can describe (...)` | A side under 64 or over 4095, or a size too large for 60 pictures a second |
 | `c.toml: display.vram_mib: 4 MiB holds fewer than two 1024 x 768 frames; 1024 x 768 needs at least 8` | The video memory is too small for the preferred size |
-| `c.toml: a firmware boot has no PCI bus for the display ([display] device)` | A firmware boot with the display on |
 | `--set bad: expected key=value` | `--set` without `=` |
 | `--set disk.zz.path: no disk with id "zz" (an override cannot create a device)` | Unknown device id |
 | `--set machine.nope: unknown key; expected one of ...` | Unknown key; the message lists all valid keys |

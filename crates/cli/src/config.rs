@@ -1038,22 +1038,25 @@ pub fn validate(cfg: &Config) -> Res<()> {
     if cfg.firmware.is_none() && cfg.firmware_start != natemu::boot::firmware::Start::Reset {
         return Err(format!("{who}: boot.firmware.start without a firmware image (--firmware FILE or [boot.firmware] image)"));
     }
-    // M2 Part 2: a firmware boot loads no initrd or command line, and its board has no virtio device yet.
+    // A firmware boot loads no initrd or command line, and finds its virtio devices on PCI only (UEFI plan P2).
     if cfg.firmware.is_some() && (cfg.initrd.is_some() || !cfg.cmdline.is_empty()) {
         return Err(format!("{who}: a firmware boot takes no initrd or kernel command line"));
     }
-    if cfg.firmware.is_some()
-        && !(cfg.disks.is_empty()
-            && cfg.nics.is_empty()
-            && cfg.rngs.is_empty()
-            && cfg.consoles.is_empty())
-    {
-        return Err(format!(
-            "{who}: a firmware boot has no virtio devices yet (no disk, nic, rng or console)"
-        ));
-    }
-    if cfg.firmware.is_some() && cfg.display_on {
-        return Err(format!("{who}: a firmware boot has no PCI bus for the display ([display] device)"));
+    if cfg.firmware.is_some() {
+        use natemu::linux::Transport::Mmio;
+        let t = cfg.transports;
+        for (what, key, on_mmio) in [
+            ("disk", "disk", !cfg.disks.is_empty() && t.disk == Mmio),
+            ("nic", "nic", !cfg.nics.is_empty() && t.net == Mmio),
+            ("rng", "rng", !cfg.rngs.is_empty() && t.rng == Mmio),
+            ("console", "console", !cfg.consoles.is_empty() && t.console == Mmio),
+        ] {
+            if on_mmio {
+                return Err(format!(
+                    "{who}: a firmware boot finds virtio devices on PCI only (OVMF does not look for virtio-mmio devices), and the {what} is on mmio: set machine.transport = \"pci\" (or machine.transport.{key})"
+                ));
+            }
+        }
     }
     // [display]'s values, whether or not the device is on: the framebuffer's size and the preferred mode.
     cfg.display.check().map_err(|e| format!("{who}: {e}"))?;
