@@ -64,7 +64,7 @@ def qemu_command(a, fw, disk, serial, n, debug=None):
     dbg = ['-debugcon', f'file:{debug}', '-global', 'isa-debugcon.iobase=0x402'] if debug else []
     return [a.qemu, *dbg, '-nodefaults', '-machine', f'pc,hpet=off,i8042={"on" if getattr(a, "qemu_i8042", False) else "off"},vmport=off', '-accel', 'tcg,thread=multi', '-cpu', boot.QCPU,
             '-m', str(a.ram), '-smp', str(n), '-bios', str(fw),
-            '-drive', f'file={disk},format=raw,if=none,id=d,cache=writeback,aio=threads', '-device', 'virtio-blk-pci,drive=d',
+            '-drive', f'file={disk},format=raw,if=none,id=d,cache=writeback,aio=threads', '-device', 'virtio-blk-pci,drive=d' + (',disable-legacy=on' if getattr(a, 'qemu_modern', False) else ''),
             '-display', 'none', '-monitor', 'none', '-serial', f'file:{serial}', '-no-reboot']
 
 
@@ -306,6 +306,7 @@ def main():
     ap.add_argument('--debug-log', action='store_true', help="OVMF's debug console on, each line stamped as it arrives (attribution only)")
     ap.add_argument('--analyze', action='store_true', help="seed a unit that prints systemd-analyze's account on ttyS0 after the boot; stamp COM1's lines (attribution only)")
     ap.add_argument('--kernel-args', help="appended to the linux lines of the clone's /boot/grub/grub.cfg (an experiment's input change)")
+    ap.add_argument('--qemu-modern', action='store_true', help="QEMU's virtio-blk modern-only (disable-legacy=on), as natemu's device")
     ap.add_argument('--qemu-i8042', action='store_true', help="QEMU's machine with its 8042 (PS/2 keyboard), as natemu's board has one")
     ap.add_argument('--until', default=GUEST_LAST, choices=[e for e, _ in EVENTS], help='the console event that ends a boot')
     a = ap.parse_args()

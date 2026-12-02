@@ -979,6 +979,12 @@ argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "natemu",
         "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1,4", "--phases", "cold,warm", "--fexc", "{fexc}", "--natemu", "{natemu}",
         "--runtime", "{runtime}"]
 
+# fw-boot-qemu-modern: the control with a modern-only virtio disk (`disable-legacy=on`, natemu's device has no legacy
+# interface), so both firmwares drive the disk through the same virtio 1.0 driver (OVMF plan stage 6).
+[suite.cases.fw-boot-qemu-modern]
+argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "qemu", "--firmware", "{ovmf}/OVMF.fd",
+        "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1,4", "--cap", "400", "--qemu", "{qemu_system}", "--qemu-modern"]
+
 # fw-boot-natemu-24mhz: the same with the `ovmf-24mhz` image (PcdFSBClock=24000000: the APIC rate natemu's timer runs at, where
 # the stock image assumes 1 GHz and every EFI timer event runs about 42 times late; OVMF plan U1 and U11).
 [suite.cases.fw-boot-natemu-24mhz]
