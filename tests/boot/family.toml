@@ -343,9 +343,9 @@ needs = { cores = 1, perf = true }
 # variables (tests/boot/run_fw_install.py): whether M3 needs persistent variables. The ISO is a read-only virtio disk, the target
 # an empty sparse 10 GiB disk, the answers on a third read-only disk. References, not gate material: an installation under TCG
 # takes most of an hour, so the suite is in the campaign tier, run only when named
-# (`tools/natemu-test run --tier campaign tests/boot -k fw-install`).
+# (`tools/natemu-test run --tier campaign tests/boot -k fw-install`). One suite per distribution: each needs only its own ISO.
 [[suite]]
-name = "fw-install"
+name = "fw-install-debian"
 kind = "judged"
 harness = "built_inputs.py:Runner"
 tier = "campaign"
@@ -354,4 +354,28 @@ params = { timeout = 7800 }
 
 [suite.cases."fw-install-debian-qemu"]
 argv = ["tests/boot/run_fw_install.py", "--distro", "debian", "--out", "{out}"]
+needs = { cores = 2 }
+
+[[suite]]
+name = "fw-install-ubuntu"
+kind = "judged"
+harness = "built_inputs.py:Runner"
+tier = "campaign"
+inputs = ["ovmf", "ubuntu-server"]
+params = { timeout = 7800 }
+
+[suite.cases."fw-install-ubuntu-qemu"]
+argv = ["tests/boot/run_fw_install.py", "--distro", "ubuntu", "--out", "{out}"]
+needs = { cores = 2 }
+
+[[suite]]
+name = "fw-install-fedora"
+kind = "judged"
+harness = "built_inputs.py:Runner"
+tier = "campaign"
+inputs = ["ovmf", "fedora-server"]
+params = { timeout = 7800 }
+
+[suite.cases."fw-install-fedora-qemu"]
+argv = ["tests/boot/run_fw_install.py", "--distro", "fedora", "--out", "{out}"]
 needs = { cores = 2 }

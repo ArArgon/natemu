@@ -28,7 +28,7 @@ installed disk reached a login prompt with no variables: the answer S5a asks, ju
 when the shell came up, `<case>/shell-launch` (recorded, not judged). DIR/summary.json has the answers and times; each launch's
 COM1 log and what the run typed are in DIR/install/ and DIR/boot/ (serial.log, transcript.txt). The target disk is deleted at the end unless --keep-disk."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import argparse, json, os, re, shutil, time, uuid
+import argparse, json, os, re, struct, time, uuid
 
 import run_fw_boot as fb        # Session (a VM on a pty), plain(): the boot cases' own
 import fwboot                   # CREDENTIALS: the root password the boot cases use
@@ -107,6 +107,44 @@ def newc(files: dict) -> bytes:
         out += data; out += b'\0' * (-len(out) % 4)
         ino += 1
     return bytes(out)
+
+
+def fat12_image(label: str, files: dict) -> bytes:
+    """A 1,440 KiB FAT12 volume (the 3.5-inch floppy's layout) labelled `label`, with the files {name: bytes} in its root folder,
+    each under its long (VFAT) name: what blkid and Linux's vfat read (cloud-init's CIDATA, Anaconda's OEMDRV)."""
+    bps, total, rsvd, nfats, fatsz, rootent = 512, 2880, 1, 2, 9, 224
+    img = bytearray(total * bps)
+    img[0:11] = b'\xeb\x3c\x90MSWIN4.1'
+    struct.pack_into('<HBHBHHBHHHII', img, 11, bps, 1, rsvd, nfats, rootent, total, 0xF0, fatsz, 18, 2, 0, 0)
+    img[38], img[39:43], img[43:54], img[54:62], img[510:512] = 0x29, b'S5a\0', label.upper().ljust(11)[:11].encode(), b'FAT12   ', b'\x55\xaa'
+    fat, root, data_sec, nxt = {0: 0xFF0, 1: 0xFFF}, bytearray(), rsvd + nfats * fatsz + rootent * 32 // bps, 2
+    root += label.upper().ljust(11)[:11].encode() + bytes([0x08]) + bytes(20)
+    for i, (name, data) in enumerate(files.items()):
+        short = f'FILE{i:04d}   '.encode()
+        ck = 0
+        for c in short: ck = (((ck & 1) << 7) + (ck >> 1) + c) & 0xFF
+        u = name.encode('utf-16-le') + b'\0\0'
+        u += b'\xff' * (-len(u) % 26)
+        parts = [u[k:k + 26] for k in range(0, len(u), 26)]
+        for seq in range(len(parts), 0, -1):
+            c = parts[seq - 1]
+            root += bytes([seq | (0x40 if seq == len(parts) else 0)]) + c[0:10] + bytes([0x0F, 0, ck]) + c[10:22] + b'\0\0' + c[22:26]
+        n = max(1, -(-len(data) // bps))
+        root += short + bytes([0x20]) + bytes(14) + struct.pack('<HI', nxt if data else 0, len(data))
+        if data:
+            for k in range(n): fat[nxt + k] = nxt + k + 1 if k < n - 1 else 0xFFF
+            off = (data_sec + nxt - 2) * bps; img[off:off + len(data)] = data
+            nxt += n
+    if len(root) > rootent * 32 or (data_sec + nxt - 2) > total: raise ValueError('the seed files do not fit a 1,440 KiB FAT12 volume')
+    table = bytearray(fatsz * bps)
+    for c, v in fat.items():
+        o = c + c // 2
+        w = int.from_bytes(table[o:o + 2], 'little')
+        w = (w & 0x000F) | (v << 4) if c & 1 else (w & 0xF000) | v
+        table[o:o + 2] = w.to_bytes(2, 'little')
+    for k in range(nfats): img[(rsvd + k * fatsz) * bps:(rsvd + (k + 1) * fatsz) * bps] = table
+    r0 = (rsvd + nfats * fatsz) * bps; img[r0:r0 + len(root)] = root
+    return bytes(img)
 
 
 # --- the ESP, read from the target disk ----------------------------------------------------------------------------------
@@ -221,9 +259,7 @@ class Debian:
         """GRUB's command line (its menu has no serial console): find the seed disk (the one whose first sector reads as a
         newc header), then the installer's kernel with a serial console (and the same console for the installed system, after
         `---`) and the preseed cpio as a second initrd."""
-        if not s.expect(r'GNU GRUB\s+version', timeout): return ['no GRUB menu on COM1']
-        s.mark('GRUB menu seen'); s.send('c', 1.5)
-        if not s.expect(r'grub> ', 30): return ['no grub> prompt after c']
+        if (e := grub_prompt(s, timeout)): return e
         dev = None
         for d in ('hd2', 'hd1', 'hd3', 'hd0'):
             s.send(f'cat ({d})0+1\r', 1.0)
@@ -232,19 +268,138 @@ class Debian:
         if not dev: return ['GRUB finds no disk whose first sector is the seed cpio (hd0-hd3)']
         s.mark(f'seed disk is ({dev})')
         sectors = seed.stat().st_size // 512
-        for line, wait in (('linux /install.amd/vmlinuz console=ttyS0,115200n8 priority=critical --- console=ttyS0,115200n8', 30),
-                           (f'initrd /install.amd/initrd.gz ({dev})0+{sectors}', 90)):
-            s.send(line + '\r', 0.5)
-            if not s.expect(r'grub> ', wait): return [f'no grub> prompt after {line!r}']
-        s.send('boot\r', 0.5)
-        return []
+        return grub_boot(s, 'linux /install.amd/vmlinuz console=ttyS0,115200n8 priority=critical --- console=ttyS0,115200n8',
+                         f'initrd /install.amd/initrd.gz ({dev})0+{sectors}')
 
     # The installer's last steps (its progress screens' titles) and the kernel's reboot line.
     finished_re = r'Finishing the installation'
     reboot_re = r'reboot: Restarting system|reboot: Power down'
 
 
-DISTROS = {'debian': Debian}
+def grub_prompt(s, timeout: float) -> list:
+    """The ISO's GRUB menu on COM1 (through OVMF's console), then its command line (`c`)."""
+    if not s.expect(r'GNU GRUB\s+version', timeout): return ['no GRUB menu on COM1']
+    s.mark('GRUB menu seen'); s.send('c', 1.5)
+    if not s.expect(r'grub> ', 30): return ['no grub> prompt after c']
+    return []
+
+
+def grub_boot(s, linux: str, initrd: str) -> list:
+    """At GRUB's prompt: the kernel line, the initrd line (loading takes a while under TCG), `boot`."""
+    for line, wait in ((linux, 60), (initrd, 240)):
+        s.send(line + '\r', 0.5)
+        if not s.expect(r'grub> ', wait): return [f'no grub> prompt after {line!r}']
+    s.send('boot\r', 0.5)
+    return []
+
+
+def iso_label(iso: pathlib.Path) -> str:
+    """The ISO 9660 volume identifier (the primary volume descriptor at 8000H, bytes 40-71)."""
+    with open(iso, 'rb') as f:
+        f.seek(0x8000); pvd = f.read(72)
+    if pvd[1:6] != b'CD001': raise ValueError(f'{iso} has no ISO 9660 primary volume descriptor')
+    return pvd[40:72].decode('ascii').strip()
+
+
+def autoinstall() -> str:
+    """Ubuntu's autoinstall (subiquity), as NoCloud user-data: offline (no network device; the ISO's own pool, `fallback:
+    offline-install`), the largest disk (the target) in the `direct` layout (ESP and ext4, no LVM), root's password set by
+    cloud-init (no `identity`: no user), nothing extra installed, the installer's own boot-loader steps left as they are."""
+    return '\n'.join([
+        '#cloud-config',
+        'autoinstall:',
+        '  version: 1',
+        '  interactive-sections: []',
+        '  locale: en_US.UTF-8',
+        '  keyboard: {layout: us}',
+        '  timezone: UTC',
+        '  refresh-installer: {update: false}',
+        '  network: {version: 2, ethernets: {}}',
+        '  apt: {geoip: false, fallback: offline-install}',
+        '  storage: {layout: {name: direct}}',
+        '  ssh: {install-server: false}',
+        '  codecs: {install: false}',
+        '  drivers: {install: false}',
+        '  oem: {install: false}',
+        '  user-data:',
+        '    disable_root: false',
+        f'    chpasswd: {{expire: false, users: [{{name: root, password: {ROOT_PASSWORD}, type: text}}]}}',
+        '  shutdown: reboot',
+        ''])
+
+
+def kickstart() -> str:
+    """Fedora Server's kickstart (Anaconda), offline from the DVD (the repository on the ISO disk, `inst.repo`): command-line
+    mode (it stops on a missing answer instead of asking), the 10 GiB disk alone (found by its size in %pre: the ISO and seed
+    disks are not touched), automatic plain partitions, @core only, root's password, the boot loader as Anaconda installs it."""
+    return '\n'.join([
+        'cmdline',
+        'lang en_US.UTF-8',
+        'keyboard us',
+        'timezone UTC --utc',
+        f'rootpw --plaintext {ROOT_PASSWORD}',
+        'firstboot --disable',
+        'skipx',
+        '%include /tmp/s5a-disk.ks',
+        'zerombr',
+        'clearpart --all --initlabel',
+        'autopart --type=plain --nohome',
+        'bootloader --append="console=ttyS0,115200n8"',
+        'reboot',
+        '%pre',
+        f'for d in /sys/block/vd*; do [ "$(cat $d/size)" = "{TARGET_BYTES // 512}" ] && echo "ignoredisk --only-use=${{d##*/}}" > /tmp/s5a-disk.ks; done',
+        '%end',
+        '%packages',
+        '@core',
+        '%end',
+        ''])
+
+
+class Ubuntu:
+    name, iso_env, iso_file = 'ubuntu', 'NATEMU_INPUT_UBUNTU_SERVER', 'live-server.iso'
+    loader_dir = 'ubuntu'
+    finished_re = r'subiquity/Install|curtin|(?i:install(?:ation)? complete)'
+    reboot_re = r'reboot: Restarting system|reboot: Power down'
+
+    def seed(self, work: pathlib.Path) -> pathlib.Path:
+        """The NoCloud seed: a FAT volume labelled CIDATA with user-data (the autoinstall) and meta-data."""
+        (work / 'user-data').write_text(autoinstall())
+        p = work / 'seed.img'
+        p.write_bytes(fat12_image('CIDATA', {'user-data': autoinstall().encode(), 'meta-data': b'instance-id: s5a\n'}))
+        return p
+
+    def drive(self, s, seed: pathlib.Path, timeout: float) -> list:
+        """The live server's kernel with a serial console, `autoinstall` (no confirmation), `noprompt` (casper's "remove the
+        installation medium, then press ENTER" at the end would wait for a key), the console after `---` for the installed
+        system."""
+        if (e := grub_prompt(s, timeout)): return e
+        return grub_boot(s, 'linux /casper/vmlinuz console=ttyS0,115200n8 autoinstall noprompt --- console=ttyS0,115200n8',
+                         'initrd /casper/initrd')
+
+
+class Fedora:
+    name, iso_env, iso_file = 'fedora', 'NATEMU_INPUT_FEDORA_SERVER', 'server-dvd.iso'
+    loader_dir = 'fedora'
+    finished_re = r'(?i:installation complete|Installing boot ?loader|Performing post-installation setup tasks)'
+    reboot_re = r'reboot: Restarting system|reboot: Power down'
+
+    def seed(self, work: pathlib.Path) -> pathlib.Path:
+        """The kickstart on a FAT volume labelled OEMDRV (also named by inst.ks)."""
+        (work / 'ks.cfg').write_text(kickstart())
+        p = work / 'seed.img'; p.write_bytes(fat12_image('OEMDRV', {'ks.cfg': kickstart().encode()}))
+        return p
+
+    def drive(self, s, seed: pathlib.Path, timeout: float) -> list:
+        """Anaconda's kernel with the DVD's repository on the ISO disk (by its volume label), the kickstart from OEMDRV, a
+        serial console."""
+        if (e := grub_prompt(s, timeout)): return e
+        label = iso_label(self.iso).replace(' ', '\\x20')
+        return grub_boot(s, f'linux /images/pxeboot/vmlinuz inst.repo=hd:LABEL={label} inst.ks=hd:LABEL=OEMDRV:/ks.cfg '
+                            'console=ttyS0,115200n8 inst.notmux',
+                         'initrd /images/pxeboot/initrd.img')
+
+
+DISTROS = {'debian': Debian, 'ubuntu': Ubuntu, 'fedora': Fedora}
 
 
 # --- the runs ------------------------------------------------------------------------------------------------------------
@@ -382,7 +537,7 @@ def main():
     work = args.out; work.mkdir(parents=True, exist_ok=True)
     d = DISTROS[args.distro]()
     ovmf = pathlib.Path(os.environ['NATEMU_INPUT_OVMF']) / 'OVMF.fd'
-    iso = pathlib.Path(os.environ[d.iso_env]) / d.iso_file
+    iso = d.iso = pathlib.Path(os.environ[d.iso_env]) / d.iso_file
     target = work / 'target.raw'
     target.unlink(missing_ok=True)
     with open(target, 'wb') as f: f.truncate(TARGET_BYTES)        # sparse: no block is written until the installer writes
