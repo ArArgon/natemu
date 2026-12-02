@@ -250,7 +250,9 @@ variables region, the first 528 KiB of a 4 MiB `OVMF.fd`, or the whole `OVMF_VAR
   power), the changes since the machine last started are lost, and the file has what the last stop saved.
 - A file is one VM's: natemu holds a lock on it while it runs, and a second natemu given the same file is refused
   (`... is in use by another natemu`). A file made for another OVMF build (whose variables region has another size)
-  is refused too; delete it to start again from the image's variables.
+  is refused too; delete it to start again from the image's variables. A new file on a disk that has booted before can
+still bring back older variables: OVMF writes them to an `NvVars` file on the disk's EFI system partition at each boot
+and reads that file into a variable store it has just made from the image's (below).
 
 The file holds the firmware's whole variable store: OVMF's own settings, the boot entries and anything the operating
 system stored (`efibootmgr`, `systemctl reboot --firmware-setup`, `BootNext`). With `--uefi` on the command line, give

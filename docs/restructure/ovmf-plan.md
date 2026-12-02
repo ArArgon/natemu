@@ -393,6 +393,15 @@ entry for `\EFI\debian\shimx64.efi` and `BootNext` written through efivarfs surv
 being 0042, a power-off and a guest panic; a new file has none of them); campaign case `fw-install-debian-noremovable-natemu`
 (the installer's own entry boots the installed system on a fresh launch).
 
+Evidence: `fw-debian-vars-natemu` passed (M2 Max, run 20261202-135702-d2ee, commit 932ff2e2 less its docs);
+`fw-install-debian-noremovable-natemu` passed (rented M4, run 20261202-135231-f67b, commit 807f2b0f): the Debian 13.7.0
+installation, declining the removable path, ended by itself after 154 s (its QEMU reference took 396 s there), natemu saved
+the variables when the installer's reboot ended the run, and the fresh launch with the same file booted `Boot0006 "debian"`
+(`HD(1,GPT,...)/\EFI\debian\shimx64.efi`) to the login prompt in 13 s; the ESP has no `\EFI\BOOT`. Found on the way: with
+a new store OVMF restores variables from the `NvVars` file it writes on a disk's ESP at each boot (its fallback without
+flash), so a new variables file on a disk that booted before can come back with older variables; the case's negative control
+uses a new clone for that reason.
+
 U13: with the image as ROM, OVMF keeps variables in RAM. An installer writes its boot entry from Linux through the
 runtime services (`efibootmgr`), after the point where OVMF's fallback of saving variables to a file on the ESP stops
 working, so that entry is lost at power-off. Whether the named distributions boot anyway is stage 2's answer; the
@@ -423,7 +432,7 @@ roadmap lists persistent storage as P1, so this stage is built unless the owner 
   acknowledged write (a write the guest saw complete is in the file even if natemu is killed next).
 - [ ] The store path in the resident, with `tests/interp` cases beside the ROM's (`l64-rom*`); the store forms the
   experiment did not see stay typed refusals.
-- [ ] The variables file per VM, created from the image's region or its `OVMF_VARS.fd`.
+- [x] The variables file per VM, created from the image's region or its `OVMF_VARS.fd` (built without the flash device, above).
 - [ ] Case, in `fw-debian-natemu`'s shape: Linux writes a non-volatile variable and a `Boot####` entry with a vendor
   path through efivarfs; power off; natemu launched again with the same variables file; the value, `BootCurrent` and
   the loader path are as written. Negative control: the same with a fresh variables file. The debug log says the
