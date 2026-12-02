@@ -8,7 +8,7 @@
 //! the chip resets). Registers 40H-FFH are stored and otherwise ignored; the PIRQ routing registers 60H-63H reset to 80H
 //! (routing disabled): natemu's interrupt routing is its own (`_PRT`), not the PIIX3 links. No BARs.
 //!
-//! **PM function**: 8086H:7113H, class 0680H, Command 0001H. Register 40H (PMBA) reads B001H and register 80H
+//! **PM function**: 8086H:7113H, revision 03H (QEMU's; below 3 Linux's acpi_pm clocksource calls the PIIX4 PM timer buggy), class 0680H, Command 0001H. Register 40H (PMBA) reads B001H and register 80H
 //! (PMREGMISC) has bit 0 (PMIOSE) set, which is what makes OVMF's PEI skip programming them and read the PM timer at
 //! B008H, natemu's. Natemu's PM block does not move, so writes to the dwords at 40H and 80H are dropped (a deviation
 //! from the chip, whose PMBA and PMIOSE the guest can change). The other registers are stored and ignored. No BARs.
@@ -64,14 +64,16 @@ impl Chipset {
         Self::new(Kind::Pm)
     }
     fn new(kind: Kind) -> Arc<Self> {
-        let (device, subclass, command) = match kind {
-            Kind::IsaBridge => (0x7000, PciBridgeSubclass::IsaBridge, 0x0007),
-            Kind::Pm => (0x7113, PciBridgeSubclass::OtherBridgeDevice, 0x0001),
+        // Revisions as QEMU's `piix3` (0: it sets none) and `PIIX4_PM` (3) report them: Linux's acpi_pm clocksource
+        // blacklists a PIIX4 PM function below revision 3 as having the buggy PM timer.
+        let (device, subclass, command, revision) = match kind {
+            Kind::IsaBridge => (0x7000, PciBridgeSubclass::IsaBridge, 0x0007, 0),
+            Kind::Pm => (0x7113, PciBridgeSubclass::OtherBridgeDevice, 0x0001, 3),
         };
         let mut header = PciConfiguration::new(
             VENDOR,
             device,
-            0,
+            revision,
             PciClassCode::BridgeDevice,
             &subclass,
             None,
@@ -207,6 +209,7 @@ mod tests {
         let d = machine();
         assert_eq!(read(&d, 0, 0, 4), 0x7000_8086);
         assert_eq!(read(&d, 0, 0x0a, 2), 0x0601, "class: bridge, ISA");
+        assert_eq!(read(&d, 0, 0x08, 1), 0x00, "revision, as QEMU's piix3");
         assert_eq!(read(&d, 0, 0x0e, 1), 0x80, "header type 0, multi-function");
         assert_eq!(read(&d, 0, 4, 2) & 1, 1, "I/O enabled");
         assert_eq!(read(&d, 0, 0x10, 4), 0, "no BAR");
@@ -216,6 +219,7 @@ mod tests {
         let d = machine();
         assert_eq!(read(&d, 3, 0, 4), 0x7113_8086);
         assert_eq!(read(&d, 3, 0x0a, 2), 0x0680, "class: bridge, other");
+        assert_eq!(read(&d, 3, 0x08, 4) & 0xffff, 0x0003, "revision 3, programming interface 0");
         assert_eq!(read(&d, 3, 0x0e, 1), 0x00);
         assert_eq!(read(&d, 3, 4, 2) & 1, 1, "I/O enabled");
         assert_eq!(read(&d, 3, 0x40, 4), 0xb001, "PMBA: B000H, I/O");

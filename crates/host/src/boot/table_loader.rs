@@ -523,7 +523,7 @@ mod tests {
         let (tables_at, rsdp_at) = (0x7ff0_0000u64, 0x7fef_f000u64);
         let (blobs, _) = harvest(&devices, &[tables_at, rsdp_at]);
         // The builder puts the XSDT, the first table, 64 bytes after the RSDP.
-        let expected = acpi::build_tables(4, tables_at - 64, &[], Some(root), false, board);
+        let expected = acpi::build_firmware_at(4, tables_at - 64, Some(root), board);
         assert_eq!(expected.mailbox, 0);
         assert_eq!(
             expected.blobs.len(),

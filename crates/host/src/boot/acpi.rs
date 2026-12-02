@@ -273,7 +273,7 @@ pub struct RootBridge<'a> {
 /// `\_SB.PCI0` (ACPI 6.5 6.1.5, 6.2.13; PCI Firmware 3.x 4.1): the root bridge of the one bus, with its resources and
 /// the interrupt routing of `root.functions`, each function's (slot, GSI), forwarding `root.window` (the kernel window
 /// in kernel boots, the firmware's in firmware boots: [`build_firmware`]).
-fn pci0(root: RootBridge) -> Vec<u8> {
+fn pci0(root: RootBridge, firmware: bool) -> Vec<u8> {
     use aml::*;
     let pci = root.functions;
     // WordBusNumber (ResourceProducer, MinFixed, MaxFixed, PosDecode, 0, 0, 0, 0, 1): 6.4.3.5.3, type 2, flags 0x0c (bit 0 clear: producer).
@@ -298,6 +298,18 @@ fn pci0(root: RootBridge) -> Vec<u8> {
         window = vec![0x88, 0x0d, 0x00, 0x01, 0x0c, 0x03];
         for v in [0, first, last, 0, last - first + 1] {
             window.extend(v.to_le_bytes());
+        }
+    }
+    // A firmware boot declares the I/O space as QEMU's i440FX does (its WordIO ranges 0000H-0CF7H and 0D00H-FFFFH, the
+    // configuration ports consumed between them), so an OS can claim a function's fixed I/O, such as the PIIX4 PM
+    // block at B000H, inside the root bridge's windows (Linux's PIIX4 quirk); it replaces the C000H-FFFFH window.
+    if firmware {
+        window.clear();
+        for (first, last) in [(0u16, 0x0cf7u16), (0x0d00, 0xffff)] {
+            window.extend([0x88, 0x0d, 0x00, 0x01, 0x0c, 0x03]);
+            for v in [0, first, last, 0, last - first + 1] {
+                window.extend(v.to_le_bytes());
+            }
         }
     }
     let crs = [&bus[..], &io, &window, &mem, &[0x79, 0x00]].concat();
@@ -327,7 +339,13 @@ fn pci0(root: RootBridge) -> Vec<u8> {
 
 /// The DSDT (5.2.11.1, revision 2: 64-bit integers): `\_S5`, COM1, the RTC, the `board`'s optional devices and one
 /// processor device per vCPU, and the root bridge `pci` ([`pci0`]).
-fn dsdt(vcpus: usize, virtio: &[VirtioMmio], pci: Option<RootBridge>, board: Board) -> Vec<u8> {
+fn dsdt(
+    vcpus: usize,
+    virtio: &[VirtioMmio],
+    pci: Option<RootBridge>,
+    board: Board,
+    firmware: bool,
+) -> Vec<u8> {
     use aml::*;
     // COM1's resources (6.4): IO (Decode16, 0x3f8, 0x3f8, 1, 8), IRQNoFlags () {4} (edge, active high), end tag.
     let [lo, hi] = COM1_PORT.to_le_bytes();
@@ -411,7 +429,7 @@ fn dsdt(vcpus: usize, virtio: &[VirtioMmio], pci: Option<RootBridge>, board: Boa
         ));
     }
     if let Some(root) = pci {
-        sb.push(pci0(root));
+        sb.push(pci0(root, firmware));
     }
     for d in virtio {
         // Memory32Fixed(ReadWrite, base, 4096), ExtendedInterrupt(ResourceConsumer,
@@ -525,7 +543,7 @@ pub fn build_tables(
     mailbox: bool,
     board: Board,
 ) -> Tables {
-    build_in(vcpus, base, virtio, pci, mailbox, board)
+    build_in(vcpus, base, virtio, pci, mailbox, board, false)
 }
 
 /// The tables of a firmware boot (OVMF plan P6), for QEMU's table loader ([`super::table_loader`]): built at base 0,
@@ -533,9 +551,16 @@ pub fn build_tables(
 /// without virtio-MMIO devices (OVMF discovers virtio on PCI only), with `\_SB.PCI0` when the boot has a bus (`pci`),
 /// whose `_CRS` forwards the bus's 32-bit memory window where the firmware places BARs ([`RootBridge::window`]:
 /// `pci::platform::Window::firmware`'s, the bus's `pci::Bus::window`); `board` as in [`build_tables`]. The PS/2,
-/// pvpanic, RTC and COM1 entries are those of a kernel boot.
+/// pvpanic, RTC and COM1 entries are those of a kernel boot. The root bridge's `_CRS` also declares the I/O space as
+/// QEMU's i440FX does (WordIO 0000H-0CF7H and 0D00H-FFFFH), whether or not a function has an I/O BAR.
 pub fn build_firmware(vcpus: usize, pci: Option<RootBridge>, board: Board) -> Tables {
-    build_in(vcpus, 0, &[], pci, false, board)
+    build_in(vcpus, 0, &[], pci, false, board, true)
+}
+
+/// [`build_firmware`]'s tables at `base` (the loader's replay test compares them where the loader puts them).
+#[cfg(test)]
+pub(crate) fn build_firmware_at(vcpus: usize, base: u64, pci: Option<RootBridge>, board: Board) -> Tables {
+    build_in(vcpus, base, &[], pci, false, board, true)
 }
 
 fn build_in(
@@ -545,6 +570,7 @@ fn build_in(
     pci: Option<RootBridge>,
     mailbox: bool,
     board: Board,
+    firmware: bool,
 ) -> Tables {
     assert!(
         (1..=254).contains(&vcpus),
@@ -557,7 +583,7 @@ fn build_in(
     let fadt_at = next(xsdt, HEADER + 16, 64);
     let facs_at = next(fadt_at, 276, 64);
     let dsdt_at = next(facs_at, 64, 64);
-    let dsdt = dsdt(vcpus, virtio, pci, board);
+    let dsdt = dsdt(vcpus, virtio, pci, board, firmware);
     let madt_at = next(dsdt_at, dsdt.len(), 64);
     let madt_len = 44 + 8 * vcpus + 12 + 2 * 10 + 6 + if mailbox { 24 } else { 0 };
     let mailbox = mailbox.then(|| next(madt_at, madt_len, 4096));
@@ -970,22 +996,56 @@ mod tests {
             for (i, v) in [window.start(), window.end() - 1, 0, window.len() as u32].iter().enumerate() {
                 put(&mut crs, 34 + 4 * i, &v.to_le_bytes());
             }
+            let crs = [&crs[..24], &FIRMWARE_IO_CRS[..], &crs[24..]].concat();
             assert!(has(d, &crs), "_CRS with {window:x?}");
-            assert_eq!(has(d, &PCI0_CRS), window == Window::KERNEL);
+            assert!(!has(d, &PCI0_CRS), "not the kernel boot's _CRS");
             for ((a, x), (b, y)) in t.blobs.iter().zip(&kernel.blobs) {
-                assert_eq!(a, b);
-                if &x[..4] != b"DSDT" {
+                // the tables after the DSDT sit further on by the I/O descriptors' length
+                assert_eq!(a == b, &x[..4] != b"APIC", "{}", String::from_utf8_lossy(&x[..4]));
+                // the XSDT and FADT hold the tables' addresses, which move with the DSDT's length
+                if ![&b"DSDT"[..], b"XSDT", b"FACP"].contains(&&x[..4]) {
                     assert_eq!(x, y, "{}", String::from_utf8_lossy(&x[..4]));
                 }
             }
             let m = &t.blobs.iter().find(|(_, b)| &b[..4] == b"APIC").unwrap().1;
             assert!(madt_entries(m).iter().all(|e| e[0] != 0x10), "no wakeup structure");
         }
-        assert_eq!(
-            build_firmware(4, Some(root(Window::KERNEL)), board).blobs,
-            kernel.blobs,
-            "with the kernel boot's window: the same tables"
-        );
+        // with the kernel boot's window the tables differ in the DSDT only (the I/O ranges)
+        let same = build_firmware(4, Some(root(Window::KERNEL)), board).blobs;
+        for ((_, a), (_, b)) in same.iter().zip(&kernel.blobs) {
+            // the DSDT's content and the XSDT's pointer to the MADT, which sits further on
+            let moved = [&b"DSDT"[..], b"XSDT"].contains(&&a[..4]);
+            assert_eq!(a == b, !moved, "{}", String::from_utf8_lossy(&a[..4]));
+        }
+    }
+
+    /// The two WordIO descriptors of a firmware boot (ResourceProducer, MinFixed, MaxFixed, PosDecode, EntireRange):
+    /// 0000H-0CF7H and 0D00H-FFFFH, QEMU's i440FX `_CRS` (the configuration ports sit between them, as consumed).
+    const FIRMWARE_IO_CRS: [u8; 32] = [
+        0x88, 0x0d, 0x00, 0x01, 0x0c, 0x03, 0, 0, 0x00, 0x00, 0xf7, 0x0c, 0, 0, 0xf8, 0x0c, //
+        0x88, 0x0d, 0x00, 0x01, 0x0c, 0x03, 0, 0, 0x00, 0x0d, 0xff, 0xff, 0, 0, 0x00, 0xf3,
+    ];
+
+    /// A firmware boot declares them without any I/O BAR (the PM block at B000H is fixed), a kernel boot does not.
+    #[test]
+    fn firmware_root_bridge_declares_the_io_space() {
+        let board = Board::default();
+        for io_window in [false, true] {
+            let root = RootBridge {
+                functions: &[(1, 16)],
+                io_window,
+                window: Window::KERNEL,
+            };
+            let t = build_firmware(1, Some(root), board);
+            let d = dsdt_of(&t);
+            assert!(has(d, &FIRMWARE_IO_CRS), "{io_window}");
+            assert_eq!(count(d, &IO_WINDOW_CRS[..6]), 2, "two WordIO descriptors, not the C000H window");
+            assert!(!has(d, &IO_WINDOW_CRS));
+            // B000H-B03FH lies inside the second range
+            assert!(0x0d00 <= 0xb000 && 0xb03f <= 0xffff);
+            let k = build_tables(1, ACPI_NVS.0, &[], Some(root), false, board);
+            assert_eq!(count(dsdt_of(&k), &IO_WINDOW_CRS[..6]), usize::from(io_window));
+        }
     }
 
     /// WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode, EntireRange, 0, 0xC000, 0xFFFF, 0, 0x4000), as iasl
