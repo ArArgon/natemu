@@ -117,6 +117,9 @@ systemctl is-system-running --wait >/dev/null 2>&1
 {
 echo NATEMU-ANALYZE-BEGIN
 cat /proc/uptime
+cat /proc/cmdline
+grep . /sys/devices/system/cpu/vulnerabilities/*
+dmesg | grep -i -E 'spectre|mds|retbleed|srso|gds|rfds|bhi|its|vmscape|mmio stale|tsx|l1tf|meltdown|isolation|ibrs|ibpb|verw|call depth'
 systemd-analyze time
 systemd-analyze blame --no-pager | head -n 60
 systemd-analyze critical-chain --no-pager
@@ -153,6 +156,24 @@ def seed_analyze(disk, work):
     check = subprocess.run([str(E2 / 'debugfs'), '-R', 'ls -l /etc/systemd/system/multi-user.target.wants', f'{disk}?offset={ROOT_OFFSET}'],
                            capture_output=True, text=True).stdout
     if 'natemu-analyze.service' not in check: raise SystemExit(f'debugfs could not seed the analysis unit in {disk}: {r.stderr[-300:]}')
+
+
+def append_kernel_args(disk, work, args):
+    """Append `args` to every `linux` line of /boot/grub/grub.cfg in the clone `disk` (the image's GRUB reads it there)."""
+    cfg = work / 'grub.cfg'
+    cfg.unlink(missing_ok=True)
+    subprocess.run([str(E2 / 'debugfs'), '-R', f'dump /boot/grub/grub.cfg {cfg}', f'{disk}?offset={ROOT_OFFSET}'], capture_output=True)
+    text = cfg.read_text()
+    new, n = re.subn(r'^(\s*linux\s+\S+.*)$', lambda m: m.group(1) + ' ' + args, text, flags=re.M)
+    if not n: raise SystemExit(f'no linux line in {disk}:/boot/grub/grub.cfg')
+    cfg.write_text(new)
+    r = subprocess.run([str(E2 / 'debugfs'), '-w', '-f', '-', f'{disk}?offset={ROOT_OFFSET}'],
+                       input=f'rm /boot/grub/grub.cfg\nwrite {cfg} /boot/grub/grub.cfg\nsif /boot/grub/grub.cfg mode 0100444\n', capture_output=True, text=True)
+    cfg.unlink(missing_ok=True)
+    check = work / 'grub.check'
+    subprocess.run([str(E2 / 'debugfs'), '-R', f'dump /boot/grub/grub.cfg {check}', f'{disk}?offset={ROOT_OFFSET}'], capture_output=True)
+    ok = check.is_file() and args in check.read_text(); check.unlink(missing_ok=True)
+    if not ok: raise SystemExit(f'debugfs could not rewrite grub.cfg in {disk}: {r.stderr[-300:]}')
 
 
 def seed_first_boot(disk, work):
@@ -208,6 +229,7 @@ def one_boot(a, emu, fw, n, tag, cache, timed):
     clone_disk(a.disk, disk)
     seed_first_boot(disk, out)
     if a.analyze: seed_analyze(disk, out)
+    if a.kernel_args: append_kernel_args(disk, out, a.kernel_args)
     serial.unlink(missing_ok=True)
     slog = DebugLog(serial) if a.analyze else None
     debug = out / f'{name}.debug' if a.debug_log else None
@@ -279,6 +301,7 @@ def main():
     ap.add_argument('--natemu-set', action='append', default=[], metavar='KEY=VALUE')
     ap.add_argument('--debug-log', action='store_true', help="OVMF's debug console on, each line stamped as it arrives (attribution only)")
     ap.add_argument('--analyze', action='store_true', help="seed a unit that prints systemd-analyze's account on ttyS0 after the boot; stamp COM1's lines (attribution only)")
+    ap.add_argument('--kernel-args', help="appended to the linux lines of the clone's /boot/grub/grub.cfg (an experiment's input change)")
     ap.add_argument('--qemu-i8042', action='store_true', help="QEMU's machine with its 8042 (PS/2 keyboard), as natemu's board has one")
     ap.add_argument('--until', default=GUEST_LAST, choices=[e for e, _ in EVENTS], help='the console event that ends a boot')
     a = ap.parse_args()
