@@ -495,6 +495,9 @@ NO_BOOT_RE = r'BdsDxe: No bootable option or device was found'     # this OVMF b
 # "Linux version" line before it; the hostname is the one the answers set, so the installer's own screens never match.
 LOGIN_RE = r'\bs5a(?:\.\S+)? login: '
 BOOT_LINE = r'BdsDxe: (?:loading|starting|failed)[^\n]*'
+# Operating system commands (ESC ] ... BEL or ST):Fedora 45's systemd marks each shell command with one (OSC 3008) on
+# the line of the command's first output, which run_fw_boot.plain() leaves in place.
+OSC = re.compile(rb'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)')
 
 
 def fresh_boot(args, d, ovmf, target, work, esp: list) -> dict:
@@ -510,8 +513,8 @@ def fresh_boot(args, d, ovmf, target, work, esp: list) -> dict:
             if re.search(LOGIN_RE, t):
                 got = 'login'
                 if args.guest_checks:
-                    s.pos = len(t); fb.guest_checks(s)
-                    out['guest'] = fb.guest_fields(s.text()[len(t):])
+                    s.pos, k = len(t), len(s.raw); fb.guest_checks(s)
+                    out['guest'] = fb.guest_fields(fb.plain(OSC.sub(b'', s.raw[k:])))
                 break
             if re.search(r'Shell> ', t): got = 'shell'; break
             if re.search(NO_BOOT_RE, t): got = 'no bootable option'; break
