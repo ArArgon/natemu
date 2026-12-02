@@ -18,7 +18,10 @@ is not part of what is timed (except with --debug-log, an attribution aid, never
 port 402H, natemu's `debug.debugcon` or QEMU's isa-debugcon there, each byte an exit, every line stamped on the host as it
 arrives: DIR/<name>.debug and DIR/<name>.debug.tsv, seconds from process start and the line, polled every 10 ms; the
 record's `debug` the largest gaps between lines and each DXE driver's time from its load to the next one's). --until EVENT
-stops a boot at that EVENT instead of the login prompt (an attribution run that needs only the firmware). COM1 is the only console on both sides (QEMU: -nodefaults, no display; natemu: no display device),
+stops a boot at that EVENT instead of the login prompt (an attribution run that needs only the firmware). --analyze (attribution
+too) adds a unit to the clone (ANALYZE_UNIT) that waits for the boot's end and prints systemd-analyze's time, blame and
+critical chain and the boot's warnings between the lines NATEMU-ANALYZE-BEGIN and -END on ttyS0; the boot then runs to the
+END line, and every COM1 line is stamped on the host as it arrives (DIR/<name>.serial.tsv). COM1 is the only console on both sides (QEMU: -nodefaults, no display; natemu: no display device),
 no network, no entropy device, one virtio-blk disk on PCI. The image's first boot would stop at systemd-firstboot's questions
 ("Please configure your system!"): the four answers run_io5.py gives on the command line are written into /etc/credstore of each boot's
 clone first (seed_first_boot), the same on both sides.
@@ -108,6 +111,50 @@ ROOT_OFFSET = 262144 * 512                                       # partition 1 o
 CREDENTIALS = {'firstboot.locale': 'C.UTF-8', 'firstboot.timezone': 'UTC', 'firstboot.keymap': 'us', 'passwd.plaintext-password.root': 'natemu'}
 
 
+ANALYZE_SCRIPT = r'''#!/bin/sh
+# natemu fwboot.py --analyze: the boot's own account of its time, on the serial console once it has finished.
+systemctl is-system-running --wait >/dev/null 2>&1
+{
+echo NATEMU-ANALYZE-BEGIN
+cat /proc/uptime
+systemd-analyze time
+systemd-analyze blame --no-pager | head -n 60
+systemd-analyze critical-chain --no-pager
+echo NATEMU-ANALYZE-WARNINGS
+journalctl -b -o short-monotonic --no-pager -p warning | tail -n 80
+echo NATEMU-ANALYZE-END
+} >/dev/ttyS0 2>&1
+'''
+ANALYZE_UNIT = '''[Unit]
+Description=natemu boot analysis (fwboot.py --analyze)
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/natemu-analyze
+
+[Install]
+WantedBy=multi-user.target
+'''
+ANALYZE_END = 'NATEMU-ANALYZE-END'
+
+
+def seed_analyze(disk, work):
+    """Write the analysis unit and its script into the clone `disk` (never the cached image), enabled for multi-user.target."""
+    sf, uf = work / 'natemu-analyze', work / 'natemu-analyze.service'
+    sf.write_text(ANALYZE_SCRIPT); uf.write_text(ANALYZE_UNIT)
+    unit = '/etc/systemd/system/natemu-analyze.service'
+    script = [f'write {sf} /usr/local/sbin/natemu-analyze', 'sif /usr/local/sbin/natemu-analyze mode 0100755',
+              f'write {uf} {unit}', f'sif {unit} mode 0100644', 'mkdir /etc/systemd/system/multi-user.target.wants',
+              f'symlink /etc/systemd/system/multi-user.target.wants/natemu-analyze.service {unit}']
+    r = subprocess.run([str(E2 / 'debugfs'), '-w', '-f', '-', f'{disk}?offset={ROOT_OFFSET}'], input='\n'.join(script) + '\n',
+                       capture_output=True, text=True)
+    sf.unlink(missing_ok=True); uf.unlink(missing_ok=True)
+    check = subprocess.run([str(E2 / 'debugfs'), '-R', 'ls -l /etc/systemd/system/multi-user.target.wants', f'{disk}?offset={ROOT_OFFSET}'],
+                           capture_output=True, text=True).stdout
+    if 'natemu-analyze.service' not in check: raise SystemExit(f'debugfs could not seed the analysis unit in {disk}: {r.stderr[-300:]}')
+
+
 def seed_first_boot(disk, work):
     """Write CREDENTIALS into the root file system of the clone `disk` (never the cached image)."""
     script = ['mkdir /etc/credstore', 'sif /etc/credstore mode 040700']      # the image has the (empty) directory: mkdir then says so
@@ -160,7 +207,9 @@ def one_boot(a, emu, fw, n, tag, cache, timed):
     disk, serial = out / f'{name}.disk', out / f'{name}.serial'
     clone_disk(a.disk, disk)
     seed_first_boot(disk, out)
+    if a.analyze: seed_analyze(disk, out)
     serial.unlink(missing_ok=True)
+    slog = DebugLog(serial) if a.analyze else None
     debug = out / f'{name}.debug' if a.debug_log else None
     if debug: debug.unlink(missing_ok=True)
     dlog = DebugLog(debug) if debug else None
@@ -175,13 +224,14 @@ def one_boot(a, emu, fw, n, tag, cache, timed):
         time.sleep(0.01 if dlog else 0.05)
         now = time.monotonic() - t0
         if dlog: dlog.poll(now)
+        if slog: slog.poll(now)
         if now - last >= 0.5:
             others |= boot.foreign(p.pid); last = now
         try: text = open(serial, errors='replace').read()
         except FileNotFoundError: continue
         for k in events(text):
             seen.setdefault(k, now)
-        if a.until in seen: break
+        if a.until in seen and (not slog or ANALYZE_END in text): break
     exited = p.poll() is not None
     if not exited:
         p.send_signal(signal.SIGINT)
@@ -195,6 +245,11 @@ def one_boot(a, emu, fw, n, tag, cache, timed):
     (out / f'arm64-{n}cpu.vars').unlink(missing_ok=True)
     if dlog:
         dlog.poll(time.monotonic() - t0); dlog.write(out / f'{name}.debug.tsv')
+    if slog:
+        slog.poll(time.monotonic() - t0); slog.write(out / f'{name}.serial.tsv')
+        if ANALYZE_END in text:
+            b = text.rfind('NATEMU-ANALYZE-BEGIN')
+            (out / f'{name}.analyze.txt').write_text(re.sub(r'\x1b\[[0-9;=?]*[A-Za-z]', '', text[b:text.find(ANALYZE_END, b) + len(ANALYZE_END)]))
     rec = dict(name=name, emu=emu, arch=a.arch, vcpus=n, phase=tag, timed=timed, reached=reached, times={k: round(v, 2) for k, v in seen.items()},
                stopped_after=None if reached else round(time.monotonic() - t0, 1), process_exited=exited and not reached,
                rc=rc, contended=sorted(others), serial_bytes=len(text.encode()), cmd=cmd, stderr=stderr[-600:],
@@ -223,6 +278,7 @@ def main():
     ap.add_argument('--runtime')
     ap.add_argument('--natemu-set', action='append', default=[], metavar='KEY=VALUE')
     ap.add_argument('--debug-log', action='store_true', help="OVMF's debug console on, each line stamped as it arrives (attribution only)")
+    ap.add_argument('--analyze', action='store_true', help="seed a unit that prints systemd-analyze's account on ttyS0 after the boot; stamp COM1's lines (attribution only)")
     ap.add_argument('--qemu-i8042', action='store_true', help="QEMU's machine with its 8042 (PS/2 keyboard), as natemu's board has one")
     ap.add_argument('--until', default=GUEST_LAST, choices=[e for e, _ in EVENTS], help='the console event that ends a boot')
     a = ap.parse_args()
