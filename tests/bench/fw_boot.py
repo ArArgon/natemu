@@ -1,0 +1,42 @@
+"""The firmware-boot benchmarks' harness (docs/restructure/ovmf-plan.md, P8): testkit's bench harness plus one placeholder,
+
+    {ovmf}   the framework's `ovmf` input (tests/boot/built_inputs.py: OVMF.fd and the rest, with provenance.json), prepared
+             before the run starts like every other input a case names
+
+so `fw-boot-qemu` and `fw-boot-natemu` boot the same stock OVMF image the boot family's `ovmf` suite builds. The bench harness's
+own placeholders ({io5_inputs}: the Debian cloud image's disk.raw, {qemu_system}, {natemu}, ...) work unchanged. Loaded by testkit
+into its own process (testkit.family.harness_for), never run."""
+import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import importlib.util
+
+from testkit.harness import Requirement
+from testkit.harness.bench import Bench, _uses
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+
+def _built_inputs():
+    name = 'testkit_h_bench_fw_boot_built_inputs'
+    if name in sys.modules: return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, ROOT / 'tests' / 'boot' / 'built_inputs.py')
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class FwBoot(Bench):
+    def requirements(self, fam, suite, variant):
+        reqs = super().requirements(fam, suite, variant)
+        if any(_uses(spec, 'ovmf') for spec in suite.extra.get('cases', {}).values()):
+            reqs.append(Requirement(_built_inputs().KIND, 'ovmf'))
+        return list(dict.fromkeys(reqs))
+
+    def resolve(self, req):
+        if req.kind == _built_inputs().KIND: return [_built_inputs().BUILDERS[req.name]()]
+        return super().resolve(req)
+
+    def _values(self, spec, d, *args, **kw):
+        vals = super()._values(spec, d, *args, **kw)
+        if _uses(spec, 'ovmf'): vals['ovmf'] = _built_inputs().ovmf()
+        return vals

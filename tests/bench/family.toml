@@ -946,3 +946,27 @@ timeout = 3900
 argv = ["tests/bench/run_census.py", "io5", "--qemu", "{qemu_plugins}", "--plugin", "{census_plugin}", "--out", "{out}",
         "--inputs", "{io5_inputs}", "--vcpus", "4", "--ram", "8", "--budget", "2700"]
 needs = { cores = 5, network = true }
+
+# Firmware boots (docs/restructure/ovmf-plan.md, P8; tools/bench/fwboot.py): the Debian 13 cloud image IO5 boots ({io5_inputs}:
+# disk.raw, nocloud, build 20260914-2601) through the stock OVMF image ({ovmf}: the boot family's `ovmf` input, OVMF.fd) on
+# 1 and 4 vCPUs and 2 GiB, to the firmware's boot manager, Linux's first line and the login prompt, on COM1. fw-boot-qemu is the
+# control (QEMU 11.1.2 TCG, machine `pc`; no translation cache survives a process: one phase); fw-boot-natemu times cold
+# (`--compile-cache off`) and warm (a cache filled by an untimed boot). The debug console is off; the natemu case needs the
+# firmware board of the plan's P1-P6 (it refuses to start before them, with the reason). Their own suite: the harness
+# (tests/bench/fw_boot.py) adds the {ovmf} input to the bench harness.
+[[suite]]
+name = "fw-boot"
+kind = "bench"
+harness = "fw_boot.py:FwBoot"
+tier = "bench"
+params = { timeout = 7200 }
+
+[suite.cases.fw-boot-qemu]
+argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "qemu", "--firmware", "{ovmf}/OVMF.fd",
+        "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1,4", "--qemu", "{qemu_system}"]
+
+[suite.cases.fw-boot-natemu]
+argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "natemu", "--firmware", "{ovmf}/OVMF.fd",
+        "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1,4", "--phases", "cold,warm", "--fexc", "{fexc}", "--natemu", "{natemu}",
+        "--runtime", "{runtime}"]
+
