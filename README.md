@@ -147,7 +147,7 @@ of the previous section travel on the kernel command line, which this way of boo
 ```sh
 ~/natemu/target/release/natemu --fexc ~/natemu-fexc/obj/fexc \
   --uefi OVMF.fd --disk disk.raw --net --rng \
-  --ram 4G --vcpus 4 --serial-stdin --speculation-barriers
+  --ram 4G --vcpus 4 --serial-stdin
 ```
 
 First the firmware names the disk it boots from (two lines starting with `BdsDxe:`), then GRUB shows its menu and
