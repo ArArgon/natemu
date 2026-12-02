@@ -22,7 +22,8 @@
 //! holding the variables and the code (OVMF.fd), or `--uefi CODE,VARS` (`[boot.uefi] code` and `vars`) for the two parts
 //! (OVMF_CODE.fd and OVMF_VARS.fd), which natemu puts together as the one file has them (the variables below the code,
 //! [`uefi_image`]). It is the firmware boot above from the reset state, with PCI as the transport's default and a guest
-//! reset starting the machine again. The variables are kept in memory: what the guest stores is lost when natemu exits.
+//! reset starting the machine again. The variables are kept in the guest's memory: what the guest stores is lost when the
+//! machine restarts or natemu exits (docs/configuration.md, "Booting through UEFI").
 //!
 //! **Guest reset.** `machine.on_reset`: `restart` starts the machine again in this process ([`boot`]'s loop: the
 //! configuration and the input files as first read, the disks as the guest left them, COM1's file and the debug
@@ -198,9 +199,9 @@ struct Cli {
     #[arg(long, env = "NATEMU_CHECK_REUSE", value_parser = clap::builder::BoolishValueParser::new())]
     check_reuse: bool,
     /// How virtio devices attach: `mmio` or `pci` for all, or (experimental) per device, e.g. `disk=pci,net=mmio,rng=mmio`
-    /// (keys disk, net, rng, console; unnamed devices take mmio) [default: pci with a --config file or --uefi, mmio otherwise]
-    #[arg(long, value_name = "SPEC", value_parser = transports, default_value = "mmio", hide_default_value = true)]
-    virtio_transport: Transports,
+    /// (keys disk, net, rng, console; unnamed devices take mmio, or pci with --uefi) [default: pci with a --config file or --uefi, mmio otherwise]
+    #[arg(long, value_name = "SPEC", value_parser = transport_arg, default_value = "mmio", hide_default_value = true)]
+    virtio_transport: TransportArg,
     /// The persistent compile cache's directory, or off [default: ~/Library/Caches/natemu/fexc]
     #[arg(long, value_name = "DIR|off", env = "NATEMU_COMPILE_CACHE")]
     compile_cache: Option<PathBuf>,
@@ -250,39 +251,102 @@ const FV_SIGNATURE: std::ops::Range<usize> = 40..44;
 /// `EFI_SYSTEM_NV_DATA_FV_GUID` (FFF12B8D-7696-4C8B-A985-2747075B4F50) as stored: the volume that holds the variables.
 const NV_DATA_FV: [u8; 16] = [0x8d, 0x2b, 0xf1, 0xff, 0x96, 0x76, 0x8b, 0x4c, 0xa9, 0x85, 0x27, 0x47, 0x07, 0x5b, 0x4f, 0x50];
 
+const FV_LENGTH: std::ops::Range<usize> = 32..40;
+/// The most a firmware image may be (the library's `MAX_FIRMWARE_BYTES`, which its launch checks again): no file of a
+/// firmware boot is read beyond it.
+const MAX_FIRMWARE: usize = 16 << 20;
+
+/// Reads one file of a firmware boot, refusing one over [`MAX_FIRMWARE`] by its size, before any of it is read (a disk
+/// image named by mistake is gigabytes).
+fn read_firmware(path: &Path) -> natemu::Result<Vec<u8>> {
+    let size = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.len();
+    if size > MAX_FIRMWARE as u64 {
+        return Err(format!(
+            "{} is {size} bytes: a firmware image is at most 16 MiB (is it a disk image?)",
+            path.display()
+        ));
+    }
+    natemu::memory::read_input(&path.to_string_lossy(), MAX_FIRMWARE)
+}
+
+/// What a firmware file is, by its first firmware volume.
+#[derive(Debug, PartialEq)]
+enum Volume {
+    /// The variables' volume and nothing after it: OVMF_VARS.fd.
+    Vars,
+    /// The variables' volume with more after it: a whole image, OVMF.fd.
+    Whole,
+    /// Another volume first: a code file, OVMF_CODE.fd.
+    Code,
+}
+fn volume(path: &Path, bytes: &[u8]) -> natemu::Result<Volume> {
+    let not = |why: &str| format!("boot.uefi: {} is not UEFI firmware as OVMF builds it ({why})", path.display());
+    if bytes.get(FV_SIGNATURE) != Some(b"_FVH") {
+        return Err(not("it does not start with a firmware volume"));
+    }
+    let length = u64::from_le_bytes(bytes[FV_LENGTH].try_into().unwrap());
+    if length > bytes.len() as u64 {
+        return Err(not("its first firmware volume is longer than the file"));
+    }
+    Ok(match (bytes[FV_GUID] == NV_DATA_FV, length == bytes.len() as u64) {
+        (true, true) => Volume::Vars,
+        (true, false) => Volume::Whole,
+        (false, _) => Volume::Code,
+    })
+}
+
 /// A UEFI boot's image for the top of the 4 GiB space: the one file as it is, or the variables file followed by the
 /// code file, which is how an OVMF build lays its one-file image out (the variables at the image's start, so the pair
-/// put together is that image). Each file must start with a firmware volume, a variables file with the variables'
-/// volume and a code file with another: the checks that tell a swapped or wrong file from a firmware that then fails
-/// somewhere inside. The size (whole 4 KiB pages, at most 16 MiB) is the library's check.
+/// put together is that image). Each file is told by its first firmware volume ([`Volume`]: the variables' volume or
+/// another, and whether the file ends with it), so a variables file alone, a code file alone, a swapped pair and a
+/// whole image given as one of the pair are refused here and not found by a firmware that fails somewhere inside. No
+/// file is read beyond 16 MiB ([`read_firmware`], this function's `read`), and a pair over it is refused before it is
+/// put together.
 fn uefi_image(files: config::Uefi, read: impl Fn(&Path) -> natemu::Result<Vec<u8>>) -> natemu::Result<Vec<u8>> {
-    let volume = |path: &Path, bytes: &[u8]| -> natemu::Result<bool> {
-        if bytes.get(FV_SIGNATURE) != Some(b"_FVH") {
-            return Err(format!(
-                "boot.uefi: {} is not UEFI firmware as OVMF builds it (it does not start with a firmware volume)",
-                path.display()
-            ));
-        }
-        Ok(bytes[FV_GUID] == NV_DATA_FV)
-    };
     match files {
         config::Uefi::Image(path) => {
             let image = read(path)?;
-            volume(path, &image)?;
-            Ok(image)
+            match volume(path, &image)? {
+                Volume::Whole => Ok(image),
+                Volume::Vars => Err(format!(
+                    "boot.uefi: image {} holds only the firmware's variables (OVMF_VARS.fd): give the code too, as code and vars",
+                    path.display()
+                )),
+                Volume::Code => Err(format!(
+                    "boot.uefi: image {} holds only the firmware's code (OVMF_CODE.fd): give the variables file too, as code and vars",
+                    path.display()
+                )),
+            }
         }
         config::Uefi::Pair { code, vars } => {
             let (mut image, code_bytes) = (read(vars)?, read(code)?);
-            if !volume(vars, &image)? {
-                return Err(format!(
-                    "boot.uefi: vars {} is not a variables file (OVMF_VARS.fd); are code and vars the other way round?",
-                    vars.display()
-                ));
+            match volume(vars, &image)? {
+                Volume::Vars => {}
+                Volume::Whole => {
+                    return Err(format!(
+                        "boot.uefi: vars {} is a whole image, code and variables (which goes in image, alone)",
+                        vars.display()
+                    ));
+                }
+                Volume::Code => {
+                    return Err(format!(
+                        "boot.uefi: vars {} is not a variables file (OVMF_VARS.fd); are code and vars the other way round?",
+                        vars.display()
+                    ));
+                }
             }
-            if volume(code, &code_bytes)? {
+            if volume(code, &code_bytes)? != Volume::Code {
                 return Err(format!(
                     "boot.uefi: code {} starts with the variables, so it is a variables file or a whole image (which goes in image, alone)",
                     code.display()
+                ));
+            }
+            if image.len() + code_bytes.len() > MAX_FIRMWARE {
+                return Err(format!(
+                    "boot.uefi: {} and {} are {} bytes together: a firmware image is at most 16 MiB",
+                    code.display(),
+                    vars.display(),
+                    image.len() + code_bytes.len()
                 ));
             }
             image.extend_from_slice(&code_bytes);
@@ -292,19 +356,28 @@ fn uefi_image(files: config::Uefi, read: impl Fn(&Path) -> natemu::Result<Vec<u8
 }
 
 /// Standard input as COM1's input in a process that may start its machine again: one thread reads it for the process's
-/// life and gives what it read to the run that is attached. A run's reader ends (as at the input's end) when the next
-/// run attaches, so the library's feeding thread of the run before ends too; what was typed between two runs is lost,
-/// as keys pressed during a PC's reset are.
+/// life and gives what it read to the run that is attached. Nothing is read before the first run is attached
+/// ([`StdinPump::start`] returns its reader), so input that was waiting (a pipe written before natemu started) reaches
+/// the first run. At most [`PUMP_CHUNKS`] chunks wait for a run to take them: the thread then stops reading, as a
+/// reader that reads standard input itself does. A run's reader ends (as at the input's end) when the next run
+/// attaches, so the library's feeding thread of the run before ends too; what was typed between two runs is lost, as
+/// keys pressed during a PC's reset are. A launch that cannot start again does not use this: it gives the library
+/// standard input itself, as before.
 struct StdinPump(std::sync::Arc<std::sync::Mutex<Pump>>);
+/// Chunks (of at most 256 bytes) read from standard input and not yet taken by the attached run.
+const PUMP_CHUNKS: usize = 16;
+type PumpSender = std::sync::mpsc::SyncSender<Vec<u8>>;
 enum Pump {
-    /// Reading; the attached run's end of the channel, if any.
-    Open(Option<std::sync::mpsc::Sender<Vec<u8>>>),
+    /// Reading; the attached run's end of the channel.
+    Open(PumpSender),
     /// The input ended: every reader ends at once.
     Ended,
 }
 impl StdinPump {
-    fn start(mut input: Box<dyn std::io::Read + Send>) -> Self {
-        let state = std::sync::Arc::new(std::sync::Mutex::new(Pump::Open(None)));
+    /// Starts reading `input` for the first run, whose reader this returns with the pump.
+    fn start(mut input: Box<dyn std::io::Read + Send>) -> (Self, Box<dyn std::io::Read + Send>) {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(PUMP_CHUNKS);
+        let state = std::sync::Arc::new(std::sync::Mutex::new(Pump::Open(sender)));
         let shared = state.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 256];
@@ -315,19 +388,23 @@ impl StdinPump {
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 };
-                if let Pump::Open(Some(run)) = &*shared.lock().unwrap_or_else(|e| e.into_inner()) {
-                    let _ = run.send(buf[..n].to_vec()); // a run that ended takes nothing
-                }
+                // The attached run's sender, taken out of the lock: the send waits while the run's queue is full.
+                let run = match &*shared.lock().unwrap_or_else(|e| e.into_inner()) {
+                    Pump::Open(run) => run.clone(),
+                    Pump::Ended => break,
+                };
+                let _ = run.send(buf[..n].to_vec()); // a run that ended takes nothing
             }
             *shared.lock().unwrap_or_else(|e| e.into_inner()) = Pump::Ended;
         });
-        StdinPump(state)
+        (StdinPump(state), Box::new(PumpReader { receiver, rest: Vec::new() }))
     }
-    /// The input from now on, for one run ([`natemu::linux::Prepared::serial_input`]); it replaces the run before's.
+    /// The input from now on, for the next run ([`natemu::linux::Prepared::serial_input`]); it replaces the run
+    /// before's, whose reader ends once it has taken what was already queued for it.
     fn attach(&self) -> Box<dyn std::io::Read + Send> {
-        let (sender, receiver) = std::sync::mpsc::channel();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(PUMP_CHUNKS);
         if let Pump::Open(run) = &mut *self.0.lock().unwrap_or_else(|e| e.into_inner()) {
-            *run = Some(sender);
+            *run = sender;
         }
         Box::new(PumpReader { receiver, rest: Vec::new() })
     }
@@ -460,6 +537,20 @@ fn size(text: &str) -> Result<u64, String> {
     n.checked_mul(1 << shift).ok_or_else(bad)
 }
 
+/// A transport spec and which kinds it names (disk, nic, rng, console): all of them for `mmio` or `pci`, the keys given
+/// for `key=value,...`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransportArg {
+    pub transports: Transports,
+    pub named: [bool; 4],
+}
+fn transport_arg(text: &str) -> Result<TransportArg, String> {
+    let transports = transports(text)?;
+    let named = ["disk=", "net=", "rng=", "console="]
+        .map(|key| !text.contains('=') || text.split(',').any(|part| part.starts_with(key)));
+    Ok(TransportArg { transports, named })
+}
+
 /// `mmio`, `pci`, or `key=value,...` with keys disk, net, rng, console and values mmio or pci (unnamed keys: mmio).
 fn transports(text: &str) -> Result<Transports, String> {
     let value = |v: &str| match v {
@@ -524,17 +615,44 @@ fn built_runtime() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+/// The input files as read: a kernel (empty in a firmware boot), a firmware image, an initrd.
+#[derive(Clone)]
+struct Inputs {
+    kernel: Vec<u8>,
+    firmware: Option<Vec<u8>>,
+    initrd: Option<Vec<u8>>,
+}
+
 /// What every start of the machine uses: the configuration and the input files as read once, COM1's host ends.
 struct Launch {
     cfg: config::Config,
     runtime: PathBuf,
-    kernel: Vec<u8>,
-    firmware: Option<Vec<u8>>,
-    initrd: Option<Vec<u8>>,
+    /// Whether a guest reset starts the machine again ([`config::Config::restarts`]).
+    restarts: bool,
+    /// The input files. A launch that can start again keeps them and gives each run a copy; one that cannot (every
+    /// kernel boot by default) hands them to its one run, which holds no second copy of a large initrd.
+    inputs: Option<Inputs>,
     /// `--serial FILE`, created once: every start writes on (`None`: standard output).
     serial: Option<std::fs::File>,
-    /// `--serial-stdin`.
+    /// `--serial-stdin` in a launch that can start again.
     stdin: Option<StdinPump>,
+}
+impl Launch {
+    /// The input files for the next run ([`Launch::inputs`]).
+    fn inputs(&mut self) -> Inputs {
+        let inputs = if self.restarts { self.inputs.clone() } else { self.inputs.take() };
+        inputs.expect("a launch that cannot start again runs once")
+    }
+}
+
+/// Whether the machine is started again after a run that ended with `stop`: a guest reset, in a launch that restarts
+/// (`restarts`), unless someone asked for the run to end meanwhile (`asked`: `quit` on the control socket, Ctrl-A x or
+/// a signal that lost the race with the reset; the process then ends as a cancelled run does).
+fn starts_again(stop: &Stop, restarts: bool, asked: bool) -> Result<bool, Stop> {
+    if !matches!(stop, Stop::Power(natemu::pm::RESET)) || !restarts {
+        return Ok(false);
+    }
+    if asked { Err(Stop::Cancelled) } else { Ok(true) }
 }
 
 /// Runs the machine to its end: one run, or, where a guest reset starts it again (`machine.on_reset`,
@@ -563,28 +681,36 @@ fn boot(cli: Cli) -> natemu::Result<Stop> {
     // A kernel, UEFI firmware, or (M2 Part 2) a firmware image: `config::validate` checked there is exactly one.
     let kernel = cfg.kernel.as_deref().map(read).transpose()?.unwrap_or_default();
     let firmware = match cfg.uefi() {
-        Some(files) => Some(uefi_image(files, read)?),
-        None => cfg.firmware.as_deref().map(read).transpose()?,
+        Some(files) => Some(uefi_image(files, read_firmware)?),
+        None => cfg.firmware.as_deref().map(read_firmware).transpose()?,
     };
     let initrd = cfg.initrd.as_deref().map(read).transpose()?;
     let serial = match &cfg.serial_output {
         Some(path) => Some(std::fs::File::create(path).map_err(|e| format!("--serial {}: {e}", path.display()))?),
         None => None,
     };
-    let mut launch = Launch { cfg, runtime, kernel, firmware, initrd, serial, stdin: None };
+    // Why a reset would not start the machine again although it was to (a snapshot disk, a profile): said at the reset.
+    let restarts = cfg.restarts();
+    let mut launch = Launch {
+        restarts: restarts == Ok(true),
+        cfg,
+        runtime,
+        inputs: Some(Inputs { kernel, firmware, initrd }),
+        serial,
+        stdin: None,
+    };
     let mut starts = 0;
     loop {
         let stop = run(&mut launch, starts)?;
-        if !matches!(stop, Stop::Power(natemu::pm::RESET)) {
-            return Ok(stop);
-        }
-        match launch.cfg.restarts() {
+        match starts_again(&stop, launch.restarts, natemu::linux::Canceller::asked()) {
             Ok(true) => {}
-            Ok(false) => return Ok(stop),
-            Err(why) => {
-                eprintln!("natemu: the guest reset the machine; it is not started again: {why}");
+            Ok(false) => {
+                if let (Stop::Power(natemu::pm::RESET), Err(why)) = (&stop, &restarts) {
+                    eprintln!("natemu: the guest reset the machine; it is not started again: {why}");
+                }
                 return Ok(stop);
             }
+            Err(cancelled) => return Ok(cancelled),
         }
         starts += 1;
         eprintln!("natemu: the guest reset the machine: starting it again ({starts})");
@@ -595,9 +721,10 @@ fn boot(cli: Cli) -> natemu::Result<Stop> {
 /// Everything of the run is gone when this returns: its memory, its devices (the disks' files closed, a guest's
 /// writes in them), its control socket.
 fn run(launch: &mut Launch, starts: u32) -> natemu::Result<Stop> {
+    let inputs = launch.inputs();
     let cfg = &launch.cfg;
-    let mut boot = config::to_boot(cfg, launch.runtime.clone(), launch.kernel.clone(), launch.initrd.clone())?;
-    boot.firmware = launch.firmware.clone().map(|image| natemu::boot::firmware::Firmware {
+    let mut boot = config::to_boot(cfg, launch.runtime.clone(), inputs.kernel, inputs.initrd)?;
+    boot.firmware = inputs.firmware.map(|image| natemu::boot::firmware::Firmware {
         image,
         start: cfg.firmware_start,
     });
@@ -620,9 +747,18 @@ fn run(launch: &mut Launch, starts: u32) -> natemu::Result<Stop> {
         natemu::execution::inspect_on_signal();
     }
     if cfg.serial_stdin {
-        // Raw mode only once the signals are handled; one reader of standard input for every run.
-        let pump = launch.stdin.get_or_insert_with(|| StdinPump::start(natemu::linux::serial_stdin()));
-        prepared.serial_input(pump.attach());
+        // Raw mode only once the signals are handled. A launch that cannot start again gives the library standard
+        // input itself; one that can has one reader of standard input for every run.
+        let input = match (&launch.stdin, launch.restarts) {
+            (_, false) => natemu::linux::serial_stdin(),
+            (Some(pump), true) => pump.attach(),
+            (None, true) => {
+                let (pump, first) = StdinPump::start(natemu::linux::serial_stdin());
+                launch.stdin = Some(pump);
+                first
+            }
+        };
+        prepared.serial_input(input);
     }
     // `[control] socket`: the control API (docs/control-api.md) for the run; without it, no listener.
     let control = match &cfg.control_socket {
@@ -954,11 +1090,12 @@ mod tests {
         }
         unsafe { std::env::remove_var("NATEMU_POOL") };
     }
-    /// A firmware volume's first bytes: the zero vector, the file-system GUID, the length, the signature.
+    /// A firmware volume at a file's start: the zero vector, the file-system GUID, the volume's length, the signature.
     fn volume(guid: [u8; 16], fill: u8, pages: usize) -> Vec<u8> {
         let mut v = vec![fill; pages * 4096];
         v[..16].fill(0);
         v[super::FV_GUID].copy_from_slice(&guid);
+        v[super::FV_LENGTH].copy_from_slice(&(pages as u64 * 4096).to_le_bytes());
         v[super::FV_SIGNATURE].copy_from_slice(b"_FVH");
         v
     }
@@ -966,13 +1103,19 @@ mod tests {
     const FFS2: [u8; 16] = [0x78, 0xe5, 0x8c, 0x8c, 0x3d, 0x8a, 0x1c, 0x4f, 0x99, 0x35, 0x89, 0x61, 0x85, 0xc3, 0x2d, 0xd3];
 
     /// A UEFI boot's image: the one file as it is; the pair as the variables followed by the code (an OVMF build's
-    /// one-file layout); files that are not firmware volumes, a swapped pair and a whole image given as code are refused.
+    /// one-file layout). What each file is comes from its first volume and that volume's length: a variables file or
+    /// a code file alone as the image, a swapped pair, a whole image as either of the pair and files that are not
+    /// firmware volumes are refused.
     #[test]
     fn uefi_image_from_one_file_or_the_pair() {
         use super::config::Uefi;
         use std::path::Path;
-        let (vars, code) = (volume(super::NV_DATA_FV, 0xaa, 2), volume(FFS2, 0xbb, 3));
+        // The code: a first volume shorter than the file (OVMF_CODE.fd's main volume, the SEC volume after it).
+        let (vars, mut code) = (volume(super::NV_DATA_FV, 0xaa, 2), volume(FFS2, 0xbb, 2));
+        code.extend(volume(FFS2, 0xcc, 1));
         let whole = [vars.clone(), code.clone()].concat();
+        let mut long = vars.clone();
+        long[super::FV_LENGTH].copy_from_slice(&(3u64 * 4096).to_le_bytes());
         let files = |name: &Path| -> natemu::Result<Vec<u8>> {
             match name.to_str().unwrap() {
                 "OVMF.fd" => Ok(whole.clone()),
@@ -980,6 +1123,8 @@ mod tests {
                 "OVMF_VARS.fd" => Ok(vars.clone()),
                 "kernel" => Ok(b"MZ not a firmware volume, but long enough to hold a header's first bytes".to_vec()),
                 "short" => Ok(vec![0; 8]),
+                "truncated" => Ok(long.clone()),
+                "big" => Ok(volume(FFS2, 0xdd, (super::MAX_FIRMWARE >> 12) - 1)),
                 other => Err(format!("{other}: No such file or directory")),
             }
         };
@@ -990,30 +1135,60 @@ mod tests {
         assert_eq!(image("OVMF.fd"), Ok(whole.clone()));
         // The pair put together is the one-file image: the variables first, the code up to the image's end.
         assert_eq!(pair("OVMF_CODE.fd", "OVMF_VARS.fd"), Ok(whole.clone()));
-        // A code file alone is a firmware volume too: accepted as an image (its variables' place is then empty).
-        assert_eq!(image("OVMF_CODE.fd"), Ok(code.clone()));
+        // Half a firmware as the image (review: a variables file has no reset vector).
+        let e = image("OVMF_VARS.fd").unwrap_err();
+        assert!(e.contains("image OVMF_VARS.fd holds only the firmware's variables"), "{e}");
+        let e = image("OVMF_CODE.fd").unwrap_err();
+        assert!(e.contains("image OVMF_CODE.fd holds only the firmware's code"), "{e}");
         for refused in [image("kernel"), image("short"), pair("kernel", "OVMF_VARS.fd"), pair("OVMF_CODE.fd", "short")] {
             let e = refused.unwrap_err();
-            assert!(e.contains("is not UEFI firmware as OVMF builds it"), "{e}");
+            assert!(e.contains("is not UEFI firmware as OVMF builds it (it does not start with a firmware volume)"), "{e}");
         }
+        let e = image("truncated").unwrap_err();
+        assert!(e.contains("its first firmware volume is longer than the file"), "{e}");
         let e = pair("OVMF_VARS.fd", "OVMF_CODE.fd").unwrap_err();
         assert!(e.contains("vars OVMF_CODE.fd is not a variables file") && e.contains("the other way round"), "{e}");
+        // A whole image as either of the pair (review: as vars it starts with the variables' volume too).
+        let e = pair("OVMF_CODE.fd", "OVMF.fd").unwrap_err();
+        assert!(e.contains("vars OVMF.fd is a whole image"), "{e}");
         let e = pair("OVMF.fd", "OVMF_VARS.fd").unwrap_err();
         assert!(e.contains("code OVMF.fd starts with the variables"), "{e}");
+        let e = pair("OVMF_VARS.fd", "OVMF_VARS.fd").unwrap_err();
+        assert!(e.contains("code OVMF_VARS.fd starts with the variables"), "{e}");
+        // A pair over 16 MiB together is refused before it is put together.
+        let e = pair("big", "OVMF_VARS.fd").unwrap_err();
+        assert!(e.contains("together: a firmware image is at most 16 MiB"), "{e}");
         assert_eq!(image("missing"), Err("missing: No such file or directory".to_string()));
         assert_eq!(pair("OVMF_CODE.fd", "missing"), Err("missing: No such file or directory".to_string()));
     }
 
-    /// COM1's input across restarts: each run's reader gets what is typed while it is the attached one, and ends when
-    /// the next run attaches or the input ends.
+    /// A firmware file over 16 MiB is refused by its size, without being read (a sparse file of 1 GiB here).
+    #[test]
+    fn a_firmware_file_over_the_limit_is_not_read() {
+        let dir = std::env::temp_dir().join(format!("natemu-fw-limit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (disk, fits) = (dir.join("disk.raw"), dir.join("OVMF.fd"));
+        std::fs::File::create(&disk).unwrap().set_len(1 << 30).unwrap();
+        let e = super::read_firmware(&disk).unwrap_err();
+        assert!(e.contains("is 1073741824 bytes: a firmware image is at most 16 MiB"), "{e}");
+        std::fs::File::create(&fits).unwrap().set_len(super::MAX_FIRMWARE as u64).unwrap();
+        assert_eq!(super::read_firmware(&fits).map(|b| b.len()), Ok(super::MAX_FIRMWARE));
+        std::fs::File::create(&fits).unwrap().set_len(super::MAX_FIRMWARE as u64 + 1).unwrap();
+        assert!(super::read_firmware(&fits).is_err());
+        assert!(super::read_firmware(&dir.join("missing")).unwrap_err().contains("missing"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// COM1's input across restarts: input that was waiting before the first run attached reaches it (review: it was
+    /// read and dropped); each run's reader gets what is typed while it is the attached one, and ends when the next
+    /// run attaches or the input ends.
     #[test]
     fn stdin_pump_gives_input_to_the_attached_run() {
         use std::io::{Read, Write};
         use std::os::unix::net::UnixStream;
         let (mut keys, input) = UnixStream::pair().unwrap();
-        let pump = super::StdinPump::start(Box::new(input));
-        let mut first = pump.attach();
-        keys.write_all(b"ls\n").unwrap();
+        keys.write_all(b"ls\n").unwrap(); // before the pump exists: a preloaded pipe
+        let (pump, mut first) = super::StdinPump::start(Box::new(input));
         let mut buf = [0u8; 2];
         // A read smaller than what arrived keeps the rest for the next read.
         first.read_exact(&mut buf).unwrap();
@@ -1030,6 +1205,107 @@ mod tests {
         drop(keys);
         assert_eq!(second.read(&mut buf).unwrap(), 0);
         assert_eq!(pump.attach().read(&mut buf).unwrap(), 0);
+    }
+
+    /// A preloaded input that ends at once (`echo cmd | natemu`): all of it reaches the first run, then its end.
+    #[test]
+    fn stdin_pump_keeps_a_preloaded_input_that_already_ended() {
+        use std::io::Read;
+        let (_pump, mut first) = super::StdinPump::start(Box::new(&b"poweroff\n"[..]));
+        let mut all = Vec::new();
+        first.read_to_end(&mut all).unwrap();
+        assert_eq!(all, b"poweroff\n");
+    }
+
+    /// The pump holds a bounded amount for a run that takes nothing: it stops reading the input (review: an unbounded
+    /// queue ahead of the UART's), and goes on when the run reads.
+    #[test]
+    fn stdin_pump_is_bounded() {
+        use std::io::Read;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        /// An endless input that counts what was read from it.
+        struct Endless(std::sync::Arc<AtomicUsize>);
+        impl Read for Endless {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                buf.fill(b'y');
+                self.0.fetch_add(buf.len(), SeqCst);
+                Ok(buf.len())
+            }
+        }
+        let taken = std::sync::Arc::new(AtomicUsize::new(0));
+        let (pump, mut first) = super::StdinPump::start(Box::new(Endless(taken.clone())));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        // The queue's chunks, and the one the thread holds while it waits.
+        let held = taken.load(SeqCst);
+        assert!(held <= (super::PUMP_CHUNKS + 1) * 256, "{held} bytes read ahead");
+        let mut buf = [0u8; 256];
+        first.read_exact(&mut buf).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(taken.load(SeqCst) > held && taken.load(SeqCst) <= held + 2 * 256);
+        // A restart while the thread waits on the full queue: the next run gets input.
+        let mut second = pump.attach();
+        drop(first);
+        second.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, [b'y'; 256]);
+    }
+
+    /// After a run: only a guest reset in a launch that restarts starts the machine again, and not when the run was
+    /// asked to end meanwhile (review: an acknowledged `quit` lost against the reset and a new machine started).
+    #[test]
+    fn a_reset_starts_the_machine_again_unless_asked_to_stop() {
+        use natemu::execution::Stop;
+        let (reset, off) = (Stop::Power(natemu::pm::RESET), Stop::Power(natemu::pm::POWEROFF));
+        assert!(matches!(super::starts_again(&reset, true, false), Ok(true)));
+        assert!(matches!(super::starts_again(&reset, false, false), Ok(false)));
+        assert!(matches!(super::starts_again(&reset, false, true), Ok(false))); // on_reset = exit: the reset is the end, status 2
+        assert!(matches!(super::starts_again(&reset, true, true), Err(Stop::Cancelled)));
+        for stop in [off, Stop::Cancelled, Stop::Power(natemu::pm::PANIC)] {
+            assert!(matches!(super::starts_again(&stop, true, false), Ok(false)));
+            assert!(matches!(super::starts_again(&stop, true, true), Ok(false)));
+        }
+    }
+
+    /// A launch that cannot start again hands its input files to its one run and keeps no copy (review: a kernel boot
+    /// held its initrd twice); one that can keeps them for every run.
+    #[test]
+    fn inputs_are_kept_only_for_a_launch_that_restarts() {
+        let _env = CLI_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let launch = |args: &[&str]| {
+            let cli = super::parse_cli(["natemu", "--fexc", "f"].iter().chain(args)).unwrap();
+            let cfg = super::config::load(&cli).unwrap();
+            super::Launch {
+                restarts: cfg.restarts() == Ok(true),
+                cfg,
+                runtime: "rt".into(),
+                inputs: Some(super::Inputs { kernel: vec![1; 64], firmware: None, initrd: Some(vec![2; 64]) }),
+                serial: None,
+                stdin: None,
+            }
+        };
+        let mut once = launch(&["--kernel", "k"]);
+        let (kernel, initrd) = (once.inputs.as_ref().unwrap().kernel.as_ptr(), once.inputs.as_ref().unwrap().initrd.as_ref().unwrap().as_ptr());
+        let taken = once.inputs();
+        // The same buffers, moved: nothing was copied and the launch holds nothing.
+        assert_eq!((taken.kernel.as_ptr(), taken.initrd.as_ref().unwrap().as_ptr()), (kernel, initrd));
+        assert!(once.inputs.is_none() && !once.restarts);
+        let mut again = launch(&["--kernel", "k", "--set", "machine.on_reset=restart"]);
+        for _ in 0..2 {
+            let copy = again.inputs();
+            assert_eq!((copy.kernel, copy.initrd), (vec![1; 64], Some(vec![2; 64])));
+        }
+        assert!(again.inputs.is_some() && again.restarts);
+        assert!(launch(&["--uefi", "OVMF.fd"]).restarts);
+    }
+
+    /// A transport spec names the kinds it gives: all of them for one word.
+    #[test]
+    fn transport_arg_names_its_kinds() {
+        let named = |s| super::transport_arg(s).unwrap().named;
+        assert_eq!(named("mmio"), [true; 4]);
+        assert_eq!(named("pci"), [true; 4]);
+        assert_eq!(named("disk=pci"), [true, false, false, false]);
+        assert_eq!(named("console=mmio,net=pci"), [false, true, false, true]);
+        assert!(super::transport_arg("disk=usb").is_err());
     }
 
     #[test]

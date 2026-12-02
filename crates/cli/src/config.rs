@@ -46,6 +46,9 @@ pub struct Config {
     pub ram: Option<u64>,
     pub vcpus: Option<usize>,
     pub transports: Transports,
+    /// Which kinds' transport the launch named (disk, nic, rng, console), by the file, `--virtio-transport` or `--set`:
+    /// a UEFI boot without a file puts the others on PCI ([`load`]).
+    pub transports_named: [bool; 4],
     /// The pvpanic device (`machine.pvpanic`, default on): a guest panic ends the run.
     pub pvpanic: bool,
     /// SMBIOS tables (`machine.smbios`, default on): the entry point at F0000H; a firmware boot ignores it.
@@ -194,6 +197,7 @@ impl Config {
             } else {
                 Transport::Mmio
             }),
+            transports_named: [false; 4],
             pvpanic: true,
             smbios: true,
             ps2: true,
@@ -474,17 +478,19 @@ fn apply_file(cfg: &mut Config, f: FileConfig, base: &Path) -> Res<()> {
                 Some(natemu::execution::parse_shared_code_mib(&text).map_err(|e| format!("{who}: machine.shared_code_mib: {e}"))?);
         }
         if let Some(t) = m.transport {
-            let one = |v: Option<String>, key: &str, slot: &mut Transport| -> Res<()> {
+            let one = |v: Option<String>, key: &str, slot: &mut Transport, named: &mut bool| -> Res<()> {
                 if let Some(v) = v {
                     *slot = transport_word(&v)
                         .map_err(|e| format!("{who}: machine.transport.{key}: {e}"))?;
+                    *named = true;
                 }
                 Ok(())
             };
-            one(t.disk, "disk", &mut cfg.transports.disk)?;
-            one(t.nic, "nic", &mut cfg.transports.net)?;
-            one(t.rng, "rng", &mut cfg.transports.rng)?;
-            one(t.console, "console", &mut cfg.transports.console)?;
+            let [disk, nic, rng, console] = &mut cfg.transports_named;
+            one(t.disk, "disk", &mut cfg.transports.disk, disk)?;
+            one(t.nic, "nic", &mut cfg.transports.net, nic)?;
+            one(t.rng, "rng", &mut cfg.transports.rng, rng)?;
+            one(t.console, "console", &mut cfg.transports.console, console)?;
         }
     }
     if let Some(s) = f.serial {
@@ -806,7 +812,9 @@ fn apply_flags(
             "machine.transport.console",
         ],
     ) {
-        cfg.transports = cli.virtio_transport;
+        // The kinds the flag does not name take mmio (the old command lines), except in a UEFI boot ([`load`]).
+        cfg.transports = cli.virtio_transport.transports;
+        cfg.transports_named = cli.virtio_transport.named;
     }
     if !cmdline {
         return Ok(());
@@ -1025,13 +1033,14 @@ fn set(cfg: &mut Config, arg: &str, seen: &mut BTreeSet<String>) -> Res<()> {
                         .map_or(p.to_string(), |v| format!("net={v}"))
                 })
                 .collect();
-            cfg.transports = crate::transports(&spec.join(",")).map_err(err)?
+            let arg = crate::transport_arg(&spec.join(",")).map_err(err)?;
+            (cfg.transports, cfg.transports_named) = (arg.transports, arg.named);
         }
-        "machine.transport.disk" => cfg.transports.disk = transport_word(text).map_err(err)?,
-        "machine.transport.nic" => cfg.transports.net = transport_word(text).map_err(err)?,
-        "machine.transport.rng" => cfg.transports.rng = transport_word(text).map_err(err)?,
+        "machine.transport.disk" => (cfg.transports.disk, cfg.transports_named[0]) = (transport_word(text).map_err(err)?, true),
+        "machine.transport.nic" => (cfg.transports.net, cfg.transports_named[1]) = (transport_word(text).map_err(err)?, true),
+        "machine.transport.rng" => (cfg.transports.rng, cfg.transports_named[2]) = (transport_word(text).map_err(err)?, true),
         "machine.transport.console" => {
-            cfg.transports.console = transport_word(text).map_err(err)?
+            (cfg.transports.console, cfg.transports_named[3]) = (transport_word(text).map_err(err)?, true)
         }
         "machine.pvpanic" => cfg.pvpanic = boolish(text).map_err(err)?,
         "machine.smbios" => cfg.smbios = boolish(text).map_err(err)?,
@@ -1331,17 +1340,13 @@ pub fn load(cli: &Cli) -> Res<Config> {
     for arg in &cli.set {
         set(&mut cfg, arg, &mut seen)?;
     }
-    // A UEFI boot without a file: PCI for every device kind the command line gave no transport (the firmware finds
-    // virtio devices nowhere else; with a file the default is PCI already).
+    // A UEFI boot without a file: PCI for every device kind whose transport the command line did not name (the
+    // firmware finds virtio devices nowhere else; with a file the default is PCI already). `--virtio-transport disk=pci`
+    // names the disk only.
     if file.is_none() && cfg.uefi_asked() {
-        let all = seen.contains("machine.transport");
-        for (key, slot) in [
-            ("machine.transport.disk", &mut cfg.transports.disk),
-            ("machine.transport.nic", &mut cfg.transports.net),
-            ("machine.transport.rng", &mut cfg.transports.rng),
-            ("machine.transport.console", &mut cfg.transports.console),
-        ] {
-            if !all && !seen.contains(key) {
+        let t = &mut cfg.transports;
+        for (slot, named) in [&mut t.disk, &mut t.net, &mut t.rng, &mut t.console].into_iter().zip(cfg.transports_named) {
+            if !named {
                 *slot = Transport::Pci;
             }
         }

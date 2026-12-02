@@ -29,8 +29,8 @@ cloud images, and Fedora and Alpine can install packages and build software insi
   [docs/configuration.md](docs/configuration.md)), a second console and a random-number device only. The second console,
   also set in the `--config` file, writes what the guest prints there to a file on the Mac, or lets a program on the
   Mac type into it and read its output through a Unix socket (a connection point that looks like a file). A launch
-  with a `--config` file uses a PCI bus by default; one without it uses MMIO devices (PCI with
-  `--virtio-transport pci`). A simple screen with a keyboard and mouse can be added too, but there is no window to
+  with a `--config` file, and any boot through UEFI, uses a PCI bus by default; a kernel started directly without the
+  file uses MMIO devices (PCI with `--virtio-transport pci`). A simple screen with a keyboard and mouse can be added too, but there is no window to
   look at it yet (see [Using natemu](#using-natemu)). No sound, USB or shared folders.
 - **Networking:** IPv4 only, through NAT, with port forwarding. No IPv6 or bridged networking.
 - **CPU:** 64-bit and 32-bit (i386) Linux programs, including programs that switch between the two. Not 16-bit
@@ -93,8 +93,8 @@ The directory must not exist yet. It takes about 30 seconds and produces `~/nate
 
 ## Running a Debian cloud image
 
-natemu has no firmware or bootloader. It starts the kernel directly, so first copy the kernel and
-initramfs out of the image. `tools/boot_files.py` does that and prints the `root=` option for the
+This way natemu starts the kernel directly, without firmware or a bootloader, so first copy the kernel and
+initramfs out of the image (the [next section](#booting-a-disk-image-through-uefi) boots the image without that step). `tools/boot_files.py` does that and prints the `root=` option for the
 image's root partition:
 
 ```sh
@@ -155,8 +155,10 @@ starts Debian after five seconds, and then Linux boots to the same login prompt 
 restarts the machine: you see the firmware, GRUB and Linux again, and natemu keeps running. `poweroff` ends natemu.
 
 If your firmware came as two files, `OVMF_CODE.fd` and `OVMF_VARS.fd`, give both: `--uefi OVMF_CODE.fd,OVMF_VARS.fd`.
-natemu only reads these files. Settings the firmware stores, such as its boot order, are kept in memory and are gone
-when the machine restarts or natemu exits; the disk's contents are kept as always.
+natemu only reads these files. The firmware's settings, such as its boot order, live in the guest's memory: what
+the running system changes in them (a boot entry an installer adds, a "boot this next" request) is gone when the
+machine restarts or natemu exits. The disk's contents are kept as always, and the firmware finds the system on the
+disk again by its standard place.
 
 ## Running a small RAM-only system
 
@@ -205,8 +207,9 @@ programs on the Mac can take pictures of the screen, or type into the guest, thr
 [docs/control-api.md](docs/control-api.md).
 
 `target/release/natemu --help` lists every option. natemu exits 0 when the guest powers off,
-2 for any other stop (crash, Ctrl-A x, and a reboot when natemu started the kernel directly: only a boot through UEFI
-restarts the machine) and 1 on a host error. If the guest's Linux kernel has its pvpanic driver
+2 for any other stop (crash, Ctrl-A x, and a reboot that ends the run) and 1 on a host error. A reboot restarts the
+machine in a boot through UEFI and ends the run when natemu started the kernel directly; `--set
+machine.on_reset=restart` or `=exit` chooses the other. If the guest's Linux kernel has its pvpanic driver
 (Debian's kernels load it), a kernel panic ends the run at once with status 2; without the driver the panic leaves the
 guest hanging until the one-minute stop described below.
 

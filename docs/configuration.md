@@ -186,8 +186,9 @@ The same from the command line: `natemu --fexc build/fexc --uefi OVMF.fd --disk 
 does not include an image and downloads none: `image` is a file you give. OVMF builds come as one file, `OVMF.fd`,
 or as two, the code (`OVMF_CODE.fd`) and the variables' initial contents (`OVMF_VARS.fd`); natemu takes either. The
 two files together are the one file: natemu puts the variables below the code, which is where `OVMF.fd` has them.
-natemu checks that each file starts as an OVMF file does and refuses a file of another kind, the two files given the
-other way round, and a whole `OVMF.fd` given as `code`. The image is at most 16 MiB.
+natemu tells what each file is from its first bytes and refuses a file of another kind, a variables file or a code
+file given alone as `image`, the two files given the other way round, and a whole `OVMF.fd` given as `code` or as
+`vars`. The image is at most 16 MiB; a larger file is refused by its size, without being read.
 
 **The image natemu is tested with** is edk2's `OvmfPkgX64` platform at the tag `edk2-stable202608`, a debug build
 with one setting changed: `PcdFSBClock=24000000`. OVMF assumes the timer in each processor counts a billion times a
@@ -226,10 +227,19 @@ Not supported:
 - Builds for another machine than QEMU's `pc` (i440FX) or for 32-bit processors: `OvmfPkgIa32`, the `microvm` and
   cloud-hypervisor builds, and firmware for other architectures.
 
-**Variables.** UEFI firmware keeps settings (the boot order, boot entries an installer adds) in variables. natemu
-keeps them in the guest's memory: they start from the image's contents at every start, and what the guest stores is
-gone when the machine restarts or natemu exits. The firmware then boots a disk by its standard loader,
-`\EFI\BOOT\BOOTX64.EFI` on the disk's EFI system partition (the Debian cloud image has one). A later version will
+**Variables.** UEFI firmware keeps settings (the boot order, boot entries an installer adds) in variables. The
+image is read-only to the guest, so OVMF keeps them in the guest's memory, and natemu starts every start of the
+machine, a restart after a guest reset included, with empty memory and the image's contents. So:
+
+- A variable the operating system sets (`efibootmgr`, `BootNext`, an installer's boot entry, `systemctl reboot
+  --firmware-setup`) is lost at the next reset, before the restart it was meant for, and at natemu's exit. This
+  differs from QEMU with `-bios`, where memory and with it OVMF's variables survive a guest reset (not a power-off).
+- A variable set while the firmware itself runs (its setup screens, the EFI shell) can come back: OVMF writes
+  those to a file named `NvVars` on a disk's EFI system partition when it can write there, and reads the file at
+  its next start (edk2's `PlatformBootManagerLib`; natemu has no test of it).
+
+After either, the firmware boots a disk by its standard loader, `\EFI\BOOT\BOOTX64.EFI` on the disk's EFI system
+partition (the Debian cloud image has one). A later version will
 keep the variables in a file for each VM, made from the image's; `image`, `code` and `vars` will mean what they
 mean now, and the files they name will still never be written.
 
@@ -259,7 +269,9 @@ keyboard controller's reset line or the reset control register at port CF9H):
 - `"restart"`: natemu starts the machine again, in the same process: the memory empty, every device as at power-on,
   the firmware (or the kernel, initrd and command line) as natemu read them when it was launched, and the disks as
   the guest left them. It prints `natemu: the guest reset the machine: starting it again (N)` to standard error. COM1
-  goes on in the same file or terminal, and the debug console's file is added to. A client of the
+  goes on in the same file or terminal, and the debug console's file is added to. A request to end natemu that
+  arrives while the machine is resetting (`quit` on the control socket, Ctrl-A x, Ctrl-C) wins: natemu exits as it
+  does for that request, and does not start the machine again. A client of the
   [control API](control-api.md) gets `stopped` with the reason `reset` and its connection ends; the socket is there
   again, at the same path, for the next start. Network connections of the guest end, and the forwards are set up
   again. UEFI variables the guest stored are gone (above).
@@ -295,7 +307,8 @@ interpreter, which does not yet run every instruction such code uses
 
 Virtio devices attach over PCI when a `--config` file is given or the boot is a UEFI boot, and over MMIO otherwise
 (the old command lines). `machine.transport` or `--virtio-transport` overrides either; in a UEFI boot without a file,
-a kind the command line does not name takes `pci`.
+a kind the command line does not name takes `pci` (`--virtio-transport disk=pci` names the disk only: in a kernel
+boot the other kinds then take `mmio`, in a UEFI boot `pci`).
 
 ### Page tables for guest memory
 
@@ -431,6 +444,9 @@ none) and the key. All of these are found before the VM starts, and the process 
 | `boot.uefi: FILE is not UEFI firmware as OVMF builds it (it does not start with a firmware volume)` | The file is something else (a kernel, a disk image) |
 | `boot.uefi: vars FILE is not a variables file (OVMF_VARS.fd); are code and vars the other way round?` | The pair is swapped, or `vars` names a code file |
 | `boot.uefi: code FILE starts with the variables, so it is a variables file or a whole image (...)` | `code` names `OVMF_VARS.fd` or a whole `OVMF.fd` |
+| `boot.uefi: vars FILE is a whole image, code and variables (which goes in image, alone)` | `vars` names a whole `OVMF.fd` |
+| `boot.uefi: image FILE holds only the firmware's variables (OVMF_VARS.fd): give the code too, as code and vars` | `image` names half a firmware (also `only the firmware's code`) |
+| `FILE is N bytes: a firmware image is at most 16 MiB (is it a disk image?)` | A firmware file (`[boot.uefi]` or `[boot.firmware]`) that is too large; nothing of it was read |
 | `c.toml: machine.on_reset: bad value "never": restart or exit` | `on_reset` is another word |
 | `c.toml: machine.on_reset = "restart": disk "d" is a snapshot disk, whose changes a restart would throw away` | A restart was asked for with a snapshot disk (also with a profile or a timing log) |
 | `c.toml: [boot.kernel] needs image (or pass --kernel FILE)` | The table has no kernel |

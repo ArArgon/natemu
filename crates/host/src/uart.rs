@@ -489,7 +489,14 @@ const QUEUE: usize = 4096;
 /// [`QUEUE`] bytes; past that, bytes are dropped), so the escape works while the guest reads nothing; this thread gives
 /// each queued byte to the UART when it can take it ([`Uart::can_receive`]) and runs the FIFO timeout when it falls due
 /// with nothing queued. For a thread of its own: it returns when the reader ends (which blocks in `input`).
-pub fn feed(uart: &Mutex<Uart>, mut input: impl Read + Send, quit: impl FnOnce() + Send) {
+pub fn feed(uart: &Mutex<Uart>, input: impl Read + Send, quit: impl FnOnce() + Send) {
+    feed_until(uart, input, quit, || false)
+}
+
+/// [`feed`] for a UART whose machine can end while input is still queued (a run of a process that starts its machine
+/// again): once `ended()` is true, the byte waiting for room in the receiver is given up and nothing more is delivered,
+/// so this thread no longer polls a UART no guest will read; it returns when the reader ends, as [`feed`] does.
+pub fn feed_until(uart: &Mutex<Uart>, mut input: impl Read + Send, quit: impl FnOnce() + Send, ended: impl Fn() -> bool) {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     use std::sync::mpsc::{TryRecvError, sync_channel};
     let lock = || uart.lock().unwrap_or_else(|e| e.into_inner());
@@ -521,9 +528,14 @@ pub fn feed(uart: &Mutex<Uart>, mut input: impl Read + Send, quit: impl FnOnce()
             }
         });
         loop {
+            if ended() {
+                // The machine is gone: drop what is queued until the reader ends (no lock, no polling).
+                while queued.recv().is_ok() {}
+                return;
+            }
             let byte = match queued.try_recv() {
                 Ok(byte) => byte,
-                Err(ended) => {
+                Err(why) => {
                     // Nothing queued: the FIFO timeout on time, then wait for input (unless it ended).
                     loop {
                         let mut u = lock();
@@ -537,7 +549,7 @@ pub fn feed(uart: &Mutex<Uart>, mut input: impl Read + Send, quit: impl FnOnce()
                             _ => break,
                         }
                     }
-                    if ended == TryRecvError::Disconnected {
+                    if why == TryRecvError::Disconnected {
                         return;
                     }
                     match queued.recv() {
@@ -550,6 +562,9 @@ pub fn feed(uart: &Mutex<Uart>, mut input: impl Read + Send, quit: impl FnOnce()
             loop {
                 if quitting.load(SeqCst) {
                     return;
+                }
+                if ended() {
+                    break; // the outer loop drains the rest
                 }
                 let mut u = lock();
                 let now = Instant::now();
@@ -924,5 +939,35 @@ mod tests {
             assert!(fed.is_finished());
         });
         drop(writer);
+    }
+
+    /// A machine that ended with input still queued (a guest reset while the receiver is full): the feeder gives the
+    /// waiting byte up instead of polling a UART nobody reads, takes no more, and returns when the reader ends.
+    #[test]
+    fn feeding_stops_when_the_machine_ended() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let u = Mutex::new(Uart::new()); // no FIFO: one byte fits
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let ended = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let fed = s.spawn(|| feed_until(&u, reader, || panic!("no Ctrl-A x"), || ended.load(SeqCst)));
+            writer.write_all(b"abc").unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            assert_eq!(u.lock().unwrap().rbr, b'a'); // `b` waits for room, `c` is queued
+            ended.store(true, SeqCst);
+            std::thread::sleep(Duration::from_millis(20));
+            // The guest's side would now have room, but nothing more is delivered.
+            assert_eq!(u.lock().unwrap().read_at(0, Instant::now()), b'a');
+            writer.write_all(b"d").unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            assert_eq!(u.lock().unwrap().lsr & LSR_DR, 0);
+            assert!(!fed.is_finished()); // the reader still reads
+            drop(writer); // the reader ends (the next run attached): the feeder returns
+            let t = Instant::now();
+            while !fed.is_finished() && t.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(fed.is_finished());
+        });
     }
 }

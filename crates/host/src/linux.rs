@@ -1163,13 +1163,35 @@ pub struct Prepared {
 /// started ends at once.
 #[derive(Clone)]
 pub struct Canceller(Arc<AtomicBool>);
+/// A run of this process was asked to stop ([`Canceller::cancel`]: the control API's `quit`, Ctrl-A x, a signal), as
+/// opposed to ending by itself. For a process's command-line entry ([`Canceller::asked`]).
+static ASKED: AtomicBool = AtomicBool::new(false);
+/// The run the signals cancel ([`Canceller::on_signals`]): the latest call's.
+static TARGET: Mutex<Option<Canceller>> = Mutex::new(None);
 impl Canceller {
+    /// Cancels the run. In a process that starts its machine again ([`Canceller::on_signals`] called for each run), a
+    /// cancel that reaches an earlier run's handle (a `quit` or Ctrl-A x taken while that run was ending) cancels the
+    /// latest run too: the request was to end the process's machine, whichever run it is in.
     pub fn cancel(&self) {
+        ASKED.store(true, SeqCst);
         owners::cancel_owners(&self.0);
+        let latest = TARGET.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(latest) = latest.filter(|l| !Arc::ptr_eq(&l.0, &self.0)) {
+            owners::cancel_owners(&latest.0);
+        }
+    }
+    /// Whether any run of this process was asked to stop ([`Canceller::cancel`]); a run that ends by itself (a power-off,
+    /// a reset, a stop) does not set it. The `natemu` CLI asks before it starts its machine again after a guest reset.
+    pub fn asked() -> bool {
+        ASKED.load(SeqCst)
     }
     /// Whether the run was cancelled (by any holder of this handle or a peer's failure).
     pub fn cancelled(&self) -> bool {
         self.0.load(SeqCst)
+    }
+    /// Makes this run the one the signals and a cancel of an earlier run reach; whether there was one before.
+    fn become_target(&self) -> bool {
+        TARGET.lock().unwrap_or_else(|e| e.into_inner()).replace(self.clone()).is_some()
     }
     /// A canceller no run watches (tests).
     #[cfg(test)]
@@ -1179,12 +1201,10 @@ impl Canceller {
     /// SIGINT and SIGTERM cancel this run from now on (a second one exits the process at once with 130): the handler
     /// only sets a flag, a detached thread acts on it (`cancel` in the performance log). For a process's command-line
     /// entry (the `natemu` stub, the test driver's `boot-linux`). Once per run: a process that starts its machine again
-    /// (a guest reset) calls it for each run, and the signals then cancel the latest one; a signal that came between
-    /// two runs cancels the next at this call.
+    /// (a guest reset) calls it for each run, and the signals then cancel the latest one; a signal or another request
+    /// to stop ([`Canceller::asked`]) that came before this call cancels this run at once.
     pub fn on_signals(self) {
         static INTERRUPTED: AtomicBool = AtomicBool::new(false);
-        /// The run the signals cancel: the latest call's.
-        static TARGET: Mutex<Option<Canceller>> = Mutex::new(None);
         extern "C" fn interrupted(_: i32) {
             unsafe extern "C" {
                 fn _exit(status: i32) -> !;
@@ -1200,10 +1220,10 @@ impl Canceller {
         const SIGINT: i32 = 2;
         const SIGTERM: i32 = 15;
         let target = || TARGET.lock().unwrap_or_else(|e| e.into_inner());
-        if target().replace(self.clone()).is_some() {
+        if self.become_target() {
             // A later run: the handlers and the thread are there. It cancels whichever run is the target when it wakes;
             // if it already woke, this run is cancelled here.
-            if INTERRUPTED.load(SeqCst) {
+            if INTERRUPTED.load(SeqCst) || Canceller::asked() {
                 self.cancel();
             }
             return;
@@ -1320,7 +1340,9 @@ impl Prepared {
         {
             let (uart, busy, cancel) = (self.uart.clone(), self.irqs.busy(), self.canceller());
             std::thread::spawn(move || {
-                uart::feed(&uart, input, || cancel.cancel());
+                // (`cancelled`: every run's end sets it, so the feeding stops with the machine.)
+                let ended = cancel.clone();
+                uart::feed_until(&uart, input, || cancel.cancel(), move || ended.cancelled());
                 drop(busy);
             });
         }
@@ -1704,6 +1726,20 @@ impl Prepared {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A process that starts its machine again: a cancel that reaches an earlier run's handle (a `quit` taken while
+    /// that run was ending) cancels the latest run and is remembered as a request to stop; a run's own end is not.
+    #[test]
+    fn a_cancel_of_an_earlier_run_reaches_the_latest() {
+        let (first, second) = (Canceller::detached(), Canceller::detached());
+        assert!(!first.become_target());
+        owners::cancel_owners(&first.0); // the first run ended by itself (a reset): nobody asked
+        assert!(first.cancelled() && !Canceller::asked());
+        assert!(second.become_target());
+        assert!(!second.cancelled());
+        first.cancel();
+        assert!(second.cancelled() && Canceller::asked());
+    }
     use natemu_abi::lapic::{RESET, SVR_ENABLE};
 
     #[test]

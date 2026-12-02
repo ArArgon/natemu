@@ -141,7 +141,7 @@ fn legacy(cli: &Cli) -> Fields {
         .map(|path| natemu::linux::DiskSpec {
             id: "disk0".into(),
             path: path.clone(),
-            transport: cli.virtio_transport.disk,
+            transport: cli.virtio_transport.transports.disk,
             readonly: false,
             backing: None,
             snapshot: false,
@@ -151,7 +151,7 @@ fn legacy(cli: &Cli) -> Fields {
     boot.net_options = net_options;
     boot.pool = cli.pool;
     boot.check_reuse = cli.check_reuse;
-    boot.transports = cli.virtio_transport;
+    boot.transports = cli.virtio_transport.transports;
     boot.initrd = cli.initrd.as_ref().map(|_| vec![8]);
     boot.cmdline = cli.cmdline.clone().unwrap_or_default();
     boot.ram = cli.ram.unwrap_or(boot.ram);
@@ -1695,6 +1695,18 @@ fn uefi_boot_defaults_to_pci() {
         uefi(&["--set", "machine.transport.rng=mmio"]).unwrap().transports,
         Transports { rng: Mmio, ..all(Pci) }
     );
+    // A spec that names some kinds leaves the others to the UEFI default (review: `disk=pci` put the NIC on mmio).
+    assert_eq!(uefi(&["--virtio-transport", "disk=pci", "--net", "--disk", "d.raw"]).unwrap().transports, all(Pci));
+    assert_eq!(
+        uefi(&["--virtio-transport", "rng=mmio,disk=pci"]).unwrap().transports,
+        Transports { rng: Mmio, ..all(Pci) }
+    );
+    assert_eq!(
+        uefi(&["--set", "machine.transport=nic=mmio"]).unwrap().transports,
+        Transports { net: Mmio, ..all(Pci) }
+    );
+    // A kernel boot's partial spec is as before: the others on mmio.
+    assert_eq!(load_old(&["--virtio-transport", "disk=pci"]).unwrap().transports, Transports { disk: Pci, ..all(Mmio) });
     let e = err(uefi(&["--virtio-transport", "mmio", "--disk", "d.raw"]));
     assert!(e.contains("a UEFI boot finds virtio devices on PCI only") && e.contains("the disk is on mmio"), "{e}");
     let e = err(uefi(&["--set", "machine.transport.rng=mmio", "--rng"]));
