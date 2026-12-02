@@ -6,9 +6,17 @@
 //! read returns the selected item's next byte and advances (OVMF reads with `IoReadFifo8`, REP INSB). A read past an
 //! item's end, and every read of a selector no item has, returns 0: every selector is claimed, so natemu's unassigned
 //! all-ones never reaches the firmware (the stock build's `QemuKernelLoaderFsDxe` reads the kernel, initrd and
-//! command-line size items and would take all-ones as 4 GiB blobs). No DMA (the feature word leaves bit 1 clear, so
-//! OVMF never touches 514H) and no writes: a data write, and a selector write of another width, is accepted and
-//! ignored (as QEMU has done since 2.4 for data writes); a read of the selector port returns 0.
+//! command-line size items and would take all-ones as 4 GiB blobs). A selector names an item by its arch bit (8000H)
+//! and low 14 bits; the write bit (4000H) is ignored for the lookup. No DMA (the feature word leaves bit 1 clear, so
+//! OVMF never touches 514H) and no writes: a data write is accepted and ignored (as QEMU has done since 2.4).
+//!
+//! **Other widths**, as QEMU 11.1.2's x86 ports behave (its `hw/nvram/fw_cfg.c` and memory dispatch, read for
+//! behaviour only; the spec leaves them open): the two ports are one region, so a byte read of 510H is a data read
+//! (it advances), and a 16-bit read of 510H returns 0 without advancing (QEMU rejects it). A 16- or 32-bit read of
+//! 511H is unaligned: QEMU makes it a byte read of 511H (which advances) and reads the rest from the unassigned ports
+//! above (all-ones), as natemu's port bus does (`Devices::port`). A 16-bit write at 510H selects; other writes do
+//! nothing. One difference: a 32-bit read of 510H returns 0 on QEMU, but here it spans 512H, so it is made byte by
+//! byte (two data bytes, then all-ones); OVMF never makes it.
 //!
 //! **Items.** 0000H the signature "QEMU"; 0001H the feature word, 1 (traditional interface only); 0005H the boot CPU
 //! count and 000FH the maximum CPU count, both 16-bit little-endian (OVMF's `PlatformMaxCpuCountInitialization` reads
@@ -47,8 +55,10 @@ pub const NB_CPUS: u16 = 0x0005;
 pub const MAX_CPUS: u16 = 0x000f;
 pub const FILE_DIR: u16 = 0x0019;
 pub const FILE_FIRST: u16 = 0x0020;
-/// Selectors from here on carry QEMU's write bit (4000H); files stay below it.
-const FILE_END: u16 = 0x4000;
+/// QEMU's write bit in a selector: not part of the item's name.
+const WRITE_BIT: u16 = 0x4000;
+/// Selectors from here on carry the write bit; files stay below it.
+const FILE_END: u16 = WRITE_BIT;
 /// The feature word: bit 0, the traditional interface; bit 1 (DMA) clear.
 const FEATURES: u32 = 1;
 /// A directory entry's name field, NUL included.
@@ -179,14 +189,15 @@ struct Port {
 
 impl Device for Port {
     fn read(&mut self, _vcpu: usize, offset: u64, size: u64) -> Option<u64> {
-        if offset != 1 {
+        // A byte read of either port is a data read; the one wider read inside the range (16 bits at 510H) is
+        // rejected by QEMU and reads 0. A wider read at 511H crosses 512H and reaches here byte by byte.
+        if size != 1 {
+            debug_assert_eq!((offset, size), (0, 2));
             return Some(0);
         }
-        // Inside the range a read at 511H is one byte; a wider one crosses 512H and reaches here byte by byte.
-        debug_assert_eq!(size, 1);
         let byte = self
             .items
-            .get(&self.selected)
+            .get(&(self.selected & !WRITE_BIT))
             .and_then(|item| item.get(self.offset))
             .copied()
             .unwrap_or(0);
@@ -249,7 +260,8 @@ mod tests {
     fn unknown_selectors_read_zero() {
         let devices = board(FwCfg::new(1));
         for item in [
-            0x0002, 0x0003, 0x0008, 0x000b, 0x0014, 0x0017, 0x0020, 0x3fff, 0x8000, 0xffff,
+            0x0002, 0x0003, 0x0008, 0x000b, 0x0014, 0x0017, 0x0020, 0x3fff, 0x8000, 0x8019, 0xc000,
+            0xffff,
         ] {
             select(&devices, item);
             assert_eq!(read(&devices, 8), [0; 8], "{item:#x}");
@@ -294,23 +306,50 @@ mod tests {
         assert_eq!(read(&devices, 8), [0; 8]);
     }
 
-    /// Port widths: the selector port reads 0; data writes and byte selector writes change nothing; a wider data read
-    /// is made byte by byte, its 512H byte unassigned.
+    /// The write bit (4000H) is not part of an item's name: 4000H reads the signature, 4019H the directory.
+    #[test]
+    fn write_bit_ignored_for_lookup() {
+        let mut fw = FwCfg::new(1);
+        fw.add_file("opt/x", vec![7]).unwrap();
+        let devices = board(fw);
+        select(&devices, 0x4000);
+        assert_eq!(read(&devices, 4), b"QEMU");
+        select(&devices, 0x4000 | FILE_DIR);
+        assert_eq!(read(&devices, 4), [0, 0, 0, 1]);
+        select(&devices, 0x4020);
+        assert_eq!(read(&devices, 2), [7, 0]);
+        // Data writes stay inert.
+        assert_eq!(devices.port(0, DATA, 1, Some(0x55)), Ok(0));
+        select(&devices, 0x4020);
+        assert_eq!(read(&devices, 1), [7]);
+    }
+
+    /// Port widths as QEMU's: a byte read of 510H is a data read; a 16-bit read of 510H reads 0 and does not advance;
+    /// a 16-bit read of 511H is a data byte, then unassigned 512H; data writes and byte selector writes change
+    /// nothing.
     #[test]
     fn other_accesses() {
         let devices = board(FwCfg::new(1));
         select(&devices, SIGNATURE);
-        assert_eq!(devices.port(0, SELECTOR, 2, None), Ok(0));
-        assert_eq!(devices.port(0, SELECTOR, 1, None), Ok(0));
+        assert_eq!(
+            devices.port(0, SELECTOR, 2, None),
+            Ok(0),
+            "rejected, no advance"
+        );
+        assert_eq!(
+            devices.port(0, SELECTOR, 1, None),
+            Ok(u64::from(b'Q')),
+            "a data read"
+        );
         assert_eq!(devices.port(0, DATA, 1, Some(0x55)), Ok(0));
         assert_eq!(devices.port(0, SELECTOR, 1, Some(0x19)), Ok(0));
-        assert_eq!(read(&devices, 1), b"Q");
+        assert_eq!(read(&devices, 1), b"E");
         assert_eq!(
             devices.port(0, DATA, 2, None),
-            Ok(0xff45),
-            "'E' then unassigned 512H"
+            Ok(0xff4d),
+            "'M' then unassigned 512H"
         );
-        assert_eq!(read(&devices, 2), b"MU");
+        assert_eq!(read(&devices, 2), b"U\0");
     }
 
     fn entries(map: &[u8]) -> Vec<(u64, u64, u32)> {
@@ -344,13 +383,14 @@ mod tests {
     }
 
     /// OVMF's low-memory scan (`PlatformGetLowMemoryCB`: RAM entries extending a running total from 0) finds all of low
-    /// RAM, and its first non-address (`PlatformGetFirstNonAddressCB`) is the top of RAM.
+    /// RAM, and its first non-address (`PlatformGetFirstNonAddressCB`, starting from 4 GiB as `PlatformGetFirstNonAddress`
+    /// sets it) is 4 GiB, plus the high RAM.
     #[test]
     fn e820_as_ovmf_scans_it() {
         for (low, high) in [(256 << 20, 0), (2 * GIB, 0), (3 * GIB, 0), (3 * GIB, GIB)] {
             let map = entries(&e820(low, high));
             let mut low_memory = 0;
-            let mut first_non = 0;
+            let mut first_non = 4 * GIB;
             for &(base, len, kind) in &map {
                 assert_eq!(kind, 1);
                 if base == low_memory {
@@ -359,7 +399,7 @@ mod tests {
                 first_non = first_non.max(base + len);
             }
             assert_eq!(low_memory, low);
-            assert_eq!(first_non, if high > 0 { 4 * GIB + high } else { low });
+            assert_eq!(first_non, 4 * GIB + high);
         }
     }
 }
