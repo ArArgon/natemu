@@ -311,6 +311,7 @@ def kickstart() -> str:
         'keyboard us',
         'timezone UTC --utc',
         f'rootpw --plaintext {ROOT_PASSWORD}',
+        'network --hostname=s5a',
         'firstboot --disable',
         'skipx',
         '%include /tmp/s5a-disk.ks',
@@ -433,6 +434,9 @@ def install(args, d, ovmf, iso, target, seed, work) -> dict:
 
 
 SHELL_RE = r'Shell> |UEFI Interactive Shell'
+# The installed system's getty on COM1 ("s5a login: "). Its kernel boots `quiet` (Debian's default), so there may be no
+# "Linux version" line before it; the hostname is the one the answers set, so the installer's own screens never match.
+LOGIN_RE = r'\bs5a(?:\.\S+)? login: '
 BOOT_LINE = r'BdsDxe: (?:loading|starting|failed)[^\n]*'
 
 
@@ -446,8 +450,7 @@ def fresh_boot(args, d, ovmf, target, work, esp: list) -> dict:
         while time.time() < end and s.p.poll() is None:
             s.pump(1.0)
             t = s.text()
-            k = re.search(fb.KERNEL_RE, t)
-            if k and re.search(fb.LOGIN_RE, t[k.end():]): got = 'login'; break
+            if re.search(LOGIN_RE, t): got = 'login'; break
             if re.search(r'Shell> ', t): got = 'shell'; break
         out['reached'] = got or ('exited' if s.p.poll() is not None else 'cap')
         out['seconds'] = round(time.time() - t0)
@@ -463,9 +466,7 @@ def fresh_boot(args, d, ovmf, target, work, esp: list) -> dict:
                 end = time.time() + args.boot_cap
                 while time.time() < end and s.p.poll() is None:
                     s.pump(1.0)
-                    t = s.text()[k0:]
-                    k = re.search(fb.KERNEL_RE, t)
-                    if k and re.search(fb.LOGIN_RE, t[k.end():]): out['shell_launch'] = 'login'; break
+                    if re.search(LOGIN_RE, s.text()[k0:]): out['shell_launch'] = 'login'; break
                 else: out['shell_launch'] = 'no login prompt'
                 out.setdefault('shell_launch', 'no login prompt')
     finally:
