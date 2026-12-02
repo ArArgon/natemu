@@ -59,7 +59,7 @@ RAM_MB = 2048
 
 def qemu_command(a, fw, disk, serial, n, debug=None):
     dbg = ['-debugcon', f'file:{debug}', '-global', 'isa-debugcon.iobase=0x402'] if debug else []
-    return [a.qemu, *dbg, '-nodefaults', '-machine', 'pc,hpet=off,i8042=off,vmport=off', '-accel', 'tcg,thread=multi', '-cpu', boot.QCPU,
+    return [a.qemu, *dbg, '-nodefaults', '-machine', f'pc,hpet=off,i8042={"on" if getattr(a, "qemu_i8042", False) else "off"},vmport=off', '-accel', 'tcg,thread=multi', '-cpu', boot.QCPU,
             '-m', str(a.ram), '-smp', str(n), '-bios', str(fw),
             '-drive', f'file={disk},format=raw,if=none,id=d,cache=writeback,aio=threads', '-device', 'virtio-blk-pci,drive=d',
             '-display', 'none', '-monitor', 'none', '-serial', f'file:{serial}', '-no-reboot']
@@ -223,6 +223,7 @@ def main():
     ap.add_argument('--runtime')
     ap.add_argument('--natemu-set', action='append', default=[], metavar='KEY=VALUE')
     ap.add_argument('--debug-log', action='store_true', help="OVMF's debug console on, each line stamped as it arrives (attribution only)")
+    ap.add_argument('--qemu-i8042', action='store_true', help="QEMU's machine with its 8042 (PS/2 keyboard), as natemu's board has one")
     ap.add_argument('--until', default=GUEST_LAST, choices=[e for e, _ in EVENTS], help='the console event that ends a boot')
     a = ap.parse_args()
     if a.emu not in ('natemu', 'qemu'): ap.error('--emu natemu|qemu')

@@ -1006,6 +1006,18 @@ argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "natemu",
         "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1", "--phases", "cold", "--cap", "300", "--fexc", "{fexc}", "--natemu", "{natemu}",
         "--runtime", "{runtime}", "--debug-log", "--until", "kernel"]
 
+# -i8042-qemu: the control with QEMU's 8042 (natemu's board has a PS/2 keyboard, fw-boot-qemu's machine none); -nops2-natemu:
+# natemu without its 8042 (machine.ps2 = false), as fw-boot-qemu's machine.
+[suite.cases.fw-boot-debuglog-i8042-qemu]
+argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "qemu", "--firmware", "{ovmf}/OVMF.fd",
+        "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1", "--cap", "300", "--qemu", "{qemu_system}", "--debug-log", "--until", "kernel",
+        "--qemu-i8042"]
+
+[suite.cases.fw-boot-debuglog-nops2-natemu]
+argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "natemu", "--firmware", "{ovmf}/OVMF.fd",
+        "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1", "--phases", "cold", "--cap", "300", "--fexc", "{fexc}", "--natemu", "{natemu}",
+        "--runtime", "{runtime}", "--debug-log", "--until", "kernel", "--natemu-set", "machine.ps2=false"]
+
 [suite.cases.fw-boot-debuglog-24mhz-natemu]
 argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "natemu", "--firmware", "{ovmf_24mhz}/OVMF.fd",
         "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1", "--phases", "cold", "--cap", "300", "--fexc", "{fexc}", "--natemu", "{natemu}",
