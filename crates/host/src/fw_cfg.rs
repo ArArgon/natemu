@@ -20,6 +20,10 @@
 //! - [`FwCfg::new`]`(cpus)`: the device with its fixed items.
 //! - [`FwCfg::add_file`]`(name, bytes)`: a named file (at most 55 bytes of name, unique); returns its selector.
 //! - [`e820`]`(low_end, high)`: the bytes of `etc/e820` in QEMU's shape (below).
+//! - [`FwCfg::add_acpi`]`(&Tables)`: the ACPI tables of a firmware boot ([`crate::boot::acpi::build_firmware`]) as
+//!   `etc/acpi/tables`, `etc/acpi/rsdp` and the loader script `etc/table-loader` ([`crate::boot::table_loader`]).
+//! - [`FwCfg::add_smbios`]`(&Smbios)`: the SMBIOS tables of a firmware boot ([`crate::boot::smbios::for_firmware`]) as
+//!   `etc/smbios/smbios-tables` and `etc/smbios/smbios-anchor`.
 //! - [`FwCfg::install`]`(self, &mut Devices)`: registers ports 510H-511H.
 //!
 //! **`etc/e820`** is QEMU's map, not the kernel boot's ([`crate::boot::Layout::e820`]): one RAM entry `[0, low_end)`
@@ -95,6 +99,28 @@ impl FwCfg {
         self.items.insert(select, bytes);
         self.files.push((name.to_owned(), select));
         Ok(select)
+    }
+
+    /// Adds the ACPI tables `t` (built by [`crate::boot::acpi::build_firmware`]) as QEMU's table loader serves them:
+    /// `etc/acpi/tables`, `etc/acpi/rsdp` and `etc/table-loader` ([`crate::boot::table_loader`]).
+    pub fn add_acpi(&mut self, t: &crate::boot::acpi::Tables) -> crate::Result<()> {
+        use crate::boot::table_loader as tl;
+        let files = tl::files(t)?;
+        self.add_file(tl::TABLES, files.tables)?;
+        self.add_file(tl::RSDP, files.rsdp)?;
+        self.add_file(tl::LOADER, files.loader)?;
+        Ok(())
+    }
+
+    /// Adds the SMBIOS tables `s` (built by [`crate::boot::smbios::for_firmware`]): `etc/smbios/smbios-tables`, the
+    /// structure table, and `etc/smbios/smbios-anchor`, its 24-byte SMBIOS 3.0 entry point. OVMF's
+    /// `DetectSmbiosVersion` accepts the pair when the anchor is `_SM3_`, version 3 and its maximum size the table's
+    /// size; `SmbiosPlatformDxe` then installs each structure with its handle, adding its own type 0 when the table has
+    /// none.
+    pub fn add_smbios(&mut self, s: &crate::boot::smbios::Smbios) -> crate::Result<()> {
+        self.add_file("etc/smbios/smbios-tables", s.table.clone())?;
+        self.add_file("etc/smbios/smbios-anchor", s.entry.to_vec())?;
+        Ok(())
     }
 
     /// The file directory (item 0019H) of the files added so far.

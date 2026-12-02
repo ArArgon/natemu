@@ -430,6 +430,20 @@ fn write_type11_oem_strings(w: &mut Writer, handle: &mut u16, oem_strings: &[&st
 /// CPU profile's CPUID leaf 1 EAX and EDX as the boot processor reads them at its start (`natemu_abi::cpu::cpuid` with the
 /// virtual firmware's MSRs, `cpu::reset_msrs`: the local APIC enabled; CR4 and XCR0 at their start values).
 pub fn for_board(vcpus: usize, layout: Layout, acpi: &super::acpi::Tables) -> Smbios {
+    build(&board_input(vcpus, layout), acpi.end().next_multiple_of(16))
+}
+
+/// The tables of a firmware boot (OVMF plan P6), served through fw_cfg (`etc/smbios/smbios-tables` and
+/// `etc/smbios/smbios-anchor`, [`crate::fw_cfg::FwCfg::add_smbios`]): those of [`for_board`] without type 0, since the
+/// firmware describes itself (OVMF's `SmbiosPlatformDxe` adds its own BIOS information, vendor and version
+/// from its build, when the table has none), and with handles from 1 as always. The entry point's table address is 0: OVMF reads only its anchor string,
+/// version and maximum size (`DetectSmbiosVersion`) and publishes its own entry point.
+pub fn for_firmware(vcpus: usize, layout: Layout) -> Smbios {
+    build_with(&board_input(vcpus, layout), 0, false)
+}
+
+/// [`for_board`]'s input: type 4's processor ID as the boot processor reads it at its start.
+fn board_input(vcpus: usize, layout: Layout) -> SmbiosInput {
     use natemu_abi::cpu;
     let msrs = cpu::reset_msrs(true);
     let d = cpu::Dynamic {
@@ -441,19 +455,23 @@ pub fn for_board(vcpus: usize, layout: Layout, acpi: &super::acpi::Tables) -> Sm
         xcr0: natemu_abi::cpu_profile::XCR0_RESET,
     };
     let [eax, _, _, edx] = cpu::cpuid(1, 0, &d);
-    let input = SmbiosInput { vcpus, cpuid_1: (eax, edx), layout, version: env!("CARGO_PKG_VERSION") };
-    build(&input, acpi.end().next_multiple_of(16))
+    SmbiosInput { vcpus, cpuid_1: (eax, edx), layout, version: env!("CARGO_PKG_VERSION") }
 }
 
 /// The SMBIOS 3.0 structure table for `input`, to lie at guest-physical `table_at`, and its entry point (DSP0134 5.2.2:
 /// anchor `_SM3_`, length 18H, version 3.0.0, entry point revision 1, the table's maximum size and address, checksummed
 /// to zero).
 pub fn build(input: &SmbiosInput, table_at: u64) -> Smbios {
+    build_with(input, table_at, true)
+}
+
+/// [`build`], with type 0 (BIOS information) only if `bios`.
+fn build_with(input: &SmbiosInput, table_at: u64, bios: bool) -> Smbios {
     let mut w = Writer(Vec::new());
     let mut handle = 0u16;
     let ram = input.layout.low_end + input.layout.high;
 
-    {
+    if bios {
         handle += 1;
         let bios_version = format!("natemu {}", input.version);
         let mut next = 1u8;
@@ -736,6 +754,48 @@ mod tests {
         }
         assert_eq!(o, table.len());
         out
+    }
+
+    /// Firmware boots: the board's table without type 0, as OVMF's `DetectSmbiosVersion` accepts it (a 24-byte anchor
+    /// `_SM3_`, version 3, its maximum size the table's size) and `SmbiosPlatformDxe` walks it (structures up to type
+    /// 127, distinct handles); every other structure as in the kernel boot's table.
+    #[test]
+    fn firmware_tables_leave_type_0_to_the_firmware() {
+        for (vcpus, ram) in [(1, 256 << 20), (4, 3 << 30), (8, 6 << 30)] {
+            let layout = input(vcpus, ram).layout;
+            let s = for_firmware(vcpus, layout);
+            let e = &s.entry;
+            assert_eq!((e.len(), &e[0..5], e[7]), (24, &b"_SM3_"[..], 3));
+            assert_eq!(u32_at(e, 12) as usize, s.table.len());
+            assert_eq!(e.iter().fold(0u8, |a, &b| a.wrapping_add(b)), 0);
+            let fw = parse(&s.table);
+            assert!(fw.iter().all(|t| t.kind != BIOS_INFORMATION));
+            assert_eq!(fw.last().unwrap().kind, END_OF_TABLE);
+            let handles: std::collections::BTreeSet<u16> = fw.iter().map(|t| u16_at(&t.formatted, 2)).collect();
+            assert_eq!(handles.len(), fw.len());
+            let kernel = parse(&build(&board_input(vcpus, layout), AT).table);
+            assert_eq!(kernel[0].kind, BIOS_INFORMATION);
+            assert_eq!(kernel.len(), fw.len() + 1);
+            // Handles move down by one; types 17 and 19 name the memory array (type 16) by its handle.
+            let array = |t: &[Structure]| {
+                u16_at(&t.iter().find(|x| x.kind == PHYSICAL_MEMORY_ARRAY).unwrap().formatted, 2)
+            };
+            let (ka, fa) = (array(&kernel), array(&fw));
+            for (k, f) in kernel[1..].iter().zip(&fw) {
+                let (mut kf, mut ff) = (k.formatted.clone(), f.formatted.clone());
+                let at = match k.kind {
+                    MEMORY_DEVICE => Some(4),
+                    MEMORY_ARRAY_MAPPED_ADDRESS => Some(12),
+                    _ => None,
+                };
+                if let Some(at) = at {
+                    assert_eq!((u16_at(&kf, at), u16_at(&ff, at)), (ka, fa));
+                    kf[at..at + 2].fill(0);
+                    ff[at..at + 2].fill(0);
+                }
+                assert_eq!((k.kind, &kf[4..], &k.strings), (f.kind, &ff[4..], &f.strings));
+            }
+        }
     }
 
     #[test]

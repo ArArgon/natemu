@@ -21,6 +21,7 @@ pub mod acpi;
 pub mod firmware;
 pub mod multiboot;
 pub mod smbios;
+pub mod table_loader;
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
