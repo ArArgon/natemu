@@ -59,6 +59,8 @@ const VENDOR: u16 = 0x1af4;
 const DEVICE_BASE: u16 = 0x1040;
 /// Revision 1: a modern (non-transitional) device (virtio 1.2 4.1.2.1).
 const REVISION: u8 = 1;
+/// A firmware boot's Subsystem Device IDs start here ([`Virtio::pci_firmware`]; virtio 1.2 4.1.2.1: 40H or higher).
+const SUBSYSTEM_BASE: u16 = 0x40;
 /// BAR0's size and layout, each structure at natemu's choice of a 4 KiB-aligned offset (virtio 1.2 4.1.4; PCI 3.0
 /// 6.8.2 for the table and PBA).
 const BAR_LEN: u64 = 0x8000;
@@ -294,8 +296,28 @@ impl Virtio {
             }),
         )
     }
+    /// [`Self::pci`] for a firmware boot (UEFI plan P-B): the same function with the PCI Subsystem Device ID
+    /// [`SUBSYSTEM_BASE`] + the virtio device ID instead of the bare device ID. virtio 1.2 4.1.2.1 says a
+    /// non-transitional device SHOULD have a Subsystem Device ID of 40H or higher, and OVMF's Virtio10 driver binds
+    /// only such functions (`Virtio10BindingSupported`); Linux does not read the field. Kernel boots keep the old value
+    /// (a recorded deviation from that SHOULD), so what their guests see is unchanged.
+    pub fn pci_firmware(self: &Arc<Self>, slot: u8) -> Arc<dyn bus::Function> {
+        let irqs = self.irqs.clone();
+        let id = self.profile.device_id() as u16;
+        self.pci_as(
+            slot,
+            Arc::new(move |address, data| {
+                irqs.msi(address, data);
+            }),
+            SUBSYSTEM_BASE + id,
+        )
+    }
     /// [`Self::pci`], sending MSI-X messages through `deliver`.
     pub(super) fn pci_with(self: &Arc<Self>, slot: u8, deliver: Deliver) -> Arc<PciFunction> {
+        self.pci_as(slot, deliver, self.profile.device_id() as u16)
+    }
+    /// [`Self::pci_with`] with the PCI Subsystem Device ID `subsystem`.
+    fn pci_as(self: &Arc<Self>, slot: u8, deliver: Deliver, subsystem: u16) -> Arc<PciFunction> {
         let id = self.profile.device_id() as u16;
         // One vector per queue and one for configuration changes.
         let vectors = self.profile.queue_count() as u16 + 1;
@@ -320,7 +342,7 @@ impl Virtio {
             None,
             PciHeaderType::Device,
             VENDOR,
-            id, // subsystem ID = virtio device ID (virtio 1.2 4.1.2.1)
+            subsystem, // kernel boots: the virtio device ID; firmware boots: 40H + it (`pci_firmware`)
             Some(msix.clone()),
         );
         // BAR0: 32-bit, non-prefetchable memory (PCI 3.0 6.2.5.1), where a firmware would put it.

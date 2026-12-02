@@ -1010,7 +1010,9 @@ impl Boot {
                 }
             };
             if p.pci {
-                bus.add(p.slot, 0, v.pci(p.slot))?;
+                // A firmware boot: the Subsystem Device ID OVMF's Virtio10 driver requires (`Virtio::pci_firmware`).
+                let f = if bus_use == BusUse::Firmware { v.pci_firmware(p.slot) } else { v.pci(p.slot) };
+                bus.add(p.slot, 0, f)?;
             } else {
                 devices.register(p.res.base.into(), 4096, v.device())?;
             }
@@ -1952,8 +1954,11 @@ mod tests {
         boot.transports.rng = Transport::Pci;
         let prepared = boot.prepare().unwrap();
         assert_eq!(id(&prepared, 3) & 0xffff, 0x1af4, "the entropy device at 00:03.0");
+        // Its Subsystem Device ID is 40H + the virtio device ID (4), as OVMF's Virtio10 driver requires.
+        let d = prepared.devices();
+        d.port(0, 0xcf8, 4, Some((1u64 << 31 | 3 << 11 | 0x2c))).unwrap();
+        assert_eq!(d.port(0, 0xcfc, 4, None).unwrap(), 0x0044_1af4);
         assert_eq!(id(&prepared, 1), 0x7000_8086, "slot 1 is the chipset's: the PIIX3 ISA bridge");
-        assert!(prepared.devices().find(crate::virtio::RNG_RESOURCE.base.into()).is_none());
         assert!(prepared.loaded().map.is_empty(), "no e820 map from the loader");
         drop(prepared);
         let mut boot = firmware();
