@@ -3,6 +3,8 @@
     {ovmf}   the framework's `ovmf` input (tests/boot/built_inputs.py: OVMF.fd and the rest, with provenance.json), prepared
              before the run starts like every other input a case names
 
+    {ovmf_24mhz}  the framework's `ovmf-24mhz` input (the same image with PcdFSBClock=24000000, natemu's APIC rate)
+
 so `fw-boot-qemu` and `fw-boot-natemu` boot the same stock OVMF image the boot family's `ovmf` suite builds. The bench harness's
 own placeholders ({io5_inputs}: the Debian cloud image's disk.raw, {qemu_system}, {natemu}, ...) work unchanged. Loaded by testkit
 into its own process (testkit.family.harness_for), never run."""
@@ -36,6 +38,7 @@ class FwBoot(Bench):
         reqs = super().requirements(fam, suite, variant)
         for spec in suite.extra.get('cases', {}).values():
             if _uses(spec, 'ovmf'): reqs.append(Requirement(_built_inputs().KIND, 'ovmf'))
+            if _uses(spec, 'ovmf_24mhz'): reqs.append(Requirement(_built_inputs().KIND, 'ovmf-24mhz'))
             for name, placeholders in ARM64.items():
                 if any(_uses(spec, ph) for ph in placeholders): reqs.append(Requirement(_built_inputs().KIND, name))
         return list(dict.fromkeys(reqs))
@@ -51,4 +54,5 @@ class FwBoot(Bench):
         if _uses(spec, 'qemu_arm64'): vals['qemu_arm64'] = bi.qemu_arm64() / 'bin' / 'qemu-system-aarch64'
         if _uses(spec, 'edk2_aarch64'): vals['edk2_aarch64'] = bi.qemu_arm64() / 'share' / 'qemu' / 'edk2-aarch64-code.fd'
         if _uses(spec, 'debian_arm64'): vals['debian_arm64'] = bi.debian_cloud_arm64()
+        if _uses(spec, 'ovmf_24mhz'): vals['ovmf_24mhz'] = bi.ovmf_24mhz()
         return vals

@@ -979,3 +979,35 @@ argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "natemu",
         "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1,4", "--phases", "cold,warm", "--fexc", "{fexc}", "--natemu", "{natemu}",
         "--runtime", "{runtime}"]
 
+# fw-boot-natemu-24mhz: the same with the `ovmf-24mhz` image (PcdFSBClock=24000000: the APIC rate natemu's timer runs at, where
+# the stock image assumes 1 GHz and every EFI timer event runs about 42 times late; OVMF plan U1 and U11).
+[suite.cases.fw-boot-natemu-24mhz]
+argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "natemu", "--firmware", "{ovmf_24mhz}/OVMF.fd",
+        "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1,4", "--phases", "cold,warm", "--fexc", "{fexc}", "--natemu", "{natemu}",
+        "--runtime", "{runtime}"]
+
+# Where a firmware boot's time goes (OVMF plan U11): one boot as fw-boot's, 1 vCPU, to Linux's first line, with OVMF's debug
+# console on and every line of its log stamped on the host as it arrives (fwboot.py --debug-log: NAME.debug.tsv, and in
+# fwboot.jsonl the largest gaps between lines and each DXE driver's time). The debug console costs an exit per byte on both
+# sides, so these times are an attribution, never fw-boot's numbers. -qemu is the control, -24mhz-natemu the ovmf-24mhz image.
+[[suite]]
+name = "fw-boot-debug"
+kind = "bench"
+harness = "fw_boot.py:FwBoot"
+tier = "debug"
+params = { timeout = 1800 }
+
+[suite.cases.fw-boot-debuglog-qemu]
+argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "qemu", "--firmware", "{ovmf}/OVMF.fd",
+        "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1", "--cap", "300", "--qemu", "{qemu_system}", "--debug-log", "--until", "kernel"]
+
+[suite.cases.fw-boot-debuglog-natemu]
+argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "natemu", "--firmware", "{ovmf}/OVMF.fd",
+        "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1", "--phases", "cold", "--cap", "300", "--fexc", "{fexc}", "--natemu", "{natemu}",
+        "--runtime", "{runtime}", "--debug-log", "--until", "kernel"]
+
+[suite.cases.fw-boot-debuglog-24mhz-natemu]
+argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "natemu", "--firmware", "{ovmf_24mhz}/OVMF.fd",
+        "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1", "--phases", "cold", "--cap", "300", "--fexc", "{fexc}", "--natemu", "{natemu}",
+        "--runtime", "{runtime}", "--debug-log", "--until", "kernel"]
+

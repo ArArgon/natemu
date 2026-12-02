@@ -14,7 +14,11 @@ from process start, then SIGINT at the last line. The times, seconds from proces
   kernel     Linux's first line, "Linux version" (earlyprintk on the image's command line puts it on COM1 before the console is up)
   login      the getty's "login: " prompt
 and every other line of EVENTS, as a timeline of where the time goes. The debug console (port 402H) is never on: OVMF's debug log
-is not part of what is timed. COM1 is the only console on both sides (QEMU: -nodefaults, no display; natemu: no display device),
+is not part of what is timed (except with --debug-log, an attribution aid, never in a timed comparison: OVMF's DEBUG log on
+port 402H, natemu's `debug.debugcon` or QEMU's isa-debugcon there, each byte an exit, every line stamped on the host as it
+arrives: DIR/<name>.debug and DIR/<name>.debug.tsv, seconds from process start and the line, polled every 10 ms; the
+record's `debug` the largest gaps between lines and each DXE driver's time from its load to the next one's). --until EVENT
+stops a boot at that EVENT instead of the login prompt (an attribution run that needs only the firmware). COM1 is the only console on both sides (QEMU: -nodefaults, no display; natemu: no display device),
 no network, no entropy device, one virtio-blk disk on PCI. The image's first boot would stop at systemd-firstboot's questions
 ("Please configure your system!"): the four answers run_io5.py gives on the command line are written into /etc/credstore of each boot's
 clone first (seed_first_boot), the same on both sides.
@@ -53,8 +57,9 @@ GUEST_LAST = 'login'
 RAM_MB = 2048
 
 
-def qemu_command(a, fw, disk, serial, n):
-    return [a.qemu, '-nodefaults', '-machine', 'pc,hpet=off,i8042=off,vmport=off', '-accel', 'tcg,thread=multi', '-cpu', boot.QCPU,
+def qemu_command(a, fw, disk, serial, n, debug=None):
+    dbg = ['-debugcon', f'file:{debug}', '-global', 'isa-debugcon.iobase=0x402'] if debug else []
+    return [a.qemu, *dbg, '-nodefaults', '-machine', 'pc,hpet=off,i8042=off,vmport=off', '-accel', 'tcg,thread=multi', '-cpu', boot.QCPU,
             '-m', str(a.ram), '-smp', str(n), '-bios', str(fw),
             '-drive', f'file={disk},format=raw,if=none,id=d,cache=writeback,aio=threads', '-device', 'virtio-blk-pci,drive=d',
             '-display', 'none', '-monitor', 'none', '-serial', f'file:{serial}', '-no-reboot']
@@ -72,10 +77,11 @@ def qemu_arm64_command(a, fw, disk, serial, n):
             '-display', 'none', '-monitor', 'none', '-serial', f'file:{serial}', '-no-reboot']
 
 
-def natemu_command(a, fw, disk, serial, n, cache):
+def natemu_command(a, fw, disk, serial, n, cache, debug=None):
     return [a.natemu, *(['--runtime', a.runtime] if a.runtime else []), '--fexc', a.fexc, '--firmware', str(fw), '--vcpus', str(n),
             '--ram', f'{a.ram}M', '--serial', str(serial), '--disk', str(disk), '--virtio-transport', 'pci',
-            '--compile-cache', str(cache) if cache else 'off', *(w for kv in a.natemu_set for w in ('--set', kv))]
+            '--compile-cache', str(cache) if cache else 'off', *(w for kv in a.natemu_set for w in ('--set', kv)),
+            *(['--set', f'debug.debugcon={debug}'] if debug else [])]
 
 
 def events(text):
@@ -115,6 +121,38 @@ def seed_first_boot(disk, work):
     if not all(k in check for k in CREDENTIALS): raise SystemExit(f'debugfs could not seed /etc/credstore in {disk}: {r.stderr[-300:]} {r.stdout[-300:]}')
 
 
+DRIVER = re.compile(r'Loading (?:driver|PEIM) at 0x[0-9A-Fa-f]+ EntryPoint=0x[0-9A-Fa-f]+ (\S+)')
+
+
+class DebugLog:
+    """The debug console's file read as it grows: each complete line with the host time it was first seen."""
+    def __init__(self, path):
+        self.path, self.pos, self.part, self.lines = path, 0, b'', []
+
+    def poll(self, now):
+        try:
+            with open(self.path, 'rb') as f: f.seek(self.pos); data = f.read()
+        except FileNotFoundError: return
+        self.pos += len(data)
+        *done, self.part = (self.part + data).split(b'\n')
+        for l in done: self.lines.append((now, l.decode(errors='replace').rstrip('\r')))
+
+    def write(self, out):
+        out.write_text(''.join(f'{t:.3f}\t{l}\n' for t, l in self.lines))
+
+    def summary(self, top=30):
+        """The `top` largest gaps between consecutive lines (the line before it is what ran) and each driver's time from its
+        load to the next load."""
+        L = self.lines
+        gaps = sorted(((L[i + 1][0] - L[i][0], L[i][0], L[i][1], L[i + 1][1]) for i in range(len(L) - 1)), reverse=True)[:top]
+        loads = [(t, m.group(1)) for t, l in L if (m := DRIVER.search(l))]
+        drivers = sorted(((loads[i + 1][0] - loads[i][0], loads[i][1], loads[i][0]) for i in range(len(loads) - 1)), reverse=True)[:top]
+        return dict(lines=len(L), first=L[0][0] if L else None, last=L[-1][0] if L else None,
+                    gaps=[dict(gap=round(g, 3), at=round(t, 3), before=b[:160], after=n[:160]) for g, t, b, n in gaps],
+                    drivers=[dict(time=round(g, 3), driver=d, at=round(t, 3)) for g, d, t in drivers],
+                    last_load=dict(driver=loads[-1][1], at=round(loads[-1][0], 3)) if loads else None)
+
+
 def one_boot(a, emu, fw, n, tag, cache, timed):
     """One boot to the login prompt (or the cap, or the process's end): the record."""
     out = pathlib.Path(a.out)
@@ -123,22 +161,27 @@ def one_boot(a, emu, fw, n, tag, cache, timed):
     clone_disk(a.disk, disk)
     seed_first_boot(disk, out)
     serial.unlink(missing_ok=True)
-    cmd = [str(c) for c in (natemu_command(a, fw, disk, serial, n, cache) if emu == 'natemu' else qemu_arm64_command(a, fw, disk, serial, n) if a.arch == 'arm64'
-                                else qemu_command(a, fw, disk, serial, n))]
+    debug = out / f'{name}.debug' if a.debug_log else None
+    if debug: debug.unlink(missing_ok=True)
+    dlog = DebugLog(debug) if debug else None
+    cmd = [str(c) for c in (natemu_command(a, fw, disk, serial, n, cache, debug) if emu == 'natemu'
+                            else qemu_arm64_command(a, fw, disk, serial, n) if a.arch == 'arm64'
+                            else qemu_command(a, fw, disk, serial, n, debug))]
     env = dict(os.environ); env.pop('NATEMU_PERF_LOG', None)
     t0 = time.monotonic()
     p = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=open(out / f'{name}.stdout', 'w'), stderr=open(out / f'{name}.stderr', 'w'))
     seen, others, last, text = {}, set(), 0.0, ''
     while time.monotonic() - t0 < a.cap and p.poll() is None:
-        time.sleep(0.05)
+        time.sleep(0.01 if dlog else 0.05)
         now = time.monotonic() - t0
+        if dlog: dlog.poll(now)
         if now - last >= 0.5:
             others |= boot.foreign(p.pid); last = now
         try: text = open(serial, errors='replace').read()
         except FileNotFoundError: continue
         for k in events(text):
             seen.setdefault(k, now)
-        if GUEST_LAST in seen: break
+        if a.until in seen: break
     exited = p.poll() is not None
     if not exited:
         p.send_signal(signal.SIGINT)
@@ -148,12 +191,14 @@ def one_boot(a, emu, fw, n, tag, cache, timed):
     text = open(serial, errors='replace').read() if serial.exists() else ''
     stderr = open(out / f'{name}.stderr', errors='replace').read()
     disk.unlink(missing_ok=True)
-    reached = GUEST_LAST in seen
+    reached = a.until in seen
     (out / f'arm64-{n}cpu.vars').unlink(missing_ok=True)
+    if dlog:
+        dlog.poll(time.monotonic() - t0); dlog.write(out / f'{name}.debug.tsv')
     rec = dict(name=name, emu=emu, arch=a.arch, vcpus=n, phase=tag, timed=timed, reached=reached, times={k: round(v, 2) for k, v in seen.items()},
                stopped_after=None if reached else round(time.monotonic() - t0, 1), process_exited=exited and not reached,
                rc=rc, contended=sorted(others), serial_bytes=len(text.encode()), cmd=cmd, stderr=stderr[-600:],
-               serial_tail=text[-300:] if not reached else '')
+               serial_tail=text[-300:] if not reached else '', **({'debug': dlog.summary()} if dlog else {}))
     open(out / 'fwboot.jsonl', 'a').write(json.dumps(rec) + '\n')
     if not reached:
         why = (f'the process exited with status {rc} before the login prompt' if exited else f'no login prompt within {a.cap:.0f} s')
@@ -177,6 +222,8 @@ def main():
     ap.add_argument('--natemu', default=str(boot.ROOT / 'target/release/natemu'))
     ap.add_argument('--runtime')
     ap.add_argument('--natemu-set', action='append', default=[], metavar='KEY=VALUE')
+    ap.add_argument('--debug-log', action='store_true', help="OVMF's debug console on, each line stamped as it arrives (attribution only)")
+    ap.add_argument('--until', default=GUEST_LAST, choices=[e for e, _ in EVENTS], help='the console event that ends a boot')
     a = ap.parse_args()
     if a.emu not in ('natemu', 'qemu'): ap.error('--emu natemu|qemu')
     if a.arch == 'arm64' and a.emu != 'qemu': ap.error('--arch arm64 is a QEMU reference: --emu qemu')
