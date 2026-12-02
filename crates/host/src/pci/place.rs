@@ -54,8 +54,8 @@ pub fn place(requests: &[Request], window: Window) -> crate::Result<Vec<Placed>>
         })
         .collect();
     let memory = (
-        u64::from(window.start) + STRIDE_REGION,
-        u64::from(window.end),
+        u64::from(window.start()) + STRIDE_REGION,
+        u64::from(window.end()),
     );
     let io = (
         u64::from(platform::IO_WINDOW.0),
@@ -126,7 +126,7 @@ mod tests {
     }
     /// A direct kernel boot's window.
     const K: Window = Window::KERNEL;
-    const W: u64 = K.start as u64;
+    const W: u64 = K.start() as u64;
     /// No two placed BARs of one space overlap, and each is naturally aligned inside its window (memory: `K`).
     fn check(placed: &[Placed]) {
         check_in(placed, K)
@@ -139,7 +139,7 @@ mod tests {
             let (lo, hi) = if r.kind == BarKind::Io {
                 (0xc000, 0x1_0000)
             } else {
-                (u64::from(window.start), u64::from(window.end))
+                (u64::from(window.start()), u64::from(window.end()))
             };
             assert!(b >= lo && b + r.len <= hi, "{r:?} at {b:#x}: inside");
             for c in &placed[i + 1..] {

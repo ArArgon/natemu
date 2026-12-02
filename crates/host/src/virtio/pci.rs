@@ -1454,7 +1454,7 @@ mod tests {
         let mut b = bus::Bus::new();
         b.add(1, 0, rig.f.clone()).unwrap();
         b.install(&mut devices).unwrap();
-        let base = u64::from(bus::platform::Window::KERNEL.start);
+        let base = u64::from(bus::platform::Window::KERNEL.start());
         let direct = devices
             .find(base)
             .unwrap()

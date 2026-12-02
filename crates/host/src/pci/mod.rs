@@ -33,10 +33,12 @@ pub mod platform {
     /// decodes BARs itself ([`super::Bus::with_window`]); a BAR outside it never decodes, as the root bridge forwards only
     /// what `_CRS` declares. Nothing here knows a machine type: the window's end ([`Window::firmware`]'s `top`) is the
     /// machine type's.
+    /// Only [`Window::new`] and [`Window::firmware`] make one (and the constant [`Window::KERNEL`]), so every window has
+    /// passed their checks: the slot stride ([`Window::bar`]) and the placement above it lie inside.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Window {
-        pub start: u32,
-        pub end: u32,
+        start: u32,
+        end: u32,
     }
     impl Window {
         /// A direct kernel boot's window, E0000000H-EFFFFFFFH (256 MiB): natemu's choice, there being no firmware to
@@ -83,6 +85,14 @@ pub mod platform {
                 return Err(format!("PCI memory window from {start:X}H: at or above its end {top:X}H"));
             }
             Window::new(start as u32, top)
+        }
+        /// Its first byte.
+        pub const fn start(self) -> u32 {
+            self.start
+        }
+        /// The byte after its last.
+        pub const fn end(self) -> u32 {
+            self.end
         }
         /// Its length in bytes.
         pub const fn len(self) -> u64 {
@@ -473,8 +483,8 @@ impl Bus {
         ports.mapped = mapped;
         devices.register_ports(0xcf8, 8, Arc::new(Mutex::new(ports)))?;
         devices
-            .register(w.start.into(), w.len(), Arc::new(Mutex::new(window)))
-            .map_err(|e| format!("PCI memory window {:X}H-{:X}H: {e}", w.start, w.end - 1))?;
+            .register(w.start().into(), w.len(), Arc::new(Mutex::new(window)))
+            .map_err(|e| format!("PCI memory window {:X}H-{:X}H: {e}", w.start(), w.end() - 1))?;
         if io {
             let (first, last) = platform::IO_WINDOW;
             devices.register_ports(
@@ -676,7 +686,7 @@ impl MemoryWindow {
 }
 impl Direct for MemoryWindow {
     fn access(&self, vcpu: usize, offset: u64, size: u64, value: Option<u64>) -> Access {
-        match self.decode(u64::from(self.window.start) + offset, size) {
+        match self.decode(u64::from(self.window.start()) + offset, size) {
             Some((f, prefix, bar, off)) => match f.bar_access(vcpu, bar, off, size, value) {
                 Access::Deferred(t) => {
                     assert!(
@@ -1012,12 +1022,12 @@ mod tests {
     }
     /// A read of `size` bytes at window address `addr`.
     fn read(w: &MemoryWindow, addr: u64, size: u64) -> u64 {
-        match w.access(0, addr - u64::from(w.window.start), size, None) {
+        match w.access(0, addr - u64::from(w.window.start()), size, None) {
             Access::Completed(v) => v,
             other => panic!("read {addr:#x}: {other:?}"),
         }
     }
-    const BASE: u64 = platform::Window::KERNEL.start as u64;
+    const BASE: u64 = platform::Window::KERNEL.start() as u64;
     const ONES: u64 = 0xffff_ffff;
     fn bar(slot: u8) -> u64 {
         platform::Window::KERNEL.bar(slot).into()
@@ -1457,7 +1467,7 @@ mod tests {
     fn install_registers_the_whole_window_with_the_registry() {
         let d = ports();
         assert!(d.find(BASE).is_some() && d.find(BASE + 0xfff_f000).is_some());
-        assert!(d.find(BASE - 0x1000).is_none() && d.find(platform::Window::KERNEL.end.into()).is_none());
+        assert!(d.find(BASE - 0x1000).is_none() && d.find(platform::Window::KERNEL.end().into()).is_none());
     }
 
     /// The ports the registry gives to some device: every port that strict mode does not refuse.
@@ -1757,14 +1767,14 @@ mod tests {
                 (2 * MIB, 0x8000_0000),
             ] {
                 let w = Window::firmware(low_end, Window::PC_TOP).unwrap();
-                assert_eq!((w.start, w.end), (start, 0xfc00_0000), "low RAM end {low_end:#x}");
-                assert!(u64::from(w.start) >= low_end, "above low RAM");
+                assert_eq!((w.start(), w.end()), (start, 0xfc00_0000), "low RAM end {low_end:#x}");
+                assert!(u64::from(w.start()) >= low_end, "above low RAM");
             }
             assert_eq!(at3().len(), 960 * MIB);
             assert_eq!(at2().len(), 1984 * MIB);
             // Q35's top (the ECAM base) bounds the same start; a top at or below the start is no window
             let q35 = Window::firmware(3 * GIB, 0xe000_0000).unwrap();
-            assert_eq!((q35.start, q35.end), (0xc000_0000, 0xe000_0000));
+            assert_eq!((q35.start(), q35.end()), (0xc000_0000, 0xe000_0000));
             assert!(Window::firmware(3 * GIB, 0xc000_0000).unwrap_err().contains("at or above its end"));
             // low RAM ends natemu cannot have
             for bad in [0, 3 * GIB + 2 * MIB, GIB + 4096] {
@@ -1795,7 +1805,7 @@ mod tests {
                 assert_eq!(b.window(), w);
                 let mut d = Devices::new(GIB);
                 b.install(&mut d).unwrap();
-                let (start, end) = (u64::from(w.start), u64::from(w.end));
+                let (start, end) = (u64::from(w.start()), u64::from(w.end()));
                 assert!(d.find(start).is_some() && d.find(end - 0x1000).is_some(), "{w:x?}");
                 assert!(d.find(start - 0x1000).is_none() && d.find(end).is_none(), "{w:x?}");
                 // decoding: a BAR at the window's first and last 32 KiB, and none straddling its end or below it
@@ -1844,7 +1854,7 @@ mod tests {
                 // above its first 2 MiB
                 assert_eq!(v.reg(4), w.bar(1));
                 assert_eq!(a.reg(4), w.bar(3));
-                assert_eq!((a.reg(6), a.reg(7)), ((w.start + 0x20_0000) | 4, 0));
+                assert_eq!((a.reg(6), a.reg(7)), ((w.start() + 0x20_0000) | 4, 0));
             }
         }
     }
@@ -1940,7 +1950,7 @@ mod tests {
             let gib = 1u64 << 30;
             for low_end in [3 * gib, 2 * gib] {
                 let w = platform::Window::firmware(low_end, platform::Window::PC_TOP).unwrap();
-                let (start, end) = (u64::from(w.start), u64::from(w.end));
+                let (start, end) = (u64::from(w.start()), u64::from(w.end()));
                 let (t, m, d) = installed_in(w);
                 let b3 = bar0(&d, 3);
                 assert_eq!(b3, start + 0x20_0000, "placed above the stride region, 2 MiB aligned");

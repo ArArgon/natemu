@@ -287,7 +287,7 @@ fn pci0(root: RootBridge) -> Vec<u8> {
     // type-specific flags 0x01.
     let mut mem = vec![0x87, 0x17, 0x00, 0x00, 0x0c, 0x01];
     let w = root.window;
-    for v in [0, w.start, w.end - 1, 0, w.end - w.start] {
+    for v in [0, w.start(), w.end() - 1, 0, w.end() - w.start()] {
         mem.extend(v.to_le_bytes());
     }
     // With an I/O BAR: WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode, EntireRange, 0, 0xC000, 0xFFFF, 0,
@@ -967,7 +967,7 @@ mod tests {
             let d = dsdt_of(&t);
             assert_eq!(sum(d), 0);
             let mut crs = PCI0_CRS;
-            for (i, v) in [window.start, window.end - 1, 0, window.len() as u32].iter().enumerate() {
+            for (i, v) in [window.start(), window.end() - 1, 0, window.len() as u32].iter().enumerate() {
                 put(&mut crs, 34 + 4 * i, &v.to_le_bytes());
             }
             assert!(has(d, &crs), "_CRS with {window:x?}");
@@ -1048,7 +1048,7 @@ mod tests {
     fn pci0_crs_declares_the_boot_window() {
         let dword = |w: Window| {
             let mut d = PCI0_CRS[24..50].to_vec();
-            for (at, v) in [(10, w.start), (14, w.end - 1), (22, w.end - w.start)] {
+            for (at, v) in [(10, w.start()), (14, w.end() - 1), (22, w.end() - w.start())] {
                 d[at..at + 4].copy_from_slice(&v.to_le_bytes());
             }
             d
@@ -1057,7 +1057,7 @@ mod tests {
         let gib = 1u64 << 30;
         for (low_end, start, len) in [(3 * gib, 0xc000_0000u32, 0x3c00_0000u32), (2 * gib, 0x8000_0000, 0x7c00_0000)] {
             let window = Window::firmware(low_end, Window::PC_TOP).unwrap();
-            assert_eq!((window.start, window.end), (start, 0xfc00_0000));
+            assert_eq!((window.start(), window.end()), (start, 0xfc00_0000));
             let root = RootBridge { functions: &[(1, 16)], io_window: false, window };
             let t = build_tables(1, ACPI_NVS.0, &[], Some(root), true, Board::default());
             let d = dsdt_of(&t);

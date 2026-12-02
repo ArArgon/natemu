@@ -305,8 +305,8 @@ pub struct Layout {
     pub low_end: u64,
     pub high: u64,
     /// Some device is on the PCI bus: a direct kernel boot's memory window ([`Window::KERNEL`]) is then absent from the
-    /// map instead of reserved in it (on a PC the window is the hole below 4 GiB, not a reserved range). Another window:
-    /// [`Layout::e820_in`].
+    /// map instead of reserved in it (on a PC the window is the hole below 4 GiB, not a reserved range). The map is a
+    /// kernel boot's; a firmware boot's comes from fw_cfg (`crate::fw_cfg::e820`).
     pub pci: bool,
 }
 /// Start of ordinary low RAM: the kernel's window lies above it (M69 "K >= 16 MiB").
@@ -338,13 +338,8 @@ impl Layout {
         pci: false,
     };
     /// The E820 table (sorted, disjoint): RAM and NVS where they exist, reserved for the holes; with PCI
-    /// ([`Layout::pci`]) the kernel boot's window unlisted.
+    /// ([`Layout::pci`]) the kernel boot's window ([`Window::KERNEL`]) unlisted.
     pub fn e820(&self) -> Result<Vec<E820>, LoadError> {
-        self.e820_in(self.pci.then_some(Window::KERNEL))
-    }
-    /// [`Layout::e820`] with the PCI memory window `pci` (none: no bus) unlisted, whatever [`Layout::pci`] says; `Err`
-    /// also when low RAM runs into the window.
-    pub fn e820_in(&self, pci: Option<Window>) -> Result<Vec<E820>, LoadError> {
         let l = self.low_end;
         if l <= RAM_START || l > 3 * GIB || l % (2 * MIB) != 0 {
             return Err(LoadError::BadLayout(format!(
@@ -373,17 +368,14 @@ impl Layout {
             e(RAM_START, l, E820_RAM),
         ];
         // The non-RAM aperture (IOAPIC, LAPIC, virtio windows); with PCI it is split around the bus's window.
-        if let Some(w) = pci {
-            let (w0, w1) = (u64::from(w.start), u64::from(w.end));
-            // A firmware boot's window may start where low RAM ends (`Window::firmware` at 2 or 3 GiB).
-            if l > w0 {
+        if self.pci {
+            let (w0, w1) = (u64::from(Window::KERNEL.start()), u64::from(Window::KERNEL.end()));
+            if l >= w0 {
                 return Err(LoadError::BadLayout(format!(
-                    "low RAM end {l:#x} runs into the PCI window at {w0:#x}"
+                    "low RAM end {l:#x} reaches the PCI window at {w0:#x}"
                 )));
             }
-            if l < w0 {
-                map.push(e(l, w0, E820_RESERVED));
-            }
+            map.push(e(l, w0, E820_RESERVED));
             map.push(e(w1, 4 * GIB, E820_RESERVED));
         } else {
             map.push(e(l, 4 * GIB, E820_RESERVED));
@@ -1097,60 +1089,62 @@ pub(crate) mod tests {
         );
     }
 
-    /// With PCI the reserved aperture is split around the bus window, which is listed nowhere; nothing else changes. The
-    /// kernel boot's window ([`Layout::e820`]) and a firmware boot's ([`Layout::e820_in`], OVMF's at that low RAM end,
-    /// which may start right where low RAM ends).
+    /// With PCI the reserved aperture is split around the bus window, which is listed nowhere; nothing else changes.
     #[test]
     fn pci_map_leaves_the_window_unlisted_and_stays_sorted() {
-        for (low_end, high) in [(2 * GIB, 0), (3 * GIB, 0), (GIB, 2 * GIB), (GIB + GIB / 2, 0)] {
-            let layout = |pci| Layout { low_end, high, pci };
-            let plain = layout(false).e820().unwrap();
-            let firmware = Window::firmware(low_end, Window::PC_TOP).unwrap();
-            for (window, map) in [
-                (Window::KERNEL, layout(true).e820().unwrap()),
-                (firmware, layout(false).e820_in(Some(firmware)).unwrap()),
-            ] {
-                let (w0, w1) = (u64::from(window.start), u64::from(window.end));
-                assert!(
-                    map.windows(2).all(|w| w[0].addr + w[0].size <= w[1].addr && w[0].size > 0),
-                    "sorted, disjoint, no empty entry"
-                );
-                assert!(
-                    map.iter().all(|e| e.addr + e.size <= w0 || e.addr >= w1),
-                    "the window is unlisted"
-                );
-                let ends = |m: &[E820]| m.iter().find(|e| e.addr == low_end).copied();
-                if low_end < w0 {
-                    let gap = ends(&map).unwrap();
-                    assert_eq!((gap.size, gap.kind), (w0 - low_end, E820_RESERVED));
-                } else {
-                    assert!(ends(&map).is_none(), "{window:x?}: nothing between low RAM and the window");
-                }
-                assert_eq!(
-                    map.iter().find(|e| e.addr == w1).copied().unwrap(),
-                    E820 {
-                        addr: w1,
-                        size: 4 * GIB - w1,
-                        kind: E820_RESERVED
-                    }
-                );
-                // Everything but the aperture's split is as without PCI.
-                let rest = |m: &[E820]| {
-                    m.iter()
-                        .filter(|e| e.addr < low_end || e.addr >= 4 * GIB)
-                        .copied()
-                        .collect::<Vec<_>>()
-                };
-                assert_eq!(rest(&map), rest(&plain));
+        let (w0, w1) = (u64::from(Window::KERNEL.start()), u64::from(Window::KERNEL.end()));
+        for (low_end, high) in [(2 * GIB, 0), (3 * GIB, 0), (GIB, 2 * GIB)] {
+            let plain = Layout {
+                low_end,
+                high,
+                pci: false,
             }
+            .e820()
+            .unwrap();
+            let map = Layout {
+                low_end,
+                high,
+                pci: true,
+            }
+            .e820()
+            .unwrap();
+            assert!(
+                map.windows(2).all(|w| w[0].addr + w[0].size <= w[1].addr),
+                "sorted and disjoint"
+            );
+            assert!(
+                map.iter().all(|e| e.addr + e.size <= w0 || e.addr >= w1),
+                "the window is unlisted"
+            );
+            let ends = |m: &[E820]| m.iter().find(|e| e.addr == low_end).copied().unwrap();
+            assert_eq!(
+                (ends(&map).size, ends(&map).kind),
+                (w0 - low_end, E820_RESERVED)
+            );
+            assert_eq!(
+                map.iter().find(|e| e.addr == w1).copied().unwrap(),
+                E820 {
+                    addr: w1,
+                    size: 4 * GIB - w1,
+                    kind: E820_RESERVED
+                }
+            );
+            // Everything but the aperture's split is as without PCI.
+            let rest = |m: &[E820]| {
+                m.iter()
+                    .filter(|e| e.addr < low_end || e.addr >= 4 * GIB)
+                    .copied()
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(rest(&map), rest(&plain));
         }
-        // Low RAM running into a window is refused (for the kernel window the 3 GiB cap refuses it first); ending where
-        // it starts is not.
-        let at = |low_end| Layout { low_end, high: 0, pci: false };
-        assert!(at(u64::from(Window::KERNEL.start)).e820_in(Some(Window::KERNEL)).is_err());
-        let w = Window::new(0x8000_0000, Window::PC_TOP).unwrap();
-        assert!(at(2 * GIB + 2 * MIB).e820_in(Some(w)).is_err());
-        assert!(at(2 * GIB).e820_in(Some(w)).is_ok());
+        // Guards a future limit: the 3 GiB cap above already refuses this, so the PCI-specific branch is not reachable today.
+        let bad = Layout {
+            low_end: u64::from(Window::KERNEL.start()),
+            high: 0,
+            pci: true,
+        };
+        assert!(bad.e820().is_err());
     }
 
     /// Image values in "write" fields never reach the zero page.

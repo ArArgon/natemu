@@ -1901,7 +1901,7 @@ mod tests {
             boot.transports.rng = transport;
             let prepared = boot.prepare().unwrap();
             let found = |gpa: u64| prepared.devices().find(gpa).is_some();
-            assert_eq!(found(crate::pci::platform::Window::KERNEL.start.into()), pci);
+            assert_eq!(found(crate::pci::platform::Window::KERNEL.start().into()), pci);
             assert_eq!(found(crate::virtio::RNG_RESOURCE.base.into()), !pci);
         }
         std::fs::remove_file(&resident).unwrap();
@@ -1978,7 +1978,7 @@ mod tests {
             (boot.rng, boot.pci_testdev, boot.strict_unassigned) = (true, testdev, true);
             let prepared = boot.prepare().unwrap();
             let d = prepared.devices();
-            assert_eq!(d.find(crate::pci::platform::Window::KERNEL.start.into()).is_some(), testdev);
+            assert_eq!(d.find(crate::pci::platform::Window::KERNEL.start().into()).is_some(), testdev);
             assert!(d.find(crate::virtio::RNG_RESOURCE.base.into()).is_some());
             assert_eq!(d.port(0, 0xc000, 1, None).is_ok(), testdev, "the I/O window");
             if testdev {
@@ -2012,7 +2012,7 @@ mod tests {
                 assert_eq!(d.mode(), None);
             }
             let d = prepared.devices();
-            assert_eq!(d.find(crate::pci::platform::Window::KERNEL.start.into()).is_some(), on, "the bus with the rng on MMIO");
+            assert_eq!(d.find(crate::pci::platform::Window::KERNEL.start().into()).is_some(), on, "the bus with the rng on MMIO");
             if on {
                 d.port(0, 0xcf8, 4, Some(1 << 31 | 1 << 11)).unwrap();
                 assert_eq!(d.port(0, 0xcfc, 4, None), Ok(0x1111_1234), "01.0: the display");
@@ -2050,7 +2050,7 @@ mod tests {
         let mut boot = Boot::new(&resident, "fexc", boot::tests::image(0x1000));
         (boot.ram, boot.code_bytes, boot.mapped_testdev) = (64 << 20, exec::cache::MAX_BLOCK_BYTES, true);
         let prepared = boot.prepare().unwrap();
-        assert!(prepared.devices().find(crate::pci::platform::Window::KERNEL.start.into()).is_some(), "the bus with every virtio device on MMIO");
+        assert!(prepared.devices().find(crate::pci::platform::Window::KERNEL.start().into()).is_some(), "the bus with every virtio device on MMIO");
         std::fs::remove_file(&resident).unwrap();
     }
 

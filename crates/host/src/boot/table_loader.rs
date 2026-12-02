@@ -245,11 +245,14 @@ mod tests {
     use crate::fw_cfg::{self, FwCfg};
     use std::collections::{BTreeMap, BTreeSet};
 
+    /// The fixture's low RAM end: `etc/e820`'s one RAM entry ([`served`]) and the `_CRS` window ([`tables`]) both follow
+    /// it, so the window is the one OVMF computes from that map (80000000H-FBFFFFFFH).
+    const LOW_END: u64 = 1 << 30;
+
     fn tables(vcpus: usize, pci: bool, board: Board) -> Tables {
         let functions = [(2u8, 10u32), (3, 11)];
-        // OVMF's window at 3 GiB of low RAM: C0000000H-FBFFFFFFH.
         let window =
-            crate::pci::platform::Window::firmware(3 << 30, crate::pci::platform::Window::PC_TOP)
+            crate::pci::platform::Window::firmware(LOW_END, crate::pci::platform::Window::PC_TOP)
                 .unwrap();
         let root = RootBridge {
             functions: &functions,
@@ -427,9 +430,9 @@ mod tests {
 
     fn served(t: &Tables) -> Devices {
         let mut fw = FwCfg::new(2);
-        fw.add_file("etc/e820", fw_cfg::e820(1 << 30, 0)).unwrap();
+        fw.add_file("etc/e820", fw_cfg::e820(LOW_END, 0)).unwrap();
         fw.add_acpi(t).unwrap();
-        let mut devices = Devices::new(1 << 30);
+        let mut devices = Devices::new(LOW_END);
         fw.install(&mut devices).unwrap();
         devices
     }
