@@ -45,12 +45,13 @@ class Natemu:
     """natemu started from a launch file, in its own process group: `binary --config WORKDIR/launch.toml [--set ...]`,
     standard output and error in WORKDIR/stdout.log and stderr.log, COM1 in WORKDIR/serial.log unless the launch names
     another file. `sets` are extra command-line words, as `sets()` gives them. Leaving the `with` block stops the group.
-    `stdout_pipe=True` gives standard output as a pipe the caller reads (`proc.communicate()`), for a test of what happens
-    when nobody does."""
+    `stdin` and `stdout` replace the defaults (/dev/null, WORKDIR/stdout.log): `subprocess.PIPE` for a pipe the caller
+    writes (`proc.stdin`; with `serial.stdin`, the guest's console input) or reads (a test of what happens when nobody
+    does), or a pty's file descriptor."""
 
-    def __init__(self, binary, launch: pathlib.Path | LaunchFile, workdir, sets: Sequence[str] = (), stdout_pipe=False):
+    def __init__(self, binary, launch: pathlib.Path | LaunchFile, workdir, sets: Sequence[str] = (), stdin=None, stdout=None):
         self.binary, self.workdir, self.sets = pathlib.Path(binary), pathlib.Path(workdir), list(sets)
-        self.stdout_pipe = stdout_pipe
+        self.stdin, self.stdout = stdin, stdout
         self.launch = launch if isinstance(launch, LaunchFile) else LaunchFile.load(launch)
         self.proc: subprocess.Popen | None = None
 
@@ -62,8 +63,9 @@ class Natemu:
         if not self.launch.get('serial.output'): self.launch.set('serial.output', str(self.workdir / 'serial.log'))
         path = self.launch.save(self.workdir / 'launch.toml')
         with open(self.workdir / 'stdout.log', 'wb') as out, open(self.workdir / 'stderr.log', 'wb') as err:
-            self.proc = subprocess.Popen([str(self.binary), '--config', str(path), *self.sets], stdin=subprocess.DEVNULL,
-                                         stdout=subprocess.PIPE if self.stdout_pipe else out, stderr=err,
+            self.proc = subprocess.Popen([str(self.binary), '--config', str(path), *self.sets],
+                                         stdin=subprocess.DEVNULL if self.stdin is None else self.stdin,
+                                         stdout=out if self.stdout is None else self.stdout, stderr=err,
                                          start_new_session=True)
         return self
 

@@ -44,8 +44,10 @@ def test_the_firmware_files(monkeypatch, tmp_path):
     monkeypatch.setenv('NATEMU_INPUT_OVMF', str(tmp_path / 'stock'))
     monkeypatch.setenv('NATEMU_INPUT_OVMF_24MHZ', str(tmp_path / '24'))
     monkeypatch.setenv('NATEMU_QEMU_SYSTEM', str(tmp_path / 'q' / 'bin' / 'qemu-system-x86_64'))
-    assert fw.firmware('ovmf-24mhz') == str(tmp_path / '24' / 'OVMF.fd')
-    assert fw.firmware('ovmf') == str(tmp_path / 'stock' / 'OVMF.fd')
-    assert fw.firmware('ovmf-pair') == f"{tmp_path / 'stock' / 'OVMF_CODE.fd'},{tmp_path / 'stock' / 'OVMF_VARS.fd'}"
+    assert fw.firmware('ovmf-24mhz') == {'boot.uefi.image': str(tmp_path / '24' / 'OVMF.fd')}
+    assert fw.firmware('ovmf') == {'boot.uefi.image': str(tmp_path / 'stock' / 'OVMF.fd')}
+    assert fw.firmware('ovmf-pair') == {'boot.uefi.code': str(tmp_path / 'stock' / 'OVMF_CODE.fd'),
+                                        'boot.uefi.vars': str(tmp_path / 'stock' / 'OVMF_VARS.fd')}
     share = tmp_path / 'q' / 'share' / 'qemu'
-    assert fw.firmware('qemu-edk2') == f"{share / 'edk2-x86_64-code.fd'},{share / 'edk2-i386-vars.fd'}"
+    assert fw.firmware('qemu-edk2') == {'boot.uefi.code': str(share / 'edk2-x86_64-code.fd'),
+                                        'boot.uefi.vars': str(share / 'edk2-i386-vars.fd')}

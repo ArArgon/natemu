@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """L1 checks: the Linux 64-bit boot-protocol loader (`crates/host/src/boot.rs`, driver `boot-linux`; boot-features plan L1).
 
-    python3 tests/boot/run_l1.py --out DIR [--only check,rejections] [--host HOST] [--kernel BZIMAGE] [--initrd FILE]
+    python3 tests/boot/run_l1.py --out DIR --launch LAUNCH [--only check,rejections] [--host HOST] [--kernel BZIMAGE] [--initrd FILE]
 
 - `check`: the loader's output for the Debian 6.12.107 bzImage (with and without its installer initrd) and for synthetic
   minimal bzImages built here (protocol 2.12, setup_sects 0, relocatable with a 4 MiB alignment above pref_address,
@@ -14,9 +14,11 @@
   the command line (low RAM below the map's RAM start, a kernel window or initrd that does not fit, a command line over
   cmdline_size, ACPI tables outside the ACPI NVS range).
 
-Writes DIR/l1.json; exit status 1 on any failure. The VM smoke test is `tests/boot/run_l1_smoke.py`."""
+The launch (family.toml: the machine's default RAM) is the base of each `boot-linux --load-only` run: a case sets the
+image, command line, initrd and RAM size it names. Writes DIR/l1.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import argparse, json, pathlib, struct, subprocess, sys
+from testkit.launchfile import LaunchFile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 from raw_root import RAW_ROOT  # noqa: E402
@@ -98,16 +100,24 @@ class Mem:
         return bytes(out)
 
 
-def load(host, work, name, image, *extra):
-    """Runs the driver load-only; returns (returncode, JSON or None, stderr, dump path)."""
+LAUNCH = None   # the case's launch file (main sets it)
+KEYS = {'cmdline': 'boot.kernel.cmdline', 'initrd': 'boot.kernel.initrd', 'ram': 'machine.ram'}
+
+
+def load(host, work, name, image, settings=None, rsdp=None):
+    """Runs the driver load-only with `settings` (KEYS' short names) in a copy of the launch; returns (returncode, JSON
+    or None, stderr, dump path)."""
     work.mkdir(parents=True, exist_ok=True)
     img, dump = work / f'{name}.bzImage', work / f'{name}.dump'
     if isinstance(image, bytes):
         img.write_bytes(image)
     else:
         img = image
-    r = subprocess.run([host, 'unused', 'boot-linux', 'unused', img, '--load-only', '--dump', dump, *map(str, extra)],
-                       capture_output=True, text=True, timeout=300)
+    lf = LaunchFile.load(LAUNCH).set('boot.kernel.image', str(img))
+    for k, v in (settings or {}).items(): lf.set(KEYS[k], str(v) if k == 'initrd' else v)
+    launch = lf.save(work / f'{name}.launch.toml')
+    r = subprocess.run([host, '--config', launch, 'unused', 'boot-linux', '--load-only', '--dump', dump,
+                        *(['--rsdp', str(rsdp)] if rsdp is not None else [])], capture_output=True, text=True, timeout=300)
     if isinstance(image, bytes):
         img.unlink()
     return r.returncode, (json.loads(r.stdout) if r.returncode == 0 else None), r.stderr.strip(), dump
@@ -131,19 +141,19 @@ def judge(out, image, dump, rsdp=None, corrupt=None):
 def check(host, work, kernel, initrd):
     results = []
     deb = kernel.read_bytes()
-    cases = [('debian', deb, ['--cmdline', CMDLINE]),
-             ('debian-initrd', deb, ['--cmdline', CMDLINE, '--initrd', initrd]),
-             ('debian-initrd-3g', deb, ['--cmdline', CMDLINE, '--initrd', initrd, '--ram', 3 << 30]),
-             ('debian-128m', deb, ['--cmdline', CMDLINE, '--ram', 128 * MIB]),
-             ('synthetic', synthetic(), ['--cmdline', 'x' * 255]),
-             ('synthetic-64m-initrd', synthetic(), ['--ram', 64 * MIB, '--initrd', ROOT / 'tests/boot/run_l1.py']),
-             ('synthetic-fixed', synthetic(reloc=0, align=0, pref=0x2000000, setup_sects=7), ['--ram', 64 * MIB]),
-             ('synthetic-2.15', synthetic(version=0x020F), []),
+    cases = [('debian', deb, dict(cmdline=CMDLINE)),
+             ('debian-initrd', deb, dict(cmdline=CMDLINE, initrd=initrd)),
+             ('debian-initrd-3g', deb, dict(cmdline=CMDLINE, initrd=initrd, ram=3 << 30)),
+             ('debian-128m', deb, dict(cmdline=CMDLINE, ram=128 * MIB)),
+             ('synthetic', synthetic(), dict(cmdline='x' * 255)),
+             ('synthetic-64m-initrd', synthetic(), dict(ram=64 * MIB, initrd=ROOT / 'tests/boot/run_l1.py')),
+             ('synthetic-fixed', synthetic(reloc=0, align=0, pref=0x2000000, setup_sects=7), dict(ram=64 * MIB)),
+             ('synthetic-2.15', synthetic(version=0x020F), {}),
              # The image's values in fields boot.rst types "write" (ramdisk_image/size, setup_data, hardware_subarch,
              # heap_end_ptr) must not reach the kernel.
-             ('synthetic-stale-write-fields', stale(synthetic()), ['--ram', 64 * MIB])]
+             ('synthetic-stale-write-fields', stale(synthetic()), dict(ram=64 * MIB))]
     for name, image, extra in cases:
-        code, out, err, dump = load(host, work, name, image, *extra)
+        code, out, err, dump = load(host, work, name, image, extra)
         v = judge(out, image, dump) if out else [f'driver failed: {err}']
         if out and name.endswith('stale-write-fields'):  # beyond the checker's own rules: every stale field is zero
             z = Mem(dump.read_bytes(), int(out['low_end'], 0)).read(int(out['zero_page'], 0), 4096)
@@ -151,7 +161,7 @@ def check(host, work, kernel, initrd):
             v = v + [f'WRITE-FIELDS: image values left at {left}'] if left else v
         if out and out['initrd']:  # the checker reads no initrd bytes: compare them here
             a, size = (int(x, 0) for x in out['initrd'])
-            rd = pathlib.Path(extra[extra.index('--initrd') + 1]).read_bytes()
+            rd = pathlib.Path(extra['initrd']).read_bytes()
             if Mem(dump.read_bytes(), int(out['low_end'], 0)).read(a, size) != rd:
                 v = v + ['INITRD-BYTES: initrd contents differ from the file']
         results.append(dict(case=name, kernel=out and out['kernel'], initrd=out and out['initrd'],
@@ -210,17 +220,17 @@ def rejections(host, work, kernel, initrd):
             got = err.split('load refused: ')[-1].split(':')[0] if 'load refused: ' in err else None
             results.append(dict(case=f'{base_name}-{name}', model=want, driver=got, ok=code != 0 and want is not None and got == want))
             dump.unlink(missing_ok=True)
-    loader = [('ram-below-map', kernel, ['--ram', 4 * MIB], 'BAD_LAYOUT'),
-              ('ram-not-2mib', kernel, ['--ram', 0x3000000 + 4096], 'BAD_LAYOUT'),
-              ('kernel-window', kernel, ['--ram', 64 * MIB], 'KERNEL_DOES_NOT_FIT'),
-              ('initrd-room', kernel, ['--ram', 96 * MIB, '--initrd', initrd], 'INITRD_DOES_NOT_FIT'),
-              ('cmdline-size', kernel, ['--cmdline', 'x' * 2048], 'CMDLINE_TOO_LONG'),
-              ('tables-outside-nvs', kernel, ['--rsdp', 0x1000], 'BAD_TABLES'),
-              ('fixed-over-zero-page', synthetic(reloc=0, align=0, pref=0x10000, init_size=0x1000), ['--ram', 64 * MIB], 'KERNEL_DOES_NOT_FIT'),
-              ('fixed-over-gdt', synthetic(reloc=0, align=0, pref=0x18000, init_size=0x1000), ['--ram', 64 * MIB], 'KERNEL_DOES_NOT_FIT'),
-              ('pref-overflow', synthetic(pref=2**64 - 0x1000), [], 'KERNEL_DOES_NOT_FIT')]
-    for name, image, extra, want in loader:
-        code, _, err, dump = load(host, work, name, image, *extra)
+    loader = [('ram-below-map', kernel, dict(ram=4 * MIB), None, 'BAD_LAYOUT'),
+              ('ram-not-2mib', kernel, dict(ram=0x3000000 + 4096), None, 'BAD_LAYOUT'),
+              ('kernel-window', kernel, dict(ram=64 * MIB), None, 'KERNEL_DOES_NOT_FIT'),
+              ('initrd-room', kernel, dict(ram=96 * MIB, initrd=initrd), None, 'INITRD_DOES_NOT_FIT'),
+              ('cmdline-size', kernel, dict(cmdline='x' * 2048), None, 'CMDLINE_TOO_LONG'),
+              ('tables-outside-nvs', kernel, {}, 0x1000, 'BAD_TABLES'),
+              ('fixed-over-zero-page', synthetic(reloc=0, align=0, pref=0x10000, init_size=0x1000), dict(ram=64 * MIB), None, 'KERNEL_DOES_NOT_FIT'),
+              ('fixed-over-gdt', synthetic(reloc=0, align=0, pref=0x18000, init_size=0x1000), dict(ram=64 * MIB), None, 'KERNEL_DOES_NOT_FIT'),
+              ('pref-overflow', synthetic(pref=2**64 - 0x1000), {}, None, 'KERNEL_DOES_NOT_FIT')]
+    for name, image, extra, rsdp, want in loader:
+        code, _, err, dump = load(host, work, name, image, extra, rsdp)
         got = err.split('load refused: ')[-1].split(':')[0] if 'load refused: ' in err else err[-200:]
         results.append(dict(case=name, want=want, driver=got, ok=code != 0 and got == want))
         dump.unlink(missing_ok=True)
@@ -231,10 +241,13 @@ def main():
     a = argparse.ArgumentParser()
     a.add_argument('--out', required=True, type=pathlib.Path)
     a.add_argument('--only', default='check,rejections')
+    a.add_argument('--launch', required=True, type=pathlib.Path)
     a.add_argument('--host', type=pathlib.Path)
     a.add_argument('--kernel', type=pathlib.Path, default=RAW / 'linux')
     a.add_argument('--initrd', type=pathlib.Path, default=RAW / 'initrd.gz')
     o = a.parse_args()
+    global LAUNCH
+    LAUNCH = o.launch
     host = o.host or build()
     o.out.mkdir(parents=True, exist_ok=True)
     report = {}

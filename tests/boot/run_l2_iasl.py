@@ -5,9 +5,9 @@ optional platform devices (`nN-devices`: `DEVICES`, the platform-devices plan; t
 and the 8042's keyboard and mouse, and the FADT has the 8042 bit; the SMBIOS tables, which must leave the ACPI tables as
 they are, are in the dump too), and with a PCI bus (`nN-pci`, below).
 
-    python3 tests/boot/run_l2_iasl.py --out DIR [--host HOST] [--iasl IASL]
+    python3 tests/boot/run_l2_iasl.py --out DIR --launch LAUNCH [--host HOST] [--iasl IASL]
 
-For each N the driver's load-only dump (`boot-linux --load-only --vcpus N --dump`) is read; the tables are found from
+For each N the driver's load-only dump (`boot-linux --load-only --dump` on the launch with `machine.vcpus` N) is read; the tables are found from
 `boot_params.acpi_rsdp_addr` (RSDP -> XSDT -> FADT, MADT; FADT -> FACS, DSDT) and written to DIR/nN/*.dat
 (DIR/nN-devices/*.dat, DIR/nN-pci/*.dat). Then:
 - `iasl -d` on the XSDT, FADT, FACS, DSDT and MADT: exit 0, no error/warning/remark in its output, and no `/****`
@@ -17,7 +17,7 @@ For each N the driver's load-only dump (`boot-linux --load-only --vcpus N --dump
 - iasl's RSDP template (`iasl -T RSDP`) filled with our OEM ID, revision, RSDT/XSDT addresses and length, compiled,
   equals our RSDP byte for byte (iasl computes both checksums).
 
-Then the same for each N with `--rng --transport pci --pci-testdev` (`nN-pci`): a PCI bus with the entropy device and
+Then the same for each N with a `[[rng]]` device, `machine.transport` all PCI and `debug.io.pci_testdev` (`nN-pci`): a PCI bus with the entropy device and
 the test function, whose `\\_SB.PCI0._CRS` must also equal, byte for byte, the template iasl compiles from its ASL
 (the bus number, the CF8H ports, WordIO C000H-FFFFH and the memory window).
 
@@ -28,12 +28,14 @@ subtable (type 10, length 18 hex, mailbox version 0001), with no diagnostic.
 Writes DIR/l2-iasl.json; exit 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import argparse, json, pathlib, re, shutil, struct, subprocess, sys
+from testkit.launchfile import LaunchFile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 from raw_root import RAW_ROOT  # noqa: E402
 KERNEL = RAW_ROOT / 'kernel-census-20261028-01/dl/linux'
 ZERO_PAGE = 0x10000
-PCI = ['--rng', '--transport', 'pci', '--pci-testdev']
+RNG = [{'id': 'rng0'}]
+PCI = {'machine.transport': dict.fromkeys(('disk', 'nic', 'rng', 'console'), 'pci'), 'debug.io.pci_testdev': True}   # (and the [[rng]] device)
 # \_SB.PCI0's resources as ACPICA compiles them (ACPI 6.5 6.4.3.5), the I/O window being the test function's.
 PCI0_CRS_ASL = '''DefinitionBlock ("", "DSDT", 2, "NATEMU", "PCI0CRS ", 1) {
     Name (_CRS, ResourceTemplate () {
@@ -44,8 +46,8 @@ PCI0_CRS_ASL = '''DefinitionBlock ("", "DSDT", 2, "NATEMU", "PCI0CRS ", 1) {
                      0xEFFFFFFF, 0x00000000, 0x10000000)
     })
 }'''
-# The driver's flags for the board's optional platform devices (all off by default), for the `nN-devices` dumps.
-DEVICES = ['--pvpanic', '--smbios', '--ps2']
+# The launch keys for the board's optional platform devices (all off by default), for the `nN-devices` dumps.
+DEVICES = {'machine.pvpanic': True, 'machine.smbios': True, 'machine.ps2': True}
 
 
 def build():
@@ -92,11 +94,14 @@ def problems_in(log):
             or re.search(r'Compilation complete\. [1-9]|[1-9]\d* Errors?|[1-9]\d* Warnings?', line)]
 
 
-def check_n(host, tool, work, n, rng=False, kernel=KERNEL, flags=(), pci=False):
+def check_n(host, tool, work, n, launch, rng=False, kernel=KERNEL, flags=None, pci=False):
     work.mkdir(parents=True, exist_ok=True)
     dump = work / 'loaded.dump'
-    subprocess.run([host, 'unused', 'boot-linux', 'unused', kernel, '--ram', '0x8000000', '--load-only', '--vcpus', str(n),
-                    '--dump', dump] + (PCI if pci else ['--rng'] if rng else []) + list(flags), capture_output=True,
+    lf = LaunchFile.load(launch).set('boot.kernel.image', str(kernel)).set('machine.vcpus', n)
+    for k, v in {**(PCI if pci else {}), **(flags or {})}.items(): lf.set(k, v)
+    if pci or rng: lf.table['rng'] = RNG
+    path = lf.save(work / 'launch.toml')
+    subprocess.run([host, '--config', path, 'unused', 'boot-linux', '--load-only', '--dump', dump], capture_output=True,
                    check=True)
     t = tables(dump.read_bytes())
     dump.unlink()
@@ -179,6 +184,7 @@ def check_n(host, tool, work, n, rng=False, kernel=KERNEL, flags=(), pci=False):
 def main():
     a = argparse.ArgumentParser()
     a.add_argument('--out', required=True, type=pathlib.Path)
+    a.add_argument('--launch', required=True, type=pathlib.Path)
     a.add_argument('--host', type=pathlib.Path)
     a.add_argument('--iasl', default=shutil.which('iasl') or '/opt/homebrew/bin/iasl')
     a.add_argument('--rng', action='store_true', help='include and validate virtio-rng resources')
@@ -187,10 +193,10 @@ def main():
     host = o.host or build()
     o.out.mkdir(parents=True, exist_ok=True)
     report = {}
-    variants = [('', [], False), ('-devices', DEVICES, False), ('-pci', [], True)]
+    variants = [('', {}, False), ('-devices', DEVICES, False), ('-pci', [], True)]
     for (suffix, flags, pci), n in [(v, n) for v in variants for n in range(1, 5)]:
         name = f'n{n}{suffix}'
-        v = check_n(host, o.iasl, o.out / name, n, o.rng and not pci, o.kernel, flags, pci)
+        v = check_n(host, o.iasl, o.out / name, n, o.launch, o.rng and not pci, o.kernel, flags, pci)
         report[name] = v
         print(f'{name}: {"pass" if not v else "FAIL"}')
         for x in v:

@@ -2,12 +2,14 @@
 """OVMF (the framework's `ovmf-24mhz` input: edk2-stable202608, OvmfPkgX64, DEBUG, the APIC rate natemu's) in natemu's UEFI
 boot from the reset vector to the EFI shell: milestone P-A of the UEFI plan (docs/restructure/ovmf-plan.md) and its stage 3.
 
-    tests/boot/run_fw_shell.py --natemu NATEMU --runtime RUNTIME --fexc FEXC --out DIR [--vcpus N] [--ram SIZE]
+    tests/boot/run_fw_shell.py --natemu NATEMU --launch LAUNCH --out DIR
                                 [--end quit|poweroff|reset|reset-exit] [--image ovmf-24mhz|ovmf|ovmf-pair|qemu-edk2]
                                 [--countdown [--countdown-bounds LO,HI]]
 
-One VM through the `natemu` CLI: `--uefi OVMF.fd`, 1 vCPU, 3 GiB, no disk, the Bochs display, the debug console
-(`debug.debugcon`, port 402H) into DIR/debug.log, COM1 into DIR/serial.log, the control socket (docs/guide/control-api.md).
+One VM through the `natemu` CLI from the case's launch file (family.toml: the engine, 1 vCPU, 3 GiB unless the case says
+other, the Bochs display, the debug console (`debug.io.debugcon`, port 402H) into DIR/debug.log, COM1 on standard input
+and into DIR/serial.log) plus what the script adds: the firmware (`boot.uefi.*`), the control socket (docs/guide/control-api.md).
+No disk.
 With nothing to boot, the boot manager says so on every console and waits for a key, then shows BootManagerMenuApp's
 box of boot options, among them the EFI shell (an application: OVMF never boots it by itself). The runner presses a
 key, moves the highlight to "EFI Internal Shell" (read from what the box draws on COM1), presses Enter, and skips the
@@ -24,7 +26,7 @@ Pass:
 - no BAR in the firmware's 64-bit window (the debug log's resource map has no Mem64 line);
 - the run ends as `--end` says: `quit`, the runner's quit (`stopped: cancelled`, `natemu: Cancelled`, exit status 2);
   `poweroff`, the shell's `reset -s` typed on the keyboard (the firmware writes SLP_TYP 0 and SLP_EN to PM1a control:
-  `stopped: power_off`, `natemu: Power(1)`, status 0); `reset-exit`, the shell's `reset` with `machine.on_reset=exit`
+  `stopped: power_off`, `natemu: Power(1)`, status 0); `reset-exit`, the shell's `reset` with `machine.on_reset = "exit"` (the case's launch)
   (the firmware writes 06H to the reset control register CF9H: `stopped: reset`, `natemu: Power(2)`, status 2);
   `reset`, the shell's `reset` with natemu's default for a UEFI boot (stage 3 of the plan): the control connection gets
   `stopped: reset`, natemu says it starts the machine again and stays the same process, the firmware comes up a second
@@ -32,7 +34,7 @@ Pass:
   again, goes to the shell again with the PS/2 keyboard, and ends with `reset -s` as `poweroff` does.
 `--image` is the firmware: `ovmf-24mhz` (the default: the `ovmf-24mhz` input, PcdFSBClock=24000000, the image natemu is
 tested with); `ovmf`, the stock build (a user's own build: EFI timer events run about 42 times slow, U1); `ovmf-pair`,
-the stock build as its two files (`--uefi OVMF_CODE.fd,OVMF_VARS.fd`); `qemu-edk2`, a build natemu did not make: the
+the stock build as its two files (`boot.uefi.code`, `boot.uefi.vars`); `qemu-edk2`, a build natemu did not make: the
 pair QEMU 11.1.2 installs beside its binary (share/qemu/edk2-x86_64-code.fd and edk2-i386-vars.fd, the pair its
 firmware descriptor 60-edk2-x86_64.json names; QEMU's project built it from its own edk2 copy: it writes a debug log too,
 and with nothing to boot it starts the shell by itself, so the runner goes through no menu: `shell_by_itself` in the
@@ -48,9 +50,10 @@ a benchmark), the firmware's PCI resource lines and error lines. A wait ends wit
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import argparse, json, os, re, shutil, subprocess, tempfile, threading, time
+from testkit.launch import Natemu
+from testkit.launchfile import LaunchFile
 
 from control_client import Control, RpcError, tap, type_text
-from io_common import stop_group
 
 INPUTS = {'ovmf': 'NATEMU_INPUT_OVMF', 'ovmf-24mhz': 'NATEMU_INPUT_OVMF_24MHZ', 'ovmf-pair': 'NATEMU_INPUT_OVMF',
           'qemu-edk2': 'NATEMU_QEMU_SYSTEM'}
@@ -292,51 +295,42 @@ class Driver:
             vm.close()
 
 
-def firmware(image: str) -> str:
-    """`--uefi`'s value for `image`: the one file, or CODE,VARS."""
+def firmware(image: str) -> dict:
+    """The launch keys for the firmware `image`: the one file, or code and variables."""
     var = INPUTS[image]
     d = os.environ.get(var)
     if not d: raise SystemExit(f'{var} is not set: the framework builds OVMF (tests/boot/built_inputs.py) and gives the pinned QEMU')
     if image == 'qemu-edk2':
         share = pathlib.Path(d).parent.parent / 'share' / 'qemu'          # <prefix>/bin/qemu-system-x86_64
         code, nvram = (share / f for f in QEMU_PAIR)
-        return f'{code},{nvram}'
-    if image == 'ovmf-pair': return f'{pathlib.Path(d) / "OVMF_CODE.fd"},{pathlib.Path(d) / "OVMF_VARS.fd"}'
-    return str(pathlib.Path(d) / 'OVMF.fd')
+        return {'boot.uefi.code': str(code), 'boot.uefi.vars': str(nvram)}
+    if image == 'ovmf-pair': return {'boot.uefi.code': str(pathlib.Path(d) / 'OVMF_CODE.fd'), 'boot.uefi.vars': str(pathlib.Path(d) / 'OVMF_VARS.fd')}
+    return {'boot.uefi.image': str(pathlib.Path(d) / 'OVMF.fd')}
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--natemu', type=pathlib.Path, required=True)
-    ap.add_argument('--runtime', type=pathlib.Path, required=True)
-    ap.add_argument('--fexc', type=pathlib.Path, required=True)
+    ap.add_argument('--launch', type=pathlib.Path, required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--vcpus', type=int, default=1)
-    ap.add_argument('--ram', default='3G')
     ap.add_argument('--end', choices=sorted(ENDS), default='quit', help='how the run ends (see the module doc)')
     ap.add_argument('--image', choices=sorted(INPUTS), default='ovmf-24mhz', help='the firmware (see the module doc; default: the 24 MHz OVMF)')
     ap.add_argument('--countdown', action='store_true', help="time the shell's start-up countdown instead of pressing Escape")
     ap.add_argument('--countdown-esc-com1', action='store_true', help='send a lone ESC on COM1 at the first countdown line: the countdown ends when the terminal driver, after its 2 s timer event (TerminalConIn.c:1293), delivers it, so the time is the APIC-timer-driven event\'s (to the next whole second: the shell polls once per Stall)')
     ap.add_argument('--countdown-bounds', help='LO,HI seconds the countdown must take (with --countdown)')
-    ap.add_argument('--set', action='append', default=[], help='more natemu settings (KEY=VALUE)')
+    ap.add_argument('--set', action='append', default=[], help='more natemu settings (KEY=VALUE), after the launch file')
     a = ap.parse_args()
-    uefi = firmware(a.image)
+    lf = LaunchFile.load(a.launch)
+    for k, v in firmware(a.image).items(): lf.set(k, v)
     out = a.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     folder = pathlib.Path(tempfile.mkdtemp(prefix='nm-', dir='/tmp'))      # a short path: a socket's is at most 104 bytes
     sock = folder / 'c.sock'
-    command = [str(a.natemu.resolve()), '--runtime', str(a.runtime.resolve()), '--fexc', str(a.fexc.resolve()),
-               '--uefi', uefi, '--vcpus', str(a.vcpus), '--ram', a.ram, '--compile-cache', 'off',
-               '--serial', str(out / 'serial.log'), '--serial-stdin', '--set', f'debug.debugcon={out / "debug.log"}',
-               '--set', 'display.device=bochs', '--set', f'control.socket={sock}']
-    if a.end == 'reset-exit': command += ['--set', 'machine.on_reset=exit']
-    for s in a.set: command += ['--set', s]
-    (out / 'command.json').write_text(json.dumps(command, indent=1) + '\n')
-    env = {k: v for k, v in os.environ.items() if k not in ('NATEMU_PERF_LOG', 'NATEMU_COMPILE_CACHE')}
+    lf.set('control.socket', str(sock))
     started = time.monotonic()
     try:
-        with (out / 'stdout.log').open('wb') as so, (out / 'stderr.log').open('wb') as se:
-            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=so, stderr=se, env=env, start_new_session=True)
+        with Natemu(a.natemu.resolve(), lf, out, [w for s in a.set for w in ('--set', s)], stdin=subprocess.PIPE) as vm:
+            process = vm.proc
             driver = Driver(out, sock, process, a.end, a.countdown, a.countdown_esc_com1)
             if a.countdown_bounds: driver.notes['countdown_bounds'] = [float(x) for x in a.countdown_bounds.split(',')]
 
@@ -351,11 +345,11 @@ def main():
                     if ended is None and not thread.is_alive(): ended = time.monotonic()
                     if time.monotonic() - started >= VM_SECONDS or (ended and time.monotonic() - ended >= 20):
                         driver.error = driver.error or 'the VM ran on: stopped by the runner'
-                        stop_group(process)
+                        vm.stop()
                         break
                     time.sleep(0.1)
             except BaseException:
-                stop_group(process)
+                vm.stop()
                 raise
             thread.join(30)
     finally:

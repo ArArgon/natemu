@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """What a user sees of a distribution's graphical installer on natemu's display (OVMF plan stage 5; cases `fw-installer-gui-*`).
 
-    tests/boot/run_fw_gui.py --installer debian|fedora --natemu NATEMU --runtime RUNTIME --fexc FEXC --out DIR
-                             [--ram SIZE] [--timeout S] [--no-display] [--expect-size WxH]
+    tests/boot/run_fw_gui.py --installer debian|fedora --natemu NATEMU --launch LAUNCH --out DIR
+                             [--timeout S] [--no-display] [--expect-size WxH]
 
-One VM through natemu's UEFI boot (`[boot.uefi]`, the framework's `ovmf-24mhz` input): the installer's ISO as a read-only virtio
+One VM through natemu's UEFI boot from the case's launch file (family.toml: the engine, RAM, vCPUs, PCI disk transport, Bochs
+display, the debug console into DIR/debug.log) plus the firmware (`[boot.uefi]`, the framework's `ovmf-24mhz` input) and the control
+socket that the script adds: the installer's ISO as a read-only virtio
 disk (the Debian 13.7.0 netinst, the Fedora 45 Server DVD), natemu's Bochs display, the PS/2 keyboard, COM1 into DIR/serial.log,
 the control socket (docs/guide/control-api.md). Every key goes in through the control API's `send_input` (the PS/2 keyboard), none on COM1.
 
@@ -31,9 +33,10 @@ other demonstrations that the verdict can fail (tests/boot/test_fw_gui.py has ev
 Writes DIR/results.json, gui.json (every number above), timeline.json, serial.log, debug.log, grub.png, installer.png, after-key.png."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import argparse, hashlib, json, os, re, shutil, subprocess, tempfile, time
+from testkit.launch import Natemu
+from testkit.launchfile import LaunchFile
 
 from control_client import Control, RpcError, tap, key
-from io_common import stop_group
 
 # per installer: the ISO's input variable and file, the Up presses from GRUB's default entry to the graphical installer's (Debian's first
 # entry is the default; Fedora's default is the second, "Test this media") and the Downs from the editor's first line to `linux`
@@ -204,45 +207,32 @@ class Run:
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--installer', choices=sorted(ISOS), required=True)
-    ap.add_argument('--natemu', type=pathlib.Path); ap.add_argument('--runtime', type=pathlib.Path); ap.add_argument('--fexc', type=pathlib.Path)
+    ap.add_argument('--natemu', type=pathlib.Path, required=True); ap.add_argument('--launch', type=pathlib.Path, required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--ram', default=None, help='default 3G (Debian), 4G (Fedora)')
-    ap.add_argument('--vcpus', type=int, default=2)
     ap.add_argument('--timeout', type=int, default=1500, help="seconds from the kernel's first line to the installer's first screen")
     ap.add_argument('--grub-timeout', type=int, default=420, help="seconds to GRUB's menu")
-    ap.add_argument('--no-display', action='store_true', help='no [display]: the run must fail at once')
+    ap.add_argument('--no-display', action='store_true', help='drop the launch\'s [display]: the run must fail at once')
     ap.add_argument('--expect-size', help='WxH the display must have at the first screen')
     a = ap.parse_args()
     out = a.out; out.mkdir(parents=True, exist_ok=True)
-    if not (a.natemu and a.runtime and a.fexc): raise SystemExit('--natemu, --runtime and --fexc are needed')
     ovmf_dir = os.environ.get('NATEMU_INPUT_OVMF_24MHZ'); var, fname = ISOS[a.installer][:2]
     if not ovmf_dir or not os.environ.get(var): raise SystemExit(f'NATEMU_INPUT_OVMF_24MHZ and {var} are set by the framework')
     iso = pathlib.Path(os.environ[var]) / fname
-    ram = a.ram or ('4G' if a.installer == 'fedora' else '3G')
     folder = pathlib.Path(tempfile.mkdtemp(prefix='nm-', dir='/tmp'))      # a short path: a socket's is at most 103 bytes
-    cfg = [f'[machine]\nram = "{ram}"\nvcpus = {a.vcpus}\ntransport = {{ disk = "pci" }}\n',
-           f'[serial]\noutput = "{out / "serial.log"}"\nstdin = false\n',
-           f'[engine]\nfexc = "{a.fexc.resolve()}"\nruntime = "{a.runtime.resolve()}"\n',
-           f'[boot.uefi]\nimage = "{pathlib.Path(ovmf_dir) / "OVMF.fd"}"\n',
-           f'[control]\nsocket = "{folder / "c.sock"}"\n',
-           f'[debug]\ndebugcon = "{out / "debug.log"}"\n',
-           f'[[disk]]\nid = "iso"\npath = "{iso}"\nreadonly = true\n']
-    if not a.no_display: cfg.append('[display]\ndevice = "bochs"\n')
-    (out / 'natemu.toml').write_text('\n'.join(cfg))
-    command = [str(a.natemu.resolve()), '--config', str(out / 'natemu.toml')]
-    (out / 'command.json').write_text(json.dumps(command) + '\n')
-    env = {k: v for k, v in os.environ.items() if k != 'NATEMU_COMPILE_CACHE'}
+    lf = LaunchFile.load(a.launch).set('boot.uefi.image', str(pathlib.Path(ovmf_dir) / 'OVMF.fd'))
+    lf.set('control.socket', str(folder / 'c.sock')).table['disk'] = [{'id': 'iso', 'path': str(iso), 'readonly': True}]
+    if a.no_display: lf.table.pop('display', None)
     r = Run(a, out); r.sock = folder / 'c.sock'
     try:
-        with (out / 'stdout.log').open('wb') as so, (out / 'stderr.log').open('wb') as se:
-            r.process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=so, stderr=se, env=env, start_new_session=True)
+        with Natemu(a.natemu.resolve(), lf, out) as vm:
+            r.process = vm.proc
             try: r.drive()
             except Exception as e: r.n['error'] = f'{type(e).__name__}: {e}'
             finally:
                 if r.process.poll() is None:
                     try: r.vm.call('quit', timeout=10); r.vm.wait_stopped(timeout=30)
                     except Exception: pass
-                    if r.process.poll() is None: stop_group(r.process)
+                    if r.process.poll() is None: vm.stop()
     finally:
         shutil.rmtree(folder, ignore_errors=True)
     serial = r.serial()

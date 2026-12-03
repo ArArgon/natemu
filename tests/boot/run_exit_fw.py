@@ -2,7 +2,8 @@
 """The M2 exit test's firmware and its AP part as a 64-bit program, on the references (docs/restructure/m2-exit-firmware.md).
 
     tests/boot/run_exit_fw.py --variant firmware|program --backend qemu|kvm [--cpus 1 2 4 8] --out DIR
-    tests/boot/run_exit_fw.py --variant firmware|program --backend natemu --fexc FEXC [--cpus 1 2 4 8] --out DIR
+    tests/boot/run_exit_fw.py --variant program --backend natemu --fexc FEXC [--cpus 1 2 4 8] --out DIR
+    tests/boot/run_exit_fw.py --variant firmware --backend natemu --launch LAUNCH [--cpus 1 2 4 8] --out DIR
 
 natemu, the program variant (M2 Part 2): the program driver runs exit_prog.asm's body with CPU 0 at its start and
 every other vCPU waiting for a SIPI (`wait-for-sipi`): the description of docs/restructure/m2-exit-firmware.md. Each AP
@@ -34,6 +35,7 @@ ANSWER-MISSING, reseed); live (unset) runs it. Writes DIR/results.json (one resu
 images' sha256, the answers, the reference machine); exit 1 on a failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import argparse, hashlib, io, json, os, pathlib, re, shlex, subprocess, sys, tarfile, uuid
+from testkit.launchfile import LaunchFile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 HERE = ROOT / 'tests' / 'boot'
@@ -46,7 +48,7 @@ FW_SIZE = 0x10000                               # at 4 GiB - FW_SIZE
 BODY = smp.LOW                                  # the program's body (110000H), its start RIP 1000H further
 START = BODY + 0x1000
 RSP = 0x3E1800                                  # CPU 0's stack in the smp stub's map (never used: no stack)
-FW_RAM = 64 << 20                               # natemu's firmware runs: the references' -m 64
+FW_RAM = 64 << 20                               # the references' -m 64 (machine.ram in family.toml's launch for natemu's)
 # Per vCPU (plan section 8): decode exits, the BSP's 49 16- and 32-bit instructions and an AP's 30 in runs of up to 16
 # (19 and 16 at 1, 2, 4 and 8 CPUs, exit-fw-natemu, M2 Max, November 22); shootdowns asked, one for each peer holding a
 # writable shadow of the stub page (its counter stores) when a vCPU marks the page for its 64-bit code's translations
@@ -269,8 +271,8 @@ def run_natemu(n, images, work, fexc):
             'fault': None if bsp['stop'] == 'reached' else f"{bsp['stop']} {bsp.get('reason')}", 'aps': aps}
 
 
-def run_natemu_firmware(n, images, work, fexc):
-    """One run of the firmware in natemu's firmware boot mode (`natemu-host RUNTIME boot-linux FEXC IMAGE --firmware`): the
+def run_natemu_firmware(n, images, work, launch):
+    """One run of the firmware in natemu's firmware boot mode (`natemu-host --config LAUNCH RUNTIME boot-linux --code-shape`, the launch holding the image as `boot.firmware.image`): the
     answer `judge` reads (`exit` natemu's stop, `poweroff` for the image's PM1a write; `serial` COM1's text) with each
     vCPU's stop, where it waited, decode exits and shootdowns, and the BSP's final state and stop detail."""
     import run_slice1_vm as vm                  # tests/lib
@@ -279,9 +281,10 @@ def run_natemu_firmware(n, images, work, fexc):
     image, serial = work / 'exit_fw.bin', work / f'com1-{n}.txt'
     image.write_bytes(images['firmware']['bytes'])
     serial.unlink(missing_ok=True)
+    lf = LaunchFile.load(launch).set('boot.firmware.image', str(image)).set('machine.vcpus', n).set('serial.output', str(serial))
+    path = lf.save(work / f'launch-{n}.toml')
     try:
-        r = subprocess.run([host, runtime, 'boot-linux', fexc, image, '--firmware', '--vcpus', str(n), '--ram', hex(FW_RAM),
-                            '--serial', serial, '--watchdog-ms', '30000', *vm.CODE_SHAPE],
+        r = subprocess.run([host, '--config', path, runtime, 'boot-linux', *vm.CODE_SHAPE],
                            capture_output=True, text=True, timeout=QEMU_TIMEOUT)
     except subprocess.TimeoutExpired:
         return {'exit': 'timeout'}
@@ -309,15 +312,16 @@ def main():
     ap.add_argument('--backend', choices=('qemu', 'kvm', 'natemu'), required=True)
     ap.add_argument('--cpus', type=int, nargs='+', default=list(CPUS))
     ap.add_argument('--fexc', type=pathlib.Path)
+    ap.add_argument('--launch', type=pathlib.Path, help='--variant firmware --backend natemu: the launch file')
     ap.add_argument('--out', type=pathlib.Path, required=True)
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     images = build(a.out / 'build')
     if a.backend == 'natemu' and a.variant == 'firmware':
-        if not a.fexc: raise SystemExit('--backend natemu needs --fexc')
+        if not a.launch: raise SystemExit('--backend natemu --variant firmware needs --launch')
         results = []
         for n in a.cpus:
-            ans = run_natemu_firmware(n, images, a.out / 'natemu', a.fexc)
+            ans = run_natemu_firmware(n, images, a.out / 'natemu', a.launch)
             diffs = judge('firmware', n, ans, want_exit='poweroff') + judge_bounds(ans)
             if diffs and ans.get('exit') == 'resident':
                 st = ans['state']

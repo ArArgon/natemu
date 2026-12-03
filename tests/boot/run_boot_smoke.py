@@ -36,34 +36,37 @@ the reboot vector, then `stop_this_cpu`'s HLT loop with IF = 0; 6.12 parks no CP
 Each boot's run time (the driver's `stats.seconds`, VM start to S5), the guest's uptime and the CMOS ports' (70H, 71H)
 access counts are reported: 71H's writes grow by two for each warm-reset setup and its restore (0AH, then 0, into 0FH;
 natemu's CMOS keeps 0FH as a plain byte, as QEMU's does, and 467H is guest RAM).
-`--shadow-pool-pages N` (with `startup`): each vCPU's shadow-table pool is N pages (boot-linux's option; the default, the
+`machine.shadow_pool_pages` N in the launch (with `startup`): each vCPU's shadow-table pool is N pages (the default, the
 whole 16,384-page reservation, never fills), and the script also runs tests/boot/sparse_static.asm (built here with
 nasm, appended to the initrd as /natemu-sparse): one page in each of 300 regions 1 GiB apart, stored and read back three
 times, which needs about 600 shadow table pages a pass. Each boot must then also show `natemu-sparse-rc=42` and
 evictions on some vCPU (the driver's per-vCPU `evictions`): the full-pool reset runs on a real SMP boot
 (`boot-startup-small-pool`, N = 285, the least a launch may set; busybox alone never fills it).
-`--regions N` (with `startup`; 2 to 4): each vCPU's code area is a row of N regions (boot-linux's `--code-cache` above one
-region's worth; shared-code plan chunk 2) of which each takes only REGION_CAP bytes of code (the host's test hook
-NATEMU_REGION_CAP; in store mode the store has exactly N regions, `--shared-code`, of REGION_CAP each,
-NATEMU_STORE_REGION_CAP), so the boot's code fills region 0 and goes on in the later ones, flushing when the row is full. Each
+`--regions N` (with `startup`; 2 to 4; the launch must hold `machine.shared_code_mib` = 126 N and the two store settings):
+each vCPU's code area is a row of N regions (boot-linux's `--code-cache` above one
+region's worth; shared-code plan chunk 2) of which each takes only REGION_CAP bytes of code (the setting
+`debug.store.region_bytes`; in store mode the store has exactly N regions, `machine.shared_code_mib`, of REGION_CAP each,
+`debug.store.region_chunks`), so the boot's code fills region 0 and goes on in the later ones, flushing when the row is full. Each
 boot must then also show, on the BSP, code placed in the row's last region (the driver's `k1.peak[0]`, the active
 allocator's highest fill point across reclamations, a code-area offset: at least N - 1 regions' 128 MiB) and at least one flush
 beside the driver's first, and, on some vCPU, a flush because the row was full (`resets.code` in the `natemu-unified vcpu V`
-lines NATEMU_FP_TRAP_COUNTS prints: the store is shared, so whichever vCPU's code first finds it full flushes it and the
+lines `debug.run.counters` prints: the store is shared, so whichever vCPU's code first finds it full flushes it and the
 others join that flush; which one that is depends on timing): a real SMP boot runs its dispatcher, probes and linker through the regions' head aliases (`boot-startup-regions`, N = 2:
 a head branch that left the last region for one above would fault, where with more regions it lands on the head again
 from an odd region).
 
-    tests/boot/run_boot_smoke.py --fexc FEXC --out DIR [--vcpus 1 4] [--kernel BZIMAGE] [--initrd FILE]
+    tests/boot/run_boot_smoke.py --launch LAUNCH --out DIR [--vcpus 1 4] [--kernel BZIMAGE] [--initrd FILE]
         [--timeout SECONDS] [--only i386]
-    tests/boot/run_boot_smoke.py --only startup --host HOST --runtime RUNTIME --fexc FEXC --out DIR [--vcpus 2 4]
-        [--shadow-pool-pages N] [--regions N]
+    tests/boot/run_boot_smoke.py --only startup --host HOST --launch LAUNCH --out DIR [--vcpus 2 4] [--regions N]
 
-The compile cache is off unless NATEMU_COMPILE_CACHE is set (hermetic). Writes DIR/smoke-N.serial, DIR/smoke.json;
-exit 1 on a failure."""
+The launch file (family.toml's `launch`: the engine, and for a case's variant its shadow pool, store regions and PCID
+settings) is the framework's rendered one; the script adds the kernel, initrd, command line, vCPUs and serial file of each
+boot. Writes DIR/smoke-N.serial, DIR/smoke.json; exit 1 on a failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import argparse, json, os, pathlib, re, signal, subprocess, sys, time
 from raw_root import RAW_ROOT
+from testkit.launch import Natemu
+from testkit.launchfile import LaunchFile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 RAW = RAW_ROOT / 'kernel-census-20261028-01/dl'
@@ -82,72 +85,73 @@ def build():
     return stub, target / 'aarch64-unknown-none/release/natemu-runtime'
 
 
+def last_line(vm):
+    err = vm.stderr().strip()
+    return err.splitlines()[-1:] if err else []
+
+
+def vm_launch(a, runtime, name, **keys):
+    """The case's launch with this boot's settings: the resident the script built, the kernel and COM1's file."""
+    lf = LaunchFile.load(a.launch).set('engine.runtime', str(runtime)).set('boot.kernel.image', str(a.kernel))
+    lf.set('serial.output', str(a.out / f'{name}.serial'))
+    for k, v in keys.items(): lf.set(k.replace('__', '.'), v)
+    return lf
+
+
 def boot(stub, runtime, a, n):
     serial = a.out / f'smoke-{n}.serial'
-    cmd = [stub, '--runtime', runtime, '--fexc', a.fexc, '--kernel', a.kernel, '--initrd', a.initrd, '--cmdline', CMDLINE, '--vcpus', str(n), '--serial', serial]
+    lf = vm_launch(a, runtime, f'smoke-{n}', boot__kernel__initrd=str(a.initrd), boot__kernel__cmdline=CMDLINE, machine__vcpus=n)
     t0 = time.monotonic()
-    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-    try:
-        _, err = p.communicate(timeout=a.timeout)
-    except subprocess.TimeoutExpired:
-        p.send_signal(signal.SIGINT)
-        try:
-            _, err = p.communicate(timeout=10)
-        except subprocess.TimeoutExpired:
-            p.kill()
-            _, err = p.communicate()
+    with Natemu(stub, lf, a.out / f'smoke-{n}') as vm:
+        rc = vm.wait(a.timeout)
+        if rc is None:
+            vm.proc.send_signal(signal.SIGINT)
+            rc = vm.wait(10)
+            if rc is None: rc = vm.stop()
     text = serial.read_text(errors='replace') if serial.exists() else ''
     # The marker as busybox prints it: on a line of its own (the command line echoed in the kernel log is not).
     printed = any(line.strip() == MARKER for line in text.splitlines())
-    return dict(vcpus=n, rc=p.returncode, marker=printed, ok=printed and p.returncode == 0,
-                wall_s=round(time.monotonic() - t0, 2), stop=err.strip().splitlines()[-1:] if err else [])
+    return dict(vcpus=n, rc=rc, marker=printed, ok=printed and rc == 0,
+                wall_s=round(time.monotonic() - t0, 2), stop=last_line(vm))
 
 
 def cancel(stub, runtime, a, group=False):
     """`group`: SIGINT to the stub's whole process group, as a terminal's Ctrl-C does (the fexc servers must not get it)."""
     name = 'cancel-group' if group else 'cancel'
     serial = a.out / f'{name}.serial'
-    cmd = [stub, '--runtime', runtime, '--fexc', a.fexc, '--kernel', a.kernel, '--cmdline', 'console=ttyS0 earlyprintk=serial mitigations=off nokaslr', '--vcpus', '4',
-           '--serial', serial]
-    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, start_new_session=group)
-    time.sleep(1.5)
-    running = p.poll() is None
-    t0 = time.monotonic()
-    if group:
-        os.killpg(p.pid, signal.SIGINT)
-    else:
-        p.send_signal(signal.SIGINT)
-    try:
-        _, err = p.communicate(timeout=5)
-    except subprocess.TimeoutExpired:
-        p.kill()
-        _, err = p.communicate()
-    stop = err.strip().splitlines()[-1:] if err else []
+    lf = vm_launch(a, runtime, name, boot__kernel__cmdline='console=ttyS0 earlyprintk=serial mitigations=off nokaslr', machine__vcpus=4)
+    with Natemu(stub, lf, a.out / name) as vm:
+        p = vm.proc
+        time.sleep(1.5)
+        running = p.poll() is None
+        t0 = time.monotonic()
+        if group:
+            os.killpg(p.pid, signal.SIGINT)
+        else:
+            p.send_signal(signal.SIGINT)
+        rc = vm.wait(5)
+        if rc is None: rc = vm.stop()
+    stop = last_line(vm)
     sent = serial.stat().st_size if serial.exists() else 0
-    ok = running and p.returncode == 2 and stop == ['natemu: Cancelled'] and sent > 0
-    return dict(case=name, vcpus=4, rc=p.returncode, serial_bytes=sent, ok=ok, after_signal_s=round(time.monotonic() - t0, 2), stop=stop)
+    ok = running and rc == 2 and stop == ['natemu: Cancelled'] and sent > 0
+    return dict(case=name, vcpus=4, rc=rc, serial_bytes=sent, ok=ok, after_signal_s=round(time.monotonic() - t0, 2), stop=stop)
 
 
 def stdin_quit(stub, runtime, a):
-    serial = a.out / 'stdin-quit.serial'
-    cmd = [stub, '--runtime', runtime, '--fexc', a.fexc, '--kernel', a.kernel, '--cmdline', 'console=ttyS0 earlyprintk=serial mitigations=off nokaslr', '--serial', serial,
-           '--serial-stdin']
-    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-    p.stdin.write('a' * 64)
-    p.stdin.flush()
-    time.sleep(1.5)
-    running = p.poll() is None
-    t0 = time.monotonic()
-    p.stdin.write('\x01x')
-    p.stdin.flush()
-    try:
-        rc = p.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        p.kill()
-        rc = p.wait()
-    err = p.stderr.read()
-    p.stdin.close()
-    stop = err.strip().splitlines()[-1:] if err else []
+    lf = vm_launch(a, runtime, 'stdin-quit', boot__kernel__cmdline='console=ttyS0 earlyprintk=serial mitigations=off nokaslr',
+                   serial__stdin=True)
+    with Natemu(stub, lf, a.out / 'stdin-quit', stdin=subprocess.PIPE) as vm:
+        p = vm.proc
+        p.stdin.write(b'a' * 64)
+        p.stdin.flush()
+        time.sleep(1.5)
+        running = p.poll() is None
+        t0 = time.monotonic()
+        p.stdin.write(b'\x01x')
+        p.stdin.flush()
+        rc = vm.wait(5)
+        if rc is None: rc = vm.stop()
+    stop = last_line(vm)
     ok = running and rc == 2 and stop == ['natemu: Cancelled']
     return dict(case='stdin-quit', vcpus=1, rc=rc, ok=ok, after_escape_s=round(time.monotonic() - t0, 2), stop=stop)
 
@@ -155,18 +159,17 @@ def stdin_quit(stub, runtime, a):
 def stdin(stub, runtime, a):
     serial = a.out / 'stdin.serial'
     cmdline = 'console=ttyS0 earlyprintk=serial mitigations=off nokaslr rdinit=/bin/busybox -- sh'
-    cmd = [stub, '--runtime', runtime, '--fexc', a.fexc, '--kernel', a.kernel, '--initrd', a.initrd, '--cmdline', cmdline, '--serial', serial, '--serial-stdin']
+    lf = vm_launch(a, runtime, 'stdin', boot__kernel__initrd=str(a.initrd), boot__kernel__cmdline=cmdline, serial__stdin=True)
     t0 = time.monotonic()
-    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-    try:
-        _, err = p.communicate('\n' * 64 + 'echo hello-$((6*7))\npoweroff -f\n', timeout=a.timeout)
-    except subprocess.TimeoutExpired:
-        p.kill()
-        _, err = p.communicate()
+    with Natemu(stub, lf, a.out / 'stdin', stdin=subprocess.PIPE) as vm:
+        vm.proc.stdin.write(('\n' * 64 + 'echo hello-$((6*7))\npoweroff -f\n').encode())
+        vm.proc.stdin.close()
+        rc = vm.wait(a.timeout)
+        if rc is None: rc = vm.stop()
     text = serial.read_text(errors='replace') if serial.exists() else ''
     printed = any(line.rstrip().endswith('hello-42') for line in text.splitlines())
-    return dict(case='stdin', vcpus=1, rc=p.returncode, marker=printed, ok=printed and p.returncode == 0,
-                wall_s=round(time.monotonic() - t0, 2), stop=err.strip().splitlines()[-1:] if err else [])
+    return dict(case='stdin', vcpus=1, rc=rc, marker=printed, ok=printed and rc == 0,
+                wall_s=round(time.monotonic() - t0, 2), stop=last_line(vm))
 
 
 def newc(files):
@@ -188,19 +191,16 @@ def i386(stub, runtime, a):
     serial = a.out / 'i386.serial'
     cmdline = ('console=ttyS0 earlyprintk=serial mitigations=off nokaslr rdinit=/bin/busybox -- sh -c '
                '"/natemu-i386; echo natemu-i386-rc=$?; poweroff -f"')
-    cmd = [stub, '--runtime', runtime, '--fexc', a.fexc, '--kernel', a.kernel, '--initrd', initrd, '--cmdline', cmdline, '--serial', serial]
+    lf = vm_launch(a, runtime, 'i386', boot__kernel__initrd=str(initrd), boot__kernel__cmdline=cmdline)
     t0 = time.monotonic()
-    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-    try:
-        _, err = p.communicate(timeout=a.timeout)
-    except subprocess.TimeoutExpired:
-        p.kill()
-        _, err = p.communicate()
+    with Natemu(stub, lf, a.out / 'i386') as vm:
+        rc = vm.wait(a.timeout)
+        if rc is None: rc = vm.stop()
     lines = [line.strip() for line in (serial.read_text(errors='replace') if serial.exists() else '').splitlines()]
     want = ['natemu-i386: int80', 'natemu-i386: sysenter', 'natemu-i386-ok', 'natemu-i386-rc=42']
     seen = [w for w in want if w in lines]
-    return dict(case='i386', vcpus=1, rc=p.returncode, seen=seen, ok=seen == want and p.returncode == 0,
-                wall_s=round(time.monotonic() - t0, 2), stop=err.strip().splitlines()[-1:] if err else [],
+    return dict(case='i386', vcpus=1, rc=rc, seen=seen, ok=seen == want and rc == 0,
+                wall_s=round(time.monotonic() - t0, 2), stop=last_line(vm),
                 last=[line for line in lines if line][-3:])
 
 
@@ -253,13 +253,13 @@ def startup_judge(n, mailbox, rep, fields):
 
 
 REGION_BYTES = 128 << 20          # natemu_abi::execution::cache::REGION_BYTES
-REGION_CAP = 4 << 20              # code bytes a region takes under `--regions` (NATEMU_REGION_CAP)
-STORE_CHUNK_BYTES = 256 << 10      # natemu_abi::execution::cache::store::CHUNK_BYTES (NATEMU_STORE_REGION_CAP counts them)
+REGION_CAP = 4 << 20              # code bytes a region takes under `--regions` (the case's debug.store.region_bytes)
 
 
 def startup(a, n, mailbox):
     """One `startup` boot: the driver's report, the script's fields, the judge's differences, the run's time."""
-    pool = a.shadow_pool_pages
+    lf = LaunchFile.load(a.launch)
+    pool = lf.get('machine.shadow_pool_pages')
     name = f"startup-{'mailbox' if mailbox else 'no-mailbox'}-n{n}{f'-pool{pool}' if pool else ''}{f'-regions{a.regions}' if a.regions else ''}"
     serial = a.out / f'{name}.serial'
     initrd, cmdline = a.initrd, STARTUP_CMDLINE
@@ -272,23 +272,15 @@ def startup(a, n, mailbox):
         initrd.write_bytes(base + bytes(-len(base) % 4) + newc([('natemu-sparse', 0o100755, prog.read_bytes())]))
         cmdline = STARTUP_CMDLINE.replace('echo natemu-script=done;', '/natemu-sparse; echo natemu-sparse-rc=$?; echo natemu-script=done;')
         assert cmdline != STARTUP_CMDLINE
-    cmd = [a.host, a.runtime, 'boot-linux', a.fexc, a.kernel, '--initrd', initrd, '--cmdline', cmdline,
-           '--vcpus', str(n), '--serial', serial, *([] if mailbox else ['--no-mailbox']),
-           *(['--shadow-pool-pages', str(pool)] if pool else []),
+    lf.set('boot.kernel.image', str(a.kernel)).set('boot.kernel.initrd', str(initrd)).set('boot.kernel.cmdline', cmdline)
+    lf.set('machine.vcpus', n).set('machine.mailbox', mailbox).set('serial.output', str(serial))
+    launch = lf.save(a.out / f'{name}.launch.toml')
+    cmd = [a.host, '--config', launch, lf.get('engine.runtime'), 'boot-linux',
            # (More than N - 1 regions' worth of code and less than N's.)
-           *(['--code-cache', str((a.regions - 1) * REGION_BYTES + (64 << 20))] if a.regions else []),
-           # (The store, where code is placed: exactly N regions of 126 MiB, each taking REGION_CAP of code.)
-           *(['--shared-code', str(a.regions * 126)] if a.regions else [])]
-    env = dict(os.environ)
-    env.pop('NATEMU_REGION_CAP', None)
-    env.pop('NATEMU_STORE_REGION_CAP', None)
-    if a.regions:
-        env['NATEMU_FP_TRAP_COUNTS'] = '1'   # (each vCPU's unified counters on stderr at the end: its resets by cause)
-        env['NATEMU_REGION_CAP'] = str(REGION_CAP)
-        env['NATEMU_STORE_REGION_CAP'] = str(REGION_CAP // STORE_CHUNK_BYTES)
+           *(['--code-cache', str((a.regions - 1) * REGION_BYTES + (64 << 20))] if a.regions else [])]
     t0 = time.monotonic()
     try:
-        r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, timeout=a.timeout, env=env)
+        r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, timeout=a.timeout)
         out, err, rc = r.stdout, r.stderr, r.returncode
     except subprocess.TimeoutExpired as e:
         text = lambda b: b.decode(errors='replace') if isinstance(b, bytes) else b or ''
@@ -331,7 +323,7 @@ def startup(a, n, mailbox):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--fexc', required=True)
+    ap.add_argument('--launch', required=True, type=pathlib.Path)
     ap.add_argument('--out', required=True, type=pathlib.Path)
     ap.add_argument('--vcpus', type=int, nargs='+', help='default 1 4 (startup: 2 4)')
     ap.add_argument('--kernel', default=RAW / 'linux')
@@ -339,16 +331,12 @@ def main():
     ap.add_argument('--timeout', type=float, default=120)
     ap.add_argument('--only', choices=['i386', 'startup'])
     ap.add_argument('--host', help='startup: the program driver (natemu-host)')
-    ap.add_argument('--runtime', help='startup: the resident')
-    ap.add_argument('--shadow-pool-pages', type=int, help="startup: each vCPU's shadow pool in pages (boot-linux's); each "
-                    'boot must then also have filled it at least once (vCPU 0\'s evictions)')
     ap.add_argument('--regions', type=int, choices=(2, 3, 4), help="startup: each vCPU's code area a row of this many regions, "
                     'each taking REGION_CAP bytes; each boot must then also have placed code in a later region')
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
-    os.environ.setdefault('NATEMU_COMPILE_CACHE', 'off')
     if a.only == 'startup':
-        if not (a.host and a.runtime): raise SystemExit('--only startup needs --host and --runtime')
+        if not a.host: raise SystemExit('--only startup needs --host')
         results = []
         for n in a.vcpus or [2, 4]:
             for mailbox in (True, False):
