@@ -262,7 +262,9 @@ needs = { cores = 3, perf = true }
 
 [suite.cases."k1-c4"]
 argv = ["tests/system/run_k1.py", "--cpus", "4", "--timeout", "1500", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-needs = { exclusive = true, why = "each run killed after 300 s: a 4-vCPU run at block size 1 exceeded it in the parallel phase at -j 6 (par k1 steps now take one slot per vCPU and a 450 s kill: oversubscribed P cores were the cause)" }
+# One performance core per vCPU, as the other k1 shards: the 300 s kill it once exceeded at -j 6 came from oversubscribed
+# P cores, and the kill is 1500 s now (--timeout); nothing here is timed.
+needs = { cores = 4, perf = true }
 rerun = true
 
 # U7: K1's count checks that once depended on which vCPU of a shared store placed, linked or was stopped first, on their
