@@ -4,7 +4,7 @@ OUT/NAME.serial, one JSON record appended to OUT/runs.jsonl. Kernel command line
 ct=SUITE part=PART`. EMU: natemu (the stub: env STUB, RUNTIME, FEXC; compile cache off) or qemu (TCG thread=multi, the
 like-for-like CPU model of natemu-raw/bench-20261105-03/scripts/bench.py). The run ends at the guest's poweroff after
 CT-END, or at CAP seconds (env CT_CAP, default 3600). A foreign emulator process seen while running is recorded
-(`contended`). Exit 0 when CT-END was reached, 1 otherwise. Run it through vm.sh (the VM lock and the idle check)."""
+(`contended`). Exit 0 when CT-END was reached, 1 otherwise."""
 import json, os, re, signal, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
