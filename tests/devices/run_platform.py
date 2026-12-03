@@ -44,7 +44,7 @@ KERNEL_DEB_SHA = '7794643cf4560de2a7e3b069e8ca8511ad2a568d652ea285f0fe051f79bc9e
 MODULES = ('pvpanic_mmio', 'psmouse', 'bochs', 'drm_kms_helper')
 APPLETS = ('sh', 'mount', 'nproc', 'uname', 'modprobe', 'cat', 'grep', 'ls', 'basename', 'readlink', 'dmesg', 'sync',
            'poweroff', 'reboot', 'sleep', 'stty')
-# mapped-bar (debug.mapped_testdev, crates/host/src/pci/mapped_testdev.rs): the test function's identity, its region,
+# mapped-bar (debug.io.mapped_testdev, crates/host/src/pci/mapped_testdev.rs): the test function's identity, its region,
 # the pattern the guest writes into it (word k, little-endian), the value it writes to FILL (the host's pattern is
 # MAPPED_FILL ^ k * 9E3779B97F4A7C15H) and the base it moves the region to.
 MAPPED_SUBSYSTEM = '0x0100'
@@ -339,7 +339,7 @@ for item in $cmdline; do case "$item" in platform_case=*) name=${item#*=};; esac
 echo "PLATFORM-BEGIN case=$name cpus=$(nproc) kernel=$(uname -r)"
 test "$(uname -r)" = '@KVER@' || fail kernel
 
-# pci-multibar (debug.pci_testdev): the PCI test function's two functions as the stock kernel leaves them with no driver
+# pci-multibar (debug.io.pci_testdev): the PCI test function's two functions as the stock kernel leaves them with no driver
 # bound, reported for the runner to judge: the PCI lines of dmesg; per function (found by vendor and device) the
 # Command register before and after `enable` (the kernel's pci_enable_device: memory and I/O decoding), the BARs of
 # `resource`, BAR0's header (test 2 selected by its byte at offset 0) through /dev/mem, BAR1's (test 1 of BAR1, test 4)
@@ -375,7 +375,7 @@ case_pci_multibar() {
   pass
 }
 
-# mapped-bar (debug.mapped_testdev): the mapped-memory test function (vendor 1b36, device 0005, subsystem 0100), no
+# mapped-bar (debug.io.mapped_testdev): the mapped-memory test function (vendor 1b36, device 0005, subsystem 0100), no
 # driver bound. `enable` turns memory decoding on, which maps BAR0 (2 MiB of device memory); the init writes the
 # pattern (/mapped-pattern) into it and reads it back (bin/mapped-tool i and o: through an mmap of /dev/mem, whose
 # read and write stop at the end of RAM), reads BAR2's SUM (the host's sum of the region's words), writes FILL and reads

@@ -98,7 +98,7 @@ params = { timeout = 120 }
 [suite.cases."platform-selfcheck"]
 argv = ["tests/devices/run_platform.py", "self-check"]
 
-# pci-multibar: the PCI test function (debug.pci_testdev: QEMU's pci-testdev, vendor 1B36H device 0005H) as functions 0
+# pci-multibar: the PCI test function (debug.io.pci_testdev: QEMU's pci-testdev, vendor 1B36H device 0005H) as functions 0
 # and 1 of one slot, no driver bound: the kernel finds both and the root bridge's I/O window C000H-FFFFH, claims every
 # BAR where natemu's launch placed it, and `enable` turns decoding on; BAR0 (memory, /dev/mem) and BAR1 (I/O, /dev/port)
 # read the selected test's header, function 1's 64-bit BAR2 its offsets; S5 ends the run. At 1 and 2 vCPUs.
@@ -124,7 +124,7 @@ argv = ["tests/devices/run_platform.py", "run", "--natemu", "{natemu_stub}", "--
         "--inputs", "{raw}/devices-platform/platform", "--out", "{out}", "--case", "pci-multibar", "--vcpus", "2"]
 launch = { debug = { io = { pci_testdev = true } } }
 
-# mapped-bar (mapped-device-memory plan Task 4): the mapped-memory test function (debug.mapped_testdev: vendor 1B36H
+# mapped-bar (mapped-device-memory plan Task 4): the mapped-memory test function (debug.io.mapped_testdev: vendor 1B36H
 # device 0005H subsystem 0100H), no driver bound. BAR0 is 2 MiB of host-backed device memory the guest reads and writes
 # natively: the init writes a pattern into it through an mmap of /dev/mem and reads it back, compares BAR2's SUM (the
 # host's sum, through a second mapping of the object) and FILL (the host's pattern), then moves BAR0 through the sysfs
