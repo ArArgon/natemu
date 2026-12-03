@@ -37,16 +37,15 @@ class Options(unittest.TestCase):
 
     def test_the_timing_log_only_when_asked(self):
         a = self.args(True)
-        cmd = run_paper.phase_command(a, 'disk', 'bench-1')
-        lf = LaunchFile.load(cmd[2])
+        lf = run_paper.phase_command(a, 'disk', 'bench-1').launch
         self.assertEqual(lf.get('debug.run.perf_log'), str(a.out / 'perf-bench-1.log'))
-        self.assertIsNone(LaunchFile.load(run_paper.phase_command(self.args(False), 'disk', 'bench-1')[2]).get('debug.run.perf_log'))
+        self.assertIsNone(run_paper.phase_command(self.args(False), 'disk', 'bench-1').launch.get('debug.run.perf_log'))
 
     def test_a_boot_is_the_cases_launch_with_this_boots_settings(self):
         a = self.args(False)
-        cmd = run_paper.phase_command(a, 'disk', 'setup')
-        self.assertEqual(cmd[:2], ['natemu', '--config']); self.assertEqual(cmd[2], a.out / 'launch-setup.toml')
-        lf = LaunchFile.load(cmd[2])
+        vm = run_paper.phase_command(a, 'disk', 'setup')
+        self.assertEqual(vm.argv, ['natemu', '--config', str(a.out / 'setup' / 'launch.toml')])
+        lf = vm.launch
         self.assertEqual((lf.get('boot.kernel.image'), lf.get('boot.kernel.initrd'), lf.get('machine.ram'), lf.get('machine.vcpus'),
                           lf.get('disk.root.path')), ('in/vmlinuz', 'in/initrd.img', '2G', 4, 'disk'))
         self.assertEqual((lf.get('engine.compile_cache'), lf.get('engine.speculation_barriers')), ('off', True))
@@ -54,13 +53,14 @@ class Options(unittest.TestCase):
     def test_natemu_set_is_passed_on_as_set(self):
         """The bench harness's platform-device switches (testkit/harness/bench.py) reach natemu as --set."""
         args = self.args(False); args.natemu_set = ['machine.ps2=false', 'machine.smbios=false']
-        self.assertEqual(run_paper.phase_command(args, 'disk', 'setup')[-4:], ['--set', 'machine.ps2=false', '--set', 'machine.smbios=false'])
-        self.assertNotIn('--set', run_paper.phase_command(self.args(False), 'disk', 'setup'))
+        self.assertEqual(run_paper.phase_command(args, 'disk', 'setup').argv[-4:], ['--set', 'machine.ps2=false', '--set', 'machine.smbios=false'])
+        self.assertNotIn('--set', run_paper.phase_command(self.args(False), 'disk', 'setup').argv)
 
     def test_a_hidden_afp_must_show_in_the_startup_line(self):
         t = pathlib.Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, t, True)
-        (t / 'stderr-bench-1.log').write_text('natemu: cpu: x86-64-v3\nnatemu: fp: fast mode\n')
-        (t / 'stderr-bench-2.log').write_text('natemu: fp: fast mode, degraded (host lacks FEAT_AFP)\n')
+        for phase in ('bench-1', 'bench-2'): (t / phase).mkdir()
+        (t / 'bench-1' / 'stderr.log').write_text('natemu: cpu: x86-64-v3\nnatemu: fp: fast mode\n')
+        (t / 'bench-2' / 'stderr.log').write_text('natemu: fp: fast mode, degraded (host lacks FEAT_AFP)\n')
         hidden = LaunchFile({'debug': {'translation': {'hide_features': ['flagm2', 'afp']}}})
         self.assertEqual(run_paper.fp_line(t, 'bench-1'), 'natemu: fp: fast mode')
         self.assertFalse(run_paper.afp_as_asked(run_paper.fp_line(t, 'bench-1'), hidden))

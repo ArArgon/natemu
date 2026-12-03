@@ -13,6 +13,7 @@ natemu-host takes the same format: `[host, '--config', launch, *sets({...}), run
 """
 import os
 import pathlib
+import pty
 import re
 import signal
 import subprocess
@@ -47,7 +48,9 @@ class Natemu:
     another file. `sets` are extra command-line words, as `sets()` gives them. Leaving the `with` block stops the group.
     `stdin` and `stdout` replace the defaults (/dev/null, WORKDIR/stdout.log): `subprocess.PIPE` for a pipe the caller
     writes (`proc.stdin`; with `serial.stdin`, the guest's console input) or reads (a test of what happens when nobody
-    does), or a pty's file descriptor."""
+    does), or a pty's file descriptor. A launch with `serial.stdin` and neither given gets a pty console: natemu's standard
+    input and output are the pty, COM1 on standard output unless the launch names a file, and the caller reads and writes
+    the guest's console through `console` (the pty's controller descriptor, closed by `stop`)."""
 
     def __init__(self, binary, launch: pathlib.Path | LaunchFile, workdir, sets: Sequence[str] = (), stdin=None, stdout=None,
                  preexec_fn=None):
@@ -56,19 +59,32 @@ class Natemu:
         self.preexec_fn = preexec_fn            # run in the child before exec (a resource limit, say)
         self.launch = launch if isinstance(launch, LaunchFile) else LaunchFile.load(launch)
         self.proc: subprocess.Popen | None = None
+        self.console: int | None = None
+
+    @property
+    def argv(self) -> list[str]:
+        """natemu's command line: `binary --config WORKDIR/launch.toml [--set ...]`."""
+        return [str(self.binary), '--config', str(self.workdir / 'launch.toml'), *self.sets]
 
     def start(self) -> 'Natemu':
         if not self.launch.get('engine.compile_cache'):
             raise LaunchError('the launch names no engine.compile_cache: every launch gets the framework\'s cache '
                               '(the rendered {launch}) or "off"')
         self.workdir.mkdir(parents=True, exist_ok=True)
-        if not self.launch.get('serial.output'): self.launch.set('serial.output', str(self.workdir / 'serial.log'))
-        path = self.launch.save(self.workdir / 'launch.toml')
-        with open(self.workdir / 'stdout.log', 'wb') as out, open(self.workdir / 'stderr.log', 'wb') as err:
-            self.proc = subprocess.Popen([str(self.binary), '--config', str(path), *self.sets],
-                                         stdin=subprocess.DEVNULL if self.stdin is None else self.stdin,
-                                         stdout=out if self.stdout is None else self.stdout, stderr=err,
-                                         start_new_session=True, preexec_fn=self.preexec_fn)
+        stdin, stdout, tty = self.stdin, self.stdout, None
+        if self.launch.get('serial.stdin') and stdin is None and stdout is None:
+            self.console, tty = pty.openpty()
+            stdin = stdout = tty
+            if not self.launch.get('serial.output'): self.launch.set('serial.output', 'stdout')
+        elif not self.launch.get('serial.output'): self.launch.set('serial.output', str(self.workdir / 'serial.log'))
+        self.launch.save(self.workdir / 'launch.toml')
+        try:
+            with open(self.workdir / 'stdout.log', 'wb') as out, open(self.workdir / 'stderr.log', 'wb') as err:
+                self.proc = subprocess.Popen(self.argv, stdin=subprocess.DEVNULL if stdin is None else stdin,
+                                             stdout=out if stdout is None else stdout, stderr=err,
+                                             start_new_session=True, preexec_fn=self.preexec_fn)
+        finally:
+            if tty is not None: os.close(tty)
         return self
 
     def __enter__(self) -> 'Natemu':
@@ -80,6 +96,7 @@ class Natemu:
     # --- what it did ---
 
     def serial(self) -> str:
+        if self.launch.get('serial.output') == 'stdout': return ''       # a console: the caller reads it
         f = pathlib.Path(self.launch.get('serial.output') or self.workdir / 'serial.log')
         try: return clean(f.read_bytes())
         except FileNotFoundError: return ''
@@ -131,6 +148,7 @@ class Natemu:
                 self._signal(signal.SIGKILL)
                 self.proc.wait()
         self._signal(signal.SIGKILL)            # whatever the group left behind
+        if self.console is not None: os.close(self.console); self.console = None
         return self.proc.returncode
 
     def _signal(self, sig: int) -> None:

@@ -78,6 +78,7 @@ import subprocess
 import sys
 import time
 
+from testkit.launch import Natemu
 from testkit.launchfile import LaunchFile
 from io_common import clone, IMAGE_FORMATS, ROOT, VM_LOCK, check_image_format, overlay_create, digest, qcow2_input, qcow2_problems, raw_of, raw_shortfall, stop_group, write_json
 from run_net_linux import lan_address
@@ -355,14 +356,14 @@ def prepare(inputs):
 
 def command(args, disk, cache, phase='use'):
     cmdline = CMDLINE + (' mitigations=off' if args.mitigations_off else '') + (' natemu.profile=1' if getattr(args, 'sample_us', None) else '')
-    if args.backend == 'natemu':   # the framework's launch with this launch's run-time settings, saved as OUT/launch-PHASE.toml
+    if args.backend == 'natemu':   # the framework's launch with this launch's run-time settings, natemu's files in OUT/PHASE/
         lf = (LaunchFile.load(args.launch).set('boot.kernel.image', str(args.inputs / 'vmlinuz')).set('boot.kernel.initrd', str(args.inputs / 'initrd.img'))
               .set('boot.kernel.cmdline', cmdline).set('disk.disk0.path', str(disk)).set('engine.compile_cache', str(cache)))
         if getattr(args, 'image_format', 'raw') == 'overlay': lf.set('disk.disk0.backing', str((args.inputs / 'disk.raw').resolve()))
         if args.perf_log: lf.set('debug.run.perf_log', str(args.out / f'perf-{phase}.log'))
         if getattr(args, 'sample_us', None): lf.set('debug.profile.name', str(args.out / f'sample-{phase}')).set('debug.profile.interval_us', args.sample_us)
-        return [getattr(args, 'natemu', None) or ROOT / 'target/release/natemu', '--config', lf.save(args.out / f'launch-{phase}.toml'),
-                *(w for kv in getattr(args, 'natemu_set', []) for w in ('--set', kv))]
+        return Natemu(getattr(args, 'natemu', None) or ROOT / 'target/release/natemu', lf, args.out / phase,
+                      [w for kv in getattr(args, 'natemu_set', []) for w in ('--set', kv)])
     if args.backend == 'kvm':   # the x86 reference machine: Debian's QEMU (the run's snapshot) in the builds' container, as ltp32's reference boots
         qemu = ('qemu-system-x86_64 -enable-kvm -cpu host,-pku -nodefaults -display none -serial stdio -no-reboot '
                 f'-m {args.ram * 1024} -smp {args.vcpus} -kernel /b/vmlinuz -initrd /b/initrd.img -append {shlex.quote(cmdline)} '
@@ -382,19 +383,35 @@ def command(args, disk, cache, phase='use'):
             '-device', 'virtio-rng-pci']
 
 
+def stderr_log(work, phase):
+    """A launch's standard error: WORK/PHASE/stderr.log (natemu's launch.toml and stdout.log beside it)."""
+    return work / phase / 'stderr.log'
+
+
+def argv(cmd):
+    """The command line a launch runs, as words (natemu's: `natemu --config OUT/PHASE/launch.toml [--set ...]`)."""
+    return cmd.argv if isinstance(cmd, Natemu) else [str(c) for c in cmd]
+
+
 def launch(cmd, work, phase, host, limit, script='io5'):
     """Boot, log in on the console, run SCRIPT.sh PHASE HOST (served from `host`), power off. Returns (exit status, timed
-    out, seconds). The script's console markers start with "SCRIPT-upper-cased " ("IO5 "); tests/bench/run_paper.py
-    runs its own script through this too."""
+    out, seconds). `cmd` is natemu (a `Natemu` whose launch puts COM1 on its pty console, serial.stdin) or another
+    backend's command line, run on a pty here. The script's console markers start with "SCRIPT-upper-cased " ("IO5 ");
+    tests/bench/run_paper.py runs its own script through this too."""
     tag = script.upper().encode()
-    master, slave = pty.openpty()
     log = open(work / f'serial-{phase}.log', 'wb')
     # Host arrival time of each marker line on CLOCK_UPTIME_RAW, natemu's perf-log clock (Python's monotonic_ns counts from
     # process start on macOS).
     stamps = open(work / f'markers-{phase}.tsv', 'w'); pending = b''
-    p = subprocess.Popen([str(c) for c in cmd], stdin=slave, stdout=slave, stderr=open(work / f'stderr-{phase}.log', 'wb'),
-                         start_new_session=True)
-    os.close(slave)
+    if isinstance(cmd, Natemu):
+        p = cmd.start().proc; master = cmd.console
+        assert master is not None, "natemu's launch must put COM1 on the console (serial.stdin)"
+    else:
+        stderr_log(work, phase).parent.mkdir(exist_ok=True)
+        master, slave = pty.openpty()
+        p = subprocess.Popen([str(c) for c in cmd], stdin=slave, stdout=slave, stderr=open(stderr_log(work, phase), 'wb'),
+                             start_new_session=True)
+        os.close(slave)
     t0 = time.time(); deadline = t0 + limit; buf = b''
     # The serial line ends lines with \r\r\n; the end marker is computed in the guest so the echoed command cannot match.
     steps = ((rb'login: $', 'root\n'), (rb'Password: $', PASSWORD + '\n'), (rb'# $',
@@ -424,8 +441,11 @@ def launch(cmd, work, phase, host, limit, script='io5'):
     except TimeoutError as e:
         timed_out = p.poll() is None
         print(f'  {phase}: no {e.args[0]!r}', flush=True)
-    if p.poll() is None: stop_group(p)
-    os.close(master); log.close(); stamps.close()
+    if isinstance(cmd, Natemu): cmd.stop()
+    else:
+        if p.poll() is None: stop_group(p)
+        os.close(master)
+    log.close(); stamps.close()
     return p.wait(), timed_out, round(time.time() - t0, 1)
 
 
@@ -484,7 +504,7 @@ def judge(work, phase, code, timed_out, i386=False, reference=False):
         if not reference:
             if values.get('i386-check', ['?'])[0] != I386_CHECK: problems.append(f'i386 check {values.get("i386-check")}: not the x86 reference\'s {I386_CHECK}')
             problems += [f'i386 check, x87: {p}' for p in x87_far([l for l in check if l.startswith('x87: ')])]
-    if 'natemu: network:' in (work / f'stderr-{phase}.log').read_text(errors='replace'): problems.append('natemu network guest-error lines')
+    if 'natemu: network:' in stderr_log(work, phase).read_text(errors='replace'): problems.append('natemu network guest-error lines')
     return {'steps': steps, 'values': values, 'problems': problems}
 
 
@@ -527,7 +547,7 @@ def run(args):
     clone(args.inputs / PYTHON, serve / 'py.tar.xz')
     server, host = serve_files(serve)
     result = {'image_format': args.image_format, 'transport': args.transport, 'qcow2_prep_seconds': prep if qcow and not overlay else None, 'backend': args.backend, 'vcpus': args.vcpus, 'ram_gib': args.ram, 'host': host, 'inputs': recorded,
-              'speculation_barriers': args.speculation_barriers, 'mitigations_off': args.mitigations_off, 'solo_build': args.solo_build, 'i386': args.i386, 'perf_log': args.perf_log, **({'sample_us': args.sample_us} if getattr(args, 'sample_us', None) else {}), 'command': [str(c) for c in command(args, disk, 'CACHE')],
+              'speculation_barriers': args.speculation_barriers, 'mitigations_off': args.mitigations_off, 'solo_build': args.solo_build, 'i386': args.i386, 'perf_log': args.perf_log, **({'sample_us': args.sample_us} if getattr(args, 'sample_us', None) else {}), 'command': argv(command(args, disk, 'CACHE')),
               'natemu': digest(args.natemu or ROOT / 'target/release/natemu') if args.backend == 'natemu' else None,
               'qemu': subprocess.run([QEMU, '--version'], capture_output=True, text=True).stdout.splitlines()[0] if args.backend == 'qemu' else None, 'phases': {}}
     try:
@@ -679,7 +699,7 @@ def profile(args):
                                            'mitigations_off': args.mitigations_off, 'ok': ok,
                                            'allocated': allocated, 'snapshot_allocated': args.snapshot.stat().st_blocks * 512,
                                            'contended': contended,
-                                           'command': [str(c) for c in command(args, 'DISK', 'CACHE', 'STEP')]})
+                                           'command': argv(command(args, 'DISK', 'CACHE', 'STEP'))})
     print('OK' if ok else 'FAILED', args.out)
     return 0 if ok else 1
 

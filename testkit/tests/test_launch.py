@@ -130,3 +130,24 @@ def test_preexec_fn_runs_in_the_child(tmp_path, fake):
     with launch.Natemu(fake, path, tmp_path / 'w', preexec_fn=lambda: os.environ.__setitem__('X', '1') or marker.write_text('x')) as vm:
         assert vm.wait(10) == 0
     assert marker.exists()
+
+
+def test_serial_stdin_gets_a_pty_console(tmp_path):
+    """A launch with serial.stdin and no stdin/stdout given: natemu's standard input and output are a pty, COM1 on standard
+    output; the caller talks to the guest through `console`, which `stop` closes."""
+    f = tmp_path / 'natemu'
+    f.write_text(f'#!{sys.executable}\nimport os, sys\nprint("tty" if os.isatty(0) and os.isatty(1) else "no", flush=True)\n'
+                 'print("got " + sys.stdin.readline().strip(), flush=True)\n')
+    f.chmod(0o755)
+    lf = LaunchFile({'engine': {'compile_cache': 'off'}, 'serial': {'stdin': True}})
+    with launch.Natemu(f, lf, tmp_path / 'w') as vm:
+        os.write(vm.console, b'hello\n')
+        seen, end = b'', time.monotonic() + 10
+        while b'got hello' not in seen and time.monotonic() < end:
+            try: seen += os.read(vm.console, 4096)
+            except OSError: break
+        assert vm.wait(10) == 0
+    assert b'tty' in seen and b'got hello' in seen, seen
+    assert vm.console is None and vm.serial() == ''
+    assert tomllib.loads((tmp_path / 'w' / 'launch.toml').read_text())['serial'] == {'stdin': True, 'output': 'stdout'}
+    assert vm.argv == [str(f), '--config', str(tmp_path / 'w' / 'launch.toml')]

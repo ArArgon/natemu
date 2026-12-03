@@ -40,7 +40,7 @@ class Console(unittest.TestCase):
         """--i386's first boot passes with the reference's check hash, package list and x87 lines; a wrong hash, a wrong
         package list, an x87 value too far from the reference's or a missing x87 line each fail it."""
         t = pathlib.Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, t, True)
-        (t / 'stderr-use.log').write_text('')
+        (t / 'use').mkdir(); (t / 'use' / 'stderr.log').write_text('')
         x87 = run_io5.I386_X87.strip().splitlines()
 
         def problems(check=run_io5.I386_CHECK, packages=run_io5.I386_PACKAGES, lines=x87):
