@@ -12,14 +12,19 @@ harness = "runner"
 params = { timeout = 300 }
 needs = { cores = 1 }
 
+[suite.launch]
+machine = { ram = "256M" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}" }
+debug.run = { watchdog = 4 }
+
 [suite.cases."unsupported"]
-argv = ["tests/diag/run_diag.py", "--case", "unsupported", "--stub", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/diag/run_diag.py", "--case", "unsupported", "--stub", "{natemu_stub}", "--launch", "{launch}", "--out", "{out}"]
 smoke = true
 
 [suite.cases."spin"]
-argv = ["tests/diag/run_diag.py", "--case", "spin", "--stub", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/diag/run_diag.py", "--case", "spin", "--stub", "{natemu_stub}", "--launch", "{launch}", "--out", "{out}"]
 smoke = true
 
 [suite.cases."host-wait"]
-argv = ["tests/diag/run_diag.py", "--case", "host-wait", "--stub", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/diag/run_diag.py", "--case", "host-wait", "--stub", "{natemu_stub}", "--launch", "{launch}", "--out", "{out}"]
 smoke = true

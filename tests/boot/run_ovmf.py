@@ -3,7 +3,7 @@
 instruction in 64-bit mode, on the references (docs/dev/real-code-suites.md).
 
     tests/boot/run_ovmf.py --backend qemu|kvm [--entries reset main32] --out DIR
-    tests/boot/run_ovmf.py --backend natemu --fexc FEXC [--entries reset main32] --out DIR
+    tests/boot/run_ovmf.py --backend natemu --launch LAUNCH [--entries reset main32] --out DIR
 
 The image comes from the framework's build (NATEMU_INPUT_OVMF, tests/boot/built_inputs.py: OVMF.fd, SECFV.Fv.map and
 provenance.json). SEC's entry is the SecMain line of SECFV.Fv.map (the address the reset vector itself finds in the
@@ -36,6 +36,7 @@ its value. A run that ends elsewhere names its stop, RIP, CS and mode in the dif
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import argparse, datetime, json, os, pathlib, re, shlex, shutil, struct, subprocess, sys, tempfile
+from testkit.launchfile import LaunchFile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools' / 'bench' / 'smp'), str(ROOT / 'tools' / 'reference')]
@@ -170,15 +171,16 @@ def natemu_answer(out: dict, sec: int) -> dict:
             'natemu': {'stop': out['stop'], 'reason': out['reason'], 'native': out['vcpus'][0]['native']}}
 
 
-def run_natemu(entry: str, img: pathlib.Path, sec: int, work: pathlib.Path, fexc: str) -> dict:
+def run_natemu(entry: str, img: pathlib.Path, sec: int, work: pathlib.Path, launch: pathlib.Path) -> dict:
     """One entry in natemu's firmware boot mode, to SEC's entry (see the module doc)."""
     import run_slice1_vm as vm                  # tests/lib
     host, runtime = vm.build()
     work.mkdir(parents=True, exist_ok=True)
+    lf = LaunchFile.load(launch).set('boot.firmware.image', str(img))    # (machine.ram, MEM_MB, and the watchdog: the launch)
+    if entry == 'main32': lf.set('boot.firmware.start', 'flat32')
     try:
-        r = subprocess.run([host, runtime, 'boot-linux', fexc, img, '--firmware', *(['--firmware-start', 'flat32'] if entry == 'main32' else []),
-                            '--ram', hex(MEM_MB << 20), '--stop-at', hex(sec), '--watchdog-ms', '60000', *vm.CODE_SHAPE],
-                           capture_output=True, text=True, timeout=NATEMU_TIMEOUT)
+        r = subprocess.run([host, '--config', lf.save(work / f'{entry}.launch.toml'), runtime, 'boot-linux', '--stop-at', hex(sec),
+                            *vm.CODE_SHAPE], capture_output=True, text=True, timeout=NATEMU_TIMEOUT)
     except subprocess.TimeoutExpired:
         return {'stop': 'timeout'}
     (work / f'{entry}.stderr').write_text(r.stderr)
@@ -273,10 +275,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--backend', choices=('qemu', 'kvm', 'natemu'), required=True)
     ap.add_argument('--entries', nargs='+', choices=ENTRIES, default=list(ENTRIES))
-    ap.add_argument('--fexc', help='natemu: the compiler')
+    ap.add_argument('--launch', type=pathlib.Path, help='natemu: the launch file')
     ap.add_argument('--out', type=pathlib.Path, required=True)
     a = ap.parse_args()
-    if a.backend == 'natemu' and not a.fexc: raise SystemExit('--backend natemu needs --fexc')
+    if a.backend == 'natemu' and not a.launch: raise SystemExit('--backend natemu needs --launch')
     a.out.mkdir(parents=True, exist_ok=True)
     d, prov = inputs()
     img = (d / 'OVMF.fd').read_bytes()
@@ -323,7 +325,7 @@ def main_natemu(a, d: pathlib.Path, prov: dict, img: bytes, sec: int, bfv: int) 
     """`--backend natemu`: each entry in natemu's firmware boot mode, judged as the module doc says."""
     results, got = [], {}
     for e in a.entries:
-        ans = got[e] = run_natemu(e, d / 'OVMF.fd', sec, a.out / 'natemu', a.fexc)
+        ans = got[e] = run_natemu(e, d / 'OVMF.fd', sec, a.out / 'natemu', a.launch)
         diffs = judge(e, ans, sec, bfv, debugcon=False)
         try:
             ref = answers.lookup(key(e, 'kvm', prov))

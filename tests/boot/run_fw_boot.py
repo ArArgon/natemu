@@ -2,8 +2,8 @@
 """A distribution's own UEFI boot through OVMF, on COM1 (milestone P-B of docs/restructure/ovmf-plan.md; unknown U10).
 
     tests/boot/run_fw_boot.py --image cloud|installer|fedora [--mode checks|login] --backend qemu --out DIR
-    tests/boot/run_fw_boot.py --image cloud|installer|fedora [--mode checks|login] --backend natemu --fexc FEXC --stub NATEMU
-                              --runtime RUNTIME [--vcpus N] [--reboot | --vars] --out DIR
+    tests/boot/run_fw_boot.py --image cloud|installer|fedora [--mode checks|login] --backend natemu --launch LAUNCH --stub NATEMU
+                              [--vcpus N] [--reboot | --vars] --out DIR
 
 The firmware is OVMF.fd, variables in RAM (tests/boot/built_inputs.py): QEMU's the stock build (NATEMU_INPUT_OVMF), natemu's
 the build with natemu's APIC rate (NATEMU_INPUT_OVMF_24MHZ, the image natemu is tested with). The disk is a virtio-blk
@@ -27,7 +27,7 @@ disk, the only boot device (no CD-ROM device: natemu has none), with 2 GiB and n
   release: the demonstrations that the verdict can fail.
 - fedora: the Fedora 45 Server DVD (NATEMU_INPUT_FEDORA_SERVER), same disk arrangement; see drive_fedora.
 Backends: qemu, the pinned QEMU 11.1.2 (NATEMU_QEMU_SYSTEM) under TCG, machine `pc`, -bios OVMF.fd, the control for what a real
-firmware does on the same inputs; natemu, the UEFI boot (`[boot.uefi]`, a config file written to DIR) with the same disk
+firmware does on the same inputs; natemu, the UEFI boot (`[boot.uefi]`, the case's launch file with the firmware and the disk added; DIR/launch.toml) with the same disk
 as a virtio-PCI disk.
 `--reboot` (cloud, natemu, login mode; stage 3 of the plan): after the guest checks the guest writes a file, syncs and runs `reboot`.
 natemu must start the machine again in the same process (its default in a UEFI boot), the firmware, GRUB and Linux come up a
@@ -47,11 +47,24 @@ Writes DIR/results.json (one result per run), DIR/serial.log (COM1 as the guest 
 sent and when), DIR/media.txt (the installer's, below)."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import argparse, json, os, pty, re, select, subprocess, time
+from typing import NamedTuple
+from testkit.launch import Natemu
+from testkit.launchfile import LaunchFile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools' / 'bench'))
 import fwboot  # noqa: E402  (seed_first_boot: the image's first boot, answered as tools/bench/fwboot.py does)
-RAM_MIB = 2048
+RAM_MIB = 2048                                  # QEMU's -m (natemu's: machine.ram in family.toml's launch)
+
+
+class NatemuCmd(NamedTuple):
+    """natemu's start (a Session's `cmd` besides QEMU's argument list): the binary and its launch file."""
+    binary: pathlib.Path
+    launch: LaunchFile
+
+
+def cmd_text(cmd) -> str:
+    return ' '.join(str(c) for c in cmd) if isinstance(cmd, list) else f'{cmd.binary} --config <the run folder>/launch.toml'
 ANSI = re.compile(r'\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[()][A-B0-2]|\x1b[=>78cM]')
 # GRUB's own words on a serial line: its menu header, its prompt, the lines it prints before it starts the kernel.
 FIRMWARE_RE = r'BdsDxe: (?:loading|starting) Boot'      # OVMF's boot manager on COM1 (its SEC/PEI/DXE debug lines go to port 402H, not here)
@@ -275,19 +288,19 @@ def judge_vars(launch: str, want: list, got: list, rc, killed: bool, stderr: str
 def vars_run(args, ovmf: pathlib.Path, disk: pathlib.Path, work: pathlib.Path) -> list:
     """--vars: the launches of VARS_PLAN one after another on the same clone, each a Session of its own (COM1 and standard
     error kept per launch as serial-X.log and stderr-X.log)."""
-    diffs, env = [], {k: v for k, v in os.environ.items() if k != 'NATEMU_COMPILE_CACHE'}
+    diffs = []
     for launch, nvram, control, want, want_rc, stop in VARS_PLAN:
         if control:      # a new clone too: OVMF restores variables from the NvVars file it writes on the ESP when its store is new
             disk.unlink(); cloud_clone(disk, work, True, True)
             seed_files(disk, work, {f'{VARS_DIR}/control': b'1\n'})
         cmd = natemu_cmd(args, ovmf, disk, False, work, nvram=work / f'{nvram}.nvram')
-        (work / f'command-{launch}.txt').write_text(' '.join(str(c) for c in cmd) + '\n')
-        print(f'launch {launch}:', ' '.join(str(c) for c in cmd), flush=True)
-        s = Session(cmd, work, env=env)
+        (work / f'command-{launch}.txt').write_text(cmd_text(cmd) + '\n')
+        print(f'launch {launch}:', cmd_text(cmd), flush=True)
+        s = Session(cmd, work)
         end = time.time() + args.timeout
         while s.p.poll() is None and time.time() < end and len(vars_fields(s.text())) <= len(want): s.pump(1.0)
         rc = s.close()
-        for name in ('serial.log', 'stderr.log', 'transcript.txt'):
+        for name in ('serial.log', 'stderr.log', 'transcript.txt', 'launch.toml'):
             (work / name).rename(work / name.replace('.', f'-{launch}.'))
         text, stderr = s.text(), (work / f'stderr-{launch}.log').read_text(errors='replace')
         got = vars_fields(text)
@@ -321,14 +334,18 @@ def checks_unit_run(s: 'Session', end: float) -> None:
 class Session:
     """A VM on a pty: COM1 is the pty. `expect` waits for a pattern in the (escape-stripped) text after the last match."""
 
-    def __init__(self, cmd, work: pathlib.Path, env=None, cwd=None):
+    def __init__(self, cmd, work: pathlib.Path):
         self.work, self.raw, self.pos, self.t0 = work, b'', 0, time.time()
         master, slave = pty.openpty()
         self.master = master
         self.log = open(work / 'serial.log', 'wb')
         self.sent = open(work / 'transcript.txt', 'w')
-        self.err = open(work / 'stderr.log', 'wb')
-        self.p = subprocess.Popen([str(c) for c in cmd], stdin=slave, stdout=slave, stderr=self.err, start_new_session=True, env=env, cwd=cwd)
+        if isinstance(cmd, NatemuCmd):      # standard error in work/stderr.log, the launch in work/launch.toml
+            self.err = None
+            self.p = Natemu(cmd.binary, cmd.launch, work, stdin=slave, stdout=slave).start().proc
+        else:
+            self.err = open(work / 'stderr.log', 'wb')
+            self.p = subprocess.Popen([str(c) for c in cmd], stdin=slave, stdout=slave, stderr=self.err, start_new_session=True)
         os.close(slave)
 
     def text(self) -> str:
@@ -380,7 +397,8 @@ class Session:
         for _ in range(20):
             if not self.pump(0.1): break
         os.close(self.master)
-        for f in (self.log, self.sent, self.err): f.close()
+        for f in (self.log, self.sent, self.err):
+            if f: f.close()
         return self.p.returncode
 
 
@@ -404,17 +422,13 @@ def qemu_cmd(args, ovmf: pathlib.Path, disk: pathlib.Path, readonly: bool) -> li
             '-device', 'virtio-blk-pci,drive=d'])]
 
 
-def natemu_cmd(args, ovmf: pathlib.Path, disk: pathlib.Path, readonly: bool, work: pathlib.Path, nvram: pathlib.Path = None) -> list:
-    """natemu's firmware boot: a configuration file (docs/guide/configuration.md) with the firmware, the disk as virtio-PCI and COM1 on
-    the terminal; with `nvram`, the VM's variables file."""
-    cache = os.environ.get('NATEMU_COMPILE_CACHE')
-    cfg = [f'[machine]\nram = "{RAM_MIB}M"\nvcpus = {args.vcpus}\ntransport = {{ disk = "pci" }}\n',
-           '[serial]\noutput = "stdout"\nstdin = true\n',
-           f'[engine]\nfexc = "{args.fexc}"\nruntime = "{args.runtime}"\n' + (f'compile_cache = "{cache}"\n' if cache else ''),
-           f'[boot.uefi]\nimage = "{ovmf}"\n' + (f'nvram = "{nvram}"\n' if nvram else ''),
-           f'[[disk]]\nid = "root"\npath = "{disk}"\n' + ('readonly = true\n' if readonly else '')]
-    (work / 'natemu.toml').write_text('\n'.join(cfg))
-    return [args.stub, '--config', work / 'natemu.toml']
+def natemu_cmd(args, ovmf: pathlib.Path, disk: pathlib.Path, readonly: bool, work: pathlib.Path, nvram: pathlib.Path = None) -> NatemuCmd:
+    """natemu's firmware boot: the case's launch (the machine, COM1 on the terminal, the engine) with the firmware, the disk as
+    virtio-PCI, the vCPUs and, with `nvram`, the VM's variables file."""
+    lf = LaunchFile.load(args.launch).set('boot.uefi.image', str(ovmf)).set('machine.vcpus', args.vcpus)
+    if nvram: lf.set('boot.uefi.nvram', str(nvram))
+    lf.table['disk'] = [{'id': 'root', 'path': str(disk), **({'readonly': True} if readonly else {})}]
+    return NatemuCmd(args.stub, lf)
 
 
 REBOOT_MARK = 'kept-across-the-restart'
@@ -567,7 +581,7 @@ def main():
     ap.add_argument('--image', choices=('cloud', 'installer', 'fedora'), required=True)
     ap.add_argument('--backend', choices=('qemu', 'natemu'), required=True)
     ap.add_argument('--vcpus', type=int, default=1)
-    ap.add_argument('--fexc'); ap.add_argument('--stub'); ap.add_argument('--runtime')
+    ap.add_argument('--stub'); ap.add_argument('--launch', type=pathlib.Path)
     ap.add_argument('--mode', choices=('checks', 'login'),
                     help='cloud: checks (the default), the clone boots straight to the guest checks and powers off (CHECK_FILES); '
                          'login (the default with --reboot, which needs it), the image\'s normal boot to its login prompt, the '
@@ -589,7 +603,7 @@ def main():
     if args.reboot and (args.image, args.backend) != ('cloud', 'natemu'): raise SystemExit('--reboot goes with --image cloud --backend natemu')
     if args.reboot and args.mode == 'checks': raise SystemExit('--reboot logs in on both boots: --mode login')
     args.mode = args.mode or ('login' if args.reboot else 'checks')
-    if args.backend == 'natemu' and not (args.fexc and args.stub and args.runtime): raise SystemExit('--backend natemu needs --fexc, --stub and --runtime')
+    if args.backend == 'natemu' and not (args.launch and args.stub): raise SystemExit('--backend natemu needs --launch and --stub')
     work = args.out; work.mkdir(parents=True, exist_ok=True)
     ovmf = pathlib.Path(os.environ['NATEMU_INPUT_OVMF_24MHZ' if args.backend == 'natemu' else 'NATEMU_INPUT_OVMF']) / 'OVMF.fd'
     if args.image == 'cloud':
@@ -609,10 +623,9 @@ def main():
         (work / 'results.json').write_text(json.dumps({'results': [{'name': f'fw-debian-vars-natemu-{args.vcpus}', 'outcome': 'fail' if diffs else 'match', 'diffs': diffs}]}, indent=1) + '\n')
         return 1 if diffs else 0
     cmd = qemu_cmd(args, ovmf, disk, readonly) if args.backend == 'qemu' else natemu_cmd(args, ovmf, disk, readonly, work)
-    (work / 'command.txt').write_text(' '.join(str(c) for c in cmd) + '\n')
-    print('run:', ' '.join(str(c) for c in cmd), flush=True)
-    env = {k: v for k, v in os.environ.items() if k != 'NATEMU_COMPILE_CACHE'}      # the config file carries it
-    s = Session(cmd, work, env=env)
+    (work / 'command.txt').write_text(cmd_text(cmd) + '\n')
+    print('run:', cmd_text(cmd), flush=True)
+    s = Session(cmd, work)
     dialogs = []
     end = time.time() + args.timeout
     try:

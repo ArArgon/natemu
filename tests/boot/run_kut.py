@@ -2,7 +2,7 @@
 """kvm-unit-tests a2891d95's smptest and dummy on the references (docs/dev/real-code-suites.md).
 
     tests/boot/run_kut.py --backend qemu|kvm [--tests smptest dummy] [--cpus 1 2 3 4] --out DIR
-    tests/boot/run_kut.py --backend natemu --fexc FEXC [--tests smptest dummy] [--cpus 1 2 3 4] --out DIR
+    tests/boot/run_kut.py --backend natemu --launch LAUNCH [--tests smptest dummy] [--cpus 1 2 3 4] --out DIR
 
 The images come from the framework's build (NATEMU_INPUT_KVM_UNIT_TESTS, tests/boot/built_inputs.py: x86/<test>.flat
 and provenance.json). Each runs as kvm-unit-tests runs it (x86/run), here as natemu does: Multiboot v1 through QEMU's
@@ -22,12 +22,13 @@ the boot-time interpreter's first-version instructions (tests/boot/first_version
 Answers (tools/reference/answers.py, NATEMU_ANSWERS): seed runs the backend and records each answer; locked never runs
 it: the lock's answer must pass the judge; live (unset) runs it.
 natemu (real-code-suites.md, "The natemu cases"): natemu's program driver boots the image (`boot-linux`: its Multiboot
-loader, the module, 128 MiB, N vCPUs whose APs wait for INIT and SIPI, `--debug-exit`, COM1 into a file); the answer
+loader, the module, 128 MiB (`machine.ram` in the case's launch), N vCPUs whose APs wait for INIT and SIPI, `--debug-exit`, COM1 into a file); the answer
 is natemu's debug-exit status and COM1's lines, judged by `judge` and equal in its lines to the locked KVM answer. Writes DIR/results.json (one result per test and N, and
 per image's code) and DIR/kut.json (the images' provenance and code, the answers, the reference machine); exit 1 on a
 failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import argparse, json, os, pathlib, re, shlex, struct, subprocess, sys, tempfile
+from testkit.launchfile import LaunchFile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools' / 'bench' / 'smp'), str(ROOT / 'tools' / 'reference')]
@@ -161,15 +162,16 @@ def run_tcg(test, n, img: pathlib.Path, work: pathlib.Path) -> dict:
     return answer(rc, out.read_bytes() if out.exists() else b'')
 
 
-def run_natemu(test, n, img: pathlib.Path, work: pathlib.Path, fexc) -> dict:
+def run_natemu(test, n, img: pathlib.Path, work: pathlib.Path, launch) -> dict:
     """One boot under natemu: the answer (`exit` the debug exit's status, QEMU's form: 1 for the test's status 0)."""
     import run_slice1_vm as vm                  # tests/lib
     host, runtime = vm.build()
     work.mkdir(parents=True, exist_ok=True)
     env, out = work / f'env-{n}', work / f'{test}-{n}.com1'
     env.write_text(environment(n)); out.unlink(missing_ok=True)
-    cmd = [host, runtime, 'boot-linux', fexc, img, '--initrd', env, '--ram', hex(MEM_MB << 20), '--vcpus', str(n),
-           '--debug-exit', '--serial', out]
+    lf = LaunchFile.load(launch).set('boot.kernel.image', str(img)).set('boot.kernel.initrd', str(env))
+    lf.set('machine.vcpus', n).set('serial.output', str(out))      # (machine.ram, MEM_MB, is in family.toml's launch)
+    cmd = [host, '--config', lf.save(work / f'{test}-{n}.launch.toml'), runtime, 'boot-linux', '--debug-exit']
     try:
         r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, timeout=QEMU_TIMEOUT)
     except subprocess.TimeoutExpired:
@@ -208,17 +210,17 @@ def main():
     ap.add_argument('--backend', choices=('qemu', 'kvm', 'natemu'), required=True)
     ap.add_argument('--tests', nargs='+', choices=TESTS, default=list(TESTS))
     ap.add_argument('--cpus', type=int, nargs='+', default=list(CPUS))
-    ap.add_argument('--fexc', type=pathlib.Path)
+    ap.add_argument('--launch', type=pathlib.Path)
     ap.add_argument('--out', type=pathlib.Path, required=True)
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     d, prov = inputs()
     runs = [(t, n) for t in a.tests for n in a.cpus]
     if a.backend == 'natemu':
-        if not a.fexc: raise SystemExit('--backend natemu needs --fexc')
+        if not a.launch: raise SystemExit('--backend natemu needs --launch')
         results, got = [], {}
         for t, n in runs:
-            got[(t, n)] = run_natemu(t, n, d / f'{t}.flat', a.out / 'natemu', a.fexc)
+            got[(t, n)] = run_natemu(t, n, d / f'{t}.flat', a.out / 'natemu', a.launch)
             diffs = judge(t, n, got[(t, n)])
             try:                                    # the lines of the locked reference answer (KVM's; QEMU's agree)
                 e = answers.lookup(key(t, n, 'kvm', prov))

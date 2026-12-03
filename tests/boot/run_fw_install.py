@@ -3,10 +3,10 @@
 experiment S5a: is persistent variable storage needed for M3's exit?).
 
     tests/boot/run_fw_install.py --distro debian --out DIR [--vcpus N] [--iso-device virtio|cdrom] [--keep-disk]
-    tests/boot/run_fw_install.py --distro debian --backend natemu --fexc FEXC --stub NATEMU --runtime RUNTIME --out DIR ...
+    tests/boot/run_fw_install.py --distro debian --backend natemu --launch LAUNCH --stub NATEMU --out DIR ...
 
 `--backend natemu` (plan stage 4, D1) runs both launches under natemu's UEFI boot instead (the 24 MHz image,
-NATEMU_INPUT_OVMF_24MHZ, a config file in DIR with `machine.on_reset = "exit"` as QEMU's `-no-reboot`) with one variables
+NATEMU_INPUT_OVMF_24MHZ, the case's launch file with `machine.on_reset = "exit"` as QEMU's `-no-reboot`) with one variables
 file for the VM (`[boot.uefi] nvram`, DIR/vm.nvram): natemu creates it at the installation's start and saves the firmware's
 variables into it when the installer's reboot ends the run, so the boot entry the installer wrote is there at the second
 launch, which must boot the installed system by it (case fw-install-debian-noremovable-natemu: no removable-media loader).
@@ -43,6 +43,7 @@ COM1 and results stay. --keep-disk, or a framework run that keeps outputs (TESTK
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import argparse, json, os, re, struct, time, uuid
 
+from testkit.launchfile import LaunchFile
 import run_fw_boot as fb        # Session (a VM on a pty), plain(): the boot cases' own
 import fwboot                   # CREDENTIALS: the root password the boot cases use
 
@@ -400,19 +401,16 @@ def qemu(args, ovmf: pathlib.Path, disks: list) -> list:
     return cmd
 
 
-def natemu(args, ovmf: pathlib.Path, disks: list, work: pathlib.Path, tag: str) -> list:
-    """natemu's UEFI boot of `disks` (virtio-PCI, in order) with the VM's variables file, a reset ending the run."""
-    cache = os.environ.get('NATEMU_COMPILE_CACHE')
-    cfg = [f'[machine]\nram = "{RAM_MIB}M"\nvcpus = {args.vcpus}\non_reset = "exit"\n',
-           '[serial]\noutput = "stdout"\nstdin = true\n',
-           f'[engine]\nfexc = "{args.fexc}"\nruntime = "{args.runtime}"\n' + (f'compile_cache = "{cache}"\n' if cache else ''),
-           f'[boot.uefi]\nimage = "{ovmf}"\nnvram = "{work / "vm.nvram"}"\n']
+def natemu(args, ovmf: pathlib.Path, disks: list, work: pathlib.Path, tag: str) -> fb.NatemuCmd:
+    """natemu's UEFI boot of `disks` (virtio-PCI, in order) with the VM's variables file: the case's launch (a reset ends the run
+    there: `machine.on_reset = "exit"`) with the firmware, the vCPUs, the disks and, with --net, the NIC."""
+    lf = LaunchFile.load(args.launch).set('boot.uefi.image', str(ovmf)).set('boot.uefi.nvram', str(work / 'vm.nvram')).set('machine.vcpus', args.vcpus)
+    lf.table['disk'] = []
     for i, (path, ro, kind) in enumerate(disks):
         if kind != 'virtio': raise SystemExit('natemu has no CD-ROM device: --iso-device virtio')
-        cfg.append(f'[[disk]]\nid = "d{i}"\npath = "{path}"\n' + ('readonly = true\n' if ro else ''))
-    if args.net: cfg.append('[[nic]]\nid = "net0"\n')                # slirp: the host's network, NAT
-    (work / f'{tag}.natemu.toml').write_text('\n'.join(cfg))
-    return [args.stub, '--config', work / f'{tag}.natemu.toml']
+        lf.table['disk'].append({'id': f'd{i}', 'path': str(path), **({'readonly': True} if ro else {})})
+    if args.net: lf.table['nic'] = [{'id': 'net0'}]                # slirp: the host's network, NAT
+    return fb.NatemuCmd(args.stub, lf)
 
 
 def vm(args, ovmf: pathlib.Path, disks: list, work: pathlib.Path, tag: str) -> list:
@@ -420,10 +418,10 @@ def vm(args, ovmf: pathlib.Path, disks: list, work: pathlib.Path, tag: str) -> l
 
 
 def launch(cmd, work: pathlib.Path, tag: str):
-    (work / f'{tag}.command.txt').write_text(' '.join(str(c) for c in cmd) + '\n')
-    print(f'{tag}:', ' '.join(str(c) for c in cmd), flush=True)
+    (work / f'{tag}.command.txt').write_text(fb.cmd_text(cmd) + '\n')
+    print(f'{tag}:', fb.cmd_text(cmd), flush=True)
     sub = work / tag; sub.mkdir(exist_ok=True)
-    return fb.Session(cmd, sub, env={k: v for k, v in os.environ.items() if k != 'NATEMU_COMPILE_CACHE'})   # natemu's config file carries it
+    return fb.Session(cmd, sub)
 
 
 DIALOG_STALL = 180        # seconds a critical dialog ([!!]: an answer the preseed did not give, a failed step) may stand silent
@@ -566,10 +564,10 @@ def main():
     ap.add_argument('--net', action='store_true', help='a NIC on the host\'s network and the distribution\'s own mirror (not reproducible)')
     ap.add_argument('--keep-disk', action='store_true', help='keep the target disk (DIR/target.raw), the seed disk and the variables file')
     ap.add_argument('--backend', choices=('qemu', 'natemu'), default='qemu')
-    ap.add_argument('--fexc'); ap.add_argument('--stub'); ap.add_argument('--runtime')
+    ap.add_argument('--stub'); ap.add_argument('--launch', type=pathlib.Path)
     ap.add_argument('--out', type=pathlib.Path, required=True)
     args = ap.parse_args()
-    if args.backend == 'natemu' and not (args.fexc and args.stub and args.runtime): raise SystemExit('--backend natemu needs --fexc, --stub and --runtime')
+    if args.backend == 'natemu' and not (args.launch and args.stub): raise SystemExit('--backend natemu needs --launch and --stub')
     work = args.out; work.mkdir(parents=True, exist_ok=True)
     d = DISTROS[args.distro]()
     d.removable = {'default': None, 'yes': True, 'no': False}[args.removable]
