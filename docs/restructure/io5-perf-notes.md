@@ -81,7 +81,7 @@ Rules learned in this round:
    161 -> 139 s (single run; to confirm in the group round). `link-check` feature (`0281518`) catches a cut leaving a
    non-local inbound link at the moment it happens.
 7. **Request body built once** (`0a814e4`): byte-identical keys (tested), fewer allocations per compile.
-8. **Root retention (slots) NOT built** (chunks 2-4 of [root-retention-plan](root-retention-plan.md)): chunk 0's
+8. **Root retention (slots) NOT built** (chunks 2-4 of [root-retention-plan](../work/root-retention-plan.md)): chunk 0's
    model gave make 6.5-43.9 vCPU-s and configure -0.7-5.7 s against gates of 20 and 8: only about 31% of
    revalidations would be saved, because short-lived processes (most of configure's and make's work) are new
    address spaces each time and shared library code is revalidated per process. The comparison machinery was proven

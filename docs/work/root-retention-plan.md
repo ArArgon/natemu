@@ -34,7 +34,7 @@ than every other event together (chunk 1b).
 
 ## 2. The crux: what natemu tracks today
 
-[PCID plan](pcid-plan.md) 3.1 rejected "keep shadows per root without PCID" because a CR3 load without PCID must flush,
+[PCID plan](../restructure/pcid-plan.md) 3.1 rejected "keep shadows per root without PCID" because a CR3 load without PCID must flush,
 and hiding that seemed to need a fault on every guest page-table write. The owner's counter-argument is that natemu
 already sees writes to page-table pages. The code says it does not, except for device DMA:
 
@@ -153,7 +153,7 @@ re-armed per switch; if 1% of armings meet a writable peer, 0.5-0.9 peer resets 
 ### 5.3 Blocks: currency per slot
 
 Today `current(b)` is `checked == epoch`, or `GLOBAL` and `checked >= global_epoch` (`cache.rs:555-558`). New, as
-[PCID plan](pcid-plan.md) 3.4 with slots for PCIDs:
+[PCID plan](../restructure/pcid-plan.md) 3.4 with slots for PCIDs:
 - `checked` = 48-bit stamp << 16 | 16-bit slot mask. `Control` gains `now` and `flushed_at[K]`.
 - A non-global block is current under the current slot q when bit q is set and stamp > `flushed_at[q]`; its live slots
   are the bits r with stamp > `flushed_at[r]`. Global blocks keep `GLOBAL` with `global_epoch`, current under every slot.
@@ -228,7 +228,7 @@ real cost first.
 
 ### 5.6 Data shadows per slot
 
-As [PCID plan](pcid-plan.md) 3.2-3.3 and 3.6, with slots for PCIDs:
+As [PCID plan](../restructure/pcid-plan.md) 3.2-3.3 and 3.6, with slots for PCIDs:
 - Each slot has its own supervisor-lower, user-lower and user-upper roots (lower roots link the resident's private
   region at L0 index 256 as `LOWER_ROOT` does) and its own ASID pair. The supervisor upper half (the kept half,
   `crates/abi/src/shadow.rs:17-23`) is shared by every slot; its entries stay nG, refilled per ASID by hardware walk.

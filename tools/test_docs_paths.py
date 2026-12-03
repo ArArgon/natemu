@@ -34,6 +34,14 @@ KEEP_OLD = {     # file -> old paths left until Task 14 (or for good, by the own
     'crates/viewer/src/picture.rs': ('docs/viewer.md', 'docs/control-api.md'),
     'crates/driver/src/drivers/program.rs': ('docs/restructure/interp-cases.md',),
     'crates/host/src/boot/firmware.rs': ('docs/restructure/real-code-suites.md',),
+    'crates/host/src/execution.rs': ('docs/restructure/shadow-fault-cost.md',),
+    'crates/runtime/src/tables.rs': ('docs/restructure/shadow-fault-cost.md',),
+    'crates/abi/src/shadow.rs': ('docs/restructure/shadow-fault-cost.md',),
+    'crates/abi/src/execution.rs': ('docs/restructure/shadow-fault-cost.md',),
+    'tests/bench/family.toml': ('docs/restructure/shadow-fault-cost.md',),
+    'tests/system/family.toml': ('docs/restructure/shadow-fault-cost.md',),
+    'tests/system/run_k1.py': ('docs/restructure/shadow-fault-cost.md',),
+    'tests/system/run_m1.py': ('docs/restructure/shadow-fault-cost.md',),
 }
 
 SKIP_DIRS = ('third_party/', 'target/', 'scratch/')

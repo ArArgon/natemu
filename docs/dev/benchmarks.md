@@ -35,7 +35,7 @@ much, is in the commit messages and the pages of the work that moved it.
   vCPUs, `hackbench` at 1 vCPU and Speedometer (cold); `build`, `hackbench` and Speedometer are the mean of two runs. The rows that the next batch (string comparisons compiled inline, cheaper translation metadata, links to
   dead blocks) moved are natemu 3a45a219 (December 1, 2026, same M4): `build` at 1 vCPU, `hackbench` at 4 vCPUs (the
   mean of two runs), `sqlite` at 1 and 4 vCPUs, `sqlite32` and `startup32`. `mem` at 1 and 4 vCPUs, which cheaper
-  shadow page-table installs moved ([shadow fault cost](../restructure/shadow-fault-cost.md)), is natemu 56dd2999 (December
+  shadow page-table installs moved ([shadow fault cost](../work/shadow-fault-cost.md)), is natemu 56dd2999 (December
   1, 2026, same M4, the mean of two runs). `mem` at 1 and 4 vCPUs and `build` at 4 vCPUs, which natemu's speculation
   barriers (on by default since December 2) moved, are natemu c081f2f7 (December 2, 2026, same M4; `mem` at 1 vCPU the
   mean of two runs). Every other row is d56894a0, whose cases these changes left level.
