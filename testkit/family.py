@@ -18,6 +18,9 @@ covers; a family's `rules.py` decides which cases apply to a variant (R2.13); th
     needs = { cores = 1 }                              # cores, exclusive + why, perf, dedicated, network
     smoke = ["i8-forms-000"]                           # or true: every case
     batch = 64
+    [suite.launch]                                     # runner and bench suites: natemu's launch table, rendered
+    machine = { vcpus = 1 }                            #   to {out}/launch.toml and passed as {launch} (testkit.launchfile);
+    [suite.cases.<name>.launch]                        #   a case's own table is merged over it
 """
 import dataclasses
 import functools
@@ -70,6 +73,7 @@ class Suite:
     judge: str | None = None
     params: dict = dataclasses.field(default_factory=dict)
     rerun: int = 0
+    launch: dict = dataclasses.field(default_factory=dict)     # [suite.launch]: natemu's launch table (testkit.launchfile)
     extra: dict = dataclasses.field(default_factory=dict)
 
 

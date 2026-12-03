@@ -16,6 +16,9 @@ A passed case's output folder is deleted when it ends (`drop_outputs`); a failed
                           needs = {...}  smoke = true  judge = "judges:name"  results = "results.json"
                           (the judge sees exit 1; judge_on_zero = true also sends it exit 0: a negative control)
                           timeout = N  (seconds, this case only; else the suite's params.timeout, default 3600)
+    [suite.launch], [suite.cases.<name>.launch]   natemu's launch table (testkit.launchfile): rendered with the argv's
+                          placeholders, {compile_cache} and the matrix, written to {out}/launch.toml before the case
+                          starts and passed as {launch}; the case's log ends its header with the file
 
 With --diff, a case that failed on an answer locked as a hash only (answers.HASH_ONLY: too large to keep inline, so
 locked mode can say only that it differs) runs once more with live QEMU answers (NATEMU_ANSWERS=live), whose
@@ -33,7 +36,7 @@ import subprocess
 import sys
 import time
 
-from testkit import artifacts, paths
+from testkit import artifacts, launchfile, paths
 from testkit.family import Needs
 from testkit.harness import CaseResult, Requirement, SubResult
 
@@ -86,6 +89,16 @@ def resolve_target(req) -> list:
     with build_lock(True):
         if not installed(n): install_signed(n)
     return []
+
+
+# The placeholders a runner case's argv and launch table may use besides {launch}, {compile_cache} and the matrix.
+NAMES = frozenset({'fexc', 'out', 'natemu_entry', 'natemu_host', 'natemu_stub', 'natemu_runtime', 'raw', 'fex_asm',
+                   'fexc_base', 'runtime_profile'})
+
+
+def placement_settings(it) -> dict:
+    """The settings the item's placement gives natemu (a hidden host feature), as dotted keys."""
+    return dict(getattr(getattr(it, 'place', None), 'settings', ()))
 
 
 def _state_root() -> pathlib.Path:
@@ -180,6 +193,11 @@ class Runner:
     def is_smoke(self, case):
         return False
 
+    def launch_error(self, fam, suite, case, variant, place):
+        spec = self._spec(suite, case)
+        return launchfile.collection_error(suite, spec, variant, dict(getattr(place, 'settings', ())), NAMES,
+                                           any('{launch}' in a for a in spec['argv']))
+
     def requirements(self, fam, suite, variant):
         reqs = [Requirement('artifact', 'natemu'), Requirement('artifact', 'fexc'), TARGET,
                 Requirement('artifact', 'qemu-system'), Requirement('artifact', 'fex-asm')]
@@ -202,16 +220,27 @@ class Runner:
         for it in batch:
             spec = self._spec(it.suite, it.case)
             o = rundir / 'out' / it.case
+            table = launchfile.case_launch(it.suite, spec, placement_settings(it))     # checked at collection
+            used = launchfile.placeholders(table) if table else set()
+            uses = lambda name: name in used or any('{' + name + '}' in x for x in spec['argv'])
             extra = {'fex_asm': artifacts.fex_asm()}        # FEX's unittests/ASM at the pin ({fex_asm}, NATEMU_FEX_ASM)
             # {fexc_base}: fexc as this checkout's base commit has it (the replay check's old compiler).
             # ponytail: built here, at its case's turn (about 30 s once per base, then cached), not among the requirements:
             # those are per suite, and one case of one suite wants it.
-            if any('{fexc_base}' in x for x in spec['argv']): extra['fexc_base'] = artifacts.fexc_at(artifacts.base_rev())
+            if uses('fexc_base'): extra['fexc_base'] = artifacts.fexc_at(artifacts.base_rev())
             # {runtime_profile}: the resident built with its `perf` and `profile` features (the static stack check of the
             # sampler's IRQ path); built at its case's turn, as {fexc_base}.
-            if any('{runtime_profile}' in x for x in spec['argv']): extra['runtime_profile'] = artifacts.profile_runtime()
-            argv = [a.format(fexc=fexc, out=o, natemu_entry=n.entry, natemu_host=n.host, natemu_stub=n.stub, natemu_runtime=n.runtime,
-                             raw=root, **extra) for a in spec['argv']]
+            if uses('runtime_profile'): extra['runtime_profile'] = artifacts.profile_runtime()
+            vals = dict(fexc=fexc, out=o, natemu_entry=n.entry, natemu_host=n.host, natemu_stub=n.stub, natemu_runtime=n.runtime,
+                        raw=root, **extra)
+            write_launch = None
+            if table is not None:
+                vals['launch'] = o / 'launch.toml'
+                rendered = dict(vals, compile_cache=artifacts.compile_cache(n))
+                matrix = launchfile.matrix_values(it.variant)
+                write_launch = lambda d, table=table, rendered=rendered, matrix=matrix: launchfile.write(
+                    launchfile.render(table, dict(rendered, out=d), matrix), d / 'launch.toml')
+            argv = [a.format(**vals) for a in spec['argv']]
             if argv[0].endswith('.py'): argv = [sys.executable, *argv]
             env = dict(os.environ, NATEMU_PREBUILT='1', NATEMU_VM_LOCK_HELD='1', NATEMU_STATE_ROOT=str(_state_root()),
                        NATEMU_ANSWERS='locked', NATEMU_ANSWERS_LOCK=str(it.fam.dir / 'tests.lock'),
@@ -236,13 +265,13 @@ class Runner:
             notes, ok = [], False
             for k in range(attempts):
                 with build_lock(builder):
-                    ok, note = self.once(argv, env, o, rundir, it.case, k, spec, it)
+                    ok, note = self.once(argv, env, o, rundir, it.case, k, spec, it, write_launch)
                     if builder: install_signed(n)
                 notes.append(note)
                 if ok: break
             last = rundir / 'runner' / (it.case + ('.rerun' if k else '') + '.log')
             if not ok and config.getoption('diff', False) and last.exists() and needs_diff(last.read_text(errors='replace')):
-                notes.append(self.diff_rerun(argv, env, o, rundir, it.case))
+                notes.append(self.diff_rerun(argv, env, o, rundir, it.case, write_launch))
             subs = per_case(o, spec.get('results', 'results.json'))
             if subs is None:
                 notes.append('no per-case results')
@@ -252,13 +281,14 @@ class Runner:
             if ok and all(oc != 'failed' for _, oc, _ in subs or []): drop_outputs(o)
         return out
 
-    def diff_rerun(self, argv, env, o, rundir, case) -> str:
+    def diff_rerun(self, argv, env, o, rundir, case, write_launch=None) -> str:
         """--diff: run the case once more with live QEMU answers, into `<out>.diff`; the log's last lines say what differs."""
         log = rundir / 'runner' / f'{case}.diff.log'
         log.parent.mkdir(parents=True, exist_ok=True)
         live = {k: v for k, v in env.items() if k not in ('NATEMU_ANSWERS_LOCK', 'NATEMU_ANSWERS_USED')}
         live['NATEMU_ANSWERS'] = 'live'
         argv = [a.replace(str(o), str(o) + '.diff') for a in argv]
+        if write_launch: write_launch(o.with_name(o.name + '.diff'))
         with open(log, 'wb') as f:
             r = subprocess.run(argv, cwd=paths.repo_root(), env=live, stdout=f, stderr=subprocess.STDOUT)
         if r.returncode == 0:
@@ -268,13 +298,14 @@ class Runner:
         tail = [l for l in log.read_text(errors='replace').splitlines() if l.strip()][-DIFF_LINES:]
         return f'--diff, rerun with live QEMU answers (exit {r.returncode}; log {log}), what differs:\n' + '\n'.join(tail)
 
-    def once(self, argv, env, o, rundir, case, attempt, spec, it):
+    def once(self, argv, env, o, rundir, case, attempt, spec, it, write_launch=None):
         log = rundir / 'runner' / (case + ('.rerun' if attempt else '') + '.log')
         log.parent.mkdir(parents=True, exist_ok=True)
         if attempt and o.exists(): o.rename(o.with_name(o.name + '.first'))
+        launch = write_launch(o) if write_launch else None       # written just before the case starts, each attempt
         t0 = time.time()
         with open(log, 'wb') as f:
-            f.write(command_header(argv, env).encode()); f.flush()
+            f.write(command_header(argv, env, launch).encode()); f.flush()
             r = subprocess.run(argv, cwd=paths.repo_root(), env=env, stdout=f, stderr=subprocess.STDOUT)
         took = f'{time.time() - t0:.0f} s'
         text = log.read_text(errors='replace')
@@ -291,12 +322,16 @@ class Runner:
         return False, f'exit {r.returncode} after {took}; log {log}'
 
 
-def command_header(argv, env) -> str:
-    """The log's first lines: the command and the settings the framework gave it (what to look at when debugging a case)."""
+def command_header(argv, env, launch: pathlib.Path | None = None) -> str:
+    """The log's first lines: the command, the settings the framework gave it and the case's launch file (what to look at
+    when debugging a case)."""
     import shlex
     keys = sorted(k for k in env if k.startswith(('NATEMU_', 'TESTKIT_')) or k == 'CARGO_TARGET_DIR')
-    return ('# testkit ran: ' + shlex.join(map(str, argv)) + '\n'
-            + ''.join(f'#   {k}={env[k]}\n' for k in keys) + '\n')
+    text = ('# testkit ran: ' + shlex.join(map(str, argv)) + '\n'
+            + ''.join(f'#   {k}={env[k]}\n' for k in keys))
+    if launch:
+        text += f'# launch.toml: {launch}\n' + ''.join(f'#   {l}\n' for l in pathlib.Path(launch).read_text().splitlines())
+    return text + '\n'
 
 
 DIFF_LINES = 40
