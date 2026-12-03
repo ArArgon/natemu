@@ -4,14 +4,15 @@ from testkit.harness import runner
 
 
 def test_judge_runs_on_exit_zero_only_when_asked(tmp_path):
-    (tmp_path / 'results.json').write_text(json.dumps({'results': [{'name': 'result', 'outcome': 'match', 'diffs': []}]}))
+    """The io negative control's judge reads result.json (a corrupted run writes no results.json): pass false with errors."""
     import importlib.util, pathlib
     spec = importlib.util.spec_from_file_location('j', pathlib.Path(__file__).parents[2] / 'tests/io/judges.py')
     j = importlib.util.module_from_spec(spec); spec.loader.exec_module(j)
+    (tmp_path / 'result.json').write_text(json.dumps({'pass': True, 'errors': []}))
     assert j.must_fail(tmp_path)[0] is False
-    (tmp_path / 'results.json').write_text(json.dumps({'results': [{'name': 'result', 'outcome': 'fail', 'diffs': ['e']}]}))
+    (tmp_path / 'result.json').write_text(json.dumps({'pass': False, 'errors': ['e']}))
     assert j.must_fail(tmp_path) == (True, 'negative control failed as required')
-    (tmp_path / 'results.json').write_text(json.dumps({'results': [{'name': 'result', 'outcome': 'fail', 'diffs': []}]}))
+    (tmp_path / 'result.json').write_text(json.dumps({'pass': False, 'errors': []}))
     assert j.must_fail(tmp_path)[0] is False
 
 
