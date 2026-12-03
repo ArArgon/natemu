@@ -3,87 +3,85 @@
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Reorganise `docs/` into `guide/ design/ dev/ work/ roadmap.md retired.md`, retire every obsolete page after a
-current page absorbs what is still true, and keep every `docs/` path in the repository valid, checked by a unit test.
+current page absorbs what is still true, delete `experiments/`, and keep every `docs/` path in the repository valid,
+checked by one small unit test.
 
-**Architecture:** `docs/retired.md` (retired pages) and a small committed map, `tools/docs_map.toml` (moved pages, reason
-rewrites, paths that exist elsewhere), are together the cumulative map. `tools/docs_refs.py` reads them: it finds
-references, applies moves and rewrites idempotently, and its `dangling()` is asserted empty by a unit test. References to
-retired pages are left alone (the old path stays valid while `retired.md` lists it); references to moved pages are
-rewritten; reason references are re-pointed at design pages in one commit for every file outside `docs/`. One commit per
-subsystem writes its `design/` page from ledgers of its sources plus the code, then retires the sources.
+**Architecture:** Lean (owner, December 2: "I'd still want the repo to be lean"): delete rather than keep, no machinery
+that adds more than it replaces. References to retired pages are left alone; an old path stays valid while
+`docs/retired.md` lists it. A task that moves a page rewrites its references in the same commit with `git grep` + `sed`
+(code references checked by hand). The reason re-points (expected failures, known bugs, deviations) are done by hand in
+one commit from a list in Task 14. The only permanent additions are `docs/retired.md`, `docs/README.md`, the new pages,
+and one unit test, `tools/test_docs_paths.py`.
 
-**Tech Stack:** Python 3.11+ standard library (`tomllib`, `re`, `subprocess`), git, Markdown, testkit (`tools/natemu-test`,
-the `unit` family's pytest suite).
+**Tech Stack:** Markdown, git, `sed`, Python 3 standard library for the test, testkit (`tools/natemu-test`, the `unit`
+family's pytest suite).
 
-**Spec:** `docs/superpowers/specs/2026-12-02-docs-cleanup-design.md` (its "References" section and the settled calls were
-amended December 2 with this revision; they are binding).
+**Spec:** `docs/superpowers/specs/2026-12-02-docs-cleanup-design.md` ("References" and the settled calls as amended
+December 2).
 
 ## Global Constraints
 
 - Structure, exactly: `docs/README.md` (the map: every page, one line each), `guide/`, `design/`, `dev/`, `work/`,
   `roadmap.md`, `retired.md`, `superpowers/`. No other new top-level folder ("A new top-level folder of 'misc' or 'notes'
-  that recreates the mess" is an anti-goal).
+  that recreates the mess" is an anti-goal). No new tool, map or config file.
 - A page is retired only "after anything still true in it has been absorbed by a current page". "When unsure whether a
-  page is still used, it stays and the uncertainty is listed for the owner": every uncertain page moves to `work/` and
-  is flagged; none is retired.
-- `retired.md` names one base commit for every entry: `ef308f6d` (the commit on `main` this branch started from;
-  `git show ef308f6d:<path>`). A page edited on `main` after `ef308f6d` is listed with the merge-base at landing instead;
-  the final task applies this rule.
-- References (spec, amended December 2): to a retired page, not rewritten; to a moved page, rewritten; a reference whose
-  fact matters to the reader (expected failure, known bug, deviation) is re-pointed at the absorbing design page in ONE
-  commit for all files outside `docs/` (Task 14), followed by `tools/natemu-test check-lock` for every family and the
-  affected tier.
-- Do not touch lock sources or keyed input folders — `tools/reference/**` (generators' import closures), `tools/raw_root.py`,
-  `tools/bench/image/**`, `tools/correctness/recipes/**`, `crates/**` — except for a reference to a moved page, and then
-  only in Task 1 (`crates/cli`, forced by the `include_str!`) or Task 14. Each such touch is listed with its consequence
-  (section "Forced touches").
-- The check: a unit test; scans tracked files outside `third_party/`, `target/`, `scratch/`; strips anchors; accepts
-  existing directories; skips `docs/retired.md`; accepts a missing path that `retired.md` or `tools/docs_map.toml`
-  lists. New test: shown to fail on a planted dangling path, then re-run. Docs-only changes otherwise need no gate.
-- "Two links" and "one home" are review criteria, not tests.
-- `decisions.md`: "owner rulings are quoted with their date and attribution, not reworded".
-- Research templates → `dev/`, the ARM64 execution ABI spec → `design/`; the question backlog's open items → `work/`,
-  the rest retired; `docs/retrospectives/` keeps its README under `dev/`. Live contract pages move whole (to `dev/`).
-- `AGENTS.md`: only routing and paths change; rules stay word for word. Only `README.md` shrinks; its claims come from
-  current docs and framework cases, no new runs. `roadmap.md` stays; only its links change.
-- Ordering with the parallel test-framework clean-up (`docs/superpowers/plans/2026-12-02-test-framework-cleanup.md`):
-  Task 1 (the moves of `testing.md`, `benchmarks.md`, `configuration.md`) lands first; that plan then edits
-  `docs/dev/testing.md`, `docs/guide/configuration.md` and `crates/cli/src/main.rs`'s help text. This plan never edits
-  their content.
-- AGENTS.md testing rules: tests only through `tools/natemu-test`; no VMs outside it; no inputs from `natemu-raw`. No
-  git history reading for Track01 material; `git show` of a page `retired.md` lists is allowed.
-- Reviews: independent subagents on a different model from the author; only substantive defects block.
+  page is still used, it stays and the uncertainty is listed for the owner": uncertain pages move to `work/`, flagged.
+- Every new `design/` page is as short as a newcomer needs: what is true now, plus links to code. Target: well under the
+  length of the pages it replaces (state both line counts in the commit summary).
+- `retired.md` names one base commit for every entry, `ef308f6d` (`git show ef308f6d:<path>`); a page edited on `main`
+  after it is listed with the merge-base at landing (Task 17).
+- References: to a retired page, not rewritten; to a moved page, rewritten in the moving commit (except in `crates/` and
+  keyed folders, done in Task 14); reason references re-pointed by hand in Task 14 only, then
+  `tools/natemu-test check-lock` for every family and the affected tier.
+- Keyed folders and lock sources (`tools/reference/**`, `tools/raw_root.py`, `tools/models/cpu_profile.json`,
+  `tools/bench/image/**`, `tools/correctness/recipes/**`, `tools/correctness/x86st-skip.txt`, `crates/**`) are touched only
+  for a moved-page reference, in Task 1 (`crates/cli`) or Task 14, each listed under "Forced touches".
+- The check: one unit test; tracked files outside `third_party/`, `target/`, `scratch/`; strips anchors; accepts existing
+  files and directories; skips `docs/retired.md`; accepts a path `retired.md` lists (or a directory holding one) and the
+  test's own short constants. Shown to fail on a planted dangling path. Docs-only changes otherwise need no gate.
+- "Two links" and "one home" are review criteria. `decisions.md`: "owner rulings are quoted with their date and
+  attribution, not reworded".
+- The ARM64 execution ABI spec → `design/`; the question backlog's open items → `work/`, the rest retired;
+  `docs/retrospectives/` → `dev/retrospectives/`; research templates are retired (no current procedure uses them; the
+  INV workflow is retired with them). Live contract pages move whole to `dev/`.
+- `AGENTS.md`: only routing and paths change; rules word for word. Only `README.md` shrinks; claims from current docs and
+  framework cases, no new runs. `roadmap.md` stays; only its links change.
+- Ordering with the parallel test-framework clean-up (`docs/superpowers/plans/2026-12-02-test-framework-cleanup.md`): Task 1
+  lands first; that plan then edits `docs/dev/testing.md`, `docs/guide/configuration.md` and `crates/cli/src/main.rs`'s
+  help text. This plan never edits their content.
+- AGENTS.md testing rules: tests only through `tools/natemu-test`; no VMs outside it; no inputs from `natemu-raw`. No git
+  history reading for Track01 material; `git show` of a path `retired.md` lists is allowed.
+- Working files (ledgers, review briefs) live in the git-ignored SDD workspace `.superpowers/sdd/docs-cleanup/`; commit
+  bodies carry a short summary only. Reviews: independent subagents on a different model; only substantive defects block.
 
 ## Review Focus
 
-1. **A file that reads a doc at run time** (`include_str!` in `crates/cli/src/config/tests.rs`;
-   `tests/lib/test_fp_deviations.py`, which splits on the heading `## Fast mode on a Mac without FEAT_AFP`; the `F=` pin
-   `tests/io/run_io5.py` reads from `boot-handoff.md`, run by `tests/bench`; the repo-root probes in
-   `experiments/track01/run_check.py:308` and `source/run.py:257` that test for `docs/research/README.md`): moves must
-   keep them working. Tasks 1, 9, 10, 14 run each; Task 2 `test_dotdot_path_resolved_from_file_dir` and
-   `test_code_ref_refused_without_row`.
-2. **A moved page's own outgoing relative links**: Task 2 `test_apply_move_rewrites_links_inside_moved_file`.
-3. **A reason reference that must change together with a test asserting on it** (`testkit/tests/test_campaign_harness.py`
-   lines 1080, 1321, 1381, 1559, `test_campaign_ltp.py:17`, `test_campaign_stress.py:237` assert the notes cite
-   `docs/restructure/correctness-*.md`): Task 14 rewrites both in one change; Task 2 `test_literal_override_applied_first`.
-4. **Text that only looks like a docs path** (QEMU's `.rst` paths, URLs, `third_party/FEX/docs/…`, globs, the 12
-   `docs/x.md` fixtures in `testkit/tests`): Task 2 `test_foreign_paths_not_matched`, `test_globs_and_placeholders_skipped`,
-   `test_elsewhere_paths_accepted`.
-5. **An old path accepted for the wrong reason** (a typo of a retired path, or a moved page's old path in a new file after
-   Task 14): Task 2 `test_unlisted_missing_path_is_dangling` and `test_moved_old_path_accepted_only_while_deferred`.
+1. **A file that reads a doc at run time** (`include_str!` in `crates/cli/src/config/tests.rs`; `tests/lib/test_fp_deviations.py`,
+   which splits on `## Fast mode on a Mac without FEAT_AFP`; `tests/io/run_io5.py`'s `F=` read from `boot-handoff.md`,
+   run by `tests/bench`): Tasks 1, 9, 10 run each.
+2. **A moved page's own relative links** (`](roadmap.md)` must become `](../roadmap.md)` one folder down): every moving
+   task greps the moved file for `](` and fixes them; the unit test catches any left (they resolve under `docs/`).
+3. **A reason note and a test that asserts on its text** (`testkit/tests/test_campaign_harness.py` lines 1080, 1321,
+   1381, 1559, `test_campaign_ltp.py:17`, `test_campaign_stress.py:237`): Task 14 changes both together and runs
+   `tools/natemu-test -m pytest testkit/tests -q`.
+4. **Text that only looks like a docs path** (QEMU's `.rst` paths, URLs, `third_party/FEX/docs/…`, globs like
+   `docs/restructure/correctness-*.md`, the `docs/x.md` fixtures): the test's self-checks in Task 2.
+5. **A typo of a retired path** (accepted only if `retired.md` lists exactly that path): Task 2 self-check.
 
-## Forced touches (lock sources, keyed folders, `crates/`)
+## Forced touches (keyed folders, lock sources, `crates/`)
 
-| Where | Reference to | Task | Consequence |
+| Where | Reference | Task | Consequence |
 | --- | --- | --- | --- |
-| `crates/cli/src/config/tests.rs:1515` (`include_str!`), `crates/cli/src/main.rs` (help text and comments), `crates/cli/src/config.rs`, `crates/cli/src/nvram.rs` | `docs/configuration.md` (moved) | 1 | natemu rebuild; `unit` Rust suites re-run in the affected tier. The parallel plan also edits `main.rs`'s help text: land Task 1 first, it rebases. |
-| other `crates/**` comments (`abi`, `host`, `runtime`, `viewer`, `driver`) | moved pages (`control-api.md` 10, `viewer.md` 3, `el0-sampler-plan.md` 8, `interp-cases.md`, `real-code-suites.md`, `frame-keyed-plan.md`, `shadow-fault-cost.md` 6) and reason refs | 14 | one more natemu/runtime/fexc-closure rebuild; `check-lock` shows any lock keyed on them |
-| `tools/bench/image/scripts/build.sh:95`, `scripts/init:8`, `src/coldtrip.c:1`, `src/sampler_check.c:1` | `el0-sampler-plan.md` (moved to `dev/el0-sampler.md`) | 14 | bench image rebuild: stored same-machine baselines on the old image no longer count for reuse (AGENTS.md "Reuse what exists": same inputs). Owner alternative: keep these four as accepted old paths (a `[keep_old]` row), no rebuild. |
-| `tools/correctness/recipes/i386/progs/x87ext.c:2` | `docs/floating-point.md` (split) | 14 | `i386` recipe input rebuild; re-lock of the suites built from it if `check-lock` reports them |
-| `tools/reference/crosscheck.py:15` | `docs/testing.md` (moved) | 14 | possibly in generator import closures (memory: editing `tools/reference` stales programs locks): `check-lock`; re-lock needs `NATEMU_X86_HOST` for programs/fp. Owner alternative: `[keep_old]`. |
+| `crates/cli/src/config/tests.rs:1515`, `main.rs`, `config.rs`, `nvram.rs` | `docs/configuration.md` (moved) | 1 | natemu rebuild; Rust units in the affected tier |
+| other `crates/**` comments | moved pages (`control-api.md`, `viewer.md`, `el0-sampler-plan.md`, `interp-cases.md`, `real-code-suites.md`, `frame-keyed-plan.md`, `shadow-fault-cost.md`, `floating-point.md`) | 14 | one natemu/runtime rebuild |
+| `tools/bench/image/scripts/build.sh:95`, `scripts/init:8`, `src/coldtrip.c:1`, `src/sampler_check.c:1` | `el0-sampler-plan.md` (moved) | 14 | bench image rebuild; stored baselines on the old image stop counting for reuse. Alternative: leave them (test constant `KEEP_OLD`) |
+| `tools/correctness/recipes/i386/progs/x87ext.c:2` | `docs/floating-point.md` (moved/split) | 14 | `i386` recipe rebuild, re-lock if `check-lock` reports it. Alternative: `KEEP_OLD` |
+| `tools/reference/crosscheck.py:15` | `docs/testing.md` (moved) | 14 | possible programs re-lock (`NATEMU_X86_HOST`). Alternative: `KEEP_OLD` |
+| `tools/models/cpu_profile.json:13` | `experiments/track03/kernel-census/…` (deleted) | none | not touched: `retired.md` lists `experiments/`, so `git show ef308f6d:<path>` still reaches it |
 
-Run before each listed task: `git grep -nE '<old paths>' -- tools/reference tools/bench/image tools/correctness/recipes crates`
-to confirm the list; a new hit is added to this table before it is touched.
+Until Task 14, each deferred mention is in the test's `KEEP_OLD` constant; Task 14 removes the entries it rewrites.
+Before each listed task: `git grep -nE '<old paths>' -- crates tools/reference tools/bench/image tools/correctness tools/models`
+to confirm the list; a new hit joins the table before it is touched.
 
 ---
 
@@ -108,435 +106,317 @@ to confirm the list; a new hit is added to this table before it is touched.
 - [ ] **Step 5:** Commit `docs: testing.md and benchmarks.md to dev/, configuration.md to guide/ (paths only)`; the body says
   the parallel plan may now edit them and names the deferred `crosscheck.py` line.
 
-## Task 2: The reference tool, the unit-test check, the map files
 
-**Files:**
-- Create: `tools/docs_refs.py`, `tools/test_docs_refs.py` (tool tests on throw-away repos), `tools/test_docs_tree.py`
-  (the repository check), `tools/docs_map.toml`, `docs/retired.md`, `docs/README.md`
-- Delete (retire): `docs/superpowers/plans/2026-09-02-research-reset.md`, `docs/superpowers/specs/2026-09-02-research-reset-design.md`
+*Revision note (December 2, after the owner's "lean" direction):* Task 1's text above predates this revision. Its two
+mentions of the dropped map are carried out as follows: the "deferred" `crosscheck.py` line is an entry of the test's
+`KEEP_OLD` constant (Task 2), and the moved-path mentions left inside to-be-retired pages are rewritten with `sed` in
+Task 2.
 
-**Interfaces (produced, used by every later task):**
-- `tools/docs_map.toml` (committed, cumulative; `apply` is idempotent over it):
+## Task 2: `retired.md`, `docs/README.md`, the dangling-path test
 
-```toml
-[settings]
-defer_code = true          # Task 14 sets false: then a [moved] old path is accepted nowhere
+**Files:** Create `docs/retired.md`, `docs/README.md`, `tools/test_docs_paths.py`. Delete (retire)
+`docs/superpowers/plans/2026-09-02-research-reset.md`, `docs/superpowers/specs/2026-09-02-research-reset-design.md`.
+Modify the pages under `docs/research/` and `docs/restructure/` that still mention `docs/(testing|benchmarks|configuration).md`
+(sed to the new paths).
 
-[moved]                    # old = new
-"docs/testing.md" = "docs/dev/testing.md"
-
-[deferred]                 # files whose [moved] references wait for Task 14 (accepted while defer_code)
-files = ["tools/reference/crosscheck.py"]          # plus every crates/** and keyed-folder file, by prefix:
-prefixes = ["crates/", "tools/reference/", "tools/bench/image/", "tools/correctness/recipes/"]
-
-[elsewhere]                # paths that are not pages of this tree: accepted, never rewritten
-"docs/restructure/pcid-design.md" = "branch pcid-design-2"
-"docs/restructure/lazy-exceptions.md" = "branch lazy-exc"
-"docs/restructure/measurement-ground-truth.md" = "branch exp-ground-truth"
-"docs/restructure/speedometer-critical-path.md" = "branch exp-spd-critical"
-"docs/restructure/syscall-inline.md" = "an unlanded branch (cited by isb-eret.md)"
-"docs/research/32-bit-execution-cost.md" = "Track01 archive"
-"docs/x.md" = "testkit/tests fixture text"
-
-[in_flight]                # superpowers specs/plans of work in flight: they name pages that do not exist yet; skipped
-files = ["docs/superpowers/specs/2026-12-02-docs-cleanup-design.md", "docs/superpowers/plans/2026-12-02-docs-cleanup.md",
-         "docs/superpowers/specs/2026-12-02-test-framework-cleanup-design.md",
-         "docs/superpowers/plans/2026-12-02-test-framework-cleanup.md"]
-
-[reason]                   # old[#anchor] = new#anchor; applied in Task 14 only
-[literal]                  # exact text = replacement; applied in Task 14 only; required for code refs
-[keep_old]                 # file = [old paths] the owner chose not to touch (Forced touches alternatives)
-```
-
-- `tools/docs_refs.py`:
-  - `Ref(NamedTuple)`: `file: str, line: int, text: str, target: str, anchor: str | None, kind: Literal['path','link'],
-    context: Literal['doc','comment','code']`.
-  - `scan(root: Path) -> list[Ref]` over `git ls-files` (working tree), skipping `third_party/`, `target/`, `scratch/`,
-    `docs/retired.md`, `[in_flight]` files, undecodable files. Matching: a bare `docs/[A-Za-z0-9_./#-]+` only when the preceding character is
-    not `[A-Za-z0-9_./-]` (repo-root relative); `(\.\./)+docs/…` anywhere (relative to the file's folder); in `.md`
-    files, `](target)` links that resolve under `docs/`. Strip trailing `.,;:)` and a `:NNN` suffix; skip a match followed
-    by `*`, `<`, `{`, `?`; skip targets ending `.rst`. A path ending in `/` at a line end is a directory mention.
-  - `context`: `doc` in `.md` files; `comment` when the text before the match on its line, stripped, starts with the
-    file type's comment token (`#` for `.py .sh .toml` and extensionless scripts, `//`, `///`, `//!`, `/*`, `*` for
-    `.rs .c .h .cpp .inc`); otherwise `code` (string literals, docstrings, help text, assertions).
-  - `retired_paths(root) -> dict[str, str]`: old path → slug, parsed from `retired.md`'s `<a id>` + backticked path lines.
-  - `dangling(root: Path) -> list[Ref]`: refs whose target neither exists (directories count) nor is in
-    `retired_paths`, `[elsewhere]`, `[keep_old]` for that file, or — while `defer_code` — `[moved]` for a file in
-    `[deferred]`; a directory is also accepted if `retired_paths` holds a page under it. Refs into
-    `docs/retired.md#X` need an `<a id="X">` there.
-  - `anchor_warnings(root) -> list[Ref]`: refs whose `#anchor` is missing in an existing target (GitHub heading slug or
-    `<a id>`); printed by `find --anchors`, never failing (for split pages).
-  - `apply(root: Path, *, phase: Literal['move','reason'], dry_run: bool) -> list[Change]`: `move` performs `[moved]`
-    rows not yet done (`git mv`; inbound refs rewritten in every file not in `[deferred]`, the moved file's own relative
-    links recomputed); `reason` (Task 14) applies `[literal]` then `[reason]`, then `[moved]` in `[deferred]` files.
-    A `code` ref is changed only by an explicit `[literal]` row; any other `code` ref to a moved or reason path stops
-    `apply` with `CodeRefs` listing them, changing nothing. Every new anchor must exist (`MissingAnchor`). Re-running is a
-    no-op.
-  - `retire(root: Path, olds: dict[str, tuple[str, str]], heading: str)`: appends entries under `## <heading>` and
-    `git rm`s the files; `olds` maps path → (what, absorbed_by).
-  - `diffcheck(root: Path) -> list[str]`: changed lines outside `docs/` (against `HEAD`) that differ in more than doc
-    paths.
-  - CLI: `python3 tools/docs_refs.py find [--target P ...] [--reasons] [--code] [--anchors]`, `move`, `reason [--dry-run]`,
-    `retire MAP.toml`, `diffcheck`, `unmapped` (pages not linked from `docs/README.md`), `basenames` (bare basenames of
-    retired/moved pages outside `docs/`, for the final list). `find --reasons` lists refs whose file ends `.toml` or whose
-    line matches `(?i)expected|known.?bug|deviation|flaky|xfail|finding`.
-- `retired.md` layout (exact):
+**Interfaces (used by every later task):**
+- `retired.md` layout:
 
 ```markdown
 # Retired pages
 
-Pages that left `docs/`. Every page below is in commit `ef308f6d` unless its entry names another commit:
-`git show ef308f6d:<path>`. A reference to an old path in the repository stays valid while it is listed here.
+Pages and folders that left the repository. Each is in commit `ef308f6d` unless its line names another:
+`git show ef308f6d:<path>`. A mention of an old path elsewhere in the repository stays valid while it is listed here.
 
-## Translation
-<a id="restructure-ovmf-plan-md"></a>
-- `docs/restructure/ovmf-plan.md`: UEFI boot plan, stages P to 6; done in M3 (December 2, 2026). Absorbed by
-  [design/boot.md](design/boot.md#uefi).
+## Superpowers
+- `docs/superpowers/plans/2026-09-02-research-reset.md`: research reset plan of September 2, 2026; done.
 ```
 
-  Slug: drop `docs/`, lower-case, runs of `[^a-z0-9]` → `-`, strip `-`.
-
-- [ ] **Step 1: Write the failing tool tests** (`tools/test_docs_refs.py`, each on a `git init` repo in `tmp_path`):
+  One `## <Subsystem>` heading per task; one line per page: backticked old path, what it was, "Absorbed by
+  [page](page#section)." when a page took its content. The test reads the backticked `docs/…` (and `experiments/`) paths
+  at the start of each line.
+- `tools/test_docs_paths.py` (the `unit` family runs every `tools/test_*.py` in every tier, so every
+  `tools/natemu-test run` includes it): a scanner of `git ls-files` with these rules — a bare `docs/[A-Za-z0-9_./#-]+`
+  when the preceding character is not `[A-Za-z0-9_./-]` (repo-root relative); `(\.\./)+docs/…` anywhere (relative to the
+  file's folder); in `.md` files, `](target)` links resolving under `docs/`; strip `#anchor`, `:NNN` and trailing
+  `.,;:)`; skip matches followed by `* < { ?` and targets ending `.rst`; skip `third_party/`, `target/`, `scratch/`,
+  `docs/retired.md`. Four short constants:
 
 ```python
-def test_slug():  assert docs_refs.slug('docs/research/investigations/INV-03-01.md') == 'research-investigations-inv-03-01-md'
-def test_bare_path_found_and_resolved(repo):            # "see docs/a.md#x." in x.py comment
-    [r] = docs_refs.scan(repo); assert (r.target, r.anchor, r.context) == ('docs/a.md', 'x', 'comment')
-def test_dotdot_path_resolved_from_file_dir(repo):      # c/src/t.rs: include_str!("../../docs/a.md"); s.sh: "$here/../docs/a.md"
-    assert {(r.target, r.context) for r in docs_refs.scan(repo)} == {('docs/a.md', 'code')}
-def test_markdown_relative_link_in_docs_resolved(repo): # docs/sub/p.md: [x](../a.md) [y](q.md#h)
-    assert {r.target for r in docs_refs.scan(repo)} == {'docs/a.md', 'docs/sub/q.md'}
-def test_anchor_line_suffix_and_punctuation_stripped(repo):  # "(docs/a.md:149, finding 1)", "docs/a.md."
-    assert all(r.target == 'docs/a.md' for r in docs_refs.scan(repo))
-def test_foreign_paths_not_matched(repo):   # https://h/docs/a.md, third_party/FEX/docs/z.md, QEMU's docs/specs/p.rst
-    assert docs_refs.scan(repo) == []
-def test_globs_and_placeholders_skipped(repo):  # docs/restructure/correctness-*.md, docs/<page>.md
-    assert docs_refs.dangling(repo) == []
-def test_retired_listed_path_accepted(repo):    # retired.md lists docs/old.md; x.rs mentions docs/old.md and docs/old/
-    assert docs_refs.dangling(repo) == []
-def test_unlisted_missing_path_is_dangling(repo):   # docs/olld.md (typo of a retired path)
-    assert [r.target for r in docs_refs.dangling(repo)] == ['docs/olld.md']
-def test_elsewhere_paths_accepted(repo):        # [elsewhere] docs/x.md; a fixture line mentions it
-    assert docs_refs.dangling(repo) == []
-def test_moved_old_path_accepted_only_while_deferred(repo):  # crates/a.rs and tools/b.py mention docs/t.md, moved
-    assert [r.file for r in docs_refs.dangling(repo)] == ['tools/b.py']; set_defer(repo, False)
-    assert {r.file for r in docs_refs.dangling(repo)} == {'crates/a.rs', 'tools/b.py'}
-def test_retired_anchor_must_exist(repo):       # ref to docs/retired.md#b-md, no such id
-    assert [r.anchor for r in docs_refs.dangling(repo)] == ['b-md']
-def test_apply_move_rewrites_inbound_links(repo):
-    docs_refs.apply(repo, phase='move', dry_run=False)
-    assert '(docs/dev/testing.md#x)' in (repo / 'README.md').read_text()
-def test_apply_move_rewrites_links_inside_moved_file(repo):
-    docs_refs.apply(repo, phase='move', dry_run=False)
-    assert '[r](../roadmap.md)' in (repo / 'docs/dev/testing.md').read_text()
-def test_apply_is_idempotent(repo):
-    docs_refs.apply(repo, phase='move', dry_run=False); assert docs_refs.apply(repo, phase='move', dry_run=False) == []
-def test_code_ref_refused_without_row(repo):    # tests/t.py: assert 'docs/a.md' in why  ([reason] row for docs/a.md)
-    with pytest.raises(docs_refs.CodeRefs): docs_refs.apply(repo, phase='reason', dry_run=False)
-def test_literal_override_applied_first(repo):  # literal "docs/a.md:149, finding 1" -> "docs/b.md#x87"
-    docs_refs.apply(repo, phase='reason', dry_run=False)
-    assert '"x87 (docs/b.md#x87)"' in (repo / 'tests/f/family.toml').read_text()
-def test_new_anchor_must_exist(repo):
-    with pytest.raises(docs_refs.MissingAnchor): docs_refs.apply(repo, phase='reason', dry_run=False)
-def test_retire_writes_entry_and_removes_file(repo):
-    docs_refs.retire(repo, {'docs/a.md': ('A page', '')}, 'Devices')
-    t = (repo / 'docs/retired.md').read_text(); assert '<a id="a-md"></a>' in t and not (repo / 'docs/a.md').exists()
-def test_diffcheck_flags_non_path_change(repo): assert docs_refs.diffcheck(repo) == ['src/x.rs:2']
-def test_in_flight_files_skipped_and_must_exist(repo):  # listed file with a dangling path: skipped; a listed file that is gone: error
-    assert docs_refs.dangling(repo) == []; (repo / 'docs/s.md').unlink()
-    assert [r.text for r in docs_refs.dangling(repo)] == ['[in_flight] docs/s.md does not exist']
+ELSEWHERE = {    # paths that are not pages of this tree
+    'docs/restructure/pcid-design.md': 'branch pcid-design-2',
+    'docs/restructure/lazy-exceptions.md': 'branch lazy-exc',
+    'docs/restructure/measurement-ground-truth.md': 'branch exp-ground-truth',
+    'docs/restructure/speedometer-critical-path.md': 'branch exp-spd-critical',
+    'docs/restructure/syscall-inline.md': 'an unlanded branch',
+    'docs/research/32-bit-execution-cost.md': 'Track01 archive',
+    'docs/x.md': 'testkit/tests fixture text',
+}
+IN_FLIGHT = (    # specs and plans of work in flight; they name pages that do not exist yet
+    'docs/superpowers/specs/2026-12-02-docs-cleanup-design.md', 'docs/superpowers/plans/2026-12-02-docs-cleanup.md',
+    'docs/superpowers/specs/2026-12-02-test-framework-cleanup-design.md',
+    'docs/superpowers/plans/2026-12-02-test-framework-cleanup.md',
+)
+KEEP_OLD = {     # file -> old paths left until Task 14 (or for good, by the owner's choice)
+    'tools/reference/crosscheck.py': ('docs/testing.md',),
+}
 ```
 
-- [ ] **Step 2:** `tools/natemu-test run tests/unit -k test_docs_refs` → FAIL (`No module named 'docs_refs'`).
-- [ ] **Step 3:** Implement `tools/docs_refs.py` (interfaces above; exceptions `CodeRefs`, `MissingAnchor`).
-- [ ] **Step 4:** `tools/natemu-test run tests/unit -k test_docs_refs` → PASS.
-- [ ] **Step 5: The repository check.** `tools/test_docs_tree.py`:
+  Tests: `test_no_dangling_docs_paths` (the repository: every match exists, is listed in `retired.md` or under a listed
+  folder, is in `ELSEWHERE`, or is in `KEEP_OLD` for its file; `IN_FLIGHT` files skipped; message lists
+  `file:line: text`), `test_in_flight_files_exist` (each `IN_FLIGHT` path exists, so the list cannot rot),
+  `test_scanner_rules` (on inline strings: `https://h/docs/a.md`, `third_party/FEX/docs/z.md`, `docs/specs/p.rst`,
+  `docs/restructure/correctness-*.md` give no match; `"$here/../docs/a.md"` in `tools/s.sh` resolves to `docs/a.md`;
+  `(docs/a.md:149, finding 1)` gives `docs/a.md`; a retired-listed `docs/old.md` is accepted, `docs/olld.md` is not).
 
-```python
-def test_no_dangling_docs_paths():
-    bad = docs_refs.dangling(paths.repo_root())
-    assert not bad, '\n'.join(f'{r.file}:{r.line}: {r.text}' for r in bad)
-```
-
-  The `unit` family runs every `tools/test_*.py` in every tier, so every `tools/natemu-test run` includes it.
-- [ ] **Step 6: Map and pages.** Write `tools/docs_map.toml` (the `[moved]` rows of Task 1, `[deferred]`, `[elsewhere]`
-  above); `docs/retired.md` with the header and the two research-reset entries under `## Superpowers` (retire them with
-  `retire`, `absorbed_by` empty, "research reset plan / design of September 2, 2026; done"); `docs/README.md`: sections
-  Guide, Design, Development, Work in flight, Roadmap, Retired pages, Superpowers, listing what exists now (one line each;
-  `research/` and `restructure/` one line each: "being absorbed, see the clean-up plan").
-- [ ] **Step 7:** `tools/natemu-test run tests/unit -k test_docs_tree` → PASS. If it lists other dangling refs, add them to
-  `[elsewhere]` only when they are truly elsewhere (branch, archive, fixture); otherwise fix the reference.
-- [ ] **Step 8: Show it fails.** Append `planted: docs/planted-dangling.md` to `docs/roadmap.md`; run the same command →
-  FAIL listing `docs/roadmap.md:<n>: docs/planted-dangling.md`; `git checkout -- docs/roadmap.md`; re-run → PASS. Both
-  last lines go in the commit message.
-- [ ] **Step 9:** `tools/natemu-test run` (test-only change: new tool and tests). Expected PASS. No gate.
-- [ ] **Step 10:** Independent review of the tool and tests against the Review Focus list.
-- [ ] **Step 11:** Commit `tools: docs_refs and the docs-path check (unit test); docs/README.md map, retired.md, docs_map.toml`.
+- [ ] **Step 1:** Write `retired.md` (header, the two research-reset lines), `docs/README.md` (sections Guide, Design,
+  Development, Work in flight, Roadmap, Retired pages, Superpowers; existing pages, one line each; `research/` and
+  `restructure/` one line each "being absorbed, see the clean-up plan"); `git rm` the two research-reset files.
+- [ ] **Step 2:** `git grep -lE 'docs/(testing|benchmarks|configuration)\.md' -- docs/research docs/restructure | xargs sed -i '' -E 's#docs/testing\.md#docs/dev/testing.md#g; s#docs/benchmarks\.md#docs/dev/benchmarks.md#g; s#docs/configuration\.md#docs/guide/configuration.md#g'`
+  and fix their relative links the same way (`../testing.md` → `../dev/testing.md`, etc.).
+- [ ] **Step 3:** Write `tools/test_docs_paths.py`.
+- [ ] **Step 4:** `tools/natemu-test run tests/unit -k test_docs_paths` → PASS. A failure that is not a typo, branch page or
+  fixture is fixed at its reference.
+- [ ] **Step 5: Show it fails.** Append `planted: docs/planted-dangling.md` to `docs/roadmap.md`; the same command → FAIL
+  listing `docs/roadmap.md:<n>: docs/planted-dangling.md`; `git checkout -- docs/roadmap.md`; re-run → PASS. Both last
+  lines go in the commit message.
+- [ ] **Step 6:** `tools/natemu-test run` (test-only change). Expected PASS. No gate.
+- [ ] **Step 7:** Independent review of the test against Review Focus 4 and 5.
+- [ ] **Step 8:** Commit `docs: retired.md, the docs/README.md map, the dangling docs-path test (tools/test_docs_paths.py)`.
 
 ---
 
 ## Shared procedure for the subsystem tasks (3 to 13)
 
-Sources of a task: the appendix rows of its bucket, except rows with fate "move work/" (moved by Task 11 after their
-bucket's task has absorbed what it needs) and pages Task 13 (3b) owns. A task may add to an earlier task's design page;
-it says so in its commit body.
+Sources of a task: the appendix rows of its bucket, except "move work/" rows (moved by Task 11 after their bucket's task
+absorbed what it needs) and the pages Task 13 owns. A task may add to an earlier design page; it says so in its summary.
 
-- [ ] **S1 Ledgers.** One extraction subagent per source page (or per ~100 KB of a long page; INV-03-xx pages split by
-  their `##` sections). Each returns a ledger: rows `kind | statement | source line | proposed home`, kind one of
-  `fact` (true now — checked against the code it names), `ruling` (quoted verbatim, with date and attribution), `open`
-  (unfinished work or exactness item), `parked` (stopped work and why), `history` (true then, not now). Ledgers are kept
-  in the scratchpad.
-- [ ] **S2 Code.** Read the code the page will link (named per task); where a ledger `fact` and the code disagree, the code
-  wins; the row is marked.
-- [ ] **S3 Write** the design page from the ledgers and the code: what is true now, code links, history only where a
-  decision needs its reason. Every `fact`, `open` and `parked` row ends in a current page (`design/`, `work/`,
-  `decisions.md#parked-work`) or is marked `history`; every `ruling` goes to `decisions.md` verbatim. Add the page's
-  paragraph to `design/overview.md`. Reason targets for Task 14 get stable headings or `<a id>`s; add the `[reason]` /
-  `[literal]` rows they need to `tools/docs_map.toml` now (`find --target <sources> --reasons` and `--code`); they are
-  applied in Task 14.
-- [ ] **S4 Retire and move.** `[moved]` rows + `python3 tools/docs_refs.py move`; retirements through
-  `python3 tools/docs_refs.py retire MAP.toml` under `## <Subsystem>`. References to retired pages are not touched.
-  Add new pages to `docs/README.md`.
-- [ ] **S5 Check.** `tools/natemu-test run tests/unit -k "test_docs_tree or test_docs_refs"` → PASS;
-  `python3 tools/docs_refs.py diffcheck` → empty (only `docs/` and path changes, so no gate and no affected run).
-- [ ] **S6 Review.** Independent subagents on a different model. Brief: the ledgers, the retired pages
-  (`git show ef308f6d:<path>`), the new page, the `retired.md` entries. They check every ledger row landed where it says,
-  spot-read each source for rows the ledger missed (at least its status line, decisions and "As built" sections), and
-  that the page matches the code. Tasks 3, 4 and 8 fan reviews out: one reviewer per author unit or ~100 KB of sources.
-  Substantive findings fixed and re-checked (S5); uncertain pages found go to the owner list.
-- [ ] **S7 Commit** `docs: design/<page>.md; <n> pages retired (<subsystem>)`; the body holds the ledgers (one line per
-  row: kind, statement, home) and lists pages moved to `work/`.
-
-Doc pages another branch lands on `main` during this work are classified like the appendix rows when this branch rebases
-over them, and folded into the next fitting task. Auto-memory notes are updated in Task 17.
+- [ ] **S1 Ledgers.** One extraction subagent per source page or per ~100 KB (long INV pages split by `##` sections),
+  writing to `.superpowers/sdd/docs-cleanup/ledgers/<task>/<page>.md`: rows `kind | statement | source line | proposed
+  home`, kind `fact` (checked against the code it names), `ruling` (verbatim, dated, attributed), `open`, `parked`,
+  `history`.
+- [ ] **S2 Code.** Read the code the page links; where a `fact` and the code disagree, the code wins.
+- [ ] **S3 Write** the page from ledgers and code: what is true now plus code links, history only where a decision needs
+  its reason. Every `fact`/`open`/`parked` row lands in a current page (`design/`, `work/`, `decisions.md#parked-work`)
+  or is marked `history`; every `ruling` goes to `decisions.md` verbatim. Short: well under the replaced pages' length.
+  Add a paragraph to `design/overview.md`. Give each fact Task 14 will point at a stable heading.
+- [ ] **S4 Retire and move.** `git rm` the retired sources; one line each in `retired.md` under `## <Subsystem>`. For
+  each moved page: `git mv`; `git grep -l '<old path>'` and `sed` every mention outside `crates/` and the keyed folders;
+  fix the moved file's own relative links; mentions in `crates/` and keyed folders go into `KEEP_OLD` for Task 14; read
+  each `code` (non-comment, non-Markdown) hit by hand before changing it. Add new pages to `docs/README.md`.
+- [ ] **S5 Check.** `tools/natemu-test run tests/unit -k test_docs_paths` → PASS; `git diff --stat` shows only `docs/`,
+  comment and path changes (otherwise run `tools/natemu-test run`).
+- [ ] **S6 Review.** Independent subagents on a different model, briefed with the ledgers, the retired pages
+  (`git show ef308f6d:<path>`) and the new page: every ledger row landed where it says; spot-read each source (status
+  line, decisions, "As built") for rows the ledger missed; the page matches the code and is short. Tasks 3, 4, 8, 13 fan
+  out one reviewer per author unit or ~100 KB. Uncertain pages found go to the owner list.
+- [ ] **S7 Commit** `docs: design/<page>.md; <n> pages retired (<subsystem>)`; body: the retired and moved pages, the line
+  counts (new page against the pages it replaces), and the reason targets Task 14 needs (old path → new heading).
 
 ## Task 3 (3a): `design/decisions.md`, `design/overview.md`, the harvest
 
-**Files:** Create `docs/design/decisions.md`, `docs/design/overview.md`, `docs/work/questions.md`. Retire only
+**Files:** Create `docs/design/decisions.md`, `docs/design/overview.md`, `docs/work/questions.md`. Retire the
 single-home "decisions" rows: tracks 00-06, Track02/03 notes, `architecture-candidates.md`, `track-01-frame-audit.md`,
-`track-03-charter-review.md`, the INV-03-01 reviews, `question-backlog.md` after its split. INV-03-01 itself,
-`implementation.md`, `vm-restructure.md`, `cpu-features-plan.md` wait for Task 13.
+`track-03-charter-review.md`, the INV-03-01 reviews, `question-backlog.md` after its split. INV-03-01, `implementation.md`,
+`vm-restructure.md` and `cpu-features-plan.md` wait for Task 13.
 
-**Interfaces:** Anchors later tasks link: `decisions.md#owner-rulings`, `#accepted-deviations`, `#cpu-profile`,
-`#parked-work`, `#research-history`.
-
-- [ ] **S1-S2 plus the harvest.** Ledgers for the retired sources and for INV-03-01 (all of it, by section: decision
-  inventory, "Current design choices and evidence ownership", "Owner correction", CPU profile, CPU feature inventory, MSR
-  policy). Owner rulings across the whole tree: a ruling ledger from every page with a match of
-  `git grep -niE "owner|\(owner" -- docs AGENTS.md` (wider than "owner decision": also "the owner asked", "at the
-  owner's request", "owner, Nov"), one agent per page with matches.
-- [ ] **S3.** `decisions.md` sections: **Owner rulings** (every ruling still in force, verbatim in quotation marks,
-  `(owner, <Month D, YYYY>)`, source as a `retired.md` link or page link; grouped by subsystem; overruled ones under their
-  replacement); **Accepted deviations from x86** (rule, where tested, ruling); **CPU profile** (CPUID leaves, MSRs,
-  MCE/MCA, checked against the CPUID and MSR code); **Parked work** (open-ended list, filled from every task's `parked`
-  rows: at least retention, compile-ahead, bigger units, carry hot set / flush policy, indirect cache, return
-  prediction, PIC stage 4, split-check step B, trip-cost 1.3, 3 and 5, relink, 32-bit `rep movsd`); **Research
-  history** (five lines). `overview.md`: one paragraph per subsystem, each linking its page as it lands.
-  `work/questions.md`: the backlog's open rows with ids.
+- [ ] **S1-S2 plus the harvest:** ledgers for INV-03-01 (by section: decision inventory, "Current design choices and
+  evidence ownership", "Owner correction", CPU profile, CPU feature inventory, MSR policy) and a ruling ledger from every
+  page matching `git grep -niE "owner" -- docs AGENTS.md` (also "at the owner's request", "the owner asked").
+- [ ] **S3:** `decisions.md`: **Owner rulings** (in force, verbatim, `(owner, <Month D, YYYY>)`, source; grouped by
+  subsystem); **Accepted deviations from x86** (rule, where tested); **CPU profile** (CPUID leaves, MSRs, MCE/MCA,
+  checked against the code); **Parked work** (open-ended, filled from every task's `parked` rows); **Research history**
+  (five lines). `overview.md`: one paragraph per subsystem. `work/questions.md`: the backlog's open rows.
 - [ ] **S4-S7.**
 
 ## Task 4: `design/translation.md` (one commit, five author units)
 
-**Files:** Create `docs/design/translation.md`; move `docs/research/specs/arm64-execution-abi.md` →
-`docs/design/arm64-execution-abi.md` (its status line says which parts `crates/abi` implements); retire the
-"translation" rows with fate "retire".
+**Files:** Create `docs/design/translation.md`; `git mv docs/research/specs/arm64-execution-abi.md docs/design/`
+(status line says which parts `crates/abi` implements); retire the "translation" rows with fate "retire".
 
-**Author units** (each its own ledgers and section, one author each, assembled into one page and one commit):
-- **4a FEX, fexc, admission:** compile server, per-request cost (summarise; the method page moves to `dev/` in Task 11),
-  the code-shape check, precise faults and no-stop handling. Code: `tools/fexc/`, `crates/host/src/admission/`.
-- **4b The unified code store and dispatch:** R1-R7, one copy for all vCPUs, kill on write, guard A, links in shared
-  code, caps of the answer map and compile cache, the hashed L1 index, fast miss. Code: `crates/runtime/src/`,
-  `crates/host/src/execution.rs`, `crates/host/src/compile_cache.rs`.
-- **4c Generated code paths:** layout, the resident trip and the `eret` as context synchronisation, REP strings, gathers,
-  page-crossing stores, indirect branches (what is built; what was reverted → `decisions.md#parked-work`).
-- **4d 32-bit code:** compatibility mode, FS/GS limits, reuse and PIC for 32-bit (the M2 pages).
-- **4e Correctness passes and U-records:** what each correctness pass and U step established that is still true; open
-  items to `work/` or the page's "Open".
+Author units (own ledgers and section each): **4a** FEX, fexc, admission, precise faults, no-stop (`tools/fexc/`,
+`crates/host/src/admission/`); **4b** the unified code store and dispatch (R1-R7, kill on write, guard A, shared links,
+caps, hashed L1, fast miss; `crates/runtime/src/`, `crates/host/src/execution.rs`, `crates/host/src/compile_cache.rs`);
+**4c** generated code paths (layout, resident trip and `eret`, REP strings, gathers, page-crossing stores, indirect
+branches); **4d** 32-bit code (compatibility mode, FS/GS limits, reuse, PIC); **4e** what the correctness passes and U steps
+established that is still true.
 
-- [ ] **S1-S7** per unit for S1-S3; S4-S7 once. Fan-out review (one reviewer per unit).
+- [ ] **S1-S3 per unit; S4-S7 once.**
 
 ## Task 5: `design/memory.md`
 
-**Files:** Create `docs/design/memory.md`; retire the "memory" rows.
-
-**Required sections:** shadow paging and the fault path (fault-around, writable drop, the #PF walk of current blocks);
-page currency; PCID and INVPCID on Arm ASIDs (stages 1-3 as landed, check mode, the per-PCID code TLB) — read the design
-with `git show pcid-design-2:docs/restructure/pcid-design.md` (an unlanded branch, not Track01) as a source; mapped device
-memory; open exactness items (#PF and fractured large-page shadows, SDM 4.10.2.3, unverified). Code:
-`crates/runtime/src/` shadow and PCID modules, `crates/abi/src/shadow.rs`. The code comments citing `pcid-design.md` stay
-(accepted via `[elsewhere]`); a `[reason]` row re-points them to `docs/design/memory.md#pcid` in Task 14.
+**Files:** Create the page; retire the "memory" rows. Sections: shadow paging and the fault path (fault-around, writable
+drop, the #PF walk of current blocks); page currency; PCID and INVPCID on Arm ASIDs (stages 1-3 as landed, check mode,
+the per-PCID code TLB; source also `git show pcid-design-2:docs/restructure/pcid-design.md`); mapped device memory; open
+exactness items (#PF and fractured large-page shadows, unverified).
 
 - [ ] **S1-S7.**
 
 ## Task 6: `design/interrupts-smp.md`
 
 **Files:** Create the page; retire the "interrupts/SMP" rows; `capacity.md`'s installer-boot cost follow-up becomes a line
-in `docs/work/questions.md`.
-
-**Required sections:** the interrupt controller (`hv_gic_*`, local APIC, IPIs); asynchronous interrupts at instruction
-boundaries; INIT and SIPI in the resident; vCPU limits and capacity; memory ordering (TSO, litmus results, the M1
-efficiency-core caveat); locks at 4 vCPUs.
+in `docs/work/questions.md`. Sections: interrupt controller (`hv_gic_*`, local APIC, IPIs); asynchronous interrupts at
+instruction boundaries; INIT and SIPI; vCPU limits; memory ordering (TSO, litmus, the M1 efficiency-core caveat).
 
 - [ ] **S1-S7.**
 
 ## Task 7: `design/interpreter.md`
 
-**Files:** Create the page; retire the "interpreter" rows with fate "retire" (`interp-cases.md` and `real-code-suites.md`
-are live contracts: they move whole to `dev/` in this task, `[moved]` rows).
-
-**Required sections:** what is interpreted and why (roadmap, "How performance is handled"); its place in the resident and
-the mode transitions; links to `dev/interp-cases.md` and `dev/real-code-suites.md`.
+**Files:** Create the page; retire the "interpreter" rows with fate "retire"; move `interp-cases.md` and
+`real-code-suites.md` whole to `dev/`. Sections: what is interpreted and why; its place in the resident and the mode
+transitions; links to the two `dev/` pages.
 
 - [ ] **S1-S7.**
 
 ## Task 8: `design/devices.md`
 
-**Files:** Create the page; retire the "devices" rows (`m1-config-and-qcow2-design.md`: user parts checked against
-`guide/configuration.md` first; a missing user fact is noted for the parallel plan's owner, not edited here).
-
-**Required sections:** PCI (mechanism #1, multi-BAR multi-function, message interrupts, the 256 MiB window and its
-`vram_mib` limit); virtio over PCI and MMIO, the device interface, copy-first I/O and the open windowless-copy race;
-block (raw, qcow2 per `crates/qcow/README.md`), network (slirp, forwarding), console, rng; Bochs display and mapped
-framebuffer; PS/2, pvpanic, SMBIOS; control API internals; flushes (`fsync`, `F_FULLFSYNC`). Fan-out review.
+**Files:** Create the page; retire the "devices" rows (`m1-config-and-qcow2-design.md`: a user fact missing from
+`guide/configuration.md` is noted for the parallel plan, not edited here). Sections: PCI (mechanism #1, multi-BAR,
+message interrupts, the 256 MiB window and `vram_mib`); virtio, copy-first I/O and the open windowless-copy race; block
+(raw, qcow2 per `crates/qcow/README.md`), network, console, rng; Bochs display; PS/2, pvpanic, SMBIOS; control API
+internals; flushes.
 
 - [ ] **S1-S7.**
 
-## Task 9: `design/boot.md`, `guide/uefi-and-installers.md`, the pin
+## Task 9: `design/boot.md`, `guide/uefi-and-installers.md`, the pin, `vm.sh`
 
 **Files:** Create both pages; modify `tests/io/run_io5.py:98`; delete `tools/correctness/vm.sh` and
-`tools/correctness/campaign.sh` (its only caller; no other caller of either: `git grep -n 'vm\.sh\|campaign\.sh'`), and
-the `vm.sh` mention in `tools/correctness/boot.py:7`'s docstring; retire the "boot" rows.
+`tools/correctness/campaign.sh` (its only caller; no caller of either: `git grep -n 'vm\.sh\|campaign\.sh'`) and the
+`vm.sh` mention in `tools/correctness/boot.py:7`; retire the "boot" rows.
 
-- [ ] **Step 1 (before retiring `boot-handoff.md`).** In `tests/io/run_io5.py` replace the regex read of the doc with a
-  constant `FEXC_PIN = 'fexc-ac479dd-20261119/obj/fexc'` (the value at `boot-handoff.md:106`; not in `tools/raw_root.py`,
-  which generators import) and `FEXC = RAW_ROOT / FEXC_PIN`. Verify under the framework:
-  `tools/natemu-test run tests/bench -k io5 --collect-only` (imports `run_io5` without starting a VM); expected: collects,
-  no error. Then the affected tier at S5.
-- [ ] **S1-S7.** boot.md sections: direct Linux (bzImage, Multiboot) and firmware mode, the firmware's AP part, UEFI with
-  stock OVMF and `[boot.uefi]`, persistent variables (flushed at stop), distributions that boot and the fixes that made
-  them, what M3 left for M4. `guide/uefi-and-installers.md`: what a user runs to boot an installer and install to a disk,
-  what they see, and one sentence on how long it takes citing the case (`fw-install-debian-natemu`) and machine; the QEMU
-  comparison stays in the retired page. S5 here also runs `tools/natemu-test run` (affected tier: a test script changed).
+- [ ] **Step 1 (before retiring `boot-handoff.md`):** in `run_io5.py`, replace the regex read with
+  `FEXC_PIN = 'fexc-ac479dd-20261119/obj/fexc'` (the value at `boot-handoff.md:106`) and `FEXC = RAW_ROOT / FEXC_PIN`.
+  Verify: `tools/natemu-test run tests/bench -k io5 --collect-only` collects without error.
+- [ ] **S1-S7.** `boot.md`: direct Linux and firmware mode, the AP part, UEFI with stock OVMF and `[boot.uefi]`, persistent
+  variables, distributions that boot, what M3 left for M4. The guide page: how to boot an installer and install to a
+  disk, what the user sees, one sentence on duration citing case `fw-install-debian-natemu` and its machine. S5 also runs
+  `tools/natemu-test run` (a test script changed).
 
 ## Task 10: `design/floating-point.md` and `guide/floating-point.md`
 
-**Files:** Split `docs/floating-point.md`; modify `tests/lib/test_fp_deviations.py:10,23` to read
-`docs/design/floating-point.md`; retire the "floating point" rows.
+**Files:** Split `docs/floating-point.md` (`git mv` to `guide/`, the internals cut into `design/`); modify
+`tests/lib/test_fp_deviations.py:10,23` to read `docs/design/floating-point.md`; retire the "floating point" rows.
 
-- [ ] **S1-S3.** The design page keeps the heading `## Fast mode on a Mac without FEAT_AFP` verbatim with its
-  `- \`class\`: description` list directly under it (`readme_list()` splits on it), and names every class in
-  `dev.X87_OTHER`; it keeps `## x87 deviations on every Mac: registers hold doubles (\`x87-doubles\`, both modes)` (the
-  anchor Task 14's 859 notes in `tests/correctness/family.toml` will cite, via ten `[literal]` rows dropping ", finding
-  1" and line numbers); "Open": musl's 32-bit maths under the 64-bit x87 path, x87 64-bit integer copies (links
-  `work/m2-x87-int64-survey.md`). The guide page: the two modes, how to choose, what each costs. `docs/floating-point.md`
-  is `[moved]` to the guide page; refs that cite the deviation list get `[reason]`/`[literal]` rows to the design page.
-  `find --anchors` after the split lists anchors that now live on the other half; fix each.
+- [ ] **S1-S3:** the design page keeps `## Fast mode on a Mac without FEAT_AFP` verbatim with its ``- `class`: description``
+  list right under it, names every class in `fp_deviations.X87_OTHER`, and keeps
+  ``## x87 deviations on every Mac: registers hold doubles (`x87-doubles`, both modes)`` (Task 14's x87 target); "Open":
+  musl's 32-bit maths, x87 64-bit integer copies (`work/m2-x87-int64-survey.md`). The guide page: the two modes, how to
+  choose, the cost.
 - [ ] **S4-S7.** S5 also: `tools/natemu-test run tests/unit -k test_fp_deviations` → PASS.
 
 ## Task 11: Development pages and `work/`
 
-**Files:** Create `docs/dev/workflow.md`; `[moved]`: `research/templates/*` → `dev/templates/`, `retrospectives/*` →
-`dev/retrospectives/`, `el0-sampler-plan.md` → `dev/el0-sampler.md`, `fexc-compile-cost.md` → `dev/fexc-compile-cost.md`,
-`u-baselines.md` → `dev/u-baselines.md`, every "move work/" row → `docs/work/`; split
-`research/notes/2026-11-test-migration-findings.md` (open bugs → `work/` or a design page's "Open"; reference facts →
-`dev/workflow.md`); retire the "dev" rows with fate "retire".
+**Files:** Create `docs/dev/workflow.md`; move `retrospectives/*` → `dev/retrospectives/`, `el0-sampler-plan.md` →
+`dev/el0-sampler.md`, `fexc-compile-cost.md` → `dev/fexc-compile-cost.md`, `u-baselines.md` → `dev/u-baselines.md`, every
+"move work/" row → `docs/work/`; split `2026-11-test-migration-findings.md` (open bugs → `work/` or a design page's
+"Open"; reference facts → `workflow.md`); retire the "dev" rows with fate "retire", the templates included.
 
-- [ ] **S1-S7.** `workflow.md`: how a plan is written and reviewed (a different model reviews and proposes alternatives;
-  only substantive findings block); findings records (numbers cite case and machine; experiments labelled); where pages
-  go (`design/`, `work/`, `retired.md`); what still applies of `research/README.md` ("Review practice", "Evidence and
-  direct references", "Identifiers"). `docs/README.md` "Work in flight" lists each `work/` page with its flag.
+- [ ] **S1-S7.** `workflow.md` (short): how a plan is written and reviewed; findings records (numbers cite case and
+  machine; experiments labelled); where pages go; what still applies of `research/README.md`.
 
 ## Task 12: Remaining `guide/` pages
 
-**Files:** `[moved]` `viewer.md` → `guide/viewer.md`, `control-api.md` → `guide/control-api.md`; create
-`guide/performance.md` (performance and mitigations as a user meets them, from today's README and
-`dev/benchmarks.md#cpu-vulnerability-mitigations`; no new numbers). Their `crates/` references wait for Task 14 (deferred).
+**Files:** Move `viewer.md` and `control-api.md` to `guide/`; create `guide/performance.md` (performance and mitigations as
+a user meets them, from today's README and `dev/benchmarks.md#cpu-vulnerability-mitigations`; no new numbers).
 
-- [ ] **S4-S7** (no ledgers: no retirements).
+- [ ] **S4-S7.**
 
-## Task 13 (3b): INV-03-01, INV-03-03, INV-03-04 and the restructure-era direction pages
+## Task 13 (3b): INV-03-01, INV-03-03, INV-03-04 and the direction pages
 
-**Files:** Retire `research/investigations/INV-03-01.md`, `INV-03-03.md`, `INV-03-04.md`, `implementation.md`,
-`vm-restructure.md`, `cpu-features-plan.md` (their ledgers from Tasks 3, 5, 8 are re-checked against the design pages
-that now exist; rows without a home are added to the right page).
+**Files:** Retire `INV-03-01.md`, `INV-03-03.md`, `INV-03-04.md`, `implementation.md`, `vm-restructure.md`,
+`cpu-features-plan.md` after re-checking their ledgers (Tasks 3, 5, 8) against the design pages; rows without a home are
+added to the right page.
 
-- [ ] **S1 (re-check of earlier ledgers), S3-S7.** Fan-out review per page.
+- [ ] **S1 (re-check), S3-S7.**
 
-## Task 14: Code references (one commit, after all design pages)
+## Task 14: Code references, by hand, one commit
 
-**Files:** every file outside `docs/` with a `[reason]`, `[literal]` or deferred `[moved]` reference; the six testkit
-assertions (Review Focus 3); `experiments/track01/run_check.py:308` and `source/run.py:257` (probe `docs/README.md`
-instead of `docs/research/README.md`); `tools/docs_map.toml` (`defer_code = false`).
+**Files and list** (each re-pointed at the heading named in the retiring task's commit summary):
+- `tests/correctness/family.toml`: the 859 x87 notes citing `docs/restructure/correctness-userspace.md` (ten text groups:
+  `git grep -oh 'docs/restructure/correctness-userspace.md[^"]*' tests/correctness/family.toml | sort | uniq -c`; one
+  `sed` per group to `docs/design/floating-point.md#x87-deviations-on-every-mac-registers-hold-doubles-x87-doubles-both-modes`,
+  dropping ", finding 1" and line numbers); the notes citing `correctness-cpython-string.md`,
+  `correctness-public-kernel.md`, `correctness-stress.md`, `correctness-x86-litmus.md`;
+- with them, the assertions in `testkit/tests/test_campaign_harness.py` (1080, 1321, 1381, 1559),
+  `test_campaign_ltp.py:17`, `test_campaign_stress.py:237`;
+- `known-bugs.toml` of `tests/unit`, `tests/smp`, `tests/fp`; `tests/lib/fp_deviations.py`; `tests/smp/compat_limits.py`;
+- the `KEEP_OLD` entries (moved pages in `crates/` and keyed folders, per "Forced touches", unless the owner keeps them);
+- `experiments/` references, for its deletion in Task 17: `crates/host/src/vm.rs:357` and `tools/fexc/README.md:266,274`
+  (cite the `retired.md` line for `experiments/`), `tests/boot/run_l1_smoke.py:10` (says how to extract the ELF:
+  the kernel's `scripts/extract-vmlinux`), `tools/models/test_bootproto.py:13` (comment: SHA of the Debian kernel the
+  test downloads; it reads its fixture from the raw root, not from `experiments/`, so it stays as is otherwise).
 
-- [ ] **Step 1:** Re-run "Forced touches" grep; ask nothing, but if the owner chose `[keep_old]` alternatives, add those
-  rows first.
-- [ ] **Step 2:** `python3 tools/docs_refs.py reason --dry-run`; expected: no `CodeRefs`, no `MissingAnchor`; each listed
-  `code` ref has a `[literal]` row (testkit assertions, run_io5-style string reads, help text).
-- [ ] **Step 3:** `python3 tools/docs_refs.py reason`; set `defer_code = false`.
-- [ ] **Step 4:** `tools/natemu-test run tests/unit -k "test_docs_tree or test_docs_refs"` → PASS;
-  `tools/natemu-test -m pytest testkit/tests -q` → PASS; `python3 -m py_compile experiments/track01/run_check.py experiments/track01/source/run.py`.
-- [ ] **Step 5:** `tools/natemu-test check-lock` for every family (`for d in tests/*/; do tools/natemu-test check-lock $d; done`);
-  re-lock what it reports (programs/fp locks need `NATEMU_X86_HOST`); then `tools/natemu-test run` (affected tier).
-  Expected: PASS; the commit body lists what was rebuilt or re-locked (bench image, `i386` recipe, natemu).
-- [ ] **Step 6:** Independent review: every reason reference reads correctly at its new anchor (sample 20 of the 859, all
-  others by group); commit `docs refs: expected-failure, deviation and moved-page references to the design pages`.
+- [ ] **Step 1:** Re-run the "Forced touches" grep; apply the owner's `KEEP_OLD` choices.
+- [ ] **Step 2:** Edit the list by hand (`sed` per group); every `code` line is read before and after.
+- [ ] **Step 3:** `tools/natemu-test run tests/unit -k "test_docs_paths or test_fp_deviations"` → PASS;
+  `tools/natemu-test -m pytest testkit/tests -q` → PASS.
+- [ ] **Step 4:** `for d in tests/*/; do tools/natemu-test check-lock $d; done`; re-lock what it reports (programs/fp need
+  `NATEMU_X86_HOST`); `tools/natemu-test run` (affected tier) → PASS. The body lists what was rebuilt or re-locked.
+- [ ] **Step 5:** Independent review: each re-pointed note reads correctly at its target (all groups, 20 sampled lines);
+  commit `docs refs: expected-failure, deviation and moved-page references to the design pages`.
 
 ## Task 15: `README.md`
 
-- [ ] **Step 1.** Correct M3: installer ISOs tested (cases `fw-install-{debian,fedora}-natemu`), UEFI variables persist
-  (`[boot.uefi]`); claims from `guide/uefi-and-installers.md`, `design/boot.md` or named cases; no new runs.
-- [ ] **Step 2.** Shrink to what a newcomer runs and sees; detail to `guide/` pages; AGENTS.md README rules.
-- [ ] **Step 3.** S5; review by a reader told to act as a newcomer and list any sentence they could not act on; commit.
+- [ ] **Step 1:** Correct M3 (installer ISOs tested, cases `fw-install-{debian,fedora}-natemu`; UEFI variables persist,
+  `[boot.uefi]`); claims from the guide/design pages or named cases.
+- [ ] **Step 2:** Shrink to what a newcomer runs and sees; detail to `guide/`; AGENTS.md README rules.
+- [ ] **Step 3:** S5; review by a reader acting as a newcomer; commit.
 
 ## Task 16: `AGENTS.md` routing
 
-- [ ] **Step 1.** Routing: read `docs/README.md`; the subsystem's `docs/design/` page and `docs/design/decisions.md`;
-  `docs/dev/testing.md` before testing; `docs/dev/workflow.md` for plans and reviews; `docs/work/` for what is in
-  flight. Keep the review paragraph and the git-history rule, adding: "a page `docs/retired.md` lists may be read with
-  `git show` when a reference leads there".
-- [ ] **Step 2.** Every other line unchanged except paths (diff check). "Older pages under `docs/restructure/` …
-  ([docs/restructure/README.md](…))": the words stay, the path becomes `docs/retired.md` (named in the commit message).
-- [ ] **Step 3.** S5, review (rules word for word), commit.
+- [ ] **Step 1:** Routing: `docs/README.md`; the subsystem's `docs/design/` page and `docs/design/decisions.md`;
+  `docs/dev/testing.md` before testing; `docs/dev/workflow.md`; `docs/work/`. Keep the review paragraph and the
+  git-history rule, adding "a page `docs/retired.md` lists may be read with `git show` when a reference leads there".
+- [ ] **Step 2:** Every other line unchanged except paths; the "Older pages under `docs/restructure/` …" sentence keeps its
+  words with the path `docs/retired.md`.
+- [ ] **Step 3:** S5, review (rules word for word), commit.
 
-## Task 17: Empty `research/` and `restructure/`; retire this spec and plan; base-commit rule; memory notes
+## Task 17: Empty `research/` and `restructure/`, delete `experiments/`, retire this spec and plan
 
-- [ ] **Step 1.** `git ls-files docs/research docs/restructure` → empty; `python3 tools/docs_refs.py unmapped` → empty.
-- [ ] **Step 2.** Retire this spec and plan (`## Superpowers`) and remove both from `[in_flight]`; the test-framework
-  clean-up rows leave `[in_flight]` when that work retires its own spec and plan.
-- [ ] **Step 3.** Base-commit rule, at landing: `mb=$(git merge-base main HEAD)`; for each path in `retired.md`,
-  `git diff --quiet ef308f6d $mb -- <path>`; a page that differs gets `Last commit holding it: <mb>` in its entry.
-- [ ] **Step 4.** `python3 tools/docs_refs.py basenames` → the bare-basename mentions outside `docs/`; listed once in the
-  PR for the owner (not rewritten).
-- [ ] **Step 5.** Update auto-memory notes under `~/.claude/projects/-Users-liaozhiping-Documents-codex-natemu/memory/`
-  that cite moved or retired paths.
-- [ ] **Step 6.** Owner list in the PR and in chat: the `work/` pages flagged uncertain, the reviewers' additions, the
-  "Open calls" below, the basename list.
-- [ ] **Step 7.** `tools/natemu-test run tests/unit -k test_docs_tree` → PASS; commit; land by fast-forward.
+- [ ] **Step 1:** `git ls-files docs/research docs/restructure` → empty; every page under `docs/` is linked from
+  `docs/README.md` (`for f in $(git ls-files 'docs/*.md'); do grep -q "${f#docs/}" docs/README.md || echo $f; done` → only
+  `docs/README.md` itself and `docs/superpowers/` entries).
+- [ ] **Step 2:** `git rm -r experiments/` (146 files; nothing runs or reads them: no family covers them, no test reads a
+  file there, the remaining mentions were re-pointed in Task 14 or are in `retired.md`'s scope); add
+  ``- `experiments/`: Track01 and Track03 experiment sources and results (last changed November 4, 2026).`` under
+  `## Experiments`. Live pages that mention `experiments/`: `git grep -n 'experiments/' -- docs ':!docs/retired.md'` → re-point
+  to the `retired.md` line or drop.
+- [ ] **Step 3:** Retire this spec and plan (`## Superpowers`) and remove them from `IN_FLIGHT`.
+- [ ] **Step 4:** Base-commit rule at landing: `mb=$(git merge-base main HEAD)`; for each listed path,
+  `git diff --quiet ef308f6d $mb -- <path>` or the line gets "(last in `<mb>`)".
+- [ ] **Step 5:** Bare basenames of retired/moved pages outside `docs/` (`git grep -nE '<basename regex>' -- ':!docs'`):
+  listed once for the owner, not rewritten.
+- [ ] **Step 6:** Update auto-memory notes under `~/.claude/projects/-Users-liaozhiping-Documents-codex-natemu/memory/` that
+  cite moved or retired paths.
+- [ ] **Step 7:** Owner list in the PR and in chat: flagged `work/` pages, reviewers' additions, the open calls, the
+  basename list.
+- [ ] **Step 8:** `tools/natemu-test run tests/unit -k test_docs_paths` → PASS; commit; land by fast-forward.
 
 ---
 
 ## Open calls for the owner (none blocks the work)
 
-1. Uncertain pages go to `work/` with a flag: `contracts.md`, `correctness-backlog.md`, `flag-words-plan.md`,
-   `programs.md`, `shadow-fault-cost.md`, `amx-sme-avx-candidates.md`, `flush-policy-plan.md`, `frame-keyed-plan.md`,
+1. Uncertain pages go to `work/`, flagged: `contracts.md`, `correctness-backlog.md`, `flag-words-plan.md`, `programs.md`,
+   `shadow-fault-cost.md`, `amx-sme-avx-candidates.md`, `flush-policy-plan.md`, `frame-keyed-plan.md`,
    `root-retention-plan.md`, `m2-x87-int64-survey.md`; `arm64-execution-abi.md` moves to `design/` though it says
    "provisional draft 0".
-2. Forced touches of the bench image (four `el0-sampler-plan.md` comments) and `tools/reference/crosscheck.py`: rewrite
-   in Task 14 (bench image rebuild, possible re-lock) or keep the old paths (`[keep_old]`).
-3. `tools/correctness/vm.sh` and `campaign.sh` are deleted (no caller).
-4. The check skips in-flight superpowers specs and plans (`[in_flight]`), which name pages they will create; the
-   spec's check skips only `retired.md`.
-5. References to pages that exist only on unlanded branches, the Track01 archive and the `docs/x.md` fixtures are
-   accepted through `[elsewhere]` rather than edited.
+2. Bench image comments, the `i386` recipe line and `crosscheck.py`: rewrite in Task 14 (rebuild / possible re-lock) or
+   keep the old paths in `KEEP_OLD`.
+3. `tools/correctness/vm.sh` and `campaign.sh` are deleted (no caller); `experiments/` is deleted (nothing runs it).
+4. The test skips in-flight superpowers specs and plans (`IN_FLIGHT`) and accepts unlanded-branch pages, the Track01
+   archive and fixture text (`ELSEWHERE`).
 
-## Appendix: inventory of `docs/` (December 2, 2026, 206 files)
+## Appendix: inventory of `docs/` and `experiments/` (December 2, 2026, at `322baa70`)
 
-Totals: retire 167; move to `dev/` 13, `guide/` 3, `design/` 1, `work/` 11; split 5 (`floating-point.md` guide+design,
-`ovmf-installers.md` guide+retire, `question-backlog.md` work+retire, `2026-11-test-migration-findings.md` dev+work,
-`capacity.md` retire+work line); keep 6 (`roadmap.md`, `retire-natemu-raw` plan, the test-framework clean-up spec and
-plan, this spec and this plan — the last two retired in Task 17). Uncertain: 11 (marked; all in `work/` or `design/`).
-By bucket: translation 69, dev 42, decisions 20, devices 19, memory 19, interrupts/SMP 11, boot 9, floating point 7,
-interpreter 6, guide 3.
+`experiments/` (146 files, Track01 and Track03 experiment sources and results, last changed November 4): delete in
+Task 17, listed in `retired.md`.
+
+`docs/`, 206 files. Totals: retire 169; move to `dev/` 11, `guide/` 3, `design/` 1, `work/` 11; split 5
+(`floating-point.md` guide+design, `ovmf-installers.md` guide+retire, `question-backlog.md` work+retire,
+`2026-11-test-migration-findings.md` dev+work, `capacity.md` retire+work line); keep 6 (`roadmap.md`, `retire-natemu-raw`
+plan, the test-framework clean-up spec and plan, this spec and plan — the last two retired in Task 17). Uncertain: 11
+(marked). By bucket: translation 69, dev 42, decisions 20, devices 19, memory 19, interrupts/SMP 11, boot 9, floating point
+7, interpreter 6, guide 3.
 
 | Path (under `docs/`) | Bucket | Fate | Reason |
 | --- | --- | --- | --- |
@@ -589,8 +469,8 @@ interpreter 6, guide 3.
 | `research/reviews/track-01-frame-audit.md` | decisions | retire | Track01 audit record |
 | `research/reviews/track-03-charter-review.md` | decisions | retire | review of the Track03 charter revision |
 | `research/specs/arm64-execution-abi.md` | translation | move design/arm64-execution-abi.md **(uncertain)** | spec says move; "provisional draft 0" status line to be checked against crates/abi |
-| `research/templates/critique.md` | dev | move dev/templates/ | research template |
-| `research/templates/investigation.md` | dev | move dev/templates/ | research template |
+| `research/templates/critique.md` | dev | retire | INV review template; no current procedure uses it |
+| `research/templates/investigation.md` | dev | retire | INV template; no current procedure uses it |
 | `research/tracks/00-scope-and-success.md` | decisions | retire | research track charter; standing requirements and inherited findings to decisions.md |
 | `research/tracks/01-feasibility.md` | decisions | retire | research track charter; standing requirements and inherited findings to decisions.md |
 | `research/tracks/02-correctness.md` | decisions | retire | research track charter; standing requirements and inherited findings to decisions.md |
