@@ -244,7 +244,7 @@ class Runner:
             if argv[0].endswith('.py'): argv = [sys.executable, *argv]
             env = dict(os.environ, NATEMU_PREBUILT='1', NATEMU_VM_LOCK_HELD='1', NATEMU_STATE_ROOT=str(_state_root()),
                        NATEMU_ANSWERS='locked', NATEMU_ANSWERS_LOCK=str(it.fam.dir / 'tests.lock'),
-                       NATEMU_REFERENCE_BACKEND='apple', NATEMU_COMPILE_CACHE=str(artifacts.compile_cache(n)),
+                       NATEMU_REFERENCE_BACKEND='apple',
                        **{k: str(v) for k, v in spec.get('env', {}).items()})
             if root: env['NATEMU_RAW_ROOT'] = str(root)
             (rundir / 'answers-used').mkdir(exist_ok=True)     # the lock keys this case looked up (pruning a lock)

@@ -3,7 +3,7 @@
 # VM without stopping it. Each case boots a minimal bzImage built by tests/diag/run_diag.py (no inputs, no reference).
 [family]
 name = "diag"
-covers = ["crates/host/src/execution/diag.rs", "crates/host/src/execution.rs", "crates/host/src/linux.rs", "crates/cli/**", "tests/diag/**", "tests/lib/**"]
+covers = ["crates/host/src/execution/diag.rs", "crates/host/src/execution.rs", "crates/host/src/linux.rs", "crates/cli/**", "crates/launch/**", "tests/diag/**", "tests/lib/**"]
 
 [[suite]]
 name = "diag"
