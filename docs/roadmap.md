@@ -250,7 +250,7 @@ windowless guest copy (a device can publish before stale code is drained).
   the channel it reads. (From my own knowledge of the firmware project, unverified.)
 - **P1** Platform pieces that do not exist yet (checked in the code today): the flash
   or firmware-config device from the spike, a host input source for the PS/2 keyboard
-  and mouse (built November 24, 2026: the control API's `send_input`, [control-api.md](control-api.md)), and
+  and mouse (built November 24, 2026: the control API's `send_input`, [control-api.md](guide/control-api.md)), and
   SMBIOS tables for a firmware boot (a direct boot has them; the firmware's come with M3). The ACPI tables already include the PCI root bridge with resources and
   interrupt routing.
 - **P1** Multi-BAR, multi-function PCI. **Landed** on main (built on branch
@@ -305,7 +305,7 @@ for any P2 or P3 item that slipped from M1–M3, and the owner can reorder what 
   controller from M2 is solid.
 - **P3** Whole-VM save/restore, last and only if cheap; not a priority.
 - **P3** A management interface (control API) if it turns out easy; front ends build on it. Built November 24,
-  2026: JSON-RPC 2.0 over a Unix socket ([control-api.md](control-api.md)); a minimal viewer is the next front end.
+  2026: JSON-RPC 2.0 over a Unix socket ([control-api.md](guide/control-api.md)); a minimal viewer is the next front end.
 - **Exit:** the P1 desktop session works and every P2/P3 item is done or explicitly
   deferred.
 

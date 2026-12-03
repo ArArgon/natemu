@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The devices family's display runner: natemu's Bochs display (`[display] device = "bochs"`, crates/host/src/display)
 driven by the stock bochs DRM driver in the guest and read from the host through the control API (`snapshot`,
-`framebuffer`, `display_changed`: docs/control-api.md), through the `natemu` CLI.
+`framebuffer`, `display_changed`: docs/guide/control-api.md), through the `natemu` CLI.
 
 prepare builds one small initramfs: Debian's unchanged BusyBox, the stock bochs module with the DRM modules it depends
 on (from the Debian kernel package, as run_platform.py's display-probe takes them), kms_pattern (tests/devices/

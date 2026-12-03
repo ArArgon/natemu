@@ -118,7 +118,7 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | `[[console]]` | `id` | required | A second console for the guest (see below) |
 | | `output` | none | A file: what the guest writes to the console is added to its end (created when missing) |
 | | `socket` | none | A Unix socket natemu listens on: a program that connects talks to the guest's console (see below) |
-| `[control]` | `socket` | none | A Unix socket natemu listens on for programs that drive the VM: keyboard and mouse input, quit, status ([the control API](../control-api.md)) |
+| `[control]` | `socket` | none | A Unix socket natemu listens on for programs that drive the VM: keyboard and mouse input, quit, status ([the control API](control-api.md)) |
 | `[display]` | `device` | `"none"` | `"bochs"` gives the guest a display (see below) |
 | | `vram_mib` | `32` | The display's video memory in MiB: 4, 8, 16, 32 or 64 |
 | | `width`, `height` | `1024`, `768` | The picture size the display tells the guest it prefers |
@@ -284,7 +284,7 @@ own BIOS entry; the display when `[display] device = "bochs"` is set; and the de
 network device is in slot 2, the entropy device in slot 3 and the first disk in slot 4, and the firmware places the
 devices' memory from C0000000H when the machine has more than 2 GiB of RAM below 4 GiB and from 80000000H
 otherwise, up to FC000000H. The firmware writes its boot manager and the EFI shell on both the display and
-COM1 and takes keys from the keyboard (through the [control API](../control-api.md)) and from COM1. A debug build
+COM1 and takes keys from the keyboard (through the [control API](control-api.md)) and from COM1. A debug build
 writes its log to the debug console (`debug.debugcon = "FILE"`).
 
 **Resets.** A guest reset (the firmware's own while it starts, `reset` in the EFI shell, `reboot` in a guest, an
@@ -304,7 +304,7 @@ keyboard controller's reset line or the reset control register at port CF9H):
   goes on in the same file or terminal, and the debug console's file is added to. A request to end natemu that
   arrives while the machine is resetting (`quit` on the control socket, Ctrl-A x, Ctrl-C) wins: natemu exits as it
   does for that request, and does not start the machine again. A client of the
-  [control API](../control-api.md) gets `stopped` with the reason `reset` and its connection ends; the socket is there
+  [control API](control-api.md) gets `stopped` with the reason `reset` and its connection ends; the socket is there
   again, at the same path, for the next start. Network connections of the guest end, and the forwards are set up
   again. UEFI variables the guest stored are saved to the VM's variables file first, if it has one (`nvram`, above);
 without one they are gone.
@@ -400,8 +400,8 @@ output = "guest-console.log"
 1111H), which Linux's `bochs` driver runs. It is a PCI device, at the lowest PCI slot no other device uses (after the
 `[debug]` test devices), so the guest gets a PCI bus for it even when every other device is on `mmio`; turning it on
 moves no other device. The guest draws into the display's video memory directly, at full speed. `natemu-viewer` shows
-the picture in a window and passes the keyboard and mouse to the guest ([the viewer](../viewer.md)); it and other
-programs reach the display through the [control API](../control-api.md#snapshot) (`[control] socket`), which can also
+the picture in a window and passes the keyboard and mouse to the guest ([the viewer](viewer.md)); it and other
+programs reach the display through the [control API](control-api.md#snapshot) (`[control] socket`), which can also
 take pictures of the screen (PNG) or map the video memory. The console stays on the serial port unless the kernel
 command line also names the screen (`console=tty0`).
 

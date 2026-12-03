@@ -7,7 +7,7 @@ boot from the reset vector to the EFI shell: milestone P-A of the UEFI plan (doc
                                 [--countdown [--countdown-bounds LO,HI]]
 
 One VM through the `natemu` CLI: `--uefi OVMF.fd`, 1 vCPU, 3 GiB, no disk, the Bochs display, the debug console
-(`debug.debugcon`, port 402H) into DIR/debug.log, COM1 into DIR/serial.log, the control socket (docs/control-api.md).
+(`debug.debugcon`, port 402H) into DIR/debug.log, COM1 into DIR/serial.log, the control socket (docs/guide/control-api.md).
 With nothing to boot, the boot manager says so on every console and waits for a key, then shows BootManagerMenuApp's
 box of boot options, among them the EFI shell (an application: OVMF never boots it by itself). The runner presses a
 key, moves the highlight to "EFI Internal Shell" (read from what the box draws on COM1), presses Enter, and skips the

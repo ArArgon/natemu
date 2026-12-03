@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The devices family's control-socket runner: natemu's control API (`[control] socket`, docs/control-api.md,
+"""The devices family's control-socket runner: natemu's control API (`[control] socket`, docs/guide/control-api.md,
 crates/host/src/control) driven from the host, observed by stock Linux drivers in the guest, through the `natemu` CLI.
 
 prepare builds one small initramfs: Debian's unchanged BusyBox and the stock modules evdev, psmouse and button (the
@@ -76,7 +76,7 @@ APPLETS = ('sh', 'mount', 'nproc', 'uname', 'modprobe', 'cat', 'grep', 'ls', 're
 VM_SECONDS = 240
 CMDLINE = 'console=ttyS0 earlyprintk=serial mitigations=off nokaslr'
 SUN_PATH = 103                  # the longest socket path macOS takes
-SOCKET_MARGIN = 16              # natemu makes the socket as DIR/.cPIDn/s first (docs/control-api.md: about 10 bytes)
+SOCKET_MARGIN = 16              # natemu makes the socket as DIR/.cPIDn/s first (docs/guide/control-api.md: about 10 bytes)
 KEYBOARD_PHYS = 'isa0060/serio0/input0'
 MOUSE_PHYS = 'isa0060/serio1/input0'
 POWER_NAME = 'Power Button'
