@@ -743,6 +743,21 @@ impl Boot {
         Ok(())
     }
 
+    /// The VM's debug settings ([`crate::debug`]) from this launch's debug fields, the old variables laid over them
+    /// ([`crate::debug::Settings::with_legacy_env`]: they won over the launch's values before, so they still do).
+    fn debug_settings(&self) -> Result<Arc<crate::debug::Settings>> {
+        let mut d = crate::debug::Settings::default();
+        d.translation.check_reuse = self.check_reuse;
+        d.translation.page_currency = crate::debug::PageCurrency::from_word(self.page_currency)
+            .ok_or_else(|| format!("page currency {}: not a page-currency mode", self.page_currency))?;
+        d.translation.inline_gather = self.inline_gather;
+        d.memory.writable_on_read = self.writable_on_read;
+        d.memory.fault_around = crate::debug::FaultAround(self.fault_around);
+        d.pool.enabled = self.pool;
+        (d.io.pci_testdev, d.io.mapped_testdev, d.io.debugcon) = (self.pci_testdev, self.mapped_testdev, self.debugcon.clone());
+        Ok(Arc::new(d.with_legacy_env()?))
+    }
+
     /// Loads everything into a new backing and builds the devices; nothing runs yet.
     pub fn prepare(self) -> Result<Prepared> {
         if self.firmware.is_some() {
@@ -761,6 +776,7 @@ impl Boot {
             &[],
             self.shadow_pool_pages,
             self.shared_code_mib,
+            self.debug_settings()?,
         )?;
         let plan = plan_tables_with(
             self.vcpus,
@@ -858,6 +874,7 @@ impl Boot {
             &firmware.image,
             self.shadow_pool_pages,
             self.shared_code_mib,
+            self.debug_settings()?,
         )?;
         let loaded = boot::firmware::loaded(&firmware);
         let lost = self.lost_ticks;
@@ -1064,9 +1081,6 @@ impl Boot {
             compile_cache: self.compile_cache,
             check_reuse: self.check_reuse,
             page_currency: self.page_currency,
-            writable_on_read: self.writable_on_read,
-            fault_around: self.fault_around,
-            inline_gather: self.inline_gather,
             code_shape: self.code_shape,
             accurate_fp: self.accurate_fp,
             ran: AtomicBool::new(false),
@@ -1135,9 +1149,6 @@ pub struct Prepared {
     launch: crate::probe::Launch,
     check_reuse: bool,
     page_currency: u64,
-    writable_on_read: bool,
-    fault_around: u64,
-    inline_gather: bool,
     code_shape: bool,
     accurate_fp: bool,
     /// [`Prepared::run`] has started: the backing is used.
@@ -1350,7 +1361,7 @@ impl Prepared {
         let prepare = |v: usize| -> Result<Vcpu> {
             let cpu = Vcpu::create()?;
             execution::enter(&cpu, backing.vcpu(v), true)?;
-            crate::probe::announce(&cpu, &self.launch);
+            crate::probe::announce(&cpu, &self.launch, backing.debug.translation.hidden()?);
             machine.route(v)?;
             Ok(cpu)
         };
@@ -1368,7 +1379,7 @@ impl Prepared {
             const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
             unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
             let start = crate::perf::now();
-            let mut compiler = Compiler::new(&self.fexc, cpu, self.max_block)?;
+            let mut compiler = Compiler::new(&self.fexc, cpu, self.max_block, backing.debug.clone())?;
             compiler.disk = compile_cache::shared(&self.fexc, &self.compile_cache)?; // P3: the persistent compile cache
             compiler.perf = crate::perf::Recorder::new(v, start)?;
             compiler.vcpu = v as u8;
@@ -1376,9 +1387,6 @@ impl Prepared {
             compiler.share_for_backing(&answers, &backing);
             compiler.check_reuse = self.check_reuse;
             compiler.page_currency = self.page_currency;
-            compiler.writable_on_read = self.writable_on_read;
-            compiler.fault_around = self.fault_around;
-            compiler.inline_gather = self.inline_gather;
             compiler.shape = self.code_shape;
             compiler.accurate_fp = self.accurate_fp;
             compiler.report = true; // M2 task D: stop reports and the host-side progress check

@@ -7,7 +7,7 @@
 //! process: the program driver's stderr stays as it was. The interrupt-controller API is a deployment fact (its functions
 //! are strong imports: macOS 15 or later, stated in the README), not probed.
 use crate::admission::{
-    Class, FEATURES, ID_REGISTERS, MACHINE, detected, forced_off, supported_features,
+    Class, FEATURES, ID_REGISTERS, MACHINE, detected, supported_features,
 };
 use crate::vm::{ACTLR_EL1, Vcpu, config_id_register};
 use natemu_abi::FPTRAPS_MASK;
@@ -30,7 +30,7 @@ pub(crate) struct Launch {
 }
 
 /// What the host's vCPU shows: the ID registers and whether Apple's TSO bit (ACTLR_EL1 bit 1) reads back set, and the
-/// features `NATEMU_FEXC_FEATURE_OFF` clears (FEATURES bits; test only: the fallback gate, plan section 2.2a). The exactness
+/// features `debug.translation.hide_features` clears (FEATURES bits; test only: the fallback gate, plan section 2.2a). The exactness
 /// facts and the supported set both follow the effective set, so an M4 told `afp` off is a host without AFP in the fp line
 /// too (AFP fallback plan section 1).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -40,8 +40,9 @@ pub(crate) struct Probe {
     pub forced_off: u64,
 }
 impl Probe {
-    /// Reads a created vCPU, after the resident's setup wrote ACTLR_EL1 (`vm.rs enter_resident_with_asid`).
-    pub(crate) fn read(cpu: &Vcpu) -> Result<Self, String> {
+    /// Reads a created vCPU, after the resident's setup wrote ACTLR_EL1 (`vm.rs enter_resident_with_asid`); `hidden` are the
+    /// features `debug.translation.hide_features` names ([`crate::debug::Translation::hidden`]).
+    pub(crate) fn read(cpu: &Vcpu, hidden: u64) -> Result<Self, String> {
         let mut id = [0; ID_REGISTERS.len()];
         for (value, (name, reg)) in id.iter_mut().zip(ID_REGISTERS) {
             *value = cpu.sys(reg).map_err(|e| format!("{name}: {e}"))?;
@@ -49,10 +50,7 @@ impl Probe {
         Ok(Self {
             id,
             tso: cpu.sys(ACTLR_EL1)? & 2 != 0,
-            forced_off: match std::env::var_os("NATEMU_FEXC_FEATURE_OFF") {
-                Some(list) => forced_off(&list.to_string_lossy())?,
-                None => 0,
-            },
+            forced_off: hidden,
         })
     }
     /// Every `Required` item the host lacks (fexc features by fexc's name, then the machine's rows).
@@ -142,8 +140,8 @@ pub(crate) fn fptraps_refusal(fpcr: u64) -> Option<String> {
 /// The startup probe for a created vCPU: refuses with one message, prints the startup line once per process, and
 /// returns the probe. Called at the end of `execution::enter` (after the resident's setup wrote ACTLR_EL1), which is in
 /// the owners' setup error path: one setup error reaches the caller, and the CLI prints it once as `natemu: host lacks ...`.
-pub(crate) fn startup(cpu: &Vcpu) -> Result<Probe, String> {
-    startup_with(Probe::read(cpu)?)
+pub(crate) fn startup(cpu: &Vcpu, hidden: u64) -> Result<Probe, String> {
+    startup_with(Probe::read(cpu, hidden)?)
 }
 /// [`startup`] on a probe already read: the bare refusal string.
 fn startup_with(probe: Probe) -> Result<Probe, String> {
@@ -154,10 +152,10 @@ fn startup_with(probe: Probe) -> Result<Probe, String> {
 }
 /// Prints the startup lines to stderr, once per process (each carries its own `natemu: ` prefix). Called by the Linux boot
 /// path after a vCPU's setup passed [`startup`]; the program driver never calls it.
-pub(crate) fn announce(cpu: &Vcpu, launch: &Launch) {
+pub(crate) fn announce(cpu: &Vcpu, launch: &Launch, hidden: u64) {
     static PRINTED: OnceLock<()> = OnceLock::new();
     PRINTED.get_or_init(|| {
-        if let Ok(probe) = Probe::read(cpu) {
+        if let Ok(probe) = Probe::read(cpu, hidden) {
             for line in probe.lines(launch) {
                 eprintln!("{line}");
             }

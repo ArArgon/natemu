@@ -109,6 +109,10 @@ impl Backing {
     pub fn answer_cap(&self) -> usize {
         self.answers.cap
     }
+    /// The VM's debug settings ([`crate::debug`]; the compilers of its vCPUs take them).
+    pub fn debug(&self) -> Arc<crate::debug::Settings> {
+        self.debug.clone()
+    }
     /// The backing's mapping (shared: whoever holds a clone keeps it mapped).
     pub fn memory(&self) -> &Arc<Memory> {
         &self.memory
@@ -372,25 +376,95 @@ impl Backing {
         u32::from_le_bytes(self.memory.read::<4>(off)) == expected
     }
 }
-fn parse_store_bound_str(name: &str, val: Option<&str>, default: u64, min: u64, max: u64) -> Result<u64> {
-    let Some(raw) = val else {
-        return Ok(default);
-    };
-    let trimmed = raw.trim();
-    let parsed = trimmed
-        .parse::<u64>()
-        .map_err(|_| format!("{name}={raw:?}: expected unsigned integer"))?;
-    if !(min..=max).contains(&parsed) {
-        return Err(format!("{name}={parsed}: out of valid range [{min}, {max}]"));
+/// A store limit from the debug settings (`debug.store.<key>`): `None` is the layout's `default`; a value must lie in
+/// `[min, max]`.
+fn store_bound(key: &str, value: Option<u64>, default: u64, min: u64, max: u64) -> Result<u64> {
+    match value {
+        None => Ok(default),
+        Some(v) if (min..=max).contains(&v) => Ok(v),
+        Some(v) => Err(format!("debug.store.{key} = {v}: out of valid range [{min}, {max}]")),
     }
-    Ok(parsed)
 }
 
-fn parse_store_bound_u64(name: &str, default: u64, min: u64, max: u64) -> Result<u64> {
-    match std::env::var(name) {
-        Ok(raw) => parse_store_bound_str(name, Some(&raw), default, min, max),
-        Err(std::env::VarError::NotPresent) => Ok(default),
-        Err(e) => Err(format!("{name}: {e}")),
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+    use crate::debug::Settings;
+
+    /// A resident image on disk for `prepare` (removed when dropped).
+    struct Resident(PathBuf);
+    impl Resident {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("natemu-settings-{tag}-{}.elf", std::process::id()));
+            std::fs::write(&path, crate::memory::tests::resident_elf(&[(crate::PRIVATE, 4)])).unwrap();
+            Resident(path)
+        }
+        fn prepare(&self, pool: bool, d: Settings) -> Result<Backing> {
+            let resident = self.0.to_str().unwrap();
+            prepare_with_firmware(resident, cache::CODE_BYTES, 1, 4 << 20, pool, &[], shadow::POOL_MAX_PAGES, None, Arc::new(d))
+        }
+    }
+    impl Drop for Resident {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn store_limits_come_from_the_settings() {
+        let r = Resident::new("store");
+        let header = |b: &Backing| -> cache::store::Header { b.memory.read_record(b.store_offset + b.store.lookup_at() as usize) };
+        let mut d = Settings::default();
+        let b = r.prepare(false, d.clone()).unwrap();
+        assert_eq!(header(&b).code_limit, b.store.code_bytes());
+        assert_eq!(header(&b).test_reserved, 0);
+        d.store.code_limit = Some(1 << 20);
+        (d.store.l2_limit, d.store.l2_window, d.store.region_chunks) = (Some(3), Some(4), Some(1));
+        d.store.trampoline_test = true;
+        let b = r.prepare(false, d.clone()).unwrap();
+        let h = header(&b);
+        assert_eq!((h.code_limit, h.l2_limit, h.l2_window, h.region_chunk_cap, h.test_reserved), (1 << 20, 3, 4, 1, 1));
+        d.store.code_limit = Some(0);
+        let e = r.prepare(false, d.clone()).err().unwrap();
+        assert!(e.contains("debug.store.code_limit"), "{e}");
+        d.store.code_limit = None;
+        d.store.record_limit = Some(1);
+        assert!(r.prepare(false, d.clone()).err().unwrap().contains("debug.store.record_limit"));
+        // The settings are checked first.
+        let mut d = Settings::default();
+        d.pcid.slots = 0;
+        assert!(r.prepare(false, d).err().unwrap().contains("debug.pcid.slots"));
+    }
+
+    #[test]
+    fn pool_layout_comes_from_the_settings() {
+        let mut d = Settings::default();
+        assert_eq!(pool_layout_from(&d), Ok(natemu_abi::pool::PRODUCTION));
+        (d.pool.ring_kib, d.pool.index_slots) = (Some(64), Some(8));
+        let small = natemu_abi::pool::Layout {
+            index_slots: 8,
+            ring_bytes: 64 << 10,
+            control_bytes: natemu_abi::pool::PRODUCTION.control_bytes,
+        };
+        assert_eq!(pool_layout_from(&d), Ok(small));
+        let r = Resident::new("pool");
+        let b = r.prepare(true, d.clone()).unwrap();
+        assert_eq!(b.pool.as_ref().unwrap().layout(), small);
+        d.pool.index_slots = None;
+        assert!(pool_layout_from(&d).unwrap_err().contains("debug.pool"));
+        assert!(r.prepare(true, d).err().unwrap().contains("debug.pool"));
+    }
+
+    #[test]
+    fn hidden_features_reach_the_probe_mask() {
+        let mut d = Settings::default();
+        assert_eq!(d.translation.hidden(), Ok(0));
+        d.translation.hide_features = vec!["afp".into(), "flagm2".into()];
+        let mask = d.translation.hidden().unwrap();
+        assert_eq!(mask, admission::forced_off("afp,flagm2").unwrap());
+        assert_eq!(mask, 1 << admission::index("afp") | 1 << admission::index("flagm2"));
+        d.translation.hide_features = vec!["no-such".into()];
+        assert!(d.translation.hidden().is_err());
     }
 }
 
@@ -681,31 +755,14 @@ impl Area<'_> {
     }
 }
 
-/// The template pool's layout: production's, or (the K1 `pool-wrap` test hook) `NATEMU_POOL_RING_KB` of ring and
-/// `NATEMU_POOL_INDEX_SLOTS` index slots (both set, a ring a multiple of 64 bytes and at least 4 KiB, slots a power of two of
+/// The template pool's layout: production's, or (the K1 `pool-wrap` test hook) `debug.pool.ring_kib` of ring and
+/// `debug.pool.index_slots` index slots (both set, a ring a multiple of 64 bytes and at least 4 KiB, slots a power of two of
 /// at least 8; the control granule stays 2 MiB).
-fn pool_layout_from_env() -> Result<natemu_abi::pool::Layout> {
-    let var = |name: &str| match std::env::var(name) {
-        Ok(v) => v
-            .parse::<usize>()
-            .map(Some)
-            .map_err(|_| format!("{name}={v}: a number")),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(e) => Err(format!("{name}: {e}")),
-    };
-    let (ring, slots) = (var("NATEMU_POOL_RING_KB")?, var("NATEMU_POOL_INDEX_SLOTS")?);
-    let Some((ring, slots)) = ring.zip(slots) else {
-        return Ok(natemu_abi::pool::PRODUCTION);
-    };
-    let layout = natemu_abi::pool::Layout {
-        index_slots: slots,
-        ring_bytes: ring.saturating_mul(1024),
-        control_bytes: natemu_abi::pool::PRODUCTION.control_bytes,
-    };
-    if !layout.valid() || layout.ring_bytes < 4096 || layout.mapped_bytes() > cache::POOL_BYTES {
-        return Err("NATEMU_POOL_RING_KB / NATEMU_POOL_INDEX_SLOTS: a ring of 4 KiB or more and a power of two of 8 or more slots, the whole within the pool's address range".into());
+fn pool_layout_from(debug: &crate::debug::Settings) -> Result<natemu_abi::pool::Layout> {
+    let layout = debug.pool.layout().map_err(|e| format!("debug.pool.ring_kib / debug.pool.index_slots: {e}"))?;
+    if let (Some(ring), Some(slots)) = (debug.pool.ring_kib, debug.pool.index_slots) {
+        eprintln!("natemu: the template pool's ring is {ring} KiB, its index {slots} slots (test hook)");
     }
-    eprintln!("natemu: the template pool's ring is {ring} KiB, its index {slots} slots (test hook)");
     Ok(layout)
 }
 
@@ -713,6 +770,8 @@ fn pool_layout_from_env() -> Result<natemu_abi::pool::Layout> {
 /// multiple, at most `exec::MAX_GUEST_RAM_BYTES`): the resident loaded into each vCPU's window, each vCPU's private
 /// address space and shared record in place; guest RAM is zero. Blocks are placed in the store (`cache::store`), sized
 /// by the D9 budget to hold at least `code_bytes` of generated code per vCPU where the host allows ([`store_budget`]).
+///
+/// The debug settings are the defaults (test drivers pass theirs to [`prepare_with_firmware`]).
 pub fn prepare(resident: &str, code_bytes: usize, n: usize, ram_bytes: usize) -> Result<Backing> {
     prepare_with_pool(resident, code_bytes, n, ram_bytes, false)
 }
@@ -726,7 +785,7 @@ pub fn prepare_with_pool(
     ram_bytes: usize,
     pool: bool,
 ) -> Result<Backing> {
-    prepare_with_firmware(resident, code_bytes, n, ram_bytes, pool, &[], shadow::POOL_MAX_PAGES, None)
+    prepare_with_firmware(resident, code_bytes, n, ram_bytes, pool, &[], shadow::POOL_MAX_PAGES, None, Arc::default())
 }
 /// [`prepare_with_pool`] with a firmware image (M2 Part 2, docs/restructure/firmware-mode.md; empty: none, as
 /// [`prepare_with_pool`]): `image` (whole pages, at most `exec::MAX_FIRMWARE_BYTES`) at guest-physical
@@ -736,7 +795,8 @@ pub fn prepare_with_pool(
 /// vCPU's shadow tables come from the first `shadow_pool_pages` pages of its pool's reservation (`shadow::POOL_MAX_PAGES`,
 /// the default, is all of it; at least `shadow::POOL_MIN_PAGES`): the launch's `machine.shadow_pool_pages`. The store
 /// (`cache::store`, shared-code plan section 3) has `shared_code_mib` of code in whole regions (`machine.shared_code_mib`),
-/// or by the budget rule when `None` ([`store_regions`]).
+/// or by the budget rule when `None` ([`store_regions`]). `debug` are the VM's debug settings ([`crate::debug`]: checked
+/// here, then read by every vCPU's [`Area`] and its compiler).
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_with_firmware(
     resident: &str,
@@ -747,6 +807,7 @@ pub fn prepare_with_firmware(
     image: &[u8],
     shadow_pool_pages: usize,
     shared_code_mib: Option<usize>,
+    debug: Arc<crate::debug::Settings>,
 ) -> Result<Backing> {
     unsafe extern "C" {
         fn getentropy(buf: *mut u8, len: usize) -> i32;
@@ -755,7 +816,7 @@ pub fn prepare_with_firmware(
         // SAFETY: the buffer is writable and 8 bytes, below getentropy's 256-byte limit.
         unsafe { getentropy(bytes.as_mut_ptr(), bytes.len()) }
     })?;
-    prepare_at_alias(resident, code_bytes, n, ram_bytes, va, pool, image, shadow_pool_pages, shared_code_mib)
+    prepare_at_alias(resident, code_bytes, n, ram_bytes, va, pool, image, shadow_pool_pages, shared_code_mib, debug)
 }
 
 /// The host's memory (`hw.memsize`; 8 GiB when it cannot be read).
@@ -893,8 +954,9 @@ pub fn prepare_with_guest_state_alias(
     image: &[u8],
     shadow_pool_pages: usize,
     shared_code_mib: Option<usize>,
+    debug: Arc<crate::debug::Settings>,
 ) -> Result<Backing> {
-    prepare_at_alias(resident, code_bytes, n, ram_bytes, va, pool, image, shadow_pool_pages, shared_code_mib)
+    prepare_at_alias(resident, code_bytes, n, ram_bytes, va, pool, image, shadow_pool_pages, shared_code_mib, debug)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -908,6 +970,7 @@ fn prepare_at_alias(
     image: &[u8],
     shadow_pool_pages: usize,
     shared_code_mib: Option<usize>,
+    debug: Arc<crate::debug::Settings>,
 ) -> Result<Backing> {
     prepare_at_alias_with_answer_mb(
         resident,
@@ -920,6 +983,7 @@ fn prepare_at_alias(
         shadow_pool_pages,
         shared_code_mib,
         answer_cache_mb_from_env(),
+        debug,
     )
 }
 
@@ -935,9 +999,8 @@ fn prepare_at_alias_with_answer_mb(
     shadow_pool_pages: usize,
     shared_code_mib: Option<usize>,
     answer_mb_bytes: Option<u64>,
+    debug: Arc<crate::debug::Settings>,
 ) -> Result<Backing> {
-    // The debug settings: the old variables over the defaults (test-framework clean-up E2; E3 makes them a parameter).
-    let debug = Arc::new(crate::debug::Settings::default().with_legacy_env()?);
     debug.validate()?;
     if !shadow::pool_pages_valid(shadow_pool_pages as u64) {
         return Err(shadow_pool_error(shadow_pool_pages));
@@ -975,7 +1038,7 @@ fn prepare_at_alias_with_answer_mb(
         ));
     }
     let pool_layout = if pool {
-        pool_layout_from_env()?
+        pool_layout_from(&debug)?
     } else {
         natemu_abi::pool::PRODUCTION
     };
@@ -1089,28 +1152,22 @@ fn prepare_at_alias_with_answer_mb(
         }
     }
     // The store's header (`cache::store::Header`): its size, away = 1 per vCPU, epoch = 1, limits, and dispatcher slots.
-    let code_limit = parse_store_bound_u64("NATEMU_STORE_CODE_LIMIT", store.code_bytes(), 1, store.code_bytes())?;
+    let d = &debug.store;
+    let code_limit = store_bound("code_limit", d.code_limit, store.code_bytes(), 1, store.code_bytes())?;
     let min_record_limit = cache::FIRST_RECORD_OFFSET + size_of::<cache::Block>() as u64;
-    let record_limit = parse_store_bound_u64(
-        "NATEMU_STORE_RECORD_LIMIT",
-        store.records_bytes(),
-        min_record_limit,
-        store.records_bytes(),
-    )?;
+    let record_limit =
+        store_bound("record_limit", d.record_limit, store.records_bytes(), min_record_limit, store.records_bytes())?;
     let l2_slots = store.l2_bytes() / 8;
-    let l2_limit = parse_store_bound_u64("NATEMU_STORE_L2_LIMIT", l2_slots / 2, 1, l2_slots)?;
-    let l2_window = parse_store_bound_u64("NATEMU_STORE_L2_WINDOW", l2_slots, 1, l2_slots)?;
-    let region_chunk_cap = parse_store_bound_u64(
-        "NATEMU_STORE_REGION_CAP",
+    let l2_limit = store_bound("l2_limit", d.l2_limit, l2_slots / 2, 1, l2_slots)?;
+    let l2_window = store_bound("l2_window", d.l2_window, l2_slots, 1, l2_slots)?;
+    let region_chunk_cap = store_bound(
+        "region_chunks",
+        d.region_chunks,
         cache::store::CHUNKS_PER_REGION,
         1,
         cache::store::CHUNKS_PER_REGION,
     )?;
-    let store_test = match std::env::var("NATEMU_STORE_TEST") {
-        Ok(v) => !v.is_empty() && v != "0",
-        Err(std::env::VarError::NotPresent) => false,
-        Err(e) => return Err(format!("NATEMU_STORE_TEST: {e}")),
-    };
+    let store_test = d.trampoline_test;
     // SAFETY: Header is plain integers; all-zero is its empty value.
     let mut header: cache::store::Header = unsafe { std::mem::zeroed() };
     (header.regions, header.guest_pages, header.away, header.slot_contexts) = (
@@ -1325,7 +1382,7 @@ pub fn enter(cpu: &Vcpu, area: Area, doorbell: bool) -> Result<()> {
     )?;
     // The startup probe (host features, TSO readback) runs here, in the setup closure's error path, so a refusal is one
     // setup error and not one per started owner.
-    crate::probe::startup(cpu).map(drop)
+    crate::probe::startup(cpu, area.debug.translation.hidden()?).map(drop)
 }
 
 /// An aligned atomic word in `memory` at absolute byte offset `at`.
@@ -4636,20 +4693,13 @@ pub struct Compiler {
     /// Page-currency plan chunk 1: the resident's [`cache::Control::pages`] ([`cache::PAGES_ON`] by default; `--page-currency
     /// on|off|check|check-halt`, [`parse_page_currency`]).
     pub page_currency: u64,
-    /// Fault-around plan chunk 1: [`cache::Control::writable_on_read_off`] (a demand read installs the shadow writable when the leaf has D
-    /// set and grants the write; on by default; `--writable-on-read on|off`, [`parse_writable_on_read`]; `NATEMU_WRITABLE_ON_READ` overrides it).
-    pub writable_on_read: bool,
-    /// Fault-around plan chunk 2: [`cache::Control::fault_around`], the window in pages (0: off; the default
-    /// `natemu_abi::fault_around::DEFAULT_WINDOW`; `--fault-around off|8|16|32|64|512`, [`parse_fault_around`];
-    /// `NATEMU_FAULT_AROUND` overrides it for every driver).
-    pub fault_around: u64,
     /// Gather plan (docs/restructure/gather-fast-path-plan.md): the AVX2 gathers of a `--bulk` request in 64-bit code run inside
     /// the block (the default); false sends fexc `--no-inline-gather`, under which every gather stays the system cut (the
-    /// resident's transaction), as in a step (the CLI's `[debug] inline_gather` or `--set debug.inline_gather`; NATEMU_INLINE_GATHER=on|off overrides it for every driver, [`run`]). Fixed for
+    /// resident's transaction), as in a step (`debug.translation.inline_gather`, taken at [`Compiler::new`]). Fixed for
     /// the process: the argument is part of the request, so of the persistent cache's key.
     pub inline_gather: bool,
     /// PCMPxSTRx inside the block (the default); false sends fexc `--string-svc`, under which each one is the resident's
-    /// `svc #STRING` (the oracle the i6b cases compare the inline code with). Tests only: NATEMU_INLINE_STRING=on|off, [`run`].
+    /// `svc #STRING` (the oracle the i6b cases compare the inline code with). Tests only: `debug.translation.inline_string`.
     /// Part of the request, so of the persistent cache's key.
     pub inline_string: bool,
     /// PIC study stage 2: the resident's [`cache::Control::pic`] ([`cache::PIC_USER`] by default; the program driver's
@@ -4736,6 +4786,9 @@ pub struct Compiler {
     noted: Vec<(u64, [u64; GATING])>,
     /// EL0 sampler: the run's objects file (`--profile`), which every answer served is written to once.
     pub(crate) objects: Option<Arc<crate::sampler::Objects>>,
+    /// The VM's debug settings ([`crate::debug`]): `inline_gather`, `inline_string` and the probe's hidden features come
+    /// from them at [`Compiler::new`]; `translation.record_requests` is read at each request ([`Compiler::record_request`]).
+    pub(crate) debug: Arc<crate::debug::Settings>,
 }
 /// The afp row's bit in `supported` (the features fexc is told): [`Cpu::no_afp`] is its complement.
 const AFP: usize = admission::index("afp");
@@ -4800,25 +4853,27 @@ pub(crate) fn avx_gated(cpu: &exec::Cpu) -> bool {
 /// The default [`Compiler::deadline`]: a large multiple of the slowest compile measured on the regression sets
 /// (S3h: at most 13.4 ms, server start included, over 6,080 vCPU runs of the corpora at N = 4 and N = 2 with block size 1).
 pub const COMPILE_DEADLINE: Duration = Duration::from_secs(30);
-/// CPU-features plan chunk 0 (replay gate): `NATEMU_FEXC_RECORD=<path>` appends every request the host sends to fexc, as
-/// u32 length + body (the bytes [`Channel::post`] gets), the format `channel_replay_matches_the_pipe` reads. One file for
-/// all vCPUs: the file's mutex orders whole records, so a stream is never torn; the interleaving of vCPUs is
-/// arbitrary, and the replay does not depend on order (a server's reply is a function of the request alone). The
-/// variable is read once; unset, a request costs one atomic load. A file that cannot be opened or written stops the run (a
-/// silent miss would waste the boot that was meant to record).
-fn record_request(body: &[u8]) {
-    static OUT: std::sync::OnceLock<Option<Mutex<std::fs::File>>> = std::sync::OnceLock::new();
-    let Some(out) = OUT.get_or_init(|| {
-        let path = std::env::var_os("NATEMU_FEXC_RECORD")?;
-        let file = std::fs::OpenOptions::new().create(true).append(true).open(&path);
-        Some(Mutex::new(file.unwrap_or_else(|e| {
-            panic!("NATEMU_FEXC_RECORD {}: {e}", path.to_string_lossy())
-        })))
-    }) else {
-        return;
+/// CPU-features plan chunk 0 (replay gate): `debug.translation.record_requests` (the old `NATEMU_FEXC_RECORD`) appends every
+/// request the host sends to fexc, as u32 length + body (the bytes [`Channel::post`] gets), the format
+/// `channel_replay_matches_the_pipe` reads. One file for all vCPUs: the file's mutex orders whole records, so a stream is
+/// never torn; the interleaving of vCPUs is arbitrary, and the replay does not depend on order (a server's reply is a function
+/// of the request alone). Each path is opened once per process; unset, a request costs nothing. A file that cannot be opened
+/// or written stops the run (a silent miss would waste the boot that was meant to record).
+fn record_request_to(path: &Path, body: &[u8]) {
+    static OUT: std::sync::LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<std::fs::File>>>>> =
+        std::sync::LazyLock::new(Default::default);
+    let out = {
+        let mut files = OUT.lock().unwrap_or_else(|e| e.into_inner());
+        files
+            .entry(path.to_owned())
+            .or_insert_with(|| {
+                let file = std::fs::OpenOptions::new().create(true).append(true).open(path);
+                Arc::new(Mutex::new(file.unwrap_or_else(|e| panic!("debug.translation.record_requests {}: {e}", path.display()))))
+            })
+            .clone()
     };
     write_record(&mut *out.lock().unwrap_or_else(|e| e.into_inner()), body)
-        .expect("NATEMU_FEXC_RECORD: write");
+        .expect("debug.translation.record_requests: write");
 }
 /// AFP fallback chunk 1 (the replay's body-rewrite hook): `body` (u32 LE length of the NUL-terminated arguments, the arguments,
 /// then the guest bytes) with `add` appended to its arguments, e.g. `--feature afp=0` to replay an AFP host's recorded
@@ -4861,12 +4916,22 @@ impl Compiler {
         self.server.as_mut().and_then(Server::finish)
     }
     /// The compiler of the vCPU `cpu`, after the resident's setup (`enter`, which ran the startup probe: [`crate::probe`]):
-    /// takes the supported features from the vCPU's registers.
-    /// `NATEMU_FEXC_FEATURE_OFF=name,...` (test only: the fallback gate, plan section 2.2a) clears the named ones.
-    pub fn new(fexc: &Path, cpu: &Vcpu, max_instructions: Option<u32>) -> Result<Self> {
-        // `NATEMU_FEXC_FEATURE_OFF` is applied inside the probe, so its line and this set agree ([`crate::probe::Probe`]).
-        let supported = crate::probe::Probe::read(cpu)?.supported();
-        Ok(Self::with_features(fexc, supported, max_instructions))
+    /// takes the supported features from the vCPU's registers, less `debug.translation.hide_features` (test only: the
+    /// fallback gate, plan section 2.2a). `debug` are the VM's debug settings ([`Backing::debug`]).
+    pub fn new(fexc: &Path, cpu: &Vcpu, max_instructions: Option<u32>, debug: Arc<crate::debug::Settings>) -> Result<Self> {
+        // The hidden features are applied inside the probe, so its line and this set agree ([`crate::probe::Probe`]).
+        let supported = crate::probe::Probe::read(cpu, debug.translation.hidden()?)?.supported();
+        let mut compiler = Self::with_features(fexc, supported, max_instructions);
+        compiler.inline_gather = debug.translation.inline_gather;
+        compiler.inline_string = debug.translation.inline_string;
+        compiler.debug = debug;
+        Ok(compiler)
+    }
+    /// Appends a request's body to `debug.translation.record_requests` when it is set ([`record_request_to`]).
+    pub(crate) fn record_request(&self, body: &[u8]) {
+        if let Some(path) = &self.debug.translation.record_requests {
+            record_request_to(path, body);
+        }
     }
     fn with_features(fexc: &Path, supported: u64, max_instructions: Option<u32>) -> Self {
         Self {
@@ -4897,8 +4962,6 @@ impl Compiler {
             reuse_checks: 0,
             check_reuse: false,
             page_currency: cache::PAGES_ON,
-            writable_on_read: true,
-            fault_around: natemu_abi::fault_around::DEFAULT_WINDOW,
             inline_gather: true,
             inline_string: true,
             pic: cache::PIC_USER,
@@ -4929,6 +4992,7 @@ impl Compiler {
             last: None,
             noted: Vec::new(),
             objects: None,
+            debug: Arc::default(),
         }
     }
     /// The admitted block for `bytes` at `rip` (only its first instruction if `step`); else the system instruction at
@@ -5761,7 +5825,7 @@ impl Compiler {
             return Ok((reply, at));
         }
         let body = self.body(bytes, rip, limit);
-        record_request(&body);
+        self.record_request(&body);
         let t = self.stamp();
         if self.server.is_none() {
             self.server = Some(Server::start(&self.fexc)?);
@@ -6337,14 +6401,6 @@ pub fn run(
     area.write_record(at(offset_of!(cache::Control, writable_on_read_off)), w.writable_on_read_off);
     area.write_record(at(offset_of!(cache::Control, ram_ipa_mode)), w.ram_ipa_mode);
     area.write_record(at(offset_of!(cache::Control, fault_around)), w.fault_around);
-    // Gather plan: `inline_gather`, overridden by NATEMU_INLINE_GATHER=on|off (every driver reads it; the CLI's `[debug]
-    // inline_gather`).
-    if let Ok(v) = std::env::var("NATEMU_INLINE_GATHER") {
-        compiler.inline_gather = parse_inline_gather(&v)?;
-    }
-    if let Ok(v) = std::env::var("NATEMU_INLINE_STRING") {
-        compiler.inline_string = parse_inline_string(&v)?;
-    }
     area.write_record(at(offset_of!(cache::Control, pic)), w.pic);
     area.write_record(at(offset_of!(cache::Control, pic_test)), w.pic_test);
     area.write_record(at(offset_of!(cache::Control, stop_test)), w.stop_test);
@@ -7100,7 +7156,7 @@ mod tests {
             exec::GUEST_STATE_SLOT.end,
         ] {
             assert!(
-                prepare_at_alias("missing-resident", cache::CODE_BYTES, 1, cache::BLOCK, va, false, &[], shadow::POOL_MAX_PAGES, None)
+                prepare_at_alias("missing-resident", cache::CODE_BYTES, 1, cache::BLOCK, va, false, &[], shadow::POOL_MAX_PAGES, None, Arc::default())
                     .err()
                     .unwrap()
                     .starts_with("guest-state alias")
@@ -12184,7 +12240,7 @@ mod tests {
         let resident = path.to_str().unwrap();
         let ram = 4 << 20;
         for bad in [0, 16 * 126 + 1] {
-            let e = prepare_with_firmware(resident, cache::CODE_BYTES, 1, ram, false, &[], shadow::POOL_MAX_PAGES, Some(bad)).err().unwrap();
+            let e = prepare_with_firmware(resident, cache::CODE_BYTES, 1, ram, false, &[], shadow::POOL_MAX_PAGES, Some(bad), Arc::default()).err().unwrap();
             assert!(e.contains("from 1 to 2016 MiB"), "{e}");
         }
         let auto_regions = store_budget_with_answer_mb(ram, 2, cache::CODE_BYTES, shadow::POOL_MAX_PAGES, 0, None, None).unwrap().store_regions;
@@ -12197,7 +12253,7 @@ mod tests {
             (None, 1, 1, parse_answer_cache_mb("17592186044416"), Some(usize::MAX)),
             (Some(252), 2, 1, parse_answer_cache_mb("17592186044416"), Some(usize::MAX)),
         ] {
-            let b = prepare_at_alias_with_answer_mb(resident, cache::CODE_BYTES, n, ram, exec::GUEST_STATE_SLOT.start, false, &[], shadow::POOL_MAX_PAGES, mib, ans_mb).unwrap();
+            let b = prepare_at_alias_with_answer_mb(resident, cache::CODE_BYTES, n, ram, exec::GUEST_STATE_SLOT.start, false, &[], shadow::POOL_MAX_PAGES, mib, ans_mb, Arc::default()).unwrap();
             if let Some(exp) = exp_ans {
                 assert_eq!(b.answer_cap(), exp);
             }
@@ -12271,6 +12327,7 @@ mod tests {
                 shadow::POOL_MAX_PAGES,
                 None,
                 parse_answer_cache_mb(mb_str),
+                Arc::default(),
             )
             .unwrap();
             assert_eq!(b.answer_cap(), exp_cap);
@@ -12301,6 +12358,7 @@ mod tests {
                 shadow::POOL_MAX_PAGES,
                 None,
                 Some(1 << 30),
+                Arc::default(),
             )
             .unwrap();
             assert_eq!(b.stride, exec::BACKING_BYTES + cache::PRIVATE_CODE_BYTES, "the head's one mapping block");
@@ -12367,7 +12425,7 @@ mod tests {
         std::fs::write(&path, crate::memory::tests::resident_elf(&[(crate::PRIVATE, 4)])).unwrap();
         let resident = path.to_str().unwrap();
         for bad in [0, shadow::POOL_MIN_PAGES - 1, shadow::POOL_MAX_PAGES + 1] {
-            let e = prepare_with_firmware(resident, cache::CODE_BYTES, 1, 4 << 20, false, &[], bad, None).err().unwrap();
+            let e = prepare_with_firmware(resident, cache::CODE_BYTES, 1, 4 << 20, false, &[], bad, None, Arc::default()).err().unwrap();
             assert!(e.contains(&format!("{bad}: from 285 to 16384 pages")), "{e}");
         }
         assert_eq!(parse_shadow_pool_pages("285"), Ok(285));
@@ -12379,7 +12437,7 @@ mod tests {
         assert_eq!(c.shadow_pool_pages, shadow::POOL_MAX_PAGES as u64);
         drop(default);
         for (n, pages) in [(1, shadow::POOL_MAX_PAGES), (2, shadow::POOL_MIN_PAGES), (2, 1000)] {
-            let b = prepare_with_firmware(resident, cache::CODE_BYTES, n, 4 << 20, false, &[], pages, None).unwrap();
+            let b = prepare_with_firmware(resident, cache::CODE_BYTES, n, 4 << 20, false, &[], pages, None, Arc::default()).unwrap();
             for v in 0..n {
                 let base = v * b.stride;
                 let c: cache::Control = b.vcpu(v).read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
@@ -13130,7 +13188,7 @@ mod tests {
         std::fs::write(&path, crate::memory::tests::resident_elf(&[(crate::PRIVATE, 4)])).unwrap();
         let ram = exec::LOW_RAM_END as usize + cache::BLOCK;
         let image = vec![0xcc; exec::MAX_FIRMWARE_BYTES as usize];
-        let b = prepare_with_firmware(path.to_str().unwrap(), cache::CODE_BYTES, 2, ram, false, &image, shadow::POOL_MAX_PAGES, None).unwrap();
+        let b = prepare_with_firmware(path.to_str().unwrap(), cache::CODE_BYTES, 2, ram, false, &image, shadow::POOL_MAX_PAGES, None, Arc::default()).unwrap();
         std::fs::remove_file(path).unwrap();
         let plan = crate::vm::mapping_plan(IPA + b.memory.1 as u64, &[exec::MAX_MAPPED_BYTES / 8; 8]);
         let tables = exec::RAM_TABLES_OFFSET..exec::RAM_TABLES_OFFSET + (exec::PRIVATE_GIBS - 1) * 4096;
@@ -13182,7 +13240,7 @@ mod tests {
         let word = |at: usize| exec::RAM_TABLES_OFFSET + ((at >> 30) - 1) * 4096 + (at % (1 << 30)) / cache::BLOCK * 8;
         for ram in [4 << 20, exec::LOW_RAM_END as usize, exec::LOW_RAM_END as usize + (4 << 20)] {
             for firmware in [&[][..], &image[..]] {
-                let b = prepare_with_firmware(path.to_str().unwrap(), cache::CODE_BYTES, 2, ram, false, firmware, shadow::POOL_MAX_PAGES, None)
+                let b = prepare_with_firmware(path.to_str().unwrap(), cache::CODE_BYTES, 2, ram, false, firmware, shadow::POOL_MAX_PAGES, None, Arc::default())
                     .unwrap();
                 let ram_offset = b.ram.range(0, 1).unwrap() as usize - b.memory.0 as usize;
                 let low = 0..ram.min(exec::LOW_RAM_END as usize);
@@ -13250,7 +13308,7 @@ mod tests {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.write_legacy_rom(gpa, &vec![1; len])));
             assert!(r.is_err(), "{gpa:#x}+{len:#x}");
         }
-        let fw = prepare_with_firmware(resident, cache::CODE_BYTES, 1, 4 << 20, false, &[0xcc; 4096], shadow::POOL_MAX_PAGES, None).unwrap();
+        let fw = prepare_with_firmware(resident, cache::CODE_BYTES, 1, 4 << 20, false, &[0xcc; 4096], shadow::POOL_MAX_PAGES, None, Arc::default()).unwrap();
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fw.write_legacy_rom(0xf_0000, &entry))).is_err());
         std::fs::remove_file(path).unwrap();
     }
@@ -13756,6 +13814,7 @@ mod tests {
             shadow::POOL_MAX_PAGES,
             Some(16),
             None,
+            Arc::default(),
         )
         .unwrap();
         let store_layout = with_store.store;
@@ -13832,10 +13891,10 @@ mod tests {
         assert!(!fits_empty_store_code_in(1, cache::store::CHUNK_BYTES, full_rec, 1, 1, 1, cache::store::CHUNK_BYTES - 60, 0, 128));
         assert!(fits_empty_store_system_in(full_rec, 1, 1));
         assert!(!fits_empty_store_system_in(full_rec - 1, 1, 1));
-        assert_eq!(parse_store_bound_str("TEST_STORE_CAP", None, 16, 1, 32), Ok(16));
-        assert!(parse_store_bound_str("TEST_STORE_CAP", Some("0"), 16, 1, 32).is_err());
-        assert!(parse_store_bound_str("TEST_STORE_CAP", Some("33"), 16, 1, 32).is_err());
-        assert!(parse_store_bound_str("TEST_STORE_CAP", Some("bad"), 16, 1, 32).is_err());
+        assert_eq!(store_bound("code_limit", None, 16, 1, 32), Ok(16));
+        assert_eq!(store_bound("code_limit", Some(32), 16, 1, 32), Ok(32));
+        assert!(store_bound("code_limit", Some(0), 16, 1, 32).unwrap_err().contains("debug.store.code_limit"));
+        assert!(store_bound("code_limit", Some(33), 16, 1, 32).is_err());
 
         // 2) R7 publish order: `ChunkTable` (`count` + `records`) committed BEFORE `BLOCK_READY` and BEFORE L2 CAS (`probe`).
         let ct = UnsafeCell::new(cache::store::ChunkTable {

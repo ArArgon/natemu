@@ -2050,6 +2050,15 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
             return Err(format!("legacy_rom {gpa:#x}: nonempty bytes in whole pages inside the legacy hole, without a firmware image"));
         }
     }
+    // The VM's debug settings: the run's own (the pool, the page record, the reuse check) with the old variables laid over
+    // them (`natemu::debug`; transitional until the driver takes `--set`).
+    let debug = {
+        let mut d = natemu::debug::Settings::default();
+        d.pool.enabled = pool;
+        d.translation.check_reuse = code_shape || check_reuse;
+        d.translation.page_currency = natemu::debug::PageCurrency::from_word(page_currency).ok_or("--page-currency")?;
+        std::sync::Arc::new(d.with_legacy_env()?)
+    };
     let backing = match args.guest_state_alias {
         Some(va) => execution::prepare_with_guest_state_alias(
             resident,
@@ -2061,6 +2070,7 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
             firmware,
             args.shadow_pool_pages,
             args.shared_code_mib,
+            debug.clone(),
         )?,
         None => execution::prepare_with_firmware(
             resident,
@@ -2071,6 +2081,7 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
             firmware,
             args.shadow_pool_pages,
             args.shared_code_mib,
+            debug.clone(),
         )?,
     };
     if let Some((gpa, bytes)) = &d.spaces[0].legacy_rom {
@@ -2482,7 +2493,7 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
                     cpu: &Vcpu,
                     cancelled: &AtomicBool|
      -> Result<(Stop, Compiler, execution::Requests, ProgramHook)> {
-        let mut compiler = Compiler::new(Path::new(fexc), cpu, max_instructions)?;
+        let mut compiler = Compiler::new(Path::new(fexc), cpu, max_instructions, backing.debug())?;
         compiler.deadline = std::time::Duration::from_millis(deadline_ms);
         compiler.shape = code_shape;
         // The suites' code-shape option also checks every answer reused at another RIP (perf chunk 4).
