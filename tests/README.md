@@ -22,7 +22,7 @@ lives. Run as a program, a script first calls `testenv.require_framework(__file_
   `tools/natemu-test run tests/faults -k i5c --keep-outputs`. The case's log starts with the exact command and the
   settings the framework gave it.
 - A script no suite runs (the mutation checks in `tests/system`, the I/O measurements and diagnostics in `tests/io`,
-  `tests/smp/run_capacity_linux.py`, `tests/boot/run_l1_smoke.py`) starts only under `python3 tools/vmlock.py
+  `tests/boot/run_l1_smoke.py`) starts only under `python3 tools/vmlock.py
   shared|exclusive python3 tests/...`, which queues it with the framework's work.
 
 Importing a script, as the unit tests do, is never refused.

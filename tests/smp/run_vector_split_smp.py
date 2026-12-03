@@ -82,11 +82,12 @@ def main():
     ap.add_argument('--runtime', type=pathlib.Path, default=ROOT / 'target/aarch64-unknown-none/release/natemu-runtime')
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
+    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
     a = ap.parse_args()
     rows = []
     for block in (None, 1):
         work = a.out / f'block-{block}'
-        rc, output, error = vm.driver(a.host, a.runtime, a.fexc, program(), work, [block] if block else [], timeout=30)
+        rc, output, error = vm.driver(a.host, a.runtime, a.fexc, program(), work, [block] if block else [], timeout=30, launch=a.launch)
         (work / 'result.json').write_text(json.dumps(output, indent=2) + '\n')
         (work / 'stderr').write_text(error)
         errors = []
