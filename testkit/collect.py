@@ -65,6 +65,9 @@ class CaseItem(pytest.Item):
         elif fam.rules and (why := fam.rules(suite.name, case, variant, dict(place.met))):
             skip = ('excluded', why)
         self.preset = skip
+        # A launch table the harness cannot render (testkit.launchfile): this case fails before anything starts.
+        self.launch_error = None if skip or not hasattr(harness, 'launch_error') else \
+            harness.launch_error(fam, suite, case, variant, place)
         if skip:
             self.user_properties.append(('testkit', skip[0]))
             self.add_marker(pytest.mark.skip(reason=f'{skip[0]}: {skip[1]}'))
@@ -72,8 +75,9 @@ class CaseItem(pytest.Item):
     def runtest(self):
         results = self.session.stash.setdefault(KEY, {})
         if self.nodeid not in results:
+            if self.launch_error: raise CaseFailure(f'launch: {self.launch_error}')
             batch = [i for i in self.session.items if isinstance(i, CaseItem) and i.unit_key == self.unit_key
-                     and not i.preset and i.nodeid not in results]
+                     and not i.preset and not i.launch_error and i.nodeid not in results]
             results.update(self.harness.run(batch, self.config))
         r: CaseResult = results.get(self.nodeid) or CaseResult('failed', 'the harness reported nothing for this case')
         for s in r.sub:

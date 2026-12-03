@@ -425,3 +425,45 @@ def test_a_bench_at_round_runs_the_profiling_residents_of_its_revision(monkeypat
     at = bench.HARNESS._values(spec, tmp_path, n, 'f', None, rev='0c962ff4')
     assert (here['runtime_perf'], here['runtime_profile']) == (tmp_path / 'perf-here', tmp_path / 'profile-here')
     assert (at['runtime_perf'], at['runtime_profile']) == (tmp_path / 'perf-runtime-at-0c962ff4', tmp_path / 'profile-runtime-at-0c962ff4')
+
+
+def test_bench_launch_needs_a_build_with_crates_launch(tmp_path, monkeypatch):
+    """A bench case with a launch table and a `baseline` (or a TESTKIT_BENCH_AT revision) before crates/launch/ is a
+    collection error: that build cannot read the format. Without a launch table the old build runs as before."""
+    from testkit import family, paths
+    from testkit.harness import bench
+    repo = tmp_path / 'repo'; repo.mkdir()
+    git = lambda *a: subprocess.run(['git', '-C', str(repo), *a], check=True, capture_output=True, text=True).stdout.strip()
+    git('init', '-q'); (repo / 'README').write_text('x')
+    commit = lambda m: (git('add', '-A'), git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', m), git('rev-parse', 'HEAD'))[-1]
+    old = commit('before crates/launch')
+    (repo / 'crates/launch').mkdir(parents=True); (repo / 'crates/launch/Cargo.toml').write_text('[package]\n')
+    new = commit('crates/launch')
+    monkeypatch.setattr(paths, 'repo_root', lambda: repo)
+    d = tmp_path / 'tests' / 'b'; d.mkdir(parents=True)
+    (d / 'family.toml').write_text(f'''[family]
+name = "b"
+[[suite]]
+name = "s"
+kind = "bench"
+harness = "bench"
+[suite.cases.old]
+baseline = "{old}"
+argv = ["python3", "x.py", "--launch", "{{launch}}", "--base", "{{natemu_baseline}}"]
+launch = {{ machine = {{ vcpus = 1 }} }}
+[suite.cases.new]
+baseline = "{new}"
+argv = ["python3", "x.py", "--launch", "{{launch}}", "--base", "{{natemu_baseline}}"]
+launch = {{ machine = {{ vcpus = 1 }} }}
+[suite.cases.plain]
+baseline = "{old}"
+argv = ["python3", "x.py", "--base", "{{natemu_baseline}}"]
+''')
+    fam = family.load(d / 'family.toml'); s = fam.suite('s')
+    place, v = family.Placement(True), family.Variant(())
+    monkeypatch.delenv(bench.AT_ENV, raising=False)
+    assert 'a build before crates/launch cannot read this launch format' in bench.HARNESS.launch_error(fam, s, 'old', v, place)
+    assert bench.HARNESS.launch_error(fam, s, 'new', v, place) is None
+    assert bench.HARNESS.launch_error(fam, s, 'plain', v, place) is None
+    monkeypatch.setenv(bench.AT_ENV, old)                       # a baseline round at a revision before crates/launch
+    assert old in bench.HARNESS.launch_error(fam, s, 'new', v, place)

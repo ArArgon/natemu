@@ -29,6 +29,10 @@ when a case of the suite uses it (and then prepared before the run starts):
     {qemu_system}       the pinned qemu-system-x86_64 binary
     {qemu_img}          the pinned QEMU build's qemu-img (artifacts.qemu_system)
     {resume_dir}        a results folder kept across runs, the same while the case and what it names are (resume_dir())
+    {launch}            the case's launch file: [suite.launch] and [suite.cases.<name>.launch] (testkit.launchfile), rendered
+                        with these placeholders, {compile_cache} and the matrix, written to {out}/launch.toml; a case with
+                        a launch table needs builds that read it: its `baseline` and a TESTKIT_BENCH_AT revision must have
+                        crates/launch/ (launch_error())
 
 Benchmarks keep the machine they have always measured: a case that starts the `natemu` CLI (its argv names {natemu} or
 {natemu_entry}, this run's build, or {natemu_baseline}, the case's baseline) gets the platform devices off (pvpanic,
@@ -44,7 +48,7 @@ import subprocess
 import sys
 import time
 
-from testkit import artifacts, cache, host, inputs, paths, resources
+from testkit import artifacts, cache, host, inputs, launchfile, paths, resources
 from testkit.family import Needs
 from testkit.harness import CaseResult, Requirement, runner
 
@@ -64,7 +68,13 @@ WRITABLE = {'fio_prep', 'block_inputs', 'io5_inputs'}
 
 
 def _text(spec) -> str:
-    return ' '.join([*spec['argv'], *spec.get('env', {}).values(), *spec.get('needs', [])])
+    return ' '.join([*spec['argv'], *spec.get('env', {}).values(), *spec.get('needs', []),
+                     *(f'{{{p}}}' for p in launchfile.placeholders(spec.get('launch') or {}))])
+
+
+def _with_suite(suite, spec) -> dict:
+    """The spec with the suite's launch table merged under its own (what its placeholders and resume folder see)."""
+    return dict(spec, launch=launchfile.merge(suite.launch, spec.get('launch') or {})) if suite.launch else spec
 
 
 def _uses(spec, name) -> bool:
@@ -87,6 +97,7 @@ def resume_dir(case: str, spec: dict, ident: dict, machine: str) -> pathlib.Path
     state folder; `natemu-test clean` removes folders untouched for RESUME_KEEP_DAYS, purge all of them."""
     scripts = [paths.repo_root() / s for s in RESUME_SCRIPTS]
     k = cache.key('bench-resume-v2', case, machine, *spec['argv'], *(f'{a}={b}' for a, b in sorted(spec.get('env', {}).items())),
+                  *([json.dumps(spec['launch'], sort_keys=True)] if spec.get('launch') else []),
                   *(f'{a}={b}' for a, b in sorted(ident.items())), *(p for p in scripts if p.exists()))
     return paths.state_dir() / 'bench-resume' / case / k[:32]
 
@@ -119,6 +130,7 @@ def _session(path: pathlib.Path) -> dict:
 PLATFORM_KEYS = ('machine.pvpanic', 'machine.smbios', 'machine.ps2')
 PLATFORM_OFF = tuple(f'{k}=false' for k in PLATFORM_KEYS)
 CLI_CONFIG = 'crates/cli/src/config.rs'
+LAUNCH_CONFIG = 'crates/launch/src/config.rs'    # where config.rs lives from the natemu-launch crate on
 
 
 def platform_off(rev: str | None = None, root: pathlib.Path | None = None) -> list[str]:
@@ -129,13 +141,15 @@ def platform_off(rev: str | None = None, root: pathlib.Path | None = None) -> li
     run of the build: an older build has no such keys and refuses an unknown --set key, so it gets none (and runs as it
     always did)."""
     root = root or paths.repo_root()
-    if rev is None:
-        f = root / CLI_CONFIG
-        text = f.read_text(errors='replace') if f.is_file() else ''
-    else:
-        # No config.rs at `rev` (an older tree) is no key; an unknown `rev` already fails in artifacts.natemu_at.
-        r = subprocess.run(['git', '-C', str(root), 'show', f'{rev}:{CLI_CONFIG}'], capture_output=True, text=True)
-        text = r.stdout if r.returncode == 0 else ''
+    text = ''
+    for rel in (LAUNCH_CONFIG, CLI_CONFIG):
+        if rev is None:
+            f = root / rel
+            text += f.read_text(errors='replace') if f.is_file() else ''
+        else:
+            # No config.rs at `rev` (an older tree) is no key; an unknown `rev` already fails in artifacts.natemu_at.
+            r = subprocess.run(['git', '-C', str(root), 'show', f'{rev}:{rel}'], capture_output=True, text=True)
+            text += r.stdout if r.returncode == 0 else ''
     return [f'{k}=false' for k in PLATFORM_KEYS if k in text]
 
 
@@ -153,6 +167,16 @@ VCPUS_ENV = 'TESTKIT_BENCH_VCPUS'  # {vcpus} in a case's argv (the guest benchma
 SAMPLE_US_ENV = 'TESTKIT_SAMPLE_US'  # {sample_us} in a case's argv (the EL0 sampler's interval in us): SAMPLE_US unless set
 SAMPLE_US = '250'
 AT_ENV = 'TESTKIT_BENCH_AT'      # a revision: the run measures natemu and fexc as committed there (the same cases and inputs)
+# The placeholders a bench case's argv and launch table may use besides {launch}, {compile_cache} and the matrix.
+NAMES = frozenset({'out', 'fexc', 'natemu', 'runtime', 'host', 'vcpus', 'sample_us', 'kernel', 'raw', 'bench_image',
+                   'natemu_entry', 'runtime_perf', 'runtime_profile', 'runtime_pcid', 'natemu_baseline', 'qemu_system',
+                   'qemu_img', 'resume_dir', *INPUTS})
+
+
+def reads_launch_files(rev: str, root: pathlib.Path | None = None) -> bool:
+    """The build at `rev` has crates/launch/, so it reads the launch format the framework renders."""
+    return subprocess.run(['git', '-C', str(root or paths.repo_root()), 'cat-file', '-e', f'{rev}:crates/launch'],
+                          capture_output=True).returncode == 0
 
 
 class Bench:
@@ -183,10 +207,21 @@ class Bench:
             return Needs(cores=1)                          # nothing here (io5-solo32-reference); it only waits, on one core
         return Needs(exclusive=True, why='measures wall-clock time: nothing else may run')
 
+    def launch_error(self, fam, suite, case, variant, place):
+        base, keyspec, spec = self._spec(suite, case)
+        settings = place.natemu_settings()
+        why = launchfile.collection_error(suite, spec, variant, settings, NAMES, any('{launch}' in a for a in spec['argv']))
+        if why or launchfile.case_launch(suite, spec, settings) is None: return why
+        for rev in (spec.get('baseline'), os.environ.get(AT_ENV)):
+            if rev and not reads_launch_files(rev):
+                return f'{rev} has no crates/launch/: a build before crates/launch cannot read this launch format'
+        return None
+
     def requirements(self, fam, suite, variant):
         reqs = [Requirement('artifact', 'natemu'), Requirement('artifact', 'fexc'), Requirement('resource', 'debian-kernel'),
                 runner.TARGET]
         for spec in suite.extra.get('cases', {}).values():
+            spec = _with_suite(suite, spec)
             if _uses(spec, 'bench_image'): reqs.append(Requirement('artifact', 'bench-image'))
             if _uses(spec, 'runtime_perf'): reqs.append(Requirement('artifact', 'perf-runtime'))
             if _uses(spec, 'runtime_profile'): reqs.append(Requirement('artifact', 'profile-runtime'))
@@ -250,10 +285,11 @@ class Bench:
         out = {}
         for it in batch:
             base, keyspec, spec = self._spec(it.suite, it.case)
+            piece = spec is not keyspec
+            keyspec = _with_suite(it.suite, keyspec)
             d = runloop.run_dir(config) / 'bench' / h.machine_id / it.case
             d.mkdir(parents=True, exist_ok=True)
             raw = raw_root()
-            piece = spec is not keyspec
             platform = _platform_args(keyspec, rev)       # after the case's own words, before a piece's --limit 1
             k = len(keyspec['argv'])
             spec = dict(spec, argv=[*spec['argv'][:k], *platform, *spec['argv'][k:]])
@@ -274,12 +310,19 @@ class Bench:
             if spec.get('remote') and not (os.environ.get('TESTKIT_SEED_ANSWERS') and os.environ.get('NATEMU_X86_HOST')):
                 out[it.nodeid] = CaseResult('skipped', 'records a reference on the x86 machine: only with TESTKIT_SEED_ANSWERS=1 '
                                                        'NATEMU_X86_HOST=user@host', 'not-runnable'); continue
+            table = launchfile.case_launch(it.suite, spec, runner.placement_settings(it))   # checked at collection
+            launch = None
+            if table is not None:
+                launch = vals['launch'] = launchfile.write(
+                    launchfile.render(table, dict(vals, compile_cache=artifacts.compile_cache(n)),
+                                      launchfile.matrix_values(it.variant)), d / 'launch.toml')
             argv = [self._subst(a, vals) for a in spec['argv']]
             env = dict(os.environ, NATEMU_PREBUILT='1', NATEMU_VM_LOCK_HELD='1',
                        **{k: self._subst(v, vals) for k, v in spec.get('env', {}).items()})
             if raw: env['NATEMU_RAW_ROOT'] = str(raw)
             t0 = time.time()
             with open(d / 'log.txt', 'wb') as f:
+                if launch: f.write(runner.command_header(argv, env, launch).encode()); f.flush()
                 r = subprocess.run(argv, cwd=paths.repo_root(), env=env, stdout=f, stderr=subprocess.STDOUT)
             took = time.time() - t0
             tail = (d / 'log.txt').read_text(errors='replace').strip().splitlines()[-6:]

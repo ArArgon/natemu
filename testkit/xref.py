@@ -88,8 +88,8 @@ def cross(fam, suite, host, with_natemu, work) -> dict:
         if c['differs'] and with_natemu and 'error' not in q:
             if n is None: n, fexc = artifacts.natemu(), artifacts.fexc()
             c['natemu'] = {}
-            for fp in ('accurate', 'fast'):         # natemu's FP modes (NATEMU_FP); fast follows the host's FP rules
-                vm = H.Programs._run_natemu(n, fexc, p, dict(os.environ, NATEMU_FP=fp),
+            for fp in ('accurate', 'fast'):         # natemu's FP modes (engine.fp); fast follows the host's FP rules
+                vm = H.Programs._run_natemu(n, fexc, p, H.Programs.sets(n, fp),
                                             work / suite.name / 'natemu' / fp / p['name'], None)
                 if isinstance(vm, dict) and vm.get('stop') == 'reached':
                     na = answer(p, vm, m)

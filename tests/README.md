@@ -32,4 +32,8 @@ Importing a script, as the unit tests do, is never refused.
 Put it in the folder of the family whose cases run it, or in `tests/lib` if several families import it. Start it with the
 same import line as its neighbours, and call `testenv.require_framework(__file__)` first thing under
 `if __name__ == '__main__':`. If another family's runners reach it (by import or by path), add its folder to that
-family's `covers`. `testkit/tests/test_layout.py` checks all of this.
+family's `covers`. A script that starts natemu or natemu-host takes the case's launch file (`--launch {launch}`, declared
+in `family.toml`) and starts natemu through `testkit.launch`, never with a command line of flags or environment
+variables of its own ([A case's launch](../docs/dev/testing.md#a-cases-launch)). Shared plumbing (starting and stopping
+a VM, cleaning its serial output) belongs in `testkit/`, not in a script. `testkit/tests/test_layout.py` checks all of
+this.

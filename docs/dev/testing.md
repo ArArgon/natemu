@@ -207,7 +207,8 @@ end of a run, and recorded durations are kept in performance-core time.
 
 Each combination of matrix values is its own test, named like `i8-forms-000[afp=False,fp=fast]`. `engine.*` and
 `machine.*` keys are natemu settings; `host.<feature>` keys are requirements on the Mac (features are listed in
-`tests/features.toml`). A machine with a feature also runs the variants that need it absent by hiding it.
+`tests/features.toml`). A machine with a feature also runs the variants that need it absent by hiding it: the feature's
+`hide` settings reach every natemu the variant starts ([A case's launch](#a-cases-launch)).
 
 Where x86 leaves a result to the processor, a locked answer would pin one processor's choice. A programs suite with
 `judge = "approx"` judges RCPPS, RCPSS, RSQRTPS and RSQRTSS by the Intel SDM's rules instead
@@ -247,6 +248,62 @@ are not program corpora: those are cases of the runners the `faults`, `system` a
 
 A family's `rules.py` may define `applies(suite, case, variant, met)` returning a reason to exclude a case from a
 variant. A variant only ever checks correct behavior; testing a documented wrong behavior belongs in its own test.
+
+### A case's launch
+
+natemu and natemu-host read their settings from a launch file and `--set KEY=VALUE` only, never from environment
+variables (debug settings are keys too: `natemu --help-debug` lists them). A runner or bench case that starts natemu
+declares its launch in `family.toml`, in natemu's own format ([configuration](../guide/configuration.md)):
+
+```toml
+[[suite]]
+name = "smp"
+kind = "judged"
+harness = "runner"
+matrix = { "engine.fp" = ["fast", "accurate"], "host.afp" = [true, false] }
+
+[suite.launch]                                  # every case of the suite
+machine = { ram = "2G", vcpus = 4 }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", fp = "{fp}" }
+
+[suite.cases.ipi]
+argv = ["tests/smp/run_ipi.py", "--launch", "{launch}", "--natemu", "{natemu_stub}", "--out", "{out}"]
+launch = { boot.kernel = { image = "{raw}/vmlinuz", cmdline = "console=ttyS0" }, debug.pcid = { slots = 8 } }
+```
+
+- The case's table is merged over the suite's key by key; an array (`[[disk]]`) is replaced whole, and a case cannot
+  remove a suite key. Under both the framework puts `engine.compile_cache = "{compile_cache}"`, its own cache; a table
+  that says `"off"` keeps it off.
+- Placeholders are the ones the case's argv may use, plus `{compile_cache}` and the matrix parameters by the last part of
+  their key (`{fp}`, `{vcpus}`). A string that is exactly one matrix placeholder takes the parameter's type
+  (`vcpus = "{vcpus}"` is a number); any other use is text.
+- A variant that hides a host feature (`host.afp = false` on a Mac with AFP) adds its setting
+  (`debug.translation.hide_features = ["afp"]`) last; a case whose table sets that key itself is refused.
+- The framework renders the table after the inputs resolve and the variant is chosen, writes it to
+  `{out}/launch.toml` just before the case starts and passes its path as `{launch}`. The case's log ends its header with
+  the file. A case without a table runs as before.
+- A table the framework cannot render fails its case at once, naming it: an unknown placeholder, `{launch}` without a
+  table, a hidden feature on a case without a table, or a bench case whose `baseline` (or `TESTKIT_BENCH_AT` revision)
+  predates `crates/launch/`, which cannot read the format.
+
+A script starts natemu only through `testkit.launch`: it loads the framework's file, sets what it decides at run time,
+and starts it.
+
+```python
+from testkit.launch import Natemu, sets
+from testkit.launchfile import LaunchFile
+
+lf = LaunchFile.load(a.launch).set('boot.kernel.cmdline', cmdline).set('disk.root.path', overlay)   # disk.<id>.<field>
+with Natemu(a.natemu, lf, out / 'boot-1') as vm:       # writes out/boot-1/launch.toml; natemu --config it, own process group
+    vm.wait_for(r'login: ', timeout=300)                # the serial output, line endings cleaned: vm.serial()
+print(vm.exit_status, vm.stop_reason)                   # stop_reason: natemu's last `natemu: <Stop>` line, `Power(1)`
+```
+
+`Natemu` puts COM1 in the work folder unless the launch names a file, keeps standard output and error there, stops the
+whole group (SIGTERM, then SIGKILL) when the block ends, and refuses a launch without `engine.compile_cache`. natemu-host
+takes the same file: `[host, '--config', launch, *sets({'engine.fp': 'accurate'}), runtime, 'run-program', ...]`. A
+script never builds a launch from nothing; it only overrides run-time settings on the framework's file and saves the
+result next to it.
 
 ## Seeding and locks
 

@@ -18,6 +18,9 @@ covers; a family's `rules.py` decides which cases apply to a variant (R2.13); th
     needs = { cores = 1 }                              # cores, exclusive + why, perf, dedicated, network
     smoke = ["i8-forms-000"]                           # or true: every case
     batch = 64
+    [suite.launch]                                     # runner and bench suites: natemu's launch table, rendered
+    machine = { vcpus = 1 }                            #   to {out}/launch.toml and passed as {launch} (testkit.launchfile);
+    [suite.cases.<name>.launch]                        #   a case's own table is merged over it
 """
 import dataclasses
 import functools
@@ -70,6 +73,7 @@ class Suite:
     judge: str | None = None
     params: dict = dataclasses.field(default_factory=dict)
     rerun: int = 0
+    launch: dict = dataclasses.field(default_factory=dict)     # [suite.launch]: natemu's launch table (testkit.launchfile)
     extra: dict = dataclasses.field(default_factory=dict)
 
 
@@ -151,15 +155,19 @@ def features() -> dict:
 @dataclasses.dataclass(frozen=True)
 class Placement:
     runnable: bool
-    env: tuple = ()             # ((name, value), ...) to hide features
+    settings: tuple = ()        # ((natemu key, value), ...) that hide features: every natemu the variant starts gets them
     met: tuple = ()             # ((feature, 'real' | 'hidden'), ...)
     reason: str = ''
+
+    def natemu_settings(self) -> dict:
+        """The settings as a dict of natemu keys (lists as lists), for a launch table or `--set`."""
+        return {k: list(v) if isinstance(v, tuple) else v for k, v in self.settings}
 
 
 def placement(variant: Variant, host, require_real: frozenset = frozenset()) -> Placement:
     """Can this machine run the variant (R5.3, R5.4a)? A machine that has a feature runs the variants that need it
     absent by hiding it, if the feature can be hidden and the requester did not ask for real absence."""
-    env, met = {}, {}
+    settings, met = {}, {}
     for key, need in variant.params:
         if not key.startswith('host.'): continue
         feat = key[5:]
@@ -169,10 +177,12 @@ def placement(variant: Variant, host, require_real: frozenset = frozenset()) -> 
             return Placement(False, reason=f'needs {feat}')
         if need or not have:
             met[feat] = 'real'; continue
-        if feat in require_real or not decl.get('hide_env'):
+        if feat in require_real or not decl.get('hide'):
             return Placement(False, reason=f'needs {feat} absent (real)')
-        env.update(decl['hide_env']); met[feat] = 'hidden'
-    return Placement(True, tuple(sorted(env.items())), tuple(sorted(met.items())))
+        for k, v in decl['hide'].items():         # several hidden features add to one list key
+            settings[k] = tuple(sorted({*settings.get(k, ()), *v})) if isinstance(v, list) else v
+        met[feat] = 'hidden'
+    return Placement(True, tuple(sorted(settings.items())), tuple(sorted(met.items())))
 
 
 def harness_for(fam: Family, suite: Suite):

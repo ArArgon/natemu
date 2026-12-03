@@ -107,8 +107,7 @@ def build_units(items, config, pool) -> tuple[list[Unit], list[tuple[CaseItem, s
                 refused += [(it, 'not-runnable', f'needs {req.cores} cores; this machine has {pool.cfg.p_cores} '
                                                  f'performance and {pool.cfg.e_cores} efficiency cores') for it in chunk]
                 continue
-            env = dict(g[0].place.env)
-            if s.kind != 'bench': env.update(NO_RAW_CACHES)
+            env = {} if s.kind == 'bench' else dict(NO_RAW_CACHES)   # placement settings reach natemu through its harness
             h = chunk[0].harness                            # a case may set its own timeout (runner cases: `timeout = N`)
             own = [h.case_timeout(it.fam, it.suite, it.case) for it in chunk] if hasattr(h, 'case_timeout') else []
             timeout = max([float(x) for x in own if x] or [float(s.params.get('timeout', 3600))])
@@ -177,7 +176,7 @@ class Controller:
         rules as a run, and run nothing. An item whose requirements failed is reported with its category; the others
         are not reported at all."""
         from testkit import prepare
-        live = [i for i in self.session.items if isinstance(i, CaseItem) and not i.preset]
+        live = [i for i in self.session.items if isinstance(i, CaseItem) and not i.preset and not i.launch_error]
         self.t['collected'] = time.time()
         self.t['prepare'] = rec = {'start': time.time()}
         try: failed = prepare.prepare(live, self.pool, self.config, rec)
@@ -198,11 +197,12 @@ class Controller:
     def run(self) -> None:
         items = self.session.items
         self.t['collected'] = time.time()
-        plain = [i for i in items if not isinstance(i, CaseItem) or i.preset]
+        # an item whose launch table cannot be rendered fails here, before any unit starts (testkit.launchfile)
+        plain = [i for i in items if not isinstance(i, CaseItem) or i.preset or i.launch_error]
         for i in plain:
             i.ihook.pytest_runtest_protocol(item=i, nextitem=None)
         if plain: self.t['plain'] = [self.t['collected'], time.time()]
-        live = [i for i in items if isinstance(i, CaseItem) and not i.preset]
+        live = [i for i in items if isinstance(i, CaseItem) and not i.preset and not i.launch_error]
         from testkit import prepare
         self.t['prepare'] = rec = {'start': time.time()}
         try: failed = prepare.prepare(live, self.pool, self.config, rec)

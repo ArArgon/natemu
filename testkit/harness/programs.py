@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 
-from testkit import artifacts, cache, host, lock, paths
+from testkit import artifacts, cache, host, launch, lock, paths
 from testkit.harness import CaseResult, Requirement
 from testkit.prepare import BuildFailure
 
@@ -137,7 +137,7 @@ class Programs:
         if fexp := by_ref.get('fex'):
             n, fexc = artifacts.natemu(), artifacts.fexc()
             for p in fexp:
-                vm = self._run_natemu(n, fexc, p, dict(os.environ), work / 'fex' / p['name'], None)
+                vm = self._run_natemu(n, fexc, p, self.sets(n), work / 'fex' / p['name'], None)
                 answers[p['name']] = answer(p, vm) if isinstance(vm, dict) and vm.get('stop') == 'reached' else ''
             tools.add(f'fex: natemu {n.key[:12]} (FEX reduced-precision x87)')
         excluded = {}
@@ -157,13 +157,20 @@ class Programs:
                 'model_cases': sorted(p['name'] for p in by_ref.get('model', [])), 'masks': masks}
 
     @staticmethod
-    def _run_natemu(n, fexc, p, env, work, max_block):
+    def sets(n, fp: str | None = None, place=None) -> list[str]:
+        """natemu-host's `--set` words for a program: the framework's compile cache, the variant's FP mode and the
+        placement's settings (a hidden host feature)."""
+        return launch.sets({'engine.compile_cache': artifacts.compile_cache(n), **({'engine.fp': fp} if fp else {}),
+                            **(place.natemu_settings() if place else {})})
+
+    @staticmethod
+    def _run_natemu(n, fexc, p, sets: list[str], work, max_block):
         """One program in natemu (`run-program`): the driver's report, or an error string."""
         import run_slice1_vm as v1
         work.mkdir(parents=True, exist_ok=True)
         (work / 'program.txt').write_text(v1.description(p))
-        r = subprocess.run([n.host, n.runtime, 'run-program', fexc, work / 'program.txt', work,
-                            *([str(max_block)] if max_block else []), *v1.CODE_SHAPE], capture_output=True, text=True, env=env)
+        r = subprocess.run([n.host, *sets, n.runtime, 'run-program', fexc, work / 'program.txt', work,
+                            *([str(max_block)] if max_block else []), *v1.CODE_SHAPE], capture_output=True, text=True)
         if r.returncode != 0: return f'natemu-host exit {r.returncode}: {r.stderr[-1500:]}'
         return json.loads(r.stdout)
 
@@ -179,7 +186,6 @@ class Programs:
             return {it.nodeid: CaseResult('skipped', msg, 'build-failure') for it in batch}
         by = {p['name']: p for p in programs}
         n = artifacts.natemu(); fexc = artifacts.fexc()
-        env = dict(os.environ, NATEMU_COMPILE_CACHE=str(artifacts.compile_cache(n)))
         out = {}
         with tempfile.TemporaryDirectory() as td:
             for it in batch:
@@ -189,8 +195,7 @@ class Programs:
                 want = locked['cases'].get(it.case)
                 if not want:
                     out[it.nodeid] = CaseResult('skipped', 'no answer yet (needs its reference)', 'stale-lock'); continue
-                fp = it.variant.get('engine.fp')
-                e = dict(env, **({'NATEMU_FP': fp} if fp else {}))
+                e = self.sets(n, it.variant.get('engine.fp'), it.place)
                 key = self._reuse_key(n, locked, it)
                 judged = suite.judge == 'approx' and _approx().uses_approx(p)
                 if not judged and not config.getoption('fresh') and (hit := self._reused(key)):
@@ -246,10 +251,10 @@ class Programs:
                             + (f" (memory words: {'; '.join(words)})" if words else f": {'; '.join(d)[:800] or 'masked bits'}"))
         return problems
 
-    def _prefix_memory(self, n, fexc, q, env, work, it):
+    def _prefix_memory(self, n, fexc, q, sets, work, it):
         """natemu's final memory for a prefix program (the judge reads a consumed approximation from it), or None."""
         if (cpl := it.variant.get('program.cpl')) is not None: q = dict(q, cpl=cpl)
-        vm = self._run_natemu(n, fexc, q, env, work, it.variant.get('engine.max_block') or None)
+        vm = self._run_natemu(n, fexc, q, sets, work, it.variant.get('engine.max_block') or None)
         if isinstance(vm, str) or vm.get('stop') != 'reached': return None
         return [(int(x['addr'], 16) if isinstance(x['addr'], str) else x['addr'], bytes.fromhex(x['data'])) for x in vm['memory']]
 

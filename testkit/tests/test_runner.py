@@ -113,3 +113,53 @@ def test_a_current_target_is_not_installed_again_so_no_exclusive_build_lock_wait
         fcntl.flock(lock, fcntl.LOCK_UN); lock.close()
     t.join(5)
     assert not t.is_alive() and runner.installed(NS(entry=entry))
+
+
+def test_runner_writes_launch_toml_and_passes_it(tmp_path, monkeypatch):
+    """A case with a launch table gets {out}/launch.toml, rendered (argv placeholders, the framework's compile cache, the
+    matrix, the placement's settings) and written before it starts, as {launch}; its log's header shows the file."""
+    import sys, tomllib
+    from types import SimpleNamespace as NS
+    from testkit import family, runloop
+    d = tmp_path / 'tests' / 'f'; d.mkdir(parents=True)
+    (d / 'run_x.py').write_text('import pathlib, shutil, sys\nl = pathlib.Path(sys.argv[sys.argv.index("--launch") + 1])\n'
+                                'shutil.copy(l, l.parent / "seen.toml")\nprint("ran with", l)\n')
+    (d / 'family.toml').write_text('''[family]
+name = "f"
+[[suite]]
+name = "s"
+kind = "judged"
+harness = "runner"
+matrix = { "engine.fp" = ["accurate"] }
+[suite.launch]
+machine = { vcpus = 1 }
+engine = { fexc = "{fexc}", fp = "{fp}" }
+[suite.cases.c]
+argv = ["tests/f/run_x.py", "--launch", "{launch}"]
+launch = { boot = { kernel = { image = "{raw}/vmlinuz" } }, machine = { vcpus = 2 } }
+''')
+    fam = family.load(d / 'family.toml'); s = fam.suite('s')
+    n = NS(entry=tmp_path / 'e', host=tmp_path / 'e/host', stub=tmp_path / 'e/natemu', runtime=tmp_path / 'e/rt', key='k')
+    monkeypatch.setattr(runner.artifacts, 'natemu', lambda: n)
+    monkeypatch.setattr(runner.artifacts, 'fexc', lambda: tmp_path / 'fexc')
+    monkeypatch.setattr(runner.artifacts, 'fex_asm', lambda: tmp_path / 'asm')
+    monkeypatch.setattr(runner.artifacts, 'compile_cache', lambda n: tmp_path / 'cc')
+    monkeypatch.setattr(runner.artifacts, 'qemu_system', lambda: tmp_path / 'q')
+    monkeypatch.setattr(runner, '_input_root', lambda: tmp_path / 'raw')
+    monkeypatch.setattr(runner, '_state_root', lambda: tmp_path / 'state')
+    monkeypatch.setattr(runner.paths, 'repo_root', lambda: tmp_path)
+    monkeypatch.setattr(runloop, 'run_dir', lambda config: tmp_path / 'run')
+    monkeypatch.setenv('TESTKIT_KEEP_OUTPUTS', '1')
+    (tmp_path / 'run').mkdir()
+    v = family.expand(s)[0]
+    place = family.Placement(True, (('debug.translation.hide_features', ('afp',)),))
+    it = NS(fam=fam, suite=s, case='c', variant=v, place=place, nodeid='c')
+    res = runner.HARNESS.run([it], NS(getoption=lambda *a: False))
+    assert res['c'].outcome == 'passed', res['c'].message
+    out = tmp_path / 'run' / 'out' / 'c'
+    assert tomllib.loads((out / 'seen.toml').read_text()) == {
+        'engine': {'compile_cache': str(tmp_path / 'cc'), 'fexc': str(tmp_path / 'fexc'), 'fp': 'accurate'},
+        'machine': {'vcpus': 2}, 'boot': {'kernel': {'image': f'{tmp_path}/raw/vmlinuz'}},
+        'debug': {'translation': {'hide_features': ['afp']}}}
+    log = (tmp_path / 'run' / 'runner' / 'c.log').read_text()
+    assert f'# launch.toml: {out}/launch.toml' in log and '#   vcpus = 2' in log

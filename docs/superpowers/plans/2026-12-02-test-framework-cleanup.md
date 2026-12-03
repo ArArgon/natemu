@@ -546,7 +546,7 @@ and their `test_*.py`; `tests/bench/family.toml` (551, 560: noafp launch tables;
 ### Task M17: interp, static and the remaining tools
 
 **Step 1 is an inventory** of `ALLOWANCE` and Appendix B entries under `tests/interp`, `tests/static`, `tools/bench`
-(`canary`, `image/scripts/bench`, `attribution/vmvar`, `run_natemu`, `smp/smp`), `tools/correctness/{boot,public-campaign}.py`,
+(`canary`, `image/scripts/bench`, `attribution/vmvar`, `run_natemu`, `smp/smp`), `tools/correctness/public-campaign.py`,
 `tools/fexc/{replay,upstream_tests/run_asm}.py`; the list goes in the commit. `tools/fexc/replay.py` passes
 `--set debug.translation.record_requests=FILE`; `docs/fexc-compile-cost.md` and `tools/fexc/README.md` say so;
 `docs/floating-point.md`, `docs/implementation.md:365-366` name keys. Procedure per family; their cases
@@ -758,7 +758,7 @@ engine.compile_cache engine.compile_cache_mb boot.kernel.image boot.kernel.initr
 | `tests/io/{run_io_coverage,run_io5,run_net_linux,run_virtio_block}.py`, `tests/io/family.toml` | pcid env, `--perf-log`, `--profile*` | M5, M15 |
 | `tests/bench/{guest_userland,run_desktop,run_glmark2,run_paper}.py` (+ `test_run_web_tooling`, `test_run_speedometer`, `test_run_desktop`, `test_run_paper`), `tests/bench/family.toml` | `--perf-log`, `--profile*`, `NATEMU_FP_TRAP_COUNTS`, noafp `env`, `debug.fault_around` | M16 |
 | `tools/bench/{run,fwboot}.py` | counters, `--perf-log`, `--profile*`, `debug.debugcon` | M6 |
-| `tools/correctness/{boot,public-campaign}.py`, `tools/fexc/replay.py` | `NATEMU_COMPILE_CACHE=off`, `NATEMU_FEXC_RECORD` | M17 |
+| `tools/correctness/public-campaign.py`, `tools/fexc/replay.py` | `NATEMU_COMPILE_CACHE=off`, `NATEMU_FEXC_RECORD` | M17 |
 
 Scripts that only pop `NATEMU_PERF_LOG`/`NATEMU_COMPILE_CACHE` lose the pop in their family's migration commit. In all:
 44 scripts, 4 of their unit tests and 7 `family.toml` files, plus 8 framework modules and `tests/features.toml`.

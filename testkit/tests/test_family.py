@@ -29,7 +29,7 @@ def test_placement_hidden_and_real():
     v_off = next(v for v in family.expand(suite()) if v.get('host.afp') is False)
     v_on = next(v for v in family.expand(suite()) if v.get('host.afp') is True)
     p = family.placement(v_off, H_AFP)
-    assert p.runnable and dict(p.met) == {'afp': 'hidden'} and dict(p.env) == {'NATEMU_FEXC_FEATURE_OFF': 'afp'}
+    assert p.runnable and dict(p.met) == {'afp': 'hidden'} and p.natemu_settings() == {'debug.translation.hide_features': ['afp']}
     p = family.placement(v_off, H_AFP, frozenset({'afp'}))
     assert not p.runnable and p.reason == 'needs afp absent (real)'
     p = family.placement(v_on, H_NOAFP)
