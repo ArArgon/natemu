@@ -8,6 +8,7 @@ Every page, one line each. Keep each section sorted; add a page as one line.
 - [guide/floating-point.md](guide/floating-point.md): fast vs accurate floating-point mode, M1/M2 vs M4.
 - [guide/performance.md](guide/performance.md): what speed to expect, Meltdown mitigations.
 - [guide/uefi-and-installers.md](guide/uefi-and-installers.md): boot a disk through UEFI, install Debian or Fedora from an ISO.
+- [guide/running.md](guide/running.md): what natemu prints, exit statuses, a stuck guest (Ctrl-T, watchdog), port forwarding to the guest.
 - [guide/viewer.md](guide/viewer.md): the display viewer.
 
 ## Design
