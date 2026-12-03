@@ -3,7 +3,7 @@
 # built on the Mac from tools/bench/image (testkit/artifacts.py:bench_image); the kernel is Debian's pinned package.
 [family]
 name = "bench"
-covers = ["tools/bench/**", "tests/bench/**", "tests/io/**", "tests/lib/**", "testkit/guest_userland.py", "testkit/launch.py", "testkit/boot_timing.py"]
+covers = ["tools/bench/**", "tests/bench/**", "tests/io/**", "tests/lib/**", "tests/devices/run_control.py", "tests/devices/run_display.py", "tests/devices/run_platform.py", "tests/faults/run_slice1_faults.py", "tests/smp/compat_limits.py", "tests/smp/compat_smp_limits.py", "tests/smp/run_slice3_vm.py", "testkit/guest_userland.py", "testkit/launch.py", "testkit/boot_timing.py"]
 
 [[suite]]
 name = "bench"

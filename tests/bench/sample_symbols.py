@@ -21,6 +21,7 @@ the file and the block's address in it, and the file's own symbols (.symtab wher
 binaries are stripped, so most of libc's and cc1's functions have no name) name the function when the address lies inside a
 sized function symbol. A block found in several files at once is ambiguous and named by the first, with the count noted.
 """
+import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import bisect
 import hashlib
 import collections

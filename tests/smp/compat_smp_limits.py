@@ -1,4 +1,5 @@
 """Per-vCPU hidden segment descriptors at one shared compatibility-mode instruction address."""
+import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import struct
 
 import compat as C

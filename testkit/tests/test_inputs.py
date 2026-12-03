@@ -77,6 +77,7 @@ def test_kernel_symbols_need_a_zstd_decompressor(monkeypatch, tmp_path):
     script = paths.repo_root() / 'tests' / 'bench' / 'sample_symbols.py'
     img = bytearray(5 * 512 + 0x100) + b'\x28\xb5\x2f\xfd' + bytes(16)
     img[0x1f1] = 4
+    img[0x202:0x206] = b'HdrS'      # the bzImage's setup header
     struct.pack_into('<II', img, 0x248, 0x100, 20)
     (tmp_path / 'bz').write_bytes(bytes(img))
     monkeypatch.setitem(sys.modules, 'compression', None)
@@ -243,9 +244,9 @@ def test_control_inputs_runs_the_control_prepare(monkeypatch, tmp_path):
 
 def test_new_paths_are_components(monkeypatch, tmp_path):
     stub = {n: tmp_path / n for n in ('fio_prep', 'stress_ng', 'block_inputs', 'network_rootfs', 'qemu_user', 'corpus', 'fetch',
-                                      'matrix_inputs', 'platform_inputs', 'console_inputs', 'control_inputs')}
+                                      'matrix_inputs', 'platform_inputs', 'console_inputs', 'control_inputs', 'display_inputs')}
     for n in ('fio_prep', 'stress_ng', 'block_inputs', 'network_rootfs', 'matrix_inputs', 'platform_inputs', 'console_inputs',
-              'control_inputs'):
+              'control_inputs', 'display_inputs'):
         monkeypatch.setattr(inputs, n, lambda n=n: stub[n])
     monkeypatch.setattr(inputs, 'corpus', lambda g, *a: stub['corpus'])
     monkeypatch.setattr(inputs.artifacts, 'qemu_user', lambda: stub['qemu_user'])
@@ -255,6 +256,7 @@ def test_new_paths_are_components(monkeypatch, tmp_path):
     assert parts[inputs.FIO_PREP] == stub['fio_prep'] and parts[inputs.STRESS] == stub['stress_ng']
     assert parts[inputs.MATRIX] == stub['matrix_inputs'] and parts[inputs.PLATFORM] == stub['platform_inputs']
     assert parts[inputs.CONSOLE] == stub['console_inputs'] and parts[inputs.CONTROL] == stub['control_inputs']
+    assert parts[inputs.DISPLAY] == stub['display_inputs']
 
 
 # ---------------------------------------------------------------- IO5 inputs (stubbed prepare)

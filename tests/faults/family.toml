@@ -2,7 +2,7 @@
 # the framework's input root and its QEMU answers locked in tests.lock (docs/dev/testing.md, tests/README.md).
 [family]
 name = "faults"
-covers = ["crates/**", "third_party/FEX", "tools/**", "tests/faults/**", "tests/lib/**"]
+covers = ["crates/**", "third_party/FEX", "tools/**", "tests/faults/**", "tests/lib/**", "tests/smp/compat_limits.py", "tests/smp/compat_smp_limits.py", "tests/smp/run_slice3_vm.py", "tests/system/k1_expected.py", "tests/system/run_k1.py"]
 
 [[suite]]
 name = "faults"

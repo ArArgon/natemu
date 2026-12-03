@@ -54,4 +54,5 @@ def main():
 
 
 if __name__ == '__main__':
+    testenv.require_framework(__file__)
     sys.exit(main())

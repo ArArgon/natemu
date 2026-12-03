@@ -142,8 +142,9 @@ def test_platform_off_is_per_key(tmp_path):
 
 def test_only_cases_that_start_the_natemu_cli_get_the_switches():
     """Which bench cases get `--natemu-set` (the CLI: run.py and boot.py with --emu natemu, run_io5.py with --backend
-    natemu, run_paper.py) and which nothing (natemu-host, QEMU, the x86 machine); for an older build (a TESTKIT_BENCH_AT
-    round at this plan's base) none at all."""
+    natemu, run_paper.py, and the coldtrip, repmicro and sampler-cost runners, which pass them on to run.py) and which
+    nothing (natemu-host, QEMU, the x86 machine); for an older build (a TESTKIT_BENCH_AT round at this plan's base) none
+    at all."""
     from testkit.harness import bench
     _, suites = _bench_family()
     switches = [w for kv in bench.PLATFORM_OFF for w in ('--natemu-set', kv)]
@@ -152,7 +153,7 @@ def test_only_cases_that_start_the_natemu_cli_get_the_switches():
         for name, spec in s.extra['cases'].items():
             a = spec['argv']
             starts_cli = (any(a[i:i + 2] in (['--emu', 'natemu'], ['--backend', 'natemu']) for i in range(len(a)))
-                          or any(x.endswith('run_paper.py') for x in a))
+                          or any(x.endswith(('run_paper.py', 'coldtrip_report.py', 'repmicro_report.py', 'run_sampler_cost.py')) for x in a))
             got = bench._platform_args(spec, None)
             (cli if starts_cli else other).add(name)
             assert got == (switches if starts_cli else []), (name, got)
@@ -183,7 +184,8 @@ def test_speedometer_and_the_debug_profiles_get_their_userlands_and_resident():
     debug = suites['debug']
     assert debug.extra['tier'] == 'debug'
     assert set(debug.extra['cases']) == {'web-tooling-profile', 'speedometer-profile', 'speedometer-profile-warm',
-                                         'speedometer-desktop-profile', 'web-tooling-sample', 'speedometer-sample'}
+                                         'speedometer-desktop-profile', 'web-tooling-sample', 'speedometer-sample',
+                                         'web-tooling-rerun', 'speedometer-pcid-study', 'speedometer-profile-fa-off'}
     reqs = HARNESS.requirements(fam, debug, None)
     assert {Requirement('input', 'web-tooling-inputs'), Requirement('input', 'speedometer-inputs'),
             Requirement('artifact', 'perf-runtime')} <= set(reqs)
@@ -191,19 +193,24 @@ def test_speedometer_and_the_debug_profiles_get_their_userlands_and_resident():
     for name, spec in debug.extra['cases'].items():
         if name.endswith('-sample'):        # the EL0 sampler, reported by sample_report.py around the runner
             a = spec['argv']
-            assert a[:2] == ['python3', 'tests/bench/sample_report.py'] and '{runtime_profile}' in a and '{sample_us}' in a, name
+            assert a[:2] == ['python3', 'tests/bench/sample_report.py'] and '{sample_us}' in a, name
+            assert spec['launch']['engine']['runtime'] == '{runtime_profile}', name
             assert a[a.index('--image') + 1] == '{out}/userland.cpio' and a[a.index('--profile') + 1] == '{out}/' + name, name
-        else:
-            assert '{runtime_perf}' in spec['argv'] and '--perf-log' in spec['argv']
+        else:       # the resident is the launch's; --runs implies --perf-log
+            assert spec['launch']['engine']['runtime'] in ('{runtime_perf}', '{runtime_pcid}'), name
+            assert '--perf-log' in spec['argv'] or '--runs' in spec['argv'], name
     # Only the -warm cases keep a compile cache; every other case runs with the runner's default, off.
     warm = {c for s in (suites['speedometer'], debug) for c, spec in s.extra['cases'].items()
             if '--compile-cache' in spec['argv'] and spec['argv'][spec['argv'].index('--compile-cache') + 1] == 'warm'}
     assert warm == {'speedometer-natemu-warm', 'speedometer-profile-warm'}
-    # Only the desktop profile boots the guest with its mitigations on, and with natemu's speculation barriers.
+    # Only the desktop profile and the web-tooling rerun (as the owner's desktop boots) run with the guest's mitigations on
+    # and natemu's speculation barriers; speedometer-natemu-pti has the mitigations on (pti=on) without the barriers.
     def opt(spec, flag): a = spec['argv']; return a[a.index(flag) + 1] if flag in a else None
     on = {c for s in (suites['speedometer'], debug) for c, spec in s.extra['cases'].items() if opt(spec, '--mitigations') not in (None, 'off')}
-    assert on == {'speedometer-desktop-profile'}
-    assert opt(debug.extra['cases']['speedometer-desktop-profile'], '--natemu-set') == 'engine.speculation_barriers=true'
+    assert on == {'speedometer-desktop-profile', 'web-tooling-rerun', 'speedometer-natemu-pti'}
+    barriers = {c for s in (suites['speedometer'], debug) for c, spec in s.extra['cases'].items()
+                if spec.get('launch', {}).get('engine', {}).get('speculation_barriers')}
+    assert barriers == {'speedometer-desktop-profile', 'web-tooling-rerun'}
 
 
 def test_a_bench_at_round_runs_the_profiling_residents_of_its_revision(monkeypatch, tmp_path):

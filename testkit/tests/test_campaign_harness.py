@@ -1066,8 +1066,8 @@ def test_correctness_family_declares_its_campaigns():
     for name in ('torture', 'libm', 'gstr', 'x86st'):   # every known non-pass names the document that records it
         assert all(re.search(r'docs/\S+\.md', why) for why in fam.suite(name).extra['expected'].values()), name
     assert fam.suite('x86st').extra['parts'] == 49        # 25 64-bit programs and, since M2 checkpoint A, 24 32-bit ones
-    assert sorted(fam.suite('x86st').extra['expected']) == ['ldt_gdt_32', 'sigreturn_32', 'sigreturn_64', 'sysret_ss_attrs_64',
-                                                            'test_shadow_stack_64', 'test_syscall_vdso_32']
+    assert sorted(fam.suite('x86st').extra['expected']) == ['ldt_gdt_32', 'sigreturn_32', 'sigreturn_64', 'test_shadow_stack_64']
+    # (sysret_ss_attrs_64 and test_syscall_vdso_32 pass since M2 checkpoint C: far transfers between 32- and 64-bit code)
     assert list(fam.suite('gstr').extra['expected']) == ['wcsmbs/tst-wcstod-round']
     libm = fam.suite('libm').extra['expected']      # docs/design/floating-point.md: 320 by family + 12 named
     fams = re.compile(r'math/test-(ldouble|float64x|(float|double|float32|float32x|float64)-(ldouble|float64x))-')
