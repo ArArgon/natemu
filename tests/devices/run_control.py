@@ -6,7 +6,7 @@ prepare builds one small initramfs: Debian's unchanged BusyBox and the stock mod
 ACPI power button driver) from the Debian kernel package (CONFIG_INPUT_EVDEV=m, CONFIG_MOUSE_PS2=m,
 CONFIG_ACPI_BUTTON=m; i8042 and atkbd are built in), and an init that runs the case the kernel command line names
 (`control_case=NAME`). run boots one VM with `--set control.socket=PATH`, connects to the socket with
-tests/lib/control_client.py once the guest says it is ready, sends the case's requests and judges what the guest's
+testkit/control_client.py once the guest says it is ready, sends the case's requests and judges what the guest's
 evdev devices reported, the answers and the `stopped` notification, and the host's exit line. self-check runs the
 init's shell (syntax, and its device lookup on a sample listing), the event parser on what the host's hexdump prints
 for the init's format, and the judges' negative controls, without a VM.
@@ -64,8 +64,8 @@ import tempfile
 import threading
 import time
 
-import control_client
-from control_client import Control, RpcError, key, tap
+from testkit import control_client
+from testkit.control_client import Control, RpcError, key, tap
 from testkit.launch import Natemu
 from testkit.launchfile import LaunchFile
 from io_common import ROOT, VM_LOCK, clone, digest, stop_group, write_json
@@ -348,7 +348,7 @@ def common(run: Run) -> list:
         errors.append(f'the init did not start case {run.case} at {run.vcpus} vCPUs on {KVER} (CONTROL-BEGIN: {begin})')
     errors += [f'guest: {why}' for why in re.findall(r'^CONTROL-FAIL (.*)$', run.serial, re.M)]
     if len(re.findall(r'^CONTROL-READY$', run.serial, re.M)) != 1: errors.append('the guest never reported its readers ready (CONTROL-READY)')
-    if (bad := re.search(r'^.*(?:BUG:|Oops:|Kernel panic|Call Trace:).*$', run.serial, re.M)):
+    if (bad := re.search(rf'^.*(?:{tkr.FORBIDDEN_RE}).*$', run.serial, re.M)):
         errors.append(f'kernel error: {bad.group(0)!r}')
     if run.timeout: errors.append(f'timed out: no stop within {VM_SECONDS} s, or the VM ran on after the driver ended')
     if run.control.get('error'): errors.append(f'driver: {run.control["error"]}')

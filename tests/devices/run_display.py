@@ -8,7 +8,7 @@ on (from the Debian kernel package, as run_platform.py's display-probe takes the
 kms_pattern.c, built static by testkit/inputs.py kms_pattern() in the amd64 Debian builder) and an init that runs the
 case the kernel command line names (`display_case=NAME`). run boots one VM with `--set control.socket=PATH`, connects
 to the socket at once (before the guest's driver loads, so every display_changed reaches it), waits for the guest's
-marker, takes what the case reads through tests/lib/control_client.py and judges it, then quits. self-check runs the
+marker, takes what the case reads through testkit/control_client.py and judges it, then quits. self-check runs the
 init's shell through `sh -n`, checks the pattern against kms_pattern.c, and runs the judges' negative controls (the
 pixel comparisons included: B and R swapped, the offset ignored) without a VM.
 
@@ -40,7 +40,8 @@ import subprocess
 import time
 import types
 
-from control_client import Control
+import testkit.results as tkr
+from testkit.control_client import Control, Image, snapshot
 from io_common import VM_LOCK, stop_group
 import run_control
 from run_control import Run, answer, cancelled
@@ -195,13 +196,10 @@ def rgb_mismatches(rgb: bytes, limit: int = 5) -> tuple:
     return count, first
 
 
-def text_share(rgb: bytes) -> tuple:
-    """(colours, the share of pixels not the most common colour) of an RGB picture."""
-    counts = {}
-    for i in range(0, len(rgb), 3):
-        k = rgb[i:i + 3]
-        counts[k] = counts.get(k, 0) + 1
-    n = len(rgb) // 3
+def text_share(img: Image) -> tuple:
+    """(colours, the share of pixels not the most common colour) of a picture."""
+    counts = img.histogram()
+    n = len(img.rgb) // 3
     return len(counts), (n - max(counts.values())) / n if n else 0.0
 
 
@@ -213,7 +211,7 @@ def common(run: Run) -> list:
     if begin != [(run.case, str(run.vcpus), KVER)]:
         errors.append(f'the init did not start case {run.case} at {run.vcpus} vCPUs on {KVER} (DISPLAY-BEGIN: {begin})')
     errors += [f'guest: {why}' for why in re.findall(r'^(?:DISPLAY|KMS)-FAIL (.*)$', run.serial, re.M)]
-    if (bad := re.search(r'^.*(?:BUG:|Oops:|Kernel panic|Call Trace:).*$', run.serial, re.M)):
+    if (bad := re.search(rf'^.*(?:{tkr.FORBIDDEN_RE}).*$', run.serial, re.M)):
         errors.append(f'kernel error: {bad.group(0)!r}')
     if run.timeout: errors.append(f'timed out: no stop within {VM_SECONDS} s, or the VM ran on after the driver ended')
     if run.control.get('error'): errors.append(f'driver: {run.control["error"]}')
@@ -295,16 +293,11 @@ class Driver(run_control.Driver):
 
 
 
-def snapshot_png(d: Driver, vm: Control, name: str) -> bytes:
-    """A snapshot, written to the case's output folder as `name`; its RGB pixels."""
-    import png                  # pypng (testkit/requirements.lock); here, so the bench (system python3) needs none
-    width, height, data = vm.snapshot(timeout=60)
-    (d.out / name).write_bytes(data)
-    w, h, rows, _ = png.Reader(bytes=data).asRGB8()
-    rgb = b''.join(bytes(r) for r in rows)
-    d.control['snapshot'] = [w, h]
-    if (w, h) != (width, height): raise RuntimeError(f'the PNG is {w} x {h}, the answer says {width} x {height}')
-    return rgb
+def snap(d: Driver, vm: Control, name: str) -> Image:
+    """A snapshot, written to the case's output folder as `name`; its size goes into the case's notes."""
+    img = snapshot(vm, d.out / name)
+    d.control['snapshot'] = [img.width, img.height]
+    return img
 
 
 def drive_display(d: Driver):
@@ -317,7 +310,7 @@ def drive_display(d: Driver):
             d.control['fb_mismatch'] = list(framebuffer_mismatches(m, fb['offset'], fb['stride']))
     finally:
         os.close(fd)
-    d.control['snapshot_mismatch'] = list(rgb_mismatches(snapshot_png(d, vm, 'display.png')))
+    d.control['snapshot_mismatch'] = list(rgb_mismatches(snap(d, vm, 'display.png').rgb))
     # the display_changed for the mode set: sent within 50 ms of it, so long before READY was seen; a last call reads it
     status = vm.call('query_status', timeout=30)
     d.control['status_display'] = status['devices'].get('display')
@@ -328,7 +321,7 @@ def drive_display(d: Driver):
 def drive_boot_console(d: Driver):
     vm = d.connect()
     d.until('DISPLAY-CONSOLE-READY')
-    colours, share = text_share(snapshot_png(d, vm, 'boot-console.png'))
+    colours, share = text_share(snap(d, vm, 'boot-console.png'))
     d.control['colours'], d.control['text_share'] = colours, share
     d.control['status_display'] = vm.call('query_status', timeout=30)['devices'].get('display')
     d.quit_with(vm)
@@ -485,7 +478,7 @@ def self_check_comparisons() -> int:
     assert rgb_mismatches(swapped)[0] > WIDTH * HEIGHT // 2, 'a B/R swap differs almost everywhere'
     assert rgb_mismatches(rgb[3 * WIDTH:] + rgb[:3 * WIDTH])[0], 'a picture one row off'
     assert rgb_mismatches(rgb[:-3])[0], 'a short picture'
-    assert text_share(bytes(30)) == (1, 0.0) and text_share(bytes(27) + b'\xff\xff\xff') == (2, 0.1)
+    assert text_share(Image(10, 1, bytes(30))) == (1, 0.0) and text_share(Image(10, 1, bytes(27) + b'\xff\xff\xff')) == (2, 0.1)
     return len(bad) + 3
 
 

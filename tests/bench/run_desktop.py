@@ -185,7 +185,7 @@ class Display(threading.Thread):
         self.queue, self.cv = [], threading.Condition()
 
     def run(self):
-        from control_client import Control, Closed
+        from testkit.control_client import Control, Closed
         try: vm = Control.connect(self.path, timeout=120, alive=self.alive)
         except OSError as e: self.errors.append(f'control socket: {e}'); return
         threading.Thread(target=self.snapper, daemon=True).start()
@@ -205,7 +205,7 @@ class Display(threading.Thread):
         with self.cv: self.queue.append(('input', words)); self.cv.notify()
 
     def snapper(self):
-        from control_client import Control, RpcError
+        from testkit.control_client import Control, RpcError
         vm = None
         while self.alive():
             with self.cv:
@@ -215,7 +215,7 @@ class Display(threading.Thread):
                 if vm is None: vm = Control.connect(self.path, timeout=10, alive=self.alive)
                 t0 = time.clock_gettime_ns(time.CLOCK_UPTIME_RAW)
                 if isinstance(name, tuple):
-                    from control_client import tap, type_text
+                    from testkit.control_client import tap, type_text
                     words = name[1]
                     if words[0] == 'key': vm.send_input(tap(words[1]), timeout=30)
                     elif words[0] == 'text': type_text(vm, ' '.join(words[1:]))

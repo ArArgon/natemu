@@ -54,7 +54,7 @@ import argparse, json, os, re, shutil, subprocess, tempfile, threading, time
 from testkit.launch import Natemu
 from testkit.launchfile import LaunchFile
 
-from control_client import Control, RpcError, tap, type_text
+from testkit.control_client import Control, RpcError, snapshot, tap, type_text
 
 INPUTS = {'ovmf': 'NATEMU_INPUT_OVMF', 'ovmf-24mhz': 'NATEMU_INPUT_OVMF_24MHZ', 'ovmf-pair': 'NATEMU_INPUT_OVMF',
           'qemu-edk2': 'NATEMU_QEMU_SYSTEM'}
@@ -84,15 +84,6 @@ ESCAPES = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
 def plain(serial: bytes) -> str:
     """COM1's text without the terminal's escape sequences and carriage returns."""
     return ESCAPES.sub('', serial.decode(errors='replace')).replace('\r', '')
-
-
-def png_colours(data: bytes) -> tuple:
-    """(width, height, distinct pixel values) of a snapshot's PNG."""
-    import png                  # pypng (testkit/requirements.lock)
-    w, h, rows, info = png.Reader(bytes=data).asRGB8()
-    seen = set()
-    for row in rows: seen.update(zip(*[iter(bytes(row))] * 3))
-    return w, h, len(seen)
 
 
 def judge(debug: str, serial: str, returncode, last_line: str, error, notes: dict, end: str = 'quit', stderr: str = '') -> list:
@@ -270,9 +261,8 @@ class Driver:
         try:
             self.to_shell(vm, started)
             try:
-                w, h, png = vm.snapshot(timeout=30)
-                (self.out / 'shell.png').write_bytes(png)
-                self.notes['snapshot'] = dict(zip(('width', 'height', 'colours'), png_colours(png)))
+                img = snapshot(vm, self.out / 'shell.png', timeout=30)
+                self.notes['snapshot'] = {'width': img.width, 'height': img.height, 'colours': img.colours()}
             except (RpcError, TimeoutError, AssertionError) as e:
                 self.notes['snapshot'] = f'{type(e).__name__}: {e}'
             self.notes['ver'] = self.typed(vm, 'ver', r'UEFI v\d')

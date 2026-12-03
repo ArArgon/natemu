@@ -233,7 +233,7 @@ def common(run: Run) -> list:
     elif run.transport == 'mmio' and not re.fullmatch(r'LNRO0005:\d+', device[0][1]):
         errors.append(f'MMIO console parent {device[0][1]}, expected the ACPI device LNRO0005')
     if len(re.findall(r'^CONSOLE-PASS$', run.serial, re.M)) != 1: errors.append('no CONSOLE-PASS (once) on the serial console')
-    if (bad := re.search(r'^.*(?:BUG:|Oops:|Kernel panic|Call Trace:).*$', run.serial, re.M)):
+    if (bad := re.search(rf'^.*(?:{tkr.FORBIDDEN_RE}).*$', run.serial, re.M)):
         errors.append(f'kernel error: {bad.group(0)!r}')
     if run.timeout: errors.append(f'timed out: no stop within {VM_SECONDS} s')
     errors += [f'host: {l}' for l in run.stderr.splitlines() if l.startswith('virtio-console:')]
