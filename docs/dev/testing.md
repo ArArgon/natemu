@@ -117,6 +117,22 @@ Iterate quickly and run heavy tests rarely, without giving up the gate:
 - **Check disk before starting parallel worktrees.** Each builds its own `target/` (several GB); delete it once the work
   is merged. A Mac low on space: `NATEMU_TEST_CACHE_CAP=10G tools/natemu-test gc`.
 
+## Efficient tests
+
+The suites grow with every feature; that is expected. What stays low is the cost of each check: a test's time goes
+into the behaviour it checks, not into setting it up.
+
+- **See where a new test's time goes** (`tools/natemu-test times RUN --detail`) and give its cost, and the Mac, in the
+  commit.
+- **Share expensive set-up.** Many small programs share one process and many checks one boot, unless start-up itself is
+  what is tested (cold compile and code store, stop and crash reports, exit status, watchdog, INIT/SIPI start state,
+  device lifecycle); a suite that needs a fresh process per program says which of these it checks.
+- **Spread the work.** Shard long suites across cores and Macs; claim the machine exclusively only for wall-clock
+  checks.
+- **Smoke is a quick sample** of each family; whole corpora belong in the gate.
+- **Run a variant** (block size, AFP, floating-point mode) over a whole corpus only where it changes what is checked.
+- **Say in the change notes** how much a change adds to the gate's unit time, and why.
+
 ## What a result means
 
 Besides passed and failed (a failure fails every run, exit status 1):
