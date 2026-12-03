@@ -39,12 +39,13 @@ partition is at the same offset). Exit 0 every boot reached login, 1 one did not
 and the end of its stderr), 3 all reached but a foreign VM process ran (`contended`). Appends one JSON line per boot to
 DIR/fwboot.jsonl and writes DIR/fwboot.json (the table). Run it under the VM lock with no other VM running.
 """
-import argparse, json, os, pathlib, re, shutil, signal, subprocess, sys, time
+import argparse, json, os, pathlib, re, shutil, subprocess, sys, time
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent.parent))
-import boot  # noqa: E402  (foreign(), QCPU: the plain-kernel boot's helpers)
+import boot  # noqa: E402  (QCPU, ROOT: the plain-kernel boot's)
+from testkit.boot_timing import time_boot  # noqa: E402  (the boot-timing harness)
 from testkit.launch import Natemu  # noqa: E402  (natemu starts only through testkit.launch)
 from testkit.launchfile import LaunchFile  # noqa: E402
 
@@ -251,33 +252,20 @@ def one_boot(a, emu, fw, n, tag, cache, timed):
     dlog = DebugLog(debug) if debug else None
     vm = Natemu(a.natemu, natemu_launch(a, fw, disk, serial, n, cache, debug), out / name,
                 [w for kv in a.natemu_set for w in ('--set', kv)]) if emu == 'natemu' else None
-    if vm: stderr_path = out / name / 'stderr.log'
-    else:
-        stderr_path = out / f'{name}.stderr'
-        cmd = [str(c) for c in (qemu_arm64_command(a, fw, disk, serial, n) if a.arch == 'arm64' else qemu_command(a, fw, disk, serial, n, debug))]
-    t0 = time.monotonic()
-    if vm: vm.start(); p = vm.proc; cmd = [str(c) for c in p.args]
-    else: p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=open(out / f'{name}.stdout', 'w'), stderr=open(stderr_path, 'w'))
-    seen, others, last, text = {}, set(), 0.0, ''
-    while time.monotonic() - t0 < a.cap and p.poll() is None:
-        time.sleep(0.01 if dlog else 0.05)
-        now = time.monotonic() - t0
+    cmd = vm or (qemu_arm64_command(a, fw, disk, serial, n) if a.arch == 'arm64' else qemu_command(a, fw, disk, serial, n, debug))
+    seen = {}
+
+    def tick(now, t0):
+        now -= t0
         if dlog: dlog.poll(now)
         if slog: slog.poll(now)
-        if now - last >= 0.5:
-            others |= boot.foreign(p.pid); last = now
         try: text = open(serial, errors='replace').read()
-        except FileNotFoundError: continue
+        except FileNotFoundError: return False
         for k in events(text):
             seen.setdefault(k, now)
-        if a.until in seen and (not slog or ANALYZE_END in text): break
-    exited = p.poll() is not None
-    if not exited:
-        if vm: vm.stop()
-        else:
-            p.send_signal(signal.SIGINT)
-            try: p.wait(10)
-            except subprocess.TimeoutExpired: p.kill(); p.wait()
+        return a.until in seen and (not slog or ANALYZE_END in text)
+    b = time_boot(cmd, out, name, a.cap, tick, 0.01 if dlog else 0.05)
+    t0, p, cmd, others, stderr_path, exited = b.t0, b.process, b.cmd, b.others, b.stderr_path, not b.capped
     rc = p.returncode
     text = open(serial, errors='replace').read() if serial.exists() else ''
     stderr = open(stderr_path, errors='replace').read()

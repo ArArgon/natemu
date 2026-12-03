@@ -19,11 +19,11 @@ its 8042 off; PIC, PIT, RTC, I/O APIC and the PIIX4 PM block stay), COM1 only, t
 profile that TCG boots (QCPU). Exit 0 reached, 1 not, 3 reached but contended. Appends one JSON line to DIR/boots.jsonl;
 serial to DIR/NAME.serial. Run it under the VM lock with no other VM running.
 """
-import argparse, json, os, pathlib, re, signal, subprocess, sys, time
+import argparse, json, os, pathlib, re, sys, time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
-HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
+from testkit.boot_timing import time_boot  # noqa: E402  (the boot-timing harness)
 from testkit.launch import Natemu  # noqa: E402  (natemu starts only through testkit.launch)
 from testkit.launchfile import LaunchFile  # noqa: E402
 # natemu's /proc/cpuinfo flags but: QEMU lacks xsavec (TCG implements no XSAVEC), nonstop_tsc and tsc_known_freq (TCG offers
@@ -31,15 +31,6 @@ from testkit.launchfile import LaunchFile  # noqa: E402
 # Linux's machine-check code then has nothing to poll), QEMU's TCG would present banks, so they stay off there and Linux's
 # machine-check work is nil on both.
 QCPU = 'Haswell,-pcid,-hle,-rtm,-invpcid,-tsc-deadline,-erms,-mca,-mce,+sha-ni,+adx,+clflushopt,+clwb,+smep,+umip'
-
-
-def foreign(me):
-    """Foreign VM processes (`vms.sh`): not `me` and not one of its children."""
-    found = set()
-    for line in subprocess.run(['sh', HERE / 'vms.sh'], capture_output=True, text=True).stdout.splitlines():
-        pid, ppid, command = (line.split(None, 2) + [''])[:3]
-        if int(pid) != me and int(ppid) != me: found.add(f'{pid} {command.strip()[:160]}')
-    return found
 
 
 def main():
@@ -72,31 +63,16 @@ def main():
                '-serial', f'file:{serial}', '-no-reboot'] + (['-initrd', initrd] if initrd else [])
     target = 'Select a language' if initrd else 'VFS: Unable to mount root fs'
     cap = 150 if initrd else 120
-    t0 = time.monotonic()
-    if vm:
-        vm.start(); p = vm.proc; cmd = [str(c) for c in p.args]
-    else:
-        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=open(f'{out}/{name}.stdout', 'w'), stderr=open(f'{out}/{name}.stderr', 'w'))
-    wall, text, others, last = None, '', set(), 0.0
-    while time.monotonic() - t0 < cap and p.poll() is None:
-        time.sleep(0.05)
-        if time.monotonic() - last >= 0.5:
-            others |= foreign(p.pid); last = time.monotonic()
-        try:
-            text = open(serial, errors='replace').read()
-        except FileNotFoundError:
-            continue
-        if target in text:
-            wall = time.monotonic() - t0
-            break
-    if p.poll() is None:
-        if vm: vm.stop()
-        else:
-            p.send_signal(signal.SIGINT)
-            try:
-                p.wait(10)
-            except subprocess.TimeoutExpired:
-                p.kill(); p.wait()
+    wall = None
+
+    def tick(now, t0):
+        nonlocal wall
+        try: text = open(serial, errors='replace').read()
+        except FileNotFoundError: return False
+        if target in text: wall = time.monotonic() - t0
+        return wall is not None
+    b = time_boot(vm or cmd, out, name, cap, tick)
+    p, cmd, others = b.process, b.cmd, b.others
     text = open(serial, errors='replace').read() if os.path.exists(serial) else ''
 
     def stamp(pattern):
@@ -107,7 +83,7 @@ def main():
                wall_s=round(wall, 3) if wall else None, panic_guest_s=stamp('Kernel panic'), init_guest_s=stamp('Run /init'),
                kaslr_line=kaslr_line.group(1) if kaslr_line else False,
                cpus=re.findall(r'Brought up \d+ node, \d+ CPUs?', text)[:1], contended=sorted(others), rc=p.returncode,
-               cmd=[str(c) for c in cmd], stderr=(vm.stderr() if vm else open(f'{out}/{name}.stderr').read())[-300:])
+               cmd=cmd, stderr=b.stderr()[-300:])
     open(f'{out}/boots.jsonl', 'a').write(json.dumps(rec) + '\n')
     print(json.dumps({k: rec[k] for k in ('name', 'reached', 'wall_s', 'contended')}))
     sys.exit(1 if not rec['reached'] else 3 if others else 0)

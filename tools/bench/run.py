@@ -38,24 +38,15 @@ port is there) and implies --perf-log. With --perf-log, every NATEMU-BENCH line 
 (CLOCK_UPTIME_RAW ns, the timing log's and the samples' clock, then the line), from which tests/bench/sample_report.py cuts the
 boot into phases.
 """
-import argparse, json, os, pathlib, re, signal, subprocess, sys, time
+import argparse, json, os, pathlib, re, subprocess, sys, time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
-HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
+from testkit.boot_timing import time_boot  # noqa: E402  (the boot-timing harness)
 from testkit.launch import Natemu  # noqa: E402  (natemu starts only through testkit.launch)
 from testkit.launchfile import LaunchFile  # noqa: E402
 QMACHINE = 'pc-i440fx-11.1'   # what `pc` named in QEMU 11.1.2 (the November 14 round); pinned, as tests/io/run_io5.py's
 QCPU = 'Haswell,-pcid,-hle,-rtm,-invpcid,-tsc-deadline,-erms,-mca,-mce,+sha-ni,+adx,+clflushopt,+clwb,+smep,+umip'   # qcmp-20261103-01's like-for-like model
-
-
-def foreign(me):
-    """Foreign VM processes (`vms.sh`): not `me` and not one of its children."""
-    found = set()
-    for line in subprocess.run(['sh', HERE / 'vms.sh'], capture_output=True, text=True).stdout.splitlines():
-        pid, ppid, command = (line.split(None, 2) + [''])[:3]
-        if int(pid) != me and int(ppid) != me: found.add(f'{pid} {command.strip()[:160]}')
-    return found
 
 
 def fp_traps(stderr):
@@ -140,15 +131,9 @@ def main():
         cmd = [a.qemu, '-nodefaults', '-machine', f'{QMACHINE},hpet=off,i8042=off,vmport=off', '-accel', f"tcg,thread={emu.split('-')[1]}",
                '-cpu', 'max' if emu.endswith('-max') else QCPU, '-m', str(a.ram), '-smp', n, '-kernel', a.kernel, '-initrd', a.initrd, '-append', cmdline,
                '-display', 'none', '-monitor', 'none', '-serial', f'file:{serial}', '-no-reboot']
-    t0 = time.monotonic()
-    if vm:
-        vm.start(); p = vm.proc; cmd = [str(c) for c in p.args]; stderr_path = pathlib.Path(f'{out}/{name}/stderr.log')
-    else:
-        stderr_path = pathlib.Path(f'{out}/{name}.stderr')
-        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=open(f'{out}/{name}.stdout', 'w'), stderr=open(stderr_path, 'w'))
     # Trailing spaces distinguish START/START2; timestamps are read ends, not pre-process-query times.
-    M = {k: None for k in ('START ', 'END ', 'START2 ', 'END2 ')}; text = ''; others = set(); last = 0.0; seen = [[], []]
-    bounds = {}; phase_bounds = [[], []]; previous_read_start = t0
+    M = {k: None for k in ('START ', 'END ', 'START2 ', 'END2 ')}; text = ''; seen = [[], []]
+    bounds = {}; phase_bounds = [[], []]; previous_read_start = None
     # Profile runs (--perf-log, --sample-us): each NATEMU-BENCH line's arrival on the timing log's and the samples' clock
     # (CLOCK_UPTIME_RAW ns), which cut them into phases.
     stamps = open(f'{out}/{name}.markers.tsv', 'w') if a.perf_log else None; stamped = 0
@@ -156,6 +141,7 @@ def main():
     def read_serial():
         nonlocal text, previous_read_start, stamped
         before = time.monotonic()
+        if previous_read_start is None: previous_read_start = t0
         try:
             with open(serial, errors='replace') as f: data = f.read()
         except FileNotFoundError:
@@ -177,20 +163,15 @@ def main():
             added = text.count('NATEMU-BENCH-' + tag) - len(seen[i])
             seen[i] += [after] * added; phase_bounds[i] += [bracket] * added
 
-    while time.monotonic() - t0 < cap and p.poll() is None:
-        time.sleep(0.05)
-        now = time.monotonic()
-        if now - last >= 0.5:
-            others |= foreign(p.pid); last = now
-        read_serial()
-    capped = p.poll() is None      # the cap is on the whole boot (both runs), not on one run
-    capped_at = time.monotonic()
-    if capped:
-        if vm: vm.stop()
-        else:
-            p.send_signal(signal.SIGINT)
-            try: p.wait(10)
-            except subprocess.TimeoutExpired: p.kill(); p.wait()
+    t0 = None
+
+    def tick(now, start):
+        nonlocal t0
+        t0 = start; read_serial()
+        return False
+    b = time_boot(vm or cmd, out, name, cap, tick)
+    t0, p, cmd, others, stderr_path = b.t0, b.process, b.cmd, b.others, b.stderr_path
+    capped, capped_at = b.capped, b.ended      # the cap is on the whole boot (both runs), not on one run
     read_serial()   # the process can append its last markers just before exiting
     total = time.monotonic() - t0
     if stamps: stamps.close()
@@ -220,7 +201,7 @@ def main():
                timing=dict(clock='monotonic', marker_time='read_end', markers={k.strip(): v for k, v in bounds.items()},
                            phases=phase_bounds[0], phases2=phase_bounds[1]),
                total_s=round(total, 3), cpus=re.findall(r'cpus=(\d+)', text)[:1], contended=sorted(others), rc=p.returncode,
-               cmd=[str(c) for c in cmd], stderr=stderr_path.read_text()[-300:])
+               cmd=cmd, stderr=stderr_path.read_text()[-300:])
     if a.sample_us: rec['sample_us'] = a.sample_us
     rec['fp_traps'] = fp_traps(stderr_path.read_text())
     rec['system_counts'] = system_counts(stderr_path.read_text())
