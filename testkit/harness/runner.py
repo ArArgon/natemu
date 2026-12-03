@@ -40,9 +40,9 @@ from testkit import artifacts, launchfile, paths
 from testkit.family import Needs
 from testkit.harness import CaseResult, Requirement, SubResult
 
-# The signed binaries of the framework's natemu build, where runners that build natemu themselves (`builds = true`: l1,
-# l2, l2-iasl, boot-smoke) leave theirs: the worktree's target/. Those cases hold the worktree's build lock exclusively
-# and put the signed binaries back afterwards; every other case holds it shared.
+# The signed binaries of the framework's natemu build, also in the worktree's target/ for runners that look for natemu
+# there by default. Installing them holds the worktree's build lock exclusively; every running case holds it shared.
+# No case builds natemu itself: a runner takes the framework's build ({natemu_host}, {natemu_stub}, {natemu_runtime}).
 TARGET = Requirement('target', 'signed')
 LAYOUT = ('release/natemu-host', 'release/natemu', 'aarch64-unknown-none/release/natemu-runtime')
 
@@ -220,14 +220,12 @@ class Runner:
                        # this interpreter's folder too: a case written `env X=... python3 tools/run_x.py` and a runner's own `python3` children
                        # must not get an older system python3 (/usr/bin's 3.9 has no tomllib, which locked answers read)
                        PATH=f'{qbin}:{pathlib.Path(sys.executable).parent}:{env.get("PATH", "")}')
-            builder = spec.get('builds', False)
-            if not builder: env['CARGO_TARGET_DIR'] = str(n.entry)   # runners that find natemu in the target folder get this build
+            env['CARGO_TARGET_DIR'] = str(n.entry)   # runners that find natemu in the target folder get this build
             attempts = 2 if spec.get('rerun', it.suite.rerun) else 1
             notes, ok = [], False
             for k in range(attempts):
-                with build_lock(builder):
+                with build_lock(False):
                     ok, note = self.once(argv, env, o, rundir, it.case, k, spec, it, write_launch)
-                    if builder: install_signed(n)
                 notes.append(note)
                 if ok: break
             last = rundir / 'runner' / (it.case + ('.rerun' if k else '') + '.log')

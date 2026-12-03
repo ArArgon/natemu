@@ -55,13 +55,14 @@ others join that flush; which one that is depends on timing): a real SMP boot ru
 a head branch that left the last region for one above would fault, where with more regions it lands on the head again
 from an odd region).
 
-    tests/boot/run_boot_smoke.py --launch LAUNCH --out DIR [--vcpus 1 4] [--kernel BZIMAGE] [--initrd FILE]
-        [--timeout SECONDS] [--only i386]
+    tests/boot/run_boot_smoke.py --launch LAUNCH --out DIR [--stub STUB --runtime RUNTIME] [--vcpus 1 4]
+        [--kernel BZIMAGE] [--initrd FILE] [--timeout SECONDS] [--only i386]
     tests/boot/run_boot_smoke.py --only startup --host HOST --launch LAUNCH --out DIR [--vcpus 2 4] [--regions N]
 
 The launch file (family.toml's `launch`: the engine, and for a case's variant its shadow pool, store regions and PCID
 settings) is the framework's rendered one; the script adds the kernel, initrd, command line, vCPUs and serial file of each
-boot. Writes DIR/smoke-N.serial, DIR/smoke.json; exit 1 on a failure."""
+boot. `--stub` and `--runtime` (the framework's build, `{natemu_stub}` and `{natemu_runtime}`) are used as they are;
+without them the script builds both in the worktree. Writes DIR/smoke-N.serial, DIR/smoke.json; exit 1 on a failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import testkit.results as tkr  # noqa: E402
 import argparse, json, os, pathlib, re, signal, subprocess, sys, time
@@ -332,6 +333,8 @@ def main():
     ap.add_argument('--timeout', type=float, default=120)
     ap.add_argument('--only', choices=['i386', 'startup'])
     ap.add_argument('--host', help='startup: the program driver (natemu-host)')
+    ap.add_argument('--stub', type=pathlib.Path, help='the signed `natemu` stub (default: built here, with --runtime)')
+    ap.add_argument('--runtime', type=pathlib.Path, help='the resident (default: built here, with --stub)')
     ap.add_argument('--regions', type=int, choices=(2, 3, 4), help="startup: each vCPU's code area a row of this many regions, "
                     'each taking REGION_CAP bytes; each boot must then also have placed code in a later region')
     a = ap.parse_args()
@@ -351,7 +354,8 @@ def main():
             print(f"{r['case']}: {'pass' if r['ok'] else 'FAIL ' + '; '.join(r['diffs'])} (run {r['run_s']} s, "
                   f"guest uptime {r['uptime_s']} s at the script, wall {r['wall_s']} s, APs {r['waiting'][1:]})", flush=True)
         sys.exit(0 if all(r['ok'] for r in results) else 1)
-    stub, runtime = build()
+    if bool(a.stub) != bool(a.runtime): ap.error('--stub and --runtime go together')
+    stub, runtime = (a.stub, a.runtime) if a.stub else build()
     results = []
     for n in (a.vcpus or [1, 4]) if not a.only else []:
         r = boot(stub, runtime, a, n)

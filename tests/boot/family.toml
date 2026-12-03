@@ -14,40 +14,31 @@ params = { timeout = 3600 }
 engine = { fexc = "{fexc}", runtime = "{natemu_runtime}" }
 
 [suite.cases."l1"]
-argv = ["tests/boot/run_l1.py", "--launch", "{launch}", "--out", "{out}"]
-needs = { exclusive = true, why = "builds natemu in the worktree" }
+argv = ["tests/boot/run_l1.py", "--host", "{natemu_host}", "--launch", "{launch}", "--out", "{out}"]
 smoke = true
-builds = true
 
 [suite.cases."l2"]
-argv = ["tests/boot/run_l2.py", "--launch", "{launch}", "--out", "{out}"]
-needs = { exclusive = true, why = "builds natemu in the worktree" }
+argv = ["tests/boot/run_l2.py", "--host", "{natemu_host}", "--launch", "{launch}", "--out", "{out}"]
 smoke = true
-builds = true
 
 [suite.cases."l2".launch]
 machine = { ram = "128M" }
 
 [suite.cases."l2-iasl"]
-argv = ["tests/boot/run_l2_iasl.py", "--launch", "{launch}", "--out", "{out}"]
-needs = { exclusive = true, why = "builds natemu in the worktree" }
+argv = ["tests/boot/run_l2_iasl.py", "--host", "{natemu_host}", "--launch", "{launch}", "--out", "{out}"]
 smoke = true
-builds = true
 
 [suite.cases."l2-iasl".launch]
 machine = { ram = "128M" }
 
 # M2 task 3b: a small static 32-bit program under the Debian kernel (tests/boot/i386_static.asm).
 [suite.cases."boot-i386"]
-argv = ["tests/boot/run_boot_smoke.py", "--only", "i386", "--launch", "{launch}", "--out", "{out}"]
-needs = { exclusive = true, why = "builds natemu in the worktree" }
-builds = true
+argv = ["tests/boot/run_boot_smoke.py", "--only", "i386", "--stub", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--launch", "{launch}", "--out", "{out}"]
 
 [suite.cases."boot-smoke"]
-argv = ["tests/boot/run_boot_smoke.py", "--launch", "{launch}", "--out", "{out}"]
+argv = ["tests/boot/run_boot_smoke.py", "--stub", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--launch", "{launch}", "--out", "{out}"]
 needs = { exclusive = true, why = "Ctrl-C must end the stub within 5 s; boots under a 120 s timeout" }
 smoke = true
-builds = true
 rerun = true
 
 # M2 Part 2's CPU start-up slice on Debian's kernel (run_boot_smoke.py `startup`): at 2 and 4 vCPUs, with the ACPI
