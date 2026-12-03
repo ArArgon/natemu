@@ -32,6 +32,26 @@ One line per page, sorted within its section, so that appends from parallel task
 
 ## Devices
 
+- `docs/m1-config-and-qcow2-design.md` — M1 config file, device placement, qcow2 design; built
+- `docs/research/investigations/INV-03-03.md` — Track03 machine, device placement, clocks, containment study
+- `docs/research/reviews/INV-03-03-findings.md` — review record of INV-03-03
+- `docs/research/reviews/INV-03-03-pre-execution.md` — pre-execution review record of INV-03-03
+- `docs/restructure/bochs-display-plan.md` — Bochs display plan; built
+- `docs/restructure/control-api-plan.md` — control API plan; built Nov 24
+- `docs/restructure/io-atomic-access-census.md` — Nov 8 source census of atomic guest accesses by I/O
+- `docs/restructure/io-benchmarks.md` — I/O benchmark record and per-request profiles
+- `docs/restructure/io-native-backends.md` — Nov 7 evaluation of native I/O backends
+- `docs/restructure/io-plan.md` — copy-first virtio plan and windowless copies; built
+- `docs/restructure/pci-handoff.md` — PCI branch handoff note; merged
+- `docs/restructure/pci-multibar-plan.md` — multi-BAR, multi-function PCI plan; built
+- `docs/restructure/pci-plan.md` — PCI bus plan; built
+- `docs/restructure/platform-devices-plan.md` — pvpanic, SMBIOS and PS/2 plan; built Nov 24
+- `docs/restructure/rust-vmm-assessment.md` — rust-vmm reuse assessment; dropped Nov 12
+- `docs/restructure/rust-vmm-reuse.md` — rust-vmm reuse notes; dropped Nov 12
+- `docs/restructure/slirp-usability-plan.md` — libslirp forwarding and usability plan; built
+- `docs/restructure/u7-io5.md` — U7 I/O5 task record
+- `docs/restructure/virtio-device-interface-plan.md` — virtio device interface plan; built
+
 ## Boot and UEFI
 
 ## Floating point
