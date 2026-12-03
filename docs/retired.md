@@ -16,6 +16,18 @@ One line per page, sorted within its section, so that appends from parallel task
 
 ## Interrupts and SMP
 
+- `docs/research/investigations/INV-01-32.md`: Track01 investigation, interrupts/SMP
+- `docs/research/investigations/INV-01-34.md`: Track01 investigation, interrupts/SMP
+- `docs/research/reviews/INV-01-32-findings.md`: Track01 review record
+- `docs/research/reviews/INV-01-32-pre-execution.md`: Track01 review record
+- `docs/research/reviews/INV-01-34-findings.md`: Track01 review record
+- `docs/research/reviews/INV-01-34-pre-execution.md`: Track01 review record
+- `docs/restructure/capacity.md`: 64-vCPU and 34 GiB capacity increment record
+- `docs/restructure/correctness-x86-litmus.md`: kernel x86 selftests and x86-TSO litmus campaign, Nov 6
+- `docs/restructure/initsipi-resident.md`: INIT/SIPI in the resident, built Nov 22
+- `docs/restructure/slice3-contract.md`: slice 3 contract: four vCPUs on the general path
+- `docs/restructure/u6-locks.md`: U6 record: guest-locks at 4 vCPUs
+
 ## Interpreter
 
 ## Devices

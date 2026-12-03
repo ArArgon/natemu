@@ -1,0 +1,1 @@
+- Installer boot at 4 vCPUs shows a small unexplained cost after the 64-vCPU/34 GiB capacity change (paired median +0.06 s on a ~4.5 s boot, M-series, November 7); profile it (from `docs/restructure/capacity.md`, retired).
