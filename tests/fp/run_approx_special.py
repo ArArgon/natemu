@@ -4,7 +4,7 @@ bits written here (no reference machine). One natemu `run-program` per instructi
 source and destination, `FORM-same`); each input is a case in
 OUT/results.json.
 
-    run_approx_special.py --host H --runtime R --fexc F --out OUT
+    run_approx_special.py --launch L --host H --runtime R --fexc F --out OUT
 
 The SDM (RCPPS, RSQRTPS): a 0.0 source gives infinity of its sign; a denormal source is treated as 0.0; RSQRT of a
 negative value (not -0.0) gives the floating-point indefinite (0xffc00000); an SNaN source gives the quieted NaN, a
@@ -127,7 +127,7 @@ def run(args, form, kind, table, work: pathlib.Path) -> list[dict]:
     p, lanes = program(form, table)
     work.mkdir(parents=True, exist_ok=True)
     (work / 'program.txt').write_text(v1.description(p))
-    r = subprocess.run([args.host, args.runtime, 'run-program', args.fexc, work / 'program.txt', work, *v1.CODE_SHAPE],
+    r = subprocess.run([*v1.host_words(args.host, args.launch, args.runtime), 'run-program', args.fexc, work / 'program.txt', work, *v1.CODE_SHAPE],
                        capture_output=True, text=True)
     want = dict(table)
     if r.returncode != 0:
@@ -169,7 +169,7 @@ def self_check() -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    for n in ('host', 'runtime', 'fexc', 'out'): ap.add_argument('--' + n, type=pathlib.Path)
+    for n in ('host', 'runtime', 'fexc', 'out', 'launch'): ap.add_argument('--' + n, type=pathlib.Path)
     ap.add_argument('--self-check', action='store_true')
     a = ap.parse_args()
     self_check()

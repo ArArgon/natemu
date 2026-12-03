@@ -53,10 +53,10 @@ harness = "runner"
 needs = { cores = 1 }
 
 [suite.cases.approx-special-accurate]
-argv = ["tests/fp/run_approx_special.py", "--host", "{natemu_host}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}", "--out", "{out}"]
-env = { NATEMU_FP = "accurate" }
+argv = ["tests/fp/run_approx_special.py", "--launch", "{launch}", "--host", "{natemu_host}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}", "--out", "{out}"]
+launch = { engine.fp = "accurate" }
 smoke = true
 
 [suite.cases.approx-special-fast]
-argv = ["tests/fp/run_approx_special.py", "--host", "{natemu_host}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}", "--out", "{out}"]
-env = { NATEMU_FP = "fast" }
+argv = ["tests/fp/run_approx_special.py", "--launch", "{launch}", "--host", "{natemu_host}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}", "--out", "{out}"]
+launch = { engine.fp = "fast" }
