@@ -112,19 +112,10 @@ Iterate quickly and run heavy tests rarely, without giving up the gate:
 
 ## Machines and resources
 
-The queue keeps VMs from overlapping on one Mac; it does not stop other work from slowing them. A gate whose Mac is
-also building or running other tests takes about twice as long, and its heaviest units land on efficiency cores.
-
-- **One heavy run per Mac.** While a gate, stress or benchmark run is going on a Mac, nothing else builds or runs tests
-  there: no cargo builds, no narrow runs, no other agent's worktree. Do that work on another Mac, or after.
-- **Use every Mac you have.** A gate can be split by family across Macs at the same commit and the verdicts combined
-  (each Mac runs `tools/natemu-test run --gate` restricted to its families; the AFP variants go to a Mac with AFP, see
-  `--complete` and `--with-run` above). Benchmarks never combine Macs. Which Macs exist is each machine's own
-  configuration, not the repository's.
-- **Disk before fan-out.** Every worktree builds its own `target/` (several GB) and the framework caches inputs and
-  builds (`~/Library/Caches/natemu`, capped). Check free space before starting parallel worktrees, run at most as many
-  build-heavy ones as the space allows, and delete a worktree's `target/` (or the worktree) once its work is merged.
-  A Mac low on space: `NATEMU_TEST_CACHE_CAP=10G tools/natemu-test gc`.
+- **Spread large runs across Macs.** A gate can be split by family across Macs at one commit and the verdicts
+  combined (AFP variants on a Mac with AFP, see `--complete` and `--with-run` above). Benchmarks never combine Macs.
+- **Check disk before starting parallel worktrees.** Each builds its own `target/` (several GB); delete it once the work
+  is merged. A Mac low on space: `NATEMU_TEST_CACHE_CAP=10G tools/natemu-test gc`.
 
 ## What a result means
 
