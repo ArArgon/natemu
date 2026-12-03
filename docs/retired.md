@@ -174,6 +174,31 @@ One line per page, sorted within its section, so that appends from parallel task
 - `docs/restructure/m2-fast-x87-findings.md`: M2 fast-mode x87 findings.
 
 ## Development
+- `docs/research/README.md` — research workflow; what still applies is in dev/workflow.md
+- `docs/research/notes/2026-11-test-migration-findings.md` — migration findings: reference errors now in dev/workflow.md, open bugs in work/test-migration-findings.md
+- `docs/research/notes/cpu-ram-kernel-suite-review.md` — CPU/RAM kernel suite setup review; suites are framework campaigns
+- `docs/research/notes/cpu-ram-test-suites.md` — CPU/RAM suite candidates; the chosen ones are campaigns
+- `docs/research/reviews/INV-03-01-i4v-coverage.md` — I4-V contract-to-test matrix of October 26
+- `docs/research/templates/critique.md` — INV review template; no current procedure uses it
+- `docs/research/templates/investigation.md` — INV template; no current procedure uses it
+- `docs/restructure/README.md` — index of the restructure pages; replaced by docs/README.md
+- `docs/restructure/commit-map-2026-11-05.txt` — commit map of a finished migration
+- `docs/restructure/commit-map-2026-11-22.txt` — commit map of a finished migration
+- `docs/restructure/commit-map-boot-interp-2026-11-22.txt` — commit map of a finished migration
+- `docs/restructure/correctness-cpython-string.md` — CPython and string campaign record; done
+- `docs/restructure/correctness-public-kernel.md` — public kernel campaign record; done
+- `docs/restructure/correctness-stress.md` — stress campaign record; done
+- `docs/restructure/el0-sampler-findings.md` — November 24 profile round; superseded by perf findings
+- `docs/restructure/gate-rehearsal.md` — gate rehearsal record of a finished migration
+- `docs/restructure/ladder-u1.md` — U1 merge ladder record
+- `docs/restructure/smoke-u4.md` — U4 smoke run record
+- `docs/restructure/stress-u4.md` — U4 stress run record
+- `docs/restructure/u1-tests-removed.md` — U1 record of removed tests
+- `docs/restructure/u7-flakes2.md` — U7 flake record
+- `docs/superpowers/plans/2026-11-17-test-framework.md` — test framework build plan; built
+- `docs/superpowers/plans/2026-11-18-campaign-onboarding.md` — campaign onboarding plan; done
+- `docs/superpowers/plans/2026-11-18-full-migration.md` — migration of every test to the framework; done
+- `docs/superpowers/specs/2026-11-17-test-framework-design.md` — test framework design; built
 
 ## Guide
 

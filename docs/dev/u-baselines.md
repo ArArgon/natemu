@@ -1,6 +1,6 @@
 # U5 baselines of `main` and the S2 to S3b attribution
 
-Part of [kde-desktop-plan.md](kde-desktop-plan.md) U5 (the loop's baseline) and U0 finding 3 (the staging costs of
+Part of [kde-desktop-plan.md](../restructure/kde-desktop-plan.md) U5 (the loop's baseline) and U0 finding 3 (the staging costs of
 S1-S3b, compared from stored runs first). All numbers are from `tools/natemu-test` cases on the Mac mini M4
 (machine id `432FA525-…`), November 27-30, 2026. Nothing here mixes machines.
 

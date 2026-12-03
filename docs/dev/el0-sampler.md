@@ -9,13 +9,13 @@ stays a measurement build, is the owner's decision (section 6); chunks 0-2 are t
 
 Translated code is now most of natemu's busy time on compile-heavy work: 305 of 418 busy vCPU-s in the i386
 `make -j4`, 26.6 of 62.9 s in the i386 configure, 22.7 of 59.5 s in the 64-bit configure (bench case
-`io5-solo32-profile`, M4; the [pfchain](m2-pfchain-findings.md) and [pic32](m2-pic32-findings.md) findings). Nothing
-measures where that time goes. The [guest-code review](guest-code-review-20261114.md) ranked candidates from a November 5
+`io5-solo32-profile`, M4; the [pfchain](../restructure/m2-pfchain-findings.md) and [pic32](../restructure/m2-pic32-findings.md) findings). Nothing
+measures where that time goes. The [guest-code review](../restructure/guest-code-review-20261114.md) ranked candidates from a November 5
 sample of the bench `build` (scratch scripts kept in `natemu-raw`: an experiment), and the code has changed since:
 
 | Since the review | What it changed |
 | --- | --- |
-| Dispatcher tables as data ([layout page](translated-code-layout.md) section 2) | a computed exit is a slot that loads and compares; returns about 9 ns dearer than a linked jump (that page) |
+| Dispatcher tables as data ([layout page](../restructure/translated-code-layout.md) section 2) | a computed exit is a slot that loads and compares; returns about 9 ns dearer than a linked jump (that page) |
 | Extended blocks (`--ext-conds 4`), hot/cold layout | fewer block boundaries; dense hot copies |
 | One stack check per run of stores at an aligned base (`--push-run`) | the review's "aligned-stack split-check guard", built (any aligned base x2 and up) |
 | Narrow compares (`--narrow-cmp`) | fewer flag words on 8/16-bit compares |
@@ -72,7 +72,7 @@ x0/d0 first, as `interrupted` already does. (The spurious-INTID path has the sam
 same change, with a case.) A pending doorbell is not swallowed: each INTID is acknowledged on its own, and a pending
 doorbell is taken at the `eret`. Only the sample bell samples; other IRQs are handled as today and are not sampled.
 Cost per sample: the IRQ entry, two ICC accesses that trap under HVF's GIC (about 1.2 us each,
-[io-benchmarks](io-benchmarks.md)) and the record: about 3 us (estimate), measured by chunk 0's overhead case.
+[io-benchmarks](../restructure/io-benchmarks.md)) and the record: about 3 us (estimate), measured by chunk 0's overhead case.
 
 **Halted vCPUs are sampled by the host.** A bell would end a halt before `park` sees it (the poll spin in `lapic::wait`
 returns on any pending IRQ, `wfi` ends on it, and `park` then changes its halt-poll input). So the host does not ring a
@@ -90,7 +90,7 @@ lands between that store and the `eret` (about 50 loads) is placed at EL0 on the
 nanoseconds, stated in the findings. Rings that merge on the edge-triggered SPI are lost; the host counts its rings and
 the report compares them with the samples. (Since built differently: the bell arrives 1.5-2 us after its ring, so a ring
 before the last resume is classed among the resident's last 16 stretches of generated code, and one in an earlier stretch
-is EL0 with no place; [the findings' ring-time fix](el0-sampler-findings.md#the-ring-time-fix-november-24).)
+is EL0 with no place; [the findings' ring-time fix](../restructure/el0-sampler-findings.md#the-ring-time-fix-november-24).)
 
 **A ring of samples, drained by the host.** Each sample is a 32-byte record: CNTVCT; kind (EL0, resident or host, halted);
 for EL0 the code-area PC and, when it is in a block, the block's RIP, source frame and code context, the native offset in
@@ -290,7 +290,7 @@ the normal build with sampling off against the parent, three alternating rounds,
 | Measured | Then |
 | --- | --- |
 | Slot plus its landing words 8% or more of EL0 samples on `build` or a `make` step, and each site's main target taking 60% or more of indirect `jmp`/`call` executions (execution-weighted top-1 share, per address space and by code with targets relative to the site) | design an inline cache per site |
-| Returns 5% or more of EL0 samples, and the depth-16 return model hits 90% or more | design return prediction; first find the record of the earlier return-pairing experiment that lost time on 64-bit code (the [task 4 findings](m2-task4-findings.md) point to "the translated-code experiments", the November 15-19 series, whose [page](translated-code-layout.md) does not record it) |
+| Returns 5% or more of EL0 samples, and the depth-16 return model hits 90% or more | design return prediction; first find the record of the earlier return-pairing experiment that lost time on 64-bit code (the [task 4 findings](../restructure/m2-task4-findings.md) point to "the translated-code experiments", the November 15-19 series, whose [page](../restructure/translated-code-layout.md) does not record it) |
 | FEX's own body 60% or more of the hot blocks' samples | a FEX code-quality track goes to the owner, with the guest bucket against the real-x86 reference case's step times beside it |
 | Split checks and probes 3% or more | look at which stores keep their own check (bases `--push-run`'s dataflow cannot show aligned) |
 | REP string bodies 3% or more | bulk `rep movs` inside a page (the chunk 26 pattern) |

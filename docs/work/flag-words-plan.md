@@ -1,7 +1,7 @@
 # Fewer flag words at unit exits (plan)
 
 Status: plan, revision 2, November 23, 2026, on `m2-sampler`. Design only: nothing is built or run for it. It is the "flag
-words" row of the [EL0 sampler findings](el0-sampler-findings.md) (section 7, line 196: build, `zstd` first), under the
+words" row of the [EL0 sampler findings](../restructure/el0-sampler-findings.md) (section 7, line 196: build, `zstd` first), under the
 owner's decisions there (lines 204-210): correctness first, pooled measurement at the end, a kill-test and its own tests
 per fix. Revision 1 (5fef92a4) was reviewed: version 0 sound with two conditions, version 1 not buildable from it. This
 revision takes the conditions in (section 4: B1, B2), defers version 1 (section 5), adds the sample weighting (section 8)
@@ -44,7 +44,7 @@ rewrites every flag. Both taken edges leave the loop (section 8).
 
 **FEX's flag elimination** (`third_party/FEX/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp`
 at the pin 13a1bfcf, `tools/fexc/build.sh:14`): a backward liveness over the unit's IR blocks, iterated to a fixed point
-(Run, 703-776), so an extended unit (`--ext-conds 4`, [layout page](translated-code-layout.md) section 3;
+(Run, 703-776), so an extended unit (`--ext-conds 4`, [layout page](../restructure/translated-code-layout.md) section 3;
 `Frontend.cpp:1186-1198`) is one scope already. A block ending in an ExitFunction starts with every flag live
 (ProcessBlock, 529-548): no liveness crosses a unit exit. StorePF, StoreAF and CarryInvert are removable writes (292-296,
 321-322); InvalidateFlags (AND's AF, MUL's PF and AF) is a killing write (406-450). FEX also keeps PF and AF raw (PF's
@@ -52,7 +52,7 @@ register holds the result, AF's the operands' XOR; read lazily, `OpcodeDispatche
 one bit where a writer stores 0 or 1 (OptimizeParity, 638-701) and folds a compare into `cbz` when no flag outlives the
 branch (FoldBranch, 480-525, 777-797). Nothing drops PF or AF, and nothing at the pinned upstream base crosses an exit.
 
-**What slice 1 changes there** ([slice-1 contract](slice1-contract.md) lines 19-20, 49, 55-58): every fault point reads
+**What slice 1 changes there** ([slice-1 contract](../restructure/slice1-contract.md) lines 19-20, 49, 55-58): every fault point reads
 all six flags at its instruction's start (Classify 347-350; 555-566; `FaultPoint`: a guest memory access, a divide or a
 check, `tools/fexc/shim/fexc_precision.h:21-34, 52-62`); guest memory ops are never removed (454); an instruction whose
 NZCV write precedes one of its own fault points saves its incoming NZCV in x25 (716-735, `fexc_precision.h:63-66`).

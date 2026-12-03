@@ -43,11 +43,11 @@ Three controls failed together:
   source inspection. Uneven investigation was never evidence of inferiority.
 
 The recorded sequence locates the recurrence on September 20, after the framing
-correction. In [INV-03-02](../research/investigations/INV-03-02.md), claim29 kept
+correction. In [INV-03-02](../../research/investigations/INV-03-02.md), claim29 kept
 all three candidates and selected a FEX pilot to gather information; claim35
 reached static preparation without a C++ build or native result. Claim46 then
 selected the TCG/QEMU combination as a provisional planning policy. The
-[Return35 review](../research/reviews/INV-03-02-findings.md#return-35--claim46-component-choice-decision-review)
+[Return35 review](../../research/reviews/INV-03-02-findings.md#return-35--claim46-component-choice-decision-review)
 explicitly identified the circular selection rationale. Qualifying the language
 made the policy's limits clearer, but did not complete the comparative work.
 Subsequent helper and numerical investigations deepened that selected combination.

@@ -147,8 +147,8 @@ actual progress and remaining limits; do not manufacture completion or expand
 the assignment into an open-ended study. These steps overlap and are not
 project-wide approval gates.
 
-For the mechanism being changed, use the [contract inventory](restructure/contracts.md),
-the [current program inventory](restructure/programs.md) and prior failures to
+For the mechanism being changed, use the [contract inventory](work/contracts.md),
+the [current program inventory](work/programs.md) and prior failures to
 locate useful checks. Existing tests are candidate evidence,
 not automatically correct or applicable. Establish expectations from the relevant
 architectural requirements and explicit design decisions; keep, correct or replace

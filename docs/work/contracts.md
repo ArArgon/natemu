@@ -9,25 +9,25 @@ requirements. The current plan governs verification and migration without an
 upfront whole-suite audit.
 
 Later change (S3a2, October 27, 2026): the I1–I3, address and stack cells, their host drivers and their I3-only tools
-are deleted; [slice3-contract.md](slice3-contract.md#s3a2-covering-and-deleting-the-i1i3-address-and-stack-paths) maps
+are deleted; [slice3-contract.md](../restructure/slice3-contract.md#s3a2-covering-and-deleting-the-i1i3-address-and-stack-paths) maps
 each of their checks to a general-path check or a retirement reason. References below stay as of `5683d76`.
 
 Later change (S3i, October 28, 2026): every runner, checker, worker, producer and fixture named below
 (`run_i1.py`, `run_i4v.py`, `run_i4v_qemu.py`, `check_i*.py`, `i4v_*.py`, the workers, `tools/i4v_producer`,
 `tools/i4v_qemu`, `fixtures/i1`, `fixtures/i4v`) and the runtime/abi regression families are deleted; none of them can
 be run. The four independent models moved to `tools/models/` (`ordering_model.py`, `coherence_model.py`,
-`pae_model.py`, `modes_model.py`). [slice3-contract.md](slice3-contract.md) §3, its S3a2 and S3h tables and §5 map
+`pae_model.py`, `modes_model.py`). [slice3-contract.md](../restructure/slice3-contract.md) §3, its S3a2 and S3h tables and §5 map
 each old check to a general-path check, a retirement reason (32-bit and paging-off families: owner decision 3,
 deferred to the boot phase) or a boot-phase item. References below stay as of `5683d76`.
 
 Later change (boot-features, October 30, 2026): the rows of the table below were brought up to `819343d` (I5a-I10, K1/K2, M1/M3,
-L1-L4, X1-X4, S4, P3 and the guest-state page move G1; [the plan's Built notes](boot-features-plan.md)). The contract bodies in §1
+L1-L4, X1-X4, S4, P3 and the guest-state page move G1; [the plan's Built notes](../restructure/boot-features-plan.md)). The contract bodies in §1
 still read as of `5683d76`.
 
 ### General-path check per contract (S3i2, October 28, 2026)
 
 Every contract below has a general-path check, a retirement reason or a boot-phase handoff item
-([boot handoff](boot-handoff.md) lists the items). Sources: [slice-3 contract](slice3-contract.md) §3 table, its S3a2
+([boot handoff](../restructure/boot-handoff.md) lists the items). Sources: [slice-3 contract](../restructure/slice3-contract.md) §3 table, its S3a2
 and S3h tables and §5 owner decisions 1–3 (D1 segmentation/A20/resolver, D2 tearing across 16 bytes, D3 all 32-bit and
 paging-off support), and the slice-1/2 contracts. Runners (all under `tools/`, each `--fexc FEXC --out DIR`):
 **fixtures/seed** `run_slice1_vm.py` (64 fixtures and 44 seed-4242 programs vs QEMU, block sizes default and 1);
@@ -514,7 +514,7 @@ address. Page-walk addresses are not masked.
 
 **69. Mapped device memory is a page class of its own: read and written natively where its region decodes, refused
 with a typed stop where it cannot be, and never reachable at a base it has left.**
-([mapped-device-memory-plan.md](mapped-device-memory-plan.md); added November 24, 2026, numbered after contract 68.)
+([mapped-device-memory-plan.md](../restructure/mapped-device-memory-plan.md); added November 24, 2026, numbered after contract 68.)
 - The class: a page that is not RAM, not this vCPU's xAPIC page (which decodes first) and not ROM, inside an enabled
   region of the region table (`cache::MappedRegions`, at most 8 regions, 256 MiB together, fixed at launch: only bases
   and enables change). Overlapping regions: the lowest-numbered entry wins. A region overlapping an emulated BAR (a

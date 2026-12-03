@@ -5,11 +5,11 @@ September 20; author `/root/memory`, independent reviewer `/root`.
 The first reviewed native handoff matrix stopped before its first boot readback.
 The probe compared HVF's returned PC to the HVC instruction address. It received
 `0x4000006c`, the next instruction, while requiring `0x40000068`. No handoff epoch
-ran. [INV-03-04 claim 21](../research/investigations/INV-03-04.md) and its findings
+ran. [INV-03-04 claim 21](../../research/investigations/INV-03-04.md) and its findings
 review own the raw result and limits.
 
 This was a missed existing premise, not a new platform discovery. Frozen
-[host.c](../../experiments/track01/source/host.c) at line 304 explicitly documents
+[host.c](../../../experiments/track01/source/host.c) at line 304 explicitly documents
 that Hypervisor.framework reports the return PC after HVC and validates the
 instruction at PC minus four. The author reused the setup idioms without carrying
 that adjacent checkpoint convention into the new fixture. Independent review

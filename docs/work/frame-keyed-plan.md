@@ -148,7 +148,7 @@ bits for a user address below 2^47), `VALID` is bit 35, and the frame is a 4 KiB
   4096. The table is backed in the lookup area and written by the resident at EL1. The leaf table is shared by both
   shadow spaces, so supervisor code can read it too; it never reads it. What user code can read is the frame numbers of
   its own address space's user code pages. This is a documented deviation of the same class as the readable L1 tables
-  (section 2 of [translated-code-layout](translated-code-layout.md)). To hide the frame numbers, store `frame ^ k`, with
+  (section 2 of [translated-code-layout](../restructure/translated-code-layout.md)). To hide the frame numbers, store `frame ^ k`, with
   `k` a per-VM constant, in both the table and the guard.
 
 ### 2.4 The guarded entry (step 2)
@@ -250,7 +250,7 @@ that address" (pic-plan section 4).
 ## 5. Risks
 
 - **The guard's cost on every cross-page transfer and every L1 hit into user code (step 2).** guest-luajit-interp is
-  the case that rejected per-site branches before ([indirect-cache plan](indirect-cache-plan.md)). Fallback: L1 entries
+  the case that rejected per-site branches before ([indirect-cache plan](../restructure/indirect-cache-plan.md)). Fallback: L1 entries
   keep the unguarded full entry and stay emptied at CR3 loads; only links go through the guard. Second fallback, which
   the review suggested: entry poisoning, where a CR3 load patches one entry word per target instead of each inbound link.
 - **INVLPG and #PF cost in step 1b.** The page filter makes most #PFs (data pages) cost one bit test. A hit scans the L1
