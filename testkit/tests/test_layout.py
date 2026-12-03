@@ -168,7 +168,6 @@ ALLOWANCE = {
     'tests/boot/run_l2_iasl.py': 'M12',
     'tests/boot/run_ovmf.py': 'M12',
     'tests/faults/run_slice2_probes.py': 'M10',
-    'tests/interp/run_interp_natemu.py': 'M17',
     'tests/io/run_fio_admission.py': 'M5, M15',
     'tests/io/run_io5.py': 'M5, M15',
     'tests/io/run_io_coverage.py': 'M5, M15',

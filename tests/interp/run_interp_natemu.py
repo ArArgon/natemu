@@ -33,6 +33,8 @@ import tempfile
 
 import interp_cases as G
 import interp_rig as R
+from testkit.launch import sets
+from testkit.launchfile import LaunchFile
 
 num = R.num
 GPR16 = 16
@@ -78,13 +80,15 @@ def judge(case: dict, natemu: dict, locked: dict) -> list:
     return diffs
 
 
-def run(host, runtime, fexc, text: str, work: pathlib.Path, ram: int | None = None, extra=()) -> dict:
+def run(host, launch, text: str, work: pathlib.Path, ram: int | None = None, extra=()) -> dict:
     """One machine description through the program driver (`ram`: its guest RAM, else the driver's default; `extra`: more
     driver options): its one state object (`machine` among it), or a failure."""
     work.mkdir(parents=True, exist_ok=True)
     (work / 'program.txt').write_text(text)
-    r = subprocess.run([str(host), str(runtime), 'run-program', str(fexc), str(work / 'program.txt'), str(work),
-                        *(['--ram', hex(ram)] if ram else []), *extra], capture_output=True, text=True, timeout=300)
+    lf = LaunchFile.load(launch)
+    r = subprocess.run([str(host), '--config', str(launch), *sets({'machine.ram': hex(ram)} if ram else {}), str(lf.get('engine.runtime')),
+                        'run-program', str(lf.get('engine.fexc')), str(work / 'program.txt'), str(work), *extra],
+                       capture_output=True, text=True, timeout=300)
     (work / 'stderr.txt').write_text(r.stderr)
     try: out = json.loads(r.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError): return {'stop': 'driver', 'reason': f'exit {r.returncode}: {r.stderr.strip()[-600:]}'}
@@ -470,8 +474,7 @@ def reached(out: dict, want: dict, got, reason: str) -> list:
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--host', required=True)
-    ap.add_argument('--runtime', required=True)
-    ap.add_argument('--fexc', required=True)
+    ap.add_argument('--launch', required=True, type=pathlib.Path, help="the case's launch file (engine.runtime and engine.fexc name the runtime and FEXC)")
     ap.add_argument('--out', required=True, type=pathlib.Path)
     ap.add_argument('--selftest', action='store_true', help='the machine descriptions with their expected fields only')
     ap.add_argument('--faults', action='store_true', help='the fault and transition cases against the models')
@@ -487,10 +490,10 @@ def main(argv=None):
     common = doc['common']
     results = []
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, a.jobs))
-    go = lambda name, case: run(a.host, a.runtime, a.fexc, description(case, common), a.out / 'work' / name, case.get('ram'))
+    go = lambda name, case: run(a.host, a.launch, description(case, common), a.out / 'work' / name, case.get('ram'))
     if a.litmus:
         import interp_litmus
-        results, report = interp_litmus.run_cells(lambda text, work, extra: run(a.host, a.runtime, a.fexc, text, work, extra=extra),
+        results, report = interp_litmus.run_cells(lambda text, work, extra: run(a.host, a.launch, text, work, extra=extra),
                                                   a.out / 'work', a.k, a.runs, a.patterns)
         (a.out / 'litmus.json').write_text(json.dumps({'k': a.k, 'runs': a.runs, 'report': report}, indent=1) + '\n')
     elif a.faults:
@@ -514,7 +517,7 @@ def main(argv=None):
                       if k >= len(gpr) or num(gpr[k]) != v]
             results.append({'name': name, 'outcome': 'fail' if diffs else 'match', 'diffs': diffs})
         for name, text, want in two_cpu_selftests():
-            out = run(a.host, a.runtime, a.fexc, text, a.out / 'work' / name)
+            out = run(a.host, a.launch, text, a.out / 'work' / name)
             cpus = out.get('cpus') or [out]
             diffs = [] if len(cpus) == len(want) else [f'{len(cpus)} CPUs reported: {out.get("stop")}: {out.get("reason")}']
             for k, (o, w) in enumerate(zip(cpus, want)):

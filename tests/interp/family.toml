@@ -13,6 +13,10 @@ kind = "judged"
 harness = "runner"
 params = { timeout = 1800 }
 
+[suite.launch]
+machine = { ram = "2G" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}" }
+
 # Every case's QEMU and KVM answers are locked and agree on every field both answer; the empty cases read back their
 # starting state; every case stops where it means to. Seeding: TESTKIT_SEED_ANSWERS=1 NATEMU_X86_HOST=user@host, twice,
 # then `natemu-test lock tests/interp --from-run RUN1 RUN2`.
@@ -24,8 +28,7 @@ smoke = true
 # with the fields each must leave: in 64-bit mode (translated code: a landing stop, the first-instruction stop, the
 # `machine` fields) and in the interpreted modes (the interpreter's memory, fetch and typed stops; run_interp_natemu.py).
 [suite.cases."natemu-machine"]
-argv = ["tests/interp/run_interp_natemu.py", "--selftest", "--jobs", "4", "--host", "{natemu_host}", "--runtime",
-        "{natemu_runtime}", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/interp/run_interp_natemu.py", "--selftest", "--jobs", "4", "--host", "{natemu_host}", "--launch", "{launch}", "--out", "{out}"]
 needs = { cores = 4 }
 smoke = true
 
@@ -33,14 +36,12 @@ smoke = true
 # and MOV Sreg in R, P16, P32 and C32 (the typed stop and record it gives with nothing committed, or the state it
 # reaches), and modes_model's programs (where the model ends them: a fault, the paging-without-long-mode stop, the end).
 [suite.cases."natemu-faults"]
-argv = ["tests/interp/run_interp_natemu.py", "--faults", "--jobs", "4", "--host", "{natemu_host}", "--runtime",
-        "{natemu_runtime}", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/interp/run_interp_natemu.py", "--faults", "--jobs", "4", "--host", "{natemu_host}", "--launch", "{launch}", "--out", "{out}"]
 needs = { cores = 4 }
 
 # The corpus in natemu's interpreter: every case against its locked answers.
 [suite.cases."natemu"]
-argv = ["tests/interp/run_interp_natemu.py", "--jobs", "4", "--host", "{natemu_host}", "--runtime", "{natemu_runtime}",
-        "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/interp/run_interp_natemu.py", "--jobs", "4", "--host", "{natemu_host}", "--launch", "{launch}", "--out", "{out}"]
 needs = { cores = 4 }
 
 # x86 ordering between an interpreting vCPU and a translated one (interp_litmus.py): message passing both ways, store
@@ -49,5 +50,5 @@ needs = { cores = 4 }
 # outcomes seen (the control: B landed between A's two accesses). Performance cores: an M1's efficiency cores lack TSO.
 [suite.cases."natemu-litmus"]
 argv = ["tests/interp/run_interp_natemu.py", "--litmus", "--k", "25000", "--runs", "4", "--host", "{natemu_host}",
-        "--runtime", "{natemu_runtime}", "--fexc", "{fexc}", "--out", "{out}"]
+        "--launch", "{launch}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
