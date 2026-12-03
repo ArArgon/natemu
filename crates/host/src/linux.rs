@@ -585,7 +585,7 @@ pub struct Boot {
     /// device memory, the EDID's preferred mode `width` x `height` ([`crate::display::Spec::check`] refuses others). It
     /// installs the bus even when every virtio device is on MMIO. Default none.
     pub display: Option<crate::display::Spec>,
-    /// EL0 sampler (docs/restructure/el0-sampler-plan.md; default none): ring each vCPU's sample bell and write
+    /// EL0 sampler (docs/dev/el0-sampler.md; default none): ring each vCPU's sample bell and write
     /// `NAME.samples` and `NAME.objects` ([`crate::sampler`]), with the guest's control port at F8H-FBH
     /// ([`crate::profile_port`]). Only a resident built with its `profile` feature samples; others are never rung.
     pub profile: Option<crate::sampler::Options>,

@@ -428,7 +428,7 @@ constexpr uint32_t FEXC_WATCH_ARMED = 0xb4;   // (frame::WATCH_ARMED: DR7 arms a
 // is recorded), and one with a stack check (FexcX87Hold, FexcX87Release: after a stack fault FPSR's flags are the saved ones
 // again). At a bank inside a run the resident takes the saved byte when bit 5 is set, else FPSR.
 // Fast x87 without AFP: a host without AFP keeps the per-op wrapper (its NaN fix-up and software DE read each op's flags) in
-// accurate mode only; fast mode there runs x87 as a host with AFP does, with the deviations of docs/floating-point.md.
+// accurate mode only; fast mode there runs x87 as a host with AFP does, with the deviations of docs/design/floating-point.md.
 // (`fexc_accurate` is read only without AFP, so no answer of a host with AFP depends on it.)
 inline bool FexcX87Exact() { return fexc_no_afp && fexc_accurate; }
 inline bool FexcX87Lazy() { return fexc_slice1 && !FexcX87Exact() && uint64_t(fexc_x87_unmasked) == 0; }

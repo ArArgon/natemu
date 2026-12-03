@@ -966,7 +966,7 @@ preserved, within bounds.**
   the joins.
 - A cancelled owner is never reported as successful.
 - Enforced by: `check_i4v_containment.py:19-23, 326-352, 355-383`;
-  `experiments/track01/run_check.py:161-170` (outer gate watchdog).
+  `experiments/track01/run_check.py:161-170` (outer gate watchdog; `experiments/` is listed in docs/retired.md).
 - Grid: 25 cells.
 - Observable today: host and internal (witness).
 - Kind: design. Worker exit, malformed reply and the Docker form of cancellation

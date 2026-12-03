@@ -1,4 +1,4 @@
-"""Symbols for the EL0 sampler's report (docs/restructure/el0-sampler-plan.md chunk 1): kernel samples by the kernel's own
+"""Symbols for the EL0 sampler's report (docs/dev/el0-sampler.md chunk 1): kernel samples by the kernel's own
 symbol table, user samples by finding their blocks' guest bytes in the bench image's binaries.
 
 **Kernel.** Debian's linux-image package ships a stub System.map (its one line says the real one is in the -dbg package),

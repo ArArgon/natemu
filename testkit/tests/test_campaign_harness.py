@@ -1069,10 +1069,10 @@ def test_correctness_family_declares_its_campaigns():
     assert sorted(fam.suite('x86st').extra['expected']) == ['ldt_gdt_32', 'sigreturn_32', 'sigreturn_64', 'sysret_ss_attrs_64',
                                                             'test_shadow_stack_64', 'test_syscall_vdso_32']
     assert list(fam.suite('gstr').extra['expected']) == ['wcsmbs/tst-wcstod-round']
-    libm = fam.suite('libm').extra['expected']      # correctness-userspace.md, finding 1: 320 by family + 12 named
+    libm = fam.suite('libm').extra['expected']      # docs/design/floating-point.md: 320 by family + 12 named
     fams = re.compile(r'math/test-(ldouble|float64x|(float|double|float32|float32x|float64)-(ldouble|float64x))-')
     assert len(libm) == 332 and sum(map(bool, map(fams.match, libm))) == 320
-    assert all('reduced precision' in why and 'correctness-userspace.md' in why for why in libm.values())
+    assert all('reduced precision' in why and 'docs/design/floating-point.md' in why for why in libm.values())
     v = verdicts()
     for s in fam.suites:
         # i386 has no tier: it is in the gate
@@ -1111,7 +1111,7 @@ def test_correctness_family_declares_its_campaigns():
         assert {t for t, fp in recorded.items() if fp == 'fp=*'} == FP_STAR.get(mode, set()), mode
     t = fam.suite('torture').extra['expected']
     assert sorted(t) == sorted(f'{n}.{o}' for n in ('ieee_inf-2', 'ieee_inf-3', 'ieee_pr36332', 'pr39228') for o in ('O0', 'O2'))
-    assert all('reduced precision' in why and 'docs/restructure/correctness-userspace.md' in why for why in t.values())
+    assert all('reduced precision' in why and 'docs/design/floating-point.md' in why for why in t.values())
 
 
 def test_correctness_family_declares_litmus():

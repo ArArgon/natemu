@@ -1,7 +1,7 @@
 """The documented floating-point deviations of fast mode on a host without FEAT_AFP (M1, M2), and how the runners judge them
-(accurate-FP plan, docs/restructure/afp-accurate-plan.md section 2, chunk 0).
+(docs/design/floating-point.md, "Fast mode on a Mac without FEAT_AFP").
 
-CLASSES is the one machine-readable list; README.md's section "Floating point on Macs without AFP (fast mode)" is the human
+CLASSES is the one machine-readable list; docs/design/floating-point.md's section "Fast mode on a Mac without FEAT_AFP" is the human
 record, with the same names (tests/lib/test_fp_deviations.py keeps them in step).
 
 The rule applies only when a run's own report says `afp` false and `fp` "fast" (`applies`): on an AFP host, in accurate mode

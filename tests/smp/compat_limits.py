@@ -1297,7 +1297,7 @@ def cases(*, reference_control=False):
         prefix='    mov esp, 2\n', checks=0)
     add('fs-generic-call-stack-straddle', 'call [fs:edi]', fault=12, mapped=C.WRAP, kernel_setup=up,
         prefix='    mov esp, 2\n', checks=0)
-    # Recorded deviation (docs/restructure/m2-checkpoint-c-plan.md, "Linear straddles"): under a flat-limit segment
+    # Recorded deviation (docs/design/decisions.md, "An operand overrunning the end of a based 4 GiB FS/GS segment"): under a flat-limit segment
     # nothing tests the offset, so an operand that runs past offset FFFF_FFFFH is not the #GP x86 gives: the bytes
     # before the base are read (as main and QEMU do). The base is at least 32, so the access does not also wrap linearly.
     add('fs-generic-flat-limit-offset-overrun-deviation', 'mov ecx, [fs:0xfffffffe]', base=tls + 2, limit=0xfffff, flags=12,
@@ -1392,8 +1392,8 @@ bits 32
                   C.XPAGE: struct.pack('<3I', *sentinels)}
 
 
-# 32-bit code runs under translation roots that map nothing above 4 GiB (docs/restructure/m2-checkpoint-c-plan.md, "Folded
-# displacements behind a 4 GiB translation root"), so a native address with any bit above 31 set aborts and the access is
+# 32-bit code runs under translation roots that map nothing above 4 GiB (docs/design/translation.md#32-bit-code,
+# "Address wrap"), so a native address with any bit above 31 set aborts and the access is
 # made at the wrapped address. In each program below 64-bit code of the same process first writes sentinels through the
 # address the native instruction would reach without that (which shadows the wrong page writable), and the 32-bit code
 # must read and write the low pages instead.

@@ -139,7 +139,7 @@ def perf_runtime() -> pathlib.Path:
 
 
 def profile_runtime() -> pathlib.Path:
-    """The resident built with its `perf` and `profile` features (the EL0 sampler, docs/restructure/el0-sampler-plan.md:
+    """The resident built with its `perf` and `profile` features (the EL0 sampler, docs/dev/el0-sampler.md:
     a bell taken in generated code writes where it was to the vCPU's sample ring; the two features touch separate areas
     and compose): a sampling run passes it as `--runtime` with `--profile NAME`. A measurement build, never a timing one;
     its buckets are reported but decide nothing (the unperturbed `-profile` cases' do)."""

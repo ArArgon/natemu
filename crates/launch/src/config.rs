@@ -100,7 +100,7 @@ pub struct Config {
     pub consoles: Vec<Console>,
     /// The debug settings (`[debug.<group>]`, `--set debug.<group>.<key>`; `natemu --help-debug`).
     pub debug: natemu::debug::Settings,
-    /// The control API's socket (`[control] socket`, docs/control-api.md); None = no control socket.
+    /// The control API's socket (`[control] socket`, docs/guide/control-api.md); None = no control socket.
     pub control_socket: Option<PathBuf>,
     /// The display (`[display] device = "bochs"`, default `"none"`): QEMU's `bochs-display` on the PCI bus.
     pub display_on: bool,

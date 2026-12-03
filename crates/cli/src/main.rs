@@ -615,7 +615,7 @@ fn run(launch: &mut Launch, starts: u32) -> natemu::Result<Stop> {
         };
         prepared.serial_input(input);
     }
-    // `[control] socket`: the control API (docs/control-api.md) for the run; without it, no listener.
+    // `[control] socket`: the control API (docs/guide/control-api.md) for the run; without it, no listener.
     let control = match &cfg.control_socket {
         Some(path) => Some(natemu::control::serve(
             path,

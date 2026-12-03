@@ -2676,7 +2676,7 @@ def fa_fill_setup():
     loop = lambda pages: (f'mov rsi, {FA_W[w]:#x}\nmov ecx, {pages}\n.l:\nmov rax, [rsi]\nadd rsi, 0x1000\ndec ecx\njnz .l\njmp r13')
     for name, pages in (('fa-fill-counts', 32), ('fa-fill-counts-1', 1)):
         out[name] = (fa_c3(d, 0, uf(0)), [loop(pages)], {FA_W[w]: ptes, FA_W[w] + 0x10000: ptes2}, [zero(FA_W[w], 0x20000)], None, None)
-    # fa-fill-reuse (shadow-cost fix, DC ZVA zeroing of new shadow table pages, docs/restructure/shadow-fault-cost.md): a CR3 load
+    # fa-fill-reuse (shadow-cost fix, DC ZVA zeroing of new shadow table pages, docs/work/shadow-fault-cost.md): a CR3 load
     # returns the pool's bottom, so the next installs take the same table pages again, in order, and each must be zeroed. 20
     # user 2 MiB regions (PD entries 2-21 of table A, each its own leaf table PT_r in CPU 1's unused table area), every leaf
     # entry onto one frame: CPL 3 reads leaf indices 8, 40 and 511 of every region, CPL 0 clears those PTEs (no INVLPG) and

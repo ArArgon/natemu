@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 
-/// A picture's geometry in the framebuffer (`framebuffer`'s answer and `display_changed`, docs/control-api.md).
+/// A picture's geometry in the framebuffer (`framebuffer`'s answer and `display_changed`, docs/guide/control-api.md).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mode {
     pub width: u32,

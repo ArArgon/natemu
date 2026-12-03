@@ -1,4 +1,4 @@
-"""The bench family's harness for the computed-exit census (tests/bench/run_census.py; docs/restructure/el0-sampler-plan.md,
+"""The bench family's harness for the computed-exit census (tests/bench/run_census.py; docs/dev/el0-sampler.md,
 chunk 2): QEMU with the census plugin. Counts, not timings, so unlike testkit's bench harness a case does not take the
 whole machine: it claims its `needs` (cores for QEMU's threads), and another VM running meanwhile does not matter.
 

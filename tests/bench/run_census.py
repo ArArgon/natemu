@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The computed-exit census under QEMU (docs/restructure/el0-sampler-plan.md, chunk 2): a benchmark boot under the plugin
+"""The computed-exit census under QEMU (docs/dev/el0-sampler.md, chunk 2): a benchmark boot under the plugin
 QEMU (testkit/artifacts.py qemu_plugins) with the census plugin (tests/bench/plugins/indirect.c, census_plugin), and
 the plugin's own check. Counts, not timings: nothing here is timed, and other VMs on the machine do not matter.
 

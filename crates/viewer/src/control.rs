@@ -1,4 +1,4 @@
-//! A connection to natemu's control socket (docs/control-api.md): JSON-RPC 2.0, one JSON value per line, with the
+//! A connection to natemu's control socket (docs/guide/control-api.md): JSON-RPC 2.0, one JSON value per line, with the
 //! `framebuffer` answer's descriptor passed as `SCM_RIGHTS` on the message carrying the line's first bytes. Lines are
 //! read with `recvmsg` so that descriptor is never lost; descriptors are queued in the order they arrive, which is the
 //! order of the answers that carry them.

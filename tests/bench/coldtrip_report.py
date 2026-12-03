@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The cost of one resident trip to guest code (docs/restructure/el0-sampler-plan.md, chunk 3; bench case
+"""The cost of one resident trip to guest code (docs/dev/el0-sampler.md, chunk 3; bench case
 guest-coldtrip-profile).
 
     coldtrip_report.py run --out DIR --kernel K --initrd CPIO --launch LAUNCH --natemu N [--append WORDS] [--natemu-set KEY=VALUE ...]  (passed on to run.py)

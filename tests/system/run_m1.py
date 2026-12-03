@@ -18,7 +18,7 @@
   of X (`mov esi, 1` -> 2) after a delay, then sets a flag; vCPU 0 runs X in a loop until it sees the flag, executes
   CPUID (serializing) and runs X once more: RSI must be 2. Alone: vCPU 0 runs X, rewrites it and runs it again: RSI 2.
   Block sizes default and 1.
-- `high-ram` (the shadow-cost fix's arithmetic IPA, docs/restructure/shadow-fault-cost.md): at R = 3 GiB + 4 MiB, an
+- `high-ram` (the shadow-cost fix's arithmetic IPA, docs/work/shadow-fault-cost.md): at R = 3 GiB + 4 MiB, an
   identity space with words preloaded at 3 GiB - 4 KiB (low RAM's last page), 4 GiB (high RAM's first) and 4 GiB + 4 MiB -
   4 KiB (its last): each read back, then a store and a load at each. A shadow onto the wrong frame reads another word. Run
   as natemu runs by default and with `debug.memory.ram_ipa = "check"` (every arithmetic IPA also made by AT, a mismatch stops

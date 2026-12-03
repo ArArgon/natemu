@@ -9,7 +9,7 @@ ran. [INV-03-04 claim 21](../../research/investigations/INV-03-04.md) and its fi
 review own the raw result and limits.
 
 This was a missed existing premise, not a new platform discovery. Frozen
-[host.c](../../../experiments/track01/source/host.c) at line 304 explicitly documents
+`host.c` (`experiments/track01/source/host.c`, listed in [retired.md](../../retired.md)) at line 304 explicitly documents
 that Hypervisor.framework reports the return PC after HVC and validates the
 instruction at PC minus four. The author reused the setup idioms without carrying
 that adjacent checkpoint convention into the new fixture. Independent review

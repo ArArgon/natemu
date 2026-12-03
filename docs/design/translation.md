@@ -2,7 +2,7 @@
 
 Status: current as of December 2, 2026 (`main` after the unified code store, PR #29). Written from the code; where an
 older page says otherwise, the code holds. Numbers live on [the benchmarks page](../dev/benchmarks.md); how a compile's
-cost is measured is in [fexc-compile-cost.md](../fexc-compile-cost.md).
+cost is measured is in [fexc-compile-cost.md](../dev/fexc-compile-cost.md).
 
 ## In one paragraph
 

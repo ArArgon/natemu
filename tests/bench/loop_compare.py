@@ -15,7 +15,7 @@ present in both runs is compared, or only those --case names:
   their counters (cold exits, stack checks, FP traps; `unified` when the record has it).
 
 Each line gives the baseline, the prototype, the difference and the case's known noise on the Mac mini M4 (NOISE, from
-docs/restructure/u-baselines.md section 1: the spread of repeated runs of one build). A difference beyond twice the noise
+docs/dev/u-baselines.md section 1: the spread of repeated runs of one build). A difference beyond twice the noise
 is marked `**`, with `worse` or `better`; counters have no known noise and are never marked. It refuses (exit 2) to
 compare a case measured on different machines (the machine id in the bench path: AGENTS.md, "Benchmark numbers") or
 with different vCPUs or phases. A field one side lacks prints as `-`."""

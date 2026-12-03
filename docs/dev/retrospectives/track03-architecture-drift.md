@@ -154,7 +154,7 @@ mistake and corrective practice, while the investigations own technical closure.
 The first Track 03 containment run, `containment-reviewed-01`, stopped in its
 unrestricted control: `hv_vcpu_run` did not return before the watchdog. No
 restricted worker ran. Its runner installed a finite `RLIMIT_CPU`, despite the
-current [Track 01 reproduction requirements](../../../experiments/track01/README.md)
+current Track 01 reproduction requirements (`experiments/track01/README.md`, listed in [retired.md](../../retired.md))
 and [accepted launch diagnosis](../../research/investigations/INV-01-30.md#cpu-limit-result-and-full-foundation-restoration-submission)
 requiring inherited unlimited CPU limits for that recorded harness. The
 launch-premise mismatch was explicit in the sources and runner. A separately

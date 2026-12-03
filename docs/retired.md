@@ -211,6 +211,8 @@ One line per page, sorted within its section, so that appends from parallel task
 
 ## Experiments
 
+- `experiments/`: Track01 and Track03 experiment sources and results (last changed November 4, 2026).
+
 ## Folders
 - `docs/restructure/` — the restructure pages, each listed in the sections above
 - `docs/research/` — the research workflow, investigations and tracks, each listed in the sections above

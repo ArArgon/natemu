@@ -1,4 +1,4 @@
-//! Frame-keyed plan step 1a (docs/restructure/frame-keyed-plan.md): the exact table of templates and shared translations by
+//! Frame-keyed plan step 1a (docs/work/frame-keyed-plan.md): the exact table of templates and shared translations by
 //! (frame, page offset, half, context), as pure functions over its slots (the resident's `cache` keeps it in its lookup area,
 //! `execution::cache::FKEYS`). Open addressing with linear probing: a slot is {32-bit tag of the key's hash, block number + 1}
 //! (0: empty). A key names at most one block, and a block is in at most one slot, so the table never holds more entries than

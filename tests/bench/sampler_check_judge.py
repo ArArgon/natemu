@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The EL0 sampler's validity case (docs/restructure/el0-sampler-plan.md chunk 0; bench case guest-sampler-check-sample): a
+"""The EL0 sampler's validity case (docs/dev/el0-sampler.md chunk 0; bench case guest-sampler-check-sample): a
 sampling boot of the bench image's sampler_check program (tools/bench/image/src/sampler_check.c, `bench=sampler-check`),
 then tests/bench/sample_report.py's report, then this judge of NAME.samples.
 

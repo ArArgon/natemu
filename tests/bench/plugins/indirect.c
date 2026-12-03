@@ -1,5 +1,5 @@
 /*
- * indirect.c: the computed-exit census (docs/restructure/el0-sampler-plan.md, chunk 2), a QEMU TCG plugin built by the
+ * indirect.c: the computed-exit census (docs/dev/el0-sampler.md, chunk 2), a QEMU TCG plugin built by the
  * framework against its plugin QEMU's header (testkit/artifacts.py census_plugin).
  *
  *     qemu-system-x86_64 ... -plugin libindirect.so,out=FILE.json[,ctl=FILE][,first=NAME][,mark=HEX:NAME][,cs32=HEX/...]

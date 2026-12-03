@@ -1,4 +1,4 @@
-//! The Mac's physical keys as `send_input` key names (docs/control-api.md, "Key names"). Both follow the W3C UI Events
+//! The Mac's physical keys as `send_input` key names (docs/guide/control-api.md, "Key names"). Both follow the W3C UI Events
 //! `code` values, so the names are the same except winit's `SuperLeft`/`SuperRight` (the Command keys), which the
 //! standard and natemu call `MetaLeft`/`MetaRight`. A key natemu has no name for (F13, media keys, ...) is `None`.
 use winit::keyboard::KeyCode;
@@ -36,7 +36,7 @@ pub fn name(code: KeyCode) -> Option<&'static str> {
 mod tests {
     use super::*;
 
-    /// docs/control-api.md's key names, as the page lists them.
+    /// docs/guide/control-api.md's key names, as the page lists them.
     const DOCUMENTED: &str = "KeyA KeyB KeyC KeyD KeyE KeyF KeyG KeyH KeyI KeyJ KeyK KeyL KeyM KeyN KeyO KeyP KeyQ KeyR \
         KeyS KeyT KeyU KeyV KeyW KeyX KeyY KeyZ Digit0 Digit1 Digit2 Digit3 Digit4 Digit5 Digit6 Digit7 Digit8 Digit9 \
         Enter Escape Backspace Tab Space Minus Equal BracketLeft BracketRight Backslash Semicolon Quote Backquote Comma \

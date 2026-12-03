@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The computed-exit census reduced to the decision numbers (docs/restructure/el0-sampler-plan.md, chunk 2 and section
+"""The computed-exit census reduced to the decision numbers (docs/dev/el0-sampler.md, chunk 2 and section
 7), from the census plugin's JSON (tests/bench/plugins/indirect.c) of one segment (a benchmark's run 1, an io5 step):
 
 - the D1 input: the share of indirect jmp and call executions that go to their site's main target (top-1) and to its

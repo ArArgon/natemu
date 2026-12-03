@@ -322,7 +322,7 @@ argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "scimark32-
 [suite.cases.guest-scimark32-sse2-profile.launch]
 engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off" }
 
-# The cost of one resident trip to guest code (docs/restructure/el0-sampler-plan.md, chunk 3): the image's coldtrip program
+# The cost of one resident trip to guest code (docs/dev/el0-sampler.md, chunk 3): the image's coldtrip program
 # (CPUID every K iterations against an inline control, a small and a large code footprint, 100 ms halted gaps between phases)
 # under the `perf` resident; tests/bench/coldtrip_report.py places each phase in the log's 5 ms bucket snapshots and gives
 # the guest bucket's ns per trip: the gate's fixed cost and the cold state's (OUT/coldtrip.report.json). A profile, not a
@@ -343,7 +343,7 @@ argv = ["python3", "tests/bench/repmicro_report.py", "run", "--out", "{out}", "-
 [suite.cases.guest-repmicro.launch]
 engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
 
-# Profiles, not timings: where the vCPUs were, sampled every 250 us (the EL0 sampler, docs/restructure/el0-sampler-plan.md
+# Profiles, not timings: where the vCPUs were, sampled every 250 us (the EL0 sampler, docs/dev/el0-sampler.md
 # chunk 0): the resident built with its `perf` and `profile` features, natemu --profile OUT/NAME (NAME.samples, NAME.objects),
 # natemu.profile=1 on the kernel command line, the timing log. tests/bench/sample_report.py runs the boot, then writes
 # NAME.report.json and NAME.report.md: samples by kind and place per phase (boot, run1 and its phases, run2, ...), the top blocks,
@@ -894,7 +894,7 @@ argv = ["python3", "tests/bench/run_speedometer.py", "run", "--emu", "natemu", "
 engine = { fexc = "{fexc}", runtime = "{runtime_pcid}", compile_cache = "off" }
 
 # speedometer-profile-fa-off: speedometer-profile with fault-around off (from exp-shadow-cost): beside it, the share of
-# fault-around's neighbours that are used, (retries off - retries on) / neighbours (docs/restructure/shadow-fault-cost.md 3).
+# fault-around's neighbours that are used, (retries off - retries on) / neighbours (docs/work/shadow-fault-cost.md 3).
 [suite.cases.speedometer-profile-fa-off]
 argv = ["python3", "tests/bench/run_speedometer.py", "run", "--emu", "natemu", "--kernel", "{kernel}",
         "--inputs", "{speedometer_inputs}", "--out", "{out}", "--name", "speedometer-profile-fa-off", "--launch", "{launch}",
@@ -1129,7 +1129,7 @@ argv = ["python3", "tests/bench/run_desktop.py", "run", "--emu", "kvm", "--kerne
         "--out", "{out}", "--name", "desktop-kde-kvm", "--phases", "idle,ui,apps,click,browsers,speedometer"]
 remote = true                   # nothing runs or is timed on this Mac: not an exclusive window
 
-# The computed-exit census (docs/restructure/el0-sampler-plan.md, chunk 2; tests/bench/run_census.py): QEMU 11.1.2 built with
+# The computed-exit census (docs/dev/el0-sampler.md, chunk 2; tests/bench/run_census.py): QEMU 11.1.2 built with
 # plugins (artifacts.qemu_plugins, its own cache key: the control group's qemu-system is not this build) and the census plugin
 # (tests/bench/plugins/indirect.c, artifacts.census_plugin). Counts per guest instruction, not timings: a case claims cores
 # for QEMU's threads, not the whole machine. census-check runs the plugin on a small known program

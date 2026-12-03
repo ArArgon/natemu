@@ -148,7 +148,7 @@
 //! 3, 4; bit 7 of a PTE; bit 12 of a 2 MiB leaf) select the page's memory type (M2); UC RAM's accesses run their instruction alone
 //! (strong ordering), and the output's `memory_types` counts data shadows by type, `uncached` the UC accesses.
 //!
-//! Machine descriptions (M2 Part 2, the boot-time interpreter's per-instruction cases, docs/restructure/interp-cases.md):
+//! Machine descriptions (M2 Part 2, the boot-time interpreter's per-instruction cases, docs/dev/interp-cases.md):
 //! a line `machine` makes the whole description set each vCPU's architectural state directly, in any mode, with no
 //! fixture of the driver's (no page tables, logging IDT, GDT or TSS, nothing derived): each section starts in the SDM's
 //! power-on state (`natemu_abi::power_on::power_on`: CS F000H base FFFF0000H, EIP FFF0H, CR0 60000010H, EDX the

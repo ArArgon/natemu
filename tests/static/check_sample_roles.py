@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The EL0 sampler report's word roles on fexc's output (docs/restructure/el0-sampler-plan.md chunk 1): an idiom corpus, in
+"""The EL0 sampler report's word roles on fexc's output (docs/dev/el0-sampler.md chunk 1): an idiom corpus, in
 64-bit and 32-bit forms, compiled with the host's own options (crates/host/src/execution.rs body_with: --profile slice1,
 TRANSLATION_ARGS' --ext-conds 4, --push-run, --narrow-cmp, the `--feature NAME=0` overrides of every feature this Mac's vCPU
 lacks (admission.rs feature_overrides; afp=0 on M1 and M2), --bitness 32, an x87 guess as x87_args gives a fresh process;

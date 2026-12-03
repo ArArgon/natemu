@@ -44,7 +44,7 @@ disk stays there, so its launches get the console checks only), whose step times
 
 run --sample-us N (natemu; a profile, not a timing: the resident built with its `perf` and `profile` features as the launch's engine.runtime):
 each launch samples every vCPU every N us into OUT/sample-PHASE.samples and OUT/sample-PHASE.objects (natemu --profile,
-docs/restructure/el0-sampler-plan.md), with the timing log (--perf-log implied) and natemu.profile=1 on the kernel command
+docs/dev/el0-sampler.md), with the timing log (--perf-log implied) and natemu.profile=1 on the kernel command
 line; tests/bench/sample_report.py cuts the use launch into its steps from markers-use.tsv.
 
 run --image-format qcow2 (default raw; the raw records stay comparable): natemu's qcow2 disk. INPUTS/disk.qcow2 is made once from
@@ -197,7 +197,7 @@ say() { echo "IO5 $*"; echo "IO5 $*" >> $L/markers; }
 now() { date +%s.%N; }
 T0=$(now)
 since() { awk "BEGIN{printf \"%.1f\", $(now)-$1}"; }
-# natemu.profile=1 (sampling runs only; docs/restructure/el0-sampler-plan.md section 3): the kernel's _text once (for the
+# natemu.profile=1 (sampling runs only; docs/dev/el0-sampler.md section 3): the kernel's _text once (for the
 # KASLR slide), and around each step a start (port F8H, 1), a mark (F9H: the step's number, "IO5 mark N STEP") and a stop
 # (F8H, 2), through /dev/port. The device is never probed: without the word no port is touched. The steps that run at once
 # (make, download and generate) share one window and mark, "combined" (PROF_HELD set: their own spans write nothing).

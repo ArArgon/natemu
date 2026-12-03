@@ -1,4 +1,4 @@
-//! The EL0 sampler's control port (docs/restructure/el0-sampler-plan.md section 3), a test and profiling device beside
+//! The EL0 sampler's control port (docs/dev/el0-sampler.md section 3), a test and profiling device beside
 //! [`crate::debug_exit`] (F4H-F7H): registered at F8H-FBH only in a run that samples (`--profile`). Byte-oriented, since the
 //! guest's simplest writer, `/dev/port`, writes one byte per port in sequence; a wider access is taken byte by byte, the
 //! low byte at its first port.

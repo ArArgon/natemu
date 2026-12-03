@@ -1986,7 +1986,7 @@ impl K1Mapped {
 fn writers_empty(w: &[u64; natemu_abi::writers::count::COUNT]) -> bool {
     w.iter().all(|&n| n == 0)
 }
-/// The frame-keyed plan's counters (docs/restructure/frame-keyed-plan.md): the frame-keyed table's live entries, templates
+/// The frame-keyed plan's counters (docs/work/frame-keyed-plan.md): the frame-keyed table's live entries, templates
 /// found there, of them those the old hint table had lost, and templates not entered (the table at its cap).
 #[derive(Debug, Default, serde::Serialize)]
 struct K1Fkeys {
@@ -13133,7 +13133,7 @@ mod tests {
         }
     }
 
-    /// Shadow-cost fix (docs/restructure/shadow-fault-cost.md): the resident computes a guest-RAM page's IPA as a constant
+    /// Shadow-cost fix (docs/work/shadow-fault-cost.md): the resident computes a guest-RAM page's IPA as a constant
     /// plus its address (`Control::ram_ipa`). That holds because `prepare` maps the alias's low and high RAM spans
     /// IPA-linearly: every 2 MiB alias descriptor of `[0, min(R, 3 GiB))` and `[4 GiB, 4 GiB + R - 3 GiB)` is a block
     /// whose output is `IPA + ram_offset + off`, in every vCPU's window, with and without a firmware image.

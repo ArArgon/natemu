@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Where a sampled run's vCPUs were (the EL0 sampler, docs/restructure/el0-sampler-plan.md chunk 0): reads natemu's
+"""Where a sampled run's vCPUs were (the EL0 sampler, docs/dev/el0-sampler.md chunk 0): reads natemu's
 `--profile NAME` files, NAME.samples and NAME.objects (their layout: crates/abi/src/sample.rs), and writes
 NAME.report.json and NAME.report.md beside them.
 

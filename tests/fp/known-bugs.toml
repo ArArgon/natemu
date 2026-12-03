@@ -1,2 +1,2 @@
 # Known natemu bugs these tests catch (testkit/known_bugs.py): reported as `known-bug`, never a gate failure.
-# Recorded in docs/research/notes/2026-11-test-migration-findings.md ("natemu: suspected bugs").
+# Recorded in docs/work/test-migration-findings.md ("natemu: suspected bugs").

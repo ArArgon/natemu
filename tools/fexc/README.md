@@ -264,14 +264,14 @@ patches are series12's, the change is in `shim/fexc_sites.inc` and `shim/fexc_pr
 split check, the read-modify-write prescan is gone; generated code runs at EL0, where every non-canonical address faults
 in hardware at its site and the runtime raises #GP/#SS; 556 blocks and 4,233 guest instructions on the census corpora
 as before, 19,712 words, 17.4% fewer than series12, 0 address-guard words: `experiments/track03/el0-study/e1census.py
---before`). Kept for comparison: `series12` (E1b, October 28: patch 0012, no stop
+--before`; `experiments/` is listed in docs/retired.md). Kept for comparison: `series12` (E1b, October 28: patch 0012, no stop
 check at the block entry: the resident stops a vCPU by IRQ-triggered unlinking; otherwise series11; 556 blocks, 23,866
 words on the census corpora, none touching emulator data and no `bl`), `series11` (E1: patch 0011, code that
 touches no emulator data: literal exits `movz/movk x0, #rip; svc #1`, computed exits `mov x0, xR; b .` relocated by the
 resident to its dispatcher (a `dispatch_branch` relocation), the 128/64 division as `svc #3`/`#4`, no block-header store,
 the stop check a `bl .` relocated to the vCPU's stop pad, the pre-NZCV save `mrs x25, nzcv` instead of a frame store;
 object version 4, header field `pre_nzcv_register` = 25; the same sites, blocks and guest instructions as series10 on the
-fixtures, seed 4242, the flow corpus and the benchmarks, 13.5% fewer words: `experiments/track03/el0-study/e1census.py`).
+fixtures, seed 4242, the flow corpus and the benchmarks, 13.5% fewer words: `experiments/track03/el0-study/e1census.py`, see docs/retired.md).
 Kept for comparison only: `series10` (S3e: the shims admit
 memory xchg as a `swap` site (kind 12: one `swpal`, LSE on as before through the `atomics_lse` feature default; an address
 guard, no split check), lfence/mfence/sfence and pause; objects identical to series9 on the 64 fixtures and the 44 seed-4242 programs, which have none of

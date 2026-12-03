@@ -1574,7 +1574,7 @@ class AfpX87(unittest.TestCase):
     FSW.DE of both is x86's rule (below). Both the M4's code and the afp=0 code fix the m32 convert's IDC (a denormal single beside
     a NaN in ST0, or FDIVR m32 over a zero ST0: the M4 hardware raises DE, x86 does not).
     Fast mode (no `--accurate`: x87 runs, as on the M4) differs from accurate mode only by its two documented deviations
-    (docs/floating-point.md, tests/lib/fp_deviations.py): `masked-x87-de` and `x87-nan-results`."""
+    (docs/design/floating-point.md, tests/lib/fp_deviations.py): `masked-x87-de` and `x87-nan-results`."""
     D = dict(one=0x3ff0000000000000, two=0x4000000000000000, zero=0, nzero=1 << 63, inf=0x7ff0000000000000, ninf=0xfff0000000000000,
              qnan=0x7ff8000000000000, nqnan=0xfff8000000000000, qnanp=0x7ff8000000001234, snan=0x7ff0000000000001, nsnan=0xfff0000000000007,
              snanp=0x7ff4000000000000)

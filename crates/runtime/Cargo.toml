@@ -21,7 +21,7 @@ page-study = ["perf"]
 # PCID gain study, measurement builds only (`src/study.rs`): models the TLB a PCID guest would keep across CR3 loads and counts
 # the shadow misses and block revalidations that were refills (`Control::pcid_study`).
 pcid-study = ["perf"]
-# EL0 sampler, measurement builds only (`src/bell.rs`, docs/restructure/el0-sampler-plan.md): each sample bell the host
+# EL0 sampler, measurement builds only (`src/bell.rs`, docs/dev/el0-sampler.md): each sample bell the host
 # rings (`natemu --profile NAME`) writes where the vCPU was to its sample ring (`natemu_abi::sample`), which the host drains;
 # nothing else changes. Composes with `perf` (they use separate areas), but a `perf,profile` build charges each bell as a
 # perf IRQ entry and may add stop re-arms (`rearms`) where a stop was wanted, so its buckets are reported, never used for a

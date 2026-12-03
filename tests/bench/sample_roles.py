@@ -1,4 +1,4 @@
-"""The role of each word of a served code object (docs/restructure/el0-sampler-plan.md chunk 1): what a sampled word is for,
+"""The role of each word of a served code object (docs/dev/el0-sampler.md chunk 1): what a sampled word is for,
 from the object's own records first (crates/abi/src/code_object.rs: its sites, PC entries and relocations), patterns of the A64
 encodings fexc emits under profile slice1 for the rest (the anatomy of docs/restructure/guest-code-review-20261114.md
 section 2). No disassembler: the classes come from the encodings.

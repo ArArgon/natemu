@@ -411,7 +411,7 @@ argv = ["tests/system/run_m1.py", "--launch", "{launch}", "--fexc", "{fexc}", "-
 needs = { perf = true }
 smoke = true
 
-# The shadow-cost fix's fallback (docs/restructure/shadow-fault-cost.md): every guest-RAM page's IPA by AT S1E1R
+# The shadow-cost fix's fallback (docs/work/shadow-fault-cost.md): every guest-RAM page's IPA by AT S1E1R
 # (`debug.memory.ram_ipa = "off"`, `Control::ram_ipa` 0), as before the fix: RAM's top at 4 MiB and 3 GiB and the high RAM case.
 [suite.cases."m1-ram-ipa-off"]
 argv = ["tests/system/run_m1.py", "--only", "top-,high-ram", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]

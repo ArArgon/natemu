@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """No-stop checks (correctness pass, November 6, 2026: no instruction a guest program can execute stops the machine;
-docs/restructure/correctness-nostop.md). Programs for the `run-program` driver, natemu only, judged by the models here.
+docs/design/translation.md#faults-stops-and-self-modifying-code). Programs for the `run-program` driver, natemu only, judged by the models here.
 
     tests/system/run_nostop.py --fexc FEXC --out DIR [--only maskmov,splitlock,refused,sweep] [--host H --runtime R]
 

@@ -33,7 +33,7 @@ DIR/NAME.serial. Run it under the VM lock (`/usr/bin/lockf -k .../natemu-raw/.vm
 
 `--sample-us N` (natemu; a profile, not a timing: pass a resident built with its `perf` and `profile` features as --runtime)
 samples where each vCPU is every N us (natemu `debug.profile.name` = DIR/NAME, `debug.profile.interval_us` = N: DIR/NAME.samples and DIR/NAME.objects,
-docs/restructure/el0-sampler-plan.md), adds `natemu.profile=1` to the kernel command line (the guest's sign that the control
+docs/dev/el0-sampler.md), adds `natemu.profile=1` to the kernel command line (the guest's sign that the control
 port is there) and implies --perf-log. With --perf-log, every NATEMU-BENCH line is stamped on arrival in DIR/NAME.markers.tsv
 (CLOCK_UPTIME_RAW ns, the timing log's and the samples' clock, then the line), from which tests/bench/sample_report.py cuts the
 boot into phases.

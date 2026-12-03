@@ -1,4 +1,4 @@
-//! EL0 sampler, the host's side (docs/restructure/el0-sampler-plan.md section 3; the records and files are
+//! EL0 sampler, the host's side (docs/dev/el0-sampler.md section 3; the records and files are
 //! [`natemu_abi::sample`]'s): a run with `--profile NAME` rings each vCPU's sample bell every `--profile-us` microseconds
 //! while sampling is on ([`Sampler::ring`]), drains the vCPUs' rings into `NAME.samples` every 250 ms ([`Sampler::drain`]),
 //! and writes every answer it serves to `NAME.objects` ([`Objects`]), from the start of the run.

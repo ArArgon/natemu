@@ -1,4 +1,4 @@
-//! The EL0 sampler (docs/restructure/el0-sampler-plan.md section 3; the resident's `profile` feature, chunk 0): the per-vCPU
+//! The EL0 sampler (docs/dev/el0-sampler.md section 3; the resident's `profile` feature, chunk 0): the per-vCPU
 //! sample ring, its 32-byte records, and the two files the host writes from it. Everything a reader of those files needs is
 //! here; the record layouts are pure functions, unit-tested on the host.
 //!

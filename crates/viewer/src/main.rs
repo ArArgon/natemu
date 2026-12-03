@@ -1,5 +1,5 @@
-//! `natemu-viewer SOCKET`: a window on a running natemu's display (docs/viewer.md). It is a client of natemu's
-//! control socket (docs/control-api.md) with two connections: one maps the framebuffer and follows `display_changed`,
+//! `natemu-viewer SOCKET`: a window on a running natemu's display (docs/guide/viewer.md). It is a client of natemu's
+//! control socket (docs/guide/control-api.md) with two connections: one maps the framebuffer and follows `display_changed`,
 //! the other sends keyboard and mouse input, so a slow `send_input` never holds up the picture.
 //!
 //! The window redraws from the mapped framebuffer about 60 times a second (the Bochs display does not say what

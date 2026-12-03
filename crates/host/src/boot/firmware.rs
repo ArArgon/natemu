@@ -13,7 +13,7 @@ pub enum Start {
     #[default]
     Reset,
     /// The same, but in 32-bit protected mode with flat segments at the reset vector FFFFFFF0H (CR0.PE set): the start a
-    /// TDX module gives, which OVMF's reset vector takes to `Main32` (docs/restructure/real-code-suites.md).
+    /// TDX module gives, which OVMF's reset vector takes to `Main32` (docs/dev/real-code-suites.md).
     Flat32,
 }
 impl Start {

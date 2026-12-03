@@ -194,7 +194,7 @@ pub enum Error {
 pub trait Maintenance {
     /// Complete prior table stores for the walker (DSB). Needs no ISB where nothing translates through the tables before a
     /// context synchronization event: the resident's publish relies on the `eret` into generated code
-    /// (docs/restructure/shadow-fault-cost.md, docs/restructure/isb-eret.md).
+    /// (docs/work/shadow-fault-cost.md, docs/restructure/isb-eret.md).
     fn publish(&mut self);
     /// Complete prior table stores, invalidate `va`'s cached translations
     /// in this space (its ASID), complete the invalidation, then ISB.

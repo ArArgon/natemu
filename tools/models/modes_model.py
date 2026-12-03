@@ -20,7 +20,7 @@ descriptor attributes loaded during protected mode").
 
 The programs (`programs(profile)`, a list of instruction bytes at SOURCE) start in 32-bit protected mode with paging
 off at CPL 0 (CR0 10011H, CS a flat 32-bit segment). Profiles 22-38 are the 32-bit programs parked since owner decision
-3 (contracts 28-31, `docs/restructure/programs.md` C23-C39): the activation round trip, PAE paging, and their faults.
+3 (contracts 28-31, `docs/work/programs.md` C23-C39): the activation round trip, PAE paging, and their faults.
 Profiles 39-47 cover the boot-time transitions: PE cleared and set (P32 -> P16 -> real mode -> P16 -> P32, the SDM's
 12.9.2 order), the invalid CR0 combinations, EFER.LME cleared and set under PG = 0 between two activations, CS.L under
 LMA = 0 (ignored by a far JMP, refused by activation), MOV CR4 with Linux's feature bits and PAE under PG = 0, and PG

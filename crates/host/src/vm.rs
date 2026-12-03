@@ -311,7 +311,7 @@ impl Machine {
         }
         Ok(())
     }
-    /// EL0 sampler (docs/restructure/el0-sampler-plan.md section 3): a second SPI per vCPU, its *sample bell*, after the
+    /// EL0 sampler (docs/dev/el0-sampler.md section 3): a second SPI per vCPU, its *sample bell*, after the
     /// whole doorbell range (`spi + MAX_VCPUS + v`), configured as the doorbells are and routed with them; only in a run
     /// that samples (before any vCPU exists), so other runs' GIC is unchanged. Refused when HVF gives fewer than
     /// `2 * MAX_VCPUS` SPIs.
@@ -354,7 +354,7 @@ impl Machine {
         self.set_distributor(gicd(GICD_ICENABLER, n, 1), 1 << (n % 32))
     }
     /// Routes vCPU `v`'s SPI to it (Aff0 = `v`). Written after the vCPU exists: HVF delivers an SPI whose route was
-    /// written before then to no one (`experiments/track03/native-interrupts/`, the IROUTER quirk).
+    /// written before then to no one (the IROUTER quirk; the probe is in `experiments/`, listed in docs/retired.md).
     pub fn route(&self, v: usize) -> Result<()> {
         self.set_distributor(
             GICD_IROUTER + 8 * (self.spi + v as u32) as u16,

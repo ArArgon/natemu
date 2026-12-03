@@ -208,9 +208,9 @@ read-only disks; see [docs/guide/configuration.md](docs/guide/configuration.md).
 for its settings; the settings for tests and measurements are listed by `natemu --help-debug`.
 
 natemu can also give the guest a simple screen (`[display] device = "bochs"` in that file). To see it in a window and
-use the guest's keyboard and mouse, run `natemu-viewer` beside natemu; see [docs/viewer.md](docs/viewer.md). Other
+use the guest's keyboard and mouse, run `natemu-viewer` beside natemu; see [docs/guide/viewer.md](docs/guide/viewer.md). Other
 programs on the Mac can take pictures of the screen, or type into the guest, through natemu's control socket; see
-[docs/control-api.md](docs/control-api.md).
+[docs/guide/control-api.md](docs/guide/control-api.md).
 
 `target/release/natemu --help` lists every option. natemu exits 0 when the guest powers off,
 2 for any other stop (crash, Ctrl-A x, and a reboot that ends the run) and 1 on a host error. A reboot restarts the

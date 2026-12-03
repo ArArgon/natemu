@@ -19,7 +19,7 @@ pub struct Tlb {
     all: [u64; 3],
 }
 impl Maintenance for Tlb {
-    /// Shadow-cost experiment (docs/restructure/shadow-fault-cost.md): no `isb`. A publish makes an empty slot (or a link
+    /// Shadow-cost experiment (docs/work/shadow-fault-cost.md): no `isb`. A publish makes an empty slot (or a link
     /// to a zeroed table) valid, which needs no TLB maintenance (an invalid descriptor is never cached); the `dsb ishst`
     /// completes the store for the walker. Nothing at EL1 translates a guest address through the shadow tables (the
     /// resident reaches guest memory through its alias, whose tables no install changes), so the only instructions that
@@ -141,7 +141,7 @@ pub fn select(cpl: u64, compat: bool) {
     }
 }
 
-/// Shadow-cost fix (docs/restructure/shadow-fault-cost.md): sets `Control::ram_ipa`, the IPA of guest-physical 0 through
+/// Shadow-cost fix (docs/work/shadow-fault-cost.md): sets `Control::ram_ipa`, the IPA of guest-physical 0 through
 /// the guest-RAM alias. The guarantee is the host's: `prepare` maps the whole backing at one IPA range
 /// (`hv_vm_map(base, IPA, bytes)`) and the alias's low and high RAM spans as data spans at `ram_offset + gpa`, so every
 /// RAM page's IPA is that constant plus its address (host test `ram_alias_is_ipa_linear`). AT S1E1R of the first page

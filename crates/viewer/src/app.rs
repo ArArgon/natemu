@@ -22,7 +22,7 @@ const FRAME: Duration = Duration::from_micros(16_667);
 /// of the whole picture (the Bochs display does not say when the guest drew), so a still screen is looked at less.
 const QUIET_FRAME: Duration = Duration::from_millis(50);
 const QUIET_AFTER: Duration = Duration::from_secs(1);
-/// The size of one `pointer_motion` or `scroll` field (docs/control-api.md: at most 65535 in magnitude).
+/// The size of one `pointer_motion` or `scroll` field (docs/guide/control-api.md: at most 65535 in magnitude).
 const MAX_STEP: i64 = 65535;
 /// Trackpad scrolling: logical pixels per wheel step.
 const PIXELS_PER_STEP: f64 = 24.0;
@@ -47,7 +47,7 @@ enum Note {
 /// natemu-viewer: a window on a running natemu's display, with its keyboard and mouse.
 ///
 /// Click in the window to capture the mouse; Control-Option, pressed and let go on its own, releases it. Closing the
-/// window leaves the VM running. See docs/viewer.md.
+/// window leaves the VM running. See docs/guide/viewer.md.
 #[derive(clap::Parser)]
 #[command(name = "natemu-viewer")]
 struct Args {

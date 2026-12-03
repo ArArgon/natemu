@@ -50,7 +50,7 @@ use crate::{
 /// under [`crate::fkeys::hash`]); `Unified::l2_finds`, `l2_read`.
 /// 58: the guard-dead change (`Control::guard_far_test`, `Unified::forward_none` 5 entries, `guard_checked`); 56 and 57 were
 /// unlanded branches (`xpage-memory`).
-/// 59: a guest-RAM page's IPA by arithmetic (`Control::ram_ipa`, docs/restructure/shadow-fault-cost.md).
+/// 59: a guest-RAM page's IPA by arithmetic (`Control::ram_ipa`, docs/work/shadow-fault-cost.md).
 /// 60: PCID stages 1 and 2 (docs/restructure/pcid-design.md section 5): `Control::pcid`, `pcid_held`, `pcid_seen`,
 /// `pcid_slots`, `writer_slots`, `pcid_switch`; [`system::INVPCID`].
 /// 61: PCID stage 3, the code TLB per slot: `Control::ctlb_gen`, `pcid_code`, `ctlb_globals`.
@@ -2238,7 +2238,7 @@ pub mod cache {
         /// ([`Unified::guard_checked`]) at every forward, not only when the store placed the successor in another
         /// region. Appended.
         pub guard_far_test: u64,
-        /// Shadow-cost fix (docs/restructure/shadow-fault-cost.md): the IPA of guest-physical 0 through the guest-RAM alias,
+        /// Shadow-cost fix (docs/work/shadow-fault-cost.md): the IPA of guest-physical 0 through the guest-RAM alias,
         /// which the resident sets at start (`tables::init_ram_ipa`) when its AT S1E1R of the alias's RAM spans finds them
         /// IPA-linear (the host maps the whole backing at one IPA range, and the RAM spans at `ram_offset + gpa`): a RAM
         /// page's IPA is then this plus its address, with no AT. 0: every page through AT. Appended.

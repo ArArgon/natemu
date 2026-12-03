@@ -867,9 +867,9 @@ choices above; it introduces no new observation:
   and bounded producer frames. Their acceptance does not prove this ABI's fit.
 - [INV-03-04 current contracts](../research/investigations/INV-03-04.md): memory and
   all-writer ordering, admitted routes, publication and retained references.
-- [FEX fixture bindings](../../experiments/track03/codegen-comparison/README.md),
-  [comparison bindings](../../experiments/track03/codegen-comparison/consolidated-bindings.md)
-  and [checkpoint limitations](../../experiments/track03/codegen-checkpoint/README.md):
+- FEX fixture bindings, comparison bindings and checkpoint limitations
+  (`experiments/track03/codegen-comparison/`, `experiments/track03/codegen-checkpoint/`, listed in
+  [retired.md](../retired.md)):
   finite producer/register evidence and the distinction between a root-map
   proposal and an actual validated exporter.
 - [Arm AAPCS64, 2025Q4, section 6.1](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst):
