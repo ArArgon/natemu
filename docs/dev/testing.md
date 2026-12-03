@@ -122,6 +122,9 @@ Iterate quickly and run heavy tests rarely, without giving up the gate:
 The suites grow with every feature; that is expected. What stays low is the cost of each check: a test's time goes
 into the behaviour it checks, not into setting it up.
 
+A practice that applies to many tests belongs in the framework, not in each test: the framework shares set-up,
+shards, places long units by their recorded time, and reports where the time went; a test only declares what it needs.
+
 - **See where a new test's time goes** (`tools/natemu-test times RUN --detail`) and give its cost, and the Mac, in the
   commit.
 - **Share expensive set-up.** Many small programs share one process and many checks one boot, unless start-up itself is
