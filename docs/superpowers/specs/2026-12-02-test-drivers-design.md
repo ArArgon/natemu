@@ -1,501 +1,411 @@
 # Test drivers: the next phase of natemu's test framework (design)
 
-December 2, 2026. Branch `test-drivers` (from `main` aa262cc9). Owner direction of December 2, 2026 is binding; the
-points this spec had to decide itself are marked **[assumed]** and collected in [section 10](#10-owner-decisions-assumed).
-The one open question put to the owner is marked **[owner decision]** ([section 4.7.6](#476-owner-decision-batch-mode-in-this-phase)).
+December 2-3, 2026. Branch `test-drivers` (from `main` aa262cc9). Revision 2: adopts the independent review of
+revision 1 (f5b8ffc9) and the owner's direction on it. Owner direction is binding; points this spec decided itself are
+marked **[assumed]** and listed in [section 10](#10-decisions).
 
-Sources: the code at aa262cc9 (paths below), [testing](../../dev/testing.md) (including "Efficient tests" and "Machines and
-resources"), `tests/README.md`, `AGENTS.md`, and the test-efficiency investigation of December 2 (local report
-`.superpowers/sdd/mu-cleanup-reports/test-efficiency-report.md`: gate runs on the M2 Max of November 24 and of December 2
-at 6f08dcbb, one narrow run on a rented M4). Its numbers are framework runs; the per-program cost split is an
-experiment (one case, `i10-faults`, M4 P cores) and is called one below.
+## 0. In plain words
+
+- Today a test is a script. The framework starts it with a command line and environment variables. The script finds
+  its files, starts natemu, writes results and exits. Every script does these chores again, its own way.
+- After this phase a test is a Python class. You write the part that is the test: which cases exist, how to run one,
+  and how to judge what came back.
+- `family.toml` names your class and gives each case's parameters. No command lines, no paths, no variables.
+- Your class talks to the framework through one object, `ctx`. Ask it for natemu, QEMU, a tool, an input file or a
+  locked answer. Write your checks into `ctx.results`.
+- You declare what your test needs: tools, inputs, builds. The framework checks all of it before anything runs. If
+  something is missing, you get one message listing all of it and how to get it.
+- The framework runs many small programs in one natemu-host process, and proves that nothing leaks between them.
+- The framework splits long tests across cores, keeps long work off slow cores, and picks the smoke sample.
+- The framework answers "how is my run going", "what changed between two runs" and "is this benchmark change real".
+  Nobody reads run folders by hand.
+- Every test keeps checking exactly what it checks today. Test names stay the same.
+- Scripts move over one at a time, each in two small commits, landing on `main` in stages.
 
 ## 1. Intent, and why now
 
-A test should be the behaviour it checks and nothing else. Today a runner case is a Python program launched with an
-argv, configured through environment variables, finding its inputs by path in a shared "input root", starting its own
-natemu-host or natemu processes, writing a results file in one of several shapes, and repeating, per script, the chores
-every test needs. That design was right for moving 700 hand-run scripts under one framework unchanged (the November
-spec's R13.2). It is wrong for what comes next: the suites grow every day, and each test pays its set-up again.
+A test should be the behaviour it checks. Today a runner case is a program launched with an argv, configured through
+environment variables, finding inputs by path in a shared "input root", starting natemu-host or natemu itself, and
+writing results in one of six shapes (`testkit/results.py`'s builders). That design moved 700 hand-run scripts under one
+framework unchanged. It does not scale: the suites grow daily and each test pays its set-up again.
 
-**Growth** (Dec 2 vs Nov 24 gate, M2 Max): wall 34.3 → 62.8 min (+83%); units 352 → 525; unit time 4 h 36 → 6 h 09;
-runner cases declared 200 (Nov 19) → 716 (Dec 2), `system` alone 70 → 237 in 13 days. Cost: the Dec 2 gate spent 353
-test-minutes on about 103,500 checks (junit results at 6f08dcbb), **about 0.20 s per check**.
+**Growth** (test-efficiency investigation of December 2, gate runs on the M2 Max): gate wall 34.3 min (Nov 24) → 62.8 min
+(Dec 2, 6f08dcbb); unit time 4 h 36 → 6 h 09; runner cases declared 200 (Nov 19) → 716 (Dec 2), `system` 70 → 237 in 13
+days. The Dec 2 gate spent 353 test-minutes on about 103,500 checks: about 0.20 s per check (arithmetic).
 
-**Where the time goes:**
+**Where the time goes** (same investigation; the per-program split is an experiment, case `i10-faults`, rented M4,
+P cores):
 
-- **Per-process set-up.** About 66,300 programs (49% of the gate's test time, 173 test-minutes) need only a clean
-  guest between programs, yet each runs as Python `subprocess.run` → natemu-host → VM create → resident load →
-  `fexc --serve` spawn → teardown. Measured on M4 P cores (experiment): 20 ms median, ~25 ms mean per invocation, of
-  which Python spawn 1.5 ms, natemu-host start 4.2 ms, fexc start 2.9 ms, and **12-16 ms VM create/load/teardown**;
-  guest execution is microseconds. The static `fexc` suite (82 test-minutes) is the same pattern: one `fexc` process per
-  compile (`tools/fexc/verify_precision.py`), although fexc has a serve mode proven byte-identical
+- About 66,300 programs (173 test-minutes, 49% of the gate's test time) need only a clean guest between programs.
+  That is about 157 ms per program in the gate (arithmetic), while the same work costs 42-85 ms on M2 Max P cores and
+  210-470 ms on E cores, and about 25 ms on M4 P cores: Python spawn 1.5, natemu-host start 4.2, fexc start 2.9, and an
+  unmeasured 12-16 ms that holds VM create and teardown, resident load, the JSON report and the judge. So much of the
+  gate's cost is placement and Python-side work (each shard recomputing its whole expansion, judging, lock reads), not
+  process start. Nobody has measured the split; the phase starts by measuring it (4.8.1).
+- Placement: 87 units, 154 unit-minutes, on E cores; the four longest units of the gate (11.6-13.8 min) all on E.
+- 18 exclusive units ran serially for 9.0 min; four only because they build natemu in the worktree.
+- 108 smoke runner cases cost 58.8 unit-minutes; 11 of them over 60 s each.
+- The static `fexc` suite (82 test-minutes) starts one `fexc` per compile, although `fexc --serve` exists
   (`tools/fexc/test_serve.py`).
-- **Placement.** 87 units, 154 unit-minutes, ran on efficiency cores, where these units were 3.8-4.5x slower; the four
-  longest units of the gate (11.6-13.8 min) were all on E cores. The scheduler already prefers P cores for known
-  durations (`testkit/sched/policy.py` rule 5), but its slowdown factor is one ~6 s probe per Mac (about 3x on the M2
-  Max) and units with no record are estimated from their suite's mean.
-- **Serial windows and idle.** 18 exclusive units ran back to back for 9.0 min while cores idled; 4 of them are
-  exclusive only because they build natemu in the worktree (`tests/boot/family.toml`); `unit/rust-timed` holds the
-  machine 66 s for a 0.04 s wall-clock test, the rest being nextest's build and listing; `k1-c4` is exclusive because a
-  kill limit was exceeded under load.
-- **Smoke is not a sample.** 108 smoke runner cases cost 58.8 unit-minutes; 11 took over 60 s each (45.6 min), e.g.
-  `i7-faults@1`, 3,157 programs.
-- **Hand-written sharding and variants.** `faults@1..5`, `faults-1@1..5`, `i7-faults@1..2`, `fexc-precision-0..3`,
-  the `-1` (block size 1) and `-m2f`/`-m2a` (AFP hidden) copies are separate TOML entries with argv.
 
-**The chores in the code** (aa262cc9): `tests/**/*.py` is 202 files and 68,820 lines; the 98 `run_*.py` scripts are
-50,376. 107 files under `tests/` parse an argv; `os.environ` appears 93 times; `subprocess.` 246 times; 48 scripts start
-natemu-host through `testkit.program_harness`. The runner harness hands scripts 15 settings through the environment
-(`testkit/harness/runner.py`: `NATEMU_RAW_ROOT`, `NATEMU_STATE_ROOT`, `NATEMU_ANSWERS`, `NATEMU_ANSWERS_LOCK`,
-`NATEMU_ANSWERS_USED`, `NATEMU_ANSWERS_LOG`, `NATEMU_PREBUILT`, `NATEMU_VM_LOCK_HELD`, `NATEMU_QEMU_SYSTEM`,
-`NATEMU_QEMU_IMG`, `NATEMU_QEMU_PIN`, `NATEMU_REFERENCE_BACKEND`, `NATEMU_FEX_ASM`, `CARGO_TARGET_DIR`, `PATH`), plus
-test knobs written into argv (`env NATEMU_TEST_GUEST_STATE_ALIAS=0xffff407abcde0000 python3 ...` in 10 faults cases).
-Inputs are addressed by dated paths in the input root (`{raw}/i7-corpus-20261103-01/programs.json`; 43 `{raw}` uses in
-family files). Host tools are found by hard-coded Homebrew paths (`/opt/homebrew/opt/e2fsprogs/sbin` in
-`tests/io/run_io5.py`, `/opt/homebrew/bin/qemu-img` in `tests/lib/io_common.py`; 20 lines in tests, tools and testkit
-name `/opt/homebrew`) and fail at run time, one at a time.
+**The chores, counted at aa262cc9:** `tests/**/*.py` is 202 files, 68,820 lines; the 98 `run_*.py` scripts 50,376.
+107 files under `tests/` parse an argv; `os.environ` appears 93 times, `subprocess.` 246 times. The runner harness
+passes 15 settings through the environment (`testkit/harness/runner.py`); 10 faults cases set a test knob with `env
+NATEMU_TEST_GUEST_STATE_ALIAS=...` in their argv; 43 family-file uses of `{raw}` name dated input folders; 20 lines in
+tests, tools and testkit name `/opt/homebrew`.
 
-The owner's rule, now in [testing](../../dev/testing.md#efficient-tests): a practice that applies to many tests belongs in
-the framework. This phase makes it true in the code.
+The owner's rule ([testing](../../dev/testing.md#efficient-tests)): a practice that applies to many tests belongs in the
+framework. This phase makes the code follow it.
 
 ## 2. Goals, non-goals, anti-goals
 
 **Goals**
 
-1. A test is a Python class with a few hooks; `family.toml` names the class and gives per-case parameters, variants and
-   needs. No argv, no environment variable in either direction, no subprocess or path lookup in a test.
-2. Everything a selection needs is declared, collected and prepared before any VM starts; one message lists all that is
-   missing and how to get it.
-3. Efficiency is the framework's: batched program execution in natemu-host with a proof of isolation, fexc serve for
-   compile sweeps, automatic sharding and placement from recorded durations, a framework-chosen smoke sample, multi-Mac
-   splits, exclusive claims only for wall-clock checks.
-4. Statistics are the framework's: `status`, `compare`, `bench compare`, `history`, all with `--json`.
-5. One Python environment, managed by uv.
-6. Every family converted within the phase; the argv runner harness, the input root, `tools/raw_root.py`,
-   `tests/lib/testenv.py`'s bootstrap and the `NATEMU_*` test plumbing deleted at its end.
+1. A test is a driver class; `family.toml` names it and gives per-case parameters, variants and needs. A driver module
+   has no argv, no environment variable, no process start and no path lookup: it uses `ctx`.
+2. Every requirement of a selection is declared and prepared before any VM starts; one message lists all that is
+   missing.
+3. The framework owns efficiency: batched program runs with a proof of isolation, fexc serve for compile sweeps,
+   placement and splitting from recorded times, the smoke sample, multi-Mac splits, exclusive claims only where the
+   check needs the machine.
+4. The framework owns statistics: `status`, `compare`, `bench compare`, `history`, all with `--json`.
+5. uv manages testkit's Python environment.
+6. Every script converted within the phase; the argv runner harness and its plumbing removed at its end.
 7. Find the ~50 ms of fixed host-side start-up the MU clean-up added to the `boot-natemu` benchmark.
 
 **Non-goals**
 
-- New tests or wider coverage; changed answers or locks (answer keys stay byte-identical, so nothing is re-seeded).
-- Changing what natemu does; the batch mode is a test-driver subcommand (`crates/driver`), and the one library entry
-  point it may need (a store/pool reset in `natemu::execution`) is test-only (`#[cfg(feature = "testing")]`, as
-  `prepare_with_guest_state_alias` is).
-- Rewriting the scheduler's core rules (`testkit/sched/policy.py`); it gets better inputs, not new policy.
-- The campaign harness's verdicts (`testkit/harness/campaign.py`): it is already framework-driven and moves to the
-  driver form unchanged in what it judges.
-- Benchmarks across Macs; drift canary and stored baselines (`tools/bench/canary.py`) beyond what `bench compare` needs.
+- **Which checks earn their time** (fewer variants, smaller corpora, merged checks) is a separate stream with its own
+  spec, running in parallel. Nothing in this phase removes or thins a check.
+- New coverage; changed answers (answer keys stay byte-identical, so nothing is re-seeded).
+- Changing what natemu does. The batch mode is a test-driver subcommand in `crates/driver`.
+- Keeping the VM between programs (stage C below): it gets its own reviewed design after this phase's measurement.
+- Typed judges: judges read the raw report this phase (4.7).
+- Renaming tests: node ids stay stable (4.4).
+- Remote orchestration of other Macs (4.10).
 
 **Anti-goals** (each a failure of the phase, whatever it saves)
 
-- **A weaker test.** Every case keeps checking exactly what it checks today: same sub-results, same expectations, same
-  negative controls. Saving time by checking less (sampling a variant axis in the gate, dropping a probe, loosening a
-  bound) is out of scope; it would be a separate, owner-approved decision.
-- A long-lived second path: no family half on drivers and half on argv; no harness kept "for later".
-- Chores moved from scripts into agents' discipline. If a rule is worth stating, the framework enforces it.
+- A weaker test: a dropped assertion, a check that can no longer fail, a loosened bound.
+- A long-lived second path: a converted script keeps no argv form; the runner harness is not kept "for later".
+- Chores moved from scripts into agents' discipline: a rule worth stating is enforced by the framework.
 - A pass that came from the batch mode without its isolation proof.
 
 ## 3. Approaches considered
 
 ### 3.1 The test model
 
-| | A. Scripts with a standard context file | B. Imported driver classes (pick) | C. Declarative cases only |
+| | A. Scripts with a context file | B. Driver classes (pick) | C. Declarative cases only |
 | --- | --- | --- | --- |
-| What a test is | today's `run_*.py`, reading one JSON context file instead of argv and env | a class, subclass of a base driver per shape, hooks called by the framework | TOML data: commands, regexes, expected values |
-| Set-up sharing | none: one process per case | per unit (hooks run in the worker), per suite (`setup`) | framework only |
-| Expressiveness | full | full | cannot express judges such as `run_slice1_faults.evaluate` (fault records from prefix states) |
-| Migration cost | low | high (each script's `main` dissolves) | impossible for most suites |
-| Chores left in tests | argv parsing gone, but process start, results writing, path handling stay | none | none |
+| A test is | today's script, reading one JSON context instead of argv and env | a class under a base driver per shape; the framework calls its hooks | TOML data: commands, patterns, expected values |
+| Set-up sharing | none (a process per case) | per unit, and as cached prepared inputs | framework only |
+| Expressiveness | full | full: declarative hooks, plus an imperative `run(ctx, case)` for any flow | cannot express judges such as `run_slice1_faults.evaluate` |
+| Chores left in tests | process start, results, paths | none | none |
 
-A keeps the process boundary that costs 1.5 ms per spawn and blocks set-up sharing, and leaves every chore except
-argv in place. C would push test logic into the framework. **B**, with C's idea kept where it fits: a base driver whose
-cases need only data (a Linux boot whose checks are markers) is used directly from TOML, without a subclass.
+A keeps the per-spawn cost and every chore but argv. C pushes test logic into the framework. **B**, keeping C's idea
+where a base driver needs only data.
 
-### 3.2 Batching program runs
+### 3.2 Making program runs cheaper
 
-| | What | Saves of ~25 ms per program (M4, experiment) | Risk |
+| | What | Bound on the saving (M4 experiment, ~25 ms per program) | Risk |
 | --- | --- | --- | --- |
-| A. Python only | call natemu-host from the driver without a Python wrapper process | ~1.5 ms | none |
-| B. One natemu-host per unit, VM rebuilt per program | drop and re-`prepare` the `Backing` per program (`hv_vm_destroy` in its `Drop`, `crates/host/src/vm.rs`); one process, its dyld and binary load paid once | ~8-9 ms (process, fexc and Python spawns) | low: `run()` already builds everything per description; process-wide statics audited (4.7.3) |
-| C. VM kept, guest reset | keep the VM and resident mapping; reset RAM, vCPUs, store and pool, devices per program | most of the remaining 12-16 ms | real: needs a reset entry point in `natemu::execution`; leaks possible |
-| D. Programs in one guest run | a guest loop over programs | most | changes what is checked (shared tables, warm code store, delivered faults interact): rejected |
+| A. Python side | expand once (cached), judge in the worker, no wrapper process | unknown until measured; in the M2 Max gate most of the 157 ms per program is outside natemu-host | none |
+| B. One natemu-host per unit, VM rebuilt per program | `program::run` in a loop; `hv_vm_destroy` in `Backing`'s `Drop` (`crates/host/src/vm.rs`) | 5.7 ms (Python spawn and host start) with fexc respawned; 8.6 ms if one fexc server is kept and proven | low, with the statics and process-state checks of 4.8 |
+| C. VM kept, guest reset | reset RAM, vCPUs, store, pool, devices | most of the unmeasured 12-16 ms | high: hypervisor-held state (in-kernel GIC, vtimer, stage-2) that no scan of Rust statics sees |
+| D. Programs in one guest run | a guest loop | most | changes what is checked: rejected |
 
-The `natemu` CLI already runs the machine again in one process after a guest reset (`crates/cli/src/main.rs`, `boot()`
-loops over `run()`: "Everything of the run is gone when this returns"), so B follows an existing pattern. **Pick: B,
-then C behind the same protocol**, C landing only when the reset check (4.7.4) passes over every corpus and its gain is
-measured. D is out.
+**Pick:** A and B in this phase, after the measurement of 4.8.1 (owner direction: batch mode is included, after the
+measurement). C is out of this spec.
 
 ## 4. The design
 
-### 4.1 Two levels of drivers
+### 4.1 Base drivers and the two hook styles
 
-Base drivers live in `testkit/drivers/`, one per shape. Test-specific drivers subclass them in the family folder (or
-`tests/lib` when shared) and override hooks. The framework imports and calls them; nothing is launched as a program.
+Base drivers live in `testkit/drivers/`, one per shape; test drivers subclass them in the family folder or `tests/lib`.
+Every base driver offers two styles:
 
-| Shape (base driver) | What the framework does | Hooks a test may override | Today |
-| --- | --- | --- | --- |
-| `ProgramCorpus` | builds the corpus input, expands cases, shards by recorded time, runs batches through natemu-host's batch mode, fetches answers, writes results | `cases(ctx, programs)`, `judge(ctx, case, result, answer)`, `suite_checks(ctx)` | `testkit/harness/programs.py`; 48 scripts on `program_harness` (faults, system, smp, interp) |
-| `LinuxBoot` | builds the guest files, starts natemu per boot from the case's launch, captures serial, enforces timeouts, refuses kernel BUG/Oops/panic lines (`testkit.results.FORBIDDEN`) | `boots(ctx, case)`, `guest_script(ctx, case)`, `check(ctx, case, boot)` | io, devices, diag, system boot cases, `boot-smoke` |
-| `Session` (interactive) | a pty console, a transcript, per-step timeouts, snapshots | `steps(ctx, case, console)` (expect/send) | `run_fw_boot.py`, `run_fw_install.py`, `run_fw_shell.py`, `run_fw_gui.py` |
-| `Bench` | the whole machine, platform devices off, builds at `--at REV`, per-machine records, noise | `measure(ctx, case)` → metrics | `testkit/harness/bench.py` over `tools/bench/*.py` |
-| `Static` | no VM; a served fexc; sharding | `cases(ctx)`, `check(ctx, case)` | `tests/static`, `tools/fexc` checks |
-| `Units` | nextest and pytest, as today | none | `testkit/harness/units.py` |
-| `Campaign` | as today | `verdict` (already a function) | `testkit/harness/campaign.py` |
+- **Declarative:** `runs(ctx, case)` yields runs (what to start, with which options, and the check names each run
+  produces); `judge(ctx, run, result)` yields one or more checks. The framework batches, splits and retries runs.
+- **Imperative:** `run(ctx, case)` does the case its own way with `ctx` only and writes any number of checks to
+  `ctx.results`. It is the escape hatch for flows that are not map-then-judge; it still has no argv, env, paths or
+  process handling.
 
-### 4.2 Driver API
+The declarative form is a convenience over `run`; a base driver's default `run` drives `runs` and `judge`.
 
-```python
-# tests/faults/slice1_faults.py
-from testkit.drivers import ProgramCorpus, Requires, Case, Verdict
-from testkit.programs import Program, Result
+| Base driver | The framework does | Today |
+| --- | --- | --- |
+| `ProgramCorpus` | builds the corpus, expands cases (a prepared input), runs batches through natemu-host, looks up answers, records checks | `testkit/harness/programs.py`; 48 scripts on `testkit/program_harness.py` |
+| `LinuxBoot` | guest files, natemu sessions from the case's launch, serial capture, timeouts, the kernel BUG/Oops/panic refusal (`testkit.results.FORBIDDEN`) | io, devices, diag, system and boot cases |
+| `Session` | a pty console, transcript, per-step progress timeouts, snapshots | `run_fw_boot.py`, `run_fw_install.py`, `run_fw_shell.py`, `run_fw_gui.py` |
+| `Bench` | the whole machine, platform devices off, builds at a revision, per-machine records, noise, one definition of `t0` | `testkit/harness/bench.py` over `tools/bench` |
+| `Static` | no VM, a served fexc | `tests/static`, the `tools/fexc` checks |
+| `Units` | nextest and pytest | `testkit/harness/units.py` |
+| `Campaign` | as today, its `verdict` functions unchanged | `testkit/harness/campaign.py` |
 
-class Slice1Faults(ProgramCorpus):
-    requires = Requires(inputs=['slice1'], artifacts=['natemu', 'fexc'])   # QEMU only when seeding: seed_requires
+The three family-local harness classes convert like scripts: `tests/boot/built_inputs.py:Runner` (10 suites) becomes a
+`LinuxBoot`/`Session` subclass whose inputs are declared recipes; `tests/bench/census_harness.py:Census` and
+`tests/bench/fw_boot.py:FwBoot` become `Bench` subclasses.
 
-    @dataclasses.dataclass
-    class Params:                    # validated at collection: an unknown or mistyped key fails collection
-        corpus: str = 'slice1'
-        probes: bool = True
-        window: bool = True
-        paging: bool = True
-        guest_state_alias: str | None = '0xffff407abcde0000'
+### 4.2 The hooks, checked against the hardest scripts
 
-    def suite_checks(self, ctx):     # once per suite and variant, not per shard (was: `shard.last`)
-        ...                          # access_cells: each paging program faults at its own access in some cell
+| Script | Its flow | How it maps |
+| --- | --- | --- |
+| `tests/smp/run_slice3_vm.py corpora` | N programs shuffled into one multi-vCPU run; one run yields N checks; `--parallel 2` VMs at once | `runs` yields one run per group with N check names; `judge` yields N checks. Parallel VMs: the case's `needs.cores`, the driver's runs started concurrently by the framework |
+| same, `kicks` | oversubscription (P x N above the core count) is the condition under test | `concurrent = P` declared on the case: the framework starts P runs at once and does not lower it to fit; the claim says why (`concurrency` class, 4.9) |
+| same, `contain` | per check a run, its wall-clock bound, the `teardown:` stderr line, then a follow-up fresh run; order matters | `run(ctx, case)`: `ctx.programs(fresh=True).run(...)` gives report, stderr, exit status and elapsed time; the follow-up is the next call |
+| same, `litmus` | R runs of K iterations per cell, judged by set membership over all | `runs` yields R runs per cell; `judge` receives the cell's results together (`group = cell`, an indivisible group, 4.9) |
+| `tests/system/run_k1.py` | counters compared across runs and against a base host and runtime; five variant builds (perf, page-study, pcid-study, link-check, io-test-hooks) built by its own cargo calls; re-entered as a subprocess by `run_s4a.py`, `run_pic.py`, `run_stop.py` (`NATEMU_K1_SUBRUN`) | `run(ctx, case)`, `fresh = "cold-store"`; the builds are artifacts (`ctx.artifact('runtime', features=['perf'])`, `ctx.artifact('host', rev='base')`); the three callers import K1's logic module and call its function, no subprocess |
+| `tests/system/run_pcid_mutations.py` | patches resident sources, builds each mutant, runs a `run_pcid.py` case and variant against it, requires red | `run(ctx, case)` with `ctx.artifact('runtime', patch=PATCH)` (built in preparation, keyed by the patch; no source tree is edited in place) and `ctx.run_case('pcid/<case>', variant, artifacts=...)`, which returns that case's checks |
+| `tests/io/run_io_coverage.py` | a write launch, host-side fsck, hashes and `qemu-img` check/compare/map, then a verify launch that depends on those facts; refusals that must exit non-zero; `RLIMIT_FSIZE` on natemu; `hdiutil detach` | `run(ctx, case)` with `ctx.natemu(..., rlimits={'fsize': N})` sessions, `ctx.run('e2fsck', ...)`, `ctx.run('qemu-img', ...)`; exit status and stderr from the session |
 
-    def cases(self, ctx, programs: list[Program]):
-        # today's expectations(programs, probes(...)): page mutations, paging cells, built-in probes; test logic, unchanged
-        for name, run, expect in expectations(ctx, programs, ctx.params):
-            yield Case(name=name, run=run, expect=expect)
+### 4.3 Lifecycle
 
-    def judge(self, ctx, case, result: Result, answer) -> Verdict:
-        return evaluate(case.expect, result)                       # today's evaluate(), unchanged
-```
+1. **Collection** (controller): load `family.toml`, import driver classes (`tests/` is a package: `tests.faults.slice1_faults`;
+   no `sys.path` bootstrap), validate `params` against the driver's `Params` dataclass, expand variants, and read each
+   suite's **locked case manifest** from `tests.lock`: the case and check names per suite and variant. Collection
+   imports no test logic to list tests, builds nothing, and is instant; `-k`, tiers, known-bug globs and
+   `--collect-only` work on these names as today.
+2. **Preparation** (controller, under the prepare claim, before any VM): every requirement (4.6), and **expansion as a
+   prepared input**: a driver's `cases(ctx)` runs here once, keyed by the corpus hash, the driver's logic sources and
+   the answers it read. In seed mode this is where QEMU runs. Its output is serialized cases on disk (JSON data, no
+   closures; today's case tuples already are). If the expansion's names differ from the lock's manifest, the suite is
+   `stale-lock`: a check that disappears is a lock diff, never a quiet pass.
+3. **Units** (controller): pack cases (or, where the driver allows, a case's checks) into units by recorded per-check
+   time (4.9), claim cores, start workers.
+4. **Unit** (worker): load only its slice of the expansion; `setup(ctx)` once; per case the run hooks; `teardown`. A
+   hook that raises fails its case with the message; a hang is caught by the progress timeout (4.9).
+5. **Report**: `ctx.results` becomes pytest results as today (`testkit/collect.py` `emit_sub`); a passed case's
+   `ctx.out` is dropped, a failed one's kept.
 
-**Class attributes:** `requires` (4.5), `Params` (a dataclass; per-case `params` in TOML must fit it), `kind`
-(deterministic | judged | bench | units: from the base, today's `kind` key), `fresh` (4.7.5: `None` or a reason class),
-`answers` (whether the suite looks up locked answers).
+A unit's ordered case list is written to the run folder; `run --repro RUN:UNIT` reruns exactly that unit in that order.
 
-**Lifecycle** (all in today's worker subprocess per unit, `testkit/runloop.py`):
-
-1. *Collection* (controller): load `family.toml`, import the class (`tests.<family>.<module>`; `tests/` becomes a
-   package, so no `sys.path` bootstrap line), validate `params`, expand variants, gather `requires`.
-2. *Preparation* (controller, before any VM): every requirement of the selection (4.5).
-3. *Expansion and units* (controller): call `cases()` on the prepared inputs (corpus and static drivers), giving each
-   case its node id (`-k` selects among them); pack cases into units by recorded time (4.8); claim cores; start workers.
-   Today the programs harness reads its case names from the lock at collection; expansion after preparation is what
-   lets a corpus be an input rather than a file the test finds.
-4. *Unit* (worker): `driver = Class(); driver.setup(ctx)` once (e.g. the batch host, a prepared disk image),
-   per case the shape's run hook and `judge`/`check`, `driver.teardown(ctx)`. A hook that raises fails its case with the
-   exception's message, never the unit; a hang is the unit's timeout (the controller kills the worker's group, as today).
-5. *Report*: the framework turns `ctx.results` into pytest results (`testkit/collect.py`'s `emit_sub`), drops a passed
-   case's `ctx.out`, keeps a failed one's.
-
-### 4.3 family.toml
+### 4.4 family.toml
 
 ```toml
 [[suite]]
 name = "faults"
-driver = "slice1_faults.Slice1Faults"     # a module in this folder or tests/lib; a bare name is a base driver
-matrix = { "engine.max_block" = [0, 1] }
+driver = "slice1_faults.Slice1Faults"      # module in this folder or tests/lib; a bare name is a base driver
 params = { guest_state_alias = "0xffff407abcde0000" }
 
-[suite.cases.slice1]                       # was faults@1..5 and faults-1@1..5
-params = { corpus = "slice1" }
-[suite.cases.i7]                           # was i7-faults@1..2 and i7-faults-1@1..2
-params = { corpus = "i7", probes = false }
+[suite.cases."faults@3"]                    # case names unchanged: node ids stay stable
+params = { corpus = "slice1", shard = "3/5" }
+[suite.cases."faults-1@3"]
+params = { corpus = "slice1", shard = "3/5", max_block = 1 }
 ```
 
-- Suite keys: `name`, `driver`, `params`, `matrix`, `variants` (an explicit list of variant tables where the product is
-  wrong: `i5c`'s AFP-hidden-fast and AFP-hidden-accurate without AFP-real-accurate), `needs`, `smoke`, `launch` (natemu's
-  launch table, as today, `testkit/launchfile.py`), `timeout`. Case keys: `params`, `launch`, `needs`, `smoke`,
-  `timeout`. Gone: `argv`, `env`, `harness`, `kind`, `judge`, `builds`, `{raw}` and every path placeholder.
-- A family's `rules.py` (`applies`) and `known-bugs.toml` stay as they are.
-- `needs` keeps `cores`, `perf`, `mixed`, `network`, `exclusive`; `exclusive` and `perf` take a `why` whose class is
-  checked: `wall-clock` (a bound in seconds is the check), `whole-machine` (the check needs every core busy, e.g. 64
-  vCPUs), or `tso` (M1 efficiency cores). "Builds natemu", "timed out under load" and speed are not reasons (4.8).
+- **Node ids stay stable.** A converted case keeps its name and check names, so durations, `known-bugs.toml` globs,
+  `[suite.expected]`, history and prose keep working. A case's `shard` param still names its slice; the framework may
+  additionally split a long case's checks across units (they report under the same node id). Merging shards or
+  renaming is left to a later change with a rename map.
+- Suite keys: `name`, `driver`, `params`, `matrix`, `needs`, `smoke`, `launch` (natemu's launch table, as today), `tier`,
+  `timeout`. Case keys: `params`, `launch`, `needs`, `smoke`, `timeout`, and the kept keys below.
+- Kept, with framework meaning: `rerun` (14 cases: the framework reruns a failed case once and reports both),
+  `seed_only` (40: runs only under `natemu-test seed`), `remote` (bench: the work runs on the x86 box through
+  `ctx.remote`, no exclusive window), `shared_cores` (bench), `reference_overrides` (programs), `judge_on_zero` (becomes
+  the driver's own negative-control check). Gone at a script's conversion: `argv`, `env`, `harness`, `builds`, `{raw}`
+  and every path placeholder.
+- `rules.py` (`applies`) and `known-bugs.toml` are unchanged.
 
-### 4.4 The context object
-
-`ctx` is the only interface a driver uses; everything else the framework does around it.
+### 4.5 The context object
 
 | Member | What | Replaces |
 | --- | --- | --- |
-| `ctx.params` | the case's `Params` instance | argv options |
-| `ctx.variant` | the variant's values (`ctx.variant['engine.fp']`) | `--max-block`, `-m2f` copies |
-| `ctx.launch` | a `LaunchFile` rendered from the suite's and case's tables, the variant and placement (hidden features), with `engine.compile_cache` set; a driver edits a copy | `--launch {launch}` |
-| `ctx.natemu(launch=None, name=...)` | a `Natemu` session (`testkit/launch.py`): `start`, `stop`, `wait_for`, `console` (pty), `serial()`, `stop_reason`, `exit_status`; its files under `ctx.out/name` | `{natemu_stub}`, `Natemu(a.natemu, ...)` |
-| `ctx.programs()` | the batch client (4.7): `run(description, **options) → Result`; `fresh=True` for a one-shot process | `program_harness.command` + `subprocess.run` |
-| `ctx.tool(name)` | a declared host tool (4.5): `ctx.tool('e2fsprogs').bin('mke2fs')` | `/opt/homebrew/...`, `shutil.which` |
-| `ctx.input(name)` | a declared input's cache entry (corpus, image, kernel) | `RAW_ROOT / 'io3-block-20261108-01/...'` |
-| `ctx.artifact(name)` | a build of this repository: `natemu`, `fexc`, `runtime-perf`, `runtime-page-study`, `host-io-hooks`, `fexc@base` | `{natemu_host}`, `{fexc_base}`, scripts running `cargo build` themselves (`tests/system/run_k1.py`) |
-| `ctx.fexc()` | a served compiler (`fexc --serve`) for static drivers | one `fexc` process per compile |
-| `ctx.out` | the case's folder | `--out {out}` |
-| `ctx.results` | `testkit.results.Results`, the one format | `results.json` in six shapes (`from_groups`, `from_report`, ...) |
-| `ctx.answers` | locked reference answers: `get(key)`, `view(...)`, `derive(...)`; seeding, locked and live modes are the framework's | `NATEMU_ANSWERS*`, `ANSWER-MISSING` exit codes |
-| `ctx.log` | the case's log | `print` |
-| `ctx.deadline` | the case's time budget | per-script `--timeout` |
+| `ctx.params`, `ctx.variant` | the case's `Params` instance; the variant's values | argv options |
+| `ctx.launch` | the rendered `LaunchFile` (suite and case tables, variant, hidden features, compile cache); drivers edit a copy | `--launch {launch}` |
+| `ctx.natemu(launch, name, rlimits=, env=)` | a session (`testkit/launch.py`'s `Natemu`): start, stop, `wait_for`, pty `console`, `serial()`, `stop_reason`, `exit_status`, `stderr()` | `{natemu_stub}`, `preexec_fn` |
+| `ctx.qemu(argv-free spec, name)` | a QEMU session like `ctx.natemu`, on the pinned build; QEMU is a live control in 7 boot and 25 bench cases, not only a seeding tool | `NATEMU_QEMU_SYSTEM` |
+| `ctx.programs(fresh=False)` | the batch client (4.8): `run(description, options, deadline) → Result` with report, stderr, exit status, elapsed | `program_harness.command` + `subprocess.run` |
+| `ctx.run(tool, args, env=, input=, timeout=)` | runs a declared tool, returns status and output | `subprocess.run` of e2fsck, debugfs, qemu-img, ar, sh |
+| `ctx.spawn(tool or python callable, ...)` | a helper process the framework reaps (an HTTP server, a fake network peer) | `subprocess.Popen` in scripts |
+| `ctx.remote()` | the x86 box from machine configuration: run, copy, KVM boot | `NATEMU_X86_HOST` |
+| `ctx.tool(name)`, `ctx.input(name)`, `ctx.artifact(name, features=, rev=, patch=)` | declared tools, inputs and builds (4.6) | `/opt/homebrew/...`, `RAW_ROOT/...`, scripts' cargo calls |
+| `ctx.run_case(name, variant, artifacts=)` | runs another suite's case against given artifacts and returns its checks (mutation tests) | a script starting another script |
+| `ctx.fexc()` | a served compiler | one `fexc` per compile |
+| `ctx.cores` | the granted cores and their class | `--parallel`, `-j` guesses |
+| `ctx.out`, `ctx.state` | the case's folder; a per-machine state folder for locks and caches a test keeps | `--out`, `NATEMU_STATE_ROOT` |
+| `ctx.results` | `testkit.results.Results`, the one format | six result shapes |
+| `ctx.answers` | locked answers: `get`, `view`, `derive`; seed, locked and live modes are the framework's | `NATEMU_ANSWERS*` |
+| `ctx.log`, `ctx.deadline` | the case's log; its time budget | `print`, `--timeout` |
 
-`tools/reference/answers.py` today reads its mode from `NATEMU_ANSWERS` and is called deep inside test logic
-(`answers.view`, `answers.derive` in `tests/faults/run_slice1_faults.py`). It becomes an `Answers` object with the same
-key scheme; the framework sets the current one for the duration of a case in a `contextvars.ContextVar` that only
-`answers.py` reads, so deep helpers keep their call sites **[assumed]**. Drivers use `ctx.answers`.
+`tools/reference/answers.py` reads its mode from the environment today and is called deep in test logic, including from
+pool threads (`run_slice3_vm.run_groups`, `run_m3`, `run_interp_natemu`). It becomes an `Answers` object set
+**process-wide at unit start** (a worker runs one suite against one lock), with `with answers.scope(case):` around a
+case only to attribute used keys. No `ContextVar`: threads do not inherit them.
 
 Framework user settings that are environment variables today (`TESTKIT_SEED_ANSWERS`, `TESTKIT_BENCH_AT`,
 `TESTKIT_BENCH_VCPUS`, `TESTKIT_PART_ARGS`, `TESTKIT_KEEP_OUTPUTS`, `NATEMU_X86_HOST`, `NATEMU_TEST_E_SLOWDOWN`,
-`NATEMU_TEST_CACHE_CAP`) become command options (`natemu-test seed`, `run --at REV`, `run --param vcpus=4`, `run
---keep-outputs`) or per-machine configuration (`config.toml`: the x86 host, the cache cap) **[assumed]**.
+`NATEMU_TEST_CACHE_CAP`) become command options or per-machine configuration **[assumed]**.
 
-### 4.5 Resources: declared, prepared, never discovered
+The "no chores" rule applies to **driver modules** and the logic modules they import: no `subprocess`, `os.environ`,
+`argparse` or hard-coded path, only `ctx`. Unit tests (`test_*.py`) may patch the environment and start processes.
 
-Three kinds of requirement, each declared once:
+### 4.6 Resources: declared, prepared, never discovered
 
-- **Tools** (on the Mac, not built by the framework): `tests/resources.toml` gains `[tool.<name>]`:
+- **Tools** (on the Mac): `tests/resources.toml` gains `[tool.<name>]` with how to get it (`brew = "e2fsprogs"`), the
+  binaries, an optional version check. Tools are declared **where they are used**: by a driver, and by an input recipe
+  (`testkit/inputs.py` recipes use e2fsprogs, `container`, zstd). The selection's tool set is the closure over drivers,
+  their inputs and those inputs' recipes, and it is **always checked**, cache hit or miss, so a Mac that loses its cache
+  loses only time.
+- **Inputs**: pinned downloads (`[resource.*]`), corpora (`[input.*]`: generator, args, sources; 4.7), recipes (today's
+  functions, registered by name), and case expansions (4.3). Each is a cache entry; the input root
+  (`testkit.inputs.root()`) and `tools/raw_root.py` go.
+- **Artifacts**: today's builds plus every variant build scripts make themselves (`run_k1.py`'s five), builds at a
+  revision (`rev='base'`), and patched builds for mutation tests. The four boot cases exclusive because they "build
+  natemu in the worktree" become artifact requirements.
 
-  ```toml
-  [tool.e2fsprogs]
-  brew = "e2fsprogs"            # how to get it; keg-only: the prefix comes from `brew --prefix e2fsprogs`
-  bin = ["mke2fs", "e2fsck", "debugfs"]
-  version = { cmd = ["mke2fs", "-V"], min = "1.47" }
-  [tool.zstd]
-  brew = "zstd"
-  [tool.container]
-  brew = "container"
-  check = ["container", "system", "status"]
-  ```
-
-  The framework resolves each path once (Homebrew's prefix, then `PATH`), checks version and the `check` command, and
-  records what it found in the run. No test names a path.
-- **Inputs** (built or fetched into the cache): pinned downloads (`[resource.*]`, as today), corpora (`[input.*]` with
-  generator, seed and sources: 4.6) and recipes (today's functions in `testkit/inputs.py`, registered by name). An input
-  is a cache entry of its own; the input root (`testkit.inputs.root()`, one folder of hard links with dated names) and
-  `tools/raw_root.py` go.
-- **Artifacts** (built from this repository): today's `testkit/artifacts.py` builds, plus the variant residents and
-  hosts that scripts build themselves (`run_k1.py` builds `perf`, `page-study`, `pcid-study` and `io-test-hooks`
-  variants into `target/` with its own cargo calls under `NATEMU_PREBUILT`). The four `boot` cases that are exclusive
-  because they "build natemu in the worktree" become artifact requirements, built in preparation.
-
-A driver class declares `requires` (and `seed_requires`, what seeding adds: the pinned QEMU, the x86 host, collected only
-by `natemu-test seed`); a case's params may add to it through a `requires(params)` class method (a case
-whose corpus is `i7` needs input `i7`). The controller collects the union over the selection and, before any unit:
-
-1. checks every tool, without a claim; then
-2. builds or fetches inputs and artifacts (`testkit/prepare.py`, its claims unchanged);
-3. on any failure, prints **one** message listing every missing tool with the command that installs it (`brew install
-   e2fsprogs zstd acpica`), every input that failed with its reason, and the cases each blocks, and stops: nothing is
-   run. (Today a missing tool is a `BuildFailure` of the first input that needs it, or a script's `SystemExit` mid-run.)
-
-`tools/natemu-test prepare` is the same collection and steps 1-3; `tools/check_setup.py` reads the same declarations
+Before any unit, the controller: checks every tool; estimates the size of missing inputs and artifacts against free
+disk; then builds and fetches (`testkit/prepare.py`, claims unchanged). On failure it prints one message: each missing
+tool with its install command (`brew install e2fsprogs zstd acpica`), each failed input with its reason, the disk
+shortfall, and the cases each blocks; nothing runs. `tools/natemu-test prepare` is the same steps; `seed_requires`
+(QEMU, the x86 box) is added only by `natemu-test seed`. `tools/check_setup.py` reads the same declarations
 **[assumed]**.
 
-### 4.6 Corpora, `Program`, answers
+### 4.7 Corpora, `Program`, answers
 
-**Corpora are inputs.** `[input.slice1] generator = "tools/reference/gen_slice1.py"`, `args`, `sources` (fingerprinted, as
-`testkit/lock.py` does for program suites today), built once into the cache. Today `run_slice1_faults.py` runs
-`gen_slice1.py` into `--out` in every one of its 10 cases; `i7` comes from a dated folder of the input root.
+Corpora are declared inputs built once (today `run_slice1_faults.py` regenerates the slice-1 corpus with a
+`gen_slice1.py` subprocess in each of its 10 cases). `testkit.programs.Program` is the typed description (fields,
+`from_json`, `description()`, `with_()`); `Result` wraps the report. **This phase judges keep reading the raw report**
+(`result.raw`, today's dict of hex strings), so `run_slice1_faults.evaluate` and its peers move unchanged; the types are
+used at the framework boundary (corpus loading, descriptions, the batch protocol). Judges move to typed fields later,
+one at a time, under the mutant check (6.4). Answers stay locked per program in `tests.lock` with unchanged keys;
+seeding (`natemu-test seed`) keeps the two-run agreement rule.
 
-**`testkit.programs.Program`** is a typed program description: `name, rip, rflags, gpr[16], code: bytes,
-memory: [(addr, bytes)], fsbase, gsbase, cpl, sse, asm, flow annotations, reference_program`; `Program.from_json`,
-`description()` (run-program's text format, today `tests/lib/run_slice1_vm.py:description`), `with_(**changes)`.
-**`Result`** is the driver's report, typed: `stop, reason, rip, fault, gpr, rflags, memory, pages, stats,
-frame_intact`, with `normalize(mask)` and `answer_hash()` (today `testkit/harness/normalize_programs.py`). They replace the
-per-script `ref.num`/`ref.hx`/`int(x, 16)` handling of hex strings and dicts. The JSON formats on disk and in the lock do
-not change.
+### 4.8 Batch mode in natemu-host
 
-**Answers stay locked per program in `tests.lock`**, keys unchanged. The `ProgramCorpus` run of one unit:
+#### 4.8.1 Measure first
 
-1. take the unit's cases (expanded at collection from the corpus input and the `cases` hook; default: one case per
-   program; the matrix key `engine.max_block` is run-program's block limit, as in today's programs harness);
-2. send them to the batch host in order (4.7), with the variant's options (`engine.max_block`, `engine.fp`, hidden
-   features);
-3. for each result: a declared limit (`run_slice1_vm.declared_limit`) is `unsupported`; else `judge(ctx, case, result,
-   ctx.answers[case])` (default judge: today's `Programs.run`, normalized-state hash against the lock, page checks, the
-   `approx` judge);
-4. write `ctx.results`; reuse unchanged outputs as today (`reused`).
+Before any batch code: add `perf::mark` for `prepared`, `run` and `destroyed` in `program::run`
+(`crates/driver/src/drivers/program.rs`, which marks only `main` today; `drivers/linux.rs` has such marks), and profile
+the Python side of one class-(a) unit on the M2 Max (a question case: one unit, one run). The split decides what this
+phase builds: the Python-side work (expansion cached, judging in the worker), stage B, whether one fexc server is kept,
+and whether a cheap setting change (for example a smaller `machine.ram` for corpus suites, if mapping 2 GiB is the cost)
+gets most of the gain. The result is recorded as a framework case and its numbers go in the plan.
 
-Seeding (`natemu-test seed FAMILY [SUITE]`) runs the same expansion with `ctx.answers` in seed mode, twice, and keeps
-only answers both agree on (today's `lock --from-run` rule).
+#### 4.8.2 Protocol (stage B)
 
-### 4.7 Batch mode in natemu-host
-
-#### 4.7.1 Protocol
-
-A new subcommand beside `run-program` (`crates/driver/src/drivers/mod.rs`):
-
-```
-natemu-host --config LAUNCH [--set K=V ...] RUNTIME serve-programs FEXC
-```
-
-It reads one JSON request per line on stdin and writes one JSON line per request on stdout, in order:
+`natemu-host --config LAUNCH RUNTIME serve-programs FEXC` reads one JSON request per line and answers each in order:
 
 ```json
-{"id": "c0042", "description": "<run-program text>", "work": "/.../c0042",
- "options": {"max_block": 1, "code_shape": true, "guest_state_alias": "0xffff407abcde0000"},
- "set": {"engine.fp": "accurate"}}
-{"id": "c0042", "ok": true, "report": { ...exactly run-program's stdout JSON... },
- "teardown": "<the teardown: line>", "ns": {"prepare": 0, "run": 0, "teardown": 0}, "reused_vm": false}
+{"id": "c0042", "description": "<run-program text>", "work": "/.../c0042", "deadline_ms": 30000,
+ "options": {"max_block": 1, "code_shape": true, "guest_state_alias": "0xffff407abcde0000"}, "set": {"engine.fp": "accurate"}}
+{"id": "c0042", "ok": true, "report": {"...": "run-program's stdout JSON"}, "stderr": "<everything the run wrote>",
+ "status": 0, "ns": {"prepare": 0, "run": 0, "destroy": 0}, "invariants": {"threads": 3, "fds": 11, "maps": 412}}
 ```
 
-`ok: false` carries `error` (what `run-program` would have printed and exited 1 with). `options` is an **allowlist**
-of `run-program`'s `Args` that leave no process-wide state: the description, `max_block`, `code_shape`, `strict`,
-`entry_ends`, `max_instructions`, `place`, `code_bytes`, `guest_state_alias`, `device_at`, the watchdog; the builder
-completes it from the class-(a) scripts' actual calls. Everything else (`--forge-*`, `--tamper*`, `--kill-compiler`,
-`--stall-compiler`, `--ignore-kicks`, the `io_*` fixtures, `--mapped-hold`, `debug.run.perf_log`) is refused in batch: such
-a case is `fresh` (4.7.5). A process crash ends the batch: the client marks the request in flight as failed with the
-crash, restarts the host and continues; that request is rerun once alone, and both outcomes are reported (a crash only
-in batch is a failure of the batch mode, never a pass).
+`stderr` is the run's whole standard error (45 of the 48 `program_harness` scripts read it; several judge by it:
+`teardown:` lines, `s3b:` lines). `status` is what `run-program` would have exited with. `options` is an allowlist of
+`run-program`'s `Args` that leave no process-wide state; the rest (forging, tampering, compiler kill or stall,
+`--ignore-kicks`, the `io_*` fixtures, mapped holds, the perf log) is refused and such a case is `fresh`. A crash ends
+the batch: the request in flight fails with the crash, the host restarts, and that request reruns alone; both outcomes
+are reported, and a crash only in batch fails the batch mode, never passes.
 
-`ProgramCorpus` uses it through `ctx.programs()`; a `fresh` case gets today's one-shot `run-program`.
+#### 4.8.3 Proving the reset
 
-#### 4.7.2 Stage B: one process, VM rebuilt per program
+Stage B rebuilds the VM per program, so the risk is process-wide state, not guest state. Three checks, all
+framework-owned:
 
-`program::run` builds everything per description already (backing, `Builder`, `Devices`, vCPUs, stop bookkeeping) and
-destroys the VM in `Backing`'s `Drop`. Stage B calls it in a loop with the process-wide state handled (4.7.3). The
-`fexc --serve` child (`crates/host/src/execution.rs`, `spawn`) is respawned per program in stage B; keeping one server
-for the batch is allowed only once the reset check passes with it kept (`tools/fexc/test_serve.py` already shows a served
-compiler answers byte-identically in any order, including "same RIPs with other bytes in between").
+1. **Statics, scanned.** A test in `crates/driver` lists every `static` and `thread_local!` in `crates/host`,
+   `crates/driver`, `crates/abi` and `crates/qcow` against one table giving each a batch disposition (refused, reset,
+   checked zero, harmless). At aa262cc9 that includes `FORGED_ENTRY` (refused), `perf::LOG`/`FAILED` (perf log refused),
+   `sampler::SIGNALS`/`SIGNAL_TOGGLES`, `diag::INSPECT`/`INSPECTING`, `execution.rs` `LOGGED` (first 32 refusals per
+   process go to stderr: per process, so batch stderr would differ unless reset), two `SAID: Once`, `OUT`,
+   `Channel::new`'s `COUNT`, the `PREFIX_HASHES` thread-local, `compile_cache.rs` `SHARED`, `probe.rs`
+   `PRINTED`/`VIEW`, `admission.rs` `SCRATCH`, `crates/abi` `fptrap.rs` `PAGE`, `qcow` `WARNED`. A new static fails the
+   test until it has a disposition.
+2. **State equality with a pristine snapshot.** A test-only verify mode snapshots, at the first prepare, what a fresh
+   process would start from (the statics' values, the freshly prepared backing: resident pages, store and pool
+   metadata, initial vCPU and system registers, GIC and timer state as Hypervisor.framework reports it) and compares
+   every later prepare against it. It runs on the sampled programs of every run and on every program under
+   `--reset-check full` (at the change that lands the batch mode, and at any change to the statics table or the reset
+   code). State that cannot be read back is recreated, never reset.
+3. **Process invariants after every program:** thread count, open file descriptors and mapping count equal the
+   baseline (reported per response); a drift recycles the host and is a batch-mode failure.
 
-#### 4.7.3 What must be reset
+Besides these, a differential check compares full reports (not only answer hashes) of sampled programs batched against
+fresh, including right after a "dirty neighbour". The sample rotates so the whole corpus is covered over a stated
+number of gates, its size set from the check's recorded cost. Each check is shown to fail: a test-only setting that
+skips one reset item must turn it red.
 
-From the code (aa262cc9), process-wide state in `crates/host` and `crates/driver` (17 top-level statics, 19
-function-local):
+Under stage B every program still goes through VM create, resident load, the initial flush and a cold compile, so the
+cold path keeps the coverage it has today. Thousands of VM create/destroy cycles in one process are untried: the first
+`--reset-check full` run is also that soak.
 
-| State | Where | In batch |
-| --- | --- | --- |
-| `FORGED_ENTRY` (`OnceLock`, "set twice" error) | `drivers/program.rs:1161` | refused (forging is `fresh`) |
-| `perf::LOG` (`OnceLock`), `perf::FAILED` | `host/src/perf.rs` | refused per program (`perf_log` is `fresh`) |
-| `GIC` mutex | `host/src/vm.rs:93` | a lock only; no state |
-| `sampler::SIGNALS`, `SIGNAL_TOGGLES` | `host/src/sampler.rs` | must read zero at each program's start (checked) |
-| `diag::INSPECT`, `INSPECTING` | `host/src/execution/diag.rs` | reset per program |
-| `virtio::profile` counters | `host/src/virtio/profile.rs` | not reached by run-program fixtures allowed in batch (checked) |
-| `linux.rs` `ASKED`, `TARGET`, `TERMINAL` | `host/src/linux.rs` | boot-linux only |
-| the guest-state alias | `execution::prepare_with_firmware` draws a random one per call | as fresh: random per program unless `guest_state_alias` is given |
-| VM, guest RAM, resident, code store and pool, answer map | `execution::prepare_with_*` | stage B: rebuilt; stage C: reset |
-| `Builder` placement, `Devices` registry, irq/clock install, UART, test devices, mapped regions | `program::run` locals | rebuilt (both stages) |
-| per-vCPU state, stop and watchdog bookkeeping, vCPU threads | `program::run` | rebuilt (stage C recreates vCPUs: INIT/SIPI state) |
-| `fexc --serve` child | `execution.rs` | respawned (stage B) or kept once proven |
+#### 4.8.4 Programs that need a fresh process
 
-A unit test in `crates/driver` lists every `static` in both crates (by a source scan) against this table; a new static
-fails it until it is given a disposition. Stage C adds a test-only `Backing::reset` in `natemu::execution` (RAM pages
-the program wrote zeroed, the resident image restored, the store's regions and the pool flushed, the answer map
-cleared) and recreates vCPUs per program; a request whose VM shape (`machine.ram`, vCPU count, `shared_code_mib`,
-`shadow_pool_pages`, pool on/off) differs from the live VM's rebuilds it (`reused_vm: false`).
+A driver or case declares `fresh = "<reason>"` from an open list kept in one testkit table (adding a reason is a
+reviewed one-line change). Initial reasons from the investigation: `cold-store`, `exit-report`, `wall-clock`,
+`init-sipi`, `per-process-random`, `device-lifecycle`.
 
-#### 4.7.4 The isolation proof (reset check)
+### 4.9 Scheduling and splitting
 
-The framework, not the tests, proves the batch mode leaks nothing:
+- **Per-check records.** Durations are recorded per check and core class (today only per case item: 8,832 entries on
+  the M2 Max, rewritten whole at each unit end by `testkit/durations.py`). The store becomes append-only per suite,
+  compacted on read **[assumed]**. Because node ids stay stable, conversions keep their records. A case with no record
+  uses its suite's recorded mean, as today, not "P cores only".
+- **Placement.** The E-core slowdown is learned per family from units recorded on both core classes; the probe's
+  factor is the default until then. Policy rule 5 (`testkit/sched/policy.py`) is unchanged.
+- **Splitting.** Intent: cores stay busy and set-up stays a small share of each unit. The packer derives unit size per
+  run from the selection's recorded time, the cores and each driver's recorded set-up time; a driver declares
+  indivisible groups (cases sharing a boot, a litmus cell). Expensive immutable set-up belongs in a prepared input, not
+  in `setup`.
+- **Claims.** `needs.exclusive` and `needs.perf` take a reason from one open table (initially `wall-clock`,
+  `whole-machine`, `concurrency` (vCPUs truly concurrent, e.g. the WB store-buffering control), `tso`). Builds are
+  prepared artifacts. `unit/rust-timed` keeps its wall-clock claim, with nextest built and listed in preparation.
+  `k1-c4` and `l4a-stress`, exclusive because they failed under load, stay exclusive as open items.
+- **Hangs.** Intent: bound what a hang costs without killing slow but progressing work. A case is killed when it makes
+  no progress (no batch reply, serial byte or transcript line) for a time derived from its record on that core class;
+  the declared `timeout` is the ceiling.
+- **Smoke.** Intent: one cheap example of each kind of behaviour. Every suite, variant group and expansion kind is
+  represented; corpus samples grow slowly with corpus size; `smoke = true` pins (today's 108 chosen cases) stay. The
+  sample's seed changes deliberately (with the corpus hash or the merge base with `main`), not with every commit
+  **[assumed]**. Smoke cost per family is reported in `status` and history; growth is explained in change notes as
+  [testing](../../dev/testing.md#efficient-tests) asks.
 
-- **Every run** (gate, affected, smoke): for each corpus suite and variant, a deterministic sample (seeded by the commit;
-  the larger of 20 programs and 1%) runs again in a fresh process each, plus once right after a "dirty neighbour" (the
-  previous program in the suite that faulted, wrote most memory, or used most vCPUs). The full reports are compared, not
-  just the answer hash: registers, flags, memory, page A/D bits, fault record, `frame_intact`, `stats` (compiles,
-  decodes). Fields that may legitimately differ are listed in one table in testkit, each with its reason (initially:
-  timings, a random guest-state alias when none is fixed); adding one needs review. A difference fails the suite as
-  `batch-leak`, naming both programs.
-- **`--reset-check full`**: every program both ways. Required once at the commit that lands stage B, again for stage C,
-  and for any change to the reset code or the statics table.
-- **The check is shown to fail:** a test-only setting that skips one reset item (the store flush; the RAM zeroing) must
-  make the reset check fail in `crates/driver`'s tests and in one framework case.
+### 4.10 Multi-Mac, by hand first
 
-#### 4.7.5 Suites that need a fresh process
+`natemu-test plan --across m2max,m4 [selection]` writes a split from each Mac's recorded durations (variants needing a
+feature go to a Mac that has it). On each Mac, in its own worktree at that commit, someone runs `natemu-test run --gate
+--part PLAN:m4`. `natemu-test combine RUN ...` merges with today's `--with-run` rules, checks the runs share the commit,
+and names the Mac of each item. A benchmark selection is refused. Starting parts over ssh is a later addition.
 
-A driver declares `fresh = "<class>"`, one of the investigation's reason classes, and the framework runs each of its
-programs in a one-shot process: `cold-store` (cold compile or code-store behaviour: `run_k1`, `run_m3`, `run_pcid`,
-`run_s4a`, the slice-3 kill/stall/watchdog modes), `exit-report` (stop, crash, forged-entry reports, exit status:
-`run_stop`, `run_nostop`, `slice2_probes`, `run_pic`), `wall-clock` (`run_k2` cost, `x3`, `l3`, `l4a`/`l4b`, kicks,
-contain, capacity), `init-sipi` (`run_initsipi`, interp machine cases), `per-process-random` (`run_frame_alias`,
-`run_frame_randomization`), `device-lifecycle` (`io_*`, `boot/run_exit_fw`). Together about 5,000 items, ~45 min. Unknown
-classes are a collection error. A program-level `fresh` (one probe of a batched suite) is a per-case `fresh`.
+### 4.11 Statistics
 
-#### 4.7.6 [owner decision] Batch mode in this phase
+All read run folders and a per-machine `history.jsonl` (one line per finished run: commit, machine, tier, the
+selection's and inputs' hashes, per node id verdict and duration; run folders are pruned to 20, history is not). All
+take `--json`.
 
-**Recommended: include stage B in this phase, stage C behind its reset check and a measured gain.** Class (a) is 49% of
-the gate's test time; `ProgramCorpus`'s protocol is the seam either way, and building it against one-shot processes
-first means writing its run path twice; stage B is a loop over an existing function plus the statics audit.
-*Framework-first* (drivers, placement, smoke, fexc serve; batch mode in the next phase) carries less natemu-side risk and
-still removes the placement, smoke and exclusive-window waste, but leaves the largest item (about 60-140 test-minutes on the
-M2 Max by the investigation's 35-80% set-up share) and leaves `ProgramCorpus` to be reworked. If the owner picks
-framework-first, `ctx.programs()` ships with the one-shot path only and the protocol of 4.7.1 is kept as its interface.
+- `status RUN`: units done, running and queued; results so far; failures; ETA from recorded durations.
+- `compare RUN_A RUN_B [--checks]`: verdict changes, per family and unit time ratios; `--checks` compares check names
+  and outcomes (conversion parity). Times from different Macs are flagged.
+- `bench compare BASE TIP`: AGENTS.md's rules in code: same machine only; each case's difference against its recorded
+  noise (spread of repeated runs of one commit on that machine); "within noise", "beyond noise", "within about twice the
+  noise: run once more"; reuses baseline runs in history only when the inputs and options hashes match.
+- `history CASE|NODEID [--machine M]`.
 
-### 4.8 Scheduling, sharding, smoke, multi-Mac
+### 4.12 uv
 
-**Durations per core class.** `testkit/durations.py` records per node id in P-core seconds, dividing E-core times by
-the one measured factor. It records instead per node id and core class, and the slowdown per family is learned from
-units that ran on both (the probe's factor stays the default until then). A unit with no record runs on P cores only.
-With those inputs, policy rule 5 (unchanged) keeps long units off E cores.
+`testkit/pyproject.toml` and `uv.lock` replace `testkit/requirements.in` and `requirements.lock`. `tools/natemu-test`
+checks for uv itself (it starts before the framework) with an install hint, then `exec uv run --locked --project testkit
+python -m testkit "$@"`. The Python version is pinned (`.python-version`); uv uses an installed interpreter and does not
+download one (`python-downloads = "never"`), so no fetch happens outside `tests/resources.toml` **[assumed]**. uv joins the
+README's Homebrew line.
 
-**Claims derived from records.** `perf` for speed and `exclusive` for builds or "timed out under load" go: builds are
-prepared artifacts; a case's kill limit is its recorded duration times a factor (default 4), never below a declared
-`timeout`, instead of a fixed number that load can exceed. Two exclusive claims whose reason is "failed under
-load" (`tests/system/family.toml`: `k1-c4`, `l4a-stress`) stay exclusive, listed as open items, because removing them could
-hide a real failure (anti-goal). `unit/rust-timed` keeps its wall-clock claim, but nextest builds and lists in
-preparation, so the claim covers the timed test alone.
+### 4.13 The `boot-natemu` start-up regression
 
-**Sharding.** A driver with a `cases` hook is packed into units by recorded time, longest first, to a target unit length
-(default 90 s P-time) **[assumed]**; `--shard`, `shard.take`, `shard.last` and the `@N` cases disappear. One-off checks
-are `suite_checks`, run once per suite and variant.
+Facts: `boot-natemu` times from `t0` to the end-point line (`tools/bench/boot.py` through `testkit/boot_timing.py`).
+Since the MU clean-up `t0` is taken before `Natemu.start()` (compile-cache check, `mkdir`, the launch file written with
+`tomli_w`, two log files opened, `Popen(start_new_session=True)`), where before it preceded a plain `Popen`. natemu then
+parses its CLI, scans the environment (`refuse_removed`), loads the launch (`flags::load`) and only then marks `main`
+(`crates/cli/src/main.rs`), so existing marks cannot see start-up. The serial file is polled every 50 ms.
 
-**Smoke** is chosen by the framework: per family, the cheapest case of each suite and variant group and, for corpus
-and static drivers, k cases sampled (deterministic, seeded by the commit, stratified over `cases` kinds), within a
-per-family budget of recorded time (default 60 s P-time) **[assumed]**; the sample and its seed are printed so a smoke
-failure is reproducible (`run --smoke-seed`). A case's `smoke = false` excludes it; `smoke = true` is no longer needed.
-The gate runs everything.
-
-**Multi-Mac.** Peers are per-machine configuration (`~/Library/Caches/natemu/testkit/config.toml`, never the repo):
-
-```toml
-[peer.m4]
-ssh = "user@m4.local"
-checkout = "~/natemu"
-```
-
-`natemu-test run --gate --across m2max,m4` checks each peer is at the same commit (fetching it there if needed), checks
-disk, splits units by family and shard with each Mac's recorded durations (variants needing a feature go to a Mac that
-has it, as `--complete` does), starts the parts, and combines verdicts with today's `--with-run` rules into one result
-naming the Mac of each item. A benchmark selection is refused. One heavy run per Mac, as the machines page says.
-
-### 4.9 Statistics
-
-All read the run folders and a per-machine `history.jsonl` in the state folder (one line per finished run: commit,
-machine, tier, per node id verdict and duration; run folders are pruned to 20, history is not), and all take `--json`.
-
-- `status RUN`: units done / running / queued, results so far, failures with their first line, ETA from the remaining
-  units' recorded durations at the run's current concurrency.
-- `compare RUN_A RUN_B`: verdict changes (newly failing, newly passing, missing, new), per family and per unit time with
-  ratios; warns when the machines differ (verdicts compare across Macs, times do not).
-- `bench compare BASE TIP`: AGENTS.md's rules as code: refuses two machines; per case the difference against its recorded
-  noise (the spread of repeated runs of one commit on that machine, kept in history); verdicts "within noise", "beyond
-  noise", "within about twice the noise: run once more"; finds and reuses baseline runs already in history with the same
-  cases, inputs and options; "noise unknown" says which runs to add.
-- `history CASE|NODEID [--machine M]`: verdicts and times across runs.
-
-### 4.10 uv
-
-`testkit/pyproject.toml` and `uv.lock` replace `testkit/requirements.in` and `requirements.lock`; `tools/natemu-test`
-becomes `exec uv run --locked --project testkit python -m testkit "$@"`, and anything else that runs Python for the
-framework goes through `uv run`. Adding a dependency is a line in `pyproject.toml` and a re-lock. uv is added to the
-README's Homebrew line and declared as a tool (4.5).
-
-### 4.11 The `boot-natemu` start-up regression
-
-Facts: `boot-natemu` times from `t0` to the end-point line (`tools/bench/boot.py` through `testkit/boot_timing.py`). Since
-the MU clean-up, `t0` is taken before `Natemu.start()` (`testkit/launch.py`: the compile-cache check, `mkdir`, the launch
-file written with `tomli_w`, two log files opened, `Popen(start_new_session=True)`), where before it preceded a plain
-`Popen` of a command line. natemu then parses its CLI, scans the environment (`refuse_removed`), loads and validates the
-launch file (`flags::load`), and only then marks `main` in its timing log (`crates/cli/src/main.rs`), so the existing
-marks cannot see start-up. The serial file is polled every 50 ms (unchanged), so a fixed cost is quantized.
-
-Method (first task of the phase, one Mac, bench case `boot-natemu` at the pre-clean-up commit and at the tip): mark
-`process` as the first statement of `main` and record absolute monotonic times on both sides (the harness's `t0`, just
-before `Popen`, the end-point line's arrival; natemu's `process`, `main`, `prepared`, first serial byte); one run of each
-side, then a second only where the split is within twice the noise. The ~50 ms then falls in one of: harness before
-spawn, exec to `process` (binary size, dyld), `process` to `main` (CLI, launch load), `main` to `prepared`. The fix lands
-in that part; the commit carries the A/B. No cause is claimed here.
+Method (first task, one Mac, `boot-natemu` at the pre-clean-up commit and at the tip): mark `process` first in `main`;
+record absolute monotonic times on both sides (harness `t0`, just before `Popen`, end-point arrival; natemu `process`,
+`main`, `prepared`, first serial byte); one run each side, a second only where a part is within twice the noise. The fix
+goes where the time is; the commit carries the A/B. No cause is claimed here.
 
 ## 5. Before and after
 
-**Slice-1 faults.** Before: 10 TOML entries like
+**Slice-1 faults.** Before, 10 entries like
 
 ```toml
 [suite.cases."faults-1@3"]
@@ -503,138 +413,156 @@ argv = ["env", "NATEMU_TEST_GUEST_STATE_ALIAS=0xffff407abcde0000", "python3", "t
         "--max-block", "1", "--shard", "3/5", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 ```
 
-and in the script: an argparse `main`, `program_harness.release_build()` (`NATEMU_PREBUILT`), the corpus generated
-by a `gen_slice1.py` subprocess in every case, `vm.frame_alias_args()` reading the environment variable,
-`shard.take`, one `subprocess.run` of natemu-host per case with JSON parsed by hand, `faults.json` and `results.json`
-written, `sys.exit(1 if ...)`. After: the TOML of 4.3 (two cases, the block size a matrix key), and the class of 4.2 whose
-`cases` and `judge` are today's `expectations`/`evaluate` unchanged; batching, sharding (5+5 fixed shards become units of
-~90 s), the corpus build, results and exit status are the framework's. Same sub-result names, same expectations.
-
-**io-coverage (Linux boot + checks).** Before: `argv = ["tests/io/run_io_coverage.py", "--launch", "{launch}", "--natemu",
-"{natemu_stub}", "--out", "{out}"]`; the script finds its kernel package as `RAW_ROOT /
-'io3-block-20261108-01/prerequisites/...'`, takes the VM lock itself unless `NATEMU_VM_LOCK_HELD`, finds e2fsprogs
-through its prepared inputs' manifest (filled by `testkit/inputs.py` from `/opt/homebrew/opt/e2fsprogs`), and carries a `self-check` subcommand (its judge's own test). After:
+and a script with an argparse `main`, `program_harness.release_build()` (`NATEMU_PREBUILT`), the corpus regenerated per
+case, the alias read from the environment, the full expansion recomputed in every shard, one `subprocess.run` per
+case, results written and `sys.exit`. After: the TOML of 4.4 (same case names, params only) and
 
 ```python
-class IoCoverage(LinuxBoot):
-    requires = Requires(tools=['e2fsprogs'], inputs=['io3-block', 'debian-kernel-deb'])
-    class Params: cases: list[str] = CASES + CONTROLS
-    def boots(self, ctx, case): ...      # write launch, then a fresh verify launch of the same image
-    def check(self, ctx, case, boot): ...  # today's judge
+class Slice1Faults(ProgramCorpus):
+    requires = Requires(inputs=['slice1', 'i7'], artifacts=['natemu', 'fexc'])
+    @dataclasses.dataclass
+    class Params:
+        corpus: str = 'slice1'
+        probes: bool = True
+        window: bool = True
+        paging: bool = True
+        shard: str = '1/1'
+        max_block: int = 0
+        guest_state_alias: str | None = None
+    def cases(self, ctx):            # prepared once, cached; today's expectations() and probes(), unchanged
+        return expectations(ctx, ctx.input(ctx.params.corpus), ctx.params)
+    def runs(self, ctx, case):       # one run per case, one check name
+        yield Run(case.name, case.description, options(ctx.params))
+    def judge(self, ctx, run, result):
+        yield evaluate(run.case, result.raw)   # today's evaluate(), unchanged
 ```
 
-The VM lock, the 120 s per VM, the serial capture and the forbidden kernel lines are the framework's; `self_check`
-becomes a unit test of the judge.
+Same check names, same expectations; the expansion runs once instead of ten times.
 
-**fexc precision.** Before: `argv = ["env", "FEXC={fexc}", "python3", "tools/fexc/verify_precision.py", "--shard", "2/4"]`
-(four cases, one `fexc` process per compile plus its disassembly; `fexc-precision-2` ran 11.6 min on an E core in the Dec 2
-gate). After: a `Static` driver whose `cases` are the corpus programs and whose `check` is today's P1-P5 on a compile from
-`ctx.fexc()`; units sized by recorded time. The served compiler must return what the checks read (the CLI's
-disassembly and dumps, which `--serve --report` drops today): the serve mode gains that output, and `test_serve.py`'s
-equivalence is extended to it.
+**io-coverage.** Before: an argv with `--launch`, `--natemu`, `--out`; inputs at `RAW_ROOT /
+'io3-block-20261108-01/...'`; the VM lock taken unless `NATEMU_VM_LOCK_HELD`; e2fsprogs from a manifest filled from
+`/opt/homebrew/opt/e2fsprogs`; a `self-check` subcommand. After: `IoCoverage(LinuxBoot)` with `requires =
+Requires(tools=['e2fsprogs', 'qemu-img'], inputs=['io3-block', 'debian-kernel-deb'])` and `run(ctx, case)` holding
+today's flow with `ctx.natemu` sessions and `ctx.run`; `self_check` becomes a unit test of the judge.
 
-**Programs family.** Already the model (`testkit/harness/programs.py`): it becomes `ProgramCorpus` with its current
-`run` as the default judge, gaining only batch execution and typed programs.
+**fexc precision.** Before: `argv = ["env", "FEXC={fexc}", "python3", "tools/fexc/verify_precision.py", "--shard",
+"2/4"]`, one `fexc` per compile plus a disassembly (`fexc-precision-2` ran 11.6 min on an E core). After: a `Static`
+driver whose checks compile through `ctx.fexc()`. The served compiler must return what the checks read (the CLI's
+disassembly and dumps, which `--serve --report` drops today), and `test_serve.py`'s equivalence is extended to it.
 
 ## 6. Migration
 
-**Stage 0, foundations** (one stream; nothing converted yet): `testkit/drivers` (base classes, `ctx`, TOML loader with
-`driver` beside `harness`, so both load during the phase); `Requires` and the preparation phase; `Program`/`Result`;
-`Answers` object; uv; durations per core class; `status`/`compare`/`history`; the 4.11 investigation. Each with unit
-tests in `testkit/tests` and checks shown to fail.
+### 6.1 Landing
 
-**Stages 1-6, one shape each, in this order** (cheapest proof of the API first, biggest gain second):
+The phase lands on `main` in stages, each verified (6.4) before it merges; there is no long-lived rewrite branch
+(decided). From the commit that converts a script, `testkit/tests/test_layout.py` forbids argv cases for that script.
+The cut-over order (6.3) is published in the plan so in-flight branches know when their tests must be drivers.
 
-| Stage | Shape | Families / scripts | Gate |
-| --- | --- | --- | --- |
-| 1 | `Static` (+ fexc serve output) | `tests/static`, `tools/fexc` checks | static family on one Mac |
-| 2 | `ProgramCorpus` + natemu-host stage B (then C) | programs, fp, faults, smp corpora, interp, system class-(a) scripts (`run_cpu_forms`, `run_x1`, `run_maskmovq`, `run_i5b`, ...), then the `fresh` ones (`run_k1`, `run_pcid`, `run_stop`, ...) | `--reset-check full` + the families' gate portion |
-| 3 | `LinuxBoot` | io, devices, diag, system boot cases, boot (non-firmware) | families on one Mac |
-| 4 | `Session` | `run_fw_boot`, `run_fw_install`, `run_fw_shell`, `run_fw_gui` | boot family |
-| 5 | `Bench` + `bench compare` | tests/bench, tools/bench runners | one bench case per runner, then one bench round on the M4 |
-| 6 | `Campaign`, `Units` | correctness, unit | their families |
+**Mid-phase rule.** A new case of a script not yet converted may still be an argv case; a new script whose shape has a
+landed base driver must be a driver; a new case of a converted script is a driver case.
 
-**Fan-out.** Stage 0 is serial. From stage 1 on, shapes are independent streams in separate worktrees on separate Macs
-(M2 Max: stage 2, the main runner; M3: stages 3-4; M4: stage 5 and AFP variants, yielding on request; the x86 box for
-amd64 inputs), each stacked on the integration head and integrated before its next chunk, under the resource rules:
-one heavy run per Mac, disk checked before a worktree starts. Authors and reviewers are separate agents; each driver
-design is reviewed before code.
+### 6.2 API spike before fan-out
 
-**Verification per conversion** (the anti-goal's guard; a family converts whole, its old scripts deleted in the same
-change):
+Stage 0 (serial): `testkit/drivers`, `ctx`, the locked case manifest and expansion as input, declared resources, uv,
+per-check records, `status`/`compare`/`history`, the 4.8.1 measurement and the 4.13 investigation. Then one serial spike
+converts the hardest script of each shape (`run_slice3_vm` contain and kicks, `run_k1`, `run_pcid_mutations`,
+`run_io_coverage`, `run_fw_boot`, one bench runner), throwaway if need be, until the base drivers and `ctx` stop
+changing. Only then do streams fan out.
 
-1. *Check parity*: `natemu-test compare OLD_RUN NEW_RUN --checks` on one Mac shows the same set of sub-result names
-   (or an explicit, reviewed rename map) and the same outcomes. A check that disappears fails the conversion.
-2. *Negative parity*: each judge's existing negative controls and `self_check` mutations still fail; for a family with
-   none, one deliberately wrong input per driver (a flipped expected fault, a corrupted answer) fails before and after.
-3. *Affected run* of the family, then its gate portion at the integration head; the full gate once per stage.
-4. Times recorded (`compare`), in the change notes.
+### 6.3 Order and the two-commit conversion
 
-**Stage 7, removal** (when the last family is converted): `testkit/harness/runner.py`, `testkit/program_harness.py`'s
-argv path, `testkit.inputs.root()`, `tools/raw_root.py`, `tests/lib/shard.py`, `testenv.require_framework`, the
-`results` builders for older shapes, `NATEMU_*`/`TESTKIT_*` reads in tests and tools/reference, `vmlock` use in tests.
-`testkit/tests/test_layout.py` then enforces: no `argv`/`env`/`harness` key in any `family.toml`; no `os.environ`,
-`subprocess`, `argparse` or `/opt/homebrew` under `tests/` (only `testkit` starts processes); every driver's `requires`
-covers the tools it calls. [testing](../../dev/testing.md) and `tests/README.md` are rewritten for drivers in the same
-change.
+The unit of conversion is one script and every case that uses it, in import-graph order, leaves first:
+`tests/lib/run_slice1_vm.py` (imported by 42 scripts), `run_slice1_faults` and the faults scripts, `run_slice3_vm`
+(imported by 18 system scripts), then system, then the rest; bench after `run_io5`. During the phase a module is
+imported under one name only (the package name; the old bootstrap line is removed per module as it converts), so no
+module state exists twice.
+
+Each conversion is two commits:
+
+1. **Split** under the old harness: the script becomes a logic module (expansion, judges, no I/O) and a thin `main`;
+   outputs byte-identical, the case runs green.
+2. **Swap**: `main` is replaced by the driver; the logic module's diff is empty.
+
+Fan-out after the spike: streams by import-graph subtree in separate worktrees on separate Macs (M2 Max main runner,
+M3 extra capacity, M4 shared and AFP variants, the x86 box for amd64 inputs), each stacked on the integration head,
+one heavy run per Mac, disk checked before a worktree starts. Authors and reviewers are different agents; each base
+driver change is reviewed before code.
+
+### 6.4 Verification of each stage
+
+1. The empty logic diff of each swap commit.
+2. **Mutated builds:** a standing set of mutated natemu builds (the `run_pcid_mutations.py` table plus a few generic
+   mutants), built once per stage; old and new forms of each converted script must fail the same checks on each mutant.
+   Green parity cannot show a dropped assertion; this can, where mutants bite.
+3. `compare --checks` of the same commit on the same Mac, old against new: same check names and outcomes. The old
+   side's run is kept (`keep` file) against pruning.
+4. The locked case manifest: from conversion on, a lost check is a `stale-lock`.
+5. The affected run, and the gate at the stage's merge into `main`.
+6. Bench runners: one same-machine A/B of old harness against the new driver per runner kind, against known noise,
+   before the stage merges (4.13 shows a harness change can move a benchmark).
+
+### 6.5 Removal
+
+When the last script is converted: `testkit/harness/runner.py`, `program_harness`'s argv path, `testkit.inputs.root()`,
+`tools/raw_root.py`, `tests/lib/shard.py`, `testenv.require_framework`, the old result builders and the `NATEMU_*`
+plumbing go. Preconditions: the 9 run scripts no family references (`run_fio_admission`, `run_fio_baselines`,
+`run_io_quiet`, `run_io_soak`, `run_serial_stress`, `run_virtio_block`, `run_virtio_rng`, `run_i5a_faults`,
+`run_fault_around_mutations`) are converted, moved to `tools/` or deleted on purpose; the family-local harness classes
+are gone; `--diff`'s live-QEMU rerun has a driver successor (`run --diff` with `ctx.answers` live); `install_signed`
+into `target/` is replaced by artifacts; a fast single-case path exists for debugging (`run --repro`, and
+`--testkit-inprocess`, which exists today). The layout test then enforces the rules of 4.5 for every driver module.
 
 ## 7. Risks
 
 | Risk | How it is retired |
 | --- | --- |
-| Batch mode leaks state between programs; a pass that should fail | statics table test; reset check every run plus `full` at each stage; the check shown to fail; crash-in-batch is a failure |
-| A conversion weakens a test | check parity and negative parity per family (6); reviewers separate from authors |
-| Driver code hangs or crashes the worker | drivers run in today's per-unit worker subprocess; the controller's unit timeout and group kill are unchanged |
-| A stalled migration leaves two paths | order by shape, whole families, scripts deleted with their conversion; stage 7 is part of the phase's definition of done |
-| Module name clashes, import side effects | `tests/` as a package (`tests.faults.slice1_faults`); collection imports are checked by a layout test (no process start or file write at import) |
-| Answer keys drift and force a re-seed | keys produced by the same `answers.py` code; `check-lock` green and no lock diff is a stage gate |
-| Smoke sample misses a regression the old smoke caught | the gate is complete; the sample rotates with the commit and is reproducible; old smoke cases stay eligible |
-| Scheduler regressions | `natemu-test replay` on recorded runs before landing the duration and claim changes |
-| Multi-Mac splits at mismatched commits or toolchains | peers verified at the exact commit; artifacts keyed as today; benchmarks refused |
-| uv unavailable or offline | declared tool with an install hint; `uv run --locked` works from its cache offline |
+| Batch mode leaks process state | statics scan over four crates; pristine-snapshot equality; process invariants per program; differential sample; `--reset-check full`; each check shown to fail |
+| A conversion weakens a test | two-commit conversion with an empty logic diff; mutated builds; `compare --checks`; locked case manifest |
+| The API does not fit real scripts | `run(ctx, case)` in every base driver; the spike on the hardest scripts before fan-out |
+| Expansion cost or seed-mode QEMU in the wrong place | expansion is a prepared input under the prepare claim, cached, loaded per unit slice |
+| Records lost at conversion | node ids stable; per-check records; suite-mean estimate for new checks |
+| Leaks that move between runs | each unit's order recorded; `run --repro RUN:UNIT` |
+| Module loaded twice during the phase | one import name per module; bootstrap removed per converted module |
+| Bench numbers move with the harness | `t0` defined once in `Bench`; A/B per runner kind before merging |
+| uv absent or offline | checked by `tools/natemu-test` before anything; `uv run --locked` works offline from its cache |
 
-## 8. What success looks like
+## 8. Success
 
-Measured by framework runs, each number naming its case or tier, machine and commit:
+Measured as ratios on a **fixed selection**, the gate's content at aa262cc9, so tests added during the phase do not
+hide gains or losses; each number names its selection, machine and commit, from framework runs. They are reported, not
+the definition of done.
 
-| Measure | Today | End of phase |
-| --- | --- | --- |
-| Gate wall, M2 Max | 62.8 min (Dec 2, 6f08dcbb) | ≤ 30 min |
-| Gate wall, M4 | no gate measured yet: measured once at the start of stage 0 | ≤ 50% of that |
-| Cost per check (gate test time / checks) | ~0.20 s (M2 Max) | ≤ 0.08 s |
-| Per-program overhead, batched corpus | ~25 ms mean (M4, `i10-faults`, experiment) | stage B ≤ 17 ms; stage C ≤ 5 ms (bench of the batch host on the M4) |
-| Exclusive window, gate | 9.0 min | ≤ 3 min, wall-clock and whole-machine claims only |
-| Smoke | 58.8 unit-min, 11 cases over 60 s | ≤ 10 unit-min; no smoke unit over 60 s |
-| argv in `family.toml` | 716 runner cases | 0 |
-| Environment variables between framework and tests | 15 passed by the runner harness, knobs in argv | 0 (layout test) |
-| `os.environ` / `argparse` / `subprocess` under `tests/` | 93 / 107 files / 246 | 0 / 0 / 0 |
-| Lines of test code (`tests/**/*.py`) | 68,820 | reported per family; expected lower, never by removing a check |
-| Missing prerequisites | found one at a time at run time | all listed before any VM starts |
+- Gate wall and unit time on the fixed selection, end against start, on the M2 Max and the M4 (the M4 baseline is
+  measured at the start of stage 0).
+- Cost per check (gate test time / checks) on the fixed selection.
+- Per-program overhead of class-(a) programs, against the 4.8.1 measurement.
+- Serial exclusive time, and the share of exclusive claims whose reason is a check's own need.
+- Smoke cost per family against its count of represented behaviours.
+- Driver modules: argv, environment reads, process starts, hard-coded paths: none (layout test).
+- Lines of test code per family, before and after, with no check removed (mutated builds).
+- Missing prerequisites: always all listed before any VM starts.
 
-The phase is done when every family runs on drivers, stage 7 has landed, the gate passes at that commit, and the table
-above is filled from runs.
+The phase is done when every script runs as a driver, the removal of 6.5 has landed, and the gate passes at that commit.
 
 ## 9. Left to the builder
 
-- The implementation plan (order inside each stage, chunk sizes), against this spec and the current code.
-- Exact JSON field names of the batch protocol beyond 4.7.1, and the final `options` allowlist from the scripts' calls.
-- The stage C reset mechanics (which RAM pages to zero, how the store and pool flush) and whether one fexc server per
-  batch is kept, each decided by the reset check and a measurement.
-- Default numbers: target unit length, smoke budget and sample size, kill-limit factor, reset-check sample size; tuned
-  with `replay` and recorded runs.
-- `history.jsonl`'s format and retention; how noise is computed from repeated runs (with the benchmark page's method).
-- Names: hook names may change where a real driver shows a better one; the shapes and the `ctx` surface may not grow
-  without review.
+- The implementation plan: chunking, the published cut-over order, the spike's scope.
+- The batch protocol's remaining fields and the final `options` allowlist from the scripts' calls.
+- The lock layout of the case manifest (names per suite and variant, or counts and hashes for very large strata).
+- The packer's sizing, the reset-check rotation, the progress-timeout derivation, the smoke sample growth: each from
+  recorded runs and `replay`.
+- `history.jsonl`'s format; noise computation with the benchmark page's method.
+- Hook names where a real driver shows a better one; the shapes and the `ctx` surface grow only by review.
 
-## 10. Owner decisions assumed
+## 10. Decisions
 
-- **[owner decision]** Batch mode in this phase: recommended include (4.7.6).
-- **[assumed]** Deep helpers in `tools/reference/answers.py` read the current `Answers` from a `ContextVar` the framework
-  sets per case; drivers never read it (4.4).
-- **[assumed]** Framework user settings now in environment variables become command options or per-machine
-  configuration, not only the framework-to-test plumbing (4.4).
-- **[assumed]** `tools/check_setup.py` reads the same tool declarations as preparation (4.5).
-- **[assumed]** Default target unit length 90 s and smoke budget 60 s per family, smoke sample seeded by the commit (4.8).
-- **[assumed]** The two exclusive claims justified by "failed under load" stay exclusive as open items rather than being
-  dropped (4.8).
-- **[assumed]** Success targets of section 8 (≤ 30 min M2 Max gate, ≤ 0.08 s per check, ≤ 50% of the M4 baseline).
+Owner direction (December 2-3): driver classes and `ctx`; declared resources; batch mode included this phase, after
+the measurement; stage C designed separately later; landing on `main` in stages, each verified; node ids stable;
+judges on the raw report this phase; multi-Mac by plan/run/combine first; test value in its own spec and stream.
+
+**[assumed]**:
+- Framework user settings in environment variables become options or per-machine configuration (4.5).
+- `tools/check_setup.py` reads the tool declarations (4.6).
+- The duration store is append-only per suite (4.9).
+- The smoke seed changes with the corpus hash or merge base, not every commit (4.9).
+- uv uses an installed, pinned Python and never downloads one (4.12).
