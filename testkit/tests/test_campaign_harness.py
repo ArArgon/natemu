@@ -412,7 +412,7 @@ def test_a_part_claims_one_core_per_vcpu_up_to_the_suites():
 
 
 def test_boot_runs_natemu_with_boot_py_command_line(tmp_path, monkeypatch):
-    """boot() itself: the stub's argv as tools/correctness/boot.py builds it, a private serial file, stopped after CT-END."""
+    """boot() itself: the stub's argv, a private serial file, stopped after CT-END."""
     import types
     stub = tmp_path / 'natemu'
     stub.write_text('#!/bin/sh\n'

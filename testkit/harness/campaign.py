@@ -1,5 +1,5 @@
 """Linux workload campaigns (plan docs/superpowers/plans/2026-11-18-campaign-onboarding.md, Task 6-7): each case boots one
-part of a campaign image under natemu, with tools/correctness/boot.py's command line, and every test the image lists
+part of a campaign image under natemu, with the campaigns' kernel command line, and every test the image lists
 for that part is judged by the campaign's own verdict on its `CT-RESULT` line. Nothing is compared with a reference
 run and nothing is locked: no QEMU, no x86 machine. The exception is a suite with `reference = "x86"` (i386), whose
 verdict compares each test's output with one recorded on the x86 reference machine: a run with TESTKIT_SEED_ANSWERS=1
@@ -119,7 +119,7 @@ def _cmdline(suite: str, part: str, args: tuple = ()) -> str:
 
 def boot(image: pathlib.Path, suite: str, part: str, vcpus: int, work: pathlib.Path, cap: float,
          kernel: pathlib.Path | None = None, args: tuple = (), env: dict | None = None) -> BootResult:
-    """One boot of `image` under natemu, as tools/correctness/boot.py runs it (the netboot 6.12.107 kernel, its command
+    """One boot of `image` under natemu (the netboot 6.12.107 kernel, its command
     line, compile cache off), with the serial console and natemu's output in `work`, a folder no other boot uses. The
     image is only read. Ends AFTER_END seconds after CT-END, when natemu exits, or at `cap` seconds. `kernel` replaces
     the netboot kernel and `args` are added to the command line (the image's <suite>-boot.txt)."""
