@@ -107,7 +107,7 @@ evidence; they do not replace the charter questions or imply four completion
 gates. Each linked investigation has one current summary and bounded next action.
 
 The current assignment is [Track 03's ABI-first milestone](tracks/03-architecture-options.md#current-milestone--execution-abi-and-experimental-runtime),
-owned by INV-03-01: [ABI draft 0](specs/arm64-execution-abi.md) supplies the readable
+owned by INV-03-01: [ABI draft 0](../design/arm64-execution-abi.md) supplies the readable
 contract, provisional spec and proposed method/budget before runtime implementation.
 INV-03-01 owns its review status and next action. Q-04-01 contributes
 cost sensitivity and Q-05-01 contributes controls within that milestone's budget.

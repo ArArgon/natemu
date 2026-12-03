@@ -21,6 +21,7 @@ IN_FLIGHT = (    # specs and plans of work in flight; they name pages that do no
     'docs/superpowers/plans/2026-12-02-test-framework-cleanup.md',
 )
 KEEP_OLD = {     # file -> old paths left until Task 14 (or for good, by the owner's choice)
+    'docs/superpowers/plans/2026-12-02-docs-cleanup.md': ('docs/research/specs/arm64-execution-abi.md',),
     'tools/reference/crosscheck.py': ('docs/testing.md',),
 }
 

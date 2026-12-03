@@ -4363,7 +4363,7 @@ review charge is16 of20. No further experiment is recommended by this verdict.
 authorship and `/root/abi_contract_audit`'s supporting extraction. Inspected the
 workflow, Track03 milestone, inherited Track01 scope, INV03-01 current summary
 and inventory, claims14/15/19, and the complete
-[ARM64 execution ABI draft](../specs/arm64-execution-abi.md). This is a source/design
+[ARM64 execution ABI draft](../../design/arm64-execution-abi.md). This is a source/design
 review; no code execution, replication or historical archive search was performed.
 
 **Decision and alternatives:** the host-translator/captive-VM architecture and

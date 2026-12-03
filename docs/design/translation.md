@@ -1,0 +1,180 @@
+# Translation: from x86 bytes to code that runs in the VM
+
+Status: current as of December 2, 2026 (`main` after the unified code store, PR #29). Written from the code; where an
+older page says otherwise, the code holds. Numbers live on [the benchmarks page](../dev/benchmarks.md); how a compile's
+cost is measured is in [fexc-compile-cost.md](../fexc-compile-cost.md).
+
+## In one paragraph
+
+Every vCPU runs x86 code as ARM64 blocks inside the VM. A small resident (`crates/runtime`, at EL1) keeps the state
+bank, the lookup tables and the code store; generated code runs at EL0. When the resident cannot find a block for the
+next RIP it asks the host (`hvc #TRANSLATE_HVC`); the host copies the guest bytes, has **fexc** (natemu's fork of FEX's
+compiler) compile one block, **admits** the object and hands it back; the resident places it in the **unified code
+store**, which every vCPU maps at one address, and enters it. Block exits are **linked** into direct branches where that
+is safe, and otherwise go through a per-context **dispatcher slot** that probes a data table (the L1). A write to a page
+holding code **kills** that page's blocks for every vCPU. The shared types and layouts are `crates/abi`; the host side is
+`crates/host/src/execution.rs`; the older contract this grew from is [arm64-execution-abi.md](arm64-execution-abi.md).
+
+## FEX and fexc
+
+- **The fork.** `third_party/FEX` is natemu's fork (`natemu` branch of `ArArgon/natemu-fex`), upstream `48d71752` plus a
+  series of natemu commits; `tools/fexc/build.sh` holds the pin (it must equal the submodule's gitlink) and builds
+  FEXCore natively on macOS. The fork is never contributed upstream (AGENTS.md, "The FEX fork").
+- **fexc** (`tools/fexc/fexc.cpp` plus `tools/fexc/shim/`) is the compiler front end: profile `slice1` cuts blocks before
+  every instruction the resident executes itself ("system" instructions), emits `natemu-fexc-v2` code objects
+  (`crates/abi/src/code_object.rs`) with access sites, check stubs, guest-RIP relocations and PC entries. Numeric codes
+  are shared with `tools/fexc/shim/fexc_hook.h`. `tools/fexc/README.md` is the reference for its flags and history.
+- **One server per vCPU.** `Compiler` (`crates/host/src/execution.rs`) starts one `fexc --serve` process at the first
+  compile and talks to it through a shared mapping (`Channel`, `--channel`); every byte the server could write is
+  bounds-checked and copied before use. A request waits at most `COMPILE_DEADLINE` (30 s), then the run fails.
+- **Request arguments** are part of the request body, so of every cache key: always `--ext-conds 4`
+  (`TRANSLATION_ARGS`) and `--narrow-cmp`; `--push-run` unless the vCPU's stack check fired `STACK_TRAP_LIMIT` (16) times
+  since its last CR3 load; `--cpl0`, `--tsc` (inline CLI/STI, SWAPGS, MOV from CR2, RDTSC at CPL 0); `--bulk` (REP
+  strings and gathers inside the block, never in a step); the gating arguments for SSE/AVX/x87/alignment controls,
+  unmasked FP exceptions and accurate FP (`x87_args`, `sse_gated`, `avx_gated`); for 32-bit code `--bitness 32`, the
+  null/limited segment flags and the x87 guess. Gated forms are cut as system instructions and raised as #UD/#NM/#GP by
+  the resident.
+
+## Admission: what generated code may do
+
+Every object, whether fresh from fexc, from a cache or relocated, passes `crates/host/src/admission.rs` and
+`admission/structure.rs` before it reaches the VM. **Object validation** (always): header, profile, sizes, the feature
+profile against the vCPU's ID registers, sorted access sites of known kinds, check stubs, relocations; and the code:
+x28 (FEX's guest-state base) is never written and reaches only the guest-state fields listed in `frame::GUEST_STATE`;
+x25 is written only by the pre-NZCV save; the only `svc`s are `#LINK`, `#DIV_U`, `#DIV_S`, `#X87`, `#STRING`; direct
+branches go forward inside the region (except a bulk REP STOS loop and a probing split stub's return); every path ends
+at a link point, the one computed exit (`mov x0, xR; b .`) or a check stub. The **code-shape check** (that fexc emitted
+exactly the x86 checks and nothing else) is a debug option (`--code-shape`, on in the test suites).
+
+Containment does not rest on fexc: generated code runs at EL0, every private page is EL1-only except the code area
+(EL0 execute-only), so a producer bug stays inside its guest. One deviation is documented: the guest-state page's EL0
+alias (a random non-canonical page per VM, `GUEST_STATE_SLOT`) is reachable by guest code that forms its address, as
+are the dispatcher's L1 tables beside it (user code sees only the user tables).
+
+## Answers, reuse and the persistent cache
+
+- **Answers in memory** (`Answers`): one sharded map per run for compilers with the same features, keyed by block limit,
+  the RIP's half and page offset and the leading bytes the answer read; a hit at another RIP is relocated
+  (`crates/host/src/relocation.rs`: byte-identical to a fresh compile or refused) and admitted again. Cap: a quarter of
+  the guest's RAM within what the host leaves (`answer_cap`, `ANSWERS_PER_GUEST_RAM`, `ANSWER_RESERVE`).
+- **Persistent compile cache** (`crates/host/src/compile_cache.rs`): fexc's raw answers in immutable pack files keyed by
+  SHA-256 over the fexc build and the request; CPL-3 requests only (kernel code moves with KASLR), and not code on pages
+  with D set (a JIT's). A hit is admitted like a fresh object. Cap `compile_cache_mb` (default the guest's RAM, at most a
+  tenth of free disk, at least 1 GiB); at start other builds' packs go first, then least recently used, down to 3/4.
+- **Template pool** (`crates/abi/src/pool.rs`, writer `crates/host/src/publisher.rs`): admitted templates in a
+  read-only ring every resident maps, found by content; a resident copies a pooled template (`cache::copy_pooled`)
+  without a host request. Containment rests on the reader's position and tail checks, argued in `pool.rs`'s header.
+
+## The unified code store
+
+One area holds every block, its record and the exact lookup table (L2), mapped by every vCPU at `store::CODE_VA` (code),
+a writable alias and the records span (`crates/abi/src/execution.rs`, `cache::store`). A vCPU that misses finds a
+block a peer placed and enters it as is. Each vCPU keeps only what a CPU keeps: its L1 tables, its code TLB, its
+dispatcher and a private head (dispatcher, step slot, tail slot), its pending stop. Requirements, all met by the code:
+
+- **R1** x86 semantics only; TLB rules are the SDM's (4.10). Nothing depends on the guest OS.
+- **R2** shared code changes only between `b`, `nop` and `svc` words (`shared::patchable`), the Arm ARM's legal
+  concurrent modifications.
+- **R3** no shared word is written for one vCPU's TLB event.
+- **R4** a write to code kills the page's blocks once for every vCPU, by the page's generation (`store::PAGE_GENS`):
+  before a store, `cache::written` clears the code bits, bumps the generation and posts the page to peers; after a
+  completed store through the RAM alias or host DMA, `cache::rechecked` fences, bumps, then clears and posts.
+- **R5** nothing is freed except with every vCPU stopped: a full store (code, records, L2) or a generation wrap
+  triggers the VM-wide flush barrier (`shared::Barrier`, `cache::store_barrier`, `reclaim_store_stopped`), which
+  counts parked vCPUs, vCPUs in the host and vCPUs in a device access.
+- **R6** sized from guest RAM and host memory: `store_budget` (default an eighth of guest RAM, in regions of 126 MiB of
+  code, at most 16; `machine.shared_code_mib` overrides); a host that cannot fit it runs a smaller store and flushes
+  more often.
+- **R7** a block is published only when complete: relocated, its code synchronized, sites and per-chunk PC-ownership
+  entries in place, the final page check passed, then the L2 compare-and-swap (`cache::publish`, `cache_s1`).
+
+Placement (`cache::place`) fills 256 KiB chunks claimed atomically; each code chunk has a table mapping PCs to records
+(`ChunkTable`), used by `block_at`, the host's audits and symbolization. The L2's key includes the RIP's page: a record
+that runs at one address is filed under it; one shared absolute template per frame key, with a per-vCPU hint.
+
+## Dispatch and links
+
+- **L1.** Each code context has a dispatcher slot (VM-wide numbering, `vm_slot`) that hashes the RIP (bits 14:0 folded
+  with 29:15 and 44:30) into a two-way data table (`cache::DL1`; `dispatch_template` in `crates/runtime/src/gates.S`)
+  and branches to the entry found, or to `svc #MISS`. Filling or emptying an entry is two stores. A CR3 load empties
+  the non-global entries (`cache::tlb`); global ones stay.
+- **The miss.** `miss_fast` (`crates/runtime/src/execution.rs`) serves a dispatcher miss from the gate's frame: it finds a
+  live block in the L2, fills the L1 and resumes, with no bank, no guest memory read and no host request; anything
+  else (an event, a stop, a step, a miss in the L2) declines to the full path, counted by reason. System instructions use a small decode cache (two ways, 32 slots, dropped
+  per 2 MiB region on INVLPG and #PF) and `sys_fast`, which also runs far JMP/CALL/RET.
+- **Link forms** (`cache::link`, decided by `cache_s1::link_decide`; counted as `unified::FORMS`): **local**, a direct `b`
+  when every page and frame the target covers occurs in the source; **guarded**, a direct `b` into the target's guard
+  stub, which checks the target's page, frame and generation in the vCPU's code TLB (guard A, `ctlb_fill`,
+  `guard_missed`; kernel one-page targets through the global-page code TLB, `gtlb_*`); **checked**, through the
+  dispatcher slot; **computed**, the block's one indirect exit. Direct links are written only once every peer has passed
+  through its resident since the target's code was synchronized (`synced` against the block's `stamp`) and while no
+  breakpoint is armed; links are never undone before a flush. A dead block's guard stub forwards to its successor
+  (`cache::forward`). Plain links across pages are unsound in a shared store and are not made.
+- **Position-independent code** (`cache::share`, `Control::pic`, default user code): a template with no absolute
+  dependence is rewritten once into a form that reads its page base at run time, and every address shares it.
+
+## Generated code
+
+- **Units.** `--ext-conds 4` continues a conditional branch's fall-through, up to 4 conditional exits; single entry,
+  forward only.
+- **Hot/cold layout** (`cache::split`, `SegFill::zone`): the words up to a block's first exit are copied into a dense
+  hot zone at the start of a 32 KiB segment and entered there; exits, metadata and the rest stay in the cold copy,
+  which every exit, link, stop and site names.
+- **Stack checks.** `--push-run` checks page crossing once per run of stack stores on a base known aligned; when it
+  fires the instruction runs alone in a step block, and after 16 firings the vCPU's code context changes to code with
+  one check per store.
+- **Page-crossing stores.** A store that may cross a page has a split check; the stub may probe (`FexcProbes`) and
+  return to its store; the resident completes split stores from the site record.
+- **REP strings.** With `--bulk`, REP STOS and REP MOVSB/MOVSQ move the part inside the page(s) in bulk, each store a
+  site at an iteration boundary; a step runs one element.
+- **Gathers and string compares.** AVX2 gathers run inside a `--bulk` 64-bit block, one load per element, and fall back
+  to the resident's transaction (`execution/gather.rs`) at a fault or an unusual page; PCMPxSTRx runs inline (the
+  `svc #STRING` form is the tests' oracle).
+- **Helpers.** 128/64 division (`svc #DIV_U/#DIV_S`), x87 transcendentals (`svc #X87`) and string compares are resident
+  calls; everything else a block cannot do is a system instruction executed by the resident as a transaction.
+- **Resident trips** are kept cheap: the gate resumes from its own frame where it can, and the space switch's last ISB
+  is left to the `eret` (`tables::select`).
+
+## Faults, stops and self-modifying code
+
+- **Precise faults.** Every load and store is an access site in the block's record; a shadow miss or fault at a site
+  is served in the resident by walking the guest tables, then the instruction is retried or the x86 exception is
+  delivered with the guest state recovered at that instruction's boundary.
+- **Precise stops.** A doorbell (host SPI or a peer's SGI) stops a vCPU at a block boundary: the rest of the
+  interrupted block runs from a private copy whose exits are `STOP_WORD` (`cache::tail`), so no shared word is patched;
+  a block with no tail form is stepped to its next exit.
+- **Self-modifying code.** A write to a page holding translations kills its blocks (R4); when the running block came from
+  that page, the writing instruction runs alone in the step slot (`code_written`).
+- **No stop for guest instructions.** No instruction a guest can execute stops the machine: it gets x86 behaviour or a
+  recorded, guest-visible deviation (owner rule, November 6).
+
+## 32-bit code
+
+- **Mode.** A context bit says the code segment is 32-bit; the host sends `--bitness 32` and admission applies its
+  32-bit rules (`admit_mode`). Mode switches are system instructions, so no link crosses modes, and a 32-bit and a
+  64-bit block at one address are kept apart. Far JMP/CALL/RET between flat 32- and 64-bit user code, IRET, SYSRETL and
+  SYSEXIT into 32-bit code run; non-flat default segments and 16-bit segments raise #GP at CPL 3 (deferred until a
+  workload needs them); CPL-0 compatibility code goes to the boot interpreter.
+- **Address wrap.** 32-bit user code runs under a third pair of shadow roots that map only the user space below 4 GiB
+  (`shadow::COMPAT_LOWER_ROOT`, `crates/runtime/src/tables.rs`), so addresses wrap at 4 GiB with no extra code.
+- **Segments.** Null FS/GS/DS/ES are context bits: an access through one compiles to a #GP. A limited FS or GS gets
+  one limit check per instruction (`--fs-limited`, `--gs-limited`); Linux's 4 GiB thread segment needs none.
+- **Reuse.** 32-bit answers share the 64-bit machinery: kept answers carry a tagged RIP (`tag32`: bit 62, the segment
+  flags and the x87 guess), are relocated, cached on disk and pooled; 32-bit user code is shared position-independent
+  (every guest-RIP move is `movz w; movk w; nop`).
+- **x87.** Values are doubles in the fast mode; a unit of 32-bit code is compiled for the x87 stack top and tags of its
+  request (`--x87-guess`) and keeps the stack in host registers across the block. The floating-point page owns the
+  precision rules.
+- **Resident instructions.** ARPL, BOUND, PUSHA/POPA and AAM (`execution/compat.rs`); string ops with an FS/GS source
+  (`execution/strings.rs`).
+
+## Open items
+
+- A guard or computed-exit check tests bits 63 and 47 only: a non-canonical target may #GP late (unverified).
+- A host device copy can publish before stale code on its pages is drained (the clear-to-post window; unfixed).
+- `guest-mem` at 1 vCPU trails `main`: the kernel's guard stubs between global pages and three resident costs (U7).
+- Returns still go through the dispatcher (return prediction was removed, November 24, at the owner's request).
+- Load flakes in `shared-stop-d5`, `shared-flush-store` and `k1-place-global@3`, seen at the store's landing gate.
+- Performance fixes are frozen until the measurement method is agreed
+  ([perf-findings-2026-12.md](../restructure/perf-findings-2026-12.md)); parked designs (flag words, flush policy,
+  frame-keyed lookup, bigger units, compile-ahead, CR3 retention) are listed on the decisions page.

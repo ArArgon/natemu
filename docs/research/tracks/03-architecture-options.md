@@ -24,7 +24,7 @@ contract followed by technical detail. Follow the workflow's
 [owner checkpoints](../README.md#owner-alignment); the owner reviews intended
 behavior and material tradeoffs, while independent reviewers check the details.
 
-[ABI draft 0](../specs/arm64-execution-abi.md) supplies the contract, proposed
+[ABI draft 0](../../design/arm64-execution-abi.md) supplies the contract, proposed
 core coverage and producer/Rust/N-vCPU extensions; INV-03-01 owns review status
 and the next assignment. Record fresh per-increment resource bounds; the old
 whole-campaign allowance is not active.
