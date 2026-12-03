@@ -1,4 +1,4 @@
-"""Accurate-FP plan chunk 0: the deviation registry, docs/floating-point.md's list of it, the judging rule, and each runner's no-VM self-check."""
+"""Accurate-FP plan chunk 0: the deviation registry, docs/design/floating-point.md's list of it, the judging rule, and each runner's no-VM self-check."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import json, pathlib, re, sys, unittest
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -6,8 +6,8 @@ sys.path.insert(0, str(ROOT / 'tools')); sys.path.insert(0, str(ROOT / 'tools/re
 import fp_deviations as dev
 
 
-def readme_list():   # (the list moved from the README to docs/floating-point.md)
-    text = (ROOT / 'docs/floating-point.md').read_text()
+def readme_list():   # (the list moved from the README to docs/design/floating-point.md)
+    text = (ROOT / 'docs/design/floating-point.md').read_text()
     body = text.split('## Fast mode on a Mac without FEAT_AFP\n', 1)[1].split('\n#', 1)[0]
     return dict(re.findall(r'^- `([a-z0-9-]+)`: (.*)$', body, re.M))
 
@@ -20,7 +20,7 @@ class Registry(unittest.TestCase):
             self.assertEqual(readme[name].rstrip('.'), description, name)
 
     def test_the_page_names_every_other_x87_deviation(self):
-        text = (ROOT / 'docs/floating-point.md').read_text()
+        text = (ROOT / 'docs/design/floating-point.md').read_text()
         for name in dev.X87_OTHER: self.assertIn(f'`{name}`', text, name)
         self.assertFalse(set(dev.X87_OTHER) & set(dev.CLASSES))
 
