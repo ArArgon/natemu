@@ -21,6 +21,7 @@ the policy: its fault address is in the same page, its error code claims a write
 read-modify-write's load as a read and a never-mapped page as a protection fault, so its error code is not the reference.) Writes DIR/faults.json;
 exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import program_harness  # noqa: E402
 import testkit.results as tkr  # noqa: E402
 import argparse, json, os, pathlib, shutil, sys
 from raw_root import RAW_ROOT
@@ -162,7 +163,7 @@ def main():
     results = reference(jobs, a.out / 'ref')
     faulted = sum(1 for _, f in results if f['fault'])
     print(f'{len(plan)} cases ({len(programs)} programs); QEMU faulted in {faulted}, ran to the end in {len(plan) - faulted}', flush=True)
-    host, runtime = vm.build()
+    host, runtime = program_harness.release_build()
     report, failures = [], 0
     for size in a.sizes:
         counts, kinds = {'match': 0, 'unsupported': 0, 'fail': 0}, {'fault': 0, 'end': 0}
@@ -171,7 +172,7 @@ def main():
             work.mkdir(parents=True, exist_ok=True)
             (work / 'program.txt').write_text(vm.description(p) + ''.join(f'{mode} {pg:#x}\n' for mode, pg in muts))
             import subprocess
-            run = subprocess.run([*vm.host_words(host, a.launch, runtime), 'run-program', a.fexc, work / 'program.txt', work] + ([] if size == 'default' else [size]) + vm.CODE_SHAPE,
+            run = subprocess.run(program_harness.command(host, runtime, a.fexc, work / 'program.txt', work, a.launch) + ([] if size == 'default' else [size]) + vm.CODE_SHAPE,
                                  capture_output=True, text=True)
             entry = {'case': name, 'size': size, 'qemu_fault': info['fault'], 'qemu_executed': info['executed_insns'], 'returncode': run.returncode, 'stderr': run.stderr[-500:]}
             if run.returncode:

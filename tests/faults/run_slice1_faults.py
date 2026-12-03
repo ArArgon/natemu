@@ -83,6 +83,7 @@ instead (equal to QEMU's runs),
 and the FEX frame intact. A stop at a declared slice limit before the expected fault (unsupported_form)
 is "unsupported". Writes DIR/faults.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import program_harness  # noqa: E402
 import testkit.results as tkr  # noqa: E402
 import argparse, json, pathlib, re, subprocess, sys
 from raw_root import RAW_ROOT
@@ -1106,7 +1107,7 @@ def main():
     ap.add_argument('--no-paging', action='store_true', help='only the slice-1 page mutations and probes')
     shard.add(ap)
     a = ap.parse_args()
-    host, runtime = vm.build()
+    host, runtime = program_harness.release_build()
     a.out.mkdir(parents=True, exist_ok=True)
     if not a.programs:      # the slice-1 corpus is generated (seeded, as fixtures/slice1/manifest.json), never read from a stored file
         gen_out = a.out / 'slice1-programs.json'
@@ -1124,7 +1125,7 @@ def main():
         work = a.out / 'work' / f'c{n:04d}'; work.mkdir(parents=True, exist_ok=True)
         (work / 'program.txt').write_text(case_description(case))
         limit = [str(a.max_block)] if a.max_block else []
-        run = subprocess.run([*vm.host_words(host, a.launch, runtime), 'run-program', a.fexc, work / 'program.txt', work] + vm.frame_alias_args() + limit + vm.CODE_SHAPE, capture_output=True, text=True)
+        run = subprocess.run(program_harness.command(host, runtime, a.fexc, work / 'program.txt', work, a.launch) + vm.frame_alias_args() + limit + vm.CODE_SHAPE, capture_output=True, text=True)
         entry = {'case': name, 'kind': kind, 'returncode': run.returncode, 'stderr': run.stderr[-1000:]}
         if run.returncode:
             entry['outcome'], diffs = 'fail', ['host error']

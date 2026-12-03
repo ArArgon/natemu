@@ -1,8 +1,7 @@
-#!/usr/bin/env python3
 """Precise faults of SSE forms (boot-features plan, chunk I5a), judged by the SDM rules below (no QEMU run: QEMU user mode
-cannot set CR0/CR4 and has no #NM, and its fault state lacks the XMM registers).
-
-    tests/lib/run_i5a_faults.py --fexc FEXC --out DIR [--max-block N]
+cannot set CR0/CR4 and has no #NM, and its fault state lacks the XMM registers). The cases, their descriptions and judge,
+and the layout constants tests/faults/run_i8_faults.py, run_i9_faults.py, run_i10_faults.py and
+tests/system/run_maskmovq.py build on; its runner (`main`, run by no suite) is gone with tests/lib's process starts.
 
 Each case is a program: a prelude of general-register moves, one SSE instruction, then instructions that must not run; the
 data pages may be not present or read-only (`unmap`/`readonly`), the controls set by the prelude at CPL 0 (CR0.TS, CR0.EM)
@@ -20,8 +19,7 @@ the start (the instruction committed nothing), and a store committed no byte (th
 unchanged). A case without a fault reaches its `hlt` with the expected registers.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import testkit.results as tkr  # noqa: E402
-import argparse, json, pathlib, subprocess, sys
+import pathlib, sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools')); sys.path.insert(0, str(ROOT / 'tools/reference'))
 import run_slice1_vm as vm1, ref
@@ -171,35 +169,3 @@ def judge(c, code, vm, offsets):
         mem = bytes.fromhex(vm['memory'][0]['data'])
         if mem[a - D:a - D + n] != (bytes(range(256)) * 32)[a - D:a - D + n]: problems.append(f'bytes at {a:#x} written')
     return problems
-
-
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--fexc', type=pathlib.Path, required=True); ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, required=True, help='the launch file (the framework renders it from the case\'s family.toml)')
-    ap.add_argument('--max-block', type=int); ap.add_argument('--no-build', action='store_true'); ap.add_argument('--only')
-    a = ap.parse_args()
-    host, runtime = (ROOT / 'target/release/natemu-host', ROOT / 'target/aarch64-unknown-none/release/natemu-runtime') if a.no_build else vm1.build()
-    results, bad = [], 0
-    for c in cases():
-        if a.only and a.only not in c['name']: continue
-        code, labels = ref.assemble('\n'.join(f'{l}\nl{i}:' for i, l in enumerate(c['lines'])), labels=True)
-        offsets = [0] + [labels[f'l{i}'] for i in range(len(c['lines']) - 1)]
-        work = a.out / 'work' / c['name']; work.mkdir(parents=True, exist_ok=True)
-        (work / 'program.txt').write_text(description(c, code))
-        run = subprocess.run([*vm1.host_words(host, a.launch, runtime), 'run-program', a.fexc, work / 'program.txt', work] + ([str(a.max_block)] if a.max_block else []) +
-                             vm1.CODE_SHAPE, capture_output=True, text=True)
-        if run.returncode:
-            problems = [f'driver: {run.stderr.strip()[-300:]}']
-        else:
-            problems = judge(c, code, json.loads(run.stdout), offsets)
-        bad += bool(problems)
-        results.append({'name': c['name'], 'insn': c['insn'], 'ok': not problems, 'problems': problems})
-        if problems: print('FAIL', c['name'], '; '.join(problems)[:400])
-    tkr.from_rows(results).write(a.out / 'results.json')
-    print(f'{len(results)} cases, {len(results) - bad} as expected, {bad} not')
-    sys.exit(1 if bad else 0)
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()

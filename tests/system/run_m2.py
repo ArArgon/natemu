@@ -630,7 +630,7 @@ def main():
     ap.add_argument('--runtime')
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
-    if not (a.host and a.runtime): a.host, a.runtime = vm.build()
+    if not (a.host and a.runtime): a.host, a.runtime = program_harness.release_build()
     set_ram(program_harness.ram_bytes(a))
     results, failures = [], []
     for part, cases in (('types', types_cases), ('devices', devices_cases), ('firmware', firmware_cases), ('qemu', qemu_cases),

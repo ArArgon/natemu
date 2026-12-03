@@ -14,6 +14,7 @@ directions reversed; this is the arithmetic reading). Other results are approxim
 2^-12, checked as such. The approximation instructions set no MXCSR flags and ignore its rounding control.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import program_harness  # noqa: E402
 import testkit.results as tkr  # noqa: E402
 import argparse
 import json
@@ -128,7 +129,7 @@ def run(args, form, kind, table, work: pathlib.Path) -> list[dict]:
     p, lanes = program(form, table)
     work.mkdir(parents=True, exist_ok=True)
     (work / 'program.txt').write_text(v1.description(p))
-    r = subprocess.run([*v1.host_words(args.host, args.launch, args.runtime), 'run-program', args.fexc, work / 'program.txt', work, *v1.CODE_SHAPE],
+    r = subprocess.run(program_harness.command(args.host, args.runtime, args.fexc, work / 'program.txt', work, args.launch, extra=v1.CODE_SHAPE),
                        capture_output=True, text=True)
     want = dict(table)
     if r.returncode != 0:

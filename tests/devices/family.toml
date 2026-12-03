@@ -20,7 +20,7 @@
 #
 # The devices-control suites run tests/devices/run_control.py (the control socket, `[control] socket`; its docstring):
 # one VM from the initramfs `run_control.py prepare` builds (the input root's devices-control/control,
-# control_inputs()), driven through the socket by tests/lib/control_client.py and judged from the guest's evdev events
+# control_inputs()), driven through the socket by testkit/control_client.py and judged from the guest's evdev events
 # on the serial console, the answers and the `stopped` notification, and the exit line. Adding a control case: its
 # case_<name> and dispatch in run_control.py's INIT, its CASES entry (judge and driver), negative controls in
 # self_check_judges, an entry below.
@@ -32,13 +32,13 @@ covers = ["crates/host/src/pvpanic.rs", "crates/host/src/boot/smbios.rs", "crate
           "crates/runtime/src/execution/segments/span.rs", "crates/runtime/src/execution/interpret.rs",
           "crates/runtime/src/execution/mmio.rs", "crates/runtime/src/execution/ports.rs", "crates/runtime/src/cache.rs",
           "crates/host/src/vm.rs", "crates/host/src/memory.rs", "crates/host/src/execution/io.rs", "tests/io/run_io_matrix.py", "tests/io/run_io5.py", "tools/bench/boot.py",
-          "tools/bench/run.py", "tests/bench/run_paper.py", "tests/bench/run_m1_perf.py", "crates/host/src/pm.rs", "crates/host/src/clock.rs",
+          "tools/bench/run.py", "tests/bench/run_paper.py", "crates/host/src/pm.rs", "crates/host/src/clock.rs",
           "crates/host/src/boot/acpi.rs", "crates/host/src/linux.rs", "crates/driver/src/drivers/linux.rs",
           "crates/driver/src/drivers/program.rs", "crates/launch/**", "crates/cli/src/flags/**",
           "crates/cli/src/main.rs", "docs/guide/configuration.md", "tools/models/acpi_model.py", "tests/boot/run_l2.py",
           "tests/boot/run_l2_iasl.py", "testkit/harness/bench.py", "third_party/openvmm/**", "third_party/freebsd-bhyve/**",
           "crates/host/src/devices.rs", "crates/host/src/irq.rs", "crates/host/src/execution.rs", "crates/host/src/boot/**",
-          "tests/devices/**", "tests/lib/**", "testkit/inputs.py",
+          "tests/devices/**", "tests/lib/**", "testkit/control_client.py", "testkit/inputs.py",
           "crates/host/src/pci/**", "crates/host/src/virtio/pci.rs", "crates/host/src/virtio/console.rs",
           "crates/host/src/virtio/model.rs", "crates/host/src/virtio/mod.rs",
           "crates/host/src/control/**", "crates/host/src/display/**"]

@@ -8,7 +8,7 @@
 --launch is the case's launch file (the framework's {launch}): the resident and fexc, no compile cache, the PTY console
 (serial.stdin), the network and entropy devices, the root disk's place and the case's fixed settings: speculation barriers
 (engine.speculation_barriers) and, in the noafp cases, debug.translation.hide_features. A boot's launch is that file with its
-kernel, initramfs, vCPUs, RAM, disk clone and timing log set, saved as OUT/launch-PHASE.toml.
+kernel, initramfs, vCPUs, RAM, disk clone and timing log set; natemu's launch.toml, stdout.log and stderr.log are in OUT/PHASE/.
 
 The guest is the stock Debian 13 cloud image IO5 boots (tests/io/run_io5.py: its prepared disk.raw, kernel and initramfs,
 input io5-inputs), cloned per run and grown to 16 GiB, booted 1 + BOOTS times through the serial console:
@@ -49,9 +49,12 @@ import signal
 import statistics
 from pathlib import Path
 
-from io_common import clone, digest, stop_group, write_json
+from io_common import digest, write_json
+from testkit.cache import clone
+from testkit.launch import stop_group
+from testkit.launch import Natemu
 from testkit.launchfile import LaunchFile
-from run_io5 import CMDLINE, DISK_BYTES, launch, others, serve_files
+from run_io5 import CMDLINE, DISK_BYTES, launch, others, serve_files, stderr_log
 
 JDK_VERSION = '25.0.5.1+2-1~deb13u1'          # openjdk-25-jre-headless, among the paper-deb-* packages (snapshot 20261120T000000Z)
 JAR = 'paper-26.3-257.jar'
@@ -139,16 +142,16 @@ def natemu_launch(args, disk, phase) -> LaunchFile:
     return lf
 
 
-def phase_command(args, disk, phase):
-    """natemu's command line for this phase: its launch file (saved as OUT/launch-PHASE.toml) and the `--set` words of the case's
-    `--natemu-set`. The console is the terminal (serial.stdin), so tests/io/run_io5.py's launch() runs it on a PTY."""
-    path = natemu_launch(args, disk, phase).save(args.out / f'launch-{phase}.toml')
-    return [args.natemu, '--config', path] + [w for kv in getattr(args, 'natemu_set', []) for w in ('--set', kv)]
+def phase_command(args, disk, phase) -> Natemu:
+    """natemu for this phase: its launch file and the `--set` words of the case's `--natemu-set`, its files in OUT/PHASE/. The
+    console is the terminal (serial.stdin): tests/io/run_io5.py's launch() talks to it on natemu's pty console."""
+    return Natemu(args.natemu, natemu_launch(args, disk, phase), args.out / phase,
+                  [w for kv in getattr(args, 'natemu_set', []) for w in ('--set', kv)])
 
 
 def fp_line(work, phase):
-    """natemu's floating-point startup line of a boot (`natemu: fp: ...`, from stderr-PHASE.log), or None."""
-    f = work / f'stderr-{phase}.log'
+    """natemu's floating-point startup line of a boot (`natemu: fp: ...`, from PHASE/stderr.log), or None."""
+    f = stderr_log(work, phase)
     lines = f.read_text(errors='replace').splitlines() if f.exists() else []
     return next((l.strip() for l in lines if l.startswith('natemu: fp:')), None)
 
@@ -212,7 +215,7 @@ def run(args):
         for phase in phases:
             print(f'{phase}: launching', flush=True)
             before = others()
-            cmd = phase_command(args, disk, phase); result['command'] = result['command'] or [str(c) for c in cmd]
+            cmd = phase_command(args, disk, phase); result['command'] = result['command'] or cmd.argv
             code, timed_out, seconds = launch(cmd, args.out, phase, host,
                                               LIMITS[phase.split('-')[0]], script='paper')
             rows = markers(args.out, phase)

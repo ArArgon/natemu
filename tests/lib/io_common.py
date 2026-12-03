@@ -1,4 +1,5 @@
-"""Helpers shared by the run_io_*, run_fio_*, run_virtio_* and run_serial_stress runners."""
+"""Test logic shared by the run_io_*, run_fio_*, run_virtio_* and run_serial_stress runners (the processes they start and
+the clones they make go through testkit: testkit.launch.stop_group, testkit.cache.clone, testkit.inputs.writable_clone)."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import contextlib
 import hashlib
@@ -7,7 +8,6 @@ import os
 import pathlib
 import re
 import shutil
-import signal
 import subprocess
 import sys
 
@@ -21,33 +21,6 @@ STARTUP_LINE = re.compile(r'^natemu: (?:%s): ' % '|'.join(STARTUP_TOPICS))
 VM_LOCK = STATE_ROOT / '.vm.lock'   # default --lock: one VM-running agent at a time (flock on this file)
 
 
-_clone_warned = False
-
-
-def clone(src, dest):
-    """Copy a file or folder as an APFS clone (clonefile(2), through `cp -c`): blocks are shared until a side writes, so a
-    per-run copy of a kernel, disk image or rootfs tree costs no space and no time. Symlinks stay symlinks. Where the volume
-    cannot clone it copies and says so once. `dest` must not exist. Same behaviour as testkit.cache.clone (the runners do not
-    import testkit)."""
-    global _clone_warned
-    src, dest = pathlib.Path(src), pathlib.Path(dest)
-    is_dir = src.is_dir() and not src.is_symlink()
-    try:
-        subprocess.run(['cp', '-cR' if is_dir else '-cP', str(src), str(dest)], check=True, capture_output=True)
-        if not is_dir and not dest.is_symlink(): dest.chmod(dest.stat().st_mode | 0o200)
-        return
-    except (subprocess.CalledProcessError, OSError):
-        if dest.is_symlink() or dest.is_file(): dest.unlink()
-        elif dest.is_dir(): shutil.rmtree(dest, ignore_errors=True)
-    if not _clone_warned:
-        _clone_warned = True
-        print(f'io_common: copied {src.name} (this volume cannot clone files; copies use space)', file=sys.stderr)
-    if is_dir: shutil.copytree(src, dest, symlinks=True)
-    else:
-        shutil.copy2(src, dest, follow_symlinks=False)
-        if not dest.is_symlink(): dest.chmod(dest.stat().st_mode | 0o200)
-
-
 def digest(path):
     h = hashlib.sha256()
     with open(path, 'rb') as f:
@@ -57,17 +30,6 @@ def digest(path):
 
 def write_json(path, value):
     pathlib.Path(path).write_text(json.dumps(value, indent=2) + '\n')
-
-
-def stop_group(process):
-    try: os.killpg(process.pid, signal.SIGTERM)
-    except ProcessLookupError: return
-    try: process.wait(timeout=2)
-    except subprocess.TimeoutExpired: pass
-    # A compiler descendant can survive the main process; terminate the whole session.
-    try: os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError: pass
-    process.wait()
 
 
 # --- PCI transport (--transport pci) ---------------------------------------------------------------------------------
@@ -224,20 +186,3 @@ def raw_of(image, qcow, scratch):
     qcow2_convert(image, scratch, 'raw')
     try: yield scratch
     finally: scratch.unlink(missing_ok=True)
-
-
-def writable_clone(src, dest):
-    """Same as testkit.inputs.writable_clone (the runners do not import testkit): a clone (APFS clonefile, else a copy) of an
-    input folder with the write permission a cache entry takes away given back, every other mode taken from the source (a
-    clone drops setuid bits), and a rootfs manifest's modes in inputs.json restored exactly."""
-    src, dest = pathlib.Path(src), pathlib.Path(dest)
-    if subprocess.run(['cp', '-c', '-R', '-p', str(src), str(dest)], capture_output=True).returncode:
-        shutil.rmtree(dest, ignore_errors=True)
-        subprocess.run(['cp', '-R', '-p', str(src), str(dest)], check=True, capture_output=True)
-    for p in src.rglob('*'):
-        if p.is_file() and not p.is_symlink(): (dest / p.relative_to(src)).chmod((p.stat().st_mode & 0o7777) | 0o200)
-    pin = dest / 'inputs.json'
-    if pin.is_file():
-        for rel, e in json.loads(pin.read_text()).get('rootfs', {}).items():
-            p = dest / 'rootfs' / rel
-            if 'mode' in e and not p.is_symlink() and p.exists(): p.chmod(int(e['mode'], 8) & 0o7777)

@@ -30,6 +30,7 @@
 
 Writes DIR/x3.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import program_harness  # noqa: E402
 from testkit import launch  # noqa: E402
 import argparse, json, os, pathlib, sys, types
 from fractions import Fraction
@@ -824,7 +825,7 @@ def main():
     ap.add_argument('--stress-iterations', type=int, default=2000)
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
-    a.host, a.runtime = vm.build()
+    a.host, a.runtime = program_harness.release_build()
     report, failures = {}, []
     for mode, fn in (('qemu', cmd_qemu), ('ipi', cmd_ipi), ('timers', cmd_timers), ('stress', cmd_stress), ('halt', cmd_halt), ('shared-flush-private', cmd_flush_peers), ('cases', cmd_cases), ('cost', cmd_cost)):
         if mode in a.only:

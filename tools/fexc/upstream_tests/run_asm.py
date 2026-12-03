@@ -45,6 +45,7 @@ import argparse, collections, concurrent.futures as cf, json, pathlib, re, shuti
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'tools'))
 sys.path.insert(0, str(ROOT / 'tests' / 'lib')); import testenv  # noqa: E402,F401 (tests/README.md: the test scripts)
+from testkit import program_harness  # noqa: E402
 import testkit.results as tkr  # noqa: E402
 import run_slice1_vm as vm1  # noqa: E402
 sys.path.insert(0, str(ROOT / 'tools' / 'fexc')); import check_sites, verify_precision  # noqa: E402,E401
@@ -616,7 +617,7 @@ def main():
         (a.src / 'Includes').mkdir()
         for n, (t, _, _) in SELFTEST.items(): (a.src / n).write_text(t)
     if a.no_build: host, runtime = ROOT / 'target/release/natemu-host', ROOT / 'target/aarch64-unknown-none/release/natemu-runtime'
-    else: host, runtime = vm1.build()
+    else: host, runtime = program_harness.release_build()
     known, disabled = lists(a.src)
     tests = sorted(p for p in a.src.rglob('*.asm') if 'Includes' not in p.parts)
     if a.only: tests = [t for t in tests if a.only in str(t.relative_to(a.src))]

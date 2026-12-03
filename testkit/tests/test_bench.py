@@ -28,109 +28,18 @@ def _bench_family():
     return fam, {s.name: s for s in fam.suites}
 
 
-def test_m1_perf_requires_its_builds_and_inputs():
-    """The m1-perf suite prepares the baseline build, the matrix and IO5 inputs and qemu-img; the other benchmarks do
-    not (preparing a bench run of one guest benchmark must not build a second natemu)."""
+def test_suites_require_only_their_builds_and_inputs():
+    """The bench suite prepares the guest image and not IO5's or Paper's inputs; guest-paper's suite those and no guest image
+    (preparing a bench run of one guest benchmark must not fetch another's inputs)."""
     from testkit.harness import Requirement
     from testkit.harness.bench import HARNESS
     fam, suites = _bench_family()
-    m1 = suites['m1-perf']
-    assert m1.extra['tier'] == 'bench' and m1.params['timeout'] == 7200 and list(m1.extra['cases']) == ['m1-perf']
-    reqs = set(HARNESS.requirements(fam, m1, None))
-    assert {Requirement('natemu-at', 'ecec5d77'), Requirement('input', 'fio-prep'), Requirement('input', 'block-inputs'),
-            Requirement('input', 'io5-inputs'), Requirement('artifact', 'qemu-system'), Requirement('artifact', 'natemu'),
-            Requirement('artifact', 'fexc')} <= reqs
-    assert Requirement('artifact', 'bench-image') not in reqs           # no guest benchmark in it
     other = HARNESS.requirements(fam, suites['bench'], None)
     assert Requirement('artifact', 'bench-image') in other
-    assert not {r for r in other if r.kind in ('natemu-at', 'input')}
+    assert not {Requirement('input', 'io5-inputs'), Requirement('input', 'paper-inputs')} & set(other)
     paper = set(HARNESS.requirements(fam, suites['paper'], None))           # guest-paper: its own suite, for the same reason
     assert {Requirement('input', 'io5-inputs'), Requirement('input', 'paper-inputs')} <= paper
-    assert not {r for r in paper if r.kind == 'natemu-at'} and Requirement('artifact', 'bench-image') not in paper
-
-
-def test_m1_perf_baseline_is_the_runners():
-    """The baseline the case builds is the commit run_m1_perf.py records as its baseline."""
-    import re
-    from testkit import paths
-    _, suites = _bench_family()
-    src = (paths.repo_root() / 'tests' / 'bench' / 'run_m1_perf.py').read_text()
-    assert suites['m1-perf'].extra['cases']['m1-perf']['baseline'] == re.search(r"^BASELINE_COMMIT = '(\w+)'", src, re.M)[1]
-
-
-def _m1_perf_harness(monkeypatch, tmp_path):
-    """The bench harness with every build, input and the script itself stubbed; returns run(run_dir, final=...) ->
-    (the case's argv, its env, the case folder, the result)."""
-    from types import SimpleNamespace
-    from testkit import host, inputs, resources, runloop
-    from testkit.harness import bench
-    monkeypatch.setenv('NATEMU_TEST_CACHE', str(tmp_path / 'cache'))
-    fam, suites = _bench_family()
-    entry = lambda name: artifacts.Natemu(tmp_path / name, name)
-    ro = {}
-    for n in ('fio-prep', 'block-inputs', 'io5-inputs'):
-        ro[n] = tmp_path / 'entries' / n; ro[n].mkdir(parents=True); (ro[n] / 'f').write_text(n); (ro[n] / 'f').chmod(0o444)
-    final = {'name': 'final'}
-    monkeypatch.setattr(artifacts, 'natemu', lambda: entry(final['name']))
-    monkeypatch.setattr(artifacts, 'natemu_at', lambda rev: entry('base-' + rev))
-    monkeypatch.setattr(artifacts, 'fexc', lambda: tmp_path / 'fexc')
-    monkeypatch.setattr(artifacts, 'qemu_system', lambda: tmp_path / 'qemu' / 'bin')
-    monkeypatch.setattr(inputs, 'fio_prep', lambda: ro['fio-prep'])
-    monkeypatch.setattr(inputs, 'block_inputs', lambda: ro['block-inputs'])
-    monkeypatch.setattr(inputs, 'io5_inputs', lambda: ro['io5-inputs'])
-    monkeypatch.setattr(resources, 'fetch', lambda n: tmp_path / n)
-    monkeypatch.setattr(host, 'detect', lambda: SimpleNamespace(machine_id='M', chip='Apple M1'))
-    rd = {}
-    monkeypatch.setattr(runloop, 'run_dir', lambda config: rd['dir'])
-    monkeypatch.setattr('testkit.sched.pool.raw_root', lambda: None)
-    seen, real, codes = {}, subprocess.run, {'rc': 0}
-    def fake(argv, **kw):
-        if 'tests/bench/run_m1_perf.py' not in argv: return real(argv, **kw)       # the clones' cp
-        seen.update(argv=argv, env=kw['env']); return SimpleNamespace(returncode=codes['rc'])
-    monkeypatch.setattr(subprocess, 'run', fake)
-    item = SimpleNamespace(suite=suites['m1-perf'], case='m1-perf', nodeid='m1')
-
-    def run(run_dir, final_name='final', fresh=False, case='m1-perf', rc=0):
-        rd['dir'], final['name'] = tmp_path / run_dir, final_name
-        item.case = case; codes['rc'] = rc
-        res = bench.HARNESS.run([item], SimpleNamespace(getoption=lambda o: fresh if o == 'fresh' else None))
-        return seen['argv'], seen['env'], tmp_path / run_dir / 'bench' / 'M' / 'm1-perf', res['m1']
-    return run
-
-
-def test_m1_perf_argv_gets_framework_builds_and_inputs(monkeypatch, tmp_path):
-    """Every input placeholder is filled from artifacts/inputs: nothing points into natemu-raw. The matrix preparation's
-    sources and the IO5 inputs are writable clones in the case folder (run_io_matrix.py prepare writes into what it
-    copies; run_io5.py grows its clone of disk.raw, which keeps the read-only mode of the cache entry)."""
-    a, env, out, res = _m1_perf_harness(monkeypatch, tmp_path)('run1')
-    assert res.outcome == 'passed', res
-    val = lambda opt: a[a.index(opt) + 1]
-    assert a[1:3] == ['tests/bench/run_m1_perf.py', 'full'] and '--retry-failed' in a
-    assert val('--baseline-build') == str(tmp_path / 'base-ecec5d77') and val('--final-build') == str(tmp_path / 'final')
-    assert val('--fexc') == str(tmp_path / 'fexc')
-    assert val('--inputs') == val('--dir') + '/matrix-inputs'
-    for opt, n in (('--fio-prep', 'fio-prep'), ('--block-inputs', 'block-inputs'), ('--io5-inputs', 'io5-inputs')):
-        p = pathlib.Path(val(opt))
-        assert p.is_relative_to(out) and (p / 'f').read_text() == n and os.access(p / 'f', os.W_OK)
-    assert env['NATEMU_QEMU_IMG'] == str(tmp_path / 'qemu' / 'bin' / 'qemu-img')
-    assert env['NATEMU_VM_LOCK_HELD'] == '1'
-    assert 'natemu-raw' not in ' '.join(a)
-
-
-def test_m1_perf_rerun_resumes_in_the_same_folder(monkeypatch, tmp_path):
-    """The results folder (--dir) outlives the run: a second run of the case with the same builds and inputs gets the
-    same folder (so run_m1_perf.py resumes there), and a new final build gets a new one."""
-    from testkit import paths
-    run = _m1_perf_harness(monkeypatch, tmp_path)
-    val = lambda a, opt: a[a.index(opt) + 1]
-    a1, _, out1, r1 = run('run1')
-    a2, _, out2, _ = run('run2')
-    d = pathlib.Path(val(a1, '--dir'))
-    assert out1 != out2 and val(a2, '--dir') == str(d)
-    assert d.is_dir() and d.is_relative_to(paths.state_dir()) and not d.is_relative_to(out1)
-    assert str(d) in r1.message                      # the result says where the summary is
-    a3, *_ = run('run3', final_name='final-changed')
-    assert val(a3, '--dir') != str(d)
+    assert Requirement('artifact', 'bench-image') not in paper
 
 
 def test_ssh_builder_runs_recipe_and_cleans_up(tmp_path):
@@ -155,33 +64,6 @@ def test_ssh_builder_runs_recipe_and_cleans_up(tmp_path):
 
 
 
-def test_m1_perf_resume_folder_changes_with_its_scripts(monkeypatch, tmp_path):
-    """Review of Task 4: a changed run_io_matrix.py (job list, profiles) must not resume old records or meet inputs the
-    old script prepared."""
-    from testkit.harness import bench
-    run = _m1_perf_harness(monkeypatch, tmp_path)
-    val = lambda a, opt: a[a.index(opt) + 1]
-    a1, *_ = run('run1')
-    script = tmp_path / 'tests' / 'io' / 'run_io_matrix.py'; script.parent.mkdir(parents=True); script.write_text('v1')
-    monkeypatch.setattr(bench, 'RESUME_SCRIPTS', ('tests/io/run_io_matrix.py',))
-    monkeypatch.setattr(bench.paths, 'repo_root', lambda: tmp_path)
-    a2, *_ = run('run2')
-    script.write_text('v2')
-    a3, *_ = run('run3')
-    assert len({val(a, '--dir') for a in (a1, a2, a3)}) == 3
-
-
-def test_m1_perf_fresh_sets_the_old_records_aside(monkeypatch, tmp_path):
-    """--fresh measures everything again (the records are kept beside, for `natemu-test clean`)."""
-    run = _m1_perf_harness(monkeypatch, tmp_path)
-    val = lambda a, opt: a[a.index(opt) + 1]
-    a1, *_ = run('run1')
-    d = pathlib.Path(val(a1, '--dir')); (d / 'runs.jsonl').write_text('{"id": "A-base-raw-0", "ok": true}\n')
-    a2, *_ = run('run2', fresh=True)
-    assert val(a2, '--dir') == str(d) and not (d / 'runs.jsonl').exists()
-    assert [p for p in d.parent.iterdir() if '.set-aside-' in p.name]
-
-
 def test_clean_removes_old_resume_folders(monkeypatch, tmp_path):
     import time
     from testkit import clean, paths
@@ -193,59 +75,6 @@ def test_clean_removes_old_resume_folders(monkeypatch, tmp_path):
     assert clean.resume_folders(14 * 86400) == [old]
     assert sorted(clean.resume_folders(None)) == [old, new]
 
-
-
-def test_m1_perf_runs_as_pieces_that_share_one_resume_folder(monkeypatch, tmp_path):
-    """Replay showed an indivisible 80-minute exclusive unit blocks every other run; as one piece per planned run
-    (--limit 1) the scheduler can interleave other work between them. All pieces resume in one folder."""
-    from testkit.harness import bench
-    fam, suites = _bench_family()
-    names = bench.HARNESS.cases(fam, suites['m1-perf'])
-    assert len(names) == 21 and names[0] == 'm1-perf/piece-00'
-    run = _m1_perf_harness(monkeypatch, tmp_path)
-    val = lambda a, opt: a[a.index(opt) + 1]
-    a1, _, _, r1 = run('run1', case='m1-perf/piece-00', rc=4)
-    a2, _, _, r2 = run('run1', case='m1-perf/piece-07', rc=0)
-    whole, *_ = run('run2', case='m1-perf')
-    assert a1[-2:] == ['--limit', '1'] and '--limit' not in whole
-    assert '--retry-failed' not in a1 and '--retry-failed-before' in a1 and '--retry-failed' in whole
-    assert val(a1, '--dir') == val(a2, '--dir') == val(whole, '--dir')
-    assert r1.outcome == 'passed' and 'more left' in r1.message and r2.outcome == 'passed'
-    _, _, _, r3 = run('run1', case='m1-perf/piece-03', rc=1)
-    assert r3.outcome == 'failed'
-
-
-
-def test_m1_perf_pieces_fresh_once_whatever_piece_runs_first(monkeypatch, tmp_path):
-    """Review: pieces run in any order (longest first); --fresh must set the old records aside once per run, not when
-    piece-00 happens to run (possibly last, discarding the run's own measurements)."""
-    run = _m1_perf_harness(monkeypatch, tmp_path)
-    val = lambda a, opt: a[a.index(opt) + 1]
-    a0, *_ = run('run0', case='m1-perf/piece-00', rc=4)
-    d = pathlib.Path(val(a0, '--dir')); (d / 'runs.jsonl').write_text('old\n')
-    run('run1', case='m1-perf/piece-09', fresh=True, rc=4)            # first in this run: sets the old records aside
-    assert not (d / 'runs.jsonl').exists()
-    (d / 'runs.jsonl').write_text('new\n')
-    run('run1', case='m1-perf/piece-00', fresh=True, rc=4)            # later in the same run: keeps the new ones
-    assert (d / 'runs.jsonl').read_text() == 'new\n'
-
-
-def test_m1_perf_runs_left_after_every_piece_fail_loudly(monkeypatch, tmp_path):
-    """Review: a retry or a crash shifts pieces against runs; the last piece then still sees runs left. That must fail,
-    not pass with no verdict."""
-    run = _m1_perf_harness(monkeypatch, tmp_path)
-    for i in range(20): run('run1', case=f'm1-perf/piece-{i:02d}', rc=4)
-    *_, last = run('run1', case='m1-perf/piece-20', rc=4)
-    assert last.outcome == 'failed' and 'runs left after all 21 pieces' in last.message
-
-
-def test_a_failing_piece_count_is_loud(monkeypatch, tmp_path):
-    from types import SimpleNamespace
-    from testkit.harness import bench
-    monkeypatch.setattr(bench, '_PIECES', {})
-    monkeypatch.setattr(bench.subprocess, 'run', lambda *a, **k: SimpleNamespace(returncode=1, stdout='', stderr='boom'))
-    with pytest.raises(RuntimeError, match='no piece count'):
-        bench._piece_count({'argv': ['python3', 'tests/bench/run_m1_perf.py', 'full']})
 
 
 def test_only_a_remote_case_is_not_exclusive():
@@ -289,7 +118,7 @@ def test_platform_off_is_a_text_check_of_the_build_source_tree(tmp_path):
     f.write_text('"machine.vcpus"\n')                                            # the worktree differs from HEAD
     assert [bench.platform_off(r, repo) for r in (old, without, keyed)] == [[], [], three]
     assert bench.platform_off(None, repo) == []
-    # This repository: the checkout has the keys; m1-perf's baseline and this plan's base do not.
+    # This repository: the checkout has the keys; older commits (ecec5d77, this plan's base) do not.
     assert bench.platform_off() == three
     assert bench.platform_off('ecec5d77') == [] and bench.platform_off('6dfd0634') == []
 
@@ -313,8 +142,8 @@ def test_platform_off_is_per_key(tmp_path):
 
 def test_only_cases_that_start_the_natemu_cli_get_the_switches():
     """Which bench cases get `--natemu-set` (the CLI: run.py and boot.py with --emu natemu, run_io5.py with --backend
-    natemu, run_paper.py, run_m1_perf.py's final build) and which nothing (natemu-host, QEMU, the x86 machine); for an
-    older build (a TESTKIT_BENCH_AT round at this plan's base) none at all, and m1-perf's baseline never."""
+    natemu, run_paper.py) and which nothing (natemu-host, QEMU, the x86 machine); for an older build (a TESTKIT_BENCH_AT
+    round at this plan's base) none at all."""
     from testkit.harness import bench
     _, suites = _bench_family()
     switches = [w for kv in bench.PLATFORM_OFF for w in ('--natemu-set', kv)]
@@ -323,47 +152,15 @@ def test_only_cases_that_start_the_natemu_cli_get_the_switches():
         for name, spec in s.extra['cases'].items():
             a = spec['argv']
             starts_cli = (any(a[i:i + 2] in (['--emu', 'natemu'], ['--backend', 'natemu']) for i in range(len(a)))
-                          or any(x.endswith(('run_paper.py', 'run_m1_perf.py')) for x in a))
+                          or any(x.endswith('run_paper.py') for x in a))
             got = bench._platform_args(spec, None)
             (cli if starts_cli else other).add(name)
             assert got == (switches if starts_cli else []), (name, got)
             assert bench._platform_args(spec, '6dfd0634') == [], name
             assert not starts_cli or '{host}' not in ' '.join(a), name
-    assert {'boot-natemu', 'guest-zstd', 'guest-paper', 'io5-solo', 'm1-perf'} <= cli
+    assert {'boot-natemu', 'guest-zstd', 'guest-paper', 'io5-solo'} <= cli
     assert {'micro-natemu', 'compat-tls-natemu', 'mixed-far-natemu', 'guest-zstd-qemu', 'io5-solo32-reference'} <= other
     assert not cli & other
-
-
-def test_m1_perf_gets_the_switches_for_its_final_build_only(monkeypatch, tmp_path):
-    """Through the harness: the final build (this checkout) gets the switches, the baseline (ecec5d77, no keys) none, a
-    piece still ends in --limit 1, and a TESTKIT_BENCH_AT round at an older commit starts without them."""
-    from testkit.harness import bench
-    run = _m1_perf_harness(monkeypatch, tmp_path)
-    a, *_ = run('run1')
-    tail = [w for kv in bench.PLATFORM_OFF for w in ('--natemu-set', kv)]
-    assert a[-len(tail):] == tail and '--baseline-set' not in a
-    p, *_ = run('run2', case='m1-perf/piece-00', rc=4)
-    assert p[-2:] == ['--limit', '1'] and p[-2 - len(tail):-2] == tail
-    monkeypatch.setattr(artifacts, 'fexc_at', lambda rev: tmp_path / 'fexc')
-    monkeypatch.setenv(bench.AT_ENV, '6dfd0634')
-    old, *_ = run('run3')
-    assert '--natemu-set' not in old and '--baseline-set' not in old
-
-
-def test_m1_perf_baseline_with_keys_gets_its_own_switches(monkeypatch, tmp_path):
-    """Review of Task 5: a baseline revision that has some of the keys gets `--baseline-set` for those, beside the
-    final build's `--natemu-set`."""
-    from testkit.harness import bench
-    loaded = _bench_family()
-    monkeypatch.setitem(loaded[1]['m1-perf'].extra['cases']['m1-perf'], 'baseline', '796f9d7a')   # pvpanic and SMBIOS
-    monkeypatch.setitem(globals(), '_bench_family', lambda: loaded)        # the harness fixture runs this suite
-    run = _m1_perf_harness(monkeypatch, tmp_path)
-    a, *_ = run('run1')
-    tail = [w for kv in bench.PLATFORM_OFF for w in ('--natemu-set', kv)]
-    base = ['--baseline-set', 'machine.pvpanic=false', '--baseline-set', 'machine.smbios=false']
-    assert a[-len(tail) - len(base):] == tail + base
-    assert a[a.index('--baseline-build') + 1] == str(tmp_path / 'base-796f9d7a')
-
 
 
 def test_glmark2_cases_get_their_userland_and_the_pinned_qemu():
@@ -428,8 +225,8 @@ def test_a_bench_at_round_runs_the_profiling_residents_of_its_revision(monkeypat
 
 
 def test_bench_launch_needs_a_build_with_crates_launch(tmp_path, monkeypatch):
-    """A bench case with a launch table and a `baseline` (or a TESTKIT_BENCH_AT revision) before crates/launch/ is a
-    collection error: that build cannot read the format. Without a launch table the old build runs as before."""
+    """A bench case with a launch table in a TESTKIT_BENCH_AT round at a revision before crates/launch/ is a collection
+    error: that build cannot read the format. Without a launch table the old build runs as before."""
     from testkit import family, paths
     from testkit.harness import bench
     repo = tmp_path / 'repo'; repo.mkdir()
@@ -447,23 +244,18 @@ name = "b"
 name = "s"
 kind = "bench"
 harness = "bench"
-[suite.cases.old]
-baseline = "{old}"
-argv = ["python3", "x.py", "--launch", "{{launch}}", "--base", "{{natemu_baseline}}"]
-launch = {{ machine = {{ vcpus = 1 }} }}
-[suite.cases.new]
-baseline = "{new}"
-argv = ["python3", "x.py", "--launch", "{{launch}}", "--base", "{{natemu_baseline}}"]
+[suite.cases.launch]
+argv = ["python3", "x.py", "--launch", "{{launch}}"]
 launch = {{ machine = {{ vcpus = 1 }} }}
 [suite.cases.plain]
-baseline = "{old}"
-argv = ["python3", "x.py", "--base", "{{natemu_baseline}}"]
+argv = ["python3", "x.py"]
 ''')
     fam = family.load(d / 'family.toml'); s = fam.suite('s')
     place, v = family.Placement(True), family.Variant(())
     monkeypatch.delenv(bench.AT_ENV, raising=False)
-    assert 'a build before crates/launch cannot read this launch format' in bench.HARNESS.launch_error(fam, s, 'old', v, place)
-    assert bench.HARNESS.launch_error(fam, s, 'new', v, place) is None
-    assert bench.HARNESS.launch_error(fam, s, 'plain', v, place) is None
+    assert bench.HARNESS.launch_error(fam, s, 'launch', v, place) is None
     monkeypatch.setenv(bench.AT_ENV, old)                       # a baseline round at a revision before crates/launch
-    assert old in bench.HARNESS.launch_error(fam, s, 'new', v, place)
+    assert 'a build before crates/launch cannot read this launch format' in bench.HARNESS.launch_error(fam, s, 'launch', v, place)
+    assert bench.HARNESS.launch_error(fam, s, 'plain', v, place) is None
+    monkeypatch.setenv(bench.AT_ENV, new)
+    assert bench.HARNESS.launch_error(fam, s, 'launch', v, place) is None

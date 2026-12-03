@@ -23,8 +23,8 @@ import time
 import run_virtio_rng as rng
 from testkit.launch import Natemu
 from testkit.launchfile import LaunchFile
-from io_common import clone, digest, write_json, ROOT, VM_LOCK
-
+from io_common import digest, write_json, ROOT, VM_LOCK
+from testkit.cache import clone
 BUSYBOX_SHA='7ae95c260622412ceba6eb9f45d68f616cdc091a1d71d6c0a08b5875bb2c31dd'
 PAYLOAD_BYTES=4_656_640
 CHUNK=65536

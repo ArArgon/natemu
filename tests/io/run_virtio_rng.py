@@ -19,7 +19,6 @@ import stat
 import subprocess
 import tarfile
 from io_common import digest, ROOT
-
 KVER = '6.12.107+deb13-amd64'
 KERNEL_SHA = '2b2358b37674d2505350528875bb17afae2a36522a9e8a9417eaca65a7da0e08'
 MODULES = ('kernel/drivers/virtio/virtio_mmio.ko', 'kernel/drivers/char/hw_random/virtio-rng.ko')

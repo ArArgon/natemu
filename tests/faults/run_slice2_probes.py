@@ -25,6 +25,7 @@ word (a trampoline's or an `svc` word's link made `b .+4`) is refused by the hos
 loop, page-crossing), into another block's page, data on a loop's own code page, and FEX's upstream SelfModifyingCode tests
 must reach their end with QEMU's state (QEMU runs the self-modifying program itself). Nothing is keyed by probe name. Writes DIR/probes.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import launch as tklaunch, program_harness  # noqa: E402
 import testkit.results as tkr  # noqa: E402
 import argparse, json, pathlib, random, subprocess, sys
 
@@ -266,7 +267,7 @@ def main():
     ap.add_argument('--qemu', type=pathlib.Path)
     shard.add(ap)
     a = ap.parse_args()
-    host, runtime = vm.build()
+    host, runtime = program_harness.release_build()
     a.out.mkdir(parents=True, exist_ok=True)
     built = {p['name']: build(p) for p in PROBES}
     from raw_root import RAW_ROOT      # (NATEMU_RAW_ROOT, else natemu-raw beside the main checkout)
@@ -281,7 +282,7 @@ def main():
         work = a.out / 'work' / name
         work.mkdir(parents=True, exist_ok=True)
         (work / 'program.txt').write_text(vm.description(program))
-        r = subprocess.run([*vm.host_words(host, a.launch, runtime, settings), 'run-program', a.fexc, work / 'program.txt', work] + args + vm.CODE_SHAPE,
+        r = subprocess.run(program_harness.command(host, runtime, a.fexc, work / 'program.txt', work, a.launch, tklaunch.sets(settings)) + args + vm.CODE_SHAPE,
                            capture_output=True, text=True)
         return (json.loads(r.stdout) if r.returncode == 0 else None), r.stderr.strip()[-300:]
 

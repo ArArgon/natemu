@@ -19,7 +19,6 @@ import time
 import run_io_quiet as quiet
 import run_io_windows as windows
 from io_common import ROOT, VM_LOCK
-
 BASE,CONTROL,FUNCTION=quiet.BASE,quiet.BASE+0x800,quiet.FUNCTION
 SENTINEL=0xcafe1234feed5678
 

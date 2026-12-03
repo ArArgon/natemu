@@ -48,6 +48,7 @@ must fail. The architectural mutations, residents broken on purpose, are tests/s
 Counters (`--strict-counters`): each vCPU's `stats.k1.pcid` (crates/host K1Pcid): its CR3 loads by form and INVPCIDs by
 type, what each case makes. Writes DIR/pcid.json and DIR/results.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import program_harness  # noqa: E402
 from testkit import launch  # noqa: E402
 import argparse, json, os
 
@@ -1168,7 +1169,7 @@ def main():
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     if not (a.host and a.runtime):
-        a.host, a.runtime = vm.build()
+        a.host, a.runtime = program_harness.release_build()
     report = []
     for variant in ([a.variant] if a.variant else CASES[a.case]):
         one_cpu = a.case == 'pcid-arch'

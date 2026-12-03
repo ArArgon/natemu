@@ -25,7 +25,7 @@ import zlib
 from testkit.launch import Natemu
 from testkit.launchfile import LaunchFile
 import run_io_matrix as matrix
-from io_common import clone
+from testkit.cache import clone
 admission, block = matrix.admission, matrix.block
 digest, checked, write_json = matrix.digest, matrix.checked, matrix.write_json
 DISK_BYTES, FILE_BYTES = 512 << 20, 64 << 20

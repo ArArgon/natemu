@@ -68,7 +68,6 @@ import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().par
 import argparse
 import bisect
 import collections
-import io
 import json
 import os
 import re
@@ -86,12 +85,14 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import guest_userland as gu
-from io_common import clone, digest, stop_group, write_json
+from io_common import digest, write_json
+from testkit.cache import clone
+from testkit.launch import stop_group
 from testkit.launch import Natemu
 from testkit.launchfile import LaunchFile
 from run_io5 import others
 from bench.run import QCPU, QMACHINE
-from play.mkcpio import entry
+from testkit import guest_userland as tgu
 
 HARNESS = HERE / 'desktop'
 SPEEDOMETER = HERE / 'speedometer'
@@ -116,7 +117,6 @@ def tail(wtb: Path | None = None) -> bytes:
     """The harness as an uncompressed newc cpio appended to the initramfs: /de-harness, which the image's init-bottom
     script copies to the root's /run. `wtb` (the webtooling phase): web-tooling-inputs' browser/ folder, the Web Tooling
     Benchmark's page, as /de-harness/wtb with wtb-hook.js loaded after its browser.js."""
-    out, ino = io.BytesIO(), 0
     items = [('de-harness', stat.S_IFDIR | 0o755, b'')]
     for p in sorted(HARNESS.rglob('*')):
         rel = 'de-harness/' + p.relative_to(HARNESS).as_posix()
@@ -133,18 +133,12 @@ def tail(wtb: Path | None = None) -> bytes:
                 data = data.replace(b'</head>', WTB_HOOK.encode() + b'</head>')
             items.append((f'de-harness/wtb/{n}', stat.S_IFREG | 0o644, data))
         items.append(('de-harness/wtb/wtb-hook.js', stat.S_IFREG | 0o644, (HARNESS / 'wtb-hook.js').read_bytes()))
-    for ino, (name, mode, data) in enumerate(items, 1): entry(out, ino, name, mode, data)
-    entry(out, 0, 'TRAILER!!!', 0)
-    return out.getvalue()
+    return tgu.cpio(items)
 
 
 def make_initrd(inputs: Path, dest: Path, wtb: Path | None = None) -> dict:
     """dest: the input's initrd.img (an APFS clone), zero-padded to 4 bytes, then the harness (tail(wtb))."""
-    src = inputs / 'initrd.img'
-    dest.unlink(missing_ok=True)
-    clone(src, dest)
-    with open(dest, 'ab') as f:
-        f.write(b'\0' * (-dest.stat().st_size % 4)); f.write(tail(wtb))
+    tgu.append(inputs / 'initrd.img', dest, tail(wtb))
     recorded = json.loads((inputs / 'provenance.json').read_text())
     versions = inputs / 'versions.txt'
     return {'disk_raw_sha256': recorded.get('disk_raw_sha256'), 'initrd_sha256': recorded.get('initrd_sha256'),
@@ -185,7 +179,7 @@ class Display(threading.Thread):
         self.queue, self.cv = [], threading.Condition()
 
     def run(self):
-        from control_client import Control, Closed
+        from testkit.control_client import Control, Closed
         try: vm = Control.connect(self.path, timeout=120, alive=self.alive)
         except OSError as e: self.errors.append(f'control socket: {e}'); return
         threading.Thread(target=self.snapper, daemon=True).start()
@@ -205,7 +199,7 @@ class Display(threading.Thread):
         with self.cv: self.queue.append(('input', words)); self.cv.notify()
 
     def snapper(self):
-        from control_client import Control, RpcError
+        from testkit.control_client import Control, RpcError
         vm = None
         while self.alive():
             with self.cv:
@@ -215,7 +209,7 @@ class Display(threading.Thread):
                 if vm is None: vm = Control.connect(self.path, timeout=10, alive=self.alive)
                 t0 = time.clock_gettime_ns(time.CLOCK_UPTIME_RAW)
                 if isinstance(name, tuple):
-                    from control_client import tap, type_text
+                    from testkit.control_client import tap, type_text
                     words = name[1]
                     if words[0] == 'key': vm.send_input(tap(words[1]), timeout=30)
                     elif words[0] == 'text': type_text(vm, ' '.join(words[1:]))

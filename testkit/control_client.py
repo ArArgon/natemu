@@ -5,19 +5,23 @@
     vm.notify('quit')                   # no answer is ever sent
     vm.wait_stopped()                   # the `stopped` notification's reason, then the connection ends
     vm.snapshot()                       # (width, height, PNG bytes)
+    img = snapshot(vm, out / 'a.png')   # the same, decoded (Image) and written as the PNG natemu sent
     fb, fd = vm.framebuffer()           # the mode and the framebuffer's descriptor (map it read-only)
 
 Lines that are not the answer being waited for (notifications such as `stopped` and `display_changed`, a batch's
 array) are kept in `notifications`. Every read is a `recvmsg` (socket.recv_fds), so a descriptor natemu passes with
 an answer (`framebuffer`'s, as SCM_RIGHTS) is kept: the descriptors received while a call waits for its answer are
-that answer's. Standard library only.
+that answer's. The client is standard library only; Image decodes with pypng (testkit/requirements.lock), imported
+when used.
 """
-import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import base64
+import hashlib
 import json
 import os
+import pathlib
 import socket
 import time
+from dataclasses import dataclass
 
 PROTOCOL = 1
 
@@ -202,3 +206,69 @@ def type_text(vm: Control, text: str, chars: int = TYPE_TEXT_CHARS, pause: float
     for at in range(0, len(text), chars):
         if at: time.sleep(pause)
         vm.send_input(text_events(text[at:at + chars]))
+
+
+@dataclass
+class Image:
+    """A picture's RGB pixels (3 bytes each, row by row) and, when it came from a snapshot, the PNG natemu sent."""
+    width: int
+    height: int
+    rgb: bytes
+    png: bytes | None = None
+
+    @classmethod
+    def from_png(cls, data: bytes) -> 'Image':
+        import png                  # pypng (testkit/requirements.lock); here, so the client itself needs none
+        w, h, rows, _ = png.Reader(bytes=data).asRGB8()
+        return cls(w, h, b''.join(bytes(r) for r in rows), data)
+
+    def pixel(self, x: int, y: int) -> tuple:
+        i = 3 * (y * self.width + x)
+        return tuple(self.rgb[i:i + 3])
+
+    def histogram(self) -> dict:
+        """Pixels per colour (an RGB bytes triple)."""
+        counts = {}
+        for i in range(0, len(self.rgb), 3):
+            k = self.rgb[i:i + 3]
+            counts[k] = counts.get(k, 0) + 1
+        return counts
+
+    def colours(self) -> int:
+        """How many distinct colours the picture has."""
+        return len(self.histogram())
+
+    def count(self, colour, tolerance: int = 0) -> int:
+        """Pixels within `tolerance` of `colour` (r, g, b) in every channel."""
+        return sum(n for k, n in self.histogram().items() if all(abs(a - b) <= tolerance for a, b in zip(k, colour)))
+
+    def diff(self, other: 'Image') -> float:
+        """The fraction of pixels that differ (1.0 for another size)."""
+        if (self.width, self.height) != (other.width, other.height): return 1.0
+        if self.rgb == other.rgb: return 0.0
+        return sum(1 for i in range(0, len(self.rgb), 3) if self.rgb[i:i + 3] != other.rgb[i:i + 3]) / (self.width * self.height)
+
+    @property
+    def digest(self) -> str:
+        return hashlib.sha1(self.rgb).hexdigest()[:12]
+
+    def save_png(self, path) -> pathlib.Path:
+        """The picture as a PNG at `path`: the bytes natemu sent for a snapshot, else encoded here."""
+        path = pathlib.Path(path)
+        if self.png is None:
+            import png
+            rows = [self.rgb[y * 3 * self.width:(y + 1) * 3 * self.width] for y in range(self.height)]
+            with open(path, 'wb') as f: png.Writer(self.width, self.height, greyscale=False).write(f, rows)
+        else: path.write_bytes(self.png)
+        return path
+
+
+def snapshot(client: Control, path=None, timeout: float | None = 60) -> Image:
+    """The guest's picture through `snapshot`, decoded; written to `path` (natemu's PNG) when given. A PNG whose size is
+    not the answer's is an error."""
+    width, height, data = client.snapshot(timeout=timeout)
+    img = Image.from_png(data)
+    if (img.width, img.height) != (width, height):
+        raise RuntimeError(f'the PNG is {img.width} x {img.height}, the answer says {width} x {height}')
+    if path: img.save_png(path)
+    return img

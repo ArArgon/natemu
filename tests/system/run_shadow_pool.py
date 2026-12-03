@@ -135,7 +135,7 @@ def main():
     ap.add_argument('--host')
     ap.add_argument('--runtime')
     a = ap.parse_args()
-    if not (a.host and a.runtime): a.host, a.runtime = vm.build()
+    if not (a.host and a.runtime): a.host, a.runtime = program_harness.release_build()
     results = []
     for name, problems, detail in cases(a):
         results.append({'case': name, 'problems': problems, 'detail': detail})

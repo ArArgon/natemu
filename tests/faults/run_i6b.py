@@ -20,6 +20,7 @@ helper entries counted by kind (`x87`, `string`) equal the FSINs and PCMPISTRIs 
 inputs, inline and through `svc #STRING`, the two equal and equal to the SDM model.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import launch as tklaunch, program_harness  # noqa: E402
 import testkit.results as tkr  # noqa: E402
 import argparse, json, pathlib, struct, subprocess, sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -42,7 +43,7 @@ def corpus(a, host, runtime):
         if a.only and a.only not in p['name']: continue
         work = a.out / 'work' / p['name']; work.mkdir(parents=True, exist_ok=True)
         (work / 'program.txt').write_text(vm1.description(p))
-        run = subprocess.run([*vm1.host_words(host, a.launch, runtime, {'debug.translation.inline_string': mode == 'on'}), 'run-program', a.fexc, work / 'program.txt', work] + ([str(a.max_block)] if a.max_block else []) +
+        run = subprocess.run(program_harness.command(host, runtime, a.fexc, work / 'program.txt', work, a.launch, tklaunch.sets({'debug.translation.inline_string': mode == 'on'})) + ([str(a.max_block)] if a.max_block else []) +
                              vm1.CODE_SHAPE, capture_output=True, text=True)
         entry = {'name': p['name'], 'stderr': run.stderr[-1000:]}
         if run.returncode:
@@ -83,7 +84,7 @@ def main():
     ap.add_argument('--launch', type=pathlib.Path, required=True, help='the launch file (the framework renders it from the case\'s family.toml)')
     ap.add_argument('--max-block', type=int); ap.add_argument('--no-build', action='store_true'); ap.add_argument('--only')
     a = ap.parse_intermixed_args()
-    host, runtime = (ROOT / 'target/release/natemu-host', ROOT / 'target/aarch64-unknown-none/release/natemu-runtime') if a.no_build else vm1.build()
+    host, runtime = (ROOT / 'target/release/natemu-host', ROOT / 'target/aarch64-unknown-none/release/natemu-runtime') if a.no_build else program_harness.release_build()
     a.out.mkdir(parents=True, exist_ok=True)
     ok = corpus(a, host, runtime) if a.mode == 'corpus' else cases(a, host, runtime)
     sys.exit(0 if ok else 1)
@@ -308,7 +309,7 @@ def helper_counts(a, host):
         work = a.out / 'work' / f'helper-counts-{mode}'; work.mkdir(parents=True, exist_ok=True)
         text, _ = f6.description({'setup': [], 'cpl': 0}, code)
         (work / 'program.txt').write_text(text)
-        run = subprocess.run([*vm1.host_words(host, a.launch, runtime, {'debug.translation.inline_string': mode == 'on'}), 'run-program', a.fexc, work / 'program.txt', work] + ([str(a.max_block)] if a.max_block else []) +
+        run = subprocess.run(program_harness.command(host, runtime, a.fexc, work / 'program.txt', work, a.launch, tklaunch.sets({'debug.translation.inline_string': mode == 'on'})) + ([str(a.max_block)] if a.max_block else []) +
                              vm1.CODE_SHAPE, capture_output=True, text=True)
         if run.returncode: problems.append(f'{mode}: driver: {run.stderr.strip()[-300:]}'); continue
         vm = json.loads(run.stdout)
@@ -414,7 +415,7 @@ def string_forms(a, host, runtime):
             setup = (['xcr0 7'] if form[5] else []) + [f'memory {STRING_INPUTS:#x} {data.hex()}']
             text, _ = f6.description({'setup': setup, 'cpl': 3}, code)
             (work / 'program.txt').write_text(text)
-            run = subprocess.run([*vm1.host_words(host, a.launch, runtime, {'debug.translation.inline_string': mode == 'on'}), 'run-program', a.fexc, work / 'program.txt', work] + ([str(a.max_block)] if a.max_block else []) +
+            run = subprocess.run(program_harness.command(host, runtime, a.fexc, work / 'program.txt', work, a.launch, tklaunch.sets({'debug.translation.inline_string': mode == 'on'})) + ([str(a.max_block)] if a.max_block else []) +
                                  vm1.CODE_SHAPE, capture_output=True, text=True)
             if run.returncode:
                 problems.append(f'{form[0]} {mode}: driver: {run.stderr.strip()[-300:]}'); break
@@ -453,7 +454,7 @@ def cases(a, host, runtime):
         work = a.out / 'work' / c['name']; work.mkdir(parents=True, exist_ok=True)
         text, regs = f6.description(c, code)
         (work / 'program.txt').write_text(text)
-        run = subprocess.run([*vm1.host_words(host, a.launch, runtime, {'debug.translation.inline_string': mode == 'on'}), 'run-program', a.fexc, work / 'program.txt', work] + ([str(a.max_block)] if a.max_block else []) +
+        run = subprocess.run(program_harness.command(host, runtime, a.fexc, work / 'program.txt', work, a.launch, tklaunch.sets({'debug.translation.inline_string': mode == 'on'})) + ([str(a.max_block)] if a.max_block else []) +
                              vm1.CODE_SHAPE, capture_output=True, text=True)
         problems = [f'driver: {run.stderr.strip()[-300:]}'] if run.returncode else judge(c, code, json.loads(run.stdout), offsets, regs)
         bad += bool(problems)

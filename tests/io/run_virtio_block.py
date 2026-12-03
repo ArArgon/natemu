@@ -25,8 +25,8 @@ import tarfile
 import time
 
 from run_virtio_rng import KVER, KERNEL_SHA, ROOT
-from io_common import clone, PCI_PROBE, digest, patch, pci_errors, pci_self_test, write_json
-
+from io_common import PCI_PROBE, digest, patch, pci_errors, pci_self_test, write_json
+from testkit.cache import clone
 KERNEL_DEB_SHA = '7794643cf4560de2a7e3b069e8ca8511ad2a568d652ea285f0fe051f79bc9e99'
 DISK_BYTES = 512 << 20
 PAYLOAD_BYTES = 4 << 20

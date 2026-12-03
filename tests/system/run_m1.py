@@ -139,7 +139,7 @@ def main():
     ap.add_argument('--runtime')
     ap.add_argument('--only', type=lambda s: s.split(','), help='only the cases whose names start with these')
     a = ap.parse_args()
-    if not (a.host and a.runtime): a.host, a.runtime = vm.build()
+    if not (a.host and a.runtime): a.host, a.runtime = program_harness.release_build()
     results, failures = [], []
     for name, ok, detail in cases(a):
         if a.only and not any(name.startswith(o) for o in a.only): continue

@@ -1174,7 +1174,7 @@ def main():
     ap.add_argument('--only', type=lambda s: s.split(','), default=['corpus', 'faults', 'refusals', 'unassigned', 'kicks', 'contain', 'xmc', 'boundary'])
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
-    host, runtime = vm.build()
+    host, runtime = program_harness.release_build()
     report, failures = {}, []
     if 'corpus' in a.only: failures += corpus(a, host, runtime, report)
     if 'faults' in a.only: failures += run_cases(a, host, runtime, fault_cases(), report, 'faults')

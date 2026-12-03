@@ -33,11 +33,11 @@ other demonstrations that the verdict can fail (tests/boot/test_fw_gui.py has ev
 Writes DIR/results.json, gui.json (every number above), timeline.json, serial.log, debug.log, grub.png, installer.png, after-key.png."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import testkit.results as tkr  # noqa: E402
-import argparse, hashlib, json, os, re, shutil, subprocess, tempfile, time
+import argparse, json, os, re, shutil, subprocess, tempfile, time
 from testkit.launch import Natemu
 from testkit.launchfile import LaunchFile
 
-from control_client import Control, RpcError, tap, key
+from testkit.control_client import Control, Image, RpcError, key, snapshot, tap
 
 # per installer: the ISO's input variable and file, the Up presses from GRUB's default entry to the graphical installer's (Debian's first
 # entry is the default; Fedora's default is the second, "Test this media") and the Downs from the editor's first line to `linux`
@@ -58,24 +58,6 @@ FIRMWARE_DIFF = 0.5         # the installer's picture differs from GRUB's in at 
 KEY_DIFF = (0.0005, 0.5)    # what ArrowDown changes on the first screen: a highlighted row moves, not the whole picture
 # What Linux says about the display: a driver bound to the firmware's framebuffer, or its own, and the console's mode.
 DRIVER_RE = re.compile(r'^.*(?:bochs-drm|bochs_drm|\bbochs\b|simpledrm|simple-framebuffer|efifb|\[drm\] Initialized|fb0:|Console: switching to colour frame buffer).*$', re.M | re.I)
-
-
-class Pic:
-    """A snapshot's PNG, decoded."""
-    def __init__(self, data: bytes):
-        import png                  # pypng (testkit/requirements.lock)
-        self.w, self.h, rows, _ = png.Reader(bytes=data).asRGB8()
-        self.rows = [bytes(r) for r in rows]
-        self.colours = len({r[i:i + 3] for r in self.rows for i in range(0, len(r), 3)})
-        self.digest = hashlib.sha1(b''.join(self.rows)).hexdigest()[:12]
-
-    def diff(self, other: 'Pic') -> float:
-        """The fraction of pixels that differ (1.0 for another size)."""
-        if (self.w, self.h) != (other.w, other.h): return 1.0
-        n = 0
-        for a, b in zip(self.rows, other.rows):
-            if a != b: n += sum(1 for i in range(0, len(a), 3) if a[i:i + 3] != b[i:i + 3])
-        return n / (self.w * self.h)
 
 
 def plain(raw: bytes) -> str:
@@ -130,14 +112,11 @@ class Run:
             time.sleep(pause)
 
     def type(self, text: str):
-        from control_client import type_text
+        from testkit.control_client import type_text
         type_text(self.vm, text, pause=0.15)
 
-    def snap(self, name: str = None) -> 'Pic':
-        _, _, data = self.vm.snapshot(timeout=60)
-        if name: (self.out / name).write_bytes(data)
-        pic = Pic(data); pic.data = data
-        return pic
+    def snap(self, name: str = None) -> Image:
+        return snapshot(self.vm, self.out / name if name else None)
 
     def mode(self):
         return (self.vm.call('query_status', timeout=30).get('devices') or {}).get('display', 'absent')
@@ -158,9 +137,9 @@ class Run:
             same = same + 1 if grub and pic.diff(grub) < SAME else 0
             grub = pic
             if time.monotonic() - self.t0 > a.grub_timeout: raise RuntimeError("no picture that stands still (GRUB's menu) within the time")
-        (self.out / 'grub.png').write_bytes(grub.data)
+        grub.save_png(self.out / 'grub.png')
         n['grub_s'] = round(time.monotonic() - self.t0, 1)
-        n['grub'] = {'w': grub.w, 'h': grub.h, 'colours': grub.colours, 'mode': self.mode()}
+        n['grub'] = {'w': grub.width, 'h': grub.height, 'colours': grub.colours(), 'mode': self.mode()}
         # the default graphical entry, its linux line edited for COM1 (a user at GRUB's editor)
         ups, downs = ISOS[a.installer][2:]
         self.keys(['ArrowUp'] * ups)
@@ -185,18 +164,18 @@ class Run:
             except RpcError as e:
                 n['timeline'].append({'s': round(time.monotonic() - self.t0), 'error': str(e)}); continue
             if saved < 12 and (last is None or pic.digest != last.digest):       # each new picture, to a dozen
-                (self.out / f'poll-{saved:02d}.png').write_bytes(pic.data); saved += 1
+                pic.save_png(self.out / f'poll-{saved:02d}.png'); saved += 1
             d = pic.diff(last) if last else 1.0
-            n['timeline'].append({'s': round(time.monotonic() - self.t0), 'w': pic.w, 'h': pic.h, 'colours': pic.colours, 'digest': pic.digest, 'diff': round(d, 4)})
-            if d > SAME or pic.colours <= MIN_COLOURS: still = None
+            n['timeline'].append({'s': round(time.monotonic() - self.t0), 'w': pic.width, 'h': pic.height, 'colours': pic.colours(), 'digest': pic.digest, 'diff': round(d, 4)})
+            if d > SAME or pic.colours() <= MIN_COLOURS: still = None
             elif still is None: still = time.monotonic() - POLL_S
             last = pic
             if still is not None and time.monotonic() - still >= STABLE_S:
-                n['first_screen'] = {'w': pic.w, 'h': pic.h, 'colours': pic.colours, 'digest': pic.digest, 'stable_s': round(time.monotonic() - still),
+                n['first_screen'] = {'w': pic.width, 'h': pic.height, 'colours': pic.colours(), 'digest': pic.digest, 'stable_s': round(time.monotonic() - still),
                                      'diff_from_grub': round(pic.diff(grub), 4), 's': round(time.monotonic() - self.t0)}
                 break
         if 'first_screen' in n:
-            (self.out / 'installer.png').write_bytes(last.data)
+            last.save_png(self.out / 'installer.png')
             self.keys(['ArrowDown'], 0)
             time.sleep(4)
             after = self.snap('after-key.png')

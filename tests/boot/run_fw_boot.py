@@ -315,8 +315,8 @@ def vars_run(args, ovmf: pathlib.Path, disk: pathlib.Path, work: pathlib.Path) -
 
 def cloud_clone(disk: pathlib.Path, work: pathlib.Path, checks: bool, vars: bool = False) -> None:
     """A clone of the Debian cloud image at `disk` with the first boot's answers and, in the checks mode, CHECK_FILES."""
-    import io_common
-    io_common.clone(pathlib.Path(os.environ['NATEMU_INPUT_DEBIAN_CLOUD']) / 'disk.raw', disk)
+    from testkit.cache import clone
+    clone(pathlib.Path(os.environ['NATEMU_INPUT_DEBIAN_CLOUD']) / 'disk.raw', disk)
     disk.chmod(0o644)
     fwboot.seed_first_boot(disk, work)      # systemd-firstboot's four answers into /etc/credstore, untimed: else no login prompt
     if checks: seed_checks(disk, work, vars)
@@ -393,8 +393,8 @@ class Session:
     def close(self):
         self.killed = self.p.poll() is None
         if self.killed:
-            import io_common
-            io_common.stop_group(self.p)
+            from testkit.launch import stop_group
+            stop_group(self.p)
         for _ in range(20):
             if not self.pump(0.1): break
         os.close(self.master)

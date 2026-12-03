@@ -37,6 +37,7 @@ from shared code, and from absolute code into shared) and the host's link audit 
 
 Run by tools/natemu-test (tests/system/family.toml), which holds the VM lock; exit 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import program_harness  # noqa: E402
 import testkit.results as tkr  # noqa: E402
 from testkit import launch  # noqa: E402
 from testkit.launchfile import LaunchFile  # noqa: E402
@@ -220,7 +221,7 @@ def main():
     a.out.mkdir(parents=True, exist_ok=True)
     failed, results = [], []
     for mode in a.modes.split(','):
-        a.host, a.runtime = vm.build()
+        a.host, a.runtime = program_harness.release_build()
         d = types.SimpleNamespace(host=a.host, runtime=a.runtime, fexc=a.fexc, out=a.out, launch=a.launch)
         if mode in ('ac', 'fence'):
             bad = {'ac': ac, 'fence': fence}[mode](d)

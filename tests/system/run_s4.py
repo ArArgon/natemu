@@ -19,6 +19,7 @@
 
 Writes DIR/s4.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import program_harness  # noqa: E402
 from testkit import launch  # noqa: E402
 import argparse, json, os, pathlib, sys
 
@@ -206,7 +207,7 @@ def main():
     ap.add_argument('--runtime', type=pathlib.Path)
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
-    if not (a.host and a.runtime): a.host, a.runtime = vm.build()
+    if not (a.host and a.runtime): a.host, a.runtime = program_harness.release_build()
     report, failures = {}, []
     if 'programs' in a.only: failures += programs(a, report)
     if 'cases' in a.only: failures += cases(a, report)

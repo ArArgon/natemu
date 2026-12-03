@@ -35,6 +35,7 @@ registers equal to the locked KVM answer's (`key(entry, 'kvm', provenance)`; QEM
 its value. A run that ends elsewhere names its stop, RIP, CS and mode in the differences.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import program_harness  # noqa: E402
 import testkit.results as tkr  # noqa: E402
 import argparse, datetime, json, os, pathlib, re, shlex, shutil, struct, subprocess, sys, tempfile
 from testkit.launchfile import LaunchFile
@@ -175,7 +176,7 @@ def natemu_answer(out: dict, sec: int) -> dict:
 def run_natemu(entry: str, img: pathlib.Path, sec: int, work: pathlib.Path, launch: pathlib.Path) -> dict:
     """One entry in natemu's firmware boot mode, to SEC's entry (see the module doc)."""
     import run_slice1_vm as vm                  # tests/lib
-    host, runtime = vm.build()
+    host, runtime = program_harness.release_build()
     work.mkdir(parents=True, exist_ok=True)
     lf = LaunchFile.load(launch).set('boot.firmware.image', str(img))    # (machine.ram, MEM_MB, and the watchdog: the launch)
     if entry == 'main32': lf.set('boot.firmware.start', 'flat32')

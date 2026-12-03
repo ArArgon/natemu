@@ -283,7 +283,7 @@ launch = { boot.kernel = { image = "{raw}/vmlinuz", cmdline = "console=ttyS0" },
   `{out}/launch.toml` just before the case starts and passes its path as `{launch}`. The case's log ends its header with
   the file. A case without a table runs as before.
 - A table the framework cannot render fails its case at once, naming it: an unknown placeholder, `{launch}` without a
-  table, a hidden feature on a case without a table, or a bench case whose `baseline` (or `TESTKIT_BENCH_AT` revision)
+  table, a hidden feature on a case without a table, or a bench case in a `TESTKIT_BENCH_AT` round whose revision
   predates `crates/launch/`, which cannot read the format.
 
 A script starts natemu only through `testkit.launch`: it loads the framework's file, sets what it decides at run time,
@@ -398,7 +398,7 @@ instead of the checkout's (built from `git archive`, cached), with the same case
 the same round. The profile and sampling cases' residents (`{runtime_perf}`, `{runtime_profile}`) are built at REV too. `TESTKIT_BENCH_VCPUS=4` runs the guest benchmarks at 4 vCPUs (default 1). Benchmarks keep the machine
 they always measured: a case that starts the `natemu` CLI gets `--set machine.pvpanic=false`, `--set
 machine.smbios=false` and `--set machine.ps2=false` (through its runner's `--natemu-set`), each when the build's source
-tree has that key, so an older build (a `TESTKIT_BENCH_AT` baseline, m1-perf's baseline commit) runs unchanged
+tree has that key, so an older build (a `TESTKIT_BENCH_AT` baseline) runs unchanged
 (`testkit/harness/bench.py`).
 
 `tests/bench` wraps the existing `tools/bench` scripts unchanged: the micro-benchmarks against QEMU, the SMP tools, Linux
@@ -416,16 +416,8 @@ builder = "local"                   # default: this Mac, in an amd64 Debian cont
 # builder = "ssh:ubuntu@x86-box"    # a real x86-64 Linux machine: the recipe is copied there, built, fetched, removed
 ```
 
-`m1-perf` is the M1 performance check ([design](../m1-config-and-qcow2-design.md), "Performance check"):
-`tests/bench/run_m1_perf.py full` compares natemu at its baseline commit with this checkout's build, in fio matrix runs on raw,
-qcow2 and overlay disks and in IO5, and passes only when its verdict is PASS (`summary.md` in its folder). It takes about
-80 minutes and 3-4 GiB of free disk. Everything it reads is built here: the baseline is `git archive` of that commit,
-built like the current one and cached by the commit's tree (`artifacts.natemu_at`); the fio preparation and block inputs
-are built from their recipes (see the input root below); IO5's disk, kernel and CPython source come from `run_io5.py prepare` on the pinned Debian cloud
-image and CPython tarball (`inputs.io5_inputs`). It runs as 21 pieces, one per planned run (`m1-perf/piece-NN`), each
-holding the machine for only its own run, so other work runs in between; all pieces record into one results folder kept
-in the machine's state folder, a rerun measures only what is missing (`--fresh` starts over), and the piece that finds
-nothing left reports the verdict.
+The M1 performance check (`m1-perf`, natemu at the fixed baseline commit ecec5d77 against the current build) is retired: M1 is
+closed, and that baseline build cannot read launch files.
 
 The `glmark2` suite is OpenGL rendered by the CPU (`tests/bench/run_glmark2.py`): glmark2 on Mesa's llvmpipe under Xvfb,
 ten 5-second scenes, 4 vCPUs, 5 boots and the median per scene. Its guest userland is the input `glmark2-inputs`

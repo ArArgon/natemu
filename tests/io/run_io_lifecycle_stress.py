@@ -20,7 +20,6 @@ import time
 import run_virtio_lifecycle as life
 import run_io_windows as windows
 from io_common import VM_LOCK, write_json as save
-
 ROOT = windows.ROOT
 BASE, TEMPLATE, EXPECT, FLAGS = life.BASE, 0x800000, 0x900000, 0xa00000
 ROUNDS = 64

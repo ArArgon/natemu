@@ -34,6 +34,7 @@ locked never runs it: the lock's answer must be the expected one (an image chang
 ANSWER-MISSING, reseed); live (unset) runs it. Writes DIR/results.json (one result per N) and DIR/exit_fw.json (the
 images' sha256, the answers, the reference machine); exit 1 on a failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import program_harness  # noqa: E402
 import testkit.results as tkr  # noqa: E402
 import argparse, hashlib, io, json, os, pathlib, re, shlex, subprocess, sys, tarfile, uuid
 from testkit.launchfile import LaunchFile
@@ -252,7 +253,7 @@ def run_natemu(n, images, work, fexc):
     """One run of the program variant under natemu: the answer `judge` reads (`exit` 'reached' when CPU 0 reached the
     program's end), with each AP's end (`aps`) for the report."""
     import run_slice1_vm as vm                  # tests/lib
-    host, runtime = vm.build()
+    host, runtime = program_harness.release_build()
     work.mkdir(parents=True, exist_ok=True)
     (work / 'program.txt').write_text(natemu_description(images['program']['bytes'], n))
     try:
@@ -277,7 +278,7 @@ def run_natemu_firmware(n, images, work, launch):
     answer `judge` reads (`exit` natemu's stop, `poweroff` for the image's PM1a write; `serial` COM1's text) with each
     vCPU's stop, where it waited, decode exits and shootdowns, and the BSP's final state and stop detail."""
     import run_slice1_vm as vm                  # tests/lib
-    host, runtime = vm.build()
+    host, runtime = program_harness.release_build()
     work.mkdir(parents=True, exist_ok=True)
     image, serial = work / 'exit_fw.bin', work / f'com1-{n}.txt'
     image.write_bytes(images['firmware']['bytes'])

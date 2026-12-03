@@ -17,6 +17,7 @@ masked is judged against the documented deviation `masked-sse-de` (DE missing, t
 there fails, and so does any other result; everywhere else every case is judged as the SDM says.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import program_harness  # noqa: E402
 import argparse, json, pathlib, struct, subprocess, sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools')); sys.path.insert(0, str(ROOT / 'tools/reference'))
@@ -163,7 +164,7 @@ def main():
     a = ap.parse_args()
     if a.self_check: return self_check()
     if not (a.fexc and a.out and a.launch): ap.error('--fexc, --out and --launch are required')
-    host, runtime = (ROOT / 'target/release/natemu-host', ROOT / 'target/aarch64-unknown-none/release/natemu-runtime') if a.no_build else vm1.build()
+    host, runtime = (ROOT / 'target/release/natemu-host', ROOT / 'target/aarch64-unknown-none/release/natemu-runtime') if a.no_build else program_harness.release_build()
     cs = cases()
     mem, lines = bytearray(0x40 * len(cs) + 0x40), []
     for i, (name, text, x, y, mx, _, _) in enumerate(cs):
@@ -177,7 +178,7 @@ def main():
     a.out.mkdir(parents=True, exist_ok=True)
     desc = f"rip 0x100000\nrflags 0x2\ngpr {' '.join(['0x0'] * 4 + ['0x301000'] + ['0x0'] * 11)}\ncode {code.hex()}\nmemory {D:#x} {mem.hex()}\nsse 1\n"
     (a.out / 'program.txt').write_text(desc)
-    run = subprocess.run([*vm1.host_words(host, a.launch, runtime), 'run-program', a.fexc, a.out / 'program.txt', a.out] + ([str(a.max_block)] if a.max_block else []) +
+    run = subprocess.run(program_harness.command(host, runtime, a.fexc, a.out / 'program.txt', a.out, a.launch) + ([str(a.max_block)] if a.max_block else []) +
                          vm1.CODE_SHAPE, capture_output=True, text=True)
     if run.returncode: sys.exit(f'driver: {run.stderr[-500:]}')
     d = json.loads(run.stdout); got = bytes.fromhex(d['memory'][0]['data'])

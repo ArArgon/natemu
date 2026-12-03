@@ -14,6 +14,7 @@
 
 Writes DIR/s4a.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import program_harness  # noqa: E402
 from testkit.launch import sets as launch_sets  # noqa: E402
 from testkit.launchfile import LaunchFile  # noqa: E402
 import argparse, json, os, subprocess, types
@@ -962,7 +963,7 @@ def main():
     ap.add_argument('--runtime', type=pathlib.Path)
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
-    host, runtime = (a.host, a.runtime) if a.host and a.runtime else vm.build()
+    host, runtime = (a.host, a.runtime) if a.host and a.runtime else program_harness.release_build()
     cases = {
         'block-at-oracle': case_block_at_oracle,
         'flush-store': case_flush_store,

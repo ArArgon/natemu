@@ -11,11 +11,13 @@ on top of it (`testkit.launch.sets`). Nothing reaches natemu-host through the en
 """
 import argparse
 import json
+import os
 import pathlib
 import subprocess
 from dataclasses import dataclass
 from typing import Sequence
 
+from testkit import paths
 from testkit.launchfile import LaunchFile
 
 
@@ -42,10 +44,25 @@ def options(description: str) -> argparse.ArgumentParser:
 
 
 def build(args) -> tuple[pathlib.Path, pathlib.Path]:
-    """`args.host` and `args.runtime` when both are given, else the release host and resident (tests/lib/run_slice1_vm.py)."""
+    """`args.host` and `args.runtime` when both are given, else the release host and resident (release_build())."""
     if args.host and args.runtime: return args.host, args.runtime
-    import run_slice1_vm        # tests/lib, on the path through tests/lib/testenv.py
-    return run_slice1_vm.build()
+    return release_build()
+
+
+def release_build() -> tuple[pathlib.Path, pathlib.Path]:
+    """The release host (signed) and runtime. NATEMU_PREBUILT=1 (tools/natemu-test, which builds them once first): use them
+    as built. Every cargo build, even a no-op one, links target/release/natemu-host and the runtime afresh from deps/ (the
+    host unsigned until the codesign below), so a runner building while another starts them breaks that one
+    (`hv_vm_create: 0xfae94007`, HV_DENIED; the runtime missing)."""
+    root = paths.repo_root()
+    target = pathlib.Path(os.environ.get('CARGO_TARGET_DIR', root / 'target'))  # cargo's own output directory
+    host, runtime = target / 'release/natemu-host', target / 'aarch64-unknown-none/release/natemu-runtime'
+    if os.environ.get('NATEMU_PREBUILT') == '1': return host, runtime
+    cargo = ['cargo', '+1.97.0', 'build', '--offline', '--locked', '--release']
+    subprocess.run(cargo + ['-p', 'natemu-host'], cwd=root, check=True)
+    subprocess.run(cargo + ['-p', 'natemu-runtime', '--target', 'aarch64-unknown-none'], cwd=root, check=True)
+    subprocess.run(['codesign', '--force', '--sign', '-', '--entitlements', root / 'crates/host/entitlements.plist', host], check=True)
+    return host, runtime
 
 
 def command(host, runtime, fexc, program, work, launch=None, sets: Sequence[str] = (), extra: Sequence = ()) -> list[str]:

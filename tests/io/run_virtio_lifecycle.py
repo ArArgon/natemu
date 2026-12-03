@@ -33,7 +33,6 @@ from run_io_windows import ROOT, digest, stop_group
 sys.path.insert(0, str(ROOT / 'tools/reference'))
 import ref
 from io_common import VM_LOCK
-
 BASE, CODE, STACK, MMIO = 0x400000, 0x100000, 0x300000, 0xf0000000
 SIZE, DISK_SIZE = 0x20000, 2 * 1024 * 1024
 CASES = ('reset', 'disable', 'power-scalar', 'power-rep', 'power-sync-error',

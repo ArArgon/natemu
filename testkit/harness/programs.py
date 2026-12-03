@@ -169,8 +169,9 @@ class Programs:
         import run_slice1_vm as v1
         work.mkdir(parents=True, exist_ok=True)
         (work / 'program.txt').write_text(v1.description(p))
-        r = subprocess.run([n.host, *sets, n.runtime, 'run-program', fexc, work / 'program.txt', work,
-                            *([str(max_block)] if max_block else []), *v1.CODE_SHAPE], capture_output=True, text=True)
+        from testkit import program_harness
+        r = subprocess.run(program_harness.command(n.host, n.runtime, fexc, work / 'program.txt', work, None, sets,
+                                                   [*([max_block] if max_block else []), *v1.CODE_SHAPE]), capture_output=True, text=True)
         if r.returncode != 0: return f'natemu-host exit {r.returncode}: {r.stderr[-1500:]}'
         return json.loads(r.stdout)
 

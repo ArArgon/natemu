@@ -152,10 +152,7 @@ def flag_launches(path) -> list[int]:
 # Files that still start natemu or natemu-host with flags, each until its family's migration (plan
 # docs/superpowers/plans/2026-12-02-test-framework-cleanup.md, the task named): transient, it only shrinks and is empty at
 # C1. A false positive is fixed in the detector above, never listed here.
-ALLOWANCE = {
-}
-# Launches of a fixed old build that takes old flags: not part of the allowance, kept for good.
-OLD_BUILDS = {'tests/bench/run_m1_perf.py': 'baseline ecec5d77, before crates/launch: the old binary takes old flags'}
+ALLOWANCE: dict[str, str] = {}
 LAYOUT_FIXTURES = pathlib.Path(__file__).parent / 'fixtures' / 'layout'
 
 
@@ -168,15 +165,22 @@ def _launchers():
 
 def test_natemu_is_started_from_a_launch_file():
     """natemu and natemu-host start from a launch file (--config, --set) through testkit.launch, never with flags."""
-    offenders = sorted(set(_launchers()) - set(ALLOWANCE) - set(OLD_BUILDS))
+    offenders = sorted(set(_launchers()) - set(ALLOWANCE))
     assert not offenders, f'start natemu from a launch file (docs/dev/testing.md#a-cases-launch): {offenders}'
+
+
+def test_tests_lib_starts_no_process():
+    """tests/lib keeps only test logic several families share: nothing there starts natemu or natemu-host (testkit's
+    launch, program_harness and boot_timing do)."""
+    starters = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / 'tests' / 'lib').glob('*.py')
+                      if not p.name.startswith('test_') and starts_natemu(p))
+    assert not starters, f'move the launch into testkit: {starters}'
 
 
 def test_the_allowance_only_lists_offenders():
     """An entry whose file no longer starts natemu with flags (migrated, moved, deleted) leaves the allowance."""
     found = set(_launchers())
     assert not sorted(set(ALLOWANCE) - found), f'remove from ALLOWANCE: {sorted(set(ALLOWANCE) - found)}'
-    assert all((ROOT / p).is_file() for p in OLD_BUILDS)
 
 
 def test_the_detector_on_its_fixtures():

@@ -16,6 +16,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import io_common  # noqa: E402
+from testkit.inputs import writable_clone  # noqa: E402
 from testkit.launchfile import LaunchFile  # noqa: E402
 
 MATRIX = 'io-matrix-inputs-20261118-01'
@@ -71,7 +72,7 @@ def main(argv=None):
     root = Path(os.environ['NATEMU_RAW_ROOT'])
     prepare, run, src, clone = plan(a.case, root, a.launch, a.natemu, a.out)
     if clone is not None:
-        io_common.writable_clone(src, clone)
+        writable_clone(src, clone)
         # run_io_soak binds the binaries it runs to a build manifest: {'artifacts': {path: sha256}}
         launch = LaunchFile.load(a.launch)
         io_common.write_json(a.out / 'build-manifest.json', {'artifacts': {str(p.resolve()): io_common.digest(p.resolve())

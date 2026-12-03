@@ -461,7 +461,7 @@ def main():
     ap.add_argument('--only', type=lambda s: s.split(','), default=['qemu', 'stress', 'cases', 'pages'])
     ap.add_argument('--kicks', type=int, default=2000)
     a = ap.parse_args()
-    if not (a.host and a.runtime): a.host, a.runtime = vm.build()
+    if not (a.host and a.runtime): a.host, a.runtime = program_harness.release_build()
     set_ram(program_harness.ram_bytes(a))
     a.out.mkdir(parents=True, exist_ok=True)
     report, failures = {'qemu': [], 'stress': [], 'cases': [], 'pages': []}, []

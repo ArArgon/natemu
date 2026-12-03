@@ -119,6 +119,7 @@ found a problem and no run failed any other way.
 
 Writes DIR/u4.json and DIR/results.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import program_harness  # noqa: E402
 from testkit import launch  # noqa: E402
 import argparse, json, os, types
 
@@ -1116,7 +1117,7 @@ def main():
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     if not (a.host and a.runtime):
-        a.host, a.runtime = vm.build()
+        a.host, a.runtime = program_harness.release_build()
     a.hooks_host = a.hooks_runtime = None
     variants = [a.variant] if a.variant else CASES[a.case]
     report = []

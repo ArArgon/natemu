@@ -31,6 +31,7 @@ firmware at the reset vector (`bsp-init`) are left out.
 
 Writes DIR/initsipi.json and DIR/results.json (one case per scenario); exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import program_harness  # noqa: E402
 from testkit import launch  # noqa: E402
 import argparse, json, os, pathlib, re, subprocess, sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -274,7 +275,7 @@ def main():
     ap.add_argument('--regime', choices=('entry', 'interpreter'), default='entry')
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
-    a.host, a.runtime = vm.build()
+    a.host, a.runtime = program_harness.release_build()
     report, failures = [], []
     for name in a.only:
         observed, problems = run(a, name)

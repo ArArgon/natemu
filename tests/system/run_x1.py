@@ -21,6 +21,7 @@
 
 Writes DIR/x1.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import program_harness  # noqa: E402
 import argparse, json, pathlib, sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -639,7 +640,7 @@ def main():
     ap.add_argument('--only', type=lambda s: s.split(','), default=['qemu', 'cases'])
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
-    a.host, a.runtime = vm.build()
+    a.host, a.runtime = program_harness.release_build()
     report, failures = {}, []
     for mode, fn in (('qemu', cmd_qemu), ('cases', cmd_cases), ('mixed-far', cmd_mixed_far)):
         if mode in a.only:

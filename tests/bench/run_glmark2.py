@@ -43,12 +43,14 @@ import subprocess
 import time
 from pathlib import Path
 
-from io_common import clone, digest, stop_group, write_json
+from io_common import digest, write_json
+from testkit.cache import clone
+from testkit.launch import stop_group
 from testkit.launch import Natemu
 from testkit.launchfile import LaunchFile
 from run_io5 import others
 from bench.run import QCPU, QMACHINE, system_counts       # QCPU = tools/bench/boot.py's: natemu's features, as TCG has them
-from play.mkcpio import entry
+from testkit import guest_userland as tgu
 
 # (glmark2 scene, its options): the experiment's ten, one of each kind of work (geometry, texturing, lighting, fragment
 # shaders, 2D convolution, blending, a blurred desktop, the vertex-heavy jellyfish, refraction, shader branches).
@@ -97,30 +99,7 @@ def guest_script() -> str:
 
 def tail_cpio() -> bytes:
     """The uncompressed cpio appended to the userland: the init, /dev/console and the folders the init mounts on."""
-    import io
-    out = io.BytesIO()
-    items = [('dev', stat.S_IFDIR | 0o755, b'', (0, 0)), ('dev/console', stat.S_IFCHR | 0o600, b'', (5, 1)),
-             ('proc', stat.S_IFDIR | 0o555, b'', (0, 0)), ('sys', stat.S_IFDIR | 0o555, b'', (0, 0)),
-             ('tmp', stat.S_IFDIR | 0o1777, b'', (0, 0)),
-             ('etc/hosts', stat.S_IFREG | 0o644, b'127.0.0.1 localhost\n', (0, 0)),
-             (INIT, stat.S_IFREG | 0o755, guest_script().encode(), (0, 0))]
-    for ino, (name, mode, data, rdev) in enumerate(items, 1): entry(out, ino, name, mode, data, rdev)
-    entry(out, 0, 'TRAILER!!!', 0)
-    return out.getvalue()
-
-
-def make_initrd(inputs: Path, dest: Path) -> dict:
-    """OUT/initrd.img: the userland (an APFS clone of the input), zero-padded to 4 bytes (the kernel reads an appended
-    archive only from a 4-byte boundary), then tail_cpio()."""
-    src = inputs / 'userland.cpio.zst'
-    recorded = json.loads((inputs / 'provenance.json').read_text())
-    sha = digest(src)
-    if sha != recorded['userland_sha256']: raise SystemExit(f'{src}: sha256 {sha}, its entry recorded {recorded["userland_sha256"]}')
-    dest.unlink(missing_ok=True)
-    clone(src, dest)
-    with open(dest, 'ab') as f:
-        f.write(b'\0' * (-dest.stat().st_size % 4)); f.write(tail_cpio())
-    return {'userland_sha256': sha, 'builder': recorded.get('builder')}
+    return tgu.tail_cpio([(INIT, stat.S_IFREG | 0o755, guest_script().encode())])
 
 
 LINE = re.compile(r'^GLMARK2 \[(\w+)\] (\S*): FPS: (\d+) FrameTime: ([0-9.]+) ms', re.M)
@@ -257,7 +236,7 @@ def boots_kvm(args, initrd: Path, cmdlines: list[str]) -> list[dict]:
 def run(args) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     initrd = args.out / 'initrd.img'
-    made = make_initrd(args.inputs, initrd)
+    made = tgu.make_initrd(args.inputs, initrd, tail_cpio())
     words = f' glcaps={CAPS[args.caps]}' if CAPS[args.caps] else ''
     cmdlines = [CMDLINE + words + (' glvalidate=1' if i == 1 else '') for i in range(1, args.boots + 1)]
     (args.out / 'bench.jsonl').unlink(missing_ok=True)

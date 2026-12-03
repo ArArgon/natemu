@@ -118,7 +118,7 @@ class CompileCache(unittest.TestCase):
         def boot_perf(out, i, cmd, cap, stamper=None):
             if cmd.launch.get('debug.run.perf_log'): pathlib.Path(cmd.launch.get('debug.run.perf_log')).write_text(perf + '\n')
             return real_boot(out, i, cmd, cap, stamper)
-        with mock.patch.object(sp.gu, 'boot_local', boot_perf), mock.patch.object(sp.gu, 'make_initrd', initrd), \
+        with mock.patch.object(sp.gu, 'boot_local', boot_perf), mock.patch.object(sp.tgu, 'make_initrd', initrd), \
                 mock.patch('builtins.print'):
             rc = sp.run(a)
         return rc, seen, json.loads((a.out / 'result.json').read_text()), a.out

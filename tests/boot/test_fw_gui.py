@@ -1,9 +1,5 @@
 """The judge of tests/boot/run_fw_gui.py (cases fw-installer-gui-*): the pass, and each check failing on its own."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import io
-
-import png
-
 import run_fw_gui as gui
 
 SERIAL = ('[    0.000000] Linux version 6.12\n[    0.000000] Command line: BOOT_IMAGE=/install.amd/vmlinuz vga=788 --- quiet '
@@ -49,17 +45,3 @@ def test_each_check_fails_on_its_own():
     assert any('ArrowDown changed' in d for d in judge(key_diff=None))
     assert any('mode is 1024x768, expected 1x1' in d for d in judge(expect_size='1x1'))
     assert any('driver: boom' in d for d in judge(error='boom'))
-
-
-def make(rows_of_pixels) -> gui.Pic:
-    out = io.BytesIO()
-    png.Writer(width=len(rows_of_pixels[0]), height=len(rows_of_pixels), greyscale=False).write(out, [[v for px in r for v in px] for r in rows_of_pixels])
-    return gui.Pic(out.getvalue())
-
-
-def test_pictures():
-    a = make([[(0, 0, 0)] * 4, [(1, 2, 3)] * 4])
-    assert (a.w, a.h, a.colours) == (4, 2, 2)
-    b = make([[(0, 0, 0)] * 4, [(1, 2, 3)] * 3 + [(9, 9, 9)]])
-    assert a.diff(a) == 0 and a.diff(b) == 1 / 8 and a.digest != b.digest
-    assert a.diff(make([[(0, 0, 0)] * 5, [(1, 2, 3)] * 5])) == 1.0                     # another size
