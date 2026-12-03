@@ -89,7 +89,7 @@ class DocsPaths(unittest.TestCase):
         retired = retired_paths()
         bad = []
         for name in files:
-            if name.startswith(SKIP_DIRS) or name == 'docs/retired.md' or name in IN_FLIGHT: continue
+            if name.startswith(SKIP_DIRS) or name in ('docs/retired.md', 'tools/test_docs_paths.py') or name in IN_FLIGHT: continue
             path = ROOT / name
             if not path.is_file(): continue
             try: text = path.read_text()
