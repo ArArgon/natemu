@@ -11,12 +11,17 @@
   host-wait    `out dx, al` in a loop to COM1 on a standard output nobody reads: the pipe fills and the vCPU waits in the
                host's write. SIGINFO until an inspection finds it there, then one report of the host-side progress check
                while the run goes on; then SIGTERM, standard output drained, and the run ends cancelled.
-Each passes with exit status 2 and the lines it expects; writes OUT/results.json, OUT/stderr.txt.
+Each passes with exit status 2 and the lines it expects; writes OUT/results.json, OUT/vm/stderr.log (and the rest of the run's folder).
 
-    python3 tests/diag/run_diag.py --stub NATEMU --runtime RESIDENT --fexc FEXC --out DIR --case NAME
+    python3 tests/diag/run_diag.py --stub NATEMU --launch LAUNCH --out DIR --case NAME
+
+The launch (family.toml) holds the engine, the RAM and the watchdog; the script adds the kernel it builds and, but for
+host-wait, the serial file.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import argparse, json, os, pathlib, signal, struct, subprocess, sys, time
+import argparse, json, pathlib, signal, struct, subprocess, sys, time
+from testkit.launch import Natemu
+from testkit.launchfile import LaunchFile
 
 HOST_CHECK = 'the host-side progress check'
 CODE = {
@@ -27,7 +32,7 @@ CODE = {
     # mov dx, 0x3f8; mov al, 'x'; out dx, al; jmp back to the out
     'host-wait': bytes.fromhex('66baf803' 'b078' 'ee' 'ebfd'),
 }
-WATCHDOG = 4  # seconds (debug.watchdog)
+WATCHDOG = 4  # seconds (debug.run.watchdog in family.toml's launch)
 
 
 def bzimage(code: bytes) -> bytes:
@@ -55,7 +60,7 @@ def bzimage(code: bytes) -> bytes:
 
 def main():
     ap = argparse.ArgumentParser()
-    for a in ('--stub', '--runtime', '--fexc', '--out'):
+    for a in ('--stub', '--launch', '--out'):
         ap.add_argument(a, required=True)
     ap.add_argument('--case', required=True, choices=sorted(CODE))
     a = ap.parse_args()
@@ -63,16 +68,13 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     kernel = out / 'kernel.bin'
     kernel.write_bytes(bzimage(CODE[a.case]))
-    err_path = out / 'stderr.txt'
-    cmd = [a.stub, '--runtime', a.runtime, '--fexc', a.fexc, '--kernel', str(kernel), '--ram', '256M',
-           '--set', f'debug.watchdog={WATCHDOG}']
-    if a.case != 'host-wait':
-        cmd += ['--serial', str(out / 'serial.txt')]
+    err_path = out / 'vm' / 'stderr.log'
+    lf = LaunchFile.load(a.launch).set('boot.kernel.image', str(kernel))
+    # host-wait: COM1 is standard output, a pipe nobody reads, so its output blocks once the pipe fills.
+    lf.set('serial.output', 'stdout' if a.case == 'host-wait' else str(out / 'vm' / 'serial.txt'))
     problems = []
-    with open(err_path, 'wb') as err:
-        # host-wait: standard output is a pipe nobody reads, so COM1's output blocks once it fills.
-        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stderr=err,
-                             stdout=subprocess.PIPE if a.case == 'host-wait' else subprocess.DEVNULL)
+    with Natemu(a.stub, lf, out / 'vm', stdout_pipe=a.case == 'host-wait') as vm:
+        p = vm.proc
         text = lambda: err_path.read_text(errors='replace')
         alive = lambda why: p.poll() is None or problems.append(f'the run ended {why}')
         inspected = lambda want: [r for r in reports(text()) if want in r and 'inspected (it runs on)' in r]
@@ -98,12 +100,10 @@ def main():
                 p.communicate(timeout=60)      # drains standard output: the vCPU's write returns and it sees the cancel
             except subprocess.TimeoutExpired:
                 pass
-        try:
-            rc = p.wait(timeout=120)
-        except subprocess.TimeoutExpired:
-            p.kill()
-            rc = p.wait()
+        rc = vm.wait(120)
+        if rc is None:
             problems.append('no exit within 120 s')
+            rc = vm.stop()
     if rc != 2:
         problems.append(f'exit status {rc}, not 2')
     final = [r for r in reports(text()) if 'inspected' not in r]

@@ -44,10 +44,13 @@ def clean(raw: bytes | str) -> str:
 class Natemu:
     """natemu started from a launch file, in its own process group: `binary --config WORKDIR/launch.toml [--set ...]`,
     standard output and error in WORKDIR/stdout.log and stderr.log, COM1 in WORKDIR/serial.log unless the launch names
-    another file. `sets` are extra command-line words, as `sets()` gives them. Leaving the `with` block stops the group."""
+    another file. `sets` are extra command-line words, as `sets()` gives them. Leaving the `with` block stops the group.
+    `stdout_pipe=True` gives standard output as a pipe the caller reads (`proc.communicate()`), for a test of what happens
+    when nobody does."""
 
-    def __init__(self, binary, launch: pathlib.Path | LaunchFile, workdir, sets: Sequence[str] = ()):
+    def __init__(self, binary, launch: pathlib.Path | LaunchFile, workdir, sets: Sequence[str] = (), stdout_pipe=False):
         self.binary, self.workdir, self.sets = pathlib.Path(binary), pathlib.Path(workdir), list(sets)
+        self.stdout_pipe = stdout_pipe
         self.launch = launch if isinstance(launch, LaunchFile) else LaunchFile.load(launch)
         self.proc: subprocess.Popen | None = None
 
@@ -60,7 +63,8 @@ class Natemu:
         path = self.launch.save(self.workdir / 'launch.toml')
         with open(self.workdir / 'stdout.log', 'wb') as out, open(self.workdir / 'stderr.log', 'wb') as err:
             self.proc = subprocess.Popen([str(self.binary), '--config', str(path), *self.sets], stdin=subprocess.DEVNULL,
-                                         stdout=out, stderr=err, start_new_session=True)
+                                         stdout=subprocess.PIPE if self.stdout_pipe else out, stderr=err,
+                                         start_new_session=True)
         return self
 
     def __enter__(self) -> 'Natemu':
