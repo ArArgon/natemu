@@ -23,7 +23,7 @@ finish first.
 
 ## Plans
 
-A multi-step change gets a plan under `docs/superpowers/plans/` (and a design under `docs/superpowers/specs/` when the
+A multi-step change gets a plan under `superpowers/plans/` under `docs/` (and a design under `superpowers/specs/` when the
 design is not obvious). A plan says what is built in which order, how each step is checked, and what is out of scope.
 It is written against the current code, not against older pages. When the work is done, the plan is retired and a
 current page under `design/` or `dev/` carries anything still true; open items go to `docs/work/`.

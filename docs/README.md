@@ -59,6 +59,6 @@ Pages not yet confirmed or retired; treat as unreviewed.
 ## Retired pages
 - [retired.md](retired.md): pages that left the repository, and the commit that still has them.
 
-## Superpowers
-- [superpowers/plans/](superpowers/plans/): implementation plans.
-- [superpowers/specs/](superpowers/specs/): design specs.
+## Plans and specs
+New work's design specs and implementation plans go in `superpowers/specs/` and `superpowers/plans/` under `docs/` (created with the first one); they are
+retired (listed in retired.md) when the work lands.

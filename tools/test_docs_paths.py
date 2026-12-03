@@ -16,9 +16,6 @@ ELSEWHERE = {    # paths that are not pages of this tree
     'docs/x.md': 'testkit/tests fixture text',
 }
 IN_FLIGHT = (    # specs and plans of work in flight; they name pages that do not exist yet
-    'docs/superpowers/specs/2026-12-02-docs-cleanup-design.md', 'docs/superpowers/plans/2026-12-02-docs-cleanup.md',
-    'docs/superpowers/specs/2026-12-02-test-framework-cleanup-design.md',
-    'docs/superpowers/plans/2026-12-02-test-framework-cleanup.md',
 )
 KEEP_OLD = {     # file -> old paths left for good (keyed folders: a comment is not worth a rebuild or re-lock)
     'tools/reference/crosscheck.py': ('docs/testing.md',),
