@@ -153,11 +153,6 @@ def flag_launches(path) -> list[int]:
 # docs/superpowers/plans/2026-12-02-test-framework-cleanup.md, the task named): transient, it only shrinks and is empty at
 # C1. A false positive is fixed in the detector above, never listed here.
 ALLOWANCE = {
-    'tests/bench/guest_userland.py': 'M16',
-    'tests/bench/run_compat_tls.py': 'M16',
-    'tests/bench/run_desktop.py': 'M16',
-    'tests/bench/run_glmark2.py': 'M16',
-    'tests/bench/run_paper.py': 'M16',
     'tests/boot/run_boot_smoke.py': 'M12',
     'tests/boot/run_exit_fw.py': 'M12',
     'tests/boot/run_fw_shell.py': 'M12',
@@ -204,14 +199,6 @@ ALLOWANCE = {
     'tests/system/run_maskmovq.py': 'M7, M8',
     'tests/system/run_nostop.py': 'M7, M8',
     'tests/system/run_shadow_pool.py': 'M7, M8',
-    'tools/bench/attribution/vmvar.py': 'M6, M17',
-    'tools/bench/boot.py': 'M6, M17',
-    'tools/bench/canary.py': 'M6, M17',
-    'tools/bench/fwboot.py': 'M6, M17',
-    'tools/bench/image/scripts/bench.py': 'M6, M17',
-    'tools/bench/run.py': 'M6, M17',
-    'tools/bench/run_natemu.py': 'M6, M17',
-    'tools/bench/smp/smp.py': 'M6, M17',
 }
 # Launches of a fixed old build that takes old flags: not part of the allowance, kept for good.
 OLD_BUILDS = {'tests/bench/run_m1_perf.py': 'baseline ecec5d77, before crates/launch: the old binary takes old flags'}

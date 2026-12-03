@@ -4,7 +4,7 @@ or, for the real-x86 reference, KVM on the x86 machine (docs/dev/benchmarks.md, 
 
     tests/bench/run_glmark2.py run --emu natemu|qemu|kvm --kernel BZIMAGE --inputs GLMARK2_INPUTS --out DIR
         [--caps native|sse4.1] [--boots 5] [--vcpus 4] [--ram 4] [--cap 600]
-        [--fexc FEXC --natemu NATEMU --runtime RUNTIME [--natemu-set KEY=VALUE ...]]   (natemu)
+        [--launch LAUNCH --natemu NATEMU [--natemu-set KEY=VALUE ...]]                 (natemu)
         [--qemu QEMU_SYSTEM]                                                               (qemu)
 
 The guest is the Debian 6.12.107 kernel the other guest benchmarks boot and an initramfs: the input glmark2-inputs
@@ -18,7 +18,7 @@ scene may report a failed validation (llvmpipe's picture checked against glmark2
 --caps sse4.1 adds `glcaps=sse4.1` to the kernel command line, from which the init sets GALLIUM_OVERRIDE_CPU_CAPS: llvmpipe
 then generates SSE4.1 code (128-bit vectors, no AVX2 gathers) whatever the CPU offers; the renderer string must say so.
 
-natemu: 4 vCPUs, 4 GiB, its translation cache off (`--compile-cache off`, as the other guest benchmarks): every boot
+natemu: 4 vCPUs, 4 GiB, its translation cache off (the case's launch says `engine.compile_cache = "off"`, as the other guest benchmarks): every boot
 translates from nothing, and glmark2's scenes include their first frames. QEMU: the pinned qemu-system-x86_64, TCG
 thread=multi, the board and CPU model of the other guest benchmarks (tools/bench/run.py QMACHINE, QCPU). kvm: the x86
 machine NATEMU_X86_HOST (ssh, Docker, /dev/kvm; as tests/io/run_io5.py --backend kvm) boots the same kernel and initramfs
@@ -44,6 +44,8 @@ import time
 from pathlib import Path
 
 from io_common import clone, digest, stop_group, write_json
+from testkit.launch import Natemu
+from testkit.launchfile import LaunchFile
 from run_io5 import others
 from bench.run import QCPU, QMACHINE, system_counts       # QCPU = tools/bench/boot.py's: natemu's features, as TCG has them
 from play.mkcpio import entry
@@ -167,21 +169,26 @@ def summary(boots: list[dict]) -> dict:
 
 def boot_local(args, i: int, initrd: Path, cmdline: str) -> dict:
     """One boot under natemu or QEMU on this Mac, its console in OUT/boot-I.serial."""
-    serial, stderr = args.out / f'boot-{i}.serial', args.out / f'boot-{i}.stderr'
+    serial = args.out / f'boot-{i}.serial'
     serial.unlink(missing_ok=True)
+    vm = None
     if args.emu == 'natemu':
-        cmd = [args.natemu, '--runtime', args.runtime, '--fexc', args.fexc, '--kernel', args.kernel, '--initrd', initrd,
-               '--cmdline', cmdline, '--vcpus', str(args.vcpus), '--ram', f'{args.ram}G', '--serial', serial,
-               '--compile-cache', 'off', *(w for kv in args.natemu_set for w in ('--set', kv))]
+        lf = LaunchFile.load(args.launch).set('boot.kernel.image', str(args.kernel)).set('boot.kernel.initrd', str(initrd)) \
+            .set('boot.kernel.cmdline', cmdline).set('machine.vcpus', int(args.vcpus)).set('machine.ram', f'{args.ram}G') \
+            .set('serial.output', str(serial)).set('debug.run.counters', True)    # natemu prints its system-instruction counts at exit
+        vm = Natemu(args.natemu, lf, args.out / f'boot-{i}', [w for kv in args.natemu_set for w in ('--set', kv)])
+        stderr = args.out / f'boot-{i}' / 'stderr.log'
     else:
+        stderr = args.out / f'boot-{i}.stderr'
         cmd = [args.qemu, '-nodefaults', '-machine', f'{QMACHINE},hpet=off,i8042=off,vmport=off', '-accel', 'tcg,thread=multi',
                '-cpu', QCPU, '-m', str(args.ram * 1024), '-smp', str(args.vcpus), '-kernel', args.kernel, '-initrd', initrd,
                '-append', cmdline, '-display', 'none', '-monitor', 'none', '-serial', f'file:{serial}', '-no-reboot']
-    env = dict(os.environ, NATEMU_FP_TRAP_COUNTS='1')      # natemu prints its system-instruction counts at exit
     before = others()
     t0 = time.monotonic()
-    p = subprocess.Popen([str(c) for c in cmd], env=env, stdin=subprocess.DEVNULL, stdout=open(args.out / f'boot-{i}.stdout', 'wb'),
-                         stderr=open(stderr, 'wb'), start_new_session=True)
+    if vm: vm.start(); p = vm.proc; cmd = p.args
+    else:
+        p = subprocess.Popen([str(c) for c in cmd], stdin=subprocess.DEVNULL, stdout=open(args.out / f'boot-{i}.stdout', 'wb'),
+                             stderr=open(stderr, 'wb'), start_new_session=True)
     seen, last, capped = set(before), 0.0, False
     try:
         while p.poll() is None:
@@ -189,7 +196,7 @@ def boot_local(args, i: int, initrd: Path, cmdline: str) -> dict:
             time.sleep(0.25)
             if time.monotonic() - last >= 0.5: seen |= set(others()); last = time.monotonic()
     finally:
-        if p.poll() is None: stop_group(p)
+        if p.poll() is None: vm.stop() if vm else stop_group(p)
     took = round(time.monotonic() - t0, 2)
     text = serial.read_text(errors='replace') if serial.exists() else ''
     r = parse(text)
@@ -303,11 +310,12 @@ def main():
     r.add_argument('--boots', type=lambda v: max(1, int(v)), default=5, help='boots (the median per scene is reported)')
     r.add_argument('--vcpus', type=int, default=4); r.add_argument('--ram', type=int, default=4, help='GiB')
     r.add_argument('--cap', type=float, default=600, help='seconds per boot')
-    r.add_argument('--fexc', type=Path); r.add_argument('--natemu', type=Path); r.add_argument('--runtime', type=Path)
+    r.add_argument('--launch', type=Path, help="natemu: the case's launch file (the framework's {launch}: engine.fexc, engine.runtime, the compile cache)")
+    r.add_argument('--natemu', type=Path)
     r.add_argument('--natemu-set', action='append', default=[], metavar='KEY=VALUE', help='natemu: passed on as --set KEY=VALUE (the bench harness turns the platform devices off with it)')
     r.add_argument('--qemu', type=Path)
     args = a.parse_args()
-    if args.emu == 'natemu' and not (args.fexc and args.natemu and args.runtime): a.error('--emu natemu needs --fexc, --natemu and --runtime')
+    if args.emu == 'natemu' and not (args.launch and args.natemu): a.error('--emu natemu needs --launch and --natemu')
     if args.emu == 'qemu' and not args.qemu: a.error('--emu qemu needs --qemu')
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     return run(args)

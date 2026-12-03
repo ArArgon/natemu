@@ -210,10 +210,24 @@ class Markers(unittest.TestCase):
 
 
 class Harness(unittest.TestCase):
-    def test_the_cases_sets_replace_the_harnesss_for_the_same_key(self):
-        import types
-        sets = rd.natemu_sets(types.SimpleNamespace(natemu_set=['machine.pvpanic=false', 'machine.ps2=false']))
-        self.assertEqual([kv for kv in sets if kv.startswith('machine.')], ['machine.pvpanic=false', 'machine.ps2=true'])
+    def test_the_cases_launch_wins_over_the_harnesss_set_for_the_same_key(self):
+        import tempfile, tomli_w, types
+        d = pathlib.Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, d, True)
+        (d / 'launch.toml').write_text(tomli_w.dumps({'machine': {'ps2': True}}))
+        sets = rd.natemu_sets(types.SimpleNamespace(launch=d / 'launch.toml', natemu_set=['machine.pvpanic=false', 'machine.ps2=false']))
+        self.assertEqual(sets, ['machine.pvpanic=false'])
+
+    def test_a_boot_is_the_launch_with_this_boots_settings(self):
+        import tempfile, tomli_w, types
+        d = pathlib.Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, d, True)
+        (d / 'launch.toml').write_text(tomli_w.dumps({'engine': {'fexc': 'f', 'runtime': 'r', 'compile_cache': 'off', 'speculation_barriers': True},
+                                                      'disk': [{'id': 'root', 'path': 'x'}]}))
+        a = types.SimpleNamespace(launch=d / 'launch.toml', natemu='n', kernel='k', vcpus=4, ram=8, natemu_set=[], phases=['idle'], sp_iterations=5,
+                                  guest_perf=False, emu='natemu', norandmaps=False, compile_cache_mb=None)
+        lf = rd.natemu_command(a, 'i', 'disk', d / 'boot-1.serial', 'sock', None, None, None).launch
+        self.assertEqual((lf.get('disk.root.path'), lf.get('control.socket'), lf.get('display.width'), lf.get('display.device'),
+                          lf.get('engine.compile_cache'), lf.get('engine.speculation_barriers')), ('disk', 'sock', 1920, 'bochs', 'off', True))
+        self.assertEqual(rd.natemu_command(a, 'i', 'disk', d / 'boot-1.serial', 'sock', None, '/c', ('o/x', 250)).launch.get('engine.compile_cache'), '/c')
 
     def test_the_appended_cpio_holds_the_harness_and_speedometers_files(self):
         data = rd.tail()
@@ -418,8 +432,7 @@ class ProblemsAndAnalyse(unittest.TestCase):
         self.assertIn('desktop-kde-browser', cases)
         for name, phases in (('desktop-kde', 'idle,ui,apps'), ('desktop-kde-browser', 'idle,browsers,speedometer')):
             argv = cases[name]['argv']
-            self.assertIn('{runtime}', argv)
-            self.assertNotIn('{runtime_perf}', argv)
+            self.assertEqual(cases[name]['launch']['engine']['runtime'], '{runtime}')       # the ordinary resident, not the `perf` build
             self.assertNotIn('--perf-log', argv)
             self.assertEqual(argv[argv.index('--phases') + 1], phases)
 

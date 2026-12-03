@@ -3,7 +3,7 @@
 resident, reporting where the time goes (docs/dev/testing.md, "The debug tier").
 
     tests/bench/run_web_tooling.py run --emu natemu --kernel BZIMAGE --inputs WEB_TOOLING_INPUTS --out DIR
-        --fexc FEXC --natemu NATEMU --runtime RUNTIME [--perf-log] [--sample-us N] [--vcpus 4] [--ram 4] [--cap 1500]
+        --launch LAUNCH --natemu NATEMU [--perf-log] [--sample-us N] [--vcpus 4] [--ram 4] [--cap 1500]
         [--natemu-set KEY=VALUE ...] [--runs N] [--mitigations off|on]
 
 The guest is the Debian 6.12.107 kernel the other guest benchmarks boot and an initramfs: the input web-tooling-inputs
@@ -13,14 +13,14 @@ The guest is the Debian 6.12.107 kernel the other guest benchmarks boot and an i
 in about 7.5 minutes on natemu. The bundle is built for the browser, so the CLI's `--only` does nothing (its
 process.argv is empty): every boot runs every tool.
 
-natemu: 4 vCPUs, 4 GiB, its translation cache off; with --perf-log (the case passes it, with the `perf` resident as
---runtime) its timing log is OUT/web-tooling.perf. One boot. OUT/result.json holds each tool's runs/s and the geometric
+natemu: 4 vCPUs, 4 GiB, its translation cache off; with --perf-log (the case passes it, with the `perf` resident named in the
+launch) its timing log is OUT/web-tooling.perf. One boot. OUT/result.json holds each tool's runs/s and the geometric
 mean as the benchmark prints them, Node's peak RSS and, from the timing log, guest_userland.perf_summary(): the resident's
 buckets as shares of the vCPUs' busy time, host.translate and the state and K1 counters (shadow resets, evictions, page
 faults, CR3 loads, INVLPGs). OUT/report.md says the same as text. A profile, not a timing: the runs/s are those of a
 `perf` build and never go on the benchmarks page.
 
---sample-us N (web-tooling-sample, the `perf` and `profile` resident as --runtime; implies --perf-log): natemu's EL0
+--sample-us N (web-tooling-sample, the `perf` and `profile` resident named in the launch; implies --perf-log): natemu's EL0
 sampler every N us into OUT/NAME.samples and OUT/NAME.objects, the console's WTB-BEGIN, WTB-END and WTB-KTEXT lines
 stamped on arrival in OUT/NAME.markers.tsv (as NATEMU-BENCH-START, -END, -KTEXT: the report's boot, run1 and after phases
 and the kernel's _text), and the userland's ELF files as OUT/userland.cpio, for tests/bench/sample_report.py, which the
@@ -248,7 +248,7 @@ def run(args) -> int:
     summary = gu.perf_summary(perf.read_text(errors='replace')) if perf and perf.exists() else None
     if perf and not summary: bad.append('the timing log has no vcpu lines')
     result = {'name': args.name, 'emu': 'natemu', 'vcpus': args.vcpus, 'ram_gib': args.ram, 'inputs': made,
-              'kernel': digest(args.kernel), 'natemu': digest(args.natemu), 'runtime': digest(args.runtime),
+              'kernel': digest(args.kernel), 'natemu': digest(args.natemu), 'runtime': digest(gu.runtime_of(args)),
               'mitigations': args.mitigations, 'natemu_set': args.natemu_set,
               **r, **b, 'problems': bad, 'pass': not bad, 'perf': summary, **({'runs': runs} if runs is not None else {})}
     write_json(args.out / 'result.json', result)
@@ -272,12 +272,12 @@ def main():
     r.add_argument('--kernel', type=Path, required=True)
     r.add_argument('--inputs', type=Path, required=True, help='the web-tooling-inputs folder (testkit/inputs.py:web_tooling_inputs)')
     r.add_argument('--out', type=Path, required=True)
-    r.add_argument('--perf-log', action='store_true', help="natemu's timing log, OUT/NAME.perf, summarized (pass a `perf` resident as --runtime)")
-    r.add_argument('--sample-us', type=int, help="natemu's EL0 sampler every N us (pass a `perf,profile` resident as --runtime; implies --perf-log)")
+    r.add_argument('--perf-log', action='store_true', help="natemu's timing log, OUT/NAME.perf, summarized (the launch names a `perf` resident)")
+    r.add_argument('--sample-us', type=int, help="natemu's EL0 sampler every N us (the launch names a `perf,profile` resident; implies --perf-log)")
     r.add_argument('--vcpus', type=int, default=4); r.add_argument('--ram', type=int, default=4, help='GiB')
     r.add_argument('--cap', type=float, default=1500, help='seconds for the boot')
-    r.add_argument('--fexc', type=Path, required=True); r.add_argument('--natemu', type=Path, required=True)
-    r.add_argument('--runtime', type=Path, required=True)
+    r.add_argument('--launch', type=Path, required=True, help="the case's launch file (the framework's {launch}: engine.fexc, engine.runtime, the compile cache)")
+    r.add_argument('--natemu', type=Path, required=True)
     r.add_argument('--runs', type=int, default=1, help='the benchmark N times in one Node process, split per run (implies --perf-log)')
     r.add_argument('--mitigations', choices=('off', 'on'), default='off',
                    help="the guest kernel's speculation mitigations: off (mitigations=off, the benchmarks') or on (its defaults, a desktop's)")

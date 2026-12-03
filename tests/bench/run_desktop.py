@@ -5,7 +5,7 @@ x86 machine), profiled where its time goes: the session's start, the idle deskto
 
     tests/bench/run_desktop.py run --emu natemu|kvm --kernel BZIMAGE --inputs DESKTOP_INPUTS --out DIR [--name NAME]
         [--phases idle,ui,apps] [--boots 1] [--vcpus 4] [--ram 8] [--cap 2400] [--sp-iterations 5]
-        [--fexc FEXC --natemu NATEMU --runtime RUNTIME [--perf-log] [--sample-us N] [--guest-perf]
+        [--launch LAUNCH --natemu NATEMU [--perf-log] [--sample-us N] [--guest-perf]
          [--compile-cache off|warm [--compile-cache-mb N]] [--natemu-set KEY=VALUE ...]]             (natemu)
     tests/bench/run_desktop.py analyse --out DIR          (the analysis again, from a finished run's files)
 
@@ -25,10 +25,11 @@ page is --web-tooling-inputs' browser/ folder with tests/bench/desktop/wtb-hook.
 into runs and tools). Its console lines (DE-...) carry the guest's uptime.
 
 **natemu's machine**: 4 vCPUs, 8 GiB, the disk and the entropy device on PCI (what a configuration file gives), the
-Bochs display (`--set display.device=bochs`, display.width/height) with the control socket (`--set control.socket`),
-the guest kernel's mitigations at its defaults and natemu's speculation barriers on (`engine.speculation_barriers`, so
-the guest leaves PTI off: speedometer-desktop-profile's desktop setting), the translation cache off unless
---compile-cache warm. The runner stays connected to the control socket for the whole boot and records every
+Bochs display (display.device, display.width and display.height, set here) with the control socket (control.socket), the
+guest kernel's mitigations at its defaults and natemu's speculation barriers on (the case's launch: `engine.speculation_barriers`,
+so the guest leaves PTI off: speedometer-desktop-profile's desktop setting; and its PS/2 keyboard, `machine.ps2`), the
+translation cache off (the launch's) unless --compile-cache warm. --launch is the case's launch file (the framework's
+{launch}): fexc, resident, those settings, the disk's and the entropy device's place. The runner stays connected to the control socket for the whole boot and records every
 `display_changed` notification (a page flip moves the scanout's offset: KWin's presented frames) with the host's
 CLOCK_UPTIME_RAW, and writes a PNG snapshot at each of the driver's SNAP lines (OUT/boot-I-NAME.png).
 
@@ -86,6 +87,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import guest_userland as gu
 from io_common import clone, digest, stop_group, write_json
+from testkit.launch import Natemu
+from testkit.launchfile import LaunchFile
 from run_io5 import others
 from bench.run import QCPU, QMACHINE
 from play.mkcpio import entry
@@ -97,8 +100,6 @@ WIDTH, HEIGHT = 1920, 1080
 PHASES = ('idle', 'ui', 'apps', 'click', 'browsers', 'speedometer', 'webtooling')
 WTB_PAGE = ('index.html', 'browser.js', 'style.css', 'Logo.png')      # web-tooling-inputs' browser/ (tools/bench/web-tooling)
 WTB_HOOK = '<script src="wtb-hook.js"></script>'
-NATEMU_SETS = ['display.device=bochs', f'display.width={WIDTH}', f'display.height={HEIGHT}', 'engine.speculation_barriers=true',
-               'machine.ps2=true']     # the keyboard the click phase types on (natemu_sets: in place of the harness's machine.ps2=false)
 POLL = 0.02                  # s between reads of the console
 
 
@@ -151,20 +152,26 @@ def make_initrd(inputs: Path, dest: Path, wtb: Path | None = None) -> dict:
 
 
 def natemu_sets(args) -> list:
-    """The harness's --natemu-set values (the platform devices off) and this case's (NATEMU_SETS), which win: natemu
-    refuses a key set twice, so the harness's value of a key NATEMU_SETS sets (machine.ps2) is left out."""
-    mine = {kv.split('=', 1)[0] for kv in NATEMU_SETS}
-    return [kv for kv in args.natemu_set if kv.split('=', 1)[0] not in mine] + NATEMU_SETS
+    """The harness's --natemu-set values (the platform devices off), but for a key the case's launch names itself (the
+    click phase's keyboard, machine.ps2): that value is the case's."""
+    launch = LaunchFile.load(args.launch)
+    return [kv for kv in args.natemu_set if launch.get(kv.split('=', 1)[0]) is None]
 
 
-def natemu_command(args, initrd, disk, serial, sock, perf, cache, sample) -> list:
-    return [args.natemu, '--runtime', args.runtime, '--fexc', args.fexc, '--kernel', args.kernel, '--initrd', initrd,
-            '--cmdline', cmdline(args), '--vcpus', str(args.vcpus), '--ram', f'{args.ram}G', '--serial', serial,
-            '--disk', disk, '--rng', '--virtio-transport', 'pci', '--compile-cache', cache,
-            *(['--compile-cache-mb', str(args.compile_cache_mb)] if args.compile_cache_mb and cache != 'off' else []),
-            *(['--perf-log', perf] if perf else []),
-            *(w for kv in natemu_sets(args) + [f'control.socket={sock}'] for w in ('--set', kv)),
-            *(['--profile', sample[0], '--profile-us', str(sample[1])] if sample else [])]
+def natemu_command(args, initrd, disk, serial, sock, perf, cache, sample) -> Natemu:
+    """natemu, not yet started, from the case's launch file with this boot's settings: kernel, initramfs, command line, vCPUs,
+    RAM, console file, the disk clone, the Bochs display at WIDTH x HEIGHT, the control socket, a warm boot's cache folder
+    (`cache`, with --compile-cache-mb), the timing log and the sampler. Its own files are in OUT/boot-I/."""
+    lf = LaunchFile.load(args.launch).set('boot.kernel.image', str(args.kernel)).set('boot.kernel.initrd', str(initrd)) \
+        .set('boot.kernel.cmdline', cmdline(args)).set('machine.vcpus', int(args.vcpus)).set('machine.ram', f'{args.ram}G') \
+        .set('serial.output', str(serial)).set('disk.root.path', str(disk)).set('control.socket', str(sock)) \
+        .set('display.device', 'bochs').set('display.width', WIDTH).set('display.height', HEIGHT)
+    if cache:
+        lf.set('engine.compile_cache', str(cache))
+        if args.compile_cache_mb: lf.set('engine.compile_cache_mb', int(args.compile_cache_mb))
+    if perf: lf.set('debug.run.perf_log', str(perf))
+    if sample: lf.set('debug.profile.name', str(sample[0])).set('debug.profile.interval_us', int(sample[1]))
+    return Natemu(args.natemu, lf, Path(serial).with_suffix(''), [w for kv in natemu_sets(args) for w in ('--set', kv)])
 
 
 class Display(threading.Thread):
@@ -235,13 +242,11 @@ def boot_natemu(args, i, initrd) -> dict:
     sock = sockdir / 'c.sock'
     perf = out / f'boot-{i}.perf' if args.perf_log else None
     sample = (out / args.name, args.sample_us) if args.sample_us and i > 0 else None
-    cache = args.cache_dir if args.cache_dir else 'off'
-    cmd = [str(c) for c in natemu_command(args, initrd, disk, serial, sock, perf, cache, sample)]
+    vm = natemu_command(args, initrd, disk, serial, sock, perf, args.cache_dir, sample)
     before = others()
     stamps, lines, pos, pending = [], [], 0, b''
     t0 = time.monotonic()
-    p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=open(out / f'boot-{i}.stdout', 'wb'),
-                         stderr=open(out / f'boot-{i}.stderr', 'wb'), start_new_session=True)
+    vm.start(); p = vm.proc; cmd = [str(c) for c in p.args]
     disp = Display(sock, lambda: p.poll() is None, out, f'boot-{i}')
     disp.start()
     seen, last, capped = set(before), 0.0, False
@@ -269,7 +274,7 @@ def boot_natemu(args, i, initrd) -> dict:
             time.sleep(POLL)
             if time.monotonic() - last >= 0.5: seen |= set(others()); last = time.monotonic()
     finally:
-        if p.poll() is None: stop_group(p)
+        if p.poll() is None: vm.stop()
         disk.unlink(missing_ok=True)
         disp.join(timeout=5)
         shutil.rmtree(sockdir, ignore_errors=True)
@@ -1205,7 +1210,7 @@ def run(args) -> int:
               'compile_cache': args.compile_cache, 'compile_cache_mb': args.compile_cache_mb, 'cmdline': cmdline(args),
               'natemu_set': natemu_sets(args), 'inputs': made, 'kernel': digest(args.kernel), 'pass': ok,
               'boots': boots}
-    if args.emu == 'natemu': result.update(natemu=digest(args.natemu), runtime=digest(args.runtime))
+    if args.emu == 'natemu': result.update(natemu=digest(args.natemu), runtime=digest(gu.runtime_of(args)))
     write_json(args.out / 'result.json', result)
     (args.out / 'report.md').write_text(report_md(result))
     print('PASS' if ok else 'FAIL', args.out, flush=True)
@@ -1230,7 +1235,8 @@ def main():
     r.add_argument('--web-tooling-inputs', type=Path, help='the web-tooling-inputs folder (its browser/ page: the webtooling phase)')
     r.add_argument('--wtb-runs', type=int, default=2, help='webtooling: runs of the suite on the same page')
     r.add_argument('--wtb-cap', type=int, default=1500, help='webtooling: seconds (guest) before the phase ends, finished or not')
-    r.add_argument('--fexc', type=Path); r.add_argument('--natemu', type=Path); r.add_argument('--runtime', type=Path)
+    r.add_argument('--launch', type=Path, help="natemu: the case's launch file (the framework's {launch}: engine.fexc, engine.runtime, the compile cache)")
+    r.add_argument('--natemu', type=Path)
     r.add_argument('--perf-log', action='store_true')
     r.add_argument('--sample-us', type=int)
     r.add_argument('--guest-perf', action='store_true', help="the guest's perf over the phases after idle")
@@ -1243,7 +1249,7 @@ def main():
     args = a.parse_args()
     if args.cmd == 'analyse': return analyse(args)
     if bad := [p for p in args.phases if p not in PHASES]: a.error(f'unknown phases {bad}: {PHASES}')
-    if args.emu == 'natemu' and not (args.fexc and args.natemu and args.runtime): a.error('--emu natemu needs --fexc, --natemu and --runtime')
+    if args.emu == 'natemu' and not (args.launch and args.natemu): a.error('--emu natemu needs --launch and --natemu')
     if 'webtooling' in args.phases and not args.web_tooling_inputs: a.error('the webtooling phase needs --web-tooling-inputs')
     if args.emu == 'kvm' and (args.perf_log or args.sample_us or args.compile_cache != 'off'): a.error('kvm: no --perf-log, --sample-us or --compile-cache')
     if args.sample_us is not None:

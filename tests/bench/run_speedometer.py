@@ -4,7 +4,7 @@ reference, KVM on the x86 machine (docs/dev/benchmarks.md, "Web browsing"); spee
 
     tests/bench/run_speedometer.py run --emu natemu|qemu|kvm --kernel BZIMAGE --inputs SPEEDOMETER_INPUTS --out DIR
         [--boots 3] [--iterations 5] [--vcpus 4] [--ram 4] [--cap 900] [--mitigations off|on] [--append ARGS]
-        [--fexc FEXC --natemu NATEMU --runtime RUNTIME [--perf-log] [--sample-us N] [--compile-cache off|warm [--compile-cache-mb 8192]]
+        [--launch LAUNCH --natemu NATEMU [--perf-log] [--sample-us N] [--compile-cache off|warm [--compile-cache-mb 8192]]
          [--natemu-set KEY=VALUE ...]]                                                                 (natemu)
         [--qemu QEMU_SYSTEM]                                                                           (qemu)
 
@@ -31,7 +31,7 @@ translated code kept on disk from earlier sessions: natemu's persistent cache is
 recorded in bench.jsonl as the fill, never in the summary; it must pass too), then the BOOTS timed boots reuse it (and
 add to it, as later sessions would). The folder's packs and bytes after each boot are recorded; it is removed at the
 end. With --perf-log (the debug case,
-with the `perf` resident as --runtime) each boot writes its timing log, OUT/boot-I.perf, summarized as the Web Tooling
+with the `perf` resident named in the launch) each boot writes its timing log, OUT/boot-I.perf, summarized as the Web Tooling
 profile is (guest_userland.perf_summary: buckets as shares of cpu_ns, host.translate, CR3 loads and the TLB bucket's
 cost, shadow resets, evictions, page faults, INVLPGs): a browser is many processes per vCPU, so CR3 loads matter here.
 --sample-us N (speedometer-sample, one boot, the `perf` and `profile` resident; implies --perf-log): natemu's EL0 sampler
@@ -191,9 +191,9 @@ def run(args) -> int:
     cmd = cmdline(args.mitigations, args.iterations, args.append)
     (args.out / 'bench.jsonl').unlink(missing_ok=True)
     boots, filled = [], None
-    cache = args.out / 'compile-cache' if args.compile_cache == 'warm' else 'off'
-    if cache != 'off' and cache.exists(): shutil.rmtree(cache)
-    first = 0 if cache != 'off' else 1
+    cache = args.out / 'compile-cache' if args.compile_cache == 'warm' else None     # None: the launch file's ("off" in the cases)
+    if cache and cache.exists(): shutil.rmtree(cache)
+    first = 0 if cache else 1
     if args.sample_us: gu.elf_image(args.inputs / 'userland.cpio.zst', args.out / 'userland.cpio')
     try:
         remote = gu.boots_kvm(args, initrd, [cmd] * args.boots, 'speedometer') if args.emu == 'kvm' else None
@@ -210,7 +210,7 @@ def run(args) -> int:
             else: b = gu.boot_local(args.out, i, gu.qemu_command(args, initrd, cmd, serial), args.cap)
             r = parse(b.pop('text'))
             r.update(boot=i, fill=fill, **b)
-            if cache != 'off': r['compile_cache'] = gu.cache_size(cache)
+            if cache: r['compile_cache'] = gu.cache_size(cache)
             r['problems'] = problems(r, args.iterations, args.vcpus) + (['capped'] if r['capped'] else [])
             if perf:
                 r['perf'] = gu.perf_summary(perf.read_text(errors='replace')) if perf.exists() else None
@@ -224,7 +224,7 @@ def run(args) -> int:
             else: boots.append(r)
             with open(args.out / 'bench.jsonl', 'a') as f: f.write(json.dumps({'name': args.name, 'emu': args.emu, **r}) + '\n')
             print(f'boot {i}{" (fills the compile cache, untimed)" if fill else ""}: {r["seconds"]} s, score {r["score_text"]}' +
-                  (f', compile cache {r["compile_cache"]["packs"]} packs, {r["compile_cache"]["bytes"] / 2**20:.0f} MiB' if cache != 'off' else '') +
+                  (f', compile cache {r["compile_cache"]["packs"]} packs, {r["compile_cache"]["bytes"] / 2**20:.0f} MiB' if cache else '') +
                   (f'; problems: {"; ".join(r["problems"])}' if r['problems'] else '') +
                   (f'; page errors: {r["page_errors"][:3]}' if r['page_errors'] else '') +
                   (f'; contended by {r["contended"]}' if r['contended'] else ''), flush=True)
@@ -234,7 +234,7 @@ def run(args) -> int:
             if r['problems']: break
     finally:
         initrd.unlink(missing_ok=True)
-        if cache != 'off': shutil.rmtree(cache, ignore_errors=True)
+        if cache: shutil.rmtree(cache, ignore_errors=True)
     ok = len(boots) == args.boots and not any(b['problems'] for b in boots) and not (filled and filled['problems'])
     result = {'name': args.name, 'emu': args.emu, 'vcpus': args.vcpus, 'ram_gib': args.ram, 'boots': len(boots),
               'iterations': args.iterations, 'inputs': made, 'kernel': digest(args.kernel), 'pass': ok,
@@ -242,7 +242,7 @@ def run(args) -> int:
               'mitigations': args.mitigations, 'cmdline': cmd, 'natemu_set': args.natemu_set,
               'vulnerabilities': boots[0]['vulnerabilities'] if boots else None, 'bugs': boots[0]['bugs'] if boots else None}
     if filled: result['fill'] = {k: filled[k] for k in ('score', 'score_text', 'seconds', 'compile_cache', 'problems')}
-    if args.emu == 'natemu': result.update(natemu=digest(args.natemu), runtime=digest(args.runtime))
+    if args.emu == 'natemu': result.update(natemu=digest(args.natemu), runtime=digest(gu.runtime_of(args)))
     if args.emu == 'qemu': result['qemu'] = subprocess.run([str(args.qemu), '--version'], capture_output=True, text=True).stdout.splitlines()[0]
     if args.emu == 'kvm' and boots: result['reference'] = boots[0].get('reference')
     if ok: result.update(summary(boots))
@@ -273,9 +273,10 @@ def main():
     r.add_argument('--iterations', type=lambda v: max(1, int(v)), default=5, help="Speedometer's iterationCount per boot")
     r.add_argument('--vcpus', type=int, default=4); r.add_argument('--ram', type=int, default=4, help='GiB')
     r.add_argument('--cap', type=float, default=900, help='seconds per boot')
-    r.add_argument('--fexc', type=Path); r.add_argument('--natemu', type=Path); r.add_argument('--runtime', type=Path)
-    r.add_argument('--perf-log', action='store_true', help="natemu: each boot's timing log, OUT/boot-I.perf, summarized (pass a `perf` resident as --runtime)")
-    r.add_argument('--sample-us', type=int, help="natemu, one boot: the EL0 sampler every N us (pass a `perf,profile` resident as --runtime; implies --perf-log)")
+    r.add_argument('--launch', type=Path, help="natemu: the case's launch file (the framework's {launch}: engine.fexc, engine.runtime, the compile cache)")
+    r.add_argument('--natemu', type=Path)
+    r.add_argument('--perf-log', action='store_true', help="natemu: each boot's timing log, OUT/boot-I.perf, summarized (the launch names a `perf` resident)")
+    r.add_argument('--sample-us', type=int, help="natemu, one boot: the EL0 sampler every N us (the launch names a `perf,profile` resident; implies --perf-log)")
     r.add_argument('--compile-cache', choices=('off', 'warm'), default='off',
                    help="natemu: off (every boot translates from nothing) or warm (an untimed boot fills a persistent cache in OUT that the timed boots reuse)")
     r.add_argument('--compile-cache-mb', type=int, default=8192, help='natemu, warm: the persistent cache\'s cap in MiB')
@@ -285,7 +286,7 @@ def main():
                    help="the guest kernel's speculation mitigations: off (mitigations=off, the benchmarks') or on (its defaults, a desktop's)")
     r.add_argument('--qemu', type=Path)
     args = a.parse_args()
-    if args.emu == 'natemu' and not (args.fexc and args.natemu and args.runtime): a.error('--emu natemu needs --fexc, --natemu and --runtime')
+    if args.emu == 'natemu' and not (args.launch and args.natemu): a.error('--emu natemu needs --launch and --natemu')
     if args.emu == 'qemu' and not args.qemu: a.error('--emu qemu needs --qemu')
     if args.perf_log and args.emu != 'natemu': a.error('--perf-log is natemu only')
     if args.compile_cache != 'off' and args.emu != 'natemu': a.error('--compile-cache warm is natemu only')

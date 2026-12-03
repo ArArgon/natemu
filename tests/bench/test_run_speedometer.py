@@ -1,6 +1,6 @@
 """run_speedometer's console parsing, its verdict on a boot, the summary over boots and the appended cpio."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import json, sys, unittest
+import json, shutil, sys, unittest
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import run_speedometer as sp
 
@@ -66,22 +66,28 @@ class Summary(unittest.TestCase):
 def args(out, **kw):
     import argparse
     a = dict(emu='natemu', name='sp', kernel=out / 'k', inputs=out / 'in', out=out / 'o', boots=3, iterations=5, vcpus=4, ram=4,
-             cap=900, fexc=out / 'fexc', natemu=out / 'natemu', runtime=out / 'rt', perf_log=False, compile_cache='off',
+             cap=900, launch=out / 'launch.toml', natemu=out / 'natemu', perf_log=False, compile_cache='off',
              compile_cache_mb=8192, natemu_set=[], qemu=None, sample_us=None, mitigations='off', append='')
     a.update(kw)
     return argparse.Namespace(**a)
 
 
+def write_launch(a):
+    import tomli_w
+    a.launch.write_text(tomli_w.dumps({'engine': {'fexc': 'f', 'runtime': str(a.launch.parent / 'rt'), 'compile_cache': 'off'}}))
+
+
 class CompileCache(unittest.TestCase):
-    def test_natemu_command_keeps_off_by_default_and_takes_a_folder_and_cap(self):
-        a = args(pathlib.Path('/x'))
-        off = sp.gu.natemu_command(a, 'initrd', 'cmd', 'serial')
-        self.assertEqual(off[off.index('--compile-cache') + 1], 'off')
-        self.assertNotIn('--compile-cache-mb', off)
-        self.assertNotIn('--compile-cache-mb', sp.gu.natemu_command(a, 'initrd', 'cmd', 'serial', cache_mb=64))   # no cap for off
-        on = sp.gu.natemu_command(a, 'initrd', 'cmd', 'serial', pathlib.Path('/x/cc'), cache='/x/cache', cache_mb=8192)
-        self.assertEqual(on[on.index('--compile-cache') + 1:on.index('--compile-cache') + 4], ['/x/cache', '--compile-cache-mb', '8192'])
-        self.assertEqual(on[on.index('--perf-log') + 1], pathlib.Path('/x/cc'))
+    def test_natemu_command_keeps_the_launchs_cache_by_default_and_takes_a_folder_and_cap(self):
+        import tempfile
+        a = args(pathlib.Path(tempfile.mkdtemp())); self.addCleanup(shutil.rmtree, a.launch.parent, True)
+        write_launch(a)
+        off = sp.gu.natemu_command(a, 'initrd', 'cmd', pathlib.Path('/x/serial')).launch
+        self.assertEqual(off.get('engine.compile_cache'), 'off')
+        self.assertIsNone(off.get('engine.compile_cache_mb'))
+        self.assertIsNone(sp.gu.natemu_command(a, 'initrd', 'cmd', pathlib.Path('/x/serial'), cache_mb=64).launch.get('engine.compile_cache_mb'))   # no cap without a folder
+        on = sp.gu.natemu_command(a, 'initrd', 'cmd', pathlib.Path('/x/serial'), pathlib.Path('/x/cc'), cache='/x/cache', cache_mb=8192).launch
+        self.assertEqual((on.get('engine.compile_cache'), on.get('engine.compile_cache_mb'), on.get('debug.run.perf_log')), ('/x/cache', 8192, '/x/cc'))
 
     def run_with(self, compile_cache, perf_log=False, fill_ok=True, boots=3, sample_us=None, **kw):
         """run() with the boots faked: each writes a pack into the cache folder it was given and a console with a score."""
@@ -90,26 +96,27 @@ class CompileCache(unittest.TestCase):
         tmp = pathlib.Path(tempfile.mkdtemp())
         for f in ('k', 'natemu', 'rt'): (tmp / f).write_bytes(b'x')
         a = args(tmp, compile_cache=compile_cache, perf_log=perf_log, boots=boots, sample_us=sample_us, **kw)
+        write_launch(a)
         seen, self.cmds = [], []
 
         def boot(out, i, cmd, cap, stamper=None):
-            self.cmds.append([str(c) for c in cmd])
-            cache = cmd[cmd.index('--compile-cache') + 1]
-            seen.append((i, str(cache), '--perf-log' in cmd))
+            self.cmds.append(cmd.launch)
+            cache = cmd.launch.get('engine.compile_cache')
+            seen.append((i, str(cache), cmd.launch.get('debug.run.perf_log') is not None))
             if cache != 'off':                                   # natemu makes the folder, then writes packs into it
                 pathlib.Path(cache).mkdir(parents=True, exist_ok=True); (pathlib.Path(cache) / f'{i}.pack').write_bytes(b'p')
             text = console(score=1.0 + i) if fill_ok or i else console(done=False)
             if stamper:                                          # the console as it arrives: a partial line waits
                 k = 'SP-KTEXT ffffffff81000000\n'
                 stamper.feed(k + 'SP-BEGIN cpus=4 iter=5', 1); stamper.feed(k + text, 2); stamper.close()
-            return {'text': text, 'seconds': 1.0, 'capped': False, 'exit': 0, 'contended': [], 'command': [str(c) for c in cmd]}
+            return {'text': text, 'seconds': 1.0, 'capped': False, 'exit': 0, 'contended': [], 'command': [str(cmd.binary)]}
 
         def initrd(inputs, dest, tail):
             dest.write_bytes(b'i'); return {}
         perf = 'vcpu ' + json.dumps({'vcpu': 0, 'cpu_ns': 10, 'resident': {'buckets': {'guest': [10, 1]}}})
         real_boot = boot
         def boot_perf(out, i, cmd, cap, stamper=None):
-            if '--perf-log' in cmd: pathlib.Path(cmd[cmd.index('--perf-log') + 1]).write_text(perf + '\n')
+            if cmd.launch.get('debug.run.perf_log'): pathlib.Path(cmd.launch.get('debug.run.perf_log')).write_text(perf + '\n')
             return real_boot(out, i, cmd, cap, stamper)
         with mock.patch.object(sp.gu, 'boot_local', boot_perf), mock.patch.object(sp.gu, 'make_initrd', initrd), \
                 mock.patch('builtins.print'):
@@ -143,9 +150,9 @@ class CompileCache(unittest.TestCase):
         with mock.patch.object(sp.gu, 'elf_image', lambda src, dest: made.append((src.name, dest.name))):
             rc, seen, r, out = self.run_with('off', perf_log=True, boots=1, sample_us=250)
         self.assertEqual((rc, made), (0, [('userland.cpio.zst', 'userland.cpio')]))
-        cmd = self.cmds[0]
-        self.assertEqual(cmd[cmd.index('--profile'):cmd.index('--profile') + 4], ['--profile', str(out / 'sp'), '--profile-us', '250'])
-        self.assertIn('--perf-log', cmd)
+        lf = self.cmds[0]
+        self.assertEqual((lf.get('debug.profile.name'), lf.get('debug.profile.interval_us')), (str(out / 'sp'), 250))
+        self.assertIsNotNone(lf.get('debug.run.perf_log'))
         marks = [l.split('\t')[1] for l in (out / 'sp.markers.tsv').read_text().splitlines()]
         self.assertEqual(marks, ['NATEMU-BENCH-KTEXT ffffffff81000000', 'NATEMU-BENCH-START', 'NATEMU-BENCH-END'])
 
@@ -154,13 +161,10 @@ class CompileCache(unittest.TestCase):
         self.assertEqual(sp.cmdline('on', 3), 'console=ttyS0 nokaslr rdinit=/sp-init spiter=3')
         self.assertEqual(sp.cmdline('on', 5, 'pti=on'), 'console=ttyS0 nokaslr rdinit=/sp-init spiter=5 pti=on')
         rc, _, r, _ = self.run_with('off', boots=1)
-        cmd = self.cmds[0]
-        self.assertIn('mitigations=off', cmd[cmd.index('--cmdline') + 1])
+        self.assertIn('mitigations=off', self.cmds[0].get('boot.kernel.cmdline'))
         self.assertEqual((rc, r['mitigations'], r['vulnerabilities']['meltdown']), (0, 'off', 'Not affected'))
         rc, _, r, _ = self.run_with('off', boots=1, mitigations='on', natemu_set=['engine.speculation_barriers=true'])
-        cmd = self.cmds[0]
-        self.assertEqual(cmd[cmd.index('--cmdline') + 1], 'console=ttyS0 nokaslr rdinit=/sp-init spiter=5')
-        self.assertEqual(cmd[cmd.index('--set') + 1], 'engine.speculation_barriers=true')
+        self.assertEqual(self.cmds[0].get('boot.kernel.cmdline'), 'console=ttyS0 nokaslr rdinit=/sp-init spiter=5')
         self.assertEqual((rc, r['mitigations'], r['cmdline'], r['natemu_set']),
                          (0, 'on', 'console=ttyS0 nokaslr rdinit=/sp-init spiter=5', ['engine.speculation_barriers=true']))
         self.assertIn(b'/sys/devices/system/cpu/vulnerabilities/*', sp.tail())
