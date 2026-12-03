@@ -1,21 +1,29 @@
 # Build-first executor guidance
 
-Read [the workflow](docs/research/README.md) first. For implementation, read
-[the implementation plan and setup](docs/implementation.md), then
-[INV-03-01's current summary](docs/research/investigations/INV-03-01.md#current-direction--build-first-october-25-2026)
-and its adjacent decision inventory. The plan owns implementation order; the
-investigation owns current results and the next assignment. Consult the
-[Track03 charter](docs/research/tracks/03-architecture-options.md) for applicable
-requirements and the completed [feasibility charter](docs/research/tracks/01-feasibility.md)
-for inherited findings. Follow detailed evidence only for a relevant premise.
+Read [the documentation map](docs/README.md) first, then the [design page](docs/design/) of the subsystem you work on and
+[the owner's decisions](docs/design/decisions.md). [The workflow](docs/dev/workflow.md) says how work is planned,
+reviewed and recorded; open work is under [docs/work/](docs/work/). natemu's code is the evidence: a page that disagrees
+with it is wrong.
 
 Use independent subagents for consequential design/code reviews and evidence
 replication; keep authors and reviewers separate. Fix editorial errors directly;
 only substantive correctness, execution or reproduction defects block acceptance.
 
 Do not read or search git history for archived Track01 material unless the task
-names it. Before creating or revising error or learning records, read
-[the error documentation guidance](docs/retrospectives/README.md).
+names it; a page [docs/retired.md](docs/retired.md) lists may be read with `git show` when a reference leads there.
+Before creating or revising error or learning records, read
+[the error documentation guidance](docs/dev/retrospectives/README.md).
+
+## Lean
+
+Keep the repository lean: delete rather than migrate, and add no machinery or files unless they replace more than they
+add (owner, December 2, 2026).
+
+## Settings
+
+natemu and natemu-host read no environment variables for settings: every setting is a key in a TOML launch file
+(`--config`), a one-off is `--set KEY=VALUE`, and debug settings are keys `debug.<group>.<key>`, hidden from `--help`
+and listed by `natemu --help-debug` ([configuration](docs/guide/configuration.md); owner, December 2, 2026).
 
 ## Testing
 
@@ -29,8 +37,15 @@ give the details: iterate on narrow runs and keep heavy runs (gate, stress, benc
 test is a case in a family under `tests/`, not a new script; the scripts a family runs live in its folder or
 `tests/lib` ([tests/README.md](tests/README.md)) and refuse to start outside the framework. Do not start VMs outside the
 framework's queue, and do not read test inputs from outside the framework's cache: it builds or downloads them into its cache.
-Older pages under `docs/restructure/` that run `tools/run_suite.py` or scripts under `tools/` are historical records;
-those commands no longer run ([docs/restructure/README.md](docs/restructure/README.md)).
+Retired pages ([docs/retired.md](docs/retired.md)) that run `tools/run_suite.py` or scripts under `tools/` are
+historical records; those commands no longer run.
+
+A case declares natemu's launch in its `family.toml` (`[suite.launch]`, `[suite.cases.<n>.launch]`) and the framework
+renders it as `{launch}`. A script starts natemu only through `testkit.launch` (or `testkit.program_harness` for
+`run-program`) and overrides only run-time values ([A case's launch](docs/dev/testing.md#a-cases-launch)). Plumbing
+scripts share (`launch`, `results`, `program_harness`, `control_client`, `guest_userland`, `boot_timing`) lives in
+`testkit/`; `tests/lib` keeps only shared test logic.
+`testkit/tests/test_layout.py` checks these rules and that no file outside `docs/` names the retired input folder.
 
 ### Every test is self-contained
 
@@ -78,6 +93,15 @@ once a bench case measures them.
 (M1, M2, M4) and any unavoidable term explained in a few words. Mechanism, exact deviation lists, measurement history and tool
 internals go on a page under `docs/`, linked from the README. Done when someone who has never seen the codebase understands
 every README sentence.
+
+## Docs
+
+[docs/README.md](docs/README.md) lists every page: `guide/` for running natemu, `design/` for how it works now (one
+current-state page per subsystem; [design/decisions.md](docs/design/decisions.md) quotes owner rulings verbatim with
+date and attribution), `dev/` for how we build, test and measure, `work/` for work in flight only,
+[roadmap.md](docs/roadmap.md) for direction, and [retired.md](docs/retired.md) for deleted pages, recoverable with
+`git show <commit>:<path>`; a mention of a retired path stays valid while retired.md lists it. natemu's code is the
+evidence: old research pages are retired, not kept.
 
 ## The FEX fork
 

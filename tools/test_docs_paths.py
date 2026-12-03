@@ -20,8 +20,7 @@ IN_FLIGHT = (    # specs and plans of work in flight; they name pages that do no
     'docs/superpowers/specs/2026-12-02-test-framework-cleanup-design.md',
     'docs/superpowers/plans/2026-12-02-test-framework-cleanup.md',
 )
-KEEP_OLD = {     # file -> old paths left for good (keyed folders: a comment is not worth a rebuild or re-lock; AGENTS.md: Task 16)
-    'AGENTS.md': ('docs/implementation.md', 'docs/research/investigations/INV-03-01.md', 'docs/retrospectives/README.md'),
+KEEP_OLD = {     # file -> old paths left for good (keyed folders: a comment is not worth a rebuild or re-lock)
     'tools/reference/crosscheck.py': ('docs/testing.md',),
     'tools/bench/image/scripts/build.sh': ('docs/restructure/el0-sampler-plan.md',),
     'tools/bench/image/scripts/init': ('docs/restructure/el0-sampler-plan.md',),

@@ -303,7 +303,15 @@ print(vm.exit_status, vm.stop_reason)                   # stop_reason: natemu's 
 whole group (SIGTERM, then SIGKILL) when the block ends, and refuses a launch without `engine.compile_cache`. natemu-host
 takes the same file: `[host, '--config', launch, *sets({'engine.fp': 'accurate'}), runtime, 'run-program', ...]`. A
 script never builds a launch from nothing; it only overrides run-time settings on the framework's file and saves the
-result next to it.
+result next to it. The run-program scripts start natemu-host through `testkit.program_harness` (its common options, the
+build, one `run-program` invocation from the case's launch file). No script sets a `NATEMU_*` variable to configure
+natemu or natemu-host: they read none.
+
+What scripts share lives in `testkit/`, not in `tests/lib` (which keeps only test logic and starts no process):
+`launch` and `launchfile` (the launch file and the process), `program_harness`, `results` (the case's `results.json`),
+`control_client` (natemu's control socket), `guest_userland` (the guest benchmarks' initramfs) and `boot_timing` (one
+timed boot). `testkit/tests/test_layout.py` checks that natemu starts only from a launch file and that `tests/lib`
+starts no process.
 
 ## Seeding and locks
 
@@ -641,7 +649,9 @@ runners' port locks, result caches and reference work folder go to the state roo
 framework's state folder, which the scheduler and `tools/vmlock.py` both take.
 
 A script run by hand finds the same input root through `tools/raw_root.py` (the newest `input-root` entry of the cache, or
-`$NATEMU_RAW_ROOT`) and says what to run when the framework has not prepared one; nothing needs a `natemu-raw` folder.
+`$NATEMU_RAW_ROOT`) and says what to run when the framework has not prepared one. Inputs come only from the
+framework's cache: nothing reads a `natemu-raw` folder, and `testkit/tests/test_layout.py` fails when a file outside
+`docs/` names it.
 
 The Linux workload campaigns' images are built the same way: `testkit.inputs.campaign_image(suite)` runs
 `tools/correctness/recipes/<suite>/build.sh` in that container (`remote.sh`'s stages as the user `ubuntu`, so the

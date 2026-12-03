@@ -1,7 +1,7 @@
 # Workflow: plans, reviews, findings
 
-How work on natemu is planned, reviewed and recorded today. Build order and setup are in
-[the implementation plan](../implementation.md); how to run tests is in [testing](testing.md), how to read and repeat
+How work on natemu is planned, reviewed and recorded today. Setup is in the [README](../../README.md), direction in
+[the roadmap](../roadmap.md); how to run tests is in [testing](testing.md), how to read and repeat
 benchmarks in [benchmarks](benchmarks.md). This page replaces the retired research workflow
 (`docs/research/README.md`, in commit `ef308f6d`); only what still applies is kept.
 
@@ -65,8 +65,11 @@ says and put the actionable rule in the page that governs the practice (this pag
 
 `docs/README.md` lists every page. `guide/` is for running natemu, `design/` for how it works now, `dev/` for how we
 build, test and measure (this page, testing, benchmarks, the interpreter and sampler contracts), `work/` for open work,
-`roadmap.md` for direction, `retired.md` for pages that left the repository (recoverable with `git show ef308f6d:<path>`).
-A page lives in one place; other pages link to it. Do not read history for retired pages unless a task names it.
+`roadmap.md` for direction, `retired.md` for pages that left the repository (recoverable with `git show <commit>:<path>`,
+the commit its line names). `design/` has one current-state page per subsystem, and `design/decisions.md` quotes owner
+rulings verbatim with their date and attribution. A page lives in one place; other pages link to it. Old research pages
+are retired, not kept: natemu's code is the evidence. Do not read history for retired pages unless a task names it or a
+reference leads there.
 
 ## What the migration of the tests taught about references
 
