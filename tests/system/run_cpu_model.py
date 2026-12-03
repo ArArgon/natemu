@@ -3,7 +3,7 @@
 against values written from the SDM (tools/models/cpu_profile.json sources.WIN, December 2, 2026), not read from the profile:
 a profile entry changed back would fail here.
 
-    tests/system/run_cpu_model.py --fexc FEXC --out DIR [--blocks 0 1] [--mutate --expect-fail]
+    tests/system/run_cpu_model.py --launch LAUNCH --fexc FEXC --out DIR [--blocks 0 1] [--mutate --expect-fail]
 
 One vCPU at CPL 0 in 64-bit mode runs a small bare-metal program (run_pcid.py's layout and check snippets: every check
 counts in r8, a failed one in r9, the first in r14 (its tag) and r15 (its value's low half); #GP is caught and recorded).
@@ -160,6 +160,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
+    ap.add_argument('--launch', type=pathlib.Path, required=True, help="the case's launch file (the framework's `{launch}`)")
     ap.add_argument('--blocks', type=int, nargs='+', default=[0, 1], help='block size limits (0: the default)')
     ap.add_argument('--mutate', action='store_true', help='the negative control: the oracle must fail')
     ap.add_argument('--expect-fail', action='store_true', help="with --mutate: pass exactly when every run's oracle failed and nothing else did")

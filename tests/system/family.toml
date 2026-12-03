@@ -49,11 +49,11 @@ smoke = true
 # and what no bank leaves absent, against values written from the SDM (tests/system/run_cpu_model.py). `-mutated`: the
 # negative control (the first check expects a wrong value).
 [suite.cases."cpu-model"]
-argv = ["tests/system/run_cpu_model.py", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_cpu_model.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 smoke = true
 
 [suite.cases."cpu-model-mutated"]
-argv = ["tests/system/run_cpu_model.py", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_cpu_model.py", "--mutate", "--expect-fail", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 
 [suite.cases."maskmovq"]
 argv = ["tests/system/run_maskmovq.py", "--no-build", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
