@@ -204,7 +204,8 @@ At startup natemu prints a few `natemu: ...` lines describing how it will run on
 the floating-point mode, which hardware speed-ups it uses, and where it caches translated code.
 
 A launch can also be described in a TOML file (`--config FILE`), which adds several disks and
-read-only disks; see [docs/guide/configuration.md](docs/guide/configuration.md).
+read-only disks; see [docs/guide/configuration.md](docs/guide/configuration.md). natemu reads no environment variables
+for its settings; the settings for tests and measurements are listed by `natemu --help-debug`.
 
 natemu can also give the guest a simple screen (`[display] device = "bochs"` in that file). To see it in a window and
 use the guest's keyboard and mouse, run `natemu-viewer` beside natemu; see [docs/viewer.md](docs/viewer.md). Other

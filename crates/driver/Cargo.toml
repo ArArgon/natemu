@@ -10,6 +10,7 @@ io-test-hooks = ["natemu/io-test-hooks"]
 [dependencies]
 natemu = { path = "../host", features = ["testing"] }
 natemu-abi = { path = "../abi" }
+natemu-launch = { path = "../launch" }
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

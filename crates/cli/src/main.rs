@@ -1,16 +1,15 @@
 //! `natemu`, the boot entry: boots a Linux bzImage on the library's [`natemu::linux::Boot`] with the persistent compile
 //! cache on by default ([`natemu::compile_cache::Config::new`]).
 //!
-//!   natemu [--config FILE] [--set KEY=VALUE]... [--fexc FILE] [--kernel FILE | --uefi FILE[,VARS] | --firmware FILE] [--runtime FILE] [--initrd FILE] [--cmdline TEXT]
-//!       [--ram SIZE] [--vcpus N] [--serial FILE] [--serial-stdin] [--speculation-barriers] [--fp fast|accurate] [--pool[=false]]
-//!       [--check-reuse] [--compile-cache DIR|off] [--compile-cache-mb N] [--perf-log FILE] [--page-currency on|off|check]
-//!       [--writable-on-read on|off] [--fault-around off|8|16|32|64|512] [--rng] [--disk FILE] [--net] [--net-forward [tcp|udp:]HOST_PORT:GUEST_PORT]
-//!       [--net-host-loopback] [--virtio-transport SPEC] [--profile NAME [--profile-us N] [--profile-start run|guest] [--profile-objects=BOOL]]
+//!   natemu [--config FILE] [--set KEY=VALUE]... [--help-debug] [--fexc FILE] [--kernel FILE | --uefi FILE[,VARS] | --firmware FILE]
+//!       [--runtime FILE] [--initrd FILE] [--cmdline TEXT] [--ram SIZE] [--vcpus N] [--serial FILE] [--serial-stdin]
+//!       [--speculation-barriers] [--fp fast|accurate] [--compile-cache DIR|off] [--compile-cache-mb N] [--rng] [--disk FILE]
+//!       [--net] [--net-forward [tcp|udp:]HOST_PORT:GUEST_PORT] [--net-host-loopback] [--virtio-transport SPEC]
 //!
 //! Named arguments (clap; `natemu --help`); the configuration file is described in docs/guide/configuration.md.
 //!
-//! **Layers.** A launch is built lowest first from: the built-in defaults, the `--config FILE`, the deprecated environment
-//! variables, the flags, then `--set KEY=VALUE` (so `--set` wins). `--kernel` and `--fexc` are required unless the file gives
+//! **Layers.** A launch is built lowest first from: the built-in defaults, the `--config FILE`, the flags, then
+//! `--set KEY=VALUE` (so `--set` wins; [`flags::load`], the format is `natemu_launch::config`). `--kernel` and `--fexc` are required unless the file gives
 //! `[boot.kernel] image` and `[engine] fexc`. M2 Part 2: `--firmware FILE` (or `[boot.firmware] image`) boots a firmware image
 //! instead of a kernel, at the top of the 4 GiB space, read-only, the boot processor at its reset vector in the power-on state
 //! (`[boot.firmware] start = "flat32"`: in flat 32-bit protected mode), the others waiting for a start-up IPI; no initrd,
@@ -45,28 +44,24 @@
 //! to standard output. The stop of the vCPU that ended the run is written to standard error, after each vCPU's report
 //! (`natemu::execution`'s diagnostics: guest RIP, mode, CPL, instruction bytes, registers, code identity; none at a power-off,
 //! a reset, a guest panic or a cancel).
-//! SIGINFO (Ctrl-T) prints every vCPU's report while the run goes on (`debug.inspect`, on by default); `debug.watchdog`
+//! SIGINFO (Ctrl-T) prints every vCPU's report while the run goes on (`debug.run.inspect`, on by default); `debug.run.watchdog`
 //! (seconds, default 60) bounds a vCPU's stay in guest code without a host exit (the run ends with its report); a vCPU that
 //! long in the host outside a compile (a blocked serial write, say) is reported once and the run goes on.
 //!
-//! **Environment variables (deprecated).** Ten flags still fall back to a variable: `NATEMU_SERIAL_STDIN`,
-//! `NATEMU_SPECULATION_BARRIERS`, `NATEMU_FP`, `NATEMU_PAGE_CURRENCY`, `NATEMU_WRITABLE_ON_READ`, `NATEMU_POOL`,
-//! `NATEMU_CHECK_REUSE`, `NATEMU_COMPILE_CACHE`, `NATEMU_COMPILE_CACHE_MB` and `NATEMU_PERF_LOG`. They work as before (a flag
-//! wins over its variable; a switch's variable takes 1/0, true/false, yes/no, on/off) but each one used prints once to
-//! standard error `natemu: NAME is deprecated; use [section] field or --set section.field=...`.
+//! **Debug settings.** Switches for tests and measurements are keys only (`[debug.GROUP] KEY` in the file, `--set
+//! debug.GROUP.KEY=VALUE`); `natemu --help-debug` lists them (`natemu_launch::debug`). natemu reads no environment
+//! variable for a setting: one it no longer reads, still set, makes it refuse to start, naming the key that replaced it
+//! (`natemu_launch::removed`).
 //!
 //! `--runtime` defaults to the resident built beside this binary (`<target>/aarch64-unknown-none/<profile>/natemu-runtime`
 //! for `<target>/<profile>/natemu`) when that file exists. `--ram` takes bytes, 0x hex, or a K/M/G suffix (binary units:
 //! 2G = 2048M = 0x80000000). Exits 0 when the guest powered off, 2 at any other stop (a guest panic included, and a guest reset that does not start the machine again; SIGINT or
 //! SIGTERM cancels the run: `Cancelled`; a second one exits 130 at once), 1 on a host error (a failed serial write and a
-//! refused command line included; `--help` exits 0). `--perf-log FILE` turns on the library's timing log (`natemu::perf`).
-//! `--serial-stdin` (off by default) feeds standard input to COM1 (`natemu::linux::serial_stdin`): a terminal in raw mode,
-//! Ctrl-C to the guest, Ctrl-A x cancels the run. `--page-currency`, `--writable-on-read` and `--fault-around` are debug and measurement switches (see their
-//! help). `--pool` (default on; `--pool=false` or `NATEMU_POOL=0` turns it off) is the shared template pool.
-//! `--profile NAME` (a measurement; a resident built with its `profile` feature) rings each vCPU's sample bell every
-//! `--profile-us` microseconds (250) and writes `NAME.samples` and `NAME.objects` (`natemu::sampler`); `--profile-start
-//! guest` waits for the guest's start through its control port (F8H), SIGUSR1 turns sampling off and on;
-//! `--profile-objects=false` writes no answers to `NAME.objects` (what writing them costs).
+//! refused command line included; `--help` and `--help-debug` exit 0). `debug.run.perf_log` turns on the library's timing log
+//! (`natemu::perf`). `--serial-stdin` (off by default) feeds standard input to COM1 (`natemu::linux::serial_stdin`): a
+//! terminal in raw mode, Ctrl-C to the guest, Ctrl-A x cancels the run. `debug.profile.name` (a measurement; a resident
+//! built with its `profile` feature) samples every vCPU into `NAME.samples` and `NAME.objects` (`natemu::sampler`);
+//! SIGUSR1 turns sampling off and on.
 //! `--speculation-barriers` turns on the resident's page-walk barriers (refused without FEAT_SB; with FEAT_CSV3 they
 //! advertise RDCL_NO: `natemu::linux::Boot::speculation_barriers`). Not given, they are on where the host has FEAT_SB and
 //! FEAT_CSV3 and off elsewhere (`natemu::linux::Boot::speculation_barriers_by_default`; owner, December 2);
@@ -79,12 +74,13 @@
 //! a firmware boot ignores it. `machine.ps2` (default on; `--set machine.ps2=false` turns it off) adds the 8042 keyboard
 //! controller with a PS/2 keyboard and mouse (`natemu::ps2`, `natemu::linux::Boot::ps2`); without it port 64H only
 //! takes the reset command FEH. Either way `reboot=k` ends the run with `Power(2)`.
-mod config;
+mod flags;
 mod nvram;
 use clap::{CommandFactory, FromArgMatches};
 use natemu::execution::Stop;
-use natemu::linux::{Transport, Transports};
-use natemu::virtio::{ForwardProtocol, PortForward, SlirpOptions};
+use natemu::virtio::{PortForward, SlirpOptions};
+use natemu_launch::config;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// Largest image or initrd read (the boot protocol's 32-bit sizes).
@@ -94,148 +90,95 @@ const MAX_INPUT: usize = 1 << 32;
 #[derive(clap::Parser)]
 #[command(
     name = "natemu",
-    after_help = "Settings are layered, lowest first: defaults, --config FILE, environment variables (deprecated), flags, --set. \
-    --kernel and --fexc may instead come from the file. Virtio devices use PCI with a --config file and MMIO without one \
-    (--virtio-transport overrides). The ten environment variables NATEMU_SERIAL_STDIN, _SPECULATION_BARRIERS, _FP, \
-    _PAGE_CURRENCY, _WRITABLE_ON_READ, _POOL, _CHECK_REUSE, _COMPILE_CACHE, _COMPILE_CACHE_MB and _PERF_LOG are deprecated: \
-    they still work, and each one used prints a warning to standard error naming the file key to use. \
-    See docs/guide/configuration.md.\n\n\
+    after_help = "Settings are layered, lowest first: defaults, --config FILE, the flags, --set. --kernel and --fexc may \
+    instead come from the file. Virtio devices use PCI with a --config file and MMIO without one (--virtio-transport \
+    overrides). natemu reads no environment variables for settings: it refuses to start when one it no longer reads is \
+    set, naming the key that replaced it. Debug settings: natemu --help-debug. See docs/guide/configuration.md.\n\n\
     A guest reset starts the machine again in a UEFI boot and ends the run otherwise (machine.on_reset). \
     Exit status: 0 the guest powered off, 2 any other stop (a reset that ends the run, a guest panic, a typed stop, \
-    a watchdog, SIGINT/SIGTERM), 1 a host error. A flag wins over its environment variable."
+    a watchdog, SIGINT/SIGTERM), 1 a host error."
 )]
-struct Cli {
-    /// A configuration file (TOML; see docs/guide/configuration.md); its settings are overridden by the environment variables, the flags and `--set`
-    #[arg(long, value_name = "FILE")]
-    config: Option<PathBuf>,
-    /// Override one setting, e.g. `machine.ram=4G` or `disk.root.readonly=true` (repeatable; wins over everything else; a key set twice is an error; a device is addressed by its id and cannot be created)
-    #[arg(long = "set", value_name = "KEY=VALUE", allow_hyphen_values = true)]
-    set: Vec<String>,
-    /// Which flags clap took from the command line and from the environment (filled by [`parse_cli`])
-    #[arg(skip)]
-    given: config::Given,
-    /// The resident runtime ELF [default: the one built beside this binary]
-    #[arg(long, value_name = "FILE")]
-    runtime: Option<PathBuf>,
-    /// The fexc compiler (required unless the --config file has `[engine] fexc`)
-    #[arg(long, value_name = "FILE")]
-    fexc: Option<PathBuf>,
+pub struct Cli {
+    /// Guest RAM: bytes, 0x hex, or a K/M/G suffix [default: 2G]
+    #[arg(long, value_name = "SIZE", value_parser = natemu_launch::config::size, help_heading = "Machine")]
+    ram: Option<u64>,
+    /// Processors [default: 1]
+    #[arg(long, value_name = "N", help_heading = "Machine")]
+    vcpus: Option<usize>,
     /// The Linux bzImage (required unless the --config file has `[boot.kernel] image`, or the boot is through UEFI or a firmware image)
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE", help_heading = "Boot")]
     kernel: Option<PathBuf>,
-    /// Boot a firmware image instead of a kernel: it lies at the top of the 4 GiB space, read-only, and the boot processor
-    /// starts at its reset vector (`[boot.firmware]` in the file; docs/guide/configuration.md)
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["kernel", "initrd", "cmdline"])]
-    firmware: Option<PathBuf>,
     /// Boot through UEFI firmware instead of starting a kernel: an OVMF image in one file (OVMF.fd), or its two parts as
     /// `CODE,VARS` (OVMF_CODE.fd,OVMF_VARS.fd); the firmware then boots from the disks (`[boot.uefi]` in the file;
     /// docs/guide/configuration.md)
-    #[arg(long, value_name = "FILE[,VARS]", value_parser = uefi_files, conflicts_with_all = ["kernel", "initrd", "cmdline", "firmware"])]
+    #[arg(long, value_name = "FILE[,VARS]", value_parser = uefi_files, conflicts_with_all = ["kernel", "initrd", "cmdline", "firmware"], help_heading = "Boot")]
     uefi: Option<(PathBuf, Option<PathBuf>)>,
+    /// Boot a firmware image instead of a kernel: it lies at the top of the 4 GiB space, read-only, and the boot processor
+    /// starts at its reset vector (`[boot.firmware]` in the file; docs/guide/configuration.md)
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["kernel", "initrd", "cmdline"], help_heading = "Boot")]
+    firmware: Option<PathBuf>,
     /// An initrd (initramfs) to load
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE", help_heading = "Boot")]
     initrd: Option<PathBuf>,
     /// The kernel command line
-    #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true, help_heading = "Boot")]
     cmdline: Option<String>,
-    /// Guest RAM: bytes, 0x hex, or a K/M/G suffix [default: 2G]
-    #[arg(long, value_name = "SIZE", value_parser = size)]
-    ram: Option<u64>,
-    /// Processors [default: 1]
-    #[arg(long, value_name = "N")]
-    vcpus: Option<usize>,
-    /// Write COM1's output to FILE [default: standard output]; the name `stdout` here is a file (the file key `output = "stdout"` means standard output)
-    #[arg(long, value_name = "FILE")]
-    serial: Option<PathBuf>,
-    /// Feed standard input to COM1; Ctrl-A x cancels the run
-    #[arg(long, env = "NATEMU_SERIAL_STDIN", value_parser = clap::builder::BoolishValueParser::new())]
-    serial_stdin: bool,
-    /// The resident's page-walk speculation barriers (needs FEAT_SB; default: on where the host has FEAT_SB and FEAT_CSV3)
-    #[arg(long, env = "NATEMU_SPECULATION_BARRIERS", value_parser = clap::builder::BoolishValueParser::new())]
-    speculation_barriers: bool,
-    /// Floating-point mode: fast (the default) or accurate (changes the generated code only on a host without FEAT_AFP)
-    #[arg(long, env = "NATEMU_FP", value_name = "fast|accurate", default_value = "fast", action = clap::ArgAction::Set, value_parser = natemu::execution::parse_fp)]
-    fp: bool,
-    /// Debug: a per-vCPU record of instruction-fetch page walks answers fetch translations (on, the default), none does (off),
-    /// or it answers and the walk is made too, any difference counted (check)
-    #[arg(long, env = "NATEMU_PAGE_CURRENCY", value_name = "on|off|check", default_value = "on", value_parser = parse_page_currency)]
-    page_currency: u64,
-    /// Debug: a demand read maps the page writable when the guest entry is dirty and writable, saving a later fault (on, the
-    /// default), or read-only (off); for A/B measurement
-    #[arg(long, env = "NATEMU_WRITABLE_ON_READ", value_name = "on|off", default_value = "on", action = clap::ArgAction::Set, value_parser = natemu::execution::parse_writable_on_read)]
-    writable_on_read: bool,
-    /// Debug: at a shadow miss, also map the neighbouring pages of the same 2 MiB region that the guest's page table already
-    /// maps as accessed (a window of this many pages, 16 by default), or none (off); for A/B measurement (NATEMU_FAULT_AROUND, read by the
-    /// library, overrides it)
-    #[arg(long, value_name = "off|8|16|32|64|512", default_value = "16", value_parser = natemu::execution::parse_fault_around)]
-    fault_around: u64,
-    /// Expose the virtio entropy device
-    #[arg(long)]
-    rng: bool,
     /// The first disk, writable (id disk0; the image format is detected from its content: raw or qcow2 (an overlay also needs --set disk.disk0.backing=BASE); exclusive use; a guest power-off flushes it to the device). More disks, read-only disks and ids need a --config file
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE", help_heading = "Disks and devices")]
     disk: Option<PathBuf>,
+    /// Expose the virtio entropy device
+    #[arg(long, help_heading = "Disks and devices")]
+    rng: bool,
+    /// How virtio devices attach: `mmio` or `pci` for all, or (experimental) per device, e.g. `disk=pci,net=mmio,rng=mmio`
+    /// (keys disk, net, rng, console; unnamed devices take mmio, or pci with --uefi) [default: pci with a --config file or --uefi, mmio otherwise]
+    #[arg(long, value_name = "SPEC", value_parser = natemu_launch::config::transport_arg, default_value = "mmio", hide_default_value = true, help_heading = "Disks and devices")]
+    virtio_transport: natemu_launch::config::TransportArg,
     /// Expose a virtio network device on user-mode NAT (libslirp; IPv4, DHCP, DNS)
-    #[arg(long)]
+    #[arg(long, help_heading = "Network")]
     net: bool,
     /// Forward host 127.0.0.1:HOST_PORT to guest 10.0.2.15:GUEST_PORT (repeatable; default TCP)
     /// UDP requires --net-host-loopback; host port 53 and repeated UDP guest ports are unsupported
-    #[arg(long, requires = "net", value_name = "[tcp|udp:]HOST_PORT:GUEST_PORT", value_parser = port_forward)]
+    #[arg(long, requires = "net", value_name = "[tcp|udp:]HOST_PORT:GUEST_PORT", value_parser = natemu_launch::config::port_forward, help_heading = "Network")]
     net_forward: Vec<PortForward>,
     /// Allow guest 10.0.2.2:PORT to reach host 127.0.0.1:PORT (broad localhost access; default off)
-    #[arg(long, requires = "net")]
+    #[arg(long, requires = "net", help_heading = "Network")]
     net_host_loopback: bool,
-    /// Debug: the shared template pool (a read-only 274 MiB span of address space, backed as touched): the host publishes admitted
-    /// templates into it and each resident looks in it before asking the host. On by default; `--pool=false` or `NATEMU_POOL=0`
-    /// turns it off (`NATEMU_POOL_LOOKUP=off`: publication only)
-    #[arg(
-        long,
-        env = "NATEMU_POOL",
-        value_parser = clap::builder::BoolishValueParser::new(),
-        default_value_t = true,
-        num_args = 0..=1,
-        require_equals = true,
-        default_missing_value = "true"
-    )]
-    pool: bool,
-    /// Debug: every block the resident copies instead of asking the host (a template of its own, or a pool entry) and every
-    /// answer reused at another RIP is also compiled by the host and must be equal (a mismatch stops the run)
-    #[arg(long, env = "NATEMU_CHECK_REUSE", value_parser = clap::builder::BoolishValueParser::new())]
-    check_reuse: bool,
-    /// How virtio devices attach: `mmio` or `pci` for all, or (experimental) per device, e.g. `disk=pci,net=mmio,rng=mmio`
-    /// (keys disk, net, rng, console; unnamed devices take mmio, or pci with --uefi) [default: pci with a --config file or --uefi, mmio otherwise]
-    #[arg(long, value_name = "SPEC", value_parser = transport_arg, default_value = "mmio", hide_default_value = true)]
-    virtio_transport: TransportArg,
+    /// Write COM1's output to FILE [default: standard output]; the name `stdout` here is a file (the file key `output = "stdout"` means standard output)
+    #[arg(long, value_name = "FILE", help_heading = "Display and console")]
+    serial: Option<PathBuf>,
+    /// Feed standard input to COM1; Ctrl-A x cancels the run
+    #[arg(long, value_parser = clap::builder::BoolishValueParser::new(), help_heading = "Display and console")]
+    serial_stdin: bool,
+    /// The fexc compiler (required unless the --config file has `[engine] fexc`)
+    #[arg(long, value_name = "FILE", help_heading = "Engine")]
+    fexc: Option<PathBuf>,
+    /// The resident runtime ELF [default: the one built beside this binary]
+    #[arg(long, value_name = "FILE", help_heading = "Engine")]
+    runtime: Option<PathBuf>,
+    /// Floating-point mode: fast (the default) or accurate (changes the generated code only on a host without FEAT_AFP)
+    #[arg(long, value_name = "fast|accurate", default_value = "fast", action = clap::ArgAction::Set, value_parser = natemu::execution::parse_fp, help_heading = "Engine")]
+    fp: bool,
+    /// The resident's page-walk speculation barriers (needs FEAT_SB; default: on where the host has FEAT_SB and FEAT_CSV3)
+    #[arg(long, value_parser = clap::builder::BoolishValueParser::new(), help_heading = "Engine")]
+    speculation_barriers: bool,
     /// The persistent compile cache's directory, or off [default: ~/Library/Caches/natemu/fexc]
-    #[arg(long, value_name = "DIR|off", env = "NATEMU_COMPILE_CACHE")]
+    #[arg(long, value_name = "DIR|off", help_heading = "Engine")]
     compile_cache: Option<PathBuf>,
     /// The compile cache's cap in MiB [default: the guest's RAM, at most a tenth of its volume's free space, at least 1 GiB]
-    #[arg(long, value_name = "N", env = "NATEMU_COMPILE_CACHE_MB")]
+    #[arg(long, value_name = "N", help_heading = "Engine")]
     compile_cache_mb: Option<u64>,
-    /// Write the timing log (natemu::perf) to FILE
-    #[arg(long, value_name = "FILE", env = "NATEMU_PERF_LOG")]
-    perf_log: Option<PathBuf>,
-    /// Measurement: sample where every vCPU is, into NAME.samples and NAME.objects (needs a resident built with its
-    /// `profile` feature; docs/restructure/el0-sampler-plan.md). SIGUSR1 turns sampling off and on again
-    #[arg(long, value_name = "NAME")]
-    profile: Option<PathBuf>,
-    /// The sampler's interval in microseconds [default: 250]
-    #[arg(long, value_name = "N")]
-    profile_us: Option<u64>,
-    /// When sampling starts: `run` (the run's start) or `guest` (the guest's first start through port F8H)
-    #[arg(long, value_name = "run|guest", value_parser = profile_start, action = clap::ArgAction::Set, default_value = "run", hide_default_value = true)]
-    profile_start: bool,
-    /// Whether every answer served is written to NAME.objects (on by default; `--profile-objects=false`: the header only,
-    /// to measure what writing it costs)
-    #[arg(
-        long,
-        value_parser = clap::builder::BoolishValueParser::new(),
-        default_value_t = true,
-        num_args = 0..=1,
-        require_equals = true,
-        default_missing_value = "true"
-    )]
-    profile_objects: bool,
+    /// A configuration file (TOML; see docs/guide/configuration.md); its settings are overridden by the flags and `--set`
+    #[arg(long, value_name = "FILE", help_heading = "Control")]
+    config: Option<PathBuf>,
+    /// Override one setting, e.g. `machine.ram=4G`, `disk.root.readonly=true` or `debug.pcid.slots=2` (repeatable; wins over everything else; a key set twice is an error; a device is addressed by its id and cannot be created)
+    #[arg(long = "set", value_name = "KEY=VALUE", allow_hyphen_values = true, help_heading = "Control")]
+    set: Vec<String>,
+    /// List the debug settings (keys for tests and measurements) and exit
+    #[arg(long, help_heading = "Control")]
+    help_debug: bool,
+    /// Which flags clap took from the command line (filled by [`parse_cli`])
+    #[arg(skip)]
+    given: BTreeSet<String>,
 }
 
 /// `--uefi`: `FILE` (the whole firmware) or `CODE,VARS` (its two parts); a path with a comma goes in a `--config` file.
@@ -432,56 +375,20 @@ impl std::io::Read for PumpReader {
     }
 }
 
-/// `--profile-start`: whether sampling waits for the guest (`guest`) or starts with the run (`run`).
-fn profile_start(text: &str) -> Result<bool, String> {
-    match text {
-        "run" => Ok(false),
-        "guest" => Ok(true),
-        _ => Err(format!("{text:?}: run or guest")),
-    }
-}
-
-/// Parses the command line, recording which flags came from it and which from an environment variable.
+/// Parses the command line, recording which flags came from it.
 fn parse_cli<I, T>(args: I) -> Result<Cli, clap::Error>
 where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
-    use clap::parser::ValueSource;
     let matches = Cli::command().try_get_matches_from(args)?;
     let mut cli = Cli::from_arg_matches(&matches)?;
     for id in matches.ids() {
-        let id = id.as_str();
-        match matches.value_source(id) {
-            Some(ValueSource::CommandLine) => cli.given.cmd.insert(id.to_string()),
-            Some(ValueSource::EnvVariable) => cli.given.env.insert(id.to_string()),
-            _ => false,
-        };
+        if matches.value_source(id.as_str()) == Some(clap::parser::ValueSource::CommandLine) {
+            cli.given.insert(id.as_str().to_string());
+        }
     }
     Ok(cli)
-}
-
-fn port_forward(text: &str) -> Result<PortForward, String> {
-    let bad =
-        || format!("bad forward {text:?}: [tcp|udp:]HOST_PORT:GUEST_PORT, decimal ports 1–65535");
-    let fields: Vec<_> = text.split(':').collect();
-    let (protocol, host, guest) = match fields.as_slice() {
-        [host, guest] => (ForwardProtocol::Tcp, *host, *guest),
-        ["tcp", host, guest] => (ForwardProtocol::Tcp, *host, *guest),
-        ["udp", host, guest] => (ForwardProtocol::Udp, *host, *guest),
-        _ => return Err(bad()),
-    };
-    let port = |digits: &str| {
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(bad());
-        }
-        digits.parse().map_err(|_| bad())
-    };
-    Ok(PortForward {
-        protocol,
-        host_port: port(host)?,
-        guest_port: port(guest)?,
-    })
 }
 
 fn network_summary(enabled: bool, options: &SlirpOptions) -> String {
@@ -514,77 +421,6 @@ fn report_prepared<T>(
         .write_all(summary.as_bytes())
         .map_err(|e| format!("network summary: {e}"))?;
     Ok(prepared)
-}
-
-/// `--page-currency`: on, off or check (the library also knows `check-halt`, a test mode that stops the run at a difference).
-fn parse_page_currency(text: &str) -> Result<u64, String> {
-    if text == "check-halt" {
-        return Err("--page-currency check-halt: on, off or check".into());
-    }
-    natemu::execution::parse_page_currency(text)
-}
-
-/// Bytes, 0x hex, or decimal with a K/M/G (binary) suffix.
-fn size(text: &str) -> Result<u64, String> {
-    let bad = || format!("bad size {text}: bytes, 0x hex, or a K/M/G suffix");
-    let (digits, shift) = match text.as_bytes().last() {
-        Some(b'K' | b'k') => (&text[..text.len() - 1], 10),
-        Some(b'M' | b'm') => (&text[..text.len() - 1], 20),
-        Some(b'G' | b'g') => (&text[..text.len() - 1], 30),
-        _ => (text, 0),
-    };
-    let n = match digits.strip_prefix("0x") {
-        Some(h) => u64::from_str_radix(h, 16),
-        None => digits.parse(),
-    }
-    .map_err(|_| bad())?;
-    n.checked_mul(1 << shift).ok_or_else(bad)
-}
-
-/// A transport spec and which kinds it names (disk, nic, rng, console): all of them for `mmio` or `pci`, the keys given
-/// for `key=value,...`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TransportArg {
-    pub transports: Transports,
-    pub named: [bool; 4],
-}
-fn transport_arg(text: &str) -> Result<TransportArg, String> {
-    let transports = transports(text)?;
-    let named = ["disk=", "net=", "rng=", "console="]
-        .map(|key| !text.contains('=') || text.split(',').any(|part| part.starts_with(key)));
-    Ok(TransportArg { transports, named })
-}
-
-/// `mmio`, `pci`, or `key=value,...` with keys disk, net, rng, console and values mmio or pci (unnamed keys: mmio).
-fn transports(text: &str) -> Result<Transports, String> {
-    let value = |v: &str| match v {
-        "mmio" => Ok(Transport::Mmio),
-        "pci" => Ok(Transport::Pci),
-        _ => Err(format!("bad transport {v:?}: mmio or pci")),
-    };
-    if !text.contains('=') {
-        return value(text).map(Transports::all);
-    }
-    let mut t = Transports::default();
-    let mut seen = Vec::new();
-    for part in text.split(',') {
-        let (key, v) = part
-            .split_once('=')
-            .ok_or_else(|| format!("bad transport {part:?}: expected key=value"))?;
-        let slot = match key {
-            "disk" => &mut t.disk,
-            "net" => &mut t.net,
-            "rng" => &mut t.rng,
-            "console" => &mut t.console,
-            _ => return Err(format!("unknown device {key:?}: disk, net, rng or console")),
-        };
-        if seen.contains(&key) {
-            return Err(format!("device {key:?} named twice"));
-        }
-        seen.push(key);
-        *slot = value(v)?;
-    }
-    Ok(t)
 }
 
 /// Warnings from the PCI layer (`log` calls), a guest can provoke them: 16 lines, then one notice.
@@ -665,13 +501,10 @@ fn starts_again(stop: &Stop, restarts: bool, asked: bool) -> Result<bool, Stop> 
 /// Runs the machine to its end: one run, or, where a guest reset starts it again (`machine.on_reset`,
 /// [`config::Config::restarts`]), one run after another until a run ends another way.
 fn boot(cli: Cli) -> natemu::Result<Stop> {
-    for warning in config::deprecations(&cli) {
-        eprintln!("{warning}");
-    }
-    let cfg = config::load(&cli)?;
+    let cfg = flags::load(&cli)?;
     cfg.net_options().validate()?;
     // Performance phase (perf plan §2): the library's timing log (`natemu::perf`), off unless set.
-    if let Some(path) = &cfg.perf_log {
+    if let Some(path) = &cfg.debug.run.perf_log {
         natemu::perf::enable(path)?;
         natemu::perf::mark("main");
     }
@@ -680,12 +513,12 @@ fn boot(cli: Cli) -> natemu::Result<Stop> {
         .clone()
         .or_else(built_runtime)
         .ok_or("--runtime FILE: no resident built beside this binary")?;
-    let fexc = cfg.fexc.as_ref().unwrap(); // `config::validate` checked
+    let fexc = cfg.fexc.as_ref().unwrap(); // `config::validate_boot` checked
     for (what, path) in [("--runtime", &runtime), ("--fexc", fexc)] {
         std::fs::metadata(path).map_err(|e| format!("{what} {}: {e}", path.display()))?;
     }
     let read = |path: &Path| natemu::memory::read_input(&path.to_string_lossy(), MAX_INPUT);
-    // A kernel, UEFI firmware, or (M2 Part 2) a firmware image: `config::validate` checked there is exactly one.
+    // A kernel, UEFI firmware, or (M2 Part 2) a firmware image: `config::validate_boot` checked there is exactly one.
     let kernel = cfg.kernel.as_deref().map(read).transpose()?.unwrap_or_default();
     let firmware = match cfg.uefi() {
         Some(files) => Some(uefi_image(files, read_firmware)?),
@@ -761,11 +594,11 @@ fn run(launch: &mut Launch, starts: u32) -> natemu::Result<Stop> {
     // SIGINT/SIGTERM cancel the run (a second one exits at once).
     prepared.canceller().on_signals();
     // EL0 sampler: SIGUSR1 toggles sampling while the VM runs.
-    if cfg.profile.is_some() {
+    if cfg.debug.profile.name.is_some() {
         natemu::sampler::on_signal();
     }
     // M2 task D: SIGINFO (Ctrl-T) prints every vCPU's state and the run goes on; `debug.inspect = false` turns it off.
-    if cfg.inspect {
+    if cfg.debug.run.inspect {
         natemu::execution::inspect_on_signal();
     }
     if cfg.serial_stdin {
@@ -858,6 +691,17 @@ fn main() {
             std::process::exit(1); // a refused command line is a host error, not a stop (2)
         }
     };
+    if cli.help_debug {
+        print!("{}", natemu_launch::debug::help_text());
+        std::process::exit(0);
+    }
+    // A variable natemu no longer reads, still set by a shell or a parent: refused before anything else, naming its key.
+    if let Err(refused) = natemu_launch::removed::refuse_removed(std::env::vars_os()) {
+        for line in refused.lines() {
+            eprintln!("natemu: {line}");
+        }
+        std::process::exit(1);
+    }
     static LOG: PciLog = PciLog(std::sync::atomic::AtomicUsize::new(0));
     let _ = log::set_logger(&LOG).map(|()| log::set_max_level(log::LevelFilter::Warn));
     match boot(cli) {
@@ -964,8 +808,8 @@ mod tests {
         );
         options.host_loopback = true;
         options.forwards = vec![
-            super::port_forward("2222:22").unwrap(),
-            super::port_forward("udp:19000:9000").unwrap(),
+            super::config::port_forward("2222:22").unwrap(),
+            super::config::port_forward("udp:19000:9000").unwrap(),
         ];
         assert_eq!(
             super::network_summary(true, &options),
@@ -1009,9 +853,9 @@ mod tests {
             assert_eq!(
                 forward.protocol,
                 if rule.starts_with("udp:") {
-                    super::ForwardProtocol::Udp
+                    natemu::virtio::ForwardProtocol::Udp
                 } else {
-                    super::ForwardProtocol::Tcp
+                    natemu::virtio::ForwardProtocol::Tcp
                 }
             );
             let (host, guest) = if rule == "2222:22" {
@@ -1041,7 +885,7 @@ mod tests {
                 .iter()
                 .map(|f| f.protocol)
                 .collect::<Vec<_>>(),
-            vec![super::ForwardProtocol::Tcp, super::ForwardProtocol::Udp]
+            vec![natemu::virtio::ForwardProtocol::Tcp, natemu::virtio::ForwardProtocol::Udp]
         );
         for extra in [
             vec!["--net-host-loopback"],
@@ -1077,55 +921,40 @@ mod tests {
         }
     }
 
-    /// `--check-reuse` and `NATEMU_CHECK_REUSE` (a flag wins, a switch's variable takes 1/0, true/false, on/off) reach
-    /// `Boot::debug` `translation.check_reuse`'s switch; off by default.
+    /// The debug flags are gone: each is an unknown argument (its setting is a key, `natemu --help-debug`).
     #[test]
-    fn check_reuse_option() {
-        let _env = CLI_ENV.lock().unwrap();
+    fn removed_debug_flags_are_refused() {
         let base = ["natemu", "--fexc", "f", "--kernel", "k"];
-        let parse = |extra: &[&str]| {
-            super::parse_cli(base.iter().chain(extra))
-                .unwrap()
-                .check_reuse
-        };
-        assert!(!parse(&[]));
-        assert!(parse(&["--check-reuse"]));
-        assert!(!parse(&["--pool"]));
-        // The pool: on by default, `--pool` on, `--pool=false` off, `NATEMU_POOL` 1/0 either way (a flag wins).
-        let pool = |extra: &[&str]| super::parse_cli(base.iter().chain(extra)).unwrap().pool;
-        assert!(
-            pool(&[]) && pool(&["--pool"]) && pool(&["--pool=true"]) && !pool(&["--pool=false"])
-        );
-        assert!(super::parse_cli(base.iter().chain(&["--pool", "false"])).is_err());
-        // The variable, set for this test only (CLI_ENV excludes other CLI parsing tests).
-        for (value, want) in [
-            ("1", true),
-            ("true", true),
-            ("on", true),
-            ("0", false),
-            ("off", false),
+        for flag in [
+            "--page-currency=on",
+            "--writable-on-read=on",
+            "--fault-around=16",
+            "--pool",
+            "--check-reuse",
+            "--perf-log=p",
+            "--profile=p",
+            "--profile-us=1",
+            "--profile-start=run",
+            "--profile-objects",
         ] {
-            // SAFETY: this is the only test touching the process environment, and it runs no threads of its own.
-            unsafe { std::env::set_var("NATEMU_CHECK_REUSE", value) };
-            assert_eq!(parse(&[]), want, "{value}");
+            let e = super::parse_cli(base.iter().copied().chain([flag])).err().unwrap_or_else(|| panic!("{flag}"));
+            assert_eq!(e.kind(), clap::error::ErrorKind::UnknownArgument, "{flag}");
         }
-        unsafe { std::env::set_var("NATEMU_CHECK_REUSE", "sometimes") };
-        assert!(super::parse_cli(base).is_err());
-        unsafe { std::env::remove_var("NATEMU_CHECK_REUSE") };
-        for (value, want) in [
-            ("0", false),
-            ("off", false),
-            ("false", false),
-            ("1", true),
-            ("on", true),
-        ] {
-            // SAFETY: as above.
-            unsafe { std::env::set_var("NATEMU_POOL", value) };
-            assert_eq!(pool(&[]), want, "NATEMU_POOL={value}");
-            assert!(pool(&["--pool"]), "a flag wins over NATEMU_POOL={value}");
-            assert!(!pool(&["--pool=false"]));
+    }
+
+    /// `--help`: the user flags under seven headings in order, `--help-debug` among them, no debug setting.
+    #[test]
+    fn help_groups_user_flags_under_headings() {
+        use clap::CommandFactory;
+        let help = super::Cli::command().render_long_help().to_string();
+        let at = |heading: &str| help.find(&format!("\n{heading}:\n")).unwrap_or_else(|| panic!("{heading}: {help}"));
+        let headings =
+            ["Machine", "Boot", "Disks and devices", "Network", "Display and console", "Engine", "Control"].map(at);
+        assert!(headings.windows(2).all(|w| w[0] < w[1]), "{help}");
+        assert!(help.contains("--help-debug") && help.contains("--config") && help.contains("--set"));
+        for gone in ["--page-currency", "--pool", "--perf-log", "--profile", "--check-reuse", "NATEMU_"] {
+            assert!(!help.contains(gone), "{gone}");
         }
-        unsafe { std::env::remove_var("NATEMU_POOL") };
     }
     /// A firmware volume at a file's start: the zero vector, the file-system GUID, the volume's length, the signature.
     fn volume(guid: [u8; 16], fill: u8, pages: usize) -> Vec<u8> {
@@ -1309,7 +1138,7 @@ mod tests {
         let _env = CLI_ENV.lock().unwrap_or_else(|e| e.into_inner());
         let launch = |args: &[&str]| {
             let cli = super::parse_cli(["natemu", "--fexc", "f"].iter().chain(args)).unwrap();
-            let cfg = super::config::load(&cli).unwrap();
+            let cfg = super::flags::load(&cli).unwrap();
             super::Launch {
                 restarts: cfg.restarts() == Ok(true),
                 cfg,
@@ -1338,18 +1167,18 @@ mod tests {
     /// A transport spec names the kinds it gives: all of them for one word.
     #[test]
     fn transport_arg_names_its_kinds() {
-        let named = |s| super::transport_arg(s).unwrap().named;
+        let named = |s| super::config::transport_arg(s).unwrap().named;
         assert_eq!(named("mmio"), [true; 4]);
         assert_eq!(named("pci"), [true; 4]);
         assert_eq!(named("disk=pci"), [true, false, false, false]);
         assert_eq!(named("console=mmio,net=pci"), [false, true, false, true]);
-        assert!(super::transport_arg("disk=usb").is_err());
+        assert!(super::config::transport_arg("disk=usb").is_err());
     }
 
     #[test]
     fn transport_spec() {
         use natemu::linux::{Transport::*, Transports};
-        let t = |s| super::transports(s);
+        let t = |s| super::config::transports(s);
         assert_eq!(t("mmio"), Ok(Transports::all(Mmio)));
         assert_eq!(t("pci"), Ok(Transports::all(Pci)));
         assert_eq!(
@@ -1390,10 +1219,10 @@ mod tests {
             ("4096", 4096),
             ("64k", 64 << 10),
         ] {
-            assert_eq!(super::size(text), Ok(bytes), "{text}");
+            assert_eq!(super::config::size(text), Ok(bytes), "{text}");
         }
         for text in ["", "G", "2T", "0x", "-1", "99999999999G"] {
-            assert!(super::size(text).is_err(), "{text}");
+            assert!(super::config::size(text).is_err(), "{text}");
         }
     }
 }

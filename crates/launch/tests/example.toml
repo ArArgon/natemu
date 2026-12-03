@@ -47,10 +47,3 @@ host_loopback = false
 
 [[rng]]
 id = "rng0"
-
-[debug]                      # experiment switches; the defaults are right for normal use
-pool = true
-check_reuse = false
-page_currency = "on"         # on, off or check
-writable_on_read = true
-perf_log = "perf.log"

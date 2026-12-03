@@ -4,8 +4,7 @@ A launch can be described in a TOML file and started with `natemu --config FILE`
 same settings as the command-line flags, plus a device list (several disks, read-only disks) that
 the flags cannot express. Flags still work alone, exactly as before.
 
-Settings are layered, lowest first: built-in defaults, the file, the deprecated environment
-variables, the flags, then `--set KEY=VALUE`. A later layer overrides an earlier one. Paths in the
+Settings are layered, lowest first: built-in defaults, the file, the flags, then `--set KEY=VALUE`. A later layer overrides an earlier one. Paths in the
 file are relative to the file's folder; paths in flags and `--set` are relative to the working
 directory. `--fexc` is only required when the file does not give `[engine] fexc`, and `--kernel` only when
 the file gives no `[boot.kernel] image` and the boot is not through UEFI (`--uefi` or `[boot.uefi]`) or a firmware
@@ -13,7 +12,7 @@ image (`--firmware` or `[boot.firmware]`).
 
 ## An annotated example
 
-This is `crates/cli/tests/example.toml`, which the tests parse, so it stays valid.
+This is `crates/launch/tests/example.toml`, which the tests parse, so it stays valid.
 
 ```toml
 # debian.toml: a direct-boot Debian launch. Relative paths mean this file's folder.
@@ -65,15 +64,6 @@ host_loopback = false
 
 [[rng]]
 id = "rng0"
-
-[debug]                      # experiment switches; the defaults are right for normal use
-pool = true
-check_reuse = false
-page_currency = "on"         # on, off or check
-writable_on_read = true
-perf_log = "perf.log"
-inspect = true               # SIGINFO (Ctrl-T) prints each vCPU's state; the run goes on
-watchdog = 60                # seconds; a guest hang ends the run with the vCPU's report
 ```
 
 ## Sections and defaults
@@ -122,39 +112,8 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | `[display]` | `device` | `"none"` | `"bochs"` gives the guest a display (see below) |
 | | `vram_mib` | `32` | The display's video memory in MiB: 4, 8, 16, 32 or 64 |
 | | `width`, `height` | `1024`, `768` | The picture size the display tells the guest it prefers |
-| `[debug]` | `pool` | `true` | Shared template pool |
-| | `check_reuse` | `false` | Verify every reused block (a mismatch stops the run) |
-| | `page_currency` | `"on"` | `on`, `off` or `check` |
-| | `writable_on_read` | `true` | Map a page writable on a demand read of a dirty entry |
-| | `fault_around` | `"16"` | A string. At a shadow miss, also map the neighbouring pages (a window of this many pages) that the guest's page table already maps as accessed: `off`, 8, 16, 32, 64 or 512 (`NATEMU_FAULT_AROUND` overrides it; [the fault-around plan](../restructure/fault-around-plan.md)) |
-| | `inline_gather` | `true` | Run the AVX2 gathers inside translated code; `false` keeps every gather in natemu's resident, element by element, as a single-instruction step does (`NATEMU_INLINE_GATHER=on\|off` overrides it; [the gather plan](../restructure/gather-fast-path-plan.md)) |
-| | `perf_log` | none | Write the timing log to a file |
-| | `debugcon` | none | Debugging aid: a debug console at I/O port 402H, as QEMU's `isa-debugcon`; every byte the guest writes there is appended to this file (OVMF's DEBUG builds write their log there). Each byte is a trip out of the guest, so leave it off when timing |
-| | `inspect` | `true` | SIGINFO (Ctrl-T in a terminal, `kill -INFO`) prints every vCPU's state and the run goes on |
-| | `watchdog` | `60` | Seconds a vCPU may run guest code without a host exit before the run ends with its report; a vCPU waiting that long in the host (outside a compile) is reported once and the run goes on |
-| | `pci_testdev` | `false` | Test option: a PCI test device for guest test programs (see below) |
-| | `mapped_testdev` | `false` | Test option: a PCI test device whose memory the guest reads and writes directly (see below) |
-| | `profile` | none | Measurement: sample where every vCPU is into `NAME.samples` and `NAME.objects` (`--profile NAME`; needs a resident built with its `profile` feature, [the sampler plan](../restructure/el0-sampler-plan.md)); SIGUSR1 turns sampling off and on |
-| | `profile_us` | `250` | The sampler's interval in microseconds (`--profile-us`) |
-| | `profile_start` | `"run"` | `run`: sample from the start; `guest`: from the guest's first start through port F8H (`--profile-start`) |
-| | `profile_objects` | `true` | Write every answer served to `NAME.objects`; `false`: its header only, to measure what writing it costs (`--profile-objects`) |
 
-The `[debug]` keys are experiment and measurement switches; leave them alone for normal use.
-
-`pci_testdev = true` is a test option, for programs that test how a guest handles PCI devices (such as
-kvm-unit-tests' `pci-testdev` test). It adds QEMU's PCI test device (`pci-testdev`, vendor 1B36H, device 0005H) as
-two functions, 0 and 1, of the lowest PCI slot no other device uses. Each has a memory and an I/O region with a small
-table of tests; function 1 also has a 64 KiB memory region in which every 4-byte word reads as its own offset. The
-guest gets a PCI bus for it even when every other device is on `mmio`, and the bus then also passes the I/O ports
-C000H-FFFFH to its devices. The launch fails when all 31 slots are taken. The register layout is described in
-`crates/host/src/pci/testdev.rs`.
-
-`mapped_testdev = true` is a test option too. It adds natemu's own test device (vendor 1B36H, device 0005H, subsystem
-0100H) as function 0 of the lowest PCI slot still free. Its first memory region, 2 MiB, is memory held by natemu that
-the guest reads and writes at full speed, wherever the guest places it; its second, 4 KiB, has two registers: one reads
-the sum of the first region's contents and one fills it with a pattern. When it is on, natemu prints one more line to
-standard error before the stop line, `natemu: mapped {...}`, with how often the guest moved the region and how the
-processors followed. The register layout is described in `crates/host/src/pci/mapped_testdev.rs`.
+Debug settings (tests and measurements only; the defaults are right for normal use): run `natemu --help-debug`.
 
 `[boot]` must name exactly one boot method: `[boot.kernel]`, `[boot.uefi]` or `[boot.firmware]`.
 
@@ -224,7 +183,7 @@ Not supported:
   Secure Boot. natemu cannot tell such an image from its file (the parts that differ are compressed inside it), so it
   is not refused: it stops early in its start-up and loops there, with nothing on the screen or COM1, and after a
   minute natemu ends the run with its report of a stuck guest (`natemu: Watchdog ...`, exit status 2). With
-  `debug.debugcon` set, the log of such a build ends with `no TSEG (SMRAM) on host bridge ... only ... (Q35) is
+  `debug.io.debugcon` set, the log of such a build ends with `no TSEG (SMRAM) on host bridge ... only ... (Q35) is
   supported` (seen with QEMU 11.1.2's `edk2-x86_64-secure-code.fd` on an M2 Max; an experiment, not a test case).
 - Builds for another machine than QEMU's `pc` (i440FX) or for 32-bit processors: `OvmfPkgIa32`, the `microvm` and
   cloud-hypervisor builds, and firmware for other architectures.
@@ -280,12 +239,12 @@ does not look for virtio-mmio devices; a UEFI boot's transport default is `pci`,
 refused, the message naming `machine.transport = "pci"`); COM1; the PS/2 keyboard and the pvpanic device
 (`machine.ps2`, `machine.pvpanic`); natemu's SMBIOS tables (`machine.smbios`), which the firmware passes on with its
 own BIOS entry; the display when `[display] device = "bochs"` is set; and the debug console and the test functions of
-`[debug]`. `machine.mailbox` does nothing here: the firmware starts the other processors itself. On the PCI bus the
+the debug settings. `machine.mailbox` does nothing here: the firmware starts the other processors itself. On the PCI bus the
 network device is in slot 2, the entropy device in slot 3 and the first disk in slot 4, and the firmware places the
 devices' memory from C0000000H when the machine has more than 2 GiB of RAM below 4 GiB and from 80000000H
 otherwise, up to FC000000H. The firmware writes its boot manager and the EFI shell on both the display and
 COM1 and takes keys from the keyboard (through the [control API](control-api.md)) and from COM1. A debug build
-writes its log to the debug console (`debug.debugcon = "FILE"`).
+writes its log to the debug console (`--set debug.io.debugcon=FILE`).
 
 **Resets.** A guest reset (the firmware's own while it starts, `reset` in the EFI shell, `reboot` in a guest, an
 installer's last step) starts the machine again: see [When the guest resets](#when-the-guest-resets).
@@ -315,8 +274,8 @@ boot has no bootloader to come back to, and scripts that boot a kernel use the g
 `on_reset = "restart"` there loads the same kernel, initrd and command line again.
 
 Three things make a reset end the run even in a UEFI boot, with a line saying why: a snapshot disk (its changes
-exist only for one run of the machine, so a restart would lose them without a word), a profile (`--profile`) and a
-timing log (`--perf-log`), whose files one run writes. `on_reset = "restart"` together with one of them is refused at
+exist only for one run of the machine, so a restart would lose them without a word), a profile (`debug.profile.name`) and a
+timing log (`debug.run.perf_log`), whose files one run writes. `on_reset = "restart"` together with one of them is refused at
 launch. A reset that comes again and again (firmware that cannot start and resets) restarts again and again: end it
 with Ctrl-C, or Ctrl-A x at the serial console.
 
@@ -398,7 +357,7 @@ output = "guest-console.log"
 
 `[display] device = "bochs"` gives the guest a display: the device QEMU calls `bochs-display` (vendor 1234H, device
 1111H), which Linux's `bochs` driver runs. It is a PCI device, at the lowest PCI slot no other device uses (after the
-`[debug]` test devices), so the guest gets a PCI bus for it even when every other device is on `mmio`; turning it on
+test devices of the debug settings), so the guest gets a PCI bus for it even when every other device is on `mmio`; turning it on
 moves no other device. The guest draws into the display's video memory directly, at full speed. `natemu-viewer` shows
 the picture in a window and passes the keyboard and mouse to the guest ([the viewer](viewer.md)); it and other
 programs reach the display through the [control API](control-api.md#snapshot) (`[control] socket`), which can also
@@ -447,15 +406,13 @@ both) is an error. `--disk`, `--net` and `--rng` are refused when the file lists
 kind. `--set machine.transport` takes both `nic=` and the old `net=`. `--set machine.pvpanic=false`,
 `--set machine.smbios=false` and `--set machine.ps2=false` turn those devices off (the benchmarks run with all three off).
 
-## Deprecated environment variables
+## Environment variables
 
-Ten flags can still be set from the environment: `NATEMU_SERIAL_STDIN`, `NATEMU_SPECULATION_BARRIERS`,
-`NATEMU_FP`, `NATEMU_PAGE_CURRENCY`, `NATEMU_WRITABLE_ON_READ`, `NATEMU_POOL`, `NATEMU_CHECK_REUSE`,
-`NATEMU_COMPILE_CACHE`, `NATEMU_COMPILE_CACHE_MB` and `NATEMU_PERF_LOG`. They sit above the file and
-below the flags. Each one used prints once to standard error, for example:
+natemu reads no environment variable for a setting. One it used to read, still set by a shell or a parent process,
+makes it refuse to start (exit status 1), naming the key that replaced it, for example:
 
 ```
-natemu: NATEMU_FP is deprecated; use [engine] fp or --set engine.fp=...
+natemu: NATEMU_FP is no longer read: use --set engine.fp=... or [engine] fp in the launch file
 ```
 
 ## Errors you can see

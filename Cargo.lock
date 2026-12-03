@@ -610,9 +610,7 @@ dependencies = [
  "clap",
  "log",
  "natemu",
- "serde",
- "serde_path_to_error",
- "toml",
+ "natemu-launch",
 ]
 
 [[package]]
@@ -622,8 +620,21 @@ dependencies = [
  "clap",
  "natemu",
  "natemu-abi",
+ "natemu-launch",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "natemu-launch"
+version = "0.1.0"
+dependencies = [
+ "natemu",
+ "natemu-abi",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "toml",
 ]
 
 [[package]]

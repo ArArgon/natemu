@@ -1,7 +1,16 @@
-use super::*;
-use crate::{CLI_ENV, parse_cli};
+//! natemu's command lines over the launch format: the flags, the file and `--set` together (`natemu_launch::config` has the
+//! format's own tests).
+use super::load;
+use crate::{CLI_ENV, Cli, parse_cli};
 use natemu::linux::Transport::{Mmio, Pci};
+use natemu::linux::{Boot, ConsoleBackend, Transports};
+use natemu::virtio::SlirpOptions;
+use natemu_launch::config::*;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+type Res<T> = Result<T, String>;
 
 fn lock() -> std::sync::MutexGuard<'static, ()> {
     CLI_ENV.lock().unwrap_or_else(|e| e.into_inner())
@@ -116,7 +125,8 @@ fn fields(
     }
 }
 /// The expectation: the field mapping of `boot()` in crates/cli/src/main.rs at commit 33a99fb8, copied statement for
-/// statement (the same `Boot::new` and the old defaults) onto the clap struct, which still has the old flag fields.
+/// statement (the same `Boot::new` and the old defaults) onto the clap struct, which still has the old user flags (the
+/// debug flags are keys now: their values are the defaults here).
 fn legacy(cli: &Cli) -> Fields {
     let net_options = SlirpOptions {
         forwards: cli.net_forward.clone(),
@@ -132,9 +142,6 @@ fn legacy(cli: &Cli) -> Fields {
     // Not given: the host's default since December 2 (on with FEAT_SB and FEAT_CSV3), not the old `false`.
     boot.speculation_barriers = cli.speculation_barriers || natemu::linux::Boot::speculation_barriers_by_default();
     boot.accurate_fp = cli.fp;
-    let debug = std::sync::Arc::make_mut(&mut boot.debug);
-    debug.translation.page_currency = natemu::debug::PageCurrency::from_word(cli.page_currency).unwrap();
-    debug.memory.writable_on_read = cli.writable_on_read;
     boot.rng = cli.rng;
     boot.disks = cli
         .disk
@@ -150,9 +157,6 @@ fn legacy(cli: &Cli) -> Fields {
         .collect();
     boot.net = cli.net;
     boot.net_options = net_options;
-    let debug = std::sync::Arc::make_mut(&mut boot.debug);
-    debug.pool.enabled = cli.pool;
-    debug.translation.check_reuse = cli.check_reuse;
     boot.transports = cli.virtio_transport.transports;
     boot.initrd = cli.initrd.as_ref().map(|_| vec![8]);
     boot.cmdline = cli.cmdline.clone().unwrap_or_default();
@@ -160,7 +164,7 @@ fn legacy(cli: &Cli) -> Fields {
     boot.vcpus = cli.vcpus.unwrap_or(boot.vcpus);
     fields(
         &boot,
-        cli.perf_log.clone(),
+        None,
         cli.serial.clone(),
         cli.serial_stdin,
     )
@@ -176,7 +180,7 @@ fn new_way(cli: &Cli) -> Fields {
     .unwrap();
     fields(
         &boot,
-        cfg.perf_log.clone(),
+        cfg.debug.run.perf_log.clone(),
         cfg.serial_output.clone(),
         cfg.serial_stdin,
     )
@@ -186,9 +190,8 @@ fn new_way(cli: &Cli) -> Fields {
 fn old_command_lines_build_the_same_boot() {
     let _env = lock();
     let every_flag = "--runtime r --initrd i --cmdline console=ttyS0 --ram 4G --vcpus 4 --serial out.txt --serial-stdin \
-        --speculation-barriers --fp accurate --page-currency off --writable-on-read off --rng --disk d.raw --net \
-        --net-forward 2222:22 --net-forward udp:19000:9000 --net-host-loopback --pool=false --check-reuse \
-        --virtio-transport disk=pci,net=mmio --compile-cache /c --compile-cache-mb 64 --perf-log p.log";
+        --speculation-barriers --fp accurate --rng --disk d.raw --net --net-forward 2222:22 --net-forward udp:19000:9000 \
+        --net-host-loopback --virtio-transport disk=pci,net=mmio --compile-cache /c --compile-cache-mb 64";
     let lines: &[&str] = &[
         "",
         every_flag,
@@ -197,8 +200,6 @@ fn old_command_lines_build_the_same_boot() {
         "--ram 0x80000000 --vcpus 2",
         "--ram 2048M",
         "--ram 64k",
-        "--pool",
-        "--pool=true",
         "--virtio-transport pci",
         "--virtio-transport mmio",
         "--virtio-transport disk=pci",
@@ -206,7 +207,7 @@ fn old_command_lines_build_the_same_boot() {
         "--virtio-transport rng=pci,disk=mmio --rng",
         "--compile-cache off",
         "--compile-cache-mb 1",
-        "--fp fast --page-currency check --writable-on-read on",
+        "--fp fast",
         "--net --net-forward tcp:1:65535",
         "--net --net-host-loopback",
         "--disk /abs/d.raw",
@@ -222,36 +223,6 @@ fn old_command_lines_build_the_same_boot() {
         let cli = parse_cli(std::iter::once("natemu").chain(args.iter().copied())).unwrap();
         assert_eq!(new_way(&cli), legacy(&cli), "{line}");
     }
-    // The environment variables: each, on its own and beaten by its flag.
-    let vars = [
-        ("NATEMU_SERIAL_STDIN", "yes"),
-        ("NATEMU_SPECULATION_BARRIERS", "on"),
-        ("NATEMU_FP", "accurate"),
-        ("NATEMU_PAGE_CURRENCY", "off"),
-        ("NATEMU_WRITABLE_ON_READ", "off"),
-        ("NATEMU_POOL", "0"),
-        ("NATEMU_CHECK_REUSE", "true"),
-        ("NATEMU_COMPILE_CACHE", "/envcache"),
-        ("NATEMU_COMPILE_CACHE_MB", "9"),
-        ("NATEMU_PERF_LOG", "env.log"),
-    ];
-    for (name, value) in vars {
-        // SAFETY: CLI_ENV is held, and every test that reads the environment holds it.
-        unsafe { std::env::set_var(name, value) };
-        for line in [
-            "",
-            "--fp fast --page-currency on --writable-on-read on --pool --compile-cache off --compile-cache-mb 1 --perf-log f.log",
-        ] {
-            let args: Vec<&str> = BASE
-                .iter()
-                .copied()
-                .chain(line.split_whitespace())
-                .collect();
-            let cli = parse_cli(std::iter::once("natemu").chain(args.iter().copied())).unwrap();
-            assert_eq!(new_way(&cli), legacy(&cli), "{name} {line}");
-        }
-        unsafe { std::env::remove_var(name) };
-    }
 }
 
 #[test]
@@ -265,7 +236,7 @@ fn old_command_line_without_a_kernel_or_fexc_fails_clearly() {
 // ---- old spellings ------------------------------------------------------------------------------------------------------
 
 #[test]
-fn boolean_words_in_flags_env_and_set() {
+fn boolean_words_in_set() {
     let _env = lock();
     for (word, want) in [
         ("1", true),
@@ -277,18 +248,15 @@ fn boolean_words_in_flags_env_and_set() {
         ("off", false),
         ("false", false),
     ] {
-        unsafe { std::env::set_var("NATEMU_SERIAL_STDIN", word) };
-        assert_eq!(load_old(&[]).unwrap().serial_stdin, want, "env {word}");
-        unsafe { std::env::remove_var("NATEMU_SERIAL_STDIN") };
         let set = format!("serial.stdin={word}");
         assert_eq!(
             load_old(&["--set", &set]).unwrap().serial_stdin,
             want,
             "--set {word}"
         );
-        let set = format!("debug.pool={word}");
+        let set = format!("debug.pool.enabled={word}");
         assert_eq!(
-            load_old(&["--set", &set]).unwrap().pool,
+            load_old(&["--set", &set]).unwrap().debug.pool.enabled,
             want,
             "--set pool {word}"
         );
@@ -316,16 +284,16 @@ fn numeric_cmdline_stays_a_string() {
 fn paths_resolve_against_the_file_or_the_working_directory() {
     let _env = lock();
     let (d, c) = load_file(
-        "[engine]\nfexc = \"../build/fexc\"\ncompile_cache = \"off\"\n[boot.kernel]\nimage = \"vmlinuz\"\ninitrd = \"sub/initrd\"\n[serial]\noutput = \"s.log\"\n[debug]\nperf_log = \"/abs/p.log\"\ndebugcon = \"fw.log\"\n",
+        "[engine]\nfexc = \"../build/fexc\"\ncompile_cache = \"off\"\n[boot.kernel]\nimage = \"vmlinuz\"\ninitrd = \"sub/initrd\"\n[serial]\noutput = \"s.log\"\n[debug.run]\nperf_log = \"/abs/p.log\"\n[debug.io]\ndebugcon = \"fw.log\"\n",
         &[],
     );
     let c = c.unwrap();
-    assert_eq!(c.debugcon, Some(d.join("fw.log")));
+    assert_eq!(c.debug.io.debugcon, Some(d.join("fw.log")));
     assert_eq!(c.kernel, Some(d.join("vmlinuz")));
     assert_eq!(c.initrd, Some(d.join("sub/initrd")));
     assert_eq!(c.fexc, Some(d.join("../build/fexc")));
     assert_eq!(c.serial_output, Some(d.join("s.log")));
-    assert_eq!(c.perf_log, Some(PathBuf::from("/abs/p.log")));
+    assert_eq!(c.debug.run.perf_log, Some(PathBuf::from("/abs/p.log")));
     assert_eq!(c.compile_cache, Some(PathBuf::from("off")));
     let (d, c) = load_file(
         &format!(
@@ -569,86 +537,12 @@ fn ram_forms_in_the_file() {
 // ---- the layers ---------------------------------------------------------------------------------------------------------
 
 #[test]
-fn layers_file_then_environment_then_flag_then_set() {
+fn layers_file_then_flag_then_set() {
     let _env = lock();
     let file = "[engine]\nfexc = \"fexc\"\nfp = \"accurate\"\n[boot.kernel]\nimage = \"vmlinuz\"\n";
     assert!(load_file(file, &[]).1.unwrap().fp, "file");
-    unsafe { std::env::set_var("NATEMU_FP", "fast") };
-    let cli = |args: &[&str]| {
-        let d = dir();
-        std::fs::write(d.join("vm.toml"), file).unwrap();
-        let mut a = vec![
-            "--config".to_string(),
-            d.join("vm.toml").display().to_string(),
-        ];
-        a.extend(args.iter().map(|s| s.to_string()));
-        parse_cli(std::iter::once("natemu".to_string()).chain(a)).unwrap()
-    };
-    assert!(
-        !load(&cli(&[])).unwrap().fp,
-        "the environment beats the file"
-    );
-    assert!(
-        load(&cli(&["--fp", "accurate"])).unwrap().fp,
-        "the flag beats the environment"
-    );
-    assert!(
-        !load(&cli(&["--set", "engine.fp=fast"])).unwrap().fp,
-        "--set beats the file"
-    );
-    assert_eq!(
-        deprecations(&cli(&[])),
-        ["natemu: NATEMU_FP is deprecated; use [engine] fp or --set engine.fp=..."],
-        "one warning, only for a value from the environment"
-    );
-    assert!(
-        deprecations(&cli(&["--fp", "fast"])).is_empty(),
-        "the flag was given, so the value is not from the environment"
-    );
-    unsafe { std::env::remove_var("NATEMU_FP") };
-    assert!(deprecations(&cli(&[])).is_empty());
-}
-
-#[test]
-fn every_env_variable_warns_once() {
-    let _env = lock();
-    let vars = [
-        "NATEMU_SERIAL_STDIN",
-        "NATEMU_SPECULATION_BARRIERS",
-        "NATEMU_FP",
-        "NATEMU_PAGE_CURRENCY",
-        "NATEMU_WRITABLE_ON_READ",
-        "NATEMU_POOL",
-        "NATEMU_CHECK_REUSE",
-        "NATEMU_COMPILE_CACHE",
-        "NATEMU_COMPILE_CACHE_MB",
-        "NATEMU_PERF_LOG",
-    ];
-    let value = |v: &str| match v {
-        "NATEMU_FP" => "fast",
-        "NATEMU_PAGE_CURRENCY" | "NATEMU_WRITABLE_ON_READ" => "on",
-        "NATEMU_COMPILE_CACHE_MB" => "5",
-        "NATEMU_COMPILE_CACHE" | "NATEMU_PERF_LOG" => "x",
-        _ => "1",
-    };
-    for v in vars {
-        unsafe { std::env::set_var(v, value(v)) };
-    }
-    let cli = parse_cli(["natemu", "--fexc", "f", "--kernel", "k"]).unwrap();
-    let w = deprecations(&cli);
-    for v in vars {
-        unsafe { std::env::remove_var(v) };
-    }
-    assert_eq!(w.len(), 10);
-    for v in vars {
-        assert_eq!(
-            w.iter()
-                .filter(|l| l.contains(&format!("{v} is deprecated")))
-                .count(),
-            1,
-            "{v}"
-        );
-    }
+    assert!(!load_file(file, &["--fp", "fast"]).1.unwrap().fp, "the flag beats the file");
+    assert!(!load_file(file, &["--set", "engine.fp=fast"]).1.unwrap().fp, "--set beats the file");
 }
 
 #[test]
@@ -683,8 +577,9 @@ fn set_errors() {
     );
     assert!(err(load_old(&["--set", "machine.ram=2T"])).contains("--set machine.ram: bad size"));
     assert!(err(load_old(&["--set", "engine.fp=medium"])).contains("fast or accurate"));
-    assert!(
-        err(load_old(&["--set", "debug.page_currency=check-halt"])).contains("on, off or check")
+    assert_eq!(
+        err(load_old(&["--set", "debug.page_currency=check-halt"])),
+        "--set debug.page_currency: debug.page_currency is now debug.translation.page_currency"
     );
 }
 
@@ -972,22 +867,20 @@ fn one_file_twice_is_allowed_only_when_both_uses_are_read_only() {
 }
 
 #[test]
-fn file_forwards_and_debug_values_use_the_old_parsers() {
+fn file_forwards_and_grouped_debug_values() {
     let _env = lock();
     let (_, c) = load_file(
         &format!(
-            "{MIN}[[nic]]\nid = \"n\"\nforward = [\"2222:22\", \"udp:9:8\"]\nhost_loopback = true\n[debug]\npage_currency = \"check\"\nwritable_on_read = false\ninline_gather = false\npool = false\n"
+            "{MIN}[[nic]]\nid = \"n\"\nforward = [\"2222:22\", \"udp:9:8\"]\nhost_loopback = true\n[debug.translation]\npage_currency = \"check\"\ninline_gather = false\n[debug.memory]\nwritable_on_read = false\n[debug.pool]\nenabled = false\n"
         ),
         &[],
     );
     let c = c.unwrap();
     assert_eq!(c.nics[0].forward.len(), 2);
-    assert!(c.nics[0].host_loopback && !c.pool && !c.writable_on_read && !c.inline_gather);
-    assert!(load_file(MIN, &[]).1.unwrap().inline_gather, "inline_gather is on by default");
-    assert_eq!(
-        c.page_currency,
-        crate::parse_page_currency("check").unwrap()
-    );
+    let d = &c.debug;
+    assert!(c.nics[0].host_loopback && !d.pool.enabled && !d.memory.writable_on_read && !d.translation.inline_gather);
+    assert!(load_file(MIN, &[]).1.unwrap().debug.translation.inline_gather, "inline_gather is on by default");
+    assert_eq!(d.translation.page_currency, natemu::debug::PageCurrency::Check);
     assert!(
         err(load_file(
             &format!("{MIN}[[nic]]\nid = \"n\"\nforward = [\"x\"]\n"),
@@ -1007,41 +900,41 @@ fn file_forwards_and_debug_values_use_the_old_parsers() {
     assert!(err(load_args(&["--config", "/nonexistent/vm.toml"])).contains("/nonexistent/vm.toml"));
 }
 
-/// `[debug] pci_testdev` (test only): off by default, on from the file or `--set`, carried into the launch.
+/// `[debug.io] pci_testdev` (test only): off by default, on from the file or `--set`, carried into the launch.
 #[test]
 fn debug_pci_testdev_is_off_by_default_and_reaches_the_boot() {
     let _env = lock();
     let boot = |c: &Config| to_boot(c, "RT".into(), vec![7], None).unwrap();
     let (_, c) = load_file(MIN, &[]);
     let c = c.unwrap();
-    assert!(!c.pci_testdev && !boot(&c).debug.io.pci_testdev);
-    assert!(!load_old(&[]).unwrap().pci_testdev);
-    let (_, c) = load_file(&format!("{MIN}[debug]\npool = false\npci_testdev = true\n"), &[]);
+    assert!(!c.debug.io.pci_testdev && !boot(&c).debug.io.pci_testdev);
+    assert!(!load_old(&[]).unwrap().debug.io.pci_testdev);
+    let (_, c) = load_file(&format!("{MIN}[debug.pool]\nenabled = false\n[debug.io]\npci_testdev = true\n"), &[]);
     let c = c.unwrap();
-    assert!(c.pci_testdev && !c.pool && boot(&c).debug.io.pci_testdev);
-    let (_, c) = load_file(&format!("{MIN}[debug]\npci_testdev = true\n"), &["--set", "debug.pci_testdev=off"]);
-    assert!(!c.unwrap().pci_testdev, "--set overrides the file");
-    assert!(load_old(&["--set", "debug.pci_testdev=on"]).unwrap().pci_testdev);
-    let (_, c) = load_file(&format!("{MIN}[debug]\npci_testdev = \"yes\"\n"), &[]);
-    assert!(err(c).contains("pci_testdev"));
-    assert!(err(load_old(&["--set", "debug.pci_testdev=maybe"])).contains("bad boolean"));
+    assert!(c.debug.io.pci_testdev && !c.debug.pool.enabled && boot(&c).debug.io.pci_testdev);
+    let (_, c) = load_file(&format!("{MIN}[debug.io]\npci_testdev = true\n"), &["--set", "debug.io.pci_testdev=off"]);
+    assert!(!c.unwrap().debug.io.pci_testdev, "--set overrides the file");
+    assert!(load_old(&["--set", "debug.io.pci_testdev=on"]).unwrap().debug.io.pci_testdev);
+    let (_, c) = load_file(&format!("{MIN}[debug.io]\npci_testdev = \"yes\"\n"), &[]);
+    assert!(err(c).contains("debug.io.pci_testdev"));
+    assert!(err(load_old(&["--set", "debug.io.pci_testdev=maybe"])).contains("bad boolean"));
 }
 
-/// `[debug] mapped_testdev` (test only): off by default, on from the file or `--set`, carried into the launch.
+/// `[debug.io] mapped_testdev` (test only): off by default, on from the file or `--set`, carried into the launch.
 #[test]
 fn debug_mapped_testdev_is_off_by_default_and_reaches_the_boot() {
     let _env = lock();
     let boot = |c: &Config| to_boot(c, "RT".into(), vec![7], None).unwrap();
     let (_, c) = load_file(MIN, &[]);
     let c = c.unwrap();
-    assert!(!c.mapped_testdev && !boot(&c).debug.io.mapped_testdev);
-    let (_, c) = load_file(&format!("{MIN}[debug]\nmapped_testdev = true\n"), &[]);
+    assert!(!c.debug.io.mapped_testdev && !boot(&c).debug.io.mapped_testdev);
+    let (_, c) = load_file(&format!("{MIN}[debug.io]\nmapped_testdev = true\n"), &[]);
     let c = c.unwrap();
-    assert!(c.mapped_testdev && !c.pci_testdev && boot(&c).debug.io.mapped_testdev);
-    let (_, c) = load_file(&format!("{MIN}[debug]\nmapped_testdev = true\n"), &["--set", "debug.mapped_testdev=off"]);
-    assert!(!c.unwrap().mapped_testdev, "--set overrides the file");
-    assert!(load_old(&["--set", "debug.mapped_testdev=on"]).unwrap().mapped_testdev);
-    assert!(err(load_old(&["--set", "debug.mapped_testdev=maybe"])).contains("bad boolean"));
+    assert!(c.debug.io.mapped_testdev && !c.debug.io.pci_testdev && boot(&c).debug.io.mapped_testdev);
+    let (_, c) = load_file(&format!("{MIN}[debug.io]\nmapped_testdev = true\n"), &["--set", "debug.io.mapped_testdev=off"]);
+    assert!(!c.unwrap().debug.io.mapped_testdev, "--set overrides the file");
+    assert!(load_old(&["--set", "debug.io.mapped_testdev=on"]).unwrap().debug.io.mapped_testdev);
+    assert!(err(load_old(&["--set", "debug.io.mapped_testdev=maybe"])).contains("bad boolean"));
 }
 
 #[test]
@@ -1386,10 +1279,6 @@ fn every_set_key_has_a_handler_and_old_flags_map_to_known_keys() {
         "--speculation-barriers",
         "--fp",
         "fast",
-        "--page-currency",
-        "on",
-        "--writable-on-read",
-        "on",
         "--rng",
         "--disk",
         "d",
@@ -1397,51 +1286,42 @@ fn every_set_key_has_a_handler_and_old_flags_map_to_known_keys() {
         "--net-forward",
         "1:2",
         "--net-host-loopback",
-        "--pool",
-        "--check-reuse",
         "--virtio-transport",
         "pci",
         "--compile-cache",
         "off",
         "--compile-cache-mb",
         "1",
-        "--perf-log",
-        "p",
-        "--profile",
-        "prof",
-        "--profile-us",
-        "100",
-        "--profile-start",
-        "guest",
     ])
     .unwrap();
 }
 
-/// The EL0 sampler's options from flags, the file and `--set`: the name, the interval and the start; refused without a
-/// name, or at 0 us, or with another start word.
+/// The EL0 sampler's options from the file and `--set`: the name, the interval and the start; refused without a name, or
+/// at 0 us, or with another start word.
 #[test]
 fn profile_options_reach_the_boot() {
+    use natemu::debug::ProfileStart::{Guest, Run};
     let _env = lock();
-    let c = load_old(&["--profile", "out/run", "--profile-us", "500", "--profile-start", "guest"]).unwrap();
-    assert_eq!((c.profile.as_deref(), c.profile_us, c.profile_start_guest), (Some(Path::new("out/run")), Some(500), true));
-    let c = load_old(&["--profile", "x"]).unwrap();
-    assert_eq!((c.profile_us, c.profile_start_guest), (None, false));
-    let c = load_old(&["--set", "debug.profile=y", "--set", "debug.profile_start=guest"]).unwrap();
-    assert_eq!((c.profile.as_deref(), c.profile_start_guest), (Some(Path::new("y")), true));
-    let (d, c) = load_file(&format!("{MIN}[debug]\nprofile = \"p\"\nprofile_us = 125\n"), &[]);
+    let set = |extra: &[&str]| load_old(&extra.iter().flat_map(|s| ["--set", s]).collect::<Vec<_>>());
+    let c = set(&["debug.profile.name=out/run", "debug.profile.interval_us=500", "debug.profile.start=guest"]).unwrap();
+    let p = &c.debug.profile;
+    assert_eq!((p.name.as_deref(), p.interval_us, p.start), (Some(Path::new("out/run")), Some(500), Guest));
+    let b = to_boot(&c, "RT".into(), vec![7], None).unwrap().profile.unwrap();
+    assert_eq!((b.interval_us, b.from_start, b.objects), (500, false, true));
+    let c = set(&["debug.profile.name=x"]).unwrap();
+    assert_eq!((c.debug.profile.interval_us, c.debug.profile.start), (None, Run));
+    let (d, c) = load_file(&format!("{MIN}[debug.profile]\nname = \"p\"\ninterval_us = 125\n"), &[]);
     let c = c.unwrap();
-    assert_eq!((c.profile, c.profile_us), (Some(d.join("p")), Some(125)));
-    assert!(err(load_old(&["--profile-us", "100"])).contains("need a profile"));
-    assert!(err(load_old(&["--profile", "x", "--profile-us", "0"])).contains("at least 1"));
-    assert!(load_old(&["--profile", "x", "--profile-start", "later"]).is_err());
-    assert!(err(load_old(&["--set", "debug.profile=x", "--set", "debug.profile_start=later"])).contains("run or guest"));
-    // The objects file: on by default, off by flag, file or --set; off needs a profile.
-    assert!(load_old(&["--profile", "x"]).unwrap().profile_objects);
-    assert!(!load_old(&["--profile", "x", "--profile-objects=false"]).unwrap().profile_objects);
-    assert!(!load_old(&["--set", "debug.profile=x", "--set", "debug.profile_objects=off"]).unwrap().profile_objects);
-    let (_, c) = load_file(&format!("{MIN}[debug]\nprofile = \"p\"\nprofile_objects = false\n"), &[]);
-    assert!(!c.unwrap().profile_objects);
-    assert!(err(load_old(&["--profile-objects=false"])).contains("need a profile"));
+    assert_eq!((c.debug.profile.name, c.debug.profile.interval_us), (Some(d.join("p")), Some(125)));
+    assert!(err(set(&["debug.profile.interval_us=100"])).contains("need a profile"));
+    assert!(err(set(&["debug.profile.name=x", "debug.profile.interval_us=0"])).contains("at least 1"));
+    assert!(err(set(&["debug.profile.name=x", "debug.profile.start=later"])).contains("run or guest"));
+    // The objects file: on by default, off by the file or --set; off needs a profile.
+    assert!(set(&["debug.profile.name=x"]).unwrap().debug.profile.objects);
+    assert!(!set(&["debug.profile.name=x", "debug.profile.objects=off"]).unwrap().debug.profile.objects);
+    let (_, c) = load_file(&format!("{MIN}[debug.profile]\nname = \"p\"\nobjects = false\n"), &[]);
+    assert!(!c.unwrap().debug.profile.objects);
+    assert!(err(set(&["debug.profile.objects=false"])).contains("need a profile"));
 }
 
 #[test]
@@ -1507,24 +1387,6 @@ fn review_fixes() {
         ])
         .is_err()
     );
-}
-
-/// The annotated example in docs/guide/configuration.md is the file crates/cli/tests/example.toml, and it loads.
-#[test]
-fn the_documented_example_is_in_the_doc_and_loads() {
-    let _env = lock();
-    let example = include_str!("../../tests/example.toml");
-    assert!(include_str!("../../../../docs/guide/configuration.md").contains(example));
-    let (d, c) = load_file(example, &[]);
-    let cfg = c.unwrap();
-    assert_eq!(cfg.disks.len(), 4);
-    assert!(cfg.disks[2].readonly && !cfg.disks[0].readonly);
-    assert!(cfg.disks[3].snapshot && !cfg.disks[3].readonly && !cfg.disks[0].snapshot);
-    assert_eq!(cfg.disks[0].backing, Some(d.join("debian13.raw")));
-    assert_eq!((cfg.nics.len(), cfg.rngs.len()), (1, 1));
-    assert_eq!(cfg.nics[0].forward.len(), 2);
-    assert_eq!(cfg.ram, Some(4 << 30));
-    assert_eq!(cfg.fexc, Some(d.join("../build/fexc")));
 }
 
 /// `[control] socket`: none by default (no control socket); from the file relative to its folder, by `--set` as given
@@ -1761,11 +1623,14 @@ fn on_reset() {
     assert!(e.contains("machine.on_reset = \"restart\": disk \"disk0\" is a snapshot disk"), "{e}");
     assert_eq!(restarts(&[&snap[..], &["--set", "machine.on_reset=exit"]].concat()), Ok(Ok(false)));
     // A profile likewise.
-    let why = restarts(&["--uefi", "OVMF.fd", "--profile", "p"]).unwrap().unwrap_err();
+    let why = restarts(&["--uefi", "OVMF.fd", "--set", "debug.profile.name=p"]).unwrap().unwrap_err();
     assert!(why.contains("a profile"), "{why}");
-    assert!(restarts(&["--uefi", "OVMF.fd", "--profile", "p", "--set", "machine.on_reset=restart"]).is_err());
+    assert!(
+        restarts(&["--uefi", "OVMF.fd", "--set", "debug.profile.name=p", "--set", "machine.on_reset=restart"]).is_err()
+    );
     let d = dir();
     let log = d.join("perf.log");
-    let why = restarts(&["--uefi", "OVMF.fd", "--perf-log", log.to_str().unwrap()]).unwrap().unwrap_err();
+    let set = format!("debug.run.perf_log={}", log.display());
+    let why = restarts(&["--uefi", "OVMF.fd", "--set", &set]).unwrap().unwrap_err();
     assert!(why.contains("a timing log"), "{why}");
 }
