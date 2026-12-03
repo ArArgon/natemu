@@ -874,7 +874,7 @@ def run_k1_mode(a, mode):
     stop = LaunchFile.load(a.launch).set('debug.translation.stop_at', mode).save(a.out / f'launch-{mode}.toml')
     rc = subprocess.run([sys.executable, str(ROOT / 'tests/system/run_k1.py'), '--fexc', a.fexc, '--out', str(out),
                          '--launch', str(stop), '--cpus', *a.cpus, '--programs', a.programs],
-                        sets=sets, stdout=open(a.out / f'{mode}.log', 'w'), stderr=subprocess.STDOUT).returncode
+                        env=env, stdout=open(a.out / f'{mode}.log', 'w'), stderr=subprocess.STDOUT).returncode
     k1 = out / 'k1.json'
     report = json.loads(k1.read_text())['report'] if k1.exists() else []
     tails = [s['k1']['tail'] for r in report for s in r.get('stats') or [] if s and 'k1' in s]

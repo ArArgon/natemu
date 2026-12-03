@@ -282,7 +282,7 @@ def main():
         work = a.out / 'work' / name
         work.mkdir(parents=True, exist_ok=True)
         (work / 'program.txt').write_text(vm.description(program))
-        r = subprocess.run(program_harness.command(host, runtime, a.fexc, work / 'program.txt', work, a.launch, tklaunch.sets(settings)) + args + vm.CODE_SHAPE,
+        r = subprocess.run(program_harness.command(host, runtime, a.fexc, work / 'program.txt', work, a.launch, tklaunch.sets(settings or {})) + args + vm.CODE_SHAPE,
                            capture_output=True, text=True)
         return (json.loads(r.stdout) if r.returncode == 0 else None), r.stderr.strip()[-300:]
 

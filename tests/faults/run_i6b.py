@@ -43,7 +43,7 @@ def corpus(a, host, runtime):
         if a.only and a.only not in p['name']: continue
         work = a.out / 'work' / p['name']; work.mkdir(parents=True, exist_ok=True)
         (work / 'program.txt').write_text(vm1.description(p))
-        run = subprocess.run(program_harness.command(host, runtime, a.fexc, work / 'program.txt', work, a.launch, tklaunch.sets({'debug.translation.inline_string': mode == 'on'})) + ([str(a.max_block)] if a.max_block else []) +
+        run = subprocess.run(program_harness.command(host, runtime, a.fexc, work / 'program.txt', work, a.launch) + ([str(a.max_block)] if a.max_block else []) +
                              vm1.CODE_SHAPE, capture_output=True, text=True)
         entry = {'name': p['name'], 'stderr': run.stderr[-1000:]}
         if run.returncode:
@@ -454,7 +454,7 @@ def cases(a, host, runtime):
         work = a.out / 'work' / c['name']; work.mkdir(parents=True, exist_ok=True)
         text, regs = f6.description(c, code)
         (work / 'program.txt').write_text(text)
-        run = subprocess.run(program_harness.command(host, runtime, a.fexc, work / 'program.txt', work, a.launch, tklaunch.sets({'debug.translation.inline_string': mode == 'on'})) + ([str(a.max_block)] if a.max_block else []) +
+        run = subprocess.run(program_harness.command(host, runtime, a.fexc, work / 'program.txt', work, a.launch) + ([str(a.max_block)] if a.max_block else []) +
                              vm1.CODE_SHAPE, capture_output=True, text=True)
         problems = [f'driver: {run.stderr.strip()[-300:]}'] if run.returncode else judge(c, code, json.loads(run.stdout), offsets, regs)
         bad += bool(problems)
