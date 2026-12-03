@@ -93,8 +93,8 @@ itself uses no shadow, L1 entry or translated block, so mode changes need nothin
 
 ## Deviations and open items
 
-- CR4.MCE is accepted and presented, as the profile says (`tools/models/cpu_profile.json`); `LA57`, `PCIDE` and `SMAP`
-  are `#GP(0)`.
+- CR4.MCE is accepted and presented, as the profile says (`tools/models/cpu_profile.json`); `LA57` and `SMAP` are `#GP(0)`,
+  and `PCIDE` only outside IA-32e mode.
 - Unassigned pages cost a host exit per access (`REQUEST_PAGE`, uncached); MTRRs off (power-on) make every access
   uncached with a barrier each. Boot code rarely touches either.
 - Hook stops (the program driver's) must be static: a record cached before a hook appears at its address would pass it.

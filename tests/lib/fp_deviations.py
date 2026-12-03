@@ -37,7 +37,7 @@ CLASSES = {
 }
 
 
-# The x87 deviations that do not depend on the mode (docs/floating-point.md, "x87 deviations on every Mac" and the lists after it):
+# The x87 deviations that do not depend on the mode (docs/design/floating-point.md, "x87 deviations on every Mac" and the lists after it):
 # registered here by name so a runner or a known-bugs entry can cite them; no runner case is judged by them today (the doubles
 # items are the campaigns' expected failures; the two flag items lie outside what the x87 runners compare: UE and PE are not
 # judged there, and no case computes on a register that holds a denormal double).

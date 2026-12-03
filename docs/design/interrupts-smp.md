@@ -62,7 +62,7 @@ the target entering the wait and a sender seeing it.
 - `MAX_VCPUS` is 64, the width of the ABI's CPU masks ([`abi/src/execution.rs`](../../crates/abi/src/execution.rs)). VM creation also
   checks the host's `hv_vm_get_max_vcpu_count` and the IPA width ([`vm.rs`](../../crates/host/src/vm.rs)), so 64 is not a promise on
   every host.
-- Installed RAM is at most 34 GiB (physical span to 35 GiB): RAM above 3 GiB resumes at 4 GiB, the 3-4 GiB device hole and
+- Installed RAM is tested to 34 GiB (physical span to 35 GiB); the layout accepts high RAM up to the 40-bit physical limit minus the top 4 GiB (`Layout::e820`): RAM above 3 GiB resumes at 4 GiB, the 3-4 GiB device hole and
   the legacy VGA/ROM hole stay reserved (E820 map in [`boot.rs`](../../crates/host/src/boot.rs)). These are layout bounds, not x86 limits.
 - Cross-vCPU shadow and code invalidation sends the reset requests to every peer before waiting for any acknowledgement
   ([`runtime/src/cache.rs`](../../crates/runtime/src/cache.rs)); the split-access lock still serializes the atomic itself.

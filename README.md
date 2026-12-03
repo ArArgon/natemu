@@ -55,7 +55,7 @@ On M1 and M2, a few rare floating-point edge cases come out slightly differently
 programs do not notice. If you need results that match x86 bit for bit, use `--fp accurate`; it can make math-heavy
 programs several times slower, and 32-bit programs that do their arithmetic in the old x87 unit more than a hundred times
 slower. On M4 these cases are exact at no cost. Details:
-[docs/floating-point.md](docs/floating-point.md).
+[docs/guide/floating-point.md](docs/guide/floating-point.md).
 
 ## Setup
 

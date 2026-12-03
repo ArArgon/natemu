@@ -456,7 +456,7 @@ QEMU, `io5-solo32-profile` writes natemu's timing log (`tests/io/io5_compiles.py
 KVM to record that hash and real x86's times. That last case is marked `remote = true`: nothing runs or is timed on this
 Mac, so it takes one core instead of the whole machine, and it is skipped in any run that is not seeding.
 
-The computed-exit census (`census` suite, [EL0 sampler plan](../restructure/el0-sampler-plan.md) chunk 2) counts the
+The computed-exit census (`census` suite, [EL0 sampler plan](el0-sampler.md) chunk 2) counts the
 benchmarks' indirect calls, indirect jumps and returns under QEMU: a QEMU 11.1.2 built with plugins
 (`artifacts.qemu_plugins`, its own cache entry beside the control group's `qemu-system`) runs the guest with the plugin
 `tests/bench/plugins/indirect.c`, and `tests/bench/census_report.py` reduces its counts to the shares of indirect executions going to each site's main target and top two, the
@@ -465,7 +465,7 @@ for the i386 toolchain build's steps). They are counts, not timings: each claims
 plugin's own check, `census-check`, runs a small program whose every count is known and runs with the family.
 
 The `-sample` cases (`guest-build-sample` and the other guest benchmarks, `guest-build-sample-4`, `io5-solo32-sample`) are
-profiles of where the vCPUs were, from natemu's EL0 sampler ([plan](../restructure/el0-sampler-plan.md)): the resident built with
+profiles of where the vCPUs were, from natemu's EL0 sampler ([plan](el0-sampler.md)): the resident built with
 its `perf` and `profile` features, `--sample-us 250` on the runner, then `tests/bench/sample_report.py`, which writes
 `NAME.report.json` and `NAME.report.md` beside `NAME.samples` and `NAME.objects` in the case's folder (samples by kind and
 place per phase, the top blocks, each sampled word's role and the top symbols: the kernel's from the booted bzImage's kallsyms,

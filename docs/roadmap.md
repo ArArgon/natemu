@@ -148,7 +148,7 @@ left in MU. If a P3 item turns out to have a dependency, it is promoted to P1 or
   framework's own limits: the 20 newest runs are kept and the cache is capped at 100 GiB;
   no separate size budget was agreed with the owner and recorded. Accurate floating point:
   [the plan's progress, §10](restructure/afp-accurate-plan.md#10-progress), and
-  [floating-point.md](floating-point.md). Configuration file and multiple disks:
+  [floating-point.md](guide/floating-point.md). Configuration file and multiple disks:
   [the design, as built](m1-config-and-qcow2-design.md). Benchmark round:
   [benchmarks.md](dev/benchmarks.md).
 

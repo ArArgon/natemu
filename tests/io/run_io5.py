@@ -95,7 +95,8 @@ DISK_BYTES = 16 << 30
 E2 = Path('/opt/homebrew/opt/e2fsprogs/sbin')
 QEMU = '/opt/homebrew/bin/qemu-system-x86_64'
 QCPU = 'Haswell,-pcid,-hle,-rtm,-invpcid,-tsc-deadline,-erms,-mca,-mce,+sha-ni,+adx,+clflushopt,+clwb,+smep,+umip'  # tools/bench
-FEXC = RAW_ROOT / re.search(r'^F=\.\./natemu-raw/(\S+)', (ROOT / 'docs/restructure/boot-handoff.md').read_text(), re.M)[1]
+FEXC_PIN = 'fexc-ac479dd-20261119/obj/fexc'
+FEXC = RAW_ROOT / FEXC_PIN
 CMDLINE = (f'root=PARTUUID={ROOT_PARTUUID} ro console=ttyS0,115200 consoleblank=0 '   # the image's grub entry minus tty0/earlyprintk
            'systemd.set_credential=firstboot.locale:C.UTF-8 systemd.set_credential=firstboot.timezone:UTC '
            'systemd.set_credential=firstboot.keymap:us systemd.set_credential=passwd.plaintext-password.root:natemu')
