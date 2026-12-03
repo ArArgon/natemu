@@ -179,4 +179,9 @@ One line per page, sorted within its section, so that appends from parallel task
 
 ## Earlier directions
 
+- `docs/implementation.md`: October 2026 implementation plan, increments I1-I4, setup; built.
+- `docs/research/investigations/INV-03-01.md`: combined architecture and build-first direction log, 6,800 lines.
+- `docs/restructure/cpu-features-plan.md`: one-source CPU feature and profile plan; built.
+- `docs/vm-restructure.md`: October 2026 restructure direction and phase boundary; done.
+
 ## Experiments
