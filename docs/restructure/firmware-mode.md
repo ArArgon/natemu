@@ -3,7 +3,7 @@
 Status: November 22, 2026, built (`boot-interp` commits 6009e072 to f765119e, on d3f919e7, with the interpreter's
 resident operations; 0e41c122 to d8049820 on 73aa5b52 before the branch's rebase onto main). Spec: [the
 plan](m2-boot-interpreter-plan.md) sections 4, 6 and 7, and the contracts [m2-exit-firmware.md](m2-exit-firmware.md)
-(the exit test's firmware), [real-code-suites.md](real-code-suites.md) (OVMF) and
+(the exit test's firmware), [real-code-suites.md](../dev/real-code-suites.md) (OVMF) and
 [interp-integration.md](interp-integration.md) (the interpreter's memory layer). The exit test's firmware runs whole at
 1, 2 and 4 CPUs and OVMF's `main32` and `reset` entries reach SEC with KVM's registers (`reset` through its MOV CR4
 640H: CR4.MCE was accepted though natemu's CPU did not present MCE, a recorded deviation until the CPU presented MCE on

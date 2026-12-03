@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""natemu's side of the interp cases (docs/restructure/interp-cases.md, "What natemu's side is to do"): each case runs in
+"""natemu's side of the interp cases (docs/dev/interp-cases.md, "What natemu's side is to do"): each case runs in
 natemu's program driver as a machine description (`natemu-host RUNTIME run-program`, `machine`: the case's state set
 directly, its memory physical, its stops and windows; crates/driver/src/drivers/program.rs), and the driver's `machine`
 output, projected by the case's masks (`interp_rig.project`), must equal the locked answers: the QEMU answer where both

@@ -1,5 +1,5 @@
 """The boot family's runner harness for suites whose cases read an input built in the amd64 builder container: the
-real-code suites of the boot-time interpreter (kvm-unit-tests and OVMF; docs/restructure/real-code-suites.md).
+real-code suites of the boot-time interpreter (kvm-unit-tests and OVMF; docs/dev/real-code-suites.md).
 
     [[suite]] harness = "built_inputs.py:Runner"  inputs = ["kvm-unit-tests"]     (names of BUILDERS below)
 

@@ -22,6 +22,8 @@ IN_FLIGHT = (    # specs and plans of work in flight; they name pages that do no
 )
 KEEP_OLD = {     # file -> old paths left until Task 14 (or for good, by the owner's choice)
     'tools/reference/crosscheck.py': ('docs/testing.md',),
+    'crates/driver/src/drivers/program.rs': ('docs/restructure/interp-cases.md',),
+    'crates/host/src/boot/firmware.rs': ('docs/restructure/real-code-suites.md',),
 }
 
 SKIP_DIRS = ('third_party/', 'target/', 'scratch/')

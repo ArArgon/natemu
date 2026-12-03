@@ -2,9 +2,9 @@
 
 Status (November 22, 2026, branch `boot-interp`): the inputs are built by the framework from pinned upstream sources,
 both run on the references (the pinned QEMU 11.1.2 under TCG, and real hardware through KVM on the x86 reference
-machine) and their answers are locked. kvm-unit-tests runs in natemu (case `kut-natemu`); OVMF runs in the firmware boot mode ([firmware-mode.md](firmware-mode.md),
+machine) and their answers are locked. kvm-unit-tests runs in natemu (case `kut-natemu`); OVMF runs in the firmware boot mode ([firmware-mode.md](../restructure/firmware-mode.md),
 case `ovmf-natemu`): `main32` and `reset` to SEC's entry with KVM's registers (`reset` through its MOV CR4 640H: natemu
-accepted CR4.MCE without presenting MCE, a recorded deviation until it presented MCE on December 2), of the [boot-time interpreter plan](m2-boot-interpreter-plan.md). This page is the contract those
+accepted CR4.MCE without presenting MCE, a recorded deviation until it presented MCE on December 2), of the [boot-time interpreter plan](../design/interpreter.md). This page is the contract those
 cases build to.
 
 ## The pieces

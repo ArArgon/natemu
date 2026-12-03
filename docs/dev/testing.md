@@ -239,7 +239,7 @@ generator and the lock together.
 | the 66 prefix on near branches | `tests/programs`: `br66` | `gen_br66.py` |
 | string compares (PCMPxSTRx), x87 transcendentals | `tests/programs`: `i6b` | `gen_i6b.py` |
 | SSE, AVX, AVX2, FMA, F16C (floating point) | `tests/fp`: `i8`, `i8b` | `gen_i8.py` |
-| 16- and 32-bit boot code (real mode, 16- and 32-bit protected mode, compatibility mode at CPL 0: the boot-time interpreter's) | `tests/interp`: `references` (QEMU's and KVM's answers), `natemu` ([format](../restructure/interp-cases.md)) | `tests/interp/interp_cases.py` |
+| 16- and 32-bit boot code (real mode, 16- and 32-bit protected mode, compatibility mode at CPL 0: the boot-time interpreter's) | `tests/interp`: `references` (QEMU's and KVM's answers), `natemu` ([format](interp-cases.md)) | `tests/interp/interp_cases.py` |
 
 An instruction none of these fits gets its own generator, `[input.<name>]` and `[[suite]]` in `tests/programs` (or
 `tests/fp` when its result depends on the floating-point mode or on AFP). Faults, paging, interrupts and several vCPUs
@@ -540,8 +540,8 @@ profiling residents of REV too, beside REV's host and compiler.
 
 The unit, fp and programs families have their own harnesses. The rest are runner families
 (`tests/{boot,static,system,smp,faults,io,interp,devices}`; `interp`, the boot-time interpreter's cases and their QEMU and KVM
-answers, has [its own page](../restructure/interp-cases.md), and so do `boot`'s real-code suites, kvm-unit-tests and OVMF,
-whose inputs the framework builds in the amd64 container: [real-code suites](../restructure/real-code-suites.md)): each
+answers, has [its own page](interp-cases.md), and so do `boot`'s real-code suites, kvm-unit-tests and OVMF,
+whose inputs the framework builds in the amd64 container: [real-code suites](real-code-suites.md)): each
 case is one invocation of a script in the family's
 folder (or `tests/lib`, for scripts several families share; [tests/README.md](../../tests/README.md)) that reports per case
 (`results.json`), reads its inputs from the input root below and compares with QEMU's locked answers instead of running

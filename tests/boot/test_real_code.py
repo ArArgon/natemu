@@ -1,4 +1,4 @@
-"""The real-code suites' runners (tests/boot/run_kut.py, run_ovmf.py; docs/restructure/real-code-suites.md): the judges
+"""The real-code suites' runners (tests/boot/run_kut.py, run_ovmf.py; docs/dev/real-code-suites.md): the judges
 pass the references' answers and refuse wrong ones, answers are keyed by what an input is built from and never by
 what came out, the image parsing finds what the reset vector and the boot find, the device trace proves nothing when
 it shows nothing, and the GDB client speaks QEMU's protocol (tools/reference/gdbrsp.py, against a fake stub)."""

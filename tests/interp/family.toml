@@ -1,4 +1,4 @@
-# The boot-time interpreter's per-instruction cases (docs/restructure/interp-cases.md): the generated corpus, its two
+# The boot-time interpreter's per-instruction cases (docs/dev/interp-cases.md): the generated corpus, its two
 # references (the pinned QEMU's TCG and the x86 machine under KVM) and their checks. The `references` case compares the
 # locked answers only: nothing starts a VM. `natemu` runs the corpus in natemu's interpreter (run_interp_natemu.py) and
 # `natemu-machine` the program driver's machine descriptions with their expected fields, in 64-bit and interpreted modes.

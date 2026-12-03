@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """OVMF (edk2-stable202608, OvmfPkgX64, DEBUG, no SMM, no Secure Boot) from its reset vector to SEC's first
-instruction in 64-bit mode, on the references (docs/restructure/real-code-suites.md).
+instruction in 64-bit mode, on the references (docs/dev/real-code-suites.md).
 
     tests/boot/run_ovmf.py --backend qemu|kvm [--entries reset main32] --out DIR
     tests/boot/run_ovmf.py --backend natemu --fexc FEXC [--entries reset main32] --out DIR

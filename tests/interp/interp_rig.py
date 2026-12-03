@@ -1,4 +1,4 @@
-"""The reference rig of the boot-time interpreter's cases (docs/restructure/interp-cases.md): the capture blobs, the
+"""The reference rig of the boot-time interpreter's cases (docs/dev/interp-cases.md): the capture blobs, the
 image (interp_stub.asm and the case table), the two references and what each case's answer is.
 
 References: `qemu`, the pinned QEMU 11.1.2 system emulator (TCG; testkit builds it, NATEMU_QEMU_SYSTEM) with natemu's
