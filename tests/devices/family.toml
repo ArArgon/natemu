@@ -50,10 +50,15 @@ harness = "runner"
 params = { timeout = 600 }
 needs = { cores = 1, perf = true }
 
+[suite.launch]
+machine = { ram = "2G" }
+boot = { kernel = { image = "{raw}/devices-platform/platform/linux", initrd = "{raw}/devices-platform/platform/platform.cpio" } }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
+
 # pvpanic: the stock pvpanic_mmio driver binds the ACPI device QEMU0001 and reads its capability (3: PANICKED and
 # CRASH_LOADED); a panic (sysrq c, panic=0) must end the run with Stop::Power(4) (exit status 2) within 30 s.
 [suite.cases."pvpanic-panic"]
-argv = ["tests/devices/run_platform.py", "run", "--natemu", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}",
+argv = ["tests/devices/run_platform.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
         "--inputs", "{raw}/devices-platform/platform", "--out", "{out}", "--case", "pvpanic-panic"]
 smoke = true
 
@@ -65,12 +70,12 @@ smoke = true
 # serio0 and, after `modprobe psmouse`, a PS/2 mouse on serio1, and dmesg has no `i8042: Can't read CTR` and no psmouse
 # failure. The init's S5 ends the run with Power(1).
 [suite.cases."platform[1]"]
-argv = ["tests/devices/run_platform.py", "run", "--natemu", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}",
+argv = ["tests/devices/run_platform.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
         "--inputs", "{raw}/devices-platform/platform", "--out", "{out}", "--case", "platform", "--vcpus", "1"]
 smoke = true
 
 [suite.cases."platform[2]"]
-argv = ["tests/devices/run_platform.py", "run", "--natemu", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}",
+argv = ["tests/devices/run_platform.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
         "--inputs", "{raw}/devices-platform/platform", "--out", "{out}", "--case", "platform", "--vcpus", "2"]
 needs = { cores = 2, perf = true }
 
@@ -79,9 +84,9 @@ needs = { cores = 2, perf = true }
 # ACPI devices; `reboot -f` with reboot=k (FEH to port 64H, the PM device's reset-only register) ends the run with
 # Power(2).
 [suite.cases."platform-off"]
-argv = ["tests/devices/run_platform.py", "run", "--natemu", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}",
-        "--inputs", "{raw}/devices-platform/platform", "--out", "{out}", "--case", "platform-off",
-        "--set", "machine.pvpanic=false", "--set", "machine.smbios=false", "--set", "machine.ps2=false"]
+argv = ["tests/devices/run_platform.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
+        "--inputs", "{raw}/devices-platform/platform", "--out", "{out}", "--case", "platform-off"]
+launch = { machine = { pvpanic = false, smbios = false, ps2 = false } }
 
 # The runner's self-check: the init's shell syntax, every case's dispatch, the judges' negative controls; no VM.
 [[suite]]
@@ -104,15 +109,20 @@ harness = "runner"
 params = { timeout = 600 }
 needs = { cores = 2, perf = true }
 
+[suite.launch]
+machine = { ram = "2G" }
+boot = { kernel = { image = "{raw}/devices-platform/platform/linux", initrd = "{raw}/devices-platform/platform/platform.cpio" } }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
+
 [suite.cases."pci-multibar-1cpu"]
-argv = ["tests/devices/run_platform.py", "run", "--natemu", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}",
-        "--inputs", "{raw}/devices-platform/platform", "--out", "{out}", "--case", "pci-multibar", "--vcpus", "1",
-        "--set", "debug.pci_testdev=true"]
+argv = ["tests/devices/run_platform.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
+        "--inputs", "{raw}/devices-platform/platform", "--out", "{out}", "--case", "pci-multibar", "--vcpus", "1"]
+launch = { debug = { io = { pci_testdev = true } } }
 
 [suite.cases."pci-multibar-2cpu"]
-argv = ["tests/devices/run_platform.py", "run", "--natemu", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}",
-        "--inputs", "{raw}/devices-platform/platform", "--out", "{out}", "--case", "pci-multibar", "--vcpus", "2",
-        "--set", "debug.pci_testdev=true"]
+argv = ["tests/devices/run_platform.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
+        "--inputs", "{raw}/devices-platform/platform", "--out", "{out}", "--case", "pci-multibar", "--vcpus", "2"]
+launch = { debug = { io = { pci_testdev = true } } }
 
 # mapped-bar (mapped-device-memory plan Task 4): the mapped-memory test function (debug.mapped_testdev: vendor 1B36H
 # device 0005H subsystem 0100H), no driver bound. BAR0 is 2 MiB of host-backed device memory the guest reads and writes
@@ -123,14 +133,14 @@ argv = ["tests/devices/run_platform.py", "run", "--natemu", "{natemu_stub}", "--
 # host's `natemu: mapped` line: the table at the end, publishes, and per vCPU installs and remaps (at least one per
 # publish). S5 ends the run. At 1 and 2 vCPUs.
 [suite.cases."mapped-bar-1cpu"]
-argv = ["tests/devices/run_platform.py", "run", "--natemu", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}",
-        "--inputs", "{raw}/devices-platform/platform", "--out", "{out}", "--case", "mapped-bar", "--vcpus", "1",
-        "--set", "debug.mapped_testdev=true"]
+argv = ["tests/devices/run_platform.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
+        "--inputs", "{raw}/devices-platform/platform", "--out", "{out}", "--case", "mapped-bar", "--vcpus", "1"]
+launch = { debug = { io = { mapped_testdev = true } } }
 
 [suite.cases."mapped-bar-2cpu"]
-argv = ["tests/devices/run_platform.py", "run", "--natemu", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}",
-        "--inputs", "{raw}/devices-platform/platform", "--out", "{out}", "--case", "mapped-bar", "--vcpus", "2",
-        "--set", "debug.mapped_testdev=true"]
+argv = ["tests/devices/run_platform.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
+        "--inputs", "{raw}/devices-platform/platform", "--out", "{out}", "--case", "mapped-bar", "--vcpus", "2"]
+launch = { debug = { io = { mapped_testdev = true } } }
 
 # display-probe (Bochs display plan Task 2): `[display] device = "bochs"`, the display (QEMU's bochs-display,
 # 1234:1111) at slot 1 with its EDID's preferred mode 1024 x 768. The stock bochs DRM driver (a module, with
@@ -139,9 +149,9 @@ argv = ["tests/devices/run_platform.py", "run", "--natemu", "{natemu_stub}", "--
 # first and 800x600 and 640x480; dmesg names bochs-drm with `Found bochs VGA, ID 0xb0c5.` and `Found EDID data blob.`;
 # the host's `natemu: mapped` line shows the framebuffer as one region decoding at BAR0. S5 ends the run.
 [suite.cases."display-probe"]
-argv = ["tests/devices/run_platform.py", "run", "--natemu", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}",
-        "--inputs", "{raw}/devices-platform/platform", "--out", "{out}", "--case", "display-probe", "--vcpus", "1",
-        "--set", "display.device=bochs"]
+argv = ["tests/devices/run_platform.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
+        "--inputs", "{raw}/devices-platform/platform", "--out", "{out}", "--case", "display-probe", "--vcpus", "1"]
+launch = { display = { device = "bochs" } }
 
 # The display through the control API (tests/devices/run_display.py's docstring: kms_pattern's picture, read back by
 # `framebuffer` and `snapshot`), each at 1 vCPU. Input: display.cpio with kms_pattern, built in the amd64 container
@@ -153,21 +163,28 @@ harness = "runner"
 params = { timeout = 600 }
 needs = { cores = 1, perf = true }
 
+[suite.launch]
+machine = { ram = "2G" }
+boot = { kernel = { image = "{raw}/devices-display/display/linux", initrd = "{raw}/devices-display/display/display.cpio" } }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
+
 # kms_pattern's 640 x 480 framebuffer (pitch 3200, offsets[0] 16 rows) read through the mapped descriptor and a
 # snapshot ({out}/display.png): every visible pixel is the pattern; display_changed announced the mode; quit.
 [suite.cases."display"]
-argv = ["tests/devices/run_display.py", "run", "--natemu", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}",
-        "--inputs", "{raw}/devices-display/display", "--out", "{out}", "--case", "display", "--vcpus", "1", "--set", "display.device=bochs"]
+argv = ["tests/devices/run_display.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
+        "--inputs", "{raw}/devices-display/display", "--out", "{out}", "--case", "display", "--vcpus", "1"]
+launch = { display = { device = "bochs" } }
 smoke = true
 
 # fbcon's tty1 with a few lines of text at 1024 x 768: the snapshot ({out}/boot-console.png) shows text; quit.
 [suite.cases."display-boot-console"]
-argv = ["tests/devices/run_display.py", "run", "--natemu", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}",
-        "--inputs", "{raw}/devices-display/display", "--out", "{out}", "--case", "display-boot-console", "--vcpus", "1", "--set", "display.device=bochs"]
+argv = ["tests/devices/run_display.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
+        "--inputs", "{raw}/devices-display/display", "--out", "{out}", "--case", "display-boot-console", "--vcpus", "1"]
+launch = { display = { device = "bochs" } }
 
 # No [display]: snapshot and framebuffer are -32001, query_status has no display, the guest has no 1234:1111; quit.
 [suite.cases."display-off"]
-argv = ["tests/devices/run_display.py", "run", "--natemu", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}",
+argv = ["tests/devices/run_display.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
         "--inputs", "{raw}/devices-display/display", "--out", "{out}", "--case", "display-off", "--vcpus", "1"]
 
 # run_display.py's self-check: the init's shell syntax, kms_pattern.c's geometry and pattern, the pixel comparisons'
@@ -189,31 +206,37 @@ harness = "runner"
 params = { timeout = 600 }
 needs = { cores = 1, perf = true }
 
+[suite.launch]
+machine = { ram = "2G" }
+boot = { kernel = { image = "{raw}/devices-console/console/linux", initrd = "{raw}/devices-console/console/console.cpio" } }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
+console = [{ id = "hvc0" }]
+
 # virtio-console on a host output (run_console.py's docstring): the guest writes 256 KiB of pattern to /dev/hvc0 and
 # powers off. The output is a pipe the runner reads only after the power-off began, so the device's power-off drain
 # must deliver the tail; the runner checks the bytes are exactly the pattern (no CR added) and `natemu: Power(1)`.
 # `-file` writes 1 MiB to a regular file instead (created by natemu).
 [suite.cases."console-file-mmio-1"]
-argv = ["tests/devices/run_console.py", "run", "--natemu", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}",
+argv = ["tests/devices/run_console.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
         "--inputs", "{raw}/devices-console/console", "--out", "{out}", "--case", "console-file", "--transport", "mmio", "--cpus", "1"]
 
 [suite.cases."console-file-mmio-2"]
-argv = ["tests/devices/run_console.py", "run", "--natemu", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}",
+argv = ["tests/devices/run_console.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
         "--inputs", "{raw}/devices-console/console", "--out", "{out}", "--case", "console-file", "--transport", "mmio", "--cpus", "2"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."console-file-pci-1"]
-argv = ["tests/devices/run_console.py", "run", "--natemu", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}",
+argv = ["tests/devices/run_console.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
         "--inputs", "{raw}/devices-console/console", "--out", "{out}", "--case", "console-file", "--transport", "pci", "--cpus", "1"]
 smoke = true
 
 [suite.cases."console-file-pci-2"]
-argv = ["tests/devices/run_console.py", "run", "--natemu", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}",
+argv = ["tests/devices/run_console.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
         "--inputs", "{raw}/devices-console/console", "--out", "{out}", "--case", "console-file", "--transport", "pci", "--cpus", "2"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."console-file-pci-1-file"]
-argv = ["tests/devices/run_console.py", "run", "--natemu", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}",
+argv = ["tests/devices/run_console.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
         "--inputs", "{raw}/devices-console/console", "--out", "{out}", "--case", "console-file", "--transport", "pci", "--cpus", "1", "--sink", "file"]
 
 # virtio-console on a Unix socket: the runner connects after the guest's ready marker, sends `ping NONCE` and 4 MiB of
@@ -221,20 +244,20 @@ argv = ["tests/devices/run_console.py", "run", "--natemu", "{natemu_stub}", "--r
 # nonce reversed and the pattern's SHA-256; the runner checks the reply, that the socket is gone after natemu exits,
 # and `natemu: Power(1)`.
 [suite.cases."console-socket-mmio-1"]
-argv = ["tests/devices/run_console.py", "run", "--natemu", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}",
+argv = ["tests/devices/run_console.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
         "--inputs", "{raw}/devices-console/console", "--out", "{out}", "--case", "console-socket", "--transport", "mmio", "--cpus", "1"]
 
 [suite.cases."console-socket-mmio-2"]
-argv = ["tests/devices/run_console.py", "run", "--natemu", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}",
+argv = ["tests/devices/run_console.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
         "--inputs", "{raw}/devices-console/console", "--out", "{out}", "--case", "console-socket", "--transport", "mmio", "--cpus", "2"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."console-socket-pci-1"]
-argv = ["tests/devices/run_console.py", "run", "--natemu", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}",
+argv = ["tests/devices/run_console.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
         "--inputs", "{raw}/devices-console/console", "--out", "{out}", "--case", "console-socket", "--transport", "pci", "--cpus", "1"]
 
 [suite.cases."console-socket-pci-2"]
-argv = ["tests/devices/run_console.py", "run", "--natemu", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}",
+argv = ["tests/devices/run_console.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
         "--inputs", "{raw}/devices-console/console", "--out", "{out}", "--case", "console-socket", "--transport", "pci", "--cpus", "2"]
 needs = { cores = 2, perf = true }
 
@@ -257,38 +280,43 @@ harness = "runner"
 params = { timeout = 600 }
 needs = { cores = 1, perf = true }
 
+[suite.launch]
+machine = { ram = "2G" }
+boot = { kernel = { image = "{raw}/devices-control/control/linux", initrd = "{raw}/devices-control/control/control.cpio" } }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
+
 # Every KeyCode pressed and released, KEYS_PER_SEND keys per send_input, each part reported by the guest before the
 # next: the keyboard's EV_KEY events are the Linux KEY_* of the runner's table, in order; then a second client holds
 # ShiftLeft and disconnects: the release arrives; then the sentinel KeyZ tap ends the stream. Ends with quit.
 [suite.cases."control-keyboard"]
-argv = ["tests/devices/run_control.py", "run", "--natemu", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}",
+argv = ["tests/devices/run_control.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
         "--inputs", "{raw}/devices-control/control", "--out", "{out}", "--case", "control-keyboard", "--vcpus", "1"]
 smoke = true
 
 [suite.cases."control-keyboard[2]"]
-argv = ["tests/devices/run_control.py", "run", "--natemu", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}",
+argv = ["tests/devices/run_control.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
         "--inputs", "{raw}/devices-control/control", "--out", "{out}", "--case", "control-keyboard", "--vcpus", "2"]
 needs = { cores = 2, perf = true }
 
 # dx 1000 sums to REL_X 1000, dy 40 is REL_Y +40, scroll dy 3 is REL_WHEEL -3 and -3 is +3, each button down and up;
 # the sentinel left click ends the stream.
 [suite.cases."control-mouse"]
-argv = ["tests/devices/run_control.py", "run", "--natemu", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}",
+argv = ["tests/devices/run_control.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
         "--inputs", "{raw}/devices-control/control", "--out", "{out}", "--case", "control-mouse", "--vcpus", "1"]
 
 # power_button: KEY_POWER down and up on the fixed "Power Button" (LNXPWRBN), then the init powers off: stopped
 # power_off, natemu: Power(1), exit status 0.
 [suite.cases."control-power-button"]
-argv = ["tests/devices/run_control.py", "run", "--natemu", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}",
+argv = ["tests/devices/run_control.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
         "--inputs", "{raw}/devices-control/control", "--out", "{out}", "--case", "control-power-button", "--vcpus", "1"]
 smoke = true
 
 # With machine.ps2=false: query_status while running (no ps2), send_input is -32001 naming ps2, quit ends the run with
 # stopped cancelled and exit status 2.
 [suite.cases."control-status"]
-argv = ["tests/devices/run_control.py", "run", "--natemu", "{natemu_stub}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}",
-        "--inputs", "{raw}/devices-control/control", "--out", "{out}", "--case", "control-status", "--vcpus", "1",
-        "--set", "machine.ps2=false"]
+argv = ["tests/devices/run_control.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
+        "--inputs", "{raw}/devices-control/control", "--out", "{out}", "--case", "control-status", "--vcpus", "1"]
+launch = { machine = { ps2 = false } }
 
 # run_control.py's self-check: the init's shell syntax and device lookup, KEY_CODES against protocol.rs, the event
 # format, the modules, the judges' negative controls; no VM.

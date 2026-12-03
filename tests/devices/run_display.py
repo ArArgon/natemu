@@ -357,7 +357,7 @@ CASES = {
 
 
 def boot(args, name: str, work: Path) -> Run:
-    return run_control.boot(args, name, work, CASES, 'display.cpio', 'display_case',
+    return run_control.boot(args, name, work, CASES, 'display_case',
                             lambda sock, serial, process: Driver(sock, serial, process, args.out))
 
 
@@ -404,7 +404,7 @@ def bench(args):
             d.quit_with(vm)
         args.case, args.vcpus = 'display-bench', 1
         work = args.out / 'natemu'; work.mkdir()
-        r = run_control.boot(args, 'display-bench', work, {'display-bench': types.SimpleNamespace(judge=None, drive=drive, words=(f'bench_bytes={args.bytes}',))}, 'display.cpio',
+        r = run_control.boot(args, 'display-bench', work, {'display-bench': types.SimpleNamespace(judge=None, drive=drive, words=(f'bench_bytes={args.bytes}',))},
                              'display_case', lambda sock, serial, process: Driver(sock, serial, process, args.out))
         if r.control.get('error'): raise RuntimeError(r.control['error'])
         result = dict(bench_line(r.serial), snapshot=r.control['snapshot'])
@@ -560,20 +560,19 @@ def main():
     prep = sub.add_parser('prepare')
     for name in ('kernel-deb', 'kernel', 'busybox-deb', 'kms-pattern', 'out'): prep.add_argument('--' + name, type=Path, required=True)
     runner = sub.add_parser('run')
-    for name in ('natemu', 'runtime', 'fexc', 'inputs', 'out'): runner.add_argument('--' + name, type=Path, required=True)
+    for name in ('natemu', 'launch', 'inputs', 'out'): runner.add_argument('--' + name, type=Path, required=True)
     runner.add_argument('--lock', type=Path, default=VM_LOCK, help='the VM lock file, held shared (default: the state root\'s)')
     runner.add_argument('--case', choices=sorted(CASES), required=True)
-    runner.add_argument('--set', action='append', default=[], metavar='KEY=VALUE', help="passed to the natemu CLI's --set")
     runner.add_argument('--vcpus', type=int, default=1)
     sub.add_parser('self-check')
     b = sub.add_parser('bench')
     b.add_argument('--emu', choices=('natemu', 'qemu'), required=True)
     for name in ('inputs', 'out'): b.add_argument('--' + name, type=Path, required=True)
-    for name in ('natemu', 'runtime', 'fexc', 'qemu'): b.add_argument('--' + name, type=Path)
+    for name in ('natemu', 'launch', 'qemu'): b.add_argument('--' + name, type=Path)
     b.add_argument('--bytes', type=int, default=1 << 30)
     b.add_argument('--snapshots', type=int, default=100)
-    b.add_argument('--natemu-set', dest='set', action='append', default=['display.device=bochs'], metavar='KEY=VALUE',
-                   help="natemu's --set (the bench harness adds the platform devices off)")
+    b.add_argument('--natemu-set', dest='set', action='append', default=[], metavar='KEY=VALUE',
+                   help="natemu's --set, over the launch file (the bench harness adds the platform devices off)")
     args = parser.parse_args()
     if args.command == 'bench': return bench(args)
     if args.command == 'prepare': return prepare(args)

@@ -591,7 +591,8 @@ params = { timeout = 1800 }
 
 [suite.cases.display-fill]
 argv = ["python3", "tests/devices/run_display.py", "bench", "--emu", "natemu", "--inputs", "{display_inputs}", "--out", "{out}",
-        "--natemu", "{natemu}", "--runtime", "{runtime}", "--fexc", "{fexc}"]
+        "--natemu", "{natemu}", "--launch", "{launch}"]
+launch = { machine = { ram = "2G" }, boot = { kernel = { image = "{display_inputs}/linux", initrd = "{display_inputs}/display.cpio" } }, engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }, display = { device = "bochs" } }
 
 [suite.cases.display-fill-qemu]
 argv = ["python3", "tests/devices/run_display.py", "bench", "--emu", "qemu", "--inputs", "{display_inputs}", "--out", "{out}",

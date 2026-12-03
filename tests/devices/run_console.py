@@ -73,6 +73,8 @@ import tempfile
 import threading
 import time
 
+from testkit.launch import Natemu
+from testkit.launchfile import LaunchFile
 from io_common import ROOT, VM_LOCK, clone, digest, stop_group, write_json
 from run_platform import KERNEL_DEB_SHA, KERNEL_SHA, KVER, busybox_from, module_closure, modules_dep, stopped
 
@@ -278,7 +280,7 @@ JUDGES = {'console-file': judge_file, 'console-socket': judge_socket}
 
 
 def prepare(args):
-    args.out.mkdir(parents=True, exist_ok=False)
+    args.out.mkdir(parents=True, exist_ok=True)
     assert digest(args.kernel) == KERNEL_SHA, 'not the pinned Debian kernel'
     assert digest(args.kernel_deb) == KERNEL_DEB_SHA, 'not the pinned Debian kernel package'
     clone(args.kernel, args.out / 'linux')
@@ -375,19 +377,12 @@ def boot(args, work: Path) -> Run:
                 folder = None
                 folder = Path(tempfile.mkdtemp(prefix='nm-', dir='/tmp'))
             sock_path = folder / SOCKET_NAME
-        backend = f'socket = {json.dumps(str(sock_path))}' if sock_path else f'output = {json.dumps(str(output.resolve()))}'
-        config = work / 'natemu.toml'
-        config.write_text(f'[machine]\ntransport = {{ console = "{args.transport}" }}\n\n[[console]]\nid = "hvc0"\n{backend}\n')
-        command = [str(args.natemu.resolve()), '--config', str(config.resolve()), '--runtime', str(args.runtime.resolve()),
-                   '--fexc', str(args.fexc.resolve()), '--kernel', str((args.inputs / 'linux').resolve()),
-                   '--initrd', str((args.inputs / 'console.cpio').resolve()), '--vcpus', str(args.cpus), '--ram', '2G',
-                   '--compile-cache', 'off', '--serial', str(serial.resolve()),
-                   '--cmdline', f'{CMDLINE} console_case={args.case.removeprefix("console-")} console_transport={args.transport}'
-                   f' console_blocks={len(written(args.sink)) // 4096}']
-        write_json(work / 'command.json', command)
-        env = {k: v for k, v in os.environ.items() if k not in ('NATEMU_PERF_LOG', 'NATEMU_COMPILE_CACHE')}   # settings the CLI reads (deprecated)
-        with (work / 'stdout.log').open('wb') as stdout, (work / 'stderr.log').open('wb') as stderr:
-            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, env=env, start_new_session=True)
+        launch = LaunchFile.load(args.launch).set('machine.vcpus', args.cpus).set('machine.transport.console', args.transport)
+        launch.set('console.hvc0.socket' if sock_path else 'console.hvc0.output', str(sock_path or output.resolve()))
+        launch.set('boot.kernel.cmdline', f'{CMDLINE} console_case={args.case.removeprefix("console-")} console_transport={args.transport}'
+                   f' console_blocks={len(written(args.sink)) // 4096}')
+        with Natemu(args.natemu, launch, work) as vm:
+            process = vm.proc
             try:
                 while process.poll() is None:
                     if time.monotonic() - started >= VM_SECONDS:
@@ -447,11 +442,11 @@ def boot(args, work: Path) -> Run:
 
 
 def run(args):
-    args.out.mkdir(parents=True, exist_ok=False)
+    args.out.mkdir(parents=True, exist_ok=True)      # the framework put launch.toml there
     manifest = json.loads((args.inputs / 'inputs.json').read_text())
     for name, sha in manifest['outputs'].items(): assert digest(args.inputs / name) == sha, name
     name = f'{args.case}-{args.transport}-{args.cpus}' + (f'-{args.sink}' if args.case == 'console-file' else '')
-    write_json(args.out / 'manifest.json', {'artifacts': {str(p.resolve()): digest(p) for p in (args.natemu, args.runtime, args.fexc, Path(__file__))},
+    write_json(args.out / 'manifest.json', {'artifacts': {str(p.resolve()): digest(p) for p in (args.natemu, args.launch, Path(__file__))},
                                             'inputs': manifest, 'case': args.case, 'transport': args.transport, 'vcpus': args.cpus,
                                             'sink': args.sink, 'seconds_per_vm': VM_SECONDS})
     with args.lock.open('a') as lock:
@@ -558,7 +553,7 @@ def main():
     prep = sub.add_parser('prepare')
     for name in ('kernel-deb', 'kernel', 'busybox-deb', 'out'): prep.add_argument('--' + name, type=Path, required=True)
     runner = sub.add_parser('run')
-    for name in ('natemu', 'runtime', 'fexc', 'inputs', 'out'): runner.add_argument('--' + name, type=Path, required=True)
+    for name in ('natemu', 'launch', 'inputs', 'out'): runner.add_argument('--' + name, type=Path, required=True)
     runner.add_argument('--lock', type=Path, default=VM_LOCK, help='the VM lock file, held shared (default: the state root\'s)')
     runner.add_argument('--case', choices=CASES, required=True)
     runner.add_argument('--transport', choices=('mmio', 'pci'), required=True)

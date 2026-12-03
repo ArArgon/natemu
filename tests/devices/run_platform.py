@@ -29,6 +29,8 @@ import tarfile
 import time
 from typing import Callable
 
+from testkit.launch import Natemu
+from testkit.launchfile import LaunchFile
 from io_common import ROOT, VM_LOCK, clone, digest, stop_group, write_json
 
 KVER = '6.12.107+deb13-amd64'
@@ -1046,7 +1048,7 @@ def modules_dep(modules: dict) -> str:
 
 
 def prepare(args):
-    args.out.mkdir(parents=True, exist_ok=False)
+    args.out.mkdir(parents=True, exist_ok=True)
     assert digest(args.kernel) == KERNEL_SHA, 'not the pinned Debian kernel'
     assert digest(args.kernel_deb) == KERNEL_DEB_SHA, 'not the pinned Debian kernel package'
     clone(args.kernel, args.out / 'linux')
@@ -1090,17 +1092,11 @@ def boot(args, name: str, work: Path) -> Run:
     """One VM for case `name`: started, watched for the trigger marker, stopped at VM_SECONDS."""
     case = CASES[name]
     words = [*case.words, f'platform_case={name}', *(['platform_skip_capability'] if args.skip_capability else [])]
-    command = [str(args.natemu.resolve()), '--runtime', str(args.runtime.resolve()), '--fexc', str(args.fexc.resolve()),
-               '--kernel', str((args.inputs / 'linux').resolve()), '--initrd', str((args.inputs / 'platform.cpio').resolve()),
-               '--vcpus', str(args.vcpus), '--ram', '2G', '--compile-cache', 'off', '--serial', str((work / 'serial.log').resolve()),
-               '--cmdline', ' '.join([CMDLINE, *words])]
-    for setting in args.set: command += ['--set', setting]
-    write_json(work / 'command.json', command)
-    env = {k: v for k, v in os.environ.items() if k not in ('NATEMU_PERF_LOG', 'NATEMU_COMPILE_CACHE')}   # settings the CLI reads (deprecated)
+    launch = LaunchFile.load(args.launch).set('machine.vcpus', args.vcpus).set('boot.kernel.cmdline', ' '.join([CMDLINE, *words]))
     serial = work / 'serial.log'
     started, timeout, triggered = time.monotonic(), False, None
-    with (work / 'stdout.log').open('wb') as stdout, (work / 'stderr.log').open('wb') as stderr:
-        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, env=env, start_new_session=True)
+    with Natemu(args.natemu, launch, work) as vm:
+        process = vm.proc
         try:
             while process.poll() is None:
                 if triggered is None and serial.exists() and TRIGGER.search(serial.read_text(errors='replace').replace('\r', '')):
@@ -1121,11 +1117,11 @@ def boot(args, name: str, work: Path) -> Run:
 
 
 def run(args):
-    args.out.mkdir(parents=True, exist_ok=False)
+    args.out.mkdir(parents=True, exist_ok=True)      # the framework put launch.toml there
     manifest = json.loads((args.inputs / 'inputs.json').read_text())
     for name, sha in manifest['outputs'].items(): assert digest(args.inputs / name) == sha, name
-    write_json(args.out / 'manifest.json', {'artifacts': {str(p.resolve()): digest(p) for p in (args.natemu, args.runtime, args.fexc, Path(__file__))},
-                                            'inputs': manifest, 'cases': args.case, 'set': args.set, 'vcpus': args.vcpus,
+    write_json(args.out / 'manifest.json', {'artifacts': {str(p.resolve()): digest(p) for p in (args.natemu, args.launch, Path(__file__))},
+                                            'inputs': manifest, 'cases': args.case, 'vcpus': args.vcpus,
                                             'skip_capability': args.skip_capability, 'seconds_per_vm': VM_SECONDS})
     results = []
     with args.lock.open('a') as lock:
@@ -1279,10 +1275,9 @@ def main():
     prep = sub.add_parser('prepare')
     for name in ('kernel-deb', 'kernel', 'busybox-deb', 'out'): prep.add_argument('--' + name, type=Path, required=True)
     runner = sub.add_parser('run')
-    for name in ('natemu', 'runtime', 'fexc', 'inputs', 'out'): runner.add_argument('--' + name, type=Path, required=True)
+    for name in ('natemu', 'launch', 'inputs', 'out'): runner.add_argument('--' + name, type=Path, required=True)
     runner.add_argument('--lock', type=Path, default=VM_LOCK, help='the VM lock file, held shared (default: the state root\'s)')
     runner.add_argument('--case', nargs='+', choices=sorted(CASES), required=True, help='one VM each, in this order')
-    runner.add_argument('--set', action='append', default=[], metavar='KEY=VALUE', help="passed to the natemu CLI's --set")
     runner.add_argument('--vcpus', type=int, default=1)
     runner.add_argument('--skip-capability', action='store_true',
                         help='pvpanic-panic: panic without checking the capability file first (a failure demonstration)')

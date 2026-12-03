@@ -65,6 +65,8 @@ import time
 
 import control_client
 from control_client import Control, RpcError, key, tap
+from testkit.launch import Natemu
+from testkit.launchfile import LaunchFile
 from io_common import ROOT, VM_LOCK, clone, digest, stop_group, write_json
 from run_platform import KERNEL_DEB_SHA, KERNEL_SHA, KVER, busybox_from, busybox_applets, module_closure, modules_dep, stopped
 
@@ -549,24 +551,19 @@ def socket_folder(work: Path) -> tuple[Path, bool]:
     return folder, True
 
 
-def boot(args, name: str, work: Path, cases=None, cpio='control.cpio', key='control_case', driver=None) -> Run:
+def boot(args, name: str, work: Path, cases=None, key='control_case', driver=None) -> Run:
     """One VM for case `name`, its driver on a thread; stopped at VM_SECONDS, or 20 s after the driver ended. Another
-    runner of this family (run_display.py) passes its own cases, initramfs, command-line key and Driver."""
+    runner of this family (run_display.py) passes its own cases, command-line key and Driver."""
     case = (cases or CASES)[name]
     folder, made = socket_folder(work)
     sock = folder / 'c.sock'
     serial = work / 'serial.log'
-    command = [str(args.natemu.resolve()), '--runtime', str(args.runtime.resolve()), '--fexc', str(args.fexc.resolve()),
-               '--kernel', str((args.inputs / 'linux').resolve()), '--initrd', str((args.inputs / cpio).resolve()),
-               '--vcpus', str(args.vcpus), '--ram', '2G', '--compile-cache', 'off', '--serial', str(serial.resolve()),
-               '--cmdline', ' '.join([CMDLINE, *getattr(case, 'words', ()), f'{key}={name}']), '--set', f'control.socket={sock}']
-    for setting in args.set: command += ['--set', setting]
-    write_json(work / 'command.json', command)
-    env = {k: v for k, v in os.environ.items() if k not in ('NATEMU_PERF_LOG', 'NATEMU_COMPILE_CACHE')}   # settings the CLI reads (deprecated)
+    launch = LaunchFile.load(args.launch).set('machine.vcpus', args.vcpus).set('control.socket', str(sock))
+    launch.set('boot.kernel.cmdline', ' '.join([CMDLINE, *getattr(case, 'words', ()), f'{key}={name}']))
     started, timeout = time.monotonic(), False
     try:
-        with (work / 'stdout.log').open('wb') as stdout, (work / 'stderr.log').open('wb') as stderr:
-            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, env=env, start_new_session=True)
+        with Natemu(args.natemu, launch, work, [w for kv in getattr(args, 'set', ()) for w in ('--set', kv)]) as vm:
+            process = vm.proc
             driver = (driver or Driver)(sock, serial, process)
             drive_case = case.drive if callable(case.drive) else globals()[case.drive]
 
@@ -603,7 +600,7 @@ def prepare(args, init=INIT, modules=MODULES, applets=APPLETS, cpio='control.cpi
     """The initramfs: BusyBox with `applets`, `modules` and what they need, `init`, and `files` (path in the root ->
     an executable to copy there; run_display.py's kms_pattern)."""
     files = files or {}
-    args.out.mkdir(parents=True, exist_ok=False)
+    args.out.mkdir(parents=True, exist_ok=True)
     assert digest(args.kernel) == KERNEL_SHA, 'not the pinned Debian kernel'
     assert digest(args.kernel_deb) == KERNEL_DEB_SHA, 'not the pinned Debian kernel package'
     clone(args.kernel, args.out / 'linux')
@@ -646,13 +643,13 @@ def prepare(args, init=INIT, modules=MODULES, applets=APPLETS, cpio='control.cpi
 def run(args, cases=None, boot=boot, libs=()):
     """One case's VM, judged; results.json in --out. run_display.py passes its cases, boot and extra libraries."""
     cases = cases or CASES
-    args.out.mkdir(parents=True, exist_ok=False)
+    args.out.mkdir(parents=True, exist_ok=True)      # the framework put launch.toml there
     manifest = json.loads((args.inputs / 'inputs.json').read_text())
     for name, sha in manifest['outputs'].items(): assert digest(args.inputs / name) == sha, name
     client = [Path(m.__file__).resolve() for m in (control_client, *libs)]
     main = Path(sys.modules['__main__'].__file__).resolve()
-    write_json(args.out / 'manifest.json', {'artifacts': {str(p.resolve()): digest(p) for p in (args.natemu, args.runtime, args.fexc, main, *client)},
-                                            'inputs': manifest, 'case': args.case, 'set': args.set, 'vcpus': args.vcpus,
+    write_json(args.out / 'manifest.json', {'artifacts': {str(p.resolve()): digest(p) for p in (args.natemu, args.launch, main, *client)},
+                                            'inputs': manifest, 'case': args.case, 'vcpus': args.vcpus,
                                             'seconds_per_vm': VM_SECONDS})
     with args.lock.open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_SH)          # the VM lock, shared as the other Linux runners hold it
@@ -861,10 +858,9 @@ def main():
     prep = sub.add_parser('prepare')
     for name in ('kernel-deb', 'kernel', 'busybox-deb', 'out'): prep.add_argument('--' + name, type=Path, required=True)
     runner = sub.add_parser('run')
-    for name in ('natemu', 'runtime', 'fexc', 'inputs', 'out'): runner.add_argument('--' + name, type=Path, required=True)
+    for name in ('natemu', 'launch', 'inputs', 'out'): runner.add_argument('--' + name, type=Path, required=True)
     runner.add_argument('--lock', type=Path, default=VM_LOCK, help='the VM lock file, held shared (default: the state root\'s)')
     runner.add_argument('--case', choices=sorted(CASES), required=True)
-    runner.add_argument('--set', action='append', default=[], metavar='KEY=VALUE', help="passed to the natemu CLI's --set")
     runner.add_argument('--vcpus', type=int, default=1)
     sub.add_parser('self-check')
     args = parser.parse_args()
