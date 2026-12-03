@@ -73,7 +73,7 @@ def main():
     # host-wait: COM1 is standard output, a pipe nobody reads, so its output blocks once the pipe fills.
     lf.set('serial.output', 'stdout' if a.case == 'host-wait' else str(out / 'vm' / 'serial.txt'))
     problems = []
-    with Natemu(a.stub, lf, out / 'vm', stdout_pipe=a.case == 'host-wait') as vm:
+    with Natemu(a.stub, lf, out / 'vm', stdout=subprocess.PIPE if a.case == 'host-wait' else None) as vm:
         p = vm.proc
         text = lambda: err_path.read_text(errors='replace')
         alive = lambda why: p.poll() is None or problems.append(f'the run ended {why}')
