@@ -1,6 +1,6 @@
 """Straight-line x86 program corpora (spec R2): a generator builds the corpus on any machine, seeding runs it under the
 pinned QEMU (or real x86) once and locks one answer hash per program, and every run compares natemu's normalized final
-state with that hash. Nothing reads natemu-raw.
+state with that hash. Nothing reads a folder outside the framework's cache.
 
 The normalized state is exactly what tools/reference/ref.py:compare compares: the 16 GPRs, RFLAGS under the mask its
 rules derive from the program's own annotations (flags.analyze), RIP, and the program's memory regions.

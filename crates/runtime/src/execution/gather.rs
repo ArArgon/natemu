@@ -12,7 +12,7 @@
 //! At a fault on element k (the first faulting element: faults are delivered right to left), elements 0..k-1 are complete:
 //! their destination elements loaded where their mask was set, their mask elements 0; nothing else of either register
 //! changes, neither the mask elements from k on (not normalised) nor the parts no element covers. This is the reference AMD
-//! machine's state (`natemu-raw/gather-20261105-01/probe`, user mode: every form, k = 0..n-1), which the SDM allows (it
+//! machine's state (the November 5 gather probe, user mode: every form, k = 0..n-1), which the SDM allows (it
 //! lets elements left of the fault complete or not, and the unused parts be zeroed or not, at an exception); the SDM's
 //! pseudocode extends the mask MSBs before its loop, which no restart can tell from this (only the MSB is ever read).
 //! Returning to the instruction restarts it from that state. If an element completed before the fault met a data

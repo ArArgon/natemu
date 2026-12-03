@@ -1,6 +1,6 @@
 """Runner scripts (spec R13.2): a case runs one tests/<family>/run_*.py invocation, unchanged in what it
 checks, with its inputs from the framework's input root (testkit.inputs; NATEMU_RAW_ROOT points there, never at
-natemu-raw), its writable state in the machine's state folder (NATEMU_STATE_ROOT), and its QEMU answers in locked mode
+any other folder), its writable state in the machine's state folder (NATEMU_STATE_ROOT), and its QEMU answers in locked mode
 (NATEMU_ANSWERS=locked, the family's tests.lock [answers]): it never starts QEMU. Seeding is a run with
 TESTKIT_SEED_ANSWERS=1 (QEMU runs, each case's answers go to <run>/answers/<case>.jsonl), then
 `natemu-test lock FAMILY --from-run RUN [RUN ...]` (tools/reference/answers.py); two seeding runs keep only the provisional

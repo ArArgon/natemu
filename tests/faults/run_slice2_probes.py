@@ -270,7 +270,7 @@ def main():
     host, runtime = program_harness.release_build()
     a.out.mkdir(parents=True, exist_ok=True)
     built = {p['name']: build(p) for p in PROBES}
-    from raw_root import RAW_ROOT      # (NATEMU_RAW_ROOT, else natemu-raw beside the main checkout)
+    from raw_root import RAW_ROOT      # (NATEMU_RAW_ROOT, else the framework's input root)
     qemu = a.qemu or RAW_ROOT / 'reference-slice1-20261026-01' / 'pin' / 'qemu-x86_64-static'
     # The loop probes' expected states: their unrolled form interpreted (tests/faults/slice2_expected.py; RIP is not compared
     # here: the VM stops at the looping form's `end`).

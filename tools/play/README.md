@@ -98,7 +98,7 @@ Custom addresses/subnets, automatic ports, live rule changes and IPv6 are unsupp
 
 ## Compatibility and image details
 
-The stub's command line is named since November 5 (clap). Scripts kept as evidence in natemu-raw use the older
+The stub's command line is named since November 5 (clap). Older scripts use the older
 positional form, `natemu RUNTIME FEXC BZIMAGE [OPTIONS]`, which the stub no longer accepts: run them against a stub built
 before that change, or rewrite the first three arguments as `--runtime`, `--fexc` and `--kernel`.
 

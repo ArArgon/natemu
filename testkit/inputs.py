@@ -1,4 +1,4 @@
-"""The input root: one cache entry laid out like natemu-raw that holds exactly the inputs the old runners (tools/run_*.py)
+"""The input root: one cache entry laid out as the old runners expect, which holds exactly the inputs the old runners (tools/run_*.py)
 read, each built on this machine from a recipe in the repo or a pinned download (spec R14), never copied. Run an old
 runner against it with NATEMU_RAW_ROOT=<root()> and NATEMU_STATE_ROOT=<a writable folder>: the entry is read-only and
 the runners' locks and caches go to the state root (tools/raw_root.py). Answers (expected.json) are not inputs: they

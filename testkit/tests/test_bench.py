@@ -218,8 +218,8 @@ def test_a_bench_at_round_runs_the_profiling_residents_of_its_revision(monkeypat
     monkeypatch.setattr(resources, 'fetch', lambda name: tmp_path / name)
     n = SimpleNamespace(stub='n', runtime='r', host='h', entry='e')
     spec = {'argv': ['x', '{runtime_perf}', '{runtime_profile}']}
-    here = bench.HARNESS._values(spec, tmp_path, n, 'f', None)
-    at = bench.HARNESS._values(spec, tmp_path, n, 'f', None, rev='0c962ff4')
+    here = bench.HARNESS._values(spec, tmp_path, n, 'f')
+    at = bench.HARNESS._values(spec, tmp_path, n, 'f', rev='0c962ff4')
     assert (here['runtime_perf'], here['runtime_profile']) == (tmp_path / 'perf-here', tmp_path / 'profile-here')
     assert (at['runtime_perf'], at['runtime_profile']) == (tmp_path / 'perf-runtime-at-0c962ff4', tmp_path / 'profile-runtime-at-0c962ff4')
 

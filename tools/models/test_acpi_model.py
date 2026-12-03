@@ -1,6 +1,7 @@
 """Negative controls for acpi_model.py. Run: python3 tools/models/test_acpi_model.py  (or python3 -m unittest).
 
-Uses an N=2 loader dump: $L2_DUMP, else one made with target/release/natemu-host (skipped when neither exists).
+Uses an N=2 loader dump: $L2_DUMP, else one made with the framework's natemu build (testkit.artifacts.natemu), the
+framework's Debian kernel and a launch file written by testkit.launchfile (skipped when the build is not in the cache).
 Each control corrupts one thing in memory, re-checksums the touched table, and requires the matching rule."""
 import os
 import pathlib
@@ -12,22 +13,26 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools'))
-from raw_root import RAW_ROOT  # noqa: E402
+sys.path.insert(0, str(ROOT))
 from models import acpi_model as am  # noqa: E402
 
-KERNEL = RAW_ROOT / 'kernel-census-20261028-01/dl/linux'
-HOST = ROOT / 'target/release/natemu-host'
 
 
 def dump_n2():
     if os.environ.get('L2_DUMP'):
         return pathlib.Path(os.environ['L2_DUMP']).read_bytes()
-    if not (HOST.exists() and KERNEL.exists()):
-        raise unittest.SkipTest('no L2_DUMP and no natemu-host/kernel to make one')
+    from testkit import artifacts, cache, launchfile, resources
+    try:
+        with cache.peek():
+            n, fexc, kernel = artifacts.natemu(), artifacts.fexc(), resources.fetch('debian-netboot-linux')
+    except cache.Miss as e:
+        raise unittest.SkipTest(f'no L2_DUMP and the framework has not prepared natemu, fexc and the kernel ({e})')
     with tempfile.TemporaryDirectory() as d:
         p = pathlib.Path(d) / 'n2.dump'
-        subprocess.run([HOST, 'unused', 'boot-linux', 'unused', KERNEL, '--ram', '0x8000000', '--load-only',
-                        '--vcpus', '2', '--dump', p], check=True, capture_output=True, timeout=300)
+        launch = launchfile.write({'machine': {'ram': '128M', 'vcpus': 2}, 'boot': {'kernel': {'image': str(kernel)}},
+                                   'engine': {'fexc': str(fexc), 'runtime': str(n.runtime)}}, pathlib.Path(d) / 'launch.toml')
+        subprocess.run([n.host, '--config', launch, 'unused', 'boot-linux', '--load-only', '--dump', p],
+                       check=True, capture_output=True, timeout=300)
         return p.read_bytes()
 
 

@@ -79,7 +79,7 @@ needs = { exclusive = true, why = "a wall-clock bound on disk work (qcow write-z
 name = "python"
 kind = "units"
 harness = "units"
-params = { tool = "pytest", exclude = ["tools/test_vm_lock.py", "tools/test_check_setup.py"], fexc = true }
+params = { tool = "pytest", exclude = ["tools/test_vm_lock.py", "tools/test_check_setup.py"], fexc = true, natemu = true }
 batch = 8
 
 [[suite]]

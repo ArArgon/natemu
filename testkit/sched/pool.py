@@ -1,6 +1,6 @@
 """The machine's claim pool (spec R4): one flock'd JSON state per machine, shared by every run from every worktree.
 Decisions come from testkit.sched.policy; the pool only stores state, prunes requests whose owner died, and answers
-why a request waits. Interop with the old runners (R4.7, R4.9): `vm_lock(grant)` takes natemu-raw/.vm.lock shared for
+why a request waits. Interop with scripts run by hand (R4.7, R4.9): `vm_lock(grant)` takes the state folder's .vm.lock shared for
 shared VM work and exclusively for a window, and `outside_vms()` lists VM processes the framework did not start."""
 import contextlib
 import dataclasses
@@ -182,30 +182,16 @@ class Pool:
             return f'waiting for cores: {used}/{self.cfg.p_cores} performance cores in use'
 
 
-def raw_root() -> pathlib.Path | None:
-    """The old runners' folder (tools/raw_root.py's rule), when it exists on this machine."""
-    try:
-        common = subprocess.run(['git', '-C', str(paths.repo_root()), 'rev-parse', '--path-format=absolute', '--git-common-dir'],
-                                capture_output=True, text=True, check=True).stdout.strip()
-        root = pathlib.Path(os.environ.get('NATEMU_RAW_ROOT') or pathlib.Path(common).parent.parent / 'natemu-raw')
-    except (OSError, subprocess.CalledProcessError):
-        return None
-    return root if root.is_dir() else None
-
-
-def vm_lock_file() -> pathlib.Path | None:
-    """The old runners' VM lock (tools/raw_root.py STATE_ROOT): in $NATEMU_STATE_ROOT, else in the raw root."""
-    s = os.environ.get('NATEMU_STATE_ROOT')
-    root = pathlib.Path(s) if s else raw_root()
-    return root / '.vm.lock' if root is not None and root.is_dir() else None
+def vm_lock_file() -> pathlib.Path:
+    """The machine's VM lock: one file in the framework's state folder, shared with tools/vmlock.py (hand runs)."""
+    return paths.state_dir() / '.vm.lock'
 
 
 @contextlib.contextmanager
 def vm_lock(grant: Grant, lock_file: pathlib.Path | None = None):
-    """Hold the old runners' VM lock for this grant: exclusively for a window, shared otherwise. No-op without natemu-raw."""
+    """Hold the VM lock for this grant: exclusively for a window, shared otherwise."""
     f = lock_file or vm_lock_file()
-    if f is None:
-        yield; return
+    f.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(f, os.O_RDWR | os.O_CREAT, 0o644)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX if grant.core_class == 'X' else fcntl.LOCK_SH); yield
@@ -228,10 +214,10 @@ def outside_vms() -> list[str]:
 
 
 def external_busy(lock_file: pathlib.Path | None = None) -> str:
-    """Why a window cannot open now, or '' (R4.7, R4.9): an old runner holds natemu-raw/.vm.lock, or VMs run that the
+    """Why a window cannot open now, or '' (R4.7, R4.9): a script run by hand (tools/vmlock.py, `lockf -k`) holds the VM lock, or VMs run that the
     framework did not start (an exclusive window opens only on a drained machine, so any VM process is outside it)."""
     f = lock_file or vm_lock_file()
-    if f is not None and f.exists():
+    if f.exists():
         fd = os.open(f, os.O_RDWR)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB); fcntl.flock(fd, fcntl.LOCK_UN)

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run a command under the shared VM lock, for anything that starts a VM outside tools/natemu-test (which takes it itself).
 
-    python3 tools/vmlock.py shared|exclusive COMMAND [ARG ...]      lock: NATEMU_STATE_ROOT/.vm.lock (default NATEMU_RAW_ROOT)
+    python3 tools/vmlock.py shared|exclusive COMMAND [ARG ...]      lock: the framework's state folder's .vm.lock (testkit.paths.state_dir())
 
 First it queues in the test framework's scheduler (testkit.sched.pool, the machine's one queue; `tools/natemu-test
 status` shows it) as a run of its own: exclusive for `exclusive`, one core for `shared`. So VMs started this way wait
@@ -20,9 +20,10 @@ The grant is held by this process id, which the command keeps (exec), so it last
 scheduler then drops it as it drops any grant whose owner has died. The command gets NATEMU_VMLOCK_HELD=shared|exclusive:
 the scripts under tests/ that no suite runs refuse to start without it (tests/lib/testenv.py)."""
 import fcntl, os, pathlib, sys, time, uuid
-from raw_root import STATE_ROOT
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+from testkit import paths  # noqa: E402
 GIVE_BACK = 10.0
 
 
@@ -52,7 +53,9 @@ def main():
     mode, command = sys.argv[1], sys.argv[2:]
     if os.environ.get('NATEMU_VM_LOCK_HELD') == '1' or os.environ.get('TESTKIT_CONTROLLER_PID'):
         os.execvp(command[0], command)                 # a framework unit: its controller holds the claim and the lock
-    fd = os.open(STATE_ROOT / '.vm.lock', os.O_RDWR | os.O_CREAT, 0o644)
+    lock = paths.state_dir() / '.vm.lock'          # the file testkit.sched.pool.vm_lock takes
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o644)
     fw = framework()
     if fw is None:
         take(fd, mode, blocking=True)

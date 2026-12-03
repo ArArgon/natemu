@@ -8,7 +8,8 @@ TOOLS = pathlib.Path(__file__).resolve().parent
 
 class VmLock(unittest.TestCase):
     def setUp(self):
-        self.d = tempfile.TemporaryDirectory(); self.path = pathlib.Path(self.d.name, '.vm.lock'); self.path.touch()
+        self.d = tempfile.TemporaryDirectory(); self.path = pathlib.Path(self.d.name, 'cache', 'state', '.vm.lock')
+        self.path.parent.mkdir(parents=True); self.path.touch()
         self.vmlock = os.open(self.path, os.O_RDWR)
     def tearDown(self): os.close(self.vmlock); self.d.cleanup()
 
@@ -42,9 +43,9 @@ class VmLock(unittest.TestCase):
         # a private queue too: vmlock.py queues in the framework's scheduler first (never the machine's real one here),
         # and that queue does not wait for the machine's real VMs: an exclusive grant waits while any natemu or QEMU
         # process runs outside its pool (testkit.sched.pool.outside_vms), which every VM of a running test run is
-        env = dict(os.environ, NATEMU_RAW_ROOT=self.d.name, NATEMU_TEST_CACHE=os.path.join(self.d.name, 'cache'),
+        env = dict(os.environ, NATEMU_TEST_CACHE=os.path.join(self.d.name, 'cache'),
                    TESTKIT_IGNORE_OUTSIDE_VMS='1')
-        for k in ('NATEMU_STATE_ROOT', 'NATEMU_VM_LOCK_HELD', 'TESTKIT_CONTROLLER_PID'): env.pop(k, None)
+        for k in ('NATEMU_RAW_ROOT', 'NATEMU_STATE_ROOT', 'NATEMU_VM_LOCK_HELD', 'TESTKIT_CONTROLLER_PID'): env.pop(k, None)
         for mode, other_shared_ok in (('shared', True), ('exclusive', False)):
             # it holds the lock once it has started and queued: wait for that, not a fixed time
             p = subprocess.Popen([sys.executable, TOOLS / 'vmlock.py', mode, 'sleep', '4'], env=env); self.addCleanup(p.kill)

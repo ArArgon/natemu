@@ -262,7 +262,7 @@ listener release is checked after exit. Retained sources, failures and review:
 Not yet covered:
 IPv6/ICMPv6, a separate contained process, combined disk+network load.
 
-Throughput (November 12, 2 vCPUs, iperf3 to the host, `natemu-raw/net-slirp-20261112-01/vmm-compare-01`):
+Throughput (November 12, 2 vCPUs, iperf3 to the host, a one-off comparison run):
 upload ~3.5 Gbit/s, download ~5.7 Gbit/s, 8 streams each way ~3.4/2.75 Gbit/s (checksum
 offloads on: upload +10%, 8 streams each way +10%/+30%, download unchanged); QEMU 11.1
 x86 TCG with the same libslirp: ~0.77/1.7/0.55/0.48 Gbit/s. Before the pipelined TX
@@ -278,7 +278,7 @@ host: the kick, the owner thread, the backend thread and back are three thread w
 cold cores (~130 us each to wake, every step 2-3x slower than on a warm core; the
 user-interactive QoS class for both threads made no difference); the other half is the
 guest's own send/receive path. Fusing the owner and backend hops is the lever if idle
-latency matters (natemu-raw/ping-20261113-01). A UDP flood toward the guest beyond what it takes is
+latency matters (November 13 ping runs). A UDP flood toward the guest beyond what it takes is
 dropped at the backend's 4096-frame queue. Every RX frame and TX packet is still its
 own request (one capture, copy and publication each).
 
@@ -403,8 +403,8 @@ fixed, the redirection hint as lowest priority; (h) the command register accepts
 writes to reserved bits and I/O Space (upstream's behaviour); (i) a BAR moved outside
 the window does not decode; (j) no ECAM/MCFG, no PCIe, no hotplug, 32-bit BAR only.
 
-Evidence: acceptance in `natemu-raw/pci-accept-20261113-01` (network 15/15 at 1/2/4
+Evidence: acceptance of November 13 (network 15/15 at 1/2/4
 vCPUs, block 6/6, I/O coverage over PCI passing apart from the host-full case, which
-fails identically on MMIO). Exit counts in `natemu-raw/pci-smoke-20261113-01`, the
+fails identically on MMIO). Exit counts of the November 13 smoke run, the
 same boot-and-disk workload at 2 vCPUs: MMIO 409 EOI exits, 409 status reads, 409
 acknowledges and 2,476 device exits; PCI 0, 0, 0 and 1,772.

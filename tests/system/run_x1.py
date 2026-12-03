@@ -223,7 +223,7 @@ def cases():
     # UMIP (CPUID.7.0:ECX[2], CR4 bit 11; SDM Vol.2 SGDT, SIDT, SLDT, SMSW, STR: "#GP(0) If CR4.UMIP = 1 and CPL > 0", every
     # form; Vol.3 2.5). At CPL 0 each runs; at CPL 3 each form is #GP(0) at its RIP with its destination unwritten, before
     # any operand access (an unmapped operand still #GP, as pinned QEMU checks it at translation); with UMIP set then cleared
-    # each runs at CPL 3. The reference AMD machine's CPL 3 probe: natemu-raw/umip-20261104-01/probe.
+    # each runs at CPL 3. The reference AMD machine's CPL 3 probe of November 4.
     umip_on = 'mov rax, cr4\nbts rax, 11\nmov cr4, rax\nmov r13, cr4\n'
     out.append(('umip-cpl0', umip_on + 'mov r15, cr0\nmov qword ptr [0x500000], -1\nmov qword ptr [0x500008], -1\nsgdt [0x500000]\n'
                 'sidt [0x500010]\nmov rax, -1\nsldt eax\nmov rbx, -1\nstr ebx\nsmsw rcx\nmov r14, 1', '',

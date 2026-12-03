@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One Debian boot timed to its end-point line, natemu or QEMU (from natemu-raw/qcmp-20261103-01/boot.py; the timing and
+"""One Debian boot timed to its end-point line, natemu or QEMU (from the November 3 qcmp boot script; the timing and
 record are that script's, natemu now runs as the `natemu` stub with named arguments).
 
     python3 tools/bench/boot.py --out DIR --name NAME --emu natemu|qemu-multi|qemu-single --vcpus N --kernel BZIMAGE

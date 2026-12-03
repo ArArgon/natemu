@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One benchmark boot of the bench initramfs, natemu or QEMU (from natemu-raw/bench-20261105-03/scripts/bench.py; the
+"""One benchmark boot of the bench initramfs, natemu or QEMU (from the November 5 bench script; the
 measurement, verification and record are that script's, natemu now runs as the `natemu` stub with named arguments).
 
     python3 tools/bench/run.py --out DIR --name NAME --emu natemu|qemu-multi|qemu-single|qemu-multi-max --vcpus N
@@ -24,12 +24,12 @@ target/release/natemu) started from `--launch`, the case's launch file (the fram
 engine.runtime, engine.compile_cache); the boot sets the kernel, command line, vCPUs, RAM and serial file on it, plus the
 timing log, the sampler and the counters its options ask for; each `--natemu-set KEY=VALUE` is passed on as `--set KEY=VALUE`.
 Natemu's own files are in DIR/NAME/ (launch.toml, stdout.log, stderr.log). QEMU: TCG
-thread=multi or single, the board and CPU model of natemu-raw/qcmp-20261103-01 (`-max`: `-cpu max`). JOBS defaults to
+thread=multi or single, the board and CPU model of the November 3 qcmp runs (`-max`: `-cpu max`). JOBS defaults to
 VCPUS. The guest powers off after its last VERIFY line; the whole boot (both runs) is capped at `--cap` s (default 600): a
 capped boot is recorded (`capped`, `capped_in`: the run it was in, `at_least_s`: how long that run had lasted). Exit 0 verified
 (or QEMU capped: a result, "> cap"), 1 not reached or not verified (natemu capped included), 3 contended. A QEMU record
 names its version, machine type and CPU model (`qemu`). Appends one JSON line to DIR/bench.jsonl; serial to
-DIR/NAME.serial. Run it under the VM lock (`/usr/bin/lockf -k .../natemu-raw/.vm.lock`) with no other VM running.
+DIR/NAME.serial. Run it under the VM lock (`python3 tools/vmlock.py exclusive ...`) with no other VM running.
 
 `--sample-us N` (natemu; a profile, not a timing: pass a resident built with its `perf` and `profile` features as --runtime)
 samples where each vCPU is every N us (natemu `debug.profile.name` = DIR/NAME, `debug.profile.interval_us` = N: DIR/NAME.samples and DIR/NAME.objects,

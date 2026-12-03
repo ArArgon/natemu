@@ -274,7 +274,7 @@ mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
     fn temp(name: &str, bytes: &[u8]) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!("natemu-raw-{name}-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("natemu-disk-raw-{name}-{}", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
         path
     }

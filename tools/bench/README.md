@@ -91,7 +91,7 @@ discarded warm-up. ns/insn = (t(2N) - t(N)) / (insns(2N) - insns(N)) per round, 
 final GPRs must equal `model()` and stop at the program end; N and 2N must compile the same blocks and make the same resident
 entries and links (only the dispatcher's L1 hits of computed exits, `ret`, may grow with N). No tuning: measurement only.
 
-October 27, 2026 (S2c, series8, default block size, 5 rounds, M4, not idle; `natemu-raw/s2c/bench/results.json`):
+October 27, 2026 (S2c, series8, default block size, 5 rounds, M4, not idle; the run's results.json is kept outside the repository):
 
 | bench | natemu ns/insn | range % | QEMU system TCG | ratio | per iteration in the steady state |
 |---|---|---|---|---|---|
@@ -115,7 +115,7 @@ The commands were started from the agent's shell, so they ran at the default QoS
 averages 1.5-2.7, CPU 83-96% idle at the start/end snapshots (a `top` sample at the start of the first natemu run read 83% idle;
 all others 94-96%; `host_start/host_end` in each `results.json`). Order, back to back, 7 rounds plus a discarded warm-up each:
 natemu (19:52), QEMU system TCG (19:55), natemu (19:56), QEMU (19:58). The linux-user column was not run (`--no-linux-user`).
-`results.json`, logs and the sweeps below are in `natemu-raw/s2g/`.
+`results.json`, logs and the sweeps below are kept outside the repository.
 
 **Steady state against QEMU system TCG** (mean of the two back-to-back pairs; each pair's own ratio was within 0.01 of it;
 spread = (max-min)/median of the 7 rounds, pair 1 / pair 2):
@@ -220,10 +220,10 @@ not measured.
 ## Boot benchmarks (`run.py`, `boot.py`)
 
 The Linux boot harnesses of the performance phase, brought into the repository on November 5 with the stub's named
-command line (from `natemu-raw/bench-20261105-03/scripts/bench.py` and `natemu-raw/qcmp-20261103-01/boot.py`; their
+command line (from the November 5 bench script and the November 3 qcmp boot script; their
 measurement, verification and record fields are unchanged; natemu now runs as the `natemu` stub, not `natemu-host
 boot-linux`, which had the same 60 s watchdog and default code cache). Kernel and initramfs are arguments; nothing defaults
-to natemu-raw.
+to a folder.
 
     python3 tools/bench/run.py --out DIR --name NAME --emu natemu --vcpus 1 --bench zstd --kernel BZIMAGE --initrd bench.cpio \
         --launch LAUNCH.toml
@@ -234,23 +234,22 @@ to natemu-raw.
 tools set the kernel, command line, vCPUs, RAM and serial file on it and start natemu through `testkit.launch`, its own files in
 `DIR/NAME/`. Under the framework the bench cases declare it in `tests/bench/family.toml` (`[suite.cases.<name>.launch]`).
 
-`run.py`: one boot of the bench initramfs (built by natemu-raw/bench-20261117-01/scripts/build.sh on the reference box; that image adds
-`cray-strict` to bench-20261105-03 and leaves every other benchmark unchanged), the benchmark run twice
+`run.py`: one boot of the bench initramfs (the framework's `bench-image`, built on the reference box; that image adds
+`cray-strict` to the November 5 image and leaves every other benchmark unchanged), the benchmark run twice
 in the guest, each timed START to END on the serial console (`wall_s`, `wall2_s`; the guest's own `guest_s`, `guest2_s`;
 per phase `phases`, `phases2`) and verified (`verified1`, `verified2`); a line per boot in DIR/bench.jsonl. `boot.py`: the
 Debian boot timed from process start to its end-point line (the installer's "Select a language", or the root-fs panic
 without an initrd), `wall_s`, a line per boot in DIR/boots.jsonl. Both record `contended` (foreign VM processes seen every
 0.5 s through `vms.sh`, whose own command line names no VM binary) and exit 0 good, 1 not reached or not verified, 3 good
-but contended. QEMU (`--emu qemu-multi|qemu-single`) uses qcmp-20261103-01's board and CPU model. Run each boot under the
-VM lock (`/usr/bin/lockf -k .../natemu-raw/.vm.lock`) with no other VM running.
+but contended. QEMU (`--emu qemu-multi|qemu-single`) uses the November 3 qcmp board and CPU model. Run each boot under the
+VM lock (`python3 tools/vmlock.py exclusive ...`) with no other VM running.
 
-The scripts kept as evidence in natemu-raw (these two originals, their campaign drivers and the other campaigns' scripts)
+The older scripts (these two originals, their campaign drivers and the other campaigns' scripts)
 use the older command lines: the stub's positional `natemu RUNTIME FEXC BZIMAGE [OPTIONS]`, which the stub no longer
 accepts after November 5, and `natemu-host RUNTIME boot-linux FEXC BZIMAGE`, which still works. Leave them as they are; use
 these copies for new measurements.
 
-Regression check of the clap change (November 5, M4, cache off, one VM at a time under the lock, none contended; records in
-`natemu-raw/clap-compare-20261105-01`): the stub at 71feccb (positional, through a shell shim that `exec`s it) against the
+Regression check of the clap change (November 5, M4, cache off, one VM at a time under the lock, none contended; records kept outside the repository): the stub at 71feccb (positional, through a shell shim that `exec`s it) against the
 clap stub, the same resident and fexc (series65-p2). Startup, 20 interleaved runs each, median: `--help` 2.64 ms old (a
 usage refusal) vs 2.70 ms new; an immediate exit (missing kernel) 2.65 vs 2.67 ms. Three interleaved rounds, median
 (range): installer N = 1 to "Select a language" 5.343 s (5.312-5.398) old vs 5.215 s (5.169-5.295) new; `zstd` N = 1 of

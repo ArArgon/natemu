@@ -43,7 +43,7 @@ class Unit:
         self.n, self.items, self.req, self.env, self.timeout = n, items, req, env, timeout
         self.proc = self.grant = self.started = self.vmlock = None
         self.first_test = self.ended = None
-        self.lock_wait = None       # since when a granted start waits for the old runners' VM lock
+        self.lock_wait = None       # since when a granted start waits for the VM lock held by a hand run
         self.foreign = {}           # exclusive units: busy processes outside the run (testkit.contention), name -> peak %cpu
         self.sampled = 0.0
         self.offset = 0
@@ -237,21 +237,21 @@ class Controller:
 
     def start(self, u: Unit, grant) -> bool:
         lock = poolmod.vm_lock_file()
-        if lock is not None:
-            fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o644)
-            try:
-                fcntl.flock(fd, (fcntl.LOCK_EX if grant.core_class == 'X' else fcntl.LOCK_SH) | fcntl.LOCK_NB)
-            except BlockingIOError:
-                os.close(fd)                        # an old runner (outside the scheduler) holds it
-                u.lock_wait = u.lock_wait or time.time()
-                if grant.core_class == 'X' and time.time() - u.lock_wait >= LOCK_GIVE_BACK:
-                    # Do not hold the machine empty for it: give the grant back unused (not charged to the run) and
-                    # queue again at the same place (the request keeps its ask time); while the old lock is held the
-                    # pool opens no window and closes an open one, so shared work runs meanwhile.
-                    self.pool.release(u.req.id, account=False); self.pool.submit(u.req); u.lock_wait = None
-                return False
-            u.vmlock = fd
-            u.lock_wait = None
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(fd, (fcntl.LOCK_EX if grant.core_class == 'X' else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)                        # a script run by hand (outside the scheduler) holds it
+            u.lock_wait = u.lock_wait or time.time()
+            if grant.core_class == 'X' and time.time() - u.lock_wait >= LOCK_GIVE_BACK:
+                # Do not hold the machine empty for it: give the grant back unused (not charged to the run) and
+                # queue again at the same place (the request keeps its ask time); while the old lock is held the
+                # pool opens no window and closes an open one, so shared work runs meanwhile.
+                self.pool.release(u.req.id, account=False); self.pool.submit(u.req); u.lock_wait = None
+            return False
+        u.vmlock = fd
+        u.lock_wait = None
         u.grant = grant
         ids = self.dir / f'{u.n}.ids'
         ids.write_text('\n'.join(i.nodeid for i in u.items) + '\n')

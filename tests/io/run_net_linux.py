@@ -7,7 +7,7 @@ lines are recorded, not judged. Each VM gets 180 s; the VM lock is held shared.
     python3 tests/io/run_net_linux.py self-check
 
 prepare (run does it into OUT/prepared without --prepared): the Debian 6.12.107 kernel and its unchanged virtio_mmio/virtio_net/net_failover/failover modules, BusyBox and
-the signed Debian curl/iperf3 closure staged on November 8 (natemu-raw/io-network-tools-20261108-01), with INIT below.
+the signed Debian curl/iperf3 closure staged on November 8 (the framework's `network_rootfs` input), with INIT below.
 The forwarding and loopback cases use localhost only. Legacy outbound cases start HTTP (a 64 MiB random file)
 and iperf3 servers on the host's LAN address; only those cases need a LAN address. Every configured-driver case
 brings eth0 up with DHCP and must get 10.0.2.15, router 10.0.2.2 and

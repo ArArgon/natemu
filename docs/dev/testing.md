@@ -467,7 +467,7 @@ every word must get its idiom's role: a change in fexc's output shape fails ther
 
 The image's expected outputs are recorded by whichever machine builds it, and every benchmark result names the builder.
 Switching builders builds a new image rather than reusing the other one's. Not
-in the framework yet: the drift canary and stored baselines (`tools/bench/canary.py`), whose inputs still live in `natemu-raw`.
+in the framework yet: the drift canary and stored baselines (`tools/bench/canary.py`), which keeps its baselines in the folder `tools/raw_root.py` names.
 
 ### Comparing Speedometer runs
 
@@ -627,7 +627,7 @@ adds what the runner's own field-by-field comparison reports. When the case then
 stale or natemu fails only sometimes; rerunning without `--diff` tells them apart. That rerun's result is not counted.
 
 The inputs those runners read can also be built on any machine instead of copied: `testkit.inputs.root()` makes a cache
-entry laid out like `natemu-raw` (the netboot kernel and initrd, the QEMU reference binary, the virtio block inputs and
+entry laid out as those runners expect (the netboot kernel and initrd, the QEMU reference binary, the virtio block inputs and
 kernel package, the network tools' root, the i7 and s2d program corpora, the fio preparation, a static stress-ng and
 the devices family's initramfs, `tests/devices/run_platform.py prepare`'s folder, and its console cases' one,
 `tests/devices/run_console.py prepare`'s; no expected answers) from pinned
@@ -637,8 +637,11 @@ needs Apple's `container`). `testkit.inputs.matrix_inputs()` is `run_io_matrix.p
 prepare`'s folder built from them, which `run_serial_stress.py` and `run_io_soak.py` read; they take the framework's
 stress-ng with `--stress-provenance <its provenance.json>`. The runner harness points each runner at it with
 `NATEMU_RAW_ROOT=<that folder>` and `NATEMU_STATE_ROOT=<the machine's state folder>`: the entry is read-only, and the
-runners' VM and port locks, result caches and reference work folder go to the state root. Every runner on the machine
-uses the same state root, since the VM lock only excludes runners that share its file.
+runners' port locks, result caches and reference work folder go to the state root. The VM lock is one file, `.vm.lock` in the
+framework's state folder, which the scheduler and `tools/vmlock.py` both take.
+
+A script run by hand finds the same input root through `tools/raw_root.py` (the newest `input-root` entry of the cache, or
+`$NATEMU_RAW_ROOT`) and says what to run when the framework has not prepared one; nothing needs a `natemu-raw` folder.
 
 The Linux workload campaigns' images are built the same way: `testkit.inputs.campaign_image(suite)` runs
 `tools/correctness/recipes/<suite>/build.sh` in that container (`remote.sh`'s stages as the user `ubuntu`, so the

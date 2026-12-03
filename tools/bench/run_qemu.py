@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """QEMU TCG baseline for natemu: steady-state ns per guest instruction of the benchmarks in benchmarks.json.
 
-    python3 tools/bench/run_qemu.py --out $NATEMU_RAW_ROOT/bench-qemu-20261027-01 [--reps 7] [--scale 1.0]
+    python3 tools/bench/run_qemu.py --out DIR [--reps 7] [--scale 1.0]
                                     [--bench int,mem64] [--mults 1,2,4] [--no-linux-user] [--no-system]
 
 System TCG (binding yardstick): the Homebrew qemu-system-x86_64 on this Mac boots stub.asm (long mode, 4 KiB identity paging, CPL3)
@@ -13,9 +13,15 @@ import argparse, datetime, hashlib, json, os, pathlib, platform, shutil, statist
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE)); sys.path.insert(0, str(HERE.parent / 'reference')); sys.path.insert(0, str(HERE.parent))
 import build_bench as bb
-from raw_root import RAW_ROOT
+sys.path.insert(0, str(HERE.parents[1]))
 QEMU_SYS = shutil.which('qemu-system-x86_64') or '/opt/homebrew/bin/qemu-system-x86_64'
-QEMU_USER = RAW_ROOT / 'reference-slice1-20261026-01/pin/qemu-x86_64-static'
+
+
+def qemu_user():
+    """The pinned qemu-x86_64-static: the test framework's cached download (testkit.artifacts.qemu_user)."""
+    from testkit import artifacts
+    return artifacts.qemu_user()
+
 SYS_ARGS = ['-accel', 'tcg,thread=single', '-cpu', 'max', '-smp', '1', '-m', '64', '-machine', 'pc', '-nographic', '-nodefaults',
             '-monitor', 'none', '-serial', 'none', '-device', 'isa-debug-exit,iobase=0xf4,iosize=0x04', '-no-reboot']
 USER_FLAGS = ['-cpu', 'max']
@@ -40,7 +46,7 @@ def manifest(out):
                          'brew_version': info['versions']['stable'], 'bottle_rebuild': inst.get('bottle_rebuild'), 'installed_with_bottle': inst.get('poured_from_bottle'),
                          'installed_size_mib': round(int(sh(f"du -sk {pathlib.Path(QEMU_SYS).resolve().parents[1]}").split()[0]) / 1024, 1),
                          'runtime_dependencies': inst.get('runtime_dependencies')},
-         'qemu_user': {'path': str(QEMU_USER), 'sha256': sha(QEMU_USER), 'note': 'Debian qemu-user-static 1:7.2+dfsg-7+deb12u18+b3 arm64, in the pinned image used by tools/reference/ref.py'},
+         'qemu_user': {'path': str(qemu_user()), 'sha256': sha(qemu_user()), 'note': 'Debian qemu-user-static 1:7.2+dfsg-7+deb12u18+b3 arm64, in the pinned image used by tools/reference/ref.py'},
          'sys_args': SYS_ARGS, 'user_flags': USER_FLAGS,
          'host': {'chip': sh('sysctl -n machdep.cpu.brand_string'), 'os': sh('sw_vers -productVersion'), 'python': platform.python_version(),
                   'nasm': sh('nasm -v'), 'cc': sh('cc --version | head -1'), 'ncpu': os.cpu_count()},
@@ -107,11 +113,11 @@ def run_user(out, benches, mults, ns, reps, models, log):
                 runs.append({'id': f"{b['name']}-m{m}-r{rep}", 'elf': f"elfs/{b['name']}-m{m}.elf", 'keep': rep == 0})
     (w / 'jobs.json').write_text(json.dumps({'flags': USER_FLAGS, 'runs': runs, 'counts': counts}))
     shutil.copy2(HERE / 'lu_entry.py', w / 'lu_entry.py'); (w / 'results.json').unlink(missing_ok=True)
-    assert sha(QEMU_USER) == bb_pins()['qemu-x86_64-static']
+    assert sha(qemu_user()) == bb_pins()['qemu-x86_64-static']
     token = uuid.uuid4().hex; name = 'natemu-bench-' + token; image = bb_image()
     args = ['docker', 'create', '--name', name, '--label', 'natemu.qemu.token=' + token, '--network', 'none', '--read-only',
             '--cpus', '2', '--memory', '512m', '--pids-limit', '128', '--tmpfs', '/tmp:rw,size=32m',
-            '--mount', f'type=bind,source={w},target=/work', '--mount', f'type=bind,source={QEMU_USER},target=/qemu,readonly',
+            '--mount', f'type=bind,source={w},target=/work', '--mount', f'type=bind,source={qemu_user()},target=/qemu,readonly',
             '--workdir', '/work', '--entrypoint', 'python3', image, '/work/lu_entry.py']
     try:
         subprocess.run(args, capture_output=True, check=True, timeout=30)

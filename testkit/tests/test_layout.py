@@ -188,3 +188,47 @@ def test_the_detector_on_its_fixtures():
     assert starts_natemu(flags) and flag_launches(flags) == [6, 10]
     assert starts_natemu(config) and flag_launches(config) == []
     assert starts_natemu(args) and flag_launches(args) == []
+
+
+# --- nothing outside docs/ names the retired results folder ---
+
+RETIRED_FOLDER = 'natemu-' + 'raw'          # (spelled in two parts so this file does not name it)
+# Keyed inputs: a comment in these changes the key of an input or an image and rebuilds it, so they keep their provenance
+# comments (the folder is gone; the mentions are history).
+KEYED_EXCEPTIONS = ('tools/bench/image/', 'tools/correctness/recipes/', 'tools/reference/',
+                    'tools/io/fio-prep/', 'tools/fexc/shim/fexc_slice1.inc')
+
+
+def retired_folder_mentions(root: pathlib.Path, files) -> list[str]:
+    """The tracked files (relative to `root`) outside docs/ and the keyed exceptions that name the retired folder."""
+    out = []
+    for f in files:
+        if f.startswith('docs/') or f.startswith(KEYED_EXCEPTIONS) or f.startswith('third_party/'): continue
+        try: text = (root / f).read_text()
+        except (OSError, UnicodeDecodeError): continue
+        if RETIRED_FOLDER in text: out.append(f)
+    return out
+
+
+def _tracked() -> list[str]:
+    return subprocess.run(['git', 'ls-files', '-z'], cwd=ROOT, capture_output=True, text=True, check=True).stdout.split('\0')[:-1]
+
+
+def test_no_file_outside_docs_names_the_retired_folder():
+    """Nothing reads or writes the old results folder (AGENTS.md: inputs come from the framework's cache); provenance
+    comments say what the evidence showed without its path."""
+    assert not (found := retired_folder_mentions(ROOT, _tracked())), f'rewrite without the folder name: {found}'
+
+
+def test_the_retired_folder_check_finds_a_planted_mention(tmp_path):
+    names = ['a.py', 'reference/b.py', 'notes/c.md', 'd.py']
+    for f in names:
+        (tmp_path / f).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / f).write_text('# clean\n' if f == 'd.py' else f'# probe in {RETIRED_FOLDER}/gather\n')
+    files = ['tools/' + n for n in names]
+    for f in files:
+        (tmp_path / f).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / f).write_text((tmp_path / f.removeprefix('tools/')).read_text())
+    doc = 'do' + 'cs/e.md'                      # (spelled in parts: not a docs path to check)
+    (tmp_path / 'docs').mkdir(); (tmp_path / doc).write_text(RETIRED_FOLDER)
+    assert retired_folder_mentions(tmp_path, [*files, doc]) == ['tools/a.py', 'tools/notes/c.md']

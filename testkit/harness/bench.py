@@ -3,10 +3,10 @@ script unchanged, alone on the machine, and reports where its numbers are. Numbe
 machine (<run>/bench/<machine>/<case>/) and never compared across machines. Baseline caching and the drift canary (R3.7) are not part of this wrapper yet.
 
     [[suite]] kind = "bench"  harness = "bench"  tier = "bench"  params = { timeout = SECONDS }
-    [suite.cases.<name>]  argv = [...]  needs = ["{raw}/..."]  env = { NAME = "..." }  timeout = N
+    [suite.cases.<name>]  argv = [...]  needs = ["{io5_inputs}/..."]  env = { NAME = "..." }  timeout = N
                           remote = true  (its VM runs on the x86 machine: no exclusive window; runs only when seeding,
                           TESTKIT_SEED_ANSWERS=1 NATEMU_X86_HOST=user@host, and is skipped otherwise)
-Placeholders (in argv, env and needs): {out} {fexc} {natemu} {runtime} {host} {kernel} {raw}, and these, each built only
+Placeholders (in argv, env and needs): {out} {fexc} {natemu} {runtime} {host} {kernel}, and these, each built only
 when a case of the suite uses it (and then prepared before the run starts):
     {bench_image}       the benchmark initramfs (artifacts.bench_image)
     {runtime_perf}      the resident built with its `perf` feature (artifacts.perf_runtime), for profile cases
@@ -112,7 +112,7 @@ SAMPLE_US_ENV = 'TESTKIT_SAMPLE_US'  # {sample_us} in a case's argv (the EL0 sam
 SAMPLE_US = '250'
 AT_ENV = 'TESTKIT_BENCH_AT'      # a revision: the run measures natemu and fexc as committed there (the same cases and inputs)
 # The placeholders a bench case's argv and launch table may use besides {launch}, {compile_cache} and the matrix.
-NAMES = frozenset({'out', 'fexc', 'natemu', 'runtime', 'host', 'vcpus', 'sample_us', 'kernel', 'raw', 'bench_image',
+NAMES = frozenset({'out', 'fexc', 'natemu', 'runtime', 'host', 'vcpus', 'sample_us', 'kernel', 'bench_image',
                    'natemu_entry', 'runtime_perf', 'runtime_profile', 'runtime_pcid', 'qemu_system',
                    'qemu_img', *INPUTS})
 
@@ -168,9 +168,9 @@ class Bench:
     def _subst(self, s, d):
         return s.format(**d)
 
-    def _values(self, spec, d, n, fexc, raw, rev=None) -> dict:
+    def _values(self, spec, d, n, fexc, rev=None) -> dict:
         vals = {'out': d, 'fexc': fexc, 'natemu': n.stub, 'runtime': n.runtime, 'host': n.host, 'vcpus': os.environ.get(VCPUS_ENV, '1'), 'sample_us': os.environ.get(SAMPLE_US_ENV, SAMPLE_US),
-                'kernel': resources.fetch('debian-kernel'), 'raw': raw or '/nonexistent-natemu-raw',
+                'kernel': resources.fetch('debian-kernel'),
                 'bench_image': artifacts.bench_image() if _uses(spec, 'bench_image') else ''}
         if _uses(spec, 'natemu_entry'): vals['natemu_entry'] = n.entry
         # A TESTKIT_BENCH_AT round (`rev`) runs the profiling residents of that revision too, beside its host.
@@ -194,7 +194,6 @@ class Bench:
 
     def run(self, batch, config):
         from testkit import runloop
-        from testkit.sched.pool import raw_root
         n, fexc = artifacts.natemu(), artifacts.fexc()
         rev = os.environ.get(AT_ENV) or None
         if rev: n, fexc = artifacts.natemu_at(rev), artifacts.fexc_at(rev)     # a baseline round
@@ -204,9 +203,8 @@ class Bench:
             spec = it.suite.extra['cases'][it.case]
             d = runloop.run_dir(config) / 'bench' / h.machine_id / it.case
             d.mkdir(parents=True, exist_ok=True)
-            raw = raw_root()
             spec = dict(spec, argv=[*spec['argv'], *_platform_args(_with_suite(it.suite, spec), rev)])
-            vals = self._values(_with_suite(it.suite, spec), d, n, fexc, raw, rev)
+            vals = self._values(_with_suite(it.suite, spec), d, n, fexc, rev)
             missing = [p for p in (self._subst(x, vals) for x in spec.get('needs', [])) if not pathlib.Path(p).exists()]
             if missing:
                 out[it.nodeid] = CaseResult('skipped', f'needs {missing[0]} (not on this machine)', 'not-runnable'); continue
@@ -222,7 +220,6 @@ class Bench:
             argv = [self._subst(a, vals) for a in spec['argv']]
             env = dict(os.environ, NATEMU_PREBUILT='1', NATEMU_VM_LOCK_HELD='1',
                        **{k: self._subst(v, vals) for k, v in spec.get('env', {}).items()})
-            if raw: env['NATEMU_RAW_ROOT'] = str(raw)
             t0 = time.time()
             with open(d / 'log.txt', 'wb') as f:
                 if launch: f.write(runner.command_header(argv, env, launch).encode()); f.flush()

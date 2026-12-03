@@ -13,31 +13,25 @@ import check_setup
 
 
 class SetupChecks(unittest.TestCase):
-    def test_raw_root_default_is_the_main_checkouts_sibling(self):
-        # raw_root.py's default belongs to the project, not the caller's current directory or where this checkout lives:
-        # build a plain checkout and a linked worktree of it in a temporary folder. A plain checkout uses its own sibling
-        # natemu-raw; a linked worktree uses the MAIN checkout's sibling; NATEMU_RAW_ROOT wins over both.
-        git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
-        raw_root = (check_setup.REPO / "tools" / "raw_root.py").read_bytes()
+    def test_raw_root_defaults_to_the_frameworks_input_root(self):
+        # raw_root.py's defaults are the framework's: the newest input-root entry of its cache and a folder of its state
+        # folder; NATEMU_RAW_ROOT and NATEMU_STATE_ROOT win; without a prepared root the path is missing and require() says so.
         env = {k: v for k, v in os.environ.items() if k not in ("NATEMU_RAW_ROOT", "NATEMU_STATE_ROOT")}
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
-            main = base / "main"
-            (main / "tools").mkdir(parents=True)
-            (main / "tools" / "raw_root.py").write_bytes(raw_root)
-            subprocess.run(git + ["init", "-q"], cwd=main, check=True)
-            subprocess.run(git + ["add", "."], cwd=main, check=True)
-            subprocess.run(git + ["commit", "-q", "-m", "x"], cwd=main, check=True)
-            tree = base / "elsewhere" / "tree"
-            subprocess.run(git + ["worktree", "add", "-q", "--detach", str(tree)], cwd=main, check=True)
+            cache = Path(directory).resolve() / "cache"
 
-            def default(root, **extra):
-                run = subprocess.run([sys.executable, "-B", "-c", "from raw_root import RAW_ROOT; print(RAW_ROOT)"],
-                                     cwd=root / "tools", env=dict(env, **extra), capture_output=True, text=True, check=True)
-                return Path(run.stdout.strip()).resolve()
-            self.assertEqual(default(main), base / "natemu-raw")
-            self.assertEqual(default(tree), base / "natemu-raw")
-            self.assertEqual(default(tree, NATEMU_RAW_ROOT=str(base / "x")), base / "x")
+            def answer(**extra):
+                code = "from raw_root import RAW_ROOT, STATE_ROOT; print(RAW_ROOT); print(STATE_ROOT)"
+                run = subprocess.run([sys.executable, "-B", "-c", code], cwd=check_setup.REPO / "tools",
+                                     env=dict(env, NATEMU_TEST_CACHE=str(cache), **extra), capture_output=True, text=True, check=True)
+                return [Path(line).resolve() for line in run.stdout.split()]
+            raw, state = answer()
+            self.assertEqual(state, cache / "state" / "scripts")
+            self.assertFalse(raw.exists())
+            prepared = cache / "input-root" / "abc"
+            prepared.mkdir(parents=True)
+            self.assertEqual(answer()[0], prepared)
+            self.assertEqual(answer(NATEMU_RAW_ROOT=str(cache / "x"), NATEMU_STATE_ROOT=str(cache / "y")), [cache / "x", cache / "y"])
 
     def test_resolved_output_boundary(self):
         with tempfile.TemporaryDirectory() as directory:

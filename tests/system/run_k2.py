@@ -2537,7 +2537,7 @@ def gather_model(ew, iw, L, d, m, x, address, read):
     ends the instruction. d, m, x: the destination, mask and index registers (32 bytes each). Completed: the whole mask 0,
     the destination past the gathered elements 0 (to bit 255). At a fault on element k: elements 0..k-1 done (destination
     elements loaded where masked in, mask elements 0), nothing else changed, as on the reference AMD machine
-    (natemu-raw/gather-20261105-01/probe). Returns (d, m, exception or None)."""
+    (its November 5 gather probe). Returns (d, m, exception or None)."""
     n = (16 << L) // max(ew, iw)
     d, m = bytearray(d), bytearray(m)
     for j in range(n):

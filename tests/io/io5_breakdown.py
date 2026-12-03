@@ -3,7 +3,7 @@
 
 For each window in DIR/windows.json (STEP:NAME -> host [start, end] ns, CLOCK_UPTIME_RAW) this hands DIR/perf-STEP.log
 and its per-vCPU request logs to the November 5 breakdown script (ANALYZE, default
-natemu-raw/breakdown-20261105-01/analyze24.py: the resident's buckets over the window from the `perf` resident's 5 ms
+`analyze24.py`, the one the November 5 breakdown used, kept outside the repository: the resident's buckets over the window from the `perf` resident's 5 ms
 snapshots, the host bucket split into translation requests begun in the window and the rest), then prints one table:
 seconds summed over vCPUs per bucket and each bucket's share of vCPU time (window x vCPUs). Summaries: DIR/NAME.summary.json."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
@@ -13,10 +13,8 @@ from pathlib import Path
 import subprocess
 import sys
 
-from raw_root import RAW_ROOT
-
 d = Path(sys.argv[1])
-analyze = Path(sys.argv[2]) if len(sys.argv) > 2 else RAW_ROOT / 'breakdown-20261105-01/analyze24.py'
+analyze = Path(sys.argv[2]) if len(sys.argv) > 2 else sys.exit('io5_breakdown.py DIR ANALYZE: the breakdown script is an argument')
 windows = json.loads((d / 'windows.json').read_text())
 # The boot itself: natemu's `mark run` to the host stamp of the guest's "IO5 system running" marker (includes the login).
 if (d / 'markers-boot.tsv').exists() and (d / 'perf-boot.log').exists():

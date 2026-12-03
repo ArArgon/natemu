@@ -108,7 +108,7 @@ def model_result(program, mode=fp.Q):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--expected', type=pathlib.Path, help='folder holding <corpus key>/expected.json (natemu-raw); by default the '
+    ap.add_argument('--expected', type=pathlib.Path, help='folder holding <corpus key>/expected.json; by default the '
                     "model's QEMU rules are checked against the answer hashes locked in tests/fp/tests.lock instead")
     ap.add_argument('--lock', type=pathlib.Path, default=HERE.parent.parent.parent / 'tests' / 'fp' / 'tests.lock')
     ap.add_argument('--run', type=pathlib.Path, help='a natemu run in M2 emulation, to check the model against (never a tag source)')

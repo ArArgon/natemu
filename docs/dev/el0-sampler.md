@@ -11,7 +11,7 @@ Translated code is now most of natemu's busy time on compile-heavy work: 305 of 
 `make -j4`, 26.6 of 62.9 s in the i386 configure, 22.7 of 59.5 s in the 64-bit configure (bench case
 `io5-solo32-profile`, M4; the [pfchain](../restructure/m2-pfchain-findings.md) and [pic32](../restructure/m2-pic32-findings.md) findings). Nothing
 measures where that time goes. The [guest-code review](../restructure/guest-code-review-20261114.md) ranked candidates from a November 5
-sample of the bench `build` (scratch scripts kept in `natemu-raw`: an experiment), and the code has changed since:
+sample of the bench `build` (scratch scripts: an experiment), and the code has changed since:
 
 | Since the review | What it changed |
 | --- | --- |

@@ -8,7 +8,7 @@
 //! 0, a store leaves its memory alone, and no fault comes from it (SDM VMASKMOV: "Faults will not occur due to referencing
 //! any memory location if the corresponding mask bit for that memory location is 0"). Every access is checked before any
 //! byte moves (all or nothing, as one instruction: the reference AMD machine leaves no element of a faulting store written,
-//! `natemu-raw/nostop-20261106-01/probe`): the elements in order, each as one explicit access of its width at the CPL (page
+//! the November 6 no-stop probe): the elements in order, each as one explicit access of its width at the CPL (page
 //! walks with their A and, for a store, D bits; #PF with CR2 its first faulting byte, which is the machine's si_addr for
 //! the first faulting masked-in element, also with masked-in elements below it on a good page; #GP(0) or #SS(0) when not
 //! canonical; never #AC); then the data moves, element by element, meeting data breakpoints. A masked-off element sets no

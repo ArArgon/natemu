@@ -179,9 +179,8 @@ def image_cases():
 PF = lambda cr2, write, present=False, user=False: (14, (1 if present else 0) | (2 if write else 0) | (4 if user else 0), cr2)
 GP, NM, UD, SS = (13, 0, 0), (7, 0, 0), (6, 0, 0), (12, 0, 0)
 NONCANON = 0x0000_8000_0000_0000
-# The #SS(0) of an RSP/RBP base under a CS/DS/ES/SS prefix is the reference AMD machine's (natemu-raw/hwcheck-20261103-01/
-# probe-output.txt lines 277-280: DS/ES on [rbp]; hwcheck-20261103-02/probe2-output.txt lines 15-18 (two null prefixes on
-# [rbp]), 23-26 (DS on [rsp + rbx], CS on [rbp]), 29-32 (PUSH/POP [rbp] with DS)): the default segment decides. So is the
+# The #SS(0) of an RSP/RBP base under a CS/DS/ES/SS prefix is the reference AMD machine's (its November 3 hardware check: DS/ES
+# on [rbp], two null prefixes on [rbp], DS on [rsp + rbx], CS on [rbp], PUSH/POP [rbp] with DS): the default segment decides. So is the
 # #GP(0) for an SS prefix on a DS-default operand (probe-output.txt lines 273-274; probe2-output.txt lines 11-14, 27-28,
 # 33-36, 41-46).
 # An FS/GS prefix before a null one still applies (the AMD machine: probe2-output.txt lines 49-54, 59-60).
@@ -287,7 +286,7 @@ def fault_cases():
     case('lock-xsaveopt', ['.byte 0xf0, 0x0f, 0xae, 0x37'], UD)
     # XRSTOR's header and MXCSR #GP; and what is not checked.
     # Compacted (XCOMP_BV[63], since November 3): XCOMP_BV[62:0] within XCR0, XSTATE_BV within XCOMP_BV[62:0] (XSTATE_BV[63],
-    # reserved, is #GP(0) as on the reference AMD machine: natemu-raw/xsave-corpus-20261104-01/xs_probe.out), header bytes
+    # reserved, is #GP(0) as on the reference AMD machine's November 4 xsave probe), header bytes
     # 16..63 zero.
     for tag, bv, comp, extra, want in (('bv-bit3', 0xf, 0, b'', GP), ('bv-not-in-xcr0', 7, 0, b'', GP), ('compacted', 7, 1 << 63, b'', GP),
                                        ('compacted-xcomp', 3, 0x8000000000000003, b'', None), ('xcomp-low', 7, 1, b'', GP),

@@ -1,31 +1,49 @@
-"""Where raw results and inputs live: $NATEMU_RAW_ROOT, else natemu-raw beside the main checkout (the same default as
-tools/with-env). Inside a git worktree the main checkout is found through `git rev-parse --git-common-dir`, so a worktree
-under .claude/worktrees/X uses the same folder (and the same VM lock) as the main checkout.
+"""Where a script run by hand finds the framework's inputs and keeps its own state.
 
-What the runners write there for coordination and reuse (the VM and port locks, the sqlite result caches, the reference
-work folder) goes to STATE_ROOT instead: $NATEMU_STATE_ROOT, else the raw root, so by default nothing moves. Set it when
-the raw root is a read-only input root (testkit/inputs.py), and to the same folder for every runner on the machine, since
-the VM lock only excludes runners that use the same file."""
+RAW_ROOT is the input root the test framework builds in its cache (testkit.inputs.root: the downloads, corpora and
+built inputs the family scripts read), found as the most recently used `input-root` entry of the cache; $NATEMU_RAW_ROOT
+overrides it (the framework sets it for the scripts it starts). When the framework has not prepared one on this machine
+the path does not exist and `require()` says what to run; a script that needs inputs calls it first.
+
+STATE_ROOT is where a script keeps what it writes for reuse or coordination (the sqlite result caches, port locks, the
+reference work folder): $NATEMU_STATE_ROOT, else a folder of the framework's state folder. The VM lock is not here: it
+is the state folder's own `.vm.lock` (tools/vmlock.py, testkit.sched.pool)."""
 import os
 import pathlib
-import subprocess
+import sys
+
+REPO = pathlib.Path(__file__).resolve().parents[1]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+from testkit import paths  # noqa: E402
+
+PREPARE_HINT = ("the test framework has not prepared its inputs on this machine: run a case that reads them (for example "
+                "`tools/natemu-test prepare tests/io`), or point NATEMU_RAW_ROOT at an input root")
 
 
-def default_root(repo=pathlib.Path(__file__).resolve().parents[1]):
+def prepared_input_root():
+    """The framework's most recently used input root, or None."""
+    entries = paths.cache_root() / 'input-root'
     try:
-        common = subprocess.run(['git', '-C', str(repo), 'rev-parse', '--path-format=absolute', '--git-common-dir'],
-                                capture_output=True, text=True, check=True).stdout.strip()
-        main = pathlib.Path(common).parent
-    except (OSError, subprocess.CalledProcessError):
-        main = repo
-    return main.parent / 'natemu-raw'
+        found = [d for d in entries.iterdir() if d.is_dir() and not d.name.startswith('.')]
+    except OSError:
+        return None
+    return max(found, key=lambda d: d.stat().st_mtime) if found else None
 
 
-RAW_ROOT = pathlib.Path(os.environ.get('NATEMU_RAW_ROOT') or default_root())
-STATE_ROOT = pathlib.Path(os.environ.get('NATEMU_STATE_ROOT') or RAW_ROOT)
+RAW_ROOT = pathlib.Path(os.environ.get('NATEMU_RAW_ROOT') or prepared_input_root() or paths.cache_root() / 'input-root' / 'not-prepared')
+STATE_ROOT = pathlib.Path(os.environ.get('NATEMU_STATE_ROOT') or paths.state_dir() / 'scripts')
+try:
+    STATE_ROOT.mkdir(parents=True, exist_ok=True)
+except OSError:
+    pass
 
-if __name__ == '__main__':   # self-check: from the repo root and from a folder inside it the answer is the same
-    here = default_root()
-    assert here.name == 'natemu-raw', here
-    assert default_root(pathlib.Path(__file__).resolve().parent) == here
-    print(here)
+
+def require():
+    """Exit with a clear message when there is no input root."""
+    if not RAW_ROOT.is_dir():
+        sys.exit(f'raw_root: no input root at {RAW_ROOT}: {PREPARE_HINT}')
+
+
+if __name__ == '__main__':
+    print(RAW_ROOT if RAW_ROOT.is_dir() else f'{RAW_ROOT} (missing: {PREPARE_HINT})')

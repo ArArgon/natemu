@@ -558,7 +558,7 @@ def probes(window=True):
                        ('inc-16', 'lock inc dword ptr [rsi + 0xe]'), ('sbb-16', 'lock sbb qword ptr [rbx + 0x9], rax'),
                        ('cmpxchg8b-16', 'lock cmpxchg8b qword ptr [rbx + 0xc]'), ('cmpxchg8b-unlocked-line', 'cmpxchg8b qword ptr [rbx + 0x3c]')]:
         # CMPXCHG8B: the pinned QEMU's full run keeps stale flags (PAIR_PROBES), so only ZF, the one it changes (SDM), is
-        # compared there; natemu's flags are the SDM's at aligned and split operands (natemu-raw/nostop-20261106-01/cx8flags.py).
+        # compared there; natemu's flags are the SDM's at aligned and split operands (the November 6 cx8flags probe).
         out.append((f'lock-crossing-{name}', REGS, PRELUDE + [line] + AFTER, len(PRELUDE), {'nofault': True, **({'zf_only': True} if 'cmpxchg8b' in name else {})}))
     # I3: CMPXCHG8B/16B faults (prefix-state references only: see DATA_FORMS), CMPXCHG16B's alignment #GP(0) before its page
     # walk, LOCK on forms that are not lockable (#UD; a register destination, a non-lockable opcode, a system instruction).

@@ -20,7 +20,7 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 
-from testkit import artifacts, paths
+from testkit import artifacts, paths, resources
 from testkit.harness import CaseResult, Requirement, SubResult
 
 
@@ -76,9 +76,11 @@ class Units:
     def requirements(self, fam, suite, variant):
         need = [Requirement('artifact', 'qemu-system')]
         need += [Requirement('artifact', 'nextest')] if suite.params.get('tool') == 'nextest' else []
+        need += [Requirement('artifact', 'natemu'), Requirement('resource', 'debian-netboot-linux')] if suite.params.get('natemu') else []
         return need + ([Requirement('artifact', 'fexc')] if suite.params.get('fexc') else [])
 
     def resolve(self, req):
+        if req.kind == 'resource': return [resources.fetch(req.name)]
         return artifacts.resolve(req.name)
 
     def run(self, batch, config):

@@ -125,7 +125,7 @@ def test_a_finished_grant_counts_for_its_run_until_the_run_is_done(tmp_path):
 
 def test_a_grant_blocked_on_the_old_lock_goes_back_to_the_queue(tmp_path, monkeypatch):
     """runloop: the pool opens no window while the old lock is held, but an old runner blocked on it can take it between
-    the grant and the start. A start that cannot take natemu-raw/.vm.lock for LOCK_GIVE_BACK seconds releases the grant
+    the grant and the start. A start that cannot take the VM lock for LOCK_GIVE_BACK seconds releases the grant
     and queues again with its ask time, instead of holding the machine empty (an exclusive grant blocks everything)."""
     import types
     from testkit import runloop

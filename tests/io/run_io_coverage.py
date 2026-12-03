@@ -153,7 +153,7 @@ STICKY_STOP = ('natemu: disk shutdown full-sync: an earlier host sync of this di
 TRIM_DISCARD, TRIM_ZERO = (262144, 131072), (524800, 201216)
 PARTS = {  # (first sector, sectors, GPT name) for gpt/mbr
     'table': [(2048, 40960, 'natemu-one'), (43008, 40960, 'natemu-two'), (83968, 32768, 'natemu-swap')],
-    'hostfull': [(2048, 32768, 'natemu-fs'), (34816, 225280, 'natemu-raw')]}
+    'hostfull': [(2048, 32768, 'natemu-fs'), (34816, 225280, 'natemu-big')]}
 GPT_LINUX, GPT_SWAP = '0FC63DAF-8483-4772-8E79-3D69D8477DE4', '0657FD6D-A4AB-43C4-84E5-0933C84B4F4F'
 
 INIT = r'''#!/bin/sh
