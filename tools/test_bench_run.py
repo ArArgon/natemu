@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from testkit import boot_timing  # noqa: E402
 from testkit.launchfile import LaunchFile  # noqa: E402
 
 spec = importlib.util.spec_from_file_location('bench_run', Path(__file__).parent / 'bench/run.py')
@@ -64,7 +65,7 @@ class TimingTests(unittest.TestCase):
             argv = ['run.py', '--out', tmp, '--name', 'test', '--emu', 'natemu', '--vcpus', '1',
                     '--bench', 'locks', '--kernel', 'unused', '--initrd', 'unused', '--launch', str(launch), *extra]
             with patch.object(bench.sys, 'argv', argv), patch.object(bench.subprocess, 'Popen', Process), \
-                 patch.object(bench, 'foreign', foreign), patch.object(bench.time, 'monotonic', lambda: clock[0]), \
+                 patch.object(boot_timing, 'foreign', foreign), patch.object(bench.time, 'monotonic', lambda: clock[0]), \
                  patch.object(bench.time, 'sleep', lambda t: clock.__setitem__(0, clock[0] + t)), \
                  contextlib.redirect_stdout(io.StringIO()):
                 with self.assertRaises(SystemExit) as exited: bench.main()
