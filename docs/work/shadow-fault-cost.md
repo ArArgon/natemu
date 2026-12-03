@@ -21,7 +21,7 @@ deciding A/B runs on the rented M4 (section 6). PCID is out of scope: CR3-load r
 - **What is not in the breakdown.** The 1-vCPU cases include the boot: about 400 k of their translations, with the
   2 MiB-leaf, upgrade and code-write counts that every case shares. The gate itself (exception entry, the register save,
   the `eret`) is charged to the `guest` bucket. Its cost comes from `guest-coldtrip-profile` in the
-  [trip-cost plan](trip-cost-plan.md) section 11 (M2 Max, November 24): 54 ns gate and about 33 ns cold state per trip.
+  [trip-cost plan](../restructure/trip-cost-plan.md) section 11 (M2 Max, November 24): 54 ns gate and about 33 ns cold state per trip.
   An abort also copies the 800-byte frame (an estimate of 10-15 ns, from the same plan). That case could not be
   re-run here: on `main` its runner rejects the `--natemu-set` options the bench harness now passes. This is a
   framework defect, not fixed here.
@@ -146,7 +146,7 @@ Branch `exp-shadow-ipa` from `main`:
   firmware and ROM keep AT.
 - **`c94d094e`, no ISB in `Tlb::publish`.** A publish only makes empty slots valid, and nothing at EL1 translates a
   guest address through the shadow tables. The `eret` is the context synchronization event: SCTLR_EL1.EOS is checked at
-  start, the same argument as [isb-eret](isb-eret.md). The removal rests on that architectural argument alone: no test
+  start, the same argument as [isb-eret](../restructure/isb-eret.md). The removal rests on that architectural argument alone: no test
   case can show a missing ISB on Apple hardware, which may synchronize sooner than the architecture requires.
 - **`cd28158a`, DC ZVA zeroing of new table pages.**
 
@@ -180,7 +180,7 @@ in hackbench's install:
 | build | 59.3 → 19.2 ns | 315.6 → 248.0 ns | 0.22 → 0.17 s |
 
 **A/B, default resident** (base `TESTKIT_BENCH_AT=84203313`, change `exp-shadow-ipa` `cd28158a`; one run a side, the
-first run of each boot). The noise is the known spread of repeated runs on this M4 ([u7-numbers](u7-numbers.md)):
+first run of each boot). The noise is the known spread of repeated runs on this M4 ([u7-numbers](../restructure/u7-numbers.md)):
 
 | case | base (run) | change (run) | difference | noise | verdict |
 | --- | ---: | ---: | ---: | ---: | --- |

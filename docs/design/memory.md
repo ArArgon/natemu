@@ -1,0 +1,136 @@
+# Memory: shadow paging, page currency, PCID, mapped device memory
+
+How natemu gives the guest its linear address space and keeps translations and code exact against it. What is
+described is what the code does at December 2, 2026; where a page and the code disagreed, the code won. For the
+translator (blocks, the store, links) see [translation.md](translation.md); for the 80-bit and SIMD pieces
+[floating-point.md](floating-point.md).
+
+## Shadow paging
+
+The guest's page tables are never given to the CPU. Each vCPU's resident (EL1 code in the VM) walks the guest's tables in
+software and installs what the walk granted as a native Arm stage-1 **shadow** in its own private tables, so the next
+access runs with no exit and no walk.
+
+- **Spaces and roots** (`crates/abi/src/shadow.rs`, `crates/runtime/src/tables.rs`). Two spaces per vCPU, one per x86
+  privilege class: supervisor (CPL 0-2) and user (CPL 3), each with its own ASID and roots (TTBR0 the lower canonical
+  half, TTBR1 the upper; the non-canonical gap is never mapped), plus a compat (32-bit) class. A space shadows only
+  what the software walker granted at its privilege, so a CPL change switches roots, it does not drop shadows. Table
+  pages come from a bounded per-vCPU pool outside the vCPU's 2 MiB window.
+- **The abort path.** A guest data access with no shadow aborts from EL0 into the resident, which walks the guest tables
+  for that page, applies the x86 rights (present, U/S, R/W, NX, reserved bits, A and D) and installs one shadow leaf, or
+  delivers #PF. A write to a page whose guest entry has D = 0 installs it read-only and the write aborts again; the
+  walk then sets D (the retry is the "upgrade", with break-before-make). Shadows are never more permissive than the
+  guest tables; a TLB-like staleness (guest edits without INVLPG) is allowed exactly as on hardware.
+- **Fault-around** (`crates/abi/src/fault_around.rs`, `crates/runtime/src/execution/fault_around.rs`). At a demand
+  install the resident also installs the other pages of the faulting page's aligned window (default 16 pages, the size
+  of Linux's own file fault-around; `--fault-around` / `NATEMU_FAULT_AROUND`, 0 off) inside the same guest leaf table or
+  2 MiB leaf, for entries that are present, reserved-bit clean and **already accessed (A = 1)**; each read-only unless
+  D = 1 and the write is granted. Nothing is written to the guest tables, so A and D read back as without the fill (SDM
+  Vol.3 4.10.2.3: a TLB may cache any translation the tables permit). Supervisor-space neighbours are never installed
+  writable: a writable fill of the kernel's direct map would turn many page-cache frames writable and overflow the
+  writable map (below). Reason in one line: after a CR3 load the guest's tables are populated but natemu's shadows are
+  gone, and one abort per 4 KiB page was the largest single cost on a desktop.
+- **Writable shadows and code.** A vCPU never keeps a writable shadow of a page it holds translations from (so a write
+  to translated code is seen). `cache::mark(gpa)` (`crates/runtime/src/cache.rs`) marks a page before its bytes are
+  copied for a block and returns the vCPUs that may hold a writable shadow; `execution::mark` makes them drop it (the
+  one synchronous shootdown). Each vCPU keeps a bounded reverse map of its writable shadows (`crates/abi/src/writers.rs`,
+  128 Ki entries, tagged by epoch and PCID slot) so `drop_writable` removes exactly the shadows of one frame in both
+  spaces; when the map could not record one ("lossy") the vCPU resets all its shadows instead. A JIT that writes then
+  runs the same page was dominated by those full resets before this existed.
+- **Invalidation.** INVLPG and #PF drop the page's shadows in both spaces and the 2 MiB region's large-page shadows
+  (`execution::page_faulted`, `cache::invlpg`); a CR3 load without PCID drops the non-global shadows and keeps the
+  kernel's global ones (the supervisor upper half, the "kept half"); paging-control changes (CR0.PG/WP, CR4 paging bits,
+  EFER), MTRR writes, remaps, a peer's request, a lossy writable map and pool exhaustion reset everything
+  (`reset_shadows`).
+- **IPA arithmetic.** A guest-RAM page's IPA is computed by the resident as a constant offset (`Control::ram_ipa`)
+  instead of translating through the alias; a fallback walks with `AT S1E1R` (see the `high-ram` case in
+  `tests/system`).
+
+## Page currency
+
+A block (a translated stretch of guest code) is **current** when it may run without a fetch walk of its page: its
+`checked` epoch is the vCPU's TLB epoch, or it is global and was checked since the last global flush. Every CR3 load
+without PCID moves the epoch, so a new process revalidates each block it touches.
+
+- **The page record** (`crates/runtime/src/execution/page_record.rs`, rules in `crates/abi/src/page_study.rs`). A
+  per-vCPU record of fetch-walk results keyed by (epoch, linear page, privilege class). A fetch translation, a block
+  revalidation or a placement is answered from the record when a walk of that page in this epoch already found it, as a
+  TLB entry answers; else it walks and records. INVLPG and every #PF clear the entries of their page and 2 MiB region in
+  both classes. A hit sets no A bit. Default on (`--page-currency` / `NATEMU_PAGE_CURRENCY`: off, on, and check modes
+  that also walk and count or halt on a difference; the check modes are for tests). Reason: the same page was walked
+  nine to eleven times per epoch, once per block.
+- **#PF and INVLPG touch only current blocks.** Delivering a #PF or an INVLPG finds blocks on the page through the
+  frame's chains and cuts those that are current; a block that is not current cannot run without a fetch walk, which
+  checks it again. Exactness rests on two invariants: no L1 entry and no active link names a non-current block, and every
+  live current block is on each of its chains (a placement files it, a revalidation relists it). The chains are now the
+  unified store's frame and linear chains; the original per-block flags (`OFF0`/`OFF1`) are retired. In `link-check`
+  builds `check_chains` halts when a chain disagrees (only the mutation runners build it).
+
+## PCID and INVPCID on Arm ASIDs
+
+Linux with PCID tells natemu when a returning address space's translations may still be used (bit 63 of the MOV to
+CR3), so natemu keeps them with no check. Landed in three stages (design reasoning and the profile that justified it are
+in the history; what follows is the code).
+
+- **Architecture presented.** CPUID PCID and INVPCID advertised (`tools/models/cpu_profile.json`); CR4.PCIDE valid only
+  with EFER.LMA = 1 and CR3[11:0] = 0, and any PCIDE change is a global flush; with PCIDE, CR3 bit 63 is the no-flush
+  bit (never stored), bits 62:40 reserved, bits 11:0 the PCID (abi `cr3_write`, `cr4_write_ok`). INVPCID types 0-3
+  follow the SDM pseudocode order (type 0 does INVLPG's work, 1 and 3 a CR3 load's flush, 2 the global flush). INVPCID in
+  the boot-time interpreter (protected mode) is a typed stop: Linux issues it only in 64-bit mode.
+- **Shadow slots** (stage 2; `Space::switch` in `crates/abi/src/shadow.rs`, `execution::tlb_load`). K slots per vCPU
+  (`NATEMU_PCID_SLOTS`, default 8; 1 is the pre-PCID layout), each with a fixed sub-pool of the shadow pool and its own
+  roots; the kept half is shared by every slot. A load with bit 63 and a slot holding the PCID keeps its tables; else
+  the PCID's slot starts empty (or a free or least-recently-used one). **One-ASID form:** every switch invalidates the
+  vCPU's three ASIDs after its stores, so the Arm TLB never holds a waiting slot and a waiting slot is walked by
+  nothing; dropping one is forgetting its record. Distinct ASIDs per slot would save only hardware re-walks and are not
+  built.
+- **Every invalidation of a waiting slot drops it whole:** INVPCID 0/1 naming it and 3, every full reset, a writable
+  shadow of a frame turned code found in it (the writable map's entries carry slot and epoch; a peer's `DROPS` the
+  same), and an INVLPG or #PF of a 2 MiB region where a slot may hold a global translation outside the kept half (a
+  per-slot filter, set conservatively, cleared only with the slot's tables). A full slot sub-pool empties its own slot
+  and retries once; a full kept half resets everything.
+- **Per-PCID code TLB** (stage 3a; `cache::ctlb_save` / `ctlb_restore`). The user code TLB (the page-to-frame entries the
+  guard stubs read) is saved with the outgoing slot (13 pages after its root save page) and restored with a kept one,
+  under three tags: the vCPU's full writer epoch, the slot's writer epoch and `Control::ctlb_gen` (moved by every
+  `cache::reset` and `ctlb_clear_all`). Each restored entry is re-admitted as a record is: its frame's code generation
+  unchanged and the frame still marked by this vCPU, so a kill while the slot waited leaves it out. Entries filled
+  through a global leaf mark the slot's global filter and `Control::ctlb_globals`.
+- **Check mode** (`NATEMU_PCID_CHECK=on`, tests only, free when off): at every load that keeps or restores a slot, each
+  guest-RAM shadow and each restored code-TLB entry is compared with a read-only walk of the guest's tables under the
+  loaded CR3, and the slot's label must be the loaded PCID; a difference seen twice is stop `pcid_check` (89). It found
+  the stage-2 bug in which a load that reset every shadow left the emptied slot labelled with the outgoing PCID (one
+  process read another's frames); `Space::reset` now takes the current PCID so the label is correct by construction.
+  Small limits for tests: `NATEMU_PCID_LIST_MAX`, `NATEMU_PCID_SUBPOOL`. Cases: `tests/system` `pcid-*` (and their
+  `-check` variants), `tests/io` `io-coverage-pcid-check`, `tests/boot` `boot-startup-pcid-check`.
+- **Not built:** user L1 tables per slot (so `l1_emptied.cr3` stays at about 4 M a boot), the TLB epoch per slot (the page
+  record is walked again after every load), the `clear` mark and arena items carrying their slot (a saved code TLB is
+  refused after any arena rebuild), and a per-slot kept half for PTI guests. Effect so far: PCID roughly halves
+  Speedometer's loss to PTI and moves non-PTI cases by about their noise; the benchmark page owns the numbers.
+
+## Mapped device memory
+
+A PCI memory BAR can be backed by host memory that the guest reads and writes natively (no exit per access) and the host
+reads and writes directly; the primitive the Bochs display stands on.
+
+- **Backing** (`crates/host/src/pci/memory.rs`, `DeviceMemory`). One POSIX shared-memory object per region (a power of two,
+  2 MiB to 256 MiB in total, at most 8 regions: `MAX_MAPPED_REGIONS`, `MAX_MAPPED_BYTES` in `crates/abi/src/execution.rs`),
+  unlinked at creation so nothing outlives the process, so a front end can map the same pages through a read-only
+  descriptor.
+- **Mapping** (`crates/host/src/vm.rs` `mapping_plan`). Each region is mapped into the VM once, at VM creation, at a fixed IPA
+  above the RAM backing, and into the resident's tables at a fixed alias VA (`MAPPED_VA`). The guest-physical address the BAR
+  decodes at is only a table: a shadow of a BAR page points at the region's fixed IPA, so any BAR placement works and a
+  BAR remap is a shootdown of shadows (the one place the resident and the host synchronise on a remap, `mmio.rs`).
+- **Classification.** A guest access to such a page is classified in the resident as device memory, not RAM and not
+  MMIO; RAM-only completion paths (string instructions, atomics' emulation, DMA) must not take it.
+- **Users:** the Bochs display's framebuffer BAR (`crates/host/src/display/`) and natemu's own test function
+  (`pci/mapped_testdev.rs`, `[debug] mapped_testdev`).
+
+## Open items
+
+- **#PF and fractured large-page shadows** (unverified, unfixed). On a #PF the SDM (4.10.2.3) allows dropping all
+  translations of a large page's region; natemu drops the faulting page and the region's large-page shadow but may keep a
+  sibling 4 KiB shadow that hardware could also have kept. Exactness is not at risk (shadows are never more permissive
+  than the tables); it is an unchecked corner of the INVLPG/#PF filter.
+- **Device copy and stale code** (unfixed): a windowless device copy can publish before stale code is drained.
+- **Parked:** CR3 root retention without PCID (no Speedometer gain; [work/root-retention-plan.md](../work/root-retention-plan.md))
+  and the shadow-cost leads ([work/shadow-fault-cost.md](../work/shadow-fault-cost.md)).

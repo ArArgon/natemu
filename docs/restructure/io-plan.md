@@ -1152,7 +1152,7 @@ Configure is serial: 35 s guest against ~62 s resident, mostly shadow refills (4
 reset at every CR3 load) and link-record scans (`prune`: 35 us per #PF that cuts a block, 82 us per CR3 load). 80-87% of
 CR3 loads return to one of the vCPU's last 8 roots. Done: the answer cache holds a build's working set (compiles -65%,
 make -6.7%, `41edbb5`); DISCARD/WRITE_ZEROES free image blocks (`69db2ed`; the IO5 image had grown to 15 GiB for 3 GiB of
-data). Planned, under review: [root retention](root-retention-plan.md) (state kept per recently used CR3 root).
+data). Planned, under review: [root retention](../work/root-retention-plan.md) (state kept per recently used CR3 root).
 
 ## Disk stalls under heavy random writes — November 18
 
