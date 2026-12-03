@@ -26,9 +26,9 @@ The independent judge of the entry state is `tools/models/bootproto.py` (cases `
 ### Other CPUs
 
 Only vCPU 0 (the BSP) is started. With the default ACPI multiprocessor wakeup mailbox in the MADT, an AP is released
-by a write to the mailbox page and starts in 64-bit mode (`boot::ap_wake`). With `--no-mailbox` the APs stay in the
+by a write to the mailbox page and starts in 64-bit mode (`boot::ap_wake`). With `machine.mailbox=false` the APs stay in the
 power-on wait-for-SIPI state and Linux starts them with INIT and start-up IPIs through its real-mode trampoline, which
-the boot-time interpreter runs (case `boot-startup`, 2 and 4 vCPUs both ways).
+the [boot-time interpreter](interpreter.md) runs (case `boot-startup`, 2 and 4 vCPUs both ways).
 
 ## Firmware mode (`[boot.firmware]`)
 
@@ -36,7 +36,7 @@ For firmware-style code: the image goes read-only at the top of the 4 GiB space 
 a store to ROM), and every processor is in the SDM's power-on state, the BSP at the reset vector and the others waiting
 for a start-up IPI. There is no kernel, no tables and no memory map: the image is the firmware and natemu its board
 (`boot/firmware.rs`, `Machine::prepare_firmware`). The real-mode and 32-bit code before 64-bit mode runs in the
-boot-time interpreter (`crates/host/src/interp.rs`). The exit test is a small firmware
+[boot-time interpreter](interpreter.md) (`crates/host/src/interp.rs`). The exit test is a small firmware
 (`tests/boot/exit_fw.asm`, with an AP part in `exit_ap.inc`) compared with QEMU's and real x86 hardware's reports at 1, 2,
 4 and 8 CPUs (cases `exit-fw-*`, `exit-ap-*`).
 

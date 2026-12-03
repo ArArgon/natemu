@@ -46,6 +46,9 @@ Quoted as written, with the date and the page that recorded them (many of those 
 
 ### Working method
 
+- "L0 host split (owner: do it)": `crates/host` is the library `natemu` with one integration entry, `crates/driver`
+  holds the test drivers and test devices (October 2026; `docs/research/investigations/INV-03-01.md`)
+
 - The FEX fork: upstream's no-AI rule "does not apply to changes in natemu's fork (owner, November 23, 2026)"; "you can
   even overwrite the CLAUDE.md" (owner; `AGENTS.md`, "The FEX fork").
 - References: "every case is checked against correct x86 behavior, from whichever source gives it (QEMU or the x86
@@ -79,6 +82,9 @@ Quoted as written, with the date and the page that recorded them (many of those 
   2026; `docs/restructure/boot-handoff.md`)
 - "New dependencies are allowed when judicious (owner, November 24): name each, with its reason, in the commit that adds
   it; never a project's internal workspace crates." (November 24, 2026; `docs/restructure/mapped-device-memory-plan.md`)
+- "natemu's command lines move to clap with named arguments, reversing the Oct 28 "no registry dependency" stance for
+  host binaries only [...] the resident and abi stay dependency-free" (owner decision, November 5, 2026;
+  `docs/research/investigations/INV-03-01.md`)
 - "At the owner's request natemu no longer depends on rust-vmm." (November 12, 2026;
   `docs/restructure/rust-vmm-reuse.md`)
 - "the owner chose libslirp with hand-written bindings as the network backend (no crate)" (November 12, 2026;
@@ -97,7 +103,7 @@ Quoted as written, with the date and the page that recorded them (many of those 
   page §6)
 - "Host floor: [...] the features common to the M1, the M2 and the M4." The M1: "first best-effort, then part of the
   floor" (owner, November 15, 2026; same page)
-- "add SHA-NI (in progress); also ADX, CLFLUSHOPT/CLWB, XSAVEOPT/XSAVEC, SMEP, SMAP, UMIP — each implemented exactly,
+- (SMAP was not built) "add SHA-NI (in progress); also ADX, CLFLUSHOPT/CLWB, XSAVEOPT/XSAVEC, SMEP, SMAP, UMIP — each implemented exactly,
   tested against the reference AMD machine, only with adequate Arm-side support and no severe regression (measured)"
   (owner, November 3, 2026; `docs/research/investigations/INV-03-01.md`)
 - "natemu does not claim MDS_NO in IA32_ARCH_CAPABILITIES." (owner, November 5, 2026; same page). RSBA and RRSBA:
@@ -155,6 +161,9 @@ Quoted as written, with the date and the page that recorded them (many of those 
 
 ### Floating point
 
+- "I5c unmasked floating-point exceptions (owner: build)": exact #XM and x87 #MF; "CR0.NE=0 is a typed stop [...]
+  owner informed" (October 2026; `docs/research/investigations/INV-03-01.md`)
+
 - "natemu gets two floating-point modes": "fast, the default"; "accurate, opt-in at launch. It is part of the compile
   key, so fast-mode code is not changed by its existence." "Accurate mode's cost is measured and documented, not gated."
   (owner, November 16, 2026; `docs/restructure/afp-accurate-plan.md`)
@@ -184,7 +193,7 @@ Quoted as written, with the date and the page that recorded them (many of those 
   snapshots made with an existing crate; virtio-gpu is deferred" (owner direction, November 24, 2026;
   `docs/restructure/bochs-display-plan.md`)
 - "natemu reads no environment variables" ("get rid of them and put those knobs to debug params"); debug keys grouped
-  ("make it organized: debug.xx"); "Debug settings are hidden from users" (owner, December 2, 2026;
+  ("make it organized: debug.xx"); "Debug settings are hidden from users" (owner, December 2, 2026, being implemented by the MU clean-up, December 2026;
   `docs/superpowers/specs/2026-12-02-test-framework-cleanup-design.md`)
 
 ### Boot and UEFI
@@ -197,6 +206,11 @@ Quoted as written, with the date and the page that recorded them (many of those 
   and Fedora"; "Secure Boot: not in M3; revisit with Windows (M4)"; "The firmware image: a path the user gives to
   `[boot.uefi]`"; "Persistent variables: build the minimal version now"; installer ISOs run in `campaign`, being "too
   expensive for the required list".
+- "stock OVMF (`OvmfPkgX64`) on natemu's i440FX identity, not Cloud Hypervisor's build, microvm, bhyve or
+  UefiPayloadPkg; Q35 later as a second machine type if a need appears, so nothing here bakes i440FX in" (owner
+  direction, December 1, 2026; `docs/restructure/ovmf-plan.md`)
+- "L2 (ACPI tables from a Rust builder with QEMU's values — owner accepted over reusing QEMU's builder" (October 2026;
+  `docs/research/investigations/INV-03-01.md`)
 
 ### Benchmarks
 
@@ -211,10 +225,10 @@ Quoted as written, with the date and the page that recorded them (many of those 
 ## Accepted deviations from x86
 
 Each one is known and kept; the code or test named pins it. The floating-point list, case by case, is in
-[floating point](../floating-point.md).
+[floating point](floating-point.md).
 
 - **x87 registers hold doubles** (`x87-doubles`, every Mac, both modes): 80-bit `long double` loses precision. Named in
-  `tests/lib/fp_deviations.py` (checked by `tests/lib/test_fp_deviations.py`); listed in `docs/floating-point.md`.
+  `tests/lib/fp_deviations.py` (checked by `tests/lib/test_fp_deviations.py`); listed in `docs/design/floating-point.md`.
 - **Fast mode on a Mac without FEAT_AFP** (M1, M2): eight named SSE/AVX and x87 corner cases (NaN results, masked DE,
   results in the band just below the smallest normal) differ; accurate mode makes them exact. Same files.
 - **The guest-state page**: a translated guest access to its vCPU's guest-state page (one random page in the
@@ -235,7 +249,7 @@ come from the feature table in `crates/host/src/admission.rs` (`FEATURES`, each 
 - **Identity:** GenuineIntel, family 6 model 0x3c stepping 3 (Haswell-class), brand "Natemu Virtual x86-64 CPU",
   hypervisor leaf "NatemuNatemu"; 40-bit physical and 48-bit linear addresses; TSC 1 GHz (crystal 24 MHz).
 - **CPUID leaves:** 0x0-0x2, 0x4 (caches), 0x6, 0x7.0, 0xB, 0xD.0-2, 0x15, 0x40000000, 0x80000000-0x80000008. Above
-  the maximum, a leaf returns the highest basic leaf's data. Leaf 7 adds SHA, ADX, CLFLUSHOPT, CLWB, SMEP, SMAP, UMIP to
+  the maximum, a leaf returns the highest basic leaf's data. Leaf 7 adds SHA, ADX, CLFLUSHOPT, CLWB, SMEP, UMIP to
   the Haswell set; 0xD.1 EAX = 3 (XSAVEOPT, XSAVEC); XCR0 = x87 | SSE | AVX.
 - **MSRs:** the 54 entries of `msrs` (TSC, APIC_BASE, FEATURE_CONTROL, TSC_ADJUST, microcode, MTRRs, PAT,
   ARCH_CAPABILITIES, SYSENTER, MISC_ENABLE, EFER and the syscall MSRs, FS/GS bases, TSC_AUX, x2APIC); every other index
@@ -250,7 +264,6 @@ come from the feature table in `crates/host/src/admission.rs` (`FEATURES`, each 
 
 Set aside, with the reason; each can return when its reason changes.
 
-- PCID and INVPCID: not built (owner, November 5); the speculation barriers give a fast default boot instead.
 - Return prediction: removed November 24 (a measured slowdown); a redesign needs one shared push address per return.
 - Indirect-jump inline cache, step 1: reverted November 24 (7-12% slower on `guest-luajit-interp`).
 - Compile-ahead (compiling a block's exits before they run): prototyped, no wall-time gain.

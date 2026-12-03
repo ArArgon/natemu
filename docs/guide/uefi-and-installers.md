@@ -68,9 +68,8 @@ Two things to know:
 With a network device (`[[nic]]`, see [configuration](configuration.md)) the installers can use their mirrors; without
 one they install from the ISO alone.
 
-An install takes minutes, not hours: on a Mac mini M4 the offline Debian netinst install ran 154 s
-(case `fw-install-debian-natemu`, run 20261202-140341-1dc1), about 2.6 times faster than the same install under QEMU on
-that machine. It is one observation from a campaign run, not a benchmark.
+An install takes minutes, not hours: on a rented M4 the offline Debian netinst install ran 154 s
+(case `fw-install-debian-natemu`, campaign tier). It is one observation from a campaign case, not a benchmark.
 
 ## Not supported
 

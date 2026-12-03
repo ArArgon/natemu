@@ -210,3 +210,7 @@ One line per page, sorted within its section, so that appends from parallel task
 - `docs/vm-restructure.md`: October 2026 restructure direction and phase boundary; done.
 
 ## Experiments
+
+## Folders
+- `docs/restructure/` — the restructure pages, each listed in the sections above
+- `docs/research/` — the research workflow, investigations and tracks, each listed in the sections above

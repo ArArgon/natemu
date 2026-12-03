@@ -5,11 +5,11 @@ How natemu runs x86 floating point, and when to change the mode. Internals and t
 
 ## The two modes
 
-- **Fast** (the default). On an M4 it is exact. On an M1 or M2 a few rare corner cases differ from real x86: the sign or
+- **Fast** (the default). On an M4 SSE and AVX are exact (x87 still uses double precision, below). On an M1 or M2 a few rare corner cases differ from real x86: the sign or
   choice of a NaN result, some exception flags (denormal, underflow), and results just below the smallest normal number
   when flush-to-zero is set. Ordinary programs never notice; a program that prints such a NaN shows `nan` where x86 shows
   `-nan`.
-- **Accurate** (`--fp accurate`, or `NATEMU_FP=accurate`; the flag wins). Those cases are exact on an M1 or M2. On an M4
+- **Accurate** (`--fp accurate`, or `[engine] fp = "accurate"` in the launch file). Those cases are exact on an M1 or M2. On an M4
   it changes nothing and costs nothing.
 
 At startup natemu prints `natemu: fp: fast mode`, `fast mode, degraded (host lacks FEAT_AFP)` (M1, M2) or
