@@ -23,6 +23,12 @@ One line per page, sorted within its section, so that appends from parallel task
 ## Boot and UEFI
 
 ## Floating point
+- `docs/floating-point.md`: split into `docs/guide/floating-point.md` and `docs/design/floating-point.md`.
+- `docs/restructure/afp-accurate-plan.md`: accurate floating-point mode plan; built.
+- `docs/restructure/afp-fallback-plan.md`: fast-mode floating-point fixes plan; built.
+- `docs/restructure/afp-inventory.md`: November 15 floating-point research inventory.
+- `docs/restructure/correctness-userspace.md`: userspace correctness campaign; done, x87 finding in design page.
+- `docs/restructure/m2-fast-x87-findings.md`: M2 fast-mode x87 findings.
 
 ## Development
 

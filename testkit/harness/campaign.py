@@ -15,7 +15,7 @@ and NATEMU_X86_HOST=user@host runs each part there instead of under natemu (nati
                                 testkit/host.py reads hw.optional.arm: libm's band-ue-flag tests without afp; or
                                 hidden by NATEMU_FEXC_FEATURE_OFF, as a "host.afp" = false variant does); on a
                                 host with it they are judged as any other test and must pass; `afp` entries also
-                                not under NATEMU_FP=accurate, which makes those deviations exact (docs/floating-point.md),
+                                not under NATEMU_FP=accurate, which makes those deviations exact (docs/design/floating-point.md),
                                 except an entry whose reason starts with a deviation accurate mode keeps
                                 (`x87-band-ue-flag: ...`: tests/lib/fp_deviations.py MODES has accurate for it).
                                 A FEAT the host does not report at all fails part-0 (a misspelt name), unapplied
