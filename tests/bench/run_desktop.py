@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """desktop-kde-*: a KDE Plasma 6 Wayland desktop booted under natemu (or, for the real-x86 reference, under KVM on the
 x86 machine), profiled where its time goes: the session's start, the idle desktop, the shell's interactions, app starts
-(Konsole, Dolphin; the browsers) and Speedometer 3.1 in Chromium. A debug-tier profile (docs/testing.md, "The debug tier").
+(Konsole, Dolphin; the browsers) and Speedometer 3.1 in Chromium. A debug-tier profile (docs/dev/testing.md, "The debug tier").
 
     tests/bench/run_desktop.py run --emu natemu|kvm --kernel BZIMAGE --inputs DESKTOP_INPUTS --out DIR [--name NAME]
         [--phases idle,ui,apps] [--boots 1] [--vcpus 4] [--ram 8] [--cap 2400] [--sp-iterations 5]

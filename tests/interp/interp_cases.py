@@ -1,5 +1,5 @@
 """The boot-time interpreter's per-instruction cases: the corpus generator and the case format
-(docs/restructure/interp-cases.md, which is the format's description; this file is its definition).
+(docs/dev/interp-cases.md, which is the format's description; this file is its definition).
 
     python3 tests/interp/interp_cases.py -o cases.json [--seed N]
 
@@ -754,7 +754,7 @@ def generate(seed=SEED):
 # --- the corpus: cases resolved into the format ---
 
 def corpus(seed=SEED) -> dict:
-    """The corpus in the format (docs/restructure/interp-cases.md), with each case's reference-only bytes (its capture
+    """The corpus in the format (docs/dev/interp-cases.md), with each case's reference-only bytes (its capture
     blobs and P16 prologue, which only the rig places) under `rig`."""
     import interp_rig
     cases = generate(seed)

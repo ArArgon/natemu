@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""kvm-unit-tests a2891d95's smptest and dummy on the references (docs/restructure/real-code-suites.md).
+"""kvm-unit-tests a2891d95's smptest and dummy on the references (docs/dev/real-code-suites.md).
 
     tests/boot/run_kut.py --backend qemu|kvm [--tests smptest dummy] [--cpus 1 2 3 4] --out DIR
     tests/boot/run_kut.py --backend natemu --fexc FEXC [--tests smptest dummy] [--cpus 1 2 3 4] --out DIR

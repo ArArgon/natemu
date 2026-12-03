@@ -736,7 +736,7 @@ plan's first draft put second is done (the counting boot); what is still worth c
 6. **Per-vCPU currency out of the record** (Split across S3 and S4a on P1's exact L2): S3 moves `checked`, the walk's flags (`GLOBAL`/`LARGE`) and the linear chains (`Block::lnext` / `LINEAR_HEADS`) out of `Block` into the L1 owner lists (`L1_OWNERS`, `L1_PAGES`/`L1_GLOBAL_PAGES`) while retaining `PAGE_BLOCKS` (`Block::next`, `invalidate(gpa) -> cut_one`) for private invalidation. The private bounded per-frame `{slot, block}` L1 index (section 6), its D9 budget, and its frame-index drain/wrap acceptance tests move cleanly into S4a (chunk 7) when cross-vCPU shared drains require them.
 7. **The switch** (`machine.shared_code`, off by default, S4a/S4b): private frame-to-L1 `{slot, block}` index + placement into chunks, publication, adoption, generations and
    the write of section 6, lock-free shared links with the `synced` rule, the armed count. Every system test and mutation of section 9 plus the frame-index acceptance tests.
-8. **Measurement and default.** One A/B on the M4 (the desktop case, hackbench, the build), `docs/benchmarks.md`, the
+8. **Measurement and default.** One A/B on the M4 (the desktop case, hackbench, the build), `docs/dev/benchmarks.md`, the
    gate; then the per-vCPU path is deleted.
 
 Rebase points onto `frame-keyed`: chunks 1 and 2 none (new file; new spans beside the existing ones in

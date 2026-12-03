@@ -19,12 +19,12 @@ names it. Before creating or revising error or learning records, read
 
 ## Testing
 
-Run tests only through `tools/natemu-test`; read [the testing page](docs/testing.md) first. `tools/natemu-test run`
+Run tests only through `tools/natemu-test`; read [the testing page](docs/dev/testing.md) first. `tools/natemu-test run`
 runs what your change concerns, `--tier smoke` one small case of everything, `--gate` everything. The gate is needed
 before a change that can alter what natemu does merges into `main` or an integration branch. A change only to tests
 and the test framework instead re-runs every test it adds, changes or can weaken, each new check shown to fail when it
 should; docs-only changes and pushes of work branches need none, and the user may explicitly bypass either.
-[When the gate is needed](docs/testing.md#when-the-gate-is-needed) and [how much to run](docs/testing.md#how-much-to-run)
+[When the gate is needed](docs/dev/testing.md#when-the-gate-is-needed) and [how much to run](docs/dev/testing.md#how-much-to-run)
 give the details: iterate on narrow runs and keep heavy runs (gate, stress, benchmarks) to once per change set. A new
 test is a case in a family under `tests/`, not a new script; the scripts a family runs live in its folder or
 `tests/lib` ([tests/README.md](tests/README.md)) and refuse to start outside the framework. Do not start VMs outside the
@@ -47,7 +47,7 @@ Done when deleting every machine's caches and scratch folders loses nothing but 
 
 ### Benchmark numbers
 
-[docs/benchmarks.md](docs/benchmarks.md) shows each benchmark's latest numbers, not their history, and it stays current:
+[docs/dev/benchmarks.md](docs/dev/benchmarks.md) shows each benchmark's latest numbers, not their history, and it stays current:
 a change that adds a benchmark, or moves one by more than its noise, updates the page in the same change, replacing the
 numbers it moved rather than adding a row or a section. Its numbers come from the framework's bench cases, and each
 table says which: the case, the machine, the natemu commit and the date.

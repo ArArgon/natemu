@@ -62,7 +62,7 @@ argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "hackbench-
 
 # guest-build-pti, guest-mem-pti: guest-build and guest-mem as guest-hackbench-pti runs guest-hackbench (the kernel's
 # default mitigations and `pti=on`): what page-table isolation costs a compile and a memory benchmark beside their
-# mitigations=off twins (docs/benchmarks.md, "CPU vulnerability mitigations").
+# mitigations=off twins (docs/dev/benchmarks.md, "CPU vulnerability mitigations").
 [suite.cases.guest-build-pti]
 argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "build-pti", "--emu", "natemu", "--vcpus", "{vcpus}", "--bench", "build",
         "--kernel", "{kernel}", "--initrd", "{bench_image}", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime}",
@@ -449,7 +449,7 @@ params = { timeout = 120 }
 [suite.cases.compat-tls-natemu]
 argv = ["python3", "tests/bench/run_compat_tls.py", "--out", "{out}", "--natemu", "{host}", "{runtime}", "{fexc}"]
 
-# The Debian cloud-image workload (tests/io/run_io5.py, docs/benchmarks.md "Context-switch-heavy Debian workload") with its
+# The Debian cloud-image workload (tests/io/run_io5.py, docs/dev/benchmarks.md "Context-switch-heavy Debian workload") with its
 # build timed alone (--solo-build: configure and make -j4 again after the run, without the download and disk loops):
 # result.json's steps solo-configure and solo-make. Always 4 vCPUs, mitigations=off, as m1-perf's IO5 runs. About 15 minutes
 # and the network (apt, kernel.org). The framework holds the machine, so the runner's own VM lock is a private file. A suite of
@@ -597,7 +597,7 @@ argv = ["python3", "tests/devices/run_display.py", "bench", "--emu", "natemu", "
 argv = ["python3", "tests/devices/run_display.py", "bench", "--emu", "qemu", "--inputs", "{display_inputs}", "--out", "{out}",
         "--qemu", "{qemu_system}"]
 
-# OpenGL on the CPU (docs/benchmarks.md; tests/bench/run_glmark2.py): glmark2 2023.01 off-screen under Xvfb on Mesa's
+# OpenGL on the CPU (docs/dev/benchmarks.md; tests/bench/run_glmark2.py): glmark2 2023.01 off-screen under Xvfb on Mesa's
 # llvmpipe, ten 5-second scenes, 4 vCPUs, 4 GiB, 5 boots (the median per scene), the first boot also checking glmark2's
 # validation. The guest userland is the input glmark2-inputs (tools/bench/glmark2, testkit/inputs.py:glmark2_inputs).
 # llvmpipe samples textures with AVX2 gathers (docs/restructure/gather-fast-path-plan.md); the -sse41 cases hold it to
@@ -638,7 +638,7 @@ remote = true
 argv = ["python3", "tests/bench/run_glmark2.py", "run", "--emu", "kvm", "--kernel", "{kernel}", "--inputs", "{glmark2_inputs}",
         "--out", "{out}", "--caps", "sse4.1"]
 
-# Web browsing (docs/benchmarks.md; tests/bench/run_speedometer.py): WebKit's Speedometer 3.1 (release/3.1) in headless
+# Web browsing (docs/dev/benchmarks.md; tests/bench/run_speedometer.py): WebKit's Speedometer 3.1 (release/3.1) in headless
 # Firefox ESR 140, served from inside the guest, 4 vCPUs, 4 GiB, 3 boots of 5 iterations (the median of the boots'
 # scores; each suite's median of the boots' means). The guest userland is the input speedometer-inputs
 # (tools/bench/speedometer, testkit/inputs.py:speedometer_inputs). natemu runs with its translation cache off, as the
@@ -680,7 +680,7 @@ remote = true                   # nothing runs or is timed on this Mac: not an e
 argv = ["python3", "tests/bench/run_speedometer.py", "run", "--emu", "kvm", "--kernel", "{kernel}", "--inputs", "{speedometer_inputs}",
         "--out", "{out}", "--name", "speedometer-kvm"]
 
-# The debug tier (docs/testing.md, "The debug tier"): profiles whose output is where natemu's time goes, not a score for
+# The debug tier (docs/dev/testing.md, "The debug tier"): profiles whose output is where natemu's time goes, not a score for
 # the benchmarks page; run only with `--tier debug`. natemu with the `perf` resident ({runtime_perf}) and its timing log
 # (--perf-log), 4 vCPUs, 4 GiB, translation cache off, one boot; the runner sums the log's vcpu lines
 # (tests/bench/guest_userland.py: buckets as shares of cpu_ns, host.translate, shadow resets, evictions, page faults,
@@ -767,7 +767,7 @@ argv = ["python3", "tests/bench/sample_report.py", "--profile", "{out}/speedomet
         "--out", "{out}", "--name", "speedometer-sample", "--fexc", "{fexc}", "--natemu", "{natemu}", "--runtime", "{runtime_profile}",
         "--boots", "1", "--sample-us", "{sample_us}"]
 
-# The desktop profile (tests/bench/run_desktop.py; tier debug, docs/testing.md "The debug tier"): a KDE Plasma 6
+# The desktop profile (tests/bench/run_desktop.py; tier debug, docs/dev/testing.md "The debug tier"): a KDE Plasma 6
 # Wayland session on the Bochs display (input desktop-inputs, tools/bench/desktop: Debian 13's Plasma, Konsole, Dolphin,
 # Chromium, Firefox ESR, llvmpipe, on an ext4 disk), 4 vCPUs, 8 GiB, the kernel's mitigations at their defaults with
 # natemu's speculation barriers (as speedometer-desktop-profile). One boot each: the session's start, 20 s idle, the

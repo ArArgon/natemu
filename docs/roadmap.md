@@ -18,13 +18,13 @@ As of December 2, 2026, M1, M2 and M3 are closed (each section below says on wha
 Debian 13 runs from raw or qcow2 disks with a configuration file, 32-bit programs run
 inside it, and the boot-time interpreter takes firmware code from the reset vector to
 64-bit mode. Every test runs through one framework, `tools/natemu-test`
-([testing.md](testing.md)), with a machine queue and tiers. Other distributions' kernels
+([testing.md](dev/testing.md)), with a machine queue and tiers. Other distributions' kernels
 (Debian 10 to 13, Ubuntu 20.04 to 26.04, Fedora 45, Alpine 3.24) and Ubuntu's cloud
 userlands boot since commit `a899956a`
 ([findings](restructure/distro-boot-design.md)).
 
 The current performance work targets a KDE Plasma desktop with a browser, measured with
-Speedometer 3.1 and the desktop bench cases ([benchmarks.md](benchmarks.md)). M3 (UEFI
+Speedometer 3.1 and the desktop bench cases ([benchmarks.md](dev/benchmarks.md)). M3 (UEFI
 boot) is done on branch `m3-uefi`: stock OVMF boots Debian and Fedora installers and their installed disks, with
 persistent EFI variables; MU (usability) is next, then M4 (Windows).
 
@@ -144,13 +144,13 @@ left in MU. If a P3 item turns out to have a dependency, it is promoted to P1 or
   budget; benchmark round recorded.
 - **Closed** (December 1, 2026). Debian boots from qcow2 and from raw: cases
   `io/io-coverage-qcow2` and `io/io-coverage-readonly` (`tests/io/family.toml`). The queue
-  and tiers are `tools/natemu-test` ([testing.md](testing.md)). Results stay within the
+  and tiers are `tools/natemu-test` ([testing.md](dev/testing.md)). Results stay within the
   framework's own limits: the 20 newest runs are kept and the cache is capped at 100 GiB;
   no separate size budget was agreed with the owner and recorded. Accurate floating point:
   [the plan's progress, §10](restructure/afp-accurate-plan.md#10-progress), and
   [floating-point.md](floating-point.md). Configuration file and multiple disks:
   [the design, as built](m1-config-and-qcow2-design.md). Benchmark round:
-  [benchmarks.md](benchmarks.md).
+  [benchmarks.md](dev/benchmarks.md).
 
 ## M2 — 32-bit programs in a 64-bit Linux
 
@@ -224,13 +224,13 @@ weeks for a first demonstration.
 [installers](restructure/ovmf-installers.md)). Stock OVMF (`OvmfPkgX64`, edk2-stable202608, built with natemu's 24 MHz
 APIC rate) boots on natemu's i440FX board: fw_cfg with QEMU's memory map and table loader (natemu's ACPI and SMBIOS),
 the PIIX3/PIIX4 functions with CF9H, a PCI window per boot, the Bochs display and PS/2 under the firmware. Users boot
-through `[boot.uefi]` (an image path they give; [configuration](configuration.md)); a guest reset restarts the machine;
+through `[boot.uefi]` (an image path they give; [configuration](guide/configuration.md)); a guest reset restarts the machine;
 EFI variables persist in a per-VM file saved whenever natemu stops the machine (`[boot.uefi] nvram`). Exit met: the
 named installers, Debian 13.7 netinst and Fedora 45 Server (owner, December 2), boot from their ISOs on a read-only
 virtio disk (no CD-ROM device needed), install to the end offline and from the network, and their installed disks boot
 by the installers' own entries (campaign cases `fw-install-*-natemu`, `fw-installer-*`, `fw-installer-gui-*`; never in
 the gate). Firmware boot to login: 17.8 s at 1 vCPU on the Mac mini M4 (QEMU 38.6 s), after the 64H fix and the
-speculation barriers on by default ([benchmarks](benchmarks.md)). Decided: no Secure Boot in M3 (an unprotected
+speculation barriers on by default ([benchmarks](dev/benchmarks.md)). Decided: no Secure Boot in M3 (an unprotected
 Secure-Boot build is cheap on the variables file; protected variables need SMM or a host-mediated store); the
 Windows PE probe reached its command prompt and the Windows 10 IoT LTSC ISO reached Setup, after the FADT access sizes
 and the CPU profile's MCE/MCA and three MSRs, which landed in M3. Left for M4: Windows install to a disk (a storage driver
@@ -250,7 +250,7 @@ windowless guest copy (a device can publish before stale code is drained).
   the channel it reads. (From my own knowledge of the firmware project, unverified.)
 - **P1** Platform pieces that do not exist yet (checked in the code today): the flash
   or firmware-config device from the spike, a host input source for the PS/2 keyboard
-  and mouse (built November 24, 2026: the control API's `send_input`, [control-api.md](control-api.md)), and
+  and mouse (built November 24, 2026: the control API's `send_input`, [control-api.md](guide/control-api.md)), and
   SMBIOS tables for a firmware boot (a direct boot has them; the firmware's come with M3). The ACPI tables already include the PCI root bridge with resources and
   interrupt routing.
 - **P1** Multi-BAR, multi-function PCI. **Landed** on main (built on branch
@@ -305,7 +305,7 @@ for any P2 or P3 item that slipped from M1–M3, and the owner can reorder what 
   controller from M2 is solid.
 - **P3** Whole-VM save/restore, last and only if cheap; not a priority.
 - **P3** A management interface (control API) if it turns out easy; front ends build on it. Built November 24,
-  2026: JSON-RPC 2.0 over a Unix socket ([control-api.md](control-api.md)); a minimal viewer is the next front end.
+  2026: JSON-RPC 2.0 over a Unix socket ([control-api.md](guide/control-api.md)); a minimal viewer is the next front end.
 - **Exit:** the P1 desktop session works and every P2/P3 item is done or explicitly
   deferred.
 

@@ -277,7 +277,7 @@ and independent evidence review. Compare with QEMU under matched guest/workload,
 host resources and disclosed cache/build conditions. Attribute codegen, runtime
 and I/O costs separately where possible; boot time is not a general compiler score.
 
-**Published numbers.** [benchmarks.md](benchmarks.md) and the README's speed-up sentence show the latest full benchmark
+**Published numbers.** [benchmarks.md](dev/benchmarks.md) and the README's speed-up sentence show the latest full benchmark
 round (every program at 1 and 4 vCPUs, `tools/bench/run.py`), the Debian cloud-image workload (`tests/io/run_io5.py`) and
 the mitigations comparison. Whenever one of these is rerun on the merge head, or the QEMU baseline changes, update them in
 the same change set: the tables, geometric means and ranges, the date and the setup line. Per-change subsets and
@@ -345,10 +345,10 @@ corpora, smp, limits, kicks, system, coherence, sharedpt, litmus, contain). Cont
 A runner refuses to start outside the framework; to debug one, run its case: `tools/natemu-test run tests/faults -k
 slice1-faults --keep-outputs` (its log starts with the exact command and settings).
 
-**Running the suite.** Every test runs through `tools/natemu-test` ([docs/testing.md](testing.md)), on any Apple Silicon
+**Running the suite.** Every test runs through `tools/natemu-test` ([docs/dev/testing.md](dev/testing.md)), on any Apple Silicon
 Mac: `tools/natemu-test run` for the tests a change concerns, `--tier smoke` for one small case of everything, and
 `tools/natemu-test run --gate` for everything. A passing gate at the exact commit is what a merge of a behaviour-changing
-change needs ([when the gate is needed](testing.md#when-the-gate-is-needed)). The framework schedules the work (cores,
+change needs ([when the gate is needed](dev/testing.md#when-the-gate-is-needed)). The framework schedules the work (cores,
 exclusive windows, several runs on one machine); none of the old `-j`, `-e`, `--quick`
 or `--shard` handling is needed. The runners keep their own caches: QEMU reference results are cached per program (`NATEMU_RAW_ROOT/ref-cache.sqlite`, keyed by program,
 pinned QEMU hash and the `tools/reference` sources; `NATEMU_REF_CACHE=off` forces fresh references, e.g. for a final gate). Two more caches live

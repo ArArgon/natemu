@@ -34,7 +34,7 @@ Non-goals:
 - Rewriting the tests themselves. Test logic, harness code and judges move over; their assertions do not change
   unless a requirement forces it.
 - Keeping or migrating old evidence folders cited by docs. **[owner]** They will be retired separately.
-- The design of natemu's own launch configuration. **[owner]** It is natemu's (`docs/configuration.md`); the framework
+- The design of natemu's own launch configuration. **[owner]** It is natemu's (`docs/guide/configuration.md`); the framework
   only consumes it.
 
 Anti-goals (would make the refactor a failure even if it technically works):

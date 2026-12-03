@@ -1,7 +1,7 @@
 # U7 numbers: the unified store against `main` (draft)
 
 Part of [kde-desktop-plan.md](kde-desktop-plan.md) U7: the standing set in full (spec 3.2) and the scorecard (spec 3.1),
-prototype against `main`, for `docs/benchmarks.md` and the landing PR. A draft: `docs/benchmarks.md` is not edited here.
+prototype against `main`, for `docs/dev/benchmarks.md` and the landing PR. A draft: `docs/dev/benchmarks.md` is not edited here.
 
 - **Machine:** the Mac mini M4 (machine id `432FA525-…`), alone; load below 2.5 before each case. Every number is from a
   `tools/natemu-test` case on that machine; nothing here mixes machines.
@@ -10,7 +10,7 @@ prototype against `main`, for `docs/benchmarks.md` and the landing PR. A draft: 
 - **`main`:** `29426291` (code identical to `e5b3cf39`). Stored M4 runs at `e5b3cf39` or `29426291` with the same case and
   options were reused; `main` was run once in `~/natemu-ubase` for every case without one (November 30).
 - **Selections:** the bench tier's node ids (`tests/bench/family.toml::<suite>/<case>`), 4 vCPUs through
-  `TESTKIT_BENCH_VCPUS=4`; the desktop cases by node id. Metrics as `docs/benchmarks.md` uses them: a guest benchmark's
+  `TESTKIT_BENCH_VCPUS=4`; the desktop cases by node id. Metrics as `docs/dev/benchmarks.md` uses them: a guest benchmark's
   first run in the boot, SciMark's Mflops, glmark2's and Speedometer's median of their boots, Paper's median of 3 boots.
 - **Noise** (the column): the spread (largest minus smallest) of repeated runs of one build on this M4, reused from
   stored runs. For the guest benchmarks it is the three boots of `c0cadd54` (runs `20261125-203014-0575`,
@@ -197,7 +197,7 @@ November 30, against whose mean the prototype is compared; warm: `6ef8` of Novem
 Seconds, lower is better; Speedometer 3.1 in Chromium, higher is better. Warm cases: boot 1 (the boot that reuses the
 cache); the warm browser case runs the starts only.
 
-**Plain build** (`desktop-kde-browser`, the ordinary resident, the numbers for `docs/benchmarks.md`'s Desktop experience
+**Plain build** (`desktop-kde-browser`, the ordinary resident, the numbers for `docs/dev/benchmarks.md`'s Desktop experience
 section). `main` is the mean of three runs of one build (`91bc`, `a81a`, `dcc3`), the noise their spread:
 
 | row | `main` | prototype (`f3fd`) | difference | noise | verdict |

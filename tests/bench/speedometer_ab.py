@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A paired per-suite comparison of two sets of Speedometer 3.1 runs (docs/testing.md, "Comparing Speedometer runs").
+"""A paired per-suite comparison of two sets of Speedometer 3.1 runs (docs/dev/testing.md, "Comparing Speedometer runs").
 
     tests/bench/speedometer_ab.py --base RUN [RUN ...] --change RUN [RUN ...]
         [--case CASE] [--iterations all|skip-first|first] [--flag-spread PCT] [--boot-resamples N] [--json OUT]

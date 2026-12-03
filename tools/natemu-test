@@ -1,5 +1,5 @@
 #!/bin/sh
-# natemu-test: the test runner (docs/testing.md). Creates, once per machine and per version of testkit/requirements.lock,
+# natemu-test: the test runner (docs/dev/testing.md). Creates, once per machine and per version of testkit/requirements.lock,
 # a virtual environment with exactly the pinned packages (pip --require-hashes), then runs `python -m testkit`.
 set -eu
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)

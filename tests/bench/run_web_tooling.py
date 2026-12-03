@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """web-tooling-profile (debug tier): the V8 team's Web Tooling Benchmark on Node.js under natemu with the profiling
-resident, reporting where the time goes (docs/testing.md, "The debug tier").
+resident, reporting where the time goes (docs/dev/testing.md, "The debug tier").
 
     tests/bench/run_web_tooling.py run --emu natemu --kernel BZIMAGE --inputs WEB_TOOLING_INPUTS --out DIR
         --fexc FEXC --natemu NATEMU --runtime RUNTIME [--perf-log] [--sample-us N] [--vcpus 4] [--ram 4] [--cap 1500]

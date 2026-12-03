@@ -7,7 +7,7 @@
 //!       [--writable-on-read on|off] [--fault-around off|8|16|32|64|512] [--rng] [--disk FILE] [--net] [--net-forward [tcp|udp:]HOST_PORT:GUEST_PORT]
 //!       [--net-host-loopback] [--virtio-transport SPEC] [--profile NAME [--profile-us N] [--profile-start run|guest] [--profile-objects=BOOL]]
 //!
-//! Named arguments (clap; `natemu --help`); the configuration file is described in docs/configuration.md.
+//! Named arguments (clap; `natemu --help`); the configuration file is described in docs/guide/configuration.md.
 //!
 //! **Layers.** A launch is built lowest first from: the built-in defaults, the `--config FILE`, the deprecated environment
 //! variables, the flags, then `--set KEY=VALUE` (so `--set` wins). `--kernel` and `--fexc` are required unless the file gives
@@ -26,7 +26,7 @@
 //! `--set boot.uefi.nvram=FILE`) names the VM's variables file ([`nvram`]): created from the image's variables on first
 //! use, locked for the process, given to the firmware as its variables at every start, and saved from guest memory
 //! whenever a run of the machine ends, however it ends (a hard kill loses that run's changes). Without it what the guest
-//! stores is lost when the machine restarts or natemu exits (docs/configuration.md, "Booting through UEFI").
+//! stores is lost when the machine restarts or natemu exits (docs/guide/configuration.md, "Booting through UEFI").
 //!
 //! **Guest reset.** `machine.on_reset`: `restart` starts the machine again in this process ([`boot`]'s loop: the
 //! configuration and the input files as first read, the disks as the guest left them, COM1's file and the debug
@@ -99,13 +99,13 @@ const MAX_INPUT: usize = 1 << 32;
     (--virtio-transport overrides). The ten environment variables NATEMU_SERIAL_STDIN, _SPECULATION_BARRIERS, _FP, \
     _PAGE_CURRENCY, _WRITABLE_ON_READ, _POOL, _CHECK_REUSE, _COMPILE_CACHE, _COMPILE_CACHE_MB and _PERF_LOG are deprecated: \
     they still work, and each one used prints a warning to standard error naming the file key to use. \
-    See docs/configuration.md.\n\n\
+    See docs/guide/configuration.md.\n\n\
     A guest reset starts the machine again in a UEFI boot and ends the run otherwise (machine.on_reset). \
     Exit status: 0 the guest powered off, 2 any other stop (a reset that ends the run, a guest panic, a typed stop, \
     a watchdog, SIGINT/SIGTERM), 1 a host error. A flag wins over its environment variable."
 )]
 struct Cli {
-    /// A configuration file (TOML; see docs/configuration.md); its settings are overridden by the environment variables, the flags and `--set`
+    /// A configuration file (TOML; see docs/guide/configuration.md); its settings are overridden by the environment variables, the flags and `--set`
     #[arg(long, value_name = "FILE")]
     config: Option<PathBuf>,
     /// Override one setting, e.g. `machine.ram=4G` or `disk.root.readonly=true` (repeatable; wins over everything else; a key set twice is an error; a device is addressed by its id and cannot be created)
@@ -124,12 +124,12 @@ struct Cli {
     #[arg(long, value_name = "FILE")]
     kernel: Option<PathBuf>,
     /// Boot a firmware image instead of a kernel: it lies at the top of the 4 GiB space, read-only, and the boot processor
-    /// starts at its reset vector (`[boot.firmware]` in the file; docs/configuration.md)
+    /// starts at its reset vector (`[boot.firmware]` in the file; docs/guide/configuration.md)
     #[arg(long, value_name = "FILE", conflicts_with_all = ["kernel", "initrd", "cmdline"])]
     firmware: Option<PathBuf>,
     /// Boot through UEFI firmware instead of starting a kernel: an OVMF image in one file (OVMF.fd), or its two parts as
     /// `CODE,VARS` (OVMF_CODE.fd,OVMF_VARS.fd); the firmware then boots from the disks (`[boot.uefi]` in the file;
-    /// docs/configuration.md)
+    /// docs/guide/configuration.md)
     #[arg(long, value_name = "FILE[,VARS]", value_parser = uefi_files, conflicts_with_all = ["kernel", "initrd", "cmdline", "firmware"])]
     uefi: Option<(PathBuf, Option<PathBuf>)>,
     /// An initrd (initramfs) to load

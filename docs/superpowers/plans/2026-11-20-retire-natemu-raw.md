@@ -31,7 +31,7 @@ root as `NATEMU_RAW_ROOT` and its state folder as `NATEMU_STATE_ROOT` (testkit/h
   (owner's rule for built binaries).
 - [ ] **Hand runs.** `tools/raw_root.py`'s defaults point at the framework's input root and state folder (prepared by
   `tools/natemu-test`), with a clear message when they are not prepared; `NATEMU_RAW_ROOT` still overrides.
-- [ ] **Docs and checks.** README, docs/implementation.md, docs/testing.md and `tools/check_setup.py` stop naming
+- [ ] **Docs and checks.** README, docs/implementation.md, docs/dev/testing.md and `tools/check_setup.py` stop naming
   `natemu-raw` as a requirement; a test in `testkit/tests/test_layout.py` fails if a file outside `docs/` refers to it.
 - [ ] **Verify** with `NATEMU_RAW_ROOT` pointing at an empty folder: `tools/natemu-test run --gate`, then the bench
   family, on the M2 Max.

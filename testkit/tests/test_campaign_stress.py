@@ -193,7 +193,7 @@ def test_part_args_overridden_from_the_environment(tmp_path, monkeypatch):
 def test_part_args_from_the_environment_can_name_their_suite(tmp_path, monkeypatch):
     """Review: a bare TESTKIT_PART_ARGS replaced part_args for every campaign suite of the run (stress's scale= went to
     litmus too). `SUITE:ARGS` entries, `;`-separated, apply to their suite only; a bare entry still applies to every
-    suite no entry names (docs/testing.md promised it)."""
+    suite no entry names (docs/dev/testing.md promised it)."""
     for env, want in (('stress:scale=1,timeout=240', 'mem1,seed=1,n=4,scale=1,timeout=240'),
                       ('litmus:r=100', 'mem1,seed=1,n=4,scale=0.05,timeout=20'),
                       ('litmus:r=100;stress:scale=2', 'mem1,seed=1,n=4,scale=2'),

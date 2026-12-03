@@ -13,7 +13,7 @@ draft 7, M4-M6). What was built differs from this page in these places; the plan
 - **Milestones (2.2).** M2 and M3 (S1-S3b) were built as written; S4a was built and superseded. M4 and M5 became the
   plan's M4 (U0-U3: the old path deleted, adoption and kills, local links and guard A, with an unusable tree allowed),
   M5 (U4-U5: the concurrency ladder and the iteration loop; a barrier) and M6 (U6-U7: changes chosen from the loop's
-  data, then the gate, the standing set, `docs/benchmarks.md` and the PR; the deliverable).
+  data, then the gate, the standing set, `docs/dev/benchmarks.md` and the PR; the deliverable).
 - **D4.** No link records in the store, as written, but the lock-free links came at U3, not at the end: local links
   inside a page, guard A (a generation-checked code-TLB stub) on cross-page links, forwarding at a dead block's stub
   and the global-page code TLB (plan U3, U6 A/B 3).
@@ -108,7 +108,7 @@ What it does not show:
 So this table supports pursuing the desktop rows; it **neither sets a ceiling on the aspiration nor chooses the next
 investment**. M1 measures what is missing (plan L5) and the next investment is chosen from it.
 
-**Secondary goal:** the standing benchmarks (`docs/benchmarks.md`) better where the store can move them (programs that
+**Secondary goal:** the standing benchmarks (`docs/dev/benchmarks.md`) better where the store can move them (programs that
 start processes or switch between them) and no worse elsewhere.
 
 **Not goals:** GNOME (one comparison reading only), the JVM, another OS, frame rates beyond what code-cache work costs
@@ -122,7 +122,7 @@ The unified code store on by default on `main`, the per-vCPU code path deleted, 
 
 - the scorecard (3.1) of the final commit clearly better than `main` and than M1 on the cold rows, against the
   aspiration's references, every worse row an accepted trade-off;
-- the standing set (3.2) better or the same on every case, `docs/benchmarks.md` updated;
+- the standing set (3.2) better or the same on every case, `docs/dev/benchmarks.md` updated;
 - the gate passed at that commit; no crash in any scorecard or standing run.
 
 ### 2.2 The milestones
@@ -132,11 +132,11 @@ numbers. The others mark progress on the way and are pooled into the next barrie
 
 | Milestone | What exists at its end | Barrier? | Its numbers | Its decision |
 |---|---|---|---|---|
-| **M1 Base landed** | P1 + P3 + caps on `main`, the `block_at` crash fixed with a regression test | **yes**: clearly better than `main` on the cold rows | scorecard against `main`; the cold rows' breakdown; standing set in full; `docs/benchmarks.md` | owner approves the PR, and chooses the next investment (the store by default) |
+| **M1 Base landed** | P1 + P3 + caps on `main`, the `block_at` crash fixed with a regression test | **yes**: clearly better than `main` on the cold rows | scorecard against `main`; the cold rows' breakdown; standing set in full; `docs/dev/benchmarks.md` | owner approves the PR, and chooses the next investment (the store by default) |
 | M2 One store line | the store's chunks 1, 2, 3 and chunk 5's prerequisites on M1, with the fixes section 5 names; behaviour unchanged | no | tripwires (3.3) | none |
 | M3 Store in use, private | one lookup table with separate find and execute rules; one link rule; per-vCPU state out of the records; blocks placed in the store with reclamation; the private code rows removed | no | tripwires; decision runs at S2 and S4a | S2: whether the link rule's cost is a trade-off or must be designed away |
 | **M4 Shared code** | a vCPU enters a peer's live block; adoptable blocks unlinked in one interim form; guest and host (DMA) writes kill a page's blocks for every vCPU | **yes**: adoption moves the cold start rows | scorecard against M1; adoption on and off on the same layout; adoption counters; the process-heavy standing group | go / no-go: adoptions replace most eligible requests a peer held live |
-| **M5 Store complete** | links made once for every vCPU in a form legal for shared code; the per-vCPU path deleted; on by default | **yes**: better again than M1, no standing case worse | scorecard against M1 and `main`; standing set in full; `docs/benchmarks.md` | owner approves the PR: the project's deliverable |
+| **M5 Store complete** | links made once for every vCPU in a form legal for shared code; the per-vCPU path deleted; on by default | **yes**: better again than M1, no standing case worse | scorecard against M1 and `main`; standing set in full; `docs/dev/benchmarks.md` | owner approves the PR: the project's deliverable |
 
 ### 2.3 A step
 
@@ -184,7 +184,7 @@ mechanism are good practice for the author, not gates.
   validity checks are applied to them offline; only a run they reject is replaced. These cases fail on a missing row, a
   phase timeout, a failed VM exit, a session that never reaches idle, or a UI action that did not happen (plan L3).
 - **Plain-build cases** (new at M1, plan L3): the same phases with the ordinary resident and no request log. They give the
-  numbers of `docs/benchmarks.md`'s new **Desktop experience** section, and they confirm the rows that decide a barrier
+  numbers of `docs/dev/benchmarks.md`'s new **Desktop experience** section, and they confirm the rows that decide a barrier
   (a cold start row that makes "clearly better", or the row a go / no-go turns on), one run a side: the profiling
   build's cost does not fully cancel, since a change that removes translation requests (the store above all) also
   removes their logging.
@@ -199,7 +199,7 @@ mechanism are good practice for the author, not gates.
 
 ### 3.2 The standing set
 
-The bench family's natemu cases behind `docs/benchmarks.md`, each with the metric and vCPU count its table uses (the
+The bench family's natemu cases behind `docs/dev/benchmarks.md`, each with the metric and vCPU count its table uses (the
 harness default is one vCPU; the page also reports four):
 
 | Group | Cases (metric; vCPUs) | The store can move it? |
@@ -209,7 +209,7 @@ harness default is one vCPU; the page also reports four):
 | 32-bit and segment code | `compat-tls-natemu`, `mixed-far-natemu` (as the page) | no: must not regress |
 | graphics and web | `glmark2-natemu`, `glmark2-natemu-sse41` (score; 4), `display-fill` (its timings; 1), `speedometer-natemu`, `speedometer-natemu-warm` (score; 4) | partly (browsers) |
 
-On `docs/benchmarks.md`, M1 moves the page's io5 row (now "context-switch-heavy Debian workload": 522 s against QEMU's
+On `docs/dev/benchmarks.md`, M1 moves the page's io5 row (now "context-switch-heavy Debian workload": 522 s against QEMU's
 901 s, November 14) into a **Whole-system workloads** section with the 32-bit CPython build (both run by `run_io5.py` on
 the Debian cloud image), named by what it does ("Debian cloud image: package installs and a build (io5)") and keeping
 its dated numbers; `io5-solo` adds a build to that workload, so it does not replace the row. The new **Desktop
@@ -253,7 +253,7 @@ nothing else and go in no document beyond the plan's record of the trip.
 - **Landing:** a PR to `main` with the owner's approval; fast-forward, then rebase, then squash, then merge commit, in that
   order of preference; a fixture a test pins by commit stays reachable through the landing; nothing pushed without the
   owner.
-- **Docs:** each step's record in its plan section; `docs/benchmarks.md` only from standing-set runs at a barrier.
+- **Docs:** each step's record in its plan section; `docs/dev/benchmarks.md` only from standing-set runs at a barrier.
 
 ## 5. The unified code store on the P1 base
 

@@ -1,4 +1,4 @@
-# External resources (docs/testing.md, spec R14). Each is fetched once per machine from the first URL that answers and
+# External resources (docs/dev/testing.md, spec R14). Each is fetched once per machine from the first URL that answers and
 # is used only if its sha256 matches. URLs are versioned or dated, never "latest". A vanished upstream means re-pinning here.
 
 [resource.cargo-nextest]
@@ -158,7 +158,7 @@ sha256 = "a8bc4725549060d1e696d358e32a3699d947d5381871553a290389830bebccbd"
 urls = ["https://snapshot.debian.org/archive/debian-security/20261120T000000Z/pool/updates/main/o/openjdk-25/openjdk-25-jre-headless_25.0.5.1%2b2-1%7edeb13u1_amd64.deb"]
 sha256 = "9540ecfe0082ef35a5649df546635780be6232432416383f2457b0d726efe837"
 
-# The boot-time interpreter's real-code suites (tests/boot: kvm-unit-tests and OVMF; docs/restructure/real-code-suites.md):
+# The boot-time interpreter's real-code suites (tests/boot: kvm-unit-tests and OVMF; docs/dev/real-code-suites.md):
 # source archives of upstream commits as each host generates them. The sha256 is of the archive fetched on November 22,
 # 2026 (fetched twice: the same bytes); the commit is in each URL. A host that regenerates its archives differently
 # means re-pinning here.

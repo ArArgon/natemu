@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """speedometer-*: WebKit's Speedometer 3.1 in headless Firefox ESR, booted under natemu, QEMU or, for the real-x86
-reference, KVM on the x86 machine (docs/benchmarks.md, "Web browsing"); speedometer-profile, its debug-tier profile.
+reference, KVM on the x86 machine (docs/dev/benchmarks.md, "Web browsing"); speedometer-profile, its debug-tier profile.
 
     tests/bench/run_speedometer.py run --emu natemu|qemu|kvm --kernel BZIMAGE --inputs SPEEDOMETER_INPUTS --out DIR
         [--boots 3] [--iterations 5] [--vcpus 4] [--ram 4] [--cap 900] [--mitigations off|on] [--append ARGS]

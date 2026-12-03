@@ -1,4 +1,4 @@
-"""A small client for natemu's control socket (docs/control-api.md): JSON-RPC 2.0, one compact JSON value per line.
+"""A small client for natemu's control socket (docs/guide/control-api.md): JSON-RPC 2.0, one compact JSON value per line.
 
     vm = Control.connect(path)          # waits for natemu to make the socket
     vm.call('query_status')             # the result, or raises RpcError with the error's code
@@ -168,7 +168,7 @@ def tap(code: str) -> list:
     return [key(code, True), key(code, False)]
 
 
-# type_text: US layout, characters to key codes (docs/control-api.md: a client maps characters to codes).
+# type_text: US layout, characters to key codes (docs/guide/control-api.md: a client maps characters to codes).
 _PLAIN = {' ': 'Space', '\n': 'Enter', '\t': 'Tab', '-': 'Minus', '=': 'Equal', '[': 'BracketLeft', ']': 'BracketRight',
           '\\': 'Backslash', ';': 'Semicolon', "'": 'Quote', '`': 'Backquote', ',': 'Comma', '.': 'Period', '/': 'Slash'}
 _SHIFTED = {'_': 'Minus', '+': 'Equal', '{': 'BracketLeft', '}': 'BracketRight', '|': 'Backslash', ':': 'Semicolon',
@@ -192,7 +192,7 @@ def text_events(text: str) -> list:
 
 # Characters per send_input in type_text. natemu passes keys on as fast as the guest reads them, and a Linux evdev reader
 # (a display server) keeps only 64 events, about 10 keys, so a long string in one send_input can lose keys there
-# (docs/control-api.md, Flow control). tests/devices/run_control.py sends 6 keys per part for the same reason.
+# (docs/guide/control-api.md, Flow control). tests/devices/run_control.py sends 6 keys per part for the same reason.
 TYPE_TEXT_CHARS = 6
 
 

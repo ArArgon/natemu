@@ -1,5 +1,5 @@
 # The boot family's runner cases: each runs one script in this folder (or tests/lib) unchanged, with its inputs from
-# the framework's input root and its QEMU answers locked in tests.lock (docs/testing.md, tests/README.md).
+# the framework's input root and its QEMU answers locked in tests.lock (docs/dev/testing.md, tests/README.md).
 [family]
 name = "boot"
 covers = ["crates/**", "third_party/FEX", "tools/**", "tests/boot/**", "tests/lib/**"]
@@ -121,7 +121,7 @@ argv = ["tests/boot/run_exit_fw.py", "--variant", "firmware", "--backend", "nate
 needs = { cores = 4, perf = true }
 smoke = true
 
-# The real-code suites the boot-time interpreter is judged by (docs/restructure/real-code-suites.md), their inputs built
+# The real-code suites the boot-time interpreter is judged by (docs/dev/real-code-suites.md), their inputs built
 # in the amd64 builder container from pinned sources (tests/boot/built_inputs.py, tools/boot/*), on the references:
 # -qemu the pinned QEMU 11.1.2 under TCG, -kvm the x86 reference machine under KVM. A run checks that the lock's answer
 # for the input's upstream (its sources, recipe and builder image) is the pass, without QEMU or the x86 machine; seeding

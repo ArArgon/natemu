@@ -1,5 +1,5 @@
 # The static family's runner cases: each runs one script in this folder (or tests/lib) unchanged, with its inputs from
-# the framework's input root and its QEMU answers locked in tests.lock (docs/testing.md, tests/README.md).
+# the framework's input root and its QEMU answers locked in tests.lock (docs/dev/testing.md, tests/README.md).
 [family]
 name = "static"
 covers = ["crates/**", "third_party/FEX", "tools/**", "tests/static/**", "tests/lib/**", "tests/bench/sample_roles.py"]

@@ -1,4 +1,4 @@
-; The boot-time interpreter's reference rig (docs/restructure/interp-cases.md): a variant of the SMP stub
+; The boot-time interpreter's reference rig (docs/dev/interp-cases.md): a variant of the SMP stub
 ; (tools/bench/smp/stub_smp.asm) for one CPU. A Multiboot-1 flat image (a.out kludge) that QEMU loads with -kernel, TCG or
 ; KVM alike. tests/interp/interp_rig.py appends the case table at TABLE; this file is only the stub.
 ;

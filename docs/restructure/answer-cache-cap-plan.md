@@ -66,7 +66,7 @@ about 2.6% of its hits: an experiment, a replay of one boot's trace. A quarter o
 - Its brief review found that a 256 MiB floor would give small guests less than main (the default 2 GiB guest, and
   with it the `guest-paper` bench cases, from 1 GiB to 512 MiB), so main's bound is the floor. Bench cases with 2 or
   4 GiB guests keep main's 1 GiB on the M4. The 8 GiB ones (the io5 and census cases) get 2 GiB and may move: they are
-  measured with the pooled checkpoint, and docs/benchmarks.md follows from that run.
+  measured with the pooled checkpoint, and docs/dev/benchmarks.md follows from that run.
 
 **Counting the bookkeeping.** An answer used to count only its `Entry`, its prefix, its object, its kept form and room
 for the most link points. The bookkeeping around it is now counted too, so the cap bounds resident memory rather than

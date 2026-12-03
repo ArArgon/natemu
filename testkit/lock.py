@@ -31,7 +31,7 @@ def read(fam: Family) -> dict:
 def write(fam: Family, data: dict) -> None:
     def sort(d):
         return {k: sort(v) for k, v in sorted(d.items())} if isinstance(d, dict) else d
-    text = '# Written by `natemu-test lock`; do not edit (docs/testing.md).\n' + tomli_w.dumps(sort(data))
+    text = '# Written by `natemu-test lock`; do not edit (docs/dev/testing.md).\n' + tomli_w.dumps(sort(data))
     path_of(fam).write_text(text)
 
 

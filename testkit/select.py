@@ -4,7 +4,7 @@
     affected  smoke, plus every family whose `covers` rules match a changed file (the default of `natemu-test run`)
     gate      everything except campaign, bench and debug suites
     campaign, bench, debug   only suites declaring that tier (`tier = "campaign"`); debug: profiling workloads, whose
-              output is where the time goes, not a score (docs/testing.md, "The debug tier")
+              output is where the time goes, not a score (docs/dev/testing.md, "The debug tier")
 
 Unit suites run in every tier (R6.3a). A changed file matching a `shared` rule of tests/selection.toml selects every
 family's smoke cases. A changed file no rule claims is listed, never guessed at.

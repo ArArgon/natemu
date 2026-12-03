@@ -297,7 +297,7 @@ runs once, at the landing (stage 6).
 
 **Files:** `crates/host/src/virtio/block.rs`, `crates/host/src/linux.rs` (`Boot::board_and_devices`,
 `prepare_firmware`), `crates/host/src/pci/chipset.rs`, `crates/host/src/pci/place.rs`, the 8042's port handler,
-`docs/restructure/boot-handoff.md`, `docs/configuration.md`, `tests/boot/family.toml`.
+`docs/restructure/boot-handoff.md`, `docs/guide/configuration.md`, `tests/boot/family.toml`.
 
 - [x] **Landing blocker:** virtio-blk's path for a driver without the limits (e6cb4f72) holds a host buffer of the
   whole request (up to 1 GiB) outside the device's 4 MiB budget, and a large read can publish its completion before
@@ -311,7 +311,7 @@ runs once, at the landing (stage 6).
 - [x] Audit against "no i440FX constants baked in": the chipset slot, CF9H, the PM function and the window formula
   each behind one module. Fix what is not; no Q35 code.
 - [x] Record the deviations of the findings page in `boot-handoff.md` and what a firmware boot accepts and refuses in
-  `docs/configuration.md`; correct the `fw-debian` suite's comment (it still says the natemu cases fail).
+  `docs/guide/configuration.md`; correct the `fw-debian` suite's comment (it still says the natemu cases fail).
 - [x] The affected tier on the stage's head, both halves (final heads, below).
 
 **Done (December 2):** 7df6c705 "virtio-blk: a driver without the limits is streamed, not buffered" with review fixes 3f2d6e2f; ed539e5e "pm: port 64H without the 8042 reads FFH"; f75b40b9 "firmware board review: i440FX in pci::chipset alone; kernel boots' PCI config space pinned at the base" with docs 2d133bfa; review fixes 6a15402f. Each commit reviewed independently (Codex), all findings fixed. One older race is recorded, not fixed (a windowless copy can publish before stale code is drained; not M3 scope). Affected tier on the final heads: boot/devices/io/unit 2585 passed (rented M4, d2447939); system 15548 (Mac mini, e89e1a4e); faults/interp/programs/smp 84995 (Mac mini, e89e1a4e); static/fp 5109 and fexc-replay passed (M2, run 20261202-030915-d0a0); smp at c0bdd8ce still running.
@@ -346,7 +346,7 @@ Today a user must find or build an OVMF image and pass the development option `-
 as "planned (M3)"; and a guest reset ends natemu with status 2, the status of an error.
 
 **Files:** `crates/cli/src/config.rs`, `crates/cli/src/main.rs`, `tests/boot/built_inputs.py`, `tests/boot/family.toml`,
-`docs/configuration.md`, `README.md`.
+`docs/guide/configuration.md`, `README.md`.
 
 - [x] `[boot.uefi]` and `--uefi`: an image the user names by path, either one file (`OVMF.fd`) or the code and
   variables pair (`OVMF_CODE.fd`, `OVMF_VARS.fd`; the `ovmf` inputs already output both), and with stage 4 a
@@ -484,14 +484,14 @@ unknown.
 ### Stage 6: tests, numbers, landing
 
 **Files:** `tests/boot/family.toml`, `tests/bench/family.toml`, `tools/bench/fwboot.py`, `tests/boot/run_fw_boot.py`,
-`docs/benchmarks.md`, `docs/testing.md`, `docs/roadmap.md`.
+`docs/dev/benchmarks.md`, `docs/dev/testing.md`, `docs/roadmap.md`.
 
 - [ ] Tiers: `fw-shell-natemu` in smoke; the shell cases and `fw-debian-natemu-*` (fast checks mode) in the gate;
   every installer/live-ISO case (`fw-installer-*`, `fw-install-*`), the `-qemu` reference cases and the short
   variables case outside it, in `campaign` (owner, December 2: installer ISOs are too expensive for the required list).
 - [ ] The matched control: `fw-boot-qemu` and the `-qemu` reference cases with a modern-only virtio-blk device (QEMU's
   default on `pc` is transitional, which OVMF drives with another driver), and split flash for the variables
-  reference. Re-measure the control on the Mac mini M4, then `docs/benchmarks.md` gets a firmware-boot table from the
+  reference. Re-measure the control on the Mac mini M4, then `docs/dev/benchmarks.md` gets a firmware-boot table from the
   two bench cases with case, machine, commit and date.
 - [ ] Roadmap M3 brought up to date, with any deferral the owner approved.
 - [ ] The gate on the exact commit; one landing.

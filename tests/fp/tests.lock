@@ -1,4 +1,4 @@
-# Written by `natemu-test lock`; do not edit (docs/testing.md).
+# Written by `natemu-test lock`; do not edit (docs/dev/testing.md).
 [input.i8]
 fingerprint = "66aa06262c0dff2a17c41d388077c1d12466738af3c5e38e938f625c31935d61"
 output = "3301ce5d15f97269ab58c470af97be2b9ee9f880fbbc67dcc4d1fe72a24b57f7"

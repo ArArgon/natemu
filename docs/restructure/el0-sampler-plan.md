@@ -305,7 +305,7 @@ Estimate (low confidence): chunk 0 two days (the sample bell, the ring and its d
 1 a day, chunk 2 a day (the plugin QEMU build included), chunk 3 half a day, chunk 4 about four hours of machine time plus
 the page.
 
-Testing ([testing page](../testing.md)): chunk 0 changes the resident and host under the feature and adds framework cases;
+Testing ([testing page](../dev/testing.md)): chunk 0 changes the resident and host under the feature and adds framework cases;
 each new check is shown to fail when it should (the validity case with the sample record's block field zeroed; the
 report's and plugin's unit tests on wrong input). The host change (the second SPI, the drain, the objects file) is
 compiled into every host, so chunk 0 takes the gate once before it merges. Every input is built by the framework: the

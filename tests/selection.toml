@@ -1,4 +1,4 @@
-# Change-based selection (docs/testing.md, spec R6.3b). A changed file matching a `shared` rule is shared machinery:
+# Change-based selection (docs/dev/testing.md, spec R6.3b). A changed file matching a `shared` rule is shared machinery:
 # every family's smoke cases run. Families declare what they cover in their own family.toml (`covers`).
 shared = [
     "testkit/**",

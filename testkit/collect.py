@@ -41,7 +41,7 @@ def seed_only_skip(spec: dict, env=None) -> tuple[str, str] | None:
     from every run that is not seeding (TESTKIT_SEED_ANSWERS=1), the gate included. Returns the skip, or None."""
     env = os.environ if env is None else env
     if spec.get('seed_only') is True and env.get('TESTKIT_SEED_ANSWERS') != '1':
-        return 'excluded', 'seed-only case: it runs only with TESTKIT_SEED_ANSWERS=1 (docs/testing.md, Seeding and locks)'
+        return 'excluded', 'seed-only case: it runs only with TESTKIT_SEED_ANSWERS=1 (docs/dev/testing.md, Seeding and locks)'
     return None
 
 

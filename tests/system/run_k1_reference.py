@@ -8,7 +8,7 @@ program at each CPU count runs on the pinned QEMU (smp.run_image), exactly the i
 builds, and its answer is recorded under the key that test looks up. The answer is also compared with the static
 expectation: a difference fails the case, since it would be a real difference between the expectation and QEMU.
 Then `natemu-test lock tests/system --from-run RUN1 RUN2` and `crosscheck.py take tests/system k1 --from-run RUN1 RUN2`
-(docs/testing.md, "Seeding and locks"). Without seeding the script refuses: no ordinary run starts QEMU."""
+(docs/dev/testing.md, "Seeding and locks"). Without seeding the script refuses: no ordinary run starts QEMU."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import argparse, os, sys, tempfile
 

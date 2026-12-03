@@ -17,7 +17,7 @@ list for each part; this page says what came out of it.
 - 32-bit addresses now wrap at 4 GiB exactly in a process that also has 64-bit code, without the slower code the first
   fix needed: 32-bit code runs under page tables that map only the first 4 GiB.
 - Five bugs were found and fixed on the way, one of them in upstream FEX.
-- Nothing on [the benchmarks page](../benchmarks.md) moved beyond its noise. Two new bench cases time FS/GS accesses
+- Nothing on [the benchmarks page](../dev/benchmarks.md) moved beyond its noise. Two new bench cases time FS/GS accesses
   and mode switches.
 
 Benchmarks are from one Apple M4 (4 performance cores, 16 GiB), each case alone on the machine through
@@ -180,7 +180,7 @@ numbers.
 ### New benchmarks
 
 `compat-tls-natemu` and `mixed-far-natemu` are on [the benchmarks
-page](../benchmarks.md#32-bit-code-fs-and-gs-accesses-and-switching-modes) (Apple M4, natemu 670fab60, November 23,
+page](../dev/benchmarks.md#32-bit-code-fs-and-gs-accesses-and-switching-modes) (Apple M4, natemu 670fab60, November 23,
 2026). In short: through a 4 KiB-limited FS or GS an access costs about 0.56
 ns against 0.17 ns through flat DS, so the inline check adds about 0.4 ns; through Linux's 4 GiB FS the dword loop is
 level with flat DS and the mixed loop about 15% slower (that FS code is main's: the base addition, no check). A far transfer between the modes costs at most about 450 ns.

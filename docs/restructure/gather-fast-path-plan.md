@@ -169,7 +169,7 @@ benchmarks a gather change can move. The experiment's numbers stay labelled as a
 makes them citable.
 
 **No existing bench case can move** (checked November 25): the M4's bench runs at 3b13c1d0, the commit of
-[benchmarks.md](../benchmarks.md)'s numbers and the same natemu code as this branch's base (no change under `crates`,
+[benchmarks.md](../dev/benchmarks.md)'s numbers and the same natemu code as this branch's base (no change under `crates`,
 `tools`, `third_party`, `testkit` or `tests/bench` between them), hold 118 `bench.jsonl` files with 116 system-instruction
 tables (`kinds`) over every 64-bit and 32-bit case, `guest-avx` included: none counts a single GATHER (kind `7a`). Their
 guest code never reaches the changed path, and fexc's output for every other instruction is unchanged, so no bench case
@@ -237,4 +237,4 @@ the rest is translated code. The numbers stay an experiment until a bench case m
 **Measured** (bench case `glmark2-natemu`, M4, 5 boots each, November 25, 2026): the glmark2 score 280 at e38ae98c
 (`TESTKIT_BENCH_AT`) against 554 at 79fbd75e, texture 43 -> 1163 FPS, desktop blur 2 -> 73; `glmark2-natemu-sse41` 860
 against 858, within its noise. The per-scene A/B is in the commit message that added the numbers to
-[benchmarks.md](../benchmarks.md#opengl-on-the-cpu-llvmpipe).
+[benchmarks.md](../dev/benchmarks.md#opengl-on-the-cpu-llvmpipe).

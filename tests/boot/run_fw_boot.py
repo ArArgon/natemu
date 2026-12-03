@@ -405,7 +405,7 @@ def qemu_cmd(args, ovmf: pathlib.Path, disk: pathlib.Path, readonly: bool) -> li
 
 
 def natemu_cmd(args, ovmf: pathlib.Path, disk: pathlib.Path, readonly: bool, work: pathlib.Path, nvram: pathlib.Path = None) -> list:
-    """natemu's firmware boot: a configuration file (docs/configuration.md) with the firmware, the disk as virtio-PCI and COM1 on
+    """natemu's firmware boot: a configuration file (docs/guide/configuration.md) with the firmware, the disk as virtio-PCI and COM1 on
     the terminal; with `nvram`, the VM's variables file."""
     cache = os.environ.get('NATEMU_COMPILE_CACHE')
     cfg = [f'[machine]\nram = "{RAM_MIB}M"\nvcpus = {args.vcpus}\ntransport = {{ disk = "pci" }}\n',
