@@ -107,7 +107,7 @@ Spec section 6: `diag-badstop` `e02b84ea`, run `20261126-215633-c8dc` on the M4:
 ### L6 The standing set
 
 - **Work:** the standing set in full (spec 3.2) at `m1`'s tip; the base side reused where the M4 has stored runs of
-  `be88e684`'s cases with the same options, run once where not. `docs/benchmarks.md` updated with every number that moved (known:
+  `be88e684`'s cases with the same options, run once where not. `docs/dev/benchmarks.md` updated with every number that moved (known:
   `debug/web-tooling-profile` about 4% slower, in the diagnostic record), the io5 row moved into a Whole-system workloads
   section and a Desktop experience section added from the plain-build cases (spec 3.2).
 
@@ -534,7 +534,7 @@ reproduction defects block.
   prints; stop at the first `** worse` far beyond the noise and find its cause before the next case):
 
   ```sh
-  ulimit -n 61440; eval "$(/opt/homebrew/bin/brew shellenv)"   # an ssh login: open files and Homebrew (docs/testing.md)
+  ulimit -n 61440; eval "$(/opt/homebrew/bin/brew shellenv)"   # an ssh login: open files and Homebrew (docs/dev/testing.md)
   tools/natemu-test run --tier bench tests/bench/family.toml::bench/guest-build                # 1 vCPU: run P1
   python3 tools/vmlock.py shared python3 tests/bench/loop_compare.py .natemu/runs/P1 ~/natemu-m1-low-cr3/.natemu/runs/20261127-153100-7c60 --case guest-build
   TESTKIT_BENCH_VCPUS=4 tools/natemu-test run --tier bench tests/bench/family.toml::bench/guest-build tests/bench/family.toml::bench/guest-hackbench tests/bench/family.toml::bench/guest-locks   # run P4
@@ -747,7 +747,7 @@ reproduction defects block.
 ### U7 Land
 
 - **Work:** section 9's full mutation set; the gate at the exact commit (a mosaic allowed); the scorecard against `main`
-  (spec 3.1), confirmed with the plain-build cases; the standing set in full; `docs/benchmarks.md`; the PR.
+  (spec 3.1), confirmed with the plain-build cases; the standing set in full; `docs/dev/benchmarks.md`; the PR.
 - **`io5-solo32`: `u7-io5`** ([u7-io5.md](u7-io5.md); experiments on the rented M4, all sides there). The standing
   set's largest regression was the shared L2's key: it left out the RIP's page, so every address a frame's code ran
   at (one per exec'd process) was a live record in one probe chain, and a lookup read them all (bench

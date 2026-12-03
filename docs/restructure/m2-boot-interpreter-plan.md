@@ -9,7 +9,7 @@ full gate at 9f35eb96 passed but for `fxsave-full-stack` and its row, which fail
 AFP-dependent x87 status byte) and are judged as a documented deviation since 7bf62b60; its AFP part passed on the M3
 (at bc38dfba, the same code); the system-call bench cases are no slower than main; the campaign tier at 9ced297a passed
 but for three cases that fail the same way on main and whose expected lists 4eb77c8e and ca3bf672 correct. B6 stays deferred. natemu's numbers at
-9f35eb96 (M4) are on [the benchmarks page](../benchmarks.md).
+9f35eb96 (M4) are on [the benchmarks page](../dev/benchmarks.md).
 Results, all framework cases on the M2 Max:
 
 - the interpreter matches QEMU 11.1.2 and KVM on all 1,716 per-instruction cases in R, P16, P32 and C32 (`tests/interp`

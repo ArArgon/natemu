@@ -390,7 +390,7 @@ behaviour as recorded in docs/restructure/correctness-*.md and docs/restructure/
 - [ ] **Step 2:** Run them. Expect FAIL.
 - [ ] **Step 3:** Implement.
 - [ ] **Step 4:** Run the whole campaign tier once on this Mac: `tools/natemu-test run --tier campaign`. Record times with `natemu-test times --detail`.
-- [ ] **Step 5:** Commit. Update docs/testing.md (a campaign section) and the README's one-line pointer.
+- [ ] **Step 5:** Commit. Update docs/dev/testing.md (a campaign section) and the README's one-line pointer.
 
 ## Part C: QEMU answers only where nothing else knows the right value
 

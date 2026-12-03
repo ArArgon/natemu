@@ -46,7 +46,7 @@ dependencies). Python client for tests in `tests/lib`. New dependencies are allo
 
 - Default launch unchanged: without `[control] socket` no listener, no thread, no busy guard; every existing test
   byte-for-byte as at the base.
-- The socket follows the console's rules (`docs/configuration.md`, A second console): a path of at most 103 bytes, a
+- The socket follows the console's rules (`docs/guide/configuration.md`, A second console): a path of at most 103 bytes, a
   stale socket replaced, a live one refused (`another program listens on this socket`), removed when natemu exits.
   New here (the console does not set a mode): the socket is mode 0600, made by binding it inside a fresh 0700
   directory beside the path and renaming it into place, which is safe with threads running (never a process-wide
@@ -236,7 +236,7 @@ Metal front end needs a Mach port, which a Unix socket cannot carry; the native 
 | `crates/host/src/ps2.rs`, `crates/host/src/ps2/{keyboard.rs,mouse.rs}` | `try_keyboard`, `try_mouse` (with `dz`), `wait_keyboard`, `wait_mouse`; a crate-visible test constructor of the 8042 without a VM |
 | `crates/host/src/pm.rs`, `crates/host/src/clock.rs`, `crates/host/src/linux.rs` | `PowerButton` (the PM device sits type-erased inside a `Timer` in `clock.rs`, so the handle is made there and carried on `Board`); `Prepared::power_button()` (always `Some`: the PM block is on every board), `Prepared::irqs()` |
 | `crates/cli/src/config.rs`, `crates/cli/src/config/tests.rs`, `crates/cli/src/main.rs` | `[control] socket` |
-| `docs/control-api.md` (new), `docs/configuration.md` | the client reference (wire format, methods, codes, examples); the key |
+| `docs/control-api.md` (new), `docs/guide/configuration.md` | the client reference (wire format, methods, codes, examples); the key |
 | `tests/lib/control_client.py` (new) | a small client for cases |
 | `tests/devices/run_control.py` (new), `tests/devices/family.toml` | the guest cases |
 
@@ -273,7 +273,7 @@ SendError>`, `release(&self, ClientId)` and `stop(&self)`; `Ps2Input::mouse(dx, 
 
 **Files:** `crates/host/src/control/{mod.rs,tests.rs}`, `crates/host/src/linux.rs` (`Prepared::irqs`,
 `Canceller::cancelled`), `crates/host/src/virtio/{console.rs,mod.rs}` (the shared socket-path checks),
-`crates/cli/src/*`, `docs/configuration.md`, `docs/control-api.md`.
+`crates/cli/src/*`, `docs/guide/configuration.md`, `docs/control-api.md`.
 
 **Interfaces:** `control::serve`, `Target`, `Server::stopped`; `[control] socket`.
 
@@ -286,7 +286,7 @@ SendError>`, `release(&self, ClientId)` and `stop(&self)`; `Ps2Input::mouse(dx, 
   (`stopped` returns within 2 s with a client that never reads), `stopped_reaches_every_client`, `socket_rules` (0600, stale replaced, live refused,
   removed on drop); config tests for the key and its errors.
 - [ ] **Step 2: run**; FAIL. **Step 3: implement**, with `docs/control-api.md` (wire format, every method and code, a
-  `socat` and a Python example) and the `[control]` row in `docs/configuration.md`. **Step 4: run**; PASS. Show
+  `socat` and a Python example) and the `[control]` row in `docs/guide/configuration.md`. **Step 4: run**; PASS. Show
   `disconnect_releases_held_keys` fails without the release, and `slow_reader_is_dropped` and `stopped_never_waits`
   fail with blocking writes.
 - [ ] **Step 5: commit** `control: a JSON-RPC control socket for input, quit and status`.

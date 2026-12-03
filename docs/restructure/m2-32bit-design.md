@@ -22,15 +22,15 @@ to differ. When we copy, still check the choice against our goals: fast by defau
 interrupts handled correctly, Windows later.
 
 **Tests and benchmarks (owner):** every new test, benchmark or measurement in this work goes through the test framework
-(`tools/natemu-test`, cases in families under `tests/`; see `docs/testing.md`), and is a configuration entry rather than
+(`tools/natemu-test`, cases in families under `tests/`; see `docs/dev/testing.md`), and is a configuration entry rather than
 a new script wherever the framework allows. No standalone runners, and no VMs started outside the framework's queue.
 
-**How much to run:** as [the testing page](../testing.md#how-much-to-run) says, with this plan's cadence:
+**How much to run:** as [the testing page](../dev/testing.md#how-much-to-run) says, with this plan's cadence:
 
 - the narrow run while iterating; `tools/natemu-test run` (smoke and affected families) at the end of every task and
   after any change to a shared path;
 - the full gate at task D, at task 1 (its changes reach every 64-bit run) and at each checkpoint, per [when the gate is
-  needed](../testing.md#when-the-gate-is-needed) (the user may explicitly bypass it);
+  needed](../dev/testing.md#when-the-gate-is-needed) (the user may explicitly bypass it);
 - **a benchmark round at each checkpoint (A, B, C) (owner),** as a reminder of where speed stands, with checkpoint B's
   the full round against QEMU (the roadmap's exit); within task 4, each speed change measured on its own;
 - 64-bit speed between checkpoints: task 1 is host-side, so the gate and checkpoint A's benchmark cover it. For the

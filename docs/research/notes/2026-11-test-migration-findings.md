@@ -1,6 +1,6 @@
 # Findings from migrating the tests to testkit (November 2026)
 
-Moving every `tools/run_suite.py` step to testkit (docs/testing.md, plan docs/superpowers/plans/2026-11-18-full-migration.md)
+Moving every `tools/run_suite.py` step to testkit (docs/dev/testing.md, plan docs/superpowers/plans/2026-11-18-full-migration.md)
 reran each check from rebuilt inputs, with pinned tools and independently chosen references. This note records what that
 turned up about natemu and about the references. Test-side defects found on the way were fixed in the same work and are
 listed last; natemu bugs are recorded here, not fixed.

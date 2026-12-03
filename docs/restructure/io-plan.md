@@ -1174,7 +1174,7 @@ fixed on branch `disk-io-stalls`, and one host constraint:
 - **Host constraint (accepted).** On APFS a write that fills a hole or grows the file waits for a running fsync of it
   (native: a 1.93 s write during a 1.93 s fsync on a sparse file; under 0.2 s on a filled one), and growing a file
   froze all writers up to 2.1 s with no sync at all. Sparse raw images and growing qcow2 images get this;
-  [configuration.md](../configuration.md) says how to preallocate.
+  [configuration.md](../guide/configuration.md) says how to preallocate.
 
 The full suite passed (190/190) on the branch. A qcow2 test harness race found on the way (a child another test spawns
 holds an image's lock briefly: 7 of 40 stressed runs failed on main) is fixed in the tests.

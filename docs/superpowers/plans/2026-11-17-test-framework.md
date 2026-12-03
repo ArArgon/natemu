@@ -96,7 +96,7 @@ tests/unit/family.toml            Rust and Python unit suites
 tests/fp/family.toml, rules.py    i8 and i8b deterministic suites, FP exclusion rule
 tests/fp/tests.lock               generated
 tests/legacy/family.toml          wrapped run_suite steps
-docs/testing.md                   how to run, write and lock tests
+docs/dev/testing.md                   how to run, write and lock tests
 ```
 
 ---
@@ -497,11 +497,11 @@ or fails by `params.ok`)
 
 ### Task 16: Documentation and end-to-end check
 
-**Files:** Create `docs/testing.md`; modify `README.md` (one plain sentence pointing to `docs/testing.md` for running
+**Files:** Create `docs/dev/testing.md`; modify `README.md` (one plain sentence pointing to `docs/dev/testing.md` for running
 tests), `docs/implementation.md` (the "Running the suite" paragraph points to the new runner; `run_suite.py` stays until
 parity).
 
-- [ ] **Step 1:** Write `docs/testing.md`: running (`tools/natemu-test run`, tiers, `submit/status/wait`), writing a family,
+- [ ] **Step 1:** Write `docs/dev/testing.md`: running (`tools/natemu-test run`, tiers, `submit/status/wait`), writing a family,
   locking and seeding, what each result category means, cache location and cleanup.
 - [ ] **Step 2:** Full check on this machine: `tools/natemu-test run --gate` alongside a `run --tier smoke` from a second
   worktree; record wall time against `tools/run_suite.py` on the same commit; record both in the doc's last section.

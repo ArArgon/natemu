@@ -83,7 +83,7 @@ The image is read as memory everywhere it can be reached, and a store to it is d
   is untouched). `Outcome::decodes`: each vCPU's interpreter decode requests (any boot).
 - **natemu:** `--firmware FILE` (refused with `--kernel`, `--initrd`, `--cmdline` or a device); the file's
   `[boot.firmware]` `image` and `start = "reset" | "flat32"` (`--set boot.firmware.image=`, `boot.firmware.start=`);
-  `[boot]` takes exactly one of `kernel` and `firmware` (`uefi` stays M3's). [docs/configuration.md](../configuration.md).
+  `[boot]` takes exactly one of `kernel` and `firmware` (`uefi` stays M3's). [docs/guide/configuration.md](../guide/configuration.md).
 - **Test driver:** `natemu-host RUNTIME boot-linux FEXC IMAGE --firmware [--firmware-start flat32]` with boot-linux's
   report (stop, final state, per-vCPU stops, `waiting`, `decodes`, shootdowns, ports and unassigned pages), `--stop-at`,
   `--serial`, `--vcpus`, `--ram`.

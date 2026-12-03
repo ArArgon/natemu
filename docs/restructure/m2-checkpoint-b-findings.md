@@ -242,7 +242,7 @@ seconds, first run.
 | CPython, 64-bit `make -j4` (4 vCPUs) | 89.6 | this round | 357.6 | this round | 4.0 |
 | **Geometric mean with the two build rows, 14 items** | | | | | **4.8** |
 
-- "Nov 14": [the benchmarks page](../benchmarks.md), main as of November 14, median of 3 boots. "Nov 21": task 4's
+- "Nov 14": [the benchmarks page](../dev/benchmarks.md), main as of November 14, median of 3 boots. "Nov 21": task 4's
   final round on `m2-32bit`, one boot. natemu has become faster on several Nov 14 rows since (checkpoint A measured
   `build` at 5.97 and `zstd` at 2.49 in warm runs), so this table understates today's natemu where it says Nov 14.
 - There are no x87 rows in this table, so its mean is the same with and without them. QEMU's floating point is

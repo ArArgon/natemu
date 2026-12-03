@@ -154,7 +154,7 @@ launch error.
 | `crates/host/src/virtio/pci.rs` | the virtio function on the new interface (BAR0 only, behaviour unchanged) |
 | `crates/host/src/boot/acpi.rs` | `_CRS` I/O window when present |
 | `crates/host/src/linux.rs`, `crates/driver/src/drivers/linux.rs` | `Bus::add` call sites; the load-only path can place a PCI function and the test function for L2 dumps |
-| `crates/cli/src/config.rs`, `crates/cli/src/config/tests.rs`, `docs/configuration.md` | `debug.pci_testdev` |
+| `crates/cli/src/config.rs`, `crates/cli/src/config/tests.rs`, `docs/guide/configuration.md` | `debug.pci_testdev` |
 | `tools/models/acpi_model.py`, `tests/boot/run_l2.py`, `tests/boot/run_l2_iasl.py` | `PCI0` checks; an L2 dump with PCI functions |
 | `tests/devices/run_platform.py`, `tests/devices/family.toml` | the guest case `pci-multibar`: a case of the devices family's runner, suite `devices-pci` |
 
@@ -210,7 +210,7 @@ u8, kind: BarKind, len: u64 }`, `Placed { request: Request, base: u64 }`; `pub c
 ### Task 3: the test function, ACPI resources and the L2 dump
 
 **Files:** create `crates/host/src/pci/testdev.rs`; modify `boot/acpi.rs`, `config.rs`, `config/tests.rs`,
-`docs/configuration.md`, both `linux.rs`, `tools/models/acpi_model.py`, `tests/boot/run_l2.py`,
+`docs/guide/configuration.md`, both `linux.rs`, `tools/models/acpi_model.py`, `tests/boot/run_l2.py`,
 `tests/boot/run_l2_iasl.py`.
 
 - [x] **Step 1: unit tests**: in `testdev.rs`, the header and test-table registers on both BARs of function 0 and

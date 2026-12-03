@@ -162,7 +162,7 @@ DMTF DSP0134 (SMBIOS 3.x), the IBM PS/2 Technical Reference and the 8042 command
 ### Configuration
 
 `[machine]` keys `pvpanic`, `smbios`, `ps2` (booleans), overridable with `--set machine.<key>=false`; listed in
-`docs/configuration.md`'s defaults table and the `--set` key list; `crates/cli/src/main.rs` passes them to `Boot`. A
+`docs/guide/configuration.md`'s defaults table and the `--set` key list; `crates/cli/src/main.rs` passes them to `Boot`. A
 firmware boot ignores `smbios`.
 
 ## File structure
@@ -179,7 +179,7 @@ firmware boot ignores `smbios`.
 | `crates/host/src/linux.rs` | `Boot` fields and defaults, installing the devices in both prepare paths, the report's count |
 | `crates/driver/src/drivers/linux.rs` | the load-only path builds tables with `Board` and SMBIOS, with the same defaults and flags |
 | `crates/driver/src/drivers/program.rs` | `power_name` for `PANIC` |
-| `crates/cli/src/config.rs`, `crates/cli/src/config/tests.rs`, `crates/cli/src/main.rs`, `docs/configuration.md` | the three keys |
+| `crates/cli/src/config.rs`, `crates/cli/src/config/tests.rs`, `crates/cli/src/main.rs`, `docs/guide/configuration.md` | the three keys |
 | `tools/models/acpi_model.py` | PNP0303, PNP0F13 and QEMU0001 with their resources; the 8042 flag only with PNP0303 |
 | `tests/boot/run_l2.py`, `tests/boot/run_l2_iasl.py` | dumps with the devices on (default) and off |
 | `tests/devices/` (new family) | `family.toml`, `run_platform.py`, `tests.lock` |
@@ -308,7 +308,7 @@ the report), `boot/acpi.rs`, `crates/driver/src/drivers/{program.rs,linux.rs}`, 
 
 ### Task 5: defaults, the disabled path, benchmarks and the gate
 
-**Files:** modify `docs/configuration.md`, `README.md` (one sentence: a guest kernel panic now ends the run),
+**Files:** modify `docs/guide/configuration.md`, `README.md` (one sentence: a guest kernel panic now ends the run),
 `tests/devices/family.toml`, the bench case commands.
 
 - [ ] **Step 1: the case `platform-off`**: `--set machine.pvpanic=false --set machine.smbios=false --set
@@ -320,7 +320,7 @@ the report), `boot/acpi.rs`, `crates/driver/src/drivers/{program.rs,linux.rs}`, 
   (`--keep-outputs`), and one `TESTKIT_BENCH_AT=<this branch's base>` round, which must start without the switches.
 - [ ] **Step 3: run** `tools/natemu-test run tests/devices`, then `tools/natemu-test run --gate`; PASS. A failure
   from the new default in another family is fixed here, not by turning the default off.
-- [ ] **Step 4: docs**: `docs/configuration.md` rows for the three keys; this plan's Status line says what was built
+- [ ] **Step 4: docs**: `docs/guide/configuration.md` rows for the three keys; this plan's Status line says what was built
   and where it departed.
 - [ ] **Step 5: commit** `platform devices: defaults on, configuration, benchmarks unchanged`.
 

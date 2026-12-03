@@ -605,7 +605,7 @@ the string cut; every test (cases that named the cold path now assert the counte
   `compat32-smp-limits` at 2 and 4 vCPUs with one vCPU flat-limit and the others with different small limits at the
   same instructions; the persistent-cache and kept-answer unit tests (`host/execution.rs:5747-5798, 6651`) extended
   with the bits.
-- Test-only and natemu-altering parts go through the gate rule in [the testing page](../testing.md); the gate runs
+- Test-only and natemu-altering parts go through the gate rule in [the testing page](../dev/testing.md); the gate runs
   once, at the end, after review.
 
 #### Benchmarks at the end (named, not run now)

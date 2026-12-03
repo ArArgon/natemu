@@ -16,7 +16,7 @@ machine. Timings that matter come from the Mac mini M4; M2 Max numbers are for d
 | Batch 5: hashed dispatcher L1 index; seed-only K1 QEMU reference cases | a5867bbd (MODE 63), fe2c3967 | dispatcher misses −31%, Speedometer +2.4%, per-suite −2.5% (see section 4 on how sure that is) |
 | Speedometer per-suite recording and `speedometer_ab.py` | 5a213053 | measurement only |
 
-The benchmark page (`docs/benchmarks.md`) holds the current numbers: Speedometer 3.71 (2.6× QEMU), Chromium desktop
+The benchmark page (`docs/dev/benchmarks.md`) holds the current numbers: Speedometer 3.71 (2.6× QEMU), Chromium desktop
 Speedometer 4.97.
 
 ## 2. Where Speedometer's time goes (experiments)
@@ -77,7 +77,7 @@ over iterations; every suite weighs the same on a log scale). From November 25 t
 
 ## 4. The measurement method (agreed parts, and the rest)
 
-In use now (landed in 5a213053; `docs/testing.md`, "Comparing Speedometer runs"):
+In use now (landed in 5a213053; `docs/dev/testing.md`, "Comparing Speedometer runs"):
 - Every Speedometer run keeps each suite's time for every iteration and each step's sync/async time
   (`result.json`: Firefox `suite_iterations`, `iteration_scores`, `steps`; Chromium `speedometer.suites`, `steps`).
 - `tests/bench/speedometer_ab.py --base RUN... --change RUN...` gives the paired per-suite change with a t interval
@@ -104,7 +104,7 @@ kernel/user split of instructions, natemu builds with exactness relaxed as ceili
 | shadow-fault stage timings | `exp-shadow-cost` | debug cases `guest-*-profile`, `*-fa-off` |
 | tier 2 coverage census | `exp-tier2-stage0` | `guest-*-trunks`, `guest-*-leaf` census cases (QEMU plugin) |
 | FEX-only control, per-thread counters | `exp-ground-truth` | `speedometer-fex`, `speedometer-fex-swtso`, `speedometer-counters`, `speedometer-fex-counters`; `run_speedometer.py --counters` |
-| K1 QEMU reference answers | main | `TESTKIT_SEED_ANSWERS=1` runs of the `k1-qemu-reference-*` cases, then `crosscheck.py take --from-run` (`docs/testing.md`) |
+| K1 QEMU reference answers | main | `TESTKIT_SEED_ANSWERS=1` runs of the `k1-qemu-reference-*` cases, then `crosscheck.py take --from-run` (`docs/dev/testing.md`) |
 
 Machine notes: the Mac mini M4 is the timing machine and has the desktop inputs cached; the rented M4 has QEMU and
 Xcode but no desktop inputs (it downloads them at about 1 MB/s) and its smp kicker is throttled; the M3 has 8 GB and

@@ -189,7 +189,7 @@ backend bound, which ends the process, does not apply).
 | `crates/host/src/virtio/pci.rs` | class codes from `Model::pci_class` |
 | `crates/host/src/virtio/console.rs` (new) | the console `Model` and its two backends |
 | `crates/host/src/linux.rs` | placement; MMIO ACPI entries through the generic manifest (`boot/acpi.rs` unchanged) |
-| `crates/cli/src/config.rs`, `crates/cli/src/config/tests.rs`, `docs/configuration.md` | `[[console]]`, transport key |
+| `crates/cli/src/config.rs`, `crates/cli/src/config/tests.rs`, `docs/guide/configuration.md` | `[[console]]`, transport key |
 | `tests/devices/run_console.py`, `tests/devices/family.toml` | guest cases `console-file`, `console-socket` (the family the platform-devices plan creates; this plan creates it if it lands first) |
 
 ## Tasks
@@ -220,7 +220,7 @@ Arc<Virtio>`.
 ### Task 2: virtio-console with a file backend
 
 **Files:** create `virtio/console.rs`, `tests/devices/run_console.py`; modify `linux.rs` (as built: not
-`boot/acpi.rs`), `config.rs`, `config/tests.rs`, `docs/configuration.md`, `tests/devices/family.toml`.
+`boot/acpi.rs`), `config.rs`, `config/tests.rs`, `docs/guide/configuration.md`, `tests/devices/family.toml`.
 
 **Interfaces:** `run_console.py prepare` builds a BusyBox initramfs from the framework's inputs as
 `tests/io/run_virtio_rng.py prepare` does (as built: with the `virtio_mmio` module); `run_console.py run --case

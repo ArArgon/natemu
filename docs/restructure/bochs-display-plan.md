@@ -153,11 +153,11 @@ specification); VESA E-EDID 1.4 (the 128-byte base block). Behaviour references 
 | `crates/host/src/display/edid.rs` (new) | the EDID block |
 | `crates/host/src/control/*` | `snapshot`, `framebuffer`, `display_changed`, status |
 | `crates/host/src/linux.rs` | the display on the bus; `Prepared::display()` |
-| `crates/cli/src/config.rs`, `crates/cli/src/config/tests.rs`, `docs/configuration.md`, `docs/control-api.md` | `[display]`; the methods |
+| `crates/cli/src/config.rs`, `crates/cli/src/config/tests.rs`, `docs/guide/configuration.md`, `docs/control-api.md` | `[display]`; the methods |
 | `tests/lib/control_client.py`, `testkit/requirements.{in,lock}` | `snapshot` and `framebuffer`; `pypng` for the judges |
 | `tests/devices/run_display.py`, `tests/devices/kms_pattern.c` (new), `testkit/inputs.py`, `tests/devices/family.toml` | the guest cases; the guest's KMS program and its container build |
 | `tests/bench/...` (the bench family the framework uses for guest benchmarks) | `display-fill` |
-| `README.md`, `docs/benchmarks.md` | one sentence that a display exists and how to look at it; the bench row |
+| `README.md`, `docs/dev/benchmarks.md` | one sentence that a display exists and how to look at it; the bench row |
 
 ## Tasks
 
@@ -184,7 +184,7 @@ names a mapped BAR by that method, not by a field of the BAR request); `Display:
 ### Task 2: launch and configuration
 
 **Files:** `crates/host/src/linux.rs`, `crates/host/src/display/mod.rs` (`Spec`), `crates/cli/src/*`,
-`docs/configuration.md`, `tests/devices/run_platform.py` and `tests/devices/family.toml` (the case `display-probe` sits
+`docs/guide/configuration.md`, `tests/devices/run_platform.py` and `tests/devices/family.toml` (the case `display-probe` sits
 beside `mapped-bar`, in the runner whose initramfs already carries stock modules).
 
 **Interfaces:** `display::Spec { vram_mib, width, height }` with `Spec::check() -> Result<(), String>`;
@@ -247,7 +247,7 @@ emulation draws into a shadow in guest RAM and copies it to VRAM about every 50 
 ### Task 4: cost, documentation, gate
 
 **Files:** `tests/bench/family.toml` (suite `display`), `tests/devices/run_display.py` (`bench`), `testkit/harness/bench.py`
-(the `{display_inputs}` slot, registered as `{paper_inputs}` is), `docs/benchmarks.md`, `README.md`.
+(the `{display_inputs}` slot, registered as `{paper_inputs}` is), `docs/dev/benchmarks.md`, `README.md`.
 
 - [ ] **Step 1: bench case `display-fill`**: `kms_pattern bench` copies 1 GiB of full 1024 x 768 frames into the mapped
   dumb buffer and reports the elapsed time, with the same program writing the same amount into a guest-RAM buffer as
@@ -255,7 +255,7 @@ emulation draws into a shadow in guest RAM and copies it to VRAM about every 50 
   control-socket snapshot cost in the same case (100 snapshots of the held 1024 x 768 pattern, mean round trip per
   snapshot as a client sees it: the copy, the PNG, the base64 line and the client's decoding). The control group: QEMU's
   `bochs-display` on the same Mac running the same guest program (`-device bochs-display`, case `display-fill-qemu`),
-  as AGENTS.md's benchmark rules ask; one run per side (owner, November 24). Recorded on the M4 in `docs/benchmarks.md`
+  as AGENTS.md's benchmark rules ask; one run per side (owner, November 24). Recorded on the M4 in `docs/dev/benchmarks.md`
   with case, machine, commit and date, in a docs-only commit after the code's.
 - [ ] **Step 2:** README: one plain sentence that natemu can show a simple screen to programs that ask for pictures
   through the control socket (no window yet), linking `docs/control-api.md`.

@@ -2,7 +2,7 @@
 
 November 23, 2026, `m2-sampler` at a7cd8e82, all on the M2 Max (machine C2CACF57), one round: chunk 4 of the
 [EL0 sampler plan](el0-sampler-plan.md). Measurement only: nothing in natemu changed. Profiles, not timings: no number
-here goes on the [benchmarks page](../benchmarks.md), and no table mixes machines. The round after the fixes is
+here goes on the [benchmarks page](../dev/benchmarks.md), and no table mixes machines. The round after the fixes is
 [at the end](#profile-round-after-the-fixes-november-24).
 
 What ran (every case through `tools/natemu-test`, one run each, outputs kept):

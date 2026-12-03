@@ -266,7 +266,7 @@ Vol. 3A chapter 12 (memory types: the stated deviation below).
 | `crates/runtime/src/execution.rs`, `crates/runtime/src/execution/mmio.rs`, `crates/runtime/src/cache.rs`, `crates/runtime/src/execution/{ports.rs,segments.rs,segments/span.rs,half.rs,rotate.rs,stack.rs,interpret.rs}` | `translate`'s branch, install protocol, completion paths, remap trigger, `remap_shootdown` |
 | `crates/driver/src/drivers/{test_devices.rs,program.rs}` | `--mapped-at`, `--mapped-control-at` |
 | `tests/system/family.toml`, `tests/system/run_l3.py` (or a sibling runner in `tests/system`) | bare-program cases |
-| `crates/host/src/pci/mapped_testdev.rs` (new), `crates/cli/src/config.rs`, `crates/cli/src/config/tests.rs`, `docs/configuration.md` | the PCI test function and its key |
+| `crates/host/src/pci/mapped_testdev.rs` (new), `crates/cli/src/config.rs`, `crates/cli/src/config/tests.rs`, `docs/guide/configuration.md` | the PCI test function and its key |
 | `tests/devices/run_platform.py` (the multi-BAR case's runner; no `run_pci.py` exists), `tests/devices/family.toml` | the Linux guest case `mapped-bar` |
 | `crates/host/src/linux.rs`, `crates/cli/src/main.rs` | the test function's placement and `Prepared::mapped_report`; the CLI's `natemu: mapped` line |
 | `docs/restructure/contracts.md` | the new memory class, its refusals, the memory-type deviation and the remap rule |
@@ -353,7 +353,7 @@ device's `MOVE` register.
 ### Task 4: PCI mapped BARs and the Linux guest case
 
 **Files:** create `crates/host/src/pci/mapped_testdev.rs`; modify `crates/host/src/pci/mod.rs`, `crates/cli/src/config.rs`,
-`crates/cli/src/config/tests.rs`, `docs/configuration.md`, `tests/devices/run_platform.py`, `tests/devices/family.toml`,
+`crates/cli/src/config/tests.rs`, `docs/guide/configuration.md`, `tests/devices/run_platform.py`, `tests/devices/family.toml`,
 `docs/restructure/contracts.md` (as built also `crates/host/src/linux.rs`, `crates/host/src/execution.rs`,
 `crates/cli/src/main.rs`).
 

@@ -58,7 +58,7 @@ All of it is tests, through the framework.
    `TESTKIT_SEED_ANSWERS=1 NATEMU_X86_HOST=user@host` the campaign harness unpacks the image on that machine and runs the
    guest's own runner in it (`chroot`), and the verdict writes each test's output to `tests/correctness/i386/` (whole
    text, so a difference shows as a diff) or its exit status and output hash to `tests/correctness/torture32.txt`.
-   [The testing page](../testing.md#runner-families) has the command.
+   [The testing page](../dev/testing.md#runner-families) has the command.
 3. **`i386` is in the gate, not the campaign tier:** it is quick and is the only real-program check of 32-bit code.
 4. **Output is made the same on any x86 machine:** nothing printed depends on scheduling, addresses, process ids or
    the processor's vendor (the reference machine is AMD, natemu presents Intel: the kernel's helper uses SYSCALL
