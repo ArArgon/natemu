@@ -40,6 +40,7 @@ import os
 import pathlib
 import shutil
 import subprocess
+import sys
 import time
 
 from testkit import artifacts, host, inputs, launchfile, paths, resources
@@ -220,6 +221,9 @@ class Bench:
             argv = [self._subst(a, vals) for a in spec['argv']]
             env = dict(os.environ, NATEMU_PREBUILT='1', NATEMU_VM_LOCK_HELD='1',
                        **{k: self._subst(v, vals) for k, v in spec.get('env', {}).items()})
+            # this interpreter's folder first, as the runner harness does: a case's `python3` must find testkit's
+            # dependencies (tomli_w), not an older system python3 without them
+            env['PATH'] = f'{pathlib.Path(sys.executable).parent}:{env.get("PATH", "")}'
             t0 = time.time()
             with open(d / 'log.txt', 'wb') as f:
                 if launch: f.write(runner.command_header(argv, env, launch).encode()); f.flush()
