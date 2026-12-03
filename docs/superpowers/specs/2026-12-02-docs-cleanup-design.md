@@ -83,11 +83,17 @@ uncertainty is listed for the owner.
 
 ## References
 
-- Every path into `docs/` from outside it (165 files, 1,225 mentions today) and from inside it is rewritten in the same
-  change that moves or deletes its target: to the new home of the fact it cites when there is one, otherwise to the page's
-  entry in `retired.md` (`docs/retired.md#<old-path-slug>`).
-- A check (part of the existing `static` or layout tests, run by `tools/natemu-test`) fails when a repository file
-  mentions a `docs/...` path that does not exist, so references stay valid afterwards.
+- *Amended December 2, 2026 by the author under the owner's direction ("clean up the mess, best practice"), after the
+  plan's review. Reason: rewriting every reference to a retired page would re-key locks, the bench image and natemu
+  builds about ten times, once per subsystem commit.* References to **retired** pages are not rewritten: an old
+  `docs/` path stays valid while `docs/retired.md` lists it. References to **moved** pages are rewritten (in the change
+  that moves them; those in `crates/` and in keyed input folders together in one later commit). References whose fact
+  matters to the reader (expected failures, known bugs, deviations) are deliberately pointed at the design page that
+  absorbed the fact, in one commit for every file outside `docs/`, after the design pages exist, followed by
+  `tools/natemu-test check-lock` for every family and the affected tier.
+- A check (a unit test in the `unit` family, run by `tools/natemu-test`) fails when a repository file mentions a
+  `docs/...` path that neither exists nor is listed in `retired.md` (or the plan's map of moved pages and of paths that
+  exist elsewhere), so references stay valid afterwards.
 - Auto-memory notes that cite moved pages are updated by the agent doing the work (they are outside the repository).
 
 ## Entry points
@@ -117,11 +123,10 @@ Each step leaves the tree consistent (the reference check passes), so the work c
 
 Calls made by the design's author (marked so the owner can check them), and answers already in the conversation:
 
-- **Which commit `retired.md` names:** the last commit on `main` that holds the page, i.e. the parent of the commit that
-  deletes it as it lands. Entries are filled in after each subsystem commit exists, and checked once more just before
-  landing; the work lands by fast-forward (the preferred landing order), so the hashes stay valid. AGENTS.md's rule
-  against reading git history for archived material gets an exception: a page `retired.md` lists may be read with
-  `git show` when a reference leads there. *(call)*
+- **Which commit `retired.md` names:** *(amended December 2)* one base commit for every entry: `ef308f6d`, the commit
+  on `main` this work started from; a page edited on `main` after that is listed with the merge-base at landing
+  instead. AGENTS.md's rule against reading git history for archived material gets an exception: a page `retired.md`
+  lists may be read with `git show` when a reference leads there. *(call)*
 - **Branches still in flight:** the work lands in small steps (each subsystem commit is consistent on its own), so other
   branches rebase over little at a time. A branch that later edits a retired page resolves the conflict by putting its
   change into the page that absorbed it. Unlanded doc work the owner names (for example the perf findings on
@@ -132,12 +137,11 @@ Calls made by the design's author (marked so the owner can check them), and answ
   reviewer checks, the owner sees the list afterwards)*
 - **"Two links" and "one home"** are review criteria; only dangling paths are checked by a test. *(call)*
 - **The reference check** scans tracked files outside `third_party/`, `target/` and `scratch/`; it strips `#anchors`,
-  accepts directory paths that exist, and skips `docs/retired.md` (whose old paths are meant not to exist). It is a new
-  test, so per `docs/testing.md` it is shown to fail on a planted dangling path and re-run; a docs-only change otherwise
-  needs no gate. *(call)*
-- **Rewriting references:** by default a reference to a retired page becomes a reference to its `retired.md` entry. A
-  reference whose reason matters to the reader (an expected failure, a known bug, a deviation, a `family.toml` note)
-  points at the current page that absorbed the fact, which is written first. *(call)*
+  accepts directory paths that exist, skips `docs/retired.md`, and accepts a missing path that `retired.md` or the
+  plan's committed map lists. It is a new test, so per `docs/testing.md` it is shown to fail on a planted dangling path
+  and re-run; a docs-only change otherwise needs no gate. *(call, amended December 2)*
+- **Rewriting references:** *(amended December 2)* see "References" above: retired-page references stay as they are;
+  moved-page references and reason references are rewritten. *(call)*
 - **`decisions.md`:** owner rulings are quoted with their date and attribution, not reworded (AGENTS.md's style for the
   FEX ruling). Research templates move to `dev/`, the ARM64 execution ABI spec to `design/`; the question backlog's open
   items go to `work/` and the rest is retired. *(call)*
