@@ -1,10 +1,7 @@
 """Synthetic behavior checks: python3 -B -m unittest discover -s tools."""
 
-from pathlib import Path
-import os
 import subprocess
 import sys
-import tempfile
 import time
 import unittest
 from unittest.mock import patch
@@ -13,38 +10,11 @@ import check_setup
 
 
 class SetupChecks(unittest.TestCase):
-    def test_raw_root_defaults_to_the_frameworks_input_root(self):
-        # raw_root.py's defaults are the framework's: the newest input-root entry of its cache and a folder of its state
-        # folder; NATEMU_RAW_ROOT and NATEMU_STATE_ROOT win; without a prepared root the path is missing and require() says so.
-        env = {k: v for k, v in os.environ.items() if k not in ("NATEMU_RAW_ROOT", "NATEMU_STATE_ROOT")}
-        with tempfile.TemporaryDirectory() as directory:
-            cache = Path(directory).resolve() / "cache"
-
-            def answer(**extra):
-                code = "from raw_root import RAW_ROOT, STATE_ROOT; print(RAW_ROOT); print(STATE_ROOT)"
-                run = subprocess.run([sys.executable, "-B", "-c", code], cwd=check_setup.REPO / "tools",
-                                     env=dict(env, NATEMU_TEST_CACHE=str(cache), **extra), capture_output=True, text=True, check=True)
-                return [Path(line).resolve() for line in run.stdout.split()]
-            raw, state = answer()
-            self.assertEqual(state, cache / "state" / "scripts")
-            self.assertFalse(raw.exists())
-            prepared = cache / "input-root" / "abc"
-            prepared.mkdir(parents=True)
-            self.assertEqual(answer()[0], prepared)
-            self.assertEqual(answer(NATEMU_RAW_ROOT=str(cache / "x"), NATEMU_STATE_ROOT=str(cache / "y")), [cache / "x", cache / "y"])
-
-    def test_resolved_output_boundary(self):
-        with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
-            repo = base / "repo"
-            repo.mkdir()
-            (base / "alias").symlink_to(repo, target_is_directory=True)
-            for root in (repo, repo / "new", base / "alias" / "new"):
-                with self.assertRaises(ValueError):
-                    check_setup.external_root(root, repo)
-            self.assertEqual(check_setup.external_root(base / "raw", repo), base / "raw")
-            self.assertEqual(check_setup.external_root(base / "repo-sibling", repo),
-                             base / "repo-sibling")
+    def test_macos_version_gate(self):
+        for version in ("15.0", "15.6.1", "26", "26.1"):
+            self.assertTrue(check_setup.macos_supported(version), version)
+        for version in ("14.7", "", "x"):
+            self.assertFalse(check_setup.macos_supported(version), version)
 
     def test_target_status_parsing(self):
         self.assertEqual(check_setup.installed_targets(

@@ -3,7 +3,7 @@
 
 Exit 0: checked local prerequisites present. Exit 1: missing/unsupported or
 unverifiable prerequisite. Neither status establishes compilation, VM admission,
-FEX integration or runtime conformance. No installs, builds or VM/container runs.
+FEX integration or runtime conformance. No installs, builds or VM runs.
 """
 
 import os
@@ -18,6 +18,7 @@ REPO = Path(__file__).resolve().parents[1]
 TARGETS = ("aarch64-apple-darwin", "aarch64-unknown-none")
 COMMAND_TIMEOUT = 3.0
 QUERY_BUDGET = 20.0
+MIN_MACOS = 15  # hv_gic_create, which natemu needs, arrived in macOS 15
 
 
 def query(argv, deadline):
@@ -42,13 +43,10 @@ def query(argv, deadline):
     return result.stdout.strip(), None
 
 
-def external_root(value, repo=REPO):
-    """Resolve symlinks before enforcing the repository output boundary."""
-    root = Path(value).expanduser().resolve()
-    repo = repo.resolve()
-    if root == repo or repo in root.parents:
-        raise ValueError("raw root is inside the repository (after resolving symlinks)")
-    return root
+def macos_supported(version):
+    """True for a macOS version string (\"26.1\") at or above MIN_MACOS."""
+    major = version.split(".")[0]
+    return major.isdigit() and int(major) >= MIN_MACOS
 
 
 def installed_targets(output):
@@ -69,12 +67,12 @@ def main():
         if not ok:
             failed.append(label)
 
-    print("Local prerequisites only; no build, VM, container or download is performed.")
+    print("Local prerequisites only; no build, VM or download is performed.")
     system, machine = platform.system(), platform.machine()
     version = platform.mac_ver()[0] if system == "Darwin" else platform.release()
-    report(system == "Darwin" and machine == "arm64" and version.split(".")[0] == "26",
-           "host", "{} {} {}; current scope is native arm64 macOS 26".format(
-               system, version, machine))
+    report(system == "Darwin" and machine == "arm64" and macos_supported(version),
+           "host", "{} {} {}; needs Apple Silicon and macOS {} or later".format(
+               system, version, machine, MIN_MACOS))
 
     paths = {}
     for name in ("clang", "xcrun", "codesign", "rustc", "cargo", "rustup"):
@@ -112,28 +110,6 @@ def main():
     print("INFO rustc/cargo checks report PATH presence only; toolchain usability "
           "and compilation remain unverified.")
 
-    value = os.environ.get("NATEMU_RAW_ROOT")
-    if not value:
-        print("INFO NATEMU_RAW_ROOT unset: tools/natemu-test does not need it (it keeps its inputs in its own cache, which "
-              "scripts run by hand find through tools/raw_root.py)")
-    else:
-        try:
-            root = external_root(value)
-            if not root.is_dir():
-                report(False, "NATEMU_RAW_ROOT", "{} is not an existing directory".format(root))
-            else:
-                writable = os.access(str(root), os.W_OK | os.X_OK)
-                report(writable, "NATEMU_RAW_ROOT",
-                       "{}; writable/searchable={}".format(root, writable))
-                free = shutil.disk_usage(str(root)).free
-                print("INFO raw-root disk free: {:.2f} GiB (no capacity threshold; "
-                      "permissions checked without a write probe)".format(free / 1024**3))
-        except (OSError, RuntimeError, ValueError) as error:
-            report(False, "NATEMU_RAW_ROOT", str(error))
-
-    docker = shutil.which("docker")
-    print("INFO Docker CLI: {}; historical FEX Linux exporter only; "
-          "daemon, dependencies and inputs are unverified".format(docker or "not on PATH"))
     print("UNVERIFIED FEX outputs, main macOS adapter, signing/VM entitlement "
           "feasibility, compilation and runtime conformance.")
     print("RESULT {}".format(

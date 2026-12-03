@@ -119,6 +119,8 @@ command-line options. natemu reads no environment variables: everything is in th
 
 ## Where to go next
 
+- [Running a VM](docs/guide/running.md): what natemu prints, how a run ends, what to do when the guest seems stuck,
+  and reaching the guest from the Mac with port forwarding.
 - [Configuration](docs/guide/configuration.md): every setting of the launch file: several disks, read-only and
   throwaway disks, networking and port forwarding, a second console, the screen.
 - [UEFI and installers](docs/guide/uefi-and-installers.md): boot a disk the way a PC does, through its own boot menu,
