@@ -124,6 +124,9 @@ def reads_launch_files(rev: str, root: pathlib.Path | None = None) -> bool:
 
 
 class Bench:
+    def cases(self, fam, suite):
+        return list(suite.extra.get('cases', {}))
+
     def case_timeout(self, fam, suite, case):
         """The case's own `timeout` (seconds), else None: the suite's `params.timeout` applies (as the runner harness)."""
         return suite.extra['cases'][case].get('timeout')
