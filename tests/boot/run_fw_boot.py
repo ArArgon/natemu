@@ -47,7 +47,7 @@ Writes DIR/results.json (one result per run), DIR/serial.log (COM1 as the guest 
 sent and when), DIR/media.txt (the installer's, below)."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import testkit.results as tkr  # noqa: E402
-import argparse, json, os, pty, re, select, subprocess, time
+import argparse, copy, json, os, pty, re, select, subprocess, time
 from typing import NamedTuple
 from testkit.launch import Natemu
 from testkit.launchfile import LaunchFile
@@ -426,7 +426,7 @@ def qemu_cmd(args, ovmf: pathlib.Path, disk: pathlib.Path, readonly: bool) -> li
 def natemu_cmd(args, ovmf: pathlib.Path, disk: pathlib.Path, readonly: bool, work: pathlib.Path, nvram: pathlib.Path = None) -> NatemuCmd:
     """natemu's firmware boot: the case's launch (the machine, COM1 on the terminal, the engine) with the firmware, the disk as
     virtio-PCI, the vCPUs and, with `nvram`, the VM's variables file."""
-    lf = LaunchFile.load(args.launch).set('boot.uefi.image', str(ovmf)).set('machine.vcpus', args.vcpus)
+    lf = LaunchFile(copy.deepcopy(args.launch_table)).set('boot.uefi.image', str(ovmf)).set('machine.vcpus', args.vcpus)
     if nvram: lf.set('boot.uefi.nvram', str(nvram))
     lf.table['disk'] = [{'id': 'root', 'path': str(disk), **({'readonly': True} if readonly else {})}]
     return NatemuCmd(args.stub, lf)
@@ -606,6 +606,8 @@ def main():
     args.mode = args.mode or ('login' if args.reboot else 'checks')
     if args.backend == 'natemu' and not (args.launch and args.stub): raise SystemExit('--backend natemu needs --launch and --stub')
     work = args.out; work.mkdir(parents=True, exist_ok=True)
+    # the case's launch, read once: each natemu start writes its own WORK/launch.toml over the framework's file
+    args.launch_table = LaunchFile.load(args.launch).table if args.launch else None
     ovmf = pathlib.Path(os.environ['NATEMU_INPUT_OVMF_24MHZ' if args.backend == 'natemu' else 'NATEMU_INPUT_OVMF']) / 'OVMF.fd'
     if args.image == 'cloud':
         disk = work / 'disk.raw'
