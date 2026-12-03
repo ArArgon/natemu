@@ -28,7 +28,7 @@ from testkit import program_harness  # noqa: E402
 import argparse, json, pathlib, sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools')); sys.path.insert(0, str(ROOT / 'tools/reference'))
-import run_slice1_vm as vm1, ref
+import run_slice1_vm as vm1, ref, shard
 import run_i8_faults as i8, fp_deviations as dev
 from run_i5a_faults import D, CODE, NONCANON
 
@@ -196,8 +196,7 @@ def main():
         return vm, offsets, err
     i8.run = run
     results, bad = [], 0
-    for c in cases():
-        if a.only and a.only not in c['name']: continue
+    for c in shard.sample(c for c in cases() if not a.only or a.only in c['name']):   # all of them, or a smoke sample
         seen.clear()
         if isinstance(c['want'], list) and c['want'][0] in ('x87', 'mm'):   # runs to its hlt; the x87/MMX state after it
             lines = c['pre'] + c['lines'] + i8.AFTER

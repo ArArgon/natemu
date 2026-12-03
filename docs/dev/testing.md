@@ -132,7 +132,11 @@ shards, places long units by their recorded time, and reports where the time wen
   device lifecycle); a suite that needs a fresh process per program says which of these it checks.
 - **Spread the work.** Shard long suites across cores and Macs; claim the machine exclusively only for wall-clock
   checks.
-- **Smoke is a quick sample** of each family; whole corpora belong in the gate.
+- **Smoke is a quick sample** of each family; whole corpora belong in the gate. The framework samples: a case a run
+  keeps only because it is a smoke case (the smoke tier, or an unaffected family's smoke case in the affected tier)
+  gets `NATEMU_TEST_SAMPLE`, and a runner that takes its independent items through `tests/lib/shard.py` (`take`,
+  `sample`) then runs an even spread of them. The gate, an affected family and a case named on the command line run
+  every item.
 - **Run a variant** (block size, AFP, floating-point mode) over a whole corpus only where it changes what is checked.
 - **Say in the change notes** how much a change adds to the gate's unit time, and why.
 

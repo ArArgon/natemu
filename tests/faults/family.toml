@@ -17,7 +17,8 @@ machine = { ram = "2G" }
 
 [suite.cases."faults@1"]
 argv = ["env", "NATEMU_TEST_GUEST_STATE_ALIAS=0xffff407abcde0000", "python3", "tests/faults/run_slice1_faults.py", "--shard", "1/5", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-smoke = true
+# Not smoke: each faults shard first computes the expected states of the whole slice-1 corpus and its probes (minutes),
+# which a smoke sample cannot skip; i7-faults@1 runs the same script as a sample.
 
 [suite.cases."faults@2"]
 argv = ["env", "NATEMU_TEST_GUEST_STATE_ALIAS=0xffff407abcde0000", "python3", "tests/faults/run_slice1_faults.py", "--shard", "2/5", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]

@@ -1117,8 +1117,9 @@ def main():
     programs = [p for f in a.programs for p in json.loads(f.read_text())['programs']]
     cases = expectations(programs, [] if a.no_probes else probes(not a.no_window), a.out / 'ref', paging=not a.no_paging)
     if a.only: cases = [c for c in cases if a.only in c[0]]
-    cases = shard.take(cases, a.shard)
-    at_access = {} if a.no_paging else access_cells(cases)
+    cases = shard.take(cases, a.shard, whole=True)
+    at_access = {} if a.no_paging else access_cells(cases)   # the generated shard's coverage: before a smoke sample
+    cases = shard.sample(cases)
     counts, results = {'match': 0, 'unsupported': 0, 'fail': 0}, []
     for n, case in enumerate(cases):
         name, kind = case[0], case[6]

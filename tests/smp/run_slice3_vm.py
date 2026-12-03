@@ -148,7 +148,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools')); sys.path.insert(0, str(ROOT / 'tools' / 'reference'))
 sys.path.insert(0, str(ROOT / 'tools' / 'bench' / 'smp'))
 import ref, run_slice1_vm as vm, run_slice1_faults as faults, smp, model_smp, programs  # noqa: E402
-import qemucache, answers  # noqa: E402
+import qemucache, answers, shard  # noqa: E402
 from testkit import program_harness  # noqa: E402
 qemucache.install(smp)      # reference runs of an unchanged image are served from disk (tests/lib/qemucache.py); k1 and pic import this too
 
@@ -297,7 +297,7 @@ def run_groups(a, host, runtime, groups, judge_group):
 
 
 def cmd_corpora(a, host, runtime):
-    items = corpus_items(a)
+    items = shard.sample(corpus_items(a))     # all of them, or a smoke sample
     print(f'{len(items)} programs', flush=True)
     results, failed = [], 0
     for n in a.cpus:
@@ -2348,6 +2348,8 @@ def cmd_contain(a, host, runtime):
     fixture = vm.description(fixtures[0])
     report, failures, fresh_runs = {k: [] for k in ('tamper', 'unacked', 'compiler', 'stall', 'spin', 'legit', 'fresh')}, [], [0]
     wd = a.watchdog_ms
+    cpus = a.cpus_contain
+    if shard.sampling(): cpus = [n for n in cpus if n == 2] or cpus[:1]    # a smoke sample: the tamper matrix at 2 vCPUs
 
     def run(label, text, extra, bound):
         """One process, killed if it outlives its bound by SLACK seconds (a hang is then a diff, not a stuck harness)."""
@@ -2383,7 +2385,7 @@ def cmd_contain(a, host, runtime):
     # 1 and 4: every tamper on every vCPU at N = 1..4 (the others in linked loops); the tampered vCPU halts, the others are
     # cancelled, all joined, the VM destroyed; then a fresh process.
     for name, extra, section, reason in tamper_kinds(fixture):
-        for n in a.cpus_contain:
+        for n in cpus:
             for v in range(n):
                 text = ''.join('cpu\n' + (section if w == v else LOOP) for w in range(n))
                 kick = ['--kick-vcpu', v] if name == 'forge-stop' else []

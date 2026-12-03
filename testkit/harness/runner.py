@@ -36,7 +36,7 @@ import subprocess
 import sys
 import time
 
-from testkit import artifacts, launchfile, paths
+from testkit import artifacts, launchfile, paths, sample
 from testkit.family import Needs
 from testkit.harness import CaseResult, Requirement, SubResult
 
@@ -208,6 +208,7 @@ class Runner:
                        NATEMU_REFERENCE_BACKEND='apple',
                        **{k: str(v) for k, v in spec.get('env', {}).items()})
             if root: env['NATEMU_RAW_ROOT'] = str(root)
+            if sample.is_sampled(it.nodeid): env[sample.SCRIPT_ENV] = str(sample.ITEMS)   # a smoke sample (testkit.sample)
             (rundir / 'answers-used').mkdir(exist_ok=True)     # the lock keys this case looked up (pruning a lock)
             env['NATEMU_ANSWERS_USED'] = str(rundir / 'answers-used' / f'{it.case}.txt')
             env['NATEMU_FEX_ASM'] = str(extra['fex_asm'])

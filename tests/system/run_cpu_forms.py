@@ -14,7 +14,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools/reference')]
-import ref, asmcache
+import ref, asmcache, shard
 asmcache.install(ref)      # clang runs once per distinct text (tests/lib/asmcache.py)
 
 CODE, DATA = 0x100000, 0x200000
@@ -144,8 +144,7 @@ def main():
     ap.add_argument('--only', default='')
     a = ap.parse_args()
     rows = []
-    for c in cases():
-        if a.only and a.only not in c['name']: continue
+    for c in shard.sample(c for c in cases() if not a.only or a.only in c['name']):   # all of them, or a smoke sample
         prefix = ref.assemble('mov rdx, cr0; or edx, 0x40000; mov cr0, rdx; mov edx, 0; push 0x40202; popfq; nop') if c.get('ac') else b''
         if c.get('watch'): prefix = ref.assemble(f'mov edx, {DATA+7}; mov dr0, rdx; mov edx, 0x30001; mov dr7, rdx; mov edx, 0; nop')
         insn = ref.assemble(c['insn'])

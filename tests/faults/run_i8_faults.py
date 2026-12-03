@@ -33,7 +33,7 @@ from testkit import program_harness  # noqa: E402
 import argparse, json, pathlib, subprocess, sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools')); sys.path.insert(0, str(ROOT / 'tools/reference'))
-import run_slice1_vm as vm1, ref, fp_deviations as dev
+import run_slice1_vm as vm1, ref, fp_deviations as dev, shard
 from run_i5a_faults import D, CODE, XMM, GPR0, NONCANON, PRELUDE, AFTER
 
 YMMH = [f'vinserti128 ymm{i}, ymm{i}, xmmword ptr [{D + 0x600 + 16 * i}], 1' for i in range(16)]
@@ -356,8 +356,7 @@ def main():
     if not (a.fexc and a.out and a.launch): ap.error('--fexc, --out and --launch are required')
     host, runtime = (ROOT / 'target/release/natemu-host', ROOT / 'target/aarch64-unknown-none/release/natemu-runtime') if a.no_build else program_harness.release_build()
     results, counts = [], dev.Counts()
-    for c in cases():
-        if a.only and a.only not in c['name']: continue
+    for c in shard.sample(c for c in cases() if not a.only or a.only in c['name']):   # all of them, or a smoke sample
         problems, kind = judge_kind(a, host, runtime, c)
         m = mx_of(c)
         counts.add(kind, m and m['tag'])

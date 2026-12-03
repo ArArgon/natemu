@@ -106,3 +106,37 @@ def test_a_capable_machine_completes_a_gate_by_running_only_what_was_missing(pyt
 def test_double_star_matches_zero_folders():
     assert select.matches('crates/runtime/src/fp.rs', ['crates/runtime/src/**/fp*'])
     assert select.matches('crates/runtime/src/a/b/fp.rs', ['crates/runtime/src/**/fp*'])
+
+
+def test_a_case_kept_only_as_a_smoke_case_runs_a_sample(monkeypatch):
+    """Smoke is a quick sample (testkit.sample): a smoke case in the smoke tier, or in the affected tier for a family no
+    change touched, runs a sample; the gate, an affected family, a unit suite and an opt-in tier run whole."""
+    from types import SimpleNamespace
+    from testkit import sample
+    def item(fam='faults', smoke=True, kind='runner', tier=None):
+        return SimpleNamespace(suite=SimpleNamespace(extra={'tier': tier} if tier else {}, kind=kind), fam=SimpleNamespace(name=fam),
+                               get_closest_marker=lambda m: smoke)
+    assert select.only_smoke(item(), 'smoke', set())
+    assert select.only_smoke(item(), 'affected', {'io'})
+    assert not select.only_smoke(item(), 'affected', {'faults'})
+    assert not select.only_smoke(item(), 'gate', set())
+    assert not select.only_smoke(item(smoke=False), 'affected', set())
+    assert not select.only_smoke(item(kind='units'), 'smoke', set())
+    assert not select.only_smoke(item(tier='campaign'), 'smoke', set())
+    monkeypatch.delenv(sample.ENV, raising=False)
+    sample.set_sampled(['f::a'])
+    assert sample.is_sampled('f::a') and not sample.is_sampled('f::b')
+    assert sample.duration_key('f::a') != 'f::a' and sample.duration_key('f::b') == 'f::b'
+
+
+def test_shard_sample_spreads_k_items_and_leaves_the_whole_list_unsampled(monkeypatch):
+    from testkit import paths
+    paths.use_test_scripts()
+    import shard
+    items = list(range(100))
+    monkeypatch.delenv('NATEMU_TEST_SAMPLE', raising=False)
+    assert shard.sample(items) == items and shard.take(items, (2, 3)) == items[1::3] and not shard.sampling()
+    monkeypatch.setenv('NATEMU_TEST_SAMPLE', '4')
+    assert shard.sample(items) == [0, 25, 50, 75]
+    assert shard.take(items, (1, 2)) == [0, 24, 50, 74]     # 4 of shard 1 of 2 (0, 2, .., 98)
+    assert shard.sample(range(3)) == [0, 1, 2]

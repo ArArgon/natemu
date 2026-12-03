@@ -22,7 +22,7 @@ import uuid
 import pytest
 from _pytest.reports import TestReport
 
-from testkit import contention, durations, host, known_bugs, paths
+from testkit import contention, durations, host, known_bugs, paths, sample
 from testkit.collect import CaseItem
 from testkit.sched import pool as poolmod
 from testkit.sched.policy import GATE, INTERACTIVE, Request
@@ -80,15 +80,16 @@ def build_units(items, config, pool) -> tuple[list[Unit], list[tuple[CaseItem, s
     # a window drained, the gate's 220 units all unknown because 45 of its thousands of fault cases had a duration).
     known, new = {}, set()          # new: units with an item never recorded here, ordered first (below)
     for it in items:
-        t = table.get(it.nodeid)
+        t = table.get(sample.duration_key(it.nodeid))
         if t is not None: known.setdefault(it.unit_key, []).append(t)
     for k in order:
         g = groups[k]
         s = g[0].suite
         for i in range(0, len(g), max(1, s.batch)):
             chunk = g[i:i + s.batch]
-            exp = [table.get(it.nodeid, it.harness.expected(it.case) if hasattr(it.harness, 'expected') else None) for it in chunk]
-            unrecorded = any(table.get(it.nodeid) is None for it in chunk)
+            exp = [table.get(sample.duration_key(it.nodeid), it.harness.expected(it.case) if hasattr(it.harness, 'expected') else None)
+                   for it in chunk]
+            unrecorded = any(table.get(sample.duration_key(it.nodeid)) is None for it in chunk)
             if None in exp and known.get(k):
                 mean = sum(known[k]) / len(known[k])
                 exp = [mean if e is None else e for e in exp]
@@ -339,7 +340,7 @@ class Controller:
                 d = ev['data']; total[d['nodeid']] = total.get(d['nodeid'], 0) + d.get('duration', 0)
         # performance-core seconds (testkit.sched.policy rule 5): a unit on an efficiency core ran e_slowdown times as long
         scale = 1 / self.pool.cfg.e_slowdown if u.grant and u.grant.core_class == 'E' else 1.0
-        durations.record_many({k: v * scale for k, v in total.items() if k in {i.nodeid for i in u.items}})
+        durations.record_many({sample.duration_key(k): v * scale for k, v in total.items() if k in {i.nodeid for i in u.items}})
 
     def kill(self, *us: Unit, why: str = 'run interrupted') -> None:
         """SIGTERM to each unit's worker group, then SIGKILL to the groups whose worker is still there after
