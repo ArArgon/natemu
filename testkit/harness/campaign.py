@@ -13,9 +13,9 @@ and NATEMU_X86_HOST=user@host runs each part there instead of under natemu (nati
     expected = { test = "why (the document that records it)" }    known non-passes
     expected_without.FEAT = { test = "why" }    known non-passes only on a host lacking FEAT_<FEAT> (lowercased, as
                                 testkit/host.py reads hw.optional.arm: libm's band-ue-flag tests without afp; or
-                                hidden by NATEMU_FEXC_FEATURE_OFF, as a "host.afp" = false variant does); on a
-                                host with it they are judged as any other test and must pass; `afp` entries also
-                                not under NATEMU_FP=accurate, which makes those deviations exact (docs/floating-point.md),
+                                hidden by debug.translation.hide_features, as a "host.afp" = false variant does); on
+                                a host with it they are judged as any other test and must pass; `afp` entries also
+                                not under engine.fp = accurate, which makes those deviations exact (docs/floating-point.md),
                                 except an entry whose reason starts with a deviation accurate mode keeps
                                 (`x87-band-ue-flag: ...`: tests/lib/fp_deviations.py MODES has accurate for it).
                                 A FEAT the host does not report at all fails part-0 (a misspelt name), unapplied
@@ -31,10 +31,10 @@ and NATEMU_X86_HOST=user@host runs each part there instead of under natemu (nati
                                 writes `<suite>-reference.txt` beside the suite: the machine, kernel, QEMU and image
     answers = ["file", ...]     answer files in the family folder (`NAME ...` lines): part-0 reports an answer for a
                                 test the image does not list as a stale-entry
-    check_reuse = true          boots with NATEMU_CHECK_REUSE=1: every translated block natemu reuses (a kept answer at
+    check_reuse = true          boots with debug.translation.check_reuse: every translated block natemu reuses (a kept answer at
                                 another address, a copy made inside the guest) is compiled again and compared, and a
                                 mismatch stops the boot, so its tests go missing (the 32-bit suites: torture32, libm32)
-    "engine.fp" in the matrix   boots with NATEMU_FP set to the variant's value (fast, accurate); a verdict that takes
+    "engine.fp" in the matrix   boots with engine.fp set to the variant's value (fast, accurate); a verdict that takes
                                 `mode` gets {'afp': AFP present and not hidden, 'fp': the mode}. A verdict may return
                                 `changed` (a test that failed otherwise than recorded): a failure, expected or not
     ct = "word"                 the kernel's ct= word, which picks the guest's /ct/run-<word>.sh and is CT-END's suite=
@@ -83,6 +83,8 @@ import time
 import uuid
 
 from testkit import artifacts, family, host, resources
+from testkit.launch import Natemu
+from testkit.launchfile import LaunchFile
 from testkit.harness import CaseResult, Requirement, SubResult
 
 AFTER_END = 30.0            # seconds the guest gets to power off after CT-END (boot.py's), then it is stopped
@@ -117,45 +119,51 @@ def _cmdline(suite: str, part: str, args: tuple = ()) -> str:
     return ' '.join([f'console=ttyS0 mitigations=off nokaslr ct={suite} part={part}', *args])
 
 
-def boot(image: pathlib.Path, suite: str, part: str, vcpus: int, work: pathlib.Path, cap: float,
-         kernel: pathlib.Path | None = None, args: tuple = (), env: dict | None = None) -> BootResult:
-    """One boot of `image` under natemu (the netboot 6.12.107 kernel, its command
-    line, compile cache off), with the serial console and natemu's output in `work`, a folder no other boot uses. The
-    image is only read. Ends AFTER_END seconds after CT-END, when natemu exits, or at `cap` seconds. `kernel` replaces
-    the netboot kernel and `args` are added to the command line (the image's <suite>-boot.txt)."""
+def launch(image: pathlib.Path, suite: str, part: str, vcpus: int, serial: pathlib.Path,
+           kernel: pathlib.Path, args: tuple = (), settings: dict | None = None) -> LaunchFile:
+    """A campaign boot's launch: the kernel, the image as its initramfs, the part's command line, `vcpus`, natemu's
+    default RAM, COM1 to `serial`, compile cache off (each boot translates from nothing, as the reference boots did),
+    then `settings` (the variant's FP mode, a hidden feature, the reuse check)."""
     n, fexc = artifacts.natemu(), artifacts.fexc()
+    lf = LaunchFile({'machine': {'vcpus': vcpus}, 'serial': {'output': str(serial)},
+                     'engine': {'runtime': str(n.runtime), 'fexc': str(fexc), 'compile_cache': 'off'},
+                     'boot': {'kernel': {'image': str(kernel), 'initrd': str(image), 'cmdline': _cmdline(suite, part, args)}}})
+    for k, v in (settings or {}).items(): lf.set(k, v)
+    return lf
+
+
+def boot(image: pathlib.Path, suite: str, part: str, vcpus: int, work: pathlib.Path, cap: float,
+         kernel: pathlib.Path | None = None, args: tuple = (), settings: dict | None = None) -> BootResult:
+    """One boot of `image` under natemu (launch(): the netboot 6.12.107 kernel unless `kernel`, `args` added to the
+    command line from the image's <suite>-boot.txt), with the serial console, the launch file and natemu's output in
+    `work`, a folder no other boot uses. The image is only read. Ends AFTER_END seconds after CT-END, when natemu exits,
+    or at `cap` seconds."""
     kernel = kernel or resources.fetch('debian-netboot-linux')
     work.mkdir(parents=True, exist_ok=True)
     serial = work / 'serial.txt'
     serial.unlink(missing_ok=True)
-    cmdline = _cmdline(suite, part, args)
-    cmd = [str(n.stub), '--runtime', str(n.runtime), '--fexc', str(fexc), '--kernel', str(kernel), '--initrd', str(image),
-           '--cmdline', cmdline, '--vcpus', str(vcpus), '--serial', str(serial)]
-    (work / 'cmd.json').write_text(json.dumps(cmd) + '\n')
-    env = dict(os.environ, **(env or {}), NATEMU_COMPILE_CACHE='off')
-    env.pop('NATEMU_PERF_LOG', None)
+    vm = Natemu(artifacts.natemu().stub, launch(image, suite, part, vcpus, serial, kernel, args, settings), work)
     t0 = time.monotonic()
     end_at, how = None, None
-    with open(work / 'stdout.txt', 'wb') as out, open(work / 'stderr.txt', 'wb') as err:
-        _on_term()                      # before the VM starts: a SIGTERM right after Popen still stops it
-        p = subprocess.Popen(cmd, env=env, stdout=out, stderr=err, start_new_session=True)
-        _LIVE.add(p); _record_group(p, cmd[0])
-        try:
-            while p.poll() is None:
-                now = time.monotonic()
-                if now - t0 >= cap:
-                    how = f'stopped at the cap of {cap:.0f} s'; break
-                if end_at is None and end_of(_read(serial)) is not None: end_at = now
-                if end_at is not None and now - end_at > AFTER_END:
-                    how = f'stopped {AFTER_END:.0f} s after CT-END'; break
-                time.sleep(POLL)
-        finally:
-            _stop(p); _LIVE.discard(p); _record_group(p, '')     # stopped: its pid may be reused
+    _on_term()                      # before the VM starts: a SIGTERM right after it starts still stops it
+    p = vm.start().proc
+    _LIVE.add(p); _record_group(p, str(vm.binary))
+    try:
+        while p.poll() is None:
+            now = time.monotonic()
+            if now - t0 >= cap:
+                how = f'stopped at the cap of {cap:.0f} s'; break
+            if end_at is None and end_of(_read(serial)) is not None: end_at = now
+            if end_at is not None and now - end_at > AFTER_END:
+                how = f'stopped {AFTER_END:.0f} s after CT-END'; break
+            time.sleep(POLL)
+    finally:
+        _stop(p); _LIVE.discard(p); _record_group(p, '')     # stopped: its pid may be reused
     took = time.monotonic() - t0
     text = _read(serial)
     note = f'{how or f"natemu exited with status {p.returncode}"} after {took:.0f} s'
     if end_of(text) is None:
-        tail = _read(work / 'stderr.txt').strip()[-400:]
+        tail = vm.stderr().strip()[-400:]
         if tail: note += f'; natemu stderr: {tail}'
     return BootResult(end_of(text) is not None, text, note)
 
@@ -520,26 +528,29 @@ class Campaign:
         out = {}
         for it in batch:
             try:
-                out[it.nodeid] = self.run_part(it.fam, it.suite, it.case, it.variant, rundir)
+                out[it.nodeid] = self.run_part(it.fam, it.suite, it.case, it.variant, rundir, it.place)
             except Exception as e:          # a bad list or verdict module fails this part, not the batch
                 out[it.nodeid] = CaseResult('failed', f'{type(e).__name__}: {e}')
         return out
 
-    def run_part(self, fam, suite, case, variant, rundir: pathlib.Path) -> CaseResult:
+    def run_part(self, fam, suite, case, variant, rundir: pathlib.Path, place=None) -> CaseResult:
+        """One part. Its boot's settings come from the variant (engine.fp), the placement (a hidden feature) and the
+        suite (check_reuse), never from this process's environment."""
         ex = suite.extra
         k = int(case.removeprefix('part-'))
         cap = float(ex.get('cap', 3600))
         vcpus = int(variant.get('machine.vcpus', 4))
         expected, flaky = dict(ex.get('expected', {})), dict(ex.get('flaky', {}))
         without = {f: dict(d) for f, d in ex.get('expected_without', {}).items()}
-        off = os.environ.get('NATEMU_FEXC_FEATURE_OFF', '').split(',')      # hidden (a host.afp = false variant)
+        settings = place.natemu_settings() if place else {}
+        off = settings.get('debug.translation.hide_features', [])            # hidden (a host.afp = false variant)
         have = {f: v and f not in off for f, v in host.detect().features.items()}
-        fp = variant.get('engine.fp') or os.environ.get('NATEMU_FP') or 'fast'   # an engine.fp variant sets NATEMU_FP
+        fp = variant.get('engine.fp') or 'fast'
         accurate = fp == 'accurate'
         mode = {'afp': bool(have.get('afp')), 'fp': fp}
-        env = {'NATEMU_FP': fp} if variant.get('engine.fp') else {}
-        if ex.get('check_reuse'): env['NATEMU_CHECK_REUSE'] = '1'
-        boot_env = {'env': env} if env else {}
+        if variant.get('engine.fp'): settings['engine.fp'] = fp
+        if ex.get('check_reuse'): settings['debug.translation.check_reuse'] = True
+        boot_env = {'settings': settings} if settings else {}
         for f, d in without.items():
             if f in have and not have[f]:
                 expected.update({t: why for t, why in d.items() if not (f == 'afp' and accurate) or kept_in_accurate(why)})

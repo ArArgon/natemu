@@ -107,8 +107,7 @@ def build_units(items, config, pool) -> tuple[list[Unit], list[tuple[CaseItem, s
                 refused += [(it, 'not-runnable', f'needs {req.cores} cores; this machine has {pool.cfg.p_cores} '
                                                  f'performance and {pool.cfg.e_cores} efficiency cores') for it in chunk]
                 continue
-            env = dict(g[0].place.env)
-            if s.kind != 'bench': env.update(NO_RAW_CACHES)
+            env = {} if s.kind == 'bench' else dict(NO_RAW_CACHES)   # placement settings reach natemu through its harness
             h = chunk[0].harness                            # a case may set its own timeout (runner cases: `timeout = N`)
             own = [h.case_timeout(it.fam, it.suite, it.case) for it in chunk] if hasattr(h, 'case_timeout') else []
             timeout = max([float(x) for x in own if x] or [float(s.params.get('timeout', 3600))])

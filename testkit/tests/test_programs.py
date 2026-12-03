@@ -77,3 +77,51 @@ def test_rules_exclude_tagged_fast_no_afp():
     assert fam.rules('i8', tagged, vs[fast_on], {'afp': 'real'}) is None
     untagged = next(n for n in ('i8-addr-00', 'i8-addr-01', 'i8-addr-02') if n not in tags)
     assert fam.rules('i8', untagged, vs[fast_off], {'afp': 'real'}) is None
+
+
+def _host(tmp_path):
+    """A stand-in natemu-host: records its argv, reports nothing it ran."""
+    import sys
+    h = tmp_path / 'natemu-host'
+    h.write_text(f'#!{sys.executable}\nimport json, pathlib, sys\n'
+                 'pathlib.Path(sys.argv[0] + ".argv").write_text(json.dumps(sys.argv[1:]))\nsys.exit(3)\n')
+    h.chmod(0o755)
+    return types.SimpleNamespace(host=h, runtime=tmp_path / 'rt', key='k', entry=tmp_path)
+
+
+def test_programs_passes_the_framework_cache(tmp_path, monkeypatch):
+    """run-program gets the framework's compile cache and the FP mode as natemu-host --set words, before its runtime."""
+    import run_slice1_vm as v1
+    n = _host(tmp_path)
+    monkeypatch.setattr(v1, 'description', lambda p: 'program')
+    monkeypatch.setattr(programs.artifacts, 'compile_cache', lambda n: tmp_path / 'cc')
+    vm = programs.Programs._run_natemu(n, tmp_path / 'fexc', {'name': 'p'}, programs.Programs.sets(n, 'accurate'),
+                                       tmp_path / 'w', None)
+    assert vm.startswith('natemu-host exit 3')
+    argv = json.loads((tmp_path / 'natemu-host.argv').read_text())
+    assert argv[:6] == ['--set', f'engine.compile_cache={tmp_path / "cc"}', '--set', 'engine.fp=accurate',
+                        str(tmp_path / 'rt'), 'run-program']
+
+
+def test_hidden_feature_reaches_run_program(tmp_path, monkeypatch):
+    """A host.afp = false variant on a Mac with AFP: every run-program of the batch hides AFP (the placement's setting),
+    or the variant would pass while running with AFP."""
+    from testkit import family, lock
+    p = {'name': 'p1'}
+    monkeypatch.setattr(programs, 'build_input', lambda fam, name: (tmp_path, [p]))
+    monkeypatch.setattr(programs, 'corpus_hash', lambda ps: 'h')
+    monkeypatch.setattr(lock, 'read', lambda fam: {'suite': {'s': {'input': 'h', 'cases': {'p1': 'want'}}}})
+    n = _host(tmp_path)
+    monkeypatch.setattr(programs.artifacts, 'natemu', lambda: n)
+    monkeypatch.setattr(programs.artifacts, 'fexc', lambda: tmp_path / 'fexc')
+    monkeypatch.setattr(programs.artifacts, 'compile_cache', lambda n: tmp_path / 'cc')
+    seen = []
+    monkeypatch.setattr(programs.Programs, '_run_natemu', staticmethod(lambda n, fexc, p, sets, work, mb: (seen.append(sets), 'x')[1]))
+    suite = types.SimpleNamespace(name='s', input='i', judge=None)
+    place = family.Placement(True, (('debug.translation.hide_features', ('afp',)),), (('afp', 'hidden'),))
+    it = types.SimpleNamespace(fam=None, suite=suite, case='p1', nodeid='p1', place=place,
+                               variant=family.Variant((('engine.fp', 'fast'), ('host.afp', False))))
+    res = programs.HARNESS.run([it], types.SimpleNamespace(getoption=lambda o: o == 'fresh'))
+    assert res['p1'].outcome == 'failed'
+    assert seen == [['--set', f'engine.compile_cache={tmp_path / "cc"}', '--set', 'engine.fp=fast',
+                     '--set', 'debug.translation.hide_features=afp']]

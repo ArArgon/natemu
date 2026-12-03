@@ -152,7 +152,7 @@ launch = { boot = { kernel = { image = "{raw}/vmlinuz" } }, machine = { vcpus = 
     monkeypatch.setenv('TESTKIT_KEEP_OUTPUTS', '1')
     (tmp_path / 'run').mkdir()
     v = family.expand(s)[0]
-    place = NS(runnable=True, met=(), settings=(('debug.translation.hide_features', ['afp']),))
+    place = family.Placement(True, (('debug.translation.hide_features', ('afp',)),))
     it = NS(fam=fam, suite=s, case='c', variant=v, place=place, nodeid='c')
     res = runner.HARNESS.run([it], NS(getoption=lambda *a: False))
     assert res['c'].outcome == 'passed', res['c'].message

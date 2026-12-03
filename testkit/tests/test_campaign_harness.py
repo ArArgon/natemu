@@ -62,8 +62,8 @@ class FakeBoot:
         self.by_part = {k: list(v) if isinstance(v, list) else [v] for k, v in by_part.items()}
         self.calls = []
 
-    def __call__(self, image, suite, part, vcpus, work, cap, env=None):
-        self.calls.append(dict(image=image, suite=suite, part=part, vcpus=vcpus, work=work, cap=cap, env=env))
+    def __call__(self, image, suite, part, vcpus, work, cap, settings=None):
+        self.calls.append(dict(image=image, suite=suite, part=part, vcpus=vcpus, work=work, cap=cap, settings=settings))
         work.mkdir(parents=True, exist_ok=True)
         q = self.by_part[part]
         text = q.pop(0) if len(q) > 1 else q[0]
@@ -81,8 +81,8 @@ def setup(tmp_path, monkeypatch):
         monkeypatch.setattr(campaign, 'boot', fake)
         variant = family.expand(suite)[0]
 
-        def run(case):
-            return campaign.HARNESS.run_part(fam, suite, case, variant, tmp_path / 'run')
+        def run(case, v=None, place=None):
+            return campaign.HARNESS.run_part(fam, suite, case, v or variant, tmp_path / 'run', place)
         return run, fake, img
     return make
 
@@ -328,19 +328,18 @@ def test_expected_without_a_feature_must_pass_on_a_host_with_it(setup, monkeypat
 
 def test_expected_without_afp_does_not_apply_in_accurate_mode(setup, monkeypatch):
     monkeypatch.setenv('NATEMU_TEST_HOST_FEATURES', 'afp=0')
-    monkeypatch.setenv('NATEMU_FP', 'accurate')
     run, _, _ = setup(OSSL_LIST, {'0/2': serial('0/2', *BAD_A)}, extra=WITHOUT_AFP)
-    res = run('part-0')
+    res = run('part-0', family.Variant((('engine.fp', 'accurate'),)))
     assert res.outcome == 'failed' and subs(res)['default:test_a'] == ('failed', None)
 
 
 def test_expected_without_afp_applies_with_afp_hidden(setup, monkeypatch):
-    """A host.afp = false variant on a Mac with AFP hides it (NATEMU_FEXC_FEATURE_OFF=afp, tests/features.toml): its
+    """A host.afp = false variant on a Mac with AFP hides it (debug.translation.hide_features, tests/features.toml): its
     expected_without.afp entries apply as on a Mac without it."""
     monkeypatch.setenv('NATEMU_TEST_HOST_FEATURES', 'afp=1')
-    monkeypatch.setenv('NATEMU_FEXC_FEATURE_OFF', 'afp')
     run, _, _ = setup(OSSL_LIST, {'0/2': serial('0/2', *BAD_A)}, extra=WITHOUT_AFP)
-    assert subs(run('part-0'))['default:test_a'] == ('skipped', 'expected-fail')
+    assert subs(run('part-0', place=family.Placement(True, (('debug.translation.hide_features', ('afp',)),))))['default:test_a'] == ('skipped', 'expected-fail')
+    assert subs(run('part-0'))['default:test_a'] == ('failed', None)             # not hidden: it must pass
 
 
 def test_expected_without_an_unknown_feature_fails_and_is_not_applied(setup, monkeypatch):
@@ -411,33 +410,43 @@ def test_a_part_claims_one_core_per_vcpu_up_to_the_suites():
     assert campaign.HARNESS.case_needs(fam, pub, 'part-0').cores == 4             # no variant: the suite's claim
 
 
-def test_boot_runs_natemu_with_boot_py_command_line(tmp_path, monkeypatch):
-    """boot() itself: the stub's argv, a private serial file, stopped after CT-END."""
-    import types
+STUB = r"""#!{python}
+import pathlib, sys, time, tomllib
+cfg = pathlib.Path(sys.argv[sys.argv.index('--config') + 1])
+t = tomllib.loads(cfg.read_text())
+pathlib.Path(t['serial']['output']).write_text({text!r})
+(cfg.parent / 'argv').write_text(' '.join(sys.argv[1:]))
+time.sleep({sleep})
+"""
+
+
+def _stub(tmp_path, monkeypatch, text, sleep=0):
+    import sys, types
     stub = tmp_path / 'natemu'
-    stub.write_text('#!/bin/sh\n'
-                    'all="$0 $*"\n'
-                    'while [ $# -gt 0 ]; do case $1 in --serial) s=$2;; esac; shift; done\n'
-                    'printf "CT-BEGIN suite=torture part=0/1 cpus=4 kernel=x\\nCT-END suite=torture part=0/1 rc=0 guest_s=1\\n" > "$s"\n'
-                    'echo "$all" > "$(dirname "$s")/argv"\n'
-                    'sleep 60\n')                                   # powers off late: boot() stops it after CT-END
-    stub.chmod(0o755)
-    n = types.SimpleNamespace(stub=stub, runtime=tmp_path / 'runtime')
-    monkeypatch.setattr(campaign.artifacts, 'natemu', lambda: n)
+    stub.write_text(STUB.format(python=sys.executable, text=text, sleep=sleep)); stub.chmod(0o755)
+    monkeypatch.setattr(campaign.artifacts, 'natemu', lambda: types.SimpleNamespace(stub=stub, runtime=tmp_path / 'runtime'))
     monkeypatch.setattr(campaign.artifacts, 'fexc', lambda: tmp_path / 'fexc')
-    monkeypatch.setattr(campaign.resources, 'fetch', lambda name: tmp_path / f'{name}')
+    monkeypatch.setattr(campaign.resources, 'fetch', lambda name: tmp_path / name)
+
+
+def test_boot_runs_natemu_from_its_launch_file(tmp_path, monkeypatch):
+    """boot() itself: natemu started with --config only, its launch the campaign's boot, a private serial file, stopped
+    after CT-END."""
+    import time, tomllib
+    _stub(tmp_path, monkeypatch, 'CT-BEGIN suite=torture part=0/1 cpus=4 kernel=x\nCT-END suite=torture part=0/1 rc=0 guest_s=1\n',
+          sleep=60)                                               # powers off late: boot() stops it after CT-END
     monkeypatch.setattr(campaign, 'AFTER_END', 0.5)
     work = tmp_path / 'w'
-    import time
     t0 = time.monotonic()
-    r = campaign.boot(tmp_path / 'torture.cpio.zst', 'torture', '0/1', 4, work, 30)
+    r = campaign.boot(tmp_path / 'torture.cpio.zst', 'torture', '0/1', 4, work, 30, settings={'engine.fp': 'accurate'})
     assert time.monotonic() - t0 < 15
     assert r.reached and 'CT-END' in r.serial and 'after CT-END' in r.note
-    argv = (work / 'argv').read_text().split()
-    assert argv[1:] == ['--runtime', str(tmp_path / 'runtime'), '--fexc', str(tmp_path / 'fexc'),
-                        '--kernel', str(tmp_path / 'debian-netboot-linux'), '--initrd', str(tmp_path / 'torture.cpio.zst'),
-                        '--cmdline', 'console=ttyS0', 'mitigations=off', 'nokaslr', 'ct=torture', 'part=0/1',
-                        '--vcpus', '4', '--serial', str(work / 'serial.txt')]
+    assert (work / 'argv').read_text().split() == ['--config', str(work / 'launch.toml')]
+    assert tomllib.loads((work / 'launch.toml').read_text()) == {
+        'machine': {'vcpus': 4}, 'serial': {'output': str(work / 'serial.txt')},
+        'engine': {'runtime': str(tmp_path / 'runtime'), 'fexc': str(tmp_path / 'fexc'), 'compile_cache': 'off', 'fp': 'accurate'},
+        'boot': {'kernel': {'image': str(tmp_path / 'debian-netboot-linux'), 'initrd': str(tmp_path / 'torture.cpio.zst'),
+                            'cmdline': 'console=ttyS0 mitigations=off nokaslr ct=torture part=0/1'}}}
 
 
 # --- the verdicts, one per campaign, on lines in the scripts' formats ---
@@ -597,7 +606,6 @@ def test_answers_naming_no_test_of_the_image_are_stale(setup, tmp_path):
 
 def test_engine_fp_variant_boots_with_natemu_fp_and_tells_the_verdict(tmp_path, monkeypatch):
     monkeypatch.setenv('NATEMU_TEST_HOST_FEATURES', 'afp=1')
-    monkeypatch.setenv('NATEMU_FEXC_FEATURE_OFF', 'afp')
     fam, suite = make_family(tmp_path)
     img = make_image(tmp_path, suite.name, OSSL_LIST)
     monkeypatch.setattr(campaign, 'image', lambda name: img)
@@ -606,21 +614,47 @@ def test_engine_fp_variant_boots_with_natemu_fp_and_tells_the_verdict(tmp_path, 
     seen = []
     monkeypatch.setattr(campaign, '_verdict', lambda *a: lambda name, f, extra, mode: (seen.append(mode), ('passed', ''))[1])
     variant = family.Variant((('engine.fp', 'accurate'), ('machine.vcpus', 4)))
-    campaign.HARNESS.run_part(fam, suite, 'part-0', variant, tmp_path / 'run')
-    assert fake.calls[0]['env'] == {'NATEMU_FP': 'accurate'} and seen[0] == {'afp': False, 'fp': 'accurate'}
+    campaign.HARNESS.run_part(fam, suite, 'part-0', variant, tmp_path / 'run', family.Placement(True, (('debug.translation.hide_features', ('afp',)),)))
+    assert fake.calls[0]['settings'] == {'debug.translation.hide_features': ['afp'], 'engine.fp': 'accurate'}
+    assert seen[0] == {'afp': False, 'fp': 'accurate'}
+
+
+def test_campaign_part_hides_afp_through_set(tmp_path, monkeypatch):
+    """A host.afp = false part on a Mac with AFP: the hiding reaches natemu (its launch file), whatever this process's
+    environment holds; check_reuse = true becomes debug.translation.check_reuse."""
+    import types
+    monkeypatch.setenv('NATEMU_TEST_HOST_FEATURES', 'afp=1')
+    monkeypatch.delenv('NATEMU_FEXC_FEATURE_OFF', raising=False)
+    fam, suite = make_family(tmp_path, extra='check_reuse = true\n')
+    img = make_image(tmp_path, suite.name, OSSL_LIST)
+    monkeypatch.setattr(campaign, 'image', lambda name: img)
+    monkeypatch.setattr(campaign.artifacts, 'natemu', lambda: types.SimpleNamespace(stub=tmp_path / 'natemu', runtime=tmp_path / 'rt'))
+    monkeypatch.setattr(campaign.artifacts, 'fexc', lambda: tmp_path / 'fexc')
+    monkeypatch.setattr(campaign.resources, 'fetch', lambda name: tmp_path / name)
+    launches = []
+
+    class Fake:
+        def __init__(self, binary, lf, work):
+            self.binary = binary; launches.append(lf.table)
+        def start(self):
+            raise RuntimeError('booted')
+    monkeypatch.setattr(campaign, 'Natemu', Fake)
+    with pytest.raises(RuntimeError, match='booted'):
+        campaign.HARNESS.run_part(fam, suite, 'part-0', family.expand(suite)[0], tmp_path / 'run', family.Placement(True, (('debug.translation.hide_features', ('afp',)),)))
+    assert launches[0]['debug'] == {'translation': {'hide_features': ['afp'], 'check_reuse': True}}
+    assert launches[0]['engine']['compile_cache'] == 'off'
 
 
 def test_expected_without_afp_kept_in_accurate_mode_by_its_deviation(setup, monkeypatch):
     """In accurate mode with AFP hidden, an expected_without.afp entry applies only when its reason names a deviation
     accurate mode keeps (x87-band-ue-flag); a band-ue-flag one must pass."""
     monkeypatch.setenv('NATEMU_TEST_HOST_FEATURES', 'afp=0')
-    monkeypatch.setenv('NATEMU_FP', 'accurate')
     extra = '''
         expected_without.afp = { "default:test_a" = "x87-band-ue-flag: x87 (docs/x.md)", "generic:test_a" = "band-ue-flag: sse (docs/x.md)" }
         '''
     run, _, _ = setup(OSSL_LIST, {'0/2': serial('0/2', 'CT-RESULT openssl default:test_a rc=1 ok=2 notok=1',
                                                 'CT-RESULT openssl generic:test_a rc=1 ok=2 notok=1')}, extra=extra)
-    s = subs(run('part-0'))
+    s = subs(run('part-0', family.Variant((('engine.fp', 'accurate'),))))
     assert s['default:test_a'] == ('skipped', 'expected-fail') and s['generic:test_a'] == ('failed', None)
 
 
@@ -1131,7 +1165,8 @@ def test_a_bad_list_fails_only_its_part(tmp_path, monkeypatch):
     monkeypatch.setattr(campaign, 'image', lambda name: img)
     from testkit import runloop
     monkeypatch.setattr(runloop, 'run_dir', lambda config: tmp_path / 'run')
-    it = types.SimpleNamespace(nodeid='n0', fam=fam, suite=suite, case='part-0', variant=family.expand(suite)[0])
+    it = types.SimpleNamespace(nodeid='n0', fam=fam, suite=suite, case='part-0', variant=family.expand(suite)[0],
+                                place=family.Placement(True))
     r = campaign.HARNESS.run([it], None)['n0']
     assert r.outcome == 'failed' and 'not "PART TEST"' in r.message
 
@@ -1519,22 +1554,15 @@ def test_boot_file_naming_a_missing_kernel_fails_the_part(setup):
 
 
 def test_boot_uses_the_parts_kernel_and_words(tmp_path, monkeypatch):
-    """boot() with a part's kernel and words: --kernel is that file, the words end the command line."""
-    import types
-    stub = tmp_path / 'natemu'
-    stub.write_text('#!/bin/sh\nall="$0 $*"\nwhile [ $# -gt 0 ]; do case $1 in --serial) s=$2;; esac; shift; done\n'
-                    'printf "CT-END suite=public part=3/1 rc=0 guest_s=1\\n" > "$s"\necho "$all" > "$(dirname "$s")/argv"\n')
-    stub.chmod(0o755)
-    monkeypatch.setattr(campaign.artifacts, 'natemu', lambda: types.SimpleNamespace(stub=stub, runtime=tmp_path / 'rt'))
-    monkeypatch.setattr(campaign.artifacts, 'fexc', lambda: tmp_path / 'fexc')
-    monkeypatch.setattr(campaign.resources, 'fetch', lambda name: tmp_path / name)
+    """boot() with a part's kernel and words: the launch's kernel is that file, the words end the command line."""
+    import tomllib
+    _stub(tmp_path, monkeypatch, 'CT-END suite=public part=3/1 rc=0 guest_s=1\n')
     work = tmp_path / 'w'
     campaign.boot(tmp_path / 'public.cpio.zst', 'public', '3/1', 1, work, 30, kernel=tmp_path / 'public-kernel',
                   args=('pubcap=300',))
-    argv = (work / 'argv').read_text().split()
-    assert argv[argv.index('--kernel') + 1] == str(tmp_path / 'public-kernel')
-    assert argv[argv.index('--cmdline') + 1:argv.index('--vcpus')] == ['console=ttyS0', 'mitigations=off', 'nokaslr',
-                                                                       'ct=public', 'part=3/1', 'pubcap=300']
+    k = tomllib.loads((work / 'launch.toml').read_text())['boot']['kernel']
+    assert k['image'] == str(tmp_path / 'public-kernel')
+    assert k['cmdline'] == 'console=ttyS0 mitigations=off nokaslr ct=public part=3/1 pubcap=300'
 
 
 def test_public_rows_list_boot_and_suite_agree(tmp_path):

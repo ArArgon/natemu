@@ -207,7 +207,8 @@ end of a run, and recorded durations are kept in performance-core time.
 
 Each combination of matrix values is its own test, named like `i8-forms-000[afp=False,fp=fast]`. `engine.*` and
 `machine.*` keys are natemu settings; `host.<feature>` keys are requirements on the Mac (features are listed in
-`tests/features.toml`). A machine with a feature also runs the variants that need it absent by hiding it.
+`tests/features.toml`). A machine with a feature also runs the variants that need it absent by hiding it: the feature's
+`hide` settings reach every natemu the variant starts ([A case's launch](#a-cases-launch)).
 
 Where x86 leaves a result to the processor, a locked answer would pin one processor's choice. A programs suite with
 `judge = "approx"` judges RCPPS, RCPSS, RSQRTPS and RSQRTSS by the Intel SDM's rules instead
@@ -675,7 +676,7 @@ recorded `fp=*` and judged by failing alone; the family's test lists the only on
 what it records as unverified, and `--gate` refuses to start with `TESTKIT_SEED_FAILURES` or `TESTKIT_SEED_ANSWERS`
 set. Its `expected_without.afp` entries name their deviation (`tests/lib/fp_deviations.py`); in accurate mode only
 those whose deviation that mode keeps (`x87-band-ue-flag`) still apply. `torture32` and `libm32` boot with natemu's
-reuse check on (`check_reuse = true` on the suite: `NATEMU_CHECK_REUSE=1`), so a translated block reused wrongly stops
+reuse check on (`check_reuse = true` on the suite: `debug.translation.check_reuse`), so a translated block reused wrongly stops
 the boot and its tests go missing. Their recipes share `tools/correctness/i386.sh` (gcc's
 32-bit multilib in the sysroot, Debian's i386 packages through a third private apt), which the `x86st` recipe also uses
 for the kernel selftests' `*_32` programs. The answers are files in the repo: each `i386` test's whole output in

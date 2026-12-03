@@ -209,7 +209,7 @@ class Bench:
 
     def launch_error(self, fam, suite, case, variant, place):
         base, keyspec, spec = self._spec(suite, case)
-        settings = dict(getattr(place, 'settings', ()))
+        settings = place.natemu_settings()
         why = launchfile.collection_error(suite, spec, variant, settings, NAMES, any('{launch}' in a for a in spec['argv']))
         if why or launchfile.case_launch(suite, spec, settings) is None: return why
         for rev in (spec.get('baseline'), os.environ.get(AT_ENV)):

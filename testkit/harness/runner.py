@@ -98,7 +98,7 @@ NAMES = frozenset({'fexc', 'out', 'natemu_entry', 'natemu_host', 'natemu_stub', 
 
 def placement_settings(it) -> dict:
     """The settings the item's placement gives natemu (a hidden host feature), as dotted keys."""
-    return dict(getattr(getattr(it, 'place', None), 'settings', ()))
+    return it.place.natemu_settings() if getattr(it, 'place', None) else {}
 
 
 def _state_root() -> pathlib.Path:
@@ -195,7 +195,7 @@ class Runner:
 
     def launch_error(self, fam, suite, case, variant, place):
         spec = self._spec(suite, case)
-        return launchfile.collection_error(suite, spec, variant, dict(getattr(place, 'settings', ())), NAMES,
+        return launchfile.collection_error(suite, spec, variant, place.natemu_settings(), NAMES,
                                            any('{launch}' in a for a in spec['argv']))
 
     def requirements(self, fam, suite, variant):
