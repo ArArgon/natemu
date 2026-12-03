@@ -2194,7 +2194,7 @@ def arena_full(a):
     that one of the runs finds the arena full at that refill with more live items than it holds (the failed
     compaction: every table cleared, `l1_arena_resets`); without the fix, that run halts."""
     a.out.mkdir(parents=True, exist_ok=True)
-    host = a.host or vm.build()[0]
+    host = a.host or program_harness.release_build()[0]
     runtime = link_check_runtime(a)
     d = P.SYS_D(0)
     page = d + F1
@@ -2250,7 +2250,7 @@ def pcid_study_checks(a):
     """Verify `pcid_study` first-use vs genuine CR3 refill vs INVLPG/slot-reuse exclusion."""
     a.out.mkdir(parents=True, exist_ok=True)
     if not a.host:
-        a.host, _ = vm.build()
+        a.host, _ = program_harness.release_build()
     rt = pcid_runtime(a)
     outcomes = []
     cr3_invlpg = program('cr3-switch', 1, 1)
@@ -2872,7 +2872,7 @@ def main():
     if a.arena_full:
         return arena_full(a)
     a.out.mkdir(parents=True, exist_ok=True)
-    if not (a.host and a.runtime): a.host, a.runtime = vm.build()
+    if not (a.host and a.runtime): a.host, a.runtime = program_harness.release_build()
     import k1_expected   # (the expected states: written from the programs, tests/system/k1_expected.py)
     report, failures = [], []
     listed = [x for x in bodies(a.k) if x not in L1_VARIANTS]

@@ -2534,7 +2534,7 @@ def main():
     a = ap.parse_args()
     if a.mode == 'sharedpt' and '--cpus' not in sys.argv: a.cpus = [2, 4]
     a.out.mkdir(parents=True, exist_ok=True)
-    host, runtime = vm.build()
+    host, runtime = program_harness.release_build()
     if a.mode == 'contain':
         global CODE_SHAPE
         CODE_SHAPE = []   # containment holds with object validation alone (the host's default)

@@ -24,6 +24,7 @@ Expected (SDM Vol.2 per instruction; Vol.3 Table 12-1 and 6.15):
   - MASKMOVQ completes with TOP zero and all tags valid (focused byte-mask/fault tests: run_maskmovq.py).
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import program_harness  # noqa: E402
 import argparse, json, pathlib, sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools')); sys.path.insert(0, str(ROOT / 'tools/reference'))
@@ -186,7 +187,7 @@ def main():
     ap.add_argument('--launch', type=pathlib.Path, required=True, help='the launch file (the framework renders it from the case\'s family.toml)')
     ap.add_argument('--max-block', type=int); ap.add_argument('--no-build', action='store_true'); ap.add_argument('--only')
     a = ap.parse_args()
-    host, runtime = (ROOT / 'target/release/natemu-host', ROOT / 'target/aarch64-unknown-none/release/natemu-runtime') if a.no_build else vm1.build()
+    host, runtime = (ROOT / 'target/release/natemu-host', ROOT / 'target/aarch64-unknown-none/release/natemu-runtime') if a.no_build else program_harness.release_build()
     seen = {}
     run0 = i8.run
     def run(a_, h, r, c, lines, tag):   # keep each run's state: the x87/MMX comparison below

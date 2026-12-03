@@ -29,6 +29,7 @@ in the run cut before the instruction (nothing committed: a crossing store wrote
 `hlt`.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import program_harness  # noqa: E402
 import argparse, json, pathlib, subprocess, sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools')); sys.path.insert(0, str(ROOT / 'tools/reference'))
@@ -245,7 +246,7 @@ def run(a, host, runtime, c, lines, tag):
     offsets = [0] + [labels[f'l{i}'] for i in range(len(lines) - 1)]
     work = a.out / 'work' / tag; work.mkdir(parents=True, exist_ok=True)
     (work / 'program.txt').write_text(description(c, code))
-    r = subprocess.run([*vm1.host_words(host, a.launch, runtime), 'run-program', a.fexc, work / 'program.txt', work] + ([str(a.max_block)] if a.max_block else []) +
+    r = subprocess.run(program_harness.command(host, runtime, a.fexc, work / 'program.txt', work, a.launch) + ([str(a.max_block)] if a.max_block else []) +
                        vm1.CODE_SHAPE, capture_output=True, text=True)
     if r.returncode: return None, offsets, r.stderr.strip()[-300:]
     return json.loads(r.stdout), offsets, None
@@ -353,7 +354,7 @@ def main():
     a = ap.parse_args()
     if a.self_check: return self_check()
     if not (a.fexc and a.out and a.launch): ap.error('--fexc, --out and --launch are required')
-    host, runtime = (ROOT / 'target/release/natemu-host', ROOT / 'target/aarch64-unknown-none/release/natemu-runtime') if a.no_build else vm1.build()
+    host, runtime = (ROOT / 'target/release/natemu-host', ROOT / 'target/aarch64-unknown-none/release/natemu-runtime') if a.no_build else program_harness.release_build()
     results, counts = [], dev.Counts()
     for c in cases():
         if a.only and a.only not in c['name']: continue

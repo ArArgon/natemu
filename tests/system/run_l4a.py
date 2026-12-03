@@ -245,7 +245,7 @@ def main():
     ap.add_argument('--stress-rounds', type=int, default=300)
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
-    a.host, a.runtime = vm.build()
+    a.host, a.runtime = program_harness.release_build()
     report, failures = {}, []
     for mode, fn in (('qemu', cmd_qemu), ('xapic', cmd_xapic), ('stress', cmd_stress), ('halt', cmd_halt), ('lint1', cmd_lint1)):
         if mode in a.only:

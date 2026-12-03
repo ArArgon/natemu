@@ -31,6 +31,7 @@ values (k1_expected, the QEMU-decided states), at block sizes default and 1 and 
 
 Run by tools/natemu-test (tests/system/family.toml), which holds the VM lock; exit 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import program_harness  # noqa: E402
 import testkit.results as tkr  # noqa: E402
 from testkit.launch import sets as launch_sets  # noqa: E402
 from testkit.launchfile import LaunchFile  # noqa: E402
@@ -905,7 +906,7 @@ def main():
     for mode in a.modes.split(','):
         if mode in direct:
             if built is None:
-                built = vm.build()
+                built = program_harness.release_build()
             bad = direct[mode](a, *built)
         else:
             bad = run_k1_mode(a, mode)

@@ -3,7 +3,7 @@
 
     tests/lib/run_slice1_vm.py --fexc FEXC --out DIR [PROGRAMS.json EXPECTED.json]
 
-Builds and signs the release host and runtime, then for each program writes a description
+Builds and signs the release host and runtime (testkit.program_harness), then for each program writes a description
 (`natemu-host RUNTIME run-program`), runs it and compares the final state with the expected
 QEMU result through `ref.compare`. Defaults: fixtures/slice1/{programs,expected}.json. Nothing is
 keyed by program name. A program is "unsupported" when execution stops at a declared limit of the
@@ -20,6 +20,7 @@ when it matches, a failure when it does not, and a failure too when the result i
 program is judged as before. `--self-check` is the no-VM mutation check of that rule."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import testkit.results as tkr  # noqa: E402
+from testkit import program_harness  # noqa: E402
 import argparse, json, os, pathlib, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -37,14 +38,6 @@ def frame_alias_args():
     va = os.environ.get('NATEMU_TEST_GUEST_STATE_ALIAS')
     return ['--guest-state-alias', va] if va is not None else []
 
-def host_words(host, launch, runtime, settings=None):
-    """natemu-host's command up to its subcommand: the case's launch file (the script's `--launch`, rendered by the framework
-    from family.toml) and the settings this run decides itself (`--set`), then the runtime. Never a launch built from nothing
-    (docs/dev/testing.md, "A case's launch")."""
-    sys.path.insert(0, str(ROOT))
-    from testkit.launch import sets
-    return [host, '--config', launch, *sets(settings or {}), runtime]
-
 def at_hlt(out, rip):
     """The driver's report `out` ended at the `hlt` at `rip` with the state there: HLT is the resident's transaction since
     X2, #GP(0) at CPL 3 (delivered through the driver's logging IDT, the state banked at it), a park at CPL 0 that the
@@ -53,20 +46,6 @@ def at_hlt(out, rip):
     return ((out['stop'] == 'no_code' and r == rip)
             or (out['stop'] == 'guest_fault' and [int(x, 0) for x in out['fault']] == [13, 0, 0, rip] and r == rip)
             or (out['stop'] == 'resident' and out['reason'].startswith('halted') and r == rip + 1))
-
-def build():
-    """The release host (signed) and runtime. NATEMU_PREBUILT=1 (tools/natemu-test, which builds them once first): use them
-    as built. Every cargo build, even a no-op one, links target/release/natemu-host and the runtime afresh from deps/ (the
-    host unsigned until the codesign below), so a runner building while another starts them breaks that one
-    (`hv_vm_create: 0xfae94007`, HV_DENIED; the runtime missing)."""
-    target = pathlib.Path(os.environ.get('CARGO_TARGET_DIR', ROOT / 'target'))  # cargo's own output directory
-    host = target / 'release/natemu-host'
-    if os.environ.get('NATEMU_PREBUILT') == '1': return host, target / 'aarch64-unknown-none/release/natemu-runtime'
-    cargo = ['cargo', '+1.97.0', 'build', '--offline', '--locked', '--release']
-    subprocess.run(cargo + ['-p', 'natemu-host'], cwd=ROOT, check=True)
-    subprocess.run(cargo + ['-p', 'natemu-runtime', '--target', 'aarch64-unknown-none'], cwd=ROOT, check=True)
-    subprocess.run(['codesign', '--force', '--sign', '-', '--entitlements', ROOT / 'crates/host/entitlements.plist', host], check=True)
-    return host, target / 'aarch64-unknown-none/release/natemu-runtime'
 
 def description(p):
     lines = [f"rip {ref.num(p['rip']):#x}", f"rflags {ref.num(p['rflags']):#x}",
@@ -121,7 +100,8 @@ def run_program(host, runtime, launch, fexc, p, expected, work, max_block=None, 
     (work / 'program.txt').write_text(description(p))
     limit = [str(max_block)] if max_block else []
     limit += CODE_SHAPE
-    run = subprocess.run([*host_words(host, launch, runtime), 'run-program', fexc, work / 'program.txt', work] + frame_alias_args() + limit, capture_output=True, text=True)
+    run = subprocess.run(program_harness.command(host, runtime, fexc, work / 'program.txt', work, launch, extra=frame_alias_args() + limit),
+                         capture_output=True, text=True)
     entry = {'name': p['name'], 'returncode': run.returncode, 'stderr': run.stderr[-2000:]}
     if run.returncode == 0:
         vm = json.loads(run.stdout)
@@ -199,7 +179,7 @@ def main():
     if not (a.fexc and a.out and a.launch): ap.error('--fexc, --out and --launch are required')
     key = corpus_key(a.programs)
     tags = dev.corpus_deviations(key) if a.cpl is None else {}
-    host, runtime = build()
+    host, runtime = program_harness.release_build()
     expected = {r['name']: r for r in json.loads(a.expected.read_text())['results']}
     a.out.mkdir(parents=True, exist_ok=True)
     results, counts = [], {'match': 0, 'unsupported': 0, 'fail': 0, 'deviated': 0}

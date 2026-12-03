@@ -31,6 +31,7 @@ non-canonical address; the last of several FS/GS prefixes applies; FS/GS on an i
 (`segment_cases`); where the SDM leaves it open the expectation is the reference AMD machine's (probe lines).
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import program_harness  # noqa: E402
 import argparse, pathlib, struct, subprocess, sys, time
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools'))
@@ -549,7 +550,7 @@ def main():
     ap.add_argument('--only'); ap.add_argument('--no-qemu', action='store_true'); ap.add_argument('--no-build', action='store_true')
     ap.add_argument('--group', choices=('images', 'faults'))
     a = ap.parse_args()
-    host, runtime = (ROOT / 'target/release/natemu-host', ROOT / 'target/aarch64-unknown-none/release/natemu-runtime') if a.no_build else vm1.build()
+    host, runtime = (ROOT / 'target/release/natemu-host', ROOT / 'target/aarch64-unknown-none/release/natemu-runtime') if a.no_build else program_harness.release_build()
     results = []
     bad = (run_images(a, host, runtime, smp.build_stub(a.out / 'qemu-build'), results) if a.group != 'faults' else 0) + \
           (run_faults(a, host, runtime, results) if a.group != 'images' else 0)

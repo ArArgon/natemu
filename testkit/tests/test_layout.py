@@ -152,9 +152,7 @@ def flag_launches(path) -> list[int]:
 # Files that still start natemu or natemu-host with flags, each until its family's migration (plan
 # docs/superpowers/plans/2026-12-02-test-framework-cleanup.md, the task named): transient, it only shrinks and is empty at
 # C1. A false positive is fixed in the detector above, never listed here.
-ALLOWANCE = {
-    'tests/faults/run_slice2_probes.py': 'M10',
-}
+ALLOWANCE: dict[str, str] = {}
 LAYOUT_FIXTURES = pathlib.Path(__file__).parent / 'fixtures' / 'layout'
 
 

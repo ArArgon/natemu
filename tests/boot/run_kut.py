@@ -27,6 +27,7 @@ is natemu's debug-exit status and COM1's lines, judged by `judge` and equal in i
 per image's code) and DIR/kut.json (the images' provenance and code, the answers, the reference machine); exit 1 on a
 failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import program_harness  # noqa: E402
 import testkit.results as tkr  # noqa: E402
 import argparse, json, os, pathlib, re, shlex, struct, subprocess, sys, tempfile
 from testkit.launchfile import LaunchFile
@@ -165,8 +166,7 @@ def run_tcg(test, n, img: pathlib.Path, work: pathlib.Path) -> dict:
 
 def run_natemu(test, n, img: pathlib.Path, work: pathlib.Path, launch) -> dict:
     """One boot under natemu: the answer (`exit` the debug exit's status, QEMU's form: 1 for the test's status 0)."""
-    import run_slice1_vm as vm                  # tests/lib
-    host, runtime = vm.build()
+    host, runtime = program_harness.release_build()
     work.mkdir(parents=True, exist_ok=True)
     env, out = work / f'env-{n}', work / f'{test}-{n}.com1'
     env.write_text(environment(n)); out.unlink(missing_ok=True)

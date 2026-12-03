@@ -254,7 +254,7 @@ def main():
     ap.add_argument('--cases', type=lambda s: s.split(','), default=[], help='cases: only these names')
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
-    a.host, a.runtime = vm.build()
+    a.host, a.runtime = program_harness.release_build()
     report, failures = {}, []
     for mode, fn in (('qemu', cmd_qemu), ('halt', cmd_halt), ('stress', cmd_stress), ('cases', cmd_cases), ('modes', cmd_modes), ('clocks', cmd_clocks)):
         if mode in a.only:

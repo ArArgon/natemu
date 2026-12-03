@@ -20,6 +20,7 @@ the start (the instruction committed nothing), and a store committed no byte (th
 unchanged). A case without a fault reaches its `hlt` with the expected registers.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import program_harness  # noqa: E402
 import testkit.results as tkr  # noqa: E402
 import argparse, json, pathlib, subprocess, sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -179,7 +180,7 @@ def main():
     ap.add_argument('--launch', type=pathlib.Path, required=True, help='the launch file (the framework renders it from the case\'s family.toml)')
     ap.add_argument('--max-block', type=int); ap.add_argument('--no-build', action='store_true'); ap.add_argument('--only')
     a = ap.parse_args()
-    host, runtime = (ROOT / 'target/release/natemu-host', ROOT / 'target/aarch64-unknown-none/release/natemu-runtime') if a.no_build else vm1.build()
+    host, runtime = (ROOT / 'target/release/natemu-host', ROOT / 'target/aarch64-unknown-none/release/natemu-runtime') if a.no_build else program_harness.release_build()
     results, bad = [], 0
     for c in cases():
         if a.only and a.only not in c['name']: continue
@@ -187,7 +188,7 @@ def main():
         offsets = [0] + [labels[f'l{i}'] for i in range(len(c['lines']) - 1)]
         work = a.out / 'work' / c['name']; work.mkdir(parents=True, exist_ok=True)
         (work / 'program.txt').write_text(description(c, code))
-        run = subprocess.run([*vm1.host_words(host, a.launch, runtime), 'run-program', a.fexc, work / 'program.txt', work] + ([str(a.max_block)] if a.max_block else []) +
+        run = subprocess.run(program_harness.command(host, runtime, a.fexc, work / 'program.txt', work, a.launch) + ([str(a.max_block)] if a.max_block else []) +
                              vm1.CODE_SHAPE, capture_output=True, text=True)
         if run.returncode:
             problems = [f'driver: {run.stderr.strip()[-300:]}']

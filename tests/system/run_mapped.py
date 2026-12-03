@@ -48,6 +48,7 @@ Task 3, moving and disabling region 0 (the control page's `MOVE`), at 2 and 4 vC
 
 Writes DIR/mapped.json and results.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import program_harness  # noqa: E402
 import argparse, json, os, pathlib, sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -624,7 +625,7 @@ def main():
     ap.add_argument('--hooks-host', type=pathlib.Path); ap.add_argument('--hooks-runtime', type=pathlib.Path)
     ap.add_argument('--only', type=lambda s: s.split(','), default=list(CASES))
     a = ap.parse_args()
-    if not (a.host and a.runtime): a.host, a.runtime = vm.build()
+    if not (a.host and a.runtime): a.host, a.runtime = program_harness.release_build()
     a.out.mkdir(parents=True, exist_ok=True)
     report, failures = {'cases': []}, []
     for group in a.only:

@@ -3025,7 +3025,7 @@ def main():
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     if a.host and a.host.is_dir(): a.host = a.host / 'natemu-host'
-    if not (a.host and a.runtime): a.host, a.runtime = vm.build()
+    if not (a.host and a.runtime): a.host, a.runtime = program_harness.release_build()
     report, failures = {}, []
     if 'cost' in a.only: failures += cost(a, report)
     if 'rdrand' in a.only: failures += rdrand(a, report)

@@ -39,6 +39,7 @@ Negative controls (run unless `--no-negative`): each composite has a deliberatel
 `r1-timer`, a mutated QEMU expectation) that natemu must be flagged on; see NEGATIVE. Writes DIR/r1a.json; exit status 1
 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import program_harness  # noqa: E402
 import argparse, json, pathlib, sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -1292,7 +1293,7 @@ def main():
     ap.add_argument('--no-negative', dest='negative', action='store_false')
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
-    if not (a.host and a.runtime): a.host, a.runtime = vm.build()
+    if not (a.host and a.runtime): a.host, a.runtime = program_harness.release_build()
     report, failures = [], []
     if a.mode == 'r1a':
         for name in COMPOSITES:

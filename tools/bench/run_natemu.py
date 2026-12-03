@@ -15,6 +15,7 @@ import argparse, json, pathlib, statistics, subprocess, sys, time
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE)); sys.path.insert(0, str(HERE.parent)); sys.path.insert(0, str(HERE.parent / 'reference'))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E402 (tests/README.md: the test scripts)
+from testkit import program_harness  # noqa: E402
 import build_bench as bench, run_slice1_vm as vm, ref  # noqa: E402
 from run_qemu import host_state  # noqa: E402
 sys.path.insert(0, str(HERE.parents[1]))
@@ -34,7 +35,7 @@ def main():
     ap.add_argument('--bench')
     ap.add_argument('--max-block')
     a = ap.parse_args()
-    host, runtime = vm.build()
+    host, runtime = program_harness.release_build()
     a.out.mkdir(parents=True, exist_ok=True)
     model_exe = a.out / 'model'
     bench.build_model(model_exe)

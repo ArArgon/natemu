@@ -41,6 +41,7 @@
 
 Writes DIR/x4.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import program_harness  # noqa: E402
 import argparse, json, pathlib, statistics, sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools')); sys.path.insert(0, str(ROOT / 'tools/bench/smp'))
@@ -763,7 +764,7 @@ def main():
     ap.add_argument('--cpus', type=int, nargs='+', default=[2, 3, 4])
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
-    a.host, a.runtime = vm.build()
+    a.host, a.runtime = program_harness.release_build()
     report, failures = {}, []
     for mode, fn in (('units', cmd_units), ('adversarial', cmd_adversarial), ('trampoline', cmd_trampoline)):
         if mode in a.only:

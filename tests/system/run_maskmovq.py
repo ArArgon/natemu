@@ -77,7 +77,7 @@ def main():
     ap.add_argument('--host',type=pathlib.Path); ap.add_argument('--runtime',type=pathlib.Path)
     ap.add_argument('--max-block',type=int); ap.add_argument('--only'); ap.add_argument('--no-build',action='store_true')
     a=ap.parse_args(); a.out.mkdir(parents=True,exist_ok=True)
-    host,runtime=(ROOT/'target/release/natemu-host',ROOT/'target/aarch64-unknown-none/release/natemu-runtime') if a.no_build else vm1.build()
+    host,runtime=(ROOT/'target/release/natemu-host',ROOT/'target/aarch64-unknown-none/release/natemu-runtime') if a.no_build else program_harness.release_build()
     host,runtime=a.host or host,a.runtime or runtime
     seen={}
     def run(a,h,r,c,lines,tag):

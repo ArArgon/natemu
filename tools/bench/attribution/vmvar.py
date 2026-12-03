@@ -5,12 +5,13 @@ import json, pathlib, statistics, subprocess, sys, time
 S = pathlib.Path(__file__).resolve().parent; ROOT = S.parent.parent.parent
 sys.path.insert(0, str(ROOT / 'tools/bench')); sys.path.insert(0, str(ROOT / 'tools')); sys.path.insert(0, str(ROOT / 'tools/reference'))
 sys.path.insert(0, str(ROOT / 'tests' / 'lib')); import testenv  # noqa: E402 (tests/README.md: the test scripts)
+from testkit import program_harness  # noqa: E402
 import build_bench as bench, run_slice1_vm as vm, ref
 sys.path.insert(0, str(ROOT))
 from testkit.launch import sets
 fexc, out, reps, n = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
 specs = [tuple(int(x, 0) for x in s.split(':')) for s in sys.argv[5:]]
-host, runtime = vm.build()
+host, runtime = program_harness.release_build()
 MM = pathlib.Path(__import__('tempfile').gettempdir()) / 'natemu-attr-mm'
 subprocess.run(['cc', '-O2', '-o', str(MM), str(S / 'mm.c')], check=True)   # independent model of the loop's final registers
 b = [x for x in bench.load()['benchmarks'] if x['name'] == 'mem64'][0]

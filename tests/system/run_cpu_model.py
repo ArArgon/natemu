@@ -27,6 +27,7 @@ The verdict is the guest's oracle: r9 = 0 and r8 its number of checks. Checked:
 `--mutate` is the negative control (the family's `-mutated` entry): the program's first check expects a wrong value, and
 the control passes only when every check ran and that one alone failed. Writes DIR/cpu-model.json and DIR/results.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import program_harness  # noqa: E402
 import argparse, json
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -169,7 +170,7 @@ def main():
     a.out.mkdir(parents=True, exist_ok=True)
     a.slots, a.strict_counters = 8, False          # run_pcid.run_one's settings: its default slots, no counters here
     if not (a.host and a.runtime):
-        a.host, a.runtime = vm.build()
+        a.host, a.runtime = program_harness.release_build()
     report = [K.run_one(a, 'cpu-model', 1, block, r) for block in a.blocks for r in build(a.mutate)]
     failures = [f"{e['name']}: {p}" for e in report for p in e['problems']]
     if a.expect_fail:
