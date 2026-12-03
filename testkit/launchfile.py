@@ -122,8 +122,60 @@ def collection_error(suite, spec: dict, variant, settings: dict, names: set[str]
     return None
 
 
+def _plain(v):
+    if isinstance(v, dict): return {k: _plain(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)): return [_plain(x) for x in v]
+    return str(v) if isinstance(v, pathlib.PurePath) else v
+
+
 def write(table: dict, out: pathlib.Path) -> pathlib.Path:
+    """The table as TOML at `out` (paths written as text)."""
     out = pathlib.Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(tomli_w.dumps(table))
+    out.write_text(tomli_w.dumps(_plain(table)))
     return out
+
+
+class LaunchFile:
+    """A launch file a script edits before starting natemu: `set` run-time settings (dotted keys; `disk.<id>.<field>`
+    addresses the `[[disk]]` (or `[[nic]]`, `[[rng]]`, `[[console]]`) entry with that id), then `save` next to the
+    framework's file. A script never builds a launch from nothing."""
+    ARRAYS = ('disk', 'nic', 'rng', 'console')
+
+    def __init__(self, table: dict | None = None):
+        self.table = table if table is not None else {}
+
+    @classmethod
+    def load(cls, path) -> 'LaunchFile':
+        return cls(tomllib.loads(pathlib.Path(path).read_text()))
+
+    def _entry(self, kind: str, ident: str) -> dict:
+        for e in self.table.get(kind, []):
+            if e.get('id') == ident: return e
+        raise KeyError(f'the launch file has no [[{kind}]] with id = "{ident}"')
+
+    def get(self, key: str, default=None):
+        parts = key.split('.')
+        if parts[0] in self.ARRAYS and len(parts) > 2:
+            try: d = self._entry(parts[0], parts[1])
+            except KeyError: return default
+            parts = parts[2:]
+        else:
+            d = self.table
+        for p in parts:
+            if not isinstance(d, dict) or p not in d: return default
+            d = d[p]
+        return d
+
+    def set(self, key: str, value) -> 'LaunchFile':
+        parts = key.split('.')
+        if parts[0] in self.ARRAYS and len(parts) > 2:
+            d, parts = self._entry(parts[0], parts[1]), parts[2:]
+        else:
+            d = self.table
+        for p in parts[:-1]: d = d.setdefault(p, {})
+        d[parts[-1]] = value
+        return self
+
+    def save(self, path) -> pathlib.Path:
+        return write(self.table, path)

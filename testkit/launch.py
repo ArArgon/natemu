@@ -1,0 +1,130 @@
+"""The one place a test starts natemu or natemu-host (docs/dev/testing.md, "A case's launch").
+
+natemu reads every setting from its launch file and `--set KEY=VALUE`; it reads no environment variable. A script gets
+the framework's rendered launch as `--launch {launch}`, edits what it decides at run time and starts natemu:
+
+    lf = LaunchFile.load(a.launch).set('boot.kernel.cmdline', cmdline).set('disk.root.path', overlay)
+    with Natemu(n.stub, lf, out / 'boot-1') as vm:
+        m = vm.wait_for(r'login: ', timeout=300)
+        ...
+    status, reason, text = vm.exit_status, vm.stop_reason, vm.serial()
+
+natemu-host takes the same format: `[host, '--config', launch, *sets({...}), runtime, 'run-program', ...]`.
+"""
+import os
+import pathlib
+import re
+import signal
+import subprocess
+import time
+from typing import Sequence
+
+from testkit.launchfile import LaunchError, LaunchFile
+
+POLL = 0.1
+STOP_GRACE = 5.0            # seconds between SIGTERM and SIGKILL
+_STOP = re.compile(r'^natemu: ([A-Z]\w*(?:\(.*\))?)\s*$', re.M)
+
+
+def sets(settings: dict[str, object]) -> list[str]:
+    """`--set KEY=VALUE` words for natemu or natemu-host: booleans as true/false, lists comma-joined."""
+    def text(v):
+        if isinstance(v, bool): return 'true' if v else 'false'
+        if isinstance(v, (list, tuple)): return ','.join(text(x) for x in v)
+        return str(v)
+    return [w for k, v in settings.items() for w in ('--set', f'{k}={text(v)}')]
+
+
+def clean(raw: bytes | str) -> str:
+    """Serial text with its line endings cleaned (`\\r\\n` and stray `\\r` gone)."""
+    s = raw.decode(errors='replace') if isinstance(raw, bytes) else raw
+    return s.replace('\r\n', '\n').replace('\r', '')
+
+
+class Natemu:
+    """natemu started from a launch file, in its own process group: `binary --config WORKDIR/launch.toml [--set ...]`,
+    standard output and error in WORKDIR/stdout.log and stderr.log, COM1 in WORKDIR/serial.log unless the launch names
+    another file. `sets` are extra command-line words, as `sets()` gives them. Leaving the `with` block stops the group."""
+
+    def __init__(self, binary, launch: pathlib.Path | LaunchFile, workdir, sets: Sequence[str] = ()):
+        self.binary, self.workdir, self.sets = pathlib.Path(binary), pathlib.Path(workdir), list(sets)
+        self.launch = launch if isinstance(launch, LaunchFile) else LaunchFile.load(launch)
+        self.proc: subprocess.Popen | None = None
+
+    def start(self) -> 'Natemu':
+        if not self.launch.get('engine.compile_cache'):
+            raise LaunchError('the launch names no engine.compile_cache: every launch gets the framework\'s cache '
+                              '(the rendered {launch}) or "off"')
+        self.workdir.mkdir(parents=True, exist_ok=True)
+        if not self.launch.get('serial.output'): self.launch.set('serial.output', str(self.workdir / 'serial.log'))
+        path = self.launch.save(self.workdir / 'launch.toml')
+        with open(self.workdir / 'stdout.log', 'wb') as out, open(self.workdir / 'stderr.log', 'wb') as err:
+            self.proc = subprocess.Popen([str(self.binary), '--config', str(path), *self.sets], stdin=subprocess.DEVNULL,
+                                         stdout=out, stderr=err, start_new_session=True)
+        return self
+
+    def __enter__(self) -> 'Natemu':
+        return self.start() if self.proc is None else self
+
+    def __exit__(self, *exc) -> None:
+        self.stop()
+
+    # --- what it did ---
+
+    def serial(self) -> str:
+        f = pathlib.Path(self.launch.get('serial.output') or self.workdir / 'serial.log')
+        try: return clean(f.read_bytes())
+        except FileNotFoundError: return ''
+
+    def stderr(self) -> str:
+        try: return (self.workdir / 'stderr.log').read_text(errors='replace')
+        except FileNotFoundError: return ''
+
+    @property
+    def exit_status(self) -> int | None:
+        return None if self.proc is None else self.proc.poll()
+
+    @property
+    def stop_reason(self) -> str | None:
+        """natemu's last `natemu: <Stop>` line on standard error (`Power(1)`), or None."""
+        found = _STOP.findall(self.stderr())
+        return found[-1] if found else None
+
+    # --- waiting and stopping ---
+
+    def wait_for(self, pattern, timeout: float) -> re.Match | None:
+        """The first match of `pattern` in the serial output, or None at `timeout` seconds or when natemu ended first."""
+        rx = re.compile(pattern)
+        end = time.monotonic() + timeout
+        while True:
+            if m := rx.search(self.serial()): return m
+            if self.proc is None or self.proc.poll() is not None or time.monotonic() >= end:
+                return rx.search(self.serial())
+            time.sleep(POLL)
+
+    def send_signal_at(self, pattern, sig: int, timeout: float) -> bool:
+        """Send `sig` to natemu's group once `pattern` is in the serial output; False if it never was."""
+        if self.wait_for(pattern, timeout) is None: return False
+        self._signal(sig)
+        return True
+
+    def wait(self, timeout: float | None = None) -> int | None:
+        """natemu's exit status, or None when it still runs after `timeout` seconds."""
+        if self.proc is None: return None
+        try: return self.proc.wait(timeout)
+        except subprocess.TimeoutExpired: return None
+
+    def stop(self) -> int | None:
+        """SIGTERM to the group, then SIGKILL after STOP_GRACE seconds; returns the exit status."""
+        if self.proc is None: return None
+        if self.proc.poll() is None:
+            self._signal(signal.SIGTERM)
+            if self.wait(STOP_GRACE) is None:
+                self._signal(signal.SIGKILL)
+                self.proc.wait()
+        self._signal(signal.SIGKILL)            # whatever the group left behind
+        return self.proc.returncode
+
+    def _signal(self, sig: int) -> None:
+        try: os.killpg(self.proc.pid, sig)
+        except (ProcessLookupError, PermissionError): pass
