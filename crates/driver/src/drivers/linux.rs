@@ -2,24 +2,26 @@
 //! ([`natemu::linux::Boot`]): no hook, no fixture. This driver adds the load-only path, the dump, the clock trace, the
 //! saves and the JSON report.
 //!
-//!   natemu-host RUNTIME.elf boot-linux FEXC BZIMAGE [--initrd FILE] [--cmdline TEXT] [--ram BYTES] [--rsdp ADDR]
-//!       [--vcpus N] [--code-cache BYTES] [--load-only] [--dump FILE] [--stop-at ADDR] [--save ADDR LEN FILE] [--watchdog-ms MS] [--max-block N]
-//!       [--check-reuse] [--code-shape] [--speculation-barriers] [--serial FILE] [--serial-stdin] [--strict-unassigned]
-//!       [--no-mailbox] [--debug-exit] [--pvpanic] [--smbios] [--ps2] [--transport mmio|pci] [--pci-testdev]
-//!       [--firmware [--firmware-start reset|flat32]]
+//!   natemu-host RUNTIME.elf boot-linux --config LAUNCH [--set KEY=VALUE]... [--rsdp ADDR] [--code-cache BYTES]
+//!       [--load-only] [--dump FILE] [--stop-at ADDR] [--save ADDR LEN FILE] [--max-block N] [--code-shape]
+//!       [--strict-unassigned] [--lost-ticks SPEC] [--clock-trace FILE] [--debug-exit]
 //!
-//! `--check-reuse` (perf chunk 4, debug): every translation reused at another RIP than its own is compiled there too and the
-//! two must be equal (`Compiler::check_reuse`). `--code-shape` (debug, off by default): admission's code-shape check on every
-//! object, as the program driver's option (which also turns on `--check-reuse`; here they are separate).
+//! The machine is natemu's launch format (`natemu_launch::config`; [`LINUX_USES`] the keys read, the others listed once
+//! on stderr): the image `boot.kernel.image` (with `boot.kernel.initrd` and `boot.kernel.cmdline`) or, the firmware boot
+//! mode, `boot.firmware.image` (`boot.firmware.start`); fexc `engine.fexc`; RAM, processors, devices and the debug
+//! settings by their keys. Where the launch says nothing, boot-linux's machine has no pvpanic, SMBIOS or PS/2 device,
+//! its virtio devices on MMIO and no speculation barriers (natemu's defaults differ). `debug.translation.check_reuse`:
+//! every translation reused at another RIP than its own is compiled there too and the two must be equal
+//! (`Compiler::check_reuse`). `--code-shape` (debug, off by default): admission's code-shape check on every object.
 //!
 //! L4a: and the I/O APIC and 8259 pair ([`crate::irq`]). L4b: the PIT, the RTC and the ACPI PM block ([`crate::clock::install`]);
 //! S5 or the reset register end the run with the stop `poweroff` or `reset`. L5: `--lost-ticks pit=reinject|discard,rtc=..,
 //! lapic=..` sets the periodic sources' lost-tick policies (`clock::LostTicks`); the result gains `ticks` (each source's
-//! counts), and `--clock-trace FILE` writes them every 20 ms against the guest's TSC. L3: the VM has COM1, a 16550A at ports 3F8H-3FFH ([`crate::uart`]), whose output goes to `--serial FILE` as it is
+//! counts), and `--clock-trace FILE` writes them every 20 ms against the guest's TSC. L3: the VM has COM1, a 16550A at ports 3F8H-3FFH ([`crate::uart`]), whose output goes to `serial.output` as it is
 //! sent; every other port and every device-range page is unassigned (all-ones reads, ignored writes, counted; with
 //! `--strict-unassigned` a typed stop). The result gains `ports` and `unassigned_pages` (counts) and `serial_bytes`.
 //!
-//! The ACPI tables ([`boot::acpi`]) describe `--vcpus` processors (default 1, at most `cache::MAX_VCPUS`) and start with
+//! The ACPI tables ([`boot::acpi`]) describe `machine.vcpus` processors (default 1, at most `cache::MAX_VCPUS`) and start with
 //! the RSDP at `--rsdp` (default the ACPI NVS range's start). X4: the VM has that many vCPUs; vCPU 0 is the BSP, each
 //! other one starts as an AP in the firmware's waiting state on the tables' wakeup mailbox (`State::mailbox`), with
 //! the loader's AP wake state (`Loaded::ap`) and a reset local APIC. The run ends when any vCPU's run ends (the BSP's
@@ -27,8 +29,8 @@
 //! `ended_first` names the vCPU whose end ended the run and its stop; `vcpus` lists every vCPU's stop, RIP, blocks,
 //! compiles, shootdowns asked and mailbox record ([GPA still waited on, sleeps, the guest TSC at its acknowledgement, us
 //! spent marking the page]).
-//! `--ram` is installed RAM (default 2 GiB); low RAM ends at 3 GiB and additional RAM starts at 4 GiB.
-//! `--code-cache BYTES` sets the code each vCPU wants room for in the store (the D9 budget's floor, `cache::store::floor_regions`). `--load-only` loads into host memory and runs nothing (no VM: RUNTIME and FEXC are not opened).
+//! `machine.ram` is installed RAM (default 2 GiB); low RAM ends at 3 GiB and additional RAM starts at 4 GiB.
+//! `--code-cache BYTES` sets the code each vCPU wants room for in the store (the D9 budget's floor, `cache::store::floor_regions`). `--load-only` loads into host memory and runs nothing (no VM: RUNTIME and fexc are not opened).
 //! `--dump FILE` writes what the loader wrote into guest RAM (before any run) as records `[u64 gpa][u64 length][bytes]`,
 //! one per write ([`Loaded::writes`]; guest RAM is zero elsewhere). `--stop-at ADDR` ends the run when the BSP is about to
 //! execute linear ADDR (the execution mode's stop RIP: a block boundary, nothing fetched there). `--save` writes guest-physical
@@ -36,36 +38,36 @@
 //! entry state) and, after a run, the stop and the final state. SIGINT or SIGTERM cancels the run (the library's
 //! canceller; the report is still printed), a second one exits 130 at once, as the `natemu` stub.
 //!
-//! M2 Part 2 (boot-interpreter plan sections 6, 7): `--no-mailbox` leaves the multiprocessor wakeup mailbox out of the
+//! M2 Part 2 (boot-interpreter plan sections 6, 7): `machine.mailbox = false` leaves the multiprocessor wakeup mailbox out of the
 //! MADT, and each AP starts in the INIT state waiting for a SIPI (`Boot::mailbox`), which starts it in the boot-time
 //! interpreter (Linux's real-mode trampoline). Each vCPU's report says where it waited at the end (`waiting`: `sipi`,
 //! `mailbox` or `halted`; absent while it ran). An image without the bzImage magic but with a Multiboot header is
-//! loaded by Multiboot (`boot::multiboot`: `--initrd` its one module, the command line QEMU's `-kernel` gives, the image's
-//! path then `--cmdline`; no ACPI tables; its APs wait for a SIPI; the placement's `version` is 0, `zero_page` the
+//! loaded by Multiboot (`boot::multiboot`: `boot.kernel.initrd` its one module, the command line QEMU's `-kernel` gives, the image's
+//! path then `boot.kernel.cmdline`; no ACPI tables; its APs wait for a SIPI; the placement's `version` is 0, `zero_page` the
 //! information structure). `--debug-exit` (test only) adds QEMU's isa-debug-exit device at ports F4H-F7H: a write of V
 //! ends the run with the stop `debug_exit` and the result's `debug_exit` [V, (V << 1) | 1] (QEMU's exit status).
-//! `--transport pci` puts the virtio devices (`--rng`) on PCI instead of MMIO (`Boot::transports`); `--pci-testdev`
+//! `machine.transport = "pci"` puts the virtio devices (`[[rng]]`) on PCI instead of MMIO (`Boot::transports`); `debug.io.pci_testdev`
 //! (test only) adds the PCI test function (`Boot::debug` `io.pci_testdev`: two functions at the lowest free slot, the root bridge's
 //! I/O window). With `--load-only` both shape the tables and the memory map as a run's (`Boot::tables`).
 //!
-//! Platform devices (platform-devices plan; all off by default, so a run without the flags is today's machine):
-//! `--pvpanic` adds the pvpanic device at port 505H (`natemu::pvpanic`) and its `\_SB.PEVT` to the DSDT, in a run and in
+//! Platform devices (platform-devices plan; all off by default, so a run without the keys is today's machine):
+//! `machine.pvpanic` adds the pvpanic device at port 505H (`natemu::pvpanic`) and its `\_SB.PEVT` to the DSDT, in a run and in
 //! a `--load-only` dump alike: the guest's PANICKED write ends the run with the stop `panic`, and the result gains
-//! `pvpanic` (`crash_loaded`: the guest's CRASH_LOADED writes). `--smbios` adds the SMBIOS 3.0 tables (`natemu::boot::smbios`):
+//! `pvpanic` (`crash_loaded`: the guest's CRASH_LOADED writes). `machine.smbios` adds the SMBIOS 3.0 tables (`natemu::boot::smbios`):
 //! the structure table after the ACPI tables, the entry point in the read-only legacy ROM page at F0000H, in a run and in a
 //! `--load-only` dump alike (the dump's records gain the table, a loader write, and last the 24-byte entry point at F0000H,
-//! which is not guest RAM). A Multiboot image gets neither. `--ps2` adds the 8042 keyboard controller with a PS/2 keyboard
+//! which is not guest RAM). A Multiboot image gets neither. `machine.ps2` adds the 8042 keyboard controller with a PS/2 keyboard
 //! and mouse at ports 60H and 64H (`natemu::ps2`; port 64H is otherwise the reset-only register, `natemu::pm`) and its
 //! `\_SB.KBD_` and `\_SB.MOU_` with the FADT's 8042 bit, in a run and in a `--load-only` dump alike (a Multiboot image gets
 //! the device without tables).
 //!
-//! M2 Part 2, the firmware boot mode (docs/restructure/firmware-mode.md): `--firmware` boots IMAGE as a firmware image
+//! M2 Part 2, the firmware boot mode (docs/restructure/firmware-mode.md): `boot.firmware.image` boots that image as a firmware image
 //! instead of a kernel (`Boot::firmware`): at guest-physical [4 GiB - its size, 4 GiB), vCPU 0 at the reset vector in the
-//! power-on state (`--firmware-start flat32`: in flat 32-bit protected mode at FFFFFFF0H), the others waiting for a SIPI,
-//! the MTRRs at their power-on values; no tables, no mailbox (`--initrd`, `--cmdline`, `--rsdp`, `--no-mailbox`, `--rng`,
-//! `--load-only` and `--dump` are refused). The placement's `kernel` and `window` are the image's range.
+//! power-on state (`boot.firmware.start = "flat32"`: in flat 32-bit protected mode at FFFFFFF0H), the others waiting for a SIPI,
+//! the MTRRs at their power-on values; no tables, no mailbox (`boot.kernel.initrd`, `boot.kernel.cmdline`, `--rsdp`, `machine.mailbox = false`,
+//! `[[rng]]`, `--load-only` and `--dump` are refused). The placement's `kernel` and `window` are the image's range.
 //!
-//! Performance phase (perf plan §2): `--perf-log FILE` (or `NATEMU_PERF_LOG=FILE`) turns on the library's timing log (`natemu::perf`): process
+//! Performance phase (perf plan §2): `debug.run.perf_log` turns on the library's timing log (`natemu::perf`): process
 //! phases and one line per vCPU in FILE, one line per translation request in FILE.vN. The resident's buckets need a
 //! runtime built with `--features perf` (else they read zero and `"magic":false`).
 use super::super::*;
@@ -75,6 +77,7 @@ use natemu::linux::{Transport, Transports};
 use natemu::report::{Hex, hexes};
 use natemu_abi::execution::{self as exec, Cpu, State};
 use natemu_abi::guest_memory::GuestRam;
+use natemu_launch::config::Config;
 use serde::Serialize;
 
 /// Largest image or initrd read (the protocol's 32-bit sizes).
@@ -88,41 +91,18 @@ fn number(text: &str) -> Result<u64> {
     .map_err(|_| format!("bad number {text}"))
 }
 
-/// Boot a bzImage on the library's boot entry and print one JSON report. Numbers are decimal or 0x hex.
+/// Boot a bzImage on the library's boot entry and print one JSON report. The machine comes from the launch file and
+/// `--set` (`natemu-host --config FILE --set KEY=VALUE`, natemu's format): the image is `boot.kernel.image` (or
+/// `boot.firmware.image`, the firmware boot mode), fexc `engine.fexc`. Numbers are decimal or 0x hex.
 #[derive(clap::Args)]
 pub(crate) struct Args {
-    /// The fexc compiler (`unused` with --load-only)
-    fexc: String,
-    /// The Linux bzImage (with --firmware, the firmware image)
-    image: String,
-    #[arg(long, value_name = "FILE")]
-    initrd: Option<String>,
-    #[arg(
-        long,
-        value_name = "TEXT",
-        default_value = "",
-        allow_hyphen_values = true
-    )]
-    cmdline: String,
-    /// Guest RAM, the map's low RAM end [default: the boot map's 2 GiB]
-    #[arg(long, value_name = "BYTES", value_parser = number)]
-    ram: Option<u64>,
     /// The RSDP's address [default: the ACPI NVS range's start]
     #[arg(long, value_name = "ADDR", value_parser = number)]
     rsdp: Option<u64>,
-    #[arg(long, value_name = "N", value_parser = number, default_value = "1")]
-    vcpus: u64,
     /// The code cache [default: the largest]
     #[arg(long = "code-cache", value_name = "BYTES", value_parser = number)]
     code_bytes: Option<u64>,
-    /// Each vCPU's shadow-table pool in pages (`machine.shadow_pool_pages`) [default: the whole reservation, 16384; at
-    /// least 285: a small pool fills, for tests of the full reset]
-    #[arg(long, value_name = "PAGES", value_parser = natemu::execution::parse_shadow_pool_pages)]
-    shadow_pool_pages: Option<usize>,
-    /// The store's code in MiB, in whole regions of 126 MiB (`machine.shared_code_mib`) [default: the budget rule]
-    #[arg(long = "shared-code", value_name = "MIB", value_parser = natemu::execution::parse_shared_code_mib)]
-    shared_code_mib: Option<usize>,
-    /// Load into host memory and run nothing (RUNTIME and FEXC are not opened)
+    /// Load into host memory and run nothing (RUNTIME and engine.fexc are not opened)
     #[arg(long)]
     load_only: bool,
     /// Write the loader's writes as records [u64 gpa][u64 length][bytes]
@@ -134,39 +114,10 @@ pub(crate) struct Args {
     /// Write guest-physical bytes after the run (repeatable)
     #[arg(long, num_args = 3, value_names = ["ADDR", "LEN", "FILE"])]
     save: Vec<String>,
-    #[arg(long, value_name = "MS", value_parser = number, default_value = "60000")]
-    watchdog_ms: u64,
     #[arg(long, value_name = "N", value_parser = number)]
     max_block: Option<u64>,
     #[arg(long)]
-    check_reuse: bool,
-    #[arg(long)]
     code_shape: bool,
-    /// Page-currency plan chunk 1: the page record of fetch-walk results answers fetch translations (on, the default), none
-    /// does (off), or it answers and the walk is made too, a difference counted (check; check-halt stops at one)
-    #[arg(long, env = "NATEMU_PAGE_CURRENCY", value_name = "on|off|check|check-halt", default_value = "on", value_parser = natemu::execution::parse_page_currency)]
-    page_currency: u64,
-    #[arg(long, env = "NATEMU_SPECULATION_BARRIERS", value_parser = clap::builder::BoolishValueParser::new())]
-    speculation_barriers: bool,
-    #[arg(long, env = "NATEMU_FP", value_name = "fast|accurate", default_value = "fast", action = clap::ArgAction::Set, value_parser = natemu::execution::parse_fp)]
-    fp: bool,
-    #[arg(long)]
-    rng: bool,
-    /// The shared template pool (cross-vCPU reuse plan): on by default; `--pool=false` or `NATEMU_POOL=0` turns it off
-    #[arg(
-        long,
-        env = "NATEMU_POOL",
-        value_parser = clap::builder::BoolishValueParser::new(),
-        default_value_t = true,
-        num_args = 0..=1,
-        require_equals = true,
-        default_missing_value = "true"
-    )]
-    pool: bool,
-    #[arg(long, value_name = "FILE")]
-    serial: Option<String>,
-    #[arg(long, env = "NATEMU_SERIAL_STDIN", value_parser = clap::builder::BoolishValueParser::new())]
-    serial_stdin: bool,
     #[arg(long = "strict-unassigned")]
     strict: bool,
     /// pit=reinject|discard,rtc=..,lapic=..
@@ -174,117 +125,98 @@ pub(crate) struct Args {
     lost: Option<crate::clock::LostTicks>,
     #[arg(long = "clock-trace", value_name = "FILE")]
     trace: Option<String>,
-    /// The persistent compile cache's directory, or off [default: ~/Library/Caches/natemu/fexc]
-    #[arg(long, value_name = "DIR|off", env = "NATEMU_COMPILE_CACHE")]
-    compile_cache: Option<std::path::PathBuf>,
-    /// The compile cache's cap in MiB [default: the guest's RAM, at most a tenth of its volume's free space, at least 1 GiB]
-    #[arg(long, value_name = "N", env = "NATEMU_COMPILE_CACHE_MB")]
-    compile_cache_mb: Option<u64>,
-    /// Write the timing log (natemu::perf) to FILE
-    #[arg(long, value_name = "FILE", env = "NATEMU_PERF_LOG")]
-    perf_log: Option<std::path::PathBuf>,
-    /// Leave the multiprocessor wakeup mailbox out of the MADT: the APs wait for INIT and SIPI
-    #[arg(long)]
-    no_mailbox: bool,
     /// Test only: QEMU's isa-debug-exit device at ports F4H-F7H (a write ends the run)
     #[arg(long)]
     debug_exit: bool,
-    /// The pvpanic device at port 505H, in the DSDT as QEMU0001 (a guest panic ends the run with the stop `panic`)
-    #[arg(long)]
-    pvpanic: bool,
-    /// SMBIOS 3.0 tables, the entry point at F0000H in a read-only legacy ROM page (a bzImage boot only)
-    #[arg(long)]
-    smbios: bool,
-    /// The 8042 keyboard controller with a PS/2 keyboard and mouse at ports 60H/64H, in the DSDT as PNP0303 and PNP0F13
-    #[arg(long)]
-    ps2: bool,
-    /// The virtio devices' transport
-    #[arg(long, value_name = "mmio|pci", default_value = "mmio", value_parser = transport)]
-    transport: Transport,
-    /// Test only: the PCI test function (QEMU's pci-testdev, two functions at the lowest free slot)
-    #[arg(long)]
-    pci_testdev: bool,
-    /// IMAGE is a firmware image (the firmware boot mode), not a kernel
-    #[arg(long)]
-    firmware: bool,
-    /// The firmware boot processor's start: reset (the power-on state) or flat32
-    #[arg(long, value_name = "reset|flat32", requires = "firmware", value_parser = natemu::boot::firmware::Start::parse)]
-    firmware_start: Option<natemu::boot::firmware::Start>,
 }
 
-fn transport(text: &str) -> Result<Transport> {
-    match text {
-        "mmio" => Ok(Transport::Mmio),
-        "pci" => Ok(Transport::Pci),
-        _ => Err(format!("bad transport {text:?}: mmio or pci")),
+/// The launch keys boot-linux uses ([`super::launch`] lists the others a launch gives as not used here).
+pub(crate) const LINUX_USES: &[&str] = &[
+    "machine.ram",
+    "machine.vcpus",
+    "machine.shadow_pool_pages",
+    "machine.shared_code_mib",
+    "machine.pvpanic",
+    "machine.smbios",
+    "machine.ps2",
+    "machine.mailbox",
+    "machine.transport",
+    "serial.output",
+    "serial.stdin",
+    "engine.fexc",
+    "engine.fp",
+    "engine.speculation_barriers",
+    "engine.compile_cache",
+    "engine.compile_cache_mb",
+    "boot.kernel.image",
+    "boot.kernel.initrd",
+    "boot.kernel.cmdline",
+    "boot.firmware.image",
+    "boot.firmware.start",
+    "rng",
+    "debug.translation",
+    "debug.store",
+    "debug.pool",
+    "debug.pcid",
+    "debug.memory",
+    "debug.io",
+    "debug.profile",
+    "debug.run.perf_log",
+    "debug.run.watchdog",
+    "debug.run.counters",
+];
+
+/// boot-linux's machine where the launch does not say otherwise: no pvpanic, SMBIOS or PS/2 device, every virtio device
+/// on MMIO, no speculation barriers (its runners' machine; natemu's defaults differ).
+fn transports(cfg: &Config) -> Transports {
+    let mut t = Transports::all(Transport::Mmio);
+    let [disk, nic, rng, console] = cfg.transports_named;
+    if disk {
+        t.disk = cfg.transports.disk;
     }
+    if nic {
+        t.net = cfg.transports.net;
+    }
+    if rng {
+        t.rng = cfg.transports.rng;
+    }
+    if console {
+        t.console = cfg.transports.console;
+    }
+    t
 }
 
-pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
-    let Args {
-        fexc,
-        image,
-        initrd,
-        cmdline,
-        ram,
-        rsdp,
-        vcpus,
-        code_bytes,
-        shadow_pool_pages,
-        shared_code_mib,
-        load_only,
-        dump,
-        stop_at,
-        save,
-        watchdog_ms,
-        max_block,
-        check_reuse,
-        code_shape,
-        page_currency,
-        speculation_barriers,
-        fp,
-        rng,
-        pool,
-        serial,
-        serial_stdin,
-        strict,
-        lost,
-        trace,
-        compile_cache,
-        compile_cache_mb,
-        perf_log,
-        no_mailbox,
-        debug_exit,
-        pvpanic,
-        smbios,
-        ps2,
-        transport,
-        pci_testdev,
-        firmware,
-        firmware_start,
-    } = args;
-    if firmware
-        && (initrd.is_some() || !cmdline.is_empty() || rsdp.is_some() || no_mailbox || rng || load_only || dump.is_some())
+pub(crate) fn run(resident: &str, args: Args, cfg: &Config) -> Result<()> {
+    let Args { rsdp, code_bytes, load_only, dump, stop_at, save, max_block, code_shape, strict, lost, trace, debug_exit } =
+        args;
+    let (pvpanic, smbios, ps2) =
+        (cfg.gave("machine.pvpanic") && cfg.pvpanic, cfg.gave("machine.smbios") && cfg.smbios, cfg.gave("machine.ps2") && cfg.ps2);
+    let (mailbox, rng, transports) = (cfg.mailbox, !cfg.rngs.is_empty(), transports(cfg));
+    let firmware = cfg.firmware.is_some();
+    let (initrd, cmdline) = (cfg.initrd.clone(), cfg.cmdline.clone());
+    if firmware && cfg.kernel.is_some() {
+        return Err("boot-linux: boot.kernel.image and boot.firmware.image: one of them".into());
+    }
+    if firmware && (initrd.is_some() || !cmdline.is_empty() || rsdp.is_some() || !mailbox || rng || load_only || dump.is_some())
     {
-        return Err("--firmware: no --initrd, --cmdline, --rsdp, --no-mailbox, --rng, --load-only or --dump".into());
+        return Err("boot-linux: a firmware boot (boot.firmware.image) takes no boot.kernel.initrd, boot.kernel.cmdline, --rsdp, machine.mailbox = false, [[rng]], --load-only or --dump".into());
     }
-    if let Some(path) = perf_log {
+    let image = match (&cfg.kernel, &cfg.firmware) {
+        (Some(path), _) | (None, Some(path)) => path.display().to_string(),
+        (None, None) => return Err("boot-linux: no image: boot.kernel.image (or boot.firmware.image)".into()),
+    };
+    let fexc = match &cfg.fexc {
+        Some(path) => path.display().to_string(),
+        None if load_only => "unused".to_string(),
+        None => return Err("boot-linux: no fexc: engine.fexc".into()),
+    };
+    if let Some(path) = &cfg.debug.run.perf_log {
         natemu::perf::enable(path)?;
         natemu::perf::mark("main");
     }
-    let (fexc, image, rsdp, vcpus) = (
-        &fexc,
-        &image,
-        rsdp.unwrap_or(boot::ACPI_NVS.0),
-        vcpus as usize,
-    );
-    let code_bytes = code_bytes
-        .map_or(exec::cache::CODE_BYTES_MAX - exec::cache::HEAD_BYTES, |b| {
-            b as usize
-        });
-    let max_block = max_block
-        .map(|n| u32::try_from(n).map_err(|_| "--max-block: too large"))
-        .transpose()?;
+    let (fexc, image, rsdp, vcpus) = (&fexc, &image, rsdp.unwrap_or(boot::ACPI_NVS.0), cfg.vcpus.unwrap_or(1));
+    let code_bytes = code_bytes.map_or(exec::cache::CODE_BYTES_MAX - exec::cache::HEAD_BYTES, |b| b as usize);
+    let max_block = max_block.map(|n| u32::try_from(n).map_err(|_| "--max-block: too large")).transpose()?;
     let saves = save
         .chunks(3)
         .map(|s| Ok((number(&s[0])?, number(&s[1])?, s[2].clone())))
@@ -299,12 +231,12 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
         cmdline
     };
     let initrd = initrd
-        .map(|p| memory::read_input(&p, MAX_INPUT))
+        .map(|p| memory::read_input(&p.to_string_lossy(), MAX_INPUT))
         .transpose()?;
     if !(1..=exec::cache::MAX_VCPUS).contains(&vcpus) {
-        return Err(format!("--vcpus {vcpus}: 1..={}", exec::cache::MAX_VCPUS));
+        return Err(format!("machine.vcpus {vcpus}: 1..={}", exec::cache::MAX_VCPUS));
     }
-    let ram = ram.unwrap_or(Layout::DEFAULT.low_end);
+    let ram = cfg.ram.unwrap_or(Layout::DEFAULT.low_end);
     if ram > exec::MAX_GUEST_RAM_BYTES as u64 {
         return Err("RAM exceeds the resident page-table layout capacity".into());
     }
@@ -321,12 +253,9 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
             vcpus,
             rsdp,
             rng,
-            transports: Transports::all(transport),
-            debug: std::sync::Arc::new(natemu::debug::Settings {
-                io: natemu::debug::Io { pci_testdev, ..Default::default() },
-                ..Default::default()
-            }),
-            mailbox: !no_mailbox,
+            transports,
+            debug: std::sync::Arc::new(cfg.debug.clone()),
+            mailbox,
             pvpanic,
             ps2,
             ..natemu::linux::Boot::new(resident, fexc, Vec::new())
@@ -355,15 +284,6 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
         return Ok(());
     }
 
-    // The VM's debug settings: this command's own (`natemu::debug`; `Boot::prepare` lays the old variables over them).
-    let debug = {
-        let mut d = natemu::debug::Settings::default();
-        d.translation.check_reuse = check_reuse;
-        d.translation.page_currency = natemu::debug::PageCurrency::from_word(page_currency).ok_or("--page-currency")?;
-        d.pool.enabled = pool;
-        d.io.pci_testdev = pci_testdev;
-        d
-    };
     let mut boot = natemu::linux::Boot {
         initrd,
         cmdline,
@@ -371,34 +291,35 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
         vcpus,
         rsdp,
         code_bytes,
-        shadow_pool_pages: shadow_pool_pages.unwrap_or(natemu_abi::shadow::POOL_MAX_PAGES),
-        shared_code_mib,
+        shadow_pool_pages: cfg.shadow_pool_pages.unwrap_or(natemu_abi::shadow::POOL_MAX_PAGES),
+        shared_code_mib: cfg.shared_code_mib,
         strict_unassigned: strict,
         lost_ticks: lost,
-        watchdog: std::time::Duration::from_millis(watchdog_ms),
+        watchdog: std::time::Duration::from_secs(cfg.debug.run.watchdog.unwrap_or(60).max(1)),
         max_block,
         stop_at,
         compile_cache: crate::compile_cache::Config::new(
-            compile_cache.as_deref().map(|p| p.as_os_str()),
-            compile_cache_mb,
+            cfg.compile_cache.as_deref().map(|p| p.as_os_str()),
+            cfg.compile_cache_mb,
             ram,
         )?,
         code_shape,
-        speculation_barriers,
-        accurate_fp: fp,
+        speculation_barriers: cfg.speculation_barriers.unwrap_or(false),
+        accurate_fp: cfg.fp,
         rng,
-        mailbox: !no_mailbox,
+        mailbox,
         debug_exit,
         pvpanic,
         smbios,
         ps2,
-        transports: Transports::all(transport),
-        debug: std::sync::Arc::new(debug),
+        transports,
+        debug: std::sync::Arc::new(cfg.debug.clone()),
+        profile: natemu_launch::config::profile(&cfg.debug),
         ..if firmware {
             natemu::linux::Boot {
                 firmware: Some(natemu::boot::firmware::Firmware {
                     image,
-                    start: firmware_start.unwrap_or_default(),
+                    start: cfg.firmware_start,
                 }),
                 ..natemu::linux::Boot::new(resident, fexc, Vec::new())
             }
@@ -406,10 +327,8 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
             natemu::linux::Boot::new(resident, fexc, image)
         }
     };
-    if let Some(path) = &serial {
-        boot.serial = Some(Box::new(
-            fs::File::create(path).map_err(|e| format!("{path}: {e}"))?,
-        ));
+    if let Some(path) = &cfg.serial_output {
+        boot.serial = Some(Box::new(fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?));
     }
     let trace = match &trace {
         Some(path) => Some(std::io::BufWriter::new(
@@ -436,7 +355,7 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
     // counts (`clock::TickStats`) and the LAPIC timer's expiries taken, merged and reinjected (its record, read racily).
     let tracing = std::sync::atomic::AtomicBool::new(trace.is_some());
     prepared.canceller().on_signals();
-    if serial_stdin {
+    if cfg.serial_stdin {
         prepared.serial_input(natemu::linux::serial_stdin()); // the stub's `--serial-stdin`, after the signals
     }
     let outcome = std::thread::scope(|scope| -> Result<_> {

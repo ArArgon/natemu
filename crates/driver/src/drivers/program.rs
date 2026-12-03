@@ -6,9 +6,11 @@
 //! body holding its start RIP ends: that RIP is its stop address. Prints the final
 //! state as JSON. An optional block size limit makes every program run as several blocks;
 //! `--code-cache BYTES` sets each code cache's capacity and `--watchdog-ms MS`
-//! the watchdog (default 10 s). M1: `--ram BYTES` is the VM's installed guest RAM (a 2 MiB multiple; default 2 GiB, or
-//! `NATEMU_RAM`) and `--place GPA` the guest-physical page the driver places tables and pages from, upwards (default
-//! 0x1000, or `NATEMU_PLACE`); the environment defaults let a suite's runner run unchanged at another size or placement. After the run each vCPU's cache link points are
+//! the watchdog (default `debug.run.watchdog`, else 10 s). The launch (`--config FILE`, `--set KEY=VALUE`; natemu's format,
+//! [`PROGRAM_USES`] the keys read) gives the rest: M1's `machine.ram` is the VM's installed guest RAM (a 2 MiB multiple;
+//! default 2 GiB), `machine.shadow_pool_pages`, `machine.shared_code_mib`, `engine.fp` and the debug settings (the
+//! template pool off unless `debug.pool.enabled` is given). `--place GPA` is the guest-physical page the driver places
+//! tables and pages from, upwards (default 0x1000). After the run each vCPU's cache link points are
 //! self-checked ([`execution::check_links`]). Run-time defence checks, which corrupt what admission or the resident
 //! would never produce, on vCPU `--tamper-vcpu V` (default 0): `--forge-exit` makes every literal exit move another RIP than its link
 //! point's target into x0, the last word of its move altered (the resident refuses the reply: `bad_reply`); `--tamper KIND` corrupts the cache when the
@@ -86,7 +88,7 @@
 //! `unsupported_mmio`: precise stops before the instruction, like a guest fault) cancels the others (another resident halt, the watchdog).
 //! The end rule's stops (`halted`, `wait_for_sipi`) are each vCPU's own end too. `--entry-ends` (test only, M2 Part 2):
 //! a stop at the boot-time interpreter's entry (`unsupported_mode` or `unsupported_code_mode` with the vCPU in a state only
-//! the interpreter runs, `Cpu::interpreted_mode`: the stop it makes with `NATEMU_INTERPRETER=off`) is the
+//! the interpreter runs, `Cpu::interpreted_mode`: the stop it makes with `debug.translation.interpreter = false`) is the
 //! vCPU's own end as well, so every AP a SIPI started reports its start state while the others run on.
 //!
 //! M2 Part 2: a vCPU of a `wait-for-sipi` section, one with INIT or SIPI state in its pending word at the end, and one
@@ -1417,7 +1419,7 @@ fn finished(stop: &Stop) -> bool {
     )
 }
 
-/// `--entry-ends`: the vCPU stopped at the boot-time interpreter's entry (the stop it makes with `NATEMU_INTERPRETER=off`,
+/// `--entry-ends`: the vCPU stopped at the boot-time interpreter's entry (the stop it makes with `debug.translation.interpreter = false`,
 /// `stop::UNSUPPORTED_MODE`'s doc), in a state only the interpreter runs.
 fn interpreter_entry(stop: &Stop, area: Area) -> bool {
     matches!(
@@ -1448,29 +1450,9 @@ pub(crate) struct Args {
     /// Deterministic frame-alias VA for isolation/deviation probes (test driver only; default OS-random per VM)
     #[arg(long, value_name = "VA", value_parser = number)]
     guest_state_alias: Option<u64>,
-    /// Each vCPU's shadow-table pool, in pages (default the whole reservation, `shadow::POOL_MAX_PAGES`; at least
-    /// `shadow::POOL_MIN_PAGES`): a small pool fills, for tests of the eviction path
-    #[arg(long, value_name = "PAGES", default_value_t = natemu_abi::shadow::POOL_MAX_PAGES)]
-    shadow_pool_pages: usize,
-    /// The store's code in MiB, in whole regions (`machine.shared_code_mib`; default: the budget rule)
-    #[arg(long = "shared-code", value_name = "MIB", value_parser = natemu::execution::parse_shared_code_mib)]
-    shared_code_mib: Option<usize>,
+    /// Admission's code-shape check on every object; also checks every answer reused at another RIP
     #[arg(long)]
     code_shape: bool,
-    #[arg(long)]
-    check_reuse: bool,
-    /// Cross-vCPU reuse (the template pool, chunk 3 of its plan): one answer map for every vCPU, the host publishes admitted
-    /// templates into the pool and each resident looks in it before asking (`NATEMU_POOL_LOOKUP=off`: publication only;
-    /// `NATEMU_POOL_RING_KB` and `NATEMU_POOL_INDEX_SLOTS`: a small pool).
-    #[arg(long, env = "NATEMU_POOL", value_parser = clap::builder::BoolishValueParser::new())]
-    pool: bool,
-    /// Page-currency plan chunk 1: the page record of fetch-walk results answers fetch translations (on, the default), none
-    /// does (off), or it answers and the walk is made too, a difference counted (check; check-halt stops at one)
-    #[arg(long, env = "NATEMU_PAGE_CURRENCY", value_name = "on|off|check|check-halt", default_value = "on", value_parser = natemu::execution::parse_page_currency)]
-    page_currency: u64,
-    /// Floating-point mode (AFP accurate plan chunk 1): fast (the default) or accurate; every runner selects it with `NATEMU_FP`
-    #[arg(long, env = "NATEMU_FP", value_name = "fast|accurate", default_value = "fast", action = clap::ArgAction::Set, value_parser = natemu::execution::parse_fp)]
-    fp: bool,
     #[arg(long = "strict-unassigned")]
     strict: bool,
     /// Test only (M2 Part 2): a stop at the boot-time interpreter's entry is the vCPU's own end (module doc)
@@ -1501,14 +1483,12 @@ pub(crate) struct Args {
     lost: Option<crate::clock::LostTicks>,
     #[arg(long = "code-cache", value_name = "BYTES", default_value_t = exec::cache::CODE_BYTES)]
     code_bytes: usize,
-    /// Guest RAM, hex [default: NATEMU_RAM, else 2 GiB]
-    #[arg(long, value_name = "BYTES", value_parser = number)]
-    ram: Option<u64>,
-    /// Where the driver places pages from, hex [default: NATEMU_PLACE, else 0x1000]
-    #[arg(long, value_name = "GPA", value_parser = number)]
-    place: Option<u64>,
-    #[arg(long, value_name = "MS", default_value_t = 10_000)]
-    watchdog_ms: u64,
+    /// Where the driver places pages from, hex [default: 0x1000]
+    #[arg(long, value_name = "GPA", value_parser = number, default_value = "0x1000")]
+    place: u64,
+    /// The watchdog in milliseconds [default: `debug.run.watchdog` in seconds, else 10 s]
+    #[arg(long, value_name = "MS")]
+    watchdog_ms: Option<u64>,
     #[arg(long = "tamper-vcpu", value_name = "V", default_value_t = 0)]
     target: usize,
     #[arg(long = "forge-exit")]
@@ -1878,16 +1858,46 @@ fn io_windows(
     }))
 }
 
-pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
+/// The launch keys run-program uses ([`super::launch`] lists the others a launch gives as not used here): the program
+/// description is the machine, so of the launch only RAM, the shadow pool, the store, the floating-point mode and the
+/// debug settings that reach the library.
+pub(crate) const PROGRAM_USES: &[&str] = &[
+    "machine.ram",
+    "machine.shadow_pool_pages",
+    "machine.shared_code_mib",
+    "engine.fp",
+    "debug.translation",
+    "debug.store",
+    "debug.pool",
+    "debug.pcid",
+    "debug.memory",
+    "debug.run.perf_log",
+    "debug.run.watchdog",
+];
+
+/// The template pool: off in run-program unless the launch gives `debug.pool.enabled` (natemu's default is on).
+pub(crate) fn pool(cfg: &natemu_launch::config::Config) -> bool {
+    cfg.gave("debug.pool.enabled") && cfg.debug.pool.enabled
+}
+
+pub(crate) fn run(resident: &str, args: Args, cfg: &natemu_launch::config::Config) -> Result<()> {
+    // The launch's settings, with run-program's defaults where it gives none.
+    let pool = pool(cfg);
+    let check_reuse = cfg.debug.translation.check_reuse;
+    let page_currency = cfg.debug.translation.page_currency.word();
+    let fp = cfg.fp;
+    let (shadow_pool_pages, shared_code_mib) =
+        (cfg.shadow_pool_pages.unwrap_or(natemu_abi::shadow::POOL_MAX_PAGES), cfg.shared_code_mib);
+    let watchdog_ms = args.watchdog_ms.or(cfg.debug.run.watchdog.map(|s| s.saturating_mul(1000))).unwrap_or(10_000);
+    if let Some(path) = &cfg.debug.run.perf_log {
+        natemu::perf::enable(path)?;
+        natemu::perf::mark("main");
+    }
     let Args {
         fexc,
         description,
         max_instructions,
         code_shape,
-        check_reuse,
-        pool,
-        page_currency,
-        fp,
         strict,
         entry_ends,
         device_at,
@@ -1896,7 +1906,6 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
         irq_source,
         lost,
         code_bytes,
-        watchdog_ms,
         target,
         forge,
         forge_stop,
@@ -1914,11 +1923,9 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
         !args.irq_source_no_veto,
         lost.unwrap_or(crate::clock::LostTicks::DEFAULT),
     );
-    // M1: the VM's guest RAM and where the driver starts placing pages; the environment's defaults let a whole suite run
-    // at another size or placement unchanged.
-    let env = |name: &str, default: u64| std::env::var(name).map_or(Ok(default), |v| number(&v));
-    let ram_bytes = args.ram.map_or_else(|| env("NATEMU_RAM", 2 << 30), Ok)?;
-    let place = args.place.map_or_else(|| env("NATEMU_PLACE", 0x1000), Ok)?;
+    // M1: the VM's guest RAM (`machine.ram`) and where the driver starts placing pages.
+    let ram_bytes = cfg.ram.unwrap_or(2 << 30);
+    let place = args.place;
     let forged = match &args.forge_entry {
         Some(words) => Some(
             words
@@ -2050,14 +2057,12 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
             return Err(format!("legacy_rom {gpa:#x}: nonempty bytes in whole pages inside the legacy hole, without a firmware image"));
         }
     }
-    // The VM's debug settings: the run's own (the pool, the page record, the reuse check) with the old variables laid over
-    // them (`natemu::debug`; transitional until the driver takes `--set`).
+    // The VM's debug settings: the launch's, with the run's own pool and reuse check (`--code-shape` checks reuse too).
     let debug = {
-        let mut d = natemu::debug::Settings::default();
+        let mut d = cfg.debug.clone();
         d.pool.enabled = pool;
         d.translation.check_reuse = code_shape || check_reuse;
-        d.translation.page_currency = natemu::debug::PageCurrency::from_word(page_currency).ok_or("--page-currency")?;
-        std::sync::Arc::new(d.with_legacy_env()?)
+        std::sync::Arc::new(d)
     };
     let backing = match args.guest_state_alias {
         Some(va) => execution::prepare_with_guest_state_alias(
@@ -2068,8 +2073,8 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
             va,
             pool,
             firmware,
-            args.shadow_pool_pages,
-            args.shared_code_mib,
+            shadow_pool_pages,
+            shared_code_mib,
             debug.clone(),
         )?,
         None => execution::prepare_with_firmware(
@@ -2079,8 +2084,8 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
             ram_bytes as usize,
             pool,
             firmware,
-            args.shadow_pool_pages,
-            args.shared_code_mib,
+            shadow_pool_pages,
+            shared_code_mib,
             debug.clone(),
         )?,
     };
@@ -2501,7 +2506,7 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
         compiler.page_currency = page_currency;
         compiler.accurate_fp = fp;
         // PIC study: the test programs run at CPL 0 too; every privilege level's templates are shared when a second address
-        // needs them, so the suites run shared code (`NATEMU_PIC` overrides).
+        // needs them, so the suites run shared code (`debug.translation.pic` overrides).
         compiler.pic = cache::PIC_ALL;
         if pool {
             compiler.attach_pool(&backing);
@@ -3448,7 +3453,7 @@ fn report(
     };
     let mut rips: Vec<u64> = ran.rips.iter().copied().collect();
     rips.sort_unstable();
-    // K2: decodes by kind ("0x7": n). A suite can collect them: with NATEMU_EXIT_LOG set, one line per vCPU is appended.
+    // K2: decodes by kind ("0x7": n).
     let decodes: Members<String, u64> = ran
         .decodes
         .iter()
@@ -3458,21 +3463,6 @@ fn report(
     let control: natemu_abi::execution::cache::Control = area.read_record(
         natemu_abi::execution::cache::LOOKUP_OFFSET + natemu_abi::execution::cache::CONTROL,
     );
-    if let Some(path) = std::env::var_os("NATEMU_EXIT_LOG") {
-        use std::io::Write as _;
-        let line = serde_json::to_string(&ExitLog {
-            systems: s.systems,
-            entropy: ran.entropy,
-            decodes: &decodes,
-        })
-        .unwrap()
-            + "\n";
-        let _ = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .and_then(|mut f| f.write_all(line.as_bytes()));
-    }
     let memory = space
         .memory
         .iter()
@@ -3684,7 +3674,7 @@ fn machine_result(area: Area, m: &MachineState, space: &Tables, result: &CpuResu
 
 /// One vCPU's result line (or `cpus` entry): its final state, its space's memory and A/D bits, and its counters; the
 /// run adds its kicks and, where it made a device access, `mmio`.
-/// The result's `fp`: the mode the vCPU ran in (`Cpu::accurate_fp`, set from `--fp` / `NATEMU_FP` in `execution::run`).
+/// The result's `fp`: the mode the vCPU ran in (`Cpu::accurate_fp`, set from `engine.fp` in `execution::run`).
 const fn fp_mode(accurate: bool) -> &'static str {
     if accurate { "accurate" } else { "fast" }
 }
@@ -3693,7 +3683,7 @@ const fn fp_mode(accurate: bool) -> &'static str {
 struct CpuResult {
     vcpu: usize,
     tso: bool,
-    /// What the probe decided (after `NATEMU_FEXC_FEATURE_OFF`): the host has FEAT_AFP. AFP accurate plan chunk 0: the runners
+    /// What the probe decided (after `debug.translation.hide_features`): the host has FEAT_AFP. AFP accurate plan chunk 0: the runners
     /// judge the documented deviations from this and `fp`, not from their own environment.
     afp: bool,
     /// The floating-point mode the vCPU ran in: `fast` or `accurate` (what `Cpu::accurate_fp` says, whatever the host).
@@ -3838,13 +3828,6 @@ struct Delivered {
     handler_rsp: Hex,
     cpl: u64,
     cr2: Hex,
-}
-/// NATEMU_EXIT_LOG's line.
-#[derive(Serialize)]
-struct ExitLog<'a> {
-    systems: u64,
-    entropy: u64,
-    decodes: &'a Members<String, u64>,
 }
 /// A vCPU's last device access: completed accesses, the status and, where the host answered, the address.
 #[derive(Serialize)]
@@ -4774,22 +4757,5 @@ mod json_tests {
         );
         let new = vec![vec![MemoryBytes::new(address, &[0, 0xff])], vec![]];
         assert_eq!(parse(&old), serde_json::to_value(&new).unwrap());
-        // NATEMU_EXIT_LOG.
-        let decodes: Members<String, u64> = [("0x7".to_string(), 3), ("0x1f".to_string(), 1)]
-            .into_iter()
-            .collect();
-        let old_decodes = "\"0x7\":3,\"0x1f\":1";
-        let old = format!(
-            r#"{{"systems":{},"entropy":{},"decodes":{{{decodes}}}}}"#,
-            10,
-            2,
-            decodes = old_decodes
-        );
-        let new = ExitLog {
-            systems: 10,
-            entropy: 2,
-            decodes: &decodes,
-        };
-        assert_eq!(old, serde_json::to_string(&new).unwrap(), "byte for byte");
     }
 }
