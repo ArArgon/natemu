@@ -2,7 +2,7 @@
 
 What the guest sees besides CPU and memory, as built. The code is the reference; this page says where things are and why
 they are shaped so. User-facing keys are in [the configuration guide](../guide/configuration.md), the socket in
-[the control API](../control-api.md). Tests: the `devices`, `io` and `unit` families (`tools/natemu-test`).
+[the control API](../guide/control-api.md). Tests: the `devices`, `io` and `unit` families (`tools/natemu-test`).
 
 All devices live in `crates/host/src`. A device is a [`Device`] on a page-aligned guest-physical range outside RAM
 (`devices.rs`, registry frozen before the vCPUs run) or a port. Every access is a host exit served on the accessing
@@ -110,7 +110,7 @@ so a PCI bus exists even when every other device is MMIO.
 
 ## Control API internals (`control/`)
 
-The wire format and methods are the [guide](../control-api.md); `control/protocol.rs` is the schema. `serve` binds a
+The wire format and methods are the [guide](../guide/control-api.md); `control/protocol.rs` is the schema. `serve` binds a
 0600 socket inside a fresh 0700 folder and renames it into place; one listener thread, at most `MAX_CLIENTS`; each
 connection has a reader and a writer thread, the writer with a send timeout and an `OUTPUT_CAP` on queued bytes, so a
 client that stops reading is dropped and never blocks the server. The server holds an `Irqs::busy` guard so a guest idle
