@@ -22,13 +22,13 @@ high-level specification or repeat the architectural boundary to prevent it.
 
 ## The direction was already explicit
 
-- [Track 00](../research/tracks/00-scope-and-success.md#initial-target) specifies the EL1
+- [Track 00](../../research/tracks/00-scope-and-success.md#initial-target) specifies the EL1
   shim, native paging, exceptions, timer/interrupt controller and TSO, with
   translation on the host.
-- [Track 01](../research/tracks/01-feasibility.md#working-assumptions) records owner
+- [Track 01](../../research/tracks/01-feasibility.md#working-assumptions) records owner
   decisions of September 5/6: host translation, with an existing x86-to-arm64
   code generator chosen later in Track 03.
-- [Track 03](../research/tracks/03-architecture-options.md#starting-point-and-boundaries)
+- [Track 03](../../research/tracks/03-architecture-options.md#starting-point-and-boundaries)
   preserves that host-translator/EL1-shim starting point.
 
 Track 03's question about the “translator and system-semantics implementation”
@@ -70,7 +70,7 @@ selected components. Candidate-specific continuation and memory proofs also
 could not be transferred to another generator or walker without rechecking their
 premises.
 
-The [framing audit](../research/investigations/INV-03-01.md#architecture-framing-audit--september-20)
+The [framing audit](../../research/investigations/INV-03-01.md#architecture-framing-audit--september-20)
 covered 75 numbered claims: 61 retained their scoped use, six entries required
 inference/scope corrections, and eight additional entries contained conditional
 proof artifacts requiring re-establishment if their components change. No source
@@ -92,10 +92,10 @@ paragraphs, not a finding that fourteen source statements were false.
 
 | Investigation | Charter questions affected | Required disposition |
 | --- | --- | --- |
-| [Q-03-02](../research/investigations/INV-03-02.md) — codegen | 2: generator, helpers and semantics | Rebuild comparative rankings against a common captive-runtime interface. Reuse valid source inventories; do not carry forward preference from upstream system coverage. |
-| [Q-03-01](../research/investigations/INV-03-01.md) — combined architecture | 1: CPU profile; 3: execution/state split; 5: recovery | Rejustify CPU exposure independently of an upstream accelerator mask. Separate common contracts from adapter choices, then recheck their composition. |
-| [Q-03-04](../research/investigations/INV-03-04.md) — memory and code lifetime | 4–7: memory, recovery, atomicity and code lifetime; interfaces to 8 and 12 | Re-establish affected lowering, checkpoint, capacity and walker proofs for the selected components. Preserve generic ownership, ordering and lifetime requirements. |
-| [Q-03-03](../research/investigations/INV-03-03.md) — machine and devices | 8–12: events, clocks, boot, devices and containment | Correct dependency coupling; retain independently justified device research. Recheck interfaces when CPU/runtime choices change. |
+| [Q-03-02](../../research/investigations/INV-03-02.md) — codegen | 2: generator, helpers and semantics | Rebuild comparative rankings against a common captive-runtime interface. Reuse valid source inventories; do not carry forward preference from upstream system coverage. |
+| [Q-03-01](../../research/investigations/INV-03-01.md) — combined architecture | 1: CPU profile; 3: execution/state split; 5: recovery | Rejustify CPU exposure independently of an upstream accelerator mask. Separate common contracts from adapter choices, then recheck their composition. |
+| [Q-03-04](../../research/investigations/INV-03-04.md) — memory and code lifetime | 4–7: memory, recovery, atomicity and code lifetime; interfaces to 8 and 12 | Re-establish affected lowering, checkpoint, capacity and walker proofs for the selected components. Preserve generic ownership, ordering and lifetime requirements. |
+| [Q-03-03](../../research/investigations/INV-03-03.md) — machine and devices | 8–12: events, clocks, boot, devices and containment | Correct dependency coupling; retain independently justified device research. Recheck interfaces when CPU/runtime choices change. |
 
 The fixed high-level architecture and accepted Track 01 feasibility findings do
 not require restarting. There was no Track 03 implementation or runtime
@@ -135,7 +135,7 @@ substantive outcomes remain owned by the investigations, not this retrospective.
 
 ### Inventory reconciliation after the correction
 
-The [current twelve-question inventory](../research/investigations/INV-03-01.md#current-design-choices-and-evidence-ownership)
+The [current twelve-question inventory](../../research/investigations/INV-03-01.md#current-design-choices-and-evidence-ownership)
 now separates fixed requirements, component choices, applicable evidence and
 remaining closure work. Its linked investigations retain the original findings
 and superseded pass history. The matched comparison and selected component
@@ -154,8 +154,8 @@ mistake and corrective practice, while the investigations own technical closure.
 The first Track 03 containment run, `containment-reviewed-01`, stopped in its
 unrestricted control: `hv_vcpu_run` did not return before the watchdog. No
 restricted worker ran. Its runner installed a finite `RLIMIT_CPU`, despite the
-current [Track 01 reproduction requirements](../../experiments/track01/README.md)
-and [accepted launch diagnosis](../research/investigations/INV-01-30.md#cpu-limit-result-and-full-foundation-restoration-submission)
+current [Track 01 reproduction requirements](../../../experiments/track01/README.md)
+and [accepted launch diagnosis](../../research/investigations/INV-01-30.md#cpu-limit-result-and-full-foundation-restoration-submission)
 requiring inherited unlimited CPU limits for that recorded harness. The
 launch-premise mismatch was explicit in the sources and runner. A separately
 reviewed control subsequently completed with the setter omitted and unchanged

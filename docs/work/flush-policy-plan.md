@@ -3,8 +3,8 @@
 Status: design, not built. November 14, 2026, branch `flush-policy-plan` from `perf-real-workload` at `bcc164f`; revised
 after independent review (section 7): chunk 0 (counting) accepted with fixes, the first draft's "two halves evicted
 whole" withdrawn as the design (it does not protect the hot set). Roadmap item 7 of
-[the architecture review](architecture-review-20261113.md) (root cause C), continued by decision 15 of
-[io5-perf-notes](io5-perf-notes.md). Evidence: the per-vCPU `vcpu` lines of `natemu-raw/census-profile-1/perf-{configure,make}.log`
+[the architecture review](../restructure/architecture-review-20261113.md) (root cause C), continued by decision 15 of
+[io5-perf-notes](../restructure/io5-perf-notes.md). Evidence: the per-vCPU `vcpu` lines of `natemu-raw/census-profile-1/perf-{configure,make}.log`
 (`k1.full`, `k1.peak`, `k1.capacity`, `k1.pic`, `k1.census.answers`, `state`) and the baseline `natemu-raw/chunk1b-profile-1`;
 code: `crates/runtime/src/cache.rs` (`place`, `file`, `reset`, `unlink_all`, `cut`, `invalidate`, `block_at`, `template`,
 `instance`), `crates/runtime/src/execution.rs` (`find_from`, `flush`, `kept`), `crates/abi/src/execution.rs` (`mod cache`,

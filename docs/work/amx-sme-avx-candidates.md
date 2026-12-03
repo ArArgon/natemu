@@ -72,7 +72,7 @@ AMX has the same accessibility inside HVF as in a host process. Likewise,
 CPUID-advertised AVX-512 requires the entire advertised feature contract and
 architectural state handling, not merely 512-bit arithmetic.
 
-The [existing performance backlog](../../restructure/perf-phase2-plan.md#backlog-owner-november-4)
+The [existing performance backlog](../restructure/perf-phase2-plan.md#backlog-owner-november-4)
 defers SME/SME2 AVX2 work. This note does not reopen its implementation order.
 If pursued, first compare representative existing translated loops against
 SSVE and SME2 candidates, including entry/exit, faults, helper calls and N-vCPU
