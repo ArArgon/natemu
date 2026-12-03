@@ -17,6 +17,8 @@ sys.path.insert(0, str(HERE)); sys.path.insert(0, str(HERE.parent)); sys.path.in
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E402 (tests/README.md: the test scripts)
 import build_bench as bench, run_slice1_vm as vm, ref  # noqa: E402
 from run_qemu import host_state  # noqa: E402
+sys.path.insert(0, str(HERE.parents[1]))
+from testkit.launch import sets  # noqa: E402
 
 # qemu-system-x86_64 TCG on the same host, steady-state ns/insn (S2p, bench-qemu-20261027-01).
 QEMU = {'int': 0.200, 'mem64': 0.346, 'mem4096': 0.398, 'call': 0.744, 'branchy': 0.597, 'mixed': 0.283}
@@ -48,7 +50,7 @@ def main():
 
     def run(name, k):
         work, gpr, insns = cases[(name, k)]
-        args = [host, runtime, 'run-program', a.fexc, work / 'program.txt', work, '--watchdog-ms', '600000']
+        args = [host, *sets({'debug.run.watchdog': 600}), runtime, 'run-program', a.fexc, work / 'program.txt', work]
         args += [a.max_block] if a.max_block else []
         t0 = time.perf_counter()
         r = subprocess.run(args, capture_output=True, text=True)

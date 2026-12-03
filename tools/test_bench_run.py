@@ -3,10 +3,14 @@ import contextlib
 import importlib.util
 import io
 import json
+import sys
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from testkit.launchfile import LaunchFile  # noqa: E402
 
 spec = importlib.util.spec_from_file_location('bench_run', Path(__file__).parent / 'bench/run.py')
 bench = importlib.util.module_from_spec(spec)
@@ -19,8 +23,9 @@ WARM_END = 'NATEMU-BENCH-END2 bench=locks jobs=1 rc=0 guest_s=0.1\nNATEMU-BENCH-
 
 
 class TimingTests(unittest.TestCase):
-    def run_boot(self, steps, query_delay=0, query_data=""):
+    def run_boot(self, steps, query_delay=0, query_data="", extra=()):
         serial_path = []
+        self.launches = []
         clock = [100.0]
         queries = []
 
@@ -31,12 +36,17 @@ class TimingTests(unittest.TestCase):
             queries.append(clock[0])
             return set()
 
+        launches = self.launches
+
         class Process:
             pid = 123
             returncode = None
 
             def __init__(self, cmd, **kw):
-                self.serial = Path(cmd[cmd.index('--serial') + 1])
+                self.args = cmd
+                lf = LaunchFile.load(cmd[cmd.index('--config') + 1])
+                launches.append((lf, cmd))
+                self.serial = Path(lf.get('serial.output'))
                 serial_path.append(self.serial)
                 self.steps = iter(steps)
                 kw['stdout'].close(); kw['stderr'].close()
@@ -50,8 +60,9 @@ class TimingTests(unittest.TestCase):
                 return self.returncode
 
         with tempfile.TemporaryDirectory() as tmp:
+            launch = LaunchFile({'engine': {'fexc': 'unused', 'compile_cache': 'off'}}).save(Path(tmp) / 'case-launch.toml')
             argv = ['run.py', '--out', tmp, '--name', 'test', '--emu', 'natemu', '--vcpus', '1',
-                    '--bench', 'locks', '--kernel', 'unused', '--initrd', 'unused', '--fexc', 'unused']
+                    '--bench', 'locks', '--kernel', 'unused', '--initrd', 'unused', '--launch', str(launch), *extra]
             with patch.object(bench.sys, 'argv', argv), patch.object(bench.subprocess, 'Popen', Process), \
                  patch.object(bench, 'foreign', foreign), patch.object(bench.time, 'monotonic', lambda: clock[0]), \
                  patch.object(bench.time, 'sleep', lambda t: clock.__setitem__(0, clock[0] + t)), \
@@ -87,6 +98,16 @@ class TimingTests(unittest.TestCase):
         self.assertEqual(set(rec['timing']['markers']), {'START', 'END', 'START2', 'END2'})
         self.assertLess(rec['wall_bounds_s'][0], 0)   # same-read markers have overlapping uncertainty intervals
         self.assertGreater(rec['wall_bounds_s'][1], 0)
+
+    def test_natemu_starts_from_the_launch_with_this_boots_settings(self):
+        self.run_boot([(0, START + COLD_END + START2 + WARM_END, 0.2)], extra=['--perf-log', '--natemu-set', 'machine.ps2=false'])
+        (lf, cmd), = self.launches
+        self.assertEqual((lf.get('boot.kernel.image'), lf.get('boot.kernel.initrd'), lf.get('machine.vcpus'), lf.get('machine.ram'),
+                          lf.get('engine.compile_cache'), lf.get('debug.run.counters')), ('unused', 'unused', 1, '2048M', 'off', True))
+        self.assertIn('bench=locks jobs=1', lf.get('boot.kernel.cmdline'))
+        self.assertTrue(lf.get('debug.run.perf_log').endswith('test.perf'))
+        self.assertEqual(cmd[-2:], ['--set', 'machine.ps2=false'])
+        self.assertIsNone(lf.get('debug.profile.name'))
 
     def test_fp_trap_counts_are_summed_and_split(self):
         h = [0] * 32; h[1] = 3; h[8 + 5] = 2

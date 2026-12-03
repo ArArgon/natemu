@@ -15,14 +15,17 @@ differs: re-measure the baseline, then `record` again. The canary (one VM at a t
   cpython   the CPython slice (cpython-profile-20261110-01 initrd, part=slice), 2 vCPUs, seconds to its CT-END line
   micro     run_natemu.py benchmarks int and mem64, ns per guest instruction (median of 3)
 A fio job is not in the canary (it needs the staged installed-root inputs); add one as another item of ITEMS when wanted.
-The canary starts the `natemu` CLI with its defaults, so a build with `machine.pvpanic`, `machine.smbios` and `machine.ps2`
-boots it with those devices on (no switch is passed: an older stored build's CLI would reject the unknown keys); that is
-consistent per stored build, and `check` runs the same build. Paired A/B runs (baseline and candidate side by side, so drift cancels) are not implemented. Fixed inputs: KERNEL, INITRD."""
-import argparse, fcntl, json, os, pathlib, signal, subprocess, sys, tempfile, time
+The canary starts the `natemu` CLI from a launch file of its own (engine.fexc, engine.runtime, engine.compile_cache "off"; a
+standalone tool, not a framework case), so a stored build must read launch files (crates/launch); a build with
+`machine.pvpanic`, `machine.smbios` and `machine.ps2` boots with those devices on (no switch is set: they stay at the build's
+defaults), consistent per stored build, and `check` runs the same build. Paired A/B runs (baseline and candidate side by side, so drift cancels) are not implemented. Fixed inputs: KERNEL, INITRD."""
+import argparse, fcntl, json, os, pathlib, subprocess, sys, tempfile, time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(ROOT / 'tools'))
+sys.path.insert(0, str(ROOT / 'tools')); sys.path.insert(0, str(ROOT))
+from testkit.launch import Natemu  # noqa: E402  (natemu starts only through testkit.launch)
+from testkit.launchfile import LaunchFile  # noqa: E402
 from raw_root import RAW_ROOT, STATE_ROOT
 RAW = RAW_ROOT
 KERNEL = RAW / 'kernel-census-20261028-01/dl/linux'
@@ -30,12 +33,17 @@ INITRD = RAW / 'cpython-profile-20261110-01/work/initrd.cpio.zst'
 FEXC = RAW / 'correctness-forms-20261107-02/candidate-bin/fexc'
 
 
+def launch(exe) -> LaunchFile:
+    """The canary's own launch: the stored build's fexc, resident and no compile cache."""
+    return LaunchFile({'engine': {'fexc': str(FEXC), 'runtime': str(exe / 'natemu-runtime'), 'compile_cache': 'off'}})
+
+
 def boot(exe, work):
     walls = []
+    lf = launch(exe).save(work / 'boot-launch.toml')
     for i in range(2):
         r = subprocess.run([sys.executable, HERE / 'boot.py', '--out', work, '--name', f'boot{i}', '--emu', 'natemu', '--vcpus', '1',
-                            '--kernel', KERNEL, '--fexc', FEXC, '--natemu', exe / 'natemu', '--runtime', exe / 'natemu-runtime',
-                            '--cache', 'off'], capture_output=True, text=True)
+                            '--kernel', KERNEL, '--launch', lf, '--natemu', exe / 'natemu'], capture_output=True, text=True)
         rec = json.loads(r.stdout.strip().splitlines()[-1])
         assert rec['reached'] and not rec['contended'], f'boot {i}: {rec}'
         walls.append(rec['wall_s'])
@@ -44,19 +52,13 @@ def boot(exe, work):
 
 def cpython(exe, work, cap=600):
     serial = work / 'cpython.serial'
-    cmd = [exe / 'natemu', '--runtime', exe / 'natemu-runtime', '--fexc', FEXC, '--kernel', KERNEL, '--initrd', INITRD, '--vcpus', '2',
-           '--ram', '3G', '--compile-cache', 'off', '--serial', serial, '--cmdline', 'console=ttyS0 mitigations=off nokaslr ct=prof part=slice']
+    lf = launch(exe).set('boot.kernel.image', str(KERNEL)).set('boot.kernel.initrd', str(INITRD)).set('machine.vcpus', 2) \
+        .set('machine.ram', '3G').set('serial.output', str(serial)) \
+        .set('boot.kernel.cmdline', 'console=ttyS0 mitigations=off nokaslr ct=prof part=slice')
     t0 = time.monotonic()
-    p = subprocess.Popen([str(c) for c in cmd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    end = None
-    while end is None and time.monotonic() - t0 < cap and p.poll() is None:
-        time.sleep(0.25)
-        if serial.exists() and 'CT-END' in serial.read_text(errors='replace'): end = time.monotonic() - t0
-    if p.poll() is None:
-        p.send_signal(signal.SIGINT)
-        try: p.wait(15)
-        except subprocess.TimeoutExpired: p.kill(); p.wait()
-    assert end is not None, 'cpython slice: no CT-END line'
+    with Natemu(exe / 'natemu', lf, work / 'cpython') as vm:
+        end = vm.wait_for('CT-END', cap) and time.monotonic() - t0
+    assert end, 'cpython slice: no CT-END line'
     return {'cpython_s': round(end, 3)}
 
 

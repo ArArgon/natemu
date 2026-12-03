@@ -297,7 +297,7 @@ def cmd_mixed_cost(a):
             start = time.perf_counter()
             if a.natemu:
                 host, runtime, fexc = a.natemu
-                rc, record, err = driver(host, runtime, fexc, inputs[n], work, ['--watchdog-ms', '120000'],
+                rc, record, err = driver(host, runtime, fexc, inputs[n], work, ['--set', 'debug.run.watchdog=120'],
                                          timeout=150, shape=False)
                 if rc:
                     raise RuntimeError(f'natemu N={n}: {rc} {err}')

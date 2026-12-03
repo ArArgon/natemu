@@ -226,9 +226,13 @@ boot-linux`, which had the same 60 s watchdog and default code cache). Kernel an
 to natemu-raw.
 
     python3 tools/bench/run.py --out DIR --name NAME --emu natemu --vcpus 1 --bench zstd --kernel BZIMAGE --initrd bench.cpio \
-        --fexc FEXC [--compile-cache off]
+        --launch LAUNCH.toml
     python3 tools/bench/boot.py --out DIR --name NAME --emu natemu --vcpus 1 --kernel BZIMAGE --initrd INSTALLER_INITRD \
-        --fexc FEXC --cache off
+        --launch LAUNCH.toml
+
+`--launch` is a natemu launch file with `engine.fexc`, `engine.runtime` and `engine.compile_cache` (`"off"` for the benchmarks); the
+tools set the kernel, command line, vCPUs, RAM and serial file on it and start natemu through `testkit.launch`, its own files in
+`DIR/NAME/`. Under the framework the bench cases declare it in `tests/bench/family.toml` (`[suite.cases.<name>.launch]`).
 
 `run.py`: one boot of the bench initramfs (built by natemu-raw/bench-20261117-01/scripts/build.sh on the reference box; that image adds
 `cray-strict` to bench-20261105-03 and leaves every other benchmark unchanged), the benchmark run twice
