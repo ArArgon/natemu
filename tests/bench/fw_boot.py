@@ -38,7 +38,7 @@ ARM64 = {'qemu-arm64': ('qemu_arm64', 'edk2_aarch64'), 'debian-cloud-arm64': ('d
 
 class FwBoot(Bench):
     def case_needs(self, fam, suite, case, variant=None):
-        n = self._spec(suite, case)[2].get('shared_cores')
+        n = suite.extra['cases'][case].get('shared_cores')
         return Needs(cores=int(n)) if n else super().case_needs(fam, suite, case, variant)
 
     def requirements(self, fam, suite, variant):
