@@ -32,6 +32,8 @@ KEEP_OLD = {     # file -> old paths left until Task 14 (or for good, by the own
     'crates/viewer/src/keys.rs': ('docs/viewer.md', 'docs/control-api.md'),
     'crates/viewer/src/main.rs': ('docs/viewer.md', 'docs/control-api.md'),
     'crates/viewer/src/picture.rs': ('docs/viewer.md', 'docs/control-api.md'),
+    'crates/driver/src/drivers/program.rs': ('docs/restructure/interp-cases.md',),
+    'crates/host/src/boot/firmware.rs': ('docs/restructure/real-code-suites.md',),
 }
 
 SKIP_DIRS = ('third_party/', 'target/', 'scratch/')

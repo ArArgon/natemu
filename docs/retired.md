@@ -30,6 +30,11 @@ One line per page, sorted within its section, so that appends from parallel task
 
 ## Interpreter
 
+- `docs/restructure/interp-integration.md` — the boot interpreter in the resident, built Nov 22
+- `docs/restructure/interp-transitions.md` — interpreter's far transfers, CR moves, mode transitions, built Nov 22
+- `docs/restructure/m2-boot-interpreter-plan.md` — M2 Part 2 boot interpreter plan and results, built Nov 22
+- `docs/restructure/s3g-plan.md` — 32-bit boot survey, superseded by the boot interpreter
+
 ## Devices
 
 - `docs/m1-config-and-qcow2-design.md` — M1 config file, device placement, qcow2 design; built

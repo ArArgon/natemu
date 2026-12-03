@@ -1,4 +1,4 @@
-"""The interp cases' generator, format and image without a VM (docs/restructure/interp-cases.md): the corpus is
+"""The interp cases' generator, format and image without a VM (docs/dev/interp-cases.md): the corpus is
 deterministic and self-consistent (each segment's hidden part is what its selector gives in its mode, every stop's linear
 address is its CS base plus its EIP, memory never overlaps), it covers section 1's list in every mode, the image's table
 says what the corpus says, and each answer is the record under the case's masks."""
