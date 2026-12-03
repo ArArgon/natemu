@@ -9,6 +9,7 @@ This script shares authorship with run_io_windows.py and is not independent evid
 Run by the io family (tests/io/family.toml, suite io-program) with --no-lock; alone it takes the VM lock itself.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit.launch import sets
 import argparse
 import fcntl
 import json
@@ -185,8 +186,8 @@ def judge(report, case):
 
 
 def run(args, case, work, config):
-    command = [str(args.host), str(args.runtime), 'run-program', str(args.fexc), str(work / 'program.txt'), str(work),
-               '--watchdog-ms', '60000', '--ram', hex(config['ram']), '--code-shape',
+    command = [str(args.host), '--config', str(args.launch), *sets({'machine.ram': hex(config['ram'])}), str(args.runtime), 'run-program', str(args.fexc),
+               str(work / 'program.txt'), str(work), '--code-shape',
                '--io-windows', hex(config['base']), '--io-window-code', hex(config['function']), *config['extra']]
     (work / 'command.json').write_text(json.dumps(command, indent=2) + '\n')
     started, timed_out = time.monotonic(), False
@@ -220,14 +221,14 @@ def main():
     parser.add_argument('--out', required=True, type=pathlib.Path)
     parser.add_argument('--cases', nargs='+', choices=CASES, default=list(CASES))
     parser.add_argument('--prepare-only', action='store_true')
-    for name in ('host', 'runtime', 'fexc'): parser.add_argument('--' + name, type=pathlib.Path)
+    for name in ('host', 'launch', 'runtime', 'fexc'): parser.add_argument('--' + name, type=pathlib.Path)
     parser.add_argument('--lock', type=pathlib.Path, default=VM_LOCK)
     parser.add_argument('--no-lock', action='store_true', help='the caller holds the machine (the test framework queues the case)')
     args = parser.parse_args()
     if len(set(args.cases)) != len(args.cases): parser.error('duplicate cases')
     if not args.prepare_only:
-        for name in ('host', 'runtime', 'fexc'):
-            if getattr(args, name) is None: parser.error('--host, --runtime and --fexc are required for VM runs')
+        for name in ('host', 'launch', 'runtime', 'fexc'):
+            if getattr(args, name) is None: parser.error('--host, --launch, --runtime and --fexc are required for VM runs')
             setattr(args, name, getattr(args, name).resolve(strict=True))
     args.out = args.out.resolve(); args.out.mkdir(parents=True, exist_ok=False)
     sources = [p for p in (ROOT / 'crates').rglob('*') if p.is_file()]

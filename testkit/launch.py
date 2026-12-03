@@ -49,9 +49,11 @@ class Natemu:
     writes (`proc.stdin`; with `serial.stdin`, the guest's console input) or reads (a test of what happens when nobody
     does), or a pty's file descriptor."""
 
-    def __init__(self, binary, launch: pathlib.Path | LaunchFile, workdir, sets: Sequence[str] = (), stdin=None, stdout=None):
+    def __init__(self, binary, launch: pathlib.Path | LaunchFile, workdir, sets: Sequence[str] = (), stdin=None, stdout=None,
+                 preexec_fn=None):
         self.binary, self.workdir, self.sets = pathlib.Path(binary), pathlib.Path(workdir), list(sets)
         self.stdin, self.stdout = stdin, stdout
+        self.preexec_fn = preexec_fn            # run in the child before exec (a resource limit, say)
         self.launch = launch if isinstance(launch, LaunchFile) else LaunchFile.load(launch)
         self.proc: subprocess.Popen | None = None
 
@@ -66,7 +68,7 @@ class Natemu:
             self.proc = subprocess.Popen([str(self.binary), '--config', str(path), *self.sets],
                                          stdin=subprocess.DEVNULL if self.stdin is None else self.stdin,
                                          stdout=out if self.stdout is None else self.stdout, stderr=err,
-                                         start_new_session=True)
+                                         start_new_session=True, preexec_fn=self.preexec_fn)
         return self
 
     def __enter__(self) -> 'Natemu':

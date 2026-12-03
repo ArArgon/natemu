@@ -198,18 +198,18 @@ def self_check():
 
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--self-check',action='store_true');p.add_argument('--prepare-only',action='store_true')
-    for n in ('host','runtime','fexc','out'):p.add_argument('--'+n,type=Path)
+    for n in ('host','launch','runtime','fexc','out'):p.add_argument('--'+n,type=Path)
     p.add_argument('--case',choices=('reset','disable'),default='reset');p.add_argument('--corrupt-cycle',type=int,choices=range(1,ROUNDS+1),default=0,help='negative control: corrupt one fresh completion before its guest check; the unchanged positive oracle must fail')
     p.add_argument('--lock',type=Path,default=VM_LOCK);a=p.parse_args()
     if a.self_check:self_check();return 0
-    if not a.out or (not a.prepare_only and any(getattr(a,n) is None for n in ('host','runtime','fexc'))):p.error('out and run artifacts required')
+    if not a.out or (not a.prepare_only and any(getattr(a,n) is None for n in ('host','launch','runtime','fexc'))):p.error('out and run artifacts required')
     a.out=a.out.resolve();a.out.mkdir(parents=True,exist_ok=False);meta=fixture(a.case,a.out,a.corrupt_cycle)
     manifest={'purpose':'64 real reset/disable generations under N4 active/sleeping peer load; not unloaded performance','limits':{'VMs':0 if a.prepare_only else 1,'seconds':120},'sources':{str(f):windows.digest(f) for f in (Path(__file__),Path(life.__file__),Path(windows.__file__),ROOT/'crates/host/src/virtio/testing.rs',ROOT/'crates/driver/src/drivers/program.rs')},'artifacts':{}}
     for n in ('host','runtime','fexc'):
         if getattr(a,n):v=getattr(a,n).resolve(strict=True);setattr(a,n,v);manifest['artifacts'][n]={'path':str(v),'sha256':windows.digest(v)}
     save(a.out/'manifest.json',manifest)
     if a.prepare_only:return 0
-    cmd=['/usr/bin/time','-lp',str(a.host),str(a.runtime),'run-program',str(a.fexc),str(a.out/'program.txt'),str(a.out),'--watchdog-ms','60000','--ram','0x4000000','--code-shape','--io-disk',str(a.out/'disk.raw'),'--io-script',meta['mode']]
+    cmd=['/usr/bin/time','-lp',str(a.host),'--config',str(a.launch),str(a.runtime),'run-program',str(a.fexc),str(a.out/'program.txt'),str(a.out),'--code-shape','--io-disk',str(a.out/'disk.raw'),'--io-script',meta['mode']]
     save(a.out/'command.json',cmd);start=time.monotonic();timeout=False
     with a.lock.open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)

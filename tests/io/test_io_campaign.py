@@ -9,7 +9,7 @@ ROOT = Path('/root')
 
 
 def plan(case, out='/o'):
-    return c.plan(case, ROOT, Path('/b/release/natemu-host'), Path('/b/rt'), Path('/b/release/natemu'), Path('/b/fexc'), Path(out))
+    return c.plan(case, ROOT, Path('/o/launch.toml'), Path('/b/release/natemu'), Path(out))
 
 
 def has(argv, *seq):
@@ -37,6 +37,8 @@ class IoCampaign(unittest.TestCase):
         self.assertIn('--stress-provenance', prepare)
         self.assertTrue(has(run, '--backend', 'natemu', '--executable', '/b/release/natemu'))
         self.assertTrue(has(run, '--build-manifest', '/o/build-manifest.json'))
+        self.assertTrue(has(run, '--launch', '/o/launch.toml'))
+        for removed in ('--runtime', '--fexc'): self.assertNotIn(removed, run)
 
 
 if __name__ == '__main__': unittest.main()

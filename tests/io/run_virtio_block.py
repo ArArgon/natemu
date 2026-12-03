@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
-"""Stock Linux installed ext4-root and persistence checks through the normal CLI.
+"""Stock Linux installed ext4-root and persistence checks: the guest's inputs and judge.
 
-prepare uses unchanged Debian modules/BusyBox and native e2fsprogs, without mounting
-the image on the host. run makes an APFS clone per CPU case, boots it read/write,
-checks it offline, then launches a fresh read-only boot and checks persisted data.
-No builds, retries or VMs are performed by prepare/self-check. Each VM gets 120s.
+prepare uses unchanged Debian modules/BusyBox and native e2fsprogs, without mounting the image on the host. The
+inputs feed run_io_matrix.py, run_io_coverage.py and run_fio_admission.py (their runs boot them); self-check runs the
+judge on synthetic logs. No VM is started from this script.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import argparse
-import fcntl
 import hashlib
 import importlib.util
 import io
@@ -25,7 +23,7 @@ import sys
 import tarfile
 import time
 
-from run_virtio_rng import KVER, KERNEL_SHA, ROOT, stop_group
+from run_virtio_rng import KVER, KERNEL_SHA, ROOT
 from io_common import clone, PCI_PROBE, digest, patch, pci_errors, pci_self_test, write_json
 
 KERNEL_DEB_SHA = '7794643cf4560de2a7e3b069e8ca8511ad2a568d652ea285f0fe051f79bc9e99'
@@ -354,69 +352,6 @@ def judge(text, n, phase, expected_sha, rng, exec_mode=False, pci=False):
     return errors
 
 
-def run(args):
-    args.out.mkdir(parents=True, exist_ok=False)
-    inputs = json.loads((args.inputs / 'inputs.json').read_text())
-    for name, sha in inputs['outputs'].items(): assert digest(args.inputs / name) == sha, name
-    fsck = Path(inputs['tools']['e2fsck']['path'])
-    assert digest(fsck) == inputs['tools']['e2fsck']['sha256'], 'e2fsck binary changed'
-    pci = args.transport == 'pci'
-    write_json(args.out / 'manifest.json', {'inputs': inputs, 'cpus': args.cpus, 'rng': args.rng, **({'transport': 'pci'} if pci else {}), 'seconds_per_vm': 120,
-               'artifacts': {str(p.resolve()): digest(p) for p in (args.natemu, args.runtime, args.fexc, Path(__file__))}, 'source_root': str(ROOT)})
-    if pci and 'pci_probe' not in (args.inputs / 'rootfs/sbin/init').read_text(): raise SystemExit('--transport pci needs inputs from prepare --transport pci')
-    results = []
-    with args.lock.open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        for n in args.cpus:
-            work = args.out / f'n{n}'; work.mkdir()
-            image = work / 'root.raw'
-            checked(['cp', '-c', args.inputs / 'root.raw', image], work / 'clone.log')
-            image.chmod(0o644)      # the clone keeps the source's mode: read-only when the inputs are a cache entry
-            baseline = digest(image)
-            assert baseline == inputs['outputs']['root.raw']
-            for phase in ('write', 'verify'):
-                case = work / phase; case.mkdir(); before = digest(image)
-                command = [str(args.natemu.resolve()), '--runtime', str(args.runtime.resolve()), '--fexc', str(args.fexc.resolve()),
-                           '--kernel', str((args.inputs / 'linux').resolve()), '--initrd', str((args.inputs / 'bootstrap.cpio').resolve()),
-                           '--disk', str(image.resolve()), '--vcpus', str(n), '--ram', '2G', '--compile-cache', 'off',
-                           '--serial', str((case / 'serial.log').resolve()), '--cmdline',
-                           f'console=ttyS0 earlyprintk=serial mitigations=off nokaslr root=/dev/vda io_phase={phase} io_rng={int(args.rng)}'
-                           + (' io_exec=1' if args.exec else '')]
-                if pci: command += ['--virtio-transport', 'pci']
-                if args.rng: command += ['--rng']
-                if args.exec: command += ['--perf-log', str((case / 'perf.log').resolve())]
-                write_json(case / 'command.json', command)
-                started, timeout = time.monotonic(), False
-                env = dict(os.environ); env.pop('NATEMU_PERF_LOG', None)
-                with (case / 'stdout.log').open('wb') as stdout, (case / 'stderr.log').open('wb') as stderr:
-                    process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, env=env, start_new_session=True)
-                    try: process.wait(timeout=120)
-                    except subprocess.TimeoutExpired: timeout = True; stop_group(process)
-                    except BaseException: stop_group(process); raise
-                serial = case / 'serial.log'
-                text = serial.read_text(errors='replace').replace('\r', '') if serial.exists() else ''
-                errors = judge(text, n, phase, inputs['persisted_sha256'], args.rng, args.exec, pci)
-                io_counts = None
-                if args.exec:
-                    perf = case / 'perf.log'
-                    lines = [l for l in perf.read_text(errors='replace').splitlines() if l.startswith('io ')] if perf.exists() else []
-                    if len(lines) == 1: io_counts = json.loads(lines[0][3:])
-                    else: errors.append('missing io perf line')
-                after = digest(image)
-                if timeout or process.returncode != 0: errors.append(f'host rc={process.returncode} timeout={timeout}')
-                if 'natemu: Power(1)' not in (case / 'stderr.log').read_text(errors='replace'): errors.append('normal poweroff missing')
-                if phase == 'write' and after == baseline: errors.append('disk did not change after writes')
-                if phase == 'verify' and after != before: errors.append('read-only relaunch changed disk bytes')
-                try: checked([fsck, '-fn', image], case / 'fsck.log')
-                except RuntimeError as error: errors.append(f'offline e2fsck: {error}')
-                result = {'vcpus': n, 'phase': phase, 'seconds': time.monotonic() - started, 'returncode': process.returncode,
-                          'timeout': timeout, 'disk_before': before, 'disk_after': after, 'io_counts': io_counts, 'errors': errors, 'pass': not errors}
-                write_json(case / 'result.json', result); results.append(result); write_json(args.out / 'results.json', results)
-                print(json.dumps(result), flush=True)
-                if errors: return 1
-    return 0
-
-
 def self_check():
     for phase, mode in (('write', 'rw'), ('verify', 'ro')):
         sha = 'a' * 64
@@ -475,20 +410,12 @@ def main():
     sub = parser.add_subparsers(dest='command', required=True)
     prep = sub.add_parser('prepare')
     for name in ('rng-inputs', 'kernel-deb', 'e2fsprogs', 'out'): prep.add_argument('--' + name, type=Path, required=True)
-    prep.add_argument('--transport', choices=('mmio', 'pci'), default='mmio', help='pci: an image whose init has the PCI probe (required by run --transport pci)')
-    runner = sub.add_parser('run')
-    for name in ('natemu', 'runtime', 'fexc', 'inputs', 'out', 'lock'): runner.add_argument('--' + name, type=Path, required=True)
-    runner.add_argument('--cpus', nargs='+', type=int, choices=(1, 2, 4, 8, 16), default=[1])
-    runner.add_argument('--rng', action='store_true')
-    runner.add_argument('--transport', choices=('mmio', 'pci'), default='mmio', help='virtio transport; pci needs inputs from prepare --transport pci')
-    runner.add_argument('--exec', action='store_true', help='also run disk-loaded programs on every CPU under RNG, block and CPU load (inputs from this prepare; needs --rng)')
+    prep.add_argument('--transport', choices=('mmio', 'pci'), default='mmio', help='pci: an image whose init has the PCI probe')
     sub.add_parser('self-check')
     args = parser.parse_args()
     if args.command == 'prepare': return prepare(args)
     if args.command == 'self-check': return self_check()
-    if len(args.cpus) != len(set(args.cpus)): parser.error('duplicate CPU cases')
-    if args.exec and not args.rng: parser.error('--exec needs --rng')
-    return run(args)
+    parser.error('unknown command')
 
 
 if __name__ == '__main__':

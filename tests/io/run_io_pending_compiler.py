@@ -218,7 +218,7 @@ def main():
     sub = parser.add_subparsers(dest='action', required=True); sub.add_parser('self-check')
     prepare = sub.add_parser('prepare'); prepare.add_argument('--out', type=pathlib.Path, required=True)
     run = sub.add_parser('run')
-    for key in ('host', 'runtime', 'fexc', 'out'): run.add_argument('--' + key, type=pathlib.Path, required=True)
+    for key in ('host', 'launch', 'runtime', 'fexc', 'out'): run.add_argument('--' + key, type=pathlib.Path, required=True)
     run.add_argument('--lock', type=pathlib.Path, default=VM_LOCK)
     run.add_argument('--no-lock', action='store_true', help='the caller holds the machine (the test framework queues the case)')
     args = parser.parse_args()
@@ -233,8 +233,8 @@ def main():
                 'artifacts': {key: {'path': str(getattr(args, key)), 'sha256': digest(getattr(args, key))} for key in ('host', 'runtime', 'fexc')},
                 'limits': {'vm_launches': 1, 'seconds_per_vm': 120, 'cpus': 2, 'retained_bytes': 64 * 1024 * 1024}}
     (args.out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
-    command = [str(args.host), str(args.runtime), 'run-program', str(args.fexc), str(args.out / 'program.txt'), str(args.out),
-               '--watchdog-ms', '60000', '--compile-deadline-ms', '10000', '--ram', '0x4000000', '--code-shape', '--io-pending']
+    command = [str(args.host), '--config', str(args.launch), str(args.runtime), 'run-program', str(args.fexc), str(args.out / 'program.txt'), str(args.out),
+               '--compile-deadline-ms', '10000', '--code-shape', '--io-pending']
     (args.out / 'command.json').write_text(json.dumps(command, indent=2) + '\n')
     started, timeout = time.monotonic(), False
     with args.lock.open('a') as lock:

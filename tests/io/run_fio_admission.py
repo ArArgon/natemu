@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """Admit genuine Debian fio on the installed ext4 root; no timed benchmarks.
 
-verify-inputs is read-only. prepare builds a separate 512 MiB image without mounting.
-run performs two N=2 boots, each bounded to 240 seconds: finite verification write,
-then read-only restart verification. --restart-from repeats only the latter from
-a previously verified image. No builds, downloads or automatic retries.
+verify-inputs is read-only. prepare builds a separate 512 MiB image without mounting. The guest's judge is checked by
+self-check; no suite boots the image from this script.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import argparse
@@ -19,8 +17,6 @@ import shutil
 import stat
 import subprocess
 import tarfile
-import time
-import fcntl
 
 import run_virtio_block as block
 from io_common import clone
@@ -276,89 +272,6 @@ def judge(text, phase):
     return errors, logs, result, data[0][1] if len(data) == 1 else None
 
 
-def restart_seed(directory):
-    """Reuse only an image whose prior read-only restart passed the complete oracle."""
-    image = directory / 'root.raw'
-    result = json.loads((directory / 'verify/result.json').read_text())
-    sha = digest(image)
-    if result.get('phase') != 'verify' or result.get('pass') is not True or result.get('errors') != [] \
-            or result.get('returncode') != 0 or result.get('timeout') is not False or result.get('log_limit') is not False \
-            or result.get('disk_before') != sha or result.get('disk_after') != sha \
-            or not re.fullmatch(r'[0-9a-f]{64}', result.get('file_sha256', '')):
-        raise ValueError('restart seed is not an unchanged, verified image')
-    return image, sha, result['file_sha256']
-
-
-def run(args):
-    inputs = json.loads((args.inputs / 'inputs.json').read_text())
-    for name, sha in inputs['outputs'].items():
-        if digest(args.inputs / name) != sha: raise ValueError(f'prepared input changed: {name}')
-    previous = json.loads(args.build_manifest.read_text())
-    artifacts = {str(p.resolve()): digest(p) for p in (args.natemu, args.runtime, args.fexc)}
-    for name, sha in artifacts.items():
-        if previous['artifacts'].get(name) != sha: raise ValueError(f'binary differs from build evidence: {name}')
-    fsck = Path(inputs['tools']['e2fsck']['path'])
-    if digest(fsck) != inputs['tools']['e2fsck']['sha256']: raise ValueError('fsck changed')
-    source, source_sha, persisted = restart_seed(args.restart_from) if args.restart_from else (args.inputs / 'root.raw', inputs['outputs']['root.raw'], None)
-    phases = ('verify',) if args.restart_from else ('write', 'verify')
-    args.out.mkdir(parents=True, exist_ok=False)
-    write_json(args.out / 'manifest.json', {'purpose': 'functional tool admission only', 'inputs': inputs, 'seconds_per_vm': 240,
-        'maximum_launches': len(phases), 'artifacts': artifacts, 'build_manifest': {'path': str(args.build_manifest.resolve()), 'sha256': digest(args.build_manifest)},
-        'restart_seed': None if not args.restart_from else {'path': str(source.resolve()), 'sha256': source_sha, 'file_sha256': persisted,
-            'result_sha256': digest(args.restart_from / 'verify/result.json')},
-        'oracle_sources': {str(p.resolve()): digest(p) for p in (Path(__file__), Path(block.__file__), ROOT / 'tests/io/run_virtio_rng.py')},
-        'note': 'oracle added separately; not claimed part of the frozen production build'})
-    with args.lock.open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        image = args.out / 'root.raw'
-        checked(['cp', '-c', source, image], args.out / 'clone.log')
-        baseline, results = digest(image), []
-        if baseline != source_sha: raise ValueError('clone differs')
-        for phase in phases:
-            case = args.out / phase; case.mkdir(); before = digest(image)
-            command = [str(args.natemu.resolve()), '--runtime', str(args.runtime.resolve()), '--fexc', str(args.fexc.resolve()),
-                       '--kernel', str((args.inputs / 'linux').resolve()), '--initrd', str((args.inputs / 'bootstrap.cpio').resolve()),
-                       '--disk', str(image.resolve()), '--vcpus', '2', '--ram', '2G', '--compile-cache', 'off',
-                       '--serial', str((case / 'serial.log').resolve()), '--cmdline',
-                       f'console=ttyS0 earlyprintk=serial mitigations=off nokaslr root=/dev/vda io_phase={phase} io_rng=0']
-            write_json(case / 'command.json', command)
-            started, timed_out, log_limit = time.monotonic(), False, False
-            env = dict(os.environ); env.pop('NATEMU_PERF_LOG', None)
-            with (case / 'stdout.log').open('wb') as out, (case / 'stderr.log').open('wb') as err:
-                p = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=env, start_new_session=True)
-                try:
-                    while p.poll() is None:
-                        if time.monotonic() - started >= 240:
-                            timed_out = True; block.stop_group(p); break
-                        if sum(f.stat().st_size for f in case.glob('*.log')) > 64 << 20:
-                            log_limit = True; block.stop_group(p); break
-                        try: p.wait(timeout=0.25)
-                        except subprocess.TimeoutExpired: pass
-                except BaseException: block.stop_group(p); raise
-            serial = case / 'serial.log'
-            text = serial.read_text(errors='replace').replace('\r', '') if serial.exists() else ''
-            errors, logs, fio, content_hash = judge(text, phase)
-            exported = case / 'fio'; exported.mkdir()
-            for name, content in logs.items(): (exported / name).write_text(content)
-            after = digest(image)
-            if timed_out or p.returncode or log_limit: errors.append(f'host rc={p.returncode} timeout={timed_out} log_limit={log_limit}')
-            if 'natemu: Power(1)' not in (case / 'stderr.log').read_text(errors='replace'): errors.append('S5 poweroff missing')
-            if phase == 'write':
-                persisted = content_hash
-                if after == baseline: errors.append('write did not change image')
-            else:
-                if content_hash != persisted: errors.append('relaunch file hash differs')
-                if after != before: errors.append('read-only boot changed whole image')
-            try: checked([fsck, '-fn', image], case / 'fsck.log')
-            except RuntimeError as e: errors.append(f'filesystem check: {e}')
-            result = {'phase': phase, 'seconds': time.monotonic() - started, 'returncode': p.returncode, 'timeout': timed_out, 'log_limit': log_limit,
-                      'disk_before': before, 'disk_after': after, 'file_sha256': content_hash, 'errors': errors, 'pass': not errors}
-            write_json(case / 'result.json', result); results.append(result); write_json(args.out / 'results.json', results)
-            print(json.dumps(result), flush=True)
-            if errors: return 1
-    return 0
-
-
 def self_check():
     subprocess.run(['sh', '-n'], input=INIT, text=True, check=True)
     import tempfile
@@ -370,23 +283,6 @@ def self_check():
         try: guest(root, '/lib/cycle')
         except ValueError: pass
         else: raise AssertionError('symlink loop accepted')
-        (root / 'verify').mkdir(); (root / 'root.raw').write_bytes(b'restart seed')
-        sha = digest(root / 'root.raw')
-        good = {'phase': 'verify', 'pass': True, 'errors': [], 'returncode': 0, 'timeout': False, 'log_limit': False,
-                'disk_before': sha, 'disk_after': sha, 'file_sha256': 'a' * 64}
-        write_json(root / 'verify/result.json', good)
-        assert restart_seed(root) == (root / 'root.raw', sha, 'a' * 64)
-        for key, value in [('phase', 'write'), ('pass', False), ('errors', ['bad']), ('returncode', 1),
-                           ('timeout', True), ('log_limit', True), ('disk_before', '0' * 64),
-                           ('disk_after', '0' * 64), ('file_sha256', 'bad')]:
-            write_json(root / 'verify/result.json', {**good, key: value})
-            try: restart_seed(root)
-            except ValueError: pass
-            else: raise AssertionError(f'invalid restart seed accepted: {key}')
-        write_json(root / 'verify/result.json', good); (root / 'root.raw').write_bytes(b'changed')
-        try: restart_seed(root)
-        except ValueError: pass
-        else: raise AssertionError('changed restart image accepted')
     for phase in ('write', 'verify'):
         job = 'verify-write' if phase == 'write' else 'verify-read'
         opts = {'ioengine': 'io_uring', 'direct': '1', 'iodepth': '16', 'verify': 'crc32c', 'bs': '4k', 'size': '64m'}
@@ -414,7 +310,7 @@ def self_check():
         assert judge(text + 'FIO-ADMISSION-LOG-BEGIN result.json\n{', phase)[0]
         assert judge(text + 'FIO-ADMISSION-LOG-END result.json\n', phase)[0]
         assert judge(text + 'FIO-ADMISSION-LOG-BEGIN result.json\n{}\nFIO-ADMISSION-LOG-END result.json\n', phase)[0]
-    print('Shell syntax, guest-symlink, restart-seed and negative result-parser controls pass; no VM/fio execution.')
+    print('Shell syntax, guest-symlink and negative result-parser controls pass; no VM/fio execution.')
 
 
 def main():
@@ -424,15 +320,11 @@ def main():
         p = sub.add_parser(name)
         p.add_argument('--fio-prep', type=Path, required=True); p.add_argument('--block-inputs', type=Path, required=True)
         if name == 'prepare': p.add_argument('--out', type=Path, required=True)
-    p = sub.add_parser('run')
-    for name in ('natemu', 'runtime', 'fexc', 'inputs', 'out', 'lock', 'build-manifest'): p.add_argument('--' + name, type=Path, required=True)
-    p.add_argument('--restart-from', type=Path, help='clone root.raw from a prior passing write/restart run and repeat only the unchanged verification phase')
     sub.add_parser('self-check')
     args = parser.parse_args()
     if args.command == 'self-check': return self_check()
     if args.command == 'verify-inputs': verify_inputs(args); return 0
-    if args.command == 'prepare': return prepare(args)
-    return run(args)
+    return prepare(args)
 
 
 if __name__ == '__main__':

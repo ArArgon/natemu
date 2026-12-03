@@ -3,9 +3,13 @@
 6.12.107-1 kernel and initramfs, unchanged) used as an ordinary machine with disk, network and CPU busy at once.
 
     python3 tests/io/run_io5.py prepare --inputs DIR
-    python3 tests/io/run_io5.py run --backend natemu|qemu|kvm --inputs DIR --out DIR [--fexc FEXC] [--vcpus 4] [--ram 8]
-                                 [--speculation-barriers] [--mitigations-off] [--solo-build] [--i386] [--transport mmio|pci]
-                                 [--sample-us N]
+    python3 tests/io/run_io5.py run --backend natemu|qemu|kvm --inputs DIR --out DIR [--launch LAUNCH --natemu NATEMU]
+                                 [--vcpus 4] [--ram 8] [--mitigations-off] [--solo-build] [--i386] [--sample-us N]
+
+natemu's settings come from the launch file (`--launch`, the bench case's table in family.toml): engine (fexc, runtime, the
+page-walk barriers), machine (RAM, vCPUs, transport), the serial console on the terminal, and the disk0, nic and rng devices.
+The script sets the guest files, command line, disk path, compile cache and the timing log or profile names; its vCPUs and RAM
+(`--vcpus`, `--ram` GiB) are the other backends' options and, for natemu, read from the launch.
 
 prepare downloads and verifies the image (Debian's SHA512SUMS), extracts its /boot kernel and initramfs, and fetches the
 CPython 3.13.18 source (pinned SHA-256; signed by its release manager, checked when pinned).
@@ -38,7 +42,7 @@ with --backend kvm records: the same boots on the x86 machine NATEMU_X86_HOST un
 disk stays there, so its launches get the console checks only), whose step times are the build's times on real x86 (result.json
 `reference_host`: that machine's load and other containers before and after each boot; `times_indicative` if it was not idle).
 
-run --sample-us N (natemu; a profile, not a timing: the resident built with its `perf` and `profile` features as --runtime):
+run --sample-us N (natemu; a profile, not a timing: the resident built with its `perf` and `profile` features as the launch's engine.runtime):
 each launch samples every vCPU every N us into OUT/sample-PHASE.samples and OUT/sample-PHASE.objects (natemu --profile,
 docs/restructure/el0-sampler-plan.md), with the timing log (--perf-log implied) and natemu.profile=1 on the kernel command
 line; tests/bench/sample_report.py cuts the use launch into its steps from markers-use.tsv.
@@ -46,17 +50,16 @@ line; tests/bench/sample_report.py cuts the use launch into its steps from marke
 run --image-format qcow2 (default raw; the raw records stay comparable): natemu's qcow2 disk. INPUTS/disk.qcow2 is made once from
 disk.raw (`qemu-img convert -O qcow2 -o preallocation=metadata`, then `qemu-img resize --preallocation=metadata` to 16 GiB, so
 the run measures steady state, not allocation; the seconds go in result.json), cloned per run with `cp -c` and given as
---disk. The offline checks (e2fsck, debugfs) run on a temporary raw conversion deleted right after each launch, and
+disk0. The offline checks (e2fsck, debugfs) run on a temporary raw conversion deleted right after each launch, and
 `qemu-img check` must find nothing. If the volume cannot hold that copy (needs about the allocated size of the overlay and its base; checked first, and printed when skipped)
 the launch records `offline_skipped` and runs console_checks instead: kernel and journal error lines from the console and (verify boot) no journal recovery, but NOT e2fsck -fn, the superblock state or the files copied out. --keep-disk keeps the qcow2; `profile` steps need a raw snapshot. --image-format overlay:
 a new, empty 16 GiB qcow2 overlay over INPUTS/disk.raw made per run (`qemu-img create -b -F raw`; past the base's end it
-reads zeros), given as --disk with --set disk.disk0.backing=INPUTS/disk.raw; the same checks as qcow2, plus disk.raw's hash
+reads zeros), given as disk0 with its `backing` INPUTS/disk.raw; the same checks as qcow2, plus disk.raw's hash
 unchanged after each launch. Needs qemu-img.
 
-run --transport pci (natemu only; default mmio, natemu's transport without a configuration file): the disk, network and
-entropy devices attach as virtio-PCI functions (`--virtio-transport pci`), as QEMU's do, so that every device access goes through
-the PCI bus's BAR decoding. No bench case runs it by default (the bench tier has no opt-in case); one is the io5-solo case with
-`--transport pci` added to its command line."""
+run with the launch's `machine.transport` pci (natemu only): the disk, network and entropy devices attach as virtio-PCI
+functions, as QEMU's do, so that every device access goes through the PCI bus's BAR decoding. No bench case runs it by
+default (the bench tier has no opt-in case); one is the io5-solo case with its launch's transport set to pci."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import argparse
 import fcntl
@@ -75,8 +78,8 @@ import subprocess
 import sys
 import time
 
-from io_common import clone, IMAGE_FORMATS, ROOT, VM_LOCK, check_image_format, overlay_create, overlay_set, digest, qcow2_input, qcow2_problems, raw_of, raw_shortfall, stop_group, write_json
-from raw_root import RAW_ROOT
+from testkit.launchfile import LaunchFile
+from io_common import clone, IMAGE_FORMATS, ROOT, VM_LOCK, check_image_format, overlay_create, digest, qcow2_input, qcow2_problems, raw_of, raw_shortfall, stop_group, write_json
 from run_net_linux import lan_address
 
 IMAGE = 'debian-13-nocloud-amd64-20260914-2601'
@@ -95,8 +98,6 @@ DISK_BYTES = 16 << 30
 E2 = Path('/opt/homebrew/opt/e2fsprogs/sbin')
 QEMU = '/opt/homebrew/bin/qemu-system-x86_64'
 QCPU = 'Haswell,-pcid,-hle,-rtm,-invpcid,-tsc-deadline,-erms,-mca,-mce,+sha-ni,+adx,+clflushopt,+clwb,+smep,+umip'  # tools/bench
-FEXC_PIN = 'fexc-ac479dd-20261119/obj/fexc'
-FEXC = RAW_ROOT / FEXC_PIN
 CMDLINE = (f'root=PARTUUID={ROOT_PARTUUID} ro console=ttyS0,115200 consoleblank=0 '   # the image's grub entry minus tty0/earlyprintk
            'systemd.set_credential=firstboot.locale:C.UTF-8 systemd.set_credential=firstboot.timezone:UTC '
            'systemd.set_credential=firstboot.keymap:us systemd.set_credential=passwd.plaintext-password.root:natemu')
@@ -354,16 +355,14 @@ def prepare(inputs):
 
 def command(args, disk, cache, phase='use'):
     cmdline = CMDLINE + (' mitigations=off' if args.mitigations_off else '') + (' natemu.profile=1' if getattr(args, 'sample_us', None) else '')
-    if args.backend == 'natemu':
-        return [getattr(args, 'natemu', None) or ROOT / 'target/release/natemu'] + (['--runtime', args.runtime] if getattr(args, 'runtime', None) else []) + ['--fexc', args.fexc, '--kernel', args.inputs / 'vmlinuz', '--initrd',
-                args.inputs / 'initrd.img', '--cmdline', cmdline, '--ram', f'{args.ram}G', '--vcpus', str(args.vcpus),
-                '--serial-stdin', '--disk', disk, '--net', '--rng', '--compile-cache', cache] + \
-               (overlay_set(args.inputs / 'disk.raw') if getattr(args, 'image_format', 'raw') == 'overlay' else []) + \
-               (['--speculation-barriers'] if args.speculation_barriers else []) + \
-               (['--virtio-transport', 'pci'] if getattr(args, 'transport', 'mmio') == 'pci' else []) + \
-               (['--perf-log', args.out / f'perf-{phase}.log'] if args.perf_log else []) + \
-               [w for kv in getattr(args, 'natemu_set', []) for w in ('--set', kv)] + \
-               (['--profile', args.out / f'sample-{phase}', '--profile-us', str(args.sample_us)] if getattr(args, 'sample_us', None) else [])
+    if args.backend == 'natemu':   # the framework's launch with this launch's run-time settings, saved as OUT/launch-PHASE.toml
+        lf = (LaunchFile.load(args.launch).set('boot.kernel.image', str(args.inputs / 'vmlinuz')).set('boot.kernel.initrd', str(args.inputs / 'initrd.img'))
+              .set('boot.kernel.cmdline', cmdline).set('disk.disk0.path', str(disk)).set('engine.compile_cache', str(cache)))
+        if getattr(args, 'image_format', 'raw') == 'overlay': lf.set('disk.disk0.backing', str((args.inputs / 'disk.raw').resolve()))
+        if args.perf_log: lf.set('debug.run.perf_log', str(args.out / f'perf-{phase}.log'))
+        if getattr(args, 'sample_us', None): lf.set('debug.profile.name', str(args.out / f'sample-{phase}')).set('debug.profile.interval_us', args.sample_us)
+        return [getattr(args, 'natemu', None) or ROOT / 'target/release/natemu', '--config', lf.save(args.out / f'launch-{phase}.toml'),
+                *(w for kv in getattr(args, 'natemu_set', []) for w in ('--set', kv))]
     if args.backend == 'kvm':   # the x86 reference machine: Debian's QEMU (the run's snapshot) in the builds' container, as ltp32's reference boots
         qemu = ('qemu-system-x86_64 -enable-kvm -cpu host,-pku -nodefaults -display none -serial stdio -no-reboot '
                 f'-m {args.ram * 1024} -smp {args.vcpus} -kernel /b/vmlinuz -initrd /b/initrd.img -append {shlex.quote(cmdline)} '
@@ -489,8 +488,25 @@ def judge(work, phase, code, timed_out, i386=False, reference=False):
     return {'steps': steps, 'values': values, 'problems': problems}
 
 
+def from_launch(args):
+    """natemu: the vCPUs, RAM (GiB), transport and page-walk barriers its launch file names (the other backends' options come from the command line)."""
+    args.transport, args.speculation_barriers = 'mmio', False
+    if args.backend != 'natemu': return
+    lf = LaunchFile.load(args.launch)
+    args.vcpus, args.ram = int(lf.get('machine.vcpus', 1)), int(size(lf.get('machine.ram', '2G')) >> 30)
+    args.transport = lf.get('machine.transport.disk') or 'mmio'
+    args.speculation_barriers = bool(lf.get('engine.speculation_barriers', False))
+
+
+def size(value):
+    """A launch size (bytes, or a K/M/G string) in bytes."""
+    if isinstance(value, int): return value
+    text = str(value).strip()
+    return int(text[:-1]) << {'K': 10, 'M': 20, 'G': 30}[text[-1].upper()] if text[-1].upper() in 'KMG' else int(text, 0)
+
+
 def run(args):
-    if args.transport == 'pci' and args.backend != 'natemu': raise SystemExit('--transport pci is a natemu option')
+    from_launch(args)
     overlay = check_image_format(args.image_format) == 'overlay'
     qcow = args.image_format != 'raw'
     args.out.mkdir(parents=True)
@@ -618,6 +634,7 @@ esac
 
 def profile(args):
     """Boots each step from a clone of the snapshot; windows.json maps STEP:NAME to its host [start, end] ns."""
+    from_launch(args)
     args.out.mkdir(parents=True)
     serve = args.out / 'serve'; serve.mkdir()
     (serve / 'io5.sh').write_text(PROFILE.replace('@PYTESTS@', PYTESTS).replace('@KSHA@', LINUX_SHA))
@@ -658,7 +675,7 @@ def profile(args):
     finally:
         stop_group(server)
     write_json(args.out / 'windows.json', windows)
-    write_json(args.out / 'profile.json', {'steps': args.steps, 'snapshot': str(args.snapshot), 'runtime': str(args.runtime),
+    write_json(args.out / 'profile.json', {'steps': args.steps, 'snapshot': str(args.snapshot), 'runtime': str(LaunchFile.load(args.launch).get('engine.runtime')) if args.backend == 'natemu' else None,
                                            'mitigations_off': args.mitigations_off, 'ok': ok,
                                            'allocated': allocated, 'snapshot_allocated': args.snapshot.stat().st_blocks * 512,
                                            'contended': contended,
@@ -675,10 +692,9 @@ def main():
     r.add_argument('--backend', choices=('natemu', 'qemu', 'kvm'), required=True, help='kvm: on the x86 reference machine NATEMU_X86_HOST (ssh, Docker, /dev/kvm), which records --i386\'s check; console checks only')
     r.add_argument('--inputs', type=Path, required=True); r.add_argument('--out', type=Path, required=True)
     r.add_argument('--natemu', type=Path, help='the natemu binary (default: target/release/natemu)')
-    r.add_argument('--runtime', type=Path, help='the resident natemu-runtime (default: beside the binary)')
-    r.add_argument('--fexc', type=Path, default=FEXC); r.add_argument('--vcpus', type=int, default=4)
-    r.add_argument('--ram', type=int, default=8, help='GiB'); r.add_argument('--limit', type=int, default=7200, help='use-phase seconds')
-    r.add_argument('--speculation-barriers', action='store_true', help="natemu's page-walk barriers (RDCL_NO: Linux runs without PTI)")
+    r.add_argument('--launch', type=Path, help="natemu: the framework's launch file (see the docstring)")
+    r.add_argument('--vcpus', type=int, default=4, help='qemu, kvm')
+    r.add_argument('--ram', type=int, default=8, help='GiB; qemu, kvm'); r.add_argument('--limit', type=int, default=7200, help='use-phase seconds')
     r.add_argument('--mitigations-off', action='store_true', help='add mitigations=off to the kernel command line (both backends)')
     r.add_argument('--solo-build', action='store_true', help='diagnostic: after the manifest, configure and make the source again alone')
     r.add_argument('--i386', action='store_true', help='the 32-bit toolchain build: configure and make alone (no loops or tests), then again by a Debian i386 userland installed in /i386')
@@ -688,16 +704,14 @@ def main():
     r.add_argument('--lock', type=Path, default=VM_LOCK); r.add_argument('--keep-disk', action='store_true')
     r.add_argument('--image-format', choices=IMAGE_FORMATS, default='raw', help='raw (default), qcow2 or overlay (see the docstring)')
     r.add_argument('--natemu-set', action='append', default=[], metavar='KEY=VALUE', help='natemu: passed on as --set KEY=VALUE (the bench harness turns the platform devices off with it)')
-    r.add_argument('--transport', choices=('mmio', 'pci'), default='mmio', help='natemu virtio transport (see the docstring)')
     f = sub.add_parser('profile', help='one step per boot from a snapshot disk, with the timing log')
     f.add_argument('--snapshot', type=Path, required=True); f.add_argument('--inputs', type=Path, required=True)
     f.add_argument('--out', type=Path, required=True); f.add_argument('--steps', nargs='+', required=True,
                    choices=('boot', 'configure', 'configure2', 'micro', 'cfile', 'forkexec', 'forkexit', 'trap-pcmp', 'trap-rdtsc', 'trap-seg', 'trap-loop', 'trap-none', 'make', 'make-net', 'make-disk', 'make-rng', 'pytest', 'timerfd', 'trim'))
-    f.add_argument('--runtime', type=Path, help='the resident (a `perf` build for 5 ms bucket snapshots)')
+    f.add_argument('--launch', type=Path, help="natemu: the framework's launch file (engine.runtime a `perf` build for 5 ms bucket snapshots)")
     f.add_argument('--natemu', type=Path, help='the natemu binary (default: target/release/natemu)')
-    f.add_argument('--fexc', type=Path, default=FEXC); f.add_argument('--vcpus', type=int, default=4)
-    f.add_argument('--ram', type=int, default=8); f.add_argument('--limit', type=int, default=3600)
-    f.add_argument('--mitigations-off', action='store_true'); f.add_argument('--speculation-barriers', action='store_true')
+    f.add_argument('--vcpus', type=int, default=4, help='qemu'); f.add_argument('--ram', type=int, default=8, help='GiB; qemu'); f.add_argument('--limit', type=int, default=3600)
+    f.add_argument('--mitigations-off', action='store_true')
     f.add_argument('--lock', type=Path, default=VM_LOCK)
     f.add_argument('--no-perf-log', dest='perf_log', action='store_false', help='timing only (no timing log, no request logs)')
     f.add_argument('--backend', choices=('natemu', 'qemu'), default='natemu', help='qemu: the same steps under QEMU (no timing log)')
@@ -705,6 +719,7 @@ def main():
     f.set_defaults(perf_log=True)
     args = a.parse_args()
     if args.cmd == 'prepare': prepare(args.inputs); return 0
+    if args.backend == 'natemu' and args.launch is None: a.error('--backend natemu needs --launch')
     if args.cmd == 'profile': signal.signal(signal.SIGTERM, lambda *_: sys.exit(3)); return profile(args)
     if args.sample_us is not None:
         if args.backend != 'natemu' or args.sample_us < 1: a.error('--sample-us N: natemu only, N at least 1')

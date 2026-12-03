@@ -21,6 +21,8 @@ import struct
 import subprocess
 import zlib
 
+from testkit.launch import Natemu
+from testkit.launchfile import LaunchFile
 import run_io_matrix as matrix
 from io_common import clone
 admission, block = matrix.admission, matrix.block
@@ -435,9 +437,9 @@ def run(args):
     artifacts = {str(args.executable): digest(args.executable)}
     build_binding = None
     if args.backend == 'natemu':
-        if any(p is None for p in (args.runtime, args.fexc, args.build_manifest)):
-            raise ValueError('natemu requires runtime, fexc and build-manifest')
-        artifacts.update({str(p): digest(p) for p in (args.runtime, args.fexc)})
+        if args.launch is None or args.build_manifest is None: raise ValueError('natemu requires --launch and --build-manifest')
+        launch = LaunchFile.load(args.launch)
+        artifacts.update({str(Path(launch.get(k)).resolve()): digest(launch.get(k)) for k in ('engine.runtime', 'engine.fexc')})
         build = json.loads(args.build_manifest.read_text())
         if any(build['artifacts'].get(p) != h for p, h in artifacts.items()): raise ValueError('build binding')
         build_binding = {'path': str(args.build_manifest), 'sha256': digest(args.build_manifest)}
@@ -468,16 +470,17 @@ def run(args):
             case = args.out / phase; case.mkdir(); before = digest(image)
             cmdline = f'console=ttyS0 earlyprintk=serial mitigations=off nokaslr root=/dev/vda io_phase={phase} io_rng=0'
             if args.backend == 'natemu':
-                command = [str(args.executable), '--runtime', str(args.runtime), '--fexc', str(args.fexc), '--kernel', str(args.inputs / 'linux'),
-                    '--initrd', str(args.inputs / 'bootstrap.cpio'), '--disk', str(image), '--vcpus', '4', '--ram', '2G',
-                    '--compile-cache', 'off', '--serial', str(case / 'serial.log'), '--cmdline', cmdline]
+                vm = Natemu(args.executable, copy.deepcopy(launch).set('boot.kernel.image', str(args.inputs / 'linux'))
+                            .set('boot.kernel.initrd', str(args.inputs / 'bootstrap.cpio')).set('boot.kernel.cmdline', cmdline)
+                            .set('disk.disk0.path', str(image)).set('serial.output', str(case / 'serial.log')), case)
+                result = matrix.execute(case, 900 if phase == 'write' else 120, vm=vm)
             else:
                 # Same reference machine/device/cache contract as the existing ordinary-disk matrix.
                 command = [str(args.executable), '-machine', 'pc-i440fx-11.1', '-accel', 'tcg,thread=multi', '-cpu', 'max', '-smp', '4',
                     '-m', '2048', '-nodefaults', '-display', 'none', '-monitor', 'none', '-no-reboot', '-serial', 'file:' + str(case / 'serial.log'),
                     '-kernel', str(args.inputs / 'linux'), '-initrd', str(args.inputs / 'bootstrap.cpio'), '-append', cmdline,
                     '-drive', f'file={image},format=raw,if=none,id=disk,cache=writeback,aio=threads', '-device', matrix.baselines.DEVICE]
-            result = matrix.execute(command, case, 900 if phase == 'write' else 120)
+                result = matrix.execute(case, 900 if phase == 'write' else 120, command=command)
             serial = case / 'serial.log'; text = serial.read_text(errors='replace').replace('\r', '') if serial.exists() else ''
             errors, logs, data, hashes = judge(text, phase)
             exported = case / 'guest'; exported.mkdir()
@@ -638,7 +641,8 @@ def main():
     a = sub.add_parser('run')
     a.add_argument('--backend', choices=('natemu', 'qemu'), default='natemu')
     for n in ('executable', 'inputs', 'out', 'lock'): a.add_argument('--' + n, type=Path, required=True)
-    for n in ('runtime', 'fexc', 'build-manifest'): a.add_argument('--' + n, type=Path)
+    a.add_argument('--launch', type=Path, help="natemu: the framework's launch file (engine, machine.ram and vcpus, machine.transport, the [[disk]] disk0)")
+    a.add_argument('--build-manifest', type=Path)
     args = p.parse_args()
     for k, v in vars(args).items():
         if isinstance(v, Path): setattr(args, k, v.resolve())

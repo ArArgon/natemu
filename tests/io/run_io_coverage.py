@@ -2,13 +2,15 @@
 """Stock-Linux block coverage through the normal CLI: partitioned disks, guest reboot, a full guest filesystem and
 host-side write failures. Correctness only (no timing claims); each VM gets 120 s; the VM lock is held shared.
 
-    python3 tests/io/run_io_coverage.py --fexc FEXC --out DIR [--cases C ...] [--inputs BLOCK_INPUTS] [--transport mmio|pci]
+    python3 tests/io/run_io_coverage.py --launch LAUNCH --natemu NATEMU --out DIR [--cases C ...] [--inputs BLOCK_INPUTS]
     python3 tests/io/run_io_coverage.py self-check
 
 The kernel, the stock Debian modules (virtio_mmio, virtio_blk, ext4 and its dependencies) and BusyBox come from a
 tests/io/run_virtio_block.py prepare directory (--inputs, default the November 8 IO3 inputs); its /init is replaced by
 INIT below, which runs the case from the initramfs and uses the disk as a data disk. Images are sparse, built here with
 native e2fsprogs (mke2fs -E offset=, e2fsck 'IMAGE?offset=') and a Python GPT/MBR writer; each case gets an APFS clone.
+The launch file (`--launch`, the case's table in family.toml) names the engine, RAM, vCPUs and transport (`machine.transport`
+mmio or pci: pci adds a guest probe and its checks); the script sets the guest files, command line and devices.
 Every case is a write launch then a fresh verify launch of the same image, and each launch is judged on the guest's
 markers and on the host: exit status and stop, image changed or unchanged, offline fsck of every ext4, and where
 stated the exact image bytes.
@@ -48,12 +50,12 @@ Cases (the guest kernel has CONFIG_EFI_PARTITION=y and CONFIG_MSDOS_PARTITION=y 
                  below succeed, a FLUSH afterwards and every later read succeed; the image is compared byte for byte
                  with its exact expected contents (the straddling request's landed 2048-byte prefix included: no
                  rollback is promised) and a relaunch without the limit reads it back.
-  multidisk      (not in the default list; `--cases multidisk`, with the default --transport mmio) three disks of 8, 16 and 24 MiB
-                 listed in a config file, launched four ways: all MMIO, all PCI, disks MMIO with the entropy device on PCI,
+  multidisk      (not in the default list; `--cases multidisk`, with the launch's transport mmio) three disks of 8, 16 and 24 MiB
+                 listed in the launch, launched four ways: all MMIO, all PCI, disks MMIO with the entropy device on PCI,
                  disks PCI with the entropy device on MMIO. The guest checks that /dev/vda, vdb, vdc are the listed disks in
                  order (size, GET_ID serial = host device and inode, the first 4 KiB), that there is no vdd, reads each disk
                  (rough speed line) and writes a block to each; the host checks every image's bytes.
-  readonly       (not in the default list; `--cases readonly`, with the default --transport mmio) read-only disks end to end,
+  readonly       (not in the default list; `--cases readonly`, with the launch's transport mmio) read-only disks end to end,
                  on MMIO and on PCI, in three positions: [rw, ISO, raw ext4] and [ISO, rw]. The ISO is made by `hdiutil
                  makehybrid -iso -joliet`; the guest needs isofs.ko, taken from the pinned Debian kernel package
                  (--kernel-deb). The guest checks the device's read-only flag (1; the writable disk 0), no write cache,
@@ -61,8 +63,8 @@ Cases (the guest kernel has CONFIG_EFI_PARTITION=y and CONFIG_MSDOS_PARTITION=y 
                  device, a write in the file system) fails; the writable disk gets its block; the host checks that the ISO and
                  the ext4 image are byte-identical afterwards. A last launch pair runs two VMs at once on one read-only ISO
                  (the shared lock): both boot, and while both hold it a writable lock on the file and a writable launch are refused.
-  sharedintx     (not in the default list; `--cases sharedintx`, with the default --transport mmio) PCI functions sharing
-                 INTx lines (design step 6), every device on PCI from a config file (disks, NIC, entropy). load: `pci=nomsi`
+  sharedintx     (not in the default list; `--cases sharedintx`, with the launch's transport mmio) PCI functions sharing
+                 INTx lines (design step 6), every device on PCI (disks, NIC, entropy). load: `pci=nomsi`
                  (INTx only), 8 disks at 1 and 4 vCPUs and 29 disks (every slot) at 4 vCPUs; the guest checks the disks
                  are at their slots in list order and that IO-APIC lines carry several virtio devices, then in four
                  overlapping rounds writes a 4 MiB random pattern to every disk at once (direct I/O, 4/16/64 KiB blocks)
@@ -109,6 +111,8 @@ import time
 import uuid
 import zlib
 
+from testkit.launch import Natemu
+from testkit.launchfile import LaunchFile
 from io_common import STARTUP_LINE, ROOT, VM_LOCK, digest, stop_group, write_json
 from raw_root import RAW_ROOT
 from io_common import clone, PCI_PROBE, patch, pci_errors, pci_self_test, qcow2_convert, qcow2_problems, raw_of, need_qemu_img
@@ -757,12 +761,6 @@ def overlay_errors(o):
     return errors
 
 
-def overlay_config(path, disk, backing):
-    q = lambda p: json.dumps(str(p))
-    path.write_text(f'[[disk]]\nid = "disk0"\npath = {q(disk)}\n' + (f'backing = {q(backing)}\n' if backing else ''))
-    return path
-
-
 def refusal_errors(r):
     """A refused launch: nonzero exit before any boot, the expected message, the overlay's bytes unchanged."""
     errors = [] if r['rc'] not in (0, None) and not r['timeout'] else [f'not refused (exit {r["rc"]}, timeout {r["timeout"]})']
@@ -779,12 +777,12 @@ def overlay_refusals(args, work, image, base):
     subprocess.run([need_qemu_img(), 'create', '-q', '-f', 'qcow2', '-b', str(base.resolve()), '-F', 'raw', str(made)], check=True, capture_output=True)
     named = str(base.resolve())
     results = []
-    for name, disk, config, messages in (
+    for name, disk, backing, messages in (
             ('no-backing', image, None, [f'add backing = "{named}"', f'--set disk.disk0.backing={named}']),
-            ('mismatch', made, overlay_config(work / 'mismatch.toml', made, other), [f'is based on {named}, not on the backing {other}'])):
+            ('mismatch', made, other, [f'is based on {named}, not on the backing {other}'])):
         launch_dir = work / name; launch_dir.mkdir()
         before = digest(disk)
-        rc, timeout, seconds = launch(args, 'gpt', 'verify', disk, launch_dir, 0, config)
+        rc, timeout, seconds = launch(args, 'gpt', 'verify', disk, launch_dir, 0, backing)
         serial = launch_dir / 'serial.log'
         r = {'name': name, 'rc': rc, 'timeout': timeout, 'stderr': (launch_dir / 'stderr.log').read_text(errors='replace'), 'messages': messages,
              'booted': serial.exists() and 'COV-BEGIN' in serial.read_text(errors='replace'), 'unchanged': digest(disk) == before}
@@ -795,27 +793,25 @@ def overlay_refusals(args, work, image, base):
     return results
 
 
-def launch(args, case, phase, image, work, limit, config=None):
-    """One launch; CONFIG (a config file listing the disk) replaces --disk IMAGE and makes the transport explicit."""
-    disk = ['--config', str(config), '--virtio-transport', args.transport] if config else ['--disk', str(image)]
-    command = [str(args.natemu), '--runtime', str(args.runtime), '--fexc', str(args.fexc), '--kernel', str(args.prepared / 'linux'),
-               '--initrd', str(args.prepared / 'initramfs.cpio')] + disk + ['--vcpus', '2', '--ram', '1G',
-               '--compile-cache', 'off', '--serial', str(work / 'serial.log'), '--cmdline',
-               f'console=ttyS0 earlyprintk=serial mitigations=off nokaslr cov_case={case} cov_phase={phase}' + EXTRA.get(case, '')]
-    if args.transport == 'pci' and not config: command += ['--virtio-transport', 'pci']
-    write_json(work / 'command.json', {'command': command, 'rlimit_fsize': limit})
+def boot_launch(args, cmdline):
+    """The framework's launch with this launch's guest files and command line."""
+    return (LaunchFile.load(args.launch).set('boot.kernel.image', str(args.prepared / 'linux'))
+            .set('boot.kernel.initrd', str(args.prepared / 'initramfs.cpio')).set('boot.kernel.cmdline', cmdline))
+
+
+def launch(args, case, phase, image, work, limit, backing=None):
+    """One launch of IMAGE as disk0 (a qcow2 overlay over BACKING when given) under an RLIMIT_FSIZE of LIMIT bytes (0: none)."""
+    lf = (boot_launch(args, f'console=ttyS0 earlyprintk=serial mitigations=off nokaslr cov_case={case} cov_phase={phase}' + EXTRA.get(case, ''))
+          .set('disk.disk0.path', str(image)).set('serial.output', str(work / 'serial.log')))
+    if backing: lf.set('disk.disk0.backing', str(backing))
     def limited():
         signal.signal(signal.SIGXFSZ, signal.SIG_IGN)    # inherited across exec: the write fails with EFBIG instead
         resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
-    env = dict(os.environ); env.pop('NATEMU_PERF_LOG', None)
-    started, timeout = time.monotonic(), False
-    with (work / 'stdout.log').open('wb') as out, (work / 'stderr.log').open('wb') as err:
-        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=env, start_new_session=True,
-                                   preexec_fn=limited if limit else None)
-        try: process.wait(timeout=120)
-        except subprocess.TimeoutExpired: timeout = True; stop_group(process)
-        except BaseException: stop_group(process); raise
-    return process.returncode, timeout, time.monotonic() - started
+    started = time.monotonic()
+    vm = Natemu(args.natemu, lf, work, preexec_fn=limited if limit else None).start()
+    try: timeout = vm.wait(120) is None
+    finally: vm.stop()
+    return vm.exit_status, timeout, time.monotonic() - started
 
 
 MULTI_SIZES = (8 * MiB, 16 * MiB, 24 * MiB)
@@ -853,40 +849,21 @@ def multidisk_written(paths):
 
 
 def multidisk_launch(args, name, disk_t, other_t, work):
-    """One three-disk launch from a config file (the only way to list several disks); returns the result entry."""
+    """One three-disk launch (the launch's device list replaced); returns the result entry."""
     paths = multidisk_images(work)
     facts = multidisk_facts(paths)
-    q = lambda p: json.dumps(str(p))
-    cmdline = 'console=ttyS0 earlyprintk=serial mitigations=off nokaslr cov_case=multidisk cov_phase=write'
-    config = work / 'vm.toml'
-    config.write_text(f"""[machine]
-ram = "1G"
-vcpus = 2
-transport = {{ disk = "{disk_t}", nic = "{other_t}", rng = "{other_t}" }}
-[serial]
-output = {q(work / 'serial.log')}
-[engine]
-fexc = {q(args.fexc)}
-runtime = {q(args.runtime)}
-compile_cache = "off"
-[boot.kernel]
-image = {q(args.prepared / 'linux')}
-initrd = {q(args.prepared / 'initramfs.cpio')}
-cmdline = {q(cmdline)}
-""" + ''.join(f'[[disk]]\nid = "d{i}"\npath = {q(p)}\n' for i, p in enumerate(paths)) + '[[rng]]\nid = "rng0"\n')
-    command = [str(args.natemu), '--config', str(config)]
-    write_json(work / 'command.json', {'command': command})
-    env = dict(os.environ); env.pop('NATEMU_PERF_LOG', None)
-    started, timeout = time.monotonic(), False
-    with (work / 'stdout.log').open('wb') as out, (work / 'stderr.log').open('wb') as err:
-        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=env, start_new_session=True)
-        try: process.wait(timeout=120)
-        except subprocess.TimeoutExpired: timeout = True; stop_group(process)
-        except BaseException: stop_group(process); raise
+    lf = (boot_launch(args, 'console=ttyS0 earlyprintk=serial mitigations=off nokaslr cov_case=multidisk cov_phase=write')
+          .set('machine.transport', {'disk': disk_t, 'nic': other_t, 'rng': other_t})
+          .set('disk', [{'id': f'd{i}', 'path': str(p)} for i, p in enumerate(paths)]).set('rng', [{'id': 'rng0'}])
+          .set('serial.output', str(work / 'serial.log')))
+    started = time.monotonic()
+    vm = Natemu(args.natemu, lf, work).start()
+    try: timeout = vm.wait(120) is None
+    finally: vm.stop()
     seconds = time.monotonic() - started
     text = (work / 'serial.log').read_text(errors='replace').replace('\r', '') if (work / 'serial.log').exists() else ''
     stderr = (work / 'stderr.log').read_text(errors='replace')
-    host = {'rc': process.returncode, 'timeout': timeout, 'stop': last_stop(stderr),
+    host = {'rc': vm.exit_status, 'timeout': timeout, 'stop': last_stop(stderr),
             'backend_errors': [l for l in stderr.splitlines() if l.startswith('virtio-block: ')],
             'changed': True, 'fsck': [], 'table': True, 'exact': None,
             'disks': facts, 'transport': disk_t, 'written': multidisk_written(paths)}
@@ -894,7 +871,7 @@ cmdline = {q(cmdline)}
     speed = re.search(r'^COV-SPEED t0=([\d.]+) t1=([\d.]+)$', text, re.M)
     mibs = round(384 / max(float(speed[2]) - float(speed[1]), 0.01), 1) if speed else None
     for path in paths: path.unlink()
-    entry = {'phase': name, 'seconds': round(seconds, 1), 'read_mib_s': mibs, 'rc': process.returncode, 'stop': host['stop'], 'errors': errors}
+    entry = {'phase': name, 'seconds': round(seconds, 1), 'read_mib_s': mibs, 'rc': vm.exit_status, 'stop': host['stop'], 'errors': errors}
     print(json.dumps({'case': 'multidisk', **entry}), flush=True)
     return entry
 
@@ -927,32 +904,17 @@ def readonly_iso(work):
 
 
 def readonly_config(args, work, name, transport, disks, cmdline):
-    """A config file with DISKS ((path, readonly) in list order); returns the command line."""
-    q = lambda p: json.dumps(str(p))
-    config = work / f'{name}.toml'
-    config.write_text(f"""[machine]
-ram = "1G"
-vcpus = 2
-transport = {{ disk = "{transport}", nic = "{transport}", rng = "{transport}" }}
-[serial]
-output = {q(work / (name + '-serial.log'))}
-[engine]
-fexc = {q(args.fexc)}
-runtime = {q(args.runtime)}
-compile_cache = "off"
-[boot.kernel]
-image = {q(args.prepared / 'linux')}
-initrd = {q(args.prepared / 'initramfs.cpio')}
-cmdline = {q(cmdline)}
-""" + ''.join(f'[[disk]]\nid = "d{i}"\npath = {q(p)}\nreadonly = {"true" if ro else "false"}\n' for i, (p, ro) in enumerate(disks)))
-    return [str(args.natemu), '--config', str(config)]
+    """A launch (not started) with DISKS ((path, readonly) in list order), in WORK/NAME: its serial.log, stdout.log and stderr.log."""
+    lf = (boot_launch(args, cmdline).set('machine.transport', {'disk': transport, 'nic': transport, 'rng': transport})
+          .set('disk', [{'id': f'd{i}', 'path': str(p), 'readonly': bool(ro)} for i, (p, ro) in enumerate(disks)]))
+    return Natemu(args.natemu, lf, work / name)
 
 
 def readonly_judge(work, name, phase, process, timeout, rw, iso, iso_sha, ext, layout, before):
     """(errors, host facts) of one finished launch."""
-    log = work / (name + '-serial.log')
+    log = work / name / 'serial.log'
     text = log.read_text(errors='replace').replace('\r', '') if log.exists() else ''
-    stderr = (work / (name + '-stderr.log')).read_text(errors='replace')
+    stderr = (work / name / 'stderr.log').read_text(errors='replace')
     a = fixtures()[0]
     data = rw.read_bytes()[:16384]
     size = {'rw': RO_RW_SIZE, 'iso': iso.stat().st_size, 'ext': ext.stat().st_size if ext else 0}
@@ -979,13 +941,11 @@ def readonly_launch(args, name, transport, layout_name, work):
     cmdline = 'console=ttyS0 earlyprintk=serial mitigations=off nokaslr cov_case=readonly cov_phase=write cov_rw=%s cov_iso=%s' % (dev['rw'], dev['iso'])
     if ext: cmdline += ' cov_ext=' + dev['ext']
     before = (digest(iso), digest(ext) if ext else None)
-    command = readonly_config(args, work, name, transport, [paths[role] for role, _ in layout], cmdline)
-    started, timeout = time.monotonic(), False
-    with (work / (name + '-stdout.log')).open('wb') as out, (work / (name + '-stderr.log')).open('wb') as err:
-        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
-        try: process.wait(timeout=120)
-        except subprocess.TimeoutExpired: timeout = True; stop_group(process)
-        except BaseException: stop_group(process); raise
+    vm = readonly_config(args, work, name, transport, [paths[role] for role, _ in layout], cmdline)
+    started = time.monotonic()
+    try: timeout = vm.start().wait(120) is None
+    finally: vm.stop()
+    process = vm.proc
     errors, host = readonly_judge(work, name, 'write', process, timeout, rw, iso, iso_sha, ext, layout, before)
     for path in (rw, iso, ext):
         if path: path.unlink()
@@ -1002,15 +962,13 @@ def readonly_share(args, work):
     cmdline = 'console=ttyS0 earlyprintk=serial mitigations=off nokaslr cov_case=readonly cov_phase=share cov_rw=vdb cov_iso=vda'
     vms, errors, started = [], [], time.monotonic()
     def holds(n):    # the guest prints a COV-HOLD line every second for 25 s while it has the ISO
-        log = work / f'vm{n}-serial.log'
+        log = work / f'vm{n}' / 'serial.log'
         return log.read_text(errors='replace').count('COV-HOLD ') if log.exists() else 0
     try:
         for n in (1, 2):
             rw = work / f'rw{n}.raw'
             with rw.open('xb') as f: f.truncate(RO_RW_SIZE)
-            command = readonly_config(args, work, f'vm{n}', 'mmio', [(iso, True), (rw, False)], cmdline)
-            with (work / f'vm{n}-stdout.log').open('wb') as out, (work / f'vm{n}-stderr.log').open('wb') as err:
-                vms.append((subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True), rw))
+            vms.append((readonly_config(args, work, f'vm{n}', 'mmio', [(iso, True), (rw, False)], cmdline).start().proc, rw))
         deadline = time.monotonic() + 100
         while time.monotonic() < deadline and not (holds(1) and holds(2)) and all(p.poll() is None for p, _ in vms): time.sleep(0.5)
         if not (holds(1) and holds(2)): errors.append('both guests did not reach the hold point')
@@ -1020,14 +978,14 @@ def readonly_share(args, work):
                 try: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB); errors.append('an exclusive lock on the shared ISO succeeded')
                 except BlockingIOError: pass
                 fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            command = readonly_config(args, work, 'writer', 'mmio', [(iso, False)], cmdline)
-            writer = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-            try: _, werr = writer.communicate(timeout=60)
-            except subprocess.TimeoutExpired:
-                stop_group(writer); errors.append('a writable launch on the shared ISO did not exit (it was not refused by the lock)')
+            writer = readonly_config(args, work, 'writer', 'mmio', [(iso, False)], cmdline).start()
+            try: code = writer.wait(60)
+            finally: writer.stop()
+            if code is None: errors.append('a writable launch on the shared ISO did not exit (it was not refused by the lock)')
             else:
-                if writer.returncode == 0 or b'disk lock: held by another process' not in werr:
-                    errors.append(f'a writable launch on the shared ISO was not refused by the lock (rc={writer.returncode}): {werr[-300:]!r}')
+                werr = writer.stderr()
+                if code == 0 or 'disk lock: held by another process' not in werr:
+                    errors.append(f'a writable launch on the shared ISO was not refused by the lock (rc={code}): {werr[-300:]!r}')
             # Both VMs held the lock at once: each is still running and prints a further COV-HOLD line after the tests above.
             end = time.monotonic() + 15
             while time.monotonic() < end and not (holds(1) > seen[0] and holds(2) > seen[1]): time.sleep(0.5)
@@ -1114,40 +1072,21 @@ def sharedintx_judge(text, host, phase, n):
 
 
 def sharedintx_launch(args, name, n, vcpus, phase, extra, work):
-    """One launch, every device on PCI from a config file; returns the result entry."""
+    """One launch, every device on PCI; returns the result entry."""
     paths = []
     for k in range(n):
         path = work / f'd{k}.raw'
         with path.open('xb') as f: f.truncate(SHARED_SIZE)
         paths.append(path)
     names = [vd_name(k) for k in range(n)]
-    q = lambda p: json.dumps(str(p))
     cmdline = f'console=ttyS0 earlyprintk=serial mitigations=off nokaslr cov_case=sharedintx cov_phase={phase} cov_disks={",".join(names)}' + extra
-    config = work / 'vm.toml'
-    config.write_text(f"""[machine]
-ram = "1G"
-vcpus = {vcpus}
-transport = {{ disk = "pci", nic = "pci", rng = "pci" }}
-[serial]
-output = {q(work / 'serial.log')}
-[engine]
-fexc = {q(args.fexc)}
-runtime = {q(args.runtime)}
-compile_cache = "off"
-[boot.kernel]
-image = {q(args.prepared / 'linux')}
-initrd = {q(args.prepared / 'initramfs.cpio')}
-cmdline = {q(cmdline)}
-""" + ''.join(f'[[disk]]\nid = "d{k}"\npath = {q(p)}\n' for k, p in enumerate(paths)) + '[[nic]]\nid = "net0"\n[[rng]]\nid = "rng0"\n')
-    command = [str(args.natemu), '--config', str(config)]
-    write_json(work / 'command.json', {'command': command})
-    env = dict(os.environ); env.pop('NATEMU_PERF_LOG', None)
-    started, timeout = time.monotonic(), False
-    with (work / 'stdout.log').open('wb') as out, (work / 'stderr.log').open('wb') as err:
-        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=env, start_new_session=True)
-        try: process.wait(timeout=SHARED_SECONDS)
-        except subprocess.TimeoutExpired: timeout = True; stop_group(process)
-        except BaseException: stop_group(process); raise
+    lf = (boot_launch(args, cmdline).set('machine.vcpus', vcpus).set('machine.transport', {'disk': 'pci', 'nic': 'pci', 'rng': 'pci'})
+          .set('disk', [{'id': f'd{k}', 'path': str(p)} for k, p in enumerate(paths)]).set('nic', [{'id': 'net0'}]).set('rng', [{'id': 'rng0'}])
+          .set('serial.output', str(work / 'serial.log')))
+    started = time.monotonic()
+    vm = Natemu(args.natemu, lf, work).start()
+    try: timeout = vm.wait(SHARED_SECONDS) is None
+    finally: vm.stop()
     seconds = time.monotonic() - started
     text = (work / 'serial.log').read_text(errors='replace').replace('\r', '') if (work / 'serial.log').exists() else ''
     stderr = (work / 'stderr.log').read_text(errors='replace')
@@ -1157,13 +1096,13 @@ cmdline = {q(cmdline)}
             data = path.read_bytes()
             if d not in pats or any(sha(data[i * 4 * MiB:(i + 1) * 4 * MiB]) != pats[d] for i in range(3)) or any(data[12 * MiB:]): return False
         return True
-    host = {'rc': process.returncode, 'timeout': timeout, 'stop': last_stop(stderr),
+    host = {'rc': vm.exit_status, 'timeout': timeout, 'stop': last_stop(stderr),
             'backend_errors': [l for l in stderr.splitlines() if l.startswith('virtio-block: ')], 'written': phase == 'load' and written()}
     errors = sharedintx_judge(text, host, phase, n)
     load = re.search(r'^COV-LOAD t0=([\d.]+) t1=([\d.]+)$', text, re.M)
     for path in paths: path.unlink()
     entry = {'phase': name, 'seconds': round(seconds, 1), 'load_seconds': round(float(load[2]) - float(load[1]), 1) if load else None,
-             'stale': re.findall(r'^COV-STALE.*$', text, re.M), 'rc': process.returncode, 'stop': host['stop'], 'errors': errors}
+             'stale': re.findall(r'^COV-STALE.*$', text, re.M), 'rc': vm.exit_status, 'stop': host['stop'], 'errors': errors}
     print(json.dumps({'case': 'sharedintx', **entry}), flush=True)
     return entry
 
@@ -1215,8 +1154,7 @@ def run_case(args, case):
             else:
                 with raw_of(image, qcow, scratch) as raw: before = digest(raw)
             limit = LIMIT if case == 'host-limit' and phase == 'write' else 0
-            config = overlay_config(launch_dir / 'vm.toml', image, overlay) if overlay else None
-            rc, timeout, seconds = launch(args, base, phase, image, launch_dir, limit, config)
+            rc, timeout, seconds = launch(args, base, phase, image, launch_dir, limit, overlay)
             text = (launch_dir / 'serial.log').read_text(errors='replace').replace('\r', '') if (launch_dir / 'serial.log').exists() else ''
             stderr = (launch_dir / 'stderr.log').read_text(errors='replace')
             if overlay and not image.exists():
@@ -1264,13 +1202,9 @@ def case_row(r):
 def run(args):
     args.out = args.out.resolve(); args.out.mkdir(parents=True, exist_ok=False)
     args.inputs = args.inputs.resolve(strict=True)
-    if os.environ.get('NATEMU_PREBUILT') == '1':
-        target = Path(os.environ.get('CARGO_TARGET_DIR', ROOT / 'target'))
-        args.natemu, args.runtime = target / 'release/natemu', target / 'aarch64-unknown-none/release/natemu-runtime'
-    else:
-        from run_boot_smoke import build
-        args.natemu, args.runtime = build()
-    args.fexc = Path(args.fexc).resolve(strict=True)
+    lf = LaunchFile.load(args.launch)
+    args.natemu, args.runtime, args.fexc = args.natemu.resolve(strict=True), Path(lf.get('engine.runtime')).resolve(strict=True), Path(lf.get('engine.fexc')).resolve(strict=True)
+    args.transport = lf.get('machine.transport.disk') or 'mmio'
     inputs = prepare(args.out / 'prepared', args.inputs, args.transport, args.kernel_deb if 'readonly' in args.cases else None)
     args.prepared, args.e2fsck = args.out / 'prepared', Path(inputs['e2fsck'])
     write_json(args.out / 'manifest.json', {'cases': args.cases, 'seconds_per_vm': 120, 'source_root': str(ROOT),
@@ -1505,14 +1439,14 @@ def self_check():
 def main():
     if sys.argv[1:] == ['self-check']: self_check(); return 0
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--fexc', required=True)
+    parser.add_argument('--launch', type=Path, required=True, help="the framework's launch file: engine, machine.ram and vcpus and transport, the [[disk]] disk0")
+    parser.add_argument('--natemu', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--inputs', type=Path, default=INPUTS, help='a tests/io/run_virtio_block.py prepare directory')
-    parser.add_argument('--transport', choices=('mmio', 'pci'), default='mmio', help='virtio transport (--virtio-transport); pci adds a guest probe and its checks')
     parser.add_argument('--kernel-deb', type=Path, default=KERNEL_DEB, help='the pinned Debian kernel package (the readonly case takes isofs.ko from it)')
     parser.add_argument('--cases', nargs='+', choices=CASES + CONTROLS + tuple(QCOW2_CASES) + ('multidisk', 'readonly', 'sharedintx'), default=list(CASES + CONTROLS))
     args = parser.parse_args()
-    if {'multidisk', 'readonly', 'sharedintx'} & set(args.cases) and args.transport != 'mmio': parser.error('multidisk, readonly and sharedintx set their own transports; leave --transport at mmio')
+    if {'multidisk', 'readonly', 'sharedintx'} & set(args.cases) and LaunchFile.load(args.launch).get('machine.transport.disk') != 'mmio': parser.error('multidisk, readonly and sharedintx set their own transports; leave the launch at mmio')
     if len(set(args.cases)) != len(args.cases): parser.error('duplicate cases')
     return run(args)
 

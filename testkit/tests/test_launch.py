@@ -122,3 +122,11 @@ def test_a_launch_without_a_compile_cache_is_refused(tmp_path, fake):
 
 def test_sets_words():
     assert launch.sets({'a.b': True, 'c': [1, 'x'], 'd': 3}) == ['--set', 'a.b=true', '--set', 'c=1,x', '--set', 'd=3']
+
+
+def test_preexec_fn_runs_in_the_child(tmp_path, fake):
+    marker = tmp_path / 'child-saw-this'
+    path = _launch(tmp_path).save(tmp_path / 'framework.toml')
+    with launch.Natemu(fake, path, tmp_path / 'w', preexec_fn=lambda: os.environ.__setitem__('X', '1') or marker.write_text('x')) as vm:
+        assert vm.wait(10) == 0
+    assert marker.exists()

@@ -15,15 +15,16 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import io_common  # noqa: E402
+from testkit.launchfile import LaunchFile  # noqa: E402
 
 MATRIX = 'io-matrix-inputs-20261118-01'
 STRESS = 'io-safety-stress-20261108-01'
 CASES = ('serial-unpaced', 'serial-paced', 'serial-loaded', 'soak')
 
 
-def plan(case, root, host, runtime, natemu, fexc, out):
+def plan(case, root, launch, natemu, out):
     """(prepare argv, run argv, matrix folder to clone first, the clone's folder): the last two None for serial cases.
-    Argument assembly only. `host` is unused: the runners start the natemu stub, `natemu`, next to it."""
+    Argument assembly only. The runners start the natemu stub, `natemu`, from the case's `launch` file."""
     root, out = Path(root), Path(out)
     stress = root / STRESS
     load = ['--stress', stress / 'bin/stress-ng', '--stress-source', stress / 'source.tar.xz', '--stress-provenance', stress / 'provenance.json']
@@ -32,13 +33,13 @@ def plan(case, root, host, runtime, natemu, fexc, out):
         clone = out / 'matrix-clone'
         prepare = py + ['prepare', '--matrix-inputs', clone, *load, '--out', out / 'inputs']
         run = py + ['run', '--backend', 'natemu', '--executable', natemu, '--inputs', out / 'inputs', '--out', out / 'run',
-                    '--lock', io_common.VM_LOCK, '--runtime', runtime, '--fexc', fexc,
+                    '--lock', io_common.VM_LOCK, '--launch', launch,
                     '--build-manifest', out / 'build-manifest.json']
         return [str(a) for a in prepare], [str(a) for a in run], root / MATRIX, clone
     mode = 'paced' if case == 'serial-paced' else 'unpaced'
     prepare = py + ['prepare', '--matrix-inputs', root / MATRIX, '--out', out / 'inputs']
     if case == 'serial-loaded': prepare += ['--factor', '3', '--cpu-load', *load]
-    run = py + ['run', '--mode', mode, '--inputs', out / 'inputs', '--natemu', natemu, '--runtime', runtime, '--fexc', fexc, '--out', out / 'run']
+    run = py + ['run', '--mode', mode, '--inputs', out / 'inputs', '--natemu', natemu, '--launch', launch, '--out', out / 'run']
     return [str(a) for a in prepare], [str(a) for a in run], None, None
 
 
@@ -64,15 +65,17 @@ def problems(case, out, status):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('case', choices=CASES)
-    for n in ('host', 'runtime', 'natemu', 'fexc', 'out'): p.add_argument('--' + n, type=Path, required=True)
+    for n in ('launch', 'natemu', 'out'): p.add_argument('--' + n, type=Path, required=True)
     a = p.parse_args(argv)
     a.out = a.out.resolve(); a.out.mkdir(parents=True, exist_ok=True)
     root = Path(os.environ['NATEMU_RAW_ROOT'])
-    prepare, run, src, clone = plan(a.case, root, a.host, a.runtime, a.natemu, a.fexc, a.out)
+    prepare, run, src, clone = plan(a.case, root, a.launch, a.natemu, a.out)
     if clone is not None:
         io_common.writable_clone(src, clone)
         # run_io_soak binds the binaries it runs to a build manifest: {'artifacts': {path: sha256}}
-        io_common.write_json(a.out / 'build-manifest.json', {'artifacts': {str(p.resolve()): io_common.digest(p.resolve()) for p in (a.natemu, a.runtime, a.fexc)}})
+        launch = LaunchFile.load(a.launch)
+        io_common.write_json(a.out / 'build-manifest.json', {'artifacts': {str(p.resolve()): io_common.digest(p.resolve())
+                                                                           for p in (a.natemu, Path(launch.get('engine.runtime')), Path(launch.get('engine.fexc')))}})
     status, step_failed = 0, None
     for name, step in (('prepare', prepare), ('run', run)):
         status = subprocess.run(step).returncode

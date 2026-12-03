@@ -1,29 +1,23 @@
 #!/usr/bin/env python3
-"""Prepare and exercise stock Linux virtio-MMIO entropy through the normal natemu CLI.
+"""Prepare the stock Linux virtio-MMIO entropy guest (BusyBox and Debian modules in a small deterministic initramfs).
 
-prepare extracts unchanged BusyBox and Debian modules from retained inputs and builds a
-small deterministic initramfs. run consumes existing retained-source build artifacts;
-it never builds, fetches, retries, or changes a production limit. Each VM has 120 seconds.
-These are development checks, not entropy-quality or performance measurements.
+self-check runs the guest's judge on synthetic logs, no VM. The inputs also feed run_virtio_block.py's and
+run_io_matrix.py's prepare; no suite runs a VM from this script.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import argparse
-import fcntl
 import gzip
 import hashlib
 import importlib.util
 import io
 import json
 import lzma
-import os
 from pathlib import Path
 import re
-import signal
 import stat
 import subprocess
 import tarfile
-import time
-from io_common import digest, stop_group, ROOT
+from io_common import digest, ROOT
 
 KVER = '6.12.107+deb13-amd64'
 KERNEL_SHA = '2b2358b37674d2505350528875bb17afae2a36522a9e8a9417eaca65a7da0e08'
@@ -228,65 +222,16 @@ def self_check():
     print('Guest shell syntax and 14 negative parser controls passed; no VM launched.')
 
 
-def run(args):
-    args.out.mkdir(parents=True, exist_ok=False)
-    manifest = json.loads((args.inputs / 'inputs.json').read_text())
-    for name, sha in manifest['outputs'].items(): assert digest(args.inputs / name) == sha, name
-    artifacts = {str(p.resolve()): digest(p) for p in (args.natemu, args.runtime, args.fexc, Path(__file__))}
-    sources = {str(p.relative_to(ROOT)): digest(p) for p in sorted((ROOT / 'crates').rglob('*')) if p.is_file()}
-    (args.out / 'manifest.json').write_text(json.dumps({'artifacts': artifacts, 'inputs': manifest, 'source_root': str(ROOT),
-                                                      'source_sha256': sources, 'cpus': args.cpus, 'seconds_per_vm': 120}, indent=2) + '\n')
-    results = []
-    with args.lock.open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        for n in args.cpus:
-            work = args.out / f'n{n}'
-            work.mkdir()
-            command = [str(args.natemu.resolve()), '--runtime', str(args.runtime.resolve()), '--fexc', str(args.fexc.resolve()),
-                       '--kernel', str((args.inputs / 'linux').resolve()), '--initrd', str((args.inputs / 'rng.cpio').resolve()),
-                       '--rng', '--vcpus', str(n), '--ram', '2G', '--compile-cache', 'off', '--serial', str((work / 'serial.log').resolve()),
-                       '--cmdline', 'console=ttyS0 earlyprintk=serial mitigations=off nokaslr']
-            (work / 'command.json').write_text(json.dumps(command, indent=2) + '\n')
-            started, timeout = time.monotonic(), False
-            env = dict(os.environ)
-            env.pop('NATEMU_PERF_LOG', None)
-            with (work / 'stdout.log').open('wb') as stdout, (work / 'stderr.log').open('wb') as stderr:
-                process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, env=env, start_new_session=True)
-                try: process.wait(timeout=120)
-                except subprocess.TimeoutExpired:
-                    timeout = True
-                    stop_group(process)
-                except BaseException:
-                    stop_group(process)
-                    raise
-            serial = work / 'serial.log'
-            text = serial.read_text(errors='replace').replace('\r', '') if serial.exists() else ''
-            errors = judge(text, n)
-            if timeout or process.returncode != 0: errors.append(f'host rc={process.returncode} timeout={timeout}')
-            if 'natemu: Power(1)' not in (work / 'stderr.log').read_text(errors='replace'): errors.append('normal S5 poweroff missing')
-            result = {'vcpus': n, 'seconds': time.monotonic() - started, 'returncode': process.returncode, 'timeout': timeout, 'errors': errors, 'pass': not errors}
-            (work / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
-            results.append(result)
-            (args.out / 'results.json').write_text(json.dumps(results, indent=2) + '\n')
-            print(json.dumps(result), flush=True)
-            if errors: break
-    return int(len(results) != len(args.cpus) or any(not r['pass'] for r in results))
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
     prep = sub.add_parser('prepare')
     for name in ('kernel', 'installer', 'busybox-deb', 'out'): prep.add_argument('--' + name, type=Path, required=True)
-    runner = sub.add_parser('run')
-    for name in ('natemu', 'runtime', 'fexc', 'inputs', 'out', 'lock'): runner.add_argument('--' + name, type=Path, required=True)
-    runner.add_argument('--cpus', nargs='+', type=int, choices=(1, 2, 4), default=[1, 2])
     sub.add_parser('self-check')
     args = parser.parse_args()
     if args.command == 'prepare': return prepare(args)
     if args.command == 'self-check': return self_check()
-    if len(args.cpus) != len(set(args.cpus)): parser.error('duplicate CPU cases')
-    return run(args)
+    parser.error('unknown command')
 
 
 if __name__ == '__main__':
