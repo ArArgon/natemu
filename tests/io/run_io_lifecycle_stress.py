@@ -202,7 +202,7 @@ def main():
     p.add_argument('--lock',type=Path,default=VM_LOCK);a=p.parse_args()
     if a.self_check:self_check();return 0
     if not a.out or (not a.prepare_only and any(getattr(a,n) is None for n in ('host','launch','runtime','fexc'))):p.error('out and run artifacts required')
-    a.out=a.out.resolve();a.out.mkdir(parents=True,exist_ok=False);meta=fixture(a.case,a.out,a.corrupt_cycle)
+    a.out=a.out.resolve();a.out.mkdir(parents=True,exist_ok=True);meta=fixture(a.case,a.out,a.corrupt_cycle)
     manifest={'purpose':'64 real reset/disable generations under N4 active/sleeping peer load; not unloaded performance','limits':{'VMs':0 if a.prepare_only else 1,'seconds':120},'sources':{str(f):windows.digest(f) for f in (Path(__file__),Path(life.__file__),Path(windows.__file__),ROOT/'crates/host/src/virtio/testing.rs',ROOT/'crates/driver/src/drivers/program.rs')},'artifacts':{}}
     for n in ('host','runtime','fexc'):
         if getattr(a,n):v=getattr(a,n).resolve(strict=True);setattr(a,n,v);manifest['artifacts'][n]={'path':str(v),'sha256':windows.digest(v)}

@@ -209,7 +209,7 @@ def main():
     if not 0<a.cycles<=(64 if a.forced else 512) or not 0<a.seed<2**64:p.error('cycle/seed bounds')
     if a.out is None:p.error('--out required')
     if not a.prepare_only and any(getattr(a,k) is None for k in ('host','launch','runtime','fexc')):p.error('run requires host/launch/runtime/fexc')
-    a.out=a.out.resolve();a.out.mkdir(parents=True,exist_ok=False);c=fixture(a.out,a.cpus,a.cycles,a.seed,a.forced)
+    a.out=a.out.resolve();a.out.mkdir(parents=True,exist_ok=True);c=fixture(a.out,a.cpus,a.cycles,a.seed,a.forced)
     sources=[Path(__file__),Path(quiet.__file__),Path(windows.__file__),ROOT/'tools/reference/ref.py',ROOT/'tools/reference/flags.py']
     manifest={'fixture':c,'sources':{str(x):windows.digest(x) for x in sources},'limits':{'vm':0 if a.prepare_only else 1,'seconds':120},'binaries':{}}
     for k in ('host','runtime','fexc'):

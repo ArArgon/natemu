@@ -131,7 +131,7 @@ def main():
         path = getattr(args, option).resolve(strict=True)
         setattr(args, option, path)
     args.out = args.out.resolve()
-    args.out.mkdir(parents=True, exist_ok=False)
+    args.out.mkdir(parents=True, exist_ok=True)
     sources = [p for p in (ROOT / 'crates').rglob('*') if p.is_file()]
     sources += [ROOT / p for p in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml',
                                  'tests/io/run_io_windows.py', 'tools/reference/ref.py', 'tools/reference/flags.py')]

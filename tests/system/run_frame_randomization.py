@@ -188,7 +188,7 @@ def main():
     ap.add_argument('--only', default='')
     ap.add_argument('--samples', type=int, default=8)
     a = ap.parse_args()
-    a.out.mkdir(parents=True, exist_ok=False)
+    a.out.mkdir(parents=True, exist_ok=True)
     (a.out / 'inputs.json').write_text(json.dumps({str(p.resolve()): hashlib.sha256(p.read_bytes()).hexdigest()
         for p in [a.host, a.runtime, a.fexc, pathlib.Path(__file__), pathlib.Path(strict.__file__)]}, indent=2) + '\n')
     rows, sampled = [], []

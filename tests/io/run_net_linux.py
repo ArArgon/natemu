@@ -481,7 +481,7 @@ def launch(args, case, vcpus, host, blob_sha, work):
 
 
 def run(args):
-    args.out.mkdir(parents=True)
+    args.out.mkdir(parents=True, exist_ok=True)
     args.transport = LaunchFile.load(args.launch).get('machine.transport.nic') or 'mmio'
     if args.prepared is None:
         args.prepared = args.out / 'prepared'; prepare(args.prepared, args.transport)

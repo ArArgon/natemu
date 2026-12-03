@@ -209,7 +209,7 @@ def main():
         return 0
     if not all(getattr(args, name) for name in ('host', 'runtime', 'fexc', 'out')):
         parser.error('--host, --runtime, --fexc and --out are required')
-    args.out.mkdir(parents=True, exist_ok=False)
+    args.out.mkdir(parents=True, exist_ok=True)
     pins = {str(p.resolve()): hashlib.sha256(p.read_bytes()).hexdigest() for p in (args.host, args.runtime, args.fexc, pathlib.Path(__file__))}
     report = dict(pins=pins, planned=6, results=[], limitations=[
         'Internal architectural oracle; no native/QEMU reference execution.',

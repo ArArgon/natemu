@@ -486,7 +486,7 @@ def main():
     ap.add_argument('--fexc',type=pathlib.Path,required=True);ap.add_argument('--out',type=pathlib.Path,required=True)
     ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
     ap.add_argument('--only',default='');ap.add_argument('--max-block',type=int,help='omit to run both default and1')
-    a=ap.parse_args();a.out.mkdir(parents=True,exist_ok=False)
+    a=ap.parse_args();a.out.mkdir(parents=True,exist_ok=True)
     (a.out/'inputs.json').write_text(json.dumps({str(p.resolve()):hashlib.sha256(p.read_bytes()).hexdigest() for p in [a.host,a.runtime,a.fexc,pathlib.Path(__file__)]},indent=2)+'\n')
     rows=[]
     selected=[c for c in cases() if a.only in c['name']]

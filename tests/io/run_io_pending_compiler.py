@@ -223,7 +223,7 @@ def main():
     run.add_argument('--no-lock', action='store_true', help='the caller holds the machine (the test framework queues the case)')
     args = parser.parse_args()
     if args.action == 'self-check': self_check(); return 0
-    args.out = args.out.resolve(); args.out.mkdir(parents=True, exist_ok=False); meta = fixture(args.out)
+    args.out = args.out.resolve(); args.out.mkdir(parents=True, exist_ok=True); meta = fixture(args.out)
     if args.action == 'prepare': return 0
     for key in ('host', 'runtime', 'fexc'): setattr(args, key, getattr(args, key).resolve(strict=True))
     sources = [p for p in (ROOT / 'crates').rglob('*') if p.is_file()]

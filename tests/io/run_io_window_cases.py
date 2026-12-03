@@ -230,7 +230,7 @@ def main():
         for name in ('host', 'launch', 'runtime', 'fexc'):
             if getattr(args, name) is None: parser.error('--host, --launch, --runtime and --fexc are required for VM runs')
             setattr(args, name, getattr(args, name).resolve(strict=True))
-    args.out = args.out.resolve(); args.out.mkdir(parents=True, exist_ok=False)
+    args.out = args.out.resolve(); args.out.mkdir(parents=True, exist_ok=True)
     sources = [p for p in (ROOT / 'crates').rglob('*') if p.is_file()]
     sources += [ROOT / p for p in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tests/io/run_io_window_cases.py',
                                  'tests/io/run_io_windows.py', 'tools/reference/ref.py', 'tools/reference/flags.py')]

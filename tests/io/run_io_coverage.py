@@ -1201,7 +1201,7 @@ def case_row(r):
 
 
 def run(args):
-    args.out = args.out.resolve(); args.out.mkdir(parents=True, exist_ok=False)
+    args.out = args.out.resolve(); args.out.mkdir(parents=True, exist_ok=True)
     args.inputs = args.inputs.resolve(strict=True)
     lf = LaunchFile.load(args.launch)
     args.natemu, args.runtime, args.fexc = args.natemu.resolve(strict=True), Path(lf.get('engine.runtime')).resolve(strict=True), Path(lf.get('engine.fexc')).resolve(strict=True)

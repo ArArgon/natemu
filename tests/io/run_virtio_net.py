@@ -431,7 +431,7 @@ def main():
     run.add_argument('--no-lock', action='store_true', help='the caller holds the machine (the test framework queues the case)')
     args = parser.parse_args()
     if args.action == 'self-check': self_check(); return 0
-    args.out = args.out.resolve(); args.out.mkdir(parents=True, exist_ok=False)
+    args.out = args.out.resolve(); args.out.mkdir(parents=True, exist_ok=True)
     if args.action == 'prepare':
         for case in CASES: fixture(case, args.out / case)
         return 0

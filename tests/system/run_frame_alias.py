@@ -238,7 +238,9 @@ def main():
     ap.add_argument('--guest-state-alias', type=lambda s: int(s, 0), help='test-driver override; tested addresses and strict architectural expectations stay unchanged')
     ap.add_argument('--only', default='')
     a = ap.parse_args()
-    a.out.mkdir(parents=True, exist_ok=False)  # never overwrite an earlier attempted run
+    a.out.mkdir(parents=True, exist_ok=True)     # the framework wrote the case's launch.toml there
+    if stale := sorted(p.name for p in a.out.iterdir() if p.name != 'launch.toml'):     # never overwrite an earlier attempted run
+        raise SystemExit(f'{a.out} already holds an earlier run: {", ".join(stale)}')
     inputs = {str(p.resolve()): hashlib.sha256(p.read_bytes()).hexdigest() for p in (a.host, a.runtime, a.fexc)}
     inputs['guest_state_alias_override'] = a.guest_state_alias
     (a.out / 'inputs.json').write_text(json.dumps(inputs, indent=2) + '\n')
