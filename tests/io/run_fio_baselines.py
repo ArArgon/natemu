@@ -18,7 +18,8 @@ import sys
 import time
 
 import run_fio_admission as admission
-from io_common import VM_LOCK, stop_group
+from io_common import VM_LOCK
+from testkit.launch import stop_group
 from raw_root import RAW_ROOT
 
 write_json, digest, checked = admission.write_json, admission.digest, admission.checked

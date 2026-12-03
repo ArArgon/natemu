@@ -65,7 +65,6 @@ import guest_userland as gu
 from testkit import guest_userland as tgu
 from speedometer_ab import parse_json_line
 from io_common import digest, write_json
-
 # Speedometer 3.1's 20 suites, in its order.
 SUITES = ['TodoMVC-JavaScript-ES5', 'TodoMVC-JavaScript-ES6-Webpack-Complex-DOM', 'TodoMVC-WebComponents',
           'TodoMVC-React-Complex-DOM', 'TodoMVC-React-Redux', 'TodoMVC-Backbone', 'TodoMVC-Angular-Complex-DOM',

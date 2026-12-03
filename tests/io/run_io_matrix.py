@@ -39,8 +39,9 @@ from testkit.launch import Natemu
 from testkit.launchfile import LaunchFile
 import run_fio_admission as admission
 import run_fio_baselines as baselines
-from io_common import stop_group, clone, PCI_PROBE, IMAGE_FORMATS, check_image_format, overlay_create, patch, pci_errors, pci_self_test, qcow2_input, qcow2_problems, raw_of
-
+from io_common import PCI_PROBE, IMAGE_FORMATS, check_image_format, overlay_create, patch, pci_errors, pci_self_test, qcow2_input, qcow2_problems, raw_of
+from testkit.launch import stop_group
+from testkit.cache import clone
 block = admission.block
 digest, write_json, checked = admission.digest, admission.write_json, admission.checked
 DISK_BYTES, FILE_BYTES = 2 << 30, 256 << 20

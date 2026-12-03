@@ -114,9 +114,11 @@ import zlib
 
 from testkit.launch import Natemu
 from testkit.launchfile import LaunchFile
-from io_common import STARTUP_LINE, ROOT, VM_LOCK, digest, stop_group, write_json
+from io_common import STARTUP_LINE, ROOT, VM_LOCK, digest, write_json
+from testkit.launch import stop_group
 from raw_root import RAW_ROOT
-from io_common import clone, PCI_PROBE, patch, pci_errors, pci_self_test, qcow2_convert, qcow2_problems, raw_of, need_qemu_img
+from io_common import PCI_PROBE, patch, pci_errors, pci_self_test, qcow2_convert, qcow2_problems, raw_of, need_qemu_img
+from testkit.cache import clone
 from run_virtio_block import checked, KERNEL_DEB_SHA
 from run_virtio_rng import KVER
 

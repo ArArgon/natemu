@@ -36,6 +36,18 @@ def sets(settings: dict[str, object]) -> list[str]:
     return [w for k, v in settings.items() for w in ('--set', f'{k}={text(v)}')]
 
 
+def stop_group(process: subprocess.Popen, grace: float = 2.0) -> None:
+    """Stops a process started with start_new_session (a server, QEMU, a compiler) and its whole group: SIGTERM, then
+    SIGKILL after `grace` seconds, for a descendant that outlived it too; reaps it."""
+    try: os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError: return
+    try: process.wait(timeout=grace)
+    except subprocess.TimeoutExpired: pass
+    try: os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError: pass
+    process.wait()
+
+
 def clean(raw: bytes | str) -> str:
     """Serial text with its line endings cleaned (`\\r\\n` and stray `\\r` gone)."""
     s = raw.decode(errors='replace') if isinstance(raw, bytes) else raw

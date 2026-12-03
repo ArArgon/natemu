@@ -20,7 +20,8 @@ import subprocess
 import sys
 import time
 
-from io_common import digest, stop_group, ROOT, VM_LOCK
+from io_common import digest, ROOT, VM_LOCK
+from testkit.launch import stop_group
 sys.path.insert(0, str(ROOT / 'tools' / 'reference'))
 import ref  # noqa: E402
 

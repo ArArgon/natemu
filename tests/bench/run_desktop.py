@@ -85,7 +85,9 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import guest_userland as gu
-from io_common import clone, digest, stop_group, write_json
+from io_common import digest, write_json
+from testkit.cache import clone
+from testkit.launch import stop_group
 from testkit.launch import Natemu
 from testkit.launchfile import LaunchFile
 from run_io5 import others

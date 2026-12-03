@@ -80,7 +80,9 @@ import time
 
 from testkit.launch import Natemu
 from testkit.launchfile import LaunchFile
-from io_common import clone, IMAGE_FORMATS, ROOT, VM_LOCK, check_image_format, overlay_create, digest, qcow2_input, qcow2_problems, raw_of, raw_shortfall, stop_group, write_json
+from io_common import IMAGE_FORMATS, ROOT, VM_LOCK, check_image_format, overlay_create, digest, qcow2_input, qcow2_problems, raw_of, raw_shortfall, write_json
+from testkit.cache import clone
+from testkit.launch import stop_group
 from run_net_linux import lan_address
 
 IMAGE = 'debian-13-nocloud-amd64-20260914-2601'

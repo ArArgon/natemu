@@ -20,8 +20,7 @@ import subprocess
 import tarfile
 
 import run_virtio_block as block
-from io_common import clone
-
+from testkit.cache import clone
 ROOT = block.ROOT
 DISK_BYTES = 512 << 20
 VERIFY_BYTES = 64 << 20

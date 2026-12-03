@@ -5,8 +5,9 @@ Everything here runs through `tools/natemu-test` ([docs/dev/testing.md](../docs/
 - **`tests/<family>/`**: one test family. `family.toml` declares its suites and cases, `tests.lock` holds its locked
   answers, and the folder holds the scripts its cases run (`run_*.py`), what only those scripts use (`*_expected.py`
   models, judges), and their unit tests (`test_*.py`, run by the `unit` family).
-- **`tests/lib/`**: scripts and modules that more than one family uses (`run_slice1_vm.py`, `io_common.py`, the
-  answer caches, the shared expected models), with their unit tests.
+- **`tests/lib/`**: test logic that more than one family uses (`run_slice1_vm.py`, `io_common.py`, the answer caches,
+  the shared expected models), with their unit tests. It starts no process: natemu, natemu-host and the processes around
+  them start through `testkit` (`launch`, `program_harness`, `boot_timing`).
 - **`tools/`** keeps the development tools: `natemu-test`, the compiler (`tools/fexc`), the reference supplier
   (`tools/reference`), the models (`tools/models`), the benchmarks' and campaigns' image builders (`tools/bench`,
   `tools/correctness`, `tools/io`), `check_setup.py`, `vmlock.py`, `raw_root.py`.

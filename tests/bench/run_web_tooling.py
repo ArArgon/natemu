@@ -47,7 +47,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import guest_userland as gu
 from testkit import guest_userland as tgu
 from io_common import digest, write_json
-
 # The 18 tools of v0.5.3, in the order the benchmark runs them.
 TOOLS = ['acorn', 'babel', 'babel-minify', 'babylon', 'buble', 'chai', 'coffeescript', 'espree', 'esprima', 'jshint',
          'lebab', 'postcss', 'prepack', 'prettier', 'source-map', 'terser', 'typescript', 'uglify-js']

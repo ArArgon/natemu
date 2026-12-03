@@ -54,8 +54,10 @@ import tempfile
 
 from testkit.launch import Natemu
 from testkit.launchfile import LaunchFile
-from io_common import PCI_PROBE, ROOT, VM_LOCK, digest, patch, pci_errors, pci_self_test, stop_group, write_json
-from io_common import STARTUP_LINE, clone
+from io_common import PCI_PROBE, ROOT, VM_LOCK, digest, patch, pci_errors, pci_self_test, write_json
+from testkit.launch import stop_group
+from io_common import STARTUP_LINE
+from testkit.cache import clone
 from raw_root import RAW_ROOT, STATE_ROOT
 from run_virtio_rng import KVER
 

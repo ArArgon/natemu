@@ -42,7 +42,8 @@ import types
 
 import testkit.results as tkr
 from testkit.control_client import Control, Image, snapshot
-from io_common import VM_LOCK, stop_group
+from io_common import VM_LOCK
+from testkit.launch import stop_group
 import run_control
 from run_control import Run, answer, cancelled
 from run_platform import KVER

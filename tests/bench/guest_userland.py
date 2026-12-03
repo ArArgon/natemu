@@ -25,7 +25,9 @@ import subprocess
 import time
 from pathlib import Path
 
-from io_common import clone, digest, stop_group
+from io_common import digest
+from testkit.cache import clone
+from testkit.launch import stop_group
 from testkit.launch import Natemu
 from testkit.launchfile import LaunchFile
 from run_io5 import others

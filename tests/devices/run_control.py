@@ -68,7 +68,9 @@ from testkit import control_client
 from testkit.control_client import Control, RpcError, key, tap
 from testkit.launch import Natemu
 from testkit.launchfile import LaunchFile
-from io_common import ROOT, VM_LOCK, clone, digest, stop_group, write_json
+from io_common import ROOT, VM_LOCK, digest, write_json
+from testkit.cache import clone
+from testkit.launch import stop_group
 from run_platform import KERNEL_DEB_SHA, KERNEL_SHA, KVER, busybox_from, busybox_applets, module_closure, modules_dep, stopped
 
 # Stock modules (run_platform.py's module_closure: each with what its depends= names). The self-check fails if one of

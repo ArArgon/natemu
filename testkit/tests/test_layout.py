@@ -169,6 +169,14 @@ def test_natemu_is_started_from_a_launch_file():
     assert not offenders, f'start natemu from a launch file (docs/dev/testing.md#a-cases-launch): {offenders}'
 
 
+def test_tests_lib_starts_no_process():
+    """tests/lib keeps only test logic several families share: nothing there starts natemu or natemu-host (testkit's
+    launch, program_harness and boot_timing do)."""
+    starters = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / 'tests' / 'lib').glob('*.py')
+                      if not p.name.startswith('test_') and starts_natemu(p))
+    assert not starters, f'move the launch into testkit: {starters}'
+
+
 def test_the_allowance_only_lists_offenders():
     """An entry whose file no longer starts natemu with flags (migrated, moved, deleted) leaves the allowance."""
     found = set(_launchers())

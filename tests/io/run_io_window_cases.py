@@ -20,7 +20,6 @@ import time
 
 import run_io_windows as windows
 from io_common import ROOT, VM_LOCK
-
 CASES = ('high', 'pte', 'hlt', 'ap', 'pte-code', 'pde-code')
 A, B = 0x1122334455667788, 0x8877665544332211
 

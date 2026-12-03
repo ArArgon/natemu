@@ -32,8 +32,9 @@ from typing import Callable
 
 from testkit.launch import Natemu
 from testkit.launchfile import LaunchFile
-from io_common import ROOT, VM_LOCK, clone, digest, stop_group, write_json
-
+from io_common import ROOT, VM_LOCK, digest, write_json
+from testkit.cache import clone
+from testkit.launch import stop_group
 KVER = '6.12.107+deb13-amd64'
 KERNEL_SHA = '2b2358b37674d2505350528875bb17afae2a36522a9e8a9417eaca65a7da0e08'        # the netboot bzImage (debian-netboot-linux)
 KERNEL_DEB_SHA = '7794643cf4560de2a7e3b069e8ca8511ad2a568d652ea285f0fe051f79bc9e99'    # its package (debian-kernel-deb)
