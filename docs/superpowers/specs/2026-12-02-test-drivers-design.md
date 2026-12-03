@@ -16,10 +16,12 @@ marked **[assumed]** and listed in [section 10](#10-decisions).
 - You declare what your test needs: tools, inputs, builds. The framework checks all of it before anything runs. If
   something is missing, you get one message listing all of it and how to get it.
 - The framework runs many small programs in one natemu-host process, and proves that nothing leaks between them.
-- The framework splits long tests across cores, keeps long work off slow cores, and picks the smoke sample.
+- A check is the smallest thing with its own name and verdict: one program, one litmus test, one boot check. Units
+  are only how the framework packs checks onto cores; a test never names one, and you write no shards.
+- The framework keeps long work off slow cores. Smoke is a named set of checks, each reported under its own name.
 - The framework answers "how is my run going", "what changed between two runs" and "is this benchmark change real".
   Nobody reads run folders by hand.
-- Every test keeps checking exactly what it checks today. Test names stay the same.
+- Every test keeps checking exactly what it checks today. Today's check names stay; old case names still resolve.
 - Scripts move over one at a time, each in two small commits, landing on `main` in stages.
 
 ## 1. Intent, and why now
@@ -81,7 +83,7 @@ framework. This phase makes the code follow it.
 - Changing what natemu does. The batch mode is a test-driver subcommand in `crates/driver`.
 - Keeping the VM between programs (stage C below): it gets its own reviewed design after this phase's measurement.
 - Typed judges: judges read the raw report this phase (4.7).
-- Renaming tests: node ids stay stable (4.4).
+- Renaming checks: check names stay; old case ids stay resolvable (4.4a).
 - Remote orchestration of other Macs (4.10).
 
 **Anti-goals** (each a failure of the phase, whatever it saves)
@@ -162,9 +164,9 @@ The three family-local harness classes convert like scripts: `tests/boot/built_i
 
 1. **Collection** (controller): load `family.toml`, import driver classes (`tests/` is a package: `tests.faults.slice1_faults`;
    no `sys.path` bootstrap), validate `params` against the driver's `Params` dataclass, expand variants, and read each
-   suite's **locked case manifest** from `tests.lock`: the case and check names per suite and variant. Collection
-   imports no test logic to list tests, builds nothing, and is instant; `-k`, tiers, known-bug globs and
-   `--collect-only` work on these names as today.
+   suite's **locked check manifest** from `tests.lock`: every check name per suite and variant, grouped by case.
+   Collection imports no test logic to list tests, builds nothing, and is instant; `-k`, tiers, known bugs, expected
+   failures, reuse and `--collect-only` work on check names (4.4a).
 2. **Preparation** (controller, under the prepare claim, before any VM): every requirement (4.6), and **expansion as a
    prepared input**: a driver's `cases(ctx)` runs once in a prepare subprocess (like any other build, never in the
    controller, so its exception or hang fails that suite's preparation, not the run, and its `Answers` are its own),
@@ -177,14 +179,15 @@ The three family-local harness classes convert like scripts: `tests/boot/built_i
    name that does not report is `missing` (the campaign's category, a failure); a reported name that is not locked is
    `stale-lock`. Before a script's names are locked they are made order-independent (no `_unique` suffixes that depend on
    order) and reported on pass as well as failure (no `from_failures`-only checks); that is a task of its split commit.
-3. **Units** (controller): pack cases into units by recorded time (4.9), claim cores, start workers. This phase a case is
-   never split across units: case = unit item, as in today's run loop.
-4. **Unit** (worker): load only its slice of the expansion; `setup(ctx)` once; per case the run hooks; `teardown`. A
-   hook that raises fails its case with the message; a hang is caught by the progress timeout (4.9).
-5. **Report**: `ctx.results` becomes pytest results as today (`testkit/collect.py` `emit_sub`); a passed case's
-   `ctx.out` is dropped, a failed one's kept.
+3. **Units** (controller): pack checks into units from recorded per-check durations, cores and core classes (4.9),
+   respecting indivisible groups; claim cores; start workers.
+4. **Unit** (worker): one process running many checks: load only its slice of the expansion; `setup(ctx)` once; the run
+   hooks for its checks; `teardown`. A hook that raises fails the checks it was running with the message; a hang is
+   caught by the progress timeout (4.9).
+5. **Report**: each check reports under its own name; a case's verdict is derived from its checks once all its units
+   have ended; a passed check's outputs are dropped, a failed one's kept.
 
-A unit's ordered case list is written to the run folder; `run --repro RUN:UNIT` reruns exactly that unit in that order.
+A unit's ordered check list is written to the run folder; `run --repro RUN:UNIT` reruns exactly that unit in that order.
 
 ### 4.4 family.toml
 
@@ -194,15 +197,16 @@ name = "faults"
 driver = "slice1_faults.Slice1Faults"      # module in this folder or tests/lib; a bare name is a base driver
 params = { guest_state_alias = "0xffff407abcde0000" }
 
-[suite.cases."faults@3"]                    # case names unchanged: node ids stay stable
-params = { corpus = "slice1", shard = "3/5" }
-[suite.cases."faults-1@3"]
-params = { corpus = "slice1", shard = "3/5", max_block = 1 }
+matrix = { "engine.max_block" = [0, 1] }    # was the "-1" copies
+
+[suite.cases.slice1]                         # was faults@1..5 and faults-1@1..5
+params = { corpus = "slice1" }
+[suite.cases.i7]                             # was i7-faults@1..2 and i7-faults-1@1..2
+params = { corpus = "i7", probes = false }
 ```
 
-- **Node ids stay stable.** A converted case keeps its name and check names, so durations, `known-bugs.toml` globs,
-  `[suite.expected]`, history and prose keep working. A case's `shard` param still names its slice, and one case runs in one unit.
-  Splitting a case across units, merging shards and renaming are left to a later change with a rename map.
+- Cases are a grouping (in `family.toml`, reports and the manifest); checks are the identity (4.4a). Hand-made shards
+  (`@1`/`@2`, `--shard`) and variant copies are removed at a script's conversion.
 - Suite keys: `name`, `driver`, `params`, `matrix`, `needs`, `smoke`, `launch` (natemu's launch table, as today), `tier`,
   `timeout`. Case keys: `params`, `launch`, `needs`, `smoke`, `timeout`, and the kept keys below.
 - Kept, with framework meaning: `rerun` (14 cases: the framework reruns a failed case once and reports both),
@@ -211,6 +215,49 @@ params = { corpus = "slice1", shard = "3/5", max_block = 1 }
   the driver's own negative-control check). Gone at a script's conversion: `argv`, `env`, `harness`, `builds`, `{raw}`
   and every path placeholder.
 - `rules.py` (`applies`) and `known-bugs.toml` are unchanged.
+
+### 4.4a Checks, cases and units (owner decision, December 3)
+
+- **A check is the identity:** the smallest thing with its own name, verdict and duration (one program of a corpus,
+  one litmus test, one boot check). Its id is `family/suite/case/check[variant]`. Check names are locked (4.3).
+- **A unit is pure scheduling:** the scheduler packs checks into units (for example 500 programs in one natemu-host
+  process on one P core). Units are never named by tests and never appear in a verdict.
+- **Durations are recorded per check,** per machine and core class (4.9).
+- **Smoke is a named subset of checks** (one cheap example per kind of behaviour), each reporting under its own name;
+  a case's verdict is derived from its checks, and a smoke run gives no case verdict, only check verdicts.
+- `-k`, tiers, known bugs, `[suite.expected]`, reuse and history work on check names.
+
+**How this answers N1** (revision 2's "case = unit this phase"): the concern was a case split across units, or sampled
+for smoke, reporting under one name that then covers a partial run. Here no name covers more than one check, so no
+name ever stands for a partial run: a case's verdict exists only when every check of it ran, and a run that ran some
+checks reports exactly those.
+
+**Costs, stated:**
+
+- **The run loop** changes from one item per unit (`testkit/runloop.py`: `Unit.items`, `done`, `finish`) to a unit
+  carrying many checks from one or more cases, with the controller deriving case verdicts. It is the riskiest scheduler
+  change of the phase. Staged: (1) the check-level loop lands for `ProgramCorpus` only; every other driver's case runs
+  as one indivisible group, so the same loop gives today's behaviour for them; (2) verified by `natemu-test replay` of
+  recorded runs, and by `compare --checks` of the programs and faults families run case-level and check-level at one
+  commit on one Mac (same checks, same verdicts); (3) defined failure behaviour: when a unit dies, each of its
+  unreported checks fails with "unit died", and those checks rerun once alone so the failure is attributed to a check;
+  (4) other drivers opt in to splitting (`runs`-style drivers) after the programs-corpus stage is on `main`.
+- **Imperative drivers** (`run(ctx, case)`) yield checks by `ctx.results.add(name, ...)`; their names are locked from a
+  run (4.3). The framework cannot split a flow it does not see, so such a case is one indivisible group: its checks are
+  recorded and reported individually, but scheduled together.
+- **Results volume:** about 100,000 checks per gate (today's junit already holds about 103,500 results). Each run writes
+  `checks.jsonl` (id, verdict, duration, unit, core class, message for non-passes; on the order of 10 MB per gate,
+  compressed when the run ends); `junit.xml` stays for tools that read it; the terminal and `status` show per-case
+  aggregates and every failure, never 100k lines. History keeps per check only the verdict and duration, compressed.
+- **Node-id mapping:** today's ids are `case::sub-result` (`faults@3::<name>`). A generated alias table maps each
+  old case id to its check ids, kept beside the lock for the phase and read by `history`, `compare` and the
+  `known-bugs.toml` matcher, so old globs, durations and history resolve. Where today's sub-result names already are
+  the check names (most scripts), only the case part changes; durations are carried over through the table.
+- **Quick-wins smoke sampling:** branch `test-quickwins` (6fc611e5) samples a corpus case's items for smoke and reports
+  them under the case's name (`NATEMU_TEST_SAMPLE` in the script's environment, `testkit/sample.py`). It is a stop-gap
+  until a script converts: a converted script's smoke is named checks, and the variable goes with the rest of the
+  plumbing (6.5). Until then such a result is not a full case's verdict, and `compare`/history should treat it as a
+  sample.
 
 ### 4.5 The context object
 
@@ -351,15 +398,15 @@ reviewed one-line change). Initial reasons from the investigation: `cold-store`,
 
 ### 4.9 Scheduling and splitting
 
-- **Per-check records.** Durations are recorded per check and core class (today only per case item: 8,832 entries on
-  the M2 Max, rewritten whole at each unit end by `testkit/durations.py`). The store becomes append-only per suite,
-  compacted on read **[assumed]**. Because node ids stay stable, conversions keep their records. A case with no record
-  uses its suite's recorded mean, as today, not "P cores only".
+- **Per-check records.** Durations are recorded per check, machine and core class (today only per case item: 8,832
+  entries on the M2 Max, rewritten whole at each unit end by `testkit/durations.py`). The store becomes append-only per
+  suite, compacted on read **[assumed]**. Conversions keep records through the alias table (4.4a). A check with no
+  record uses its suite's recorded mean, not "P cores only".
 - **Placement.** The E-core slowdown is learned per family from units recorded on both core classes; the probe's
   factor is the default until then. Policy rule 5 (`testkit/sched/policy.py`) is unchanged.
-- **Packing.** Intent: cores stay busy and set-up stays a small share of each unit. The packer groups whole cases into
+- **Packing.** Intent: cores stay busy and set-up stays a small share of each unit. The packer packs checks into
   units, sizing them per run from the selection's recorded time, the cores and each driver's recorded set-up time; a
-  driver declares indivisible groups (cases sharing a boot). The hand-written shards stay this phase. Expensive immutable set-up belongs in a prepared input, not
+  driver declares indivisible groups (checks sharing a boot, a litmus cell, an imperative case). Expensive immutable set-up belongs in a prepared input, not
   in `setup`.
 - **Claims.** `needs.exclusive` and `needs.perf` take a reason from one open table (initially `wall-clock`,
   `whole-machine`, `concurrency` (vCPUs truly concurrent, e.g. the WB store-buffering control), `tso`). Builds are
@@ -368,8 +415,9 @@ reviewed one-line change). Initial reasons from the investigation: `cold-store`,
 - **Hangs.** Intent: bound what a hang costs without killing slow but progressing work. A case is killed when it makes
   no progress (no batch reply, serial byte or transcript line) for a time derived from its record on that core class;
   the declared `timeout` is the ceiling.
-- **Smoke.** Intent: one cheap example of each kind of behaviour. Smoke picks whole cases (never a sample of
-  checks inside a case under the case's own name): every suite and variant group is represented; `smoke = true` pins (today's 108 chosen cases) stay. The
+- **Smoke.** Intent: one cheap example of each kind of behaviour. Smoke is a named subset of checks, each
+  under its own name: every suite, variant group and expansion kind is represented; `smoke = true` pins stay (on a case:
+  its cheapest checks of each kind; on a check: that check). The
   sample's seed changes deliberately (with the corpus hash or the merge base with `main`), not with every commit
   **[assumed]**. Smoke cost per family is reported in `status` and history; growth is explained in change notes as
   [testing](../../dev/testing.md#efficient-tests) asks.
@@ -384,7 +432,7 @@ and names the Mac of each item. A benchmark selection is refused. Starting parts
 ### 4.11 Statistics
 
 All read run folders and a per-machine `history.jsonl` (one line per finished run: commit, machine, tier, the
-selection's and inputs' hashes, per node id verdict and duration; run folders are pruned to 20, history is not). All
+selection's and inputs' hashes, per check verdict and duration; run folders are pruned to 20, history is not). All
 take `--json`.
 
 - `status RUN`: units done, running and queued; results so far; failures; ETA from recorded durations.
@@ -428,7 +476,7 @@ argv = ["env", "NATEMU_TEST_GUEST_STATE_ALIAS=0xffff407abcde0000", "python3", "t
 
 and a script with an argparse `main`, `program_harness.release_build()` (`NATEMU_PREBUILT`), the corpus regenerated per
 case, the alias read from the environment, the full expansion recomputed in every shard, one `subprocess.run` per
-case, results written and `sys.exit`. After: the TOML of 4.4 (same case names, params only) and
+case, results written and `sys.exit`. After: the TOML of 4.4 (two cases, the block size a matrix key, no shards; check names as today) and
 
 ```python
 class Slice1Faults(ProgramCorpus):
@@ -439,18 +487,17 @@ class Slice1Faults(ProgramCorpus):
         probes: bool = True
         window: bool = True
         paging: bool = True
-        shard: str = '1/1'
         max_block: int = 0
         guest_state_alias: str | None = None
     def cases(self, ctx):            # prepared once, cached; today's expectations() and probes(), unchanged
         return expectations(ctx, ctx.input(ctx.params.corpus), ctx.params)
-    def runs(self, ctx, case):       # one run per case, one check name
+    def runs(self, ctx, case):       # one run per expanded case, one check
         yield Run(case.name, case.description, options(ctx.params))
     def judge(self, ctx, run, result):
         yield evaluate(run.case, result.raw)   # today's evaluate(), unchanged
 ```
 
-Same check names, same expectations; the expansion runs once instead of ten times.
+Same check names, same expectations; the expansion runs once instead of ten times, and the scheduler packs its checks into units.
 
 **io-coverage.** Before: an argv with `--launch`, `--natemu`, `--out`; inputs at `RAW_ROOT /
 'io3-block-20261108-01/...'`; the VM lock taken unless `NATEMU_VM_LOCK_HELD`; e2fsprogs from a manifest filled from
@@ -476,7 +523,8 @@ landed base driver must be a driver; a new case of a converted script is a drive
 
 ### 6.2 API spike before fan-out
 
-Stage 0 (serial): `testkit/drivers`, `ctx`, the locked case manifest and expansion as input, declared resources, uv,
+Stage 0 (serial): `testkit/drivers`, `ctx`, the locked check manifest and expansion as input, the check-level run loop
+for `ProgramCorpus` (4.4a), declared resources, uv,
 per-check records, `status`/`compare`/`history`, the 4.8.1 measurement and the 4.13 investigation. Then one serial spike
 converts the hardest script of each shape (`run_slice3_vm` contain and kicks, `run_k1`, `run_pcid_mutations`,
 `run_io_coverage`, `run_fw_boot`, one bench runner), throwaway if need be, until the base drivers and `ctx` stop
@@ -514,7 +562,7 @@ driver change is reviewed before code.
    at the end of the phase. These runs go to idle Macs, in the queue at low priority.
 3. `compare --checks` of the same commit on the same Mac, old against new: same check names and outcomes. The old
    side's run is kept (`keep` file) against pruning.
-4. The locked case manifest: from conversion on, a lost check is a `stale-lock`.
+4. The locked check manifest: from conversion on, a lost check is a `stale-lock`.
 5. The affected run, and the gate at the stage's merge into `main`.
 6. Bench runners: one same-machine A/B of old harness against the new driver per runner kind, against known noise,
    before the stage merges (4.13 shows a harness change can move a benchmark).
@@ -535,10 +583,11 @@ into `target/` is replaced by artifacts; a fast single-case path exists for debu
 | Risk | How it is retired |
 | --- | --- |
 | Batch mode leaks process state | statics scan over four crates; pristine-snapshot equality; process invariants per program; differential sample; `--reset-check full`; each check shown to fail |
-| A conversion weakens a test | two-commit conversion with an empty logic diff; mutated builds; `compare --checks`; locked case manifest |
+| A conversion weakens a test | two-commit conversion with an empty logic diff; mutated builds; `compare --checks`; locked check manifest |
 | The API does not fit real scripts | `run(ctx, case)` in every base driver; the spike on the hardest scripts before fan-out |
 | Expansion cost or seed-mode QEMU in the wrong place | expansion is a prepared input under the prepare claim, cached, loaded per unit slice |
-| Records lost at conversion | node ids stable; per-check records; suite-mean estimate for new checks |
+| Records lost at conversion | check names kept; alias table from old case ids; per-check records; suite-mean estimate for new checks |
+| The check-level run loop breaks scheduling | lands for `ProgramCorpus` first; `replay` and case-level vs check-level `compare --checks`; unit death fails and reruns its checks |
 | Leaks that move between runs | each unit's order recorded; `run --repro RUN:UNIT` |
 | Module loaded twice during the phase | one import name per module; bootstrap removed per converted module |
 | Bench numbers move with the harness | `t0` defined once in `Bench`; A/B per runner kind before merging |
@@ -566,7 +615,7 @@ The phase is done when every script runs as a driver, the removal of 6.5 has lan
 
 - The implementation plan: chunking, the published cut-over order, the spike's scope.
 - The batch protocol's remaining fields and the final `options` allowlist from the scripts' calls.
-- The lock layout of the case manifest (names per suite and variant, or counts and hashes for very large strata).
+- The lock layout of the check manifest (names per suite and variant, or counts and hashes for very large strata).
 - The packer's sizing, the reset-check rotation, the progress-timeout derivation, the smoke sample growth: each from
   recorded runs and `replay`.
 - `history.jsonl`'s format; noise computation with the benchmark page's method.
@@ -575,7 +624,8 @@ The phase is done when every script runs as a driver, the removal of 6.5 has lan
 ## 10. Decisions
 
 Owner direction (December 2-3): driver classes and `ctx`; declared resources; batch mode included this phase, after
-the measurement; stage C designed separately later; landing on `main` in stages, each verified; node ids stable;
+the measurement; stage C designed separately later; landing on `main` in stages, each verified; the check is the identity, units are scheduling only, smoke is named
+checks, hand-made shards removed (December 3);
 judges on the raw report this phase; multi-Mac by plan/run/combine first; test value in its own spec and stream.
 
 **[assumed]**:
