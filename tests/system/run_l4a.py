@@ -33,6 +33,7 @@ Where pinned QEMU (once compared here) departs (`ioapic.rs`, `irq.rs`): an edge 
 delivers; the programs make no such raise); the storm delay after 10,000 EOIs; an INTA cycle for a masked ExtINT entry;
 8-byte accesses. Writes DIR/l4a.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import program_harness  # noqa: E402
 import argparse, json, pathlib, sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -46,7 +47,7 @@ from run_x3 import natemu_memory  # noqa: E402
 def run_natemu(a, prog, work, extra=(), timeout=300, reached=True):
     text = events.description(prog, [[] for _ in range(prog['ncpu'])])
     for _ in range(2):  # one retry on a concurrent hv_vm_create (0xfae94007)
-        rc, out, err = driver(a.host, a.runtime, a.fexc, text, work, list(extra), timeout=timeout)
+        rc, out, err = driver(a.host, a.runtime, a.fexc, text, work, list(extra), timeout=timeout, launch=a.launch)
         if rc == 0 or 'fae94007' not in err: break
     if rc:
         return None, [f'driver exit {rc}: {err.strip()[-400:]}']
@@ -206,7 +207,7 @@ def cmd_halt(a, report):
     # Perf chunk 7 review: and with a 20 ms watchdog, shorter than the 60 ms halt: a halted vCPU is idle, never forced out.
     for veto, watchdog in ((True, None), (False, None), (True, 20)):
         label = f"{prog['name']}-{'veto' if veto else 'no-veto'}" + (f'-watchdog{watchdog}' if watchdog else '')
-        extra = ['--irq-source', hex(irqs.SOURCE)] + ([] if veto else ['--irq-source-no-veto']) + (['--watchdog-ms', str(watchdog)] if watchdog else [])
+        extra = ['--irq-source', hex(irqs.SOURCE)] + ([] if veto else ['--irq-source-no-veto']) + (program_harness.watchdog_ms(watchdog) if watchdog else [])
         out, problems = run_natemu(a, prog, a.out / 'work' / label, extra, reached=veto)
         if out is not None:
             c0 = out['cpus'][0]
@@ -239,6 +240,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
+    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
     ap.add_argument('--only', type=lambda s: s.split(','), default=['qemu', 'xapic', 'stress', 'halt', 'lint1'])
     ap.add_argument('--stress-rounds', type=int, default=300)
     a = ap.parse_args()

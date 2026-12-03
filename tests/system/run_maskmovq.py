@@ -4,6 +4,7 @@ Whole-eight-byte preflight including all-zero masks is our permitted implementat
 Faults preserve memory, MMX/x87 and SIMD state; success changes only selected bytes and TOP/FTW.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import launch, program_harness  # noqa: E402
 import argparse, json, pathlib, struct, subprocess, sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools/reference')]
@@ -71,6 +72,7 @@ def cases():
 def main():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--fexc',type=pathlib.Path,required=True); ap.add_argument('--out',type=pathlib.Path,required=True)
+    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
     ap.add_argument('--host',type=pathlib.Path); ap.add_argument('--runtime',type=pathlib.Path)
     ap.add_argument('--max-block',type=int); ap.add_argument('--only'); ap.add_argument('--no-build',action='store_true')
     a=ap.parse_args(); a.out.mkdir(parents=True,exist_ok=True)
@@ -82,8 +84,7 @@ def main():
         offsets=[0]+[labels[f'l{i}'] for i in range(len(lines)-1)]
         work=a.out/tag;work.mkdir(exist_ok=True)
         (work/'program.txt').write_text(i8.description(c,code))
-        cmd=[h,r,'run-program',a.fexc,work/'program.txt',work,'--watchdog-ms','5000']
-        if a.max_block:cmd += [str(a.max_block)]
+        cmd=program_harness.command(h,r,a.fexc,work/'program.txt',work,a.launch,launch.sets({'debug.run.watchdog': 5}),[str(a.max_block)] if a.max_block else [])
         p=subprocess.run(cmd,capture_output=True,text=True,timeout=30)
         (work/'stdout.json').write_text(p.stdout);(work/'stderr.txt').write_text(p.stderr)
         v=json.loads(p.stdout) if not p.returncode else None;seen[tag]=v

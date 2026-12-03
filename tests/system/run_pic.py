@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """PIC study checks (docs/restructure/pic-plan.md section 6): the K1 programs (tests/system/run_k1.py, natemu only, CPL 0; the
 program driver shares every privilege's templates once a second address needs them: the reuse and pic programs run shared
-code) under each of the resident's test entries (`NATEMU_PIC_TEST`, `cache::Control::pic_test`), on every second entry
+code) under each of the resident's test entries (`debug.translation.pic_test`, `cache::Control::pic_test`), on every second entry
 of a shared translation's instance from the resident:
 
 - `and`, `str`, `body`: entered at its full entry's `and` (x0 = the instance's address), its `str` (x0 = its page base) or
@@ -37,6 +37,8 @@ from shared code, and from absolute code into shared) and the host's link audit 
 
 Run by tools/natemu-test (tests/system/family.toml), which holds the VM lock; exit 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import launch  # noqa: E402
+from testkit.launchfile import LaunchFile  # noqa: E402
 import argparse, json, os, pathlib, subprocess, sys, types
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -84,7 +86,7 @@ def ac(a):
                              f'xor r8d, r8d\nxor r9d, r9d\n{calls([L1] * 2 + [L2] * 3)}ld: mov eax, [rsp + 1]\n', labels=True)
     page = ref.assemble('lea rax, [rip - 7]\nadd r8, rax\njmp 1f\n1: inc r9\njmp r13')
     text = space(code, {F: page}, {PML4: {L1: F, L2: F, L3: F}}, 0x40002, f'switch {CODE + lab["sw"]:#x} 3\n')
-    _, out, err = run_k2.driver(a, text, a.out / 'ac', ['--watchdog-ms', '60000'])
+    _, out, err = run_k2.driver(a, text, a.out / 'ac', watchdog=60)
     if not out:
         return [f'driver: {err}']
     g = [int(x, 0) for x in out['gpr']]
@@ -108,7 +110,7 @@ def fence(a):
     page[0x40:0x45] = ref.assemble('mov ecx, 3')
     page[0x45:0x4a] = b'\xe9' + (-0x4a).to_bytes(4, 'little', signed=True)
     text = space(code, {F: page}, {PML4: {L1: F, L2: F, L3: F}}, 2, f'switch {L3:#x} 3\n')
-    _, out, err = run_k2.driver(a, text, a.out / 'fence', ['--watchdog-ms', '60000'])
+    _, out, err = run_k2.driver(a, text, a.out / 'fence', watchdog=60)
     if not out:
         return [f'driver: {err}']
     g = [int(x, 0) for x in out['gpr']]
@@ -178,18 +180,12 @@ def user_text(items):
     return code, lab, ''.join(f'switch {CODE + lab[l]:#x} {c}\n' for l, c in switches)
 
 
-def user(a, name, env):
-    """One CPL-3 case under `env` (NATEMU_PIC_TEST or none): (its problems, its `pic` counters)."""
+def user(a, name, sets):
+    """One CPL-3 case under `sets` (`debug.translation.pic_test` or none): (its problems, its `pic` counters)."""
     items, maps, want, fault, (least_instances, least_checked) = USER[name]
     code, lab, switches = user_text(items)
     text = space(code, FRAMES, maps, 2, switches)
-    saved = dict(os.environ)
-    os.environ.update(env)
-    try:
-        _, out, err = run_k2.driver(a, text, a.out / name / env.get('NATEMU_PIC_TEST', 'clean'), ['--watchdog-ms', '60000'])
-    finally:
-        os.environ.clear()
-        os.environ.update(saved)
+    _, out, err = run_k2.driver(a, text, a.out / name / sets.get('debug.translation.pic_test', 'clean'), sets=launch.sets(sets), watchdog=60)
     if not out:
         return [f'driver: {err}'], [0] * 32, False
     g = [int(x, 0) for x in out['gpr']]
@@ -215,6 +211,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--fexc', required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
+    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
     ap.add_argument('--cpus', nargs='+', default=['1', '2'])
     ap.add_argument('--modes', default=MODES)
     ap.add_argument('--programs', help="run_k1.py's --programs")
@@ -223,7 +220,7 @@ def main():
     failed, results = [], []
     for mode in a.modes.split(','):
         a.host, a.runtime = vm.build()
-        d = types.SimpleNamespace(host=a.host, runtime=a.runtime, fexc=a.fexc, out=a.out)
+        d = types.SimpleNamespace(host=a.host, runtime=a.runtime, fexc=a.fexc, out=a.out, launch=a.launch)
         if mode in ('ac', 'fence'):
             bad = {'ac': ac, 'fence': fence}[mode](d)
             print(f"{mode}: {'FAIL ' + '; '.join(bad) if bad else 'ok'}", flush=True)
@@ -231,10 +228,10 @@ def main():
             results.append((mode, bad))
             continue
         # The CPL-3 cases (clean in `user`; under each test mode with it, as the K1 programs below).
-        env = {} if mode == 'user' else {'NATEMU_PIC_TEST': mode}
+        sets = {} if mode == 'user' else {'debug.translation.pic_test': mode}
         user_bad = []
         for name in USER:
-            problems, pic, is_store = user(d, name, env)
+            problems, pic, is_store = user(d, name, sets)
             if mode.startswith('forge'):
                 problems = [p for p in problems if any(h in p for h in HALTS) or p.startswith('driver')]
             elif mode in ('and', 'str', 'body', 'svc'):
@@ -248,9 +245,10 @@ def main():
             results.append((mode, user_bad))
             continue
         out = a.out / mode
-        env = dict(os.environ, NATEMU_PIC_TEST=mode, NATEMU_K1_SUBRUN='1')
+        env = dict(os.environ, NATEMU_K1_SUBRUN='1')
+        sub = LaunchFile.load(a.launch).set('debug.translation.pic_test', mode).save(a.out / f'launch-{mode}.toml')
         rc = subprocess.run([sys.executable, str(ROOT / 'tests/system/run_k1.py'), '--fexc', a.fexc, '--out', str(out),
-                             '--cpus', *a.cpus, *(['--programs', a.programs] if a.programs else [])],
+                             '--launch', str(sub), '--cpus', *a.cpus, *(['--programs', a.programs] if a.programs else [])],
                             env=env, stdout=open(a.out / f'{mode}.log', 'w'), stderr=subprocess.STDOUT).returncode
         report = json.loads((out / 'k1.json').read_text())['report']
         stats = [s['k1']['pic'] for r in report for s in r.get('stats') or [] if 'k1' in s]

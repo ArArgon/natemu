@@ -60,6 +60,7 @@
 
 Writes DIR/k2.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import launch, program_harness  # noqa: E402
 import argparse, json, os, pathlib, statistics, subprocess, sys, time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -174,14 +175,12 @@ def syscall_program(user, kernel, regs, extra=''):
             f'memory {USER_GS:#x} {bytes(32).hex()}\nmemory {KERNEL_GS:#x} {bytes(32).hex()}\nregion 0x3e0000 0x10000\n{extra}')
 
 
-def driver(a, text, work, extra=(), env=None):
-    work.mkdir(parents=True, exist_ok=True)
-    (work / 'program.txt').write_text(text)
+def driver(a, text, work, extra=(), sets=(), watchdog=600):
+    """One run-program (`watchdog` seconds, `sets` over the case's launch)."""
     t0 = time.perf_counter()
-    run = subprocess.run([a.host, a.runtime, 'run-program', a.fexc, work / 'program.txt', work, *vm.frame_alias_args(), '--watchdog-ms', '600000', *map(str, extra)],
-                         capture_output=True, text=True, timeout=900, env=env)
-    dt = time.perf_counter() - t0
-    return dt, (json.loads(run.stdout) if run.returncode == 0 else None), run.stderr[-1500:]
+    run = program_harness.run_program(a, text, work, [*vm.frame_alias_args(), *extra],
+                                      [*launch.sets({'debug.run.watchdog': watchdog}), *sets], timeout=900)
+    return time.perf_counter() - t0, run.report, run.stderr[-1500:]
 
 
 def gprs(values):
@@ -1150,7 +1149,7 @@ def stifirst(a, report):
         text = (f'rip {CODE:#x}\nrflags 0x2\n{gprs({})}\ncode {code.hex()}\ncpl 0\nif 0\nsvr 0x1ff\nmemory {TABLES:#x} {tables.hex()}\n'
                 f'region 0x3e0000 0x10000\n' + ''.join(f'{"nmi" if v == 2 else "post"} {at(l):#x}{"" if v == 2 else f" {v:#x}"}\n' for l, v in posts))
         tag = f'{name}-{block}'
-        _, out, err = driver(a, text, a.out / 'stifirst' / tag, [*([block] if block else []), '--watchdog-ms', '60000', *extra])
+        _, out, err = driver(a, text, a.out / 'stifirst' / tag, [*([block] if block else []), *extra], watchdog=60)
         problems = []
         if not out:
             problems.append(f'driver: {err}')
@@ -1272,7 +1271,7 @@ def reuse_copy(a, runs, failures, handler, setup, SLOT, BAD, TABLES, IDTR):
     items = ''.join(f'memory {t_:#x} {b"".join(e.get(i, 0).to_bytes(8, "little") for i in range(512)).hex()}\n' for t_, e in tables.items())
     text = (f'identity\nrip {CODE:#x}\nrflags 0x2\n{gprs({4: WSTACK})}\ncode {code.hex()}\nbody {F:#x} {page.hex()}\ncpl 0\nif 0\nsvr 0x1ff\n'
             f'memory {TABLES:#x} {tables_mem.hex()}\n{items}region 0x3c0000 {WSTACK - 0x3c0000:#x}\npost {CODE + lab["hk"]:#x} 0x40\n')
-    _, out, err = driver(a, text, a.out / 'stifirst' / 'reuse-copy', ['--watchdog-ms', '60000'])
+    _, out, err = driver(a, text, a.out / 'stifirst' / 'reuse-copy', watchdog=60)
     problems = []
     if not out:
         problems.append(f'driver: {err}')
@@ -1445,7 +1444,7 @@ def repbulk(a, report):
         print(json.dumps(runs[-1]), flush=True)
         if problems: failures.append(f'repbulk {tag}: {problems}')
     def go(tag, text, block, extra=()):
-        _, out, err = driver(a, text, a.out / 'repbulk' / f'{tag}-{block}', [*([block] if block else []), '--watchdog-ms', '120000', *extra])
+        _, out, err = driver(a, text, a.out / 'repbulk' / f'{tag}-{block}', [*([block] if block else []), *extra], watchdog=120)
         return out, err
     def mem(out, addr, n=8):
         for m in out['memory']:
@@ -1718,7 +1717,7 @@ def repmovs(a, report):
         print(json.dumps(runs[-1]), flush=True)
         if problems: failures.append(f'repmovs {tag}: {problems}')
     def go(tag, text, block, extra=()):
-        _, out, err = driver(a, text, a.out / 'repmovs' / f'{tag}-{block}', [*([block] if block else []), '--watchdog-ms', '120000', *extra])
+        _, out, err = driver(a, text, a.out / 'repmovs' / f'{tag}-{block}', [*([block] if block else []), *extra], watchdog=120)
         return out, err
     def membytes(out, addr, n):
         got = bytearray()
@@ -2580,7 +2579,7 @@ def gather(a, report):
       masked-off one there completes.
     - `tso`: two vCPUs: vCPU 1 stores X then Y (a counter) 100,000 times; vCPU 0 loads Y, then gathers X: never older.
     Gather plan (docs/restructure/gather-fast-path-plan.md 4): every case runs inline (the default: the gathers of a block
-    inside its code) and cut (`[debug] inline_gather = false`, NATEMU_INLINE_GATHER=off: the transaction, as before). The
+    inside its code) and cut (`debug.translation.inline_gather = false`: the transaction, as before). The
     inline runs also assert that the inline path ran: no gather decoded and no step where nothing faults (`forms`: only the
     0x67 and FS gathers decoded; `user-nc-masked`, `mmio-masked`), a step at every fault (`fault-*`, `user-*`, `mmio`); and
     `middle`, `fresh`, `pte-a` (below) are the inline path's own."""
@@ -2594,14 +2593,14 @@ def gather(a, report):
     rb = lambda n: bytes(rng.getrandbits(8) for _ in range(n))
 
     # Gather plan (docs/restructure/gather-fast-path-plan.md 4): every sub-case runs with the gathers inside generated code
-    # (`inline`, the default) and with `[debug] inline_gather = false` (`cut`: NATEMU_INLINE_GATHER=off, every gather the
+    # (`inline`, the default) and with `debug.translation.inline_gather = false` (`cut`: every gather the
     # resident's transaction, as before the plan), at block sizes default and 1 (a one-instruction block is no step).
     RUNS = [(m, b) for m in ('inline', 'cut') for b in (None, 1)]
     current = ['inline']
     def drive(text, tag, block, mode, extra=()):
         current[0] = mode
-        env = None if mode == 'inline' else dict(os.environ, NATEMU_INLINE_GATHER='off')
-        return driver(a, text, a.out / 'gather' / mode / tag, ([block] if block else []) + list(extra), env=env)
+        sets = [] if mode == 'inline' else launch.sets({'debug.translation.inline_gather': False})
+        return driver(a, text, a.out / 'gather' / mode / tag, ([block] if block else []) + list(extra), sets=sets)
     def record(tag, problems, extra=None):
         tag = f'{current[0]}/{tag}'
         runs.append({'case': tag, 'ok': not problems, 'problems': problems, **(extra or {})})
@@ -3014,6 +3013,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
+    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
     ap.add_argument('--only', type=lambda s: s.split(','), default=['cost', 'rdrand', 'xmc', 'coherence', 'rollback', 'nopruns', 'tsc', 'swapgs', 'sysfast', 'stifirst', 'stmxcsr', 'repbulk', 'repmovs', 'cr2', 'verw', 'gather'])
     ap.add_argument('--n', type=int, default=100_000)
     ap.add_argument('--reps', type=int, default=3)

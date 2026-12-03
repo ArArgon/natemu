@@ -7,6 +7,7 @@ architectural passes. Neighbor pages must #GP without effects. The strict guard
 runner and its architectural oracle remain separate and unchanged.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import launch, program_harness  # noqa: E402
 import argparse
 import hashlib
 import json
@@ -31,12 +32,9 @@ def valid_alias(va):
 def execute(a, text, work, alias=None):
     work.mkdir(parents=True, exist_ok=False)
     (work / 'program.txt').write_text(text)
-    cmd = [str(a.host), str(a.runtime), 'run-program', str(a.fexc), str(work / 'program.txt'), str(work),
-           '--watchdog-ms', '5000', '--code-shape']
-    if alias is not None:
-        cmd += ['--guest-state-alias', hex(alias)]
-    if a.max_block:
-        cmd += [str(a.max_block)]
+    cmd = program_harness.command(a.host, a.runtime, a.fexc, work / 'program.txt', work, a.launch, launch.sets({'debug.run.watchdog': 5}),
+                                  ['--code-shape'] + (['--guest-state-alias', hex(alias)] if alias is not None else []) +
+                                  ([str(a.max_block)] if a.max_block else []))
     (work / 'command.json').write_text(json.dumps(cmd) + '\n')
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
@@ -184,6 +182,7 @@ def main():
     for name in ('host', 'runtime', 'fexc', 'out'):
         ap.add_argument('--' + name, type=pathlib.Path, required=name in ('fexc', 'out'),
                         default=ROOT / ('target/release/natemu-host' if name == 'host' else 'target/aarch64-unknown-none/release/natemu-runtime') if name in ('host', 'runtime') else None)
+    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
     ap.add_argument('--max-block', type=int)
     ap.add_argument('--only', default='')
     ap.add_argument('--samples', type=int, default=8)

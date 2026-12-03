@@ -10,6 +10,7 @@ Public tests are unchanged; this runner uses architectural expectations, not the
 old guest-state-page deviation. --max-block defaults to the normal block size.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import launch, program_harness  # noqa: E402
 import argparse
 import hashlib
 import json
@@ -212,10 +213,9 @@ def judge(c, before, got, fault_rip, end):
 def execute(a, text, work):
     work.mkdir(parents=True)
     (work / 'program.txt').write_text(text)
-    cmd = [str(a.host), str(a.runtime), 'run-program', str(a.fexc), str(work / 'program.txt'), str(work),
-           '--watchdog-ms', '5000', '--code-shape'] + ([str(a.max_block)] if a.max_block else [])
-    if a.guest_state_alias is not None:
-        cmd += ['--guest-state-alias', hex(a.guest_state_alias)]
+    cmd = program_harness.command(a.host, a.runtime, a.fexc, work / 'program.txt', work, a.launch, launch.sets({'debug.run.watchdog': 5}),
+                                  ['--code-shape'] + ([str(a.max_block)] if a.max_block else []) +
+                                  (['--guest-state-alias', hex(a.guest_state_alias)] if a.guest_state_alias is not None else []))
     try:
         run = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
         (work / 'stdout').write_text(run.stdout)
@@ -232,6 +232,7 @@ def main():
     ap.add_argument('--runtime', type=pathlib.Path, default=ROOT / 'target/aarch64-unknown-none/release/natemu-runtime')
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
+    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
     ap.add_argument('--max-block', type=int)
     ap.add_argument('--guest-state-alias', type=lambda s: int(s, 0), help='test-driver override; tested addresses and strict architectural expectations stay unchanged')
     ap.add_argument('--only', default='')

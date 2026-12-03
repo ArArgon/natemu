@@ -30,6 +30,7 @@
 
 Writes DIR/x3.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import launch  # noqa: E402
 import argparse, json, os, pathlib, sys, types
 from fractions import Fraction
 
@@ -43,7 +44,7 @@ LATE_TSC = 2_000_000              # 2 ms: the bound on a timer interrupt's laten
 
 def run_natemu(a, prog, work, limit, timeout=300):
     text = events.description(prog, [[] for _ in range(prog['ncpu'])])
-    rc, out, err = driver(a.host, a.runtime, a.fexc, text, work, [limit] if limit else [], timeout=timeout)
+    rc, out, err = driver(a.host, a.runtime, a.fexc, text, work, [limit] if limit else [], timeout=timeout, launch=a.launch)
     if rc:
         return None, [f'driver exit {rc}: {err.strip()[-400:]}']
     problems = []
@@ -368,7 +369,7 @@ finished:"""
             options = ['--code-cache', str(2 << 20), '--device-at', hex(device), '--flush-peers',
                        '--compile-deadline-ms', '30000'] + ([limit] if limit else [])
             rc, out, err = driver(a.host, a.runtime, a.fexc, text, a.out / 'work' / name, options, timeout=240,
-                                  env={**os.environ, 'NATEMU_STORE_CODE_LIMIT': '2097152'})
+                                  sets=launch.sets({'debug.store.code_limit': 2097152}), launch=a.launch)
             problems = [f'driver exit {rc}: {err[-400:]}'] if rc else []
             capacity = []
             resets = []
@@ -470,7 +471,7 @@ lh2: pause
     aopts = ['--code-cache', str(2 << 20), '--compile-deadline-ms', '30000',
              '--s3b-test', f'active-peers,{sig1:x},{sig2:x},{go2:x},{phase:x},{done:x}']
     rc, out, err = driver(hooks_host, hooks_runtime, a.fexc, atext, a.out / 'work' / 'active-peers', aopts, timeout=240,
-                          env={**os.environ, 'NATEMU_STORE_CODE_LIMIT': '2097152'})
+                          sets=launch.sets({'debug.store.code_limit': 2097152}), launch=a.launch)
     problems = [f'driver exit {rc}: {err[-400:]}'] if rc else []
     if not problems:
         s3b = _parse_kv_json(err, 's3b: ')
@@ -532,7 +533,7 @@ lh2: pause
     new_code = int.from_bytes(bytes.fromhex('b822222222c39090'), 'little')
     hw_opts = ['--compile-deadline-ms', '30000',
                '--s3b-test', f'host-flush-window,{hw_sig:x},{hw_go:x},{pte_gpa:x},{new_pte:x},{code_b:x},{new_code:x}']
-    rc, out, err = driver(hooks_host, hooks_runtime, a.fexc, hw_text, a.out / 'work' / 'host-flush-window', hw_opts, timeout=240)
+    rc, out, err = driver(hooks_host, hooks_runtime, a.fexc, hw_text, a.out / 'work' / 'host-flush-window', hw_opts, timeout=240, launch=a.launch)
     problems = [f'driver exit {rc}: {err[-400:]}'] if rc else []
     if not problems:
         s3b = _parse_kv_json(err, 's3b: ')
@@ -585,7 +586,7 @@ ira1: pause
     ir_opts = ['--code-cache', str(2 << 20), '--compile-deadline-ms', '30000',
                '--s3b-test', f'init-repark,{ir_sig:x},{ir_go:x}']
     rc, out, err = driver(a.host, a.runtime, a.fexc, ir_text, a.out / 'work' / 'init-repark', ir_opts, timeout=240,
-                          env={**os.environ, 'NATEMU_STORE_CODE_LIMIT': '2097152'})
+                          sets=launch.sets({'debug.store.code_limit': 2097152}), launch=a.launch)
     problems = [f'driver exit {rc}: {err[-400:]}'] if rc else []
     if not problems:
         s3b = _parse_kv_json(err, 's3b: ')
@@ -635,7 +636,7 @@ def cmd_halt(a, report):
         after = BASE + len(ref.assemble(pre + 'hlt'))
         text = f'cpl 0\nif 1\nrip {BASE:#x}\ncode {code.hex()}\n'
         for limit in (None, 1):
-            rc, out, err = driver(a.host, a.runtime, a.fexc, text, a.out / 'work' / f"{name}-{limit or 'd'}", [limit] if limit else [], timeout=120)
+            rc, out, err = driver(a.host, a.runtime, a.fexc, text, a.out / 'work' / f"{name}-{limit or 'd'}", [limit] if limit else [], timeout=120, launch=a.launch)
             if rc:
                 problems = [f'driver exit {rc}: {err.strip()[-300:]}']
             elif want is None:
@@ -675,7 +676,7 @@ def cmd_cost(a, report, n=100_000, reps=3):
                 gpr = 'gpr ' + ' '.join(['0'] * 4 + ['0x201000'] + ['0'] * 3 + [hex(k)] + ['0'] * 7)
                 text = f'cpl 0\nif 0\nsvr 0x1ff\nrip {BASE:#x}\nregion 0x200000 0x1000\n{gpr}\nmmio 0xfee00000 0xfee00000 unassigned\ncode {code.hex()}\n'
                 t0 = time.perf_counter()
-                rc, out, err = driver(a.host, a.runtime, a.fexc, text, a.out / 'cost' / f'{name}-{k}', ['--watchdog-ms', '600000'], timeout=600)
+                rc, out, err = driver(a.host, a.runtime, a.fexc, text, a.out / 'cost' / f'{name}-{k}', [], timeout=600, sets=launch.sets({'debug.run.watchdog': 600}), launch=a.launch)
                 dt = time.perf_counter() - t0
                 if rc or out['stop'] != 'reached':
                     failures.append(f"cost {name} n={k}: {err[-200:] if rc else (out['stop'], out['reason'])}")
@@ -805,7 +806,7 @@ def cmd_cases(a, report):
     failures = []
     for name, text, check in cases():
         for limit in (None, 1):
-            rc, out, err = driver(a.host, a.runtime, a.fexc, text, a.out / 'work' / f"{name}-{limit or 'd'}", [limit] if limit else [], timeout=120)
+            rc, out, err = driver(a.host, a.runtime, a.fexc, text, a.out / 'work' / f"{name}-{limit or 'd'}", [limit] if limit else [], timeout=120, launch=a.launch)
             problems = check(out) if rc == 0 else [f'driver exit {rc}: {err.strip()[-300:]}']
             report.append({'name': name, 'max_block': limit, 'problems': problems})
             failures += [f'{name} (max-block {limit}): {p}' for p in problems]
@@ -817,6 +818,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
+    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
     ap.add_argument('--only', type=lambda s: s.split(','), default=['qemu', 'ipi', 'timers', 'stress', 'halt', 'cases'])
     ap.add_argument('--stress-iterations', type=int, default=2000)
     a = ap.parse_args()

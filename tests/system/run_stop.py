@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Stops by the private tail (docs/restructure/shared-code-plan.md section 5 and chunk 3, the `shared-stop` case): the K1
-programs (tests/system/run_k1.py, natemu only) under the resident's stop tests (`NATEMU_STOP_TEST`,
+programs (tests/system/run_k1.py, natemu only) under the resident's stop tests (`debug.translation.stop_at`,
 `cache::Control::stop_test`). At every block entry from the resident, generated code runs 1 to 48 instructions by software
 step (one more each round) and then takes a doorbell exactly as an IRQ there: in a block (its hot copy or its code), at a
 probing split stub, in a shared probe (the probe's return moved into the tail), in the dispatcher, at
@@ -31,6 +31,8 @@ values (k1_expected, the QEMU-decided states), at block sizes default and 1 and 
 
 Run by tools/natemu-test (tests/system/family.toml), which holds the VM lock; exit 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit.launch import sets as launch_sets  # noqa: E402
+from testkit.launchfile import LaunchFile  # noqa: E402
 import argparse, json, os, subprocess
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -53,14 +55,6 @@ LEAST = {
     'step': [(REFUSED, 1), (STEPS, 1), (AT_EXIT, 1), (TEST, 1)],
 }
 MOST = {'rep-entry': [(REFUSED, 0)], 'flush': [(REFUSED, 0)], 'tail': [(REFUSED, 0), (STEPS, 0)], 'step': [(BUILT, 0), (STOPS, 0)]}
-
-
-def _clean_env(**updates):
-    env = dict(os.environ)
-    for k in ('NATEMU_STOP_TEST', 'NATEMU_PIC_TEST', 'NATEMU_STORE_TEST', 'NATEMU_REGION_CAP', 'NATEMU_GUARDS', 'NATEMU_PIC', 'NATEMU_MISS_FAST', 'NATEMU_LOW_CR3', 'NATEMU_LINK_FORM', 'NATEMU_GUARD_STOP_TEST'):
-        env.pop(k, None)
-    env.update(updates)
-    return env
 
 
 def _install_idt(d, vector, label, idt_off=K.IDT):
@@ -96,8 +90,11 @@ def _high_alias_tables(i, mapping):
             for a, es in slices]
 
 
-def _run_driver(host, runtime, fexc, prog, out_dir, extra=(), env=None, timeout=180, shape=True):
-    rc, out, err = s3.driver(host, runtime, fexc, s3.smp_description(prog), out_dir, list(extra), timeout=timeout, env=env, shape=shape)
+def _run_driver(host, runtime, fexc, prog, out_dir, extra=(), sets=None, timeout=180, shape=True, launch=None):
+    """One run-program of a program description: `sets` ({key: value}) over the case's launch file `launch`."""
+    sets = sets or {}
+    rc, out, err = s3.driver(host, runtime, fexc, s3.smp_description(prog), out_dir, list(extra), timeout=timeout,
+                             sets=launch_sets(sets), shape=shape, launch=launch)
     problems = []
     if rc != 0 or not out:
         return None, [f'driver exit {rc}: {err[-400:]}']
@@ -106,7 +103,7 @@ def _run_driver(host, runtime, fexc, prog, out_dir, extra=(), env=None, timeout=
         end = s3.body_end(prog, smp.num(prog['cpus'][v]['rip']))
         if c['stop'] != 'reached' or smp.num(c['rip']) != end:
             problems.append(f"cpu{v} stopped {c['stop']} {c['reason']} at {c['rip']} (end {end:#x})")
-        if env and env.get('NATEMU_CHECK_BLOCK_AT') == '1':
+        if sets.get('debug.translation.check_block_at') or (launch and LaunchFile.load(launch).get('debug.translation.check_block_at')):
             k1 = c['stats']['k1']
             if k1.get('block_at_oracle_checks', 0) < 1:
                 problems.append(f"cpu{v}: block_at_oracle_checks={k1.get('block_at_oracle_checks', 0)}, want >= 1")
@@ -137,9 +134,8 @@ def run_r3_probe(a, host, runtime):
             {'addr': f'0x{owner:x}', 'data': p3.hex(), 'capture': False},
         ],
     }
-    env = _clean_env(NATEMU_GUARDS='on', NATEMU_PIC='off', NATEMU_MISS_FAST='on',
-                     NATEMU_REGION_CAP=K.REGION4_CAP, NATEMU_STOP_TEST='tail')
-    cpus, problems = _run_driver(host, runtime, a.fexc, prog, a.out / 'r3-probe', extra=K.REGIONS4_CODE, env=env)
+    sets = {'debug.translation.guards': True, 'debug.translation.pic': 'off', 'debug.translation.fast_miss': True, 'debug.store.region_bytes': K.REGION4_CAP, 'debug.translation.stop_at': 'tail'}
+    cpus, problems = _run_driver(host, runtime, a.fexc, prog, a.out / 'r3-probe', extra=K.REGIONS4_CODE, sets={**sets, **K.REGIONS4_SETS}, launch=a.launch)
     summary = {}
     if cpus:
         c = cpus[0]
@@ -249,8 +245,8 @@ def run_d6_shadow(a, host, runtime):
         ('and', 'tail', (2,), ('--kick-vcpu', '0', '--kick-events', '0x45', '--kicks', '2000', '--kick-every-us', '1')),
     ):
         tag = f"pic-{mode}{'-tail-irq' if stop_mode else ''}"
-        env = _clean_env(NATEMU_PIC_TEST=mode, **({'NATEMU_STOP_TEST': stop_mode} if stop_mode else {}))
-        cpus, problems = _run_driver(host, runtime, a.fexc, pic_prog, a.out / 'd6' / tag, extra=extra, env=env)
+        sets = {'debug.translation.pic_test': mode, **({'debug.translation.stop_at': stop_mode} if stop_mode else {})}
+        cpus, problems = _run_driver(host, runtime, a.fexc, pic_prog, a.out / 'd6' / tag, extra=extra, sets=sets, launch=a.launch)
         if cpus:
             c = cpus[0]
             k1 = c['stats']['k1']
@@ -306,7 +302,7 @@ def run_d6_shadow(a, host, runtime):
                               [P.zero(x87_log, 0x2000), dict(P.zero(d + P.SAVE, 8), capture=False)], log=0x1000)
     extra_irq = ('--kick-vcpu', '0', '--kick-events', '0x45', '--kicks', '2000', '--kick-every-us', '1')
     cpus, problems = _run_driver(host, runtime, a.fexc, x87_prog, a.out / 'd6' / 'first-test-fires',
-                                 extra=extra_irq, env=_clean_env(NATEMU_PIC='off'))
+                                 extra=extra_irq, sets={'debug.translation.pic': 'off'}, launch=a.launch)
     if cpus:
         c = cpus[0]
         rdi = smp.num(c['gpr'][P.REGS.index('rdi')])
@@ -373,7 +369,7 @@ def run_d6_shadow(a, host, runtime):
         ],
     }
     cpus, problems = _run_driver(host, runtime, a.fexc, sti_prog, a.out / 'd6' / 'step-sti-pending',
-                                 env=_clean_env(NATEMU_PIC='off', NATEMU_STOP_TEST='fp-step'))
+                                 sets={'debug.translation.pic': 'off', 'debug.translation.stop_at': 'fp-step'}, launch=a.launch)
     if cpus:
         c = cpus[0]
         if c['stats']['k1']['tail'][STEPS] < 1:
@@ -392,7 +388,7 @@ def run_d6_shadow(a, host, runtime):
 
     # Sub-case 4: doorbell in a 32-bit `X87GUESS` block builds a relocated tail, then `X87GUESS` traps inside the tail
     # (`x87_guess_miss` must retire `tail_origin` rather than calling `discard_id` on `TAIL_RECORD`).
-    # `NATEMU_STOP_TEST='tail-x87'` steps into the relocated tail without `% 8 == 0` random invalidations so `x87_guess_miss`
+    # `debug.translation.stop_at = "tail-x87"` steps into the relocated tail without `% 8 == 0` random invalidations so `x87_guess_miss`
     # accounts for `invalidations == 1` deterministically with `tails[DEAD] == 0`.
     xg_rounds = 2
     xg_blk = compat.U
@@ -443,7 +439,7 @@ def run_d6_shadow(a, host, runtime):
         'memory': xg_mem, 'params': {},
     }
     cpus, problems = _run_driver(host, runtime, a.fexc, xg_prog, a.out / 'd6' / 'tail-x87-guess',
-                                 env=_clean_env(NATEMU_PIC='off', NATEMU_STOP_TEST='tail-x87'))
+                                 sets={'debug.translation.pic': 'off', 'debug.translation.stop_at': 'tail-x87'}, launch=a.launch)
     if cpus:
         c = cpus[0]
         rdi = smp.num(c['gpr'][P.REGS.index('rdi')])
@@ -533,8 +529,8 @@ def run_d5_guard(a, host, runtime):
             {'addr': f'0x{owner:x}', 'data': owner_bytes.hex(), 'capture': False},
         ],
     }
-    env = _clean_env(NATEMU_GUARDS='on', NATEMU_PIC='off', NATEMU_MISS_FAST='off', NATEMU_LOW_CR3='off', NATEMU_STOP_TEST='tail')
-    cpus, problems = _run_driver(host, runtime, a.fexc, guard_prog, a.out / 'd5' / 'guard-rf', env=env, shape=False)
+    sets = {'debug.translation.guards': True, 'debug.translation.pic': 'off', 'debug.translation.fast_miss': False, 'debug.pcid.low_cr3': 'off', 'debug.translation.stop_at': 'tail'}
+    cpus, problems = _run_driver(host, runtime, a.fexc, guard_prog, a.out / 'd5' / 'guard-rf', sets=sets, shape=False, launch=a.launch)
     if cpus:
         c = cpus[0]
         k1 = c['stats']['k1']
@@ -580,10 +576,9 @@ def run_d5_guard(a, host, runtime):
             {'addr': f'0x{owner:x}', 'data': owner_bytes.hex(), 'capture': False},
         ],
     }
-    stub_env = _clean_env(NATEMU_GUARDS='on', NATEMU_PIC='off', NATEMU_MISS_FAST='off', NATEMU_LOW_CR3='off',
-                          NATEMU_GUARD_STOP_TEST=f'{owner:x},{p_addr:x},4,0')
+    stub_env = {'debug.translation.guards': True, 'debug.translation.pic': 'off', 'debug.translation.fast_miss': False, 'debug.pcid.low_cr3': 'off', 'debug.translation.guard_stop': f'{owner:x},{p_addr:x},4,0'}
     rc, out, err = s3.driver(h_host, h_rt, a.fexc, s3.smp_description(stub_prog), a.out / 'd5' / 'guard-rf-stub',
-                             timeout=300, env=stub_env, shape=False)
+                             timeout=300, sets=launch_sets(stub_env), shape=False, launch=a.launch)
     if rc != 0 or not out:
         problems.append(f'guard-rf-stub exit {rc}: {err}')
     else:
@@ -670,7 +665,7 @@ def run_d5_guard(a, host, runtime):
     for attempt in range(MERGE_RUNS):
         cpus, problems = _run_driver(host, runtime, a.fexc, merge_prog, a.out / 'd5' / f'step-dispatch-merge-{attempt}',
                                      extra=('--kick-vcpu', '0', '--kicks', '100', '--kick-every-us', '0'),
-                                     env=_clean_env(NATEMU_PIC='off'))
+                                     sets={'debug.translation.pic': 'off'}, launch=a.launch)
         if not cpus:
             break
         k0 = cpus[0]['kicks']
@@ -728,7 +723,7 @@ def run_d5_guard(a, host, runtime):
         ],
     }
     cpus, problems = _run_driver(host, runtime, a.fexc, dm_prog, a.out / 'd5' / 'dispatch-merge',
-                                 env=_clean_env(NATEMU_PIC='off', NATEMU_STOP_TEST='fp-step'))
+                                 sets={'debug.translation.pic': 'off', 'debug.translation.stop_at': 'fp-step'}, launch=a.launch)
     if cpus:
         c = cpus[0]
         if c['stats']['k1'].get('dispatch_merged', 0) < 1 or c['kicks']['stops_dispatch'] < 1:
@@ -785,7 +780,7 @@ def run_d5_guard(a, host, runtime):
         ],
     }
     cpus, problems = _run_driver(host, runtime, a.fexc, self_prog, a.out / 'd5' / 'self-link-rf',
-                                 env=_clean_env(NATEMU_PIC='off'), shape=False)
+                                 sets={'debug.translation.pic': 'off'}, shape=False, launch=a.launch)
     if cpus:
         if cpus[0]['kicks']['stops_entry'] < 1:
             problems.append(f"stops_entry={cpus[0]['kicks']['stops_entry']}, want >= 1")
@@ -846,8 +841,8 @@ def run_d5_guard(a, host, runtime):
             {'addr': f'0x{owner:x}', 'data': owner_bytes.hex(), 'capture': False},
         ],
     }
-    sp_env = _clean_env(NATEMU_GUARDS='on', NATEMU_PIC='off', NATEMU_MISS_FAST='off', NATEMU_LOW_CR3='off', NATEMU_STOP_TEST='spurious')
-    cpus, problems = _run_driver(h_host, h_rt, a.fexc, sp_guard_prog, a.out / 'd5' / 'spurious-guard', env=sp_env, shape=False)
+    sp_env = {'debug.translation.guards': True, 'debug.translation.pic': 'off', 'debug.translation.fast_miss': False, 'debug.pcid.low_cr3': 'off', 'debug.translation.stop_at': 'spurious'}
+    cpus, problems = _run_driver(h_host, h_rt, a.fexc, sp_guard_prog, a.out / 'd5' / 'spurious-guard', sets=sp_env, shape=False, launch=a.launch)
     if cpus:
         k0 = cpus[0]['kicks']
         sp = _mem_map(cpus[0])[guard_sync]
@@ -856,7 +851,7 @@ def run_d5_guard(a, host, runtime):
             problems.append(f"spurious guard: irqs={k0['irqs']} merged={k0['merged']} stops_entry={k0['stops_entry']} oh={oh} brf={brf} "
                             f"(CPU 1's ICR writes {int.from_bytes(sp[64:72], 'little')}) "
                             f"(kicks {[c['kicks'] for c in cpus]})")
-    cpus2, p2 = _run_driver(h_host, h_rt, a.fexc, dm_prog, a.out / 'd5' / 'spurious-dispatch', env=_clean_env(NATEMU_PIC='off', NATEMU_STOP_TEST='spurious'))
+    cpus2, p2 = _run_driver(h_host, h_rt, a.fexc, dm_prog, a.out / 'd5' / 'spurious-dispatch', sets={'debug.translation.pic': 'off', 'debug.translation.stop_at': 'spurious'}, launch=a.launch)
     problems += p2
     if cpus2:
         k0 = cpus2[0]['kicks']
@@ -873,10 +868,11 @@ def run_d5_guard(a, host, runtime):
 
 def run_k1_mode(a, mode):
     out = a.out / mode
-    env = dict(os.environ, NATEMU_STOP_TEST=mode, NATEMU_K1_SUBRUN='1')
+    env = dict(os.environ, NATEMU_K1_SUBRUN='1')
+    stop = LaunchFile.load(a.launch).set('debug.translation.stop_at', mode).save(a.out / f'launch-{mode}.toml')
     rc = subprocess.run([sys.executable, str(ROOT / 'tests/system/run_k1.py'), '--fexc', a.fexc, '--out', str(out),
-                         '--cpus', *a.cpus, '--programs', a.programs],
-                        env=env, stdout=open(a.out / f'{mode}.log', 'w'), stderr=subprocess.STDOUT).returncode
+                         '--launch', str(stop), '--cpus', *a.cpus, '--programs', a.programs],
+                        sets=sets, stdout=open(a.out / f'{mode}.log', 'w'), stderr=subprocess.STDOUT).returncode
     k1 = out / 'k1.json'
     report = json.loads(k1.read_text())['report'] if k1.exists() else []
     tails = [s['k1']['tail'] for r in report for s in r.get('stats') or [] if s and 'k1' in s]
@@ -896,6 +892,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--fexc', required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
+    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
     ap.add_argument('--cpus', nargs='+', default=['2', '4'])
     ap.add_argument('--modes', default='tail,step')
     ap.add_argument('--programs', default=PROGRAMS, help="run_k1.py's --programs")

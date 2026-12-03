@@ -54,6 +54,7 @@ own accesses).
 
 Writes DIR/m2.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import launch, program_harness  # noqa: E402
 import argparse, collections, json, os, pathlib, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -72,8 +73,8 @@ T14_7 = {UC: {UC: UC, UCM: UC, WC: WC, WT: UC, WB: UC, WP: UC},
          WP: {UC: UC, UCM: WC, WC: WC, WT: WT, WB: WP, WP: WP}}
 PAT_RESET, PAT_LINUX = 0x0007_0406_0007_0406, 0x0407_0506_0007_0106   # Table 14-12; K mm/pat/memtype.c:344
 PA = 0xff_ffff_f000                                                   # MAXPHYADDR 40
-# The firmware's MTRR state for the VM's guest RAM (the driver's NATEMU_RAM, hex; default 2 GiB).
-FIRMWARE = cpu_profile.load().mtrr_state(int(os.environ.get('NATEMU_RAM', '0x80000000').removeprefix('0x'), 16))
+# The firmware's MTRR state for the VM's guest RAM (the launch's machine.ram; `set_ram`, from main, follows it; default 2 GiB).
+FIRMWARE = cpu_profile.load().mtrr_state(2 << 30)
 
 
 def mtrr_type(m, gpa):
@@ -318,6 +319,15 @@ QEMU_TYPES = {'pat': {WC, UC, WP, WT}, 'mtrr': {page_type(_MTRR_PROGRAM, PAT_RES
               'uc': {UC}}
 
 
+def set_ram(ram):
+    """The firmware's MTRR state, and what derives from it, for a VM of `ram` bytes."""
+    global FIRMWARE, _MTRR_PROGRAM, QEMU_TYPES
+    FIRMWARE = cpu_profile.load().mtrr_state(ram)
+    _MTRR_PROGRAM = {**FIRMWARE, 0x2ff: 0xc00, **{b: T(0, k) | t for k, (b, t) in enumerate(MTRR_RANGES)},
+                     **{b + 1: MTRR_MASK for b, _ in MTRR_RANGES}}
+    QEMU_TYPES = {**QEMU_TYPES, 'mtrr': {page_type(_MTRR_PROGRAM, PAT_RESET, T(0, k), 0) for k in range(4)} - {WB}}
+
+
 def program(name, n):
     text, overrides = PROGRAMS[name]
     out = {'format': 'natemu-smp-v1', 'name': f'm2-{name}@{n}', 'ncpu': n, 'system': True, 'bodies': [], 'cpus': [], 'memory': [], 'params': {}}
@@ -337,7 +347,7 @@ def qemu_cases(a):
             want = m2_expected.expected(name, n, prog)
             for extra in ([], [1]):
                 work = a.out / 'work' / f"{prog['name']}{'-1' if extra else ''}"
-                rc, out, err = s3.driver(a.host, a.runtime, a.fexc, s3.smp_description(prog), work, extra, timeout=300)
+                rc, out, err = s3.driver(a.host, a.runtime, a.fexc, s3.smp_description(prog), work, extra, timeout=300, launch=a.launch)
                 problems = [] if rc == 0 else [f'driver exit {rc}: {err.strip()[-300:]}']
                 for v, c in enumerate(out['cpus'] if out else []):
                     end = s3.body_end(prog, smp.num(prog['cpus'][v]['rip']))
@@ -358,12 +368,10 @@ def qemu_cases(a):
 CODE, PAGES = 0x10_0000, 0x30_0000
 
 
-def run(a, name, text, extra=()):
-    w = a.out / 'work' / name
-    w.mkdir(parents=True, exist_ok=True)
-    (w / 'program.txt').write_text(text)
-    r = subprocess.run([a.host, a.runtime, 'run-program', a.fexc, w / 'program.txt', w, *map(str, extra)], capture_output=True, text=True, timeout=300)
-    return json.loads(r.stdout) if r.returncode == 0 else {'stop': 'driver', 'reason': r.stderr.strip()[-300:]}
+def run(a, name, text, extra=(), ram=None):
+    """One run-program; `ram` (bytes) overrides the launch's machine.ram."""
+    r = program_harness.run_program(a, text, a.out / 'work' / name, extra, launch.sets({'machine.ram': hex(ram)} if ram else {}), timeout=300)
+    return r.report if r.returncode == 0 else {'stop': 'driver', 'reason': r.stderr.strip()[-300:]}
 
 
 def types_case(a, name, msrs, pages, prelude='', cr3=0, upper=0, large=False):
@@ -441,7 +449,7 @@ def firmware_cases(a):
                    for k, i in enumerate(FIRMWARE_MSRS))
     for ram in (4 * mib, 1 << 30, 2 << 30, 3 << 30):
         desc = f'rip {CODE:#x}\nrflags 0x2\ncpl 0\ncode {P.asm(text).hex()}\nmemory 0x300000 {bytes(8 * len(FIRMWARE_MSRS)).hex()}\n'
-        out = run(a, f'firmware-{ram:#x}', desc, ['--ram', hex(ram), '--place', hex(ram - mib)])
+        out = run(a, f'firmware-{ram:#x}', desc, ['--place', hex(ram - mib)], ram=ram)
         mem = bytes.fromhex(next((m['data'] for m in out.get('memory', []) if int(m['addr'], 0) == 0x30_0000), ''))
         got = {i: int.from_bytes(mem[8 * k:8 * k + 8], 'little') for k, i in enumerate(FIRMWARE_MSRS)} if mem else {}
         st = prof.mtrr_state(ram)
@@ -485,7 +493,7 @@ def litmus_cases(a):
         for label, uc in (('uc', every), ('wb', set()), *((('mixed', {'x0'}),) if n == 2 else ())):
             hist, problems = collections.Counter(), []
             for r in range(a.runs):
-                rc, out, err = s3.driver(a.host, a.runtime, a.fexc, litmus_desc(prog, uc), a.out / 'work' / f"litmus-{label}@{n}-{r}", timeout=600)
+                rc, out, err = s3.driver(a.host, a.runtime, a.fexc, litmus_desc(prog, uc), a.out / 'work' / f"litmus-{label}@{n}-{r}", timeout=600, launch=a.launch)
                 if rc: problems.append(f'driver exit {rc}: {err.strip()[-300:]}'); continue
                 problems += [f"cpu{v} stopped {c['stop']} {c['reason']}" for v, c in enumerate(out['cpus']) if c['stop'] != 'reached']
                 got = {'memory': [{'addr': smp.num(m['addr']), 'data': bytes.fromhex(m['data'])} for m in out['cpus'][0]['memory']]}
@@ -611,6 +619,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
+    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
     ap.add_argument('--cpus', type=int, nargs='+', default=[1, 2])
     ap.add_argument('--only', type=lambda s: s.split(','), default=['qemu', 'types', 'devices', 'firmware', 'faults', 'litmus', 'cost'])
     ap.add_argument('--k', type=int, default=10_000, help='litmus: iterations per run')
@@ -621,6 +630,7 @@ def main():
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     if not (a.host and a.runtime): a.host, a.runtime = vm.build()
+    set_ram(program_harness.ram_bytes(a))
     results, failures = [], []
     for part, cases in (('types', types_cases), ('devices', devices_cases), ('firmware', firmware_cases), ('qemu', qemu_cases),
                         ('faults', uc_fault_cases), ('litmus', litmus_cases), ('cost', cost_cases)):

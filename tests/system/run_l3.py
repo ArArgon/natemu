@@ -39,6 +39,7 @@ plan, L3; programs in tools/bench/smp/ports.py).
 
 Writes DIR/l3.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import program_harness  # noqa: E402
 import argparse, json, os, pathlib, sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -53,7 +54,7 @@ RF = 1 << 16
 def natemu(a, prog, work, extra=(), timeout=300):
     text = events.description(prog['natemu'], prog['hooks'])
     for attempt in range(2):  # one retry on a concurrent hv_vm_create (0xfae94007)
-        rc, out, err = driver(a.host, a.runtime, a.fexc, text, work, list(extra), timeout=timeout)
+        rc, out, err = driver(a.host, a.runtime, a.fexc, text, work, list(extra), timeout=timeout, launch=a.launch)
         if rc == 0 or 'fae94007' not in err: break
     if rc: return None, [f'driver exit {rc}: {err.strip()[-400:]}']
     problems = []
@@ -304,7 +305,7 @@ def cmd_cases(a, report):
     for name, text, check, extra, code in cases():
         for block in (None, 1):
             w = a.out / 'cases' / f'{name}-{block}'
-            rc, out, err = driver(a.host, a.runtime, a.fexc, text, w, ([block] if block else []) + extra, timeout=120)
+            rc, out, err = driver(a.host, a.runtime, a.fexc, text, w, ([block] if block else []) + extra, timeout=120, launch=a.launch)
             if rc == 0:
                 problems = check(out, code)
                 detail = {k: out.get(k) for k in ('stop', 'reason', 'rip', 'fault', 'mmio', 'ports')}
@@ -321,11 +322,19 @@ def cmd_cases(a, report):
 # ---- unassigned pages (owner decision, October 29, and its amendment after L3) -------------------------------------
 # A CPL 0 program on its own tables (identity space, CR3 = TABLES): 0-4 MiB in 2 MiB pages, then 4 KiB pages: linear
 # 0x400000 onto BUF (RAM, 0xff bytes), and at WINDOW + 0x1000 k the guest-physical pages of PAGES[k]. Every RAM page is
-# below 4 MiB and RAM's last page follows NATEMU_RAM (owner decision 7, November 2: the 4 MiB suite runs every runner).
-TABLES, BUF, WINDOW, RAM_END = 0x300000, 0x3d0000, 0x500000, int(os.environ.get('NATEMU_RAM', '0x80000000'), 16)
+# below 4 MiB and RAM's last page follows the launch's machine.ram (`set_ram`, from main; owner decision 7, November 2: the
+# 4 MiB suite runs every runner).
+TABLES, BUF, WINDOW, RAM_END = 0x300000, 0x3d0000, 0x500000, 2 << 30
 PAGES = {'last-ram': RAM_END - 0x1000, 'above-ram': 0xC000_0000, 'above-4g': 0x80_0000_0000, 'hole': 0xE_0000,
          'hpet': 0xFED0_0000, 'ioapic': 0xFEC0_0000, 'xapic': 0xFEE0_0000}
 VA = {k: WINDOW + 0x1000 * i for i, k in enumerate(PAGES)}
+
+
+def set_ram(ram):
+    """RAM's last page (and the pages derived from it) for a VM of `ram` bytes."""
+    global RAM_END
+    RAM_END = ram
+    PAGES['last-ram'] = ram - 0x1000
 
 
 def page_tables():
@@ -434,7 +443,7 @@ def cmd_pages(a, report):
     for name, text, extra, check in page_cases():
         w = a.out / 'pages' / name
         for attempt in range(2):
-            rc, out, err = driver(a.host, a.runtime, a.fexc, text, w, extra, timeout=120)
+            rc, out, err = driver(a.host, a.runtime, a.fexc, text, w, extra, timeout=120, launch=a.launch)
             if rc == 0 or 'fae94007' not in err: break
         problems = check(out) if rc == 0 else [f'driver {rc}: {err.strip()[-300:]}']
         report['pages'].append({'name': name, 'problems': problems, 'counts': out and out.get('unassigned_pages')})
@@ -447,11 +456,13 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
+    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
     ap.add_argument('--host'); ap.add_argument('--runtime')
     ap.add_argument('--only', type=lambda s: s.split(','), default=['qemu', 'stress', 'cases', 'pages'])
     ap.add_argument('--kicks', type=int, default=2000)
     a = ap.parse_args()
     if not (a.host and a.runtime): a.host, a.runtime = vm.build()
+    set_ram(program_harness.ram_bytes(a))
     a.out.mkdir(parents=True, exist_ok=True)
     report, failures = {'qemu': [], 'stress': [], 'cases': [], 'pages': []}, []
     if 'qemu' in a.only: failures += cmd_qemu(a, report)

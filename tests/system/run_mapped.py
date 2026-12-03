@@ -134,7 +134,7 @@ def run(a, name, text, extra, block, hooks=False):
     w = a.out / name / f'block-{block}'
     host, runtime = hooks_build(a) if hooks else (a.host, a.runtime)
     for attempt in range(2):  # one retry on a concurrent hv_vm_create (0xfae94007)
-        rc, out, err = driver(host, runtime, a.fexc, text, w, ([block] if block else []) + list(extra), timeout=300)
+        rc, out, err = driver(host, runtime, a.fexc, text, w, ([block] if block else []) + list(extra), timeout=300, launch=a.launch)
         if rc == 0 or 'fae94007' not in str(err): break
     if rc != 0:
         return None, [f'driver {rc}: {str(err).strip()[-400:]}']
@@ -619,6 +619,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
+    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
     ap.add_argument('--host'); ap.add_argument('--runtime')
     ap.add_argument('--hooks-host', type=pathlib.Path); ap.add_argument('--hooks-runtime', type=pathlib.Path)
     ap.add_argument('--only', type=lambda s: s.split(','), default=list(CASES))

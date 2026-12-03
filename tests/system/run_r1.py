@@ -823,7 +823,7 @@ def nat_desc(prog, mailbox=None):
 def run_nat(a, prog_or_desc, work, extra, desc=False, prog=None):
     work.mkdir(parents=True, exist_ok=True)
     text = prog_or_desc if desc else nat_desc(prog_or_desc)
-    rc, out, err = s3_driver(a.host, a.runtime, a.fexc, text, work, extra, timeout=300)
+    rc, out, err = s3_driver(a.host, a.runtime, a.fexc, text, work, extra, timeout=300, launch=a.launch)
     if rc: return None, [f'driver exit {rc}: {err.strip()[-300:]}']
     problems = []
     if prog is not None:
@@ -1284,6 +1284,7 @@ def main():
     ap.add_argument('mode', choices=['r1a', 'r1b'])
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
+    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
     ap.add_argument('--host', type=pathlib.Path)
     ap.add_argument('--runtime', type=pathlib.Path)
     ap.add_argument('--programs', type=lambda s: s.split(','))

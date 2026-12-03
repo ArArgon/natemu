@@ -102,7 +102,7 @@ class X1(unittest.TestCase):
             run_x1.driver = lambda *a, **k: (0, {'cpus': [{'stop': 'reached', 'reason': '', 'rip': hex(end)}]}, '')
             run_x1.vm_state = lambda prog, out: {'cpus': [{'gpr': gpr}]}
             try:
-                a = type('A', (), {'host': None, 'runtime': None, 'fexc': None, 'out': pathlib.Path('/nonexistent')})()
+                a = type('A', (), {'host': None, 'runtime': None, 'fexc': None, 'launch': None, 'out': pathlib.Path('/nonexistent')})()
                 return run_x1.plain_program(a, [], prog, want)
             finally:
                 run_x1.driver, run_x1.vm_state = saved

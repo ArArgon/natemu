@@ -48,6 +48,7 @@ must fail. The architectural mutations, residents broken on purpose, are tests/s
 Counters (`--strict-counters`): each vCPU's `stats.k1.pcid` (crates/host K1Pcid): its CR3 loads by form and INVPCIDs by
 type, what each case makes. Writes DIR/pcid.json and DIR/results.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import launch  # noqa: E402
 import argparse, json, os
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -632,10 +633,10 @@ def recycle(n, variant, mutate):
     if variant == 'pool':
         mem.append((MARK_AT, MARK.to_bytes(4, 'little')))
     counters = [('k1', 'pcid.switch.restored', '>=', 2 * R * n), ('k1', 'pcid.switch.evicted', '>=', R * n)]
-    extra = ['--shadow-pool-pages', '704'] if variant == 'pool' else []
+    sets = {'machine.shadow_pool_pages': 704} if variant == 'pool' else {}
     if variant == 'pool':
         counters = [('k1', 'pcid.switch.capacity', '>=', 1)]   # a full sub-pool empties its own slot
-    return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters, extra=extra)]
+    return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters, sets=sets)]
 
 
 def root_swap(n, variant, mutate):
@@ -955,7 +956,7 @@ def kill(n, variant, mutate):
     pages and, after the global fill under P, reads of 80 2 MiB regions (one guest PT behind 80 PD entries) that fill P's
     sub-pool: its capacity empty clears its tables' global filter while the code TLB keeps V's entry, which the filter
     saved with the slot must still cover.
-    `arena`: a frame arena of 64 items (NATEMU_L1_ARENA_CAP); under Q, 100 computed calls into Z (a page of 100 blocks)
+    `arena`: a frame arena of 64 items (debug.translation.l1_arena_cap); under Q, 100 computed calls into Z (a page of 100 blocks)
     rebuild it, which drops the chain items of P's saved entries; under P again (bit 63) a store into V's frame through
     P's alias of it (a kill under P, drained by the frame's chain), then both calls must return the round just stored:
     a saved code TLB restored after a rebuild would keep V's entry past that kill."""
@@ -1037,9 +1038,8 @@ def kill(n, variant, mutate):
                 'global': [('k1', 'pcid.switch.drop_global', '>=', R * n)],
                 'global-capacity': [('k1', 'pcid.switch.drop_global', '>=', R * n), ('k1', 'pcid.switch.capacity', '>=', R * n)],
                 'arena': [('k1', 'pcid.code.stale', '>=', R * n // 2)]}[variant]
-    env = {'NATEMU_L1_ARENA_CAP': '64'} if variant == 'arena' else {}
-    extra = ['--shadow-pool-pages', '704'] if variant == 'global-capacity' else []
-    return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters, env=env, extra=extra)]
+    sets = {'debug.translation.l1_arena_cap': 64} if variant == 'arena' else {'machine.shadow_pool_pages': 704} if variant == 'global-capacity' else {}
+    return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters, sets=sets)]
 
 
 def capacity(n, variant, mutate):
@@ -1069,7 +1069,7 @@ def capacity(n, variant, mutate):
         bodies.append(program(v, p4, cr4_or(PCIDE) + r))
     counters = [('k1', 'pcid.switch.capacity', '>=', n)]
     return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters,
-                 extra=['--shadow-pool-pages', '704'])]
+                 sets={'machine.shadow_pool_pages': 704})]
 
 XU = HIGH + 0x6000                              # pcid-smc `user-upper`: an upper-half user page onto the frame
 
@@ -1119,12 +1119,10 @@ def run_one(a, case, n, block, r):
     text, ends = description(n, r['bodies'], r['memory'])
     name = f"{case}-{r['tag']}/n{n}/b{block}"
     work = a.out / 'work' / name.replace('/', '-')
-    env = {k: v for k, v in os.environ.items() if k not in U.CLEAR}
-    env['NATEMU_PIC'] = 'off'
-    env['NATEMU_PCID_SLOTS'] = str(a.slots)
-    env.update(r.get('env', {}))
-    extra = ['--compile-deadline-ms', '30000'] + list(r.get('extra', [])) + ([str(block)] if block else [])
-    rc, out, err = s3.driver(a.host, a.runtime, a.fexc, text, work, extra, timeout=a.timeout, env=env, shape=False)
+    # (The PCID slots, the check mode and its limits are the case's launch: tests/system/family.toml.)
+    sets = launch.sets({'debug.translation.pic': 'off', **r.get('sets', {})})
+    extra = ['--compile-deadline-ms', '30000'] + ([str(block)] if block else [])
+    rc, out, err = s3.driver(a.host, a.runtime, a.fexc, text, work, extra, timeout=a.timeout, sets=sets, shape=False, launch=a.launch)
     problems, counters, oracle = [], {}, []
     if rc != 0 or not out:
         problems.append(f'driver exit {rc}: {err.strip()[-600:]}')
@@ -1156,6 +1154,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
+    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
     ap.add_argument('--case', required=True, choices=sorted(CASES))
     ap.add_argument('--variant', help="one variant (default: all of the case's)")
     ap.add_argument('--cpus', type=int, nargs='+', default=[1, 2])
@@ -1164,7 +1163,6 @@ def main():
     ap.add_argument('--mutate', action='store_true', help='the negative control: the oracle must fail')
     ap.add_argument('--expect-fail', action='store_true', help="with --mutate: pass exactly when every run's oracle failed and nothing else did")
     ap.add_argument('--timeout', type=int, default=300)
-    ap.add_argument('--slots', type=int, default=8, help='shadow slots a vCPU (NATEMU_PCID_SLOTS): 8, stage 2; 1, every load empties')
     ap.add_argument('--host', type=pathlib.Path)
     ap.add_argument('--runtime', type=pathlib.Path)
     a = ap.parse_args()

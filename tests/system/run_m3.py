@@ -45,6 +45,7 @@ every access counted and logged). Needs fexc series23-m3 (completion records on 
 
 Writes DIR/m3.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import launch, program_harness  # noqa: E402
 import argparse, concurrent.futures as cf, json, os, pathlib, random, subprocess, sys, types
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -66,12 +67,12 @@ BASE, INDEX, FS_PTR, GS_PTR = 3, 6, 12, 13          # rbx = DEV, rsi = small ind
 DATA_REGS = [0, 1, 2, 5, 7, 8, 9, 10, 11, 14, 15]   # never an address register or rsp
 
 
-def driver(host, runtime, fexc, text, work, extra=(), env=None):
+def driver(host, runtime, fexc, text, work, extra=(), sets=(), launch=None):
     work.mkdir(parents=True, exist_ok=True)
     (work / 'program.txt').write_text(text)
-    run = subprocess.run([host, runtime, 'run-program', fexc, work / 'program.txt', work, *vm.CODE_SHAPE, *map(str, extra)],
-                         capture_output=True, text=True, timeout=600, env=env)
-    return run.returncode, (json.loads(run.stdout) if run.returncode == 0 else None), run.stderr[-4000:]
+    run = program_harness.execute(program_harness.command(host, runtime, fexc, work / 'program.txt', work, launch, sets,
+                                                          [*vm.CODE_SHAPE, *extra]), 600)
+    return run.returncode, run.report, run.stderr[-4000:]
 
 
 def _parse_kv_json(err, prefix):
@@ -191,7 +192,7 @@ def corpus(a, host, runtime, report):
     def one(job):
         p, block, cpl = job
         text = vm.description(dict(p, memory=[]) | ({'cpl': cpl})) + mmio_lines(bytes.fromhex(p['memory'][0]['data']))
-        rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'corpus' / f"{p['name']}-{block}-{cpl}", [block] if block else [])
+        rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'corpus' / f"{p['name']}-{block}-{cpl}", [block] if block else [], launch=a.launch)
         if out is None: return [f'driver {rc}: {err}']
         diffs = [] if out['stop'] == 'reached' else [f"stopped {out['stop']} {out['reason']}"]
         got = [int(x, 0) for x in out['gpr']]
@@ -406,7 +407,7 @@ def run_cases(a, host, runtime, cases, report, key):
     failures, rows = [], []
     def one(job):
         (name, text, check, *extra), block = job
-        rc, out, err = driver(host, runtime, a.fexc, text, a.out / key / f'{name}-{block}', ([block] if block else []) + list(*extra))
+        rc, out, err = driver(host, runtime, a.fexc, text, a.out / key / f'{name}-{block}', ([block] if block else []) + list(*extra), launch=a.launch)
         return (name, block, [f'driver {rc}: {err}'] if out is None else check(out))
     jobs = [(c, b) for c in cases for b in (None, 1)]
     with cf.ThreadPoolExecutor(a.parallel) as pool:
@@ -445,7 +446,7 @@ def kicks(a, host, runtime, report):
     for n in a.cpus:
         for block in (None, 1):
             extra = [x for v in range(n) for x in ('--kick-vcpu', v)] + ['--kicks', a.kicks] + ([block] if block else [])
-            rc, out, err = driver(host, runtime, a.fexc, kick_program(n, a.iterations), a.out / 'kicks' / f'{n}-{block}', extra)
+            rc, out, err = driver(host, runtime, a.fexc, kick_program(n, a.iterations), a.out / 'kicks' / f'{n}-{block}', extra, launch=a.launch)
             problems = []
             if out is None: problems.append(f'driver {rc}: {err}')
             else:
@@ -467,7 +468,7 @@ def kicks(a, host, runtime, report):
 
 def contain(a, host, runtime, report):
     code = ref.assemble('mov eax, dword ptr [rbx + 8]\nmov ecx, 1')
-    rc, out, err = driver(host, runtime, a.fexc, f'rip {CODE:#x}\nrflags 0\n{regs(rax=0x1234)}\ncode {code.hex()}\n{mmio_lines(bytes(16))}', a.out / 'contain', ['--tamper', 'mmio'])
+    rc, out, err = driver(host, runtime, a.fexc, f'rip {CODE:#x}\nrflags 0\n{regs(rax=0x1234)}\ncode {code.hex()}\n{mmio_lines(bytes(16))}', a.out / 'contain', ['--tamper', 'mmio'], launch=a.launch)
     problems = []
     if out is None: problems.append(f'driver {rc}: {err}')
     else:
@@ -493,7 +494,7 @@ def flush_return(a, host, runtime, report):
             name = f"{phase}-{'claimed' if claimed else 'unassigned'}{'-mov-ss' if shadow else ''}-{'one' if block else 'default'}"
             names.append((name, name))
             extra = ['--rewrite-mmio', phase] + (['--device-at', hex(GPA)] if claimed else []) + ([block] if block else [])
-            rc, out, err = driver(host, runtime, a.fexc, text, a.out / name, extra)
+            rc, out, err = driver(host, runtime, a.fexc, text, a.out / name, extra, launch=a.launch)
             if rc or not out:
                 failures.append(f'{name}: driver {rc}: {err}')
                 continue
@@ -518,7 +519,7 @@ def flush_return(a, host, runtime, report):
         name = f"page-cmpsb-watch-{'one' if block else 'default'}"
         names.append((name, name))
         extra = ['--rewrite-mmio', 'page'] + ([block] if block else [])
-        rc, out, err = driver(host, runtime, a.fexc, text, a.out / name, extra)
+        rc, out, err = driver(host, runtime, a.fexc, text, a.out / name, extra, launch=a.launch)
         if rc or not out:
             failures.append(f'{name}: driver {rc}: {err}')
             continue
@@ -551,7 +552,7 @@ def flush_return(a, host, runtime, report):
     names.append(('page-catchup', 'page-catchup'))
     rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'page-catchup',
                           ['--code-cache', str(2 << 20), '--s3b-test', f'page-catchup,{sig:x},{go:x},{target:x}'],
-                          env={**os.environ, 'NATEMU_STORE_CODE_LIMIT': '524288'})
+                          sets=launch.sets({'debug.store.code_limit': 524288}), launch=a.launch)
     if rc or not out or len(out.get('cpus', [])) != 2:
         failures.append(f'page-catchup: driver {rc}: {err}')
     else:
@@ -603,7 +604,7 @@ def flush_return(a, host, runtime, report):
     rc, out, err = driver(hooks_host, hooks_runtime, a.fexc, dtext, a.out / 'deferred-device',
                           ['--code-cache', str(2 << 20), '--device-at', hex(GPA),
                            '--s3b-test', f'deferred-device,{d_sig:x},{d_go:x},{d_cmd:x},{d_code:x}'],
-                          env={**os.environ, 'NATEMU_STORE_CODE_LIMIT': '524288'})
+                          sets=launch.sets({'debug.store.code_limit': 524288}), launch=a.launch)
     if rc or not out or len(out.get('cpus', [])) != 2:
         failures.append(f'deferred-device: driver {rc}: {err}')
     else:
@@ -658,7 +659,7 @@ def flush_return(a, host, runtime, report):
         f'code {m_code.hex()}\n'
     )
     names.append(('mixed-ram-unassigned', 'mixed-ram-unassigned'))
-    rc, out, err = driver(host, runtime, a.fexc, m_text, a.out / 'mixed-ram-unassigned')
+    rc, out, err = driver(host, runtime, a.fexc, m_text, a.out / 'mixed-ram-unassigned', launch=a.launch)
     if rc or not out:
         failures.append(f'mixed-ram-unassigned: driver {rc}: {err}')
     else:
@@ -698,7 +699,7 @@ def flush_return(a, host, runtime, report):
     )
     names.append(('readable-pages-retry', 'readable-pages-retry'))
     rc, out, err = driver(hooks_host, hooks_runtime, a.fexc, rp_text, a.out / 'readable-pages-retry',
-                          ['--s3b-test', f'readable-pages-retry,{rp_sig1:x},{rp_go0:x},{rp_done1:x}'])
+                          ['--s3b-test', f'readable-pages-retry,{rp_sig1:x},{rp_go0:x},{rp_done1:x}'], launch=a.launch)
     if rc or not out or len(out.get('cpus', [])) != 2:
         failures.append(f'readable-pages-retry: driver {rc}: {err}')
     else:
@@ -727,7 +728,7 @@ def flush_return(a, host, runtime, report):
     )
     names.append(('ins-split', 'ins-split'))
     rc, out, err = driver(hooks_host, hooks_runtime, a.fexc, ins_text, a.out / 'ins-split',
-                          ['--s3b-test', f'ins-split,{ins_go0:x},{ins_buf:x}'])
+                          ['--s3b-test', f'ins-split,{ins_go0:x},{ins_buf:x}'], launch=a.launch)
     if rc or not out or len(out.get('cpus', [])) != 2:
         failures.append(f'ins-split: driver {rc}: {err}')
     else:
@@ -761,7 +762,7 @@ def flush_return(a, host, runtime, report):
     )
     names.append(('retfar-split', 'retfar-split'))
     rc, out, err = driver(hooks_host, hooks_runtime, a.fexc, rf_text, a.out / 'retfar-split',
-                          ['--s3b-test', f'retfar-split,{rf_go0:x},{rf_slot:x}'])
+                          ['--s3b-test', f'retfar-split,{rf_go0:x},{rf_slot:x}'], launch=a.launch)
     if rc or not out or len(out.get('cpus', [])) != 2:
         failures.append(f'retfar-split: driver {rc}: {err}')
     else:
@@ -812,7 +813,7 @@ def flush_return(a, host, runtime, report):
     )
     names.append(('mailbox-contended', 'mailbox-contended'))
     rc, out, err = driver(hooks_host, hooks_runtime, a.fexc, mb_text, a.out / 'mailbox-contended',
-                          ['--s3b-test', f'mailbox-contended,{mb_sig0:x},{mb_go0:x},{mb_gpa:x}'])
+                          ['--s3b-test', f'mailbox-contended,{mb_sig0:x},{mb_go0:x},{mb_gpa:x}'], launch=a.launch)
     if rc or not out or len(out.get('cpus', [])) != 2:
         failures.append(f'mailbox-contended: driver {rc}: {err}')
     else:
@@ -884,7 +885,7 @@ def flush_return(a, host, runtime, report):
     )
     names.append(('drop-slot-reuse', 'drop-slot-reuse'))
     rc, out, err = driver(hooks_host, hooks_runtime, a.fexc, ds_text, a.out / 'drop-slot-reuse',
-                          ['--s3b-test', f'drop-slot-reuse,{ds_s0:x},{ds_g0:x},{ds_s1:x},{ds_g1:x},{ds_target:x},{ds_done0:x}'])
+                          ['--s3b-test', f'drop-slot-reuse,{ds_s0:x},{ds_g0:x},{ds_s1:x},{ds_g1:x},{ds_target:x},{ds_done0:x}'], launch=a.launch)
     if rc or not out or len(out.get('cpus', [])) != 2:
         failures.append(f'drop-slot-reuse: driver {rc}: {err}')
     else:
@@ -932,7 +933,7 @@ def flush_return(a, host, runtime, report):
     names.append(('mapped-unassigned-reset', 'mapped-unassigned-reset'))
     rc, out, err = driver(hooks_host, hooks_runtime, a.fexc, mu_text, a.out / 'mapped-unassigned-reset',
                           ['--mapped-at', f'{mu_r0:#x},{mu_len:#x}', '--mapped-control-at', f'{mu_ctl:#x}',
-                           '--s3b-test', f'mapped-unassigned-reset,{mu_go0:x}'])
+                           '--s3b-test', f'mapped-unassigned-reset,{mu_go0:x}'], launch=a.launch)
     if rc or not out or len(out.get('cpus', [])) != 2:
         failures.append(f'mapped-unassigned-reset: driver {rc}: {err}')
     else:
@@ -991,7 +992,7 @@ def flush_return(a, host, runtime, report):
     )
     names.append(('step-split', 'step-split'))
     rc, out, err = driver(hooks_host, hooks_runtime, a.fexc, ss_text, a.out / 'step-split',
-                          ['--s3b-test', f'step-split,{ss_sig0:x},{ss_go0:x},{ss_target:x}'])
+                          ['--s3b-test', f'step-split,{ss_sig0:x},{ss_go0:x},{ss_target:x}'], launch=a.launch)
     if rc or not out or len(out.get('cpus', [])) != 2:
         failures.append(f'step-split: driver {rc}: {err}')
     else:
@@ -1027,9 +1028,9 @@ def held_exit_race(a, report):
         f'cpu\nrip {CODE + 0x4000:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n{regs(rsp=0x3d3000)}\n'
     )
     rc, out, err = driver(hooks_host, hooks_runtime, a.fexc, text, a.out / 'held-exit-race',
-                          ['--code-cache', str(2 << 20), '--compile-deadline-ms', '30000', '--watchdog-ms', '30000',
+                          ['--code-cache', str(2 << 20), '--compile-deadline-ms', '30000',
                            '--s3b-test', f'held-exit-race,{sig1:x},{go0:x},{go1:x},{go2:x},{done1:x},{target_page:x}'],
-                          env={**os.environ, 'NATEMU_STORE_CODE_LIMIT': '2097152'})
+                          sets=launch.sets({'debug.store.code_limit': 2097152, 'debug.run.watchdog': 30}), launch=a.launch)
     failures = []
     if rc or not out or len(out.get('cpus', [])) != 3:
         failures.append(f'held-exit-race: driver {rc}: {err}')
@@ -1061,7 +1062,7 @@ def midblock_shadow(a, report):
     rc, out, err = driver(hooks_host, hooks_runtime, a.fexc, text, a.out / 'midblock-shadow',
                           ['--code-cache', str(2 << 20), '--compile-deadline-ms', '30000',
                            '--s3b-test', f'midblock-shadow,{sig1:x},{go0:x},{go2:x},{done:x}'],
-                          env={**os.environ, 'NATEMU_STORE_CODE_LIMIT': '2097152'})
+                          sets=launch.sets({'debug.store.code_limit': 2097152}), launch=a.launch)
     failures = []
     if rc or not out or len(out.get('cpus', [])) != 3:
         failures.append(f'midblock-shadow: driver {rc}: {err}')
@@ -1092,7 +1093,7 @@ def xmc(a, host, runtime, report):
             text = f'body {CODE:#x} {c0.hex()}\nbody 0x101000 {c1.hex()}\nmemory 0x100800 00\n{mmio_lines(bytes(16))}'
             text += ('region 0x300000 0x1000\n' if ram else '') + f'cpu\nrip {CODE:#x}\nrflags 0\n{regs(rcx=a.xmc_iterations, rbx=0x300000 if ram else DEV)}\n'
             text += f'cpu\nrip 0x101000\nrflags 0\n{regs(rcx=a.xmc_peer)}\n'
-            rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'xmc' / f'{mode}-{ram}-{block}', [block] if block else [])
+            rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'xmc' / f'{mode}-{ram}-{block}', [block] if block else [], launch=a.launch)
             problems = []
             if out is None: problems.append(f'driver {rc}: {err}')
             else:
@@ -1140,7 +1141,7 @@ def boundary(a, host, runtime, report):
             text = (f'body {CODE:#x} {code.hex()}\nbody 0x101000 {peer.hex()}\nmemory 0x100800 00\nregion 0x3e0000 0x10000\n'
                     f'cpu\nrip {CODE:#x}\nrflags 0\nif 0\ncpl 0\nsvr 0x1ff\npost {CODE:#x} 0x40\n{regs(rcx=a.xmc_iterations)}\n'
                     f'cpu\nrip 0x101000\nrflags 0\n{regs(rcx=a.xmc_peer)}\n')
-            rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'boundary' / f'{name}-{block}', [block] if block else [])
+            rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'boundary' / f'{name}-{block}', [block] if block else [], launch=a.launch)
             problems = []
             if out is None: problems.append(f'driver {rc}: {err}')
             else:
@@ -1160,6 +1161,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
+    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
     ap.add_argument('--programs', type=int, default=60)
     ap.add_argument('--seed', type=int, default=20261029)
     ap.add_argument('--parallel', type=int, default=4)
