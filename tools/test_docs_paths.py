@@ -22,6 +22,16 @@ IN_FLIGHT = (    # specs and plans of work in flight; they name pages that do no
 )
 KEEP_OLD = {     # file -> old paths left until Task 14 (or for good, by the owner's choice)
     'tools/reference/crosscheck.py': ('docs/testing.md',),
+    'README.md': ('docs/viewer.md', 'docs/control-api.md'),
+    'crates/cli/src/config.rs': ('docs/viewer.md', 'docs/control-api.md'),
+    'crates/cli/src/main.rs': ('docs/viewer.md', 'docs/control-api.md'),
+    'crates/host/src/control/mod.rs': ('docs/viewer.md', 'docs/control-api.md'),
+    'crates/viewer/Cargo.toml': ('docs/viewer.md', 'docs/control-api.md'),
+    'crates/viewer/src/app.rs': ('docs/viewer.md', 'docs/control-api.md'),
+    'crates/viewer/src/control.rs': ('docs/viewer.md', 'docs/control-api.md'),
+    'crates/viewer/src/keys.rs': ('docs/viewer.md', 'docs/control-api.md'),
+    'crates/viewer/src/main.rs': ('docs/viewer.md', 'docs/control-api.md'),
+    'crates/viewer/src/picture.rs': ('docs/viewer.md', 'docs/control-api.md'),
 }
 
 SKIP_DIRS = ('third_party/', 'target/', 'scratch/')

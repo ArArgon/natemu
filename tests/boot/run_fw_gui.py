@@ -6,7 +6,7 @@
 
 One VM through natemu's UEFI boot (`[boot.uefi]`, the framework's `ovmf-24mhz` input): the installer's ISO as a read-only virtio
 disk (the Debian 13.7.0 netinst, the Fedora 45 Server DVD), natemu's Bochs display, the PS/2 keyboard, COM1 into DIR/serial.log,
-the control socket (docs/control-api.md). Every key goes in through the control API's `send_input` (the PS/2 keyboard), none on COM1.
+the control socket (docs/guide/control-api.md). Every key goes in through the control API's `send_input` (the PS/2 keyboard), none on COM1.
 
 The runner waits for GRUB's menu (read on COM1: OVMF's console is both the display and the serial line), takes a snapshot of it
 (DIR/grub.png, the firmware's picture) and the display's mode, and boots the installer's DEFAULT graphical entry ("Graphical install" is

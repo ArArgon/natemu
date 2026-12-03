@@ -6,11 +6,11 @@ Every page, one line each. Keep each section sorted; add a page as one line.
 - [guide/configuration.md](guide/configuration.md): the VM configuration file.
 
 ## Design
-- [control-api.md](control-api.md): the control API.
+- [guide/control-api.md](guide/control-api.md): the control API.
 - [fexc-compile-cost.md](fexc-compile-cost.md): what the fexc compiler costs.
 - [floating-point.md](floating-point.md): floating-point behaviour and deviations.
 - [m1-config-and-qcow2-design.md](m1-config-and-qcow2-design.md): configuration format and qcow2 design.
-- [viewer.md](viewer.md): the display viewer.
+- [guide/viewer.md](guide/viewer.md): the display viewer.
 - [vm-restructure.md](vm-restructure.md): the VM restructure.
 - [writable-drop.md](writable-drop.md): dropping writable mappings.
 

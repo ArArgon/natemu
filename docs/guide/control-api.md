@@ -1,13 +1,13 @@
 # The control API
 
 natemu can listen on a Unix socket for a program on the Mac to drive the VM: type keys, move and click the mouse,
-quit, ask how the run is going and, with a display (`[display]`, [configuration](guide/configuration.md)), take pictures
+quit, ask how the run is going and, with a display (`[display]`, [configuration](configuration.md)), take pictures
 of the screen or map the framebuffer. A test, a debugger or a window that shows the guest can use it. This page is the
 reference for writing such a client in any language. The protocol is JSON-RPC 2.0 (jsonrpc.org/specification), one
 JSON value per line.
 
 To turn it on, name the socket in the configuration file, or with `--set control.socket=PATH`
-([configuration](guide/configuration.md)):
+([configuration](configuration.md)):
 
 ```toml
 [control]
@@ -267,7 +267,7 @@ When the run ends, every connected client gets one notification, and then natemu
 | `reason` | The run ended because |
 | --- | --- |
 | `power_off` | the guest powered off |
-| `reset` | the guest reset the machine. Where natemu starts the machine again ([`machine.on_reset`](guide/configuration.md#when-the-guest-resets), the default in a UEFI boot), the socket is there again at the same path once the next start is ready: connect again. Otherwise natemu exits |
+| `reset` | the guest reset the machine. Where natemu starts the machine again ([`machine.on_reset`](configuration.md#when-the-guest-resets), the default in a UEFI boot), the socket is there again at the same path once the next start is ready: connect again. Otherwise natemu exits |
 | `panic` | the guest kernel panicked (reported through the pvpanic device) |
 | `cancelled` | it was cancelled: `quit`, Ctrl-A x, Ctrl-C or SIGTERM |
 | `error` | anything else: a processor stopped on something natemu does not support, the watchdog, a host error |

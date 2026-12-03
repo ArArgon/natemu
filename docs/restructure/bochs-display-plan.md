@@ -132,7 +132,7 @@ specification); VESA E-EDID 1.4 (the 128-byte base block). Behaviour references 
   change in the window after one is sent at its end with the state then). `query_status.devices.display`: `null` or
   the mode, present only with a display (a VM without one answers exactly as before).
 - A snapshot response may exceed 1 MiB: the request-line limit is on requests only, and the output cap admits a line
-  larger than the cap when nothing else is queued for the client (`docs/control-api.md`, Limits).
+  larger than the cap when nothing else is queued for the client (`docs/guide/control-api.md`, Limits).
 - `crates/cli`: `[display] device = "bochs"` (default `"none"`), `vram_mib` (32), `width`, `height` (1024, 768: the
   EDID's preferred mode); refused at configuration time, naming the key, when `vram_mib` is not a power of two from 4
   to 64, when `edid::fits` refuses the preferred mode, or when `vram_mib` cannot hold two preferred frames
@@ -153,7 +153,7 @@ specification); VESA E-EDID 1.4 (the 128-byte base block). Behaviour references 
 | `crates/host/src/display/edid.rs` (new) | the EDID block |
 | `crates/host/src/control/*` | `snapshot`, `framebuffer`, `display_changed`, status |
 | `crates/host/src/linux.rs` | the display on the bus; `Prepared::display()` |
-| `crates/cli/src/config.rs`, `crates/cli/src/config/tests.rs`, `docs/guide/configuration.md`, `docs/control-api.md` | `[display]`; the methods |
+| `crates/cli/src/config.rs`, `crates/cli/src/config/tests.rs`, `docs/guide/configuration.md`, `docs/guide/control-api.md` | `[display]`; the methods |
 | `tests/lib/control_client.py`, `testkit/requirements.{in,lock}` | `snapshot` and `framebuffer`; `pypng` for the judges |
 | `tests/devices/run_display.py`, `tests/devices/kms_pattern.c` (new), `testkit/inputs.py`, `tests/devices/family.toml` | the guest cases; the guest's KMS program and its container build |
 | `tests/bench/...` (the bench family the framework uses for guest benchmarks) | `display-fill` |
@@ -205,7 +205,7 @@ beside `mapped-bar`, in the runner whose initramfs already carries stock modules
 
 ### Task 3: snapshots and the framebuffer through the control API
 
-**Files:** `crates/host/src/display/mod.rs`, `crates/host/src/control/*`, `docs/control-api.md`,
+**Files:** `crates/host/src/display/mod.rs`, `crates/host/src/control/*`, `docs/guide/control-api.md`,
 `tests/lib/control_client.py`, `testkit/requirements.{in,lock}` (pypng), `tests/devices/run_display.py` (the
 display-specific parts; it reuses `run_control.py`'s boot, prepare and run), `tests/devices/kms_pattern.c` (new),
 `testkit/inputs.py` (the display inputs recipe),
@@ -258,7 +258,7 @@ emulation draws into a shadow in guest RAM and copies it to VRAM about every 50 
   as AGENTS.md's benchmark rules ask; one run per side (owner, November 24). Recorded on the M4 in `docs/dev/benchmarks.md`
   with case, machine, commit and date, in a docs-only commit after the code's.
 - [ ] **Step 2:** README: one plain sentence that natemu can show a simple screen to programs that ask for pictures
-  through the control socket (no window yet), linking `docs/control-api.md`.
+  through the control socket (no window yet), linking `docs/guide/control-api.md`.
 - [ ] **Step 3:** commit `display: bench case display-fill and the README sentence`; the numbers in a docs-only commit;
   then `--gate` (a mosaic across machines at one commit); PASS.
 
