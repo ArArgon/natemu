@@ -76,7 +76,8 @@ fn unused<'a>(cfg: &'a natemu_launch::config::Config, uses: &[&str]) -> Vec<&'a 
 /// Dispatches the host CLI (`natemu-host RUNTIME.elf run-program|boot-linux ...`) to its driver. A refused command line
 /// exits 1 (`--help` 0), as any driver error; so does a removed variable set in the environment, before anything else.
 pub(crate) fn run() -> Result<()> {
-    natemu_launch::removed::refuse_removed(std::env::vars_os())?;
+    natemu_launch::removed::refuse_removed(std::env::vars_os())
+        .map_err(|refused| refused.lines().map(|l| format!("natemu-host: {l}")).collect::<Vec<_>>().join("\n"))?;
     let cli = match <Cli as clap::Parser>::try_parse() {
         Ok(cli) => cli,
         Err(e) if !e.use_stderr() => e.exit(),
@@ -85,7 +86,12 @@ pub(crate) fn run() -> Result<()> {
     let cfg = match &cli.command {
         Command::RunProgram(_) => Some(launch(&cli, "run-program", program::PROGRAM_USES)?),
         Command::BootLinux(_) => Some(launch(&cli, "boot-linux", linux::LINUX_USES)?),
-        Command::AdmitCorpus { .. } => None,
+        Command::AdmitCorpus { .. } => {
+            if cli.config.is_some() || !cli.set.is_empty() {
+                eprintln!("natemu-host admit-corpus: --config and --set are not used here");
+            }
+            None
+        }
     };
     match (cli.command, cfg) {
         (Command::RunProgram(args), Some(cfg)) => program::run(&cli.runtime, args, &cfg),
@@ -170,7 +176,7 @@ mod tests {
             "--ram=1", "--vcpus=1", "--initrd=i", "--cmdline=c", "--fp=fast", "--pool", "--page-currency=on", "--check-reuse",
             "--speculation-barriers", "--serial=s", "--serial-stdin", "--compile-cache=off", "--compile-cache-mb=1",
             "--perf-log=p", "--shadow-pool-pages=300", "--shared-code=126", "--rng", "--pvpanic", "--smbios", "--ps2",
-            "--transport=pci", "--pci-testdev", "--no-mailbox", "--firmware", "--firmware-start=flat32", "--watchdog-ms=1",
+            "--transport=pci", "--pci-testdev", "--no-mailbox", "--firmware", "--firmware-start=flat32",
         ] {
             let e = parse(&["boot-linux", flag]).err().unwrap_or_else(|| panic!("boot-linux {flag}"));
             assert_eq!(e.kind(), clap::error::ErrorKind::UnknownArgument, "boot-linux {flag}");

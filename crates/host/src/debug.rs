@@ -31,10 +31,17 @@ pub struct Run {
     pub perf_log: Option<PathBuf>,
     /// SIGINFO (Ctrl-T) reports each vCPU (default on).
     pub inspect: bool,
-    /// A vCPU in the guest this many seconds without a host exit is forced out (`None`: the launch's default).
-    pub watchdog: Option<u64>,
+    /// A vCPU in the guest this many seconds (fractions allowed) without a host exit is forced out (`None`: the
+    /// launch's default).
+    pub watchdog: Option<f64>,
     /// Each vCPU's trapped-FP, system-instruction and store counters on stderr after the run.
     pub counters: bool,
+}
+impl Run {
+    /// The watchdog's time: the key's seconds (at least a millisecond), else `default`.
+    pub fn watchdog_or(&self, default: std::time::Duration) -> std::time::Duration {
+        self.watchdog.map_or(default, |s| std::time::Duration::from_secs_f64(s.max(0.001)))
+    }
 }
 impl Default for Run {
     fn default() -> Self {

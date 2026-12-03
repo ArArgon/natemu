@@ -29,7 +29,7 @@ fn grouped_debug_tables_set_the_settings() {
     assert_eq!(s.translation.stop_at, natemu::debug::StopAt::RepEntry);
     assert_eq!(s.translation.hide_features, ["afp"]);
     assert_eq!(s.memory.fault_around, natemu::debug::FaultAround(0));
-    assert_eq!((s.run.perf_log.clone(), s.run.watchdog), (Some(d.join("p.log")), Some(5)), "paths from the file's folder");
+    assert_eq!((s.run.perf_log.clone(), s.run.watchdog), (Some(d.join("p.log")), Some(5.0)), "paths from the file's folder");
     assert!(!s.pool.enabled && s.pool.lookup, "the rest keeps its default");
     for key in ["debug.pcid.slots", "debug.pcid.low_cr3", "debug.run.watchdog", "debug.pool.enabled"] {
         assert!(c.given.contains(key), "{key}: {:?}", c.given);
@@ -56,7 +56,7 @@ fn file_and_set_agree() {
     for k in DEBUG_KEYS {
         let text = crate::debug::tests::sample(k);
         let value = match k.kind {
-            Kind::Bool | Kind::Unsigned => text.clone(),
+            Kind::Bool | Kind::Unsigned | Kind::Seconds => text.clone(),
             Kind::List => format!("[{}]", text.split(',').map(|s| format!("\"{s}\"")).collect::<Vec<_>>().join(", ")),
             Kind::Text | Kind::Path | Kind::Choice(_) => format!("\"{text}\""),
         };

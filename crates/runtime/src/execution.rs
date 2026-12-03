@@ -191,7 +191,7 @@ pub unsafe fn start() -> ! {
     cache::read_ctr_el0();
     cache::read_cntfrq_el0();
     tables::init_ram_ipa();
-    // PCID stage 2: the launch's shadow slots (the host's `NATEMU_PCID_SLOTS`), everything reset.
+    // PCID stage 2: the launch's shadow slots (the host's `debug.pcid.slots`), everything reset.
     tables::init_slots(cache::control().pcid_slots as usize);
     {
         let c = cache::control();

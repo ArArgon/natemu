@@ -14,6 +14,8 @@ type Res<T> = Result<T, String>;
 pub enum Kind {
     Bool,
     Unsigned,
+    /// Seconds, fractions allowed (`0.3`).
+    Seconds,
     Text,
     Path,
     Choice(&'static [&'static str]),
@@ -24,6 +26,7 @@ impl Kind {
         match self {
             Kind::Bool => "bool".into(),
             Kind::Unsigned => "unsigned".into(),
+            Kind::Seconds => "seconds".into(),
             Kind::Text => "text".into(),
             Kind::Path => "path".into(),
             Kind::Choice(words) => words.join("|"),
@@ -62,6 +65,15 @@ fn unsigned(text: &str) -> Res<u64> {
 }
 fn optional(text: &str) -> Res<Option<u64>> {
     if text.is_empty() { Ok(None) } else { unsigned(text).map(Some) }
+}
+fn seconds(text: &str) -> Res<Option<f64>> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    match text.trim().parse::<f64>() {
+        Ok(s) if s.is_finite() && s > 0.0 && s <= 1e9 => Ok(Some(s)),
+        _ => Err(format!("bad number of seconds {text:?}: a positive decimal such as 60 or 0.3")),
+    }
 }
 fn size(text: &str) -> Res<Option<usize>> {
     optional(text)?.map(|n| usize::try_from(n).map_err(|_| format!("{text}: too large"))).transpose()
@@ -111,8 +123,9 @@ keys! {
         |s, t| s.run.perf_log = path(t);
     run.inspect: Kind::Bool, "true", "SIGINFO (Ctrl-T) prints every vCPU's state and the run goes on",
         |s, t| s.run.inspect = boolean(t)?;
-    run.watchdog: Kind::Unsigned, "", "seconds a vCPU may stay in guest code without a host exit (unset: 60)",
-        |s, t| s.run.watchdog = optional(t)?;
+    run.watchdog: Kind::Seconds, "",
+        "seconds, fractions allowed (0.3), a vCPU may stay in guest code without a host exit (unset: natemu 60, natemu-host run-program 10)",
+        |s, t| s.run.watchdog = seconds(t)?;
     run.counters: Kind::Bool, "false", "each vCPU's trapped-FP, system-instruction and store counters on stderr at the end",
         |s, t| s.run.counters = boolean(t)?;
 
@@ -349,6 +362,7 @@ pub(crate) mod tests {
         match k.kind {
             Kind::Bool => (k.default != "true").to_string(),
             Kind::Unsigned => "7".into(),
+            Kind::Seconds => "0.3".into(),
             Kind::Text => "1,2,3,0".into(),
             Kind::Path => "/x/p".into(),
             Kind::Choice(words) => words.iter().rev().find(|w| **w != k.default).unwrap().to_string(),

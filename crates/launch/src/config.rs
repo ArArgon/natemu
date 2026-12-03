@@ -491,7 +491,7 @@ fn leaves(prefix: &str, table: &toml::Table, out: &mut BTreeSet<String>) {
     for (k, v) in table {
         let path = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
         match v {
-            toml::Value::Table(t) if !t.is_empty() => leaves(&path, t, out),
+            toml::Value::Table(t) => leaves(&path, t, out), // an empty table gives no key
             toml::Value::Array(items) if !items.is_empty() && items.iter().all(toml::Value::is_table) => {
                 for item in items {
                     match item.get("id").and_then(toml::Value::as_str) {
@@ -1107,9 +1107,7 @@ pub fn to_boot(cfg: &Config, runtime: PathBuf, kernel: Vec<u8>, initrd: Option<V
     boot.cmdline = cfg.cmdline.clone();
     boot.ram = cfg.ram.unwrap_or(boot.ram);
     boot.vcpus = cfg.vcpus.unwrap_or(boot.vcpus);
-    if let Some(s) = cfg.debug.run.watchdog {
-        boot.watchdog = std::time::Duration::from_secs(s.max(1));
-    }
+    boot.watchdog = cfg.debug.run.watchdog_or(boot.watchdog);
     Ok(boot)
 }
 

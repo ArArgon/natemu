@@ -3203,7 +3203,7 @@ fn forward(stub: u64, live: &Block) {
         return;
     }
     // (Out of reach first: the checked word is no direct link, and needs neither the limits nor the peers' sync, as a
-    // checked link does not in [`link`]. `NATEMU_GUARD_FAR_TEST` takes every successor as out of reach.)
+    // checked link does not in [`link`]. `debug.translation.guard_far_test` takes every successor as out of reach.)
     let reach = if control().guard_far_test != 0 { None } else { crate::cache_s1::branch_in_reach(stub, to) };
     let Some(b) = reach else {
         control().unified.forward_none[4] += 1;
@@ -4439,7 +4439,7 @@ fn low_cr3_disabled(c: &Control) -> bool {
     c.low_cr3_off == 1 || c.guards_off != 0 || c.pic_test != 0 || cfg!(feature = "pic-count")
 }
 /// U6 (docs/restructure/u6-locks.md): this vCPU is in a low-CR3 period ([`area::LowCr3`]: few CR3 loads lately, past
-/// its warm-up, not switched off by `NATEMU_LOW_CR3=off`): [`fill_l1`] then enters a user guarded block at its body.
+/// its warm-up, not switched off by `debug.pcid.low_cr3=off`): [`fill_l1`] then enters a user guarded block at its body.
 /// Such an entry is this vCPU's own word, listed on its frame's chain and its linear chains like an unguarded
 /// block's, so every TLB event and every kill that would make a guard stub miss empties it. Shared code and records
 /// are not touched (R3), and direct links keep their stubs.
@@ -4447,7 +4447,7 @@ fn low_cr3() -> bool {
     let (active, entered) = {
         let c = control();
         let disabled = low_cr3_disabled(c);
-        // (`NATEMU_LOW_CR3=always`, K1's cases: every such fill, whatever the rate. The rule itself is
+        // (`debug.pcid.low_cr3=always`, K1's cases: every such fill, whatever the rate. The rule itself is
         // `LowCr3`'s, unit-tested.)
         if c.low_cr3_off == 2 && !disabled {
             return true;

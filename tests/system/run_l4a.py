@@ -25,7 +25,7 @@ tools/bench/smp/irqs.py).
   assertion window with its EOI).
 - `halt` (natemu only): X3's rule for ending halted vCPUs with an asynchronous source: a vCPU halted until a 60 ms request
   fires reaches its end (the request vetoes the decision); the negative control `--irq-source-no-veto` ends it `halted`;
-  and with `--watchdog-ms 20` it still reaches its end (the watchdog never forces a halted vCPU out).
+  and with `debug.run.watchdog=0.02` it still reaches its end (the watchdog never forces a halted vCPU out).
 - `lint1` (natemu only): the board's NMI input (LINT1) pulsed by the test source: an NMI with LVT LINT1 unmasked in NMI
   mode, none while it is masked (2 NMIs of 3 pulses).
 

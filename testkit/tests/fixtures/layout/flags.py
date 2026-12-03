@@ -7,4 +7,4 @@ def boot(n, kernel, out):
 
 
 def program(a, work):
-    return subprocess.run([a.host, a.runtime, 'run-program', a.fexc, work / 'program.txt', work] + ['--watchdog-ms', '600'])
+    return subprocess.run([a.host, a.runtime, 'run-program', a.fexc, work / 'program.txt', work] + ['--ram', '64M'])

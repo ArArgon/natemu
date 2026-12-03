@@ -75,10 +75,8 @@ def execute(cmd: Sequence[str], timeout: float | None = None) -> Run:
 
 
 def watchdog_ms(ms: int) -> list[str]:
-    """run-program's own watchdog option, for a budget under a second (`debug.run.watchdog` counts whole seconds; a
-    whole-second budget is that key, as a `--set`)."""
-    name = 'watchdog-ms'
-    return [f'--{name}', str(ms)]
+    """`--set debug.run.watchdog=SECONDS` for a budget given in milliseconds (the key takes fractions of a second)."""
+    return ['--set', f'debug.run.watchdog={ms / 1000:g}']
 
 
 def launch_file(args) -> LaunchFile:

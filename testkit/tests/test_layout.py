@@ -111,7 +111,7 @@ MACHINE_FLAGS = frozenset({
     '--compile-cache', '--compile-cache-mb', '--perf-log', '--profile', '--profile-us', '--profile-start', '--profile-objects',
     # natemu-host's
     '--shadow-pool-pages', '--shared-code', '--pvpanic', '--smbios', '--ps2', '--transport', '--pci-testdev', '--no-mailbox',
-    '--firmware-start', '--watchdog-ms'})
+    '--firmware-start'})
 STARTS = re.compile(r'''release/natemu(-host)?\b|\bn\.(stub|host)\b|natemu_(stub|host|entry)|\b(a|args)\.natemu\b|['"](run-program|boot-linux)['"]''')
 # What a list starts when it is not natemu: a Python script (its own options), the compiler.
 OTHER = re.compile(r'sys\.executable|python|\.py\b|\bpy\b|fexc|\bscript', re.I)
@@ -153,7 +153,6 @@ def flag_launches(path) -> list[int]:
 # docs/superpowers/plans/2026-12-02-test-framework-cleanup.md, the task named): transient, it only shrinks and is empty at
 # C1. A false positive is fixed in the detector above, never listed here.
 ALLOWANCE = {
-    'tests/faults/run_slice2_probes.py': 'M10',
 }
 # Launches of a fixed old build that takes old flags: not part of the allowance, kept for good.
 OLD_BUILDS = {'tests/bench/run_m1_perf.py': 'baseline ecec5d77, before crates/launch: the old binary takes old flags'}
