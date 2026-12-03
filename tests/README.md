@@ -1,6 +1,6 @@
 # tests/
 
-Everything here runs through `tools/natemu-test` ([docs/testing.md](../docs/testing.md)).
+Everything here runs through `tools/natemu-test` ([docs/dev/testing.md](../docs/dev/testing.md)).
 
 - **`tests/<family>/`**: one test family. `family.toml` declares its suites and cases, `tests.lock` holds its locked
   answers, and the folder holds the scripts its cases run (`run_*.py`), what only those scripts use (`*_expected.py`

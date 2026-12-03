@@ -1,4 +1,4 @@
-# Written by `natemu-test lock`; do not edit (docs/testing.md).
+# Written by `natemu-test lock`; do not edit (docs/dev/testing.md).
 [answers.13f61f249a7b25ace02d2a0e26da33f155fd72a323e86e22dcd0485446580ef2]
 repro = "86ff49a161bc image_sha256=80cfaaecaa5ffd48a0f0406a7d0c5132f8912f19cbe9b87b920e8f0675587149"
 sha256 = "f3461590173bcf235960fc639a933de9c6600d3fe6eb47af78a43731898caba3"

@@ -8,7 +8,7 @@ keeps multithreaded code correct without extra barriers, and system calls, page 
 the VM. QEMU TCG does all of these in software.
 
 On an M4 Mac, natemu runs 12 benchmark programs about 5.8× faster than QEMU TCG (1.5× to 41× per program), and a Debian
-package-install and build workload 1.7× faster. See [benchmarks](docs/benchmarks.md).
+package-install and build workload 1.7× faster. See [benchmarks](docs/dev/benchmarks.md).
 
 The x86 translator is [FEX](https://github.com/FEX-Emu/FEX)'s compiler, extended to run whole systems; the changes live in
 [natemu-fex](https://github.com/ArArgon/natemu-fex).
@@ -26,7 +26,7 @@ cloud images, and Fedora and Alpine can install packages and build software insi
   [Booting a disk image through UEFI](#booting-a-disk-image-through-uefi). No BIOS and no Secure Boot, and the
   firmware forgets its settings when natemu exits. Installing a system from an installer ISO is not tested yet.
 - **Devices:** serial console, network, disk images (raw or qcow2; several, some read-only, from a `--config` file, see
-  [docs/configuration.md](docs/configuration.md)), a second console and a random-number device only. The second console,
+  [docs/guide/configuration.md](docs/guide/configuration.md)), a second console and a random-number device only. The second console,
   also set in the `--config` file, writes what the guest prints there to a file on the Mac, or lets a program on the
   Mac type into it and read its output through a Unix socket (a connection point that looks like a file). A launch
   with a `--config` file, and any boot through UEFI, uses a PCI bus by default; a kernel started directly without the
@@ -135,7 +135,7 @@ copied out of the image.
 
 natemu does not come with firmware, so you need a firmware file. The firmware natemu works with is OVMF, the
 open-source UEFI firmware for virtual machines, as one file named `OVMF.fd`. natemu is tested with an OVMF built with
-one setting changed for natemu's timer; [docs/configuration.md](docs/configuration.md#booting-through-uefi) gives the
+one setting changed for natemu's timer; [docs/guide/configuration.md](docs/guide/configuration.md#booting-through-uefi) gives the
 few commands that build it on an x86-64 Linux machine. An OVMF file without that setting also boots (natemu's
 tests boot the one that comes with QEMU), but the firmware's own waits, such as a wait for a key, take about
 42 times as long. Files made for Secure Boot (their names usually contain `secboot` or `ms`) do not work.
@@ -204,7 +204,7 @@ At startup natemu prints a few `natemu: ...` lines describing how it will run on
 the floating-point mode, which hardware speed-ups it uses, and where it caches translated code.
 
 A launch can also be described in a TOML file (`--config FILE`), which adds several disks and
-read-only disks; see [docs/configuration.md](docs/configuration.md).
+read-only disks; see [docs/guide/configuration.md](docs/guide/configuration.md).
 
 natemu can also give the guest a simple screen (`[display] device = "bochs"` in that file). To see it in a window and
 use the guest's keyboard and mouse, run `natemu-viewer` beside natemu; see [docs/viewer.md](docs/viewer.md). Other
@@ -242,7 +242,7 @@ Each running VM needs its own host ports. The full rules, UDP limits and file-co
 
 Linux protects itself from the Meltdown CPU flaw by switching page tables on every system call and interrupt (PTI).
 Those switches are still slow under natemu: with them a busy Debian guest runs more than twice as slowly
-([numbers](docs/benchmarks.md#cpu-vulnerability-mitigations)). So by default natemu protects guest memory itself with
+([numbers](docs/dev/benchmarks.md#cpu-vulnerability-mitigations)). So by default natemu protects guest memory itself with
 speculation barriers, tells the guest its CPU is not affected, and Linux skips PTI; all its other protections stay on.
 This needs two CPU features; on a Mac without them the barriers stay off, and the startup line `natemu: meltdown:` says
 `none` instead of `speculation barriers`. There, `mitigations=off` on the kernel command line avoids the slowdown too,
@@ -265,4 +265,4 @@ checks the ACPI tables natemu gives the guest, `iperf3` is the host end of the n
 the Linux kernel the profiling tests read their function names from, and `dtc` (libfdt) is needed to build the Arm-capable QEMU
 of the arm64 reference benchmark; the framework checks it before the run and says so if it is missing. Start `container` once
 after each restart of the Mac with `container system start`. The first run on a Mac downloads and builds what the tests
-need, which takes a few minutes. [Testing](docs/testing.md) explains the rest.
+need, which takes a few minutes. [Testing](docs/dev/testing.md) explains the rest.

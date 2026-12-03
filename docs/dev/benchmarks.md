@@ -31,11 +31,11 @@ much, is in the commit messages and the pages of the work that moved it.
 - **natemu:** d56894a0 (November 30, 2026), one run of each bench case, for every table except two: the Debian
   cloud-image workload (io5) and the mitigations table keep their November 13-14 builds, which no bench case has
   measured since. The rows that the compile-cost fixes and the address-space switch change
-  ([fexc compile cost](fexc-compile-cost.md)) moved are natemu 2306e685 (November 30, 2026, same M4): `build` at 4
+  ([fexc compile cost](../fexc-compile-cost.md)) moved are natemu 2306e685 (November 30, 2026, same M4): `build` at 4
   vCPUs, `hackbench` at 1 vCPU and Speedometer (cold); `build`, `hackbench` and Speedometer are the mean of two runs. The rows that the next batch (string comparisons compiled inline, cheaper translation metadata, links to
   dead blocks) moved are natemu 3a45a219 (December 1, 2026, same M4): `build` at 1 vCPU, `hackbench` at 4 vCPUs (the
   mean of two runs), `sqlite` at 1 and 4 vCPUs, `sqlite32` and `startup32`. `mem` at 1 and 4 vCPUs, which cheaper
-  shadow page-table installs moved ([shadow fault cost](restructure/shadow-fault-cost.md)), is natemu 56dd2999 (December
+  shadow page-table installs moved ([shadow fault cost](../restructure/shadow-fault-cost.md)), is natemu 56dd2999 (December
   1, 2026, same M4, the mean of two runs). `mem` at 1 and 4 vCPUs and `build` at 4 vCPUs, which natemu's speculation
   barriers (on by default since December 2) moved, are natemu c081f2f7 (December 2, 2026, same M4; `mem` at 1 vCPU the
   mean of two runs). Every other row is d56894a0, whose cases these changes left level.
@@ -110,7 +110,7 @@ natemu runs as native ARM64 instructions. It is smallest where the guest kernel 
 work (`hackbench`, `mem`): context switches, page faults and system calls still cost natemu a trip
 through its in-VM runtime. `sqlite` is single-threaded, so it does not speed up with more vCPUs.
 `locks` slows down with more vCPUs on both emulators, as it does on real hardware: it measures
-lock hand-off between cores. The unified code store ([the plan](restructure/kde-desktop-plan.md)) moved `build`, at 1
+lock hand-off between cores. The unified code store ([the plan](../restructure/kde-desktop-plan.md)) moved `build`, at 1
 and at 4 vCPUs. `sqlite` moved when natemu began compiling SSE4.2's string comparisons (`PCMPISTRI` and its kin) inline
 instead of calling a helper for each.
 
@@ -197,10 +197,10 @@ on the Ryzen, November 21-22, 2026 (three runs within 0.3 s). Seconds:
 | speed-up | 2.5× | 4.9× | 2.4× | 4.4× |
 | real x86-64, Ryzen 7 8845HS | 17.5 | 38.2 | 13.3 | 33.0 |
 
-The unified code store ([the plan](restructure/kde-desktop-plan.md)) moved these times. The i386 steps come this close to the
+The unified code store ([the plan](../restructure/kde-desktop-plan.md)) moved these times. The i386 steps come this close to the
 64-bit ones because natemu reuses translated 32-bit code across processes and addresses, shares it between processes,
-and walks only current blocks on a page fault ([32-bit reuse](restructure/m2-reuse32-findings.md),
-[sharing](restructure/m2-pic32-findings.md), [page-fault chains](restructure/m2-pfchain-findings.md)).
+and walks only current blocks on a page fault ([32-bit reuse](../restructure/m2-reuse32-findings.md),
+[sharing](../restructure/m2-pic32-findings.md), [page-fault chains](../restructure/m2-pfchain-findings.md)).
 
 ### Firmware boot of the Debian cloud image (UEFI)
 
@@ -251,7 +251,7 @@ Checking the limit costs about 0.4 ns per access. Through Linux's 4 GiB FS, whic
 code as on main (no check, the base added from the loaded segment), the dword loop is level with flat DS and the mixed
 loop about 13% slower, beyond the samples' spread: that is the base addition, not the limit check. A read-only or expand-down FS or GS segment (no known program uses one) is
 checked by natemu's in-VM runtime on every access instead, which is far slower; [the checkpoint C
-findings](restructure/m2-checkpoint-c-findings.md#performance) say by how much.
+findings](../restructure/m2-checkpoint-c-findings.md#performance) say by how much.
 
 **Switching between 32-bit and 64-bit code** (bench case `mixed-far-natemu`). One process loops between 64-bit and
 32-bit code, as Windows' 32-bit layer does to make system calls. Each iteration makes four far transfers (a far CALL
@@ -286,7 +286,7 @@ Bench case `guest-paper`; Apple M4; natemu d56894a0; November 30, 2026; seconds,
 | first | 19.55 | 19.39–19.75 | 17.58 | 17.41, 17.58, 17.77 |
 | second | 19.64 | 19.57–19.74 | 18.05 | 18.00, 18.05, 18.16 |
 
-The unified code store ([the plan](restructure/kde-desktop-plan.md)) moved these times.
+The unified code store ([the plan](../restructure/kde-desktop-plan.md)) moved these times.
 
 ## Display
 
@@ -364,12 +364,12 @@ model, November 25, 2026. Each run's score is the median of its 3 boots; natemu'
 natemu is 2.6 times as fast as QEMU here (the real x86 control on the Ryzen is shown for reference, not as a cross-machine
 ratio; natemu's 20-suite geometric mean time is 274.1 ms). PCID (shadow page tables and the code TLB kept per
 address space) and the hashed dispatcher index moved this score, after the compile-cost fixes and the address-space switch
-([fexc compile cost](fexc-compile-cost.md)) moved this score.
+([fexc compile cost](../fexc-compile-cost.md)) moved this score.
 
 **With the translation cache warm** (bench case `speedometer-natemu-warm`, the same M4, natemu d56894a0,
 November 30, 2026): natemu keeps its translated code on disk across boots, as a desktop keeps it across sessions. One
 untimed boot fills the cache, then 3 timed boots reuse it. The score is **3.44** (3.40 to 3.45; geometric mean 294.8 ms),
-matching cold. The unified code store ([the plan](restructure/kde-desktop-plan.md)) moved the warm score.
+matching cold. The unified code store ([the plan](../restructure/kde-desktop-plan.md)) moved the warm score.
 The disk cache no longer looks up or stores code on pages the guest writes at run time (such as what Firefox's JavaScript
 compiler writes), and an answer cached for one address is moved to the address that asks for it; the debug tier's
 `speedometer-profile-warm` shows where the warm boots' time goes.
@@ -402,7 +402,7 @@ December 1, 2026); Apple M4; one run each (no QEMU desktop control has been meas
 | | 2nd start, s | | 1.908 |
 | Chromium (Speedometer 3.1) | score (5 iterations) | | **4.97 ± 1.2** |
 
-The unified code store ([the plan](restructure/kde-desktop-plan.md)) moved session start, every application start and
+The unified code store ([the plan](../restructure/kde-desktop-plan.md)) moved session start, every application start and
 Speedometer; PCID and the hashed dispatcher index moved `desktop-kde-browser`'s column again. UI frame rates stay in the diagnostic record until a presentation counter replaces today's display
 notifications, which are capped at one per 50 ms.
 
@@ -430,7 +430,7 @@ PTI's cost on individual programs, bench cases `guest-hackbench-pti`, `guest-bui
 `mitigations=off` twins (Mac mini M4, natemu 1ee9923c, December 1, 2026, one session; seconds of one boot's first run,
 Speedometer's score higher is better). natemu presents PCID, so the two page-table copies of each process keep their
 translations across the two switches every system call makes
-([PCID](restructure/pcid-stage3.md#ptis-cost-mac-mini-m4-the-same-session)):
+([PCID](../restructure/pcid-stage3.md#ptis-cost-mac-mini-m4-the-same-session)):
 
 | Case | `mitigations=off` | PTI on |
 | --- | ---: | ---: |
@@ -440,7 +440,7 @@ translations across the two switches every system call makes
 | Speedometer 3.1 (score) | 3.55 | 2.04 |
 
 Every system call still pays for refilling natemu's dispatcher and the kernel's own (non-global under PTI) shadows. See
-the [README](../README.md#performance-and-cpu-vulnerability-mitigations) for how to avoid the cost.
+the [README](../../README.md#performance-and-cpu-vulnerability-mitigations) for how to avoid the cost.
 
 ## Reproducing
 

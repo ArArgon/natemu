@@ -35,7 +35,7 @@ covers = ["crates/host/src/pvpanic.rs", "crates/host/src/boot/smbios.rs", "crate
           "tools/bench/run.py", "tests/bench/run_paper.py", "tests/bench/run_m1_perf.py", "crates/host/src/pm.rs", "crates/host/src/clock.rs",
           "crates/host/src/boot/acpi.rs", "crates/host/src/linux.rs", "crates/driver/src/drivers/linux.rs",
           "crates/driver/src/drivers/program.rs", "crates/cli/src/config.rs", "crates/cli/src/config/tests.rs",
-          "crates/cli/src/main.rs", "docs/configuration.md", "tools/models/acpi_model.py", "tests/boot/run_l2.py",
+          "crates/cli/src/main.rs", "docs/guide/configuration.md", "tools/models/acpi_model.py", "tests/boot/run_l2.py",
           "tests/boot/run_l2_iasl.py", "testkit/harness/bench.py", "third_party/openvmm/**", "third_party/freebsd-bhyve/**",
           "crates/host/src/devices.rs", "crates/host/src/irq.rs", "crates/host/src/execution.rs", "crates/host/src/boot/**",
           "tests/devices/**", "tests/lib/**", "testkit/inputs.py",

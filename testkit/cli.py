@@ -30,7 +30,7 @@ def with_default_tier(args):
     (RECORDING set) is refused: such a run reports what it records as unverified and could bless a regression."""
     import os
     if '--gate' in args and (rec := [v for v in RECORDING if os.environ.get(v)]):
-        raise SystemExit(f'natemu-test: {" and ".join(rec)} set: a recording run is never a gate (docs/testing.md)')
+        raise SystemExit(f'natemu-test: {" and ".join(rec)} set: a recording run is never a gate (docs/dev/testing.md)')
     if any(a.startswith('--tier') or a == '--gate' for a in args): return args
     if any(not a.startswith('-') and os.path.exists(a.split('::')[0]) for a in args): return args
     return ['--tier', 'affected', *args]

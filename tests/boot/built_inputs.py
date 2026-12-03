@@ -9,7 +9,7 @@ cache; on the x86 builder when the machine has one, as testkit.inputs builds str
 the case's environment as NATEMU_INPUT_<NAME> (upper case, '-' as '_'). Each folder holds the built files and
 provenance.json: `upstream`, what it is built from (each download's name and pinned sha256, the recipe folder's sha256,
 the builder image), which keys the cases' answers, and `built` and `builder`, what came out and where (recorded, never
-required: docs/testing.md, "Where amd64 inputs are built").
+required: docs/dev/testing.md, "Where amd64 inputs are built").
 
 Loaded by testkit into its own process (testkit.family.harness_for), never run."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)

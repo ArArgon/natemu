@@ -1,4 +1,4 @@
-# Written by `natemu-test lock`; do not edit (docs/testing.md).
+# Written by `natemu-test lock`; do not edit (docs/dev/testing.md).
 [answers.0001a552f6db7f97f7afe51d8bb09fe2b40c9747081d34802b57a72e422be0bd]
 aux = "{\"mask\":3269}"
 repro = "4d7f338661e2 program_sha256=28f20fd4c4919267b19d6e9662270de13d819e7d02f7ab16b94bf8bacbfe2972"

@@ -107,7 +107,7 @@ def torture32(name, f, extra):
         known[name] = f'{rc} *' if known.get(name, mine) != mine and known[name].split()[0] == rc else mine
         file.write_text(''.join(f'{k} {v}\n' for k, v in sorted(known.items())))
         return 'unverified', 'recorded'
-    if name not in known: return 'failed', f'no answer in {file.name} (seed it: docs/testing.md)'
+    if name not in known: return 'failed', f'no answer in {file.name} (seed it: docs/dev/testing.md)'
     want = known[name].split()
     if want[:1] == [rc] and (len(mine.split()) == 1 or want[1:] in (['*'], mine.split()[1:])):
         return 'passed', '' if mine.startswith('0 ') else f'fails on the reference machine too (rc {rc})'
@@ -145,7 +145,7 @@ def _x86_rc(name, f, extra, file, own):
         _record(file, name, lambda old: rc if old in (None, rc) else '*')
         return 'unverified', 'recorded'
     known = _answers(file)
-    if name not in known: return 'failed', f'no answer in {file.name} (seed it: docs/testing.md)'
+    if name not in known: return 'failed', f'no answer in {file.name} (seed it: docs/dev/testing.md)'
     ref = known[name]
     v, msg = own(name, f, extra)
     if v == 'unsupported' and ref == '0':
@@ -209,7 +209,7 @@ def i386(name, f, extra):
             return 'failed', f'{name} and another build of {program} print different output on the reference machine'
         want.parent.mkdir(exist_ok=True); want.write_text(text); I386_SEEDED.add(program)
         return 'unverified', f'recorded {want.name}'
-    if not want.is_file(): return 'failed', f'no expected output {want} (seed it: docs/testing.md)'
+    if not want.is_file(): return 'failed', f'no expected output {want} (seed it: docs/dev/testing.md)'
     exp = want.read_text().splitlines()
     if got == exp: return 'passed', ''
     diff = list(difflib.unified_diff(exp, got, 'x86 reference', 'natemu', lineterm='', n=0))

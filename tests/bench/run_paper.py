@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""guest-paper: a Paper (Minecraft server) start under natemu, from inputs the framework fetches (docs/benchmarks.md).
+"""guest-paper: a Paper (Minecraft server) start under natemu, from inputs the framework fetches (docs/dev/benchmarks.md).
 
     tests/bench/run_paper.py run --inputs IO5_INPUTS --paper-inputs PAPER_INPUTS --out DIR --fexc FEXC --natemu NATEMU --runtime RUNTIME
                              [--vcpus 4] [--ram 2] [--starts 2] [--boots 3] [--speculation-barriers] [--perf-log]

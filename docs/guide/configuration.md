@@ -98,7 +98,7 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | | `runtime` | the resident built beside the binary | The resident runtime ELF |
 | | `fp` | `"fast"` | `"fast"` or `"accurate"` |
 | | `compile_cache` | the user cache folder | A folder, or `"off"` |
-| | `compile_cache_mb` | the guest's RAM, at most a tenth of the cache folder's free disk space, at least 1024 | Cache cap in MiB: when a run starts above 3/4 of it, other fexc builds' code goes first, then the code no run has used for longest ([why these numbers](restructure/disk-cache-cap-plan.md)) |
+| | `compile_cache_mb` | the guest's RAM, at most a tenth of the cache folder's free disk space, at least 1024 | Cache cap in MiB: when a run starts above 3/4 of it, other fexc builds' code goes first, then the code no run has used for longest ([why these numbers](../restructure/disk-cache-cap-plan.md)) |
 | | `speculation_barriers` | on where the host has FEAT_SB and FEAT_CSV3, else off | Page-walk speculation barriers: with FEAT_CSV3 natemu reports the CPU not affected by Meltdown, so Linux skips PTI. `true` needs FEAT_SB (refused without it) |
 | `[boot.kernel]` | `image` | none (required) | The Linux bzImage |
 | | `initrd`, `cmdline` | none, empty | Initramfs and kernel command line |
@@ -118,7 +118,7 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | `[[console]]` | `id` | required | A second console for the guest (see below) |
 | | `output` | none | A file: what the guest writes to the console is added to its end (created when missing) |
 | | `socket` | none | A Unix socket natemu listens on: a program that connects talks to the guest's console (see below) |
-| `[control]` | `socket` | none | A Unix socket natemu listens on for programs that drive the VM: keyboard and mouse input, quit, status ([the control API](control-api.md)) |
+| `[control]` | `socket` | none | A Unix socket natemu listens on for programs that drive the VM: keyboard and mouse input, quit, status ([the control API](../control-api.md)) |
 | `[display]` | `device` | `"none"` | `"bochs"` gives the guest a display (see below) |
 | | `vram_mib` | `32` | The display's video memory in MiB: 4, 8, 16, 32 or 64 |
 | | `width`, `height` | `1024`, `768` | The picture size the display tells the guest it prefers |
@@ -126,15 +126,15 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | | `check_reuse` | `false` | Verify every reused block (a mismatch stops the run) |
 | | `page_currency` | `"on"` | `on`, `off` or `check` |
 | | `writable_on_read` | `true` | Map a page writable on a demand read of a dirty entry |
-| | `fault_around` | `"16"` | A string. At a shadow miss, also map the neighbouring pages (a window of this many pages) that the guest's page table already maps as accessed: `off`, 8, 16, 32, 64 or 512 (`NATEMU_FAULT_AROUND` overrides it; [the fault-around plan](restructure/fault-around-plan.md)) |
-| | `inline_gather` | `true` | Run the AVX2 gathers inside translated code; `false` keeps every gather in natemu's resident, element by element, as a single-instruction step does (`NATEMU_INLINE_GATHER=on\|off` overrides it; [the gather plan](restructure/gather-fast-path-plan.md)) |
+| | `fault_around` | `"16"` | A string. At a shadow miss, also map the neighbouring pages (a window of this many pages) that the guest's page table already maps as accessed: `off`, 8, 16, 32, 64 or 512 (`NATEMU_FAULT_AROUND` overrides it; [the fault-around plan](../restructure/fault-around-plan.md)) |
+| | `inline_gather` | `true` | Run the AVX2 gathers inside translated code; `false` keeps every gather in natemu's resident, element by element, as a single-instruction step does (`NATEMU_INLINE_GATHER=on\|off` overrides it; [the gather plan](../restructure/gather-fast-path-plan.md)) |
 | | `perf_log` | none | Write the timing log to a file |
 | | `debugcon` | none | Debugging aid: a debug console at I/O port 402H, as QEMU's `isa-debugcon`; every byte the guest writes there is appended to this file (OVMF's DEBUG builds write their log there). Each byte is a trip out of the guest, so leave it off when timing |
 | | `inspect` | `true` | SIGINFO (Ctrl-T in a terminal, `kill -INFO`) prints every vCPU's state and the run goes on |
 | | `watchdog` | `60` | Seconds a vCPU may run guest code without a host exit before the run ends with its report; a vCPU waiting that long in the host (outside a compile) is reported once and the run goes on |
 | | `pci_testdev` | `false` | Test option: a PCI test device for guest test programs (see below) |
 | | `mapped_testdev` | `false` | Test option: a PCI test device whose memory the guest reads and writes directly (see below) |
-| | `profile` | none | Measurement: sample where every vCPU is into `NAME.samples` and `NAME.objects` (`--profile NAME`; needs a resident built with its `profile` feature, [the sampler plan](restructure/el0-sampler-plan.md)); SIGUSR1 turns sampling off and on |
+| | `profile` | none | Measurement: sample where every vCPU is into `NAME.samples` and `NAME.objects` (`--profile NAME`; needs a resident built with its `profile` feature, [the sampler plan](../restructure/el0-sampler-plan.md)); SIGUSR1 turns sampling off and on |
 | | `profile_us` | `250` | The sampler's interval in microseconds (`--profile-us`) |
 | | `profile_start` | `"run"` | `run`: sample from the start; `guest`: from the guest's first start through port F8H (`--profile-start`) |
 | | `profile_objects` | `true` | Write every answer served to `NAME.objects`; `false`: its header only, to measure what writing it costs (`--profile-objects`) |
@@ -205,7 +205,7 @@ build -a X64 -t GCC -b DEBUG -p OvmfPkg/OvmfPkgX64.dsc --pcd gEfiMdePkgTokenSpac
 ```
 
 natemu's tests build exactly this from pinned sources in a container (`tools/boot/ovmf/container.sh`, with
-`tools/boot/ovmf-24mhz/container.sh` adding the setting). On a Mac set up for the tests ([testing.md](testing.md)),
+`tools/boot/ovmf-24mhz/container.sh` adding the setting). On a Mac set up for the tests ([testing.md](../dev/testing.md)),
 `tools/natemu-test prepare tests/boot -k fw-shell-natemu` builds it into the tests' cache, in a folder named by a
 hash; this prints the folder's `provenance.json`, and `OVMF.fd` is beside it:
 
@@ -284,14 +284,14 @@ own BIOS entry; the display when `[display] device = "bochs"` is set; and the de
 network device is in slot 2, the entropy device in slot 3 and the first disk in slot 4, and the firmware places the
 devices' memory from C0000000H when the machine has more than 2 GiB of RAM below 4 GiB and from 80000000H
 otherwise, up to FC000000H. The firmware writes its boot manager and the EFI shell on both the display and
-COM1 and takes keys from the keyboard (through the [control API](control-api.md)) and from COM1. A debug build
+COM1 and takes keys from the keyboard (through the [control API](../control-api.md)) and from COM1. A debug build
 writes its log to the debug console (`debug.debugcon = "FILE"`).
 
 **Resets.** A guest reset (the firmware's own while it starts, `reset` in the EFI shell, `reboot` in a guest, an
 installer's last step) starts the machine again: see [When the guest resets](#when-the-guest-resets).
 
 How natemu's machine is put together for the firmware is in
-[docs/restructure/firmware-mode.md](restructure/firmware-mode.md).
+[docs/restructure/firmware-mode.md](../restructure/firmware-mode.md).
 
 ### When the guest resets
 
@@ -304,7 +304,7 @@ keyboard controller's reset line or the reset control register at port CF9H):
   goes on in the same file or terminal, and the debug console's file is added to. A request to end natemu that
   arrives while the machine is resetting (`quit` on the control socket, Ctrl-A x, Ctrl-C) wins: natemu exits as it
   does for that request, and does not start the machine again. A client of the
-  [control API](control-api.md) gets `stopped` with the reason `reset` and its connection ends; the socket is there
+  [control API](../control-api.md) gets `stopped` with the reason `reset` and its connection ends; the socket is there
   again, at the same path, for the next start. Network connections of the guest end, and the forwards are set up
   again. UEFI variables the guest stored are saved to the VM's variables file first, if it has one (`nvram`, above);
 without one they are gone.
@@ -334,7 +334,7 @@ firmware starts them. The image must be whole 4 KiB pages, at most 16 MiB. natem
 initrd, no command line, no ACPI tables, and no virtio devices (a launch with any of them is refused).
 This is a development feature: natemu runs a firmware's 16- and 32-bit start-up code with its boot-time
 interpreter, which does not yet run every instruction such code uses
-([docs/restructure/firmware-mode.md](restructure/firmware-mode.md)).
+([docs/restructure/firmware-mode.md](../restructure/firmware-mode.md)).
 
 ### Transport default
 
@@ -400,8 +400,8 @@ output = "guest-console.log"
 1111H), which Linux's `bochs` driver runs. It is a PCI device, at the lowest PCI slot no other device uses (after the
 `[debug]` test devices), so the guest gets a PCI bus for it even when every other device is on `mmio`; turning it on
 moves no other device. The guest draws into the display's video memory directly, at full speed. `natemu-viewer` shows
-the picture in a window and passes the keyboard and mouse to the guest ([the viewer](viewer.md)); it and other
-programs reach the display through the [control API](control-api.md#snapshot) (`[control] socket`), which can also
+the picture in a window and passes the keyboard and mouse to the guest ([the viewer](../viewer.md)); it and other
+programs reach the display through the [control API](../control-api.md#snapshot) (`[control] socket`), which can also
 take pictures of the screen (PNG) or map the video memory. The console stays on the serial port unless the kernel
 command line also names the screen (`console=tty0`).
 

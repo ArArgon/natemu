@@ -1,4 +1,4 @@
-# Written by `natemu-test lock`; do not edit (docs/testing.md).
+# Written by `natemu-test lock`; do not edit (docs/dev/testing.md).
 [answers.068c765bce3bf85e22a6a245e7f88cd95ef3bf6e787db707d33645982d5ba1ca]
 aux = "{\"ncpu\":1}"
 repro = "1251e4d561b3 image_sha256=2f852042d350e4cf728c9d61167a1f72915b74d30ef3a4d58506f3bcdfa085fc"

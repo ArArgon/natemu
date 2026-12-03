@@ -1016,7 +1016,7 @@ harness = "campaign"
 # M2 checkpoint A (docs/restructure/m2-checkpoint-a-findings.md): 32-bit Linux programs under the 64-bit Debian kernel,
 # each built static and dynamic (start-up, TLS through GS, threads, signal frames and sigreturn, system calls, x87),
 # Debian's i386 BusyBox and CPython, and 32- and 64-bit programs at once; one boot runs them all. Each test's output
-# must be what the x86 reference machine printed (tests/correctness/i386/; seeding: docs/testing.md). No tier: the
+# must be what the x86 reference machine printed (tests/correctness/i386/; seeding: docs/dev/testing.md). No tier: the
 # suite is in the gate. Two parts: part-0 is hello.static alone (the smoke case, a few seconds), part-1 the rest.
 reference = "x86"
 parts = 2

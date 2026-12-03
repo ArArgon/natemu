@@ -3,7 +3,7 @@
 `tools/natemu-test` runs natemu's tests on any Apple Silicon Mac. The first run on a machine builds or downloads what
 the tests need (natemu itself, the fexc compiler, test programs, pinned tools) into a cache shared by all your
 checkouts; later runs reuse it. Nothing has to be copied from another machine. The requirements this implements are in
-[the spec](superpowers/specs/2026-11-17-test-framework-design.md).
+[the spec](../superpowers/specs/2026-11-17-test-framework-design.md).
 
 ## Running tests
 
@@ -23,7 +23,7 @@ you can decide whether to widen the run. On a branch far from `main`, `--base CO
 **Running on another Mac over ssh.** A login over ssh gets a soft open-file limit of 256, too few for a natemu boot
 (it fails with `fexc channel: shm_open: Too many open files`): run `ulimit -n 61440` (macOS's per-process maximum,
 `kern.maxfilesperproc`) first. A non-interactive ssh command also lacks Homebrew on its PATH: start it with
-`eval "$(/opt/homebrew/bin/brew shellenv)"` and put Homebrew's LLVM first, as the [README](../README.md) says. A clone
+`eval "$(/opt/homebrew/bin/brew shellenv)"` and put Homebrew's LLVM first, as the [README](../../README.md) says. A clone
 there also needs a local `main` branch: `run` diffs against it, and the `fexc-replay` case builds the compiler at the
 checkout's merge base with `main` (without one it fails with "no merge base with main").
 
@@ -239,7 +239,7 @@ generator and the lock together.
 | the 66 prefix on near branches | `tests/programs`: `br66` | `gen_br66.py` |
 | string compares (PCMPxSTRx), x87 transcendentals | `tests/programs`: `i6b` | `gen_i6b.py` |
 | SSE, AVX, AVX2, FMA, F16C (floating point) | `tests/fp`: `i8`, `i8b` | `gen_i8.py` |
-| 16- and 32-bit boot code (real mode, 16- and 32-bit protected mode, compatibility mode at CPL 0: the boot-time interpreter's) | `tests/interp`: `references` (QEMU's and KVM's answers), `natemu` ([format](restructure/interp-cases.md)) | `tests/interp/interp_cases.py` |
+| 16- and 32-bit boot code (real mode, 16- and 32-bit protected mode, compatibility mode at CPL 0: the boot-time interpreter's) | `tests/interp`: `references` (QEMU's and KVM's answers), `natemu` ([format](../restructure/interp-cases.md)) | `tests/interp/interp_cases.py` |
 
 An instruction none of these fits gets its own generator, `[input.<name>]` and `[[suite]]` in `tests/programs` (or
 `tests/fp` when its result depends on the floating-point mode or on AFP). Faults, paging, interrupts and several vCPUs
@@ -359,7 +359,7 @@ builder = "local"                   # default: this Mac, in an amd64 Debian cont
 # builder = "ssh:ubuntu@x86-box"    # a real x86-64 Linux machine: the recipe is copied there, built, fetched, removed
 ```
 
-`m1-perf` is the M1 performance check ([design](m1-config-and-qcow2-design.md), "Performance check"):
+`m1-perf` is the M1 performance check ([design](../m1-config-and-qcow2-design.md), "Performance check"):
 `tests/bench/run_m1_perf.py full` compares natemu at its baseline commit with this checkout's build, in fio matrix runs on raw,
 qcow2 and overlay disks and in IO5, and passes only when its verdict is PASS (`summary.md` in its folder). It takes about
 80 minutes and 3-4 GiB of free disk. Everything it reads is built here: the baseline is `git archive` of that commit,
@@ -399,7 +399,7 @@ QEMU, `io5-solo32-profile` writes natemu's timing log (`tests/io/io5_compiles.py
 KVM to record that hash and real x86's times. That last case is marked `remote = true`: nothing runs or is timed on this
 Mac, so it takes one core instead of the whole machine, and it is skipped in any run that is not seeding.
 
-The computed-exit census (`census` suite, [EL0 sampler plan](restructure/el0-sampler-plan.md) chunk 2) counts the
+The computed-exit census (`census` suite, [EL0 sampler plan](../restructure/el0-sampler-plan.md) chunk 2) counts the
 benchmarks' indirect calls, indirect jumps and returns under QEMU: a QEMU 11.1.2 built with plugins
 (`artifacts.qemu_plugins`, its own cache entry beside the control group's `qemu-system`) runs the guest with the plugin
 `tests/bench/plugins/indirect.c`, and `tests/bench/census_report.py` reduces its counts to the shares of indirect executions going to each site's main target and top two, the
@@ -408,7 +408,7 @@ for the i386 toolchain build's steps). They are counts, not timings: each claims
 plugin's own check, `census-check`, runs a small program whose every count is known and runs with the family.
 
 The `-sample` cases (`guest-build-sample` and the other guest benchmarks, `guest-build-sample-4`, `io5-solo32-sample`) are
-profiles of where the vCPUs were, from natemu's EL0 sampler ([plan](restructure/el0-sampler-plan.md)): the resident built with
+profiles of where the vCPUs were, from natemu's EL0 sampler ([plan](../restructure/el0-sampler-plan.md)): the resident built with
 its `perf` and `profile` features, `--sample-us 250` on the runner, then `tests/bench/sample_report.py`, which writes
 `NAME.report.json` and `NAME.report.md` beside `NAME.samples` and `NAME.objects` in the case's folder (samples by kind and
 place per phase, the top blocks, each sampled word's role and the top symbols: the kernel's from the booted bzImage's kallsyms,
@@ -540,10 +540,10 @@ profiling residents of REV too, beside REV's host and compiler.
 
 The unit, fp and programs families have their own harnesses. The rest are runner families
 (`tests/{boot,static,system,smp,faults,io,interp,devices}`; `interp`, the boot-time interpreter's cases and their QEMU and KVM
-answers, has [its own page](restructure/interp-cases.md), and so do `boot`'s real-code suites, kvm-unit-tests and OVMF,
-whose inputs the framework builds in the amd64 container: [real-code suites](restructure/real-code-suites.md)): each
+answers, has [its own page](../restructure/interp-cases.md), and so do `boot`'s real-code suites, kvm-unit-tests and OVMF,
+whose inputs the framework builds in the amd64 container: [real-code suites](../restructure/real-code-suites.md)): each
 case is one invocation of a script in the family's
-folder (or `tests/lib`, for scripts several families share; [tests/README.md](../tests/README.md)) that reports per case
+folder (or `tests/lib`, for scripts several families share; [tests/README.md](../../tests/README.md)) that reports per case
 (`results.json`), reads its inputs from the input root below and compares with QEMU's locked answers instead of running
 QEMU. The scripts refuse to start outside the framework. To debug one, run its case with `--keep-outputs`: the case's
 log (`.natemu/runs/<run>/runner/<case>.log`) starts with the exact command and the settings the framework gave it.

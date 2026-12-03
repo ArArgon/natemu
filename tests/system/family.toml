@@ -1,5 +1,5 @@
 # The system family's runner cases: each runs one script in this folder (or tests/lib) unchanged, with its inputs from
-# the framework's input root and its QEMU answers locked in tests.lock (docs/testing.md, tests/README.md).
+# the framework's input root and its QEMU answers locked in tests.lock (docs/dev/testing.md, tests/README.md).
 [family]
 name = "system"
 covers = ["crates/**", "third_party/FEX", "tools/**", "tests/system/**", "tests/smp/**", "tests/faults/**", "tests/lib/**", "tests/boot/exit_ap.inc"]
@@ -931,7 +931,7 @@ needs = { cores = 2, perf = true }
 # starts QEMU). Seed-only: excluded from every run but one with TESTKIT_SEED_ANSWERS=1, never in a gate. One case per
 # program (`-k "k1-qemu-reference and (l1 or miss)"` selects a subset; -k matches substrings, so `l1-pair` also takes
 # `l1-pair-cr3`), each at 1-4 CPUs. Each answer is compared with the expectation, then locked and moved into
-# tools/reference/crosscheck/k1.json: docs/testing.md, "Seeding and locks" (a changed static-expectation program).
+# tools/reference/crosscheck/k1.json: docs/dev/testing.md, "Seeding and locks" (a changed static-expectation program).
 
 [suite.cases."k1-qemu-reference-remap-invlpg"]
 argv = ["tests/system/run_k1_reference.py", "--programs", "remap-invlpg", "--out", "{out}"]

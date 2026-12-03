@@ -618,7 +618,7 @@ class Campaign:
                     if af.is_file() else set()
                 for name in sorted(names - every):
                     sub.append(SubResult(f'answers:{a}:{name}', 'failed', f'{a} has an answer for {name}, which the image '
-                                         'does not list (renamed or removed? reseed: docs/testing.md)', category='stale-entry'))
+                                         'does not list (renamed or removed? reseed: docs/dev/testing.md)', category='stale-entry'))
             for f in without:
                 if f not in have:
                     sub.append(SubResult(f'expected_without.{f}', 'failed', f'this host reports no FEAT_{f.upper()} '

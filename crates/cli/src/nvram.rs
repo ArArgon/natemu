@@ -1,4 +1,4 @@
-//! A UEFI boot's variables file (`[boot.uefi] nvram`, docs/configuration.md "Booting through UEFI"): the firmware's
+//! A UEFI boot's variables file (`[boot.uefi] nvram`, docs/guide/configuration.md "Booting through UEFI"): the firmware's
 //! variables kept for one VM from one start of the machine to the next.
 //!
 //! OVMF without a flash device (natemu's machine has none) keeps its variables in RAM: EmuVariableFvbRuntimeDxe copies

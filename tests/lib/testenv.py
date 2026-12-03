@@ -59,7 +59,7 @@ def require_framework(script: str) -> None:
     sys.exit(f'{rel} is a test runner: run it through the test framework, which queues its VMs, supplies its inputs and\n'
              f'checks it against the locked answers:\n'
              f'    tools/natemu-test run tests/{fam} {names} --keep-outputs\n'
-             f'The case\'s log is .natemu/runs/<run>/runner/<case>.log, with the exact command line it ran (docs/testing.md).')
+             f'The case\'s log is .natemu/runs/<run>/runner/<case>.log, with the exact command line it ran (docs/dev/testing.md).')
 
 
 _add_roots()

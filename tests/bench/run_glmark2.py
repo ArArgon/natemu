@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """glmark2-*: glmark2 on Mesa's llvmpipe (OpenGL rendered by the CPU), off-screen under Xvfb, booted under natemu, QEMU
-or, for the real-x86 reference, KVM on the x86 machine (docs/benchmarks.md, "OpenGL on the CPU").
+or, for the real-x86 reference, KVM on the x86 machine (docs/dev/benchmarks.md, "OpenGL on the CPU").
 
     tests/bench/run_glmark2.py run --emu natemu|qemu|kvm --kernel BZIMAGE --inputs GLMARK2_INPUTS --out DIR
         [--caps native|sse4.1] [--boots 5] [--vcpus 4] [--ram 4] [--cap 600]
