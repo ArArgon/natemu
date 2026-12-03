@@ -632,8 +632,8 @@ def final_records(stderr):
 def run_case(args, case):
     work = args.out / case
     meta = fixture(case, work)
-    command = [str(args.host), str(args.runtime), 'run-program', str(args.fexc), str(work / 'program.txt'), str(work),
-               '--watchdog-ms', '30000', '--ram', '0x4000000', '--code-shape',
+    command = [str(args.host), '--config', str(args.launch), str(args.runtime), 'run-program', str(args.fexc), str(work / 'program.txt'), str(work),
+               '--code-shape',
                '--io-disk', str(work / 'disk.raw'), '--io-script', meta['mode']]
     (work / 'command.json').write_text(json.dumps(command, indent=2) + '\n')
     started, timed_out = time.monotonic(), False
@@ -875,7 +875,7 @@ def main():
     sub.add_parser('self-check')
     prepare = sub.add_parser('prepare'); prepare.add_argument('--out', required=True, type=pathlib.Path)
     run = sub.add_parser('run')
-    for key in ('host', 'runtime', 'fexc', 'out'): run.add_argument('--' + key, type=pathlib.Path, required=True)
+    for key in ('host', 'launch', 'runtime', 'fexc', 'out'): run.add_argument('--' + key, type=pathlib.Path, required=True)
     run.add_argument('--lock', type=pathlib.Path, default=VM_LOCK)
     run.add_argument('--no-lock', action='store_true', help='the caller holds the VM lock (tools/natemu-test)')
     run.add_argument('--cases', nargs='+', choices=CASES, default=list(CASES))

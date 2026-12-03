@@ -4,12 +4,12 @@ Each VM repeats real PTE/code DMA, CRC-free exact values, split atomics, read wi
 cancellation and IRQ/HLT cycles. Forced timings are diagnostic, never production rates.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit.launch import sets
 import argparse
 import copy
 import fcntl
 import json
 import math
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -202,14 +202,14 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--self-check',action='store_true');p.add_argument('--prepare-only',action='store_true');p.add_argument('--forced',action='store_true')
     p.add_argument('--cpus',type=int,choices=(2,4),default=2);p.add_argument('--cycles',type=int);p.add_argument('--seed',type=int,default=0x15a4e35)
-    for name in ('host','runtime','fexc','out'):p.add_argument('--'+name,type=Path)
+    for name in ('host','launch','runtime','fexc','out'):p.add_argument('--'+name,type=Path)
     p.add_argument('--lock',type=Path,default=VM_LOCK)
     a=p.parse_args()
     if a.self_check:self_check();return 0
     if a.cycles is None:a.cycles=64 if a.forced else 512
     if not 0<a.cycles<=(64 if a.forced else 512) or not 0<a.seed<2**64:p.error('cycle/seed bounds')
     if a.out is None:p.error('--out required')
-    if not a.prepare_only and any(getattr(a,k) is None for k in ('host','runtime','fexc')):p.error('run requires host/runtime/fexc')
+    if not a.prepare_only and any(getattr(a,k) is None for k in ('host','launch','runtime','fexc')):p.error('run requires host/launch/runtime/fexc')
     a.out=a.out.resolve();a.out.mkdir(parents=True,exist_ok=False);c=fixture(a.out,a.cpus,a.cycles,a.seed,a.forced)
     sources=[Path(__file__),Path(quiet.__file__),Path(windows.__file__),ROOT/'tools/reference/ref.py',ROOT/'tools/reference/flags.py']
     manifest={'fixture':c,'sources':{str(x):windows.digest(x) for x in sources},'limits':{'vm':0 if a.prepare_only else 1,'seconds':120},'binaries':{}}
@@ -218,15 +218,14 @@ def main():
             f=getattr(a,k).resolve(strict=True);setattr(a,k,f);manifest['binaries'][k]={'path':str(f),'sha256':windows.digest(f)}
     (a.out/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
     if a.prepare_only:return 0
-    command=['/usr/bin/time','-lp',str(a.host),str(a.runtime),'run-program',str(a.fexc),str(a.out/'program.txt'),str(a.out),'--io-stress','--io-stress-cycles',str(a.cycles),'--io-stress-seed',str(a.seed),'--watchdog-ms','110000','--ram',hex(c['ram']),'--code-shape']
+    command=['/usr/bin/time','-lp',str(a.host),'--config',str(a.launch),*sets({'machine.ram':hex(c['ram'])}),str(a.runtime),'run-program',str(a.fexc),str(a.out/'program.txt'),str(a.out),'--io-stress','--io-stress-cycles',str(a.cycles),'--io-stress-seed',str(a.seed),'--code-shape']
     if a.forced:command+=['--io-stress-forced']
     (a.out/'command.json').write_text(json.dumps(command,indent=2)+'\n')
     start=time.monotonic();timeout=False
-    env=dict(os.environ);env.pop("NATEMU_PERF_LOG",None)
     with a.lock.open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         with (a.out/'stdout.log').open('wb') as out,(a.out/'stderr.log').open('wb') as err:
-            process=subprocess.Popen(command,stdin=subprocess.DEVNULL,stdout=out,stderr=err,env=env,start_new_session=True)
+            process=subprocess.Popen(command,stdin=subprocess.DEVNULL,stdout=out,stderr=err,start_new_session=True)
             try:process.wait(timeout=120)
             except subprocess.TimeoutExpired:timeout=True;windows.stop_group(process)
             except BaseException:windows.stop_group(process);raise

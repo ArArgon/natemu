@@ -463,8 +463,8 @@ params = { timeout = 7200 }
 
 [suite.cases.io5-solo]
 argv = ["python3", "tests/io/run_io5.py", "run", "--backend", "natemu", "--inputs", "{io5_inputs}", "--out", "{out}/io5",
-        "--natemu", "{natemu}", "--runtime", "{runtime}", "--fexc", "{fexc}", "--vcpus", "4", "--ram", "8", "--mitigations-off",
-        "--solo-build", "--lock", "{out}/vm.lock"]
+        "--natemu", "{natemu}", "--launch", "{launch}", "--mitigations-off", "--solo-build", "--lock", "{out}/vm.lock"]
+launch = { machine = { ram = "8G", vcpus = 4, transport = { disk = "mmio", nic = "mmio", rng = "mmio" } }, engine = { fexc = "{fexc}", runtime = "{runtime}" }, serial = { stdin = true, output = "stdout" }, disk = [{ id = "disk0", path = "{out}/io5/disk.raw" }], nic = [{ id = "net0" }], rng = [{ id = "rng0" }] }
 
 # The 32-bit toolchain build (M2 checkpoint B; run_io5.py --i386): in one boot, CPython's configure and make -j4 by the 64-bit
 # userland (steps configure, make; nothing else running) and by a Debian i386 userland debootstrapped into /i386 (steps
@@ -475,13 +475,13 @@ argv = ["python3", "tests/io/run_io5.py", "run", "--backend", "natemu", "--input
 # seeding (TESTKIT_SEED_ANSWERS=1 NATEMU_X86_HOST=user@host), never in an ordinary bench round.
 [suite.cases.io5-solo32]
 argv = ["python3", "tests/io/run_io5.py", "run", "--backend", "natemu", "--inputs", "{io5_inputs}", "--out", "{out}/io5",
-        "--natemu", "{natemu}", "--runtime", "{runtime}", "--fexc", "{fexc}", "--vcpus", "4", "--ram", "8", "--mitigations-off",
-        "--i386", "--lock", "{out}/vm.lock"]
+        "--natemu", "{natemu}", "--launch", "{launch}", "--mitigations-off", "--i386", "--lock", "{out}/vm.lock"]
+launch = { machine = { ram = "8G", vcpus = 4, transport = { disk = "mmio", nic = "mmio", rng = "mmio" } }, engine = { fexc = "{fexc}", runtime = "{runtime}" }, serial = { stdin = true, output = "stdout" }, disk = [{ id = "disk0", path = "{out}/io5/disk.raw" }], nic = [{ id = "net0" }], rng = [{ id = "rng0" }] }
 
 [suite.cases.io5-solo32-profile]
 argv = ["python3", "tests/io/run_io5.py", "run", "--backend", "natemu", "--inputs", "{io5_inputs}", "--out", "{out}/io5",
-        "--natemu", "{natemu}", "--runtime", "{runtime_perf}", "--fexc", "{fexc}", "--vcpus", "4", "--ram", "8", "--mitigations-off",
-        "--i386", "--perf-log", "--lock", "{out}/vm.lock"]
+        "--natemu", "{natemu}", "--launch", "{launch}", "--mitigations-off", "--i386", "--perf-log", "--lock", "{out}/vm.lock"]
+launch = { machine = { ram = "8G", vcpus = 4, transport = { disk = "mmio", nic = "mmio", rng = "mmio" } }, engine = { fexc = "{fexc}", runtime = "{runtime_perf}" }, serial = { stdin = true, output = "stdout" }, disk = [{ id = "disk0", path = "{out}/io5/disk.raw" }], nic = [{ id = "net0" }], rng = [{ id = "rng0" }] }
 
 # A profile, not a timing: io5-solo32 sampled every 250 us (the EL0 sampler; the `perf,profile` resident, natemu.profile=1 on the
 # kernel command line, the timing log): OUT/io5/sample-PHASE.samples and .objects per launch, then
@@ -493,8 +493,8 @@ argv = ["python3", "tests/bench/sample_report.py", "--window", "10", "--kernel-s
         "--profile", "{out}/io5/sample-use", "--markers", "{out}/io5/markers-use.tsv", "--perf", "{out}/io5/perf-use.log",
         "--profile", "{out}/io5/sample-verify", "--markers", "{out}/io5/markers-verify.tsv", "--perf", "{out}/io5/perf-verify.log",
         "--", "python3", "tests/io/run_io5.py", "run", "--backend", "natemu", "--inputs", "{io5_inputs}", "--out", "{out}/io5",
-        "--natemu", "{natemu}", "--runtime", "{runtime_profile}", "--fexc", "{fexc}", "--vcpus", "4", "--ram", "8", "--mitigations-off",
-        "--i386", "--sample-us", "{sample_us}", "--lock", "{out}/vm.lock"]
+        "--natemu", "{natemu}", "--launch", "{launch}", "--mitigations-off", "--i386", "--sample-us", "{sample_us}", "--lock", "{out}/vm.lock"]
+launch = { machine = { ram = "8G", vcpus = 4, transport = { disk = "mmio", nic = "mmio", rng = "mmio" } }, engine = { fexc = "{fexc}", runtime = "{runtime_profile}" }, serial = { stdin = true, output = "stdout" }, disk = [{ id = "disk0", path = "{out}/io5/disk.raw" }], nic = [{ id = "net0" }], rng = [{ id = "rng0" }] }
 
 [suite.cases.io5-solo32-qemu]
 timeout = 3900

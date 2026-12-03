@@ -6,6 +6,7 @@ A run is one120s VM. A separately frozen stale-table resident mutant must fail
 this same functional oracle; expected-negative disposition belongs to its caller.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit.launch import sets
 import argparse
 import copy
 import fcntl
@@ -149,12 +150,12 @@ def self_check():
 
 def main():
     p = argparse.ArgumentParser(description=__doc__); p.add_argument('--self-check', action='store_true'); p.add_argument('--prepare-only', action='store_true')
-    for n in ('host', 'runtime', 'fexc', 'out'): p.add_argument('--' + n, type=Path)
+    for n in ('host', 'launch', 'runtime', 'fexc', 'out'): p.add_argument('--' + n, type=Path)
     p.add_argument('--lock', type=Path, default=VM_LOCK)
     args = p.parse_args()
     if args.self_check: self_check(); return 0
     if args.out is None: p.error('--out required')
-    if not args.prepare_only and any(getattr(args, n) is None for n in ('host', 'runtime', 'fexc')): p.error('run requires host/runtime/fexc')
+    if not args.prepare_only and any(getattr(args, n) is None for n in ('host', 'launch', 'runtime', 'fexc')): p.error('run requires host/launch/runtime/fexc')
     args.out = args.out.resolve(); args.out.mkdir(parents=True, exist_ok=False); config = fixture(args.out)
     sources = [ROOT / 'crates/driver/src/drivers/program.rs', ROOT / 'crates/driver/src/drivers/program_quiet.rs', Path(__file__), Path(windows.__file__), ROOT / 'tools/reference/ref.py', ROOT / 'tools/reference/flags.py']
     manifest = {'purpose': 'forced HLT quiet-grant correctness; independent review required', 'source_root': str(ROOT),
@@ -165,7 +166,7 @@ def main():
             value = getattr(args, n).resolve(strict=True); setattr(args, n, value); manifest['artifacts'][n] = {'path': str(value), 'sha256': windows.digest(value)}
     (args.out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
     if args.prepare_only: return 0
-    command = [str(args.host), str(args.runtime), 'run-program', str(args.fexc), str(args.out / 'program.txt'), str(args.out), '--io-quiet', '--watchdog-ms', '60000', '--ram', hex(config['ram']), '--code-shape']
+    command = [str(args.host), '--config', str(args.launch), *sets({'machine.ram': hex(config['ram'])}), str(args.runtime), 'run-program', str(args.fexc), str(args.out / 'program.txt'), str(args.out), '--io-quiet', '--code-shape']
     (args.out / 'command.json').write_text(json.dumps(command, indent=2) + '\n')
     start = time.monotonic(); timeout = False
     with args.lock.open('a') as lock:

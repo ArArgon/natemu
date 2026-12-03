@@ -51,6 +51,8 @@ import tarfile
 import time
 import tempfile
 
+from testkit.launch import Natemu
+from testkit.launchfile import LaunchFile
 from io_common import PCI_PROBE, ROOT, VM_LOCK, digest, patch, pci_errors, pci_self_test, stop_group, write_json
 from io_common import STARTUP_LINE, clone
 from raw_root import RAW_ROOT, STATE_ROOT
@@ -420,16 +422,13 @@ def http_control(work, phase):
 def launch(args, case, vcpus, host, blob_sha, work):
     cmdline = (f'console=ttyS0 mitigations=off nokaslr net_case={case} net_host={host} net_sha={blob_sha} '
                f'net_internet={0 if args.offline else 1}')
-    command = [str(args.natemu), '--runtime', str(args.runtime), '--fexc', str(args.fexc), '--kernel', str(args.prepared / 'linux'),
-               '--initrd', str(args.prepared / 'initramfs.cpio'), '--net', '--vcpus', str(vcpus), '--ram', '1G',
-               '--compile-cache', 'off', '--serial', str(work / 'serial.log'), '--cmdline', cmdline]
-    if args.transport == 'pci': command += ['--virtio-transport', 'pci']
-    if case == 'stress': command[1:1] = ['--perf-log', str(work / 'perf.log')]
-    for protocol in forward_protocols(case): command += ['--net-forward', f'{protocol}:{FORWARD_PORT}:5201']
-    if case == 'loopback-on': command += ['--net-host-loopback']
+    lf = (LaunchFile.load(args.launch).set('machine.vcpus', vcpus).set('boot.kernel.image', str(args.prepared / 'linux'))
+          .set('boot.kernel.initrd', str(args.prepared / 'initramfs.cpio')).set('boot.kernel.cmdline', cmdline)
+          .set('serial.output', str(work / 'serial.log')))
+    if case == 'stress': lf.set('debug.run.perf_log', str(work / 'perf.log'))
+    if forward_protocols(case): lf.set('nic.net0.forward', [f'{protocol}:{FORWARD_PORT}:5201' for protocol in forward_protocols(case)])
+    if case == 'loopback-on': lf.set('nic.net0.host_loopback', True)
     limit = 400 if case == 'stress' else 180
-    write_json(work / 'command.json', {'command': command})
-    env = dict(os.environ); env.pop('NATEMU_PERF_LOG', None)
     started, timeout, signalled = time.monotonic(), False, None
     clients, active = [], None
     phases = forward_phases(case)
@@ -444,8 +443,8 @@ def launch(args, case, vcpus, host, blob_sha, work):
                         'stderr': (work / f'client-{phase}.stderr').read_text(errors='replace')})
         write_json(work / 'host-clients.json', clients)
         active = None
-    with (work / 'stdout.log').open('wb') as out, (work / 'stderr.log').open('wb') as err:
-        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=env, start_new_session=True)
+    with Natemu(args.natemu, lf, work) as vm:
+        process = vm.proc
         try:
             while process.poll() is None:
                 now = time.monotonic()
@@ -481,6 +480,7 @@ def launch(args, case, vcpus, host, blob_sha, work):
 
 def run(args):
     args.out.mkdir(parents=True)
+    args.transport = LaunchFile.load(args.launch).get('machine.transport.nic') or 'mmio'
     if args.prepared is None:
         args.prepared = args.out / 'prepared'; prepare(args.prepared, args.transport)
     manifest = json.loads((args.prepared / 'manifest.json').read_text())
@@ -583,23 +583,25 @@ def runner_self_check():
                            text=True, capture_output=True, timeout=2, check=True)
             assert printk.read_text() == '5\n', 'console must retain warnings/errors while suppressing notice/info phase interleaving'
         fake = work / 'fake-natemu'
-        fake.write_text('#!' + sys.executable + '\n' + '''import pathlib, signal, sys, time
+        fake.write_text('#!' + sys.executable + '\n' + '''import pathlib, signal, sys, time, tomllib
 args = sys.argv[1:]
-assert '--net-host-loopback' not in args
-assert 'tcp:15201:5201' in args and 'udp:15201:5201' not in args
+launch = tomllib.loads(pathlib.Path(args[args.index('--config') + 1]).read_text())
+assert not launch['nic'][0].get('host_loopback')
+assert launch['nic'][0]['forward'] == ['tcp:15201:5201']
 signal.signal(signal.SIGINT, lambda *_: sys.exit(2))
-proof = args[args.index('--fexc') + 1]
+proof = launch['engine']['fexc']
 text = 'NET-CANCEL-START pid=42 rx_before=8192\\n'
 if proof != 'missing': text += 'NET-CANCEL-PROGRESS pid=42 rx_delta=' + ('1048576' if proof == 'valid' else '0') + ' alive=1\\n'
 text += 'NET-CANCEL-READY\\n'
-pathlib.Path(args[args.index('--serial') + 1]).write_text(text)
+pathlib.Path(launch['serial']['output']).write_text(text)
 time.sleep(1)
 sys.exit(77)
 ''')
         fake.chmod(0o755)
         for proof in ('missing', 'zero', 'valid'):
             case_dir = work / proof; case_dir.mkdir()
-            args = argparse.Namespace(natemu=fake, runtime=work, fexc=Path(proof), prepared=work, offline=True, transport='mmio')
+            lf = LaunchFile({'engine': {'fexc': proof, 'compile_cache': 'off'}, 'nic': [{'id': 'net0'}]}).save(case_dir / 'framework.toml')
+            args = argparse.Namespace(natemu=fake, launch=lf, prepared=work, offline=True)
             code, timeout, elapsed, _ = launch(args, 'cancel', 2, '127.0.0.1', 'ab' * 32, case_dir)
             assert not timeout and code == (2 if proof == 'valid' else 77), (proof, code, timeout)
             if proof == 'valid': assert elapsed < 1, 'cancel used a fixed delay after progress proof'
@@ -762,16 +764,15 @@ def main():
     pp.add_argument('--transport', choices=('mmio', 'pci'), default='mmio', help='pci: the init with the PCI probe (what run --transport pci needs)')
     r = sub.add_parser('run')
     r.add_argument('--prepared', type=Path, help='a prepare output [default: prepare into OUT/prepared]')
-    r.add_argument('--fexc', type=Path, required=True)
+    r.add_argument('--launch', type=Path, required=True, help="the framework's launch file: engine, machine.ram, machine.transport, the [[nic]] net0; "
+                   'the script sets the vCPUs, the guest files, the command line, the forwards and the serial file')
     r.add_argument('--out', type=Path, required=True)
-    r.add_argument('--natemu', type=Path, default=Path(os.environ.get('CARGO_TARGET_DIR', ROOT / 'target')) / 'release/natemu')
-    r.add_argument('--runtime', type=Path, default=ROOT / 'target/aarch64-unknown-none/release/natemu-runtime')
+    r.add_argument('--natemu', type=Path, required=True)
     r.add_argument('--cases', nargs='+', choices=CASES + EXTRA_CASES, default=list(CASES))
     r.add_argument('--vcpus', nargs='+', type=int, default=[2])
     r.add_argument('--host', help='the host address the guest connects to [default: the default route\'s]')
     r.add_argument('--offline', action='store_true', help='skip the DNS and HTTPS checks that need the internet')
     r.add_argument('--lock', type=Path, default=VM_LOCK)
-    r.add_argument('--transport', choices=('mmio', 'pci'), default='mmio', help='virtio transport (--virtio-transport); pci adds a guest probe and its checks')
     sub.add_parser('self-check')
     args = parser.parse_args()
     if args.command == 'prepare': print(json.dumps(prepare(args.out, args.transport)['outputs'], indent=2)); return 0

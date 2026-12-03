@@ -324,8 +324,8 @@ def judge(meta, report, state, memory, net, expected, stderr, returncode, timeou
 
 def run_case(args, case):
     work = args.out / case; meta = fixture(case, work)
-    command = [str(args.host), str(args.runtime), 'run-program', str(args.fexc), str(work / 'program.txt'), str(work),
-               '--watchdog-ms', '30000', '--ram', '0x4000000', '--code-shape', '--io-net']
+    command = [str(args.host), '--config', str(args.launch), str(args.runtime), 'run-program', str(args.fexc), str(work / 'program.txt'), str(work),
+               '--code-shape', '--io-net']
     if case == 'halt-irq': command += ['--io-net-arrival', str(work / 'arrival.bin')]
     if case in ('active-other-queue', 'active-power'):
         command += ['--io-net-hold', 'power' if case == 'active-power' else 'guest']
@@ -425,7 +425,7 @@ def main():
     sub = parser.add_subparsers(dest='action', required=True); sub.add_parser('self-check')
     prepare = sub.add_parser('prepare'); prepare.add_argument('--out', type=pathlib.Path, required=True)
     run = sub.add_parser('run')
-    for key in ('host', 'runtime', 'fexc', 'out'): run.add_argument('--' + key, type=pathlib.Path, required=True)
+    for key in ('host', 'launch', 'runtime', 'fexc', 'out'): run.add_argument('--' + key, type=pathlib.Path, required=True)
     run.add_argument('--cases', nargs='+', choices=CASES, default=list(CASES))
     run.add_argument('--expect-idle-end', action='store_true', help='isolated missing-guard control only: require Halted without RX/IRQ effects')
     run.add_argument('--lock', type=pathlib.Path, default=VM_LOCK)

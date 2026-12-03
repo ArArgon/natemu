@@ -11,14 +11,13 @@ import argparse
 import fcntl
 import hashlib
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
 import time
 
 import run_fio_admission as admission
-from io_common import VM_LOCK
+from io_common import VM_LOCK, stop_group
 from raw_root import RAW_ROOT
 
 write_json, digest, checked = admission.write_json, admission.digest, admission.checked
@@ -30,19 +29,18 @@ DEVICE = ('virtio-blk-pci,drive=disk,disable-legacy=on,num-queues=1,queue-size=1
 
 def execute(command, case, seconds):
     write_json(case / 'command.json', command)
-    env = dict(os.environ); env.pop('NATEMU_PERF_LOG', None)
     start = time.monotonic(); timed_out = limited = False
     def log_bytes(): return sum(f.stat().st_size for pattern in ('*.log', '*.json') for f in case.glob(pattern))
     with (case / 'stdout.log').open('wb') as out, (case / 'stderr.log').open('wb') as err:
-        p = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=env, start_new_session=True)
+        p = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
         try:
             while p.poll() is None:
                 timed_out = time.monotonic() - start >= seconds
                 limited = log_bytes() > 64 << 20
-                if timed_out or limited: admission.block.stop_group(p); break
+                if timed_out or limited: stop_group(p); break
                 try: p.wait(timeout=0.25)
                 except subprocess.TimeoutExpired: pass
-        except BaseException: admission.block.stop_group(p); raise
+        except BaseException: stop_group(p); raise
     return {'process_seconds': time.monotonic() - start, 'returncode': p.returncode,
             'timeout': timed_out, 'log_limit': limited or log_bytes() > 64 << 20}
 

@@ -46,8 +46,9 @@ class Natemu:
     standard output and error in WORKDIR/stdout.log and stderr.log, COM1 in WORKDIR/serial.log unless the launch names
     another file. `sets` are extra command-line words, as `sets()` gives them. Leaving the `with` block stops the group."""
 
-    def __init__(self, binary, launch: pathlib.Path | LaunchFile, workdir, sets: Sequence[str] = ()):
+    def __init__(self, binary, launch: pathlib.Path | LaunchFile, workdir, sets: Sequence[str] = (), preexec_fn=None):
         self.binary, self.workdir, self.sets = pathlib.Path(binary), pathlib.Path(workdir), list(sets)
+        self.preexec_fn = preexec_fn            # run in the child before exec (a resource limit, say)
         self.launch = launch if isinstance(launch, LaunchFile) else LaunchFile.load(launch)
         self.proc: subprocess.Popen | None = None
 
@@ -60,7 +61,7 @@ class Natemu:
         path = self.launch.save(self.workdir / 'launch.toml')
         with open(self.workdir / 'stdout.log', 'wb') as out, open(self.workdir / 'stderr.log', 'wb') as err:
             self.proc = subprocess.Popen([str(self.binary), '--config', str(path), *self.sets], stdin=subprocess.DEVNULL,
-                                         stdout=out, stderr=err, start_new_session=True)
+                                         stdout=out, stderr=err, start_new_session=True, preexec_fn=self.preexec_fn)
         return self
 
     def __enter__(self) -> 'Natemu':

@@ -12,14 +12,16 @@ import fcntl
 import hashlib
 import importlib.util
 import json
-import os
 from pathlib import Path
 import re
+import resource
 import shutil
 import subprocess
 import tempfile
 import time
 import run_virtio_rng as rng
+from testkit.launch import Natemu
+from testkit.launchfile import LaunchFile
 from io_common import clone, digest, write_json, ROOT, VM_LOCK
 
 BUSYBOX_SHA='7ae95c260622412ceba6eb9f45d68f616cdc091a1d71d6c0a08b5875bb2c31dd'
@@ -441,31 +443,28 @@ def run(a):
     if expected!=payload(pin.get('payload_factor',1)):raise ValueError('payload recipe differs')
     if pin.get('cpu_load') and (a.mode!='unpaced' or pin.get('payload_factor')!=3):raise ValueError('loaded case requires triple unpaced payload')
     a.out=a.out.resolve();a.out.mkdir(parents=True,exist_ok=False)
-    binaries={}
-    for name in ('natemu','runtime','fexc'):
-        path=getattr(a,name).resolve(strict=True);setattr(a,name,path);binaries[name]={'path':str(path),'sha256':digest(path)}
+    launch=LaunchFile.load(a.launch);a.natemu=a.natemu.resolve(strict=True)
+    binaries={name:{'path':str(path),'sha256':digest(path)} for name,path in (('natemu',a.natemu),('runtime',Path(launch.get('engine.runtime')).resolve(strict=True)),('fexc',Path(launch.get('engine.fexc')).resolve(strict=True)))}
     write_json(a.out/'manifest.json',{'mode':a.mode,'cpus':4,'cpu_load':pin.get('cpu_load',False),'inputs':{'path':str(a.inputs.resolve()),'sha256':digest(a.inputs/'inputs.json')},'binaries':binaries,'oracle':{str(Path(__file__).resolve()):digest(__file__)},'bounds':{'vm_launches':1,'seconds':240,'log_bytes':LOG_BOUND}})
-    command=['/usr/bin/time','-lp',str(a.natemu),'--runtime',str(a.runtime),'--fexc',str(a.fexc),'--kernel',str((a.inputs/'linux').resolve()),'--initrd',str((a.inputs/'serial.cpio').resolve()),'--vcpus','4','--ram','2G','--compile-cache','off','--serial',str(a.out/'serial.log'),'--cmdline','console=ttyS0 earlyprintk=serial mitigations=off nokaslr serial_mode='+a.mode]
-    write_json(a.out/'command.json',command);began=time.monotonic();timeout=limited=False;markers=[];offset=0;pending=b''
-    env=dict(os.environ);env.pop('NATEMU_PERF_LOG',None)
+    vm=Natemu(a.natemu,launch.set('boot.kernel.image',str((a.inputs/'linux').resolve())).set('boot.kernel.initrd',str((a.inputs/'serial.cpio').resolve())).set('boot.kernel.cmdline','console=ttyS0 earlyprintk=serial mitigations=off nokaslr serial_mode='+a.mode).set('serial.output',str(a.out/'serial.log')),a.out)
+    began=time.monotonic();timeout=limited=False;markers=[];offset=0;pending=b'';ru=resource.getrusage(resource.RUSAGE_CHILDREN)
     with a.lock.open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        with (a.out/'stdout.log').open('wb') as stdout,(a.out/'stderr.log').open('wb') as stderr:
-            process=subprocess.Popen(command,stdin=subprocess.DEVNULL,stdout=stdout,stderr=stderr,env=env,start_new_session=True)
-            try:
-                while process.poll() is None:
-                    serial=a.out/'serial.log'
-                    if serial.exists():
-                        with serial.open('rb') as f:f.seek(offset);chunk=f.read();offset=f.tell()
-                        pending+=chunk;lines=pending.split(b'\n');pending=lines.pop()
-                        for line in lines:
-                            if line.startswith(b'SERIAL-STRESS-'):
-                                markers.append({'host_seconds':time.monotonic()-began,'line':line.decode(errors='replace').rstrip('\r')})
-                    limited=sum(f.stat().st_size for f in a.out.glob('*.log'))>LOG_BOUND;timeout=time.monotonic()-began>=240
-                    if timeout or limited:rng.stop_group(process);break
-                    try:process.wait(timeout=0.25)
-                    except subprocess.TimeoutExpired:pass
-            except BaseException:rng.stop_group(process);raise
+        process=vm.start().proc
+        try:
+            while process.poll() is None:
+                serial=a.out/'serial.log'
+                if serial.exists():
+                    with serial.open('rb') as f:f.seek(offset);chunk=f.read();offset=f.tell()
+                    pending+=chunk;lines=pending.split(b'\n');pending=lines.pop()
+                    for line in lines:
+                        if line.startswith(b'SERIAL-STRESS-'):
+                            markers.append({'host_seconds':time.monotonic()-began,'line':line.decode(errors='replace').rstrip('\r')})
+                limited=sum(f.stat().st_size for f in a.out.glob('*.log'))>LOG_BOUND;timeout=time.monotonic()-began>=240
+                if timeout or limited:vm.stop();break
+                try:process.wait(timeout=0.25)
+                except subprocess.TimeoutExpired:pass
+        except BaseException:vm.stop();raise
     raw=(a.out/'serial.log').read_bytes() if (a.out/'serial.log').exists() else b''
     limited |= sum(f.stat().st_size for f in a.out.glob('*.log'))>LOG_BOUND
     try:errors,metrics,records=judge(raw,a.mode,expected,pin.get('cpu_load',False))
@@ -473,7 +472,7 @@ def run(a):
     if process.returncode or timeout or limited:errors.append('host/process deadline/log-limit failure')
     stderr=(a.out/'stderr.log').read_text(errors='replace')
     if 'natemu: Power(1)' not in stderr.splitlines():errors.append('normal S5 absent')
-    timing={k:float(v) for k,v in re.findall(r'^(real|user|sys)\s+([0-9.]+)$',stderr,re.M)}
+    done=resource.getrusage(resource.RUSAGE_CHILDREN);timing={'real':time.monotonic()-began,'user':done.ru_utime-ru.ru_utime,'sys':done.ru_stime-ru.ru_stime}
     if set(timing)!={'real','user','sys'}:errors.append('host CPU/time metrics absent')
     exported=a.out/'guest';exported.mkdir()
     for name,text in records.items():(exported/name).write_text(text)
@@ -487,7 +486,7 @@ def main():
     prep=sub.add_parser('prepare');prep.add_argument('--matrix-inputs',type=Path,required=True);prep.add_argument('--out',type=Path,required=True);prep.add_argument('--factor',type=int,choices=(1,3),default=1);prep.add_argument('--cpu-load',action='store_true');prep.add_argument('--stress',type=Path);prep.add_argument('--stress-source',type=Path)
     prep.add_argument('--stress-provenance',type=Path,help="the framework's stress-ng build (tools/io/stress-ng's provenance.json): its binary_sha256 replaces STRESS_SHA")
     runp=sub.add_parser('run');runp.add_argument('--mode',choices=('unpaced','paced'),required=True)
-    for name in ('inputs','natemu','runtime','fexc','out'):runp.add_argument('--'+name,type=Path,required=True)
+    for name in ('inputs','natemu','launch','out'):runp.add_argument('--'+name,type=Path,required=True)
     runp.add_argument('--lock',type=Path,default=VM_LOCK)
     a=p.parse_args()
     if a.command=='self-check':self_check();return 0

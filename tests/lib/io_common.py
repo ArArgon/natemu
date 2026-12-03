@@ -170,11 +170,6 @@ def overlay_create(base, overlay, size=None):
                    + ([str(size)] if size else []), check=True, capture_output=True)
 
 
-def overlay_set(base):
-    """The natemu arguments naming BASE as the --disk overlay's backing file."""
-    return ['--set', f'disk.disk0.backing={pathlib.Path(base).resolve()}']
-
-
 def _qemu_img(*args):
     """Run qemu-img; on failure raise RuntimeError carrying its command and stderr (capture_output otherwise hides the cause)."""
     p = subprocess.run([need_qemu_img(), *map(str, args)], capture_output=True, text=True)

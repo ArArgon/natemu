@@ -4,19 +4,19 @@
 The guest pins its single virtio IRQ to CPU 0 and runs every fio job on CPUs 1..n-1 (with 2 vCPUs all jobs, including
 the four of rand-read-4k-4jobs-q16, share CPU 1; with 1 vCPU nothing is pinned): left free, Linux sometimes put fio on the
 IRQ's vCPU and rates fell by half (docs/restructure/io-benchmarks.md).
-With --transport pci (natemu only) the disk's queue vectors are kernel-managed and refuse affinity writes, so nothing is
+With the launch's machine.transport.disk = "pci" (natemu only) the disk's queue vectors are kernel-managed and refuse affinity writes, so nothing is
 pinned: the guest reads the queue vector's effective_affinity_list, records that CPU as the interrupt vCPU and keeps fio
-off it (the guest script lives in the image: use inputs from `prepare --transport pci`).
+off it (the guest script lives in the image: use inputs from `prepare --transport pci`). The natemu launch comes from the case's launch file (`--launch`).
 prepare/self-check never run a VM. run owns one fresh main/read-only-restart pair,
 600/120 seconds, no retry. Whole-system measurements, not isolated SSD numbers.
 
 run --image-format qcow2 (natemu; default raw, whose records stay comparable): the disk is a qcow2 image. It is prepared once per
 inputs directory as INPUTS/root.qcow2 (`qemu-img convert -O qcow2 -o preallocation=metadata` from root.raw, so free space is
 already allocated and the jobs measure steady state, not allocation; the seconds are in qcow2-prep.json), cloned per run with
-`cp -c`, and launched with --disk. The image hashes and the offline e2fsck still judge raw bytes: after each launch the qcow2 is
+`cp -c`, and launched as the launch's disk0. The image hashes and the offline e2fsck still judge raw bytes: after each launch the qcow2 is
 converted to a temporary raw file (deleted at once), and `qemu-img check` must report nothing (corruptions, leaks).
 --image-format overlay: the disk is a new, empty qcow2 overlay over INPUTS/root.raw made per run (`qemu-img create -b -F raw`)
-and launched with --disk and --set disk.disk0.backing=INPUTS/root.raw; the checks are those of qcow2, plus root.raw's hash
+and launched with the launch's [[disk]] disk0 pointing at it and `backing` INPUTS/root.raw; the checks are those of qcow2, plus root.raw's hash
 unchanged at the end. Needs qemu-img.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
@@ -28,14 +28,17 @@ import math
 import os
 from pathlib import Path
 import re
+import resource
 import shutil
 import subprocess
 import tempfile
 import time
 
+from testkit.launch import Natemu
+from testkit.launchfile import LaunchFile
 import run_fio_admission as admission
 import run_fio_baselines as baselines
-from io_common import clone, PCI_PROBE, IMAGE_FORMATS, check_image_format, overlay_create, overlay_set, patch, pci_errors, pci_self_test, qcow2_input, qcow2_problems, raw_of
+from io_common import stop_group, clone, PCI_PROBE, IMAGE_FORMATS, check_image_format, overlay_create, patch, pci_errors, pci_self_test, qcow2_input, qcow2_problems, raw_of
 
 block = admission.block
 digest, write_json, checked = admission.digest, admission.write_json, admission.checked
@@ -336,10 +339,11 @@ def judge(text, phase, cpus, pci=False):
     return errors, logs, results, [h for _, _, h in hashes]
 
 
-def execute(command, case, limit):
-    command = ['/usr/bin/time', '-lp'] + command
-    write_json(case / 'command.json', command)
-    env = dict(os.environ); env.pop('NATEMU_PERF_LOG', None)
+def execute(case, limit, command=None, vm=None):
+    """One launch, watched: `vm` is a testkit.launch.Natemu (natemu), or `command` a QEMU command line. The host
+    user/system CPU time is the process tree's rusage, wall time is real."""
+    if command: write_json(case / 'command.json', command)
+    ru = resource.getrusage(resource.RUSAGE_CHILDREN)
     began = time.monotonic(); timeout = limited = False
     markers, offset, pending = [], 0, ''
     def observe():
@@ -353,17 +357,25 @@ def execute(command, case, limit):
                 if line.startswith(('IO-MATRIX-BEGIN', 'IO-MATRIX-ROOT ', 'IO-MATRIX-MARK', 'IO-MATRIX-PASS')):
                     markers.append({'host_seconds': time.monotonic() - began, 'line': line})
         return sum(p.stat().st_size for p in case.glob('*.log')) > 32 << 20
-    with (case / 'stdout.log').open('wb') as out, (case / 'stderr.log').open('wb') as err:
-        p = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=env, start_new_session=True)
-        try:
-            while p.poll() is None:
-                timeout = time.monotonic() - began >= limit; limited = observe()
-                if timeout or limited: block.stop_group(p); break
-                try: p.wait(timeout=0.25)
-                except subprocess.TimeoutExpired: pass
-        except BaseException: block.stop_group(p); raise
+    out = err = None
+    if vm is None:
+        out, err = (case / 'stdout.log').open('wb'), (case / 'stderr.log').open('wb')
+        p = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
+        stop = lambda: stop_group(p)
+    else:
+        p, stop = vm.start().proc, vm.stop
+    try:
+        while p.poll() is None:
+            timeout = time.monotonic() - began >= limit; limited = observe()
+            if timeout or limited: stop(); break
+            try: p.wait(timeout=0.25)
+            except subprocess.TimeoutExpired: pass
+    except BaseException: stop(); raise
+    finally:
+        if out: out.close(); err.close()
     limited |= observe()
-    timing = {k: float(v) for k, v in re.findall(r'^(real|user|sys)\s+([0-9.]+)$', (case / 'stderr.log').read_text(errors='replace'), re.M)}
+    done = resource.getrusage(resource.RUSAGE_CHILDREN)
+    timing = {'real': time.monotonic() - began, 'user': done.ru_utime - ru.ru_utime, 'sys': done.ru_stime - ru.ru_stime}
     return {'seconds': time.monotonic() - began, 'returncode': p.returncode, 'timeout': timeout, 'log_limit': limited,
             'host_time': timing, 'markers': markers, 'marker_note': 'host first-observation times, polled at250ms; guest uptime retained separately; not exact boot instruction timing'}
 
@@ -378,10 +390,12 @@ def run(args):
     binary = args.executable.resolve(strict=True)
     artifacts = {str(binary): digest(binary)}
     if args.backend == 'natemu':
-        for name in ('runtime', 'fexc'):
-            p = getattr(args, name)
-            if p is None: raise ValueError(name + ' required')
-            artifacts[str(p.resolve())] = digest(p)
+        if args.launch is None: raise ValueError('natemu needs --launch')
+        launch = LaunchFile.load(args.launch)
+        for key in ('engine.runtime', 'engine.fexc'):
+            p = launch.get(key)
+            if p is None: raise ValueError(key + ' required in the launch')
+            artifacts[str(Path(p).resolve())] = digest(p)
         if args.build_manifest is None: raise ValueError('natemu build manifest required')
         build = json.loads(args.build_manifest.read_text())
         if any(build['artifacts'].get(p) != h for p, h in artifacts.items()): raise ValueError('build binding differs')
@@ -391,8 +405,7 @@ def run(args):
     overlay = check_image_format(args.image_format) == 'overlay'
     qcow = args.image_format != 'raw'
     base = args.inputs / 'root.raw'
-    pci = args.transport == 'pci'
-    if pci and args.backend != 'natemu': raise ValueError('--transport pci is a natemu option')
+    pci = args.backend == 'natemu' and launch.get('machine.transport.disk') == 'pci'
     if pci and 'pci_probe' not in (args.inputs / 'rootfs/sbin/init').read_text(): raise ValueError('--transport pci needs inputs from prepare --transport pci')
     args.out.mkdir(parents=True, exist_ok=False)
     write_json(args.out / 'manifest.json', {'backend': args.backend, 'cpus': args.cpus, **({'transport': 'pci'} if pci else {}), 'image_format': args.image_format, 'artifacts': artifacts,
@@ -417,16 +430,18 @@ def run(args):
             with raw_of(image, qcow, scratch) as raw: before = digest(raw)
             cmdline = f'console=ttyS0 earlyprintk=serial mitigations=off nokaslr root=/dev/vda io_phase={phase} io_rng=0'
             if args.backend == 'natemu':
-                command = [str(binary), '--runtime', str(args.runtime), '--fexc', str(args.fexc), '--kernel', str(args.inputs / 'linux'),
-                    '--initrd', str(args.inputs / 'bootstrap.cpio'), '--disk', str(image), '--vcpus', str(args.cpus), '--ram', '2G',
-                    '--compile-cache', 'off', '--serial', str(case / 'serial.log'), '--cmdline', cmdline] + (['--virtio-transport', 'pci'] if pci else []) + \
-                    (overlay_set(base) if overlay else []) + [w for kv in args.natemu_set for w in ('--set', kv)]
+                vm = Natemu(binary, copy.deepcopy(launch).set('machine.vcpus', args.cpus).set('boot.kernel.image', str(args.inputs / 'linux'))
+                            .set('boot.kernel.initrd', str(args.inputs / 'bootstrap.cpio')).set('boot.kernel.cmdline', cmdline)
+                            .set('disk.disk0.path', str(image)).set('serial.output', str(case / 'serial.log')),
+                            case, [w for kv in args.natemu_set for w in ('--set', kv)])
+                if overlay: vm.launch.set('disk.disk0.backing', str(base.resolve()))
+                result = execute(case, 600 if phase == 'write' else 120, vm=vm)
             else:
                 command = [str(binary), '-machine', 'pc-i440fx-11.1', '-accel', 'tcg,thread=multi', '-cpu', 'max', '-smp', str(args.cpus),
                     '-m', '2048', '-nodefaults', '-display', 'none', '-monitor', 'none', '-no-reboot', '-serial', 'file:' + str(case / 'serial.log'),
                     '-kernel', str(args.inputs / 'linux'), '-initrd', str(args.inputs / 'bootstrap.cpio'), '-append', cmdline,
                     '-drive', f'file={image},format={"qcow2" if qcow else "raw"},if=none,id=disk,cache=writeback,aio=threads', '-device', baselines.DEVICE]
-            result = execute(command, case, 600 if phase == 'write' else 120)
+                result = execute(case, 600 if phase == 'write' else 120, command=command)
             serial = case / 'serial.log'; text = serial.read_text(errors='replace').replace('\r', '') if serial.exists() else ''
             errors, logs, data, hashes = judge(text, phase, args.cpus, pci)
             exported = case / 'fio'; exported.mkdir()
@@ -551,10 +566,11 @@ def main():
     for n in ('fio-prep', 'block-inputs', 'out'): a.add_argument('--' + n, type=Path, required=True)
     a.add_argument('--transport', choices=('mmio', 'pci'), default='mmio', help='pci: an image whose init has the PCI probe (required by run --transport pci)')
     a = sub.add_parser('run'); a.add_argument('--backend', choices=('natemu', 'qemu'), required=True)
-    a.add_argument('--transport', choices=('mmio', 'pci'), default='mmio', help='natemu virtio transport (--virtio-transport)')
+    a.add_argument('--launch', type=Path, help="natemu: the framework's launch file (engine, machine.ram, machine.transport, the [[disk]] disk0); the "
+                   'script sets the vCPU count, the guest files, the command line and the disk path')
     a.add_argument('--cpus', type=int, choices=(1, 2, 4), required=True)
     for n in ('executable', 'inputs', 'out', 'lock'): a.add_argument('--' + n, type=Path, required=True)
-    for n in ('runtime', 'fexc', 'build-manifest'): a.add_argument('--' + n, type=Path)
+    a.add_argument('--build-manifest', type=Path)
     a.add_argument('--image-format', choices=IMAGE_FORMATS, default='raw', help='raw (default), qcow2 or overlay: see the module docstring')
     a.add_argument('--natemu-set', action='append', default=[], metavar='KEY=VALUE', help='natemu: passed on as --set KEY=VALUE (the bench harness turns the platform devices off with it)')
     args = p.parse_args()

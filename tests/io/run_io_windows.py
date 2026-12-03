@@ -68,9 +68,8 @@ def run_case(args, n):
     work = args.out / f'n{n}'
     work.mkdir()
     fixture(n, work)
-    command = [str(args.host), str(args.runtime), 'run-program', str(args.fexc),
-               str(work / 'program.txt'), str(work), '--watchdog-ms', '60000',
-               '--ram', '0x4000000', '--code-shape', '--io-windows', hex(BASE),
+    command = [str(args.host), '--config', str(args.launch), str(args.runtime), 'run-program', str(args.fexc),
+               str(work / 'program.txt'), str(work), '--code-shape', '--io-windows', hex(BASE),
                '--io-window-code', hex(FUNCTION)]
     (work / 'command.json').write_text(json.dumps(command, indent=2) + '\n')
     started = time.monotonic()
@@ -118,7 +117,7 @@ def run_case(args, n):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for option in ('host', 'runtime', 'fexc', 'out'):
+    for option in ('host', 'launch', 'runtime', 'fexc', 'out'):
         parser.add_argument('--' + option, type=pathlib.Path, required=True)
     parser.add_argument('--lock', type=pathlib.Path, default=VM_LOCK)
     parser.add_argument('--no-lock', action='store_true', help='the caller holds the machine (the test framework queues the case)')
