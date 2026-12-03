@@ -440,8 +440,12 @@ and names the Mac of each item. A benchmark selection is refused. Starting parts
 
 ### 4.10a Benchmarks: checks and metrics (owner-approved, December 3)
 
-A benchmark run is **one indivisible group**: one boot (or one micro run), the whole machine. Inside it are two kinds of
-result, both written through `ctx.results`:
+**One benchmark case is one indivisible group, and its claim is the case's own**: usually one boot on the whole machine,
+but a case may be several boots (Speedometer's 3; `run_sampler_cost.py`'s alternating rounds), remote (`remote = true`:
+no core of this Mac), or on shared cores (`shared_cores = 2`, the firmware-boot accounts); debug-tier profiles are not
+timings. Report cases that start `tools/bench/run.py` themselves (`coldtrip_report.py`, `repmicro_report.py`,
+`run_census.py`) call the boot logic through its logic module or `ctx.run_case`, never a subprocess. Inside a case are
+two kinds of result, both written through `ctx.results`:
 
 - **Checks**, few and pass/fail under the normal check rules: booted, finished, output verified (today's `VERIFY`
   markers in `tools/bench/run.py`, the end-point line in `tools/bench/boot.py`, the native-model GPRs in
@@ -450,7 +454,19 @@ result, both written through `ctx.results`:
   with its repeats: SciMark's fft, sor, monte-carlo, sparse, lu and composite; a browser benchmark's suites and steps
   (`run_speedometer.py`, `run_desktop.py`); guest workload walls and phases (`run.py`'s `wall_s`, `phases`); boot and
   firmware-boot event times (`boot.py`, `fwboot.py`); micro ns per instruction (`run_natemu.py`); glmark2 scenes, Web
-  Tooling tools, census counts. The framework stores each with its repeats, spread, machine (4.10b) and commit.
+  Tooling tools, census counts. The framework stores each with its machine and conditions (4.10b) and the measured
+  revision (for a `--at REV` round, that revision, not the checkout's commit).
+- **Value kinds:** a measured number (with its direction); a lower bound (a capped run, shown "> cap", from which
+  `bench compare` computes no percentage: `run.py`'s `capped`, `at_least_s`); an exact count with no direction and no
+  noise (census counts); a wall with bounds (`wall_bounds_s`, the 50 ms polling uncertainty). The QEMU control's
+  version, machine type and CPU model are recorded as its conditions, so a control measured under another pin is not
+  reused.
+- **Repeats and noise are different.** Repeats inside one run (Speedometer's iterations, rounds) are stored as the
+  metric's own detail; cold and warm (`run.py`'s run 1 and run 2) are two metrics, not repeats. **Noise** is the spread
+  across runs of the same case, commit, machine and conditions, as AGENTS.md defines it. A case declares its aggregate
+  (n runs, median, as the page's "median of 3 boots"), and a side of `bench compare` may be several runs.
+- **What feeds baselines:** a run with a failed check (a failed `VERIFY`, a contended run, today's exit 3) or with
+  foreign load recorded contributes nothing to baselines or noise.
 
 This replaces each runner's own output shape: today `bench.jsonl` (`run.py` and others), `boots.jsonl`, `fwboot.json`
 and `fwboot.jsonl`, `result.json` (speedometer, glmark2, desktop, web tooling), `results.json` (`run_natemu.py`) and the
@@ -471,17 +487,24 @@ the hardware UUID (`testkit/host.py` reads `IOPlatformUUID`; the bench folder al
 the run.
 
 - History and noise are per machine and per metric; durations per machine and core class.
-- `bench compare` requires one machine id on both sides; differing conditions on that machine (a macOS update, battery
-  power, foreign load) are flagged on the result, not hidden.
-- Comparing two machines by accident is impossible: no command takes records of two machine ids as an A/B. A labelled
-  cross-machine report may exist; it is never a change's A/B and never the benchmark page's numbers.
+- A remote case's metrics (the real-x86 reference on the x86 box, recorded through `ctx.remote`) are keyed by **that**
+  machine's own id and conditions (CPU model, kernel, KVM or native).
+- `bench compare` requires one machine id on both sides. Automatic baseline reuse skips records whose conditions differ;
+  a comparison across differing conditions on one machine (a macOS update, battery power) runs only on explicit request
+  and is flagged.
+- The rule: **no A/B and no ratio across machine ids.** A table may carry the declared reference machine's column (the
+  real-x86 control group of AGENTS.md), named with its machine and date, as the benchmark page does today; that column is
+  never a change's A/B.
+- The hardware UUID identifies a machine; docs and commit messages use its readable name. A re-rented Mac has a new id
+  and so starts with no baseline and no noise; that is correct.
 
 ### 4.11 Statistics
 
 All read run folders and a per-machine `history.jsonl` (one line per finished run: commit, machine, tier, the
 selection's and inputs' hashes, per check verdict and duration; run folders are pruned to 20). Retention intent: enough history to find a baseline,
 a case's noise and when a check last changed, at a size that never matters on disk; older lines are compacted to per-case
-summaries and failures **[assumed]**. All take `--json`.
+summaries and failures **[assumed]**. Metric records are exempt from compaction: they are few per run, and they are the
+baselines and the noise. All take `--json`.
 
 - `status RUN`: units done, running and queued; results so far; failures; ETA from recorded durations.
 - `compare RUN_A RUN_B [--checks]`: verdict changes, per family and unit time ratios; `--checks` compares check names
