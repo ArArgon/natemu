@@ -255,11 +255,12 @@ def smc_programs():
 RUNS = [(p['name'], args, False) for p in PROBES for args in ([], ['1'], ['2'])]
 REGION_HEAD = 2 << 20   # natemu_abi::execution::cache::REGION_HEAD: a store region's head alias, before its code
 # The smallest store (one region, one chunk of code, one of records, 64 lookup slots): the test hooks' limits.
-SMALLEST_STORE = ['--shared-code', '126']
-SMALLEST_ENV = dict(os.environ, NATEMU_STORE_REGION_CAP='1', NATEMU_STORE_RECORD_LIMIT='262144', NATEMU_STORE_L2_LIMIT='64')
+SMALLEST_STORE = {'machine.shared_code_mib': 126}
+SMALLEST_SETS = {'debug.store.region_chunks': 1, 'debug.store.record_limit': 262144, 'debug.store.l2_limit': 64}
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
+    ap.add_argument('--launch', type=pathlib.Path, required=True, help='the launch file (the framework renders it from the case\'s family.toml)')
     ap.add_argument('--out', type=pathlib.Path, required=True)
     ap.add_argument('--qemu', type=pathlib.Path)
     shard.add(ap)
@@ -275,12 +276,12 @@ def main():
     expected = {p['name']: slice2_expected.expected(p) for p in PROBES}
     out, failures = [], 0
 
-    def run(name, program, args, env=None):
+    def run(name, program, args, settings=None):
         work = a.out / 'work' / name
         work.mkdir(parents=True, exist_ok=True)
         (work / 'program.txt').write_text(vm.description(program))
-        r = subprocess.run([host, runtime, 'run-program', a.fexc, work / 'program.txt', work] + args + vm.CODE_SHAPE,
-                           capture_output=True, text=True, env=env)
+        r = subprocess.run([*vm.host_words(host, a.launch, runtime, settings), 'run-program', a.fexc, work / 'program.txt', work] + args + vm.CODE_SHAPE,
+                           capture_output=True, text=True)
         return (json.loads(r.stdout) if r.returncode == 0 else None), r.stderr.strip()[-300:]
 
     for name, args, flushes in shard.take(RUNS, a.shard):
@@ -313,10 +314,10 @@ def main():
     # the watchdog, which bounds guest time between host exits only. (Since U1 `--code-cache` only sets the least code
     # the VM's one store holds, a whole region at least: the smallest store is one region, one chunk of its code, one of
     # its records and 64 lookup slots, the test hooks' limits, as `run_u4.py`'s `one-region`.)
-    for (count, trips), args, flushes in [((1200, 3), ['1'] + SMALLEST_STORE, True), ((1200, 3), ['2'] + SMALLEST_STORE, True),
-                                         ((33000, None), ['1', '--watchdog-ms', '2000'], False)][a.shard[0] - 1::a.shard[1]]:
+    for (count, trips), args, flushes in [((1200, 3), ['1'], True), ((1200, 3), ['2'], True),
+                                         ((33000, None), ['1'], False)][a.shard[0] - 1::a.shard[1]]:
         program, result, end = add_chain(count, trips)
-        state, err = run(program['name'], program, args, env=SMALLEST_ENV if flushes else None)
+        state, err = run(program['name'], program, args, {**SMALLEST_STORE, **SMALLEST_SETS} if flushes else {'debug.run.watchdog': 2})
         diffs = [f'host error: {err}'] if state is None else ref.compare(result, [ref.num(v) for v in state['gpr']],
                  ref.num(state['rflags']), ref.num(state['rip']), state['memory'])
         if state is not None:
@@ -330,16 +331,16 @@ def main():
     # Perf chunk 6: more blocks than one span of the store holds: two trips, so the second finds the blocks placed after
     # the last flush and asks again for the others. Since U1 the VM has one store, of whole regions, and the span that
     # fills is chosen by the test hooks' limits on the default store (two regions), the others left as they are:
-    # 400,000 one-instruction ADDs against 8 MiB of code (NATEMU_STORE_CODE_LIMIT, about 100,000 blocks of 80 bytes);
+    # 400,000 one-instruction ADDs against 8 MiB of code (debug.store.code_limit, about 100,000 blocks of 80 bytes);
     # 600,000 `add rax, [rsi]` in blocks of three (200,000 blocks, three access sites each, 280 bytes of record: 160
-    # plus 40 per site) against 16 MiB of records (NATEMU_STORE_RECORD_LIMIT, about 60,000). Each fills at least three
+    # plus 40 per site) against 16 MiB of records (debug.store.record_limit, about 60,000). Each fills at least three
     # times over the two trips. Equal bytes, so the host reuses one compile per page offset: the case is about
     # placement. Both flush when full and still match.
     for count, block, load, full in shard.take([(400_000, '1', None, 0), (600_000, '3', 0x1000_0000, 1)], a.shard):
         program, result, end = add_chain(count, 2, step=0, load=load)
-        args = [block, '--watchdog-ms', '60000']
-        limit, span_limit = {0: ('NATEMU_STORE_CODE_LIMIT', 8 << 20), 1: ('NATEMU_STORE_RECORD_LIMIT', 16 << 20)}[full]
-        state, err = run(program['name'], program, args, env=dict(os.environ, **{limit: str(span_limit)}))
+        args = [block]
+        limit, span_limit = {0: ('debug.store.code_limit', 8 << 20), 1: ('debug.store.record_limit', 16 << 20)}[full]
+        state, err = run(program['name'], program, args, {limit: span_limit, 'debug.run.watchdog': 60})
         diffs = [f'host error: {err}'] if state is None else ref.compare(result, [ref.num(v) for v in state['gpr']],
                  ref.num(state['rflags']), ref.num(state['rip']), state['memory'])
         if state is not None:
@@ -440,13 +441,13 @@ def main():
 
         # The watchdog stops a loop that never ends (no host exit after its first block; linked, it never leaves the code).
         spin = {'name': 'spin', 'code': ref.assemble('1: inc rax\njmp 1b').hex(), 'rip': CODE, 'gpr': gprs(), 'rflags': 0, 'memory': []}
-        state, err = run('spin', spin, ['--watchdog-ms', '300'])
+        state, err = run('spin', spin, [], {'debug.run.watchdog': 1})
         # (One linker trip links the loop and it never exits again. U3 counts the words it patched: an exit with a
         # trampoline gets both its trampoline and its `svc` word, so `linked` is 1 or 2.)
         ok = state is not None and state['stop'] == 'watchdog' and state['stats']['linker'] == 1 and 1 <= state['stats']['linked'] <= 2
         failures += not ok
         out.append({'name': 'spin', 'diffs': [] if ok else ['check failed (see the log)'], 'stop': state and state['stop'], 'stats': state and state['stats'], 'stderr': err})
-        print(f"spin --watchdog-ms 300: {'match' if ok else 'fail'} {state and state['stop']} {state and state['stats']}")
+        print(f"spin (watchdog 1 s): {'match' if ok else 'fail'} {state and state['stop']} {state and state['stats']}")
 
     # Self-modifying code (S2e). Each program runs in the VM with its code pages writable (regions over the code holding
     # the same bytes, not compared: `writable_code`) and under pinned QEMU as is (its code is writable there): QEMU translates the

@@ -805,11 +805,12 @@ def self_check():
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path); ap.add_argument('--out', type=pathlib.Path)
+    ap.add_argument('--launch', type=pathlib.Path, help='the launch file (the framework renders it from the case\'s family.toml)')
     ap.add_argument('--max-block', type=int); ap.add_argument('--only'); ap.add_argument('--host'); ap.add_argument('--runtime')
     ap.add_argument('--self-check', action='store_true', help='no VM: the case tags and the judging rule (tests/lib/fp_deviations.py)')
     a = ap.parse_args()
     if a.self_check: return self_check()
-    if not (a.fexc and a.out): ap.error('--fexc and --out are required')
+    if not (a.fexc and a.out and a.launch): ap.error('--fexc, --out and --launch are required')
     host, runtime = (a.host, a.runtime) if a.host else vm1.build()
     results, counts, reports = [], dev.Counts(), set()
     for c in cases():
@@ -818,7 +819,7 @@ def main():
         offsets = [0] + [labels[f'l{i}'] for i in range(len(c['lines']) - 1)]
         work = a.out / 'work' / c['name']; work.mkdir(parents=True, exist_ok=True)
         (work / 'program.txt').write_text(description(c, code))
-        run = subprocess.run([host, runtime, 'run-program', a.fexc, work / 'program.txt', work] + ([str(a.max_block)] if a.max_block else []) +
+        run = subprocess.run([*vm1.host_words(host, a.launch, runtime), 'run-program', a.fexc, work / 'program.txt', work] + ([str(a.max_block)] if a.max_block else []) +
                              vm1.CODE_SHAPE, capture_output=True, text=True)
         if run.returncode: problems, kind = [f'driver: {run.stderr.strip()[-300:]}'], 'fail'
         else:

@@ -145,6 +145,7 @@ def reference(jobs, work):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
+    ap.add_argument('--launch', type=pathlib.Path, required=True, help='the launch file (the framework renders it from the case\'s family.toml)')
     ap.add_argument('--out', type=pathlib.Path, required=True)
     ap.add_argument('--seed', type=int, default=20261027)
     ap.add_argument('--count', type=int, default=64)
@@ -169,7 +170,7 @@ def main():
             work.mkdir(parents=True, exist_ok=True)
             (work / 'program.txt').write_text(vm.description(p) + ''.join(f'{mode} {pg:#x}\n' for mode, pg in muts))
             import subprocess
-            run = subprocess.run([host, runtime, 'run-program', a.fexc, work / 'program.txt', work] + ([] if size == 'default' else [size]) + vm.CODE_SHAPE,
+            run = subprocess.run([*vm.host_words(host, a.launch, runtime), 'run-program', a.fexc, work / 'program.txt', work] + ([] if size == 'default' else [size]) + vm.CODE_SHAPE,
                                  capture_output=True, text=True)
             entry = {'case': name, 'size': size, 'qemu_fault': info['fault'], 'qemu_executed': info['executed_insns'], 'returncode': run.returncode, 'stderr': run.stderr[-500:]}
             if run.returncode:
