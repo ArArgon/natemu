@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""I6b checks: PCMPxSTRx (inline in the block; the resident's `svc #STRING` under NATEMU_INLINE_STRING=off) and the x87
+"""I6b checks: PCMPxSTRx (inline in the block; the resident's `svc #STRING` under debug.translation.inline_string = false) and the x87
 transcendental, remainder, scale and extract forms, run by the resident through `svc` (boot-features plan, chunk I6b).
 
     tests/faults/run_i6b.py corpus --fexc FEXC --out DIR PROGRAMS.json EXPECTED.json [--max-block N]
@@ -41,7 +41,7 @@ def corpus(a, host, runtime):
         if a.only and a.only not in p['name']: continue
         work = a.out / 'work' / p['name']; work.mkdir(parents=True, exist_ok=True)
         (work / 'program.txt').write_text(vm1.description(p))
-        run = subprocess.run([host, runtime, 'run-program', a.fexc, work / 'program.txt', work] + ([str(a.max_block)] if a.max_block else []) +
+        run = subprocess.run([*vm1.host_words(host, a.launch, runtime, {'debug.translation.inline_string': mode == 'on'}), 'run-program', a.fexc, work / 'program.txt', work] + ([str(a.max_block)] if a.max_block else []) +
                              vm1.CODE_SHAPE, capture_output=True, text=True)
         entry = {'name': p['name'], 'stderr': run.stderr[-1000:]}
         if run.returncode:
@@ -79,6 +79,7 @@ def main():
     ap.add_argument('mode', choices=('corpus', 'cases'))
     ap.add_argument('programs', type=pathlib.Path, nargs='?'); ap.add_argument('expected', type=pathlib.Path, nargs='?')
     ap.add_argument('--fexc', type=pathlib.Path, required=True); ap.add_argument('--out', type=pathlib.Path, required=True)
+    ap.add_argument('--launch', type=pathlib.Path, required=True, help='the launch file (the framework renders it from the case\'s family.toml)')
     ap.add_argument('--max-block', type=int); ap.add_argument('--no-build', action='store_true'); ap.add_argument('--only')
     a = ap.parse_intermixed_args()
     host, runtime = (ROOT / 'target/release/natemu-host', ROOT / 'target/aarch64-unknown-none/release/natemu-runtime') if a.no_build else vm1.build()
@@ -294,8 +295,8 @@ def helper_counts(a, host):
     """Trip-cost plan step 0 (docs/restructure/trip-cost-plan.md, T11): under the `perf` resident, the `helper` bucket's
     entries split by kind (K1 `systems.from`'s `x87` and `string`) count exactly the FSINs and PCMPISTRIs the program ran,
     each in a loop of its own (the counter in R8: PCMPISTRI writes ECX). PCMPISTRI is inline by default (no entry); with
-    NATEMU_INLINE_STRING=off each is the resident's `svc #STRING`, counted."""
-    import os, run_k1
+    debug.translation.inline_string = false each is the resident's `svc #STRING`, counted."""
+    import run_k1
     runtime = run_k1.perf_runtime(argparse.Namespace(perf_runtime=None))
     lines = ['fninit', f'mov r8d, {HELPER_COUNTS["x87"]}', '1:', 'fld1', 'fsin', 'fstp st(0)', 'dec r8d', 'jnz 1b',
              'movdqu xmm1, xmmword ptr [rdi]', 'movdqu xmm2, xmmword ptr [rdi + 16]',
@@ -306,8 +307,8 @@ def helper_counts(a, host):
         work = a.out / 'work' / f'helper-counts-{mode}'; work.mkdir(parents=True, exist_ok=True)
         text, _ = f6.description({'setup': [], 'cpl': 0}, code)
         (work / 'program.txt').write_text(text)
-        run = subprocess.run([host, runtime, 'run-program', a.fexc, work / 'program.txt', work] + ([str(a.max_block)] if a.max_block else []) +
-                             vm1.CODE_SHAPE, capture_output=True, text=True, env={**os.environ, 'NATEMU_INLINE_STRING': mode})
+        run = subprocess.run([*vm1.host_words(host, a.launch, runtime, {'debug.translation.inline_string': mode == 'on'}), 'run-program', a.fexc, work / 'program.txt', work] + ([str(a.max_block)] if a.max_block else []) +
+                             vm1.CODE_SHAPE, capture_output=True, text=True)
         if run.returncode: problems.append(f'{mode}: driver: {run.stderr.strip()[-300:]}'); continue
         vm = json.loads(run.stdout)
         if vm['stop'] != 'reached': problems.append(f"{mode}: stopped {vm['stop']} {vm['reason']} at {vm['rip']}"); continue
@@ -317,7 +318,7 @@ def helper_counts(a, host):
 
 
 # string-forms: every imm8 of seven forms on edge inputs, inline (fexc's default) and through the resident's `svc #STRING`
-# (NATEMU_INLINE_STRING=off: fexc --string-svc, the oracle); per site a hash of what the instruction wrote and of its
+# (debug.translation.inline_string = false: fexc --string-svc, the oracle); per site a hash of what the instruction wrote and of its
 # inputs after it (unchanged), equal in both runs and to the SDM model's.
 STRING_FORMS = [   # (name, instruction with imm8 0, explicit, wide: REX.W/VEX.W, writes ECX, VEX)
     ('pcmpistrm', 'pcmpistrm xmm1, xmm2, 0', False, False, False, False),
@@ -402,7 +403,6 @@ def string_want(form, imm):
 
 
 def string_forms(a, host, runtime):
-    import os
     problems = []
     data = b''.join(l + r + rax.to_bytes(8, 'little') + rdx.to_bytes(8, 'little') for l, r, rax, rdx in string_inputs())
     for form in STRING_FORMS:
@@ -413,8 +413,8 @@ def string_forms(a, host, runtime):
             setup = (['xcr0 7'] if form[5] else []) + [f'memory {STRING_INPUTS:#x} {data.hex()}']
             text, _ = f6.description({'setup': setup, 'cpl': 3}, code)
             (work / 'program.txt').write_text(text)
-            run = subprocess.run([host, runtime, 'run-program', a.fexc, work / 'program.txt', work] + ([str(a.max_block)] if a.max_block else []) +
-                                 vm1.CODE_SHAPE, capture_output=True, text=True, env={**os.environ, 'NATEMU_INLINE_STRING': mode})
+            run = subprocess.run([*vm1.host_words(host, a.launch, runtime, {'debug.translation.inline_string': mode == 'on'}), 'run-program', a.fexc, work / 'program.txt', work] + ([str(a.max_block)] if a.max_block else []) +
+                                 vm1.CODE_SHAPE, capture_output=True, text=True)
             if run.returncode:
                 problems.append(f'{form[0]} {mode}: driver: {run.stderr.strip()[-300:]}'); break
             vm = json.loads(run.stdout)
@@ -452,7 +452,7 @@ def cases(a, host, runtime):
         work = a.out / 'work' / c['name']; work.mkdir(parents=True, exist_ok=True)
         text, regs = f6.description(c, code)
         (work / 'program.txt').write_text(text)
-        run = subprocess.run([host, runtime, 'run-program', a.fexc, work / 'program.txt', work] + ([str(a.max_block)] if a.max_block else []) +
+        run = subprocess.run([*vm1.host_words(host, a.launch, runtime, {'debug.translation.inline_string': mode == 'on'}), 'run-program', a.fexc, work / 'program.txt', work] + ([str(a.max_block)] if a.max_block else []) +
                              vm1.CODE_SHAPE, capture_output=True, text=True)
         problems = [f'driver: {run.stderr.strip()[-300:]}'] if run.returncode else judge(c, code, json.loads(run.stdout), offsets, regs)
         bad += bool(problems)

@@ -1096,6 +1096,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('programs', type=pathlib.Path, nargs='*', help='program files (default: the slice-1 corpus, generated into --out by tools/reference/gen_slice1.py with the manifest seed)')
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
+    ap.add_argument('--launch', type=pathlib.Path, required=True, help='the launch file (the framework renders it from the case\'s family.toml)')
     ap.add_argument('--out', type=pathlib.Path, required=True)
     ap.add_argument('--max-block', type=int)
     ap.add_argument('--no-probes', action='store_true')
@@ -1122,7 +1123,7 @@ def main():
         work = a.out / 'work' / f'c{n:04d}'; work.mkdir(parents=True, exist_ok=True)
         (work / 'program.txt').write_text(case_description(case))
         limit = [str(a.max_block)] if a.max_block else []
-        run = subprocess.run([host, runtime, 'run-program', a.fexc, work / 'program.txt', work] + vm.frame_alias_args() + limit + vm.CODE_SHAPE, capture_output=True, text=True)
+        run = subprocess.run([*vm.host_words(host, a.launch, runtime), 'run-program', a.fexc, work / 'program.txt', work] + vm.frame_alias_args() + limit + vm.CODE_SHAPE, capture_output=True, text=True)
         entry = {'case': name, 'kind': kind, 'returncode': run.returncode, 'stderr': run.stderr[-1000:]}
         if run.returncode:
             entry['outcome'], diffs = 'fail', ['host error']

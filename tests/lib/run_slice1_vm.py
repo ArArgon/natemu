@@ -15,7 +15,7 @@ Writes DIR/results.json; exit status 1 on any failure.
 
 AFP accurate-FP plan chunk 0 (tests/lib/fp_deviations.py): for a corpus whose directory is listed in tools/models/afp_fp/predictions.json
 (i8, i8b), a program tagged there with a NaN class is judged, when the run's own report says `afp` false and `fp` fast (a host
-without FEAT_AFP, real or NATEMU_FEXC_FEATURE_OFF=afp), against the offline model's predicted final state: the outcome is `deviated`
+without FEAT_AFP, real or hidden by the launch's debug.translation.hide_features), against the offline model's predicted final state: the outcome is `deviated`
 when it matches, a failure when it does not, and a failure too when the result is the exact (QEMU's) one. Every other run and
 program is judged as before. `--self-check` is the no-VM mutation check of that rule."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
@@ -35,6 +35,14 @@ def frame_alias_args():
     """Test-driver override only: make selected-page and unmapped-hole probes deterministic."""
     va = os.environ.get('NATEMU_TEST_GUEST_STATE_ALIAS')
     return ['--guest-state-alias', va] if va is not None else []
+
+def host_words(host, launch, runtime, settings=None):
+    """natemu-host's command up to its subcommand: the case's launch file (the script's `--launch`, rendered by the framework
+    from family.toml) and the settings this run decides itself (`--set`), then the runtime. Never a launch built from nothing
+    (docs/dev/testing.md, "A case's launch")."""
+    sys.path.insert(0, str(ROOT))
+    from testkit.launch import sets
+    return [host, '--config', launch, *sets(settings or {}), runtime]
 
 def at_hlt(out, rip):
     """The driver's report `out` ended at the `hlt` at `rip` with the state there: HLT is the resident's transaction since
@@ -105,14 +113,14 @@ def evaluate(p, expected, vm, tagged=None):
         return ('fail', [f'tagged {name}: not the predicted deviated state'] + wrong) if wrong else ('deviated', [f'as documented ({name})'])
     return ('fail' if diffs else 'match'), diffs
 
-def run_program(host, runtime, fexc, p, expected, work, max_block=None, tagged=None):
+def run_program(host, runtime, launch, fexc, p, expected, work, max_block=None, tagged=None):
     """Runs one program description in the VM (`natemu-host run-program`) and compares with its QEMU result `expected`:
     {'name', 'returncode', 'stderr', 'outcome': match | unsupported | fail | deviated, 'diffs', 'vm'}."""
     work.mkdir(parents=True, exist_ok=True)
     (work / 'program.txt').write_text(description(p))
     limit = [str(max_block)] if max_block else []
     limit += CODE_SHAPE
-    run = subprocess.run([host, runtime, 'run-program', fexc, work / 'program.txt', work] + frame_alias_args() + limit, capture_output=True, text=True)
+    run = subprocess.run([*host_words(host, launch, runtime), 'run-program', fexc, work / 'program.txt', work] + frame_alias_args() + limit, capture_output=True, text=True)
     entry = {'name': p['name'], 'returncode': run.returncode, 'stderr': run.stderr[-2000:]}
     if run.returncode == 0:
         vm = json.loads(run.stdout)
@@ -180,13 +188,14 @@ def main():
     ap.add_argument('expected', type=pathlib.Path, nargs='?', default=ROOT / 'fixtures/slice1/expected.json')
     ap.add_argument('--fexc', type=pathlib.Path)
     ap.add_argument('--out', type=pathlib.Path)
+    ap.add_argument('--launch', type=pathlib.Path, help='the launch file (the framework renders it from the case\'s family.toml)')
     ap.add_argument('--self-check', action='store_true', help='no VM: the deviation rule on synthetic reports of this corpus (PROGRAMS EXPECTED)')
     ap.add_argument('--max-block', type=int, help='block size limit in guest instructions (runs each program as several blocks)')
     ap.add_argument('--cpl', type=int, choices=(0, 3), help="run every program at this CPL (the QEMU reference is CPL 3; valid for "
                     "programs without CPL-dependent instructions, e.g. the I7 segment corpus)")
     a = ap.parse_args()
     if a.self_check: return self_check(a.programs, a.expected)
-    if not (a.fexc and a.out): ap.error('--fexc and --out are required')
+    if not (a.fexc and a.out and a.launch): ap.error('--fexc, --out and --launch are required')
     key = corpus_key(a.programs)
     tags = dev.corpus_deviations(key) if a.cpl is None else {}
     host, runtime = build()
@@ -195,7 +204,7 @@ def main():
     results, counts = [], {'match': 0, 'unsupported': 0, 'fail': 0, 'deviated': 0}
     for p in json.loads(a.programs.read_text())['programs']:
         if a.cpl is not None: p = dict(p, cpl=a.cpl)
-        entry = run_program(host, runtime, a.fexc, p, expected[p['name']], a.out / 'work' / p['name'], a.max_block, tags.get(p['name']))
+        entry = run_program(host, runtime, a.launch, a.fexc, p, expected[p['name']], a.out / 'work' / p['name'], a.max_block, tags.get(p['name']))
         counts[entry['outcome']] += 1
         results.append(entry)
         stats = entry.get('vm', {}).get('stats', {})

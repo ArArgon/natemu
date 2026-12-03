@@ -170,7 +170,6 @@ ALLOWANCE = {
     'tests/devices/run_console.py': 'M13',
     'tests/devices/run_control.py': 'M13',
     'tests/devices/run_platform.py': 'M13',
-    'tests/faults/run_slice2_probes.py': 'M10',
     'tests/interp/run_interp_natemu.py': 'M17',
     'tests/io/run_fio_admission.py': 'M5, M15',
     'tests/io/run_io5.py': 'M5, M15',

@@ -157,11 +157,12 @@ def self_check():
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path); ap.add_argument('--out', type=pathlib.Path)
+    ap.add_argument('--launch', type=pathlib.Path, help='the launch file (the framework renders it from the case\'s family.toml)')
     ap.add_argument('--max-block', type=int); ap.add_argument('--no-build', action='store_true')
     ap.add_argument('--self-check', action='store_true')
     a = ap.parse_args()
     if a.self_check: return self_check()
-    if not (a.fexc and a.out): ap.error('--fexc and --out are required')
+    if not (a.fexc and a.out and a.launch): ap.error('--fexc, --out and --launch are required')
     host, runtime = (ROOT / 'target/release/natemu-host', ROOT / 'target/aarch64-unknown-none/release/natemu-runtime') if a.no_build else vm1.build()
     cs = cases()
     mem, lines = bytearray(0x40 * len(cs) + 0x40), []
@@ -176,7 +177,7 @@ def main():
     a.out.mkdir(parents=True, exist_ok=True)
     desc = f"rip 0x100000\nrflags 0x2\ngpr {' '.join(['0x0'] * 4 + ['0x301000'] + ['0x0'] * 11)}\ncode {code.hex()}\nmemory {D:#x} {mem.hex()}\nsse 1\n"
     (a.out / 'program.txt').write_text(desc)
-    run = subprocess.run([host, runtime, 'run-program', a.fexc, a.out / 'program.txt', a.out] + ([str(a.max_block)] if a.max_block else []) +
+    run = subprocess.run([*vm1.host_words(host, a.launch, runtime), 'run-program', a.fexc, a.out / 'program.txt', a.out] + ([str(a.max_block)] if a.max_block else []) +
                          vm1.CODE_SHAPE, capture_output=True, text=True)
     if run.returncode: sys.exit(f'driver: {run.stderr[-500:]}')
     d = json.loads(run.stdout); got = bytes.fromhex(d['memory'][0]['data'])

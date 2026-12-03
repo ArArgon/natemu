@@ -245,7 +245,7 @@ def run(a, host, runtime, c, lines, tag):
     offsets = [0] + [labels[f'l{i}'] for i in range(len(lines) - 1)]
     work = a.out / 'work' / tag; work.mkdir(parents=True, exist_ok=True)
     (work / 'program.txt').write_text(description(c, code))
-    r = subprocess.run([host, runtime, 'run-program', a.fexc, work / 'program.txt', work] + ([str(a.max_block)] if a.max_block else []) +
+    r = subprocess.run([*vm1.host_words(host, a.launch, runtime), 'run-program', a.fexc, work / 'program.txt', work] + ([str(a.max_block)] if a.max_block else []) +
                        vm1.CODE_SHAPE, capture_output=True, text=True)
     if r.returncode: return None, offsets, r.stderr.strip()[-300:]
     return json.loads(r.stdout), offsets, None
@@ -347,11 +347,12 @@ def self_check():
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path); ap.add_argument('--out', type=pathlib.Path)
+    ap.add_argument('--launch', type=pathlib.Path, help='the launch file (the framework renders it from the case\'s family.toml)')
     ap.add_argument('--self-check', action='store_true')
     ap.add_argument('--max-block', type=int); ap.add_argument('--no-build', action='store_true'); ap.add_argument('--only')
     a = ap.parse_args()
     if a.self_check: return self_check()
-    if not (a.fexc and a.out): ap.error('--fexc and --out are required')
+    if not (a.fexc and a.out and a.launch): ap.error('--fexc, --out and --launch are required')
     host, runtime = (ROOT / 'target/release/natemu-host', ROOT / 'target/aarch64-unknown-none/release/natemu-runtime') if a.no_build else vm1.build()
     results, counts = [], dev.Counts()
     for c in cases():
