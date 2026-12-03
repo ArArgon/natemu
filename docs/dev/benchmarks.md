@@ -52,7 +52,7 @@ much, is in the commit messages and the pages of the work that moved it.
 Every program is an existing, unmodified open-source program, run from a RAM-only Debian userland.
 Each is timed on the host between markers it prints on the serial console, so boot time is
 excluded, and its output is checked. A bench case boots the guest once and runs its program twice; its time here is
-the first run of one boot, with natemu's translation cache off (`--compile-cache off`), so the first run translates
+the first run of one boot, with natemu's translation cache off (`engine.compile_cache = "off"` in the case's launch), so the first run translates
 everything it runs. A second run in the same boot is up to 5% faster on natemu at 1 vCPU and up to 16% at 4 vCPUs,
 and 20% and 35% faster for `build`.
 

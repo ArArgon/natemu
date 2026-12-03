@@ -86,7 +86,7 @@ def program(segment, flat_limit=False, mixed=False):
 def measure(label, segment, flat_limit, mixed, host, runtime, fexc, out):
     prog = program(segment, flat_limit, mixed)
     rc, record, err = driver(host, runtime, fexc, smp_description(prog), out / label,
-                             ['--watchdog-ms', '10000'], timeout=15, shape=False)
+                             ['--set', 'debug.run.watchdog=10'], timeout=15, shape=False)
     if rc:
         raise RuntimeError(f'{segment}: VM exit {rc}: {err}')
     cpu = record['cpus'][0]

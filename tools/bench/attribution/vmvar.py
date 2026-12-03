@@ -6,6 +6,8 @@ S = pathlib.Path(__file__).resolve().parent; ROOT = S.parent.parent.parent
 sys.path.insert(0, str(ROOT / 'tools/bench')); sys.path.insert(0, str(ROOT / 'tools')); sys.path.insert(0, str(ROOT / 'tools/reference'))
 sys.path.insert(0, str(ROOT / 'tests' / 'lib')); import testenv  # noqa: E402 (tests/README.md: the test scripts)
 import build_bench as bench, run_slice1_vm as vm, ref
+sys.path.insert(0, str(ROOT))
+from testkit.launch import sets
 fexc, out, reps, n = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
 specs = [tuple(int(x, 0) for x in s.split(':')) for s in sys.argv[5:]]
 host, runtime = vm.build()
@@ -34,7 +36,7 @@ for stride, pages, off in specs:
 def run(key):
     work, exp = cases[key]
     t0 = time.perf_counter()
-    r = subprocess.run([host, runtime, 'run-program', fexc, work / 'program.txt', work, '--watchdog-ms', '600000'], capture_output=True, text=True)
+    r = subprocess.run([host, *sets({'debug.run.watchdog': 600}), runtime, 'run-program', fexc, work / 'program.txt', work], capture_output=True, text=True)
     dt = time.perf_counter() - t0
     s = json.loads(r.stdout); g = [ref.num(v) for v in s['gpr']]
     assert s['stop'] == 'reached' and [g[0], g[8], g[6]] == exp, (key, s['stop'], s['reason'], g[0], g[8], g[6], exp)

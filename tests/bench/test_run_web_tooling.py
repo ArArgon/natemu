@@ -1,6 +1,6 @@
 """run_web_tooling's console parsing and verdict, and guest_userland's appended cpio and timing-log summary."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import json, sys, unittest
+import json, shutil, sys, unittest
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import guest_userland as gu
 import run_web_tooling as w
@@ -126,10 +126,14 @@ class Sampling(unittest.TestCase):
 
     def test_natemu_command_samples_only_when_asked(self):
         import argparse
-        a = argparse.Namespace(natemu='n', runtime='r', fexc='f', kernel='k', vcpus=4, ram=4, natemu_set=[])
-        self.assertNotIn('--profile', gu.natemu_command(a, 'i', 'c', 's'))
-        cmd = gu.natemu_command(a, 'i', 'c', 's', 'p', sample=('o/x', 250))
-        self.assertEqual(cmd[-4:], ['--profile', 'o/x', '--profile-us', '250'])
+        import tempfile, tomli_w
+        d = pathlib.Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, d, True)
+        (d / 'launch.toml').write_text(tomli_w.dumps({'engine': {'fexc': 'f', 'runtime': 'r', 'compile_cache': 'off'}}))
+        a = argparse.Namespace(natemu='n', launch=d / 'launch.toml', kernel='k', vcpus=4, ram=4, natemu_set=[])
+        self.assertIsNone(gu.natemu_command(a, 'i', 'c', d / 's.serial').launch.get('debug.profile.name'))
+        vm = gu.natemu_command(a, 'i', 'c', d / 's.serial', 'p', sample=('o/x', 250))
+        self.assertEqual((vm.launch.get('debug.profile.name'), vm.launch.get('debug.profile.interval_us'), vm.launch.get('debug.run.perf_log')),
+                         ('o/x', 250, 'p'))
 
     def test_the_elf_image_holds_the_userlands_elf_files_only(self):
         """Both decompressors: Python 3.14's compression.zstd and the zstd program (older Pythons), each given the

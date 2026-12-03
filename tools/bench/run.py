@@ -3,8 +3,8 @@
 measurement, verification and record are that script's, natemu now runs as the `natemu` stub with named arguments).
 
     python3 tools/bench/run.py --out DIR --name NAME --emu natemu|qemu-multi|qemu-single|qemu-multi-max --vcpus N
-        --bench BENCH --kernel BZIMAGE --initrd CPIO [--jobs J] [--fexc FEXC] [--natemu STUB] [--runtime FILE]
-        [--compile-cache DIR|off] [--cap SECONDS] [--qemu QEMU] [--append WORDS] [--mitigations off|on] [--perf-log]
+        --bench BENCH --kernel BZIMAGE --initrd CPIO [--jobs J] [--launch LAUNCH.toml] [--natemu STUB]
+        [--cap SECONDS] [--qemu QEMU] [--append WORDS] [--mitigations off|on] [--perf-log]
         [--natemu-set KEY=VALUE ...] [--sample-us N]
 
 The kernel command line has `mitigations=off` unless `--mitigations on` (the kernel's defaults: natemu's default guest
@@ -20,9 +20,10 @@ the guest's own guest_s and rc). Record fields: `wall_s` / `guest_s` / `phases` 
 
 The serial file is polled every 50 ms; every 0.5 s `vms.sh` lists foreign VM processes (another natemu stub, natemu-host
 or QEMU, not this boot's own children), recorded as `contended`. natemu: the stub (`--natemu`, default
-target/release/natemu; its resident `--runtime`, default the one built beside it), `--fexc` required; the compile cache
-is `--compile-cache` when given, else the stub's default (its NATEMU_COMPILE_CACHE fallback included); each
-`--natemu-set KEY=VALUE` is passed on as `--set KEY=VALUE`. QEMU: TCG
+target/release/natemu) started from `--launch`, the case's launch file (the framework's rendered `{launch}`: engine.fexc,
+engine.runtime, engine.compile_cache); the boot sets the kernel, command line, vCPUs, RAM and serial file on it, plus the
+timing log, the sampler and the counters its options ask for; each `--natemu-set KEY=VALUE` is passed on as `--set KEY=VALUE`.
+Natemu's own files are in DIR/NAME/ (launch.toml, stdout.log, stderr.log). QEMU: TCG
 thread=multi or single, the board and CPU model of natemu-raw/qcmp-20261103-01 (`-max`: `-cpu max`). JOBS defaults to
 VCPUS. The guest powers off after its last VERIFY line; the whole boot (both runs) is capped at `--cap` s (default 600): a
 capped boot is recorded (`capped`, `capped_in`: the run it was in, `at_least_s`: how long that run had lasted). Exit 0 verified
@@ -31,7 +32,7 @@ names its version, machine type and CPU model (`qemu`). Appends one JSON line to
 DIR/NAME.serial. Run it under the VM lock (`/usr/bin/lockf -k .../natemu-raw/.vm.lock`) with no other VM running.
 
 `--sample-us N` (natemu; a profile, not a timing: pass a resident built with its `perf` and `profile` features as --runtime)
-samples where each vCPU is every N us (natemu `--profile DIR/NAME --profile-us N`: DIR/NAME.samples and DIR/NAME.objects,
+samples where each vCPU is every N us (natemu `debug.profile.name` = DIR/NAME, `debug.profile.interval_us` = N: DIR/NAME.samples and DIR/NAME.objects,
 docs/restructure/el0-sampler-plan.md), adds `natemu.profile=1` to the kernel command line (the guest's sign that the control
 port is there) and implies --perf-log. With --perf-log, every NATEMU-BENCH line is stamped on arrival in DIR/NAME.markers.tsv
 (CLOCK_UPTIME_RAW ns, the timing log's and the samples' clock, then the line), from which tests/bench/sample_report.py cuts the
@@ -41,6 +42,9 @@ import argparse, json, os, pathlib, re, signal, subprocess, sys, time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+from testkit.launch import Natemu  # noqa: E402  (natemu starts only through testkit.launch)
+from testkit.launchfile import LaunchFile  # noqa: E402
 QMACHINE = 'pc-i440fx-11.1'   # what `pc` named in QEMU 11.1.2 (the November 14 round); pinned, as tests/io/run_io5.py's
 QCPU = 'Haswell,-pcid,-hle,-rtm,-invpcid,-tsc-deadline,-erms,-mca,-mce,+sha-ni,+adx,+clflushopt,+clwb,+smep,+umip'   # qcmp-20261103-01's like-for-like model
 
@@ -98,19 +102,17 @@ def main():
     for name in ('--out', '--name', '--emu', '--vcpus', '--bench', '--kernel', '--initrd'): ap.add_argument(name, required=True)
     ap.add_argument('--jobs')
     ap.add_argument('--ram', type=int, default=2048, help='installed guest RAM in MiB (default: 2048)')
-    ap.add_argument('--fexc')
+    ap.add_argument('--launch', help="natemu: the case's launch file (the framework's {launch})")
     ap.add_argument('--natemu', default=str(ROOT / 'target/release/natemu'))
-    ap.add_argument('--runtime')
-    ap.add_argument('--compile-cache')
     ap.add_argument('--cap', type=float, default=600)
-    ap.add_argument('--perf-log', action='store_true', help='natemu: write its timing log to OUT/NAME.perf (a profile, not a timing: pass a `perf` resident as --runtime)')
+    ap.add_argument('--perf-log', action='store_true', help='natemu: write its timing log to OUT/NAME.perf (a profile, not a timing: the launch names a `perf` resident)')
     ap.add_argument('--append', default='', help='more words for the kernel command line (e.g. vdso32=0: 32-bit programs then make their system calls by INT 0x80)')
     ap.add_argument('--mitigations', choices=('off', 'on'), default='off',
                     help="the guest kernel's speculation mitigations: off (mitigations=off, the benchmarks') or on (its defaults: natemu's default guest isolates its page tables, PTI)")
     ap.add_argument('--qemu', default='/opt/homebrew/bin/qemu-system-x86_64')
     ap.add_argument('--natemu-set', action='append', default=[], metavar='KEY=VALUE', help='natemu: passed on as --set KEY=VALUE (the bench harness turns the platform devices off with it)')
-    ap.add_argument('--sample-us', type=int, help='natemu: sample every vCPU every N us into OUT/NAME.samples and OUT/NAME.objects (a profile; implies --perf-log; pass a `perf,profile` resident as --runtime)')
-    ap.add_argument('--sample-no-objects', action='store_true', help='with --sample-us: natemu writes no answers to OUT/NAME.objects (--profile-objects=false: what writing them costs)')
+    ap.add_argument('--sample-us', type=int, help='natemu: sample every vCPU every N us into OUT/NAME.samples and OUT/NAME.objects (a profile; implies --perf-log; the launch names a `perf,profile` resident)')
+    ap.add_argument('--sample-no-objects', action='store_true', help='with --sample-us: natemu writes no answers to OUT/NAME.objects (debug.profile.objects = false: what writing them costs)')
     a = ap.parse_args()
     if a.sample_us is not None:
         if a.emu != 'natemu' or a.sample_us < 1: ap.error('--sample-us N: natemu only, N at least 1')
@@ -123,22 +125,27 @@ def main():
     os.makedirs(out, exist_ok=True)
     serial = f'{out}/{name}.serial'
     if os.path.exists(serial): os.remove(serial)
-    env = dict(os.environ)
-    env.pop('NATEMU_PERF_LOG', None)
-    env['NATEMU_FP_TRAP_COUNTS'] = '1'   # natemu prints its trapped-FP counts on stderr at the end (whole boot, both runs)
+    vm = None
     if emu == 'natemu':
-        if not a.fexc: ap.error('--emu natemu needs --fexc')
-        cmd = [a.natemu, *(['--runtime', a.runtime] if a.runtime else []), '--fexc', a.fexc, '--kernel', a.kernel, '--initrd', a.initrd,
-               '--cmdline', cmdline, '--vcpus', n, '--ram', str(a.ram << 20), '--serial', serial, *(['--compile-cache', a.compile_cache] if a.compile_cache else []), *(['--perf-log', f'{out}/{name}.perf'] if a.perf_log else []),
-               *(w for kv in a.natemu_set for w in ('--set', kv)),
-               *(['--profile', f'{out}/{name}', '--profile-us', str(a.sample_us)] if a.sample_us else []),
-               *(['--profile-objects=false'] if a.sample_us and a.sample_no_objects else [])]
+        if not a.launch: ap.error('--emu natemu needs --launch')
+        lf = LaunchFile.load(a.launch).set('boot.kernel.image', a.kernel).set('boot.kernel.initrd', a.initrd) \
+            .set('boot.kernel.cmdline', cmdline).set('machine.vcpus', int(n)).set('machine.ram', f'{a.ram}M').set('serial.output', serial) \
+            .set('debug.run.counters', True)    # natemu prints its trapped-FP and system-instruction counts on stderr at the end (whole boot, both runs)
+        if a.perf_log: lf.set('debug.run.perf_log', f'{out}/{name}.perf')
+        if a.sample_us:
+            lf.set('debug.profile.name', f'{out}/{name}').set('debug.profile.interval_us', a.sample_us)
+            if a.sample_no_objects: lf.set('debug.profile.objects', False)
+        vm = Natemu(a.natemu, lf, f'{out}/{name}', [w for kv in a.natemu_set for w in ('--set', kv)])
     else:
         cmd = [a.qemu, '-nodefaults', '-machine', f'{QMACHINE},hpet=off,i8042=off,vmport=off', '-accel', f"tcg,thread={emu.split('-')[1]}",
                '-cpu', 'max' if emu.endswith('-max') else QCPU, '-m', str(a.ram), '-smp', n, '-kernel', a.kernel, '-initrd', a.initrd, '-append', cmdline,
                '-display', 'none', '-monitor', 'none', '-serial', f'file:{serial}', '-no-reboot']
     t0 = time.monotonic()
-    p = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=open(f'{out}/{name}.stdout', 'w'), stderr=open(f'{out}/{name}.stderr', 'w'))
+    if vm:
+        vm.start(); p = vm.proc; cmd = [str(c) for c in p.args]; stderr_path = pathlib.Path(f'{out}/{name}/stderr.log')
+    else:
+        stderr_path = pathlib.Path(f'{out}/{name}.stderr')
+        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=open(f'{out}/{name}.stdout', 'w'), stderr=open(stderr_path, 'w'))
     # Trailing spaces distinguish START/START2; timestamps are read ends, not pre-process-query times.
     M = {k: None for k in ('START ', 'END ', 'START2 ', 'END2 ')}; text = ''; others = set(); last = 0.0; seen = [[], []]
     bounds = {}; phase_bounds = [[], []]; previous_read_start = t0
@@ -179,9 +186,11 @@ def main():
     capped = p.poll() is None      # the cap is on the whole boot (both runs), not on one run
     capped_at = time.monotonic()
     if capped:
-        p.send_signal(signal.SIGINT)
-        try: p.wait(10)
-        except subprocess.TimeoutExpired: p.kill(); p.wait()
+        if vm: vm.stop()
+        else:
+            p.send_signal(signal.SIGINT)
+            try: p.wait(10)
+            except subprocess.TimeoutExpired: p.kill(); p.wait()
     read_serial()   # the process can append its last markers just before exiting
     total = time.monotonic() - t0
     if stamps: stamps.close()
@@ -211,11 +220,11 @@ def main():
                timing=dict(clock='monotonic', marker_time='read_end', markers={k.strip(): v for k, v in bounds.items()},
                            phases=phase_bounds[0], phases2=phase_bounds[1]),
                total_s=round(total, 3), cpus=re.findall(r'cpus=(\d+)', text)[:1], contended=sorted(others), rc=p.returncode,
-               cmd=[str(c) for c in cmd], stderr=pathlib.Path(f'{out}/{name}.stderr').read_text()[-300:])
+               cmd=[str(c) for c in cmd], stderr=stderr_path.read_text()[-300:])
     if a.sample_us: rec['sample_us'] = a.sample_us
-    rec['fp_traps'] = fp_traps(pathlib.Path(f'{out}/{name}.stderr').read_text())
-    rec['system_counts'] = system_counts(pathlib.Path(f'{out}/{name}.stderr').read_text())
-    if (u := unified_counts(pathlib.Path(f'{out}/{name}.stderr').read_text())) is not None: rec['unified'] = u
+    rec['fp_traps'] = fp_traps(stderr_path.read_text())
+    rec['system_counts'] = system_counts(stderr_path.read_text())
+    if (u := unified_counts(stderr_path.read_text())) is not None: rec['unified'] = u
     if emu != 'natemu':
         rec['qemu'] = dict(version=subprocess.run([a.qemu, '--version'], capture_output=True, text=True).stdout.splitlines()[0], machine=QMACHINE, cpu=cmd[cmd.index('-cpu') + 1])
     # A boot stopped by the cap: which run it was in and how long that run had lasted, a lower bound on its time ("> cap").

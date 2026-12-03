@@ -194,8 +194,8 @@ def judge(name, cold=True):
     if not probes: problems.append('c: no probe sample in either run')
     elif res['c']['share'] < PROBE_SHARE:
         problems.append(f'c: {res["c"]["share"]}% of probe samples charged to the loop\'s block, want {PROBE_SHARE}%')
-    if cold and not pathlib.Path(f'{name}.stderr').exists():
-        problems.append(f'f: {name}.stderr: missing')
+    if cold and not pathlib.Path(f'{name}/stderr.log').exists():
+        problems.append(f'f: {name}/stderr.log: missing')
     elif cold:
         res['f'], p = cold_exits(name); problems += p
     res['problems'] = problems
@@ -203,8 +203,8 @@ def judge(name, cold=True):
 
 
 def cold_exits(name):
-    """Check f: (the counts, problems) from NAME.stderr's `cold_exits` (summed over vCPUs) and NAME.serial's cross end lines."""
-    err = pathlib.Path(f'{name}.stderr').read_text(errors='replace')
+    """Check f: (the counts, problems) from NAME/stderr.log's `cold_exits` (summed over vCPUs) and NAME.serial's cross end lines."""
+    err = pathlib.Path(f'{name}/stderr.log').read_text(errors='replace')
     serial = pathlib.Path(f'{name}.serial')
     cold = [int(x) for x in re.findall(r'natemu-system-counts vcpu \d+ .* cold_exits (\d+)', err)]
     iters = [int(x) for x in re.findall(r'NATEMU-SAMPLER end run=\d+ phase=\d+ name=cross .*?iters=(\d+)',

@@ -2,7 +2,7 @@
 under tools/bench, built by testkit/inputs.py into the cache) and a small uncompressed cpio the runner appends (its init
 and helpers), booted on the Debian 6.12.107 kernel the other guest benchmarks boot, under natemu or the pinned QEMU on
 this Mac or under KVM on the x86 machine (as tests/bench/run_glmark2.py does); and the summary of natemu's timing log
-(--perf-log) that the profile cases report.
+(`debug.run.perf_log`) that the profile cases report.
 
 The timing log's `vcpu` lines are each vCPU's totals at exit. perf_summary() sums them over the vCPUs: `cpu_ns` (the
 vCPU threads' busy time; the resident's buckets other than `halted` add up to it), each resident bucket's time as a
@@ -26,6 +26,8 @@ import time
 from pathlib import Path
 
 from io_common import clone, digest, stop_group
+from testkit.launch import Natemu
+from testkit.launchfile import LaunchFile
 from run_io5 import others
 from bench.run import QCPU, QMACHINE                      # tools/bench/run.py: the guest benchmarks' board and CPU model
 from play.mkcpio import entry
@@ -68,17 +70,36 @@ def make_initrd(inputs: Path, dest: Path, tail: bytes) -> dict:
             'versions': versions.read_text().strip().splitlines() if versions.is_file() else None}
 
 
+def natemu_launch(args, initrd: Path, cmdline: str, serial: Path, perf: Path | None = None,
+                  cache: Path | str | None = None, cache_mb: int | None = None, sample: tuple | None = None) -> LaunchFile:
+    """The case's launch file (`args.launch`: the framework's rendered one, with engine.fexc, engine.runtime and the compile
+    cache the case names, 'off' in the guest benchmarks: every boot translates from nothing) with this boot's settings: the
+    kernel, `initrd`, command line, vCPUs, RAM and console file. `cache`: a persistent cache folder instead (a warm boot),
+    with `cache_mb` its cap in MiB (natemu's own default without); `perf`: its timing log there; `sample` (NAME, US): the EL0
+    sampler every US us into NAME.samples and NAME.objects (`debug.profile`, a resident built with `perf` and `profile`),
+    as tools/bench/run.py --sample-us."""
+    lf = LaunchFile.load(args.launch).set('boot.kernel.image', str(args.kernel)).set('boot.kernel.initrd', str(initrd)) \
+        .set('boot.kernel.cmdline', cmdline).set('machine.vcpus', int(args.vcpus)).set('machine.ram', f'{args.ram}G') \
+        .set('serial.output', str(serial))
+    if cache is not None:
+        lf.set('engine.compile_cache', str(cache))
+        if cache_mb: lf.set('engine.compile_cache_mb', int(cache_mb))
+    if perf: lf.set('debug.run.perf_log', str(perf))
+    if sample: lf.set('debug.profile.name', str(sample[0])).set('debug.profile.interval_us', int(sample[1]))
+    return lf
+
+
+def runtime_of(args) -> Path:
+    """The resident the case's launch file names (engine.runtime)."""
+    return Path(LaunchFile.load(args.launch).get('engine.runtime'))
+
+
 def natemu_command(args, initrd: Path, cmdline: str, serial: Path, perf: Path | None = None,
-                   cache: Path | str = 'off', cache_mb: int | None = None, sample: tuple | None = None) -> list:
-    """natemu with its persistent translation cache `cache`: 'off' (the default, as the other guest benchmarks: every boot
-    translates from nothing) or a folder, with `cache_mb` its cap in MiB (natemu's own default without); `perf`: its
-    timing log there; `sample` (NAME, US): the EL0 sampler every US us into NAME.samples and NAME.objects (`--profile`,
-    a resident built with `perf` and `profile`), as tools/bench/run.py --sample-us."""
-    return [args.natemu, '--runtime', args.runtime, '--fexc', args.fexc, '--kernel', args.kernel, '--initrd', initrd,
-            '--cmdline', cmdline, '--vcpus', str(args.vcpus), '--ram', f'{args.ram}G', '--serial', serial,
-            '--compile-cache', cache, *(['--compile-cache-mb', str(cache_mb)] if cache_mb and cache != 'off' else []),
-            *(['--perf-log', perf] if perf else []), *(w for kv in args.natemu_set for w in ('--set', kv)),
-            *(['--profile', sample[0], '--profile-us', str(sample[1])] if sample else [])]
+                   cache: Path | str | None = None, cache_mb: int | None = None, sample: tuple | None = None) -> Natemu:
+    """natemu, not yet started, from natemu_launch's file (its own files in the folder named like the console file without
+    its suffix: OUT/boot-I/launch.toml, stdout.log, stderr.log) and the case's `--natemu-set` words."""
+    return Natemu(args.natemu, natemu_launch(args, initrd, cmdline, serial, perf, cache, cache_mb, sample), Path(serial).with_suffix(''),
+                  [w for kv in args.natemu_set for w in ('--set', kv)])
 
 
 def elf_image(src: Path, dest: Path) -> dict:
@@ -156,16 +177,20 @@ class Stamper:
     def close(self): self.f.close()
 
 
-def boot_local(out: Path, i: int, cmd: list, cap: float, stamper: Stamper | None = None) -> dict:
-    """One boot on this Mac, its console in OUT/boot-I.serial (the command's --serial or -serial file:), stdout and
-    stderr beside it: the console text, the seconds it took, whether it hit `cap`, its exit status and the other VMs
-    seen while it ran (contended). `stamper`: fed the console as it arrives (a sampled boot's markers)."""
+def boot_local(out: Path, i: int, cmd: 'list | Natemu', cap: float, stamper: Stamper | None = None) -> dict:
+    """One boot on this Mac, its console in OUT/boot-I.serial (natemu's serial.output or the command's -serial file:), stdout
+    and stderr beside it (natemu's in OUT/boot-I/): the console text, the seconds it took, whether it hit `cap`, its exit
+    status and the other VMs seen while it ran (contended). `cmd`: a QEMU command line or a Natemu (started here, stopped
+    at the end). `stamper`: fed the console as it arrives (a sampled boot's markers)."""
     serial = out / f'boot-{i}.serial'
     serial.unlink(missing_ok=True)
     before = others()
     t0 = time.monotonic()
-    p = subprocess.Popen([str(c) for c in cmd], stdin=subprocess.DEVNULL, stdout=open(out / f'boot-{i}.stdout', 'wb'),
-                         stderr=open(out / f'boot-{i}.stderr', 'wb'), start_new_session=True)
+    if isinstance(cmd, Natemu): cmd.start(); p = cmd.proc; command = [str(c) for c in p.args]
+    else:
+        command = [str(c) for c in cmd]
+        p = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=open(out / f'boot-{i}.stdout', 'wb'),
+                             stderr=open(out / f'boot-{i}.stderr', 'wb'), start_new_session=True)
     seen, last, capped = set(before), 0.0, False
 
     def stamp():
@@ -178,10 +203,10 @@ def boot_local(out: Path, i: int, cmd: list, cap: float, stamper: Stamper | None
             if time.monotonic() - last >= 0.5: seen |= set(others()); last = time.monotonic()
         stamp()
     finally:
-        if p.poll() is None: stop_group(p)
+        if p.poll() is None: cmd.stop() if isinstance(cmd, Natemu) else stop_group(p)
         if stamper: stamper.close()
     return {'text': serial.read_text(errors='replace') if serial.exists() else '', 'seconds': round(time.monotonic() - t0, 2),
-            'capped': capped, 'exit': p.returncode, 'contended': sorted(seen), 'command': [str(c) for c in cmd]}
+            'capped': capped, 'exit': p.returncode, 'contended': sorted(seen), 'command': command}
 
 
 def boots_kvm(args, initrd: Path, cmdlines: list, tag: str) -> list:

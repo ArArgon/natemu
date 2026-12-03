@@ -1,6 +1,7 @@
 """tools/bench/fwboot.py: the console events of a firmware boot and the two emulators' command lines."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import argparse, sys, unittest
+import argparse, shutil, tempfile, unittest
+import tomli_w
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tools' / 'bench'))
 import fwboot
 
@@ -29,26 +30,34 @@ class Events(unittest.TestCase):
 
 
 class Commands(unittest.TestCase):
-    A = argparse.Namespace(qemu='/q', ram=2048, natemu='/n', runtime='/r', fexc='/f', natemu_set=['machine.ps2=false'])
+    LAUNCH = {'machine': {'ram': '2048M', 'transport': {'disk': 'pci'}}, 'boot': {'firmware': {'image': '/fw/OVMF.fd'}},
+              'disk': [{'id': 'root', 'path': '/placeholder'}], 'engine': {'compile_cache': 'off', 'fexc': '/f', 'runtime': '/r'}}
+
+    def args(self, **kw):
+        d = pathlib.Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, d)
+        (d / 'launch.toml').write_text(tomli_w.dumps(self.LAUNCH))
+        return argparse.Namespace(qemu='/q', ram=None, launch=str(d / 'launch.toml'), **kw)
 
     def test_qemu_boots_the_image_as_a_rom_with_only_the_serial_console(self):
-        c = fwboot.qemu_command(self.A, '/fw/OVMF.fd', '/d.raw', '/s.log', 4)
+        c = fwboot.qemu_command(self.args(), '/fw/OVMF.fd', '/d.raw', '/s.log', 4)
         self.assertEqual(c[c.index('-bios') + 1], '/fw/OVMF.fd')
         self.assertEqual(c[c.index('-smp') + 1], '4')
+        self.assertEqual(c[c.index('-m') + 1], '2048')
         self.assertEqual(c[c.index('-serial') + 1], 'file:/s.log')
         self.assertIn('-nodefaults', c); self.assertNotIn('-kernel', c); self.assertNotIn('-debugcon', c)
 
-    def test_natemu_boots_firmware_with_a_pci_disk_and_no_debug_console(self):
-        c = fwboot.natemu_command(self.A, '/fw/OVMF.fd', '/d.raw', '/s.log', 1, None)
-        self.assertEqual(c[c.index('--firmware') + 1], '/fw/OVMF.fd')
-        self.assertEqual(c[c.index('--virtio-transport') + 1], 'pci')
-        self.assertEqual(c[c.index('--compile-cache') + 1], 'off')
-        self.assertEqual(c[c.index('--set') + 1], 'machine.ps2=false')
-        self.assertNotIn('--kernel', c); self.assertFalse([w for w in c if 'debugcon' in w])
+    def test_natemu_boots_the_launch_files_firmware_with_a_pci_disk_and_no_debug_console(self):
+        lf = fwboot.natemu_launch(self.args(), '/fw/OVMF.fd', '/d.raw', '/s.log', 1, None)
+        self.assertEqual(lf.get('boot.firmware.image'), '/fw/OVMF.fd')
+        self.assertEqual(lf.get('machine.transport.disk'), 'pci')
+        self.assertEqual(lf.get('disk.root.path'), '/d.raw'); self.assertEqual(lf.get('serial.output'), '/s.log')
+        self.assertEqual(lf.get('machine.vcpus'), 1); self.assertEqual(lf.get('machine.ram'), '2048M')
+        self.assertEqual(lf.get('engine.compile_cache'), 'off')
+        self.assertIsNone(lf.get('boot.kernel.image')); self.assertIsNone(lf.get('debug.io.debugcon'))
 
-    def test_a_warm_boot_names_its_cache_directory(self):
-        c = fwboot.natemu_command(self.A, '/fw', '/d', '/s', 4, '/cache')
-        self.assertEqual(c[c.index('--compile-cache') + 1], '/cache')
+    def test_a_warm_boot_names_its_cache_directory_and_a_debug_boot_its_console_file(self):
+        lf = fwboot.natemu_launch(self.args(), '/fw', '/d', '/s', 4, '/cache', '/dbg')
+        self.assertEqual(lf.get('engine.compile_cache'), '/cache'); self.assertEqual(lf.get('debug.io.debugcon'), '/dbg')
 
 
 if __name__ == '__main__':

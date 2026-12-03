@@ -3,7 +3,7 @@
 (tools/bench/run.py) of the resident built with its `perf` and `profile` features, sampling off and on (`--sample-us N`),
 alternating (off then on in odd rounds, on then off in even ones), each configuration once per round, on this machine.
 
-    python3 tests/bench/run_sampler_cost.py --out DIR --kernel BZIMAGE --initrd CPIO --fexc FEXC --natemu STUB --runtime RT
+    python3 tests/bench/run_sampler_cost.py --out DIR --kernel BZIMAGE --initrd CPIO --launch LAUNCH --natemu STUB
         [--sample-us 250] [--rounds 3] [--configs build:1,hackbench:1,build:4] [--no-objects]
 
 Both modes write the timing log (--perf-log), so they differ only in sampling. Per configuration and per run of the boot
@@ -29,8 +29,8 @@ SHARE_POINTS = 2.0
 def boot(a, d, bench, vcpus, sample):
     """One run.py boot into folder d: (exit status, its bench.jsonl record or None)."""
     cmd = [sys.executable, str(ROOT / 'tools/bench/run.py'), '--out', str(d), '--name', bench, '--emu', 'natemu', '--vcpus', str(vcpus),
-           '--bench', bench, '--kernel', a.kernel, '--initrd', a.initrd, '--fexc', a.fexc, '--natemu', a.natemu, '--runtime', a.runtime,
-           '--compile-cache', 'off', '--perf-log', *(['--sample-us', str(a.sample_us)] if sample else []),
+           '--bench', bench, '--kernel', a.kernel, '--initrd', a.initrd, '--launch', a.launch, '--natemu', a.natemu,
+           '--perf-log', *(['--sample-us', str(a.sample_us)] if sample else []),
            *(['--sample-no-objects'] if sample and a.no_objects else []),
            *(w for kv in a.natemu_set for w in ('--natemu-set', kv))]
     print(' '.join(cmd), flush=True)
@@ -99,7 +99,7 @@ def summary(res):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
-    for n in ('--out', '--kernel', '--initrd', '--fexc', '--natemu', '--runtime'): ap.add_argument(n, required=True)
+    for n in ('--out', '--kernel', '--initrd', '--launch', '--natemu'): ap.add_argument(n, required=True)
     ap.add_argument('--sample-us', type=int, default=250)
     ap.add_argument('--rounds', type=int, default=3)
     ap.add_argument('--configs', default='build:1,hackbench:1,build:4')
