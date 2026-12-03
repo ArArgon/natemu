@@ -99,18 +99,18 @@ pub struct Config {
     pub consoles: Vec<Console>,
     pub check_reuse: bool,
     pub pool: bool,
-    /// Test only: the PCI test function (`natemu::linux::Boot::pci_testdev`).
+    /// Test only: the PCI test function (`natemu::debug::Io::pci_testdev`).
     pub pci_testdev: bool,
-    /// Test only: the mapped-memory test function (`natemu::linux::Boot::mapped_testdev`).
+    /// Test only: the mapped-memory test function (`natemu::debug::Io::mapped_testdev`).
     pub mapped_testdev: bool,
     pub page_currency: u64,
     pub writable_on_read: bool,
-    /// Fault-around plan chunk 2: `natemu::linux::Boot::fault_around` (the window in pages; 16 by default, 0 off).
+    /// Fault-around plan chunk 2: `natemu::debug::Memory::fault_around` (the window in pages; 16 by default, 0 off).
     pub fault_around: u64,
-    /// Gather plan: `natemu::linux::Boot::inline_gather` (the AVX2 gathers inside generated code; on by default).
+    /// Gather plan: `natemu::debug::Translation::inline_gather` (the AVX2 gathers inside generated code; on by default).
     pub inline_gather: bool,
     pub perf_log: Option<PathBuf>,
-    /// Debugging aid: the debug console at port 402H, written to this file (`natemu::linux::Boot::debugcon`).
+    /// Debugging aid: the debug console at port 402H, written to this file (`natemu::debug::Io::debugcon`).
     pub debugcon: Option<PathBuf>,
     /// SIGINFO (Ctrl-T) prints every vCPU's state and the run goes on (`natemu::execution::inspect_on_signal`).
     pub inspect: bool,
@@ -1367,6 +1367,21 @@ pub fn load(cli: &Cli) -> Res<Config> {
     Ok(cfg)
 }
 
+/// The library's debug settings ([`natemu::debug::Settings`]) from the configuration's debug values (`Boot::prepare` lays
+/// the old variables over them, as `execution::run` did).
+pub fn debug_settings(cfg: &Config) -> Res<natemu::debug::Settings> {
+    let mut d = natemu::debug::Settings::default();
+    d.translation.check_reuse = cfg.check_reuse;
+    d.translation.page_currency = natemu::debug::PageCurrency::from_word(cfg.page_currency)
+        .ok_or_else(|| format!("debug.page_currency: {}", cfg.page_currency))?;
+    d.translation.inline_gather = cfg.inline_gather;
+    d.memory.writable_on_read = cfg.writable_on_read;
+    d.memory.fault_around = natemu::debug::FaultAround(cfg.fault_around);
+    d.pool.enabled = cfg.pool;
+    (d.io.pci_testdev, d.io.mapped_testdev, d.io.debugcon) = (cfg.pci_testdev, cfg.mapped_testdev, cfg.debugcon.clone());
+    Ok(d)
+}
+
 /// The library's launch description from the final configuration (the input files already read; nothing is opened here).
 pub fn to_boot(
     cfg: &Config,
@@ -1384,10 +1399,6 @@ pub fn to_boot(
         .speculation_barriers
         .unwrap_or_else(natemu::linux::Boot::speculation_barriers_by_default);
     boot.accurate_fp = cfg.fp;
-    boot.page_currency = cfg.page_currency;
-    boot.writable_on_read = cfg.writable_on_read;
-    boot.fault_around = cfg.fault_around;
-    boot.inline_gather = cfg.inline_gather;
     boot.rng = !cfg.rngs.is_empty();
     boot.disks = cfg
         .disks
@@ -1412,12 +1423,8 @@ pub fn to_boot(
             transport: cfg.transports.console,
         })
         .collect();
-    boot.pool = cfg.pool;
-    boot.pci_testdev = cfg.pci_testdev;
-    boot.debugcon = cfg.debugcon.clone();
-    boot.mapped_testdev = cfg.mapped_testdev;
+    boot.debug = std::sync::Arc::new(debug_settings(cfg)?);
     boot.display = cfg.display_on.then_some(cfg.display);
-    boot.check_reuse = cfg.check_reuse;
     boot.profile = cfg.profile.as_ref().map(|name| natemu::sampler::Options {
         name: name.clone(),
         interval_us: cfg.profile_us.unwrap_or(natemu::sampler::Options::INTERVAL_US),

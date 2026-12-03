@@ -1078,7 +1078,7 @@ mod tests {
     }
 
     /// `--check-reuse` and `NATEMU_CHECK_REUSE` (a flag wins, a switch's variable takes 1/0, true/false, on/off) reach
-    /// `Boot::check_reuse`'s switch; off by default.
+    /// `Boot::debug` `translation.check_reuse`'s switch; off by default.
     #[test]
     fn check_reuse_option() {
         let _env = CLI_ENV.lock().unwrap();

@@ -4917,13 +4917,16 @@ impl Compiler {
     }
     /// The compiler of the vCPU `cpu`, after the resident's setup (`enter`, which ran the startup probe: [`crate::probe`]):
     /// takes the supported features from the vCPU's registers, less `debug.translation.hide_features` (test only: the
-    /// fallback gate, plan section 2.2a). `debug` are the VM's debug settings ([`Backing::debug`]).
+    /// fallback gate, plan section 2.2a). `debug` are the VM's debug settings ([`Backing::debug`]): the reuse check, the page
+    /// record and the inline lowerings start from them (a driver may set them after).
     pub fn new(fexc: &Path, cpu: &Vcpu, max_instructions: Option<u32>, debug: Arc<crate::debug::Settings>) -> Result<Self> {
         // The hidden features are applied inside the probe, so its line and this set agree ([`crate::probe::Probe`]).
         let supported = crate::probe::Probe::read(cpu, debug.translation.hidden()?)?.supported();
         let mut compiler = Self::with_features(fexc, supported, max_instructions);
         compiler.inline_gather = debug.translation.inline_gather;
         compiler.inline_string = debug.translation.inline_string;
+        compiler.check_reuse = debug.translation.check_reuse;
+        compiler.page_currency = debug.translation.page_currency.word();
         compiler.debug = debug;
         Ok(compiler)
     }

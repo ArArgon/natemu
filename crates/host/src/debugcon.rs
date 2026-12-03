@@ -1,6 +1,6 @@
 //! The debug console (OVMF plan P1): QEMU's `isa-debugcon` at port 402H, where OVMF's DEBUG builds write their log
 //! (`OvmfPkg/Library/PlatformDebugLibIoPort`: a read answering E9H says the port is there, then one byte per OUT).
-//! A debugging aid, off by default ([`crate::linux::Boot::debugcon`], `debug.debugcon = "PATH"`), in any boot kind: every
+//! A debugging aid, off by default (`debug.io.debugcon` in [`crate::linux::Boot::debug`], `debug.debugcon = "PATH"`), in any boot kind: every
 //! byte is a port exit and one unbuffered write to the file, so the log is whole when a run stops anywhere; never on in
 //! a benchmark.
 use crate::devices::{Device, Devices};

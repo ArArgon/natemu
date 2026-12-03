@@ -149,9 +149,9 @@ struct Wanted {
     net: Option<Transport>,
     /// Each console's id (for messages) and transport.
     consoles: Vec<(String, Transport)>,
-    /// The test function ([`Boot::pci_testdev`]).
+    /// The test function (`debug.io.pci_testdev`, [`Boot::debug`]).
     testdev: bool,
-    /// The mapped-memory test function ([`Boot::mapped_testdev`]).
+    /// The mapped-memory test function (`debug.io.mapped_testdev`, [`Boot::debug`]).
     mapped_testdev: bool,
     /// The display ([`Boot::display`]).
     display: bool,
@@ -521,16 +521,13 @@ pub struct Boot {
     pub stop_at: Option<u64>,
     /// The persistent compile cache (default off; [`compile_cache::Config::new`] opts in).
     pub compile_cache: compile_cache::Config,
-    /// Debug: every answer used at another RIP than its own is compiled there too and must equal it (`Compiler::check_reuse`).
-    pub check_reuse: bool,
-    /// Page-currency plan chunk 1: `Compiler::page_currency` (default on; `--page-currency` / `NATEMU_PAGE_CURRENCY`).
-    pub page_currency: u64,
-    /// Fault-around plan chunk 1: `Compiler::writable_on_read` (default on; `--writable-on-read` / `NATEMU_WRITABLE_ON_READ`).
-    pub writable_on_read: bool,
-    /// Fault-around plan chunk 2: `Compiler::fault_around` (default 16 pages; `--fault-around` / `NATEMU_FAULT_AROUND`).
-    pub fault_around: u64,
-    /// Gather plan: `Compiler::inline_gather` (default on; the CLI's `[debug] inline_gather` or `--set debug.inline_gather`; `NATEMU_INLINE_GATHER` overrides it in `execution::run`).
-    pub inline_gather: bool,
+    /// The VM's debug settings ([`crate::debug`]; default [`crate::debug::Settings::default`], the old variables unset): the
+    /// reuse check, the page record, demand reads and fault-around, inline gathers, the template pool
+    /// (`debug.pool.enabled`, on by default: the gate passed, November 14: configure -3.3%, make -1.8% wall), the test
+    /// functions, the debug console and the exit counters among them. The `natemu` CLI and the test driver fill them;
+    /// [`Boot::prepare`] lays the old `NATEMU_*` variables over them (`Settings::with_legacy_env`, until the clean-up's
+    /// contract step).
+    pub debug: Arc<crate::debug::Settings>,
     /// Debug: admission's code-shape check on every object (`Compiler::shape`; the test driver's `boot-linux --code-shape`).
     pub code_shape: bool,
     /// PCID plan P1 (owner, November 5): turn on the resident's page-walk speculation barriers. Off in a `Boot` made by
@@ -554,11 +551,6 @@ pub struct Boot {
     pub net_options: crate::virtio::SlirpOptions,
     /// The virtio consoles (each with its own transport; `transports.console` is not read here).
     pub consoles: Vec<ConsoleSpec>,
-    /// The shared template pool (cross-vCPU reuse plan): back a read-only span of about 274 MiB of address space before guest
-    /// RAM (pages are backed as touched), map it into every vCPU, publish admitted templates into it and let each resident look
-    /// in it before asking the host. On by default (the gate passed, November 14: configure -3.3%, make -1.8% wall);
-    /// `--pool=false` / `NATEMU_POOL=0` turn it off.
-    pub pool: bool,
     /// Per device, virtio-MMIO (default) or virtio-PCI.
     pub transports: Transports,
     /// X4: the MADT's multiprocessor wakeup mailbox, on which every AP waits (default on). Off (boot-interpreter plan
@@ -574,9 +566,6 @@ pub struct Boot {
     /// ([`crate::debug_exit`]): a write ends the run with `Stop::Power(pm::DEBUG_EXIT)`, the value in
     /// [`Prepared::debug_exit`]. Default off.
     pub debug_exit: bool,
-    /// Debugging aid (`debug.debugcon`, OVMF plan P1): the debug console at port 402H ([`crate::debugcon`]), its bytes
-    /// written to this file as the guest sends them (OVMF's DEBUG builds log there). Any boot kind. Default none.
-    pub debugcon: Option<PathBuf>,
     /// This launch starts a machine again in the same process after its guest reset it (the `natemu` CLI's
     /// `machine.on_reset = "restart"`): the debug console's file is appended to, not emptied, so it holds every start's
     /// output (a console's output file is always appended to). Default off.
@@ -596,14 +585,6 @@ pub struct Boot {
     /// host input handle is [`Prepared::ps2`]. Without it port 64H is `pm`'s reset-only register. Default
     /// off (the `natemu` CLI turns it on, `machine.ps2`).
     pub ps2: bool,
-    /// Test only (`[debug] pci_testdev`): the PCI test function ([`crate::pci::testdev`], QEMU's `pci-testdev`) as functions
-    /// 0 and 1 of the lowest free PCI slot, with the I/O window it needs; it installs the bus even when every virtio device
-    /// is on MMIO. Default off.
-    pub pci_testdev: bool,
-    /// Test only (`[debug] mapped_testdev`): the mapped-memory test function ([`crate::pci::mapped_testdev`]: BAR0 2 MiB
-    /// of mapped device memory, BAR2 its control page) as function 0 of the lowest PCI slot still free; it installs the bus
-    /// even when every virtio device is on MMIO. Default off.
-    pub mapped_testdev: bool,
     /// The display (`[display] device = "bochs"`, [`crate::display`]): QEMU's `bochs-display` as function 0 of the lowest
     /// PCI slot still free (after the test functions), no INTx line; BAR0 its framebuffer of `vram_mib` MiB of mapped
     /// device memory, the EDID's preferred mode `width` x `height` ([`crate::display::Spec::check`] refuses others). It
@@ -650,11 +631,7 @@ impl Boot {
             max_block: None,
             stop_at: None,
             compile_cache: compile_cache::Config::OFF,
-            check_reuse: false,
-            page_currency: exec::cache::PAGES_ON,
-            writable_on_read: true,
-            fault_around: natemu_abi::fault_around::DEFAULT_WINDOW,
-            inline_gather: true,
+            debug: Arc::default(),
             code_shape: false,
             speculation_barriers: false,
             accurate_fp: false,
@@ -664,17 +641,13 @@ impl Boot {
             net: false,
             net_options: crate::virtio::SlirpOptions::default(),
             consoles: Vec::new(),
-            pool: true,
             transports: Transports::all(Transport::Mmio),
             mailbox: true,
             debug_exit: false,
-            debugcon: None,
             restarted: false,
             pvpanic: false,
             smbios: false,
             ps2: false,
-            pci_testdev: false,
-            mapped_testdev: false,
             display: None,
             profile: None,
             firmware: None,
@@ -693,8 +666,8 @@ impl Boot {
                 .iter()
                 .map(|c| (c.id.clone(), c.transport))
                 .collect(),
-            testdev: self.pci_testdev,
-            mapped_testdev: self.mapped_testdev,
+            testdev: self.debug.io.pci_testdev,
+            mapped_testdev: self.debug.io.mapped_testdev,
             display: self.display.is_some(),
             chipset: self.firmware.is_some().then_some(crate::pci::chipset::SLOT),
         })
@@ -743,19 +716,11 @@ impl Boot {
         Ok(())
     }
 
-    /// The VM's debug settings ([`crate::debug`]) from this launch's debug fields, the old variables laid over them
-    /// ([`crate::debug::Settings::with_legacy_env`]: they won over the launch's values before, so they still do).
+    /// The VM's debug settings: [`Boot::debug`] with the old variables the library read laid over them
+    /// ([`crate::debug::Settings::with_legacy_env`]: `execution::run` let them win over every driver's values before, so they
+    /// still do; transitional, until the clean-up's contract step).
     fn debug_settings(&self) -> Result<Arc<crate::debug::Settings>> {
-        let mut d = crate::debug::Settings::default();
-        d.translation.check_reuse = self.check_reuse;
-        d.translation.page_currency = crate::debug::PageCurrency::from_word(self.page_currency)
-            .ok_or_else(|| format!("page currency {}: not a page-currency mode", self.page_currency))?;
-        d.translation.inline_gather = self.inline_gather;
-        d.memory.writable_on_read = self.writable_on_read;
-        d.memory.fault_around = crate::debug::FaultAround(self.fault_around);
-        d.pool.enabled = self.pool;
-        (d.io.pci_testdev, d.io.mapped_testdev, d.io.debugcon) = (self.pci_testdev, self.mapped_testdev, self.debugcon.clone());
-        Ok(Arc::new(d.with_legacy_env()?))
+        Ok(Arc::new((*self.debug).clone().with_legacy_env()?))
     }
 
     /// Loads everything into a new backing and builds the devices; nothing runs yet.
@@ -772,7 +737,7 @@ impl Boot {
             self.code_bytes,
             self.vcpus,
             self.ram as usize,
-            self.pool,
+            self.debug.pool.enabled,
             &[],
             self.shadow_pool_pages,
             self.shared_code_mib,
@@ -870,7 +835,7 @@ impl Boot {
             self.code_bytes,
             self.vcpus,
             self.ram as usize,
-            self.pool,
+            self.debug.pool.enabled,
             &firmware.image,
             self.shadow_pool_pages,
             self.shared_code_mib,
@@ -938,7 +903,7 @@ impl Boot {
         } else {
             None
         };
-        if let Some(path) = &self.debugcon {
+        if let Some(path) = &self.debug.io.debugcon {
             crate::debugcon::install(&mut devices, path, self.restarted)?;
         }
         let sampler = sampler(&self.profile, self.vcpus, &backing, &mut devices)?;
@@ -1075,12 +1040,10 @@ impl Boot {
             launch: crate::probe::Launch {
                 speculation_barriers: self.speculation_barriers,
                 accurate_fp: self.accurate_fp,
-                pool: self.pool,
+                pool: self.debug.pool.enabled,
                 compile_cache: self.compile_cache.dir.clone().map(|d| (d, self.compile_cache.cap)),
             },
             compile_cache: self.compile_cache,
-            check_reuse: self.check_reuse,
-            page_currency: self.page_currency,
             code_shape: self.code_shape,
             accurate_fp: self.accurate_fp,
             ran: AtomicBool::new(false),
@@ -1147,8 +1110,6 @@ pub struct Prepared {
     compile_cache: compile_cache::Config,
     /// The options the startup lines report.
     launch: crate::probe::Launch,
-    check_reuse: bool,
-    page_currency: u64,
     code_shape: bool,
     accurate_fp: bool,
     /// [`Prepared::run`] has started: the backing is used.
@@ -1385,8 +1346,6 @@ impl Prepared {
             compiler.vcpu = v as u8;
             compiler.pool = backing.pool.clone();
             compiler.share_for_backing(&answers, &backing);
-            compiler.check_reuse = self.check_reuse;
-            compiler.page_currency = self.page_currency;
             compiler.shape = self.code_shape;
             compiler.accurate_fp = self.accurate_fp;
             compiler.report = true; // M2 task D: stop reports and the host-side progress check
@@ -1575,9 +1534,9 @@ impl Prepared {
                 "natemu: the resident was built with its `perf` feature but the performance log is off (NATEMU_PERF_LOG): its accounting slows every resident entry"
             );
         }
-        // AFP accurate plan chunk 6: `NATEMU_FP_TRAP_COUNTS=1` reports each vCPU's trapped-FP counts on stderr after the run, for `tools/bench/run.py`
-        // (`fp_hist`: cause * 8 + class, see `cache::Control`).
-        if std::env::var_os("NATEMU_FP_TRAP_COUNTS").is_some() {
+        // AFP accurate plan chunk 6: `debug.run.counters` (the old `NATEMU_FP_TRAP_COUNTS=1`) reports each vCPU's trapped-FP
+        // counts on stderr after the run, for `tools/bench/run.py` (`fp_hist`: cause * 8 + class, see `cache::Control`).
+        if backing.debug.run.counters {
             for v in 0..vcpus {
                 let c: exec::cache::Control = backing.vcpu(v).read_record(exec::cache::LOOKUP_OFFSET + exec::cache::CONTROL);
                 eprintln!("natemu-fp-traps vcpu {v} traps {} steps {} hist {:?}", c.fp_traps, c.fp_steps, c.fp_hist);
@@ -2032,6 +1991,26 @@ mod tests {
     }
 
     /// The test function with every virtio device on MMIO: the bus at slot 1 (functions 0 and 1), the memory window and
+    /// `Boot.debug` replaces the separate debug fields: a new launch's settings are what those fields' defaults were (and
+    /// the library's defaults, no variable read).
+    #[test]
+    fn boot_debug_defaults_match_the_old_fields() {
+        let boot = Boot::new("runtime", "fexc", Vec::new());
+        let d = &*boot.debug;
+        assert_eq!(d, &crate::debug::Settings::default());
+        // check_reuse false, page_currency PAGES_ON, writable_on_read true, fault_around DEFAULT_WINDOW, inline_gather true,
+        // pool true, pci_testdev and mapped_testdev false, debugcon none; NATEMU_FP_TRAP_COUNTS unset.
+        assert!(!d.translation.check_reuse);
+        assert_eq!(d.translation.page_currency.word(), exec::cache::PAGES_ON);
+        assert!(d.memory.writable_on_read);
+        assert_eq!(d.memory.fault_around.word(), natemu_abi::fault_around::DEFAULT_WINDOW);
+        assert!(d.translation.inline_gather && d.pool.enabled);
+        assert!(!d.io.pci_testdev && !d.io.mapped_testdev && d.io.debugcon.is_none());
+        assert!(!d.run.counters);
+        // The typed fields that stay.
+        assert_eq!((boot.watchdog, boot.profile.is_none()), (Duration::from_secs(60), true));
+    }
+
     /// the I/O window registered; without it neither.
     #[test]
     fn the_test_function_installs_the_bus_and_the_io_window() {
@@ -2045,7 +2024,8 @@ mod tests {
         for testdev in [true, false] {
             let mut boot = Boot::new(&resident, "fexc", boot::tests::image(0x1000));
             (boot.ram, boot.code_bytes) = (64 << 20, exec::cache::MAX_BLOCK_BYTES);
-            (boot.rng, boot.pci_testdev, boot.strict_unassigned) = (true, testdev, true);
+            (boot.rng, boot.strict_unassigned) = (true, true);
+            Arc::make_mut(&mut boot.debug).io.pci_testdev = testdev;
             let prepared = boot.prepare().unwrap();
             let d = prepared.devices();
             assert_eq!(d.find(crate::pci::platform::Window::KERNEL.start().into()).is_some(), testdev);
@@ -2106,7 +2086,9 @@ mod tests {
         for on in [true, false] {
             let mut boot = Boot::new(&resident, "fexc", boot::tests::image(0x1000));
             (boot.ram, boot.code_bytes) = (64 << 20, exec::cache::MAX_BLOCK_BYTES);
-            (boot.rng, boot.pci_testdev, boot.mapped_testdev) = (true, true, on);
+            boot.rng = true;
+            let io = &mut Arc::make_mut(&mut boot.debug).io;
+            (io.pci_testdev, io.mapped_testdev) = (true, on);
             let prepared = boot.prepare().unwrap();
             assert_eq!(prepared.mapped.iter().map(|m| m.len()).collect::<Vec<_>>(), if on { vec![2 << 20] } else { vec![] });
             assert_eq!(prepared.mapped_report().is_some(), on);
@@ -2118,7 +2100,8 @@ mod tests {
             assert_eq!(d.port(0, 0xcfc, 4, None), Ok(if on { 0x0100_1b36 } else { 0xffff_ffff }));
         }
         let mut boot = Boot::new(&resident, "fexc", boot::tests::image(0x1000));
-        (boot.ram, boot.code_bytes, boot.mapped_testdev) = (64 << 20, exec::cache::MAX_BLOCK_BYTES, true);
+        (boot.ram, boot.code_bytes) = (64 << 20, exec::cache::MAX_BLOCK_BYTES);
+        Arc::make_mut(&mut boot.debug).io.mapped_testdev = true;
         let prepared = boot.prepare().unwrap();
         assert!(prepared.devices().find(crate::pci::platform::Window::KERNEL.start().into()).is_some(), "the bus with every virtio device on MMIO");
         std::fs::remove_file(&resident).unwrap();
@@ -2154,7 +2137,8 @@ mod tests {
                 backend: ConsoleBackend::Output(dir.join("console0.out")),
                 transport: other,
             }];
-            (boot.pci_testdev, boot.mapped_testdev) = (all_pci, all_pci);
+            let io = &mut Arc::make_mut(&mut boot.debug).io;
+            (io.pci_testdev, io.mapped_testdev) = (all_pci, all_pci);
             boot.display = Some(crate::display::Spec { vram_mib: 8, ..Default::default() });
             let prepared = boot.prepare().unwrap();
             let d = prepared.devices();

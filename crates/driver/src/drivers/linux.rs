@@ -45,7 +45,7 @@
 //! information structure). `--debug-exit` (test only) adds QEMU's isa-debug-exit device at ports F4H-F7H: a write of V
 //! ends the run with the stop `debug_exit` and the result's `debug_exit` [V, (V << 1) | 1] (QEMU's exit status).
 //! `--transport pci` puts the virtio devices (`--rng`) on PCI instead of MMIO (`Boot::transports`); `--pci-testdev`
-//! (test only) adds the PCI test function (`Boot::pci_testdev`: two functions at the lowest free slot, the root bridge's
+//! (test only) adds the PCI test function (`Boot::debug` `io.pci_testdev`: two functions at the lowest free slot, the root bridge's
 //! I/O window). With `--load-only` both shape the tables and the memory map as a run's (`Boot::tables`).
 //!
 //! Platform devices (platform-devices plan; all off by default, so a run without the flags is today's machine):
@@ -322,7 +322,10 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
             rsdp,
             rng,
             transports: Transports::all(transport),
-            pci_testdev,
+            debug: std::sync::Arc::new(natemu::debug::Settings {
+                io: natemu::debug::Io { pci_testdev, ..Default::default() },
+                ..Default::default()
+            }),
             mailbox: !no_mailbox,
             pvpanic,
             ps2,
@@ -352,6 +355,15 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
         return Ok(());
     }
 
+    // The VM's debug settings: this command's own (`natemu::debug`; `Boot::prepare` lays the old variables over them).
+    let debug = {
+        let mut d = natemu::debug::Settings::default();
+        d.translation.check_reuse = check_reuse;
+        d.translation.page_currency = natemu::debug::PageCurrency::from_word(page_currency).ok_or("--page-currency")?;
+        d.pool.enabled = pool;
+        d.io.pci_testdev = pci_testdev;
+        d
+    };
     let mut boot = natemu::linux::Boot {
         initrd,
         cmdline,
@@ -371,20 +383,17 @@ pub(crate) fn run(resident: &str, args: Args) -> Result<()> {
             compile_cache_mb,
             ram,
         )?,
-        check_reuse,
         code_shape,
-        page_currency,
         speculation_barriers,
         accurate_fp: fp,
         rng,
-        pool,
         mailbox: !no_mailbox,
         debug_exit,
         pvpanic,
         smbios,
         ps2,
         transports: Transports::all(transport),
-        pci_testdev,
+        debug: std::sync::Arc::new(debug),
         ..if firmware {
             natemu::linux::Boot {
                 firmware: Some(natemu::boot::firmware::Firmware {

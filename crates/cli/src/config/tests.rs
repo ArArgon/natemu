@@ -89,8 +89,8 @@ fn fields(
         cache: (b.compile_cache.dir.clone(), b.compile_cache.cap),
         speculation_barriers: b.speculation_barriers,
         accurate_fp: b.accurate_fp,
-        page_currency: b.page_currency,
-        writable_on_read: b.writable_on_read,
+        page_currency: b.debug.translation.page_currency.word(),
+        writable_on_read: b.debug.memory.writable_on_read,
         rng: b.rng,
         disks: b.disks.clone(),
         net: b.net,
@@ -107,8 +107,8 @@ fn fields(
             })
             .collect(),
         host_loopback: b.net_options.host_loopback,
-        pool: b.pool,
-        check_reuse: b.check_reuse,
+        pool: b.debug.pool.enabled,
+        check_reuse: b.debug.translation.check_reuse,
         transports: b.transports,
         perf_log,
         serial,
@@ -132,8 +132,9 @@ fn legacy(cli: &Cli) -> Fields {
     // Not given: the host's default since December 2 (on with FEAT_SB and FEAT_CSV3), not the old `false`.
     boot.speculation_barriers = cli.speculation_barriers || natemu::linux::Boot::speculation_barriers_by_default();
     boot.accurate_fp = cli.fp;
-    boot.page_currency = cli.page_currency;
-    boot.writable_on_read = cli.writable_on_read;
+    let debug = std::sync::Arc::make_mut(&mut boot.debug);
+    debug.translation.page_currency = natemu::debug::PageCurrency::from_word(cli.page_currency).unwrap();
+    debug.memory.writable_on_read = cli.writable_on_read;
     boot.rng = cli.rng;
     boot.disks = cli
         .disk
@@ -149,8 +150,9 @@ fn legacy(cli: &Cli) -> Fields {
         .collect();
     boot.net = cli.net;
     boot.net_options = net_options;
-    boot.pool = cli.pool;
-    boot.check_reuse = cli.check_reuse;
+    let debug = std::sync::Arc::make_mut(&mut boot.debug);
+    debug.pool.enabled = cli.pool;
+    debug.translation.check_reuse = cli.check_reuse;
     boot.transports = cli.virtio_transport.transports;
     boot.initrd = cli.initrd.as_ref().map(|_| vec![8]);
     boot.cmdline = cli.cmdline.clone().unwrap_or_default();
@@ -1012,11 +1014,11 @@ fn debug_pci_testdev_is_off_by_default_and_reaches_the_boot() {
     let boot = |c: &Config| to_boot(c, "RT".into(), vec![7], None).unwrap();
     let (_, c) = load_file(MIN, &[]);
     let c = c.unwrap();
-    assert!(!c.pci_testdev && !boot(&c).pci_testdev);
+    assert!(!c.pci_testdev && !boot(&c).debug.io.pci_testdev);
     assert!(!load_old(&[]).unwrap().pci_testdev);
     let (_, c) = load_file(&format!("{MIN}[debug]\npool = false\npci_testdev = true\n"), &[]);
     let c = c.unwrap();
-    assert!(c.pci_testdev && !c.pool && boot(&c).pci_testdev);
+    assert!(c.pci_testdev && !c.pool && boot(&c).debug.io.pci_testdev);
     let (_, c) = load_file(&format!("{MIN}[debug]\npci_testdev = true\n"), &["--set", "debug.pci_testdev=off"]);
     assert!(!c.unwrap().pci_testdev, "--set overrides the file");
     assert!(load_old(&["--set", "debug.pci_testdev=on"]).unwrap().pci_testdev);
@@ -1032,10 +1034,10 @@ fn debug_mapped_testdev_is_off_by_default_and_reaches_the_boot() {
     let boot = |c: &Config| to_boot(c, "RT".into(), vec![7], None).unwrap();
     let (_, c) = load_file(MIN, &[]);
     let c = c.unwrap();
-    assert!(!c.mapped_testdev && !boot(&c).mapped_testdev);
+    assert!(!c.mapped_testdev && !boot(&c).debug.io.mapped_testdev);
     let (_, c) = load_file(&format!("{MIN}[debug]\nmapped_testdev = true\n"), &[]);
     let c = c.unwrap();
-    assert!(c.mapped_testdev && !c.pci_testdev && boot(&c).mapped_testdev);
+    assert!(c.mapped_testdev && !c.pci_testdev && boot(&c).debug.io.mapped_testdev);
     let (_, c) = load_file(&format!("{MIN}[debug]\nmapped_testdev = true\n"), &["--set", "debug.mapped_testdev=off"]);
     assert!(!c.unwrap().mapped_testdev, "--set overrides the file");
     assert!(load_old(&["--set", "debug.mapped_testdev=on"]).unwrap().mapped_testdev);
