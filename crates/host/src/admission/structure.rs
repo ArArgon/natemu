@@ -2234,8 +2234,7 @@ impl<'a> Verifier<'a> {
                 });
             if let Some((words, _, value)) = mv {
                 let a = value.wrapping_add(addr.imm as u64);
-                // (A split lock is not refused here: its atomic faults at run time and the resident stops `unsupported_atomic`,
-                // the typed stop of the declared refusal, as for a computed address; X1c.)
+                // (A split lock is not refused here either: admission leaves it to run time.)
                 let crosses =
                     store && size > 1 && (a ^ a.wrapping_add(size as u64 - 1)) & 0x1000 != 0;
                 // With a `b stub`, nothing may enter between the move and the access, not even from before the `b`.
@@ -4998,7 +4997,7 @@ mod tests {
         validated(XCHG, 0x4, 0x5280_00a4, SWPAL_W4_X6, None);
         validated(XCHG, 0xc, 0xd503_3dbf, 0xd503_3fdf, None); // isb
         // A guest-RIP swap whose operand crosses 16 bytes (`xchg [rip+0x18], eax` at 0x100000: 0x10001e) is admitted: the
-        // resident's typed stop `unsupported_atomic` refuses it at run time (X1c).
+        // resident emulates it at run time under the VM's split lock (no stop).
         admit(fixture!("xchg-rip-crossing")).expect("split lock refused at admission");
     }
 
@@ -5196,7 +5195,7 @@ mod tests {
         for (i, &f) in FIXTURES.iter().enumerate() {
             admit_with(f, false).unwrap_or_else(|e| panic!("fixture {i}: {e}"));
         }
-        assert!(admit_with(fixture!("xchg-rip-crossing"), false).is_ok()); // a split lock: the resident's halt at run time
+        assert!(admit_with(fixture!("xchg-rip-crossing"), false).is_ok()); // a split lock: the resident emulates it at run time
     }
     /// M2 checkpoint C, with `FEXC` set: the sweep of 32-bit memory forms through a limited FS or GS. Every opcode of the
     /// legacy maps (one byte, 0f, 0f 38, 0f 3a, each plain and with 66, f3, f2 and LOCK), of x87 and of the VEX maps, with

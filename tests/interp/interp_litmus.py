@@ -43,7 +43,7 @@ MASK = {'A': 1, 'B': 2047}               # random delay, spins of `dec ecx; jns`
                                          # a sixth of B's draws land between them)
 SEED = {'A': 0x9E3779B9, 'B': 0x7F4A7C15}
 MIN_OVERLAP = 0.005                      # the share of iterations that must show an overlap outcome
-WATCHDOG_MS = 120_000                    # neither vCPU exits to the host while it loops (the driver's default is 10 s)
+WATCHDOG_S = 120                        # neither vCPU exits to the host while it loops (the driver's default is 10 s)
 
 # (pattern, the model's profile, A's participant)
 CELLS = (('mp-a-writes', 'mp', 0), ('mp-a-reads', 'mp', 1), ('sb', 'sb', 0), ('lb', 'lb', 0))
@@ -197,7 +197,7 @@ def run_cells(run, work: pathlib.Path, k: int, runs: int, only=None) -> tuple:
         allowed, overlap, relaxed = classes(test)
         hist, diffs = collections.Counter(), []
         for r in range(runs):
-            out = run(description(cell, k), work / f'{cell[0]}-{r}', ['--watchdog-ms', str(WATCHDOG_MS)])
+            out = run(description(cell, k), work / f'{cell[0]}-{r}', ['--set', f'debug.run.watchdog={WATCHDOG_S}'])
             h, d = judge(cell, k, out)
             hist.update(h)
             diffs += [f'run {r}: {x}' for x in d]

@@ -295,7 +295,7 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &Config) -> Result<()> {
         shared_code_mib: cfg.shared_code_mib,
         strict_unassigned: strict,
         lost_ticks: lost,
-        watchdog: std::time::Duration::from_secs(cfg.debug.run.watchdog.unwrap_or(60).max(1)),
+        watchdog: cfg.debug.run.watchdog_or(std::time::Duration::from_secs(60)),
         max_block,
         stop_at,
         compile_cache: crate::compile_cache::Config::new(

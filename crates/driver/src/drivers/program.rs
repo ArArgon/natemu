@@ -5,8 +5,8 @@
 //! bytes, and the initial architectural state. A vCPU's program ends where the
 //! body holding its start RIP ends: that RIP is its stop address. Prints the final
 //! state as JSON. An optional block size limit makes every program run as several blocks;
-//! `--code-cache BYTES` sets each code cache's capacity and `--watchdog-ms MS`
-//! the watchdog (default `debug.run.watchdog`, else 10 s). The launch (`--config FILE`, `--set KEY=VALUE`; natemu's format,
+//! `--code-cache BYTES` sets each code cache's capacity and `debug.run.watchdog`
+//! (seconds, fractions allowed, else 10 s) sets the watchdog. The launch (`--config FILE`, `--set KEY=VALUE`; natemu's format,
 //! [`PROGRAM_USES`] the keys read) gives the rest: M1's `machine.ram` is the VM's installed guest RAM (a 2 MiB multiple;
 //! default 2 GiB), `machine.shadow_pool_pages`, `machine.shared_code_mib`, `engine.fp` and the debug settings (the
 //! template pool off unless `debug.pool.enabled` is given). `--place GPA` is the guest-physical page the driver places
@@ -1486,9 +1486,6 @@ pub(crate) struct Args {
     /// Where the driver places pages from, hex [default: 0x1000]
     #[arg(long, value_name = "GPA", value_parser = number, default_value = "0x1000")]
     place: u64,
-    /// The watchdog in milliseconds [default: `debug.run.watchdog` in seconds, else 10 s]
-    #[arg(long, value_name = "MS")]
-    watchdog_ms: Option<u64>,
     #[arg(long = "tamper-vcpu", value_name = "V", default_value_t = 0)]
     target: usize,
     #[arg(long = "forge-exit")]
@@ -1888,7 +1885,7 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &natemu_launch::config::Confi
     let fp = cfg.fp;
     let (shadow_pool_pages, shared_code_mib) =
         (cfg.shadow_pool_pages.unwrap_or(natemu_abi::shadow::POOL_MAX_PAGES), cfg.shared_code_mib);
-    let watchdog_ms = args.watchdog_ms.or(cfg.debug.run.watchdog.map(|s| s.saturating_mul(1000))).unwrap_or(10_000);
+    let watchdog_time = cfg.debug.run.watchdog_or(std::time::Duration::from_secs(10));
     if let Some(path) = &cfg.debug.run.perf_log {
         natemu::perf::enable(path)?;
         natemu::perf::mark("main");
@@ -2493,7 +2490,7 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &natemu_launch::config::Confi
     // vCPU v passed the start barrier: every vCPU exists. A kicker waits for it: an SPI rung while vCPUs are being
     // created would also find no vCPU to take it. Its end (`Stops::end`, under its kick mutex) stops its kicker.
     let started: Vec<AtomicBool> = (0..n).map(|_| AtomicBool::new(false)).collect();
-    let watchdog = std::time::Duration::from_millis(watchdog_ms);
+    let watchdog = watchdog_time;
     let run_vcpu = |v: usize,
                     cpu: &Vcpu,
                     cancelled: &AtomicBool|

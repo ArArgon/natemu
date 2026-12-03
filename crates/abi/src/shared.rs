@@ -1,6 +1,5 @@
 //! One code copy for all vCPUs (docs/restructure/shared-code-plan.md, chunk 1): the lock-free pieces every vCPU's
-//! resident will use on the shared code area, as pure code over atomics so the host's unit tests run them on threads.
-//! Nothing uses them yet.
+//! resident uses on the shared code area, as pure code over atomics so the host's unit tests run them on threads.
 //!
 //! - [`patchable`]: the word pairs a published (so possibly running) word may be changed between.
 //! - [`Table`]: the shared L2: one word per slot, published by compare-and-swap, never emptied before a flush.

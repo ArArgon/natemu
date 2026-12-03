@@ -1,7 +1,7 @@
 //! Publication into the shared template pool (cross-vCPU reuse plan, chunk 2). The pool's format, ordering protocol and
 //! reader live in [`natemu_abi::pool`]; this is its only writer: after admission of a template the request's vCPU puts the
 //! admitted block's code, sites, packed relocations and link points into the ring, under one lock, once per answer. The
-//! resident does not read it yet (chunk 3).
+//! resident reads it ([`natemu_abi::pool`] holds the reader; `cache::copy_pooled` copies an entry into the vCPU's code).
 use crate::execution::GATING;
 use crate::memory::Memory;
 use natemu_abi::code_object::{Header, Reloc};

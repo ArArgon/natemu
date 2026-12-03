@@ -441,13 +441,13 @@ def main():
 
         # The watchdog stops a loop that never ends (no host exit after its first block; linked, it never leaves the code).
         spin = {'name': 'spin', 'code': ref.assemble('1: inc rax\njmp 1b').hex(), 'rip': CODE, 'gpr': gprs(), 'rflags': 0, 'memory': []}
-        state, err = run('spin', spin, [], {'debug.run.watchdog': 1})
+        state, err = run('spin', spin, [], {'debug.run.watchdog': 0.3})
         # (One linker trip links the loop and it never exits again. U3 counts the words it patched: an exit with a
         # trampoline gets both its trampoline and its `svc` word, so `linked` is 1 or 2.)
         ok = state is not None and state['stop'] == 'watchdog' and state['stats']['linker'] == 1 and 1 <= state['stats']['linked'] <= 2
         failures += not ok
         out.append({'name': 'spin', 'diffs': [] if ok else ['check failed (see the log)'], 'stop': state and state['stop'], 'stats': state and state['stats'], 'stderr': err})
-        print(f"spin (watchdog 1 s): {'match' if ok else 'fail'} {state and state['stop']} {state and state['stats']}")
+        print(f"spin (watchdog 0.3 s): {'match' if ok else 'fail'} {state and state['stop']} {state and state['stats']}")
 
     # Self-modifying code (S2e). Each program runs in the VM with its code pages writable (regions over the code holding
     # the same bytes, not compared: `writable_code`) and under pinned QEMU as is (its code is writable there): QEMU translates the

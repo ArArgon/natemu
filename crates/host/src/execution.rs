@@ -4742,10 +4742,10 @@ pub struct Compiler {
     /// M2 task 4: fexc's `--x87-guess` for a request for 32-bit code ([`exec::State::x87_guess`]; 0: none).
     pub(crate) x87_guess: u64,
     /// M2: a request for 32-bit code (the code segment's mode): fexc's `--bitness 32` and admission's 32-bit rules
-    /// ([`admission::admit_mode`]). Such a request is always compiled: no kept answer (so none relocated to another RIP), no
-    /// persistent cache, no template for the pool or the resident. (`--push-run` is sent as for 64-bit code since M2 task 4: fexc
+    /// ([`admission::admit_mode`]). Its answers are kept in memory like 64-bit code's, under a tagged RIP ([`tag32`]: the
+    /// mode, null and limited segments and the x87 guess are in the tag, which keeps them apart from 64-bit answers); an
+    /// answer found again is reused only at its own RIP. (`--push-run` is sent as for 64-bit code since M2 task 4: fexc
     /// and admission take the stack slot as 4 bytes there.)
-    /// The answers kept in memory are keyed without the mode, which is why 32-bit requests stay out of them.
     pub(crate) bits32: bool,
     /// M2 task 3a, 32-bit requests only: FS, GS, DS, ES hold a null selector ([`exec::NULL_SREGS`], code identity bits
     /// 5 to 8): fexc's `--fs-null` .. `--es-null` cut every access through that segment, which the resident raises as
@@ -13335,7 +13335,7 @@ mod tests {
     /// how many templates the resident would share position-independent ([`natemu_abi::pic::eligible`] of 32-bit code;
     /// its refusals by kind; `share`'s other refusal, the x87 run test), and fexc's code bytes. Needs `FEXC` and
     /// `SURVEY_ELF` (an i386 ELF, e.g. the i386 campaign image's libc.so.6); `SURVEY_BLOCKS` blocks (default 20000) from
-    /// `SURVEY_BASE` (default 0xf7c00000) on; with `NATEMU_FEXC_RECORD` set its requests are a replay stream
+    /// `SURVEY_BASE` (default 0xf7c00000) on; with `debug.translation.record_requests` set its requests are a replay stream
     /// (tools/fexc/replay.py --stream, --old32):
     /// `FEXC=... SURVEY_ELF=... cargo test -p natemu --release pic32_survey -- --ignored --nocapture`.
     #[test]

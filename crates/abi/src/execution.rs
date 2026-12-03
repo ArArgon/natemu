@@ -2229,11 +2229,11 @@ pub mod cache {
         /// (`low_cr3.active`), the L1 entry of a user guarded block enters its body, listed and emptied as an
         /// unguarded block's entry is (a CR3 load, INVLPG, a kill of its frame), so a computed exit pays no guard
         /// stub; otherwise it enters the stub and outlives CR3 loads. Only this vCPU's own tables change with it.
-        /// `low_cr3_off`: 1 (`NATEMU_LOW_CR3=off`) keeps every such entry on the stub; 2 (`=always`, K1's cases)
+        /// `low_cr3_off`: 1 (`debug.pcid.low_cr3=off`) keeps every such entry on the stub; 2 (`=always`, K1's cases)
         /// enters the body at every such fill, whatever the rate.
         pub low_cr3_off: u64,
         pub low_cr3: LowCr3,
-        /// U6, test only (the host's `NATEMU_GUARD_FAR_TEST=1`; 0, the default: off): a dead guard stub's forward takes
+        /// U6, test only (the host's `debug.translation.guard_far_test=true`; 0, the default: off): a dead guard stub's forward takes
         /// its live successor's stub as out of `b` reach wherever it is, so the dead stub is made checked
         /// ([`Unified::guard_checked`]) at every forward, not only when the store placed the successor in another
         /// region. Appended.
@@ -2254,7 +2254,7 @@ pub mod cache {
         pub pcid: [u64; pcid::COUNT],
         pub pcid_held: [u64; 64],
         pub pcid_seen: [u64; 64],
-        /// PCID stage 2, set by the host before the vCPU runs (`NATEMU_PCID_SLOTS`, [`PCID_SLOTS_DEFAULT`] unset): the
+        /// PCID stage 2, set by the host before the vCPU runs (`debug.pcid.slots`, [`PCID_SLOTS_DEFAULT`] unset): the
         /// shadow slots K ([`crate::shadow::Space::init_slots`]; 0 or 1: one, every CR3 load empties it). Appended.
         pub pcid_slots: u64,
         /// The writable-shadow map's epoch of each slot (`crate::writers::Epochs::cr3` is the current slot's). Appended.
@@ -2304,7 +2304,7 @@ pub mod cache {
         pub const COUNT: usize = 6;
         pub const NAMES: [&str; COUNT] = ["saves", "overflowed", "restores", "entries", "stale", "killed"];
     }
-    /// PCID stage 2: the shadow slots a launch gives each vCPU when `NATEMU_PCID_SLOTS` is unset.
+    /// PCID stage 2: the shadow slots a launch gives each vCPU when `debug.pcid.slots` is unset.
     pub const PCID_SLOTS_DEFAULT: u64 = 8;
     /// [`Control::pcid_switch`]'s counters: CR3 loads by what the shadow slots did ([`crate::shadow::Switch`]: the PCID's
     /// slot kept current, another restored, the PCID's slot emptied, a new slot from a free one or by evicting the least
