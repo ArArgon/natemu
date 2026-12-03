@@ -45,6 +45,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import guest_userland as gu
+from testkit import guest_userland as tgu
 from io_common import digest, write_json
 
 # The 18 tools of v0.5.3, in the order the benchmark runs them.
@@ -82,7 +83,7 @@ RERUN_SED = ('s|^suite\\.run();$|let wtbRun = 1; suite.on("complete", () => { if
 
 
 def tail(runs: int = 1) -> bytes:
-    return gu.tail_cpio([(INIT, stat.S_IFREG | 0o755, GUEST.encode()), ('wtb/rss.js', stat.S_IFREG | 0o644, RSS)] +
+    return tgu.tail_cpio([(INIT, stat.S_IFREG | 0o755, GUEST.encode()), ('wtb/rss.js', stat.S_IFREG | 0o644, RSS)] +
                         ([('wtb/rerun.sed', stat.S_IFREG | 0o644, (RERUN_SED % runs).encode())] if runs > 1 else []))
 
 
@@ -221,7 +222,7 @@ def report(result: dict) -> str:
 def run(args) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     initrd = args.out / 'initrd.img'
-    made = gu.make_initrd(args.inputs, initrd, tail(args.runs))
+    made = tgu.make_initrd(args.inputs, initrd, tail(args.runs))
     perf = args.out / f'{args.name}.perf' if args.perf_log or args.sample_us or args.runs > 1 else None
     sample = (args.out / args.name, args.sample_us) if args.sample_us else None
     stamps = args.out / f'{args.name}.runs.tsv'

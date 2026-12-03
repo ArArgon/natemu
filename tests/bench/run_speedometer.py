@@ -62,6 +62,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import guest_userland as gu
+from testkit import guest_userland as tgu
 from speedometer_ab import parse_json_line
 from io_common import digest, write_json
 
@@ -118,11 +119,11 @@ MARKS = [(r'^SP-KTEXT ([0-9a-f]+)', r'NATEMU-BENCH-KTEXT \1'), (r'^SP-BEGIN ', '
 
 def tail() -> bytes:
     f = lambda name: (HARNESS / name).read_bytes()
-    return gu.tail_cpio([(INIT, stat.S_IFREG | 0o755, GUEST.encode()), *gu.dirs('sp-harness'),
+    return tgu.tail_cpio([(INIT, stat.S_IFREG | 0o755, GUEST.encode()), *tgu.dirs('sp-harness'),
                          ('sp/hook.js', stat.S_IFREG | 0o644, f('hook.js')),
                          ('sp-harness/serve.py', stat.S_IFREG | 0o644, f('serve.py')),
                          ('sp-harness/user.js', stat.S_IFREG | 0o644, f('user.js')),
-                         *gu.dirs('usr/lib/firefox-esr/distribution'),
+                         *tgu.dirs('usr/lib/firefox-esr/distribution'),
                          ('usr/lib/firefox-esr/distribution/policies.json', stat.S_IFREG | 0o644, f('policies.json'))])
 
 
@@ -187,7 +188,7 @@ def summary(boots: list) -> dict:
 def run(args) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     initrd = args.out / 'initrd.img'
-    made = gu.make_initrd(args.inputs, initrd, tail())
+    made = tgu.make_initrd(args.inputs, initrd, tail())
     cmd = cmdline(args.mitigations, args.iterations, args.append)
     (args.out / 'bench.jsonl').unlink(missing_ok=True)
     boots, filled = [], None

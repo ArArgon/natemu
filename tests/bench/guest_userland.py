@@ -1,7 +1,7 @@
 """What tests/bench/run_web_tooling.py and run_speedometer.py share: a guest made of a Debian userland input (a recipe
 under tools/bench, built by testkit/inputs.py into the cache) and a small uncompressed cpio the runner appends (its init
 and helpers), booted on the Debian 6.12.107 kernel the other guest benchmarks boot, under natemu or the pinned QEMU on
-this Mac or under KVM on the x86 machine (as tests/bench/run_glmark2.py does); and the summary of natemu's timing log
+this Mac or under KVM on the x86 machine (as tests/bench/run_glmark2.py does; the initramfs from testkit/guest_userland.py); and the summary of natemu's timing log
 (`debug.run.perf_log`) that the profile cases report.
 
 The timing log's `vcpu` lines are each vCPU's totals at exit. perf_summary() sums them over the vCPUs: `cpu_ns` (the
@@ -34,40 +34,6 @@ from play.mkcpio import entry
 
 KVM_IMAGE = 'docker.io/library/debian@sha256:8f6a88feef3ed01a300dafb87f208977f39dccda1fd120e878129463f7fa3b8f'   # = testkit/artifacts.py BENCH_BUILDER
 SNAPSHOT = '20261120T000000Z'    # = the recipes' SNAP: Debian's QEMU for the kvm reference
-
-
-def dirs(*names: str) -> list:
-    return [(n, stat.S_IFDIR | 0o755, b'') for n in names]
-
-
-def tail_cpio(files: list) -> bytes:
-    """An uncompressed newc cpio of (path, mode, data) entries, with /dev, /dev/console and the folders an init mounts
-    on (/proc, /sys, /tmp) first."""
-    out = io.BytesIO()
-    items = [('dev', stat.S_IFDIR | 0o755, b'', (0, 0)), ('dev/console', stat.S_IFCHR | 0o600, b'', (5, 1)),
-             ('proc', stat.S_IFDIR | 0o555, b'', (0, 0)), ('sys', stat.S_IFDIR | 0o555, b'', (0, 0)),
-             ('tmp', stat.S_IFDIR | 0o1777, b'', (0, 0)),
-             ('etc/hosts', stat.S_IFREG | 0o644, b'127.0.0.1 localhost\n', (0, 0)),
-             *((n, m, d, (0, 0)) for n, m, d in files)]
-    for ino, (name, mode, data, rdev) in enumerate(items, 1): entry(out, ino, name, mode, data, rdev)
-    entry(out, 0, 'TRAILER!!!', 0)
-    return out.getvalue()
-
-
-def make_initrd(inputs: Path, dest: Path, tail: bytes) -> dict:
-    """dest: the input's userland.cpio.zst (an APFS clone, its sha256 checked against the entry's provenance), zero-padded
-    to 4 bytes (the kernel reads an appended archive only from a 4-byte boundary), then `tail`."""
-    src = inputs / 'userland.cpio.zst'
-    recorded = json.loads((inputs / 'provenance.json').read_text())
-    sha = digest(src)
-    if sha != recorded['userland_sha256']: raise SystemExit(f'{src}: sha256 {sha}, its entry recorded {recorded["userland_sha256"]}')
-    dest.unlink(missing_ok=True)
-    clone(src, dest)
-    with open(dest, 'ab') as f:
-        f.write(b'\0' * (-dest.stat().st_size % 4)); f.write(tail)
-    versions = inputs / 'versions.txt'
-    return {'userland_sha256': sha, 'builder': recorded.get('builder'),
-            'versions': versions.read_text().strip().splitlines() if versions.is_file() else None}
 
 
 def natemu_launch(args, initrd: Path, cmdline: str, serial: Path, perf: Path | None = None,
