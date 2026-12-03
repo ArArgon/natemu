@@ -226,7 +226,10 @@ def main():
     except (ValueError,KeyError,TypeError,IndexError) as e:errors.append('invalid report: '+str(e))
     timing={k:float(v) for k,v in re.findall(r'^(real|user|sys)\s+([0-9.]+)$',stderr,re.M)}
     if set(timing) != {'real','user','sys'}:errors.append('complete host timing')
-    result={'pass':not errors,'errors':errors,'seconds':time.monotonic()-start,'host_time':timing,'timeout':timeout,'returncode':child.returncode,'rounds':ROUNDS};save(a.out/'result.json',result);tkr.from_errors(errors).write(a.out/'results.json');print(json.dumps(result));return int(bool(errors))
+    result={'pass':not errors,'errors':errors,'seconds':time.monotonic()-start,'host_time':timing,'timeout':timeout,'returncode':child.returncode,'rounds':ROUNDS};save(a.out/'result.json',result)
+    # a negative control (--corrupt-cycle) writes no results.json: its failing rows would fail the case the judge passes
+    if not a.corrupt_cycle: tkr.from_errors(errors).write(a.out/'results.json')
+    print(json.dumps(result));return int(bool(errors))
 
 
 if __name__ == '__main__':
