@@ -3,12 +3,12 @@
 feature tables that must not change 64-bit output is shown by sending the requests a boot made to the compiler before the
 change and to the one after it, and comparing every reply whole (status, report, object, extent, args_read).
 
-    replay.py --fexc NEW --old OLD --stub NATEMU --runtime RESIDENT --kernel BZIMAGE --initrd FILE --out DIR
-    replay.py --fexc NEW --old OLD --stream FILE              (a stream recorded earlier, NATEMU_FEXC_RECORD's format)
+    replay.py --fexc NEW --old OLD --stub NATEMU --launch FILE --out DIR
+    replay.py --fexc NEW --old OLD --stream FILE              (a stream recorded earlier, record_requests' format)
 
 Without --stream it records one first: the Debian kernel and installer initrd booted at 1 vCPU to a busybox `poweroff -f`
 (run_boot_smoke.py's boot) with the persistent cache off, so every request reaches the compiler, under
-NATEMU_FEXC_RECORD (the host appends each request body as it posts it: u32 length, then the body). Both compilers then
+`debug.translation.record_requests` (the host appends each request body as it posts it: u32 length, then the body). Both compilers then
 answer the stream as `fexc --serve` over the pipe (the channel transport has its own check, test_channel.py).
 Exit 1 unless the stream holds requests and no reply differs; OLD and NEW the same binary is the self-check. (An OLD
 from before lazy-exceptions A0 writes a PC table NEW does not: its replies are compared as A0 would write them,
@@ -41,22 +41,27 @@ def newc(name, mode, data):
 
 
 def record(a):
+    from testkit.launch import Natemu
+    from testkit.launchfile import LaunchFile
     stream = a.out / 'requests.stream'
     stream.unlink(missing_ok=True)
+    launch = LaunchFile.load(a.launch)
     cmdline = CMDLINE
     if a.program32:
         subprocess.run(['nasm', '-f', 'bin', '-o', a.out / 'program32', a.program32], check=True)
-        base = pathlib.Path(a.initrd).read_bytes()
-        a.initrd = a.out / 'initrd-32'
-        a.initrd.write_bytes(base + bytes(-len(base) % 4) + newc('program32', 0o100755, (a.out / 'program32').read_bytes()))
+        base = pathlib.Path(launch.get('boot.kernel.initrd')).read_bytes()
+        initrd = a.out / 'initrd-32'
+        initrd.write_bytes(base + bytes(-len(base) % 4) + newc('program32', 0o100755, (a.out / 'program32').read_bytes()))
+        launch.set('boot.kernel.initrd', str(initrd))
         cmdline = CMDLINE.replace('echo ', '/program32; echo ')
-    env = dict(os.environ, NATEMU_FEXC_RECORD=str(stream))
-    r = subprocess.run([a.stub, '--runtime', a.runtime, '--fexc', a.fexc, '--kernel', a.kernel, '--initrd', a.initrd, '--cmdline', cmdline,
-                        '--vcpus', '1', '--serial', a.out / 'record.serial', '--compile-cache', 'off'],
-                       env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=a.timeout)
+    launch.set('boot.kernel.cmdline', cmdline).set('debug.translation.record_requests', str(stream))
+    launch.set('serial.output', str(a.out / 'record.serial'))
+    with Natemu(a.stub, launch, a.out / 'record') as vm:
+        status = vm.wait(a.timeout)
+        if status is None: vm.stop(); sys.exit(f'recording boot failed: no end within {a.timeout} s')
     serial = (a.out / 'record.serial').read_text(errors='replace') if (a.out / 'record.serial').exists() else ''
-    if r.returncode or not any(line.strip() == MARKER for line in serial.splitlines()):
-        sys.exit(f'recording boot failed: exit {r.returncode}, {r.stderr.strip()[-400:]}')
+    if status or not any(line.strip() == MARKER for line in serial.splitlines()):
+        sys.exit(f'recording boot failed: exit {status}, {vm.stderr().strip()[-400:]}')
     if a.program32 and not any(line.strip() == 'natemu-i386-ok' for line in serial.splitlines()):
         sys.exit('recording boot: the 32-bit program did not print natemu-i386-ok')
     return stream
@@ -480,13 +485,13 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', required=True); ap.add_argument('--old', required=True)
     ap.add_argument('--stream', type=pathlib.Path)
-    ap.add_argument('--stub'); ap.add_argument('--runtime'); ap.add_argument('--kernel'); ap.add_argument('--initrd')
+    ap.add_argument('--stub'); ap.add_argument('--launch', type=pathlib.Path, help="the recording boot's launch file (runtime, fexc, kernel, initrd)")
     ap.add_argument('--out', type=pathlib.Path); ap.add_argument('--timeout', type=int, default=600)
     ap.add_argument('--program32', help='a static 32-bit program (nasm source) the recording boot also runs')
     ap.add_argument('--old32', help="a compiler that answers the 32-bit requests too, compared with NEW's by only_moves")
     a = ap.parse_args()
     if not a.stream:
-        if not all((a.stub, a.runtime, a.kernel, a.initrd, a.out)): ap.error('--stream, or --stub --runtime --kernel --initrd --out')
+        if not all((a.stub, a.launch, a.out)): ap.error('--stream, or --stub --launch --out')
         a.out.mkdir(parents=True, exist_ok=True)
     stream = a.stream or record(a)
     old, new = serve(a.old), serve(a.fexc)

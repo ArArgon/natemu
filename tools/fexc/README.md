@@ -394,7 +394,7 @@ streams (an installer boot, a `build` boot) and for the channel transport.
 
 A change to fexc, the shim or the feature tables that must not change any reply is proved by replaying a recorded request
 stream through the old and the new compiler and comparing every reply (status, code, JSON, object, extent, args_read: the
-whole payload). The streams are the requests the host sent, recorded by the host itself: `NATEMU_FEXC_RECORD=PATH` makes
+whole payload). The streams are the requests the host sent, recorded by the host itself: `--set debug.translation.record_requests=PATH` (a launch-file key) makes
 every `Compiler` (every vCPU) append each request it sends to fexc as u32 length + body, the format the test reads; the
 file is written whole records at a time under one lock, so several vCPUs share one file (the replay does not depend on
 their interleaving). Unset, it costs nothing. Requests answered from a cache never reach fexc, so record with the persistent
@@ -408,11 +408,13 @@ Record (one VM at a time, under the VM lock; `NATEMU_RAW_ROOT` set in a worktree
     export NATEMU_RAW_ROOT=/path/to/natemu-raw
     RAW=$NATEMU_RAW_ROOT; K=$RAW/kernel-census-20261028-01/dl; D=$RAW/DATED-DIR; mkdir -p $D
     # installer boot (the Debian installer to "Select a language"):
-    NATEMU_FEXC_RECORD=$D/installer.stream /usr/bin/lockf -k $RAW/.vm.lock python3 tools/bench/boot.py --out $D/rec --name installer \
-        --emu natemu --vcpus 1 --kernel $K/linux --initrd $K/initrd.gz --fexc FEXC --cache off
+    /usr/bin/lockf -k $RAW/.vm.lock python3 tools/bench/boot.py --out $D/rec --name installer \
+        --emu natemu --vcpus 1 --kernel $K/linux --initrd $K/initrd.gz --fexc FEXC --cache off \
+        --natemu-set debug.translation.record_requests=$D/installer.stream
     # `build` boot (bench initramfs, kernel command line bench=build):
-    NATEMU_FEXC_RECORD=$D/build.stream /usr/bin/lockf -k $RAW/.vm.lock python3 tools/bench/run.py --out $D/rec --name build \
-        --emu natemu --vcpus 1 --bench build --kernel $K/linux --initrd $RAW/bench-20261105-03/out/bench.cpio --fexc FEXC --compile-cache off
+    /usr/bin/lockf -k $RAW/.vm.lock python3 tools/bench/run.py --out $D/rec --name build \
+        --emu natemu --vcpus 1 --bench build --kernel $K/linux --initrd $RAW/bench-20261105-03/out/bench.cpio --fexc FEXC --compile-cache off \
+        --natemu-set debug.translation.record_requests=$D/build.stream
 
 (`boot.py` and `run.py` run `target/release/natemu` and the resident beside it: build both first, as `run_boot_smoke.py`'s
 `build()` does.)

@@ -9,7 +9,7 @@ with the method below.
 
 ## How to measure without a VM
 
-1. Record the requests of a real run: `NATEMU_FEXC_RECORD=<file>` makes the host append every request it sends to fexc
+1. Record the requests of a real run: `--set debug.translation.record_requests=<file>` (or the key in the launch file) makes the host append every request it sends to fexc
    (u32 length + body, `crates/host/src/execution.rs`).
 2. Replay them straight into fexc: `fexc --serve < <file> > /dev/null`. The stdin form of `--serve` reads exactly that
    stream. A full replay takes seconds, so profiles (`sample <pid>`) and A/B timings repeat cheaply.

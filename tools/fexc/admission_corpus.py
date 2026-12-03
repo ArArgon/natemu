@@ -6,7 +6,7 @@ every one (and mutations of it) and compares each result with the digest kept be
     admission_corpus.py --fexc FEXC --stream REQUESTS.stream --out crates/host/tests/admission-corpus/boot.corpus
         [--cpl0 N] [--cpl3 N]
 
-The stream is NATEMU_FEXC_RECORD's format (tools/fexc/replay.py): the `fexc-replay` case records one (1 vCPU, the Debian
+The stream is debug.translation.record_requests' format (tools/fexc/replay.py): the `fexc-replay` case records one (1 vCPU, the Debian
 kernel to a busybox power-off, with boot-i386's 32-bit program); `tools/natemu-test run tests/static -k "fexc-replay and
 not order" --keep-outputs` keeps it as `out/fexc-replay/requests.stream` in the run's folder. Kept: every request for
 32-bit code, and every k-th of the 64-bit ones at CPL 0 and at CPL 3 (k per kind, so that about N of each are kept), each
