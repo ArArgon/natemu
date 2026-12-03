@@ -155,8 +155,6 @@ def flag_launches(path) -> list[int]:
 ALLOWANCE = {
     'tests/faults/run_slice2_probes.py': 'M10',
 }
-# Launches of a fixed old build that takes old flags: not part of the allowance, kept for good.
-OLD_BUILDS = {'tests/bench/run_m1_perf.py': 'baseline ecec5d77, before crates/launch: the old binary takes old flags'}
 LAYOUT_FIXTURES = pathlib.Path(__file__).parent / 'fixtures' / 'layout'
 
 
@@ -169,7 +167,7 @@ def _launchers():
 
 def test_natemu_is_started_from_a_launch_file():
     """natemu and natemu-host start from a launch file (--config, --set) through testkit.launch, never with flags."""
-    offenders = sorted(set(_launchers()) - set(ALLOWANCE) - set(OLD_BUILDS))
+    offenders = sorted(set(_launchers()) - set(ALLOWANCE))
     assert not offenders, f'start natemu from a launch file (docs/dev/testing.md#a-cases-launch): {offenders}'
 
 
@@ -177,7 +175,6 @@ def test_the_allowance_only_lists_offenders():
     """An entry whose file no longer starts natemu with flags (migrated, moved, deleted) leaves the allowance."""
     found = set(_launchers())
     assert not sorted(set(ALLOWANCE) - found), f'remove from ALLOWANCE: {sorted(set(ALLOWANCE) - found)}'
-    assert all((ROOT / p).is_file() for p in OLD_BUILDS)
 
 
 def test_the_detector_on_its_fixtures():

@@ -80,7 +80,7 @@ def _remove(ps, dry: bool) -> int:
 
 
 def resume_folders(older_than: float | None) -> list[pathlib.Path]:
-    """Benchmark resume folders (testkit/harness/bench.py resume_dir), each with its own prepared inputs (a GiB or
+    """Benchmark resume folders (left by the retired m1-perf case), each with its own prepared inputs (a GiB or
     more): those untouched for `older_than` seconds, or all with None. Set-aside ones (--fresh) count as untouched."""
     base = paths.state_dir() / 'bench-resume'
     out = []
