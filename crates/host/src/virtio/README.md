@@ -354,7 +354,7 @@ drain publication share the state lock so S5 cannot hide an earlier failure.
 a virtio-MMIO device; `mmio` (the default) keeps the ACPI tables and E820 map byte for
 byte (pinned by digest). The same branch did change the default launch in three ways: the
 disk's queue size (128 to 256) and seg_max (32 to 126) apply to both transports, and halt
-polling (`NATEMU_HALT_POLL_US`, 15 us) is on for every guest. A
+polling (15 us) is on for every guest. A
 per-device form, e.g. `disk=pci,net=mmio,rng=mmio`, is experimental. The device
 code is the same either way: `pci.rs` is a second front end on the same state lock,
 register path, deferral and owner (`crates/host/src/pci/` holds the bus).
@@ -378,11 +378,11 @@ configuration space, then MSI-X, then the chipset; no configuration access takes
 state lock, and Bus Master, BAR0's base and the ISR are published in atomics.
 
 Disk over PCI (branch `halt-poll`, November 14): one request queue per vCPU up to 8
-(VIRTIO_BLK_F_MQ, a vector each; `NATEMU_BLK_QUEUES`), queue size 256, and the
+(VIRTIO_BLK_F_MQ, a vector each), queue size 256, and the
 interrupt hold: a completion whose MSI-X message names one vCPU that is running is
 not interrupted for at once; the owner keeps the queue's kicks suppressed, reads the
 ring itself and raises the interrupt at the vCPU's halt, 8 completions, 30 us without
-a request or 200 us (`block.rs` `Hold`, `NATEMU_BLK_HOLD`). MMIO has neither.
+a request or 200 us (`block.rs` `Hold`). MMIO has neither.
 Measured on an M2 Max, PCI against MMIO on one binary (io-benchmarks.md, "PCI
 transport with multiqueue..."): 4 KiB depth 16 at 1 vCPU 27-31k to 75-78k IOPS, at 4
 vCPUs 64-72k to 86-97k; depth 1 at 4 vCPUs 13.7k to 23k; 128 KiB at 4 vCPUs 5-11%

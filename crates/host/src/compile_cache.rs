@@ -35,8 +35,8 @@
 //!
 //! Configuration: [`Config`], by [`Config::new`] from the entries' `--compile-cache DIR|off` (default
 //! `~/Library/Caches/natemu/fexc`) and `--compile-cache-mb N` (the cap; default [`default_cap`], the guest's RAM, at most
-//! a tenth of the cache volume's free space, at least 1 GiB), whose fallbacks are the environment's `NATEMU_COMPILE_CACHE` and
-//! `NATEMU_COMPILE_CACHE_MB`. Only the boot entry opens it ([`shared`]: `natemu`, `natemu-host boot-linux`); the test
+//! a tenth of the cache volume's free space, at least 1 GiB): the launch's `engine.compile_cache` and
+//! `engine.compile_cache_mb`. Only the boot entry opens it ([`shared`]: `natemu`, `natemu-host boot-linux`); the test
 //! drivers never do. Why these numbers: `docs/restructure/disk-cache-cap-plan.md`.
 
 use std::collections::{HashMap, HashSet};

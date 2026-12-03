@@ -847,7 +847,7 @@ pub fn store_budget(
         shadow_pool_pages,
         pool_bytes,
         shared_code_mib,
-        answer_cache_mb_from_env(),
+        None,
     )
 }
 fn store_budget_with_answer_mb(
@@ -982,7 +982,7 @@ fn prepare_at_alias(
         image,
         shadow_pool_pages,
         shared_code_mib,
-        answer_cache_mb_from_env(),
+        None,
         debug,
     )
 }
@@ -1250,17 +1250,6 @@ pub fn host_feature(name: &str) -> bool {
     };
     rc == 0 && len == size_of::<i32>() && value == 1
 }
-/// The longest halt-poll window ([`State::halt_poll_max_us`]): `NATEMU_HALT_POLL_US` (calibration on other hosts; 0
-/// turns polling off; capped at 1 ms), else the default.
-fn halt_poll_max_us() -> u64 {
-    static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MAX.get_or_init(|| {
-        std::env::var("NATEMU_HALT_POLL_US")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .map_or(exec::HALT_POLL_MAX_US, |us| us.min(1000))
-    })
-}
 /// Sets the vCPU's initial architectural state (before it first runs). `speculation_barriers` turns on the resident's
 /// page-walk barriers (PCID plan P1) and, together with the host's FEAT_CSV3, is the sole condition for advertising
 /// RDCL_NO: a guest never sees "not susceptible to Meltdown" without the barriers that make it true.
@@ -1276,7 +1265,7 @@ pub fn set_cpu_at_power_on(area: Area, cpu: Cpu, speculation_barriers: bool) -> 
 fn set_cpu_with(area: Area, cpu: Cpu, speculation_barriers: bool, power_on: bool) -> Result<()> {
     let mut state = State::new(area.vcpu as u64, cpu);
     state.vcpus = area.vcpus as u64;
-    state.halt_poll_max_us = halt_poll_max_us();
+    state.halt_poll_max_us = exec::HALT_POLL_MAX_US;
     area.write_record(exec::STATE_OFFSET, state);
     // The TSC (L5, `natemu_abi::clock::tsc`) is the resident's CNTVCT scaled to TSC_HZ plus this offset: from the shared epoch.
     const _: () = assert!(natemu_abi::cpu_profile::TSC_HZ == 1_000_000_000); // ticks_ns scales like the resident
@@ -1742,7 +1731,7 @@ pub struct K1 {
     /// Regions (shared-code plan chunk 2): the regions of the vCPU's code area, and the one the fill point is in.
     regions: [u64; 2],
     /// The store (shared-code plan chunk 2, `cache::store`): its regions (`Control::store_regions`), and the test hook's
-    /// counts (`NATEMU_STORE_TEST`): whether this vCPU wrote the trampoline, the misses its own head served from the
+    /// counts (`debug.store.trampoline_test`): whether this vCPU wrote the trampoline, the misses its own head served from the
     /// store's last region, and those that were not (`Control::store_wrote`, `store_entries`, `store_foreign`).
     store: [u64; 4],
     /// The resident's CTR_EL0 (`Control::ctr_el0`: what its code synchronization goes by; 0 before it started).
@@ -2078,7 +2067,7 @@ struct K1Pcid {
     switch: Members<&'static str, u64>,
     /// PCID stage 3: the code TLB's saves and restores (`cache::pcid_code`).
     code: Members<&'static str, u64>,
-    /// PCID check mode (`NATEMU_PCID_CHECK=on`): loads checked and entries compared (`Control::pcid_checks`).
+    /// PCID check mode (`debug.pcid.check`): loads checked and entries compared (`Control::pcid_checks`).
     check: [u64; 2],
 }
 impl K1Pcid {
@@ -3674,16 +3663,13 @@ impl std::hash::Hasher for Words {
 /// bound that matters ([`cap_bytes`]: every answer counts at least its bookkeeping, about 500 bytes), and this one a flood of
 /// small answers, or a cap above about 12 GiB (a guest of 48 GiB), where answers of a typical 1.45 KB meet it first.
 const CAP_ANSWERS: usize = 1 << 23;
+/// A cap in MiB as bytes (the tests' overrides).
+#[cfg(test)]
 fn parse_answer_cache_mb(text: &str) -> Option<u64> {
     text.trim().parse::<u64>().ok().map(|mb| mb.saturating_mul(1 << 20))
 }
-fn answer_cache_mb_from_env() -> Option<u64> {
-    std::env::var("NATEMU_ANSWER_CACHE_MB")
-        .ok()
-        .and_then(|v| parse_answer_cache_mb(&v))
-}
 /// Elastic answer-cache `(desired_cap, min_cap)` bounds on a host of `host` bytes for `guest` RAM, or `(ov, ov)` when
-/// `override_bytes` (`NATEMU_ANSWER_CACHE_MB`) is set.
+/// `override_bytes` is set (the tests').
 pub(crate) fn answer_cap_bounds(host: u64, guest: Option<u64>, override_bytes: Option<u64>) -> (u64, u64) {
     if let Some(ov) = override_bytes {
         return (ov, ov);
@@ -3697,10 +3683,9 @@ pub(crate) fn answer_cap_bounds(host: u64, guest: Option<u64>, override_bytes: O
     };
     (desired, min_cap)
 }
-/// The memory cache's bound in bytes, over all its shards ([`answer_cap`] of the host's memory and, for a boot, the guest's;
-/// `NATEMU_ANSWER_CACHE_MB` overrides it).
+/// The memory cache's bound in bytes, over all its shards ([`answer_cap`] of the host's memory and, for a boot, the guest's).
 fn cap_bytes(guest: Option<u64>) -> usize {
-    let (desired, _) = answer_cap_bounds(host_memory(), guest, answer_cache_mb_from_env());
+    let (desired, _) = answer_cap_bounds(host_memory(), guest, None);
     usize::try_from(desired).unwrap_or(usize::MAX)
 }
 /// The bytes the memory cache may keep on a host of `host` bytes of memory running a guest of `guest` bytes of RAM
@@ -4687,11 +4672,11 @@ pub struct Compiler {
     /// Every object answer [`Compiler::answered`] handled, by [`why`] (their sum is the total; all but `SKIPPED` ran
     /// admission, or were refused before it as a retry).
     pub admissions: [std::cell::Cell<u64>; why::NAMES.len()],
-    /// Debug check (the program driver's `--code-shape` or `--check-reuse`, `boot-linux --check-reuse`): every answer used at
+    /// Debug check (`debug.translation.check_reuse`; the program driver's `--code-shape` too): every answer used at
     /// another RIP than its own is also compiled there, and the two must be equal (else a host error).
     pub check_reuse: bool,
-    /// Page-currency plan chunk 1: the resident's [`cache::Control::pages`] ([`cache::PAGES_ON`] by default; `--page-currency
-    /// on|off|check|check-halt`, [`parse_page_currency`]).
+    /// Page-currency plan chunk 1: the resident's [`cache::Control::pages`] ([`cache::PAGES_ON`] by default;
+    /// `debug.translation.page_currency`).
     pub page_currency: u64,
     /// Gather plan (docs/restructure/gather-fast-path-plan.md): the AVX2 gathers of a `--bulk` request in 64-bit code run inside
     /// the block (the default); false sends fexc `--no-inline-gather`, under which every gather stays the system cut (the
@@ -4703,7 +4688,7 @@ pub struct Compiler {
     /// Part of the request, so of the persistent cache's key.
     pub inline_string: bool,
     /// PIC study stage 2: the resident's [`cache::Control::pic`] ([`cache::PIC_USER`] by default; the program driver's
-    /// [`cache::PIC_ALL`]); `NATEMU_PIC=off|user|user64|all` overrides it (`user64`: 32-bit code not shared, copied).
+    /// [`cache::PIC_ALL`]); `debug.translation.pic` (off, user, user64, all) overrides it (`user64`: 32-bit code not shared, copied).
     pub pic: u64,
     /// How long one request may wait for the server's whole reply (the first one includes the server's start); then the
     /// server is killed and the run fails with a host error ([`COMPILE_DEADLINE`] by default).
@@ -6256,58 +6241,7 @@ mod control_words_tests {
     }
 }
 
-/// `--page-currency`'s value ([`cache::Control::pages`]): `on` (the page record answers fetch walks), `off` (every one is a walk),
-/// `check` (the record answers and the walk is made too: a difference is counted) or `check-halt` (and stops the run).
-pub fn parse_page_currency(text: &str) -> std::result::Result<u64, String> {
-    match text {
-        "off" => Ok(cache::PAGES_OFF),
-        "on" => Ok(cache::PAGES_ON),
-        "check" => Ok(cache::PAGES_CHECK),
-        "check-halt" => Ok(cache::PAGES_CHECK_HALT),
-        other => Err(format!("--page-currency {other}: on, off, check or check-halt")),
-    }
-}
-
-/// `NATEMU_INLINE_GATHER`'s value (gather plan; the CLI's `[debug] inline_gather` is a TOML boolean): whether the AVX2 gathers of a `--bulk` request run
-/// inside the block (on, the default) or stay the system cut (off: fexc's `--no-inline-gather`).
-pub fn parse_inline_gather(text: &str) -> std::result::Result<bool, String> {
-    match text {
-        "on" | "true" | "1" => Ok(true),
-        "off" | "false" | "0" => Ok(false),
-        other => Err(format!("NATEMU_INLINE_GATHER={other}: on or off")),
-    }
-}
-
-/// `NATEMU_INLINE_STRING`'s value (tests only): whether PCMPxSTRx runs inside the block (on, the default) or through the
-/// resident's `svc #STRING` (off: fexc's `--string-svc`).
-pub fn parse_inline_string(text: &str) -> std::result::Result<bool, String> {
-    parse_inline_gather(text).map_err(|_| format!("NATEMU_INLINE_STRING={text}: on or off"))
-}
-
-/// `--writable-on-read`'s (and `NATEMU_WRITABLE_ON_READ`'s) value: whether a demand read installs the shadow writable (chunk 1 of the
-/// fault-around plan) or read-only (before it).
-pub fn parse_writable_on_read(text: &str) -> std::result::Result<bool, String> {
-    match text {
-        "on" => Ok(true),
-        "off" => Ok(false),
-        other => Err(format!("--writable-on-read {other}: on or off")),
-    }
-}
-
-/// `--fault-around`'s (and `NATEMU_FAULT_AROUND`'s) value: the window of neighbour shadows a demand install also makes, in
-/// pages (fault-around plan chunk 2), or `off` (0).
-pub fn parse_fault_around(text: &str) -> std::result::Result<u64, String> {
-    match text {
-        "off" => Ok(0),
-        _ => text
-            .parse::<u64>()
-            .ok()
-            .filter(|&w| w != 0 && natemu_abi::fault_around::valid(w))
-            .ok_or_else(|| format!("--fault-around {text}: off, 8, 16, 32, 64 or 512")),
-    }
-}
-
-/// `--fp`'s (and `NATEMU_FP`'s) value: whether the floating-point mode is accurate (AFP accurate plan chunk 1) or fast (the default).
+/// `engine.fp`'s value (`--fp`): whether the floating-point mode is accurate (AFP accurate plan chunk 1) or fast (the default).
 pub fn parse_fp(text: &str) -> std::result::Result<bool, String> {
     match text {
         "fast" => Ok(false),
@@ -6337,15 +6271,11 @@ pub fn run(
     let mut state: State = area.read_record(exec::STATE_OFFSET);
     state.stop_at = stop_at.unwrap_or(u64::MAX);
     // AFP fallback chunk 1 (plan section 1): `Cpu::no_afp`, once, from the same `supported` value fexc is told (after
-    // `NATEMU_FEXC_FEATURE_OFF`), before the first lookup or compile; every vCPU's run starts here (the loader's and the
+    // `debug.translation.hide_features`), before the first lookup or compile; every vCPU's run starts here (the loader's and the
     // drivers' `Cpu` values predate the probe and carry 0).
     state.cpu.no_afp = u64::from(compiler.supported & 1 << AFP == 0);
     // AFP accurate plan chunk 1: the mode, once, in the same place (`code_context` bit 32 is it AND `no_afp`).
     state.cpu.accurate_fp = u64::from(compiler.accurate_fp);
-    // AFP accurate plan chunk 6, measurement only: `NATEMU_FP_TRAPS` (ufe, ioe, ufe+ioe) turns on fast mode's trap enables (no AFP only).
-    if let Ok(v) = std::env::var("NATEMU_FP_TRAPS") {
-        state.cpu.accurate_fp |= v.split('+').map(|t| match t { "ufe" => exec::FP_FAST_UFE, "ioe" => exec::FP_FAST_IOE, "" => 0, o => panic!("NATEMU_FP_TRAPS {o}: ufe, ioe or ufe+ioe") }).sum::<u64>();
-    }
     area.write_record(exec::STATE_OFFSET, state);
     // Perf chunk 10: reuse inside the resident, checked against the host's answers under the reuse check, and never into
     // a range the hook answers at (off when there are more of them than the resident keeps).
@@ -6370,24 +6300,6 @@ pub fn run(
     #[cfg(feature = "io-test-hooks")]
     if let Some(words) = w.guard_stop {
         area.write_record(at(offset_of!(cache::Control, guard_stop_test)), words);
-    }
-    #[cfg(feature = "testing")]
-    if let Ok(spec) = std::env::var("NATEMU_PAGE_GEN_SEED") {
-        for item in spec.split(',').filter(|s| !s.is_empty()) {
-            let (gpa_s, gen_s) = item
-                .split_once('=')
-                .ok_or_else(|| format!("NATEMU_PAGE_GEN_SEED: expected gpa=gen, got {item:?}"))?;
-            let gpa = u64::from_str_radix(gpa_s.trim_start_matches("0x"), 16)
-                .map_err(|e| format!("NATEMU_PAGE_GEN_SEED gpa {gpa_s:?}: {e}"))?;
-            let gen_val = u32::from_str_radix(gen_s.trim_start_matches("0x"), 16)
-                .map_err(|e| format!("NATEMU_PAGE_GEN_SEED gen {gen_s:?}: {e}"))?;
-            let page = (gpa >> 12) as usize;
-            if page as u64 >= area.store.guest_pages {
-                return Err(format!("NATEMU_PAGE_GEN_SEED page {page} out of range"));
-            }
-            let gens = area.store_offset + (area.store.lookup_at() + area.store.generations_offset()) as usize;
-            area.memory.write_record(gens + 4 * page, gen_val);
-        }
     }
     area.write_record(at(offset_of!(cache::Control, reuse)), mode);
     area.write_record(at(offset_of!(cache::Control, pages)), compiler.page_currency);
@@ -8212,9 +8124,7 @@ mod tests {
         let (bytes, n) = a.kept();
         assert!(a.sweeps().0 >= 5 && bytes >= cap / SHARDS / 4 * 3 - size && n >= 14, "{bytes} {n}");
         // The default: at most 1 GiB, and at least a sixteenth of an 8 GiB host's memory.
-        if std::env::var_os("NATEMU_ANSWER_CACHE_MB").is_none() {
-            assert!(cap_bytes(None) <= 1 << 30 && cap_bytes(None) >= 512 << 20, "{}", cap_bytes(None));
-        }
+        assert!(cap_bytes(None) <= 1 << 30 && cap_bytes(None) >= 512 << 20, "{}", cap_bytes(None));
     }
 
     #[test]
@@ -8231,22 +8141,15 @@ mod tests {
 
     #[test]
     fn store_test_rejects_stop_test() {
-        let with = |store: Option<&str>, stop: Option<&str>| {
-            let (store, stop) = (store.map(String::from), stop.map(String::from));
-            crate::debug::Settings::default().with_vars(move |name| match name {
-                "NATEMU_STORE_TEST" => store.clone(),
-                "NATEMU_STOP_TEST" => stop.clone(),
-                _ => None,
-            })
+        let with = |store: bool, stop: crate::debug::StopAt| {
+            let mut d = crate::debug::Settings::default();
+            (d.store.trampoline_test, d.translation.stop_at) = (store, stop);
+            d
         };
-        let err = with(Some("1"), Some("tail")).err().unwrap();
-        assert!(err.contains("NATEMU_STOP_TEST"), "{err}");
-        assert_eq!(control_words(&with(Some("1"), None).unwrap(), 0).store_test, 1);
-        assert_eq!(control_words(&with(Some("0"), Some("tail")).unwrap(), 0).store_test, 0);
-        assert_eq!(control_words(&with(None, Some("tail")).unwrap(), 0).store_test, 0);
-        let mut d = crate::debug::Settings::default();
-        (d.store.trampoline_test, d.translation.stop_at) = (true, crate::debug::StopAt::Tail);
-        assert!(d.validate().unwrap_err().contains("debug.translation.stop_at"));
+        use crate::debug::StopAt::{None as NoStop, Tail};
+        assert_eq!(control_words(&with(true, NoStop), 0).store_test, 1);
+        assert_eq!(control_words(&with(false, Tail), 0).store_test, 0);
+        assert!(with(true, Tail).validate().unwrap_err().contains("debug.translation.stop_at"));
     }
 
     #[test]
@@ -12317,7 +12220,7 @@ mod tests {
                 }
             }
         }
-        // `NATEMU_ANSWER_CACHE_MB=0` and `16` through `prepare_at_alias`:
+        // An answer cap of 0 and 16 MiB through `prepare_at_alias`:
         for (mb_str, exp_cap) in [("0", 0usize), ("16", 16usize << 20)] {
             let b = prepare_at_alias_with_answer_mb(
                 resident,
@@ -12397,17 +12300,16 @@ mod tests {
         }
         std::fs::remove_file(&path).unwrap();
         // The test hook: a multiple of 16 that holds whatever is placed at once.
-        let region_cap_from = |v: Option<&str>| {
-            let v = v.map(String::from);
-            crate::debug::Settings::default()
-                .with_vars(move |name| if name == "NATEMU_REGION_CAP" { v.clone() } else { None })
-                .map(|d| control_words(&d, 0).region_cap)
+        let region_cap_from = |v: u64| {
+            let mut d = crate::debug::Settings::default();
+            d.store.region_bytes = v;
+            d.validate().map(|()| control_words(&d, 0).region_cap)
         };
-        assert_eq!(region_cap_from(None), Ok(0));
-        assert_eq!(region_cap_from(Some("262144")), Ok(262144));
-        assert_eq!(region_cap_from(Some(&cache::REGION_BYTES.to_string())), Ok(cache::REGION_BYTES));
-        for bad in ["0", "65536", "262152", "134217744", "x", ""] {
-            assert!(region_cap_from(Some(bad)).is_err(), "{bad}");
+        assert_eq!(region_cap_from(0), Ok(0));
+        assert_eq!(region_cap_from(262144), Ok(262144));
+        assert_eq!(region_cap_from(cache::REGION_BYTES), Ok(cache::REGION_BYTES));
+        for bad in [65536, 262152, 134217744] {
+            assert!(region_cap_from(bad).is_err(), "{bad}");
         }
     }
 

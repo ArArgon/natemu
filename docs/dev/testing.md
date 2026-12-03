@@ -465,7 +465,7 @@ The debug tier holds profiling workloads: larger real programs run on natemu to 
 score it. Like `campaign` and `bench` it runs only when named (`--tier debug`), never in smoke, affected or the gate,
 and its cases need the machine to themselves as benchmarks do. Their numbers are never the benchmarks page's: they come
 from natemu's `perf` resident (`{runtime_perf}`, the build the `-profile` bench cases use), which counts and times what
-the resident does at some cost of its own. Each case writes natemu's timing log (`--perf-log`) and sums its `vcpu`
+the resident does at some cost of its own. Each case writes natemu's timing log (`debug.run.perf_log`) and sums its `vcpu`
 lines over the vCPUs (`tests/bench/guest_userland.py`): each resident bucket as a share of the vCPUs' busy time
 (`cpu_ns`: `guest` is translated guest code, `shadow` building shadow page tables, `abort` stage-2 and shadow aborts,
 `host` exits to the host, `tlb` CR3 loads and other TLB flushes, and the rest), the host's translation time
@@ -488,7 +488,7 @@ Its suite `debug` (`tests/bench/family.toml`), 4 vCPUs, 4 GiB, the translation c
 - `speedometer-profile-warm`: the same with the compile cache warm, as `speedometer-natemu-warm` (one untimed boot
   fills it, the profiled boot reuses it), so translating Firefox's own code drops out of the profile.
 - `web-tooling-sample` and `speedometer-sample`: the same workloads (one boot each) under natemu's EL0 sampler, as the
-  bench family's `-sample` cases: the resident with its `perf` and `profile` features (`{runtime_profile}`), `--profile`
+  bench family's `-sample` cases: the resident with its `perf` and `profile` features (`{runtime_profile}`), `debug.profile.name`
   every `{sample_us}` us, then `tests/bench/sample_report.py` with the kernel's symbols and the userland's ELF files,
   which the runner writes as `userland.cpio` in the case folder. Its report (`NAME.report.md`) gives where the vCPUs
   were: samples by kind and place, the top blocks and symbols, block samples by word role (FEX's body, flag words, split
@@ -619,7 +619,7 @@ recorded `fp=*` and judged by failing alone; the family's test lists the only on
 what it records as unverified, and `--gate` refuses to start with `TESTKIT_SEED_FAILURES` or `TESTKIT_SEED_ANSWERS`
 set. Its `expected_without.afp` entries name their deviation (`tests/lib/fp_deviations.py`); in accurate mode only
 those whose deviation that mode keeps (`x87-band-ue-flag`) still apply. `torture32` and `libm32` boot with natemu's
-reuse check on (`check_reuse = true` on the suite: `NATEMU_CHECK_REUSE=1`), so a translated block reused wrongly stops
+reuse check on (`check_reuse = true` on the suite: `debug.translation.check_reuse`), so a translated block reused wrongly stops
 the boot and its tests go missing. Their recipes share `tools/correctness/i386.sh` (gcc's
 32-bit multilib in the sysroot, Debian's i386 packages through a third private apt), which the `x86st` recipe also uses
 for the kernel selftests' `*_32` programs. The answers are files in the repo: each `i386` test's whole output in

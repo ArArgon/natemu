@@ -1,12 +1,8 @@
-//! The debug settings as one typed structure (test-framework clean-up, task E1): every switch a test or a measurement turns
-//! that no user needs, by group. `Default` is natemu's behaviour with none of the old `NATEMU_*` variables set; a launch
-//! file's `[debug.*]` tables are this structure (serde, unknown keys refused). The library reads them from here only:
-//! [`crate::execution::prepare_with_firmware`] takes them, the backing and each vCPU's area carry them, and
-//! `execution::run` writes the resident's control words from them.
-//!
-//! During the clean-up's expand and migrate phases the old variables still work: [`Settings::with_legacy_env`] lays every
-//! one the library read over the settings, with the old parser's rules and messages (they won over flags and the file
-//! before, so they still do). It goes when the library stops reading variables (task C4).
+//! The debug settings as one typed structure (test-framework clean-up): every switch a test or a measurement turns that no
+//! user needs, by group. `Default` is natemu's normal behaviour; a launch file's `[debug.*]` tables are this structure
+//! (serde, unknown keys refused; `natemu-launch` declares each key and `natemu --help-debug` lists them). The library reads
+//! them from here only, never from the environment: [`crate::execution::prepare_with_firmware`] takes them, the backing
+//! and each vCPU's area carry them, and `execution::run` writes the resident's control words from them.
 use natemu_abi::execution::cache;
 use natemu_abi::shadow;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -31,13 +27,13 @@ pub struct Settings {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Run {
-    /// The timing log's file (`NATEMU_PERF_LOG`).
+    /// The timing log's file (`natemu::perf`).
     pub perf_log: Option<PathBuf>,
     /// SIGINFO (Ctrl-T) reports each vCPU (default on).
     pub inspect: bool,
     /// A vCPU in the guest this many seconds without a host exit is forced out (`None`: the launch's default).
     pub watchdog: Option<u64>,
-    /// Each vCPU's trapped-FP, system-instruction and store counters on stderr after the run (`NATEMU_FP_TRAP_COUNTS`).
+    /// Each vCPU's trapped-FP, system-instruction and store counters on stderr after the run.
     pub counters: bool,
 }
 impl Default for Run {
@@ -499,190 +495,6 @@ impl Settings {
         self.translation.hidden().map_err(|e| key("translation.hide_features", e))?;
         Ok(())
     }
-
-    /// The settings with every old `NATEMU_*` variable the library read laid over them, by the old parser's rules and with
-    /// its messages (each names its variable). Transitional: removed when the library stops reading variables (task C4).
-    pub fn with_legacy_env(self) -> std::result::Result<Self, String> {
-        self.with_vars(|name| std::env::var(name).ok())
-    }
-
-    /// [`Settings::with_legacy_env`] over any source of variables (the tests' own).
-    pub(crate) fn with_vars(mut self, var: impl Fn(&str) -> Option<String>) -> std::result::Result<Self, String> {
-        let bad = |name: &str, v: &str, e: String| format!("{name}={v}: {e}");
-        // on/off switches: only `off` turns them off (MISS_FAST, GUARDS, INTERPRETER), `off` or `0` (POOL_LOOKUP).
-        if let Some(v) = var("NATEMU_MISS_FAST") {
-            self.translation.fast_miss = v != "off";
-        }
-        if let Some(v) = var("NATEMU_GUARDS") {
-            self.translation.guards = v != "off";
-        }
-        if let Some(v) = var("NATEMU_INTERPRETER") {
-            self.translation.interpreter = v != "off";
-        }
-        if let Some(v) = var("NATEMU_POOL_LOOKUP") {
-            self.pool.lookup = !matches!(v.as_str(), "off" | "0");
-        }
-        // 0/1 switches (an empty value 0).
-        let zero_one = |name: &str| -> std::result::Result<Option<bool>, String> {
-            match var(name).as_deref() {
-                None => Ok(None),
-                Some("1") => Ok(Some(true)),
-                Some("0" | "") => Ok(Some(false)),
-                Some(v) => Err(bad(name, v, "0 or 1".into())),
-            }
-        };
-        if let Some(b) = zero_one("NATEMU_GUARD_FAR_TEST")? {
-            self.translation.guard_far_test = b;
-        }
-        if let Some(b) = zero_one("NATEMU_CHECK_BLOCK_AT")? {
-            self.translation.check_block_at = b;
-        }
-        if let Some(v) = var("NATEMU_STORE_TEST") {
-            self.store.trampoline_test = match v.as_str() {
-                "0" => false,
-                "1" => true,
-                _ => return Err(bad("NATEMU_STORE_TEST", &v, "0 or 1".into())),
-            };
-        }
-        // Set at all: on.
-        if var("NATEMU_CHECK_LINKS").is_some() {
-            self.translation.check_links = true;
-        }
-        if var("NATEMU_FP_TRAP_COUNTS").is_some() {
-            self.run.counters = true;
-        }
-        if let Some(v) = var("NATEMU_PCID_CHECK") {
-            self.pcid.check = match v.as_str() {
-                "off" => false,
-                "on" => true,
-                _ => return Err(bad("NATEMU_PCID_CHECK", &v, "on or off".into())),
-            };
-        }
-        // Enumerations.
-        fn parsed<T: FromStr<Err = String>>(
-            var: &impl Fn(&str) -> Option<String>,
-            name: &str,
-        ) -> std::result::Result<Option<T>, String> {
-            var(name).map(|v| v.parse::<T>().map_err(|e| format!("{name}={e}"))).transpose()
-        }
-        if let Some(v) = parsed(&var, "NATEMU_LOW_CR3")? {
-            self.pcid.low_cr3 = v;
-        }
-        if let Some(v) = parsed(&var, "NATEMU_RAM_IPA")? {
-            self.memory.ram_ipa = v;
-        }
-        if let Some(v) = parsed(&var, "NATEMU_PIC")? {
-            self.translation.pic = Some(v);
-        }
-        if let Some(v) = parsed(&var, "NATEMU_PIC_TEST")? {
-            self.translation.pic_test = v;
-        }
-        if let Some(v) = parsed(&var, "NATEMU_STOP_TEST")? {
-            self.translation.stop_at = v;
-        }
-        if let Some(v) = parsed(&var, "NATEMU_FAULT_AROUND")? {
-            self.memory.fault_around = v;
-        }
-        let on_off = |name: &str, accept_bool: bool| -> std::result::Result<Option<bool>, String> {
-            match var(name).as_deref() {
-                None => Ok(None),
-                Some("on") => Ok(Some(true)),
-                Some("off") => Ok(Some(false)),
-                Some("true" | "1") if accept_bool => Ok(Some(true)),
-                Some("false" | "0") if accept_bool => Ok(Some(false)),
-                Some(v) => Err(bad(name, v, "on or off".into())),
-            }
-        };
-        if let Some(b) = on_off("NATEMU_WRITABLE_ON_READ", false)? {
-            self.memory.writable_on_read = b;
-        }
-        if let Some(b) = on_off("NATEMU_INLINE_GATHER", true)? {
-            self.translation.inline_gather = b;
-        }
-        if let Some(b) = on_off("NATEMU_INLINE_STRING", true)? {
-            self.translation.inline_string = b;
-        }
-        // Numbers.
-        let number = |name: &str| -> std::result::Result<Option<u64>, String> {
-            var(name).map(|v| v.trim().parse::<u64>().map_err(|e| bad(name, &v, e.to_string()))).transpose()
-        };
-        if let Some(n) = number("NATEMU_PCID_SLOTS")? {
-            check_slots(n).map_err(|e| bad("NATEMU_PCID_SLOTS", &n.to_string(), e))?;
-            self.pcid.slots = n;
-        }
-        if let Some(n) = number("NATEMU_PCID_LIST_MAX")? {
-            match n {
-                0 => return Err(bad("NATEMU_PCID_LIST_MAX", "0", format!("1 to {}", shadow::LIST_MAX))),
-                _ => check_list_max(n).map_err(|_| bad("NATEMU_PCID_LIST_MAX", &n.to_string(), format!("1 to {}", shadow::LIST_MAX)))?,
-            }
-            self.pcid.list_max = n;
-        }
-        if let Some(n) = number("NATEMU_PCID_SUBPOOL")? {
-            match n {
-                0 => return Err(bad("NATEMU_PCID_SUBPOOL", "0", format!("{} to {}", shadow::SUBPOOL_MIN, u32::MAX))),
-                _ => check_subpool(n).map_err(|e| bad("NATEMU_PCID_SUBPOOL", &n.to_string(), e))?,
-            }
-            self.pcid.subpool_pages = n;
-        }
-        if let Some(n) = number("NATEMU_L1_ARENA_CAP")? {
-            self.translation.l1_arena_cap = n;
-        }
-        if let Some(n) = number("NATEMU_REGION_CAP")? {
-            match n {
-                0 => return Err(bad("NATEMU_REGION_CAP", "0", format!("a multiple of 16 from {} to {}", cache::MIN_REGION_CAP, cache::REGION_BYTES))),
-                _ => check_region_bytes(n).map_err(|e| bad("NATEMU_REGION_CAP", &n.to_string(), e))?,
-            }
-            self.store.region_bytes = n;
-        }
-        // The store's limits: their bounds depend on the layout (`prepare` checks them, naming the key).
-        for (name, field) in [
-            ("NATEMU_STORE_CODE_LIMIT", &mut self.store.code_limit),
-            ("NATEMU_STORE_RECORD_LIMIT", &mut self.store.record_limit),
-            ("NATEMU_STORE_L2_LIMIT", &mut self.store.l2_limit),
-            ("NATEMU_STORE_L2_WINDOW", &mut self.store.l2_window),
-            ("NATEMU_STORE_REGION_CAP", &mut self.store.region_chunks),
-        ] {
-            if let Some(v) = var(name) {
-                *field = Some(v.trim().parse::<u64>().map_err(|_| format!("{name}={v:?}: expected unsigned integer"))?);
-            }
-        }
-        let size = |name: &str| -> std::result::Result<Option<usize>, String> {
-            var(name).map(|v| v.parse::<usize>().map_err(|_| bad(name, &v, "a number".into()))).transpose()
-        };
-        let (ring, slots) = (size("NATEMU_POOL_RING_KB")?, size("NATEMU_POOL_INDEX_SLOTS")?);
-        // (Before, one without the other was the production layout.)
-        if ring.is_some() && slots.is_some() {
-            pool_layout(ring, slots).map_err(|e| format!("NATEMU_POOL_RING_KB / NATEMU_POOL_INDEX_SLOTS: {e}"))?;
-            (self.pool.ring_kib, self.pool.index_slots) = (ring, slots);
-        }
-        // Lists and paths.
-        if let Some(v) = var("NATEMU_STORE_TEST_WATCH")
-            && !v.trim().is_empty()
-        {
-            let list: Vec<String> = v.split(',').map(|s| s.trim().to_string()).collect();
-            watch_words(&list).map_err(|e| format!("NATEMU_STORE_TEST_WATCH: {e}"))?;
-            self.store.trampoline_watch = list;
-        }
-        if let Some(v) = var("NATEMU_FEXC_FEATURE_OFF") {
-            let list: Vec<String> = v.split(',').filter(|n| !n.is_empty()).map(String::from).collect();
-            crate::admission::forced_off(&list.join(","))?;
-            self.translation.hide_features = list;
-        }
-        if let Some(v) = var("NATEMU_FEXC_RECORD") {
-            self.translation.record_requests = Some(v.into());
-        }
-        // The guard stop hook exists in `io-test-hooks` builds only (the variable was not read elsewhere).
-        #[cfg(feature = "io-test-hooks")]
-        if let Some(v) = var("NATEMU_GUARD_STOP_TEST") {
-            guard_stop_words(&v).map_err(|e| format!("NATEMU_GUARD_STOP_TEST: {e}"))?;
-            self.translation.guard_stop = Some(v);
-        }
-        // A store test with a stop test is refused, as `run` refused it.
-        if self.store.trampoline_test && self.translation.stop_at != StopAt::None {
-            return Err("NATEMU_STORE_TEST=1 cannot be used together with NATEMU_STOP_TEST".into());
-        }
-        Ok(self)
-    }
 }
 
 #[cfg(test)]
@@ -704,8 +516,6 @@ mod tests {
         assert_eq!((d.translation.pic_test.word(), d.translation.stop_at.word()), (0, 0));
         assert_eq!(d.profile.start, ProfileStart::Run);
         d.validate().unwrap();
-        // No variable set: the overlay changes nothing.
-        assert_eq!(d.clone().with_vars(|_| None).unwrap(), d);
     }
 
     #[test]
@@ -843,117 +653,6 @@ mod tests {
         assert_eq!(serde_json::from_str::<Settings>(&text).unwrap(), d);
         let d: Settings = serde_json::from_str(r#"{"memory":{"fault_around":32},"pcid":{"low_cr3":"always"}}"#).unwrap();
         assert_eq!((d.memory.fault_around, d.pcid.low_cr3), (FaultAround(32), LowCr3::Always));
-    }
-
-    /// The variables lay over the settings with their old rules, and their errors name them.
-    #[test]
-    fn legacy_env_overrides_as_before() {
-        let with = |vars: &[(&str, &str)]| {
-            let vars: Vec<(String, String)> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-            Settings::default().with_vars(move |name| vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()))
-        };
-        // The process environment itself (nextest runs each test in its own process; set and removed at once).
-        {
-            static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            let _held = ENV.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: only this test sets the variable; no thread of it reads the environment meanwhile.
-            unsafe { std::env::set_var("NATEMU_PCID_SLOTS", "2") };
-            let slots = Settings::default().with_legacy_env().map(|d| d.pcid.slots);
-            unsafe { std::env::set_var("NATEMU_PCID_SLOTS", "bad") };
-            let bad = Settings::default().with_legacy_env();
-            unsafe { std::env::remove_var("NATEMU_PCID_SLOTS") };
-            assert_eq!(slots, Ok(2));
-            assert!(bad.unwrap_err().contains("NATEMU_PCID_SLOTS"));
-        }
-        assert_eq!(with(&[("NATEMU_PCID_SLOTS", "2")]).unwrap().pcid.slots, 2);
-        let e = with(&[("NATEMU_LOW_CR3", "bad")]).unwrap_err();
-        assert!(e.contains("NATEMU_LOW_CR3"), "{e}");
-        for (name, value) in [
-            ("NATEMU_PCID_SLOTS", "0"),
-            ("NATEMU_PCID_SLOTS", "9"),
-            ("NATEMU_PCID_CHECK", "yes"),
-            ("NATEMU_PCID_LIST_MAX", "0"),
-            ("NATEMU_PCID_LIST_MAX", "65"),
-            ("NATEMU_PCID_SUBPOOL", "1"),
-            ("NATEMU_GUARD_FAR_TEST", "2"),
-            ("NATEMU_CHECK_BLOCK_AT", "on"),
-            ("NATEMU_L1_ARENA_CAP", "x"),
-            ("NATEMU_WRITABLE_ON_READ", "1"),
-            ("NATEMU_RAM_IPA", "x"),
-            ("NATEMU_FAULT_AROUND", "7"),
-            ("NATEMU_INLINE_GATHER", "x"),
-            ("NATEMU_INLINE_STRING", "x"),
-            ("NATEMU_PIC", "x"),
-            ("NATEMU_PIC_TEST", "x"),
-            ("NATEMU_STOP_TEST", "x"),
-            ("NATEMU_REGION_CAP", "17"),
-            ("NATEMU_STORE_TEST", "2"),
-            ("NATEMU_STORE_TEST_WATCH", "1,2,3"),
-            ("NATEMU_STORE_CODE_LIMIT", "x"),
-            ("NATEMU_POOL_RING_KB", "x"),
-            ("NATEMU_FEXC_FEATURE_OFF", "nosuch"),
-        ] {
-            let e = with(&[(name, value)]).expect_err(name);
-            assert!(e.contains(name), "{name}={value}: {e}");
-        }
-        let d = with(&[
-            ("NATEMU_MISS_FAST", "off"),
-            ("NATEMU_GUARDS", "off"),
-            ("NATEMU_INTERPRETER", "off"),
-            ("NATEMU_POOL_LOOKUP", "0"),
-            ("NATEMU_LOW_CR3", "always"),
-            ("NATEMU_PCID_CHECK", "on"),
-            ("NATEMU_PCID_LIST_MAX", "4"),
-            ("NATEMU_PCID_SUBPOOL", &shadow::SUBPOOL_MIN.to_string()),
-            ("NATEMU_GUARD_FAR_TEST", "1"),
-            ("NATEMU_CHECK_BLOCK_AT", "1"),
-            ("NATEMU_CHECK_LINKS", ""),
-            ("NATEMU_FP_TRAP_COUNTS", "1"),
-            ("NATEMU_L1_ARENA_CAP", "3"),
-            ("NATEMU_WRITABLE_ON_READ", "off"),
-            ("NATEMU_RAM_IPA", "check"),
-            ("NATEMU_FAULT_AROUND", "off"),
-            ("NATEMU_INLINE_GATHER", "0"),
-            ("NATEMU_INLINE_STRING", "off"),
-            ("NATEMU_PIC", "user64"),
-            ("NATEMU_PIC_TEST", "forge"),
-            ("NATEMU_REGION_CAP", &cache::MIN_REGION_CAP.to_string()),
-            ("NATEMU_STORE_TEST", "1"),
-            ("NATEMU_STORE_TEST_WATCH", "0x10, 20"),
-            ("NATEMU_STORE_CODE_LIMIT", "4096"),
-            ("NATEMU_STORE_RECORD_LIMIT", "8192"),
-            ("NATEMU_STORE_L2_LIMIT", "3"),
-            ("NATEMU_STORE_L2_WINDOW", "4"),
-            ("NATEMU_STORE_REGION_CAP", "5"),
-            ("NATEMU_POOL_RING_KB", "64"),
-            ("NATEMU_POOL_INDEX_SLOTS", "8"),
-            ("NATEMU_FEXC_FEATURE_OFF", "afp"),
-            ("NATEMU_FEXC_RECORD", "/x/requests"),
-        ])
-        .unwrap();
-        let (t, p, st) = (&d.translation, &d.pcid, &d.store);
-        assert!(!t.fast_miss && !t.guards && !t.interpreter && !d.pool.lookup);
-        assert_eq!((p.low_cr3, p.check, p.list_max, p.subpool_pages), (LowCr3::Always, true, 4, shadow::SUBPOOL_MIN as u64));
-        assert!(t.guard_far_test && t.check_block_at && t.check_links && d.run.counters);
-        assert_eq!(t.l1_arena_cap, 3);
-        assert!(!d.memory.writable_on_read && !t.inline_gather && !t.inline_string);
-        assert_eq!((d.memory.ram_ipa, d.memory.fault_around), (RamIpa::Check, FaultAround(0)));
-        assert_eq!((t.pic, t.pic_test), (Some(Pic::User64), PicTest::Forge));
-        assert_eq!((st.region_bytes, st.trampoline_test), (cache::MIN_REGION_CAP, true));
-        assert_eq!(st.watch_words(), Ok([0x10, 0x20]));
-        assert_eq!(
-            (st.code_limit, st.record_limit, st.l2_limit, st.l2_window, st.region_chunks),
-            (Some(4096), Some(8192), Some(3), Some(4), Some(5))
-        );
-        assert_eq!((d.pool.ring_kib, d.pool.index_slots), (Some(64), Some(8)));
-        assert_eq!(t.hide_features, ["afp"]);
-        assert_eq!(t.record_requests.as_deref(), Some(std::path::Path::new("/x/requests")));
-        d.validate().unwrap();
-        // Anything but `off` keeps the on/off switches on; one of the two pool sizes alone is the production layout.
-        let d = with(&[("NATEMU_MISS_FAST", "on"), ("NATEMU_GUARDS", "1"), ("NATEMU_POOL_RING_KB", "64")]).unwrap();
-        assert!(d.translation.fast_miss && d.translation.guards && d.pool.ring_kib.is_none());
-        // A store test beside a stop test is refused, as before.
-        assert!(with(&[("NATEMU_STORE_TEST", "1"), ("NATEMU_STOP_TEST", "tail")]).is_err());
     }
 
     #[test]

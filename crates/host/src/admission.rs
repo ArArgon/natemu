@@ -58,7 +58,7 @@ pub(crate) enum Class {
     Required,
     /// Runs without it, but a guest-visible result differs from x86 (AFP): the startup line names it.
     Exactness,
-    /// A fallback exists; fexc gets `name=0` and emits FEX's fallback (the fallback gate, `NATEMU_FEXC_FEATURE_OFF`).
+    /// A fallback exists; fexc gets `name=0` and emits FEX's fallback (the fallback gate, `debug.translation.hide_features`).
     Speed,
     /// Used only when a command-line option asks for it (SB, CSV3).
     Option,
@@ -217,17 +217,15 @@ pub(crate) fn feature_overrides(supported: u64) -> Vec<String> {
         .map(|(_, f)| format!("{}=0", f.name))
         .collect()
 }
-/// The feature bits `NATEMU_FEXC_FEATURE_OFF` (comma-separated fexc names; test only: the fallback gate, plan section 2.2a)
-/// names. An unknown name is an error, and so is one that is not a Speed or Exactness feature (Required ones have no off
+/// The feature bits `debug.translation.hide_features` (comma-separated fexc names; test only: the fallback gate, plan
+/// section 2.2a) names. An unknown name is an error, and so is one that is not a Speed or Exactness feature (Required ones have no off
 /// path, the rest changes nothing or cannot be read from the vCPU). The caller clears them from `supported`; admission's subset check is unaffected.
 pub(crate) fn forced_off(list: &str) -> Result<u64, String> {
     (list.split(',').filter(|n| !n.is_empty()))
         .try_fold(0, |bits, name| match FEATURES.iter().position(|f| f.name == name) {
             Some(i) if matches!(FEATURES[i].class, Speed | Exactness) => Ok(bits | 1 << i),
-            Some(_) => Err(format!(
-                "NATEMU_FEXC_FEATURE_OFF: {name} is not a speed or exactness feature"
-            )),
-            None => Err(format!("NATEMU_FEXC_FEATURE_OFF: unknown feature {name:?}")),
+            Some(_) => Err(format!("{name} is not a speed or exactness feature")),
+            None => Err(format!("unknown feature {name:?}")),
         })
 }
 

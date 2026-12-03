@@ -125,7 +125,7 @@ impl Probe {
         let names = self.inexact();
         (FEATURES.iter()).filter(|f| names.contains(&f.name)).map(|f| f.arm).collect()
     }
-    /// The fexc feature bits fexc is told: those this vCPU can execute, less `NATEMU_FEXC_FEATURE_OFF`'s.
+    /// The fexc feature bits fexc is told: those this vCPU can execute, less `debug.translation.hide_features`.
     pub(crate) fn supported(&self) -> u64 {
         supported_features(&self.id) & !self.forced_off
     }
@@ -341,7 +341,7 @@ mod tests {
         assert_eq!(probe(|p| p.forced_off = 1 << index("afp")).lines(&LAUNCH)[1], "natemu: fp: fast mode, degraded (host lacks FEAT_AFP)");
     }
 
-    /// The startup line and the supported set follow the effective set: `NATEMU_FEXC_FEATURE_OFF=afp` on a host with AFP
+    /// The startup line and the supported set follow the effective set: `debug.translation.hide_features = ["afp"]` on a host with AFP
     /// prints the degraded fp line and clears the bit fexc is told; forcing a Speed feature off changes neither the line nor a Required item.
     #[test]
     fn a_forced_off_afp_is_a_host_without_afp() {

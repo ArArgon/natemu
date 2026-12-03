@@ -112,22 +112,15 @@ const SLOW_CALL: Duration = Duration::from_secs(2);
 /// depth 16 or four readers; 25 µs caught the next depth-1 kick but cost about 45% more host CPU per I/O, past the
 /// 20% bound. So both are off by default. The owner's can be made adaptive: its window then follows what its waits
 /// show, by the rule of the vCPU's halt polling (`natemu_abi::execution::halt_poll::next`), from [`OWNER_SPIN_MIN`] up
-/// to `NATEMU_IO_SPIN_MAX_US` (at most 1 ms; default [`OWNER_SPIN_MAX`], none): it opens while kicks keep arriving
+/// to [`OWNER_SPIN_MAX`] (none: the adaptive spin is off): it opens while kicks keep arriving
 /// just after the owner went to sleep and closes when the device goes idle. Measured with the vCPU's halt polling
 /// (`natemu_abi::execution::HALT_POLL_MAX_US`, which has the figures): both at 50 us or more nearly double depth-1
 /// reads for 35-45% more host CPU per I/O, past the bound; the adaptive spin alone gains about 10% for 60% more.
-/// `NATEMU_IO_SPIN_US=OWNER,WORKER` fixes both spins instead (calibration on other hosts).
 const WORKER_SPIN_US: u64 = 0;
 const OWNER_SPIN_MIN: Duration = Duration::from_micros(10);
 const OWNER_SPIN_MAX: Duration = Duration::ZERO;
 fn owner_spin_max() -> Duration {
-    static MAX: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
-    *MAX.get_or_init(|| {
-        let us = std::env::var("NATEMU_IO_SPIN_MAX_US")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok());
-        us.map_or(OWNER_SPIN_MAX, |us| Duration::from_micros(us.min(1000)))
-    })
+    OWNER_SPIN_MAX
 }
 /// Holding a completion's interrupt back while the vCPU it goes to is running (PCI with MSI-X; `Virtio::target_running`).
 /// A guest that submits faster than it sleeps (one thread at depth 16) otherwise pays, per request, an exit for its kick
@@ -139,8 +132,7 @@ fn owner_spin_max() -> Duration {
 /// holding until the vCPU halts made each of two threads on a vCPU block every 16 requests, and each switch between
 /// them (a CR3 load) resets the vCPU's shadow tables (four jobs at depth 16 on two vCPUs: 117k to 69k IOPS).
 /// The bounds are checked on every pass of the owner: a request it runs itself (a lone one, `Pool::inline`) delays
-/// a held interrupt by that disk call. Holds that gather too little are backed off ([`Holds`]). `NATEMU_BLK_HOLD=IDLE_US,MAX_US,COUNT` sets the bounds
-/// (a 0: never hold). M2 Max, 2 vCPUs, fio at 4 KiB: one job at depth 16 about 40k to 100k IOPS (host CPU per request
+/// a held interrupt by that disk call. Holds that gather too little are backed off ([`Holds`]). M2 Max, 2 vCPUs, fio at 4 KiB: one job at depth 16 about 40k to 100k IOPS (host CPU per request
 /// 32 to 16 us), mixed 39k to 80k, four jobs 117k to about 135k; depth 1 and 128 KiB requests unchanged.
 #[derive(Clone, Copy)]
 struct Hold {
@@ -163,21 +155,7 @@ fn hold() -> Option<Hold> {
         count: 3,
     });
     #[cfg(not(test))]
-    {
-        static HELD: std::sync::OnceLock<Option<Hold>> = std::sync::OnceLock::new();
-        *HELD.get_or_init(|| {
-            let set = std::env::var("NATEMU_BLK_HOLD").ok().and_then(|v| {
-                let mut parts = v.split(',').map(|p| p.trim().parse::<u64>().ok());
-                Some((parts.next()??, parts.next()??, parts.next()??))
-            });
-            let hold = set.map_or(HOLD, |(idle, max, count)| Hold {
-                idle: Duration::from_micros(idle.min(1000)),
-                max: Duration::from_micros(max.min(10_000)),
-                count: count.min(1024) as usize,
-            });
-            (!hold.idle.is_zero() && !hold.max.is_zero() && hold.count != 0).then_some(hold)
-        })
-    }
+    Some(HOLD)
 }
 /// The owner's account of held interrupts ([`Hold`]): when the first held completion was published, how many each
 /// queue holds, and each queue's back-off.
@@ -244,17 +222,7 @@ impl Holds {
 }
 /// The owner's fixed spin (`None`: adaptive) and the worker's.
 fn spins() -> (Option<Duration>, Duration) {
-    static SPINS: std::sync::OnceLock<(Option<Duration>, Duration)> = std::sync::OnceLock::new();
-    *SPINS.get_or_init(|| {
-        let us: Option<(u64, u64)> = std::env::var("NATEMU_IO_SPIN_US").ok().and_then(|v| {
-            let (o, w) = v.split_once(',')?;
-            Some((o.trim().parse().ok()?, w.trim().parse().ok()?))
-        });
-        match us {
-            Some((o, w)) => (Some(Duration::from_micros(o)), Duration::from_micros(w)),
-            None => (None, Duration::from_micros(WORKER_SPIN_US)),
-        }
-    })
+    (None, Duration::from_micros(WORKER_SPIN_US))
 }
 /// The owner's next adaptive spin after a wait that began with `spin`, took `took` and found the bell rung or not.
 fn owner_spin(

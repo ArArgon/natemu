@@ -1,6 +1,6 @@
 //! PCID gain study (`pcid-study` builds only; measurement, never a default build): what a (CR3, PCID) design could keep.
 //! It models the TLB a PCID Linux guest would have: [`SPACES`] address spaces by CR3 value (found, else taken round-robin,
-//! as Linux takes its 6 dynamic ASIDs), each one set, or with `NATEMU_PCID_STUDY_PTI` set at build time a kernel and a
+//! as Linux takes its 6 dynamic ASIDs), each one set, or with `PTI` true a kernel and a
 //! user set (page-table isolation: the two roots differ in bit 12), plus one set for the kept half's global shadows.
 //! A set holds, by 2 MiB region, which 4 KiB pages had a shadow, by space and read/write. A load of another CR3 keeps
 //! the old sets. What a PCID guest's TLB loses too clears them: a load of the current CR3 (both sets of the space), a
@@ -17,7 +17,8 @@ mod on {
     use natemu_abi::execution::cache::{PCID_STUDY, pcid_study::*};
     use natemu_abi::execution::perf::*;
 
-    const PTI: bool = option_env!("NATEMU_PCID_STUDY_PTI").is_some();
+    /// Page-table isolation modelled (a kernel and a user set per space): false; set it true to study a PTI guest.
+    pub(super) const PTI: bool = false;
     const SPACES: usize = 6;
     const SLOTS: usize = 2 * SPACES;
     const GLOBAL_SET: usize = SLOTS;

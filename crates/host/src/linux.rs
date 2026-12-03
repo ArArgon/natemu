@@ -24,14 +24,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-/// The disk's request queues over PCI: one per vCPU, at most `virtio::MAX_QUEUES`; `NATEMU_BLK_QUEUES` overrides it
-/// (calibration and comparison; 1 is the single queue of the MMIO transport). Measured on an M2 Max (November 14,
+/// The disk's request queues over PCI: one per vCPU, at most `virtio::MAX_QUEUES` (1 is the single queue of the MMIO
+/// transport). Measured on an M2 Max (November 14,
 /// 2026, 2 vCPUs, against one queue): depth-1 4 KiB direct reads 75-77 -> 111 MB/s for 74 -> 46 us of host CPU per
 /// request (a request no longer wakes a second vCPU), four fio readers at depth 16 +37%; but one fio job at depth 16
 /// now submits and completes on one vCPU: mixed 4 KiB 54-56k -> 33-37k IOPS, sequential 128 KiB writes about -17%.
-/// `asked` is [`Boot::blk_queues`].
-fn disk_queues(vcpus: usize, asked: Option<usize>) -> usize {
-    asked.unwrap_or(vcpus).clamp(1, crate::virtio::MAX_QUEUES)
+fn disk_queues(vcpus: usize) -> usize {
+    vcpus.clamp(1, crate::virtio::MAX_QUEUES)
 }
 
 /// How a virtio device is attached to the guest.
@@ -524,9 +523,8 @@ pub struct Boot {
     /// The VM's debug settings ([`crate::debug`]; default [`crate::debug::Settings::default`], the old variables unset): the
     /// reuse check, the page record, demand reads and fault-around, inline gathers, the template pool
     /// (`debug.pool.enabled`, on by default: the gate passed, November 14: configure -3.3%, make -1.8% wall), the test
-    /// functions, the debug console and the exit counters among them. The `natemu` CLI and the test driver fill them;
-    /// [`Boot::prepare`] lays the old `NATEMU_*` variables over them (`Settings::with_legacy_env`, until the clean-up's
-    /// contract step).
+    /// functions, the debug console and the exit counters among them. The `natemu` CLI and the test driver fill them
+    /// from the launch file and `--set` (`natemu-launch`).
     pub debug: Arc<crate::debug::Settings>,
     /// Debug: admission's code-shape check on every object (`Compiler::shape`; the test driver's `boot-linux --code-shape`).
     pub code_shape: bool,
@@ -536,15 +534,12 @@ pub struct Boot {
     /// advertises RDCL_NO when the host also has FEAT_CSV3, so a default command line then boots with PTI off.
     /// `--speculation-barriers` / `engine.speculation_barriers`.
     pub speculation_barriers: bool,
-    /// AFP accurate plan chunk 1: accurate floating-point mode (`Compiler::accurate_fp`; `--fp accurate` / `NATEMU_FP`). Default fast.
+    /// AFP accurate plan chunk 1: accurate floating-point mode (`Compiler::accurate_fp`; `engine.fp`). Default fast.
     pub accurate_fp: bool,
     /// Expose the modern virtio entropy device (native entropy, copied completions).
     pub rng: bool,
     /// The disks, in the order the guest sees them (each with its own transport; `transports.disk` is not read here).
     pub disks: Vec<DiskSpec>,
-    /// Request queues per PCI disk instead of one per vCPU ([`disk_queues`]); default `NATEMU_BLK_QUEUES` as
-    /// [`Boot::new`] finds it, else none. The number shows in each PCI disk's configuration space (its MSI-X table size).
-    pub blk_queues: Option<usize>,
     /// Expose the virtio network device on user-mode NAT ([`crate::virtio::Slirp`]).
     pub net: bool,
     /// Static localhost forwards and explicit host-loopback access; requires `net`.
@@ -637,7 +632,6 @@ impl Boot {
             accurate_fp: false,
             rng: false,
             disks: Vec::new(),
-            blk_queues: std::env::var("NATEMU_BLK_QUEUES").ok().and_then(|v| v.parse::<usize>().ok()),
             net: false,
             net_options: crate::virtio::SlirpOptions::default(),
             consoles: Vec::new(),
@@ -716,13 +710,6 @@ impl Boot {
         Ok(())
     }
 
-    /// The VM's debug settings: [`Boot::debug`] with the old variables the library read laid over them
-    /// ([`crate::debug::Settings::with_legacy_env`]: `execution::run` let them win over every driver's values before, so they
-    /// still do; transitional, until the clean-up's contract step).
-    fn debug_settings(&self) -> Result<Arc<crate::debug::Settings>> {
-        Ok(Arc::new((*self.debug).clone().with_legacy_env()?))
-    }
-
     /// Loads everything into a new backing and builds the devices; nothing runs yet.
     pub fn prepare(self) -> Result<Prepared> {
         if self.firmware.is_some() {
@@ -741,7 +728,7 @@ impl Boot {
             &[],
             self.shadow_pool_pages,
             self.shared_code_mib,
-            self.debug_settings()?,
+            self.debug.clone(),
         )?;
         let plan = plan_tables_with(
             self.vcpus,
@@ -839,7 +826,7 @@ impl Boot {
             &firmware.image,
             self.shadow_pool_pages,
             self.shared_code_mib,
-            self.debug_settings()?,
+            self.debug.clone(),
         )?;
         let loaded = boot::firmware::loaded(&firmware);
         let lost = self.lost_ticks;
@@ -969,7 +956,7 @@ impl Boot {
                     let disk = crate::virtio::Virtio::block_image(irqs.clone(), gsi, image)?;
                     if p.pci {
                         // One request queue per vCPU: the guest then takes each completion on the vCPU that sent the request.
-                        disk.block_queues(disk_queues(self.vcpus, self.blk_queues))?;
+                        disk.block_queues(disk_queues(self.vcpus))?;
                     }
                     disk
                 }
@@ -1531,7 +1518,7 @@ impl Prepared {
             })
         {
             eprintln!(
-                "natemu: the resident was built with its `perf` feature but the performance log is off (NATEMU_PERF_LOG): its accounting slows every resident entry"
+                "natemu: the resident was built with its `perf` feature but the performance log is off (debug.run.perf_log): its accounting slows every resident entry"
             );
         }
         // AFP accurate plan chunk 6: `debug.run.counters` (the old `NATEMU_FP_TRAP_COUNTS=1`) reports each vCPU's trapped-FP
@@ -1596,7 +1583,7 @@ impl Prepared {
     }
     /// Where COM1's input comes from (default none), set before [`Prepared::run`]: a thread feeds it to the UART for the
     /// run ([`uart::feed`]; Ctrl-A x cancels the run). [`serial_stdin`] gives the process's standard input
-    /// (`--serial-stdin` / `NATEMU_SERIAL_STDIN`).
+    /// (`--serial-stdin` / `serial.stdin`).
     pub fn serial_input(&self, input: Box<dyn Read + Send>) {
         *self.serial_input.lock().unwrap_or_else(|e| e.into_inner()) = Some(input);
     }
@@ -1999,7 +1986,7 @@ mod tests {
         let d = &*boot.debug;
         assert_eq!(d, &crate::debug::Settings::default());
         // check_reuse false, page_currency PAGES_ON, writable_on_read true, fault_around DEFAULT_WINDOW, inline_gather true,
-        // pool true, pci_testdev and mapped_testdev false, debugcon none; NATEMU_FP_TRAP_COUNTS unset.
+        // pool true, pci_testdev and mapped_testdev false, debugcon none; no exit counters.
         assert!(!d.translation.check_reuse);
         assert_eq!(d.translation.page_currency.word(), exec::cache::PAGES_ON);
         assert!(d.memory.writable_on_read);
@@ -2127,7 +2114,6 @@ mod tests {
         let describe = |all_pci: bool| {
             let mut boot = Boot::new(&resident, "fexc", boot::tests::image(0x1000));
             (boot.ram, boot.vcpus, boot.code_bytes) = (64 << 20, 2, exec::cache::MAX_BLOCK_BYTES);
-            boot.blk_queues = None; // one queue per vCPU whatever NATEMU_BLK_QUEUES says, as at the recording
             let (some, other) = if all_pci { (Transport::Pci, Transport::Pci) } else { (Transport::Mmio, Transport::Pci) };
             (boot.rng, boot.net) = (true, true);
             boot.transports = Transports { disk: some, net: other, rng: some, console: other };

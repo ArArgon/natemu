@@ -1,5 +1,5 @@
 //! Performance phase, first chunk (`docs/restructure/perf-plan.md` §2): a timing log of a run, off unless the embedder
-//! calls [`enable`] (the test driver's `boot-linux` does when `NATEMU_PERF_LOG=FILE` is set). Off, the service loop
+//! calls [`enable`] (`natemu` and the test drivers do when the launch sets `debug.run.perf_log`). Off, the service loop
 //! only tests whether its vCPU has a [`Recorder`]; nothing is timed or written.
 //!
 //! FILE gets one line per process phase (`mark NAME NS`, [`mark`]) and one JSON line per vCPU at its end (`vcpu {..}`:
