@@ -255,7 +255,7 @@ Set aside, with the reason; each can return when its reason changes.
 - Indirect-jump inline cache, step 1: reverted November 24 (7-12% slower on `guest-luajit-interp`).
 - Compile-ahead (compiling a block's exits before they run): prototyped, no wall-time gain.
 - Carrying the hot set across a capacity flush: `docs/restructure/flush-policy-plan.md`, not built (prototype 1-4% slower).
-- Keeping translation state per CR3 root without PCID: `docs/restructure/root-retention-plan.md`, not built (no gain).
+- Keeping translation state per CR3 root without PCID: `docs/work/root-retention-plan.md`, not built (no gain).
 - Frame-keyed user code with a per-vCPU code TLB: `docs/restructure/frame-keyed-plan.md`, designed, not built.
 - Page-crossing stores, step B: `docs/restructure/split-check-plan.md`, not built.
 - Position-independent translations, stage 4: `docs/restructure/pic-plan.md`, not started.
