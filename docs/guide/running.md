@@ -70,3 +70,21 @@ only on its own localhost. Each running VM needs its own Mac ports. UDP forwards
 `host_loopback = true`, which also lets the guest reach the Mac's own localhost at `10.0.2.2`; turn that on only if you
 trust the guest, because it exposes every service listening on the Mac's localhost. The full rules are in
 [Configuration](configuration.md).
+
+## A bigger disk
+
+A disk image file can be made bigger while the VM is stopped; the file only takes the space the guest uses. For
+example, to make `disk.raw` 16 GiB:
+
+```sh
+python3 -c 'import os; os.truncate("disk.raw", 16 << 30)'
+```
+
+Then, once, inside a Debian guest: `apt install cloud-guest-utils && growpart /dev/vda 1 && resize2fs /dev/vda1`.
+
+## The translation cache
+
+natemu keeps the code it has translated in `~/Library/Caches/natemu/fexc`, so later runs start faster. It limits the
+folder's size itself, dropping what no run has used for longest. To empty it, delete the folder while no natemu runs.
+`engine.compile_cache` in the launch file names another folder, or `"off"` keeps nothing
+([Configuration](configuration.md)).

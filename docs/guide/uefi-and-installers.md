@@ -8,9 +8,13 @@ it. This is also how you run an installer from an ISO and install to a disk. The
 
 - UEFI firmware: an OVMF image (`OVMF.fd`, or `OVMF_CODE.fd` and `OVMF_VARS.fd`). natemu does not ship one. Build it as
   [configuration](configuration.md#booting-through-uefi) shows, or let the tests build it
-  (`tools/natemu-test prepare tests/boot -k fw-shell-natemu`).
+  (`tools/natemu-test prepare tests/boot -k fw-shell-natemu`). The quickest source is Homebrew's QEMU:
+  `brew install qemu` installs `/opt/homebrew/share/qemu/edk2-x86_64-code.fd` and `edk2-i386-vars.fd`, which boot
+  as the pair `code` and `vars` below. That build was not made for natemu's timer, so the firmware's own timed waits
+  take about 42 times as long (a 2-second wait for a key takes over a minute): press Enter at a menu rather than wait.
+  Its `edk2-x86_64-secure-code.fd` is a Secure Boot build and does not work.
 - The `fexc` compiler build, as for any natemu boot, and 2 GiB of RAM or more.
-- A disk image, or an installer ISO and an empty disk file to install to (for example `truncate -s 10G target.raw`).
+- A disk image, or an installer ISO and an empty disk file to install to (for example `python3 -c 'import os; os.truncate("target.raw", 10 << 30)'`).
 
 ## Booting a disk image
 
@@ -22,7 +26,9 @@ ram = "2G"
 fexc = "build/fexc"
 
 [boot.uefi]
-image = "OVMF.fd"
+image = "OVMF.fd"             # or, with Homebrew's QEMU (above):
+# code = "/opt/homebrew/share/qemu/edk2-x86_64-code.fd"
+# vars = "/opt/homebrew/share/qemu/edk2-i386-vars.fd"
 nvram = "debian.nvram"
 
 [[disk]]
