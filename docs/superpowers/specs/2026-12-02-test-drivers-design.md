@@ -19,6 +19,10 @@ marked **[assumed]** and listed in [section 10](#10-decisions).
 - A check is the smallest thing with its own name and verdict: one program, one litmus test, one boot check. Units
   are only how the framework packs checks onto cores; a test never names one, and you write no shards.
 - The framework keeps long work off slow cores. Smoke is a named set of checks, each reported under its own name.
+- A benchmark is one indivisible run of the whole machine. It reports a few pass/fail checks and named metrics
+  (numbers with units, repeats and noise) in one format; `bench compare` says per metric what changed.
+- Every number (a metric, a duration) is stored under the machine that produced it, with the conditions that move it.
+  Two machines' numbers are never compared by accident.
 - The framework answers "how is my run going", "what changed between two runs" and "is this benchmark change real".
   Nobody reads run folders by hand.
 - Every test keeps checking exactly what it checks today. Today's check names stay.
@@ -139,7 +143,7 @@ The declarative form is a convenience over `run`; a base driver's default `run` 
 | `ProgramCorpus` | builds the corpus, expands cases (a prepared input), runs batches through natemu-host, looks up answers, records checks | `testkit/harness/programs.py`; 48 scripts on `testkit/program_harness.py` |
 | `LinuxBoot` | guest files, natemu sessions from the case's launch, serial capture, timeouts, the kernel BUG/Oops/panic refusal (`testkit.results.FORBIDDEN`) | io, devices, diag, system and boot cases |
 | `Session` | a pty console, transcript, per-step progress timeouts, snapshots | `run_fw_boot.py`, `run_fw_install.py`, `run_fw_shell.py`, `run_fw_gui.py` |
-| `Bench` | the whole machine, platform devices off, builds at a revision, per-machine records, noise, one definition of `t0` | `testkit/harness/bench.py` over `tools/bench` |
+| `Bench` | one indivisible group on the whole machine, platform devices off, builds at a revision, checks and metrics (4.10a), records per machine (4.10b), noise, one definition of `t0` | `testkit/harness/bench.py` over `tools/bench` |
 | `Static` | no VM, a served fexc | `tests/static`, the `tools/fexc` checks |
 | `Units` | nextest and pytest | `testkit/harness/units.py` |
 | `Campaign` | as today, its `verdict` functions unchanged | `testkit/harness/campaign.py` |
@@ -433,6 +437,44 @@ reviewed one-line change). Initial reasons from the investigation: `cold-store`,
 feature go to a Mac that has it). On each Mac, in its own worktree at that commit, someone runs `natemu-test run --gate
 --part PLAN:m4`. `natemu-test combine RUN ...` merges with today's `--with-run` rules, checks the runs share the commit,
 and names the Mac of each item. A benchmark selection is refused. Starting parts over ssh is a later addition.
+
+### 4.10a Benchmarks: checks and metrics (owner-approved, December 3)
+
+A benchmark run is **one indivisible group**: one boot (or one micro run), the whole machine. Inside it are two kinds of
+result, both written through `ctx.results`:
+
+- **Checks**, few and pass/fail under the normal check rules: booted, finished, output verified (today's `VERIFY`
+  markers in `tools/bench/run.py`, the end-point line in `tools/bench/boot.py`, the native-model GPRs in
+  `tools/bench/run_natemu.py`).
+- **Metrics**: named numbers with a unit, one per sub-item, `ctx.results.metric(name, value, unit, better='lower')`
+  with its repeats: SciMark's fft, sor, monte-carlo, sparse, lu and composite; a browser benchmark's suites and steps
+  (`run_speedometer.py`, `run_desktop.py`); guest workload walls and phases (`run.py`'s `wall_s`, `phases`); boot and
+  firmware-boot event times (`boot.py`, `fwboot.py`); micro ns per instruction (`run_natemu.py`); glmark2 scenes, Web
+  Tooling tools, census counts. The framework stores each with its repeats, spread, machine (4.10b) and commit.
+
+This replaces each runner's own output shape: today `bench.jsonl` (`run.py` and others), `boots.jsonl`, `fwboot.json`
+and `fwboot.jsonl`, `result.json` (speedometer, glmark2, desktop, web tooling), `results.json` (`run_natemu.py`) and the
+reports' `report.json` all differ, and `tests/bench/speedometer_ab.py` reads two of them. Analyses (`sample_report.py`,
+`census_report.py`, the desktop windows) stay where they are and read the metrics file; their reports stay case outputs.
+
+The terminal shows one line per benchmark: its checks' verdict and its headline metrics (declared by the driver).
+`bench compare BASE TIP` (4.11) lists per metric old → new, change in %, noise, and `CHANGED` or `within noise`; its
+output is what [benchmarks](../../dev/benchmarks.md) is updated from, with case, machine, commit and date. Converting a
+runner keeps its numbers: the stage-5 A/B (6.4) compares the old runner's numbers with the new metrics on one machine.
+
+### 4.10b Machines: the key of every recorded number (owner-approved, December 3)
+
+Every recorded number (metrics, check durations, noise) is keyed by the **machine**, never the chip: a stable id from
+the hardware UUID (`testkit/host.py` reads `IOPlatformUUID`; the bench folder already uses it,
+`<run>/bench/<machine id>/`) plus a readable name from per-machine configuration. Each record also stores the
+**conditions** that move numbers: chip, P and E core counts, memory, macOS version, AC power, and other load seen during
+the run.
+
+- History and noise are per machine and per metric; durations per machine and core class.
+- `bench compare` requires one machine id on both sides; differing conditions on that machine (a macOS update, battery
+  power, foreign load) are flagged on the result, not hidden.
+- Comparing two machines by accident is impossible: no command takes records of two machine ids as an A/B. A labelled
+  cross-machine report may exist; it is never a change's A/B and never the benchmark page's numbers.
 
 ### 4.11 Statistics
 
