@@ -4,6 +4,7 @@ Whole-eight-byte preflight including all-zero masks is our permitted implementat
 Faults preserve memory, MMX/x87 and SIMD state; success changes only selected bytes and TOP/FTW.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 from testkit import launch, program_harness  # noqa: E402
 import argparse, json, pathlib, struct, subprocess, sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -121,7 +122,7 @@ def main():
                 if v['memory'][0]['data']!=expected.hex():problems.append('masked bytes differ')
         results.append(dict(name=c['name'],ok=not problems,problems=problems))
         if problems:print('FAIL',c['name'],str(problems)[:300],flush=True)
-    (a.out/'results.json').write_text(json.dumps(results,indent=1)+'\n')
+    tkr.from_rows(results).write(a.out/'results.json')
     bad=sum(not r['ok'] for r in results);print(f'{len(results)} cases, {len(results)-bad} passed, {bad} failed')
     sys.exit(bool(bad))
 if __name__ == '__main__':

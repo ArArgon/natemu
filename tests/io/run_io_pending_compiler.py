@@ -7,6 +7,7 @@ observations use production copy windows or the final post-VM driver report.
 Run by the io family (tests/io/family.toml, suite io-program) with --no-lock; alone it takes the VM lock itself.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse
 import copy
 import fcntl
@@ -82,8 +83,7 @@ def records(stderr):
 
 def judge(meta, report, states, memories, pending, stderr, exitcode, timeout):
     errors = []
-    def require(ok, reason):
-        if not ok: errors.append(reason)
+    require = tkr.Results(errors=errors).need
     require(exitcode == 0 and not timeout, 'VM failed/timed out')
     require('teardown: vcpus 2 joined 2 destroyed 2 vm_destroy 0 children none' in stderr.splitlines(), 'unclean teardown')
     require(report['io_pending'] == pending and pending['posted'] == [True, True], 'missing posted requests or report mismatch')
@@ -251,7 +251,7 @@ def main():
         report = json.loads((args.out / 'stdout.log').read_text())
         result['errors'] = judge(meta, report, state, memory, pending, stderr, process.returncode, timeout)
     except (ValueError, KeyError, TypeError, IndexError, struct.error) as error: result['errors'] = [f'invalid report: {error}']
-    result['pass'] = not result['errors']; (args.out / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
+    result['pass'] = not result['errors']; (args.out / 'result.json').write_text(json.dumps(result, indent=2) + '\n'); tkr.from_errors(result['errors']).write(args.out / 'results.json')
     print(json.dumps(result, indent=2)); return 0 if result['pass'] else 1
 
 

@@ -37,6 +37,7 @@ from shared code, and from absolute code into shared) and the host's link audit 
 
 Run by tools/natemu-test (tests/system/family.toml), which holds the VM lock; exit 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 from testkit import launch  # noqa: E402
 from testkit.launchfile import LaunchFile  # noqa: E402
 import argparse, json, os, pathlib, subprocess, sys, types
@@ -288,7 +289,7 @@ def main():
               f"{total[SAME]}/{total[CHECKED]}/{total[ABS_TO_SHARED]}, tails built/at a resume {tail[0]}/{tail[1]})", flush=True)
         failed += [mode] * bool(bad)
         results.append((mode, bad))
-    (a.out / 'results.json').write_text(json.dumps({'results': [{'name': m, 'outcome': 'fail' if b else 'match', 'diffs': b} for m, b in results]}) + '\n')
+    tkr.from_entries([{'name': m, 'outcome': 'fail' if b else 'match', 'diffs': b} for m, b in results]).write(a.out / 'results.json')
     return int(bool(failed))
 
 

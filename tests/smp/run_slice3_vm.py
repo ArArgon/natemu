@@ -140,6 +140,7 @@ translates their page (`finish`, `finish-late`), as `coherence` (expected states
 `--launch FILE` is the case's launch (tests/smp/family.toml `{launch}`): natemu-host reads its settings from it, and a
 mode's run-time settings go on top as `--set`. Writes DIR/<mode>.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse, collections, concurrent.futures as cf, json, os, pathlib, random, re, subprocess, sys
 from raw_root import RAW_ROOT
 
@@ -168,8 +169,8 @@ def write_results(out, entries):
     an empty diffs list is a match. Written beside the mode's own file; the mode's checks and exit status are unchanged."""
     cases = {}
     for name, diffs in entries: cases.setdefault(name, []).extend(diffs)
-    (out / 'results.json').write_text(json.dumps({'results': [{'name': n, 'outcome': 'fail' if d else 'match', 'diffs': [str(x) for x in d]}
-                                                              for n, d in cases.items()]}, indent=1) + '\n')
+    tkr.from_entries([{'name': n, 'outcome': 'fail' if d else 'match', 'diffs': [str(x) for x in d]}
+                                                              for n, d in cases.items()]).write(out / 'results.json')
 
 
 def write_failure_results(out, names, failures):
@@ -335,8 +336,8 @@ def cmd_corpora(a, host, runtime):
         results += entries
     (a.out / 'corpora.json').write_text(json.dumps({'results': results}, indent=1, default=str) + '\n')
     # per-case report: one case per program and vCPU count (an unsupported program, a declared limit, is not a failure)
-    (a.out / 'results.json').write_text(json.dumps({'results': [
-        {'name': f"N={e['n']} {e['name']}", 'outcome': e['outcome'], 'diffs': [str(x) for x in e['diffs']]} for e in results]}, indent=1) + '\n')
+    tkr.from_entries([
+        {'name': f"N={e['n']} {e['name']}", 'outcome': e['outcome'], 'diffs': [str(x) for x in e['diffs']]} for e in results]).write(a.out / 'results.json')
     return failed
 
 

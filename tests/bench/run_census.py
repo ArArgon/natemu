@@ -24,6 +24,7 @@ verdict is not used (it is stopped early); passes when the configure segment is 
 check: tests/bench/plugins/census_check.asm assembled with nasm, run under the plugin QEMU, and the plugin's counts for
 it compared with what the program does (EXPECTED; addresses from nasm's map file). Exit 0 when every count matches."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse
 import json
 import os
@@ -314,7 +315,7 @@ def check(a) -> int:
     if not census.exists(): print('census check: the plugin wrote no counts'); return 1
     problems = check_problems(json.loads(census.read_text()), sym)
     for p in problems: print('census check:', p)
-    (out / 'results.json').write_text(json.dumps({'pass': not problems, 'errors': problems}, indent=1) + '\n')
+    tkr.from_errors(problems).write(out / 'results.json')
     print('census check:', 'PASS' if not problems else f'FAIL ({len(problems)} differences)', flush=True)
     return 0 if not problems else 1
 

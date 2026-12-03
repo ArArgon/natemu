@@ -93,6 +93,7 @@ Cases (the guest kernel has CONFIG_EFI_PARTITION=y and CONFIG_MSDOS_PARTITION=y 
 Live negative controls (the judge must FAIL them): host-full-control (the host-full guest with the image on the normal
 disk) and host-limit-control (the host-limit guest without the limit)."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse
 import fcntl
 import hashlib
@@ -591,13 +592,12 @@ def limit_image():
 def judge(case, phase, text, host, expect, pci=False):
     """Errors for one launch: guest serial TEXT, HOST facts (rc, stop, timeout, changed, fsck, table, exact)."""
     errors = []
-    def require(ok, message):
-        if not ok: errors.append(message)
+    require = tkr.Results(errors=errors).need
     def one(regex):
         found = re.findall(regex, text, re.M)
         return found[0] if len(found) == 1 else None
     require(one(r'^COV-BEGIN case=(\S+) phase=(\S+) cpus=\d+ kernel=(\S+)$') == (case, phase, KVER), 'wrong/missing begin, case, phase or kernel')
-    require(not re.search(r'COV-FAIL|BUG:|Oops:|Kernel panic|Call Trace:|EXT4-fs error|Buffer I/O error|GPT:', text), 'guest/kernel/filesystem error')
+    require(not re.search(r'COV-FAIL|' + tkr.FORBIDDEN_RE + r'|EXT4-fs error|Buffer I/O error|GPT:', text), 'guest/kernel/filesystem error')
     require(not host['timeout'], 'VM timed out')
     if pci: errors += pci_errors(text, 'COV', 2, ('block',))
     reboot = case.startswith('reboot-') and phase == 'write'
@@ -1034,13 +1034,12 @@ def vd_name(k):
 def sharedintx_judge(text, host, phase, n):
     """Errors of one sharedintx launch."""
     errors = []
-    def require(ok, message):
-        if not ok: errors.append(message)
+    require = tkr.Results(errors=errors).need
     def one(regex):
         found = re.findall(regex, text, re.M)
         return found[0] if len(found) == 1 else None
     require(one(r'^COV-BEGIN case=(\S+) phase=(\S+) cpus=\d+ kernel=(\S+)$') == ('sharedintx', phase, KVER), 'wrong/missing begin')
-    require(not re.search(r'COV-FAIL|COV-IOFAIL|BUG:|Oops:|Kernel panic|Call Trace:|Buffer I/O error', text), 'guest, kernel or I/O error')
+    require(not re.search(r'COV-FAIL|COV-IOFAIL|' + tkr.FORBIDDEN_RE + r'|Buffer I/O error', text), 'guest, kernel or I/O error')
     require(not host['timeout'], 'VM timed out')
     require(host['stop'] == POWEROFF[0] and host['rc'] == POWEROFF[1], f"stop {host['stop']!r} rc={host['rc']}")
     require(not host['backend_errors'], f"host call failures {host['backend_errors']}")
@@ -1214,7 +1213,7 @@ def run(args):
         if not os.environ.get('NATEMU_VM_LOCK_HELD'):   # natemu-test holds it for its cases (an exclusive case's lock would block this)
             fcntl.flock(lock, fcntl.LOCK_SH)    # correctness only: shared with other correctness runs (tools/vmlock.py)
         for case in args.cases:
-            results.append(run_case(args, case)); write_json(args.out / 'results.json', {'results': [case_row(r) for r in results]})
+            results.append(run_case(args, case)); tkr.from_entries([case_row(r) for r in results]).write(args.out / 'results.json')
             print(f"{case}: {'PASS' if results[-1]['pass'] else 'FAIL'}", flush=True)
     for name in ('gpt.raw', 'mbr.raw', 'hostfull.raw', 'data.raw', 'limit.raw'): (args.prepared / name).unlink()
     return 0 if all(r['pass'] for r in results) else 1

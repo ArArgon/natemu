@@ -6,6 +6,7 @@ A run is one120s VM. A separately frozen stale-table resident mutant must fail
 this same functional oracle; expected-negative disposition belongs to its caller.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 from testkit.launch import sets
 import argparse
 import copy
@@ -91,8 +92,7 @@ nop
 
 def judge(report, config):
     errors = []
-    def need(ok, why):
-        if not ok: errors.append(why)
+    need = tkr.Results(errors=errors).need
     cpus, io = report['cpus'], report['io_quiet']
     need(len(cpus) == 2, 'two participants')
     for v, cpu in enumerate(cpus):
@@ -186,7 +186,7 @@ def main():
     except (ValueError, KeyError, IndexError, TypeError) as e: errors.append('invalid report: ' + str(e))
     result = {'pass': not errors, 'errors': errors, 'returncode': process.returncode, 'timeout': timeout, 'seconds': time.monotonic() - start,
               'io_quiet': report.get('io_quiet') if isinstance(report, dict) else None}
-    (args.out / 'result.json').write_text(json.dumps(result, indent=2) + '\n'); print(json.dumps(result), flush=True)
+    (args.out / 'result.json').write_text(json.dumps(result, indent=2) + '\n'); tkr.from_errors(errors).write(args.out / 'results.json'); print(json.dumps(result), flush=True)
     return int(bool(errors))
 
 

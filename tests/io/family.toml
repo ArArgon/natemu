@@ -137,12 +137,11 @@ smoke = true
 argv = ["tests/io/run_io_pending_compiler.py", "run", "--host", "{natemu_host}", "--launch", "{launch}", "--no-lock", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}", "--out", "{out}"]
 launch = { machine = { ram = "0x4000000" }, debug = { run = { watchdog = 60 } } }
 needs = { cores = 2, perf = true }
-results = "result.json"
 smoke = true
 rerun = true    # the peer vCPU must acknowledge within 400 ms (program_pending.rs): a busy host can miss it once
 
 # Campaign tier: long VM runs (about 120 s each), never in the gate (`natemu-test run --tier campaign tests/io/family.toml`).
-# Both runners write out/result.json = {"pass": bool, "errors": [...]}. --forced io-stress needs separately built
+# Both runners write out/results.json (the framework's one shape) and out/result.json (their own record). --forced io-stress needs separately built
 # scheduling-hook binaries and is not onboarded.
 [[suite]]
 name = "io-campaign"
@@ -155,22 +154,18 @@ params = { timeout = 900 }
 [suite.cases."io-stress-n2"]
 argv = ["tests/io/run_io_stress.py", "--cpus", "2", "--host", "{natemu_host}", "--launch", "{launch}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}", "--out", "{out}"]
 launch = { debug = { run = { watchdog = 110 } } }
-results = "result.json"
 
 [suite.cases."io-stress-n4"]
 argv = ["tests/io/run_io_stress.py", "--cpus", "4", "--host", "{natemu_host}", "--launch", "{launch}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}", "--out", "{out}"]
 launch = { debug = { run = { watchdog = 110 } } }
-results = "result.json"
 
 [suite.cases."lifecycle-reset"]
 argv = ["tests/io/run_io_lifecycle_stress.py", "--case", "reset", "--host", "{natemu_host}", "--launch", "{launch}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}", "--out", "{out}"]
 launch = { machine = { ram = "0x4000000" }, debug = { run = { watchdog = 60 } } }
-results = "result.json"
 
 [suite.cases."lifecycle-disable"]
 argv = ["tests/io/run_io_lifecycle_stress.py", "--case", "disable", "--host", "{natemu_host}", "--launch", "{launch}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}", "--out", "{out}"]
 launch = { machine = { ram = "0x4000000" }, debug = { run = { watchdog = 60 } } }
-results = "result.json"
 
 # Negative control: a deliberately corrupted cycle must be caught, so the case passes only when the run fails.
 [suite.cases."lifecycle-corrupt-control"]
@@ -185,23 +180,19 @@ judge_on_zero = true
 argv = ["tests/io/run_io_campaign.py", "serial-unpaced", "--launch", "{launch}", "--natemu", "{natemu_stub}", "--out", "{out}"]
 launch = { machine = { ram = "2G", vcpus = 4, transport = { disk = "mmio", nic = "mmio", rng = "mmio" } }, engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" } }
 needs = { exclusive = true, why = "heartbeat gaps of at most 2 s; 5-minute loaded soak" }
-results = "results.json"
 
 [suite.cases."serial-paced"]
 argv = ["tests/io/run_io_campaign.py", "serial-paced", "--launch", "{launch}", "--natemu", "{natemu_stub}", "--out", "{out}"]
 launch = { machine = { ram = "2G", vcpus = 4, transport = { disk = "mmio", nic = "mmio", rng = "mmio" } }, engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" } }
 needs = { exclusive = true, why = "heartbeat gaps of at most 2 s; 5-minute loaded soak" }
-results = "results.json"
 
 [suite.cases."serial-loaded"]
 argv = ["tests/io/run_io_campaign.py", "serial-loaded", "--launch", "{launch}", "--natemu", "{natemu_stub}", "--out", "{out}"]
 launch = { machine = { ram = "2G", vcpus = 4, transport = { disk = "mmio", nic = "mmio", rng = "mmio" } }, engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" } }
 needs = { exclusive = true, why = "heartbeat gaps of at most 2 s; 5-minute loaded soak" }
-results = "results.json"
 
 [suite.cases."soak"]
 argv = ["tests/io/run_io_campaign.py", "soak", "--launch", "{launch}", "--natemu", "{natemu_stub}", "--out", "{out}"]
 launch = { machine = { ram = "2G", vcpus = 4, transport = { disk = "mmio", nic = "mmio", rng = "mmio" } }, engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }, disk = [{ id = "disk0", path = "{out}/root.raw" }] }
 needs = { exclusive = true, why = "heartbeat gaps of at most 2 s; 5-minute loaded soak" }
-results = "results.json"
 timeout = 2400      # about 9 minutes of VM time (write and verify phases)

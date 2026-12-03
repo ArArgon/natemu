@@ -14,6 +14,7 @@ checked the same way. Each run's COM1 output and the KVM machine's description a
     tools/natemu-test run tests/interp -k references
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402,E702
+import testkit.results as tkr  # noqa: E402
 import argparse
 import json
 import os
@@ -116,7 +117,7 @@ def main(argv=None):
         failed += bool(diffs)
         results.append({'name': c['name'], 'outcome': 'fail' if diffs else 'match', 'diffs': diffs})
     for p in problems: results.append({'name': 'run', 'outcome': 'fail', 'diffs': [p]}); failed += 1
-    (a.out / 'results.json').write_text(json.dumps({'results': results}, indent=1) + '\n')
+    tkr.from_entries(results).write(a.out / 'results.json')
     for r in results:
         if r['outcome'] == 'fail': log(f'FAIL {r["name"]}: {"; ".join(r["diffs"])[:600]}')
     log(f'{len(results) - failed} of {len(results)} pass')

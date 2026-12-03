@@ -63,6 +63,7 @@ The launch file (family.toml's `launch`: the engine, and for a case's variant it
 settings) is the framework's rendered one; the script adds the kernel, initrd, command line, vCPUs and serial file of each
 boot. Writes DIR/smoke-N.serial, DIR/smoke.json; exit 1 on a failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse, json, os, pathlib, re, signal, subprocess, sys, time
 from raw_root import RAW_ROOT
 from testkit.launch import Natemu
@@ -344,8 +345,8 @@ def main():
                 print(json.dumps({k: v for k, v in r.items() if k != 'fields'}), flush=True)
                 results.append(r)
         (a.out / 'smoke.json').write_text(json.dumps(results, indent=1) + '\n')
-        (a.out / 'results.json').write_text(json.dumps({'results': [
-            {'name': r['case'], 'outcome': 'match' if r['ok'] else 'fail', 'diffs': r['diffs']} for r in results]}, indent=1) + '\n')
+        tkr.from_entries([
+            {'name': r['case'], 'outcome': 'match' if r['ok'] else 'fail', 'diffs': r['diffs']} for r in results]).write(a.out / 'results.json')
         for r in results:
             print(f"{r['case']}: {'pass' if r['ok'] else 'FAIL ' + '; '.join(r['diffs'])} (run {r['run_s']} s, "
                   f"guest uptime {r['uptime_s']} s at the script, wall {r['wall_s']} s, APs {r['waiting'][1:]})", flush=True)
@@ -365,9 +366,9 @@ def main():
         print(json.dumps(r), flush=True)
         results.append(r)
     (a.out / 'smoke.json').write_text(json.dumps(results, indent=1) + '\n')
-    (a.out / 'results.json').write_text(json.dumps({'results': [   # per-case rows for the framework
+    tkr.from_entries([   # per-case rows for the framework
         {'name': f"{r.get('case', 'boot')}-n{r['vcpus']}", 'outcome': 'match' if r['ok'] else 'fail', 'diffs': [] if r['ok'] else [json.dumps(r)]}
-        for r in results]}, indent=1) + '\n')
+        for r in results]).write(a.out / 'results.json')
     ok = all(r['ok'] for r in results)
     print(f'boot smoke: {sum(r["ok"] for r in results)}/{len(results)} ' + ('ok' if ok else 'FAILED'))
     sys.exit(0 if ok else 1)

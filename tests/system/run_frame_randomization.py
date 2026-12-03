@@ -7,6 +7,7 @@ architectural passes. Neighbor pages must #GP without effects. The strict guard
 runner and its architectural oracle remain separate and unchanged.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 from testkit import launch, program_harness  # noqa: E402
 import argparse
 import hashlib
@@ -194,7 +195,8 @@ def main():
 
     def record(name, errors, **extra):
         rows.append(dict(name=name, errors=errors, **extra))
-        (a.out / 'results.json').write_text(json.dumps(rows, indent=2) + '\n')
+        (a.out / 'rows.json').write_text(json.dumps(rows, indent=2) + '\n')
+        tkr.from_rows(rows).write(a.out / 'results.json')
         print(name, 'FAIL' if errors else 'PASS', errors, flush=True)
 
     for tag, alias in ALIASES:

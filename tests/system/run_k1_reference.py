@@ -14,8 +14,9 @@ import argparse, os, sys, tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
+import testkit.results as tkr  # noqa: E402
 import smp  # noqa: E402
-import k1_expected as E, run_k1 as K, case_results  # noqa: E402
+import k1_expected as E, run_k1 as K  # noqa: E402
 
 
 def program_of(name, n, k):
@@ -64,7 +65,7 @@ def main(argv=None):
                 report.append({'name': f'{name}@{n}', 'problems': problems})
                 failures += [f'{name}@{n}: {p}' for p in problems]
                 print(f'{name}@{n}: {"differs from the expectation" if problems else "recorded, equal to the expectation"}', flush=True)
-    case_results.write_report(a.out, report, failures)
+    tkr.from_report(report, failures).write(a.out / 'results.json')
     for f in failures: print('FAIL', f)
     sys.exit(1 if failures else 0)
 

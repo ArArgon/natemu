@@ -53,7 +53,7 @@ import argparse, json, os, pathlib, sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
 import ref, run_slice1_vm as vm  # noqa: E402
-import case_results  # noqa: E402
+import testkit.results as tkr  # noqa: E402
 from run_slice3_vm import driver  # noqa: E402
 from run_k1 import hooks_build  # noqa: E402 (the io-test-hooks host and resident, for install_races_publish)
 
@@ -646,7 +646,7 @@ def main():
                 print(f"{name} block={block}: {'ok' if not problems else problems}", flush=True)
     report['failures'] = failures
     (a.out / 'mapped.json').write_text(json.dumps(report, indent=1, default=str) + '\n')
-    case_results.write_report(a.out, report, failures)
+    tkr.from_report(report, failures).write(a.out / 'results.json')
     print(f'{len(failures)} failures')
     sys.exit(1 if failures else 0)
 

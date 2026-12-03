@@ -6,6 +6,7 @@ aligned eight-byte piece read by the crossing vector may see either generation,
 but must never see a partially updated subset of the locked qword's bytes.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse
 import json
 import pathlib
@@ -107,8 +108,8 @@ def main():
             rows.append({'block': block, 'errors': errors, 'completions': [c['stats']['splits'] for c in cpus]})
         if not output: rows.append({'block': block, 'errors': errors})
         print(rows[-1], flush=True)
-    (a.out / 'results.json').write_text(json.dumps({'results': [
-        {**r, 'name': f"block-{r['block']}", 'outcome': 'fail' if r['errors'] else 'match', 'diffs': r['errors']} for r in rows]}, indent=2) + '\n')
+    tkr.from_entries([
+        {**r, 'name': f"block-{r['block']}", 'outcome': 'fail' if r['errors'] else 'match', 'diffs': r['errors']} for r in rows]).write(a.out / 'results.json')
     return int(any(r['errors'] for r in rows))
 
 

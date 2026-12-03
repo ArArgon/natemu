@@ -25,6 +25,7 @@ word (a trampoline's or an `svc` word's link made `b .+4`) is refused by the hos
 loop, page-crossing), into another block's page, data on a loop's own code page, and FEX's upstream SelfModifyingCode tests
 must reach their end with QEMU's state (QEMU runs the self-modifying program itself). Nothing is keyed by probe name. Writes DIR/probes.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse, json, pathlib, random, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -482,7 +483,7 @@ def main():
         label = ' '.join([e['name'], *map(str, e.get('args') or [])])
         seen[label] = seen.get(label, 0) + 1
         results.append({'name': label if seen[label] == 1 else f'{label} #{seen[label]}', 'outcome': 'fail' if e['diffs'] else 'match', 'diffs': e['diffs']})
-    (a.out / 'results.json').write_text(json.dumps({'results': results}, indent=1) + '\n')
+    tkr.from_entries(results).write(a.out / 'results.json')
     print(f'{len(out) - failures} match, {failures} fail')
     sys.exit(1 if failures else 0)
 

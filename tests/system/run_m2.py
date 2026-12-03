@@ -54,6 +54,7 @@ own accesses).
 
 Writes DIR/m2.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 from testkit import launch, program_harness  # noqa: E402
 import argparse, collections, json, os, pathlib, subprocess, sys
 
@@ -640,7 +641,7 @@ def main():
             print(f"{name}: {'ok' if ok else 'FAIL'} {'' if ok else json.dumps(detail)[:600]}", flush=True)
             if not ok: failures.append(name)
     (a.out / 'm2.json').write_text(json.dumps({'results': results, 'failures': failures}, indent=1) + '\n')
-    (a.out / 'results.json').write_text(json.dumps({'results': [{'name': r['case'], 'outcome': 'match' if r['ok'] else 'fail', 'diffs': [] if r['ok'] else [json.dumps(r['detail'], default=str)[:600]]} for r in results]}) + '\n')
+    tkr.from_entries([{'name': r['case'], 'outcome': 'match' if r['ok'] else 'fail', 'diffs': [] if r['ok'] else [json.dumps(r['detail'], default=str)[:600]]} for r in results]).write(a.out / 'results.json')
     print(f'{len(results)} cases, {len(failures)} failures')
     sys.exit(1 if failures else 0)
 

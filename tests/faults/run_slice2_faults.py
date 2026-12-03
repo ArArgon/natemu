@@ -21,6 +21,7 @@ the policy: its fault address is in the same page, its error code claims a write
 read-modify-write's load as a read and a never-mapped page as a protection fault, so its error code is not the reference.) Writes DIR/faults.json;
 exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse, json, os, pathlib, shutil, sys
 from raw_root import RAW_ROOT
 
@@ -202,8 +203,8 @@ def main():
         print(f'[{size}] {counts} matched faults {kinds["fault"]} ({deep} after more than 50 executed instructions), matched runs to the end {kinds["end"]}', flush=True)
         failures += counts['fail'] + counts['unsupported']
     (a.out / 'faults.json').write_text(json.dumps({'results': report}, indent=1) + '\n')
-    (a.out / 'results.json').write_text(json.dumps({'results': [{'name': f"{e['case']} [{e['size']}]", 'outcome': e['outcome'], 'diffs': e['diffs']}
-                                                                for e in report]}, indent=1) + '\n')
+    tkr.from_entries([{'name': f"{e['case']} [{e['size']}]", 'outcome': e['outcome'], 'diffs': e['diffs']}
+                                                                for e in report]).write(a.out / 'results.json')
     sys.exit(1 if failures else 0)
 
 

@@ -32,7 +32,7 @@ import argparse, json
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
 import run_slice1_vm as vm  # noqa: E402
-import case_results  # noqa: E402
+import testkit.results as tkr  # noqa: E402
 import run_pcid as K  # noqa: E402
 
 GP = 13
@@ -178,7 +178,7 @@ def main():
             e['problems'] = ['the oracle found nothing'] if not e['oracle'] and not other else [f'not the oracle: {p}' for p in other]
         failures = [f"{e['name']}: {p}" for e in report for p in e['problems']]
     (a.out / 'cpu-model.json').write_text(json.dumps({'mutate': a.mutate, 'report': report}, indent=1) + '\n')
-    case_results.write_report(a.out, report, failures)
+    tkr.from_report(report, failures).write(a.out / 'results.json')
     return int(bool(failures))
 
 

@@ -50,7 +50,8 @@ import argparse, concurrent.futures as cf, json, os, pathlib, random, subprocess
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools')); sys.path.insert(0, str(ROOT / 'tools' / 'reference')); sys.path.insert(0, str(ROOT / 'tools' / 'models'))
-import case_results, ref, run_slice1_vm as vm  # noqa: E402
+import testkit.results as tkr  # noqa: E402
+import ref, run_slice1_vm as vm  # noqa: E402
 from run_slice3_vm import kick_checks  # noqa: E402
 
 CODE, DEV, GPA, PREV, NEXT = 0x100000, 0x200000, 0xfeb0_0000, 0x1ff000, 0x201000
@@ -1187,7 +1188,7 @@ def main():
     if 'xmc' in a.only: failures += xmc(a, host, runtime, report)
     if 'boundary' in a.only: failures += boundary(a, host, runtime, report)
     (a.out / 'm3.json').write_text(json.dumps(report, indent=1) + '\n')
-    case_results.write(a.out, [(f'{k}/{n}', pre) for k, g in report.items() for n, pre in (g.get('names') or [(k, k)])], failures)
+    tkr.from_failures([(f'{k}/{n}', pre) for k, g in report.items() for n, pre in (g.get('names') or [(k, k)])], failures).write(a.out / 'results.json')
     for f in failures: print('FAIL', f)
     print({k: {kk: (len(vv) if kk == 'failures' else vv) for kk, vv in v.items() if kk not in ('runs', 'names')} for k, v in report.items()})
     sys.exit(1 if failures else 0)

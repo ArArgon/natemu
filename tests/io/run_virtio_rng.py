@@ -5,6 +5,7 @@ self-check runs the guest's judge on synthetic logs, no VM. The inputs also feed
 run_io_matrix.py's prepare; no suite runs a VM from this script.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse
 import gzip
 import hashlib
@@ -176,8 +177,7 @@ def prepare(args):
 
 def judge(text, n):
     errors = []
-    def require(condition, message):
-        if not condition: errors.append(message)
+    require = tkr.Results(errors=errors).need
     require(re.findall(r'^VIRTIO-RNG-BEGIN cpus=(\d+) kernel=(\S+)$', text, re.M) == [(str(n), KVER)], 'CPU count or kernel mismatch')
     require(re.findall(r'^VIRTIO-RNG-ACPI hid=LNRO0005 uid=2$', text, re.M) == ['VIRTIO-RNG-ACPI hid=LNRO0005 uid=2'], 'missing ACPI discovery')
     require(re.findall(r'^VIRTIO-RNG-RESOURCE base=f0002000 end=f0002fff$', text, re.M) == ['VIRTIO-RNG-RESOURCE base=f0002000 end=f0002fff'], 'missing MMIO resource')
@@ -193,7 +193,7 @@ def judge(text, n):
         require(len(re.findall(r'^VIRTIO-RNG-' + marker + '$', text, re.M)) == 1, 'missing/duplicate ' + marker)
     interrupts = re.findall(r'^\s*\d+:\s+((?:\d+\s+){' + str(n) + r'}).*\b18-fasteoi\s+virtio\d+\s*$', text, re.M)
     require(len(interrupts) == 1 and sum(map(int, interrupts[0].split())) > 0, 'no delivered virtio interrupt on GSI 18')
-    require(not re.search(r'VIRTIO-RNG-FAIL|BUG:|Oops:|Kernel panic|Call Trace:', text), 'guest or kernel error')
+    require(not re.search(r'VIRTIO-RNG-FAIL|' + tkr.FORBIDDEN_RE, text), 'guest or kernel error')
     return errors
 
 

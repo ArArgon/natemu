@@ -24,7 +24,8 @@ import argparse, json, os, pathlib, sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
-import case_results, ref, run_slice1_vm as vm, run_slice3_vm as s3, smp, debug  # noqa: E402
+import testkit.results as tkr  # noqa: E402
+import ref, run_slice1_vm as vm, run_slice3_vm as s3, smp, debug  # noqa: E402
 
 
 def programs(a, report):
@@ -212,8 +213,8 @@ def main():
     if 'stop-fp' in a.only: failures += stop_fp(a, report)
     if 'stop-rep' in a.only: failures += stop_rep(a, report)
     (a.out / 's4.json').write_text(json.dumps(report, indent=1, default=str) + '\n')
-    case_results.write(a.out, [(f"programs/{r['program']}/block-{r['block']}", f"{r['program']} block={r['block']}") for r in report.get('programs', {}).get('rows', [])] +
-                       [(f"cases/{r['case']}/block-{r['block']}", f"case {r['case']} block={r['block']}") for r in report.get('cases', {}).get('rows', [])], failures)
+    tkr.from_failures([(f"programs/{r['program']}/block-{r['block']}", f"{r['program']} block={r['block']}") for r in report.get('programs', {}).get('rows', [])] +
+                       [(f"cases/{r['case']}/block-{r['block']}", f"case {r['case']} block={r['block']}") for r in report.get('cases', {}).get('rows', [])], failures).write(a.out / 'results.json')
     for f in failures: print('FAIL', f)
     sys.exit(1 if failures else 0)
 

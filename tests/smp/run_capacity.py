@@ -6,6 +6,7 @@ runs it so (suite capacity). Large-RAM cases sparsely touch boundary pages;
 they do not claim that the host can sustain the full allocation in physical RAM.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse
 import json
 import pathlib
@@ -147,7 +148,7 @@ def main():
                        outcome='fail' if errors else 'match')
             rows.append(row)
             print(json.dumps(row), flush=True)
-            (a.out / 'results.json').write_text(json.dumps({'results': rows}, indent=2) + '\n')
+            tkr.from_entries(rows).write(a.out / 'results.json')
             if rc == 'timeout': return 1  # Inspect child cleanup before another VM.
     return int(not rows or any(r['errors'] for r in rows))
 

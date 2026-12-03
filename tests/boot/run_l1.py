@@ -17,6 +17,7 @@
 The launch (family.toml: the machine's default RAM) is the base of each `boot-linux --load-only` run: a case sets the
 image, command line, initrd and RAM size it names. Writes DIR/l1.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse, json, pathlib, struct, subprocess, sys
 from testkit.launchfile import LaunchFile
 
@@ -258,9 +259,9 @@ def main():
         for r in bad:
             print('  FAIL', json.dumps(r))
     (o.out / 'l1.json').write_text(json.dumps(report, indent=1))
-    (o.out / 'results.json').write_text(json.dumps({'results': [   # per-case rows for the framework
+    tkr.from_entries([   # per-case rows for the framework
         {'name': f"{mode}/{r['case']}", 'outcome': 'match' if r['ok'] else 'fail', 'diffs': [] if r['ok'] else [json.dumps(r, default=str)]}
-        for mode, rs in report.items() for r in rs]}, indent=1))
+        for mode, rs in report.items() for r in rs]).write(o.out / 'results.json')
     sys.exit(1 if any(not r['ok'] for v in report.values() for r in v) else 0)
 
 

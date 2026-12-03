@@ -6,6 +6,7 @@ inputs feed run_io_matrix.py, run_io_coverage.py and run_fio_admission.py (their
 judge on synthetic logs. No VM is started from this script.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse
 import hashlib
 import importlib.util
@@ -323,8 +324,7 @@ def prepare(args):
 
 def judge(text, n, phase, expected_sha, rng, exec_mode=False, pci=False):
     errors = []
-    def require(ok, message):
-        if not ok: errors.append(message)
+    require = tkr.Results(errors=errors).need
     require(re.findall(r'^VIRTIO-BLOCK-BEGIN phase=(\S+) cpus=(\d+) kernel=(\S+)$', text, re.M) == [(phase, str(n), KVER)], 'wrong/missing phase, CPUs or kernel')
     mode = 'rw' if phase == 'write' else 'ro'
     require(re.findall(r'^VIRTIO-BLOCK-ROOT device=/dev/vda fs=ext4 mode=(\S+)$', text, re.M) == [mode], 'not booted from installed ext4 root')
@@ -348,7 +348,7 @@ def judge(text, n, phase, expected_sha, rng, exec_mode=False, pci=False):
         else:
             require(re.findall(r'^VIRTIO-BLOCK-EXEC phase=verify cpus=(\d+) last=(\S+)$', text, re.M) == [(str(n), 'EXEC-B-OK')],
                     'persisted program did not run as the last written one')
-    require(not re.search(r'VIRTIO-BLOCK-FAIL|BUG:|Oops:|Kernel panic|Call Trace:|EXT4-fs error|Buffer I/O error', text), 'guest/kernel/filesystem error')
+    require(not re.search(r'VIRTIO-BLOCK-FAIL|' + tkr.FORBIDDEN_RE + r'|EXT4-fs error|Buffer I/O error', text), 'guest/kernel/filesystem error')
     return errors
 
 

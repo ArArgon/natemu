@@ -5,6 +5,7 @@ and soak (tests/io/run_io_soak.py). Inputs come from $NATEMU_RAW_ROOT (the frame
 the pinned stress-ng. Prepare goes to OUT/inputs, the run to OUT/run, and OUT/results.json gets
 {"results": [{"name", "ok", "problems"}]} from the run's own result files. Exit status 0 when it passed, else 1."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse
 import json
 import os
@@ -44,18 +45,17 @@ def plan(case, root, launch, natemu, out):
 
 
 def problems(case, out, status):
-    """What the run's own result files say: serial-*: run/result.json {"pass", "errors"}; soak: run/results.json, one
-    entry per phase (write, verify), each with "errors"."""
+    """What the run's own results.json says (`testkit.results`): soak has one entry per phase (write, verify), the serial runs one."""
     out = Path(out)
     try:
         if case == 'soak':
-            rs = json.loads((out / 'run/results.json').read_text())
-            found = [f'{r.get("phase")}: {e}' for r in rs for e in r.get('errors', [])]
-            if sorted(str(r.get('phase')) for r in rs) != ['verify', 'write']:
-                found.append('phases run: ' + ', '.join(str(r.get('phase')) for r in rs))
+            rs = json.loads((out / 'run/results.json').read_text())['results']
+            found = [f'{r["name"]}: {d}' for r in rs for d in r['diffs']]
+            if sorted(r['name'] for r in rs) != ['verify', 'write']:
+                found.append('phases run: ' + ', '.join(r['name'] for r in rs))
         else:
-            r = json.loads((out / 'run/result.json').read_text())
-            found = list(r.get('errors') or []) + ([] if r.get('pass') else ['pass is false'])
+            rs = json.loads((out / 'run/results.json').read_text())['results']
+            found = [d for r in rs for d in r['diffs']] + ([] if all(r['outcome'] == 'match' for r in rs) else ['a result failed'])
     except (OSError, ValueError) as e:
         found = [f'no result file: {e}']
     if status and not found: found.append(f'exit status {status}')
@@ -81,7 +81,7 @@ def main(argv=None):
         status = subprocess.run(step).returncode
         if status: step_failed = name; break
     found = problems(a.case, a.out, status) if step_failed != 'prepare' else [f'prepare exit status {status}']
-    (a.out / 'results.json').write_text(json.dumps({'results': [{'name': a.case, 'ok': not found, 'problems': found}]}, indent=1) + '\n')
+    tkr.from_errors(found, a.case).write(a.out / 'results.json')
     return 1 if found else 0
 
 

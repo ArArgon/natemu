@@ -5,6 +5,7 @@ One invocation owns two VM launches (900/120s), no retry/build/download. prepare
 uses a new512MiB image and128MiB corpus; this differs from the performance matrix.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse
 import base64
 import gzip
@@ -294,8 +295,7 @@ def fio_result(data, profile):
 def stress_result(text, name):
     kind = 'vm' if name == 'vm0' else 'cpu'
     errors = []
-    def need(ok, why):
-        if not ok: errors.append(why)
+    need = tkr.Results(errors=errors).need
     need(re.findall(r'passed: (\d+): (\w+) \((\d+)\)', text) == [('1', kind, '1')], 'one passed worker')
     for label in ('failed', 'skipped'):
         values = re.findall(r'\b' + label + r': (\d+)', text)
@@ -361,8 +361,7 @@ def encoded_log(name, content):
 
 def judge(text, phase):
     errors = []
-    def need(ok, why):
-        if not ok: errors.append(why)
+    need = tkr.Results(errors=errors).need
     need(re.findall(r'^IO-SOAK-BEGIN phase=(\S+) cpus=(\d+) kernel=(\S+)$', text, re.M) == [(phase, '4', block.KVER)], 'guest identity')
     mode = 'rw' if phase == 'write' else 'ro'
     need(len(re.findall(r'^IO-SOAK-ROOT /dev/vda ext4 ' + mode + r',.*$', text, re.M)) == 1, 'root mode')
@@ -425,7 +424,7 @@ def judge(text, phase):
     hashes = re.findall(r'^IO-SOAK-DATA file=(\d+) bytes=(\d+) sha256=([a-f0-9]{64})$', text, re.M)
     need([(i, n) for i, n, h in hashes] == [('0', str(FILE_BYTES)), ('1', str(FILE_BYTES))], 'complete file hashes')
     need(text.count('\nIO-SOAK-ROOT-READONLY\n') == 1 and re.findall(r'^IO-SOAK-PASS phase=(\S+)$', text, re.M) == [phase] and 'Power down' in text, 'clean root/S5 completion')
-    need(not re.search(r'IO-SOAK-FAIL|VIRTIO-BLOCK-FAIL|BUG:|Oops:|Kernel panic|Call Trace:|EXT4-fs error|Buffer I/O error|end_fsync failed|Out of memory:|oom-kill:|Killed process|soft lockup|hung task|rcu:.*(?:stall|starved)', text + '\n' + '\n'.join(logs.values())), 'guest/kernel/I/O/OOM error')
+    need(not re.search(r'IO-SOAK-FAIL|VIRTIO-BLOCK-FAIL|' + tkr.FORBIDDEN_RE + r'|EXT4-fs error|Buffer I/O error|end_fsync failed|Out of memory:|oom-kill:|Killed process|soft lockup|hung task|rcu:.*(?:stall|starved)', text + '\n' + '\n'.join(logs.values())), 'guest/kernel/I/O/OOM error')
     return errors, logs, results, [h for _, _, h in hashes]
 
 
@@ -498,7 +497,7 @@ def run(args):
                 'Whole-VM CPU/wall includes boot, correctness checks and evidence export; fio job metrics describe workload intervals separately.']
             result.update(phase=phase, disk_before=before, disk_after=after, file_sha256=hashes, errors=errors, passed=not errors,
                           fio={n: d.get('jobs') for n, d in data.items()}, interval_observations={n: d.get('interval_observations') for n,d in data.items() if 'interval_observations' in d})
-            write_json(case / 'result.json', result); results.append(result); write_json(args.out / 'results.json', results)
+            write_json(case / 'result.json', result); results.append(result); tkr.from_rows([{**x, 'name': x['phase']} for x in results]).write(args.out / 'results.json')
             print(json.dumps({'phase': phase, 'passed': not errors, 'seconds': result['seconds'], 'errors': errors}), flush=True)
             if errors: return 1
         # Both phases passed and the image's hashes and fsck are recorded: the ~1.3 GB per-run copy

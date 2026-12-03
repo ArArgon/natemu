@@ -7,6 +7,7 @@ All backends serialize through the same lock. Different engines, transports and
 flush semantics make these whole-system observations, not isolated SSD scores.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse
 import fcntl
 import hashlib
@@ -47,8 +48,7 @@ def execute(command, case, seconds):
 
 def native_result(data, phase):
     errors = []
-    def need(ok, why):
-        if not ok: errors.append(why)
+    need = tkr.Results(errors=errors).need
     try:
         need(data['fio version'] == 'fio-3.39', 'fio version')
         need(len(data['jobs']) == 1, 'job count')
@@ -156,7 +156,7 @@ def run(args):
                     result['fio'] = {k:j[k] for k in ['job_runtime', 'elapsed', 'read', 'write', 'iodepth_level', 'usr_cpu', 'sys_cpu']}
                 except (KeyError, IndexError, TypeError) as e: errors.append(f'missing/malformed fio metrics: {e}')
             result.update(phase=phase, before=before, after=after, file_sha256=content_hash, errors=errors, passed=not errors)
-            write_json(case / 'result.json', result); results.append(result); write_json(args.out / 'results.json', results)
+            write_json(case / 'result.json', result); results.append(result); tkr.from_rows([{**x, 'name': x['phase']} for x in results]).write(args.out / 'results.json')
             print(json.dumps({k:result[k] for k in ['phase','process_seconds','passed','errors']}), flush=True)
             if errors: return 1
     return 0

@@ -83,6 +83,7 @@ instead (equal to QEMU's runs),
 and the FEX frame intact. A stop at a declared slice limit before the expected fault (unsupported_form)
 is "unsupported". Writes DIR/faults.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse, json, pathlib, re, subprocess, sys
 from raw_root import RAW_ROOT
 
@@ -1144,7 +1145,7 @@ def main():
                 cells.setdefault(key, {}).setdefault(e['outcome'], 0); cells[key][e['outcome']] += 1
                 break
     (a.out / 'faults.json').write_text(json.dumps({'counts': counts, 'kinds': kinds, 'cells': cells, 'at_access': at_access, 'results': results}, indent=1) + '\n')
-    (a.out / 'results.json').write_text(json.dumps({'results': [{'name': e['case'], 'outcome': e['outcome'], 'diffs': e['diffs']} for e in results]}, indent=1) + '\n')
+    tkr.from_entries([{'name': e['case'], 'outcome': e['outcome'], 'diffs': e['diffs']} for e in results]).write(a.out / 'results.json')
     print(json.dumps(kinds, indent=1)); print(f'{len(cells)} paging cells:', json.dumps(cells)); print('cells faulting at the access under test:', json.dumps(at_access)); print(counts)
     sys.exit(1 if counts['fail'] else 0)
 

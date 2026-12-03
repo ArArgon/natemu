@@ -7,6 +7,7 @@ acceptance or performance evidence. No builds, retries, privileges or network ca
 Run by the io family (tests/io/family.toml, suite io-program) with --no-lock; alone it takes the VM lock itself.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse
 import copy
 import fcntl
@@ -283,8 +284,7 @@ def packet_events(meta):
 
 def judge(meta, report, state, memory, net, expected, stderr, returncode, timeout, idle_end=False):
     errors = []
-    def require(ok, reason):
-        if not ok: errors.append(reason)
+    require = tkr.Results(errors=errors).need
     require(not timeout and returncode == 0, 'VM failed or timed out')
     require('teardown: vcpus 1 joined 1 destroyed 1 vm_destroy 0 children none' in stderr.splitlines(), 'unclean teardown')
     require(len(state) == 1 and len(report['cpus']) == 1 and len(memory) == 1, 'wrong participant count')
@@ -453,7 +453,7 @@ def main():
         for case in args.cases:
             result = run_case(args, case); results.append(result)
             rows = [dict(r, name=r['case'], outcome='match' if r['pass'] else 'fail', diffs=r['errors']) for r in results]   # per-case rows for the framework
-            (args.out / 'results.json').write_text(json.dumps({'results': rows}, indent=2) + '\n')
+            tkr.from_entries(rows).write(args.out / 'results.json')
             if not result['pass']: break
     return 0 if len(results) == len(args.cases) and all(r['pass'] for r in results) else 1
 

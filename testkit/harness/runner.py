@@ -13,7 +13,7 @@ A passed case's output folder is deleted when it ends (`drop_outputs`); a failed
                           {natemu_entry}, {natemu_host}, {natemu_stub}, {natemu_runtime}: the framework's builds; {fex_asm}: FEX's
                           unittests/ASM at the pin; {fexc_base}: fexc as the checkout's merge base with main has it;
                           {runtime_profile}: the resident built with its `perf` and `profile` features)
-                          needs = {...}  smoke = true  judge = "judges:name"  results = "results.json"
+                          needs = {...}  smoke = true  judge = "judges:name"
                           (the judge sees exit 1; judge_on_zero = true also sends it exit 0: a negative control)
                           timeout = N  (seconds, this case only; else the suite's params.timeout, default 3600)
     [suite.launch], [suite.cases.<name>.launch]   natemu's launch table (testkit.launchfile): rendered with the argv's
@@ -115,56 +115,17 @@ def _input_root():
     return inputs.root()
 
 
-# --- per-case adapters: each turns one results shape into [(name, outcome, message)] or returns None ---
+# --- the case's results file: testkit.results' one shape, {"results": [{"name", "outcome", "diffs"}]} ---
 
-def _shape_results_list(d):
-    if isinstance(d, dict) and isinstance(d.get('results'), list) and d['results'] and 'name' in d['results'][0]:
-        out = []
-        for r in d['results']:
-            o = r.get('outcome') or ('match' if r.get('ok') else 'fail')
-            out.append((r['name'], 'passed' if o in ('match', 'ok', 'pass', 'deviated', 'excluded') else
-                        'skipped' if o in ('unsupported', 'skip') else 'failed',
-                        '; '.join(map(str, r.get('diffs') or r.get('problems') or r.get('errors') or []))[:2000]))
-        return out
-    return None
-
-
-def _shape_top_list(d):
-    if isinstance(d, list) and d and isinstance(d[0], dict) and 'name' in d[0]:
-        out = []
-        for r in d:
-            bad = r.get('problems') or r.get('errors') or ([] if r.get('ok', True) else ['not ok'])
-            out.append((r['name'], 'failed' if bad else 'passed', '; '.join(map(str, bad))[:2000]))
-        return out
-    return None
-
-
-def _shape_pass_map(d):
-    if isinstance(d, dict) and isinstance(d.get('pass'), (list, dict)):
-        p = d['pass']
-        if isinstance(p, dict):
-            return [(k, 'passed' if v else 'failed', '; '.join(d.get('reasons', {}).get(k, []))) for k, v in p.items()]
-    return None
-
-
-def _shape_single(d):
-    """One whole-run result, {"pass": bool, "errors": [...]} (run_io_stress, run_io_lifecycle_stress): a single entry."""
-    if isinstance(d, dict) and isinstance(d.get('pass'), bool):
-        return [('result', 'passed' if d['pass'] else 'failed', '; '.join(map(str, d.get('errors') or [])))]
-    return None
-
-
-ADAPTERS = (_shape_results_list, _shape_top_list, _shape_pass_map, _shape_single)
-
-
-def per_case(out_dir: pathlib.Path, name: str) -> list | None:
+def per_case(out_dir: pathlib.Path, name: str = 'results.json') -> list | None:
+    """[(name, passed|failed|skipped, message)] from the case's results file, or None when it holds none."""
     f = out_dir / name
     if not f.exists(): return None
-    try: d = json.loads(f.read_text())
-    except ValueError: return None
-    for a in ADAPTERS:
-        if (r := a(d)) is not None: return r
-    return None
+    try: rows = json.loads(f.read_text())['results']
+    except (ValueError, KeyError, TypeError): return None
+    return [(r['name'], 'passed' if r['outcome'] in ('match', 'deviated', 'excluded') else
+             'skipped' if r['outcome'] == 'unsupported' else 'failed',
+             '; '.join(map(str, r.get('diffs') or []))[:2000]) for r in rows] or None
 
 
 def drop_outputs(o: pathlib.Path) -> None:
@@ -272,7 +233,7 @@ class Runner:
             last = rundir / 'runner' / (it.case + ('.rerun' if k else '') + '.log')
             if not ok and config.getoption('diff', False) and last.exists() and needs_diff(last.read_text(errors='replace')):
                 notes.append(self.diff_rerun(argv, env, o, rundir, it.case, write_launch))
-            subs = per_case(o, spec.get('results', 'results.json'))
+            subs = per_case(o)
             if subs is None:
                 notes.append('no per-case results')
             res = CaseResult('passed' if ok else 'failed', ' | '.join(notes),

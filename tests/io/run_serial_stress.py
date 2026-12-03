@@ -6,6 +6,7 @@ VM, no build/retry/download. 240s,16MiB serial/log bound. This is a diagnostic
 counterfactual, not a UART fix or a production performance benchmark.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse
 import copy
 import fcntl
@@ -35,7 +36,7 @@ STRESS_SOURCE_SHA='ffe8907154cc3b65cc66cde8663106355f88c948b58169cee1badbde9e0f5
 LOAD_NAMES=('cpu0','cpu1','cpu2')
 LOAD_RECORDS=('load-version','load-status','load-live',*LOAD_NAMES)
 LOAD_LOG_BOUND=128<<10
-ERROR=r'SERIAL-STRESS-FAIL|BUG:|Oops:|Kernel panic|Call Trace:|soft lockup|hung task|rcu:.*(?:stall|starved)|Out of memory:|oom-kill:|Killed process'
+ERROR=r'SERIAL-STRESS-FAIL|' + tkr.FORBIDDEN_RE + r'|soft lockup|hung task|rcu:.*(?:stall|starved)|Out of memory:|oom-kill:|Killed process'
 
 def payload(factor=1):
     if factor not in (1,3):raise ValueError("payload factor must be1or3")
@@ -245,8 +246,7 @@ def counter_rows(text,numeric=False):
 
 def judge(raw,mode,expected,cpu_load=False):
     errors=[];metrics={}
-    def need(ok,why):
-        if not ok:errors.append(why)
+    need = tkr.Results(errors=errors).need
     text=raw.decode('utf-8',errors='replace').replace('\r','')
     need(not re.search(ERROR,text),'guest/kernel error')
     begin=f'SERIAL-STRESS-PAYLOAD-BEGIN bytes={len(expected)} sha256={hashlib.sha256(expected).hexdigest()} uptime='
@@ -477,7 +477,7 @@ def run(a):
     exported=a.out/'guest';exported.mkdir()
     for name,text in records.items():(exported/name).write_text(text)
     result={'pass':not errors,'errors':errors,'mode':a.mode,'cpu_load':pin.get('cpu_load',False),'returncode':process.returncode,'timeout':timeout,'log_limit':limited,'seconds':time.monotonic()-began,'host_time':timing,'serial_sha256':hashlib.sha256(raw).hexdigest(),'metrics':metrics,'markers':markers}
-    write_json(a.out/'result.json',result);print(json.dumps(result),flush=True);return int(bool(errors))
+    write_json(a.out/'result.json',result);tkr.from_errors(errors).write(a.out/'results.json');print(json.dumps(result),flush=True);return int(bool(errors))
 
 
 def main():

@@ -15,6 +15,7 @@ which must leave the ACPI tables as they are, are in the dump too), and with a `
 nN-devices.dump, nN-pci.dump) files instead of running the driver.
 Prints one pass/fail line per N; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse, json, pathlib, subprocess, sys
 from testkit.launchfile import LaunchFile
 
@@ -79,9 +80,9 @@ def main():
         for v in bad:
             print('  ', v)
     (o.out / 'l2.json').write_text(json.dumps(report, indent=1, default=str))
-    (o.out / 'results.json').write_text(json.dumps({'results': [   # per-case rows for the framework
+    tkr.from_entries([   # per-case rows for the framework
         {'name': k, 'outcome': 'fail' if r['violations'] else 'match', 'diffs': list(map(str, r['violations']))}
-        for k, r in report.items()]}, indent=1))
+        for k, r in report.items()]).write(o.out / 'results.json')
     sys.exit(1 if fail else 0)
 
 

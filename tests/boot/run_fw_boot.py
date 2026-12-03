@@ -46,6 +46,7 @@ reads back only into a store without its NvVars marker, a new one: hence D's new
 Writes DIR/results.json (one result per run), DIR/serial.log (COM1 as the guest wrote it), DIR/transcript.txt (what the run
 sent and when), DIR/media.txt (the installer's, below)."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse, json, os, pty, re, select, subprocess, time
 from typing import NamedTuple
 from testkit.launch import Natemu
@@ -620,7 +621,7 @@ def main():
             if os.environ.get('TESTKIT_KEEP_OUTPUTS') != '1':
                 for f in [disk, *work.glob('*.nvram')]: f.unlink(missing_ok=True)
         print(f"fw-debian-vars-natemu-{args.vcpus}: {'pass' if not diffs else 'FAIL ' + '; '.join(diffs)}", flush=True)
-        (work / 'results.json').write_text(json.dumps({'results': [{'name': f'fw-debian-vars-natemu-{args.vcpus}', 'outcome': 'fail' if diffs else 'match', 'diffs': diffs}]}, indent=1) + '\n')
+        tkr.from_entries([{'name': f'fw-debian-vars-natemu-{args.vcpus}', 'outcome': 'fail' if diffs else 'match', 'diffs': diffs}]).write(work / 'results.json')
         return 1 if diffs else 0
     cmd = qemu_cmd(args, ovmf, disk, readonly) if args.backend == 'qemu' else natemu_cmd(args, ovmf, disk, readonly, work)
     (work / 'command.txt').write_text(cmd_text(cmd) + '\n')
@@ -674,7 +675,7 @@ def main():
         print(f'installer media: found-words {sorted(set(found))} missing-words {sorted(set(missing))}', flush=True)
     name = f'fw-{ {"cloud": "debian", "installer": "installer", "fedora": "installer-fedora"}[args.image] }{"-reboot" if args.reboot else ""}-{args.backend}' + (f'-{args.vcpus}' if args.image == 'cloud' else '')
     print(f"{name}: {'pass' if not diffs else 'FAIL ' + '; '.join(diffs)}", flush=True)
-    (work / 'results.json').write_text(json.dumps({'results': [{'name': name, 'outcome': 'fail' if diffs else 'match', 'diffs': diffs}]}, indent=1) + '\n')
+    tkr.from_entries([{'name': name, 'outcome': 'fail' if diffs else 'match', 'diffs': diffs}]).write(work / 'results.json')
     return 1 if diffs else 0
 
 

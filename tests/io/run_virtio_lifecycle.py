@@ -16,6 +16,7 @@ completion is held just before publication until the lifecycle access defers beh
 publish once without an interrupt and retire, then the fresh generation or S5 proceeds).
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse
 import copy
 import fcntl
@@ -480,8 +481,7 @@ def canonical(meta, memory):
 
 def verify(meta, report, state, io, stderr, returncode, timed_out, disk, expected_disk, expected_memory, post_memory, counts=None):
     errors, case, n = [], meta['case'], meta['n']
-    def require(ok, reason):
-        if not ok: errors.append(reason)
+    require = tkr.Results(errors=errors).need
     expected_memory = canonical(meta, expected_memory)
     def same(data): return canonical(meta, bytes.fromhex(data)) == expected_memory
     require(not timed_out, 'VM timeout')
@@ -902,7 +902,7 @@ def main():
         for case in args.cases:
             result = run_case(args, case); results.append(result)
             rows = [dict(r, name=r['case'], outcome='match' if r['pass'] else 'fail', diffs=r['errors']) for r in results]   # per-case rows for the framework
-            (args.out / 'results.json').write_text(json.dumps({'results': rows}, indent=2) + '\n')
+            tkr.from_entries(rows).write(args.out / 'results.json')
             if not result['pass']: break
     return 0 if len(results) == len(args.cases) and all(r['pass'] for r in results) else 1
 

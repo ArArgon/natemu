@@ -1,5 +1,6 @@
 """Run selected, unchanged compat-limits system images on AMD KVM and keep the observed fields."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv
+import testkit.results as tkr  # noqa: E402
 import argparse
 import hashlib
 import json
@@ -129,7 +130,7 @@ def main(out, generic=False):
         print(name, 'compatibility fixture:', diffs, 'AMD reference:', bad, flush=True)
         results.append(dict(name=name, outcome='fail' if bad else 'match', diffs=bad, fixture_differences=diffs))
     (out / 'observed.json').write_text(json.dumps(observed, indent=2))
-    (out / 'results.json').write_text(json.dumps(dict(results=results), indent=2))
+    tkr.from_entries(results).write(out / 'results.json')
     return int(any(r['diffs'] for r in results))
 
 
