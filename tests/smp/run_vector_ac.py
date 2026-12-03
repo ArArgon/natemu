@@ -55,6 +55,7 @@ def main():
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
     ap.add_argument('--only', default='')
+    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
     args = ap.parse_args()
     cases = []
     for name, insn, width, store in FORMS:
@@ -79,7 +80,7 @@ def main():
                 text, at, length = program(insn, address, ac, setup, watch)
                 work = args.out / f'{name}-{block}-ac{int(ac)}'
                 rc, output, error = vm.driver(args.host, args.runtime, args.fexc, text, work,
-                                              [str(block)] if block else [], timeout=30)
+                                              [str(block)] if block else [], timeout=30, launch=args.launch)
                 (work / 'result.json').write_text(json.dumps(output, indent=2) + '\n')
                 (work / 'stderr').write_text(error)
                 outputs.append(output)

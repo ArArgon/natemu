@@ -7,6 +7,7 @@ AMD-observed profile; Intel ordinary-WB partial-store survival is not yet proved
 Near 66 branches follow Intel SDM Vol1 6.4.7, not QEMU's different 16-bit behavior.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import launch, program_harness  # noqa: E402
 import argparse
 import copy
 import hashlib
@@ -463,8 +464,8 @@ def judge(c,cpl,before,got):
 
 def execute(a,text,out,block):
     out.mkdir(parents=True,exist_ok=False);(out/'program.txt').write_text(text)
-    cmd=[str(a.host),str(a.runtime),'run-program',str(a.fexc),str(out/'program.txt'),str(out),'--code-shape','--watchdog-ms','5000',
-         '--guest-state-alias',hex(ALIAS)]+([str(block)] if block else [])
+    cmd=program_harness.command(a.host,a.runtime,a.fexc,out/'program.txt',out,a.launch,launch.sets({'debug.run.watchdog': 5}),
+                                ['--code-shape','--guest-state-alias',hex(ALIAS)]+([str(block)] if block else []))
     (out/'command.json').write_text(json.dumps(cmd)+'\n')
     try:
         p=subprocess.run(cmd,capture_output=True,text=True,timeout=30)
@@ -482,6 +483,7 @@ def main():
     ap.add_argument('--host',type=pathlib.Path,default=ROOT/'target/release/natemu-host')
     ap.add_argument('--runtime',type=pathlib.Path,default=ROOT/'target/aarch64-unknown-none/release/natemu-runtime')
     ap.add_argument('--fexc',type=pathlib.Path,required=True);ap.add_argument('--out',type=pathlib.Path,required=True)
+    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
     ap.add_argument('--only',default='');ap.add_argument('--max-block',type=int,help='omit to run both default and1')
     a=ap.parse_args();a.out.mkdir(parents=True,exist_ok=False)
     (a.out/'inputs.json').write_text(json.dumps({str(p.resolve()):hashlib.sha256(p.read_bytes()).hexdigest() for p in [a.host,a.runtime,a.fexc,pathlib.Path(__file__)]},indent=2)+'\n')

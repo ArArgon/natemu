@@ -26,6 +26,7 @@ read back holds what it should, RDX = 0 mismatches and RBX = the sum of the valu
 with the default pool (the same results and `evictions` = 0: the workload fits the reservation, so the evictions above
 come from the small pool). Writes DIR/shadow-pool.json and DIR/results.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import launch, program_harness  # noqa: E402
 import argparse, json, pathlib, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -93,14 +94,12 @@ CASES = {
 }
 
 
-def run(a, name, text, extra):
-    w = a.out / name
-    w.mkdir(parents=True, exist_ok=True)
-    (w / 'program.txt').write_text(text)
-    r = subprocess.run([a.host, a.runtime, 'run-program', a.fexc, w / 'program.txt', w, *extra], capture_output=True, text=True, timeout=600)
+def run(a, name, text, extra, pool=None):
+    """One run-program; `pool`: machine.shadow_pool_pages (the default pool when None)."""
+    r = program_harness.run_program(a, text, a.out / name, extra, launch.sets({'machine.shadow_pool_pages': pool} if pool else {}), timeout=600)
     if r.returncode:
         return {'stop': 'driver', 'reason': r.stderr.strip().splitlines()[-1] if r.stderr.strip() else f'exit {r.returncode}'}
-    out = json.loads(r.stdout)
+    out = r.report
     return out['cpus'][0] if 'cpus' in out else out
 
 
@@ -113,7 +112,7 @@ def cases(a):
             limit = [str(block)] if block else []
             for pool, evicts in ((SMALL, True), (None, False)):
                 name = f"{label}-{'small' if pool else 'default'}{'-1' if block else ''}"
-                c = run(a, name, text, [*limit, *extra, *(['--shadow-pool-pages', str(pool)] if pool else [])])
+                c = run(a, name, text, [*limit, *extra], pool=pool)
                 problems = []
                 if c.get('stop') != 'reached':
                     problems.append(f"stopped {c.get('stop')} {c.get('reason')} at {c.get('rip')}")
@@ -131,6 +130,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
+    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
     ap.add_argument('--host')
     ap.add_argument('--runtime')
     a = ap.parse_args()

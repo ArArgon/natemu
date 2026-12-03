@@ -430,7 +430,7 @@ def description(prog, setup=(), switch=None, rflags=0):
 
 def natemu(a, host, runtime, text, work, limit=None):
     for attempt in range(2):     # concurrent hv_vm_create (another agent's VMs) fails once with 0xfae94007
-        rc, out, err = s3.driver(host, runtime, a.fexc, text, work, [limit] if limit else [])
+        rc, out, err = s3.driver(host, runtime, a.fexc, text, work, [limit] if limit else [], launch=a.launch)
         if rc == 0 or 'fae94007' not in err: break
         time.sleep(2)
     return rc, out, err
@@ -545,6 +545,7 @@ def run_faults(a, host, runtime, results):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path, required=True); ap.add_argument('--out', type=pathlib.Path, required=True)
+    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
     ap.add_argument('--only'); ap.add_argument('--no-qemu', action='store_true'); ap.add_argument('--no-build', action='store_true')
     ap.add_argument('--group', choices=('images', 'faults'))
     a = ap.parse_args()

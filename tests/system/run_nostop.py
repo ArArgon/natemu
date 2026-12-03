@@ -26,6 +26,7 @@ faulting cases; at CPL 3 the program switches there (`switch`) after LIDT.
 
 Writes DIR/nostop.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import launch, program_harness  # noqa: E402
 import argparse, json, pathlib, random, struct, subprocess, sys, time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -39,12 +40,9 @@ ERR = {8, 10, 11, 12, 13, 14, 17, 21}
 
 
 def driver(a, text, work, extra=()):
-    work.mkdir(parents=True, exist_ok=True)
-    (work / 'program.txt').write_text(text)
     t0 = time.perf_counter()
-    run = subprocess.run([a.host, a.runtime, 'run-program', a.fexc, work / 'program.txt', work, '--watchdog-ms', '600000', *map(str, extra)],
-                         capture_output=True, text=True, timeout=900)
-    return time.perf_counter() - t0, (json.loads(run.stdout) if run.returncode == 0 else None), run.stderr[-1500:]
+    run = program_harness.run_program(a, text, work, extra, launch.sets({'debug.run.watchdog': 600}), timeout=900)
+    return time.perf_counter() - t0, run.report, run.stderr[-1500:]
 
 
 def gprs(values=None):
@@ -432,6 +430,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
+    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
     ap.add_argument('--only', type=lambda s: s.split(','), default=['maskmov', 'splitlock', 'refused', 'sweep'])
     ap.add_argument('--host', type=pathlib.Path)
     ap.add_argument('--runtime', type=pathlib.Path)

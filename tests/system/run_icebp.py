@@ -7,6 +7,7 @@ Each handler logs the five frame words, frame address and DR6; a second entry
 escapes directly to the program end so a broken IST frame cannot hang the test.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import launch, program_harness  # noqa: E402
 import argparse
 import json
 import pathlib
@@ -89,6 +90,7 @@ def main():
     p.add_argument('--runtime', type=pathlib.Path, default=ROOT / 'target/aarch64-unknown-none/release/natemu-runtime')
     p.add_argument('--fexc', type=pathlib.Path, required=True)
     p.add_argument('--out', type=pathlib.Path, required=True)
+    p.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
     a = p.parse_args()
     rows = []
     for ist in (0, 1):
@@ -100,8 +102,7 @@ def main():
                 text, labels = program(ist, variant)
                 source = outdir / 'program.txt'
                 source.write_text(text)
-                cmd = list(map(str, (a.host, a.runtime, 'run-program', a.fexc, source, outdir))) + ['--watchdog-ms', '5000']
-                if block: cmd.append(str(block))
+                cmd = program_harness.command(a.host, a.runtime, a.fexc, source, outdir, a.launch, launch.sets({'debug.run.watchdog': 5}), [block] if block else [])
                 try:
                     run = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
                     (outdir / 'stdout').write_text(run.stdout)

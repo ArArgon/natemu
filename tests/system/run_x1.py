@@ -81,7 +81,7 @@ def cmd_qemu(a, report):
         label = prog['name']
         e = {'name': label, 'runs': []}
         for limit in (None, 1):
-            rc, out, err = driver(a.host, a.runtime, a.fexc, smp_description(prog), a.out / 'work' / f"{label}-{limit or 'd'}", [limit] if limit else [])
+            rc, out, err = driver(a.host, a.runtime, a.fexc, smp_description(prog), a.out / 'work' / f"{label}-{limit or 'd'}", [limit] if limit else [], launch=a.launch)
             if rc:
                 problems = [f'driver exit {rc}: {err.strip()[-400:]}']
             else:
@@ -113,7 +113,7 @@ def plain_program(a, report, prog, expected):
     e = {'name': label, 'runs': []}
     sdm = lambda gpr: [f'{r} {gpr[P.REGS.index(r)]:#x} != {v:#x}' for r, v in expected.items() if gpr[P.REGS.index(r)] != v]
     for limit in (None, 1):
-        rc, out, err = driver(a.host, a.runtime, a.fexc, smp_description(prog), a.out / 'work' / f"{label}-{limit or 'd'}", [limit] if limit else [])
+        rc, out, err = driver(a.host, a.runtime, a.fexc, smp_description(prog), a.out / 'work' / f"{label}-{limit or 'd'}", [limit] if limit else [], launch=a.launch)
         if rc:
             problems = [f'driver exit {rc}: {err.strip()[-400:]}']
         else:
@@ -137,7 +137,7 @@ def run(a, text, work, limit, extra='', rip=CODE):
     """One CPL 0 program at `rip` (driver space; the logging IDT): (out, problems)."""
     code = ref.assemble(text) if isinstance(text, str) else text
     desc = f'rip {rip:#x}\ncpl 0\nrflags 0x2\ncode {code.hex()}\nregion 0x500000 0x1000\n' + extra
-    rc, out, err = driver(a.host, a.runtime, a.fexc, desc, work, [limit] if limit else [])
+    rc, out, err = driver(a.host, a.runtime, a.fexc, desc, work, [limit] if limit else [], launch=a.launch)
     return (out, []) if not rc else (None, [f'driver exit {rc}: {err.strip()[-300:]}'])
 
 
@@ -579,7 +579,7 @@ def cmd_mixed_far(a, report):
     entry = {'name': prog['name'], 'runs': []}
     for limit in (None, 1):
         rc, out, err = driver(a.host, a.runtime, a.fexc, smp_description(prog), a.out / 'work' / f'mixed-step-{limit}',
-                              [limit] if limit else [])
+                              [limit] if limit else [], launch=a.launch)
         problems = []
         if rc:
             problems.append(f'driver {rc}: {err}')
@@ -634,6 +634,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
+    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
     ap.add_argument('--only', type=lambda s: s.split(','), default=['qemu', 'cases'])
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)

@@ -3,7 +3,7 @@
 
     tests/system/run_s4a.py --fexc FEXC --out DIR [--only block-at-oracle,flush-store]
 
-- `block-at-oracle`: independent `block_at` oracle across K1 stops (`NATEMU_CHECK_BLOCK_AT=1`).
+- `block-at-oracle`: independent `block_at` oracle across K1 stops (`debug.translation.check_block_at`).
 - `flush-store`: 2-4 vCPU store reclamation across code/record/`l2_limit` exhaustion with running peers, HLT/cold AP/INIT
   re-park across epochs, held host reply (`active-peers`), non-idempotent `TestDevice` read + MMIO `PENDING` eviction
   (`deferred-device`), held `mmio::page` reply (`page-catchup` & `mmio-ones-page-race`), `u64::MAX -> 1` epoch rollover,
@@ -14,6 +14,8 @@
 
 Writes DIR/s4a.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit.launch import sets as launch_sets  # noqa: E402
+from testkit.launchfile import LaunchFile  # noqa: E402
 import argparse, json, os, subprocess, types
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -36,20 +38,6 @@ def _hooks(a):
     return a.hooks_host, a.hooks_runtime
 
 
-def _clean_env(**updates):
-    env = dict(os.environ)
-    for k in (
-        'NATEMU_STOP_TEST', 'NATEMU_PIC_TEST', 'NATEMU_STORE_TEST', 'NATEMU_STORE_TEST_WATCH',
-        'NATEMU_STORE_CODE_LIMIT', 'NATEMU_STORE_RECORD_LIMIT',
-        'NATEMU_STORE_L2_LIMIT', 'NATEMU_STORE_L2_WINDOW', 'NATEMU_STORE_REGION_CAP',
-        'NATEMU_CHECK_BLOCK_AT', 'NATEMU_LINK_FORM', 'NATEMU_GUARDS', 'NATEMU_PIC',
-        'NATEMU_LOW_CR3', 'NATEMU_MISS_FAST',
-    ):
-        env.pop(k, None)
-    env.update(updates)
-    return env
-
-
 def _parse_kv_json(stderr, prefix):
     for line in reversed(stderr.splitlines()):
         if line.startswith(prefix):
@@ -66,12 +54,13 @@ def _mem_map(cpu):
     return {smp.num(m['addr']): bytes.fromhex(m['data']) for m in cpu.get('memory', [])}
 
 
-def _run_raw(host, runtime, fexc, text, work, extra=(), env=None, timeout=180):
-    return s3.driver(host, runtime, fexc, text, work, list(extra), timeout=timeout, env=env)
+def _run_raw(host, runtime, fexc, text, work, extra=(), sets=None, timeout=180, launch=None):
+    """One run-program: `sets` ({key: value}) over the case's launch file `launch`."""
+    return s3.driver(host, runtime, fexc, text, work, list(extra), timeout=timeout, sets=launch_sets(sets or {}), launch=launch)
 
 
-def _run_checked(host, runtime, fexc, text, work, ends, extra=(), env=None, timeout=180):
-    rc, out, err = _run_raw(host, runtime, fexc, text, work, extra=extra, env=env, timeout=timeout)
+def _run_checked(host, runtime, fexc, text, work, ends, extra=(), sets=None, timeout=180, launch=None):
+    rc, out, err = _run_raw(host, runtime, fexc, text, work, extra=extra, sets=sets, timeout=timeout, launch=launch)
     if rc or not out:
         # (The whole of it in the case's folder: an S3b wait's message gives every vCPU's events and the barrier.)
         pathlib.Path(work).mkdir(parents=True, exist_ok=True)
@@ -86,32 +75,34 @@ def _run_checked(host, runtime, fexc, text, work, ends, extra=(), env=None, time
     return out, err, problems
 
 
-def _run_subtool(cmd, env, log_path):
+def _run_subtool(cmd, log_path, env=None):
     res = subprocess.run(cmd, env=env, stdout=open(log_path, 'w'), stderr=subprocess.STDOUT, text=True)
     return res.returncode
 
 
 def case_block_at_oracle(a, _host, _runtime):
-    """Independent `block_at` oracle across store K1 stops (`NATEMU_CHECK_BLOCK_AT=1`)."""
+    """Independent `block_at` oracle across store K1 stops (`debug.translation.check_block_at`)."""
     failures, rows = [], []
     out_dir = a.out / 'block-at-oracle'
     out_dir.mkdir(parents=True, exist_ok=True)
     progs = 'probe-copy,pic-two,cr3-link,local-write,kill-out,regions'
+    # The sub-runs take the case's launch with the block_at oracle on (run_k1's `--check-block-at` also asserts its counters).
+    oracle = LaunchFile.load(a.launch).set('debug.translation.check_block_at', True).save(out_dir / 'launch-oracle.toml')
     runs = [
         ('k1-store-oracle',
          [sys.executable, str(ROOT / 'tests/system/run_k1.py'), '--fexc', a.fexc, '--out', str(out_dir / 'k1-store'),
-          '--cpus', '1', '2', '--programs', progs, '--check-block-at', '--timeout', '300'],
-         _clean_env(NATEMU_CHECK_BLOCK_AT='1', NATEMU_K1_SUBRUN='1'),
+          '--launch', str(oracle), '--cpus', '1', '2', '--programs', progs, '--check-block-at', '--timeout', '300'],
+         {'NATEMU_K1_SUBRUN': '1'},
          out_dir / 'k1-store' / 'k1.json'),
         ('stop-store-oracle',
          [sys.executable, str(ROOT / 'tests/system/run_stop.py'), '--fexc', a.fexc, '--out', str(out_dir / 'stop-store'),
-          '--cpus', '2', '--modes', 'tail'],
-         _clean_env(NATEMU_CHECK_BLOCK_AT='1'),
+          '--launch', str(oracle), '--cpus', '2', '--modes', 'tail'],
+         {},
          out_dir / 'stop-store' / 'results.json'),
     ]
-    for label, cmd, env, json_path in runs:
+    for label, cmd, extra_env, json_path in runs:
         log = out_dir / f'{label}.log'
-        rc = _run_subtool(cmd, env, log)
+        rc = _run_subtool(cmd, log, env={**os.environ, **extra_env})
         probs = []
         if rc != 0:
             tail = log.read_text()[-400:] if log.exists() else ''
@@ -184,8 +175,8 @@ def case_flush_store(a, host, runtime):
         out, _err, probs = _run_checked(
             host, runtime, a.fexc, text, out_dir / f'code-exhaust-n{n}', ends,
             extra=['--code-cache', str(2 << 20), '--compile-deadline-ms', '30000'],
-            env=_clean_env(NATEMU_STORE_CODE_LIMIT='262144'), timeout=240,
-        )
+            sets={'debug.store.code_limit': 262144}, timeout=240,
+        launch=a.launch)
         if not probs and out:
             k0 = out['cpus'][0]['stats']['k1']
             total_barriers = sum(c['stats']['k1']['barrier_requests'] for c in out['cpus'])
@@ -201,7 +192,7 @@ def case_flush_store(a, host, runtime):
                 probs.append(f"cpu0 r15={out['cpus'][0]['gpr'][15]}, want 2")
         record(f'code-exhaust-n{n}', probs)
 
-    # 1b. Record-limit exhaustion (`NATEMU_STORE_RECORD_LIMIT=262144`) with running peer.
+    # 1b. Record-limit exhaustion (`debug.store.record_limit = 262144`) with running peer.
     # 1,600 distinct tiny blocks (8 bytes each, spaced 16 bytes) -> ~300 KiB records while code < 262 KiB.
     rec_base, rec_count, sig_rec = 0x200000, 1600, SYNC_BASE
     rec_chain = bytearray()
@@ -225,8 +216,8 @@ def case_flush_store(a, host, runtime):
         host, runtime, a.fexc, rec_text, out_dir / 'record-exhaust-n2',
         [CODE + len(c0_rec), CODE + 0x2000 + len(c1_rec)],
         extra=['--compile-deadline-ms', '30000'],
-        env=_clean_env(NATEMU_STORE_RECORD_LIMIT='262144'), timeout=240,
-    )
+        sets={'debug.store.record_limit': 262144}, timeout=240,
+    launch=a.launch)
     if not probs and out:
         k0, k1 = out['cpus'][0]['stats']['k1'], out['cpus'][1]['stats']['k1']
         if k0['barrier_requests'] < 1 or k1['barrier_joins'] < 1:
@@ -235,7 +226,7 @@ def case_flush_store(a, host, runtime):
             probs.append(f"r15={out['cpus'][0]['gpr'][15]}, want {rec_count + 400}")
     record('record-exhaust-n2', probs)
 
-    # 1c. `l2_limit` exhaustion (`NATEMU_STORE_L2_LIMIT=32`) with running peer.
+    # 1c. `l2_limit` exhaustion (`debug.store.l2_limit = 32`) with running peer.
     l2_base, l2_count, sig_l2 = 0x160000, 96, SYNC_BASE
     l2_body = (b'\x49\xff\xc7\xc3' + b'\x90' * 12) * l2_count
     c0_l2 = ref.assemble(
@@ -254,8 +245,8 @@ def case_flush_store(a, host, runtime):
         host, runtime, a.fexc, l2_text, out_dir / 'l2-limit-exhaust-n2',
         [CODE + len(c0_l2), CODE + 0x2000 + len(c1_l2)],
         extra=['--compile-deadline-ms', '30000'],
-        env=_clean_env(NATEMU_STORE_L2_LIMIT='32'), timeout=240,
-    )
+        sets={'debug.store.l2_limit': 32}, timeout=240,
+    launch=a.launch)
     if not probs and out:
         k0, k1 = out['cpus'][0]['stats']['k1'], out['cpus'][1]['stats']['k1']
         if k0['barrier_requests'] < 2 or k1['barrier_joins'] < 2:
@@ -298,8 +289,8 @@ w3: pause
     out, _err, probs = _run_checked(
         host, runtime, a.fexc, hlt_text, out_dir / 'hlt-epochs-n4', hlt_ends,
         extra=['--code-cache', str(2 << 20), '--compile-deadline-ms', '30000'],
-        env=_clean_env(NATEMU_STORE_CODE_LIMIT='262144'), timeout=240,
-    )
+        sets={'debug.store.code_limit': 262144}, timeout=240,
+    launch=a.launch)
     if not probs and out:
         if out['cpus'][0]['stats']['k1']['barrier_requests'] < 2:
             probs.append(f"barrier_requests={out['cpus'][0]['stats']['k1']['barrier_requests']}, want >= 2")
@@ -330,8 +321,8 @@ w3: pause
         host, runtime, a.fexc, cold_text, out_dir / 'cold-ap-epochs',
         [CODE + len(cold_bsp), None],
         extra=['--code-cache', str(2 << 20), '--compile-deadline-ms', '30000'],
-        env=_clean_env(NATEMU_STORE_CODE_LIMIT='262144'), timeout=240,
-    )
+        sets={'debug.store.code_limit': 262144}, timeout=240,
+    launch=a.launch)
     if not probs and out:
         if out['cpus'][0]['stats']['k1']['barrier_requests'] < 2:
             probs.append(f"barrier_requests={out['cpus'][0]['stats']['k1']['barrier_requests']}, want >= 2")
@@ -372,8 +363,8 @@ irb4: pause
         [s3.body_end(ir_prog, apic.CODE(0)), None],
         extra=['--code-cache', str(2 << 20), '--compile-deadline-ms', '30000',
                '--s3b-test', f'init-repark,{ir_sig:x},{ir_go:x}'],
-        env=_clean_env(NATEMU_STORE_CODE_LIMIT='524288'), timeout=240,
-    )
+        sets={'debug.store.code_limit': 524288}, timeout=240,
+    launch=a.launch)
     if not probs and out:
         s3b = _parse_kv_json(err, 's3b: ')
         if not s3b or s3b.get('away_while_parked', 0) == 0:
@@ -420,8 +411,8 @@ lh2: pause
         [s3.body_end(ap_prog, apic.CODE(i)) for i in range(3)],
         extra=['--code-cache', str(2 << 20), '--compile-deadline-ms', '30000',
                '--s3b-test', f'active-peers,{ap_sig1:x},{ap_sig2:x},{ap_go2:x},{ap_phase:x},{ap_done:x}'],
-        env=_clean_env(NATEMU_STORE_CODE_LIMIT='1048576'), timeout=240,
-    )
+        sets={'debug.store.code_limit': 1048576}, timeout=240,
+    launch=a.launch)
     if not probs and out:
         s3b = _parse_kv_json(err, 's3b: ')
         if not s3b or len(s3b.get('witnesses', [])) != 2 or not (s3b['witnesses'][0] < s3b['witnesses'][1]):
@@ -461,8 +452,8 @@ lh2: pause
         [CODE + len(dc0), CODE + 0x2000 + len(dc1)],
         extra=['--code-cache', str(2 << 20), '--device-at', hex(GPA),
                '--s3b-test', f'deferred-device,{d_sig:x},{d_go:x},{d_cmd:x},{d_code:x}'],
-        env=_clean_env(NATEMU_STORE_CODE_LIMIT='524288'), timeout=240,
-    )
+        sets={'debug.store.code_limit': 524288}, timeout=240,
+    launch=a.launch)
     if not probs and out:
         s3b = _parse_kv_json(err, 's3b: ')
         g1 = [smp.num(x) for x in out['cpus'][1]['gpr']]
@@ -498,8 +489,8 @@ lh2: pause
         host, runtime, a.fexc, pc_text, out_dir / 'page-catchup',
         [CODE + len(pc_c0), CODE + 0x2000 + len(pc_c1)],
         extra=['--code-cache', str(2 << 20), '--s3b-test', f'page-catchup,{pc_sig:x},{pc_go:x},{pc_target:x}'],
-        env=_clean_env(NATEMU_STORE_CODE_LIMIT='524288'), timeout=240,
-    )
+        sets={'debug.store.code_limit': 524288}, timeout=240,
+    launch=a.launch)
     report = _parse_kv_json(_err, 's3b: ')
     print(f'away-link-check report: {report}', flush=True)
     if not probs and out:
@@ -525,8 +516,8 @@ lh2: pause
         hooks_host, hooks_runtime, a.fexc, mo_text, out_dir / 'mmio-ones-page-race',
         [CODE + len(mo_c0), CODE + 0x2000 + len(mo_c1)],
         extra=['--compile-deadline-ms', '30000', '--s3b-test', f'mmio-ones-page-race,{mo_target:x},22222222'],
-        env=_clean_env(), timeout=120,
-    )
+        sets={}, timeout=120,
+    launch=a.launch)
     report = _parse_kv_json(_err, 's3b: ')
     print(f'away-link-check report: {report}', flush=True)
     if not probs and out:
@@ -564,8 +555,8 @@ lh2: pause
         [CODE + len(er_c0), CODE + 0x2000 + len(er_c1)],
         extra=['--code-cache', str(2 << 20), '--compile-deadline-ms', '30000',
                '--s3b-test', f'store-epoch-rollover,{er_sig0:x},{er_go0:x}'],
-        env=_clean_env(NATEMU_STORE_CODE_LIMIT='524288'), timeout=240,
-    )
+        sets={'debug.store.code_limit': 524288}, timeout=240,
+    launch=a.launch)
     if not probs and out:
         s3b = _parse_kv_json(err, 's3b: ')
         if not s3b or s3b.get('epoch_after', 0) < 1 or s3b.get('chunk0_epoch_after') == (1 << 64) - 1:
@@ -578,8 +569,8 @@ lh2: pause
     stf_log = stf_out / 'run.log'
     rc = _run_subtool(
         [sys.executable, str(ROOT / 'tests/system/run_stop.py'), '--fexc', a.fexc, '--out', str(stf_out),
-         '--cpus', '2', '--programs', 'pic-pfault,pic-xm', '--modes', 'flush'],
-        _clean_env(), stf_log,
+         '--launch', str(a.launch), '--cpus', '2', '--programs', 'pic-pfault,pic-xm', '--modes', 'flush'],
+        stf_log,
     )
     probs = []
     if rc != 0:
@@ -626,9 +617,9 @@ lh2: pause
     out, err, probs = _run_checked(
         host, runtime, a.fexc, st_text, out_dir / 'store-test-reclaim',
         [st_c0_end, st_c1_end],
-        extra=['--shared-code', '252', '--compile-deadline-ms', '30000', '--s3b-test', 'store-test-reclaim'],
-        env=_clean_env(NATEMU_STORE_TEST='1', NATEMU_STORE_REGION_CAP='1'), timeout=240,
-    )
+        extra=['--compile-deadline-ms', '30000', '--s3b-test', 'store-test-reclaim'],
+        sets={'machine.shared_code_mib': 252, 'debug.store.trampoline_test': True, 'debug.store.region_chunks': 1}, timeout=240,
+    launch=a.launch)
     if not probs and out:
         s3b = _parse_kv_json(err, 's3b: ')
         if not s3b or s3b.get('trampoline_ok') is not True or s3b.get('last_chunk_claimed') is not True:
@@ -689,8 +680,8 @@ lh2: pause
         hooks_host, hooks_runtime, a.fexc, gr_text, out_dir / 'store-gen-rolled-dma',
         [CODE + len(gr_c0), CODE + 0x2000 + len(gr_c1)],
         extra=['--compile-deadline-ms', '30000', '--s3b-test', f'store-gen-rolled-dma,{gr_sig0:x},{gr_go0:x},{gr_target:x},22222222'],
-        env=_clean_env(), timeout=120,
-    )
+        sets={}, timeout=120,
+    launch=a.launch)
     if not probs and out:
         g0 = [smp.num(x) for x in out['cpus'][0]['gpr']]
         if (g0[12], g0[13], g0[14]) != (0x11111111, 0x11111111, 0x22222222):
@@ -730,8 +721,8 @@ lh2: pause
         hooks_host, hooks_runtime, a.fexc, lp_text, out_dir / 'linker-pages-race',
         [CODE + len(lp_entry), CODE + 0x2000 + len(lp_c1)],
         extra=['3', '--compile-deadline-ms', '30000', '--s3b-test', f'linker-pages-race,{lp_sig0:x},{lp_go0:x},{lp_src:x}'],
-        env=_clean_env(), timeout=120,
-    )
+        sets={}, timeout=120,
+    launch=a.launch)
     if not probs and out:
         if smp.num(out['cpus'][0]['gpr'][14]) != 0x55667788:
             probs.append(f"r14={out['cpus'][0]['gpr'][14]}, want 0x55667788")
@@ -769,8 +760,8 @@ sw2: pause
         [s3.body_end(sc_prog, apic.CODE(i)) for i in range(2)],
         extra=['--code-cache', str(2 << 20), '--compile-deadline-ms', '30000',
                '--s3b-test', f'store-contended-retry,{sc_sig0:x},{sc_go0:x},{sc_sig1:x},{sc_done1:x}'],
-        env=_clean_env(NATEMU_STORE_CODE_LIMIT='262144'), timeout=240,
-    )
+        sets={'debug.store.code_limit': 262144}, timeout=240,
+    launch=a.launch)
     if not probs and out:
         k0 = out['cpus'][0]['stats']['k1']
         # One reclamation per instruction: the held requester completes whether its retry wins (a chunk preclaimed when
@@ -827,8 +818,8 @@ fw2: mov rax, [{fb_ipi_sent:#x}]
         [s3.body_end(fb_prog, apic.CODE(i)) for i in range(2)],
         extra=['--compile-deadline-ms', '30000',
                '--s3b-test', f'store-fallback-step,{fb_sig0:x},{fb_go0:x},{fb_sig1:x},{fb_done1:x},{fb_ipi_req:x},{fb_ipi_ack:x},{fb_target:x},22222222'],
-        env=_clean_env(NATEMU_STORE_L2_LIMIT='1'), timeout=240,
-    )
+        sets={'debug.store.l2_limit': 1}, timeout=240,
+    launch=a.launch)
     if not probs and out:
         k0 = out['cpus'][0]['stats']['k1']
         mem = _mem_map(out['cpus'][0])
@@ -865,10 +856,10 @@ le_h0: cmp qword [{le_done1:#x}], 1
     out, _err, probs = _run_checked(
         hooks_host, hooks_runtime, a.fexc, le_text, out_dir / 'store-lost-epoch',
         [s3.body_end(le_prog, apic.CODE(i)) for i in range(2)],
-        extra=['--compile-deadline-ms', '30000', '--pool',
+        extra=['--compile-deadline-ms', '30000',
                '--s3b-test', f'store-lost-epoch,{le_sig0:x},{le_stop0:x},{le_sig1:x},{le_done1:x},{le_ctr:x}'],
-        env=_clean_env(NATEMU_STORE_L2_LIMIT='4'), timeout=240,
-    )
+        sets={'debug.pool.enabled': True, 'debug.store.l2_limit': 4}, timeout=240,
+    launch=a.launch)
     if not probs and out:
         k0 = out['cpus'][0]['stats']['k1']
         if k0.get('store_lost_fallbacks', 0) < 1:
@@ -878,7 +869,7 @@ le_h0: cmp qword [{le_done1:#x}], 1
     # 12. Oversized `fits_empty_store == false -> BAD_REPLY`.
     tb_text = f'identity\nbody {CODE:#x} {ref.assemble("nop").hex()}\ncpu\nrip {CODE:#x}\ncpl 0\nnxe 0\nrflags 0\nif 0\n'
     rc, out, err = _run_raw(host, runtime, a.fexc, tb_text, out_dir / 'too-big-bad-reply',
-                            env=_clean_env(NATEMU_STORE_CODE_LIMIT='1024'), timeout=60)
+                            sets={'debug.store.code_limit': 1024}, timeout=60, launch=a.launch)
     probs = []
     if rc != 0 or not out:
         probs.append(f'driver exit {rc}: {err[-300:]}')
@@ -949,8 +940,8 @@ al_l1:
         [s3.body_end(prog, apic.CODE(i)) for i in range(2)],
         extra=['--compile-deadline-ms', '30000',
                '--s3b-test', f'away-link-check,{sig:x},{go0:x},{placed:x},{pte_gpa:x},{page_b | 0x27:x}'],
-        env=_clean_env(), timeout=240,
-    )
+        sets={}, timeout=240,
+    launch=a.launch)
     report = _parse_kv_json(_err, 's3b: ')
     print(f'away-link-check report: {report}', flush=True)
     if not probs and out:
@@ -965,6 +956,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--fexc', required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
+    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
     ap.add_argument('--only', default='block-at-oracle,flush-store')
     ap.add_argument('--host', type=pathlib.Path)
     ap.add_argument('--runtime', type=pathlib.Path)

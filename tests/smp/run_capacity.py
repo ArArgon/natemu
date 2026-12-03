@@ -16,6 +16,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools/reference')]
 import ref
 import run_slice3_vm as vm
+from testkit import launch, program_harness
 
 MAIN, CODE, DATA = 0x110000, 0x120000, 0x200000
 ROUNDS = 16
@@ -95,6 +96,7 @@ def main():
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
     ap.add_argument('--only', help='comma-separated case names')
+    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
     a = ap.parse_args()
     cases = [('low-n64', 64, 2 << 30, 0x1000),
              ('fault-n64', 64, 2 << 30, 0x1000),
@@ -108,14 +110,14 @@ def main():
         if a.only and name not in a.only.split(','): continue
         for block in (0, 1):
             work = a.out / f'{name}-b{block}'
-            extra = ([1] if block else []) + ['--ram', hex(ram), '--place', hex(place), '--watchdog-ms', '300000']
+            extra = ([1] if block else []) + ['--place', hex(place)]
             text = boundary() if name == 'last-page' else coherence(n)
             if name.startswith('fault-'):
                 text = f'body {MAIN:#x} 0f0b\n' + f'cpu\nrip {MAIN:#x}\ncpl 3\nif 0\n' * n
             work.mkdir(parents=True, exist_ok=False)
             (work / 'program.txt').write_text(text)
-            cmd = [str(a.host.resolve()), str(a.runtime.resolve()), 'run-program', str(a.fexc.resolve()),
-                   str((work / 'program.txt').resolve()), str(work.resolve()), *map(str, extra)]
+            cmd = program_harness.command(a.host.resolve(), a.runtime.resolve(), a.fexc.resolve(), (work / 'program.txt').resolve(),
+                                          work.resolve(), a.launch, launch.sets({'machine.ram': ram, 'debug.run.watchdog': 300}), extra)
             (work / 'command.json').write_text(json.dumps(cmd, indent=2) + '\n')
             with (work / 'stdout.json').open('w') as stdout, (work / 'stderr').open('w') as stderr:
                 try:

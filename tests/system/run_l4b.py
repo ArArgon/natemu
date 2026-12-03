@@ -26,6 +26,7 @@
 
 Writes DIR/l4b.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import program_harness  # noqa: E402
 import argparse, json, pathlib, sys
 from fractions import Fraction
 
@@ -188,7 +189,7 @@ def cmd_cases(a, report):
             continue
         code = ref.assemble(asm + 'cmp r11, r11')
         text = f'cpl 0\nif 0\nrip {BASE:#x}\nregion 0x200000 0x1000\ncode {code.hex()}\n'
-        rc, out, err = driver(a.host, a.runtime, a.fexc, text, a.out / 'cases' / name, [], timeout=120)
+        rc, out, err = driver(a.host, a.runtime, a.fexc, text, a.out / 'cases' / name, [], timeout=120, launch=a.launch)
         problems = [f'driver exit {rc}: {err.strip()[-300:]}'] if rc else check(out)
         report.append({'name': name, 'problems': problems})
         failures += [f'case {name}: {p}' for p in problems]
@@ -233,7 +234,7 @@ def cmd_modes(a, report):
 def cmd_clocks(a, report):
     prog, _ = timers.clocks_program()
     label = prog['name']
-    out, problems = run_natemu(a, prog, a.out / 'work' / label, ['--watchdog-ms', '60000'], timeout=300)
+    out, problems = run_natemu(a, prog, a.out / 'work' / label, program_harness.watchdog_ms(60000), timeout=300)
     summary = None
     if out is not None:
         p, summary = timers.check_clocks(natemu_memory(out))
@@ -247,6 +248,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
+    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
     ap.add_argument('--only', type=lambda s: s.split(','), default=['qemu', 'halt', 'stress', 'cases', 'modes', 'clocks'])
     ap.add_argument('--programs', type=lambda s: s.split(','), default=[], help='qemu: only these of pit,rtc,pm')
     ap.add_argument('--cases', type=lambda s: s.split(','), default=[], help='cases: only these names')

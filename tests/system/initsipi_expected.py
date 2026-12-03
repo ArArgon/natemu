@@ -5,7 +5,7 @@ Both sides are projected onto what a run shows (`project`, `observe`): how the r
 at one CPU), and per CPU how it ended (`halted`, `wait-for-sipi`, `mailbox`, `done`) and the starts it made (each SIPI
 with its vector, a BSP's reset), in order. Two regimes:
 
-- **entry** (`NATEMU_INTERPRETER=off`: the boot-time interpreter stops at its entry, the stub): a started CPU stops at
+- **entry** (`debug.translation.interpreter = false`: the boot-time interpreter stops at its entry, the stub): a started CPU stops at
   its start's first boundary, and the runner's `--entry-ends` makes that stop the CPU's own end. The reference is the
   model's outcomes of `entry_scenario`: every interpreted program (a CPU's `start` and `reset`) is one instruction after
   which the CPU is done, and the awaits are dropped (no AP signals). An entry stop with an NMI pending is the model's

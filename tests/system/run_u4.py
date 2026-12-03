@@ -39,13 +39,13 @@ Cases (vCPU 0 is the writer or coordinator; the others are readers):
   at the fourth kill. `pic` (U6) as `user` with A's and B's frames mapped at two more places and the readers calling A
   at those two in turn: the second place makes position-independent translations of A and B, A's link to B is a
   guarded one into B's translation (its stub takes the page from x0), and the kills leave dead stubs of both kinds.
-  `far` (U6) as `user` in a store of four regions that take one chunk of code each (`NATEMU_STORE_REGION_CAP`), and
-  under `NATEMU_GUARD_FAR_TEST=1`, which takes every dead stub's live successor as out of `b` reach (the store's own
+  `far` (U6) as `user` in a store of four regions that take one chunk of code each (`debug.store.region_chunks`), and
+  under `debug.translation.guard_far_test`, which takes every dead stub's live successor as out of `b` reach (the store's own
   placement does so only when a copy lands two regions on, which depends on which vCPU places it): each dead stub is
   then made checked, its miss's last word `b` its context's dispatcher slot in its own region's head, and passes
   through it no longer trap. Strict: `guard_checked` >= 1, `guard_forwards` <= 0, `forward_none.far` at most 4 a
   vCPU (a stub's first misses, before it is made checked; without it every call through the dead stub is one) and
-  `guard_miss_dead` at most 4 per kill and vCPU; `NATEMU_CHECK_LINKS` set, every vCPU's `check_links` must pass (the host accepts the checked word only at a
+  `guard_miss_dead` at most 4 per kill and vCPU; `debug.translation.check_links` set, every vCPU's `check_links` must pass (the host accepts the checked word only at a
   dead stub, to its own context's slot). `far-pic` the same over `pic`'s layout (the position-independent stub's
   miss word, +60); `far-global` at CPL 0 with A's and B's frames at upper-half addresses through global leaves (CR4.PGE
   set), so A's link to B is guarded by the global-page code TLB and the dead stubs are global ones.
@@ -75,9 +75,9 @@ Cases (vCPU 0 is the writer or coordinator; the others are readers):
   through computed calls, so through its L1. Each of K rounds it maps T's page to the other of two frames by a store
   into its page table and drops the old translation at CPL 0 (INT 0x81: INVLPG and a CR3 load in turn), and stores the
   round into W's immediate (a kill of W's frame); T must return the new frame's value and W the round, twice each. An
-  entry that outlived the INVLPG, the CR3 load or the kill would run the old code. `base`: `NATEMU_LOW_CR3=always`
+  entry that outlived the INVLPG, the CR3 load or the kill would run the old code. `base`: `debug.pcid.low_cr3 = "always"`
   (every such fill enters the body; strict on `l1_direct_fills` and on the entries emptied by each event); `off`:
-  `NATEMU_LOW_CR3=off` (the stubs; no such fill); `rate`: the vCPU's own rule: a period begins after its warm-up's
+  `debug.pcid.low_cr3 = "off"` (the stubs; no such fill); `rate`: the vCPU's own rule: a period begins after its warm-up's
   CR3 loads and a second without one (strict on `low_cr3_entries`), and the rounds' loads end it.
 
 - `sys-drop` (U7, docs/restructure/u7-compat.md: the decode cache of `sys_fast` and the fast miss path, whose
@@ -86,7 +86,7 @@ Cases (vCPU 0 is the writer or coordinator; the others are readers):
   a computed exit's (the fast miss path), twice each. The page's two frames differ in N alone (0x82, 0x83: handlers
   that load eax with their own value). Each of K rounds maps the page to the other frame and drops the old
   translation at CPL 0 (INT 0x81: INVLPG and a CR3 load in turn). A decode that outlived either would run the old
-  frame's INT. `off`: under `NATEMU_LOW_CR3=off`, the same oracle.
+  frame's INT. `off`: under `debug.pcid.low_cr3 = "off"`, the same oracle.
 - `alias-chain` (U7, docs/restructure/u7-io5.md: the shared L2's probe chains): one function's frame mapped at 200
   linear pages in every vCPU's tables (what a frame of libc is to the processes that exec it). Each of 30 rounds a
   vCPU loads CR3 (its L1 empties) and calls the function at every one of them through a computed call: its value each
@@ -119,6 +119,7 @@ found a problem and no run failed any other way.
 
 Writes DIR/u4.json and DIR/results.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import launch  # noqa: E402
 import argparse, json, os, types
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -368,11 +369,11 @@ def user_body(v, text):
     return mem, setup + to_user(v, 'u4_user') + 'u4_user:\n' + text + '    int 0x80\n'
 
 
-# ---- Cases: each returns a list of runs {tag, text, ends, extra, env, hooks, shape, s3b, judge, counters} -------------
+# ---- Cases: each returns a list of runs {tag, text, ends, extra, sets, hooks, shape, s3b, judge, counters} -------------
 def storm(n, variant, mutate):
     K = 400
     F, IMM = FP + 0x203, FP + 0x204
-    funcs, extra, env, shape, s3b = [], [], {}, True, None
+    funcs, extra, sets, shape, s3b = [], [], {}, True, None
     page = bytearray(b'\x90' * 0x1000)
     if variant == 'crossing':
         F, IMM = FP + 0xfff, FP + 0x1000
@@ -391,14 +392,14 @@ def storm(n, variant, mutate):
     elif variant in ('checked', 'guarded'):
         funcs.append((PA, b'\xe9' + (F - (PA + 5)).to_bytes(4, 'little', signed=True)))
         call = f'    call {PA:#x}'
-        env['NATEMU_PIC'], shape = 'off', False
+        sets['debug.translation.pic'], shape = 'off', False
     elif variant == 'computed':
         call = f'    mov eax, {F:#x}\n    call rax'
     elif variant == 'one-region':
-        extra += ['--shared-code', '126']
+        sets['machine.shared_code_mib'] = 126
         # (One chunk of code and one of records, the least the store takes, and 64 lookup slots: the kills' dead copies
         # fill them; more writes, so that one vCPU alone fills the records.)
-        env.update(NATEMU_STORE_REGION_CAP='1', NATEMU_STORE_RECORD_LIMIT='262144', NATEMU_STORE_L2_LIMIT='64')
+        sets.update({'debug.store.region_chunks': 1, 'debug.store.record_limit': 262144, 'debug.store.l2_limit': 64})
         K = 1500
     funcs += [(FP, bytes(page))] + ([(FP + 0x1000, bytes(page2))] if variant in ('crossing', 'ram-alias') else [])
     if variant == 'ram-alias':
@@ -456,7 +457,7 @@ def storm(n, variant, mutate):
         # (Whichever span fills first: at one vCPU the records do.)
         counters += [('stats', 'flushes', '>=', n + 1), ('unified', 'resets.code+resets.records+resets.l2', '>=', 1)]
         counters += [('k1', 'barrier_requests', '>=', 1)] if n > 1 else []
-    return [dict(tag=variant, bodies=bodies, funcs=funcs, memory=mem, extra=extra, env=env, shape=shape, s3b=s3b, judge=judge,
+    return [dict(tag=variant, bodies=bodies, funcs=funcs, memory=mem, extra=extra, sets=sets, shape=shape, s3b=s3b, judge=judge,
                  counters=counters)]
 
 
@@ -683,16 +684,16 @@ def guard_xkill(n, variant, mutate):
                      ('unified', 'forward_none.far', '<=', 4 * n), ('unified', 'guard_miss_dead', '<=', ('unified', 'kills', 4 * n))]
     metrics += [('unified', 'guard_forwards'), ('unified', 'forward_none.far'), ('unified', 'guard_checked'), ('unified', 'guard_miss_dead'),
                 ('unified', 'kills')] if far else []
-    run = dict(tag=variant, metrics=metrics, bodies=[w] + readers, funcs=funcs, memory=mem, env={'NATEMU_PIC': 'off'}, shape=False, s3b=s3b,
+    run = dict(tag=variant, metrics=metrics, bodies=[w] + readers, funcs=funcs, memory=mem, sets={'debug.translation.pic': 'off'}, shape=False, s3b=s3b,
                judge=judge, counters=counters)
     if variant == 'far':   # (four regions of 126 MiB, one 256 KiB chunk of code each)
-        run.update(extra=['--shared-code', '504'], env={'NATEMU_PIC': 'off', 'NATEMU_STORE_REGION_CAP': '1'})
+        run.update(sets={'debug.translation.pic': 'off', 'machine.shared_code_mib': 504, 'debug.store.region_chunks': 1})
     if variant in ('pic', 'far-pic'):   # (position-independent translations on: the default)
-        run.update(cr3=cr3, env={})
+        run.update(cr3=cr3, sets={})
     if variant == 'far-global':
         run.update(cr3=cr3)
     if far:   # (the test hook; the host's self-check of every stub after the run)
-        run.update(env=dict(run['env'], NATEMU_GUARD_FAR_TEST='1', NATEMU_CHECK_LINKS='1'), check_links=True)
+        run.update(sets=dict(run['sets'], **{'debug.translation.guard_far_test': True, 'debug.translation.check_links': True}), check_links=True)
     return [run]
 
 
@@ -721,7 +722,7 @@ def xas_link(n, variant, mutate):
                 for v in range(n) if g[v]['r9'] or g[v]['r8'] != K]
     counters = ([('unified', 'links_guarded', '>=', 1)] if variant == 'user'
                 else [('unified', 'links_checked', '>=', 1), ('unified', 'links_guarded', '<=', 0)])
-    return [dict(tag=variant, bodies=bodies, funcs=funcs, memory=mem, cr3=cr3, env={'NATEMU_PIC': 'off'}, shape=False,
+    return [dict(tag=variant, bodies=bodies, funcs=funcs, memory=mem, cr3=cr3, sets={'debug.translation.pic': 'off'}, shape=False,
                  judge=judge, counters=counters)]
 
 
@@ -790,8 +791,8 @@ def gtlb(n, variant, mutate):
     counters = [('unified', 'links_guarded_sup', '>=', 1), ('unified', 'gtlb_fills', '>=', 1), ('unified', 'gtlb_invalidated', '>=', 1),
                 ('unified', 'gtlb_clears', '>=', 1), ('unified', 'guard_misses_global', '>=', 1),
                 ('unified', 'guard_misses_global', '<=', 8 * K + 400)]
-    env = {'NATEMU_PIC': 'off'}
-    return [dict(tag=variant, bodies=[toggler] + runners, funcs=funcs, memory=mem, cr3=cr3, env=env, shape=False,
+    sets = {'debug.translation.pic': 'off'}
+    return [dict(tag=variant, bodies=[toggler] + runners, funcs=funcs, memory=mem, cr3=cr3, sets=sets, shape=False,
                  judge=judge, counters=counters)]
 
 
@@ -811,7 +812,7 @@ def spin_link(n, variant, mutate):
     def judge(g):
         return [f"cpu0: F ran {g[0]['r8']} times, want {M}"] if g[0]['r8'] != M else []
     counters = [('unified', 'link_trips', '<=', M // 10)] + ([('unified', 'synced_kicks', '>=', 1)] if n > 1 else [])
-    return [dict(tag=variant, bodies=[body0] + [spin(v) for v in range(1, n)], funcs=funcs, memory=[], env={'NATEMU_PIC': 'off'},
+    return [dict(tag=variant, bodies=[body0] + [spin(v) for v in range(1, n)], funcs=funcs, memory=[], sets={'debug.translation.pic': 'off'},
                  shape=False, judge=judge, counters=counters, metrics=[('unified', 'link_trips'), ('unified', 'links_deferred_synced'),
                                                                         ('unified', 'synced_kicks')])]
 
@@ -864,8 +865,8 @@ def l1_direct(n, variant, mutate):
                          ('unified', 'l1_emptied.cr3', '>=', K // 4), ('unified', 'l1_emptied.kill', '>=', K // 2)],
                 'off': [('unified', 'l1_direct_fills', '<=', 0)],
                 'rate': [('unified', 'low_cr3_entries', '>=', n), ('unified', 'l1_direct_fills', '>=', n)]}[variant]
-    env = {'NATEMU_PIC': 'off'} | {'base': {'NATEMU_LOW_CR3': 'always'}, 'off': {'NATEMU_LOW_CR3': 'off'}, 'rate': {}}[variant]
-    return [dict(tag=variant, bodies=bodies, funcs=funcs, memory=mem, cr3=cr3, env=env, shape=False, svc=svc, judge=judge,
+    sets = {'debug.translation.pic': 'off'} | {'base': {'debug.pcid.low_cr3': 'always'}, 'off': {'debug.pcid.low_cr3': 'off'}, 'rate': {}}[variant]
+    return [dict(tag=variant, bodies=bodies, funcs=funcs, memory=mem, cr3=cr3, sets=sets, shape=False, svc=svc, judge=judge,
                  counters=counters, metrics=[('unified', 'l1_direct_fills'), ('unified', 'low_cr3_entries'), ('unified', 'guard_misses')])]
 
 
@@ -914,7 +915,7 @@ def sys_drop(n, variant, mutate):
     # (Strict: the cache is in use. A round makes 10 trips to a system decode (4 INTs and the service's, their 5
     # IRETQs); with no entry kept every one would miss.)
     counters = [('unified', 'sys_current_misses', '<=', 8 * K * n)]
-    return [dict(tag=variant, bodies=bodies, funcs=funcs, memory=mem, cr3=cr3, env={'NATEMU_PIC': 'off'}, shape=False, svc=svc,
+    return [dict(tag=variant, bodies=bodies, funcs=funcs, memory=mem, cr3=cr3, sets={'debug.translation.pic': 'off'}, shape=False, svc=svc,
                  gates={0x82: H82, 0x83: H83}, judge=judge, counters=counters, metrics=[('unified', 'sys_current_misses')])]
 
 
@@ -968,7 +969,7 @@ def cr3_list(n, variant, mutate):
     # (Strict: T's entry is an L1 body entry that each event empties: (e)'s CR3 load one a round, the INVLPGs three,
     # but the first round's first, which finds none.)
     counters = [('unified', 'l1_emptied.cr3', '>=', K * n), ('unified', 'l1_emptied.invlpg', '>=', (3 * K - 1) * n)]
-    return [dict(tag=variant, bodies=bodies, funcs=funcs, memory=mem, cr3=cr3, env={'NATEMU_PIC': 'off'}, shape=False,
+    return [dict(tag=variant, bodies=bodies, funcs=funcs, memory=mem, cr3=cr3, sets={'debug.translation.pic': 'off'}, shape=False,
                  judge=judge, counters=counters, metrics=[('unified', 'l1_emptied.cr3'), ('unified', 'l1_emptied.invlpg')])]
 
 
@@ -997,7 +998,7 @@ def alias_chain(n, variant, mutate):
     # a lookup reads N / 2 of them. And the aliases are copies of a template (the vCPU's hint), not compiled again.
     counters = [('unified', 'l2_finds.lookup', '>=', n * R * N // 2), ('unified', 'l2_read.lookup', '<=', 4 * n * R * N),
                 ('unified', 'l2_read.publish', '<=', 8 * n * N), ('k1', 'reuse.copies', '>=', N // 2)]
-    return [dict(tag=variant, bodies=[body] * n, funcs=funcs, memory=mem, cr3=cr3, env={'NATEMU_PIC': 'off'}, shape=False,
+    return [dict(tag=variant, bodies=[body] * n, funcs=funcs, memory=mem, cr3=cr3, sets={'debug.translation.pic': 'off'}, shape=False,
                  judge=judge, counters=counters,
                  metrics=[('unified', 'l2_finds.lookup'), ('unified', 'l2_read.lookup'), ('unified', 'l2_finds.publish'),
                           ('unified', 'l2_read.publish'), ('unified', 'l2_finds.template'), ('unified', 'l2_read.template'),
@@ -1009,12 +1010,6 @@ BUILD = {'alias-chain': alias_chain, 'cr3-list': cr3_list, 'sys-drop': sys_drop,
 
 
 # ---- Running and judging ------------------------------------------------------------------------------------------
-CLEAR = ('NATEMU_STOP_TEST', 'NATEMU_PIC_TEST', 'NATEMU_STORE_TEST', 'NATEMU_STORE_TEST_WATCH', 'NATEMU_STORE_OFF',
-         'NATEMU_STORE_CODE_LIMIT', 'NATEMU_STORE_RECORD_LIMIT', 'NATEMU_STORE_L2_LIMIT', 'NATEMU_STORE_L2_WINDOW',
-         'NATEMU_STORE_REGION_CAP', 'NATEMU_CHECK_BLOCK_AT', 'NATEMU_LINK_FORM', 'NATEMU_GUARDS', 'NATEMU_PIC', 'NATEMU_LOW_CR3',
-         'NATEMU_GUARD_FAR_TEST', 'NATEMU_CHECK_LINKS')
-
-
 def field(obj, name):
     """A dotted name inside nested objects (`resets.breakpoint`), or a sum of such (`resets.code+resets.l2`); a list
     ([supervisor, user]) counts as its sum. None when any part is absent."""
@@ -1071,15 +1066,13 @@ def run_one(a, case, n, block, r):
     text, ends = description(n, bodies, cr3, mem, r['funcs'], svc='svc' in r, gates=r.get('gates'))
     name = f"{case}-{r['tag']}/n{n}/b{block}"
     work = a.out / 'work' / name.replace('/', '-')
-    env = {k: v for k, v in os.environ.items() if k not in CLEAR}
-    env.update(r.get('env', {}))
     extra = list(r.get('extra', [])) + ['--compile-deadline-ms', '30000']
     host, runtime = (a.host, a.runtime)
     if r.get('s3b'):
         host, runtime = hooks_build(a)
         extra += ['--s3b-test', r['s3b']]
     rc, out, err = s3.driver(host, runtime, a.fexc, text, work, extra + ([str(block)] if block else []), timeout=a.timeout,
-                             env=env, shape=r.get('shape', True))
+                             sets=launch.sets(r.get('sets', {})), shape=r.get('shape', True), launch=a.launch)
     problems, counters, metrics, oracle = [], {}, {}, []
     if rc != 0 or not out:
         problems.append(f'driver exit {rc}: {err.strip()[-600:]}')
@@ -1089,7 +1082,7 @@ def run_one(a, case, n, block, r):
             if c['stop'] != 'reached' or smp.num(c['rip']) != ends[v]:
                 problems.append(f"cpu{v} stopped {c['stop']} {c['reason']} at {c['rip']} (end {ends[v]:#x})")
             problems += [f'cpu{v} {p}' for p in s3.per_vcpu_checks(c) if 'host requests' not in p]
-        if r.get('check_links'):   # (`NATEMU_CHECK_LINKS`: the host's self-check, one line a vCPU)
+        if r.get('check_links'):   # (`debug.translation.check_links`: the host's self-check, one line a vCPU)
             ok, failed = err.count('check_links ok'), err.count('check_links FAILED')
             if failed or ok != len(cpus):
                 problems.append(f'check_links: {ok} of {len(cpus)} vCPUs ok, {failed} failed')
@@ -1109,6 +1102,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
+    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
     ap.add_argument('--case', required=True, choices=sorted(CASES))
     ap.add_argument('--variant', help='one variant (default: all of the case\'s)')
     ap.add_argument('--cpus', type=int, nargs='+', default=[1, 2, 4])

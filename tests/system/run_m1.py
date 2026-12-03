@@ -13,7 +13,7 @@
 - `legacy-*` (L3 + M1's patch: 0xA0000-0xFFFFF is not RAM): an unassigned page there reads all-ones (counted), a test
   device registers there, and an identity page there is refused by the driver.
 - `xmc-high`: cross-modifying and self-modifying code in a code page near the top of RAM (`--place R - 1 MiB`, R =
-  NATEMU_RAM, default 2 GiB: 0x7ff00000; the code page's mask word and its invalidation-record summary bits are the
+  the launch's machine.ram, default 2 GiB: 0x7ff00000; the code page's mask word and its invalidation-record summary bits are the
   highest ones for that RAM). vCPU 1 rewrites the immediate
   of X (`mov esi, 1` -> 2) after a delay, then sets a flag; vCPU 0 runs X in a loop until it sees the flag, executes
   CPUID (serializing) and runs X once more: RSI must be 2. Alone: vCPU 0 runs X, rewrites it and runs it again: RSI 2.
@@ -21,13 +21,14 @@
 - `high-ram` (the shadow-cost fix's arithmetic IPA, docs/restructure/shadow-fault-cost.md): at R = 3 GiB + 4 MiB, an
   identity space with words preloaded at 3 GiB - 4 KiB (low RAM's last page), 4 GiB (high RAM's first) and 4 GiB + 4 MiB -
   4 KiB (its last): each read back, then a store and a load at each. A shadow onto the wrong frame reads another word. Run
-  as natemu runs by default and with NATEMU_RAM_IPA=check (every arithmetic IPA also made by AT, a mismatch stops
-  `ram_ipa`); when NATEMU_RAM_IPA is set already (the `m1-ram-ipa-off` case: every IPA by AT), once with it.
+  as natemu runs by default and with `debug.memory.ram_ipa = "check"` (every arithmetic IPA also made by AT, a mismatch stops
+  `ram_ipa`); when the launch sets `debug.memory.ram_ipa` already (the `m1-ram-ipa-off` case: every IPA by AT), once with it.
 
 `--only NAME[,NAME]`: only the cases whose names start with one of these.
 
 Writes DIR/m1.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import launch, program_harness  # noqa: E402
 import argparse, json, os, pathlib, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -44,15 +45,13 @@ def gprs(values):
     return 'gpr ' + ' '.join(f'{v:#x}' for v in g)
 
 
-def run(a, name, text, extra=(), env=None):
+def run(a, name, text, extra=(), sets=None, ram=None):
+    """One run-program: `extra` its own options, `sets` ({key: value}) and `ram` (machine.ram) over the case's launch."""
     if a.only and not any(name.startswith(o) for o in a.only):
         return {'stop': 'skipped', 'reason': 'skipped'}  # (`--only`: no VM; `main` leaves the case out)
-    w = a.out / name
-    w.mkdir(parents=True, exist_ok=True)
-    (w / 'program.txt').write_text(text)
-    r = subprocess.run([a.host, a.runtime, 'run-program', a.fexc, w / 'program.txt', w, *(hex(e) if isinstance(e, int) else e for e in extra)], capture_output=True, text=True, timeout=600,
-                       env=None if env is None else {**os.environ, **env})
-    return json.loads(r.stdout) if r.returncode == 0 else {'stop': 'driver', 'reason': r.stderr.strip().splitlines()[-1] if r.stderr.strip() else ''}
+    settings = {**(sets or {}), **({'machine.ram': hex(ram)} if ram is not None else {})}
+    r = program_harness.run_program(a, text, a.out / name, [hex(e) if isinstance(e, int) else e for e in extra], launch.sets(settings), timeout=600)
+    return r.report if r.returncode == 0 else {'stop': 'driver', 'reason': r.stderr.strip().splitlines()[-1] if r.stderr.strip() else ''}
 
 
 def first(out):
@@ -72,17 +71,17 @@ def cases(a):
     other_device = lambda gpa: f'mmio 0x210000 {gpa:#x}\n'  # noqa: E731 (a registered device, so the run reports `mmio`)
     for ram in (4 * MIB, 2 * GIB, 3 * GIB):
         top = run(a, f'top-{ram:#x}', f'rip {CODE:#x}\nrflags 0x2\n{gprs({0: 0x1234, 3: 0x300000})}\ncode {store}\ncpl 0\nregion 0x300000 0x1000\n',
-                  ['--ram', ram, '--place', ram - MIB])
+                  ['--place', ram - MIB], ram=ram)
         c = first(top)
         yield f'top-{ram:#x}', c['stop'] == 'reached' and int(c['gpr'][1], 0) == 0x1234 and ram - MIB <= int(c['gpr'][0], 0) < ram, c
         text = f'rip {CODE:#x}\nrflags 0x2\n{gprs({2: 0x200000})}\ncode {load_rdx}\nmmio 0x200000 {ram:#x} unassigned\n{other_device(ram + 0x10000)}'
-        hole = run(a, f'hole-{ram:#x}', text, ['--ram', ram, '--strict-unassigned'])
+        hole = run(a, f'hole-{ram:#x}', text, ['--strict-unassigned'], ram=ram)
         yield f'hole-{ram:#x}', unassigned(hole), first(hole)
         # L3: without the strict switch the page at R reads all-ones (the unassigned rule), counted.
-        hole = first(run(a, f'hole-rule-{ram:#x}', text, ['--ram', ram]))
+        hole = first(run(a, f'hole-rule-{ram:#x}', text, ram=ram))
         yield f'hole-rule-{ram:#x}', (hole['stop'] == 'reached' and int(hole['gpr'][0], 0) == 0xffff_ffff
                                      and hole.get('unassigned_pages') == [{'page': f'{ram:#x}', 'reads': 1, 'writes': 0}]), hole
-        inside = run(a, f'inside-{ram:#x}', f'rip {CODE:#x}\nrflags 0x2\ncode 90\nmmio 0x200000 {ram - 4096:#x} unassigned\n', ['--ram', ram])
+        inside = run(a, f'inside-{ram:#x}', f'rip {CODE:#x}\nrflags 0x2\ncode 90\nmmio 0x200000 {ram - 4096:#x} unassigned\n', ram=ram)
         yield f'inside-{ram:#x}', inside['stop'] == 'driver' and 'is guest RAM' in inside['reason'], inside
     out = run(a, 'legacy-around', f'rip {CODE:#x}\nrflags 0x2\n{gprs({0: 0x1234, 3: 0x300000})}\ncode {store}\ncpl 0\nregion 0x300000 0x1000\n',
               ['--place', 0x9_e000])
@@ -105,7 +104,7 @@ def cases(a):
     alone = asm(f'lea r13, [rip + once]\nmov rax, {X:#x}\njmp rax\nonce:\nmov byte ptr [{X + 1:#x}], 2\n'
                 f'lea r13, [rip + done]\nmov rax, {X:#x}\njmp rax\ndone:').hex()
     space = f'body {X:#x} {x}\nmemory 0x100f00 00\nregion {FLAG:#x} 0x1000\n'
-    high = int(os.environ.get('NATEMU_RAM', '0x80000000'), 16) - MIB
+    high = program_harness.ram_bytes(a) - MIB
     # high-ram: low RAM's last page, high RAM's first and last (R = 3 GiB + 4 MiB), read, then written and read again.
     ram = 3 * GIB + 4 * MIB
     words = {3 * GIB - 4096: 0x1111_2222_3333_4444, 4 * GIB: 0x5555_6666_7777_8888, 4 * GIB + 4 * MIB - 4096: 0x9999_aaaa_bbbb_cccc}
@@ -113,10 +112,10 @@ def cases(a):
                     for (at, r, s) in zip(words, ('r8', 'r9', 'r10'), ('r11', 'r12', 'r14')))
     text = 'identity\n' + f'rip {CODE:#x}\nrflags 0x2\ncode {asm(probe).hex()}\ncpl 0\n' + ''.join(
         f'memory {at:#x} {v.to_bytes(8, "little").hex()}\n' for at, v in words.items())
-    modes = [None] if os.environ.get('NATEMU_RAM_IPA') else [None, 'check']
+    modes = [None] if program_harness.setting(a, 'debug.memory.ram_ipa') else [None, 'check']
     for mode in modes:
         name = f'high-ram{"-" + mode if mode else ""}'
-        c = first(run(a, name, text, ['--ram', ram], env={'NATEMU_RAM_IPA': mode} if mode else None))
+        c = first(run(a, name, text, sets={'debug.memory.ram_ipa': mode} if mode else None, ram=ram))
         got = [int(c['gpr'][k], 0) for k in (8, 9, 10, 11, 12, 14)] if c.get('stop') == 'reached' else None
         yield name, got == [*words.values(), *words], c
     for block in (None, 1):
@@ -134,6 +133,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
+    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
     ap.add_argument('--host')
     ap.add_argument('--runtime')
     ap.add_argument('--only', type=lambda s: s.split(','), help='only the cases whose names start with these')

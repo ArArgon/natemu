@@ -26,14 +26,14 @@ def right(p):
 class CorpusVerdict(unittest.TestCase):
     def failures(self, change=lambda name, out: out):
         progs = {p['name']: p for p in R.corpus_programs(3, 7)}
-        def driver(host, runtime, fexc, text, work, extra=()):
+        def driver(host, runtime, fexc, text, work, extra=(), sets=(), launch=None):
             name = work.name.rsplit('-', 2)[0]
             return 0, change(name, right(progs[name])), ''
         saved = R.driver
         R.driver = driver
         try:
             with tempfile.TemporaryDirectory() as d:
-                return R.corpus(types.SimpleNamespace(programs=3, seed=7, out=pathlib.Path(d), fexc=None, parallel=2), None, None, {})
+                return R.corpus(types.SimpleNamespace(programs=3, seed=7, out=pathlib.Path(d), fexc=None, parallel=2, launch=None), None, None, {})
         finally:
             R.driver = saved
 

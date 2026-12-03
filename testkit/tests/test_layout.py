@@ -154,23 +154,6 @@ def flag_launches(path) -> list[int]:
 # C1. A false positive is fixed in the detector above, never listed here.
 ALLOWANCE = {
     'tests/faults/run_slice2_probes.py': 'M10',
-    'tests/smp/run_capacity.py': 'M9',
-    'tests/smp/run_capacity_apic.py': 'M9',
-    'tests/smp/run_capacity_linux.py': 'M9',
-    'tests/smp/run_slice3_vm.py': 'M9',
-    'tests/system/run_cpu_forms.py': 'M7, M8',
-    'tests/system/run_frame_alias.py': 'M7, M8',
-    'tests/system/run_frame_randomization.py': 'M7, M8',
-    'tests/system/run_icebp.py': 'M7, M8',
-    'tests/system/run_instruction_gaps.py': 'M7, M8',
-    'tests/system/run_k1.py': 'M7, M8',
-    'tests/system/run_k2.py': 'M7, M8',
-    'tests/system/run_m1.py': 'M7, M8',
-    'tests/system/run_m2.py': 'M7, M8',
-    'tests/system/run_m3.py': 'M7, M8',
-    'tests/system/run_maskmovq.py': 'M7, M8',
-    'tests/system/run_nostop.py': 'M7, M8',
-    'tests/system/run_shadow_pool.py': 'M7, M8',
 }
 # Launches of a fixed old build that takes old flags: not part of the allowance, kept for good.
 OLD_BUILDS = {'tests/bench/run_m1_perf.py': 'baseline ecec5d77, before crates/launch: the old binary takes old flags'}

@@ -137,7 +137,8 @@ translates their page (`finish`, `finish-late`), as `coherence` (expected states
 
 `privilege` (U1, x86 privilege in shadows: one shadow space per CPL class): see cmd_privilege.
 
-Writes DIR/<mode>.json; exit status 1 on any failure."""
+`--launch FILE` is the case's launch (tests/smp/family.toml `{launch}`): natemu-host reads its settings from it, and a
+mode's run-time settings go on top as `--set`. Writes DIR/<mode>.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import argparse, collections, concurrent.futures as cf, json, os, pathlib, random, re, subprocess, sys
 from raw_root import RAW_ROOT
@@ -147,23 +148,19 @@ sys.path.insert(0, str(ROOT / 'tools')); sys.path.insert(0, str(ROOT / 'tools' /
 sys.path.insert(0, str(ROOT / 'tools' / 'bench' / 'smp'))
 import ref, run_slice1_vm as vm, run_slice1_faults as faults, smp, model_smp, programs  # noqa: E402
 import qemucache, answers  # noqa: E402
+from testkit import program_harness  # noqa: E402
 qemucache.install(smp)      # reference runs of an unchanged image are served from disk (tests/lib/qemucache.py); k1 and pic import this too
 
 
-def driver(host, runtime, fexc, text, work, extra=(), timeout=None, env=None, shape=True):
+def driver(host, runtime, fexc, text, work, extra=(), timeout=None, shape=True, launch=None, sets=()):
     """Runs one description; (returncode, stdout JSON or None, stderr). A run still going after `timeout` seconds is
-    killed: returncode 'timeout'. `env`: the driver's environment (default: this one's). `shape` False: without
-    `--code-shape` (so without the reuse check), as production runs."""
+    killed: returncode 'timeout'. `launch`: the case's launch file (`--launch {launch}`), `sets` (`testkit.launch.sets`)
+    over it. `shape` False: without `--code-shape` (so without the reuse check), as production runs."""
     work.mkdir(parents=True, exist_ok=True)
     (work / 'program.txt').write_text(text)
-    try:
-        run = subprocess.run([host, runtime, 'run-program', fexc, work / 'program.txt', work, *vm.frame_alias_args(), *(CODE_SHAPE if shape else []), *map(str, extra)],
-                             capture_output=True, text=True, timeout=timeout, env=env)
-    except subprocess.TimeoutExpired as e:
-        err = e.stderr.decode(errors='replace') if isinstance(e.stderr, bytes) else e.stderr or ''
-        return 'timeout', None, f'killed after {timeout} s; stderr: {err[-1800:]}'
-    out = json.loads(run.stdout) if run.returncode == 0 else None
-    return run.returncode, out, run.stderr[-2000:]
+    run = program_harness.execute(program_harness.command(host, runtime, fexc, work / 'program.txt', work, launch, sets,
+                                                          [*vm.frame_alias_args(), *(CODE_SHAPE if shape else []), *extra]), timeout)
+    return run.returncode, run.report, run.stderr[-1800:] if run.returncode == 'timeout' else run.stderr[-2000:]
 
 
 def write_results(out, entries):
@@ -280,7 +277,7 @@ def corpus_items(a):
     return items
 
 
-def run_groups(a, host, runtime, groups, judge_group, env_for=None):
+def run_groups(a, host, runtime, groups, judge_group):
     """Runs every (label, text, extra) group (work directory: label), `a.parallel` at a time; judge_group(index, rc,
     out, err) -> entries."""
     entries = []
@@ -288,7 +285,7 @@ def run_groups(a, host, runtime, groups, judge_group, env_for=None):
         futures = [
             pool.submit(
                 driver, host, runtime, a.fexc, text, a.out / 'work' / label, extra,
-                env=env_for(i) if env_for else None,
+                launch=a.launch,
             )
             for i, (label, text, extra) in enumerate(groups)
         ]
@@ -498,7 +495,7 @@ def cmd_limits(a, host, runtime):
     loop = 'body 0x100000 ebfe\n'                  # jmp $: a linked loop with no exit
     over_capacity = loop + ''.join('cpu\nrip 0x100000\n' for _ in range(65))
     cases = []
-    rc, out, err = driver(host, runtime, a.fexc, over_capacity, a.out / 'work' / 'over-capacity')
+    rc, out, err = driver(host, runtime, a.fexc, over_capacity, a.out / 'work' / 'over-capacity', launch=a.launch)
     report['over_capacity'] = {'returncode': rc, 'stderr': err.strip()}
     if rc == 0 or '65 vCPUs' not in err: failures.append(f'65 vCPUs not refused: {rc} {err.strip()[-200:]}')
     cases.append(('over-capacity', failures[:]))
@@ -511,7 +508,7 @@ def cmd_limits(a, host, runtime):
     straight = vm.description(json.loads(corpus.read_text())['programs'][0])
     for v in range(4):
         text = ''.join('cpu\n' + (straight if w == v else 'rip 0x100000\nbody 0x100000 ebfe\n') for w in range(4))
-        rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'work' / f'forge{v}', ['--forge-exit', '--tamper-vcpu', v])
+        rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'work' / f'forge{v}', ['--forge-exit', '--tamper-vcpu', v], launch=a.launch)
         stops = [(c['stop'], c['reason']) for c in out['cpus']] if out else None
         report[f'forge{v}'] = {'returncode': rc, 'stops': stops, 'stderr': err.strip()[-300:]}
         want = [('resident', 'bad_reply status=1 detail=2') if w == v else ('cancelled', '') for w in range(4)]
@@ -729,7 +726,7 @@ def cmd_kicks(a, host, runtime):
     prog = peer_program(a.iterations)
     want = expected_state(prog)
     for r in range(a.reps):
-        rc, out, err = driver(host, runtime, a.fexc, smp_description(prog), a.out / 'work' / f'peer-{r}')
+        rc, out, err = driver(host, runtime, a.fexc, smp_description(prog), a.out / 'work' / f'peer-{r}', launch=a.launch)
         diffs = [f'driver exit {rc}: {err.strip()[-300:]}'] if rc else judge_smp(prog, want, out, [None, None])
         if not rc:
             k0, st0 = out['cpus'][0]['kicks'], out['cpus'][0]['stats']
@@ -755,7 +752,7 @@ def cmd_kicks(a, host, runtime):
         want = expected_state(prog)
         for v in range(4):
             rc, out, err = driver(host, runtime, a.fexc, smp_description(prog), a.out / 'work' / f'forge-{kind}{v}',
-                                  ['--kick-vcpu', v, '--kicks', 1, '--forge-stop', '--tamper-vcpu', v])
+                                  ['--kick-vcpu', v, '--kicks', 1, '--forge-stop', '--tamper-vcpu', v], launch=a.launch)
             stops = [(c['stop'], c['reason']) for c in out['cpus']] if out else None
             lost = [c['stats']['k1']['unified']['lost_cases'] for c in out['cpus']] if out else None
             won = None
@@ -902,7 +899,7 @@ QEMU_DIFFERS = {'sysfault-rdpmc@1': 'QEMU raises #UD for RDPMC at CPL 0 (unimple
 TSC_WRITE = 1 << 48
 
 
-def profile_program(n):
+def profile_program(n, ram=2 << 30):
     """natemu-smp-v1 program (identity, CPL0) whose CPU i stores, at RES(i): its MSRs after reset (but EFER, set by the
     driver, and TSC), the CPUID matrix of gen_cpu_profile_rs.leaves, CPUID with MISC_ENABLE bit 22 set, MISC_ENABLE and
     UCODE_REV after writes, CPUID.1 reloading the UCODE_REV latch, IA32_APIC_BASE after a same-value write and after
@@ -968,8 +965,7 @@ def profile_program(n):
         cpus.append(dict(programs.cpu(i, code), cpl=0))
         memory.append(programs.zero(res(i), at[0]))
     prog = {'format': 'natemu-smp-v1', 'name': f'profile@{n}', 'ncpu': n, 'system': True, 'bodies': bodies, 'cpus': cpus, 'memory': memory}
-    # The firmware's MTRRs follow the VM's guest RAM (the driver's `--ram`/NATEMU_RAM, hex; default 2 GiB).
-    ram = int(os.environ.get('NATEMU_RAM', '0x80000000').removeprefix('0x'), 16)
+    # The firmware's MTRRs follow the VM's guest RAM (the launch's machine.ram; default 2 GiB).
     # The program driver starts every vCPU with the virtual firmware's MSRs (`cpu::reset_msrs`): its MTRRs, and the other
     # registers it leaves (`firmware` values: IA32_FEATURE_CONTROL locked).
     reset = {**{m: cp._i(P.msr(m)['reset']) for m in readable}, **P.mtrr_state(min(ram, 3 << 30)), **P.firmware_values()}
@@ -1227,7 +1223,7 @@ def cmd_delivery(a, host, runtime):
         want = dm.deliver(s, event)
         cr2s = want['undefined']['state'].get('cr2', {want['state']['cr2']})
         for limit in ([], [1]):
-            rc, out, err = driver(host, runtime, a.fexc, desc, a.out / 'work' / f"{name}{'-1' if limit else ''}", limit)
+            rc, out, err = driver(host, runtime, a.fexc, desc, a.out / 'work' / f"{name}{'-1' if limit else ''}", limit, launch=a.launch)
             diffs = [f'driver exit {rc}: {err.strip()[-300:]}'] if rc else []
             if not rc and want['outcome'] == 'shutdown':
                 v, e = want['events'][-1]
@@ -1472,7 +1468,7 @@ def cmd_events(a, host, runtime):
                 failures += [f'{label}: QEMU vs delivery_model: {d}' for d in entry['qemu']]
             for limit in ([], [1]):
                 text = events.description(prog['natemu'], prog['hooks'])
-                rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'work' / f"{label}{'-1' if limit else ''}", limit)
+                rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'work' / f"{label}{'-1' if limit else ''}", limit, launch=a.launch)
                 if rc:
                     diffs = [f'driver exit {rc}: {err.strip()[-300:]}']
                 else:
@@ -1494,7 +1490,7 @@ def cmd_events(a, host, runtime):
             report.append(entry)
     for name, text, check in ([] if a.programs else x2_cases()):
         for limit in ([], [1]):
-            rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'work' / f"{name}{'-1' if limit else ''}", limit, timeout=60)
+            rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'work' / f"{name}{'-1' if limit else ''}", limit, timeout=60, launch=a.launch)
             problems = check(out) if rc == 0 else [f'driver exit {rc}: {err.strip()[-300:]}']
             print(f"{name}{' (max-block 1)' if limit else ''}: {'ok' if not problems else 'FAIL'} {problems}", flush=True)
             report.append({'name': name, 'max_block': limit, 'problems': problems})
@@ -1529,7 +1525,7 @@ def events_stress(a, host, runtime, stub, report):
                 extra = limit + [x for v in range(n) for x in ('--kick-vcpu', v)] + ['--kicks', kicks, '--kick-jitter-us', 30,
                                                                                      '--kick-events', '0x40,0x41,0x50,nmi']
                 text = events.description(prog['natemu'], prog['hooks'])
-                rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'work' / f"{label}{'-1' if limit else ''}", extra, timeout=600)
+                rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'work' / f"{label}{'-1' if limit else ''}", extra, timeout=600, launch=a.launch)
                 diffs, delivered, coverage = [], [], collections.Counter()
                 if rc:
                     diffs.append(f'driver exit {rc}: {err.strip()[-300:]}')
@@ -1581,7 +1577,7 @@ def segment_runs(a, host, runtime, qemu, report, failures, progs=None):
         if 'race' in prog['params']:
             for limit in ([], [1]):
                 for rep in range(10):
-                    rc, out, err = driver(host, runtime, a.fexc, smp_description(prog), a.out / 'work' / f"{name}{'-1' if limit else ''}", limit)
+                    rc, out, err = driver(host, runtime, a.fexc, smp_description(prog), a.out / 'work' / f"{name}{'-1' if limit else ''}", limit, launch=a.launch)
                     stops = out and [(c['stop'], vm_fault(c)) for c in out['cpus']]
                     won = out and sum(s == 'reached' for s, _ in stops)
                     lost = out and sum(f == (13, 0x70, at, 0) for (_, f), at in zip(stops, prog['params']['race']))
@@ -1594,7 +1590,7 @@ def segment_runs(a, host, runtime, qemu, report, failures, progs=None):
         if model and model['outcome'] == 'refused':
             want_stop = prog['params'].get('stop') or ('unsupported_code_mode' if model['reason'].startswith('compatibility') else 'unsupported_system')
             for limit in ([], [1]):
-                rc, out, err = driver(host, runtime, a.fexc, smp_description(prog), a.out / 'work' / f"{name}{'-1' if limit else ''}", limit)
+                rc, out, err = driver(host, runtime, a.fexc, smp_description(prog), a.out / 'work' / f"{name}{'-1' if limit else ''}", limit, launch=a.launch)
                 cpu = out and out['cpus'][0]
                 ok = rc == 0 and cpu['stop'] == 'resident' and cpu['reason'].startswith(want_stop) and smp.num(cpu['rip']) == model['at']
                 entry['runs'].append({'max_block': limit[0] if limit else None, 'ok': ok})
@@ -1607,7 +1603,7 @@ def segment_runs(a, host, runtime, qemu, report, failures, progs=None):
             # its RIP (the instruction, or a SYSRET's target), RSP as the model leaves it; QEMU runs the code, so it is not run.
             want_fault = (model['fault'][0], model['fault'][1], model['at'], 0)
             for limit in ([], [1]):
-                rc, out, err = driver(host, runtime, a.fexc, smp_description(prog), a.out / 'work' / f"{name}{'-1' if limit else ''}", limit)
+                rc, out, err = driver(host, runtime, a.fexc, smp_description(prog), a.out / 'work' / f"{name}{'-1' if limit else ''}", limit, launch=a.launch)
                 cpu = out and out['cpus'][0]
                 got = cpu and (vm_fault(cpu), smp.num(cpu['gpr'][4]))
                 ok = rc == 0 and got == (want_fault, model['rsp'])
@@ -1651,7 +1647,7 @@ def segment_runs(a, host, runtime, qemu, report, failures, progs=None):
         # (`whole_blocks`: a program about something natemu does within one block, as the FILD m64, FISTP m64 pair, which one
         # instruction per block does not keep exact: the recorded x87-in-doubles deviation.)
         for limit in ([],) if prog['params'].get('whole_blocks') else ([], [1]):
-            rc, out, err = driver(host, runtime, a.fexc, smp_description(prog), a.out / 'work' / f"{name}{'-1' if limit else ''}", limit)
+            rc, out, err = driver(host, runtime, a.fexc, smp_description(prog), a.out / 'work' / f"{name}{'-1' if limit else ''}", limit, launch=a.launch)
             if rc:
                 diffs = [f'driver exit {rc}: {err.strip()[-300:]}']
             else:
@@ -1661,7 +1657,7 @@ def segment_runs(a, host, runtime, qemu, report, failures, progs=None):
                     done = faults[v_] is None if permitted is None else vm_fault(cpu) is None
                     if done and (cpu['stop'] != 'reached' or smp.num(cpu['rip']) != end):
                         diffs.append(f"cpu{v_} stopped {cpu['stop']} {cpu['reason']} at {cpu['rip']} (end {end:#x})")
-                    if os.environ.get('NATEMU_STOP_TEST') == 'x87' and not limit:
+                    if program_harness.setting(a, 'debug.translation.stop_at') == 'x87' and not limit:
                         # Only a doorbell at a split x87 run end can build a tail in this mode.
                         tails = cpu['stats']['k1']['tail']
                         if not tails[5] or not tails[8] or tails[10]:
@@ -1733,7 +1729,7 @@ def cmd_compat_limits(a, host, runtime):
             if 'frame_alias' in prog:
                 extra += ['--guest-state-alias', hex(prog['frame_alias'])]
             rc, out, err = driver(host, runtime, a.fexc, smp_description(prog), a.out / 'work' / label, extra,
-                                  shape=not prog.get('production_admission'))
+                                  shape=not prog.get('production_admission'), launch=a.launch)
             diffs = []
             if rc:
                 diffs.append(f'driver {rc}: {err}')
@@ -1847,7 +1843,7 @@ def cmd_system(a, host, runtime):
         # (`whole_blocks`: a program about something natemu does within one block, as the FILD m64, FISTP m64 pair, which one
         # instruction per block does not keep exact: the recorded x87-in-doubles deviation.)
         for limit in ([],) if prog['params'].get('whole_blocks') else ([], [1]):
-            rc, out, err = driver(host, runtime, a.fexc, smp_description(prog), a.out / 'work' / f"{name}{'-1' if limit else ''}", limit)
+            rc, out, err = driver(host, runtime, a.fexc, smp_description(prog), a.out / 'work' / f"{name}{'-1' if limit else ''}", limit, launch=a.launch)
             if rc:
                 diffs = [f'driver exit {rc}: {err.strip()[-300:]}']
             else:
@@ -1879,7 +1875,7 @@ def cmd_system(a, host, runtime):
     # Refusals: the vCPU stops `unsupported_system` at the instruction, after the prefix.
     for name, code in ([] if a.programs else unsupported_cases().items()):
         text = f'cpl 0\nrip 0x110000\ncode {code}\n'
-        rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'work' / f'unsupported-{name}')
+        rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'work' / f'unsupported-{name}', launch=a.launch)
         ok = rc == 0 and out['stop'] == 'resident' and out['reason'].startswith('unsupported_system') and smp.num(out['gpr'][3]) == 1
         print(f'unsupported {name}: {"ok" if ok else ("GAP" if f"unsupported {name}" in SYSTEM_GAPS else "FAIL")} {out and (out["stop"], out["reason"], out["rip"])}', flush=True)
         report.append({'name': f'unsupported-{name}', 'ok': ok})
@@ -1888,8 +1884,8 @@ def cmd_system(a, host, runtime):
         elif not ok: failures.append(f'unsupported {name}: {rc} {out and out["reason"]} {err.strip()[-200:]}')
     # S1: the presented CPU against cpu_profile.py.
     for n in ([] if a.programs else (1, 2, 4)):
-        prog, judge = profile_program(n)
-        rc, out, err = driver(host, runtime, a.fexc, smp_description(prog), a.out / 'work' / f'profile{n}')
+        prog, judge = profile_program(n, program_harness.ram_bytes(a))
+        rc, out, err = driver(host, runtime, a.fexc, smp_description(prog), a.out / 'work' / f'profile{n}', launch=a.launch)
         if rc:
             diffs = [f'driver exit {rc}: {err.strip()[-300:]}']
         else:
@@ -1901,7 +1897,7 @@ def cmd_system(a, host, runtime):
         report.append({'name': f'profile@{n}', 'diffs': diffs})
         failures += [f'profile@{n}: {d}' for d in diffs]
     for name, text, check in ([] if a.programs else cpl3_cases()):
-        rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'work' / name)
+        rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'work' / name, launch=a.launch)
         problems = check(out) if rc == 0 else [f'driver exit {rc}: {err.strip()[-300:]}']
         print(f"{name}: {'ok' if not problems else 'FAIL'} {problems}", flush=True)
         report.append({'name': name, 'problems': problems})
@@ -1909,7 +1905,7 @@ def cmd_system(a, host, runtime):
     # A malformed system reply (driver `--tamper system`: length 16) is refused before anything of it runs.
     if not a.programs:
         prog = next(p for p in programs if p['name'] == 'sys-cr3-switch@1')
-        rc, out, err = driver(host, runtime, a.fexc, smp_description(prog), a.out / 'work' / 'tamper-system', ['--tamper', 'system'])
+        rc, out, err = driver(host, runtime, a.fexc, smp_description(prog), a.out / 'work' / 'tamper-system', ['--tamper', 'system'], launch=a.launch)
         stops = out and [(c['stop'], c['reason'], c['tampered'], c['stats']['systems']) for c in out['cpus']]
         ok = rc == 0 and stops == [('resident', 'bad_reply status=1 detail=2', True, 0)]
         print(f'tampered system reply: {"ok" if ok else "FAIL"} {stops}', flush=True)
@@ -2165,7 +2161,7 @@ def cmd_privilege(a, host, runtime):
     loops = {f'loop{n}': (*priv_loop(n), n) for n in (10, 1000)}
 
     def run(label, cpus, expects, limit, extra_checks=None):
-        rc, out, err = driver(host, runtime, a.fexc, priv_description(cpus), a.out / 'work' / f"{label}{'-1' if limit else ''}", limit)
+        rc, out, err = driver(host, runtime, a.fexc, priv_description(cpus), a.out / 'work' / f"{label}{'-1' if limit else ''}", limit, launch=a.launch)
         diffs = [] if rc == 0 else [f'driver exit {rc}: {err.strip()[-300:]}']
         for v, (c, (fault, regs)) in enumerate(zip(cpus, expects)):
             if rc: break
@@ -2352,10 +2348,10 @@ def cmd_contain(a, host, runtime):
     report, failures, fresh_runs = {k: [] for k in ('tamper', 'unacked', 'compiler', 'stall', 'spin', 'legit', 'fresh')}, [], [0]
     wd = a.watchdog_ms
 
-    def run(label, text, extra, bound, env=None):
+    def run(label, text, extra, bound):
         """One process, killed if it outlives its bound by SLACK seconds (a hang is then a diff, not a stuck harness)."""
         t = time.monotonic()
-        rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'work' / label, extra, timeout=bound + SLACK, env=env)
+        rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'work' / label, extra, timeout=bound + SLACK, launch=a.launch)
         return rc, out, err, time.monotonic() - t
 
     def teardown(n, err):
@@ -2405,7 +2401,7 @@ def cmd_contain(a, host, runtime):
     # watchdog is off (a live peer); a host kicker rings it every millisecond, unheard. Control: the same untampered.
     for k in (1, 2, 3):
         prog = unacked_program(4, k)
-        kicks = ['--kick-vcpu', k, '--kicks', 100_000, '--kick-every-us', 1000, '--watchdog-ms', wd]
+        kicks = ['--kick-vcpu', k, '--kicks', 100_000, '--kick-every-us', 1000, *program_harness.watchdog_ms(wd)]
         if k == 1:
             want = expected_state(prog)
             rc, out, err, secs = run('unacked-control', smp_description(prog), kicks, wd / 1000 + 5)
@@ -2464,7 +2460,7 @@ def cmd_contain(a, host, runtime):
         label = f'spin-v{v}'
         ps = [fixtures[(v + w) % len(fixtures)] for w in range(4)]
         text = ''.join('cpu\n' + (LOOP if w == v else vm.description(ps[w])) for w in range(4))
-        rc, out, err, secs = run(label, text, ['--watchdog-ms', wd], wd / 1000 + 5)
+        rc, out, err, secs = run(label, text, program_harness.watchdog_ms(wd), wd / 1000 + 5)
         want = [('watchdog', 'guest pc=') if w == v else ('reached', '') for w in range(4)]
         stops, diffs = judge(4, rc, out, err, secs, want, wd / 1000 + 5)
         for w in range(4 if out else 0):
@@ -2478,7 +2474,7 @@ def cmd_contain(a, host, runtime):
     # the default budget the same program reaches its end on both vCPUs.
     prog = spin_program(a.spin_iterations)
     for budget, ok_stop in ((300, 'watchdog'), (10_000, 'reached')):
-        rc, out, err, secs = run(f'legit-{budget}', smp_description(prog), ['--watchdog-ms', budget], budget / 1000 + 5)
+        rc, out, err, secs = run(f'legit-{budget}', smp_description(prog), program_harness.watchdog_ms(budget), budget / 1000 + 5)
         stops = [(c['stop'], c['reason']) for c in out['cpus']] if out else None
         diffs = [f'driver exit {rc}: {err.strip()[-300:]}'] if rc else []
         if ok_stop == 'reached' and stops != [('reached', '')] * 2: diffs.append(f'stops {stops}')
@@ -2506,6 +2502,7 @@ def main():
     ap.add_argument('mode', choices=['corpora', 'smp', 'litmus', 'limits', 'kicks', 'system', 'compat', 'compat-limits', 'compat-smp-limits', 'coherence', 'sharedpt', 'contain', 'privilege', 'delivery', 'events'])
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
+    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
     ap.add_argument('--cpus', type=int, nargs='+', default=[2, 3, 4])
     ap.add_argument('--max-block', type=int)
     ap.add_argument('--parallel', type=int, default=1)

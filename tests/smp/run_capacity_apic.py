@@ -25,6 +25,7 @@ import programs  # noqa: E402
 import events  # noqa: E402
 import run_slice3_vm as s3  # noqa: E402
 import run_slice1_vm as vm  # noqa: E402
+from testkit import launch, program_harness  # noqa: E402
 
 NCPU, ROUNDS = 64, 3
 CODE, HANDLER, STATE, IDT, STACK = 0x1000000, 0x1800000, 0x2000000, 0x2800000, 0x3000000
@@ -199,6 +200,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for name in ('host', 'runtime', 'fexc', 'out'):
         parser.add_argument('--' + name, type=pathlib.Path)
+    parser.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
     parser.add_argument('--self-check', action='store_true')
     args = parser.parse_args()
     if args.self_check:
@@ -219,9 +221,8 @@ def main():
             work = args.out / f'{kind}-{limit or "default"}'
             work.mkdir()
             (work / 'program.txt').write_text(text)
-            cmd = [str(args.host.resolve()), str(args.runtime.resolve()), 'run-program', str(args.fexc.resolve()),
-                   str((work / 'program.txt').resolve()), str(work.resolve()), *vm.frame_alias_args(),
-                   '--watchdog-ms', '60000', *([str(limit)] if limit else [])]
+            cmd = program_harness.command(args.host.resolve(), args.runtime.resolve(), args.fexc.resolve(), (work / 'program.txt').resolve(),
+                                          work.resolve(), args.launch, launch.sets({'debug.run.watchdog': 60}), [*vm.frame_alias_args(), *([str(limit)] if limit else [])])
             (work / 'command.json').write_text(json.dumps(cmd, indent=2) + '\n')
             start, problems, detail = time.monotonic(), [], {}
             with (work / 'stdout.json').open('w') as stdout, (work / 'stderr.txt').open('w') as stderr:

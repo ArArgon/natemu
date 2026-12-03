@@ -232,7 +232,7 @@ def cmd_units(a, report):
             for block in ([], [1]):
                 tag = f"{name}@{n}{'-1' if block else ''}"
                 parks = PARKS.get(name, set())
-                rc, out, err = driver(a.host, a.runtime, a.fexc, unit_description(n, steps, parks), a.out / 'units' / tag, block, timeout=120)
+                rc, out, err = driver(a.host, a.runtime, a.fexc, unit_description(n, steps, parks), a.out / 'units' / tag, block, timeout=120, launch=a.launch)
                 problems, latency, wakes = ([f'driver exit {rc}: {err.strip()[-400:]}'], [], []) if rc else judge_unit(n, steps, out, parks)
                 report.append({'name': tag, 'problems': problems, 'latency_ns': latency, 'wakes': wakes})
                 failures += [f'{tag}: {p}' for p in problems]
@@ -240,7 +240,7 @@ def cmd_units(a, report):
         # The end rule with a waiting AP: the BSP halts for good right after its Wakeup command; AP 1 must still start (a
         # waiting AP reads the end request before the mailbox), every other AP ends halted, still waiting.
         tag = f'halting@{n}'
-        rc, out, err = driver(a.host, a.runtime, a.fexc, halting_description(n), a.out / 'units' / tag, [], timeout=120)
+        rc, out, err = driver(a.host, a.runtime, a.fexc, halting_description(n), a.out / 'units' / tag, [], timeout=120, launch=a.launch)
         problems = [f'driver exit {rc}: {err.strip()[-400:]}'] if rc else []
         if not rc:
             cpus = out['cpus']
@@ -410,7 +410,7 @@ def cmd_adversarial(a, report):
             for block in ([], [1]):
                 tag = f"{name}@{n}{'-1' if block else ''}"
                 text, want = make(n)
-                rc, out, err = driver(a.host, a.runtime, a.fexc, text, a.out / 'adversarial' / tag, block, timeout=120)
+                rc, out, err = driver(a.host, a.runtime, a.fexc, text, a.out / 'adversarial' / tag, block, timeout=120, launch=a.launch)
                 problems = [f'driver exit {rc}: {err.strip()[-400:]}'] if rc else []
                 if not rc and want is None:
                     problems += judge_nowait(n, name == 'nowait-mixed', out)
@@ -718,7 +718,7 @@ def cmd_trampoline(a, report):
         text = '\n'.join(line + (f'\nmailbox {MB:#x}' if line == f'rip {T:#x}' else '') for line in text.splitlines()) + '\n'
         for block in ([], [1]):
             tag = f"{m['name']}{'-1' if block else ''}"
-            rc, out, err = driver(a.host, a.runtime, a.fexc, text, a.out / 'trampoline' / tag, block, timeout=120)
+            rc, out, err = driver(a.host, a.runtime, a.fexc, text, a.out / 'trampoline' / tag, block, timeout=120, launch=a.launch)
             problems = []
             if rc:
                 problems = [f'driver exit {rc}: {err.strip()[-400:]}']
@@ -757,6 +757,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
+    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
     ap.add_argument('--only', type=lambda s: s.split(','), default=['units', 'adversarial', 'trampoline'])
     ap.add_argument('--cpus', type=int, nargs='+', default=[2, 3, 4])
     a = ap.parse_args()

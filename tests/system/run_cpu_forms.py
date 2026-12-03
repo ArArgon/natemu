@@ -4,6 +4,7 @@
 Run under the shared VM lock; upstream test sources are not modified.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import launch, program_harness  # noqa: E402
 import argparse
 import json
 import pathlib
@@ -138,6 +139,7 @@ def main():
     ap.add_argument('--runtime', type=pathlib.Path, default=ROOT / 'target/aarch64-unknown-none/release/natemu-runtime')
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
+    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
     ap.add_argument('--only', default='')
     a = ap.parse_args()
     rows = []
@@ -161,8 +163,7 @@ def main():
                     f'memory {data:#x} {INITIAL.to_bytes(8, "little").hex()}', 'xmm 0 0x1234 0x5678', 'xmm 1 0xabcd 0xef01',
                     *([f'switch {fault_rip-1:#x} {cpl}'] if prefix else []), *c.get('setup', [])]) + '\n'
                 (d / 'program.txt').write_text(text)
-                cmd = [str(a.host), str(a.runtime), 'run-program', str(a.fexc), str(d / 'program.txt'), str(d), '--watchdog-ms', '5000']
-                if block: cmd.append(str(block))
+                cmd = program_harness.command(a.host, a.runtime, a.fexc, d / 'program.txt', d, a.launch, launch.sets({'debug.run.watchdog': 5}), [block] if block else [])
                 run = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
                 (d / 'stdout').write_text(run.stdout); (d / 'stderr').write_text(run.stderr)
                 got = json.loads(run.stdout) if run.returncode == 0 else None

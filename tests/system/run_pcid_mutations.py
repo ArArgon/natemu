@@ -123,7 +123,7 @@ def sh(cmd, **kw):
 
 def run_case(a, out, runtime, case, variant, cpus=1):
     r = sh([sys.executable, 'tests/system/run_pcid.py', '--fexc', str(a.fexc), '--out', str(out), '--case', case, '--variant', variant,
-            '--cpus', str(cpus), '--blocks', '0', '--host', str(a.host), '--runtime', str(runtime), '--slots', '8'])
+            '--cpus', str(cpus), '--blocks', '0', '--host', str(a.host), '--runtime', str(runtime)])
     return r
 
 

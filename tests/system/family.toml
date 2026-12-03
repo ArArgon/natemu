@@ -10,33 +10,38 @@ kind = "judged"
 harness = "runner"
 params = { timeout = 3600 }
 
+# run-program's defaults, written down: natemu-host reads this file through --launch (2 GiB of guest RAM). A case adds the
+# settings it needs (`launch = { ... }`); a script's own run-time settings go on top as --set.
+[suite.launch]
+machine = { ram = "2G" }
+
 [suite.cases."icebp"]
-argv = ["tests/system/run_icebp.py", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_icebp.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 smoke = true
 
 [suite.cases."instruction-gaps"]
-argv = ["tests/system/run_instruction_gaps.py", "--max-block", "0", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_instruction_gaps.py", "--max-block", "0", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 smoke = true
 
 [suite.cases."instruction-gaps-1"]
-argv = ["tests/system/run_instruction_gaps.py", "--max-block", "1", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_instruction_gaps.py", "--max-block", "1", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 
 [suite.cases."frame-alias"]
-argv = ["tests/system/run_frame_alias.py", "--guest-state-alias", "0xffff407abcde0000", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_frame_alias.py", "--guest-state-alias", "0xffff407abcde0000", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 smoke = true
 
 [suite.cases."frame-alias-1"]
-argv = ["tests/system/run_frame_alias.py", "--max-block", "1", "--guest-state-alias", "0xffff407abcde0000", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_frame_alias.py", "--max-block", "1", "--guest-state-alias", "0xffff407abcde0000", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 
 [suite.cases."frame-randomization"]
-argv = ["tests/system/run_frame_randomization.py", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_frame_randomization.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 smoke = true
 
 [suite.cases."frame-randomization-1"]
-argv = ["tests/system/run_frame_randomization.py", "--max-block", "1", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_frame_randomization.py", "--max-block", "1", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 
 [suite.cases."cpu-forms"]
-argv = ["tests/system/run_cpu_forms.py", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_cpu_forms.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 smoke = true
 
 # The machine-check architecture and the MSRs Windows reads without a fault handler (tools/models/cpu_profile.json sources.WIN):
@@ -51,11 +56,11 @@ smoke = true
 argv = ["tests/system/run_cpu_model.py", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
 
 [suite.cases."maskmovq"]
-argv = ["tests/system/run_maskmovq.py", "--no-build", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_maskmovq.py", "--no-build", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 smoke = true
 
 [suite.cases."maskmovq-1"]
-argv = ["tests/system/run_maskmovq.py", "--no-build", "--max-block", "1", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_maskmovq.py", "--no-build", "--max-block", "1", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 
 [suite.cases."asm"]
 argv = ["tools/fexc/upstream_tests/run_asm.py", "--jobs", "4", "--fexc", "{fexc}", "--out", "{out}", "--src", "{fex_asm}"]
@@ -67,158 +72,158 @@ argv = ["tools/fexc/upstream_tests/run_asm.py", "--jobs", "4", "--max-block", "1
 needs = { cores = 4, perf = true }
 
 [suite.cases."m3"]
-argv = ["tests/system/run_m3.py", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_m3.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 smoke = true
 
 [suite.cases."mmio-flush-return"]
-argv = ["tests/system/run_m3.py", "--only", "flush-return", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_m3.py", "--only", "flush-return", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."s3b-held-exit-race"]
-argv = ["tests/system/run_m3.py", "--only", "held-exit-race", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_m3.py", "--only", "held-exit-race", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 3, perf = true }
 
 [suite.cases."s3b-midblock-shadow"]
-argv = ["tests/system/run_m3.py", "--only", "midblock-shadow", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_m3.py", "--only", "midblock-shadow", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 3, perf = true }
 
 [suite.cases."k2-cost"]
-argv = ["tests/system/run_k2.py", "--only", "cost", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_k2.py", "--only", "cost", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { exclusive = true, why = "reports wall-clock microseconds per iteration (the K2 cost numbers)" }
 smoke = true
 rerun = true
 
 [suite.cases."k2-rdrand"]
-argv = ["tests/system/run_k2.py", "--only", "rdrand", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_k2.py", "--only", "rdrand", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
 [suite.cases."k2-xmc"]
-argv = ["tests/system/run_k2.py", "--only", "xmc", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_k2.py", "--only", "xmc", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
 [suite.cases."k2-coherence"]
-argv = ["tests/system/run_k2.py", "--only", "coherence", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_k2.py", "--only", "coherence", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
 [suite.cases."k2-rollback"]
-argv = ["tests/system/run_k2.py", "--only", "rollback", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_k2.py", "--only", "rollback", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
 [suite.cases."k2-nopruns"]
-argv = ["tests/system/run_k2.py", "--only", "nopruns", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_k2.py", "--only", "nopruns", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
 [suite.cases."k2-tsc"]
-argv = ["tests/system/run_k2.py", "--only", "tsc", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_k2.py", "--only", "tsc", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
 [suite.cases."k2-swapgs"]
-argv = ["env", "NATEMU_TEST_GUEST_STATE_ALIAS=0xffff407abcde0000", "python3", "tests/system/run_k2.py", "--only", "swapgs", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["env", "NATEMU_TEST_GUEST_STATE_ALIAS=0xffff407abcde0000", "python3", "tests/system/run_k2.py", "--only", "swapgs", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
 [suite.cases."k2-sysfast"]
-argv = ["tests/system/run_k2.py", "--only", "sysfast", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_k2.py", "--only", "sysfast", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { exclusive = true, why = "apic-timer: each delivery 0.5-1.5 periods after the last, the count the periods elapsed +-1" }
 rerun = true
 
 [suite.cases."k2-stifirst"]
-argv = ["env", "NATEMU_TEST_GUEST_STATE_ALIAS=0xffff407abcde0000", "python3", "tests/system/run_k2.py", "--only", "stifirst", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["env", "NATEMU_TEST_GUEST_STATE_ALIAS=0xffff407abcde0000", "python3", "tests/system/run_k2.py", "--only", "stifirst", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
 [suite.cases."k2-stmxcsr"]
-argv = ["tests/system/run_k2.py", "--only", "stmxcsr", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_k2.py", "--only", "stmxcsr", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
 [suite.cases."k2-repbulk"]
-argv = ["tests/system/run_k2.py", "--only", "repbulk", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_k2.py", "--only", "repbulk", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
 [suite.cases."k2-repmovs"]
-argv = ["tests/system/run_k2.py", "--only", "repmovs", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_k2.py", "--only", "repmovs", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
 [suite.cases."k2-cr2"]
-argv = ["env", "NATEMU_TEST_GUEST_STATE_ALIAS=0xffff407abcde0000", "python3", "tests/system/run_k2.py", "--only", "cr2", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["env", "NATEMU_TEST_GUEST_STATE_ALIAS=0xffff407abcde0000", "python3", "tests/system/run_k2.py", "--only", "cr2", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
 [suite.cases."k2-verw"]
-argv = ["env", "NATEMU_TEST_GUEST_STATE_ALIAS=0xffff407abcde0000", "python3", "tests/system/run_k2.py", "--only", "verw", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["env", "NATEMU_TEST_GUEST_STATE_ALIAS=0xffff407abcde0000", "python3", "tests/system/run_k2.py", "--only", "verw", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
 [suite.cases."k2-gather"]
-argv = ["tests/system/run_k2.py", "--only", "gather", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_k2.py", "--only", "gather", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 smoke = true
 
 [suite.cases."nostop-maskmov"]
-argv = ["tests/system/run_nostop.py", "--only", "maskmov", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_nostop.py", "--only", "maskmov", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 smoke = true
 
 [suite.cases."nostop-splitlock"]
-argv = ["tests/system/run_nostop.py", "--only", "splitlock", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_nostop.py", "--only", "splitlock", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 smoke = true
 
 [suite.cases."nostop-refused"]
-argv = ["tests/system/run_nostop.py", "--only", "refused", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_nostop.py", "--only", "refused", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 smoke = true
 
 [suite.cases."nostop-sweep"]
-argv = ["tests/system/run_nostop.py", "--only", "sweep", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_nostop.py", "--only", "sweep", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 smoke = true
 
 [suite.cases."x3-qemu"]
-argv = ["tests/system/run_x3.py", "--only", "qemu", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_x3.py", "--only", "qemu", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 smoke = true
 
 [suite.cases."x3-ipi"]
-argv = ["tests/system/run_x3.py", "--only", "ipi", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_x3.py", "--only", "ipi", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
 [suite.cases."x3-timers"]
-argv = ["tests/system/run_x3.py", "--only", "timers", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_x3.py", "--only", "timers", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { exclusive = true, why = "LAPIC timer lateness bounded by 2 ms" }
 rerun = true
 
 [suite.cases."x3-stress"]
-argv = ["tests/system/run_x3.py", "--only", "stress", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_x3.py", "--only", "stress", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { exclusive = true, why = "random IPIs and timers at 4 vCPUs (boot-handoff §5: timing-sensitive)" }
 rerun = true
 
 [suite.cases."x3-halt"]
-argv = ["tests/system/run_x3.py", "--only", "halt", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_x3.py", "--only", "halt", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
 [suite.cases."x3-cases"]
-argv = ["tests/system/run_x3.py", "--only", "cases", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_x3.py", "--only", "cases", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 smoke = true
 
 # Private-cache control for shared-code chunk 5, the same workload before and after the barrier.
 [suite.cases."shared-flush-private"]
-argv = ["tests/system/run_x3.py", "--only", "shared-flush-private", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_x3.py", "--only", "shared-flush-private", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."x4"]
-argv = ["tests/system/run_x4.py", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_x4.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 smoke = true
 
 # M2 Part 2: INIT and SIPI, each scenario of tools/models/initsipi_model.py judged against its reference
-# (docs/restructure/initsipi-resident.md). The entry regime (NATEMU_INTERPRETER=off): each start state observed at the
+# (docs/restructure/initsipi-resident.md). The entry regime (`debug.translation.interpreter = false`, set by the script): each start state observed at the
 # boot-time interpreter's entry.
 [suite.cases."initsipi"]
-argv = ["tests/system/run_initsipi.py", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_initsipi.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 smoke = true
 
 [suite.cases."initsipi-1"]
-argv = ["tests/system/run_initsipi.py", "--max-block", "1", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_initsipi.py", "--max-block", "1", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 # The interpreter regime (the interpreter runs each AP from its SIPI through the stub's climb to 64-bit mode; a start
@@ -226,93 +231,93 @@ needs = { cores = 4, perf = true }
 [suite.cases."initsipi-interpreter"]
 argv = ["tests/system/run_initsipi.py", "--regime", "interpreter", "--only",
         "linux,sipi-sipi,kvm-unit-tests,edk2,edk2-back-to-back,init-sipi-init,sipi-then-init,sipi-before-init-taken,sipi-during-host-request,init-in-mailbox,init-in-translated-hlt,nmi-in-wfs,nmi-held,nmi-init-in-wfs,park-with-init,never-started,fixed-in-wfs,one-cpu",
-        "--fexc", "{fexc}", "--out", "{out}"]
+        "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."k1-c1"]
-argv = ["tests/system/run_k1.py", "--cpus", "1", "--timeout", "1500", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_k1.py", "--cpus", "1", "--timeout", "1500", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 smoke = true
 
 [suite.cases."k1-c2@1"]
-argv = ["tests/system/run_k1.py", "--cpus", "2", "--timeout", "1500", "--shard", "1/2", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_k1.py", "--cpus", "2", "--timeout", "1500", "--shard", "1/2", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 smoke = true
 
 [suite.cases."k1-c2@2"]
-argv = ["tests/system/run_k1.py", "--cpus", "2", "--timeout", "1500", "--shard", "2/2", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_k1.py", "--cpus", "2", "--timeout", "1500", "--shard", "2/2", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."k1-c3@1"]
-argv = ["tests/system/run_k1.py", "--cpus", "3", "--timeout", "1500", "--shard", "1/3", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_k1.py", "--cpus", "3", "--timeout", "1500", "--shard", "1/3", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 3, perf = true }
 
 [suite.cases."k1-c3@2"]
-argv = ["tests/system/run_k1.py", "--cpus", "3", "--timeout", "1500", "--shard", "2/3", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_k1.py", "--cpus", "3", "--timeout", "1500", "--shard", "2/3", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 3, perf = true }
 
 [suite.cases."k1-c3@3"]
-argv = ["tests/system/run_k1.py", "--cpus", "3", "--timeout", "1500", "--shard", "3/3", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_k1.py", "--cpus", "3", "--timeout", "1500", "--shard", "3/3", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 3, perf = true }
 
 [suite.cases."k1-c4"]
-argv = ["tests/system/run_k1.py", "--cpus", "4", "--timeout", "1500", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_k1.py", "--cpus", "4", "--timeout", "1500", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { exclusive = true, why = "each run killed after 300 s: a 4-vCPU run at block size 1 exceeded it in the parallel phase at -j 6 (par k1 steps now take one slot per vCPU and a 450 s kill: oversubscribed P cores were the cause)" }
 rerun = true
 
 # U7: K1's count checks that once depended on which vCPU of a shared store placed, linked or was stopped first, on their
 # own at the vCPU counts that showed it (the k1-c* shards run them too), so they can be repeated.
 [suite.cases."k1-page-counts"]
-argv = ["tests/system/run_k1.py", "--cpus", "3", "4", "--programs", "page-counts", "--timeout", "600", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_k1.py", "--cpus", "3", "4", "--programs", "page-counts", "--timeout", "600", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."k1-regions-34"]
-argv = ["tests/system/run_k1.py", "--cpus", "3", "4", "--programs", "regions", "--timeout", "600", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_k1.py", "--cpus", "3", "4", "--programs", "regions", "--timeout", "600", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."k1-pic-flush"]
-argv = ["tests/system/run_k1.py", "--cpus", "2", "3", "4", "--programs", "pic-flush,pic-now", "--timeout", "600", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_k1.py", "--cpus", "2", "3", "4", "--programs", "pic-flush,pic-now", "--timeout", "600", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."k1-arena-full"]
 # U2 review S1: an L1 entry refilled for new leaf bits when the arena is full and cannot be compacted keeps its frame
 # items (the `link-check` resident halts at the kill's drain otherwise); 48 short runs, one per arena capacity.
-argv = ["tests/system/run_k1.py", "--arena-full", "--timeout", "60", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_k1.py", "--arena-full", "--timeout", "60", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
 [suite.cases."k1-pcid-study"]
-argv = ["tests/system/run_k1.py", "--pcid-study", "--timeout", "120", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_k1.py", "--pcid-study", "--timeout", "120", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
 # `regions`, the K1 program that fills region 0 of a two-region code area and goes on in region 1 (shared-code plan chunk 2):
 # on its own at 1 and 2 vCPUs, beside its runs in the k1 cases above.
 [suite.cases."k1-regions"]
-argv = ["tests/system/run_k1.py", "--cpus", "1", "2", "--programs", "regions", "--timeout", "1500", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_k1.py", "--cpus", "1", "2", "--programs", "regions", "--timeout", "1500", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 # The store (shared-code plan chunk 2): `regions` with the store's test hook, a store of two regions: every other block
 # entry through a word the first CPU wrote in the store's last region, reaching each CPU's own dispatcher (run_k1.py
 # `--store-test`). At 2 vCPUs: the other CPU runs the writer's word.
 [suite.cases."k1-store"]
-argv = ["tests/system/run_k1.py", "--cpus", "2", "--programs", "regions", "--store-test", "--timeout", "1500", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_k1.py", "--cpus", "2", "--programs", "regions", "--store-test", "--timeout", "1500", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 # The store's test hook on 1 vCPU with PIC shared translations (`store-pic`), verifying `cpuid`-gated `enter()` hits for
 # both `RV1` (template) and `RV3` (shared `TRANSLATION` entry with `s.cpu.rip != block.rip`) in both block sizes.
 [suite.cases."k1-store-pic"]
-argv = ["tests/system/run_k1.py", "--cpus", "1", "--programs", "store-pic", "--store-test", "--timeout", "300", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_k1.py", "--cpus", "1", "--programs", "store-pic", "--store-test", "--timeout", "300", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
-# D8 Region-3 runtime proof (`regions-guard`, 4 regions, perf resident, NATEMU_MISS_FAST=on): guarded miss in region 3 via
+# D8 Region-3 runtime proof (`regions-guard`, 4 regions, perf resident, `debug.translation.fast_miss`): guarded miss in region 3 via
 # region 3's GUARD_MISS trampoline, far checked edge S3 -> T0 (paired K=1 vs K=16), and split probe return in region 3.
 [suite.cases."regions-guard"]
-argv = ["env", "-u", "NATEMU_PIC_TEST", "-u", "NATEMU_STOP_TEST", "-u", "NATEMU_K1_SUBRUN", "python3", "tests/system/run_k1.py", "--cpus", "1", "--programs", "regions-guard", "--timeout", "300", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["env", "-u", "NATEMU_K1_SUBRUN", "python3", "tests/system/run_k1.py", "--cpus", "1", "--programs", "regions-guard", "--timeout", "300", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
 # Region-3 dispatcher IRQ test (`regions-irq`, io-test-hooks): breakpoint armed at live region-3 computed-exit dispatcher
 # slot, KICK_SGI restored before `is_dispatch_pc` dispatch, and clean loop re-traversal.
 [suite.cases."regions-irq"]
-argv = ["tests/system/run_k1.py", "--regions-irq", "--timeout", "60", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_k1.py", "--regions-irq", "--timeout", "60", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
 # `indirect-sites`, the K1 program of jump and call sites of 1, 4 and 64 targets in a library at three addresses of one space
@@ -320,422 +325,425 @@ needs = { perf = true }
 # and instances expected (built as indirect plan step 1's test; kept for its values when step 1 was reverted,
 # docs/restructure/indirect-cache-plan.md section 14).
 [suite.cases."indirect-sites"]
-argv = ["tests/system/run_k1.py", "--cpus", "1", "2", "--programs", "indirect-sites", "--timeout", "1500", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_k1.py", "--cpus", "1", "2", "--programs", "indirect-sites", "--timeout", "1500", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."pic-and"]
-argv = ["tests/system/run_pic.py", "--cpus", "1", "2", "--modes", "and", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pic.py", "--cpus", "1", "2", "--modes", "and", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."pic-str"]
-argv = ["tests/system/run_pic.py", "--cpus", "1", "2", "--modes", "str", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pic.py", "--cpus", "1", "2", "--modes", "str", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."pic-body"]
-argv = ["tests/system/run_pic.py", "--cpus", "1", "2", "--modes", "body", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pic.py", "--cpus", "1", "2", "--modes", "body", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."pic-svc"]
-argv = ["tests/system/run_pic.py", "--cpus", "1", "2", "--modes", "svc", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pic.py", "--cpus", "1", "2", "--modes", "svc", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."shared-stop-fp"]
-argv = ["env", "NATEMU_STOP_TEST=fp-step", "NATEMU_FP=accurate", "NATEMU_FEXC_FEATURE_OFF=afp", "python3", "tests/system/run_s4.py", "--only", "stop-fp", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_s4.py", "--only", "stop-fp", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+launch = { engine.fp = "accurate", debug.translation = { stop_at = "fp-step", hide_features = ["afp"] } }
 needs = { cores = 1, perf = true }
 
 [suite.cases."shared-stop-rep"]
 # A real doorbell at the full PIC entry of a REP block.
-argv = ["tests/system/run_stop.py", "--cpus", "2", "--programs", "pic-rep,pic-repexit", "--modes", "rep-entry", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_stop.py", "--cpus", "2", "--programs", "pic-rep,pic-repexit", "--modes", "rep-entry", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."shared-stop-rep-exit"]
-argv = ["tests/system/run_s4.py", "--only", "stop-rep", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_s4.py", "--only", "stop-rep", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 1, perf = true }
 
 [suite.cases."shared-stop-flush"]
 # A full invalidation at an abort in a relocated PIC tail must preserve the instruction's live guest RIP.
-argv = ["tests/system/run_stop.py", "--cpus", "2", "--programs", "pic-pfault,pic-xm", "--modes", "flush", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_stop.py", "--cpus", "2", "--programs", "pic-pfault,pic-xm", "--modes", "flush", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."shared-stop-x87"]
 # Stop on the cold x87 run end's return to the hot SSE body. compat32's QEMU answer covers both rounding modes.
-argv = ["env", "NATEMU_STOP_TEST=x87", "python3", "tests/smp/run_slice3_vm.py", "compat", "--programs", "c32-x87-sse-link@1", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/smp/run_slice3_vm.py", "compat", "--programs", "c32-x87-sse-link@1", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+launch = { debug.translation.stop_at = "x87" }
 needs = { cores = 1, perf = true }
 
 [suite.cases."shared-stop"]
 # Shared-code plan chunk 3: stops by the private tail at sampled offsets in the K1 programs (run_stop.py's docstring).
-argv = ["tests/system/run_stop.py", "--cpus", "2", "4", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_stop.py", "--cpus", "2", "4", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."shared-stop-r3-probe"]
 # D8: Region-3 crossing store tail return from region-3 shared probe into region-3 tail.
-argv = ["tests/system/run_stop.py", "--modes", "r3-probe", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_stop.py", "--modes", "r3-probe", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 1, perf = true }
 
 [suite.cases."shared-stop-d6"]
 # D6: Shadowed non-REP PIC entry at two RIP aliases and first_test_fires under MOV SS / STI shadow.
-argv = ["tests/system/run_stop.py", "--cpus", "2", "--modes", "d6-shadow", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_stop.py", "--cpus", "2", "--modes", "d6-shadow", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."shared-stop-d5"]
 # D5: Cross-page guard stop clearing stale RF and DISPATCH second-IRQ merged accounting after STEP.
-argv = ["tests/system/run_stop.py", "--cpus", "2", "--modes", "d5-guard", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_stop.py", "--cpus", "2", "--modes", "d5-guard", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."pic-forge"]
-argv = ["tests/system/run_pic.py", "--cpus", "1", "2", "--modes", "forge", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pic.py", "--cpus", "1", "2", "--modes", "forge", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."pic-forge-noncanonical"]
-argv = ["tests/system/run_pic.py", "--cpus", "1", "2", "--modes", "forge-noncanonical", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pic.py", "--cpus", "1", "2", "--modes", "forge-noncanonical", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."pic-forge-half"]
-argv = ["tests/system/run_pic.py", "--cpus", "1", "2", "--modes", "forge-half", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pic.py", "--cpus", "1", "2", "--modes", "forge-half", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."pic-ac-fence-user"]
-argv = ["tests/system/run_pic.py", "--modes", "ac,fence,user", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pic.py", "--modes", "ac,fence,user", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 smoke = true
 
 [suite.cases."m1"]
-argv = ["tests/system/run_m1.py", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_m1.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 smoke = true
 
 # The shadow-cost fix's fallback (docs/restructure/shadow-fault-cost.md): every guest-RAM page's IPA by AT S1E1R
-# (NATEMU_RAM_IPA=off, `Control::ram_ipa` 0), as before the fix: RAM's top at 4 MiB and 3 GiB and the high RAM case.
+# (`debug.memory.ram_ipa = "off"`, `Control::ram_ipa` 0), as before the fix: RAM's top at 4 MiB and 3 GiB and the high RAM case.
 [suite.cases."m1-ram-ipa-off"]
-argv = ["env", "NATEMU_RAM_IPA=off", "python3", "tests/system/run_m1.py", "--only", "top-,high-ram", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_m1.py", "--only", "top-,high-ram", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+launch = { debug.memory.ram_ipa = "off" }
 needs = { perf = true }
 smoke = true
 
 # The shadow pool's full reset (`run-program --shadow-pool-pages 285`): pages in 300 regions 1 GiB apart fill the least
 # pool a launch may set; the default pool never fills (tests/system/run_shadow_pool.py).
 [suite.cases."shadow-pool"]
-argv = ["tests/system/run_shadow_pool.py", "--host", "{natemu_host}", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_shadow_pool.py", "--host", "{natemu_host}", "--runtime", "{natemu_runtime}", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 smoke = true
 
 [suite.cases."l3"]
-argv = ["tests/system/run_l3.py", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_l3.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 smoke = true
 
 # Mapped device memory (docs/restructure/mapped-device-memory-plan.md, Task 2): bare programs on a region of the driver's
 # test device (`run-program --mapped-at`, `--mapped-control-at`).
 [suite.cases."mapped-load-store"]
-argv = ["tests/system/run_mapped.py", "--only", "mapped-load-store", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_mapped.py", "--only", "mapped-load-store", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 smoke = true
 
 [suite.cases."mapped-permissions"]
-argv = ["tests/system/run_mapped.py", "--only", "mapped-permissions", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_mapped.py", "--only", "mapped-permissions", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
 [suite.cases."mapped-host-fill"]
-argv = ["tests/system/run_mapped.py", "--only", "mapped-host-fill", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_mapped.py", "--only", "mapped-host-fill", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
 [suite.cases."mapped-uc"]
-argv = ["tests/system/run_mapped.py", "--only", "mapped-uc", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_mapped.py", "--only", "mapped-uc", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
 [suite.cases."mapped-refusals"]
-argv = ["tests/system/run_mapped.py", "--only", "mapped-refusals", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_mapped.py", "--only", "mapped-refusals", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
 [suite.cases."mapped-interpreter"]
-argv = ["tests/system/run_mapped.py", "--only", "mapped-interpreter", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_mapped.py", "--only", "mapped-interpreter", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
 [suite.cases."lapic_beats_mapped_region"]
-argv = ["tests/system/run_mapped.py", "--only", "lapic_beats_mapped_region", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_mapped.py", "--only", "lapic_beats_mapped_region", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
 [suite.cases."overlapping_regions_pick_lowest"]
-argv = ["tests/system/run_mapped.py", "--only", "overlapping_regions_pick_lowest", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_mapped.py", "--only", "overlapping_regions_pick_lowest", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
 # Task 3: moving and disabling a region (the control page's MOVE), at 2 and 4 vCPUs.
 
 [suite.cases."remap_is_visible_after_flag"]
-argv = ["tests/system/run_mapped.py", "--only", "remap_is_visible_after_flag", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_mapped.py", "--only", "remap_is_visible_after_flag", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."install_races_publish"]
-argv = ["tests/system/run_mapped.py", "--only", "install_races_publish", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_mapped.py", "--only", "install_races_publish", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."halted_peer_drops_on_wake"]
-argv = ["tests/system/run_mapped.py", "--only", "halted_peer_drops_on_wake", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_mapped.py", "--only", "halted_peer_drops_on_wake", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."disable_then_enable"]
-argv = ["tests/system/run_mapped.py", "--only", "disable_then_enable", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_mapped.py", "--only", "disable_then_enable", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."remap_under_load"]
-argv = ["tests/system/run_mapped.py", "--only", "remap_under_load", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_mapped.py", "--only", "remap_under_load", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."l4a"]
-argv = ["tests/system/run_l4a.py", "--only", "qemu,xapic,halt,lint1", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_l4a.py", "--only", "qemu,xapic,halt,lint1", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 smoke = true
 
 [suite.cases."l4a-stress"]
-argv = ["tests/system/run_l4a.py", "--only", "stress", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_l4a.py", "--only", "stress", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { exclusive = true, why = "failed twice in the parallel phase, never alone: a vCPU stopped by the guest watchdog (random 0-255 us delays between line changes)" }
 rerun = true
 
 [suite.cases."l4b"]
-argv = ["tests/system/run_l4b.py", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_l4b.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { exclusive = true, why = "IRQ0 at most 2 ms late, a 10 ms calibration window, clocks against the TSC (boot-handoff §5: timing-sensitive)" }
 smoke = true
 rerun = true
 
 [suite.cases."i5b-images"]
-argv = ["tests/system/run_i5b.py", "--group", "images", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_i5b.py", "--group", "images", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 smoke = true
 
 [suite.cases."i5b-faults"]
-argv = ["tests/system/run_i5b.py", "--group", "faults", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_i5b.py", "--group", "faults", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
 [suite.cases."s4"]
-argv = ["env", "NATEMU_TEST_GUEST_STATE_ALIAS=0xffff400000001000", "python3", "tests/system/run_s4.py", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["env", "NATEMU_TEST_GUEST_STATE_ALIAS=0xffff400000001000", "python3", "tests/system/run_s4.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 smoke = true
 
 [suite.cases."m2"]
-argv = ["tests/system/run_m2.py", "--only", "qemu,types,devices,firmware,faults", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_m2.py", "--only", "qemu,types,devices,firmware,faults", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 smoke = true
 
 [suite.cases."m2-litmus-cost"]
-argv = ["tests/system/run_m2.py", "--only", "litmus,cost", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_m2.py", "--only", "litmus,cost", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { exclusive = true, why = "the WB store-buffering control must show the non-SC outcome (vCPUs truly concurrent); cost in ns" }
 rerun = true
 
 # M2 task 3a: 32-bit code at CPL 3 (tools/bench/smp/compat.py).
 [suite.cases."compat32"]
-argv = ["tests/smp/run_slice3_vm.py", "compat", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/smp/run_slice3_vm.py", "compat", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 smoke = true
 
 [suite.cases."compat32-resident-limits"]
-argv = ["tests/smp/run_slice3_vm.py", "compat-limits", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/smp/run_slice3_vm.py", "compat-limits", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
 [suite.cases."mixed-far"]
-argv = ["tests/system/run_x1.py", "--only", "mixed-far", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_x1.py", "--only", "mixed-far", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 
 [suite.cases."compat32-smp-limits"]
-argv = ["tests/smp/run_slice3_vm.py", "compat-smp-limits", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/smp/run_slice3_vm.py", "compat-smp-limits", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
 [suite.cases."x1"]
-argv = ["tests/system/run_x1.py", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_x1.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 smoke = true
 
 [suite.cases."r1a"]
-argv = ["tests/system/run_r1.py", "r1a", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_r1.py", "r1a", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 smoke = true
 
 [suite.cases."r1b-c2"]
-argv = ["tests/system/run_r1.py", "r1b", "--cpus", "2", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_r1.py", "r1b", "--cpus", "2", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 smoke = true
 
 [suite.cases."r1b-c3"]
-argv = ["tests/system/run_r1.py", "r1b", "--cpus", "3", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_r1.py", "r1b", "--cpus", "3", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
 [suite.cases."r1b-c4"]
-argv = ["tests/system/run_r1.py", "r1b", "--cpus", "4", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_r1.py", "r1b", "--cpus", "4", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
 [suite.cases."block-at-oracle"]
-argv = ["tests/system/run_s4a.py", "--only", "block-at-oracle", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_s4a.py", "--only", "block-at-oracle", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
 # Its code-exhaust-n4 boots 4 vCPUs: claiming one core let two copies oversubscribe a 4-performance-core M4 and time
 # out (docs/restructure/u7-flakes2.md).
 [suite.cases."shared-flush-store"]
-argv = ["tests/system/run_s4a.py", "--only", "flush-store", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_s4a.py", "--only", "flush-store", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."away-link-check"]
-argv = ["tests/system/run_s4a.py", "--only", "away-link-check", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_s4a.py", "--only", "away-link-check", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
 
 # U4's new K1 cases (docs/restructure/kde-desktop-plan.md, U4; tests/system/run_u4.py): guest-visible oracles at 1, 2 and 4
 # vCPUs, block sizes default and 1, and the U2/U3 counters (`unified`) they must move (--strict-counters).
 
 [suite.cases."u4-xsmc-storm-direct"]
-argv = ["tests/system/run_u4.py", "--case", "xsmc-storm", "--variant", "direct", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "xsmc-storm", "--variant", "direct", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."u4-xsmc-storm-in-page"]
-argv = ["tests/system/run_u4.py", "--case", "xsmc-storm", "--variant", "in-page", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "xsmc-storm", "--variant", "in-page", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."u4-xsmc-storm-checked"]
-argv = ["tests/system/run_u4.py", "--case", "xsmc-storm", "--variant", "checked", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "xsmc-storm", "--variant", "checked", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."u4-xsmc-storm-guarded"]
-argv = ["tests/system/run_u4.py", "--case", "xsmc-storm", "--variant", "guarded", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "xsmc-storm", "--variant", "guarded", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."u4-xsmc-storm-computed"]
-argv = ["tests/system/run_u4.py", "--case", "xsmc-storm", "--variant", "computed", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "xsmc-storm", "--variant", "computed", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."u4-xsmc-storm-crossing"]
-argv = ["tests/system/run_u4.py", "--case", "xsmc-storm", "--variant", "crossing", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "xsmc-storm", "--variant", "crossing", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."u4-xsmc-storm-ram-alias"]
-argv = ["tests/system/run_u4.py", "--case", "xsmc-storm", "--variant", "ram-alias", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "xsmc-storm", "--variant", "ram-alias", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."u4-xsmc-storm-dma"]
-argv = ["tests/system/run_u4.py", "--case", "xsmc-storm", "--variant", "dma", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "xsmc-storm", "--variant", "dma", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."u4-xsmc-storm-one-region"]
-argv = ["tests/system/run_u4.py", "--case", "xsmc-storm", "--variant", "one-region", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "xsmc-storm", "--variant", "one-region", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."u4-herd"]
-argv = ["tests/system/run_u4.py", "--case", "herd", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "herd", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."u4-link-peer"]
-argv = ["tests/system/run_u4.py", "--case", "link-peer", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "link-peer", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."u4-spec-mix"]
-argv = ["tests/system/run_u4.py", "--case", "spec-mix", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "spec-mix", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."u4-bp-adopt"]
-argv = ["tests/system/run_u4.py", "--case", "bp-adopt", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "bp-adopt", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."u4-guard-xkill"]
-argv = ["tests/system/run_u4.py", "--case", "guard-xkill", "--variant", "base", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "guard-xkill", "--variant", "base", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."u4-guard-xkill-user"]
-argv = ["tests/system/run_u4.py", "--case", "guard-xkill", "--variant", "user", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "guard-xkill", "--variant", "user", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."u4-guard-xkill-pic"]
-argv = ["tests/system/run_u4.py", "--case", "guard-xkill", "--variant", "pic", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "guard-xkill", "--variant", "pic", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."u4-guard-xkill-pic-mutated"]
-argv = ["tests/system/run_u4.py", "--case", "guard-xkill", "--variant", "pic", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "guard-xkill", "--variant", "pic", "--mutate", "--expect-fail", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."u4-guard-xkill-wrap"]
-argv = ["tests/system/run_u4.py", "--case", "guard-xkill", "--variant", "wrap", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "guard-xkill", "--variant", "wrap", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."u4-guard-xkill-far"]
-argv = ["tests/system/run_u4.py", "--case", "guard-xkill", "--variant", "far", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "guard-xkill", "--variant", "far", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."u4-guard-xkill-far-pic"]
-argv = ["tests/system/run_u4.py", "--case", "guard-xkill", "--variant", "far-pic", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "guard-xkill", "--variant", "far-pic", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."u4-guard-xkill-far-global"]
-argv = ["tests/system/run_u4.py", "--case", "guard-xkill", "--variant", "far-global", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "guard-xkill", "--variant", "far-global", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."u4-xas-link"]
-argv = ["tests/system/run_u4.py", "--case", "xas-link", "--variant", "base", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "xas-link", "--variant", "base", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."u4-xas-link-user"]
-argv = ["tests/system/run_u4.py", "--case", "xas-link", "--variant", "user", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "xas-link", "--variant", "user", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 # U6 (the global-page code TLB): supervisor code on global pages linked through guard stubs, against INVLPG, CR4.PGE
 # and CR3 loads. `-mutated` is the negative control: vCPU 0 drops no translation, and the oracle must say so.
 
 [suite.cases."u4-gtlb"]
-argv = ["tests/system/run_u4.py", "--case", "gtlb", "--variant", "base", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "gtlb", "--variant", "base", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."u4-gtlb-large"]
-argv = ["tests/system/run_u4.py", "--case", "gtlb", "--variant", "large", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "gtlb", "--variant", "large", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 # U6 (docs/restructure/u6-locks.md): L1 entries that enter a user guarded block's body in a low-CR3 period, against
 # INVLPG, CR3 loads and kills of the block's frame. `-mutated` is the negative control: no vCPU drops its translation.
 
 [suite.cases."u4-l1-direct"]
-argv = ["tests/system/run_u4.py", "--case", "l1-direct", "--variant", "base", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "l1-direct", "--variant", "base", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."u4-l1-direct-off"]
-argv = ["tests/system/run_u4.py", "--case", "l1-direct", "--variant", "off", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "l1-direct", "--variant", "off", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."u4-l1-direct-rate"]
-argv = ["tests/system/run_u4.py", "--case", "l1-direct", "--variant", "rate", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "l1-direct", "--variant", "rate", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."u4-l1-direct-mutated"]
-argv = ["tests/system/run_u4.py", "--case", "l1-direct", "--variant", "base", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "l1-direct", "--variant", "base", "--mutate", "--expect-fail", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 # U7 (docs/restructure/u7-compat.md): the system-decode cache drops a decode whose page's translation its vCPU dropped
 # (INVLPG, a CR3 load); `-mutated` is the negative control: no vCPU drops its translation.
 [suite.cases."u4-sys-drop"]
-argv = ["tests/system/run_u4.py", "--case", "sys-drop", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "sys-drop", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."u4-sys-drop-mutated"]
-argv = ["tests/system/run_u4.py", "--case", "sys-drop", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "sys-drop", "--mutate", "--expect-fail", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 # U7 (docs/restructure/u7-cr3.md): a global L1 entry is not on the list a CR3 load walks; a slot that held one must be
 # listed again when a non-global entry takes it. `-mutated` is the negative control: step (e) loads no CR3.
 [suite.cases."u4-cr3-list"]
-argv = ["tests/system/run_u4.py", "--case", "cr3-list", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "cr3-list", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."u4-cr3-list-mutated"]
-argv = ["tests/system/run_u4.py", "--case", "cr3-list", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "cr3-list", "--mutate", "--expect-fail", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 # U7 (docs/restructure/u7-io5.md): one frame's code at 200 addresses; a lookup in the shared L2 reads its own record,
 # not every alias's (strict on `l2_read.lookup`), and the aliases are copies of a template.
 
 [suite.cases."u4-alias-chain"]
-argv = ["tests/system/run_u4.py", "--case", "alias-chain", "--variant", "base", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "alias-chain", "--variant", "base", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."u4-alias-chain-mutated"]
-argv = ["tests/system/run_u4.py", "--case", "alias-chain", "--variant", "base", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "alias-chain", "--variant", "base", "--mutate", "--expect-fail", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."u4-spin-link"]
-argv = ["tests/system/run_u4.py", "--case", "spin-link", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "spin-link", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 [suite.cases."u4-gtlb-mutated"]
-argv = ["tests/system/run_u4.py", "--case", "gtlb", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_u4.py", "--case", "gtlb", "--mutate", "--expect-fail", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
 # PCID stage 1 (docs/restructure/pcid-design.md section 5, tests/system/run_pcid.py): PCID and INVPCID presented exactly,
@@ -744,187 +752,190 @@ needs = { cores = 4, perf = true }
 # 1 and 2 vCPUs, block sizes default and 1. `-mutated`: the negative controls (each program expects one wrong value);
 # the architectural mutations of the resident are tests/system/run_pcid_mutations.py's.
 [suite.cases."pcid-arch"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-arch", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-arch", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 smoke = true
 
 [suite.cases."pcid-arch-mutated"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-arch", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-arch", "--mutate", "--expect-fail", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 
 [suite.cases."pcid-flush"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-flush", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-flush", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."pcid-flush-mutated"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-flush", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-flush", "--mutate", "--expect-fail", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."pcid-invpcid"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-invpcid", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-invpcid", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."pcid-invpcid-mutated"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-invpcid", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-invpcid", "--mutate", "--expect-fail", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."pcid-pcide"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-pcide", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-pcide", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."pcid-pcide-mutated"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-pcide", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-pcide", "--mutate", "--expect-fail", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."pcid-controls"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-controls", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-controls", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."pcid-controls-mutated"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-controls", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-controls", "--mutate", "--expect-fail", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
-# PCID stage 2 (docs/restructure/pcid-design.md section 3.2; tests/system/run_pcid.py, NATEMU_PCID_SLOTS=8): shadows kept
+# PCID stage 2 (docs/restructure/pcid-design.md section 3.2; tests/system/run_pcid.py; 8 slots, natemu's default): shadows kept
 # per PCID. pcid-recycle (more PCIDs than slots; `pool`: a 704-page pool, slots filling and evicting), pcid-root-swap,
 # pcid-global (INVLPG of a global page under another PCID: the kept half's, `high`, and a slot's, `low`),
 # pcid-nonglobal-kept, pcid-smc (no writable shadow of a code frame in any slot: one vCPU, a peer's request, the kept
 # half). The stage 1 cases above run with the slots too.
 [suite.cases."pcid-recycle"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-recycle", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-recycle", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."pcid-recycle-mutated"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-recycle", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-recycle", "--mutate", "--expect-fail", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."pcid-root-swap"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-root-swap", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-root-swap", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."pcid-root-swap-mutated"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-root-swap", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-root-swap", "--mutate", "--expect-fail", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."pcid-global"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-global", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-global", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."pcid-global-mutated"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-global", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-global", "--mutate", "--expect-fail", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."pcid-nonglobal-kept"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-nonglobal-kept", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-nonglobal-kept", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."pcid-nonglobal-kept-mutated"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-nonglobal-kept", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-nonglobal-kept", "--mutate", "--expect-fail", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."pcid-smc"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-smc", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-smc", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."pcid-smc-mutated"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-smc", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-smc", "--mutate", "--expect-fail", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 # pcid-smp: two vCPUs on one address space (PCID 1 on both, a writer whose P slot waits holding a writable shadow
 # of a frame the other vCPU translates: the peer's request must reach the waiting slot); pcid-compat: 32-bit user code
 # under PCIDE (the compat root's copies saved and restored with each slot). pcid-*-one-slot: the one-slot path
-# (NATEMU_PCID_SLOTS=1, every load empties the slot).
+# (`debug.pcid.slots = 1`, every load empties the slot).
 [suite.cases."pcid-smp"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-smp", "--cpus", "2", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-smp", "--cpus", "2", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."pcid-smp-mutated"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-smp", "--cpus", "2", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-smp", "--cpus", "2", "--mutate", "--expect-fail", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."pcid-compat"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-compat", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-compat", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."pcid-compat-mutated"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-compat", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-compat", "--mutate", "--expect-fail", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."pcid-flush-one-slot"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-flush", "--slots", "1", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-flush", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+launch = { debug.pcid = { slots = 1 } }
 needs = { cores = 2, perf = true }
 smoke = true
 
 [suite.cases."pcid-invpcid-one-slot"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-invpcid", "--slots", "1", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-invpcid", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+launch = { debug.pcid = { slots = 1 } }
 needs = { cores = 2, perf = true }
 
 # PCID stage 3 (docs/restructure/pcid-stage3.md): the code TLB saved and restored with its slot. pcid-kill: a guarded
 # block's frame killed under another PCID, or (`global`) its global leaf moved and INVLPG'd there, before a no-flush load
 # back; `arena`: with the frame arena rebuilt all the time.
 [suite.cases."pcid-kill"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-kill", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-kill", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."pcid-kill-mutated"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-kill", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-kill", "--mutate", "--expect-fail", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 # pcid-capacity (run_pcid.py `capacity`): a 2 MiB-crossing read whose second page empties the slot for capacity after
 # its first page's install: progress, not a no_progress stop.
 [suite.cases."pcid-capacity"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-capacity", "--strict-counters", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-capacity", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."pcid-capacity-mutated"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-capacity", "--mutate", "--expect-fail", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-capacity", "--mutate", "--expect-fail", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."pcid-kill-one-slot"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-kill", "--variant", "base", "--slots", "1", "--fexc", "{fexc}", "--out", "{out}"]
+argv = ["tests/system/run_pcid.py", "--case", "pcid-kill", "--variant", "base", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+launch = { debug.pcid = { slots = 1 } }
 needs = { cores = 2, perf = true }
 
 # PCID check mode (crates/runtime/src/execution.rs `pcid_check_slot`): the PCID cases that keep translations Linux-like
-# (every change that removes one is flushed) with NATEMU_PCID_CHECK=on and small limits (a kept-half list of 4, sub-pools of
+# (every change that removes one is flushed) with `debug.pcid.check = true` and small limits (a kept-half list of 4, sub-pools of
 # 40 pages, 4 slots), so that the list overflow, the capacity empty and the eviction paths run all the time and every
 # kept or restored slot is compared with a walk of the guest's tables, its label with the PCID, its epochs with their last
 # values. Their counters are the default limits' (not checked here).
 
 [suite.cases."pcid-flush-check"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-flush", "--slots", "4", "--fexc", "{fexc}", "--out", "{out}"]
-env = { NATEMU_PCID_CHECK = "on", NATEMU_PCID_LIST_MAX = "4", NATEMU_PCID_SUBPOOL = "40", NATEMU_PCID_SLOTS = "4" }
+argv = ["tests/system/run_pcid.py", "--case", "pcid-flush", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+launch = { debug.pcid = { check = true, list_max = 4, subpool_pages = 40, slots = 4 } }
 needs = { cores = 2, perf = true }
 
 [suite.cases."pcid-invpcid-check"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-invpcid", "--slots", "4", "--fexc", "{fexc}", "--out", "{out}"]
-env = { NATEMU_PCID_CHECK = "on", NATEMU_PCID_LIST_MAX = "4", NATEMU_PCID_SUBPOOL = "40", NATEMU_PCID_SLOTS = "4" }
+argv = ["tests/system/run_pcid.py", "--case", "pcid-invpcid", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+launch = { debug.pcid = { check = true, list_max = 4, subpool_pages = 40, slots = 4 } }
 needs = { cores = 2, perf = true }
 
 [suite.cases."pcid-recycle-check"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-recycle", "--slots", "4", "--fexc", "{fexc}", "--out", "{out}"]
-env = { NATEMU_PCID_CHECK = "on", NATEMU_PCID_LIST_MAX = "4", NATEMU_PCID_SUBPOOL = "40", NATEMU_PCID_SLOTS = "4" }
+argv = ["tests/system/run_pcid.py", "--case", "pcid-recycle", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+launch = { debug.pcid = { check = true, list_max = 4, subpool_pages = 40, slots = 4 } }
 needs = { cores = 2, perf = true }
 
 [suite.cases."pcid-global-check"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-global", "--slots", "4", "--fexc", "{fexc}", "--out", "{out}"]
-env = { NATEMU_PCID_CHECK = "on", NATEMU_PCID_LIST_MAX = "4", NATEMU_PCID_SUBPOOL = "40", NATEMU_PCID_SLOTS = "4" }
+argv = ["tests/system/run_pcid.py", "--case", "pcid-global", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+launch = { debug.pcid = { check = true, list_max = 4, subpool_pages = 40, slots = 4 } }
 needs = { cores = 2, perf = true }
 
 [suite.cases."pcid-nonglobal-kept-check"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-nonglobal-kept", "--slots", "4", "--fexc", "{fexc}", "--out", "{out}"]
-env = { NATEMU_PCID_CHECK = "on", NATEMU_PCID_LIST_MAX = "4", NATEMU_PCID_SUBPOOL = "40", NATEMU_PCID_SLOTS = "4" }
+argv = ["tests/system/run_pcid.py", "--case", "pcid-nonglobal-kept", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+launch = { debug.pcid = { check = true, list_max = 4, subpool_pages = 40, slots = 4 } }
 needs = { cores = 2, perf = true }
 
 [suite.cases."pcid-smc-check"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-smc", "--slots", "4", "--fexc", "{fexc}", "--out", "{out}"]
-env = { NATEMU_PCID_CHECK = "on", NATEMU_PCID_LIST_MAX = "4", NATEMU_PCID_SUBPOOL = "40", NATEMU_PCID_SLOTS = "4" }
+argv = ["tests/system/run_pcid.py", "--case", "pcid-smc", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+launch = { debug.pcid = { check = true, list_max = 4, subpool_pages = 40, slots = 4 } }
 needs = { cores = 2, perf = true }
 
 [suite.cases."pcid-smp-check"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-smp", "--slots", "4", "--fexc", "{fexc}", "--out", "{out}"]
-env = { NATEMU_PCID_CHECK = "on", NATEMU_PCID_LIST_MAX = "4", NATEMU_PCID_SUBPOOL = "40", NATEMU_PCID_SLOTS = "4" }
+argv = ["tests/system/run_pcid.py", "--case", "pcid-smp", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+launch = { debug.pcid = { check = true, list_max = 4, subpool_pages = 40, slots = 4 } }
 needs = { cores = 2, perf = true }
 
 [suite.cases."pcid-kill-check"]
-argv = ["tests/system/run_pcid.py", "--case", "pcid-kill", "--slots", "4", "--fexc", "{fexc}", "--out", "{out}"]
-env = { NATEMU_PCID_CHECK = "on", NATEMU_PCID_LIST_MAX = "4", NATEMU_PCID_SUBPOOL = "40", NATEMU_PCID_SLOTS = "4" }
+argv = ["tests/system/run_pcid.py", "--case", "pcid-kill", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+launch = { debug.pcid = { check = true, list_max = 4, subpool_pages = 40, slots = 4 } }
 needs = { cores = 2, perf = true }
 
 # QEMU's answers for the K1 programs judged by a static expectation (tests/system/k1_expected.py; run_k1.py no longer

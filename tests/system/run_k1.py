@@ -130,12 +130,12 @@ link inside it) and, at 0x800, X (`jmp` to Y); frame RT a trampoline page (`jmp`
   that page only, then unmapped (INVLPG) and mapped back to RL2 (INVLPG): each run reads the second page's current frame.
 - `pic-now`: Y placed at RV3 first (absolute there), X at RV1, then X at RV3 (shared): its link into Y at RV3, an absolute
   block on its own page and frame, shares Y at link time and is local; RL then rewritten: both aliases run the new bytes.
-- `pic-user`: `pic-two` with `NATEMU_PIC=user`: CPL-0 code is never shared (SHARES 0), the same values.
+- `pic-user`: `pic-two` with `debug.translation.pic = "user"`: CPL-0 code is never shared (SHARES 0), the same values.
 Split-check plan step A (a probing split stub's `adr` re-pointed at its block's hot copy; natemu only, values asserted): frame
 RL holds PB (`mov ebx, 11; lea rax, [rel $$]`, then an 8-byte store of RAX across the CPU's pages d + 0x5000|0x6000 and a
 16-byte MOVUPS of (RAX, RBX) across d + 0x7000|0x8000, then `jmp r13`), the stored bytes cleared before each call and read
 back after it (r8, r9, r10; then r12, r14, r15):
-- `probe-copy` (`NATEMU_PIC=off`): PB placed at RV1 (split, its stubs' returns in its hot copy), then copied to RV2 of table
+- `probe-copy` (`debug.translation.pic = "off"`): PB placed at RV1 (split, its stubs' returns in its hot copy), then copied to RV2 of table
   B (the copy's code from the template's words as admitted, its own split, the reuse check) and run there three times.
 - `probe-share`: PB placed at RV1, then shared at RV3 (the translation from the template's words as admitted, its proof)
   and its instance run three times (at least one instance).
@@ -152,15 +152,15 @@ own and asks the pool; counts are per CPU, a peer may serve a first request too,
   programs are CPL 0: no program here runs a pool block under another CPL, whose context bits are keyed alike).
 - `pool-cross`: a block crossing into a second page: served where the second frame is the entry's, refused for its bytes where
   it differs.
-- `pool-wrap`: a 64 KiB ring (NATEMU_POOL_RING_KB, a 4096-slot index) overwritten over and over by 1024 blocks, three passes over
+- `pool-wrap`: a 64 KiB ring (`debug.pool.ring_kib`, a 4096-slot index) overwritten over and over by 1024 blocks, three passes over
   them with flushes between, every CPU running the same bytes at once: values exact, overwritten entries refused.
 - `pool-race`: every CPU stores into its neighbour's frame and calls its own alias, many times, so lookups race the stores
   (`kept` must discard a block whose page lost its mark); then a final value is stored and the alias must run it, no flush.
 - `pool-fence`: an instruction breakpoint armed in a block's bytes: not served, the #DB is taken (the stop RIP and host hook
   fences share the own-template path's code, `reuse_fenced`, which no program here arms).
 Perf chunk 11 (natemu only):
-- `regions` (shared-code plan chunk 2; natemu only, `NATEMU_PIC=off`): a code area of two regions (`--code-cache` above one
-  region's worth) with a test fill of REGION_CAP bytes a region (NATEMU_REGION_CAP), and a chain of RG pages of 2048 `jz $+2`
+- `regions` (shared-code plan chunk 2; natemu only, `debug.translation.pic = "off"`): a code area of two regions (`--code-cache` above one
+  region's worth) with a test fill of REGION_CAP bytes a region (`debug.store.region_bytes`), and a chain of RG pages of 2048 `jz $+2`
   that fills region 0 and goes on in region 1, ending in a tail placed there: an 8-byte store across a page (its shared
   probe, reached through region 1's alias of the head) and `jmp r13` (the dispatcher through that alias: a miss, then L1
   hits); the tail's frame is mapped again at the next page and run there too, a copy placed in region 1 (its computed exit
@@ -172,7 +172,7 @@ Perf chunk 11 (natemu only):
   copies made, no flush but the driver's first.
 - `--store-test` (shared-code plan chunk 2; natemu only; system case `k1-store`, with `regions`): the store (the code
   area all vCPUs map, `cache::store`) is STORE_REGIONS regions (`--shared-code`), and the resident's test hook
-  (NATEMU_STORE_TEST=1) is on: each CPU writes its own tail slot (`movk x0, #(cpu + 1), lsl #48`; `b` to its dispatcher's
+  (`debug.store.trampoline_test`) is on: each CPU writes its own tail slot (`movk x0, #(cpu + 1), lsl #48`; `b` to its dispatcher's
   miss), the first CPU at start writes one `b` to the tail slot at the first code word of the store's last region through
   the store's writable alias, and every other block entry of every CPU goes in there with the block's RIP in x0. Each
   CPU's `k1.store` = [regions, wrote, entries, foreign]: one CPU wrote it, every CPU counted misses from the last region's
@@ -227,9 +227,9 @@ Fault-around plan chunk 1 (writable on a read when D = 1, docs/restructure/fault
 `fa-read-code-r`, `fa-read-smc` (a read of a page holding translations, or one translated right after), `fa-ad0` (D = 0 read then written), `fa-rw`
 (D = 1: no upgrade abort), `fa-ro-wp` (R/W = 0 at CPL 0 with WP 1 and 0), `fa-wt` (a WT page is read-only at a read), all QEMU-compared at CPL 0 with
 natemu's counters asserted (`STAT_EXACT`, `UC_STEPS`); `fa-ro` (natemu only, CPL 3: R/W = 0 read then written: #PF 7). With
-NATEMU_WRITABLE_ON_READ=off the exact counts are skipped and the switch itself is checked (an upgrade abort must appear).
+`debug.memory.writable_on_read = false` the exact counts are skipped and the switch itself is checked (an upgrade abort must appear).
 Fault-around chunk 2 (the fill, docs/restructure/fault-around-plan.md section 7 and review 9.1; `fa_fill_setup`, 1 vCPU, each at the default
-window and with NATEMU_FAULT_AROUND=off, the registers and faults the architecture fixes asserted in both): `fa-fill-ad` (A = 0 neighbours are
+window and with `debug.memory.fault_around = "off"`, the registers and faults the architecture fixes asserted in both): `fa-fill-ad` (A = 0 neighbours are
 never installed; D = 0 ones read-only, their first write sets D), `fa-fill-rw` (R/W = 0 at CPL 3: #PF 7; D = 1 and R/W: writable, no
 upgrade), `fa-fill-user` (U/S at CPL 3 and the space a CPL 0 fill goes to: #PF 5), `fa-fill-smc` (the writable bit, the reverse map and
 `translated`: the SMC result), `fa-fill-wt` (WT read-only, UC never: `uncached_steps`), `fa-fill-mmio` (a device page beside RAM),
@@ -237,6 +237,7 @@ upgrade), `fa-fill-user` (U/S at CPL 3 and the space a CPL 0 fill goes to: #PF 5
 `fa-fill-kept` (the kept half: global neighbours only), `fa-fill-large` (2 MiB leaves: D = 0 read-only, D = 1 writable), `fa-fill-counts` (the window sizes, by `retries`; also at 512).
 Writes DIR/k1.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import launch, program_harness  # noqa: E402
 import argparse, fcntl, hashlib, json, os, pathlib, subprocess, sys
 
 
@@ -671,7 +672,7 @@ PIC_MIN = {'pic-two': (2, 1, 1), 'pic-fork': (1, 0, 1), 'pic-invlpg': (1, 0, 1),
 # Further `pic` counters per CPU: (counter, least, most): `pic-gmap` refuses the global instance (INSTANCE_REFUSED),
 # `pic-user` shares nothing (SHARES).
 PIC_COUNT = {'pic-gmap': [(27, 1, None)], 'pic-user': [(25, 0, 0)], 'pic-abs-alias': [(5, 1, None), (25, 1, 2)]}
-# The resident's NATEMU_PIC per program (else the program driver's `all`).
+# The resident's `debug.translation.pic` per program (else the program driver's `all`).
 PIC_ENV = {'pic-user': 'user', 'probe-copy': 'off', 'regions': 'off', 'store-pic': 'all', 'regions-guard': 'off', 'alias-remap': 'off'}
 # Split-check plan step A (module docstring): PB at offset 0 of RL; the bytes it stores (8 at d + PB_8, 16 at d + PB_16).
 PROBE = ('probe-copy', 'probe-share')
@@ -686,7 +687,7 @@ RACE = 20000                      # `pool-race`: rounds of a write to the neighb
 RLD, PW, PWE = 0xd000, 0xd000, 0xe000
 POOL_X = 0xffa                   # `pool-cross`: `mov rax, imm64` at POOL_X of RL (not PX: the page programs' constants), its immediate's last four bytes on RL2's (or RLC's) first
 PW_BLOCKS = 1024                  # `inc ebx; jz $+2` (four bytes, two instructions, one block) per entry of the chain page
-POOL_ENV = {'pool-wrap': {'NATEMU_POOL_RING_KB': '64', 'NATEMU_POOL_INDEX_SLOTS': '4096'}}
+POOL_SETS = {'pool-wrap': {'debug.pool.ring_kib': 64, 'debug.pool.index_slots': 4096}}
 # Per CPU: the least blocks copied from the pool, and the least refusals by reason (resident `pool_refusal` names).
 POOL_HITS = {'pool-peer': 1, 'pool-frame': 1, 'pool-smc': 1, 'pool-ctx': 0, 'pool-cross': 1, 'pool-wrap': 0, 'pool-fence': 0, 'pool-race': 1}
 POOL_REFUSED = {'pool-smc': ('bytes', 1), 'pool-cross': ('bytes', 1), 'pool-wrap': ('overwritten', 100), 'pool-fence': ('fenced', 1)}
@@ -1018,8 +1019,10 @@ FC, FE = 0x9000, 0xc000
 RG = 2
 STORE_CHUNK = 256 << 10           # natemu_abi::execution::cache::store::CHUNK_BYTES
 region_cap = lambda cpus: (2 * cpus - 1) * STORE_CHUNK
-REGIONS_CODE = ['--code-cache', str(192 << 20), '--shared-code', '192']   # above one region's worth (128 MiB less the head): a row of two
-REGIONS4_CODE = ['--code-cache', str(400 << 20), '--shared-code', '400']  # four regions (regions 0..3)
+REGIONS_CODE = ['--code-cache', str(192 << 20)]
+REGIONS_SETS = {'machine.shared_code_mib': 192}   # above one region's worth (128 MiB less the head): a row of two
+REGIONS4_CODE = ['--code-cache', str(400 << 20)]
+REGIONS4_SETS = {'machine.shared_code_mib': 400}  # four regions (regions 0..3)
 REGION4_CAP = str(128 << 10)
 RG_STORE = 0x5ffc                 # the tail's 8-byte store, across the CPU's pages d + 0x5000 | 0x6000
 RG_VALUE = 0x1122334455667700
@@ -2178,7 +2181,7 @@ def link_check_runtime(a):
     return out
 
 
-ARENA_CAPS = range(1, 49)   # `arena-full`: the L1 arena capacities swept (NATEMU_L1_ARENA_CAP, items)
+ARENA_CAPS = range(1, 49)   # `arena-full`: the L1 arena capacities swept (`debug.translation.l1_arena_cap`, items)
 
 
 def arena_full(a):
@@ -2217,11 +2220,9 @@ def arena_full(a):
     }
     report, problems, failed_compactions = [], [], 0
     for cap in ARENA_CAPS:
-        env = dict(os.environ, NATEMU_PIC='off', NATEMU_L1_ARENA_CAP=str(cap))
-        for k in ('NATEMU_PIC_TEST', 'NATEMU_STOP_TEST', 'NATEMU_STORE_TEST'):
-            env.pop(k, None)
+        sets = launch.sets({'debug.translation.pic': 'off', 'debug.translation.l1_arena_cap': cap, 'debug.translation.page_currency': 'off'})
         rc, out, err = s3.driver(host, runtime, a.fexc, s3.smp_description(prog), a.out / 'arena-full' / str(cap),
-                                 ['--page-currency', 'off'], timeout=a.timeout, env=env, shape=False)
+                                 [], timeout=a.timeout, sets=sets, shape=False, launch=a.launch)
         probs = []
         if rc != 0 or not out:
             probs.append(f'driver exit {rc}: {err[-600:]}')
@@ -2398,55 +2399,68 @@ def l1_counts(a, n, name, report):
     return [f'counts {f}' for f in failures]
 
 
-def run(a, prog, extra, host=None, runtime=None, tag='', check=True, page_mode=None):
+def setting(a, key, default=None):
+    """One of the case's launch settings."""
+    return program_harness.setting(a, key, default)
+
+
+def pic_test(a):
+    """The PIC study test entry the case's launch selects (`debug.translation.pic_test`), None for none."""
+    v = setting(a, 'debug.translation.pic_test')
+    return None if v in (None, 'none') else v
+
+
+def stop_test(a):
+    """The forced stop test the case's launch selects (`debug.translation.stop_at`), None for none."""
+    v = setting(a, 'debug.translation.stop_at')
+    return None if v in (None, 'none') else v
+
+
+def run(a, prog, extra, host=None, runtime=None, tag='', check=True, page_mode=None, sets=None):
     pooled = prog['name'][3:].split('@')[0] in POOL
     work = a.out / 'work' / f"{prog['name']}{tag}{'-1' if extra else ''}{'' if check else '-nocheck'}"
     regions = prog['name'].startswith('k1-regions@')
     r3 = prog['name'].startswith('k1-regions-guard@')
     options = REGIONS_CODE if regions else REGIONS4_CODE if r3 else []
+    sets = dict(sets or {})
+    if regions: sets.update(REGIONS_SETS)
+    if r3: sets.update(REGIONS4_SETS)
     if pooled:   # the template pool: the host publishes, the residents look in it (one answer map for the CPUs)
-        options = options + ['--pool']
+        sets['debug.pool.enabled'] = True
     mode = PIC_ENV.get(prog['name'][3:].split('@')[0])
-    env = dict(os.environ, **({'NATEMU_PIC': mode} if mode else {}))
-    env.pop('NATEMU_LINK_FORM', None)
-    env.pop('NATEMU_GUARDS', None)
-    env.pop('NATEMU_LOW_CR3', None)
-    env.pop('NATEMU_CHECK_BLOCK_AT', None)
-    if getattr(a, 'check_block_at', False):
-        env['NATEMU_CHECK_BLOCK_AT'] = '1'
+    if mode:
+        sets['debug.translation.pic'] = mode
+    check_block_at = bool(getattr(a, 'check_block_at', False) or setting(a, 'debug.translation.check_block_at'))
+    if check_block_at:
+        sets['debug.translation.check_block_at'] = True
     if prog.get('guards'):   # (frame-keyed plan 8.2: `guard-hits`' baseline run with no guarded block)
-        env['NATEMU_GUARDS'] = prog['guards']
+        sets['debug.translation.guards'] = prog['guards'] != 'off'
     if prog.get('low_cr3'):
-        env['NATEMU_LOW_CR3'] = prog['low_cr3']
-    env.pop('NATEMU_REGION_CAP', None)
+        sets['debug.pcid.low_cr3'] = prog['low_cr3']
     if regions:   # (one store for all CPUs, whose chains are their own code: the fill per region grows with them)
-        env['NATEMU_REGION_CAP'] = str(region_cap(len(prog['cpus'])))
+        sets['debug.store.region_bytes'] = region_cap(len(prog['cpus']))
     elif r3:
-        env['NATEMU_REGION_CAP'] = REGION4_CAP
+        sets['debug.store.region_bytes'] = REGION4_CAP
     if prog['name'].startswith('k1-regions-guard@') or (prog['name'].startswith('k1-guard-hits@') and not check):
         if prog['name'].startswith('k1-regions-guard@'):
-            env['NATEMU_MISS_FAST'] = 'on'
+            sets['debug.translation.fast_miss'] = True
         if runtime is None:
             runtime = perf_runtime(a)
-    env.pop('NATEMU_STORE_TEST', None)
-    env.pop('NATEMU_STORE_TEST_WATCH', None)
     if a.store_test:   # the store's test hook (module docstring, `--store-test`)
-        env['NATEMU_STORE_TEST'] = '1'
-        options = options + ['--shared-code', str(STORE_REGIONS * 126)]
+        sets['debug.store.trampoline_test'] = True
+        sets['machine.shared_code_mib'] = STORE_REGIONS * 126
         if prog['name'].startswith('k1-store-pic@'):
-            env['NATEMU_STORE_TEST_WATCH'] = f'{RV1:#x},{RV3:#x}'
-    for var in ('NATEMU_POOL_RING_KB', 'NATEMU_POOL_INDEX_SLOTS', 'NATEMU_POOL_LOOKUP'):
-        env.pop(var, None)
+            sets['debug.store.trampoline_watch'] = [f'{RV1:#x}', f'{RV3:#x}']
     if pooled:
-        env.update(POOL_ENV.get(prog['name'][3:].split('@')[0], {}))
+        sets.update(POOL_SETS.get(prog['name'][3:].split('@')[0], {}))
     short = prog['name'].split('@')[0].split('-', 1)[1]
     pmode = page_mode or PAGE_FORCED.get(short) or a.page_currency
-    options = options + ['--page-currency', pmode]
+    sets['debug.translation.page_currency'] = pmode
     if short in HOLD:
         host, runtime = hooks_build(a)
         options = options + ['--miss-hold', hold_spec(short, 0)]
-    rc, out, err = s3.driver(host or a.host, runtime or a.runtime, a.fexc, s3.smp_description(prog), work, options + extra, timeout=a.timeout, env=env,
-                             shape=check)
+    rc, out, err = s3.driver(host or a.host, runtime or a.runtime, a.fexc, s3.smp_description(prog), work, options + extra, timeout=a.timeout,
+                             sets=launch.sets(sets), shape=check, launch=a.launch)
     problems = [] if rc == 0 else [f'driver exit {rc}: {err.strip()[-300:]}']
     stop = EXPECT_STOP.get(short)
     for v, c in enumerate(out['cpus'] if out else []):
@@ -2466,7 +2480,7 @@ def run(a, prog, extra, host=None, runtime=None, tag='', check=True, page_mode=N
         problems += [f'cpu{v} ' + p for p in s3.per_vcpu_checks(c)]
         # The page record's counters (k1.page) and the fast miss path's (k1.fast_miss), absent while zero.
         k1 = c['stats']['k1']
-        if env.get('NATEMU_CHECK_BLOCK_AT') == '1':
+        if check_block_at:
             if k1.get('block_at_oracle_checks', 0) < 1:
                 problems.append(f"cpu{v} block_at_oracle_checks={k1.get('block_at_oracle_checks', 0)}, want >= 1")
             if k1.get('block_at_oracle_mismatches', 0) != 0:
@@ -2476,13 +2490,13 @@ def run(a, prog, extra, host=None, runtime=None, tag='', check=True, page_mode=N
             problems.append(f"cpu{v} page record disagreed {pg.get('disagree', 0)} times, want {'at least ' if extra else ''}{PAGE_FORCED_COUNTS[short]}")
         if pmode == 'on' and not extra and tag != '-ps':
             problems += [f'cpu{v} page {f} = {pg.get(f, 0)}, want at least {m}' for f, m in PAGE_ON_COUNTS.get(short, {}).items() if pg.get(f, 0) < m]
-        # (The stop tests, NATEMU_STOP_TEST, kill blocks and run them by steps: the cost counters are not the programs'.)
-        stop_test = bool(os.environ.get('NATEMU_STOP_TEST'))
-        if not extra and os.environ.get('NATEMU_WRITABLE_ON_READ') != 'off' and not stop_test:
+        # (The stop tests, `debug.translation.stop_at`, kill blocks and run them by steps: the cost counters are not the programs'.)
+        stopping = bool(stop_test(a))
+        if not extra and setting(a, 'debug.memory.writable_on_read') is not False and not stopping:
             problems += [f"cpu{v} {f} = {c['stats'].get(f)}, want exactly {m}" for f, m in STAT_EXACT.get(short, {}).items() if c['stats'].get(f) != m]
         elif not extra and short in ('fa-rw', 'fa-ro') and not c['stats'].get('upgrades'):
-            problems.append('cpu%d no upgrade abort with NATEMU_WRITABLE_ON_READ=off (the switch is ignored)' % v)
-        if not extra and os.environ.get('NATEMU_MISS_FAST') != 'off' and not os.environ.get('NATEMU_PIC_TEST') and not stop_test:
+            problems.append('cpu%d no upgrade abort with debug.memory.writable_on_read = false (the switch is ignored)' % v)
+        if not extra and setting(a, 'debug.translation.fast_miss') is not False and not pic_test(a) and not stopping:
             taken, declined = fm.get('taken', 0), fm.get('declined', {})
             if taken < FAST_TAKEN.get(short, 0):
                 problems.append(f'cpu{v} fast miss path took {taken}, want at least {FAST_TAKEN[short]}')
@@ -2506,7 +2520,7 @@ def run(a, prog, extra, host=None, runtime=None, tag='', check=True, page_mode=N
 
 
 # ---- Fault-around chunk 2: the fill (docs/restructure/fault-around-plan.md section 7, review 9.1; natemu only, 1 vCPU) ----------
-# Each program runs twice: at the default window (16 pages) and with NATEMU_FAULT_AROUND=off. The fill writes no guest-visible
+# Each program runs twice: at the default window (16 pages) and with `debug.memory.fault_around = "off"`. The fill writes no guest-visible
 # bit, so both runs must end in exactly the registers (and the fault) the architecture fixes, written below; the counters show the
 # fill ran (`k1.fault_around`, absent when off) and what it skipped. Windows are aligned runs of 16 pages whose PTEs the program
 # writes itself (PT0 and PT1 entries no other K1 program uses): page j of window W is W + 0x1000 j, identity-mapped unless noted.
@@ -2722,15 +2736,10 @@ def fill_runs(a, report):
         _, _, _, _, regs, fault = setup[name]
         prog = fill_program(name)
         for mode in ('16', 'off') + (('512',) if name.startswith('fa-fill-counts') else ()):
-            saved = os.environ.get('NATEMU_FAULT_AROUND')
-            os.environ['NATEMU_FAULT_AROUND'] = mode
             EXPECT_STOP.pop(name, None)
             if fault:
                 EXPECT_STOP[name] = ('guest_fault', '')
-            try:
-                out, problems = run(a, prog, [], tag=f'-fa{mode}')
-            finally:
-                os.environ.pop('NATEMU_FAULT_AROUND') if saved is None else os.environ.__setitem__('NATEMU_FAULT_AROUND', saved)
+            out, problems = run(a, prog, [], tag=f'-fa{mode}', sets={'debug.memory.fault_around': mode})
             c = out['cpus'][0] if out else None
             if c:
                 got = lambda r: smp.num(c['gpr'][P.REGS.index(r)])
@@ -2796,11 +2805,10 @@ def regions_irq(a):
             {'addr': f'0x{owner:x}', 'data': P.asm('inc r8\njmp r13').hex(), 'capture': False},
         ],
     }
-    env = dict(os.environ, NATEMU_PIC='off', NATEMU_REGION_CAP=REGION4_CAP,
-               NATEMU_GUARD_STOP_TEST=f'{owner:x},{owner:x},3,0')
-    env.pop('NATEMU_PIC_TEST', None)
+    sets = launch.sets({'debug.translation.pic': 'off', 'debug.store.region_bytes': REGION4_CAP, **REGIONS4_SETS,
+                        'debug.translation.guard_stop': f'{owner:x},{owner:x},3,0', 'debug.translation.page_currency': a.page_currency})
     rc, out, err = s3.driver(host, runtime, a.fexc, s3.smp_description(prog), a.out / 'regions-irq',
-                             [*REGIONS4_CODE, '--page-currency', a.page_currency], timeout=a.timeout, env=env, shape=False)
+                             REGIONS4_CODE, timeout=a.timeout, sets=sets, shape=False, launch=a.launch)
     problems = []
     if rc != 0 or not out:
         problems.append(f'driver exit {rc}: {err}')
@@ -2833,6 +2841,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
+    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
     ap.add_argument('--cpus', type=int, nargs='+', default=[1, 2, 3, 4])
     ap.add_argument('--k', type=int, default=50)
     ap.add_argument('--host', type=pathlib.Path)
@@ -2849,12 +2858,12 @@ def main():
     ap.add_argument('--regions-irq', action='store_true', help='run the region-3 dispatcher IRQ test')
     ap.add_argument('--pcid-study', action='store_true', help='run the pcid-study resident refill vs INVLPG/slot-reuse checks')
     ap.add_argument('--arena-full', action='store_true', help='run the full-L1-arena refill check under the link-check resident (U2 review S1)')
-    ap.add_argument('--check-block-at', action='store_true', help='force NATEMU_CHECK_BLOCK_AT=1 on every run and assert oracle checks')
-    ap.add_argument('--store-test', action='store_true', help='the store\'s test hook (NATEMU_STORE_TEST=1) with a store of '
+    ap.add_argument('--check-block-at', action='store_true', help='set debug.translation.check_block_at on every run and assert oracle checks')
+    ap.add_argument('--store-test', action='store_true', help='the store\'s test hook (`debug.store.trampoline_test`) with a store of '
                     'STORE_REGIONS regions: every other block entry through a word one CPU wrote in its last region')
     ap.add_argument('--timeout', type=int, default=300, help='seconds a run may take before it is killed as hung (the suite gives parallel shards more)')
     a = ap.parse_args()
-    if os.environ.get('NATEMU_CHECK_BLOCK_AT') == '1':
+    if setting(a, 'debug.translation.check_block_at'):
         a.check_block_at = True
     if a.regions_irq:
         return regions_irq(a)
@@ -2908,7 +2917,7 @@ def main():
                         problems.append(f"cpu{v} pic instances {c['stats']['k1']['pic'][26]}, want at least 1")
                 # Guarded blocks run via CHECKED + DL1 -> guard_entry() (expected to fail until U3: guard A replaces the
                 # checked form these counters describe).
-                for v, c in enumerate(out['cpus'] if out and name in GUARD and not check and not os.environ.get('NATEMU_PIC_TEST') else []):
+                for v, c in enumerate(out['cpus'] if out and name in GUARD and not check and not pic_test(a) else []):
                     k1 = c['stats']['k1']
                     f = k1.get('fkeys', {})
                     if k1['store'][0] < 1:
@@ -2938,7 +2947,7 @@ def main():
                             problems.append(f'cpu{v} guard-local unexpected cross-page link from same-page S_local: {edges + guarded_edges}')
                         if not any(e['source_rip'] == d0 + PZ and e['target_rip'] == d0 + PY and e['enters_body'] is True for e in local_edges):
                             problems.append(f'cpu{v} guard-local missing same-page direct local edge PZ->PY (total={len(local_edges)}, tail={local_edges[-8:]})')
-                if out and name == 'guard-hits' and not check and not os.environ.get('NATEMU_PIC_TEST'):
+                if out and name == 'guard-hits' and not check and not pic_test(a):
                     base, base_probs = run(a, dict(prog, guards='off'), extra, check=check, tag='-noguards')
                     problems += [f'guard-hits baseline: {p}' for p in base_probs]
                     for v, (c, b) in enumerate(zip(out['cpus'], base['cpus'] if base else [])):
@@ -2947,7 +2956,7 @@ def main():
                         if dm < 1 or base_dm < 1 or dm > base_dm + 16:
                             problems.append(f'cpu{v} guard-hits dispatch_misses={dm}, baseline(guards=off)={base_dm}, want >=1 and <= baseline+16')
                 # `low-cr3`: no plain low-CR3 link, no demotion (expected to fail until U3: the checked-link counters change with guard A).
-                if out and name in LOW_CR3 and not check and not os.environ.get('NATEMU_PIC_TEST'):
+                if out and name in LOW_CR3 and not check and not pic_test(a):
                     for v, c in enumerate(out['cpus']):
                         k1 = c['stats']['k1']
                         fk = k1.get('fkeys', {})
@@ -2961,7 +2970,7 @@ def main():
                                 or fk.get('low_cr3_active', 0) != 0
                                 or fk.get('ctlb_fills', 0) < 1):
                             problems.append(f'cpu{v} low-cr3 store={k1["store"]} links={c["stats"]["links"]} fkeys={fk}')
-                if out and name == 'link-two-forms' and not os.environ.get('NATEMU_PIC_TEST'):
+                if out and name == 'link-two-forms' and not pic_test(a):
                     for v, c in enumerate(out['cpus']):
                         d_v = P.SYS_D(v)
                         k1 = c['stats']['k1']
@@ -2975,7 +2984,7 @@ def main():
                         if (k1['store'][0] < 1 or False or not cross_ok
                                 or not (has_gs_pre and has_gs2_post)):
                             problems.append(f'cpu{v} link-two-forms store={k1["store"]} links={c["stats"]["links"]} fkeys={fk} has_gs_pre={has_gs_pre} has_gs2_post={has_gs2_post} edges={edges}')
-                if out and name == 'alias-remap' and not os.environ.get('NATEMU_PIC_TEST'):
+                if out and name == 'alias-remap' and not pic_test(a):
                     for v, c in enumerate(out['cpus']):
                         k1 = c['stats']['k1']
                         fk = k1.get('fkeys', {})
@@ -2997,7 +3006,7 @@ def main():
                     pic = k1['pic']
                     got = (pic[26], pic[28], pic[10])
                     want_min = PIC_MIN[name]
-                    if name == 'pic-global-nonpoison' and os.environ.get('NATEMU_PIC_TEST') == 'svc':
+                    if name == 'pic-global-nonpoison' and pic_test(a) == 'svc':
                         want_min = (want_min[0], 0, want_min[2])
                     if any(g < w for g, w in zip(got, want_min)):
                         problems.append(f'cpu{v} (instances, checked links, local links) {got}, at least {want_min}')
@@ -3019,16 +3028,16 @@ def main():
                         # U3: the translation's `jmp 0` is linked locally only into a translation of its page; Y at
                         # offset 0 was placed absolute (for `np4`), and nothing is shared at link time (the per-vCPU
                         # linker's `need_share` is not built), so that exit is a checked link, in the translation's own
-                        # addresses (its page base), until Y is a translation. (NATEMU_PIC_TEST=svc makes no checked
+                        # addresses (its page base), until Y is a translation. (debug.translation.pic_test = svc makes no checked
                         # link, so there the exit stays unlinked.)
                         checked = ev.get('checked_edges', [])
-                        if os.environ.get('NATEMU_PIC_TEST') != 'svc' and not (any(e['source_rip'] in (RV1 + 0x800, RV3 + 0x800, RV3 + 0x804) and e['target_rip'] == RV3 and e['enters_body'] is True for e in local_edges)
+                        if pic_test(a) != 'svc' and not (any(e['source_rip'] in (RV1 + 0x800, RV3 + 0x800, RV3 + 0x804) and e['target_rip'] == RV3 and e['enters_body'] is True for e in local_edges)
                                 or any(e['source_rip'] in (RV1 + 0x800, RV3 + 0x800, RV3 + 0x804) and e['source_translation'] and e['target_rip'] == e['source_rip'] & ~0xfff for e in checked)):
                             high = [(hex(e['source_rip']), hex(e['target_rip'])) for e in local_edges + checked if e['source_rip'] >= RV1 or e['target_rip'] >= RV1]
                             problems.append(f'cpu{v} pic-global-nonpoison missing LOCAL or CHECKED edge from the translation\'s `jmp 0` (total={len(local_edges)}, high={high[:16]})')
                     if name == 'pic-flush' and c['stats']['flushes'] < 2:
                         problems.append(f"cpu{v} flushes {c['stats']['flushes']}, want the driver's and the program's")
-                for v, c in enumerate(out['cpus'] if out and name == 'place-global' and not os.environ.get('NATEMU_PIC_TEST') else []):
+                for v, c in enumerate(out['cpus'] if out and name == 'place-global' and not pic_test(a) else []):
                     # One revalidation, `g6`'s after the CR3 reload with PGE off; `g1`'s global entry survives the reload with
                     # PGE on. At max-block 1 the function's second block (`jmp r13`) is entered over the local link from its
                     # first: U3 keeps links in shared code until a flush, where the per-vCPU design suspended them at the
@@ -3046,14 +3055,14 @@ def main():
                         print(f'k1-place-global@{n}{" (max-block 1)" if extra else ""}: cpu{v} revalidated {reval} with {kicked} stops by peer kicks', flush=True)
                     if extra and c['stats']['k1']['unified']['links_local'] < 1:
                         problems.append(f"cpu{v} place-global local links {c['stats']['k1']['unified']['links_local']}, want at least 1 at max-block 1")
-                for v, c in enumerate(out['cpus'] if out and name == 'pge-slot-ctx' and not os.environ.get('NATEMU_PIC_TEST') else []):
+                for v, c in enumerate(out['cpus'] if out and name == 'pge-slot-ctx' and not pic_test(a) else []):
                     d_v = P.SYS_D(v)
                     ev = c['stats']['k1'].get('region_evidence') or {}
                     edges = ev.get('checked_edges', [])
                     if not any(e['source_rip'] == d_v + GS and e['target_rip'] == d_v + PY and e['slot_active_for_source_ctx'] for e in edges):
                         problems.append(f'cpu{v} pge-slot-ctx missing active CHECKED edge GS->PY across PGE flush: {edges}')
                 # Regions: the row is two regions, the store's fill ended in the second, links into the other region were met
-                # and made checked (with NATEMU_PIC=off no other link is), the tail's alias was a copy, and nothing flushed (the
+                # and made checked (with debug.translation.pic = off no other link is), the tail's alias was a copy, and nothing flushed (the
                 # tail and the blocks after it were placed last: in region 1). One store serves every CPU (U2): the fill point
                 # is the store's, so the CPU whose chunk is last has its last code in region 1 and a checked edge from region
                 # 1 into region 1's alias of its slot; the others' last chunk may be in region 0. Each CPU's chain is its own
@@ -3130,7 +3139,7 @@ def main():
                     got_bytes = mem_map.get(d0 + 0x5000, b'')[-4:] + mem_map.get(d0 + 0x6000, b'')[:4]
                     if got_bytes != (RG_VALUE + 3).to_bytes(8, 'little'):
                         problems.append(f"regions-guard memory[d+0x5ffc]={got_bytes.hex()}, want {(RG_VALUE + 3).to_bytes(8, 'little').hex()}")
-                    # Paired K=1 vs K=16 check with perf resident + NATEMU_MISS_FAST=on:
+                    # Paired K=1 vs K=16 check with perf resident + debug.translation.fast_miss = true:
                     out1, probs1 = run(a, program('regions-guard', 1, 1), extra, check=check, tag='-k1')
                     out16, probs16 = run(a, program('regions-guard', 1, 16), extra, check=check, tag='-k16')
                     problems += [f'K=1: {p}' for p in probs1] + [f'K=16: {p}' for p in probs16]
@@ -3161,16 +3170,16 @@ def main():
     # The two-way L1 programs' dispatcher-miss counts (differences of runs at different round counts, from a perf resident).
     # (Not under a PIC test mode: `svc` fills no L1 at all.)
     for n in a.cpus:
-        for name in [x for x in COUNT_CHECKS if (n, x, 0) in mine and not os.environ.get('NATEMU_PIC_TEST')]:
+        for name in [x for x in COUNT_CHECKS if (n, x, 0) in mine and not pic_test(a)]:
             failures += l1_counts(a, n, name, report)
     # The page-currency record's counters (one run each, under the `page-study` resident; none under a PIC test mode: it fills no record).
     for n in a.cpus:
-        for name in [x for x in PAGE_RUNS if (n, x, int(x in adv_setup(0))) in mine and not os.environ.get('NATEMU_PIC_TEST')]:
+        for name in [x for x in PAGE_RUNS if (n, x, int(x in adv_setup(0))) in mine and not pic_test(a)]:
             failures += page_counts(a, n, name, report)
     for n in a.cpus:
-        for name in [x for x in ('page-counts', 'miss-counts') if (n, x, 0) in mine and not os.environ.get('NATEMU_PIC_TEST')]:
+        for name in [x for x in ('page-counts', 'miss-counts') if (n, x, 0) in mine and not pic_test(a)]:
             failures += diff_counts(a, n, name, report)
-        for name, mode, want in [m for m in PAGE_MODE_RUNS if (n, m[0], int(m[0] in adv_setup(0))) in mine and not os.environ.get('NATEMU_PIC_TEST')]:
+        for name, mode, want in [m for m in PAGE_MODE_RUNS if (n, m[0], int(m[0] in adv_setup(0))) in mine and not pic_test(a)]:
             failures += page_mode_run(a, n, name, mode, want, report)
     for n in a.cpus:
         for name in [x for x in adv_setup(0) if (n, x, 1) in mine]:
