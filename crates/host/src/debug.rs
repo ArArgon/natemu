@@ -222,6 +222,10 @@ macro_rules! words {
             pub fn word(self) -> u64 {
                 match self { $($name::$v => $w),+ }
             }
+            /// The value whose word is `word` (`None`: no value has it).
+            pub fn from_word(word: u64) -> Option<Self> {
+                Self::ALL.iter().copied().find(|v| v.word() == word)
+            }
             /// Its spelling.
             pub fn name(self) -> &'static str {
                 match self { $($name::$v => $s),+ }
@@ -463,6 +467,11 @@ impl Pool {
 }
 
 impl Settings {
+    /// The defaults, shared (an [`crate::execution::Area`] made without a backing borrows them).
+    pub fn defaults() -> &'static Settings {
+        static DEFAULT: std::sync::LazyLock<Settings> = std::sync::LazyLock::new(Settings::default);
+        &DEFAULT
+    }
     /// The checks the old variables' parsers made that need no machine (the store's bounds depend on its layout: `prepare`
     /// checks them); each message names its key.
     pub fn validate(&self) -> std::result::Result<(), String> {
@@ -834,6 +843,117 @@ mod tests {
         assert_eq!(serde_json::from_str::<Settings>(&text).unwrap(), d);
         let d: Settings = serde_json::from_str(r#"{"memory":{"fault_around":32},"pcid":{"low_cr3":"always"}}"#).unwrap();
         assert_eq!((d.memory.fault_around, d.pcid.low_cr3), (FaultAround(32), LowCr3::Always));
+    }
+
+    /// The variables lay over the settings with their old rules, and their errors name them.
+    #[test]
+    fn legacy_env_overrides_as_before() {
+        let with = |vars: &[(&str, &str)]| {
+            let vars: Vec<(String, String)> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            Settings::default().with_vars(move |name| vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()))
+        };
+        // The process environment itself (nextest runs each test in its own process; set and removed at once).
+        {
+            static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _held = ENV.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: only this test sets the variable; no thread of it reads the environment meanwhile.
+            unsafe { std::env::set_var("NATEMU_PCID_SLOTS", "2") };
+            let slots = Settings::default().with_legacy_env().map(|d| d.pcid.slots);
+            unsafe { std::env::set_var("NATEMU_PCID_SLOTS", "bad") };
+            let bad = Settings::default().with_legacy_env();
+            unsafe { std::env::remove_var("NATEMU_PCID_SLOTS") };
+            assert_eq!(slots, Ok(2));
+            assert!(bad.unwrap_err().contains("NATEMU_PCID_SLOTS"));
+        }
+        assert_eq!(with(&[("NATEMU_PCID_SLOTS", "2")]).unwrap().pcid.slots, 2);
+        let e = with(&[("NATEMU_LOW_CR3", "bad")]).unwrap_err();
+        assert!(e.contains("NATEMU_LOW_CR3"), "{e}");
+        for (name, value) in [
+            ("NATEMU_PCID_SLOTS", "0"),
+            ("NATEMU_PCID_SLOTS", "9"),
+            ("NATEMU_PCID_CHECK", "yes"),
+            ("NATEMU_PCID_LIST_MAX", "0"),
+            ("NATEMU_PCID_LIST_MAX", "65"),
+            ("NATEMU_PCID_SUBPOOL", "1"),
+            ("NATEMU_GUARD_FAR_TEST", "2"),
+            ("NATEMU_CHECK_BLOCK_AT", "on"),
+            ("NATEMU_L1_ARENA_CAP", "x"),
+            ("NATEMU_WRITABLE_ON_READ", "1"),
+            ("NATEMU_RAM_IPA", "x"),
+            ("NATEMU_FAULT_AROUND", "7"),
+            ("NATEMU_INLINE_GATHER", "x"),
+            ("NATEMU_INLINE_STRING", "x"),
+            ("NATEMU_PIC", "x"),
+            ("NATEMU_PIC_TEST", "x"),
+            ("NATEMU_STOP_TEST", "x"),
+            ("NATEMU_REGION_CAP", "17"),
+            ("NATEMU_STORE_TEST", "2"),
+            ("NATEMU_STORE_TEST_WATCH", "1,2,3"),
+            ("NATEMU_STORE_CODE_LIMIT", "x"),
+            ("NATEMU_POOL_RING_KB", "x"),
+            ("NATEMU_FEXC_FEATURE_OFF", "nosuch"),
+        ] {
+            let e = with(&[(name, value)]).expect_err(name);
+            assert!(e.contains(name), "{name}={value}: {e}");
+        }
+        let d = with(&[
+            ("NATEMU_MISS_FAST", "off"),
+            ("NATEMU_GUARDS", "off"),
+            ("NATEMU_INTERPRETER", "off"),
+            ("NATEMU_POOL_LOOKUP", "0"),
+            ("NATEMU_LOW_CR3", "always"),
+            ("NATEMU_PCID_CHECK", "on"),
+            ("NATEMU_PCID_LIST_MAX", "4"),
+            ("NATEMU_PCID_SUBPOOL", &shadow::SUBPOOL_MIN.to_string()),
+            ("NATEMU_GUARD_FAR_TEST", "1"),
+            ("NATEMU_CHECK_BLOCK_AT", "1"),
+            ("NATEMU_CHECK_LINKS", ""),
+            ("NATEMU_FP_TRAP_COUNTS", "1"),
+            ("NATEMU_L1_ARENA_CAP", "3"),
+            ("NATEMU_WRITABLE_ON_READ", "off"),
+            ("NATEMU_RAM_IPA", "check"),
+            ("NATEMU_FAULT_AROUND", "off"),
+            ("NATEMU_INLINE_GATHER", "0"),
+            ("NATEMU_INLINE_STRING", "off"),
+            ("NATEMU_PIC", "user64"),
+            ("NATEMU_PIC_TEST", "forge"),
+            ("NATEMU_REGION_CAP", &cache::MIN_REGION_CAP.to_string()),
+            ("NATEMU_STORE_TEST", "1"),
+            ("NATEMU_STORE_TEST_WATCH", "0x10, 20"),
+            ("NATEMU_STORE_CODE_LIMIT", "4096"),
+            ("NATEMU_STORE_RECORD_LIMIT", "8192"),
+            ("NATEMU_STORE_L2_LIMIT", "3"),
+            ("NATEMU_STORE_L2_WINDOW", "4"),
+            ("NATEMU_STORE_REGION_CAP", "5"),
+            ("NATEMU_POOL_RING_KB", "64"),
+            ("NATEMU_POOL_INDEX_SLOTS", "8"),
+            ("NATEMU_FEXC_FEATURE_OFF", "afp"),
+            ("NATEMU_FEXC_RECORD", "/x/requests"),
+        ])
+        .unwrap();
+        let (t, p, st) = (&d.translation, &d.pcid, &d.store);
+        assert!(!t.fast_miss && !t.guards && !t.interpreter && !d.pool.lookup);
+        assert_eq!((p.low_cr3, p.check, p.list_max, p.subpool_pages), (LowCr3::Always, true, 4, shadow::SUBPOOL_MIN as u64));
+        assert!(t.guard_far_test && t.check_block_at && t.check_links && d.run.counters);
+        assert_eq!(t.l1_arena_cap, 3);
+        assert!(!d.memory.writable_on_read && !t.inline_gather && !t.inline_string);
+        assert_eq!((d.memory.ram_ipa, d.memory.fault_around), (RamIpa::Check, FaultAround(0)));
+        assert_eq!((t.pic, t.pic_test), (Some(Pic::User64), PicTest::Forge));
+        assert_eq!((st.region_bytes, st.trampoline_test), (cache::MIN_REGION_CAP, true));
+        assert_eq!(st.watch_words(), Ok([0x10, 0x20]));
+        assert_eq!(
+            (st.code_limit, st.record_limit, st.l2_limit, st.l2_window, st.region_chunks),
+            (Some(4096), Some(8192), Some(3), Some(4), Some(5))
+        );
+        assert_eq!((d.pool.ring_kib, d.pool.index_slots), (Some(64), Some(8)));
+        assert_eq!(t.hide_features, ["afp"]);
+        assert_eq!(t.record_requests.as_deref(), Some(std::path::Path::new("/x/requests")));
+        d.validate().unwrap();
+        // Anything but `off` keeps the on/off switches on; one of the two pool sizes alone is the production layout.
+        let d = with(&[("NATEMU_MISS_FAST", "on"), ("NATEMU_GUARDS", "1"), ("NATEMU_POOL_RING_KB", "64")]).unwrap();
+        assert!(d.translation.fast_miss && d.translation.guards && d.pool.ring_kib.is_none());
+        // A store test beside a stop test is refused, as before.
+        assert!(with(&[("NATEMU_STORE_TEST", "1"), ("NATEMU_STOP_TEST", "tail")]).is_err());
     }
 
     #[test]

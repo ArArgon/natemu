@@ -502,6 +502,7 @@ mod tests {
             ram,
             store,
             store_offset,
+            debug: crate::debug::Settings::defaults(),
         };
         let hdr_off = store_offset + store.lookup_at() as usize;
         let mut hdr: cache::store::Header = unsafe { std::mem::zeroed() };

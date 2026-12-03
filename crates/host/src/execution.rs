@@ -73,6 +73,8 @@ pub struct Backing {
     io_counts: io::WindowCounters,
     /// The template pool's writer, shared by the run's compilers ([`Compiler::pool`]); `None`: no pool in this backing.
     pub(crate) pool: Option<Arc<crate::publisher::Publisher>>,
+    /// The debug settings of the VM (`natemu::debug`), checked when it was prepared; each vCPU's [`Area`] reads them.
+    pub(crate) debug: Arc<crate::debug::Settings>,
 }
 fn mapped_regions(memory: &Memory) -> &cache::MappedRegions {
     let at = cache::GLOBAL_OFFSET + cache::MAPPED;
@@ -207,6 +209,7 @@ impl Backing {
             ram: self.readable,
             store: self.store,
             store_offset: self.store_offset,
+            debug: &self.debug,
         }
     }
     /// Advances the VM-wide flush barrier (`Header::request` then `Header::released`), resetting store allocation cursors,
@@ -605,8 +608,14 @@ pub struct Area<'a> {
     pub(crate) store: cache::store::Layout,
     /// Byte offset of the shared store inside `memory`.
     pub(crate) store_offset: usize,
+    /// The VM's debug settings ([`Backing::debug`]).
+    pub(crate) debug: &'a crate::debug::Settings,
 }
 impl<'a> Area<'a> {
+    /// The VM's debug settings.
+    pub fn debug(&self) -> &'a crate::debug::Settings {
+        self.debug
+    }
     pub fn memory(&self) -> &'a Memory {
         self.memory
     }
@@ -658,6 +667,7 @@ impl<'a> Area<'a> {
             ram: unsafe { GuestRam::new(0, memory.1 as u64, memory.0 as u64) },
             store: cache::store::Layout::new(1, 0),
             store_offset: 0,
+            debug: crate::debug::Settings::defaults(),
         }
     }
 }
@@ -926,6 +936,9 @@ fn prepare_at_alias_with_answer_mb(
     shared_code_mib: Option<usize>,
     answer_mb_bytes: Option<u64>,
 ) -> Result<Backing> {
+    // The debug settings: the old variables over the defaults (test-framework clean-up E2; E3 makes them a parameter).
+    let debug = Arc::new(crate::debug::Settings::default().with_legacy_env()?);
+    debug.validate()?;
     if !shadow::pool_pages_valid(shadow_pool_pages as u64) {
         return Err(shadow_pool_error(shadow_pool_pages));
     }
@@ -1149,6 +1162,7 @@ fn prepare_at_alias_with_answer_mb(
         io_epoch: Mutex::new(0),
         io_counts: io::WindowCounters::default(),
         pool,
+        debug,
     })
 }
 /// Whether this host reports Arm feature `name` (`sysctl hw.optional.arm.<name>` = 1; absent or unreadable: no). Only the
@@ -1526,8 +1540,8 @@ pub fn k1_stats(area: Area) -> K1 {
             );
         }
     }
-    // Hot/cold layout (NATEMU_CHECK_LINKS set): the cache self-check after the run, trampolines included, on stderr.
-    if std::env::var_os("NATEMU_CHECK_LINKS").is_some() {
+    // Hot/cold layout (`debug.translation.check_links`): the cache self-check after the run, trampolines included, on stderr.
+    if area.debug.translation.check_links {
         match check_links(area) {
             Ok((points, linked)) => eprintln!("natemu: vCPU {} check_links ok: {points} link points, {linked} linked", area.vcpu),
             Err(e) => eprintln!("natemu: vCPU {} check_links FAILED: {e}", area.vcpu),
@@ -6040,30 +6054,138 @@ pub struct Requests {
     pub interpreted: u64,
 }
 
-/// `NATEMU_REGION_CAP`: the code bytes placed in each region of the code area ([`cache::Control::region_cap`]), a test hook
-/// for K1's `regions` (a small program then places blocks in several regions). Unset: 0 (regions are filled whole);
-/// otherwise a multiple of 16 from [`cache::MIN_REGION_CAP`] up to a region's size.
-fn region_cap_from(var: Option<&str>) -> Result<u64> {
-    let Some(v) = var else { return Ok(0) };
-    match v.parse::<u64>() {
-        Ok(n) if (cache::MIN_REGION_CAP..=cache::REGION_BYTES).contains(&n) && n % 16 == 0 => Ok(n),
-        _ => Err(format!(
-            "NATEMU_REGION_CAP={v}: a multiple of 16 from {} to {}",
-            cache::MIN_REGION_CAP,
-            cache::REGION_BYTES
-        )),
+/// The resident's control words `run` writes from the debug settings ([`crate::debug::Settings`]): each is the value of the
+/// `cache::Control` field of the same name (`store_test_watch` written only when watches are set, `pool_on` only with a pool,
+/// `guard_stop` only in an `io-test-hooks` build).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ControlWords {
+    pub miss_fast_off: u64,
+    pub guards_off: u64,
+    pub low_cr3_off: u64,
+    pub pcid_slots: u64,
+    pub pcid_check: u64,
+    pub pcid_list_max: u64,
+    pub pcid_subpool: u64,
+    pub guard_far_test: u64,
+    pub interpreter_off: u64,
+    pub l1_arena_cap: u64,
+    pub writable_on_read_off: u64,
+    pub ram_ipa_mode: u64,
+    pub fault_around: u64,
+    pub pic: u64,
+    pub pic_test: u64,
+    pub stop_test: u64,
+    pub region_cap: u64,
+    pub store_test: u64,
+    pub check_block_at: u64,
+    pub store_test_watch: [u64; 2],
+    pub guard_stop: Option<[u64; 4]>,
+    pub pool_on: bool,
+}
+/// [`ControlWords`] of `d` (checked by [`crate::debug::Settings::validate`] when the backing was prepared: a value it refuses
+/// cannot reach here, and the hooks' unparsable values read as off); `driver_pic` is the code sharing the driver chose
+/// (`Compiler::pic`), which `debug.translation.pic` overrides.
+pub(crate) fn control_words(d: &crate::debug::Settings, driver_pic: u64) -> ControlWords {
+    let (t, p) = (&d.translation, &d.pcid);
+    ControlWords {
+        miss_fast_off: u64::from(!t.fast_miss),
+        guards_off: u64::from(!t.guards),
+        low_cr3_off: p.low_cr3.word(),
+        pcid_slots: p.slots,
+        pcid_check: u64::from(p.check),
+        pcid_list_max: p.list_max,
+        pcid_subpool: p.subpool_pages,
+        guard_far_test: u64::from(t.guard_far_test),
+        interpreter_off: u64::from(!t.interpreter),
+        l1_arena_cap: t.l1_arena_cap,
+        writable_on_read_off: u64::from(!d.memory.writable_on_read),
+        ram_ipa_mode: d.memory.ram_ipa.word(),
+        fault_around: d.memory.fault_around.word(),
+        pic: t.pic.map_or(driver_pic, crate::debug::Pic::word),
+        pic_test: t.pic_test.word(),
+        stop_test: t.stop_at.word(),
+        region_cap: d.store.region_bytes,
+        store_test: u64::from(d.store.trampoline_test),
+        check_block_at: u64::from(t.check_block_at),
+        store_test_watch: d.store.watch_words().unwrap_or([0; 2]),
+        guard_stop: t.guard_stop_words().ok().flatten(),
+        pool_on: d.pool.lookup,
     }
 }
-fn validate_store_test(val: Option<&str>, stop_test: u64) -> Result<u64> {
-    match val {
-        None | Some("0") => Ok(0),
-        Some("1") => {
-            if stop_test != 0 {
-                return Err("NATEMU_STORE_TEST=1 cannot be used together with NATEMU_STOP_TEST".into());
+
+#[cfg(test)]
+mod control_words_tests {
+    use super::*;
+    use crate::debug::{FaultAround, LowCr3, Pic, PicTest, RamIpa, Settings, StopAt};
+
+    /// What `run` wrote with no variable set.
+    #[test]
+    fn control_words_of_the_defaults_are_the_unset_environment() {
+        let w = control_words(&Settings::default(), cache::PIC_ALL);
+        assert_eq!(
+            w,
+            ControlWords {
+                miss_fast_off: 0,
+                guards_off: 0,
+                low_cr3_off: 0,
+                pcid_slots: cache::PCID_SLOTS_DEFAULT,
+                pcid_check: 0,
+                pcid_list_max: 0,
+                pcid_subpool: 0,
+                guard_far_test: 0,
+                interpreter_off: 0,
+                l1_arena_cap: 0,
+                writable_on_read_off: 0,
+                ram_ipa_mode: 0,
+                fault_around: natemu_abi::fault_around::DEFAULT_WINDOW,
+                pic: cache::PIC_ALL,
+                pic_test: 0,
+                stop_test: 0,
+                region_cap: 0,
+                store_test: 0,
+                check_block_at: 0,
+                store_test_watch: [0; 2],
+                guard_stop: None,
+                pool_on: true,
             }
-            Ok(1)
-        }
-        Some(v) => Err(format!("NATEMU_STORE_TEST={v}: 0 or 1")),
+        );
+        assert_eq!(control_words(&Settings::default(), cache::PIC_USER).pic, cache::PIC_USER);
+    }
+
+    #[test]
+    fn control_words_follow_each_key() {
+        let w = |f: &dyn Fn(&mut Settings)| {
+            let mut d = Settings::default();
+            f(&mut d);
+            control_words(&d, cache::PIC_USER)
+        };
+        assert_eq!(w(&|d| d.translation.fast_miss = false).miss_fast_off, 1);
+        assert_eq!(w(&|d| d.translation.guards = false).guards_off, 1);
+        assert_eq!(w(&|d| d.pcid.low_cr3 = LowCr3::Off).low_cr3_off, 1);
+        assert_eq!(w(&|d| d.pcid.low_cr3 = LowCr3::Always).low_cr3_off, 2);
+        assert_eq!(w(&|d| d.pcid.slots = 2).pcid_slots, 2);
+        assert_eq!(w(&|d| d.pcid.check = true).pcid_check, 1);
+        assert_eq!(w(&|d| d.pcid.list_max = 5).pcid_list_max, 5);
+        assert_eq!(w(&|d| d.pcid.subpool_pages = 100).pcid_subpool, 100);
+        assert_eq!(w(&|d| d.translation.guard_far_test = true).guard_far_test, 1);
+        assert_eq!(w(&|d| d.translation.interpreter = false).interpreter_off, 1);
+        assert_eq!(w(&|d| d.translation.l1_arena_cap = 7).l1_arena_cap, 7);
+        assert_eq!(w(&|d| d.memory.writable_on_read = false).writable_on_read_off, 1);
+        assert_eq!(w(&|d| d.memory.ram_ipa = RamIpa::Check).ram_ipa_mode, cache::RAM_IPA_CHECK);
+        assert_eq!(w(&|d| d.memory.ram_ipa = RamIpa::Off).ram_ipa_mode, cache::RAM_IPA_OFF);
+        assert_eq!(w(&|d| d.memory.fault_around = FaultAround(0)).fault_around, 0);
+        assert_eq!(w(&|d| d.memory.fault_around = FaultAround(64)).fault_around, 64);
+        assert_eq!(w(&|d| d.translation.pic = Some(Pic::User64)).pic, cache::PIC_USER64);
+        assert_eq!(w(&|d| d.translation.pic = Some(Pic::Off)).pic, cache::PIC_OFF);
+        assert_eq!(w(&|d| d.translation.pic_test = PicTest::ForgeHalf).pic_test, cache::PIC_TEST_FORGE_HALF);
+        assert_eq!(w(&|d| d.translation.stop_at = StopAt::RepSvc).stop_test, cache::STOP_TEST_REP_SVC);
+        assert_eq!(w(&|d| d.store.region_bytes = cache::MIN_REGION_CAP).region_cap, cache::MIN_REGION_CAP);
+        assert_eq!(w(&|d| d.store.trampoline_test = true).store_test, 1);
+        assert_eq!(w(&|d| d.translation.check_block_at = true).check_block_at, 1);
+        assert_eq!(w(&|d| d.store.trampoline_watch = vec!["0x10".into(), "20".into()]).store_test_watch, [0x10, 0x20]);
+        assert_eq!(w(&|d| d.store.trampoline_watch = vec!["abc".into()]).store_test_watch, [0xabc, 0]);
+        assert_eq!(w(&|d| d.translation.guard_stop = Some("1,2,3,4".into())).guard_stop, Some([1, 2, 3, 4]));
+        assert!(!w(&|d| d.pool.lookup = false).pool_on);
     }
 }
 
@@ -6173,24 +6295,14 @@ pub fn run(
         cache::REUSE_ON
     };
     let control = cache::LOOKUP_OFFSET + cache::CONTROL;
+    let at = |field: usize| control + field;
+    use std::mem::offset_of;
+    // The resident's control words from the debug settings ([`control_words`]; `natemu::debug`).
+    let d = area.debug;
+    let w = control_words(d, compiler.pic);
     #[cfg(feature = "io-test-hooks")]
-    if let Ok(spec) = std::env::var("NATEMU_GUARD_STOP_TEST") {
-        let fields = spec
-            .split(',')
-            .map(|v| u64::from_str_radix(v, 16))
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|err| format!("NATEMU_GUARD_STOP_TEST: {err}"))?;
-        let [owner, trigger, layout, word] = fields.as_slice() else {
-            return Err("NATEMU_GUARD_STOP_TEST needs four hexadecimal fields".into());
-        };
-        // (Layouts 1 and 2 checked the private placement order, gone with the private code rows: 3 and 4 remain.)
-        if !matches!(layout, 3 | 4) {
-            return Err(format!("NATEMU_GUARD_STOP_TEST: layout {layout:x}: 3 or 4"));
-        }
-        area.write_record(
-            control + std::mem::offset_of!(cache::Control, guard_stop_test),
-            [*owner, *trigger, *layout, *word],
-        );
+    if let Some(words) = w.guard_stop {
+        area.write_record(at(offset_of!(cache::Control, guard_stop_test)), words);
     }
     #[cfg(feature = "testing")]
     if let Ok(spec) = std::env::var("NATEMU_PAGE_GEN_SEED") {
@@ -6210,112 +6322,21 @@ pub fn run(
             area.memory.write_record(gens + 4 * page, gen_val);
         }
     }
-    area.write_record(control + std::mem::offset_of!(cache::Control, reuse), mode);
-    area.write_record(
-        control + std::mem::offset_of!(cache::Control, pages),
-        compiler.page_currency,
-    );
-    // A/B measurement only: NATEMU_MISS_FAST=off keeps the resident's fast miss path from being tried.
-    area.write_record(
-        control + std::mem::offset_of!(cache::Control, miss_fast_off),
-        u64::from(std::env::var("NATEMU_MISS_FAST").as_deref() == Ok("off")),
-    );
-    // Frame-keyed plan 8.2 (A/B and fallback): NATEMU_GUARDS=off places no guarded block (every link and L1 entry plain).
-    area.write_record(
-        control + std::mem::offset_of!(cache::Control, guards_off),
-        u64::from(std::env::var("NATEMU_GUARDS").as_deref() == Ok("off")),
-    );
-    // U6 (u6-locks; K1's cases): NATEMU_LOW_CR3=off keeps every user guarded block's L1 entry on its stub; =always
-    // enters the body at every such fill (unset: by the vCPU's CR3 load rate).
-    let low_cr3 = match std::env::var("NATEMU_LOW_CR3").as_deref() {
-        Ok("off") => 1u64,
-        Ok("always") => 2,
-        Ok("on") | Err(std::env::VarError::NotPresent) => 0,
-        Ok(other) => return Err(format!("NATEMU_LOW_CR3={other}: on, off or always")),
-        Err(e) => return Err(format!("NATEMU_LOW_CR3: {e}")),
-    };
-    area.write_record(control + std::mem::offset_of!(cache::Control, low_cr3_off), low_cr3);
-    // PCID stage 2: NATEMU_PCID_SLOTS=K gives each vCPU K shadow slots (1 to natemu_abi::shadow::SLOTS_MAX; 1: one, every
-    // CR3 load empties it); unset, cache::PCID_SLOTS_DEFAULT.
-    let slots = match std::env::var("NATEMU_PCID_SLOTS") {
-        Ok(v) => match v.parse::<u64>() {
-            Ok(k) if (1..=natemu_abi::shadow::SLOTS_MAX as u64).contains(&k) => k,
-            _ => return Err(format!("NATEMU_PCID_SLOTS={v}: 1 to {}", natemu_abi::shadow::SLOTS_MAX)),
-        },
-        Err(std::env::VarError::NotPresent) => cache::PCID_SLOTS_DEFAULT,
-        Err(e) => return Err(format!("NATEMU_PCID_SLOTS: {e}")),
-    };
-    area.write_record(control + std::mem::offset_of!(cache::Control, pcid_slots), slots);
-    // PCID check mode and small limits (tests only): NATEMU_PCID_CHECK=on compares every kept or restored slot with the
-    // guest's tables; NATEMU_PCID_LIST_MAX=N (1 to 64) shortens the kept half's list of non-global shadows;
-    // NATEMU_PCID_SUBPOOL=N (32 or more pages) shrinks each slot's sub-pool below the computed size.
-    let check = match std::env::var("NATEMU_PCID_CHECK").as_deref() {
-        Err(_) | Ok("off") => 0u64,
-        Ok("on") => 1,
-        Ok(v) => return Err(format!("NATEMU_PCID_CHECK={v}: on or off")),
-    };
-    area.write_record(control + std::mem::offset_of!(cache::Control, pcid_check), check);
-    let limit = |name: &str, range: std::ops::RangeInclusive<u64>| -> std::result::Result<u64, String> {
-        match std::env::var(name) {
-            Ok(v) => match v.parse::<u64>() {
-                Ok(n) if range.contains(&n) => Ok(n),
-                _ => Err(format!("{name}={v}: {} to {}", range.start(), range.end())),
-            },
-            Err(_) => Ok(0),
-        }
-    };
-    let list_max = limit("NATEMU_PCID_LIST_MAX", 1..=natemu_abi::shadow::LIST_MAX as u64)?;
-    area.write_record(control + std::mem::offset_of!(cache::Control, pcid_list_max), list_max);
-    let subpool = limit("NATEMU_PCID_SUBPOOL", natemu_abi::shadow::SUBPOOL_MIN as u64..=u64::from(u32::MAX))?;
-    area.write_record(control + std::mem::offset_of!(cache::Control, pcid_subpool), subpool);
-    // U6, test only (K1's `u4-guard-xkill-far*`): NATEMU_GUARD_FAR_TEST=1 takes every dead guard stub's successor as out
-    // of `b` reach, so the stub is made checked (`cache::Control::guard_far_test`).
-    let guard_far = match std::env::var("NATEMU_GUARD_FAR_TEST").as_deref() {
-        Ok("1") => 1u64,
-        Ok("0") | Ok("") | Err(std::env::VarError::NotPresent) => 0,
-        Ok(other) => return Err(format!("NATEMU_GUARD_FAR_TEST={other}: 0 or 1")),
-        Err(e) => return Err(format!("NATEMU_GUARD_FAR_TEST: {e}")),
-    };
-    area.write_record(control + std::mem::offset_of!(cache::Control, guard_far_test), guard_far);
-    // Tests only (M2 Part 2): NATEMU_INTERPRETER=off stops a vCPU at the boot-time interpreter's entry, as before it ran.
-    area.write_record(
-        control + std::mem::offset_of!(cache::Control, interpreter_off),
-        u64::from(std::env::var("NATEMU_INTERPRETER").as_deref() == Ok("off")),
-    );
-    // Tests only (U4, review S1's check): NATEMU_L1_ARENA_CAP=<items> lowers the L1 arena's capacity, so a few blocks
-    // fill it and its compaction fails.
-    let arena_cap = match std::env::var("NATEMU_L1_ARENA_CAP") {
-        Ok(v) => v.parse::<u64>().map_err(|e| format!("NATEMU_L1_ARENA_CAP={v}: {e}"))?,
-        Err(_) => 0,
-    };
-    area.write_record(control + std::mem::offset_of!(cache::Control, l1_arena_cap), arena_cap);
-    // Fault-around plan chunk 1 (A/B measurement): the flag's value, overridden by NATEMU_WRITABLE_ON_READ=on|off (every driver reads it).
-    let writable = match std::env::var("NATEMU_WRITABLE_ON_READ") {
-        Ok(v) => parse_writable_on_read(&v)?,
-        Err(_) => compiler.writable_on_read,
-    };
-    area.write_record(
-        control + std::mem::offset_of!(cache::Control, writable_on_read_off),
-        u64::from(!writable),
-    );
-    // Shadow-cost fix, tests only: NATEMU_RAM_IPA=on (the default) | off (every guest-RAM page's IPA through AT) | check
-    // (the arithmetic IPA checked against AT at every use; a mismatch stops `ram_ipa`). Every driver reads it.
-    let ram_ipa_mode = match std::env::var("NATEMU_RAM_IPA").as_deref() {
-        Err(_) | Ok("on") => 0,
-        Ok("off") => cache::RAM_IPA_OFF,
-        Ok("check") => cache::RAM_IPA_CHECK,
-        Ok(v) => return Err(format!("NATEMU_RAM_IPA={v}: on, off or check")),
-    };
-    area.write_record(control + std::mem::offset_of!(cache::Control, ram_ipa_mode), ram_ipa_mode);
-    // Fault-around plan chunk 2 (A/B measurement): the window, overridden by NATEMU_FAULT_AROUND=off|8|16|32|64|512.
-    let fault_around = match std::env::var("NATEMU_FAULT_AROUND") {
-        Ok(v) => parse_fault_around(&v)?,
-        Err(_) => compiler.fault_around,
-    };
-    area.write_record(
-        control + std::mem::offset_of!(cache::Control, fault_around),
-        fault_around,
-    );
+    area.write_record(at(offset_of!(cache::Control, reuse)), mode);
+    area.write_record(at(offset_of!(cache::Control, pages)), compiler.page_currency);
+    area.write_record(at(offset_of!(cache::Control, miss_fast_off)), w.miss_fast_off);
+    area.write_record(at(offset_of!(cache::Control, guards_off)), w.guards_off);
+    area.write_record(at(offset_of!(cache::Control, low_cr3_off)), w.low_cr3_off);
+    area.write_record(at(offset_of!(cache::Control, pcid_slots)), w.pcid_slots);
+    area.write_record(at(offset_of!(cache::Control, pcid_check)), w.pcid_check);
+    area.write_record(at(offset_of!(cache::Control, pcid_list_max)), w.pcid_list_max);
+    area.write_record(at(offset_of!(cache::Control, pcid_subpool)), w.pcid_subpool);
+    area.write_record(at(offset_of!(cache::Control, guard_far_test)), w.guard_far_test);
+    area.write_record(at(offset_of!(cache::Control, interpreter_off)), w.interpreter_off);
+    area.write_record(at(offset_of!(cache::Control, l1_arena_cap)), w.l1_arena_cap);
+    area.write_record(at(offset_of!(cache::Control, writable_on_read_off)), w.writable_on_read_off);
+    area.write_record(at(offset_of!(cache::Control, ram_ipa_mode)), w.ram_ipa_mode);
+    area.write_record(at(offset_of!(cache::Control, fault_around)), w.fault_around);
     // Gather plan: `inline_gather`, overridden by NATEMU_INLINE_GATHER=on|off (every driver reads it; the CLI's `[debug]
     // inline_gather`).
     if let Ok(v) = std::env::var("NATEMU_INLINE_GATHER") {
@@ -6324,115 +6345,36 @@ pub fn run(
     if let Ok(v) = std::env::var("NATEMU_INLINE_STRING") {
         compiler.inline_string = parse_inline_string(&v)?;
     }
-    let pic = match std::env::var("NATEMU_PIC").as_deref() {
-        Ok("off") => cache::PIC_OFF,
-        Ok("user") => cache::PIC_USER,
-        Ok("all") => cache::PIC_ALL,
-        Ok("user64") => cache::PIC_USER64,
-        Ok(other) => return Err(format!("NATEMU_PIC={other}: off, user, user64 or all")),
-        Err(_) => compiler.pic,
-    };
-    area.write_record(control + std::mem::offset_of!(cache::Control, pic), pic);
-    // PIC study stage 2 tests (`cache::Control::pic_test`).
-    let test = match std::env::var("NATEMU_PIC_TEST").as_deref() {
-        Err(_) | Ok("") => 0,
-        Ok("and") => cache::PIC_TEST_AND,
-        Ok("str") => cache::PIC_TEST_STR,
-        Ok("body") => cache::PIC_TEST_BODY,
-        Ok("svc") => cache::PIC_TEST_SVC,
-        Ok("forge") => cache::PIC_TEST_FORGE,
-        Ok("forge-noncanonical") => cache::PIC_TEST_FORGE_NONCANONICAL,
-        Ok("forge-half") => cache::PIC_TEST_FORGE_HALF,
-        Ok(other) => {
-            return Err(format!(
-                "NATEMU_PIC_TEST={other}: and, str, body, svc, forge, forge-noncanonical or forge-half"
-            ));
-        }
-    };
-    area.write_record(
-        control + std::mem::offset_of!(cache::Control, pic_test),
-        test,
-    );
-    // Shared-code plan chunk 3, the stop tests (`cache::Control::stop_test`).
-    let stop_test = match std::env::var("NATEMU_STOP_TEST").as_deref() {
-        Err(_) | Ok("") => 0,
-        Ok("tail") => cache::STOP_TEST_TAIL,
-        Ok("step") => cache::STOP_TEST_STEP,
-        Ok("x87") => cache::STOP_TEST_X87,
-        Ok("flush") => cache::STOP_TEST_FLUSH,
-        Ok("rep-entry") => cache::STOP_TEST_REP_ENTRY,
-        Ok("rep-move") => cache::STOP_TEST_REP_MOVE,
-        Ok("rep-svc") => cache::STOP_TEST_REP_SVC,
-        Ok("fp-step") => cache::STOP_TEST_FP,
-        Ok("spurious") => cache::STOP_TEST_SPURIOUS,
-        Ok("tail-x87") => cache::STOP_TEST_TAIL_X87,
-        Ok(other) => return Err(format!("NATEMU_STOP_TEST={other}: tail, step, x87, flush, rep-entry, rep-move, rep-svc, fp-step, spurious or tail-x87")),
-    };
-    area.write_record(control + std::mem::offset_of!(cache::Control, stop_test), stop_test);
-    area.write_record(
-        control + std::mem::offset_of!(cache::Control, reuse_fences),
-        fences,
-    );
-    // K1 `regions`: each region of the code area takes only so much code (`NATEMU_REGION_CAP`; unset: all of it).
-    let var = match std::env::var("NATEMU_REGION_CAP") {
-        Ok(v) => Some(v),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(e) => return Err(format!("NATEMU_REGION_CAP: {e}")),
-    };
-    let cap = region_cap_from(var.as_deref())?;
-    if let Some(v) = &var {
+    area.write_record(at(offset_of!(cache::Control, pic)), w.pic);
+    area.write_record(at(offset_of!(cache::Control, pic_test)), w.pic_test);
+    area.write_record(at(offset_of!(cache::Control, stop_test)), w.stop_test);
+    area.write_record(at(offset_of!(cache::Control, reuse_fences)), fences);
+    // K1 `regions`: each region of the code area takes only so much code (`debug.store.region_bytes`; 0: all of it).
+    if w.region_cap != 0 {
         static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| eprintln!("natemu: NATEMU_REGION_CAP={v}: code placed per region reduced (test hook)"));
+        SAID.call_once(|| eprintln!("natemu: debug.store.region_bytes = {}: code placed per region reduced (test hook)", w.region_cap));
     }
-    area.write_record(control + std::mem::offset_of!(cache::Control, region_cap), cap);
-    // K1 `store`: the store's test hook (`NATEMU_STORE_TEST=1`; unset or 0: off), `Control::store_test`.
-    let test = match std::env::var("NATEMU_STORE_TEST") {
-        Ok(v) => validate_store_test(Some(v.as_str()), stop_test)?,
-        Err(std::env::VarError::NotPresent) => 0,
-        Err(e) => return Err(format!("NATEMU_STORE_TEST: {e}")),
-    };
-    if test == 1 {
+    area.write_record(at(offset_of!(cache::Control, region_cap)), w.region_cap);
+    // K1 `store`: the store's test hook (`debug.store.trampoline_test`), `Control::store_test`.
+    if w.store_test == 1 {
         static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| eprintln!("natemu: NATEMU_STORE_TEST=1: block entries go through the store's trampoline (test hook)"));
+        SAID.call_once(|| eprintln!("natemu: debug.store.trampoline_test: block entries go through the store's trampoline (test hook)"));
     }
-    area.write_record(control + std::mem::offset_of!(cache::Control, store_test), test);
-    let check_block_at = match std::env::var("NATEMU_CHECK_BLOCK_AT").as_deref() {
-        Ok("1") => 1u64,
-        Ok("0") | Ok("") | Err(std::env::VarError::NotPresent) => 0u64,
-        Ok(other) => return Err(format!("NATEMU_CHECK_BLOCK_AT={other}: 0 or 1")),
-        Err(e) => return Err(format!("NATEMU_CHECK_BLOCK_AT: {e}")),
-    };
-    area.write_record(
-        control + std::mem::offset_of!(cache::Control, check_block_at),
-        check_block_at,
-    );
-    if let Ok(spec) = std::env::var("NATEMU_STORE_TEST_WATCH") && !spec.trim().is_empty() {
-        let mut watch = [0u64; 2];
-        let parts: Vec<&str> = spec.split(',').map(str::trim).collect();
-        if parts.len() > 2 {
-            return Err("NATEMU_STORE_TEST_WATCH accepts at most two hex RIPs".into());
-        }
-        for (i, part) in parts.into_iter().enumerate() {
-            let hex = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")).unwrap_or(part);
-            watch[i] = u64::from_str_radix(hex, 16)
-                .map_err(|err| format!("NATEMU_STORE_TEST_WATCH: {err}"))?;
-        }
-        area.write_record(control + std::mem::offset_of!(cache::Control, store_test_watch), watch);
+    area.write_record(at(offset_of!(cache::Control, store_test)), w.store_test);
+    area.write_record(at(offset_of!(cache::Control, check_block_at)), w.check_block_at);
+    if !d.store.trampoline_watch.is_empty() {
+        area.write_record(at(offset_of!(cache::Control, store_test_watch)), w.store_test_watch);
     }
     // The template pool (chunk 3): the resident looks in it (mapped read-only at `cache::POOL_VA` by `prepare_with_pool`) unless
-    // `NATEMU_POOL_LOOKUP=off` (publication without lookup, the A/B of the pool's cost).
+    // `debug.pool.lookup` is off (publication without lookup, the A/B of the pool's cost).
     if let Some(pool) = &compiler.pool {
         let layout = pool.layout();
-        let on = !matches!(
-            std::env::var("NATEMU_POOL_LOOKUP").as_deref(),
-            Ok("off" | "0")
+        area.write_record(
+            at(offset_of!(cache::Control, pool)),
+            if w.pool_on { cache::POOL_ON } else { cache::POOL_OFF },
         );
         area.write_record(
-            control + std::mem::offset_of!(cache::Control, pool),
-            if on { cache::POOL_ON } else { cache::POOL_OFF },
-        );
-        area.write_record(
-            control + std::mem::offset_of!(cache::Control, pool_layout),
+            at(offset_of!(cache::Control, pool_layout)),
             [
                 layout.index_slots as u64,
                 layout.ring_bytes as u64,
@@ -7257,6 +7199,7 @@ mod tests {
             ram,
             store: cache::store::Layout::new(1, 0),
             store_offset: 0,
+            debug: crate::debug::Settings::defaults(),
         };
         let offset = cache::LOOKUP_OFFSET + cache::CONTROL;
         let mut c: cache::Control = area.read_record(offset);
@@ -7316,6 +7259,7 @@ mod tests {
             ram,
             store: cache::store::Layout::new(1, 0),
             store_offset: 0,
+            debug: crate::debug::Settings::defaults(),
         };
         let empty: serde_json::Value = serde_json::from_str(&old_k1_stats(area)).unwrap();
         let mut now = serde_json::to_value(k1_stats(area)).unwrap();
@@ -7419,6 +7363,7 @@ mod tests {
             ram,
             store: cache::store::Layout::new(1, 0),
             store_offset: 0,
+            debug: crate::debug::Settings::defaults(),
         };
         let offset = cache::LOOKUP_OFFSET + cache::CONTROL;
         let v = serde_json::to_value(k1_stats(area)).unwrap();
@@ -7464,6 +7409,7 @@ mod tests {
             ram,
             store: cache::store::Layout::new(1, 0),
             store_offset: 0,
+            debug: crate::debug::Settings::defaults(),
         };
         assert!(
             serde_json::to_value(k1_stats(area)).unwrap().get("page_study").is_none(),
@@ -7603,6 +7549,7 @@ mod tests {
             ram,
             store: cache::store::Layout::new(1, 0),
             store_offset: 0,
+            debug: crate::debug::Settings::defaults(),
         };
         let zero_json = serde_json::to_value(k1_stats(area)).unwrap();
         assert!(zero_json["systems"].get("dropped").is_none());
@@ -8225,11 +8172,22 @@ mod tests {
 
     #[test]
     fn store_test_rejects_stop_test() {
-        let err = validate_store_test(Some("1"), cache::STOP_TEST_TAIL).err().unwrap();
+        let with = |store: Option<&str>, stop: Option<&str>| {
+            let (store, stop) = (store.map(String::from), stop.map(String::from));
+            crate::debug::Settings::default().with_vars(move |name| match name {
+                "NATEMU_STORE_TEST" => store.clone(),
+                "NATEMU_STOP_TEST" => stop.clone(),
+                _ => None,
+            })
+        };
+        let err = with(Some("1"), Some("tail")).err().unwrap();
         assert!(err.contains("NATEMU_STOP_TEST"), "{err}");
-        assert_eq!(validate_store_test(Some("1"), 0).unwrap(), 1);
-        assert_eq!(validate_store_test(Some("0"), cache::STOP_TEST_TAIL).unwrap(), 0);
-        assert_eq!(validate_store_test(None, cache::STOP_TEST_TAIL).unwrap(), 0);
+        assert_eq!(control_words(&with(Some("1"), None).unwrap(), 0).store_test, 1);
+        assert_eq!(control_words(&with(Some("0"), Some("tail")).unwrap(), 0).store_test, 0);
+        assert_eq!(control_words(&with(None, Some("tail")).unwrap(), 0).store_test, 0);
+        let mut d = crate::debug::Settings::default();
+        (d.store.trampoline_test, d.translation.stop_at) = (true, crate::debug::StopAt::Tail);
+        assert!(d.validate().unwrap_err().contains("debug.translation.stop_at"));
     }
 
     #[test]
@@ -12378,6 +12336,12 @@ mod tests {
         }
         std::fs::remove_file(&path).unwrap();
         // The test hook: a multiple of 16 that holds whatever is placed at once.
+        let region_cap_from = |v: Option<&str>| {
+            let v = v.map(String::from);
+            crate::debug::Settings::default()
+                .with_vars(move |name| if name == "NATEMU_REGION_CAP" { v.clone() } else { None })
+                .map(|d| control_words(&d, 0).region_cap)
+        };
         assert_eq!(region_cap_from(None), Ok(0));
         assert_eq!(region_cap_from(Some("262144")), Ok(262144));
         assert_eq!(region_cap_from(Some(&cache::REGION_BYTES.to_string())), Ok(cache::REGION_BYTES));
@@ -12890,6 +12854,7 @@ mod tests {
             ram: unsafe { GuestRam::new(0, 0, memory.0 as u64) },
             store: cache::store::Layout::new(1, 0),
             store_offset: 0,
+            debug: crate::debug::Settings::defaults(),
         };
         let fetched = cache::LOOKUP_OFFSET + cache::CONTROL + std::mem::offset_of!(cache::Control, fetched);
         let dirty = u64::from(cache::LEAF_DIRTY);
@@ -12929,6 +12894,7 @@ mod tests {
             ram,
             store: cache::store::Layout::new(1, 0),
             store_offset: 0,
+            debug: crate::debug::Settings::defaults(),
         };
         let fetched = cache::LOOKUP_OFFSET + cache::CONTROL + std::mem::offset_of!(cache::Control, fetched);
         let (old, new) = ([0x48, 0x01, 0xd8, 0xc3], [0x48, 0x29, 0xd8, 0xc3]); // add rax, rbx; ret / sub rax, rbx; ret
@@ -12986,6 +12952,7 @@ mod tests {
             ram,
             store: cache::store::Layout::new(1, 0),
             store_offset: 0,
+            debug: crate::debug::Settings::defaults(),
         };
         let mut code = vec![0x48, 0x01, 0xd8, 0xc3];
         code.resize(64, 0x90);
@@ -13527,6 +13494,7 @@ mod tests {
             ram,
             store: cache::store::Layout::new(1, 0),
             store_offset: 0,
+            debug: crate::debug::Settings::defaults(),
         };
         let mut s = State::new(
             0,
@@ -13968,6 +13936,7 @@ mod tests {
             ram: gram_1,
             store: store_1,
             store_offset: store_off_1,
+            debug: crate::debug::Settings::defaults(),
         };
         let mut hdr_1: cache::store::Header = unsafe { std::mem::zeroed() };
         (hdr_1.regions, hdr_1.guest_pages, hdr_1.epoch, hdr_1.code_limit, hdr_1.record_limit) =
@@ -14037,7 +14006,7 @@ mod tests {
             let store_off = exec::BACKING_BYTES;
             let mem = Memory::with_size(store_off + store.backing_bytes() as usize + ram).unwrap();
             let gram = unsafe { GuestRam::new(0, ram as u64, mem.0 as u64 + store_off as u64 + store.backing_bytes() as u64) };
-            let area = Area { memory: &mem, vcpu: 0, vcpus: 1, epoch: 0, base: 0, ram: gram, store, store_offset: store_off };
+            let area = Area { memory: &mem, vcpu: 0, vcpus: 1, epoch: 0, base: 0, ram: gram, store, store_offset: store_off, debug: crate::debug::Settings::defaults() };
             let hdr_off = store_off + store.lookup_at() as usize;
             let mut hdr: cache::store::Header = unsafe { std::mem::zeroed() };
             (hdr.regions, hdr.guest_pages, hdr.epoch, hdr.code_limit, hdr.record_limit) =
