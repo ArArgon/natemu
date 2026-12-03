@@ -109,7 +109,7 @@ against QEMU 7.2 and `run_i5a_faults.py`, `run_i5a_de.py`, `run_i5b.py`, `run_i6
 Source state: working tree at commit `5683d76`. The starting point is the accepted
 [I4-V contract-to-test matrix](../research/reviews/INV-03-01-i4v-coverage.md).
 Every runner, checker and model under `tools/` was read, plus
-[the ARM64 execution ABI](../research/specs/arm64-execution-abi.md). File names
+[the ARM64 execution ABI](../design/arm64-execution-abi.md). File names
 below are relative to `tools/` unless a path is given. A `file:line` names the key
 assertion(s). The suspected wrong expectations in section 3 were re-read in the
 source. Other line numbers can drift with edits, so the per-family inventory must

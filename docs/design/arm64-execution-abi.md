@@ -1,12 +1,23 @@
 # ARM64 execution ABI — provisional draft 0
 
+**Status (December 2, 2026): historical design; the code is the contract.** This September draft shaped what was built,
+but natemu departed from it in places: generated code runs at EL0, not EL1t (the hardware keeps it out of the resident's
+pages, and it enters the resident only by `svc`, `brk`, aborts and the doorbell IRQ); there is no per-object entry map or
+stack header (fexc's FEX frame with x28 as the guest-state base, x25 the saved NZCV); objects are fexc's `natemu-fexc-v2`
+code objects, not exact-byte fixtures. What `crates/abi` implements of it: the x86 state bank, the host-resident exchange
+records and the private layout (`crates/abi/src/execution.rs`), the code-object format (`crates/abi/src/code_object.rs`),
+and, with `crates/runtime/src/gates.S` and admission (`crates/host/src/admission/structure.rs`), the rules of sections 2-5
+on what admitted code may touch, how it is entered and how faults and stops recover the guest state. Sections 6-9
+(coordination, the experiment and its oracle, capacity) are superseded by the built system: see
+[translation.md](translation.md). Read the rest as the reasoning behind those rules, not as their current form.
+
 This is the proposed contract between natemu's host translator and its resident
 ARM64 runtime. It includes the experiment needed to test that contract. It is
 self-contained for design review; source records at the end explain provenance.
 The normative rules below are **proposed design choices (Inferred)**, not observed
 runtime conformance. Generator selection remains deferred.
 
-Owner: [INV-03-01](../investigations/INV-03-01.md). Status: independently reviewed
+Owner: [INV-03-01](../research/investigations/INV-03-01.md). Status: independently reviewed
 and accepted for owner delivery as a provisional design/method proposal on
 September 28, 2026; the subsequent paging amendment also passed focused review.
 I1–I3 now implement finite Rust/assembly entry/capture, admission, actual FEX
@@ -17,19 +28,19 @@ completion review is recorded in INV-03-01. These use one resident coordinator
 with ordered ticket handoff, real FEX execution between at most eight protected
 heads, all-participant invalidation acknowledgements and guarded retained-code
 reuse. Event input is an identified level-request fixture, not native IRQ or full
-APIC/IDT delivery. The [I4 setup/profile](../../implementation.md#i4-concurrent-composition)
+APIC/IDT delivery. The [I4 setup/profile](../implementation.md#i4-concurrent-composition)
 records capacity and unsupported behavior. Exploratory development results are
 recorded in INV-03-01. I4-V extends those profiles with reviewed kernel-address
 load/stack, concurrent aliases, protected32 address formation and mode/control
 transactions; its
-[current coverage and next slices](../investigations/INV-03-01.md#i4-v-active-development--first-v1-slice-october-25-2026)
+[current coverage and next slices](../research/investigations/INV-03-01.md#i4-v-active-development--first-v1-slice-october-25-2026)
 remain distinct from the original experiment matrix below. The full
 ABI below remains provisional and unimplemented outside that scope. The original
 review accepts a concrete experimental design, not full runtime conformance.
 
 **Current implementation direction, October25:** develop this provisional ABI,
 the Rust runtime and host-side FEX adapter together using the
-[implementation plan](../../implementation.md). Generated ARM64 fragments, not
+[implementation plan](../implementation.md). Generated ARM64 fragments, not
 FEX itself, execute inside the VM. Connect actual translation requests early;
 manual fixture maps are only bootstrap evidence. All shared state and coordination
 are designed for configured N vCPUs. Use two for bring-up, then three/four for
@@ -848,17 +859,17 @@ product. Plan subsequent executable slices under the current build-first workflo
 The draft reuses these scoped architectural contracts and identifies its new
 choices above; it introduces no new observation:
 
-- [INV-03-01 claims 14, 15 and 19](../investigations/INV-03-01.md): immutable
+- [INV-03-01 claims 14, 15 and 19](../research/investigations/INV-03-01.md): immutable
   objects, guarded EL1 authority, owner-thread/register transport, queued drain,
   admitted-route completion, cold dispatch and eight-head fairness.
-- [INV-03-02 claims 36–37 and 56–59](../investigations/INV-03-02.md): current
+- [INV-03-02 claims 36–37 and 56–59](../research/investigations/INV-03-02.md): current
   recovery roots, helper outcomes, candidate-specific state/status constructions
   and bounded producer frames. Their acceptance does not prove this ABI's fit.
-- [INV-03-04 current contracts](../investigations/INV-03-04.md): memory and
+- [INV-03-04 current contracts](../research/investigations/INV-03-04.md): memory and
   all-writer ordering, admitted routes, publication and retained references.
-- [FEX fixture bindings](../../../experiments/track03/codegen-comparison/README.md),
-  [comparison bindings](../../../experiments/track03/codegen-comparison/consolidated-bindings.md)
-  and [checkpoint limitations](../../../experiments/track03/codegen-checkpoint/README.md):
+- [FEX fixture bindings](../../experiments/track03/codegen-comparison/README.md),
+  [comparison bindings](../../experiments/track03/codegen-comparison/consolidated-bindings.md)
+  and [checkpoint limitations](../../experiments/track03/codegen-checkpoint/README.md):
   finite producer/register evidence and the distinction between a root-map
   proposal and an actual validated exporter.
 - [Arm AAPCS64, 2025Q4, section 6.1](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst):
@@ -873,6 +884,6 @@ choices above; it introduces no new observation:
   state-ownership requirements come from the accepted natemu contract.
 
 Independent draft review and any correction are recorded in the existing
-[INV-03-01 findings thread](../reviews/INV-03-01-findings.md). That review assesses
+[INV-03-01 findings thread](../research/reviews/INV-03-01-findings.md). That review assesses
 the proposed contract, method, decision relevance and budget. Review of actual
 experimental code/controls and observed findings remains future work.

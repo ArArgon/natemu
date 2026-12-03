@@ -94,7 +94,7 @@ independently accepted on `codex/slirp-usability`: TCP works with loopback off;
 UDP requires explicit `--net-host-loopback`. Twelve primary and six independent
 replay VMs pass on MMIO/PCI at two vCPUs; the plan records limits and evidence.
 
-The [ABI coverage matrix](research/specs/arm64-execution-abi.md#7-experiment-and-independent-oracle)
+The [ABI coverage matrix](design/arm64-execution-abi.md#7-experiment-and-independent-oracle)
 is the minimum retained behavior target, reached incrementally. New producer and
 N-vCPU cases extend it. Passing some cells reports partial coverage, not milestone
 completion or universal ABI compatibility. The ABI representation may change
@@ -125,7 +125,7 @@ does not grant supervisor access; kernel code can use low addresses too. Paging
 off bypasses the guest x86 page-table walk, while the native ARM MMU and guest
 physical ownership checks remain active. Follow the existing
 [mode/permission contract](research/investigations/INV-03-04.md#mode-permission-and-cache-publication-composition)
-and [ABI paging interface](research/specs/arm64-execution-abi.md#paging-interface).
+and [ABI paging interface](design/arm64-execution-abi.md#paging-interface).
 
 | Slice | Executable behavior and decisive checks | Concurrent extension |
 | --- | --- | --- |
