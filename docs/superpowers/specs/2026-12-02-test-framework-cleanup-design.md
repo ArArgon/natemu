@@ -26,7 +26,7 @@ So the clean-up is about launch description and shared code, not about replacing
 
 ## Goals
 
-- **A natemu launch in a test is a TOML launch file** (natemu's own format, `docs/configuration.md`) started with
+- **A natemu launch in a test is a TOML launch file** (natemu's own format, `docs/guide/configuration.md`) started with
   `natemu --config FILE`. Command-line flags are discouraged: no new script builds them, and existing ones move off them.
 - A case's fixed launch settings are declared in its `family.toml` entry, where the case is declared.
 - **natemu reads no environment variables** (owner, December 2: "get rid of them and put those knobs to debug params";
@@ -75,19 +75,18 @@ experiment leftovers such as `NATEMU_REPLAY*`), and `natemu-host` takes its RAM,
   log). A test hook sits in the group of what it disturbs, named for what it does (`debug.translation.stop_at`, not
   `STOP_TEST`). The existing flat `[debug]` keys (`pool`, `check_reuse`, `page_currency`, `writable_on_read`,
   `perf_log`, `inspect`, `watchdog`) move into their groups too, so there is one scheme. Each key is documented in
-  `docs/configuration.md` with what it does and its default; a one-off change goes through
+  `docs/guide/configuration.md` with what it does and its default; a one-off change goes through
   `--set debug.GROUP.KEY=VALUE`. The exact names and groups are fixed in the plan, with the old variable or key next to
   each.
 - The launch file is read once into one settings structure that is passed to the code that needs it; no `env::var`
   remains for settings in `crates/`.
 - Knobs no test, benchmark or documented procedure uses (the experiment leftovers) are deleted, not ported.
-- Debug settings are hidden from users (owner, December 2): `natemu --help` and `docs/configuration.md` (which moves to
-  `docs/guide/` with the docs clean-up) show only user settings, plus one line saying where the debug settings are.
+- Debug settings are hidden from users (owner, December 2): `natemu --help` and `docs/guide/configuration.md` show only user settings, plus one line saying where the debug settings are.
   The debug-only flags (`--page-currency`, `--writable-on-read`, `--fault-around`, `--pool`, `--check-reuse` and the
   like) are removed; those settings are reached through the file or `--set`. Each debug key is declared once in code
-  (name, type, default, one-line description); the parser, `natemu --help-debug` (which prints the table) and the
-  developers' page `docs/dev/debug-settings.md` all come from that declaration, and a test fails when the page and the
-  declaration differ.
+  (name, type, default, one-line description); the parser and `natemu --help-debug` (which prints the table, the only
+  listing) come from that declaration; `docs/guide/configuration.md` says in one line to run it. *(Amended December 2,
+  owner: keep the repo lean: no generated page.)*
 - `natemu --help` groups its flags under headings by class (Machine, Boot, Disks and devices, Network, Display and
   console, Engine, Control); `--help-debug` groups the debug keys by their `debug.*` group. How far this goes is what clap offers (`help_heading`, `next_help_heading`, `hide`), not custom help code. *(owner, December 2: "let's see what clap can do")*
 - natemu supports no environment variables for settings at all, users included (owner, December 2: "drop env var
@@ -95,8 +94,9 @@ experiment leftovers such as `NATEMU_REPLAY*`), and `natemu-host` takes its RAM,
   its launch file and command line, which is what a log or a bug report records; nothing invisible leaks in from a shell
   or from a parent process (today the framework and scripts pass `NATEMU_*` variables down to children). So a removed
   variable is never ignored silently, natemu refuses to start when one of the removed names is set and says which key
-  replaced it; names it never read (the framework's own) are left alone.
-- The configuration layer "deprecated environment variables" is removed; `docs/configuration.md` and the README say so.
+  replaced it; names it never read (the framework's own) are left alone. *The refusal is transitional (amended December 2, owner: keep the repo lean): its table of removed names
+  lives only in Rust, and it is deleted at the start of milestone M4; one milestone of loud failures is enough.*
+- The configuration layer "deprecated environment variables" is removed; `docs/guide/configuration.md` and the README say so.
 - `natemu-host` takes `--config FILE` (and `--set`) with the same format; its subcommands' remaining flags are what the
   subcommand itself needs (the program description, the dump path), not machine settings.
 - Not settings and so not moved: `NATEMU_DEVICE_MEMORY_CHILD`, which natemu sets for a child process it starts itself.
@@ -152,7 +152,7 @@ The one place that starts the `natemu` command for a test:
 - A layout check (`testkit/tests/test_layout.py`) fails when a script under `tests/` or `tools/` starts the `natemu`
   command with any flag but `--config` and `--set`, outside the launch module. Scripts not yet migrated are listed in
   the check's allowance; the list may only shrink, and the work ends with it empty.
-- `docs/testing.md` and `tests/README.md` say how a case declares its launch and how a script starts natemu.
+- `docs/dev/testing.md` and `tests/README.md` say how a case declares its launch and how a script starts natemu.
 
 ### Dead files
 
@@ -161,17 +161,25 @@ deleted when nothing uses them.
 
 ## Order
 
-1. natemu without environment variables (Rust, `docs/configuration.md`), launch files in the framework,
-   the launch module, the layout check with its allowance, and the docs; the scripts that set a removed variable move
-   in the same landing. Gate before it lands.
-2. Migrate the scripts that start the `natemu` command, family by family, emptying the allowance; the four disk and
-   network runners and the boot-timing benchmarks first, since they also lose the most copied code.
-3. `results`, then `program_harness`, `control_client`, `guest_userland`, each with its callers moved in the same change.
-4. Dead files.
+*Amended December 2 by the design's author, under the owner's "best practice" direction: expand, migrate, contract on
+the work branch, one gate before it lands on `main`. Reason: every commit is green on its own narrow runs, so history
+stays bisectable, there is no red stretch, and `main` never carries two launch styles.*
 
-Each family's migration is one commit and runs that family's cases (`tools/natemu-test run`); a check added or changed is
-shown to fail when it should. Step 1 changes natemu and needs the gate; the later steps change only tests and the framework,
-so per `docs/testing.md` they need those re-runs, not the gate.
+1. **Expand** (natemu, additive): the settings structure, the `natemu-launch` crate (it replaces `crates/cli/src/config*.rs`;
+   no other new crate) with the grouped `[debug.*]` keys,
+   `--help-debug`, `natemu --help` headings, and `natemu-host --config`/`--set`. The environment
+   variables, the flat `[debug]` keys and the old flags still work.
+2. **Migrate** (tests and framework only, one family per commit, each green): dead files deleted first (re-derived
+   then, so nothing dead is migrated; delete rather than migrate), launch tables in the framework, the launch
+   module, the layout check with its allowance, then the scripts family by family (the four disk and network runners
+   and the boot-timing benchmarks first), with `results`, `program_harness`, `control_client`, `guest_userland` and
+   `boot_timing` landing with their first callers.
+3. **Contract**: the framework stops passing removed variables; natemu and natemu-host stop reading them and refuse
+   them at start; the debug flags, the flat `[debug]` keys and natemu-host's machine flags go; the allowance and every
+   exception list are empty but the m1-perf baseline's, and the layout checks are final.
+
+Then the gate, once, at the tip, before the branch lands on `main` (`docs/dev/testing.md`). Each commit before it runs
+the cases it concerns (`tools/natemu-test run`); a check added or changed is shown to fail when it should.
 
 ## Left to the builder
 
@@ -185,7 +193,7 @@ Calls made by the design's author (marked so the owner can check them), and answ
 
 - **Flags without a config key:** natemu's command-line flags (`--fexc --kernel --runtime --serial --uefi --net
   --net-forward --net-host-loopback --pool --page-currency --check-reuse --set`) all have keys in the launch file
-  (`docs/configuration.md`), so the allowance can end empty. Step 1 audits every flag the scripts pass to confirm it.
+  (`docs/guide/configuration.md`), so the allowance can end empty. Step 1 audits every flag the scripts pass to confirm it.
   Test hooks become `[debug]` keys (owner, December 2).
 - **When `launch.toml` is written:** after the case's inputs are resolved and its matrix variant is chosen, just before
   the case starts. Scripts add run-time settings with overrides on that file (see the launch module). *(answered)*
