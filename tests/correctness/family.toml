@@ -492,7 +492,7 @@ harness = "campaign"
 tier = "campaign"
 # M2: glibc's math tests built for i686 (recipes/libm32: the libm suite's glibc 2.41, x87 code), judged as libm (exit 0
 # passes, 77 is unsupported), against the x86 reference machine's status (tests/correctness/libm32.txt; seeding runs
-# the image there in a chroot). Also with AFP hidden (host.afp = false, NATEMU_FEXC_FEATURE_OFF=afp): x87 fast mode on
+# the image there in a chroot). Also with AFP hidden (host.afp = false, debug.translation.hide_features = ["afp"]): x87 fast mode on
 # a Mac without AFP differs, and expected_without.afp lists what fails only there; and in accurate mode there
 # (rules.py: not with AFP, where it changes nothing), where those must pass. A failing program must fail exactly as
 # recorded for its mode (libm32-fails-MODE.txt, verdicts.libm32: the hash of its whole output and exit status): an
