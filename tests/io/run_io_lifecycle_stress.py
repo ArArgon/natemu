@@ -5,6 +5,7 @@ One N4 VM per case, 64 generations, 120s cap; no automatic retries. Scheduling
 is testing-only; normal production coordinator/resident run the requests.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse
 import copy
 import fcntl
@@ -139,8 +140,7 @@ nop
 
 def judge(meta, report, states, trace, memories, disk, expected_disk, expected_memory):
     errors = []
-    def need(ok, message):
-        if not ok: errors.append(message)
+    need = tkr.Results(errors=errors).need
     cpus = report['cpus']; need(len(cpus) == len(states) == len(memories) == 4, 'four complete participants')
     if len(cpus) != 4 or len(states) != 4 or len(memories) != 4: return errors
     need(disk == expected_disk, 'read-only disk effects')
@@ -227,7 +227,7 @@ def main():
     except (ValueError,KeyError,TypeError,IndexError) as e:errors.append('invalid report: '+str(e))
     timing={k:float(v) for k,v in re.findall(r'^(real|user|sys)\s+([0-9.]+)$',stderr,re.M)}
     if set(timing) != {'real','user','sys'}:errors.append('complete host timing')
-    result={'pass':not errors,'errors':errors,'seconds':time.monotonic()-start,'host_time':timing,'timeout':timeout,'returncode':child.returncode,'rounds':ROUNDS};save(a.out/'result.json',result);print(json.dumps(result));return int(bool(errors))
+    result={'pass':not errors,'errors':errors,'seconds':time.monotonic()-start,'host_time':timing,'timeout':timeout,'returncode':child.returncode,'rounds':ROUNDS};save(a.out/'result.json',result);tkr.from_errors(errors).write(a.out/'results.json');print(json.dumps(result));return int(bool(errors))
 
 
 if __name__ == '__main__':

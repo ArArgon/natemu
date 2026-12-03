@@ -14,6 +14,7 @@ directions reversed; this is the arithmetic reading). Other results are approxim
 2^-12, checked as such. The approximation instructions set no MXCSR flags and ignore its rounding control.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse
 import json
 import pathlib
@@ -176,7 +177,7 @@ def main() -> int:
     if a.self_check: print('self-check passed'); return 0
     a.out.mkdir(parents=True, exist_ok=True)
     results = [r for form, kind, table in FORMS for r in run(a, form, kind, table, a.out / form)]
-    (a.out / 'results.json').write_text(json.dumps({'results': results}, indent=1) + '\n')
+    tkr.from_rows(results).write(a.out / 'results.json')
     bad = [r for r in results if not r['ok'] and r.get('outcome') != 'deviated']
     for r in bad: print(f"FAIL {r['name']}: {'; '.join(r['problems'])}")
     print(f'{len(results) - len(bad)} of {len(results)} as the SDM requires')

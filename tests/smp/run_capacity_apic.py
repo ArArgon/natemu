@@ -11,6 +11,7 @@ This is a bounded internal architectural oracle, not a QEMU/native comparison;
 the HLT case requires observed HLT activity, not proof every CPU actually parked.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse
 import hashlib
 import json
@@ -248,6 +249,7 @@ def main():
             report['results'].append(row)
             report['complete'] = len(report['results']) == report['planned']
             (args.out / 'capacity-apic.json').write_text(json.dumps(report, indent=2) + '\n')
+            tkr.from_entries([{**r, 'diffs': r['problems']} for r in report['results']]).write(args.out / 'results.json')
             print(f'{kind} max-block={limit}: {row["status"]}', *problems[:5], sep='\n  ', flush=True)
             if rc == 'timeout':
                 # Do not launch another VM after a cap: the orchestrator must check child cleanup first.

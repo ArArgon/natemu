@@ -24,6 +24,7 @@ ends them). `--litmus` runs litmus patterns between an interpreting vCPU and a t
 outcome in ordering_model's allowed set, each pattern's overlap outcomes seen), `--runs` runs of `--k` iterations each.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402,E702
+import testkit.results as tkr  # noqa: E402
 import argparse
 import concurrent.futures
 import fnmatch
@@ -535,7 +536,7 @@ def main(argv=None):
             if out.get('machine') is None or out['machine'].get('stop') is None:
                 diffs.insert(0, f'driver stop {out.get("stop")}: {out.get("reason")}')
             results.append({'name': c['name'], 'outcome': 'fail' if diffs else 'match', 'diffs': diffs})
-    (a.out / 'results.json').write_text(json.dumps({'results': results}, indent=1) + '\n')
+    tkr.from_entries(results).write(a.out / 'results.json')
     failed = [r for r in results if r['outcome'] == 'fail']
     for r in failed: print(f'FAIL {r["name"]}: {"; ".join(r["diffs"])[:600]}', flush=True)
     print(f'{len(results) - len(failed)} of {len(results)} pass; {len(failed)} fail', flush=True)

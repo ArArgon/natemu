@@ -19,6 +19,7 @@ The launch (family.toml) holds the engine, the RAM and the watchdog; the script 
 host-wait, the serial file.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse, json, pathlib, signal, struct, subprocess, sys, time
 from testkit.launch import Natemu
 from testkit.launchfile import LaunchFile
@@ -128,7 +129,7 @@ def main():
         problems.append(f'{text().count(HOST_CHECK)} host-side progress reports, not one for the one stay')
     print(text())
     print('\n'.join(problems) or 'pass')
-    (out / 'results.json').write_text(json.dumps({'pass': not problems, 'errors': problems}))
+    tkr.from_errors(problems).write(out / 'results.json')
     sys.exit(1 if problems else 0)
 
 

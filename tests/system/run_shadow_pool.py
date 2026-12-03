@@ -26,6 +26,7 @@ read back holds what it should, RDX = 0 mismatches and RBX = the sum of the valu
 with the default pool (the same results and `evictions` = 0: the workload fits the reservation, so the evictions above
 come from the small pool). Writes DIR/shadow-pool.json and DIR/results.json; exit status 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 from testkit import launch, program_harness  # noqa: E402
 import argparse, json, pathlib, subprocess, sys
 
@@ -140,8 +141,8 @@ def main():
         results.append({'case': name, 'problems': problems, 'detail': detail})
         print(f"{name}: {'ok' if not problems else 'FAIL ' + '; '.join(problems)} {detail}", flush=True)
     (a.out / 'shadow-pool.json').write_text(json.dumps({'results': results}, indent=1) + '\n')
-    (a.out / 'results.json').write_text(json.dumps({'results': [
-        {'name': r['case'], 'outcome': 'fail' if r['problems'] else 'match', 'diffs': r['problems']} for r in results]}, indent=1) + '\n')
+    tkr.from_entries([
+        {'name': r['case'], 'outcome': 'fail' if r['problems'] else 'match', 'diffs': r['problems']} for r in results]).write(a.out / 'results.json')
     failures = [r['case'] for r in results if r['problems']]
     print(f'{len(results)} cases, {len(failures)} failures')
     sys.exit(1 if failures else 0)

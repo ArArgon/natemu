@@ -7,6 +7,7 @@ AMD-observed profile; Intel ordinary-WB partial-store survival is not yet proved
 Near 66 branches follow Intel SDM Vol1 6.4.7, not QEMU's different 16-bit behavior.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 from testkit import launch, program_harness  # noqa: E402
 import argparse
 import copy
@@ -504,7 +505,7 @@ def main():
                 got,rc=execute(a,description(c,cpl),a.out/name/'probe',block)
                 errors=[f'prefix/probe error {r0}/{rc}'] if not before or before['stop']!='reached' or not got else judge(c,cpl,before,got)
                 rows.append(dict(name=name,errors=errors,oracle_basis=c.get('oracle_basis','documented instruction contract'),baseline_from=baseline_from));print(name,'FAIL' if errors else 'PASS',errors,flush=True)
-                (a.out/'results.json').write_text(json.dumps(rows,indent=2)+'\n')
+                (a.out/'rows.json').write_text(json.dumps(rows,indent=2)+'\n');tkr.from_rows(rows).write(a.out/'results.json')
     print(f'{len(rows)} executions, {sum(bool(r["errors"]) for r in rows)} failed',flush=True)
     return int(not rows or any(r['errors'] for r in rows))
 

@@ -10,6 +10,7 @@ report of each (report.txt) gives PcdFSBClock as 1000000000 (stock) and 24000000
 AutoGen.h files (recorded in its build.log) define it as 24000000; both images are 4 MiB and the new one differs from the stock one; both SECFV maps name SecMain. Writes
 DIR/results.json."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse, json, os, re
 
 
@@ -48,7 +49,7 @@ def main():
         if not re.search(r'^\S*SecMain\b|SecMain', (d / 'SECFV.Fv.map').read_text(errors='replace')): diffs.append(f'{label}: no SecMain in SECFV.Fv.map')
     if (stock / 'OVMF.fd').read_bytes() == (new / 'OVMF.fd').read_bytes(): diffs.append('the two images are identical')
     print('pass' if not diffs else 'FAIL ' + '; '.join(diffs), flush=True)
-    (a.out / 'results.json').write_text(json.dumps({'results': [{'name': 'pcd-override', 'outcome': 'fail' if diffs else 'match', 'diffs': diffs}]}, indent=1) + '\n')
+    tkr.from_entries([{'name': 'pcd-override', 'outcome': 'fail' if diffs else 'match', 'diffs': diffs}]).write(a.out / 'results.json')
     return 1 if diffs else 0
 
 

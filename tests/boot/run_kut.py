@@ -27,6 +27,7 @@ is natemu's debug-exit status and COM1's lines, judged by `judge` and equal in i
 per image's code) and DIR/kut.json (the images' provenance and code, the answers, the reference machine); exit 1 on a
 failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse, json, os, pathlib, re, shlex, struct, subprocess, sys, tempfile
 from testkit.launchfile import LaunchFile
 
@@ -232,7 +233,7 @@ def main():
                 diffs.append(f"COM1 differs from KVM's: natemu {got[(t, n)].get('lines')}, KVM {want}")
             results.append({'name': f'{t}-natemu N={n}', 'outcome': 'fail' if diffs else 'match', 'diffs': diffs})
             print(f"{t} natemu N={n}: {'pass' if not diffs else 'FAIL ' + '; '.join(diffs)}", flush=True)
-        (a.out / 'results.json').write_text(json.dumps({'results': results}, indent=1) + '\n')
+        tkr.from_entries(results).write(a.out / 'results.json')
         (a.out / 'kut.json').write_text(json.dumps({'backend': 'natemu', 'provenance': prov,
                                                     'answers': {f'{t} N={n}': got[(t, n)] for t, n in runs}}, indent=1) + '\n')
         return 1 if any(r['diffs'] for r in results) else 0
@@ -269,7 +270,7 @@ def main():
             print(f"{t} 16- and 32-bit code: {'first-version instructions only' if not bad else 'FAIL ' + '; '.join(bad)}", flush=True)
             for sym, rows in regions[t].items():
                 print(f'  {sym}: ' + '; '.join(txt for _, txt in rows), flush=True)
-    (a.out / 'results.json').write_text(json.dumps({'results': results}, indent=1) + '\n')
+    tkr.from_entries(results).write(a.out / 'results.json')
     (a.out / 'kut.json').write_text(json.dumps({
         'mode': mode, 'backend': a.backend, 'provenance': prov, 'reference': ref,
         'code': {t: {s: [f'{x:#x} {txt}' for x, txt in rows] for s, rows in r.items()} for t, r in regions.items()},

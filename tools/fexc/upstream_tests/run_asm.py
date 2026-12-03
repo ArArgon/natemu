@@ -45,6 +45,7 @@ import argparse, collections, concurrent.futures as cf, json, pathlib, re, shuti
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'tools'))
 sys.path.insert(0, str(ROOT / 'tests' / 'lib')); import testenv  # noqa: E402,F401 (tests/README.md: the test scripts)
+import testkit.results as tkr  # noqa: E402
 import run_slice1_vm as vm1  # noqa: E402
 sys.path.insert(0, str(ROOT / 'tools' / 'fexc')); import check_sites, verify_precision  # noqa: E402,E401
 
@@ -537,9 +538,9 @@ def main32(a):
         bad = refused.get(r['test'].replace('/', '__'))
         if bad and r['outcome'] == 'pass': r.update(outcome='fail', reason='admission refused a block', detail='; '.join(bad[:3]))
     (a.out / 'results.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in results))
-    (a.out / 'results.json').write_text(json.dumps({'results': [
+    tkr.from_entries([
         {'name': r['test'], 'outcome': 'match' if r['outcome'] == 'pass' else 'fail',
-         'diffs': [f"{r.get('reason')} {r.get('detail', '')}"] if r['outcome'] != 'pass' else []} for r in results]}, indent=1) + '\n')
+         'diffs': [f"{r.get('reason')} {r.get('detail', '')}"] if r['outcome'] != 'pass' else []} for r in results]).write(a.out / 'results.json')
     cuts = collections.Counter()
     for r in results: cuts.update(r['cuts'])
     bad = [r for r in results if r['outcome'] != 'pass']
@@ -627,10 +628,10 @@ def main():
     # Per-test results for the test framework (outcome names: match, fail, unsupported, excluded); the exit rule is unchanged.
     # A precision deviation is the documented x87 reduced-precision deviation (I6): excluded by name, with its reason.
     outcome = {'pass': 'match', 'fail': 'fail', 'unsupported': 'unsupported', 'precision deviation': 'excluded'}
-    (a.out / 'results.json').write_text(json.dumps({'results': [
+    tkr.from_entries([
         {'name': r['test'], 'outcome': outcome[r['outcome']],
          'diffs': [' '.join(x for x in (r.get('reason'), r.get('detail')) if x)] if r['outcome'] != 'pass' else []}
-        for r in results]}, indent=1) + '\n')
+        for r in results]).write(a.out / 'results.json')
     if a.selftest:
         bad = [(r['test'], r['outcome'], r.get('reason'), SELFTEST[r['test']][1:]) for r in results
                if (r['outcome'], (r.get('reason') or '')[:len(SELFTEST[r['test']][2])]) != SELFTEST[r['test']][1:]]

@@ -34,6 +34,7 @@ locked never runs it: the lock's answer must be the expected one (an image chang
 ANSWER-MISSING, reseed); live (unset) runs it. Writes DIR/results.json (one result per N) and DIR/exit_fw.json (the
 images' sha256, the answers, the reference machine); exit 1 on a failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse, hashlib, io, json, os, pathlib, re, shlex, subprocess, sys, tarfile, uuid
 from testkit.launchfile import LaunchFile
 
@@ -333,7 +334,7 @@ def main():
             for i, v in enumerate(ans.get('vcpus', [])):
                 print(f"  CPU {i}: {v['stop'][:80]}, waiting {v['waiting']}, decodes {v['decodes']}, shootdowns {v['shootdowns']}",
                       flush=True)
-        (a.out / 'results.json').write_text(json.dumps({'results': results}, indent=1) + '\n')
+        tkr.from_entries(results).write(a.out / 'results.json')
         return 1 if any(r['diffs'] for r in results) else 0
     if a.backend == 'natemu':
         if not a.fexc:
@@ -346,7 +347,7 @@ def main():
                 diffs.append(f"APs: {ans['aps']}")
             results.append({'name': f'program-natemu N={n}', 'outcome': 'fail' if diffs else 'match', 'diffs': diffs})
             print(f"program natemu N={n}: {'pass' if not diffs else 'FAIL ' + '; '.join(diffs)}", flush=True)
-        (a.out / 'results.json').write_text(json.dumps({'results': results}, indent=1) + '\n')
+        tkr.from_entries(results).write(a.out / 'results.json')
         return 1 if any(r['diffs'] for r in results) else 0
     img = boot_image(a.variant, images, a.out)
     sha = hashlib.sha256(img).hexdigest()
@@ -381,7 +382,7 @@ def main():
         elif 'gpr' in got[n]:
             g = got[n]['gpr']
             print(f'  CPU 0: rax (CPUs) {g[0]}, rbx (APs arrived) {g[3]}, rcx (status) {g[1]}, rdx (IDs) {g[2]:#x}', flush=True)
-    (a.out / 'results.json').write_text(json.dumps({'results': results}, indent=1) + '\n')
+    tkr.from_entries(results).write(a.out / 'results.json')
     (a.out / 'exit_fw.json').write_text(json.dumps({
         'mode': mode, 'variant': a.variant, 'backend': a.backend, 'image_sha256': sha,
         'images': {v: {'sha256': im['sha256'], 'bytes': len(im['bytes'])} for v, im in images.items()},

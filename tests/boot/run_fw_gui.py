@@ -32,6 +32,7 @@ Pass (what can be judged without reading the picture's text):
 other demonstrations that the verdict can fail (tests/boot/test_fw_gui.py has every check of the judgement failing on its own).
 Writes DIR/results.json, gui.json (every number above), timeline.json, serial.log, debug.log, grub.png, installer.png, after-key.png."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse, hashlib, json, os, re, shutil, subprocess, tempfile, time
 from testkit.launch import Natemu
 from testkit.launchfile import LaunchFile
@@ -246,7 +247,7 @@ def main():
     print('COM1 tail:\n  ' + '\n  '.join(serial.strip().splitlines()[-12:]), flush=True)
     name = f'fw-installer-gui-{a.installer}-natemu'
     print(f"{name}: " + ('pass' if not diffs else 'FAIL ' + '; '.join(diffs)), flush=True)
-    (out / 'results.json').write_text(json.dumps({'results': [{'name': name, 'outcome': 'fail' if diffs else 'match', 'diffs': diffs}]}, indent=1) + '\n')
+    tkr.from_entries([{'name': name, 'outcome': 'fail' if diffs else 'match', 'diffs': diffs}]).write(out / 'results.json')
     return 1 if diffs else 0
 
 

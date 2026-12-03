@@ -49,6 +49,7 @@ a benchmark), the firmware's PCI resource lines and error lines. A wait ends wit
 60 s; the run is capped at 300 s.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse, json, os, re, shutil, subprocess, tempfile, threading, time
 from testkit.launch import Natemu
 from testkit.launchfile import LaunchFile
@@ -370,7 +371,7 @@ def main():
     print('COM1 tail:\n  ' + '\n  '.join(serial.splitlines()[-15:]), flush=True)
     if diffs: print('natemu stderr tail:\n  ' + '\n  '.join(stderr.splitlines()[-25:]), flush=True)
     print('fw-shell: ' + ('pass' if not diffs else 'FAIL ' + '; '.join(diffs)), flush=True)
-    (out / 'results.json').write_text(json.dumps({'results': [{'name': 'fw-shell', 'outcome': 'fail' if diffs else 'match', 'diffs': diffs}]}, indent=1) + '\n')
+    tkr.from_entries([{'name': 'fw-shell', 'outcome': 'fail' if diffs else 'match', 'diffs': diffs}]).write(out / 'results.json')
     return 1 if diffs else 0
 
 

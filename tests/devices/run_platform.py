@@ -13,6 +13,7 @@ A case is three things that share its name: an entry in CASES (its extra kernel 
 with `natemu: Power(1)`), `word W` (is W a word of the kernel command line). A module the case loads goes into MODULES.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse
 import dataclasses
 import fcntl
@@ -1135,7 +1136,7 @@ def run(args):
                       'after_trigger': r.after_trigger, 'options': sorted(r.options)}
             write_json(work / 'result.json', result)
             results.append(result)
-            write_json(args.out / 'results.json', {'results': results})
+            tkr.from_rows(results).write(args.out / 'results.json')
             print(json.dumps(result), flush=True)
     return int(any(not r['ok'] for r in results))
 

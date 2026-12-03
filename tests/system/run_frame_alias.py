@@ -10,6 +10,7 @@ Public tests are unchanged; this runner uses architectural expectations, not the
 old guest-state-page deviation. --max-block defaults to the normal block size.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 from testkit import launch, program_harness  # noqa: E402
 import argparse
 import hashlib
@@ -258,7 +259,8 @@ def main():
                       [f'probe failed: {rc}'] if not got else judge(c, before, got, at, end))
             rows.append(dict(name=name, max_block=a.max_block, errors=errors, baseline_from=baseline_from))
             print(name, 'FAIL' if errors else 'PASS', errors, flush=True)
-    (a.out / 'results.json').write_text(json.dumps(rows, indent=2) + '\n')
+    (a.out / 'rows.json').write_text(json.dumps(rows, indent=2) + '\n')
+    tkr.from_rows(rows).write(a.out / 'results.json')
     print(f'{len(rows)} cases, {sum(bool(r["errors"]) for r in rows)} failed', flush=True)
     return int(not rows or any(r['errors'] for r in rows))
 

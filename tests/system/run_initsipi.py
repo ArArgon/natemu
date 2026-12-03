@@ -35,7 +35,8 @@ from testkit import launch  # noqa: E402
 import argparse, json, os, pathlib, re, subprocess, sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools/bench/smp'), str(ROOT / 'tests/smp')]
-import case_results, run_slice1_vm as vm  # noqa: E402
+import testkit.results as tkr  # noqa: E402
+import run_slice1_vm as vm  # noqa: E402
 import initsipi_expected as expect  # noqa: E402
 from models import initsipi_model as m  # noqa: E402
 from run_slice3_vm import driver  # noqa: E402
@@ -282,7 +283,7 @@ def main():
         print(name, 'skipped' if observed is None and not problems else 'ok' if not problems else problems[:3], flush=True)
     (a.out / 'initsipi.json').write_text(json.dumps({'regime': a.regime, 'max_block': a.max_block, 'report': report,
                                                       'failures': failures}, indent=1) + '\n')
-    case_results.write(a.out, [(r['name'], f"{r['name']}: ") for r in report], failures)
+    tkr.from_failures([(r['name'], f"{r['name']}: ") for r in report], failures).write(a.out / 'results.json')
     for f in failures: print('FAIL', f)
     sys.exit(1 if failures else 0)
 

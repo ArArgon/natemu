@@ -27,6 +27,7 @@ subtable (type 10, length 18 hex, mailbox version 0001), with no diagnostic.
 
 Writes DIR/l2-iasl.json; exit 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse, json, pathlib, re, shutil, struct, subprocess, sys
 from testkit.launchfile import LaunchFile
 
@@ -202,9 +203,8 @@ def main():
         for x in v:
             print('  ', x)
     (o.out / 'l2-iasl.json').write_text(json.dumps(report, indent=1))
-    (o.out / 'results.json').write_text(json.dumps({'results': [   # per-case rows for the framework
-        {'name': name, 'outcome': 'fail' if v else 'match', 'diffs': list(map(str, v))} for name, v in report.items()]},
-        indent=1))
+    tkr.from_entries([   # per-case rows for the framework
+        {'name': name, 'outcome': 'fail' if v else 'match', 'diffs': list(map(str, v))} for name, v in report.items()]).write(o.out / 'results.json')
     sys.exit(1 if any(report.values()) else 0)
 
 

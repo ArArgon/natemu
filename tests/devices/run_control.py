@@ -48,6 +48,7 @@ Cases (each ends as the judge expects: `quit`, so `stopped: cancelled` and exit 
   ps2), `send_input` is -32001 naming the device ps2 (with events and empty), then `quit`.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse
 import dataclasses
 import fcntl
@@ -662,7 +663,7 @@ def run(args, cases=None, boot=boot, libs=()):
     result = {'name': work.name, 'ok': not errors, 'errors': errors, 'returncode': r.returncode, 'timeout': r.timeout,
               'seconds': round(seconds, 1), 'control': r.control}
     write_json(work / 'result.json', result)
-    write_json(args.out / 'results.json', {'results': [result]})
+    tkr.from_rows([result]).write(args.out / 'results.json')
     print(json.dumps(result), flush=True)
     return int(bool(errors))
 

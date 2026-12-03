@@ -19,6 +19,7 @@ without FEAT_AFP, real or hidden by the launch's debug.translation.hide_features
 when it matches, a failure when it does not, and a failure too when the result is the exact (QEMU's) one. Every other run and
 program is judged as before. `--self-check` is the no-VM mutation check of that rule."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse, json, os, pathlib, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -209,7 +210,7 @@ def main():
         results.append(entry)
         stats = entry.get('vm', {}).get('stats', {})
         print(f"{p['name']}: {entry['outcome']} {stats} {'; '.join(entry.get('diffs', []))[:300]} {entry['stderr'].strip()[-300:]}")
-    (a.out / 'results.json').write_text(json.dumps({'counts': counts, 'results': results}, indent=1) + '\n')
+    tkr.from_entries(results).write(a.out / 'results.json')
     print(counts)
     dv = sorted({c for p in results if p['outcome'] == 'deviated' for c in tags[p['name']]['classes']})
     if dv: print(f"{counts['deviated']} deviated as documented ({', '.join(dv)})")

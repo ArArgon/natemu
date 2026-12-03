@@ -32,6 +32,7 @@ Not in the default set (several minutes; `--cases stress`):
            (the network still works). Runs with --perf-log: the backend's drop counters are recorded.
 Host-side checks: exit status and stop, no `natemu: network:` (libslirp guest-error) lines, and the run's wall time."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse
 import copy
 import fcntl
@@ -284,8 +285,7 @@ def receiver_ok(output, udp, server=True):
 def judge(case, text, stderr, code, elapsed, blob_sha, internet, pci=None, host_results=None):
     """PCI: the vCPU count when the run used --transport pci (adds the PCI probe checks), else None."""
     reasons = []
-    def require(ok, reason):
-        if not ok: reasons.append(reason)
+    require = tkr.Results(errors=reasons).need
     def lines(tag): return re.findall(rf'^{tag} ?(.*)$', text, re.M)
     require(len(lines('NET-BEGIN')) == 1 and lines('NET-BEGIN')[0].startswith(f'case={case} '), 'missing/wrong NET-BEGIN')
     dhcp = lines('NET-DHCP')
@@ -549,8 +549,9 @@ def run(args):
     finally:
         for server in servers: stop_group(server)
         ports.close()
-        write_json(args.out / 'results.json', {'host': host, 'offline': args.offline, **({'transport': 'pci'} if args.transport == 'pci' else {}),
-                                               'prepared': str(args.prepared), 'natemu': {str(args.natemu): digest(args.natemu)}, 'results': results})
+        write_json(args.out / 'run-info.json', {'host': host, 'offline': args.offline, **({'transport': 'pci'} if args.transport == 'pci' else {}),
+                                                'prepared': str(args.prepared), 'natemu': {str(args.natemu): digest(args.natemu)}})
+        tkr.from_entries(results).write(args.out / 'results.json')
     return 0 if all(r['pass'] for r in results) else 1
 
 

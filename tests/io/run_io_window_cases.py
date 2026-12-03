@@ -9,6 +9,7 @@ This script shares authorship with run_io_windows.py and is not independent evid
 Run by the io family (tests/io/family.toml, suite io-program) with --no-lock; alone it takes the VM lock itself.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 from testkit.launch import sets
 import argparse
 import fcntl
@@ -252,7 +253,7 @@ def main():
             results.append(run(args, case, work, config))
             if not results[-1]['pass']: break
     rows = [dict(r, name=r['case'], outcome='match' if r['pass'] else 'fail', diffs=r['errors']) for r in results]   # per-case rows for the framework
-    (args.out / 'results.json').write_text(json.dumps({'results': rows}, indent=2) + '\n')
+    tkr.from_entries(rows).write(args.out / 'results.json')
     return 0 if len(results) == len(args.cases) and all(r['pass'] for r in results) else 1
 
 

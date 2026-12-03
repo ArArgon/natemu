@@ -54,6 +54,7 @@ A case's guest markers are CONSOLE-*: CONSOLE-FAIL REASON (the judge reports it;
 before an S5 power-off.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse
 import dataclasses
 import fcntl
@@ -462,7 +463,7 @@ def run(args):
               'seconds': round(seconds, 1), 'received_bytes': len(r.received), 'received_sha256': hashlib.sha256(r.received).hexdigest(),
               'sent_bytes': r.sent, 'nonce': r.nonce, 'timings': r.timings}
     write_json(work / 'result.json', result)
-    write_json(args.out / 'results.json', {'results': [result]})
+    tkr.from_rows([result]).write(args.out / 'results.json')
     print(json.dumps(result), flush=True)
     return int(bool(errors))
 

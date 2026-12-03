@@ -7,6 +7,7 @@ Each handler logs the five frame words, frame address and DR6; a second entry
 escapes directly to the program end so a broken IST frame cannot hang the test.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 from testkit import launch, program_harness  # noqa: E402
 import argparse
 import json
@@ -137,7 +138,8 @@ def main():
                         row['errors'].append('ordinary deferred watchpoint lost DR6.B0')
                 rows.append(row)
                 print(name, 'FAIL' if row['errors'] else 'PASS', row.get('entries'), row['errors'], flush=True)
-    (a.out / 'results.json').write_text(json.dumps(rows, indent=2) + '\n')
+    (a.out / 'rows.json').write_text(json.dumps(rows, indent=2) + '\n')
+    tkr.from_rows(rows).write(a.out / 'results.json')
     return int(any(row['errors'] for row in rows))
 
 

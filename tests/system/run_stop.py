@@ -31,6 +31,7 @@ values (k1_expected, the QEMU-decided states), at block sizes default and 1 and 
 
 Run by tools/natemu-test (tests/system/family.toml), which holds the VM lock; exit 1 on any failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 from testkit.launch import sets as launch_sets  # noqa: E402
 from testkit.launchfile import LaunchFile  # noqa: E402
 import argparse, json, os, subprocess
@@ -910,7 +911,7 @@ def main():
             bad = run_k1_mode(a, mode)
         failed += [mode] * bool(bad)
         results.append((mode, bad))
-    (a.out / 'results.json').write_text(json.dumps({'results': [{'name': m, 'outcome': 'fail' if b else 'match', 'diffs': b} for m, b in results]}) + '\n')
+    tkr.from_entries([{'name': m, 'outcome': 'fail' if b else 'match', 'diffs': b} for m, b in results]).write(a.out / 'results.json')
     return int(bool(failed))
 
 

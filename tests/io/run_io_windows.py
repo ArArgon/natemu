@@ -8,6 +8,7 @@ HLT/AP, high RAM, device reset/IRQ and compiler-timeout cases are outside this f
 Run by the io family (tests/io/family.toml, suite io-program) with --no-lock; alone it takes the VM lock itself.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse
 import fcntl
 import hashlib
@@ -149,7 +150,7 @@ def main():
             # Retain the first failure; do not spend further launches or hide it with retries.
             if not result['pass']: break
     rows = [dict(r, name=f"n{r['n']}", outcome='match' if r['pass'] else 'fail', diffs=r['errors']) for r in results]   # per-case rows for the framework
-    (args.out / 'results.json').write_text(json.dumps({'results': rows}, indent=2) + '\n')
+    tkr.from_entries(rows).write(args.out / 'results.json')
     return 0 if len(results) == len(args.cpus) and all(r['pass'] for r in results) else 1
 
 

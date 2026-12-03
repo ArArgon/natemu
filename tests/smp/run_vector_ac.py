@@ -6,6 +6,7 @@ Run under the shared VM lock. The AC-off execution is a metamorphic reference:
 #AC and #GP controls verify that the fix does not disable alignment enforcement.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse
 import json
 import pathlib
@@ -108,7 +109,8 @@ def main():
             rows.append(row)
             print(name, block, 'FAIL' if row['errors'] else 'PASS', row['errors'], flush=True)
     args.out.mkdir(parents=True, exist_ok=True)
-    (args.out / 'results.json').write_text(json.dumps(rows, indent=2) + '\n')
+    (args.out / 'rows.json').write_text(json.dumps(rows, indent=2) + '\n')
+    tkr.from_rows([{**r, 'name': f"{r['name']}/block-{r['block']}"} for r in rows]).write(args.out / 'results.json')
     return int(any(row['errors'] for row in rows))
 
 

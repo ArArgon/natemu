@@ -41,6 +41,7 @@ COM1 log and what the run typed are in DIR/install/ and DIR/boot/ (serial.log, t
 run's temporaries are deleted (owner): the target disk, the seed disk and its answers file, natemu's variables file; only logs,
 COM1 and results stay. --keep-disk, or a framework run that keeps outputs (TESTKIT_KEEP_OUTPUTS=1), keeps them."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse, json, os, re, struct, time, uuid
 
 from testkit.launchfile import LaunchFile
@@ -618,7 +619,7 @@ def main():
         if not (args.keep_disk or os.environ.get('TESTKIT_KEEP_OUTPUTS') == '1'):
             for f in (target, seed, work / 'preseed.cfg', work / 'ks.cfg', work / 'vm.nvram'): f.unlink(missing_ok=True)
     (work / 'summary.json').write_text(json.dumps(summary, indent=1) + '\n')
-    (work / 'results.json').write_text(json.dumps({'results': results}, indent=1) + '\n')
+    tkr.from_entries(results).write(work / 'results.json')
     for r in results: print(f"{r['name']}: {'pass' if r['outcome'] == 'match' else 'FAIL ' + '; '.join(r['diffs'])}", flush=True)
     print('summary:', json.dumps(summary), flush=True)
     return 0 if all(r['outcome'] == 'match' for r in results) else 1

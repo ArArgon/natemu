@@ -126,7 +126,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
 import run_slice1_vm as vm, run_slice3_vm as s3, smp, programs as P  # noqa: E402
 from models import segment_model as sm  # noqa: E402
-import case_results  # noqa: E402
+import testkit.results as tkr  # noqa: E402
 from run_k1 import hooks_build  # noqa: E402
 
 # ---- Layout (all below 4 MiB, guest-physical = linear except the `xas-link` high pages) ----------------------------
@@ -1134,7 +1134,7 @@ def main():
             e['problems'] = ['the oracle found nothing'] if not e['oracle'] and not other else [f'not the oracle: {p}' for p in other]
         failures = [f"{e['name']}: {p}" for e in report for p in e['problems']]
     (a.out / 'u4.json').write_text(json.dumps({'case': a.case, 'mutate': a.mutate, 'report': report}, indent=1) + '\n')
-    case_results.write_report(a.out, report, failures)
+    tkr.from_report(report, failures).write(a.out / 'results.json')
     return int(bool(failures))
 
 

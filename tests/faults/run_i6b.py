@@ -20,6 +20,7 @@ helper entries counted by kind (`x87`, `string`) equal the FSINs and PCMPISTRIs 
 inputs, inline and through `svc #STRING`, the two equal and equal to the SDM model.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse, json, pathlib, struct, subprocess, sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools')); sys.path.insert(0, str(ROOT / 'tools/reference'))
@@ -69,7 +70,7 @@ def corpus(a, host, runtime):
         counts[entry['outcome']] += 1
         results.append(entry)
         if entry['outcome'] != 'match': print(f"{p['name']}: {entry['outcome']} {'; '.join(entry['diffs'])[:400]} {entry['stderr'].strip()[-200:]}")
-    (a.out / 'results.json').write_text(json.dumps({'counts': counts, 'ulps': spread, 'results': results}, indent=1) + '\n')
+    tkr.from_entries(results).write(a.out / 'results.json')
     print(counts, 'tolerance-compared doubles by ulps:', dict(sorted(spread.items())))
     return counts['fail'] == 0
 

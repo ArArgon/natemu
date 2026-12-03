@@ -4,6 +4,7 @@
 Run under the shared VM lock; upstream test sources are not modified.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 from testkit import launch, program_harness  # noqa: E402
 import argparse
 import json
@@ -188,7 +189,7 @@ def main():
                         if ref.num(got['gpr'][r]) != value: errors.append(f'register {r}')
                 rows.append(dict(name=name, errors=errors))
                 if errors: print(name, errors, flush=True)
-    (a.out / 'results.json').write_text(json.dumps(rows, indent=2) + '\n')
+    tkr.from_rows(rows).write(a.out / 'results.json')
     bad = sum(bool(r['errors']) for r in rows)
     print(f'{len(rows)} executions, {bad} failed', flush=True)
     return bool(bad)

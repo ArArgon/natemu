@@ -5,6 +5,7 @@ verify-inputs is read-only. prepare builds a separate 512 MiB image without moun
 self-check; no suite boots the image from this script.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse
 import hashlib
 import io
@@ -233,8 +234,7 @@ def prepare(args):
 
 def judge(text, phase):
     errors = []
-    def require(ok, why):
-        if not ok: errors.append(why)
+    require = tkr.Results(errors=errors).need
     require(re.findall(r'^FIO-ADMISSION-BEGIN phase=(\S+) cpus=(\d+) kernel=(\S+)$', text, re.M) == [(phase, '2', block.KVER)], 'phase/CPU/kernel')
     mode = 'rw' if phase == 'write' else 'ro'
     require(len(re.findall(r'^FIO-ADMISSION-ROOT /dev/vda ext4 ' + mode + r',.*$', text, re.M)) == 1, 'installed root/mode')
@@ -268,7 +268,7 @@ def judge(text, phase):
     require(len(data) == 1 and data[0][0] == str(VERIFY_BYTES), 'file length/hash')
     require(text.count('\nFIO-ADMISSION-ROOT-READONLY\n') == 1, 'root not remounted read-only')
     require(re.findall(r'^FIO-ADMISSION-PASS phase=(\S+)$', text, re.M) == [phase], 'guest completion')
-    require(not re.search(r'FIO-ADMISSION-FAIL|VIRTIO-BLOCK-FAIL|BUG:|Oops:|Kernel panic|Call Trace:|EXT4-fs error|Buffer I/O error', text), 'guest/kernel/filesystem error')
+    require(not re.search(r'FIO-ADMISSION-FAIL|VIRTIO-BLOCK-FAIL|' + tkr.FORBIDDEN_RE + r'|EXT4-fs error|Buffer I/O error', text), 'guest/kernel/filesystem error')
     return errors, logs, result, data[0][1] if len(data) == 1 else None
 
 

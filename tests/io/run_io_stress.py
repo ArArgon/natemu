@@ -4,6 +4,7 @@ Each VM repeats real PTE/code DMA, CRC-free exact values, split atomics, read wi
 cancellation and IRQ/HLT cycles. Forced timings are diagnostic, never production rates.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 from testkit.launch import sets
 import argparse
 import copy
@@ -86,8 +87,7 @@ nop
 
 def judge(report,c):
     errors=[]
-    def need(ok,why):
-        if not ok:errors.append(why)
+    need = tkr.Results(errors=errors).need
     io=report['io_stress'];cpus=report['cpus'];n=c['cpus'];cycles=c['cycles']
     for k in ('cpus','cycles','seed','forced'):need(io[k]==c[k],f'{k} binding')
     need(io['instrumented']==c['forced'],'normal run must be uninstrumented / forced must be instrumented')
@@ -237,7 +237,7 @@ def main():
     timing={k:float(v) for k,v in re.findall(r'^\s*(real|user|sys)\s+([0-9.]+)\s*$',text,re.M)}
     if set(timing)!={'real','user','sys'}:errors.append('missing host CPU timing')
     result={'pass':not errors,'errors':errors,'timeout':timeout,'returncode':process.returncode,'elapsed':time.monotonic()-start,'host_time':timing,'io_stress':report.get('io_stress') if isinstance(report,dict) else None}
-    (a.out/'result.json').write_text(json.dumps(result,indent=2)+'\n');print(json.dumps(result),flush=True);return int(bool(errors))
+    (a.out/'result.json').write_text(json.dumps(result,indent=2)+'\n');tkr.from_errors(errors).write(a.out/'results.json');print(json.dumps(result),flush=True);return int(bool(errors))
 if __name__ == '__main__':
     testenv.require_framework(__file__)
     raise SystemExit(main())

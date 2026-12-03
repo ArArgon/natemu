@@ -35,6 +35,7 @@ registers equal to the locked KVM answer's (`key(entry, 'kvm', provenance)`; QEM
 its value. A run that ends elsewhere names its stop, RIP, CS and mode in the differences.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse, datetime, json, os, pathlib, re, shlex, shutil, struct, subprocess, sys, tempfile
 from testkit.launchfile import LaunchFile
 
@@ -314,7 +315,7 @@ def main():
         if regs: print('  ' + ' '.join(f'{k}={v:#x}' for k, v in regs.items()), flush=True)
         if 'devices' in got[e]: print(f"  device accesses before SEC's entry: {got[e]['devices']}", flush=True)
         for line in got[e].get('debugcon') or []: print(f'  debug port: {line}', flush=True)
-    (a.out / 'results.json').write_text(json.dumps({'results': results}, indent=1) + '\n')
+    tkr.from_entries(results).write(a.out / 'results.json')
     (a.out / 'ovmf.json').write_text(json.dumps({
         'mode': mode, 'backend': a.backend, 'provenance': prov, 'image': {k: hex(v) for k, v in image.items()},
         'reference': ref, 'answers': got}, indent=1, default=str) + '\n')
@@ -343,7 +344,7 @@ def main_natemu(a, d: pathlib.Path, prov: dict, img: bytes, sec: int, bfv: int) 
         regs = ans.get('regs') or {}
         if regs: print('  ' + ' '.join(f'{k}={v:#x}' for k, v in regs.items()), flush=True)
         print(f"  stop {(ans.get('natemu') or {}).get('reason') or ans.get('stop')}"[:300], flush=True)
-    (a.out / 'results.json').write_text(json.dumps({'results': results}, indent=1) + '\n')
+    tkr.from_entries(results).write(a.out / 'results.json')
     (a.out / 'ovmf.json').write_text(json.dumps({'backend': 'natemu', 'provenance': prov, 'answers': got}, indent=1,
                                                 default=str) + '\n')
     return 1 if any(r['diffs'] for r in results) else 0

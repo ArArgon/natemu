@@ -20,6 +20,7 @@ and launched with the launch's [[disk]] disk0 pointing at it and `backing` INPUT
 unchanged at the end. Needs qemu-img.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+import testkit.results as tkr  # noqa: E402
 import argparse
 import copy
 import fcntl
@@ -250,8 +251,7 @@ def prepare(args):
 
 def fio_result(data, profile):
     errors = []
-    def need(ok, why):
-        if not ok: errors.append(why)
+    need = tkr.Results(errors=errors).need
     try:
         need(data['fio version'] == 'fio-3.39', 'fio version')
         actual, expected = data['jobs'], jobs(profile)
@@ -290,8 +290,7 @@ def fio_result(data, profile):
 
 def judge(text, phase, cpus, pci=False):
     errors = []
-    def need(ok, why):
-        if not ok: errors.append(why)
+    need = tkr.Results(errors=errors).need
     need(re.findall(r'^IO-MATRIX-BEGIN phase=(\S+) cpus=(\d+) kernel=(\S+)$', text, re.M) == [(phase, str(cpus), block.KVER)], 'phase/CPU/kernel')
     mode = 'rw' if phase == 'write' else 'ro'
     need(len(re.findall(r'^IO-MATRIX-ROOT /dev/vda ext4 ' + mode + r',.*$', text, re.M)) == 1, 'installed root mode')
@@ -335,7 +334,7 @@ def judge(text, phase, cpus, pci=False):
     need(text.count('\nIO-MATRIX-ROOT-READONLY\n') == 1, 'read-only shutdown root')
     need(re.findall(r'^IO-MATRIX-PASS phase=(\S+)$', text, re.M) == [phase], 'guest completion')
     need('Power down' in text, 'S5 shutdown')
-    need(not re.search(r'IO-MATRIX-FAIL|VIRTIO-BLOCK-FAIL|BUG:|Oops:|Kernel panic|Call Trace:|EXT4-fs error|Buffer I/O error|fio: end_fsync failed', text), 'guest/kernel/filesystem/final-sync error')
+    need(not re.search(r'IO-MATRIX-FAIL|VIRTIO-BLOCK-FAIL|' + tkr.FORBIDDEN_RE + r'|EXT4-fs error|Buffer I/O error|fio: end_fsync failed', text), 'guest/kernel/filesystem/final-sync error')
     return errors, logs, results, [h for _, _, h in hashes]
 
 
@@ -462,7 +461,7 @@ def run(args):
             elif hashes != persisted or before != after: errors.append('persisted hashes or read-only image changed')
             result.update(phase=phase, disk_before=before, disk_after=after, file_sha256=hashes, errors=errors, passed=not errors,
                           fio={n: d['jobs'] for n, d in data.items()})
-            write_json(case / 'result.json', result); results.append(result); write_json(args.out / 'results.json', results)
+            write_json(case / 'result.json', result); results.append(result); tkr.from_rows([{**x, 'name': x['phase']} for x in results]).write(args.out / 'results.json')
             print(json.dumps({'phase': phase, 'passed': not errors, 'seconds': result['seconds'], 'errors': errors}), flush=True)
             if errors: return 1
         # Both phases passed and the image's hashes and fsck are recorded: the ~1.3 GB per-run copy
