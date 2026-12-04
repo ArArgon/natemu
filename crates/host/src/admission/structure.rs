@@ -558,13 +558,15 @@ fn x86_rep_stos(insn: &[u8]) -> Option<u32> {
         _ => None,
     }
 }
-/// How a word of [`bulk_words`] is compared: exactly, or as a cbz/cbnz/tbnz whose offset is to the sequence's end (a skip)
-/// or back to its `stp` (the loop's back edge).
+/// How a word of [`bulk_words`] is compared: exact word, a skip to the sequence's end or `Loop16`, or a back edge to
+/// `Loop64` or `Loop16`.
 #[derive(Clone, Copy)]
 enum Bulk {
     Word,
-    Skip,
-    Back,
+    ToEnd,
+    ToLoop16,
+    Back64,
+    Back16,
 }
 /// The cbz/cbnz/tbz/tbnz `w` (offset field zero) branching `delta` bytes.
 fn with_offset(w: u32, delta: i64) -> u32 {
@@ -576,17 +578,17 @@ fn with_offset(w: u32, delta: i64) -> u32 {
     }
 }
 /// FexcRepStos's words for `w`-byte elements (RCX x7, RDI x11, RAX x4: the static register map admission requires; see
-/// `fexc_sites.inc`).
-fn bulk_words(w: u32) -> Vec<(u32, Bulk)> {
+/// `fexc_sites.inc`), with `(words, round_stp_idx, tail_stp_idx)`.
+fn bulk_words(w: u32) -> (Vec<(u32, Bulk)>, usize, usize) {
     use Bulk::*;
     let mut v = vec![
         (0x3940_0000 | frame::FAST_STRINGS << 10 | 28 << 5, Word), // ldrb w0, [x28, #fast_strings]
-        (0x3400_0000, Skip),                                       // cbz w0, S
+        (0x3400_0000, ToEnd),                                      // cbz w0, S
         (0x3940_0000 | frame::DF << 10 | 28 << 5, Word),           // ldrb w0, [x28, #df]
-        (0x3638_0000 | 1 << 24, Skip),                             // tbnz w0, #7, S
+        (0x3638_0000 | 1 << 24, ToEnd),                            // tbnz w0, #7, S
     ];
     if w > 1 {
-        v.extend([(0x9240_0960, Word), (0xb500_0000, Skip)]); // and x0, x11, #7; cbnz x0, S
+        v.extend([(0x9240_0960, Word), (0xb500_0000, ToEnd)]); // and x0, x11, #7; cbnz x0, S
     }
     let s = 4 - w.trailing_zeros();
     v.extend([
@@ -598,7 +600,7 @@ fn bulk_words(w: u32) -> Vec<(u32, Bulk)> {
         (0xcb00_0022, Word),           // sub x2, x1, x0
         (0x8a82_fc42, Word),           // and x2, x2, x2, asr #63
         (0x8b02_0001, Word),           // add x1, x0, x2
-        (0xb400_0001, Skip),           // cbz x1, S
+        (0xb400_0001, ToEnd),          // cbz x1, S
     ]);
     let d = match w {
         8 => 4,
@@ -618,13 +620,33 @@ fn bulk_words(w: u32) -> Vec<(u32, Bulk)> {
         }
     };
     v.extend([
+        (0xd342_fc20, Word),          // lsr x0, x1, #2
+        (0xb400_0000, ToLoop16),      // cbz x0, Loop16
+        (0x4e08_0c00 | d << 5, Word), // dup v0.2d, xD
+    ]);
+    let round = v.len();
+    let step32 = (0xd100_00e7 | (32 / w) << 10, Word); // sub x7, x7, #32/w
+    v.extend([
+        (0xad00_0160, Word), // stp q0, q0, [x11]
+        (0x9100_816b, Word), // add x11, x11, #32
+        step32,
+        (0xad00_0160, Word), // stp q0, q0, [x11]
+        (0x9100_816b, Word), // add x11, x11, #32
+        step32,
+        (0xd100_0400, Word),   // sub x0, x0, #1
+        (0xb500_0000, Back64), // cbnz x0, Loop64
+        (0x9240_0421, Word),   // and x1, x1, #3
+        (0xb400_0001, ToEnd),  // cbz x1, S
+    ]);
+    let tail = v.len();
+    v.extend([
         (0xa900_0160 | d << 10 | d, Word),    // stp xD, xD, [x11]
         (0x9100_416b, Word),                  // add x11, x11, #16
         (0xd100_00e7 | (16 / w) << 10, Word), // sub x7, x7, #16/w
         (0xd100_0421, Word),                  // sub x1, x1, #1
-        (0xb500_0001, Back),                  // cbnz x1, L
+        (0xb500_0001, Back16),                // cbnz x1, Loop16
     ]);
-    v
+    (v, round, tail)
 }
 /// Bulk REP plan (first cut): the element width of a REP MOVSB or MOVSQ that fexc may give a bulk loop: F3 among the legacy
 /// prefixes, no F2, 67, FS or GS (64-bit mode ignores the other segment prefixes, and FEX's decoder records none of them);
@@ -1350,39 +1372,55 @@ impl<'a> Verifier<'a> {
     /// store stays inside RDI's page (no split check is needed: at a fault RCX/RDI are an iteration boundary's).
     fn bulk_loop(&self, at: u32, to: u32) -> Option<Range<u32>> {
         let (g, _) = self.instruction(at)?;
-        let words = bulk_words(x86_rep_stos(self.guest_insn(g))?);
+        let (words, round, tail) = bulk_words(x86_rep_stos(self.guest_insn(g))?);
         let n = words.len() as u32 * 4;
-        let start = (at + 4).checked_sub(n).filter(|&s| s >= ENTRY_OFFSET)?;
-        let (end, stp) = (start + n, start + n - 20);
-        let exact = words.iter().enumerate().all(|(i, &(w, to))| {
-            let o = start + 4 * i as u32;
-            self.word(o)
-                == match to {
-                    Bulk::Word => w,
-                    Bulk::Skip => with_offset(w, end as i64 - o as i64),
-                    Bulk::Back => with_offset(w, stp as i64 - o as i64),
-                }
-        });
-        let site = self
-            .c
-            .accesses
-            .binary_search_by_key(&stp, |s| s.native_offset)
-            .ok()
-            .map(|i| &self.c.accesses[i]);
-        // One instruction holds every word; a branch into the sequence comes from inside it and goes to its end.
-        let inside = (start..end)
-            .step_by(4)
-            .all(|o| self.instruction(o).is_some_and(|(h, _)| h == g));
-        let sealed = self
-            .branches
-            .iter()
-            .all(|&(src, t)| !(start < t && t < end) && !(start <= src && src < end && t != end));
-        (exact
-            && to == stp
-            && inside
-            && sealed
-            && site.is_some_and(|s| s.kind == object::kind::STORE_PAIR && s.guest_offset == g))
-        .then_some(start..end)
+        [(tail as u32 - 3, true), (words.len() as u32 - 1, false)]
+            .into_iter()
+            .find_map(|(k, is_round)| {
+                let start = at.checked_sub(4 * k).filter(|&s| s >= ENTRY_OFFSET)?;
+                let (end, stp64, stp16) = (start + n, start + 4 * round as u32, start + 4 * tail as u32);
+                let exact = words.iter().enumerate().all(|(i, &(w, kind))| {
+                    let o = start + 4 * i as u32;
+                    self.word(o)
+                        == match kind {
+                            Bulk::Word => w,
+                            Bulk::ToEnd => with_offset(w, end as i64 - o as i64),
+                            Bulk::ToLoop16 | Bulk::Back16 => with_offset(w, stp16 as i64 - o as i64),
+                            Bulk::Back64 => with_offset(w, stp64 as i64 - o as i64),
+                        }
+                });
+                let site = |o: u32, width: u8, data_class: u8| {
+                    self.c
+                        .accesses
+                        .binary_search_by_key(&o, |s| s.native_offset)
+                        .ok()
+                        .map(|i| &self.c.accesses[i])
+                        .is_some_and(|s| {
+                            (s.guest_offset, s.kind, s.width, s.intent, s.data_class)
+                                == (g, object::kind::STORE_PAIR, width, object::INTENT_WRITE, data_class)
+                        })
+                };
+                // One instruction holds every word; external branches cannot land past entry, and internal
+                // branches go only to the sequence end, Loop64, or Loop16.
+                let inside = (start..end)
+                    .step_by(4)
+                    .all(|o| self.instruction(o).is_some_and(|(h, _)| h == g));
+                let sealed = self.branches.iter().all(|&(src, t)| {
+                    if start <= src && src < end {
+                        t == end || t == stp64 || t == stp16
+                    } else {
+                        !(start < t && t < end)
+                    }
+                });
+                (exact
+                    && to == if is_round { stp64 } else { stp16 }
+                    && inside
+                    && sealed
+                    && site(stp64, 32, object::CLASS_FPR)
+                    && site(stp64 + 12, 32, object::CLASS_FPR)
+                    && site(stp16, 16, object::CLASS_GPR))
+                .then_some(start..end)
+            })
     }
 
     /// Bulk REP plan (section 14): the backward branch at `at` to `to` is one of the two back edges of a bulk REP MOVS
@@ -4270,28 +4308,36 @@ mod tests {
                 .find(|&o| code[o as usize..o as usize + 4] == word.to_le_bytes())
                 .expect("word")
         };
+        let word = |f: (&[u8], &[u8]), at: u32| u32::from_le_bytes(f.0[128 + at as usize..][..4].try_into().unwrap());
         for f in [STOSQ, STOSB] {
             admit(f).unwrap();
             admit_with(f, false).unwrap();
-            // The count decremented by 2 (it could step over zero), the page room in 8-byte units (a store past the page),
-            // RDI stepped by 32, the back edge to the `add`, a skip into the loop: refused by object validation.
-            let back = find(f, 0xd100_0421) + 4;
+            // Loop16: count decremented by 2 (could step over zero), room in 8-byte units (store past page),
+            // RDI stepped by 32, back edge to `add`; Loop64: round decremented by 2, RDI stepped by 64, back edge
+            // to `add`, first `stp q0` moved off its site: all refused by object validation.
+            let back16 = find(f, 0xd100_0421) + 4;
+            let back64 = find(f, 0xd100_0400) + 4;
+            let stp64 = find(f, 0xad00_0160);
             for (at, old, new) in [
                 (find(f, 0xd100_0421), 0xd100_0421, 0xd100_0821),
                 (find(f, 0xd344_fc00), 0xd344_fc00, 0xd343_fc00),
                 (find(f, 0x9100_416b), 0x9100_416b, 0x9100_816b),
-                (back, 0xb5ff_ff81, 0xb5ff_ffa1),
+                (back16, 0xb5ff_ff81, 0xb5ff_ffa1),
+                (find(f, 0xd100_0400), 0xd100_0400, 0xd100_0800),
+                (stp64 + 4, 0x9100_816b, 0x9101_016b),
+                (back64, 0xb5ff_ff20, 0xb5ff_ff40),
+                (stp64, 0xad00_0160, 0xad01_0160),
             ] {
                 validated(f, at, old, new, Some("not forward"));
             }
         }
-        // The tbnz on DF retargeted to the `stp` (past the count): refused.
+        // The tbnz on DF retargeted to Loop16's `stp` (past the count): refused.
         let tbnz = find(STOSQ, 0x3940_0000 | frame::DF << 10 | 28 << 5) + 4;
         let stp = find(STOSQ, 0xa900_1164);
         validated(
             STOSQ,
             tbnz,
-            0x3738_0220,
+            word(STOSQ, tbnz),
             0x3738_0000 | ((stp - tbnz) / 4) << 5,
             Some("not forward"),
         );
@@ -4301,7 +4347,7 @@ mod tests {
         assert!(e.contains("not forward"), "{e}");
         // The stp moved off its site (`stp x4, x4, [x11, #16]`): its record no longer describes it.
         validated(STOSQ, stp, 0xa900_1164, 0xa901_1164, Some("not forward"));
-        // Review: a forward branch from before the sequence (the XOR's word) into the loop body; the `cbz x1` (no chunk)
+        // Review: a forward branch from before the sequence (the XOR's word) into the loop body; Tail's `cbz x1`
         // removed; min made max (`bic` for `and`, so the room no longer bounds the count); the fast-string test removed.
         let before = find(STOSQ, 0x3940_0000 | frame::FAST_STRINGS << 10 | 28 << 5) - 4;
         validated(
@@ -4326,7 +4372,7 @@ mod tests {
             Some("not forward"),
         );
         let fast = find(STOSQ, 0x3940_0000 | frame::FAST_STRINGS << 10 | 28 << 5) + 4;
-        validated(STOSQ, fast, 0x3400_0260, MOV_X0, Some("not forward"));
+        validated(STOSQ, fast, word(STOSQ, fast), MOV_X0, Some("not forward"));
     }
     /// Bulk REP plan (9.1, section 14): a bulk REP MOVS sequence (fexc `--bulk`: `mov ecx, 64; rep movsq`, `mov ecx, 256;
     /// rep movsb`) is admitted with and without the code shape; its back edges only with every word of FexcRepMovs exact for

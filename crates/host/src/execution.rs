@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{
     AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
-    Ordering::{AcqRel, Acquire, Relaxed, SeqCst},
+    Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
 };
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -3481,6 +3481,128 @@ impl Drop for Server {
     }
 }
 
+#[repr(C)]
+struct FexcCReply {
+    code: i32,
+    extent: u32,
+    args_read: u32,
+    json_len: u32,
+    object_len: u32,
+    json: *const u8,
+    object: *const u8,
+}
+type FexcReplyFn = extern "C" fn(*mut std::ffi::c_void, *const FexcCReply);
+type FexcCompileFn = unsafe extern "C" fn(
+    *const u8,
+    usize,
+    *const u8,
+    usize,
+    FexcReplyFn,
+    *mut std::ffi::c_void,
+) -> i32;
+
+/// Sibling `libfexc.dylib` loaded once per canonical file identity (`(dev, ino)`), bypassing subprocess pipes and spin loops.
+struct InProcessFexc {
+    compile: FexcCompileFn,
+}
+unsafe impl Send for InProcessFexc {}
+unsafe impl Sync for InProcessFexc {}
+
+impl InProcessFexc {
+    fn for_binary(fexc: &Path) -> Option<Arc<Self>> {
+        use std::os::unix::fs::MetadataExt;
+        unsafe extern "C" {
+            fn dlopen(filename: *const std::ffi::c_char, flag: i32) -> *mut std::ffi::c_void;
+            fn dlsym(handle: *mut std::ffi::c_void, symbol: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+            fn dlclose(handle: *mut std::ffi::c_void) -> i32;
+        }
+        const RTLD_NOW: i32 = 0x2;
+        const RTLD_LOCAL: i32 = 0x4;
+
+        let direct = fexc.with_file_name("libfexc.dylib");
+        let path = if direct.is_file() {
+            direct
+        } else {
+            let alt = fexc.canonicalize().ok()?.with_file_name("libfexc.dylib");
+            alt.is_file().then_some(alt)?
+        };
+        let meta = std::fs::metadata(&path).ok()?;
+        let key = (meta.dev(), meta.ino());
+        static LIBS: std::sync::OnceLock<Mutex<HashMap<(u64, u64), Option<Arc<InProcessFexc>>>>> =
+            std::sync::OnceLock::new();
+        let mut map = LIBS.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = map.get(&key) {
+            return cached.clone();
+        }
+        let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
+        let handle = unsafe { dlopen(c_path.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
+        let loaded = if handle.is_null() {
+            None
+        } else {
+            let sym = unsafe { dlsym(handle, c"fexc_compile_in_process".as_ptr()) };
+            if sym.is_null() {
+                unsafe { dlclose(handle) };
+                None
+            } else {
+                Some(Arc::new(Self {
+                    compile: unsafe { std::mem::transmute::<*mut std::ffi::c_void, FexcCompileFn>(sym) },
+                }))
+            }
+        };
+        map.insert(key, loaded.clone());
+        loaded
+    }
+
+    fn compile(&self, body: &[u8]) -> Result<Reply> {
+        extern "C" fn capture(ctx: *mut std::ffi::c_void, raw: *const FexcCReply) {
+            let slot = unsafe { &mut *(ctx as *mut Option<Reply>) };
+            let r = unsafe { &*raw };
+            let json = if r.code == 0 || r.json_len == 0 {
+                Vec::new()
+            } else {
+                unsafe { std::slice::from_raw_parts(r.json, r.json_len as usize) }.to_vec()
+            };
+            let object = if r.object_len == 0 {
+                Vec::new()
+            } else {
+                unsafe { std::slice::from_raw_parts(r.object, r.object_len as usize) }.to_vec()
+            };
+            *slot = Some(Reply {
+                code: r.code,
+                json,
+                object,
+                extent: r.extent,
+                read: r.args_read,
+            });
+        }
+        if body.len() < 4 {
+            return Err("fexc_compile_in_process: short request".into());
+        }
+        let args_len = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
+        let args_end = 4 + args_len;
+        if args_end > body.len() {
+            return Err("fexc_compile_in_process: truncated args".into());
+        }
+        let args = &body[4..args_end];
+        let bytes = &body[args_end..];
+        let mut out: Option<Reply> = None;
+        let rc = unsafe {
+            (self.compile)(
+                args.as_ptr(),
+                args.len(),
+                bytes.as_ptr(),
+                bytes.len(),
+                capture,
+                (&mut out as *mut Option<Reply>).cast(),
+            )
+        };
+        if rc != 0 {
+            return Err(format!("fexc_compile_in_process returned {rc}").into());
+        }
+        out.ok_or_else(|| "fexc_compile_in_process produced no reply".into())
+    }
+}
+
 /// fexc's reply to one request (protocol in tools/fexc/fexc.cpp): its exit code (0 object, 1 no code, else an error), the
 /// JSON report (error text for an error), the object; `extent` and `read` say what the compile depended on: the guest bytes
 /// before `extent` (and their length only when `extent` reaches it) and the gating arguments with a bit in `read` (bits in
@@ -3496,9 +3618,10 @@ impl Reply {
     /// As the persistent cache stores it (the JSON only for an answer without code: nothing else reads it).
     fn payload(&self) -> Vec<u8> {
         let json: &[u8] = if self.code == 0 { &[] } else { &self.json };
-        let mut p = [self.code as u32, self.extent, self.read, json.len() as u32]
-            .map(u32::to_le_bytes)
-            .concat();
+        let mut p = Vec::with_capacity(16 + json.len() + self.object.len());
+        for w in [self.code as u32, self.extent, self.read, json.len() as u32] {
+            p.extend_from_slice(&w.to_le_bytes());
+        }
         p.extend_from_slice(json);
         p.extend_from_slice(&self.object);
         p
@@ -3714,8 +3837,8 @@ const ANSWER_RESERVE: u64 = 3 << 30;
 /// map's share with its one-element vector at its usual load, about 60 more just after the table doubles).
 const BOOKKEEPING: usize = 128;
 const MOVED_BOOKKEEPING: usize = 96;
-/// The memory cache's shards (perf chunk 13), each locked alone and bounded at a sixteenth of the caps.
-const SHARDS: usize = 16;
+/// The memory cache's shards (perf chunk 13), each locked alone and bounded at a 64th of the caps.
+const SHARDS: usize = 64;
 /// A kept answer and what it was compiled from: its RIP, the gating values (those with a bit in `read` matter) and the guest
 /// bytes before the compile's extent (`whole`: the extent reached their end, so their length matters too); `owner`: the vCPU
 /// that put it in the map (a compile or a disk answer). Kept by reference (perf chunk 13): another vCPU's insert may drop it
@@ -4108,6 +4231,7 @@ pub struct Answers {
     /// PIC study: bounded FIFO cache of the fingerprints ([`Entry::fingerprint`]) of answers dropped with a generation,
     /// with their owners, until compiled again ([`Answers::recompiled`]).
     dropped: Mutex<Dropped>,
+    has_dropped: AtomicBool,
     /// The caps over all shards: bytes and answers ([`cap_bytes`], [`CAP_ANSWERS`]).
     cap: (usize, usize),
     allowance: Arc<AnswerAllowance>,
@@ -4298,8 +4422,9 @@ impl Answers {
             supported,
             pick,
             shards: std::array::from_fn(|_| Mutex::default()),
-            waits: Default::default(),
+            waits: std::array::from_fn(|_| Default::default()),
             dropped: Mutex::default(),
+            has_dropped: AtomicBool::new(false),
             cap: (allowance.cap, answers),
             allowance: allowance.clone(),
             own_bytes: AtomicUsize::new(0),
@@ -4551,6 +4676,7 @@ impl Answers {
         for (fp, owner) in prints {
             set.insert(fp, owner);
         }
+        self.has_dropped.store(true, Release);
     }
     /// Sweeps and the answers they dropped, over the shards (the tests').
     #[cfg(test)]
@@ -4562,6 +4688,9 @@ impl Answers {
     }
     /// PIC study: `entry`, just compiled, is an answer the map dropped: the owner of the dropped one.
     fn recompiled(&self, limit: Option<u32>, entry: &Entry) -> Option<u8> {
+        if !self.has_dropped.load(Acquire) {
+            return None;
+        }
         let mut set = self.dropped.lock().unwrap_or_else(|e| e.into_inner());
         if set.map.is_empty() {
             return None;
@@ -4637,6 +4766,9 @@ const TRANSLATION_ARGS: &[u8] = b"--ext-conds\x004\0";
 pub struct Compiler {
     fexc: PathBuf,
     server: Option<Server>,
+    in_process: Option<Option<Arc<InProcessFexc>>>,
+    pub(crate) use_in_process: bool,
+    body_buf: Vec<u8>,
     supported: u64,
     /// The request body's `--feature NAME=0` arguments for `supported`, NUL-terminated (formatted once: `body_with`).
     feature_args: Vec<u8>,
@@ -4717,6 +4849,7 @@ pub struct Compiler {
     /// `--x87-gated`, `--wait-gated`, `--x87-fpcr`, `--simd-unmasked`, `--x87-unmasked`, and (without AFP) `--daz` and `--ftz`
     /// arguments, and (AFP accurate plan chunk 1) `--accurate`.
     pub(crate) x87: Vec<String>,
+    x87_fast: X87Gating,
     /// AFP accurate plan chunk 1: the process runs in accurate floating-point mode (`--fp accurate`). Fixed for the process; the
     /// vCPU's [`exec::Cpu::accurate_fp`] is set from it in [`run`], and only a host without AFP then changes code (key bit 32).
     pub accurate_fp: bool,
@@ -4784,46 +4917,71 @@ const AFP: usize = admission::index("afp");
 /// same state is part of `Cpu::code_context`. AFP fallback chunk 1: the FPCR words follow `cpu.no_afp`, which must agree with
 /// `supported`'s afp bit (the value fexc is told: [`run`] sets the one from the other, so a disagreement is a host bug that
 /// would key shared code wrongly).
+#[derive(Clone, Copy, Default)]
+struct X87Gating {
+    x87_gated: bool,
+    wait_gated: bool,
+    fpcr: u64,
+    simd_unmasked: u64,
+    x87_unmasked: u64,
+    daz: bool,
+    ftz: bool,
+    accurate: bool,
+}
+
+impl X87Gating {
+    fn compute(cpu: &exec::Cpu, supported: u64) -> Self {
+        assert_eq!(
+            cpu.no_afp != 0,
+            supported & 1 << AFP == 0,
+            "Cpu::no_afp disagrees with the features fexc is told"
+        );
+        Self {
+            x87_gated: cpu.cr0 & (exec::CR0_EM | exec::CR0_TS) != 0,
+            wait_gated: cpu.cr0 & (exec::CR0_TS | exec::CR0_MP) == exec::CR0_TS | exec::CR0_MP,
+            fpcr: u64::from(exec::x87_fpcr(cpu.fcw, cpu.mxcsr, cpu.no_afp != 0, cpu.accurate_fp)),
+            simd_unmasked: u64::from(exec::simd_unmasked(cpu.mxcsr)),
+            x87_unmasked: u64::from(exec::x87_unmasked(cpu.fcw)),
+            daz: exec::daz_key(cpu.mxcsr, cpu.no_afp != 0) != 0,
+            ftz: exec::ftz_key(cpu.mxcsr, cpu.no_afp != 0) != 0,
+            accurate: exec::accurate_key(cpu.accurate_fp, cpu.no_afp) != 0,
+        }
+    }
+    #[cfg(test)]
+    fn to_args(self) -> Vec<String> {
+        let mut args = vec![];
+        if self.x87_gated {
+            args.push("--x87-gated".into());
+        }
+        if self.wait_gated {
+            args.push("--wait-gated".into());
+        }
+        if self.fpcr != 0 {
+            args.extend(["--x87-fpcr".into(), format!("{:#x}", self.fpcr)]);
+        }
+        for (name, unmasked) in [
+            ("--simd-unmasked", self.simd_unmasked),
+            ("--x87-unmasked", self.x87_unmasked),
+        ] {
+            if unmasked != 0 {
+                args.extend([name.into(), format!("{unmasked:#x}")]);
+            }
+        }
+        for (name, on) in [("--daz", self.daz), ("--ftz", self.ftz)] {
+            if on {
+                args.push(name.into());
+            }
+        }
+        if self.accurate {
+            args.push("--accurate".into());
+        }
+        args
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn x87_args(cpu: &exec::Cpu, supported: u64) -> Vec<String> {
-    assert_eq!(
-        cpu.no_afp != 0,
-        supported & 1 << AFP == 0,
-        "Cpu::no_afp disagrees with the features fexc is told"
-    );
-    let mut args = vec![];
-    if cpu.cr0 & (exec::CR0_EM | exec::CR0_TS) != 0 {
-        args.push("--x87-gated".into());
-    }
-    if cpu.cr0 & (exec::CR0_TS | exec::CR0_MP) == exec::CR0_TS | exec::CR0_MP {
-        args.push("--wait-gated".into());
-    }
-    match exec::x87_fpcr(cpu.fcw, cpu.mxcsr, cpu.no_afp != 0, cpu.accurate_fp) {
-        0 => {}
-        fpcr => args.extend(["--x87-fpcr".into(), format!("{fpcr:#x}")]),
-    }
-    for (name, unmasked) in [
-        ("--simd-unmasked", exec::simd_unmasked(cpu.mxcsr)),
-        ("--x87-unmasked", exec::x87_unmasked(cpu.fcw)),
-    ] {
-        if unmasked != 0 {
-            args.extend([name.into(), format!("{unmasked:#x}")]);
-        }
-    }
-    // AFP fallback chunk 3a (rows 4-6): without AFP only, DAZ and effective FTZ, which `code_context` keys too.
-    for (name, on) in [
-        ("--daz", exec::daz_key(cpu.mxcsr, cpu.no_afp != 0)),
-        ("--ftz", exec::ftz_key(cpu.mxcsr, cpu.no_afp != 0)),
-    ] {
-        if on != 0 {
-            args.push(name.into());
-        }
-    }
-    // AFP accurate plan chunk 1: accurate mode without AFP only (`code_context` bit 32, the same condition), so accurate mode on an
-    // AFP host changes no request.
-    if exec::accurate_key(cpu.accurate_fp, cpu.no_afp) != 0 {
-        args.push("--accurate".into());
-    }
-    args
+    X87Gating::compute(cpu, supported).to_args()
 }
 /// Whether `cpu`'s controls gate SSE instructions (SDM Vol.3 Table 2-2, Vol.2 2.5: #UD with CR0.EM or without CR4.OSFXSR,
 /// #NM with CR0.TS). Blocks are made under one gating state: the gating bits are part of their context
@@ -4926,6 +5084,9 @@ impl Compiler {
         Self {
             fexc: fexc.into(),
             server: None,
+            in_process: None,
+            use_in_process: true,
+            body_buf: Vec::with_capacity(256),
             supported,
             feature_args: admission::feature_overrides(supported)
                 .iter()
@@ -4962,6 +5123,7 @@ impl Compiler {
             avx_gated: false,
             alignment_gated: false,
             x87: vec![],
+            x87_fast: X87Gating::default(),
             accurate_fp: false,
             cpl0: false,
             tsc: false,
@@ -5015,12 +5177,44 @@ impl Compiler {
             }
         }
     }
+    fn set_x87(&mut self, cpu: &exec::Cpu) {
+        self.x87_fast = X87Gating::compute(cpu, self.supported);
+        self.x87.clear();
+    }
+    fn in_process(&mut self) -> Option<Arc<InProcessFexc>> {
+        if !self.use_in_process {
+            return None;
+        }
+        self.in_process
+            .get_or_insert_with(|| InProcessFexc::for_binary(&self.fexc))
+            .clone()
+    }
     /// The gating arguments' values, in fexc's `FEXC_ARG_*` order: SSE, AVX, alignment, x87, WAIT, x87 FPCR, (I5c) the
     /// unmasked SIMD and x87 exceptions, (perf chunk 15) CPL 0 and the inline TSC, (perf chunk 26) bulk REP STOS, and
     /// (AFP fallback chunk 3a) DAZ and effective FTZ, (AFP accurate plan chunk 1) accurate mode, and `--push-run`. With the
     /// block limit, the RIP's half and page offset, the bytes read (the key), the features (one map per feature set) and
     /// 32-bit code's tag ([`Compiler::at`]) that is every part of a request ([`Compiler::body_with`]).
     fn gating(&self) -> [u64; GATING] {
+        if self.x87.is_empty() {
+            let x = self.x87_fast;
+            return [
+                self.sse_gated.into(),
+                self.avx_gated.into(),
+                self.alignment_gated.into(),
+                x.x87_gated.into(),
+                x.wait_gated.into(),
+                x.fpcr,
+                x.simd_unmasked,
+                x.x87_unmasked,
+                self.cpl0.into(),
+                self.tsc.into(),
+                self.bulk.into(),
+                x.daz.into(),
+                x.ftz.into(),
+                x.accurate.into(),
+                self.push_run.into(),
+            ];
+        }
         let flag = |a: &str| u64::from(self.x87.iter().any(|x| x == a));
         let value = |a: &str| {
             let v = self
@@ -5704,83 +5898,127 @@ impl Compiler {
         })
     }
     /// The request body for `bytes` at `rip` (protocol in tools/fexc/fexc.cpp).
+    #[cfg(test)]
     fn body(&self, bytes: &[u8], rip: u64, limit: Option<u32>) -> Vec<u8> {
-        self.body_with(bytes, format!("{rip:#x}"), limit)
+        let mut buf = [0u8; 20];
+        let mut body = Vec::with_capacity(4 + 96 + self.feature_args.len() + bytes.len());
+        self.write_body_into(&mut body, bytes, fmt_hex(&mut buf, rip), limit);
+        body
     }
     /// The persistent cache's key body (perf chunk 4): the request with the RIP replaced by its half and page offset, as the
     /// memory cache keys answers.
     fn disk_body(&self, bytes: &[u8], rip: u64, limit: Option<u32>) -> Vec<u8> {
-        self.body_with(
-            bytes,
-            format!(
-                "{}:{:#x}",
-                if rip >> 63 != 0 { 'k' } else { 'u' },
-                rip & 0xfff
-            ),
-            limit,
-        )
+        let mut buf = [0u8; 22];
+        let hex = {
+            let mut tmp = [0u8; 20];
+            let s = fmt_hex(&mut tmp, rip & 0xfff);
+            buf[0] = if rip >> 63 != 0 { b'k' } else { b'u' };
+            buf[1] = b':';
+            buf[2..2 + s.len()].copy_from_slice(s);
+            &buf[..2 + s.len()]
+        };
+        let mut body = Vec::with_capacity(4 + 96 + self.feature_args.len() + bytes.len());
+        self.write_body_into(&mut body, bytes, hex, limit);
+        body
     }
     /// The request body: its NUL-terminated arguments' length (u32), the arguments, then `bytes`. Built for every compile
     /// and every persistent-cache key, so written straight into one buffer (the feature arguments formatted once); the bytes
     /// are the persistent cache's key, unchanged (`body_bytes_are_unchanged`).
+    #[cfg(test)]
     fn body_with(&self, bytes: &[u8], rip: String, limit: Option<u32>) -> Vec<u8> {
         let mut body = Vec::with_capacity(4 + 96 + self.feature_args.len() + bytes.len());
+        self.write_body_into(&mut body, bytes, rip.as_bytes(), limit);
+        body
+    }
+    fn write_body_into(&self, body: &mut Vec<u8>, bytes: &[u8], rip: &[u8], limit: Option<u32>) {
+        body.clear();
         body.extend([0; 4]);
         let arg = |body: &mut Vec<u8>, a: &[u8]| {
             body.extend_from_slice(a);
             body.push(0);
         };
-        for a in [&b"--profile"[..], b"slice1", b"--rip", rip.as_bytes()] {
-            arg(&mut body, a);
+        for a in [&b"--profile"[..], b"slice1", b"--rip", rip] {
+            arg(body, a);
         }
         if self.bits32 {
-            arg(&mut body, b"--bitness");
-            arg(&mut body, b"32");
+            arg(body, b"--bitness");
+            arg(body, b"32");
             for (on, a) in self.null_segments.into_iter().zip([&b"--fs-null"[..], b"--gs-null", b"--ds-null", b"--es-null"]) {
                 if on {
-                    arg(&mut body, a);
+                    arg(body, a);
                 }
             }
             for (on, a) in self.limited_segments.into_iter().zip([&b"--fs-limited"[..], b"--gs-limited"]) {
                 if on {
-                    arg(&mut body, a);
+                    arg(body, a);
                 }
             }
         }
         if let Some(n) = limit {
-            arg(&mut body, b"--max-insts");
-            arg(&mut body, n.to_string().as_bytes());
+            let mut dec = [0u8; 12];
+            arg(body, b"--max-insts");
+            arg(body, fmt_dec(&mut dec, n));
         }
         body.extend_from_slice(&self.feature_args);
         if self.push_run {
-            arg(&mut body, b"--push-run");
+            arg(body, b"--push-run");
         }
-        arg(&mut body, b"--narrow-cmp");
+        arg(body, b"--narrow-cmp");
         for (on, a) in [
             (self.sse_gated, &b"--sse-gated"[..]),
             (self.avx_gated, b"--avx-gated"),
             (self.alignment_gated, b"--alignment-gated"),
         ] {
             if on {
-                arg(&mut body, a);
+                arg(body, a);
             }
         }
-        for a in &self.x87 {
-            arg(&mut body, a.as_bytes());
+        if self.x87.is_empty() {
+            let x = self.x87_fast;
+            if x.x87_gated {
+                arg(body, b"--x87-gated");
+            }
+            if x.wait_gated {
+                arg(body, b"--wait-gated");
+            }
+            let mut hex = [0u8; 20];
+            if x.fpcr != 0 {
+                arg(body, b"--x87-fpcr");
+                arg(body, fmt_hex(&mut hex, x.fpcr));
+            }
+            for (name, unmasked) in [(&b"--simd-unmasked"[..], x.simd_unmasked), (b"--x87-unmasked", x.x87_unmasked)] {
+                if unmasked != 0 {
+                    arg(body, name);
+                    arg(body, fmt_hex(&mut hex, unmasked));
+                }
+            }
+            if x.daz {
+                arg(body, b"--daz");
+            }
+            if x.ftz {
+                arg(body, b"--ftz");
+            }
+            if x.accurate {
+                arg(body, b"--accurate");
+            }
+        } else {
+            for a in &self.x87 {
+                arg(body, a.as_bytes());
+            }
         }
         if self.bits32 && self.x87_guess != 0 {
-            arg(&mut body, b"--x87-guess");
-            arg(&mut body, format!("{:#x}", self.x87_guess).as_bytes());
+            let mut hex = [0u8; 20];
+            arg(body, b"--x87-guess");
+            arg(body, fmt_hex(&mut hex, self.x87_guess));
         }
         for (on, a) in [(self.cpl0, &b"--cpl0"[..]), (self.tsc, b"--tsc"), (self.bulk, b"--bulk"), (!self.inline_gather, b"--no-inline-gather"), (!self.inline_string, b"--string-svc")] {
             if on {
-                arg(&mut body, a);
+                arg(body, a);
             }
         }
         let n = (body.len() - 4) as u32;
         body[..4].copy_from_slice(&n.to_le_bytes());
         body.extend_from_slice(bytes);
-        body
     }
     /// fexc's reply to the request for `bytes` at `rip` and the RIP it was compiled at: from the persistent cache when `disk`
     /// (an answer for any RIP of that half and offset, stored with its RIP), else from the server (then stored); the
@@ -5814,41 +6052,64 @@ impl Compiler {
             }
             return Ok((reply, at));
         }
-        let body = self.body(bytes, rip, limit);
+        let mut rip_buf = [0u8; 20];
+        let mut body = std::mem::take(&mut self.body_buf);
+        self.write_body_into(&mut body, bytes, fmt_hex(&mut rip_buf, rip), limit);
         self.record_request(&body);
         let t = self.stamp();
-        if self.server.is_none() {
-            self.server = Some(Server::start(&self.fexc)?);
-        }
-        let server = self.server.as_mut().unwrap();
         #[cfg(feature = "testing")]
-        _hook.before_compile(self.compiles, server.child.id());
-        let began = Instant::now();
-        #[cfg(feature = "testing")]
-        let pid = server.child.id();
-        let response = server.request_with_posted(&body, began + self.deadline, || {
-            #[cfg(feature = "testing")]
-            _hook.compiler_posted(self.compiles, rip, pid)?;
-            Ok(())
-        });
-        let reply = match response {
-            Ok(reply) => reply,
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                let _ = server.child.kill();
-                return Err(format!(
-                    "{}: no reply within {:?}, killed",
-                    server.failed(e),
-                    self.deadline
-                ));
+        let force_subprocess = _hook.needs_subprocess();
+        #[cfg(not(feature = "testing"))]
+        let force_subprocess = false;
+        let lib = (!force_subprocess).then(|| self.in_process()).flatten();
+        let reply = if let Some(lib) = lib {
+            let began = Instant::now();
+            let reply = lib.compile(&body);
+            self.body_buf = body;
+            let reply = reply?;
+            self.slowest = self.slowest.max(began.elapsed());
+            self.compiles += 1;
+            self.charge(crate::perf::FEXC, t);
+            if let Some(r) = &mut self.perf {
+                r.sources[2] += 1;
             }
-            Err(e) => return Err(server.failed(e)),
+            reply
+        } else {
+            if self.server.is_none() {
+                self.server = Some(Server::start(&self.fexc)?);
+            }
+            let server = self.server.as_mut().unwrap();
+            #[cfg(feature = "testing")]
+            _hook.before_compile(self.compiles, server.child.id());
+            let began = Instant::now();
+            #[cfg(feature = "testing")]
+            let pid = server.child.id();
+            let response = server.request_with_posted(&body, began + self.deadline, || {
+                #[cfg(feature = "testing")]
+                _hook.compiler_posted(self.compiles, rip, pid)?;
+                Ok(())
+            });
+            self.body_buf = body;
+            let reply = match response {
+                Ok(reply) => reply,
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    let _ = server.child.kill();
+                    return Err(format!(
+                        "{}: no reply within {:?}, killed",
+                        server.failed(e),
+                        self.deadline
+                    ));
+                }
+                Err(e) => return Err(server.failed(e)),
+            };
+            self.slowest = self.slowest.max(began.elapsed());
+            self.compiles += 1;
+            self.charge(crate::perf::FEXC, t);
+            if let Some(r) = &mut self.perf {
+                r.sources[2] += 1;
+            }
+            reply
         };
-        self.slowest = self.slowest.max(began.elapsed());
-        self.compiles += 1;
-        self.charge(crate::perf::FEXC, t);
-        if let Some(r) = &mut self.perf {
-            r.sources[2] += 1;
-        }
         if reply.code >= 2 {
             return Err(format!(
                 "fexc failed at {rip:#x}: {}",
@@ -5870,6 +6131,40 @@ impl Compiler {
         Ok((reply, rip))
     }
 }
+/// Lowercase `0x...` into `buf` without allocating.
+fn fmt_hex(buf: &mut [u8; 20], mut v: u64) -> &[u8] {
+    let mut i = buf.len();
+    if v == 0 {
+        i -= 1;
+        buf[i] = b'0';
+    } else {
+        while v != 0 {
+            i -= 1;
+            let d = (v & 0xf) as u8;
+            buf[i] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
+            v >>= 4;
+        }
+    }
+    i -= 2;
+    buf[i..i + 2].copy_from_slice(b"0x");
+    &buf[i..]
+}
+
+fn fmt_dec(buf: &mut [u8; 12], mut v: u32) -> &[u8] {
+    let mut i = buf.len();
+    if v == 0 {
+        i -= 1;
+        buf[i] = b'0';
+    } else {
+        while v != 0 {
+            i -= 1;
+            buf[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+    }
+    &buf[i..]
+}
+
 /// The reply's `rep_exits`: bit i set when link point i is the self-exit of the REP string instruction that ends the block.
 fn rep_exit_mask(block: &admission::Admitted) -> u64 {
     block
@@ -6068,6 +6363,11 @@ pub trait Hook {
     /// Each admitted object, before it is staged.
     #[cfg(feature = "testing")]
     fn admitted(&mut self, _object: &mut [u8]) {}
+    /// Whether this hook needs a subprocess `fexc` server (e.g. OS signal or PID coordination).
+    #[cfg(feature = "testing")]
+    fn needs_subprocess(&self) -> bool {
+        false
+    }
     /// Before a request goes to the compile server (`server` is its process ID), after `compiles` requests reached it.
     #[cfg(feature = "testing")]
     fn before_compile(&mut self, _compiles: u64, _server: u32) {}
@@ -6808,9 +7108,16 @@ fn translation(
         .min();
     // S4: and before every armed instruction breakpoint, so each is the first instruction of a block (the resident checks
     // it there); one inside an instruction on this path is never reached and is passed over.
-    let mut breakpoints: Vec<u64> = state.cpu.code_breakpoints().filter(|&b| b > rip).collect();
+    let mut bp_buf = [0u64; 4];
+    let mut bp_len = 0;
+    if state.cpu.dr[5] & 0xff != 0 {
+        for b in state.cpu.code_breakpoints().filter(|&b| b > rip) {
+            bp_buf[bp_len] = b;
+            bp_len += 1;
+        }
+    }
     let (code, more, next_fault, cut, bytes_len, nop_run, call, bytes) = loop {
-        let limit = breakpoints.iter().copied().chain(hooks).min();
+        let limit = bp_buf[..bp_len].iter().copied().chain(hooks).min();
         let t = compiler.stamp();
         let fetched = fetched(area, state, limit)?;
         compiler.charge(crate::perf::FETCH, t);
@@ -6829,7 +7136,7 @@ fn translation(
         };
         compiler.sse_gated = sse_gated(&state.cpu);
         compiler.avx_gated = avx_gated(&state.cpu);
-        compiler.x87 = x87_args(&state.cpu, compiler.supported);
+        compiler.set_x87(&state.cpu);
         // M2 task 4: 32-bit code is compiled for the x87 stack top and tags the resident found ([`exec::State::x87_guess`]).
         compiler.x87_guess = if step { 0 } else { state.x87_guess };
         compiler.alignment_gated = state.cpu.bit_tests_cut() && !(step && state.plain_step != 0);
@@ -6863,7 +7170,14 @@ fn translation(
                     && limit != hooks
                     && limit == Some(rip + bytes.len() as u64) =>
             {
-                breakpoints.retain(|&b| Some(b) != limit)
+                let mut keep = 0;
+                for i in 0..bp_len {
+                    if Some(bp_buf[i]) != limit {
+                        bp_buf[keep] = bp_buf[i];
+                        keep += 1;
+                    }
+                }
+                bp_len = keep;
             }
             _ => {
                 // Perf chunk 12: a translate request whose block is only no-operation instructions before a system
@@ -9978,10 +10292,10 @@ mod tests {
         assert_eq!(allow_pause.used(), map_p.own_bytes.load(Acquire));
 
         // 1b. Late split reclaim across two registered maps evicts moved index and preserves exact byte invariant:
-        // Use a deterministic hash key so each of the 16 shards deterministically gets 2 page-contained RIPs (`off < 4080`).
+        // Use a deterministic hash key so each of the `SHARDS` shards deterministically gets 2 page-contained RIPs (`off < 4080`).
         let cap_split = SHARDS * 2 * size;
         let allow_split = AnswerAllowance::new(cap_split);
-        let fixed_pick = Universal([0, 1u128 << 124, 0, 0]);
+        let fixed_pick = Universal([0, 1u128 << (128 - SHARDS.trailing_zeros()), 0, 0]);
         let m1 = Answers::with_allowance_and_pick(u64::MAX, usize::MAX, allow_split.clone(), fixed_pick.clone());
         let m2 = Answers::with_allowance_and_pick(u64::MAX, usize::MAX, allow_split.clone(), fixed_pick);
         let mut shard_rips: [Vec<u64>; SHARDS] = std::array::from_fn(|_| Vec::new());
@@ -11829,6 +12143,7 @@ mod tests {
             return;
         };
         let mut c = super::Compiler::with_features(std::path::Path::new(&fexc), u64::MAX, None);
+        c.use_in_process = false;
         assert_eq!(c.finish(), None);
         assert!(matches!(
             c.compile(&[0x48, 0x01, 0xd8, 0xc3], 0x1000, false, &mut ())
@@ -11838,6 +12153,59 @@ mod tests {
         let (user, system, rss) = c.finish().unwrap();
         assert!(user + system > 0 && rss > 0, "{user} {system} {rss}");
         assert!(c.server.as_ref().unwrap().reaped);
+    }
+
+    /// With `FEXC` set beside `libfexc.dylib`, in-process compilation skips spawning `Server`, produces the exact
+    /// same admitted object as the subprocess `Server`, and respects `use_in_process = false` fallback.
+    #[test]
+    fn in_process_matches_server_and_falls_back() {
+        let Some(fexc) = std::env::var_os("FEXC") else {
+            return;
+        };
+        let fexc = Path::new(&fexc);
+        let guest = [0x48, 0x01, 0xd8, 0xc3];
+        let mut c_in = super::Compiler::with_features(fexc, u64::MAX, None);
+        let mut c_sub = super::Compiler::with_features(fexc, u64::MAX, None);
+        c_sub.use_in_process = false;
+        let Code::Block(sub_blk) = c_sub.compile(&guest, 0x1000, false, &mut ()).unwrap() else {
+            panic!("subprocess did not return block");
+        };
+        let Code::Block(in_blk) = c_in.compile(&guest, 0x1000, false, &mut ()).unwrap() else {
+            panic!("in-process did not return block");
+        };
+        assert_eq!(in_blk.object, sub_blk.object);
+        assert!(c_sub.server.is_some());
+        if fexc.with_file_name("libfexc.dylib").is_file() {
+            assert!(c_in.server.is_none());
+            assert_eq!(c_in.finish(), None);
+        }
+    }
+
+    #[test]
+    fn x87_fast_matches_x87_args() {
+        for no_afp in [0u8, 1] {
+            let supported = if no_afp != 0 { u64::MAX & !(1 << super::AFP) } else { u64::MAX };
+            for cr0 in [0u64, exec::CR0_EM, exec::CR0_TS, exec::CR0_TS | exec::CR0_MP] {
+                for (fcw, mxcsr, accurate_fp) in [
+                    (0x037fu16, 0x1f80u32, false),
+                    (0x077f, 0x9fc0, false),
+                    (0x037f, 0x9f80, true),
+                ] {
+                    let mut cpu = test_cpu(0);
+                    cpu.no_afp = u64::from(no_afp);
+                    cpu.cr0 = cr0;
+                    cpu.fcw = u64::from(fcw);
+                    cpu.mxcsr = u64::from(mxcsr);
+                    cpu.accurate_fp = u64::from(accurate_fp);
+                    let mut fast = super::Compiler::with_features(Path::new("/nonexistent"), supported, None);
+                    fast.set_x87(&cpu);
+                    let mut slow = super::Compiler::with_features(Path::new("/nonexistent"), supported, None);
+                    slow.x87 = super::x87_args(&cpu, supported);
+                    assert_eq!(fast.gating(), slow.gating());
+                    assert_eq!(fast.body(&[0x90], 0x1234, None), slow.body(&[0x90], 0x1234, None));
+                }
+            }
+        }
     }
 
     /// Perf chunk 21: a stand-in for `fexc --serve --channel FD` (a Python script; no wakes, so the host sees each reply

@@ -111,3 +111,8 @@ target_link_libraries(fexc_linktest PRIVATE fexcore)
 
 add_executable(fexc ${CMAKE_CURRENT_SOURCE_DIR}/fexc.cpp)
 target_link_libraries(fexc PRIVATE fexcore)
+
+add_library(fexc_lib SHARED ${CMAKE_CURRENT_SOURCE_DIR}/fexc.cpp)
+set_target_properties(fexc_lib PROPERTIES OUTPUT_NAME fexc)
+target_compile_definitions(fexc_lib PRIVATE FEXC_LIBRARY=1)
+target_link_libraries(fexc_lib PRIVATE fexcore)

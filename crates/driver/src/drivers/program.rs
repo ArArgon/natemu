@@ -1295,6 +1295,9 @@ impl execution::Hook for ProgramHook {
             forge_exit(object);
         }
     }
+    fn needs_subprocess(&self) -> bool {
+        self.signal_at.is_some() || self.pending_compiler.is_some()
+    }
     fn compiler_posted(&mut self, compiles: u64, rip: u64, server: u32) -> std::io::Result<()> {
         if let Some((3, peers)) = &self.flush_peers {
             peers.posted(rip);

@@ -922,21 +922,17 @@ DEF_OP(FexcMxcsr) {
 // `--bulk`, in 64-bit addressing). With IA32_MISC_ENABLE's fast-string bit set (its flag byte, which the resident writes at
 // every entry: fast strings group iterations only then, SDM Vol.1 7.3.9.3), DF = 0, RDI 8-aligned (any for bytes: every 8-byte half of a store then holds whole,
 // naturally aligned elements, each written single-copy atomically) and RCX holding n >= 1 whole 16-byte chunks: min(n, the
-// chunks that fit before RDI's page end, <= 256) stores of AL/AX/EAX/RAX repeated to 16 bytes, RDI + 16 and RCX - 16 / w after
-// each, so at every store (the site) RCX/RDI are those of an iteration boundary and no element after it is written. No flags
-// change (no flag-setting word); only x0-x2, RCX and RDI are written. Admission pins these words (structure.rs, `bulk_loop`).
-//   ldrb w0, [x28, #fast_strings]; cbz w0, S; ldrb w0, [x28, #df]; tbnz w0, #7, S; [w > 1: and x0, x11, #7; cbnz x0, S;] lsr x1, x7, #(4 - log2 w);
-//   and x0, x11, #0xfff; movz w2, #0x1000; sub x0, x2, x0; lsr x0, x0, #4; sub x2, x1, x0; and x2, x2, x2, asr #63;
-//   add x1, x0, x2; cbz x1, S; [the pattern into x2: w 4 `mov w2, w4; orr x2, x2, x2, lsl #32`, w 2 `and x2, x4, #0xffff`
-//   then lsl #16 and #32, w 1 `and x2, x4, #0xff` then lsl #8, #16, #32;]
-//   L: stp xD, xD, [x11]; add x11, x11, #16; sub x7, x7, #16/w; sub x1, x1, #1; cbnz x1, L; S:
+// chunks that fit before RDI's page end, <= 256) chunks stored in 64-byte rounds (two 32-byte `stp q0, q0, [x11]` stores,
+// each followed by RDI + 32 and RCX - 32 / w) then up to three 16-byte `stp xD, xD, [x11]` rounds (RDI + 16, RCX - 16 / w
+// after each), so at every store (each a site) RCX/RDI are those of an iteration boundary and no element after it is written.
+// No flags change (no flag-setting word); only x0-x2, v0, RCX and RDI are written. Admission pins these words (structure.rs, `bulk_loop`).
 DEF_OP(FexcRepStos) {
   const auto Op = IROp->C<IR::IROp_FexcRepStos>();
   const uint32_t W = Op->Width;
   const auto RCX = StaticRegisters[X86State::REG_RCX].X(), RDI = StaticRegisters[X86State::REG_RDI].X(), RAX = StaticRegisters[X86State::REG_RAX].X();
   constexpr auto X = ARMEmitter::Size::i64Bit;
-  ARMEmitter::ForwardLabel Skip;
-  ARMEmitter::BackwardLabel Loop;
+  ARMEmitter::ForwardLabel Skip, Tail;
+  ARMEmitter::BackwardLabel Loop64, Loop16;
   ldrb(TMP1.W(), STATE, offsetof(FEXCore::Core::CPUState, flags[FEXC_FAST_STRINGS_LOC]));
   (void)cbz(ARMEmitter::Size::i32Bit, TMP1, &Skip);
   ldrb(TMP1.W(), STATE, offsetof(FEXCore::Core::CPUState, flags[X86State::RFLAG_DF_RAW_LOC]));
@@ -961,12 +957,27 @@ DEF_OP(FexcRepStos) {
     for (uint32_t b = 8 * W; b < 64; b *= 2) orr(X, TMP3, TMP3, TMP3, ARMEmitter::ShiftType::LSL, b);
     D = TMP3;
   }
-  (void)Bind(&Loop);
+  lsr(X, TMP1, TMP2, 2);
+  (void)cbz(X, TMP1, &Tail);
+  dup(ARMEmitter::SubRegSize::i64Bit, VTMP1.Q(), D);
+  (void)Bind(&Loop64);
+  stp<ARMEmitter::IndexType::OFFSET>(VTMP1.Q(), VTMP1.Q(), RDI);
+  add(X, RDI, RDI, 32);
+  sub(X, RCX, RCX, 32 / W);
+  stp<ARMEmitter::IndexType::OFFSET>(VTMP1.Q(), VTMP1.Q(), RDI);
+  add(X, RDI, RDI, 32);
+  sub(X, RCX, RCX, 32 / W);
+  sub(X, TMP1, TMP1, 1);
+  (void)cbnz(X, TMP1, &Loop64);
+  and_(X, TMP2, TMP2, 3);
+  (void)cbz(X, TMP2, &Skip);
+  (void)Bind(&Tail);
+  (void)Bind(&Loop16);
   stp<ARMEmitter::IndexType::OFFSET>(D, D, RDI);
   add(X, RDI, RDI, 16);
   sub(X, RCX, RCX, 16 / W);
   sub(X, TMP2, TMP2, 1);
-  (void)cbnz(X, TMP2, &Loop);
+  (void)cbnz(X, TMP2, &Loop16);
   (void)Bind(&Skip);
 }
 // Bulk REP plan (docs/restructure/bulk-rep-plan.md, section 14): REP MOVSB and MOVSQ moved inside the block, decided once per
@@ -1698,6 +1709,27 @@ void Arm64JITCore::FexcRecordOp(const IR::IROp_Header* IROp, IR::Ref Node, uint3
   if ((S.kind == FEXC_SITE_STORE || S.kind == FEXC_SITE_STORE_PAIR || S.kind == FEXC_SITE_PUSH || S.kind == FEXC_SITE_PUSH_PAIR ||
        S.kind == FEXC_SITE_OTHER || S.kind == FEXC_SITE_SWAP || S.kind == FEXC_SITE_ATOMIC) && IROp->Op != IROps::OP_FEXCREPSTOS &&
       IROp->Op != IROps::OP_FEXCREPMOVS) FexcStoreSeen = true;
+  // Perf chunk 26: FexcRepStos has three stores in one op, each a STORE_PAIR site in native order: the 64-byte loop's two
+  // 32-byte `stp q0, q0` (width 32, FPR) and the 16-byte tail loop's `stp xD, xD` (width 16, GPR).
+  if (IROp->Op == IROps::OP_FEXCREPSTOS) {
+    for (uint32_t off = Begin; off < End; off += 4) {
+      uint32_t w;
+      std::memcpy(&w, CodeData.BlockBegin + off, 4);
+      const uint32_t rn = (w >> 5) & 31;
+      if (!FexcIsMemWord(w) || rn == 28 || rn == 31) continue;
+      FexcSiteInfo T = S;
+      T.native_offset = off; T.base_reg = uint8_t(rn); T.located = 1; T.imm = 0; T.index_reg = 0xff; T.extend = 0; T.shift = 0;
+      T.writeback = 0; T.writeback_delta = 0;
+      T.kind = FEXC_SITE_STORE_PAIR; T.intent = 1;
+      const bool fpr = ((w >> 26) & 1) != 0;
+      T.data_class = fpr ? 1 : 0;
+      T.width = fpr ? 32 : 16;
+      T.data_reg[0] = uint8_t(w & 31);
+      T.data_reg[1] = uint8_t((w >> 10) & 31);
+      fexc_sites.push_back(T);
+    }
+    return;
+  }
   // Bulk REP plan (section 14): FexcRepMovs has four accesses in one op, each a site in native order: the rounds' `ldp` (a
   // 16-byte load pair, read) and `stp` (store pair), the element loop's `ldr`/`ldrb` (a load, read) and `str`/`strb` (a store).
   if (IROp->Op == IROps::OP_FEXCREPMOVS) {

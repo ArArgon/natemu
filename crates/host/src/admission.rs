@@ -483,7 +483,6 @@ pub(crate) fn admit_request(
 struct Scratch {
     sites: Vec<Site>,
     maps: Vec<Site>,
-    unmapped: Vec<Site>,
     fma: Vec<Site>,
     rest: Vec<Site>,
     pcs: Vec<PcEntry>,
@@ -822,12 +821,15 @@ fn admit_records(
     // check stubs placed after the body.
     // M2 task 4: the x87 maps are no access and no stub: apart, each a well-formed record at an instruction's start (a PC-table
     // entry of its guest offset). A wrong map could only give the guest a wrong x87 state of its own.
-    let (mut maps, mut unmapped) = (emptied(&mut s.maps), emptied(&mut s.unmapped));
+    let (mut maps, mut fma, mut rest) = (emptied(&mut s.maps), emptied(&mut s.fma), emptied(&mut s.rest));
     for x in &sites {
-        if x.kind == object::kind::X87MAP { maps.push(*x) } else { unmapped.push(*x) }
+        match x.kind {
+            object::kind::X87MAP => maps.push(*x),
+            object::kind::FMA => fma.push(*x),
+            _ => rest.push(*x),
+        }
     }
     s.sites = sites;
-    let sites = unmapped;
     for s in &maps {
         if object::x87_map(s).is_none()
             || s.guest_offset >= h.guest_bytes
@@ -836,11 +838,7 @@ fn admit_records(
             return fail(&format!("x87 map at native offset {:#x}", s.native_offset));
         }
     }
-    let (mut fma, mut rest) = (emptied(&mut s.fma), emptied(&mut s.rest));
-    for x in &sites {
-        if x.kind == object::kind::FMA { fma.push(*x) } else { rest.push(*x) }
-    }
-    (s.maps, s.unmapped) = (maps, sites);
+    s.maps = maps;
     for s in &fma {
         if !site_fields_valid(s, &h, region) || !fma_site_ok(s) {
             return fail(&format!("FMA check site at native offset {:#x}", s.native_offset));

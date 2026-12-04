@@ -45,6 +45,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <mutex>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -651,7 +652,7 @@ static int Configure(Setup& s) {   // (Prepare has run for this request)
   hf.HostType = HostFeatures::HostTypeEnum::Linux;
   s.hf = hf;
 
-  static std::map<std::string, Ctx*> kept;
+  static auto& kept = *new std::map<std::string, Ctx*>();
   std::string key = st.profile + (st.dense_pc ? "|d" : "|s") + (st.end_marker ? "e|" : "n|") + std::to_string(st.dcache_line_log2) + "|";
   for (auto& f : table) key += f.get(hf) ? '1' : '0';
   for (auto& c : s.sets) key += "|" + std::to_string(int(c.first)) + "=" + c.second;
@@ -1357,7 +1358,7 @@ static void SendReply(const Reply& r, uint32_t n) {
 // first "--rip" token, with that value's offset; a list is kept only when that token is the value the parse used (the last
 // --rip's), so an unusual list (two --rip, "--rip" as another option's value) is parsed every time, as before.
 // ponytail: unbounded map; a server sees as many entries as the host has distinct settings (6 in an installer boot).
-static std::unordered_map<std::string, Setup> Setups;
+static auto& Setups = *new std::unordered_map<std::string, Setup>();
 
 // One request: the argument strings (NUL-terminated, a[alen - 1] == 0 when alen) and the guest bytes.
 static void Compile(const char* a, size_t alen, const uint8_t* bytes, size_t size, Reply& r) {
@@ -1373,7 +1374,8 @@ static void Compile(const char* a, size_t alen, const uint8_t* bytes, size_t siz
   }
   // The kept setup of the last request that had one, compared with these arguments in place: most requests repeat the
   // last one's arguments but for the RIP, and then the key is neither built nor hashed.
-  static std::string key, last_key;
+  static auto& key = *new std::string();
+  static auto& last_key = *new std::string();
   static Setup* last = nullptr;
   const bool same = last && vo != SIZE_MAX && last_key.size() == vo + (alen - ve) + sizeof vo &&
                     !memcmp(last_key.data() + last_key.size() - sizeof vo, &vo, sizeof vo) && !memcmp(last_key.data(), a, vo) &&
@@ -1386,23 +1388,58 @@ static void Compile(const char* a, size_t alen, const uint8_t* bytes, size_t siz
   if (kept) {
     s = kept;
     rip = strtoull(a + vo, nullptr, 0);
-    if ((r.code = CheckWindow(rip, s->bitness, size))) return;
+    if ((r.code = CheckWindow(rip, s->bitness, size))) { Served = nullptr; return; }
     Prepare(*s, rip, bytes, size);
   } else {
     std::vector<std::string> args {"fexc"};
     for (size_t i = 0; i < alen; i += args.back().size() + 1) args.push_back(a + i);
     Setup fresh;
-    if ((r.code = ParseArgs(args, fresh, true)) || (r.code = CheckWindow(fresh.rip, fresh.bitness, size))) return;
+    if ((r.code = ParseArgs(args, fresh, true)) || (r.code = CheckWindow(fresh.rip, fresh.bitness, size))) { Served = nullptr; return; }
     Prepare(fresh, fresh.rip, bytes, size);
-    if ((r.code = Configure(fresh))) return;
+    if ((r.code = Configure(fresh))) { Served = nullptr; return; }
     rip = fresh.rip;
     if (vo != SIZE_MAX && fresh.rip_arg == guess) { s = last = &Setups.emplace(key, std::move(fresh)).first->second; last_key = key; }
-    else { static Setup once; once = std::move(fresh); s = &once; }
+    else { static auto& once = *new Setup(); once = std::move(fresh); s = &once; }
   }
   r.code = CompileRequest(*s, rip, bytes, size, &r);
   r.extent = uint32_t(std::min<uint64_t>(Extent, UINT32_MAX));
   r.args_read = fexc_args_read;
+  Served = nullptr;
 }
+#ifdef FEXC_LIBRARY
+struct FexcCReply {
+  int32_t code;
+  uint32_t extent;
+  uint32_t args_read;
+  uint32_t json_len;
+  uint32_t object_len;
+  const uint8_t* json;
+  const uint8_t* object;
+};
+using FexcReplyFn = void (*)(void* ctx, const FexcCReply* reply);
+
+extern "C" __attribute__((visibility("default")))
+int fexc_compile_in_process(const char* args, size_t args_len,
+                            const uint8_t* bytes, size_t bytes_len,
+                            FexcReplyFn cb, void* ctx) {
+  if (!cb || (args_len && (!args || args[args_len - 1] != '\0')) || (bytes_len && !bytes)) return -1;
+  static auto& mu = *new std::mutex();
+  static auto& rep = *new Reply();
+  std::lock_guard<std::mutex> lk(mu);
+  Compile(args, args_len, bytes, bytes_len, rep);
+  const FexcCReply out {
+    int32_t(rep.code),
+    rep.extent,
+    rep.args_read,
+    uint32_t(rep.json.size()),
+    uint32_t(rep.object.size()),
+    reinterpret_cast<const uint8_t*>(rep.json.data()),
+    rep.object.data(),
+  };
+  cb(ctx, &out);
+  return 0;
+}
+#else
 // mode "reuse" (the default): every request in this process, in the kept context of its configuration (CompileRequest);
 // "fork" (debugging): each request in a forked child of a server that never compiles, so nothing at all crosses requests and
 // a crash costs one request (about 0.5 ms more per request).
@@ -1489,3 +1526,4 @@ int main(int argc, char** argv) {
   fflush(nullptr);
   _exit(code);
 }
+#endif

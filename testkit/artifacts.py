@@ -262,6 +262,9 @@ def fexc() -> pathlib.Path:
         try:
             _run(['sh', root / 'tools/fexc/build.sh', scratch], cwd=root)
             cache.clone(scratch / 'obj/fexc', out / 'fexc')
+            dylib = scratch / 'obj/libfexc.dylib'
+            if dylib.is_file():
+                cache.clone(dylib, out / 'libfexc.dylib')
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
             subprocess.run(['git', '-C', str(root / 'third_party/FEX'), 'worktree', 'prune'], capture_output=True)

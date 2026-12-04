@@ -154,8 +154,9 @@ WANT = {'afp': {}, 'no_afp': {
         'entry fex_other*2 fex_const*4 fex_alu*2 fex_const fex_alu*2 fex_const fex_alu*3 fex_const fex_alu*2 '
         'fex_state fex_alu*3 fex_mem guard_check*2 fex_alu exit_computed*2 stub',
     'kernel: rep stosb (bulk)':
-        'entry fex_state fex_branch fex_state fex_branch fex_alu*2 fex_const fex_alu*5 fex_branch fex_alu*4 '
-        'fex_mem fex_alu*3 fex_branch*2 fex_mem fex_state fex_alu*2 fex_branch exit_literal*6 literal',
+        'entry fex_state fex_branch fex_state fex_branch fex_alu*2 fex_const fex_alu*5 fex_branch fex_alu*5 '
+        'fex_branch fex_simd fex_mem fex_alu*2 fex_mem fex_alu*3 fex_branch fex_alu fex_branch fex_mem '
+        'fex_alu*3 fex_branch*2 fex_mem fex_state fex_alu*2 fex_branch exit_literal*6',
     '32: push ebx; call +0; ret':
         'entry stack_check*2 fex_mem fex_const*2 fex_other fex_mem*2 guard_check*2 fex_alu exit_computed*2 '
         'stub*2',
