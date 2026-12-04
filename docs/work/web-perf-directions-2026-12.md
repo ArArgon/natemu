@@ -148,3 +148,68 @@ Confirming **`adabc852` profiles** (`boot-1` sums on M4; counters from `unified`
 ### 4.5 Remaining Direction-2 Follow-up
 
 `link_none.moved` remains high (`7.40M` Firefox, `15.86M` Chromium) because non-linking CPL-3 `RDTSC`/`CPUID`/`XGETBV`/`NOP_RUN` helpers, `rep_exit`, and dispatch declines still enter `svc::LINK`; filtering or handling those without `svc::LINK` traps (alongside Directions 1, 3, and 4) is the next highest-leverage runtime dispatch follow-up.
+
+---
+
+## 5. Wave-2 Non-Interpreter Parallel Tracks, Pooling, Review, and Final Verification (December 4, 2026)
+
+Five parallel tracks (excluding Tier-0 / interpreter directions) were prototyped in isolated worktrees on top of `dir2-dispatch-perf` (`272b7851` = `adabc852` + doc/benchmark updates), screened independently on the M4 machines, stacked onto `dir2-dispatch-perf`, reviewed independently, hardened in `ce945856`, and verified across all four Macs.
+
+### 5.1 Phase 0 Arena Ceiling & Track A (`exp-w2-arena`) Drop
+
+- **Arena sizing on 16 GiB M4s (`machine.shared_code_mib`):**
+  - On Mac mini M4 (`8 GiB` VM RAM), `machine.shared_code_mib = 1536` eliminated `resets.code` (`3 -> 0`) but caused `1.77–1.78 GiB` swap and regressed Chromium `desktop-kde-browser-profile` (`4.842 -> 4.092`) and unprofiled `desktop-kde-browser` (`5.081 -> 4.296`).
+  - On Rented M4 (`0` swap), `1536` / `1024 MiB` eliminated `resets.code` (`1 -> 0`) but grew L2 (`64 -> 128–192 MiB`), adding `+1.6–1.8 s` to `guest` and regressing Firefox `speedometer-natemu` (`3.983 -> 3.923` unprofiled; `3.822` and `3.815` profiled).
+- **Lock-free dead-chunk reclamation:** Rejected as unsound under untracked `Form::Guarded`/`GuardedPic` branches and async SGI drain; **Track A (`exp-w2-arena`) dropped**.
+
+### 5.2 Parallel Track Screening (Same-Machine M4)
+
+| Track (`branch` -> `dir2-dispatch-perf` commit) | Scope | Same-Machine M4 Screening Results | Decision |
+| --- | --- | --- | --- |
+| Track A (`exp-w2-arena`) | Oversized code arena / dead-chunk reclamation | Regressed MM4 (`4.842 -> 4.092` / `5.081 -> 4.296`) and RM4 (`3.983 -> 3.923`) | **Dropped** |
+| Track B1 (`exp-w2-link-moved` -> `e2eb62d0`) | Inline CPL-3 64-bit `RDTSC` under `CR4.TSD=0` (`CODE_CONTEXT_BITS = 37`, bit 36 `cpl==3 && CR4.TSD`); in-frame `try_frame_sys` (`RDTSC`/`RDTSCP`/`CPUID`/`XGETBV`/`NOP_RUN`, `page_record::answer_or_walk` in `sys_fast`); in-frame `try_rep_exit_zero` (`RCX == 0`); `u4-link-moved` + `u4-link-moved-mutated` | MM4 Chromium **`4.952`** (`+2.3%` vs `4.842`, `link_none.moved -46.3%`, `link -26.5%`); RM4 Firefox **`3.871`** (`link_none.moved -42.1%`, `link -26.4%`, `revalidate -34.3%`); RM4 WTB `8.96` (`link -18.5%`) | **Kept** (`e2eb62d0`) |
+| Track B2 (`exp-w2-el0-l2`, `fb4405b3`) | Extra 6 MiB EL0-RO L2 table | Regressed all 3 targets: MM4 Chromium **`4.814`** (`216.84s`), RM4 Firefox **`3.794`**, RM4 WTB **`8.73`** (`-4.2%`) | **Dropped** |
+| Track C1 (`exp-w2-shadow-fast` -> `4ba031b2`) | O(1) 512 KiB 4-way `PC_HINTS_TABLE` (preserving `LOOKUP_BYTES = 78 MiB`); single-walk `fault_around` (`valid_table`/`fill_table` + `fault_around::Adaptive`); lean `abort_fast` (`install_returning`) | MM4 Chromium **`5.040`** (`+4.1%`, `abort -25.8%`, `miss -16.4%`); RM4 WTB **`9.18`** (`abort -53.4%`, `shadow+abort -18.1%`); RM4 Firefox **`3.861`** profiled (`abort -40.0%`, `miss -13.3%`) / **`3.977`** unprofiled | **Kept** (`4ba031b2`) |
+| Track C2 (`exp-w2-compile-fast` -> `e6be144f`) | 64B unrolled `FexcRepStos` (`stp q0, q0, [x11]`, pinned in `admission/structure.rs`, 26 `boot.digests` entries, zero `third_party/FEX` edits); in-process `libfexc.dylib`; slimmed `host_work` (`SHARDS=64`, `has_dropped`, zero-alloc formatters, single-pass `admit_records`) | MM4 Chromium **`4.954`** (`+2.3%`, `TodoMVC-jQuery 384.3ms`, `Charts-chartjs 399.6ms`); RM4 Firefox **`3.870`** (`host 27.763s` vs `~29.9s`); RM4 WTB **`9.09`** (`106.24s`) | **Kept** (`e6be144f`) |
+
+### 5.3 Wave-3 Aggregation, Independent Soundness Review & Hardening (`ce945856`)
+
+Tracks B1 (`e2eb62d0`), C1 (`4ba031b2`), and C2 (`e6be144f`) stacked cleanly on `272b7851`. An independent `pro` soundness review found **1 P0**, **2 P1**, and **1 P2**, all fixed and committed in `ce945856`:
+
+1. **P0 — `ProgramHook::needs_subprocess()` missing `flush_peers` (`crates/driver/src/drivers/program.rs`):** Added `|| self.flush_peers.is_some()` so `--flush-peers` (`shared-flush-private`) routes through subprocess/barrier mode rather than `libfexc.dylib`; added unit test `program_hook_needs_subprocess_covers_flush_peers` (with `Doorbell::none()` exposed under `feature = "testing"` in `crates/host/src/vm.rs`). **Negative mutation:** reverting this check failed both `program_hook_needs_subprocess_covers_flush_peers` and `shared-flush-private@4-{default,one}` (`timeout waiting for peer hold/release: compiler false`).
+2. **P1 — `Verifier::bulk_loop` missing 32-bit guard (`crates/host/src/admission/structure.rs`):** Added `if self.c.bits32 { return None; }` and unit test `bulk_rep_stos_loops_are_pinned` calling `structure::check` directly (`bits32: false` -> `bulk = true`, `bits32: true` -> `"not forward"`). **Negative mutation:** reverting the check failed `bulk_rep_stos_loops_are_pinned` (`guest-RIP move at 0xb4`).
+3. **P1 — `rip == s.stop_at` guards in fast paths (`crates/runtime/src/execution.rs`):** Added `rip == s.stop_at` checks in `sys_fast`, `try_frame_sys` (`NOP_RUN` loop), `miss_fast`, and `guard_miss_fast`, plus `u4-stop-at-fast` (`tests/system/run_u4.py`, `tests/system/family.toml`). Documented transparently as defense-in-depth for self-owned blocks across sequential `execution::run()` calls: mutating those four checks out still passed `u4-stop-at-fast` because `admit()`/`debug_refuses()` already guards peer-owned blocks.
+4. **P2 — `Answers::forget` `has_dropped` ordering (`crates/host/src/execution.rs`):** Moved `self.has_dropped.store(true, Release)` inside the `self.dropped.lock()` critical section.
+5. **System test alignment (`tests/system/run_k1.py`):** Switched `miss-system` from `CPUID` (`0fa2`, now handled in-frame by `try_frame_sys`) to CPL-0 `WBINVD` (`0f09`), keeping `0fa2` for `l1-dup`.
+
+### 5.4 Wave-4 Interleaved Unprofiled M4 A/Bs, Confirming Profiles, Canaries, and 4-Mac Verification (`ce945856`)
+
+**Interleaved Unprofiled Browser A/Bs (`main` `aa262cc9` vs pooled `dir2-dispatch-perf` `ce945856`):**
+
+| Machine / Suite | `main` (`aa262cc9`) | `dir2-dispatch-perf` (`ce945856`) | Delta (same-machine, non-overlapping) |
+| --- | --- | --- | --- |
+| **Mac mini M4** (`desktop-kde-browser`, Chromium, 3× interleaved) | Score: `4.915, 4.942, 4.902` (median **`4.915`**)<br>Wall: `210.11, 211.51, 224.34s` (median **`211.51s`**) | Score: `5.218, 5.195, 5.145` (median **`5.195`**)<br>Wall: `202.92, 199.85, 203.82s` (median **`202.92s`**) | **`+5.7%`** score (`-8.6 s` wall); **16/20** suites faster (`TodoMVC-React-Complex-DOM -13.7%`, `TodoMVC-React-Redux -11.5%`, `NewsSite-Next -10.8%`, `Perf-Dashboard -9.0%`, `ES6-Webpack-Complex-DOM -8.8%`, `TodoMVC-Vue -8.2%`, `TodoMVC-Svelte-Complex-DOM -8.1%`, `Angular-Complex-DOM -6.9%`; `Charts-chartjs +16.1%`, `TodoMVC-JavaScript-ES5 +6.8%`) |
+| **Rented M4** (`speedometer-natemu`, Firefox, 2× 3-boot = 6 boots/side) | Score: `3.950, 3.938, 3.905, 3.878, 3.914, 3.907` (median **`3.910`**, mean **`3.915`**)<br>Geomean: median **`259.47 ms`** | Score: `4.077, 4.058, 4.057, 4.032, 4.032, 4.009` (median **`4.045`**, mean **`4.044`**)<br>Geomean: median **`250.81 ms`** | **`+3.4%`** median score (`-3.3%` geomean); **19/20** suites faster (`Charts-chartjs -26.5%`, `TodoMVC-Svelte-Complex-DOM -5.9%`, `TodoMVC-React-Complex-DOM -5.6%`, `TodoMVC-Preact-Complex-DOM -5.2%`, `NewsSite-Next -4.7%`, `TodoMVC-Lit-Complex-DOM -4.4%`, `Editor-CodeMirror -4.3%`, `Angular-Complex-DOM -4.2%`; only `React-Stockcharts-SVG +17.2%`) |
+
+**Confirming Profiles (`ce945856`):**
+- **Mac mini M4 `desktop-kde-browser-profile`:** score **`5.079`**, `211.35s` (`guest 145.234s`, `host 62.962s` [`fexc 29.856s`, `admit 6.569s`, `lookup 4.731s`, `keep 3.634s`], `miss 16.690s`, `shadow 16.372s`, `lookup 16.065s`, `link 9.163s`, `abort 8.503s`, `revalidate 1.078s`; `link_trips 14,756,277`, `link_none.moved 8,582,406` [-45.9% vs `adabc852` `15.86M`], `sys_current_misses 14,028,339`, `resets.code 3`).
+- **Rented M4 `speedometer-profile`:** score **`3.943`**, `geomean_ms 257.68 ms` (`guest 61.606s`, `host 26.412s` [`fexc 13.471s`, `admit 3.071s`], `miss 7.095s`, `lookup 6.635s`, `shadow 5.853s`, `link 3.369s`, `abort 2.362s`, `revalidate 0.413s`; `link_trips 6,431,782`, `link_none.moved 4,299,489` [-41.9% vs `adabc852` `7.40M`], `sys_current_misses 6,380,203`, `resets.code 1`).
+- **Rented M4 `web-tooling-profile`:** **`9.33` runs/s**, `101.44s` (`guest 117.628s`, `shadow 14.313s`, `host 9.193s` [`fexc 4.780s`, `admit 1.124s`], `miss 3.967s`, `lookup 2.243s`, `abort 2.217s` [-51.7% vs `adabc852` `4.59s`], `link 1.341s`, `enter 0.502s`).
+
+**Rented M4 Non-Browser Canaries (`baa5b6dc` baseline vs `ce945856`, cold / warm `wall_s`, all `verified=True`):**
+- `guest-build`: `6.095 / 4.799s` -> `6.178 / 4.771s` (`guest 6.15 / 4.80s`)
+- `guest-hackbench`: `11.148 / 11.144s` -> **`10.851 / 10.870s`** (`guest 10.84 / 10.88s`, **`-2.7% / -2.5%`**)
+- `guest-locks`: `3.443 / 3.322s` -> `3.483 / 3.378s` (`guest 3.44 / 3.41s`)
+- `guest-mem`: `6.930 / 6.665s` -> **`6.549 / 6.535s`** (`guest 6.53 / 6.58s`, **`-5.5% / -2.0%`**)
+- `guest-sqlite`: `3.809 / 3.547s` -> `3.742 / 3.565s` (`guest 3.73 / 3.55s`)
+
+**Multi-Mac Correctness Verification (`ce945856`):**
+- **M3 (`Kawaii-MacAir-3.local`, incl. AFP):**
+  - `tests/unit -k rust-afp`: `5 passed, 268 skipped, 85 deselected` (`57.57s`)
+  - `tests/fp -k "True"`: `2,328 passed, 2,330 deselected` (`117.49s`)
+  - `tests/devices`: `56 passed` (`58.17s`)
+  - `tests/system -k "not k1-qemu-reference"`: `15,678 passed, 268 skipped, 40 deselected` (`33m 14s`)
+- **M2 Max (local):**
+  - `./tools/natemu-test run` (`boot, devices, diag, faults, fp, interp, io, programs, smp, static, system, unit`): `106,380 passed, 1,116 skipped, 530 deselected, 242 excluded, 2,329 not-runnable, 1 known-bug-passed` (`47m 48s`).
+  - `1` expected diff on `tests/static/family.toml::fexc/fexc-replay` (`1,112` diffs across `53,247` recorded requests against `fexc@main`, all from the intentional 64-byte `FexcRepStos` codegen in Track C2).
+  - `6` load-contention timing flakes under 8-core saturation (`k1-pic-flush`, `k2-stifirst`, `shared-stop-flush`, `u4-guard-xkill-far`, `exit-fw-natemu`, and `rust/all::channel_detects_a_dead_or_hung_server` at `2.396s` / `2.208s`) all passed cleanly on isolated reruns: all 5 system/boot units passed together on rerun (`30s` unit time), and `tests/unit -k "rust/all"` passed alone (`1,139 passed, 15 skipped, 85 deselected, 2 known-bug`, exit 0, `75.24s`).
