@@ -1132,7 +1132,7 @@ fn main() {
     let mut parent_extra_execs: HashMap<usize, (u64, u64, u64, bool)> = HashMap::new(); // execs, code, rec, killed
     let mut merged_child: Vec<bool> = vec![false; blocks.len()];
     for (idx, b) in blocks.iter().enumerate() {
-        if b.kind == tier0_kind::SHARE && b.parent_id != 0
+        if u64::from(b.kind) == tier0_kind::SHARE && b.parent_id != 0
             && let Some(&pidx) = idx_by_epoch_id.get(&(b.epoch, b.parent_id))
         {
             merged_child[idx] = true;
@@ -1250,7 +1250,7 @@ fn main() {
         let mut bytes: Vec<u8> = Vec::new();
         let mut dirty = b.dirty_leaf;
 
-        if b.kind == tier0_kind::POOL {
+        if u64::from(b.kind) == tier0_kind::POOL {
             if let Some(&ridx) = req_by_hash.get(&b.req_id) {
                 bytes = reqs[ridx].bytes.clone();
             }
@@ -1258,7 +1258,7 @@ fn main() {
             let r = &reqs[ridx];
             bytes = r.bytes.clone();
             dirty |= r.dirty_leaf;
-            if b.kind == tier0_kind::PLACE && used_reqs.insert(r.req_id) {
+            if u64::from(b.kind) == tier0_kind::PLACE && used_reqs.insert(r.req_id) {
                 req_source = Some(r.source);
                 total_ns = r.total_ns;
                 fexc_ns = r.fexc_ns;
