@@ -777,6 +777,8 @@ pub(super) struct Code<'a> {
     pub shape: bool,
     /// The request was at CPL 0 (perf chunk 15): IF's flag byte is writable, by CLI and STI only ([`Verifier::frame_access`]).
     pub cpl0: bool,
+    /// Inline RDTSC enabled (`--tsc`: CPL 0, or 64-bit CPL 3 with CR4.TSD = 0, on a 24 MHz counter).
+    pub tsc: bool,
     /// M2: 32-bit code: guest addresses wrap at 4 GiB and the ES/CS/SS/DS bases may be loaded ([`Verifier::frame_access`]).
     pub bits32: bool,
     /// M2 checkpoint C, 32-bit code: the request was at CPL 3 (only there may an instruction have an FS or GS operand: the
@@ -1746,15 +1748,15 @@ impl<'a> Verifier<'a> {
                     return fail(at, "brk");
                 }
                 // Perf chunk 15: the virtual count, read at EL0 since CNTKCTL_EL1.EL0VCTEN (the value RDTSC gives the guest at
-                // any CPL without CR4.TSD, scaled), only inside a CPL-0 block's RDTSC.
+                // any CPL without CR4.TSD, scaled), only inside an inline RDTSC (`--tsc`).
                 Insn::Counter(_) | Insn::Isb
-                    if !(self.c.cpl0
+                    if !(self.c.tsc
                         && self
                             .instruction(at)
                             .is_some_and(|(g, _)| self.guest_insn(g) == [0x0f, 0x31])) =>
                 {
                     if matches!(i, Insn::Counter(_)) {
-                        return fail(at, "counter read outside a CPL-0 RDTSC");
+                        return fail(at, "counter read outside an inline RDTSC");
                     }
                     if shape {
                         return Err(format!("unrecognised instruction {w:#010x} at {at:#x}"));
@@ -4691,6 +4693,46 @@ mod tests {
         object[code + 4..code + 8].copy_from_slice(&(0x72a0_0000u32 | 0x40 << 5).to_le_bytes()); // movk w0, #0x40, lsl #16
         let e = admit_at((&object, &source), true, true).expect_err("a jz exiting to its own RIP admitted");
         assert!(e.contains("direct target of the branch"), "{e}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cpl3_tsc_admits_rdtsc_only_with_tsc_permission() {
+        let Some(fexc) = std::env::var_os("FEXC") else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("natemu-tsc3-admit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("o");
+        let source = [0x0f, 0x31, 0xc3];
+        let out = std::process::Command::new(&fexc)
+            .args([
+                "--hex",
+                "0f31c3",
+                "--rip",
+                "0x401000",
+                "--profile",
+                "slice1",
+                "--ext-conds",
+                "4",
+                "--push-run",
+                "--narrow-cmp",
+                "--tsc",
+            ])
+            .arg("--object")
+            .arg(&path)
+            .arg("--out")
+            .arg("/dev/null")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let object = std::fs::read(&path).unwrap();
+        let user = super::super::User32 { cpl3: true, limited: [false; 2] };
+        super::super::admit_request(&object, 0x40_1000, &source, u64::MAX, true, false, true, false, user)
+            .unwrap();
+        let err = super::super::admit_request(&object, 0x40_1000, &source, u64::MAX, true, false, false, false, user)
+            .unwrap_err();
+        assert!(err.contains("RDTSC") || err.contains("counter read"), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

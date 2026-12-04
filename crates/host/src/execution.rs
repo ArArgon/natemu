@@ -3780,6 +3780,7 @@ pub(crate) mod why {
 /// equal ones.
 struct Kept {
     cpl0: bool,
+    tsc: bool,
     bulk: bool,
     shape: bool,
     form: admission::Admitted,
@@ -5495,7 +5496,7 @@ impl Compiler {
         let (Some(k), Answer::Object(from)) = (e.kept.get(), &e.answer) else {
             return Err(why::NO_KEPT);
         };
-        if k.cpl0 != self.cpl0 {
+        if k.cpl0 != self.cpl0 || k.tsc != self.tsc {
             return Err(why::CPL0);
         }
         if k.bulk != self.bulk {
@@ -5538,13 +5539,14 @@ impl Compiler {
                     let mut admitted = match skipped {
                         Some(a) if !self.check_reuse => a,
                         skipped => {
-                            let a = admission::admit_user(
+                            let a = admission::admit_request(
                                 object,
                                 rip,
                                 bytes,
                                 self.supported,
                                 self.shape,
                                 self.cpl0,
+                                self.tsc,
                                 self.bits32,
                                 admission::User32 { cpl3: self.cpl3, limited: self.limited_segments },
                             )?;
@@ -5572,8 +5574,8 @@ impl Compiler {
                                     bulk: a.bulk,
                                     last: a.last,
                                 };
-                                let (cpl0, bulk, shape) = (self.cpl0, self.bulk, self.shape);
-                                let _ = e.kept.set(Box::new(Kept { cpl0, bulk, shape, form }));
+                                let (cpl0, tsc, bulk, shape) = (self.cpl0, self.tsc, self.bulk, self.shape);
+                                let _ = e.kept.set(Box::new(Kept { cpl0, tsc, bulk, shape, form }));
                             }
                             a
                         }
@@ -6838,8 +6840,11 @@ fn translation(
         compiler.limited_segments = exec::LIMITED_SREGS.map(|r| state.cpu.limited_segment(r));
         // (The inline CPL-0 forms are 64-bit code's: SWAPGS is #UD outside 64-bit mode; fexc refuses them with --bitness 32.)
         compiler.cpl0 = state.cpu.cpl == 0 && !step && !compiler.bits32;
-        compiler.tsc = compiler.cpl0 && crate::clock::frequency() == 24_000_000;
         compiler.cpl3 = state.cpu.cpl == 3;
+        // Perf / Direction 2: plain RDTSC is inline at CPL 0 and in 64-bit CPL 3 when CR4.TSD = 0 (24 MHz counter).
+        compiler.tsc = (compiler.cpl0
+            || (compiler.cpl3 && !step && !compiler.bits32 && state.cpu.cr4 & exec::CR4_TSD == 0))
+            && crate::clock::frequency() == 24_000_000;
         // (64-bit code only, as measured: the prototype's Speedometer boots.)
         compiler.runtime_code = compiler.cpl3
             && !compiler.bits32
@@ -7662,7 +7667,7 @@ mod tests {
             let k = e.kept.get().unwrap();
             let form = admission::Admitted { guest_insns: k.form.guest_insns + 1, ..k.form.clone() };
             let f = kept_entry(USER.len());
-            f.kept.set(Box::new(Kept { cpl0: k.cpl0, bulk: k.bulk, shape: k.shape, form })).ok().unwrap();
+            f.kept.set(Box::new(Kept { cpl0: k.cpl0, tsc: k.tsc, bulk: k.bulk, shape: k.shape, form })).ok().unwrap();
             f
         }
 
@@ -7725,7 +7730,7 @@ mod tests {
                 kept: Default::default(),
                 published: AtomicU64::new(0),
             };
-            f.kept.set(Box::new(Kept { cpl0: k.cpl0, bulk: k.bulk, shape: k.shape, form })).ok().unwrap();
+            f.kept.set(Box::new(Kept { cpl0: k.cpl0, tsc: k.tsc, bulk: k.bulk, shape: k.shape, form })).ok().unwrap();
             assert!(c.reuse(&f, USER, B.1, None, &mut (), None).is_err());
         }
 
@@ -11382,6 +11387,18 @@ mod tests {
                 .unwrap()
                 .guest_insns,
             1
+        );
+        c.tsc = true;
+        assert_eq!(block(&mut c, &[0x0f, 0x31, 0xc3]).unwrap().guest_insns, 2);
+        assert_eq!(block(&mut c, &[0xfa, 0xc3]).err(), Some(exec::system::CLI));
+        assert_eq!(
+            block(&mut c, &[0xfb, 0x90, 0xc3]).err(),
+            Some(exec::system::STI)
+        );
+        c.tsc = false;
+        assert_eq!(
+            block(&mut c, &[0x0f, 0x31, 0xc3]).err(),
+            Some(exec::system::RDTSC)
         );
         assert_eq!(block(&mut c, &[0xfa, 0xc3]).err(), Some(exec::system::CLI));
         assert_eq!(

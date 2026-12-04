@@ -4806,6 +4806,8 @@ pub const CR4_PGE: u64 = 1 << 7;
 pub const CR4_PCIDE: u64 = 1 << 17;
 /// User-mode instruction prevention: SGDT, SIDT, SLDT, SMSW and STR raise #GP(0) at CPL > 0 (SDM Vol.3 2.5).
 pub const CR4_UMIP: u64 = 1 << 11;
+/// Time stamp disable: RDTSC and RDTSCP raise #GP(0) at CPL > 0 (SDM Vol.3 2.5).
+pub const CR4_TSD: u64 = 1 << 2;
 /// Debug extensions: MOV DR4/DR5 raise #UD instead of aliasing DR6/DR7 (SDM Vol.3 17.2.2).
 pub const CR4_DE: u64 = 1 << 3;
 /// RDPMC allowed at CPL > 0.
@@ -4932,8 +4934,8 @@ pub enum InterpretedMode {
     Compat32 = 5,
 }
 
-/// [`Cpu::code_context`] uses bits 0 to 33 only ([`CODE_CONTEXT_BITS`]; its code mode field, bits 4:2, holds 0 to 3).
-pub const CODE_CONTEXT_BITS: u32 = 34;
+/// [`Cpu::code_context`] uses bits 0 to 36 only ([`CODE_CONTEXT_BITS`]; its code mode field, bits 4:2, holds 0 to 3).
+pub const CODE_CONTEXT_BITS: u32 = 37;
 /// M2 Part 2: the bit every context of a boot-time interpreter record has and no [`Cpu::code_context`] has, so a lookup in
 /// translatable state never finds one ([`interpreted_context`]).
 pub const INTERPRETED_CONTEXT: u64 = 1 << 63;
@@ -5141,7 +5143,9 @@ impl Cpu {
             | u64::from(self.stack_traps >= STACK_TRAP_LIMIT) << 33
             // M2 checkpoint C: FS, GS not a flat-limit segment in 32-bit user code: code that checks operands through it.
             | bit(self.limited_segment(SREG_FS), 34)
-            | bit(self.limited_segment(SREG_GS), 35);
+            | bit(self.limited_segment(SREG_GS), 35)
+            // CPL-3 inline RDTSC: keyed on CR4.TSD at CPL 3 so RDTSC raises #GP(0) when TSD = 1.
+            | bit(self.cpl == 3 && self.cr4 & CR4_TSD != 0, 36);
         word
     }
 }
@@ -8725,7 +8729,7 @@ mod tests {
     fn code_contexts_leave_the_interpreted_bit_clear() {
         // SAFETY: `Cpu` is plain integers.
         let mut c: Cpu = unsafe { core::mem::zeroed() };
-        (c.cpl, c.cr0, c.cr4, c.xcr0) = (3, CR0_EM | CR0_TS | CR0_MP | CR0_AM, CR4_OSFXSR | CR4_OSXSAVE, 7);
+        (c.cpl, c.cr0, c.cr4, c.xcr0) = (3, CR0_EM | CR0_TS | CR0_MP | CR0_AM, CR4_OSFXSR | CR4_OSXSAVE | CR4_TSD, 7);
         (c.rflags, c.dr[5], c.stack_traps) = (RFLAGS_AC, 0xff | 0x3 << 16, STACK_TRAP_LIMIT);
         for (fcw, mxcsr, no_afp, accurate) in [(0, 0, 0, 1), (0xc00, MXCSR_DAZ | 1 << 15, 1, 1), (0x37f, MXCSR_RESET, 1, 0)] {
             (c.fcw, c.mxcsr, c.no_afp, c.accurate_fp) = (fcw, mxcsr, no_afp, accurate);
@@ -8734,6 +8738,16 @@ mod tests {
                 assert_eq!(c.code_context() >> CODE_CONTEXT_BITS, 0, "{c:x?}");
             }
         }
+        let mut tsd: Cpu = unsafe { core::mem::zeroed() };
+        tsd.seg[SREG_CS].attributes = 0xa0fb;
+        tsd.cpl = 3;
+        let base = tsd.code_context();
+        tsd.cr4 = CR4_TSD;
+        assert_eq!(tsd.code_context(), base | (1 << 36));
+        tsd.cpl = 0;
+        let cpl0 = tsd.code_context();
+        tsd.cr4 = 0;
+        assert_eq!(tsd.code_context(), cpl0);
         for mode in [InterpretedMode::Real, InterpretedMode::Compat32] {
             assert_ne!(interpreted_context(mode, 0) & INTERPRETED_CONTEXT, 0);
         }

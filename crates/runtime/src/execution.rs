@@ -1209,27 +1209,356 @@ fn sys_fast_kind(kind: u32) -> bool {
             | system::RET_FAR
     )
 }
+#[inline(always)]
+fn frame_sys_kind(kind: u32) -> bool {
+    matches!(
+        kind,
+        system::RDTSC | system::RDTSCP | system::CPUID | system::XGETBV | system::NOP_RUN
+    )
+}
+#[inline(always)]
+fn fast_sys_cacheable(kind: u32) -> bool {
+    sys_fast_kind(kind) || frame_sys_kind(kind)
+}
 /// Result passed from [`sys_fast`] to [`link_fast`] so a single `svc::LINK` exit never probes L1/L2 twice.
 enum SysFastOutcome {
     SkipLinkFast,
-    L1Hit(u32),
-    PageKnown(u64, u32),
+    L1Hit {
+        id: u32,
+        ran: Option<(&'static Block, u64)>,
+    },
+    PageKnown {
+        gpa0: u64,
+        flags0: u32,
+        hit0: bool,
+        ran: Option<(&'static Block, u64)>,
+    },
     Found {
         id: u32,
         gpa0: u64,
         flags0: u32,
         f1: Option<u32>,
+        hit0: bool,
+        hit1: bool,
+        ran: Option<(&'static Block, u64)>,
     },
     None,
 }
+enum FrameSysResult {
+    Declined,
+    Enter(u64, u64),
+    Fallback(u64),
+}
+#[inline(always)]
+fn sys_boundary_ok(s: &mut State) -> bool {
+    let debugging = s.debug != 0 || s.cpu.rflags & RFLAGS_TF != 0 || s.cpu.dr[5] & DR7_ENABLES != 0;
+    if debugging
+        || s.cpu.mov_ss | s.sti_shadow | s.mid_string | s.plain_step | s.stop_wanted != 0
+        || cache::pending_or_barrier(s.vcpus as usize)
+        || io_pending(s)
+        || lapic::due()
+    {
+        return false;
+    }
+    // The live IF at CPL 0 is the frame page's byte (what `bank` reads); `events::none` reads the record's, stale since
+    // the last full entry (and rewritten by the next bank).
+    if s.cpu.cpl == 0 {
+        let live = unsafe { (FRAME_VA as *const u8).add(frame::IF as usize).read_volatile() } != 0;
+        s.cpu.rflags = s.cpu.rflags & !RFLAGS_IF | if live { RFLAGS_IF } else { 0 };
+    }
+    events::none(s)
+}
+/// Resolves `rip` in `context` from L1, L2 (`lookup_with_page_record`), or `shared_fast`, admits (`may_mark = false`),
+/// fills L1 on a miss, and returns `(target, extra_page_hits)` ready for `prepare_fast_enter`.
+unsafe fn resolve_fast_target(
+    s: &mut State,
+    rip: u64,
+    context: u64,
+    generation: u64,
+) -> Option<(&'static Block, u64)> {
+    if rip == s.stop_at
+        || !natemu_abi::execution::canonical(rip)
+        || (cache::bits32(context) && (rip >> 32 != 0 || s.cpu.compat_refused().is_some()))
+    {
+        return None;
+    }
+    cache::select_l1(context);
+    let p = crate::perf::enter(crate::perf::LOOKUP);
+    if let Some(id) = cache::l1_current(rip, context) {
+        let b = cache::block_by_id(id);
+        if cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD) == cache::BLOCK_READY
+            && b.flags & (cache::DEAD | cache::SYSTEM | cache::STEP | cache::TAIL_FLAG | area::INTERPRETED) == 0
+            && b.context == context
+            && cache::gens_live(b)
+            && (b.spec == 0 || cache::spec_admits(b.spec, rip))
+            && (b.owner == s.vcpu as u32 || !debug_refuses(s, rip, b, true))
+            && !(b.flags & cache::STI_FIRST != 0 && s.cpu.rflags & RFLAGS_IF == 0 && events::held(s))
+        {
+            crate::perf::leave(p);
+            return Some((b, 0));
+        }
+    }
+    let remapped = cache::control().remapped;
+    let prev_page_hits = cache::control().page_hits;
+    let prev_reval = cache::control().revalidated;
+    let mut unknown = false;
+    let Some(((gpa0, flags0), hit0)) = page_record::answer_or_walk(s, rip & !4095) else {
+        crate::perf::leave(p);
+        return None;
+    };
+    let (found, used_hits) = lookup_with_page_record(s, rip, context, gpa0, flags0, hit0, &mut unknown);
+    crate::perf::leave(p);
+    let Some((target, target_walked)) = found else {
+        cache::control().remapped = remapped;
+        return None;
+    };
+    if target.flags & (cache::SYSTEM | cache::STEP | cache::DEAD | cache::TAIL_FLAG | area::INTERPRETED) != 0
+        || (target.flags & cache::STI_FIRST != 0 && s.cpu.rflags & RFLAGS_IF == 0 && events::held(s))
+    {
+        cache::control().remapped = remapped;
+        cache::control().page_hits = prev_page_hits;
+        cache::control().revalidated = prev_reval;
+        return None;
+    }
+    let target_id = cache::id_of(target);
+    if admit(s, target_id, rip, generation, false) != cache::Admit::Yes
+        || (target.flags & cache::TRANSLATION != 0 && cache::shared_at(target, rip, target_walked).is_err())
+    {
+        cache::control().remapped = remapped;
+        cache::control().page_hits = prev_page_hits;
+        cache::control().revalidated = prev_reval;
+        return None;
+    }
+    cache::fill_l1(rip, target_id, target_walked);
+    Some((target, used_hits))
+}
+#[inline(never)]
+unsafe fn fallback_after_frame_commit(
+    frame_ptr: *mut NativeFrame,
+    next_rip: u64,
+    ran_id: Option<u32>,
+    generation: u64,
+) -> ! {
+    let s = unsafe { &mut *record() };
+    let frame = unsafe { &*frame_ptr };
+    bank(&mut s.cpu, frame, frame.nzcv, true);
+    s.cpu.rip = next_rip;
+    completed(s);
+    unsafe { after_system(ran_id, generation, None) }
+}
+#[inline(never)]
+unsafe fn try_frame_sys(
+    frame_ptr: *mut NativeFrame,
+    s: &mut State,
+    mut rip: u64,
+    first: &'static Block,
+    first_pages: u64,
+    ran_id: Option<u32>,
+    generation: u64,
+) -> FrameSysResult {
+    if cfg!(feature = "io-test-hooks")
+        || (cache::control().stop_test | cache::control().store_test) != 0
+        || fast_boundary_decline(s).is_some()
+    {
+        return FrameSysResult::Declined;
+    }
+    let context = s.cpu.code_context();
+    let compat = s.cpu.seg[SREG_CS].attributes & ATTR_L == 0;
+    let mut committed = false;
+    let mut cur = (first, first_pages);
+    for step_idx in 0..2 {
+        let (b, step_pages) = cur;
+        let i = cache::system_of(b);
+        if step_idx == 1 && sys_fast_kind(i.kind) {
+            if ran_id.is_some() {
+                s.linker = s.linker.saturating_sub(1);
+            }
+            unsafe { sys_commit(s, &*frame_ptr, rip, i, ran_id, Some(step_pages)) };
+            if ran_id.is_some() {
+                s.linker += 1;
+            }
+            return FrameSysResult::Fallback(rip);
+        }
+        if !frame_sys_kind(i.kind) || i.lock != 0 {
+            return if committed { FrameSysResult::Fallback(rip) } else { FrameSysResult::Declined };
+        }
+        let ok = match i.kind {
+            system::RDTSC | system::RDTSCP => s.cpu.cpl == 0 || s.cpu.cr4 & CR4_TSD == 0,
+            system::XGETBV => {
+                s.cpu.cr4 & CR4_OSXSAVE != 0 && unsafe { (*frame_ptr).x[SRA[1] as usize] } as u32 == 0
+            }
+            system::CPUID | system::NOP_RUN => true,
+            _ => false,
+        };
+        if !ok {
+            return if committed { FrameSysResult::Fallback(rip) } else { FrameSysResult::Declined };
+        }
+        match i.kind {
+            system::RDTSC | system::RDTSCP => {
+                let t = tsc();
+                unsafe {
+                    (*frame_ptr).x[SRA[0] as usize] = t & 0xffff_ffff;
+                    (*frame_ptr).x[SRA[2] as usize] = t >> 32;
+                    if i.kind == system::RDTSCP {
+                        (*frame_ptr).x[SRA[1] as usize] =
+                            msr_get(cpu::msr(cpu::MSR_TSC_AUX).unwrap()) & 0xffff_ffff;
+                    }
+                }
+            }
+            system::XGETBV => {
+                let xcr0 = s.cpu.xcr0;
+                unsafe {
+                    (*frame_ptr).x[SRA[0] as usize] = xcr0 & 0xffff_ffff;
+                    (*frame_ptr).x[SRA[2] as usize] = xcr0 >> 32;
+                }
+            }
+            system::CPUID => {
+                let (eax_in, ecx_in) = unsafe {
+                    ((*frame_ptr).x[SRA[0] as usize] as u32, (*frame_ptr).x[SRA[1] as usize] as u32)
+                };
+                let d = cpu::Dynamic {
+                    vcpus: s.vcpus,
+                    vcpu: s.vcpu,
+                    cr4: s.cpu.cr4,
+                    apic_base: msr_get(cpu::msr(cpu::MSR_APIC_BASE).unwrap()),
+                    misc_enable: msr_get(cpu::msr(cpu::MSR_MISC_ENABLE).unwrap()),
+                    xcr0: s.cpu.xcr0,
+                };
+                let [eax, ebx, ecx, edx] = cpu::cpuid(eax_in, ecx_in, &d);
+                for (r, v) in [0, 3, 1, 2].into_iter().zip([eax, ebx, ecx, edx]) {
+                    unsafe { (*frame_ptr).x[SRA[r] as usize] = u64::from(v) };
+                }
+                if eax_in == 1 {
+                    msr_set(cpu::msr(cpu::MSR_UCODE_REV).unwrap(), 0);
+                }
+            }
+            system::NOP_RUN => {}
+            _ => unreachable!(),
+        }
+        rip = rip.wrapping_add(u64::from(i.length));
+        if compat {
+            rip &= 0xffff_ffff;
+        }
+        s.systems += 1;
+        s.l2_hits += 1;
+        if step_idx == 0 && ran_id.is_some() {
+            s.linker += 1;
+        }
+        {
+            let c = cache::control();
+            c.system_counts[(i.kind & 127) as usize] += 1;
+            c.page_hits += step_pages;
+            c.rf_entry_pc = 0;
+        }
+        s.cpu.rflags &= !RFLAGS_RF;
+        committed = true;
+        if i.kind != system::NOP_RUN {
+            break;
+        }
+        let next = if let Some(b) = cache::sys_current(rip, context, generation)
+            .filter(|b| b.owner == s.vcpu as u32 || !debug_refuses(s, rip, b, true))
+        {
+            Some((b, 1 + u64::from(b.source_gpa[1] != u64::MAX)))
+        } else if let Some(((gpa0, flags0), hit0)) = page_record::answer_or_walk(s, rip & !4095) {
+            let mut hit1 = false;
+            let global = leaves(s, [flags0, cache::WALK_GLOBAL]) & cache::WALK_GLOBAL != 0;
+            let found = cache::lookup_peek(rip, context, gpa0, false, None, |va| {
+                let res = page_record::answer_or_walk(s, va)?;
+                hit1 = res.1;
+                Some(res.0)
+            });
+            found.and_then(|(b, f1)| {
+                if b.flags & cache::SYSTEM != 0
+                    && admit(s, cache::id_of(b), rip, generation, false) == cache::Admit::Yes
+                {
+                    if b.source_gpa[1] == u64::MAX && fast_sys_cacheable(cache::system_of(b).kind) {
+                        cache::sys_current_note(rip, context, b, global, generation);
+                    }
+                    Some((b, u64::from(hit0) + u64::from(f1.is_some() && hit1)))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        let Some(next_pair) = next else {
+            break;
+        };
+        cur = next_pair;
+    }
+    unsafe { (*frame_ptr).x[0] = rip };
+    let Some((target, used_hits)) = (unsafe { resolve_fast_target(s, rip, context, generation) }) else {
+        return FrameSysResult::Fallback(rip);
+    };
+    if ran_id.is_some_and(|id| s.generation != generation || cache::block_by_id(id).flags & cache::DEAD != 0) {
+        s.stale_links += 1;
+    }
+    let (target_entry, ac) = prepare_fast_enter(s, target, used_hits, true);
+    FrameSysResult::Enter(target_entry, ac)
+}
+#[inline(never)]
+unsafe fn try_rep_exit_zero(
+    frame_ptr: *mut NativeFrame,
+    s: &mut State,
+    ran: &'static Block,
+    point: u64,
+    rip: u64,
+    context: u64,
+    generation: u64,
+) -> FrameSysResult {
+    if cfg!(feature = "io-test-hooks")
+        || (cache::control().stop_test | cache::control().store_test) != 0
+        || fast_boundary_decline(s).is_some()
+        || ran.flags & (cache::STEP | cache::DEAD | cache::TAIL_FLAG) != 0
+        || ran.context != context
+        || cache::is_dead(ran)
+    {
+        return FrameSysResult::Declined;
+    }
+    let here = cache::running_rip(ran);
+    let bits32 = cache::bits32(ran.context);
+    if !ran
+        .links
+        .iter()
+        .any(|p| u64::from(p.offset) == point && natemu_abi::pic::moved(p.target, ran.rip, here, bits32) == rip)
+    {
+        return FrameSysResult::Declined;
+    }
+    let raw_rcx = unsafe { (*frame_ptr).x[SRA[1] as usize] };
+    let rcx = if bits32 { raw_rcx as u32 as u64 } else { raw_rcx };
+    if rcx != 0 {
+        return FrameSysResult::Declined;
+    }
+    let mut next_rip = here.wrapping_add(u64::from(ran.guest_bytes));
+    if s.cpu.seg[SREG_CS].attributes & ATTR_L == 0 {
+        next_rip &= 0xffff_ffff;
+    }
+    s.linker += 1;
+    s.cpu.rflags &= !RFLAGS_RF;
+    cache::control().rf_entry_pc = 0;
+    unsafe { (*frame_ptr).x[0] = next_rip };
+    let Some((target, used_hits)) = (unsafe { resolve_fast_target(s, next_rip, context, generation) }) else {
+        return FrameSysResult::Fallback(next_rip);
+    };
+    let ran_id = cache::id_of(ran);
+    if s.generation != generation || cache::block_by_id(ran_id).flags & cache::DEAD != 0 {
+        s.stale_links += 1;
+    }
+    let (target_entry, ac) = prepare_fast_enter(s, target, used_hits, true);
+    FrameSysResult::Enter(target_entry, ac)
+}
 #[inline(never)] // its frame stays out of `returned` (the nested-entry stack bound); it holds no state copy
-unsafe fn sys_fast(frame: &NativeFrame, elr: u64) -> SysFastOutcome {
+unsafe fn sys_fast(frame_ptr: *mut NativeFrame, elr: u64) -> SysFastOutcome {
     // SAFETY: the record is this vCPU's (EL1-only); see the contract above.
     let s = unsafe { &mut *record() };
+    let frame = unsafe { &*frame_ptr };
     let rip = frame.x[0];
     let p = crate::perf::enter(crate::perf::LOOKUP);
     let generation = s.generation;
     let context = s.cpu.code_context();
+    let svc = elr.wrapping_sub(4);
+    let mut cached_ran: Option<(&'static Block, u64)> = None;
     // U6: a decode this vCPU validated and nothing has invalidated since ([`cache::sys_current`]) is used as it is
     // (`main` took a current decode the same way): no page record, shared-table probe or `admit`. A peer's decode is
     // still held against this vCPU's limits (review M8), which may have moved.
@@ -1238,6 +1567,23 @@ unsafe fn sys_fast(frame: &NativeFrame, elr: u64) -> SysFastOutcome {
     let (sys_block, sys_pages, global) = if let Some(b) = current {
         (Some(b), 1 + u64::from(b.source_gpa[1] != u64::MAX), false)
     } else {
+        let ran = cache::block_at(svc);
+        let at = ran.and_then(|b| link_point_of(b, svc));
+        if let (Some(b), Some(o)) = (ran, at) {
+            cached_ran = Some((b, o));
+            if b.rep_exit(o) {
+                crate::perf::leave(p);
+                match unsafe { try_rep_exit_zero(frame_ptr, s, b, o, rip, context, generation) } {
+                    FrameSysResult::Enter(entry, ac) => {
+                        unsafe { resume_exception(frame_ptr, entry, BLOCK_SPSR | (*frame_ptr).nzcv, ac) }
+                    }
+                    FrameSysResult::Fallback(next_rip) => {
+                        unsafe { fallback_after_frame_commit(frame_ptr, next_rip, Some(cache::id_of(b)), generation) }
+                    }
+                    FrameSysResult::Declined => return SysFastOutcome::SkipLinkFast,
+                }
+            }
+        }
         if let Some(id) = cache::l1_current(rip, context) {
             let b = cache::block_by_id(id);
             if cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD) == cache::BLOCK_READY
@@ -1246,21 +1592,36 @@ unsafe fn sys_fast(frame: &NativeFrame, elr: u64) -> SysFastOutcome {
                 && cache::gens_live(b)
             {
                 crate::perf::leave(p);
-                return SysFastOutcome::L1Hit(id);
+                return SysFastOutcome::L1Hit { id, ran: cached_ran };
             }
         }
         cache::control().unified.sys_current_misses += 1;
-        let Some((gpa0, flags0)) = page_record::answer_peek(s, rip & !4095) else {
+        let can_walk = sys_boundary_ok(s);
+        let first_page = if can_walk {
+            page_record::answer_or_walk(s, rip & !4095)
+        } else {
+            page_record::answer_peek(s, rip & !4095).map(|pair| (pair, true))
+        };
+        let Some(((gpa0, flags0), hit0)) = first_page else {
             crate::perf::leave(p);
             declined(s, rip, SysFastDecline::NotCurrent);
             return SysFastOutcome::None;
         };
         let global = leaves(s, [flags0, cache::WALK_GLOBAL]) & cache::WALK_GLOBAL != 0;
-        let found = cache::lookup_peek(rip, context, gpa0, false, None, |va| page_record::answer_peek(s, va));
+        let mut hit1 = false;
+        let found = cache::lookup_peek(rip, context, gpa0, false, None, |va| {
+            let res = if can_walk {
+                page_record::answer_or_walk(s, va)?
+            } else {
+                (page_record::answer_peek(s, va)?, true)
+            };
+            hit1 = res.1;
+            Some(res.0)
+        });
         crate::perf::leave(p);
         let Some((b, f1)) = found else {
             declined(s, rip, SysFastDecline::NotCurrent);
-            return SysFastOutcome::PageKnown(gpa0, flags0);
+            return SysFastOutcome::PageKnown { gpa0, flags0, hit0, ran: cached_ran };
         };
         if b.flags & cache::SYSTEM == 0 {
             return SysFastOutcome::Found {
@@ -1268,16 +1629,19 @@ unsafe fn sys_fast(frame: &NativeFrame, elr: u64) -> SysFastOutcome {
                 gpa0,
                 flags0,
                 f1,
+                hit0,
+                hit1,
+                ran: cached_ran,
             };
         }
-        (Some(b), 1 + u64::from(b.source_gpa[1] != u64::MAX), global)
+        (Some(b), u64::from(hit0) + u64::from(f1.is_some() && hit1), global)
     };
     if current.is_some() {
         crate::perf::leave(p);
     }
-    let Some(i) = sys_block
+    let Some(sys_b) = sys_block
         .filter(|b| b.flags & cache::SYSTEM != 0)
-        .filter(|b| sys_fast_kind(cache::system_of(b).kind))
+        .filter(|b| fast_sys_cacheable(cache::system_of(b).kind))
         // (U2: a peer's decode of frames this vCPU has not marked goes the full way, which marks them.)
         .filter(|b| {
             if current.is_some() {
@@ -1290,33 +1654,38 @@ unsafe fn sys_fast(frame: &NativeFrame, elr: u64) -> SysFastOutcome {
             }
             admitted
         })
-        .map(cache::system_of)
     else {
         declined(s, rip, SysFastDecline::NotCurrent);
         return SysFastOutcome::SkipLinkFast;
     };
+    let i = cache::system_of(sys_b);
     // The block that ran the exit and the exit's own link point (the one its `svc` follows), found once: its target (for
     // shared code its translation's, moved to the address it runs for, as in `linker`) must be x0.
-    let svc = elr.wrapping_sub(4);
-    let Some(ran) = cache::block_at(svc) else {
-        declined(s, rip, SysFastDecline::Boundary);
-        return SysFastOutcome::SkipLinkFast;
+    let (ran, at) = match cached_ran {
+        Some(pair) => pair,
+        None => {
+            let Some(ran) = cache::block_at(svc) else {
+                declined(s, rip, SysFastDecline::Boundary);
+                return SysFastOutcome::SkipLinkFast;
+            };
+            let Some(at) = link_point_of(ran, svc) else {
+                declined(s, rip, SysFastDecline::Other);
+                return SysFastOutcome::SkipLinkFast;
+            };
+            (ran, at)
+        }
     };
     let here = cache::running_rip(ran);
-    let Some(point) = link_point_of(ran, svc)
-        .and_then(|at| ran.links.iter().find(|p| u64::from(p.offset) == at))
+    let Some(point) = ran
+        .links
+        .iter()
+        .find(|p| u64::from(p.offset) == at)
         .filter(|p| natemu_abi::pic::moved(p.target, ran.rip, here, cache::bits32(ran.context)) == rip)
     else {
         declined(s, rip, SysFastDecline::Other);
         return SysFastOutcome::SkipLinkFast;
     };
-    let debugging = s.debug != 0 || s.cpu.rflags & RFLAGS_TF != 0 || s.cpu.dr[5] & DR7_ENABLES != 0;
-    if debugging
-        || s.cpu.mov_ss | s.sti_shadow | s.mid_string | s.plain_step | s.stop_wanted != 0
-        || cache::pending_or_barrier(s.vcpus as usize)
-        || io_pending(s)
-        || lapic::due()
-        || ran.flags & cache::STEP != 0
+    if ran.flags & cache::STEP != 0
         || cache::is_dead(ran)
         || ran.rep_exit(u64::from(point.offset))
     {
@@ -1324,6 +1693,21 @@ unsafe fn sys_fast(frame: &NativeFrame, elr: u64) -> SysFastOutcome {
         return SysFastOutcome::SkipLinkFast;
     }
     let ran_id = cache::id_of(ran);
+    if frame_sys_kind(i.kind) {
+        match unsafe { try_frame_sys(frame_ptr, s, rip, sys_b, sys_pages, Some(ran_id), generation) } {
+            FrameSysResult::Enter(entry, ac) => {
+                unsafe { resume_exception(frame_ptr, entry, BLOCK_SPSR | (*frame_ptr).nzcv, ac) }
+            }
+            FrameSysResult::Fallback(next_rip) => {
+                unsafe { fallback_after_frame_commit(frame_ptr, next_rip, Some(ran_id), generation) }
+            }
+            FrameSysResult::Declined => return SysFastOutcome::SkipLinkFast,
+        }
+    }
+    if !sys_boundary_ok(s) {
+        declined(s, rip, SysFastDecline::Boundary);
+        return SysFastOutcome::SkipLinkFast;
+    }
     unsafe { sys_commit(s, frame, rip, i, Some(ran_id), Some(sys_pages)) };
     SysFastOutcome::SkipLinkFast
 }
@@ -1613,9 +1997,10 @@ fn prepare_fast_enter(s: &mut State, target: &'static Block, page_hits: u64, l2_
     (target_entry, alignment_check(&s.cpu))
 }
 #[inline(never)]
-unsafe fn miss_fast(frame: &NativeFrame) {
+unsafe fn miss_fast(frame_ptr: *mut NativeFrame) {
     // SAFETY: the record is this vCPU's (EL1-only); see [`sys_fast`].
     let s = unsafe { &mut *record() };
+    let frame = unsafe { &*frame_ptr };
     #[cfg(feature = "io-test-hooks")]
     crate::io_test::point(s.vcpu as usize, natemu_abi::execution::cache::io_test::MISS_FAST_CHECK);
     if cache::control().miss_fast_off != 0 {
@@ -1639,6 +2024,16 @@ unsafe fn miss_fast(frame: &NativeFrame) {
             let i = cache::system_of(b);
             if sys_fast_kind(i.kind) {
                 unsafe { sys_commit(s, frame, rip, i, None, None) };
+            } else if frame_sys_kind(i.kind) {
+                match unsafe { try_frame_sys(frame_ptr, s, rip, b, 0, None, s.generation) } {
+                    FrameSysResult::Enter(entry, ac) => {
+                        unsafe { resume_exception(frame_ptr, entry, BLOCK_SPSR | (*frame_ptr).nzcv, ac) }
+                    }
+                    FrameSysResult::Fallback(next_rip) => {
+                        unsafe { fallback_after_frame_commit(frame_ptr, next_rip, None, s.generation) }
+                    }
+                    FrameSysResult::Declined => {}
+                }
             }
             return decline_fast(fast_decline::SYSTEM);
         }
@@ -1663,12 +2058,24 @@ unsafe fn miss_fast(frame: &NativeFrame) {
         // M2 task 4: a kept IRET (U7: any of [`sys_fast_kind`]) runs from here in one pass ([`sys_commit`]); it returns
         // only having declined.
         let i = cache::system_of(target);
-        if sys_fast_kind(i.kind) && admit(s, cache::id_of(target), rip, s.generation, false) == cache::Admit::Yes {
-            cache::control().page_hits += used_hits;
+        if fast_sys_cacheable(i.kind) && admit(s, cache::id_of(target), rip, s.generation, false) == cache::Admit::Yes {
             if target.source_gpa[1] == u64::MAX {
                 cache::sys_current_note(rip, context, target, target_walked & cache::WALK_GLOBAL != 0, s.generation);
             }
-            unsafe { sys_commit(s, frame, rip, i, None, None) };
+            if sys_fast_kind(i.kind) {
+                cache::control().page_hits += used_hits;
+                unsafe { sys_commit(s, frame, rip, i, None, None) };
+            } else {
+                match unsafe { try_frame_sys(frame_ptr, s, rip, target, used_hits, None, s.generation) } {
+                    FrameSysResult::Enter(entry, ac) => {
+                        unsafe { resume_exception(frame_ptr, entry, BLOCK_SPSR | (*frame_ptr).nzcv, ac) }
+                    }
+                    FrameSysResult::Fallback(next_rip) => {
+                        unsafe { fallback_after_frame_commit(frame_ptr, next_rip, None, s.generation) }
+                    }
+                    FrameSysResult::Declined => {}
+                }
+            }
         }
         cache::control().remapped = remapped;
         return decline_fast(fast_decline::SYSTEM);
@@ -1834,10 +2241,13 @@ unsafe fn link_fast(frame: &NativeFrame, elr: u64, prefound: SysFastOutcome) {
         return;
     }
     let svc = elr.wrapping_sub(4);
-    let Some(ran) = cache::block_at(svc) else {
-        return;
+    let ran_pair = match prefound {
+        SysFastOutcome::L1Hit { ran, .. }
+        | SysFastOutcome::Found { ran, .. }
+        | SysFastOutcome::PageKnown { ran, .. } => ran,
+        SysFastOutcome::SkipLinkFast | SysFastOutcome::None => return,
     };
-    let Some(at) = link_point_of(ran, svc) else {
+    let Some((ran, at)) = ran_pair else {
         return;
     };
     if ran.flags & (cache::STEP | cache::DEAD | cache::TAIL_FLAG) != 0
@@ -1863,7 +2273,7 @@ unsafe fn link_fast(frame: &NativeFrame, elr: u64, prefound: SysFastOutcome) {
     let prev_reval = cache::control().revalidated;
     let (target, target_id, target_walked, from_l1, add_reval, add_page_hits) = match prefound {
         SysFastOutcome::SkipLinkFast | SysFastOutcome::None => return,
-        SysFastOutcome::L1Hit(id) => {
+        SysFastOutcome::L1Hit { id, .. } => {
             let b = cache::block_by_id(id);
             if cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD) != cache::BLOCK_READY
                 || b.flags & (cache::DEAD | cache::SYSTEM | cache::STEP | cache::TAIL_FLAG | area::INTERPRETED) != 0
@@ -1877,12 +2287,12 @@ unsafe fn link_fast(frame: &NativeFrame, elr: u64, prefound: SysFastOutcome) {
             }
             (b, id, 0, true, false, 0)
         }
-        SysFastOutcome::Found { id, gpa0, flags0, f1 } => {
+        SysFastOutcome::Found { id, gpa0, flags0, f1, hit0, hit1, .. } => {
             let cand = cache::block_by_id(id);
             let (b, walked, add_reval, add_hits) = if cand.spec != 0 && !cache::spec_admits(cand.spec, rip) {
                 let p = crate::perf::enter(crate::perf::LOOKUP);
                 let mut unknown = false;
-                let (found, used_hits) = lookup_with_page_record(s, rip, context, gpa0, flags0, true, &mut unknown);
+                let (found, used_hits) = lookup_with_page_record(s, rip, context, gpa0, flags0, hit0, &mut unknown);
                 crate::perf::leave(p);
                 let Some((b, w)) = found else {
                     cache::control().remapped = remapped;
@@ -1894,7 +2304,7 @@ unsafe fn link_fast(frame: &NativeFrame, elr: u64, prefound: SysFastOutcome) {
                 (b, w, false, used_hits)
             } else {
                 let w = leaves(s, [flags0, f1.unwrap_or(cache::WALK_GLOBAL)]);
-                (cand, w, true, 1 + u64::from(f1.is_some()))
+                (cand, w, true, u64::from(hit0) + u64::from(f1.is_some() && hit1))
             };
             if b.flags & (cache::SYSTEM | cache::STEP | cache::DEAD | cache::TAIL_FLAG | area::INTERPRETED) != 0
                 || (b.flags & cache::STI_FIRST != 0 && s.cpu.rflags & RFLAGS_IF == 0 && events::held(s))
@@ -1913,7 +2323,7 @@ unsafe fn link_fast(frame: &NativeFrame, elr: u64, prefound: SysFastOutcome) {
             }
             (b, tid, walked, false, add_reval, add_hits)
         }
-        SysFastOutcome::PageKnown(gpa0, flags0) => {
+        SysFastOutcome::PageKnown { gpa0, flags0, hit0, .. } => {
             let p = crate::perf::enter(crate::perf::LOOKUP);
             let mut unknown = false;
             let mut second: Option<(u64, u32, bool)> = None;
@@ -1933,7 +2343,7 @@ unsafe fn link_fast(frame: &NativeFrame, elr: u64, prefound: SysFastOutcome) {
                 cache::control().page_hits = prev_page_hits;
                 return;
             }
-            let hits = 1 + u64::from(b.source_gpa[1] != u64::MAX && second.is_some_and(|s2| s2.2));
+            let hits = u64::from(hit0) + u64::from(b.source_gpa[1] != u64::MAX && second.is_some_and(|s2| s2.2));
             (b, tid, walked, false, false, hits)
         }
     };
@@ -4122,9 +4532,10 @@ pub unsafe fn returned(frame_ptr: *mut NativeFrame, kind: u64, esr: u64, far: u6
         match (esr & 0xffff) as u16 {
             svc::LINK => {
                 if matches!(cache::control().stop_test, area::STOP_TEST_REP_MOVE | area::STOP_TEST_REP_SVC) {
-                    ring_rep_exit(frame, elr, spsr);
+                    ring_rep_exit(&*frame_ptr, elr, spsr);
                 }
-                let prefound = sys_fast(frame, elr);
+                let prefound = sys_fast(frame_ptr, elr);
+                let frame = &*frame_ptr;
                 link_fast(frame, elr, prefound);
                 linker(frame, elr)
             }
@@ -4132,18 +4543,17 @@ pub unsafe fn returned(frame_ptr: *mut NativeFrame, kind: u64, esr: u64, far: u6
                 if cache::control().store_test_armed != 0 {
                     cache::store_test_missed(elr, &mut (*frame_ptr).x[0]);
                 }
-                let frame = &*frame_ptr;
-                miss_fast(frame);
-                missed(frame)
+                miss_fast(frame_ptr);
+                missed(&*frame_ptr)
             }
             // (Frame-keyed plan 8.2: a guard stub's miss, x0 = the RIP as at the dispatcher's.)
             svc::MISS if head == guard_miss => {
                 let candidate = cache::guard_missed(frame.x[1]);
                 cache::control().guard_miss_elr = elr;
                 if candidate.is_none_or(|b| guard_miss_fast(frame, b)) {
-                    miss_fast(frame);
+                    miss_fast(frame_ptr);
                 }
-                missed(frame)
+                missed(&*frame_ptr)
             }
             // (Trip-cost step 2: `frame_ptr` itself, which they write; `frame` is not used after these calls.)
             imm @ (svc::DIV_U | svc::DIV_S) => division(imm == svc::DIV_S, frame_ptr, elr, spsr),
@@ -4977,7 +5387,6 @@ const CR0_NW: u64 = 1 << 29;
 /// has no effect with 4-level paging (SDM Vol.3 4.1); UMIP makes SGDT/SIDT/SLDT/SMSW/STR #GP at CPL > 0; TSD makes RDTSC/RDTSCP #GP at CPL > 0, PCE allows RDPMC there
 /// (which then #GPs for want of counters), DE makes DR4/DR5 #UD. OSFXSR, OSXMMEXCPT, OSXSAVE (CPUID.1:ECX.OSXSAVE
 /// follows it) gate SSE and XSAVE forms (I5); FSGSBASE gates RDFSBASE..WRGSBASE ([`syscalls`]).
-const CR4_TSD: u64 = 1 << 2;
 /// K1: the CR4 bits a walk depends on (a change flushes the TLBs, global entries too; SDM Vol.3 4.10.4.1).
 const CR4_PAGING: u64 = CR4_PGE | CR4_PAE | CR4_SMEP | CR4_SMAP | CR4_PCIDE | CR4_LA57;
 const UD: [u64; 3] = [6, 0, 0];

@@ -156,7 +156,7 @@ VEC_IPI = 0x50
 GPR = ('rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi', 'r8', 'r9', 'r10', 'r11', 'r12', 'r13', 'r14', 'r15')
 
 CASES = {'xsmc-storm': ('direct', 'in-page', 'checked', 'guarded', 'computed', 'crossing', 'ram-alias', 'dma', 'one-region'),
-         'herd': ('base',), 'link-peer': ('base',), 'link-fast': ('base', 'pic'), 'spec-mix': ('base',), 'bp-adopt': ('base',),
+         'herd': ('base',), 'link-peer': ('base',), 'link-fast': ('base', 'pic'), 'link-moved': ('base',), 'spec-mix': ('base',), 'bp-adopt': ('base',),
          'guard-xkill': ('base', 'user', 'wrap', 'pic', 'far', 'far-pic', 'far-global'), 'xas-link': ('base', 'user'), 'gtlb': ('base', 'large'), 'spin-link': ('base',),
          'l1-direct': ('base', 'off', 'rate'), 'sys-drop': ('base',), 'cr3-list': ('base',), 'alias-chain': ('base',)}
 
@@ -1094,7 +1094,104 @@ def link_fast(n, variant, mutate):
     return [run]
 
 
-BUILD = {'alias-chain': alias_chain, 'cr3-list': cr3_list, 'sys-drop': sys_drop, 'l1-direct': l1_direct, 'spin-link': spin_link, 'gtlb': gtlb, 'xsmc-storm': storm, 'herd': herd, 'link-peer': link_peer, 'link-fast': link_fast, 'spec-mix': spec_mix, 'bp-adopt': bp_adopt,
+def link_moved(n, variant, mutate):
+    """CPL-3 RDTSC (inline when CR4.TSD=0, #GP(0) when CR4.TSD=1), NOP_RUN+RDTSCP/CPUID/XGETBV, and rep_exit(RCX=0):
+    warm iterations must neither trigger linker trips (`link_trips`) nor leave `link_none.moved`."""
+    M = 200
+    H_GP = H_SVC + 0x40
+    funcs, mem, bodies = [], [], []
+    # Keep a dedicated CPL-3 page per vCPU with the loop body; VALS(v)/RES(v) hold scratch string/cpuid data.
+    for v in range(n):
+        cnt = CNT(v)
+        src = RES(v) + 0x10
+        dst = VALS(v) + 0x10
+        scas_buf = RES(v)
+        cpuid_ebx_save = VALS(v) + 0x80
+        xcr0_save = VALS(v) + 0x88
+        mem += [
+            (VALS(v), bytes(0x200)),
+            (scas_buf, b'abc\x00' + bytes(12) + (0x11223344).to_bytes(4, 'little') + (0x55667788).to_bytes(4, 'little')
+             + (0x99aabbcc).to_bytes(4, 'little')),
+        ]
+        l = lab('lm')
+        setup_user_regs = (
+            # Record reference CPUID(0).EBX and XGETBV(0) at CPL 3 before the loop.
+            f'    xor eax, eax\n    cpuid\n    mov [{cpuid_ebx_save:#x}], ebx\n'
+            f'    xor ecx, ecx\n    xgetbv\n    shl rdx, 32\n    or rax, rdx\n    mov [{xcr0_save:#x}], rax\n'
+            f'    xor r8d, r8d\n    xor r9d, r9d\n    xor r15d, r15d\n'
+            f'    mov r12d, {M}\n'
+        )
+        loop_body = (
+            f'{l}_loop:\n'
+            # 1) Inline CPL-3 RDTSC (CR4.TSD=0): monotonic 64-bit TSC.
+            f'    rdtsc\n    shl rdx, 32\n    or rax, rdx\n    cmp rax, r15\n    jae {l}_tsc_ok\n    inc r9\n{l}_tsc_ok:\n    mov r15, rax\n'
+            # 2) NOP_RUN chaining into RDTSCP: monotonic >= RDTSC, ECX == 0.
+            f'    nop\n    nop\n    rdtscp\n    shl rdx, 32\n    or rax, rdx\n    cmp rax, r15\n    jae {l}_tscp_ok\n    inc r9\n{l}_tscp_ok:\n    mov r15, rax\n    test ecx, ecx\n    jz {l}_aux_ok\n    inc r9\n{l}_aux_ok:\n'
+            # 3) NOP_RUN chaining into CPUID(0).
+            f'    nop\n    nop\n    xor eax, eax\n    cpuid\n    cmp ebx, [{cpuid_ebx_save:#x}]\n    je {l}_cpuid_ok\n    inc r9\n{l}_cpuid_ok:\n'
+            # 4) XGETBV(0) matching saved XCR0 (bit 0 set).
+            f'    xor ecx, ecx\n    xgetbv\n    shl rdx, 32\n    or rax, rdx\n    cmp rax, [{xcr0_save:#x}]\n    je {l}_xget_ok\n    inc r9\n{l}_xget_ok:\n'
+            f'    test eax, 1\n    jnz {l}_xcr0_ok\n    inc r9\n{l}_xcr0_ok:\n'
+            # 5) Non-bulk REPNE SCASB finishing at RCX=0 (rep_exit).
+            f'    cld\n    mov ecx, 4\n    mov rdi, {scas_buf:#x}\n    xor eax, eax\n    repne scasb\n'
+            f'    test rcx, rcx\n    jz {l}_scas_rcx\n    inc r9\n{l}_scas_rcx:\n'
+            f'    cmp rdi, {scas_buf + 4:#x}\n    je {l}_scas_rdi\n    inc r9\n{l}_scas_rdi:\n'
+            # 6) 32-bit REP MOVSD (non-bulk) finishing at RCX=0, plus zero-count REP MOVSD.
+            f'    mov ecx, 3\n    mov rsi, {src:#x}\n    mov rdi, {dst:#x}\n    rep movsd\n'
+            f'    test rcx, rcx\n    jz {l}_movs_rcx\n    inc r9\n{l}_movs_rcx:\n'
+            f'    cmp dword [{dst + 8:#x}], 0x99aabbcc\n    je {l}_movs_val\n    inc r9\n{l}_movs_val:\n'
+            f'    xor ecx, ecx\n    rep movsd\n'
+            f'    cmp rdi, {dst + 12:#x}\n    je {l}_movs0_ok\n    inc r9\n{l}_movs0_ok:\n'
+            f'    inc r8\n    dec r12d\n    jnz {l}_loop\n'
+        )
+        tsd_gate = (
+            # Toggle CR4.TSD=1 (unless mutate skips it -> wrong #GP count) and verify CPL-3 RDTSC/RDTSCP #GP(0), then clear CR4.TSD=0.
+            f'    xor r13d, r13d\n    xor r14d, r14d\n'
+            + ('' if mutate else f'    mov eax, 1\n    int {VEC_SVC:#x}\n')
+            + f'    mov r11d, 2\n    rdtsc\n    xor r11d, r11d\n'
+            + f'    mov r11d, 3\n    rdtscp\n    xor r11d, r11d\n'
+            + f'    mov eax, 2\n    int {VEC_SVC:#x}\n'
+            + f'    rdtsc\n    shl rdx, 32\n    or rax, rdx\n    cmp rax, r15\n    jae {l}_post_tsc\n    inc r9\n{l}_post_tsc:\n    mov r15, rax\n'
+            + f'    rdtscp\n    shl rdx, 32\n    or rax, rdx\n    cmp rax, r15\n    jae {l}_post_tscp\n    inc r9\n{l}_post_tscp:\n'
+            # XGETBV(ECX=1) must #GP(0).
+            + f'    mov r11d, 3\n    mov ecx, 1\n    xgetbv\n    xor r11d, r11d\n'
+            + f'    mov r10, r14\n    mov r11, r13\n'
+        )
+        umem, ubody = user_body(v, setup_user_regs + loop_body + tsd_gate)
+        mem += umem
+        # Enable CR4.OSXSAVE (1 << 18) and ensure CR4.TSD (1 << 2) is clear at CPL 0 before entering CPL 3.
+        pre = '    mov rax, cr4\n    or rax, 0x40000\n    and rax, -5\n    mov cr4, rax\n'
+        bodies.append(pre + ubody)
+
+    svc = (
+        f'    cmp eax, 1\n    jne .lm_clr\n    mov rax, cr4\n    or rax, 4\n    mov cr4, rax\n    iretq\n'
+        f'.lm_clr:\n    mov rax, cr4\n    and rax, -5\n    mov cr4, rax\n    iretq\n'
+        f'    times {H_GP:#x} - ($ - $$) int3\n'
+        f'    test r11, r11\n    jz .lm_gp_bad\n    cmp qword [rsp], 0\n    jne .lm_gp_bad\n'
+        f'    inc r14\n    add qword [rsp + 8], r11\n    xor r11d, r11d\n    add rsp, 8\n    iretq\n'
+        f'.lm_gp_bad:\n    mov r13, [rsp + 8]\n    jmp u4_end\n'
+    )
+
+    def judge(g):
+        p = []
+        for v in range(n):
+            x = g[v]
+            if x['r8'] != M or x['r9'] != 0:
+                p.append(f"cpu{v}: iters {x['r8']} (want {M}), mismatches {x['r9']}")
+            if x['r10'] != 3 or x['r11'] != 0:
+                p.append(f"cpu{v}: #GP count {x['r10']} (want 3), unexpected #GP RIP {x['r11']:#x}")
+        return p
+
+    counters = [
+        ('unified', 'link_none.moved', '<=', 30 * n),
+        ('unified', 'link_trips', '<=', 100 * n, 'default-block'),
+    ]
+    return [dict(tag=variant, bodies=bodies, funcs=funcs, memory=mem, sets={'debug.translation.pic': 'off'}, shape=False,
+                 svc=svc, gates={13: H_GP}, judge=judge, counters=counters,
+                 metrics=[('unified', 'link_trips'), ('unified', 'link_none.moved'), ('unified', 'sys_current_misses')])]
+
+
+BUILD = {'alias-chain': alias_chain, 'cr3-list': cr3_list, 'sys-drop': sys_drop, 'l1-direct': l1_direct, 'spin-link': spin_link, 'gtlb': gtlb, 'xsmc-storm': storm, 'herd': herd, 'link-peer': link_peer, 'link-fast': link_fast, 'link-moved': link_moved, 'spec-mix': spec_mix, 'bp-adopt': bp_adopt,
          'guard-xkill': guard_xkill, 'xas-link': xas_link}
 
 

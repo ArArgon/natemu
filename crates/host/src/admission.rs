@@ -452,10 +452,26 @@ pub(crate) fn admit_user(
     bits32: bool,
     user: User32,
 ) -> Result<Admitted, String> {
+    admit_request(bytes, rip, source, supported, shape, cpl0, cpl0, bits32, user)
+}
+
+/// [`admit_user`] with explicit `--tsc` permission (`tsc`, independent of `cpl0` for 64-bit CPL-3 with CR4.TSD = 0).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn admit_request(
+    bytes: &[u8],
+    rip: u64,
+    source: &[u8],
+    supported: u64,
+    shape: bool,
+    cpl0: bool,
+    tsc: bool,
+    bits32: bool,
+    user: User32,
+) -> Result<Admitted, String> {
     SCRATCH.with(|s| match s.try_borrow_mut() {
-        Ok(mut s) => admit_in(&mut s, bytes, rip, source, supported, shape, cpl0, bits32, user),
+        Ok(mut s) => admit_in(&mut s, bytes, rip, source, supported, shape, cpl0, tsc, bits32, user),
         // (Never: admission admits nothing inside itself. A fresh set of buffers would do as well.)
-        Err(_) => admit_in(&mut Scratch::default(), bytes, rip, source, supported, shape, cpl0, bits32, user),
+        Err(_) => admit_in(&mut Scratch::default(), bytes, rip, source, supported, shape, cpl0, tsc, bits32, user),
     })
 }
 
@@ -504,10 +520,11 @@ fn admit_in(
     supported: u64,
     shape: bool,
     cpl0: bool,
+    tsc: bool,
     bits32: bool,
     user: User32,
 ) -> Result<Admitted, String> {
-    let (mut admitted, parts) = admit_records(s, bytes, rip, source, supported, cpl0, bits32)?;
+    let (mut admitted, parts) = admit_records(s, bytes, rip, source, supported, cpl0, tsc, bits32)?;
     let checked = {
         let h = &parts.header;
         let code = &admitted.object[h.code_offset as usize..][..h.code_region_end as usize];
@@ -527,6 +544,7 @@ fn admit_in(
             targets: &parts.targets,
             shape,
             cpl0,
+            tsc,
             bits32,
             cpl3: user.cpl3,
             limited: user.limited,
@@ -612,15 +630,16 @@ fn interrupt_flag(
     end: u32,
     rip: u64,
     cpl0: bool,
+    tsc: bool,
 ) -> Result<Vec<u64>, String> {
     let mut sti = Vec::new();
     for (k, &g) in starts.iter().enumerate() {
         let next = starts.get(k + 1).copied().unwrap_or(end);
         let insn = &source[g as usize..next as usize];
         let (o, _) = crate::system::opcode_at(insn);
-        if insn.get(o..o + 2) == Some(&[0x0f, 0x31]) && (!cpl0 || insn.len() != 2) {
+        if insn.get(o..o + 2) == Some(&[0x0f, 0x31]) && (!tsc || insn.len() != 2) {
             return Err(format!(
-                "object refused: RDTSC translated at guest offset {g:#x} outside a CPL-0 block or with a prefix"
+                "object refused: RDTSC translated at guest offset {g:#x} without --tsc or with a prefix"
             ));
         }
         // Perf chunk 17: likewise a translated SWAPGS is the plain three-byte form in a CPL-0 block (no #GP there; LOCK, its #UD,
@@ -690,6 +709,7 @@ pub(super) fn pc_entry(pcs: &[PcEntry], native: u32, guest: u32) -> bool {
 }
 
 /// Everything but the code: header, tables, site records, relocations.
+#[allow(clippy::too_many_arguments)]
 fn admit_records(
     s: &mut Scratch,
     bytes: &[u8],
@@ -697,6 +717,7 @@ fn admit_records(
     source: &[u8],
     supported: u64,
     cpl0: bool,
+    tsc: bool,
     bits32: bool,
 ) -> Result<(Admitted, Parts), String> {
     let fail = |what: &str| Err(format!("object refused: {what}"));
@@ -981,7 +1002,7 @@ fn admit_records(
     let mut starts = emptied(&mut s.starts);
     starts.extend(pcs.iter().map(|p| p.guest_offset).filter(|&g| g < h.guest_bytes));
     starts.dedup();
-    let sti = interrupt_flag(source, &starts, h.guest_bytes, rip, cpl0)?;
+    let sti = interrupt_flag(source, &starts, h.guest_bytes, rip, cpl0, tsc)?;
     let admitted = Admitted {
         sti_first: sti.first() == Some(&rip),
         ..admitted
@@ -1196,7 +1217,7 @@ mod tests {
 
     /// The record checks only: the synthetic object's code is no real block (`structure` tests use fexc output).
     fn admit(bytes: &[u8], rip: u64, source: &[u8], supported: u64) -> Result<Admitted, String> {
-        admit_records(&mut Scratch::default(), bytes, rip, source, supported, false, false).map(|(a, _)| a)
+        admit_records(&mut Scratch::default(), bytes, rip, source, supported, false, false, false).map(|(a, _)| a)
     }
 
     const RIP: u64 = 0x10_0000;
@@ -1352,8 +1373,11 @@ mod tests {
     #[test]
     fn interrupt_flag_forms() {
         let f = |src: &[u8], starts: &[u32], cpl0| {
-            super::interrupt_flag(src, starts, src.len() as u32, 0x1000, cpl0)
+            super::interrupt_flag(src, starts, src.len() as u32, 0x1000, cpl0, cpl0)
         };
+        assert_eq!(super::interrupt_flag(&[0x0f, 0x31, 0x90], &[0, 2], 3, 0x1000, false, true), Ok(vec![]));
+        assert!(super::interrupt_flag(&[0x0f, 0x31, 0xfa, 0x90], &[0, 2, 3], 4, 0x1000, false, true).is_err());
+        assert!(super::interrupt_flag(&[0x0f, 0x01, 0xf8], &[0], 3, 0x1000, false, true).is_err());
         assert_eq!(f(&[0x90, 0xfb, 0x90], &[0, 1, 2], true), Ok(vec![0x1001]));
         assert_eq!(
             f(&[0xfa, 0x90, 0xfb, 0xfa], &[0, 1, 2, 3], true),
