@@ -6,8 +6,9 @@
 //!     [--c-interp 30.0] [--out-json summary.json]
 #![allow(dead_code)]
 
-use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
-use natemu_abi::execution::{cache, context_bits32, fnv1a64, tier0_kind};
+use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind};
+use natemu_abi::execution::cache::{fnv1a64, tier0_kind};
+use natemu_abi::execution::context_bits32;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
@@ -465,7 +466,7 @@ fn classify_instruction(insn: &iced_x86::Instruction) -> ([bool; 4], String) {
         match insn.op_kind(k) {
             OpKind::Register => {
                 let r = insn.op_register(k);
-                if r.is_cr() || r.is_dr() || r.is_tr() || r.is_segment_register() || r == Register::LDTR {
+                if r.is_cr() || r.is_dr() || r.is_tr() || r.is_segment_register() {
                     return ([false; 4], format!("{m:?}(sys/seg)"));
                 }
             }
