@@ -990,13 +990,10 @@ fn summarize_units<'a>(label: &str, units: &[&'a Unit], c_interp_values: &[f64],
         f.write_all(b"T0CLD001").unwrap();
         let mut written = 0usize;
         for u in &cold_units {
-            if u.decoded.insns == 0 || u.bytes.is_empty() {
+            if u.decoded.insns == 0 || u.bytes.is_empty() || u.decoded.first_complex[0].is_some() {
                 continue;
             }
-            let is_s0 = u8::from(u.decoded.first_complex[0].is_none());
-            if is_s0 == 0 && written >= 2000 {
-                continue;
-            }
+            let is_s0 = 1u8;
             f.write_all(&u.execs.to_le_bytes()).unwrap();
             f.write_all(&u.rip.to_le_bytes()).unwrap();
             f.write_all(&(u.decoded.insns as u32).to_le_bytes()).unwrap();
@@ -1031,11 +1028,34 @@ fn summarize_units<'a>(label: &str, units: &[&'a Unit], c_interp_values: &[f64],
         }
     }
 
+    println!("\n--- Full K Sweep at Primary c_interp={:.1}ns ({label}, whole-block) ---", c_interp_values[0]);
+    for t in 0..4 {
+        for row in &sim_results {
+            if row["tier"] == tiers[t] && (row["c_interp"].as_f64().unwrap() - c_interp_values[0]).abs() < 1e-6 {
+                let kk = row["K"].as_u64().unwrap();
+                let w = &row["whole_block"];
+                let p = &row["prefix_suffix"];
+                println!("  {:2} K={:<2}: sync={:+7.3}s (pfx {:+7.3}s) | async_ideal={:+7.3}s | async_blk={:+7.3}s | store={:4.1}% code={:4.1}% kills={:4.1}% marks={:4.1}% pages={:4.1}%",
+                    tiers[t], kk,
+                    w["sync_saved_s"].as_f64().unwrap(),
+                    p["sync_saved_s"].as_f64().unwrap(),
+                    w["async_fexc_hidden_saved_s"].as_f64().unwrap(),
+                    w["async_per_block_saved_s"].as_f64().unwrap(),
+                    w["avoided_store_pct"].as_f64().unwrap(),
+                    w["avoided_code_bytes_pct"].as_f64().unwrap(),
+                    w["avoided_kills_pct"].as_f64().unwrap(),
+                    w["avoided_gpa_marks_pct"].as_f64().unwrap(),
+                    w["avoided_unique_code_pages_pct"].as_f64().unwrap());
+            }
+        }
+    }
+
     println!("\n--- Breakeven Sweep Highlights ({label}, whole-block vs prefix+suffix, seconds saved) ---");
     for &c_interp in c_interp_values {
         for t in 0..4 {
             let mut best_sync = (0u64, f64::NEG_INFINITY, 0.0f64);
             let mut best_async = (0u64, f64::NEG_INFINITY, 0.0f64);
+            let mut best_ovl = (0u64, f64::NEG_INFINITY);
             for row in &sim_results {
                 if row["tier"] == tiers[t] && (row["c_interp"].as_f64().unwrap() - c_interp).abs() < 1e-6 {
                     let kk = row["K"].as_u64().unwrap();
@@ -1043,13 +1063,32 @@ fn summarize_units<'a>(label: &str, units: &[&'a Unit], c_interp_values: &[f64],
                     let sp = row["prefix_suffix"]["sync_saved_s"].as_f64().unwrap();
                     let a = row["whole_block"]["async_fexc_hidden_saved_s"].as_f64().unwrap();
                     let ap = row["prefix_suffix"]["async_fexc_hidden_saved_s"].as_f64().unwrap();
+                    let o = row["whole_block"]["async_per_block_saved_s"].as_f64().unwrap();
                     if s > best_sync.1 { best_sync = (kk, s, sp); }
                     if a > best_async.1 { best_async = (kk, a, ap); }
+                    if o > best_ovl.1 { best_ovl = (kk, o); }
                 }
             }
-            println!("  c={c_interp:5.1}ns {:2}: best_sync K={:<2} {:+7.3}s (pfx {:+7.3}s) | best_async K={:<2} {:+7.3}s (pfx {:+7.3}s)",
-                tiers[t], best_sync.0, best_sync.1, best_sync.2, best_async.0, best_async.1, best_async.2);
+            println!("  c={c_interp:5.1}ns {:2}: sync K={:<2} {:+7.3}s (pfx {:+7.3}s) | async_ideal K={:<2} {:+7.3}s (pfx {:+7.3}s) | async_blk K={:<2} {:+7.3}s",
+                tiers[t], best_sync.0, best_sync.1, best_sync.2, best_async.0, best_async.1, best_async.2, best_ovl.0, best_ovl.1);
         }
+    }
+    println!("\n--- Secondary Savings Avoided ({label}, whole-block %) ---");
+    for t in 0..4 {
+        print!("  {:2}:", tiers[t]);
+        for row in &sim_results {
+            if row["tier"] == tiers[t] && (row["c_interp"].as_f64().unwrap() - c_interp_values[0]).abs() < 1e-6 {
+                let kk = row["K"].as_u64().unwrap();
+                let w = &row["whole_block"];
+                print!(" [K={kk}: store={:.1}%,code={:.1}%,kills={:.1}%,marks={:.1}%,pages={:.1}%]",
+                    w["avoided_store_pct"].as_f64().unwrap(),
+                    w["avoided_code_bytes_pct"].as_f64().unwrap(),
+                    w["avoided_kills_pct"].as_f64().unwrap(),
+                    w["avoided_gpa_marks_pct"].as_f64().unwrap(),
+                    w["avoided_unique_code_pages_pct"].as_f64().unwrap());
+            }
+        }
+        println!();
     }
 
     json!({
@@ -1144,11 +1183,14 @@ fn main() {
         }
     }
 
-    // Attribute each CR3 to a process using serial SP-MAP or WTB-MAP
+    let pgd_of = |cr3: u64| cr3 & 0x000f_ffff_ffff_f000u64;
+
+    // Attribute each PGD (CR3 stripped of PCID/no-flush bits) to a process using serial SP-MAP or WTB-MAP
     let mut cr3_stats: BTreeMap<u64, (u64, u64, HashSet<u64>)> = BTreeMap::new();
     for b in &blocks {
         if (b.context & 3) == 3 {
-            let e = cr3_stats.entry(b.cr3).or_insert((0, 0, HashSet::new()));
+            let pgd = pgd_of(b.cr3);
+            let e = cr3_stats.entry(pgd).or_insert((0, 0, HashSet::new()));
             e.0 += 1;
             e.1 += b.execs;
             if e.2.len() < 4096 {
@@ -1177,8 +1219,9 @@ fn main() {
                         }
                     }
                     let cpu = p.utime + p.stime;
-                    let key = (jit_hits, all_hits, cpu);
-                    if best.as_ref().map(|b| (b.0, b.1, b.2) < key).unwrap_or(true) {
+                    // Rank primarily by executable VA coverage (`all_hits`), breaking ties on CPU usage (`utime + stime`).
+                    let key = (all_hits, cpu, jit_hits);
+                    if best.as_ref().map(|b| (b.1, b.2, b.0) < key).unwrap_or(true) {
                         best = Some((jit_hits, all_hits, cpu, p.pid, p.comm.clone()));
                     }
                 }
@@ -1275,7 +1318,8 @@ fn main() {
             .or_insert_with(|| decode_block(&bytes, b.rip, b.context))
             .clone();
         let cpl = (b.context & 3) as u8;
-        let region = classify_region(cpl, b.cr3, b.rip, dirty);
+        let pgd = pgd_of(b.cr3);
+        let region = classify_region(cpl, pgd, b.rip, dirty);
         // For PLACE superseded by SHARE, ignore DEAD on t0 itself if SHARE child survived (`extra_ex > 0`).
         let killed = if extra_ex > 0 {
             extra_kill || ((b.killed & 2) != 0)
@@ -1285,7 +1329,7 @@ fn main() {
 
         units.push(Unit {
             epoch: b.epoch,
-            cr3: b.cr3,
+            cr3: pgd,
             rip: b.rip,
             cpl,
             context: b.context,
@@ -1329,10 +1373,13 @@ fn main() {
         }
     }
 
-    // Build c_interp sweep grid: calibrated, 0.5x, 2x, plus {15, 30, 60, 100}.
-    let mut c_grid = vec![c_interp, 0.5 * c_interp, 2.0 * c_interp, 15.0, 30.0, 60.0, 100.0];
-    c_grid.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    c_grid.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+    // Build c_interp sweep grid: put calibrated c_interp FIRST, then {0.5x, 2x, 15, 30, 60, 100}.
+    let mut c_grid = vec![c_interp];
+    for c in [0.5 * c_interp, 2.0 * c_interp, 15.0, 30.0, 60.0, 100.0] {
+        if !c_grid.iter().any(|&x| (x - c).abs() < 1e-6) {
+            c_grid.push(c);
+        }
+    }
 
     let all_refs: Vec<&Unit> = units.iter().collect();
     let all_json = summarize_units("ALL_UNITS", &all_refs, &c_grid, if crit_cr3.is_none() { export_cold.as_deref() } else { None });
