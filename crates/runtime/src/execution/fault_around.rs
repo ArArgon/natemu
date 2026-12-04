@@ -35,126 +35,293 @@ pub(super) fn fill(s: &mut State, b: &Block, va: u64, t: &paging::Translation) {
         cache::control().fault_around_counts[count::DECLINED] += 1;
         return;
     }
-    cache::control().fault_around_counts[count::FILLS] += 1;
     let c = controls(s);
     let cpl = s.cpu.cpl;
+    let user = c.cpl == 3;
     // Review 9.1 B2: a supervisor 2 MiB leaf with D = 1 granting the write (the kernel's direct map) offers only neighbours the
     // rule below would skip: none is looked at.
-    if t.leaf_bytes != 4096 && cpl != 3 && t.writable && t.dirty && !fa::SUPERVISOR_WRITABLE {
+    if t.leaf_bytes != 4096 && !user && t.writable && t.dirty && !fa::SUPERVISOR_WRITABLE {
         count(count::SUPERVISOR_READ_ONLY);
         return;
     }
-    let window = fa::window(va, w);
-    let valid = match tables::valid_slots(cpl, va, window.clone()) {
-        Ok(Some(valid)) => valid,
+    let mut adapt = fa::Adaptive(cache::control().pc_hints[1]);
+    let eff_w = adapt.effective_window(w);
+    if eff_w == 0 {
+        adapt.record_skip();
+        cache::control().pc_hints[1] = adapt.0;
+        return;
+    }
+    cache::control().fault_around_counts[count::FILLS] += 1;
+    let window = fa::window(va, eff_w);
+    let (table, valid) = match tables::valid_table(cpl, va, window.clone()) {
+        Ok(Some(v)) => v,
         Ok(None) | Err(shadow::Error::Noncanonical) => return,
         Err(_) => halt(s, stop::SHADOW),
     };
     let own = (va >> 12 & 511) as usize;
     let region = va & !0x1f_ffff;
+    let ram = guest_ram();
+    let ptes: *const u64 = if t.leaf_bytes == 4096 {
+        let Some(p) = ram.range(t.table, 4096) else {
+            return;
+        };
+        p as *const u64
+    } else {
+        core::ptr::null()
+    };
+    let (ram_ipa, ram_ipa_mode) = {
+        let cc = cache::control();
+        (cc.ram_ipa, cc.ram_ipa_mode)
+    };
+    let fast_ipa = ram_ipa != 0 && ram_ipa_mode != area::RAM_IPA_CHECK;
+    let m = msrs();
+    let uniform_2m = cpu::mtrrs_2m_uniform(m);
+    let pge = s.cpu.cr4 & CR4_PGE != 0;
+    let split_owner = cache::split_owner();
+    let mut last_2m = (u64::MAX, 0u8);
+
+    // For a 2 MiB guest leaf above 1 MiB, RAM membership and (under uniform MTRRs) memory type are constant for all 512 pages.
+    let gpa_2m = t.gpa & !0x1f_ffff;
+    let large_writable = t.writable && t.dirty;
+    let large_uniform = t.leaf_bytes != 4096 && gpa_2m >= 0x10_0000;
+    let large_kind = if large_uniform {
+        if !mmio::ram(gpa_2m) {
+            count_empty(&window, &valid, own, count::NOT_RAM);
+            adapt.record_fill(0);
+            cache::control().pc_hints[1] = adapt.0;
+            return;
+        }
+        if uniform_2m {
+            let k = cpu::memory_type(m, gpa_2m, t.pat);
+            if k == cpu::memory_type::UC {
+                count_empty(&window, &valid, own, count::UNCACHED);
+                adapt.record_fill(0);
+                cache::control().pc_hints[1] = adapt.0;
+                return;
+            }
+            Some(k)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let mut batch = [Fill::default(); BATCH];
     let mut gpas = [0u64; BATCH];
-    let mut n = 0;
-    for j in window {
-        if j == own {
-            continue;
+    let mut want_write = [false; BATCH];
+    let mut any_want_write = false;
+    let mut n = 0usize;
+    let mut total_written = 0usize;
+
+    let first_word = window.start / 64;
+    let last_word = (window.end - 1) / 64;
+    for w_idx in first_word..=last_word {
+        let lo = window.start.saturating_sub(w_idx * 64);
+        let hi = (window.end - w_idx * 64).min(64);
+        let win_mask = (!0u64 >> (64 - (hi - lo))) << lo;
+        let own_bit = if own / 64 == w_idx { 1u64 << (own % 64) } else { 0 };
+        let present = valid[w_idx] & win_mask;
+        let shadowed = (present & !own_bit).count_ones() as u64;
+        if shadowed != 0 {
+            cache::control().fault_around_counts[count::SHADOWED] += shadowed;
         }
-        if valid[j / 64] >> (j % 64) & 1 != 0 {
-            count(count::SHADOWED);
-            continue;
-        }
-        let Some((fill, gpa)) = neighbour(s, &c, t, region, j) else {
-            continue;
-        };
-        (batch[n], gpas[n]) = (fill, gpa);
-        n += 1;
-        if n == BATCH {
-            install(s, region, t, &mut batch, &gpas);
-            n = 0;
+        let mut empty = (!present) & !own_bit & win_mask;
+        while empty != 0 {
+            let bit = empty.trailing_zeros() as usize;
+            empty &= empty - 1;
+            let j = w_idx * 64 + bit;
+            let page = if t.leaf_bytes == 4096 {
+                // SAFETY: `ptes` points into the 4 KiB guest leaf table resolved above; `j < 512`.
+                let entry = unsafe { ptes.add(j).read_volatile() };
+                let page = match fa::pte(entry, &c, t.parent_rw, t.parent_user) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        count(e);
+                        continue;
+                    }
+                };
+                if page.writable && !user && !fa::SUPERVISOR_WRITABLE {
+                    count(count::SUPERVISOR_READ_ONLY);
+                    continue;
+                }
+                page
+            } else {
+                // One entry for the 2 MiB leaf (its A set by the demand walk, its D the walk's): the same rights for every page.
+                fa::Page { gpa: gpa_2m + 4096 * j as u64, pat: t.pat, global: t.global, writable: large_writable }
+            };
+            if !large_uniform && !mmio::ram(page.gpa) {
+                count(count::NOT_RAM);
+                continue;
+            }
+            let kind = match large_kind {
+                Some(k) => k,
+                None => {
+                    let mtrr = if uniform_2m && page.gpa >= 0x10_0000 {
+                        let pfn2m = page.gpa >> 21;
+                        if pfn2m != last_2m.0 {
+                            last_2m = (pfn2m, cpu::mtrr_type(m, page.gpa & !0x1f_ffff));
+                        }
+                        last_2m.1
+                    } else {
+                        cpu::mtrr_type(m, page.gpa)
+                    };
+                    let k = cpu::memory_type_with_mtrr(m, mtrr, page.pat);
+                    if k == cpu::memory_type::UC {
+                        count(count::UNCACHED);
+                        continue;
+                    }
+                    k
+                }
+            };
+            let global = page.global && pge;
+            let nva = region + 4096 * j as u64;
+            if !user && nva >> 47 != 0 && !global {
+                count(count::KEPT);
+                continue;
+            }
+            let target = if fast_ipa {
+                (page.gpa & !4095) + ram_ipa
+            } else {
+                let Some(t) = tables::ipa(&ram, page.gpa) else {
+                    count(count::NOT_RAM);
+                    continue;
+                };
+                t
+            };
+            let want_w = if page.writable {
+                if !matches!(kind, cpu::memory_type::WB | cpu::memory_type::WC) {
+                    count(count::NOT_WRITABLE_TYPE);
+                    false
+                } else if cache::translated(page.gpa) {
+                    count(count::TRANSLATED);
+                    false
+                } else {
+                    any_want_write = true;
+                    true
+                }
+            } else {
+                false
+            };
+            batch[n] = Fill { index: j as u16, target, writable: false, global, written: false };
+            gpas[n] = page.gpa;
+            want_write[n] = want_w;
+            n += 1;
+            if n == BATCH {
+                total_written += flush_batch(
+                    s,
+                    table,
+                    region,
+                    t,
+                    split_owner,
+                    any_want_write,
+                    &mut batch[..n],
+                    &mut gpas[..n],
+                    &mut want_write[..n],
+                );
+                n = 0;
+                any_want_write = false;
+            }
         }
     }
     if n != 0 {
-        install(s, region, t, &mut batch[..n], &gpas[..n]);
+        total_written += flush_batch(
+            s,
+            table,
+            region,
+            t,
+            split_owner,
+            any_want_write,
+            &mut batch[..n],
+            &mut gpas[..n],
+            &mut want_write[..n],
+        );
     }
+    adapt.record_fill(total_written);
+    cache::control().pc_hints[1] = adapt.0;
 }
 
 fn count(k: usize) {
     cache::control().fault_around_counts[k] += 1;
 }
 
-/// The shadow of leaf index `j` of the 2 MiB region at `region` that the demand walk `t` (under the controls `c`) justifies,
-/// with its guest-physical page, or `None` (the reason counted). A writable one has its writable bit set already.
-fn neighbour(s: &State, c: &paging::Control, t: &paging::Translation, region: u64, j: usize) -> Option<(Fill, u64)> {
-    let user = c.cpl == 3;
-    let page = if t.leaf_bytes == 4096 {
-        // The demand walk read this table page (a RAM page): its entries are RAM too.
-        let entry = guest_ram().load64(t.table + 8 * j as u64)?;
-        let page = fa::pte(entry, c, t.parent_rw, t.parent_user).map_err(count).ok()?;
-        if page.writable && !user && !fa::SUPERVISOR_WRITABLE {
-            count(count::SUPERVISOR_READ_ONLY);
-            return None;
-        }
-        page
-    } else {
-        // One entry for the 2 MiB leaf (its A set by the demand walk, its D the walk's): the same rights for every page.
-        fa::Page { gpa: (t.gpa & !0x1f_ffff) + 4096 * j as u64, pat: t.pat, global: t.global, writable: t.writable && t.dirty }
-    };
-    if !mmio::ram(page.gpa) {
-        count(count::NOT_RAM);
-        return None;
+fn count_empty(window: &core::ops::Range<usize>, valid: &[u64; 8], own: usize, reason: usize) {
+    let first_word = window.start / 64;
+    let last_word = (window.end - 1) / 64;
+    let mut n = 0u64;
+    for w_idx in first_word..=last_word {
+        let lo = window.start.saturating_sub(w_idx * 64);
+        let hi = (window.end - w_idx * 64).min(64);
+        let win_mask = (!0u64 >> (64 - (hi - lo))) << lo;
+        let own_bit = if own / 64 == w_idx { 1u64 << (own % 64) } else { 0 };
+        let present = valid[w_idx] & win_mask;
+        n += ((!present) & !own_bit & win_mask).count_ones() as u64;
     }
-    let kind = cpu::memory_type(msrs(), page.gpa, page.pat);
-    if kind == cpu::memory_type::UC {
-        count(count::UNCACHED);
-        return None;
+    if n != 0 {
+        cache::control().fault_around_counts[reason] += n;
     }
-    let global = page.global && s.cpu.cr4 & CR4_PGE != 0;
-    let va = region + 4096 * j as u64;
-    if !user && va >> 47 != 0 && !global {
-        count(count::KEPT);
-        return None;
-    }
-    if cache::split_held(page.gpa) {
-        count(count::SPLIT);
-        return None;
-    }
-    let Some(target) = tables::ipa(&guest_ram(), page.gpa) else {
-        count(count::NOT_RAM);
-        return None;
-    };
-    let writable = page.writable && {
-        if !matches!(kind, cpu::memory_type::WB | cpu::memory_type::WC) {
-            count(count::NOT_WRITABLE_TYPE);
-            false
-        } else {
-            // Plan 3.3 item 6: `translated` first (then read-only, no bit), else the bit, then `translated` again. (Not
-            // switched by `--writable-on-read`, which is chunk 1's demand-read rule: `--fault-around off` is the fill's switch.)
-            let w = cpu::writable_on_read(true, true, true, kind, || cache::translated(page.gpa), || {
-                cache::shadowed_writable(page.gpa)
-            });
-            if !w {
-                count(count::TRANSLATED);
-            }
-            w
-        }
-    };
-    Some((Fill { index: j as u16, target, writable, global, written: false }, page.gpa))
 }
 
-/// Installs `batch` (guest-physical pages `gpas`) in the region's leaf table and records each writable shadow written in
-/// the reverse map, before anything else runs.
-fn install(s: &State, region: u64, t: &paging::Translation, batch: &mut [Fill], gpas: &[u64]) {
+/// Applies split-lock check, batched writable-on-read protocol (`shadowed_writable_release` + `SeqCst` fence +
+/// `translated`), installs `batch` into `table`, and records reverse-map entries and counters.
+#[allow(clippy::too_many_arguments)]
+fn flush_batch(
+    s: &State,
+    table: usize,
+    region: u64,
+    t: &paging::Translation,
+    split_owner: u64,
+    mut any_want_write: bool,
+    batch: &mut [Fill],
+    gpas: &mut [u64],
+    want_write: &mut [bool],
+) -> usize {
+    let mut n = batch.len();
+    if split_owner != 0 || cache::split_owner() != 0 {
+        let mut kept = 0;
+        any_want_write = false;
+        for i in 0..n {
+            if cache::split_held(gpas[i]) {
+                count(count::SPLIT);
+                continue;
+            }
+            batch[kept] = batch[i];
+            gpas[kept] = gpas[i];
+            want_write[kept] = want_write[i];
+            any_want_write |= want_write[kept];
+            kept += 1;
+        }
+        n = kept;
+        if n == 0 {
+            return 0;
+        }
+    }
+    if any_want_write {
+        // Plan 3.3 item 6 batched: `translated` was checked above; set every writable bit, complete with one
+        // `SeqCst` fence, then re-check `translated` per page before installing writable.
+        for i in 0..n {
+            if want_write[i] {
+                cache::shadowed_writable_release(gpas[i]);
+            }
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        for i in 0..n {
+            if want_write[i] {
+                if !cache::translated(gpas[i]) {
+                    batch[i].writable = true;
+                } else {
+                    count(count::TRANSLATED);
+                }
+            }
+        }
+    }
     let cpl = s.cpu.cpl;
     let user = cpl == 3;
-    match tables::fill(cpl, region, batch) {
-        Ok(_) => {}
-        Err(shadow::Error::Noncanonical) => return,
-        Err(_) => halt(s, stop::SHADOW),
-    }
+    let _ = tables::fill_table(cpl, table, region, &mut batch[..n]);
     let mut written = 0u64;
     let mut writable = 0u64;
     let mut large = 0u64;
-    for (e, &gpa) in batch.iter().zip(gpas) {
+    for (e, &gpa) in batch[..n].iter().zip(&gpas[..n]) {
         if !e.written {
             continue;
         }
@@ -175,4 +342,5 @@ fn install(s: &State, region: u64, t: &paging::Translation, batch: &mut [Fill], 
         counts[if user { count::USER } else { count::SUPERVISOR }] += written;
         counts[count::LARGE] += large;
     }
+    written as usize
 }

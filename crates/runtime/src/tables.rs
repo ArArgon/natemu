@@ -217,14 +217,29 @@ pub fn install(
     writable: bool,
     global: bool,
 ) -> Result<(), Error> {
+    install_returning(cpl, va, ram, gpa, writable, global).map(|_| ())
+}
+/// [`install`], returning `(old_descriptor, new_descriptor)` (`old` is 0 after a slot capacity empty).
+pub fn install_returning(
+    cpl: u64,
+    va: u64,
+    ram: &GuestRam,
+    gpa: u64,
+    writable: bool,
+    global: bool,
+) -> Result<(u64, u64), Error> {
     let page = ram.range(gpa & !4095, 4096).ok_or(Error::OutsideRam)?;
     let ipa = native(page as u64).ok_or(Error::OutsideRam)?;
     let mut space = space(user(cpl));
-    let install = |space: &mut Space<Tlb>| match global {
-        true => space.map_global(va & !4095, ipa, writable),
-        false => space.map(va & !4095, ipa, writable),
-    };
-    retry_capacity(&mut space, install)
+    match space.map_returning(va & !4095, ipa, writable, global) {
+        Err(Error::Capacity) if space.current_full() => {
+            let slot = space.empty_current_for_capacity();
+            crate::cache::writers_dropped(1 << slot);
+            crate::cache::control().pcid_switch[natemu_abi::execution::cache::pcid_switch::CAPACITY] += 1;
+            space.map_returning(va & !4095, ipa, writable, global).map(|(_, new)| (0, new))
+        }
+        other => other,
+    }
 }
 /// PCID stage 2 (design 2.2's capacity rule): an install that found the current slot's sub-pool full empties that slot
 /// alone and tries once more ([`Space::empty_current_for_capacity`]; the writable-shadow map's entries of the slot die);
@@ -260,13 +275,18 @@ pub fn ipa(ram: &GuestRam, gpa: u64) -> Option<u64> {
 /// Fault-around plan 3.4: installs the neighbour shadows `entries` (targets from [`ipa`]) in the leaf table of `va`'s 2 MiB
 /// region in the space of `cpl`, which the demand install of `va` has just made ([`Space::fill`]: empty slots only, no
 /// allocation, one publish).
+#[allow(dead_code)]
 pub fn fill(cpl: u64, va: u64, entries: &mut [Fill]) -> Result<usize, Error> {
     space(user(cpl)).fill(va, entries)
 }
+/// Same as [`fill`], using the leaf table offset returned by [`valid_table`].
+pub fn fill_table(cpl: u64, table: usize, va: u64, entries: &mut [Fill]) -> usize {
+    space(user(cpl)).fill_in(table, va, entries)
+}
 /// Fault-around plan 3.2: the valid slots of `range` in `va`'s 2 MiB region's leaf table in the space of `cpl`
-/// ([`Space::valid_slots`]).
-pub fn valid_slots(cpl: u64, va: u64, range: core::ops::Range<usize>) -> Result<Option<[u64; 8]>, Error> {
-    space(user(cpl)).valid_slots(va, range)
+/// ([`Space::valid_table`]), returning `(table, valid_mask)`.
+pub fn valid_table(cpl: u64, va: u64, range: core::ops::Range<usize>) -> Result<Option<(usize, [u64; 8])>, Error> {
+    space(user(cpl)).valid_table(va, range)
 }
 /// L3 (amendment): shadow guest linear page `va`, which maps an unassigned guest-physical page, read-only onto the shared
 /// all-ones page (`natemu_abi::ALL_ONES_IPA`, read-only at stage 2 too; never executable: `PAGE` has PXN/UXN).

@@ -713,14 +713,17 @@ fn summary(mask: usize) -> *mut u64 {
         area::WRITABLE_SUMMARY
     })
 }
-/// Sets this vCPU's bit of `page` in the mask at `mask`, noting its word in the summary.
-fn set_own(mask_at: usize, page: usize) {
+/// Sets this vCPU's bit of `page` in the mask at `mask_at`, noting its word in the summary.
+fn set_own_ordered(mask_at: usize, page: usize, order: core::sync::atomic::Ordering) {
     let (m, shift) = mask(mask_at, page);
-    m.fetch_or(u64::from(own()) << shift, SeqCst);
+    m.fetch_or(u64::from(own()) << shift, order);
     unsafe {
         *summary(mask_at).add(page / MASK_PAGES_PER_WORD / 64) |=
             1 << (page / MASK_PAGES_PER_WORD % 64)
     };
+}
+fn set_own(mask_at: usize, page: usize) {
+    set_own_ordered(mask_at, page, SeqCst);
 }
 /// Clears this vCPU's bits in the mask at `mask_at`: only in the words its summary names (only this vCPU sets its bits, so
 /// no other word holds one; peers only clear them), and empties the summary. Its cost follows what was marked, not R:
@@ -780,7 +783,7 @@ pub fn reset() {
     control().ctlb_gen += 1;
     // (No tail outlives its origin's record.)
     unsafe { (*lookup_area::<Block>(area::TAIL_RECORD)).flags = 0 };
-    let (had_store_work, now) = {
+    let (had_store_work, clear_pc_hints, now) = {
         let c = control();
         // (Code: the store's allocator's cursor, so the peak spans its reclamations.)
         for (p, used) in c.peak.iter_mut().zip([c.store_code_used, c.meta_used]) {
@@ -804,14 +807,15 @@ pub fn reset() {
         c.last_placed_id = 0;
         c.l1_arena_used = 0;
         c.oracle_ids_used = 0;
-        c.pc_hints.fill(0);
+        let clear_pc_hints = c.pc_hints[0] != 0 || had_store_work;
+        c.pc_hints[0] = 0;
         (c.epoch, c.global_epoch) = (c.epoch.max(1), c.global_epoch.max(1));
         c.page_epoch_seq = c.page_epoch_seq.max(1);
         c.page_global_epoch = c.page_global_epoch.max(1);
         for slot in &mut c.page_slot_epochs {
             *slot = (*slot).max(1);
         }
-        (had_store_work, c.l1_table as usize)
+        (had_store_work, clear_pc_hints, c.l1_table as usize)
     };
     // Block IDs start again: every L1 table is emptied (`now` keeps its context; the others hold none).
     for t in 0..area::L1_TABLES {
@@ -880,6 +884,9 @@ pub fn reset() {
     // (U7: the hints at every reset: [`template`] follows an entry to its record, and a record number of an earlier
     // epoch names whatever the store placed there since.)
     unsafe { ptr::write_bytes(lookup_area::<u8>(area::HINTS), 0, area::HINT_ENTRIES * 4) };
+    if clear_pc_hints {
+        unsafe { ptr::write_bytes(lookup_area::<u8>(area::PC_HINTS_TABLE), 0, area::PC_HINTS_SETS * area::PC_HINTS_WAYS * 4) };
+    }
     if had_store_work {
         unsafe { ptr::write_bytes(lookup_area::<u8>(area::REMAP_INDEX), 0, area::REMAP_INDEX_ENTRIES * 8) };
     }
@@ -2434,6 +2441,9 @@ fn publish(
                 control().unified.lost_cases += 1;
             }
             let winner = block_by_id(winner_id);
+            if winner_id == new_id && winner.code_size != 0 {
+                seed_pc_hints(winner);
+            }
             // (U7: the frame key's absolute template for this vCPU's later misses at other addresses,
             // [`template`]. A translation is found in the table.)
             if winner.flags & (RELOCATABLE | TRANSLATION) == RELOCATABLE {
@@ -5777,6 +5787,34 @@ fn block_at_oracle(pc: u64) -> OracleAt {
     OracleAt::None
 }
 
+fn pc_hints_set(idx: usize) -> *mut [u32; area::PC_HINTS_WAYS] {
+    lookup_area::<[u32; area::PC_HINTS_WAYS]>(area::PC_HINTS_TABLE).wrapping_add(idx)
+}
+
+fn seed_pc_hints_range(start: u64, end: u64, id: u32) {
+    if start >= end {
+        return;
+    }
+    for line in (start >> 6)..=((end - 1) >> 6) {
+        let p = pc_hints_set(area::pc_hint_set(line << 6));
+        unsafe {
+            let mut w = p.read();
+            if crate::cache_s1::pc_hint_seed(&mut w, id) {
+                p.write(w);
+            }
+        }
+    }
+}
+
+fn seed_pc_hints(b: &Block) {
+    let id = id_of(b);
+    seed_pc_hints_range(u64::from(b.start()), u64::from(b.code) + u64::from(b.code_size), id);
+    if b.hot_size != 0 {
+        seed_pc_hints_range(u64::from(b.hot) + 4, b.hot_body() + u64::from(b.hot_size) + 4, id);
+    }
+    control().pc_hints[0] = 1;
+}
+
 fn block_at_lookup(pc: u64, use_hints: bool) -> Option<&'static Block> {
     let exec_base = exec_code_va();
     if let Some(offset) = pc
@@ -5793,18 +5831,26 @@ fn block_at_lookup(pc: u64, use_hints: bool) -> Option<&'static Block> {
     {
         return in_tail(pc).then(tail_block);
     }
-    let in_code = |b: &Block| {
-        b.code_size != 0 && u64::from(b.start()) <= offset && offset < u64::from(b.code) + u64::from(b.code_size)
-    };
-    let hint = (offset >> 2) as usize % area::PC_HINTS;
     if area::store::in_region(offset) < area::REGION_HEAD {
         return None;
     }
-    let hint_id = control().pc_hints[hint];
-    if use_hints && hint_id != 0 && (u64::from(hint_id) << 4) < store_record_limit() {
-        let b = block_by_id(hint_id);
-        if state_acquire(b) & area::BLOCK_READY != 0 && (in_code(b) || in_hot(b, offset)) {
-            return Some(b);
+    let in_code = |b: &Block| {
+        b.code_size != 0 && u64::from(b.start()) <= offset && offset < u64::from(b.code) + u64::from(b.code_size)
+    };
+    let hint_idx = area::pc_hint_set(offset);
+    let rec_limit = store_record_limit();
+    if use_hints {
+        let ways = unsafe { pc_hints_set(hint_idx).read() };
+        for id in ways {
+            if id == 0 {
+                break;
+            }
+            if (u64::from(id) << 4) < rec_limit {
+                let b = block_by_id(id);
+                if state_acquire(b) & area::BLOCK_READY != 0 && (in_code(b) || in_hot(b, offset)) {
+                    return Some(b);
+                }
+            }
         }
     }
     let ct = store_chunk_table(area::store::chunk_index(offset));
@@ -5814,8 +5860,8 @@ fn block_at_lookup(pc: u64, use_hints: bool) -> Option<&'static Block> {
     let count = (unsafe { AtomicU32::from_ptr((&raw const (*ct).count).cast_mut()) }.load(Acquire) as usize)
         .min(area::store::CHUNK_MAX_RECORDS);
     let at_idx = |k: usize| block_by_id(ct.records[k]);
-    let last = |x: u64, start: fn(&Block) -> u32| {
-        let (mut lo, mut hi) = (0, count);
+    let last = |lo_init: usize, x: u64, start: fn(&Block) -> u32| {
+        let (mut lo, mut hi) = (lo_init, count);
         while lo < hi {
             let mid = (lo + hi) / 2;
             if u64::from(start(at_idx(mid))) <= x {
@@ -5824,17 +5870,27 @@ fn block_at_lookup(pc: u64, use_hints: bool) -> Option<&'static Block> {
                 hi = mid;
             }
         }
-        lo.checked_sub(1)
+        lo.checked_sub(1).filter(|&k| k >= lo_init)
     };
-    let k = last(offset, Block::start)
+    let k_code = last(0, offset, Block::start);
+    let k = k_code
         .filter(|&k| in_code(at_idx(k)))
-        .or_else(|| last(offset.checked_sub(4)?, |b| b.hot).filter(|&k| in_hot(at_idx(k), offset)))?;
+        .or_else(|| {
+            let lo = k_code.map_or(0, |k| k + 1);
+            last(lo, offset.checked_sub(4)?, |b| b.hot).filter(|&k| in_hot(at_idx(k), offset))
+        })?;
     let b = at_idx(k);
     if state_acquire(b) & area::BLOCK_READY == 0 {
         return None;
     }
     if use_hints {
-        control().pc_hints[hint] = id_of(b);
+        let p = pc_hints_set(hint_idx);
+        unsafe {
+            let mut ways = p.read();
+            crate::cache_s1::pc_hint_insert(&mut ways, id_of(b));
+            p.write(ways);
+        }
+        control().pc_hints[0] = 1;
     }
     Some(b)
 }
@@ -5913,6 +5969,13 @@ pub fn shadowed_writable(gpa: u64) {
     let page = (gpa >> 12) as usize;
     if page < pages() {
         set_own(area::WRITABLE_PAGES, page);
+    }
+}
+/// Same as [`shadowed_writable`], using `Release` ordering for batched fault-around followed by one `SeqCst` fence.
+pub fn shadowed_writable_release(gpa: u64) {
+    let page = (gpa >> 12) as usize;
+    if page < pages() {
+        set_own_ordered(area::WRITABLE_PAGES, page, Release);
     }
 }
 /// The reverse map of this vCPU's writable shadows (docs/writable-drop.md).
@@ -6197,6 +6260,10 @@ pub fn drop_asked(i: usize) -> Option<(u64, u64)> {
 pub fn drop_served(i: usize, value: u64) {
     let _ = drop_word(vcpu(), i).compare_exchange(value, 0, SeqCst, SeqCst);
     control().writers[natemu_abi::writers::count::SERVED] += 1;
+}
+/// Current owner of the VM split lock (0 when free).
+pub fn split_owner() -> u64 {
+    split_word(0).load(SeqCst)
 }
 /// Another vCPU holds the split lock over `gpa`'s page.
 pub fn split_held(gpa: u64) -> bool {

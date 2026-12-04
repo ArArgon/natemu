@@ -3910,6 +3910,9 @@ fn tlb_load(s: &mut State, pcid: u64, keep: bool) {
         reset_shadows(s);
         crate::study::holding(false);
     } else {
+        if matches!(switch, shadow::Switch::Emptied { .. } | shadow::Switch::New { .. }) {
+            cache::control().pc_hints[1] = 0;
+        }
         let dropped = switch.dropped();
         page_record::drop_slots(dropped);
         let unsaved = match switch {
@@ -4055,7 +4058,9 @@ fn reset_shadows(s: &mut State) {
     cache::writers_reset();
     cache::shadows_reset();
     s.shadow_generation += 1;
-    cache::control().shadow_generation += 1;
+    let c = cache::control();
+    c.shadow_generation += 1;
+    c.pc_hints[1] = 0;
 }
 
 fn io_word(offset: usize) -> &'static core::sync::atomic::AtomicU64 {
@@ -4523,7 +4528,7 @@ pub unsafe fn returned(frame_ptr: *mut NativeFrame, kind: u64, esr: u64, far: u6
             stopped(frame, elr, spsr)
         }
         if esr >> 26 != 0x15 {
-            aborted(frame)
+            aborted(frame_ptr)
         }
         // (The dispatcher runs at the head alias of the region the block exited from: its miss by its head offset.)
         let miss = cache::CODE_VA + cache::DISPATCH_MISS as u64 + 4;
@@ -6606,6 +6611,163 @@ fn translate(
     }
 }
 
+/// In-place `NativeFrame`-only fast path for plain single-page 64-bit RAM demand shadow misses before `aborted_slow`'s
+/// 800-byte `State` `load()`/`write_record()`, avoiding redundant shadow-table walks. Returns untouched on any fault,
+/// crossing access, MMIO/UC/mapped page, pending invalidation, barrier, debug trap, or stop.
+#[inline(never)]
+unsafe fn abort_fast(frame_ptr: *mut NativeFrame, esr: u64, far: u64, elr: u64, spsr: u64) {
+    if cfg!(feature = "io-test-hooks")
+        || !from_el0(spsr)
+        || esr >> 26 != 0x24
+        || !matches!(esr & 63, 4..=7 | 12..=15)
+        || natemu_abi::execution::probe::at(elr).is_some()
+    {
+        return;
+    }
+    let c = cache::control();
+    if (c.stop_test | c.store_test) != 0 {
+        return;
+    }
+    // SAFETY: `record()` is this vCPU's EL1-only state record.
+    let s = unsafe { &mut *record() };
+    if s.stop_wanted != 0
+        || s.cpu.rflags & RFLAGS_RF != 0
+        || s.cpu.dr[5] & DR7_ENABLES != 0
+        || s.debug & debug::TRAP != 0
+        || s.cpu.code_mode() != Some(CodeMode::Bits64)
+    {
+        return;
+    }
+    let Some(control) = s.cpu.paging() else {
+        return;
+    };
+    let Some(b) = cache::block_at(elr) else {
+        return;
+    };
+    if b.flags & (cache::STEP | cache::TAIL_FLAG) != 0 {
+        return;
+    }
+    let at = cache::native_offset(b, elr);
+    let all = cache::sites(b);
+    let Ok(idx) = all.binary_search_by_key(&at, |site| site.native_offset as u64) else {
+        return;
+    };
+    let site = all[idx];
+    let store = matches!(
+        site.kind,
+        object::kind::STORE | object::kind::PUSH | object::kind::STORE_PAIR
+    );
+    let swap = matches!(site.kind, object::kind::SWAP | object::kind::ATOMIC);
+    if !store
+        && !swap
+        && !matches!(
+            site.kind,
+            object::kind::LOAD | object::kind::LOAD_PAIR | object::kind::POP
+        )
+    {
+        return;
+    }
+    let f = unsafe { &*frame_ptr };
+    let address = site_address(&site, f);
+    let width = u64::from(site.width);
+    let write_abort = (esr >> 6) & 1 != 0;
+    let write = site.intent == object::INTENT_WRITE;
+    if (write_abort != store && !swap)
+        || (write_abort && !write)
+        || far.wrapping_sub(address) >= width
+    {
+        return;
+    }
+    let last = address.wrapping_add(width - 1);
+    if !paging::canonical(address) || (last ^ address) >> 12 != 0 {
+        return;
+    }
+    if cache::pending() || cache::gen_wrapped() != 0 || cache::is_dead(b) {
+        return;
+    }
+    if !cache::is_away()
+        && cache::store_barrier(s.vcpus as usize)
+            .pending(cache::control().barrier_epoch)
+            .is_some()
+    {
+        return;
+    }
+    if s.last_retry[0] == elr
+        && s.last_retry[1] == far
+        && s.last_retry[3] == s.shadow_generation
+        && s.last_retry[2] == tables::descriptor(s.cpu.cpl, far)
+    {
+        return;
+    }
+    let access = if write { Access::Write } else { Access::Read };
+    let p = crate::perf::enter(crate::perf::SHADOW);
+    let walk = paging::walk(
+        &mut GuestTables::observed(
+            guest_ram(),
+            CodeWrites(DataWrites {
+                s: &mut *s,
+                f,
+                b,
+                site: &site,
+            }),
+        ),
+        control,
+        address,
+        access,
+        cache::control().speculation_barriers != 0,
+    );
+    let Ok(t) = walk else {
+        crate::perf::leave(p);
+        return;
+    };
+    if !mmio::ram(t.gpa) {
+        crate::perf::leave(p);
+        return;
+    }
+    let kind = cpu::memory_type(msrs(), t.gpa, t.pat);
+    let uncached = kind == cpu::memory_type::UC
+        || (access == Access::Write
+            && matches!(kind, cpu::memory_type::WT | cpu::memory_type::WP));
+    if uncached {
+        crate::perf::leave(p);
+        return;
+    }
+    let writable_write = access == Access::Write && t.writable && t.dirty;
+    let on_read = access == Access::Read
+        && cpu::writable_on_read(
+            cache::control().writable_on_read_off == 0,
+            t.writable,
+            t.dirty,
+            kind,
+            || cache::translated(t.gpa),
+            || cache::shadowed_writable(t.gpa),
+        );
+    if writable_write {
+        cache::shadowed_writable(t.gpa);
+        if cache::translated(t.gpa) {
+            code_written(s, f, b, &site, t.gpa);
+        }
+    }
+    cache::control().memory_types[kind as usize] += 1;
+    let writable = writable_write || on_read;
+    let global = t.global && s.cpu.cr4 & CR4_PGE != 0;
+    let new_desc = install_with_old(s, address, t.gpa, writable, global, |s, old| {
+        if writable && old & 1 != 0 && old & READ_ONLY != 0 {
+            s.upgrades += 1;
+        }
+        crate::study::missed(s.cpu.cpl == 3, address, access == Access::Write, global, old);
+    });
+    {
+        let c = cache::control();
+        c.pcid[area::pcid::INSTALLS + c.pcid[area::pcid::LAST] as usize] += 1;
+    }
+    fault_around::fill(s, b, address, &t);
+    crate::perf::leave(p);
+    s.last_retry = [elr, far, new_desc, s.shadow_generation];
+    s.retries += 1;
+    unsafe { resume(s, frame_ptr, elr, spsr) }
+}
+
 /// A synchronous exception from generated code (EL0) other than an `svc` or a stop, classified by site first: a `brk`
 /// at a check stub of the block holding ELR, or a data abort at one of its access sites whose recorded address range
 /// holds FAR ([`access_aborted`]: a shadow miss to retry, or a guest fault; a trapped non-canonical address, the private
@@ -6613,11 +6775,19 @@ fn translate(
 /// hardware refused at EL0 (`trapped`), an abort in the resident's private window or the guest-state alias's slot
 /// (`private_access`), else
 /// `site_mismatch` at a site and `unknown_abort` elsewhere.
-unsafe fn aborted(f: &NativeFrame) -> ! {
+unsafe fn aborted(frame_ptr: *mut NativeFrame) -> ! {
+    let (esr, far, elr, spsr): (u64, u64, u64, u64);
     unsafe {
-        let (esr, far, elr, spsr): (u64, u64, u64, u64);
         asm!("mrs {0}, esr_el1", "mrs {1}, far_el1", "mrs {2}, elr_el1", "mrs {3}, spsr_el1",
              out(reg) esr, out(reg) far, out(reg) elr, out(reg) spsr);
+        abort_fast(frame_ptr, esr, far, elr, spsr);
+        aborted_slow(&*frame_ptr, esr, far, elr, spsr)
+    }
+}
+
+#[inline(never)]
+unsafe fn aborted_slow(f: &NativeFrame, esr: u64, far: u64, elr: u64, spsr: u64) -> ! {
+    unsafe {
         let mut s = load();
         // A shared probe of a page-crossing store (`natemu_abi::execution::probe`): its stub's block and the stub are found
         // from d0, which holds the word after the stub's split check (the stub's `adr`), at every word that can trap: the
@@ -7889,6 +8059,17 @@ fn install_rom(s: &mut State, va: u64, gpa: u64, global: bool) {
 /// set again and the marks read again, and a page marked meanwhile is shadowed read-only (the access faults again and
 /// takes the code-write path).
 fn install(s: &mut State, va: u64, gpa: u64, writable: bool, global: bool) {
+    install_with_old(s, va, gpa, writable, global, |_, _| {});
+}
+
+fn install_with_old(
+    s: &mut State,
+    va: u64,
+    gpa: u64,
+    writable: bool,
+    global: bool,
+    on_old: impl FnOnce(&mut State, u64),
+) -> u64 {
     // Waiting for a peer's split lock serves its shadow-drop request, which resets this vCPU's shadows and clears its writable
     // bits, this page's included: then the bit is set again and the marks read again, as after the eviction below (else a
     // writable shadow without a bit lets a code write through it go unnoticed by a peer's later `mark`).
@@ -7900,12 +8081,14 @@ fn install(s: &mut State, va: u64, gpa: u64, writable: bool, global: bool) {
             !cache::translated(gpa)
         }
     };
-    match tables::install(s.cpu.cpl, va, &guest_ram(), gpa, writable, global) {
-        Ok(()) => {
+    match tables::install_returning(s.cpu.cpl, va, &guest_ram(), gpa, writable, global) {
+        Ok((old, new)) => {
+            on_old(s, old);
             if writable {
                 cache::writable_installed(s.cpu.cpl == 3, va, gpa);
             }
-            crate::study::installed(s.cpu.cpl == 3, va, writable, global)
+            crate::study::installed(s.cpu.cpl == 3, va, writable, global);
+            new
         }
         Err(shadow::Error::Capacity) => {
             reset_shadows(s);
@@ -7915,13 +8098,15 @@ fn install(s: &mut State, va: u64, gpa: u64, writable: bool, global: bool) {
                 !cache::translated(gpa)
             };
             s.evictions += 1;
-            if tables::install(s.cpu.cpl, va, &guest_ram(), gpa, writable, global).is_err() {
+            let Ok((_, new)) = tables::install_returning(s.cpu.cpl, va, &guest_ram(), gpa, writable, global) else {
                 halt(s, stop::SHADOW)
-            }
+            };
+            on_old(s, 0);
             if writable {
                 cache::writable_installed(s.cpu.cpl == 3, va, gpa);
             }
             crate::study::installed(s.cpu.cpl == 3, va, writable, global);
+            new
         }
         Err(_) => halt(s, stop::SHADOW),
     }

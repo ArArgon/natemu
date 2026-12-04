@@ -709,3 +709,23 @@ fn peek_spec_ok_enforces_x87_varied_and_matching_spec() {
     assert!(!s1::peek_spec_ok(1, true, Some(1)), "varied guess must be skipped even on matching source spec");
     assert!(!s1::peek_spec_ok(1, false, Some(0)), "mismatched guessed target must be skipped");
 }
+
+#[test]
+fn pc_hint_set_and_4way_insert_seed_behave_correctly() {
+    assert_eq!(cache::pc_hint_set(0x1000), cache::pc_hint_set(0x103c));
+    assert_ne!(cache::pc_hint_set(0x1000), cache::pc_hint_set(0x1040));
+    let mut ways = [0u32; 4];
+    assert!(s1::pc_hint_seed(&mut ways, 10));
+    assert!(!s1::pc_hint_seed(&mut ways, 10));
+    assert!(s1::pc_hint_seed(&mut ways, 20));
+    assert!(s1::pc_hint_seed(&mut ways, 30));
+    assert!(s1::pc_hint_seed(&mut ways, 40));
+    // Full set refuses seed without evicting hot entries.
+    assert!(!s1::pc_hint_seed(&mut ways, 50));
+    assert_eq!(ways, [10, 20, 30, 40]);
+    // Insert promotes existing or shifts in new MRU entry.
+    s1::pc_hint_insert(&mut ways, 30);
+    assert_eq!(ways, [30, 10, 20, 40]);
+    s1::pc_hint_insert(&mut ways, 99);
+    assert_eq!(ways, [99, 30, 10, 20]);
+}

@@ -1292,9 +1292,18 @@ pub mod cache {
         pub chunk_off: u32,
         pub count: u32,
     }
-    pub const DL1: usize = (SYS_REC_CHUNKS
+    /// O(1) native-PC -> block ID cache in the alignment padding before [`DL1`]: 32K 4-way sets of `[u32; 4]` (512 KiB),
+    /// indexed by 64-byte code-area line [`pc_hint_set`].
+    pub const PC_HINTS_SETS: usize = 1 << 15;
+    pub const PC_HINTS_WAYS: usize = 4;
+    pub const PC_HINTS_TABLE: usize = (SYS_REC_CHUNKS
         + store::MAX_SYSTEM_CHUNKS * core::mem::size_of::<SysRecChunk>())
-    .next_multiple_of(BLOCK);
+    .next_multiple_of(4096);
+    pub const fn pc_hint_set(offset: u64) -> usize {
+        let line = offset >> 6;
+        ((line ^ (line >> 15)) as usize) & (PC_HINTS_SETS - 1)
+    }
+    pub const DL1: usize = (PC_HINTS_TABLE + PC_HINTS_SETS * PC_HINTS_WAYS * 4).next_multiple_of(BLOCK);
     pub const DL1_BYTES: usize = L1_TABLES * L1_ENTRIES * 16;
     pub const DL1_EMPTY: u64 = 1 << 62;
     pub const fn dl1_after(guest_state_va: u64) -> bool {
@@ -3436,7 +3445,8 @@ pub mod cache {
             && core::mem::size_of::<L1FrameItem>() == 16
             && SYS_REC_CHUNKS
                 + store::MAX_SYSTEM_CHUNKS * core::mem::size_of::<SysRecChunk>()
-                <= DL1
+                <= PC_HINTS_TABLE
+            && PC_HINTS_TABLE + PC_HINTS_SETS * PC_HINTS_WAYS * 4 <= DL1
             && DL1 + DL1_BYTES <= CTLB
             && LOOKUP_BYTES <= 128 * MIB
     );

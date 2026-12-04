@@ -201,6 +201,21 @@ pub fn firmware_mtrrs(m: &mut Msrs, ram: u64) {
         };
     }
 }
+/// True when `mtrr_type(m, gpa)` is constant across every 2 MiB-aligned region `[r, r + 2 MiB)` for `gpa >= 0x10_0000`:
+/// either MTRRs are disabled (`E == 0`) or no enabled variable range has mask bits 20:12 set.
+pub fn mtrrs_2m_uniform(m: &Msrs) -> bool {
+    let def = m[const { slot(MSR_MTRR_DEF_TYPE) }];
+    if def >> 11 & 1 == 0 {
+        return true;
+    }
+    for n in 0..VCNT {
+        let mask = m[VARIABLE[2 * n + 1]];
+        if mask >> 11 & 1 != 0 && (mask & crate::paging::PA_MASK & 0x1f_f000) != 0 {
+            return false;
+        }
+    }
+    true
+}
 /// The effective memory type of an MTRR type and a PAT entry (SDM Vol.3 Table 14-7, normal caching: CR0.CD and NW clear;
 /// with CD set the processor stops filling its caches but the table's types and orderings stay, Table 14-5).
 pub fn effective_type(mtrr: u8, pat: u8) -> u8 {
@@ -225,11 +240,16 @@ pub fn effective_type(mtrr: u8, pat: u8) -> u8 {
 /// WB, WT, WP and WC RAM run natively, UC RAM one access at a time between full barriers (owner decision, November 2:
 /// strong ordering), and a device page goes to its device whatever its type; the resident counts data shadows by this type
 /// (`cache::Control::memory_types`).
-pub fn memory_type(m: &Msrs, gpa: u64, pat: u8) -> u8 {
+/// [`memory_type`] using an already-resolved MTRR type `mtrr` for `gpa`.
+#[inline(always)]
+pub fn memory_type_with_mtrr(m: &Msrs, mtrr: u8, pat: u8) -> u8 {
     effective_type(
-        mtrr_type(m, gpa),
+        mtrr,
         (m[const { slot(MSR_PAT) }] >> (8 * (pat & 7))) as u8 & 7,
     )
+}
+pub fn memory_type(m: &Msrs, gpa: u64, pat: u8) -> u8 {
+    memory_type_with_mtrr(m, mtrr_type(m, gpa), pat)
 }
 /// Fault-around plan chunk 1 (3.3 item 6, 3.7): whether a demand READ installs its shadow writable. Yes when the walk grants the write
 /// (`walk_writable`: every level's R/W, and WP and CPL as the write rule of the walk has them), the leaf's D is already set (a TLB entry
@@ -846,5 +866,21 @@ mod tests {
             }
             assert_eq!(on[msr(MSR_APIC_BASE).unwrap()] >> 8 & 1, u64::from(bsp));
         }
+    }
+    #[test]
+    fn mtrrs_2m_uniform_detects_sub_2m_variable_ranges() {
+        let mut m = reset_msrs(true);
+        firmware_mtrrs(&mut m, 2 << 30);
+        assert!(mtrrs_2m_uniform(&m));
+        for gpa in [0x20_0000u64, 0x40_0000, 0x8000_0000] {
+            let base_type = mtrr_type(&m, gpa);
+            for j in [0u64, 1, 15, 511] {
+                assert_eq!(mtrr_type(&m, gpa + 4096 * j), base_type);
+            }
+        }
+        // A 4 KiB variable MTRR inside a 2 MiB region makes the region non-uniform.
+        m[VARIABLE[0]] = 0x20_5000 | UC as u64;
+        m[VARIABLE[1]] = (!(0xfffu64) & crate::paging::PA_MASK) | (1 << 11);
+        assert!(!mtrrs_2m_uniform(&m));
     }
 }

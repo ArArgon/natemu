@@ -77,6 +77,65 @@ pub const fn pte(entry: u64, c: &Control, parent_rw: bool, parent_user: bool) ->
     })
 }
 
+/// Adaptive fault-around controller: shrinks the scan window when consecutive fills yield at most 1 installed
+/// neighbour (sparse V8/heap PTEs or already-populated held-PCID slots), then skips with a periodic 1-in-8 probe
+/// until a probe installs at least 2 neighbours.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Adaptive(pub u32);
+
+impl Adaptive {
+    const SHRINK_AT: u8 = 4;
+    const SKIP_AT: u8 = 8;
+
+    fn streak(self) -> u8 {
+        self.0 as u8
+    }
+    fn tick(self) -> u8 {
+        (self.0 >> 8) as u8
+    }
+    fn pack(streak: u8, tick: u8) -> Self {
+        Self(u32::from(streak) | (u32::from(tick) << 8))
+    }
+
+    /// Effective window in pages for this fill (`0` means skip the scan this abort).
+    pub const fn effective_window(self, configured: u64) -> u64 {
+        if configured == 0 {
+            return 0;
+        }
+        let streak = (self.0 & 0xff) as u8;
+        let tick = ((self.0 >> 8) & 0xff) as u8;
+        let shrunk = if configured < 4 { configured } else { 4 };
+        if streak < Self::SHRINK_AT {
+            configured
+        } else if streak < Self::SKIP_AT {
+            shrunk
+        } else if tick & 7 == 0 {
+            shrunk
+        } else {
+            0
+        }
+    }
+
+    /// Advances the tick when a fill was skipped under `SKIP_AT` without scanning.
+    pub fn record_skip(&mut self) {
+        *self = Self::pack(self.streak(), self.tick().wrapping_add(1));
+    }
+
+    /// Records the number of neighbours installed by a fill, restoring the full window when `written >= 2`.
+    pub fn record_fill(&mut self, written: usize) {
+        if written >= 2 {
+            self.0 = 0;
+        } else {
+            *self = Self::pack(self.streak().saturating_add(1), self.tick().wrapping_add(1));
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.0 = 0;
+    }
+}
+
 /// `cache::Control::fault_around_counts`: plain counters in every build (`k1.fault_around` in the host's stats).
 pub mod count {
     /// Demand installs that ran a fill (the window was looked at).
@@ -192,5 +251,38 @@ mod tests {
             }
         }
         assert_eq!(count::NAMES.len(), count::COUNT);
+    }
+
+    #[test]
+    fn adaptive_shrinks_on_sparse_yield_and_recovers_on_dense_fill() {
+        let mut a = Adaptive::default();
+        assert_eq!(a.effective_window(0), 0);
+        // First 4 sparse fills stay at full configured window (all single-window tests stay untouched).
+        for _ in 0..4 {
+            assert_eq!(a.effective_window(16), 16);
+            a.record_fill(1);
+        }
+        // Next 4 sparse fills shrink to 4 pages.
+        for _ in 0..4 {
+            assert_eq!(a.effective_window(16), 4);
+            a.record_fill(0);
+        }
+        // Beyond 8 sparse fills: probe every 8th abort with 4 pages, skip the other 7.
+        let mut probed = 0;
+        let mut skipped = 0;
+        for _ in 0..8 {
+            if a.effective_window(16) != 0 {
+                assert_eq!(a.effective_window(16), 4);
+                probed += 1;
+                a.record_fill(1);
+            } else {
+                skipped += 1;
+                a.record_skip();
+            }
+        }
+        assert_eq!((probed, skipped), (1, 7));
+        // A dense fill (>= 2 neighbours) immediately restores the full window.
+        a.record_fill(2);
+        assert_eq!(a.effective_window(16), 16);
     }
 }

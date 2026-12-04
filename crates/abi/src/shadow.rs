@@ -487,7 +487,14 @@ impl<M: Maintenance> Space<M> {
     pub fn map_global(&mut self, va: u64, target: u64, writable: bool) -> Result<(), Error> {
         self.install(va, target, writable, true)
     }
+    /// Maps `va` to `target` and returns `(old_descriptor, new_descriptor)`.
+    pub fn map_returning(&mut self, va: u64, target: u64, writable: bool, global: bool) -> Result<(u64, u64), Error> {
+        self.install_returning(va, target, writable, global)
+    }
     fn install(&mut self, va: u64, target: u64, writable: bool, global: bool) -> Result<(), Error> {
+        self.install_returning(va, target, writable, global).map(|_| ())
+    }
+    fn install_returning(&mut self, va: u64, target: u64, writable: bool, global: bool) -> Result<(u64, u64), Error> {
         if va & 4095 != 0 || target & !OUTPUT != 0 {
             return Err(Error::Misaligned);
         }
@@ -514,7 +521,7 @@ impl<M: Maintenance> Space<M> {
         let new = target | PAGE | NOT_GLOBAL | if writable { 0 } else { READ_ONLY };
         let old = self.get(table, index);
         if old == new {
-            return Ok(());
+            return Ok((old, new));
         }
         if old & 1 != 0 {
             self.set(table, index, 0);
@@ -522,7 +529,7 @@ impl<M: Maintenance> Space<M> {
         }
         self.set(table, index, new);
         self.tlb.publish();
-        Ok(())
+        Ok((old, new))
     }
     /// Remove `va`'s shadow, if any, and invalidate it.
     pub fn unmap(&mut self, va: u64) -> Result<(), Error> {
@@ -555,6 +562,10 @@ impl<M: Maintenance> Space<M> {
     /// Fault-around plan 3.2: the slots of `range` (leaf indices) in the leaf table of the 2 MiB region holding `region`
     /// that hold a valid descriptor (bit `i % 64` of word `i / 64` for index `i`), `None` when the region has no leaf table.
     pub fn valid_slots(&mut self, region: u64, range: core::ops::Range<usize>) -> Result<Option<[u64; 8]>, Error> {
+        Ok(self.valid_table(region, range)?.map(|(_, v)| v))
+    }
+    /// Same as [`Self::valid_slots`], also returning the leaf table's window offset for a subsequent [`Self::fill_in`].
+    pub fn valid_table(&mut self, region: u64, range: core::ops::Range<usize>) -> Result<Option<(usize, [u64; 8])>, Error> {
         let Some((table, _)) = self.leaf(region & !0x1f_ffff, false)? else {
             return Ok(None);
         };
@@ -564,7 +575,7 @@ impl<M: Maintenance> Space<M> {
                 valid[index / 64] |= 1 << (index % 64);
             }
         }
-        Ok(Some(valid))
+        Ok(Some((table, valid)))
     }
     /// Fault-around plan 3.4: installs the neighbour shadows `entries` in the leaf table of the 2 MiB region holding
     /// `region`, which a demand install has just made (the fill never allocates: no table, nothing written). Only empty
@@ -579,6 +590,11 @@ impl<M: Maintenance> Space<M> {
             entries.iter_mut().for_each(|e| e.written = false);
             return Ok(0);
         };
+        Ok(self.fill_in(table, start, entries))
+    }
+    /// Same as [`Self::fill`], writing directly into the leaf table offset `table` returned by [`Self::valid_table`].
+    pub fn fill_in(&mut self, table: usize, region: u64, entries: &mut [Fill]) -> usize {
+        let start = region & !0x1f_ffff;
         let kept = self.kept(start);
         let mut written = 0;
         for e in entries.iter_mut() {
@@ -599,7 +615,7 @@ impl<M: Maintenance> Space<M> {
         if written != 0 {
             self.tlb.publish();
         }
-        Ok(written)
+        written
     }
     /// The leaf descriptor shadowing `va` (0 when none).
     pub fn descriptor(&mut self, va: u64) -> u64 {
@@ -1984,5 +2000,21 @@ mod tests {
         assert_eq!(s.save_pages(), 1 + CODE_SAVE_PAGES);
         let (_, cap_small) = s.code_save(0).expect("code save with small limit");
         assert_eq!(cap_small, CODE_SAVE_SMALL_CAP);
+    }
+
+    #[test]
+    fn valid_table_fill_in_and_map_returning_match_existing_paths() {
+        let mut m = window();
+        let mut s = space(&mut m, POOL_MIN_PAGES);
+        let (old0, new0) = s.map_returning(USER_VA, T1, false, false).unwrap();
+        assert_eq!((old0, new0), (0, T1 | LEAF | READ_ONLY));
+        let (old1, new1) = s.map_returning(USER_VA, T1, true, false).unwrap();
+        assert_eq!((old1, new1), (new0, T1 | LEAF));
+        let (table, valid) = s.valid_table(USER_VA, 0..16).unwrap().unwrap();
+        assert_eq!(valid[0] & 3, 2);
+        let mut entries = [Fill { index: 2, target: T2, writable: true, global: false, written: false }];
+        assert_eq!(s.fill_in(table, USER_VA, &mut entries), 1);
+        assert!(entries[0].written);
+        assert_eq!(s.descriptor(USER_VA + 4096), T2 | LEAF);
     }
 }

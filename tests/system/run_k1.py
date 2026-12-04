@@ -2560,7 +2560,7 @@ def run(a, prog, extra, host=None, runtime=None, tag='', check=True, page_mode=N
 # tests/system/run_fault_around_mutations.py.
 FA_UC = 0xe000                     # the user code page (offset from d): one function per 0x200
 FA_W = dict(ad=0x240000, rw=0x250000, user=0x260000, smc=0x270000, smc2=0x3f0000, wt=0x1c0000, mmio=0x1d0000, none=0x1e0000,
-          inv=0x1f0000, counts=0x120000)
+          inv=0x1f0000, counts=0x120000, adapt=0x290000)
 FA_LARGE = (0x400000, 0x600000)    # `fa-fill-large`: two user 2 MiB leaves (PD entries 2 and 3) onto LF1, D = 0 and D = 1
 FA_LARGE_AT = (0x1c0000, 0x1d0000)  # the windows used inside them (frames LF1 + these: free)
 RWB, USB, AB, DB, PWT, PCD = P.RW, P.US, P.A, P.D, 0x8, 0x10
@@ -2728,6 +2728,19 @@ def fa_fill_setup():
     clear = ''.join(f'    mov qword [{pt(r) + 8 * j:#x}], 0\n' for r in range(regions) for j in (8, 40, 511))
     out['fa-fill-reuse'] = (fa_c3(d, 0, uf(0)) + clear + '    mov rax, cr3\n    mov cr3, rax\n' + fa_c3(d, 1, uf(1)), [first, second], {},
                             rmem, None, (14, va(10, 40), 4))
+    # fa-fill-adaptive: 16 sparse windows (only j=0 present, j=1..15 = 0) drive adaptive shrink (4->4->1-in-8 probe) so
+    # 7 of the sparse windows skip scanning; then dense window 16 (on the tick-16 probe) yields >=2 neighbours and restores
+    # the full 16-page window for dense window 17.
+    adapt_base = FA_W['adapt']
+    adapt_wins = {adapt_base + 0x10000 * k: {0: (adapt_base + 0x10000 * k) | PRES | RWB | USB | AB | DB} for k in range(16)}
+    for k in (16, 17):
+        b = adapt_base + 0x10000 * k
+        adapt_wins[b] = {j: (b + 0x1000 * j) | PRES | RWB | USB | AB | DB for j in range(16)}
+    adapt_reads = ''.join(f'mov rax, [{adapt_base + 0x10000 * k:#x}]\nadd r8, 1\n' for k in range(16))
+    adapt_reads += ''.join(f'mov rax, [{adapt_base + 0x10000 * 16 + 0x1000 * j:#x}]\nadd r8, 1\n' for j in range(4))
+    adapt_reads += ''.join(f'mov rax, [{adapt_base + 0x10000 * 17 + 0x1000 * j:#x}]\nadd r8, 1\n' for j in range(16))
+    adapt_fn = 'xor r8d, r8d\n' + adapt_reads + 'jmp r13'
+    out['fa-fill-adaptive'] = (fa_c3(d, 0, uf(0)), [adapt_fn], adapt_wins, [zero(adapt_base, 0x120000)], {'r8': 36}, None)
     return out
 
 
@@ -2736,7 +2749,9 @@ FILL_COUNTS = {   # least `k1.fault_around` counters a program shows at the defa
     'fa-fill-smc': {'writable': 1, 'translated': 1}, 'fa-fill-wt': {'not_writable_type': 1, 'uncached': 1}, 'fa-fill-mmio': {'not_ram': 1},
     'fa-fill-kept': {'kept': 1, 'supervisor': 1},
     'fa-fill-none': {'not_present': 1, 'reserved': 1}, 'fa-fill-invlpg': {'supervisor': 2}, 'fa-fill-large': {'large': 30, 'writable': 15},
+    'fa-fill-adaptive': {'user': 18, 'writable': 18},
 }
+FILL_MAX_COUNTS = {'fa-fill-adaptive': {'fills': 13}}
 FILL_STATS = {'fa-fill-rw': {'upgrades': 0}, 'fa-fill-large': {'upgrades': 1}}            # exact, at the default window
 FILL_UC_STEPS = {'fa-fill-wt': 2}
 FILL_EITHER = {'fa-fill-invlpg': {'rsi': {0x1111, 0x2222}}}
@@ -2789,6 +2804,7 @@ def fill_runs(a, report):
                     problems.append(f'fault-around off, yet fills {fa}')
                 if mode == '16':
                     problems += [f'fault_around {k} = {fa.get(k, 0)}, want at least {m}' for k, m in FILL_COUNTS.get(name, {}).items() if fa.get(k, 0) < m]
+                    problems += [f'fault_around {k} = {fa.get(k, 0)}, want at most {m}' for k, m in FILL_MAX_COUNTS.get(name, {}).items() if fa.get(k, 0) > m]
                 if mode == '16':
                     problems += [f"{k} = {c['stats'].get(k)}, want exactly {m}" for k, m in FILL_STATS.get(name, {}).items() if c['stats'].get(k) != m]
                 if name == 'fa-fill-kept':

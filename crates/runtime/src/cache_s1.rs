@@ -1554,3 +1554,40 @@ pub fn sys_l2_find_in<'a>(
     }
     None
 }
+
+/// Inserts `id` at the front (MRU) of a 4-way `PC_HINTS_TABLE` set, preserving other distinct entries.
+#[inline(always)]
+pub fn pc_hint_insert(ways: &mut [u32; 4], id: u32) {
+    if ways[0] == id {
+        return;
+    }
+    if ways[1] == id {
+        ways[1] = ways[0];
+        ways[0] = id;
+    } else if ways[2] == id {
+        ways[2] = ways[1];
+        ways[1] = ways[0];
+        ways[0] = id;
+    } else {
+        ways[3] = ways[2];
+        ways[2] = ways[1];
+        ways[1] = ways[0];
+        ways[0] = id;
+    }
+}
+
+/// Seeds `id` into the first empty (`0`) slot of a 4-way `PC_HINTS_TABLE` set without evicting existing entries.
+/// Returns `true` when `ways` was modified.
+#[inline(always)]
+pub fn pc_hint_seed(ways: &mut [u32; 4], id: u32) -> bool {
+    for w in ways.iter_mut() {
+        if *w == id {
+            return false;
+        }
+        if *w == 0 {
+            *w = id;
+            return true;
+        }
+    }
+    false
+}
