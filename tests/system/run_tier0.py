@@ -35,7 +35,7 @@ def read_blocks(path: pathlib.Path) -> list[dict]:
     raw = path.read_bytes()
     assert raw[:8] == b'T0BLK001', f'bad magic {raw[:8]!r}'
     out = []
-    rec = struct.Struct('<QQQQQQQIIIII IBBBB I'.replace(' ', ''))
+    rec = struct.Struct('<QQQQQQQQIIIIIIIBBBBI')
     for off in range(8, len(raw), rec.size):
         (epoch, req_id, cr3, rip, ctx, gpa0, gpa1, execs,
          bid, slot, owner, flags, gbytes, cbytes, rbytes,
