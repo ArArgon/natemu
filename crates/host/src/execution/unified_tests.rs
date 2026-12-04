@@ -613,3 +613,63 @@ fn u7_a_frames_aliases_are_not_one_probe_chain() {
     gens[5].store(2, SeqCst);
     assert_eq!(template(Some(5), cache::PIC_OFF), None, "a written page's alias");
 }
+
+#[test]
+fn prelink_direct_allowed_enforces_synced_armed_limits_and_sti_guards() {
+    use s1::{Form, prelink_direct_allowed};
+    assert!(prelink_direct_allowed(Form::Local, true, 10, 0, 0, false, false));
+    assert!(prelink_direct_allowed(Form::Guarded, true, 10, 0, 0, false, false));
+    assert!(prelink_direct_allowed(Form::GuardedPic, true, 10, 0, 0, false, false));
+    assert!(!prelink_direct_allowed(Form::Checked, true, 10, 0, 0, false, false));
+    assert!(!prelink_direct_allowed(Form::None, true, 10, 0, 0, false, false));
+    assert!(!prelink_direct_allowed(Form::Local, false, 10, 0, 0, false, false), "dead/SMC target");
+    assert!(!prelink_direct_allowed(Form::Local, true, 0, 0, 0, false, false), "unstamped target");
+    assert!(!prelink_direct_allowed(Form::Local, true, 10, 0b10, 0, false, false), "peer behind SYNCED stamp");
+    assert!(!prelink_direct_allowed(Form::Guarded, true, 10, 0, 1, false, false), "armed DR7 breakpoint");
+    assert!(!prelink_direct_allowed(Form::Guarded, true, 10, 0, 0, true, false), "overlapping stop/fence limit");
+    assert!(!prelink_direct_allowed(Form::Local, true, 10, 0, 0, false, true), "STI_FIRST self-loop");
+}
+
+#[test]
+fn link_facts_for_builds_local_guarded_and_spec_facts() {
+    use natemu_abi::execution::LinkPoint;
+    use s1::{Form, link_decide, link_facts_for};
+    let mut source: cache::Block = unsafe { std::mem::zeroed() };
+    source.rip = 0x10_1000;
+    source.context = 0x1003;
+    source.source_gpa = [0x10_1000, u64::MAX];
+    source.code_size = 32;
+    source.links[0] = LinkPoint { offset: 12, word: 0, target: 0x10_1200 };
+
+    let mut local_t: cache::Block = unsafe { std::mem::zeroed() };
+    local_t.rip = 0x10_1200;
+    local_t.context = 0x1003;
+    local_t.source_gpa = [0x10_1000, u64::MAX];
+    local_t.code_size = 16;
+    let f = link_facts_for(&source, &local_t, &local_t, source.rip, 0x10_1200, false, true);
+    assert_eq!(link_decide(f), Form::Local);
+
+    // Target on another frame with GUARDED -> Form::Guarded; without GUARDED -> Form::Checked.
+    let mut guarded_t = local_t;
+    guarded_t.rip = 0x10_2100;
+    guarded_t.source_gpa = [0x10_2000, u64::MAX];
+    guarded_t.flags = cache::GUARDED;
+    source.links[0].target = 0x10_2100;
+    let f_g = link_facts_for(&source, &guarded_t, &guarded_t, source.rip, 0x10_2100, false, true);
+    assert_eq!(link_decide(f_g), Form::Guarded);
+
+    // x87 guess mismatch forces Form::Checked.
+    let mut spec_t = guarded_t;
+    spec_t.spec = 1;
+    let f_s = link_facts_for(&source, &spec_t, &spec_t, source.rip, 0x10_2100, false, true);
+    assert_eq!(link_decide(f_s), Form::Checked);
+
+    // Position-independent translation with GUARDED | PIC matching page offset -> Form::GuardedPic.
+    let mut pic_t = local_t;
+    pic_t.rip = 0x5555_0000_0100;
+    pic_t.source_gpa = [0x10_2000, u64::MAX];
+    pic_t.flags = cache::TRANSLATION | cache::GUARDED | cache::PIC;
+    source.links[0].target = 0x7777_0000_0100;
+    let f_p = link_facts_for(&source, &pic_t, &pic_t, source.rip, 0x7777_0000_0100, false, true);
+    assert_eq!(link_decide(f_p), Form::GuardedPic);
+}

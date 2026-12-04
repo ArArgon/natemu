@@ -112,6 +112,68 @@ pub const fn link_decide(f: LinkFacts) -> Form {
         Form::None
     }
 }
+/// Builds [`LinkFacts`] for an exit from `source` (`here`: the address it runs for) to `target` (`code`: its executable
+/// record) at `to`, using 32-bit addressing `bits32` and VM-wide slot availability `has_slot`.
+#[allow(clippy::too_many_arguments)]
+pub fn link_facts_for(
+    source: &Block,
+    code: &Block,
+    target: &Block,
+    here: u64,
+    to: u64,
+    bits32: bool,
+    has_slot: bool,
+) -> LinkFacts {
+    use natemu_abi::execution::cache::GUARDED;
+    use natemu_abi::execution::cache::PIC;
+    let named = |p: &natemu_abi::execution::LinkPoint| {
+        p.offset != 0 && pic::moved(p.target, source.rip, here, bits32) == to
+    };
+    let source_pic = source.flags & (PIC | TRANSLATION | INSTANCE) != 0;
+    let same_frames = code.source_gpa[0] == source.source_gpa[0]
+        && (code.source_gpa[1] == u64::MAX || code.source_gpa[1] == source.source_gpa[1]);
+    LinkFacts {
+        source_pic,
+        target_absolute: target.flags & (INSTANCE | TRANSLATION | PIC | SYSTEM | STEP) == 0
+            && target.code_size != 0
+            && target.rip == to,
+        local: local_pairs(target.rip, target.source_gpa, source.rip, source.source_gpa),
+        pic_local: code.flags & (PIC | TRANSLATION) != 0
+            && code.code_size != 0
+            && same_frames
+            && to >> 12 == here >> 12,
+        target_guarded: code.flags & (GUARDED | PIC) == GUARDED,
+        target_pic_guarded: code.flags & (GUARDED | PIC | TAIL_FLAG) == GUARDED | PIC
+            && code.code_size != 0
+            && (code.rip ^ to) & 0xfff == 0,
+        spec_ok: code.spec == 0 || code.spec == source.spec,
+        rep_exit: source
+            .links
+            .iter()
+            .any(|p| named(p) && source.rep_exit(u64::from(p.offset))),
+        has_slot,
+    }
+}
+/// Placement-time pre-linking gate: only direct forms (`Local`, `Guarded`, `GuardedPic`) whose target is ready/live,
+/// whose code has a synchronized `stamp` with no peer `behind`, with no armed instruction breakpoint, no overlapping
+/// stop/fence limit, and no `STI_FIRST` self-loop.
+pub const fn prelink_direct_allowed(
+    form: Form,
+    target_ready_live: bool,
+    code_stamp: u64,
+    behind_mask: u64,
+    armed: u64,
+    limit_held: bool,
+    sti_self_loop: bool,
+) -> bool {
+    matches!(form, Form::Local | Form::Guarded | Form::GuardedPic)
+        && target_ready_live
+        && code_stamp != 0
+        && behind_mask == 0
+        && armed == 0
+        && !limit_held
+        && !sti_self_loop
+}
 /// U3: every (linear page, frame) pair of an absolute target at `t_rip` is one of an absolute source's at `s_rip`
 /// (`*_gpa`: their source frames, `u64::MAX` for no second page). Equal frames alone would admit aliases that later
 /// remap apart.
