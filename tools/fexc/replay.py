@@ -366,6 +366,170 @@ def only_bulk_read(old, new):
     return None if not xo & 1 << 10 and xn == xo | 1 << 10 else 'args_read differs otherwise'
 
 
+def bulk_stos_patterns():
+    """Pinned `(loop16, loop64)` ARM64 word tuples for each `(w, d)` in `FexcRepStos` (`structure.rs:bulk_words`)."""
+    out = []
+    for w in (1, 2, 4, 8):
+        d = 4 if w == 8 else 2
+        step32 = 0xd100_00e7 | (32 // w) << 10
+        loop16 = (
+            0xa900_0160 | d << 10 | d,           # stp xD, xD, [x11]
+            0x9100_416b,                         # add x11, x11, #16
+            0xd100_00e7 | (16 // w) << 10,       # sub x7, x7, #(16/w)
+            0xd100_0421,                         # sub x1, x1, #1
+            0xb5ff_ff81,                         # cbnz x1, #-16
+        )
+        loop64 = (
+            0xd342_fc20,                         # lsr x0, x1, #2
+            0xb400_0180,                         # cbz x0, +48 (Loop16)
+            0x4e08_0c00 | d << 5,                # dup v0.2d, xD
+            0xad00_0160,                         # stp q0, q0, [x11]
+            0x9100_816b,                         # add x11, x11, #32
+            step32,                              # sub x7, x7, #(32/w)
+            0xad00_0160,                         # stp q0, q0, [x11]
+            0x9100_816b,                         # add x11, x11, #32
+            step32,                              # sub x7, x7, #(32/w)
+            0xd100_0400,                         # sub x0, x0, #1
+            0xb5ff_ff20,                         # cbnz x0, -28 (Loop64)
+            0x9240_0421,                         # and x1, x1, #3
+            0xb400_00c1,                         # cbz x1, +24 (Skip)
+        )
+        out.append((loop16, loop64))
+    return tuple(out)
+
+
+BULK_STOS_PATTERNS = bulk_stos_patterns()
+
+
+def only_bulk_stos(old, new):
+    """64B unrolled `FexcRepStos` (`fexc_sites.inc`, `structure.rs:bulk_words`): an intended change of 64-bit output,
+    bounded here. None when NEW differs from OLD solely by inserting the exact 13-word (52-byte) `Loop64` pre-loop before
+    one or more `Loop16` `FexcRepStos` sites, adding their two `STORE_PAIR` (`width=32`, `data_class=1`, `data_reg=[0,0]`)
+    sites, and shifting subsequent code words, PC-relative targets, tail/RIP entries, sites, relocations, and header
+    offsets by those exact insertions."""
+    a, b = parse(old), parse(new)
+    if a is None or b is None: return 'no object in a reply' if old != new else None
+    (ha, ja, Ha, ca, sa, pa, ra), (hb, jb, Hb, cb, sb, pb, rb) = a, b
+    u32 = lambda c, o: struct.unpack_from('<I', c, o)[0]
+    if ha[:8] != hb[:8] or ha[12:20] != hb[12:20] or ja != jb: return 'the status, report, extent or args_read differ'
+    for o in range(0, 128, 4):
+        if o not in (16, 44, 48, 52, 56, 64, 68, 72, 80) and u32(Ha, o) != u32(Hb, o): return f'header word +{o}'
+    if len(pa) != len(pb) or len(ra) != len(rb): return 'the number of PC entries or relocations differs'
+    tail = (u32(ca, 0), u32(cb, 0))
+    if tail[0] > len(ca) or tail[1] > len(cb): return 'bad tail offset'
+    wa_end, wb_end = tail[0], tail[1]
+    edits = []
+    x = 4
+    while x + 20 <= wa_end:
+        n = x + 52 * len(edits)
+        if n + 72 > wb_end:
+            x += 4
+            continue
+        wa5 = struct.unpack_from('<5I', ca, x)
+        matched = False
+        for loop16, loop64 in BULK_STOS_PATTERNS:
+            if wa5 == loop16 and struct.unpack_from('<13I', cb, n) == loop64 and struct.unpack_from('<5I', cb, n + 52) == loop16:
+                edits.append((x, n))
+                matched = True
+                break
+        x += 20 if matched else 4
+    if not edits:
+        return 'no 64B FexcRepStos Loop64 insertion matches'
+    if len(sb) != len(sa) + 2 * len(edits) or u32(Hb, 68) != u32(Ha, 68) + 2 * len(edits):
+        return 'the site count does not match inserted Loop64 pairs'
+
+    def code_at(off):
+        shift = 0
+        for o, _ in edits:
+            if o <= off: shift += 52
+        return off + shift
+
+    at = lambda off: off - tail[0] + tail[1] if off >= tail[0] else code_at(off)
+    end = [t for t in tail]
+    for k, c in enumerate((ca, cb)):
+        while end[k] > 4 and u32(c, end[k] - 4) == 0: end[k] -= 4
+    if code_at(end[0]) != end[1]: return f'the code before the tail: {end[0]:#x} | {end[1]:#x}'
+    for x in range(4, end[0], 4):
+        y, wa, wb = at(x), u32(ca, x), u32(cb, at(x))
+        pa_, pb_ = pcrel(wa), pcrel(wb)
+        if wa != wb or pa_ is not None:
+            if pa_ is None or pb_ is None or pa_[1] != pb_[1] or at(x + pa_[0]) != y + pb_[0]:
+                return f'the code differs at +{x:#x} (NEW +{y:#x}): {wa:08x} | {wb:08x}'
+    ta, tb = ca[tail[0]:], cb[tail[1]:]
+    if len(ta) < 40 or len(tb) < 40 or ta[8:40] != tb[8:40]: return 'the tail differs'
+    n_pcs, off = u32(ta, 24), u32(ta, 28)
+    ea, enda = rip_entries(ta, off, n_pcs)
+    eb, endb = rip_entries(tb, off, n_pcs)
+    if ea is None or eb is None or [(at(h), g) for h, g in ea] != eb: return 'the RIP entries differ'
+    if ta[enda:].strip(b'\0') or tb[endb:].strip(b'\0'): return 'the bytes after the RIP entries'
+    edit_map = dict(edits)
+    same = lambda x, y: x == y == NONE32 or (x != NONE32 and at(x) == y)
+    j = 0
+    for x_site in sa:
+        nat = (0, 12) + ((8,) if x_site[20] in STUB and u32(x_site, 8) != X87_INT64 else ()) + ((16,) if x_site[20] == 25 else ())
+        so = u32(x_site, 0)
+        if so in edit_map:
+            n = edit_map[so]
+            if j + 3 > len(sb): return 'truncated Loop64 sites'
+            s0, s1, y_site = sb[j], sb[j + 1], sb[j + 2]
+            j += 3
+            for k, ins_off in enumerate((n + 12, n + 24)):
+                s_ins = sb[j - 3 + k]
+                exp = bytearray(y_site)
+                struct.pack_into('<I', exp, 0, ins_off)
+                exp[21] = 32
+                exp[31:33] = b'\x00\x00'
+                exp[33] = 1
+                if s_ins != bytes(exp): return 'Loop64 site record differs'
+        else:
+            if j >= len(sb): return 'site table length mismatch'
+            y_site = sb[j]
+            j += 1
+        if any(not same(u32(x_site, k), u32(y_site, k)) for k in nat) or any(
+                x_site[k:k + 4] != y_site[k:k + 4] for k in range(4, 40, 4) if k not in nat):
+            return 'a site record differs'
+    if j != len(sb): return 'extra site records'
+    if any(not same(u32(x, 0), u32(y, 0)) or x[4:] != y[4:] for x, y in zip(pa, pb)): return 'a PC entry differs'
+    if any(not same(u32(x, 0), u32(y, 0)) or x[4:] != y[4:] for x, y in zip(ra, rb)): return 'a relocation differs'
+    for o in (48, 52, 56):
+        if not same(u32(Ha, o), u32(Hb, o)): return f'header word +{o} does not map'
+    return None
+
+
+def stos_mutations(new):
+    """Mutations of a matched 64B `FexcRepStos` reply, each of which `only_bulk_stos` must reject: (1) a word inside
+    `Loop64`, (2) a non-`Loop64` code word, and (3) a `Loop64` site's width/offset."""
+    p = parse(new)
+    if p is None: return []
+    u32 = lambda b, o: struct.unpack_from('<I', b, o)[0]
+    head, json, h, cb, sites, pcs, relocs = p
+    base = 20 + len(json) + u32(h, 40)
+    sites_base = 20 + len(json) + u32(h, 64)
+    def poke_u32(o, f):
+        b = bytearray(new); struct.pack_into('<I', b, o, f(u32(new, o))); return bytes(b)
+    out = []
+    wa_tail = u32(cb, 0)
+    loop64_off = None
+    for off in range(4, wa_tail - 52, 4):
+        w13 = struct.unpack_from('<13I', cb, off)
+        for loop16, loop64 in BULK_STOS_PATTERNS:
+            if w13 == loop64 and off + 72 <= wa_tail and struct.unpack_from('<5I', cb, off + 52) == loop16:
+                loop64_off = off
+                break
+        if loop64_off is not None:
+            break
+    if loop64_off is not None:
+        out.append(poke_u32(base + loop64_off + 8, lambda w: w ^ (1 << 5)))   # (1) inside Loop64 (dup src reg)
+        outside = [o for o in range(4, wa_tail, 4) if not (loop64_off <= o < loop64_off + 52) and u32(cb, o)]
+        if outside:
+            out.append(poke_u32(base + outside[0], lambda w: w ^ (1 << 12)))     # (2) word outside Loop64
+        for idx, s in enumerate(sites):
+            if u32(s, 0) == loop64_off + 12:
+                out.append(poke_u32(sites_base + 40 * idx + 20, lambda w: w ^ (16 << 8)))  # (3) Loop64 site width
+                break
+    return out
+
+
 def only_moves(old, new):
     """32-bit code shared position-independent (fexc: every guest-RIP move of 32-bit code is `movz w; movk w, lsl #16;
     nop`, FEX's InsertGuestRIPMove under fexc_bits32): None when NEW's reply is OLD's but for that, else what else
@@ -496,7 +660,7 @@ def main():
     stream = a.stream or record(a)
     old, new = serve(a.old), serve(a.fexc)
     old32 = serve(a.old32) if a.old32 else None
-    n = differ = n32 = probes = movs = gathers = strings = 0
+    n = differ = n32 = probes = movs = stos = stos_uncaught = gathers = strings = 0
     same32 = moves32 = differ32 = uncaught = 0
     size32 = [0, 0]   # the 32-bit replies' code bytes, OLD32's and NEW's
     code_size = lambda r: (lambda p: len(p[3]) if p else 0)(parse(r))
@@ -528,6 +692,16 @@ def main():
             if ro != rn and b'--bulk\0' in args and only_bulk_movs(ro, rn, lambda: answer(new, with_arg(rec, b'--no-bulk-movs\0'))) is None:
                 movs += 1
                 continue
+            if ro != rn and b'--bulk\0' in args and only_bulk_stos(ro, rn) is None:
+                stos += 1
+                if stos <= 5:
+                    muts = stos_mutations(rn)
+                    missed = [k for k, m in enumerate(muts) if only_bulk_stos(ro, m) is None]
+                    if len(muts) != 3 or missed:
+                        stos_uncaught += 1
+                        if stos_uncaught <= 5:
+                            print(f'request {n} (stos): mutations len={len(muts)} missed={missed}')
+                continue
             if ro != rn and only_bulk_read(ro, rn) is None:
                 movs += 1
                 continue
@@ -549,6 +723,7 @@ def main():
     print(f'replay: {n} requests ({stream.stat().st_size >> 20} MiB), {differ} differences' +
           (f'; {probes} more replies differ only by split stubs that probe (M2 task 4: only_probes)' if probes else '') +
           (f'; {movs} more differ only by bulk REP MOVS (only_bulk_movs, only_bulk_read)' if movs else '') +
+          (f'; {stos} more differ only by 64B bulk REP STOS (only_bulk_stos, {stos_uncaught} uncaught mutations)' if stos else '') +
           (f'; {gathers} more differ only by inline gathers (only_inline_gather)' if gathers else '') +
           (f'; {strings} more differ only by inline string compares (only_inline_string)' if strings else '') + (' (OLD is NEW: the self-check only)' if same else '') +
           (f'; {n32} of them for 32-bit code, answered by NEW only (none compared: --old32 compares them)' if n32 and not old32 else ''))
@@ -556,7 +731,7 @@ def main():
         growth = 100 * (size32[1] - size32[0]) / max(size32[0], 1)
         print(f'32-bit: {n32} requests: {same32} replies the same, {moves32} differ only by moves (only_moves), {differ32} otherwise; '
               f'{uncaught} with a mutation not reported; code bytes {size32[0]} -> {size32[1]} ({growth:+.2f}%)')
-    return 1 if differ or not n or (a.program32 and not n32) or (old32 and (differ32 or uncaught or not n32)) else 0
+    return 1 if differ or stos_uncaught or not n or (a.program32 and not n32) or (old32 and (differ32 or uncaught or not n32)) else 0
 
 
 if __name__ == '__main__':
