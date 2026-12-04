@@ -9,8 +9,9 @@
 //! Named arguments (clap; `natemu --help`); the configuration file is described in docs/guide/configuration.md.
 //!
 //! **Layers.** A launch is built lowest first from: the built-in defaults, the `--config FILE`, the flags, then
-//! `--set KEY=VALUE` (so `--set` wins; [`flags::load`], the format is `natemu_launch::config`). `--kernel` and `--fexc` are required unless the file gives
-//! `[boot.kernel] image` and `[engine] fexc`. M2 Part 2: `--firmware FILE` (or `[boot.firmware] image`) boots a firmware image
+//! `--set KEY=VALUE` (so `--set` wins; [`flags::load_with_default_fexc`], the format is `natemu_launch::config`). `--kernel` is required unless
+//! the file gives `[boot.kernel] image` (or `--uefi`/`--firmware` is used); `--fexc` defaults to a compiler beside this
+//! binary (`../lib/fexc` or sibling `fexc`) unless `[engine] fexc` or `--fexc` is given. M2 Part 2: `--firmware FILE` (or `[boot.firmware] image`) boots a firmware image
 //! instead of a kernel, at the top of the 4 GiB space, read-only, the boot processor at its reset vector in the power-on state
 //! (`[boot.firmware] start = "flat32"`: in flat 32-bit protected mode), the others waiting for a start-up IPI; no initrd,
 //! command line or virtio device then. `--disk`, `--net` and `--rng` are refused when the file lists devices of that
@@ -53,8 +54,8 @@
 //! variable for a setting: one it no longer reads, still set, makes it refuse to start, naming the key that replaced it
 //! (`natemu_launch::removed`).
 //!
-//! `--runtime` defaults to the resident built beside this binary (`<target>/aarch64-unknown-none/<profile>/natemu-runtime`
-//! for `<target>/<profile>/natemu`) when that file exists. `--ram` takes bytes, 0x hex, or a K/M/G suffix (binary units:
+//! `--runtime` defaults to `../lib/natemu-runtime`, sibling `natemu-runtime`, or the resident built beside this binary
+//! (`<target>/aarch64-unknown-none/<profile>/natemu-runtime` for `<target>/<profile>/natemu`) when that file exists. `--ram` takes bytes, 0x hex, or a K/M/G suffix (binary units:
 //! 2G = 2048M = 0x80000000). Exits 0 when the guest powered off, 2 at any other stop (a guest panic included, and a guest reset that does not start the machine again; SIGINT or
 //! SIGTERM cancels the run: `Cancelled`; a second one exits 130 at once), 1 on a host error (a failed serial write and a
 //! refused command line included; `--help` and `--help-debug` exit 0). `debug.run.perf_log` turns on the library's timing log
@@ -149,10 +150,10 @@ pub struct Cli {
     /// Feed standard input to COM1; Ctrl-A x cancels the run
     #[arg(long, value_parser = clap::builder::BoolishValueParser::new(), help_heading = "Display and console")]
     serial_stdin: bool,
-    /// The fexc compiler (required unless the --config file has `[engine] fexc`)
+    /// The fexc compiler [default: ../lib/fexc or fexc beside this binary, or `[engine] fexc`]
     #[arg(long, value_name = "FILE", help_heading = "Engine")]
     fexc: Option<PathBuf>,
-    /// The resident runtime ELF [default: the one built beside this binary]
+    /// The resident runtime ELF [default: ../lib/natemu-runtime, sibling, or target build]
     #[arg(long, value_name = "FILE", help_heading = "Engine")]
     runtime: Option<PathBuf>,
     /// Floating-point mode: fast (the default) or accurate (changes the generated code only on a host without FEAT_AFP)
@@ -443,16 +444,70 @@ impl log::Log for PciLog {
     fn flush(&self) {}
 }
 
-/// The resident beside this binary, if built: `<target>/aarch64-unknown-none/<profile>/natemu-runtime`.
+/// Executable paths to probe from: `exe` itself and, if it is a symlink, its canonical target.
+fn sibling_candidates(exe: &Path) -> Vec<PathBuf> {
+    let mut out = vec![exe.to_path_buf()];
+    if let Ok(canon) = std::fs::canonicalize(exe)
+        && canon != exe
+    {
+        out.push(canon);
+    }
+    out
+}
+
+/// The fexc compiler installed beside this binary (`../lib/fexc`, then sibling `fexc`).
+fn built_fexc_from(exe: &Path) -> Option<PathBuf> {
+    for cand in sibling_candidates(exe) {
+        let Some(dir) = cand.parent() else {
+            continue;
+        };
+        if let Some(parent) = dir.parent() {
+            let lib = parent.join("lib").join("fexc");
+            if lib.is_file() {
+                return Some(lib);
+            }
+        }
+        let sibling = dir.join("fexc");
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    None
+}
+
+fn built_fexc() -> Option<PathBuf> {
+    built_fexc_from(&std::env::current_exe().ok()?)
+}
+
+/// The resident beside this binary (`../lib/natemu-runtime`, sibling `natemu-runtime`, or
+/// `<target>/aarch64-unknown-none/<profile>/natemu-runtime`).
+fn built_runtime_from(exe: &Path) -> Option<PathBuf> {
+    for cand in sibling_candidates(exe) {
+        let Some(dir) = cand.parent() else {
+            continue;
+        };
+        if let Some(parent) = dir.parent() {
+            let lib = parent.join("lib").join("natemu-runtime");
+            if lib.is_file() {
+                return Some(lib);
+            }
+        }
+        let sibling = dir.join("natemu-runtime");
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+        if let (Some(target), Some(profile)) = (dir.parent(), dir.file_name()) {
+            let cargo = target.join("aarch64-unknown-none").join(profile).join("natemu-runtime");
+            if cargo.is_file() {
+                return Some(cargo);
+            }
+        }
+    }
+    None
+}
+
 fn built_runtime() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let profile = exe.parent()?;
-    let path = profile
-        .parent()?
-        .join("aarch64-unknown-none")
-        .join(profile.file_name()?)
-        .join("natemu-runtime");
-    path.is_file().then_some(path)
+    built_runtime_from(&std::env::current_exe().ok()?)
 }
 
 /// The input files as read: a kernel (empty in a firmware boot), a firmware image, an initrd.
@@ -501,7 +556,7 @@ fn starts_again(stop: &Stop, restarts: bool, asked: bool) -> Result<bool, Stop> 
 /// Runs the machine to its end: one run, or, where a guest reset starts it again (`machine.on_reset`,
 /// [`config::Config::restarts`]), one run after another until a run ends another way.
 fn boot(cli: Cli) -> natemu::Result<Stop> {
-    let cfg = flags::load(&cli)?;
+    let cfg = flags::load_with_default_fexc(&cli, built_fexc())?;
     cfg.net_options().validate()?;
     // Performance phase (perf plan §2): the library's timing log (`natemu::perf`), off unless set.
     if let Some(path) = &cfg.debug.run.perf_log {
@@ -1224,5 +1279,68 @@ mod tests {
         for text in ["", "G", "2T", "0x", "-1", "99999999999G"] {
             assert!(super::config::size(text).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn binary_discovery_checks_lib_sibling_cargo_and_symlinks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "natemu-discover-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 1. Cargo layout: <target>/release/natemu + <target>/aarch64-unknown-none/release/natemu-runtime
+        let cargo_target = root.join("target");
+        let cargo_bin_dir = cargo_target.join("release");
+        let cargo_rt_dir = cargo_target.join("aarch64-unknown-none").join("release");
+        std::fs::create_dir_all(&cargo_bin_dir).unwrap();
+        std::fs::create_dir_all(&cargo_rt_dir).unwrap();
+        let cargo_exe = cargo_bin_dir.join("natemu");
+        let cargo_rt = cargo_rt_dir.join("natemu-runtime");
+        std::fs::write(&cargo_exe, b"").unwrap();
+        std::fs::write(&cargo_rt, b"").unwrap();
+        assert_eq!(super::built_runtime_from(&cargo_exe), Some(cargo_rt.clone()));
+        assert_eq!(super::built_fexc_from(&cargo_exe), None);
+
+        // 2. Flat layout: sibling beats Cargo fallback.
+        let sib_rt = cargo_bin_dir.join("natemu-runtime");
+        let sib_fexc = cargo_bin_dir.join("fexc");
+        std::fs::write(&sib_rt, b"").unwrap();
+        std::fs::write(&sib_fexc, b"").unwrap();
+        assert_eq!(super::built_runtime_from(&cargo_exe), Some(sib_rt));
+        assert_eq!(super::built_fexc_from(&cargo_exe), Some(sib_fexc));
+
+        // 3. Workspace layout: ../lib beats sibling and works through a symlink.
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("bin")).unwrap();
+        std::fs::create_dir_all(ws.join("lib")).unwrap();
+        let ws_exe = ws.join("bin").join("natemu");
+        let ws_rt = ws.join("lib").join("natemu-runtime");
+        let ws_fexc = ws.join("lib").join("fexc");
+        std::fs::write(&ws_exe, b"").unwrap();
+        std::fs::write(&ws_rt, b"").unwrap();
+        std::fs::write(&ws_fexc, b"").unwrap();
+        std::fs::write(ws.join("bin").join("natemu-runtime"), b"").unwrap();
+        std::fs::write(ws.join("bin").join("fexc"), b"").unwrap();
+        assert_eq!(super::built_runtime_from(&ws_exe), Some(ws_rt.clone()));
+        assert_eq!(super::built_fexc_from(&ws_exe), Some(ws_fexc.clone()));
+
+        let link_dir = root.join("links");
+        std::fs::create_dir_all(&link_dir).unwrap();
+        let link = link_dir.join("natemu");
+        std::os::unix::fs::symlink(&ws_exe, &link).unwrap();
+        assert_eq!(
+            super::built_runtime_from(&link),
+            Some(std::fs::canonicalize(&ws_rt).unwrap())
+        );
+        assert_eq!(
+            super::built_fexc_from(&link),
+            Some(std::fs::canonicalize(&ws_fexc).unwrap())
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

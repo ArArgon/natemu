@@ -7,8 +7,12 @@ Finds the partition whose /boot holds a vmlinuz-VERSION (the newest when several
 OUTDIR/initrd.img (OUTDIR defaults to DISK's directory) and prints `root=PARTUUID=...` for that partition. Assumes /boot
 lives on the root filesystem, as in Debian's cloud images. Reads ext2/3/4 with Homebrew e2fsprogs' debugfs.
 """
+from __future__ import annotations
+
+import os
 import pathlib
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -16,6 +20,33 @@ import uuid
 
 DEBUGFS = '/opt/homebrew/opt/e2fsprogs/sbin/debugfs'
 SECTOR = 512
+
+
+def find_debugfs():
+    # type: () -> str | None
+    """Locate e2fsprogs debugfs across PATH, standard Homebrew prefixes, and `brew --prefix e2fsprogs`."""
+    candidates = [
+        shutil.which('debugfs'),
+        '/opt/homebrew/opt/e2fsprogs/sbin/debugfs',
+        '/usr/local/opt/e2fsprogs/sbin/debugfs',
+    ]
+    for cand in candidates:
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    brew = shutil.which('brew')
+    if brew:
+        try:
+            r = subprocess.run(
+                [brew, '--prefix', 'e2fsprogs'],
+                capture_output=True, text=True, timeout=3, check=False,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                cand = os.path.join(r.stdout.strip(), 'sbin', 'debugfs')
+                if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                    return cand
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return None
 
 
 def partitions(head):
@@ -32,32 +63,54 @@ def partitions(head):
     return out
 
 
-def debugfs(disk, offset, request):
-    return subprocess.run([DEBUGFS, '-R', request, f'{disk}?offset={offset}'],
-                          capture_output=True, text=True).stdout
+def _quote_debugfs_arg(value):
+    text = str(value).replace('"', '\\"')
+    return f'"{text}"'
+
+
+def debugfs(disk, offset, request, exe=None):
+    exe = exe or find_debugfs() or DEBUGFS
+    return subprocess.run(
+        [exe, '-R', request, f'{disk}?offset={offset}'],
+        capture_output=True, text=True,
+    ).stdout
 
 
 def version_key(v):
     return [int(p) if p.isdigit() else p for p in re.split(r'(\d+)', v)]
 
 
-def main(disk, outdir=None):
+def extract_boot_files(disk, outdir=None):
+    exe = find_debugfs()
+    if not exe:
+        raise RuntimeError('e2fsprogs debugfs not found; install it with: brew install e2fsprogs')
     disk = pathlib.Path(disk).resolve()
-    outdir = pathlib.Path(outdir or disk.parent)
+    outdir = pathlib.Path(outdir or disk.parent).resolve()
+    outdir.mkdir(parents=True, exist_ok=True)
     with open(disk, 'rb') as f:
         head = f.read(34 * SECTOR)
     for offset, partuuid in partitions(head):
-        versions = re.findall(r'\bvmlinuz-(\S+)', debugfs(disk, offset, 'ls /boot'))
+        versions = re.findall(r'\bvmlinuz-(\S+)', debugfs(disk, offset, 'ls /boot', exe=exe))
         if not versions:
             continue
         v = max(versions, key=version_key)
         for name in ('vmlinuz', 'initrd.img'):
-            debugfs(disk, offset, f'dump /boot/{name}-{v} {outdir / name}')
-            if not (outdir / name).stat().st_size:
-                sys.exit(f'could not copy /boot/{name}-{v}')
-        print(f'root=PARTUUID={partuuid}')
-        return
-    sys.exit(f'no partition of {disk} has /boot/vmlinuz-*')
+            dest = outdir / name
+            if dest.exists():
+                dest.unlink()
+            req = f'dump {_quote_debugfs_arg(f"/boot/{name}-{v}")} {_quote_debugfs_arg(dest)}'
+            debugfs(disk, offset, req, exe=exe)
+            if not dest.is_file() or not dest.stat().st_size:
+                raise RuntimeError(f'could not copy /boot/{name}-{v}')
+        return f'root=PARTUUID={partuuid}'
+    raise RuntimeError(f'no partition of {disk} has /boot/vmlinuz-*')
+
+
+def main(disk, outdir=None):
+    try:
+        print(extract_boot_files(disk, outdir))
+    except (RuntimeError, ValueError, OSError) as exc:
+        sys.exit(str(exc))
 
 
 if __name__ == '__main__':

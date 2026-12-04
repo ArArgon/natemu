@@ -117,7 +117,13 @@ pub fn apply_flags(cfg: &mut Config, cli: &Cli, seen: &mut BTreeSet<String>) -> 
 }
 
 /// Builds the launch: defaults, the file, the flags, `--set`; then validates it.
+#[cfg(test)]
 pub fn load(cli: &Cli) -> Res<Config> {
+    load_with_default_fexc(cli, None)
+}
+
+/// Like [`load`], filling `[engine] fexc` from `default_fexc` when neither the file, `--fexc` nor `--set engine.fexc` gave one.
+pub fn load_with_default_fexc(cli: &Cli, default_fexc: Option<std::path::PathBuf>) -> Res<Config> {
     let file = cli.config.as_deref();
     let mut cfg = match file {
         Some(f) => config::load_file(f)?,
@@ -127,6 +133,9 @@ pub fn load(cli: &Cli) -> Res<Config> {
     apply_flags(&mut cfg, cli, &mut seen)?;
     for arg in &cli.set {
         config::set(&mut cfg, arg, &mut seen)?;
+    }
+    if cfg.fexc.is_none() {
+        cfg.fexc = default_fexc;
     }
     // A UEFI boot without a file: PCI for every device kind whose transport the command line did not name (the
     // firmware finds virtio devices nowhere else; with a file the default is PCI already). `--virtio-transport disk=pci`

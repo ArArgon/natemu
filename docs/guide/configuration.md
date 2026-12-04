@@ -6,7 +6,7 @@ the flags cannot express. Flags still work alone, exactly as before.
 
 Settings are layered, lowest first: built-in defaults, the file, the flags, then `--set KEY=VALUE`. A later layer overrides an earlier one. Paths in the
 file are relative to the file's folder; paths in flags and `--set` are relative to the working
-directory. `--fexc` is only required when the file does not give `[engine] fexc`, and `--kernel` only when
+directory. `--fexc` is optional when `fexc` sits in `../lib/fexc` or beside the `natemu` binary (as in a workspace built by `tools/natemu-setup`), and `--kernel` is only required when
 the file gives no `[boot.kernel] image` and the boot is not through UEFI (`--uefi` or `[boot.uefi]`) or a firmware
 image (`--firmware` or `[boot.firmware]`).
 
@@ -84,8 +84,8 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | | `shared_code_mib` | an eighth of the guest's RAM, less on a Mac with little memory to spare | Room set aside for translated code all processors will share, in MiB, rounded up to whole 126 MiB parts (at most 16); nothing uses it yet ([below](#shared-code)) |
 | `[serial]` | `output` | standard output | A file path, or the word `stdout` |
 | | `stdin` | `false` | Feed standard input to COM1 |
-| `[engine]` | `fexc` | none (required) | The fexc compiler |
-| | `runtime` | the resident built beside the binary | The resident runtime ELF |
+| `[engine]` | `fexc` | `../lib/fexc` or `fexc` beside `natemu`, else required | The fexc compiler |
+| | `runtime` | `../lib/natemu-runtime`, sibling, or target build | The resident runtime ELF |
 | | `fp` | `"fast"` | `"fast"` or `"accurate"` |
 | | `compile_cache` | the user cache folder | A folder, or `"off"` |
 | | `compile_cache_mb` | the guest's RAM, at most a tenth of the cache folder's free disk space, at least 1024 | Cache cap in MiB: when a run starts above 3/4 of it, other fexc builds' code goes first, then the code no run has used for longest ([why these numbers](../restructure/disk-cache-cap-plan.md)) |
@@ -140,7 +140,7 @@ id = "root"
 path = "debian.raw"
 ```
 
-The same from the command line: `natemu --fexc build/fexc --uefi OVMF.fd --disk debian.raw`, or
+The same from the command line: `natemu --uefi OVMF.fd --disk debian.raw` (adding `--fexc FILE` if `fexc` is not beside `natemu`), or
 `--uefi OVMF_CODE.fd,OVMF_VARS.fd` for the two files (a path with a comma in it needs the file).
 
 **The firmware image.** The firmware is OVMF, the UEFI firmware the edk2 project builds for virtual machines. natemu

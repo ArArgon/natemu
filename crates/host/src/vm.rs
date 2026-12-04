@@ -53,9 +53,18 @@ unsafe extern "C" {
     fn hv_vm_get_max_vcpu_count(count: *mut u32) -> i32;
 }
 
+const HV_DENIED: u32 = 0xfae9_4007;
+
 pub fn hv(code: i32, operation: &str) -> Result<()> {
     if code == 0 {
         Ok(())
+    } else if code as u32 == HV_DENIED {
+        Err(format!(
+            "{operation}: {:#x} (HV_DENIED: missing com.apple.security.hypervisor entitlement; \
+             rebuild with tools/natemu-setup build or sign with: \
+             codesign --force --sign - --entitlements crates/host/entitlements.plist <binary>)",
+            code as u32
+        ))
     } else {
         Err(format!("{operation}: {:#x}", code as u32))
     }
@@ -656,5 +665,13 @@ mod tests {
         let end = (64 << 30) - (2 * M);
         assert_eq!(mapping_plan(end, &[]).ipa_bits, 36);
         assert_eq!(mapping_plan(end, &[256 * M]).ipa_bits, 37);
+    }
+    #[test]
+    fn hv_denied_explains_entitlement() {
+        let denied = super::hv(0xfae9_4007_u32 as i32, "hv_vm_create").unwrap_err();
+        assert!(denied.contains("HV_DENIED"), "{denied}");
+        assert!(denied.contains("crates/host/entitlements.plist"), "{denied}");
+        assert_eq!(super::hv(-1, "hv_vcpu_run").unwrap_err(), "hv_vcpu_run: 0xffffffff");
+        assert!(super::hv(0, "hv_vm_create").is_ok());
     }
 }
