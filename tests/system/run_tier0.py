@@ -229,7 +229,7 @@ def verify_store_reclaim(a):
     if rep.get('stop') != 'reached':
         return False, f'stop={rep}'
     g = [int(x, 0) for x in rep['gpr']]
-    if (g[0], g[1]) != (2 * 20 * COUNT, 0):
+    if (g[0], g[1]) != (2 * ADDS * COUNT, 0):
         return False, f'bad regs rax={g[0]} rcx={g[1]}'
     epochs = sorted({b['epoch'] for b in blocks})
     if len(epochs) < 2:
