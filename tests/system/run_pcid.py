@@ -1184,7 +1184,7 @@ def page_record_case(n, variant, mutate):
             + pte(r1_0, 1, cf[0] | LEAF)
             + mov('rax', V) + '    invlpg [rax]\n'
         )
-        # INVPCID type 1 (non-current PCID) and type 0 (non-current PCID clearing GLOBAL_SLOT for G).
+        # INVPCID type 1 (non-current PCID), type 0 (global G), type 3 (retain global, drop PCID 1), and type 2 (drop global).
         text += (
             c.value(call_at(V + 0x80) + '    mov eax, eax\n', [VAL(v, 0)], 'warm V+0x80 in PCID 1')
             + c.value(call_at(G + 0x40) + '    mov eax, eax\n', [VAL(v, 10)], 'warm global G+0x40')
@@ -1195,6 +1195,13 @@ def page_record_case(n, variant, mutate):
             + pte(h1, 3, cf[11] | 0x63 | GLOBAL)
             + invpcid(0, d1_g)
             + c.value(call_at(G + 0x40) + '    mov eax, eax\n', [VAL(v, 11)], 'INVPCID type 0 clears global page_record')
+            + pte(h1, 3, cf[10] | 0x63 | GLOBAL) + mov('rax', G) + '    invlpg [rax]\n'
+            + c.value(call_at(G + 0x40) + '    mov eax, eax\n', [VAL(v, 10)], 're-warm global G+0x40 before type 3')
+            + pte(h1, 3, cf[11] | 0x63 | GLOBAL)
+            + invpcid(3, d1_all)
+            + c.value(call_at(G + 0x40) + '    mov eax, eax\n', [VAL(v, 10)], 'INVPCID type 3 keeps global page_record')
+            + invpcid(2, d1_all)
+            + c.value(call_at(G + 0x40) + '    mov eax, eax\n', [VAL(v, 11)], 'INVPCID type 2 clears global page_record')
             + set_cr3(r4_0 | 1 | NOFLUSH)
             + c.value(call_at(V + 0x80) + '    mov eax, eax\n', [VAL(v, 12)], 'INVPCID type 1 drops waiting PCID 1 page_record')
             + pte(h1, 3, cf[10] | 0x63 | GLOBAL) + mov('rax', G) + '    invlpg [rax]\n'

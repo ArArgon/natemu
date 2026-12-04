@@ -673,3 +673,39 @@ fn link_facts_for_builds_local_guarded_and_spec_facts() {
     let f_p = link_facts_for(&source, &pic_t, &pic_t, source.rip, 0x7777_0000_0100, false, true);
     assert_eq!(link_decide(f_p), Form::GuardedPic);
 }
+
+#[test]
+fn ctlb_fill_overflow_state_machine_skips_redundant_scans_until_clear() {
+    use cache::CTLB_LIST_ENTRIES;
+    use s1::{CTLB_OVERFLOW_DIRTY, CTLB_OVERFLOW_FULL, CtlbFillStep, ctlb_after_clear, ctlb_after_compact, ctlb_empty_fill_step};
+
+    let cap = CTLB_LIST_ENTRIES as u64;
+    assert_eq!(ctlb_empty_fill_step(0), CtlbFillStep::Append);
+    assert_eq!(ctlb_empty_fill_step(cap - 1), CtlbFillStep::Append);
+    assert_eq!(ctlb_empty_fill_step(cap), CtlbFillStep::CompactThenAppend);
+    assert_eq!(ctlb_empty_fill_step(CTLB_OVERFLOW_DIRTY), CtlbFillStep::CompactThenAppend);
+    assert_eq!(ctlb_empty_fill_step(CTLB_OVERFLOW_FULL), CtlbFillStep::SkipOverflowed);
+
+    // Compacting fewer than cap recovers Append mode; >= cap saturates at FULL (> cap so clears empty all).
+    assert_eq!(ctlb_after_compact(CTLB_LIST_ENTRIES - 1), cap - 1);
+    let full = ctlb_after_compact(CTLB_LIST_ENTRIES);
+    assert_eq!(full, CTLB_OVERFLOW_FULL);
+    assert!(full > cap && CTLB_OVERFLOW_DIRTY > cap);
+    assert_eq!(ctlb_empty_fill_step(full), CtlbFillStep::SkipOverflowed);
+
+    // Clearing a slot transitions FULL -> DIRTY (never dropping below cap + 1) so the next fill compacts once.
+    let dirty = ctlb_after_clear(full);
+    assert_eq!(dirty, CTLB_OVERFLOW_DIRTY);
+    assert_eq!(ctlb_empty_fill_step(dirty), CtlbFillStep::CompactThenAppend);
+    assert_eq!(ctlb_after_clear(42), 42);
+}
+
+#[test]
+fn peek_spec_ok_enforces_x87_varied_and_matching_spec() {
+    assert!(s1::peek_spec_ok(1, true, None));
+    assert!(s1::peek_spec_ok(0, true, Some(1)));
+    assert!(s1::peek_spec_ok(0, false, Some(0)));
+    assert!(s1::peek_spec_ok(1, false, Some(1)));
+    assert!(!s1::peek_spec_ok(1, true, Some(1)), "varied guess must be skipped even on matching source spec");
+    assert!(!s1::peek_spec_ok(1, false, Some(0)), "mismatched guessed target must be skipped");
+}

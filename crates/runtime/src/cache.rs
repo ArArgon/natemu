@@ -1784,17 +1784,20 @@ pub fn l1_current(rip: u64, context: u64) -> Option<u32> {
     }
     None
 }
-/// Read-only `shared::Table` probe for `sys_fast` / `bell::Here::target` (zero `Control`/`REMAP_INDEX` mutation).
+/// Read-only `shared::Table` probe for `sys_fast`, `prelink_placed`, or `bell::Here::target` (zero `Control`/`REMAP_INDEX` mutation).
 pub fn lookup_peek(
     rip: u64,
     context: u64,
     gpa0: u64,
     system_only: bool,
+    required_spec: Option<u32>,
     mut page1: impl FnMut(u64) -> Option<(u64, u32)>,
 ) -> Option<(&'static Block, Option<u32>)> {
     let page0 = gpa0 & !0xfff;
     let gens = page_gens();
     let gw = gen_wrapped();
+    let (varied_word, varied_bit) = area::x87_varied_bit(rip);
+    let varied = required_spec.is_some() && (control().x87_varied[varied_word] & varied_bit != 0);
     let mut matched_f1 = None;
     let mut read = 0u64;
     let found = shared_table().find(natemu_abi::fkeys::hash_at(gpa0, rip, context), |cand_id| {
@@ -1811,6 +1814,7 @@ pub fn lookup_peek(
             assert!(b.flags & area::BLOCK_UNUSED_FLAGS == 0);
             if b.flags & (DEAD | TRANSLATION | STEP | TAIL_FLAG | area::INTERPRETED) != 0
                 || (system_only && b.flags & SYSTEM == 0)
+                || !crate::cache_s1::peek_spec_ok(b.spec, varied, required_spec)
                 || b.rip != rip
                 || b.context != context
                 || b.source_gpa[0] != page0
@@ -1888,7 +1892,7 @@ pub fn target_frame_peek(
         }
     }
     let (gpa0, _) = answer(rip & !0xfff)?;
-    lookup_peek(rip, context, gpa0, false, answer).map(|(b, _)| b.source_gpa[0])
+    lookup_peek(rip, context, gpa0, false, None, answer).map(|(b, _)| b.source_gpa[0])
 }
 
 /// S3: TLB flush of this vCPU (`global`: global entries too). `tlb(false)` clears non-global `L1_PAGES`/`l1_regions`,
@@ -2988,13 +2992,20 @@ pub fn ctlb_fill(b: &Block, rip: u64, walked: u32) {
     let c = control();
     let old = unsafe { at.read() };
     if old == 0 {
-        if (c.ctlb_listed as usize) >= area::CTLB_LIST_ENTRIES {
-            compact_ctlb_list(c);
+        match crate::cache_s1::ctlb_empty_fill_step(c.ctlb_listed) {
+            crate::cache_s1::CtlbFillStep::Append => {
+                unsafe { ctlb_list().add(c.ctlb_listed as usize).write(slot as u32) };
+                c.ctlb_listed += 1;
+            }
+            crate::cache_s1::CtlbFillStep::CompactThenAppend => {
+                compact_ctlb_list(c);
+                if (c.ctlb_listed as usize) < area::CTLB_LIST_ENTRIES {
+                    unsafe { ctlb_list().add(c.ctlb_listed as usize).write(slot as u32) };
+                    c.ctlb_listed += 1;
+                }
+            }
+            crate::cache_s1::CtlbFillStep::SkipOverflowed => {}
         }
-        if (c.ctlb_listed as usize) < area::CTLB_LIST_ENTRIES {
-            unsafe { ctlb_list().add(c.ctlb_listed as usize).write(slot as u32) };
-        }
-        c.ctlb_listed += 1;
     } else {
         c.ctlb_conflicts += 1;
     }
@@ -3019,7 +3030,7 @@ fn compact_ctlb_list(c: &mut area::Control) {
             live += 1;
         }
     }
-    c.ctlb_listed = live as u64;
+    c.ctlb_listed = crate::cache_s1::ctlb_after_compact(live);
 }
 /// PCID stage 3: the saved code TLB's header words (in the slot's save pages, [`natemu_abi::shadow::code_save`]): the
 /// count (`u64::MAX`: nothing saved), three tags, the 2 MiB region filter, the regions filled through global leaves
@@ -3422,6 +3433,7 @@ fn ctlb_invalidate(address: u64) {
             unsafe { ctlb_table().add(area::ctlb_slot(base + (page << 12))).write(0) };
         }
     }
+    c.ctlb_listed = crate::cache_s1::ctlb_after_clear(c.ctlb_listed);
     c.ctlb_invalidated += 1;
 }
 /// Frame-keyed plan 8.2: the guard stub's bytes for a block placed now for `rip` (`guest_bytes` long, from `source_gpa`,
@@ -4979,6 +4991,7 @@ fn prelink_placed(source: &Block, mut page_answer: impl FnMut(u64) -> Option<(u6
         if (bits32_ctx && to >> 32 != 0) || !natemu_abi::execution::canonical(to) {
             continue;
         }
+        let mut l1_ok = false;
         let target = if to == here {
             source
         } else if let Some(tid) = l1_current(to, source.context) {
@@ -4989,7 +5002,19 @@ fn prelink_placed(source: &Block, mut page_answer: impl FnMut(u64) -> Option<(u6
             {
                 continue;
             }
-            b
+            let (vw, vb) = area::x87_varied_bit(to);
+            let varied = b.spec != 0 && (c.x87_varied[vw] & vb != 0);
+            if crate::cache_s1::peek_spec_ok(b.spec, varied, Some(source.spec)) {
+                l1_ok = true;
+                b
+            } else {
+                b
+            }
+        } else {
+            source
+        };
+        let target = if to == here || l1_ok {
+            target
         } else {
             let tp = to >> 12;
             let Some(gpa0) = (if tp == sp {
@@ -5001,7 +5026,7 @@ fn prelink_placed(source: &Block, mut page_answer: impl FnMut(u64) -> Option<(u6
             }) else {
                 continue;
             };
-            let Some((b, _)) = lookup_peek(to, source.context, gpa0, false, |va| {
+            let Some((b, _)) = lookup_peek(to, source.context, gpa0, false, Some(source.spec), |va| {
                 let vp = va >> 12;
                 if vp == sp {
                     Some((source.source_gpa[0], 0))
@@ -5504,6 +5529,9 @@ fn drain_l1_for_page(page: usize) {
     c.unified.drained_entries += emptied;
     c.unified.ctlb_drained += ctlb_emptied;
     c.unified.gtlb_drained += gtlb_emptied;
+    if ctlb_emptied != 0 {
+        c.ctlb_listed = crate::cache_s1::ctlb_after_clear(c.ctlb_listed);
+    }
     c.unified.l1_emptied[area::unified::KILL] += emptied;
     #[cfg(feature = "link-check")]
     check_drained(page);
@@ -5537,6 +5565,8 @@ pub fn drop_own_entries(id: u32) {
         let slot = unsafe { ctlb_table().add(area::ctlb_slot(b.rip)) };
         if area::ctlb_names(unsafe { slot.read() }, b.rip, b.source_gpa[0]) {
             unsafe { slot.write(0) };
+            let c = control();
+            c.ctlb_listed = crate::cache_s1::ctlb_after_clear(c.ctlb_listed);
         }
     }
     // A translation runs at any RIP of its page offset, and the hashed index ([`area::l1_set_of`]) puts those in any

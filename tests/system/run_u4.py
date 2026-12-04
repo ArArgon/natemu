@@ -156,7 +156,7 @@ VEC_IPI = 0x50
 GPR = ('rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi', 'r8', 'r9', 'r10', 'r11', 'r12', 'r13', 'r14', 'r15')
 
 CASES = {'xsmc-storm': ('direct', 'in-page', 'checked', 'guarded', 'computed', 'crossing', 'ram-alias', 'dma', 'one-region'),
-         'herd': ('base',), 'link-peer': ('base',), 'link-fast': ('base',), 'spec-mix': ('base',), 'bp-adopt': ('base',),
+         'herd': ('base',), 'link-peer': ('base',), 'link-fast': ('base', 'pic'), 'spec-mix': ('base',), 'bp-adopt': ('base',),
          'guard-xkill': ('base', 'user', 'wrap', 'pic', 'far', 'far-pic', 'far-global'), 'xas-link': ('base', 'user'), 'gtlb': ('base', 'large'), 'spin-link': ('base',),
          'l1-direct': ('base', 'off', 'rate'), 'sys-drop': ('base',), 'cr3-list': ('base',), 'alias-chain': ('base',)}
 
@@ -1008,23 +1008,27 @@ def alias_chain(n, variant, mutate):
 
 def link_fast(n, variant, mutate):
     M, K2, K3 = 100, 30, 16
+    pic = variant == 'pic'
     LA = lambda v: 0x188000 + 0x2000 * v
     LB = lambda v: LA(v) + 0x1000
-    t_local = lambda v: LA(v) + 0x100
-    s_caller = lambda v: LA(v) + 0x400
+    t_local = lambda v: (HI + 0x20000 + 0x1000 * v + 0x100) if pic else (LA(v) + 0x100)
+    s_caller = lambda v: (HI + 0x20000 + 0x1000 * v + 0x400) if pic else (LA(v) + 0x400)
     t_cold = lambda v: LA(v) + 0x800
     s_cold = lambda v: LA(v) + 0xa00
     s_cold2 = lambda v: LA(v) + 0xc00
-    t_guard = lambda v: LB(v) + 0x100
+    t_guard_va = lambda v: (HI + 0x1000 * v + 0x100) if pic else (LB(v) + 0x100)
+    t_guard_alias = lambda v: (HI + 0x10000 + 0x1000 * v + 0x100) if pic else (LB(v) + 0x100)
+    t_guard_smc = lambda v: LB(v) + 0x100
     t_cold2 = lambda v: LB(v) + 0x800
     c0_addr = lambda v: P.l1_alias(t_cold2(v), (0x1a0000 + 0x8000 * v) | (LB(v) & 0x7000))
     c1_addr = lambda v: P.l1_alias(t_cold2(v), (0x1c0000 + 0x8000 * v) | (LB(v) & 0x7000))
     funcs = []
-    mem, bodies = [], []
+    mem, cr3 = tables(n, lambda v: {v: LB(v), 16 + v: LB(v), 32 + v: LA(v)}) if pic else ([], None)
+    bodies = []
     for v in range(n):
         la = bytearray(b'\x90' * 0x1000)
         tl = P.asm('inc r8\nret')
-        sc = P.asm(f'org {s_caller(v):#x}\ncall {t_local(v):#x}\ncall {t_guard(v):#x}\nret')
+        sc = P.asm(f'org {s_caller(v):#x}\ncall {t_local(v):#x}\ncall {t_guard_va(v):#x}\nret')
         tc = P.asm('inc r10\nret')
         sc1 = P.asm(f'org {s_cold(v):#x}\ncmp rbx, 1\nje {t_cold(v):#x}\nret')
         sc2 = P.asm(f'org {s_cold2(v):#x}\ncmp rbx, 1\nje {t_cold2(v):#x}\nret')
@@ -1041,18 +1045,18 @@ def link_fast(n, variant, mutate):
         funcs += [(LA(v), bytes(la)), (LB(v), bytes(lb)), (c0_addr(v), b'\xc3'), (c1_addr(v), b'\xc3')]
         cnt = CNT(v)
         l = lab('lf')
-        loop = lambda count, target, tag: f'    mov ecx, {count}\n{tag}:\n    call {target:#x}\n    dec ecx\n    jnz {tag}\n'
+        loop = lambda count, target, tag: f'    mov ecx, {count}\n{tag}:\n    mov rdx, {target:#x}\n    call rdx\n    dec ecx\n    jnz {tag}\n'
         smc = b'\x49\x83\xc1\x03\xc3'  # add r9, 3; ret (exact 5 bytes over inc r9; nop; ret)
         smc_val = int.from_bytes(smc, 'little')
         text = (f'    xor r8d, r8d\n    xor r9d, r9d\n    xor r10d, r10d\n'
                 f'    mov rax, {t_local(v):#x}\n    call rax\n'
-                f'    mov rax, {t_guard(v):#x}\n    call rax\n'
+                f'    mov rax, {t_guard_alias(v):#x}\n    call rax\n'
                 + loop(M, s_caller(v), f'{l}_pre')
                 + f'    xor ebx, ebx\n    mov rax, {s_cold(v):#x}\n    call rax\n    mov rax, {s_cold2(v):#x}\n    call rax\n'
                 + f'    mov rax, {t_cold(v):#x}\n    call rax\n    mov rax, {t_cold2(v):#x}\n    call rax\n'
                 + f'    mov rax, {c0_addr(v):#x}\n    call rax\n    mov rax, {c1_addr(v):#x}\n    call rax\n'
                 + f'    mov ebx, 1\n    mov r12d, 5\n{l}_c:\n    call {s_cold(v):#x}\n    call {s_cold2(v):#x}\n    dec r12d\n    jnz {l}_c\n'
-                + f'    mov dword [{t_guard(v):#x}], {smc_val & 0xffff_ffff:#x}\n    mov byte [{t_guard(v) + 4:#x}], {smc_val >> 32:#x}\n'
+                + f'    mov dword [{t_guard_smc(v):#x}], {smc_val & 0xffff_ffff:#x}\n    mov byte [{t_guard_smc(v) + 4:#x}], {smc_val >> 32:#x}\n'
                 + loop(K2, s_caller(v), f'{l}_smc')
                 + f'    mov rax, {t_local(v):#x}\n    mov ecx, {0 if mutate else 1}\n    int {VEC_SVC:#x}\n'
                 + loop(K3, s_caller(v), f'{l}_db')
@@ -1078,10 +1082,16 @@ def link_fast(n, variant, mutate):
 
     counters = [('unified', 'links_local', '>=', n, 'default-block'),
                 ('unified', 'links_guarded', '>=', n, 'default-block')]
-    sets = {'debug.translation.pic': 'off', 'debug.translation.check_links': True}
-    return [dict(tag='base', bodies=bodies, funcs=funcs, memory=mem, sets=sets, shape=False, check_links=True,
-                 svc='    mov dr0, rax\n    mov dr7, rcx\n', judge=judge, counters=counters,
-                 metrics=[('unified', 'link_trips'), ('unified', 'links_local'), ('unified', 'links_guarded')])]
+    if pic:
+        counters.append(('unified', 'links_guarded_pic', '>=', 1, 'default-block'))
+    sets = {'debug.translation.pic': 'user' if pic else 'off', 'debug.translation.check_links': True}
+    run = dict(tag=variant, bodies=bodies, funcs=funcs, memory=mem, sets=sets, shape=False, check_links=True,
+               svc='    mov dr0, rax\n    mov dr7, rcx\n', judge=judge, counters=counters,
+               metrics=[('unified', 'link_trips'), ('unified', 'links_local'), ('unified', 'links_guarded'),
+                        ('unified', 'links_guarded_pic')])
+    if cr3 is not None:
+        run['cr3'] = cr3
+    return [run]
 
 
 BUILD = {'alias-chain': alias_chain, 'cr3-list': cr3_list, 'sys-drop': sys_drop, 'l1-direct': l1_direct, 'spin-link': spin_link, 'gtlb': gtlb, 'xsmc-storm': storm, 'herd': herd, 'link-peer': link_peer, 'link-fast': link_fast, 'spec-mix': spec_mix, 'bp-adopt': bp_adopt,

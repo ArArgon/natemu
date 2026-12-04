@@ -1256,7 +1256,7 @@ unsafe fn sys_fast(frame: &NativeFrame, elr: u64) -> SysFastOutcome {
             return SysFastOutcome::None;
         };
         let global = leaves(s, [flags0, cache::WALK_GLOBAL]) & cache::WALK_GLOBAL != 0;
-        let found = cache::lookup_peek(rip, context, gpa0, false, |va| page_record::answer_peek(s, va));
+        let found = cache::lookup_peek(rip, context, gpa0, false, None, |va| page_record::answer_peek(s, va));
         crate::perf::leave(p);
         let Some((b, f1)) = found else {
             declined(s, rip, SysFastDecline::NotCurrent);
@@ -1433,7 +1433,9 @@ unsafe fn sys_commit(
     };
     let target_id = cache::id_of(target);
     // (U2: a peer's block of frames this vCPU has not marked is entered the full way.)
-    if admit(s, target_id, s.cpu.rip, s.generation, false) != cache::Admit::Yes {
+    if admit(s, target_id, s.cpu.rip, s.generation, false) != cache::Admit::Yes
+        || (target.flags & cache::TRANSLATION != 0 && cache::shared_at(target, s.cpu.rip, target_walked).is_err())
+    {
         declined(s, rip, SysFastDecline::After);
         unsafe { after_system(ran, generation, None) }
     }
@@ -1658,26 +1660,28 @@ unsafe fn miss_fast(frame: &NativeFrame) {
         return decline_fast(if unknown { fast_decline::UNKNOWN } else { fast_decline::NO_BLOCK });
     };
     if target.flags & cache::SYSTEM != 0 {
-        cache::control().page_hits += used_hits;
         // M2 task 4: a kept IRET (U7: any of [`sys_fast_kind`]) runs from here in one pass ([`sys_commit`]); it returns
         // only having declined.
         let i = cache::system_of(target);
         if sys_fast_kind(i.kind) && admit(s, cache::id_of(target), rip, s.generation, false) == cache::Admit::Yes {
+            cache::control().page_hits += used_hits;
             if target.source_gpa[1] == u64::MAX {
                 cache::sys_current_note(rip, context, target, target_walked & cache::WALK_GLOBAL != 0, s.generation);
             }
             unsafe { sys_commit(s, frame, rip, i, None, None) };
         }
+        cache::control().remapped = remapped;
         return decline_fast(fast_decline::SYSTEM);
     }
     if target.flags & cache::STEP != 0 {
-        cache::control().page_hits += used_hits;
+        cache::control().remapped = remapped;
         return decline_fast(fast_decline::STEP);
     }
     let target_id = cache::id_of(target);
     // (U2: a peer's block of frames this vCPU has not marked is entered the full way.)
-    if admit(s, target_id, rip, s.generation, false) != cache::Admit::Yes {
-        cache::control().page_hits += used_hits;
+    if admit(s, target_id, rip, s.generation, false) != cache::Admit::Yes
+        || (target.flags & cache::TRANSLATION != 0 && cache::shared_at(target, rip, target_walked).is_err())
+    {
         cache::control().remapped = remapped;
         return decline_fast(fast_decline::NO_BLOCK);
     }
@@ -1747,7 +1751,7 @@ unsafe fn guard_miss_fast(
         }
     }
     let p = crate::perf::enter(crate::perf::LOOKUP);
-    if !cache::spec_admits(b.spec, b.rip) {
+    if !cache::spec_admits(b.spec, rip) {
         crate::perf::leave(p);
         return true;
     }
@@ -1933,7 +1937,9 @@ unsafe fn link_fast(frame: &NativeFrame, elr: u64, prefound: SysFastOutcome) {
             (b, tid, walked, false, false, hits)
         }
     };
-    if cache::is_dead(ran) {
+    if cache::is_dead(ran)
+        || (!from_l1 && target.flags & cache::TRANSLATION != 0 && cache::shared_at(target, rip, target_walked).is_err())
+    {
         cache::control().remapped = remapped;
         cache::control().page_hits = prev_page_hits;
         cache::control().revalidated = prev_reval;
@@ -2008,7 +2014,7 @@ fn shared_fast(
                 Ok(pair) => pair,
                 Err(_) => return None,
             },
-            None => match page_record::answer_or_walk(s, rip) {
+            None => match page_record::answer_or_walk(s, rip & !4095) {
                 Some((pair, _)) => pair,
                 None => {
                     *unknown = true;
@@ -2094,8 +2100,7 @@ fn shared_fast(
         return None;
     }
     let w = leaves(s, [first, second]);
-    let entered = cache::shared_at(t, rip, w).ok();
-    entered.map(|b| (b, w))
+    crate::cache_s1::shared_at_ok(t, rip, w).then_some((t, w))
 }
 /// One more decline of [`miss_fast`] for `reason` (`fast_decline`): a plain increment.
 #[inline(always)]

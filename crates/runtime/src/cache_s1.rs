@@ -766,6 +766,60 @@ pub fn find_executable<'a>(
     Ok((found.map(|id| (id, matched_walked)), remapped))
 }
 
+/// Pure eligibility check for `lookup_peek` spec filtering in `prelink_placed`: accepts unguessed blocks, or
+/// guessed blocks whose x87 guess has not varied at `rip` and matches `required_spec`.
+#[inline(always)]
+pub const fn peek_spec_ok(cand_spec: u32, varied: bool, required_spec: Option<u32>) -> bool {
+    match required_spec {
+        None => true,
+        Some(req) => cand_spec == 0 || (!varied && cand_spec == req),
+    }
+}
+
+/// Overflow sentinel state when `Control::ctlb_listed` exceeds `CTLB_LIST_ENTRIES`:
+/// - `CTLB_OVERFLOW_DIRTY`: table overflowed list capacity and at least one slot has since been cleared without resetting
+///   to an exact list; the next empty-slot `ctlb_fill` runs `compact_ctlb_list` once.
+/// - `CTLB_OVERFLOW_FULL`: `compact_ctlb_list` observed `>= CTLB_LIST_ENTRIES` live non-zero slots and no slot has been
+///   cleared since; empty-slot fills skip full-table scans until a slot is cleared.
+pub const CTLB_OVERFLOW_DIRTY: u64 = natemu_abi::execution::cache::CTLB_LIST_ENTRIES as u64 + 1;
+pub const CTLB_OVERFLOW_FULL: u64 = natemu_abi::execution::cache::CTLB_LIST_ENTRIES as u64 + 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CtlbFillStep {
+    Append,
+    CompactThenAppend,
+    SkipOverflowed,
+}
+
+/// Action to take in `ctlb_fill` before filling an empty (`old == 0`) slot when `ctlb_listed == listed`.
+#[inline(always)]
+pub const fn ctlb_empty_fill_step(listed: u64) -> CtlbFillStep {
+    let cap = natemu_abi::execution::cache::CTLB_LIST_ENTRIES as u64;
+    if listed < cap {
+        CtlbFillStep::Append
+    } else if listed <= CTLB_OVERFLOW_DIRTY {
+        CtlbFillStep::CompactThenAppend
+    } else {
+        CtlbFillStep::SkipOverflowed
+    }
+}
+
+/// Updated `ctlb_listed` after `compact_ctlb_list` counts `live` non-zero CTLB slots.
+#[inline(always)]
+pub const fn ctlb_after_compact(live: usize) -> u64 {
+    if live >= natemu_abi::execution::cache::CTLB_LIST_ENTRIES {
+        CTLB_OVERFLOW_FULL
+    } else {
+        live as u64
+    }
+}
+
+/// Updated `ctlb_listed` after clearing one or more CTLB slots (`FULL` -> `DIRTY`, never dropping below `DIRTY`).
+#[inline(always)]
+pub const fn ctlb_after_clear(listed: u64) -> u64 {
+    if listed > CTLB_OVERFLOW_DIRTY { CTLB_OVERFLOW_DIRTY } else { listed }
+}
+
 /// Pure eligibility check for recordless PIC `shared_at` entry of translation `t` at `rip`.
 pub fn shared_at_ok(t: &Block, rip: u64, walked: u32) -> bool {
     let bits32 = natemu_abi::execution::context_bits32(t.context);
