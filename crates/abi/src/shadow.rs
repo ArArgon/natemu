@@ -78,8 +78,14 @@ const SLOT_GLOBALS: usize = 8;
 const SLOT_WORDS: usize = 9;
 pub const SLOT_SAVED_MAX: usize = 255;
 /// PCID stage 3: the pages of a slot's saved code TLB (its sub-pool's after the root save page): a header page (the
-/// count, the tags, the 2 MiB region filter), the slots (u32, four pages), the entries (u64, eight pages).
+/// count, the tags, the 2 MiB region filter), the slots (u32), the entries (u64). Small sub-pools (< 256 pages, tests)
+/// use [`CODE_SAVE_PAGES`] (4 + 8 data pages = 4096 entries); large sub-pools (>= 256 pages) use [`CODE_SAVE_PAGES_LARGE`]
+/// (16 + 32 data pages = 16384 entries).
 pub const CODE_SAVE_PAGES: usize = 13;
+pub const CODE_SAVE_PAGES_LARGE: usize = 49;
+pub const CODE_SAVE_SMALL_CAP: usize = 4096;
+pub const CODE_SAVE_LARGE_CAP: usize = 16384;
+const CODE_SAVE_LARGE_THRESHOLD: usize = 256;
 /// The most slots a vCPU has (the state page holds their records).
 pub const SLOTS_MAX: usize = 8;
 const _: () = assert!(SLOT_BASE + SLOTS_MAX * SLOT_WORDS <= LIST_LIMIT);
@@ -340,16 +346,34 @@ impl<M: Maintenance> Space<M> {
         let k = self.slots();
         if k == 1 { self.pool_pages } else { self.pool_pages - k * self.sub_pool_size() }
     }
-    /// The pages at the start of each sub-pool that hold its slot's saved root entries (one) and its saved code TLB
-    /// ([`CODE_SAVE_PAGES`], PCID stage 3; none with one slot).
-    fn save_pages(&self) -> usize {
-        if self.slots() > 1 { 1 + CODE_SAVE_PAGES } else { 0 }
+    fn code_save_pages(&self) -> usize {
+        if self.sub_pool_size() >= CODE_SAVE_LARGE_THRESHOLD {
+            CODE_SAVE_PAGES_LARGE
+        } else {
+            CODE_SAVE_PAGES
+        }
     }
-    /// PCID stage 3: the [`CODE_SAVE_PAGES`] pages of slot `slot`'s saved code TLB (after its root save page); `None`
-    /// with one slot.
-    pub fn code_save(&self, slot: usize) -> Option<*mut u64> {
-        (self.slots() > 1 && slot < self.slots())
-            .then(|| self.window.wrapping_add(POOL_OFFSET + (self.sub_pool(slot).0 + 1) * 4096).cast())
+    /// The pages at the start of each sub-pool that hold its slot's saved root entries (one) and its saved code TLB
+    /// (`code_save_pages`, PCID stage 3; none with one slot).
+    fn save_pages(&self) -> usize {
+        if self.slots() > 1 { 1 + self.code_save_pages() } else { 0 }
+    }
+    /// PCID stage 3: the base pointer and entry capacity of slot `slot`'s saved code TLB (after its root save page);
+    /// `None` with one slot.
+    pub fn code_save(&self, slot: usize) -> Option<(*mut u64, usize)> {
+        (self.slots() > 1 && slot < self.slots()).then(|| {
+            let cap = if self.sub_pool_size() >= CODE_SAVE_LARGE_THRESHOLD {
+                CODE_SAVE_LARGE_CAP
+            } else {
+                CODE_SAVE_SMALL_CAP
+            };
+            (
+                self.window
+                    .wrapping_add(POOL_OFFSET + (self.sub_pool(slot).0 + 1) * 4096)
+                    .cast(),
+                cap,
+            )
+        })
     }
     /// Whether the current slot's sub-pool has no free page (K slots only).
     pub fn current_full(&self) -> bool {
@@ -1942,5 +1966,23 @@ mod tests {
         s.map(USER_VA, T1, true).unwrap();
         assert_eq!(s.switch(1, true), Switch::Kept { slot: s.current_slot() });
         assert_eq!(s.descriptor(USER_VA), T1 | LEAF);
+    }
+
+    #[test]
+    fn code_save_scales_with_subpool_size() {
+        let mut m = window();
+        let mut s = slotted(&mut m, 8);
+        // Default pool size has sub_pool_size >= 256, using large 49-page code save (16384 entries).
+        assert!(s.sub_pool_size() >= 256);
+        assert_eq!(s.save_pages(), 1 + CODE_SAVE_PAGES_LARGE);
+        let (_, cap_large) = s.code_save(0).expect("code save in slotted mode");
+        assert_eq!(cap_large, CODE_SAVE_LARGE_CAP);
+
+        // Small sub-pool limit (< 256 pages) keeps the compact 13-page code save (4096 entries).
+        s.set_limits(0, SUBPOOL_MIN);
+        assert_eq!(s.sub_pool_size(), SUBPOOL_MIN);
+        assert_eq!(s.save_pages(), 1 + CODE_SAVE_PAGES);
+        let (_, cap_small) = s.code_save(0).expect("code save with small limit");
+        assert_eq!(cap_small, CODE_SAVE_SMALL_CAP);
     }
 }

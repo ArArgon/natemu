@@ -40,10 +40,18 @@ pub struct Record {
 }
 const _: () = assert!(core::mem::size_of::<Record>() == ENTRY_BYTES);
 
-/// The key of a record: the linear leaf base's page number << 2, | `large` << 1, | `user` (the privilege class of the walk:
-/// CPL 3). The base is the page for a 4 KiB leaf, the first page of its 2 MiB region for a 2 MiB one.
+/// The key of a record: [`SLOT_SHIFT`]..60 holds the slot (`0..SLOTS_MAX` or [`GLOBAL_SLOT`]), bits 2..53 hold the
+/// linear leaf base's page number (`va >> 12`), bit 1 holds `large`, bit 0 holds `user` (CPL 3).
+pub const GLOBAL_SLOT: u8 = crate::shadow::SLOTS_MAX as u8;
+pub const SLOT_SHIFT: u32 = 56;
+const KEY_ADDR_MASK: u64 = (1u64 << SLOT_SHIFT) - 1;
+const _: () = assert!(crate::shadow::SLOTS_MAX < 15);
+
+pub const fn key_for_slot(va: u64, large: bool, user: bool, slot: u8) -> u64 {
+    ((slot as u64) << SLOT_SHIFT) | ((base(va, large) >> 12) << 2) | (large as u64) << 1 | user as u64
+}
 pub const fn key(va: u64, large: bool, user: bool) -> u64 {
-    (base(va, large) >> 12) << 2 | (large as u64) << 1 | user as u64
+    key_for_slot(va, large, user, 0)
 }
 /// `va`'s leaf base for a leaf of the size.
 pub const fn base(va: u64, large: bool) -> u64 {
@@ -55,9 +63,12 @@ pub const fn key_large(key: u64) -> bool {
 pub const fn key_user(key: u64) -> bool {
     key & 1 != 0
 }
+pub const fn key_slot(key: u64) -> u8 {
+    (key >> SLOT_SHIFT) as u8
+}
 /// The linear base a key names.
 pub const fn key_base(key: u64) -> u64 {
-    (key >> 2) << 12
+    ((key & KEY_ADDR_MASK) >> 2) << 12
 }
 /// The slot of a key: a multiplicative hash, the top [`ENTRY_BITS`] bits.
 pub const fn index(key: u64) -> usize {
@@ -79,6 +90,31 @@ pub const fn record(va: u64, gpa_page: u64, flags: u64, user: bool, epoch: u64) 
         _pad: 0,
     }
 }
+/// A new slot-aware record: effective global leaves (`pge && flags & GLOBAL != 0`) are stored under [`GLOBAL_SLOT`] with
+/// `global_epoch`; all other leaves are stored under `slot` with `slot_epoch`.
+pub const fn record_for_slot(
+    va: u64,
+    gpa_page: u64,
+    flags: u64,
+    user: bool,
+    slot: u8,
+    slot_epoch: u64,
+    global_epoch: u64,
+    pge: bool,
+) -> Record {
+    let effective_global = pge && flags & GLOBAL != 0;
+    let (target_slot, epoch) = if effective_global {
+        (GLOBAL_SLOT, global_epoch)
+    } else {
+        (slot, slot_epoch)
+    };
+    Record {
+        key: key_for_slot(va, flags & LARGE != 0, user, target_slot),
+        epoch,
+        frame: leaf_frame(gpa_page, flags),
+        _pad: 0,
+    }
+}
 
 /// The RAM rule (plan 3.1): a 4 KiB leaf is recorded only if its page is RAM (the walk already requires it); a 2 MiB leaf
 /// only if its whole 2 MiB lies in one RAM region, else a record made from the RAM part would later answer a fetch in the
@@ -94,6 +130,26 @@ pub const fn hits(r: &Record, key: u64, epoch: u64, global_epoch: u64, pge: bool
     r.epoch != 0
         && r.key == key
         && (r.epoch == epoch || (r.frame & GLOBAL != 0 && pge && r.epoch >= global_epoch))
+}
+
+/// Whether `r` (of any slot) is live under `slot_epochs`, `global_epoch`, and CR4.PGE `pge`.
+pub const fn record_live(
+    r: &Record,
+    slot_epochs: &[u64; crate::shadow::SLOTS_MAX],
+    global_epoch: u64,
+    pge: bool,
+) -> bool {
+    if r.epoch == 0 {
+        return false;
+    }
+    let s = key_slot(r.key) as usize;
+    if s == GLOBAL_SLOT as usize {
+        pge && r.frame & GLOBAL != 0 && r.epoch >= global_epoch
+    } else if s < crate::shadow::SLOTS_MAX {
+        r.epoch == slot_epochs[s]
+    } else {
+        false
+    }
 }
 
 /// What a hit says: the 4 KiB page `va` is fetched from and the leaf's flags.
@@ -124,6 +180,36 @@ pub fn probe(
     None
 }
 
+/// Slot-aware probe for `va` under `user`: checks `slot`'s non-global entry (`r.epoch == slot_epoch`) and, when `pge` is
+/// set, [`GLOBAL_SLOT`]'s global entry (`r.frame & GLOBAL != 0 && r.epoch >= global_epoch`).
+pub fn probe_slot(
+    table: &[Record],
+    va: u64,
+    user: bool,
+    slot: u8,
+    slot_epoch: u64,
+    global_epoch: u64,
+    pge: bool,
+) -> Option<(u64, u64, bool)> {
+    for large in [false, true] {
+        let k = key_for_slot(va, large, user, slot);
+        let r = &table[index(k)];
+        if r.epoch != 0 && r.key == k && r.epoch == slot_epoch {
+            let (page, flags) = answer(r, va);
+            return Some((page, flags, large));
+        }
+        if pge {
+            let gk = key_for_slot(va, large, user, GLOBAL_SLOT);
+            let gr = &table[index(gk)];
+            if gr.epoch != 0 && gr.key == gk && gr.frame & GLOBAL != 0 && gr.epoch >= global_epoch {
+                let (page, flags) = answer(gr, va);
+                return Some((page, flags, large));
+            }
+        }
+    }
+    None
+}
+
 /// Stores `r` in its slot; the record it replaced if that was a different key still live at `epoch` (an eviction).
 pub fn insert(table: &mut [Record], r: Record, epoch: u64, global_epoch: u64, pge: bool) -> Option<Record> {
     let slot = &mut table[index(r.key)];
@@ -132,13 +218,26 @@ pub fn insert(table: &mut [Record], r: Record, epoch: u64, global_epoch: u64, pg
     (old.key != r.key && hits(&old, old.key, epoch, global_epoch, pge)).then_some(old)
 }
 
-/// INVLPG or a #PF at `va`, at any CPL: the 4 KiB record of its page and the 2 MiB record of its region, both privilege
-/// classes (plan 3.3). Returns how many were cleared.
-pub fn invalidate(table: &mut [Record], va: u64) -> u64 {
+/// Stores slot-tagged `r` in its bucket; returns the replaced record if it was a different key still live under
+/// `slot_epochs`/`global_epoch`/`pge`.
+pub fn insert_slot(
+    table: &mut [Record],
+    r: Record,
+    slot_epochs: &[u64; crate::shadow::SLOTS_MAX],
+    global_epoch: u64,
+    pge: bool,
+) -> Option<Record> {
+    let bucket = &mut table[index(r.key)];
+    let old = *bucket;
+    *bucket = r;
+    (old.key != r.key && record_live(&old, slot_epochs, global_epoch, pge)).then_some(old)
+}
+
+fn clear_slot_key(table: &mut [Record], va: u64, slot: u8) -> u64 {
     let mut cleared = 0;
     for large in [false, true] {
         for user in [false, true] {
-            let k = key(va, large, user);
+            let k = key_for_slot(va, large, user, slot);
             let r = &mut table[index(k)];
             if r.epoch != 0 && r.key == k {
                 r.epoch = 0;
@@ -147,6 +246,27 @@ pub fn invalidate(table: &mut [Record], va: u64) -> u64 {
         }
     }
     cleared
+}
+
+/// INVLPG or a #PF at `va`, at any CPL: clears `slot`'s 4 KiB and 2 MiB records and [`GLOBAL_SLOT`]'s global records
+/// (both privilege classes). Returns how many were cleared.
+pub fn invalidate_slot(table: &mut [Record], va: u64, slot: u8) -> u64 {
+    let mut cleared = clear_slot_key(table, va, slot);
+    if slot != GLOBAL_SLOT {
+        cleared += clear_slot_key(table, va, GLOBAL_SLOT);
+    }
+    cleared
+}
+
+/// Clears only [`GLOBAL_SLOT`]'s records for `va` (used e.g. by INVPCID type 0 targeting a non-current PCID).
+pub fn invalidate_global(table: &mut [Record], va: u64) -> u64 {
+    clear_slot_key(table, va, GLOBAL_SLOT)
+}
+
+/// INVLPG or a #PF at `va`, at any CPL: the 4 KiB record of its page and the 2 MiB record of its region, both privilege
+/// classes (plan 3.3). Returns how many were cleared.
+pub fn invalidate(table: &mut [Record], va: u64) -> u64 {
+    invalidate_slot(table, va, 0)
 }
 
 /// The callers of a fetch walk, by index into the counters: a block's revalidation (`lookup`) and a placement (a translation
@@ -423,5 +543,55 @@ mod tests {
         assert!(recordable(&big, (3 << 30) - LARGE_BYTES, true));
         assert!(!recordable(&big, 3 << 30, true), "inside the 3-4 GiB hole");
         assert!(recordable(&big, 4 << 30, true));
+    }
+
+    #[test]
+    fn slot_isolation_and_global_sharing() {
+        let mut t = table();
+        let mut slot_epochs = [1u64; crate::shadow::SLOTS_MAX];
+        let mut global_epoch = 1u64;
+        let va = V;
+        let hi_va = 0xffff_8000_0000_1000u64;
+        assert_eq!(key_base(key_for_slot(hi_va, false, false, GLOBAL_SLOT)), hi_va);
+        assert_eq!(key_slot(key_for_slot(hi_va, false, false, 3)), 3);
+
+        // Slot 0 and slot 1 map the same VA to different non-global GPAs and stay isolated.
+        let r0 = record_for_slot(va, 0x5000, 0, true, 0, slot_epochs[0], global_epoch, true);
+        let r1 = record_for_slot(va, 0x9000, 0, true, 1, slot_epochs[1], global_epoch, true);
+        assert_eq!(insert_slot(&mut t, r0, &slot_epochs, global_epoch, true), None);
+        assert_eq!(insert_slot(&mut t, r1, &slot_epochs, global_epoch, true), None);
+        assert_eq!(probe_slot(&t, va, true, 0, slot_epochs[0], global_epoch, true), Some((0x5000, 0, false)));
+        assert_eq!(probe_slot(&t, va, true, 1, slot_epochs[1], global_epoch, true), Some((0x9000, 0, false)));
+
+        // Bumping slot 0's epoch drops only slot 0's record; slot 1 stays live.
+        slot_epochs[0] = 2;
+        assert_eq!(probe_slot(&t, va, true, 0, slot_epochs[0], global_epoch, true), None);
+        assert_eq!(probe_slot(&t, va, true, 1, slot_epochs[1], global_epoch, true), Some((0x9000, 0, false)));
+
+        // Global leaf with PGE set goes into GLOBAL_SLOT and is seen across slots until global_epoch moves.
+        let rg = record_for_slot(hi_va, 0x2_0000, GLOBAL, false, 0, slot_epochs[0], global_epoch, true);
+        assert_eq!(key_slot(rg.key), GLOBAL_SLOT);
+        assert_eq!(insert_slot(&mut t, rg, &slot_epochs, global_epoch, true), None);
+        assert_eq!(probe_slot(&t, hi_va, false, 1, slot_epochs[1], global_epoch, true), Some((0x2_0000, GLOBAL, false)));
+        assert_eq!(probe_slot(&t, hi_va, false, 1, slot_epochs[1], global_epoch, false), None);
+
+        // INVLPG on slot 1 clears slot 1 and GLOBAL_SLOT without touching slot 0 (except global).
+        let r0_other = record_for_slot(V + 0x1000, 0x6000, 0, true, 0, slot_epochs[0], global_epoch, true);
+        let r1_other = record_for_slot(V + 0x1000, 0x7000, 0, true, 1, slot_epochs[1], global_epoch, true);
+        assert_eq!(insert_slot(&mut t, r0_other, &slot_epochs, global_epoch, true), None);
+        assert_eq!(insert_slot(&mut t, r1_other, &slot_epochs, global_epoch, true), None);
+        assert_eq!(invalidate_slot(&mut t, V + 0x1000, 1), 1);
+        assert_eq!(probe_slot(&t, V + 0x1000, true, 1, slot_epochs[1], global_epoch, true), None);
+        assert_eq!(probe_slot(&t, V + 0x1000, true, 0, slot_epochs[0], global_epoch, true), Some((0x6000, 0, false)));
+
+        // INVPCID type 0 on non-current PCID clears global only for that VA.
+        assert_eq!(invalidate_global(&mut t, hi_va), 1);
+        assert_eq!(probe_slot(&t, hi_va, false, 1, slot_epochs[1], global_epoch, true), None);
+
+        // Global flush invalidates GLOBAL_SLOT records.
+        let rg2 = record_for_slot(hi_va, 0x3_0000, GLOBAL, false, 0, slot_epochs[0], global_epoch, true);
+        insert_slot(&mut t, rg2, &slot_epochs, global_epoch, true);
+        global_epoch += 1;
+        assert_eq!(probe_slot(&t, hi_va, false, 0, slot_epochs[0], global_epoch, true), None);
     }
 }

@@ -984,7 +984,8 @@ PAGE_COUNTS = {
 # The programs also run under the study resident for their counters (`page_counts`), beside the standard runs.
 PAGE_RUNS = ('no-invlpg', 'pf-fetch', 'place-global', 'invlpg-page', 'global', 'local-gpa', 'invlpg-large', 'pf-large', 'large-reval', 'self-invlpg', 'self-pge', 'mixed-g1') + PAGE_PROGRAMS
 # A typed stop instead of the body's end: (stop, a word of its reason).
-EXPECT_STOP = {'page-large-edge': ('no_code', 'fetch_not_ram'), 'page-user': ('guest_fault', ''), 'miss-ac': ('guest_fault', ''), 'fa-ro': ('guest_fault', '')}
+EXPECT_STOP = {'page-large-edge': ('no_code', 'fetch_not_ram'), 'page-user': ('guest_fault', ''), 'miss-ac': ('guest_fault', ''), 'fa-ro': ('guest_fault', ''),
+               'guard-fast-unmapped': ('guest_fault', ''), 'guard-fast-nx': ('guest_fault', '')}
 
 
 def page_study_problems(name, ps, block1=False):
@@ -1177,6 +1178,8 @@ def reuse_tables(name, i):
         return {RV1: RL, RV6: RL}, {}
     if name == 'miss-pic':
         return {RV1: RL, RV6: RL, RV7: RL}, {}
+    if name == 'guard-fast-pic':
+        return {RV1: 0x4000, RV3: 0x4000, RVT: 0xe000}, {}
     if name in ('pic-two', 'pic-pge', 'pic-write2', 'pic-user', 'pic-again', 'store-pic'):
         return {RV1: RL, RV3: RL, RVT: RT}, {}
     if name in ('pic-twosrc', 'pic-flush', 'pic-xm', 'pic-repexit'):
@@ -1266,6 +1269,10 @@ def reuse_memory(name, i):
         return tables + [{'addr': f'0x{d + RL:x}', 'data': page.hex()}]
     if name in PROBE:
         return tables + [{'addr': f'0x{d + RL:x}', 'data': PB(d).hex()}]
+    if name == 'guard-fast-pic':
+        tramp = bytearray(0x1000)
+        tramp[:5] = JMP(RVT, RV3)
+        return tables + [{'addr': f'0x{d + 0x4000:x}', 'data': Y(1).hex()}, {'addr': f'0x{d + 0xe000:x}', 'data': tramp.hex()}]
     if name in PIC:
         page = bytearray(0x1000)
         page[:len(Y(1))] = Y(1)
@@ -1407,7 +1414,7 @@ CTX_HANDLERS = '.h7:\n    inc r14\n    xor eax, eax\n    mov [rsp], r13\n    ire
 # `jmp rbx`); EXIT (user) ends in the nop to CPL 0 and is followed by BACK (supervisor: `jmp r12`); S is a supervisor code page. A
 # CPL-3 call sets r12 = the return label, rbx = the target and r13 = EXIT's nop (the code ends `jmp r13`).
 STUB = dict(enter=0x9fff, user=0xa000, exit=0xbfff, back=0xc000, S=0xd000)
-STUB_PROGRAMS = ('page-user', 'page-user-invlpg', 'miss-ac', 'fa-ro', 'guard-local', 'guard-cr3', 'guard-invlpg', 'guard-flags', 'guard-hits', 'guard-kill', 'low-cr3', 'regions-guard', 'dual-smc')
+STUB_PROGRAMS = ('page-user', 'page-user-invlpg', 'miss-ac', 'fa-ro', 'guard-local', 'guard-cr3', 'guard-invlpg', 'guard-flags', 'guard-hits', 'guard-kill', 'guard-fast', 'guard-fast-unmapped', 'guard-fast-nx', 'guard-fast-pic', 'low-cr3', 'regions-guard', 'dual-smc')
 # Frame-keyed plan 8.2, guarded blocks (natemu only: CPL 3). GS (CPU i's page d + GS, mapped at its own address) holds CPL-3 code
 # that jumps straight to V + PY, a link from another page into an absolute user block: its guard stub. Table A maps V -> F1,
 # table B V -> F2 (each frame's code at PY: `mov eax, 0x11|0x12; jmp r13`, or for `guard-flags` RFLAGS' OF|SF|ZF|CF).
@@ -1421,7 +1428,8 @@ STUB_PROGRAMS = ('page-user', 'page-user-invlpg', 'miss-ac', 'fa-ro', 'guard-loc
 #   (a guard that always missed would cost one each).
 # - `guard-kill`: the guarded link live, F1's code rewritten (its block dies, the link into its stub is undone), then the cache
 #   flushed (every link undone): each later call runs the bytes now there.
-GUARD = ('guard-local', 'guard-cr3', 'guard-invlpg', 'guard-flags', 'guard-hits', 'guard-kill')
+GUARD = ('guard-local', 'guard-cr3', 'guard-invlpg', 'guard-flags', 'guard-hits', 'guard-kill', 'guard-fast')
+GUARD_FAST_ONLY = ('guard-fast', 'guard-fast-unmapped', 'guard-fast-nx', 'guard-fast-pic')
 LOW_CR3 = ('low-cr3',)
 GS, GS2, GS3 = 0x8000, 0xe000, 0xf000
 GUARD_FLAGS = b'\x9c\x58\x25\xc1\x08\x00\x00\x41\xff\xe5'   # pushfq; pop rax; and eax, 0x8c1; jmp r13
@@ -1431,7 +1439,7 @@ GUARD_FLAGS = b'\x9c\x58\x25\xc1\x08\x00\x00\x41\xff\xe5'   # pushfq; pop rax; a
 FAUC, FARW, FARO = 0xe000, 0xf000, 0x6000
 CHUNK_PAGE = ('page-cross', 'page-global', 'page-user', 'page-user-invlpg', 'page-mark', 'page-size-check', 'page-counts')
 CHUNK_MISS = ('miss-counts', 'miss-system', 'miss-step', 'miss-dr7', 'miss-ac', 'miss-event', 'miss-uc', 'miss-boundary',
-              'hold-io', 'hold-pending', 'hold-event', 'hold-lapic')
+              'miss-inplace', 'hold-io', 'hold-pending', 'hold-event', 'hold-lapic')
 # Hold cases (the fast-miss plan's hook cases; an io-test-hooks host and resident, 1 vCPU, default block size): the guest stores 1 at
 # SIG when its warm-up is done and spins on ACK; the driver (`--miss-hold`) arms the fast path's hold point, stores 1 at ACK, and at
 # the point (the evicted A's miss, the checks not yet made) acts: `io` publishes an I/O window request, `pending` rewrites A's byte
@@ -1543,6 +1551,21 @@ def chunk_bodies(k, i, n):
         'guard-hits': (f'    mov r14d, {k}\n    xor r8d, r8d\n.gl:\n' + c3('h0', d + GS) + '    add r8, rax\n    dec r14\n    jnz .gl\n'),
         'guard-kill': (c3('k0', d + GS) + save('r8') + c3('k1', d + GS) + save('r9') + f'    mov byte [{d + F1 + PY + 1:#x}], 0x13\n'
                        + c3('k2', d + GS) + save('r10') + flush_text(d) + c3('k3', d + GS) + save('r14')),
+        'miss-inplace': (adv_idt(d) + c('w0', A) + c('w1', B) + cr3('ta') + c('ip0', A) + save('r8')
+                         + f'    mov qword [{P.sys_leaf(i, 0, B):#x}], {(pg["FB"] & ~0xfff) | (P.LEAF & ~1):#x}\n'
+                         + inv(B) + c('ip1', B)
+                         + f'    mov qword [{P.sys_leaf(i, 0, B):#x}], {(pg["FB"] & ~0xfff) | P.LEAF:#x}\n'
+                         + '    mov r9, r14\n    mov r10, r15\n    jmp .end\n' + TO_R13 + '.end:\n'),
+        'guard-fast': (c3('gf0', d + GS) + save('r8') + cr3('ta') + c3('gf1', d + GS) + save('r9')
+                       + c3('gf2', d + GS) + save('r10') + cr3('tb') + c3('gf3', d + GS) + save('r14')
+                       + cr3('ta') + f'    mov byte [{d + F1 + PY + 1:#x}], 0x15\n'
+                       + c3('gf4', d + GS) + save('r15') + f'    mov byte [{d + F1 + PY + 1:#x}], 0x11\n'),
+        'guard-fast-unmapped': (c3('gu0', d + GS) + put(d + F1, P.LEAF & ~1) + inv(d) + c3('gu1', d + GS)),
+        'guard-fast-nx': ('    mov ecx, 0xc0000080\n    rdmsr\n    bts eax, 11\n    wrmsr\n'
+                          + c3('gn0', d + GS) + put(d + F1, P.LEAF | XD) + inv(d) + c3('gn1', d + GS)),
+        'guard-fast-pic': (c3('gp0', RV1) + c3('gp1', RVT) + '    mov r8, rax\n    mov r9, rbx\n'
+                           + cr3('ta') + c3('gp2', RVT) + '    mov r10, rax\n    mov rbp, rbx\n'
+                           + c3('gp3', RVT) + '    mov r14, rax\n    mov r15, rbx\n'),
         'low-cr3': (adv_idt(d) + c3('lc_pre', d + GS3)
                     + f'    mov ecx, 8\n.wu:\n    mov rax, {{ta:#x}}\n    mov cr3, rax\n    dec ecx\n    jnz .wu\n'
                     + '    rdtsc\n    shl rdx, 32\n    or rax, rdx\n    mov rcx, rax\n    add rcx, 420000000\n'
@@ -1685,7 +1708,7 @@ def chunk_memory(name, i, n):
         out += [mem(d + GS, P.asm(f'org {d + GS:#x}\njmp {d + PY:#x}'), capture=False),
                 mem(d + GS2, P.asm(f'org {d + GS2:#x}\njmp {d + PY:#x}'), capture=False),
                 code(d + F1 + PY, 0x11)]
-    if name in GUARD:
+    if name in GUARD or name in ('guard-fast-unmapped', 'guard-fast-nx'):
         jump = P.asm(f'org {d + GS:#x}\n' + ('cmp ecx, edx\n' if name == 'guard-flags' else '') + f'jmp {d + PY:#x}')
         out += [mem(d + GS, jump, capture=False)]
         out += ([mem(d + f + PY, GUARD_FLAGS, capture=False) for f in (F1, F2)] if name == 'guard-flags'
@@ -1693,6 +1716,8 @@ def chunk_memory(name, i, n):
         if name == 'guard-local':
             out += [mem(d + F1 + PZ, P.asm(f'org {d + PZ:#x}\njmp {d + PY:#x}'), capture=False),
                     code(d + F2 + PZ, 0x12)]
+    if name == 'miss-inplace':
+        out += [dict(P.zero(d + IDT, 0x1000), capture=False)]
     if name == 'alias-remap':
         out += [mem(d + F1, P.asm(f'org {d + GS:#x}\njmp {d + PY:#x}'), capture=False),
                 code(d + F1 + PY, 0x11), code(d + F2 + PY, 0x12)]
@@ -1776,6 +1801,11 @@ CHUNK_VALUES = {
     'guard-flags': {'r8': {0x81}, 'r9': {0x81}, 'r10': {0x81}, 'r14': {0x40}, 'r15': {0x800}},
     'guard-hits': lambda i, k: {'r8': {0x11 * k}},
     'guard-kill': {'r8': {0x11}, 'r9': {0x11}, 'r10': {0x13}, 'r14': {0x13}},
+    'miss-inplace': lambda i, k: {'r8': {1}, 'r9': {0x10}, 'r10': {l1_pages(i)['B']}},
+    'guard-fast': {'r8': {0x11}, 'r9': {0x11}, 'r10': {0x11}, 'r14': {0x12}, 'r15': {0x15}},
+    'guard-fast-unmapped': {},
+    'guard-fast-nx': {},
+    'guard-fast-pic': {'r8': {RV3}, 'r9': {1}, 'r10': {RV3}, 'rbp': {1}, 'r14': {RV3}, 'r15': {1}, 'rsi': {RV3 + YN}},
     'low-cr3': {'r8': {0x22}, 'r9': {0x22}, 'r10': {0x24}, 'rbp': {0x11}, 'r14': {0x24}, 'r15': {0x35}, 'rsi': {0x21}, 'rdi': {0x46}},
     'page-mark': {'r8': {1}, 'r9': {0x11}, 'r10': {0x41}},
     'page-size-check': {'r8': {1}, 'r9': {0x11}},
@@ -1806,8 +1836,8 @@ PAGE_ON_COUNTS = {'page-share': {'hits': 2}, 'page-global': {'hits': 1}, 'page-l
 # Further runs under another mode: (program, mode, disagreements, whether it is an adversarial program).
 PAGE_MODE_RUNS = (('local-gpa', 'check', 1), ('pf-fetch', 'check', 1), ('self-invlpg', 'check', 1), ('self-pge', 'check', 3), ('mixed-g1', 'check', 1))
 # The fast miss path's counts (k1.fast_miss) in a default run: taken at least; declined by reason at least; taken exactly none.
-FAST_TAKEN = {'miss-counts': 1, 'miss-pic': 2, 'miss-ac': 1}
-FAST_DECLINED = {'hold-io': ('io', 1), 'hold-pending': ('pending', 1), 'hold-event': ('event', 1), 'hold-lapic': ('lapic', 1), 'miss-uc': ('uncached', 1), 'miss-event': ('event', 1), 'miss-system': ('system', 1), 'miss-step': ('debug', 1), 'miss-dr7': ('debug', 1)}
+FAST_TAKEN = {'miss-counts': 1, 'miss-pic': 2, 'miss-ac': 1, 'miss-inplace': 1}
+FAST_DECLINED = {'hold-io': ('io', 1), 'hold-pending': ('pending', 1), 'hold-event': ('event', 1), 'hold-lapic': ('lapic', 1), 'miss-uc': ('uncached', 1), 'miss-event': ('event', 1), 'miss-system': ('system', 1), 'miss-step': ('debug', 1), 'miss-dr7': ('debug', 1), 'miss-inplace': ('unknown', 1)}
 # Stats a program must show at least (default block size).
 STAT_LEAST = {}
 # `page-mark`'s placements from the record mark the frame again: each mark removes this vCPU's writable shadow of it, by a full
@@ -1820,9 +1850,9 @@ STAT_EXACT = {'fa-read-code-r': {'invalidations': 0, 'steps': 0}, 'fa-rw': {'upg
 UC_STEPS = {'miss-uc': 3, 'fa-wt': 1}   # k1.uncached.steps: the two stepped `jmp [rax]` and the ordinary block's access after them
 FAST_NONE = ('miss-step', 'miss-dr7', 'miss-system')
 # A run that ends in a fault the program provokes: the stop and the vector.
-EXPECT_FAULT = {'page-user': 14, 'miss-ac': 17, 'fa-ro': 14}
+EXPECT_FAULT = {'page-user': 14, 'miss-ac': 17, 'fa-ro': 14, 'guard-fast-unmapped': 14, 'guard-fast-nx': 14}
 # ... and, where the program says, the faulting address (fault[1], an offset from the CPU's d) and the error code (fault[2]).
-EXPECT_FAULT_AT = {'fa-ro': (FARO, 7)}
+EXPECT_FAULT_AT = {'fa-ro': (FARO, 7), 'guard-fast-unmapped': (PY, 0x14), 'guard-fast-nx': (PY, 0x15)}
 # Natemu-only programs: (register, allowed values) per CPU; a function of the CPU for `walk`. In `global` the architecture
 # allows either frame for r9 and r10 (a kept global entry, or a miss); natemu keeps the block found global (K1), so 1.
 EITHER = {
@@ -1907,6 +1937,7 @@ def program(name, n, k):
             P.zero(d, 0x1000), {'addr': f'0x{d + F1:x}', 'data': CODE(1).hex()}, {'addr': f'0x{d + F2:x}', 'data': CODE(2).hex()},
             {'addr': f'0x{d + 0x3ffe:x}', 'data': 'b800'}, dict(P.zero(d + P.SAVE, 8), capture=False)] + (extra + links_memory(name, i, n) + (reuse_memory(name, i) if name in REUSE or name in POOL or name in ('l1-pic', 'miss-pic', 'indirect-sites', 'probe-share', 'store-pic', 'pic-abs-alias', 'pic-global-nonpoison', 'dual-smc') else [])
             + (regions_memory(i) if name == 'regions' else []) + (regions_guard_memory(i) if name == 'regions-guard' else []) + (l1_memory(name, i) if name in L1_ALL or name in CHUNK_MISS else []) + chunk_memory(name, i, n)
+            + (reuse_memory(name, i) if name == 'guard-fast-pic' else [])
             + (page_memory(name, i) if name in PAGE_PROGRAMS else []))
     return out
 
@@ -2889,7 +2920,7 @@ def main():
             # (The pool's programs also without the reuse check: production's, where a pool copy is not asked of the host.)
             # (Frame-keyed plan 8.2: the guard programs too: guarded blocks are placed only without the reuse check.)
             variants = (
-                [([], False), ([1], False)] if name == 'store-pic'
+                [([], False), ([1], False)] if name == 'store-pic' or name in GUARD_FAST_ONLY
                 else [([], False)] if name in STUB_R3_PROGRAMS
                 else [([], True), ([1], True)] + ([([], False), ([1], False)] if name in POOL or name in GUARD or name in LOW_CR3 else [])
             )
@@ -2917,7 +2948,7 @@ def main():
                         problems.append(f"cpu{v} pic instances {c['stats']['k1']['pic'][26]}, want at least 1")
                 # Guarded blocks run via CHECKED + DL1 -> guard_entry() (expected to fail until U3: guard A replaces the
                 # checked form these counters describe).
-                for v, c in enumerate(out['cpus'] if out and name in GUARD and not check and not pic_test(a) else []):
+                for v, c in enumerate(out['cpus'] if out and (name in GUARD or name == 'guard-fast-pic') and not check and not pic_test(a) else []):
                     k1 = c['stats']['k1']
                     f = k1.get('fkeys', {})
                     if k1['store'][0] < 1:
@@ -2933,6 +2964,16 @@ def main():
                     gm = f.get('guard_misses', 0)
                     if name in ('guard-cr3', 'guard-local') and gm < 2 or name == 'guard-hits' and gm > 4:
                         problems.append(f'cpu{v} guard misses {gm}')
+                    if name == 'guard-fast':
+                        fm_taken = k1.get('fast_miss', {}).get('taken', 0)
+                        dead = k1.get('unified', {}).get('guard_miss_dead', 0)
+                        if gm < 3 or fm_taken < 2 or dead < 1:
+                            problems.append(f'cpu{v} guard-fast gm={gm} fast_taken={fm_taken} dead={dead}')
+                    if name == 'guard-fast-pic':
+                        fm_taken = k1.get('fast_miss', {}).get('taken', 0)
+                        gpic = k1.get('unified', {}).get('guard_misses_pic', 0)
+                        if gm < 1 or fm_taken < 1 or gpic < 1:
+                            problems.append(f'cpu{v} guard-fast-pic gm={gm} fast_taken={fm_taken} gpic={gpic}')
                     if name == 'guard-local':
                         d0 = P.SYS_D(v)
                         ev = k1.get('region_evidence') or {}

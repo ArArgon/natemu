@@ -1106,14 +1106,140 @@ def smc_user_upper(n, mutate):
     return [dict(tag='user-upper', bodies=bodies, memory=mem, judge=judge_of(checks), counters=[])]
 
 
+def roots_page_record(v, n):
+    """(memory, [(r4, r1)], h1, cf, cf_alt, al1, al2) inside TBM(v) for PCID `page_record` retention & invalidation."""
+    base = TBM(v)
+    pg = lambda k: base + 0x1000 * k
+    h3, h2, h1 = pg(4 * n), pg(4 * n + 1), pg(4 * n + 2)
+    cf = [pg(4 * n + 3 + k) for k in range(12)]
+    ef = [pg(4 * n + 15), pg(4 * n + 16)]
+    cf_alt = pg(4 * n + 17)
+    assert 4 * n + 18 <= 64
+    al1 = P.l1_alias(G + 0x40, HIGH + 0xb000)
+    al2 = P.l1_alias(G + 0x40, HIGH + 0x13000)
+    mem = [
+        (h3, qwords({0: h2 | NONLEAF})),
+        (h2, qwords({0: h1 | NONLEAF})),
+        (h1, qwords({3: cf[10] | 0x63 | GLOBAL, 11: ef[0] | 0x63, 19: ef[1] | 0x63})),
+    ]
+    for k, f in enumerate([*cf, cf_alt]):
+        img = bytearray(0x200)
+        stub = b'\xb8' + VAL(v, k).to_bytes(4, 'little') + b'\xc3'
+        for off in range(0, 0x200, 0x40):
+            img[off:off + len(stub)] = stub
+        mem.append((f, bytes(img)))
+    for f, al in ((ef[0], al1), (ef[1], al2)):
+        img = bytearray(0x200)
+        off = al & 0xfff
+        assert off + 6 <= len(img)
+        img[off:off + 6] = b'\xb8\x01\x00\x00\x00\xc3'
+        mem.append((f, bytes(img)))
+    roots_out = []
+    for i in range(n):
+        r4, r3, r2, r1 = (pg(4 * i + k) for k in range(4))
+        mem += [
+            (r4, qwords({0: LOW_PDPT | NONLEAF, 1: r3 | NONLEAF, 511: h3 | NONLEAF})),
+            (r3, qwords({0: r2 | NONLEAF})),
+            (r2, qwords({0: r1 | NONLEAF})),
+            (r1, qwords({1: cf[i] | LEAF})),
+        ]
+        roots_out.append((r4, r1))
+    return mem, roots_out, h1, cf, cf_alt, al1, al2
+
+
+def page_record_case(n, variant, mutate):
+    """Per-slot `page_record` retention across NOFLUSH switches and strict invalidation on INVLPG, INVPCID, PCID
+    reuse/eviction, and #PF."""
+    N, R = 10, 12
+    mem, bodies, checks = [], [], []
+    for v in range(n):
+        m, sp, h1, cf, cf_alt, al1, al2 = roots_page_record(v, N)
+        items = [desc(v, k, pcid, a) for k, (pcid, a) in enumerate([(1, 0), (1, G)])]
+        m += [x for x, _ in items]
+        d1_all, d1_g = (at for _, at in items)
+        mem += m
+        c = Checks(v, mutate)
+        call_at = lambda addr: mov('rdx', addr) + '    call rdx\n'
+        r4_0, r1_0 = sp[0]
+        r4_1, _ = sp[1]
+        l = U.lab('pr')
+        text = (
+            set_cr3(r4_0 | 1)
+            + call_at(V + 0x00)
+            + f'    mov r12d, {R}\n{l}:\n'
+            + set_cr3(r4_1 | 2 | NOFLUSH)
+            + c.value(call_at(V + 0x00) + '    mov eax, eax\n', [VAL(v, 1)], 'PCID 2 isolated on NOFLUSH')
+            + set_cr3(r4_0 | 1 | NOFLUSH)
+            + c.value(call_at(V + 0x00) + '    mov eax, eax\n', [VAL(v, 0)], 'PCID 1 page_record retained on NOFLUSH')
+            + f'    dec r12d\n    jnz {l}\n'
+        )
+        # INVLPG on retained PCID page_record.
+        text += (
+            c.value(call_at(V + 0x40) + '    mov eax, eax\n', [VAL(v, 0)], 'warm V+0x40 in PCID 1')
+            + set_cr3(r4_1 | 2 | NOFLUSH)
+            + set_cr3(r4_0 | 1 | NOFLUSH)
+            + pte(r1_0, 1, cf_alt | LEAF)
+            + mov('rax', V) + '    invlpg [rax]\n'
+            + c.value(call_at(V + 0x40) + '    mov eax, eax\n', [VAL(v, 12)], 'INVLPG clears retained PCID 1 page_record')
+            + pte(r1_0, 1, cf[0] | LEAF)
+            + mov('rax', V) + '    invlpg [rax]\n'
+        )
+        # INVPCID type 1 (non-current PCID) and type 0 (non-current PCID clearing GLOBAL_SLOT for G).
+        text += (
+            c.value(call_at(V + 0x80) + '    mov eax, eax\n', [VAL(v, 0)], 'warm V+0x80 in PCID 1')
+            + c.value(call_at(G + 0x40) + '    mov eax, eax\n', [VAL(v, 10)], 'warm global G+0x40')
+            + call_at(al1) + call_at(al2)
+            + set_cr3(r4_1 | 2 | NOFLUSH)
+            + pte(r1_0, 1, cf_alt | LEAF)
+            + invpcid(1, d1_all)
+            + pte(h1, 3, cf[11] | 0x63 | GLOBAL)
+            + invpcid(0, d1_g)
+            + c.value(call_at(G + 0x40) + '    mov eax, eax\n', [VAL(v, 11)], 'INVPCID type 0 clears global page_record')
+            + set_cr3(r4_0 | 1 | NOFLUSH)
+            + c.value(call_at(V + 0x80) + '    mov eax, eax\n', [VAL(v, 12)], 'INVPCID type 1 drops waiting PCID 1 page_record')
+            + pte(h1, 3, cf[10] | 0x63 | GLOBAL) + mov('rax', G) + '    invlpg [rax]\n'
+            + pte(r1_0, 1, cf[0] | LEAF) + mov('rax', V) + '    invlpg [rax]\n'
+        )
+        # PCID reuse / eviction across 10 PCIDs > K=8 slots.
+        text += c.value(call_at(V + 0xc0) + '    mov eax, eax\n', [VAL(v, 0)], 'warm V+0xc0 in PCID 1 before eviction')
+        for idx in range(1, N):
+            r4_i, _ = sp[idx]
+            text += (
+                set_cr3(r4_i | (idx + 1) | NOFLUSH)
+                + c.value(call_at(V + 0xc0) + '    mov eax, eax\n', [VAL(v, idx)], f'PCID {idx + 1} reuse starts clean')
+            )
+        # #PF invalidation on retained PCID page_record.
+        text += (
+            set_cr3(r4_0 | 1 | NOFLUSH)
+            + c.value(call_at(V + 0x100) + '    mov eax, eax\n', [VAL(v, 0)], 'warm V+0x100 in PCID 1 before #PF')
+            + set_cr3(r4_1 | 2 | NOFLUSH)
+            + set_cr3(r4_0 | 1 | NOFLUSH)
+            + pte(r1_0, 1, cf_alt | (LEAF & ~1))
+            + c.fault(read(V - 0x100), 14, '#PF on retained V clears page_record', error=0, cr2=V)
+            + pte(r1_0, 1, cf_alt | LEAF)
+            + c.value(call_at(V + 0x100) + '    mov eax, eax\n', [VAL(v, 12)], 'after #PF without INVLPG runs new frame')
+        )
+        c.count += 2 * (R - 1)
+        checks.append(c)
+        bodies.append(program(v, r4_0, cr4_or(PCIDE | PGE) + text))
+    counters = [
+        ('k1', 'page.hits', '>=', R * n),
+        ('k1', 'fast_miss.taken', '>=', R * n),
+        ('k1', 'pcid.switch.evicted', '>=', 2 * n),
+    ]
+    return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters)]
+
+
 CASES = {'pcid-arch': ('base', 'user', 'interp-pg', 'interp-cr3', 'interp-nolma'), 'pcid-flush': ('base', 'user'),
          'pcid-invpcid': ('base',), 'pcid-pcide': ('base',), 'pcid-controls': ('base',),
          'pcid-recycle': ('base', 'pool'), 'pcid-root-swap': ('base',), 'pcid-global': ('high', 'low', 'pf'),
          'pcid-nonglobal-kept': ('base', 'reset'), 'pcid-smc': ('base', 'peer', 'kept', 'user-upper'),
-         'pcid-smp': ('shared', 'swap'), 'pcid-compat': ('base',), 'pcid-kill': ('base', 'global', 'global-capacity', 'arena'), 'pcid-capacity': ('cross',)}
+         'pcid-smp': ('shared', 'swap'), 'pcid-compat': ('base',), 'pcid-kill': ('base', 'global', 'global-capacity', 'arena'),
+         'pcid-capacity': ('cross',), 'pcid-page-record': ('base',)}
 BUILD = {'pcid-arch': arch, 'pcid-flush': flush, 'pcid-invpcid': invpcid_case, 'pcid-pcide': pcide, 'pcid-controls': controls,
          'pcid-recycle': recycle, 'pcid-root-swap': root_swap, 'pcid-global': global_pages, 'pcid-nonglobal-kept': nonglobal_kept,
-         'pcid-smc': smc, 'pcid-smp': smp_case, 'pcid-compat': compat, 'pcid-kill': kill, 'pcid-capacity': capacity}
+         'pcid-smc': smc, 'pcid-smp': smp_case, 'pcid-compat': compat, 'pcid-kill': kill, 'pcid-capacity': capacity,
+         'pcid-page-record': page_record_case}
 
 
 def run_one(a, case, n, block, r):
@@ -1147,6 +1273,11 @@ def run_one(a, case, n, block, r):
         counters = U.counter_checks(out, r['counters'], block)
         if a.strict_counters:
             problems += [f'counter {k}: {v}' for k, v in counters.items() if v.startswith('fail')]
+            if case == 'pcid-page-record' and not problems:
+                for v, c in enumerate(cpus):
+                    unk = c['stats']['k1'].get('fast_miss', {}).get('declined', {}).get('unknown', 0)
+                    if unk != 0:
+                        problems.append(f'cpu{v} fast_miss.declined.unknown={unk}, want 0')
     print(f"{name}: {'ok' if not problems else problems} counters {counters}", flush=True)
     return {'name': name, 'problems': problems, 'counters': counters, 'oracle': oracle}
 

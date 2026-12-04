@@ -1358,7 +1358,7 @@ unsafe fn sys_commit(
     } else {
         match lookup_with_walks(s, s.cpu.rip, context, &mut walks, true) {
             Some(hit) => Some(hit),
-            None => shared_fast(s, s.cpu.rip, context, None, Some(&mut walks), &mut false),
+            None => shared_fast(s, s.cpu.rip, context, None, Some(&mut walks), None, &mut false),
         }
     };
     crate::perf::leave(p);
@@ -1420,31 +1420,25 @@ unsafe fn sys_commit(
 /// records, the L1 code through its write alias, the page record): no guest memory, no `hvc`, no walk.
 ///
 /// In place like `sys_fast`: `s` is the record itself, no `State` copy on this frame (the nested-entry stack bound).
-#[inline(never)]
-unsafe fn miss_fast(frame: &NativeFrame) {
-    // SAFETY: the record is this vCPU's (EL1-only); see [`sys_fast`].
-    let s = unsafe { &mut *record() };
-    #[cfg(feature = "io-test-hooks")]
-    crate::io_test::point(s.vcpu as usize, natemu_abi::execution::cache::io_test::MISS_FAST_CHECK);
-    if cache::control().miss_fast_off != 0 {
-        return;
-    }
+/// Shared boundary/debug/interrupt/mode refusal check for [`miss_fast`] and [`guard_miss_fast`].
+#[inline(always)]
+fn fast_boundary_check(s: &mut State) -> Option<usize> {
     if s.debug != 0 || s.cpu.rflags & RFLAGS_TF != 0 || s.cpu.dr[5] & DR7_ENABLES != 0 {
-        return decline_fast(fast_decline::DEBUG);
+        return Some(fast_decline::DEBUG);
     }
     // (The step block's computed exit comes here on purpose, X2: after a stepped instruction `plain_step` or `debug::STEP` is
     // set, and an event a shadow held is seen by the event check: the contract is kept by these checks together.)
     if s.cpu.mov_ss | s.sti_shadow | s.mid_string | s.plain_step | s.stop_wanted != 0 {
-        return decline_fast(fast_decline::BOUNDARY);
+        return Some(fast_decline::BOUNDARY);
     }
     if cache::pending_or_barrier(s.vcpus as usize) {
-        return decline_fast(fast_decline::PENDING);
+        return Some(fast_decline::PENDING);
     }
     if io_pending(s) {
-        return decline_fast(fast_decline::IO);
+        return Some(fast_decline::IO);
     }
     if lapic::due() {
-        return decline_fast(fast_decline::LAPIC);
+        return Some(fast_decline::LAPIC);
     }
     // The live IF at CPL 0 is the frame page's byte (what `bank` reads); `events::none` reads the record's, stale since the last
     // full entry (and rewritten by the next bank).
@@ -1454,14 +1448,44 @@ unsafe fn miss_fast(frame: &NativeFrame) {
         s.cpu.rflags = s.cpu.rflags & !RFLAGS_IF | if live { RFLAGS_IF } else { 0 };
     }
     if !events::none(s) {
-        return decline_fast(fast_decline::EVENT);
+        return Some(fast_decline::EVENT);
     }
     if cache::control().uncached_count | cache::control().uncached_fence != 0 {
-        return decline_fast(fast_decline::UNCACHED);
+        return Some(fast_decline::UNCACHED);
     }
     // The tests' and studies' builds count (or perturb) every miss by what it needs: they take the full path.
     if cache::control().pic_test != 0 || cfg!(any(feature = "pic-count", feature = "dispatch-study")) {
-        return decline_fast(fast_decline::STUDY);
+        return Some(fast_decline::STUDY);
+    }
+    None
+}
+/// Common architectural/counter updates immediately before `resume_exception` in [`miss_fast`] and [`guard_miss_fast`].
+#[inline(always)]
+fn prepare_fast_enter(s: &mut State, page_hits: u64, l2_hit: bool) {
+    s.cpu.rflags &= !RFLAGS_RF;
+    let c = cache::control();
+    c.rf_entry_pc = 0;
+    c.page_hits += page_hits;
+    c.fast_taken += 1;
+    s.shadow_entry = 0;
+    s.blocks += 1;
+    if l2_hit {
+        s.l2_hits += 1;
+    }
+    select_guest_space(s);
+    crate::perf::enter(crate::perf::GUEST);
+}
+#[inline(never)]
+unsafe fn miss_fast(frame: &NativeFrame) {
+    // SAFETY: the record is this vCPU's (EL1-only); see [`sys_fast`].
+    let s = unsafe { &mut *record() };
+    #[cfg(feature = "io-test-hooks")]
+    crate::io_test::point(s.vcpu as usize, natemu_abi::execution::cache::io_test::MISS_FAST_CHECK);
+    if cache::control().miss_fast_off != 0 {
+        return;
+    }
+    if let Some(reason) = fast_boundary_check(s) {
+        return decline_fast(reason);
     }
     // The target (generated code changes none of the code context's inputs, as `sys_fast`'s contract states).
     let rip = frame.x[0];
@@ -1487,22 +1511,36 @@ unsafe fn miss_fast(frame: &NativeFrame) {
             return decline_fast(fast_decline::SYSTEM);
         }
     }
+    if !natemu_abi::execution::canonical(rip) || (cache::bits32(context) && rip >> 32 != 0) {
+        return decline_fast(fast_decline::NO_BLOCK);
+    }
     let (remapped, mut unknown) = (cache::control().remapped, false);
     let p = crate::perf::enter(crate::perf::LOOKUP);
-    let Some((gpa0, flags0)) = page_record::answer(s, rip & !4095) else {
+    let Some(((gpa0, flags0), hit0)) = page_record::answer_or_walk(s, rip & !4095) else {
         crate::perf::leave(p);
         return decline_fast(fast_decline::UNKNOWN);
     };
     let va1 = (rip & !4095).wrapping_add(4096);
+    let va1_ok = natemu_abi::execution::canonical(va1) && !(cache::bits32(context) && va1 >> 32 != 0);
+    let mut second: Option<(u64, u32, bool)> = None;
     let lookup_res = cache::lookup(rip, context, gpa0, false, &mut |snap| {
         // (U6: `execute_match` has just found the candidate's generations live; no second read here.)
         let f1 = if snap.paddr2 == u64::MAX {
             cache::WALK_GLOBAL
+        } else if let Some((g1, f1, _)) = second {
+            if g1 != snap.paddr2 {
+                return cache::Mapped::No;
+            }
+            f1
+        } else if !va1_ok {
+            unknown = true;
+            return cache::Mapped::Unknown;
         } else {
-            let Some((g1, f1)) = page_record::answer(s, va1) else {
+            let Some(((g1, f1), h1)) = page_record::answer_or_walk(s, va1) else {
                 unknown = true;
                 return cache::Mapped::Unknown;
             };
+            second = Some((g1, f1, h1));
             if g1 != snap.paddr2 {
                 return cache::Mapped::No;
             }
@@ -1510,16 +1548,35 @@ unsafe fn miss_fast(frame: &NativeFrame) {
         };
         cache::Mapped::Yes(leaves(s, [flags0, f1]))
     });
+    let mut used_hits = u64::from(hit0);
     let found = match lookup_res {
         Err(cache::LookupBail) => {
             unknown = true;
             None
         }
         Ok(Some((b, walked))) => {
-            cache::control().page_hits += 1 + u64::from(b.source_gpa[1] != u64::MAX);
+            if b.source_gpa[1] != u64::MAX && second.is_some_and(|s2| s2.2) {
+                used_hits += 1;
+            }
             Some((b, walked))
         }
-        Ok(None) => shared_fast(s, rip, context, Some((gpa0, flags0)), None, &mut unknown),
+        Ok(None) => {
+            let res = shared_fast(
+                s,
+                rip,
+                context,
+                Some((gpa0, flags0)),
+                None,
+                Some(&mut second),
+                &mut unknown,
+            );
+            if let Some((b, _)) = res {
+                if b.source_gpa[1] != u64::MAX && second.is_some_and(|s2| s2.2) {
+                    used_hits += 1;
+                }
+            }
+            res
+        }
     };
     crate::perf::leave(p);
     let Some((target, target_walked)) = found else {
@@ -1528,6 +1585,7 @@ unsafe fn miss_fast(frame: &NativeFrame) {
         return decline_fast(if unknown { fast_decline::UNKNOWN } else { fast_decline::NO_BLOCK });
     };
     if target.flags & cache::SYSTEM != 0 {
+        cache::control().page_hits += used_hits;
         // M2 task 4: a kept IRET (U7: any of [`sys_fast_kind`]) runs from here in one pass ([`sys_commit`]); it returns
         // only having declined.
         let i = cache::system_of(target);
@@ -1543,11 +1601,13 @@ unsafe fn miss_fast(frame: &NativeFrame) {
         return decline_fast(fast_decline::SYSTEM);
     }
     if target.flags & cache::STEP != 0 {
+        cache::control().page_hits += used_hits;
         return decline_fast(fast_decline::STEP);
     }
     let target_id = cache::id_of(target);
     // (U2: a peer's block of frames this vCPU has not marked is entered the full way.)
     if admit(s, target_id, rip, s.generation, false) != cache::Admit::Yes {
+        cache::control().page_hits += used_hits;
         cache::control().remapped = remapped;
         return decline_fast(fast_decline::NO_BLOCK);
     }
@@ -1558,15 +1618,136 @@ unsafe fn miss_fast(frame: &NativeFrame) {
     } else {
         cache::block_full_entry(cache::code_of(target))
     };
-    s.cpu.rflags &= !RFLAGS_RF;
-    cache::control().rf_entry_pc = 0;
-    s.shadow_entry = 0;
-    s.blocks += 1;
-    s.l2_hits += 1;
-    cache::control().fast_taken += 1;
     cache::fill_l1(rip, target_id, target_walked);
-    select_guest_space(s);
-    crate::perf::enter(crate::perf::GUEST);
+    prepare_fast_enter(s, used_hits, true);
+    unsafe {
+        resume_exception(
+            frame,
+            target_entry,
+            BLOCK_SPSR | frame.nzcv,
+            alignment_check(&s.cpu),
+        )
+    }
+}
+/// Fast path for `svc::MISS` from a guard stub (`head == guard_miss`): validates `b` directly from `frame.x[1]`, checks
+/// its RIP/context/fences and guest-physical mappings via `page_record` (or in-place `fetch_walk`), admits `b` without
+/// touching L2 or L1, fills CTLB/GTLB directly, and resumes straight into `b`'s body. Returns `false` when a non-block
+/// refusal or fault already settled the fast decline (`missed` runs without retrying `miss_fast`); returns `true` when
+/// `b` did not match, was stale/unmarked, or its GPA remapped (`miss_fast` may still find the active block).
+#[inline(never)]
+unsafe fn guard_miss_fast(
+    frame: &NativeFrame,
+    b: &'static Block,
+) -> bool {
+    let s = unsafe { &mut *record() };
+    if cache::control().miss_fast_off != 0 {
+        return false;
+    }
+    if let Some(reason) = fast_boundary_check(s) {
+        decline_fast(reason);
+        return false;
+    }
+    if !cache::guards_on() {
+        return true;
+    }
+    let rip = frame.x[0];
+    let context = s.cpu.code_context();
+    if !natemu_abi::execution::canonical(rip) || (cache::bits32(context) && rip >> 32 != 0) {
+        decline_fast(fast_decline::NO_BLOCK);
+        return false;
+    }
+    let pic = b.flags & cache::PIC != 0;
+    let want_flags = cache::GUARDED | if pic { cache::PIC | cache::TRANSLATION } else { 0 };
+    if b.flags
+        & (cache::GUARDED
+            | cache::DEAD
+            | cache::TAIL_FLAG
+            | cache::SYSTEM
+            | cache::STEP
+            | cache::INSTANCE
+            | cache::PIC
+            | cache::TRANSLATION)
+        != want_flags
+        || b.context != context
+        || frame.x[1] != cache::block_guard_entry(b) + b.guard_miss_adr()
+        || (!pic && b.rip != rip)
+        || (pic && ((b.rip ^ rip) & ((1 << 63) | 0xfff) != 0 || cache::control().pic_test != 0))
+    {
+        return true;
+    }
+    if pic {
+        let reuse = cache::control().reuse;
+        let reuse_ok = reuse == natemu_abi::execution::cache::REUSE_ON
+            || (reuse == natemu_abi::execution::cache::REUSE_CHECK && cache::entry_checked(b, rip));
+        let page_fenced = |f| natemu_abi::execution::reuse_fenced(rip & !4095, true, f);
+        if !reuse_ok
+            || !cache::shares(context)
+            || cache::control().reuse_fences.iter().any(|&f| page_fenced(f))
+            || page_fenced([s.stop_at, s.stop_at.wrapping_add(1)])
+        {
+            return true;
+        }
+    }
+    let p = crate::perf::enter(crate::perf::LOOKUP);
+    if !cache::spec_admits(b.spec, b.rip) {
+        crate::perf::leave(p);
+        return true;
+    }
+    let missed_gen = s.generation;
+    let Some(((gpa0, flags0), hit0)) = page_record::answer_or_walk(s, rip & !4095) else {
+        crate::perf::leave(p);
+        decline_fast(fast_decline::UNKNOWN);
+        return false;
+    };
+    if gpa0 != b.source_gpa[0] {
+        crate::perf::leave(p);
+        return true;
+    }
+    let (flags1, hit1, gpa1) = if b.source_gpa[1] != u64::MAX {
+        let va1 = (rip & !4095).wrapping_add(4096);
+        if !natemu_abi::execution::canonical(va1) || (cache::bits32(context) && va1 >> 32 != 0) {
+            crate::perf::leave(p);
+            decline_fast(fast_decline::UNKNOWN);
+            return false;
+        }
+        let Some(((g1, f1), h1)) = page_record::answer_or_walk(s, va1) else {
+            crate::perf::leave(p);
+            decline_fast(fast_decline::UNKNOWN);
+            return false;
+        };
+        if g1 != b.source_gpa[1] {
+            crate::perf::leave(p);
+            return true;
+        }
+        (f1, h1, Some(g1))
+    } else {
+        (cache::WALK_GLOBAL, false, None)
+    };
+    let w = leaves(s, [flags0, flags1]);
+    if pic
+        && (cache::entered_moved(rip, gpa0, gpa1, w & cache::WALK_GLOBAL != 0, false)
+            || !crate::cache_s1::shared_at_ok(b, rip, w))
+    {
+        crate::perf::leave(p);
+        return true;
+    }
+    let target_id = cache::id_of(b);
+    if admit(s, target_id, rip, missed_gen, false) != cache::Admit::Yes {
+        crate::perf::leave(p);
+        return true;
+    }
+    if pic && cache::shared_at(b, rip, w).is_err() {
+        crate::perf::leave(p);
+        return true;
+    }
+    crate::perf::leave(p);
+    let target_entry = if pic {
+        cache::block_full_entry(b)
+    } else {
+        cache::block_entry(b)
+    };
+    cache::ctlb_fill(b, rip, w);
+    prepare_fast_enter(s, u64::from(hit0) + u64::from(hit1), false);
     unsafe {
         resume_exception(
             frame,
@@ -1582,6 +1763,7 @@ fn shared_fast(
     context: u64,
     pre_first: Option<(u64, u32)>,
     mut walks: Option<&mut WalkCache>,
+    mut pre_second: Option<&mut Option<(u64, u32, bool)>>,
     unknown: &mut bool,
 ) -> Option<(&'static Block, u32)> {
     let (reuse, reuse_fences) = {
@@ -1600,7 +1782,6 @@ fn shared_fast(
     {
         return None;
     }
-    let walk = walks.is_some();
     let (page, first) = match pre_first {
         Some(pair) => pair,
         None => match walks.as_deref_mut() {
@@ -1608,8 +1789,8 @@ fn shared_fast(
                 Ok(pair) => pair,
                 Err(_) => return None,
             },
-            None => match page_record::answer(s, rip) {
-                Some(pair) => pair,
+            None => match page_record::answer_or_walk(s, rip) {
+                Some((pair, _)) => pair,
                 None => {
                     *unknown = true;
                     return None;
@@ -1621,8 +1802,9 @@ fn shared_fast(
         *unknown = true;
         return None;
     }
-    let mut cached_second: Option<(u64, u32)> = None;
-    let t = cache::template(rip, page, context, |va| {
+    let mut local_second: Option<(u64, u32, bool)> = pre_second.as_deref().and_then(|o| *o);
+    let mut cached_second: Option<(u64, u32)> = local_second.map(|(g, f, _)| (g, f));
+    let mut resolve_second = |va: u64, walks: &mut Option<&mut WalkCache>, unknown: &mut bool| -> cache::MappedPage {
         if let Some(pair) = cached_second {
             return cache::MappedPage::Ok(pair.0, pair.1);
         }
@@ -1634,32 +1816,45 @@ fn shared_fast(
                 }
                 Err(_) => cache::MappedPage::No,
             },
-            None => match page_record::answer(s, va) {
-                Some(pair) => {
-                    cached_second = Some(pair);
-                    cache::MappedPage::Ok(pair.0, pair.1)
-                }
-                None => {
+            None => {
+                if !natemu_abi::execution::canonical(va) || (cache::bits32(context) && va >> 32 != 0) {
                     *unknown = true;
-                    cache::MappedPage::Unknown
+                    return cache::MappedPage::Unknown;
                 }
-            },
+                match page_record::answer_or_walk(s, va) {
+                    Some(((g, f), hit)) => {
+                        cached_second = Some((g, f));
+                        local_second = Some((g, f, hit));
+                        cache::MappedPage::Ok(g, f)
+                    }
+                    None => {
+                        *unknown = true;
+                        cache::MappedPage::Unknown
+                    }
+                }
+            }
         }
-    })
-    .0
-    .filter(|t| t.flags & cache::TRANSLATION != 0)?;
+    };
+    let t = cache::template(rip, page, context, |va| resolve_second(va, &mut walks, unknown))
+        .0
+        .filter(|t| t.flags & cache::TRANSLATION != 0);
+    let Some(t) = t else {
+        if let Some(slot) = pre_second.as_deref_mut() {
+            *slot = local_second;
+        }
+        return None;
+    };
     let crosses = (rip & 4095) + u64::from(t.guest_bytes) > 4096;
     let second = if crosses {
-        let Some((next, flags)) = cached_second.or_else(|| match walks.as_deref_mut() {
-            Some(w) => w.get_second(s, (rip & !4095).wrapping_add(4096), natemu_abi::page_study::REVAL).ok(),
-            None => {
-                let ans = page_record::answer(s, (rip & !4095).wrapping_add(4096));
-                if ans.is_none() {
-                    *unknown = true;
-                }
-                ans
-            }
-        }) else {
+        let va1 = (rip & !4095).wrapping_add(4096);
+        let mapped = match resolve_second(va1, &mut walks, unknown) {
+            cache::MappedPage::Ok(g, f) => Some((g, f)),
+            _ => None,
+        };
+        if let Some(slot) = pre_second.as_deref_mut() {
+            *slot = local_second;
+        }
+        let Some((next, flags)) = mapped else {
             return None;
         };
         if next != t.source_gpa[1] {
@@ -1667,6 +1862,9 @@ fn shared_fast(
         }
         flags
     } else {
+        if let Some(slot) = pre_second.as_deref_mut() {
+            *slot = local_second;
+        }
         cache::WALK_GLOBAL
     };
     if cache::state_acquire(t) & (cache::BLOCK_READY | cache::BLOCK_DEAD) != cache::BLOCK_READY
@@ -1678,9 +1876,6 @@ fn shared_fast(
     }
     let w = leaves(s, [first, second]);
     let entered = cache::shared_at(t, rip, w).ok();
-    if entered.is_some() && !walk {
-        cache::control().page_hits += 1 + u64::from(crosses);
-    }
     entered.map(|b| (b, w))
 }
 /// One more decline of [`miss_fast`] for `reason` (`fast_decline`): a plain increment.
@@ -3039,6 +3234,7 @@ fn tlb(s: &mut State, global: bool) {
     let p = crate::perf::enter(crate::perf::TLB);
     let t0 = ticks();
     pcid_forget(s, None);
+    page_record::flush_global();
     cache::tlb(true);
     reset_shadows(s);
     cache::control().tlb_ticks += ticks() - t0;
@@ -3067,8 +3263,8 @@ fn tlb_load(s: &mut State, pcid: u64, keep: bool) {
     // PCID stage 3: the outgoing slot's code TLB is saved before the load empties it (with CR4.PCIDE 0 no load keeps
     // a slot, so nothing would restore it).
     let outgoing = tables::current_slot();
-    if let Some(save) = tables::code_save(outgoing).filter(|_| s.cpu.cr4 & CR4_PCIDE != 0) {
-        cache::ctlb_save(save, code_tags(outgoing));
+    if let Some((save, cap)) = tables::code_save(outgoing).filter(|_| s.cpu.cr4 & CR4_PCIDE != 0) {
+        cache::ctlb_save(save, cap, code_tags(outgoing));
     }
     cache::tlb(false);
     let switch = tables::switch(pcid, keep);
@@ -3087,6 +3283,7 @@ fn tlb_load(s: &mut State, pcid: u64, keep: bool) {
         crate::study::holding(false);
     } else {
         let dropped = switch.dropped();
+        page_record::drop_slots(dropped);
         let unsaved = match switch {
             shadow::Switch::Restored { dropped, slot } | shadow::Switch::New { dropped, slot, .. }
             | shadow::Switch::Emptied { dropped, slot } => dropped & !(1 << slot) != 0,
@@ -3099,8 +3296,8 @@ fn tlb_load(s: &mut State, pcid: u64, keep: bool) {
         cache::control().shadow_generation += 1;
         // PCID stage 3: a slot whose entries stayed gets its code TLB back (unless its tags moved since its save).
         if let shadow::Switch::Restored { slot, .. } | shadow::Switch::Kept { slot } = switch {
-            if let Some(save) = tables::code_save(slot) {
-                cache::ctlb_restore(save, code_tags(slot));
+            if let Some((save, cap)) = tables::code_save(slot) {
+                cache::ctlb_restore(save, cap, code_tags(slot));
             }
             if cache::control().pcid_check != 0 {
                 pcid_check_slot(s);
@@ -3125,6 +3322,7 @@ fn code_tags(slot: usize) -> [u64; 3] {
 fn slots_dropped(dropped: u64, cause: usize) {
     if dropped != 0 {
         cache::writers_dropped(dropped);
+        page_record::drop_slots(dropped);
         cache::control().pcid_switch[cause] += u64::from(dropped.count_ones());
     }
 }
@@ -3224,6 +3422,7 @@ pub(super) fn page_faulted(s: &mut State, cr2: u64) {
 fn reset_shadows(s: &mut State) {
     crate::study::reset();
     pcid_forget(s, None); // (stage 2's reset-all reaches every slot)
+    page_record::drop_slots(u64::MAX);
     tables::reset(current_pcid(s.cpu.cr3, s.cpu.cr4)); // (the current slot's label is the current PCID after it)
     cache::writers_reset();
     cache::shadows_reset();
@@ -3720,9 +3919,11 @@ pub unsafe fn returned(frame_ptr: *mut NativeFrame, kind: u64, esr: u64, far: u6
             }
             // (Frame-keyed plan 8.2: a guard stub's miss, x0 = the RIP as at the dispatcher's.)
             svc::MISS if head == guard_miss => {
-                cache::guard_missed(frame.x[1]);
+                let candidate = cache::guard_missed(frame.x[1]);
                 cache::control().guard_miss_elr = elr;
-                miss_fast(frame);
+                if candidate.is_none_or(|b| guard_miss_fast(frame, b)) {
+                    miss_fast(frame);
+                }
                 missed(frame)
             }
             // (Trip-cost step 2: `frame_ptr` itself, which they write; `frame` is not used after these calls.)
@@ -5087,6 +5288,9 @@ fn transaction(s: &mut State, i: System) -> Result<(), [u64; 3]> {
                 }
                 0 | 1 if pcid != now => {
                     slots_dropped(tables::drop_pcid(pcid), area::pcid_switch::DROP_INVPCID);
+                    if kind == 0 {
+                        page_record::invalidated_global(address);
+                    }
                     pcid_forget(s, Some(pcid));
                     false
                 }

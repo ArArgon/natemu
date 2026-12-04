@@ -806,6 +806,11 @@ pub fn reset() {
         c.oracle_ids_used = 0;
         c.pc_hints.fill(0);
         (c.epoch, c.global_epoch) = (c.epoch.max(1), c.global_epoch.max(1));
+        c.page_epoch_seq = c.page_epoch_seq.max(1);
+        c.page_global_epoch = c.page_global_epoch.max(1);
+        for slot in &mut c.page_slot_epochs {
+            *slot = (*slot).max(1);
+        }
         (had_store_work, c.l1_table as usize)
     };
     // Block IDs start again: every L1 table is emptied (`now` keeps its context; the others hold none).
@@ -2955,6 +2960,9 @@ pub fn ctlb_fill(b: &Block, rip: u64, walked: u32) {
     let c = control();
     let old = unsafe { at.read() };
     if old == 0 {
+        if (c.ctlb_listed as usize) >= area::CTLB_LIST_ENTRIES {
+            compact_ctlb_list(c);
+        }
         if (c.ctlb_listed as usize) < area::CTLB_LIST_ENTRIES {
             unsafe { ctlb_list().add(c.ctlb_listed as usize).write(slot as u32) };
         }
@@ -2969,35 +2977,59 @@ pub fn ctlb_fill(b: &Block, rip: u64, walked: u32) {
     unsafe { at.write(entry) };
     c.ctlb_fills += 1;
 }
+/// Compacts `ctlb_list` directly from live non-zero slots in `ctlb_table`, eliminating cleared/duplicate entries.
+#[inline(never)]
+fn compact_ctlb_list(c: &mut area::Control) {
+    let list = ctlb_list();
+    let table = ctlb_table();
+    let mut live = 0usize;
+    for slot in 0..area::CTLB_ENTRIES {
+        if unsafe { table.add(slot).read() } != 0 {
+            if live < area::CTLB_LIST_ENTRIES {
+                unsafe { list.add(live).write(slot as u32) };
+            }
+            live += 1;
+        }
+    }
+    c.ctlb_listed = live as u64;
+}
 /// PCID stage 3: the saved code TLB's header words (in the slot's save pages, [`natemu_abi::shadow::code_save`]): the
 /// count (`u64::MAX`: nothing saved), three tags, the 2 MiB region filter, the regions filled through global leaves
-/// ([`Control::ctlb_globals`]); the slots at byte 4096 (u32), the entries at byte 5 * 4096 (u64).
+/// ([`Control::ctlb_globals`]); the slots at byte 4096 (u32), the entries at `4096 + cap * 4` (u64).
 const SAVE_COUNT: usize = 0;
 const SAVE_TAGS: usize = 1;
 const SAVE_REGIONS: usize = 4;
 const SAVE_GLOBALS: usize = 20;
 const SAVE_SLOTS: usize = 4096;
-const SAVE_ENTRIES: usize = 5 * 4096;
 /// PCID stage 3 (docs/restructure/pcid-stage3.md): this vCPU's code TLB at a CR3 load that leaves the slot it is for (the
-/// caller empties the table after, as at every load), saved at `save` with `tags`: the listed slots' entries (a slot
-/// since emptied by an INVLPG, a #PF or a kill is left out) and the region filter; nothing when the list overflowed.
-pub fn ctlb_save(save: *mut u64, tags: [u64; 3]) {
+/// caller empties the table after, as at every load), saved at `save` (up to `cap` entries) with `tags`: the listed
+/// slots' entries (a slot since emptied by an INVLPG, a #PF or a kill is left out) and the region filter; nothing when
+/// the compacted live entries exceed `cap`.
+pub fn ctlb_save(save: *mut u64, cap: usize, tags: [u64; 3]) {
     use area::pcid_code::*;
     let c = control();
-    let listed = c.ctlb_listed as usize;
+    let mut listed = c.ctlb_listed as usize;
     if listed == 0 {
         unsafe { save.add(SAVE_COUNT).write(u64::MAX) };
         return;
     }
     // (The outgoing slot's filter covers its code TLB's global fills: saved with its record by the switch after.)
     crate::tables::mark_globals(c.ctlb_globals);
-    if listed > area::CTLB_LIST_ENTRIES {
-        unsafe { save.add(SAVE_COUNT).write(u64::MAX) };
-        c.pcid_code[OVERFLOWED] += 1;
-        return;
+    if listed > cap {
+        compact_ctlb_list(c);
+        listed = c.ctlb_listed as usize;
+        if listed == 0 {
+            unsafe { save.add(SAVE_COUNT).write(u64::MAX) };
+            return;
+        }
+        if listed > cap {
+            unsafe { save.add(SAVE_COUNT).write(u64::MAX) };
+            c.pcid_code[OVERFLOWED] += 1;
+            return;
+        }
     }
     let slots = save.cast::<u8>().wrapping_add(SAVE_SLOTS).cast::<u32>();
-    let entries = save.cast::<u8>().wrapping_add(SAVE_ENTRIES).cast::<u64>();
+    let entries = save.cast::<u8>().wrapping_add(SAVE_SLOTS + cap * 4).cast::<u64>();
     let mut n = 0;
     for k in 0..listed {
         let slot = unsafe { ctlb_list().add(k).read() };
@@ -3022,9 +3054,9 @@ pub fn ctlb_save(save: *mut u64, tags: [u64; 3]) {
     }
     c.pcid_code[SAVES] += 1;
 }
-/// PCID stage 3: restores the code TLB saved at `save` into this vCPU's (empty after the load's clear) when its tags
-/// are `tags` (the vCPU's full shadow epoch, the slot's epoch, [`Control::ctlb_gen`]: nothing of the slot went since,
-/// and no code-side reset came): its entries, listed again, and its region filter.
+/// PCID stage 3: restores the code TLB saved at `save` (up to `cap` entries) into this vCPU's (empty after the load's
+/// clear) when its tags are `tags` (the vCPU's full shadow epoch, the slot's epoch, [`Control::ctlb_gen`]: nothing of
+/// the slot went since, and no code-side reset came): its entries, listed again, and its region filter.
 ///
 /// Each entry is admitted again as `admit` admits a record: its frame's code generation now (low 16 bits) must be the
 /// one it holds, no wrap latched, and the frame still marked by this vCPU. A guard stub compares an entry with the
@@ -3032,10 +3064,10 @@ pub fn ctlb_save(save: *mut u64, tags: [u64; 3]) {
 /// current (sequence E), which never reaches a saved copy, so an entry of a frame killed while its slot waited would
 /// enter the dead block. A kill that bumps after this read kicks this vCPU, whose drain finds the entry by the frame's
 /// chain: its items stay until a drain of that frame (after a bump) or an arena rebuild (which moves `ctlb_gen`).
-pub fn ctlb_restore(save: *mut u64, tags: [u64; 3]) {
+pub fn ctlb_restore(save: *mut u64, cap: usize, tags: [u64; 3]) {
     use area::pcid_code::*;
     let n = unsafe { save.add(SAVE_COUNT).read() };
-    if n == u64::MAX || n as usize > area::CTLB_LIST_ENTRIES {
+    if n == u64::MAX || n as usize > cap.min(area::CTLB_LIST_ENTRIES) {
         return;
     }
     let c = control();
@@ -3045,7 +3077,7 @@ pub fn ctlb_restore(save: *mut u64, tags: [u64; 3]) {
         return;
     }
     let slots = save.cast::<u8>().wrapping_add(SAVE_SLOTS).cast::<u32>();
-    let entries = save.cast::<u8>().wrapping_add(SAVE_ENTRIES).cast::<u64>();
+    let entries = save.cast::<u8>().wrapping_add(SAVE_SLOTS + cap * 4).cast::<u64>();
     let gens = page_gens();
     let wrapped = gen_wrapped() != 0;
     let live = |entry: u64| {
@@ -3137,19 +3169,19 @@ fn ctlb_clear_all() {
 /// [`area::GUARD_MISS_ADR`]) for this: counted, and apart when the stub's block is dead by generation (its page was
 /// written since: the miss is the kill taking effect, and the dispatcher finds the page's new block), which is what
 /// forwarding would remove.
-pub fn guard_missed(x1: u64) {
+pub fn guard_missed(x1: u64) -> Option<&'static Block> {
     let c = control();
     c.guard_misses += 1;
     c.unified.guard_misses += 1;
     c.guard_dead_stub = 0;
-    let Some(b) = block_at(x1) else { return };
+    let b = block_at(x1)?;
     #[cfg(feature = "link-check")]
     if b.flags & GUARDED == 0 || x1 != block_guard_entry(b) + b.guard_miss_adr() {
         crate::execution::halt_native([x1, u64::from(id_of(b)), u64::from(b.flags)], natemu_abi::execution::stop::LINK_CHECK);
     }
     let c = control();
     if b.flags & (GUARDED | TAIL_FLAG) != GUARDED {
-        return;
+        return None;
     }
     if area::guard_global(b.rip) {
         c.unified.guard_misses_global += 1;
@@ -3161,7 +3193,9 @@ pub fn guard_missed(x1: u64) {
         c.unified.guard_miss_dead += 1;
         // U6: remembered until the miss finds the page's live block ([`ctlb_fill`], [`forward`]).
         c.guard_dead_stub = u64::from(b.code) - u64::from(b.guard_lead());
+        return None;
     }
+    Some(b)
 }
 /// U6 (plan U3, forwarding): the guard stub at code-area offset `stub` belongs to a block that is dead by generation,
 /// and `live` is the block this vCPU just admitted after a miss there. If `live` is its successor (the same RIP and
@@ -5746,6 +5780,7 @@ pub fn drop_writable(gpa: u64) -> Result<bool, natemu_abi::shadow::Error> {
             }
         }
         writers_dropped(elsewhere);
+        crate::execution::page_record::drop_slots(dropped);
         control().pcid_switch[area::pcid_switch::DROP_WRITER] += u64::from(dropped.count_ones());
     }
     {

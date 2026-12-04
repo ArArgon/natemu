@@ -25,13 +25,56 @@ pub(super) fn table() -> &'static mut [ps::Record] {
     }
 }
 
-/// INVLPG or a #PF at `address`, at any CPL ([`cache::invlpg`]): the 4 KiB record of its page and the 2 MiB record of its
-/// region, both privilege classes (SDM Vol.3 4.10.4.1: the entries for the page and for a larger page containing it,
-/// whatever privilege filled them; Linux invalidates a user PTE it edited at CPL 0).
+/// Ensures per-slot page-record epochs are non-zero (`0` in `Control` before first reset/use becomes `1`).
+#[inline(always)]
+fn ensure_epochs(c: &mut natemu_abi::execution::cache::Control) {
+    if c.page_epoch_seq == 0 {
+        c.page_epoch_seq = 1;
+        c.page_global_epoch = 1;
+        c.page_slot_epochs = [1; natemu_abi::shadow::SLOTS_MAX];
+    }
+}
+
+/// INVLPG or a #PF at `address`, at any CPL ([`cache::invlpg`]): clears the current slot's 4 KiB and 2 MiB records and
+/// `GLOBAL_SLOT`'s global records, both privilege classes (SDM Vol.3 4.10.4.1).
 pub(crate) fn invalidated(address: u64) {
-    let _cleared = ps::invalidate(table(), address);
+    let slot = crate::tables::current_slot() as u8;
+    let _cleared = ps::invalidate_slot(table(), address, slot);
     #[cfg(feature = "page-study")]
     page_study::cleared(_cleared);
+}
+
+/// INVPCID type 0 targeting a non-current PCID: clears `GLOBAL_SLOT` entries for `address` across PCIDs (SDM 4.10.4.1).
+pub(crate) fn invalidated_global(address: u64) {
+    let _cleared = ps::invalidate_global(table(), address);
+    #[cfg(feature = "page-study")]
+    page_study::cleared(_cleared);
+}
+
+/// Advances epochs for every slot whose bit is set in `mask`, invalidating that slot's non-global `page_record`
+/// entries without disturbing `NOFLUSH`-preserved slots or `GLOBAL_SLOT`.
+pub(crate) fn drop_slots(mask: u64) {
+    if mask == 0 {
+        return;
+    }
+    let c = cache::control();
+    ensure_epochs(c);
+    c.page_epoch_seq += 1;
+    let next = c.page_epoch_seq;
+    for slot in 0..natemu_abi::shadow::SLOTS_MAX {
+        if (mask >> slot) & 1 != 0 {
+            c.page_slot_epochs[slot] = next;
+        }
+    }
+}
+
+/// Global TLB flush: invalidates all `GLOBAL_SLOT` entries and every slot's non-global entries.
+pub(crate) fn flush_global() {
+    let c = cache::control();
+    c.page_epoch_seq = c.page_epoch_seq.max(1) + 1;
+    let next = c.page_epoch_seq;
+    c.page_global_epoch = next;
+    c.page_slot_epochs = [next; natemu_abi::shadow::SLOTS_MAX];
 }
 
 /// The record's answer for `va` now, or `None`: `(the 4 KiB page, the leaf's flags)`. With the speculation barriers on, a hit
@@ -40,15 +83,18 @@ pub(crate) fn invalidated(address: u64) {
 #[inline(always)]
 fn probe(s: &State, va: u64) -> Option<(u64, u32)> {
     let control = s.cpu.paging()?;
-    let (epoch, global_epoch, speculation_barriers) = {
+    let slot = crate::tables::current_slot();
+    let (slot_epoch, global_epoch, speculation_barriers) = {
         let c = cache::control();
-        (c.epoch, c.global_epoch, c.speculation_barriers)
+        let se = c.page_slot_epochs.get(slot).copied().unwrap_or(0).max(1);
+        (se, c.page_global_epoch.max(1), c.speculation_barriers)
     };
-    let (page, flags, _) = ps::probe(
+    let (page, flags, _) = ps::probe_slot(
         table(),
         va,
         control.cpl == 3,
-        epoch,
+        slot as u8,
+        slot_epoch,
         global_epoch,
         s.cpu.cr4 & CR4_PGE != 0,
     )?;
@@ -90,18 +136,45 @@ fn record(s: &State, va: u64, gpa: u64, flags: u32) {
         return;
     }
     let Some(control) = s.cpu.paging() else { return };
-    let (epoch, global_epoch) = {
-        let c = cache::control();
-        (c.epoch, c.global_epoch)
-    };
-    let r = ps::record(va, gpa, u64::from(flags), control.cpl == 3, epoch);
-    ps::insert(
-        table(),
-        r,
-        epoch,
-        global_epoch,
-        s.cpu.cr4 & CR4_PGE != 0,
+    let slot = crate::tables::current_slot();
+    let pge = s.cpu.cr4 & CR4_PGE != 0;
+    let c = cache::control();
+    ensure_epochs(c);
+    let r = ps::record_for_slot(
+        va,
+        gpa,
+        u64::from(flags),
+        control.cpl == 3,
+        slot as u8,
+        c.page_slot_epochs[slot],
+        c.page_global_epoch,
+        pge,
     );
+    ps::insert_slot(table(), r, &c.page_slot_epochs, c.page_global_epoch, pge);
+}
+
+/// Out-of-line in-place `fetch_walk` for fast miss / guard miss paths when `page_record` misses, populating
+/// `page_record` on success and keeping fast paths' stack frames lean.
+#[inline(never)]
+fn fetch_walk_and_record(s: &mut State, va: u64) -> Option<(u64, u32)> {
+    cache::control().page_walks += 1;
+    let walked = fetch_walk(s, va).ok()?;
+    record(s, va, walked.0, walked.1);
+    Some(walked)
+}
+
+/// Fast-path translation lookup under `PAGES_ON`: returns `Some(((gpa_page, leaf_flags), from_record))` (walking in place
+/// via [`fetch_walk_and_record`] on a record miss), or `None` when paging/mode disables `page_record` or the fetch walk
+/// faults.
+#[inline(always)]
+pub(super) fn answer_or_walk(s: &mut State, va: u64) -> Option<((u64, u32), bool)> {
+    if cfg!(feature = "page-study") || cache::control().pages != PAGES_ON {
+        return None;
+    }
+    if let Some(hit) = probe(s, va) {
+        return Some((hit, true));
+    }
+    fetch_walk_and_record(s, va).map(|walked| (walked, false))
 }
 
 /// Check mode: the walk after a hit, compared with it (the walk may kill blocks and set A bits, as any walk; it never touches the
@@ -120,18 +193,6 @@ fn checked(s: &mut State, va: u64, (page, flags): (u64, u32)) {
         s.native = [va, page, walked.map_or(u64::MAX, |w| w.0)];
         halt(s, stop::PAGE_CHECK)
     }
-}
-
-/// Frame-keyed plan step 1b: the record's answer for `va` (its page, the leaf's flags) on the fast miss path, as
-/// [`miss_fast`](super::miss_fast) reads it (not counted: `Control::page_hits` is the caller's): `None` where it holds none, or
-/// is off, checking, or a `page-study` build's shadow.
-pub(super) fn answer(s: &State, va: u64) -> Option<(u64, u32)> {
-    if cfg!(feature = "page-study") || cache::control().pages != PAGES_ON {
-        return None;
-    }
-    // (Counted by the caller, only when the answer is used: a probe that finds no translation leaves the miss to the full path,
-    // whose walk counts.)
-    probe(s, va)
 }
 
 /// Read-only `page_record` lookup (`sys_fast`, `bell::Here::target`) with zero counter or table mutation.

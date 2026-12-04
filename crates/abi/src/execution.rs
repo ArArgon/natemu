@@ -997,7 +997,7 @@ pub mod cache {
     pub const CTLB_BYTES: usize = BLOCK;
     pub const CTLB_ENTRIES: usize = 1 << 15;
     pub const CTLB_LIST: usize = CTLB + 8 * CTLB_ENTRIES;
-    pub const CTLB_LIST_ENTRIES: usize = 4096;
+    pub const CTLB_LIST_ENTRIES: usize = 16384;
     /// U6: the global-page code TLB, in the code TLB's block after its list: supervisor fetch translations through
     /// global leaves, as a TLB holds its global entries. [`GTLB_ENTRIES`] u64 (0: empty), slot [`gtlb_slot`], entry
     /// [`gtlb_entry`]. A CR3 load leaves it; a flush of global translations, a reset and a rebuilt frame arena empty
@@ -2288,6 +2288,11 @@ pub mod cache {
         /// overflow, capacity and eviction paths run all the time. Appended.
         pub pcid_list_max: u64,
         pub pcid_subpool: u64,
+        /// Per-slot page-record epochs (non-zero; preserved across `NOFLUSH` PCID switches while kept/restored,
+        /// bumped per dropped slot, and synced to `page_global_epoch` on global flushes).
+        pub page_epoch_seq: u64,
+        pub page_global_epoch: u64,
+        pub page_slot_epochs: [u64; crate::shadow::SLOTS_MAX],
     }
     /// [`Control::pcid_code`]'s counters (PCID stage 3, the code TLB per slot): saves at a switch, saves refused (the list
     /// had overflowed), restores, entries restored, restores refused (a tag moved: the slot's shadows went, a code-side

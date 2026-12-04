@@ -308,8 +308,8 @@ pub fn init_slots(k: usize) {
 pub fn switch(pcid: u64, keep: bool) -> Switch {
     space(false).switch(pcid, keep)
 }
-/// PCID stage 3: slot `slot`'s saved code TLB ([`Space::code_save`]).
-pub fn code_save(slot: usize) -> Option<*mut u64> {
+/// PCID stage 3: slot `slot`'s saved code TLB base pointer and entry capacity ([`Space::code_save`]).
+pub fn code_save(slot: usize) -> Option<(*mut u64, usize)> {
     space(false).code_save(slot)
 }
 /// The slot the roots hold.

@@ -76,12 +76,13 @@ pub(super) struct WalkSample {
 pub(super) fn walk_once(s: &mut State, va: u64, who: usize) -> WalkSample {
     let paging_info = s.cpu.paging().map(|c| (c.cpl == 3, s.cpu.cr4 & CR4_PGE != 0));
     let initial_probe = paging_info.map(|(user, pge)| {
-        let (epoch, global_epoch) = {
+        let slot = crate::tables::current_slot();
+        let (slot_epoch, global_epoch) = {
             let c = cache::control();
-            (c.epoch, c.global_epoch)
+            (c.page_slot_epochs[slot].max(1), c.page_global_epoch.max(1))
         };
         let p0 = now();
-        let answer = ps::probe(table(), va, user, epoch, global_epoch, pge);
+        let answer = ps::probe_slot(table(), va, user, slot as u8, slot_epoch, global_epoch, pge);
         let p1 = now();
         (answer, p1.wrapping_sub(p0))
     });
@@ -112,15 +113,16 @@ pub(super) fn commit_walk(
         Some(c) => (c.cpl == 3, s.cpu.cr4 & CR4_PGE != 0),
         None => return sample.result,
     };
-    let (epoch, global_epoch) = {
+    let slot = crate::tables::current_slot();
+    let (slot_epoch, global_epoch) = {
         let c = cache::control();
-        (c.epoch, c.global_epoch)
+        (c.page_slot_epochs[slot].max(1), c.page_global_epoch.max(1))
     };
     let (answer, probe_ticks) = match sample.initial_probe.take() {
         Some(initial) => initial,
         None => {
             let t0 = now();
-            let answer = ps::probe(table(), sample.va, user, epoch, global_epoch, pge);
+            let answer = ps::probe_slot(table(), sample.va, user, slot as u8, slot_epoch, global_epoch, pge);
             let t1 = now();
             (answer, t1.wrapping_sub(t0))
         }
@@ -177,7 +179,7 @@ pub(super) fn commit_walk(
         }
     };
     if let Some((gpa, f)) = need_record {
-        record(sample.va, gpa, f, user, (epoch, global_epoch, pge));
+        record(sample.va, gpa, f, user, (slot as u8, slot_epoch, global_epoch, pge));
     }
     sample.result
 }
@@ -190,22 +192,32 @@ pub(super) fn translate(s: &mut State, va: u64, who: usize) -> Result<(u64, u32)
 }
 
 /// Records a walk's answer: `gpa` is the 4 KiB page `va` is fetched from, `flags` the leaf's.
-fn record(va: u64, gpa: u64, flags: u64, user: bool, (epoch, global_epoch, pge): (u64, u64, bool)) {
+fn record(
+    va: u64,
+    gpa: u64,
+    flags: u64,
+    user: bool,
+    (slot, slot_epoch, global_epoch, pge): (u8, u64, u64, bool),
+) {
     let large = flags & ps::LARGE != 0;
     if !ps::recordable(&guest_ram(), ps::base(gpa, large), large) {
         counts().split_2m += 1;
         return;
     }
-    let r = ps::record(va, gpa, flags, user, epoch);
-    let evicted = ps::insert(table(), r, epoch, global_epoch, pge);
+    let r = ps::record_for_slot(va, gpa, flags, user, slot, slot_epoch, global_epoch, pge);
+    let evicted = {
+        let c = cache::control();
+        ps::insert_slot(table(), r, &c.page_slot_epochs, global_epoch, pge)
+    };
     let k = counts();
     k.records += 1;
-    if k.epoch_of_count != epoch {
-        (k.epoch_of_count, k.epoch_records) = (epoch, 0);
+    let rec_epoch = r.epoch;
+    if k.epoch_of_count != rec_epoch {
+        (k.epoch_of_count, k.epoch_records) = (rec_epoch, 0);
     }
     k.evictions += u64::from(evicted.is_some());
     // (A record replaced in its own epoch was counted already; one of an earlier epoch was not.)
-    if !evicted.is_some_and(|old| old.epoch == epoch) {
+    if !evicted.is_some_and(|old| old.epoch == rec_epoch) {
         k.epoch_records += 1;
     }
     k.live_max = k.live_max.max(k.epoch_records);
