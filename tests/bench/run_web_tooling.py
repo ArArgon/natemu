@@ -54,8 +54,8 @@ INIT = 'wtb-init'
 
 
 
-def cmdline(mitigations: str = 'off') -> str:
-    return f'console=ttyS0 {"mitigations=off " if mitigations == "off" else ""}nokaslr rdinit=/{INIT}'
+def cmdline(mitigations: str = 'off', append: str = '') -> str:
+    return f'console=ttyS0 {"mitigations=off " if mitigations == "off" else ""}nokaslr rdinit=/{INIT}' + (f' {append}' if append else '')
 
 
 GUEST = r'''#!/bin/sh
@@ -73,7 +73,16 @@ $B sync; $B poweroff -f
 '''
 # The console lines a sampled boot's markers stamp (guest_userland.Stamper): the report's phases and the kernel's _text.
 MARKS = [(r'^WTB-KTEXT ([0-9a-f]+)', r'NATEMU-BENCH-KTEXT \1'), (r'^WTB-BEGIN ', 'NATEMU-BENCH-START'), (r'^WTB-END ', 'NATEMU-BENCH-END')]
-RSS = b'// Preloaded with node -r: the peak resident set at exit.\nprocess.on("exit", () => console.log(`WTB-MAXRSS ${Math.round(process.resourceUsage().maxRSS / 1024)} MiB`));\n'
+RSS = (b'// Preloaded with node -r: the peak resident set at exit.\n'
+       b'process.on("exit", () => {\n'
+       b'  try {\n'
+       b'    const fs = require("fs");\n'
+       b'    if (fs.readFileSync("/proc/cmdline", "utf8").split(/\\s+/).includes("wtmaps=1")) {\n'
+       b'      for (const l of fs.readFileSync("/proc/self/maps", "utf8").trimEnd().split("\\n")) console.log("WTB-MAP " + l);\n'
+       b'    }\n'
+       b'  } catch (_) {}\n'
+       b'  console.log(`WTB-MAXRSS ${Math.round(process.resourceUsage().maxRSS / 1024)} MiB`);\n'
+       b'});\n')
 
 
 # --runs N: the bundle's last statement, `suite.run();` on a line of its own, becomes N runs of the same suite object.
@@ -231,7 +240,7 @@ def run(args) -> int:
         stamper = LineStamper(stamps)
     if sample: gu.elf_image(args.inputs / 'userland.cpio.zst', args.out / 'userland.cpio')
     try:
-        b = gu.boot_local(args.out, 1, gu.natemu_command(args, initrd, cmdline(args.mitigations), args.out / 'boot-1.serial', perf, sample=sample),
+        b = gu.boot_local(args.out, 1, gu.natemu_command(args, initrd, cmdline(args.mitigations, args.append), args.out / 'boot-1.serial', perf, sample=sample),
                           args.cap, stamper)
     finally:
         initrd.unlink(missing_ok=True)
@@ -281,6 +290,7 @@ def main():
     r.add_argument('--runs', type=int, default=1, help='the benchmark N times in one Node process, split per run (implies --perf-log)')
     r.add_argument('--mitigations', choices=('off', 'on'), default='off',
                    help="the guest kernel's speculation mitigations: off (mitigations=off, the benchmarks') or on (its defaults, a desktop's)")
+    r.add_argument('--append', default='', help='more guest kernel arguments, after the rest')
     r.add_argument('--natemu-set', action='append', default=[], metavar='KEY=VALUE', help='passed on as --set KEY=VALUE (the bench harness turns the platform devices off with it)')
     args = a.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))

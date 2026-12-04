@@ -75,6 +75,246 @@ pub struct Backing {
     pub(crate) pool: Option<Arc<crate::publisher::Publisher>>,
     /// The debug settings of the VM (`natemu::debug`), checked when it was prepared; each vCPU's [`Area`] reads them.
     pub(crate) debug: Arc<crate::debug::Settings>,
+    /// Tier-0 experiment: EL0 counter array offset and optional trace file writers.
+    pub(crate) tier0: Option<Arc<Tier0Backing>>,
+}
+
+pub struct Tier0Backing {
+    pub counters_offset: usize,
+    pub next_req_id: AtomicU64,
+    pub last_harvested_epoch: AtomicU64,
+    req_out: Option<Mutex<std::io::BufWriter<std::fs::File>>>,
+    blk_out: Option<Mutex<std::io::BufWriter<std::fs::File>>>,
+    harvest_lock: Mutex<()>,
+}
+
+impl Tier0Backing {
+    fn open(counters_offset: usize, dump_dir: Option<&Path>) -> Result<Arc<Self>> {
+        use std::io::Write;
+        let (req_out, blk_out) = match dump_dir {
+            Some(dir) => {
+                std::fs::create_dir_all(dir)
+                    .map_err(|e| format!("tier0_dump create {}: {e}", dir.display()))?;
+                let mut rf = std::fs::File::create(dir.join("requests.bin"))
+                    .map_err(|e| format!("tier0_dump requests.bin: {e}"))?;
+                rf.write_all(b"T0REQ001")
+                    .map_err(|e| format!("tier0_dump requests.bin header: {e}"))?;
+                let mut bf = std::fs::File::create(dir.join("blocks.bin"))
+                    .map_err(|e| format!("tier0_dump blocks.bin: {e}"))?;
+                bf.write_all(b"T0BLK001")
+                    .map_err(|e| format!("tier0_dump blocks.bin header: {e}"))?;
+                (
+                    Some(Mutex::new(std::io::BufWriter::with_capacity(1 << 20, rf))),
+                    Some(Mutex::new(std::io::BufWriter::with_capacity(1 << 20, bf))),
+                )
+            }
+            None => (None, None),
+        };
+        Ok(Arc::new(Self {
+            counters_offset,
+            next_req_id: AtomicU64::new(1),
+            last_harvested_epoch: AtomicU64::new(0),
+            req_out,
+            blk_out,
+            harvest_lock: Mutex::new(()),
+        }))
+    }
+    pub fn next_req_id(&self) -> u64 {
+        self.next_req_id.fetch_add(1, Relaxed)
+    }
+    fn write_request(&self, req: &Tier0Req, total_ns: u64) {
+        use std::io::Write;
+        let Some(lock) = &self.req_out else { return };
+        let mut buf = [0u8; 72];
+        buf[0..8].copy_from_slice(&req.req_id.to_le_bytes());
+        buf[8] = req.vcpu;
+        buf[9] = req.cpl;
+        buf[10] = req.source;
+        buf[11] = req.relocated;
+        buf[12] = req.dirty_leaf;
+        buf[13] = req.is_block;
+        buf[14..16].copy_from_slice(&0u16.to_le_bytes());
+        buf[16..24].copy_from_slice(&req.cr3.to_le_bytes());
+        buf[24..32].copy_from_slice(&req.rip.to_le_bytes());
+        buf[32..40].copy_from_slice(&req.context.to_le_bytes());
+        buf[40..48].copy_from_slice(&req.source_gpa[0].to_le_bytes());
+        buf[48..56].copy_from_slice(&req.source_gpa[1].to_le_bytes());
+        buf[56..64].copy_from_slice(&total_ns.to_le_bytes());
+        buf[64..72].copy_from_slice(&req.fexc_ns.to_le_bytes());
+        let len = req.bytes.len() as u32;
+        let mut w = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = w.write_all(&buf);
+        let _ = w.write_all(&len.to_le_bytes());
+        let _ = w.write_all(&req.bytes);
+    }
+    fn flush(&self) -> Result<()> {
+        use std::io::Write;
+        if let Some(lock) = &self.req_out {
+            lock.lock().unwrap_or_else(|e| e.into_inner()).flush().map_err(|e| format!("tier0 flush requests: {e}"))?;
+        }
+        if let Some(lock) = &self.blk_out {
+            lock.lock().unwrap_or_else(|e| e.into_inner()).flush().map_err(|e| format!("tier0 flush blocks: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct Tier0Req {
+    req_id: u64,
+    vcpu: u8,
+    cpl: u8,
+    source: u8,
+    relocated: u8,
+    dirty_leaf: u8,
+    is_block: u8,
+    cr3: u64,
+    rip: u64,
+    context: u64,
+    source_gpa: [u64; 2],
+    fexc_ns: u64,
+    bytes: Vec<u8>,
+}
+
+fn gens_live_raw(
+    memory: &Memory,
+    store: cache::store::Layout,
+    store_offset: usize,
+    b: &cache::Block,
+) -> bool {
+    let header = store_offset + store.lookup_at() as usize;
+    let gens = header + store.generations_offset() as usize;
+    if header + size_of::<cache::store::Header>() > memory.1
+        || memory_u64(memory, header + std::mem::offset_of!(cache::store::Header, gen_wrapped)).load(SeqCst) != 0
+    {
+        return false;
+    }
+    b.source_gpa.iter().zip(b.page_generations).all(|(&gpa, made)| {
+        let page = (gpa >> 12) as usize;
+        gpa == u64::MAX
+            || (made != cache::store::GEN_ROLLED
+                && (page as u64) < store.guest_pages
+                && gens + 4 * page + 4 <= memory.1
+                && unsafe { AtomicU32::from_ptr(memory.0.add(gens + 4 * page).cast()) }.load(SeqCst) == made)
+    })
+}
+
+fn harvest_tier0_epoch(
+    memory: &Memory,
+    store: cache::store::Layout,
+    store_offset: usize,
+    n_vcpus: usize,
+    t0: &Tier0Backing,
+) -> Result<Vec<(u32, cache::Block, u64)>> {
+    use std::io::Write;
+    let _guard = t0.harvest_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let hdr_off = store_offset + store.lookup_at() as usize;
+    if hdr_off + size_of::<cache::store::Header>() > memory.1 {
+        return Ok(Vec::new());
+    }
+    let hdr: cache::store::Header = memory.read_record(hdr_off);
+    if t0.last_harvested_epoch.load(SeqCst) == hdr.epoch {
+        return Ok(Vec::new());
+    }
+    let rec_base = store_offset + store.records_at() as usize;
+    let chunks_base = rec_base + store.chunks_offset() as usize;
+    let total_chunks = (store.regions * cache::store::CHUNKS_PER_REGION) as usize;
+    let rec_limit = hdr.record_limit.min(store.records_bytes());
+    let mut rows = Vec::new();
+    let mut blk_w = t0.blk_out.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut rec_buf = [0u8; 100];
+    for idx in 0..total_chunks {
+        let ct: cache::store::ChunkTable =
+            memory.read_record(chunks_base + idx * size_of::<cache::store::ChunkTable>());
+        if ct.epoch != hdr.epoch {
+            continue;
+        }
+        let count = (ct.count as usize).min(cache::store::CHUNK_MAX_RECORDS);
+        for &id in &ct.records[..count] {
+            let off = u64::from(id) << 4;
+            if id == 0
+                || off < cache::FIRST_RECORD_OFFSET
+                || off + size_of::<cache::Block>() as u64 > rec_limit
+            {
+                continue;
+            }
+            let at = rec_base + off as usize;
+            let b: cache::Block = memory.read_record(at);
+            if b.flags & cache::TIER0 == 0 || b.tier0_slot == 0 {
+                continue;
+            }
+            let slot = b.tier0_slot as usize;
+            let mut execs = 0u64;
+            if slot < cache::TIER0_MAX_COUNTERS {
+                for v in 0..n_vcpus {
+                    let byte_off = t0.counters_offset + v * cache::TIER0_COUNTERS_BYTES + slot * 8;
+                    execs = execs.saturating_add(unsafe {
+                        AtomicU64::from_ptr(memory.0.add(byte_off).cast()).load(Relaxed)
+                    });
+                }
+            }
+            if let Some(w) = blk_w.as_deref_mut() {
+                let killed = (u8::from(b.flags & cache::DEAD != 0))
+                    | (u8::from(!gens_live_raw(memory, store, store_offset, &b)) << 1)
+                    | (u8::from(b.state & cache::BLOCK_DEAD != 0) << 2)
+                    | (u8::from(b.state & cache::BLOCK_READY == 0) << 3);
+                let baseline_guard = if b.flags & cache::GUARDED != 0 { cache::GUARD_LEAD } else { 0 }
+                    + if b.flags & cache::PIC != 0 { cache::PIC_LEAD } else { 0 };
+                let baseline_hot = if b.hot_size != 0 {
+                    b.hot_body
+                        .saturating_sub(b.hot)
+                        .saturating_sub(cache::COUNTER_LEAD)
+                        + b.hot_size
+                } else {
+                    0
+                };
+                let baseline_code = b.code_size + baseline_guard + baseline_hot;
+                let relocs = if b.flags & cache::RELOCATABLE != 0 {
+                    (b.flags >> cache::RELOCS_SHIFT) & cache::MAX_RELOCS
+                } else {
+                    0
+                };
+                let baseline_rec = (size_of::<cache::Block>() - 16) as u32
+                    + b.sites_count * size_of::<natemu_abi::code_object::Site>() as u32
+                    + relocs * 4;
+                rec_buf[0..8].copy_from_slice(&hdr.epoch.to_le_bytes());
+                rec_buf[8..16].copy_from_slice(&b.tier0_req_id.to_le_bytes());
+                rec_buf[16..24].copy_from_slice(&b.tier0_cr3.to_le_bytes());
+                rec_buf[24..32].copy_from_slice(&b.rip.to_le_bytes());
+                rec_buf[32..40].copy_from_slice(&b.context.to_le_bytes());
+                rec_buf[40..48].copy_from_slice(&b.source_gpa[0].to_le_bytes());
+                rec_buf[48..56].copy_from_slice(&b.source_gpa[1].to_le_bytes());
+                rec_buf[56..64].copy_from_slice(&execs.to_le_bytes());
+                rec_buf[64..68].copy_from_slice(&id.to_le_bytes());
+                rec_buf[68..72].copy_from_slice(&b.tier0_slot.to_le_bytes());
+                rec_buf[72..76].copy_from_slice(&b.owner.to_le_bytes());
+                rec_buf[76..80].copy_from_slice(&b.flags.to_le_bytes());
+                rec_buf[80..84].copy_from_slice(&b.guest_bytes.to_le_bytes());
+                rec_buf[84..88].copy_from_slice(&baseline_code.to_le_bytes());
+                rec_buf[88..92].copy_from_slice(&baseline_rec.to_le_bytes());
+                rec_buf[92] = (b.tier0_extra & 0xff) as u8;
+                rec_buf[93] = killed;
+                rec_buf[94] = ((b.tier0_extra >> 8) & 1) as u8;
+                rec_buf[95] = 0;
+                rec_buf[96..100].copy_from_slice(&((b.tier0_extra >> 32) as u32).to_le_bytes());
+                w.write_all(&rec_buf).map_err(|e| format!("tier0 write blocks: {e}"))?;
+            } else {
+                rows.push((id, b, execs));
+            }
+        }
+    }
+    let max_slot = (hdr.tier0_counter_next as usize).min(cache::TIER0_MAX_COUNTERS);
+    if max_slot > 0 {
+        for v in 0..n_vcpus {
+            let off = t0.counters_offset + v * cache::TIER0_COUNTERS_BYTES;
+            if off + max_slot * 8 <= memory.1 {
+                unsafe { std::ptr::write_bytes(memory.0.add(off), 0, max_slot * 8) };
+            }
+        }
+    }
+    t0.last_harvested_epoch.store(hdr.epoch, SeqCst);
+    drop(blk_w);
+    t0.flush()?;
+    Ok(rows)
 }
 fn mapped_regions(memory: &Memory) -> &cache::MappedRegions {
     let at = cache::GLOBAL_OFFSET + cache::MAPPED;
@@ -112,6 +352,13 @@ impl Backing {
     /// The VM's debug settings ([`crate::debug`]; the compilers of its vCPUs take them).
     pub fn debug(&self) -> Arc<crate::debug::Settings> {
         self.debug.clone()
+    }
+    /// Tier-0 experiment: harvest the current store epoch's per-block counters and flush trace files.
+    pub fn harvest_tier0(&self) -> Result<Vec<(u32, cache::Block, u64)>> {
+        let Some(t0) = &self.tier0 else {
+            return Ok(Vec::new());
+        };
+        harvest_tier0_epoch(&self.memory, self.store, self.store_offset, self.n, t0)
     }
     /// The backing's mapping (shared: whoever holds a clone keeps it mapped).
     pub fn memory(&self) -> &Arc<Memory> {
@@ -499,6 +746,7 @@ fn reset_store_header(memory: &Memory, store_offset: usize, store: cache::store:
     ] {
         memory_u64(memory, header + off).store(0, SeqCst);
     }
+    memory_u64(memory, header + std::mem::offset_of!(cache::store::Header, tier0_counter_next)).store(1, SeqCst);
     let l2_slots = memory_u64(memory, header + std::mem::offset_of!(cache::store::Header, l2_slots))
         .load(SeqCst)
         .min(store.l2_bytes() / 8) as usize;
@@ -1051,7 +1299,19 @@ fn prepare_at_alias_with_answer_mb(
     let store_offset = n * stride;
     // The pool's span follows the store and precedes guest RAM, so RAM stays the backing's last bytes (N7).
     let pool_offset = store_offset + store.backing_bytes() as usize;
-    let ram_offset = pool_offset + pool_bytes;
+    let after_pool = pool_offset + pool_bytes;
+    let tier0_enabled = debug.translation.tier0_enabled();
+    let counters_offset = if tier0_enabled {
+        after_pool.next_multiple_of(cache::BLOCK)
+    } else {
+        after_pool
+    };
+    let counters_total = if tier0_enabled {
+        (n * cache::TIER0_COUNTERS_BYTES + n * 4096).next_multiple_of(cache::BLOCK)
+    } else {
+        0
+    };
+    let ram_offset = counters_offset + counters_total;
     let ram_span = exec::ram_end(ram_bytes as u64) as usize;
     // (A firmware image lies below 4 GiB, at its guest-physical offset in the span.)
     let ram_span = if firmware != 0 {
@@ -1132,6 +1392,12 @@ fn prepare_at_alias_with_answer_mb(
         crate::memory::map_store(&memory, base, store_offset, store);
         // The guest-state page's EL0 alias (x28 of generated code), backed by the frame page (G1).
         guest_state_alias(&memory, base, base + exec::FRAME_OFFSET, va, Some(base + cache::LOOKUP_OFFSET + cache::DL1));
+        if tier0_enabled {
+            let c_ipa = natemu_abi::IPA + (counters_offset + v * cache::TIER0_COUNTERS_BYTES) as u64;
+            let l2_off = counters_offset + n * cache::TIER0_COUNTERS_BYTES + v * 4096;
+            crate::memory::tier0_counters_alias(&memory, base, va, c_ipa, l2_off);
+            memory.word(base + exec::FRAME_OFFSET + exec::frame::TIER0_COUNTERS as usize, cache::tier0_counters_va_for(va));
+        }
         // SAFETY: Control is plain integers; the resident owns everything but the capacity.
         let mut control: cache::Control = unsafe { std::mem::zeroed() };
         control.ram_bytes = ram_bytes as u64;
@@ -1141,6 +1407,10 @@ fn prepare_at_alias_with_answer_mb(
         control.store_regions = store.regions;
         control.meta_used = cache::FIRST_RECORD_OFFSET;
         control.away = 1;
+        if tier0_enabled {
+            control.tier0_enabled = 1;
+            control.tier0_counters_va = cache::tier0_counters_va_for(va);
+        }
         memory.write_record(base + cache::LOOKUP_OFFSET + cache::CONTROL, control);
         // SAFETY: Shared is plain integers; all-zero is its empty value.
         let mut shared: Shared = unsafe { std::mem::zeroed() };
@@ -1184,6 +1454,7 @@ fn prepare_at_alias_with_answer_mb(
     header.l2_window = l2_window;
     header.region_chunk_cap = region_chunk_cap;
     header.test_reserved = u64::from(store_test);
+    header.tier0_counter_next = 1;
     memory.write_record(store_offset + store.lookup_at() as usize, header);
     // U3: `synced[v]` all ones: a vCPU that has not started (or is in its resident) holds up no link.
     for v in 0..cache::MAX_VCPUS {
@@ -1206,6 +1477,11 @@ fn prepare_at_alias_with_answer_mb(
             pool_layout,
         ))
     });
+    let tier0 = if tier0_enabled {
+        Some(Tier0Backing::open(counters_offset, debug.translation.tier0_dump.as_deref())?)
+    } else {
+        None
+    };
     Ok(Backing {
         memory,
         n,
@@ -1220,6 +1496,7 @@ fn prepare_at_alias_with_answer_mb(
         io_counts: io::WindowCounters::default(),
         pool,
         debug,
+        tier0,
     })
 }
 /// Whether this host reports Arm feature `name` (`sysctl hw.optional.arm.<name>` = 1; absent or unreadable: no). Only the
@@ -4941,6 +5218,10 @@ pub struct Compiler {
     /// The VM's debug settings ([`crate::debug`]): `inline_gather`, `inline_string` and the probe's hidden features come
     /// from them at [`Compiler::new`]; `translation.record_requests` is read at each request ([`Compiler::record_request`]).
     pub(crate) debug: Arc<crate::debug::Settings>,
+    /// Tier-0 experiment: shared backing handle + last `fexc` round trip and pending request trace record.
+    pub(crate) tier0: Option<Arc<Tier0Backing>>,
+    last_fexc_ns: u64,
+    last_tier0_req: Option<Tier0Req>,
 }
 /// The afp row's bit in `supported` (the features fexc is told): [`Cpu::no_afp`] is its complement.
 const AFP: usize = admission::index("afp");
@@ -5182,6 +5463,9 @@ impl Compiler {
             noted: Vec::new(),
             objects: None,
             debug: Arc::default(),
+            tier0: None,
+            last_fexc_ns: 0,
+            last_tier0_req: None,
         }
     }
     /// The admitted block for `bytes` at `rip` (only its first instruction if `step`); else the system instruction at
@@ -5532,6 +5816,7 @@ impl Compiler {
     }
     /// Shares or creates the run's answer map governed by `backing`'s unified D9 [`AnswerAllowance`].
     pub fn share_for_backing(&mut self, answers: &std::sync::OnceLock<Arc<Answers>>, backing: &Backing) {
+        self.tier0 = backing.tier0.clone();
         let supported = self.supported;
         let allowance = backing.answers.clone();
         let make_allowance = allowance.clone();
@@ -5543,6 +5828,7 @@ impl Compiler {
     }
     /// Binds this compiler's private answer map to `backing`'s unified D9 [`AnswerAllowance`].
     pub fn use_backing_allowance(&mut self, backing: &Backing) {
+        self.tier0 = backing.tier0.clone();
         if !Arc::ptr_eq(&self.answers.allowance, &backing.answers) {
             self.answers = Answers::with_allowance(self.supported, CAP_ANSWERS, backing.answers.clone());
         }
@@ -6108,6 +6394,7 @@ impl Compiler {
         let force_subprocess = _hook.needs_subprocess();
         #[cfg(not(feature = "testing"))]
         let force_subprocess = false;
+        let fexc_t0 = if self.tier0.is_some() { crate::perf::now() } else { 0 };
         let lib = if force_subprocess { None } else { self.in_process()? };
         let reply = if let Some(lib) = lib {
             let began = Instant::now();
@@ -6157,6 +6444,15 @@ impl Compiler {
             }
             reply
         };
+        if self.tier0.is_some() {
+            self.last_fexc_ns += crate::perf::now().saturating_sub(fexc_t0);
+        }
+        if self.debug.translation.fexc_delay_us > 0 {
+            let target = crate::perf::now().saturating_add(self.debug.translation.fexc_delay_us.saturating_mul(1_000));
+            while crate::perf::now() < target {
+                std::hint::spin_loop();
+            }
+        }
         if reply.code >= 2 {
             return Err(format!(
                 "fexc failed at {rip:#x}: {}",
@@ -6921,6 +7217,12 @@ fn serve(
                 };
             }
             exec::TRANSLATE_HVC if parked.is_none() => {}
+            exec::TIER0_FLUSH_HVC if parked.is_none() => {
+                if let Some(t0) = &compiler.tier0 {
+                    harvest_tier0_epoch(area.memory, area.store, area.store_offset, area.vcpus, t0)?;
+                }
+                continue;
+            }
             other => return Err(format!("unexpected HVC immediate {other:#x}")),
         }
         refill_entropy(area);
@@ -7069,8 +7371,9 @@ fn serve(
             }
             _ => return Err("translation exit without a request".into()),
         };
-        let (began, cr3, rip, gpa, gpa2) = (
+        let (began, t0_began, cr3, rip, gpa, gpa2) = (
             compiler.stamp(),
+            if compiler.tier0.is_some() { crate::perf::now() } else { 0 },
             state.cpu.cr3,
             state.cpu.rip,
             state.fetch[0],
@@ -7084,6 +7387,10 @@ fn serve(
                 exec::REPLY_PARK
             }
         };
+        if let (Some(t0), Some(req)) = (&compiler.tier0, compiler.last_tier0_req.take()) {
+            let total_ns = crate::perf::now().saturating_sub(t0_began);
+            t0.write_request(&req, total_ns);
+        }
         #[cfg(feature = "testing")]
         if parked.is_none() {
             hook.reply(ReplyKind::Translation, area, &mut state);
@@ -7153,6 +7460,9 @@ fn translation(
         .chain(stop_at)
         .filter(|&l| l > rip)
         .min();
+    compiler.last_fexc_ns = 0;
+    compiler.last_tier0_req = None;
+    let t0_before = (compiler.compiles, compiler.hits, compiler.disk_hits, compiler.relocated);
     // S4: and before every armed instruction breakpoint, so each is the first instruction of a block (the resident checks
     // it there); one inside an instruction on this path is never reached and is passed over.
     let mut bp_buf = [0u64; 4];
@@ -7367,6 +7677,46 @@ fn translation(
     state.dispatch_exit = block.dispatch_exit.map_or(0, u64::from);
     state.rep_exits = rep_exit_mask(&block);
     state.sti_first = u64::from(block.sti_first);
+    if let Some(t0) = &compiler.tier0 {
+        let fetched = area.read_record::<u64>(
+            cache::LOOKUP_OFFSET + cache::CONTROL + std::mem::offset_of!(cache::Control, fetched),
+        );
+        let dirty = u8::from(
+            (fetched as u32 & cache::LEAF_DIRTY) != 0
+                || (state.fetch[1] != u64::MAX && ((fetched >> 8) as u32 & cache::LEAF_DIRTY) != 0),
+        );
+        let req_id = t0.next_req_id();
+        state.tier0_req_id = req_id;
+        state.tier0_dirty = u64::from(dirty);
+        if !step && !is_check {
+            let source = if compiler.compiles > t0_before.0 {
+                0
+            } else if compiler.hits > t0_before.1 {
+                1
+            } else if compiler.disk_hits > t0_before.2 {
+                2
+            } else {
+                3
+            };
+            let relocated = u8::from(compiler.relocated > t0_before.3);
+            let gbytes = &bytes[..(block.guest_bytes as usize).min(bytes.len())];
+            compiler.last_tier0_req = Some(Tier0Req {
+                req_id,
+                vcpu: area.vcpu as u8,
+                cpl: state.cpu.cpl as u8,
+                source,
+                relocated,
+                dirty_leaf: dirty,
+                is_block: 1,
+                cr3: state.cpu.cr3,
+                rip,
+                context: state.cpu.code_context(),
+                source_gpa: mapping_frames(rip, block.guest_bytes, state.fetch),
+                fexc_ns: compiler.last_fexc_ns,
+                bytes: gbytes.to_vec(),
+            });
+        }
+    }
     compiler.charge(crate::perf::STAGE, t);
     // The template pool (cross-vCPU reuse plan, chunk 2): a template is published after its admission, once per answer; the
     // resident does not read the pool yet.

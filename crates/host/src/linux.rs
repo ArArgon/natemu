@@ -1683,6 +1683,7 @@ impl Prepared {
         if let Some(e) = supervision.error {
             return Err(e);
         }
+        backing.harvest_tier0()?;
         if supervision.outputs.first().is_none_or(Option::is_none) {
             return Err("vCPU without a result".into());
         }

@@ -942,6 +942,39 @@ argv = ["python3", "tests/bench/sample_report.py", "--profile", "{out}/speedomet
 [suite.cases.speedometer-sample.launch]
 engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off" }
 
+[suite.cases.speedometer-tier0]
+argv = ["python3", "tests/bench/run_speedometer.py", "run", "--emu", "natemu", "--kernel", "{kernel}",
+        "--inputs", "{speedometer_inputs}", "--out", "{out}", "--name", "speedometer-tier0", "--launch", "{launch}",
+        "--natemu", "{natemu}", "--perf-log", "--boots", "1", "--append", "spmaps=1",
+        "--natemu-set", "debug.translation.tier0_dump={out}/tier0_dump"]
+[suite.cases.speedometer-tier0.launch]
+engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off" }
+
+[suite.cases.web-tooling-tier0]
+argv = ["python3", "tests/bench/run_web_tooling.py", "run", "--emu", "natemu", "--kernel", "{kernel}",
+        "--inputs", "{web_tooling_inputs}", "--out", "{out}", "--name", "web-tooling-tier0", "--launch", "{launch}",
+        "--natemu", "{natemu}", "--perf-log", "--append", "wtmaps=1",
+        "--natemu-set", "debug.translation.tier0_dump={out}/tier0_dump"]
+[suite.cases.web-tooling-tier0.launch]
+engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off" }
+
+[suite.cases.speedometer-tier0-delay0]
+argv = ["python3", "tests/bench/run_speedometer.py", "run", "--emu", "natemu", "--kernel", "{kernel}",
+        "--inputs", "{speedometer_inputs}", "--out", "{out}", "--name", "speedometer-tier0-delay0", "--launch", "{launch}",
+        "--natemu", "{natemu}", "--boots", "1",
+        "--natemu-set", "debug.run.perf_log={out}/boot-1.perf"]
+[suite.cases.speedometer-tier0-delay0.launch]
+engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+
+[suite.cases.speedometer-tier0-delay10]
+argv = ["python3", "tests/bench/run_speedometer.py", "run", "--emu", "natemu", "--kernel", "{kernel}",
+        "--inputs", "{speedometer_inputs}", "--out", "{out}", "--name", "speedometer-tier0-delay10", "--launch", "{launch}",
+        "--natemu", "{natemu}", "--boots", "1",
+        "--natemu-set", "debug.run.perf_log={out}/boot-1.perf",
+        "--natemu-set", "debug.translation.fexc_delay_us=10"]
+[suite.cases.speedometer-tier0-delay10.launch]
+engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+
 # The desktop profile (tests/bench/run_desktop.py; tier debug, docs/dev/testing.md "The debug tier"): a KDE Plasma 6
 # Wayland session on the Bochs display (input desktop-inputs, tools/bench/desktop: Debian 13's Plasma, Konsole, Dolphin,
 # Chromium, Firefox ESR, llvmpipe, on an ext4 disk), 4 vCPUs, 8 GiB, the kernel's mitigations at their defaults with

@@ -1096,6 +1096,7 @@ pub(crate) mod tests {
             io_counts: WindowCounters::default(),
             pool: None,
             debug: Arc::default(),
+            tier0: None,
         }
     }
     fn read(b: &Backing, at: usize, len: usize) -> Vec<u8> {

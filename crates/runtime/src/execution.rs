@@ -3721,8 +3721,8 @@ unsafe fn checked(s: &mut State, target: CheckedTarget) -> bool {
             }
             let code_same = if pic {
                 // (The translation's code as its link points were admitted: links may have patched it since.)
-                let at = cache::code_write_va() + u64::from(t.code);
-                let and = unsafe { ((at - 4) as *const u32).read_volatile() };
+                let at = cache::code_write_va() + (cache::block_full_entry(t) - cache::exec_code_va());
+                let and = unsafe { (at as *const u32).read_volatile() };
                 and == natemu_abi::pic::AND_PAGE
                     && cache::placed_size(&h) == t.code_size
                     && natemu_abi::pic::proved(
@@ -4613,6 +4613,13 @@ unsafe fn try_enter(s: &mut State, target_id: Option<u32>) {
     for at in [frame::SIMD_FLAGS, frame::X87_PENDING, frame::X87_RUN] {
         unsafe { (FRAME_VA as *mut u8).add(at as usize).write_volatile(0) };
     }
+    if cache::control().tier0_enabled != 0 {
+        unsafe {
+            (FRAME_VA as *mut u64)
+                .byte_add(frame::TIER0_COUNTERS as usize)
+                .write_volatile(cache::control().tier0_counters_va)
+        };
+    }
     post_pending(s, true);
     // The frame generated code is entered with, built in place: these fields are written unconditionally at every
     // entry (never on some paths only: the zero check cannot see a stale one), and nothing writes the others, so they stay zero (zeroed at `start`; the host checks it at every stop, `entry_frame_rest_zero`).
@@ -4704,7 +4711,7 @@ unsafe fn try_enter(s: &mut State, target_id: Option<u32>) {
         // shared translation entered with no record does not say it.)
         match test {
             cache::PIC_TEST_AND => (f.x[0], pc) = (s.cpu.rip, cache::block_full_entry(code)),
-            cache::PIC_TEST_STR => (f.x[0], pc) = (s.cpu.rip & !0xfff, cache::block_code_va(code)),
+            cache::PIC_TEST_STR => (f.x[0], pc) = (s.cpu.rip & !0xfff, cache::block_full_entry(code) + 4),
             _ => {}
         }
         if matches!(
@@ -5056,24 +5063,21 @@ fn in_stub(b: &Block, elr: u64) -> bool {
 /// Target guest RIP for an entry stop at `elr` in `b`, plus the PIC entry slot index (`0..=2`) if `b` is shared.
 fn entered_rip(frame: &NativeFrame, b: &Block, elr: u64) -> (u64, Option<usize>) {
     let full = cache::block_full_entry(b);
-    let code = cache::block_code_va(b);
     let entry = cache::block_entry(b);
+    let stub_end = if b.flags & cache::TIER0 != 0 { entry + 32 } else { entry + 4 };
     // U6: in a position-independent translation's guard stub nothing of the block ran and x0 is the RIP it was
     // entered for (no stub word writes x0).
     if b.flags & (cache::PIC | cache::GUARDED) == cache::PIC | cache::GUARDED && in_stub(b, elr) {
         return (frame.x[0], None);
     }
-    if b.flags & cache::PIC != 0 && [full, code, entry].contains(&elr) {
-        let word = [full, code, entry]
-            .iter()
-            .position(|&e| e == elr)
-            .unwrap_or(2);
-        let rip = match word {
-            0 => frame.x[0],
-            1 => frame.x[0] & !0xfff | b.rip & 0xfff,
-            _ => cache::running_rip(b),
-        };
-        (rip, Some(word))
+    if b.flags & cache::PIC != 0 && (elr == full || elr == full + 4 || (elr >= entry && elr < stub_end)) {
+        if elr == full {
+            (frame.x[0], Some(0))
+        } else if elr == full + 4 {
+            (frame.x[0] & !0xfff | b.rip & 0xfff, Some(1))
+        } else {
+            (cache::running_rip(b), Some(2))
+        }
     } else {
         (b.rip, None)
     }
@@ -5090,7 +5094,13 @@ unsafe fn resume_interrupted(s: &State, frame: &NativeFrame, elr: u64, spsr: u64
         }
         let pc = probe_returns_to(frame, elr);
         let Some(b) = cache::block_at(pc) else { halt(s, stop::BAD_STOP) };
-        if pc == elr && in_stub(b, elr) {
+        let full = cache::block_full_entry(b);
+        let entry = cache::block_entry(b);
+        let in_counter = b.flags & cache::TIER0 != 0 && elr >= entry && elr < entry + 32;
+        if pc == elr && (in_stub(b, elr) || in_counter || (b.flags & cache::PIC != 0 && elr >= full && elr < entry)) {
+            if in_counter && elr == entry + 28 {
+                cache::adjust_tier0_count(b.tier0_slot, -1);
+            }
             unsafe { resume_boundary(*s, frame, elr, entered_rip(frame, b, elr).0, false) }
         }
         cache::control().rearms += 1;
@@ -5116,14 +5126,31 @@ unsafe fn resume_interrupted(s: &State, frame: &NativeFrame, elr: u64, spsr: u64
 /// return its `adr` made: moved too ([`cache::stub_return`]).
 unsafe fn into_tail(f: *mut NativeFrame, elr: u64, pc: u64, b: &Block, t: &Block) -> u64 {
     let t_code = cache::block_code_va(t);
+    let full = cache::block_full_entry(b);
+    let entry = cache::block_entry(b);
     // A deferred stop can reach the full PIC entry before its page-base AND. That word precedes
     // the copied code. Perform its non-flag-setting AND and resume at the copied STORE_BASE.
-    if b.flags & cache::PIC != 0 && elr == pc && pc == cache::block_full_entry(b) {
+    if b.flags & cache::PIC != 0 && elr == pc && pc == full {
         unsafe { (*f).x[0] &= !0xfff };
+        if b.flags & cache::TIER0 != 0 {
+            cache::adjust_tier0_count(b.tier0_slot, 1);
+        }
         if cache::control().stop_test == area::STOP_TEST_REP_ENTRY && b.starts_with_rep() {
             cache::control().tails[tail::REP_SCHEDULE] += 1;
         }
         return t_code;
+    }
+    if b.flags & cache::TIER0 != 0 && elr == pc {
+        if b.flags & cache::PIC != 0 && pc == full + 4 {
+            cache::adjust_tier0_count(b.tier0_slot, 1);
+            return t_code;
+        }
+        if pc >= entry && pc < entry + 32 {
+            if pc < entry + 28 {
+                cache::adjust_tier0_count(b.tier0_slot, 1);
+            }
+            return t_code + u64::from(natemu_abi::execution::ENTRY_OFFSET);
+        }
     }
     let to = t_code + cache::native_offset(b, pc);
     use natemu_abi::execution::probe;
@@ -5245,20 +5272,22 @@ unsafe fn step_taken(frame: &NativeFrame, elr: u64, spsr: u64) -> ! {
         if let Some(b) = cache::block_at(elr) {
             let full = cache::block_full_entry(b);
             let entry = cache::block_entry(b);
+            let body = cache::block_body_entry(b);
+            let stub_end = entry + if b.flags & cache::TIER0 != 0 { 32 } else { 0 };
             let in_pic_prologue = b.flags & cache::PIC != 0
                 && prev_rf_pc >= full
                 && prev_rf_pc < elr
-                && elr <= entry;
+                && if b.flags & cache::TIER0 != 0 { elr < stub_end } else { elr <= entry };
             let in_first_guest_insn = stepping == area::STEPPING_STOP
-                && elr > entry
-                && (prev_rf_pc == entry
+                && (elr > body || (b.flags & cache::TIER0 != 0 && elr >= body))
+                && ((prev_rf_pc >= entry && prev_rf_pc <= stub_end)
                     || (b.flags & cache::PIC != 0
                         && prev_rf_pc >= full
-                        && prev_rf_pc <= entry))
+                        && prev_rf_pc <= stub_end))
                 && cache::sites(b)
                     .iter()
                     .any(|s| s.guest_offset == 0 && u64::from(s.native_offset) >= cache::native_offset(b, elr));
-            if in_pic_prologue {
+            if in_pic_prologue || (b.flags & cache::TIER0 != 0 && prev_rf_pc >= entry && prev_rf_pc < elr && elr < stub_end) {
                 cache::control().rf_entry_pc = elr;
             } else if in_first_guest_insn {
                 cache::control().rf_entry_pc = prev_rf_pc;
@@ -5526,27 +5555,39 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring:
     // not only the exact `shadow_entry` word the block was entered at.
     let full = cache::block_full_entry(b);
     let entry = cache::block_entry(b);
+    let stub_end = entry + if b.flags & cache::TIER0 != 0 { 28 } else { 0 };
+    let in_counter = b.flags & cache::TIER0 != 0 && elr >= entry && elr < entry + 32;
     let shadowed_entry = s.shadow_entry != 0
         && (s.shadow_entry == elr
+            || (b.flags & cache::TIER0 != 0
+                && s.shadow_entry >= entry
+                && s.shadow_entry <= stub_end
+                && elr >= s.shadow_entry
+                && elr <= stub_end)
             || (b.flags & cache::PIC != 0
                 && s.shadow_entry >= full
-                && s.shadow_entry <= entry
+                && s.shadow_entry <= stub_end
                 && elr >= s.shadow_entry
-                && elr <= entry));
+                && elr <= stub_end));
     // (Frame-keyed plan 8.2, D5: a guarded block's stub is before its first word: nothing of it ran, the RIP is its own.)
     let in_guard = in_stub(b, elr);
-    let at_entry = elr == entry || (b.flags & cache::PIC != 0 && elr < entry && elr >= full);
+    let at_entry = elr == entry || in_counter || (b.flags & cache::PIC != 0 && elr < entry && elr >= full);
     let rf_pc = cache::control().rf_entry_pc;
     let rf_entry = at_entry
         && s.mid_string == 0
         && s.cpu.rflags & RFLAGS_RF != 0
         && rf_pc != 0
         && (rf_pc == elr
+            || (b.flags & cache::TIER0 != 0
+                && rf_pc >= entry
+                && rf_pc <= stub_end
+                && elr >= rf_pc
+                && elr <= stub_end)
             || (b.flags & cache::PIC != 0
                 && rf_pc >= full
-                && rf_pc <= entry
+                && rf_pc <= stub_end
                 && elr >= rf_pc
-                && elr <= entry));
+                && elr <= stub_end));
     let linked_entry = at_entry
         && s.mid_string == 0
         && s.cpu.rflags & RFLAGS_RF != 0
@@ -5556,6 +5597,9 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring:
             && (b.flags & cache::STEP != 0
                 || (!b.starts_with_rep() && !shadowed_entry && !rf_entry)))
     {
+        if in_counter && elr == entry + 28 {
+            cache::adjust_tier0_count(b.tier0_slot, -1);
+        }
         let mut s = at_once(s, entered);
         if in_guard || linked_entry {
             // A cross-page link, L1/self-link, or PIC entry after predecessor retirement: clear stale RF.

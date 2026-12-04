@@ -2954,6 +2954,7 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &natemu_launch::config::Confi
                 Ok(())
             });
             let supervision = owners::supervise(n, &prepare, &body, &cancelled);
+            let _ = backing.harvest_tier0();
             if let Some(report) = backing.pool_report() {
                 eprintln!("{report}");
             }

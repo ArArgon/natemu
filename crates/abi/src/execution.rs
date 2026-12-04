@@ -67,6 +67,8 @@ pub const fn mode_accepted(mode: u64) -> bool {
 }
 /// Resident → host: translate at `cpu.rip` (state record holds the request).
 pub const TRANSLATE_HVC: u64 = 0x4b;
+/// Resident → host (experiment): harvest per-block tier-0 counters before store reclamation clears the epoch.
+pub const TIER0_FLUSH_HVC: u64 = 0x4c;
 /// The GIC SGI a resident sends a peer to stop it ([`STOP_WORD`]; `ICC_SGI1R_EL1`). The host's doorbell for vCPU v is
 /// the SPI `spi_base + v` (`hv_gic_set_spi`), routed to it.
 pub const KICK_SGI: u64 = 1;
@@ -812,6 +814,8 @@ pub mod cache {
             /// U3: direct links tried since the store was last emptied (raised BEFORE the linker reads the limits): a
             /// vCPU whose limits change flushes only if this is not 0 when read AFTER it published them.
             pub direct_links: u64,
+            /// Tier-0 experiment: monotonic dense counter index allocated per placed executable block (starts at 1).
+            pub tier0_counter_next: u64,
         }
         /// U2/U3 (shared-code plan section 4): `synced[v]`, an `AtomicU64` at lookup-span offset
         /// `SYNCED_OFFSET + SYNCED_STRIDE * v`, a cache line of its own a vCPU: all ones while v is in its resident, else
@@ -2384,6 +2388,9 @@ pub mod cache {
         pub mtrr_gen: u64,
         /// Non-PCID (`CR4.PCIDE == 0`) slot validation outcomes ([`root_cache_stat`]).
         pub root_cache_stats: [u64; root_cache_stat::COUNT],
+        /// Tier-0 experiment: nonzero when EL0 counter instrumentation is enabled, plus this vCPU's EL0 counter base VA.
+        pub tier0_enabled: u64,
+        pub tier0_counters_va: u64,
     }
     /// Non-PCID (`CR4.PCIDE == 0`) slot validation counters ([`Control::root_cache_stats`]).
     pub mod root_cache_stat {
@@ -3133,14 +3140,20 @@ pub mod cache {
         /// test fired at its RIP ([`Control::x87_varied`]) never uses it again: it places a copy without a guess, and both
         /// stay in the L2 under one key.
         pub spec: u32,
-        pub _pad_spec: u32,
+        /// Tier-0 experiment: dense counter slot (`1..TIER0_MAX_COUNTERS`), 0 if uncounted.
+        pub tier0_slot: u32,
         /// U3: the counter read after its code's synchronization completed (shared-code plan section 4): a direct link
         /// into it is written only when every other vCPU's `synced` is beyond it.
         pub stamp: u64,
         /// U2: the vCPUs (bits) other than its placer that have adopted it (an `AtomicU64`, set once a vCPU): what tells a
         /// first adoption, a host or pool request saved, from a later L1 refill of the same block.
         pub adopters: u64,
-        pub _pad_adopters: u64,
+        /// Tier-0 experiment: low 8 bits = `tier0_kind`, bit 8 = dirty fetch leaf, bits 32..64 = parent block id.
+        pub tier0_extra: u64,
+        /// Tier-0 experiment: originating host `req_id` (for `PLACE`/`COPY`/`SHARE`) or guest-byte FNV-1a hash (`POOL`).
+        pub tier0_req_id: u64,
+        /// Tier-0 experiment: CR3 active when this block record was placed.
+        pub tier0_cr3: u64,
     }
     pub const BLOCK_UNREADY: u32 = 0;
     pub const BLOCK_READY: u32 = 1 << 0;
@@ -3209,9 +3222,57 @@ pub mod cache {
     /// it enters the block only if the code TLB holds the block's page and frame ([`ctlb_entry`]), so they outlive CR3 loads.
     /// (Bits 16-23 hold the relocations' count, [`RELOCS_SHIFT`].)
     pub const GUARDED: u32 = 1 << 24;
-    const _: () = assert!(TAIL_FLAG & (GUARDED | (MAX_RELOCS << RELOCS_SHIFT) | 0xffff) == 0);
+    /// Tier-0 experiment: block has an 8-word EL0 counter stub before its entry (and at `hot + 4` when split).
+    pub const TIER0: u32 = 1 << 26;
+    const _: () = assert!((TAIL_FLAG | TIER0) & (GUARDED | (MAX_RELOCS << RELOCS_SHIFT) | 0xffff) == 0);
     /// The guard stub's bytes (12 words), before a [`GUARDED`] block's code, keeping it 16-byte aligned.
     pub const GUARD_LEAD: u32 = 64;
+    /// Tier-0 experiment: 8 words (32 bytes, 16-byte aligned) holding the 7-word EL0 counter increment + branch to body.
+    pub const COUNTER_LEAD: u32 = 32;
+    /// Tier-0 experiment: per-vCPU EL0 counter buffer (`16 * 2 MiB = 32 MiB`, `4M` `u64` entries).
+    pub const TIER0_COUNTERS_BLOCKS: usize = 16;
+    pub const TIER0_COUNTERS_BYTES: usize = TIER0_COUNTERS_BLOCKS * BLOCK;
+    pub const TIER0_MAX_COUNTERS: usize = TIER0_COUNTERS_BYTES / 8;
+    pub mod tier0_kind {
+        pub const PLACE: u64 = 1;
+        pub const COPY: u64 = 2;
+        pub const POOL: u64 = 3;
+        pub const SHARE: u64 = 4;
+    }
+    /// EL0 counter array VA for a vCPU whose `guest_state_va` is `va` (disjoint 1 GiB slot in `GUEST_STATE_SLOT`).
+    pub const fn tier0_counters_va_for(va: u64) -> u64 {
+        let slot1 = ((va >> 30) & 511) ^ 1;
+        (va & !((1u64 << 39) - 1)) | (slot1 << 30)
+    }
+    /// Emits the 8-word ARM64 EL0 counter stub (preserves `x0`, `x3..x27`, `x28`, `x29..x30`, `sp`, and NZCV; uses only `x1`, `x2`).
+    pub const fn tier0_stub_words(slot: u32, word7_target: u64, word7_at: u64) -> [u32; 8] {
+        let byte_off = (slot as u64) * 8;
+        let lo = (byte_off & 0xffff) as u32;
+        let hi = ((byte_off >> 16) & 0xffff) as u32;
+        let rel = word7_target.wrapping_sub(word7_at) as i64;
+        let disp = ((rel >> 2) as u32) & 0x03ff_ffff;
+        [
+            0xf940_0000 | ((super::frame::TIER0_COUNTERS / 8) << 10) | (28 << 5) | 1,
+            0xd280_0000 | (lo << 5) | 2,
+            0xf2a0_0000 | (hi << 5) | 2,
+            0x8b02_0021,
+            0xf940_0022,
+            0x9100_0442,
+            0xf900_0022,
+            0x1400_0000 | disp,
+        ]
+    }
+    /// FNV-1a 64-bit hash for joining pool-copied guest bytes.
+    pub const fn fnv1a64(bytes: &[u8]) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut i = 0;
+        while i < bytes.len() {
+            h ^= bytes[i] as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+            i += 1;
+        }
+        h
+    }
     /// Bytes before a position-independent block's `code`: three words left zero (`udf`) and the `and`, keeping FEX's
     /// code 16-byte aligned as placed blocks are (its literal slots; x86 AC runs generated code with SCTLR_EL1.A): the
     /// design's 16-byte shift of FEX's body.
@@ -3227,12 +3288,28 @@ pub mod cache {
         pub fn code_va(&self) -> u64 {
             self.code_va_at(CODE_VA)
         }
-        /// Its body entry in executable code base `base`.
-        pub fn entry_at(&self, base: u64) -> u64 {
+        /// Leading counter stub bytes (`COUNTER_LEAD` when [`TIER0`] is set, else 0).
+        pub fn counter_lead(&self) -> u32 {
+            if self.flags & TIER0 != 0 { COUNTER_LEAD } else { 0 }
+        }
+        /// Where the admitted body starts in executable code base `base` (after any counter stub).
+        pub fn body_entry_at(&self, base: u64) -> u64 {
             if self.hot_size != 0 {
                 base + self.hot_body() + u64::from(super::ENTRY_OFFSET)
             } else {
                 self.code_va_at(base) + u64::from(super::ENTRY_OFFSET)
+            }
+        }
+        /// Its body entry in executable code base `base` (hits the [`TIER0`] counter stub first when enabled).
+        pub fn entry_at(&self, base: u64) -> u64 {
+            if self.flags & TIER0 != 0 {
+                if self.hot_size != 0 {
+                    base + u64::from(self.hot) + 4
+                } else {
+                    self.code_va_at(base) - u64::from(COUNTER_LEAD)
+                }
+            } else {
+                self.body_entry_at(base)
             }
         }
         /// Its body entry: after the code header (a [`PIC`] block: after its full entry's two words, the page base
@@ -3243,7 +3320,7 @@ pub mod cache {
         /// Where an entry with x0 = its RIP enters in executable code base `base`.
         pub fn full_entry_at(&self, base: u64) -> u64 {
             if self.flags & PIC != 0 {
-                self.code_va_at(base) - 4
+                self.code_va_at(base) - if self.flags & TIER0 != 0 { 40 } else { 4 }
             } else if self.flags & GUARDED != 0 {
                 self.guard_entry_at(base)
             } else {
@@ -3260,9 +3337,9 @@ pub mod cache {
             self.code_va_at(base) - u64::from(self.guard_lead())
         }
         /// U6: the bytes from a [`GUARDED`] block's stub to its code: [`GUARD_LEAD`], and a position-independent
-        /// translation's own lead ([`PIC_LEAD`]) after the stub.
+        /// translation's own lead ([`PIC_LEAD`]) after the stub (plus [`COUNTER_LEAD`] when [`TIER0`] is set).
         pub fn guard_lead(&self) -> u32 {
-            GUARD_LEAD + if self.flags & PIC != 0 { PIC_LEAD } else { 0 }
+            GUARD_LEAD + if self.flags & PIC != 0 { PIC_LEAD } else { 0 } + self.counter_lead()
         }
         /// U6: the stub's word whose `adr` names it at a miss ([`GUARD_MISS_ADR`], [`GUARD_MISS_ADR_PIC`]).
         pub fn guard_miss_adr(&self) -> u64 {
@@ -3273,7 +3350,7 @@ pub mod cache {
         pub fn guard_stub(&self, guest_state_va: u64) -> [u32; 16] {
             let at = self.code as u64 - self.guard_lead() as u64;
             if self.flags & PIC != 0 {
-                guard_words_pic(at, self.code as u64 - 4, self.source_gpa[0], self.page_generations[0], guest_state_va)
+                guard_words_pic(at, self.full_entry() - CODE_VA, self.source_gpa[0], self.page_generations[0], guest_state_va)
             } else {
                 guard_words(at, self.entry() - CODE_VA, self.rip, self.source_gpa[0], self.page_generations[0], guest_state_va)
             }
@@ -3296,16 +3373,16 @@ pub mod cache {
         /// The value [`Block::hot_body`] holds for a block split at `hot_size` with its hot copy at `hot`.
         pub fn hot_body_for(&self) -> u32 {
             let (e, n) = self.exits();
-            self.hot + 4 * e[..n].iter().filter(|&&x| x > self.hot_size).count() as u32
+            self.hot + self.counter_lead() + 4 * e[..n].iter().filter(|&&x| x > self.hot_size).count() as u32
         }
         /// Hot/cold, a split block: each exit word's code-area offset and its trampoline's: in place for an exit in its body
         /// or right after it (`hot_body + offset`), else one of the words before its body, in exit order.
         pub fn trampolines(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
             let (e, n) = self.exits();
-            let (code, hot, body, h) = (u64::from(self.code), u64::from(self.hot), self.hot_body(), self.hot_size);
+            let (code, hot, body, h, lead) = (u64::from(self.code), u64::from(self.hot), self.hot_body(), self.hot_size, u64::from(self.counter_lead()));
             let after = e[..n].iter().position(|&x| x > h).unwrap_or(n);
             (0..if h != 0 { n } else { 0 }).map(move |i| {
-                let at = if e[i] <= h { body + u64::from(e[i]) } else { hot + 4 * (i - after + 1) as u64 };
+                let at = if e[i] <= h { body + u64::from(e[i]) } else { hot + lead + 4 * (i - after + 1) as u64 };
                 (code + u64::from(e[i]), at)
             })
         }
@@ -3350,9 +3427,9 @@ pub mod cache {
                 - if self.flags & GUARDED != 0 {
                     self.guard_lead()
                 } else if self.flags & PIC != 0 {
-                    4
+                    if self.flags & TIER0 != 0 { 40 } else { 4 }
                 } else {
-                    0
+                    self.counter_lead()
                 }
         }
         /// Link point `offset` (a native offset in the block, 0 = none) is the self-exit of the REP string instruction
@@ -3663,6 +3740,8 @@ pub mod frame {
     /// full entry and by the resident's entry into one; read by its rewritten guest-RIP moves. Guest-writable, as the rest
     /// of the page: the resident never trusts it.
     pub const PAGE_BASE: u32 = 0x18;
+    /// Tier-0 experiment: per-vCPU EL0 counter array base VA, written by resident into the last qword of the frame page.
+    pub const TIER0_COUNTERS: u32 = 0xff8;
     /// Perf chunk 25: MXCSR at the block's entry (the bank's: its controls and the exception flags banked so far), 4 bytes in
     /// FEX's `CPUState::mxcsr` (no generated code but STMXCSR's reads it), written by the resident at every entry and never read
     /// back. A translated STMXCSR/VSTMXCSR stores it with the flags FPSR and [`SIMD_FLAGS`] gathered since, as the bank would.
@@ -6290,6 +6369,9 @@ pub struct State {
     pub x87_guess: u64,
     /// Fix 2 (trap-once sticky FP flags): 1 while running a 32-bit masked fast-mode block entered under `--fp-trap-flags`.
     pub fp_trap_flags: u64,
+    /// Tier-0 experiment: host-assigned monotonic request id and dirty fetch-leaf bit for `cache::place`.
+    pub tier0_req_id: u64,
+    pub tier0_dirty: u64,
 }
 /// The default of [`State::halt_poll_max_us`]. Measured on an M2 Max (November 14, 2026; depth-1 4 KiB direct reads over
 /// virtio-PCI, host CPU per request in brackets). At 2 vCPUs, without polling: 68-70 MB/s (68-70 us). 15 us: 74-85 MB/s
@@ -6429,6 +6511,8 @@ impl State {
             halt_poll: 0,
             x87_guess: 0,
             fp_trap_flags: 0,
+            tier0_req_id: 0,
+            tier0_dirty: 0,
         }
     }
 }

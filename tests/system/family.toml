@@ -52,6 +52,9 @@ smoke = true
 argv = ["tests/system/run_cpu_model.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 smoke = true
 
+[suite.cases."tier0-verify"]
+argv = ["tests/system/run_tier0.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+
 [suite.cases."cpu-model-mutated"]
 argv = ["tests/system/run_cpu_model.py", "--mutate", "--expect-fail", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 

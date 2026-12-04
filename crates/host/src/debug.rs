@@ -89,6 +89,17 @@ pub struct Translation {
     pub record_requests: Option<PathBuf>,
     /// Use the fexc --serve subprocess instead of in-process libfexc.dylib (default off).
     pub fexc_subprocess: bool,
+    /// Tier-0 experiment: enable EL0 per-block execution counters (`debug.translation.tier0_counters`).
+    pub tier0_counters: bool,
+    /// Tier-0 experiment: output directory for per-request and per-epoch block/counter binary traces.
+    pub tier0_dump: Option<PathBuf>,
+    /// Tier-0 experiment: artificial spin-wait delay added after each fresh `fexc` reply, in microseconds.
+    pub fexc_delay_us: u64,
+}
+impl Translation {
+    pub fn tier0_enabled(&self) -> bool {
+        self.tier0_counters || self.tier0_dump.is_some()
+    }
 }
 impl Default for Translation {
     fn default() -> Self {
@@ -111,6 +122,9 @@ impl Default for Translation {
             hide_features: Vec::new(),
             record_requests: None,
             fexc_subprocess: false,
+            tier0_counters: false,
+            tier0_dump: None,
+            fexc_delay_us: 0,
         }
     }
 }

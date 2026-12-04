@@ -166,6 +166,12 @@ keys! {
         |s, t| s.translation.record_requests = path(t);
     translation.fexc_subprocess: Kind::Bool, "false", "use the fexc --serve subprocess instead of in-process libfexc.dylib",
         |s, t| s.translation.fexc_subprocess = boolean(t)?;
+    translation.tier0_counters: Kind::Bool, "false", "tier-0 experiment: EL0 per-block execution counters",
+        |s, t| s.translation.tier0_counters = boolean(t)?;
+    translation.tier0_dump: Kind::Path, "", "tier-0 experiment: output directory for request and block traces (implies tier0_counters)",
+        |s, t| s.translation.tier0_dump = path(t);
+    translation.fexc_delay_us: Kind::Unsigned, "0", "tier-0 experiment: artificial spin delay in microseconds added after each fresh fexc reply",
+        |s, t| s.translation.fexc_delay_us = unsigned(t)?;
 
     store.code_limit: Kind::Unsigned, "", "the store's code limit (unset: the layout's)",
         |s, t| s.store.code_limit = optional(t)?;
@@ -311,7 +317,7 @@ pub(crate) mod tests {
         let mut sorted = declared.clone();
         sorted.sort();
         assert_eq!(found, sorted);
-        assert_eq!(KEYS.len(), 49);
+        assert_eq!(KEYS.len(), 52);
         // Groups appear in one run each (the listing's grouping).
         let mut groups: Vec<&str> = KEYS.iter().map(|k| k.group).collect();
         groups.dedup();

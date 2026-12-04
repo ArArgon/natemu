@@ -460,6 +460,32 @@ pub(crate) fn guest_state_alias(memory: &Memory, window: usize, target: usize, v
     );
 }
 
+/// Tier-0 experiment: maps a vCPU's 32 MiB EL0-RW counter array into a disjoint 1 GiB slot of `GUEST_STATE_SLOT`.
+pub(crate) fn tier0_counters_alias(
+    memory: &Memory,
+    window: usize,
+    va: u64,
+    counters_ipa: u64,
+    l2_offset: usize,
+) {
+    use natemu_abi::execution::{GUEST_STATE_TABLES, GUEST_STATE_USER_TABLES, cache};
+    assert!(natemu_abi::execution::guest_state_alias_valid(va));
+    assert_eq!(counters_ipa % cache::BLOCK as u64, 0);
+    assert_eq!(l2_offset % 4096, 0);
+    let [l1, _, _] = GUEST_STATE_TABLES;
+    let [user_l1, _] = GUEST_STATE_USER_TABLES;
+    let c_va = cache::tier0_counters_va_for(va);
+    let idx1 = ((c_va >> 30) & 511) as usize * 8;
+    assert_eq!((c_va >> 21) & 511, 0);
+    for b in 0..cache::TIER0_COUNTERS_BLOCKS {
+        let ipa = counters_ipa + (b * cache::BLOCK) as u64;
+        memory.word(l2_offset + b * 8, ipa | BLOCK | EL0_DATA | PXN | UXN);
+    }
+    let l2_table = IPA + l2_offset as u64 + 3;
+    memory.word(window + l1 + idx1, l2_table);
+    memory.word(window + user_l1 + idx1, l2_table);
+}
+
 /// The resident's alias of the VM's mapped device memory ([`crate::vm::MappingPlan`]): each region's EL1 read/write,
 /// never executable, onto the IPA the VM maps it at. Their targets lie past the backing (backing-relative offsets, as
 /// every span's: `map_private` only adds `IPA`), 2 MiB-aligned as the plan places them.

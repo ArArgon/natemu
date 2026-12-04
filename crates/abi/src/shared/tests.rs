@@ -732,6 +732,7 @@ fn store_header_barrier_slicing_and_atomics() {
         armed: 0,
         gen16_wraps: 0,
         direct_links: 0,
+        tier0_counter_next: 1,
     };
     let vcpus = 3usize;
     assert!(vcpus < MAX_VCPUS);

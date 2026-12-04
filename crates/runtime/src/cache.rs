@@ -18,12 +18,12 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 use natemu_abi::code_object::{Header, Reloc, Site};
 pub use crate::cache_s1::{MappedPage, PublishOutcome, state_acquire};
 pub use natemu_abi::execution::cache::{
-    BLOCK_DEAD, BLOCK_READY, BLOCK_UNSHAREABLE, Block, CODE_VA, DEAD, DISPATCH, DISPATCH_MISS,
+    BLOCK_DEAD, BLOCK_READY, BLOCK_UNSHAREABLE, Block, CODE_VA, COUNTER_LEAD, DEAD, DISPATCH, DISPATCH_MISS,
     FLUSH, GUARDED, GUARD_LEAD, HV_TLB, INSTANCE, LEAF_DIRTY, MAX_VCPUS, PAGES, PIC,
     PIC_LEAD, PIC_TEST_AND, PIC_TEST_BODY, PIC_TEST_FORGE, PIC_TEST_FORGE_HALF,
     PIC_TEST_FORGE_NONCANONICAL, PIC_TEST_STR, PIC_TEST_SVC, RELOCATABLE, REUSE_CHECK, REUSE_OFF,
-    SHADOWS, STEP, DROPS, DROP_SLOTS, STI_FIRST, SYSTEM, TAIL_FLAG, TRANSLATION, UNSHAREABLE,
-    WALK_GLOBAL, WALK_LARGE, head_pc, is_dispatch_pc, store,
+    SHADOWS, STEP, DROPS, DROP_SLOTS, STI_FIRST, SYSTEM, TAIL_FLAG, TIER0, TRANSLATION,
+    UNSHAREABLE, WALK_GLOBAL, WALK_LARGE, head_pc, is_dispatch_pc, store,
 };
 use core::sync::atomic::Ordering::{Acquire, Release};
 use natemu_abi::execution::cache::{MAX_RELOCS, RELOCS_SHIFT};
@@ -99,7 +99,8 @@ fn split_point(
         return (0, 0);
     }
     let after = e[..n].iter().filter(|&&x| u64::from(x) > h).count() as u64;
-    (h as u32, 4 * after + h)
+    let extra = if tier0_on() { u64::from(COUNTER_LEAD) } else { 0 };
+    (h as u32, extra + 4 * after + h)
 }
 /// Hot/cold: makes the hot copy of the block `b` (its record as it will be filed: `code`, `hot`, `hot_size`, links and
 /// computed exit; its code placed and relocated), each branch going where its target is now (a word of its body or its first
@@ -141,6 +142,10 @@ fn split(b: &mut Block, sites: impl Iterator<Item = Site>) -> bool {
         }
     }
     b.patch = patch;
+    if b.flags & TIER0 != 0 {
+        let hot_target = body + u64::from(natemu_abi::execution::ENTRY_OFFSET);
+        write_counter_stub(u64::from(b.hot) + 4, b.tier0_slot, hot_target);
+    }
     let from = u64::from(b.hot) + 4;
     synchronize_code(code_write_va() + from, exec_code_va() + from, (body + h + 4 - from) as usize);
     // M2 task 4: the run's end of a top x87 run test is cold; its return goes to the hot copy's third word, not the cold
@@ -295,6 +300,45 @@ pub fn block_code_va(b: &Block) -> u64 {
 }
 pub fn block_entry(b: &Block) -> u64 {
     b.entry_at(exec_code_va())
+}
+pub fn block_body_entry(b: &Block) -> u64 {
+    b.body_entry_at(exec_code_va())
+}
+pub fn tier0_on() -> bool {
+    control().tier0_enabled != 0
+}
+fn alloc_tier0_slot() -> u32 {
+    let slot = unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).tier0_counter_next) }
+        .fetch_add(1, SeqCst);
+    if slot >= area::TIER0_MAX_COUNTERS as u64 {
+        crate::execution::halt_native([slot, area::TIER0_MAX_COUNTERS as u64, 0], natemu_abi::execution::stop::SHADOW);
+    }
+    slot as u32
+}
+fn write_counter_stub(at: u64, slot: u32, body_entry: u64) {
+    let words = area::tier0_stub_words(slot, body_entry, at + 28);
+    let base = code_write_va() + at;
+    for (k, w) in words.into_iter().enumerate() {
+        unsafe { ((base + 4 * k as u64) as *mut u32).write_volatile(w) };
+    }
+}
+pub fn adjust_tier0_count(slot: u32, delta: i64) {
+    let c = control();
+    if c.tier0_enabled == 0 || c.tier0_counters_va == 0 || slot == 0 || slot as usize >= area::TIER0_MAX_COUNTERS {
+        return;
+    }
+    unsafe {
+        let p = (c.tier0_counters_va as *mut u64).add(slot as usize);
+        let cur = p.read_volatile();
+        let next = if delta >= 0 { cur.saturating_add(delta as u64) } else { cur.saturating_sub((-delta) as u64) };
+        p.write_volatile(next);
+    }
+}
+fn state_tier0() -> (u64, u64, u64) {
+    unsafe {
+        let st = &*(STATE_VA as *const State);
+        (st.cpu.cr3, st.tier0_req_id, st.tier0_dirty)
+    }
 }
 pub fn block_full_entry(b: &Block) -> u64 {
     b.full_entry_at(exec_code_va())
@@ -2627,8 +2671,11 @@ pub fn place(
     let (h_at, want) = split_point(staged, &links, dispatch_exit as u32, size, |o| {
         staged_sites.iter().any(|s| natemu_abi::code_object::kind::is_stub_kind(s.kind) && u64::from(s.native_offset) == o)
     });
-    // Frame-keyed plan 8.2: a guarded block's stub before its code.
-    let lead = guard_lead(h.guest_rip, h.guest_bytes, context, source_gpa, walked);
+    // Frame-keyed plan 8.2: a guarded block's stub before its code (plus counter stub when tier0 is active).
+    let tier0 = tier0_on();
+    let clead = if tier0 { COUNTER_LEAD } else { 0 };
+    let g_lead = guard_lead(h.guest_rip, h.guest_bytes, context, source_gpa, walked);
+    let lead = g_lead + clead;
     let rec_need = (size_of::<Block>()
         + size_of::<Site>() * h.sites_count as usize
         + 4 * count as usize) as u64;
@@ -2639,7 +2686,12 @@ pub fn place(
         return PlaceOutcome::Full;
     };
     let (start, code, hot) = (claim.start, claim.code, claim.hot);
-    let mut record = Block { spec: guess_spec(staged_sites.iter().copied()), _pad_spec: 0, stamp: 0, adopters: 0, _pad_adopters: 0,
+    let (cr3, tier0_req_id, tier0_dirty) = state_tier0();
+    let tier0_slot = if tier0 { alloc_tier0_slot() } else { 0 };
+    let mut record = Block { spec: guess_spec(staged_sites.iter().copied()), tier0_slot, stamp: 0, adopters: 0,
+        tier0_extra: area::tier0_kind::PLACE | (u64::from(tier0_dirty != 0) << 8),
+        tier0_req_id,
+        tier0_cr3: cr3,
         rip: h.guest_rip,
         context,
         source_gpa,
@@ -2653,7 +2705,8 @@ pub fn place(
         } else {
             0
         } | if sti_first { STI_FIRST } else { 0 }
-            | if lead != 0 { GUARDED } else { 0 },
+            | if g_lead != 0 { GUARDED } else { 0 }
+            | if tier0 { TIER0 } else { 0 },
         dispatch_exit: dispatch_exit as u32,
         rep_exits: rep_exits as u32,
         links,
@@ -2677,6 +2730,9 @@ pub fn place(
         );
         relocate(code, dispatch_exit, dispatcher_for(context));
         point_probes(code, staged_sites.iter().copied(), context);
+        if tier0 {
+            write_counter_stub(code - u64::from(COUNTER_LEAD), tier0_slot, code + u64::from(natemu_abi::execution::ENTRY_OFFSET));
+        }
         if hot != u64::MAX {
             (record.hot, record.hot_size) = (hot as u32, h_at);
             if !split(&mut record, staged_sites.iter().copied()) {
@@ -2798,7 +2854,8 @@ pub fn share(
             && t.rip >> 12 == t.rip.wrapping_add(u64::from(t.guest_bytes).max(1) - 1) >> 12
             && area::ctlb_frame_ok(0, t.source_gpa[0])
     };
-    let pic_lead = PIC_LEAD + if guarded { GUARD_LEAD } else { 0 };
+    let tier0 = tier0_on();
+    let pic_lead = PIC_LEAD + if tier0 { COUNTER_LEAD } else { 0 } + if guarded { GUARD_LEAD } else { 0 };
     let (claim, start, code, code_end, from, size, tail_bytes) = {
         let t = block_by_id(t_id);
         let tail_bytes = size_of::<Site>() * t.sites_count as usize + 4 * relocs(t).len();
@@ -2873,12 +2930,23 @@ pub fn share(
                     return ShareOutcome::Ineligible;
                 }
                 relocate(code, u64::from(t.dispatch_exit), dispatcher_for(t.context));
-                ((write_base + code - 16) as *mut [u32; 4]).write_volatile([
-                    0,
-                    0,
-                    0,
-                    pic::AND_PAGE,
-                ]);
+                let tier0_slot = if tier0 { alloc_tier0_slot() } else { 0 };
+                if tier0 {
+                    ((write_base + code - 48) as *mut [u32; 4]).write_volatile([
+                        0,
+                        0,
+                        pic::AND_PAGE,
+                        pic::STORE_BASE,
+                    ]);
+                    write_counter_stub(code - u64::from(COUNTER_LEAD), tier0_slot, code + u64::from(natemu_abi::execution::ENTRY_OFFSET));
+                } else {
+                    ((write_base + code - 16) as *mut [u32; 4]).write_volatile([
+                        0,
+                        0,
+                        0,
+                        pic::AND_PAGE,
+                    ]);
+                }
                 let at = core::slice::from_raw_parts_mut((write_base + code) as *mut u8, size);
                 poison(t, at);
                 let rewritten = |o: usize| u32::from_le_bytes(at[o..o + 4].try_into().unwrap_or([0; 4]));
@@ -2902,9 +2970,17 @@ pub fn share(
                 let flags = TRANSLATION
                     | PIC
                     | if guarded { GUARDED } else { 0 }
+                    | if tier0 { TIER0 } else { 0 }
                     | t.flags & (RELOCATABLE | MAX_RELOCS << RELOCS_SHIFT | STI_FIRST);
+                let (cr3, _, _) = state_tier0();
                 let gens = fetch_gen.unwrap_or(t.page_generations);
                 let record = Block {
+                    tier0_slot,
+                    stamp: 0,
+                    adopters: 0,
+                    tier0_extra: area::tier0_kind::SHARE | (t.tier0_extra & 0x100) | (u64::from(t_id) << 32),
+                    tier0_req_id: t.tier0_req_id,
+                    tier0_cr3: cr3,
                     code: code as u32,
                     owner: vcpu() as u32,
                     flags,
@@ -3877,7 +3953,10 @@ pub fn copy(
     let (h_at, want) = split_point(|o| word(u64::from(b.code) + o), &b.links, b.dispatch_exit, b.code_size, |o| {
         sites(b).iter().any(|s| natemu_abi::code_object::kind::is_stub_kind(s.kind) && u64::from(s.native_offset) == o)
     });
-    let lead = guard_lead(rip, b.guest_bytes, b.context, source_gpa, walked);
+    let tier0 = tier0_on();
+    let clead = if tier0 { COUNTER_LEAD } else { 0 };
+    let g_lead = guard_lead(rip, b.guest_bytes, b.context, source_gpa, walked);
+    let lead = g_lead + clead;
     let tail = size_of::<Site>() * b.sites_count as usize + 4 * relocs(b).len();
     let rec_need = (size_of::<Block>() + tail) as u64;
     if !fits_empty_store_code(u64::from(b.code_size), lead, rec_need) {
@@ -3890,7 +3969,8 @@ pub fn copy(
     let mut links = b.links;
     let flags = (b.flags & (RELOCATABLE | MAX_RELOCS << RELOCS_SHIFT | STI_FIRST | UNSHAREABLE))
         | if state_acquire(b) & BLOCK_UNSHAREABLE != 0 { UNSHAREABLE } else { 0 }
-        | if lead != 0 { GUARDED } else { 0 };
+        | if g_lead != 0 { GUARDED } else { 0 }
+        | if tier0 { TIER0 } else { 0 };
     unsafe {
         let write_base = code_write_va();
         copy_record(
@@ -3919,7 +3999,18 @@ pub fn copy(
         relocate(code, u64::from(b.dispatch_exit), dispatcher_for(b.context));
         point_probes(code, sites(b).iter().copied(), b.context);
     }
+    let (cr3, _, _) = state_tier0();
+    let tier0_slot = if tier0 { alloc_tier0_slot() } else { 0 };
+    if tier0 {
+        write_counter_stub(code - u64::from(COUNTER_LEAD), tier0_slot, code + u64::from(natemu_abi::execution::ENTRY_OFFSET));
+    }
     let mut record = Block {
+        tier0_slot,
+        stamp: 0,
+        adopters: 0,
+        tier0_extra: area::tier0_kind::COPY | (b.tier0_extra & 0x100) | (u64::from(b_id) << 32),
+        tier0_req_id: b.tier0_req_id,
+        tier0_cr3: cr3,
         rip,
         source_gpa,
         code: code as u32,
@@ -3944,15 +4035,12 @@ pub fn copy(
                 (claim.next_seg.hot_used as u32, 0, 0, [0; MAX_LINK_POINTS]);
         }
     }
+    write_guard(&record);
     synchronize_code(
-        code_write_va() + code,
-        exec_code_va() + code,
-        b.code_size as usize,
+        code_write_va() + start,
+        exec_code_va() + start,
+        b.code_size as usize + lead as usize,
     );
-    if lead != 0 {
-        write_guard(&record);
-        synchronize_code(code_write_va() + start, exec_code_va() + start, lead as usize);
-    }
     let Some((new_id, rec_end)) = (unsafe { file_unready_code(record, sites(b).as_ptr().cast(), tail, 0) }) else {
         return Ok(PlaceOutcome::Full);
     };
@@ -4011,7 +4099,10 @@ pub fn copy_pooled(
         len as u32,
         |o| (0..e.sites_count()).any(|i| natemu_abi::code_object::kind::is_stub_kind(e.site(i).kind) && u64::from(e.site(i).native_offset) == o),
     );
-    let lead = guard_lead(rip, e.guest_bytes, context, source_gpa, walked);
+    let tier0 = tier0_on();
+    let clead = if tier0 { COUNTER_LEAD } else { 0 };
+    let g_lead = guard_lead(rip, e.guest_bytes, context, source_gpa, walked);
+    let lead = g_lead + clead;
     let tables = e.tables();
     let rec_need = (size_of::<Block>() + tables.len()) as u64;
     if !fits_empty_store_code(code_size, lead, rec_need) {
@@ -4036,7 +4127,8 @@ pub fn copy_pooled(
     let flags = RELOCATABLE
         | (count as u32) << RELOCS_SHIFT
         | if e.sti_first { STI_FIRST } else { 0 }
-        | if lead != 0 { GUARDED } else { 0 };
+        | if g_lead != 0 { GUARDED } else { 0 }
+        | if tier0 { TIER0 } else { 0 };
     unsafe {
         let write_base = code_write_va();
         copy_record(
@@ -4050,7 +4142,16 @@ pub fn copy_pooled(
         relocate(code, u64::from(e.dispatch_exit), dispatcher_for(context));
         point_probes(code, (0..e.sites_count()).map(|i| e.site(i)), context);
     }
-    let mut record = Block { spec: guess_spec((0..e.sites_count()).map(|i| e.site(i))), _pad_spec: 0, stamp: 0, adopters: 0, _pad_adopters: 0,
+    let (cr3, _, _) = state_tier0();
+    let tier0_slot = if tier0 { alloc_tier0_slot() } else { 0 };
+    if tier0 {
+        write_counter_stub(code - u64::from(COUNTER_LEAD), tier0_slot, code + u64::from(natemu_abi::execution::ENTRY_OFFSET));
+    }
+    let plen = (e.guest_bytes as usize).min(e.prefix.len());
+    let mut record = Block { spec: guess_spec((0..e.sites_count()).map(|i| e.site(i))), tier0_slot, stamp: 0, adopters: 0,
+        tier0_extra: area::tier0_kind::POOL,
+        tier0_req_id: area::fnv1a64(&e.prefix[..plen]),
+        tier0_cr3: cr3,
         rip,
         context,
         source_gpa,
@@ -4081,11 +4182,8 @@ pub fn copy_pooled(
                 (claim.next_seg.hot_used as u32, 0, 0, [0; MAX_LINK_POINTS]);
         }
     }
-    synchronize_code(code_write_va() + code, exec_code_va() + code, len);
-    if lead != 0 {
-        write_guard(&record);
-        synchronize_code(code_write_va() + start, exec_code_va() + start, lead as usize);
-    }
+    write_guard(&record);
+    synchronize_code(code_write_va() + start, exec_code_va() + start, len + lead as usize);
     let Some((new_id, rec_end)) = (unsafe { file_unready_code(record, tables.as_ptr(), tables.len(), 0) }) else {
         return Ok(PlaceOutcome::Full);
     };
@@ -4123,7 +4221,7 @@ pub fn place_system(
     }
     let code = 0;
     let links = [LinkPoint::NONE; MAX_LINK_POINTS];
-    let record = Block { spec: 0, _pad_spec: 0, stamp: 0, adopters: 0, _pad_adopters: 0,
+    let record = Block { spec: 0, tier0_slot: 0, stamp: 0, adopters: 0, tier0_extra: 0, tier0_req_id: 0, tier0_cr3: 0,
         rip,
         context,
         source_gpa,
@@ -4172,7 +4270,7 @@ pub fn place_interpreted(linear: u64, key: u64, i: &Insn) -> Option<()> {
         control().reset_cause = 3;
         return None;
     }
-    let record = Block { spec: 0, _pad_spec: 0, stamp: 0, adopters: 0, _pad_adopters: 0,
+    let record = Block { spec: 0, tier0_slot: 0, stamp: 0, adopters: 0, tier0_extra: 0, tier0_req_id: 0, tier0_cr3: 0,
         rip: linear,
         context: key,
         source_gpa: [u64::MAX; 2],
@@ -4335,7 +4433,7 @@ pub fn place_step(
     {
         return None;
     }
-    let record = Block { spec: 0, _pad_spec: 0, stamp: 0, adopters: 0, _pad_adopters: 0,
+    let record = Block { spec: 0, tier0_slot: 0, stamp: 0, adopters: 0, tier0_extra: 0, tier0_req_id: 0, tier0_cr3: 0,
         rip: h.guest_rip,
         context,
         source_gpa,
@@ -4829,7 +4927,7 @@ pub fn tail(b: &Block, all: bool) -> Option<&'static Block> {
     synchronize_code(area::TAIL_WRITE_VA, exec_code_va() + to, size as usize);
     let mut r = *b;
     (r.code, r.hot, r.hot_size, r.hot_body, r.patch) = (to as u32, 0, 0, 0, [0; MAX_LINK_POINTS]);
-    r.flags = b.flags & !(RELOCATABLE | GUARDED | MAX_RELOCS << RELOCS_SHIFT) | TAIL_FLAG;
+    r.flags = b.flags & !(RELOCATABLE | GUARDED | TIER0 | MAX_RELOCS << RELOCS_SHIFT) | TAIL_FLAG;
     let run = run_tested(b);
     let split = sites(b).iter().any(|s| {
         s.kind == natemu_abi::code_object::kind::SPLIT && probe_branch(code + u64::from(s.native_offset) + 4)
@@ -4913,7 +5011,13 @@ fn patch(at: u64, admitted: u32, new: u32) -> bool {
 /// leaves with no x87 run open into a block that begins with the test for one, the word after the test's two
 /// ([`run_tested`]: the test would find nothing). A property of the two blocks' words alone, so the same for every vCPU.
 fn link_entry(source: &Block, code: &Block) -> u64 {
-    let skip = if run_tested(code_of(source)) && run_tested(code) { 8 } else { 0 };
+    let skip = if code.flags & TIER0 != 0 {
+        0
+    } else if run_tested(code_of(source)) && run_tested(code) {
+        8
+    } else {
+        0
+    };
     block_entry(code) - exec_code_va() + skip
 }
 /// U3 (docs/restructure/u2-u3-impl.md, sequence G): links the exits of `source` that leave for `to` (it ran at `here`)
@@ -5493,6 +5597,9 @@ pub(crate) fn test_retired_cleared() -> bool {
 /// S4a barrier-leader reclamation (`preclaim`: 0 = none, 1 = code+record, 2 = sys record).
 /// Runs strictly inside the stopped interval of `Barrier` before `b.release(e)`.
 pub(crate) fn reclaim_store_stopped(preclaim: u8) {
+    if control().tier0_enabled != 0 {
+        unsafe { asm!("dsb sy", "hvc #{imm}", imm = const natemu_abi::execution::TIER0_FLUSH_HVC) };
+    }
     let regions = store_regions();
     let h = store_header();
     unsafe {
@@ -5526,12 +5633,14 @@ pub(crate) fn reclaim_store_stopped(preclaim: u8) {
             for idx in 0..num_chunks {
                 AtomicU64::from_ptr(&raw mut (*store_chunk_table_ptr(idx)).epoch).store(0, SeqCst);
             }
+            AtomicU64::from_ptr(&raw mut (*h).tier0_counter_next).store(1, SeqCst);
             epoch_at.store(1, SeqCst);
         } else {
             let next_epoch = old_epoch + 1;
             if next_epoch.is_multiple_of(natemu_abi::shared::EPOCHS) {
                 shared_table().clear();
             }
+            AtomicU64::from_ptr(&raw mut (*h).tier0_counter_next).store(1, SeqCst);
             epoch_at.store(next_epoch, SeqCst);
         }
     }
