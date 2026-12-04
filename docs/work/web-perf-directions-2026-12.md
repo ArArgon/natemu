@@ -55,4 +55,35 @@ Cache-line-shared or elided guard checks (`-3.13%` ceiling), static alignment in
 
 ## 3. Wave 0 Baseline (Post-PCID, Post-L1-Hash `main` `aa262cc9`)
 
-*(To be populated once Wave 0 profile runs complete on Rented M4 and Local Mac mini M4.)*
+Profile runs on `dir2-dispatch-perf` (`main` `aa262cc9` + docs):
+- **Firefox Speedometer (`speedometer-profile`, Rented M4, 1 boot, `83 s`):** score **`3.788`**, geomean **`268.1 ms`** (`speedometer-profile-fa-off`: score `3.739`, `85 s`).
+- **Node Web Tooling (`web-tooling-profile`, Rented M4, 1 boot, `105 s`):** completed.
+- **Chromium Speedometer (`desktop-kde-browser-profile`, Mac mini M4, 1 boot, `248 s`):** score **`4.775`** (`per_iter [3.22, 4.97, 4.79, 5.36, 5.54]`).
+
+| Metric | Firefox SP (Rented M4) | Node WTB (Rented M4) | Chromium SP (Mac mini M4) |
+| --- | ---: | ---: | ---: |
+| `buckets.miss` (4 vCPUs) | **10.464 s** (30.59M) | **4.801 s** (17.69M) | **25.921 s** (59.14M) |
+| `buckets.lookup` | **5.178 s** (107.40M) | **1.677 s** (53.62M) | **11.751 s** (234.01M) |
+| `buckets.link` | **4.832 s** (13.44M) | **1.695 s** (5.08M) | **13.639 s** (33.22M) |
+| `buckets.enter` + `enter_copy` | **2.090 s** | **0.883 s** | **5.876 s** |
+| `buckets.revalidate` | **1.381 s** (30.39M) | **0.433 s** (11.49M) | **3.901 s** (75.78M) |
+| `buckets.patch` | **0.871 s** (2.66M) | **0.240 s** (0.75M) | **2.091 s** (8.23M) |
+| `fast_miss.taken` | **21,679,486** | **14,560,359** | **34,850,601** |
+| `fast_declined.unknown` | **6,859,218** (22.4% of misses) | **2,218,416** | **19,163,864** (32.4% of misses) |
+| `fast_declined.no_block` | 1,466,929 | 455,354 | 3,835,060 |
+| `fast_declined.system` | 557,937 | 451,278 | 1,256,175 |
+| `guard_misses` (total / PIC) | **6,412,059** (`2.33M` PIC) | **2,457,371** | **14,255,009** (`3.89M` PIC) |
+| `ctlb_fills` / `ctlb_conflicts` | **7.36M** / **2.05M** (28%) | **3.12M** / **0.89M** (29%) | **16.39M** / **0.57M** |
+| `ctlb_clears` / `ctlb_invalidated` | 63.9k / 1.06M | 27.4k / 0.86M | 197.5k / 3.77M |
+| `l1_emptied.cr3` | 4.14M | 2.45M | 6.17M |
+| `link_trips` / `link_none.moved` | **10.22M** / **7.56M** | **0.81M** | **24.49M** / **16.26M** |
+| `links_local` / `guarded` / `checked` | 3.77M / 1.06M / 0.23M | 0.38M / 0.11M / 0.005M | 7.22M / 4.67M / 1.15M |
+| `links_deferred_synced` | 459,733 (`421k` queued) | 63,234 | **2,305,783** (`1.96M` queued) |
+| `page_walks` / `page_hits` | **7.56M** / **48.69M** | **2.27M** / **26.21M** | **21.50M** / **100.03M** |
+| `sys_taken` | 0 | 0 | 0 |
+
+### What Wave 0 Changes for Direction 2
+1. **`fast_declined.unknown` + `page_walks`:** Every NOFLUSH CR3 load still bumps `c.epoch += 1` (`cache::tlb`), wiping `page_record` and forcing **6.86M** (Firefox) / **19.16M** (Chromium, 32.4% of all misses!) `UNKNOWN` declines + **7.56M / 21.50M `page_walks`**.
+2. **`guard_misses` (6.41M Firefox, 14.26M Chromium, 64–73% non-PIC):** Currently runs through generic `svc::MISS` (`miss_fast` + `missed`), L2 lookup, and L1 fill even when `guard_missed(frame.x[1])` already points to the target block, and CTLB suffers `28–29%` conflicts on Firefox/WTB plus `197.5k` clears / `3.77M` invalidations on Chromium.
+3. **`svc::LINK` & `link_none.moved` (10.22M / 24.49M `link_trips`, 66–74% `NO_MOVED`):** Millions of `svc::LINK` traps go through `bank()` + `find()` + `linker()` only to find RIP already moved (or link local/guarded exits that could be served by a `NativeFrame`-only `link_fast` or pre-linked at `cache::place`).
+4. **User L1 clears + `fast_miss.taken` (21.7M Firefox, 34.9M Chromium):** Still ~31M–59M `svc #MISS` traps despite L1 hashing; 4-way hashed L1 (fitting in the 18 free words of `DISPATCH_SLOT_BYTES = 128`) and/or EL0-readable L2 can keep cold-L1 / post-CR3 misses in EL0.
