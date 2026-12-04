@@ -1455,6 +1455,9 @@ unsafe fn try_frame_sys(
         if i.kind != system::NOP_RUN {
             break;
         }
+        if rip == s.stop_at {
+            break;
+        }
         let next = if let Some(b) = cache::sys_current(rip, context, generation)
             .filter(|b| b.owner == s.vcpu as u32 || !debug_refuses(s, rip, b, true))
         {
@@ -1554,6 +1557,9 @@ unsafe fn sys_fast(frame_ptr: *mut NativeFrame, elr: u64) -> SysFastOutcome {
     let s = unsafe { &mut *record() };
     let frame = unsafe { &*frame_ptr };
     let rip = frame.x[0];
+    if rip == s.stop_at {
+        return SysFastOutcome::SkipLinkFast;
+    }
     let p = crate::perf::enter(crate::perf::LOOKUP);
     let generation = s.generation;
     let context = s.cpu.code_context();
@@ -2011,6 +2017,9 @@ unsafe fn miss_fast(frame_ptr: *mut NativeFrame) {
     }
     // The target (generated code changes none of the code context's inputs, as `sys_fast`'s contract states).
     let rip = frame.x[0];
+    if rip == s.stop_at {
+        return decline_fast(fast_decline::DEBUG);
+    }
     let context = s.cpu.code_context();
     cache::select_l1(context);
     // U7: a system decode this vCPU validated and nothing has invalidated since ([`cache::sys_current`], as
@@ -2120,6 +2129,10 @@ unsafe fn guard_miss_fast(
         return true;
     }
     let rip = frame.x[0];
+    if rip == s.stop_at {
+        decline_fast(fast_decline::DEBUG);
+        return false;
+    }
     let context = s.cpu.code_context();
     if !natemu_abi::execution::canonical(rip) || (cache::bits32(context) && rip >> 32 != 0) {
         decline_fast(fast_decline::NO_BLOCK);

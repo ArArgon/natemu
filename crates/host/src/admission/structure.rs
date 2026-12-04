@@ -1371,6 +1371,9 @@ impl<'a> Verifier<'a> {
     /// the chunks before RDI's page end) <= 256, decremented once a round and written by nothing else: the loop ends, and each
     /// store stays inside RDI's page (no split check is needed: at a fault RCX/RDI are an iteration boundary's).
     fn bulk_loop(&self, at: u32, to: u32) -> Option<Range<u32>> {
+        if self.c.bits32 {
+            return None;
+        }
         let (g, _) = self.instruction(at)?;
         let (words, round, tail) = bulk_words(x86_rep_stos(self.guest_insn(g))?);
         let n = words.len() as u32 * 4;
@@ -4373,6 +4376,56 @@ mod tests {
         );
         let fast = find(STOSQ, 0x3940_0000 | frame::FAST_STRINGS << 10 | 28 << 5) + 4;
         validated(STOSQ, fast, word(STOSQ, fast), MOV_X0, Some("not forward"));
+        // 32-bit mode: structure::check refuses FexcRepStos (even when native words and sites match).
+        for f in [STOSQ, STOSB] {
+            let h: Header = super::super::record(f.0, 0);
+            let mut code_buf = f.0[h.code_offset as usize..h.code_offset as usize + h.code_size as usize].to_vec();
+            let mut pcs = Vec::new();
+            object::pc_entries(&code_buf, h.code_region_end, |p| pcs.push(p)).unwrap();
+            let sites: Vec<Site> = (0..h.sites_count as usize)
+                .map(|i| super::super::record(f.0, h.sites_offset as usize + i * size_of::<Site>()))
+                .collect();
+            let split = sites.iter().position(|s| object::kind::is_stub_kind(s.kind)).unwrap_or(sites.len());
+            let relocs: Vec<Reloc> = (0..h.relocs_count as usize)
+                .map(|i| super::super::record(f.0, h.relocs_offset as usize + i * size_of::<Reloc>()))
+                .collect();
+            let mut literals = Vec::new();
+            let last = pcs.iter().map(|p| p.guest_offset).filter(|&g| g < h.guest_bytes).max().unwrap_or(0);
+            let mut targets = vec![h.guest_rip + u64::from(h.guest_bytes), h.guest_rip + u64::from(last)];
+            for r in &relocs {
+                if r.kind == object::RELOC_GUEST_RIP_LITERAL && r.size == 8 {
+                    let at = r.offset as usize;
+                    code_buf[at..at + 8].copy_from_slice(&r.value.to_le_bytes());
+                    literals.push(at..at + 8);
+                    targets.push(r.value);
+                }
+            }
+            let mut c = Code {
+                code: &code_buf,
+                literals: &literals,
+                accesses: &sites[..split],
+                stubs: &sites[split..],
+                fma: &[],
+                pcs: &pcs,
+                relocs: &relocs,
+                source: f.1,
+                rip: h.guest_rip,
+                guest_bytes: h.guest_bytes,
+                targets: &targets,
+                shape: false,
+                cpl0: false,
+                tsc: false,
+                bits32: false,
+                cpl3: false,
+                limited: [false; 2],
+            };
+            let mut s64 = Scratch::default();
+            assert!(check(&c, &mut s64).unwrap().2);
+            c.bits32 = true;
+            let mut s32 = Scratch::default();
+            let err = check(&c, &mut s32).unwrap_err();
+            assert!(err.contains("not forward"), "{err}");
+        }
     }
     /// Bulk REP plan (9.1, section 14): a bulk REP MOVS sequence (fexc `--bulk`: `mov ecx, 64; rep movsq`, `mov ecx, 256;
     /// rep movsb`) is admitted with and without the code shape; its back edges only with every word of FexcRepMovs exact for

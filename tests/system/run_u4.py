@@ -156,7 +156,7 @@ VEC_IPI = 0x50
 GPR = ('rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi', 'r8', 'r9', 'r10', 'r11', 'r12', 'r13', 'r14', 'r15')
 
 CASES = {'xsmc-storm': ('direct', 'in-page', 'checked', 'guarded', 'computed', 'crossing', 'ram-alias', 'dma', 'one-region'),
-         'herd': ('base',), 'link-peer': ('base',), 'link-fast': ('base', 'pic'), 'link-moved': ('base',), 'spec-mix': ('base',), 'bp-adopt': ('base',),
+         'herd': ('base',), 'link-peer': ('base',), 'link-fast': ('base', 'pic'), 'link-moved': ('base',), 'stop-at-fast': ('sys-cpuid', 'nop-cpuid', 'miss-ind', 'guard-miss'), 'spec-mix': ('base',), 'bp-adopt': ('base',),
          'guard-xkill': ('base', 'user', 'wrap', 'pic', 'far', 'far-pic', 'far-global'), 'xas-link': ('base', 'user'), 'gtlb': ('base', 'large'), 'spin-link': ('base',),
          'l1-direct': ('base', 'off', 'rate'), 'sys-drop': ('base',), 'cr3-list': ('base',), 'alias-chain': ('base',)}
 
@@ -187,7 +187,7 @@ def tables(n, high=None):
     return mem, cr3
 
 
-def program(v, cr3, body, svc=None):
+def program(v, cr3, body, svc=None, tail='    nop\n'):
     """vCPU v's code: tables, IDT, stack, x2APIC, `body`, then its end; the handlers at fixed offsets before the end.
     `svc`: the text of the case's INT 0x81 handler (it may use rax), ended here by IRETQ."""
     cnt = CNT(v)
@@ -234,8 +234,7 @@ u4_main:
     jmp u4_end
     times {H_END:#x} - ($ - $$) int3
 u4_end:
-    nop
-"""
+{tail}"""
     return P.asm(text)
 
 
@@ -1191,7 +1190,52 @@ def link_moved(n, variant, mutate):
                  metrics=[('unified', 'link_trips'), ('unified', 'link_none.moved'), ('unified', 'sys_current_misses')])]
 
 
-BUILD = {'alias-chain': alias_chain, 'cr3-list': cr3_list, 'sys-drop': sys_drop, 'l1-direct': l1_direct, 'spin-link': spin_link, 'gtlb': gtlb, 'xsmc-storm': storm, 'herd': herd, 'link-peer': link_peer, 'link-fast': link_fast, 'link-moved': link_moved, 'spec-mix': spec_mix, 'bp-adopt': bp_adopt,
+def stop_at_fast(n, variant, mutate):
+    """Verify fast dispatch paths (sys_fast, try_frame_sys NOP_RUN, miss_fast, non-PIC guard_miss_fast) honor vCPU0
+    s.stop_at even when vCPU1 has already warmed the target RIP into the shared cache."""
+    if n < 2:
+        return []
+    tail0 = {'sys-cpuid': '    cpuid\n', 'nop-cpuid': '    nop\n    nop\n', 'miss-ind': '    nop\n', 'guard-miss': '    nop\n'}[variant]
+    x_addr = CODE(0) + H_END + {'sys-cpuid': 2, 'nop-cpuid': 2, 'miss-ind': 1, 'guard-miss': 1}[variant]
+    # Payload placed right at x_addr (= stop_at of vCPU0): marks r15d=1 before returning; must NOT run on vCPU0.
+    cpuid_prefix = '    xor eax, eax\n    cpuid\n' if variant in ('sys-cpuid', 'nop-cpuid') else ''
+    x_bytes = P.asm(f"org {x_addr:#x}\n{cpuid_prefix}    mov r15d, 1\n    ret\n")
+
+    def judge(g):
+        if g[0]['r15'] != 0:
+            return [f"cpu0 executed past stop_at: r15={g[0]['r15']}"]
+        return []
+
+    if variant == 'guard-miss':
+        mem, cr3 = tables(n, high=lambda v: {})
+        # PA holds a cross-page direct `jmp x_addr` stub: guarded link under CPL 3.
+        funcs = [(PA, P.asm(f"org {PA:#x}\n    jmp {x_addr:#x}\n"))]
+        umem0, body0 = user_body(0, wait_nonzero(READY) + f'    xor r15d, r15d\n    call {PA:#x}\n')
+        umem1, body1 = user_body(1, f'    call {PA:#x}\n    call {PA:#x}\n    xor r15d, r15d\n    mov qword [{READY:#x}], 1\n')
+        mem += umem0 + umem1 + [(x_addr, x_bytes)]
+        bodies = [body0, body1] + ['' for _ in range(2, n)]
+        return [dict(tag=variant, cr3=cr3, bodies=bodies, tails=[tail0] + ['    nop\n'] * (n - 1), funcs=funcs,
+                     memory=mem, sets={'debug.translation.pic': 'off'}, shape=False, judge=judge, counters=[])]
+
+    b0_jump = {
+        'sys-cpuid': '    xor r15d, r15d\n    xor eax, eax\n    jmp u4_end\n',
+        'nop-cpuid': '    xor r15d, r15d\n    xor eax, eax\n    cpuid\n    jmp u4_end\n',
+        'miss-ind': f'    xor r15d, r15d\n    mov rax, {x_addr:#x}\n    jmp rax\n',
+    }[variant]
+    b0 = wait_nonzero(READY) + b0_jump
+    b1 = (
+        f'    mov rax, {x_addr:#x}\n'
+        f'    call rax\n'
+        f'    xor r15d, r15d\n'
+        f'    mov qword [{READY:#x}], 1\n'
+    )
+    bodies = [b0, b1] + ['' for _ in range(2, n)]
+    return [dict(tag=variant, bodies=bodies, tails=[tail0] + ['    nop\n'] * (n - 1), funcs=[],
+                 memory=[(x_addr, x_bytes)], sets={'debug.translation.pic': 'off'}, shape=False,
+                 judge=judge, counters=[])]
+
+
+BUILD = {'alias-chain': alias_chain, 'cr3-list': cr3_list, 'sys-drop': sys_drop, 'l1-direct': l1_direct, 'spin-link': spin_link, 'gtlb': gtlb, 'xsmc-storm': storm, 'herd': herd, 'link-peer': link_peer, 'link-fast': link_fast, 'link-moved': link_moved, 'stop-at-fast': stop_at_fast, 'spec-mix': spec_mix, 'bp-adopt': bp_adopt,
          'guard-xkill': guard_xkill, 'xas-link': xas_link}
 
 
@@ -1248,7 +1292,8 @@ def counter_checks(out, checks, block):
 def run_one(a, case, n, block, r):
     mem, cr3 = (r['memory'], r['cr3']) if 'cr3' in r else tables(n)
     mem = mem + ([] if 'cr3' in r else r.get('memory', []))
-    bodies = [program(v, cr3[v], body, r.get('svc')) for v, body in enumerate(r['bodies'])]
+    tails = r.get('tails') or ['    nop\n'] * n
+    bodies = [program(v, cr3[v], body, r.get('svc'), tails[v]) for v, body in enumerate(r['bodies'])]
     text, ends = description(n, bodies, cr3, mem, r['funcs'], svc='svc' in r, gates=r.get('gates'))
     name = f"{case}-{r['tag']}/n{n}/b{block}"
     work = a.out / 'work' / name.replace('/', '-')

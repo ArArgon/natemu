@@ -1296,7 +1296,7 @@ impl execution::Hook for ProgramHook {
         }
     }
     fn needs_subprocess(&self) -> bool {
-        self.signal_at.is_some() || self.pending_compiler.is_some()
+        self.signal_at.is_some() || self.pending_compiler.is_some() || self.flush_peers.is_some()
     }
     fn compiler_posted(&mut self, compiles: u64, rip: u64, server: u32) -> std::io::Result<()> {
         if let Some((3, peers)) = &self.flush_peers {
@@ -4756,6 +4756,38 @@ mod json_tests {
             format!("{{\"addr\":\"{address:#x}\",\"data\":\"{bytes}\"}}")
         );
         let new = vec![vec![MemoryBytes::new(address, &[0, 0xff])], vec![]];
-        assert_eq!(parse(&old), serde_json::to_value(&new).unwrap());
+        assert_eq!(
+            parse(&old),
+            serde_json::to_value(&new).unwrap()
+        );
+    }
+
+    #[test]
+    fn program_hook_needs_subprocess_covers_flush_peers() {
+        let mut hook = ProgramHook {
+            switches: BTreeMap::new(),
+            posts: BTreeMap::new(),
+            handlers: 0..0,
+            stops: Vec::new(),
+            doorbell: natemu::vm::Doorbell::none(),
+            forge_exit: false,
+            signal_at: None,
+            tamper: None,
+            tamper_device: None,
+            rewrite_mmio: None,
+            tampered: false,
+            io_control: None,
+            net_hold: None,
+            io_participants: 0,
+            flush_peers: None,
+            pending_compiler: None,
+            s3b: None,
+        };
+        assert!(!execution::Hook::needs_subprocess(&hook));
+        hook.flush_peers = Some((
+            3,
+            Arc::new(program_flush::Peers::new(None, [0; exec::cache::MAX_VCPUS])),
+        ));
+        assert!(execution::Hook::needs_subprocess(&hook));
     }
 }

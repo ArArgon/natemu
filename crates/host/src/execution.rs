@@ -4672,11 +4672,13 @@ impl Answers {
         }
         // Hashed before the lock, which every vCPU's fresh compile takes ([`Answers::recompiled`]).
         let prints: Vec<_> = dropped.iter().map(|(limit, e)| (e.fingerprint(*limit), e.owner)).collect();
-        let mut set = self.dropped.lock().unwrap_or_else(|e| e.into_inner());
-        for (fp, owner) in prints {
-            set.insert(fp, owner);
+        {
+            let mut set = self.dropped.lock().unwrap_or_else(|e| e.into_inner());
+            for (fp, owner) in prints {
+                set.insert(fp, owner);
+            }
+            self.has_dropped.store(true, Release);
         }
-        self.has_dropped.store(true, Release);
     }
     /// Sweeps and the answers they dropped, over the shards (the tests').
     #[cfg(test)]

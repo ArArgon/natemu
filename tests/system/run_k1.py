@@ -315,7 +315,7 @@ def l1_memory(name, i):
         m = {**maps, **({pa('B'): pa('B2')} if t else {})}
         out += [pte(t, va, frame, 0x100 if name.startswith('l1-global') and va == pa('A') else 0) for va, frame in m.items()]
     return out + [code(pg['FA'], 1), code(pg['FB'], 2), code(pg['FC'], 3), code(pg['FD'], 4), code(pg['A2'], 0x11), code(pg['B2'], 0x22),
-                  {'addr': f"0x{pg['PB'] + 0xffe:x}", 'data': '0fa2', 'capture': False}]   # (a CPUID ends PB: its next RIP is B)
+                  {'addr': f"0x{pg['PB'] + 0xffe:x}", 'data': '0f09' if name == 'miss-system' else '0fa2', 'capture': False}]   # (WBINVD for miss-system; CPUID ends PB -> B for l1-dup)
 
 
 def l1_bodies(k, i, n):
@@ -1594,8 +1594,8 @@ def chunk_bodies(k, i, n):
                     + f'    jmp .end\n.h:\n    mov rax, {(d + F2) | P.LEAF:#x}\n    mov [{leaf(d):#x}], rax\n    add rsp, 8\n    iretq\n.end:\n'),
         # The fast miss path: K rounds of A, B, C (one L1 set of three RIPs: each call misses into a current block).
         'miss-counts': f'    mov ecx, {k}\n.r:\n' + add('a', A, 'r8') + add('b', B, 'r9') + add('c', C, 'r10') + '    dec ecx\n    jnz .r\n',
-        # A CPUID decode (kept, never in L1) reached by a computed jump each round: always a miss, always declined (`system`).
-        'miss-system': f'    mov r14d, {k}\n.r:\n    xor eax, eax\n' + add('s', B - 2, 'r8') + '    dec r14d\n    jnz .r\n',
+        # A WBINVD decode (CPL-0 SYSTEM kept decode, never in L1) reached by a computed jump each round: always a miss, always declined (`system`).
+        'miss-system': f'    mov r14d, {k}\n.r:\n' + add('s', B - 2, 'r8') + '    dec r14d\n    jnz .r\n',
         # TF set by POPF after the warm-up: the stepped jump to the evicted A traps at A, after A's first instruction and at the return label.
         'miss-step': (db_idt + c('w0', A) + c('w1', B) + c('w2', C) + '    pushfq\n    or qword [rsp], 0x100\n    popfq\n    lea r13, [rel .m1]\n'
                       f'    mov rax, {A:#x}\n    jmp rax\n.m1:\n'

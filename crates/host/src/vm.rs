@@ -428,10 +428,10 @@ impl Bell {
         unsafe { hv(hv_gic_set_spi(self.intid + v as u32, true), "hv_gic_set_spi") }
     }
 }
-#[cfg(test)]
+#[cfg(feature = "testing")]
 impl Doorbell {
     /// A doorbell of no machine (unit tests that never ring it).
-    pub(crate) fn none() -> Self {
+    pub fn none() -> Self {
         Doorbell { spi: 0 }
     }
 }
