@@ -87,3 +87,64 @@ Profile runs on `dir2-dispatch-perf` (`main` `aa262cc9` + docs):
 2. **`guard_misses` (6.41M Firefox, 14.26M Chromium, 64–73% non-PIC):** Currently runs through generic `svc::MISS` (`miss_fast` + `missed`), L2 lookup, and L1 fill even when `guard_missed(frame.x[1])` already points to the target block, and CTLB suffers `28–29%` conflicts on Firefox/WTB plus `197.5k` clears / `3.77M` invalidations on Chromium.
 3. **`svc::LINK` & `link_none.moved` (10.22M / 24.49M `link_trips`, 66–74% `NO_MOVED`):** Millions of `svc::LINK` traps go through `bank()` + `find()` + `linker()` only to find RIP already moved (or link local/guarded exits that could be served by a `NativeFrame`-only `link_fast` or pre-linked at `cache::place`).
 4. **User L1 clears + `fast_miss.taken` (21.7M Firefox, 34.9M Chromium):** Still ~31M–59M `svc #MISS` traps despite L1 hashing; 4-way hashed L1 (fitting in the 18 free words of `DISPATCH_SLOT_BYTES = 128`) and/or EL0-readable L2 can keep cold-L1 / post-CR3 misses in EL0.
+
+---
+
+## 4. Direction-2 Screening, Pooling, Soundness Fixes, and Verification (December 4, 2026)
+
+All patches were evaluated on isolated worktrees from `main` (`aa262cc9` / doc base `baa5b6dc`), pooled onto `dir2-dispatch-perf`, reviewed independently, hardened in `adabc852`, and verified across all four Macs (Mac mini M4, Rented M4, M3, M2 Max). Same-machine discipline held throughout: no table or ratio mixes timings across machines.
+
+### 4.1 Standalone Prototypes and Keep/Drop Decisions
+
+| Variant (commit) | Scope | Screening observations (profiles vs Wave 0 on same Mac) | Decision |
+|---|---|---|---|
+| `dir2-missfast` (`0a962a98`) | Per-slot `page_record` epoch retention (`GLOBAL_SLOT = 8`, `page_epoch_seq` / `page_global_epoch` / `page_slot_epochs`), in-place `answer_or_walk` (`fetch_walk_and_record`), `guard_miss_fast`, `CTLB_LIST_ENTRIES = 16384` + `compact_ctlb_list` | Mac mini M4 `desktop-kde-browser-profile`: **4.775 -> 4.98** (`miss` `25.921s -> 20.103s`, `revalidate` `3.901s -> 1.763s`, `ctlb_clears` ~1.7k); unprofiled `desktop-kde-browser` **5.082**. Rented M4 `speedometer-profile`: **3.788 -> 3.882** (`miss` `10.464s -> 8.454s`). | **Pooled** (`9c6aa1cf`) |
+| `dir2-linkfast` (`6576fe61`) | `SysFastOutcome` refactor sharing `NativeFrame`-only L1/L2 lookup into `link_fast`, plus placement pre-linking (`prelink_placed`) | Mac mini M4 `desktop-kde-browser-profile`: **4.775 -> 4.93** (`boot-1` `217.39s`, `link` `13.639s -> 12.117s`, `patch` `2.091s -> 1.445s`). Rented M4 `speedometer-profile`: **3.805** (`link` `4.832s -> 4.497s`, `patch` `0.871s -> 0.664s`). | **Pooled** (`6576fe61`) |
+| `dir2-el0-l1ctlb` (`5d2be24f`) | 64K hashed CTLB + 4-way 14-bit hashed EL0 L1 (`25`-word `write_slot` vs `14`) | Regressed Mac mini M4 `desktop-kde-browser-profile` to **4.562** (`guest` `139.65s -> 146.12s`, `+6.5s`; `guard_misses` `14.92M`); Rented M4 `speedometer-profile` **3.801** (`geomean_ms 266.89`, `guest 64.10s`, `guard_misses 4.54M`), `web-tooling-profile` dropped to **8.80** (`guest 120.05s`). | **Dropped** |
+
+### 4.2 Soundness Audit and Regression Hardening (`adabc852`)
+
+An independent review of `main..721013ee` found **0 P0** bugs and **3 P1** soundness/performance defects, all fixed and committed in `adabc852`:
+
+1. **`x87_varied` enforcement in `lookup_peek` and `prelink_placed` (`crates/runtime/src/{cache.rs,cache_s1.rs}`):** Added pure `peek_spec_ok` (`required_spec: Option<u32>`) across `l1_current` and `lookup_peek` so EL0 `x87_varied` guesses no longer link blocks compiled for another x87 top/tag state.
+2. **Side-effect-free `shared_fast` and accurate `page_hits` (`crates/runtime/src/execution.rs`):** Moved `cache::shared_at` mutation until after `admit`, `STI_FIRST`, and `!is_dead(ran)` pass in `sys_commit`/`miss_fast`/`link_fast` (`shared_at_ok` checks read-only via `rip & !4095`); stopped double-counting `page_hits` on `miss_fast` `STEP`/`!admit` declines; passed `rip` into `spec_admits` in `guard_miss_fast`.
+3. **O(N²) CTLB fill rescan avoidance (`crates/runtime/src/{cache.rs,cache_s1.rs}`):** Added `CTLB_OVERFLOW_DIRTY = 16385` / `CTLB_OVERFLOW_FULL = 16386` (`ctlb_empty_fill_step`, `ctlb_after_compact`, `ctlb_after_clear`) so `compact_ctlb_list` does not rescan all 16,384 entries once full until `ctlb_invalidate`, `drain_l1_for_page`, or `drop_own_entries` frees a slot.
+
+Unit + negative-mutation checks on `adabc852`:
+- `tests/static -k "stack or barriers"`: `3 passed`; `tests/unit -k "rust/all"`: `1132 passed, 15 skipped, 85 deselected, 1 known-bug-passed` (`abandoned_blocked_worker`).
+- `tests/system -k "u4-link-fast or pcid-page-record or k1-guard-fast"`: `58 passed, 238 deselected` (covering `u4-link-fast` base + `Form::GuardedPic`, `u4-link-fast-mutated`, `pcid-page-record` incl. `INVPCID` types `0..3`, `pcid-page-record-mutated`, `pcid-page-record-check`, `k1-guard-fast`).
+- Negative mutations temporarily breaking `peek_spec_ok` and `ctlb_after_clear` in `cache_s1.rs` failed `peek_spec_ok_enforces_x87_varied_and_matching_spec` and `ctlb_fill_overflow_state_machine_skips_redundant_scans_until_clear` (`left: 16386, right: 16385`) in `tests/unit -k "rust/all"` before reverting.
+
+### 4.3 Same-Machine Unprofiled A/Bs, Canaries, and Confirming Profiles (`dir2-dispatch-perf`, Dec 4, 2026)
+
+| Machine / Suite | Baseline (`baa5b6dc`) | Candidate (`721013ee` + confirming `adabc852`) | Verdict (`speedometer_ab.py` / delta) |
+|---|---|---|---|
+| **Mac mini M4** (`desktop-kde-browser`, Chromium, unprofiled) | `4.900` (`216.55s`), `4.857` (`213.88s`), `4.783` (`218.28s`) — median `4.857`, mean `4.847` | `5.016` (`215.98s`), `5.020` (`209.07s`), `4.982` (`216.34s`), plus `adabc852` **`5.081`** (`217.05s`, `app-chromium-3: 66.76s`) — mean `5.025` | **Beyond noise: `-3.39%` per suite (`95% CI -5.65..-1.08%`, bootstrap `-6.86..+0.23%`), `15/5` suites faster, score `4.847 -> 5.025` (+3.7%)** |
+| **Rented M4** (`speedometer-natemu`, Firefox, unprofiled) | 2 runs × 3 boots: `3.904` (`260.54 ms`), `3.940` (`258.02 ms`) — 6-boot median `3.905`, mean `3.922` | 3 runs × 3 boots: `721013ee` `3.984` (`254.53 ms`), `3.947` (`256.84 ms`); `adabc852` **`3.983`** (`255.46 ms`) — mean `3.958` | Within noise: `-0.96%` per suite (`95% CI -2.17..+0.28%`, bootstrap `-3.87..+2.03%`), `14/6` suites faster, score `3.922 -> 3.958` (+0.9%) |
+
+Rented M4 **5 non-browser canaries** (`baa5b6dc` vs `adabc852`, all 5 improved):
+- `guest-build`: `6.095 / 4.799s (13.31s)` -> **`6.070 / 4.759s (13.35s)`**
+- `guest-hackbench`: `11.148 / 11.144s (24.43s)` -> **`10.654 / 10.598s (23.41s)`** (**-4.7%**)
+- `guest-locks`: `3.443 / 3.322s (8.93s)` -> **`3.339 / 3.305s (8.83s)`**
+- `guest-mem`: `6.930 / 6.665s (15.79s)` -> **`6.862 / 6.687s (15.76s)`**
+- `guest-sqlite`: `3.809 / 3.547s (9.49s)` -> **`3.729 / 3.587s (9.45s)`**
+
+Confirming **`adabc852` profiles** (`boot-1` sums on M4; counters from `unified` stats):
+- **Mac mini M4 `desktop-kde-browser-profile`** (`245s` wall, `boot_s 219.88s`, score `4.842`, disjoint phase sum): `guest 139.681s`, `miss 18.976s`, `lookup 13.849s`, `link 11.442s`, `enter+enter_copy 3.281s` (`2.838+0.443`), `revalidate 1.555s`, `patch 1.353s`, `system 4.962s`; `guard_misses 14,596,599` (`3,776,908` PIC, `375,590` global), `gtlb_clears 1,706`, `gtlb_fills 439,494`, `link_trips 22,054,849` (`links_local 7,531,058`, `links_guarded 5,175,993`, `links_checked 1,169,723`, `links_deferred_synced 2,239,369`, `link_none.moved 15,864,576`), `l1_direct_fills 3,215,330`, `sys_current_misses 21,106,583`.
+- **Rented M4 `speedometer-profile`** (`82s`, score `3.870`, `geomean_ms 262.00`): `guest 61.168s`, `miss 8.390s` (-19.8% vs Wave 0 `10.464s`), `lookup 6.291s`, `link 4.502s`, `enter+enter_copy 1.336s` (`1.147+0.189`, -36.1%), `revalidate 0.630s` (-54.4%), `patch 0.674s` (-22.6%), `system 1.589s`; `guard_misses 4,981,248` (`1,643,508` PIC, `66,684` global), `gtlb_clears 185`, `gtlb_fills 75,229`, `link_trips 9,511,265` (`links_local 3,865,098`, `links_guarded 1,296,405`, `links_checked 232,777`, `links_deferred_synced 404,953`, `link_none.moved 7,397,593`), `l1_direct_fills 3,964,701`, `sys_current_misses 9,390,414`.
+- **Rented M4 `web-tooling-profile`** (`105s`, `boot 103.39s`): **`9.11` runs/s** (`guest 115.46s`, `shadow 15.36s`, `host 9.32s`, `abort 4.59s`, `miss 4.11s` [-14.4%], `lookup 2.03s`, `link 1.63s`, `system 0.80s`, `enter+enter_copy 0.62s` [`0.54+0.08`, -29.8%], `revalidate 0.28s` [-35.3%], `patch 0.19s` [-20.8%]).
+
+### 4.4 Multi-Mac Correctness Verification (`adabc852`)
+
+- **M3 (`Kawaii-MacAir-3.local`, incl. AFP):**
+  - `tests/unit -k rust-afp`: `5 passed, 265 skipped, 85 deselected` (`23.17s`)
+  - `tests/fp -k "True"`: `2,328 passed, 2,330 deselected` (`146.87s`)
+  - `tests/devices`: `56 passed` (`59.13s`)
+  - `tests/system -k "not k1-qemu-reference"`: `15,657 passed, 268 skipped, 40 deselected` (`29m 11s`)
+- **M2 Max (local):**
+  - `./tools/natemu-test run` (`boot, devices, faults, interp, io, programs, smp, static, system`): `103,920 passed, 1,112 skipped, 5,171 deselected, 44 excluded, 9 not-runnable, 1 known-bug-passed` (`block-abandoned-worker-retire-timeout`), with `1` host-`PATH` build failure on `tests/static/family.toml::fexc/fexc-replay` (`BuildFailure` because `/usr/local/RemoteDevelopmentToolkit/bin/cmake` [`x86_64`] shadowed `/opt/homebrew/bin/cmake` [`arm64`]).
+  - Re-run with `/opt/homebrew/bin` first on `PATH` (`./tools/natemu-test run tests/static/family.toml -k fexc-replay`): `2 passed, 36 deselected` (`33.07s`).
+
+### 4.5 Remaining Direction-2 Follow-up
+
+`link_none.moved` remains high (`7.40M` Firefox, `15.86M` Chromium) because non-linking CPL-3 `RDTSC`/`CPUID`/`XGETBV`/`NOP_RUN` helpers, `rep_exit`, and dispatch declines still enter `svc::LINK`; filtering or handling those without `svc::LINK` traps (alongside Directions 1, 3, and 4) is the next highest-leverage runtime dispatch follow-up.
