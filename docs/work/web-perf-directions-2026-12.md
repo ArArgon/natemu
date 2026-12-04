@@ -1,6 +1,6 @@
 # Web Performance Findings & Direction-2 Roadmap (December 4, 2026)
 
-Status: working synthesis and Direction-2 execution record on branch `dir2-dispatch-perf` (branched from `main` `aa262cc9`). Consolidates the December 3–4 causal measurement studies (`exp-tier0-measure`: [tier0-interp-estimate.md](tier0-interp-estimate.md) and `exp-wall-breakdown`: [wall-time-breakdown-2026-12.md](wall-time-breakdown-2026-12.md)) with earlier critical-path findings ([perf-findings-2026-12.md](perf-findings-2026-12.md)).
+Status: working synthesis and Direction-2 execution record on branch `dir2-dispatch-perf` (branched from `main` `aa262cc9`). Consolidates the December 3–4 causal measurement studies (`exp-tier0-measure` branch `tier0-interp-estimate.md` and `exp-wall-breakdown` branch `wall-time-breakdown-2026-12.md`) with earlier critical-path findings ([perf-findings-2026-12.md](perf-findings-2026-12.md)).
 
 ---
 
