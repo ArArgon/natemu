@@ -4,6 +4,9 @@ natemu can start a disk image the way a PC does: through UEFI firmware, which fi
 it. This is also how you run an installer from an ISO and install to a disk. The settings are in
 [configuration](configuration.md#booting-through-uefi); this page walks through using them.
 
+To generate a ready-to-boot ISO install VM inside a setup workspace (including sparse disk creation and OVMF discovery),
+run `tools/natemu-setup vm iso NAME --iso /path/to/installer.iso` and start it with `natemu-run NAME`.
+
 ## What you need
 
 - UEFI firmware: an OVMF image (`OVMF.fd`, or `OVMF_CODE.fd` and `OVMF_VARS.fd`). natemu does not ship one. Build it as
@@ -23,7 +26,7 @@ it. This is also how you run an installer from an ISO and install to a disk. The
 ram = "2G"
 
 [engine]
-fexc = "build/fexc"
+fexc = "build/fexc"           # omit when running from a setup workspace (../lib/fexc is auto-discovered)
 
 [boot.uefi]
 image = "OVMF.fd"             # or, with Homebrew's QEMU (above):

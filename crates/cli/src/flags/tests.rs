@@ -1634,3 +1634,39 @@ fn on_reset() {
     let why = restarts(&["--uefi", "OVMF.fd", "--set", &set]).unwrap().unwrap_err();
     assert!(why.contains("a timing log"), "{why}");
 }
+
+#[test]
+fn default_fexc_applies_only_when_unset() {
+    let _env = lock();
+    let d = dir();
+    let toml_no_fexc = d.join("no_fexc.toml");
+    std::fs::write(&toml_no_fexc, "[boot.kernel]\nimage = \"vmlinuz\"\n").unwrap();
+    let toml_with_fexc = d.join("with_fexc.toml");
+    std::fs::write(&toml_with_fexc, "[engine]\nfexc = \"from-file\"\n[boot.kernel]\nimage = \"vmlinuz\"\n").unwrap();
+    let default = PathBuf::from("/ws/lib/fexc");
+
+    let run = |args: &[&str], def: Option<PathBuf>| {
+        let cli = parse_cli(std::iter::once("natemu").chain(args.iter().copied())).unwrap();
+        super::load_with_default_fexc(&cli, def)
+    };
+
+    assert_eq!(
+        run(&["--config", toml_no_fexc.to_str().unwrap()], Some(default.clone())).unwrap().fexc,
+        Some(default.clone())
+    );
+    assert!(run(&["--config", toml_no_fexc.to_str().unwrap()], None).is_err());
+    assert_eq!(
+        run(&["--config", toml_with_fexc.to_str().unwrap()], Some(default.clone())).unwrap().fexc,
+        Some(d.join("from-file"))
+    );
+    assert_eq!(
+        run(&["--kernel", "k", "--fexc", "explicit"], Some(default.clone())).unwrap().fexc,
+        Some(PathBuf::from("explicit"))
+    );
+    assert_eq!(
+        run(&["--config", toml_no_fexc.to_str().unwrap(), "--set", "engine.fexc=from-set"], Some(default))
+            .unwrap()
+            .fexc,
+        Some(PathBuf::from("from-set"))
+    );
+}

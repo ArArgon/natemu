@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""natemu onboarding, workspace, build, update, and VM helper (Python 3.9+, stdlib argparse)."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+from typing import List, Optional
+
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import check_setup
+import setup_lib
+
+
+def _dispatch_vm(ws: Path, choice: dict) -> None:
+    kind = choice.get("kind")
+    if kind == "skip":
+        return
+    if kind == "debian":
+        ssh = choice.get("ssh_port")
+        setup_lib.create_debian_vm(
+            ws,
+            choice.get("name") or "debian",
+            ram=choice.get("ram") or "4G",
+            vcpus=int(choice.get("vcpus") or 4),
+            disk_size=choice.get("disk_size") or "16G",
+            ssh_port=int(ssh) if ssh else None,
+        )
+    elif kind == "iso":
+        ssh = choice.get("ssh_port")
+        setup_lib.create_iso_vm(
+            ws,
+            choice["name"],
+            choice["iso"],
+            ram=choice.get("ram") or "4G",
+            vcpus=int(choice.get("vcpus") or 4),
+            disk_size=choice.get("disk_size") or "20G",
+            uefi=choice.get("uefi") or None,
+            display=bool(choice.get("display", True)),
+            ssh_port=int(ssh) if ssh else None,
+        )
+    elif kind == "template":
+        setup_lib.create_template_vm(ws, choice.get("name") or "my-vm")
+    else:
+        raise setup_lib.SetupError(f"unknown VM setup choice: {kind!r}")
+
+
+def _run_guided_ui(mode: str, *, workspace: Optional[Path] = None) -> dict:
+    uv = shutil.which("uv")
+    if not uv:
+        hint = (
+            "tools/natemu-setup init ~/natemu-workspace --no-guide"
+            if mode == "init"
+            else "tools/natemu-setup vm debian|iso|template"
+        )
+        raise setup_lib.SetupError(
+            f"Guided UI requires uv (brew install uv).\n"
+            f"Install uv, or run non-interactively: {hint}"
+        )
+    ui_script = TOOLS_DIR / "setup_ui.py"
+    fd, tmp_name = tempfile.mkstemp(prefix="natemu-ui-", suffix=".json")
+    os.close(fd)
+    result_path = Path(tmp_name)
+    try:
+        cmd = [uv, "run", "--script", str(ui_script), mode, "--result-file", str(result_path)]
+        if workspace is not None:
+            cmd.extend(["--workspace", str(workspace)])
+        r = subprocess.run(cmd)
+        if r.returncode != 0:
+            raise setup_lib.SetupError("Setup cancelled.")
+        return json.loads(result_path.read_text(encoding="utf-8"))
+    finally:
+        result_path.unlink(missing_ok=True)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ws_parent = argparse.ArgumentParser(add_help=False)
+    ws_parent.add_argument(
+        "--workspace",
+        default=argparse.SUPPRESS,
+        help="target workspace directory (defaults to .natemu/config.toml)",
+    )
+
+    parser = argparse.ArgumentParser(
+        prog="natemu-setup",
+        parents=[ws_parent],
+        description="Set up a natemu workspace, build/update binaries, and create VMs.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_check = sub.add_parser("check", help="check local prerequisites (installs nothing)")
+    p_check.add_argument("--tests", action="store_true", help="also check test-suite prerequisites")
+
+    p_init = sub.add_parser("init", parents=[ws_parent], help="initialize a workspace, build natemu, and optionally create a first VM")
+    p_init.add_argument("path", nargs="?", help=f"workspace directory (default: {setup_lib.DEFAULT_WORKSPACE})")
+    p_init.add_argument("--no-guide", action="store_true", help="skip the interactive UI and build binaries only")
+    p_init.add_argument("--debug", action="store_true", help="build debug Rust binaries instead of release")
+
+    p_build = sub.add_parser("build", parents=[ws_parent], help="incrementally rebuild natemu, runtime, viewer, and fexc")
+    p_build.add_argument("--debug", action="store_true", help="build debug Rust binaries instead of release")
+
+    p_update = sub.add_parser("update", parents=[ws_parent], help="pull (or checkout --rev) and rebuild into the workspace")
+    p_update.add_argument("--rev", help="git branch, tag, or commit to check out instead of pulling")
+    p_update.add_argument("--debug", action="store_true", help="build debug Rust binaries instead of release")
+
+    p_vm = sub.add_parser("vm", parents=[ws_parent], help="create a VM inside the workspace (guided when run without a subcommand)")
+    vm_sub = p_vm.add_subparsers(dest="vm_kind")
+
+    p_deb = vm_sub.add_parser("debian", parents=[ws_parent], help="create a Debian 13 cloud VM (APFS clone + sparse resize)")
+    p_deb.add_argument("name", nargs="?", default="debian", help="VM name (default: debian)")
+    p_deb.add_argument("--ram", default="4G", help="guest RAM size (default: 4G)")
+    p_deb.add_argument("--vcpus", type=int, default=4, help="number of vCPUs (default: 4)")
+    p_deb.add_argument("--disk-size", default="16G", help="virtual disk size (default: 16G)")
+    p_deb.add_argument("--ssh-port", type=int, default=2222, help="host SSH forward port, 0 to disable (default: 2222)")
+
+    p_iso = vm_sub.add_parser("iso", parents=[ws_parent], help="create a UEFI VM to install from an ISO")
+    p_iso.add_argument("name", help="VM name")
+    p_iso.add_argument("--iso", required=True, help="path to the installer ISO")
+    p_iso.add_argument("--disk-size", default="20G", help="target virtual disk size (default: 20G)")
+    p_iso.add_argument("--uefi", help="path to OVMF.fd or CODE,VARS (auto-detected if omitted)")
+    p_iso.add_argument("--ram", default="4G", help="guest RAM size (default: 4G)")
+    p_iso.add_argument("--vcpus", type=int, default=4, help="number of vCPUs (default: 4)")
+    p_iso.add_argument("--no-display", action="store_true", help="headless serial only (disable Bochs display)")
+    p_iso.add_argument("--ssh-port", type=int, help="optional host port to forward to guest port 22")
+
+    p_tpl = vm_sub.add_parser("template", parents=[ws_parent], help="write a starter vm.toml without downloading anything")
+    p_tpl.add_argument("name", nargs="?", default="my-vm", help="VM name (default: my-vm)")
+
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    ws_arg = getattr(args, "workspace", None)
+    repo = setup_lib.REPO
+
+    try:
+        if args.command == "check":
+            return check_setup.main(["--tests"] if args.tests else [])
+
+        if args.command == "init":
+            initial_ws = Path(args.path or ws_arg or setup_lib.DEFAULT_WORKSPACE).expanduser()
+            interactive = (not args.no_guide) and sys.stdin.isatty() and sys.stdout.isatty()
+            if interactive:
+                choice = _run_guided_ui("init", workspace=initial_ws)
+                ws = setup_lib.init_workspace(repo, Path(choice["workspace"]))
+                setup_lib.build_and_install(repo, ws, debug=args.debug, update_manifest=True)
+                _dispatch_vm(ws, choice["vm"])
+            else:
+                ws = setup_lib.init_workspace(repo, initial_ws)
+                setup_lib.build_and_install(repo, ws, debug=args.debug, update_manifest=True)
+                print(f"\nWorkspace ready at {ws}. Create a VM with:\n  tools/natemu-setup vm debian")
+            return 0
+
+        if args.command == "build":
+            ws, note = setup_lib.resolve_workspace(repo, ws_arg, allow_repo_fallback=True)
+            is_real_ws = not (ws_arg is None and setup_lib.read_saved_workspace(repo) is None)
+            setup_lib.build_and_install(
+                repo, ws, debug=args.debug, update_manifest=is_real_ws, source_note=note
+            )
+            return 0
+
+        if args.command == "update":
+            setup_lib.update_and_reexec(repo, rev=args.rev, workspace=ws_arg, debug=args.debug)
+            return 0
+
+        if args.command == "vm":
+            ws, _ = setup_lib.resolve_workspace(repo, ws_arg, allow_repo_fallback=False)
+            if args.vm_kind is None:
+                if not (sys.stdin.isatty() and sys.stdout.isatty()):
+                    parser.parse_args(["vm", "--help"])
+                    return 2
+                choice = _run_guided_ui("vm", workspace=ws)
+                _dispatch_vm(ws, choice["vm"])
+                return 0
+            if args.vm_kind == "debian":
+                setup_lib.create_debian_vm(
+                    ws,
+                    args.name,
+                    ram=args.ram,
+                    vcpus=args.vcpus,
+                    disk_size=args.disk_size,
+                    ssh_port=args.ssh_port or None,
+                )
+            elif args.vm_kind == "iso":
+                setup_lib.create_iso_vm(
+                    ws,
+                    args.name,
+                    args.iso,
+                    ram=args.ram,
+                    vcpus=args.vcpus,
+                    disk_size=args.disk_size,
+                    uefi=args.uefi,
+                    display=not args.no_display,
+                    ssh_port=args.ssh_port,
+                )
+            elif args.vm_kind == "template":
+                setup_lib.create_template_vm(ws, args.name)
+            return 0
+    except setup_lib.SetupError as exc:
+        print(f"natemu-setup: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

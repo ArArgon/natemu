@@ -43,6 +43,42 @@ class SetupChecks(unittest.TestCase):
         run.assert_not_called()
         self.assertIsNone(output)
 
+    def test_fix_commands_groups_brew_and_filters_tests(self):
+        res = check_setup.CheckResult(items=[
+            check_setup.CheckItem("clang", False, "missing", group="build", hint="xcode-select --install"),
+            check_setup.CheckItem("xcrun", False, "missing", group="build", hint="xcode-select --install"),
+            check_setup.CheckItem("cmake", False, "missing", group="build", brew_pkg="cmake"),
+            check_setup.CheckItem("pkg-config", False, "missing", group="build", brew_pkg="pkgconf"),
+            check_setup.CheckItem("uv (guided UI)", False, "missing", group="guided", brew_pkg="uv"),
+            check_setup.CheckItem("nasm", False, "missing", group="tests", brew_pkg="nasm"),
+            check_setup.CheckItem("container (Apple)", False, "missing", group="tests", brew_pkg="container"),
+        ])
+        self.assertEqual(res.fix_commands(include_tests=False), [
+            "xcode-select --install",
+            "brew install cmake pkgconf uv",
+        ])
+        self.assertEqual(res.fix_commands(include_tests=True), [
+            "xcode-select --install",
+            "brew install cmake pkgconf uv nasm container",
+        ])
+
+    def test_check_all_includes_tests_only_when_requested(self):
+        with patch.object(check_setup.shutil, "which", return_value=None), \
+             patch.object(check_setup.boot_files, "find_debugfs", return_value=None), \
+             patch.object(check_setup.Path, "is_file", return_value=False), \
+             patch.object(check_setup.Path, "is_dir", return_value=False):
+            core = check_setup.check_all(include_tests=False, quiet=True)
+            with_tests = check_setup.check_all(include_tests=True, quiet=True)
+        labels_core = {i.label for i in core.items}
+        labels_tests = {i.label for i in with_tests.items}
+        self.assertIn("cmake", labels_core)
+        self.assertIn("libslirp", labels_core)
+        self.assertIn("uv (guided UI)", labels_core)
+        self.assertNotIn("nasm", labels_core)
+        self.assertIn("nasm", labels_tests)
+        self.assertIn("container (Apple)", labels_tests)
+        self.assertIn("zstd", labels_tests)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -87,7 +87,7 @@ set(FEXCORE_SRCS
   Utils/ArchHelpers/Arm64.cpp)
 list(TRANSFORM FEXCORE_SRCS PREPEND ${FC}/)
 # Replacement/stub translation units for Linux-only pieces live in shim/.
-file(GLOB FEXC_STUBS ${FEXC_SHIM}/*.cpp)
+file(GLOB FEXC_STUBS CONFIGURE_DEPENDS ${FEXC_SHIM}/*.cpp)
 
 add_library(fexcore STATIC ${FEXCORE_SRCS} ${FEXC_STUBS})
 add_dependencies(fexcore fexc_gen)
