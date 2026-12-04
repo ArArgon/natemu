@@ -2136,6 +2136,14 @@ pub enum PlaceOutcome {
     TooBig,
 }
 
+/// Host callbacks required during [`place`], [`copy`], and [`copy_pooled`] to drain invalidations,
+/// read the vCPU page record without walking, and credit per-vCPU links made during pre-linking.
+pub trait PlaceHost {
+    fn drain_epoch(&mut self) -> u64;
+    fn page_answer(&self, va: u64) -> Option<(u64, u32)>;
+    fn record_links(&mut self, made: u64);
+}
+
 /// Outcome of [`share`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShareOutcome {
@@ -2445,6 +2453,26 @@ fn publish(
     }
 }
 
+/// Commits `new_id` into the unified store and pre-links direct (`Local`/`Guarded`/`GuardedPic`) constant exits
+/// whose targets are already placed, live, synchronized (`behind(stamp) == 0`), and free of limits/breakpoints.
+fn publish_and_prelink(
+    new_id: u32,
+    placed_epoch: u64,
+    missed: u64,
+    commit: StoreCommit,
+    host: &mut impl PlaceHost,
+) -> PlaceOutcome {
+    let mut drain = || host.drain_epoch();
+    let out = publish(new_id, placed_epoch, missed, commit, || true, &mut drain);
+    if let PlaceOutcome::Ready(winner) = out
+        && id_of(winner) == new_id
+    {
+        let made = prelink_placed(winner, |va| host.page_answer(va));
+        host.record_links(made);
+    }
+    out
+}
+
 /// Places the admitted object at `object` (header `h`) for (`h.guest_rip`, `context`) with its guest-physical
 /// source pages, sampled `fetch_gen`, and link points, relocates its computed exit's `b` (at `dispatch_exit`, 0 for none),
 /// and runs the R7 publish sequence into `shared::Table`.
@@ -2463,7 +2491,7 @@ pub fn place(
     sti_first: bool,
     placed_epoch: u64,
     missed: u64,
-    drain_epoch: &mut impl FnMut() -> u64,
+    host: &mut impl PlaceHost,
 ) -> PlaceOutcome {
     if placed_epoch != missed {
         return PlaceOutcome::Flushed;
@@ -2584,7 +2612,7 @@ pub fn place(
         let hot_end = (placed.hot_size != 0).then(|| placed.hot_body() + u64::from(placed.hot_size));
         (id, rec_end, hot_end)
     };
-    publish(id, placed_epoch, missed, StoreCommit::Code { claim, hot_end, rec_end }, || true, drain_epoch)
+    publish_and_prelink(id, placed_epoch, missed, StoreCommit::Code { claim, hot_end, rec_end }, host)
 }
 /// PIC study counter `k` ([`count`]).
 fn counted(k: usize) {
@@ -3687,7 +3715,7 @@ pub fn copy(
     walked: u32,
     placed_epoch: u64,
     missed: u64,
-    drain_epoch: &mut impl FnMut() -> u64,
+    host: &mut impl PlaceHost,
 ) -> Result<PlaceOutcome, usize> {
     if placed_epoch != missed {
         return Ok(PlaceOutcome::Flushed);
@@ -3795,13 +3823,12 @@ pub fn copy(
         let p = block_by_id(new_id);
         (p.hot_size != 0).then(|| p.hot_body() + u64::from(p.hot_size))
     };
-    let out = publish(
+    let out = publish_and_prelink(
         new_id,
         placed_epoch,
         missed,
         StoreCommit::Code { claim, hot_end: placed_hot_end, rec_end },
-        || true,
-        drain_epoch,
+        host,
     );
     #[cfg(feature = "pic-count")]
     if let PlaceOutcome::Ready(p) = out {
@@ -3828,7 +3855,7 @@ pub fn copy_pooled(
     walked: u32,
     placed_epoch: u64,
     missed: u64,
-    drain_epoch: &mut impl FnMut() -> u64,
+    host: &mut impl PlaceHost,
 ) -> Result<PlaceOutcome, usize> {
     if placed_epoch != missed {
         return Ok(PlaceOutcome::Flushed);
@@ -3929,13 +3956,12 @@ pub fn copy_pooled(
         let p = block_by_id(new_id);
         (p.hot_size != 0).then(|| p.hot_body() + u64::from(p.hot_size))
     };
-    Ok(publish(
+    Ok(publish_and_prelink(
         new_id,
         placed_epoch,
         missed,
         StoreCommit::Code { claim, hot_end: placed_hot_end, rec_end },
-        || true,
-        drain_epoch,
+        host,
     ))
 }
 /// K2: enters the host's decode `i` of the system instruction at `rip`, running the R7 publish sequence.
@@ -4761,83 +4787,61 @@ fn link_entry(source: &Block, code: &Block) -> u64 {
 ///    other vCPU has passed through its resident since the target's code was synchronized (`synced` against `stamp`).
 /// 3. The word: the exit's trampoline when it has one (`b` cold-exit → `b` target: L-b, the RIP move never runs), else
 ///    its `svc #LINK` (L-s). A checked link always goes in the `svc` word: the dispatcher slot needs x0.
-pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
-    use crate::cache_s1::{Form, LinkFacts};
-    let source = block_by_id(source_id);
-    let target = block_by_id(target_id);
-    if is_dead(source) || is_dead(target) || source.context != target.context {
-        control().unified.link_none[area::unified::NO_DEAD] += 1;
-        return Linked::None;
-    }
+fn build_link_plan(
+    source: &Block,
+    target: &Block,
+    here: u64,
+    to: u64,
+) -> Option<(crate::cache_s1::LinkFacts, crate::cache_s1::Form, u64)> {
+    use crate::cache_s1::Form;
     let code = code_of(target);
-    let named = |p: &LinkPoint| p.offset != 0 && pic::moved(p.target, source.rip, here, bits32(source.context)) == to;
-    let source_pic = source.flags & (PIC | TRANSLATION | INSTANCE) != 0;
-    let same_frames = code.source_gpa[0] == source.source_gpa[0]
-        && (code.source_gpa[1] == u64::MAX || code.source_gpa[1] == source.source_gpa[1]);
-    let facts = LinkFacts {
-        source_pic,
-        target_absolute: target.flags & (INSTANCE | TRANSLATION | PIC | SYSTEM | STEP) == 0
-            && target.code_size != 0
-            && target.rip == to,
-        local: crate::cache_s1::local_pairs(target.rip, target.source_gpa, source.rip, source.source_gpa),
-        pic_local: code.flags & (PIC | TRANSLATION) != 0 && code.code_size != 0 && same_frames && to >> 12 == here >> 12,
-        target_guarded: code.flags & (GUARDED | PIC) == GUARDED,
-        target_pic_guarded: code.flags & (GUARDED | PIC | TAIL_FLAG) == GUARDED | PIC
-            && code.code_size != 0
-            && (code.rip ^ to) & 0xfff == 0,
-        spec_ok: code.spec == 0 || code.spec == source.spec,
-        rep_exit: source.links.iter().any(|p| named(p) && source.rep_exit(u64::from(p.offset))),
-        has_slot: true,
-    };
-    let mut form = crate::cache_s1::link_decide(facts);
-    let mut direct = matches!(form, Form::Local | Form::Guarded | Form::GuardedPic);
-    let mut stuck = false;
-    let mut dest = match form {
+    let facts = crate::cache_s1::link_facts_for(
+        source,
+        code,
+        target,
+        here,
+        to,
+        bits32(source.context),
+        true,
+    );
+    let form = crate::cache_s1::link_decide(facts);
+    let dest = match form {
         Form::Local => link_entry(source, code),
         Form::Guarded | Form::GuardedPic => block_guard_entry(code) - exec_code_va(),
         Form::Checked => match vm_slot(source.context) {
-            0 => {
-                control().unified.link_none[area::unified::NO_FORM] += 1;
-                return Linked::None;
-            }
+            0 => return None,
             k => area::head_at(u64::from(source.code), slot_at(k)),
         },
-        Form::None => {
-            control().unified.link_none[area::unified::NO_FORM] += 1;
-            return Linked::None;
-        }
+        Form::None => return None,
     };
-    if direct {
-        // (Counted before the limits are read: a vCPU that publishes new limits and then reads 0 here knows no direct
-        // link was made under the old ones, [`direct_links_made`].)
-        unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).direct_links) }.fetch_add(1, SeqCst);
-        // (A vCPU's instruction breakpoints, anywhere; or its stop RIP or a host fence in this target: its own blocks
-        // are cut there, and a link is everyone's.)
-        // (U6: a position-independent target runs at the exit's RIP, and from a position-independent source at
-        // addresses the linker cannot list.)
-        let held = match form {
-            Form::GuardedPic if source_pic => any_limit(),
-            Form::GuardedPic => limited(to, target.guest_bytes),
-            _ => limited(target.rip, target.guest_bytes),
-        };
-        if armed_count().load(SeqCst) != 0 || held {
-            control().unified.links_armed += 1;
-            return Linked::Armed;
-        }
-        let waits = if code.stamp == 0 { 0 } else { behind(code.stamp) };
-        if code.stamp == 0 || waits != 0 {
-            control().unified.links_deferred_synced += 1;
-            // A peer that stays behind long after its kick (its doorbell is off, or its thread is not running) would
-            // hold this exit at a linker trip a pass for as long as it does: the exit is made checked instead (it
-            // enters through the taker's own L1, which needs nothing of the peer), for good.
-            let slot = if facts.rep_exit { 0 } else { vm_slot(source.context) };
-            if !nudge_behind(waits) || slot == 0 {
-                return Linked::Deferred;
-            }
-            (form, direct, stuck) = (Form::Checked, false, true);
-            dest = area::head_at(u64::from(source.code), slot_at(slot));
-        }
+    Some((facts, form, dest))
+}
+
+fn direct_limits_held(form: crate::cache_s1::Form, source_pic: bool, target: &Block, to: u64) -> bool {
+    use crate::cache_s1::Form;
+    // (Counted before the limits are read: a vCPU that publishes new limits and then reads 0 here knows no direct
+    // link was made under the old ones, [`direct_links_made`].)
+    unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).direct_links) }.fetch_add(1, SeqCst);
+    // (A vCPU's instruction breakpoints, anywhere; or its stop RIP or a host fence in this target: its own blocks
+    // are cut there, and a link is everyone's.)
+    // (U6: a position-independent target runs at the exit's RIP, and from a position-independent source at
+    // addresses the linker cannot list.)
+    match form {
+        Form::GuardedPic if source_pic => any_limit(),
+        Form::GuardedPic => limited(to, target.guest_bytes),
+        _ => limited(target.rip, target.guest_bytes),
     }
+}
+
+fn patch_matching_exits(
+    source: &Block,
+    code: &Block,
+    form: crate::cache_s1::Form,
+    dest: u64,
+    named: &impl Fn(&LinkPoint) -> bool,
+) -> (u64, bool) {
+    use crate::cache_s1::Form;
+    let direct = matches!(form, Form::Local | Form::Guarded | Form::GuardedPic);
     let mut made = 0;
     let mut far = false;
     for p in source.links.iter().filter(|p| named(p)) {
@@ -4869,27 +4873,22 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
             }
         }
     }
-    // A direct link's target out of `b` reach (another region): the exit is made checked instead, in its `svc` word.
-    if far && direct && made == 0 && !facts.rep_exit {
-        let k = vm_slot(source.context);
-        for p in source.links.iter().filter(|p| k != 0 && named(p)) {
-            let at_s = u64::from(source.code) + svc_slot(source, p);
-            let slot = area::head_at(u64::from(source.code), slot_at(k));
-            if word(at_s) == pic::SVC_LINK
-                && let Some(b) = crate::cache_s1::branch_in_reach(at_s, slot)
-            {
-                made += u64::from(patch(at_s, pic::SVC_LINK, b));
-                form = Form::Checked;
-            }
-        }
-    }
+    (made, far)
+}
+
+fn record_link_stats(
+    source: &Block,
+    target: &Block,
+    form: crate::cache_s1::Form,
+    facts: &crate::cache_s1::LinkFacts,
+    made: u64,
+    stuck: bool,
+    far: bool,
+) {
+    use crate::cache_s1::Form;
     let c = control();
     if far {
         c.unified.links_far += 1;
-    }
-    if made == 0 {
-        c.unified.link_none[area::unified::NO_ALREADY] += 1;
-        return Linked::None;
     }
     let target_pic = target.flags & (INSTANCE | TRANSLATION) != 0;
     match form {
@@ -4913,8 +4912,8 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
             } else if far {
                 6
             } else if !user(source.context) {
-                usize::from(!one_page || source_pic)
-            } else if source_pic {
+                usize::from(!one_page || facts.source_pic)
+            } else if facts.source_pic {
                 2
             } else if !facts.target_absolute {
                 3
@@ -4929,14 +4928,190 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
     // (The PIC study's counters, which the K1 report keeps: a checked link with a position-independent end, and links
     // by class.)
     // (U6: a guarded link into a translation is one too: checked at every transfer, by the stub.)
-    if matches!(form, Form::Checked | Form::GuardedPic) && (source_pic || target_pic) {
+    if matches!(form, Form::Checked | Form::GuardedPic) && (facts.source_pic || target_pic) {
         counted(count::CHECKED_LINKS);
     }
-    if form == Form::Local && source_pic {
+    if form == Form::Local && facts.source_pic {
         counted(count::LINKS + pic::Class::SamePage as usize);
-    } else if matches!(form, Form::Checked | Form::GuardedPic) && !source_pic && target_pic {
+    } else if matches!(form, Form::Checked | Form::GuardedPic) && !facts.source_pic && target_pic {
         counted(count::LINKS + pic::Class::AbsoluteToShared as usize);
     }
+}
+
+/// Pre-links direct (`Local`, `Guarded`, `GuardedPic`) constant exits of a freshly placed block `source` whose
+/// targets are already placed, live, synchronized (`behind(stamp) == 0`), and uninhibited by breakpoints or limits.
+fn prelink_placed(source: &Block, mut page_answer: impl FnMut(u64) -> Option<(u64, u32)>) -> u64 {
+    use crate::cache_s1::Form;
+    let c = control();
+    if c.reuse == REUSE_CHECK
+        || (c.pic_test | c.store_test | c.stop_test) != 0
+        || cfg!(any(feature = "pic-count", feature = "dispatch-study", feature = "io-test-hooks"))
+    {
+        return 0;
+    }
+    if is_dead(source)
+        || source.flags & (STEP | SYSTEM | TRANSLATION | INSTANCE | PIC | DEAD) != 0
+        || gen_wrapped() != 0
+        || armed_count().load(SeqCst) != 0
+    {
+        return 0;
+    }
+    let here = source.rip;
+    let bits32_ctx = bits32(source.context);
+    let sp = here >> 12;
+    let mut total_made = 0u64;
+    for idx in 0..source.links.len() {
+        let p = source.links[idx];
+        if p.offset == 0 || source.rep_exit(u64::from(p.offset)) {
+            continue;
+        }
+        let to = p.target;
+        if source.links[..idx].iter().any(|prev| prev.offset != 0 && prev.target == to) {
+            continue;
+        }
+        if source
+            .links
+            .iter()
+            .any(|q| q.offset != 0 && q.target == to && source.rep_exit(u64::from(q.offset)))
+        {
+            continue;
+        }
+        if (bits32_ctx && to >> 32 != 0) || !natemu_abi::execution::canonical(to) {
+            continue;
+        }
+        let target = if to == here {
+            source
+        } else if let Some(tid) = l1_current(to, source.context) {
+            let b = block_by_id(tid);
+            if is_dead(b)
+                || b.flags & (SYSTEM | STEP | TAIL_FLAG | area::INTERPRETED) != 0
+                || b.context != source.context
+            {
+                continue;
+            }
+            b
+        } else {
+            let tp = to >> 12;
+            let Some(gpa0) = (if tp == sp {
+                Some(source.source_gpa[0])
+            } else if source.source_gpa[1] != u64::MAX && tp == sp.wrapping_add(1) {
+                Some(source.source_gpa[1])
+            } else {
+                page_answer(to & !0xfff).map(|(g, _)| g)
+            }) else {
+                continue;
+            };
+            let Some((b, _)) = lookup_peek(to, source.context, gpa0, false, |va| {
+                let vp = va >> 12;
+                if vp == sp {
+                    Some((source.source_gpa[0], 0))
+                } else if source.source_gpa[1] != u64::MAX && vp == sp.wrapping_add(1) {
+                    Some((source.source_gpa[1], 0))
+                } else {
+                    page_answer(va)
+                }
+            }) else {
+                continue;
+            };
+            if b.flags & (SYSTEM | STEP | DEAD | TAIL_FLAG | area::INTERPRETED) != 0 {
+                continue;
+            }
+            b
+        };
+        let Some((facts, form, dest)) = build_link_plan(source, target, here, to) else {
+            continue;
+        };
+        if !matches!(form, Form::Local | Form::Guarded | Form::GuardedPic) {
+            continue;
+        }
+        let code = code_of(target);
+        let held = direct_limits_held(form, facts.source_pic, target, to);
+        let armed = armed_count().load(SeqCst);
+        let behind_mask = if code.stamp == 0 { u64::MAX } else { behind(code.stamp) };
+        let target_ready_live = !is_dead(target) && !is_dead(source);
+        let sti_self_loop = (target.flags & source.flags & STI_FIRST != 0) && to == here;
+        if !crate::cache_s1::prelink_direct_allowed(
+            form,
+            target_ready_live,
+            code.stamp,
+            behind_mask,
+            armed,
+            held,
+            sti_self_loop,
+        ) {
+            continue;
+        }
+        let named = |q: &LinkPoint| q.offset != 0 && pic::moved(q.target, source.rip, here, bits32_ctx) == to;
+        let (made, far) = patch_matching_exits(source, code, form, dest, &named);
+        if made != 0 {
+            record_link_stats(source, target, form, &facts, made, false, far);
+            total_made += made;
+        }
+    }
+    total_made
+}
+
+pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
+    use crate::cache_s1::Form;
+    let source = block_by_id(source_id);
+    let target = block_by_id(target_id);
+    if is_dead(source) || is_dead(target) || source.context != target.context {
+        control().unified.link_none[area::unified::NO_DEAD] += 1;
+        return Linked::None;
+    }
+    let code = code_of(target);
+    let bits32_ctx = bits32(source.context);
+    let named = |p: &LinkPoint| p.offset != 0 && pic::moved(p.target, source.rip, here, bits32_ctx) == to;
+    let Some((facts, mut form, mut dest)) = build_link_plan(source, target, here, to) else {
+        control().unified.link_none[area::unified::NO_FORM] += 1;
+        return Linked::None;
+    };
+    let mut direct = matches!(form, Form::Local | Form::Guarded | Form::GuardedPic);
+    let mut stuck = false;
+    if direct {
+        let held = direct_limits_held(form, facts.source_pic, target, to);
+        if armed_count().load(SeqCst) != 0 || held {
+            control().unified.links_armed += 1;
+            return Linked::Armed;
+        }
+        let waits = if code.stamp == 0 { 0 } else { behind(code.stamp) };
+        if code.stamp == 0 || waits != 0 {
+            control().unified.links_deferred_synced += 1;
+            // A peer that stays behind long after its kick (its doorbell is off, or its thread is not running) would
+            // hold this exit at a linker trip a pass for as long as it does: the exit is made checked instead (it
+            // enters through the taker's own L1, which needs nothing of the peer), for good.
+            let slot = if facts.rep_exit { 0 } else { vm_slot(source.context) };
+            if !nudge_behind(waits) || slot == 0 {
+                return Linked::Deferred;
+            }
+            (form, direct, stuck) = (Form::Checked, false, true);
+            dest = area::head_at(u64::from(source.code), slot_at(slot));
+        }
+    }
+    let (mut made, far) = patch_matching_exits(source, code, form, dest, &named);
+    // A direct link's target out of `b` reach (another region): the exit is made checked instead, in its `svc` word.
+    if far && direct && made == 0 && !facts.rep_exit {
+        let k = vm_slot(source.context);
+        for p in source.links.iter().filter(|p| k != 0 && named(p)) {
+            let at_s = u64::from(source.code) + svc_slot(source, p);
+            let slot = area::head_at(u64::from(source.code), slot_at(k));
+            if word(at_s) == pic::SVC_LINK
+                && let Some(b) = crate::cache_s1::branch_in_reach(at_s, slot)
+            {
+                made += u64::from(patch(at_s, pic::SVC_LINK, b));
+                form = Form::Checked;
+            }
+        }
+    }
+    let c = control();
+    if made == 0 {
+        if far {
+            c.unified.links_far += 1;
+        }
+        c.unified.link_none[area::unified::NO_ALREADY] += 1;
+        return Linked::None;
+    }
+    record_link_stats(source, target, form, &facts, made, stuck, far);
     Linked::Made(made)
 }
 /// U6 (hypothesis C): [`link`] deferred the exit of `source_id` to `target_id` for `synced`. Kept, to be made at this
