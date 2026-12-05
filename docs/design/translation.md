@@ -144,7 +144,9 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
 - **REP strings.** With `--bulk`, REP STOS (64-byte `Loop64` `dup v0.2d, xD` + two `stp q0, q0, [x11]` rounds ahead of a
   16-byte `Loop16` tail in 64-bit mode, pinned in `admission/structure.rs:bulk_loop` and bounded in
   `tools/fexc/replay.py:only_bulk_stos`) and REP MOVSB/MOVSQ move the part inside the page(s) in bulk, each store a site
-  at an iteration boundary; a step runs one element.
+  at an iteration boundary; a step runs one element. When any string instruction (`MOVS`/`STOS`/`LODS`/`CMPS`/`SCAS`,
+  with or without `REP*`, single-element or bulk) reaches non-RAM/MMIO, `fexc` tags the site with a `StringCompletion`
+  record and the resident completes that iteration cleanly in `execution/strings.rs` ([memory](memory.md)).
 - **Gathers and string compares.** AVX2 gathers run inside a `--bulk` 64-bit block, one load per element, and fall back
   to the resident's transaction (`execution/gather.rs`) at a fault or an unusual page; PCMPxSTRx runs inline (the
   `svc #STRING` form is the tests' oracle).

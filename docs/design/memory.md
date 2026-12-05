@@ -126,7 +126,10 @@ reads and writes directly; the primitive the Bochs display stands on.
   decodes at is only a table: a shadow of a BAR page points at the region's fixed IPA, so any BAR placement works and a
   BAR remap is a shootdown of shadows (the one place the resident and the host synchronise on a remap, `mmio.rs`).
 - **Classification.** A guest access to such a page is classified in the resident as device memory, not RAM and not
-  MMIO; RAM-only completion paths (string instructions, atomics' emulation, DMA) must not take it.
+  MMIO; RAM-only completion paths (atomics' emulation, DMA) must not take it. String instructions (`MOVS`, `STOS`,
+  `LODS`, `CMPS`, `SCAS`) execute element by element through unified `execution/strings.rs`, handling RAM, mapped device
+  memory, ROM, unassigned reads/writes, and claimed device MMIO (`fexc_mmio.inc` `StringCompletion` records on translated
+  sites, including bulk `FexcRepMovs`/`FexcRepStos`, and the compat-32 `FS`/`GS` system transaction).
 - **Users:** the Bochs display's framebuffer BAR (`crates/host/src/display/`) and natemu's own test function
   (`pci/mapped_testdev.rs`, `[debug] mapped_testdev`).
 

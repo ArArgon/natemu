@@ -175,7 +175,7 @@ pub(super) fn ones(
 
 /// Share the native read-shadow classification with resident operations whose CPU bank already
 /// describes the instruction. A strict unassigned stop is reported to the caller at its own fault root.
-fn readable_pages(
+pub(super) fn readable_pages(
     s: &mut State,
     touched: [Option<u64>; 2],
     mut device: [Option<u64>; 2],
@@ -264,31 +264,8 @@ pub(super) fn unassigned(s: &mut State, gpa: u64) -> Result<(), u64> {
         _ => halt(s, stop::BAD_REPLY),
     }
 }
-/// A based string has no scalar MMIO completion. The native path accepts a read of ROM or an
-/// unassigned page (all ones), including adjacent RAM. All other device forms stop before transfer.
-pub(super) fn string_operand(s: &mut State, va: u64, gpa: [u64; 2], first: usize, bytes: &mut [u8], write: bool) {
-    let crosses = first < bytes.len();
-    if write {
-        // Native split stores refuse a non-RAM half before either write. A single-page string
-        // store has no device completion record.
-        stop_with(s, if crosses { status::CROSSING } else { status::FORM })
-    }
-    let touched = [Some(va), crosses.then(|| segments::wrap(&s.cpu, va + first as u64))];
-    let device = [0, 1].map(|k| touched[k].and_then(|_| (!ram(gpa[k])).then_some(gpa[k])));
-    match readable_pages(s, touched, device, |s, gpa| unsafe { page(s, gpa) }) {
-        Ok(true) => {}
-        Ok(false) => stop_with(s, status::FORM),
-        Err(why) => stop_with(s, why),
-    }
-    // Classifying or installing a shadow may service a peer's shadow drop. Recheck split-lock
-    // exclusion before the physical read, just as for the wrapped generated operand.
-    split_wait(s, &gpa[..1 + usize::from(crosses)]);
-    unsafe { asm!("dmb ish") };
-    segments::copy_mixed(s, gpa, first, bytes, false);
-    unsafe { asm!("dmb ish") };
-}
 /// Asks the host about non-RAM page `gpa` ([`REQUEST_PAGE`]): its status.
-unsafe fn page(s: &mut State, gpa: u64) -> u64 {
+pub(super) unsafe fn page(s: &mut State, gpa: u64) -> u64 {
     unsafe {
         let completed = read_record(exchange()).completed;
         write_record(
@@ -334,7 +311,12 @@ fn local(s: &mut State, gpa: u64, width: u64, data: Option<u64>) -> Option<u64> 
 /// system call (since 6.7, to tell the instruction from an external interrupt on its vector) and the timer's current
 /// count from its clock event code. Returns when the access is not such a load.
 pub(super) fn load_in_place(s: &State, site: &Site, gpa: u64, elr: u64, spsr: u64) {
-    if site.kind != object::kind::LOAD || site.width != 4 || site.writeback != object::WB_NONE || s.cpu.dr[5] & DR7_ENABLES != 0 {
+    if site.kind != object::kind::LOAD
+        || site.width != 4
+        || site.writeback != object::WB_NONE
+        || s.cpu.dr[5] & DR7_ENABLES != 0
+        || object::string_completion(site).is_some()
+    {
         return;
     }
     // SAFETY: `elr` is the aborted word of a live block (the caller found its site there).
@@ -364,8 +346,99 @@ pub(super) fn load_in_place(s: &State, site: &Site, gpa: u64, elr: u64, spsr: u6
     }
 }
 
+/// Performs one device or ROM access (`data`: `Some(v)` for a store of `width` bytes, `None` for a load) at `gpa`,
+/// updates `Mmio::completed`, and returns the read value (0 for a store). Halts on refusal or bad reply.
+pub(super) fn transfer(s: &mut State, gpa: u64, width: u64, data: Option<u64>) -> u64 {
+    // M2 Part 2: a store to ROM (the firmware image, the legacy ROM range) is dropped here, with no host exit (x86's ROM); a
+    // load reads it.
+    let image = rom(gpa).then(|| match data {
+        Some(_) => 0,
+        None => {
+            let mut v = [0u8; 8];
+            if !roms().copy_out(gpa, &mut v[..(width as usize).min(8)]) {
+                halt(s, stop::BAD_REPLY)
+            }
+            u64::from_le_bytes(v)
+        }
+    });
+    let value = match image.or_else(|| local(s, gpa, width, data)) {
+        Some(v) => v,
+        None => unsafe {
+            // Mapped device memory: the region table's `seq` before the request (compared once it is answered).
+            let seq = super::mapped_seq();
+            let done = read_record(exchange()).completed;
+            let request = Mmio {
+                gpa,
+                width,
+                write: u64::from(data.is_some()),
+                value: data.unwrap_or(0),
+                completed: done,
+                ..Mmio::default()
+            };
+            write_record(exchange(), &request);
+            let prev = cache::barrier_leave_host(s);
+            (s.request, s.reply) = (REQUEST_DEVICE, NONE);
+            write_record(record(), s);
+            // Every earlier access of this vCPU is complete before the device sees this one (x86 UC ordering).
+            let p = crate::perf::enter(crate::perf::HOST);
+            asm!("dsb sy", "hvc #{imm}", imm = const TRANSLATE_HVC);
+            crate::perf::leave(p);
+            *s = load();
+            s.request = NONE;
+            let mut m = read_record(exchange());
+            if s.reply != REPLY_DEVICE {
+                halt(s, stop::BAD_REPLY)
+            }
+            let value = loop {
+                match m.status {
+                    status::DONE => break m.value,
+                    status::UNASSIGNED | status::DEVICE | status::FAILED => {
+                        halt(s, stop::UNSUPPORTED_MMIO)
+                    }
+                    status::PENDING => {}
+                    _ => halt(s, stop::BAD_REPLY),
+                }
+                io_checkpoint(s);
+                // A windowless I/O copy waits for this vCPU to drain the code pages it posted
+                // here (cache.rs `drain`). Safe here as in `io_checkpoint`'s own drain after a
+                // release: no guest access or block continuation is live until the access
+                // finishes, and dispatch drains again before entering any block. Ordering: the
+                // host posts with SeqCst before polling the stale bit; this drain's SeqCst
+                // swaps either take the post or leave it for the next poll.
+                take_invalidations(s);
+                (s.request, s.reply) = (REQUEST_DEVICE_POLL, NONE);
+                write_record(record(), s);
+                let p = crate::perf::enter(crate::perf::HOST);
+                asm!("dsb sy", "hvc #{imm}", imm = const TRANSLATE_HVC);
+                crate::perf::leave(p);
+                *s = load();
+                s.request = NONE;
+                if s.reply != REPLY_DEVICE_POLL {
+                    halt(s, stop::BAD_REPLY)
+                }
+                m = read_record(exchange());
+            };
+            cache::barrier_return_host(s, prev);
+            // The access (its polls included) spanned a publish of the region table (a test device's `MOVE`, a BAR
+            // write): no vCPU keeps a shadow of the old table before this one runs the guest again.
+            super::remapped(s, seq);
+            value
+        },
+    };
+    unsafe {
+        let mut m = read_record(exchange());
+        (m.status, m.completed) = (status::DONE, m.completed + 1);
+        write_record(exchange(), &m);
+    }
+    value
+}
+
 /// Completes the access at `site` of `b` to device byte `gpa` (`None`: the access crosses a page, refused).
 pub(super) fn device(mut s: State, f: &NativeFrame, b: &Block, site: &Site, gpa: Option<u64>) -> ! {
+    if let Some(sc) = object::string_completion(site) {
+        bank_at(&mut s, f, b, site);
+        super::strings::mmio_step(s, sc)
+    }
     match site.kind {
         object::kind::LOAD | object::kind::STORE => {}
         object::kind::SWAP | object::kind::ATOMIC => refuse(s, f, b, site, status::ATOMIC),
@@ -389,82 +462,7 @@ pub(super) fn device(mut s: State, f: &NativeFrame, b: &Block, site: &Site, gpa:
     // the linear address, never a Site/Block reference into cache metadata across that wait.
     let linear = site_address(site, f);
     bank_at(&mut s, f, b, site);
-    // M2 Part 2: a store to ROM (the firmware image, the legacy ROM range) is dropped here, with no host exit (x86's ROM); a
-    // load reads it (none comes here: [`translate`] shadows its reads).
-    let image = rom(gpa).then(|| match data {
-        Some(_) => 0,
-        None => {
-            let mut v = [0u8; 8];
-            if !roms().copy_out(gpa, &mut v[..(width as usize).min(8)]) {
-                halt(&s, stop::BAD_REPLY)
-            }
-            u64::from_le_bytes(v)
-        }
-    });
-    let value = match image.or_else(|| local(&mut s, gpa, width, data)) {
-        Some(v) => v,
-        None => unsafe {
-            // Mapped device memory: the region table's `seq` before the request (compared once it is answered).
-            let seq = super::mapped_seq();
-            let done = read_record(exchange()).completed;
-            let request = Mmio {
-                gpa,
-                width,
-                write: u64::from(c.store),
-                value: data.unwrap_or(0),
-                completed: done,
-                ..Mmio::default()
-            };
-            write_record(exchange(), &request);
-            let prev = cache::barrier_leave_host(&mut s);
-            (s.request, s.reply) = (REQUEST_DEVICE, NONE);
-            write_record(record(), &s);
-            // Every earlier access of this vCPU is complete before the device sees this one (x86 UC ordering).
-            let p = crate::perf::enter(crate::perf::HOST);
-            asm!("dsb sy", "hvc #{imm}", imm = const TRANSLATE_HVC);
-            crate::perf::leave(p);
-            s = load();
-            s.request = NONE;
-            let mut m = read_record(exchange());
-            if s.reply != REPLY_DEVICE {
-                halt(&s, stop::BAD_REPLY)
-            }
-            let value = loop {
-                match m.status {
-                    status::DONE => break m.value,
-                    status::UNASSIGNED | status::DEVICE | status::FAILED => {
-                        halt(&s, stop::UNSUPPORTED_MMIO)
-                    }
-                    status::PENDING => {}
-                    _ => halt(&s, stop::BAD_REPLY),
-                }
-                io_checkpoint(&mut s);
-                // A windowless I/O copy waits for this vCPU to drain the code pages it posted
-                // here (cache.rs `drain`). Safe here as in `io_checkpoint`'s own drain after a
-                // release: no guest access or block continuation is live until the access
-                // finishes, and dispatch drains again before entering any block. Ordering: the
-                // host posts with SeqCst before polling the stale bit; this drain's SeqCst
-                // swaps either take the post or leave it for the next poll.
-                take_invalidations(&mut s);
-                (s.request, s.reply) = (REQUEST_DEVICE_POLL, NONE);
-                write_record(record(), &s);
-                let p = crate::perf::enter(crate::perf::HOST);
-                asm!("dsb sy", "hvc #{imm}", imm = const TRANSLATE_HVC);
-                crate::perf::leave(p);
-                s = load();
-                s.request = NONE;
-                if s.reply != REPLY_DEVICE_POLL {
-                    halt(&s, stop::BAD_REPLY)
-                }
-                m = read_record(exchange());
-            };
-            cache::barrier_return_host(&mut s, prev);
-            // The access (its polls included) spanned a publish of the region table (a test device's `MOVE`, a BAR
-            // write): no vCPU keeps a shadow of the old table before this one runs the guest again.
-            super::remapped(&mut s, seq);
-            value
-        },
-    };
+    let value = transfer(&mut s, gpa, width, data);
     // Committed: the load's register with x86's merge, RIP past the instruction (it completed: shadows and RF end with it).
     if !c.store {
         let bits = 64 - 8 * u32::from(c.width);
@@ -487,10 +485,5 @@ pub(super) fn device(mut s: State, f: &NativeFrame, b: &Block, site: &Site, gpa:
     super::watch::access(&mut s, linear, width, c.store);
     completed(&mut s);
     s.cpu.rip = s.cpu.rip.wrapping_add(u64::from(c.length));
-    unsafe {
-        let mut m = read_record(exchange());
-        (m.status, m.completed) = (status::DONE, m.completed + 1);
-        write_record(exchange(), &m);
-        dispatch(&mut s)
-    }
+    unsafe { dispatch(&mut s) }
 }

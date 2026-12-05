@@ -2953,6 +2953,44 @@ class GatherInline(unittest.TestCase):
                 d, _ = run(PRE + h + PRE, RIP, '--bulk')
                 self.assertEqual((d['guest']['instructions_translated'], d['guest']['end']['reason']), (2, 'system_instruction'))
 
+    def test_string_mmio_records(self):
+        def mmio_sites(h, *extra):
+            d, rc = run(h + '90', RIP, *extra)
+            self.assertEqual(rc, 0, (h, extra))
+            return [s for s in d['sites'] if s['guest_offset'] == 0 and s['kind'] in ('load', 'store', 'load_pair', 'store_pair')]
+        def enc(length, op, lw, rep, a32, seg):
+            return length | (op << 4) | (lw << 7) | (rep << 9) | (a32 << 11) | (seg << 12) | (1 << 30)
+        # 64-bit single-element & prefixed string forms across all 5 ops, widths 1/2/4/8, REP/REPE/REPNE, 0x67, FS/GS.
+        for h, extra, want in [
+            ('f3a5', (), enc(2, 0, 2, 1, 0, 3)),             # rep movsd
+            ('67f3a5', (), enc(3, 0, 2, 1, 1, 3)),           # addr32 rep movsd
+            ('6448a5', (), enc(3, 0, 3, 0, 0, 4)),           # fs movsq
+            ('65f3aa', (), enc(3, 1, 0, 1, 0, 3)),           # gs rep stosb (STOS keeps DS=3)
+            ('66ad', (), enc(2, 2, 1, 0, 0, 3)),             # lodsw
+            ('65ac', (), enc(2, 2, 0, 0, 0, 5)),             # gs lodsb
+            ('f2a6', (), enc(2, 3, 0, 2, 0, 3)),             # repne cmpsb
+            ('64f348a7', (), enc(4, 3, 3, 1, 0, 4)),         # fs repe cmpsq
+            ('66f2af', (), enc(3, 4, 1, 2, 0, 3)),           # repne scasw
+        ]:
+            sites = mmio_sites(h, *extra)
+            self.assertTrue(sites and all(s.get('mmio') == want for s in sites), (h, sites))
+        # Bulk REP MOVS/STOS attach the same StringCompletion to both pair and element fallback sites.
+        for h, want in [('f3a4', enc(2, 0, 0, 1, 0, 3)), ('f348a5', enc(3, 0, 3, 1, 0, 3)),
+                        ('f3aa', enc(2, 1, 0, 1, 0, 3)), ('f348ab', enc(3, 1, 3, 1, 0, 3))]:
+            sites = mmio_sites(h, '--bulk')
+            self.assertTrue(any(s['kind'] in ('load_pair', 'store_pair') for s in sites), (h, sites))
+            self.assertTrue(all(s.get('mmio') == want for s in sites), (h, sites))
+        # Compat-32 preserves SS/ES/CS source override (while STOS/SCAS ignore overrides and keep DS=3).
+        for h, want in [('36a5', enc(2, 0, 2, 0, 0, 2)), ('26ad', enc(2, 2, 2, 0, 0, 0)),
+                        ('2ea6', enc(2, 3, 2, 0, 0, 1)), ('36ab', enc(2, 1, 2, 0, 0, 3))]:
+            sites = mmio_sites(h, '--bitness', '32')
+            self.assertTrue(sites and all(s.get('mmio') == want for s in sites), (h, sites))
+        # Negative filters: F2+F3, F2 on non-compare strings, LOCK, and 0x67 in 32-bit mode emit no string completion.
+        for h, extra in [('f2f3a5', ()), ('f2a5', ()), ('f2ab', ()), ('f2ad', ()), ('f0a5', ()), ('67a5', ('--bitness', '32'))]:
+            d, _ = run(h + '90', RIP, *extra)
+            sites = [s for s in d.get('sites', []) if s['guest_offset'] == 0 and s['kind'] in ('load', 'store', 'load_pair', 'store_pair')]
+            self.assertTrue(all((s.get('mmio') or 0) >> 30 != 1 for s in sites), (h, extra, sites))
+
 
 if __name__ == '__main__':
     unittest.main()

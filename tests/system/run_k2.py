@@ -2033,25 +2033,38 @@ def repmovs(a, report):
             if c['stop'] != 'reached' or peer['stop'] != 'reached' or stale or scans != SCANS:
                 problems.append(f"stops {c['stop']} / {peer['stop']} stale quadwords {stale} scans {scans}")
         record(f'movs-tso-{block}', problems)
-    # Device-side pages: an unassigned page (reads all ones, natively through the shared ones page; writes refused) as the
-    # source, copied as ones at every block size; as the destination, refused (`unsupported_mmio`) before any effect, RIP at
-    # the REP and RCX/RSI/RDI unchanged, as the element pass's store is.
+    # Device-side pages: an unassigned page (reads all ones, natively through the shared ones page; L3 ignores writes unless
+    # `--strict-unassigned`) as the source, copied as ones at every block size; as the destination, completes under L3 with
+    # writes counted, and under `--strict-unassigned` stops (`unsupported_mmio`, `unassigned`) before any effect with RIP at
+    # the REP and RCX/RSI/RDI unchanged.
     DEV, GPA = 0x200000, 0xfeb0_0000
-    for name, rsi, rdi in (('movs-unassigned-src', DEV, D + 0x4000), ('movs-unassigned-dst', D, DEV)):
+    for name, rsi, rdi, extra in (
+        ('movs-unassigned-src', DEV, D + 0x4000, ()),
+        ('movs-unassigned-dst', D, DEV, ()),
+        ('movs-unassigned-dst-strict', D, DEV, ('--strict-unassigned',)),
+    ):
         code, lab = asm(f'mov rsi, {rsi:#x}\nmov rdi, {rdi:#x}\nmov ecx, 256\nx: rep movsq\nnop', labels=True)
         for block in (None, 1):
             out, err = go(name, f'rip {CODE:#x}\nrflags 0x2\n{gprs({})}\ncode {code.hex()}\nmemory {D:#x} {pattern(0x1000, 19).hex()}\n'
-                          f'memory {D + 0x4000:#x} {bytes(0x1000).hex()}\nmmio {DEV:#x} {GPA:#x} unassigned\n', block)
+                          f'memory {D + 0x4000:#x} {bytes(0x1000).hex()}\nmmio {DEV:#x} {GPA:#x} unassigned\n', block, extra)
             if name.endswith('src'):
                 problems = stopped(out, err)
                 if not problems and membytes(out, D + 0x4000, 0x800) != b'\xff' * 0x800: problems.append('not all ones')
+            elif not extra:
+                problems = stopped(out, err)
+                if not problems:
+                    g = [int(x, 0) for x in out['gpr']]
+                    if (g[1], g[6], g[7]) != (0, D + 256 * 8, DEV + 256 * 8):
+                        problems.append(f'RCX RSI RDI {(g[1], hex(g[6]), hex(g[7]))}')
+                    if out.get('unassigned_pages') != [{'page': hex(GPA), 'reads': 0, 'writes': 256}]:
+                        problems.append(f"unassigned_pages {out.get('unassigned_pages')}")
             else:
                 problems = [f'driver: {err}'] if not out else []
                 if out:
                     g = [int(x, 0) for x in out['gpr']]
-                    if (out['stop'], out.get('reason', '').split()[:1]) != ('resident', ['unsupported_mmio']) or int(out['rip'], 0) != CODE + lab['x'] \
-                            or (g[1], g[6], g[7]) != (256, D, DEV):
-                        problems.append(f"stop {out['stop']} {out.get('reason')} rip {out['rip']} RCX RSI RDI {g[1], hex(g[6]), hex(g[7])}")
+                    if (out['stop'], out.get('reason', '').split()[:1], out.get('mmio', {}).get('status')) != ('resident', ['unsupported_mmio'], 'unassigned') \
+                            or int(out['rip'], 0) != CODE + lab['x'] or (g[1], g[6], g[7]) != (256, D, DEV):
+                        problems.append(f"stop {out['stop']} {out.get('reason')} mmio={out.get('mmio')} rip {out['rip']} RCX RSI RDI {g[1], hex(g[6]), hex(g[7])}")
             record(f'{name}-{block}', problems)
     report['repmovs'] = {'runs': runs, 'failures': failures}
     return failures

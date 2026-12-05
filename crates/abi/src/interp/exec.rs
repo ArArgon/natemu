@@ -184,6 +184,24 @@ pub fn alu(o: u8, a: u32, b: u32, carry: bool, size: u8) -> (u32, u32) {
         | (over >> (bits - 1) & 1) * OF;
     (r32 & mask(size), flags)
 }
+/// Arithmetic flags (`CF | PF | AF | ZF | SF | OF`) of `lhs - rhs` at operand `width` in `{1, 2, 4, 8}`.
+pub fn sub_flags(lhs: u64, rhs: u64, width: u8) -> u64 {
+    let mask = if width >= 8 {
+        u64::MAX
+    } else {
+        (1u64 << (u32::from(width) * 8)) - 1
+    };
+    let (a, b) = (lhs & mask, rhs & mask);
+    let (diff, borrow) = a.overflowing_sub(b);
+    let r = diff & mask;
+    let sign = 1u64 << (u32::from(width) * 8 - 1);
+    u64::from(borrow) * u64::from(CF)
+        | u64::from((r as u8).count_ones() & 1 == 0) * u64::from(PF)
+        | ((a ^ b ^ r) & u64::from(AF))
+        | u64::from(r == 0) * u64::from(ZF)
+        | u64::from(r & sign != 0) * u64::from(SF)
+        | u64::from(((a ^ b) & (a ^ r)) & sign != 0) * u64::from(OF)
+}
 fn logic(r: u32, size: u8) -> (u32, u32) {
     (r, szp(r, size))
 }
@@ -589,4 +607,38 @@ fn release_and_load(cpu: &mut Cpu, ctx: Context, sreg: usize, selector: u16, byt
     }
     let s = &mut cpu.seg[sreg.min(SREG_GS)];
     (s.selector, s.base) = (selector, u64::from(selector) << 4);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sub_flags_matches_alu_and_handles_64bit() {
+        let edges = [
+            0u64, 1, 0x0f, 0x10, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff, 0x7fff_ffff,
+            0x8000_0000, 0xffff_ffff, 0x7fff_ffff_ffff_ffff, 0x8000_0000_0000_0000, u64::MAX,
+        ];
+        for w in [1u8, 2, 4] {
+            for &a in &edges {
+                for &b in &edges {
+                    assert_eq!(
+                        sub_flags(a, b, w),
+                        u64::from(alu(op::CMP, a as u32, b as u32, false, w).1),
+                        "w={w} a={a:#x} b={b:#x}"
+                    );
+                }
+            }
+        }
+        // 64-bit corner cases: equal -> ZF|PF, signed overflow (MIN - 1), borrow (0 - 1).
+        assert_eq!(sub_flags(0x1234_5678_9abc_def0, 0x1234_5678_9abc_def0, 8), u64::from(ZF | PF));
+        assert_eq!(
+            sub_flags(i64::MIN as u64, 1, 8),
+            u64::from(PF | AF | OF)
+        );
+        assert_eq!(
+            sub_flags(0, 1, 8),
+            u64::from(CF | PF | AF | SF)
+        );
+    }
 }

@@ -11,8 +11,8 @@
 //! exits are returned as link points and the computed exit's branch for the resident to relocate.
 use natemu_abi::code_object::{self as object, Header, PcEntry, Reloc, Site};
 use natemu_abi::execution::{
-    ENTRY_OFFSET, LinkPoint, MAX_LINK_POINTS, PRE_NZCV_REG, SRA, SRA32, STAGING_BYTES,
-    cache::MAX_BLOCK_BYTES,
+    ENTRY_OFFSET, LinkPoint, MAX_LINK_POINTS, PRE_NZCV_REG, SRA, SRA32, SREG_DS, SREG_FS, SREG_GS,
+    STAGING_BYTES, cache::MAX_BLOCK_BYTES,
 };
 
 mod structure;
@@ -847,21 +847,39 @@ fn admit_records(
     let split = rest.iter().position(is_stub).unwrap_or(rest.len());
     let (accesses, stubs) = rest.split_at(split);
     for s in accesses {
+        let boundary_ok = |len: u8| {
+            let end = s.guest_offset + u32::from(len);
+            end == next_boundary(&pcs, s.guest_offset, h.guest_bytes).min(h.guest_bytes)
+        };
+        let completion_ok = if s.guest_offset2 == object::NONE32 {
+            true
+        } else if (s.guest_offset2 == object::X87_INT64
+            && (s.kind, s.width, s.data_class) == (object::kind::STORE, 8, object::CLASS_GPR))
+            || (s.guest_offset2 == object::GATHER_ELEMENT
+                && s.kind == object::kind::LOAD
+                && matches!(s.width, 4 | 8)
+                && s.data_class == object::CLASS_FPR)
+        {
+            true
+        } else if let Some(c) = object::completion(s) {
+            boundary_ok(c.length)
+        } else if let Some(sc) = object::string_completion(s) {
+            let mode_ok = if bits32 {
+                !sc.addr32
+                    && sc.width <= 4
+                    && !matches!(usize::from(sc.src_seg), SREG_FS | SREG_GS)
+                    && !matches!(s.kind, object::kind::LOAD_PAIR | object::kind::STORE_PAIR)
+            } else {
+                matches!(usize::from(sc.src_seg), SREG_DS | SREG_FS | SREG_GS)
+            };
+            mode_ok && boundary_ok(sc.length)
+        } else {
+            false
+        };
         if !site_fields_valid(s, &h, region)
-            // M3: a load or store site may carry its instruction's completion record (fexc series23-m3): its length must end
+            // M3: a load or store site (or string site) may carry its instruction's completion record: its length must end
             // at the next instruction boundary of the PC table, or at the block's end.
-            // (M2 task 4: or the mark of a FISTP m64's integer store, an 8-byte store of a general register.)
-            || (s.guest_offset2 != object::NONE32
-                && !(s.guest_offset2 == object::X87_INT64 && (s.kind, s.width, s.data_class) == (object::kind::STORE, 8, object::CLASS_GPR))
-                // (Gather plan: or the mark of an inline gather's element load, a 4- or 8-byte load into a vector register.)
-                && !(s.guest_offset2 == object::GATHER_ELEMENT
-                    && s.kind == object::kind::LOAD
-                    && matches!(s.width, 4 | 8)
-                    && s.data_class == object::CLASS_FPR)
-                && object::completion(s).is_none_or(|c| {
-                    let end = s.guest_offset + u32::from(c.length);
-                    end != next_boundary(&pcs, s.guest_offset, h.guest_bytes).min(h.guest_bytes)
-                }))
+            || !completion_ok
             || !matches!(
                 s.kind,
                 object::kind::LOAD | object::kind::STORE | object::kind::PUSH | object::kind::POP | object::kind::SWAP | object::kind::ATOMIC
@@ -2362,6 +2380,90 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn string_completion_admission_rules() {
+        let enc = |len: u32, op: u32, lw: u32, rep: u32, a32: u32, seg: u32| {
+            len | (op << 4) | (lw << 7) | (rep << 9) | (a32 << 11) | (seg << 12) | (1u32 << 30)
+        };
+        let at = record::<Header>(&object(), 0).sites_offset as usize;
+        // 64-bit object with DS/FS/GS load string completion (length 3 = SOURCE.len()): admitted.
+        for seg in [SREG_DS as u32, SREG_FS as u32, SREG_GS as u32] {
+            let obj = with(object(), at, |s: &mut Site| {
+                (s.kind, s.width, s.intent, s.guest_offset2) =
+                    (object::kind::LOAD, 4, object::INTENT_READ, enc(3, 0, 2, 1, 0, seg));
+            });
+            assert!(admit(&obj, RIP, &SOURCE, ALL).is_ok(), "seg {seg}");
+        }
+        // Wrong length or CS/SS/ES in 64-bit or addr32/width=8/FS/pair in 32-bit: refused.
+        for bad in [
+            enc(2, 0, 2, 1, 0, SREG_DS as u32), // length doesn't reach boundary
+            enc(3, 0, 2, 1, 0, 2),              // SS in 64-bit
+            enc(3, 0, 2, 1, 0, 0),              // ES in 64-bit
+        ] {
+            let obj = with(object(), at, |s: &mut Site| {
+                s.guest_offset2 = bad;
+            });
+            assert!(admit(&obj, RIP, &SOURCE, ALL).is_err(), "{bad:#x}");
+        }
+        // With FEXC, verify real fexc string objects (scalar, bulk, 0x67, FS/GS, compat32 SS:) are admitted and bulk sets `bulk`.
+        let Some(fexc) = std::env::var_os("FEXC") else {
+            return;
+        };
+        let compile = |hex: &str, extra: &[&str]| {
+            let path = std::env::temp_dir().join(format!(
+                "natemu-str-adm-{}-{hex}.obj",
+                std::process::id()
+            ));
+            let mut cmd = std::process::Command::new(&fexc);
+            cmd.args(["--hex", hex, "--rip", "0x1000", "--profile", "slice1", "--object"])
+                .arg(&path);
+            cmd.args(extra);
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{hex} {extra:?}: {}", String::from_utf8_lossy(&out.stderr));
+            let bytes = std::fs::read(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            bytes
+        };
+        // rep movsd; nop
+        let movsd = compile("f3a590", &[]);
+        assert!(!super::admit(&movsd, 0x1000, &[0xf3, 0xa5, 0x90], ALL, true, false).unwrap().bulk);
+        // 67 f3 a5 (addr32 rep movsd)
+        let a32 = compile("67f3a590", &[]);
+        assert!(super::admit(&a32, 0x1000, &[0x67, 0xf3, 0xa5, 0x90], ALL, true, false).is_ok());
+        // Bulk rep movsb and rep stosq must set `bulk` even without code-shape check (`shape = false`).
+        for (hex, src) in [("f3a4", &[0xf3u8, 0xa4][..]), ("f348ab", &[0xf3u8, 0x48, 0xab][..])] {
+            let obj = compile(hex, &["--bulk"]);
+            let a_shaped = super::admit(&obj, 0x1000, src, ALL, true, false).unwrap();
+            let a_unshaped = super::admit(&obj, 0x1000, src, ALL, false, false).unwrap();
+            assert!(a_shaped.bulk && a_unshaped.bulk, "{hex}");
+        }
+        // Compat-32 ss: cmpsd (`36 a7`)
+        let ss_cmpsd = compile("36a790", &["--bitness", "32"]);
+        assert!(super::admit_mode(&ss_cmpsd, 0x1000, &[0x36, 0xa7, 0x90], ALL, true, false, true).is_ok());
+        // Corrupting `addr32` or `width = 8` on the 32-bit object is refused.
+        let mut bad32 = ss_cmpsd.clone();
+        let s_at = record::<Header>(&bad32, 0).sites_offset as usize;
+        let mut off = 0;
+        while off < record::<Header>(&bad32, 0).sites_count as usize {
+            let site_at = s_at + off * std::mem::size_of::<Site>();
+            let cur = record::<Site>(&bad32, site_at);
+            if cur.guest_offset == 0 && !object::kind::is_stub_kind(cur.kind) {
+                let mut m = cur;
+                m.guest_offset2 |= 1 << 11;
+                bad32[site_at..site_at + std::mem::size_of::<Site>()]
+                    .copy_from_slice(unsafe {
+                        std::slice::from_raw_parts(
+                            (&m as *const Site).cast::<u8>(),
+                            std::mem::size_of::<Site>(),
+                        )
+                    });
+                assert!(super::admit_mode(&bad32, 0x1000, &[0x36, 0xa7, 0x90], ALL, true, false, true).is_err());
+                break;
+            }
+            off += 1;
+        }
     }
 
     /// Every object in `$NATEMU_ADMIT_CORPUS` is admitted ([`super::corpus`], as CPL-0 requests); prints the admission

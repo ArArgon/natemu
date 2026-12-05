@@ -893,6 +893,13 @@ impl Verifier<'_> {
         if gather && c.bits32 {
             return Err("a gather element site in a 32-bit object".into());
         }
+        let bulk_string = c.accesses.iter().any(|s| {
+            matches!(s.kind, object::kind::LOAD_PAIR | object::kind::STORE_PAIR)
+                && object::string_completion(s).is_some()
+        });
+        if bulk_string && c.bits32 {
+            return Err("a bulk string site in a 32-bit object".into());
+        }
         if c.shape {
             v.gathers()?;
             v.stub_checks()?;
@@ -909,7 +916,7 @@ impl Verifier<'_> {
                 ));
             }
         }
-        Ok(gather)
+        Ok(gather || bulk_string)
     }
 }
 
@@ -2368,6 +2375,12 @@ impl<'a> Verifier<'a> {
             }
             // Split check on every store wider than a byte (perf chunk 26: but a bulk REP STOS loop's, inside its page).
             let bulk = self.bulk.iter().any(|r| r.contains(&at));
+            if matches!(s.kind, object::kind::LOAD_PAIR | object::kind::STORE_PAIR)
+                && object::string_completion(s).is_some()
+                && !bulk
+            {
+                return fail("a bulk string completion outside a bulk REP loop");
+            }
             // Stack check runs (fexc --push-run): a store of 2, 4 or 8 bytes at base + k*width, its base known 8-byte aligned
             // ([`Verifier::aligned`]), is naturally aligned and stays inside its page: it may have instead of the split check
             // its own stack alignment check, or none.
@@ -4577,6 +4590,35 @@ mod tests {
             assert_eq!(super::x86_gather(&[&[0x64][..], f.1].concat()), None);
             assert_eq!(super::x86_gather(&[&[0x3e][..], f.1].concat()), Some((ew, n as u32)));
         }
+    }
+
+    #[test]
+    fn non_bulk_pair_cannot_carry_string_completion() {
+        let Some(fexc) = std::env::var_os("FEXC") else {
+            return;
+        };
+        let path = std::env::temp_dir().join(format!("natemu-nonbulk-str-{}.obj", std::process::id()));
+        let out = std::process::Command::new(fexc)
+            .args(["--hex", "0f2807", "--rip", "0x1000", "--profile", "slice1", "--object"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let mut obj = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let h: Header = super::super::record(&obj, 0);
+        let sites_at = h.sites_offset as usize;
+        let site_size = std::mem::size_of::<object::Site>();
+        let idx = (0..h.sites_count as usize)
+            .find(|&i| super::super::record::<object::Site>(&obj, sites_at + i * site_size).kind == object::kind::LOAD_PAIR)
+            .expect("movaps LOAD_PAIR site");
+        let forged = 3u32 | (0 << 4) | (0 << 7) | (1 << 9) | (3 << 12) | (1u32 << 30);
+        let g2 = sites_at + idx * site_size + std::mem::offset_of!(object::Site, guest_offset2);
+        obj[g2..g2 + 4].copy_from_slice(&forged.to_le_bytes());
+        let src = [0x0f, 0x28, 0x07];
+        assert!(super::super::admit(&obj, h.guest_rip, &src, u64::MAX, false, false).unwrap().bulk);
+        let e = admit((&obj, &src)).unwrap_err();
+        assert!(e.contains("outside a bulk REP loop"), "{e}");
     }
     #[test]
     fn link_point_form_is_pinned() {

@@ -417,16 +417,18 @@ def cases(*, reference_control=False):
         prefix=regs(0, dest, 3), ecx=0, captured=indices(12, dest) | {C.REC + 0x40: bytes([255]) * 4},
         kernel_setup=f'    mov eax, {hole | C.P.LEAF:#x}\n    mov [{C.PTE(C.XPAGE):#x}], rax\n    invlpg [{C.XPAGE:#x}]\n',
         fills={hole: (1, 0)})
-    # MOVS reads its source in RAM. An unaligned destination straddles RAM and an APIC page.
-    # Preloading the last RAM bytes independently makes any partial write observable after the refusal.
+    # MOVS reads its source in RAM. An unaligned destination straddles RAM and an APIC page -> refused crossing before writing.
+    # A single-page APIC destination completes element 1 and faults #GP(0) on FS's limit at element 2.
     first = C.XPAGE + 0xffe
     map_dest = (f'    mov eax, {C.HIGH | C.P.LEAF:#x}\n    mov [{C.PTE(C.XPAGE):#x}], rax\n'
                 f'    mov eax, {0xfee00000 | C.P.LEAF:#x}\n    mov [{C.PTE(C.XPAGE + 0x1000):#x}], rax\n'
                 f'    invlpg [{C.XPAGE:#x}]\n    invlpg [{C.XPAGE + 0x1000:#x}]\n')
-    for name, di, reason in [('cross-page', first, 'crossing'), ('single-page', C.XPAGE + 0x1000, 'form')]:
-        add('fs-string-device-store-' + name, 'fs rep movsd', prefix=regs(0, di, 2), refuse=reason,
-            mapped=[{'addr': hex(C.HIGH + 0xffe), 'data': 'c1d2', 'capture': True}], kernel_setup=map_dest,
-            captured={C.HIGH + 0xffe: bytes.fromhex('c1d2')})
+    add('fs-string-device-store-cross-page', 'fs rep movsd', prefix=regs(0, first, 2), refuse='crossing',
+        mapped=[{'addr': hex(C.HIGH + 0xffe), 'data': 'c1d2', 'capture': True}], kernel_setup=map_dest,
+        captured={C.HIGH + 0xffe: bytes.fromhex('c1d2')})
+    add('fs-string-device-store-single-page', 'fs rep movsd', prefix=regs(0, C.XPAGE + 0x1000, 2),
+        mapped=[{'addr': hex(C.HIGH + 0xffe), 'data': 'c1d2', 'capture': True}], kernel_setup=map_dest,
+        ecx=1, captured=indices(4, C.XPAGE + 0x1004) | {C.HIGH + 0xffe: bytes.fromhex('c1d2')})
     absent = f'    and qword [{C.PTE(C.XPAGE):#x}], -2\n    invlpg [{C.XPAGE:#x}]\n'
     add('fs-string-movs-source-first', 'fs movsd', prefix=regs(4, C.XPAGE, 1), kernel_setup=absent,
         ecx=1, captured=indices(4, C.XPAGE))

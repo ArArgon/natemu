@@ -451,6 +451,93 @@ pub fn completion(site: &Site) -> Option<Completion> {
     (shape && site.rmw == RMW_NONE && operands).then_some(c)
 }
 
+/// String instruction kind encoded in [`StringCompletion`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StringOp {
+    Movs = 0,
+    Stos = 1,
+    Lods = 2,
+    Cmps = 3,
+    Scas = 4,
+}
+
+pub const STRING_REP_NONE: u8 = 0;
+pub const STRING_REP: u8 = 1;
+pub const STRING_REPNE: u8 = 2;
+
+/// M3 (`tools/fexc/shim/fexc_mmio.inc`, top bits `0b01`): string instruction completion record attached to any
+/// non-RMW access site of `MOVS`, `STOS`, `LODS`, `CMPS`, or `SCAS` (including bulk `FexcRepMovs`/`FexcRepStos` pair sites).
+///   bits 0-3 length, 4-6 op, 7-8 log2 width, 9-10 repeat (0 none, 1 F3, 2 F2),
+///   11 addr32 (0x67 in 64-bit mode), 12-14 src_seg (`SREG_ES..=SREG_GS`), 30 set (31 clear).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StringCompletion {
+    pub length: u8,
+    pub op: StringOp,
+    pub width: u8,
+    pub repeat: u8,
+    pub addr32: bool,
+    pub src_seg: u8,
+}
+
+/// The site's [`StringCompletion`], when it carries a well-formed one consistent with it (`None` for every other site).
+pub fn string_completion(site: &Site) -> Option<StringCompletion> {
+    let r = site.guest_offset2;
+    if r >> 30 != 1 || r & 0x3fff_8000 != 0 || site.rmw != RMW_NONE {
+        return None;
+    }
+    let op = match r >> 4 & 7 {
+        0 => StringOp::Movs,
+        1 => StringOp::Stos,
+        2 => StringOp::Lods,
+        3 => StringOp::Cmps,
+        4 => StringOp::Scas,
+        _ => return None,
+    };
+    let length = (r & 15) as u8;
+    let width = 1u8 << (r >> 7 & 3);
+    let repeat = (r >> 9 & 3) as u8;
+    let addr32 = r >> 11 & 1 != 0;
+    let src_seg = (r >> 12 & 7) as u8;
+    if length == 0
+        || repeat > STRING_REPNE
+        || (repeat == STRING_REPNE && !matches!(op, StringOp::Cmps | StringOp::Scas))
+        || src_seg > 5
+        || (matches!(op, StringOp::Stos | StringOp::Scas) && src_seg != 3)
+    {
+        return None;
+    }
+    let site_ok = match op {
+        StringOp::Movs => {
+            (matches!(site.kind, kind::LOAD | kind::STORE)
+                && site.data_class == CLASS_GPR
+                && site.width == width)
+                || (repeat == STRING_REP
+                    && matches!(width, 1 | 8)
+                    && matches!(site.kind, kind::LOAD_PAIR | kind::STORE_PAIR)
+                    && site.data_class == CLASS_GPR
+                    && site.width == 16)
+        }
+        StringOp::Stos => {
+            (site.kind == kind::STORE && site.data_class == CLASS_GPR && site.width == width)
+                || (repeat == STRING_REP
+                    && site.kind == kind::STORE_PAIR
+                    && matches!((site.width, site.data_class), (16, CLASS_GPR) | (32, CLASS_FPR)))
+        }
+        StringOp::Lods | StringOp::Cmps | StringOp::Scas => {
+            site.kind == kind::LOAD && site.data_class == CLASS_GPR && site.width == width
+        }
+    };
+    site_ok.then_some(StringCompletion {
+        length,
+        op,
+        width,
+        repeat,
+        addr32,
+        src_seg,
+    })
+}
+
 /// One entry's deltas from the previous entry as FEX encodes them (`vl64pair::Encode`, its smallest form), in the first
 /// `.1` bytes of `.0`. (For tests and tools that write a stream; fexc never needs it: FEX writes the stream.)
 pub fn pc_delta_bytes(native: i64, guest: i64) -> ([u8; 17], usize) {
@@ -584,6 +671,94 @@ mod tests {
         // Gather plan: only a load site carries the element mark.
         assert!(gather_element(&site(kind::LOAD, 4, GATHER_ELEMENT)) && gather_element(&site(kind::LOAD, 8, GATHER_ELEMENT)));
         assert!(!gather_element(&site(kind::STORE, 4, GATHER_ELEMENT)) && !gather_element(&site(kind::LOAD, 4, X87_INT64)));
+    }
+
+    #[test]
+    fn string_completion_records() {
+        let enc = |len: u32, op: u32, lw: u32, rep: u32, a32: u32, seg: u32| {
+            len | (op << 4) | (lw << 7) | (rep << 9) | (a32 << 11) | (seg << 12) | (1u32 << 30)
+        };
+        let site = |kind, width, data_class, g2| Site {
+            kind,
+            width,
+            data_class,
+            guest_offset2: g2,
+            ..unsafe { core::mem::zeroed() }
+        };
+        let sc = |length, op, width, repeat, addr32, src_seg| StringCompletion {
+            length,
+            op,
+            width,
+            repeat,
+            addr32,
+            src_seg,
+        };
+        // rep movsd (width=4, len=2, F3, DS=3) on both load and store sites.
+        let r_movsd = enc(2, 0, 2, 1, 0, 3);
+        assert_eq!(
+            string_completion(&site(kind::LOAD, 4, CLASS_GPR, r_movsd)),
+            Some(sc(2, StringOp::Movs, 4, STRING_REP, false, 3))
+        );
+        assert_eq!(
+            string_completion(&site(kind::STORE, 4, CLASS_GPR, r_movsd)),
+            Some(sc(2, StringOp::Movs, 4, STRING_REP, false, 3))
+        );
+        assert_eq!(completion(&site(kind::LOAD, 4, CLASS_GPR, r_movsd)), None);
+        // Bulk rep movsb/movsq pairs, bulk rep stosb/stosq pairs, 67h + FS/GS, compat32 SS:, REPNE cmpsq/scasb.
+        assert_eq!(
+            string_completion(&site(kind::LOAD_PAIR, 16, CLASS_GPR, enc(2, 0, 0, 1, 0, 3))),
+            Some(sc(2, StringOp::Movs, 1, STRING_REP, false, 3))
+        );
+        assert_eq!(
+            string_completion(&site(kind::STORE_PAIR, 16, CLASS_GPR, enc(3, 0, 3, 1, 0, 3))),
+            Some(sc(3, StringOp::Movs, 8, STRING_REP, false, 3))
+        );
+        assert_eq!(
+            string_completion(&site(kind::STORE_PAIR, 32, CLASS_FPR, enc(3, 1, 3, 1, 0, 3))),
+            Some(sc(3, StringOp::Stos, 8, STRING_REP, false, 3))
+        );
+        assert_eq!(
+            string_completion(&site(kind::STORE_PAIR, 16, CLASS_GPR, enc(2, 1, 0, 1, 0, 3))),
+            Some(sc(2, StringOp::Stos, 1, STRING_REP, false, 3))
+        );
+        assert_eq!(
+            string_completion(&site(kind::LOAD, 4, CLASS_GPR, enc(3, 2, 2, 0, 1, 4))),
+            Some(sc(3, StringOp::Lods, 4, STRING_REP_NONE, true, 4))
+        );
+        assert_eq!(
+            string_completion(&site(kind::LOAD, 8, CLASS_GPR, enc(3, 3, 3, 2, 0, 5))),
+            Some(sc(3, StringOp::Cmps, 8, STRING_REPNE, false, 5))
+        );
+        assert_eq!(
+            string_completion(&site(kind::LOAD, 1, CLASS_GPR, enc(2, 4, 0, 2, 0, 3))),
+            Some(sc(2, StringOp::Scas, 1, STRING_REPNE, false, 3))
+        );
+        assert_eq!(
+            string_completion(&site(kind::LOAD, 4, CLASS_GPR, enc(2, 3, 2, 0, 0, 2))),
+            Some(sc(2, StringOp::Cmps, 4, STRING_REP_NONE, false, 2))
+        );
+        for bad in [
+            site(kind::LOAD, 4, CLASS_GPR, NONE32),
+            site(kind::LOAD, 4, CLASS_GPR, 0x8000_2803), // scalar tag
+            site(kind::LOAD, 4, CLASS_GPR, enc(2, 0, 2, 1, 0, 3) | (1 << 15)), // reserved bit
+            site(kind::LOAD, 4, CLASS_GPR, enc(0, 0, 2, 1, 0, 3)), // len 0
+            site(kind::LOAD, 4, CLASS_GPR, enc(2, 5, 2, 1, 0, 3)), // invalid op
+            site(kind::LOAD, 4, CLASS_GPR, enc(2, 0, 2, 3, 0, 3)), // invalid repeat 3
+            site(kind::LOAD, 4, CLASS_GPR, enc(2, 0, 2, 2, 0, 3)), // REPNE on MOVS
+            site(kind::STORE, 4, CLASS_GPR, enc(2, 1, 2, 2, 0, 3)), // REPNE on STOS
+            site(kind::LOAD, 4, CLASS_GPR, enc(2, 2, 2, 2, 0, 3)), // REPNE on LODS
+            site(kind::LOAD, 4, CLASS_GPR, enc(2, 0, 2, 0, 0, 6)), // src_seg > 5
+            site(kind::STORE, 4, CLASS_GPR, enc(2, 1, 2, 0, 0, 4)), // non-DS seg on STOS
+            site(kind::LOAD, 4, CLASS_GPR, enc(2, 4, 2, 0, 0, 4)), // non-DS seg on SCAS
+            site(kind::LOAD_PAIR, 16, CLASS_GPR, enc(2, 0, 2, 1, 0, 3)), // bulk MOVSD pair invalid
+            site(kind::LOAD_PAIR, 16, CLASS_GPR, enc(2, 0, 0, 0, 0, 3)), // non-REP pair invalid
+            site(kind::STORE_PAIR, 32, CLASS_FPR, enc(2, 0, 3, 1, 0, 3)), // FPR pair on MOVS invalid
+            site(kind::STORE, 4, CLASS_GPR, enc(2, 2, 2, 0, 0, 3)), // store on LODS invalid
+            site(kind::LOAD, 2, CLASS_GPR, r_movsd), // width mismatch
+            Site { rmw: RMW_LOAD, ..site(kind::LOAD, 4, CLASS_GPR, r_movsd) },
+        ] {
+            assert_eq!(string_completion(&bad), None, "{bad:?}");
+        }
     }
 
     #[test]

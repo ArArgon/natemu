@@ -3,7 +3,7 @@
 semantics, through the host's device registry (boot-features plan, M3).
 
     tests/system/run_m3.py --fexc FEXC --out DIR [--programs 60] [--seed S] [--kicks 1000]
-        [--iterations 20000] [--cpus 1 2 3 4] [--xmc-iterations N] [--xmc-peer N] [--only corpus,faults,refusals,unassigned,kicks,contain,xmc,boundary]
+        [--iterations 20000] [--cpus 1 2 3 4] [--xmc-iterations N] [--xmc-peer N] [--only corpus,faults,refusals,unassigned,strings,kicks,contain,xmc,boundary]
 
 Every description maps linear page 0x200000 to guest-physical 0xfeb00000 (`mmio` item), where the driver registers its
 test device (`crates/driver/src/drivers/test_devices.rs` TestDevice: a counter register at 0xf00 whose every read counts, a sequence
@@ -25,9 +25,13 @@ every access counted and logged). Needs fexc series23-m3 (completion records on 
   read-only device page give #PF(7) before their refusal. Identical loads and stores back to back in one block each reach
   the device. CLFLUSH of a device page completes without a device access. Judged by the SDM (natemu only: QEMU's Linux-user mode has no device pages).
 - `refusals`: every form the device path does not complete stops `unsupported_mmio` with its reason, RIP at the
-  instruction and the device untouched: read-modify-write, compare, BT, CMPXCHG, SETcc, PUSH/POP, MOVNTI, string, SSE,
+  instruction and the device untouched: read-modify-write, compare, BT, CMPXCHG, SETcc, PUSH/POP, MOVNTI, SSE,
   LOCK and XCHG (`atomic`), a load or store crossing between RAM and the device page either way (`crossing`), a page no device claims
   (`unassigned`, under `--strict-unassigned` since L3), an access the device refuses (`device`).
+- `strings`: string ops (`MOVS`, `STOS`, `LODS`, `CMPS`, `SCAS`, with and without `REP`/`REPE`/`REPNE`, widths 1/2/4/8,
+  `DF=0/1`, bulk `FexcRepMovs`/`FexcRepStos`, `0x67`, `FS:`/`GS:`, zero-count `REP`, `#PF`/`#GP`/`#AC`/`CROSSING` before
+  side effects, unassigned reads/writes, SMC destination, `DR0` watchpoints, compat-32 `SS:`/`ES:` with null `DS`, and the
+  Windows `pci.sys` MSI-X `rep movsd` pattern).
 - `unassigned` (L3, the owner's rule of October 29 and its amendment): on a page no device claims, a read shadows the
   page read-only onto the shared all-ones page (one fill, counted as the page's read), so every read form runs natively:
   MOV forms all-ones at their width (x86's merge and extension), CMP, PUSH m, a load crossing into RAM; MOV stores are
@@ -234,8 +238,7 @@ def regs(**kw):
 
 
 def touched(out):
-    d = out['devices'][0]
-    return sum(d['reads']) + sum(d['writes'])
+    return sum(sum(d['reads']) + sum(d['writes']) for d in out.get('devices', ()))
 
 
 def fault_cases():
@@ -316,7 +319,6 @@ def refusal_cases():
              ('cmpxchg', 'cmpxchg dword ptr [rbx + 8], ecx', 'form'), ('setcc', 'sete byte ptr [rbx + 8]', 'form'),
              ('push', 'push qword ptr [rbx + 8]', 'form'), ('pop', 'pop qword ptr [rbx + 8]', 'form'),
              ('movnti', 'movnti dword ptr [rbx + 8], eax', 'form'), ('call', 'call qword ptr [rbx + 8]', 'form'),
-             ('movsb', 'lea rsi, [rbx + 8]\nlea rdi, [rsp - 64]', None), ('lodsd', 'lea rsi, [rbx + 8]', None),
              ('lock-add', 'lock add dword ptr [rbx + 8], eax', 'atomic'), ('lock-xadd', 'lock xadd qword ptr [rbx + 8], rcx', 'atomic'),
              ('xchg', 'xchg dword ptr [rbx + 8], eax', 'atomic'), ('lock-cmpxchg', 'lock cmpxchg dword ptr [rbx + 8], ecx', 'atomic'),
              ('crossing-load', 'mov rax, qword ptr [rbx - 4]', 'crossing'), ('crossing-store', 'mov qword ptr [rbx - 4], rax', 'crossing'),
@@ -324,16 +326,6 @@ def refusal_cases():
              ('crossing-out-load', 'mov rax, qword ptr [rbx + 0xffc]', 'crossing'), ('crossing-out-store', 'mov dword ptr [rbx + 0xffe], eax', 'crossing')]
     for name, text, why in forms:
         extra = f'region {NEXT if "-out-" in name else PREV:#x} 0x1000\n' if name.startswith('crossing') else ''
-        if why is None:     # string forms: the set-up runs first, then the string instruction is the one refused
-            setup = asm(text)
-            body = setup + asm('movsb' if name == 'movsb' else 'lodsd')
-            code_at = CODE + len(setup)
-            def check(out, code_at=code_at):
-                p = refused('form')(dict(out, rip=hex(CODE)))
-                if int(out['rip'], 0) != code_at: p.append(f"rip {out['rip']} != {code_at:#x}")
-                return p
-            cases.append((f'refuse-{name}', f'rip {CODE:#x}\nrflags 0\n{regs()}\ncode {body.hex()}\n{mmio_lines(bytes(16))}region 0x3e0000 0x10000\n', check))
-            continue
         cases.append((f'refuse-{name}', f'rip {CODE:#x}\nrflags 0\n{regs()}\ncode {asm(text).hex()}\n{mmio_lines(bytes(16))}{extra}region 0x3e0000 0x10000\n', refused(why)))
     for name, text in (('movups', 'movups xmm0, xmmword ptr [rbx]'), ('movq', 'movq xmm0, qword ptr [rbx + 8]'), ('movd-store', 'movd dword ptr [rbx + 8], xmm1')):
         cases.append((f'refuse-{name}', f'rip {CODE:#x}\nrflags 0\nsse 1\n{regs()}\ncode {asm(text).hex()}\n{mmio_lines(bytes(16))}', refused('form')))
@@ -401,6 +393,243 @@ def unassigned_cases():
         cases.append((f'rule-refuse-{name}', f'rip {CODE:#x}\nrflags 0\ncpl {cpl}\n{regs()}\ncode {asm(text).hex()}\n{page}region {NEXT:#x} 0x1000\nregion 0x3e0000 0x10000\n', stop(why)))
     cases.append(('strict-load', f'rip {CODE:#x}\nrflags 0\n{regs()}\ncode {asm("mov eax, dword ptr [rbx + 8]").hex()}\n{page}', stop('unassigned', [{'page': f'{GPA:#x}', 'reads': 1, 'writes': 0}]), ['--strict-unassigned']))
     cases.append(('strict-store', f'rip {CODE:#x}\nrflags 0\n{regs()}\ncode {asm("mov dword ptr [rbx + 8], eax").hex()}\n{page}', stop('unassigned', [{'page': f'{GPA:#x}', 'reads': 0, 'writes': 1}]), ['--strict-unassigned']))
+    return cases
+
+
+def string_cases():
+    """String MMIO cases: Windows pci.sys MSI-X `rep movsd`, all 5 ops across widths 1/2/4/8 and DF=0/1, bulk
+    FexcRepMovs/FexcRepStos on MMIO, 0x67, FS/GS, RCX=0, preflight #PF/#GP/#AC/CROSSING before side effects,
+    unassigned reads/writes, SMC destination, DR0 mid-REP watchpoints, and compat-32 SS:/ES: with null DS."""
+    asm, cases = ref.assemble, []
+    stack = 0x3e4000
+    dev_init = bytes(range(1, 33)) + bytes(0xf00 - 32)
+    def ok(n, **want):
+        def check(out):
+            p = [] if out['stop'] == 'reached' else [f"stop {out['stop']} {out['reason']}"]
+            if out.get('mmio', {}).get('completed', 0) != n or touched(out) != n:
+                p.append(f"mmio completed={out.get('mmio')} touched={touched(out)} != {n}")
+            for k, v in want.items():
+                if k == 'rflags':
+                    got = int(out['rflags'], 0) & FLAGS
+                    if got != (v & FLAGS): p.append(f"rflags {got:#x} != {v & FLAGS:#x}")
+                else:
+                    got = int(out['gpr'][REGS.index(k)], 0)
+                    if got != (v & M64): p.append(f"{k} {got:#x} != {v & M64:#x}")
+            return p
+        return check
+    def faulted(vec, cr2, err, at=CODE, dev_touches=0, **want_gpr):
+        def check(out):
+            p = []
+            if out['stop'] != 'guest_fault': p.append(f"stop {out['stop']} {out['reason']}")
+            elif [int(x, 0) for x in out['fault']] != [vec, cr2, err, at]:
+                p.append(f"fault {out['fault']} != {[vec, cr2, err, at]}")
+            if touched(out) != dev_touches or out.get('mmio', {}).get('completed', 0) != dev_touches:
+                p.append(f"device touched={touched(out)} completed={out.get('mmio')}")
+            for k, v in want_gpr.items():
+                got = int(out['gpr'][REGS.index(k)], 0)
+                if got != (v & M64): p.append(f"{k} {got:#x} != {v & M64:#x}")
+            return p
+        return check
+    def refused_str(why, at=CODE, dev_touches=0):
+        def check(out):
+            p = []
+            if (out['stop'], out['reason'].split()[0]) != ('resident', 'unsupported_mmio'):
+                p.append(f"stop {out['stop']} {out['reason']}")
+            if out.get('mmio', {}).get('status') != why or int(out['rip'], 0) != at:
+                p.append(f"mmio={out.get('mmio')} rip={out['rip']} != {at:#x}")
+            if touched(out) != dev_touches:
+                p.append(f"device touched={touched(out)} != {dev_touches}")
+            return p
+        return check
+    def add(name, body, init_regs, extra_lines='', extra_args=(), check=None, cpl=3, rflags=0, mem=None):
+        code = asm(body) if isinstance(body, str) else body
+        cases.append((name, f'rip {CODE:#x}\nrflags {rflags:#x}\ncpl {cpl}\n{init_regs}\ncode {code.hex()}\n'
+                      f'{mmio_lines(dev_init if mem is None else mem)}region 0x3e0000 0x10000\n{extra_lines}', check, extra_args))
+
+    # 1. Windows pci.sys MSI-X entry read (`rep movsd`, rcx=4, page-aligned DEV -> stack) and reverse write (`stack -> DEV`).
+    msix_entry = bytes.fromhex('0c10e0fe' '00000000' '41000000' '00000000')
+    def check_msix_read(out):
+        p = ok(4, rcx=0, rsi=DEV + 16, rdi=stack + 16,
+               r8=int.from_bytes(msix_entry[:8], 'little'),
+               r9=int.from_bytes(msix_entry[8:], 'little'))(out)
+        log = [e[:4] for e in out['devices'][0]['log']]
+        want = [[0, 4 * i, 4, 0] for i in range(4)]
+        if log != want: p.append(f'log {log} != {want}')
+        return p
+    add('msix-rep-movsd-read', f'rep movsd\nmov r8, qword ptr [{stack:#x}]\nmov r9, qword ptr [{stack + 8:#x}]',
+        regs(rcx=4, rsi=DEV, rdi=stack), mem=msix_entry + bytes(16), check=check_msix_read)
+    def check_msix_write(out):
+        p = ok(4, rcx=0, rsi=stack + 16, rdi=DEV + 16)(out)
+        log = [[e[0], e[1], e[2], e[3], int(e[4], 0)] for e in out['devices'][0]['log']]
+        want = [[0, 4 * i, 4, 1, int.from_bytes(msix_entry[4 * i:4 * (i + 1)], 'little')] for i in range(4)]
+        if log != want: p.append(f'log {log} != {want}')
+        return p
+    add('msix-rep-movsd-write', 'rep movsd', regs(rcx=4, rsi=stack, rdi=DEV),
+        extra_lines=f'memory {stack:#x} {msix_entry.hex()}\n', mem=bytes(32), check=check_msix_write)
+
+    # 2. Widths 1, 2, 4, 8 and DF=0 / DF=1 across MOVS, STOS, LODS, CMPS, SCAS.
+    for w, insn in ((1, 'b'), (2, 'w'), (4, 'd'), (8, 'q')):
+        # LODS merge behavior + DF=0 and DF=1 counter stepping.
+        val = int.from_bytes(dev_init[8:8 + w], 'little')
+        base_rax = 0x1122_3344_5566_7788
+        want_rax = {1: (base_rax & ~0xff) | val, 2: (base_rax & ~0xffff) | val, 4: val, 8: val}[w]
+        add(f'lods{insn}-df0', f'lods{insn}', regs(rax=base_rax, rsi=DEV + 8),
+            check=ok(1, rax=want_rax, rsi=DEV + 8 + w))
+        add(f'lods{insn}-df1', f'lods{insn}', regs(rax=base_rax, rsi=DEV + 8), rflags=0x400,
+            check=ok(1, rax=want_rax, rsi=DEV + 8 - w))
+        # STOS single + MMIO->MMIO MOVS.
+        add(f'stos{insn}', f'stos{insn}', regs(rax=0xa1b2_c3d4_e5f6_0708, rdi=DEV + 16),
+            check=ok(1, rdi=DEV + 16 + w))
+        add(f'movs{insn}-mmio-mmio', f'movs{insn}', regs(rsi=DEV, rdi=DEV + 16),
+            check=ok(2, rsi=DEV + w, rdi=DEV + 16 + w))
+
+    # TestDevice counter (0xf00) and sequence (0xf08) registers via LODSD / REP STOSQ.
+    add('lods-counter', 'lodsd\nsub rsi, 4\nlodsd\nsub rsi, 4\nlodsd', regs(rsi=DEV + 0xf00),
+        check=ok(3, rax=2, rsi=DEV + 0xf04))
+    add('stos-seq', 'xor eax, eax\nstosq\ninc eax\nstosq', regs(rdi=DEV + 0xf08),
+        check=lambda out: ok(2, rax=1, rdi=DEV + 0xf18)(out) + ([f"order_errors {out['devices'][0]['order_errors']}"] if out['devices'][0]['order_errors'] else []))
+
+    # REPE / REPNE CMPS and SCAS (widths 1 and 8, stopping early with exact CF/PF/AF/ZF/SF/OF).
+    cmps_ram = b'\x01\x02\x03\x99'
+    add('repe-cmpsb', 'repe cmpsb', regs(rcx=5, rsi=DEV, rdi=stack),
+        extra_lines=f'memory {stack:#x} {cmps_ram.hex()}\n',
+        check=ok(4, rcx=1, rsi=DEV + 4, rdi=stack + 4, rflags=0x11))   # 4 - 0x99: CF|AF
+    add('repne-cmpsq', 'repne cmpsq', regs(rcx=3, rsi=DEV, rdi=stack),
+        extra_lines=f'memory {stack:#x} {dev_init[8:16].hex()}{dev_init[8:16].hex()}\n',
+        check=ok(2, rcx=1, rsi=DEV + 16, rdi=stack + 16, rflags=0x44)) # match on iter 2: ZF|PF
+    add('repe-cmpsb-mmio-mmio', 'repe cmpsb', regs(rcx=5, rsi=DEV, rdi=DEV + 16),
+        mem=bytes([1, 2, 3]) + bytes(13) + bytes([1, 2, 9]) + bytes(13),
+        check=ok(6, rcx=2, rsi=DEV + 3, rdi=DEV + 19, rflags=0x95))    # 3 - 9 = 0xfa: CF|PF|AF|SF
+    add('repe-scasb', 'repe scasb', regs(rax=0x01, rcx=4, rdi=DEV),
+        check=ok(2, rcx=2, rdi=DEV + 2, rflags=0x95)) # al(1) - [DEV+1](2) = -1: CF|AF|SF
+    add('repne-scasq', 'repne scasq', regs(rax=int.from_bytes(dev_init[16:24], 'little'), rcx=4, rdi=DEV),
+        check=ok(3, rcx=1, rdi=DEV + 24, rflags=0x44)) # match at offset 16 (3rd qword): ZF|PF
+
+    # 3. Bulk REP on MMIO (`FexcRepMovs` / `FexcRepStos` sites hit device at element width, never 16/32 bytes).
+    for name, body, rcx, w, dir_w in (
+        ('bulk-movsb', 'rep movsb', 32, 1, 0),
+        ('bulk-movsq', 'rep movsq', 8, 8, 0),
+        ('bulk-stosb', 'rep stosb', 64, 1, 1),
+        ('bulk-stosq', 'rep stosq', 16, 8, 1),
+    ):
+        def check_bulk(out, rcx=rcx, w=w, dir_w=dir_w):
+            p = ok(rcx, rcx=0)(out)
+            log = out['devices'][0]['log']
+            if [e[1:4] for e in log] != [[i * w, w, dir_w] for i in range(rcx)]:
+                p.append(f'bad bulk element log len={len(log)} sample={log[:4]}')
+            return p
+        add(name, body, regs(rax=0x5a5a_5a5a_5a5a_5a5a, rcx=rcx, rsi=DEV if dir_w == 0 else stack, rdi=DEV if dir_w == 1 else stack),
+            extra_lines=f'memory {stack:#x} {(bytes(range(64))).hex()}\n' if dir_w == 0 else '', mem=bytes(256), check=check_bulk)
+
+    # 4. 0x67 addr32, FS:/GS: source overrides, DF=1 on MOVS/STOS/CMPS/SCAS, and RCX = 0 (incl. 0x67 upper-half ignored).
+    add('addr32-rep-movsd', bytes.fromhex('67f3a5'),
+        regs(rcx=0xdead_0000_0002, rsi=0xbeef_0000_0000 | DEV, rdi=0xcafe_0000_0000 | stack),
+        check=ok(2, rcx=0, rsi=DEV + 8, rdi=stack + 8))
+    add('addr32-rcx-hi-zero', bytes.fromhex('67f3a5'),
+        regs(rcx=0x1_0000_0000, rsi=DEV, rdi=stack),
+        check=ok(0, rcx=0x1_0000_0000, rsi=DEV, rdi=stack))
+    add('df1-movsd-stosd-cmpsb-scasb',
+        'movsd\nstosd\nrepe scasb\ncmpsb',
+        regs(rax=0x09, rcx=2, rsi=DEV + 8, rdi=DEV + 12), rflags=0x400,
+        mem=bytes([1, 2, 3, 4, 9, 9, 9, 9, 0xaa, 0xbb, 0xcc, 0xdd]) + bytes(16),
+        check=ok(7, rcx=0, rsi=DEV + 3, rdi=DEV + 1))
+    add('fs-gs-lodsd-movsd', 'fs lodsd\nmov r8d, eax\ngs movsd',
+        regs(rsi=0x100, rdi=stack),
+        extra_lines=f'fsbase {DEV - 0x100:#x}\ngsbase {DEV - 0xf8:#x}\n',
+        check=ok(2, r8=int.from_bytes(dev_init[:4], 'little'), rsi=0x108, rdi=stack + 4))
+    add('rep-rcx0', 'rep movsd\nrep stosq\nrep cmpsb\nrep scasd',
+        regs(rcx=0, rsi=DEV, rdi=DEV), check=ok(0, rcx=0, rsi=DEV, rdi=DEV))
+
+    # MixedRead (RAM + unassigned crossing `lodsd` / `repe cmpsd`) and Mapped device memory (`--mapped-at`).
+    mix_un, mix_gpa, mix_ram = 0x210000, 0xfeb1_0000, 0x20f000
+    cases.append(('mixed-read-lodsd-cmpsd', f'rip {CODE:#x}\nrflags 0\ncpl 3\n{regs(rcx=1, rsi=mix_un - 2, rdi=stack)}\n'
+                  f'code {asm(f"lodsd{chr(10)}mov r8d, eax{chr(10)}sub rsi, 4{chr(10)}repe cmpsd").hex()}\n'
+                  f'region 0x3e0000 0x10000\nregion {mix_ram:#x} 0x1000\nmemory {mix_ram + 0xffe:#x} aabb\n'
+                  f'memory {stack:#x} aabbffff\nmmio {mix_un:#x} {mix_gpa:#x} unassigned\n',
+                  lambda out: ok(0, r8=0xffffbbaa, rcx=0, rsi=mix_un + 2, rdi=stack + 4, rflags=0x44)(out)
+                      + ([f"unassigned {out.get('unassigned_pages')}"] if out.get('unassigned_pages') != [{'page': f'{mix_gpa:#x}', 'reads': 1, 'writes': 0}] else []), ()))
+    m_va, m_gpa = 0x220000, 0xd000_0000
+    m_code = asm(
+        f'rep movsd\nmov esi, {m_va:#x}\nmov edi, {stack + 0x10:#x}\nmov ecx, 2\nrep movsd\n'
+        f'mov esi, {DEV:#x}\nmov edi, {m_va:#x}\nmov ecx, 2\nrepe cmpsd\n'
+        f'mov r8, qword ptr [{stack + 0x10:#x}]'
+    )
+    cases.append(('mapped-rep-movsd-cmpsd', f'rip {CODE:#x}\nrflags 0\ncpl 3\n{regs(rcx=2, rsi=DEV, rdi=m_va)}\n'
+                  f'code {m_code.hex()}\n{mmio_lines(dev_init)}region 0x3e0000 0x10000\n'
+                  f'mmio {m_va:#x} {m_gpa:#x} unassigned\n',
+                  ok(4, rcx=0, r8=int.from_bytes(dev_init[:8], 'little'), rflags=0x44), ['--mapped-at', f'{m_gpa:#x},0x200000']))
+
+    # 5. Faults and refusals BEFORE device side effects, plus unassigned writes & SMC & AC & DR0 watchpoint.
+    add('preflight-pf-dest', 'movsd', regs(rsi=DEV, rdi=0x500000), check=faulted(14, 0x500000, 6))
+    add('preflight-gp-dest', 'movsd', regs(rsi=DEV, rdi=0x8000_0000_0000_0000), check=faulted(13, 0, 0))
+    add('preflight-crossing-dest', 'movsd', regs(rsi=DEV, rdi=DEV - 2),
+        extra_lines=f'region {PREV:#x} 0x1000\n', check=refused_str('crossing'))
+    add('crossing-lodsd', 'lodsd', regs(rsi=DEV - 2),
+        extra_lines=f'region {PREV:#x} 0x1000\n', check=refused_str('crossing'))
+    add('crossing-stosd', 'stosd', regs(rdi=DEV + 0xffe),
+        extra_lines=f'region {NEXT:#x} 0x1000\n', check=refused_str('crossing'))
+    add('refuse-tail-movsd', 'movsd', regs(rsi=DEV + 0xff8, rdi=stack), check=refused_str('device'))
+
+    # Unassigned stores counted as writes (reads stays 0), and strict unassigned stops cleanly.
+    add('unassigned-stosd', 'rep stosd', regs(rax=0x12345678, rcx=3, rdi=0x210000),
+        extra_lines='mmio 0x210000 0xfeb10000 unassigned\n',
+        check=lambda out: ([f"stop {out['stop']} {out['reason']}"] if out['stop'] != 'reached' else [])
+            + ([f"unassigned {out.get('unassigned_pages')}"] if out.get('unassigned_pages') != [{'page': '0xfeb10000', 'reads': 0, 'writes': 3}] else []))
+    add('strict-unassigned-stosd', 'stosd', regs(rdi=0x210000),
+        extra_lines='mmio 0x210000 0xfeb10000 unassigned\n', extra_args=['--strict-unassigned'],
+        check=lambda out: ([] if (out['stop'], out['reason'].split()[0], out.get('mmio', {}).get('status')) == ('resident', 'unsupported_mmio', 'unassigned') and out.get('unassigned_pages') == [{'page': '0xfeb10000', 'reads': 0, 'writes': 1}] else [f"{out['stop']} {out['reason']} {out.get('mmio')} {out.get('unassigned_pages')}"]))
+
+    # SMC: MOVSD reads `mov r8d, 42; nop; ret` from MMIO over already-executed code, then calls it.
+    smc_fn = 0x140000
+    smc_old = asm('mov r8d, 7\nret')
+    smc_new = asm('mov r8d, 42\nret').ljust(8, b'\x90')
+    add('smc-movsd', f'mov eax, {smc_fn:#x}\ncall rax\nmov r9d, r8d\nmov rcx, 2\nrep movsd\nmov eax, {smc_fn:#x}\ncall rax',
+        regs(rsi=DEV, rdi=smc_fn), extra_lines=f'body {smc_fn:#x} {smc_old.hex()}\nentry {smc_fn:#x} 1 set 2\n', mem=smc_new,
+        check=lambda out: ok(2, r8=42, r9=7, rcx=0)(out))
+
+    # #AC under alignment checking + DR0 watchpoint mid-REP (`rep movsd` traps after 2nd iteration at DEV+4).
+    ac_head = asm('mov rax, cr0\nbts rax, 18\nmov cr0, rax\nxor eax, eax')
+    ac_code = ac_head + b'\x90' + asm('rep movsd')
+    cases.append(('string-ac-misaligned', f'rip {CODE:#x}\nrflags 0x40000\ncpl 0\nswitch {CODE + len(ac_head):#x} 3\n'
+                  f'{regs(rcx=2, rsi=DEV + 2, rdi=stack)}\ncode {ac_code.hex()}\n{mmio_lines(dev_init)}region 0x3e0000 0x10000\n',
+                  faulted(17, 0, 0, CODE + len(ac_head) + 1), ()))
+    dr_pre = asm('mov dr0, r8\nmov dr7, r9')
+    dr_body = dr_pre + asm('rep movsd\nnop')
+    cases.append(('string-watch-mid-rep', f'rip {CODE:#x}\nrflags 0\ncpl 0\n{regs(rcx=4, rsi=DEV, rdi=stack, r8=DEV + 4, r9=0x30001)}\n'
+                  f'code {dr_body.hex()}\n{mmio_lines(dev_init)}region 0x3e0000 0x10000\n',
+                  faulted(1, 0, 0, CODE + len(dr_pre), dev_touches=2, rcx=2, rsi=DEV + 8, rdi=stack + 8), ()))
+
+    # 6. Compat-32 string MMIO at CPL 3: flat `rep stosd`/`rep movsd`, `ss: movsd` & `es: lodsd` with null DS,
+    # and `ss: cmpsd` crossing 4 GiB (#SS(0) before touching device). Entered from CPL 0 via GDT + IRETQ.
+    c32_gdt, c32_gdtr, c32_rsp = 0x3e5000, 0x3e5040, 0x3e8000
+    c32_gdt_bytes = b''.join(g.to_bytes(8, 'little') for g in (0, 0x00af9b000000ffff, 0x00cf93000000ffff, 0x00cffb000000ffff, 0x00cff3000000ffff))
+    c32_gdtr_bytes = (len(c32_gdt_bytes) - 1).to_bytes(2, 'little') + c32_gdt.to_bytes(8, 'little')
+    c32_tables = f'memory {c32_gdt:#x} {c32_gdt_bytes.hex()}\nmemory {c32_gdtr:#x} {c32_gdtr_bytes.hex()}\n'
+    def enter32(ds_sel, rax=0, rcx=0, rsi=0, rdi=0):
+        return asm(
+            f'lgdt [{c32_gdtr:#x}]\nmov eax, 0x23\nmov es, ax\nmov eax, {ds_sel:#x}\nmov ds, ax\n'
+            f'push 0x23\nmov r10, {c32_rsp:#x}\npush r10\npush 2\npush 0x1b\nlea r10, [rip + 1f]\npush r10\n'
+            f'mov rax, {rax:#x}\nmov rcx, {rcx:#x}\nmov rsi, {rsi:#x}\nmov rdi, {rdi:#x}\niretq\n1:'
+        )
+    c32_flat_pre = enter32(0x23, rax=0x11223344, rcx=2, rsi=DEV, rdi=DEV)
+    c32_flat = c32_flat_pre + bytes.fromhex('f3ab') + b'\xbe' + DEV.to_bytes(4, 'little') + b'\xbf' + stack.to_bytes(4, 'little') + bytes.fromhex('b902000000f3a5')
+    cases.append(('compat32-rep-stosd-movsd', f'rip {CODE:#x}\nrflags 0\ncpl 0\n'
+                  f'{regs(rsp=0x3e9000)}\ncode {c32_flat.hex()}\n'
+                  f'{mmio_lines(dev_init)}region 0x3e0000 0x10000\n{c32_tables}',
+                  ok(4, rcx=0, rsi=DEV + 8, rdi=stack + 8), ()))
+    # Note `36 a5` (`ss: movsd`, stack -> DEV+16), `be (DEV+4)` (`mov esi, DEV+4`), `26 ad` (`es: lodsd`), with DS null!
+    c32_ss_es_pre = enter32(0, rsi=stack, rdi=DEV + 16)
+    c32_ss_es = c32_ss_es_pre + bytes.fromhex('36a5') + b'\xbe' + (DEV + 4).to_bytes(4, 'little') + bytes.fromhex('26ad')
+    cases.append(('compat32-ss-es-null-ds', f'rip {CODE:#x}\nrflags 0\ncpl 0\n'
+                  f'{regs(rsp=0x3e9000)}\ncode {c32_ss_es.hex()}\n'
+                  f'{mmio_lines(dev_init)}region 0x3e0000 0x10000\n{c32_tables}memory {stack:#x} efbeadde\n',
+                  ok(2, rax=int.from_bytes(dev_init[4:8], 'little'), rsi=DEV + 8, rdi=DEV + 20), ()))
+    # Compat-32 `ss: cmpsd` (`36 a7`) with ESI = 0xffff_fffe (4 GiB wrap on source under SS) and EDI = DEV (readable): #SS(0) before device!
+    c32_wrap_pre = enter32(0, rsi=0xffff_fffe, rdi=DEV)
+    c32_wrap = c32_wrap_pre + bytes.fromhex('36a7')
+    cases.append(('compat32-ss-cmpsd-wrap-ss0', f'rip {CODE:#x}\nrflags 0\ncpl 0\n'
+                  f'{regs(rsp=0x3e9000)}\ncode {c32_wrap.hex()}\n{mmio_lines(dev_init)}region 0x3e0000 0x10000\n{c32_tables}',
+                  faulted(12, 0, 0, at=CODE + len(c32_wrap_pre), dev_touches=0), ()))
     return cases
 
 
@@ -1171,7 +1400,7 @@ def main():
     ap.add_argument('--cpus', type=int, nargs='+', default=[1, 2, 3, 4])
     ap.add_argument('--xmc-iterations', type=int, default=300_000, help='xmc: device-access loop rounds of vCPU 0')
     ap.add_argument('--xmc-peer', type=int, default=20_000_000, help='xmc: code rewrites of vCPU 1')
-    ap.add_argument('--only', type=lambda s: s.split(','), default=['corpus', 'faults', 'refusals', 'unassigned', 'kicks', 'contain', 'xmc', 'boundary'])
+    ap.add_argument('--only', type=lambda s: s.split(','), default=['corpus', 'faults', 'refusals', 'unassigned', 'strings', 'kicks', 'contain', 'xmc', 'boundary'])
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     host, runtime = program_harness.release_build()
@@ -1180,6 +1409,7 @@ def main():
     if 'faults' in a.only: failures += run_cases(a, host, runtime, fault_cases(), report, 'faults')
     if 'refusals' in a.only: failures += run_cases(a, host, runtime, refusal_cases(), report, 'refusals')
     if 'unassigned' in a.only: failures += run_cases(a, host, runtime, unassigned_cases(), report, 'unassigned')
+    if 'strings' in a.only: failures += run_cases(a, host, runtime, string_cases(), report, 'strings')
     if 'kicks' in a.only: failures += kicks(a, host, runtime, report)
     if 'flush-return' in a.only: failures += flush_return(a, host, runtime, report)
     if 'held-exit-race' in a.only: failures += held_exit_race(a, report)

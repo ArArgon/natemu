@@ -341,17 +341,47 @@ void JoinSites(uint64_t rip) {
       MmioAccesses.push_back(a.guest_offset);
   if (!std::is_sorted(MmioAccesses.begin(), MmioAccesses.end())) std::sort(MmioAccesses.begin(), MmioAccesses.end());
 }
-// M3: the completion record of a load or store site (shim/fexc_mmio.inc), or 0: its instruction's record when the site is
-// that instruction's only access, a plain one (not half of a read-modify-write, a general register) of the recorded width
-// and direction. The binary object carries it in the site's guest_offset2 slot, the JSON as "mmio".
+// M3: the completion record of a site (shim/fexc_mmio.inc), or 0:
+// - scalar MOV (r >> 30 == 2): the instruction's only access, a plain load/store of a general register matching width and direction.
+// - string op (r >> 30 == 1): any non-RMW access site of MOVS/STOS/LODS/CMPS/SCAS matching its element or bulk pair shape.
+// The binary object carries it in the site's guest_offset2 slot, the JSON as "mmio".
 uint32_t MmioRecord(const FexcSiteInfo& s, uint64_t rip) {
-  if ((s.kind != FEXC_SITE_LOAD && s.kind != FEXC_SITE_STORE) || s.rmw != 0 || s.data_class != 0) return 0;
+  if (s.rmw != 0) return 0;
   const auto it = fexc_mmio.find(rip + s.guest_offset);
   if (it == fexc_mmio.end()) return 0;
-  const auto [lo, hi] = std::equal_range(MmioAccesses.begin(), MmioAccesses.end(), s.guest_offset);
-  const auto accesses = hi - lo;
   const uint32_t r = it->second;
-  return accesses == 1 && (1u << ((r >> 12) & 3)) == s.width && ((r >> 4) & 1) == uint32_t(s.kind == FEXC_SITE_STORE) ? r : 0;
+  if ((r >> 30) == 2) {
+    if ((s.kind != FEXC_SITE_LOAD && s.kind != FEXC_SITE_STORE) || s.data_class != 0) return 0;
+    const auto [lo, hi] = std::equal_range(MmioAccesses.begin(), MmioAccesses.end(), s.guest_offset);
+    const auto accesses = hi - lo;
+    return accesses == 1 && (1u << ((r >> 12) & 3)) == s.width && ((r >> 4) & 1) == uint32_t(s.kind == FEXC_SITE_STORE) ? r : 0;
+  }
+  if ((r >> 30) == 1) {
+    const uint32_t str_op = (r >> 4) & 7;
+    const uint32_t w = 1u << ((r >> 7) & 3);
+    const uint32_t rep = (r >> 9) & 3;
+    const bool scalar = s.data_class == 0 && s.width == w;
+    switch (str_op) {
+    case 0: // MOVS
+      return (scalar && (s.kind == FEXC_SITE_LOAD || s.kind == FEXC_SITE_STORE)) ||
+                     (rep == 1 && (w == 1 || w == 8) && (s.kind == FEXC_SITE_LOAD_PAIR || s.kind == FEXC_SITE_STORE_PAIR) &&
+                      s.data_class == 0 && s.width == 16)
+                 ? r
+                 : 0;
+    case 1: // STOS
+      return (scalar && s.kind == FEXC_SITE_STORE) ||
+                     (rep == 1 && s.kind == FEXC_SITE_STORE_PAIR &&
+                      ((s.data_class == 0 && s.width == 16) || (s.data_class == 1 && s.width == 32)))
+                 ? r
+                 : 0;
+    case 2: // LODS
+    case 3: // CMPS
+    case 4: // SCAS
+      return scalar && s.kind == FEXC_SITE_LOAD ? r : 0;
+    default: return 0;
+    }
+  }
+  return 0;
 }
 const char* const KindName[] = {"load", "store", "load_pair", "store_pair", "push", "pop", "guard", "split", "push_pair", "pop_pair", "other", "divide", "swap", "atomic", "align",
                                 "simd", "x87", "pending", "fma", "denorm", "stack", "fldcw", "x87tag", "x87guess", "x87map", "segment"};

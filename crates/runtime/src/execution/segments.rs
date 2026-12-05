@@ -924,38 +924,20 @@ pub(super) fn aligned_operand(
     write: bool,
     range: impl Into<OperandRange>,
 ) -> Result<(), Exception> {
-    ordered_operand(s, at, bytes, slot, alignment, write, range.into(), |s, _, _, _, _| mmio::system_access(s))
-}
-
-/// One compatibility string element. Preserve the translated path's ROM and unassigned reads
-/// and its typed refusal of device strings after both pages have been walked.
-pub(super) fn string_element(
-    s: &mut State, at: u64, bytes: &mut [u8], write: bool, range: OperandRange,
-) -> Result<(), Exception> {
-    ordered_operand(s, at, bytes, bytes.len(), bytes.len() as u64, write, range, |s, gpa, first, bytes, write| {
-        mmio::string_operand(s, at, gpa, first, bytes, write)
-    })
-}
-
-fn ordered_operand(
-    s: &mut State, at: u64, bytes: &mut [u8], slot: usize, alignment: u64, write: bool, range: OperandRange,
-    nonram: impl FnOnce(&mut State, [u64; 2], usize, &mut [u8], bool),
-) -> Result<(), Exception> {
+    let range = range.into();
     if range.outside(&s.cpu, at, bytes.len() as u64) {
         return Err(range.fault());
     }
     if s.cpu.alignment_check() && at & (alignment - 1) != 0 {
         return Err([17, 0, 0]);
     }
-    // Preflight the entire pointer/frame, then transfer its operand-sized slots (a pointer's last selector is2bytes).
+    // Preflight the entire pointer/frame, then transfer its operand-sized slots (a pointer's last selector is 2 bytes).
     // Naturally aligned slots cannot tear; the frame as a whole need not be atomic. Pointer alignment and offset
-    // width are distinct: m16:64 aligns4 but its offset is an8byte load.
+    // width are distinct: m16:64 aligns 4 but its offset is an 8 byte load.
     let gpa = pages(s, at, bytes.len() as u64, write, false, range)?;
     let head = bytes.len().min((4096 - (at & 4095)) as usize);
     if !mmio::ram(gpa[0]) || (head < bytes.len() && !mmio::ram(gpa[1])) {
-        nonram(s, gpa, head, bytes, write);
-        watch::access(s, at, bytes.len() as u64, write);
-        return Ok(());
+        mmio::system_access(s);
     }
     if write {
         for (pa, count) in [(gpa[0], head), (gpa[1], bytes.len() - head)] {
