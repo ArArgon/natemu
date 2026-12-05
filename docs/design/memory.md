@@ -1,9 +1,9 @@
 # Memory: shadow paging, page currency, PCID, mapped device memory
 
 How natemu gives the guest its linear address space and keeps translations and code exact against it. What is
-described is what the code does at December 2, 2026; where a page and the code disagreed, the code won. For the
-translator (blocks, the store, links) see [translation.md](translation.md); for the 80-bit and SIMD pieces
-[floating-point.md](floating-point.md).
+described is what the code does at December 4, 2026 (`dir2-dispatch-perf` on top of `main` `aa262cc9`); where a page and
+the code disagreed, the code won. For the translator (blocks, the store, links) see [translation.md](translation.md); for
+the 80-bit and SIMD pieces [floating-point.md](floating-point.md).
 
 ## Shadow paging
 
@@ -16,20 +16,23 @@ access runs with no exit and no walk.
   half, TTBR1 the upper; the non-canonical gap is never mapped), plus a compat (32-bit) class. A space shadows only
   what the software walker granted at its privilege, so a CPL change switches roots, it does not drop shadows. Table
   pages come from a bounded per-vCPU pool outside the vCPU's 2 MiB window.
-- **The abort path.** A guest data access with no shadow aborts from EL0 into the resident, which walks the guest tables
-  for that page, applies the x86 rights (present, U/S, R/W, NX, reserved bits, A and D) and installs one shadow leaf, or
-  delivers #PF. A write to a page whose guest entry has D = 0 installs it read-only and the write aborts again; the
-  walk then sets D (the retry is the "upgrade", with break-before-make). Shadows are never more permissive than the
-  guest tables; a TLB-like staleness (guest edits without INVLPG) is allowed exactly as on hardware.
+- **The abort path.** A guest data access with no shadow aborts from EL0 into the resident (`abort_fast`, backed by
+  `Space::install_returning`), which handles plain shadow misses directly from the EL1 gate frame without saving or
+  restoring the 800-byte `State`, walking the guest tables for that page, applying the x86 rights (present, U/S, R/W,
+  NX, reserved bits, A and D) and installing one shadow leaf, or declining to the full path to upgrade D = 0 writes
+  (installed read-only first, then upgraded with break-before-make) or deliver #PF. Shadows are never more permissive
+  than the guest tables; a TLB-like staleness (guest edits without INVLPG) is allowed exactly as on hardware.
 - **Fault-around** (`crates/abi/src/fault_around.rs`, `crates/runtime/src/execution/fault_around.rs`). At a demand
-  install the resident also installs the other pages of the faulting page's aligned window (default 16 pages, the size
-  of Linux's own file fault-around; `--fault-around` / `NATEMU_FAULT_AROUND`, 0 off) inside the same guest leaf table or
-  2 MiB leaf, for entries that are present, reserved-bit clean and **already accessed (A = 1)**; each read-only unless
-  D = 1 and the write is granted. Nothing is written to the guest tables, so A and D read back as without the fill (SDM
-  Vol.3 4.10.2.3: a TLB may cache any translation the tables permit). Supervisor-space neighbours are never installed
-  writable: a writable fill of the kernel's direct map would turn many page-cache frames writable and overflow the
-  writable map (below). Reason in one line: after a CR3 load the guest's tables are populated but natemu's shadows are
-  gone, and one abort per 4 KiB page was the largest single cost on a desktop.
+  install the resident performs a single walk (`valid_table` / `fill_table` with batched clean-writable release under one
+  `SeqCst` fence) to install other pages of the faulting page's aligned window (adaptive window sizing via
+  `fault_around::Adaptive` in `Control::pc_hints[1]` when default on; `--fault-around` / `debug.memory.fault_around`, 0
+  off) inside the same guest leaf table or 2 MiB leaf, for entries that are present, reserved-bit clean and **already
+  accessed (A = 1)**; each read-only unless D = 1 and the write is granted. Nothing is written to the guest tables, so A
+  and D read back as without the fill (SDM Vol.3 4.10.2.3: a TLB may cache any translation the tables permit).
+  Supervisor-space neighbours are never installed writable: a writable fill of the kernel's direct map would turn many
+  page-cache frames writable and overflow the writable map (below). Reason in one line: after a CR3 load the guest's
+  tables are populated but natemu's shadows are gone, and one abort per 4 KiB page was the largest single cost on a
+  desktop.
 - **Writable shadows and code.** A vCPU never keeps a writable shadow of a page it holds translations from (so a write
   to translated code is seen). `cache::mark(gpa)` (`crates/runtime/src/cache.rs`) marks a page before its bytes are
   copied for a block and returns the vCPUs that may hold a writable shadow; `execution::mark` makes them drop it (the
@@ -53,12 +56,14 @@ A block (a translated stretch of guest code) is **current** when it may run with
 without PCID moves the epoch, so a new process revalidates each block it touches.
 
 - **The page record** (`crates/runtime/src/execution/page_record.rs`, rules in `crates/abi/src/page_study.rs`). A
-  per-vCPU record of fetch-walk results keyed by (epoch, linear page, privilege class). A fetch translation, a block
-  revalidation or a placement is answered from the record when a walk of that page in this epoch already found it, as a
-  TLB entry answers; else it walks and records. INVLPG and every #PF clear the entries of their page and 2 MiB region in
-  both classes. A hit sets no A bit. Default on (`--page-currency` / `NATEMU_PAGE_CURRENCY`: off, on, and check modes
-  that also walk and count or halt on a difference; the check modes are for tests). Reason: the same page was walked
-  nine to eleven times per epoch, once per block.
+  per-vCPU record of fetch-walk results keyed by `(slot, linear page, user)` (`GLOBAL_SLOT = 8` for effective global
+  leaves) and validated against per-slot epochs (`Control::page_slot_epochs` / `page_global_epoch`). A fetch
+  translation, a block revalidation or a placement is answered from the record when a walk of that page in the current
+  slot or global epoch already found it, as a TLB entry answers; NOFLUSH CR3 switches preserve valid slot and global
+  entries across retained PCID slots, while INVLPG, every #PF, INVPCID 0–3, global flushes, writable drops, and slot
+  resets/reuse invalidate the affected records. A hit sets no A bit. Default on (`--page-currency` /
+  `debug.memory.page_currency`: off, on, and check modes that also walk and count or halt on a difference; the check
+  modes are for tests). Reason: the same page was walked nine to eleven times per epoch, once per block.
 - **#PF and INVLPG touch only current blocks.** Delivering a #PF or an INVLPG finds blocks on the page through the
   frame's chains and cuts those that are current; a block that is not current cannot run without a fetch walk, which
   checks it again. Exactness rests on two invariants: no L1 entry and no active link names a non-current block, and every
@@ -102,10 +107,10 @@ in the history; what follows is the code).
   process read another's frames); `Space::reset` now takes the current PCID so the label is correct by construction.
   Small limits for tests: `NATEMU_PCID_LIST_MAX`, `NATEMU_PCID_SUBPOOL`. Cases: `tests/system` `pcid-*` (and their
   `-check` variants), `tests/io` `io-coverage-pcid-check`, `tests/boot` `boot-startup-pcid-check`.
-- **Not built:** user L1 tables per slot (so `l1_emptied.cr3` stays at about 4 M a boot), the TLB epoch per slot (the page
-  record is walked again after every load), the `clear` mark and arena items carrying their slot (a saved code TLB is
-  refused after any arena rebuild), and a per-slot kept half for PTI guests. Effect so far: PCID roughly halves
-  Speedometer's loss to PTI and moves non-PTI cases by about their noise; the benchmark page owns the numbers.
+- **Not built:** user L1 tables per slot (so `l1_emptied.cr3` stays at about 4 M a boot), the `clear` mark and arena
+  items carrying their slot (a saved code TLB is refused after any arena rebuild), and a per-slot kept half for PTI
+  guests. Effect so far: PCID roughly halves Speedometer's loss to PTI and moves non-PTI cases by about their noise; the
+  benchmark page owns the numbers.
 
 ## Mapped device memory
 

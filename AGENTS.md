@@ -102,8 +102,10 @@ every README sentence.
 current-state page per subsystem; [design/decisions.md](docs/design/decisions.md) quotes owner rulings verbatim with
 date and attribution), `dev/` for how we build, test and measure, `work/` for work in flight only,
 [roadmap.md](docs/roadmap.md) for direction, and [retired.md](docs/retired.md) for deleted pages, recoverable with
-`git show <commit>:<path>`; a mention of a retired path stays valid while retired.md lists it. natemu's code is the
-evidence: old research pages are retired, not kept.
+`git show <commit>:<path>`; a mention of a retired path stays valid while retired.md lists it. Any change that alters a
+subsystem's mechanism, invariants, layout, or settings updates its current-state `docs/design/<subsystem>.md` page (and
+any affected guide page) in the same change, just as benchmark changes update [docs/dev/benchmarks.md](docs/dev/benchmarks.md).
+natemu's code is the evidence: old research pages are retired, not kept.
 
 ## The FEX fork
 

@@ -1,6 +1,6 @@
 # Translation: from x86 bytes to code that runs in the VM
 
-Status: current as of December 2, 2026 (`main` after the unified code store, PR #29). Written from the code; where an
+Status: current as of December 4, 2026 (`dir2-dispatch-perf` on top of `main` `aa262cc9`). Written from the code; where an
 older page says otherwise, the code holds. Numbers live on [the benchmarks page](../dev/benchmarks.md); how a compile's
 cost is measured is in [fexc-compile-cost.md](../dev/fexc-compile-cost.md).
 
@@ -24,21 +24,25 @@ holding code **kills** that page's blocks for every vCPU. The shared types and l
   every instruction the resident executes itself ("system" instructions), emits `natemu-fexc-v2` code objects
   (`crates/abi/src/code_object.rs`) with access sites, check stubs, guest-RIP relocations and PC entries. Numeric codes
   are shared with `tools/fexc/shim/fexc_hook.h`. `tools/fexc/README.md` is the reference for its flags and history.
-- **One server per vCPU.** `Compiler` (`crates/host/src/execution.rs`) starts one `fexc --serve` process at the first
-  compile and talks to it through a shared mapping (`Channel`, `--channel`); every byte the server could write is
-  bounds-checked and copied before use. A request waits at most `COMPILE_DEADLINE` (30 s), then the run fails.
-- **Request arguments** are part of the request body, so of every cache key: always `--ext-conds 4`
-  (`TRANSLATION_ARGS`) and `--narrow-cmp`; `--push-run` unless the vCPU's stack check fired `STACK_TRAP_LIMIT` (16) times
-  since its last CR3 load; `--cpl0`, `--tsc` (inline CLI/STI, SWAPGS, MOV from CR2, RDTSC at CPL 0); `--bulk` (REP
-  strings and gathers inside the block, never in a step); the gating arguments for SSE/AVX/x87/alignment controls,
+- **In-process `libfexc.dylib` and fallback server.** `Compiler` (`crates/host/src/execution.rs`) loads sibling
+  `libfexc.dylib` once per `(dev, ino)` (`InProcessFexc` via `dlopen`) next to `engine.fexc` (`tools/fexc/fexc.cpp`),
+  calling `fexc_compile_in_process` directly and bypassing pipe/channel IPC and spin loops. Where `libfexc.dylib` is
+  absent, or a testing hook requires a subprocess PID (`Hook::needs_subprocess`, including `--flush-peers`), it falls
+  back to one `fexc --serve` process per vCPU talking through a shared mapping (`Channel`, `--channel`), with every
+  reply byte bounds-checked and copied before use and `COMPILE_DEADLINE` (30 s) per request.
+- **Request arguments** are part of the request body (`Compiler::body_buf` formatted without per-request heap churn),
+  so of every cache key: always `--ext-conds 4` (`TRANSLATION_ARGS`) and `--narrow-cmp`; `--push-run` unless the vCPU's
+  stack check fired `STACK_TRAP_LIMIT` (16) times since its last CR3 load; `--cpl0`, `--tsc` (inline CLI/STI, SWAPGS,
+  MOV from CR2, RDTSC at CPL 0 and at CPL 3 when `CR4.TSD = 0`, tracked in `CODE_CONTEXT_BITS = 37` bit 36); `--bulk`
+  (REP strings and gathers inside the block, never in a step); the gating arguments for SSE/AVX/x87/alignment controls,
   unmasked FP exceptions and accurate FP (`x87_args`, `sse_gated`, `avx_gated`); for 32-bit code `--bitness 32`, the
   null/limited segment flags and the x87 guess. Gated forms are cut as system instructions and raised as #UD/#NM/#GP by
   the resident.
 
 ## Admission: what generated code may do
 
-Every object, whether fresh from fexc, from a cache or relocated, passes `crates/host/src/admission.rs` and
-`admission/structure.rs` before it reaches the VM. **Object validation** (always): header, profile, sizes, the feature
+Every object, whether fresh from fexc, from a cache or relocated, passes single-pass site partitioning and validation
+in `crates/host/src/admission.rs` and `admission/structure.rs` before it reaches the VM. **Object validation** (always): header, profile, sizes, the feature
 profile against the vCPU's ID registers, sorted access sites of known kinds, check stubs, relocations; and the code:
 x28 (FEX's guest-state base) is never written and reaches only the guest-state fields listed in `frame::GUEST_STATE`;
 x25 is written only by the pre-NZCV save; the only `svc`s are `#LINK`, `#DIV_U`, `#DIV_S`, `#X87`, `#STRING`; direct
@@ -53,10 +57,11 @@ are the dispatcher's L1 tables beside it (user code sees only the user tables).
 
 ## Answers, reuse and the persistent cache
 
-- **Answers in memory** (`Answers`): one sharded map per run for compilers with the same features, keyed by block limit,
-  the RIP's half and page offset and the leading bytes the answer read; a hit at another RIP is relocated
-  (`crates/host/src/relocation.rs`: byte-identical to a fresh compile or refused) and admitted again. Cap: a quarter of
-  the guest's RAM within what the host leaves (`answer_cap`, `ANSWERS_PER_GUEST_RAM`, `ANSWER_RESERVE`).
+- **Answers in memory** (`Answers`): one 64-shard map (`SHARDS = 64`, with an `AtomicBool` `has_dropped` fast path) per
+  run for compilers with the same features, keyed by block limit, the RIP's half and page offset and the leading bytes
+  the answer read; a hit at another RIP is relocated (`crates/host/src/relocation.rs`: byte-identical to a fresh
+  compile or refused) and admitted again. Cap: a quarter of the guest's RAM within what the host leaves (`answer_cap`,
+  `ANSWERS_PER_GUEST_RAM`, `ANSWER_RESERVE`).
 - **Persistent compile cache** (`crates/host/src/compile_cache.rs`): fexc's raw answers in immutable pack files keyed by
   SHA-256 over the fexc build and the request; CPL-3 requests only (kernel code moves with KASLR), and not code on pages
   with D set (a JIT's). A hit is admitted like a fresh object. Cap `compile_cache_mb` (default the guest's RAM, at most a
@@ -89,8 +94,10 @@ dispatcher and a private head (dispatcher, step slot, tail slot), its pending st
   entries in place, the final page check passed, then the L2 compare-and-swap (`cache::publish`, `cache_s1`).
 
 Placement (`cache::place`) fills 256 KiB chunks claimed atomically; each code chunk has a table mapping PCs to records
-(`ChunkTable`), used by `block_at`, the host's audits and symbolization. The L2's key includes the RIP's page: a record
-that runs at one address is filed under it; one shared absolute template per frame key, with a per-vCPU hint.
+(`ChunkTable`), backed by an O(1) 512 KiB 4-way set-associative `cache::PC_HINTS_TABLE` (kept in the existing alignment
+gap ahead of `DL1`, preserving `LOOKUP_BYTES = 78 MiB`) and a narrowed hot-zone `ChunkTable` scan used by `block_at`,
+the host's audits and symbolization. The L2's key includes the RIP's page: a record that runs at one address is filed under
+it; one shared absolute template per frame key, with a per-vCPU hint.
 
 ## Dispatch and links
 
@@ -98,18 +105,27 @@ that runs at one address is filed under it; one shared absolute template per fra
   with 29:15 and 44:30) into a two-way data table (`cache::DL1`; `dispatch_template` in `crates/runtime/src/gates.S`)
   and branches to the entry found, or to `svc #MISS`. Filling or emptying an entry is two stores. A CR3 load empties
   the non-global entries (`cache::tlb`); global ones stay.
-- **The miss.** `miss_fast` (`crates/runtime/src/execution.rs`) serves a dispatcher miss from the gate's frame: it finds a
-  live block in the L2, fills the L1 and resumes, with no bank, no guest memory read and no host request; anything
-  else (an event, a stop, a step, a miss in the L2) declines to the full path, counted by reason. System instructions use a small decode cache (two ways, 32 slots, dropped
-  per 2 MiB region on INVLPG and #PF) and `sys_fast`, which also runs far JMP/CALL/RET.
-- **Link forms** (`cache::link`, decided by `cache_s1::link_decide`; counted as `unified::FORMS`): **local**, a direct `b`
-  when every page and frame the target covers occurs in the source; **guarded**, a direct `b` into the target's guard
-  stub, which checks the target's page, frame and generation in the vCPU's code TLB (guard A, `ctlb_fill`,
-  `guard_missed`; kernel one-page targets through the global-page code TLB, `gtlb_*`); **checked**, through the
-  dispatcher slot; **computed**, the block's one indirect exit. Direct links are written only once every peer has passed
-  through its resident since the target's code was synchronized (`synced` against the block's `stamp`) and while no
-  breakpoint is armed; links are never undone before a flush. A dead block's guard stub forwards to its successor
-  (`cache::forward`). Plain links across pages are unsound in a shared store and are not made.
+- **The miss.** `miss_fast` (`crates/runtime/src/execution.rs`) serves a dispatcher miss from the gate's frame using the
+  per-slot `page_record` (`page_record::answer_or_walk`, walking in-place via `fetch_walk_and_record` on a record miss
+  when canonical/32-bit bounds allow): it finds a live block in the L2, fills the L1 and resumes (checking
+  `rip == s.stop_at`), with no bank and no host request; anything else (a protection fault, a stop, a step, a miss in
+  the L2) declines to `missed`, counted by reason. A guard-stub `svc::MISS` enters `guard_miss_fast`, which validates the
+  target record from `frame.x[1]` via `page_record::answer_or_walk`, refills the code TLB (`CTLB_LIST_ENTRIES = 16384`,
+  avoiding quadratic overflow scans via `CTLB_OVERFLOW_DIRTY`/`FULL`), checks `stop_at`, and resumes directly without
+  touching L2 or L1. System instructions use a small decode cache (two ways, 32 slots, dropped per 2 MiB region on
+  INVLPG and #PF) and `sys_fast`, which also runs far JMP/CALL/RET, while non-linking CPL-3 helpers
+  (`RDTSC`/`RDTSCP`/`CPUID`/`XGETBV`/`NOP_RUN` via `try_frame_sys`, with `page_record::answer_or_walk`) and zero-count
+  `REP` exits (`try_rep_exit_zero`, `RCX == 0`) resolve in-frame without raising `svc::LINK` moved traps.
+- **Link forms** (`cache::link`, `link_fast` sharing L1/L2 lookup through `SysFastOutcome`, decided by
+  `cache_s1::link_decide`; counted as `unified::FORMS`): **local**, a direct `b` when every page and frame the target
+  covers occurs in the source; **guarded**, a direct `b` into the target's guard stub, which checks the target's page,
+  frame and generation in the vCPU's code TLB (guard A, `ctlb_fill`, `guard_missed`; kernel one-page targets through the
+  global-page code TLB, `gtlb_*`); **checked**, through the dispatcher slot; **computed**, the block's one indirect exit.
+  Direct links are written by `link_fast` or pre-linked at placement (`prelink_placed`, honoring `peek_spec_ok` for
+  `x87_varied` blocks) only once every peer has passed through its resident since the target's code was synchronized
+  (`synced` against the block's `stamp`) and while no breakpoint is armed; links are never undone before a flush. A dead
+  block's guard stub forwards to its successor (`cache::forward`). Plain links across pages are unsound in a shared store
+  and are not made.
 - **Position-independent code** (`cache::share`, `Control::pic`, default user code): a template with no absolute
   dependence is rewritten once into a form that reads its page base at run time, and every address shares it.
 
@@ -125,8 +141,10 @@ that runs at one address is filed under it; one shared absolute template per fra
   one check per store.
 - **Page-crossing stores.** A store that may cross a page has a split check; the stub may probe (`FexcProbes`) and
   return to its store; the resident completes split stores from the site record.
-- **REP strings.** With `--bulk`, REP STOS and REP MOVSB/MOVSQ move the part inside the page(s) in bulk, each store a
-  site at an iteration boundary; a step runs one element.
+- **REP strings.** With `--bulk`, REP STOS (64-byte `Loop64` `dup v0.2d, xD` + two `stp q0, q0, [x11]` rounds ahead of a
+  16-byte `Loop16` tail in 64-bit mode, pinned in `admission/structure.rs:bulk_loop` and bounded in
+  `tools/fexc/replay.py:only_bulk_stos`) and REP MOVSB/MOVSQ move the part inside the page(s) in bulk, each store a site
+  at an iteration boundary; a step runs one element.
 - **Gathers and string compares.** AVX2 gathers run inside a `--bulk` 64-bit block, one load per element, and fall back
   to the resident's transaction (`execution/gather.rs`) at a fault or an unusual page; PCMPxSTRx runs inline (the
   `svc #STRING` form is the tests' oracle).
@@ -175,6 +193,8 @@ that runs at one address is filed under it; one shared absolute template per fra
 - `guest-mem` at 1 vCPU trails `main`: the kernel's guard stubs between global pages and three resident costs (U7).
 - Returns still go through the dispatcher (return prediction was removed, November 24, at the owner's request).
 - Load flakes in `shared-stop-d5`, `shared-flush-store` and `k1-place-global@3`, seen at the store's landing gate.
-- Performance fixes are frozen until the measurement method is agreed
-  ([perf-findings-2026-12.md](../restructure/perf-findings-2026-12.md)); parked designs (flag words, flush policy,
-  frame-keyed lookup, bigger units, compile-ahead, CR3 retention) are listed on the decisions page.
+- Active Direction-2 / web-performance work is tracked in
+  [web-perf-directions-2026-12.md](../work/web-perf-directions-2026-12.md), leaving three remaining high-leverage leads vs
+  user-space FEX: collapsing the translation pipeline (below-FEX Tier-0 / async compilation), trimming inline safety
+  checks and L1i code density, and cutting V8/sparse shadow paging overhead (such as 2 MiB descriptors); earlier parked
+  designs are listed on [the decisions page](decisions.md).

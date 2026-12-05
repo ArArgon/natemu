@@ -67,9 +67,10 @@ says and put the actionable rule in the page that governs the practice (this pag
 build, test and measure (this page, testing, benchmarks, the interpreter and sampler contracts), `work/` for open work,
 `roadmap.md` for direction, `retired.md` for pages that left the repository (recoverable with `git show <commit>:<path>`,
 the commit its line names). `design/` has one current-state page per subsystem, and `design/decisions.md` quotes owner
-rulings verbatim with their date and attribution. A page lives in one place; other pages link to it. Old research pages
-are retired, not kept: natemu's code is the evidence. Do not read history for retired pages unless a task names it or a
-reference leads there.
+rulings verbatim with their date and attribution. Any change that alters a subsystem's mechanism, invariants, layout, or
+settings updates its `design/` page in the same change (and updates [benchmarks](benchmarks.md) when a benchmark moves
+beyond noise). A page lives in one place; other pages link to it. Old research pages are retired, not kept: natemu's code
+is the evidence. Do not read history for retired pages unless a task names it or a reference leads there.
 
 ## What the migration of the tests taught about references
 
