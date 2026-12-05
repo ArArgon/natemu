@@ -14,17 +14,22 @@ const SECTOR: u64 = 512;
 /// The host block size: DISCARD and WRITE_ZEROES free whole blocks only.
 const HOLE: u64 = 4096;
 
-fn not_a_disk(path: &Path) -> String {
-    format!(
-        "disk {}: must be a nonempty regular file with sector-aligned capacity",
-        path.display()
-    )
+fn not_a_disk(path: &Path, aligned: bool) -> String {
+    if aligned {
+        format!(
+            "disk {}: must be a nonempty regular file with sector-aligned capacity",
+            path.display()
+        )
+    } else {
+        format!("disk {}: must be a nonempty regular file", path.display())
+    }
 }
 
-/// Open `path` for the checks and the format detection: the file, its first sector and its last. A writable image
-/// takes the exclusive lock, a read-only one a shared lock (see [`image`]). The capacity check is the format's (a
-/// qcow2 file's length need not be sector-aligned).
-pub(super) fn inspect(path: &Path, read_only: bool) -> Result<(File, Vec<u8>, Vec<u8>)> {
+fn inspect_with(
+    path: &Path,
+    read_only: bool,
+    allow_unaligned: bool,
+) -> Result<(File, Vec<u8>, Vec<u8>)> {
     let file = OpenOptions::new()
         .read(true)
         .write(!read_only)
@@ -32,16 +37,31 @@ pub(super) fn inspect(path: &Path, read_only: bool) -> Result<(File, Vec<u8>, Ve
         .map_err(|e| format!("disk {}: {e}", path.display()))?;
     let info = file.metadata().map_err(|e| e.to_string())?;
     let len = info.len();
-    if !info.is_file() || len < SECTOR || len > i64::MAX as u64 {
-        return Err(not_a_disk(path));
+    let min = if allow_unaligned { 1 } else { SECTOR };
+    if !info.is_file() || len < min || len > i64::MAX as u64 {
+        return Err(not_a_disk(path, !allow_unaligned));
     }
     lock(&file, path, read_only)?;
-    let (mut head, mut tail) = (vec![0; SECTOR as usize], vec![0; SECTOR as usize]);
+    let sample = len.min(SECTOR) as usize;
+    let (mut head, mut tail) = (vec![0; sample], vec![0; sample]);
     file.read_exact_at(&mut head, 0)
         .map_err(|e| format!("disk {}: {e}", path.display()))?;
-    file.read_exact_at(&mut tail, len - SECTOR)
+    file.read_exact_at(&mut tail, len - sample as u64)
         .map_err(|e| format!("disk {}: {e}", path.display()))?;
     Ok((file, head, tail))
+}
+
+/// Open `path` for the checks and the format detection: the file, its first sector and its last. A writable image
+/// takes the exclusive lock, a read-only one a shared lock (see [`image`]). The capacity check is the format's (a
+/// qcow2 file's length need not be sector-aligned).
+pub(super) fn inspect(path: &Path, read_only: bool) -> Result<(File, Vec<u8>, Vec<u8>)> {
+    inspect_with(path, read_only, false)
+}
+
+/// Like [`inspect`] for read-only CD-ROM media: allows arbitrary nonzero byte lengths, sampling `0..len` when shorter
+/// than one 512-byte sector.
+pub(super) fn inspect_cdrom(path: &Path) -> Result<(File, Vec<u8>, Vec<u8>)> {
+    inspect_with(path, true, true)
 }
 
 /// Advisory exclusion among cooperating launches; users must exclude other writers/truncators. A `shared` lock (a
@@ -88,11 +108,15 @@ fn unsupported(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::Unsupported || e.raw_os_error() == Some(45)
 }
 
-/// The raw image on a file [`inspect`] opened and locked.
-pub(super) fn image(file: File, path: &Path, read_only: bool) -> Result<Image> {
+fn image_with(
+    file: File,
+    path: &Path,
+    read_only: bool,
+    allow_unaligned: bool,
+) -> Result<Image> {
     let info = file.metadata().map_err(|e| e.to_string())?;
-    if info.len() % SECTOR != 0 {
-        return Err(not_a_disk(path));
+    if !allow_unaligned && info.len() % SECTOR != 0 {
+        return Err(not_a_disk(path, true));
     }
     let id = id(&info);
     Ok(Image {
@@ -103,6 +127,16 @@ pub(super) fn image(file: File, path: &Path, read_only: bool) -> Result<Image> {
         write_zeroes: !read_only,
         id,
     })
+}
+
+/// The raw image on a file [`inspect`] opened and locked.
+pub(super) fn image(file: File, path: &Path, read_only: bool) -> Result<Image> {
+    image_with(file, path, read_only, false)
+}
+
+/// The read-only raw CD-ROM image on a file [`inspect_cdrom`] opened and locked.
+pub(super) fn cdrom_image(file: File, path: &Path) -> Result<Image> {
+    image_with(file, path, true, true)
 }
 
 /// One positioned read or write per call (pread/pwrite: a short count is returned as is, EINTR

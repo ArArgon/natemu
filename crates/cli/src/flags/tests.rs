@@ -153,6 +153,8 @@ fn legacy(cli: &Cli) -> Fields {
             readonly: false,
             backing: None,
             snapshot: false,
+            bus: natemu::linux::DiskBus::Virtio,
+            media: natemu::linux::DiskMedia::Disk,
         })
         .collect();
     boot.net = cli.net;
@@ -602,7 +604,7 @@ fn set_edits_devices_but_cannot_create_them() {
         ],
     );
     let c = c.unwrap();
-    assert!(c.disks[0].readonly);
+    assert_eq!(c.disks[0].readonly, Some(true));
     assert_eq!(c.disks[0].path, PathBuf::from("other.raw"));
     assert_eq!(c.disks[0].backing, Some(PathBuf::from("rel/base.raw")));
     assert_eq!(c.nics[0].forward.len(), 2);
@@ -975,7 +977,7 @@ fn a_file_boot_is_the_same_boot_as_the_flags() {
     assert_eq!(ids, ["root", "b", "c"]);
     // Read-only reaches the launch description per disk, in any position.
     let mut ro = three.clone();
-    ro.disks[1].readonly = true;
+    ro.disks[1].readonly = Some(true);
     let flags: Vec<_> = to_boot(&ro, "RT".into(), vec![1], None)
         .unwrap()
         .disks
@@ -1004,7 +1006,7 @@ fn a_snapshot_disk_is_a_read_only_use_of_its_file() {
     };
     let run = |disks: &[String]| load_file(&format!("{MIN}{}", disks.concat()), &[]).1;
     let c = run(&[disk("one", &a, "snapshot = true\n")]).unwrap();
-    assert!(c.disks[0].snapshot && !c.disks[0].readonly);
+    assert!(c.disks[0].snapshot && !c.disks[0].effective_readonly());
     assert_eq!(
         load_file(
             &format!("{MIN}{}", disk("one", &a, "")),
@@ -1584,14 +1586,27 @@ fn uefi_boot_defaults_to_pci() {
     // A kernel boot's partial spec is as before: the others on mmio.
     assert_eq!(load_old(&["--virtio-transport", "disk=pci"]).unwrap().transports, Transports { disk: Pci, ..all(Mmio) });
     let e = err(uefi(&["--virtio-transport", "mmio", "--disk", "d.raw"]));
-    assert!(e.contains("a UEFI boot finds virtio devices on PCI only") && e.contains("the disk is on mmio"), "{e}");
+    assert!(e.contains("a UEFI boot finds virtio devices on PCI only") && e.contains("a virtio disk is on mmio"), "{e}");
     let e = err(uefi(&["--set", "machine.transport.rng=mmio", "--rng"]));
     assert!(e.contains("the rng is on mmio") && e.contains("machine.transport.rng"), "{e}");
     // With a file the default is PCI already, and the file's word stays.
     let eng = "[engine]\nfexc = \"f\"\n[boot.uefi]\nimage = \"i\"\n";
     assert_eq!(load_file(eng, &[]).1.unwrap().transports, all(Pci));
     let e = err(load_file(&format!("[machine]\ntransport = {{ disk = \"mmio\" }}\n{eng}[[disk]]\nid = \"d\"\npath = \"d.raw\"\n"), &[]).1);
-    assert!(e.contains("the disk is on mmio"), "{e}");
+    assert!(e.contains("a virtio disk is on mmio"), "{e}");
+    // A SATA disk or CD-ROM does not trigger the virtio-mmio disk error in a UEFI boot.
+    let c = uefi(&["--virtio-transport", "mmio", "--disk", "cd.iso", "--set", "disk.disk0.media=cdrom"]).unwrap();
+    let boot = to_boot(&c, "rt".into(), vec![], None).unwrap();
+    assert_eq!(
+        (boot.disks[0].bus, boot.disks[0].media, boot.disks[0].readonly),
+        (natemu::linux::DiskBus::Sata, natemu::linux::DiskMedia::Cdrom, true)
+    );
+    let c = uefi(&["--virtio-transport", "mmio", "--disk", "d.raw", "--set", "disk.disk0.bus=sata"]).unwrap();
+    let boot = to_boot(&c, "rt".into(), vec![], None).unwrap();
+    assert_eq!(
+        (boot.disks[0].bus, boot.disks[0].media, boot.disks[0].readonly),
+        (natemu::linux::DiskBus::Sata, natemu::linux::DiskMedia::Disk, false)
+    );
 }
 
 /// `machine.on_reset`: a guest reset starts the machine again in a UEFI boot and ends the run in a kernel boot or a

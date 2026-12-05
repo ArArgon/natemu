@@ -70,6 +70,16 @@ argv = ["tests/io/run_io_coverage.py", "--cases", "sharedintx", "--launch", "{la
 launch = { machine = { ram = "1G", vcpus = 2, transport = { disk = "mmio", nic = "mmio", rng = "mmio" } }, engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }, disk = [{ id = "disk0", path = "{out}/disk.raw" }] }
 needs = { cores = 4, perf = true }
 
+[suite.cases."io-coverage-sata"]
+argv = ["tests/io/run_io_coverage.py", "--cases", "sata", "--launch", "{launch}", "--natemu", "{natemu_stub}", "--out", "{out}"]
+launch = { machine = { ram = "1G", vcpus = 2, transport = { disk = "mmio", nic = "mmio", rng = "mmio" } }, engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }, disk = [{ id = "disk0", path = "{out}/disk.raw" }] }
+needs = { perf = true }
+
+[suite.cases."io-coverage-cdrom"]
+argv = ["tests/io/run_io_coverage.py", "--cases", "cdrom", "--launch", "{launch}", "--natemu", "{natemu_stub}", "--out", "{out}"]
+launch = { machine = { ram = "1G", vcpus = 2, transport = { disk = "mmio", nic = "mmio", rng = "mmio" } }, engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }, disk = [{ id = "disk0", path = "{out}/disk.raw" }] }
+needs = { perf = true }
+
 [suite.cases."net-linux"]
 argv = ["tests/io/run_net_linux.py", "run", "--offline", "--launch", "{launch}", "--natemu", "{natemu_stub}", "--out", "{out}"]
 launch = { machine = { ram = "1G", transport = { disk = "mmio", nic = "mmio", rng = "mmio" } }, engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }, nic = [{ id = "net0" }] }

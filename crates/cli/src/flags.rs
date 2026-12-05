@@ -96,7 +96,15 @@ pub fn apply_flags(cfg: &mut Config, cli: &Cli, seen: &mut BTreeSet<String>) -> 
             return Err(refuse("--disk", "disk", "path"));
         }
         let path = cli.disk.clone().unwrap();
-        cfg.disks.push(Disk { id: "disk0".into(), path, readonly: false, backing: None, snapshot: false });
+        cfg.disks.push(Disk {
+            id: "disk0".into(),
+            path,
+            readonly: None,
+            backing: None,
+            snapshot: false,
+            bus: None,
+            media: natemu::linux::DiskMedia::Disk,
+        });
     }
     // --net claims no key of its own; its options claim theirs.
     on("net_forward", &["nic.net0.forward"]);

@@ -6,7 +6,7 @@
 //! the working directory). The debug settings are [`natemu::debug::Settings`] (`[debug.<group>]` tables, `--set
 //! debug.<group>.<key>`, [`crate::debug`]). [`validate_settings`] checks what every launch needs, [`validate_boot`] what
 //! a boot needs, and [`to_boot`] turns the result into the library's [`Boot`].
-use natemu::linux::{Boot, ConsoleBackend, Transport, Transports};
+use natemu::linux::{Boot, ConsoleBackend, DiskBus, DiskMedia, Transport, Transports};
 use natemu::virtio::{ForwardProtocol, PortForward, SlirpOptions};
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -19,9 +19,25 @@ type Res<T> = Result<T, String>;
 pub struct Disk {
     pub id: String,
     pub path: PathBuf,
-    pub readonly: bool,
+    pub readonly: Option<bool>,
     pub backing: Option<PathBuf>,
     pub snapshot: bool,
+    pub bus: Option<DiskBus>,
+    pub media: DiskMedia,
+}
+
+impl Disk {
+    /// Effective controller bus: explicit `bus`, otherwise SATA for CD-ROMs and virtio for disks.
+    pub fn effective_bus(&self) -> DiskBus {
+        self.bus.unwrap_or(match self.media {
+            DiskMedia::Cdrom => DiskBus::Sata,
+            DiskMedia::Disk => DiskBus::Virtio,
+        })
+    }
+    /// Effective read-only mode: explicit `readonly`, otherwise true for CD-ROMs and false for disks.
+    pub fn effective_readonly(&self) -> bool {
+        self.readonly.unwrap_or(self.media == DiskMedia::Cdrom)
+    }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Nic {
@@ -338,6 +354,22 @@ fn display_device(v: &str) -> Res<bool> {
     }
 }
 
+fn disk_bus(v: &str) -> Res<DiskBus> {
+    match v {
+        "virtio" => Ok(DiskBus::Virtio),
+        "sata" => Ok(DiskBus::Sata),
+        _ => Err(format!("unknown bus {v:?}; expected virtio or sata")),
+    }
+}
+
+fn disk_media(v: &str) -> Res<DiskMedia> {
+    match v {
+        "disk" => Ok(DiskMedia::Disk),
+        "cdrom" => Ok(DiskMedia::Cdrom),
+        _ => Err(format!("unknown media {v:?}; expected disk or cdrom")),
+    }
+}
+
 // ---- the file ------------------------------------------------------------------------------------------------------
 
 #[derive(Deserialize, Default)]
@@ -432,6 +464,8 @@ struct FDisk {
     readonly: Option<bool>,
     backing: Option<PathBuf>,
     snapshot: Option<bool>,
+    bus: Option<String>,
+    media: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -655,13 +689,28 @@ fn apply_file(cfg: &mut Config, f: FileConfig, base: &Path) -> Res<()> {
             }
         }
     }
-    for d in f.disk {
+    for (i, d) in f.disk.into_iter().enumerate() {
+        let bus = d
+            .bus
+            .as_deref()
+            .map(disk_bus)
+            .transpose()
+            .map_err(|e| format!("{who}: disk[{i}].bus: {e}"))?;
+        let media = d
+            .media
+            .as_deref()
+            .map(disk_media)
+            .transpose()
+            .map_err(|e| format!("{who}: disk[{i}].media: {e}"))?
+            .unwrap_or_default();
         cfg.disks.push(Disk {
             id: d.id,
             path: rel(base, &d.path),
-            readonly: d.readonly.unwrap_or(false),
+            readonly: d.readonly,
             backing: d.backing.map(|p| rel(base, &p)),
             snapshot: d.snapshot.unwrap_or(false),
+            bus,
+            media,
         });
     }
     for (i, n) in f.nic.into_iter().enumerate() {
@@ -747,7 +796,7 @@ pub const KEYS: [&str; 36] = [
     "display.width",
     "display.height",
 ];
-const DEVICE_KEYS: &str = "disk.ID.{path,readonly,backing,snapshot}, nic.ID.{forward,host_loopback}";
+const DEVICE_KEYS: &str = "disk.ID.{path,readonly,backing,snapshot,bus,media}, nic.ID.{forward,host_loopback}";
 
 /// One `--set key=value`: the key's parser; string keys stay strings. `seen` holds the keys already set on this command
 /// line (by a flag or another `--set`): setting one twice is an error.
@@ -766,10 +815,12 @@ pub fn set(cfg: &mut Config, arg: &str, seen: &mut BTreeSet<String>) -> Res<()> 
             let d = cfg.disks.iter_mut().find(|d| d.id == *id).ok_or_else(missing)?;
             match *field {
                 "path" => d.path = path(),
-                "readonly" => d.readonly = boolish(text).map_err(err)?,
+                "readonly" => d.readonly = Some(boolish(text).map_err(err)?),
                 "backing" => d.backing = Some(path()),
                 "snapshot" => d.snapshot = boolish(text).map_err(err)?,
-                _ => return Err(err("unknown key; expected one of path, readonly, backing, snapshot".into())),
+                "bus" => d.bus = Some(disk_bus(text).map_err(err)?),
+                "media" => d.media = disk_media(text).map_err(err)?,
+                _ => return Err(err("unknown key; expected one of path, readonly, backing, snapshot, bus, media".into())),
             }
         } else {
             let n = cfg.nics.iter_mut().find(|n| n.id == *id).ok_or_else(missing)?;
@@ -919,6 +970,28 @@ pub fn validate_settings(cfg: &Config) -> Res<()> {
     if cfg.rngs.len() > 1 {
         return Err(format!("{who}: at most one [[rng]] is supported in M1; found {}", cfg.rngs.len()));
     }
+    for d in &cfg.disks {
+        if d.media == DiskMedia::Cdrom {
+            if d.effective_bus() != DiskBus::Sata {
+                return Err(format!("{who}: disk {:?}: cdrom media requires bus = \"sata\"", d.id));
+            }
+            if d.readonly == Some(false) {
+                return Err(format!("{who}: disk {:?}: cdrom media is always read-only", d.id));
+            }
+            if d.backing.is_some() || d.snapshot {
+                return Err(format!(
+                    "{who}: disk {:?}: cdrom media supports neither backing nor snapshot",
+                    d.id
+                ));
+            }
+        }
+    }
+    let sata_count = cfg.disks.iter().filter(|d| d.effective_bus() == DiskBus::Sata).count();
+    if sata_count > 32 {
+        return Err(format!(
+            "{who}: at most 32 SATA disks/CD-ROMs are supported on AHCI; found {sata_count}"
+        ));
+    }
     // The same file twice: by device and inode, or for a missing file (an overlay not created yet) by its canonical
     // folder and name. Two read-only uses of an existing file share the shared lock, as do overlays on one base and a
     // base that is also a read-only disk; a writable use and any other use would collide on the exclusive lock, or let
@@ -936,7 +1009,7 @@ pub fn validate_settings(cfg: &Config) -> Res<()> {
                     ));
                 }
                 (Some(x), Some(y)) if x == y => {
-                    if (a.readonly || a.snapshot) && (b.readonly || b.snapshot) {
+                    if (a.effective_readonly() || a.snapshot) && (b.effective_readonly() || b.snapshot) {
                         continue; // two read-only uses of one image share the lock (a snapshot only reads its file)
                     }
                     return Err(format!(
@@ -953,8 +1026,10 @@ pub fn validate_settings(cfg: &Config) -> Res<()> {
         if key(base).is_some() && key(base) == key(&a.path) {
             return Err(format!("{who}: disk {:?} is its own backing file", a.id));
         }
-        if let Some(b) =
-            cfg.disks.iter().find(|b| !b.readonly && !b.snapshot && key(base).is_some() && key(base) == key(&b.path))
+        if let Some(b) = cfg
+            .disks
+            .iter()
+            .find(|b| !b.effective_readonly() && !b.snapshot && key(base).is_some() && key(base) == key(&b.path))
         {
             return Err(format!(
                 "{who}: the backing file of disk {:?} is disk {:?}, which is writable; a base must not change under its overlay",
@@ -1017,14 +1092,14 @@ pub fn validate_boot(cfg: &Config) -> Res<()> {
         use natemu::linux::Transport::Mmio;
         let t = cfg.transports;
         for (what, key, on_mmio) in [
-            ("disk", "disk", !cfg.disks.is_empty() && t.disk == Mmio),
-            ("nic", "nic", !cfg.nics.is_empty() && t.net == Mmio),
-            ("rng", "rng", !cfg.rngs.is_empty() && t.rng == Mmio),
-            ("console", "console", !cfg.consoles.is_empty() && t.console == Mmio),
+            ("a virtio disk", "disk", cfg.disks.iter().any(|d| d.effective_bus() == DiskBus::Virtio) && t.disk == Mmio),
+            ("the nic", "nic", !cfg.nics.is_empty() && t.net == Mmio),
+            ("the rng", "rng", !cfg.rngs.is_empty() && t.rng == Mmio),
+            ("the console", "console", !cfg.consoles.is_empty() && t.console == Mmio),
         ] {
             if on_mmio {
                 return Err(format!(
-                    "{who}: a {boot} boot finds virtio devices on PCI only (OVMF does not look for virtio-mmio devices), and the {what} is on mmio: set machine.transport = \"pci\" (or machine.transport.{key})"
+                    "{who}: a {boot} boot finds virtio devices on PCI only (OVMF does not look for virtio-mmio devices), and {what} is on mmio: set machine.transport = \"pci\" (or machine.transport.{key})"
                 ));
             }
         }
@@ -1075,9 +1150,11 @@ pub fn to_boot(cfg: &Config, runtime: PathBuf, kernel: Vec<u8>, initrd: Option<V
             id: d.id.clone(),
             path: d.path.clone(),
             transport: cfg.transports.disk,
-            readonly: d.readonly,
+            readonly: d.effective_readonly(),
             backing: d.backing.clone(),
             snapshot: d.snapshot,
+            bus: d.effective_bus(),
+            media: d.media,
         })
         .collect();
     boot.net = !cfg.nics.is_empty();

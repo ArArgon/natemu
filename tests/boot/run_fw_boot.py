@@ -83,12 +83,19 @@ def plain(raw: bytes) -> str:
     return ANSI.sub('', raw.decode(errors='replace').replace('\r', ''))
 
 
-GUEST_SCRIPT = ('echo FWCHK vendor=$(cat /sys/class/dmi/id/sys_vendor); echo FWCHK bios=$(cat /sys/class/dmi/id/bios_vendor); '
-                'echo FWCHK tables=$(ls /sys/firmware/acpi/tables | tr "\\n" ","); echo FWCHK nproc=$(nproc); '
-                'echo FWCHK disk=$(test -b /dev/vda && echo up || echo missing); echo FWCHK acpi=$(dmesg | grep -c "ACPI: RSDP"); '
-                'echo FWCHK root=$(findmnt -n -o SOURCE /); '
-                'echo FWCHK gas=$(for o in 151 175 211; do od -An -tu1 -j$o -N1 /sys/firmware/acpi/tables/FACP; done | tr -s " \\n" ","); '
-                'echo FWCHK-END-$((40+2))')
+def guest_script(dev: str = 'vda') -> str:
+    """Shell snippet that prints guest system, ACPI, CPU, block-device, and rootfs facts."""
+    return (
+        'echo FWCHK vendor=$(cat /sys/class/dmi/id/sys_vendor); echo FWCHK bios=$(cat /sys/class/dmi/id/bios_vendor); '
+        'echo FWCHK tables=$(ls /sys/firmware/acpi/tables | tr "\\n" ","); echo FWCHK nproc=$(nproc); '
+        f'echo FWCHK disk=$(test -b /dev/{dev} && echo up || echo missing); echo FWCHK acpi=$(dmesg | grep -c "ACPI: RSDP"); '
+        'echo FWCHK root=$(findmnt -n -o SOURCE /); '
+        'echo FWCHK gas=$(for o in 151 175 211; do od -An -tu1 -j$o -N1 /sys/firmware/acpi/tables/FACP; done | tr -s " \\n" ","); '
+        'echo FWCHK-END-$((40+2))'
+    )
+
+
+GUEST_SCRIPT = guest_script()
 # The Access Size bytes of the FADT's X_PM1a_EVT_BLK, X_PM1a_CNT_BLK and X_PM_TMR_BLK (offsets 148, 172 and 208, each GAS's byte
 # 3; ACPI 6.5 5.2.3.2: 2 word, 3 dword) as Linux exposes the table, by backend: natemu's firmware-boot FADT (crates/host
 # boot/acpi.rs `fadt`), whose undefined (0) access sizes Windows' HAL refused with bugcheck 0x5C. QEMU's `pc` machine builds a
@@ -104,19 +111,19 @@ def guest_fields(text: str) -> dict:
     return {m[1]: m[2].strip() for m in re.finditer(r'^FWCHK (\w+)=([^$\n]*)$', text, re.M)}
 
 
-def judge_guest(f: dict, vendor: str, vcpus: int, gas: str = None) -> list:
+def judge_guest(f: dict, vendor: str, vcpus: int, gas: str = None, expect_dev: str = 'vda') -> list:
     """U9: natemu's (or QEMU's) tables reached Linux through the firmware: the SMBIOS system vendor is the machine's (the BIOS
     vendor is OVMF's own, EDK II, whatever the machine), the ACPI tables FACP, APIC and DSDT are exposed, every CPU is online, the
-    virtio disk is up; with `gas`, the FADT's three access sizes are those (FADT_GAS)."""
+    `/dev/<expect_dev>` disk is up; with `gas`, the FADT's three access sizes are those (FADT_GAS)."""
     d = []
     if not f: return ['the guest checks printed nothing (no root shell?)']
     if f.get('vendor') != vendor: d.append(f"sys_vendor {f.get('vendor')!r}, want {vendor!r}")
     have = set(filter(None, f.get('tables', '').split(',')))
     if missing := {'FACP', 'APIC', 'DSDT'} - have: d.append(f'/sys/firmware/acpi/tables lacks {sorted(missing)} (has {sorted(have)})')
     if f.get('nproc') != str(vcpus): d.append(f"nproc {f.get('nproc')!r}, want {vcpus}")
-    if f.get('disk') != 'up': d.append('/dev/vda is not a block device')
+    if f.get('disk') != 'up': d.append(f'/dev/{expect_dev} is not a block device')
     if not f.get('acpi', '0').isdigit() or int(f['acpi']) < 1: d.append('the kernel log has no ACPI RSDP line')
-    if not f.get('root', '').startswith('/dev/vda'): d.append(f"the root file system is {f.get('root')!r}, want a partition of /dev/vda")
+    if not f.get('root', '').startswith(f'/dev/{expect_dev}'): d.append(f"the root file system is {f.get('root')!r}, want a partition of /dev/{expect_dev}")
     if gas is not None and f.get('gas') != gas: d.append(f"FADT access sizes {f.get('gas')!r}, want {gas!r} (X_PM1a_EVT, X_PM1a_CNT, X_PM_TMR)")
     return d
 
@@ -153,17 +160,24 @@ def judge(image: str, text: str, login: str = LOGIN_RE, mode: str = 'login') -> 
 # - /etc/machine-id holds an id instead of the image's "uninitialized": systemd sees no first boot, so it neither applies
 #   every unit's preset (which fails anyway on the root still mounted read-only, after seconds of work) nor makes an id.
 CHECK_UNIT = 'natemu-fwcheck.service'
-CHECK_FILES = {
-    '/boot/grub/custom.cfg': 'set timeout=0\n',
-    '/etc/machine-id': '6e6174656d752d66772d636865636b73\n',
-    '/etc/natemu-fwcheck.sh': f'#!/bin/sh\n{{ {GUEST_SCRIPT}; }} > /run/natemu-fwcheck.out 2>&1\ncat /run/natemu-fwcheck.out > /dev/ttyS0\n',
-    f'/etc/systemd/system/{CHECK_UNIT}': ('[Unit]\nDescription=natemu firmware-boot guest checks\nDefaultDependencies=no\n'
-                                          'SuccessAction=poweroff-force\nFailureAction=poweroff-force\n\n'
-                                          '[Service]\nType=oneshot\nExecStart=/bin/sh /etc/natemu-fwcheck.sh\n'
-                                          'StandardOutput=null\nStandardError=null\n'),
-    '/etc/systemd/system/default.target': (f'[Unit]\nDescription=natemu firmware-boot checks only\nRequires={CHECK_UNIT}\n'
-                                           f'After={CHECK_UNIT}\nAllowIsolate=yes\n'),
-}
+
+
+def check_files(dev: str = 'vda') -> dict:
+    """Files written into a clone for `--mode checks`, parameterized by expected block device prefix."""
+    return {
+        '/boot/grub/custom.cfg': 'set timeout=0\n',
+        '/etc/machine-id': '6e6174656d752d66772d636865636b73\n',
+        '/etc/natemu-fwcheck.sh': f'#!/bin/sh\n{{ {guest_script(dev)}; }} > /run/natemu-fwcheck.out 2>&1\ncat /run/natemu-fwcheck.out > /dev/ttyS0\n',
+        f'/etc/systemd/system/{CHECK_UNIT}': ('[Unit]\nDescription=natemu firmware-boot guest checks\nDefaultDependencies=no\n'
+                                              'SuccessAction=poweroff-force\nFailureAction=poweroff-force\n\n'
+                                              '[Service]\nType=oneshot\nExecStart=/bin/sh /etc/natemu-fwcheck.sh\n'
+                                              'StandardOutput=null\nStandardError=null\n'),
+        '/etc/systemd/system/default.target': (f'[Unit]\nDescription=natemu firmware-boot checks only\nRequires={CHECK_UNIT}\n'
+                                               f'After={CHECK_UNIT}\nAllowIsolate=yes\n'),
+    }
+
+
+CHECK_FILES = check_files()
 
 
 def seed_files(disk: pathlib.Path, work: pathlib.Path, files: dict) -> None:
@@ -184,10 +198,10 @@ def seed_files(disk: pathlib.Path, work: pathlib.Path, files: dict) -> None:
             raise SystemExit(f'debugfs could not write {path} into {disk}: {r.stderr[-300:]} {r.stdout[-300:]}')
 
 
-def seed_checks(disk: pathlib.Path, work: pathlib.Path, vars: bool = False) -> None:
+def seed_checks(disk: pathlib.Path, work: pathlib.Path, vars: bool = False, expect_dev: str = 'vda') -> None:
     """CHECK_FILES into the clone; with `vars`, the unit's script is VARS_SCRIPT and the entry and BootNext it writes are
     there beside it (--vars)."""
-    files = dict(CHECK_FILES)
+    files = check_files(expect_dev)
     if vars:
         option = vars_load_option(disk)
         files['/etc/natemu-fwcheck.sh'] = VARS_SCRIPT
@@ -313,13 +327,13 @@ def vars_run(args, ovmf: pathlib.Path, disk: pathlib.Path, work: pathlib.Path) -
     return diffs
 
 
-def cloud_clone(disk: pathlib.Path, work: pathlib.Path, checks: bool, vars: bool = False) -> None:
+def cloud_clone(disk: pathlib.Path, work: pathlib.Path, checks: bool, vars: bool = False, expect_dev: str = 'vda') -> None:
     """A clone of the Debian cloud image at `disk` with the first boot's answers and, in the checks mode, CHECK_FILES."""
     from testkit.cache import clone
     clone(pathlib.Path(os.environ['NATEMU_INPUT_DEBIAN_CLOUD']) / 'disk.raw', disk)
     disk.chmod(0o644)
     fwboot.seed_first_boot(disk, work)      # systemd-firstboot's four answers into /etc/credstore, untimed: else no login prompt
-    if checks: seed_checks(disk, work, vars)
+    if checks: seed_checks(disk, work, vars, expect_dev)
 
 
 def checks_unit_run(s: 'Session', end: float) -> None:
@@ -403,13 +417,13 @@ class Session:
         return self.p.returncode
 
 
-def guest_checks(s: Session) -> None:
-    """Log in as root (the password is the credential fwboot.seed_first_boot wrote) and run GUEST_SCRIPT."""
+def guest_checks(s: Session, expect_dev: str = 'vda') -> None:
+    """Log in as root (the password is the credential fwboot.seed_first_boot wrote) and run guest_script(expect_dev)."""
     s.send('root\r', 0, key=0)              # each send is followed by a wait for its answer: no pause of its own
     if not s.expect(r'Password: ', 60): s.mark('no Password: prompt'); return
     s.send(fwboot.CREDENTIALS['passwd.plaintext-password.root'] + '\r', 0, key=0)
     if not s.expect(r'[#$] $', 120): s.mark('no shell prompt'); return
-    s.send(GUEST_SCRIPT + '\r', 0, key=0)
+    s.send(guest_script(expect_dev) + '\r', 0, key=0)
     s.expect(r'FWCHK-END-42', 120)
     s.mark('guest checks done')
 
@@ -424,11 +438,17 @@ def qemu_cmd(args, ovmf: pathlib.Path, disk: pathlib.Path, readonly: bool) -> li
 
 
 def natemu_cmd(args, ovmf: pathlib.Path, disk: pathlib.Path, readonly: bool, work: pathlib.Path, nvram: pathlib.Path = None) -> NatemuCmd:
-    """natemu's firmware boot: the case's launch (the machine, COM1 on the terminal, the engine) with the firmware, the disk as
-    virtio-PCI, the vCPUs and, with `nvram`, the VM's variables file."""
+    """natemu's firmware boot: the case's launch (the machine, COM1 on the terminal, the engine) with the firmware, the disk
+    (virtio-PCI or SATA), the vCPUs and, with `nvram`, the VM's variables file."""
     lf = LaunchFile(copy.deepcopy(args.launch_table)).set('boot.uefi.image', str(ovmf)).set('machine.vcpus', args.vcpus)
     if nvram: lf.set('boot.uefi.nvram', str(nvram))
-    lf.table['disk'] = [{'id': 'root', 'path': str(disk), **({'readonly': True} if readonly else {})}]
+    entry = {'id': 'root', 'path': str(disk)}
+    if args.disk_bus != 'virtio' or args.disk_media != 'disk':
+        entry['bus'] = args.disk_bus
+        entry['media'] = args.disk_media
+    if readonly and args.disk_media == 'disk':
+        entry['readonly'] = True
+    lf.table['disk'] = [entry]
     return NatemuCmd(args.stub, lf)
 
 
@@ -581,6 +601,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--image', choices=('cloud', 'installer', 'fedora'), required=True)
     ap.add_argument('--backend', choices=('qemu', 'natemu'), required=True)
+    ap.add_argument('--disk-bus', choices=('virtio', 'sata'), default='virtio')
+    ap.add_argument('--disk-media', choices=('disk', 'cdrom'), default='disk')
     ap.add_argument('--vcpus', type=int, default=1)
     ap.add_argument('--stub'); ap.add_argument('--launch', type=pathlib.Path)
     ap.add_argument('--mode', choices=('checks', 'login'),
@@ -605,18 +627,24 @@ def main():
     if args.reboot and args.mode == 'checks': raise SystemExit('--reboot logs in on both boots: --mode login')
     args.mode = args.mode or ('login' if args.reboot else 'checks')
     if args.backend == 'natemu' and not (args.launch and args.stub): raise SystemExit('--backend natemu needs --launch and --stub')
+    readonly = args.image != 'cloud'
+    if args.disk_media == 'cdrom':
+        if args.disk_bus != 'sata': raise SystemExit('--disk-media cdrom requires --disk-bus sata')
+        if not readonly: raise SystemExit('--disk-media cdrom requires a read-only image (installer or fedora)')
+    if args.backend == 'qemu' and (args.disk_bus != 'virtio' or args.disk_media != 'disk'):
+        raise SystemExit('--disk-bus sata and --disk-media cdrom are only supported with --backend natemu')
+    expect_dev = 'sda' if args.disk_bus == 'sata' else 'vda'
     work = args.out; work.mkdir(parents=True, exist_ok=True)
     # the case's launch, read once: each natemu start writes its own WORK/launch.toml over the framework's file
     args.launch_table = LaunchFile.load(args.launch).table if args.launch else None
     ovmf = pathlib.Path(os.environ['NATEMU_INPUT_OVMF_24MHZ' if args.backend == 'natemu' else 'NATEMU_INPUT_OVMF']) / 'OVMF.fd'
     if args.image == 'cloud':
         disk = work / 'disk.raw'
-        cloud_clone(disk, work, args.mode == 'checks', args.vars)
+        cloud_clone(disk, work, args.mode == 'checks', args.vars, expect_dev)
     elif args.image == 'fedora':
         disk = pathlib.Path(os.environ['NATEMU_INPUT_FEDORA_SERVER']) / 'server-dvd.iso'
     else:
         disk = pathlib.Path(os.environ['NATEMU_INPUT_DEBIAN_NETINST']) / 'netinst.iso'
-    readonly = args.image != 'cloud'
     if args.vars:
         try: diffs = vars_run(args, ovmf, disk, work)
         finally:      # the clone and the variables files are the run's temporaries (owner): kept only when outputs are
@@ -640,7 +668,7 @@ def main():
                     got = s.expect(f'(?:{args.login_marker})|{PANIC_RE}', max(1, end - time.time()))
                     got = got and not re.search(PANIC_RE, s.text())
                     s.mark('login wait ended' + ('' if got else ' (no login prompt, or a kernel panic)'))
-                    if got: guest_checks(s)
+                    if got: guest_checks(s, expect_dev)
                     if got and args.reboot: reboot_and_check(s, args, end)
         elif args.image == 'fedora':
             drive_fedora(s, args, end)
@@ -659,7 +687,7 @@ def main():
     if args.image == 'cloud':
         f = guest_fields(text); (work / 'guest.json').write_text(json.dumps(f, indent=1) + '\n'); print('guest:', f, flush=True)
         if not any(w in ''.join(diffs) for w in ('login prompt', 'result line')):
-            diffs += judge_guest(f, args.expect_vendor or VENDOR[args.backend], args.vcpus, FADT_GAS.get(args.backend))
+            diffs += judge_guest(f, args.expect_vendor or VENDOR[args.backend], args.vcpus, FADT_GAS.get(args.backend), expect_dev)
         if args.reboot: diffs += judge_reboot(text, f, rc, s.killed, (work / 'stderr.log').read_text(errors='replace'))
         if args.mode == 'checks' and args.backend == 'natemu' and re.search(RESULT_RE, text):
             diffs += judge_power_off(rc, s.killed, (work / 'stderr.log').read_text(errors='replace'))
@@ -675,7 +703,8 @@ def main():
         tail = '\n'.join(l for l in text.splitlines() if l.strip())[-6000:]
         (work / 'media.txt').write_text(f'media-found-words: {sorted(set(found))}\nmedia-missing-words: {sorted(set(missing))}\n--- COM1 tail\n{tail}\n')
         print(f'installer media: found-words {sorted(set(found))} missing-words {sorted(set(missing))}', flush=True)
-    name = f'fw-{ {"cloud": "debian", "installer": "installer", "fedora": "installer-fedora"}[args.image] }{"-reboot" if args.reboot else ""}-{args.backend}' + (f'-{args.vcpus}' if args.image == 'cloud' else '')
+    media_tag = '-cdrom' if args.disk_media == 'cdrom' else ('-sata' if args.disk_bus == 'sata' else '')
+    name = f'fw-{ {"cloud": "debian", "installer": "installer", "fedora": "installer-fedora"}[args.image] }{media_tag}{"-reboot" if args.reboot else ""}-{args.backend}' + (f'-{args.vcpus}' if args.image == 'cloud' else '')
     print(f"{name}: {'pass' if not diffs else 'FAIL ' + '; '.join(diffs)}", flush=True)
     tkr.from_entries([{'name': name, 'outcome': 'fail' if diffs else 'match', 'diffs': diffs}]).write(work / 'results.json')
     return 1 if diffs else 0

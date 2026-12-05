@@ -86,6 +86,30 @@ the concurrency contract).
   or a Unix socket (one client; the model buffers at most `TX_BUFFER` bytes, then `Busy`). COM1 is a 16550A (`uart.rs`) with
   a bounded transmit staging and receive feeding that keeps a halted guest alive.
 
+## AHCI (`ahci/`)
+
+When any `[[disk]]` selects `bus = "sata"` (or `media = "cdrom"`, which defaults to SATA), natemu attaches one Intel
+ICH9-style AHCI 1.3.1 PCI function (`8086:2922`, rev 2, class `01:06:01`) after the virtio consoles (`linux.rs`), with
+one port per SATA device (`CAP.NP = ports - 1`, up to 32 ports).
+
+- **Registers & interrupts.** Single 8 KiB BAR5 (`Mem32`, aligned 1/2/4/8-byte reads, 4/8-byte writes) and an 8-byte PCI
+  Power Management capability. `CAP` advertises 64-bit addressing (`S64A`), AHCI-only (`SAM`, `GHC.AE` RO=1), Command List
+  Override (`SCLO`), 32 command slots (`NCS = 31`), Gen3 speed, no staggered spin-up (`SSS = 0`), and no NCQ (`SNCQ = 0`).
+  Interrupts use shared INTx (`Irqs::wired`), gated on `GHC.IE`, `(PxIS & PxIE) != 0`, and `COMMAND.INTX_DISABLE`
+  (`Status.INTERRUPT_STATUS` stays set independent of `INTX_DISABLE`); an `Irqs::busy` guard stays held while command
+  slots, worker calls, reset drains, or initial D2H FIS deliveries are pending.
+- **DMA & worker pool.** Command-header/table reads, PRDT payload transfers, Received FIS writes (`PxFB`), and `PRDBC`
+  updates run through `Backing::copy_guest_windowless` gated on PCI `COMMAND.BME` and a cancelable `CopyPermit`, chunked
+  to `MAX_BYTES`/`MAX_SPANS` with a 1-byte `Transfer::Read` publication on intermediate read chunks and `(Received FIS,
+  PRDBC)` in `publication` on completion. Blocking `DiskBackend` calls run on a 4-thread worker pool with the 120 s
+  call-limit watchdog and per-port sticky sync errors; `PxCMD.ST` 1→0 and `GHC.HR` drain asynchronously, and
+  `Function::quiesce()` triggers async drain + `F_FULLFSYNC` on writable ports.
+- **ATA disk (`ahci/ata.rs`).** Signature `0x00000101`, 512 B sectors on `disk::Image`: `IDENTIFY DEVICE`, LBA28/LBA48 DMA
+  and PIO R/W, `FLUSH CACHE [EXT]`, `DATA SET MANAGEMENT` (TRIM → 4 KiB-aligned `discard`), power/diagnostic commands.
+- **ATAPI CD-ROM (`ahci/atapi.rs`).** Signature `0xEB140101`, 2048 B logical blocks over read-only images (including
+  non-512 B-aligned raw ISOs via `disk::open_cdrom`): `IDENTIFY PACKET DEVICE`, `DEVICE RESET`, DMA and PIO `PACKET`,
+  and standard read-only SCSI MMC CDBs with per-port sense state (`CHECK CONDITION` / `REQUEST SENSE`).
+
 ## Display (`display/`)
 
 A Bochs display PCI function (QEMU's `bochs-display`, vendor 1234H device 1111H; Linux's `bochs` DRM driver runs it).
@@ -126,6 +150,6 @@ answer is bounded separately so it never delays that notification. `stopped` is 
   can still run translations of the old bytes. Needs two concurrent writers to one page with live translations and the
   guest executing device-written bytes within microseconds. Proposed fix: a sequence word odd between clear and post,
   rechecked before publishing; it changes the resident's write protocol, so it needs the gate.
-- virtio-gpu, SATA, NVMe and IDE are not built (multi-BAR PCI exists for them).
+- virtio-gpu, NVMe and IDE are not built (multi-BAR PCI exists for them).
 - IPv6 and a separate contained network process are not built.
 - qcow2 compression is not supported.

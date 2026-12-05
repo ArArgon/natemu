@@ -144,6 +144,9 @@ EXTRA = {'reboot-kbd': ' reboot=k', 'reboot-triple': ' reboot=t'}
 POWEROFF = ('natemu: Power(1)', 0)
 STOP = {'reboot-acpi': ('natemu: Power(2)', 2), 'reboot-kbd': ('natemu: Power(2)', 2),
         'reboot-triple': ('natemu: Resident { stop: 16, status: 1, detail: 16 }', 2)}
+# Modules needed beyond bootstrap's virtio/ext4 set (readonly needs isofs; sata/cdrom need ahci, sd_mod, sr_mod).
+EXTRA_MODULES = ('isofs', 'ahci', 'sd_mod', 'sr_mod')
+BACKEND_PREFIXES = ('virtio-block: ', 'ahci: ')
 # natemu's stderr line for each failed host call (block.rs), by write launch; none anywhere else.
 BACKEND_ERRORS = {'host-full': 'virtio-block: No space left on device (os error 28)', 'host-limit': 'virtio-block: File too large (os error 27)'}
 # host-full when the host's fsync failed too: the sticky refusal (logged once) and the stop of the final sync it refuses.
@@ -164,26 +167,32 @@ fail() { echo "COV-FAIL $*"; dmesg | tail -n 60; drain_console; poweroff -f; whi
 mount -t proc proc /proc && mount -t sysfs sysfs /sys && mount -t devtmpfs devtmpfs /dev || poweroff -f
 exec </dev/console >/dev/console 2>&1
 mount -t tmpfs tmpfs /tmp || fail tmpfs
-case= phase=
-for item in $(cat /proc/cmdline); do case "$item" in cov_case=*) case=${item#*=};; cov_phase=*) phase=${item#*=};; esac; done
+case= phase= dev=vda
+for item in $(cat /proc/cmdline); do case "$item" in cov_case=*) case=${item#*=};; cov_phase=*) phase=${item#*=};; cov_dev=*) dev=${item#*=};; esac; done
 echo "COV-BEGIN case=$case phase=$phase cpus=$(nproc) kernel=$(uname -r)"
-for module in virtio_mmio virtio_blk crc32c_generic ext4; do modprobe "$module" || fail "module-$module"; done
+for module in crc32c_generic ext4; do modprobe "$module" || fail "module-$module"; done
+case "$case" in
+  sata|sata-overlay) for module in ahci sd_mod; do modprobe "$module" || fail "module-$module"; done;;
+  cdrom) for module in virtio_mmio virtio_blk ahci sr_mod isofs; do modprobe "$module" || fail "module-$module"; done;;
+  *) for module in virtio_mmio virtio_blk; do modprobe "$module" || fail "module-$module"; done;;
+esac
 wait_dev() { n=0; while test ! -b "$1" && test $n -lt 100; do sleep 0.1; n=$((n+1)); done; test -b "$1" || fail "no-$1"; }
 sha() { s=$(sha256sum "$1") || fail "hash-$1"; echo "${s%% *}"; }
-# The hash of COUNT BLOCK-byte blocks of /dev/vda from SKIP (O_DIRECT reads: the device, not the page cache).
-rsha() { s=$(dd if=/dev/vda bs=$1 skip=$2 count=$3 iflag=direct 2>/dev/null | sha256sum) || fail read; echo "${s%% *}"; }
-wait_dev /dev/vda
+# The hash of COUNT BLOCK-byte blocks of /dev/$dev from SKIP (O_DIRECT reads: the device, not the page cache).
+rsha() { s=$(dd if=/dev/$dev bs=$1 skip=$2 count=$3 iflag=direct 2>/dev/null | sha256sum) || fail read; echo "${s%% *}"; }
+wait_dev /dev/$dev
 parts() {
   p=1
   while test $p -le $1; do
-    wait_dev /dev/vda$p
-    name=$(grep '^PARTNAME=' /sys/block/vda/vda$p/uevent); name=${name#PARTNAME=}
-    echo "COV-PART n=$p start=$(cat /sys/block/vda/vda$p/start) size=$(cat /sys/block/vda/vda$p/size) name=${name:-none}"
+    wait_dev /dev/$dev$p
+    name=$(grep '^PARTNAME=' /sys/block/$dev/$dev$p/uevent); name=${name#PARTNAME=}
+    echo "COV-PART n=$p start=$(cat /sys/block/$dev/$dev$p/start) size=$(cat /sys/block/$dev/$dev$p/size) name=${name:-none}"
     p=$((p+1))
   done
-  test ! -e /sys/block/vda/vda$p || fail extra-partition
+  test ! -e /sys/block/$dev/$dev$p || fail extra-partition
 }
-ioerrs() { dmesg | grep -c 'I/O error, dev vda'; }
+ioerrs() { dmesg | grep -c "I/O error, dev $dev"; }
+ataerrs() { dmesg | grep -iE 'ata[0-9]|ahci' | grep -ciE 'error|failed|reset|timeout'; }
 case "$case" in
 gpt|mbr)
   parts 3
@@ -396,6 +405,59 @@ EOF
   fi
   irqs
   echo "COV-SHARED-ERRORS io=$(dmesg | grep -c 'I/O error') timeouts=$(dmesg | grep -ciE 'timed? ?out') unhandled=$(dmesg | grep -cE 'nobody cared|Disabling IRQ')";;
+sata)
+  parts 3
+  if test "$phase" = write; then
+    mount -t ext4 /dev/sda1 /m1 || fail mount-p1
+    mount -t ext4 /dev/sda2 /m2 || fail mount-p2
+    test ! -e /m1/a.bin || fail reused-image
+    cp /fixtures/a.bin /m1/a.bin && cp /fixtures/b.bin /m1/b.bin && cp /fixtures/b.bin /m2/b.bin || fail copy
+    sync || fail sync
+    rm /m1/b.bin && sync || fail rm
+    fstrim -v /m1 > /tmp/fstrim.out 2>&1; fstrim_rc=$?
+    umount /m1 && umount /m2 || fail umount
+    dd if=/fixtures/a.bin of=/dev/sda3 bs=64k oflag=direct conv=notrunc 2>/dev/null || fail pattern
+    blkdiscard -o 262144 -l 131072 /dev/sda3; discard_rc=$?
+    sync || fail sync-discard
+    echo "COV-SATA fstrim_rc=$fstrim_rc discard_rc=$discard_rc discard_max=$(cat /sys/block/sda/queue/discard_max_bytes)"
+    echo "COV-FSTRIM $(cat /tmp/fstrim.out)"
+  else
+    mount -t ext4 -o ro /dev/sda1 /m1 && mount -t ext4 -o ro /dev/sda2 /m2 || fail mount-ro
+    echo "COV-DATA p1=$(sha /m1/a.bin) p2=$(sha /m2/b.bin) b=$(test -e /m1/b.bin && echo present || echo gone)"
+    dsha=$(dd if=/dev/sda3 bs=4096 skip=64 count=32 iflag=direct 2>/dev/null | sha256sum) || fail read-discard
+    echo "COV-DISCARD-READ sha=${dsha%% *}"
+    umount /m1 && umount /m2 || fail umount-ro
+  fi
+  echo "COV-ATA-ERRS n=$(ataerrs)";;
+sata-overlay)
+  parts 3
+  if test "$phase" = write; then
+    mount -t ext4 /dev/sda1 /m1 && mount -t ext4 /dev/sda2 /m2 || fail mount
+    test ! -e /m1/a.bin || fail reused-image
+    cp /fixtures/a.bin /m1/a.bin && cp /fixtures/b.bin /m2/b.bin && sync || fail copy
+    umount /m1 && umount /m2 || fail umount
+  fi
+  mount -t ext4 -o ro /dev/sda1 /m1 && mount -t ext4 -o ro /dev/sda2 /m2 || fail mount-ro
+  echo "COV-DATA p1=$(sha /m1/a.bin) p2=$(sha /m2/b.bin)"
+  umount /m1 && umount /m2 || fail umount-ro
+  echo "COV-ATA-ERRS n=$(ataerrs)";;
+cdrom)
+  for d in sr0 sr1; do wait_dev /dev/$d; done
+  for d in vda sr0 sr1; do echo "COV-CDRO $d ro=$(cat /sys/block/$d/ro) size=$(cat /sys/block/$d/size)"; done
+  for pair in "sr0:/m1:0" "sr1:/m2:1"; do
+    d=${pair%%:*}; rest=${pair#*:}; m=${rest%:*}; idx=${rest#*:}
+    mount -t iso9660 -o ro /dev/$d $m || fail mount-$d
+    files=0; sums=
+    for f in $m/*; do files=$((files+1)); sums="$sums$(sha $f)"; done
+    mount -o remount,rw $m 2>/dev/null
+    echo x > $m/new 2>/dev/null; write_rc=$?
+    umount $m || fail umount-$d
+    dd if=/fixtures/a.bin of=/dev/$d bs=2048 count=1 conv=notrunc 2>/dev/null; dd_rc=$?
+    echo "COV-CD idx=$idx dev=$d files=$files sum=$sums write_rc=$write_rc dd_rc=$dd_rc"
+  done
+  dd if=/fixtures/a.bin of=/dev/vda bs=512 count=1 seek=8 conv=notrunc 2>/dev/null || fail write-vda
+  sync || fail sync-vda
+  echo "COV-ATA-ERRS n=$(ataerrs)";;
 *) fail case;;
 esac
 echo "COV-ERRORS ioerr_logs=$(ioerrs) fs_errors=$(dmesg | grep -c 'EXT4-fs error')"
@@ -409,7 +471,7 @@ fail poweroff-returned
 '''
 # --transport pci: the PCI probe before the error summary (and before the deliberate reboot). INIT, the default, is unchanged.
 INIT_PCI = patch(INIT, [
-    ('case= phase=\n', PCI_PROBE.replace('@P@', 'COV') + 'case= phase=\n'),
+    ('case= phase= dev=vda\n', PCI_PROBE.replace('@P@', 'COV') + 'case= phase= dev=vda\n'),
     ('    echo COV-REBOOT\n', '    pci_probe\n    echo COV-REBOOT\n'),
     ('echo "COV-ERRORS ioerr_logs', 'pci_probe\necho "COV-ERRORS ioerr_logs')])
 
@@ -523,23 +585,43 @@ def prepare(out, inputs, transport='mmio', kernel_deb=None):
     for d in ('m1', 'm2', 'fixtures'): (tree / d).mkdir()
     a, b, p = fixtures()
     (tree / 'fixtures/a.bin').write_bytes(a); (tree / 'fixtures/b.bin').write_bytes(b)
-    if kernel_deb:    # isofs.ko (and cdrom.ko, its dependency) for the readonly case, from the pinned package
+    if kernel_deb:    # stock modules (isofs, ahci, sd_mod, sr_mod and their dependencies) from the pinned package
         import io, lzma, tarfile
         assert digest(kernel_deb) == KERNEL_DEB_SHA, 'kernel package pin mismatch'
-        with tarfile.open(fileobj=io.BytesIO(subprocess.check_output(['ar', 'p', str(kernel_deb), 'data.tar.xz'], timeout=60))) as package:
-            for member in package:
-                name = Path(member.name).name
-                if name not in ('isofs.ko.xz', 'cdrom.ko.xz'): continue
+        archive = lzma.decompress(subprocess.check_output(['ar', 'p', str(kernel_deb), 'data.tar.xz'], timeout=60))
+        prefix = f'usr/lib/modules/{KVER}/'
+        with tarfile.open(fileobj=io.BytesIO(archive), mode='r:') as package:
+            index = {}
+            for member in package.getmembers():
+                rel = member.name.removeprefix('./')
+                if member.isfile() and rel.startswith(prefix + 'kernel/') and rel.endswith('.ko.xz'):
+                    index[Path(rel).name.removesuffix('.ko.xz').replace('-', '_')] = (rel.removeprefix(prefix).removesuffix('.xz'), member)
+            extracted, todo = {}, list(EXTRA_MODULES)
+            while todo:
+                mod = todo.pop(0).replace('-', '_')
+                if mod in extracted: continue
+                assert mod in index, f'{mod}: module not found in {kernel_deb}'
+                rel, member = index[mod]
                 data = lzma.decompress(package.extractfile(member).read())
-                assert ('vermagic=' + KVER).encode() in data, name
-                rel = 'kernel/' + member.name.split(f'/{KVER}/kernel/', 1)[1].removesuffix('.xz')
-                depends = re.search(rb'depends=([^\0]*)', data).group(1).decode()
-                assert depends in ('', 'cdrom'), (name, depends)
+                assert ('vermagic=' + KVER).encode() in data, mod
+                depends = re.search(rb'(?:^|\0)depends=([^\0]*)', data).group(1).decode()
+                deps = [d.strip().replace('-', '_') for d in depends.split(',') if d.strip()]
                 dest = tree / 'lib/modules' / KVER / rel
                 dest.parent.mkdir(parents=True, exist_ok=True); dest.write_bytes(data)
-                dep = tree / 'lib/modules' / KVER / 'modules.dep'; dep.chmod(dep.stat().st_mode | 0o200)   # copied from a read-only input root
-                with dep.open('a') as f:
-                    f.write(f'{rel}: ' + ('kernel/drivers/cdrom/cdrom.ko' if depends else '') + '\n')
+                extracted[mod] = (rel, deps)
+                todo += deps
+        def dep_chain(mod):
+            order = []
+            def visit(m):
+                for d in extracted[m][1]:
+                    if d not in order: visit(d)
+                if m not in order: order.append(m)
+            visit(mod)
+            return order[-2::-1]    # BusyBox modprobe loads a module's transitive deps from the end of its modules.dep line
+        dep = tree / 'lib/modules' / KVER / 'modules.dep'; dep.chmod(dep.stat().st_mode | 0o200)   # copied from a read-only input root
+        with dep.open('a') as f:
+            for mod, (rel, _) in sorted(extracted.items()):
+                f.write(f'{rel}:' + ''.join(' ' + extracted[d][0] for d in dep_chain(mod)) + '\n')
     (tree / 'init').write_text(INIT_PCI if transport == 'pci' else INIT); (tree / 'init').chmod(0o755)
     spec = importlib.util.spec_from_file_location('mkcpio', ROOT / 'tools/play/mkcpio.py')
     mkcpio = importlib.util.module_from_spec(spec); spec.loader.exec_module(mkcpio)
@@ -575,9 +657,9 @@ def prepare(out, inputs, transport='mmio', kernel_deb=None):
 
 def ext4_offsets(case):
     """Byte offsets of the image's ext4 file systems."""
-    if case in ('gpt', 'mbr', 'trim'): return [s * SECTOR for s, _, _ in PARTS['table'][:2]]
+    if case in ('gpt', 'mbr', 'trim', 'sata', 'sata-overlay'): return [s * SECTOR for s, _, _ in PARTS['table'][:2]]
     if case.startswith('host-full'): return [PARTS['hostfull'][0][0] * SECTOR]
-    if case.startswith('host-limit') or case in ('multidisk', 'readonly'): return []
+    if case.startswith('host-limit') or case in ('multidisk', 'readonly', 'cdrom'): return []
     return [0]
 
 
@@ -693,7 +775,54 @@ def judge(case, phase, text, host, expect, pci=False):
         else: require(io_errors == 0, 'I/O errors logged on relaunch')
         require(one(r'^COV-READ a=(\S+) b2=(\S+) b3=(\S+) prefix=(\S+) tail=(\S+) above=(\S+)$')
                 == (expect['a'], expect['b'], expect['b'], expect['prefix'], expect['tail'], expect['zero']), 'read-back differs')
+    elif case == 'sata':
+        names = [n for _, _, n in PARTS['table']]
+        parts = re.findall(r'^COV-PART n=(\d) start=(\d+) size=(\d+) name=(\S+)$', text, re.M)
+        require(parts == [(str(i + 1), str(s), str(n), names[i]) for i, (s, n, _) in enumerate(PARTS['table'])], f'partitions seen {parts}')
+        require(re.search(r'^\[[ \d.]+\]  sda: sda1 sda2 sda3$', text, re.M) is not None, 'kernel partition scan line missing')
+        if phase == 'write':
+            sata = one(r'^COV-SATA fstrim_rc=(\d+) discard_rc=(\d+) discard_max=(\d+)$')
+            require(sata is not None and sata[:2] == ('0', '0') and int(sata[2]) > 0, f'fstrim, blkdiscard or discard_max failed: {sata}')
+            require(re.search(r'^COV-FSTRIM .+', text, re.M) is not None, 'fstrim output missing')
+            require(host['exact'], 'the discarded range or surrounding pattern differs on the host')
+        else:
+            require(one(r'^COV-DATA p1=(\S+) p2=(\S+) b=(\S+)$') == (expect['a'], expect['b'], 'gone'), 'partition file contents differ')
+            require(one(r'^COV-DISCARD-READ sha=(\S+)$') == sha(bytes(TRIM_DISCARD[1])), 'discarded range did not read as zeros')
+        require(host['table'], 'partition table bytes changed')
+        require(one(r'^COV-ATA-ERRS n=(\d+)$') == '0', 'AHCI/ATA errors or resets logged in dmesg')
+        require(io_errors == 0, 'I/O errors logged')
+    elif case == 'sata-overlay':
+        names = [n for _, _, n in PARTS['table']]
+        parts = re.findall(r'^COV-PART n=(\d) start=(\d+) size=(\d+) name=(\S+)$', text, re.M)
+        require(parts == [(str(i + 1), str(s), str(n), names[i]) for i, (s, n, _) in enumerate(PARTS['table'])], f'partitions seen {parts}')
+        require(re.search(r'^\[[ \d.]+\]  sda: sda1 sda2 sda3$', text, re.M) is not None, 'kernel partition scan line missing')
+        require(one(r'^COV-DATA p1=(\S+) p2=(\S+)$') == (expect['a'], expect['b']), 'overlay partition file contents differ')
+        require(host['table'], 'partition table bytes changed')
+        require(one(r'^COV-ATA-ERRS n=(\d+)$') == '0', 'AHCI/ATA errors or resets logged in dmesg')
+        require(io_errors == 0, 'I/O errors logged')
+    elif case == 'cdrom':
+        cdro = re.findall(r'^COV-CDRO (\S+) ro=(\d) size=(\d+)$', text, re.M)
+        want = [(dev, str(int(r))) for dev, r in (('vda', False), ('sr0', True), ('sr1', True))]
+        require([(d[0], d[1]) for d in cdro] == want and all(int(d[2]) > 0 for d in cdro), f'cdrom block flags/sizes: {cdro}')
+        cds = re.findall(r'^COV-CD idx=(\d+) dev=(\S+) files=(\d+) sum=(\S*) write_rc=(\d+) dd_rc=(\d+)$', text, re.M)
+        want_cds = [(str(idx), dev, '1', csha) for idx, dev, csha in host['cdroms']]
+        require([c[:4] for c in cds] == want_cds and all(c[4] not in ('0', '127') and c[5] not in ('0', '127') for c in cds),
+                f'cdrom mounts or write refusals: {cds} vs {want_cds}')
+        require(host['ro_unchanged'], 'a host ISO file changed')
+        require(host['written'], 'the writable virtio-blk disk did not receive its block')
+        require(one(r'^COV-ATA-ERRS n=(\d+)$') == '0', 'AHCI/ATAPI errors or resets logged in dmesg')
+        require(io_errors == 0, 'I/O errors logged')
     return errors
+
+
+def sata_trim_exact(image):
+    """The third partition after the sata write launch: the 1 MiB pattern with the blkdiscard range zero."""
+    a, _, _ = fixtures()
+    want = bytearray(a)
+    at, n = TRIM_DISCARD
+    want[at:at + n] = bytes(n)
+    with image.open('rb') as f:
+        f.seek(PARTS['table'][2][0] * SECTOR); return f.read(MiB) == bytes(want)
 
 
 def trim_exact(image):
@@ -895,14 +1024,15 @@ RO_LAUNCHES = (('mmio', 'mmio', 'rw-iso-ext'), ('pci', 'pci', 'rw-iso-ext'), ('m
 RO_RW_SIZE = 8 * MiB
 
 
-def readonly_iso(work):
+def readonly_iso(work, name='ro.iso', filename='PAYLOAD.BIN', label=b'natemu-iso', size=64 << 10):
     """An ISO (hdiutil makehybrid) with one file: (path, the file's sha256)."""
-    src = work / 'iso-src'; src.mkdir()
-    data = pattern(b'natemu-iso', 64 << 10)
-    (src / 'PAYLOAD.BIN').write_bytes(data)
-    checked(['hdiutil', 'makehybrid', '-iso', '-joliet', '-o', work / 'ro.iso', src], work / 'hdiutil.log')
+    src = work / f'{Path(name).stem}-src'; src.mkdir()
+    data = pattern(label, size)
+    (src / filename).write_bytes(data)
+    iso = work / name
+    checked(['hdiutil', 'makehybrid', '-iso', '-joliet', '-o', iso, src], work / f'hdiutil-{Path(name).stem}.log')
     shutil.rmtree(src)
-    return work / 'ro.iso', sha(data)
+    return iso, sha(data)
 
 
 def readonly_config(args, work, name, transport, disks, cmdline):
@@ -1119,11 +1249,132 @@ def run_sharedintx(args):
     return result
 
 
+def run_sata(args):
+    """AHCI SATA disk lifecycle: partitioned raw disk (ext4, fstrim, blkdiscard, e2fsck, relaunch) and qcow2 overlay."""
+    need_qemu_img('--cases sata')
+    work = args.out / 'sata'; work.mkdir()
+    expect = expected_values()
+    total = os.path.getsize(args.prepared / 'gpt.raw') // SECTOR
+    result = {'case': 'sata', 'launches': []}
+
+    def run_phase(launch_dir, case_name, phase, lf, image, qcow, scratch, table, before, check_exact):
+        started = time.monotonic()
+        vm = Natemu(args.natemu, lf, launch_dir).start()
+        try: timeout = vm.wait(120) is None
+        finally: vm.stop()
+        seconds = time.monotonic() - started
+        text = (launch_dir / 'serial.log').read_text(errors='replace').replace('\r', '') if (launch_dir / 'serial.log').exists() else ''
+        stderr = (launch_dir / 'stderr.log').read_text(errors='replace')
+        if qcow and not image.exists():
+            return {'phase': f'overlay-{phase}', 'rc': vm.exit_status, 'stderr': stderr[-500:], 'errors': ['natemu did not create the overlay']}
+        with raw_of(image, qcow, scratch) as raw:
+            after = digest(raw)
+            host = {'rc': vm.exit_status, 'timeout': timeout, 'stop': last_stop(stderr),
+                    'backend_errors': [l for l in stderr.splitlines() if l.startswith(BACKEND_PREFIXES)],
+                    'changed': after != before, 'fsck': fsck(args.e2fsck, raw, ext4_offsets(case_name), launch_dir / 'fsck'),
+                    'table': table_bytes(raw, total) == table,
+                    'exact': sata_trim_exact(raw) if check_exact else None}
+            q = qcow2_host(image, raw, 'gpt', phase, None) if qcow else None
+        errors = judge(case_name, phase, text, host, expect, False) + (qcow2_errors(q, 'gpt', phase) if qcow else [])
+        if qcow: host['qcow2'] = q
+        return {'phase': f'overlay-{phase}' if qcow else phase, 'seconds': round(seconds, 1),
+                'disk_before': before, 'disk_after': after, **host, 'errors': errors}
+
+    raw_dir = work / 'raw'; raw_dir.mkdir()
+    raw_img = raw_dir / 'disk.raw'
+    try:
+        checked(['cp', '-c', args.prepared / 'gpt.raw', raw_img], raw_dir / 'clone.log')
+        table = table_bytes(raw_img, total)
+        for phase in ('write', 'verify'):
+            launch_dir = raw_dir / phase; launch_dir.mkdir()
+            lf = (boot_launch(args, f'console=ttyS0 earlyprintk=serial mitigations=off nokaslr cov_case=sata cov_phase={phase} cov_dev=sda')
+                  .set('disk.disk0.path', str(raw_img)).set('disk.disk0.bus', 'sata')
+                  .set('serial.output', str(launch_dir / 'serial.log')))
+            entry = run_phase(launch_dir, 'sata', phase, lf, raw_img, False, raw_dir / 'view.raw', table, digest(raw_img), phase == 'write')
+            write_json(launch_dir / 'result.json', entry); result['launches'].append(entry)
+            print(json.dumps({'case': 'sata', **entry}), flush=True)
+            if entry['errors']: break
+    finally:
+        raw_img.unlink(missing_ok=True)
+
+    ov_dir = work / 'overlay'; ov_dir.mkdir()
+    base = ov_dir / 'base.raw'
+    ov_img = ov_dir / 'disk.qcow2'
+    scratch = ov_dir / 'view.raw'
+    try:
+        checked(['cp', '-c', args.prepared / 'gpt.raw', base], ov_dir / 'clone.log')
+        base_sha = digest(base)
+        table = table_bytes(base, total)
+        for phase in ('write', 'verify'):
+            launch_dir = ov_dir / phase; launch_dir.mkdir()
+            if not ov_img.exists(): before = base_sha
+            else:
+                with raw_of(ov_img, True, scratch) as raw: before = digest(raw)
+            lf = (boot_launch(args, f'console=ttyS0 earlyprintk=serial mitigations=off nokaslr cov_case=sata-overlay cov_phase={phase} cov_dev=sda')
+                  .set('disk.disk0.path', str(ov_img)).set('disk.disk0.backing', str(base)).set('disk.disk0.bus', 'sata')
+                  .set('serial.output', str(launch_dir / 'serial.log')))
+            entry = run_phase(launch_dir, 'sata-overlay', phase, lf, ov_img, True, scratch, table, before, False)
+            if ov_img.exists():
+                entry['overlay'] = o = overlay_host(ov_img, base, base_sha)
+                entry['errors'] += overlay_errors(o)
+            write_json(launch_dir / 'result.json', entry); result['launches'].append(entry)
+            print(json.dumps({'case': 'sata', **entry}), flush=True)
+            if entry['errors']: break
+    finally:
+        for leftover in (ov_img, base, scratch): leftover.unlink(missing_ok=True)
+
+    result['pass'] = not any(l['errors'] for l in result['launches']) and len(result['launches']) == 4
+    write_json(work / 'result.json', result)
+    return result
+
+
+def run_cdrom(args):
+    """Two AHCI ATAPI CD-ROMs (bus=sata, readonly=true defaulted from media=cdrom) alongside a writable virtio-blk disk."""
+    work = args.out / 'cdrom'; work.mkdir()
+    launch_dir = work / 'write'; launch_dir.mkdir()
+    iso0, sha0 = readonly_iso(work, 'cd0.iso', 'PAYLOAD1.BIN', b'natemu-cd0', 64 << 10)
+    iso1, sha1 = readonly_iso(work, 'cd1.iso', 'PAYLOAD2.BIN', b'natemu-cd1', 96 << 10)
+    rw = work / 'rw.raw'
+    with rw.open('xb') as f: f.truncate(RO_RW_SIZE)
+    before = (digest(iso0), digest(iso1))
+    lf = (boot_launch(args, 'console=ttyS0 earlyprintk=serial mitigations=off nokaslr cov_case=cdrom cov_phase=write')
+          .set('disk', [{'id': 'disk0', 'path': str(rw)}, {'id': 'cd0', 'path': str(iso0), 'media': 'cdrom'}, {'id': 'cd1', 'path': str(iso1), 'media': 'cdrom'}])
+          .set('serial.output', str(launch_dir / 'serial.log')))
+    started = time.monotonic()
+    try:
+        vm = Natemu(args.natemu, lf, launch_dir).start()
+        try: timeout = vm.wait(120) is None
+        finally: vm.stop()
+        seconds = time.monotonic() - started
+        text = (launch_dir / 'serial.log').read_text(errors='replace').replace('\r', '') if (launch_dir / 'serial.log').exists() else ''
+        stderr = (launch_dir / 'stderr.log').read_text(errors='replace')
+        a = fixtures()[0]
+        data = rw.read_bytes()[:16384]
+        host = {'rc': vm.exit_status, 'timeout': timeout, 'stop': last_stop(stderr),
+                'backend_errors': [l for l in stderr.splitlines() if l.startswith(BACKEND_PREFIXES)],
+                'changed': True, 'fsck': [], 'table': True, 'exact': None,
+                'cdroms': [(0, 'sr0', sha0), (1, 'sr1', sha1)],
+                'written': data[8 * 512:9 * 512] == a[:512] and not any(data[:4096]) and not any(data[4608:]),
+                'ro_unchanged': (digest(iso0), digest(iso1)) == before}
+        errors = judge('cdrom', 'write', text, host, expected_values(), False)
+        entry = {'phase': 'write', 'seconds': round(seconds, 1), 'rc': vm.exit_status, 'stop': host['stop'],
+                 'ro_unchanged': host['ro_unchanged'], 'written': host['written'], 'errors': errors}
+    finally:
+        for path in (rw, iso0, iso1): path.unlink(missing_ok=True)
+    write_json(launch_dir / 'result.json', entry)
+    print(json.dumps({'case': 'cdrom', **entry}), flush=True)
+    result = {'case': 'cdrom', 'launches': [entry], 'pass': not errors}
+    write_json(work / 'result.json', result)
+    return result
+
+
 def run_case(args, case):
     """Both launches of CASE (a control: of the case it controls); returns the result."""
     if case == 'multidisk': return run_multidisk(args)
     if case == 'sharedintx': return run_sharedintx(args)
     if case == 'readonly': return run_readonly(args)
+    if case == 'sata': return run_sata(args)
+    if case == 'cdrom': return run_cdrom(args)
     qcow = case in QCOW2_CASES
     if qcow: need_qemu_img(f'--cases {case}')
     base = QCOW2_CASES.get(case) or case.removesuffix('-control')
@@ -1206,7 +1457,7 @@ def run(args):
     lf = LaunchFile.load(args.launch)
     args.natemu, args.runtime, args.fexc = args.natemu.resolve(strict=True), Path(lf.get('engine.runtime')).resolve(strict=True), Path(lf.get('engine.fexc')).resolve(strict=True)
     args.transport = lf.get('machine.transport.disk') or 'mmio'
-    inputs = prepare(args.out / 'prepared', args.inputs, args.transport, args.kernel_deb if 'readonly' in args.cases else None)
+    inputs = prepare(args.out / 'prepared', args.inputs, args.transport, args.kernel_deb if {'readonly', 'sata', 'cdrom'} & set(args.cases) else None)
     args.prepared, args.e2fsck = args.out / 'prepared', Path(inputs['e2fsck'])
     write_json(args.out / 'manifest.json', {'cases': args.cases, 'seconds_per_vm': 120, 'source_root': str(ROOT),
                'artifacts': {str(p): digest(p) for p in (args.natemu, args.runtime, args.fexc, Path(__file__))}, 'inputs': inputs})
@@ -1430,6 +1681,43 @@ def self_check():
     for b in (dict(good, rc=0), dict(good, rc=None, timeout=True), dict(good, stderr='natemu: disk lock: held by another process'),
               dict(good, stderr=good['stderr'].replace('disk0', 'ID')), dict(good, booted=True), dict(good, unchanged=False)):
         assert refusal_errors(b), b; controls += 1
+    # sata, sata-overlay, and cdrom: the judge accepts clean launches and rejects AHCI/ATAPI errors, missing partitions,
+    # bad TRIM/discard results, changed read-only ISOs, or failed write refusals.
+    sata_parts = [f'COV-PART n={i + 1} start={s} size={n} name={name}' for i, (s, n, name) in enumerate(PARTS['table'])]
+    sata_host = {'rc': 0, 'timeout': False, 'stop': POWEROFF[0], 'changed': True, 'fsck': [0, 0], 'table': True, 'exact': True, 'backend_errors': []}
+    sata_write = [begin('sata')] + sata_parts + [
+        'COV-SATA fstrim_rc=0 discard_rc=0 discard_max=2147483136', 'COV-FSTRIM /m1: 1234 bytes trimmed',
+        'COV-ATA-ERRS n=0', 'COV-ERRORS ioerr_logs=0 fs_errors=0', 'COV-DMESG-BEGIN', '[    1.000000]  sda: sda1 sda2 sda3', 'COV-DMESG-END',
+        'COV-PASS case=sata phase=write']
+    assert not judged('sata', sata_write, sata_host), judged('sata', sata_write, sata_host)
+    mutate(sata_write, sata_host, 'sata', ('COV-SATA', 'COV-ATA-ERRS'), [('exact', False), ('table', False), ('backend_errors', ['ahci: err'])])
+    rejected('sata', [l.replace('sda: sda1 sda2 sda3', 'sda: sda1 sda2') for l in sata_write], sata_host)
+    sata_verify = [f'COV-BEGIN case=sata phase=verify cpus=2 kernel={KVER}'] + sata_parts + [
+        f'COV-DATA p1={expect["a"]} p2={expect["b"]} b=gone', f'COV-DISCARD-READ sha={sha(bytes(TRIM_DISCARD[1]))}',
+        'COV-ATA-ERRS n=0', 'COV-ERRORS ioerr_logs=0 fs_errors=0', 'COV-DMESG-BEGIN', '[    1.000000]  sda: sda1 sda2 sda3', 'COV-DMESG-END',
+        'COV-PASS case=sata phase=verify']
+    sata_v_host = dict(sata_host, changed=False)
+    assert not judge('sata', 'verify', '\n'.join(sata_verify) + '\n', sata_v_host, expect)
+    assert judge('sata', 'verify', '\n'.join(sata_verify).replace('n=0', 'n=1') + '\n', sata_v_host, expect); count[0] += 1
+    assert judge('sata', 'verify', '\n'.join(sata_verify).replace('b=gone', 'b=present') + '\n', sata_v_host, expect); count[0] += 1
+    sata_ov = [begin('sata-overlay')] + sata_parts + [
+        f'COV-DATA p1={expect["a"]} p2={expect["b"]}', 'COV-ATA-ERRS n=0',
+        'COV-ERRORS ioerr_logs=0 fs_errors=0', 'COV-DMESG-BEGIN', '[    1.000000]  sda: sda1 sda2 sda3', 'COV-DMESG-END',
+        'COV-PASS case=sata-overlay phase=write']
+    assert not judged('sata-overlay', sata_ov, sata_host), judged('sata-overlay', sata_ov, sata_host)
+    mutate(sata_ov, sata_host, 'sata-overlay', ('COV-DATA', 'COV-ATA-ERRS'), [('table', False), ('fsck', [4, 0])])
+    cd_good = [begin('cdrom'), 'COV-CDRO vda ro=0 size=16384', 'COV-CDRO sr0 ro=1 size=1800', 'COV-CDRO sr1 ro=1 size=2048',
+               f'COV-CD idx=0 dev=sr0 files=1 sum={"ab" * 32} write_rc=1 dd_rc=1',
+               f'COV-CD idx=1 dev=sr1 files=1 sum={"cd" * 32} write_rc=1 dd_rc=1',
+               'COV-ATA-ERRS n=0'] + tail('cdrom')
+    cd_host = {'rc': 0, 'timeout': False, 'stop': POWEROFF[0], 'changed': True, 'fsck': [], 'table': True, 'exact': None, 'backend_errors': [],
+               'cdroms': [(0, 'sr0', 'ab' * 32), (1, 'sr1', 'cd' * 32)], 'written': True, 'ro_unchanged': True}
+    assert not judged('cdrom', cd_good, cd_host), judged('cdrom', cd_good, cd_host)
+    mutate(cd_good, cd_host, 'cdrom', ('COV-CDRO', 'COV-CD', 'COV-ATA-ERRS'),
+           [('written', False), ('ro_unchanged', False), ('cdroms', [(0, 'sr0', 'ef' * 32), (1, 'sr1', 'cd' * 32)]), ('backend_errors', ['ahci: err'])])
+    for bad in ([l.replace('write_rc=1', 'write_rc=127') for l in cd_good], [l.replace('dd_rc=1', 'dd_rc=0') for l in cd_good],
+                [l for l in cd_good if not l.startswith('COV-CD idx=1')]):
+        rejected('cdrom', bad, cd_host)
     assert qcow2_data_bytes.__doc__ and set(QCOW2_CASES.values()) <= set(CASES)
     controls += count[0]
     pci_self_test()
@@ -1444,8 +1732,8 @@ def main():
     parser.add_argument('--natemu', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--inputs', type=Path, default=INPUTS, help='a tests/io/run_virtio_block.py prepare directory')
-    parser.add_argument('--kernel-deb', type=Path, default=KERNEL_DEB, help='the pinned Debian kernel package (the readonly case takes isofs.ko from it)')
-    parser.add_argument('--cases', nargs='+', choices=CASES + CONTROLS + tuple(QCOW2_CASES) + ('multidisk', 'readonly', 'sharedintx'), default=list(CASES + CONTROLS))
+    parser.add_argument('--kernel-deb', type=Path, default=KERNEL_DEB, help='the pinned Debian kernel package (readonly, sata and cdrom take modules from it)')
+    parser.add_argument('--cases', nargs='+', choices=CASES + CONTROLS + tuple(QCOW2_CASES) + ('multidisk', 'readonly', 'sharedintx', 'sata', 'cdrom'), default=list(CASES + CONTROLS))
     args = parser.parse_args()
     if {'multidisk', 'readonly', 'sharedintx'} & set(args.cases) and LaunchFile.load(args.launch).get('machine.transport.disk') != 'mmio': parser.error('multidisk, readonly and sharedintx set their own transports; leave the launch at mmio')
     if len(set(args.cases)) != len(args.cases): parser.error('duplicate cases')

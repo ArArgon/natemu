@@ -148,12 +148,123 @@ fn the_documented_example_is_in_the_doc_and_loads() {
     let cfg = c.unwrap();
     validate_settings(&cfg).unwrap();
     assert_eq!(cfg.disks.len(), 4);
-    assert!(cfg.disks[2].readonly && !cfg.disks[0].readonly);
-    assert!(cfg.disks[3].snapshot && !cfg.disks[3].readonly && !cfg.disks[0].snapshot);
+    assert!(cfg.disks[2].effective_readonly() && !cfg.disks[0].effective_readonly());
+    assert!(cfg.disks[3].snapshot && !cfg.disks[3].effective_readonly() && !cfg.disks[0].snapshot);
     assert_eq!(cfg.disks[0].backing, Some(d.join("debian13.raw")));
     assert_eq!((cfg.nics.len(), cfg.rngs.len()), (1, 1));
     assert_eq!(cfg.nics[0].forward.len(), 2);
     assert_eq!(cfg.ram, Some(4 << 30));
     assert_eq!(cfg.fexc, Some(d.join("../build/fexc")));
     assert_eq!(cfg.debug, natemu::debug::Settings::default(), "no debug settings in a user's example");
+}
+
+#[test]
+fn disk_bus_and_media_defaults_overrides_and_validation() {
+    use natemu::linux::{DiskBus, DiskMedia};
+    let (d, c) = file(
+        "[engine]\nfexc = \"f\"\n[boot.kernel]\nimage = \"k\"\n\
+         [[disk]]\nid = \"d0\"\npath = \"d0.raw\"\n\
+         [[disk]]\nid = \"cd0\"\npath = \"cd0.iso\"\nmedia = \"cdrom\"\n\
+         [[disk]]\nid = \"sata0\"\npath = \"sata0.raw\"\nbus = \"sata\"\n",
+    );
+    let mut c = c.unwrap();
+    validate_settings(&c).unwrap();
+    // Defaults: plain disk is virtio rw; cdrom is sata ro; explicit sata disk is sata rw.
+    assert_eq!((c.disks[0].bus, c.disks[0].media, c.disks[0].readonly), (None, DiskMedia::Disk, None));
+    assert_eq!((c.disks[0].effective_bus(), c.disks[0].effective_readonly()), (DiskBus::Virtio, false));
+    assert_eq!((c.disks[1].bus, c.disks[1].media, c.disks[1].readonly), (None, DiskMedia::Cdrom, None));
+    assert_eq!((c.disks[1].effective_bus(), c.disks[1].effective_readonly()), (DiskBus::Sata, true));
+    assert_eq!((c.disks[2].bus, c.disks[2].media, c.disks[2].readonly), (Some(DiskBus::Sata), DiskMedia::Disk, None));
+    assert_eq!((c.disks[2].effective_bus(), c.disks[2].effective_readonly()), (DiskBus::Sata, false));
+
+    let boot = to_boot(&c, "RT".into(), vec![], None).unwrap();
+    assert_eq!((boot.disks[0].bus, boot.disks[0].media, boot.disks[0].readonly), (DiskBus::Virtio, DiskMedia::Disk, false));
+    assert_eq!((boot.disks[1].bus, boot.disks[1].media, boot.disks[1].readonly), (DiskBus::Sata, DiskMedia::Cdrom, true));
+    assert_eq!((boot.disks[2].bus, boot.disks[2].media, boot.disks[2].readonly), (DiskBus::Sata, DiskMedia::Disk, false));
+
+    // --set disk.ID.media=cdrom and disk.ID.bus=sata work on unresolved defaults.
+    sets(&mut c, &["disk.d0.media=cdrom"]).unwrap();
+    validate_settings(&c).unwrap();
+    assert_eq!((c.disks[0].effective_bus(), c.disks[0].effective_readonly()), (DiskBus::Sata, true));
+    assert_eq!(to_boot(&c, "RT".into(), vec![], None).unwrap().disks[0].bus, DiskBus::Sata);
+
+    let (_, c2) = file("[engine]\nfexc = \"f\"\n[boot.kernel]\nimage = \"k\"\n[[disk]]\nid = \"d0\"\npath = \"d0.raw\"\n");
+    let mut c2 = c2.unwrap();
+    sets(&mut c2, &["disk.d0.bus=sata", "disk.d0.readonly=yes"]).unwrap();
+    validate_settings(&c2).unwrap();
+    assert_eq!((c2.disks[0].effective_bus(), c2.disks[0].effective_readonly()), (DiskBus::Sata, true));
+
+    // Unknown bus (including reserved "nvme") and unknown media are refused clearly.
+    for bus in ["nvme", "ide"] {
+        let e = file(&format!("[[disk]]\nid = \"d\"\npath = \"d.raw\"\nbus = \"{bus}\"\n")).1.unwrap_err();
+        assert!(e.contains("unknown bus") && e.contains("expected virtio or sata"), "{e}");
+        let mut c3 = Config::new(None);
+        c3.disks.push(Disk { id: "d".into(), path: "d".into(), readonly: None, backing: None, snapshot: false, bus: None, media: DiskMedia::Disk });
+        let e = sets(&mut c3, &[&format!("disk.d.bus={bus}")]).unwrap_err();
+        assert!(e.contains("expected virtio or sata"), "{e}");
+    }
+    let e = file("[[disk]]\nid = \"d\"\npath = \"d.raw\"\nmedia = \"tape\"\n").1.unwrap_err();
+    assert!(e.contains("unknown media") && e.contains("expected disk or cdrom"), "{e}");
+
+    // Refused cdrom combinations (both from file and via --set).
+    for bad in [
+        "[[disk]]\nid = \"cd\"\npath = \"a.iso\"\nmedia = \"cdrom\"\nbus = \"virtio\"\n",
+        "[[disk]]\nid = \"cd\"\npath = \"a.iso\"\nmedia = \"cdrom\"\nreadonly = false\n",
+        "[[disk]]\nid = \"cd\"\npath = \"a.iso\"\nmedia = \"cdrom\"\nbacking = \"b.raw\"\n",
+        "[[disk]]\nid = \"cd\"\npath = \"a.iso\"\nmedia = \"cdrom\"\nsnapshot = true\n",
+    ] {
+        let (_, c) = file(bad);
+        assert!(validate_settings(&c.unwrap()).is_err(), "{bad}");
+    }
+    let (_, c) = file("[[disk]]\nid = \"cd\"\npath = \"a.iso\"\n");
+    let mut c = c.unwrap();
+    sets(&mut c, &["disk.cd.media=cdrom", "disk.cd.readonly=no"]).unwrap();
+    assert!(validate_settings(&c).unwrap_err().contains("always read-only"));
+
+    let (_, c) = file("[[disk]]\nid = \"cd\"\npath = \"a.iso\"\nmedia = \"cdrom\"\n");
+    let mut c = c.unwrap();
+    sets(&mut c, &["disk.cd.bus=virtio"]).unwrap();
+    assert!(validate_settings(&c).unwrap_err().contains("requires bus = \"sata\""));
+
+    // At most 32 SATA devices; virtio devices do not count toward the 32 SATA limit.
+    let mut toml = String::new();
+    for i in 0..32 {
+        toml.push_str(&format!("[[disk]]\nid = \"s{i}\"\npath = \"s{i}.raw\"\nbus = \"sata\"\n"));
+    }
+    toml.push_str("[[disk]]\nid = \"v0\"\npath = \"v0.raw\"\n");
+    validate_settings(&file(&toml).1.unwrap()).unwrap();
+    toml.push_str("[[disk]]\nid = \"s32\"\npath = \"s32.raw\"\nmedia = \"cdrom\"\n");
+    let e = validate_settings(&file(&toml).1.unwrap()).unwrap_err();
+    assert!(e.contains("at most 32 SATA disks/CD-ROMs are supported on AHCI"), "{e}");
+
+    // Shared ISO validation: two CD-ROMs on one file pass; CD-ROM + writable disk fails; overlay over CD-ROM base passes.
+    let iso = d.join("shared.iso");
+    let top = d.join("top.qcow2");
+    std::fs::write(&iso, b"iso").unwrap();
+    let (_, c) = file(&format!(
+        "[[disk]]\nid = \"cd1\"\npath = \"{p}\"\nmedia = \"cdrom\"\n\
+         [[disk]]\nid = \"cd2\"\npath = \"{p}\"\nmedia = \"cdrom\"\n\
+         [[disk]]\nid = \"ovl\"\npath = \"{t}\"\nbacking = \"{p}\"\n",
+        p = iso.display(),
+        t = top.display()
+    ));
+    validate_settings(&c.unwrap()).unwrap();
+    let (_, c) = file(&format!(
+        "[[disk]]\nid = \"cd1\"\npath = \"{p}\"\nmedia = \"cdrom\"\n\
+         [[disk]]\nid = \"rw1\"\npath = \"{p}\"\n",
+        p = iso.display()
+    ));
+    assert!(validate_settings(&c.unwrap()).unwrap_err().contains("same file"));
+
+    // SATA-only UEFI boot passes even when machine.transport.disk = "mmio"; adding a virtio disk fails.
+    let (_, c) = file(
+        "[machine]\ntransport = { disk = \"mmio\" }\n[engine]\nfexc = \"f\"\n[boot.uefi]\nimage = \"OVMF.fd\"\n\
+         [[disk]]\nid = \"cd0\"\npath = \"a.iso\"\nmedia = \"cdrom\"\n",
+    );
+    let mut c = c.unwrap();
+    validate_settings(&c).unwrap();
+    validate_boot(&c).unwrap();
+    c.disks.push(Disk { id: "v0".into(), path: "v0.raw".into(), readonly: None, backing: None, snapshot: false, bus: None, media: DiskMedia::Disk });
+    let e = validate_boot(&c).unwrap_err();
+    assert!(e.contains("a virtio disk is on mmio"), "{e}");
 }

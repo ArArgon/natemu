@@ -403,13 +403,17 @@ def qemu(args, ovmf: pathlib.Path, disks: list) -> list:
 
 
 def natemu(args, ovmf: pathlib.Path, disks: list, work: pathlib.Path, tag: str) -> fb.NatemuCmd:
-    """natemu's UEFI boot of `disks` (virtio-PCI, in order) with the VM's variables file: the case's launch (a reset ends the run
-    there: `machine.on_reset = "exit"`) with the firmware, the vCPUs, the disks and, with --net, the NIC."""
+    """natemu's UEFI boot of `disks` (virtio-PCI or SATA CD-ROM, in order) with the VM's variables file: the case's launch
+    (a reset ends the run there: `machine.on_reset = "exit"`) with the firmware, the vCPUs, the disks and, with --net, the NIC."""
     lf = LaunchFile.load(args.launch).set('boot.uefi.image', str(ovmf)).set('boot.uefi.nvram', str(work / 'vm.nvram')).set('machine.vcpus', args.vcpus)
     lf.table['disk'] = []
     for i, (path, ro, kind) in enumerate(disks):
-        if kind != 'virtio': raise SystemExit('natemu has no CD-ROM device: --iso-device virtio')
-        lf.table['disk'].append({'id': f'd{i}', 'path': str(path), **({'readonly': True} if ro else {})})
+        if kind == 'cdrom':
+            lf.table['disk'].append({'id': f'd{i}', 'path': str(path), 'media': 'cdrom'})
+        elif kind == 'virtio':
+            lf.table['disk'].append({'id': f'd{i}', 'path': str(path), **({'readonly': True} if ro else {})})
+        else:
+            raise SystemExit(f'unknown disk kind {kind!r}')
     if args.net: lf.table['nic'] = [{'id': 'net0'}]                # slirp: the host's network, NAT
     return fb.NatemuCmd(args.stub, lf)
 

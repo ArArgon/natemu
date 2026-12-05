@@ -378,6 +378,12 @@ argv = ["tests/boot/run_fw_boot.py", "--image", "cloud", "--backend", "natemu", 
 needs = { cores = 2, perf = true }
 timeout = 1500
 
+# Stock OVMF (AtaBusDxe) booting the Debian 13 cloud image from a SATA hard disk to Linux /dev/sda root and S5 power-off.
+[suite.cases."fw-debian-sata-natemu"]
+argv = ["tests/boot/run_fw_boot.py", "--image", "cloud", "--disk-bus", "sata", "--backend", "natemu", "--vcpus", "1", "--stub", "{natemu_stub}",
+        "--launch", "{launch}", "--out", "{out}"]
+needs = { cores = 1, perf = true }
+
 # fw-installer: the Debian 13.7.0 netinst ISO as a read-only virtio disk (its hybrid image's EFI partition holds shim and GRUB):
 # GRUB's menu on COM1, the installer's own "Install" entry edited for a serial console (not typed commands), and a pass only when
 # the installer's log shows it mounted the ISO and read its .disk/info. Campaign tier (owner, December 2: too expensive for the affected
@@ -401,6 +407,12 @@ needs = { cores = 2 }
 
 [suite.cases."fw-installer-natemu"]
 argv = ["tests/boot/run_fw_boot.py", "--image", "installer", "--backend", "natemu", "--stub", "{natemu_stub}",
+        "--launch", "{launch}", "--out", "{out}"]
+needs = { cores = 1, perf = true }
+
+# Stock OVMF (SataControllerDxe + AtaAtapiPassThruDxe + ScsiDiskDxe) booting the Debian netinst ISO from a SATA ATAPI CD-ROM (/dev/sr0).
+[suite.cases."fw-installer-cdrom-natemu"]
+argv = ["tests/boot/run_fw_boot.py", "--image", "installer", "--disk-bus", "sata", "--disk-media", "cdrom", "--backend", "natemu", "--stub", "{natemu_stub}",
         "--launch", "{launch}", "--out", "{out}"]
 needs = { cores = 1, perf = true }
 

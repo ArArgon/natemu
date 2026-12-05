@@ -98,7 +98,9 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | `[boot.firmware]` | `image` | none (required) | A firmware image to boot instead of a kernel (`--firmware FILE`; see below) |
 | | `start` | `"reset"` | `"reset"` or `"flat32"`: where the first processor starts (see below) |
 | `[[disk]]` | `id`, `path` | required | A disk image |
-| | `readonly` | `false` | The guest cannot write it |
+| | `bus` | `"virtio"` (for `"disk"`), `"sata"` (for `"cdrom"`) | Controller bus: `"virtio"` or `"sata"` |
+| | `media` | `"disk"` | `"disk"` or `"cdrom"` (read-only ATAPI optical drive over SATA) |
+| | `readonly` | `false` (`true` for `"cdrom"`) | The guest cannot write it |
 | | `backing` | none | The base image of a qcow2 overlay at `path` (see below) |
 | | `snapshot` | `false` | The guest's writes are thrown away when the VM exits; `path` is never changed (see below) |
 | `[[nic]]` | `id` | required | User-mode NAT network device |

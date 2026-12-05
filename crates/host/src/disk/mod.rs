@@ -61,7 +61,7 @@ impl DiskBackend for Box<dyn DiskBackend> {
 /// An opened image and what the device offers for it.
 pub(crate) struct Image {
     pub backend: Box<dyn DiskBackend>,
-    /// Bytes: a nonzero multiple of 512, fixed for the launch.
+    /// Bytes: a nonzero multiple of 512 for disks, or any nonzero byte length for CD-ROMs, fixed for the launch.
     pub capacity: u64,
     /// Offer the read-only bit and no flush, discard or write-zeroes.
     pub read_only: bool,
@@ -69,6 +69,61 @@ pub(crate) struct Image {
     pub write_zeroes: bool,
     /// GET_ID's answer.
     pub id: [u8; 20],
+}
+
+/// Reads `buf.len()` bytes starting at `offset`, looping over short `DiskBackend::read` returns.
+pub(crate) fn read_exact_at(
+    backend: &dyn DiskBackend,
+    mut buf: &mut [u8],
+    mut offset: u64,
+) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        match backend.read(buf, offset)? {
+            0 => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "native disk read made zero progress",
+                ));
+            }
+            n if n <= buf.len() => {
+                buf = &mut buf[n..];
+                offset = offset
+                    .checked_add(n as u64)
+                    .ok_or_else(|| std::io::Error::other("disk offset overflow"))?;
+            }
+            _ => {
+                return Err(std::io::Error::other(
+                    "native disk read returned invalid progress",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Writes `buf.len()` bytes starting at `offset`, looping over short `DiskBackend::write` returns.
+pub(crate) fn write_exact_at(
+    backend: &dyn DiskBackend,
+    mut buf: &[u8],
+    mut offset: u64,
+) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        match backend.write(buf, offset)? {
+            0 => return Err(std::io::Error::other("native disk write made zero progress")),
+            n if n <= buf.len() => {
+                buf = &buf[n..];
+                offset = offset
+                    .checked_add(n as u64)
+                    .ok_or_else(|| std::io::Error::other("disk offset overflow"))?;
+            }
+            _ => {
+                return Err(std::io::Error::other(
+                    "native disk write returned invalid progress",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// qcow2's magic: "QFI" and 0xfb.
@@ -123,6 +178,33 @@ pub(crate) fn open_snapshot(id: &str, base: &Path) -> Result<Image> {
     image
 }
 
+fn open_detected(
+    id: &str,
+    path: &Path,
+    read_only: bool,
+    backing: Option<&Path>,
+    cdrom: bool,
+) -> Result<Image> {
+    let (file, head, tail) = if cdrom {
+        raw::inspect_cdrom(path)?
+    } else {
+        raw::inspect(path, read_only)?
+    };
+    match detect(&head, &tail) {
+        None if backing.is_some() => Err(format!(
+            "disk {}: a backing file needs a qcow2 image",
+            path.display()
+        )),
+        None if cdrom => raw::cdrom_image(file, path),
+        None => raw::image(file, path, read_only),
+        Some(Format::Qcow2) => qcow::image(file, path, read_only, backing, id),
+        Some(Format::Refused(name)) => Err(format!(
+            "disk {}: this looks like a {name} image; natemu reads raw and qcow2 (qemu-img convert -O qcow2 ...)",
+            path.display()
+        )),
+    }
+}
+
 /// [`open`] for the disk with id `id`, which its messages name (the `--set disk.ID.backing` hint).
 pub(crate) fn open_disk(
     id: &str,
@@ -142,19 +224,13 @@ pub(crate) fn open_disk(
         }
         qcow::create(path, base)?;
     }
-    let (file, head, tail) = raw::inspect(path, read_only)?;
-    match detect(&head, &tail) {
-        None if backing.is_some() => Err(format!(
-            "disk {}: a backing file needs a qcow2 image",
-            path.display()
-        )),
-        None => raw::image(file, path, read_only),
-        Some(Format::Qcow2) => qcow::image(file, path, read_only, backing, id),
-        Some(Format::Refused(name)) => Err(format!(
-            "disk {}: this looks like a {name} image; natemu reads raw and qcow2 (qemu-img convert -O qcow2 ...)",
-            path.display()
-        )),
-    }
+    open_detected(id, path, read_only, backing, false)
+}
+
+/// Opens read-only CD-ROM media at `path`, allowing nonzero raw lengths that are smaller than 512 bytes or not
+/// sector-aligned while still detecting refused containers and qcow2 images.
+pub(crate) fn open_cdrom(id: &str, path: &Path) -> Result<Image> {
+    open_detected(id, path, true, None, true)
 }
 
 /// Runs `f`, retrying for up to 2 s while it fails with "held by another process". Tests run in threads of one
@@ -221,5 +297,118 @@ mod tests {
         drop(image);
         assert!(open(&path, false, Some(&path)).is_err());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn open_cdrom_accepts_tiny_and_unaligned_raw_while_open_disk_rejects_them() {
+        for (name, bytes) in [
+            ("tiny1", vec![0xab; 1]),
+            ("tiny100", vec![0xcd; 100]),
+            ("unaligned700", vec![0xef; 700]),
+            ("unaligned2051", vec![0x5a; 2051]),
+        ] {
+            let path = temp(name, &bytes);
+            assert!(open_disk("d0", &path, true, None).is_err(), "{name}");
+            let img = open_cdrom("cd0", &path).unwrap();
+            assert_eq!(img.capacity, bytes.len() as u64);
+            assert!(img.read_only && !img.discard && !img.write_zeroes);
+            let mut got = vec![0u8; bytes.len()];
+            read_exact_at(&*img.backend, &mut got, 0).unwrap();
+            assert_eq!(got, bytes);
+            drop(img);
+            std::fs::remove_file(&path).unwrap();
+        }
+        // Empty files and refused containers are still rejected for CD-ROMs.
+        let empty = temp("cd-empty", &[]);
+        assert!(open_cdrom("cd0", &empty).is_err());
+        std::fs::remove_file(&empty).unwrap();
+
+        let vmdk = temp("cd-vmdk", &image(64, 0, b"KDMV"));
+        let e = open_cdrom("cd0", &vmdk).err().unwrap();
+        assert!(e.contains("VMDK"), "{e}");
+        std::fs::remove_file(&vmdk).unwrap();
+    }
+
+    #[test]
+    fn exact_helpers_loop_across_short_transfers_and_fail_on_zero_progress() {
+        use std::sync::Mutex;
+        struct ShortBackend {
+            data: Mutex<Vec<u8>>,
+            max_chunk: usize,
+            oversize: bool,
+        }
+        impl DiskBackend for ShortBackend {
+            fn read(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+                if self.oversize {
+                    return Ok(buf.len() + 1);
+                }
+                let data = self.data.lock().unwrap();
+                let start = offset as usize;
+                if start >= data.len() || self.max_chunk == 0 {
+                    return Ok(0);
+                }
+                let n = buf.len().min(self.max_chunk).min(data.len() - start);
+                buf[..n].copy_from_slice(&data[start..start + n]);
+                Ok(n)
+            }
+            fn write(&self, buf: &[u8], offset: u64) -> std::io::Result<usize> {
+                if self.oversize {
+                    return Ok(buf.len() + 1);
+                }
+                let mut data = self.data.lock().unwrap();
+                let start = offset as usize;
+                if start >= data.len() || self.max_chunk == 0 {
+                    return Ok(0);
+                }
+                let n = buf.len().min(self.max_chunk).min(data.len() - start);
+                data[start..start + n].copy_from_slice(&buf[..n]);
+                Ok(n)
+            }
+            fn sync(&self, _: bool) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn write_zeroes(&self, _: u64, _: u64) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let pattern: Vec<u8> = (0..17u8).collect();
+        let backend = ShortBackend {
+            data: Mutex::new(vec![0; 32]),
+            max_chunk: 3,
+            oversize: false,
+        };
+        write_exact_at(&backend, &pattern, 5).unwrap();
+        let mut out = vec![0; pattern.len()];
+        read_exact_at(&backend, &mut out, 5).unwrap();
+        assert_eq!(out, pattern);
+
+        let stalled = ShortBackend {
+            data: Mutex::new(vec![0; 16]),
+            max_chunk: 0,
+            oversize: false,
+        };
+        assert_eq!(
+            read_exact_at(&stalled, &mut out[..4], 0).unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(
+            write_exact_at(&stalled, &[1; 4], 0).unwrap_err().kind(),
+            std::io::ErrorKind::Other
+        );
+
+        let bogus = ShortBackend {
+            data: Mutex::new(vec![0; 16]),
+            max_chunk: 1,
+            oversize: true,
+        };
+        assert_eq!(
+            read_exact_at(&bogus, &mut out[..4], 0).unwrap_err().kind(),
+            std::io::ErrorKind::Other
+        );
+        assert_eq!(
+            write_exact_at(&bogus, &[1; 4], 0).unwrap_err().kind(),
+            std::io::ErrorKind::Other
+        );
     }
 }

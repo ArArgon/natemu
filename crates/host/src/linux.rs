@@ -64,6 +64,22 @@ const BLOCK_SLOT: u8 = 1;
 const NET_SLOT: u8 = 2;
 const RNG_SLOT: u8 = 3;
 
+/// The controller bus a disk attaches to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DiskBus {
+    #[default]
+    Virtio,
+    Sata,
+}
+
+/// Whether a drive presents a writable/read-only disk or read-only optical CD-ROM media.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DiskMedia {
+    #[default]
+    Disk,
+    Cdrom,
+}
+
 /// One disk of the guest: the list order is the order the guest names them (`/dev/vda`, `vdb`, ...).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiskSpec {
@@ -79,11 +95,34 @@ pub struct DiskSpec {
     /// Throw-away writes (QEMU's snapshot=on): `path` is the read-only base of a new overlay in the temporary folder,
     /// deleted as soon as it is open, so the guest's writes vanish when the VM exits. Not with `readonly` or `backing`.
     pub snapshot: bool,
+    pub bus: DiskBus,
+    pub media: DiskMedia,
 }
 
 impl DiskSpec {
     /// Its image (a new overlay created first when `backing` names a base and a writable `path` does not exist).
     fn open(&self) -> Result<crate::disk::Image> {
+        if self.media == DiskMedia::Cdrom {
+            if self.bus != DiskBus::Sata {
+                return Err(format!(
+                    "disk {}: cdrom media requires bus = \"sata\"",
+                    self.id
+                ));
+            }
+            if !self.readonly {
+                return Err(format!(
+                    "disk {}: cdrom media is always read-only",
+                    self.id
+                ));
+            }
+            if self.backing.is_some() || self.snapshot {
+                return Err(format!(
+                    "disk {}: cdrom media supports neither backing nor snapshot",
+                    self.id
+                ));
+            }
+            return crate::disk::open_cdrom(&self.id, &self.path);
+        }
         if self.snapshot {
             if self.readonly || self.backing.is_some() {
                 return Err(format!(
@@ -144,10 +183,13 @@ const SHARED_INTX: bool = true;
 /// Which devices a launch has and on what transport. The input of [`place`].
 struct Wanted {
     rng: Option<Transport>,
+    /// Only virtio disks (`DiskBus::Virtio`); SATA disks share the single AHCI function below.
     disks: Vec<Transport>,
     net: Option<Transport>,
     /// Each console's id (for messages) and transport.
     consoles: Vec<(String, Transport)>,
+    /// One AHCI PCI controller when at least one `DiskBus::Sata` disk/CD-ROM is configured.
+    ahci: bool,
     /// The test function (`debug.io.pci_testdev`, [`Boot::debug`]).
     testdev: bool,
     /// The mapped-memory test function (`debug.io.mapped_testdev`, [`Boot::debug`]).
@@ -169,6 +211,7 @@ impl Wanted {
             disks: if disk { vec![t.disk] } else { vec![] },
             net: net.then_some(t.net),
             consoles: vec![],
+            ahci: false,
             testdev: false,
             mapped_testdev: false,
             display: false,
@@ -183,6 +226,7 @@ enum Kind {
     Disk(usize),
     Net,
     Console(usize),
+    Ahci,
     /// The test function's two functions ([`crate::pci::testdev`]): no virtio device, no INTx line.
     TestDev,
     /// The mapped-memory test function ([`crate::pci::mapped_testdev`]): function 0 of its slot, no INTx line.
@@ -314,6 +358,18 @@ fn place_lines(w: &Wanted, shared: bool) -> Result<Vec<Placed>> {
             page += 1;
         }
         out.push(p);
+    }
+    if w.ahci {
+        let slot = slots.next().ok_or_else(|| {
+            "AHCI controller: PCI slots 1-31 are all used; fewer disks or consoles on pci".to_string()
+        })?;
+        out.push(Placed {
+            kind: Kind::Ahci,
+            pci: true,
+            slot,
+            res: BLOCK_RESOURCE,
+            intx: 0,
+        });
     }
     // INTx lines. A slot 1-3 function keeps its old line unless an MMIO device holds it.
     let held: Vec<u32> = out.iter().filter(|p| !p.pci).map(|p| p.res.gsi).collect();
@@ -653,13 +709,19 @@ impl Boot {
         let t = self.transports;
         place(&Wanted {
             rng: self.rng.then_some(t.rng),
-            disks: self.disks.iter().map(|d| d.transport).collect(),
+            disks: self
+                .disks
+                .iter()
+                .filter(|d| d.bus == DiskBus::Virtio)
+                .map(|d| d.transport)
+                .collect(),
             net: self.net.then_some(t.net),
             consoles: self
                 .consoles
                 .iter()
                 .map(|c| (c.id.clone(), c.transport))
                 .collect(),
+            ahci: self.disks.iter().any(|d| d.bus == DiskBus::Sata),
             testdev: self.debug.io.pci_testdev,
             mapped_testdev: self.debug.io.mapped_testdev,
             display: self.display.is_some(),
@@ -706,6 +768,31 @@ impl Boot {
                 "--speculation-barriers: this host lacks FEAT_SB (ID_AA64ISAR1_EL1.SB)"
                     .into(),
             );
+        }
+        let mut sata_count = 0usize;
+        for d in &self.disks {
+            if d.bus == DiskBus::Sata {
+                sata_count += 1;
+            }
+            if d.media == DiskMedia::Cdrom {
+                if d.bus != DiskBus::Sata {
+                    return Err(format!("disk {}: cdrom media requires bus = \"sata\"", d.id));
+                }
+                if !d.readonly {
+                    return Err(format!("disk {}: cdrom media is always read-only", d.id));
+                }
+                if d.backing.is_some() || d.snapshot {
+                    return Err(format!(
+                        "disk {}: cdrom media supports neither backing nor snapshot",
+                        d.id
+                    ));
+                }
+            }
+        }
+        if sata_count > 32 {
+            return Err(format!(
+                "at most 32 SATA disks/CD-ROMs are supported on AHCI; found {sata_count}"
+            ));
         }
         Ok(())
     }
@@ -919,6 +1006,9 @@ impl Boot {
             fw.install(&mut devices)?;
         }
         let mut virtio = Vec::new();
+        let mut ahci = None;
+        let virtio_disks: Vec<&DiskSpec> =
+            self.disks.iter().filter(|d| d.bus == DiskBus::Virtio).collect();
         let mut serials = Vec::new();
         let mut bus = crate::pci::Bus::with_window(window);
         let mut mapped = crate::pci::Mapped { regions: Vec::new(), publishes: Arc::default() };
@@ -948,10 +1038,25 @@ impl Boot {
                 continue;
             }
             let gsi = if p.pci { p.intx } else { p.res.gsi } as usize;
+            if p.kind == Kind::Ahci {
+                let mut ports = Vec::new();
+                for d in self.disks.iter().filter(|d| d.bus == DiskBus::Sata) {
+                    let mut image = d.open()?;
+                    unique_serial(&mut image.id, &mut serials);
+                    ports.push(crate::ahci::PortSpec {
+                        image,
+                        cdrom: d.media == DiskMedia::Cdrom,
+                    });
+                }
+                let controller = crate::ahci::Ahci::new(ports, Arc::new(irqs.clone()), gsi, p.slot)?;
+                bus.add(p.slot, 0, controller.clone())?;
+                ahci = Some(controller);
+                continue;
+            }
             let v = match p.kind {
                 Kind::Rng => crate::virtio::Virtio::rng(irqs.clone(), gsi),
                 Kind::Disk(k) => {
-                    let mut image = self.disks[k].open()?;
+                    let mut image = virtio_disks[k].open()?;
                     unique_serial(&mut image.id, &mut serials);
                     let disk = crate::virtio::Virtio::block_image(irqs.clone(), gsi, image)?;
                     if p.pci {
@@ -960,7 +1065,9 @@ impl Boot {
                     }
                     disk
                 }
-                Kind::TestDev | Kind::MappedTestDev | Kind::Display => unreachable!("added above"),
+                Kind::TestDev | Kind::MappedTestDev | Kind::Display | Kind::Ahci => {
+                    unreachable!("added above")
+                }
                 Kind::Net => {
                     let (v, port) = crate::virtio::Virtio::network(
                         irqs.clone(),
@@ -1019,6 +1126,7 @@ impl Boot {
             irqs,
             board,
             virtio,
+            ahci,
             net: Mutex::new(net),
             fexc: self.fexc,
             max_block: self.max_block,
@@ -1088,6 +1196,7 @@ pub struct Prepared {
     irqs: crate::irq::Irqs,
     board: clock::Board,
     virtio: Vec<Arc<crate::virtio::Virtio>>,
+    ahci: Option<Arc<crate::ahci::Ahci>>,
     /// The network backend, taken by the run.
     net: Mutex<Option<crate::virtio::Slirp>>,
     fexc: PathBuf,
@@ -1436,6 +1545,19 @@ impl Prepared {
                     })
                 })
                 .collect();
+            // The AHCI controller runs its own owner thread beside virtio.
+            let ahci_thread = self.ahci.as_ref().map(|controller| {
+                scope.spawn(|| {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        controller.run(backing, &machine, &stops, &self.cancel)
+                    }))
+                    .unwrap_or_else(|_| Err("ahci owner panicked".into()));
+                    if result.is_err() {
+                        owners::cancel_owners(&self.cancel);
+                    }
+                    result
+                })
+            });
             // The network backend ends once the device stops or drains.
             let net = self.net.lock().unwrap().take().map(|backend| {
                 scope.spawn(|| {
@@ -1480,8 +1602,11 @@ impl Prepared {
             for device in &self.virtio {
                 device.stop();
             }
+            if let Some(controller) = &self.ahci {
+                controller.stop();
+            }
             let mut io_result = Ok(());
-            for thread in io.into_iter().chain(net) {
+            for thread in io.into_iter().chain(ahci_thread).chain(net) {
                 let result = thread
                     .join()
                     .unwrap_or_else(|_| Err("virtio owner panicked".into()));
@@ -1709,6 +1834,8 @@ mod tests {
             readonly,
             backing: backing.map(Into::into),
             snapshot: false,
+            bus: DiskBus::Virtio,
+            media: DiskMedia::Disk,
         };
         // Read-only: never created.
         let e = spec(true, Some(&base)).open().err().unwrap();
@@ -1743,6 +1870,8 @@ mod tests {
             readonly,
             backing: backing.map(Into::into),
             snapshot: true,
+            bus: DiskBus::Virtio,
+            media: DiskMedia::Disk,
         };
         let leftovers = || {
             std::fs::read_dir(std::env::temp_dir())
@@ -1776,6 +1905,33 @@ mod tests {
                 "{e}"
             );
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_cdrom_disk_requires_sata_readonly_without_backing_or_snapshot() {
+        let dir = std::env::temp_dir().join(format!("natemu-linux-cdrom-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let iso = dir.join("tiny.iso");
+        std::fs::write(&iso, vec![0x42u8; 700]).unwrap();
+        let make = |bus, readonly, backing: Option<PathBuf>, snapshot| DiskSpec {
+            id: "cd0".into(),
+            path: iso.clone(),
+            transport: Transport::Pci,
+            readonly,
+            backing,
+            snapshot,
+            bus,
+            media: DiskMedia::Cdrom,
+        };
+        assert!(make(DiskBus::Virtio, true, None, false).open().err().unwrap().contains("requires bus = \"sata\""));
+        assert!(make(DiskBus::Sata, false, None, false).open().err().unwrap().contains("always read-only"));
+        assert!(make(DiskBus::Sata, true, Some(iso.clone()), false).open().err().unwrap().contains("neither backing nor snapshot"));
+        assert!(make(DiskBus::Sata, true, None, true).open().err().unwrap().contains("neither backing nor snapshot"));
+        let img = make(DiskBus::Sata, true, None, false).open().unwrap();
+        assert_eq!(img.capacity, 700);
+        assert!(img.read_only && !img.discard && !img.write_zeroes);
+        drop(img);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2109,7 +2265,16 @@ mod tests {
         let disk = |k: usize, transport| {
             let path = dir.join(format!("disk{k}.raw"));
             std::fs::write(&path, vec![0u8; 1 << 20]).unwrap();
-            DiskSpec { id: format!("disk{k}"), path, transport, readonly: false, backing: None, snapshot: false }
+            DiskSpec {
+                id: format!("disk{k}"),
+                path,
+                transport,
+                readonly: false,
+                backing: None,
+                snapshot: false,
+                bus: DiskBus::Virtio,
+                media: DiskMedia::Disk,
+            }
         };
         let describe = |all_pci: bool| {
             let mut boot = Boot::new(&resident, "fexc", boot::tests::image(0x1000));
@@ -2330,6 +2495,7 @@ mod placement_tests {
             disks: disks.to_vec(),
             net: Some(other),
             consoles: vec![],
+            ahci: false,
             testdev: false,
             mapped_testdev: false,
             display: false,
@@ -2546,7 +2712,7 @@ mod placement_tests {
         for (w, slot) in [
             (wanted(&[], Mmio), 1),
             (wanted(&[Mmio; 3], Mmio), 1),
-            (Wanted { rng: Some(Pci), disks: vec![], net: None, consoles: vec![], testdev: false, mapped_testdev: false, display: false, chipset: None }, 1),
+            (Wanted { rng: Some(Pci), disks: vec![], net: None, consoles: vec![], ahci: false, testdev: false, mapped_testdev: false, display: false, chipset: None }, 1),
             (wanted(&[], Pci), 1),
             (wanted(&[Pci], Pci), 4),
             (wanted(&[Pci; 3], Pci), 6),
@@ -2776,6 +2942,28 @@ mod placement_tests {
         }
         let full = Wanted { testdev: true, ..with_consoles(&[Pci; 28], Pci, &[Pci]) };
         assert_eq!(place(&full).unwrap_err(), "debug.pci_testdev: PCI slots 1-31 are all used");
+    }
+    /// AHCI is absent unless at least one SATA disk exists, and when present sits on PCI after the consoles with its
+    /// own INTx line (so even an MMIO-virtio kernel boot exposes the PCI root bridge and `_PRT` entry for AHCI).
+    #[test]
+    fn ahci_places_after_consoles_and_needs_sata_disks() {
+        let base = wanted(&[Mmio], Mmio);
+        let with_ahci = place(&Wanted { ahci: true, ..base }).unwrap();
+        let ahci = with_ahci.iter().find(|q| q.kind == Kind::Ahci).unwrap();
+        assert!(ahci.pci && ahci.slot == 4);
+        let plan = plan_tables(1, boot::ACPI_NVS.0, &with_ahci, 1 << 30).unwrap();
+        assert!(plan.layout.pci, "SATA-only/MMIO-virtio boot must enable PCI root bridge");
+        assert_eq!(plan.functions, vec![(ahci.slot, ahci.intx)]);
+
+        let fw_mixed = place(&Wanted {
+            ahci: true,
+            chipset: Some(crate::pci::chipset::SLOT),
+            ..with_consoles(&[Pci; 2], Pci, &[Pci])
+        })
+        .unwrap();
+        collision_free(&fw_mixed);
+        let ahci_fw = fw_mixed.iter().find(|q| q.kind == Kind::Ahci).unwrap();
+        assert_eq!(ahci_fw.slot, 7);
     }
 }
 

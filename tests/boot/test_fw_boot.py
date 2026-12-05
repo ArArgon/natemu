@@ -57,6 +57,10 @@ def test_the_guest_checks_pass_and_each_wrong_value_fails():
     assert fw.judge_guest(f, 'natemu', 4, fw.FADT_GAS['natemu']) == []
     for wrong in (',0,0,0,', ',2,2,2,', ''):        # the FADT before December 2, one size wrong, a table with no X_ registers
         assert any('FADT access sizes' in d for d in fw.judge_guest(dict(f, gas=wrong), 'natemu', 4, fw.FADT_GAS['natemu']))
+    f_sata = dict(f, root='/dev/sda1')
+    assert fw.judge_guest(f_sata, 'natemu', 4, expect_dev='sda') == []
+    assert any('sda' in d for d in fw.judge_guest(dict(f_sata, disk='missing'), 'natemu', 4, expect_dev='sda'))
+    assert any('root file system' in d for d in fw.judge_guest(dict(f_sata, root='/dev/vda1'), 'natemu', 4, expect_dev='sda'))
 
 
 REBOOT = ('[    0.000000] Linux version 6.12 (a)\nlogin: \n[    0.000000] Linux version 6.12 (a)\nlogin: \n')
