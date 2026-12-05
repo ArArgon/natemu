@@ -31,8 +31,8 @@ plan, L3; programs in tools/bench/smp/ports.py).
   bitmap: #GP(0)), and CS/DS-prefixed near branches (admission).
 - `pages` (natemu only, the owner's rule of October 29 and its amendment; a CPL 0 program on its own tables): unassigned
   pages (the legacy hole, 0xC0000000 above RAM (2 GiB, or 4 MiB), 0x80_0000_0000 above 4 GiB, 0xFED00000) read through the
-  shared all-ones shadow by CMP, LODS, REPE CMPSB, MOVUPS and a load-op ADD (one fill each, counted), MOV writes ignored and
-  counted, RMW/XCHG/STOS refused, strict read and write stops; a read crossing from RAM's last page; two vCPUs each filling;
+  shared all-ones shadow by CMP, LODS, REPE CMPSB, MOVUPS and a load-op ADD (one fill each, counted), MOV and STOS writes ignored and
+  counted, RMW/XCHG refused, strict read and write stops; a read crossing from RAM's last page; two vCPUs each filling;
   the xAPIC page disabled and in x2APIC mode (all-ones from the LAPIC, never shadowed, not counted) and a device at
   0xFEC00000, the I/O APIC's (L4a; never shadowed); the shadow drops: a write after a fill, a remap after INVLPG and after a CR3 reload (hole to
   RAM, RAM to hole), an APIC base moved onto a filled page, and two vCPUs with different APIC bases.
@@ -389,7 +389,7 @@ def page_cases():
         case(f'{k}-writes', writes.format(va=va), counted(gpa, 1, 3, halted(rcx=2**64 - 1)))
         case(f'{k}-rmw', f'mov rbx, {va}\nadd dword ptr [rbx + 8], 1', stopped('form', {}))
         case(f'{k}-xchg', f'mov rbx, {va}\nxchg dword ptr [rbx + 8], eax', stopped('atomic', {}))
-        case(f'{k}-stos', f'mov rdi, {va}\nmov ecx, 2\nrep stosb', stopped('form', {}))
+        case(f'{k}-stos', f'mov rdi, {va}\nmov ecx, 2\nrep stosb', counted(gpa, 0, 2, halted(rdi=va + 2, rcx=0)))
         case(f'{k}-strict-read', f'mov rbx, {va}\ncmp dword ptr [rbx + 8], -1', stopped('unassigned', {f'{gpa:#x}': (1, 0)}), ['--strict-unassigned'])
         case(f'{k}-strict-write', f'mov rbx, {va}\nmov dword ptr [rbx + 8], eax', stopped('unassigned', {f'{gpa:#x}': (0, 1)}), ['--strict-unassigned'])
     # A read crossing from RAM's last page into [R, 4 GiB): RAM's bytes, then all-ones.
