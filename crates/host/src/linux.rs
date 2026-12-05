@@ -1469,6 +1469,9 @@ impl Prepared {
             for device in &self.virtio {
                 device.stop();
             }
+            if let Some(controller) = &self.ahci {
+                controller.stop();
+            }
             stops.end(v);
             // X4: one vCPU's end ends the machine's run; the first to end (not cancelled) is reported as the run's cause.
             if !matches!(stop, Ok(Stop::Cancelled)) {
@@ -1609,7 +1612,7 @@ impl Prepared {
             for thread in io.into_iter().chain(ahci_thread).chain(net) {
                 let result = thread
                     .join()
-                    .unwrap_or_else(|_| Err("virtio owner panicked".into()));
+                    .unwrap_or_else(|_| Err("device owner panicked".into()));
                 if io_result.is_ok() {
                     io_result = result;
                 }

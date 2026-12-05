@@ -80,19 +80,22 @@ natemu loses the run's changes.
 
 Cases are in `tests/boot/family.toml`; the long ones are in the campaign tier, never in the gate.
 
-- Debian 13 from disk through GRUB at 1, 2, 4 vCPUs (`fw-debian-natemu-*`, `fw-debian-reboot-natemu`,
-  `fw-debian-vars-natemu`); firmware to login 17.8 s at 1 vCPU on the Mac mini M4, QEMU 38.6 s
-  ([benchmarks](../dev/benchmarks.md)).
-- The Debian 13.7 netinst and Fedora 45 Server installers boot from their ISOs as read-only virtio disks (no CD-ROM
-  device exists), install offline and from the network, and the installed disks boot by the installers' own entries
-  (`fw-install-*-natemu`, `fw-installer-*`, `fw-installer-gui-*`). Both installers write the removable-media path too, so
-  they also boot with RAM-only variables; the Debian install's own entry is lost without `nvram`.
-- The Windows PE probe reached its command prompt and a Windows 10 IoT LTSC ISO reached Setup.
+- Debian 13 from disk through GRUB at 1, 2, 4 vCPUs (`fw-debian-natemu-*`, `fw-debian-sata-natemu`,
+  `fw-debian-reboot-natemu`, `fw-debian-vars-natemu`); firmware to login 17.8 s at 1 vCPU on the Mac mini M4, QEMU
+  38.6 s ([benchmarks](../dev/benchmarks.md)).
+- The Debian 13.7 netinst and Fedora 45 Server installers boot from their ISOs as read-only virtio disks (`fw-installer-*`)
+  or ATAPI SATA CD-ROMs (`fw-installer-cdrom-natemu`), install offline and from the network, and the installed disks
+  boot by the installers' own entries (`fw-install-*-natemu`, `fw-installer-*`, `fw-installer-gui-*`). Both installers
+  write the removable-media path too, so they also boot with RAM-only variables; the Debian install's own entry is lost
+  without `nvram`.
+- Windows PE and Windows 10 IoT LTSC probes reach `cmd.exe` and Windows Setup over AHCI ATAPI CD-ROMs (`cdboot.efi` ->
+  `bootmgr.efi`). With legacy ISA devices (`COM1`, `RTC_`, `PEVT`, `KBD_`, `MOU_`) nested under `\_SB.PCI0.ISA_`
+  (`_ADR = 0x0001_0000`) in firmware DSDTs, Windows `pci.sys` enumerates PCI cleanly and `storahci.sys` / `cdrom.sys`
+  start the AHCI controller, mount both ATAPI CD-ROMs (`UDF` + `CDFS`), and detect the SATA hard disk in `diskpart`.
 
 ## Open items
 
-- M4 (Windows, [roadmap](../roadmap.md)): install to a disk (a storage driver or virtio drivers), keyboard input after
-  the desktop, Secure Boot.
+- M4 (Windows, [roadmap](../roadmap.md)): install to a disk, keyboard input after the desktop, Secure Boot.
 - A device copy can publish before stale code is drained (the windowless guest copy race, found in M3; unfixed).
 - The `NvVars` file OVMF writes on the ESP can bring older variables
   back onto a new `nvram` file on a disk that has booted before.

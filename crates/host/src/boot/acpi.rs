@@ -278,8 +278,10 @@ pub struct RootBridge<'a> {
 
 /// `\_SB.PCI0` (ACPI 6.5 6.1.5, 6.2.13; PCI Firmware 3.x 4.1): the root bridge of the one bus, with its resources and
 /// the interrupt routing of `root.functions`, each function's (slot, GSI), forwarding `root.window` (the kernel window
-/// in kernel boots, the firmware's in firmware boots: [`build_firmware`]).
-fn pci0(root: RootBridge, firmware: bool) -> Vec<u8> {
+/// in kernel boots, the firmware's in firmware boots: [`build_firmware`]). In firmware boots, `isa` holds the legacy ISA
+/// devices under the PIIX3 ISA bridge (`Device (ISA_)` at `_ADR = SLOT << 16`) so their I/O ports sit downstream of
+/// `PCI0`'s decoded window rather than conflicting as `\_SB` siblings.
+fn pci0(root: RootBridge, firmware: bool, isa: &[Vec<u8>]) -> Vec<u8> {
     use aml::*;
     let pci = root.functions;
     // WordBusNumber (ResourceProducer, MinFixed, MaxFixed, PosDecode, 0, 0, 0, 0, 1): 6.4.3.5.3, type 2, flags 0x0c (bit 0 clear: producer).
@@ -332,15 +334,21 @@ fn pci0(root: RootBridge, firmware: bool) -> Vec<u8> {
             })
             .collect::<Vec<_>>(),
     );
-    device(
-        b"PCI0",
-        &[
-            name(b"_HID", eisa_id("PNP0A03")),
-            name(b"_UID", integer(0)),
-            name(b"_CRS", buffer(&crs)),
-            name(b"_PRT", prt),
-        ],
-    )
+    let mut children = vec![
+        name(b"_HID", eisa_id("PNP0A03")),
+        name(b"_UID", integer(0)),
+        name(b"_CRS", buffer(&crs)),
+        name(b"_PRT", prt),
+    ];
+    if firmware && !isa.is_empty() {
+        let mut isa_body = vec![name(
+            b"_ADR",
+            integer(u64::from(crate::pci::chipset::SLOT) << 16),
+        )];
+        isa_body.extend_from_slice(isa);
+        children.push(device(b"ISA_", &isa_body));
+    }
+    device(b"PCI0", &children)
 }
 
 /// The DSDT (5.2.11.1, revision 2: 64-bit integers): `\_S5`, COM1, the RTC, the `board`'s optional devices and one
@@ -392,12 +400,12 @@ fn dsdt(
             name(b"_CRS", buffer(&crs)),
         ],
     );
-    let mut sb = vec![com1, rtc];
+    let mut isa = vec![com1, rtc];
     if board.pvpanic {
         // pvpanic (QEMU's ISA device): IO (Decode16, 0x505, 0x505, 1, 1), end tag; present and functioning.
         let [lo, hi] = crate::pvpanic::PORT.to_le_bytes();
         let crs = [0x47, 0x01, lo, hi, lo, hi, 0x01, 0x01, 0x79, 0x00];
-        sb.push(device(
+        isa.push(device(
             b"PEVT",
             &[
                 name(b"_HID", string("QEMU0001")),
@@ -425,17 +433,27 @@ fn dsdt(
         ]
         .concat();
         let mou = [&irq(crate::ps2::MOUSE_IRQ)[..], &[0x79, 0x00]].concat();
-        sb.push(device(
+        isa.push(device(
             b"KBD_",
             &[name(b"_HID", eisa_id("PNP0303")), name(b"_CRS", buffer(&kbd))],
         ));
-        sb.push(device(
+        isa.push(device(
             b"MOU_",
             &[name(b"_HID", eisa_id("PNP0F13")), name(b"_CRS", buffer(&mou))],
         ));
     }
-    if let Some(root) = pci {
-        sb.push(pci0(root, firmware));
+    let mut sb = Vec::new();
+    if firmware {
+        if let Some(root) = pci {
+            sb.push(pci0(root, true, &isa));
+        } else {
+            sb.extend(isa);
+        }
+    } else {
+        sb.extend(isa);
+        if let Some(root) = pci {
+            sb.push(pci0(root, false, &[]));
+        }
     }
     for d in virtio {
         // Memory32Fixed(ReadWrite, base, 4096), ExtendedInterrupt(ResourceConsumer,
@@ -1058,6 +1076,36 @@ mod tests {
             assert!(0x0d00 <= PM_BASE && u32::from(PM_BASE) + 0x3f <= 0xffff);
             let k = build_tables(1, ACPI_NVS.0, &[], Some(root), false, board);
             assert_eq!(count(dsdt_of(&k), &IO_WINDOW_CRS[..6]), usize::from(io_window));
+        }
+    }
+
+    #[test]
+    fn firmware_dsdt_nests_isa_devices_under_pci0() {
+        let root = RootBridge {
+            functions: &[(2, 17)],
+            io_window: false,
+            window: Window::KERNEL,
+        };
+        let board = Board {
+            pvpanic: true,
+            ps2: true,
+        };
+        let fw = build_firmware(1, Some(root), board);
+        let fw_dsdt = dsdt_of(&fw);
+        let kern = build_tables(1, ACPI_NVS.0, &[], Some(root), false, board);
+        let kern_dsdt = dsdt_of(&kern);
+        assert!(has(fw_dsdt, b"ISA_\x08_ADR\x0c\x00\x00\x01\x00"));
+        assert!(!has(kern_dsdt, b"ISA_"));
+        let pci0_pos = fw_dsdt.windows(4).position(|w| w == b"PCI0").unwrap();
+        let isa_pos = fw_dsdt.windows(4).position(|w| w == b"ISA_").unwrap();
+        let c000_pos = fw_dsdt.windows(4).position(|w| w == b"C000").unwrap();
+        assert!(pci0_pos < isa_pos && isa_pos < c000_pos);
+        let kern_pci0_pos = kern_dsdt.windows(4).position(|w| w == b"PCI0").unwrap();
+        for dev in [b"COM1", b"RTC_", b"PEVT", b"KBD_", b"MOU_"] {
+            let pos = fw_dsdt.windows(4).position(|w| w == dev).unwrap();
+            assert!(isa_pos < pos && pos < c000_pos, "{dev:?} must sit inside ISA_");
+            let kpos = kern_dsdt.windows(4).position(|w| w == dev).unwrap();
+            assert!(kpos < kern_pci0_pos, "{dev:?} must sit before PCI0 in kernel DSDT");
         }
     }
 

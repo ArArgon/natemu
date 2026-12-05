@@ -393,9 +393,11 @@ to standard output with the flag, leave `--serial` out.
 
 ### The device list and guest names
 
-The guest names disks in list order: the first `[[disk]]` is `/dev/vda`, the second `/dev/vdb`, and so on.
-Inserting a disk in the middle renumbers every later one, so a `root=` on the command line must
-follow the list. Name devices by `id` only in the file and in `--set`; the guest never sees ids.
+The guest names disks in list order per device class: virtio disks (`bus = "virtio"`, the default for `media = "disk"`)
+appear as `/dev/vda`, `/dev/vdb`, and so on; SATA hard disks (`bus = "sata"`) appear as `/dev/sda`, `/dev/sdb`, and so on;
+and ATAPI CD-ROMs (`media = "cdrom"`, which defaults to `bus = "sata"`) appear as `/dev/sr0`, `/dev/sr1`, and so on.
+Inserting a disk in the middle renumbers later devices of that class, so a `root=` on the command line must follow the
+list. Name devices by `id` only in the file and in `--set`; the guest never sees ids.
 
 ## Overriding with `--set`
 
@@ -485,9 +487,10 @@ none) and the key. All of these are found before the VM starts, and the process 
 
 ## Limits
 
-- At most 6 disks on MMIO and 29 on PCI. Over either, the launch is refused with
+- At most 6 virtio disks on MMIO and 29 on PCI, and at most 32 SATA/CD-ROM disks on the single AHCI PCI controller (sharing PCI slots 1–31 with any virtio-PCI devices, consoles, and display). Over the virtio or slot limit, the launch is refused with
   `at most 6 disks on mmio (interrupt lines 16-23); use pci for more` (or
-  `PCI slots 1-31 are all used: at most 29 disks on pci`).
+  `PCI slots 1-31 are all used: at most 29 disks on pci`), and over 32 SATA/CD-ROM devices with
+  `at most 32 SATA disks/CD-ROMs are supported on AHCI; found N`.
 - One NIC and one entropy device.
 - A console on MMIO needs one of the interrupt lines 16-23 that no other MMIO device holds, and one on
   PCI a slot after the disks'; a launch without one is refused, naming the console.
@@ -524,7 +527,7 @@ none) and the key. All of these are found before the VM starts, and the process 
 - **Heavy writes to a new image can pause for seconds.** A sparse raw image, or a qcow2 image that is
   still growing, gets its space from macOS as the guest writes. While the guest's disk flush is being
   written out, macOS holds those writes back. A busy Mac can take 10–20 s to write the flush out, and
-  the guest then waits that long (natemu reports `virtio-block: slow host disk` past 2 s; it gives up
+  the guest then waits that long (natemu reports `virtio-block: slow host disk` or `ahci: slow host disk` past 2 s; it gives up
   on a single disk operation only after 2 minutes). Writes into space the image already holds don't
   wait, so preallocating the image (`mkfile 16g disk.raw` for raw, or `qemu-img create -f qcow2 -o
   preallocation=full disk.qcow2 16G` for qcow2) keeps writes going; a guest that waits for its own

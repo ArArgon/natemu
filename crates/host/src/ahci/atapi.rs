@@ -26,17 +26,25 @@ fn atapi_ok() -> D2hFis {
     }
 }
 
-fn check_condition(sense: &mut Sense, key: u8, asc: u8, ascq: u8) -> CommandPlan {
+fn atapi_error(sense: &mut Sense, key: u8, asc: u8, ascq: u8) -> D2hFis {
     *sense = Sense { key, asc, ascq };
+    D2hFis {
+        lba_mid: 0x14,
+        lba_high: 0xEB,
+        count_low: 0x03,
+        ..D2hFis::error(key << 4)
+    }
+}
+
+pub(super) fn medium_error(sense: &mut Sense) -> D2hFis {
+    atapi_error(sense, 0x03, 0x11, 0x00)
+}
+
+fn check_condition(sense: &mut Sense, key: u8, asc: u8, ascq: u8) -> CommandPlan {
     CommandPlan::Complete {
         data: Vec::new(),
         pio: false,
-        fis: D2hFis {
-            lba_mid: 0x14,
-            lba_high: 0xEB,
-            count_low: 0x03,
-            ..D2hFis::error(key << 4)
-        },
+        fis: atapi_error(sense, key, asc, ascq),
     }
 }
 

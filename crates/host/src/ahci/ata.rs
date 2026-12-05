@@ -221,7 +221,10 @@ pub(super) fn decode(
                 return abrt();
             }
             let blocks = u16::from_le_bytes([cfis[12], cfis[13]]) as usize;
-            let xfer_len = (blocks * 512).min(prdt_bytes);
+            if blocks != 1 {
+                return abrt();
+            }
+            let xfer_len = 512usize.min(prdt_bytes);
             CommandPlan::Trim {
                 xfer_len,
                 total_sectors,

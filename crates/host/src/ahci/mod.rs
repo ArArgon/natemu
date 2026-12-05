@@ -29,10 +29,7 @@ use crate::{
 use std::{
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
-        atomic::{
-            AtomicBool,
-            Ordering::{Relaxed, SeqCst},
-        },
+        atomic::{AtomicBool, Ordering::SeqCst},
         mpsc::{self, Receiver, SyncSender},
     },
     thread::JoinHandle,
@@ -391,6 +388,7 @@ struct WorkerDone {
 struct Board {
     running: Vec<(usize, Instant, &'static str, u64)>,
     finished: Vec<WorkerDone>,
+    in_flight: usize,
     abandoned: bool,
     overran: bool,
     limit: Duration,
@@ -401,6 +399,7 @@ impl Default for Board {
         Self {
             running: Vec::new(),
             finished: Vec::new(),
+            in_flight: 0,
             abandoned: false,
             overran: false,
             limit: CALL_LIMIT,
@@ -439,11 +438,16 @@ impl Pool {
     }
 
     fn submit(&self, ticket: WorkerTicket) -> Result<()> {
-        self.jobs
+        lock(&self.board).in_flight += 1;
+        let res = self
+            .jobs
             .as_ref()
-            .ok_or("closed ahci workers")?
-            .try_send(ticket)
-            .map_err(|e| format!("ahci submission: {e}"))
+            .ok_or_else(|| "closed ahci workers".to_string())
+            .and_then(|tx| tx.try_send(ticket).map_err(|e| format!("ahci submission: {e}")));
+        if res.is_err() {
+            lock(&self.board).in_flight -= 1;
+        }
+        res
     }
 
     fn take(&self) -> Vec<WorkerDone> {
@@ -462,6 +466,10 @@ impl Pool {
                 .overran
                 .then(|| format!("a call that finished past the {limit:?} limit")),
         }
+    }
+
+    fn has_in_flight(&self) -> bool {
+        lock(&self.board).in_flight > 0
     }
 
     fn abandon(&mut self) -> String {
@@ -530,6 +538,7 @@ fn work(queue: &Mutex<Receiver<WorkerTicket>>, shared: &Mutex<Board>, bell: &Bel
         let start = {
             let mut b = lock(shared);
             if b.abandoned {
+                b.in_flight -= 1;
                 return;
             }
             let start = Instant::now();
@@ -561,6 +570,7 @@ fn work(queue: &Mutex<Receiver<WorkerTicket>>, shared: &Mutex<Board>, bell: &Bel
                 id: ticket.id,
                 result,
             });
+            b.in_flight -= 1;
         }
         bell.ring();
     }
@@ -664,7 +674,10 @@ impl PortState {
             v |= PXCMD_POD;
         }
         if self.fre {
-            v |= PXCMD_FRE | PXCMD_FR;
+            v |= PXCMD_FRE;
+        }
+        if self.fre || self.active_io() {
+            v |= PXCMD_FR;
         }
         if self.st || self.st_draining {
             v |= PXCMD_CR;
@@ -958,7 +971,7 @@ impl Ahci {
                         || p.worker_in_flight
                         || p.copy_in_flight
                         || p.st_draining
-                        || (p.initial_fis_pending && p.fre && bme)
+                        || (p.initial_fis_pending && p.fre && bme && !p.error_halted)
                 }));
         match (active, s.busy.is_some()) {
             (true, false) => s.busy = Some(self.irqs.busy()),
@@ -1080,8 +1093,12 @@ impl Ahci {
                 let want_fre = val & PXCMD_FRE != 0;
                 if want_fre {
                     p.fre = true;
-                } else if !p.st && !p.st_draining {
+                } else if !p.st && !p.st_draining && p.fre {
                     p.fre = false;
+                    p.epoch = p.epoch.wrapping_add(1);
+                    if let Some(permit) = &p.permit {
+                        permit.cancel();
+                    }
                 }
                 let want_st = val & PXCMD_ST != 0;
                 if want_st && !p.st {
@@ -1113,8 +1130,15 @@ impl Ahci {
                         p.px_tfd = 0x7F;
                         p.px_sig = 0xFFFF_FFFF;
                         p.initial_fis_pending = false;
+                        p.error_halted = false;
+                        p.px_ci = 0;
+                        p.px_sact = 0;
+                        p.epoch = p.epoch.wrapping_add(1);
+                        if let Some(permit) = &p.permit {
+                            permit.cancel();
+                        }
                     }
-                    0 if prev_det == 1 => {
+                    0 if matches!(prev_det, 1 | 4) => {
                         p.px_ssts = SSTS_LINK_UP;
                         p.px_serr |= SERR_DIAG_X | SERR_DIAG_N;
                         p.px_is |= PXIS_PCS;
@@ -1154,6 +1178,13 @@ impl Ahci {
         transfers: &mut [Transfer<'_>],
         publish: usize,
     ) -> Result<bool> {
+        let valid_ram = transfers.iter().all(|t| {
+            let (gpa, len) = match t {
+                Transfer::Read { gpa, bytes } => (*gpa, bytes.len()),
+                Transfer::Write { gpa, bytes } => (*gpa, bytes.len()),
+            };
+            len == 0 || guest.backing.ram.range(gpa, len as u64).is_some()
+        });
         let permit = Arc::new(CopyPermit::new());
         {
             let mut s = lock(&self.state);
@@ -1162,6 +1193,15 @@ impl Ahci {
             }
             let p = &mut s.ports[port_idx];
             if p.st_draining || p.epoch != epoch {
+                return Ok(false);
+            }
+            if !valid_ram {
+                p.px_is |= PXIS_HBFS | PXIS_TFES;
+                p.error_halted = true;
+                p.initial_fis_pending = false;
+                p.px_ci = 0;
+                self.update_busy(&mut s);
+                self.drive_irq_locked(&s);
                 return Ok(false);
             }
             p.copy_in_flight = true;
@@ -1184,21 +1224,10 @@ impl Ahci {
         match res {
             Ok(()) => Ok(!reset_overtook),
             Err(e) => {
-                if granted {
-                    // Copy won its grant before failing (doorbell/window timeout): fatal VM error.
-                    return Err(e);
-                }
-                if reset_overtook {
+                if !granted && reset_overtook {
                     return Ok(false);
                 }
-                // Pre-grant validation failed (guest programmed an out-of-RAM GPA): report HBFS+TFES.
-                let p = &mut s.ports[port_idx];
-                p.px_is |= PXIS_HBFS | PXIS_TFES;
-                p.error_halted = true;
-                p.px_ci = 0;
-                self.update_busy(&mut s);
-                self.drive_irq_locked(&s);
-                Ok(false)
+                Err(e)
             }
         }
     }
@@ -1238,7 +1267,7 @@ impl Ahci {
         if !s.stopped && (s.ghc & GHC_HR == 0) {
             let updated = {
                 let p = &mut s.ports[port_idx];
-                if !p.st_draining && p.epoch == epoch {
+                if p.fre && !p.st_draining && p.epoch == epoch {
                     p.initial_fis_pending = false;
                     p.px_is |= PXIS_DHRS;
                     true
@@ -1385,7 +1414,7 @@ impl Ahci {
         let acmd: [u8; 16] = hdr[64..80].try_into().unwrap();
         let mut prdt = Vec::with_capacity(usize::from(prdtl));
         for entry in prdt_raw.chunks_exact(16) {
-            let dba = u64::from_le_bytes(entry[0..8].try_into().unwrap());
+            let dba = u64::from_le_bytes(entry[0..8].try_into().unwrap()) & !1;
             let dbc = u32::from_le_bytes(entry[12..16].try_into().unwrap());
             let len = ((dbc & 0x003F_FFFF) + 1) as usize;
             prdt.push((dba, len));
@@ -1754,10 +1783,18 @@ impl Ahci {
                 }
                 let mut idx = 0;
                 let mut off = 0;
-                let spans = next_prdt_chunk(&prdt, &mut idx, &mut off, xfer_len, CHUNK_SPANS);
-                let Some(payload) = self.read_guest_spans(guest, port_idx, epoch, &spans)? else {
-                    return Ok(());
-                };
+                let mut payload = Vec::with_capacity(xfer_len);
+                while payload.len() < xfer_len {
+                    let take = (xfer_len - payload.len()).min(CHUNK_BYTES);
+                    let spans = next_prdt_chunk(&prdt, &mut idx, &mut off, take, CHUNK_SPANS);
+                    if spans.is_empty() {
+                        break;
+                    }
+                    let Some(part) = self.read_guest_spans(guest, port_idx, epoch, &spans)? else {
+                        return Ok(());
+                    };
+                    payload.extend_from_slice(&part);
+                }
                 let Ok(ranges) = ata::parse_trim_ranges(&payload, total_sectors) else {
                     self.finish_slot(
                         guest,
@@ -1864,6 +1901,23 @@ impl Ahci {
                 Err(_) => {
                     let prev_written =
                         total_written - chunk_spans.iter().map(|s| s.1).sum::<usize>();
+                    let fis = {
+                        let mut s = lock(&self.state);
+                        if s.stopped || (s.ghc & GHC_HR != 0) {
+                            execs[port_idx] = PortExec::Idle;
+                            return Ok(());
+                        }
+                        let p = &mut s.ports[port_idx];
+                        if p.st_draining || p.epoch != epoch {
+                            execs[port_idx] = PortExec::Idle;
+                            return Ok(());
+                        }
+                        if p.cdrom {
+                            atapi::medium_error(&mut p.sense)
+                        } else {
+                            D2hFis::error(0x04)
+                        }
+                    };
                     self.finish_slot(
                         guest,
                         port_idx,
@@ -1875,7 +1929,7 @@ impl Ahci {
                         prev_written as u32,
                         false,
                         true,
-                        D2hFis::error(0x04),
+                        fis,
                     )?;
                 }
                 Ok(data) => {
@@ -2060,11 +2114,25 @@ impl Ahci {
         let watch_tick = limit.unwrap_or(CALL_LIMIT) / 10;
 
         loop {
-            if cancel.load(Relaxed) {
-                return Ok(());
-            }
             if pool.stalled_call().is_some() {
                 return Err(pool.abandon());
+            }
+
+            let (stopped, quiescing, quiesce_submitted, drain_err) = {
+                let s = lock(&self.state);
+                (
+                    s.stopped || cancel.load(SeqCst),
+                    s.quiescing,
+                    s.quiesce_submitted,
+                    s.drain_error.clone(),
+                )
+            };
+            if stopped {
+                return if pool.has_in_flight() {
+                    Err(pool.abandon())
+                } else {
+                    pool.finish()
+                };
             }
 
             // 1. Drain completed worker jobs first.
@@ -2075,20 +2143,7 @@ impl Ahci {
                 }
             }
 
-            // 2. Check stop / quiesce state.
-            let (stopped, quiescing, quiesce_submitted, drain_err) = {
-                let s = lock(&self.state);
-                (
-                    s.stopped,
-                    s.quiescing,
-                    s.quiesce_submitted,
-                    s.drain_error.clone(),
-                )
-            };
-            if stopped {
-                return pool.finish();
-            }
-
+            // 2. Check quiesce drain state.
             if quiescing {
                 if let Some(err) = drain_err {
                     pool.abandon();
@@ -2153,6 +2208,7 @@ impl Ahci {
                         let init = p.initial_fis_pending
                             && p.fre
                             && !p.st_draining
+                            && !p.error_halted
                             && (s.ghc & GHC_HR == 0);
                         let slot = matches!(execs[p_idx], PortExec::Idle)
                             && !init
@@ -2341,6 +2397,7 @@ mod tests {
         sync_cv: Condvar,
         hold_read: Mutex<bool>,
         read_cv: Condvar,
+        fail_read: AtomicBool,
         fail_sync: AtomicBool,
     }
 
@@ -2367,6 +2424,9 @@ mod tests {
             self.0.read_calls.fetch_add(1, SeqCst);
             let held = lock(&self.0.hold_read);
             drop(self.0.read_cv.wait_while(held, |h| *h).unwrap());
+            if self.0.fail_read.load(SeqCst) {
+                return Err(std::io::Error::other("injected read error"));
+            }
             let data = lock(&self.0.data);
             let off = offset as usize;
             if off >= data.len() {
@@ -3344,6 +3404,354 @@ mod tests {
             acmd[9] = 8;
             packet(11, acmd, 8);
             assert_eq!(r.prdbc(0x1000, 11), 8);
+        });
+    }
+
+    #[test]
+    fn out_of_ram_fb_and_prdt_latch_hbfs_without_spinning_busy() {
+        let backend = MemBackend::new(vec![0u8; 64 << 10]);
+        let r = Rig::new(
+            vec![PortSpec {
+                image: make_image(backend, 64 << 10, false, true),
+                cdrom: false,
+            }],
+            64 << 10,
+        );
+        r.run(|r| {
+            r.ahci.config_write(1, 0, &0x0006u16.to_le_bytes());
+            write32(&r.ahci, PORT_BASE + PORT_FB, 0xFFFF_F000);
+            write32(&r.ahci, PORT_BASE + PORT_FBU, 0);
+            write32(&r.ahci, PORT_BASE + PORT_CMD, PXCMD_FRE | PXCMD_POD);
+            until("HBFS+TFES on out-of-RAM PxFB", || {
+                read32(&r.ahci, PORT_BASE + PORT_IS) & (PXIS_HBFS | PXIS_TFES)
+                    == (PXIS_HBFS | PXIS_TFES)
+            });
+            assert!(lock(&r.ahci.state).busy.is_none());
+
+            // Clear FRE before COMRESET + reprogramming FB so owner cannot re-post to 0xFFFF_F000
+            write32(&r.ahci, PORT_BASE + PORT_CMD, PXCMD_POD);
+            write32(&r.ahci, PORT_BASE + PORT_SCTL, 1);
+            write32(&r.ahci, PORT_BASE + PORT_SCTL, 0);
+            write32(&r.ahci, PORT_BASE + PORT_IS, 0xFFFF_FFFF);
+            write32(&r.ahci, PORT_BASE + PORT_CLB, 0x1000);
+            write32(&r.ahci, PORT_BASE + PORT_FB, 0x2000);
+            write32(&r.ahci, PORT_BASE + PORT_CMD, PXCMD_FRE | PXCMD_POD);
+            until("valid initial FIS", || {
+                read32(&r.ahci, PORT_BASE + PORT_IS) & PXIS_DHRS != 0
+            });
+            write32(&r.ahci, PORT_BASE + PORT_IS, 0xFFFF_FFFF);
+            write32(
+                &r.ahci,
+                PORT_BASE + PORT_CMD,
+                PXCMD_FRE | PXCMD_POD | PXCMD_ST,
+            );
+            let mut cfis = [0u8; 64];
+            cfis[0] = 0x27;
+            cfis[1] = 0x80;
+            cfis[2] = 0xEC; // IDENTIFY DEVICE into unmapped GPA
+            r.issue_cmd(0, 0, 0x1000, 0x2000, 0x3000, &cfis, None, &[(0xFFFF_0000, 512)], false);
+            assert_eq!(
+                read32(&r.ahci, PORT_BASE + PORT_IS) & (PXIS_HBFS | PXIS_TFES),
+                PXIS_HBFS | PXIS_TFES
+            );
+            assert!(lock(&r.ahci.state).busy.is_none());
+        });
+    }
+
+    #[test]
+    fn trim_multi_span_bad_blocks_and_multi_chunk_write() {
+        let size = (2usize << 20) + 4096;
+        let backend = MemBackend::new(vec![0u8; size]);
+        let r = Rig::new(
+            vec![PortSpec {
+                image: make_image(backend.clone(), size as u64, false, true),
+                cdrom: false,
+            }],
+            4usize << 20,
+        );
+        r.run(|r| {
+            r.ahci.config_write(1, 0, &0x0006u16.to_le_bytes());
+            write32(&r.ahci, PORT_BASE + PORT_CLB, 0x1000);
+            write32(&r.ahci, PORT_BASE + PORT_FB, 0x2000);
+            write32(&r.ahci, PORT_BASE + PORT_CMD, PXCMD_FRE | PXCMD_POD);
+            until("init", || {
+                read32(&r.ahci, PORT_BASE + PORT_IS) & PXIS_DHRS != 0
+            });
+            write32(&r.ahci, PORT_BASE + PORT_IS, 0xFFFF_FFFF);
+            write32(
+                &r.ahci,
+                PORT_BASE + PORT_CMD,
+                PXCMD_FRE | PXCMD_POD | PXCMD_ST,
+            );
+
+            // Multi-chunk WRITE DMA EXT (> 1 MiB)
+            let write_len = (1usize << 20) + 4096;
+            let pattern: Vec<u8> = (0..write_len).map(|i| (i.wrapping_mul(17) & 0xFF) as u8).collect();
+            r.put(0x10_0000, &pattern);
+            let mut cfis = [0u8; 64];
+            cfis[0] = 0x27;
+            cfis[1] = 0x80;
+            cfis[2] = 0x35; // WRITE DMA EXT
+            cfis[4] = 8; // LBA 8
+            let sectors = (write_len / 512) as u16;
+            cfis[12..14].copy_from_slice(&sectors.to_le_bytes());
+            r.issue_cmd(
+                0,
+                0,
+                0x1000,
+                0x2000,
+                0x3000,
+                &cfis,
+                None,
+                &[(0x10_0000, write_len)],
+                true,
+            );
+            assert_eq!(r.prdbc(0x1000, 0), write_len as u32);
+            assert_eq!(&lock(&backend.data)[4096..4096 + write_len], &pattern);
+
+            // TRIM split across 128 x 4-byte spans (multi-span PRDT boundary)
+            let mut dsm = [0u8; 512];
+            let entry: u64 = 8 | (16u64 << 48);
+            dsm[0..8].copy_from_slice(&entry.to_le_bytes());
+            r.put(0x10000, &dsm);
+            let spans: Vec<(u64, usize)> = (0..128).map(|i| (0x10000 + i * 4, 4)).collect();
+            let mut cfis = [0u8; 64];
+            cfis[0] = 0x27;
+            cfis[1] = 0x80;
+            cfis[2] = 0x06;
+            cfis[3] = 0x01;
+            cfis[12] = 1;
+            r.issue_cmd(0, 1, 0x1000, 0x2000, 0x3000, &cfis, None, &spans, true);
+            assert_eq!(*lock(&backend.discards), vec![(4096, 8192)]);
+
+            // TRIM with blocks != 1 (0 and 2) must abort cleanly
+            for blocks in [0u8, 2u8] {
+                let mut cfis = [0u8; 64];
+                cfis[0] = 0x27;
+                cfis[1] = 0x80;
+                cfis[2] = 0x06;
+                cfis[3] = 0x01;
+                cfis[12] = blocks;
+                r.issue_cmd(0, 2, 0x1000, 0x2000, 0x3000, &cfis, None, &[(0x10000, 512)], true);
+                assert_eq!(read32(&r.ahci, PORT_BASE + PORT_TFD) & 0xFFFF, 0x0451);
+                write32(&r.ahci, PORT_BASE + PORT_CMD, PXCMD_FRE | PXCMD_POD);
+                write32(&r.ahci, PORT_BASE + PORT_IS, 0xFFFF_FFFF);
+                write32(&r.ahci, PORT_BASE + PORT_CMD, PXCMD_FRE | PXCMD_POD | PXCMD_ST);
+            }
+        });
+    }
+
+    #[test]
+    fn fre_clear_keeps_fr_while_initial_fis_drains_and_det4_recovers() {
+        let backend = MemBackend::new(vec![0u8; 4096]);
+        let r = Rig::new(
+            vec![PortSpec {
+                image: make_image(backend, 4096, false, false),
+                cdrom: false,
+            }],
+            64 << 10,
+        );
+        // 1. Test DET=4 -> DET=0 recovery via BAR writes directly (owner not even needed)
+        r.ahci.config_write(1, 0, &0x0006u16.to_le_bytes());
+        write32(&r.ahci, PORT_BASE + PORT_SCTL, 4);
+        assert_eq!(read32(&r.ahci, PORT_BASE + PORT_SSTS), 0);
+        assert_eq!(read32(&r.ahci, PORT_BASE + PORT_SIG), 0xFFFF_FFFF);
+        write32(&r.ahci, PORT_BASE + PORT_SCTL, 0);
+        assert_eq!(read32(&r.ahci, PORT_BASE + PORT_SSTS), SSTS_LINK_UP);
+        assert_eq!(read32(&r.ahci, PORT_BASE + PORT_SIG), SIG_ATA);
+        assert_ne!(read32(&r.ahci, PORT_BASE + PORT_IS) & PXIS_PCS, 0);
+
+        // 2. Clear FRE while post_initial_fis copy is blocked inside Copier::Test
+        let in_copy = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let copy = |_: &mut [Transfer<'_>], _: usize, _: &CopyPermit| {
+            in_copy.store(true, SeqCst);
+            until("FRE test released", || release.load(SeqCst));
+            Err("canceled".into())
+        };
+        let guest = Guest {
+            backing: &r.b,
+            copier: Copier::Test(&copy),
+        };
+        std::thread::scope(|scope| {
+            let owner = scope.spawn(|| r.ahci.owner(guest, &r.cancel));
+            write32(&r.ahci, PORT_BASE + PORT_FB, 0x2000);
+            write32(&r.ahci, PORT_BASE + PORT_CMD, PXCMD_FRE | PXCMD_POD);
+            until("post_initial_fis started copy", || in_copy.load(SeqCst));
+            // Clear FRE while active_io() is still true: FR remains set until copy returns
+            write32(&r.ahci, PORT_BASE + PORT_CMD, PXCMD_POD);
+            assert_eq!(read32(&r.ahci, PORT_BASE + PORT_CMD) & PXCMD_FRE, 0);
+            assert_ne!(read32(&r.ahci, PORT_BASE + PORT_CMD) & PXCMD_FR, 0);
+            release.store(true, SeqCst);
+            until("FR drains to 0", || {
+                read32(&r.ahci, PORT_BASE + PORT_CMD) & PXCMD_FR == 0
+            });
+            assert_eq!(read32(&r.ahci, PORT_BASE + PORT_IS) & PXIS_DHRS, 0);
+            r.ahci.stop();
+            owner.join().unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    fn atapi_read_error_sets_medium_error_and_cancel_abandons_blocked_worker() {
+        let backend = MemBackend::new(vec![0u8; 4096]);
+        let r = Rig::new(
+            vec![PortSpec {
+                image: make_image(backend.clone(), 4096, true, false),
+                cdrom: true,
+            }],
+            64 << 10,
+        );
+        r.run(|r| {
+            r.ahci.config_write(1, 0, &0x0006u16.to_le_bytes());
+            write32(&r.ahci, PORT_BASE + PORT_CLB, 0x1000);
+            write32(&r.ahci, PORT_BASE + PORT_FB, 0x2000);
+            write32(&r.ahci, PORT_BASE + PORT_CMD, PXCMD_FRE | PXCMD_POD);
+            until("init", || {
+                read32(&r.ahci, PORT_BASE + PORT_IS) & PXIS_DHRS != 0
+            });
+            write32(&r.ahci, PORT_BASE + PORT_IS, 0xFFFF_FFFF);
+            write32(
+                &r.ahci,
+                PORT_BASE + PORT_CMD,
+                PXCMD_FRE | PXCMD_POD | PXCMD_ST,
+            );
+
+            backend.fail_read.store(true, SeqCst);
+            let mut cfis = [0u8; 64];
+            cfis[0] = 0x27;
+            cfis[1] = 0x80;
+            cfis[2] = 0xA0;
+            let mut acmd = [0u8; 16];
+            acmd[0] = 0x28;
+            acmd[8] = 1;
+            r.issue_cmd(0, 0, 0x1000, 0x2000, 0x3000, &cfis, Some(&acmd), &[(0x4000, 2048)], false);
+            assert_eq!(read32(&r.ahci, PORT_BASE + PORT_TFD) & 0xFFFF, 0x3051);
+            assert_ne!(read32(&r.ahci, PORT_BASE + PORT_IS) & PXIS_TFES, 0);
+
+            write32(&r.ahci, PORT_BASE + PORT_CMD, PXCMD_FRE | PXCMD_POD);
+            write32(&r.ahci, PORT_BASE + PORT_IS, 0xFFFF_FFFF);
+            write32(&r.ahci, PORT_BASE + PORT_CMD, PXCMD_FRE | PXCMD_POD | PXCMD_ST);
+            let mut sense_cdb = [0u8; 16];
+            sense_cdb[0] = 0x03;
+            sense_cdb[4] = 18;
+            r.issue_cmd(0, 1, 0x1000, 0x2000, 0x3000, &cfis, Some(&sense_cdb), &[(0x4000, 18)], false);
+            let sense = r.get(0x4000, 18);
+            assert_eq!((sense[2] & 0x0F, sense[12], sense[13]), (0x03, 0x11, 0x00));
+        });
+
+        // Verify cancel while a worker is actively running returns Err("...abandoned...") cleanly
+        let backend2 = MemBackend::new(vec![0u8; 4096]);
+        let r2 = Rig::new(
+            vec![PortSpec {
+                image: make_image(backend2.clone(), 4096, true, false),
+                cdrom: true,
+            }],
+            64 << 10,
+        );
+        backend2.hold_read(true);
+        let copy = |spans: &mut [Transfer<'_>], publish: usize, permit: &CopyPermit| {
+            io::windowless_permit(&r2.b, spans, publish, permit)
+        };
+        let guest = Guest {
+            backing: &r2.b,
+            copier: Copier::Test(&copy),
+        };
+        std::thread::scope(|scope| {
+            let owner = scope.spawn(|| r2.ahci.owner(guest, &r2.cancel));
+            r2.ahci.config_write(1, 0, &0x0006u16.to_le_bytes());
+            write32(&r2.ahci, PORT_BASE + PORT_CLB, 0x1000);
+            write32(&r2.ahci, PORT_BASE + PORT_FB, 0x2000);
+            write32(&r2.ahci, PORT_BASE + PORT_CMD, PXCMD_FRE | PXCMD_POD);
+            until("init", || {
+                read32(&r2.ahci, PORT_BASE + PORT_IS) & PXIS_DHRS != 0
+            });
+            write32(&r2.ahci, PORT_BASE + PORT_IS, 0xFFFF_FFFF);
+            write32(
+                &r2.ahci,
+                PORT_BASE + PORT_CMD,
+                PXCMD_FRE | PXCMD_POD | PXCMD_ST,
+            );
+            let mut hdr = [0u8; 32];
+            hdr[0..2].copy_from_slice(&(5u16 | (1 << 5)).to_le_bytes());
+            hdr[2..4].copy_from_slice(&1u16.to_le_bytes());
+            hdr[8..16].copy_from_slice(&0x3000u64.to_le_bytes());
+            r2.put(0x1000, &hdr);
+            let mut table = [0u8; 144];
+            table[0] = 0x27;
+            table[1] = 0x80;
+            table[2] = 0xA0;
+            table[64] = 0x28;
+            table[72] = 1;
+            table[128..136].copy_from_slice(&0x4000u64.to_le_bytes());
+            table[140..144].copy_from_slice(&2047u32.to_le_bytes());
+            r2.put(0x3000, &table);
+            write32(&r2.ahci, PORT_BASE + PORT_CI, 1);
+            until("worker started read", || {
+                backend2.read_calls.load(SeqCst) > 0
+            });
+            r2.cancel.store(true, SeqCst);
+            r2.ahci.wake.ring();
+            let err = owner.join().unwrap().unwrap_err();
+            assert!(err.contains("abandoned"), "unexpected: {err}");
+            backend2.hold_read(false);
+        });
+
+        // Verify immediate cancel right after CI submission (without waiting for read_calls > 0) also abandons cleanly
+        let backend3 = MemBackend::new(vec![0u8; 4096]);
+        let r3 = Rig::new(
+            vec![PortSpec {
+                image: make_image(backend3.clone(), 4096, true, false),
+                cdrom: true,
+            }],
+            64 << 10,
+        );
+        backend3.hold_read(true);
+        let copy3 = |spans: &mut [Transfer<'_>], publish: usize, permit: &CopyPermit| {
+            io::windowless_permit(&r3.b, spans, publish, permit)
+        };
+        let guest3 = Guest {
+            backing: &r3.b,
+            copier: Copier::Test(&copy3),
+        };
+        std::thread::scope(|scope| {
+            let owner = scope.spawn(|| r3.ahci.owner(guest3, &r3.cancel));
+            r3.ahci.config_write(1, 0, &0x0006u16.to_le_bytes());
+            write32(&r3.ahci, PORT_BASE + PORT_CLB, 0x1000);
+            write32(&r3.ahci, PORT_BASE + PORT_FB, 0x2000);
+            write32(&r3.ahci, PORT_BASE + PORT_CMD, PXCMD_FRE | PXCMD_POD);
+            until("init", || {
+                read32(&r3.ahci, PORT_BASE + PORT_IS) & PXIS_DHRS != 0
+            });
+            write32(&r3.ahci, PORT_BASE + PORT_IS, 0xFFFF_FFFF);
+            write32(
+                &r3.ahci,
+                PORT_BASE + PORT_CMD,
+                PXCMD_FRE | PXCMD_POD | PXCMD_ST,
+            );
+            let mut hdr = [0u8; 32];
+            hdr[0..2].copy_from_slice(&(5u16 | (1 << 5)).to_le_bytes());
+            hdr[2..4].copy_from_slice(&1u16.to_le_bytes());
+            hdr[8..16].copy_from_slice(&0x3000u64.to_le_bytes());
+            r3.put(0x1000, &hdr);
+            let mut table = [0u8; 144];
+            table[0] = 0x27;
+            table[1] = 0x80;
+            table[2] = 0xA0;
+            table[64] = 0x28;
+            table[72] = 1;
+            table[128..136].copy_from_slice(&0x4000u64.to_le_bytes());
+            table[140..144].copy_from_slice(&2047u32.to_le_bytes());
+            r3.put(0x3000, &table);
+            write32(&r3.ahci, PORT_BASE + PORT_CI, 1);
+            until("worker job accepted by owner", || {
+                lock(&r3.ahci.state).ports[0].worker_in_flight
+            });
+            r3.cancel.store(true, SeqCst);
+            r3.ahci.wake.ring();
+            let err = owner.join().unwrap().unwrap_err();
+            assert!(err.contains("abandoned"), "unexpected: {err}");
+            backend3.hold_read(false);
         });
     }
 }
