@@ -356,6 +356,59 @@ def only_inline_string(old, new, answer_without):
     return None if only_probes(old, without) is None else 'differs with --string-svc too'
 
 
+def only_string_mmio(old, new):
+    """String-MMIO completion (`StringCompletion` in `Site::guest_offset2`, crates/abi code_object.rs): an intended
+    change of output, bounded here. None when OLD and NEW differ solely in replacing `NONE32` with a valid
+    `StringCompletion` tag on matching string-instruction access sites, while head, JSON, header, code, PC entries,
+    relocations, and every other byte of every site match byte for byte."""
+    a, b = parse(old), parse(new)
+    if a is None or b is None: return 'no object in a reply' if old != new else None
+    (ha, ja, Ha, ca, sa, pa, ra), (hb, jb, Hb, cb, sb, pb, rb) = a, b
+    u32 = lambda c, o: struct.unpack_from('<I', c, o)[0]
+    if ha != hb or ja != jb or Ha != Hb or ca != cb or pa != pb or ra != rb or len(sa) != len(sb):
+        return 'bytes outside Site::guest_offset2 differ'
+    changed = 0
+    for x, y in zip(sa, sb):
+        if x == y: continue
+        if x[:8] != y[:8] or x[12:] != y[12:] or u32(x, 8) != NONE32:
+            return 'a site field other than guest_offset2 differs'
+        r = u32(y, 8)
+        if r >> 30 != 1 or (r & 0x3fff_8000) != 0:
+            return f'invalid StringCompletion tag {r:#x}'
+        length, op, w, rep, seg = r & 15, (r >> 4) & 7, 1 << ((r >> 7) & 3), (r >> 9) & 3, (r >> 12) & 7
+        kind, width, rmw, data_class = y[20], y[21], y[23], y[33]
+        if not length or op > 4 or rep > 2 or (rep == 2 and op not in (3, 4)) or seg > 5 or (op in (1, 4) and seg != 3) or rmw:
+            return f'invalid StringCompletion fields {r:#x}'
+        ok = ((op == 0 and ((kind in (0, 1) and width == w and data_class == 0) or (rep == 1 and kind in (2, 3) and width in (16, 32) and data_class in (0, 1)))) or
+              (op == 1 and ((kind == 1 and width == w and data_class == 0) or (rep == 1 and kind == 3 and width in (16, 32) and data_class in (0, 1)))) or
+              (op in (2, 3, 4) and kind == 0 and width == w and data_class == 0))
+        if not ok:
+            return f'StringCompletion {r:#x} mismatches site kind={kind} width={width} data_class={data_class}'
+        changed += 1
+    return None if changed else 'identical replies'
+
+
+def string_mmio_mutations(new):
+    """Mutations of a matched `StringCompletion` reply, each of which `only_string_mmio` must reject: (1) flip the
+    tag bit in `guest_offset2`, (2) corrupt `native_offset` on that site, and (3) flip a code word."""
+    p = parse(new)
+    if p is None: return []
+    u32 = lambda b, o: struct.unpack_from('<I', b, o)[0]
+    _, json, h, cb, sites, _, _ = p
+    base = 20 + len(json) + u32(h, 40)
+    sites_base = 20 + len(json) + u32(h, 64)
+    def poke_u32(o, f):
+        b = bytearray(new); struct.pack_into('<I', b, o, f(u32(new, o))); return bytes(b)
+    for idx, s in enumerate(sites):
+        if u32(s, 8) >> 30 == 1 and len(cb) >= 8:
+            return [
+                poke_u32(sites_base + 40 * idx + 8, lambda w: w ^ (1 << 30)),
+                poke_u32(sites_base + 40 * idx, lambda w: w ^ 4),
+                poke_u32(base + 4, lambda w: w ^ 1),
+            ]
+    return []
+
+
 def only_bulk_read(old, new):
     """Bulk REP plan (section 14): NEW reads `--bulk` for every REP MOVSB/MOVSQ it decodes (a request without the flag: a
     step, alignment gating; or with it, for an instruction decoded past the block's final end), so its args_read may also
@@ -660,7 +713,7 @@ def main():
     stream = a.stream or record(a)
     old, new = serve(a.old), serve(a.fexc)
     old32 = serve(a.old32) if a.old32 else None
-    n = differ = n32 = probes = movs = stos = stos_uncaught = gathers = strings = 0
+    n = differ = n32 = probes = movs = stos = stos_uncaught = gathers = strings = str_mmio = str_mmio_uncaught = 0
     same32 = moves32 = differ32 = uncaught = 0
     size32 = [0, 0]   # the 32-bit replies' code bytes, OLD32's and NEW's
     code_size = lambda r: (lambda p: len(p[3]) if p else 0)(parse(r))
@@ -711,6 +764,16 @@ def main():
             if ro != rn and only_inline_string(ro, rn, lambda: answer(new, with_arg(rec, b'--string-svc\0'))) is None:
                 strings += 1
                 continue
+            if ro != rn and only_string_mmio(ro, rn) is None:
+                str_mmio += 1
+                if str_mmio <= 5:
+                    muts = string_mmio_mutations(rn)
+                    missed = [k for k, m in enumerate(muts) if only_string_mmio(ro, m) is None]
+                    if len(muts) != 3 or missed:
+                        str_mmio_uncaught += 1
+                        if str_mmio_uncaught <= 5:
+                            print(f'request {n} (str_mmio): mutations len={len(muts)} missed={missed}')
+                continue
             if ro != rn and (why := only_probes(ro, rn)) is not None:
                 differ += 1
                 if differ <= 5:
@@ -725,13 +788,14 @@ def main():
           (f'; {movs} more differ only by bulk REP MOVS (only_bulk_movs, only_bulk_read)' if movs else '') +
           (f'; {stos} more differ only by 64B bulk REP STOS (only_bulk_stos, {stos_uncaught} uncaught mutations)' if stos else '') +
           (f'; {gathers} more differ only by inline gathers (only_inline_gather)' if gathers else '') +
-          (f'; {strings} more differ only by inline string compares (only_inline_string)' if strings else '') + (' (OLD is NEW: the self-check only)' if same else '') +
+          (f'; {strings} more differ only by inline string compares (only_inline_string)' if strings else '') +
+          (f'; {str_mmio} more differ only by StringCompletion MMIO tags (only_string_mmio, {str_mmio_uncaught} uncaught mutations)' if str_mmio else '') + (' (OLD is NEW: the self-check only)' if same else '') +
           (f'; {n32} of them for 32-bit code, answered by NEW only (none compared: --old32 compares them)' if n32 and not old32 else ''))
     if old32:
         growth = 100 * (size32[1] - size32[0]) / max(size32[0], 1)
         print(f'32-bit: {n32} requests: {same32} replies the same, {moves32} differ only by moves (only_moves), {differ32} otherwise; '
               f'{uncaught} with a mutation not reported; code bytes {size32[0]} -> {size32[1]} ({growth:+.2f}%)')
-    return 1 if differ or stos_uncaught or not n or (a.program32 and not n32) or (old32 and (differ32 or uncaught or not n32)) else 0
+    return 1 if differ or stos_uncaught or str_mmio_uncaught or not n or (a.program32 and not n32) or (old32 and (differ32 or uncaught or not n32)) else 0
 
 
 if __name__ == '__main__':

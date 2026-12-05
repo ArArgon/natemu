@@ -2982,7 +2982,8 @@ class GatherInline(unittest.TestCase):
             self.assertTrue(all(s.get('mmio') == want for s in sites), (h, sites))
         # Compat-32 preserves SS/ES/CS source override (while STOS/SCAS ignore overrides and keep DS=3).
         for h, want in [('36a5', enc(2, 0, 2, 0, 0, 2)), ('26ad', enc(2, 2, 2, 0, 0, 0)),
-                        ('2ea6', enc(2, 3, 2, 0, 0, 1)), ('36ab', enc(2, 1, 2, 0, 0, 3))]:
+                        ('2ea6', enc(2, 3, 0, 0, 0, 1)), ('2ea7', enc(2, 3, 2, 0, 0, 1)),
+                        ('36ab', enc(2, 1, 2, 0, 0, 3))]:
             sites = mmio_sites(h, '--bitness', '32')
             self.assertTrue(sites and all(s.get('mmio') == want for s in sites), (h, sites))
         # Negative filters: F2+F3, F2 on non-compare strings, LOCK, and 0x67 in 32-bit mode emit no string completion.
