@@ -774,6 +774,22 @@ needs = { cores = 4, perf = true }
 argv = ["tests/system/run_u4.py", "--case", "gtlb", "--mutate", "--expect-fail", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
+[suite.cases."u4-global-dirty"]
+argv = ["tests/system/run_u4.py", "--case", "global-dirty", "--cpus", "1", "2", "--blocks", "0", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 2 }
+
+[suite.cases."u4-global-dirty-mutated"]
+argv = ["tests/system/run_u4.py", "--case", "global-dirty", "--cpus", "1", "--blocks", "0", "--mutate", "--expect-fail", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 1 }
+
+[suite.cases."u4-frame-sys"]
+argv = ["tests/system/run_u4.py", "--case", "frame-sys", "--cpus", "1", "--blocks", "0", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 1, perf = true }
+
+[suite.cases."u4-frame-sys-mutated"]
+argv = ["tests/system/run_u4.py", "--case", "frame-sys", "--cpus", "1", "--blocks", "0", "--mutate", "--expect-fail", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 1, perf = true }
+
 # PCID stage 1 (docs/restructure/pcid-design.md section 5, tests/system/run_pcid.py): PCID and INVPCID presented exactly,
 # nothing kept across a CR3 load. pcid-arch: the fault matrix and read-backs of MOV CR3/CR4 and INVPCID (CPL 0 and 3,
 # and the boot-time interpreter's); pcid-flush, -invpcid, -pcide, -controls: each invalidation the SDM requires seen at

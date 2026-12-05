@@ -68,7 +68,10 @@ without PCID moves the epoch, so a new process revalidates each block it touches
   frame's chains and cuts those that are current; a block that is not current cannot run without a fetch walk, which
   checks it again. Exactness rests on two invariants: no L1 entry and no active link names a non-current block, and every
   live current block is on each of its chains (a placement files it, a revalidation relists it). The chains are now the
-  unified store's frame and linear chains; the original per-block flags (`OFF0`/`OFF1`) are retired. In `link-check`
+  unified store's frame and linear chains; `LIN_GLOBAL` heads tag `Control::global_epoch` (low 32 bits, cleared on
+  32-bit wrap across global flushes), and `clear_l1`/`gtlb_clear` walk private EL1-only 128-byte dirty-group bitmaps in
+  `Control` (`l1_dirty_any`, `l1_dirty`, `gtlb_dirty`) instead of zeroing whole L1/GTLB tables; the original per-block
+  flags (`OFF0`/`OFF1`) are retired. In `link-check`
   builds `check_chains` halts when a chain disagrees (only the mutation runners build it).
 
 ## PCID and INVPCID on Arm ASIDs

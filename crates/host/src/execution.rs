@@ -8483,7 +8483,8 @@ mod tests {
 
     #[test]
     fn shared_mode_rejects_mismatched_abi_version() {
-        assert_eq!(exec::MODE, 63);
+        assert_eq!(exec::MODE, 64);
+        assert!(!exec::mode_accepted(63));
         assert!(!exec::mode_accepted(62));
         assert!(!exec::mode_accepted(61));
         assert!(!exec::mode_accepted(60));
@@ -10137,6 +10138,21 @@ mod tests {
         assert_eq!((epoch, global_epoch, global_flushes), (2, 1, 0));
         tlb_flush_state(true, &mut epoch, &mut global_epoch, &mut global_flushes);
         assert_eq!((epoch, global_epoch, global_flushes), (3, 3, 1));
+
+        // Crossing a 2^32 epoch boundary across intervening local flushes changes `global_epoch >> 32`
+        // even when `global_epoch & 0xffff_ffff != 0`, whereas `lin_first` ignores stale pre-wrap heads.
+        let (mut w_epoch, mut w_global, mut w_flushes) = (0xffff_fffe_u64, 0xffff_fffe_u64, 0u64);
+        let stale_head = runtime_cache_s1::lin_head(w_global, 7);
+        for _ in 0..4 {
+            tlb_flush_state(false, &mut w_epoch, &mut w_global, &mut w_flushes);
+        }
+        assert_eq!((w_epoch, w_global), (0x1_0000_0002, 0xffff_fffe));
+        let old_global = w_global;
+        tlb_flush_state(true, &mut w_epoch, &mut w_global, &mut w_flushes);
+        assert_eq!(w_global, 0x1_0000_0003);
+        assert_ne!(w_global & 0xffff_ffff, 0);
+        assert_ne!(old_global >> 32, w_global >> 32);
+        assert_eq!(runtime_cache_s1::lin_first(stale_head, w_global), 0);
 
         // First-frame remap sequence + O(1) `remap_check_in` + `has_lookup_candidate_remap_in`.
         let mut remap_ways = [0u64; cache::REMAP_INDEX_WAYS];

@@ -1209,16 +1209,43 @@ fn sys_fast_kind(kind: u32) -> bool {
             | system::RET_FAR
     )
 }
+const FRAME_SYS_STEP1_KINDS: u128 = (1u128 << system::RDTSC)
+    | (1u128 << system::RDTSCP)
+    | (1u128 << system::CPUID)
+    | (1u128 << system::XGETBV)
+    | (1u128 << system::NOP_RUN);
+
+const FRAME_SYS_UNCOND_KINDS: u128 =
+    FRAME_SYS_STEP1_KINDS | (1u128 << system::LDMXCSR) | (1u128 << system::VLDMXCSR);
+
+const _: () = assert!(
+    system::RDTSC < 128
+        && system::RDTSCP < 128
+        && system::CPUID < 128
+        && system::XGETBV < 128
+        && system::NOP_RUN < 128
+        && system::LDMXCSR < 128
+        && system::VLDMXCSR < 128
+);
+
 #[inline(always)]
-fn frame_sys_kind(kind: u32) -> bool {
-    matches!(
-        kind,
-        system::RDTSC | system::RDTSCP | system::CPUID | system::XGETBV | system::NOP_RUN
-    )
+fn frame_sys_kind(i: &System) -> bool {
+    if i.lock != 0 {
+        return false;
+    }
+    if i.kind < 128 && (FRAME_SYS_UNCOND_KINDS >> i.kind) & 1 != 0 {
+        return true;
+    }
+    match i.kind {
+        system::MOV_FROM_CR => matches!(i.cr, 0 | 2 | 3 | 4 | 8),
+        system::MOV_TO_CR => i.cr == 8,
+        system::MOV_FROM_SREG => i.memory == 0 && i.cr <= SREG_GS as u32,
+        _ => false,
+    }
 }
 #[inline(always)]
-fn fast_sys_cacheable(kind: u32) -> bool {
-    sys_fast_kind(kind) || frame_sys_kind(kind)
+fn fast_sys_cacheable(i: &System) -> bool {
+    sys_fast_kind(i.kind) || frame_sys_kind(i)
 }
 /// Result passed from [`sys_fast`] to [`link_fast`] so a single `svc::LINK` exit never probes L1/L2 twice.
 enum SysFastOutcome {
@@ -1346,6 +1373,91 @@ unsafe fn fallback_after_frame_commit(
     completed(s);
     unsafe { after_system(ran_id, generation, None) }
 }
+/// In-frame execution of 64-bit `(V)LDMXCSR` without banking: computes EA using current `rip` and live `GS_BASE`,
+/// verifies shadow Normal WB guest RAM leaf with optional speculation barrier, validates `MXCSR_MASK`, and commits mirrors.
+#[inline(never)]
+unsafe fn try_frame_ldmxcsr(frame_ptr: *mut NativeFrame, s: &mut State, rip: u64, i: &System) -> bool {
+    if i.memory == 0 || i.prefixes & system::ADDRESS16 != 0 {
+        return false;
+    }
+    let gate_ok = if i.kind == system::VLDMXCSR {
+        s.cpu.avx_enabled() && s.cpu.cr0 & CR0_TS == 0
+    } else {
+        s.cpu.cr0 & CR0_EM == 0 && s.cpu.cr4 & CR4_OSFXSR != 0 && s.cpu.cr0 & CR0_TS == 0
+    };
+    if !gate_ok || cache::control().ram_ipa == 0 {
+        return false;
+    }
+    // SAFETY: FRAME_VA is mapped EL1 RW; X87_RUN is a 1-byte field inside it.
+    if unsafe { (FRAME_VA as *const u8).add(frame::X87_RUN as usize).read_volatile() } != 0 {
+        return false;
+    }
+    let reg_val = |r: u32| unsafe { (*frame_ptr).x[SRA[r as usize] as usize] };
+    let base = match i.base {
+        system::RIP => rip.wrapping_add(u64::from(i.length)),
+        system::NO_REG => 0,
+        r if r < 16 => reg_val(r),
+        _ => return false,
+    };
+    let index = match i.index {
+        system::NO_REG => 0,
+        r if r < 16 && i.scale < 4 => reg_val(r).wrapping_shl(i.scale),
+        _ => return false,
+    };
+    let mut ea = base.wrapping_add(index).wrapping_add(i.disp as u64);
+    if i.prefixes & system::ADDRESS32 != 0 {
+        ea = ea as u32 as u64;
+    }
+    let seg_base = match i.segment as usize {
+        SREG_FS => s.cpu.seg[SREG_FS].base,
+        SREG_GS if s.cpu.cpl == 0 => unsafe {
+            (FRAME_VA as *const u64)
+                .byte_add(frame::GS_BASE as usize)
+                .read_volatile()
+        },
+        SREG_GS => s.cpu.seg[SREG_GS].base,
+        _ => 0,
+    };
+    let va = ea.wrapping_add(seg_base);
+    if segments::outside(&s.cpu, va, 4)
+        || (va & 4095) > 4092
+        || (alignment_check(&s.cpu) != 0 && va & 3 != 0)
+    {
+        return false;
+    }
+    let desc = tables::descriptor(s.cpu.cpl, va);
+    if (desc & (shadow::PAGE | (7 << 2))) != shadow::PAGE {
+        return false;
+    }
+    let ipa = desc & 0x0000_ffff_ffff_f000;
+    let Some(page_pa) = ipa.checked_sub(cache::control().ram_ipa) else {
+        return false;
+    };
+    let Some(page_ptr) = guest_ram().range(page_pa, 4096) else {
+        return false;
+    };
+    if cache::control().speculation_barriers != 0 {
+        paging::speculation_barrier();
+    }
+    // SAFETY: `page_ptr..page_ptr+4096` is verified in guest RAM and `va & 4095 <= 4092`.
+    let val = u64::from(unsafe { rotate::load(page_ptr.add((va & 4095) as usize), 4) } as u32);
+    if val & !MXCSR_MASK != 0 {
+        return false;
+    }
+    s.cpu.mxcsr = val;
+    let fpcr = fpcr_run(val, s.cpu.no_afp != 0, s.cpu.accurate_fp);
+    unsafe {
+        (FRAME_VA as *mut u32)
+            .byte_add(frame::MXCSR as usize)
+            .write_volatile(val as u32);
+        (*frame_ptr).fpcr = fpcr;
+        (*frame_ptr).fpsr = 0;
+        (FRAME_VA as *mut u8)
+            .add(frame::SIMD_FLAGS as usize)
+            .write_volatile(0);
+    }
+    true
+}
 #[inline(never)]
 unsafe fn try_frame_sys(
     frame_ptr: *mut NativeFrame,
@@ -1367,6 +1479,11 @@ unsafe fn try_frame_sys(
     let mut committed = false;
     let mut cur = (first, first_pages);
     for step_idx in 0..2 {
+        let decline = if committed {
+            FrameSysResult::Fallback(rip)
+        } else {
+            FrameSysResult::Declined
+        };
         let (b, step_pages) = cur;
         let i = cache::system_of(b);
         if step_idx == 1 && sys_fast_kind(i.kind) {
@@ -1379,22 +1496,19 @@ unsafe fn try_frame_sys(
             }
             return FrameSysResult::Fallback(rip);
         }
-        if !frame_sys_kind(i.kind) || i.lock != 0 {
-            return if committed { FrameSysResult::Fallback(rip) } else { FrameSysResult::Declined };
+        if !frame_sys_kind(&i) {
+            return decline;
         }
-        let ok = match i.kind {
-            system::RDTSC | system::RDTSCP => s.cpu.cpl == 0 || s.cpu.cr4 & CR4_TSD == 0,
-            system::XGETBV => {
-                s.cpu.cr4 & CR4_OSXSAVE != 0 && unsafe { (*frame_ptr).x[SRA[1] as usize] } as u32 == 0
-            }
-            system::CPUID | system::NOP_RUN => true,
-            _ => false,
-        };
-        if !ok {
-            return if committed { FrameSysResult::Fallback(rip) } else { FrameSysResult::Declined };
+        if step_idx != 0 && (i.kind >= 128 || (FRAME_SYS_STEP1_KINDS >> i.kind) & 1 == 0) {
+            return decline;
         }
+        let mut cr8_old_tpr: Option<u64> = None;
+        let mut recheck_context = false;
         match i.kind {
             system::RDTSC | system::RDTSCP => {
+                if s.cpu.cpl != 0 && s.cpu.cr4 & CR4_TSD != 0 {
+                    return decline;
+                }
                 let t = tsc();
                 unsafe {
                     (*frame_ptr).x[SRA[0] as usize] = t & 0xffff_ffff;
@@ -1406,6 +1520,11 @@ unsafe fn try_frame_sys(
                 }
             }
             system::XGETBV => {
+                if s.cpu.cr4 & CR4_OSXSAVE == 0
+                    || unsafe { (*frame_ptr).x[SRA[1] as usize] } as u32 != 0
+                {
+                    return decline;
+                }
                 let xcr0 = s.cpu.xcr0;
                 unsafe {
                     (*frame_ptr).x[SRA[0] as usize] = xcr0 & 0xffff_ffff;
@@ -1414,7 +1533,10 @@ unsafe fn try_frame_sys(
             }
             system::CPUID => {
                 let (eax_in, ecx_in) = unsafe {
-                    ((*frame_ptr).x[SRA[0] as usize] as u32, (*frame_ptr).x[SRA[1] as usize] as u32)
+                    (
+                        (*frame_ptr).x[SRA[0] as usize] as u32,
+                        (*frame_ptr).x[SRA[1] as usize] as u32,
+                    )
                 };
                 let d = cpu::Dynamic {
                     vcpus: s.vcpus,
@@ -1430,6 +1552,55 @@ unsafe fn try_frame_sys(
                 }
                 if eax_in == 1 {
                     msr_set(cpu::msr(cpu::MSR_UCODE_REV).unwrap(), 0);
+                }
+            }
+            system::MOV_FROM_CR => {
+                if compat || s.cpu.cpl != 0 || i.reg >= 16 {
+                    return decline;
+                }
+                let val = match i.cr {
+                    0 => s.cpu.cr0,
+                    2 => s.cpu.cr2,
+                    3 => s.cpu.cr3,
+                    4 => s.cpu.cr4,
+                    8 => s.cpu.cr8 >> 4,
+                    _ => return decline,
+                };
+                unsafe { (*frame_ptr).x[SRA[i.reg as usize] as usize] = val };
+            }
+            system::MOV_TO_CR => {
+                if compat || s.cpu.cpl != 0 || i.cr != 8 || i.reg >= 16 {
+                    return decline;
+                }
+                let v = unsafe { (*frame_ptr).x[SRA[i.reg as usize] as usize] };
+                if v >> 4 != 0 {
+                    return decline;
+                }
+                cr8_old_tpr = Some(s.cpu.cr8);
+                s.cpu.cr8 = v << 4;
+            }
+            system::LDMXCSR | system::VLDMXCSR => {
+                if compat || !unsafe { try_frame_ldmxcsr(frame_ptr, s, rip, &i) } {
+                    return decline;
+                }
+                recheck_context = true;
+            }
+            system::MOV_FROM_SREG => {
+                if i.memory != 0
+                    || i.cr > SREG_GS as u32
+                    || i.reg >= 16
+                    || (compat && i.reg >= 8)
+                {
+                    return decline;
+                }
+                let v = u64::from(s.cpu.seg[i.cr as usize].selector);
+                let r = SRA[i.reg as usize] as usize;
+                unsafe {
+                    if i.size == 2 {
+                        (*frame_ptr).x[r] = ((*frame_ptr).x[r] & !0xffff) | v;
+                    } else {
+                        (*frame_ptr).x[r] = v;
+                    }
                 }
             }
             system::NOP_RUN => {}
@@ -1452,6 +1623,20 @@ unsafe fn try_frame_sys(
         }
         s.cpu.rflags &= !RFLAGS_RF;
         committed = true;
+        if let Some(old_tpr) = cr8_old_tpr {
+            if (s.cpu.cr8 ^ old_tpr) & 0xf0 != 0 {
+                if s.cpu.rflags & RFLAGS_IF != 0 {
+                    if (s.cpu.cr8 & 0xf0) < (old_tpr & 0xf0) && lapic::deliverable(s).is_some() {
+                        return FrameSysResult::Fallback(rip);
+                    }
+                } else {
+                    post_pending(s, false);
+                }
+            }
+        }
+        if recheck_context && s.cpu.code_context() != context {
+            return FrameSysResult::Fallback(rip);
+        }
         if i.kind != system::NOP_RUN {
             break;
         }
@@ -1474,7 +1659,7 @@ unsafe fn try_frame_sys(
                 if b.flags & cache::SYSTEM != 0
                     && admit(s, cache::id_of(b), rip, generation, false) == cache::Admit::Yes
                 {
-                    if b.source_gpa[1] == u64::MAX && fast_sys_cacheable(cache::system_of(b).kind) {
+                    if b.source_gpa[1] == u64::MAX && fast_sys_cacheable(&cache::system_of(b)) {
                         cache::sys_current_note(rip, context, b, global, generation);
                     }
                     Some((b, u64::from(hit0) + u64::from(f1.is_some() && hit1)))
@@ -1647,7 +1832,7 @@ unsafe fn sys_fast(frame_ptr: *mut NativeFrame, elr: u64) -> SysFastOutcome {
     }
     let Some(sys_b) = sys_block
         .filter(|b| b.flags & cache::SYSTEM != 0)
-        .filter(|b| fast_sys_cacheable(cache::system_of(b).kind))
+        .filter(|b| fast_sys_cacheable(&cache::system_of(b)))
         // (U2: a peer's decode of frames this vCPU has not marked goes the full way, which marks them.)
         .filter(|b| {
             if current.is_some() {
@@ -1699,7 +1884,7 @@ unsafe fn sys_fast(frame_ptr: *mut NativeFrame, elr: u64) -> SysFastOutcome {
         return SysFastOutcome::SkipLinkFast;
     }
     let ran_id = cache::id_of(ran);
-    if frame_sys_kind(i.kind) {
+    if frame_sys_kind(&i) {
         match unsafe { try_frame_sys(frame_ptr, s, rip, sys_b, sys_pages, Some(ran_id), generation) } {
             FrameSysResult::Enter(entry, ac) => {
                 unsafe { resume_exception(frame_ptr, entry, BLOCK_SPSR | (*frame_ptr).nzcv, ac) }
@@ -2033,7 +2218,7 @@ unsafe fn miss_fast(frame_ptr: *mut NativeFrame) {
             let i = cache::system_of(b);
             if sys_fast_kind(i.kind) {
                 unsafe { sys_commit(s, frame, rip, i, None, None) };
-            } else if frame_sys_kind(i.kind) {
+            } else if frame_sys_kind(&i) {
                 match unsafe { try_frame_sys(frame_ptr, s, rip, b, 0, None, s.generation) } {
                     FrameSysResult::Enter(entry, ac) => {
                         unsafe { resume_exception(frame_ptr, entry, BLOCK_SPSR | (*frame_ptr).nzcv, ac) }
@@ -2067,7 +2252,7 @@ unsafe fn miss_fast(frame_ptr: *mut NativeFrame) {
         // M2 task 4: a kept IRET (U7: any of [`sys_fast_kind`]) runs from here in one pass ([`sys_commit`]); it returns
         // only having declined.
         let i = cache::system_of(target);
-        if fast_sys_cacheable(i.kind) && admit(s, cache::id_of(target), rip, s.generation, false) == cache::Admit::Yes {
+        if fast_sys_cacheable(&i) && admit(s, cache::id_of(target), rip, s.generation, false) == cache::Admit::Yes {
             if target.source_gpa[1] == u64::MAX {
                 cache::sys_current_note(rip, context, target, target_walked & cache::WALK_GLOBAL != 0, s.generation);
             }

@@ -104,7 +104,9 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
 - **L1.** Each code context has a dispatcher slot (VM-wide numbering, `vm_slot`) that hashes the RIP (bits 14:0 folded
   with 29:15 and 44:30) into a two-way data table (`cache::DL1`; `dispatch_template` in `crates/runtime/src/gates.S`)
   and branches to the entry found, or to `svc #MISS`. Filling or emptying an entry is two stores. A CR3 load empties
-  the non-global entries (`cache::tlb`); global ones stay.
+  the non-global entries (`cache::tlb`); global ones stay. A global flush clears L1 and GTLB through private EL1-only
+  128-byte dirty-group bitmaps (`Control::l1_dirty_any`, `l1_dirty`, `gtlb_dirty`) and tags `LIN_GLOBAL` chains with
+  `global_epoch`.
 - **The miss.** `miss_fast` (`crates/runtime/src/execution.rs`) serves a dispatcher miss from the gate's frame using the
   per-slot `page_record` (`page_record::answer_or_walk`, walking in-place via `fetch_walk_and_record` on a record miss
   when canonical/32-bit bounds allow): it finds a live block in the L2, fills the L1 and resumes (checking
@@ -113,9 +115,11 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
   target record from `frame.x[1]` via `page_record::answer_or_walk`, refills the code TLB (`CTLB_LIST_ENTRIES = 16384`,
   avoiding quadratic overflow scans via `CTLB_OVERFLOW_DIRTY`/`FULL`), checks `stop_at`, and resumes directly without
   touching L2 or L1. System instructions use a small decode cache (two ways, 32 slots, dropped per 2 MiB region on
-  INVLPG and #PF) and `sys_fast`, which also runs far JMP/CALL/RET, while non-linking CPL-3 helpers
-  (`RDTSC`/`RDTSCP`/`CPUID`/`XGETBV`/`NOP_RUN` via `try_frame_sys`, with `page_record::answer_or_walk`) and zero-count
-  `REP` exits (`try_rep_exit_zero`, `RCX == 0`) resolve in-frame without raising `svc::LINK` moved traps.
+  INVLPG and #PF) and `sys_fast`, which also runs far JMP/CALL/RET, while non-linking in-frame helpers
+  (`RDTSC`/`RDTSCP`/`CPUID`/`XGETBV`/`NOP_RUN`, 64-bit `MOV_FROM_CR` for `CR0`/`2`/`3`/`4`/`8`, `MOV_TO_CR` for `CR8`,
+  64-bit `(V)LDMXCSR` over Normal-WB guest RAM shadows, and register `MOV_FROM_SREG` for `ES`..`GS` via `try_frame_sys`,
+  with `page_record::answer_or_walk`) and zero-count `REP` exits (`try_rep_exit_zero`, `RCX == 0`) resolve in-frame
+  without raising `svc::LINK` moved traps.
 - **Link forms** (`cache::link`, `link_fast` sharing L1/L2 lookup through `SysFastOutcome`, decided by
   `cache_s1::link_decide`; counted as `unified::FORMS`): **local**, a direct `b` when every page and frame the target
   covers occurs in the source; **guarded**, a direct `b` into the target's guard stub, which checks the target's page,

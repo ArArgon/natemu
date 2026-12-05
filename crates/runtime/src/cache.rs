@@ -913,10 +913,11 @@ fn head(page: usize) -> *mut u32 {
 fn lin_head(global: bool, key: u64) -> *mut u64 {
     lookup_area::<u64>(if global { area::LIN_GLOBAL } else { area::LIN_LOCAL }).wrapping_add(area::lin_bucket(key))
 }
-/// U2 piece L: the epoch a linear head is of: the TLB epoch for the non-global chains (a CR3 load empties them by
-/// moving it), 0 for the global ones (emptied by [`lin_clear`]).
+/// U2 piece L: the epoch a linear head is of: [`Control::epoch`] for non-global chains (`tlb(false)` empties them by
+/// moving it), [`Control::global_epoch`] for global ones (`tlb(true)` moves it; 32-bit wraps clear `LIN_GLOBAL`).
 fn lin_epoch(global: bool) -> u64 {
-    if global { 0 } else { control().epoch }
+    let c = control();
+    if global { c.global_epoch } else { c.epoch }
 }
 /// U2 piece L: empties every linear chain (`global` only: the global ones; the others go with the TLB epoch).
 fn lin_clear(local_too: bool) {
@@ -982,13 +983,62 @@ fn empty_l1(t: usize, i: usize) {
     unsafe { l1_owner(t, i).write(l1_owner(t, i).read() & area::L1_META_FLAGS) };
     unsafe { dl1(t, i).write([area::DL1_EMPTY, exec_code_va() + area::DISPATCH_MISS as u64]) };
 }
-/// Empties every entry of L1 table `t` and its list.
+/// Empties every entry of L1 table `t` and its list using the table's private dirty-group bitmap.
 fn clear_l1(t: usize) {
-    for i in 0..area::L1_ENTRIES {
-        empty_l1(t, i);
-        unsafe { l1_owner(t, i).write(0) };
+    let miss_va = exec_code_va() + area::DISPATCH_MISS as u64;
+    let clear_table = {
+        let c = control();
+        c.l1_listed[t] = 0;
+        let bit = 1u64 << t;
+        let dirty = c.l1_dirty_any & bit != 0;
+        if dirty {
+            c.l1_dirty_any &= !bit;
+        }
+        dirty
+    };
+    if clear_table {
+        for w in 0..area::L1_DIRTY_WORDS {
+            let mut bits = {
+                let c = control();
+                let bits = c.l1_dirty[t][w];
+                if bits != 0 {
+                    c.l1_dirty[t][w] = 0;
+                }
+                bits
+            };
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let base = ((w << 6) | b) << area::L1_DIRTY_SHIFT;
+                unsafe { ptr::write_bytes(l1_owner(t, base), 0, area::L1_DIRTY_GROUP) };
+                if t == area::SEGMENT_TABLE && base == 0 {
+                    for i in 0..area::L1_DIRTY_GROUP {
+                        if !area::segment_slot(t, i) {
+                            unsafe { dl1(t, i).write([area::DL1_EMPTY, miss_va]) };
+                        }
+                    }
+                } else {
+                    for i in base..base + area::L1_DIRTY_GROUP {
+                        unsafe { dl1(t, i).write([area::DL1_EMPTY, miss_va]) };
+                    }
+                }
+            }
+        }
     }
-    control().l1_listed[t] = 0;
+    #[cfg(feature = "link-check")]
+    {
+        if control().l1_dirty[t] != [0; area::L1_DIRTY_WORDS] {
+            crate::execution::halt_native([line!() as u64, t as u64, 0], natemu_abi::execution::stop::LINK_CHECK);
+        }
+        for i in 0..area::L1_ENTRIES {
+            if area::segment_slot(t, i) {
+                continue;
+            }
+            if unsafe { l1_owner(t, i).read() } != 0 || unsafe { dl1(t, i).read() } != [area::DL1_EMPTY, miss_va] {
+                crate::execution::halt_native([line!() as u64, t as u64, i as u64], natemu_abi::execution::stop::LINK_CHECK);
+            }
+        }
+    }
 }
 /// Code-area offset of dispatcher slot `k` ([`area::DISPATCH`]; slot 0 is the dispatcher itself).
 fn slot_at(k: usize) -> u64 {
@@ -1041,6 +1091,13 @@ pub fn fill_head(dispatcher: &[u8]) -> bool {
             let tag = if area::segment_slot(t, i) { 0 } else { area::DL1_EMPTY };
             unsafe { dl1(t, i).write([tag, miss_va]) };
         }
+    }
+    {
+        let c = control();
+        c.l1_dirty_any = 0;
+        c.l1_dirty = [[0; area::L1_DIRTY_WORDS]; area::L1_TABLES];
+        c.gtlb_dirty = [0; area::GTLB_DIRTY_WORDS];
+        c.gtlb_any = 0;
     }
     synchronize_head(area::DISPATCH as u64, area::DISPATCH_BYTES);
     // U6: all ones, as the host left it: a vCPU starts away (it may wait long for its mailbox or a SIPI), and the
@@ -1524,6 +1581,10 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
         }
     }
     unsafe { dl1(t, i).write([rip, entry]) };
+    let g = i >> area::L1_DIRTY_SHIFT;
+    let c = control();
+    c.l1_dirty[t][g >> 6] |= 1u64 << (g & 63);
+    c.l1_dirty_any |= 1u64 << t;
     if direct && !guarded_incoming {
         control().unified.l1_direct_fills += 1;
     }
@@ -1917,23 +1978,22 @@ pub fn tlb(global: bool) {
     if audit {
         check_l1_lists();
     }
-    let old_epoch = {
+    let (old_epoch, old_global, new_global) = {
         let (mut epoch, mut global_epoch, mut global_flushes) = {
             let c = control();
             (c.epoch, c.global_epoch, c.global_flushes)
         };
-        let old = epoch;
+        let (old, old_global) = (epoch, global_epoch);
         crate::cache_s1::tlb_flush_state(global, &mut epoch, &mut global_epoch, &mut global_flushes);
         let c = control();
         (c.epoch, c.global_epoch, c.global_flushes) = (epoch, global_epoch, global_flushes);
         // (Review M4: a linear head keeps 32 bits of the epoch: where they wrap, every head goes, so one of 2^32 loads
         // ago never reads as current.)
-        // (U7 review: the non-global heads only. The global ones carry no epoch, and their entries outlive a CR3
-        // load: with their chains gone an INVLPG would no longer find them.)
+        // (U7 review: the non-global heads only here. The global ones track `global_epoch` and go on 32-bit `global_epoch` wraps.)
         if epoch & 0xffff_ffff == 0 {
             unsafe { ptr::write_bytes(lookup_area::<u64>(area::LIN_LOCAL), 0, area::LIN_BUCKETS) };
         }
-        old
+        (old, old_global, global_epoch)
     };
     ctlb_clear();
     if global {
@@ -1956,7 +2016,9 @@ pub fn tlb(global: bool) {
             }
         }
         l1_filter_clear_all();
-        lin_clear(false);
+        if (old_global >> 32) != (new_global >> 32) {
+            unsafe { ptr::write_bytes(lookup_area::<u64>(area::LIN_GLOBAL), 0, area::LIN_BUCKETS) };
+        }
         crate::study::clear_all_evicts();
     } else {
         let entered = {
@@ -2047,9 +2109,37 @@ fn check_l1_lists() {
             }
         }
     }
+    if c.gtlb_any == 0 && c.gtlb_dirty != [0; area::GTLB_DIRTY_WORDS] {
+        halt(200, 0);
+    }
+    for k in 0..area::GTLB_ENTRIES {
+        if unsafe { gtlb_table().add(k).read() } != 0 {
+            let g = k >> area::GTLB_DIRTY_SHIFT;
+            if c.gtlb_any == 0 || (c.gtlb_dirty[g >> 6] >> (g & 63)) & 1 == 0 {
+                halt(201, k as u64);
+            }
+        }
+    }
+    let miss_va = exec_code_va() + area::DISPATCH_MISS as u64;
     for t in 0..area::L1_TABLES {
         let listed = c.l1_listed[t] as usize;
         let mut bad = (listed > area::L1_ENTRIES).then_some(0);
+        if c.l1_dirty_any & (1u64 << t) == 0 && c.l1_dirty[t] != [0; area::L1_DIRTY_WORDS] {
+            bad = Some(0);
+        }
+        for i in 0..area::L1_ENTRIES {
+            if area::segment_slot(t, i) {
+                continue;
+            }
+            let g = i >> area::L1_DIRTY_SHIFT;
+            let dirty = (c.l1_dirty_any & (1u64 << t) != 0) && ((c.l1_dirty[t][g >> 6] >> (g & 63)) & 1 != 0);
+            if (!dirty || c.l1_contexts[t] == area::NO_CONTEXT)
+                && (unsafe { l1_owner(t, i).read() } != 0
+                    || unsafe { dl1(t, i).read() } != [area::DL1_EMPTY, miss_va])
+            {
+                bad = Some(i);
+            }
+        }
         for k in 0..listed.min(area::L1_ENTRIES) {
             let i = unsafe { l1_list(t, k).read() } as usize;
             if i >= area::L1_ENTRIES {
@@ -3393,6 +3483,8 @@ fn gtlb_fill(b: &Block, walked: u32) {
         c.gtlb_regions[w] |= bit;
     }
     c.gtlb_any = 1;
+    let g = slot >> area::GTLB_DIRTY_SHIFT;
+    c.gtlb_dirty[g >> 6] |= 1u64 << (g & 63);
     unsafe { at.write(entry) };
     c.unified.gtlb_fills += 1;
 }
@@ -3401,9 +3493,32 @@ fn gtlb_fill(b: &Block, walked: u32) {
 fn gtlb_clear() {
     let c = control();
     if c.gtlb_any != 0 {
-        unsafe { ptr::write_bytes(gtlb_table(), 0, area::GTLB_ENTRIES) };
+        for w in 0..area::GTLB_DIRTY_WORDS {
+            let mut bits = c.gtlb_dirty[w];
+            if bits == 0 {
+                continue;
+            }
+            c.gtlb_dirty[w] = 0;
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let base = ((w << 6) | b) << area::GTLB_DIRTY_SHIFT;
+                unsafe { ptr::write_bytes(gtlb_table().add(base), 0, area::GTLB_DIRTY_GROUP) };
+            }
+        }
         (c.gtlb_any, c.gtlb_regions) = (0, [0; 16]);
         c.unified.gtlb_clears += 1;
+    }
+    #[cfg(feature = "link-check")]
+    {
+        if c.gtlb_dirty != [0; area::GTLB_DIRTY_WORDS] {
+            crate::execution::halt_native([line!() as u64, 0, 0], natemu_abi::execution::stop::LINK_CHECK);
+        }
+        for k in 0..area::GTLB_ENTRIES {
+            if unsafe { gtlb_table().add(k).read() } != 0 {
+                crate::execution::halt_native([line!() as u64, 1, k as u64], natemu_abi::execution::stop::LINK_CHECK);
+            }
+        }
     }
 }
 /// U6: INVLPG or #PF at `address` (SDM Vol.3 4.10.4.1: both drop the address's translations, global ones included):

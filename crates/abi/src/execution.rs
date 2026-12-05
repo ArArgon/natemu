@@ -58,7 +58,8 @@ use crate::{
 /// [`WAKE_OFFSET`], mapped by the host and read by the resident.
 /// 63: the L1 set index hashed ([`cache::l1_set_of`]: RIP bits 14:0 folded with 29:15 and 44:30), in the dispatcher's
 /// probe and every slot index the resident and the host compute.
-pub const MODE: u64 = 63;
+/// 64: private dirty-group bitmaps in [`cache::Control`] (`l1_dirty_any`, `l1_dirty`, `gtlb_dirty`) and `global_epoch`-tagged [`cache::LIN_GLOBAL`].
+pub const MODE: u64 = 64;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -947,6 +948,18 @@ pub mod cache {
     pub const fn segment_slot(table: usize, slot: usize) -> bool {
         table == SEGMENT_TABLE && (slot == SEGMENT_SLOTS[0] || slot == SEGMENT_SLOTS[1])
     }
+    /// Private dirty-group bitmap geometry matching Apple Silicon 128-byte cache lines:
+    /// 8 L1 slots (4 sets = 128 B of `DL1`) and 16 GTLB slots (128 B of `GTLB`).
+    pub const L1_DIRTY_SHIFT: usize = 3;
+    pub const L1_DIRTY_GROUP: usize = 1 << L1_DIRTY_SHIFT;
+    pub const L1_DIRTY_WORDS: usize = L1_ENTRIES / L1_DIRTY_GROUP / 64;
+    pub const GTLB_DIRTY_SHIFT: usize = 4;
+    pub const GTLB_DIRTY_GROUP: usize = 1 << GTLB_DIRTY_SHIFT;
+    pub const GTLB_DIRTY_WORDS: usize = GTLB_ENTRIES / GTLB_DIRTY_GROUP / 64;
+    const _: () = assert!(L1_ENTRIES % (L1_DIRTY_GROUP * 64) == 0);
+    const _: () = assert!(GTLB_ENTRIES % (GTLB_DIRTY_GROUP * 64) == 0);
+    const _: () = assert!(L1_DIRTY_GROUP >= L1_WAYS && L1_DIRTY_GROUP % L1_WAYS == 0);
+    const _: () = assert!(SEGMENT_SLOTS[0] < L1_DIRTY_GROUP && SEGMENT_SLOTS[1] < L1_DIRTY_GROUP);
     /// Whether table `t` serves user (CPL 3) contexts.
     pub const fn l1_user_table(t: usize) -> bool {
         t >= L1_SPACE_TABLES
@@ -1273,7 +1286,7 @@ pub mod cache {
     /// U6: the same for a slot of the global-page code TLB ([`GTLB`]).
     pub const GTLB_ITEM: u32 = 0xfffe;
     /// U2 piece L: the heads of the linear chains of this vCPU's L1 items, [`LIN_BUCKETS`] `u64` words each: `{TLB epoch
-    /// (high 32 bits, [`Control::epoch`]'s low ones; the global heads keep 0), first item + 1 (low 32)}`. A bucket is
+    /// (high 32 bits, [`Control::epoch`]'s low ones for [`LIN_LOCAL`], [`Control::global_epoch`]'s for [`LIN_GLOBAL`]), first item + 1 (low 32)}`. A bucket is
     /// [`lin_bucket`] of a linear page number, or of [`LIN_REGION`]` | page >> 9` for an entry filled through a 2 MiB
     /// leaf. Non-global entries' items are on [`LIN_LOCAL`]'s chains (a head of another epoch is empty: a CR3 load
     /// empties them all by moving the epoch), global ones' on [`LIN_GLOBAL`]'s.
@@ -2302,6 +2315,10 @@ pub mod cache {
         pub page_epoch_seq: u64,
         pub page_global_epoch: u64,
         pub page_slot_epochs: [u64; crate::shadow::SLOTS_MAX],
+        /// Private dirty-group bitmaps for O(dirty) `clear_l1` and `gtlb_clear`.
+        pub l1_dirty_any: u64,
+        pub l1_dirty: [[u64; L1_DIRTY_WORDS]; L1_TABLES],
+        pub gtlb_dirty: [u64; GTLB_DIRTY_WORDS],
     }
     /// [`Control::pcid_code`]'s counters (PCID stage 3, the code TLB per slot): saves at a switch, saves refused (the list
     /// had overflowed), restores, entries restored, restores refused (a tag moved: the slot's shadows went, a code-side
@@ -9024,7 +9041,7 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 63);
+        assert_eq!(MODE, 64);
         // U7: one filter bit a 2 MiB region, whatever the address inside it (an INVLPG of any page of a large leaf).
         assert_eq!(cache::sys_region_bit(0xffff_ffff_8120_0000), cache::sys_region_bit(0xffff_ffff_813f_ffff));
         assert_eq!(cache::sys_region_bit(0x40_1000).count_ones(), 1);

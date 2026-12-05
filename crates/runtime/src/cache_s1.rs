@@ -1386,8 +1386,8 @@ pub fn l1_arena_push(
     *head = (idx + 1) as u32;
 }
 
-/// U2 piece L: a linear head's word ([`natemu_abi::execution::cache::LIN_LOCAL`]): the TLB epoch its chain is of (0
-/// for the global heads) and the chain's first item (index + 1; 0: none).
+/// U2 piece L: a linear head's word ([`natemu_abi::execution::cache::LIN_LOCAL`], [`natemu_abi::execution::cache::LIN_GLOBAL`]):
+/// the TLB epoch its chain is of (`epoch` or `global_epoch`) and the chain's first item (index + 1; 0: none).
 #[inline(always)]
 pub const fn lin_head(epoch: u64, first: u32) -> u64 {
     (epoch & 0xffff_ffff) << 32 | first as u64

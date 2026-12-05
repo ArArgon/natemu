@@ -128,7 +128,7 @@ sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT
 import run_slice1_vm as vm, run_slice3_vm as s3, smp, programs as P  # noqa: E402
 from models import segment_model as sm  # noqa: E402
 import testkit.results as tkr  # noqa: E402
-from run_k1 import hooks_build  # noqa: E402
+from run_k1 import hooks_build, link_check_runtime  # noqa: E402
 
 # ---- Layout (all below 4 MiB, guest-physical = linear except the `xas-link` high pages) ----------------------------
 CODE = lambda v: 0x110000 + 0x4000 * v        # vCPU v's program (handlers at fixed offsets, its end last)
@@ -158,7 +158,8 @@ GPR = ('rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi', 'r8', 'r9', 'r10'
 CASES = {'xsmc-storm': ('direct', 'in-page', 'checked', 'guarded', 'computed', 'crossing', 'ram-alias', 'dma', 'one-region'),
          'herd': ('base',), 'link-peer': ('base',), 'link-fast': ('base', 'pic'), 'link-moved': ('base',), 'stop-at-fast': ('sys-cpuid', 'nop-cpuid', 'miss-ind', 'guard-miss'), 'spec-mix': ('base',), 'bp-adopt': ('base',),
          'guard-xkill': ('base', 'user', 'wrap', 'pic', 'far', 'far-pic', 'far-global'), 'xas-link': ('base', 'user'), 'gtlb': ('base', 'large'), 'spin-link': ('base',),
-         'l1-direct': ('base', 'off', 'rate'), 'sys-drop': ('base',), 'cr3-list': ('base',), 'alias-chain': ('base',)}
+         'l1-direct': ('base', 'off', 'rate'), 'sys-drop': ('base',), 'cr3-list': ('base',), 'alias-chain': ('base',),
+         'global-dirty': ('base',), 'frame-sys': ('base', 'barriers')}
 
 
 def gate(addr, dpl=0):
@@ -796,6 +797,482 @@ def gtlb(n, variant, mutate):
                  judge=judge, counters=counters)]
 
 
+def global_dirty(n, variant, mutate):
+    """Track 1 (`link-check`): exercises private dirty-group bitmaps in `clear_l1`/`gtlb_clear` and `global_epoch`-tagged
+    `LIN_GLOBAL` chains across `CR4.PGE` 1->0->1 toggles (with intermediate PTE swaps between off and on), `INVPCID` type 2,
+    `INVLPG`, multi-page global L1/GTLB fills, clean dormant L1 tables, and `CR3` reloads on peer vCPUs."""
+    K, M = 24, 400
+    VA, VB = 0x5100, 0x5200
+    DA, DB = 0x11112222, 0x33334444
+    GF_BASE, GD_A, GD_B = 0x190000, 0x380000, 0x381000
+    G_S, G_T0, G_T1 = GF_BASE + 0x1000, GF_BASE + 0x2000, GF_BASE + 0x3000
+    HELP_IDXS = [4 + 2 * j for j in range(16)]
+    INV_IDX, DATA_IDX = 40, 42
+    s_bytes = bytearray(b'\x90' * 0x200)
+    s_bytes[0x100:0x105] = b'\xe9' + (0x1000 - 5).to_bytes(4, 'little')
+    funcs = [(G_S, bytes(s_bytes))]
+    for frame, val in ((G_T0, VA), (G_T1, VB)):
+        b = bytearray(b'\x90' * 0x200)
+        b[0x100:0x106] = b'\xb8' + val.to_bytes(4, 'little') + b'\xc3'
+        funcs.append((frame, bytes(b)))
+    for k in range(16):
+        b = bytearray(b'\x90' * 0x200)
+        b[0x100:0x106] = b'\xb8' + (0x7000 + k).to_bytes(4, 'little') + b'\xc3'
+        funcs.append((GF_BASE + (4 + k) * 0x1000, bytes(b)))
+    inv_frame = GF_BASE + 20 * 0x1000
+    b_inv = bytearray(b'\x90' * 0x200)
+    b_inv[0x100:0x106] = b'\xb8' + (0x7777).to_bytes(4, 'little') + b'\xc3'
+    funcs.append((inv_frame, bytes(b_inv)))
+
+    pdpt_low = TABLES + 0x1000
+    mem, cr3 = tables(n)[0][:3], []
+    mem += [
+        (GD_A, (DA).to_bytes(4, 'little') + bytes(12)),
+        (GD_B, (DB).to_bytes(4, 'little') + bytes(12)),
+    ]
+    for v in range(n):
+        b = HIGH_TABLES + 0x4000 * v
+        pt = {2: G_S | LEAF4K | GLOBAL, 3: G_T0 | LEAF4K | GLOBAL, INV_IDX: inv_frame | LEAF4K | GLOBAL,
+              DATA_IDX: GD_A | LEAF4K | GLOBAL}
+        for j, idx in enumerate(HELP_IDXS):
+            pt[idx] = (GF_BASE + (4 + j) * 0x1000) | LEAF4K | GLOBAL
+        mem += [
+            (b, qwords({0: pdpt_low | NONLEAF, 511: (b + 0x1000) | NONLEAF})),
+            (b + 0x1000, qwords({0: (b + 0x2000) | NONLEAF})),
+            (b + 0x2000, qwords({0: (b + 0x3000) | NONLEAF})),
+            (b + 0x3000, qwords(pt)),
+        ]
+        cr3.append(b)
+
+    S_VA = KHI + 0x2100
+    GD_VA = KHI + DATA_IDX * 0x1000
+    INV_VA = KHI + INV_IDX * 0x1000
+    pte_t = HIGH_TABLES + 0x3000 + 8 * 3
+    pte_d = HIGH_TABLES + 0x3000 + 8 * DATA_IDX
+    l = lab('gd')
+    pge_on = '    mov rax, cr4\n    or rax, 0x80\n    mov cr4, rax\n'
+    pge_off = '    mov rax, cr4\n    and rax, -129\n    mov cr4, rax\n'
+    ready = lambda v: f'    mov qword [{READY + 8 * v:#x}], 1\n' + ''.join(wait_eq(READY + 8 * j, 1) for j in range(n))
+    help_calls = ''.join(f'    mov rdx, {KHI + idx * 0x1000 + 0x100:#x}\n    call rdx\n' for idx in HELP_IDXS[:6])
+
+    toggler = (
+        pge_on + ready(0)
+        + '    xor r8d, r8d\n    xor r9d, r9d\n    mov qword [rsp - 16], 0\n    mov qword [rsp - 8], 0\n'
+        + f'    mov r12d, 1\n{l}:\n'
+        + f'    mov rdx, {S_VA:#x}\n    call rdx\n'
+        + help_calls
+        + f'    mov rax, {GD_VA:#x}\n    mov eax, [rax]\n'
+        + f'    test r12d, 1\n    jz {l}_even\n'
+        + f'    mov r10, {G_T1 | LEAF4K | GLOBAL:#x}\n    mov ebx, {VB:#x}\n'
+        + f'    mov r11, {GD_B | LEAF4K | GLOBAL:#x}\n    mov ecx, {DB:#x}\n'
+        + f'    mov rsi, {G_T0 | LEAF4K | GLOBAL:#x}\n    mov rdi, {GD_A | LEAF4K | GLOBAL:#x}\n'
+        + f'    jmp {l}_set\n{l}_even:\n'
+        + f'    mov r10, {G_T0 | LEAF4K | GLOBAL:#x}\n    mov ebx, {VA:#x}\n'
+        + f'    mov r11, {GD_A | LEAF4K | GLOBAL:#x}\n    mov ecx, {DA:#x}\n'
+        + f'    mov rsi, {G_T1 | LEAF4K | GLOBAL:#x}\n    mov rdi, {GD_B | LEAF4K | GLOBAL:#x}\n'
+        + f'{l}_set:\n'
+        + (
+            '' if mutate else (
+                f'    mov [{pte_t:#x}], rsi\n    mov [{pte_d:#x}], rdi\n'
+                + pge_off
+                + f'    mov rdx, {S_VA:#x}\n    call rdx\n'
+                + f'    mov rax, {GD_VA:#x}\n    mov eax, [rax]\n'
+                + f'    mov [{pte_t:#x}], r10\n    mov [{pte_d:#x}], r11\n'
+                + pge_on
+                + f'    test r12d, 3\n    jnz {l}_invlpg\n'
+                + '    mov rax, cr4\n    or rax, 0x20000\n    mov cr4, rax\n'
+                + '    mov eax, 2\n    db 0x66, 0x0f, 0x38, 0x82, 0x44, 0x24, 0xf0\n'
+                + '    mov rax, cr4\n    and rax, -0x20001\n    mov cr4, rax\n'
+                + f'{l}_invlpg:\n'
+                + f'    mov rax, {INV_VA:#x}\n    invlpg [rax]\n'
+                + f'    mov rdx, {INV_VA + 0x100:#x}\n    call rdx\n'
+            )
+        )
+        + f'    mov rdx, {S_VA:#x}\n    call rdx\n    inc r8\n'
+        + '    cmp eax, ebx\n    je ' + f'{l}_c1\n    inc r9\n{l}_c1:\n'
+        + f'    mov rdx, {S_VA:#x}\n    call rdx\n    inc r8\n'
+        + '    cmp eax, ebx\n    je ' + f'{l}_c2\n    inc r9\n{l}_c2:\n'
+        + f'    mov rax, {GD_VA:#x}\n    mov eax, [rax]\n    inc r8\n'
+        + '    cmp eax, ecx\n    je ' + f'{l}_d1\n    inc r9\n{l}_d1:\n'
+        + f'    inc r12d\n    cmp r12d, {K + 1}\n    jne {l}\n'
+    )
+    lr = lab('gdr')
+    runners = [
+        pge_on + ready(v)
+        + f'    xor r8d, r8d\n    xor r9d, r9d\n    mov ecx, {M}\n{lr}:\n'
+        + f'    mov rax, cr3\n    mov cr3, rax\n'
+        + f'    mov rdx, {S_VA:#x}\n    call rdx\n    inc r8\n'
+        + f'    cmp eax, {VA:#x}\n    je {lr}_ok\n    inc r9\n{lr}_ok:\n    dec ecx\n    jnz {lr}\n'
+        for v in range(1, n)
+    ]
+
+    def judge(g):
+        p = []
+        if g[0]['r9'] or g[0]['r8'] != 3 * K:
+            p.append(f"cpu0: {g[0]['r9']} mismatches in {g[0]['r8']} checks (want 0 of {3 * K})")
+        for v in range(1, n):
+            if g[v]['r9'] or g[v]['r8'] != M:
+                p.append(f"cpu{v}: {g[v]['r9']} mismatches in {g[v]['r8']} calls (want 0 of {M})")
+        return p
+
+    return [dict(tag=variant, bodies=[toggler] + runners, funcs=funcs, memory=mem, cr3=cr3,
+                 sets={'debug.translation.pic': 'off'}, shape=False, link_check_runtime=True,
+                 judge=judge, counters=[])]
+
+
+def frame_sys(n, variant, mutate):
+    """Track 2 (`try_frame_sys` expansion): proves in-frame commit on warm 64-bit loops and verifies CR2/CR8/(V)LDMXCSR/
+    MOV_FROM_SREG edge cases, Compat32 boundaries, `#UD`, and `NOP_RUN` chaining."""
+    M = 200
+    V55, V56, V70 = 0x55, 0x56, 0x70
+    P_MAP, P_UNMAP = 0x220000, 0x221000
+    pml4, pdpt, pd, pt = TABLES, TABLES + 0x1000, TABLES + 0x2000, TABLES + 0x3000
+    pt_cross = 0x3C4000
+    pt_entries = {k: (k << 12) | LEAF4K for k in range(256, 512)}
+    pt2_entries = {k: ((0x200000 + (k << 12)) | LEAF4K) for k in range(512) if 0x200000 + (k << 12) != P_UNMAP}
+    mem = [
+        (pml4, qwords({0: pdpt | NONLEAF})),
+        (pdpt, qwords({0: pd | NONLEAF})),
+        (pd, qwords({0: pt | NONLEAF, 1: pt_cross | NONLEAF})),
+        (pt, qwords(pt_entries)),
+        (pt_cross, qwords(pt2_entries)),
+        (VALS(0), (0x1f80).to_bytes(4, 'little') + (0x1fc0).to_bytes(4, 'little')
+                  + (0x1f80).to_bytes(4, 'little') + bytes(20)
+                  + (0x11f80).to_bytes(4, 'little') + (0x1d80).to_bytes(4, 'little') + bytes(0xd8)),
+        (P_MAP + 0xffc, b'\x00\x00\x80\x1f'),
+    ]
+    cr3 = [pml4]
+
+    d = VALS(0)
+    cnt = CNT(0)
+    umem, usetup = user_mode(0)
+    mem += umem
+
+    GF_CR2, GF_CTX, EXT = 0x195000, 0x196000, 0x198000
+    cr2_target, ctx_target = GF_CR2 + 0x100, GF_CTX + 0x100
+    cr2_code = bytearray(b'\x90' * 0x200)
+    cr2_code[0x100:0x104] = b'\x0f\x20\xd3\xc3'  # prefix-free `mov rbx, cr2; ret`
+    ctx_code = bytearray(b'\x90' * 0x200)
+    ctx_tail = P.asm('    stmxcsr [rax]\n    ret\n')
+    ctx_code[0x100:0x100 + len(ctx_tail)] = ctx_tail
+
+    l = lab('fs')
+    MX_DEF, MX_GS, MX_TMP, MX_BAD, MX_ZM = d, d + 8, d + 16, d + 32, d + 36
+    F_GP, F_UD, F_PF, F_AC = d + 0x80, d + 0x88, d + 0x90, d + 0x98
+    I55_RIP, I70_SUB = d + 0x40, d + 0x48
+    MSR_KERNEL_GS = 0xc0000102
+
+    _fail_bit = [0]
+    def fail_tag(tag_name):
+        bit = _fail_bit[0]
+        _fail_bit[0] += 1
+        return f'    bts qword [{d + 0xe0:#x}], {bit}\n    inc r9\n'
+
+    def skip_op(insn, r='r11d'):
+        t = lab('sk')
+        return f'    mov {r}, {t}_end - {t}_at\n{t}_at:\n{insn}\n{t}_end:\n    xor {r}, {r}\n'
+
+    setup = (
+        '    xor r8d, r8d\n    xor r9d, r9d\n'
+        + f'    mov qword [{d + 0xe0:#x}], 0\n'
+        '    mov rax, cr4\n    or rax, 0x40200\n    mov cr4, rax\n'
+        '    xor ecx, ecx\n    xgetbv\n    or eax, 7\n    xor ecx, ecx\n    xsetbv\n'
+        f'    mov ecx, {MSR_KERNEL_GS:#x}\n    mov eax, {MX_GS:#x}\n    xor edx, edx\n    wrmsr\n'
+        f'    mov rax, cr0\n    mov [{d + 0xc0:#x}], rax\n'
+        f'    mov rax, cr3\n    mov [{d + 0xc8:#x}], rax\n'
+        f'    mov rax, cr4\n    mov [{d + 0xd0:#x}], rax\n'
+        f'    mov eax, [rel {l}_mx_daz]\n'
+        '    mov r14d, 2\n    mov r15d, 5\n'
+    )
+
+    def chk(cond_ok, name):
+        t = lab('ck')
+        return f'    {cond_ok} {t}\n' + fail_tag(name) + f'{t}:\n'
+
+    warm_loop = (
+        f'    mov r12d, {M}\n    mov rbp, {d:#x}\n    mov esi, {d:#x}\n{l}_loop:\n'
+        + ('    mov cr8, r14\n    mov rax, cr8\n    cmp rax, 2\n' if not mutate
+           else '    mov cr8, r15\n    mov rax, cr8\n    cmp rax, 2\n')
+        + chk('je', 'w_cr8')
+        + f'    mov rax, cr0\n    cmp rax, [{d + 0xc0:#x}]\n' + chk('je', 'w_cr0')
+        + f'    mov rax, cr3\n    cmp rax, [{d + 0xc8:#x}]\n' + chk('je', 'w_cr3')
+        + f'    mov rax, cr4\n    cmp rax, [{d + 0xd0:#x}]\n' + chk('je', 'w_cr4')
+        + '    mov cr8, r15\n    mov cr8, r14\n'
+        + f'    ldmxcsr [rbp + 4]\n    stmxcsr [rbp + 16]\n    cmp dword [rbp + 16], 0x1fc0\n' + chk('je', 'w_mx1')
+        + f'    ldmxcsr [rel {l}_mx_daz]\n    stmxcsr [rbp + 16]\n    cmp dword [rbp + 16], 0x1fc0\n' + chk('je', 'w_mx2')
+        + f'    vldmxcsr [esi]\n    stmxcsr [rbp + 16]\n    cmp dword [rbp + 16], 0x1f80\n' + chk('je', 'w_mx3')
+        + f'    swapgs\n    ldmxcsr [gs:0]\n    stmxcsr [rbp + 16]\n    cmp dword [rbp + 16], 0x1f80\n' + chk('je', 'w_mx4')
+        + '    swapgs\n'
+        + f'    mov rbx, 0xdeadbeef12340000\n    mov bx, ds\n    mov rcx, 0xdeadbeef12340010\n    cmp rbx, rcx\n' + chk('je', 'w_s1')
+        + f'    mov eax, fs\n    test eax, eax\n' + chk('jz', 'w_s2')
+        + f'    xor ecx, ecx\n    mov rcx, gs\n    test rcx, rcx\n' + chk('jz', 'w_s3')
+        + f'    inc r8\n    dec r12d\n    jnz {l}_loop\n'
+        + '    xor eax, eax\n    mov cr8, rax\n'
+        + f'    jmp {l}_after_mx_const\n{l}_mx_daz: dd 0x1fc0\n{l}_after_mx_const:\n'
+    )
+
+    edge_cr2 = (
+        f'    mov dword [{d + 0xd8:#x}], 2\n{l}_cr2_loop:\n'
+        + '    mov rax, 0x12345678abcd0042\n    mov cr2, rax\n'
+        f'    xor ebx, ebx\n    mov rdx, {cr2_target:#x}\n    call rdx\n'
+        f'    mov rcx, 0x12345678abcd0042\n    cmp rbx, rcx\n' + chk('je', 'cr2')
+        + f'    dec dword [{d + 0xd8:#x}]\n    jnz {l}_cr2_loop\n'
+    )
+
+    sti_blk = f'{l}_sti_target:\n    sti\n    nop\n    cli\n    jmp {l}_sti_done\n'
+    sti2_blk = f'{l}_sti2_target:\n    sti\n    nop\n    cli\n    jmp {l}_sti2_done\n'
+    sti3_blk = f'{l}_sti3_target:\n    sti\n    nop\n    cli\n    jmp {l}_sti3_done\n'
+    edge_cr8_irqs = (
+        f'    mov dword [{d + 0xd8:#x}], 2\n{l}_irq_loop:\n'
+        f'    cli\n    mov qword [{cnt + 8 * V55:#x}], 0\n    mov qword [{cnt + 8 * V56:#x}], 0\n'
+        f'    mov qword [{I55_RIP:#x}], 0\n    mov qword [{I70_SUB:#x}], 0\n'
+        f'    xor eax, eax\n    mov cr8, rax\n'
+        f'    mov eax, 8\n    mov cr8, rax\n'
+        f'    mov ecx, 0x830\n    mov eax, {V55:#x}\n    xor edx, edx\n    wrmsr\n'
+        f'    sti\n    nop\n    cmp qword [{cnt + 8 * V55:#x}], 0\n' + chk('je', 'irq_a0')
+        + f'    mov eax, 2\n    mov cr8, rax\n{l}_after_cr8:\n    nop\n    cli\n'
+        + f'    cmp qword [{cnt + 8 * V55:#x}], 1\n' + chk('je', 'irq_a1')
+        + f'    mov rax, {l}_after_cr8\n    cmp [{I55_RIP:#x}], rax\n' + chk('je', 'irq_arip')
+        + f'    mov eax, 8\n    mov cr8, rax\n'
+        f'    mov ecx, 0x830\n    mov eax, {V55:#x}\n    xor edx, edx\n    wrmsr\n'
+        f'    cmp qword [{cnt + 8 * V55:#x}], 1\n' + chk('je', 'irq_b0')
+        + f'    mov eax, 2\n    mov cr8, rax\n    jmp {l}_sti_target\n{sti_blk}{l}_sti_done:\n'
+        f'    cmp qword [{cnt + 8 * V55:#x}], 2\n' + chk('je', 'irq_b1')
+        + f'    mov eax, 2\n    mov cr8, rax\n'
+        f'    mov ecx, 0x830\n    mov eax, {V56:#x}\n    xor edx, edx\n    wrmsr\n'
+        f'    mov eax, 8\n    mov cr8, rax\n    jmp {l}_sti2_target\n{sti2_blk}{l}_sti2_done:\n'
+        f'    cmp qword [{cnt + 8 * V56:#x}], 0\n' + chk('je', 'irq_c0')
+        + f'    mov eax, 2\n    mov cr8, rax\n    sti\n    nop\n    cli\n'
+        f'    cmp qword [{cnt + 8 * V56:#x}], 1\n' + chk('je', 'irq_c1')
+        + f'    mov ecx, 0x808\n    mov eax, 0x5f\n    xor edx, edx\n    wrmsr\n'
+        f'    mov ecx, 0x830\n    mov eax, {V55:#x}\n    xor edx, edx\n    wrmsr\n'
+        f'    mov eax, 5\n    mov cr8, rax\n    jmp {l}_sti3_target\n{sti3_blk}{l}_sti3_done:\n'
+        f'    cmp qword [{cnt + 8 * V55:#x}], 2\n' + chk('je', 'irq_d0')
+        + f'    mov eax, 2\n    mov cr8, rax\n    sti\n    nop\n    cli\n'
+        f'    cmp qword [{cnt + 8 * V55:#x}], 3\n' + chk('je', 'irq_d1')
+        + f'    mov qword [{I70_SUB:#x}], 0\n'
+        f'    mov eax, 4\n    mov cr8, rax\n'
+        f'    mov ecx, 0x830\n    mov eax, {V70:#x}\n    xor edx, edx\n    wrmsr\n'
+        f'    sti\n    nop\n    cli\n'
+        f'    cmp qword [{I70_SUB:#x}], 1\n' + chk('je', 'irq_e0')
+        + f'    cmp qword [{cnt + 8 * V55:#x}], 4\n' + chk('je', 'irq_e1')
+        + f'    mov eax, 4\n    mov cr8, rax\n    mov ecx, 0x808\n    rdmsr\n'
+        f'    cmp eax, 0x40\n' + chk('je', 'tpr_ok')
+        + f'    dec dword [{d + 0xd8:#x}]\n    jnz {l}_irq_loop\n'
+        + '    xor eax, eax\n    mov cr8, rax\n'
+        + '    mov eax, 16\n'
+        + skip_op('    mov cr8, rax')
+        + f'    cmp qword [{F_GP:#x}], 1\n' + chk('je', 'cr8_gp')
+    )
+
+    edge_mxcsr = (
+        f'    ldmxcsr [{MX_DEF:#x}]\n'
+        + skip_op(f'    ldmxcsr [{MX_BAD:#x}]')
+        + f'    cmp qword [{F_GP:#x}], 2\n' + chk('je', 'mx_gp1')
+        + f'    stmxcsr [{MX_TMP:#x}]\n    cmp dword [{MX_TMP:#x}], 0x1f80\n' + chk('je', 'mx_gp2')
+        + f'    mov dword [{d + 0xd8:#x}], 2\n{l}_mx_loop:\n'
+        + f'    fninit\n    fld1\n    fldz\n    fdivp st1, st0\n'
+        f'    ldmxcsr [{MX_DEF:#x}]\n    xor eax, eax\n    fstsw ax\n    test eax, 4\n' + chk('jnz', 'x87_ze')
+        + f'    fninit\n'
+        f'    mov eax, 0x3f800000\n    movd xmm0, eax\n    xorps xmm1, xmm1\n    divss xmm0, xmm1\n'
+        f'    ldmxcsr [{MX_ZM:#x}]\n    mov rax, {MX_TMP:#x}\n    mov rdx, {ctx_target:#x}\n    call rdx\n'
+        f'    ldmxcsr [{MX_DEF:#x}]\n'
+        f'    cmp dword [{MX_TMP:#x}], 0x1d80\n' + chk('je', 'ctx_ok')
+        + f'    dec dword [{d + 0xd8:#x}]\n    jnz {l}_mx_loop\n'
+        + skip_op(f'    ldmxcsr [{P_MAP + 0xffe:#x}]')
+        + f'    cmp qword [{F_PF:#x}], 1\n' + chk('je', 'pf1')
+        + f'    cmp qword [{F_GP:#x}], 2\n' + chk('je', 'pf2')
+        + skip_op(f'    ldmxcsr [{P_UNMAP:#x}]')
+        + f'    cmp qword [{F_PF:#x}], 2\n' + chk('je', 'pf3')
+        + skip_op('    db 0x8c, 0xf0')
+        + f'    cmp qword [{F_UD:#x}], 1\n' + chk('je', 'ud_ok')
+        + f'    mov dword [{d + 0xd8:#x}], 2\n{l}_ncr3_loop:\n'
+        + f'    xor eax, eax\n    nop\n    nop\n    mov rax, cr3\n'
+        f'    cmp rax, [{d + 0xc8:#x}]\n' + chk('je', 'nop_cr3')
+        + f'    dec dword [{d + 0xd8:#x}]\n    jnz {l}_ncr3_loop\n'
+    )
+
+    cpl3_and_compat = (
+        '    mov rax, cr0\n    or rax, 0x40000\n    mov cr0, rax\n'
+        + usetup
+        + to_user(0, f'{l}_u64', cs=0x23, rflags=0x43202)
+        + f'{l}_u64:\n'
+        + skip_op(f'    ldmxcsr [{MX_DEF + 1:#x}]')
+        + '    int 0x82\n'
+        + f'    mov esi, {USTACK(0) - 0x40:#x}\n'
+        + to_user(0, f'{l}_u32', cs=0x2b, rflags=0x3202)
+        + f'{l}_u32:\n'
+        + '    db 0xb8, 0x00, 0x00, 0x34, 0x12\n'
+        + '    db 0x66, 0x8c, 0xe0\n'
+        + '    db 0x3d, 0x00, 0x00, 0x34, 0x12\n'
+        + '    je ' + f'{l}_c32_ok\n    bts qword [{d + 0xe0:#x}], 39\n    inc r9\n{l}_c32_ok:\n'
+        + '    db 0x31, 0xc0\n'
+        + '    db 0x8e, 0xd8\n'
+        + '    db 0xbb, 0x03, 0x00, 0x00, 0x00\n'
+        + '    db 0x0f, 0xae, 0x16\n'
+        + '    db 0x31, 0xdb\n'
+        + '    db 0xcd, 0x80\n'
+    )
+
+    body = setup + warm_loop + edge_cr2 + edge_cr8_irqs + edge_mxcsr + cpl3_and_compat
+    tail = (
+        f'    mov rax, [{F_AC:#x}]\n    cmp rax, 1\n' + chk('je', 't_ac')
+        + f'    mov rax, [{F_GP:#x}]\n    cmp rax, 3\n' + chk('je', 't_gp')
+        + f'    mov rax, [{F_PF:#x}]\n    cmp rax, 2\n' + chk('je', 't_pf')
+        + f'    mov rax, [{F_UD:#x}]\n    cmp rax, 1\n' + chk('je', 't_ud')
+        + f'    mov r10, [{F_AC:#x}]\n    mov r11, [{F_GP:#x}]\n'
+        + f'    mov r12, [{F_PF:#x}]\n    mov r13, [{F_UD:#x}]\n'
+        + f'    mov r14, [{d + 0xe8:#x}]\n    mov r15, [{d + 0xe0:#x}]\n'
+        + '    nop\n'
+    )
+
+    ext_src = f"""org {EXT:#x}
+    times 0x000 - ($ - $$) int3
+    test r11, r11
+    jnz .gp64
+    test rbx, rbx
+    jz .bad_gp
+    inc qword [{F_GP:#x}]
+    add qword [rsp + 8], rbx
+    xor ebx, ebx
+    add rsp, 8
+    iretq
+.gp64:
+    inc qword [{F_GP:#x}]
+    add qword [rsp + 8], r11
+    xor r11d, r11d
+    add rsp, 8
+    iretq
+    times 0x080 - ($ - $$) int3
+    test r11, r11
+    jz .bad_ud
+    inc qword [{F_UD:#x}]
+    add qword [rsp], r11
+    xor r11d, r11d
+    iretq
+    times 0x100 - ($ - $$) int3
+    test r11, r11
+    jz .bad_pf
+    inc qword [{F_PF:#x}]
+    add qword [rsp + 8], r11
+    xor r11d, r11d
+    add rsp, 8
+    iretq
+    times 0x180 - ($ - $$) int3
+    test r11, r11
+    jz .bad_ac
+    inc qword [{F_AC:#x}]
+    add qword [rsp + 8], r11
+    xor r11d, r11d
+    add rsp, 8
+    iretq
+    times 0x200 - ($ - $$) int3
+    push rax
+    push rcx
+    push rdx
+    inc qword [{cnt + 8 * V55:#x}]
+    mov rax, [rsp + 24]
+    mov [{I55_RIP:#x}], rax
+    mov ecx, 0x80b
+    xor eax, eax
+    xor edx, edx
+    wrmsr
+    pop rdx
+    pop rcx
+    pop rax
+    iretq
+    times 0x280 - ($ - $$) int3
+    push rax
+    push rcx
+    push rdx
+    inc qword [{cnt + 8 * V56:#x}]
+    mov ecx, 0x80b
+    xor eax, eax
+    xor edx, edx
+    wrmsr
+    pop rdx
+    pop rcx
+    pop rax
+    iretq
+    times 0x300 - ($ - $$) int3
+    push rax
+    push rcx
+    push rdx
+    inc qword [{cnt + 8 * V70:#x}]
+    mov eax, 8
+    mov cr8, rax
+    mov ecx, 0x830
+    mov eax, {V55:#x}
+    xor edx, edx
+    wrmsr
+    mov eax, 2
+    mov cr8, rax
+    sti
+    nop
+    cli
+    cmp qword [{cnt + 8 * V55:#x}], 3
+    jne .v70_skip
+    mov qword [{I70_SUB:#x}], 1
+.v70_skip:
+    mov ecx, 0x80b
+    xor eax, eax
+    xor edx, edx
+    wrmsr
+    pop rdx
+    pop rcx
+    pop rax
+    iretq
+    times 0x380 - ($ - $$) int3
+    mov qword [rsp + 8], 0x08
+    and qword [rsp + 16], -0x40001
+    mov qword [rsp + 24], {STACK(0):#x}
+    mov qword [rsp + 32], 0x10
+    iretq
+.bad_gp:
+    mov rax, [rsp + 8]
+    mov qword [{d + 0xe8:#x}], 13
+    jmp .bad_common
+.bad_ud:
+    mov rax, [rsp]
+    mov qword [{d + 0xe8:#x}], 6
+    jmp .bad_common
+.bad_pf:
+    mov rax, [rsp + 8]
+    mov qword [{d + 0xe8:#x}], 14
+    jmp .bad_common
+.bad_ac:
+    mov rax, [rsp + 8]
+    mov qword [{d + 0xe8:#x}], 17
+.bad_common:
+    shl qword [{d + 0xe8:#x}], 48
+    or qword [{d + 0xe8:#x}], rax
+    inc r9
+    mov rax, {CODE(0) + H_END:#x}
+    jmp rax
+"""
+    funcs = [(GF_CR2, bytes(cr2_code)), (GF_CTX, bytes(ctx_code)), (EXT, P.asm(ext_src))]
+    off = EXT - CODE(0)
+    gates = {13: off + 0x000, 6: off + 0x080, 14: off + 0x100, 17: off + 0x180,
+             V55: off + 0x200, V56: off + 0x280, V70: off + 0x300, 0x82: off + 0x380}
+
+    def judge(g):
+        x = g[0]
+        if x['r8'] != M or x['r9'] != 0:
+            return [f"cpu0: iters {x['r8']} (want {M}), mismatches {x['r9']}, fail_mask {x['r15']:#x}, bad {x['r14']:#x}, counts {(x['r10'], x['r11'], x['r12'], x['r13'])}"]
+        return []
+
+    counters = [
+        ('unified', 'link_none.moved', '<=', 120, 'default-block'),
+        ('unified', 'link_trips', '<=', 220, 'default-block'),
+    ]
+    sets = {'debug.translation.pic': 'off'}
+    if variant == 'barriers':
+        sets['engine.speculation_barriers'] = True
+    return [dict(tag=variant, bodies=[body], tails=[tail], funcs=funcs, memory=mem, cr3=cr3,
+                 sets=sets, shape=False, gates=gates, judge=judge, counters=counters,
+                 metrics=[('unified', 'link_trips'), ('unified', 'link_none.moved'), ('unified', 'sys_current_misses')])]
+
+
 def spin_link(n, variant, mutate):
     M = 200000
     F = LP + 0x800
@@ -1236,7 +1713,7 @@ def stop_at_fast(n, variant, mutate):
 
 
 BUILD = {'alias-chain': alias_chain, 'cr3-list': cr3_list, 'sys-drop': sys_drop, 'l1-direct': l1_direct, 'spin-link': spin_link, 'gtlb': gtlb, 'xsmc-storm': storm, 'herd': herd, 'link-peer': link_peer, 'link-fast': link_fast, 'link-moved': link_moved, 'stop-at-fast': stop_at_fast, 'spec-mix': spec_mix, 'bp-adopt': bp_adopt,
-         'guard-xkill': guard_xkill, 'xas-link': xas_link}
+         'guard-xkill': guard_xkill, 'xas-link': xas_link, 'global-dirty': global_dirty, 'frame-sys': frame_sys}
 
 
 # ---- Running and judging ------------------------------------------------------------------------------------------
@@ -1302,6 +1779,8 @@ def run_one(a, case, n, block, r):
     if r.get('s3b'):
         host, runtime = hooks_build(a)
         extra += ['--s3b-test', r['s3b']]
+    elif r.get('link_check_runtime'):
+        runtime = link_check_runtime(a)
     rc, out, err = s3.driver(host, runtime, a.fexc, text, work, extra + ([str(block)] if block else []), timeout=a.timeout,
                              sets=launch.sets(r.get('sets', {})), shape=r.get('shape', True), launch=a.launch)
     problems, counters, metrics, oracle = [], {}, {}, []
