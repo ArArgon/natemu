@@ -10,6 +10,7 @@ One line per page, sorted within its section, so that appends from parallel task
 - `docs/superpowers/plans/2026-12-02-docs-cleanup.md`: MU docs clean-up plan; done (in commit dc047a4c).
 - `docs/superpowers/plans/2026-12-02-test-framework-cleanup.md`: MU test-framework clean-up plan; done (in commit dc047a4c).
 - `docs/superpowers/plans/2026-12-04-ahci-sata-cdrom.md`: AHCI 1.3.1 SATA hard disks and ATAPI CD-ROMs plan; done (in commit 10bdb7b3).
+- `docs/superpowers/plans/2026-12-05-global-tlb-and-frame-sys-perf.md`: O(dirty) global TLB flush and expanded try_frame_sys fast path plan; done (in commit 180848d5).
 - `docs/superpowers/plans/2026-12-05-string-mmio.md`: x86 string MMIO completion implementation plan; done (in commit c0cce4c7).
 - `docs/superpowers/specs/2026-09-02-research-reset-design.md`: research reset design of September 2, 2026; done.
 - `docs/superpowers/specs/2026-12-02-docs-cleanup-design.md`: MU docs clean-up design; done (in commit dc047a4c).

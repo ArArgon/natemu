@@ -63,4 +63,3 @@ Pages not yet confirmed or retired; treat as unreviewed.
 ## Plans and specs
 New work's design specs and implementation plans go in `superpowers/specs/` and `superpowers/plans/` under `docs/` (created with the first one); they are
 retired (listed in retired.md) when the work lands.
-- [superpowers/plans/2026-12-05-global-tlb-and-frame-sys-perf.md](superpowers/plans/2026-12-05-global-tlb-and-frame-sys-perf.md): O(dirty) global TLB flush and expanded try_frame_sys fast path plan.
