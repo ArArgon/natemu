@@ -915,6 +915,7 @@ inline unsigned FexcUdLength(uint64_t rip) {
 // Never before a REP string or LOCK NEG either: their exits to their own RIP would put a resident boundary inside the shadow.
 // Perf chunk 25: an STI may be its block's first instruction: the host marks the block, and the resident runs the STI itself
 // where the block's slow path would exit to its own start (an event held with IF = 0, a shadow, RF), never linking that exit.
+// At most one inline STI or VERW (each adds a literal self-exit) is translated per block so literal exits never exceed MAX_LINK_POINTS (4).
 inline bool PlainFlag(const DecodedInst& d, uint8_t op) {
   return d.FexcMap == FEXC_MAP_PRIMARY && d.OPRaw == op && d.InstSize == 1;
 }
@@ -988,7 +989,7 @@ inline bool Cut(const Frontend::Decoder::DecodedBlockStatus status, bool last, b
   }
   const bool decoded = !failed && d.TableInfo != nullptr;
   if (decoded && (PlainFlag(d, 0xFA) || PlainFlag(d, 0xFB)) && fexc_cpl0 &&
-      (d.OPRaw == 0xFA || (!(fexc_self_exits & 2) && Follows(next, next_last && status != S::SUCCESS)))) {
+      (d.OPRaw == 0xFA || (!fexc_self_exits && Follows(next, next_last && status != S::SUCCESS)))) {
     if (d.OPRaw == 0xFB) fexc_self_exits |= 1;
     return false;
   }

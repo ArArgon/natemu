@@ -562,6 +562,133 @@ fn admit_in(
     Ok(admitted)
 }
 
+/// Cold-path diagnostic summary for a refused code object: original x86 bytes, object metadata (header, sites, relocs),
+/// and the compiled ARM64 instruction words. Never panics on truncated or malformed objects.
+#[cold]
+#[inline(never)]
+pub(crate) fn format_refused(
+    reason: &str,
+    rip: u64,
+    bits32: bool,
+    cpl0: bool,
+    source: &[u8],
+    object: &[u8],
+) -> String {
+    use std::fmt::Write;
+    let mode = if bits32 { "32-bit" } else { "64-bit" };
+    let mut out = format!("natemu: admission refused at rip {rip:#x} ({mode}, cpl0={cpl0}): {reason}\n");
+    let table_slice = |off: u32, count: u32, elem: usize| -> Option<&[u8]> {
+        let len = (count as usize).checked_mul(elem)?;
+        let end = (off as usize).checked_add(len)?;
+        object.get(off as usize..end)
+    };
+    let mut x86_len = source.len();
+    if object.len() >= size_of::<Header>() {
+        let h: Header = record(object, 0);
+        if h.guest_bytes > 0 && (h.guest_bytes as usize) <= source.len() {
+            x86_len = h.guest_bytes as usize;
+        }
+        let shown_x86 = x86_len.min(256);
+        let _ = write!(out, "  x86 ({x86_len} bytes, input {}): ", source.len());
+        for (i, b) in source[..shown_x86].iter().enumerate() {
+            let _ = write!(out, "{}{b:02x}", if i == 0 { "" } else { " " });
+        }
+        if x86_len > shown_x86 {
+            let _ = write!(out, " ... (+{} bytes)", x86_len - shown_x86);
+        }
+        let _ = writeln!(
+            out,
+            "\n  object ({} bytes): version={} bitness={} guest_rip={:#x} guest_bytes={} insns={} code={:#x}+{:#x} region_end={:#x} spill={} sites={}@{} relocs={}@{} end_reason={} profile={} settings={:#x}",
+            object.len(),
+            h.version,
+            h.guest_bitness,
+            h.guest_rip,
+            h.guest_bytes,
+            h.guest_insns,
+            h.code_offset,
+            h.code_size,
+            h.code_region_end,
+            h.spill_bytes,
+            h.sites_count,
+            h.sites_offset,
+            h.relocs_count,
+            h.relocs_offset,
+            h.end_reason,
+            h.profile,
+            h.settings,
+        );
+        if let Some(sites) = table_slice(h.sites_offset, h.sites_count, size_of::<Site>()) {
+            let n = (h.sites_count as usize).min(32);
+            let _ = writeln!(out, "  sites ({}, showing {n}):", h.sites_count);
+            for i in 0..n {
+                let s: Site = record(sites, i * size_of::<Site>());
+                let _ = writeln!(
+                    out,
+                    "    [{i}] nat={:#x} guest={:#x} insn_nat={:#x} kind={} w={} intent={} rmw={} seg={} base={} idx={} imm={:#x} go2={:#x} loc={}",
+                    s.native_offset,
+                    s.guest_offset,
+                    s.insn_native_offset,
+                    s.kind,
+                    s.width,
+                    s.intent,
+                    s.rmw,
+                    s.segment,
+                    s.base_reg,
+                    s.index_reg,
+                    s.imm,
+                    s.guest_offset2,
+                    s.located,
+                );
+            }
+        } else if h.sites_count != 0 {
+            let _ = writeln!(out, "  sites: out of bounds ({} @ {:#x})", h.sites_count, h.sites_offset);
+        }
+        if let Some(relocs) = table_slice(h.relocs_offset, h.relocs_count, size_of::<Reloc>()) {
+            let n = (h.relocs_count as usize).min(32);
+            let _ = writeln!(out, "  relocs ({}, showing {n}):", h.relocs_count);
+            for i in 0..n {
+                let r: Reloc = record(relocs, i * size_of::<Reloc>());
+                let _ = writeln!(
+                    out,
+                    "    [{i}] off={:#x} kind={} reg={} size={} val={:#x}",
+                    r.offset, r.kind, r.register, r.size, r.value,
+                );
+            }
+        } else if h.relocs_count != 0 {
+            let _ = writeln!(out, "  relocs: out of bounds ({} @ {:#x})", h.relocs_count, h.relocs_offset);
+        }
+        if let Some(code) = table_slice(h.code_offset, h.code_size, 1)
+            && h.code_offset.is_multiple_of(4)
+            && h.code_size.is_multiple_of(4)
+        {
+            let words = code.len() / 4;
+            let shown = words.min(512);
+            let _ = writeln!(out, "  arm64 ({words} words, showing {shown}):");
+            for base in (0..shown).step_by(8) {
+                let _ = write!(out, "    +{:#06x}:", base * 4);
+                for idx in base..(base + 8).min(shown) {
+                    let w = u32::from_le_bytes(code[idx * 4..idx * 4 + 4].try_into().unwrap());
+                    let _ = write!(out, " {w:08x}");
+                }
+                out.push('\n');
+            }
+        } else if h.code_size != 0 {
+            let _ = writeln!(out, "  arm64: invalid code slice ({:#x} @ {:#x})", h.code_size, h.code_offset);
+        }
+    } else {
+        let shown_x86 = x86_len.min(256);
+        let _ = write!(out, "  x86 ({x86_len} bytes): ");
+        for (i, b) in source[..shown_x86].iter().enumerate() {
+            let _ = write!(out, "{}{b:02x}", if i == 0 { "" } else { " " });
+        }
+        if x86_len > shown_x86 {
+            let _ = write!(out, " ... (+{} bytes)", x86_len - shown_x86);
+        }
+        let _ = writeln!(out, "\n  object: truncated ({} bytes < header {})", object.len(), size_of::<Header>());
+    }
+    out
+}
+
 /// Admits every object in `dir` (`NAME.obj`: fexc's `--object`, compiled from `NAME.src` at its header's RIP and in its
 /// header's code mode) for a vCPU with every feature, with the code-shape check, as a CPL-0 or a CPL-3 request: a
 /// summary with the admission time per block, and one line per refused object. The offline admission check of a set of
@@ -2459,11 +2586,85 @@ mod tests {
                             std::mem::size_of::<Site>(),
                         )
                     });
-                assert!(super::admit_mode(&bad32, 0x1000, &[0x36, 0xa7, 0x90], ALL, true, false, true).is_err());
+                let err = super::admit_mode(&bad32, 0x1000, &[0x36, 0xa7, 0x90], ALL, true, false, true).unwrap_err();
+                let dump = super::format_refused(&err, 0x1000, true, false, &[0x36, 0xa7, 0x90], &bad32);
+                assert!(dump.contains("32-bit, cpl0=false") && dump.contains("x86 (3 bytes") && dump.contains("36 a7 90") && dump.contains("arm64 ("), "{dump}");
+                let trunc = super::format_refused("short", 0x2000, false, true, &[0x90], &[1, 2, 3]);
+                assert!(trunc.contains("truncated (3 bytes"), "{trunc}");
                 break;
             }
             off += 1;
         }
+        // Multiple STIs at CPL 0 must cut before the second STI and stay <= MAX_LINK_POINTS literal exits.
+        let multi_sti = compile("fb90fb90fb90fb90fb9090", &["--cpl0", "--ext-conds", "4"]);
+        let src = [0xfbu8, 0x90, 0xfb, 0x90, 0xfb, 0x90, 0xfb, 0x90, 0xfb, 0x90, 0x90];
+        let a_sti = super::admit_mode(&multi_sti, 0x1000, &src, ALL, true, true, false).unwrap();
+        assert!(a_sti.links.len() <= natemu_abi::execution::MAX_LINK_POINTS, "links={}", a_sti.links.len());
+        assert_eq!(a_sti.guest_insns, 2);
+    }
+
+    #[test]
+    fn format_refused_dumps_and_handles_malformed() {
+        use natemu_abi::code_object::{Header, Reloc, Site};
+        // Valid synthetic object: Header + 1 Site + 1 Reloc + 2 ARM64 words.
+        let mut obj = vec![0u8; size_of::<Header>() + 8 + size_of::<Site>() + size_of::<Reloc>()];
+        let mut h = record::<Header>(&obj, 0);
+        h.version = 5;
+        h.guest_bitness = 64;
+        h.guest_rip = 0x1000;
+        h.guest_bytes = 2;
+        h.guest_insns = 1;
+        h.code_offset = size_of::<Header>() as u32;
+        h.code_size = 8;
+        h.sites_offset = (size_of::<Header>() + 8) as u32;
+        h.sites_count = 1;
+        h.relocs_offset = (size_of::<Header>() + 8 + size_of::<Site>()) as u32;
+        h.relocs_count = 1;
+        unsafe {
+            std::ptr::write_unaligned(obj.as_mut_ptr().cast(), h);
+            let mut s: Site = std::mem::zeroed();
+            s.native_offset = 4;
+            s.kind = 1;
+            s.width = 4;
+            std::ptr::write_unaligned(obj.as_mut_ptr().add(h.sites_offset as usize).cast(), s);
+            let mut r: Reloc = std::mem::zeroed();
+            r.offset = 0;
+            r.kind = 1;
+            r.value = 0x1002;
+            std::ptr::write_unaligned(obj.as_mut_ptr().add(h.relocs_offset as usize).cast(), r);
+        }
+        obj[h.code_offset as usize..h.code_offset as usize + 8]
+            .copy_from_slice(&[0x1f, 0x20, 0x03, 0xd5, 0x21, 0x00, 0x00, 0xd4]);
+        let dump = super::format_refused("object refused: test", 0x1000, false, true, &[0xeb, 0xfe, 0x90], &obj);
+        assert!(
+            dump.contains("64-bit, cpl0=true")
+                && dump.contains("x86 (2 bytes, input 3): eb fe")
+                && dump.contains("version=5")
+                && dump.contains("sites (1, showing 1)")
+                && dump.contains("relocs (1, showing 1)")
+                && dump.contains("d503201f d4000021"),
+            "{dump}"
+        );
+        // Truncated/empty & malformed bounds must never panic.
+        let empty = super::format_refused("empty", 0, false, false, &[], &[]);
+        assert!(empty.contains("x86 (0 bytes):") && empty.contains("truncated (0 bytes"), "{empty}");
+        let long_src = vec![0x90u8; 300];
+        let trunc_long = super::format_refused("short", 0x2000, true, false, &long_src, &[1, 2, 3]);
+        assert!(trunc_long.contains("x86 (300 bytes):") && trunc_long.contains("... (+44 bytes)"), "{trunc_long}");
+        let mut bad = obj.clone();
+        h.sites_count = u32::MAX;
+        h.relocs_count = u32::MAX;
+        h.code_offset += 1;
+        h.guest_bytes = 999;
+        unsafe { std::ptr::write_unaligned(bad.as_mut_ptr().cast(), h); }
+        let malformed = super::format_refused("corrupt", 0x3000, false, false, &long_src, &bad);
+        assert!(
+            malformed.contains("... (+44 bytes)")
+                && malformed.contains("sites: out of bounds")
+                && malformed.contains("relocs: out of bounds")
+                && malformed.contains("arm64: invalid code slice"),
+            "{malformed}"
+        );
     }
 
     /// Every object in `$NATEMU_ADMIT_CORPUS` is admitted ([`super::corpus`], as CPL-0 requests); prints the admission

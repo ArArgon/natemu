@@ -5735,7 +5735,7 @@ impl Compiler {
                     let mut admitted = match skipped {
                         Some(a) if !self.check_reuse => a,
                         skipped => {
-                            let a = admission::admit_request(
+                            let a = match admission::admit_request(
                                 object,
                                 rip,
                                 bytes,
@@ -5745,7 +5745,13 @@ impl Compiler {
                                 self.tsc,
                                 self.bits32,
                                 admission::User32 { cpl3: self.cpl3, limited: self.limited_segments },
-                            )?;
+                            ) {
+                                Ok(a) => a,
+                                Err(e) => {
+                                    eprint!("{}", admission::format_refused(&e, rip, self.bits32, self.cpl0, bytes, object));
+                                    return Err(e.into());
+                                }
+                            };
                             // The reuse check: the kept form is admission's.
                             if skipped.is_some_and(|s| s != a) {
                                 return Err(format!("reuse check: the kept admitted form at {rip:#x} is not admission's").into());
@@ -5753,7 +5759,9 @@ impl Compiler {
                             // Perf chunk 26: a bulk REP STOS only where asked for (never a step: TF traps after each iteration).
                             // (Bulk REP plan and gather plan: a bulk REP MOVS sequence or an inline gather's element load too.)
                             if a.bulk && !self.bulk {
-                                return Err(format!("object refused: a bulk REP STOS loop, REP MOVS sequence or inline gather in a request without --bulk at {rip:#x}").into());
+                                let e = format!("object refused: a bulk REP STOS loop, REP MOVS sequence or inline gather in a request without --bulk at {rip:#x}");
+                                eprint!("{}", admission::format_refused(&e, rip, self.bits32, self.cpl0, bytes, object));
+                                return Err(e.into());
                             }
                             // Option (d): kept for the next hit, from the admission at the answer's own RIP.
                             if let Some(e) = kept.filter(|e| e.rip == rip) {

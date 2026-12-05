@@ -246,8 +246,8 @@ struct FexcCut {
 inline FexcCut fexc_cut {};
 inline uint64_t fexc_after_rep = 0;   // slice1: the RIP after the block's self-exiting instruction (REP string, LOCK NEG; 0: none yet)
 // Perf P2: the inline instructions with an exit to their own RIP translated so far in the block (bit 0 an STI, bit 1 a VERW):
-// a block has at most four literal exits (abi MAX_LINK_POINTS), its end and a branch target among them, so a VERW is
-// translated only in a block with no other such instruction, and no STI after it.
+// a block has at most four literal exits (abi MAX_LINK_POINTS), its end and a branch target among them, so at most one such
+// instruction (STI or VERW) is translated per block (excluding any STI after an STI or VERW).
 inline uint8_t fexc_self_exits = 0;
 // Profile slice1, filled by FexcPrecision::Prescan before register allocation (post-RA the JIT sees physical registers,
 // not the SSA nodes behind them); keys are IR node IDs, which RA does not change.

@@ -2991,6 +2991,25 @@ class GatherInline(unittest.TestCase):
             sites = [s for s in d.get('sites', []) if s['guest_offset'] == 0 and s['kind'] in ('load', 'store', 'load_pair', 'store_pair')]
             self.assertTrue(all((s.get('mmio') or 0) >> 30 != 1 for s in sites), (h, extra, sites))
 
+    def test_cpl0_multi_sti_cut(self):
+        # Multiple STIs / VERWs in one basic block (including encrypted PatchGuard stubs decoding as 0xfb every 8 bytes)
+        # must cut before the second self-exit so literal exits stay <= MAX_LINK_POINTS (4).
+        for h, want_insns in [
+            ('fb90fb90fb90fb90fb9090', 2),             # cuts before the second STI (sti; nop)
+            ('48315108fba68589113f9965fba68590', 4),   # xor [rcx+8], rdx; sti; cmpsb; test ...; cuts before second sti
+            ('900f0028fb90', 2),                       # nop; verw [rax]; sti; nop -> cuts before sti
+            ('fb900f002890', 2),                       # sti; nop; verw [rax]; nop -> cuts before verw
+            ('900f00280f002890', 2),                   # nop; verw [rax]; verw [rax]; nop -> cuts before second verw
+            ('750290907502909075029090fb9090', None),  # 3 conditional branches + STI under --ext-conds 4
+        ]:
+            d, rc = run(h, RIP, '--cpl0', '--ext-conds', '4')
+            self.assertEqual(rc, 0, (h, d))
+            code = bytes.fromhex(d['code']['hex'])[:d['code']['layout']['code_region_end']]
+            svc_link = sum(int.from_bytes(code[i:i + 4], 'little') == 0xd4000021 for i in range(0, len(code), 4))
+            self.assertLessEqual(svc_link, 4, (h, svc_link, d['guest']))
+            if want_insns is not None:
+                self.assertEqual(d['guest']['instructions_translated'], want_insns, (h, d['guest']))
+
 
 if __name__ == '__main__':
     unittest.main()
