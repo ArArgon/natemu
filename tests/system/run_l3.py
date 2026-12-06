@@ -392,6 +392,8 @@ def page_cases():
         case(f'{k}-stos', f'mov rdi, {va}\nmov ecx, 2\nrep stosb', counted(gpa, 0, 2, halted(rdi=va + 2, rcx=0)))
         case(f'{k}-strict-read', f'mov rbx, {va}\ncmp dword ptr [rbx + 8], -1', stopped('unassigned', {f'{gpa:#x}': (1, 0)}), ['--strict-unassigned'])
         case(f'{k}-strict-write', f'mov rbx, {va}\nmov dword ptr [rbx + 8], eax', stopped('unassigned', {f'{gpa:#x}': (0, 1)}), ['--strict-unassigned'])
+        case(f'{k}-movups-store', f'mov rbx, {va}\nmovups xmmword ptr [rbx + 0x40], xmm0', counted(gpa, 0, 1, halted()))
+        case(f'{k}-strict-movups-store', f'mov rbx, {va}\nmovups xmmword ptr [rbx + 0x40], xmm0', stopped('unassigned', {f'{gpa:#x}': (0, 1)}), ['--strict-unassigned'])
     # A read crossing from RAM's last page into [R, 4 GiB): RAM's bytes, then all-ones.
     case('cross-ram-above', f'mov rax, qword ptr [{VA["above-ram"] - 4:#x}]', counted(PAGES['above-ram'], 1, 0, halted(rax=0xffff_ffff_8877_6655)))
     # Both vCPUs read the hole: each fills its own shadow (one fill each), every read all-ones.

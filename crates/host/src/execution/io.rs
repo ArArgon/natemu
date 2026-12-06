@@ -500,6 +500,10 @@ impl Backing {
             table_fallbacks: counters.table_fallbacks.load(Relaxed),
         }
     }
+    pub fn hv_stats(&self) -> [u64; cache::HV_STATS_LEN] {
+        let base = cache::HV_MSRS + std::mem::offset_of!(cache::HvGlobal, stats);
+        std::array::from_fn(|i| global_u64(&self.memory, base + i * 8).load(Relaxed))
+    }
     /// Copy a bounded ordered batch after every configured vCPU reaches a resident safe boundary.
     /// A stopped/unstarted participant, slow compiler, or missing resident admission prevents the copy.
     /// `timeout` bounds admission polling; native kick calls and scheduling still require the VM's

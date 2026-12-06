@@ -93,7 +93,7 @@ fn word<T: FromStr<Err = String>>(text: &str) -> Res<T> {
 
 macro_rules! keys {
     ($( $group:ident . $name:ident : $kind:expr, $default:literal, $help:literal, |$s:ident, $t:ident| $body:expr; )*) => {
-        /// Every debug key (48), by group, in [`Settings`]' order.
+        /// Every debug key (49), by group, in [`Settings`]' order.
         pub const KEYS: &[Key] = &[$(Key {
             group: stringify!($group),
             name: stringify!($name),
@@ -164,6 +164,8 @@ keys! {
         |s, t| s.translation.hide_features = list(t);
     translation.record_requests: Kind::Path, "", "every request sent to fexc appended to this file (replay format)",
         |s, t| s.translation.record_requests = path(t);
+    translation.fexc_subprocess: Kind::Bool, "false", "use the fexc --serve subprocess instead of in-process libfexc.dylib",
+        |s, t| s.translation.fexc_subprocess = boolean(t)?;
 
     store.code_limit: Kind::Unsigned, "", "the store's code limit (unset: the layout's)",
         |s, t| s.store.code_limit = optional(t)?;
@@ -309,7 +311,7 @@ pub(crate) mod tests {
         let mut sorted = declared.clone();
         sorted.sort();
         assert_eq!(found, sorted);
-        assert_eq!(KEYS.len(), 48);
+        assert_eq!(KEYS.len(), 49);
         // Groups appear in one run each (the listing's grouping).
         let mut groups: Vec<&str> = KEYS.iter().map(|k| k.group).collect();
         groups.dedup();

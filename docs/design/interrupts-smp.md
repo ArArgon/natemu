@@ -22,6 +22,11 @@ code is the evidence; this page names where to look.
   [`pm.rs`](../../crates/host/src/pm.rs) (ACPI PM timer, SCI on IRQ9). All are timed from the virtual clock, and lost-tick
   policy is QEMU's (PIT reinjects, RTC discards). An asynchronous source holds an `Irqs::busy` guard while it may still
   fire, so the run's end rule does not stop halted vCPUs under it.
+- **Hyper-V enlightenments:** [`crates/runtime/src/execution/hv.rs`](../../crates/runtime/src/execution/hv.rs) handles
+  Hyper-V SynIC/synthetic timers (including Direct Mode) armed against `lapic::effective_deadline`, `VP_ASSIST_PAGE`
+  Lazy EOI synced against `Lapic::isr`, and `ud2; ret` hypercalls for `HvCallSendIpi`, `HvCallNotifyLongSpinWait`, and
+  `HvCallFlushVirtualAddressSpace`/`List` remote TLB shootdowns (serviced through `cache::HV_TLB` alongside `SHADOWS`/`DROPS`
+  in barriers).
 
 ## Interrupts at instruction boundaries
 

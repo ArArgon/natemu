@@ -26,6 +26,56 @@ pub const MSR_FS_BASE: u32 = 0xc000_0100;
 pub const MSR_GS_BASE: u32 = 0xc000_0101;
 pub const MSR_KERNEL_GS_BASE: u32 = 0xc000_0102;
 pub const MSR_TSC_AUX: u32 = 0xc000_0103;
+/// Hyper-V TLFS synthetic MSRs (handled in `runtime::execution::hv`).
+pub const MSR_HV_GUEST_OS_ID: u32 = 0x4000_0000;
+pub const MSR_HV_HYPERCALL: u32 = 0x4000_0001;
+pub const MSR_HV_VP_INDEX: u32 = 0x4000_0002;
+pub const MSR_HV_TIME_REF_COUNT: u32 = 0x4000_0020;
+pub const MSR_HV_REFERENCE_TSC: u32 = 0x4000_0021;
+pub const MSR_HV_TSC_FREQUENCY: u32 = 0x4000_0022;
+pub const MSR_HV_APIC_FREQUENCY: u32 = 0x4000_0023;
+pub const MSR_HV_EOI: u32 = 0x4000_0070;
+pub const MSR_HV_ICR: u32 = 0x4000_0071;
+pub const MSR_HV_TPR: u32 = 0x4000_0072;
+pub const MSR_HV_VP_ASSIST_PAGE: u32 = 0x4000_0073;
+pub const MSR_HV_SCONTROL: u32 = 0x4000_0080;
+pub const MSR_HV_SVERSION: u32 = 0x4000_0081;
+pub const MSR_HV_SIEFP: u32 = 0x4000_0082;
+pub const MSR_HV_SIMP: u32 = 0x4000_0083;
+pub const MSR_HV_EOM: u32 = 0x4000_0084;
+pub const MSR_HV_SINT0: u32 = 0x4000_0090;
+pub const MSR_HV_SINT15: u32 = 0x4000_009f;
+pub const MSR_HV_STIMER0_CONFIG: u32 = 0x4000_00b0;
+pub const MSR_HV_STIMER3_COUNT: u32 = 0x4000_00b7;
+/// Hyper-V reference time base: 10 MHz (100 ns ticks).
+pub const HV_REF_HZ: u64 = 10_000_000;
+/// `ceil((10_000_000 << 64) / TSC_HZ)` so `((tsc * HV_TSC_SCALE) >> 64)` hits exact 10 MHz ticks at 1 GHz.
+pub const HV_TSC_SCALE: u64 =
+    ((((HV_REF_HZ as u128) << 64) + (profile::TSC_HZ as u128) - 1) / (profile::TSC_HZ as u128))
+        as u64;
+/// Hypercall page stub: `ud2; ret`. At CPL 0 when RIP translates to the hypercall page, `system::UD` dispatches the
+/// hypercall and advances RIP past `ud2` onto `ret`; outside that, it faults #UD cleanly with zero `fexc` changes.
+pub const HV_HYPERCALL_STUB: [u8; 3] = [0x0f, 0x0b, 0xc3];
+
+pub const HVCALL_FLUSH_VIRTUAL_ADDRESS_SPACE: u16 = 0x0002;
+pub const HVCALL_FLUSH_VIRTUAL_ADDRESS_LIST: u16 = 0x0003;
+pub const HVCALL_NOTIFY_LONG_SPIN_WAIT: u16 = 0x0008;
+pub const HVCALL_SEND_IPI: u16 = 0x000b;
+
+pub const HV_STATUS_SUCCESS: u64 = 0;
+pub const HV_STATUS_INVALID_HYPERCALL_CODE: u64 = 2;
+pub const HV_STATUS_INVALID_HYPERCALL_INPUT: u64 = 3;
+pub const HV_STATUS_INVALID_ALIGNMENT: u64 = 4;
+pub const HV_STATUS_INVALID_PARAMETER: u64 = 5;
+
+pub const HV_FLUSH_ALL_PROCESSORS: u64 = 1 << 0;
+pub const HV_FLUSH_ALL_VIRTUAL_ADDRESS_SPACES: u64 = 1 << 1;
+pub const HV_FLUSH_NON_GLOBAL_MAPPINGS_ONLY: u64 = 1 << 2;
+
+/// Hyper-V 100 ns partition reference count from a 1 GHz guest TSC value (`HV_TSC_SCALE`).
+pub const fn hv_ref_time(tsc: u64) -> u64 {
+    (((tsc as u128) * (HV_TSC_SCALE as u128)) >> 64) as u64
+}
 /// The per-vCPU MSR values, one per [`profile::MSRS`] entry (the x2APIC range's slot and EFER's are unused: the LAPIC
 /// owner's, and `Cpu::efer`; TSC's holds the offset added to the common count).
 pub type Msrs = [u64; profile::MSRS.len()];
@@ -395,8 +445,8 @@ pub fn cpuid(leaf: u32, sub: u32, d: &Dynamic) -> [u32; 4] {
         profile::MAX_BASIC_LEAF
     };
     let l = match leaf {
-        profile::HYPERVISOR_LEAF => leaf,
-        0x4000_0000..=0x4fff_ffff => max_basic, // OPEN in the profile: treated as out of range
+        0x4000_0000..=profile::HYPERVISOR_LEAF => leaf,
+        0x4000_0000..=0x4fff_ffff => return [0; 4],
         0x8000_0000.. if leaf <= profile::MAX_EXT_LEAF => leaf,
         _ => leaf.min(max_basic),
     };
@@ -882,5 +932,26 @@ mod tests {
         m[VARIABLE[0]] = 0x20_5000 | UC as u64;
         m[VARIABLE[1]] = (!(0xfffu64) & crate::paging::PA_MASK) | (1 << 11);
         assert!(!mtrrs_2m_uniform(&m));
+    }
+    #[test]
+    fn hv_time_scale_and_hypervisor_cpuid() {
+        assert_eq!(HV_TSC_SCALE, 0x028f_5c28_f5c2_8f5d);
+        assert_eq!(hv_ref_time(0), 0);
+        assert_eq!(hv_ref_time(99), 0);
+        assert_eq!(hv_ref_time(100), 1);
+        assert_eq!(hv_ref_time(1_000_000_000), 10_000_000);
+        assert!(hv_ref_time(123_456_789) <= hv_ref_time(123_456_790));
+        let d = Dynamic {
+            vcpus: 4,
+            vcpu: 1,
+            cr4: 0,
+            apic_base: 0xfee0_0800,
+            misc_enable: 0x1801,
+            xcr0: 1,
+        };
+        assert_eq!(cpuid(0x4000_0000, 0, &d), [0x4000_0005, 0x7263_694d, 0x666f_736f, 0x7648_2074]);
+        assert_eq!(cpuid(0x4000_0003, 0, &d), [0x0000_0a7e, 0, 0, 0x0008_0100]);
+        assert_eq!(cpuid(0x4000_0004, 0, &d), [0x0000_062c, 0x0000_0fff, 0, 0]);
+        assert_eq!(cpuid(0x4000_0006, 0, &d), [0; 4]);
     }
 }

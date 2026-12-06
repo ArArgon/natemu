@@ -71,7 +71,8 @@ inline Verdict Primary(uint8_t op, bool has_modrm, uint8_t mod, uint8_t reg) {
   // (XOP "not built": a placeholder, see the gates note above)
   case 0x8F: return has_modrm && reg == 0 ? Allow() : GF_XOP && reg != 0 ? Uns("XOP: not built") : Ud("8f /1../7: XOP (not advertised) or reserved (#UD)");
   case 0xC0: case 0xC1: case 0xD0: case 0xD1: case 0xD2: case 0xD3:
-    if (!has_modrm || reg == 6) return Uns("shift group /6 alias");
+    // /6 is Intel/AMD's SAL alias for /4 SHL; FEXCore decodes both identically as SHL.
+    if (!has_modrm) return Uns("shift group without ModRM");
     // The resident completes CL/zero-count memory carry rotates: FEX branches over their memory access at count zero.
     // Static nonzero forms stay native.
     if ((reg == 2 || reg == 3) && mod != 3 && (op == 0xD2 || op == 0xD3)) return Sys("memory rcl/rcr with CL: resident completion");

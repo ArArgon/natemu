@@ -160,7 +160,7 @@ def cases():
                       ('vbroadcastss', 'vbroadcastss ymm1, dword ptr [0x210004]'), ('vmovdqa-x', 'vmovdqa xmm1, xmmword ptr [0x210000]')]:
         out.append(case(f'ones-{tag}', insn, ones, ['ones', 1]))
         out.append(case(f'device-{tag}', insn, dev, ['stop', 'unsupported_mmio']))
-    out.append(case('ones-vmovdqu-y-st', 'vmovdqu ymmword ptr [0x210000], ymm1', ones, ['stop', 'unsupported_mmio']))
+    out.append(case('ones-vmovdqu-y-st', 'vmovdqu ymmword ptr [0x210000], ymm1', ones, None))
     out.append(case('device-vmovdqu-y-st', 'vmovdqu ymmword ptr [0x210000], ymm1', dev, ['stop', 'unsupported_mmio']))
     # I8 review: the YMM upper halves stay cached across register-only vector instructions and are stored before any
     # instruction that can fault or exit: a fault right after such a run (a VEX or GPR memory access, a #DE, an SSE load)

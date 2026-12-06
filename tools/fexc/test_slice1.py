@@ -90,7 +90,6 @@ UNSUPPORTED = {
     'o16 shld by 17': '660fa4c111',
     'movnti reg': '0fc3c1',
     'rep popcnt-like f2 0f b8': 'f20fb8c1',
-    'sal /6 alias': 'd1f0',
     'bnd loop (BND is not a LOOP prefix)': 'f2e2fe',
 }
 
@@ -516,6 +515,23 @@ class Slice1Cutting(unittest.TestCase):
                 g = d['guest']
                 self.assertEqual(rc, 0, name)
                 self.assertEqual((g['instructions_translated'], g['end']['reason']), (5, 'end_of_input'), (name, g['end']))
+
+    def test_shift_group_6_sal_alias(self):
+        # All six shift group 2 /6 (SAL) aliases match /4 (SHL) byte-for-byte in FEXCore.
+        for name, sal, shl in (
+            ('c0 m8, 1', 'c03001', 'c02001'),
+            ('c1 m32, 5', 'c13005', 'c12005'),
+            ('d0 m8, 1', 'd030', 'd020'),
+            ('d1 eax, 1', 'd1f0', 'd1e0'),
+            ('d2 m8, cl', 'd230', 'd220'),
+            ('d3 eax, cl', 'd3f0', 'd3e0'),
+        ):
+            with self.subTest(name):
+                d6, rc6 = run(PRE + sal + PRE)
+                d4, rc4 = run(PRE + shl + PRE)
+                self.assertEqual((rc6, rc4), (0, 0), name)
+                self.assertEqual(d6['guest']['instructions_translated'], 5, name)
+                self.assertEqual(region(d6), region(d4), name)
 
     def test_rep_strings_end_their_block(self):
         for name, x in REPS.items():

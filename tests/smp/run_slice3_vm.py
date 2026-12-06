@@ -1009,6 +1009,293 @@ def profile_program(n, ram=2 << 30):
     return prog, judge
 
 
+def hv_time_program():
+    """Hyper-V TLFS enlightenments check (2 vCPUs, identity, CPL0): partition-wide MSRs, hypercall stub without VMCALL,
+    reference TSC page vs TIME_REF_COUNT monotonicity, code-cache invalidation on hypercall page write, #GP checks,
+    long spin wait, TLB flush hypercalls, STIMER0 direct mode, HvCallSendIpi, and VP_ASSIST_PAGE Lazy EOI."""
+    res, hc, tsc_page, idt = 0x220000, 0x221000, 0x222000, 0x223000
+    vp_assist, flush_in, idt1 = 0x224000, 0x225000, 0x226000
+    flag = res + 0x100
+    hc_call_pre, hc_guest_zero, hc_call_zero, hc_after = res + 0x00, res + 0x08, res + 0x10, res + 0x18
+    hc_res, rc_rcx, rc_rdx, rc_r8, hc_after_zero = res + 0x20, res + 0x28, res + 0x30, res + 0x38, res + 0x40
+    c0_vp, c0_tfrq, c0_afrq, c0_gp = res + 0x48, res + 0x50, res + 0x58, res + 0x60
+    c0_seq, c0_scale, c0_off = res + 0x68, res + 0x70, res + 0x78
+    c0_t0, c0_ref, c0_t1 = res + 0x80, res + 0x88, res + 0x90
+    c1_vp, c1_gid, c1_rtsc, c1_seq = res + 0xa0, res + 0xa8, res + 0xb0, res + 0xb8
+    c1_t0, c1_ref, c1_t1 = res + 0xc0, res + 0xc8, res + 0xd0
+    hc_spin, hc_flush_space, hc_flush_list = res + 0xd8, res + 0xe0, res + 0xe8
+    hc_ipi1, hc_ipi2, stimer_hits = res + 0xf0, res + 0xf8, res + 0x108
+    v50_assist, v50_hits, v40_hits = res + 0x110, res + 0x118, res + 0x120
+
+    def rdmsr(idx): return f'mov ecx, {idx:#x}\nrdmsr\nshl rdx, 32\nor rax, rdx'
+    def wrmsr(idx, val): return f'mov ecx, {idx:#x}\nmov rax, {val:#x}\nmov rdx, rax\nshr rdx, 32\nwrmsr'
+    def rdtsc_to(dst): return f'rdtsc\nshl rdx, 32\nor rax, rdx\nmov [{dst:#x}], rax'
+    def set_idt(table, vec, label):
+        return f"""lea rax, [rel {label}]
+    mov rbx, {table + vec * 16:#x}
+    mov word [rbx], ax
+    mov word [rbx+2], 0x08
+    mov word [rbx+4], 0x8e00
+    shr rax, 16
+    mov word [rbx+6], ax
+    shr rax, 16
+    mov dword [rbx+8], eax"""
+
+    cpu0 = f"""
+    {set_idt(idt, 13, 'gp_handler')}
+    {set_idt(idt, 0x60, 'stimer_handler')}
+    mov word [{idt + 0x900:#x}], 0xfff
+    mov qword [{idt + 0x902:#x}], {idt:#x}
+    lidt [{idt + 0x900:#x}]
+    {rdmsr(0x40000002)}
+    mov [{c0_vp:#x}], rax
+    {rdmsr(0x40000022)}
+    mov [{c0_tfrq:#x}], rax
+    {rdmsr(0x40000023)}
+    mov [{c0_afrq:#x}], rax
+    mov dword [{hc:#x}], 0x000077b8
+    mov word [{hc + 4:#x}], 0xc300
+    mov rax, {hc:#x}
+    call rax
+    mov [{hc_call_pre:#x}], rax
+    {wrmsr(0x40000001, hc | 1)}
+    {rdmsr(0x40000001)}
+    mov [{hc_guest_zero:#x}], rax
+    mov rax, {hc:#x}
+    call rax
+    mov [{hc_call_zero:#x}], rax
+    {wrmsr(0x40000000, 0x0100000000000000)}
+    {wrmsr(0x40000001, hc | 1)}
+    {rdmsr(0x40000001)}
+    mov [{hc_after:#x}], rax
+    mov rcx, 0x11112222
+    mov rdx, 0x33334444
+    mov r8, 0x55556666
+    mov rax, {hc:#x}
+    call rax
+    mov [{hc_res:#x}], rax
+    mov [{rc_rcx:#x}], rcx
+    mov [{rc_rdx:#x}], rdx
+    mov [{rc_r8:#x}], r8
+    {wrmsr(0x40000021, tsc_page | 1)}
+    mov eax, [{tsc_page:#x}]
+    mov [{c0_seq:#x}], rax
+    mov rax, [{tsc_page + 8:#x}]
+    mov [{c0_scale:#x}], rax
+    mov rax, [{tsc_page + 16:#x}]
+    mov [{c0_off:#x}], rax
+    {rdtsc_to(c0_t0)}
+    {rdmsr(0x40000020)}
+    mov [{c0_ref:#x}], rax
+    {rdtsc_to(c0_t1)}
+    {wrmsr(0x40000000, 0)}
+    {rdmsr(0x40000001)}
+    mov [{hc_after_zero:#x}], rax
+    xor r14d, r14d
+    {wrmsr(0x40000002, 0)}
+    {wrmsr(0x40000020, 0)}
+    {wrmsr(0x40000022, 0)}
+    {wrmsr(0x40000023, 0)}
+    {wrmsr(0x40000001, 0x800000000001)}
+    {rdmsr(0x400000ff)}
+    mov [{c0_gp:#x}], r14
+    {wrmsr(0x40000000, 0x0200000000000000)}
+    mov qword [{flag:#x}], 1
+    {wrmsr(0x40000001, hc | 1)}
+    mov ecx, 0x1b
+    rdmsr
+    or eax, 0xc00
+    wrmsr
+    {wrmsr(0x80f, 0x1ff)}
+    {wrmsr(0x808, 0)}
+    sti
+    {wrmsr(0x400000b0, (1 << 12) | (0x60 << 4) | (1 << 3))}
+    {wrmsr(0x400000b1, 1)}
+.wait_stimer:
+    pause
+    cmp qword [{stimer_hits:#x}], 1
+    jb .wait_stimer
+    {wrmsr(0x400000b0, 0)}
+    cli
+    mov rcx, 0x10008
+    mov rdx, 100
+    mov rax, {hc:#x}
+    call rax
+    mov [{hc_spin:#x}], rax
+    mov qword [{flush_in:#x}], 0
+    mov qword [{flush_in + 8:#x}], 7
+    mov qword [{flush_in + 16:#x}], 3
+    mov qword [{flush_in + 24:#x}], {res:#x}
+    mov rcx, 0x0002
+    mov rdx, {flush_in:#x}
+    mov rax, {hc:#x}
+    call rax
+    mov [{hc_flush_space:#x}], rax
+    mov rcx, {((1 << 32) | 0x0003):#x}
+    mov rdx, {flush_in:#x}
+    mov rax, {hc:#x}
+    call rax
+    mov [{hc_flush_list:#x}], rax
+.wait_c1_ready:
+    pause
+    cmp qword [{flag:#x}], 2
+    jb .wait_c1_ready
+    mov rcx, 0x1000b
+    mov rdx, 0x50
+    mov r8, 2
+    mov rax, {hc:#x}
+    call rax
+    mov [{hc_ipi1:#x}], rax
+.wait_v50:
+    pause
+    cmp qword [{flag:#x}], 3
+    jb .wait_v50
+    mov rcx, 0x1000b
+    mov rdx, 0x40
+    mov r8, 2
+    mov rax, {hc:#x}
+    call rax
+    mov [{hc_ipi2:#x}], rax
+.wait_v40:
+    pause
+    cmp qword [{flag:#x}], 4
+    jb .wait_v40
+    jmp done
+gp_handler:
+    inc r14
+    add qword [rsp+8], 2
+    add rsp, 8
+    iretq
+stimer_handler:
+    push rax
+    push rcx
+    push rdx
+    inc qword [{stimer_hits:#x}]
+    {wrmsr(0x80b, 0)}
+    pop rdx
+    pop rcx
+    pop rax
+    iretq
+done:
+    cmp r11, r11
+"""
+    cpu1 = f"""
+.wait:
+    pause
+    cmp qword [{flag:#x}], 1
+    jb .wait
+    {rdmsr(0x40000002)}
+    mov [{c1_vp:#x}], rax
+    {rdmsr(0x40000000)}
+    mov [{c1_gid:#x}], rax
+    {rdmsr(0x40000021)}
+    mov [{c1_rtsc:#x}], rax
+    mov eax, [{tsc_page:#x}]
+    mov [{c1_seq:#x}], rax
+    {rdtsc_to(c1_t0)}
+    {rdmsr(0x40000020)}
+    mov [{c1_ref:#x}], rax
+    {rdtsc_to(c1_t1)}
+    {set_idt(idt1, 0x50, 'v50_handler')}
+    {set_idt(idt1, 0x40, 'v40_handler')}
+    mov word [{idt1 + 0x900:#x}], 0xfff
+    mov qword [{idt1 + 0x902:#x}], {idt1:#x}
+    lidt [{idt1 + 0x900:#x}]
+    mov ecx, 0x1b
+    rdmsr
+    or eax, 0xc00
+    wrmsr
+    {wrmsr(0x80f, 0x1ff)}
+    {wrmsr(0x808, 0)}
+    {wrmsr(0x40000073, vp_assist | 1)}
+    sti
+    mov qword [{flag:#x}], 2
+.wait_done:
+    pause
+    cmp qword [{flag:#x}], 4
+    jb .wait_done
+    cli
+    jmp c1_done
+v50_handler:
+    push rax
+    inc qword [{v50_hits:#x}]
+    mov eax, [{vp_assist:#x}]
+    mov [{v50_assist:#x}], rax
+    lock and dword [{vp_assist:#x}], -2
+    mov qword [{flag:#x}], 3
+    pop rax
+    iretq
+v40_handler:
+    push rax
+    push rcx
+    push rdx
+    inc qword [{v40_hits:#x}]
+    {wrmsr(0x80b, 0)}
+    mov qword [{flag:#x}], 4
+    pop rdx
+    pop rcx
+    pop rax
+    iretq
+c1_done:
+    cmp r11, r11
+"""
+    c0_rip, c1_rip = programs.BODY0, programs.BODY0 + 0x2000
+    prog = {
+        'format': 'natemu-smp-v1',
+        'name': 'hv_time@2',
+        'ncpu': 2,
+        'system': True,
+        'bodies': [programs.body(c0_rip, cpu0), programs.body(c1_rip, cpu1), programs.body(hc, 'mov eax, 0x77\nret')],
+        'cpus': [dict(programs.cpu(0, c0_rip), cpl=0), dict(programs.cpu(1, c1_rip), cpl=0)],
+        'memory': [programs.zero(res, 0x8000), programs.zero(0x3e0000, 0x6000)],
+    }
+
+    def ref_time(tsc):
+        return (tsc * 0x028f_5c28_f5c2_8f5d) >> 64
+
+    def judge(data):
+        u64 = lambda addr: int.from_bytes(data[addr - res:addr - res + 8], 'little')
+        want = [
+            ('cpu0 VP_INDEX', c0_vp, 0),
+            ('cpu0 TSC_FREQUENCY', c0_tfrq, 1_000_000_000),
+            ('cpu0 APIC_FREQUENCY', c0_afrq, 24_000_000),
+            ('pre-enable hypercall', hc_call_pre, 0x77),
+            ('HYPERCALL with GUEST_OS_ID=0 clears bit 0', hc_guest_zero, hc),
+            ('hypercall page preserved when GUEST_OS_ID=0', hc_call_zero, 0x77),
+            ('HYPERCALL enabled', hc_after, hc | 1),
+            ('hypercall stub return', hc_res, 2),
+            ('hypercall preserves rcx', rc_rcx, 0x11112222),
+            ('hypercall preserves rdx', rc_rdx, 0x33334444),
+            ('hypercall preserves r8', rc_r8, 0x55556666),
+            ('GUEST_OS_ID=0 disables HYPERCALL bit 0', hc_after_zero, hc),
+            ('#GP count', c0_gp, 6),
+            ('TSC page sequence', c0_seq, 2),
+            ('TSC page scale', c0_scale, 0x028f_5c28_f5c2_8f5d),
+            ('TSC page offset', c0_off, 0),
+            ('cpu1 VP_INDEX', c1_vp, 1),
+            ('cpu1 GUEST_OS_ID', c1_gid, 0x0200000000000000),
+            ('cpu1 REFERENCE_TSC', c1_rtsc, tsc_page | 1),
+            ('cpu1 TSC page sequence', c1_seq, 2),
+            ('HvCallNotifyLongSpinWait', hc_spin, 0),
+            ('HvCallFlushVirtualAddressSpace', hc_flush_space, 0),
+            ('HvCallFlushVirtualAddressList', hc_flush_list, 1 << 32),
+            ('HvCallSendIpi 0x50', hc_ipi1, 0),
+            ('HvCallSendIpi 0x40', hc_ipi2, 0),
+            ('STIMER0 direct mode hits', stimer_hits, 1),
+            ('v50 observed apic_assist bit 0', v50_assist, 1),
+            ('v50 handler hits', v50_hits, 1),
+            ('v40 handler hits after Lazy EOI', v40_hits, 1),
+        ]
+        diffs = [f'{label}: {u64(addr):#x} != {exp:#x}' for label, addr, exp in want if u64(addr) != exp]
+        for label, a0, ar, a1 in (('cpu0 ref_time', c0_t0, c0_ref, c0_t1), ('cpu1 ref_time', c1_t0, c1_ref, c1_t1)):
+            r0, rm, r1 = ref_time(u64(a0)), u64(ar), ref_time(u64(a1))
+            if not (r0 <= rm <= r1):
+                diffs.append(f'{label}: ref(t0)={r0:#x}, msr={rm:#x}, ref(t1)={r1:#x}')
+        return diffs
+
+    return prog, judge
+
+
 DLV_EVENTS = [3, 0x21, 3, 6, 14, 14, 13, 0]      # programs.DLV_BODY's events, in order
 
 
@@ -1897,6 +2184,21 @@ def cmd_system(a, host, runtime):
         print(f"profile@{n}: {'ok' if not diffs else 'FAIL'}", *diffs[:10], sep='\n  ', flush=True)
         report.append({'name': f'profile@{n}', 'diffs': diffs})
         failures += [f'profile@{n}: {d}' for d in diffs]
+    if not a.programs:
+        prog, judge = hv_time_program()
+        rc, out, err = driver(host, runtime, a.fexc, smp_description(prog), a.out / 'work' / 'hv-time', launch=a.launch)
+        if rc:
+            diffs = [f'driver exit {rc}: {err.strip()[-300:]}']
+        else:
+            diffs = [f"cpu{v} stopped {c['stop']} {c['reason']} at {c['rip']}" for v, c in enumerate(out['cpus'])
+                     if c['stop'] != 'reached' or smp.num(c['rip']) != body_end(prog, smp.num(prog['cpus'][v]['rip']))]
+            if not diffs:
+                memory = {smp.num(m['addr']): bytes.fromhex(m['data']) for m in out['cpus'][0]['memory']}
+                res_addr = smp.num(prog['memory'][0]['addr'])
+                diffs = judge(memory[res_addr])
+        print(f"hv_time@2: {'ok' if not diffs else 'FAIL'}", *diffs[:10], sep='\n  ', flush=True)
+        report.append({'name': 'hv_time@2', 'diffs': diffs})
+        failures += [f'hv_time@2: {d}' for d in diffs]
     for name, text, check in ([] if a.programs else cpl3_cases()):
         rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'work' / name, launch=a.launch)
         problems = check(out) if rc == 0 else [f'driver exit {rc}: {err.strip()[-300:]}']

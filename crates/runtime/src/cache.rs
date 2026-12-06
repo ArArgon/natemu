@@ -19,7 +19,7 @@ use natemu_abi::code_object::{Header, Reloc, Site};
 pub use crate::cache_s1::{MappedPage, PublishOutcome, state_acquire};
 pub use natemu_abi::execution::cache::{
     BLOCK_DEAD, BLOCK_READY, BLOCK_UNSHAREABLE, Block, CODE_VA, DEAD, DISPATCH, DISPATCH_MISS,
-    FLUSH, GUARDED, GUARD_LEAD, INSTANCE, LEAF_DIRTY, MAX_VCPUS, PAGES, PIC,
+    FLUSH, GUARDED, GUARD_LEAD, HV_TLB, INSTANCE, LEAF_DIRTY, MAX_VCPUS, PAGES, PIC,
     PIC_LEAD, PIC_TEST_AND, PIC_TEST_BODY, PIC_TEST_FORGE, PIC_TEST_FORGE_HALF,
     PIC_TEST_FORGE_NONCANONICAL, PIC_TEST_STR, PIC_TEST_SVC, RELOCATABLE, REUSE_CHECK, REUSE_OFF,
     SHADOWS, STEP, DROPS, DROP_SLOTS, STI_FIRST, SYSTEM, TAIL_FLAG, TRANSLATION, UNSHAREABLE,
@@ -38,7 +38,7 @@ use natemu_abi::interp::Insn;
 use natemu_abi::pic::{self, count};
 
 /// This vCPU's number (its state record's; checked below `MAX_VCPUS` at start).
-fn vcpu() -> usize {
+pub fn vcpu() -> usize {
     unsafe { (&raw const (*(STATE_VA as *const State)).vcpu).read_volatile() as usize }
 }
 /// This vCPU's bit in the mask page masks.
@@ -4493,6 +4493,7 @@ pub(crate) fn barrier_leave_halt(vcpus: usize) {
         synced_away();
     }
     let _ = take_shadows();
+    let _ = take_hv_tlb();
     for i in 0..natemu_abi::execution::cache::DROP_SLOTS {
         let w = drop_word(v, i);
         let val = w.load(SeqCst);
@@ -6075,6 +6076,11 @@ pub fn ask_shadows(v: usize) {
     record_word(v, None).fetch_or(SHADOWS, SeqCst);
     kick(v);
 }
+/// Asks vCPU `v` to service a pending Hyper-V remote TLB invalidation ([`area::HV_TLB`], then a kick).
+pub fn ask_hv_tlb(v: usize) {
+    record_word(v, None).fetch_or(area::HV_TLB, SeqCst);
+    kick(v);
+}
 /// Some vCPU holds translations from `gpa`'s page: shadows of it stay read-only.
 pub fn translated(gpa: u64) -> bool {
     code_page(gpa).is_some_and(|(m, shift)| peers(m.load(SeqCst), shift) != 0)
@@ -6342,6 +6348,18 @@ pub fn take_shadows() -> u64 {
         return 0;
     }
     word.fetch_and(!(SHADOWS | DROPS), SeqCst) & (SHADOWS | DROPS)
+}
+/// Drains only [`area::HV_TLB`] from this vCPU's record word without clearing `FLUSH` or `PAGES`.
+pub fn take_hv_tlb() -> bool {
+    let word = record_word(vcpu(), None);
+    if word.load(SeqCst) & area::HV_TLB == 0 {
+        return false;
+    }
+    word.fetch_and(!area::HV_TLB, SeqCst) & area::HV_TLB != 0
+}
+/// Whether vCPU `v` is currently inside a host exit ([`area::HOST_AWAY`]).
+pub fn is_host_away(v: usize) -> bool {
+    host_away_of(v)
 }
 /// vCPU `v`'s drop slot `i` (`Record::drops`).
 fn drop_word(v: usize, i: usize) -> &'static AtomicU64 {

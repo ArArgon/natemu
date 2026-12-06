@@ -455,17 +455,18 @@ fn poll_request(vcpu: usize, rip: u64, mut m: Mmio, pending: &mut Option<Pending
 /// bad reply.
 pub(crate) fn serve_page(area: Area, state: &mut State, devices: Option<&Devices>) {
     let mut m: Mmio = area.read_record(MMIO_OFFSET);
-    m.status = page_status(devices, m.gpa);
+    m.status = page_status(devices, m.gpa, m.write);
     area.write_record(MMIO_OFFSET, m);
     state.reply = exec::REPLY_PAGE;
 }
-fn page_status(devices: Option<&Devices>, gpa: u64) -> u64 {
+fn page_status(devices: Option<&Devices>, gpa: u64, write: u64) -> u64 {
     let m = Mmio {
         gpa,
+        write,
         ..Mmio::default()
     };
     match devices {
-        Some(d) if m.gpa % 4096 == 0 && m.gpa < 1 << 40 && d.not_ram(m.gpa, m.gpa + 4096) => {
+        Some(d) if m.write <= 1 && m.gpa % 4096 == 0 && m.gpa < 1 << 40 && d.not_ram(m.gpa, m.gpa + 4096) => {
             match d.find(m.gpa) {
                 // The resident caches the claim for the run: only a frozen registry may make one.
                 Some(_) if d.frozen => mmio::CLAIMED,
@@ -475,7 +476,7 @@ fn page_status(devices: Option<&Devices>, gpa: u64) -> u64 {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .entry(m.gpa)
-                        .or_default()[0] += 1;
+                        .or_default()[m.write as usize] += 1;
                     if d.strict {
                         mmio::UNASSIGNED
                     } else {
@@ -681,24 +682,26 @@ mod deferred_tests {
         let (bus, ..) = setup(&[]);
         // Before freezing a claim could still change, so no resident may cache it: see the next test.
         let bus = bus.freeze();
-        assert_eq!(page_status(Some(&bus), BASE), mmio::CLAIMED);
+        assert_eq!(page_status(Some(&bus), BASE, 0), mmio::CLAIMED);
         // Unassigned pages keep their per-fill counting and the strict refusal.
-        assert_eq!(page_status(Some(&bus), BASE + 4096), mmio::DONE);
-        assert_eq!(page_status(Some(&bus), BASE + 4096), mmio::DONE);
+        assert_eq!(page_status(Some(&bus), BASE + 4096, 0), mmio::DONE);
+        assert_eq!(page_status(Some(&bus), BASE + 4096, 0), mmio::DONE);
         assert_eq!(bus.report().unassigned_pages[0].reads, 2);
+        assert_eq!(page_status(Some(&bus), BASE + 4096, 1), mmio::DONE);
+        assert_eq!(bus.report().unassigned_pages[0].writes, 1);
         let (mut strict, ..) = setup(&[]);
         strict.strict = true;
         assert_eq!(
-            page_status(Some(&strict.freeze()), BASE + 4096),
+            page_status(Some(&strict.freeze()), BASE + 4096, 0),
             mmio::UNASSIGNED
         );
-        assert_eq!(page_status(Some(&bus), BASE + 1), 0);
+        assert_eq!(page_status(Some(&bus), BASE + 1, 0), 0);
     }
     #[test]
     #[should_panic(expected = "device registry not frozen")]
     fn an_unfrozen_registry_never_answers_a_claim() {
         let (bus, ..) = setup(&[]);
-        page_status(Some(&bus), BASE);
+        page_status(Some(&bus), BASE, 0);
     }
     #[test]
     #[should_panic(expected = "device registry frozen")]

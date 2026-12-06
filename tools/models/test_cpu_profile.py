@@ -68,7 +68,14 @@ class Cpuid(unittest.TestCase):
 
     def test_time_hypervisor_extended(self):
         self.assertEqual(P.cpuid(0x15), (3, 125, 24000000, 0))
-        self.assertEqual(P.cpuid(0x40000000)[1:], (0x6574614e, 0x614e756d, 0x756d6574))      # "NatemuNatemu"
+        self.assertEqual(P.cpuid(0x40000000), (0x40000005, 0x7263694d, 0x666f736f, 0x76482074))  # "Microsoft Hv"
+        self.assertEqual(P.cpuid(0x40000001), (0x31237648, 0, 0, 0))         # "Hv#1"
+        self.assertEqual(P.cpuid(0x40000002), (0, 0, 0, 0))
+        self.assertEqual(P.cpuid(0x40000003), (0x00000a7e, 0, 0, 0x00080100))
+        self.assertEqual(P.cpuid(0x40000004), (0x0000062c, 0x00000fff, 0, 0))
+        self.assertEqual(P.cpuid(0x40000005), (64, 64, 0, 0))
+        self.assertEqual(P.cpuid(0x40000006), (0, 0, 0, 0))
+        self.assertEqual(P.cpuid(0x4fffffff), (0, 0, 0, 0))
         self.assertEqual(P.cpuid(0x80000000)[0], 0x80000008)
         _, _, ecx, edx = P.cpuid(0x80000001)
         self.assertEqual(ecx, bitset(0, 5))                                  # LAHF, LZCNT only (no PREFETCHW)
@@ -91,7 +98,7 @@ class Cpuid(unittest.TestCase):
         self.assertEqual(P.cpuid(0, misc_enable=0x1801 | 1 << 22)[0], 2)    # CPU 17 bit 22
         self.assertEqual(P.cpuid(4, misc_enable=1 << 22), P.cpuid(2))       # basic query above 2: limited highest-basic response
         self.assertEqual(P.cpuid(0x80000008, misc_enable=1 << 22)[0], 0x3028)   # extended namespace unaffected
-        self.assertEqual(P.cpuid(0x40000000, misc_enable=1 << 22)[1], 0x6574614e)
+        self.assertEqual(P.cpuid(0x40000000, misc_enable=1 << 22)[1], 0x7263694d)
 
 
 class ControlBits(unittest.TestCase):

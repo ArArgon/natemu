@@ -132,6 +132,96 @@ pub(super) fn system_access(s: &State) -> ! {
 /// whatever its mode, or one the host's registry claims): the device path. Under the strict switch the read stops
 /// (`unassigned`). The host counts each page asked about as a read (a fill), also one then found next to a claimed page.
 /// A claimed page is asked about once while it stays in this vCPU's small table (`cache::Control::claimed_pages`).
+/// Asks the host about `gpa`'s page (`write`: true when classifying a dropped store), preserving recovery across cache invalidations.
+fn classify_site_page(
+    s: &mut State,
+    f: &NativeFrame,
+    b: &Block,
+    site: &Site,
+    gpa: u64,
+    write: bool,
+) -> u64 {
+    let recovery = BankSite::at(b, site);
+    let generation = s.generation;
+    let epoch = cache::store_epoch();
+    let status = unsafe { page(s, gpa, write) };
+    if s.generation != generation
+        || cache::flush_pending()
+        || cache::store_epoch() != epoch
+        || (b.flags & cache::STEP == 0 && cache::is_dead(b))
+    {
+        recovery.bank(s, f);
+        take_invalidations(s);
+        // The guest already crossed this boundary (possibly under MOV SS or STI), so drop any
+        // provisional data-watch hits from the discarded instruction before re-fetching via step.
+        s.debug &= !(0xf << debug::HITS);
+        step(s)
+    }
+    status
+}
+
+/// Drops a plain non-writeback vector/pair store (e.g. `MOVUPS` / `VMOVDQU`) to unassigned/ROM pages when no completion
+/// record exists; returns if the access hit a claimed device, a newly mapped region (`reset_shadows` retries), or a
+/// strict/disallowed form so `mmio::device` handles or refuses it.
+pub(super) fn drop_unassigned_store(
+    s: &mut State,
+    f: &NativeFrame,
+    b: &Block,
+    site: &Site,
+    touched: [Option<u64>; 2],
+    device: [Option<u64>; 2],
+    elr: u64,
+    spsr: u64,
+) {
+    if s.cpu.dr[5] & DR7_ENABLES != 0
+        || !matches!(site.kind, object::kind::STORE | object::kind::STORE_PAIR)
+        || site.rmw != object::RMW_NONE
+        || site.writeback != object::WB_NONE
+        || object::string_completion(site).is_some()
+        || object::completion(site).is_some()
+    {
+        return;
+    }
+    if touched[0].is_none() || device[0].is_none() || (touched[1].is_some() && device[1].is_none()) {
+        return;
+    }
+    // SAFETY: `elr` is the aborted native instruction of a live block in EL0 execute-only code.
+    if !natemu_abi::execution::is_plain_store(unsafe { (elr as *const u32).read() }) {
+        return;
+    }
+    if device.iter().flatten().any(|&g| mapped(g).is_some() && !super::lapic::claims(g) && !rom(g)) {
+        super::reset_shadows(s);
+        return;
+    }
+    let pages = [device[0].map(|g| g & !4095), device[1].map(|g| g & !4095)];
+    if pages.iter().flatten().any(|&g| super::lapic::claims(g) || cache::control().claimed(g)) {
+        return;
+    }
+    for (k, gpa) in pages.into_iter().enumerate() {
+        let Some(gpa) = gpa else { continue };
+        if k == 1 && pages[0] == Some(gpa) {
+            continue;
+        }
+        if rom(gpa) {
+            continue;
+        }
+        match classify_site_page(s, f, b, site, gpa, true) {
+            status::DONE => {}
+            status::CLAIMED => {
+                cache::control().remember_claim(gpa);
+                return;
+            }
+            status::UNASSIGNED => refuse(*s, f, b, site, status::UNASSIGNED),
+            _ => halt(s, stop::BAD_REPLY),
+        }
+    }
+    s.last_retry = [0; 4];
+    unsafe {
+        write_record(record(), s);
+        resume(s, &raw mut (*shared()).captured, elr + 4, spsr)
+    }
+}
+
 pub(super) fn ones(
     s: &mut State,
     f: &NativeFrame,
@@ -150,27 +240,9 @@ pub(super) fn ones(
         return true;
     }
     readable_pages(s, touched, device, |s, gpa| {
-        // This is a classification, before any guest access. Save the running instance's
-        // recovery information while its record exists. Leave the live x87 state alone
-        // if the native instruction can resume unchanged.
-        let recovery = BankSite::at(b, site);
-        let generation = s.generation;
-        let epoch = cache::store_epoch();
-        let status = unsafe { page(s, gpa) };
-        if s.generation != generation
-            || cache::flush_pending()
-            || cache::store_epoch() != epoch
-            || (b.flags & cache::STEP == 0 && cache::is_dead(b))
-        {
-            recovery.bank(s, f);
-            take_invalidations(s);
-            // The guest already crossed this boundary (possibly under MOV SS or STI), so drop any
-            // provisional data-watch hits from the discarded instruction before re-fetching via step.
-            s.debug &= !(0xf << debug::HITS);
-            step(s)
-        }
-        status
-    }).unwrap_or_else(|why| refuse(*s, f, b, site, why))
+        classify_site_page(s, f, b, site, gpa, false)
+    })
+    .unwrap_or_else(|why| refuse(*s, f, b, site, why))
 }
 
 /// Share the native read-shadow classification with resident operations whose CPU bank already
@@ -254,7 +326,7 @@ pub(super) fn unassigned(s: &mut State, gpa: u64) -> Result<(), u64> {
     if super::lapic::claims(gpa) || cache::control().claimed(gpa) {
         return Err(stop::interp::DEVICE);
     }
-    match unsafe { page(s, gpa) } {
+    match unsafe { page(s, gpa, false) } {
         status::DONE => Ok(()),
         status::CLAIMED => {
             cache::control().remember_claim(gpa);
@@ -265,13 +337,14 @@ pub(super) fn unassigned(s: &mut State, gpa: u64) -> Result<(), u64> {
     }
 }
 /// Asks the host about non-RAM page `gpa` ([`REQUEST_PAGE`]): its status.
-pub(super) unsafe fn page(s: &mut State, gpa: u64) -> u64 {
+pub(super) unsafe fn page(s: &mut State, gpa: u64, write: bool) -> u64 {
     unsafe {
         let completed = read_record(exchange()).completed;
         write_record(
             exchange(),
             &Mmio {
                 gpa,
+                write: u64::from(write),
                 completed,
                 ..Mmio::default()
             },

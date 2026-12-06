@@ -42,7 +42,7 @@ assert len(VALUES) <= 64
 def leaves(p):
     subs = {0x4: range(6), 0x7: range(3), 0xB: (0, 1, 2, 3, 0x1ff), 0xD: range(4)}
     ls = sorted({k[0] for k in p.leaves} | {I(h) for h in p.d['cpuid_out_of_range']['holes_within_range']['holes_basic']}
-                | {0x16, 0x20, 0x7fffffff, 0x40000001, 0x4fffffff, 0x50000000, 0x80000009, 0x8000ffff, 0xffffffff})
+                | {0x16, 0x20, 0x7fffffff, 0x40000006, 0x4fffffff, 0x50000000, 0x80000009, 0x8000ffff, 0xffffffff})
     return [(l, s) for l in ls for s in subs.get(l, (0, 5))]
 
 

@@ -59,7 +59,8 @@ use crate::{
 /// 63: the L1 set index hashed ([`cache::l1_set_of`]: RIP bits 14:0 folded with 29:15 and 44:30), in the dispatcher's
 /// probe and every slot index the resident and the host compute.
 /// 64: private dirty-group bitmaps in [`cache::Control`] (`l1_dirty_any`, `l1_dirty`, `gtlb_dirty`) and `global_epoch`-tagged [`cache::LIN_GLOBAL`].
-pub const MODE: u64 = 64;
+/// 65: partition-wide Hyper-V synthetic MSRs (`cache::HV_MSRS`) in `GLOBAL_VA`.
+pub const MODE: u64 = 65;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -1681,11 +1682,60 @@ pub mod cache {
         const _: () = assert!(BASE + (HOST + 1) * STRIDE <= super::CODE_PAGES);
     }
 
-    /// Mapped device memory (docs/restructure/mapped-device-memory-plan.md): the region table, a [`MappedRegions`] after
-    /// the scheduling-test metadata. All zero (no region, `seq` 0) when the VM maps none.
+    /// The region table: written only by the host (one writer at a time: the bus's lock), read by residents.
     pub const MAPPED: usize =
         (io_test::BASE + (io_test::HOST + 1) * io_test::STRIDE).next_multiple_of(64);
     const _: () = assert!(MAPPED + core::mem::size_of::<MappedRegions>() <= CODE_PAGES);
+    /// Partition-wide Hyper-V state (`guest_os_id`, `hypercall`, `reference_tsc`, stats, per-vCPU SynIC/stimer/TLB).
+    pub const HV_MSRS: usize = (MAPPED + core::mem::size_of::<MappedRegions>()).next_multiple_of(64);
+    pub const HV_STAT_STIMER_FIRES: usize = 0;
+    pub const HV_STAT_TLB_SPACE: usize = 1;
+    pub const HV_STAT_TLB_LIST: usize = 2;
+    pub const HV_STAT_TLB_INVLPG_PAGES: usize = 3;
+    pub const HV_STAT_IPI_CALLS: usize = 4;
+    pub const HV_STAT_SPIN_WAITS: usize = 5;
+    pub const HV_STAT_LAZY_EOIS: usize = 6;
+    pub const HV_STAT_OTHER_HYPERCALLS: usize = 7;
+    pub const HV_STATS_LEN: usize = 8;
+
+    #[repr(C, align(64))]
+    pub struct HvTlb {
+        pub req_nonglobal: u64,
+        pub ack_nonglobal: u64,
+        pub req_global: u64,
+        pub ack_global: u64,
+        pub va_busy: u64,
+        pub va_n: u64,
+        pub va_ranges: [u64; 4],
+    }
+
+    #[repr(C, align(64))]
+    pub struct HvVcpu {
+        pub stimer_config: [u64; 4],
+        pub stimer_count: [u64; 4],
+        /// Next expiry in Arm CNTVCT ticks (`0` = disarmed; armed values clamped `.max(1)`).
+        pub stimer_deadline: [u64; 4],
+        pub scontrol: u64,
+        pub siefp: u64,
+        pub simp: u64,
+        pub vp_assist: u64,
+        pub lazy_eoi: u64,
+        pub stimer_pending: u64,
+        /// SINT0..=15 stored XOR `1 << 16` so zero-init reads with masked bit 16 set.
+        pub sint: [u64; 16],
+        pub tlb: HvTlb,
+    }
+
+    #[repr(C, align(64))]
+    pub struct HvGlobal {
+        pub guest_os_id: u64,
+        pub hypercall: u64,
+        pub reference_tsc: u64,
+        pub stats: [u64; HV_STATS_LEN],
+        pub vcpus: [HvVcpu; MAX_VCPUS],
+    }
+
+    const _: () = assert!(HV_MSRS + core::mem::size_of::<HvGlobal>() <= CODE_PAGES && HV_MSRS % 64 == 0);
     /// One region as [`MappedRegions::read`] gives it: its guest-physical `base` and `len` (bytes), the resident's alias
     /// of its first byte (`alias`, at [`super::MAPPED_VA`] or above) and whether it decodes (`enabled` nonzero).
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -3314,6 +3364,7 @@ pub mod cache {
     pub const SHADOWS: u64 = 4;
     /// `Record::drops` holds pages to drop writable shadows of.
     pub const DROPS: u64 = 8;
+    pub const HV_TLB: u64 = 16;
     pub const DROP_SLOTS: usize = 8;
     /// One vCPU's pending asynchronous x86 events (X2), shared: producers (peers' local APICs, X3; the host's event
     /// sources) set bits with an atomic OR and then ring the vCPU's doorbell; its resident takes them at precise stops
@@ -4138,6 +4189,24 @@ pub fn trampoline_word(w: u32, from: u64, at: u64) -> u32 {
     }
     let t = from.wrapping_add((i64::from((w << 6) as i32 >> 6) * 4) as u64);
     if t == at + 4 { 0xd503_201f } else { branch(t) }
+}
+/// Whether an AArch64 instruction word is a plain store with no base-register writeback (`STR`/`STUR`/`STP`/`STNP`
+/// for GPRs or SIMD&FP registers).
+pub const fn is_plain_store(word: u32) -> bool {
+    let str_unsigned = (word & 0x3fc0_0000) == 0x3900_0000
+        || (word & 0x3fc0_0000) == 0x3d00_0000
+        || (word & 0xffc0_0000) == 0x3d80_0000;
+    let stur = (word & 0x3fe0_0c00) == 0x3800_0000
+        || (word & 0x3fe0_0c00) == 0x3c00_0000
+        || (word & 0xffe0_0c00) == 0x3c80_0000;
+    let str_reg = (word & 0x3fe0_0c00) == 0x3820_0800
+        || (word & 0x3fe0_0c00) == 0x3c20_0800
+        || (word & 0xffe0_0c00) == 0x3ca0_0800;
+    let stp_plain = (word & 0x7fc0_0000) == 0x2900_0000
+        || (word & 0x7fc0_0000) == 0x2800_0000
+        || ((word & 0x3fc0_0000) == 0x2d00_0000 && (word >> 30) != 3)
+        || ((word & 0x3fc0_0000) == 0x2c00_0000 && (word >> 30) != 3);
+    str_unsigned || stur || str_reg || stp_plain
 }
 /// Perf chunk 10: whether the host's limit range `[start, stop)` (a hook's RIP or range, the stop RIP) lies in the bytes the
 /// host would fetch for a block at `rip` (to its page's end, through the next page's when the block `crosses`): the host
@@ -9041,7 +9110,7 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 64);
+        assert_eq!(MODE, 65);
         // U7: one filter bit a 2 MiB region, whatever the address inside it (an INVLPG of any page of a large leaf).
         assert_eq!(cache::sys_region_bit(0xffff_ffff_8120_0000), cache::sys_region_bit(0xffff_ffff_813f_ffff));
         assert_eq!(cache::sys_region_bit(0x40_1000).count_ones(), 1);
@@ -9051,7 +9120,28 @@ mod tests {
         assert!(cache::SPLIT_GEN + cache::SPLIT_GEN_LEN * 8 <= cache::EVENTS);
         assert_eq!(cache::EVENTS % 64, 0);
         assert!(cache::MAPPED + core::mem::size_of::<cache::MappedRegions>() <= cache::CODE_PAGES);
+        assert!(cache::HV_MSRS + core::mem::size_of::<cache::HvGlobal>() <= cache::CODE_PAGES);
+        assert_eq!(cache::HV_MSRS % 64, 0);
         assert!(cache::io_test::MARK_AWAY_WAITS + 8 <= cache::io_test::STRIDE);
+    }
+
+    #[test]
+    fn is_plain_store_accepts_non_writeback_stores_only() {
+        assert!(is_plain_store(0x3d80_0080)); // STR Q0, [X4]
+        assert!(is_plain_store(0x3c9f_0080)); // STUR Q0, [X4, #-16]
+        assert!(is_plain_store(0x3ca5_6880)); // STR Q0, [X4, X5]
+        assert!(is_plain_store(0xad00_0480)); // STP Q0, Q1, [X4]
+        assert!(is_plain_store(0xac00_0480)); // STNP Q0, Q1, [X4]
+        assert!(is_plain_store(0xf900_0080)); // STR X0, [X4]
+        assert!(is_plain_store(0xa900_0480)); // STP X0, X1, [X4]
+        assert!(!is_plain_store(0x3dc0_0080)); // LDR Q0, [X4]
+        assert!(!is_plain_store(0x3cdf_0080)); // LDUR Q0, [X4, #-16]
+        assert!(!is_plain_store(0xad40_0480)); // LDP Q0, Q1, [X4]
+        assert!(!is_plain_store(0x3c81_0c80)); // STR Q0, [X4, #16]! (pre-index writeback)
+        assert!(!is_plain_store(0x3c81_0480)); // STR Q0, [X4], #16 (post-index writeback)
+        assert!(!is_plain_store(0xad81_0480)); // STP Q0, Q1, [X4, #32]! (pre-index writeback)
+        assert!(!is_plain_store(0xd503_201f)); // NOP
+        assert!(!is_plain_store(0xd61f_0000)); // BR X0
     }
 
     #[test]

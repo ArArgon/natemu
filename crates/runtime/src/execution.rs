@@ -31,6 +31,7 @@ mod gather;
 mod guard_stop;
 mod half;
 mod helpers;
+mod hv;
 mod interpret;
 mod lapic;
 mod maskmov;
@@ -154,7 +155,7 @@ fn halt(s: &State, reason: u64) -> ! {
 /// built for size) it copied the `Control` out through a `memcpy` call even where it is discarded (`set_cpl`, `commit`:
 /// each SYSCALL and SYSRET passes through both).
 #[inline(always)]
-fn controls(s: &State) -> paging::Control {
+pub(super) fn controls(s: &State) -> paging::Control {
     match (s.cpu.paging(), s.cpu.code_mode()) {
         (Some(c), Some(CodeMode::Bits64)) => c,
         (Some(c), Some(_)) if c.cpl == 3 => c,
@@ -3917,12 +3918,15 @@ fn serve_peers(s: &mut State, bits: u64) {
         }
     }
 }
-/// Services only `SHADOWS | DROPS` from `GLOBAL_VA` `Record[v]` without draining `FLUSH` or `PAGES`
-/// (used inside barrier spin loops and `split_wait`).
+/// Services only `SHADOWS | DROPS` (plus any pending Hyper-V TLB request) from `GLOBAL_VA` `Record[v]`
+/// without draining `FLUSH` or `PAGES` (used inside barrier spin loops and `split_wait`).
 fn serve_in_barrier(s: &mut State) {
     let bits = cache::take_shadows();
     if bits != 0 {
         serve_peers(s, bits);
+    }
+    if cache::take_hv_tlb() || hv::has_pending_tlb(s.vcpu) {
+        hv::serve_tlb(s);
     }
 }
 /// Drains any pending `SHADOWS | DROPS` in `GLOBAL_VA` `Record[v]` after `HOST_AWAY = 0` or on `barrier_return`.
@@ -3954,6 +3958,9 @@ pub(crate) fn take_invalidations(s: &mut State) {
 /// Serves already-drained `SHADOWS | DROPS` first, then `PAGES`, then barrier/flush.
 fn finish_invalidations(s: &mut State, pending: u64, barrier_e: Option<u64>, force_flush: bool) {
     serve_peers(s, pending & (cache::SHADOWS | cache::DROPS));
+    if pending & cache::HV_TLB != 0 || hv::has_pending_tlb(s.vcpu) {
+        hv::serve_tlb(s);
+    }
     if pending & cache::PAGES != 0 {
         s.invalidations += 1;
     }
@@ -4043,6 +4050,7 @@ fn flush_with_preclaim(s: &mut State, preclaim: u8) {
             b.release(e);
             return;
         }
+        serve_in_barrier(s);
         core::hint::spin_loop();
     }
 }
@@ -4052,7 +4060,7 @@ fn flush_with_preclaim(s: &mut State, preclaim: u8) {
 /// global entries, SDM Vol.3 4.10.4.1; [`tables::switch`]: the non-global ones there go, listed). This vCPU's writable bits
 /// then stay as they were (a superset of its writable shadows; a peer's mark may ask it for a full reset it did not need)
 /// and its reset counter does not move (a peer waiting for its writable shadows to go waits for a full reset).
-fn tlb(s: &mut State, global: bool) {
+pub(super) fn tlb(s: &mut State, global: bool) {
     if !global {
         let pcid = current_pcid(s.cpu.cr3, s.cpu.cr4);
         return tlb_load(s, pcid, false);
@@ -4155,7 +4163,14 @@ fn slots_dropped(dropped: u64, cause: usize) {
         cache::control().pcid_switch[cause] += u64::from(dropped.count_ones());
     }
 }
-fn ticks() -> u64 {
+/// Drops inactive PCID slots and forgets cached PCID residency so cross-PCID Hyper-V TLB flushes reach all PCIDs.
+pub(super) fn drop_other_pcids(s: &State) {
+    if s.cpu.cr4 & CR4_PCIDE != 0 {
+        slots_dropped(tables::drop_others(), area::pcid_switch::DROP_INVPCID);
+        pcid_forget(s, None);
+    }
+}
+pub(super) fn ticks() -> u64 {
     let t: u64;
     unsafe { asm!("isb", "mrs {0}, cntvct_el0", out(reg) t) };
     t
@@ -4212,7 +4227,7 @@ fn pcid_forget(s: &State, pcid: Option<u64>) {
 /// INVLPG's work at `address` (SDM Vol.3A 5.10.4.1: the page's entries under the current PCID and its global ones): the
 /// shadows of its 2 MiB region (both spaces) and the blocks fetched through it ([`cache::invlpg`]). A non-canonical
 /// address invalidates nothing.
-fn invlpg(s: &mut State, address: u64) {
+pub(super) fn invlpg(s: &mut State, address: u64) {
     if paging::canonical(address) {
         let t0 = ticks();
         let start = address & !(LARGE_PAGE - 1);
@@ -4337,6 +4352,9 @@ fn io_checkpoint(s: &mut State) {
                 serve_peers(s, bits);
                 #[cfg(feature = "io-test-hooks")]
                 crate::io_test::late_shadows(s.vcpu as usize);
+            }
+            if cache::take_hv_tlb() || hv::has_pending_tlb(s.vcpu) {
+                hv::serve_tlb(s);
             }
             core::hint::spin_loop();
         }
@@ -5727,6 +5745,9 @@ fn transaction(s: &mut State, i: System) -> Result<(), [u64; 3]> {
             );
             return Ok(());
         }
+        system::UD if s.cpu.cpl == 0 && hv::try_hypercall(s) => {
+            return Ok(commit(s, System { length: 2, ..i }, false));
+        }
         system::INTO | system::UD | system::REFUSED => return Err(UD),
         system::ARPL..=system::AAM => {
             compat::execute(s, i)?;
@@ -6168,6 +6189,15 @@ fn transaction(s: &mut State, i: System) -> Result<(), [u64; 3]> {
                 }
                 return Ok(commit(s, i, false));
             }
+            if (0x4000_0000..=0x4000_ffff).contains(&index) {
+                if i.kind == system::RDMSR {
+                    let v = hv::rdmsr(s, index)?;
+                    (s.cpu.gpr[0], s.cpu.gpr[2]) = (v & 0xffff_ffff, v >> 32);
+                } else {
+                    hv::wrmsr(s, index, gpr(2) << 32 | gpr(0) & 0xffff_ffff)?;
+                }
+                return Ok(commit(s, i, false));
+            }
             let Some(at) = cpu::msr(index) else {
                 return Err(GP);
             };
@@ -6276,7 +6306,7 @@ fn msr_set(at: usize, value: u64) {
 /// sets it from one CNTVCT sample shared by all vCPUs, so every TSC starts near 0 at VM creation and the vCPUs agree; a
 /// WRMSR of the TSC moves it). Perf chunk 15: a CPL-0 translation's inline RDTSC computes the same value at a 24 MHz count
 /// (fexc patch 0032; the offset from [`frame::TSC_OFFSET`], which [`enter`] writes).
-fn tsc() -> u64 {
+pub(super) fn tsc() -> u64 {
     let (count, hz): (u64, u64);
     unsafe {
         asm!("isb", "mrs {c}, cntvct_el0", "mrs {f}, cntfrq_el0", c = out(reg) count, f = out(reg) hz)
@@ -7477,7 +7507,12 @@ unsafe fn access_aborted(
         if let ([Some(gpa), None], [_, None], false) = (device, touched, write) {
             mmio::load_in_place(&s, site, gpa, elr, spsr);
         }
-        mmio::device(s, f, b, site, device[0].filter(|_| touched[1].is_none()))
+        if write {
+            mmio::drop_unassigned_store(&mut s, f, b, site, touched, device, elr, spsr);
+        }
+        if s.shadow_generation == shadow_gen {
+            mmio::device(s, f, b, site, device[0].filter(|_| touched[1].is_none()))
+        }
     }
     if s.shadow_generation != shadow_gen {
         s.last_retry = [0; 4];
@@ -8130,10 +8165,7 @@ pub(super) fn split_wait(s: &mut State, gpa: &[u64]) {
             natemu_abi::execution::cache::io_test::SPLIT_WAITED,
         );
         while gpa.iter().any(|&page| cache::split_held(page)) {
-            let bits = cache::take_shadows();
-            if bits != 0 {
-                serve_peers(s, bits)
-            }
+            serve_in_barrier(s);
             core::hint::spin_loop();
         }
     }
@@ -8185,10 +8217,7 @@ pub(super) fn remapped(s: &mut State, before: u64) {
 fn remap(s: &mut State) {
     let vcpus = s.vcpus as usize;
     cache::remap_shootdown(vcpus, || {
-        let bits = cache::take_shadows();
-        if bits != 0 {
-            serve_peers(s, bits)
-        }
+        serve_in_barrier(s);
     });
     reset_shadows(s);
 }

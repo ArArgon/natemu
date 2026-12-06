@@ -247,12 +247,16 @@ Source: `tools/models/cpu_profile.json` (generated into `crates/abi/src/cpu_prof
 come from the feature table in `crates/host/src/admission.rs` (`FEATURES`, each with its Arm needs and `floor` flag).
 
 - **Identity:** GenuineIntel, family 6 model 0x3c stepping 3 (Haswell-class), brand "Natemu Virtual x86-64 CPU",
-  hypervisor leaf "NatemuNatemu"; 40-bit physical and 48-bit linear addresses; TSC 1 GHz (crystal 24 MHz).
-- **CPUID leaves:** 0x0-0x2, 0x4 (caches), 0x6, 0x7.0, 0xB, 0xD.0-2, 0x15, 0x40000000, 0x80000000-0x80000008. Above
-  the maximum, a leaf returns the highest basic leaf's data. Leaf 7 adds SHA, ADX, CLFLUSHOPT, CLWB, SMEP, UMIP to
-  the Haswell set; 0xD.1 EAX = 3 (XSAVEOPT, XSAVEC); XCR0 = x87 | SSE | AVX.
+  hypervisor leaf "Microsoft Hv"; 40-bit physical and 48-bit linear addresses; TSC 1 GHz (crystal 24 MHz).
+- **CPUID leaves:** 0x0-0x2, 0x4 (caches), 0x6, 0x7.0, 0xB, 0xD.0-2, 0x15, 0x40000000-0x40000005 (`Microsoft Hv`,
+  interface `Hv#1`: `0x40000003` EAX `0xa7e` / EDX `0x80100`, `0x40000004` EAX `0x62c` / EBX `0xfff`, up to 64
+  vCPUs), 0x80000000-0x80000008. Leaves 0x40000006-0x4fffffff return zero; above basic/extended maxima, a leaf
+  returns the highest basic leaf's data. Leaf 7 adds SHA, ADX, CLFLUSHOPT, CLWB, SMEP, UMIP to the Haswell set;
+  0xD.1 EAX = 3 (XSAVEOPT, XSAVEC); XCR0 = x87 | SSE | AVX.
 - **MSRs:** the 54 entries of `msrs` (TSC, APIC_BASE, FEATURE_CONTROL, TSC_ADJUST, microcode, MTRRs, PAT,
-  ARCH_CAPABILITIES, SYSENTER, MISC_ENABLE, EFER and the syscall MSRs, FS/GS bases, TSC_AUX, x2APIC); every other index
+  ARCH_CAPABILITIES, SYSENTER, MISC_ENABLE, EFER and the syscall MSRs, FS/GS bases, TSC_AUX, x2APIC) plus the synthetic
+  Hyper-V MSRs handled by the resident (`0x40000000`-`0x40000002`, `0x40000020`-`0x40000023`, `0x40000070`-`0x40000073`,
+  `0x40000080`-`0x40000084`, `0x40000090`-`0x4000009f`, `0x400000b0`-`0x400000b7`); every other index
   raises #GP, including the `absent_msrs` list (SPEC_CTRL, DEBUGCTL, CET, TSC_DEADLINE, XSS, the PMU).
 - **IA32_ARCH_CAPABILITIES:** the not-vulnerable bits confirmed against Intel's documents; MDS_NO and MD_CLEAR 0;
   RSBA/RRSBA 0; RDCL_NO only with the speculation barriers on and host FEAT_CSV3.

@@ -13,7 +13,8 @@
   "census": "experiments/track03/kernel-census/results.md and forms-kernel.tsv",
   "EXC": "`exceptions`/`simd_fp`/`tests` of a catalogue entry: the SDM exception class of the feature's instructions (Intel SDM Vol.2A sec. 2.4-2.8 \"Exception classes\" tables for the SSE and VEX Types, each instruction's \"Exceptions\" section for the others); `tests` lists the corpora under tools/ whose text contains forms of this feature and that judge faults of its class (#UD/#NM gating, memory faults, alignment, #AC, #XM); a built feature with none carries `test_gap` saying so instead of a decorative list. Legacy SSE classes are 1-5 and 7; 6, 8 and 11-13 are VEX-only",
   "baseline": "`baseline: true` on an advertised capability bit: part of every x86-64 or PC platform (paging, MSRs, TSC, PAT, NX, x2APIC, ...); the startup line names the advertised features beyond x86-64-v3 except these",
-  "WIN": "Windows boot requirements found by the exp-winpe experiment (December 2, 2026; Windows PE to its prompt and the Windows 10 IoT ISO to Setup through OVMF): CPUID.1:EDX MCE and MCA, and RDMSR of 3AH, 3BH and 179H with no fault handler"
+  "WIN": "Windows boot requirements found by the exp-winpe experiment (December 2, 2026; Windows PE to its prompt and the Windows 10 IoT ISO to Setup through OVMF): CPUID.1:EDX MCE and MCA, and RDMSR of 3AH, 3BH and 179H with no fault handler",
+  "HV": "Hyper-V Top-Level Functional Specification (TLFS): minimal hv_time enlightenment (leaves 0x40000000-0x40000005, MSRs 0x40000000-0x40000002 and 0x40000020-0x40000023)"
  },
  "identity": {
   "vendor": "GenuineIntel",
@@ -22,7 +23,7 @@
   "stepping": 3,
   "signature": "0x306c3",
   "brand": "Natemu Virtual x86-64 CPU",
-  "hypervisor_id": "NatemuNatemu",
+  "hypervisor_id": "Microsoft Hv",
   "maxphyaddr": 40,
   "maxlinaddr": 48,
   "tsc_hz": 1000000000,
@@ -31,7 +32,7 @@
   "max_basic_leaf": "0x15",
   "max_basic_leaf_limited": "0x2",
   "max_ext_leaf": "0x80000008",
-  "max_hypervisor_leaf": "0x40000000",
+  "max_hypervisor_leaf": "0x40000005",
   "logical_cpus": {
    "min": 1,
    "max": 64,
@@ -40,9 +41,9 @@
   "source": "CPU 16 (CLM-03-01-16)"
  },
  "cpuid_out_of_range": {
-  "rule": "a basic/extended leaf above the maximum returns the data of the highest basic leaf (0x15, or 0x2 while MISC_ENABLE bit 22 is set); holes inside the range return zero",
-  "source": "CPU 16 (CLM-03-01-16), SDM Vol.2A CPUID \"highest basic information leaf\"",
-  "open": "leaves 0x40000001..0x4fffffff: treated like other out-of-range leaves here; the records only say there are no further hypervisor leaves",
+  "rule": "a basic/extended leaf above the maximum returns the data of the highest basic leaf (0x15, or 0x2 while MISC_ENABLE bit 22 is set); hypervisor leaves 0x40000006..0x4fffffff and holes inside basic/extended ranges return zero",
+  "source": "CPU 16 (CLM-03-01-16), SDM Vol.2A CPUID \"highest basic information leaf\", Hyper-V TLFS",
+  "open": "leaves 0x40000006..0x4fffffff return zero so guests probing higher Hyper-V leaves do not read basic leaf 0x15 data",
   "holes_within_range": {
    "holes_basic": [
     "0x3",
@@ -2083,12 +2084,62 @@
   {
    "leaf": "0x40000000",
    "subleaf": null,
-   "eax": "0x40000000",
-   "ebx": "0x6574614e",
-   "ecx": "0x614e756d",
-   "edx": "0x756d6574",
-   "source": "CPU 16 (CLM-03-01-16) (vendor string only)",
-   "note": "ID string \"NatemuNatemu\" in EBX,ECX,EDX. EAX = 0x40000000 (no further hypervisor leaves) is the records' implication, not a stated value: OPEN."
+   "eax": "0x40000005",
+   "ebx": "0x7263694d",
+   "ecx": "0x666f736f",
+   "edx": "0x76482074",
+   "source": "HV (TLFS 4.2.1)",
+   "note": "ID string \"Microsoft Hv\" in EBX,ECX,EDX; EAX = 0x40000005 max hypervisor leaf"
+  },
+  {
+   "leaf": "0x40000001",
+   "subleaf": null,
+   "eax": "0x31237648",
+   "ebx": "0x0",
+   "ecx": "0x0",
+   "edx": "0x0",
+   "source": "HV (TLFS 4.2.2)",
+   "note": "Interface signature \"Hv#1\""
+  },
+  {
+   "leaf": "0x40000002",
+   "subleaf": null,
+   "eax": "0x0",
+   "ebx": "0x0",
+   "ecx": "0x0",
+   "edx": "0x0",
+   "source": "HV (TLFS 4.2.3)",
+   "note": "Hypervisor system identity (zeroes)"
+  },
+  {
+   "leaf": "0x40000003",
+   "subleaf": null,
+   "eax": "0xa7e",
+   "ebx": "0x0",
+   "ecx": "0x0",
+   "edx": "0x80100",
+   "source": "HV (TLFS 4.2.4)",
+   "note": "AccessPartitionReferenceCounter (1), AccessSynicRegs (2), AccessSyntheticTimerRegs (3), AccessIntrCtrlRegs (4), AccessHypercallMsrs (5), AccessVpIndex (6), AccessPartitionReferenceTsc (9), AccessFrequencyMsrs (11); EDX bit 8 HV_FEATURE_FREQUENCY_MSRS_AVAILABLE, bit 19 HV_STIMER_DIRECT_MODE_AVAILABLE"
+  },
+  {
+   "leaf": "0x40000004",
+   "subleaf": null,
+   "eax": "0x62c",
+   "ebx": "0xfff",
+   "ecx": "0x0",
+   "edx": "0x0",
+   "source": "HV (TLFS 4.2.5)",
+   "note": "EAX bit 2 REMOTE_TLB_FLUSH, bit 3 APIC_ACCESS, bit 5 RELAXED_TIMING, bit 9 DEPRECATE_AUTO_EOI, bit 10 CLUSTER_IPI; EBX = 0xfff spinlock retry notifications"
+  },
+  {
+   "leaf": "0x40000005",
+   "subleaf": null,
+   "eax": "0x40",
+   "ebx": "0x40",
+   "ecx": "0x0",
+   "edx": "0x0",
+   "source": "HV (TLFS 4.2.6)",
+   "note": "Implementation limits: 64 max virtual processors and 64 max logical processors"
   },
   {
    "leaf": "0x80000000",
@@ -4470,11 +4521,11 @@
   },
   {
    "slug": "vmcall-vmmcall-hypervisor",
-   "feature": "1.ecx.HYPERVISOR (set), leaf 0x40000000 NatemuNatemu",
-   "state": "advertised bit, unknown vendor id",
+   "feature": "1.ecx.HYPERVISOR (set), leaves 0x40000000-0x40000005 Microsoft Hv",
+   "state": "Hyper-V TLFS enlightenments (hv_time, synic/stimer, vp_assist lazy EOI, tlbflush, ipi, spinlocks, relaxed)",
    "census": "vmcall x12, vmmcall x51, tdcall x3, pvalidate/psmash/rmpadjust/rmpupdate x11, encls x23 in kernel text.",
-   "meaning": "Linux does not recognise NatemuNatemu, so paravirtual hypercall sites are not selected. VMCALL outside VMX operation and VMMCALL on Intel are #UD; ENCLS without SGX is #UD.",
-   "audience": "implementers (#UD checks)"
+   "meaning": "Hyper-V TLFS interface in runtime::execution::hv: reference counter, reference TSC page, VP index, frequency MSRs, SynIC and synthetic timers (including direct mode), APIC assist lazy EOI, cluster IPI, remote TLB flush, relaxed timing, and long spin-wait notifications. The hypercall page stub uses ud2; ret without VMCALL. VMCALL outside VMX operation and VMMCALL on Intel remain #UD; ENCLS without SGX is #UD.",
+   "audience": "implementers (#UD checks, Hyper-V PV)"
   },
   {
    "slug": "rdpmc-cr4-pce",
@@ -4529,7 +4580,7 @@
    "feature": "various",
    "state": "open",
    "census": "-",
-   "meaning": "Not stated by the accepted records and left open in cpu_profile.json: CPUID.0x40000000 EAX, CPUID.0x80000001 EAX, APIC_BASE bit 8 write, SYSENTER_CS / FMASK reserved bits, leaves 0x40000001+, SYSENTER_ESP/EIP canonical check (taken from the SDM WRMSR text, not from the plan list \"FS/GS/KERNEL_GS/LSTAR\").",
+   "meaning": "Not stated by the accepted records and left open in cpu_profile.json: CPUID.0x80000001 EAX, APIC_BASE bit 8 write, SYSENTER_CS / FMASK reserved bits, SYSENTER_ESP/EIP canonical check (taken from the SDM WRMSR text, not from the plan list \"FS/GS/KERNEL_GS/LSTAR\").",
    "audience": "implementers, reviewer"
   }
  ]

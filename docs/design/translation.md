@@ -24,12 +24,13 @@ holding code **kills** that page's blocks for every vCPU. The shared types and l
   every instruction the resident executes itself ("system" instructions), emits `natemu-fexc-v2` code objects
   (`crates/abi/src/code_object.rs`) with access sites, check stubs, guest-RIP relocations and PC entries. Numeric codes
   are shared with `tools/fexc/shim/fexc_hook.h`. `tools/fexc/README.md` is the reference for its flags and history.
-- **In-process `libfexc.dylib` and fallback server.** `Compiler` (`crates/host/src/execution.rs`) loads sibling
+- **In-process `libfexc.dylib` and opt-in subprocess server.** `Compiler` (`crates/host/src/execution.rs`) loads sibling
   `libfexc.dylib` once per `(dev, ino)` (`InProcessFexc` via `dlopen`) next to `engine.fexc` (`tools/fexc/fexc.cpp`),
-  calling `fexc_compile_in_process` directly and bypassing pipe/channel IPC and spin loops. Where `libfexc.dylib` is
-  absent, or a testing hook requires a subprocess PID (`Hook::needs_subprocess`, including `--flush-peers`), it falls
-  back to one `fexc --serve` process per vCPU talking through a shared mapping (`Channel`, `--channel`), with every
-  reply byte bounds-checked and copied before use and `COMPILE_DEADLINE` (30 s) per request.
+  calling `fexc_compile_in_process` directly and bypassing pipe/channel IPC and spin loops. Missing or unloadable
+  `libfexc.dylib` is an error at startup by default (`tools/setup_lib.py` installs it beside `fexc`). For subprocess mode,
+  `debug.translation.fexc_subprocess = true` (or a testing hook requiring a subprocess PID, `Hook::needs_subprocess`,
+  including `--flush-peers`) opts into spawning one `fexc --serve` process per vCPU talking through a shared mapping
+  (`Channel`, `--channel`), with every reply byte bounds-checked and copied before use and `COMPILE_DEADLINE` (30 s) per request.
 - **Request arguments** are part of the request body (`Compiler::body_buf` formatted without per-request heap churn),
   so of every cache key: always `--ext-conds 4` (`TRANSLATION_ARGS`) and `--narrow-cmp`; `--push-run` unless the vCPU's
   stack check fired `STACK_TRAP_LIMIT` (16) times since its last CR3 load; `--cpl0`, `--tsc` (inline CLI/STI, SWAPGS,

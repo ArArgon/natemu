@@ -118,7 +118,7 @@ pub(super) fn init() {
     let f: u64;
     unsafe { asm!("mrs {}, cntfrq_el0", out(reg) f) };
     lapic().frequency = f.max(1);
-    cntv(None);
+    rearm_timer();
 }
 /// Programs the Arm virtual timer to fire at V = `at`, or turns it off.
 fn cntv(at: Option<u64>) {
@@ -137,8 +137,60 @@ fn cntv(at: Option<u64>) {
 /// an IRQ that comes before the expiry (a halted vCPU's early wake, [`wait`], or one pending while the timer was
 /// re-armed for a later expiry) leaves the timer armed at the expiry, or nothing would wake a halted vCPU then.
 /// Whether the expiry was due.
+fn effective_deadline() -> u64 {
+    lapic().deadline.min(super::hv::next_deadline_current())
+}
+pub(super) fn rearm_timer() {
+    let d = effective_deadline();
+    cntv((d != u64::MAX).then_some(d));
+}
+pub(super) fn frequency() -> u64 {
+    lapic().frequency
+}
+pub(super) fn hv_raise_local(s: &mut State, vector: u64) {
+    raise(s, vector);
+}
+pub(super) fn hv_eoi(s: &mut State) {
+    eoi(s);
+}
+pub(super) fn hv_icr_read() -> u64 {
+    lapic().icr
+}
+pub(super) fn hv_icr_write(s: &mut State, v: u64) {
+    lapic().icr = v;
+    send(s, v, false);
+}
+pub(super) fn hv_send_fixed_mask(s: &mut State, vector: u64, mask: u64) {
+    if vector < 16 {
+        return;
+    }
+    let me = s.vcpu;
+    let targets = mask & natemu_abi::execution::vcpu_mask(s.vcpus);
+    for t in (0..s.vcpus).filter(|&t| targets >> t & 1 != 0 && word_of(t) & apic::SW_ENABLED != 0)
+    {
+        if accept_edge(t, vector) {
+            if crate::perf::ON {
+                let _ = event_word(t, core::mem::offset_of!(Events, rung)).compare_exchange(
+                    0,
+                    now(),
+                    SeqCst,
+                    SeqCst,
+                );
+            }
+            event_word(t, core::mem::offset_of!(Events, posts)).fetch_add(1, SeqCst);
+            if t != me {
+                cache::kick(t as usize);
+            }
+        }
+    }
+}
+pub(super) fn hv_sync_lazy_eoi(s: &State) {
+    if super::hv::has_lazy_eoi(s.vcpu) {
+        super::hv::sync_lazy_eoi(s, &mut lapic().isr, true);
+    }
+}
 pub(super) fn timer_irq() -> bool {
-    let d = lapic().deadline;
+    let d = effective_deadline();
     let early = d != u64::MAX && now() < d;
     cntv(early.then_some(d));
     !early
@@ -147,20 +199,39 @@ pub(super) fn timer_irq() -> bool {
 /// The interrupt the APIC delivers now (11.8.4), if any: hardware and software enabled, the highest IRR vector above PPR.
 pub(super) fn deliverable(s: &State) -> Option<u64> {
     let irr = [0, 1, 2, 3].map(|w| irr_word(s.vcpu, w).load(SeqCst));
-    if irr == [0; 4] || word_of(s.vcpu) & apic::SW_ENABLED == 0 {
+    let pending = irr != [0; 4];
+    if super::hv::has_lazy_eoi(s.vcpu) {
+        super::hv::sync_lazy_eoi(s, &mut lapic().isr, false);
+    }
+    if !pending || word_of(s.vcpu) & apic::SW_ENABLED == 0 {
         return None;
     }
     apic::deliverable(&irr, s.cpu.cr8, &lapic().isr)
 }
 /// The core takes `v` ([`deliverable`]): its IRR bit moves to the ISR.
 pub(super) fn accept(s: &State, v: u64) {
-    irr_word(s.vcpu, v as usize / 64).fetch_and(!(1 << (v % 64)), SeqCst);
-    lapic().isr[v as usize / 64] |= 1 << (v % 64);
+    let w = v as usize / 64;
+    let bit = 1u64 << (v % 64);
+    irr_word(s.vcpu, w).fetch_and(!bit, SeqCst);
+    let l = lapic();
+    if super::hv::has_lazy_eoi(s.vcpu) {
+        super::hv::sync_lazy_eoi(s, &mut l.isr, true);
+    }
+    l.isr[w] |= bit;
+    if tmr_word(s.vcpu, w).load(SeqCst) & bit == 0 {
+        let single_isr = l.isr.iter().map(|x| x.count_ones()).sum::<u32>() == 1;
+        if single_isr && [0, 1, 2, 3].into_iter().all(|i| irr_word(s.vcpu, i).load(SeqCst) == 0) {
+            super::hv::arm_lazy_eoi(s);
+        }
+    }
 }
 /// EOI: the highest in-service vector ends; a level-triggered one (its TMR bit set, L4a) is broadcast to the I/O APIC
 /// (one host exit: QEMU's `apic_eoi`; no directed EOI, SVR bit 12 is reserved).
 fn eoi(s: &mut State) {
     let l = lapic();
+    if super::hv::has_lazy_eoi(s.vcpu) {
+        super::hv::sync_lazy_eoi(s, &mut l.isr, true);
+    }
     if let Some(v) = apic::highest(&l.isr) {
         l.isr[v as usize / 64] &= !(1 << (v % 64));
         if tmr_word(s.vcpu, v as usize / 64).load(SeqCst) >> (v % 64) & 1 != 0 {
@@ -287,7 +358,7 @@ fn timer(s: &mut State) {
         .and_then(|t| t.checked_add(l.start))
         .map(|edges| clock::count_at_crystal(edges, l.frequency));
     l.deadline = next.unwrap_or(u64::MAX);
-    cntv(next);
+    rearm_timer();
 }
 /// At every resident boundary (`find`, a halted vCPU's wake): the timer's expiries that are due, and under reinject the
 /// next owed one once the last was accepted.
@@ -300,13 +371,14 @@ pub(super) fn poll(s: &mut State) {
     if d != u64::MAX && count() >= d {
         timer(s)
     }
+    super::hv::poll_timers(s);
     if lapic().backlog != 0 {
         reinject(s)
     }
 }
 /// Perf chunk 22: whether [`poll`] has anything to do now (a due expiry, as `poll` reads the count, or a backlog).
 pub(super) fn due() -> bool {
-    let d = lapic().deadline;
+    let d = effective_deadline();
     (d != u64::MAX && count() >= d) || lapic().backlog != 0
 }
 /// L5 reinject: one owed expiry, raised when the vector's IRR bit is clear (the previous one accepted), as KVM's PIT
@@ -336,7 +408,7 @@ fn irr_pending(v: u64, vector: u64) -> bool {
 /// Halt polling ([`State::halt_poll`]) comes first, on a halt's first wait only (`window`, 0 on its later ones): up to
 /// `window` ticks the vCPU spins for a pending interrupt before any of that. Whether the wait ended inside the window.
 pub(super) fn wait(s: &State, window: u64) -> bool {
-    let (d, f, t0) = (lapic().deadline, lapic().frequency, now());
+    let (d, f, t0) = (effective_deadline(), lapic().frequency, now());
     let timer = d != u64::MAX && d > t0 && can_wake(s);
     let window = window.min(clock::scale(s.halt_poll_max_us, f, 1_000_000));
     if window != 0 {
@@ -409,7 +481,7 @@ fn sleep(d: u64, f: u64, timer: bool) {
 }
 /// The V of the timer's next expiry (`u64::MAX`: none).
 pub(super) fn deadline() -> u64 {
-    lapic().deadline
+    effective_deadline()
 }
 /// The longest a halted vCPU spins for its timer instead of waiting ([`wait`]).
 const SPIN_US: u64 = 25;
@@ -417,6 +489,9 @@ const SPIN_US: u64 = 25;
 /// LVT error vector for an illegal one) deliverable then (RFLAGS.IF, its class above the PPR's).
 pub(super) fn can_wake(s: &State) -> bool {
     let l = lapic();
+    if super::hv::has_lazy_eoi(s.vcpu) {
+        super::hv::sync_lazy_eoi(s, &mut l.isr, false);
+    }
     let t = l.lvt[apic::TIMER];
     // The vector the expiry raises: the timer's, or for an illegal one (0..15) the LVT error entry's (`raise`, `error`).
     let e = l.lvt[apic::ERROR];
@@ -426,9 +501,15 @@ pub(super) fn can_wake(s: &State) -> bool {
         _ if e & apic::MASKED == 0 && e & 0xff >= 16 => Some(e & 0xff),
         _ => None,
     };
-    l.deadline != u64::MAX
-        && s.cpu.rflags & 1 << 9 != 0
-        && vector.is_some_and(|v| v & 0xf0 > apic::ppr(s.cpu.cr8, &l.isr) & 0xf0)
+    let ppr = apic::ppr(s.cpu.cr8, &l.isr);
+    if s.cpu.rflags & 1 << 9 != 0 {
+        if (l.deadline != u64::MAX && vector.is_some_and(|v| v & 0xf0 > ppr & 0xf0))
+            || super::hv::stimer_can_wake(s, ppr)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether `gpa` lies in this vCPU's APIC page (IA32_APIC_BASE's address, whatever the APIC's mode): a resident device
@@ -484,6 +565,9 @@ pub(super) fn peek(s: &State, gpa: u64) -> Option<u64> {
 /// not implement or a write-only one (x2APIC: #GP; xAPIC: an illegal register access, read as 0).
 fn read(s: &State, reg: u64, x2apic: bool) -> Option<u64> {
     let l = lapic();
+    if (reg == 0xa || (0x10..=0x17).contains(&reg)) && super::hv::has_lazy_eoi(s.vcpu) {
+        super::hv::sync_lazy_eoi(s, &mut l.isr, false);
+    }
     let bits32 = |b: &[u64; 4], k: u64| b[k as usize / 2] >> (32 * (k % 2)) & 0xffff_ffff;
     Some(match reg {
         0x2 if x2apic => s.vcpu,
@@ -692,7 +776,7 @@ pub(super) fn set_base(s: &mut State, new: u64) -> Result<(), Exception> {
             tmr_word(s.vcpu, w).store(0, SeqCst);
         });
         s.cpu.cr8 = 0;
-        cntv(None);
+        rearm_timer();
     }
     if from == 0 && to != 0 {
         // A post that raced the disable (above).
@@ -798,5 +882,6 @@ pub(super) fn init_reset(s: &mut State) {
         irr_word(s.vcpu, w).store(0, SeqCst);
         tmr_word(s.vcpu, w).store(0, SeqCst);
     });
-    cntv(None);
+    super::hv::init_reset(s.vcpu);
+    rearm_timer();
 }

@@ -124,10 +124,10 @@ class Profile:
         idn = self.d['identity']
         max_basic = _i(idn['max_basic_leaf_limited'] if misc_enable >> 22 & 1 else idn['max_basic_leaf'])
         l = leaf & 0xFFFFFFFF
-        if l == 0x40000000:
+        if 0x40000000 <= l <= _i(idn['max_hypervisor_leaf']):
             pass
-        elif l >= 0x40000000 and l < 0x50000000:
-            l = max_basic                                   # OPEN: records say only "no further hypervisor leaves"
+        elif 0x40000000 <= l < 0x50000000:
+            return 0, 0, 0, 0
         elif l >= 0x80000000:
             if l > _i(idn['max_ext_leaf']): l = max_basic   # Intel: data of the highest basic leaf
         elif l > max_basic:
@@ -399,6 +399,8 @@ class Profile:
         if v.decode() != idn['vendor']: err('vendor string')
         h = b''.join(x.to_bytes(4, 'little') for x in self.cpuid(0x40000000)[1:])
         if h.decode() != idn['hypervisor_id'] or not self.feature('1.ecx.HYPERVISOR'): err('hypervisor id / bit')
+        if self.cpuid(0x40000000)[0] != _i(idn['max_hypervisor_leaf']): err('leaf 0x40000000 EAX != max_hypervisor_leaf')
+        if self.cpuid(0x40000001)[0] != 0x31237648: err('leaf 0x40000001 EAX != Hv#1')
         b = b''.join(x.to_bytes(4, 'little') for l in (2, 3, 4) for x in self.cpuid(0x80000000 + l))
         if b.rstrip(b'\0').decode() != idn['brand']: err('brand string')
         eax, ebx, ecx, _ = self.cpuid(0x15)

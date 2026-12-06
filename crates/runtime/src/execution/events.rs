@@ -114,7 +114,7 @@ pub(super) fn held(s: &State) -> bool {
     let v = offset_of!(Events, vectors);
     let nmi = s.nmi_blocked == 0 && w(offset_of!(Events, pending)) != 0;
     nmi || (w(v) | w(v + 8) | w(v + 16) | w(v + 24) | w(offset_of!(Events, lint0)) != 0
-        && (lapic::extint(s) || lapic::deliverable(s).is_some()))
+        && (lapic::extint(s) || super::hv::has_lazy_eoi(s.vcpu) || lapic::deliverable(s).is_some()))
 }
 
 /// Takes every event this boundary may take, delivering each (the handler's first instruction is a boundary too).

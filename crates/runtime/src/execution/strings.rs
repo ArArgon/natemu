@@ -147,7 +147,7 @@ fn classify(s: &mut State, pf: &Preflight) -> (AccessKind, (u64, u64)) {
         let device =
             [0, 1].map(|k| touched[k].and_then(|_| (!mmio::ram(pf.gpa[k])).then_some(pf.gpa[k])));
         let res =
-            mmio::readable_pages(s, touched, device, |s, gpa| unsafe { mmio::page(s, gpa) });
+            mmio::readable_pages(s, touched, device, |s, gpa| unsafe { mmio::page(s, gpa, false) });
         if (super::mapped_seq(), s.shadow_generation) != seq_gen {
             continue;
         }

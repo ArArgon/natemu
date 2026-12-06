@@ -286,6 +286,36 @@ class SetupLibTests(unittest.TestCase):
         c = p.parse_args(["init", "/tmp/w", "--no-guide"])
         self.assertEqual((c.command, c.path, c.no_guide), ("init", "/tmp/w", True))
 
+    def test_build_workspace_installs_and_requires_libfexc_dylib(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            ws = root / "ws"
+            fexc_obj = repo / "build" / "fexc" / "obj"
+            target_rel = repo / "target" / "release"
+            runtime_rel = repo / "target" / "aarch64-unknown-none" / "release"
+            for d in (fexc_obj, target_rel, runtime_rel, repo / "tools"):
+                d.mkdir(parents=True, exist_ok=True)
+            (target_rel / "natemu").write_bytes(b"natemu")
+            (target_rel / "natemu-viewer").write_bytes(b"viewer")
+            (runtime_rel / "natemu-runtime").write_bytes(b"runtime")
+            (repo / "tools" / "natemu_run.py").write_bytes(b"run")
+            (fexc_obj / "fexc").write_bytes(b"fexc")
+
+            fake_check = type("Check", (), {"build_ok": lambda self: True})()
+            with patch.object(setup_lib.check_setup, "check_all", return_value=fake_check), \
+                 patch.object(setup_lib, "_run"), \
+                 patch.object(setup_lib, "_codesign_natemu"):
+                with self.assertRaisesRegex(setup_lib.SetupError, "libfexc\\.dylib"):
+                    setup_lib.build_and_install(repo, ws, update_manifest=False)
+
+                (fexc_obj / "libfexc.dylib").write_bytes(b"libfexc")
+                setup_lib.build_and_install(repo, ws, update_manifest=False)
+
+            self.assertEqual((ws / "lib" / "fexc").read_bytes(), b"fexc")
+            self.assertEqual((ws / "lib" / "libfexc.dylib").read_bytes(), b"libfexc")
+            self.assertEqual((ws / "lib" / "natemu-runtime").read_bytes(), b"runtime")
+
 
 if __name__ == "__main__":
     unittest.main()

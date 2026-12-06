@@ -87,6 +87,8 @@ pub struct Translation {
     pub hide_features: Vec<String>,
     /// Every request sent to fexc appended to this file (the replay gate's format).
     pub record_requests: Option<PathBuf>,
+    /// Use the fexc --serve subprocess instead of in-process libfexc.dylib (default off).
+    pub fexc_subprocess: bool,
 }
 impl Default for Translation {
     fn default() -> Self {
@@ -108,6 +110,7 @@ impl Default for Translation {
             l1_arena_cap: 0,
             hide_features: Vec::new(),
             record_requests: None,
+            fexc_subprocess: false,
         }
     }
 }

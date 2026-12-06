@@ -1627,6 +1627,22 @@ impl Prepared {
         }
         if crate::perf::on() {
             crate::perf::line(&backing.io_window_counts().perf_line());
+            let hs = backing.hv_stats();
+            let hv_line = format!(
+                "hv {{\"stimer_fires\":{},\"tlb_space\":{},\"tlb_list\":{},\"tlb_invlpg_pages\":{},\"ipi_calls\":{},\"spin_waits\":{},\"lazy_eois\":{},\"other_hypercalls\":{}}}",
+                hs[natemu_abi::execution::cache::HV_STAT_STIMER_FIRES],
+                hs[natemu_abi::execution::cache::HV_STAT_TLB_SPACE],
+                hs[natemu_abi::execution::cache::HV_STAT_TLB_LIST],
+                hs[natemu_abi::execution::cache::HV_STAT_TLB_INVLPG_PAGES],
+                hs[natemu_abi::execution::cache::HV_STAT_IPI_CALLS],
+                hs[natemu_abi::execution::cache::HV_STAT_SPIN_WAITS],
+                hs[natemu_abi::execution::cache::HV_STAT_LAZY_EOIS],
+                hs[natemu_abi::execution::cache::HV_STAT_OTHER_HYPERCALLS],
+            );
+            crate::perf::line(&hv_line);
+            if let Ok(json) = serde_json::to_string(&self.devices.report()) {
+                crate::perf::line(&format!("devices {json}"));
+            }
         }
         self.end();
         let destroyed = machine.destroy();

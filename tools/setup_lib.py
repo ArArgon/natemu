@@ -342,6 +342,9 @@ def build_and_install(
     built_viewer = target_root / profile / "natemu-viewer"
     built_runtime = target_root / "aarch64-unknown-none" / profile / "natemu-runtime"
     built_fexc = fexc_build / "obj" / "fexc"
+    built_libfexc = fexc_build / "obj" / "libfexc.dylib"
+    if not built_libfexc.is_file():
+        raise SetupError(f"Expected {built_libfexc} after building fexc")
     launcher_src = repo / "tools" / "natemu_run.py"
 
     _codesign_natemu(repo, built_natemu)
@@ -367,6 +370,7 @@ def build_and_install(
     _atomic_copy(built_viewer, bin_dir / "natemu-viewer", 0o755)
     _atomic_copy(launcher_src, bin_dir / "natemu-run", 0o755)
     _atomic_copy(built_fexc, lib_dir / "fexc", 0o755)
+    _atomic_copy(built_libfexc, lib_dir / "libfexc.dylib", 0o755)
     _atomic_copy(built_runtime, lib_dir / "natemu-runtime", 0o644)
 
     if update_manifest:

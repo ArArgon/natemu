@@ -3509,11 +3509,12 @@ unsafe impl Send for InProcessFexc {}
 unsafe impl Sync for InProcessFexc {}
 
 impl InProcessFexc {
-    fn for_binary(fexc: &Path) -> Option<Arc<Self>> {
+    fn for_binary(fexc: &Path) -> Result<Arc<Self>> {
         use std::os::unix::fs::MetadataExt;
         unsafe extern "C" {
             fn dlopen(filename: *const std::ffi::c_char, flag: i32) -> *mut std::ffi::c_void;
             fn dlsym(handle: *mut std::ffi::c_void, symbol: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+            fn dlerror() -> *const std::ffi::c_char;
             fn dlclose(handle: *mut std::ffi::c_void) -> i32;
         }
         const RTLD_NOW: i32 = 0x2;
@@ -3523,28 +3524,41 @@ impl InProcessFexc {
         let path = if direct.is_file() {
             direct
         } else {
-            let alt = fexc.canonicalize().ok()?.with_file_name("libfexc.dylib");
-            alt.is_file().then_some(alt)?
+            let alt = fexc.canonicalize().ok().map(|p| p.with_file_name("libfexc.dylib"));
+            alt.filter(|p| p.is_file()).ok_or_else(|| {
+                format!(
+                    "libfexc.dylib not found beside {}: build/install libfexc.dylib (e.g. natemu-setup build) or pass --set debug.translation.fexc_subprocess=true",
+                    fexc.display()
+                )
+            })?
         };
-        let meta = std::fs::metadata(&path).ok()?;
+        let meta = std::fs::metadata(&path)
+            .map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
         let key = (meta.dev(), meta.ino());
-        static LIBS: std::sync::OnceLock<Mutex<HashMap<(u64, u64), Option<Arc<InProcessFexc>>>>> =
+        static LIBS: std::sync::OnceLock<Mutex<HashMap<(u64, u64), Result<Arc<InProcessFexc>>>>> =
             std::sync::OnceLock::new();
         let mut map = LIBS.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cached) = map.get(&key) {
             return cached.clone();
         }
-        let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
+        let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+            .map_err(|e| format!("invalid path {}: {e}", path.display()))?;
         let handle = unsafe { dlopen(c_path.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
         let loaded = if handle.is_null() {
-            None
+            let err = unsafe { dlerror() };
+            let msg = if err.is_null() {
+                "unknown dlopen error".to_string()
+            } else {
+                unsafe { std::ffi::CStr::from_ptr(err) }.to_string_lossy().into_owned()
+            };
+            Err(format!("failed to load {}: {msg}", path.display()))
         } else {
             let sym = unsafe { dlsym(handle, c"fexc_compile_in_process".as_ptr()) };
             if sym.is_null() {
                 unsafe { dlclose(handle) };
-                None
+                Err(format!("symbol fexc_compile_in_process not found in {}", path.display()))
             } else {
-                Some(Arc::new(Self {
+                Ok(Arc::new(Self {
                     compile: unsafe { std::mem::transmute::<*mut std::ffi::c_void, FexcCompileFn>(sym) },
                 }))
             }
@@ -4768,7 +4782,7 @@ const TRANSLATION_ARGS: &[u8] = b"--ext-conds\x004\0";
 pub struct Compiler {
     fexc: PathBuf,
     server: Option<Server>,
-    in_process: Option<Option<Arc<InProcessFexc>>>,
+    in_process: Option<Arc<InProcessFexc>>,
     pub(crate) use_in_process: bool,
     body_buf: Vec<u8>,
     supported: u64,
@@ -5073,7 +5087,11 @@ impl Compiler {
         compiler.inline_string = debug.translation.inline_string;
         compiler.check_reuse = debug.translation.check_reuse;
         compiler.page_currency = debug.translation.page_currency.word();
+        compiler.use_in_process = !debug.translation.fexc_subprocess;
         compiler.debug = debug;
+        if compiler.use_in_process {
+            compiler.in_process()?;
+        }
         Ok(compiler)
     }
     /// Appends a request's body to `debug.translation.record_requests` when it is set ([`record_request_to`]).
@@ -5183,13 +5201,14 @@ impl Compiler {
         self.x87_fast = X87Gating::compute(cpu, self.supported);
         self.x87.clear();
     }
-    fn in_process(&mut self) -> Option<Arc<InProcessFexc>> {
+    fn in_process(&mut self) -> Result<Option<Arc<InProcessFexc>>> {
         if !self.use_in_process {
-            return None;
+            return Ok(None);
         }
-        self.in_process
-            .get_or_insert_with(|| InProcessFexc::for_binary(&self.fexc))
-            .clone()
+        if self.in_process.is_none() {
+            self.in_process = Some(InProcessFexc::for_binary(&self.fexc)?);
+        }
+        Ok(self.in_process.clone())
     }
     /// The gating arguments' values, in fexc's `FEXC_ARG_*` order: SSE, AVX, alignment, x87, WAIT, x87 FPCR, (I5c) the
     /// unmasked SIMD and x87 exceptions, (perf chunk 15) CPL 0 and the inline TSC, (perf chunk 26) bulk REP STOS, and
@@ -6071,7 +6090,7 @@ impl Compiler {
         let force_subprocess = _hook.needs_subprocess();
         #[cfg(not(feature = "testing"))]
         let force_subprocess = false;
-        let lib = (!force_subprocess).then(|| self.in_process()).flatten();
+        let lib = if force_subprocess { None } else { self.in_process()? };
         let reply = if let Some(lib) = lib {
             let began = Instant::now();
             let reply = lib.compile(&body);
@@ -8483,7 +8502,8 @@ mod tests {
 
     #[test]
     fn shared_mode_rejects_mismatched_abi_version() {
-        assert_eq!(exec::MODE, 64);
+        assert_eq!(exec::MODE, 65);
+        assert!(!exec::mode_accepted(64));
         assert!(!exec::mode_accepted(63));
         assert!(!exec::mode_accepted(62));
         assert!(!exec::mode_accepted(61));
@@ -12149,6 +12169,7 @@ mod tests {
             let mut c = super::Compiler {
                 disk,
                 cpl3,
+                use_in_process: false,
                 ..super::Compiler::with_features(&fexc, u64::MAX, None)
             };
             c.ask(&[0x90], 0x1000, None, true, &mut ()).unwrap();
@@ -12182,7 +12203,7 @@ mod tests {
     }
 
     /// With `FEXC` set beside `libfexc.dylib`, in-process compilation skips spawning `Server`, produces the exact
-    /// same admitted object as the subprocess `Server`, and respects `use_in_process = false` fallback.
+    /// same admitted object as the subprocess `Server`, and respects `use_in_process = false` opt-in.
     #[test]
     fn in_process_matches_server_and_falls_back() {
         let Some(fexc) = std::env::var_os("FEXC") else {
@@ -12201,10 +12222,29 @@ mod tests {
         };
         assert_eq!(in_blk.object, sub_blk.object);
         assert!(c_sub.server.is_some());
-        if fexc.with_file_name("libfexc.dylib").is_file() {
-            assert!(c_in.server.is_none());
-            assert_eq!(c_in.finish(), None);
-        }
+        assert!(c_in.server.is_none());
+        assert_eq!(c_in.finish(), None);
+    }
+
+    #[test]
+    fn missing_libfexc_errors_unless_subprocess_opted_in() {
+        let empty = format!(
+            "struct.pack_into('<IIIIII', m, REP, 1, 0, 0, 0, 0, 0); struct.pack_into('<II', m, 68, 20, {})",
+            Channel::MAGIC
+        );
+        let fexc = fake_server("missing-dylib", &empty);
+        let mut c = super::Compiler::with_features(&fexc, u64::MAX, None);
+        let err = c.ask(&[0x90], 0x1000, None, true, &mut ()).err().unwrap();
+        assert!(
+            err.contains("libfexc.dylib") && err.contains("debug.translation.fexc_subprocess=true"),
+            "{err}"
+        );
+        assert!(c.server.is_none());
+        c.use_in_process = false;
+        assert!(c.ask(&[0x90], 0x1000, None, true, &mut ()).is_ok());
+        assert!(c.server.is_some());
+        let _ = c.finish();
+        std::fs::remove_file(fexc).unwrap();
     }
 
     #[test]
