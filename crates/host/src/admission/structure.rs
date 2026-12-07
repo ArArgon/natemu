@@ -711,16 +711,16 @@ fn x86_rep_movs(insn: &[u8]) -> Option<u32> {
         _ => None,
     }
 }
-/// Gather plan (docs/restructure/gather-fast-path-plan.md 2.5): an AVX2 gather that fexc may compile inline in 64-bit code
-/// (C4 VEX, map 0F38, pp 66, opcode 90..93; no 0x67, FS or GS prefix: those stay the resident's): its element width and number
-/// of elements (the form's 16 or 32 bytes over the wider of element and index). `None` for anything else (a 66, F2, F3 or REX
-/// before VEX is #UD, a system cut).
-fn x86_gather(insn: &[u8]) -> Option<(u8, u32)> {
+/// Gather plan (docs/restructure/gather-fast-path-plan.md 2.5): an AVX2 gather that fexc may compile inline in 64-bit
+/// or 32-bit code (C4 VEX, map 0F38, pp 66, opcode 90..93; no 0x67, FS or GS prefix: those stay the resident's): its
+/// element width and number of elements (the form's 16 or 32 bytes over the wider of element and index). `None` for
+/// anything else (a 66, F2, F3 or REX before VEX, or non-VEX `LES` in 32-bit mode).
+fn x86_gather(insn: &[u8], bits32: bool) -> Option<(u8, u32)> {
     let o = insn.iter().position(|b| !matches!(b, 0x26 | 0x2e | 0x36 | 0x3e))?;
     let [0xc4, p1, p2, op, ..] = insn[o..] else {
         return None;
     };
-    if p1 & 0x1f != 2 || p2 & 3 != 1 || !(0x90..=0x93).contains(&op) {
+    if (bits32 && p1 >> 6 != 3) || p1 & 0x1f != 2 || p2 & 3 != 1 || !(0x90..=0x93).contains(&op) {
         return None;
     }
     let (ew, iw) = (if p2 & 0x80 != 0 { 8 } else { 4 }, if op & 1 != 0 { 8 } else { 4 });
@@ -932,12 +932,9 @@ impl Verifier<'_> {
         v.segment_bases(operands)?;
         v.words()?;
         v.exits()?;
-        // Gather plan (2.5): an inline gather's element loads exist only in 64-bit `--bulk` code; such an object is a bulk one,
+        // Gather plan (2.5): an inline gather's element loads exist only in `--bulk` code; such an object is a bulk one,
         // which a request without `--bulk` (a step) refuses, so a step never holds one (the resident's STEP guard is the other half).
         let gather = c.accesses.iter().any(object::gather_element);
-        if gather && c.bits32 {
-            return Err("a gather element site in a 32-bit object".into());
-        }
         let bulk_string = c.accesses.iter().any(|s| {
             matches!(s.kind, object::kind::LOAD_PAIR | object::kind::STORE_PAIR)
                 && object::string_completion(s).is_some()
@@ -1387,7 +1384,7 @@ impl<'a> Verifier<'a> {
         for g in starts {
             let fail = |what: &str| Err(format!("gather at guest offset {g:#x}: {what}"));
             let sites: Vec<&Site> = self.c.accesses.iter().filter(|s| s.guest_offset == g).collect();
-            let Some((ew, n)) = x86_gather(self.guest_insn(g)) else {
+            let Some((ew, n)) = x86_gather(self.guest_insn(g), self.c.bits32) else {
                 if sites.iter().any(|s| object::gather_element(s)) {
                     return fail("an element load in an instruction that is no inline gather");
                 }
@@ -3510,27 +3507,42 @@ mod tests {
         assert!(admit_with((&patched(block, 0x1c, 0x72a1_0080, 0x1400_0002), block.1), false).is_err()); // b 0x24
     }
 
-    /// Gather plan (2.5), with `FEXC` set: fexc compiles no inline gather in 32-bit code, and admission refuses the mark of a
-    /// gather's element load in a 32-bit object (with and without the code shape): `movss xmm0, [eax]`, whose 4-byte load
-    /// into a vector register has the marked form, is admitted, and refused once its site carries the mark.
+    /// Gather plan (2.5), with `FEXC` set: a real 32-bit inline gather compiled with `--bulk --bitness 32` is admitted
+    /// (with and without the code shape) and sets `bulk`, while forging `GATHER_ELEMENT` on a 32-bit non-gather load
+    /// (`movss xmm0, [eax]`) is refused under the code shape.
     #[test]
-    fn gather_element_loads_are_refused_in_32_bit_objects() {
+    fn gather_element_loads_in_32_bit_objects() {
         let Some(fexc) = std::env::var_os("FEXC") else {
             return;
         };
-        let object = std::env::temp_dir().join(format!("natemu-admit-gather32-{}", std::process::id()));
-        let out = std::process::Command::new(&fexc)
-            .args(["--hex", "f30f1000", "--rip", "0x8048000", "--profile", "slice1", "--bitness", "32", "--push-run", "--narrow-cmp", "--ext-conds", "4", "--object"])
-            .arg(&object)
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-        let o = std::fs::read(&object).unwrap();
-        let _ = std::fs::remove_file(&object);
+        let pid = std::process::id();
+        let object = std::env::temp_dir().join(format!("natemu-admit-gather32-{pid}"));
+        let compile32 = |hex: &str, bulk: bool| {
+            let mut cmd = std::process::Command::new(&fexc);
+            cmd.args(["--hex", hex, "--rip", "0x8048000", "--profile", "slice1", "--bitness", "32", "--push-run", "--narrow-cmp", "--ext-conds", "4"]);
+            if bulk {
+                cmd.arg("--bulk");
+            }
+            cmd.arg("--object").arg(&object);
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{hex}: {}", String::from_utf8_lossy(&out.stderr));
+            let bytes = std::fs::read(&object).unwrap();
+            let _ = std::fs::remove_file(&object);
+            bytes
+        };
+        // vpgatherdd ymm0, [edi + ymm1*4], ymm2 (6 bytes)
+        let gather_src = [0xc4, 0xe2, 0x6d, 0x90, 0x04, 0x8f];
+        let g = compile32("c4e26d90048f", true);
+        let hg: Header = super::super::record(&g, 0);
+        for shape in [false, true] {
+            let a = super::super::admit_mode(&g, hg.guest_rip, &gather_src, u64::MAX, shape, false, true).unwrap();
+            assert!(a.bulk, "shape={shape}");
+        }
+        // Forging GATHER_ELEMENT onto movss xmm0, [eax] fails shape check in 32-bit just as in 64-bit.
+        let o = compile32("f30f1000", false);
         let source = [0xf3, 0x0f, 0x10, 0x00];
         let h: Header = super::super::record(&o, 0);
-        let admit = |o: &[u8], shape: bool| super::super::admit_mode(o, h.guest_rip, &source, u64::MAX, shape, false, true).map(|_| ());
-        admit(&o, true).unwrap();
+        super::super::admit_mode(&o, h.guest_rip, &source, u64::MAX, true, false, true).unwrap();
         let size = std::mem::size_of::<object::Site>();
         let i = (0..h.sites_count as usize)
             .find(|&i| {
@@ -3541,10 +3553,8 @@ mod tests {
         let mut marked = o.clone();
         let at = h.sites_offset as usize + i * size + std::mem::offset_of!(object::Site, guest_offset2);
         marked[at..at + 4].copy_from_slice(&object::GATHER_ELEMENT.to_le_bytes());
-        for shape in [false, true] {
-            let e = admit(&marked, shape).unwrap_err();
-            assert!(e.contains("a gather element site in a 32-bit object"), "{e}");
-        }
+        let e = super::super::admit_mode(&marked, h.guest_rip, &source, u64::MAX, true, false, true).unwrap_err();
+        assert!(e.contains("gather at guest offset 0x0"), "{e}");
     }
 
     /// M2 task 4, with `FEXC` set: the test for an open x87 run at the top of a 32-bit block of SSE code (`mulsd xmm0, xmm1`
@@ -4696,9 +4706,13 @@ mod tests {
                 let e = admit((f.0, &src)).unwrap_err();
                 assert!(e.contains("gather at guest offset 0x0"), "{src:02x?}: {e}");
             }
-            assert_eq!(super::x86_gather(&[&[0x67][..], f.1].concat()), None);
-            assert_eq!(super::x86_gather(&[&[0x64][..], f.1].concat()), None);
-            assert_eq!(super::x86_gather(&[&[0x3e][..], f.1].concat()), Some((ew, n as u32)));
+            assert_eq!(super::x86_gather(&[&[0x67][..], f.1].concat(), false), None);
+            assert_eq!(super::x86_gather(&[&[0x64][..], f.1].concat(), false), None);
+            assert_eq!(super::x86_gather(&[&[0x3e][..], f.1].concat(), false), Some((ew, n as u32)));
+            // Non-VEX LES in 32-bit mode (`p1[7:6] != 3`): ignored in 32-bit mode.
+            let mut les = f.1.to_vec();
+            les[1] &= !0x80;
+            assert_eq!(super::x86_gather(&les, true), None);
         }
     }
 

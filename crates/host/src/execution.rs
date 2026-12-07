@@ -4841,7 +4841,7 @@ pub struct Compiler {
     /// Page-currency plan chunk 1: the resident's [`cache::Control::pages`] ([`cache::PAGES_ON`] by default;
     /// `debug.translation.page_currency`).
     pub page_currency: u64,
-    /// Gather plan (docs/restructure/gather-fast-path-plan.md): the AVX2 gathers of a `--bulk` request in 64-bit code run inside
+    /// Gather plan (docs/restructure/gather-fast-path-plan.md): the AVX2 gathers of a `--bulk` request in 64-bit and 32-bit code run inside
     /// the block (the default); false sends fexc `--no-inline-gather`, under which every gather stays the system cut (the
     /// resident's transaction), as in a step (`debug.translation.inline_gather`, taken at [`Compiler::new`]). Fixed for
     /// the process: the argument is part of the request, so of the persistent cache's key.
@@ -11659,6 +11659,28 @@ mod tests {
             assert!(e.contains("--bulk"), "{e}");
             c.bulk = true;
         }
+        // The same checks in 32-bit mode: `--bulk` inlines gathers, while `--no-inline-gather`, FS, and !bulk stay cut,
+        // and `0x67` (16-bit addressing, illegal with VSIB) is never inlined.
+        c.bits32 = true;
+        for (code, n) in forms {
+            let Code::Block(b) = c.compile(code, 0x1000, false, &mut ()).unwrap() else {
+                panic!("{code:02x?}: no 32-bit block")
+            };
+            assert!(b.bulk, "32-bit {code:02x?}");
+            let Answer::Object(o) = c.answers.find(code, 0x1000, None, &c.gating()).0.unwrap().answer.clone() else {
+                panic!()
+            };
+            assert_eq!(sites(&o).iter().filter(|s| object::gather_element(s)).count(), n, "32-bit {code:02x?}");
+            assert!(
+                !matches!(c.compile(&[&[0x67][..], code].concat(), 0x1000, false, &mut ()).unwrap(), Code::Block(_)),
+                "32-bit 0x67 {code:02x?} inlined"
+            );
+            assert!(system(&mut c, &[&[0x64][..], code].concat()), "32-bit FS {code:02x?}");
+            c.bulk = false;
+            assert!(system(&mut c, code), "32-bit {code:02x?} without --bulk");
+            c.bulk = true;
+        }
+        c.bits32 = false;
         // (A fresh compiler: the answers kept in memory are not keyed by the flag, which is fixed for the process.)
         let mut c = super::Compiler::with_features(std::path::Path::new(&fexc), u64::MAX, None);
         (c.shape, c.bulk, c.inline_gather) = (true, true, false);
@@ -11666,6 +11688,9 @@ mod tests {
         assert!(String::from_utf8_lossy(&body).contains("--no-inline-gather\0--bulk") || String::from_utf8_lossy(&body).contains("--bulk\0--no-inline-gather"));
         for (code, _) in forms {
             assert!(system(&mut c, code), "{code:02x?} with inline_gather off");
+            c.bits32 = true;
+            assert!(system(&mut c, code), "32-bit {code:02x?} with inline_gather off");
+            c.bits32 = false;
         }
     }
 

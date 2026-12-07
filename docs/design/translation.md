@@ -152,7 +152,7 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
   at an iteration boundary; a step runs one element. When any string instruction (`MOVS`/`STOS`/`LODS`/`CMPS`/`SCAS`,
   with or without `REP*`, single-element or bulk) reaches non-RAM/MMIO, `fexc` tags the site with a `StringCompletion`
   record and the resident completes that iteration cleanly in `execution/strings.rs` ([memory](memory.md)).
-- **Gathers and string compares.** AVX2 gathers run inside a `--bulk` 64-bit block, one load per element, and fall back
+- **Gathers and string compares.** AVX2 gathers run inside a `--bulk` block (64-bit or 32-bit without `0x67`, `FS`, or `GS`), one load per element, and fall back
   to the resident's transaction (`execution/gather.rs`) at a fault or an unusual page; PCMPxSTRx runs inline (the
   `svc #STRING` form is the tests' oracle).
 - **Helpers.** 128/64 division (`svc #DIV_U/#DIV_S`), x87 transcendentals (`svc #X87`) and string compares are resident

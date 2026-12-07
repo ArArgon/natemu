@@ -2906,7 +2906,7 @@ def gather_asm(mn, ew, iw, L, addr='rdi + {x}*4', regs=(0, 1, 2), seg=''):
 
 @unittest.skipUnless(os.access(FEXC, os.X_OK), f'fexc not built: {FEXC} (set $FEXC)')
 class GatherInline(unittest.TestCase):
-    """Gather plan 2.1-2.6: with `--bulk` every gather of 64-bit code with no 0x67, FS or GS is translated inside its block,
+    """Gather plan 2.1-2.6: with `--bulk` every gather of 64-bit or 32-bit code with no 0x67, FS or GS is translated inside its block,
     one element load per element (FexcGatherLoad: `umov w0|x0, vM.s|d[i]; tbz w0|x0, #31|#63, +8; ldr s|d, [xA]`, the
     `ldr` a load site of the element's width into a vector register marked GATHER_ELEMENT), with no spill area; every other
     gather stays the system cut, and the #UD encodings stay #UD."""
@@ -2957,6 +2957,30 @@ class GatherInline(unittest.TestCase):
         start = min(s['insn_native_offset'] for s in g)
         self.assertFalse([w for o, w in dis.items() if start <= o < last and w.startswith('st')], dis)
 
+    def test_every_form_inline_with_bulk_32bit(self):
+        addrs32 = ['edi + {x}*4', '{x}*8 + 0x40', '{x}*1', 'ebp + {x}*2 - 0x80', 'esp + {x}*8 + 0x7f']
+        for mn, ew, iw, L in GATHER_FORMS:
+            for k, addr in enumerate(addrs32):
+                regs = [(0, 1, 2), (3, 7, 4), (5, 2, 6), (1, 0, 7), (4, 6, 3)][k]
+                text, n = gather_asm(mn, ew, iw, L, addr, regs)
+                with self.subTest(text):
+                    code = x86_asm(['.code32', text])
+                    d, rc = run(code, 0x8048000, '--bitness', '32', '--bulk')
+                    self.assertEqual((rc, d['status'], d['guest']['instructions_translated'], d['guest']['end']['reason']),
+                                     (0, 'ok', 1, 'end_of_input'), d.get('guest'))
+                    self.assertEqual(d['code']['layout']['spill_bytes'], 0)
+                    sites = d['sites']
+                    self.assertEqual([(s['kind'], s['width'], s['data_class'], s['guest_offset2'], s['intent'], s['rmw'], s['imm'])
+                                      for s in sites], [('load', ew, 'fpr', GATHER_ELEMENT, 'read', 'none', 0)] * n)
+                    self.assertEqual({s['segment'] for s in sites}, {'ss' if addr.startswith(('esp', 'ebp')) else 'ds'})
+                    dis = self.words(d)
+                    r, bit = ('x0', '0x3f') if ew == 8 else ('w0', '0x1f')
+                    for s in sites:
+                        o = s['native_offset']
+                        self.assertRegex(dis[o - 8], rf'^mov\.{"d" if ew == 8 else "s"} {r}, v\d+\[\d\]$')
+                        self.assertEqual(dis[o - 4], f'tbz {r}, #{bit}, {o + 4:#x}')
+                        self.assertEqual(dis[o], f'ldr {"d" if ew == 8 else "s"}{s["data_regs"][0]}, [x{s["base_reg"]}]')
+
     def test_cut_when_the_inline_path_does_not_apply(self):
         text, _ = gather_asm('vpgatherdd', 4, 4, 1)
         x = x86_asm([text])
@@ -2970,14 +2994,21 @@ class GatherInline(unittest.TestCase):
                 self.assertEqual((rc, g['instructions_translated'], g['end']['reason']), (0, 2, 'system_instruction'), (name, g['end']))
                 self.assertIn('gather', g['end']['detail'], name)
                 self.assertFalse([s for s in d['sites'] if s['guest_offset2'] == GATHER_ELEMENT], name)
-        # The AVX gating stays a (gated) cut with --bulk; 32-bit code keeps the cut. A one-instruction block of a --bulk request
-        # is no step (review B1): inline.
+        # The AVX gating stays a (gated) cut with --bulk; 32-bit without --bulk, with --no-inline-gather, 0x67 or FS stays cut.
+        # A one-instruction block of a --bulk request is no step (review B1): inline.
         d, _ = run(x + PRE, RIP, '--bulk', '--avx-gated')
         self.assertEqual((d['guest']['instructions_translated'], d['guest']['end'].get('cut_gated', False)), (0, True), d['guest']['end'])
         d, _ = run(x + PRE, RIP, '--bulk', '--max-insts', '1')
         self.assertEqual((d['guest']['instructions_translated'], len([s for s in d['sites'] if s['guest_offset2'] == GATHER_ELEMENT])), (1, 8))
+        # 32-bit inline with --bulk; cut without --bulk, with --no-inline-gather, 0x67, or FS.
         d, _ = run('01d8' + x + '01d8', 0x2000, '--bulk', '--bitness', '32')
-        self.assertEqual((d['guest']['instructions_translated'], d['guest']['end']['reason']), (1, 'system_instruction'), d['guest']['end'])
+        self.assertEqual((d['guest']['instructions_translated'], len([s for s in d['sites'] if s['guest_offset2'] == GATHER_ELEMENT])), (3, 8))
+        for extra in ((), ('--bulk', '--no-inline-gather')):
+            d, _ = run('01d8' + x + '01d8', 0x2000, '--bitness', '32', *extra)
+            self.assertEqual((d['guest']['instructions_translated'], d['guest']['end']['reason']), (1, 'system_instruction'), extra)
+        for prefix in ('67', '64'):
+            d, _ = run('01d8' + prefix + x + '01d8', 0x2000, '--bulk', '--bitness', '32')
+            self.assertEqual((d['guest']['instructions_translated'], d['guest']['end']['reason']), (1, 'system_instruction'), prefix)
 
     def test_ud_encodings_stay_ud_with_bulk(self):
         # fexc_slice1.inc's gather #UD rules come before the table: a register operand, no SIB byte, destination, index and

@@ -1213,6 +1213,8 @@ def corpora32():
                      | ({'insns': [gen_slice1.annotate(a) for a in asm]} if annotated else {}))
     progs += [p | {'name': p['name'] + f' guess {g:#x}', 'extra': ('--x87-guess', hex(g))} for p in progs if p['name'].startswith('x87')
               for g in (0x1000, 0x1700, 0x15e0, 0x13ff)]   # empty at TOP 0 and 7; three registers at TOP 5; full at TOP 3 (a push overflows)
+    for gather_asm in gathers(bits32=True):
+        progs.append({'name': f'32b {gather_asm[0]}', 'code': ref.assemble('.code32\n' + '\n'.join(gather_asm)).hex(), 'rip': '0x8048000', 'extra': ['--bulk']})
     return [('matrix32', matrix), ('programs32', progs)]
 
 
@@ -1225,24 +1227,29 @@ def adversarial():
                                 for a in asm]})
     for name, (rip, asm, fixture_rules) in GUARDED.items():
         progs.append({'name': name, 'code': ref.assemble('\n'.join(asm)).hex(), 'rip': rip} | ({'asm': asm} if fixture_rules else {}))
-    for asm in gathers():   # the gather plan's inline gathers (`--bulk`), compared with check_sites' gather model too
+    for asm in gathers(bits32=False):   # the gather plan's inline gathers (`--bulk`), compared with check_sites' gather model too
         progs.append({'name': asm[0], 'code': ref.assemble('\n'.join(asm)).hex(), 'rip': '0x102000', 'asm': asm, 'extra': ['--bulk']})
     return progs
 
 
-def gathers():
-    """Gather plan: every AVX2 gather form inline (`--bulk`), with and without base and displacement, an RBP base (SS), high
-    registers, and a gather between two other instructions (its sites among theirs)."""
+def gathers(bits32=False):
+    """Gather plan: every AVX2 gather form inline (`--bulk`), with and without base and displacement, an EBP/RBP base (SS), high
+    registers (64-bit), and a gather between two other instructions (its sites among theirs)."""
     out = []
+    if bits32:
+        addrs = ((0, 1, 2, 'edi + {x}*4'), (3, 7, 4, '{x}*8 + 0x40'), (5, 2, 6, 'ebp + {x}*2 - 0x80'), (1, 6, 7, 'esp + {x}*1'))
+        pre, post = 'add eax, ebx', 'mov dword ptr [esi], ecx'
+    else:
+        addrs = ((0, 1, 2, 'rdi + {x}*4'), (3, 9, 14, '{x}*8 + 0x40'), (12, 5, 13, 'r13 + {x}*2 - 0x80'), (7, 6, 10, 'rbp + {x}*1'))
+        pre, post = 'add rax, rbx', 'mov qword ptr [rsi], rcx'
     for mn, ew, iw in (('vpgatherdd', 4, 4), ('vpgatherqd', 4, 8), ('vpgatherdq', 8, 4), ('vpgatherqq', 8, 8),
                        ('vgatherdps', 4, 4), ('vgatherqps', 4, 8), ('vgatherdpd', 8, 4), ('vgatherqpd', 8, 8)):
         for L in (0, 1):
             n = (16 << L) // max(ew, iw)
             dw, xw = 'ymm' if n * ew == 32 else 'xmm', 'ymm' if n * iw == 32 else 'xmm'
-            for k, (d, x, m, addr) in enumerate(((0, 1, 2, 'rdi + {x}*4'), (3, 9, 14, '{x}*8 + 0x40'), (12, 5, 13, 'r13 + {x}*2 - 0x80'),
-                                                 (7, 6, 10, 'rbp + {x}*1'))):
+            for k, (d, x, m, addr) in enumerate(addrs):
                 g = f'{mn} {dw}{d}, [{addr.format(x=f"{xw}{x}")}], {dw}{m}'
-                out.append(['add rax, rbx', g, 'mov qword ptr [rsi], rcx'] if k == 3 else [g])
+                out.append([pre, g, post] if k == 3 else [g])
     return out
 
 

@@ -3019,6 +3019,106 @@ def gather(a, report):
                     a_bit = [p['accessed'] for p in out['pages'] if int(p['va'], 16) == B + 0x2000]
                     if a_bit != [False]: problems.append(f'the masked-off page: accessed {a_bit}, want [False]')
             record(f'{name}-{block}', problems)
+
+    # 32-bit compatibility mode (CPL 3 via GDT + IRETQ): inline gathers across forms, 32-bit address wraparound,
+    # 64-bit indices ignoring upper 32 bits, partial masks, and middle-element #PF partial state.
+    c32_gdt, c32_gdtr, c32_rsp = 0x3e5000, 0x3e5040, 0x3e8000
+    c32_gdt_bytes = b''.join(g.to_bytes(8, 'little') for g in (0, 0x00af9b000000ffff, 0x00cf93000000ffff, 0x00cffb000000ffff, 0x00cff3000000ffff))
+    c32_gdtr_bytes = (len(c32_gdt_bytes) - 1).to_bytes(2, 'little') + c32_gdt.to_bytes(8, 'little')
+    c32_tables = f'memory {c32_gdt:#x} {c32_gdt_bytes.hex()}\nmemory {c32_gdtr:#x} {c32_gdtr_bytes.hex()}\n'
+    def c32_enter(body32, pre64='', base=B):
+        pre = asm(
+            f'lgdt [{c32_gdtr:#x}]\nmov eax, 0x23\nmov ds, ax\nmov es, ax\n'
+            f'{pre64}'
+            f'push 0x23\nmov r10, {c32_rsp:#x}\npush r10\npush 2\npush 0x1b\nlea r10, [rip + 1f]\npush r10\n'
+            f'mov rdi, {base:#x}\niretq\n1:'
+        )
+        b32, lab32 = asm('.code32\n' + body32, labels=True)
+        return pre + b32, {k: len(pre) + v for k, v in lab32.items()}
+
+    c32_forms = [
+        ('dd256', 'vpgatherdd', 4, 4, 1, 'edi + {x}*4 + 0x10', [0x80 * j - 0x200 for j in range(8)], 'sparse', 4, B, lambda ix: (B + ix * 4 + 0x10) & 0xffff_ffff),
+        ('qd256', 'vpgatherqd', 4, 8, 1, 'edi + {x}*2', [0x80 * j for j in range(4)], 'all', 2, B, lambda ix: (B + (ix & 0xffff_ffff) * 2) & 0xffff_ffff),
+        ('dq256', 'vpgatherdq', 8, 4, 1, 'edi + {x}*4 - 0x20', [-0x100 + 0x40 * j for j in range(4)], 'msb', 4, B, lambda ix: (B + ix * 4 - 0x20) & 0xffff_ffff),
+        ('qq256', 'vpgatherqq', 8, 8, 1, 'edi + {x}*8 + 0x40', [0x60 * j for j in range(4)], 'random', 8, B, lambda ix: (B + (ix & 0xffff_ffff) * 8 + 0x40) & 0xffff_ffff),
+        ('dps128', 'vgatherdps', 4, 4, 0, '{x}*4 + 0x405100', [0x80 * j for j in range(4)], 'all', 4, B, lambda ix: (0x405100 + ix * 4) & 0xffff_ffff),
+        ('dpd256', 'vgatherdpd', 8, 4, 1, 'edi + {x}*4', [0x40 * j for j in range(4)], 'sparse', 4, B, lambda ix: (B + ix * 4) & 0xffff_ffff),
+        ('wrap32', 'vpgatherdd', 4, 4, 1, 'edi + {x}*4', [0x100 + 0x40 * j for j in range(8)], 'all', 4, 0xffff_ff00, lambda ix: (0xffff_ff00 + ix * 4) & 0xffff_ffff),
+        ('qq_hi32', 'vpgatherqq', 8, 8, 1, '{x}*1', [0x405000 + 0x40 * j for j in range(4)], 'all', 1, B, lambda ix: ix & 0xffff_ffff),
+    ]
+    c32_offs_wrap = [((D + 0x5100 + 0x40 * j - 0xffff_ff00) & 0xffff_ffff) for j in range(8)]
+    c32_tdata = bytearray()
+    c32_body = ''
+    for i, (nm, mn, ew, iw, L, addr_fmt, offs, kind, s, bval, _) in enumerate(c32_forms):
+        cur_offs = c32_offs_wrap if nm == 'wrap32' else offs
+        d, x, m = inputs(ew, iw, L, cur_offs, s, kind)
+        if nm == 'wrap32':
+            # Base 0xffff_ff00 (high bits non-zero too on entry) + positive unsigned 32-bit scaled offset wraps into D..D+0xa000!
+            pass
+        if nm == 'qq_hi32':
+            # Corrupt upper 32 bits of 64-bit indices and upper 32 bits of RDI: 32-bit compat gather must ignore bits 63:32!
+            xm = bytearray(x)
+            for j in range(4):
+                xm[8 * j + 4:8 * j + 8] = (0xdead_0000 + j).to_bytes(4, 'little')
+            x = bytes(xm)
+        # Store each generated input tuple back in c32_forms by replacing via list:
+        c32_forms[i] = (nm, mn, ew, iw, L, addr_fmt, d, x, m, s, bval, c32_forms[i][10])
+        c32_tdata.extend(d + x + m)
+        n, dw, xw = widths(ew, iw, L)
+        rd, ri, rm = 0, 1, 2
+        gstr = f'{mn} {dw}{rd}, [{addr_fmt.format(x=f"{xw}{ri}")}], {dw}{rm}'
+        c32_body += (f'vmovdqu ymm{rd}, [{T + 96 * i:#x}]\nvmovdqu ymm{ri}, [{T + 96 * i + 32:#x}]\nvmovdqu ymm{rm}, [{T + 96 * i + 64:#x}]\n'
+                     + f'mov edi, {bval:#x}\n'
+                     + gstr + f'\nvmovdqu [{R + 64 * i:#x}], ymm{rd}\nvmovdqu [{R + 64 * i + 32:#x}], ymm{rm}\n')
+    c32_body += 'nop'
+    c32_code, _ = c32_enter(c32_body, pre64=f'mov rdi, 0x12345678{B:08x}\n')
+    for mode, block in RUNS:
+        text = (f'rip {CODE:#x}\nrflags 0x2\n{gprs({})}\ncode {c32_code.hex()}\ncpl 0\nsse 1\nxcr0 7\n'
+                f'memory {D:#x} {pattern.hex()}\nmemory {T:#x} {bytes(c32_tdata).hex()}\n'
+                f'memory {R:#x} {bytes(64 * len(c32_forms)).hex()}\nregion 0x3e0000 0x10000\n{c32_tables}')
+        tag = f'compat32-forms-{block}'
+        _, out, err = drive(text, tag, block, mode)
+        problems = [f'driver: {err}'] if not out else ([] if out['stop'] == 'reached' else [f"stop {out['stop']} {out.get('reason')} fault {out.get('fault')} rip {out.get('rip')}"])
+        if out and not problems:
+            for i, (nm, mn, ew, iw, L, _, d, x, m, _, _, addr_fn) in enumerate(c32_forms):
+                wd, wm, e = gather_model(ew, iw, L, d, m, x, addr_fn, reader())
+                got = mem(out, R + 64 * i, 64)
+                if e or got != wd + wm:
+                    problems.append(f"compat32 {nm}: dest {got[:32][::-1].hex()} mask {got[32:][::-1].hex()}, want {wd[::-1].hex()} {wm[::-1].hex()}")
+            decodes = out['stats']['decodes'].get(f'{0x7a:#x}', 0)
+            if mode == 'cut' and block is None and decodes == 0:
+                problems.append('cut: no gather decoded')
+            if mode == 'inline' and (decodes, out['stats']['steps']) != (0, 0):
+                problems.append(f"inline: {decodes} gathers decoded, {out['stats']['steps']} steps (want 0, 0)")
+        record(tag, problems[:6], {'cases': len(c32_forms)})
+
+    # 32-bit compatibility mode middle-element #PF: verifies partial progress + fault delivery at compat32 RIP.
+    f_offs = [0x100 + 0x48 * j for j in range(8)]
+    f_offs[3] = -0x800
+    fd_in, fx_in, fm_in = inputs(4, 4, 1, f_offs, 4, 'all')
+    fwd, fwm, fe = gather_model(4, 4, 1, fd_in, fm_in, fx_in, lambda ix: B + ix * 4, reader(unmapped={FP}, cpl=3))
+    f_code, f_lab = c32_enter(
+        f'vmovdqu ymm0, [{T:#x}]\nvmovdqu ymm1, [{T + 32:#x}]\nvmovdqu ymm2, [{T + 64:#x}]\n'
+        f'g: vpgatherdd ymm0, [edi + ymm1*4], ymm2\nnop'
+    )
+    for mode, block in RUNS:
+        text = (f'rip {CODE:#x}\nrflags 0x2\n{gprs({})}\ncode {f_code.hex()}\ncpl 0\nsse 1\nxcr0 7\n'
+                f'memory {D:#x} {pattern.hex()}\nmemory {T:#x} {(fd_in + fx_in + fm_in).hex()}\n'
+                f'unmap {FP:#x}\nregion 0x3e0000 0x10000\n{c32_tables}')
+        tag = f'compat32-pf-{block}'
+        _, out, err = drive(text, tag, block, mode)
+        problems = [f'driver: {err}'] if not out else []
+        if out:
+            flt = [int(v, 0) for v in out['fault']]
+            wf = [fe[0], fe[1], fe[2], CODE + f_lab['g']]
+            if out['stop'] != 'guest_fault' or flt != wf:
+                problems.append(f"stop {out['stop']} fault {[hex(v) for v in flt]}, want {[hex(v) for v in wf]}")
+            if mode == 'inline' and out['stats']['steps'] < 1:
+                problems.append('inline: fault was not stepped')
+            if (ymm(out, 0), ymm(out, 2)) != (fwd, fwm):
+                problems.append(f'dest {ymm(out, 0)[::-1].hex()} mask {ymm(out, 2)[::-1].hex()}, want {fwd[::-1].hex()} {fwm[::-1].hex()}')
+        record(tag, problems)
+
     report['gather'] = {'runs': runs, 'failures': failures}
     return failures
 
