@@ -71,6 +71,7 @@ pub const HV_STATUS_INVALID_PARAMETER: u64 = 5;
 pub const HV_FLUSH_ALL_PROCESSORS: u64 = 1 << 0;
 pub const HV_FLUSH_ALL_VIRTUAL_ADDRESS_SPACES: u64 = 1 << 1;
 pub const HV_FLUSH_NON_GLOBAL_MAPPINGS_ONLY: u64 = 1 << 2;
+pub const HV_FLUSH_USE_EXTENDED_RANGE_FORMAT: u64 = 1 << 3;
 
 /// Hyper-V 100 ns partition reference count from a 1 GHz guest TSC value (`HV_TSC_SCALE`).
 pub const fn hv_ref_time(tsc: u64) -> u64 {

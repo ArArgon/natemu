@@ -1237,16 +1237,129 @@ def page_record_case(n, variant, mutate):
     return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters)]
 
 
+def nonpcid_roots(n, variant, mutate):
+    """Non-PCID (`CR4.PCIDE == 0`) validated slot retention: `P <-> Q` restores slots and keeps same-CR3 reloads,
+    catches away remaps, tolerates away A/D sets, rejects away A/D clears, latches active mixed edits on ABA,
+    clears leaves on INVLPG, drops on PAT changes, and keeps Windows-style recursive PML4 self-map non-global
+    upper-half walks isolated without resetting slots."""
+    ROUNDS = 8
+    SELF_IDX = 493
+    SELF_D_PTE = (0xffff << 48) | (SELF_IDX << 39) | (((D >> 9) & 0x7_ffff_ffff) & ~7)
+    mem, bodies, checks = [], [], []
+    read64 = lambda addr: mov('rdx', addr) + '    mov rax, [rdx]\n'
+    read32_off = lambda addr, off: mov('rdx', addr + off) + '    mov eax, [rdx]\n'
+    for v in range(n):
+        m, p4, q4, p1, q1, _ = roots(v)
+        mem += m
+        c = Checks(v, mutate)
+        l = U.lab('np')
+        # Set up recursive PML4[493] -> self (supervisor, RW, A=1, U=0, G=0) in both P and Q, and clear D on R (p1[3]).
+        setup = (
+            pte(p4, SELF_IDX, p4 | 0x23)
+            + pte(q4, SELF_IDX, q4 | 0x23)
+            + mov('rdx', p1 + 3 * 8)
+            + '    and qword [rdx], ~0x40\n'
+            + cr4_or(PGE)
+            + set_cr3(p4)
+            + read(D)
+            + call_v(V)
+            + read(R)
+        )
+        base_checks = c.count
+        loop_body = (
+            set_cr3(q4)
+            + c.value(read(D), [VAL(v, FBD)], 'Q retains D')
+            + c.value(call_v(V) + '    mov eax, eax\n', [VAL(v, FBC)], 'Q retains V')
+            + c.value(read64(SELF_D_PTE), [FR(v, FBD) | LEAF], 'self-map reads Q leaf under Q')
+            + set_cr3(p4)
+            + c.value(read(D), [VAL(v, FAD)], 'P restored D')
+            + c.value(call_v(V) + '    mov eax, eax\n', [VAL(v, FAC)], 'P restored V')
+            + c.value(read64(SELF_D_PTE), [FR(v, FAD) | LEAF], 'self-map reads P leaf under P (never stale)')
+            + set_cr3(p4)
+            + c.value(read(D), [VAL(v, FAD)], 'same-CR3 P reload kept D')
+        )
+        c.count += (c.count - base_checks) * (ROUNDS - 1)
+        tail = (
+            # Away remap: Q edits P's PTE -> reload P sees FA2D, then restore FAD.
+            set_cr3(q4)
+            + pte(p1, 2, FR(v, FA2D) | LEAF)
+            + set_cr3(p4)
+            + c.value(read(D), [VAL(v, FA2D)], 'away remap seen after CR3 reload')
+            + set_cr3(q4)
+            + pte(p1, 2, FR(v, FAD) | LEAF)
+            + set_cr3(p4)
+            + c.value(read(D), [VAL(v, FAD)], 'away restore seen after CR3 reload')
+            # Away A/D clear: Q clears A/D on P's PTE -> reload P re-walks and sets A.
+            + set_cr3(q4)
+            + mov('rdx', p1 + 2 * 8)
+            + '    and qword [rdx], ~0x60\n'
+            + set_cr3(p4)
+            + c.value(read(D), [VAL(v, FAD)], 'away A/D clear still reads D')
+            + c.value(read64(p1 + 2 * 8) + '    and eax, 0x20\n', [0x20], 'away A/D clear forced re-walk setting A')
+            + pte(p1, 2, FR(v, FAD) | LEAF)
+            + mov('rax', D) + '    invlpg [rax]\n'
+            # Away A/D set: R had D=0 on warm; Q sets D=1 -> P restores without miss.
+            + set_cr3(q4)
+            + mov('rdx', p1 + 3 * 8)
+            + '    or qword [rdx], 0x40\n'
+            + set_cr3(p4)
+            + c.value(read(R), [VAL(v, FRO)], 'away A/D set preserves slot and reads R')
+            # Active edit without INVLPG + ABA (mixed): warm D->FAC (data read at +0x101), edit D->FA2C,
+            # call D+0x100 (fetch sees FA2C -> latches MIXED), ABA back to FAC, reload P -> must call FAC, not stale FA2C.
+            + pte(p1, 2, FR(v, FAC) | LEAF)
+            + mov('rax', D) + '    invlpg [rax]\n'
+            + read32_off(D, 0x101)
+            + pte(p1, 2, FR(v, FA2C) | LEAF)
+            + c.value(call_v(D) + '    mov eax, eax\n', [VAL(v, FA2C)], 'active edit seen on uncached fetch')
+            + pte(p1, 2, FR(v, FAC) | LEAF)
+            + set_cr3(p4)
+            + c.value(call_v(D) + '    mov eax, eax\n', [VAL(v, FAC)], 'mixed ABA drops stale page_record/CTLB on reload')
+            # Active edit WITH INVLPG: edit D->FA2D + INVLPG -> next Q->P restore keeps FA2D.
+            + pte(p1, 2, FR(v, FA2D) | LEAF)
+            + mov('rax', D) + '    invlpg [rax]\n'
+            + read(D)
+            + set_cr3(q4)
+            + set_cr3(p4)
+            + c.value(read(D), [VAL(v, FA2D)], 'INVLPG clears active edit so next switch sees FA2D')
+            + pte(p1, 2, FR(v, FAD) | LEAF)
+            + mov('rax', D) + '    invlpg [rax]\n'
+            # String read on unassigned non-RAM (`install_ones`): slot becomes unretainable so away remap to RAM is seen.
+            + pte(p1, 2, 0x9000_0000 | LEAF)
+            + mov('rax', D) + '    invlpg [rax]\n'
+            + '    cld\n' + mov('rsi', D + 0x100) + '    lodsd\n'
+            + set_cr3(q4)
+            + pte(p1, 2, FR(v, FAD) | LEAF)
+            + set_cr3(p4)
+            + c.value(read(D), [VAL(v, FAD)], 'install_ones marks slot unretainable so away remap to RAM is seen')
+            # WRMSR IA32_PAT: toggle PAT4 WB<->WT -> current slot unretainable across CR3 reload.
+            + '    mov ecx, 0x277\n    rdmsr\n    xor edx, 2\n    wrmsr\n'
+            + set_cr3(p4)
+            + c.value(read(D), [VAL(v, FAD)], 'PAT change allows clean reload')
+            + '    mov ecx, 0x277\n    rdmsr\n    xor edx, 2\n    wrmsr\n'
+        )
+        text = setup + f'    mov r12d, {ROUNDS}\n{l}:\n' + loop_body + f'    dec r12d\n    jnz {l}\n' + tail
+        checks.append(c)
+        bodies.append(program(v, p4, text))
+    counters = [
+        ('k1', 'pcid.switch.restored', '>=', ROUNDS * n),
+        ('k1', 'pcid.switch.kept', '>=', ROUNDS * n),
+        ('k1', 'pcid.switch.reset', '==', 0),
+        ('k1', 'pcid.root_cache.kept', '>=', 2 * ROUNDS * n),
+        ('k1', 'pcid.root_cache.unretainable', '>=', 2 * n),
+    ]
+    return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters)]
+
+
 CASES = {'pcid-arch': ('base', 'user', 'interp-pg', 'interp-cr3', 'interp-nolma'), 'pcid-flush': ('base', 'user'),
          'pcid-invpcid': ('base',), 'pcid-pcide': ('base',), 'pcid-controls': ('base',),
          'pcid-recycle': ('base', 'pool'), 'pcid-root-swap': ('base',), 'pcid-global': ('high', 'low', 'pf'),
          'pcid-nonglobal-kept': ('base', 'reset'), 'pcid-smc': ('base', 'peer', 'kept', 'user-upper'),
          'pcid-smp': ('shared', 'swap'), 'pcid-compat': ('base',), 'pcid-kill': ('base', 'global', 'global-capacity', 'arena'),
-         'pcid-capacity': ('cross',), 'pcid-page-record': ('base',)}
+         'pcid-capacity': ('cross',), 'pcid-page-record': ('base',), 'pcid-nonpcid-roots': ('base',)}
 BUILD = {'pcid-arch': arch, 'pcid-flush': flush, 'pcid-invpcid': invpcid_case, 'pcid-pcide': pcide, 'pcid-controls': controls,
          'pcid-recycle': recycle, 'pcid-root-swap': root_swap, 'pcid-global': global_pages, 'pcid-nonglobal-kept': nonglobal_kept,
          'pcid-smc': smc, 'pcid-smp': smp_case, 'pcid-compat': compat, 'pcid-kill': kill, 'pcid-capacity': capacity,
-         'pcid-page-record': page_record_case}
+         'pcid-page-record': page_record_case, 'pcid-nonpcid-roots': nonpcid_roots}
 
 
 def run_one(a, case, n, block, r):

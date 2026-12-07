@@ -1026,6 +1026,7 @@ def hv_time_program():
     hc_spin, hc_flush_space, hc_flush_list = res + 0xd8, res + 0xe0, res + 0xe8
     hc_ipi1, hc_ipi2, stimer_hits = res + 0xf0, res + 0xf8, res + 0x108
     v50_assist, v50_hits, v40_hits = res + 0x110, res + 0x118, res + 0x120
+    hc_flush_scoped_space, hc_flush_scoped_list, hc_flush_ext_list = res + 0x128, res + 0x130, res + 0x138
 
     def rdmsr(idx): return f'mov ecx, {idx:#x}\nrdmsr\nshl rdx, 32\nor rax, rdx'
     def wrmsr(idx, val): return f'mov ecx, {idx:#x}\nmov rax, {val:#x}\nmov rdx, rax\nshr rdx, 32\nwrmsr'
@@ -1136,6 +1137,29 @@ def hv_time_program():
     mov rax, {hc:#x}
     call rax
     mov [{hc_flush_list:#x}], rax
+    mov rax, cr3
+    mov [{flush_in:#x}], rax
+    mov qword [{flush_in + 8:#x}], 4
+    mov qword [{flush_in + 16:#x}], 3
+    mov qword [{flush_in + 24:#x}], {res:#x}
+    mov qword [{flush_in + 32:#x}], {tsc_page:#x}
+    mov qword [{flush_in + 40:#x}], {idt:#x}
+    mov rcx, 0x0002
+    mov rdx, {flush_in:#x}
+    mov rax, {hc:#x}
+    call rax
+    mov [{hc_flush_scoped_space:#x}], rax
+    mov rcx, {((3 << 32) | 0x0003):#x}
+    mov rdx, {flush_in:#x}
+    mov rax, {hc:#x}
+    call rax
+    mov [{hc_flush_scoped_list:#x}], rax
+    mov qword [{flush_in + 8:#x}], 12
+    mov rcx, {((2 << 32) | 0x0003):#x}
+    mov rdx, {flush_in:#x}
+    mov rax, {hc:#x}
+    call rax
+    mov [{hc_flush_ext_list:#x}], rax
 .wait_c1_ready:
     pause
     cmp qword [{flag:#x}], 2
@@ -1279,6 +1303,9 @@ c1_done:
             ('HvCallNotifyLongSpinWait', hc_spin, 0),
             ('HvCallFlushVirtualAddressSpace', hc_flush_space, 0),
             ('HvCallFlushVirtualAddressList', hc_flush_list, 1 << 32),
+            ('HvCallFlushVirtualAddressSpace scoped', hc_flush_scoped_space, 0),
+            ('HvCallFlushVirtualAddressList scoped multi', hc_flush_scoped_list, 3 << 32),
+            ('HvCallFlushVirtualAddressList extended', hc_flush_ext_list, 2 << 32),
             ('HvCallSendIpi 0x50', hc_ipi1, 0),
             ('HvCallSendIpi 0x40', hc_ipi2, 0),
             ('STIMER0 direct mode hits', stimer_hits, 1),

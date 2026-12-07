@@ -2067,6 +2067,8 @@ struct K1Pcid {
     switch: Members<&'static str, u64>,
     /// PCID stage 3: the code TLB's saves and restores (`cache::pcid_code`).
     code: Members<&'static str, u64>,
+    /// Non-PCID (`CR4.PCIDE == 0`) slot validation outcomes (`cache::root_cache_stat`).
+    root_cache: Members<&'static str, u64>,
     /// PCID check mode (`debug.pcid.check`): loads checked and entries compared (`Control::pcid_checks`).
     check: [u64; 2],
 }
@@ -2076,6 +2078,7 @@ impl K1Pcid {
         slots: u64,
         switch: &[u64; cache::pcid_switch::COUNT],
         code: &[u64; cache::pcid_code::COUNT],
+        root_cache: &[u64; cache::root_cache_stat::COUNT],
         check: [u64; 2],
     ) -> Self {
         use cache::pcid::*;
@@ -2091,6 +2094,10 @@ impl K1Pcid {
             slots,
             switch: cache::pcid_switch::NAMES.into_iter().zip(switch.iter().copied()).collect(),
             code: cache::pcid_code::NAMES.into_iter().zip(code.iter().copied()).collect(),
+            root_cache: cache::root_cache_stat::NAMES
+                .into_iter()
+                .zip(root_cache.iter().copied())
+                .collect(),
             check,
         }
     }
@@ -2314,7 +2321,14 @@ impl K1 {
                 disagree: c.page_disagree,
                 split_2m: c.page_split_2m,
             },
-            pcid: K1Pcid::new(&c.pcid, c.pcid_slots, &c.pcid_switch, &c.pcid_code, c.pcid_checks),
+            pcid: K1Pcid::new(
+                &c.pcid,
+                c.pcid_slots,
+                &c.pcid_switch,
+                &c.pcid_code,
+                &c.root_cache_stats,
+                c.pcid_checks,
+            ),
             fast_miss: K1FastMiss {
                 taken: c.fast_taken,
                 declined: cache::fast_decline::NAMES

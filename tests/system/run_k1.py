@@ -1556,7 +1556,7 @@ def chunk_bodies(k, i, n):
                          + inv(B) + c('ip1', B)
                          + f'    mov qword [{P.sys_leaf(i, 0, B):#x}], {(pg["FB"] & ~0xfff) | P.LEAF:#x}\n'
                          + '    mov r9, r14\n    mov r10, r15\n    jmp .end\n' + TO_R13 + '.end:\n'),
-        'guard-fast': (c3('gf0', d + GS) + save('r8') + cr3('ta') + c3('gf1', d + GS) + save('r9')
+        'guard-fast': (c3('gf0', d + GS) + save('r8') + cr3('ta') + inv(d) + c3('gf1', d + GS) + save('r9')
                        + c3('gf2', d + GS) + save('r10') + cr3('tb') + c3('gf3', d + GS) + save('r14')
                        + cr3('ta') + f'    mov byte [{d + F1 + PY + 1:#x}], 0x15\n'
                        + c3('gf4', d + GS) + save('r15') + f'    mov byte [{d + F1 + PY + 1:#x}], 0x11\n'),
@@ -1564,7 +1564,7 @@ def chunk_bodies(k, i, n):
         'guard-fast-nx': ('    mov ecx, 0xc0000080\n    rdmsr\n    bts eax, 11\n    wrmsr\n'
                           + c3('gn0', d + GS) + put(d + F1, P.LEAF | XD) + inv(d) + c3('gn1', d + GS)),
         'guard-fast-pic': (c3('gp0', RV1) + c3('gp1', RVT) + '    mov r8, rax\n    mov r9, rbx\n'
-                           + cr3('ta') + c3('gp2', RVT) + '    mov r10, rax\n    mov rbp, rbx\n'
+                           + cr3('ta') + inv(RV3) + c3('gp2', RVT) + '    mov r10, rax\n    mov rbp, rbx\n'
                            + c3('gp3', RVT) + '    mov r14, rax\n    mov r15, rbx\n'),
         'low-cr3': (adv_idt(d) + c3('lc_pre', d + GS3)
                     + f'    mov ecx, 8\n.wu:\n    mov rax, {{ta:#x}}\n    mov cr3, rax\n    dec ecx\n    jnz .wu\n'

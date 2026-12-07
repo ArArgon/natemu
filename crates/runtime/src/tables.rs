@@ -235,6 +235,7 @@ pub fn install_returning(
         Err(Error::Capacity) if space.current_full() => {
             let slot = space.empty_current_for_capacity();
             crate::cache::writers_dropped(1 << slot);
+            crate::execution::root_cache::mark_unretainable(slot);
             crate::cache::control().pcid_switch[natemu_abi::execution::cache::pcid_switch::CAPACITY] += 1;
             space.map_returning(va & !4095, ipa, writable, global).map(|(_, new)| (0, new))
         }
@@ -249,6 +250,7 @@ fn retry_capacity(space: &mut Space<Tlb>, mut install: impl FnMut(&mut Space<Tlb
         Err(Error::Capacity) if space.current_full() => {
             let slot = space.empty_current_for_capacity();
             crate::cache::writers_dropped(1 << slot);
+            crate::execution::root_cache::mark_unretainable(slot);
             crate::cache::control().pcid_switch[natemu_abi::execution::cache::pcid_switch::CAPACITY] += 1;
             install(space)
         }
@@ -335,6 +337,10 @@ pub fn code_save(slot: usize) -> Option<(*mut u64, usize)> {
 /// The slot the roots hold.
 pub fn current_slot() -> usize {
     space(false).current_slot()
+}
+/// Finds a retained slot holding `key` without mutating any slot state.
+pub fn find_slot(pcid: u64) -> Option<usize> {
+    space(false).find_slot(pcid)
 }
 /// Drops slot `slot` if it is not current ([`Space::drop_slot`]).
 pub fn drop_slot(slot: usize) -> bool {

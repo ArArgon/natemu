@@ -344,7 +344,7 @@ def splitlock(a, report):
 # ---- refused forms and the sweep ----------------------------------------------------------------------------------------
 REFUSED_FORMS = {   # forms natemu does not run yet (correctness-nostop.md, "Left as #UD"), as bytes
     'shld16-imm17': '660fa4c811',
-    'cmpxchg8b-66': '660fc70f', 'fbld': 'df27', 'fbstp': 'df37', 'x87-alias-dc-d0': 'dcd0', 'sal6': 'd1f0', 'test1': 'f7c800000000',
+    'cmpxchg8b-66': '660fc70f', 'fbld': 'df27', 'fbstp': 'df37', 'x87-alias-dc-d0': 'dcd0', 'test1': 'f7c800000000',
     'repne-movs': 'f2a4', 'rep-inc': 'f3ffc0', '66-f3-cvttss2si': '66f30f2cc1'}
 
 

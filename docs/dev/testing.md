@@ -95,19 +95,19 @@ message or the merge description) and the tier that did run.
 
 ## How much to run
 
-Iterate quickly and run heavy tests rarely, without giving up the gate:
+Build and prove prototypes fast; enforce quality and performance guarantees once, pooled at checkpoints:
 
-- **While iterating:** run the family or the cases the change concerns (`tools/natemu-test run tests/fp -k ...`), plus
-  the cases the change adds or alters.
-- **At the end of each task, and at once after a change to something every block or exit passes through** (code
-  identity, dispatcher and lookup tables, resident entry and exit, register save, admission, the FEX fork's output):
-  `tools/natemu-test run`, which adds every family's smoke cases and the affected families. A narrow run cannot see
-  how far such a change reaches.
-- **Heavy runs, once per change set, in the queue:** `--gate`, multi-vCPU stress, campaign boots and benchmarks run
+- **While prototyping or iterating:** run only what you need to check that the change reaches its goal and doesn't
+  break the path you are touching (for example a target workload or a narrow `tools/natemu-test run tests/fp -k ...`).
+  Do not pay for broad test suites or per-fix benchmarks before the change set achieves its goal.
+- **At a checkpoint** (when a pooled change set is ready to keep, review or merge): run `tools/natemu-test run` (or
+  `--gate` where [When the gate is needed](#when-the-gate-is-needed) requires it — including changes on shared paths
+  such as code identity, dispatcher and lookup tables, resident entry and exit, register save, admission, or the FEX
+  fork's output), plus any benchmarks that decide or update numbers, once for the whole change set.
+- **Heavy runs, once per checkpoint, in the queue:** `--gate`, multi-vCPU stress, campaign boots and benchmarks run
   when a change set's fixes are all in, not between fixes. Where the gate is needed (above), it passes at that exact
   commit unless the user explicitly bypasses it.
-- **Benchmarks where they decide something,** and at the milestones a plan names.
-- **A failure in a heavy run** sends the work back to quick iteration, with the failing case added to the narrow set.
+- **A failure at a checkpoint** sends the work back to quick iteration, with the failing case added to the narrow set.
 - **Report which tier ran.** A narrow or affected pass never stands in for the gate.
 
 ## Machines and resources

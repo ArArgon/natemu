@@ -736,6 +736,20 @@ impl<M: Maintenance> Space<M> {
     pub fn current_label(&self) -> u64 {
         self.record(self.current_slot(), SLOT_PCID)
     }
+    /// Finds a retained slot holding `pcid` whose saved tables were not discarded and that a CR3 load can reuse
+    /// (`keep = true`), without modifying any slot state.
+    pub fn find_slot(&self, pcid: u64) -> Option<usize> {
+        if self.get(STATE_OFFSET, NOT_ALL_GLOBAL) != 0 || !self.upper || self.slots() <= 1 {
+            return None;
+        }
+        let current = self.current_slot();
+        if self.record(current, SLOT_PCID) == pcid + 1 {
+            return Some(current);
+        }
+        (0..self.slots()).find(|&s| {
+            s != current && self.record(s, SLOT_PCID) == pcid + 1 && self.record(s, SLOT_NSAVED) != u64::MAX
+        })
+    }
     /// The resident's start-up (and every INIT's, through [`Space::reset`]'s caller): `k` slots (clamped to
     /// 1..=[`SLOTS_MAX`]; 1 is the layout before PCID), none holding a PCID, slot 0 current, everything reset.
     /// A pool too small for K sub-pools of 64 pages each gets one.

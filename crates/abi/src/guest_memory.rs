@@ -221,6 +221,65 @@ impl<C: CodePages> Observer for CodeWrites<C> {
     }
 }
 
+/// Wraps an [`Observer`] to record each level's `(entry_gpa, value)` read during a `paging::walk`,
+/// folding in any A/D update whose CAS succeeds (`wrote`) and resetting cleanly if `retrying` restarts on
+/// a lost CAS (`read` after an uncommitted `write`).
+pub struct WalkRecorder<O> {
+    pub inner: O,
+    pub steps: [(u64, u64); 4],
+    pub len: u8,
+    pending_write: Option<(u64, u64)>,
+}
+
+impl<O> WalkRecorder<O> {
+    pub const fn new(inner: O) -> Self {
+        Self {
+            inner,
+            steps: [(0, 0); 4],
+            len: 0,
+            pending_write: None,
+        }
+    }
+
+    pub fn slice(&self) -> &[(u64, u64)] {
+        &self.steps[..self.len as usize]
+    }
+}
+
+impl<O: Observer> Observer for WalkRecorder<O> {
+    fn before_read(&mut self, gpa: u64) {
+        self.inner.before_read(gpa);
+    }
+    fn read(&mut self, gpa: u64, value: u64) -> bool {
+        if self.pending_write.is_some() {
+            // A previous A/D CAS lost (`Update::Changed`) and `paging::walk` restarted from level 4.
+            self.len = 0;
+            self.pending_write = None;
+        }
+        if (self.len as usize) < 4 {
+            self.steps[self.len as usize] = (gpa, value);
+            self.len += 1;
+        }
+        self.inner.read(gpa, value)
+    }
+    fn write(&mut self, gpa: u64, old: u64, new: u64) -> bool {
+        let ok = self.inner.write(gpa, old, new);
+        if ok {
+            self.pending_write = Some((gpa, new));
+        }
+        ok
+    }
+    fn wrote(&mut self, gpa: u64) {
+        if let Some((wgpa, wnew)) = self.pending_write.take()
+            && self.len > 0
+            && self.steps[self.len as usize - 1].0 == wgpa
+        {
+            self.steps[self.len as usize - 1].1 = wnew;
+        }
+        self.inner.wrote(gpa);
+    }
+}
+
 /// Guest page tables in `ram` for the paging, PAE and legacy 32-bit walkers.
 /// A walker writes an entry only from the value it read (to set A/D), by
 /// compare-exchange. If another agent stored the same value meanwhile the
@@ -569,5 +628,32 @@ mod tests {
         assert_eq!(t.read(0x1000), Some(2));
         assert_eq!(t.read(0x8000), None);
         assert_eq!(t.observer.seen[..3], [0x1000, 0x1000, 0x8000]);
+    }
+
+    #[test]
+    fn walk_recorder_folds_ad_writes_and_resets_on_retry() {
+        let mut rec = WalkRecorder::new(());
+        // First walk attempt loses CAS at level 1 after recording 4 entries.
+        assert!(rec.read(0x1000, 0x2007));
+        assert!(rec.read(0x2000, 0x3007));
+        assert!(rec.read(0x3000, 0x4007));
+        assert!(rec.read(0x4000, 0x10_0007));
+        assert!(rec.write(0x4000, 0x10_0007, 0x10_0027));
+        // Retry starts cleanly at level 4 without calling `wrote`.
+        assert!(rec.read(0x1000, 0x2027));
+        assert!(rec.read(0x2000, 0x3027));
+        assert!(rec.read(0x3000, 0x4027));
+        assert!(rec.read(0x4000, 0x10_0007));
+        assert!(rec.write(0x4000, 0x10_0007, 0x10_0067));
+        rec.wrote(0x4000);
+        assert_eq!(
+            rec.slice(),
+            &[
+                (0x1000, 0x2027),
+                (0x2000, 0x3027),
+                (0x3000, 0x4027),
+                (0x4000, 0x10_0067),
+            ]
+        );
     }
 }

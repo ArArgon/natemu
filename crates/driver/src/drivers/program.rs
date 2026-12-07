@@ -1225,7 +1225,7 @@ struct ProgramHook {
     /// `--kill-compiler`/`--stall-compiler`: once `.0` requests have reached the server, it gets signal `.1` before the next
     /// (SIGKILL: the server dies mid-run; SIGSTOP: it stays alive and never answers). The run must fail with the cause.
     signal_at: Option<(u64, i32)>,
-    /// The translation reply tamper and the device reply tamper (M3); each disarms once it returns true.
+    /// The translation reply tamper (kept armed across retries) and the device reply tamper (M3, one-shot).
     tamper: Option<Tamper>,
     tamper_device: Option<Tamper>,
     rewrite_mmio: Option<(u64, GuestRam)>,
@@ -1363,14 +1363,19 @@ impl execution::Hook for ProgramHook {
             }
             return;
         }
-        let tamper = match kind {
-            execution::ReplyKind::Translation => &mut self.tamper,
-            execution::ReplyKind::Device => &mut self.tamper_device,
+        match kind {
+            execution::ReplyKind::Translation => {
+                if self.tamper.is_some_and(|t| t(area, state)) {
+                    self.tampered = true;
+                }
+            }
+            execution::ReplyKind::Device => {
+                if self.tamper_device.is_some_and(|t| t(area, state)) {
+                    (self.tamper_device, self.tampered) = (None, true);
+                }
+            }
             execution::ReplyKind::Page | execution::ReplyKind::Port => return,
             execution::ReplyKind::Power => unreachable!(),
-        };
-        if tamper.is_some_and(|t| t(area, state)) {
-            (*tamper, self.tampered) = (None, true);
         }
     }
 }

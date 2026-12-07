@@ -39,6 +39,7 @@ pub mod pic;
 pub mod pool;
 pub mod power_on;
 pub mod resident;
+pub mod root_cache;
 pub mod sample;
 pub mod shadow;
 pub mod shared;

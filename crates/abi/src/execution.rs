@@ -1001,7 +1001,7 @@ pub mod cache {
             <= META_BYTES
     );
     pub const LOOKUP_VA: u64 = PRIVATE + 0x3800_0000;
-    pub const LOOKUP_BYTES: usize = (CTLB + CTLB_BYTES).next_multiple_of(BLOCK);
+    pub const LOOKUP_BYTES: usize = (ROOT_CACHE + crate::root_cache::BYTES).next_multiple_of(BLOCK);
     /// Frame-keyed plan 8.2: the code TLB, user-class fetch translations as an ITLB holds them, one 2 MiB block after the
     /// data tables, mapped EL0 read-only in the user space's level 2 beside the guest-state alias ([`ctlb_block`]): a guarded
     /// block's stub loads its slot ([`ctlb_slot`]) and compares it with the entry its page and frame make ([`ctlb_entry`]).
@@ -1009,6 +1009,7 @@ pub mod cache {
     /// ([`CTLB_LIST_ENTRIES`] u32; `Control::ctlb_listed` of them; past that the whole table is emptied).
     pub const CTLB: usize = DL1 + DL1_BYTES;
     pub const CTLB_BYTES: usize = BLOCK;
+    pub const ROOT_CACHE: usize = (CTLB + CTLB_BYTES).next_multiple_of(4096);
     pub const CTLB_ENTRIES: usize = 1 << 15;
     pub const CTLB_LIST: usize = CTLB + 8 * CTLB_ENTRIES;
     pub const CTLB_LIST_ENTRIES: usize = 16384;
@@ -1697,6 +1698,8 @@ pub mod cache {
     pub const HV_STAT_LAZY_EOIS: usize = 6;
     pub const HV_STAT_OTHER_HYPERCALLS: usize = 7;
     pub const HV_STATS_LEN: usize = 8;
+    pub const HV_TLB_MAX_RANGES: usize = 32;
+    pub const HV_TLB_POOL_SLOTS: usize = 4;
 
     #[repr(C, align(64))]
     pub struct HvTlb {
@@ -1704,10 +1707,16 @@ pub mod cache {
         pub ack_nonglobal: u64,
         pub req_global: u64,
         pub ack_global: u64,
+        /// 0 = free, 1 = sender writing, 2 = pending, 3 = peer copying pool, 4 = peer flushing.
         pub va_busy: u64,
-        pub va_n: u64,
-        pub va_ranges: [u64; 4],
+        /// Low bits: bit 0 = global, bit 1 = all_spaces, bit 2 = has_ranges; bits 8..16 = count; bits 16..24 = pool slot.
+        pub va_meta: u64,
+        /// Masked CR3 physical address (`addr_space & PA_MASK`).
+        pub va_addr_space: u64,
+        /// Inline single-range entry when `has_ranges && count == 1` (no shared pool slot needed).
+        pub va_range0: u64,
     }
+    const _: () = assert!(core::mem::size_of::<HvTlb>() == 64);
 
     #[repr(C, align(64))]
     pub struct HvVcpu {
@@ -1732,6 +1741,8 @@ pub mod cache {
         pub hypercall: u64,
         pub reference_tsc: u64,
         pub stats: [u64; HV_STATS_LEN],
+        pub tlb_pool_busy: [u64; HV_TLB_POOL_SLOTS],
+        pub tlb_pool: [[u64; HV_TLB_MAX_RANGES]; HV_TLB_POOL_SLOTS],
         pub vcpus: [HvVcpu; MAX_VCPUS],
     }
 
@@ -2369,6 +2380,25 @@ pub mod cache {
         pub l1_dirty_any: u64,
         pub l1_dirty: [[u64; L1_DIRTY_WORDS]; L1_TABLES],
         pub gtlb_dirty: [u64; GTLB_DIRTY_WORDS],
+        /// Monotonic counter incremented on MTRR writes so retained non-PCID slots detect stale MTRRs.
+        pub mtrr_gen: u64,
+        /// Non-PCID (`CR4.PCIDE == 0`) slot validation outcomes ([`root_cache_stat`]).
+        pub root_cache_stats: [u64; root_cache_stat::COUNT],
+    }
+    /// Non-PCID (`CR4.PCIDE == 0`) slot validation counters ([`Control::root_cache_stats`]).
+    pub mod root_cache_stat {
+        pub const KEPT: usize = 0;
+        pub const CONTROLS: usize = 1;
+        pub const UNRETAINABLE: usize = 2;
+        pub const MIXED: usize = 3;
+        pub const L4: usize = 4;
+        pub const L3: usize = 5;
+        pub const L2: usize = 6;
+        pub const L1: usize = 7;
+        pub const COUNT: usize = 8;
+        pub const NAMES: [&str; COUNT] = [
+            "kept", "controls", "unretainable", "mixed", "l4", "l3", "l2", "l1",
+        ];
     }
     /// [`Control::pcid_code`]'s counters (PCID stage 3, the code TLB per slot): saves at a switch, saves refused (the list
     /// had overflowed), restores, entries restored, restores refused (a tag moved: the slot's shadows went, a code-side
@@ -3516,6 +3546,8 @@ pub mod cache {
                 <= PC_HINTS_TABLE
             && PC_HINTS_TABLE + PC_HINTS_SETS * PC_HINTS_WAYS * 4 <= DL1
             && DL1 + DL1_BYTES <= CTLB
+            && CTLB + CTLB_BYTES <= ROOT_CACHE
+            && ROOT_CACHE + crate::root_cache::BYTES <= LOOKUP_BYTES
             && LOOKUP_BYTES <= 128 * MIB
     );
     // The dispatcher's form: its `and` takes the mask as a logical immediate.
@@ -4198,21 +4230,16 @@ pub fn trampoline_word(w: u32, from: u64, at: u64) -> u32 {
     let t = from.wrapping_add((i64::from((w << 6) as i32 >> 6) * 4) as u64);
     if t == at + 4 { 0xd503_201f } else { branch(t) }
 }
-/// Whether an AArch64 instruction word is a plain store with no base-register writeback (`STR`/`STUR`/`STP`/`STNP`
-/// for GPRs or SIMD&FP registers).
+/// Whether an AArch64 instruction word is a plain SIMD&FP store with no base-register writeback
+/// (`STR`/`STUR`/`STP`/`STNP` for `B`/`H`/`S`/`D`/`Q` registers).
 pub const fn is_plain_store(word: u32) -> bool {
-    let str_unsigned = (word & 0x3fc0_0000) == 0x3900_0000
-        || (word & 0x3fc0_0000) == 0x3d00_0000
+    let str_unsigned = (word & 0x3fc0_0000) == 0x3d00_0000
         || (word & 0xffc0_0000) == 0x3d80_0000;
-    let stur = (word & 0x3fe0_0c00) == 0x3800_0000
-        || (word & 0x3fe0_0c00) == 0x3c00_0000
+    let stur = (word & 0x3fe0_0c00) == 0x3c00_0000
         || (word & 0xffe0_0c00) == 0x3c80_0000;
-    let str_reg = (word & 0x3fe0_0c00) == 0x3820_0800
-        || (word & 0x3fe0_0c00) == 0x3c20_0800
+    let str_reg = (word & 0x3fe0_0c00) == 0x3c20_0800
         || (word & 0xffe0_0c00) == 0x3ca0_0800;
-    let stp_plain = (word & 0x7fc0_0000) == 0x2900_0000
-        || (word & 0x7fc0_0000) == 0x2800_0000
-        || ((word & 0x3fc0_0000) == 0x2d00_0000 && (word >> 30) != 3)
+    let stp_plain = ((word & 0x3fc0_0000) == 0x2d00_0000 && (word >> 30) != 3)
         || ((word & 0x3fc0_0000) == 0x2c00_0000 && (word >> 30) != 3);
     str_unsigned || stur || str_reg || stp_plain
 }
@@ -9152,8 +9179,9 @@ mod tests {
         assert!(is_plain_store(0x3ca5_6880)); // STR Q0, [X4, X5]
         assert!(is_plain_store(0xad00_0480)); // STP Q0, Q1, [X4]
         assert!(is_plain_store(0xac00_0480)); // STNP Q0, Q1, [X4]
-        assert!(is_plain_store(0xf900_0080)); // STR X0, [X4]
-        assert!(is_plain_store(0xa900_0480)); // STP X0, X1, [X4]
+        assert!(!is_plain_store(0xf900_0080)); // STR X0, [X4]
+        assert!(!is_plain_store(0xb900_0080)); // STR W0, [X4]
+        assert!(!is_plain_store(0xa900_0480)); // STP X0, X1, [X4]
         assert!(!is_plain_store(0x3dc0_0080)); // LDR Q0, [X4]
         assert!(!is_plain_store(0x3cdf_0080)); // LDUR Q0, [X4, #-16]
         assert!(!is_plain_store(0xad40_0480)); // LDP Q0, Q1, [X4]
@@ -9177,7 +9205,8 @@ mod tests {
         assert_eq!(core::mem::align_of::<cache::Block>(), 16);
         // (72 MiB: the lookup area lost the zero-store table, the block index and the private page generations in U1.)
         // (78 MiB: U2 piece L doubled the L1 item arena, to 8 MiB, and added the linear heads.)
-        assert_eq!(cache::LOOKUP_BYTES, 78 * 1024 * 1024);
+        // (82 MiB: added per-slot non-PCID `root_cache` validation records past `CTLB`.)
+        assert_eq!(cache::LOOKUP_BYTES, 82 * 1024 * 1024);
         let worst_block_rec = core::mem::size_of::<cache::Block>()
             + crate::execution::STAGING_BYTES
             + 4 * (cache::MAX_RELOCS as usize)

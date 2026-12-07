@@ -40,6 +40,7 @@ pub(crate) mod page_record;
 #[cfg(feature = "page-study")]
 pub(crate) mod page_study;
 mod ports;
+pub(crate) mod root_cache;
 mod rotate;
 mod segments;
 mod sse;
@@ -55,7 +56,7 @@ use natemu_abi::{
     code_object::{self as object, Header, Site},
     cpu, cpu_profile,
     execution::*,
-    guest_memory::{self, CodePages, CodeWrites},
+    guest_memory::{self, CodePages, CodeWrites, WalkRecorder},
     paging::{self, Access, Fault},
     shadow::{self, READ_ONLY},
     tiny,
@@ -3758,17 +3759,23 @@ fn link_point(h: &Header, p: &LinkPoint) -> bool {
 fn fetch_walk(s: &mut State, va: u64) -> Result<(u64, u32), [u64; 3]> {
     let control = controls(s);
     loop {
-        let mut tables = GuestTables::observed(guest_ram(), CodeWrites(FetchWrites(s)));
-        match paging::walk(
+        let mut tables = GuestTables::observed(guest_ram(), WalkRecorder::new(CodeWrites(FetchWrites(s))));
+        let walk = paging::walk(
             &mut tables,
             control,
             va,
             Access::Fetch,
             cache::control().speculation_barriers != 0,
-        ) {
+        );
+        let (steps, steps_len) = (tables.observer.steps, tables.observer.len as usize);
+        match walk {
             // M2: guest RAM of any memory type (code may run from UC memory, SDM Vol.3 14.3.3); M2 Part 2: or the firmware
             // image (docs/restructure/firmware-mode.md), asked out of line only for a page that is not RAM.
             Ok(t) if guest_ram().range(t.gpa & !4095, 4096).is_some() || rom_page(t.gpa & !4095) => {
+                let global = t.global && s.cpu.cr4 & CR4_PGE != 0;
+                if !global || control.cpl == 3 {
+                    root_cache::record_walk(s, &steps[..steps_len], va);
+                }
                 let flags = if t.global { cache::WALK_GLOBAL } else { 0 }
                     | if t.leaf_bytes > 4096 { cache::WALK_LARGE } else { 0 }
                     | if t.dirty { cache::LEAF_DIRTY } else { 0 };
@@ -4068,10 +4075,19 @@ fn flush_with_preclaim(s: &mut State, preclaim: u8) {
 /// global entries, SDM Vol.3 4.10.4.1; [`tables::switch`]: the non-global ones there go, listed). This vCPU's writable bits
 /// then stay as they were (a superset of its writable shadows; a peer's mark may ask it for a full reset it did not need)
 /// and its reset counter does not move (a peer waiting for its writable shadows to go waits for a full reset).
+#[inline(always)]
+fn slot_key(cr3: u64, cr4: u64) -> u64 {
+    if cr4 & CR4_PCIDE != 0 {
+        current_pcid(cr3, cr4)
+    } else {
+        (cr3 & paging::PA_MASK) | (1 << 62)
+    }
+}
+
 pub(super) fn tlb(s: &mut State, global: bool) {
     if !global {
-        let pcid = current_pcid(s.cpu.cr3, s.cpu.cr4);
-        return tlb_load(s, pcid, false);
+        let key = slot_key(s.cpu.cr3, s.cpu.cr4);
+        return tlb_load(s, key, false);
     }
     let p = crate::perf::enter(crate::perf::TLB);
     let t0 = ticks();
@@ -4105,7 +4121,11 @@ fn tlb_load(s: &mut State, pcid: u64, keep: bool) {
     // PCID stage 3: the outgoing slot's code TLB is saved before the load empties it (with CR4.PCIDE 0 no load keeps
     // a slot, so nothing would restore it).
     let outgoing = tables::current_slot();
-    if let Some((save, cap)) = tables::code_save(outgoing).filter(|_| s.cpu.cr4 & CR4_PCIDE != 0) {
+    if (keep || tables::current_label() != pcid + 1)
+        && let Some((save, cap)) = tables::code_save(outgoing).filter(|_| {
+            s.cpu.cr4 & CR4_PCIDE != 0 || (s.cpu.paging().is_some() && root_cache::is_retainable(outgoing))
+        })
+    {
         cache::ctlb_save(save, cap, code_tags(outgoing));
     }
     cache::tlb(false);
@@ -4129,6 +4149,14 @@ fn tlb_load(s: &mut State, pcid: u64, keep: bool) {
         }
         let dropped = switch.dropped();
         page_record::drop_slots(dropped);
+        root_cache::drop_slots(dropped);
+        if matches!(switch, shadow::Switch::Emptied { .. } | shadow::Switch::New { .. })
+            && s.cpu.cr4 & CR4_PCIDE == 0
+            && s.cpu.paging().is_some()
+            && tables::slots() > 1
+        {
+            root_cache::init_slot(tables::current_slot(), root_cache::slot_controls(s));
+        }
         let unsaved = match switch {
             shadow::Switch::Restored { dropped, slot } | shadow::Switch::New { dropped, slot, .. }
             | shadow::Switch::Emptied { dropped, slot } => dropped & !(1 << slot) != 0,
@@ -4168,15 +4196,22 @@ fn slots_dropped(dropped: u64, cause: usize) {
     if dropped != 0 {
         cache::writers_dropped(dropped);
         page_record::drop_slots(dropped);
+        root_cache::drop_slots(dropped);
         cache::control().pcid_switch[cause] += u64::from(dropped.count_ones());
     }
 }
-/// Drops inactive PCID slots and forgets cached PCID residency so cross-PCID Hyper-V TLB flushes reach all PCIDs.
-pub(super) fn drop_other_pcids(s: &State) {
+/// Drops all inactive shadow/code slots (both PCID and non-PCID) and forgets cached PCID residency.
+pub(super) fn drop_other_slots(s: &State) {
+    slots_dropped(tables::drop_others(), area::pcid_switch::DROP_INVPCID);
     if s.cpu.cr4 & CR4_PCIDE != 0 {
-        slots_dropped(tables::drop_others(), area::pcid_switch::DROP_INVPCID);
         pcid_forget(s, None);
     }
+}
+
+/// Drops a single inactive non-PCID slot matching `cr3_pa` (if present), leaving the current and other slots intact.
+pub(super) fn drop_nonpcid_root(cr3_pa: u64) {
+    let key = (cr3_pa & paging::PA_MASK) | (1 << 62);
+    slots_dropped(tables::drop_pcid(key), area::pcid_switch::DROP_INVPCID);
 }
 pub(super) fn ticks() -> u64 {
     let t: u64;
@@ -4212,7 +4247,15 @@ fn load_cr3(s: &mut State, v: u64, noflush: bool) {
     // next dispatch recomputes the context and selects its table; both variants stay in the pool). A process that
     // trips the check `STACK_TRAP_LIMIT` times costs only its own space, not the vCPU's later code, kernel included.
     s.cpu.stack_traps = 0;
-    tlb_load(s, p, noflush); // a load of the same value too
+    let key = slot_key(v, s.cpu.cr4);
+    let keep = if s.cpu.cr4 & CR4_PCIDE != 0 {
+        noflush
+    } else if s.cpu.paging().is_some() && tables::slots() > 1 {
+        tables::find_slot(key).is_some_and(|slot| root_cache::validate_slot(s, slot))
+    } else {
+        false
+    };
+    tlb_load(s, key, keep); // a load of the same value too
     let c = cache::control();
     if c.pcid_seen[w] & bit == 0 {
         c.pcid[DISTINCT] += 1;
@@ -4242,6 +4285,7 @@ pub(super) fn invlpg(s: &mut State, address: u64) {
         if tables::unmap_large(start).is_err() {
             halt(s, stop::SHADOW)
         }
+        root_cache::invalidate_va(s, address, true);
         slots_dropped(tables::drop_globals_elsewhere(address), area::pcid_switch::DROP_GLOBAL);
         cache::control().invlpgs += 1;
         crate::study::invalidated(address, true);
@@ -4261,6 +4305,7 @@ pub(super) fn page_faulted(s: &mut State, cr2: u64) {
     if tables::unmap(cr2).is_err() {
         halt(s, stop::SHADOW)
     }
+    root_cache::invalidate_va(s, cr2, false);
     slots_dropped(tables::drop_globals_elsewhere(cr2), area::pcid_switch::DROP_GLOBAL);
     let c = cache::control();
     c.page_faults += 1;
@@ -4275,7 +4320,11 @@ fn reset_shadows(s: &mut State) {
     crate::study::reset();
     pcid_forget(s, None); // (stage 2's reset-all reaches every slot)
     page_record::drop_slots(u64::MAX);
-    tables::reset(current_pcid(s.cpu.cr3, s.cpu.cr4)); // (the current slot's label is the current PCID after it)
+    tables::reset(slot_key(s.cpu.cr3, s.cpu.cr4)); // (the current slot's label is the current slot key after it)
+    root_cache::reset_all();
+    if s.cpu.cr4 & CR4_PCIDE == 0 && s.cpu.paging().is_some() && tables::slots() > 1 {
+        root_cache::init_slot(tables::current_slot(), root_cache::slot_controls(s));
+    }
     cache::writers_reset();
     cache::shadows_reset();
     s.shadow_generation += 1;
@@ -6161,7 +6210,7 @@ fn transaction(s: &mut State, i: System) -> Result<(), [u64; 3]> {
                     false
                 }
                 1 | 3 => {
-                    tlb_load(s, now, false);
+                    tlb_load(s, slot_key(c.cr3, c.cr4), false);
                     if kind == 3 {
                         slots_dropped(tables::drop_others(), area::pcid_switch::DROP_INVPCID);
                     }
@@ -6252,12 +6301,20 @@ fn transaction(s: &mut State, i: System) -> Result<(), [u64; 3]> {
                     cpu::MSR_APIC_BASE => lapic::set_base(s, v)?,
                     // UCODE_REV keeps the high half (the low is 0 by the mask); KERNEL_GS_BASE is SWAPGS's ([`syscalls`]);
                     // PAT and the MTRRs are recorded: the walker's memory types read them ([`cpu::memory_type`], M2).
+                    cpu::MSR_PAT => {
+                        msr_set(at, v);
+                        root_cache::mark_unretainable(tables::current_slot());
+                    }
                     _ => msr_set(at, v),
+                }
+                let mtrr = cpu::is_mtrr(index);
+                if mtrr {
+                    cache::control().mtrr_gen += 1;
                 }
                 // A change of EFER's paging bits flushes the TLBs (SCE gates only SYSCALL/SYSRET, checked as they run);
                 // an MTRR write invalidates TLBs including global entries (CPU 9; the SDM allows it, Vol.3 5.10.4.1). No
                 // translation or shadow depends on either: a PAT write needs no flush (Vol.3 14.12.4 leaves it to software).
-                (s.cpu.efer ^ c.efer) & (EFER_NXE | EFER_LME | EFER_LMA) != 0 || cpu::is_mtrr(index)
+                (s.cpu.efer ^ c.efer) & (EFER_NXE | EFER_LME | EFER_LMA) != 0 || mtrr
             }
         }
         // Descriptor tables, segment registers and far transfers ([`segments`]). The resident has no jump tables (an
@@ -6763,35 +6820,40 @@ fn translate(
     access: Access,
 ) -> Option<(u64, Class)> {
     let control = controls(s);
+    let mut tables = GuestTables::observed(
+        guest_ram(),
+        WalkRecorder::new(CodeWrites(DataWrites {
+            s: &mut *s,
+            f,
+            b,
+            site,
+        })),
+    );
     let walk = paging::walk(
-        &mut GuestTables::observed(
-            guest_ram(),
-            CodeWrites(DataWrites {
-                s: &mut *s,
-                f,
-                b,
-                site,
-            }),
-        ),
+        &mut tables,
         control,
         va,
         access,
         cache::control().speculation_barriers != 0,
     );
+    let (steps, steps_len) = (tables.observer.steps, tables.observer.len as usize);
     match walk {
         // M3: a page that is not guest RAM is a device page whatever its memory type (device ranges are uncached): never
         // shadowed; the caller completes the access through the device path ([`mmio::device`]). (M2 Part 2: the firmware
         // image too, whose reads [`mmio::ones`] then shadows and whose stores [`mmio::device`] drops.)
-        Ok(t) if !mmio::ram(t.gpa) => Some((
-            t.gpa,
-            match (!lapic::claims(t.gpa) && !mmio::rom(t.gpa))
+        Ok(t) if !mmio::ram(t.gpa) => {
+            let class = match (!lapic::claims(t.gpa) && !mmio::rom(t.gpa))
                 .then(|| install_mapped(s, va, &t, access))
                 .flatten()
             {
                 Some(region) => Class::Mapped(region),
                 None => Class::Other,
-            },
-        )),
+            };
+            if s.cpu.cpl == 3 || va >> 47 == 0 {
+                root_cache::record_walk(s, &steps[..steps_len], va);
+            }
+            Some((t.gpa, class))
+        }
         // M2: WB, WT, WP and WC RAM run natively under TSO (Apple silicon is coherent, and HVF's stage 2 maps RAM Normal
         // write-back): WT, WP and WB have x86's processor ordering (SDM Vol.3 Table 14-2), and WC's weak ordering allows
         // every TSO outcome. UC is strongly ordered (a UC- PAT entry gives UC unless the MTRRs say WC, Table 14-7): see above.
@@ -6837,6 +6899,9 @@ fn translate(
                 s.upgrades += 1;
             }
             install(s, va, t.gpa, writable, t.global && s.cpu.cr4 & CR4_PGE != 0);
+            if s.cpu.cpl == 3 || va >> 47 == 0 {
+                root_cache::record_walk(s, &steps[..steps_len], va);
+            }
             {
                 let c = cache::control();
                 c.pcid[area::pcid::INSTALLS + c.pcid[area::pcid::LAST] as usize] += 1; // PCID stage 1: by the last load's form
@@ -6954,21 +7019,23 @@ unsafe fn abort_fast(frame_ptr: *mut NativeFrame, esr: u64, far: u64, elr: u64, 
     }
     let access = if write { Access::Write } else { Access::Read };
     let p = crate::perf::enter(crate::perf::SHADOW);
+    let mut tables = GuestTables::observed(
+        guest_ram(),
+        WalkRecorder::new(CodeWrites(DataWrites {
+            s: &mut *s,
+            f,
+            b,
+            site: &site,
+        })),
+    );
     let walk = paging::walk(
-        &mut GuestTables::observed(
-            guest_ram(),
-            CodeWrites(DataWrites {
-                s: &mut *s,
-                f,
-                b,
-                site: &site,
-            }),
-        ),
+        &mut tables,
         control,
         address,
         access,
         cache::control().speculation_barriers != 0,
     );
+    let (steps, steps_len) = (tables.observer.steps, tables.observer.len as usize);
     let Ok(t) = walk else {
         crate::perf::leave(p);
         return;
@@ -7013,6 +7080,9 @@ unsafe fn abort_fast(frame_ptr: *mut NativeFrame, esr: u64, far: u64, elr: u64, 
     {
         let c = cache::control();
         c.pcid[area::pcid::INSTALLS + c.pcid[area::pcid::LAST] as usize] += 1;
+    }
+    if s.cpu.cpl == 3 || address >> 47 == 0 {
+        root_cache::record_walk(s, &steps[..steps_len], address);
     }
     fault_around::fill(s, b, address, &t);
     crate::perf::leave(p);
@@ -8213,6 +8283,7 @@ fn install_ones(s: &mut State, va: u64, gpa: u64) {
     if mmio::mapped(gpa).is_some() {
         return reset_shadows(s);
     }
+    root_cache::mark_unretainable(tables::current_slot());
     if tables::install_ones(s.cpu.cpl, va).is_ok() {
         return;
     }
@@ -8225,6 +8296,7 @@ fn install_ones(s: &mut State, va: u64, gpa: u64) {
     if tables::install_ones(s.cpu.cpl, va).is_err() {
         halt(s, stop::SHADOW)
     }
+    root_cache::mark_unretainable(tables::current_slot());
 }
 
 /// Mapped device memory, the remap trigger (docs/restructure/mapped-device-memory-plan.md): the region table's `seq`,
@@ -8302,6 +8374,7 @@ fn install_mapped(s: &mut State, va: u64, t: &paging::Translation, access: Acces
 fn install_rom(s: &mut State, va: u64, gpa: u64, global: bool) {
     tables::mark_global_in(s.cpu.cpl, va); // (as install_ones: the install does not see its leaf's G, so the slot's filter says it may be global)
     let image = mmio::roms();
+    root_cache::mark_unretainable(tables::current_slot());
     if tables::install(s.cpu.cpl, va, &image, gpa, false, global).is_ok() {
         return;
     }
@@ -8310,6 +8383,7 @@ fn install_rom(s: &mut State, va: u64, gpa: u64, global: bool) {
     if tables::install(s.cpu.cpl, va, &image, gpa, false, global).is_err() {
         halt(s, stop::SHADOW)
     }
+    root_cache::mark_unretainable(tables::current_slot());
 }
 
 /// Shadows linear page `va` with guest-physical `gpa` (a writable shadow's bit is already set, see [`translate`]); on

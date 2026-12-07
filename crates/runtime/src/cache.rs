@@ -6170,6 +6170,7 @@ pub fn drop_writable(gpa: u64) -> Result<bool, natemu_abi::shadow::Error> {
         }
         writers_dropped(elsewhere);
         crate::execution::page_record::drop_slots(dropped);
+        crate::execution::root_cache::drop_slots(dropped);
         control().pcid_switch[area::pcid_switch::DROP_WRITER] += u64::from(dropped.count_ones());
     }
     {

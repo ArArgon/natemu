@@ -33,7 +33,8 @@ before a change that can alter what natemu does merges into `main` or an integra
 and the test framework instead re-runs every test it adds, changes or can weaken, each new check shown to fail when it
 should; docs-only changes and pushes of work branches need none, and the user may explicitly bypass either.
 [When the gate is needed](docs/dev/testing.md#when-the-gate-is-needed) and [how much to run](docs/dev/testing.md#how-much-to-run)
-give the details: iterate on narrow runs and keep heavy runs (gate, stress, benchmarks) to once per change set. Large runs
+give the details: prototype to prove the goal first, iterate on narrow runs, and pool heavy runs (gate, stress,
+benchmarks) into checkpoints rather than running them per fix. Large runs
 are split across Macs ([machines and resources](docs/dev/testing.md#machines-and-resources)), and a test's time goes into
 what it checks ([efficient tests](docs/dev/testing.md#efficient-tests)). A new
 test is a case in a family under `tests/`, not a new script; the scripts a family runs live in its folder or

@@ -9,7 +9,8 @@ use core::sync::atomic::{
 use natemu_abi::execution::cache::{
     GLOBAL_VA, HV_MSRS, HV_STATS_LEN, HV_STAT_IPI_CALLS, HV_STAT_LAZY_EOIS,
     HV_STAT_OTHER_HYPERCALLS, HV_STAT_SPIN_WAITS, HV_STAT_STIMER_FIRES, HV_STAT_TLB_INVLPG_PAGES,
-    HV_STAT_TLB_LIST, HV_STAT_TLB_SPACE, HvGlobal, HvTlb, HvVcpu, MAX_VCPUS,
+    HV_STAT_TLB_LIST, HV_STAT_TLB_SPACE, HV_TLB_MAX_RANGES, HV_TLB_POOL_SLOTS, HvGlobal, HvTlb,
+    HvVcpu, MAX_VCPUS,
 };
 use natemu_abi::guest_memory::GuestTables;
 
@@ -474,6 +475,13 @@ pub(super) fn wrmsr(s: &mut State, index: u32, val: u64) -> Result<(), Exception
     }
 }
 
+const HV_TLB_MAX_PAGES: u64 = 256;
+const VA_FLAG_GLOBAL: u64 = 1 << 0;
+const VA_FLAG_ALL_SPACES: u64 = 1 << 1;
+const VA_FLAG_HAS_RANGES: u64 = 1 << 2;
+const VA_COUNT_SHIFT: u32 = 8;
+const VA_POOL_SHIFT: u32 = 16;
+
 fn tlb_of(v: usize) -> &'static HvTlb {
     &vcpu_state(v).tlb
 }
@@ -483,30 +491,102 @@ pub(super) fn has_pending_tlb(v: u64) -> bool {
     atomic(&raw const t.req_global).load(SeqCst) > atomic(&raw const t.ack_global).load(Relaxed)
         || atomic(&raw const t.req_nonglobal).load(SeqCst)
             > atomic(&raw const t.ack_nonglobal).load(Relaxed)
-        || atomic(&raw const t.va_busy).load(SeqCst) == 2
+        || atomic(&raw const t.va_busy).load(SeqCst) & 7 == 2
+}
+
+/// Applies a Hyper-V TLB flush on the current vCPU, scoped by `global`, `all_spaces`, `addr_space`, and optional `ranges`.
+fn apply_flush(s: &mut State, global: bool, all_spaces: bool, addr_space: u64, ranges: Option<&[u64]>) {
+    let cr3_pa = s.cpu.cr3 & paging::PA_MASK;
+    let target_pa = addr_space & paging::PA_MASK;
+    let pcide = s.cpu.cr4 & CR4_PCIDE != 0;
+    let matches_current = all_spaces || cr3_pa == target_pa;
+
+    if let Some(rs) = ranges {
+        if global || matches_current {
+            for &entry in rs {
+                let base = entry & !0xfff;
+                let pages = (entry & 0xfff) + 1;
+                for k in 0..pages {
+                    super::invlpg(s, base.wrapping_add(k << 12));
+                }
+            }
+        }
+        if all_spaces || pcide {
+            super::drop_other_slots(s);
+        } else if !matches_current {
+            super::drop_nonpcid_root(target_pa);
+        }
+        return;
+    }
+
+    if global {
+        super::tlb(s, true);
+        return;
+    }
+
+    if all_spaces {
+        super::tlb(s, false);
+        super::drop_other_slots(s);
+    } else if !pcide {
+        if matches_current {
+            super::tlb(s, false);
+        } else {
+            super::drop_nonpcid_root(target_pa);
+        }
+    } else {
+        if matches_current {
+            super::tlb(s, false);
+        }
+        super::drop_other_slots(s);
+    }
 }
 
 pub(super) fn serve_tlb(s: &mut State) {
     let t = tlb_of(s.vcpu as usize);
-    let req_g = atomic(&raw const t.req_global).load(SeqCst);
-    let req_ng = atomic(&raw const t.req_nonglobal).load(SeqCst);
-    if atomic(&raw const t.va_busy).load(SeqCst) == 2 {
-        let n = (atomic(&raw const t.va_n).load(Relaxed) as usize).min(4);
-        let mut ranges = [0u64; 4];
-        for (i, dst) in ranges.iter_mut().take(n).enumerate() {
-            *dst = atomic(&raw const t.va_ranges[i]).load(Relaxed);
-        }
-        core::sync::atomic::fence(SeqCst);
-        for &entry in ranges.iter().take(n) {
-            let base = entry & !0xfff;
-            let pages = (entry & 0xfff) + 1;
-            for k in 0..pages {
-                super::invlpg(s, base.wrapping_add(k << 12));
+    let cur = atomic(&raw const t.va_busy).load(SeqCst);
+    if cur & 7 == 2
+        && atomic(&raw const t.va_busy)
+            .compare_exchange(cur, (cur & !7) | 3, SeqCst, SeqCst)
+            .is_ok()
+    {
+        let tag = cur & !7;
+        let meta = atomic(&raw const t.va_meta).load(Relaxed);
+        let addr_space = atomic(&raw const t.va_addr_space).load(Relaxed);
+        let range0 = atomic(&raw const t.va_range0).load(Relaxed);
+
+        let is_global = meta & VA_FLAG_GLOBAL != 0;
+        let all_spaces = meta & VA_FLAG_ALL_SPACES != 0;
+        let has_ranges = meta & VA_FLAG_HAS_RANGES != 0;
+        let count = ((meta >> VA_COUNT_SHIFT) as usize & 0xff).min(HV_TLB_MAX_RANGES);
+        let pool_idx = ((meta >> VA_POOL_SHIFT) as usize & 0xff).min(HV_TLB_POOL_SLOTS - 1);
+
+        let mut ranges = [0u64; HV_TLB_MAX_RANGES];
+        if has_ranges {
+            if count == 1 {
+                ranges[0] = range0;
+            } else if count > 1 {
+                for (i, dst) in ranges.iter_mut().take(count).enumerate() {
+                    *dst = atomic(&raw const global().tlb_pool[pool_idx][i]).load(Relaxed);
+                }
             }
         }
-        super::drop_other_pcids(s);
-        atomic(&raw const t.va_busy).store(0, SeqCst);
+        core::sync::atomic::fence(SeqCst);
+        atomic(&raw const t.va_busy).store(tag | 4, SeqCst);
+
+        apply_flush(
+            s,
+            is_global,
+            all_spaces,
+            addr_space,
+            has_ranges.then_some(&ranges[..count]),
+        );
+
+        core::sync::atomic::fence(SeqCst);
+        atomic(&raw const t.va_busy).store(tag, SeqCst);
     }
+
+    let req_g = atomic(&raw const t.req_global).load(SeqCst);
+    let req_ng = atomic(&raw const t.req_nonglobal).load(SeqCst);
     let ack_g = atomic(&raw const t.ack_global).load(Relaxed);
     let ack_ng = atomic(&raw const t.ack_nonglobal).load(Relaxed);
     if ack_g < req_g {
@@ -517,59 +597,97 @@ pub(super) fn serve_tlb(s: &mut State) {
         }
     } else if ack_ng < req_ng {
         super::tlb(s, false);
-        super::drop_other_pcids(s);
+        super::drop_other_slots(s);
         atomic(&raw const t.ack_nonglobal).store(req_ng, SeqCst);
     }
 }
 
-fn flush_targets(s: &mut State, targets: u64, global: bool, ranges: Option<&[u64]>) {
+fn flush_targets(
+    s: &mut State,
+    targets: u64,
+    is_global: bool,
+    all_spaces: bool,
+    addr_space: u64,
+    ranges: Option<&[u64]>,
+) {
     let me = s.vcpu;
+    let addr_space = addr_space & paging::PA_MASK;
     let peers = targets & !(1u64 << me) & natemu_abi::execution::vcpu_mask(s.vcpus);
+
     // Local vCPU first.
     if targets >> me & 1 != 0 {
-        if let Some(rs) = ranges {
-            for &entry in rs {
-                let base = entry & !0xfff;
-                let pages = (entry & 0xfff) + 1;
-                for k in 0..pages {
-                    super::invlpg(s, base.wrapping_add(k << 12));
-                }
-            }
-            super::drop_other_pcids(s);
-        } else {
-            super::tlb(s, global);
-            if !global {
-                super::drop_other_pcids(s);
-            }
-        }
+        apply_flush(s, is_global, all_spaces, addr_space, ranges);
     }
     if peers == 0 {
         return;
     }
+
+    let mut pool_slot = None;
+    let mut effective_ranges = ranges;
+    if let Some(rs) = ranges.filter(|rs| rs.len() > 1) {
+        for slot in 0..HV_TLB_POOL_SLOTS {
+            if atomic(&raw const global().tlb_pool_busy[slot])
+                .compare_exchange(0, 1, SeqCst, Relaxed)
+                .is_ok()
+            {
+                for (i, &val) in rs.iter().enumerate() {
+                    atomic(&raw const global().tlb_pool[slot][i]).store(val, Relaxed);
+                }
+                core::sync::atomic::fence(SeqCst);
+                pool_slot = Some(slot);
+                break;
+            }
+        }
+        if pool_slot.is_none() {
+            effective_ranges = None;
+        }
+    }
+
+    let use_scoped_va = effective_ranges.is_some() || (!is_global && !all_spaces);
+    let meta = (if is_global { VA_FLAG_GLOBAL } else { 0 })
+        | (if all_spaces { VA_FLAG_ALL_SPACES } else { 0 })
+        | if let Some(rs) = effective_ranges {
+            VA_FLAG_HAS_RANGES
+                | ((rs.len() as u64) << VA_COUNT_SHIFT)
+                | ((pool_slot.unwrap_or(0) as u64) << VA_POOL_SHIFT)
+        } else {
+            0
+        };
+    let range0 = effective_ranges.and_then(|rs| rs.first().copied()).unwrap_or(0);
+
     let mut seqs = [0u64; MAX_VCPUS];
+    let mut va_gens = [0u64; MAX_VCPUS];
     let mut seq_mask = 0u64;
     let mut va_mask = 0u64;
+    let mut pool_peers = 0u64;
     for p in 0..s.vcpus as usize {
         if peers >> p & 1 == 0 {
             continue;
         }
         let t = tlb_of(p);
-        if let Some(rs) = ranges {
-            if atomic(&raw const t.va_busy)
-                .compare_exchange(0, 1, SeqCst, SeqCst)
-                .is_ok()
-            {
-                atomic(&raw const t.va_n).store(rs.len() as u64, Relaxed);
-                for (i, &val) in rs.iter().enumerate() {
-                    atomic(&raw const t.va_ranges[i]).store(val, Relaxed);
+        if use_scoped_va {
+            let cur = atomic(&raw const t.va_busy).load(SeqCst);
+            if cur & 7 == 0 {
+                let next = (cur & !7).wrapping_add(8);
+                if atomic(&raw const t.va_busy)
+                    .compare_exchange(cur, next | 1, SeqCst, SeqCst)
+                    .is_ok()
+                {
+                    atomic(&raw const t.va_meta).store(meta, Relaxed);
+                    atomic(&raw const t.va_addr_space).store(addr_space, Relaxed);
+                    atomic(&raw const t.va_range0).store(range0, Relaxed);
+                    atomic(&raw const t.va_busy).store(next | 2, SeqCst);
+                    va_gens[p] = next;
+                    cache::ask_hv_tlb(p);
+                    va_mask |= 1 << p;
+                    if pool_slot.is_some() {
+                        pool_peers |= 1 << p;
+                    }
+                    continue;
                 }
-                atomic(&raw const t.va_busy).store(2, SeqCst);
-                cache::ask_hv_tlb(p);
-                va_mask |= 1 << p;
-                continue;
             }
         }
-        let seq = if global {
+        let seq = if is_global {
             atomic(&raw const t.req_global).fetch_add(1, SeqCst) + 1
         } else {
             atomic(&raw const t.req_nonglobal).fetch_add(1, SeqCst) + 1
@@ -578,12 +696,17 @@ fn flush_targets(s: &mut State, targets: u64, global: bool, ranges: Option<&[u64
         seq_mask |= 1 << p;
         cache::ask_hv_tlb(p);
     }
+
     while va_mask != 0 || seq_mask != 0 {
         super::serve_in_barrier(s);
         let mut rem_va = va_mask;
         while rem_va != 0 {
             let p = rem_va.trailing_zeros() as usize;
-            if atomic(&raw const tlb_of(p).va_busy).load(SeqCst) != 2 || cache::is_host_away(p) {
+            let st = atomic(&raw const tlb_of(p).va_busy).load(SeqCst);
+            if (st & !7) != va_gens[p] || (st & 7) == 0 {
+                va_mask &= !(1 << p);
+                pool_peers &= !(1 << p);
+            } else if cache::is_host_away(p) {
                 va_mask &= !(1 << p);
             }
             rem_va &= rem_va - 1;
@@ -591,7 +714,7 @@ fn flush_targets(s: &mut State, targets: u64, global: bool, ranges: Option<&[u64
         let mut rem_seq = seq_mask;
         while rem_seq != 0 {
             let p = rem_seq.trailing_zeros() as usize;
-            let ack = if global {
+            let ack = if is_global {
                 atomic(&raw const tlb_of(p).ack_global).load(SeqCst)
             } else {
                 atomic(&raw const tlb_of(p).ack_nonglobal).load(SeqCst)
@@ -604,6 +727,31 @@ fn flush_targets(s: &mut State, targets: u64, global: bool, ranges: Option<&[u64
         if va_mask != 0 || seq_mask != 0 {
             core::hint::spin_loop();
         }
+    }
+
+    if let Some(slot) = pool_slot {
+        let mut rem_pool = pool_peers;
+        while rem_pool != 0 {
+            let p = rem_pool.trailing_zeros() as usize;
+            let t = tlb_of(p);
+            let g = va_gens[p];
+            if is_global {
+                atomic(&raw const t.req_global).fetch_add(1, SeqCst);
+            } else {
+                atomic(&raw const t.req_nonglobal).fetch_add(1, SeqCst);
+            }
+            cache::ask_hv_tlb(p);
+            if let Err(cur) = atomic(&raw const t.va_busy).compare_exchange(g | 2, g, SeqCst, SeqCst)
+            {
+                if cur == (g | 3) {
+                    while atomic(&raw const t.va_busy).load(SeqCst) == (g | 3) {
+                        core::hint::spin_loop();
+                    }
+                }
+            }
+            rem_pool &= rem_pool - 1;
+        }
+        atomic(&raw const global().tlb_pool_busy[slot]).store(0, SeqCst);
     }
 }
 
@@ -621,7 +769,7 @@ fn hypercall(s: &mut State) -> u64 {
             let Some(p) = guest_ram().range(rdx, 24) else {
                 return cpu::HV_STATUS_INVALID_PARAMETER;
             };
-            let (_addr_space, flags, proc_mask) = unsafe {
+            let (addr_space, flags, proc_mask) = unsafe {
                 (
                     (p as *const u64).read_volatile(),
                     (p.add(8) as *const u64).read_volatile(),
@@ -629,13 +777,14 @@ fn hypercall(s: &mut State) -> u64 {
                 )
             };
             stat_inc(HV_STAT_TLB_SPACE);
+            let all_spaces = flags & cpu::HV_FLUSH_ALL_VIRTUAL_ADDRESS_SPACES != 0;
             let global = flags & cpu::HV_FLUSH_NON_GLOBAL_MAPPINGS_ONLY == 0;
             let targets = if flags & cpu::HV_FLUSH_ALL_PROCESSORS != 0 {
                 natemu_abi::execution::vcpu_mask(s.vcpus)
             } else {
                 proc_mask
             };
-            flush_targets(s, targets, global, None);
+            flush_targets(s, targets, global, all_spaces, addr_space, None);
             cpu::HV_STATUS_SUCCESS
         }
         cpu::HVCALL_FLUSH_VIRTUAL_ADDRESS_LIST => {
@@ -653,7 +802,7 @@ fn hypercall(s: &mut State) -> u64 {
             let Some(p) = guest_ram().range(rdx, 24 + rep_count * 8) else {
                 return cpu::HV_STATUS_INVALID_PARAMETER;
             };
-            let (_addr_space, flags, proc_mask) = unsafe {
+            let (addr_space, flags, proc_mask) = unsafe {
                 (
                     (p as *const u64).read_volatile(),
                     (p.add(8) as *const u64).read_volatile(),
@@ -661,7 +810,9 @@ fn hypercall(s: &mut State) -> u64 {
                 )
             };
             stat_inc(HV_STAT_TLB_LIST);
+            let all_spaces = flags & cpu::HV_FLUSH_ALL_VIRTUAL_ADDRESS_SPACES != 0;
             let is_global = flags & cpu::HV_FLUSH_NON_GLOBAL_MAPPINGS_ONLY == 0;
+            let extended = flags & cpu::HV_FLUSH_USE_EXTENDED_RANGE_FORMAT != 0;
             let targets = if flags & cpu::HV_FLUSH_ALL_PROCESSORS != 0 {
                 natemu_abi::execution::vcpu_mask(s.vcpus)
             } else {
@@ -669,8 +820,8 @@ fn hypercall(s: &mut State) -> u64 {
             };
             let count = rep_count - rep_start;
             let mut total_pages = 0u64;
-            let mut ranges = [0u64; 4];
-            if count <= 4 {
+            let mut ranges = [0u64; HV_TLB_MAX_RANGES];
+            if !extended && count <= HV_TLB_MAX_RANGES as u64 {
                 for i in 0..count as usize {
                     let entry = unsafe {
                         (p.add(24 + (rep_start as usize + i) * 8) as *const u64).read_volatile()
@@ -679,12 +830,19 @@ fn hypercall(s: &mut State) -> u64 {
                     total_pages = total_pages.saturating_add((entry & 0xfff) + 1);
                 }
             }
-            if count <= 4 && total_pages <= 32 {
+            if !extended && count <= HV_TLB_MAX_RANGES as u64 && total_pages <= HV_TLB_MAX_PAGES {
                 atomic(&raw const global().stats[HV_STAT_TLB_INVLPG_PAGES])
                     .fetch_add(total_pages, Relaxed);
-                flush_targets(s, targets, is_global, Some(&ranges[..count as usize]));
+                flush_targets(
+                    s,
+                    targets,
+                    is_global,
+                    all_spaces,
+                    addr_space,
+                    Some(&ranges[..count as usize]),
+                );
             } else {
-                flush_targets(s, targets, is_global, None);
+                flush_targets(s, targets, is_global, all_spaces, addr_space, None);
             }
             (rep_count << 32) | cpu::HV_STATUS_SUCCESS
         }

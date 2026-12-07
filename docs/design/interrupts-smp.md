@@ -26,7 +26,8 @@ code is the evidence; this page names where to look.
   Hyper-V SynIC/synthetic timers (including Direct Mode) armed against `lapic::effective_deadline`, `VP_ASSIST_PAGE`
   Lazy EOI synced against `Lapic::isr`, and `ud2; ret` hypercalls for `HvCallSendIpi`, `HvCallNotifyLongSpinWait`, and
   `HvCallFlushVirtualAddressSpace`/`List` remote TLB shootdowns (serviced through `cache::HV_TLB` alongside `SHADOWS`/`DROPS`
-  in barriers).
+  in barriers, scoping non-global flushes by `address_space` / `HV_FLUSH_ALL_VIRTUAL_ADDRESS_SPACES` and handling up to
+  32 VA ranges / 256 pages via a 4-slot shared pool in `HvGlobal` with generation-tagged `va_busy` handshaking).
 
 ## Interrupts at instruction boundaries
 

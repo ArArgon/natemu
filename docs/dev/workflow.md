@@ -11,9 +11,13 @@ Natemu is built in runnable slices; the code and its tests are the evidence, and
 finish first.
 
 - Start from what the design pages (`docs/design/`) and the code say. A page that disagrees with the code is wrong.
+- Prototype to prove the goal first (real behaviour or target-workload performance) before writing regression tests or
+  running benchmarks. Pool related fixes and run quality and performance checks once at a checkpoint rather than per
+  fix.
 - Plan one slice: the behaviour it supports, the cases it does not support (reported explicitly, never silently
-  narrowed), the checks, and a work or time bound. Implement, run the narrow tests, read the failures, revise.
-- Keep passing checks as regression tests: a new test is a case in a family under `tests/` ([testing](testing.md)).
+  narrowed), the checks, and a work or time bound. Implement, verify the goal, read the failures, revise.
+- At a checkpoint, keep the checks that guard it as regression tests: a new test is a case in a family under `tests/`
+  ([testing](testing.md)).
 - A gap is not automatically a blocker. Classify it first: a question the existing sources answer, a local design
   choice, a real unknown (name the alternatives and what the answer would change), missing tooling, or an owner
   preference. Investigate only the dependency that is affected and carry on with independent work.

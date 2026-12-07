@@ -109,6 +109,7 @@ pub(super) fn fill(s: &mut State, b: &Block, va: u64, t: &paging::Translation) {
 
     let mut batch = [Fill::default(); BATCH];
     let mut gpas = [0u64; BATCH];
+    let mut raw_ptes = [0u64; BATCH];
     let mut want_write = [false; BATCH];
     let mut any_want_write = false;
     let mut n = 0usize;
@@ -131,7 +132,7 @@ pub(super) fn fill(s: &mut State, b: &Block, va: u64, t: &paging::Translation) {
             let bit = empty.trailing_zeros() as usize;
             empty &= empty - 1;
             let j = w_idx * 64 + bit;
-            let page = if t.leaf_bytes == 4096 {
+            let (page, raw_pte) = if t.leaf_bytes == 4096 {
                 // SAFETY: `ptes` points into the 4 KiB guest leaf table resolved above; `j < 512`.
                 let entry = unsafe { ptes.add(j).read_volatile() };
                 let page = match fa::pte(entry, &c, t.parent_rw, t.parent_user) {
@@ -145,10 +146,13 @@ pub(super) fn fill(s: &mut State, b: &Block, va: u64, t: &paging::Translation) {
                     count(count::SUPERVISOR_READ_ONLY);
                     continue;
                 }
-                page
+                (page, entry)
             } else {
                 // One entry for the 2 MiB leaf (its A set by the demand walk, its D the walk's): the same rights for every page.
-                fa::Page { gpa: gpa_2m + 4096 * j as u64, pat: t.pat, global: t.global, writable: large_writable }
+                (
+                    fa::Page { gpa: gpa_2m + 4096 * j as u64, pat: t.pat, global: t.global, writable: large_writable },
+                    0,
+                )
             };
             if !large_uniform && !mmio::ram(page.gpa) {
                 count(count::NOT_RAM);
@@ -205,6 +209,7 @@ pub(super) fn fill(s: &mut State, b: &Block, va: u64, t: &paging::Translation) {
             };
             batch[n] = Fill { index: j as u16, target, writable: false, global, written: false };
             gpas[n] = page.gpa;
+            raw_ptes[n] = raw_pte;
             want_write[n] = want_w;
             n += 1;
             if n == BATCH {
@@ -217,6 +222,7 @@ pub(super) fn fill(s: &mut State, b: &Block, va: u64, t: &paging::Translation) {
                     any_want_write,
                     &mut batch[..n],
                     &mut gpas[..n],
+                    &mut raw_ptes[..n],
                     &mut want_write[..n],
                 );
                 n = 0;
@@ -234,6 +240,7 @@ pub(super) fn fill(s: &mut State, b: &Block, va: u64, t: &paging::Translation) {
             any_want_write,
             &mut batch[..n],
             &mut gpas[..n],
+            &mut raw_ptes[..n],
             &mut want_write[..n],
         );
     }
@@ -274,6 +281,7 @@ fn flush_batch(
     mut any_want_write: bool,
     batch: &mut [Fill],
     gpas: &mut [u64],
+    raw_ptes: &mut [u64],
     want_write: &mut [bool],
 ) -> usize {
     let mut n = batch.len();
@@ -287,6 +295,7 @@ fn flush_batch(
             }
             batch[kept] = batch[i];
             gpas[kept] = gpas[i];
+            raw_ptes[kept] = raw_ptes[i];
             want_write[kept] = want_write[i];
             any_want_write |= want_write[kept];
             kept += 1;
@@ -321,11 +330,14 @@ fn flush_batch(
     let mut written = 0u64;
     let mut writable = 0u64;
     let mut large = 0u64;
-    for (e, &gpa) in batch[..n].iter().zip(&gpas[..n]) {
+    for ((e, &gpa), &raw_pte) in batch[..n].iter().zip(&gpas[..n]).zip(&raw_ptes[..n]) {
         if !e.written {
             continue;
         }
         let va = region + 4096 * u64::from(e.index);
+        if t.leaf_bytes == 4096 && (user || va >> 47 == 0) {
+            super::root_cache::record_leaf_l1(s, t.table + u64::from(e.index) * 8, raw_pte, va);
+        }
         if e.writable {
             cache::writable_installed(user, va, gpa);
             writable += 1;

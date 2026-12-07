@@ -41,10 +41,11 @@ access runs with no exit and no walk.
   spaces; when the map could not record one ("lossy") the vCPU resets all its shadows instead. A JIT that writes then
   runs the same page was dominated by those full resets before this existed.
 - **Invalidation.** INVLPG and #PF drop the page's shadows in both spaces and the 2 MiB region's large-page shadows
-  (`execution::page_faulted`, `cache::invlpg`); a CR3 load without PCID drops the non-global shadows and keeps the
-  kernel's global ones (the supervisor upper half, the "kept half"); paging-control changes (CR0.PG/WP, CR4 paging bits,
-  EFER), MTRR writes, remaps, a peer's request, a lossy writable map and pool exhaustion reset everything
-  (`reset_shadows`).
+  (`execution::page_faulted`, `cache::invlpg`); a CR3 load keeps the kernel's global ones (the supervisor upper half, the
+  "kept half") while non-global slot state (data shadows in `SLOT_ROOTS`, saved user code TLB, and slot-scoped
+  `page_record` entries) is retained either by `CR4.PCIDE` NOFLUSH loads or, when `CR4.PCIDE = 0`, by top-down guest
+  table validation (`root_cache`); paging-control changes (CR0.PG/WP, CR4 paging bits, EFER), MTRR writes, remaps, a
+  peer's request, a lossy writable map and pool exhaustion reset everything (`reset_shadows`).
 - **IPA arithmetic.** A guest-RAM page's IPA is computed by the resident as a constant offset (`Control::ram_ipa`)
   instead of translating through the alias; a fallback walks with `AT S1E1R` (see the `high-ram` case in
   `tests/system`).
@@ -114,6 +115,19 @@ in the history; what follows is the code).
   items carrying their slot (a saved code TLB is refused after any arena rebuild), and a per-slot kept half for PTI
   guests. Effect so far: PCID roughly halves Speedometer's loss to PTI and moves non-PTI cases by about their noise; the
   benchmark page owns the numbers.
+- **Validated non-PCID slot retention (`CR4.PCIDE = 0`; `crates/abi/src/root_cache.rs`, `crates/runtime/src/execution/root_cache.rs`).**
+  Guests running with `CR4.PCIDE = 0` (including Windows with `RDCL_NO` advertised) reuse the same 8 shadow slots,
+  `CTLB` save/restore, and per-slot `page_record` epochs keyed by `(cr3 & PA_MASK) | (1 << 62)` instead of 12-bit
+  PCIDs. Every retained walk whose outputs can outlive a CR3 switch (`cpl == 3` or lower-half `va >> 47 == 0` data
+  walks/fault-around leaves, and `!global` or user fetch walks) records its traversed `(entry_gpa, value)` steps per
+  level (`L4`/`L3`/`L2`/`L1`) via `WalkRecorder`; non-global supervisor upper-half data walks (such as Windows' recursive
+  PML4 self-map) install only into `UPPER_ROOT` (`LIST`) which `Space::switch` clears every load, and multi-level/aliased
+  walks validate independently per level. `INVLPG` clears `USED | MIXED` on matching non-aliased 4 KiB L1 and 2 MiB L2
+  leaf entries, while `#PF` clears 4 KiB L1 leaves only; active entry edits without `INVLPG` latch `MIXED`. At a CR3
+  load into an existing slot, `validate_slot` issues `dsb ish`, checks paging controls (including `IA32_PAT` and
+  `mtrr_gen`), and walks recorded `USED` entries top-down (`L4` through `L1` with `dmb ishld` between levels), folding
+  additional `A/D` bits set and rejecting cleared `A/D`, `MIXED`, or modified entries (`pcid-nonpcid-roots*` in
+  `tests/system`).
 
 ## Mapped device memory
 
@@ -133,7 +147,7 @@ reads and writes directly; the primitive the Bochs display stands on.
   `LODS`, `CMPS`, `SCAS`) execute element by element through unified `execution/strings.rs`, handling RAM, mapped device
   memory, ROM, unassigned reads/writes, and claimed device MMIO (`fexc_mmio.inc` `StringCompletion` records on translated
   sites, including bulk `FexcRepMovs`/`FexcRepStos`, and the compat-32 `FS`/`GS` system transaction). Plain non-writeback
-  stores without a scalar completion record (such as `MOVUPS` or `VMOVDQU`) to confirmed unassigned/ROM pages are dropped
+  SIMD/FP stores without a scalar completion record (such as `MOVUPS` or `VMOVDQU`) to confirmed unassigned/ROM pages are dropped
   (`mmio::drop_unassigned_store`, still honoring `--strict-unassigned` and mapped-region remap retries).
 - **Users:** the Bochs display's framebuffer BAR (`crates/host/src/display/`) and natemu's own test function
   (`pci/mapped_testdev.rs`, `[debug] mapped_testdev`).
@@ -145,5 +159,6 @@ reads and writes directly; the primitive the Bochs display stands on.
   sibling 4 KiB shadow that hardware could also have kept. Exactness is not at risk (shadows are never more permissive
   than the tables); it is an unchecked corner of the INVLPG/#PF filter.
 - **Device copy and stale code** (unfixed): a windowless device copy can publish before stale code is drained.
-- **Parked:** CR3 root retention without PCID (no Speedometer gain; [work/root-retention-plan.md](../work/root-retention-plan.md))
-  and the shadow-cost leads ([work/shadow-fault-cost.md](../work/shadow-fault-cost.md)).
+- **Parked:** the shadow-cost leads ([work/shadow-fault-cost.md](../work/shadow-fault-cost.md)) and full non-PCID
+  block/L1 retention ([work/root-retention-plan.md](../work/root-retention-plan.md); only slot data shadows, CTLB, and
+  `page_record` retention via `root_cache` above is built).

@@ -559,7 +559,28 @@ pub(super) fn mmio(
 /// The value a 4-byte load of the xAPIC page at `gpa` reads, when it is one [`mmio`] would answer from a register with no
 /// effect (this vCPU's page, the APIC in xAPIC mode, a register that exists and can be read): what [`super::mmio::load_in_place`] serves.
 pub(super) fn peek(s: &State, gpa: u64) -> Option<u64> {
-    (claims(gpa) && base() & (EN | EXTD) == EN && gpa & 0xf == 0).then(|| read(s, (gpa & 0xfff) >> 4, false))?
+    if !(claims(gpa) && base() & (EN | EXTD) == EN && gpa & 0xf == 0) {
+        return None;
+    }
+    let reg = (gpa & 0xfff) >> 4;
+    if s.cpu.cpl == 0 && (reg == 0x8 || reg == 0xa) {
+        // Inline MOV CR8 updates `frame::CR8` without exiting; read it directly without mutating `s.cpu.cr8`
+        // so `post_pending` still detects inline TPR changes before banking.
+        let cr8 = u64::from(unsafe {
+            (FRAME_VA as *const u8)
+                .add(natemu_abi::execution::frame::CR8 as usize)
+                .read_volatile()
+        });
+        if reg == 0x8 {
+            return Some(cr8);
+        }
+        let l = lapic();
+        if super::hv::has_lazy_eoi(s.vcpu) {
+            super::hv::sync_lazy_eoi(s, &mut l.isr, false);
+        }
+        return Some(apic::ppr(cr8, &l.isr));
+    }
+    read(s, reg, false)
 }
 /// A register's value (register numbers are xAPIC offset / 16 = x2APIC MSR - 0x800), `None` for an index the APIC does
 /// not implement or a write-only one (x2APIC: #GP; xAPIC: an illegal register access, read as 0).
