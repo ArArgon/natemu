@@ -3673,6 +3673,8 @@ pub mod frame {
     pub const X87_INT_ST0: u32 = 0x30;
     pub const X87_INT_CR3: u32 = 0x38;
     pub const X87_INT_KEPT_RIP: u32 = 0x40;
+    /// Perf: low 32 bits of `MSR_TSC_AUX` in unused `gregs[5]`, written at every block entry for inline RDTSCP.
+    pub const TSC_AUX: u32 = 0x48;
     /// What [`X87_INT_RIP`] holds under `cr3`: the kept RIP in the entry's own address space, else 0 (no entry).
     pub const fn x87_int_live(kept_rip: u64, kept_cr3: u64, cr3: u64) -> u64 {
         if kept_cr3 == cr3 { kept_rip } else { 0 }
@@ -3710,6 +3712,11 @@ pub mod frame {
     /// the resident's, written before generated code runs ([`EVENT_PENDING`]'s times). A split stub reads it and takes its
     /// `brk` instead of probing: a store that crossed a page and then met a watchpoint might have written part.
     pub const WATCH_ARMED: u32 = X87_FPCR + 4;
+    /// CPL-0 cached TPR (`s.cpu.cr8 as u8`; 0 at CPL > 0) for inline MOV CR8; banked back after CPL-0 code.
+    pub const CR8: u32 = WATCH_ARMED + 1;
+    /// Nonzero at CPL 0 when any LAPIC IRR or PIC LINT0 vector bit is pending (`events::irr_any`; 0 at CPL > 0);
+    /// inline MOV CR8, r64 branches to its stub if lowering TPR while set.
+    pub const IRR_ANY: u32 = WATCH_ARMED + 2;
     pub const SIMD_FLAGS: u32 = FLAGS + 33;
     pub const X87_PENDING: u32 = FLAGS + 34;
     /// FEX's X87FLAG_OE_LOC byte (no FEX code uses it): 1 when the resident's FP trap handler (accurate mode without AFP, DAZ and FTZ
@@ -3724,8 +3731,9 @@ pub mod frame {
     /// Guest-state fields `(offset, bytes)` admitted code may read through x28: the segment bases, the RFLAGS bytes
     /// above, the x87 state (I6) and the YMM upper halves (I8). MXCSR is the bank's (perf chunk 25: its entry value readable,
     /// [`MXCSR`]). Every other x28 access is refused.
-    pub const GUEST_STATE: [(u32, u32); 23] = [
+    pub const GUEST_STATE: [(u32, u32); 24] = [
         (X87_INT_RIP, 40),
+        (TSC_AUX, 4),
         (X87_FPCR, 4),
         (WATCH_ARMED, 1),
         (X87_RUN, 1),
@@ -8139,6 +8147,18 @@ mod tests {
                 &frame::GUEST_STATE_WRITABLE,
                 b
             ))
+        );
+        // Inline RDTSCP reads 32-bit `TSC_AUX` (read-only); inline CR8 uses `CR8` and `IRR_ANY` (neither in GUEST_STATE*).
+        assert_eq!(frame::TSC_AUX, frame::X87_INT_KEPT_RIP + 8);
+        assert!(
+            (frame::TSC_AUX..frame::TSC_AUX + 4)
+                .all(|b| inside(&frame::GUEST_STATE, b) && !inside(&frame::GUEST_STATE_WRITABLE, b))
+        );
+        assert_eq!((frame::CR8, frame::IRR_ANY), (frame::WATCH_ARMED + 1, frame::WATCH_ARMED + 2));
+        assert!(
+            (frame::CR8..=frame::IRR_ANY).all(|b| {
+                !inside(&frame::GUEST_STATE, b) && !inside(&frame::GUEST_STATE_WRITABLE, b)
+            })
         );
     }
 

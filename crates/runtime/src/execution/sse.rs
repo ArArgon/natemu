@@ -44,7 +44,10 @@ pub(super) fn bank(c: &mut Cpu, f: &NativeFrame) {
     if run {
         super::x87::fold_run(f.fpsr);
     }
-    c.mxcsr |= mxcsr_flags(if run { 0 } else { f.fpsr } | checked(), c.mxcsr, c.no_afp != 0);
+    let mxcsr = unsafe { (FRAME_VA as *const u32).byte_add(frame::MXCSR as usize).read_volatile() };
+    c.mxcsr = (c.mxcsr & !0x3f)
+        | u64::from(mxcsr & 0x3f)
+        | mxcsr_flags(if run { 0 } else { f.fpsr } | checked(), c.mxcsr, c.no_afp != 0);
 }
 /// I5c: the SIMD flag byte (FPSR order): the flags of the instructions checked for unmasked SIMD exceptions since the entry.
 fn checked() -> u64 {

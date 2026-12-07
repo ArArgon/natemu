@@ -57,18 +57,18 @@ def rip_entries(code: bytes, region: int):
 
 # code_object.rs `kind`
 LOAD, STORE, LOAD_PAIR, STORE_PAIR, PUSH, POP, GUARD, SPLIT, PUSH_PAIR, POP_PAIR, OTHER, DIVIDE, SWAP, ATOMIC, ALIGN, SIMD, \
-    X87, PENDING, FMA, DENORM, STACK, FLDCW, X87TAG, X87GUESS, X87MAP, SEGMENT = range(26)
-STUB_KINDS = {SEGMENT, GUARD, SPLIT, DIVIDE, ALIGN, SIMD, X87, PENDING, DENORM, STACK, FLDCW, X87TAG, X87GUESS}
+    X87, PENDING, FMA, DENORM, STACK, FLDCW, X87TAG, X87GUESS, X87MAP, SEGMENT, LDMXCSR, CR8 = range(28)
+STUB_KINDS = {SEGMENT, GUARD, SPLIT, DIVIDE, ALIGN, SIMD, X87, PENDING, DENORM, STACK, FLDCW, X87TAG, X87GUESS, LDMXCSR, CR8}
 ACCESS_KINDS = {LOAD, STORE, LOAD_PAIR, STORE_PAIR, PUSH, POP, PUSH_PAIR, POP_PAIR, OTHER, SWAP, ATOMIC}
 LOAD_KINDS = {LOAD, LOAD_PAIR, POP, POP_PAIR}
 CHECK_ROLE = {SPLIT: 'split_check', STACK: 'stack_check', ALIGN: 'align_check', GUARD: 'guard_check', DIVIDE: 'divide_check',
               SIMD: 'fp_check', X87: 'fp_check', PENDING: 'fp_check', DENORM: 'fp_check', X87TAG: 'x87_check',
-              X87GUESS: 'x87_check', FLDCW: 'x87_check', SEGMENT: 'segment_check'}
+              X87GUESS: 'x87_check', FLDCW: 'x87_check', SEGMENT: 'segment_check', LDMXCSR: 'fp_check', CR8: 'guard_check'}
 # The most words before a check's branch that belong to it (they write only x0-x2): the split check's address word with
 # a constant's moves, the segment check's record walk, the x87 guess's loads, idiv's overflow test (RAX ^ INT_MIN, RDX + 1
 # and RCX + 1 or-ed).
 CHECK_WORDS = {SPLIT: 6, STACK: 1, ALIGN: 1, GUARD: 1, DIVIDE: 5, SIMD: 3, X87: 7, PENDING: 4, DENORM: 1, X87TAG: 1,
-               X87GUESS: 4, FLDCW: 3, SEGMENT: 12}
+               X87GUESS: 4, FLDCW: 3, SEGMENT: 12, LDMXCSR: 3, CR8: 6}
 RELOC_GUEST_RIP_LITERAL, RELOC_NAMED_SYMBOL_LITERAL, RELOC_GUEST_RIP_MOVE, RELOC_DISPATCH_BRANCH, RELOC_PROBE_BRANCH = 1, 2, 3, 4, 5
 SVC_LINK = 0xd400_0021
 MRS_X25_NZCV = 0xd53b_4219

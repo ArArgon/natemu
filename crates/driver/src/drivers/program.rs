@@ -3971,6 +3971,7 @@ fn frame_intact(area: Area) -> bool {
             || field(exec::frame::CR2).contains(&i)
             || field(exec::frame::VERW_GDT_BASE).contains(&i)
             || field(exec::frame::VERW_GDT_LIMIT).contains(&i)
+            || (i == exec::frame::CR8 as usize || i == exec::frame::IRR_ANY as usize)
             || exec::frame::GUEST_STATE
                 .iter()
                 .any(|&(at, len)| (at as usize..(at + len) as usize).contains(&i))

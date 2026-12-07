@@ -78,7 +78,7 @@ def answer(p, record):
     return p.stdout.read(struct.unpack('<I', head)[0])
 
 
-MAGIC, STUB_KINDS, SPLIT = b'NFXOBJ\0\x01', {6, 7, 11, 14, 15, 16, 17, 19, 20, 21, 22, 23, 25}, 7
+MAGIC, STUB_KINDS, SPLIT = b'NFXOBJ\0\x01', {6, 7, 11, 14, 15, 16, 17, 19, 20, 21, 22, 23, 25, 26, 27}, 7
 BRK2, PLACEHOLDER, PROBE_BRANCH = 0xd4200040, 0x14000000, 5
 
 
@@ -173,7 +173,7 @@ def only_probes(old, new):
 
 NOP, NONE32, X87_INT64 = 0xd503201f, 0xffffffff, 0xc0000001
 GUEST_RIP_LITERAL, GUEST_RIP_MOVE = 1, 3
-STUB = {6, 7, 11, 14, 15, 16, 17, 19, 20, 21, 22, 23, 25}   # natemu_abi::code_object::kind::is_stub_kind
+STUB = {6, 7, 11, 14, 15, 16, 17, 19, 20, 21, 22, 23, 25, 26, 27}   # natemu_abi::code_object::kind::is_stub_kind
 
 
 def bitmask(w, sf):

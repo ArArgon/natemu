@@ -343,19 +343,42 @@ class Slice1Cutting(unittest.TestCase):
                 d, _ = run(hexs)
                 self.assertEqual(d['guest']['end']['reason'], want)
 
-    def test_vldmxcsr_is_a_system_cut(self):
-        for hexs in ('c5f8ae10', 'c4c178ae542408'):
+    def test_ldmxcsr_is_translated(self):
+        for hexs in ('c5f8ae10', 'c4c178ae542408', '0fae10'):
             with self.subTest(hexs):
                 d, _ = run(hexs + '90')
-                self.assertIn('vldmxcsr', d['guest']['end']['detail'])
-                self.assertEqual(d['guest']['end']['reason'], 'system_instruction')
-        # Perf chunk 25: VSTMXCSR and STMXCSR are translated; LDMXCSR stays a cut.
+                self.assertEqual(d['guest']['instructions_translated'], 2, hexs)
+                self.assertIn('ldmxcsr', [s['kind'] for s in d['sites']], hexs)
+                g = run(hexs + '90', RIP, '--avx-gated' if hexs[0] == 'c' else '--sse-gated')[0]
+                self.assertEqual(g['guest']['end']['reason'], 'system_instruction', hexs)
+                st = run(hexs + '90', RIP, '--max-insts', '1')[0]
+                self.assertEqual(st['guest']['end']['reason'], 'system_instruction', hexs)
+        # Perf chunk 25: VSTMXCSR and STMXCSR are translated.
         for hexs in ('c5f8ae18', 'c4c178ae5c2408', '0fae18'):
             with self.subTest(hexs):
                 d, _ = run(hexs + '90')
                 self.assertEqual(d['guest']['instructions_translated'], 2, hexs)
-        d, _ = run('0fae1090')
-        self.assertEqual(d['guest']['end']['reason'], 'system_instruction')
+
+    def test_cpl0_tsc_translates_cr8_and_rdtscp(self):
+        for hexs in ('440f20c0', '4c0f20c0', '450f20c0', '440f22c0', '4d0f22c1'):
+            with self.subTest(hexs):
+                d, rc = run(hexs + '90', RIP, '--cpl0')
+                self.assertEqual((rc, d['guest']['instructions_translated']), (0, 2), hexs)
+                c, _ = run(hexs + '90')
+                self.assertEqual(c['guest']['end']['reason'], 'system_instruction', hexs)
+        # `sti; mov cr8, rax` cuts before STI (no inline STI before MOV CR8); `nop; sti; mov cr8, rax` cuts before STI too.
+        d, rc = run('fb' + '440f22c0' + '90', RIP, '--cpl0')
+        self.assertEqual((rc, d['guest']['instructions_translated'], d['guest']['end']['reason']), (1, 0, 'system_instruction'))
+        d, rc = run('90fb' + '440f22c0' + '90', RIP, '--cpl0')
+        self.assertEqual((rc, d['guest']['instructions_translated'], d['guest']['end']['reason']), (0, 1, 'system_instruction'))
+        # `sti; mov rax, cr8` translates together.
+        d, rc = run('fb' + '440f20c0' + '90', RIP, '--cpl0')
+        self.assertEqual((rc, d['guest']['instructions_translated']), (0, 3))
+        # RDTSCP translates under --tsc; system cut without it.
+        d, rc = run('0f01f990', RIP, '--tsc')
+        self.assertEqual((rc, d['guest']['instructions_translated']), (0, 2))
+        c, _ = run('0f01f990')
+        self.assertEqual(c['guest']['end']['reason'], 'system_instruction')
 
     def test_prefix_before_vex_is_ud(self):
         for name, x in VEX_UD.items():

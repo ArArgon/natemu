@@ -77,6 +77,8 @@ enum FexcSiteKind : uint8_t {
                                             // offset, where the resident resumes with the base in x1
   FEXC_SITE_FLDCW = 21,                     // slice1 stub (M2 task 4): an inline FLDCW's control word has other exception masks than the one
                                             // in the guest state: the resident runs the instruction (it steps it alone; in a step unit FLDCW is cut)
+  FEXC_SITE_LDMXCSR = 26,                   // slice1 stub: inline (V)LDMXCSR control/mask-change or reserved-bit fallback (brk #15)
+  FEXC_SITE_CR8 = 27,                       // slice1 stub: inline MOV CR8, r64 fallback (>= 16 or lowering TPR with IRR pending; brk #16)
 };
 inline constexpr uint32_t FEXC_NONE32 = 0xFFFFFFFFu;
 struct FexcSiteInfo {
@@ -304,7 +306,7 @@ constexpr unsigned FEXC_FAST_STRINGS_LOC = 23;
 // translated inline (patch 0032, the resident's exact formula), reading the vCPU's TSC offset at FEXC_TSC_OFFSET (FEX's
 // `_pad1`, which no FEX code uses; the resident writes it at every entry: frame::TSC_OFFSET on the host).
 inline FexcArg<bool, FEXC_ARG_TSC> fexc_tsc;
-constexpr uint32_t FEXC_TSC_OFFSET = 0xb8;
+constexpr uint32_t FEXC_TSC_OFFSET = 0xb8, FEXC_TSC_AUX = 0x48;
 // Profile slice1 (perf chunk 17): with `--cpl0` the plain SWAPGS (0f 01 f8) is translated inline (patch 0033), exchanging FEX's
 // gs_cached with IA32_KERNEL_GS_BASE, which the resident keeps at FEXC_KERNEL_GS_BASE (FEX's `L1Pointer`, which no generated
 // code uses) while a CPL-0 block runs (frame::KERNEL_GS_BASE on the host).
@@ -420,6 +422,7 @@ constexpr uint32_t FEXC_SIMD_FLAGS = 0x3f0 + 33, FEXC_X87_PENDING = 0x3f0 + 34;
 // FLDCW is translated when it keeps the exception masks (`FexcFldcwInline`): it ends the run and stores the word.
 constexpr uint32_t FEXC_X87_RUN = 0x3f0 + 36, FEXC_X87_FPCR = 0xb0;
 constexpr uint32_t FEXC_WATCH_ARMED = 0xb4;   // (frame::WATCH_ARMED: DR7 arms a breakpoint; a split stub reads it, fexc_sites.inc)
+constexpr uint32_t FEXC_CR8 = 0xb5, FEXC_IRR_ANY = 0xb6;   // CPL-0 cached TPR (`s.cpu.cr8 as u8`) and pending IRR indicator (inline MOV CR8)
 // M2 task 4, lazy x87 flags: where x87 ops run in runs, FPSR keeps the flags of the run's x87 instructions and nothing copies
 // them per op or per instruction. They are or-ed into the exception word where it is read or FPSR is taken back: a run's end,
 // FNSTSW (FexcX87Fold), and the resident's bank inside a run. An instruction that may have to drop its own flags saves FPSR's
@@ -455,6 +458,7 @@ inline bool fexc_x87_hold_wanted = false, fexc_x87_held = false, fexc_x87_fp_see
 // compiled again with every x87 instruction held (fexc.cpp), which is exact for any form.
 inline bool fexc_x87_hold_missing = false, fexc_x87_hold_all = false;
 inline bool FexcFldcwInline() { return fexc_slice1 && !fexc_step_unit && !FexcX87Exact() && uint64_t(fexc_x87_unmasked) == 0; }
+inline bool FexcLdmxcsrInline() { return fexc_slice1 && !fexc_step_unit; }
 enum : int { FEXC_RUN_CLOSED, FEXC_RUN_OPEN, FEXC_RUN_UNKNOWN };
 // fexc_x87_run_entry: what it is at the unit's entry (a JIT attempt that starts over starts from it again).
 // fexc_x87_run_top (M2 task 4, the second entry): the unit is 32-bit code with no x87 instruction and an SSE instruction that

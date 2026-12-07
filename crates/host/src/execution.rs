@@ -11348,6 +11348,53 @@ mod tests {
                 .unwrap()
                 .contains("frame access")
         );
+        // Inline MOV r64, CR8 and MOV CR8, r64 (--cpl0), and inline RDTSCP (--tsc).
+        for code in [
+            &[0x44, 0x0f, 0x20, 0xc0, 0xc3][..],
+            &[0x4c, 0x0f, 0x20, 0xc0, 0xc3],
+            &[0x45, 0x0f, 0x20, 0xc0, 0xc3],
+            &[0x44, 0x0f, 0x22, 0xc0, 0xc3],
+            &[0x4d, 0x0f, 0x22, 0xc1, 0xc3],
+        ] {
+            assert!(
+                matches!(compile(&mut c, code), Code::Block(b) if b.guest_insns == 2),
+                "{code:02x?}"
+            );
+            let Answer::Object(o) = c
+                .answers
+                .find(code, 0x1000, None, &c.gating())
+                .0
+                .unwrap()
+                .answer
+                .clone()
+            else {
+                panic!()
+            };
+            assert!(admission::admit(&o, 0x1000, code, u64::MAX, true, true).is_ok());
+            assert!(admission::admit(&o, 0x1000, code, u64::MAX, false, false).is_err());
+        }
+        c.tsc = true;
+        let rdtscp = [0x0f, 0x01, 0xf9, 0xc3];
+        assert!(matches!(compile(&mut c, &rdtscp), Code::Block(b) if b.guest_insns == 2));
+        let Answer::Object(o) = c
+            .answers
+            .find(&rdtscp, 0x1000, None, &c.gating())
+            .0
+            .unwrap()
+            .answer
+            .clone()
+        else {
+            panic!()
+        };
+        assert!(admission::admit(&o, 0x1000, &rdtscp, u64::MAX, true, true).is_ok());
+        assert!(
+            admission::admit(&o, 0x1000, &rdtscp, u64::MAX, true, false)
+                .err()
+                .unwrap()
+                .contains("RDTSC")
+        );
+        c.tsc = false;
+        assert!(matches!(compile(&mut c, &rdtscp), Code::System(_)));
         c.cpl0 = false;
         assert!(matches!(compile(&mut c, &code), Code::System(_)));
     }
@@ -11851,14 +11898,38 @@ mod tests {
                 "{code:02x?}"
             );
         }
-        assert_eq!(
-            block(&mut c, &[0x0f, 0xae, 0x10, 0xc3]).err(),
-            Some(exec::system::LDMXCSR)
-        );
-        assert_eq!(
-            block(&mut c, &[0xc5, 0xf8, 0xae, 0x17, 0xc3]).err(),
-            Some(exec::system::VLDMXCSR)
-        );
+        for (code, gated) in [
+            (&[0x0f, 0xae, 0x10, 0xc3][..], false),
+            (&[0xc5, 0xf8, 0xae, 0x17, 0xc3], true),
+        ] {
+            let b = block(&mut c, code).unwrap();
+            assert!(b.guest_insns >= 2, "{code:02x?}");
+            let Answer::Object(o) = c
+                .answers
+                .find(code, 0x1000, None, &c.gating())
+                .0
+                .unwrap()
+                .answer
+                .clone()
+            else {
+                panic!()
+            };
+            for cpl0 in [false, true] {
+                assert!(
+                    admission::admit(&o, 0x1000, code, u64::MAX, true, cpl0).is_ok(),
+                    "{code:02x?}"
+                );
+            }
+            if !gated {
+                c.sse_gated = true;
+                assert_eq!(block(&mut c, code).err(), Some(exec::system::SSE_GATED));
+                c.sse_gated = false;
+            } else {
+                c.avx_gated = true;
+                assert_eq!(block(&mut c, code).err(), Some(exec::system::AVX_GATED));
+                c.avx_gated = false;
+            }
+        }
         c.sse_gated = true;
         assert_eq!(
             block(&mut c, &[0x0f, 0xae, 0x18, 0xc3]).err(),

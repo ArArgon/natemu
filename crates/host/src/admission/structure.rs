@@ -529,6 +529,51 @@ fn x86_mov_from_cr2(insn: &[u8]) -> bool {
         _ => false,
     }
 }
+/// Inline MOV r64, CR8 (`--cpl0`): REX.R, 0f 20, ModRM with mod 11 and reg 0.
+fn x86_mov_from_cr8(insn: &[u8]) -> bool {
+    matches!(insn, [rex, 0x0f, 0x20, m] if rex & 0xf4 == 0x44 && m >> 3 == 0b11_000)
+}
+/// Inline MOV CR8, r64 (`--cpl0`): REX.R, 0f 22, ModRM with mod 11 and reg 0.
+fn x86_mov_to_cr8(insn: &[u8]) -> bool {
+    matches!(insn, [rex, 0x0f, 0x22, m] if rex & 0xf4 == 0x44 && m >> 3 == 0b11_000)
+}
+/// Inline (V)LDMXCSR: legacy NP `0f ae /2 m32` or VEX `VEX.L0.0F.WIG ae /2 m32`.
+fn x86_ldmxcsr(insn: &[u8], bits32: bool) -> bool {
+    let mut i = 0;
+    while i < insn.len() && matches!(insn[i], 0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0x67) {
+        i += 1;
+    }
+    let after_pfx = i;
+    if !bits32 && insn.get(i).is_some_and(|b| (0x40..=0x4f).contains(b)) {
+        i += 1;
+    }
+    if insn.get(i..i + 2) == Some(&[0x0f, 0xae]) {
+        return insn
+            .get(i + 2)
+            .is_some_and(|m| m >> 6 != 3 && (m >> 3) & 7 == 2);
+    }
+    let op_at = match insn.get(after_pfx) {
+        Some(0xc5)
+            if insn
+                .get(after_pfx + 1)
+                .is_some_and(|&b1| (!bits32 || b1 & 0xc0 == 0xc0) && b1 & 0x7f == 0x78) =>
+        {
+            after_pfx + 2
+        }
+        Some(0xc4)
+            if insn
+                .get(after_pfx + 1..after_pfx + 3)
+                .is_some_and(|b| b[0] & 0x1f == 1 && (!bits32 || b[0] & 0xc0 == 0xc0) && b[1] & 0x7f == 0x78) =>
+        {
+            after_pfx + 3
+        }
+        _ => return false,
+    };
+    insn.get(op_at) == Some(&0xae)
+        && insn
+            .get(op_at + 1)
+            .is_some_and(|m| m >> 6 != 3 && (m >> 3) & 7 == 2)
+}
 /// Perf P2: VERW m16 as fexc translates it (`--cpl0`): an optional REX, 0f 00, ModRM with reg 5 and a memory operand (its
 /// bytes after it).
 fn x86_verw(insn: &[u8]) -> bool {
@@ -1795,13 +1840,14 @@ impl<'a> Verifier<'a> {
                 {
                     return fail(at, "brk");
                 }
-                // Perf chunk 15: the virtual count, read at EL0 since CNTKCTL_EL1.EL0VCTEN (the value RDTSC gives the guest at
-                // any CPL without CR4.TSD, scaled), only inside an inline RDTSC (`--tsc`).
+                // Perf chunk 15: the virtual count, read at EL0 since CNTKCTL_EL1.EL0VCTEN (the value RDTSC/RDTSCP gives the
+                // guest without CR4.TSD, scaled), only inside an inline RDTSC (`0f 31`) or RDTSCP (`0f 01 f9`) (`--tsc`).
                 Insn::Counter(_) | Insn::Isb
                     if !(self.c.tsc
-                        && self
-                            .instruction(at)
-                            .is_some_and(|(g, _)| self.guest_insn(g) == [0x0f, 0x31])) =>
+                        && self.instruction(at).is_some_and(|(g, _)| {
+                            let b = self.guest_insn(g);
+                            b == [0x0f, 0x31] || b == [0x0f, 0x01, 0xf9]
+                        })) =>
                 {
                     if matches!(i, Insn::Counter(_)) {
                         return fail(at, "counter read outside an inline RDTSC");
@@ -1940,6 +1986,25 @@ impl<'a> Verifier<'a> {
                 .any(|&f| (offset, m.size) == (i64::from(f), 8));
             m.load && self.c.cpl0 && field && (!self.c.shape || insn.is_some_and(x86_verw))
         };
+        // Inline MOV r64, CR8 / MOV CR8, r64 (`--cpl0`) read CR8, read IRR_ANY, and store CR8.
+        let cr8 = || {
+            let insn = self.instruction(at).map(|(g, _)| self.guest_insn(g));
+            let load_cr8 = m.load
+                && (offset, m.size) == (i64::from(frame::CR8), 1)
+                && (!self.c.shape
+                    || insn.is_some_and(|b| x86_mov_from_cr8(b) || x86_mov_to_cr8(b)));
+            let write_cr8 = ((m.load && (offset, m.size) == (i64::from(frame::IRR_ANY), 1))
+                || (!m.load && (offset, m.size) == (i64::from(frame::CR8), 1)))
+                && (!self.c.shape || insn.is_some_and(x86_mov_to_cr8));
+            self.c.cpl0 && (load_cr8 || write_cr8)
+        };
+        // Inline (V)LDMXCSR updates frame::MXCSR when bits 31:6 match.
+        let ldmxcsr = || {
+            let insn = self.instruction(at).map(|(g, _)| self.guest_insn(g));
+            !m.load
+                && (offset, m.size) == (i64::from(frame::MXCSR), 4)
+                && (!self.c.shape || insn.is_some_and(|b| x86_ldmxcsr(b, self.c.bits32)))
+        };
         // M2: 32-bit code loads the ES, CS, SS and DS bases (FEX adds a named segment's base, and ES's for every string
         // destination): `frame::LEGACY_BASES`, which the resident holds at 0 while only flat segments run.
         let legacy = self.c.bits32 && m.load && inside(&frame::LEGACY_BASES);
@@ -1952,7 +2017,8 @@ impl<'a> Verifier<'a> {
             && (fields.iter().any(inside)
                 || legacy
                 || flag()
-                || (m.form == Form::Unsigned && (swapgs() || cr2() || verw())))
+                || (m.form == Form::Unsigned
+                    && (swapgs() || cr2() || verw() || cr8() || ldmxcsr())))
         {
             Ok(())
         } else {
@@ -3041,7 +3107,10 @@ impl Verifier<'_> {
         use object::kind::*;
         for i in 0..self.c.stubs.len() {
             let (st, c) = (self.c.stubs[i], self.checks[i]);
-            if !matches!(st.kind, SIMD | X87 | PENDING | DENORM | FLDCW | X87TAG | X87GUESS) {
+            if !matches!(
+                st.kind,
+                SIMD | X87 | PENDING | DENORM | FLDCW | X87TAG | X87GUESS | LDMXCSR | CR8
+            ) {
                 continue;
             }
             let at = st.native_offset;
@@ -3108,6 +3177,47 @@ impl Verifier<'_> {
                         return fail();
                     }
                     c.start - 12
+                }
+                LDMXCSR => {
+                    // Inline (V)LDMXCSR: `ldr w0, [x28, #MXCSR]; eor w0, w0, wN; and w0, w0, #0xffffffc0; cbnz w0, stub`,
+                    // followed by `msr fpsr, xzr; strb wzr, [x28, #SIMD_FLAGS]; str wN, [x28, #MXCSR]`.
+                    let ok = c.cond == Some(CBNZ_W)
+                        && c.start == c.end
+                        && words(3).is_some_and(|w| {
+                            let rn = (w[1] >> 16) & 31;
+                            w[0] == ldr_state(4, 0, frame::MXCSR)
+                                && w[1] & 0xffe0_ffff == 0x4a00_0000
+                                && w[2] == 0x121a_6400
+                                && self.word(c.end + 4) == 0xd51b_443f
+                                && self.word(c.end + 8) == ldr_state(1, 31, frame::SIMD_FLAGS) & !(1 << 22)
+                                && self.word(c.end + 12) == ldr_state(4, rn, frame::MXCSR) & !(1 << 22)
+                        });
+                    if !ok {
+                        return fail();
+                    }
+                    c.start - 12
+                }
+                CR8 => {
+                    // Inline MOV CR8, r64 (`--cpl0`): `ldrb w0, [x28, #CR8]; lsl w1, wN, #4; sub w0, w1, w0;
+                    // ldrb w2, [x28, #IRR_ANY]; and w0, w2, w0, lsr #31; orr x0, x0, xN, lsr #4; cbnz x0, stub`,
+                    // followed by `strb w1, [x28, #CR8]`.
+                    let ok = self.c.cpl0
+                        && c.cond == Some(CBNZ_X)
+                        && c.start == c.end
+                        && words(6).is_some_and(|w| {
+                            let rn = (w[1] >> 5) & 31;
+                            w[0] == ldr_state(1, 0, frame::CR8)
+                                && w[1] == (0x531c_6c01 | (rn << 5))
+                                && w[2] == 0x4b00_0020
+                                && w[3] == ldr_state(1, 2, frame::IRR_ANY)
+                                && w[4] == 0x0a40_7c40
+                                && w[5] == (0xaa40_1000 | (rn << 16))
+                                && self.word(c.end + 4) == ldr_state(1, 1, frame::CR8) & !(1 << 22)
+                        });
+                    if !ok {
+                        return fail();
+                    }
+                    c.start - 24
                 }
                 X87GUESS => {
                     // M2 task 4, a unit compiled for an x87 stack top and tag byte: `ldrb w0, [x28, #TOP]; ldrb w1, [x28, #FTW];

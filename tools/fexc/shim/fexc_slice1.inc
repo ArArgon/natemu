@@ -328,9 +328,8 @@ inline Verdict Avx(uint8_t map, uint8_t pp, uint8_t L, uint8_t W, uint8_t vvvv, 
   // `system::GATHER`); AVX-gated first. FEX's gather (an element loop with no per-element site and no partial mask) is not used.
   // (Gather plan: with `--bulk` in 64-bit code, the cut is lifted in Classify and natemu's inline lowering runs instead.)
   if (gather) { Verdict v = Sys("vgather*/vpgather*: the resident's element-by-element gather"); v.avx = true; return v; }
-  // VLDMXCSR m32: the resident's LDMXCSR transaction (the host's VLDMXCSR: no CR0.EM/CR4.OSFXSR gating, the AVX gating being
-  // this cut's). Perf chunk 25: VSTMXCSR m32 (VEX.L 0, VEX.vvvv 1111b: else #UD above) translated as STMXCSR, AVX-gated.
-  if (mxcsr && reg == 2) { Verdict v = Sys("vldmxcsr (the resident's MXCSR transaction)"); v.avx = true; return v; }
+  // VLDMXCSR m32: inline (V)LDMXCSR when FexcLdmxcsrInline() (still AVX-gated above), else the resident's transaction.
+  if (mxcsr && reg == 2 && !FexcLdmxcsrInline()) { Verdict v = Sys("vldmxcsr (the resident's MXCSR transaction)"); v.avx = true; return v; }
   Verdict v = Allow();
   v.avx = true;
   v.align = mod != 3 && (r & ALIGN);
@@ -664,8 +663,14 @@ inline Verdict Classify(const DecodedInst& d, bool decoded) {
       v = Uns("SSE form with several mandatory prefixes (66 with F2/F3, or F2 with F3)");
     else if (v.kind == ALLOW && map == 1 && fexpfx != pfx && !(op >= 0x71 && op <= 0x73))
       v = Uns("SSE form FEX decoded under another mandatory prefix");
-    // LDMXCSR m32 (0f ae /2): MXCSR is the resident's (its gating, #GP for reserved bits, the new controls re-key the code).
-    if (d.FexcMap == FEXC_MAP_TWO && op == 0xAE && has_modrm && mod != 3 && reg == 2) return Sys("ldmxcsr");
+    // LDMXCSR m32 (0f ae /2, no 66/F2/F3): inline when FexcLdmxcsrInline() (gated as SSE below), else the resident's transaction.
+    if (d.FexcMap >= FEXC_MAP_TWO && d.FexcMap <= FEXC_MAP_TWO_66 && op == 0xAE && has_modrm && mod != 3 && reg == 2 &&
+        FexcLdmxcsrInline() && !(f & (DecodeFlags::FLAG_OPERAND_SIZE | DecodeFlags::FLAG_REP_PREFIX | DecodeFlags::FLAG_REPNE_PREFIX))) {
+      v = Allow();
+      v.simd = true;
+    } else if (d.FexcMap == FEXC_MAP_TWO && op == 0xAE && has_modrm && mod != 3 && reg == 2) {
+      return Sys("ldmxcsr");
+    }
     // Perf chunk 25: STMXCSR m32 (0f ae /3, no 66/F2/F3) is translated (FEX's STMXCSR under slice1: `FexcMxcsr`, the value the
     // resident would store after banking the flags), gated as every SSE form (CR0.EM, CR4.OSFXSR: #UD; CR0.TS: #NM; the
     // host's --sse-gated cut); its store is an access site (#PF, #GP/#SS, #AC at CPL 3, data breakpoints).
@@ -930,6 +935,10 @@ inline bool PlainRdtsc(const DecodedInst& d) {
 inline bool PlainSwapgs(const DecodedInst& d) {
   return d.FexcMap == FEXC_MAP_TWO && d.OPRaw == 0x01 && d.ModRM == 0xF8 && d.InstSize == 3;
 }
+// The three-byte RDTSCP (0f 01 f9, no prefix), translated inline under `--tsc` (reading FEXC_TSC_AUX into ECX).
+inline bool PlainRdtscp(const DecodedInst& d) {
+  return d.FexcMap == FEXC_MAP_TWO && d.OPRaw == 0x01 && d.ModRM == 0xF9 && d.InstSize == 3;
+}
 // Perf chunk 26: MOV r64, CR2 (0f 20 /r with reg 2 and mod 11; no prefix but a REX without R, which would name CR10, #UD),
 // translated inline in a CPL-0 request (FEX's FexcMovFromCROp: a load of FEXC_CR2): at CPL 0 it never faults (#GP(0) needs CPL
 // > 0; LOCK, 66, F2 or F3 and every other control register stay the resident's, as does a ModRM with mod other than 11,
@@ -939,6 +948,19 @@ inline bool PlainMovFromCr2(const DecodedInst& d) {
   if (d.InstSize == 3) return true;
   const uint8_t* b = fexc_guest_bytes(d.PC, d.InstSize);
   return d.InstSize == 4 && b && (b[0] & 0xF4) == 0x40;
+}
+// MOV r64, CR8 (REX.R 0f 20 /0 with reg 0 and mod 11, ModRM 0xc0..0xc7), translated inline in a CPL-0 request.
+inline bool PlainMovFromCr8(const DecodedInst& d) {
+  if (d.FexcMap != FEXC_MAP_TWO || d.OPRaw != 0x20 || d.ModRM >> 3 != 0x18 || d.InstSize != 4) return false;
+  const uint8_t* b = fexc_guest_bytes(d.PC, d.InstSize);
+  return b && (b[0] & 0xF4) == 0x44;
+}
+// MOV CR8, r64 (REX.R 0f 22 /0 with reg 0 and mod 11, ModRM 0xc0..0xc7), translated inline in a CPL-0 request.
+// Kept out of Follows() so `STI; MOV CR8, r64` stays resident.
+inline bool PlainMovToCr8(const DecodedInst& d) {
+  if (d.FexcMap != FEXC_MAP_TWO || d.OPRaw != 0x22 || d.ModRM >> 3 != 0x18 || d.InstSize != 4) return false;
+  const uint8_t* b = fexc_guest_bytes(d.PC, d.InstSize);
+  return b && (b[0] & 0xF4) == 0x44;
 }
 // Perf P2: VERW m16 (0f 00 /5, a memory operand) with no prefix but a REX (the forms FexcVerwOp translates), in a CPL-0
 // request and never as its block's first instruction: its slow path exits to its own RIP, where a block starting with it
@@ -957,8 +979,8 @@ inline bool PlainVerw(const DecodedInst& d) {
 inline bool Follows(const DecodedInst* n, bool failed) {
   if (!n || failed || !n->TableInfo) return false;
   if (PlainFlag(*n, 0xFA)) return true;
-  if (PlainRdtsc(*n)) return fexc_tsc;
-  if (PlainSwapgs(*n)) return true;   // only reached under --cpl0 (an inline STI)
+  if (PlainRdtsc(*n) || PlainRdtscp(*n)) return fexc_tsc;
+  if (PlainSwapgs(*n) || PlainMovFromCr8(*n)) return true;   // only reached under --cpl0 (an inline STI)
   if (Classify(*n, true).kind != ALLOW) return false;
   const uint8_t op = n->OPRaw;
   const bool primary = n->FexcMap == FEXC_MAP_PRIMARY;
@@ -995,8 +1017,11 @@ inline bool Cut(const Frontend::Decoder::DecodedBlockStatus status, bool last, b
     return false;
   }
   if (decoded && PlainRdtsc(d) && fexc_tsc) return false;
+  if (decoded && PlainRdtscp(d) && fexc_tsc) return false;
   if (decoded && PlainSwapgs(d) && fexc_cpl0) return false;
   if (decoded && PlainMovFromCr2(d) && fexc_cpl0) return false;
+  if (decoded && PlainMovFromCr8(d) && fexc_cpl0) return false;
+  if (decoded && PlainMovToCr8(d) && fexc_cpl0) return false;
   if (decoded && !first && !fexc_self_exits && PlainVerw(d) && fexc_cpl0) return fexc_self_exits = 2, false;
   Verdict v = Classify(d, decoded);
   // I10 review: a #UD encoding FEX did not decode (it stops at the byte it does not know) is #UD once the instruction is

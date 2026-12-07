@@ -45,7 +45,7 @@ pub const NO_REG: u8 = 0xff;
 pub mod kind {
     /// A check stub's site (its native offset is the stub's first word): the kinds admission takes as stubs.
     pub const fn is_stub_kind(k: u8) -> bool {
-        matches!(k, SEGMENT | GUARD | SPLIT | DIVIDE | ALIGN | SIMD | X87 | PENDING | DENORM | STACK | FLDCW | X87TAG | X87GUESS)
+        matches!(k, SEGMENT | GUARD | SPLIT | DIVIDE | ALIGN | SIMD | X87 | PENDING | DENORM | STACK | FLDCW | X87TAG | X87GUESS | LDMXCSR | CR8)
     }
     pub const LOAD: u8 = 0;
     pub const STORE: u8 = 1;
@@ -110,6 +110,10 @@ pub mod kind {
     /// record, and this stub (`brk #14`) when that fails. The resident judges the operand and resumes at native offset `imm`
     /// with the segment's base in x1. `guest_offset2` is the native offset of the check's `sub x2, x2, #width`.
     pub const SEGMENT: u8 = 25;
+    /// Inline (V)LDMXCSR control/mask-change or reserved-bit fallback (`brk #15`): steps the instruction in the resident.
+    pub const LDMXCSR: u8 = 26;
+    /// Inline MOV CR8, r64 fallback (`brk #16`, value >= 16 or lowering TPR with IRR pending): steps the instruction.
+    pub const CR8: u8 = 27;
 }
 /// [`Site::segment`] of an access through FS or GS in a 32-bit object (the x86 segment register numbers); 64-bit objects
 /// have only [`SEG_DS`] and [`SEG_SS`].

@@ -384,7 +384,7 @@ uint32_t MmioRecord(const FexcSiteInfo& s, uint64_t rip) {
   return 0;
 }
 const char* const KindName[] = {"load", "store", "load_pair", "store_pair", "push", "pop", "guard", "split", "push_pair", "pop_pair", "other", "divide", "swap", "atomic", "align",
-                                "simd", "x87", "pending", "fma", "denorm", "stack", "fldcw", "x87tag", "x87guess", "x87map", "segment"};
+                                "simd", "x87", "pending", "fma", "denorm", "stack", "fldcw", "x87tag", "x87guess", "x87map", "segment", "ldmxcsr", "cr8"};
 const char* const ExtendName[] = {"none", "uxtw", "sxtw", "sxtx"};
 const char* const RmwName[] = {"none", "load", "store"};
 const char* const OrderingName[] = {"plain", "acquire", "release"};

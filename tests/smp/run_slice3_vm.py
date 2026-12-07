@@ -1664,6 +1664,32 @@ def x2_cases():
         at = base + len(ref.assemble(text.rsplit('\n', 1)[0]))
         post = f'svr 0x1ff\npost {base + 1:#x} 0x40\n' if name == 'masked' else ''  # X3: an enabled APIC, so IF alone masks it
         cases.append((f'x2-hlt-{name}', f'cpl 0\nrip {base:#x}\n{post}code {code.hex()}\n', halted(at)))
+    # Inline MOV CR8 (read/write, #GP on >=16, TPR unmasking a posted LAPIC interrupt via brk #16).
+    cr8_rw = ('mov eax, 5\nmov cr8, rax\nmov r8, cr8\nmov r9d, 0xf\nmov cr8, r9\n'
+              'mov rcx, cr8\nxor eax, eax\nmov cr8, rax\nmov rdx, cr8\ncmp r11, r11')
+    cases.append(('x2-cr8-inline', f'cpl 0\nrip {base:#x}\ncode {ref.assemble(cr8_rw).hex()}\n', reached(r8=5, rcx=0xf, rdx=0)))
+    cr8_gp, clab = ref.assemble('mov eax, 16\ngp: mov cr8, rax\ncmp r11, r11', labels=True)
+    cases.append(('x2-cr8-gp', f'cpl 0\nrip {base:#x}\ncode {cr8_gp.hex()}\n', fault(13, base + clab['gp'])))
+    cr8_unmask, ulab = ref.assemble(
+        'mov eax, 5\nmov cr8, rax\nhook: nop\nmov eax, 4\nmov cr8, rax\n'
+        'mov eax, 3\nmov cr8, rax\nafter: nop\ncmp r11, r11', labels=True)
+    cases.append(('x2-cr8-unmask', f"cpl 0\nrflags 0x202\nrip {base:#x}\nsvr 0x1ff\npost {base + ulab['hook']:#x} 0x40\n"
+                  f"code {cr8_unmask.hex()}\n", fault(0x40, base + ulab['after'])))
+    cr8_if0, ilab = ref.assemble(
+        'mov eax, 5\nmov cr8, rax\nhook: nop\nmov eax, 3\nmov cr8, rax\nmov rbx, cr8\ncmp r11, r11', labels=True)
+    cases.append(('x2-cr8-unmask-if0', f"cpl 0\nif 0\nrip {base:#x}\nsvr 0x1ff\npost {base + ilab['hook']:#x} 0x40\n"
+                  f"code {cr8_if0.hex()}\n", reached(rbx=3)))
+    # Inline (V)LDMXCSR: sticky-flag changes inline, control-bit change via brk #15, reserved bit -> #GP(0).
+    mx_vals = b''.join(v.to_bytes(4, 'little') for v in (0x1f85, 0x1f80, 0x5f80, 0x11f80)).hex()
+    ldmx_code = ('mov ebx, 0x200000\nldmxcsr [rbx]\nstmxcsr [rbx+16]\nvldmxcsr [rbx+4]\nvstmxcsr [rbx+20]\n'
+                 'ldmxcsr [rbx+8]\nvstmxcsr [rbx+24]\nmov eax, [rbx+16]\nmov ecx, [rbx+20]\nmov edx, [rbx+24]\ncmp r11, r11')
+    cases.append(('x2-ldmxcsr-inline', f'cpl 0\nsse 1\nxcr0 7\nmxcsr 0x1f80\nrip {base:#x}\n'
+                  f'region 0x200000 0x1000\nmemory 0x200000 {mx_vals}\ncode {ref.assemble(ldmx_code).hex()}\n',
+                  reached(rax=0x1f85, rcx=0x1f80, rdx=0x5f80)))
+    ldmx_gp, mlab = ref.assemble('mov ebx, 0x200000\ngp: ldmxcsr [rbx+12]\ncmp r11, r11', labels=True)
+    cases.append(('x2-ldmxcsr-gp', f'cpl 0\nsse 1\nxcr0 7\nmxcsr 0x1f80\nrip {base:#x}\n'
+                  f'region 0x200000 0x1000\nmemory 0x200000 {mx_vals}\ncode {ldmx_gp.hex()}\n',
+                  fault(13, base + mlab['gp'])))
     cases += ac_cases(fault, reached, refused)
     return cases
 

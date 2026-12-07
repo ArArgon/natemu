@@ -1288,11 +1288,12 @@ fn sys_boundary_ok(s: &mut State) -> bool {
     {
         return false;
     }
-    // The live IF at CPL 0 is the frame page's byte (what `bank` reads); `events::none` reads the record's, stale since
-    // the last full entry (and rewritten by the next bank).
+    // The live IF and CR8 at CPL 0 are the frame page's bytes (what `bank` reads); `events::none` reads the record's,
+    // stale since the last full entry (and rewritten by the next bank).
     if s.cpu.cpl == 0 {
         let live = unsafe { (FRAME_VA as *const u8).add(frame::IF as usize).read_volatile() } != 0;
         s.cpu.rflags = s.cpu.rflags & !RFLAGS_IF | if live { RFLAGS_IF } else { 0 };
+        s.cpu.cr8 = u64::from(unsafe { (FRAME_VA as *const u8).add(frame::CR8 as usize).read_volatile() });
     }
     events::none(s)
 }
@@ -1579,6 +1580,12 @@ unsafe fn try_frame_sys(
                 }
                 cr8_old_tpr = Some(s.cpu.cr8);
                 s.cpu.cr8 = v << 4;
+                // SAFETY: FRAME_VA is mapped EL1 RW; CR8 is a 1-byte field inside it.
+                unsafe {
+                    (FRAME_VA as *mut u8)
+                        .add(frame::CR8 as usize)
+                        .write_volatile(s.cpu.cr8 as u8)
+                };
             }
             system::LDMXCSR | system::VLDMXCSR => {
                 if compat || !unsafe { try_frame_ldmxcsr(frame_ptr, s, rip, &i) } {
@@ -2073,12 +2080,13 @@ fn fast_boundary_decline(s: &mut State) -> Option<usize> {
     if lapic::due() {
         return Some(fast_decline::LAPIC);
     }
-    // The live IF at CPL 0 is the frame page's byte (what `bank` reads); `events::none` reads the record's, stale since the last
+    // The live IF and CR8 at CPL 0 are the frame page's bytes (what `bank` reads); `events::none` reads the record's, stale since the last
     // full entry (and rewritten by the next bank).
     if s.cpu.cpl == 0 {
         // SAFETY: the frame page is mapped EL1 read/write at FRAME_VA.
         let live = unsafe { (FRAME_VA as *const u8).add(frame::IF as usize).read_volatile() } != 0;
         s.cpu.rflags = s.cpu.rflags & !RFLAGS_IF | if live { RFLAGS_IF } else { 0 };
+        s.cpu.cr8 = u64::from(unsafe { (FRAME_VA as *const u8).add(frame::CR8 as usize).read_volatile() });
     }
     if !events::none(s) {
         return Some(fast_decline::EVENT);
@@ -4440,13 +4448,16 @@ unsafe fn try_enter(s: &mut State, target_id: Option<u32>) {
             .byte_add(frame::KERNEL_GS_BASE as usize)
             .write_volatile(kernel_gs)
     };
-    // Perf chunk 26: CR2, which a CPL-0 block's inline MOV r64, CR2 reads there; 0 at CPL > 0; never read back (only the
-    // resident changes CR2: a #PF delivery or MOV to CR2, each followed by an entry).
+    // Perf chunk 26: CR2 and CPL-0 CR8 cached in the frame page for inline MOV r64, CR2 / MOV CR8; 0 at CPL > 0.
     let cr2 = if s.cpu.cpl == 0 { s.cpu.cr2 } else { 0 };
+    let cr8 = if s.cpu.cpl == 0 { s.cpu.cr8 as u8 } else { 0 };
     unsafe {
         (FRAME_VA as *mut u64)
             .byte_add(frame::CR2 as usize)
-            .write_volatile(cr2)
+            .write_volatile(cr2);
+        (FRAME_VA as *mut u8)
+            .add(frame::CR8 as usize)
+            .write_volatile(cr8);
     };
     // Perf P2: the GDT a CPL-0 block's inline VERW reads: base and limit less 7 when every whole descriptor inside the limit
     // lies in one page at a canonical address (base 8-aligned, [base, base + limit] canonical without wrapping), else 0 and
@@ -4495,11 +4506,14 @@ unsafe fn try_enter(s: &mut State, target_id: Option<u32>) {
             .byte_add(frame::MXCSR as usize)
             .write_volatile(s.cpu.mxcsr as u32)
     };
-    // Perf chunk 15: the TSC offset an inline RDTSC adds ([`tsc`]); never read back (WRMSR of the TSC is a transaction).
+    // Perf chunk 15 / RDTSCP: TSC offset and low 32 bits of MSR_TSC_AUX; never read back (WRMSR is a transaction).
     unsafe {
         (FRAME_VA as *mut u64)
             .byte_add(frame::TSC_OFFSET as usize)
-            .write_volatile(msr_get(cpu::msr(cpu::MSR_TSC).unwrap()))
+            .write_volatile(msr_get(cpu::msr(cpu::MSR_TSC).unwrap()));
+        (FRAME_VA as *mut u32)
+            .byte_add(frame::TSC_AUX as usize)
+            .write_volatile(msr_get(cpu::msr(cpu::MSR_TSC_AUX).unwrap()) as u32);
     };
     // I5c: the SIMD flag byte (banked into MXCSR at every resident entry) and the x87 instruction's pending flags (an
     // instruction that did not complete leaves its own there) start empty.
@@ -6377,6 +6391,7 @@ fn bank(cpu: &mut Cpu, f: &NativeFrame, nzcv: u64, cf_inverted: bool) {
             cpu::msr(cpu::MSR_KERNEL_GS_BASE).unwrap(),
             base(frame::KERNEL_GS_BASE),
         );
+        cpu.cr8 = u64::from(byte(frame::CR8));
     }
     // M2 task 4: FCW's rounding and precision controls, which a translated FLDCW writes in the page; the exception masks
     // are the bank's (a FLDCW changing them is the resident's, and a CPL-3 store into the page must not change the identity).
@@ -6394,12 +6409,22 @@ const RFLAGS_IF: u64 = 1 << 9;
 /// take was taken by [`find`]'s look at this boundary (the step block, entered with an event a shadow holds, has no inline
 /// STI: steps are compiled without `--cpl0`).
 fn post_pending(s: &State, entry: bool) {
-    let pending = u8::from(!(entry && s.cpu.rflags & RFLAGS_IF != 0) && events::held(s));
-    // SAFETY: the frame page is mapped EL1 read/write at FRAME_VA; the byte lies inside it.
+    let irr = s.cpu.cpl == 0 && events::irr_any(s);
+    let held_if = if !entry && s.cpu.cpl == 0 {
+        let live_cr8 = unsafe { (FRAME_VA as *const u8).add(frame::CR8 as usize).read_volatile() };
+        events::held(s) || (irr && live_cr8 != s.cpu.cr8 as u8)
+    } else {
+        events::held(s)
+    };
+    let pending = u8::from(!(entry && s.cpu.rflags & RFLAGS_IF != 0) && held_if);
+    // SAFETY: the frame page is mapped EL1 read/write at FRAME_VA; these bytes lie inside it.
     unsafe {
         (FRAME_VA as *mut u8)
             .add(frame::EVENT_PENDING as usize)
             .write_volatile(pending);
+        (FRAME_VA as *mut u8)
+            .add(frame::IRR_ANY as usize)
+            .write_volatile(u8::from(irr));
         // M2 task 4: with a breakpoint armed, a store that crosses a page takes its stub's `brk` ([`frame::WATCH_ARMED`]).
         (FRAME_VA as *mut u8)
             .add(frame::WATCH_ARMED as usize)
@@ -7086,6 +7111,8 @@ unsafe fn aborted_slow(f: &NativeFrame, esr: u64, far: u64, elr: u64, spsr: u64)
                     object::kind::FLDCW => brk(11),
                     object::kind::X87TAG => brk(12),
                     object::kind::X87GUESS => brk(13),
+                    object::kind::LDMXCSR => brk(15),
+                    object::kind::CR8 => brk(16),
                     // S4: a watchpoint (EC 0x34, from EL0) at an access site: FAR names a watched byte, not necessarily the access's.
                     _ if esr >> 26 == 0x34 => !matches!(site.kind, object::kind::OTHER),
                     _ => {
@@ -7262,9 +7289,13 @@ unsafe fn aborted_slow(f: &NativeFrame, esr: u64, far: u64, elr: u64, spsr: u64)
                 cache::control().stack_checks += 1;
                 step_from(s, f, b, &site)
             }
-            // M2 task 4: a translated FLDCW whose word changes the exception masks: the instruction runs alone, as the
-            // resident's transaction (a one-instruction unit cuts it).
-            object::kind::FLDCW if b.flags & cache::STEP == 0 => step_from(s, f, b, &site),
+            // M2 task 4: a translated FLDCW whose word changes the exception masks (or inline LDMXCSR / CR8 fallback):
+            // the instruction runs alone, as the resident's transaction (a one-instruction unit cuts it).
+            object::kind::FLDCW | object::kind::LDMXCSR | object::kind::CR8
+                if b.flags & cache::STEP == 0 =>
+            {
+                step_from(s, f, b, &site)
+            }
             // M2 task 4: an x87 stack fault found by the instruction's check at its start: the instruction runs alone (its
             // one-instruction unit has no such check: it computes the masked response).
             object::kind::X87TAG if b.flags & cache::STEP == 0 => step_from(s, f, b, &site),

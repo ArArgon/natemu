@@ -108,6 +108,14 @@ pub(super) fn none(s: &State) -> bool {
 /// next boundary's `lapic::poll`). Such an interrupt, with IF = 0 when it fell due, is taken at the first block exit after
 /// the inline STI's next instruction rather than right after it: later than an interrupt already pending would be, which
 /// the SDM permits for one recognised after the STI (the timer's expiry is asynchronous to the instruction stream).
+/// Whether any LAPIC IRR or PIC LINT0 vector bit is pending (checked by inline MOV CR8 writes via `frame::IRR_ANY`).
+pub(super) fn irr_any(s: &State) -> bool {
+    use core::mem::offset_of;
+    let w = |field: usize| word(s, field).load(core::sync::atomic::Ordering::Relaxed);
+    let v = offset_of!(Events, vectors);
+    (w(v) | w(v + 8) | w(v + 16) | w(v + 24) | w(offset_of!(Events, lint0))) != 0
+}
+
 pub(super) fn held(s: &State) -> bool {
     use core::mem::offset_of;
     let w = |field: usize| word(s, field).load(core::sync::atomic::Ordering::Relaxed);

@@ -56,7 +56,8 @@ constexpr bool LoadsIntoCase(FEXCore::IR::IROps Op) {
 // state before the instruction.
 constexpr bool CheckOpCase(FEXCore::IR::IROps Op) {
   return Op == FEXCore::IR::OP_FEXCSEGMENTBASE || Op == FEXCore::IR::OP_FEXCSIMDCHECK || Op == FEXCore::IR::OP_FEXCX87CHECK || Op == FEXCore::IR::OP_FEXCSIMDCHECKDE ||
-         Op == FEXCore::IR::OP_FEXCX87CHECKDE || Op == FEXCore::IR::OP_FEXCFLDCW || Op == FEXCore::IR::OP_FEXCX87TAG || Op == FEXCore::IR::OP_FEXCX87GUESS;   // (FLDCW's stub, the x87 stack check's: M2 task 4)
+         Op == FEXCore::IR::OP_FEXCX87CHECKDE || Op == FEXCore::IR::OP_FEXCFLDCW || Op == FEXCore::IR::OP_FEXCX87TAG || Op == FEXCore::IR::OP_FEXCX87GUESS ||   // (FLDCW's stub, the x87 stack check's: M2 task 4)
+         Op == FEXCore::IR::OP_FEXCLDMXCSR || Op == FEXCore::IR::OP_FEXCCR8WRITE;
 }
 // AFP accurate plan, chunk 4: the FMA NaN check is no fault point (the resident resumes after it, no guest exception comes of it), but for
 // register allocation it is as a check: no value is coalesced into its static register across it (the guest register is written only after
@@ -1223,7 +1224,7 @@ inline bool KeepsStaticFPRs(FEXCore::IR::IROps Op) {
   case OP_ADCNZCV: case OP_SBBNZCV: case OP_SUBWITHFLAGS: case OP_CMPPAIRZ: case OP_SUBNZCV: case OP_ANDWITHFLAGS: case OP_TESTNZ:
   case OP_TESTZ: case OP_SHIFTFLAGS: case OP_ROTATEFLAGS: case OP_FCMP: case OP_FEXCSIMDCHECK: case OP_FEXCX87CHECK:
   case OP_FEXCSIMDCHECKDE: case OP_FEXCX87CHECKDE: case OP_FEXCKEEP: case OP_FEXCFLUSH: case OP_FEXCMXCSR: case OP_FEXCREPSTOS: case OP_FEXCREPMOVS: case OP_FEXCX87SVC:
-  case OP_FEXCFMACHECK: case OP_FEXCGATHERLOAD:
+  case OP_FEXCFMACHECK: case OP_FEXCGATHERLOAD: case OP_FEXCLDMXCSR: case OP_FEXCCR8WRITE:
     return true;
   default: return false;
   }

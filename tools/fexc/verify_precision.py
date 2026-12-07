@@ -315,7 +315,7 @@ def df_stores(d, insns, dis, order):
 
 STUBS = check_sites.STUBS
 BRANCH = re.compile(r'(b|b\.\w+|cbz|cbnz|tbz|tbnz)\s+(?:([wx]\d+),\s+)?(?:#(0x[0-9a-f]+|\d+),\s+)?0x([0-9a-f]+)$')
-STUB_WORD = {'guard': 'brk #0x1', 'split': 'brk #0x2', 'divide': 'brk #0x3', 'align': 'brk #0x4', 'stack': 'brk #0xa', 'fldcw': 'brk #0xb', 'x87tag': 'brk #0xc', 'x87guess': 'brk #0xd', 'segment': 'brk #0xe'}
+STUB_WORD = {'guard': 'brk #0x1', 'split': 'brk #0x2', 'divide': 'brk #0x3', 'align': 'brk #0x4', 'stack': 'brk #0xa', 'fldcw': 'brk #0xb', 'x87tag': 'brk #0xc', 'x87guess': 'brk #0xd', 'segment': 'brk #0xe', 'ldmxcsr': 'brk #0xf', 'cr8': 'brk #0x10'}
 M64 = (1 << 64) - 1
 
 
@@ -476,6 +476,18 @@ def guards(d, dis, order):
                                                 dis.get(t - 16) == 'ldrb w0, [x28, #0x41b]'):
                 out.append(f'stub +{at} (x87guess): its check is not `ldrb w0, [x28, #0x41b]; ldrb w1, [x28, #0x4b2]; orr w0, w1, w0, lsl #8; sub w0, w0, #V; cbnz w0`')
             elif s['kind'] == 'x87guess':
+                ok.add(t)
+            if s['kind'] == 'ldmxcsr' and not (dis.get(t) == f'cbnz w0, {at:#x}' and dis.get(t - 4) == 'and w0, w0, #0xffffffc0' and
+                                               re.fullmatch(r'eor w0, w0, w\d+', dis.get(t - 8, '')) and dis.get(t - 12) == 'ldr w0, [x28, #0x3cc]'):
+                out.append(f'stub +{at} (ldmxcsr): its check is not `ldr w0, [x28, #0x3cc]; eor w0, w0, wN; and w0, w0, #0xffffffc0; cbnz w0`')
+            elif s['kind'] == 'ldmxcsr':
+                ok.add(t)
+            if s['kind'] == 'cr8' and not (dis.get(t) == f'cbnz x0, {at:#x}' and re.fullmatch(r'orr x0, x0, x\d+, lsr #4', dis.get(t - 4, '')) and
+                                           dis.get(t - 8) == 'and w0, w2, w0, lsr #31' and dis.get(t - 12) == 'ldrb w2, [x28, #0xb6]' and
+                                           dis.get(t - 16) == 'sub w0, w1, w0' and re.fullmatch(r'lsl w1, w\d+, #4', dis.get(t - 20, '')) and
+                                           dis.get(t - 24) == 'ldrb w0, [x28, #0xb5]'):
+                out.append(f'stub +{at} (cr8): its check is not the CR8 check')
+            elif s['kind'] == 'cr8':
                 ok.add(t)
     cost['stub'] = len(stubs)
     stub_words = set(stubs) | {o for words in probes.values() for o in words}
@@ -913,7 +925,7 @@ def entry_and_branches(d, dis, order):
         guest_state = guest_state or (acc and acc[2] == 'x28' and acc[0] == 'load' and acc[3] is None and acc[5] == 'none' and
                                       any(f <= acc[4] and acc[4] + acc[1] <= f + n for f, n in GUEST_STATE_BASES + (((976, 16),) if d['input']['bitness'] == 32 else ())))   # M2: 32-bit code also loads es/cs/ss/ds_cached (frame::LEGACY_BASES)
         inside = lambda fields: acc and acc[3] is None and acc[5] == 'none' and any(f <= acc[4] and acc[4] + acc[1] <= f + n for f, n in fields)
-        guest_state = guest_state or (acc and acc[2] == 'x28' and (inside(X87_STATE) or inside(X87_RUN_STATE) or inside(AVX_HIGH) or inside((X87_FCW,))))   # (FCW: a translated FLDCW stores it, M2 task 4)
+        guest_state = guest_state or (acc and acc[2] == 'x28' and (inside(X87_STATE) or inside(X87_RUN_STATE) or inside(AVX_HIGH) or inside((X87_FCW,)) or inside(((0x3cc, 4), (0xb5, 1))) or (acc[0] == 'load' and inside(((0x48, 4), (0xb6, 1))))))   # (FCW/MXCSR/CR8/TSC_AUX/IRR_ANY)
         if acc and acc[2] in ('x28', 'sp') and not guest_state:
             out.append(f'+{off} "{dis[off]}" accesses emulator data ({acc[2]})')
         if re.fullmatch(r'ldr\w* \w+, 0x[0-9a-f]+', dis[off]):
