@@ -92,6 +92,41 @@ pub(super) unsafe fn trap(f: *mut NativeFrame, esr: u64, elr: u64, spsr: u64) ->
         };
         let at = cache::native_offset(b, elr);
         let s = &*record();
+        // Fix 2 (trap-once sticky FP flags): record the cleared flag via a one-word re-run and disarm its FPCR enable.
+        // If the same guest instruction still has an un-executed memory access (e.g., narrowing `fstp`), step the guest
+        // instruction without `--fp-trap-flags` so any memory fault takes priority before sticky flags are committed.
+        if s.fp_trap_flags != 0 {
+            let sites = cache::sites(b);
+            let idx = sites.partition_point(|site| u64::from(site.native_offset) <= at);
+            if let Some(&site) = sites[idx..].iter().find(|site| {
+                matches!(
+                    site.kind,
+                    object::kind::LOAD
+                        | object::kind::STORE
+                        | object::kind::LOAD_PAIR
+                        | object::kind::STORE_PAIR
+                        | object::kind::PUSH
+                        | object::kind::POP
+                        | object::kind::PUSH_PAIR
+                        | object::kind::POP_PAIR
+                        | object::kind::SWAP
+                        | object::kind::ATOMIC
+                )
+            }) && u64::from(site.insn_native_offset) <= at
+            {
+                super::step_fp_site(f, elr, b, site);
+            }
+            let r = rerun();
+            (*r).fpcr = (*f).fpcr;
+            (*r).fpsr = (*f).fpsr;
+            core::ptr::write_volatile(&raw mut (*r).active, 2);
+            let resume_frame = &raw mut (*shared()).captured;
+            crate::record::copy_frame(resume_frame, f);
+            (*resume_frame).fpcr = (*f).fpcr & !FPTRAPS_MASK;
+            (*resume_frame).fpsr = 0;
+            step(true);
+            resume(s, resume_frame, elr, spsr | SPSR_SS | SPSR_I)
+        }
         // The FMA NaN check: a site of kind FMA at this very word (the compare itself is skipped, no flag is added).
         let sites = cache::sites(b);
         if let Ok(i) = sites.binary_search_by_key(&at, |site| u64::from(site.native_offset)) {
@@ -210,11 +245,37 @@ pub(super) unsafe fn stepped(elr: u64, spsr: u64) -> ! {
         step(false);
         let r = rerun();
         let frame = &raw mut (*shared()).captured;
+        let s = &*record();
+        if core::ptr::read_volatile(&raw const (*r).active) == 2 {
+            let raised = (*frame).fpsr & 0x1f;
+            let x87_run = (FRAME_VA as *const u8).add(frame::X87_RUN as usize).read_volatile() != 0;
+            let disarm32 = (raised as u32) << 8;
+            if x87_run {
+                let exc = (FRAME_VA as *mut u32).byte_add(frame::X87_EXCEPTIONS as usize);
+                exc.write_volatile(exc.read_volatile() | raised as u32);
+                let tgt = (FRAME_VA as *mut u32).byte_add(frame::X87_FPCR_TARGET as usize);
+                tgt.write_volatile(tgt.read_volatile() & !disarm32);
+            } else {
+                let mx = (FRAME_VA as *mut u32).byte_add(frame::MXCSR as usize);
+                let cur_mx = mx.read_volatile();
+                let add = mxcsr_flags(raised, s.cpu.mxcsr | u64::from(cur_mx), true) as u32;
+                mx.write_volatile(cur_mx | add);
+                let tgt = (FRAME_VA as *mut u32).byte_add(frame::SSE_FPCR_TARGET as usize);
+                tgt.write_volatile(tgt.read_volatile() & !disarm32);
+            }
+            let cur = (FRAME_VA as *mut u32).byte_add(frame::CUR_FPCR as usize);
+            cur.write_volatile(cur.read_volatile() & !disarm32);
+            (*frame).fpcr = (*r).fpcr & !(raised << 8);
+            (*frame).fpsr = 0;
+            core::ptr::write_volatile(&raw mut (*r).active, 0);
+            cache::control().fp_traps += 1;
+            cache::control().fp_steps += 1;
+            resume(s, frame, elr, spsr & !(SPSR_SS | SPSR_I))
+        }
         let word = (*r).word as u32;
         let Some(class) = fptrap::classify(word) else {
             halt_native([0, u64::from(word), elr], stop::FP_WORD)
         };
-        let s = &*record();
         let (flush, nan, fz) = patch_mode(s, (*r).fpcr);
         let rd = match class {
             fptrap::Class::Patch(op) => usize::from(op.rd),

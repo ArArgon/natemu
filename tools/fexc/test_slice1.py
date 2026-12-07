@@ -2714,6 +2714,139 @@ class Slice1X87Commit(unittest.TestCase):
         self.assertTrue(all((m['insn_native_offset'], m['guest_offset']) in entries for m in d['x87_maps']))
         self.assertTrue(all(sum(r != 255 for r in m['regs']) <= 2 for m in d['x87_maps']))   # (at most the two registers the pair of instructions wrote)
 
+    def _disasm_trap(self, d):
+        code = bytes.fromhex(d['code']['hex'])
+        end = d['code']['layout']['code_region_end']
+        lits = [(r['offset'], r['size']) for r in d['code']['relocations'] if r['size']]
+        with tempfile.TemporaryDirectory() as t:
+            return check_sites.disassemble(code, end, Path(t), lits), code[:end]
+
+    def test_no_fpsr_or_mrs_fpcr_and_shadow_words(self):
+        lines = [
+            'fld qword ptr [eax]',
+            'fadd st, st(0)',
+            'fstp dword ptr [esp]',
+            'cvttsd2si ecx, qword ptr [esp]',
+            'fild dword ptr [eax]',
+            'fistp dword ptr [esp]',
+            'fnstsw ax',
+            'stmxcsr dword ptr [esp]',
+        ]
+        hexs = x86_asm(['.code32'] + lines)
+        d, rc = run(hexs, 0x8048000, '--bitness', '32', '--feature', 'afp=0', '--fp-trap-flags', '--ext-conds', '4', '--push-run', '--narrow-cmp')
+        self.assertEqual((rc, d['status'], d['guest']['instructions_translated']), (0, 'ok', len(lines)), d.get('guest'))
+        dis, _ = self._disasm_trap(d)
+        fpsr = [w for w in dis.values() if 'fpsr' in w.lower()]
+        mrs_fpcr = [w for w in dis.values() if w.startswith('mrs ') and 'fpcr' in w.lower()]
+        self.assertEqual(fpsr, [], dis)
+        self.assertEqual(mrs_fpcr, [], dis)
+
+    def test_sse_run_end_trap_ldmxcsr_and_fldcw(self):
+        # Pure SSE block gets RUN_END_TRAP (6 words: strb wzr; ldp w0,w1; eor; cbz +12; msr fpcr,x1; str w1,[x28,#0x54]).
+        sse_hex = x86_asm(['.code32', 'mulsd xmm0, xmm1', 'mulsd xmm0, xmm1'])
+        d, rc = run(sse_hex, 0x8048000, '--bitness', '32', '--feature', 'afp=0', '--fp-trap-flags', '--narrow-cmp', '--ext-conds', '4')
+        self.assertEqual(rc, 0)
+        _, raw = self._disasm_trap(d)
+        w = [int.from_bytes(raw[i:i + 4], 'little') for i in range(0, len(raw), 4)]
+        self.assertEqual(w[1], 0x3900_0380 | ((0x3f0 + 36) << 10) | 0x400000)  # ldrb w0, [x28, #X87_RUN]
+        end = 2 + (w[2] >> 5 & 0x7ffff)
+        self.assertEqual(w[end:end + 6], [
+            0x3910_539f,  # strb wzr, [x28, #X87_RUN]
+            0x294a_8780,  # ldp w0, w1, [x28, #0x54]
+            0x4a01_0000,  # eor w0, w0, w1
+            0x3400_0060,  # cbz w0, +12
+            0xd51b_4401,  # msr fpcr, x1
+            0xb900_5781,  # str w1, [x28, #0x54]
+        ])
+        # fldcw updates [x28, #0x50] via bfi.
+        fcw_hex = x86_asm(['.code32', 'fldcw word ptr [eax]'])
+        d2, rc2 = run(fcw_hex, 0x8048000, '--bitness', '32', '--feature', 'afp=0', '--fp-trap-flags', '--narrow-cmp', '--ext-conds', '4')
+        self.assertEqual(rc2, 0)
+        dis2, _ = self._disasm_trap(d2)
+        self.assertTrue(any('bfi' in ln for ln in dis2.values()), dis2)
+        self.assertFalse(any('fpsr' in ln.lower() for ln in dis2.values()), dis2)
+
+    def test_gate_conditions_disable_trap_flags(self):
+        x87_hex = x86_asm(['.code32', 'fld qword ptr [eax]', 'fstp dword ptr [esp]', 'cvttsd2si eax, qword ptr [esp]'])
+        for extra in [
+            ('--bitness', '64', '--feature', 'afp=0'),
+            ('--bitness', '32', '--feature', 'afp=1'),
+            ('--bitness', '32', '--feature', 'afp=0', '--accurate'),
+            ('--bitness', '32', '--feature', 'afp=0', '--daz'),
+            ('--bitness', '32', '--feature', 'afp=0', '--ftz'),
+            ('--bitness', '32', '--feature', 'afp=0', '--x87-unmasked', '1'),
+            ('--bitness', '32', '--feature', 'afp=0', '--simd-unmasked', '1'),
+            ('--bitness', '32', '--feature', 'afp=0', '--max-insts', '1'),
+        ]:
+            d, rc = run(x87_hex, 0x8048000, *extra, '--fp-trap-flags')
+            self.assertEqual(rc, 0, extra)
+            dis, _ = self._disasm_trap(d)
+            self.assertTrue(any('fpsr' in w.lower() for w in dis.values()), (extra, dis))
+
+    def test_trap_flags_subblock_x87_run_reset(self):
+        # Bug 1 regression: closing an x87 run before an IR subblock terminator (OP_EXITFUNCTION) must not leak
+        # FEXC_RUN_CLOSED into the next IR subblock of the same --ext-conds unit.
+        hexs = x86_asm([
+            '.code32',
+            'fld1',
+            'addsd xmm0, xmm1',
+            'test eax, eax',
+            'jz 1f',
+            'mulsd xmm0, xmm1',
+            '1:',
+            'ret',
+        ])
+        d, rc = run(hexs, 0x8048000, '--bitness', '32', '--feature', 'afp=0', '--fp-trap-flags', '--ext-conds', '4', '--push-run', '--narrow-cmp')
+        self.assertEqual((rc, d['status']), (0, 'ok'), d.get('guest'))
+        _, raw = self._disasm_trap(d)
+        words = [int.from_bytes(raw[i:i + 4], 'little') for i in range(0, len(raw), 4)]
+        # Both SSE exit subblocks must emit FexcX87RunEnd: ldrb w0, [x28, #0x414] (0x3950_5380) and strb wzr, [x28, #0x414] (0x3910_539f).
+        self.assertGreaterEqual(words.count(0x3950_5380), 2, [hex(w) for w in words])
+        self.assertGreaterEqual(words.count(0x3910_539f), 2, [hex(w) for w in words])
+
+    def test_vcvtps2ph_rounding_shadowed_under_trap_flags(self):
+        # Bug 2 regression: PushRoundingMode / PopRoundingMode for explicit-rounding VCVTPS2PH must shadow CUR_FPCR
+        # and reload SSE_FPCR_TARGET rather than reading hardware FPCR with mrs and restoring a stale FPCR.
+        for form_hex in ('c4e3791dc800', 'c4e3791dc801', 'c4e3791dc802', 'c4e3791dc803', 'c4e37d1dc800'):
+            with self.subTest(form_hex=form_hex):
+                d, rc = run(form_hex, 0x8048000, '--bitness', '32', '--feature', 'afp=0', '--fp-trap-flags')
+                self.assertEqual((rc, d['status']), (0, 'ok'), d.get('guest'))
+                dis, raw = self._disasm_trap(d)
+                self.assertEqual([w for w in dis.values() if w.startswith('mrs ') and 'fpcr' in w.lower()], [], dis)
+                words = [int.from_bytes(raw[i:i + 4], 'little') for i in range(0, len(raw), 4)]
+                # ldr w0, [x28, #0x58] = 0xb940_5b80; str w0, [x28, #0x54] = 0xb900_5780; msr fpcr, x0 = 0xd51b_4400.
+                self.assertGreaterEqual(words.count(0xb940_5b80), 2, dis)
+                self.assertGreaterEqual(words.count(0xb900_5780), 2, dis)
+                self.assertGreaterEqual(words.count(0xd51b_4400), 2, dis)
+        d64, rc64 = run('c4e3791dc800', RIP, '--bitness', '64', '--feature', 'afp=0', '--fp-trap-flags')
+        self.assertEqual(rc64, 0)
+        dis64, _ = self._disasm_trap(d64)
+        self.assertTrue(any(w.startswith('mrs ') and 'fpcr' in w.lower() for w in dis64.values()), dis64)
+
+    def test_pure_integer_32bit_args_read_with_trap_flags(self):
+        # Bug 4 regression: pure integer 32-bit blocks must not read FP request arguments (accurate, unmasked, daz, ftz).
+        code = bytes.fromhex('01d8c3')  # add eax, ebx; ret
+        base_args = ['--profile', 'slice1', '--rip', '0x8048000', '--bitness', '32', '--feature', 'afp=0']
+        p = subprocess.Popen([FEXC, '--serve', '--serve-mode', 'reuse'], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        try:
+            def ask(args):
+                a = b''.join(x.encode() + b'\0' for x in args)
+                body = struct.pack('<I', len(a)) + a + code
+                p.stdin.write(struct.pack('<I', len(body)) + body)
+                p.stdin.flush()
+                n, = struct.unpack('<I', p.stdout.read(4))
+                r = p.stdout.read(n)
+                return struct.unpack('<iIIII', r[:20])
+            c0, _, _, _, ar0 = ask(base_args)
+            c1, _, _, _, ar1 = ask(base_args + ['--fp-trap-flags'])
+        finally:
+            p.stdin.close()
+            p.stdout.close()
+            p.wait()
+        self.assertEqual((c0, c1), (0, 0))
+        self.assertEqual(ar1, ar0)
+        self.assertEqual(ar1 & ((1 << 6) | (1 << 11) | (1 << 12)), 0, hex(ar1))
+
 
 @unittest.skipUnless(os.access(FEXC, os.X_OK), f'fexc not built: {FEXC} (set $FEXC)')
 class Slice1DivisionChecks(unittest.TestCase):
@@ -3080,6 +3213,7 @@ class GatherInline(unittest.TestCase):
             self.assertLessEqual(svc_link, 4, (h, svc_link, d['guest']))
             if want_insns is not None:
                 self.assertEqual(d['guest']['instructions_translated'], want_insns, (h, d['guest']))
+
 
 
 if __name__ == '__main__':

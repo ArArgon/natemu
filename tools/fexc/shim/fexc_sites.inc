@@ -204,15 +204,30 @@ bool Arm64JITCore::FexcRoundBegin(IR::RoundMode Mode) {
   if (Mode != IR::RoundMode::Host && fexc_x87.count(Entry + FexcGuest)) std::abort();   // a hard check (LOGMAN asserts compile out)
   if (Mode != IR::RoundMode::Host) {
     const uint64_t RMode = Mode == IR::RoundMode::Nearest ? 0 : Mode == IR::RoundMode::PosInfinity ? 1 : Mode == IR::RoundMode::NegInfinity ? 2 : 3;
-    mrs(TMP3, ARMEmitter::SystemRegister::FPCR);
-    and_(ARMEmitter::Size::i64Bit, TMP4, TMP3, ~(uint64_t(3) << 22));
-    if (RMode) orr(ARMEmitter::Size::i64Bit, TMP4, TMP4, RMode << 22);
+    if (FexcX87TrapFlags()) {
+      ldr(TMP4.W(), STATE, FEXC_SSE_FPCR_TARGET);
+      and_(ARMEmitter::Size::i64Bit, TMP4, TMP4, ~(uint64_t(3) << 22));
+      if (RMode) orr(ARMEmitter::Size::i64Bit, TMP4, TMP4, RMode << 22);
+      str(TMP4.W(), STATE, FEXC_CUR_FPCR);
+    } else {
+      mrs(TMP3, ARMEmitter::SystemRegister::FPCR);
+      and_(ARMEmitter::Size::i64Bit, TMP4, TMP3, ~(uint64_t(3) << 22));
+      if (RMode) orr(ARMEmitter::Size::i64Bit, TMP4, TMP4, RMode << 22);
+    }
     msr(ARMEmitter::SystemRegister::FPCR, TMP4);
   }
   return true;
 }
 void Arm64JITCore::FexcRoundEnd(IR::RoundMode Mode) {
-  if (Mode != IR::RoundMode::Host) msr(ARMEmitter::SystemRegister::FPCR, TMP3);
+  if (Mode != IR::RoundMode::Host) {
+    if (FexcX87TrapFlags()) {
+      ldr(TMP1.W(), STATE, FEXC_SSE_FPCR_TARGET);
+      str(TMP1.W(), STATE, FEXC_CUR_FPCR);
+      msr(ARMEmitter::SystemRegister::FPCR, TMP1);
+    } else {
+      msr(ARMEmitter::SystemRegister::FPCR, TMP3);
+    }
+  }
 }
 
 // I6: the floating-point ops of an admitted x87 instruction (reduced precision: scalar doubles). Each runs with FPSR cleared
@@ -242,7 +257,8 @@ static void FexcX87HoldEnd(Arm64JITCore& J) {
 // would take the instruction's flags from FPSR): the check of fexc_x87_hold's list. A form the list lacks has the unit compiled
 // again with every x87 instruction held (fexc_x87_hold_all).
 static void FexcX87SiteCheck() {
-  if (fexc_x87_fp_seen && !fexc_x87_held && FexcX87Lazy()) fexc_x87_hold_missing = true;
+  if (!fexc_x87_fp_seen || fexc_x87_held) return;
+  if (!FexcX87TrapFlags() && FexcX87Lazy()) fexc_x87_hold_missing = true;
 }
 static void FexcX87RunEnd(Arm64JITCore& J) {
   if (fexc_x87_run == FEXC_RUN_CLOSED) return;
@@ -250,6 +266,17 @@ static void FexcX87RunEnd(Arm64JITCore& J) {
   if (fexc_x87_run == FEXC_RUN_UNKNOWN) {
     J.ldrb(TMP1.W(), STATE, FEXC_X87_RUN);
     (void)J.cbz(ARMEmitter::Size::i32Bit, TMP1, &Closed);
+  }
+  if (FexcX87TrapFlags()) {
+    J.strb(ARMEmitter::WReg::zr, STATE, FEXC_X87_RUN);
+    J.ldp<ARMEmitter::IndexType::OFFSET>(TMP1.W(), TMP2.W(), STATE, FEXC_CUR_FPCR);
+    J.eor(ARMEmitter::Size::i32Bit, TMP1, TMP1, TMP2);
+    (void)J.cbz(ARMEmitter::Size::i32Bit, TMP1, &Closed);
+    J.msr(ARMEmitter::SystemRegister::FPCR, TMP2);
+    J.str(TMP2.W(), STATE, FEXC_CUR_FPCR);
+    (void)J.Bind(&Closed);
+    fexc_x87_run = FEXC_RUN_CLOSED;
+    return;
   }
   FexcX87FoldWords(J);   // the run's flags, still in FPSR
   J.ldr(TMP1.W(), STATE, FEXC_X87_FPCR);
@@ -265,6 +292,18 @@ static void FexcX87RunStart(Arm64JITCore& J) {
   if (fexc_x87_run == FEXC_RUN_UNKNOWN) {
     J.ldrb(TMP1.W(), STATE, FEXC_X87_RUN);
     (void)J.cbnz(ARMEmitter::Size::i32Bit, TMP1, &Open);
+  }
+  if (FexcX87TrapFlags()) {
+    J.movz(ARMEmitter::Size::i32Bit, TMP1, 1);
+    J.strb(TMP1.W(), STATE, FEXC_X87_RUN);
+    J.ldp<ARMEmitter::IndexType::OFFSET>(TMP2.W(), TMP1.W(), STATE, FEXC_X87_FPCR_TARGET);
+    J.eor(ARMEmitter::Size::i32Bit, TMP1, TMP1, TMP2);
+    (void)J.cbz(ARMEmitter::Size::i32Bit, TMP1, &Open);
+    J.msr(ARMEmitter::SystemRegister::FPCR, TMP2);
+    J.str(TMP2.W(), STATE, FEXC_CUR_FPCR);
+    (void)J.Bind(&Open);
+    fexc_x87_run = FEXC_RUN_OPEN;
+    return;
   }
   // MXCSR's flags so far go to the SIMD flag byte (none, usually: then FPSR is not written).
   J.mrs(TMP1, ARMEmitter::SystemRegister::FPSR);
@@ -368,9 +407,22 @@ DEF_OP(FexcFldcw) {
   and_(ARMEmitter::Size::i32Bit, TMP1, TMP1, 0x3f);
   cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, FexcStub(FEXC_SITE_FLDCW, false));
   strh(New.W(), STATE, offsetof(FEXCore::Core::CPUState, FCW));
+  if (FexcX87TrapFlags()) {
+    rbit(ARMEmitter::Size::i32Bit, TMP1, New);
+    ubfx(ARMEmitter::Size::i32Bit, TMP1, TMP1, 20, 2);
+    ldr(TMP2.W(), STATE, FEXC_X87_FPCR_TARGET);
+    bfi(ARMEmitter::Size::i32Bit, TMP2, TMP1, 22, 2);
+    str(TMP2.W(), STATE, FEXC_X87_FPCR_TARGET);
+  }
 }
 DEF_OP(FexcLdmxcsr) {
   const auto New = GetReg(IROp->C<IR::IROp_FexcLdmxcsr>()->MXCSR);
+  if (FexcX87TrapFlags()) {
+    ldr(TMP1.W(), STATE, offsetof(FEXCore::Core::CPUState, mxcsr));
+    eor(ARMEmitter::Size::i32Bit, TMP1, TMP1, New);
+    cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, FexcStub(FEXC_SITE_LDMXCSR, false));
+    return;
+  }
   ldr(TMP1.W(), STATE, offsetof(FEXCore::Core::CPUState, mxcsr));
   eor(ARMEmitter::Size::i32Bit, TMP1, TMP1, New);
   and_(ARMEmitter::Size::i32Bit, TMP1, TMP1, ~uint32_t(0x3f));
@@ -427,6 +479,7 @@ DEF_OP(FexcX87Map) {
   fexc_x87_maps.push_back(M);
 }
 DEF_OP(FexcX87Fold) {
+  if (FexcX87TrapFlags()) return;
   if (fexc_x87_run == FEXC_RUN_CLOSED) return;   // FPSR is MXCSR's: every x87 flag is in the word
   ARMEmitter::ForwardLabel Closed;
   if (fexc_x87_run == FEXC_RUN_UNKNOWN) {
@@ -437,11 +490,12 @@ DEF_OP(FexcX87Fold) {
   (void)Bind(&Closed);
 }
 DEF_OP(FexcX87Hold) {
+  if (FexcX87TrapFlags()) return;
   fexc_x87_hold_wanted = true;   // the first floating-point op of the instruction emits it (FexcX87Begin): none, no flag to drop
 }
 // `cbz wF, done; ldrb w0, [x28, #pending]; and w0, w0, #0xffffffdf; msr fpsr, x0; done: strb wzr, [x28, #pending]`
 DEF_OP(FexcX87Release) {
-  if (!fexc_x87_held) return;
+  if (!fexc_x87_held || FexcX87TrapFlags()) return;
   ARMEmitter::ForwardLabel Done;
   (void)cbz(ARMEmitter::Size::i32Bit, GetReg(IROp->C<IR::IROp_FexcX87Release>()->Fault), &Done);
   ldrb(TMP1.W(), STATE, FEXC_X87_PENDING);
@@ -922,6 +976,7 @@ DEF_OP(FexcSimdCheckDe) {
 DEF_OP(FexcMxcsr) {
   const auto Dst = GetReg(Node);
   ldr(Dst.W(), STATE, offsetof(FEXCore::Core::CPUState, mxcsr));
+  if (FexcX87TrapFlags()) return;
   mrs(TMP1, ARMEmitter::SystemRegister::FPSR);
   ldrb(TMP2.W(), STATE, FEXC_SIMD_FLAGS);
   orr(ARMEmitter::Size::i32Bit, TMP1, TMP1, TMP2);
@@ -1417,7 +1472,11 @@ void Arm64JITCore::FexcAfterOp(const IR::IROp_Header* IROp, IR::Ref Node, uint32
       sshr(S, B.Q(), B.Q(), 31);
       bit(Dst.Q(), A.Q(), B.Q());
     }
-    msr(ARMEmitter::SystemRegister::FPSR, TMP4);
+    if (FexcX87TrapFlags()) {
+      msr(ARMEmitter::SystemRegister::FPCR, TMP4);
+    } else {
+      msr(ARMEmitter::SystemRegister::FPSR, TMP4);
+    }
   }
   if (fexc_slice1) FexcTinyCheck(IROp, Node);
   if (FexcX87Op(IROp)) FexcX87End();
@@ -1533,7 +1592,7 @@ void Arm64JITCore::FexcRecordOp(const IR::IROp_Header* IROp, IR::Ref Node, uint3
     fexc_insns.push_back({FexcGuest, Begin, FexcCf});
     FexcX87HoldEnd(*this);   // M2 task 4: the instruction before is complete
     fexc_x87_fp_seen = false;
-    fexc_x87_hold_wanted = (fexc_x87_hold_all ? fexc_x87.count(Op->GuestEntryOffset + Entry) : fexc_x87_hold.count(Op->GuestEntryOffset + Entry)) != 0 && FexcX87Lazy();   // (the set first: FexcX87Lazy reads a request argument)
+    fexc_x87_hold_wanted = (fexc_x87_hold_all ? fexc_x87.count(Op->GuestEntryOffset + Entry) : fexc_x87_hold.count(Op->GuestEntryOffset + Entry)) != 0 && !FexcX87TrapFlags() && FexcX87Lazy();   // (the set first: FexcX87TrapFlags and FexcX87Lazy read request arguments)
     if (fexc_slice1 && fexc_x87_waiting.count(Op->GuestEntryOffset + Entry)) FexcPendingCheck();   // I5c: #MF before it runs
     if (fexc_slice1 && fexc_pre_nzcv.count(Op->GuestEntryOffset)) {
       static_assert(FexcPrecision::PreNzcvReg == 25);
@@ -1858,18 +1917,18 @@ void Arm64JITCore::FexcBeforeOp(const IR::IROp_Header* IROp, IR::Ref Node) {
   using IR::IROps;
   if (fexc_x87_held && (IROp->Op == IROps::OP_JUMP || IROp->Op == IROps::OP_CONDJUMP || IROp->Op == IROps::OP_EXITFUNCTION || IROp->Op == IROps::OP_BREAK))
     FexcX87HoldEnd(*this);   // (an x87 instruction that ends its IR block)
+  const bool Leaves = IROp->Op == IROps::OP_JUMP || IROp->Op == IROps::OP_CONDJUMP || IROp->Op == IROps::OP_EXITFUNCTION || IROp->Op == IROps::OP_BREAK;
   if (fexc_x87_run != FEXC_RUN_CLOSED || FexcX87Op(IROp)) {   // M2 task 4: where an x87 run ends (fexc_hook.h)
     const bool X87 = fexc_x87.count(Entry + FexcGuest) != 0;
     fexc_x87_m32_convert = X87 && IROp->Op == IROps::OP_FLOAT_FTOF && IR::OpSizeToSize(IROp->C<IR::IROp_Float_FToF>()->SrcElementSize) == 4;
-    const bool Leaves = IROp->Op == IROps::OP_JUMP || IROp->Op == IROps::OP_CONDJUMP || IROp->Op == IROps::OP_EXITFUNCTION || IROp->Op == IROps::OP_BREAK;
     // (The x87 map's ops emit nothing and stand at the end of any instruction, an integer one too: no end of a run.)
     const bool Other = !X87 && FexcRunSensitive(IROp->Op);
     // 64-bit code: a run ends where its IR block does (a block of SSE code is entered with FPSR its own, unchecked).
     // 32-bit code, where x87 is the usual floating point: the run stays open across blocks, and the next IR block asks the byte.
     // (FLDCW: the next x87 op starts a run under the new rounding control.)
     if (Other || IROp->Op == IROps::OP_FEXCFLDCW || (Leaves && !fexc_bits32)) FexcX87RunEnd(*this);
-    if (Leaves && fexc_bits32 && FexcX87Runs() && !fexc_x87_run_top) fexc_x87_run = FEXC_RUN_UNKNOWN;
   }
+  if (Leaves && fexc_x87_run_entry == FEXC_RUN_UNKNOWN && !fexc_x87_run_top) fexc_x87_run = FEXC_RUN_UNKNOWN;
   if (fexc_push_run) {   // the aligned registers each jump carries to its target block (JIT.cpp FexcCarried)
     if (IROp->Op == IROps::OP_JUMP) FexcCarryJump(IROp->C<IR::IROp_Jump>()->TargetBlock);
     if (IROp->Op == IROps::OP_CONDJUMP) {
@@ -1878,7 +1937,13 @@ void Arm64JITCore::FexcBeforeOp(const IR::IROp_Header* IROp, IR::Ref Node) {
     }
   }
   if (FexcQuietOp(IROp)) {
-    mrs(TMP4, ARMEmitter::SystemRegister::FPSR);
+    if (FexcX87TrapFlags()) {
+      ldr(TMP4.W(), STATE, FEXC_CUR_FPCR);
+      and_(ARMEmitter::Size::i64Bit, TMP1, TMP4, ~(uint64_t(0x1f) << 8));
+      msr(ARMEmitter::SystemRegister::FPCR, TMP1);
+    } else {
+      mrs(TMP4, ARMEmitter::SystemRegister::FPSR);
+    }
     const bool Scalar = FexcApproxScalar(IROp), Recp = FexcApproxRecp(IROp);   // the SDM's fixed results (above FexcApproxScalar)
     const auto Src = GetVReg(IROp->Args[Scalar ? 1 : 0]);
     constexpr auto S = ARMEmitter::SubRegSize::i32Bit;

@@ -1041,7 +1041,7 @@ unsafe fn step_here(s: &mut State) -> Option<&'static Block> {
 unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
     unsafe {
         let mut s = load();
-        bank(&mut s.cpu, frame, frame.nzcv, true);
+        bank(&mut s.cpu, frame, frame.nzcv, true, s.fp_trap_flags != 0);
         s.cpu.rip = frame.x[0];
         s.linker += 1;
         // The block that ran the `svc` (one search: nothing below changes the cache before `find`).
@@ -1371,7 +1371,7 @@ unsafe fn fallback_after_frame_commit(
 ) -> ! {
     let s = unsafe { &mut *record() };
     let frame = unsafe { &*frame_ptr };
-    bank(&mut s.cpu, frame, frame.nzcv, true);
+    bank(&mut s.cpu, frame, frame.nzcv, true, s.fp_trap_flags != 0);
     s.cpu.rip = next_rip;
     completed(s);
     unsafe { after_system(ran_id, generation, None) }
@@ -1448,6 +1448,29 @@ unsafe fn try_frame_ldmxcsr(frame_ptr: *mut NativeFrame, s: &mut State, rip: u64
         return false;
     }
     s.cpu.mxcsr = val;
+    if s.fp_trap_flags != 0 {
+        if simd_unmasked(val) != 0 || daz_key(val, true) != 0 || ftz_key(val, true) != 0 {
+            return false;
+        }
+        let sse_fpcr = u64::from(sse_fpcr_trap(val));
+        unsafe {
+            (FRAME_VA as *mut u32)
+                .byte_add(frame::MXCSR as usize)
+                .write_volatile(val as u32);
+            (FRAME_VA as *mut u32)
+                .byte_add(frame::SSE_FPCR_TARGET as usize)
+                .write_volatile(sse_fpcr as u32);
+            (FRAME_VA as *mut u32)
+                .byte_add(frame::CUR_FPCR as usize)
+                .write_volatile(sse_fpcr as u32);
+            (*frame_ptr).fpcr = sse_fpcr;
+            (*frame_ptr).fpsr = 0;
+            (FRAME_VA as *mut u8)
+                .add(frame::SIMD_FLAGS as usize)
+                .write_volatile(0);
+        }
+        return true;
+    }
     let fpcr = fpcr_run(val, s.cpu.no_afp != 0, s.cpu.accurate_fp);
     unsafe {
         (FRAME_VA as *mut u32)
@@ -1921,7 +1944,7 @@ unsafe fn sys_commit(
     ran: Option<u32>,
     sys_peek_pages: Option<u64>,
 ) {
-    bank(&mut s.cpu, frame, frame.nzcv, true);
+    bank(&mut s.cpu, frame, frame.nzcv, true, s.fp_trap_flags != 0);
     s.cpu.rip = rip;
     completed(s);
     if !events::none(s) {
@@ -4702,7 +4725,8 @@ unsafe fn try_enter(s: &mut State, target_id: Option<u32>) {
         }
     }
     f.sp = STACK_TOP;
-    sse::fill(f, &s.cpu);
+    s.fp_trap_flags = u64::from(!is_step && trap_flags_mode(&s.cpu));
+    sse::fill(f, &s.cpu, is_step);
     s.blocks += 1;
     unsafe {
         // Perf chunk 22: [`sys_fast`] works on the record itself (no copy, none charged).
@@ -4882,7 +4906,7 @@ pub fn frame_only(esr: u64) -> bool {
 #[inline(never)]
 unsafe fn missed(frame: &NativeFrame) -> ! {
     let mut s = unsafe { load() };
-    bank(&mut s.cpu, frame, frame.nzcv, true);
+    bank(&mut s.cpu, frame, frame.nzcv, true, s.fp_trap_flags != 0);
     completed(&mut s);
     s.cpu.rip = frame.x[0];
     // U6: the links deferred at earlier trips.
@@ -4985,7 +5009,7 @@ unsafe fn resume_boundary(
     let c = cache::control();
     (c.stepping, c.step_left) = (0, 0);
     step_ss(false);
-    bank(&mut s.cpu, frame, frame.nzcv, true);
+    bank(&mut s.cpu, frame, frame.nzcv, true, s.fp_trap_flags != 0);
     s.cpu.rip = rip;
     completed(&mut s);
     if s.stop_wanted != 0 {
@@ -5389,7 +5413,7 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring:
         if ring == Ring::Irq && s.stop_wanted != 0 {
             s.merged += 1;
         }
-        bank(&mut s.cpu, frame, frame.nzcv, true);
+        bank(&mut s.cpu, frame, frame.nzcv, true, s.fp_trap_flags != 0);
         s.cpu.rip = rip;
         s.stop_wanted = 0;
         taken(&mut s);
@@ -5617,7 +5641,7 @@ unsafe fn stop_at_exit(mut s: State, frame: &NativeFrame, b: &Block, offset: u64
     let Some((rip, rep)) = exit_boundary(b, offset, frame) else { halt(&s, stop::BAD_STOP) };
     // U3: a stop at an exit is a sample of the transfers between blocks, by the exit's form.
     cache::sample_transfer(b, offset);
-    bank(&mut s.cpu, frame, frame.nzcv, true);
+    bank(&mut s.cpu, frame, frame.nzcv, true, s.fp_trap_flags != 0);
     s.cpu.rip = rip;
     if rep {
         rep_exited(&mut s, b);
@@ -6411,7 +6435,7 @@ pub fn set_cpl(s: &mut State, cpl: u64) {
 /// only, the general registers zero-extended (decided: the upper halves of RAX..RDI are zero after 32-bit code, which the
 /// SDM leaves undefined); R8..R15 and XMM8..XMM15 keep the bank's values, since their native registers are scratch
 /// registers of 32-bit code ([`SRA32`]).
-fn bank(cpu: &mut Cpu, f: &NativeFrame, nzcv: u64, cf_inverted: bool) {
+fn bank(cpu: &mut Cpu, f: &NativeFrame, nzcv: u64, cf_inverted: bool, fp_trap_flags: bool) {
     let reg = |i: usize| f.x[SRA[i] as usize];
     let compat = cpu.code_mode() != Some(CodeMode::Bits64);
     for (i, value) in cpu.gpr.iter_mut().enumerate().take(if compat { 8 } else { 16 }) {
@@ -6455,7 +6479,7 @@ fn bank(cpu: &mut Cpu, f: &NativeFrame, nzcv: u64, cf_inverted: bool) {
     // SAFETY: as `byte`.
     let fcw = unsafe { (FRAME_VA as *const u16).byte_add(frame::X87_FCW as usize).read_volatile() };
     cpu.fcw = cpu.fcw & FCW_MASKS | u64::from(fcw) & !FCW_MASKS;
-    sse::bank(cpu, f);
+    sse::bank(cpu, f, fp_trap_flags);
 }
 const RFLAGS_DF: u64 = 1 << 10;
 const RFLAGS_IF: u64 = 1 << 9;
@@ -6602,7 +6626,7 @@ impl BankSite {
 
     fn bank(self, s: &mut State, f: &NativeFrame) {
         let nzcv = if self.saved_nzcv { f.x[PRE_NZCV_REG as usize] & 0xf000_0000 } else { f.nzcv };
-        bank(&mut s.cpu, f, nzcv, self.cf_inverted);
+        bank(&mut s.cpu, f, nzcv, self.cf_inverted, s.fp_trap_flags != 0);
         s.cpu.rip = self.rip;
         if let Some(map) = self.x87 {
             x87::rebuild(&map, f);
@@ -6638,6 +6662,51 @@ fn code_written(s: &mut State, f: &NativeFrame, b: &Block, site: &Site, gpa: u64
 /// dropped: it wrote nothing yet).
 fn step_from(mut s: State, f: &NativeFrame, b: &Block, site: &Site) -> ! {
     bank_at(&mut s, f, b, site);
+    step(&mut s)
+}
+/// Fix 2: steps the guest instruction owning `site` when an FP trap occurred before that instruction's memory access.
+pub(super) unsafe fn step_fp_site(f: *const NativeFrame, elr: u64, b: &'static Block, site: Site) -> ! {
+    let captured = unsafe { &raw mut (*shared()).captured };
+    unsafe { crate::record::copy_frame(captured, f) };
+    let mut s = unsafe { load() };
+    let pending = cache::drain();
+    let barrier_e = if cache::is_away() {
+        None
+    } else {
+        let vcpus = s.vcpus as usize;
+        let seen = cache::control().barrier_epoch;
+        cache::store_barrier(vcpus).pending(seen)
+    };
+    let b = if pending & cache::PAGES == 0 {
+        b
+    } else {
+        cache::block_at(elr).unwrap_or_else(|| halt(&s, stop::BAD_LINK))
+    };
+    let origin = if b.flags & cache::TAIL_FLAG != 0 {
+        cache::tail_origin(b)
+    } else {
+        b
+    };
+    let rf_pc = cache::control().rf_entry_pc;
+    let rf_owns = s.mid_string != 0
+        || (site.guest_offset == 0
+            && (origin.flags & cache::STEP != 0
+                || (rf_pc != 0
+                    && (rf_pc == cache::block_entry(origin)
+                        || (origin.flags & cache::PIC != 0
+                            && rf_pc >= cache::block_full_entry(origin)
+                            && rf_pc <= cache::block_entry(origin))
+                        || (b.flags & cache::TAIL_FLAG != 0
+                            && rf_pc >= cache::block_code_va(b)
+                            && rf_pc < cache::block_code_va(b) + u64::from(b.code_size))))));
+    if s.cpu.rflags & RFLAGS_RF != 0 && !rf_owns {
+        s.cpu.rflags &= !RFLAGS_RF;
+        cache::control().rf_entry_pc = 0;
+    }
+    let force_flush = pending & cache::FLUSH != 0 || cache::gen_wrapped() != 0;
+    BankSite::at(origin, &site).bank(&mut s, unsafe { &*captured });
+    finish_invalidations(&mut s, pending, barrier_e, force_flush);
+    s.debug &= !(0xf << debug::HITS);
     step(&mut s)
 }
 /// Runs the instruction at `s.cpu.rip` (the bank holds the state at its start) alone, as an uncached one-instruction

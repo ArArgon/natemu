@@ -751,7 +751,7 @@ mod tests {
     #[test]
     fn templates_of_32_bit_code_are_shared_or_copied() {
         use natemu_abi::execution::cache::{PIC_ALL, PIC_OFF, PIC_USER, PIC_USER64, shares};
-        use natemu_abi::execution::{CodeMode, ENTRY_OFFSET, RUN_END, context_bits32, frame, relocate_code_mode, run_return_word, run_test_end};
+        use natemu_abi::execution::{CodeMode, ENTRY_OFFSET, RUN_END, RUN_END_TRAP, context_bits32, frame, relocate_code_mode, run_return_word, run_return_word_at, run_test_end, run_test_info};
         // The code context's mode field (bits 4:2) and CPL (bits 1:0).
         let context = |mode: CodeMode, cpl: u64| (mode as u64) << 2 | cpl | 1 << 11;
         let (user64, kernel64, user32) = (context(CodeMode::Bits64, 3), context(CodeMode::Bits64, 0), context(CodeMode::Compat32, 3));
@@ -781,8 +781,18 @@ mod tests {
         words[e + 9] = run_return_word(4 * e as u64);
         let word = |o: u64| words[o as usize / 4];
         assert_eq!(run_test_end(word, 4 * words.len() as u64), Some(4 * e as u64));
+        assert_eq!(run_test_info(word, 4 * words.len() as u64), Some((4 * e as u64, 4 * (e + 9) as u64)));
         // (`b` back to the third word: 9 + 6 - 2 words before it.)
         assert_eq!(words[e + 9], 0x1400_0000 | (0u32.wrapping_sub(13) & 0x03ff_ffff));
+        let mut trap_words = vec![0xd503_201fu32; e + 7];
+        trap_words[entry] = words[entry];
+        trap_words[entry + 1] = words[entry + 1];
+        trap_words[e..e + 6].copy_from_slice(&RUN_END_TRAP);
+        trap_words[e + 6] = run_return_word_at(4 * (e + 6) as u64);
+        assert_eq!(
+            run_test_info(|o| trap_words[o as usize / 4], 4 * trap_words.len() as u64),
+            Some((4 * e as u64, 4 * (e + 6) as u64))
+        );
     }
 
     /// Every logical immediate the decoder knows encodes back to one that decodes to it, and nothing else encodes.

@@ -90,7 +90,7 @@ fn split_point(
     // M2 task 4: the run's end a block's top test for an open x87 run branches to ([`run_tested`]) stands behind the body's
     // exits and is no site: cold, as the check stubs (it runs when x87 code jumped to SSE code, and then goes on in the
     // block's code below).
-    let run_end = natemu_abi::execution::run_test_end(&word, u64::from(size));
+    let run_end = natemu_abi::execution::run_test_info(&word, u64::from(size)).map(|(e, _)| e);
     let stub = |o: u64| stub(o) || run_end == Some(o);
     let Some(h) = natemu_abi::execution::body_end(word, u64::from(size), |o| exit(o) || stub(o)) else {
         return (0, 0);
@@ -147,10 +147,10 @@ fn split(b: &mut Block, sites: impl Iterator<Item = Site>) -> bool {
     // code's (whose exits no link patches: each arrival with a run open, x87 code jumping or returning to SSE code,
     // would leave through the linker). The one word of a block's code the resident changes besides its link points
     // ([`run_return`]: a copy restores it, the reuse check knows it).
-    if let Some(e) = natemu_abi::execution::run_test_end(|o| word(code + o), u64::from(b.code_size)) {
+    if let Some((_, ret)) = natemu_abi::execution::run_test_info(|o| word(code + o), u64::from(b.code_size)) {
         // (Only the word fexc emits there: any other stays, and the block is then no source of a copy, [`copy`].)
-        if word(code + e + 36) == natemu_abi::execution::run_return_word(e) {
-            rewrite(code + e + 36, branch(code + e + 36, body + u64::from(natemu_abi::execution::ENTRY_OFFSET) + 8));
+        if word(code + ret) == natemu_abi::execution::run_return_word_at(ret) {
+            rewrite(code + ret, branch(code + ret, body + u64::from(natemu_abi::execution::ENTRY_OFFSET) + 8));
         }
     }
     probe_returns(b, sites);
@@ -216,10 +216,10 @@ pub fn cold_exit(b: &Block, offset: u64) -> bool {
 /// (`b` to its hot copy's third word).
 pub fn run_return(b: &Block) -> Option<(u64, u32, Option<u32>)> {
     let code = u64::from(b.code);
-    let e = natemu_abi::execution::run_test_end(|o| word(code + o), u64::from(b.code_size))?;
-    let at = code + e + 36;
+    let (_, ret) = natemu_abi::execution::run_test_info(|o| word(code + o), u64::from(b.code_size))?;
+    let at = code + ret;
     let hot = (b.hot_size != 0).then(|| branch(at, b.hot_body() + u64::from(natemu_abi::execution::ENTRY_OFFSET) + 8));
-    Some((e + 36, natemu_abi::execution::run_return_word(e), hot))
+    Some((ret, natemu_abi::execution::run_return_word_at(ret), hot))
 }
 /// The native offset in `b` (its code's) of `pc`, a PC [`block_at`] found in it: in its hot copy (a trampoline stands for
 /// its exit word) or its code.
@@ -5475,7 +5475,7 @@ fn check_patch(source: &Block, code: &Block, form: crate::cache_s1::Form, dest: 
 fn run_tested(code: &Block) -> bool {
     code.code_size != 0
         && code.flags & (SYSTEM | STEP) == 0
-        && natemu_abi::execution::run_test_end(|o| word(u64::from(code.code) + o), u64::from(code.code_size)).is_some()
+        && natemu_abi::execution::run_test_info(|o| word(u64::from(code.code) + o), u64::from(code.code_size)).is_some()
 }
 /// S4a `STOP_TEST_FLUSH` handoff: record retired `origin` before `finish_invalidations` / `flush`.
 pub(crate) fn publish_test_retired_origin(origin: &Block) {

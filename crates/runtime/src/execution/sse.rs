@@ -22,29 +22,49 @@ pub(super) fn held(c: &Cpu) -> usize {
     if c.code_mode() == Some(CodeMode::Bits64) { 16 } else { 8 }
 }
 /// XMM and MXCSR into the frame generated code is entered with: v16..v31, FPCR from MXCSR, FPSR clear.
-pub(super) fn fill(f: &mut NativeFrame, c: &Cpu) {
+pub(super) fn fill(f: &mut NativeFrame, c: &Cpu, is_step: bool) {
     for (i, (q, x)) in f.q[XMM_VREG..].iter_mut().zip(&c.xmm).enumerate() {
         *q = if i < held(c) { (u128::from(x[0]) | u128::from(x[1]) << 64).to_le_bytes() } else { [0; 16] };
     }
-    f.fpcr = fpcr_run(c.mxcsr, c.no_afp != 0, c.accurate_fp);
+    if !is_step && trap_flags_mode(c) {
+        // SAFETY: the frame page is mapped EL1 read/write at FRAME_VA; x87 flag/shadow fields lie inside it.
+        unsafe {
+            let x87_exc = u64::from((FRAME_VA as *const u32).byte_add(frame::X87_EXCEPTIONS as usize).read_volatile());
+            let x87_ie = u64::from((FRAME_VA as *const u8).add(frame::X87_IE as usize).read_volatile()) & 1;
+            let x87_pe = (u64::from((FRAME_VA as *const u8).add(frame::X87_PE as usize).read_volatile()) & 1) << 4;
+            let x87_set = (x87_exc | x87_ie | x87_pe) & 0x1f;
+            let x87_fpcr = x87_fpcr_trap(c.fcw, x87_set);
+            let sse_fpcr = sse_fpcr_trap(c.mxcsr);
+            (FRAME_VA as *mut u32).byte_add(frame::X87_FPCR_TARGET as usize).write_volatile(x87_fpcr);
+            (FRAME_VA as *mut u32).byte_add(frame::CUR_FPCR as usize).write_volatile(sse_fpcr);
+            (FRAME_VA as *mut u32).byte_add(frame::SSE_FPCR_TARGET as usize).write_volatile(sse_fpcr);
+            f.fpcr = u64::from(sse_fpcr);
+        }
+    } else {
+        f.fpcr = fpcr_run(c.mxcsr, c.no_afp != 0, c.accurate_fp);
+    }
     f.fpsr = 0;
 }
 /// XMM from v16..v31 and the exception flags FPSR accumulated since the entry into the bank, with (I5c) those checked
 /// instructions moved into the SIMD flag byte.
-pub(super) fn bank(c: &mut Cpu, f: &NativeFrame) {
+pub(super) fn bank(c: &mut Cpu, f: &NativeFrame, fp_trap_flags: bool) {
     let held = held(c);
     for (x, q) in c.xmm.iter_mut().zip(&f.q[XMM_VREG..]).take(held) {
         let v = u128::from_le_bytes(*q);
         *x = [v as u64, (v >> 64) as u64];
     }
+    // SAFETY: the frame page is mapped EL1 read/write at FRAME_VA; the field lies inside it.
+    let mxcsr = unsafe { (FRAME_VA as *const u32).byte_add(frame::MXCSR as usize).read_volatile() };
+    if fp_trap_flags {
+        c.mxcsr = (c.mxcsr & !0x3f) | u64::from(mxcsr & 0x3f);
+        return;
+    }
     // M2 task 4: inside an x87 run ([`frame::X87_RUN`]) FPSR holds the run's x87 flags, which go into the x87 exception
     // word here ([`super::x87::fold_run`]); MXCSR's flags up to the run are in the SIMD flag byte.
-    // SAFETY: the frame page is mapped EL1 read/write at FRAME_VA; the byte lies inside it.
     let run = unsafe { (FRAME_VA as *const u8).add(frame::X87_RUN as usize).read_volatile() } != 0;
     if run {
         super::x87::fold_run(f.fpsr);
     }
-    let mxcsr = unsafe { (FRAME_VA as *const u32).byte_add(frame::MXCSR as usize).read_volatile() };
     c.mxcsr = (c.mxcsr & !0x3f)
         | u64::from(mxcsr & 0x3f)
         | mxcsr_flags(if run { 0 } else { f.fpsr } | checked(), c.mxcsr, c.no_afp != 0);

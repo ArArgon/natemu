@@ -28,10 +28,7 @@ The first six are about SSE and AVX code, the last two about x87 code (what 32-b
 their arithmetic). A program sees `x87-nan-results` when it prints such a NaN: `printf` shows `nan` where x86 shows
 `-nan`. The two x87 items exist because keeping them exact costs a lot there: natemu would have to switch and read the
 CPU's floating-point status around every single x87 operation, which makes x87-heavy 32-bit code more than a hundred times
-slower (the table under "Accurate mode"). FEX-Emu, whose x87 translation natemu uses, behaves the same way on these Macs:
-its faster x87 mode does not model the x87 exception flags other than "invalid" at all and takes Arm's NaN results as they
-come (measured in the M2 x87 findings, retired). With an x87 exception unmasked (rare: Linux programs run with all
-of them masked) x87 code is exact in fast mode too, at the slow speed.
+slower (the table under "Accurate mode"). In 32-bit fast mode on a Mac without FEAT_AFP (when all exceptions are masked and neither DAZ nor FTZ is active, the default Windows/Linux userland configuration), natemu eliminates per-run and per-store `FPSR`/`FPCR` polling by arming `FPCR`'s sticky exception trap enables (`IOE`, `DZE`, `OFE`, `UFE`, `IXE`) per clear sticky flag and disarming each bit in EL1 on its first trap while shadowing `FPCR` in the guest-state frame (`X87_FPCR_TARGET`, `CUR_FPCR`, `SSE_FPCR_TARGET`). Explicit rounding-mode switches (`ROUND*`, `VCVTPS2PH` via `PushRoundingMode`/`PopRoundingMode`) also switch via `SSE_FPCR_TARGET` and `CUR_FPCR` so restoring rounding never re-arms a trap bit cleared during execution. With an x87 exception unmasked (rare: Linux programs run with all of them masked) x87 code is exact in fast mode too, at the slow speed.
 
 
 ## x87 deviations on every Mac: registers hold doubles (`x87-doubles`, both modes)

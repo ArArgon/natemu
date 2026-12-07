@@ -3707,6 +3707,13 @@ pub mod frame {
     pub const X87_INT_KEPT_RIP: u32 = 0x40;
     /// Perf: low 32 bits of `MSR_TSC_AUX` in unused `gregs[5]`, written at every block entry for inline RDTSCP.
     pub const TSC_AUX: u32 = 0x48;
+    /// Fix 2 (trap-once sticky FP flags): FEX's unused `gregs[6..7]` hold three contiguous `u32` FPCR shadows:
+    /// - `X87_FPCR_TARGET` (`0x50`): desired hardware FPCR inside an x87 run (`RMode` + trap enables for clear FSW sticky bits);
+    /// - `CUR_FPCR` (`0x54`): shadow of hardware `FPCR` (checked by `FexcX87RunStart`/`FexcX87RunEnd` to skip `msr fpcr` when equal);
+    /// - `SSE_FPCR_TARGET` (`0x58`, read-only to EL0): desired hardware FPCR outside an x87 run (`RMode` + trap enables for clear MXCSR sticky bits).
+    pub const X87_FPCR_TARGET: u32 = 0x50;
+    pub const CUR_FPCR: u32 = 0x54;
+    pub const SSE_FPCR_TARGET: u32 = 0x58;
     /// What [`X87_INT_RIP`] holds under `cr3`: the kept RIP in the entry's own address space, else 0 (no entry).
     pub const fn x87_int_live(kept_rip: u64, kept_cr3: u64, cr3: u64) -> u64 {
         if kept_cr3 == cr3 { kept_rip } else { 0 }
@@ -3763,9 +3770,10 @@ pub mod frame {
     /// Guest-state fields `(offset, bytes)` admitted code may read through x28: the segment bases, the RFLAGS bytes
     /// above, the x87 state (I6) and the YMM upper halves (I8). MXCSR is the bank's (perf chunk 25: its entry value readable,
     /// [`MXCSR`]). Every other x28 access is refused.
-    pub const GUEST_STATE: [(u32, u32); 24] = [
+    pub const GUEST_STATE: [(u32, u32); 25] = [
         (X87_INT_RIP, 40),
         (TSC_AUX, 4),
+        (X87_FPCR_TARGET, 12),
         (X87_FPCR, 4),
         (WATCH_ARMED, 1),
         (X87_RUN, 1),
@@ -3794,8 +3802,9 @@ pub mod frame {
     /// resident reads the rounding and precision controls back at every bank (FNINIT, FLDENV, FRSTOR and a FLDCW changing the
     /// masks are transactions); IF too but in a CPL-0
     /// block's CLI and STI ([`IF`]).
-    pub const GUEST_STATE_WRITABLE: [(u32, u32); 13] = [
+    pub const GUEST_STATE_WRITABLE: [(u32, u32); 14] = [
         (X87_INT_RIP, 8),
+        (X87_FPCR_TARGET, 8),
         (X87_FCW, 2),
         (X87_FPCR, 4),
         (X87_RUN, 1),
@@ -4126,13 +4135,19 @@ pub fn tail_word(w: u32, from: u64, to: u64, map: impl Fn(u64) -> u64, probe_ret
 pub const RUN_END: [u32; 9] =
     [0xd53b_4420, 0x1200_1c00, 0xb944_b781, 0x2a00_0021, 0xb904_b781, 0xb940_b380, 0xd51b_4400, 0xd51b_443f, 0x3910_539f];
 const _: () = assert!(RUN_END[8] == 0x3900_039f | frame::X87_RUN << 10);
-/// M2 task 4, the second entry: a block's top test for an open x87 run, whole: its first two words `ldrb w0, [x28,
-/// #X87_RUN]; cbnz w0, E`, at E the run's end's nine words ([`RUN_END`]) and a `b` after them (as admitted, to the block's
-/// third word; the resident may have made it go to the hot copy's). Returns E. `word` reads the block's code by offset
-/// from its header word, `size` is its bytes. The same two first words alone also begin the start of a run in x87 code
-/// (`FexcX87RunStart`): only with the run's end behind them is a block one that opens no run (the code shape proves that
-/// part, where it is on).
-pub fn run_test_end(word: impl Fn(u64) -> u32, size: u64) -> Option<u64> {
+/// Fix 2 (trap-once sticky FP flags): `FexcX87RunEnd` under `--fp-trap-flags`: clears `X87_RUN`, checks `CUR_FPCR` vs
+/// `SSE_FPCR_TARGET`, and only writes hardware `FPCR` (plus `CUR_FPCR`) when they differ (never touching NZCV).
+pub const RUN_END_TRAP: [u32; 6] = [
+    0x3900_039f | frame::X87_RUN << 10,        // strb wzr, [x28, #X87_RUN]
+    0x2940_0780 | (frame::CUR_FPCR / 4) << 15, // ldp w0, w1, [x28, #CUR_FPCR]
+    0x4a01_0000,                               // eor w0, w0, w1
+    0x3400_0060,                               // cbz w0, +12
+    0xd51b_4401,                               // msr fpcr, x1
+    0xb900_0381 | (frame::CUR_FPCR / 4) << 10, // str w1, [x28, #CUR_FPCR]
+];
+/// M2 task 4, the second entry: a block's top test for an open x87 run (`ldrb w0, [x28, #X87_RUN]; cbnz w0, E`), at E either
+/// [`RUN_END`] (9 words + `b`) or [`RUN_END_TRAP`] (6 words + `b`) and the `b` return word at `ret`. Returns `(e, ret)`.
+pub fn run_test_info(word: impl Fn(u64) -> u32, size: u64) -> Option<(u64, u64)> {
     let entry = u64::from(ENTRY_OFFSET);
     if size < entry + 12 {
         return None;
@@ -4142,14 +4157,31 @@ pub fn run_test_end(word: impl Fn(u64) -> u32, size: u64) -> Option<u64> {
         return None;
     }
     let e = entry + 4 + u64::from(cbnz >> 5 & 0x7_ffff) * 4;
-    (e > entry + 8 && e + 40 <= size && (0..9).all(|k| word(e + 4 * k) == RUN_END[k as usize]) && word(e + 36) >> 26 == 5)
-        .then_some(e)
+    if e <= entry + 8 {
+        return None;
+    }
+    for end_words in [RUN_END.as_slice(), RUN_END_TRAP.as_slice()] {
+        let ret = e + 4 * end_words.len() as u64;
+        if ret + 4 <= size
+            && end_words.iter().enumerate().all(|(k, &w)| word(e + 4 * k as u64) == w)
+            && word(ret) >> 26 == 5
+        {
+            return Some((e, ret));
+        }
+    }
+    None
 }
-/// M2 task 4: the last word of the run's end at `e` ([`run_test_end`]) as fexc emits it: `b` to the block's third word.
-/// The resident re-points it at the hot copy's third word when it splits the block, so a copy of the block restores it
-/// (M2 reuse) and the reuse check takes the re-pointed word for it.
+/// Convenience wrapper returning `e` from [`run_test_info`].
+pub fn run_test_end(word: impl Fn(u64) -> u32, size: u64) -> Option<u64> {
+    run_test_info(word, size).map(|(e, _)| e)
+}
+/// M2 task 4: the return `b` word placed at `ret` (from [`run_test_info`]) to jump back to the block's third word.
+pub fn run_return_word_at(ret: u64) -> u32 {
+    0x1400_0000 | ((u64::from(ENTRY_OFFSET) + 8).wrapping_sub(ret) >> 2) as u32 & 0x03ff_ffff
+}
+/// M2 task 4: the last word of [`RUN_END`] at `e` as fexc emits it: `b` to the block's third word.
 pub fn run_return_word(e: u64) -> u32 {
-    0x1400_0000 | ((u64::from(ENTRY_OFFSET) + 8).wrapping_sub(e + 36) >> 2) as u32 & 0x03ff_ffff
+    run_return_word_at(e + 4 * RUN_END.len() as u64)
 }
 /// Hot/cold layout: the word `w` can be followed by the next (not `b`, `brk` or a zero word: [`body_end`]'s rule).
 pub fn falls_through(w: u32) -> bool {
@@ -4660,6 +4692,31 @@ pub const fn fpcr(mxcsr: u64, no_afp: bool) -> u64 {
 pub const FPCR_UFE: u64 = 1 << 11;
 /// FPCR.IOE: trapped invalid operation (every IOC case raises EC 0x2C with the destination and FPSR unchanged).
 pub const FPCR_IOE: u64 = 1 << 8;
+/// FPCR.{IOE,DZE,OFE,UFE,IXE}: the five sticky cumulative exception trap enables.
+pub const FPCR_STICKY_TRAPS: u64 = 0x1f00;
+/// Trap-once sticky FP flag tracking: active for 32-bit masked fast-mode code without FEAT_AFP, DAZ, or effective FTZ.
+pub fn trap_flags_mode(c: &Cpu) -> bool {
+    matches!(c.code_mode(), Some(CodeMode::Compat32))
+        && c.no_afp != 0
+        && c.accurate_fp == 0
+        && x87_unmasked(c.fcw) == 0
+        && simd_unmasked(c.mxcsr) == 0
+        && daz_key(c.mxcsr, true) == 0
+        && ftz_key(c.mxcsr, true) == 0
+}
+/// Desired hardware FPCR inside an x87 run for trap-once sticky flag tracking: RMode from `fcw`, plus trap enables for
+/// whichever of IOC/DZC/OFC/UFC/IXC (FPSR bits 4:0) are currently clear in `x87_flags_fpsr`.
+pub const fn x87_fpcr_trap(fcw: u64, x87_flags_fpsr: u64) -> u32 {
+    let rmode = [0u32, 2, 1, 3][(fcw >> 10 & 3) as usize];
+    (rmode << 22) | (((!x87_flags_fpsr as u32) & 0x1f) << 8)
+}
+/// Desired hardware FPCR outside an x87 run for trap-once sticky flag tracking: RMode from `mxcsr`, plus trap enables for
+/// whichever of IE/ZE/OE/UE/PE (`mxcsr` bits 0, 2..5 -> FPSR bits 0, 1..4) are currently clear.
+pub const fn sse_fpcr_trap(mxcsr: u64) -> u32 {
+    let rmode = [0u32, 2, 1, 3][(mxcsr >> 13 & 3) as usize];
+    let set = ((mxcsr & 1) | ((mxcsr >> 2 & 0xf) << 1)) as u32;
+    (rmode << 22) | (((!set) & 0x1f) << 8)
+}
 /// AFP accurate plan chunk 3: [`fpcr`] plus the trap enables the mode wants, which the resident's lower-EL vector handles (`fptrap`):
 /// UFE in accurate mode without AFP (`accurate` is [`accurate_key`]) wherever FZ = 0, so the masked UE flag of the MIN_NORMAL band is
 /// decided per operation, and (chunk 4) IOE everywhere in it, so every NaN result is decided per operation (x86's choice, the default NaN's
@@ -6231,6 +6288,8 @@ pub struct State {
     /// [`cache::Control::x87_varied`]). fexc compiles the unit for that pair (`--x87-guess`), with a test at its first x87
     /// instruction ([`crate::code_object::kind::X87GUESS`]).
     pub x87_guess: u64,
+    /// Fix 2 (trap-once sticky FP flags): 1 while running a 32-bit masked fast-mode block entered under `--fp-trap-flags`.
+    pub fp_trap_flags: u64,
 }
 /// The default of [`State::halt_poll_max_us`]. Measured on an M2 Max (November 14, 2026; depth-1 4 KiB direct reads over
 /// virtio-PCI, host CPU per request in brackets). At 2 vCPUs, without polling: 68-70 MB/s (68-70 us). 15 us: 74-85 MB/s
@@ -6369,6 +6428,7 @@ impl State {
             halt_poll_max_us: HALT_POLL_MAX_US,
             halt_poll: 0,
             x87_guess: 0,
+            fp_trap_flags: 0,
         }
     }
 }
@@ -8187,6 +8247,10 @@ mod tests {
                 !inside(&frame::GUEST_STATE, b) && !inside(&frame::GUEST_STATE_WRITABLE, b)
             })
         );
+        // Trap-once sticky FP flag tracking: X87_FPCR_TARGET & CUR_FPCR are R/W, SSE_FPCR_TARGET is RO to EL0.
+        assert_eq!((frame::X87_FPCR_TARGET, frame::CUR_FPCR, frame::SSE_FPCR_TARGET), (0x50, 0x54, 0x58));
+        assert!((0x50..0x58).all(|b| inside(&frame::GUEST_STATE, b) && inside(&frame::GUEST_STATE_WRITABLE, b)));
+        assert!((0x58..0x5c).all(|b| inside(&frame::GUEST_STATE, b) && !inside(&frame::GUEST_STATE_WRITABLE, b)));
     }
 
     /// I6: x87 arithmetic runs under MXCSR's FPCR when FCW.RC equals MXCSR.RC and neither FTZ nor DAZ is set, else under its own.
@@ -9022,9 +9086,50 @@ mod tests {
             }
         };
         assert_eq!(run_test_end(code(true), 0x80), Some(0x40));
+        assert_eq!(run_test_info(code(true), 0x80), Some((0x40, 0x64)));
         assert_eq!(run_test_end(code(false), 0x80), None);
         assert_eq!(run_test_end(code(true), 0x64), None); // (the return would lie past the code)
         assert_eq!(run_test_end(|o| if o == 4 { 0xaa00_03e0 } else { code(true)(o) }, 0x80), None);
+
+        // RUN_END_TRAP variant (6 words + return b).
+        let trap_code = |end: bool| {
+            move |o: u64| match o {
+                4 => 0x3940_0380 | frame::X87_RUN << 10,
+                8 => 0x3500_0000 | (0x40 - 8) / 4 << 5,
+                0x40..=0x54 if end => RUN_END_TRAP[((o - 0x40) / 4) as usize],
+                0x58 if end => run_return_word_at(0x58),
+                _ => 0xaa00_03e0,
+            }
+        };
+        assert_eq!(run_test_info(trap_code(true), 0x80), Some((0x40, 0x58)));
+        assert_eq!(run_test_end(trap_code(true), 0x80), Some(0x40));
+        assert_eq!(run_test_info(trap_code(false), 0x80), None);
+        assert_eq!(run_test_info(trap_code(true), 0x58), None);
+    }
+
+    #[test]
+    fn trap_flags_helpers_encode_clear_sticky_traps() {
+        let mut c: Cpu = unsafe { core::mem::zeroed() };
+        c.cr0 = CR0_PE | CR0_PG;
+        c.efer = EFER_LME | EFER_LMA;
+        c.cr4 = CR4_PAE;
+        c.seg[SREG_CS].attributes = 0xc0fb;
+        c.no_afp = 1;
+        c.fcw = FCW_INIT;
+        c.mxcsr = MXCSR_RESET;
+        assert!(trap_flags_mode(&c));
+        assert_eq!(x87_fpcr_trap(FCW_INIT, 0), 0x1f00);
+        assert_eq!(x87_fpcr_trap(FCW_INIT | (1 << 10), 0x11), (2 << 22) | 0x0e00);
+        assert_eq!(sse_fpcr_trap(MXCSR_RESET), 0x1f00);
+        assert_eq!(sse_fpcr_trap(MXCSR_RESET | 0x21 | (2 << 13)), (1 << 22) | 0x0e00);
+        c.accurate_fp = 1;
+        assert!(!trap_flags_mode(&c));
+        c.accurate_fp = 0;
+        c.mxcsr |= MXCSR_DAZ;
+        assert!(!trap_flags_mode(&c));
+        c.mxcsr = MXCSR_RESET;
+        c.seg[SREG_CS].attributes = 0xa0fb; // 64-bit
+        assert!(!trap_flags_mode(&c));
     }
 
     #[test]

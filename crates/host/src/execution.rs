@@ -2951,8 +2951,8 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
     // M2 task 4: the one word of a block's code the resident changes besides its link points: the return of the run's end
     // of a top x87 run test, to the third word of the copy the block is entered at (its hot copy's when it has one).
     for b in blocks.iter().filter(|b| b.flags & (cache::INSTANCE | cache::SYSTEM) == 0 && b.code_size != 0) {
-        if let Some(e) = exec::run_test_end(|o| word(u64::from(b.code) + o), u64::from(b.code_size)) {
-            let at = u64::from(b.code) + e + 36;
+        if let Some((_, ret)) = exec::run_test_info(|o| word(u64::from(b.code) + o), u64::from(b.code_size)) {
+            let at = u64::from(b.code) + ret;
             let w = word(at);
             let to = at.wrapping_add((((w << 6) as i32 >> 6) as i64 * 4) as u64);
             if w >> 26 != 5 || to != b.entry() - cache::CODE_VA + 8 {
@@ -4846,6 +4846,9 @@ pub struct Compiler {
     /// resident's transaction), as in a step (`debug.translation.inline_gather`, taken at [`Compiler::new`]). Fixed for
     /// the process: the argument is part of the request, so of the persistent cache's key.
     pub inline_gather: bool,
+    /// Fix 2 (trap-once sticky FP flags): 32-bit masked fast-mode code without FEAT_AFP, DAZ or FTZ tracks sticky
+    /// exception flags via per-flag FPCR traps; false omits `--fp-trap-flags` (default true).
+    pub fp_trap_flags: bool,
     /// PCMPxSTRx inside the block (the default); false sends fexc `--string-svc`, under which each one is the resident's
     /// `svc #STRING` (the oracle the i6b cases compare the inline code with). Tests only: `debug.translation.inline_string`.
     /// Part of the request, so of the persistent cache's key.
@@ -5147,6 +5150,7 @@ impl Compiler {
             check_reuse: false,
             page_currency: cache::PAGES_ON,
             inline_gather: true,
+            fp_trap_flags: true,
             inline_string: true,
             pic: cache::PIC_USER,
             deadline: COMPILE_DEADLINE,
@@ -6054,7 +6058,7 @@ impl Compiler {
             arg(body, b"--x87-guess");
             arg(body, fmt_hex(&mut hex, self.x87_guess));
         }
-        for (on, a) in [(self.cpl0, &b"--cpl0"[..]), (self.tsc, b"--tsc"), (self.bulk, b"--bulk"), (!self.inline_gather, b"--no-inline-gather"), (!self.inline_string, b"--string-svc")] {
+        for (on, a) in [(self.cpl0, &b"--cpl0"[..]), (self.tsc, b"--tsc"), (self.bulk, b"--bulk"), (!self.inline_gather, b"--no-inline-gather"), (self.fp_trap_flags, b"--fp-trap-flags"), (!self.inline_string, b"--string-svc")] {
             if on {
                 arg(body, a);
             }
@@ -10957,7 +10961,7 @@ mod tests {
                 }
             }
             args.extend(c.x87.iter().cloned());
-            for (on, a) in [(c.cpl0, "--cpl0"), (c.tsc, "--tsc"), (c.bulk, "--bulk"), (!c.inline_gather, "--no-inline-gather"), (!c.inline_string, "--string-svc")] {
+            for (on, a) in [(c.cpl0, "--cpl0"), (c.tsc, "--tsc"), (c.bulk, "--bulk"), (!c.inline_gather, "--no-inline-gather"), (c.fp_trap_flags, "--fp-trap-flags"), (!c.inline_string, "--string-svc")] {
                 if on {
                     args.push(a.into());
                 }
@@ -10970,10 +10974,11 @@ mod tests {
         }
         for supported in [0, u64::MAX, 0b1011] {
             let mut c = Compiler::with_features(Path::new("/nonexistent"), supported, None);
-            for flags in 0..128u32 {
+            for flags in 0..256u32 {
                 (c.sse_gated, c.avx_gated, c.alignment_gated) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
                 (c.cpl0, c.tsc, c.bulk) = (flags & 8 != 0, flags & 16 != 0, flags & 32 != 0);
                 c.inline_gather = flags & 64 == 0;
+                c.fp_trap_flags = flags & 128 == 0;
                 c.push_run = flags % 5 != 0;
                 c.x87 = if flags % 3 == 0 { vec![] } else { vec!["--x87".into(), "mode".into()] };
                 for limit in [None, Some(1), Some(64)] {

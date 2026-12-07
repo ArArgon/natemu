@@ -367,20 +367,23 @@ fn memory(w: u32) -> Option<Insn> {
     if w & 0x3b00_0000 == 0x1800_0000 {
         return (w >> 26 & 1 == 0 && w >> 30 == 1).then_some(Insn::Literal { rt });
     }
-    // I5a: `ldp`/`stp xT, xT2, [xN, #imm7*8]` (signed offset, no writeback); a load naming one register twice is UNPREDICTABLE.
-    if matches!(w & 0xffc0_0000, 0xa900_0000 | 0xa940_0000) {
+    // I5a + Fix 2: `ldp`/`stp xT, xT2, [xN, #imm7*8]` and `wT, wT2, [xN, #imm7*4]` (signed offset, no writeback);
+    // a load naming one register twice is UNPREDICTABLE.
+    if matches!(w & 0x7fc0_0000, 0x2900_0000 | 0x2940_0000) {
+        let x64 = w >> 31 == 1;
         let (load, rt2) = (w >> 22 & 1 == 1, (w >> 10 & 31) as u8);
         if load && rt == rt2 {
             return None;
         }
+        let scale = if x64 { 8 } else { 4 };
         let addr = Addr {
             base: rn,
             index: None,
-            imm: sext(w >> 15 & 0x7f, 7) * 8,
+            imm: sext(w >> 15 & 0x7f, 7) * scale,
         };
         return Some(Insn::Mem(Mem {
             load,
-            size: 16,
+            size: scale as u8 * 2,
             rt,
             form: Form::Pair,
             addr,
@@ -804,9 +807,10 @@ fn bulk_movs_words(w: u32) -> (Vec<(u32, Movs)>, usize, usize, usize) {
     ]);
     (v, b, e, e + 1)
 }
+use natemu_abi::execution::{RUN_END, RUN_END_TRAP, run_return_word_at, run_test_info};
+
 /// How a stub is reached: the words `start..=end` end in its branch; `cond` is the normalized conditional branch
 /// (the far form `!cond +8; b stub` normalized to `cond`), `None` for a plain `b`.
-use natemu_abi::execution::RUN_END;
 #[derive(Clone, Copy)]
 struct Check {
     start: u32,
@@ -1324,8 +1328,8 @@ impl<'a> Verifier<'a> {
             }
         }
         // (No other backward branch into the run's end: its return is reached from the test alone.)
-        if let Some(e) = v.run_test()
-            && returns.iter().chain(&loops).any(|&(at, t)| at != e + 36 && t >= e && t <= e + 36)
+        if let Some((e, ret)) = v.run_test()
+            && returns.iter().chain(&loops).any(|&(at, t)| at != ret && t >= e && t <= ret)
         {
             return Err(format!("backward branch into the x87 run's end at {e:#x}"));
         }
@@ -1742,10 +1746,10 @@ impl<'a> Verifier<'a> {
         }
         // The run's end's return as admitted is to the block's third word (the resident points it at the hot copy's when
         // it lays the block out): exactly that word, also with the code shape off.
-        if let Some(e) = self.run_test()
-            && self.word(e + 36) != 0x1400_0000 | (ENTRY_OFFSET + 8).wrapping_sub(e + 36) / 4 & 0x3ff_ffff
+        if let Some((_, ret)) = self.run_test()
+            && self.word(ret) != run_return_word_at(u64::from(ret))
         {
-            return fail(e + 36, "x87 run test's end does not return to the block's third word");
+            return fail(ret, "x87 run test's end does not return to the block's third word");
         }
         // (Its return is among the branches only if `run_end_return` held.)
         if shape && run_tested && !self.branches.iter().any(|&(_, t)| t == ENTRY_OFFSET + 8) {
@@ -2164,21 +2168,24 @@ impl<'a> Verifier<'a> {
                 .then_some((i, k))
         })
     }
-    /// The block's top test for an open x87 run (M2 task 4, [`natemu_abi::execution::run_test_end`]: its two words, the
-    /// run's end where they branch and a `b` after it): where the run's end is. (An x87 block may begin with the same two
-    /// words, the start of a run: no run's end behind them, no top test.)
-    fn run_test(&self) -> Option<u32> {
-        natemu_abi::execution::run_test_end(|o| self.word(o as u32), self.c.code.len() as u64).map(|e| e as u32)
+    /// The block's top test for an open x87 run (M2 task 4, [`run_test_info`]: its two words, the run's end where they
+    /// branch and a `b` after it): `(e, ret)` where `e` is the run's end and `ret` is the return branch word. (An x87
+    /// block may begin with the same two words, the start of a run: no run's end behind them, no top test.)
+    fn run_test(&self) -> Option<(u32, u32)> {
+        run_test_info(|o| self.word(o as u32), self.c.code.len() as u64).map(|(e, ret)| (e as u32, ret as u32))
     }
-    /// The backward branch at `at` to `t` is the return from the run's end of the block's top test: the run's end's nine
-    /// words stand where the test branches, this branch after them, back to the block's third word (the test's fall-through),
+    /// The backward branch at `at` to `t` is the return from the run's end of the block's top test: the run's end words
+    /// stand where the test branches, this branch after them, back to the block's third word (the test's fall-through),
     /// and nothing else enters them. It closes no loop: only the test, before `t`, leads here.
     fn run_end_return(&self, at: u32, t: u32) -> bool {
-        self.run_test().is_some_and(|e| {
-            at == e + 36
+        self.run_test().is_some_and(|(e, ret)| {
+            at == ret
                 && t == ENTRY_OFFSET + 8
                 && self.insn(e - 4).is_none_or(|x| !x.falls_through())
-                && self.branches_into(e - 4, at).all(|(src, to)| src == ENTRY_OFFSET + 4 && to == e)
+                && self.branches_into(e - 4, at).all(|(src, to)| {
+                    (src == ENTRY_OFFSET + 4 && to == e)
+                        || (ret == e + 4 * RUN_END_TRAP.len() as u32 && src == e + 12 && to == ret)
+                })
         })
     }
     /// The way back at `at` (a probing split stub's branch to its shared probe) to `t` (where the probe returns) makes no
@@ -3176,9 +3183,12 @@ impl Verifier<'_> {
                     c.start - 12
                 }
                 LDMXCSR => {
-                    // Inline (V)LDMXCSR: `ldr w0, [x28, #MXCSR]; eor w0, w0, wN; and w0, w0, #0xffffffc0; cbnz w0, stub`,
-                    // followed by `msr fpsr, xzr; strb wzr, [x28, #SIMD_FLAGS]; str wN, [x28, #MXCSR]`.
-                    let ok = c.cond == Some(CBNZ_W)
+                    // Inline (V)LDMXCSR: either the legacy check + FPSR/SIMD_FLAGS clear + MXCSR store:
+                    //   `ldr w0, [x28, #MXCSR]; eor w0, w0, wN; and w0, w0, #0xffffffc0; cbnz w0, stub`
+                    //   followed by `msr fpsr, xzr; strb wzr, [x28, #SIMD_FLAGS]; str wN, [x28, #MXCSR]`
+                    // or Fix 2's trap-once 2-word check (full 32-bit compare, no inline store):
+                    //   `ldr w0, [x28, #MXCSR]; eor w0, w0, wN; cbnz w0, stub`
+                    let ok_legacy = c.cond == Some(CBNZ_W)
                         && c.start == c.end
                         && words(3).is_some_and(|w| {
                             let rn = (w[1] >> 16) & 31;
@@ -3189,10 +3199,19 @@ impl Verifier<'_> {
                                 && self.word(c.end + 8) == ldr_state(1, 31, frame::SIMD_FLAGS) & !(1 << 22)
                                 && self.word(c.end + 12) == ldr_state(4, rn, frame::MXCSR) & !(1 << 22)
                         });
-                    if !ok {
+                    let ok_trap = !ok_legacy
+                        && c.cond == Some(CBNZ_W)
+                        && c.start == c.end
+                        && words(2).is_some_and(|w| {
+                            w[0] == ldr_state(4, 0, frame::MXCSR) && w[1] & 0xffe0_ffff == 0x4a00_0000
+                        });
+                    if ok_legacy {
+                        c.start - 12
+                    } else if ok_trap {
+                        c.start - 8
+                    } else {
                         return fail();
                     }
-                    c.start - 12
                 }
                 CR8 => {
                     // Inline MOV CR8, r64 (`--cpl0`): `ldrb w0, [x28, #CR8]; lsl w1, wN, #4; sub w0, w1, w0;
@@ -3605,6 +3624,41 @@ mod tests {
         // A block that begins with the test opens no run (the code shape).
         let opened = patched(block, end + 32, word(end + 32), word(end + 32) & !31 | 1); // strb w1, [x28, #X87_RUN]
         assert!(admit(&opened, true).is_err());
+
+        // Fix 2: `--fp-trap-flags` + `--feature afp=0` emits the 6-word `RUN_END_TRAP` + 2-word `LDMXCSR` and admits cleanly.
+        let trap_out = std::process::Command::new(&fexc)
+            .args([
+                "--hex",
+                "f20f59c10fae10f20f59c1",
+                "--rip",
+                "0x8048000",
+                "--profile",
+                "slice1",
+                "--bitness",
+                "32",
+                "--narrow-cmp",
+                "--ext-conds",
+                "4",
+                "--feature",
+                "afp=0",
+                "--fp-trap-flags",
+                "--object",
+            ])
+            .arg(&object)
+            .output()
+            .unwrap();
+        assert!(trap_out.status.success(), "{}", String::from_utf8_lossy(&trap_out.stderr));
+        let trap_bytes = [0xf2u8, 0x0f, 0x59, 0xc1, 0x0f, 0xae, 0x10, 0xf2, 0x0f, 0x59, 0xc1];
+        let trap_block = (std::fs::read(&object).unwrap(), trap_bytes.to_vec());
+        let _ = std::fs::remove_file(&object);
+        let tb = (&trap_block.0[..], &trap_block.1[..]);
+        let th: Header = super::super::record(tb.0, 0);
+        super::super::admit_mode(tb.0, th.guest_rip, tb.1, u64::MAX, true, false, true).unwrap();
+        let tw = |at: u32| u32::from_le_bytes(tb.0[(th.code_offset + at) as usize..][..4].try_into().unwrap());
+        let te = 8 + (tw(8) >> 5 & 0x7_ffff) * 4;
+        assert_eq!((0..6).map(|k| tw(te + 4 * k)).collect::<Vec<_>>(), natemu_abi::execution::RUN_END_TRAP);
+        let tam = patched(tb, te + 4, natemu_abi::execution::RUN_END_TRAP[1], MOV_X0);
+        assert!(super::super::admit_mode(&tam, th.guest_rip, tb.1, u64::MAX, false, false, true).is_err());
     }
 
     #[test]

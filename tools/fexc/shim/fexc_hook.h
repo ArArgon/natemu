@@ -291,6 +291,9 @@ inline bool fexc_no_bulk_movs;
 // FS or GS runs inside the block (AVX128_VPGATHER: one FexcGatherLoad per element). Not a FexcArg: fixed for the host process,
 // and part of the request (so of the persistent cache's key).
 inline bool fexc_no_inline_gather;
+// Fix 2 (trap-once sticky FP flags): in 32-bit masked fast mode without FEAT_AFP, DAZ or FTZ, sticky FP exception flags
+// are tracked in EL1 via per-flag FPCR traps instead of per-run/per-store mrs/msr FPSR and per-run unconditional msr FPCR.
+inline bool fexc_fp_trap_flags;
 // --string-svc (tests only): PCMPxSTRx through the resident (`svc #STRING`, the oracle) instead of inline (FexcStringSvc).
 inline bool fexc_string_svc;
 // Profile slice1 (perf chunk 15): the request is at CPL 0 (`--cpl0`, from the host; never for a single-instruction step):
@@ -421,6 +424,7 @@ constexpr uint32_t FEXC_SIMD_FLAGS = 0x3f0 + 33, FEXC_X87_PENDING = 0x3f0 + 34;
 // zero), so x87 rounding is honoured per run whatever MXCSR says and the rounding control is no part of the code identity;
 // FLDCW is translated when it keeps the exception masks (`FexcFldcwInline`): it ends the run and stores the word.
 constexpr uint32_t FEXC_X87_RUN = 0x3f0 + 36, FEXC_X87_FPCR = 0xb0;
+constexpr uint32_t FEXC_X87_FPCR_TARGET = 0x50, FEXC_CUR_FPCR = 0x54, FEXC_SSE_FPCR_TARGET = 0x58;
 constexpr uint32_t FEXC_WATCH_ARMED = 0xb4;   // (frame::WATCH_ARMED: DR7 arms a breakpoint; a split stub reads it, fexc_sites.inc)
 constexpr uint32_t FEXC_CR8 = 0xb5, FEXC_IRR_ANY = 0xb6;   // CPL-0 cached TPR (`s.cpu.cr8 as u8`) and pending IRR indicator (inline MOV CR8)
 // M2 task 4, lazy x87 flags: where x87 ops run in runs, FPSR keeps the flags of the run's x87 instructions and nothing copies
@@ -435,6 +439,11 @@ constexpr uint32_t FEXC_CR8 = 0xb5, FEXC_IRR_ANY = 0xb6;   // CPL-0 cached TPR (
 // (`fexc_accurate` is read only without AFP, so no answer of a host with AFP depends on it.)
 inline bool FexcX87Exact() { return fexc_no_afp && fexc_accurate; }
 inline bool FexcX87Lazy() { return fexc_slice1 && !FexcX87Exact() && uint64_t(fexc_x87_unmasked) == 0; }
+inline bool FexcX87TrapFlags() {
+  return fexc_slice1 && fexc_bits32 && !fexc_step_unit && fexc_fp_trap_flags &&
+         fexc_no_afp && !fexc_accurate && uint64_t(fexc_x87_unmasked) == 0 &&
+         uint64_t(fexc_simd_unmasked) == 0 && !fexc_daz && !fexc_ftz;
+}
 // M2 task 4, `--x87-guess V` (32-bit code; V = 0x1000 | TOP << 8 | the tag byte, as the guest state held them when the unit
 // was requested; 0: none): the x87 stack pass compiles the unit for that pair (FEX's x87StackOptimizationPass, TopAbs).
 inline FexcArg<uint64_t, FEXC_ARG_X87_GUESS> fexc_x87_guess;
