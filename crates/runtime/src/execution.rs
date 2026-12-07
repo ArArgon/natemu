@@ -1291,12 +1291,24 @@ fn sys_boundary_ok(s: &mut State) -> bool {
     }
     // The live IF and CR8 at CPL 0 are the frame page's bytes (what `bank` reads); `events::none` reads the record's,
     // stale since the last full entry (and rewritten by the next bank).
+    let (prev_rflags, prev_cr8) = (s.cpu.rflags, s.cpu.cr8);
+    let mut cr8_changed = false;
     if s.cpu.cpl == 0 {
         let live = unsafe { (FRAME_VA as *const u8).add(frame::IF as usize).read_volatile() } != 0;
         s.cpu.rflags = s.cpu.rflags & !RFLAGS_IF | if live { RFLAGS_IF } else { 0 };
-        s.cpu.cr8 = u64::from(unsafe { (FRAME_VA as *const u8).add(frame::CR8 as usize).read_volatile() });
+        let live_cr8 = u64::from(unsafe { (FRAME_VA as *const u8).add(frame::CR8 as usize).read_volatile() });
+        cr8_changed = live_cr8 != prev_cr8;
+        s.cpu.cr8 = live_cr8;
     }
-    events::none(s)
+    if !events::none(s) {
+        s.cpu.rflags = prev_rflags;
+        s.cpu.cr8 = prev_cr8;
+        return false;
+    }
+    if cr8_changed {
+        post_pending(s, true);
+    }
+    true
 }
 /// Resolves `rip` in `context` from L1, L2 (`lookup_with_page_record`), or `shared_fast`, admits (`may_mark = false`),
 /// fills L1 on a miss, and returns `(target, extra_page_hits)` ready for `prepare_fast_enter`.
@@ -2106,14 +2118,23 @@ fn fast_boundary_decline(s: &mut State) -> Option<usize> {
     }
     // The live IF and CR8 at CPL 0 are the frame page's bytes (what `bank` reads); `events::none` reads the record's, stale since the last
     // full entry (and rewritten by the next bank).
+    let (prev_rflags, prev_cr8) = (s.cpu.rflags, s.cpu.cr8);
+    let mut cr8_changed = false;
     if s.cpu.cpl == 0 {
         // SAFETY: the frame page is mapped EL1 read/write at FRAME_VA.
         let live = unsafe { (FRAME_VA as *const u8).add(frame::IF as usize).read_volatile() } != 0;
         s.cpu.rflags = s.cpu.rflags & !RFLAGS_IF | if live { RFLAGS_IF } else { 0 };
-        s.cpu.cr8 = u64::from(unsafe { (FRAME_VA as *const u8).add(frame::CR8 as usize).read_volatile() });
+        let live_cr8 = u64::from(unsafe { (FRAME_VA as *const u8).add(frame::CR8 as usize).read_volatile() });
+        cr8_changed = live_cr8 != prev_cr8;
+        s.cpu.cr8 = live_cr8;
     }
     if !events::none(s) {
+        s.cpu.rflags = prev_rflags;
+        s.cpu.cr8 = prev_cr8;
         return Some(fast_decline::EVENT);
+    }
+    if cr8_changed {
+        post_pending(s, true);
     }
     if cache::control().uncached_count | cache::control().uncached_fence != 0 {
         return Some(fast_decline::UNCACHED);

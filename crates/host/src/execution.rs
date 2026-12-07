@@ -6058,7 +6058,7 @@ impl Compiler {
             arg(body, b"--x87-guess");
             arg(body, fmt_hex(&mut hex, self.x87_guess));
         }
-        for (on, a) in [(self.cpl0, &b"--cpl0"[..]), (self.tsc, b"--tsc"), (self.bulk, b"--bulk"), (!self.inline_gather, b"--no-inline-gather"), (self.fp_trap_flags, b"--fp-trap-flags"), (!self.inline_string, b"--string-svc")] {
+        for (on, a) in [(self.cpl0, &b"--cpl0"[..]), (self.tsc, b"--tsc"), (self.bulk, b"--bulk"), (!self.inline_gather, b"--no-inline-gather"), (self.bits32 && self.fp_trap_flags, b"--fp-trap-flags"), (!self.inline_string, b"--string-svc")] {
             if on {
                 arg(body, a);
             }
@@ -10961,7 +10961,7 @@ mod tests {
                 }
             }
             args.extend(c.x87.iter().cloned());
-            for (on, a) in [(c.cpl0, "--cpl0"), (c.tsc, "--tsc"), (c.bulk, "--bulk"), (!c.inline_gather, "--no-inline-gather"), (c.fp_trap_flags, "--fp-trap-flags"), (!c.inline_string, "--string-svc")] {
+            for (on, a) in [(c.cpl0, "--cpl0"), (c.tsc, "--tsc"), (c.bulk, "--bulk"), (!c.inline_gather, "--no-inline-gather"), (c.bits32 && c.fp_trap_flags, "--fp-trap-flags"), (!c.inline_string, "--string-svc")] {
                 if on {
                     args.push(a.into());
                 }
@@ -10987,6 +10987,14 @@ mod tests {
                     assert_eq!(c.disk_body(&bytes, 0xffff_8000_0000_1234, limit), reference(&c, &bytes, "k:0x234".into(), limit));
                 }
             }
+        }
+        let mut c32 = Compiler::with_features(Path::new("/nonexistent"), 0, None);
+        c32.bits32 = true;
+        for fp_trap_flags in [false, true] {
+            c32.fp_trap_flags = fp_trap_flags;
+            let body = c32.body_with(&[0x90], "0x1234".into(), None);
+            let args = String::from_utf8_lossy(&body[4..body.len() - 1]);
+            assert_eq!(args.contains("--fp-trap-flags"), fp_trap_flags);
         }
     }
     /// M2, with `FEXC` set: a request for 32-bit code asks fexc for `--bitness 32` (with `--push-run`, task 4), is admitted under

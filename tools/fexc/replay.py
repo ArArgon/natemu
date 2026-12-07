@@ -25,7 +25,7 @@ not depend on 32-bit requests answered before it by the same compiler process. T
 only as only_moves allows (32-bit code's one guest-RIP move form, `movz w; movk w, lsl #16; nop`); each such reply changed
 in one place (mutations) must then be reported, and the code bytes of both are summed (the form's growth). A stream of
 32-bit requests alone: the host's `pic32_survey` (crates/host/src/execution.rs) records one offline."""
-import argparse, os, pathlib, struct, subprocess, sys
+import argparse, json, os, pathlib, re, struct, subprocess, sys
 
 MARKER = 'natemu-replay-recorded'
 CMDLINE = f'console=ttyS0 earlyprintk=serial mitigations=off nokaslr rdinit=/bin/busybox -- sh -c "echo {MARKER}; poweroff -f"'
@@ -583,6 +583,270 @@ def stos_mutations(new):
     return out
 
 
+def _has_word(cb, pred):
+    if len(cb) < 4:
+        return False
+    tail = struct.unpack_from('<I', cb, 0)[0]
+    if not (4 <= tail <= len(cb)):
+        return False
+    return any(pred(struct.unpack_from('<I', cb, o)[0]) for o in range(4, min(tail, len(cb) - 3), 4))
+
+
+def _common_obj_ok(Ha, Hb, ja, jb):
+    return (ja == jb and Ha[:16] == Hb[:16] and Ha[20:32] == Hb[20:32]
+            and Ha[88:110] == Hb[88:110] and Ha[111:128] == Hb[111:128])
+
+
+def _prefix_sites(sites, limit):
+    u32 = lambda b, o: struct.unpack_from('<I', b, o)[0]
+    return [(u32(s, 4), s[20:24], s[24:34]) for s in sites if u32(s, 4) < limit]
+
+
+def _is_cr0_popfq_stop(code, exto, extn):
+    return (exto - extn == 11 and extn >= 6 and extn + 7 <= len(code)
+            and code[extn - 6:extn - 4] == b'\x0f\x22' and code[extn - 1] == 0x9d
+            and code[extn + 5:extn + 7] == b'\xff\x15')
+
+
+def _match_inline_sys(old, new, code):
+    """Inline RDTSCP, MOV CR8, and (V)LDMXCSR (`1a32c4d6` / `a126a9d3`): an intended change of 64-bit output on `perf/hv-pv`,
+    bounded here against exact guest-offset bytes, headers, code words, sites, and JSON fields. Returns `(kind, None)`
+    when bounded, or `(None, reason)` otherwise."""
+    if len(old) < 20 or len(new) < 20:
+        return None, 'truncated reply header'
+    co, jlo, olo, exto, aro = struct.unpack_from('<iIIII', old, 0)
+    cn, jln, oln, extn, arn = struct.unpack_from('<iIIII', new, 0)
+    if 20 + jlo + olo != len(old) or 20 + jln + oln != len(new):
+        return None, 'bad reply framing'
+    jo, jn = old[20:20 + jlo], new[20:20 + jln]
+    p_old, p_new = parse(old), parse(new)
+    u32 = lambda b, o: struct.unpack_from('<I', b, o)[0]
+
+    # Subcase C1: both uncompiled (`MOV CRx` ModRM detail/extent diff, or earlier decode stop at `ff 15` after system cut).
+    if co == 1 and cn == 1:
+        if olo != 0 or oln != 0 or aro != arn:
+            return None, 'unexpected head in C1'
+        try:
+            do, dn = json.loads(jo), json.loads(jn)
+        except Exception:
+            return None, 'bad JSON in C1'
+        if do.get('status') != 'no_code' or dn.get('status') != 'no_code' or do.get('error') != dn.get('error'):
+            return None, 'status or error differs in C1'
+        go, gn = do.get('guest', {}), dn.get('guest', {})
+        eo, en = go.get('end', {}), gn.get('end', {})
+        if do == dn and eo.get('cut_fex_name') in ('CPUID', 'RDMSR', 'WRMSR') and _is_cr0_popfq_stop(code, exto, extn):
+            return 'c1_ext', None
+        if (eo.get('cut_opcode_map') != 1 or eo.get('cut_opcode') not in (0x20, 0x22)
+                or eo.get('cut_fex_name') != 'MOV' or code[:2] not in (b'\x0f\x20', b'\x0f\x22')
+                or dn.get('diagnostics') != []
+                or not all(isinstance(d, str) and d.startswith('E: Invalid instruction') for d in do.get('diagnostics', []))):
+            return None, 'JSON metadata or entry opcode differs in C1'
+        en_norm = dict(en)
+        en_norm['detail'] = re.sub(r'(opcode 0x2[02]) /[0-7],', r'\1,', en.get('detail', ''))
+        if go != gn and go != {**gn, 'end': en_norm}:
+            return None, 'JSON guest differs in C1'
+        return 'c1_mov', None
+
+    # RDTSCP (`0f 01 f9`): previously no_code cut at entry, now compiled inline with FEXC_TSC_AUX load and FEXC_ARG_TSC set.
+    if co == 1 and cn == 0:
+        if olo != 0 or p_new is None:
+            return None, 'unexpected RDTSCP entry reply'
+        Hb, cb = p_new[2], p_new[3]
+        if (u32(Hb, 8) != 5 or u32(Hb, 20) != 64 or Hb[109] != 1
+                or len(cb) < 4 or not (4 <= u32(cb, 0) <= len(cb) - 40)):
+            return None, 'unexpected RDTSCP entry object header'
+        if (arn & (1 << 9)) == 0 or code[:3] != b'\x0f\x01\xf9' or not _has_word(cb, lambda w: (w & 0xffff_ffe0) == 0xb940_4b80):
+            return None, 'not an inline RDTSCP entry'
+        try:
+            do = json.loads(jo)
+        except Exception:
+            return None, 'bad JSON in RDTSCP cut'
+        eo = do.get('guest', {}).get('end', {})
+        if (do.get('status') == 'no_code' and eo.get('cut_fex_name') == 'RDTSCP'
+                and eo.get('cut_opcode_map') == 1 and eo.get('cut_opcode') == 1):
+            return 'rdtscp_c1', None
+        return None, 'JSON metadata differs in RDTSCP cut'
+
+    if co == 0 and cn == 0 and p_old is not None and p_new is not None:
+        Ha, ca, sa, pa, ra = p_old[2:]
+        Hb, cb, sb, pb, rb = p_new[2:]
+        if (not _common_obj_ok(Ha, Hb, jo, jn) or len(ca) < 8 or len(cb) < 8
+                or not (4 <= u32(ca, 0) <= len(ca) - 40) or not (4 <= u32(cb, 0) <= len(cb) - 40)):
+            return None, 'object header, code bounds, or JSON differs'
+        bo, bn = u32(Ha, 32), u32(Hb, 32)
+
+        # RDTSCP (`0f 01 f9`) compiled inline mid-block.
+        if (Ha[110] == 5 and bn > bo and arn == (aro | (1 << 9)) and code[bo:bo + 3] == b'\x0f\x01\xf9'
+                and ca[4:8] == cb[4:8] and _has_word(cb, lambda w: (w & 0xffff_ffe0) == 0xb940_4b80)
+                and _prefix_sites(sa, bo) == _prefix_sites(sb, bo)):
+            return 'rdtscp_inline', None
+
+        # (V)LDMXCSR (`0f ae /2`): previously cut at bo, now compiled inline with LDMXCSR site + `brk #15` (or rolled back).
+        if (Ha[110] == 5 and arn == (aro | 1) and code[bo:bo + 2] == b'\x0f\xae'
+                and bo + 2 < len(code) and ((code[bo + 2] >> 3) & 7) == 2 and ca[4:8] == cb[4:8]):
+            if (bn > bo and any(s[20] == 26 and u32(s, 4) == bo for s in sb)
+                    and _has_word(cb, lambda w: w == 0xd420_01e0)
+                    and _prefix_sites(sa, bo) == _prefix_sites(sb, bo)):
+                return 'ldmxcsr_inline', None
+            if (bn < bo and Hb[110] == 2 and all(u32(s, 4) < bn for s in sb)
+                    and _prefix_sites(sa, bn) == _prefix_sites(sb, bn)):
+                return 'ldmxcsr_rollback', None
+
+        # CRx (`0f 20`/`0f 22`) ModRM decode length / JITCodeTail GuestSize / extension diffs.
+        if aro == arn:
+            # Subcase C2/C3: identical objects (or identical except 4-byte JITCodeTail GuestSize word at tail+16..tail+20).
+            if Ha == Hb and len(ca) == len(cb) and sa == sb and pa == pb and ra == rb:
+                tail = u32(ca, 0)
+                if (ca == cb and extn != exto
+                        and ((code[bo:bo + 2] in (b'\x0f\x20', b'\x0f\x22') and 1 <= abs(extn - exto) <= 32)
+                             or _is_cr0_popfq_stop(code, exto, extn))):
+                    return 'c2_ext', None
+                if (ca[:tail + 16] == cb[:tail + 16] and ca[tail + 20:] == cb[tail + 20:]
+                        and u32(ca, tail + 16) != u32(cb, tail + 16)
+                        and ((code[bo:bo + 2] in (b'\x0f\x20', b'\x0f\x22')
+                              and u32(ca, tail + 16) <= exto and u32(cb, tail + 16) <= extn)
+                             or (_is_cr0_popfq_stop(code, exto, extn)
+                                 and u32(ca, tail + 16) == exto and u32(cb, tail + 16) == extn))):
+                    return 'c3_tail', None
+            # Subcase C4: extended from block_ending_instruction (2) to MOV CRx cut (5).
+            if (Ha[110] == 2 and Hb[110] == 5 and bn > bo and extn > exto and u32(Hb, 36) > u32(Ha, 36)
+                    and code[bn:bn + 2] in (b'\x0f\x20', b'\x0f\x22') and ca[4:8] == cb[4:8]
+                    and _prefix_sites(sa, bo) == _prefix_sites(sb, bo)):
+                return 'c4_crx_ext', None
+
+    return None, 'not a bounded inline-sys difference'
+
+
+def only_inline_sys(old, new, code):
+    """Inline RDTSCP, MOV CR8, and (V)LDMXCSR (`1a32c4d6` / `a126a9d3`): an intended change of 64-bit output on `perf/hv-pv`."""
+    return _match_inline_sys(old, new, code)[1]
+
+
+def inline_sys_mutations(kind, old, new, code):
+    """Mutations of a matched `_match_inline_sys` reply by exact `kind`; every mutation must cause `only_inline_sys` to reject it."""
+    if kind is None or len(old) < 20 or len(new) < 20:
+        return []
+    u32 = lambda b, o: struct.unpack_from('<I', b, o)[0]
+    jlo = u32(old, 4)
+    jln = u32(new, 4)
+    jn_b = new[20:20 + jln]
+    def poke_u32(o, f):
+        b = bytearray(new); struct.pack_into('<I', b, o, f(u32(new, o))); return bytes(b)
+    def replace_json(old_tok, new_tok):
+        jn2 = jn_b.replace(old_tok, new_tok)
+        if jn2 == jn_b:
+            return None
+        b = bytearray(new[:20] + jn2 + new[20 + jln:])
+        struct.pack_into('<I', b, 4, len(jn2))
+        return bytes(b)
+    if kind == 'c1_mov':
+        out = [m for m in (replace_json(b'"MOV"', b'"NOP"'),) if m is not None]
+        out.append(poke_u32(16, lambda v: v ^ 1))
+        return out
+    if kind == 'c1_ext':
+        cut = json.loads(old[20:20 + jlo]).get('guest', {}).get('end', {}).get('cut_fex_name')
+        out = []
+        if cut:
+            m = replace_json(f'"{cut}"'.encode(), b'"NOP"')
+            if m is not None:
+                out.append(m)
+        out.append(poke_u32(12, lambda v: v + 1))
+        return out
+    p_old, p_new = parse(old), parse(new)
+    if p_new is None:
+        return []
+    _, _, h, cb, sites, _, _ = p_new
+    if len(cb) < 4:
+        return []
+    tail = u32(cb, 0)
+    if not (4 <= tail <= len(cb) - 40):
+        return []
+    obj_off = 20 + len(jn_b)
+    code_off = obj_off + u32(h, 40)
+    sites_off = obj_off + u32(h, 64)
+    out = []
+    if kind == 'c2_ext':
+        out.append(poke_u32(obj_off + 112, lambda w: w ^ 1))
+        if tail > 8:
+            out.append(poke_u32(code_off + 4, lambda w: w ^ (1 << 12)))
+        out.append(poke_u32(12, lambda v: v + 100))
+    elif kind == 'c3_tail':
+        out.append(poke_u32(obj_off + 112, lambda w: w ^ 1))
+        if tail > 8:
+            out.append(poke_u32(code_off + 4, lambda w: w ^ (1 << 12)))
+        out.append(poke_u32(16, lambda v: v ^ 1))
+    elif kind == 'rdtscp_c1':
+        out.append(poke_u32(16, lambda v: v & ~(1 << 9)))
+        out.append(poke_u32(obj_off + 108, lambda w: w ^ (1 << 8)))
+        tsc_words = [o for o in range(4, min(tail, len(cb) - 3), 4) if (u32(cb, o) & 0xffff_ffe0) == 0xb940_4b80]
+        if tsc_words:
+            b = bytearray(new)
+            for o in tsc_words:
+                struct.pack_into('<I', b, code_off + o, u32(cb, o) ^ 0x400)
+            out.append(bytes(b))
+    elif kind == 'rdtscp_inline':
+        if p_old is None:
+            return []
+        bo = u32(p_old[2], 32)
+        out.append(poke_u32(obj_off + 88, lambda w: w ^ 1))
+        out.append(poke_u32(16, lambda v: v & ~(1 << 9)))
+        tsc_words = [o for o in range(4, min(tail, len(cb) - 3), 4) if (u32(cb, o) & 0xffff_ffe0) == 0xb940_4b80]
+        if tsc_words:
+            b = bytearray(new)
+            for o in tsc_words:
+                struct.pack_into('<I', b, code_off + o, u32(cb, o) ^ 0x400)
+            out.append(bytes(b))
+        if tail > 8:
+            out.append(poke_u32(code_off + 4, lambda w: w ^ (1 << 12)))
+        for idx, s in enumerate(sites):
+            if u32(s, 4) < bo:
+                out.append(poke_u32(sites_off + 40 * idx + 20, lambda w: w ^ 1))
+                break
+    elif kind == 'ldmxcsr_inline':
+        if p_old is None:
+            return []
+        bo = u32(p_old[2], 32)
+        out.append(poke_u32(obj_off + 88, lambda w: w ^ 1))
+        out.append(poke_u32(16, lambda v: v & ~1))
+        b = bytearray(new)
+        for idx, s in enumerate(sites):
+            if s[20] == 26 and u32(s, 4) == bo:
+                struct.pack_into('<I', b, sites_off + 40 * idx + 20, u32(new, sites_off + 40 * idx + 20) ^ 1)
+        out.append(bytes(b))
+        b2 = bytearray(new)
+        for o in range(4, min(tail, len(cb) - 3), 4):
+            if u32(cb, o) == 0xd420_01e0:
+                struct.pack_into('<I', b2, code_off + o, 0xd420_0200)
+        out.append(bytes(b2))
+        if tail > 8:
+            out.append(poke_u32(code_off + 4, lambda w: w ^ (1 << 12)))
+        for idx, s in enumerate(sites):
+            if u32(s, 4) < bo:
+                out.append(poke_u32(sites_off + 40 * idx + 20, lambda w: w ^ 1))
+                break
+    elif kind == 'ldmxcsr_rollback':
+        out.append(poke_u32(obj_off + 88, lambda w: w ^ 1))
+        out.append(poke_u32(obj_off + 108, lambda w: w ^ (1 << 16)))
+        out.append(poke_u32(16, lambda v: v & ~1))
+        if tail > 8:
+            out.append(poke_u32(code_off + 4, lambda w: w ^ (1 << 12)))
+        if sites:
+            out.append(poke_u32(sites_off + 20, lambda w: w ^ 1))
+    elif kind == 'c4_crx_ext':
+        if p_old is None:
+            return []
+        bo = u32(p_old[2], 32)
+        out.append(poke_u32(obj_off + 88, lambda w: w ^ 1))
+        out.append(poke_u32(obj_off + 108, lambda w: w ^ (1 << 16)))
+        if tail > 8:
+            out.append(poke_u32(code_off + 4, lambda w: w ^ (1 << 12)))
+        for idx, s in enumerate(sites):
+            if u32(s, 4) < bo:
+                out.append(poke_u32(sites_off + 40 * idx + 20, lambda w: w ^ 1))
+                break
+    return out
+
+
 def only_moves(old, new):
     """32-bit code shared position-independent (fexc: every guest-RIP move of 32-bit code is `movz w; movk w, lsl #16;
     nop`, FEX's InsertGuestRIPMove under fexc_bits32): None when NEW's reply is OLD's but for that, else what else
@@ -713,7 +977,7 @@ def main():
     stream = a.stream or record(a)
     old, new = serve(a.old), serve(a.fexc)
     old32 = serve(a.old32) if a.old32 else None
-    n = differ = n32 = probes = movs = stos = stos_uncaught = gathers = strings = str_mmio = str_mmio_uncaught = 0
+    n = differ = n32 = probes = movs = stos = stos_uncaught = gathers = strings = str_mmio = str_mmio_uncaught = inline_sys = inline_sys_uncaught = 0
     same32 = moves32 = differ32 = uncaught = 0
     size32 = [0, 0]   # the 32-bit replies' code bytes, OLD32's and NEW's
     code_size = lambda r: (lambda p: len(p[3]) if p else 0)(parse(r))
@@ -774,6 +1038,18 @@ def main():
                         if str_mmio_uncaught <= 5:
                             print(f'request {n} (str_mmio): mutations len={len(muts)} missed={missed}')
                 continue
+            code_bytes = rec[8 + struct.unpack('<I', rec[4:8])[0]:]
+            if ro != rn:
+                sys_kind, why_sys = _match_inline_sys(ro, rn, code_bytes)
+                if why_sys is None:
+                    inline_sys += 1
+                    muts = inline_sys_mutations(sys_kind, ro, rn, code_bytes)
+                    missed = [k for k, m in enumerate(muts) if only_inline_sys(ro, m, code_bytes) is None]
+                    if len(muts) < 2 or missed:
+                        inline_sys_uncaught += 1
+                        if inline_sys_uncaught <= 5:
+                            print(f'request {n} (inline_sys {sys_kind}): mutations len={len(muts)} missed={missed}')
+                    continue
             if ro != rn and (why := only_probes(ro, rn)) is not None:
                 differ += 1
                 if differ <= 5:
@@ -789,13 +1065,14 @@ def main():
           (f'; {stos} more differ only by 64B bulk REP STOS (only_bulk_stos, {stos_uncaught} uncaught mutations)' if stos else '') +
           (f'; {gathers} more differ only by inline gathers (only_inline_gather)' if gathers else '') +
           (f'; {strings} more differ only by inline string compares (only_inline_string)' if strings else '') +
-          (f'; {str_mmio} more differ only by StringCompletion MMIO tags (only_string_mmio, {str_mmio_uncaught} uncaught mutations)' if str_mmio else '') + (' (OLD is NEW: the self-check only)' if same else '') +
+          (f'; {str_mmio} more differ only by StringCompletion MMIO tags (only_string_mmio, {str_mmio_uncaught} uncaught mutations)' if str_mmio else '') +
+          (f'; {inline_sys} more differ only by inline RDTSCP/CR8/LDMXCSR (only_inline_sys, {inline_sys_uncaught} uncaught mutations)' if inline_sys else '') + (' (OLD is NEW: the self-check only)' if same else '') +
           (f'; {n32} of them for 32-bit code, answered by NEW only (none compared: --old32 compares them)' if n32 and not old32 else ''))
     if old32:
         growth = 100 * (size32[1] - size32[0]) / max(size32[0], 1)
         print(f'32-bit: {n32} requests: {same32} replies the same, {moves32} differ only by moves (only_moves), {differ32} otherwise; '
               f'{uncaught} with a mutation not reported; code bytes {size32[0]} -> {size32[1]} ({growth:+.2f}%)')
-    return 1 if differ or stos_uncaught or str_mmio_uncaught or not n or (a.program32 and not n32) or (old32 and (differ32 or uncaught or not n32)) else 0
+    return 1 if differ or stos_uncaught or str_mmio_uncaught or inline_sys_uncaught or not n or (a.program32 and not n32) or (old32 and (differ32 or uncaught or not n32)) else 0
 
 
 if __name__ == '__main__':
