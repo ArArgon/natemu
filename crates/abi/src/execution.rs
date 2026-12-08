@@ -2391,6 +2391,21 @@ pub mod cache {
         /// Tier-0 experiment: nonzero when EL0 counter instrumentation is enabled, plus this vCPU's EL0 counter base VA.
         pub tier0_enabled: u64,
         pub tier0_counters_va: u64,
+        /// Tier-0 remeasure: how the last trip that may ask for a block entered the resident ([`tier0_entry`]) and the
+        /// RIP it was for; a request for another RIP is [`tier0_entry::OTHER`].
+        pub tier0_entry: u64,
+        pub tier0_entry_rip: u64,
+    }
+    /// Tier-0 remeasure: a translate request's entry source ([`Control::tier0_entry`], [`super::State::tier0_entry`]).
+    pub mod tier0_entry {
+        /// EL1's own path: a return to guest code (IRET, SYSRET), an event, a system instruction's next RIP, a step.
+        pub const OTHER: u64 = 0;
+        /// `svc #MISS` from the dispatcher (an L1 miss that `miss_fast` declined).
+        pub const MISS: u64 = 1;
+        /// `svc #LINK` from an unlinked direct exit.
+        pub const LINK: u64 = 2;
+        /// `svc #MISS` from a guard stub that `guard_miss_fast`/`miss_fast` declined.
+        pub const GUARD: u64 = 3;
     }
     /// Non-PCID (`CR4.PCIDE == 0`) slot validation counters ([`Control::root_cache_stats`]).
     pub mod root_cache_stat {
@@ -6372,6 +6387,8 @@ pub struct State {
     /// Tier-0 experiment: host-assigned monotonic request id and dirty fetch-leaf bit for `cache::place`.
     pub tier0_req_id: u64,
     pub tier0_dirty: u64,
+    /// Tier-0 remeasure: the request's entry source ([`cache::tier0_entry`]), set by the resident.
+    pub tier0_entry: u64,
 }
 /// The default of [`State::halt_poll_max_us`]. Measured on an M2 Max (November 14, 2026; depth-1 4 KiB direct reads over
 /// virtio-PCI, host CPU per request in brackets). At 2 vCPUs, without polling: 68-70 MB/s (68-70 us). 15 us: 74-85 MB/s
@@ -6513,6 +6530,7 @@ impl State {
             fp_trap_flags: 0,
             tier0_req_id: 0,
             tier0_dirty: 0,
+            tier0_entry: 0,
         }
     }
 }

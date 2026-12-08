@@ -36,6 +36,7 @@ struct RequestRec {
     relocated: u8,
     dirty_leaf: u8,
     is_block: u8,
+    entry: u8, // 0=other (EL1 path), 1=dispatcher miss, 2=svc #LINK, 3=guard miss
     cr3: u64,
     rip: u64,
     context: u64,
@@ -118,9 +119,9 @@ struct SerialInfo {
 #[derive(Clone)]
 struct DecodedBlock {
     insns: usize,
-    // For S0..S3: Some(idx) = 0-based index of first disqualifying instruction; None = 100% covered.
-    first_complex: [Option<usize>; 4],
-    bailout: [Option<String>; 4],
+    // For S0..S3, D1: Some(idx) = 0-based index of first disqualifying instruction; None = 100% covered.
+    first_complex: [Option<usize>; 5],
+    bailout: [Option<String>; 5],
 }
 
 #[derive(Clone)]
@@ -134,6 +135,7 @@ struct Unit {
     execs: u64,
     kind: u8,
     req_source: Option<u8>, // Some(0)=fresh, Some(1)=mem_hit, etc., None=pool/copy
+    entry: Option<u8>,      // the request's entry source (RequestRec::entry), None=no request (pool/copy/share)
     total_ns: u64,
     fexc_ns: u64,
     code_bytes: u64,
@@ -165,6 +167,7 @@ fn load_requests(path: &Path) -> Vec<RequestRec> {
         let relocated = raw[off + 11];
         let dirty_leaf = raw[off + 12];
         let is_block = raw[off + 13];
+        let entry = raw[off + 14];
         let cr3 = read_u64(&raw, off + 16);
         let rip = read_u64(&raw, off + 24);
         let context = read_u64(&raw, off + 32);
@@ -187,6 +190,7 @@ fn load_requests(path: &Path) -> Vec<RequestRec> {
             relocated,
             dirty_leaf,
             is_block,
+            entry,
             cr3,
             rip,
             context,
@@ -447,19 +451,19 @@ fn has_mem_operand(insn: &iced_x86::Instruction) -> bool {
     (0..insn.op_count()).any(|k| insn.op_kind(k) == OpKind::Memory)
 }
 
-fn classify_instruction(insn: &iced_x86::Instruction) -> ([bool; 4], String) {
+fn classify_instruction(insn: &iced_x86::Instruction) -> ([bool; 5], String) {
     if insn.is_invalid() {
-        return ([false; 4], "INVALID".to_string());
+        return ([false; 5], "INVALID".to_string());
     }
     let m = insn.mnemonic();
     if insn.has_lock_prefix() {
-        return ([false; 4], format!("LOCK:{m:?}"));
+        return ([false; 5], format!("LOCK:{m:?}"));
     }
     if insn.has_rep_prefix() || insn.has_repne_prefix() {
-        return ([false; 4], format!("REP:{m:?}"));
+        return ([false; 5], format!("REP:{m:?}"));
     }
     if insn.has_xacquire_prefix() || insn.has_xrelease_prefix() {
-        return ([false; 4], format!("XACQ:{m:?}"));
+        return ([false; 5], format!("XACQ:{m:?}"));
     }
     // Disallow control/debug/table/segment register operands (note: FS:/GS: memory prefixes stay allowed as TLS).
     for k in 0..insn.op_count() {
@@ -467,17 +471,17 @@ fn classify_instruction(insn: &iced_x86::Instruction) -> ([bool; 4], String) {
             OpKind::Register => {
                 let r = insn.op_register(k);
                 if r.is_cr() || r.is_dr() || r.is_tr() || r.is_segment_register() {
-                    return ([false; 4], format!("{m:?}(sys/seg)"));
+                    return ([false; 5], format!("{m:?}(sys/seg)"));
                 }
             }
             OpKind::FarBranch16 | OpKind::FarBranch32 => {
-                return ([false; 4], format!("{m:?}(far)"));
+                return ([false; 5], format!("{m:?}(far)"));
             }
             _ => {}
         }
     }
     if has_ymm_or_zmm(insn) {
-        return ([false; 4], format!("AVX:{m:?}"));
+        return ([false; 5], format!("AVX:{m:?}"));
     }
 
     let s0 = matches!(
@@ -613,26 +617,28 @@ fn classify_instruction(insn: &iced_x86::Instruction) -> ([bool; 4], String) {
     } else {
         format!("{m:?}")
     };
-    ([s0, s1, s2, s3], reason)
+    // D1: the EL0 interpreter design's first set (2026-12-07): S1 plus LEAVE, and ENDBR64 run as a no-op.
+    let d1 = s1 || matches!(m, Mnemonic::Leave | Mnemonic::Endbr64);
+    ([s0, s1, s2, s3, d1], reason)
 }
 
 fn decode_block(bytes: &[u8], rip: u64, context: u64) -> DecodedBlock {
     if bytes.is_empty() {
         return DecodedBlock {
             insns: 0,
-            first_complex: [Some(0); 4],
-            bailout: [Some("EMPTY".to_string()), Some("EMPTY".to_string()), Some("EMPTY".to_string()), Some("EMPTY".to_string())],
+            first_complex: [Some(0); 5],
+            bailout: std::array::from_fn(|_| Some("EMPTY".to_string())),
         };
     }
     let bitness = if context_bits32(context) { 32 } else { 64 };
     let mut decoder = Decoder::with_ip(bitness, bytes, rip, DecoderOptions::NONE);
     let mut insns = 0usize;
-    let mut first_complex = [None; 4];
-    let mut bailout = [None, None, None, None];
+    let mut first_complex = [None; 5];
+    let mut bailout: [Option<String>; 5] = Default::default();
     while decoder.can_decode() && decoder.position() < bytes.len() {
         let insn = decoder.decode();
         let (ok, label) = classify_instruction(&insn);
-        for t in 0..4 {
+        for t in 0..5 {
             if !ok[t] && first_complex[t].is_none() {
                 first_complex[t] = Some(insns);
                 bailout[t] = Some(label.clone());
@@ -921,8 +927,50 @@ fn summarize_units<'a>(label: &str, units: &[&'a Unit], c_interp_values: &[f64],
     println!("Linear fit mem_hit total_ns = {:.1} + {:.1} * insns (R2={:.4}, n={})",
         mem_fit.fixed_ns, mem_fit.slope_ns_per_insn, mem_fit.r2, mem_fit.n);
 
+    // Cold-block entries by source: for blocks with a fresh request of their own (PLACE), how the request's trip entered
+    // the resident; blocks placed without a request (pool, copy, share) are counted apart.
+    let entry_names = ["other(EL1)", "miss(dispatcher)", "link(svc)", "guard"];
+    let mut entry_json = serde_json::Map::new();
+    for (scope, lim) in [("cold_lt20", 20u64), ("all", u64::MAX)] {
+        let mut blk = [0u64; 4];
+        let mut ns = [0u64; 4];
+        let mut fresh_blk = [0u64; 4];
+        let mut fresh_ns = [0u64; 4];
+        let mut noreq = 0u64;
+        for u in units.iter().filter(|u| u.execs < lim) {
+            match u.entry {
+                Some(e) => {
+                    let e = (e as usize).min(3);
+                    blk[e] += 1;
+                    ns[e] += u.total_ns;
+                    if u.req_source == Some(0) {
+                        fresh_blk[e] += 1;
+                        fresh_ns[e] += u.total_ns;
+                    }
+                }
+                None => noreq += 1,
+            }
+        }
+        let tb = blk.iter().sum::<u64>().max(1) as f64;
+        let tn = ns.iter().sum::<u64>().max(1) as f64;
+        let tfb = fresh_blk.iter().sum::<u64>().max(1) as f64;
+        let tfn = fresh_ns.iter().sum::<u64>().max(1) as f64;
+        println!("Entry sources ({label}, {scope}): requested blocks={} (no request: {noreq})", blk.iter().sum::<u64>());
+        let mut rows = Vec::new();
+        for e in 0..4 {
+            println!("  {:>16}: blocks {:>9} ({:5.1}%) cmp {:>9.1} ms ({:5.1}%) | fresh blocks {:>9} ({:5.1}%) fresh cmp {:>9.1} ms ({:5.1}%)",
+                entry_names[e], blk[e], 100.0 * blk[e] as f64 / tb, ns[e] as f64 / 1e6, 100.0 * ns[e] as f64 / tn,
+                fresh_blk[e], 100.0 * fresh_blk[e] as f64 / tfb, fresh_ns[e] as f64 / 1e6, 100.0 * fresh_ns[e] as f64 / tfn);
+            rows.push(json!({"entry": entry_names[e], "blocks": blk[e], "blocks_pct": 100.0 * blk[e] as f64 / tb,
+                "compile_ms": ns[e] as f64 / 1e6, "compile_pct": 100.0 * ns[e] as f64 / tn,
+                "fresh_blocks": fresh_blk[e], "fresh_blocks_pct": 100.0 * fresh_blk[e] as f64 / tfb,
+                "fresh_compile_ms": fresh_ns[e] as f64 / 1e6, "fresh_compile_pct": 100.0 * fresh_ns[e] as f64 / tfn}));
+        }
+        entry_json.insert(scope.to_string(), json!({"no_request_blocks": noreq, "by_entry": rows}));
+    }
+
     // Survival curves & bailouts on cold (<20) and all blocks
-    let tiers = ["S0", "S1", "S2", "S3"];
+    let tiers = ["S0", "S1", "S2", "S3", "D1"];
     let cold_units: Vec<&Unit> = units.iter().copied().filter(|u| u.execs < 20).collect();
     let cold_total_blocks = cold_units.len().max(1);
     let cold_total_comp_ns: u64 = cold_units.iter().map(|u| u.total_ns).sum::<u64>().max(1);
@@ -966,7 +1014,7 @@ fn summarize_units<'a>(label: &str, units: &[&'a Unit], c_interp_values: &[f64],
         let mut top_bail: Vec<(String, u64, u64)> = bail_by_ns.into_iter().map(|(k, (c, ns))| (k, c, ns)).collect();
         top_bail.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.cmp(&a.1)));
         top_bail.truncate(20);
-        if t == 0 || t == 1 || t == 2 {
+        if t == 0 || t == 1 || t == 4 {
             print!("  {tname} top bailouts (by cold cmp_ms): ");
             for (k, c, ns) in top_bail.iter().take(12) {
                 print!("{k}({c},{:.1}ms) ", *ns as f64 / 1e6);
@@ -1029,7 +1077,7 @@ fn summarize_units<'a>(label: &str, units: &[&'a Unit], c_interp_values: &[f64],
     }
 
     println!("\n--- Full K Sweep at Primary c_interp={:.1}ns ({label}, whole-block) ---", c_interp_values[0]);
-    for t in 0..4 {
+    for t in 0..tiers.len() {
         for row in &sim_results {
             if row["tier"] == tiers[t] && (row["c_interp"].as_f64().unwrap() - c_interp_values[0]).abs() < 1e-6 {
                 let kk = row["K"].as_u64().unwrap();
@@ -1052,7 +1100,7 @@ fn summarize_units<'a>(label: &str, units: &[&'a Unit], c_interp_values: &[f64],
 
     println!("\n--- Breakeven Sweep Highlights ({label}, whole-block vs prefix+suffix, seconds saved) ---");
     for &c_interp in c_interp_values {
-        for t in 0..4 {
+        for t in 0..tiers.len() {
             let mut best_sync = (0u64, f64::NEG_INFINITY, 0.0f64);
             let mut best_async = (0u64, f64::NEG_INFINITY, 0.0f64);
             let mut best_ovl = (0u64, f64::NEG_INFINITY);
@@ -1074,7 +1122,7 @@ fn summarize_units<'a>(label: &str, units: &[&'a Unit], c_interp_values: &[f64],
         }
     }
     println!("\n--- Secondary Savings Avoided ({label}, whole-block %) ---");
-    for t in 0..4 {
+    for t in 0..tiers.len() {
         print!("  {:2}:", tiers[t]);
         for row in &sim_results {
             if row["tier"] == tiers[t] && (row["c_interp"].as_f64().unwrap() - c_interp_values[0]).abs() < 1e-6 {
@@ -1110,6 +1158,7 @@ fn summarize_units<'a>(label: &str, units: &[&'a Unit], c_interp_values: &[f64],
             "mem_hit": {"n": mem_fit.n, "fixed_ns": mem_fit.fixed_ns, "slope_ns_per_insn": mem_fit.slope_ns_per_insn, "r2": mem_fit.r2},
         },
         "survival": survival_json,
+        "entry_sources": entry_json,
         "sim_sweep": sim_results,
     })
 }
@@ -1288,6 +1337,7 @@ fn main() {
         let execs = b.execs.saturating_add(extra_ex);
 
         let mut req_source = None;
+        let mut entry = None;
         let mut total_ns = 0u64;
         let mut fexc_ns = 0u64;
         let mut bytes: Vec<u8> = Vec::new();
@@ -1303,6 +1353,7 @@ fn main() {
             dirty |= r.dirty_leaf;
             if u64::from(b.kind) == tier0_kind::PLACE && used_reqs.insert(r.req_id) {
                 req_source = Some(r.source);
+                entry = Some(r.entry);
                 total_ns = r.total_ns;
                 fexc_ns = r.fexc_ns;
             }
@@ -1318,6 +1369,12 @@ fn main() {
             .or_insert_with(|| decode_block(&bytes, b.rip, b.context))
             .clone();
         let cpl = (b.context & 3) as u8;
+        let mut decoded = decoded;
+        // D1 (the design's first set) runs only CPL 3 64-bit code: kernel and 32-bit code keep today's path.
+        if decoded.first_complex[4].is_none() && (cpl == 0 || b32) {
+            decoded.first_complex[4] = Some(0);
+            decoded.bailout[4] = Some(if b32 { "COMPAT32" } else { "CPL0" }.to_string());
+        }
         let pgd = pgd_of(b.cr3);
         let region = classify_region(cpl, pgd, b.rip, dirty);
         // For PLACE superseded by SHARE, ignore DEAD on t0 itself if SHARE child survived (`extra_ex > 0`).
@@ -1337,6 +1394,7 @@ fn main() {
             execs,
             kind: b.kind,
             req_source,
+            entry,
             total_ns,
             fexc_ns,
             code_bytes: u64::from(b.baseline_code_bytes) + extra_code,
@@ -1381,6 +1439,45 @@ fn main() {
         }
     }
 
+    // Compile waits per vCPU (waits.txt: every translate request, host side, exit to reply).
+    let mut waits_json = Vec::new();
+    if let Ok(text) = fs::read_to_string(dir.join("waits.txt")) {
+        println!("\n=== Translate waits per vCPU (host side; log2-ns buckets) ===");
+        for line in text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 5 {
+                continue;
+            }
+            let (v, kind, count, total): (u64, &str, u64, u64) = (f[0].parse().unwrap(), f[1], f[2].parse().unwrap(), f[3].parse().unwrap());
+            let buckets: Vec<u64> = f[4].split(',').map(|x| x.parse().unwrap()).collect();
+            // Quantile upper bounds from the buckets (bucket b's upper edge is 2^b ns).
+            let q = |p: f64| -> f64 {
+                let target = (count as f64 * p).ceil() as u64;
+                let mut acc = 0u64;
+                for (b, &n) in buckets.iter().enumerate() {
+                    acc += n;
+                    if acc >= target.max(1) {
+                        return (1u64 << b) as f64;
+                    }
+                }
+                0.0
+            };
+            // Share of total wait time in waits >= 16 us (bucket 15 holds [16384, 32768) ns: an approximation by bucket mid).
+            let mut long_ns = 0f64;
+            let mut long_n = 0u64;
+            for (b, &n) in buckets.iter().enumerate().filter(|(b, _)| *b >= 15) {
+                long_n += n;
+                long_ns += n as f64 * 0.75 * (1u64 << b) as f64;
+            }
+            println!("  vcpu {v} {kind:5}: n={count:9} total={:8.3}s mean={:7.2}us p50<={:7.1}us p90<={:7.1}us p99<={:8.1}us p999<={:8.1}us >=16us: n={long_n} (~{:.3}s)",
+                total as f64 / 1e9, total as f64 / count.max(1) as f64 / 1e3, q(0.5) / 1e3, q(0.9) / 1e3, q(0.99) / 1e3, q(0.999) / 1e3, long_ns / 1e9);
+            let hist: Vec<Value> = buckets.iter().enumerate().filter(|(_, n)| **n > 0)
+                .map(|(b, &n)| json!({"lt_ns": 1u64 << b, "n": n})).collect();
+            waits_json.push(json!({"vcpu": v, "kind": kind, "count": count, "total_s": total as f64 / 1e9,
+                "p50_le_us": q(0.5) / 1e3, "p90_le_us": q(0.9) / 1e3, "p99_le_us": q(0.99) / 1e3, "p999_le_us": q(0.999) / 1e3, "hist": hist}));
+        }
+    }
+
     let all_refs: Vec<&Unit> = units.iter().collect();
     let all_json = summarize_units("ALL_UNITS", &all_refs, &c_grid, if crit_cr3.is_none() { export_cold.as_deref() } else { None });
 
@@ -1402,6 +1499,7 @@ fn main() {
             "unplaced_block_reqs": unplaced_block_reqs.len(),
             "unplaced_block_s": unplaced_block_ns as f64 / 1e9,
             "crit_cr3": crit_cr3.map(|c| format!("{c:#x}")),
+            "waits": waits_json,
             "all": all_json,
             "crit": crit_json,
         });

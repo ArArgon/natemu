@@ -5,6 +5,8 @@ Cases:
 - `direct-loop`: 1000-iteration linked-block loop at CPL 3 with carry flag (`adc`) and `r12`/`r13` SRA preservation.
 - `computed-l1`: 500 alternating indirect calls (`jmp rdi` / `jmp r13`) hitting the 2-way L1 cache.
 - `pic-shared`: CPL-3 alias pages sharing a `PIC` `TRANSLATION` (`tier0_kind == 4`, `SHARE`), verifying sum of execs.
+- Entry sources (the requests' `entry` byte): the first block is asked for from EL1's own path (OTHER), the direct-loop's
+  blocks from unlinked direct exits (LINK), computed-l1's indirect targets from the dispatcher's miss (MISS).
 - `store-reclaim`: multi-pass sequential chain under `debug.store.code_limit = 262144` forcing multi-epoch dumps.
 
 Writes DIR/tier0.json and DIR/results.json; exit status 1 on any failure."""
@@ -22,6 +24,7 @@ B1, B2 = 0x102000, 0x104000
 LEAF, NONLEAF = 0x67, 0x27
 KIND_PLACE, KIND_COPY, KIND_POOL, KIND_SHARE = 1, 2, 3, 4
 FLAG_PIC, FLAG_TRANSLATION = 512, 2048
+ENTRY_OTHER, ENTRY_MISS, ENTRY_LINK, ENTRY_GUARD = 0, 1, 2, 3   # natemu_abi::execution::cache::tier0_entry
 
 
 def gprs(values):
@@ -52,10 +55,10 @@ def read_blocks(path: pathlib.Path) -> list[dict]:
 def read_requests(path: pathlib.Path) -> list[dict]:
     raw = path.read_bytes()
     assert raw[:8] == b'T0REQ001', f'bad magic {raw[:8]!r}'
-    hdr = struct.Struct('<QBBBBBBHQQQQQQQ')
+    hdr = struct.Struct('<QBBBBBBBBQQQQQQQ')
     off, out = 8, []
     while off < len(raw):
-        (req_id, vcpu, cpl, src, reloc, dirty, is_blk, _pad,
+        (req_id, vcpu, cpl, src, reloc, dirty, is_blk, entry, _pad,
          cr3, rip, ctx, gpa0, gpa1, total_ns, fexc_ns) = hdr.unpack_from(raw, off)
         off += hdr.size
         blen, = struct.unpack_from('<I', raw, off)
@@ -63,7 +66,7 @@ def read_requests(path: pathlib.Path) -> list[dict]:
         b = raw[off:off + blen]
         off += blen
         out.append({'req_id': req_id, 'vcpu': vcpu, 'cpl': cpl, 'source': src,
-                    'is_block': is_blk, 'cr3': cr3, 'rip': rip, 'bytes': b})
+                    'is_block': is_blk, 'entry': entry, 'cr3': cr3, 'rip': rip, 'bytes': b})
     return out
 
 
@@ -105,6 +108,10 @@ def verify_direct_loop(a):
     got = {k: by_rip.get(k, -1) for k in exp}
     if got != exp:
         return False, f'exec counts mismatch: got={got} expected={exp} reqs={len(reqs)}'
+    entries = {r['rip']: r['entry'] for r in reqs if r['is_block']}
+    want = {CODE + lab['entry']: ENTRY_OTHER, CODE + lab['l1']: ENTRY_LINK, CODE + lab['l2']: ENTRY_LINK}
+    if {k: entries.get(k) for k in want} != want:
+        return False, f'entry sources: got={ {hex(k): entries.get(k) for k in want} } expected={ {hex(k): v for k, v in want.items()} }'
     req_ids = {r['req_id'] for r in reqs}
     for k in exp:
         match = [b for b in blocks if b['rip'] == k]
@@ -141,6 +148,10 @@ def verify_computed_l1(a):
     got = {k: by_rip.get(k, -1) for k in exp}
     if got != exp:
         return False, f'exec counts mismatch: got={got} expected={exp}'
+    entries = {r['rip']: r['entry'] for r in reqs if r['is_block']}
+    want = {CODE + lab['loop']: ENTRY_OTHER, B1: ENTRY_MISS, B2: ENTRY_MISS, CODE + lab['ret1']: ENTRY_MISS, CODE + lab['ret2']: ENTRY_MISS}
+    if {k: entries.get(k) for k in want} != want:
+        return False, f'entry sources: got={ {hex(k): entries.get(k) for k in want} } expected={ {hex(k): v for k, v in want.items()} }'
     return True, f'counts={got} reqs={len(reqs)}'
 
 

@@ -1073,6 +1073,7 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
         }
         // A REP string's self-exit (X2): the boundary is between two of its iterations.
         let exit = s.cpu.rip;
+        tier0_entered(natemu_abi::execution::cache::tier0_entry::LINK, exit);
         if let Some(b) =
             ran.filter(|b| link_point_of(b, elr.wrapping_sub(4)).is_some_and(|o| b.rep_exit(o)))
         {
@@ -3052,6 +3053,17 @@ unsafe fn try_ask_with_walks(
             s.x87_guess = 0x1000 | (byte(frame::X87_TOP) & 7) << 8 | byte(frame::X87_FTW);
         }
     }
+    {
+        let c = cache::control();
+        if c.tier0_enabled != 0 {
+            s.tier0_entry = if c.tier0_entry_rip == s.cpu.rip {
+                c.tier0_entry
+            } else {
+                natemu_abi::execution::cache::tier0_entry::OTHER
+            };
+            c.tier0_entry_rip = u64::MAX;
+        }
+    }
     loop {
         let prev = cache::barrier_leave_host(s);
         unsafe {
@@ -4880,6 +4892,7 @@ pub unsafe fn returned(frame_ptr: *mut NativeFrame, kind: u64, esr: u64, far: u6
                     cache::store_test_missed(elr, &mut (*frame_ptr).x[0]);
                 }
                 miss_fast(frame_ptr);
+                tier0_entered(natemu_abi::execution::cache::tier0_entry::MISS, (*frame_ptr).x[0]);
                 missed(&*frame_ptr)
             }
             // (Frame-keyed plan 8.2: a guard stub's miss, x0 = the RIP as at the dispatcher's.)
@@ -4889,6 +4902,7 @@ pub unsafe fn returned(frame_ptr: *mut NativeFrame, kind: u64, esr: u64, far: u6
                 if candidate.is_none_or(|b| guard_miss_fast(frame, b)) {
                     miss_fast(frame_ptr);
                 }
+                tier0_entered(natemu_abi::execution::cache::tier0_entry::GUARD, (*frame_ptr).x[0]);
                 missed(&*frame_ptr)
             }
             // (Trip-cost step 2: `frame_ptr` itself, which they write; `frame` is not used after these calls.)
@@ -4932,6 +4946,15 @@ pub fn frame_only(esr: u64) -> bool {
 /// A block exit to the dispatcher's miss: guest state is in the static registers, NZCV (CF inverted) and PF/AF registers.
 /// Not inlined, as [`halt_native`]: `returned` holds no state copy (the nested-entry stack bound).
 #[inline(never)]
+/// Tier-0 remeasure: the trip that may ask for a block at `rip` entered by `source`.
+#[inline(always)]
+fn tier0_entered(source: u64, rip: u64) {
+    let c = cache::control();
+    if c.tier0_enabled != 0 {
+        c.tier0_entry = source;
+        c.tier0_entry_rip = rip;
+    }
+}
 unsafe fn missed(frame: &NativeFrame) -> ! {
     let mut s = unsafe { load() };
     bank(&mut s.cpu, frame, frame.nzcv, true, s.fp_trap_flags != 0);

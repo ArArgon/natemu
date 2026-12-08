@@ -86,10 +86,17 @@ pub struct Tier0Backing {
     req_out: Option<Mutex<std::io::BufWriter<std::fs::File>>>,
     blk_out: Option<Mutex<std::io::BufWriter<std::fs::File>>>,
     harvest_lock: Mutex<()>,
+    /// Tier-0 remeasure: per vCPU, the time each translate request kept the vCPU waiting (host side, from the exit to the
+    /// reply), as log2 buckets of ns: `[vcpu][kind][bucket]`, kind 0 every request, 1 those fexc compiled; plus totals.
+    waits: Vec<[[AtomicU64; WAIT_BUCKETS]; 2]>,
+    wait_totals: Vec<[[AtomicU64; 2]; 2]>,
+    dump_dir: Option<PathBuf>,
 }
+/// Tier-0 remeasure: wait histogram buckets; bucket `b` holds waits in `[2^(b-1), 2^b)` ns (bucket 0: under 1 ns).
+pub const WAIT_BUCKETS: usize = 40;
 
 impl Tier0Backing {
-    fn open(counters_offset: usize, dump_dir: Option<&Path>) -> Result<Arc<Self>> {
+    fn open(counters_offset: usize, dump_dir: Option<&Path>, vcpus: usize) -> Result<Arc<Self>> {
         use std::io::Write;
         let (req_out, blk_out) = match dump_dir {
             Some(dir) => {
@@ -117,7 +124,32 @@ impl Tier0Backing {
             req_out,
             blk_out,
             harvest_lock: Mutex::new(()),
+            waits: (0..vcpus).map(|_| std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0)))).collect(),
+            wait_totals: (0..vcpus).map(|_| Default::default()).collect(),
+            dump_dir: dump_dir.map(Path::to_path_buf),
         }))
+    }
+    /// Tier-0 remeasure: one translate request's wait on `vcpu` (`fresh`: fexc compiled for it).
+    pub fn record_wait(&self, vcpu: usize, ns: u64, fresh: bool) {
+        let Some(w) = self.waits.get(vcpu) else { return };
+        let b = (64 - ns.leading_zeros() as usize).min(WAIT_BUCKETS - 1);
+        for k in [0, 1].into_iter().filter(|&k| k == 0 || fresh) {
+            w[k][b].fetch_add(1, Relaxed);
+            self.wait_totals[vcpu][k][0].fetch_add(1, Relaxed);
+            self.wait_totals[vcpu][k][1].fetch_add(ns, Relaxed);
+        }
+    }
+    fn write_waits(&self) -> Result<()> {
+        let Some(dir) = &self.dump_dir else { return Ok(()) };
+        let mut out = String::from("# vcpu kind count total_ns buckets(log2 ns: bucket b = [2^(b-1), 2^b))\n");
+        for (v, w) in self.waits.iter().enumerate() {
+            for (k, name) in ["all", "fresh"].iter().enumerate() {
+                let b: Vec<String> = w[k].iter().map(|x| x.load(Relaxed).to_string()).collect();
+                let t = &self.wait_totals[v][k];
+                out += &format!("{v} {name} {} {} {}\n", t[0].load(Relaxed), t[1].load(Relaxed), b.join(","));
+            }
+        }
+        std::fs::write(dir.join("waits.txt"), out).map_err(|e| format!("tier0 waits.txt: {e}"))
     }
     pub fn next_req_id(&self) -> u64 {
         self.next_req_id.fetch_add(1, Relaxed)
@@ -133,7 +165,8 @@ impl Tier0Backing {
         buf[11] = req.relocated;
         buf[12] = req.dirty_leaf;
         buf[13] = req.is_block;
-        buf[14..16].copy_from_slice(&0u16.to_le_bytes());
+        buf[14] = req.entry;
+        buf[15] = 0;
         buf[16..24].copy_from_slice(&req.cr3.to_le_bytes());
         buf[24..32].copy_from_slice(&req.rip.to_le_bytes());
         buf[32..40].copy_from_slice(&req.context.to_le_bytes());
@@ -149,6 +182,7 @@ impl Tier0Backing {
     }
     fn flush(&self) -> Result<()> {
         use std::io::Write;
+        self.write_waits()?;
         if let Some(lock) = &self.req_out {
             lock.lock().unwrap_or_else(|e| e.into_inner()).flush().map_err(|e| format!("tier0 flush requests: {e}"))?;
         }
@@ -167,6 +201,7 @@ pub(crate) struct Tier0Req {
     relocated: u8,
     dirty_leaf: u8,
     is_block: u8,
+    entry: u8,
     cr3: u64,
     rip: u64,
     context: u64,
@@ -1478,7 +1513,7 @@ fn prepare_at_alias_with_answer_mb(
         ))
     });
     let tier0 = if tier0_enabled {
-        Some(Tier0Backing::open(counters_offset, debug.translation.tier0_dump.as_deref())?)
+        Some(Tier0Backing::open(counters_offset, debug.translation.tier0_dump.as_deref(), n)?)
     } else {
         None
     };
@@ -7371,6 +7406,7 @@ fn serve(
             }
             _ => return Err("translation exit without a request".into()),
         };
+        let compiles_before = compiler.compiles;
         let (began, t0_began, cr3, rip, gpa, gpa2) = (
             compiler.stamp(),
             if compiler.tier0.is_some() { crate::perf::now() } else { 0 },
@@ -7387,9 +7423,12 @@ fn serve(
                 exec::REPLY_PARK
             }
         };
-        if let (Some(t0), Some(req)) = (&compiler.tier0, compiler.last_tier0_req.take()) {
+        if let Some(t0) = &compiler.tier0 {
             let total_ns = crate::perf::now().saturating_sub(t0_began);
-            t0.write_request(&req, total_ns);
+            t0.record_wait(area.vcpu, total_ns, compiler.compiles > compiles_before);
+            if let Some(req) = compiler.last_tier0_req.take() {
+                t0.write_request(&req, total_ns);
+            }
         }
         #[cfg(feature = "testing")]
         if parked.is_none() {
@@ -7708,6 +7747,7 @@ fn translation(
                 relocated,
                 dirty_leaf: dirty,
                 is_block: 1,
+                entry: state.tier0_entry as u8,
                 cr3: state.cpu.cr3,
                 rip,
                 context: state.cpu.code_context(),
