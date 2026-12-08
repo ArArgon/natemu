@@ -52,6 +52,7 @@ Pages not yet confirmed or retired; treat as unreviewed.
 - [work/root-retention-plan.md](work/root-retention-plan.md): parked CR3 root retention plan (no Speedometer gain).
 - [work/shadow-fault-cost.md](work/shadow-fault-cost.md): December 1 shadow fault cost experiment and leads.
 - [work/test-migration-findings.md](work/test-migration-findings.md): open bugs from the test migration.
+- [work/tier0-remeasure-2026-12.md](work/tier0-remeasure-2026-12.md): tier-0 (EL0 interpreter) stage-0 remeasure, experiment branch only.
 - [work/web-perf-directions-2026-12.md](work/web-perf-directions-2026-12.md): December 2026 web performance directions and Direction-2 execution record.
 
 ## Roadmap
