@@ -5322,6 +5322,8 @@ pub fn svc_slot(b: &Block, p: &LinkPoint) -> u64 {
 pub enum Linked {
     /// This many words now branch to the target (its entry, its guard stub, or the source context's dispatcher slot).
     Made(u64),
+    /// This many words were temporarily linked `Form::Checked` to a promotable Tier-0 target; queue an upgrade.
+    TempChecked(u64),
     /// Not now: a peer has not passed through its resident since the target's code was synchronized.
     Deferred,
     /// Not while a vCPU has an enabled instruction breakpoint.
@@ -5378,20 +5380,6 @@ pub(crate) fn tier0_promotable(code: &Block) -> bool {
         && state_acquire(code) & (BLOCK_NO_PROMOTE | BLOCK_SUPERSEDED | BLOCK_DEAD) == 0
         && tier0_promotion_enabled()
 }
-pub(crate) fn tier0_promotable_id(id: u32) -> bool {
-    if id == 0 || (u64::from(id) << 4) >= active_record_limit() || !tier0_promotion_enabled() {
-        return false;
-    }
-    if is_dead_id(id)
-        || state_acquire_id(id) & (BLOCK_NO_PROMOTE | BLOCK_SUPERSEDED | BLOCK_DEAD) != 0
-    {
-        return false;
-    }
-    let ptr = block_ptr_by_id(id);
-    // SAFETY: `id` was validated live inside `active_record_limit()`; read immutable fields without `&Block`.
-    let (flags, context) = unsafe { ((*ptr).flags, (*ptr).context) };
-    flags & TIER0 != 0 && !bits32(context)
-}
 fn build_link_plan(
     source: &Block,
     target: &Block,
@@ -5411,9 +5399,7 @@ fn build_link_plan(
     );
     let form = crate::cache_s1::adjust_tier0_link_form(
         crate::cache_s1::link_decide(facts),
-        source.flags & TIER0 == 0,
         crate::cache_s1::tier0_patch_full(code),
-        tier0_promotable(code),
         facts.has_slot,
         facts.rep_exit,
     );
@@ -5473,6 +5459,7 @@ fn patch_matching_exits(
     form: crate::cache_s1::Form,
     dest: u64,
     named: &impl Fn(&LinkPoint) -> bool,
+    upgrade_checked: bool,
 ) -> (u64, bool) {
     use crate::cache_s1::Form;
     let direct = matches!(form, Form::Local | Form::Guarded | Form::GuardedPic);
@@ -5506,13 +5493,32 @@ fn patch_matching_exits(
         // L-s: the `svc #LINK` after the RIP move (a block placed whole; a split block's exit reached in its cold code,
         // whose trampoline is linked already; every checked link).
         let at_s = u64::from(source.code) + svc_slot(source, p);
-        if word(at_s) == pic::SVC_LINK {
+        let expected_checked = (upgrade_checked && direct && code.flags & TIER0 == 0)
+            .then(|| {
+                let k = vm_slot(source.context);
+                (k != 0)
+                    .then(|| {
+                        crate::cache_s1::branch_in_reach(
+                            at_s,
+                            area::head_at(u64::from(source.code), slot_at(k)),
+                        )
+                    })
+                    .flatten()
+            })
+            .flatten();
+        if let Some(old_s) = crate::cache_s1::can_upgrade_checked_word(
+            word(at_s),
+            expected_checked,
+            upgrade_checked,
+            direct,
+            code.flags & TIER0 != 0,
+        ) {
             match crate::cache_s1::branch_in_reach(at_s, dest) {
                 Some(b) => {
                     if !record_incoming || record_tier0_incoming(code_id, at_s, is_guarded) {
                         #[cfg(feature = "link-check")]
                         check_patch(source, block_by_id(code_id), form, dest);
-                        if patch(at_s, pic::SVC_LINK, b) {
+                        if patch(at_s, old_s, b) {
                             made += 1;
                         }
                     }
@@ -5707,7 +5713,7 @@ fn prelink_placed(source: &Block, mut page_answer: impl FnMut(u64) -> Option<(u6
             continue;
         }
         let named = |q: &LinkPoint| q.offset != 0 && pic::moved(q.target, source.rip, here, bits32_ctx) == to;
-        let (made, far) = patch_matching_exits(source, code, form, dest, &named);
+        let (made, far) = patch_matching_exits(source, code, form, dest, &named, false);
         if made != 0 {
             record_link_stats(source, target, form, &facts, made, false, far);
             total_made += made;
@@ -5717,6 +5723,15 @@ fn prelink_placed(source: &Block, mut page_answer: impl FnMut(u64) -> Option<(u6
 }
 
 pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
+    link_inner(source_id, target_id, here, to, false)
+}
+fn link_inner(
+    source_id: u32,
+    target_id: u32,
+    here: u64,
+    to: u64,
+    upgrade_checked: bool,
+) -> Linked {
     use crate::cache_s1::Form;
     let source = block_by_id(source_id);
     let target = block_by_id(target_id);
@@ -5753,10 +5768,9 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
             dest = area::head_at(u64::from(source.code), slot_at(slot));
         }
     }
-    let defer_tier0 = source.flags & TIER0 == 0 && tier0_promotable(code);
-    let (mut made, far) = patch_matching_exits(source, code, form, dest, &named);
+    let (mut made, far) = patch_matching_exits(source, code, form, dest, &named, upgrade_checked);
     // A direct link's target out of `b` reach (another region): the exit is made checked instead, in its `svc` word.
-    if far && direct && made == 0 && !facts.rep_exit && !defer_tier0 {
+    if far && direct && made == 0 && !facts.rep_exit {
         let k = vm_slot(source.context);
         for p in source.links.iter().filter(|p| k != 0 && named(p)) {
             let at_s = u64::from(source.code) + svc_slot(source, p);
@@ -5771,33 +5785,62 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
     }
     let c = control();
     if made == 0 {
-        if far && !defer_tier0 {
+        if far {
             c.unified.links_far += 1;
         }
-        let cause = if far && defer_tier0 {
-            area::unified::NO_FORM
-        } else {
-            area::unified::NO_ALREADY
-        };
-        c.unified.link_none[cause] += 1;
+        c.unified.link_none[area::unified::NO_ALREADY] += 1;
         return Linked::None;
     }
     record_link_stats(source, target, form, &facts, made, stuck, far);
-    Linked::Made(made)
+    if !upgrade_checked
+        && crate::cache_s1::is_temp_checked_tier0(
+            source.flags & TIER0 == 0,
+            form,
+            tier0_promotable(code),
+        )
+    {
+        Linked::TempChecked(made)
+    } else {
+        Linked::Made(made)
+    }
 }
 /// U6 (hypothesis C): [`link`] deferred the exit of `source_id` to `target_id` for `synced`. Kept, to be made at this
 /// vCPU's next linker trips and misses ([`drain_links`]) instead of at this exit's own next trip: a peer that was in
 /// its resident when the target was stamped has usually left it by then, and the exit's next pass is linked.
-pub fn queue_link(source_id: u32, target_id: u32, here: u64, to: u64, generation: u64) {
+fn queue_link_inner(
+    source_id: u32,
+    target_id: u32,
+    here: u64,
+    to: u64,
+    generation: u64,
+    tries: u64,
+) {
     let c = control();
     let key = u64::from(source_id) | u64::from(target_id) << 32;
-    if c.link_queue.iter().any(|e| e[0] == key && e[1] == here && e[2] == to) {
+    if let Some(existing) = c.link_queue.iter_mut().find(|e| e[0] == key && e[1] == here && e[2] == to) {
+        if tries & area::LINK_QUEUE_UPGRADE != 0 {
+            existing[3] = generation;
+            existing[4] |= area::LINK_QUEUE_UPGRADE;
+        }
         return;
     }
     let at = (c.link_queue_next as usize) % area::LINK_QUEUE;
-    c.link_queue[at] = [key, here, to, generation, 0];
+    c.link_queue[at] = [key, here, to, generation, tries];
     c.link_queue_next += 1;
     c.unified.links_queued += 1;
+}
+pub fn queue_link(source_id: u32, target_id: u32, here: u64, to: u64, generation: u64) {
+    queue_link_inner(source_id, target_id, here, to, generation, 0);
+}
+pub fn queue_link_upgrade(source_id: u32, target_id: u32, here: u64, to: u64, generation: u64) {
+    queue_link_inner(
+        source_id,
+        target_id,
+        here,
+        to,
+        generation,
+        area::LINK_QUEUE_UPGRADE,
+    );
 }
 /// U6: tries the queued links again (the same [`link`], with every check it makes at a linker trip: both blocks live
 /// by generation, the armed count, the limits, `synced`). An entry of another flush generation is dropped (its ids
@@ -6258,6 +6301,8 @@ pub fn drain_links(generation: u64) -> u64 {
         }
         let src_id = key as u32;
         let mut tgt_id = (key >> 32) as u32;
+        let upgrade = tries & area::LINK_QUEUE_UPGRADE != 0;
+        let count = tries & !area::LINK_QUEUE_UPGRADE;
         if tgt_id != 0 && (u64::from(tgt_id) << 4) < active_record_limit() {
             let t = block_by_id(tgt_id);
             let wrap = |id: u32| {
@@ -6267,23 +6312,54 @@ pub fn drain_links(generation: u64) -> u64 {
             if let Some(new_tgt) = crate::cache_s1::resolve_superseded_tier0_target(
                 t,
                 || l1_current(to, t.context).map(wrap),
-                || l2_holds_tier1(to, t.context, t.source_gpa[0], |_| None).map(wrap),
+                || {
+                    l2_holds_tier1(to, t.context, t.source_gpa[0], |va| {
+                        (t.source_gpa[1] != u64::MAX && (va >> 12) == (to >> 12).wrapping_add(1))
+                            .then_some((t.source_gpa[1], 0))
+                    })
+                    .map(wrap)
+                },
             ) {
                 tgt_id = new_tgt;
+            } else if t.flags & TIER0 != 0 {
+                if is_dead(t) || state_acquire(t) & (BLOCK_DEAD | BLOCK_NO_PROMOTE) != 0 {
+                    if upgrade {
+                        continue;
+                    }
+                } else if state_acquire(t) & BLOCK_PROMOTING != 0 {
+                    if count + 1 < area::LINK_QUEUE_PROMOTE_TRIES {
+                        control().link_queue[k] = [
+                            key,
+                            here,
+                            to,
+                            of,
+                            (count + 1) | (tries & area::LINK_QUEUE_UPGRADE),
+                        ];
+                    }
+                    continue;
+                } else if upgrade {
+                    continue;
+                }
             }
         }
         let resolved_key = u64::from(src_id) | (u64::from(tgt_id) << 32);
         // (A retry is not another deferral: the counter keeps counting exits that had to wait.)
         let deferred = control().unified.links_deferred_synced;
-        let r = link(src_id, tgt_id, here, to);
+        let r = link_inner(src_id, tgt_id, here, to, upgrade);
         control().unified.links_deferred_synced = deferred;
         match r {
-            Linked::Made(n) => {
+            Linked::Made(n) | Linked::TempChecked(n) => {
                 made += n;
                 control().unified.links_queue_made += 1;
             }
-            Linked::Deferred if tries + 1 < area::LINK_QUEUE_TRIES => {
-                control().link_queue[k] = [resolved_key, here, to, of, tries + 1];
+            Linked::Deferred if count + 1 < area::LINK_QUEUE_TRIES => {
+                control().link_queue[k] = [
+                    resolved_key,
+                    here,
+                    to,
+                    of,
+                    (count + 1) | (tries & area::LINK_QUEUE_UPGRADE),
+                ];
             }
             _ => {}
         }

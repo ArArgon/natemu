@@ -473,29 +473,60 @@ pub fn tier0_patch_full(code: &Block) -> bool {
     })
 }
 
-/// Keeps links to promotable Tier-0 targets unpatched (`Form::None`) instead of permanently
-/// downgrading them to `Form::Checked` when the caller is Tier-1 (`source_is_tier1`).
+/// Converts direct links into full-slot Tier-0 targets (`tier0_patch_full`) to `Form::Checked`
+/// immediately when a VM-wide dispatcher slot is available (and `Form::None` otherwise).
 #[allow(dead_code)]
 #[inline(always)]
 pub const fn adjust_tier0_link_form(
     form: Form,
-    source_is_tier1: bool,
     tier0_patch_full: bool,
-    promotable: bool,
     has_slot: bool,
     rep_exit: bool,
 ) -> Form {
-    let defer = source_is_tier1 && promotable;
     if matches!(form, Form::Local | Form::Guarded | Form::GuardedPic) && tier0_patch_full {
-        if !defer && has_slot && !rep_exit {
+        if has_slot && !rep_exit {
             Form::Checked
         } else {
             Form::None
         }
-    } else if matches!(form, Form::Checked) && defer {
-        Form::None
     } else {
         form
+    }
+}
+
+/// Returns `true` when a Tier-1 caller linked `Form::Checked` to a still-promotable Tier-0 target,
+/// so `linker()` should queue a `drain_links` upgrade and trigger Tier-0 promotion.
+#[allow(dead_code)]
+#[inline(always)]
+pub const fn is_temp_checked_tier0(
+    source_is_tier1: bool,
+    form: Form,
+    promotable: bool,
+) -> bool {
+    source_is_tier1 && promotable && matches!(form, Form::Checked)
+}
+
+/// Returns `Some(expected_old_word)` when the `svc #LINK` slot word `cur` may be patched/upgraded
+/// (either fresh `SVC_LINK`, or an existing temporary `expected_checked` branch on a `drain_links`
+/// upgrade to a non-Tier-0 direct target).
+#[allow(dead_code)]
+#[inline(always)]
+pub const fn can_upgrade_checked_word(
+    cur: u32,
+    expected_checked: Option<u32>,
+    upgrade_checked: bool,
+    direct: bool,
+    target_is_tier0: bool,
+) -> Option<u32> {
+    if cur == pic::SVC_LINK {
+        Some(pic::SVC_LINK)
+    } else if upgrade_checked && direct && !target_is_tier0 {
+        match expected_checked {
+            Some(b_chk) if cur == b_chk => Some(b_chk),
+            _ => None,
+        }
+    } else {
+        None
     }
 }
 

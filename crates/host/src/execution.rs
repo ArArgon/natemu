@@ -16465,29 +16465,88 @@ mod tests {
         use super::runtime_cache_s1::{Form, adjust_tier0_link_form};
         use natemu_abi::tier0_rings;
 
-        // 4B/5B: ONLY Tier-1 callers (`source_is_tier1 = true`) defer linking to promotable Tier-0 targets.
+        // 6A: direct -> `Checked` immediately on `tier0_patch_full` when slotted (for both Tier-1 and Tier-0 callers);
+        // `Form::Checked` stays `Form::Checked` (patched instead of spinning on `svc #LINK`).
         for direct in [Form::Local, Form::Guarded, Form::GuardedPic] {
-            // Tier-1 caller (`source_is_tier1 = true`): `< 4` direct stays direct; overflow + promotable -> `None`.
-            assert_eq!(adjust_tier0_link_form(direct, true, false, true, true, false), direct);
-            assert_eq!(adjust_tier0_link_form(direct, true, true, true, true, false), Form::None);
-            assert_eq!(adjust_tier0_link_form(direct, true, true, false, true, false), Form::Checked);
-            assert_eq!(adjust_tier0_link_form(direct, true, true, false, false, false), Form::None);
-            assert_eq!(adjust_tier0_link_form(direct, true, true, false, true, true), Form::None);
-            // Tier-0 caller (`source_is_tier1 = false`): never defers to `None`; overflow -> `Checked` when slotted.
-            assert_eq!(adjust_tier0_link_form(direct, false, false, true, true, false), direct);
-            assert_eq!(adjust_tier0_link_form(direct, false, true, true, true, false), Form::Checked);
-            assert_eq!(adjust_tier0_link_form(direct, false, true, true, false, false), Form::None);
-            assert_eq!(adjust_tier0_link_form(direct, false, true, true, true, true), Form::None);
+            assert_eq!(adjust_tier0_link_form(direct, false, true, false), direct);
+            assert_eq!(adjust_tier0_link_form(direct, true, true, false), Form::Checked);
+            assert_eq!(adjust_tier0_link_form(direct, true, false, false), Form::None);
+            assert_eq!(adjust_tier0_link_form(direct, true, true, true), Form::None);
         }
-        assert_eq!(adjust_tier0_link_form(Form::Checked, true, false, true, true, false), Form::None);
-        assert_eq!(adjust_tier0_link_form(Form::Checked, true, false, false, true, false), Form::Checked);
-        assert_eq!(adjust_tier0_link_form(Form::Checked, false, false, true, true, false), Form::Checked);
-        assert_eq!(adjust_tier0_link_form(Form::Checked, false, true, true, true, false), Form::Checked);
-        assert_eq!(adjust_tier0_link_form(Form::None, true, true, true, true, false), Form::None);
-        assert_eq!(adjust_tier0_link_form(Form::None, false, true, true, true, false), Form::None);
+        assert_eq!(adjust_tier0_link_form(Form::Checked, false, true, false), Form::Checked);
+        assert_eq!(adjust_tier0_link_form(Form::Checked, true, true, false), Form::Checked);
+        assert_eq!(adjust_tier0_link_form(Form::None, true, true, false), Form::None);
+        assert_eq!(adjust_tier0_link_form(Form::None, false, false, false), Form::None);
 
         // 4C: doubled Tier-0 promotion ring burst capacities.
         assert_eq!(tier0_rings::REQUESTS, 512);
         assert_eq!(tier0_rings::COMPLETIONS, 2048);
+    }
+
+    #[test]
+    fn batch6_temp_checked_and_upgrade_predicates() {
+        use super::runtime_cache_s1::{Form, can_upgrade_checked_word, is_temp_checked_tier0};
+        use natemu_abi::pic;
+
+        // 1) `cache::LINK_QUEUE` capacity & upgrade flag constants.
+        assert_eq!(cache::LINK_QUEUE, 32);
+        assert_eq!(cache::LINK_QUEUE_TRIES, 16);
+        assert_eq!(cache::LINK_QUEUE_UPGRADE, 1u64 << 63);
+        assert_eq!(cache::LINK_QUEUE_PROMOTE_TRIES, 64);
+
+        // 2) `is_temp_checked_tier0`: true iff Tier-1 caller linked `Form::Checked` to a promotable Tier-0 target.
+        assert!(is_temp_checked_tier0(true, Form::Checked, true));
+        for (tier1, form, promotable) in [
+            (false, Form::Checked, true),
+            (true, Form::Checked, false),
+            (true, Form::Local, true),
+            (true, Form::Guarded, true),
+            (true, Form::GuardedPic, true),
+            (true, Form::None, true),
+        ] {
+            assert!(
+                !is_temp_checked_tier0(tier1, form, promotable),
+                "expected false for ({tier1}, {form:?}, {promotable})"
+            );
+        }
+
+        // 3) `can_upgrade_checked_word`: fresh `SVC_LINK`, matching `expected_checked` upgrade, and rejections.
+        let b_chk = 0x1400_0042u32;
+        let b_other_direct = 0x1400_0123u32;
+        assert_eq!(
+            can_upgrade_checked_word(pic::SVC_LINK, Some(b_chk), false, false, true),
+            Some(pic::SVC_LINK)
+        );
+        assert_eq!(
+            can_upgrade_checked_word(pic::SVC_LINK, None, true, true, false),
+            Some(pic::SVC_LINK)
+        );
+        // Valid upgrade from temporary `Checked` branch (`b_chk`) to a non-Tier-0 direct target.
+        assert_eq!(
+            can_upgrade_checked_word(b_chk, Some(b_chk), true, true, false),
+            Some(b_chk)
+        );
+        // Rejected when `cur` is an unrelated direct branch.
+        assert_eq!(
+            can_upgrade_checked_word(b_other_direct, Some(b_chk), true, true, false),
+            None
+        );
+        // Rejected when target is still Tier-0, form is not direct, not an upgrade, or `expected_checked` is None.
+        assert_eq!(
+            can_upgrade_checked_word(b_chk, Some(b_chk), true, true, true),
+            None
+        );
+        assert_eq!(
+            can_upgrade_checked_word(b_chk, Some(b_chk), true, false, false),
+            None
+        );
+        assert_eq!(
+            can_upgrade_checked_word(b_chk, Some(b_chk), false, true, false),
+            None
+        );
+        assert_eq!(
+            can_upgrade_checked_word(b_chk, None, true, true, false),
+            None
+        );
     }
 }

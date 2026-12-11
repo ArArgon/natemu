@@ -1155,27 +1155,25 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
             let p = crate::perf::enter(crate::perf::PATCH);
             match cache::link(src, tgt, here, exit) {
                 cache::Linked::Made(n) => s.links += n,
-                // (U6: kept, and made at a later trip of any exit.)
-                cache::Linked::Deferred => cache::queue_link(src, tgt, here, exit, s.generation),
-                cache::Linked::None => {
-                    if cache::block_by_id(src).flags & cache::TIER0 == 0
-                        && cache::tier0_promotable_id(tgt)
-                    {
-                        let st = cache::state_acquire_id(tgt);
-                        if st & cache::BLOCK_SYNC_PROMOTE != 0 {
-                            if st & cache::BLOCK_PROMOTING == 0 {
-                                crate::perf::leave(p);
-                                sync_promote_tier0(&mut s, tgt, exit);
-                                dispatch(&mut s)
-                            }
-                        } else if st & cache::BLOCK_PROMOTING == 0 {
+                cache::Linked::TempChecked(n) => {
+                    s.links += n;
+                    cache::queue_link_upgrade(src, tgt, here, exit, s.generation);
+                    let st = cache::state_acquire_id(tgt);
+                    if st & cache::BLOCK_SYNC_PROMOTE != 0 {
+                        if st & cache::BLOCK_PROMOTING == 0 {
                             crate::perf::leave(p);
-                            tier0_request_promote(&mut s, tgt, exit);
+                            sync_promote_tier0(&mut s, tgt, exit);
                             dispatch(&mut s)
                         }
+                    } else if st & cache::BLOCK_PROMOTING == 0 {
+                        crate::perf::leave(p);
+                        tier0_request_promote(&mut s, tgt, exit);
+                        dispatch(&mut s)
                     }
                 }
-                cache::Linked::Armed => {}
+                // (U6: kept, and made at a later trip of any exit.)
+                cache::Linked::Deferred => cache::queue_link(src, tgt, here, exit, s.generation),
+                cache::Linked::Armed | cache::Linked::None => {}
             }
             crate::perf::leave(p);
         } else {
