@@ -719,6 +719,7 @@ fn placed_inner(s: &mut State, c: &Completion) -> Result<(), (usize, bool)> {
                         }
                     }
                     cache::ShareOutcome::Full
+                    | cache::ShareOutcome::Tier0Full
                     | cache::ShareOutcome::TooBig
                     | cache::ShareOutcome::Stale
                     | cache::ShareOutcome::Flushed => {

@@ -3435,6 +3435,7 @@ unsafe fn reused(
                     cache::ShareOutcome::Ready(t_id) => Some(t_id),
                     cache::ShareOutcome::Ineligible
                     | cache::ShareOutcome::Full
+                    | cache::ShareOutcome::Tier0Full
                     | cache::ShareOutcome::TooBig => None,
                     cache::ShareOutcome::Stale => {
                         if cache::share_stale_fallthrough(

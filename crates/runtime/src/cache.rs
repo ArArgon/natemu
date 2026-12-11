@@ -2529,6 +2529,7 @@ pub enum ShareOutcome {
     Stale,
     Flushed,
     Full,
+    Tier0Full,
     TooBig,
 }
 
@@ -2986,9 +2987,10 @@ fn publish(
     }
 }
 
-/// Publishes a shared Tier-0 block into dedicated `tier0_table()` (`TIER0_L2`), checking both full-store
+/// Publishes a shared Tier-0 record into dedicated `tier0_table()` (`TIER0_L2`), checking both full-store
 /// generation and `store_tier0_epoch()` currency across `drain_epoch()`.
-fn publish_tier0(
+#[allow(clippy::too_many_arguments)]
+fn publish_tier0_record(
     new_id: u32,
     placed_epoch: u64,
     missed: u64,
@@ -2996,7 +2998,8 @@ fn publish_tier0(
     partitioned: bool,
     claim: StoreTier0Claim,
     rec_end: u64,
-    host: &mut impl PlaceHost,
+    extra_live: impl Fn() -> bool,
+    drain_epoch: &mut impl FnMut() -> u64,
 ) -> PlaceOutcome {
     let l2_cap = {
         let h = store_header();
@@ -3005,7 +3008,7 @@ fn publish_tier0(
     unsafe { (*block_ptr_by_id(new_id)).stamp = stamp_now() };
     let read = core::cell::Cell::new(0u64);
     let mut drain = || {
-        let g = host.drain_epoch();
+        let g = drain_epoch();
         if g != missed || control().tier0_seen_epoch != tier0_missed {
             missed.wrapping_add(1)
         } else {
@@ -3028,7 +3031,7 @@ fn publish_tier0(
         missed,
         l2_cap,
         marked,
-        || true,
+        extra_live,
         &mut drain,
         || {
             commit_chunk_record(claim.chunk_idx, new_id, rec_end, partitioned);
@@ -3047,10 +3050,6 @@ fn publish_tier0(
             if winner_id == new_id && winner.code_size != 0 && !partitioned {
                 seed_pc_hints(winner);
             }
-            if winner_id == new_id {
-                let made = prelink_placed(winner, |va| host.page_answer(va));
-                host.record_links(made);
-            }
             PlaceOutcome::Ready(winner)
         }
         PublishOutcome::Stale => PlaceOutcome::Stale,
@@ -3065,6 +3064,39 @@ fn publish_tier0(
             }
         }
     }
+}
+
+/// Publishes a shared Tier-0 block into dedicated `tier0_table()` (`TIER0_L2`) and pre-links direct exits.
+#[allow(clippy::too_many_arguments)]
+fn publish_tier0(
+    new_id: u32,
+    placed_epoch: u64,
+    missed: u64,
+    tier0_missed: u64,
+    partitioned: bool,
+    claim: StoreTier0Claim,
+    rec_end: u64,
+    host: &mut impl PlaceHost,
+) -> PlaceOutcome {
+    let mut drain = || host.drain_epoch();
+    let out = publish_tier0_record(
+        new_id,
+        placed_epoch,
+        missed,
+        tier0_missed,
+        partitioned,
+        claim,
+        rec_end,
+        || true,
+        &mut drain,
+    );
+    if let PlaceOutcome::Ready(winner) = out
+        && id_of(winner) == new_id
+    {
+        let made = prelink_placed(winner, |va| host.page_answer(va));
+        host.record_links(made);
+    }
+    out
 }
 
 /// Commits `new_id` into the unified store and pre-links direct (`Local`/`Guarded`/`GuardedPic`) constant exits
@@ -3428,6 +3460,8 @@ pub fn share(
         return ShareOutcome::Ineligible;
     }
     let missed = s.generation;
+    let tier0_missed = control().tier0_seen_epoch;
+    let partitioned = is_tier0_partitioned();
     let fetch_gen = source_id.is_none().then(|| control().fetch_gen);
     let live_marked = |id: u32| {
         let b = block_by_id(id);
@@ -3463,25 +3497,47 @@ pub fn share(
             && area::ctlb_frame_ok(0, t.source_gpa[0])
     };
     let pic_lead = PIC_LEAD + if guarded { GUARD_LEAD } else { 0 };
+    enum ShareClaim {
+        Code(StoreCodeClaim),
+        Tier0(StoreTier0Claim),
+    }
     let (claim, start, code, code_end, from, size, tail_bytes) = {
         let t = block_by_id(t_id);
         let tail_bytes = size_of::<Site>() * t.sites_count as usize + 4 * relocs(t).len();
         let rec_need = (size_of::<Block>() + tail_bytes) as u64;
-        if !fits_empty_store_code(u64::from(t.code_size), pic_lead, rec_need) {
-            return ShareOutcome::TooBig;
+        if is_tier0 {
+            if !fits_empty_store_tier0(u64::from(t.code_size), pic_lead, rec_need, partitioned) {
+                return ShareOutcome::TooBig;
+            }
+            let Some(c) = reserve_store_tier0(u64::from(t.code_size), pic_lead, partitioned) else {
+                return if partitioned { ShareOutcome::Tier0Full } else { ShareOutcome::Full };
+            };
+            (
+                ShareClaim::Tier0(c),
+                c.start,
+                c.code,
+                c.code_end,
+                u64::from(t.code),
+                t.code_size as usize,
+                tail_bytes,
+            )
+        } else {
+            if !fits_empty_store_code(u64::from(t.code_size), pic_lead, rec_need) {
+                return ShareOutcome::TooBig;
+            }
+            let Some(c) = reserve_store_code(u64::from(t.code_size), pic_lead, 0) else {
+                return ShareOutcome::Full;
+            };
+            (
+                ShareClaim::Code(c),
+                c.start,
+                c.code,
+                c.code_end,
+                u64::from(t.code),
+                t.code_size as usize,
+                tail_bytes,
+            )
         }
-        let Some(c) = reserve_store_code(u64::from(t.code_size), pic_lead, 0) else {
-            return ShareOutcome::Full;
-        };
-        (
-            c,
-            c.start,
-            c.code,
-            c.code_end,
-            u64::from(t.code),
-            t.code_size as usize,
-            tail_bytes,
-        )
     };
     enum ShareBuild {
         Ready { record: Block, tail_ptr: *const u8, tail: usize },
@@ -3582,9 +3638,14 @@ pub fn share(
                         | t.flags
                             & (RELOCATABLE
                                 | MAX_RELOCS << RELOCS_SHIFT
-                                | STI_FIRST);
+                                | STI_FIRST
+                                | TIER0
+                                | TIER0_PROLOGUE);
                     let gens = fetch_gen.unwrap_or(t.page_generations);
-                    let hot = claim.next_seg.hot_used as u32;
+                    let hot = match claim {
+                        ShareClaim::Code(c) => c.next_seg.hot_used as u32,
+                        ShareClaim::Tier0(_) => 0,
+                    };
                     let record = Block {
                         code: code as u32,
                         owner: vcpu() as u32,
@@ -3621,30 +3682,65 @@ pub fn share(
         exec_code_va() + start,
         (code_end - start) as usize,
     );
-    let Some((new_id, rec_end)) = (unsafe { file_unready_code(record, tail_ptr, tail, 0) }) else {
-        return ShareOutcome::Full;
-    };
-    let commit = StoreCommit::Code { claim, hot_end: None, rec_end };
     let extra_live = || live_marked(t_id) && source_id.is_none_or(live_marked);
-    match publish(
-        new_id,
-        missed,
-        missed,
-        commit,
-        extra_live,
-        &mut || {
-            crate::execution::take_invalidations(s);
-            s.generation
-        },
-    ) {
-        PlaceOutcome::Ready(b) => {
-            counted(count::SHARES);
-            ShareOutcome::Ready(id_of(b))
+    match claim {
+        ShareClaim::Tier0(c) => {
+            let Some((new_id, rec_end)) = (unsafe {
+                file_unready_tier0(record, tail_ptr, tail, 0, partitioned)
+            }) else {
+                return if partitioned { ShareOutcome::Tier0Full } else { ShareOutcome::Full };
+            };
+            match publish_tier0_record(
+                new_id,
+                missed,
+                missed,
+                tier0_missed,
+                partitioned,
+                c,
+                rec_end,
+                extra_live,
+                &mut || {
+                    crate::execution::take_invalidations(s);
+                    s.generation
+                },
+            ) {
+                PlaceOutcome::Ready(b) => {
+                    counted(count::SHARES);
+                    ShareOutcome::Ready(id_of(b))
+                }
+                PlaceOutcome::Stale => ShareOutcome::Stale,
+                PlaceOutcome::Flushed => ShareOutcome::Flushed,
+                PlaceOutcome::Tier0Full => ShareOutcome::Tier0Full,
+                PlaceOutcome::Full => ShareOutcome::Full,
+                PlaceOutcome::TooBig => ShareOutcome::TooBig,
+            }
         }
-        PlaceOutcome::Stale => ShareOutcome::Stale,
-        PlaceOutcome::Flushed => ShareOutcome::Flushed,
-        PlaceOutcome::Full | PlaceOutcome::Tier0Full => ShareOutcome::Full,
-        PlaceOutcome::TooBig => ShareOutcome::TooBig,
+        ShareClaim::Code(c) => {
+            let Some((new_id, rec_end)) = (unsafe { file_unready_code(record, tail_ptr, tail, 0) }) else {
+                return ShareOutcome::Full;
+            };
+            let commit = StoreCommit::Code { claim: c, hot_end: None, rec_end };
+            match publish(
+                new_id,
+                missed,
+                missed,
+                commit,
+                extra_live,
+                &mut || {
+                    crate::execution::take_invalidations(s);
+                    s.generation
+                },
+            ) {
+                PlaceOutcome::Ready(b) => {
+                    counted(count::SHARES);
+                    ShareOutcome::Ready(id_of(b))
+                }
+                PlaceOutcome::Stale => ShareOutcome::Stale,
+                PlaceOutcome::Flushed => ShareOutcome::Flushed,
+                PlaceOutcome::Full | PlaceOutcome::Tier0Full => ShareOutcome::Full,
+                PlaceOutcome::TooBig => ShareOutcome::TooBig,
+            }
+        }
     }
 }
 /// Frame-keyed plan step 1b: translation `t` entered at `rip` with no record.
@@ -4501,6 +4597,29 @@ pub fn template(
         &mut page1,
         hint,
     );
+    let (id, saw_wrong_page1) = if id.is_none() && control().tier0_k != 0 {
+        last.set(0);
+        let (t0_id, t0_wrong) = crate::cache_s1::find_template(
+            &tier0_table(),
+            |id| {
+                if last.replace(id) != id {
+                    read.set(read.get() + 1);
+                }
+                block_by_id(id)
+            },
+            rip,
+            gpa0,
+            context,
+            control().pic,
+            page_gens(),
+            &gen_wrapped,
+            &mut page1,
+            None,
+        );
+        (t0_id, saw_wrong_page1 || t0_wrong)
+    } else {
+        (id, saw_wrong_page1)
+    };
     l2_probed(area::unified::L2_TEMPLATE, read.get());
     (id.map(block_by_id), saw_wrong_page1)
 }
