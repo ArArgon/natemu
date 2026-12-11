@@ -1933,6 +1933,55 @@ mod arm64_exec {
     }
 
     #[test]
+    fn exec_cmpxchg_narrow_reg_preserves_src() {
+        let mut arena = ExecArena::new(32 * 1024);
+        let cfg = EmitConfig::EL1;
+        // 8-bit cmpxchgb cl, al (fails before SCR_T4 fix: AluOp::Cmp clobbered SCR_T4 holding cl!)
+        let b_al_cl = arena.stage(CODE, &[0x0f, 0xb0, 0xc8], &cfg);
+        // 8-bit cmpxchgb ah, dl
+        let b_dl_ah = arena.stage(CODE, &[0x0f, 0xb0, 0xe2], &cfg);
+        // 16-bit cmpxchgw r9w, r11w
+        let b_r11w_r9w = arena.stage(CODE, &[0x66, 0x45, 0x0f, 0xb1, 0xcb], &cfg);
+        arena.seal();
+
+        let mut fb = [0u8; 0x500];
+
+        // cmpxchgb cl, al: al == al -> al becomes cl (0x7b), upper bytes of rax preserved.
+        let mut st = init_state_with_flags(2, &mut fb);
+        st.gpr[0] = 0x1122_3344_5566_7733;
+        st.gpr[1] = 0xaaaa_bbbb_cccc_dd7b;
+        arena.run(&b_al_cl, &mut st);
+        assert_eq!(st.gpr[0], 0x1122_3344_5566_777b);
+        assert_ne!(guest_flags(2, st.nzcv, st.pf, st.af, true) & ZF, 0);
+
+        // cmpxchgb ah, dl (equal): dl becomes ah (0x5a), upper bytes of rdx preserved.
+        let mut st = init_state_with_flags(2, &mut fb);
+        st.gpr[0] = 0x0000_0000_0000_5a42; // al=0x42, ah=0x5a
+        st.gpr[2] = 0xdead_beef_cafe_ba42; // dl=0x42
+        arena.run(&b_dl_ah, &mut st);
+        assert_eq!(st.gpr[2], 0xdead_beef_cafe_ba5a);
+        assert_ne!(guest_flags(2, st.nzcv, st.pf, st.af, true) & ZF, 0);
+
+        // cmpxchgw r9w, r11w (equal + unequal): equal writes r9w into r11w; unequal writes r11w into ax.
+        let mut st = init_state_with_flags(2, &mut fb);
+        st.gpr[0] = 0x1111_2222_3333_4455;
+        st.gpr[9] = 0x9999_8888_7777_beef;
+        st.gpr[11] = 0xaaaa_bbbb_cccc_4455;
+        arena.run(&b_r11w_r9w, &mut st);
+        assert_eq!(st.gpr[11], 0xaaaa_bbbb_cccc_beef);
+        assert_ne!(guest_flags(2, st.nzcv, st.pf, st.af, true) & ZF, 0);
+
+        let mut st = init_state_with_flags(2, &mut fb);
+        st.gpr[0] = 0x1111_2222_3333_0001;
+        st.gpr[9] = 0x9999_8888_7777_beef;
+        st.gpr[11] = 0xaaaa_bbbb_cccc_4455;
+        arena.run(&b_r11w_r9w, &mut st);
+        assert_eq!(st.gpr[0], 0x1111_2222_3333_4455);
+        assert_eq!(st.gpr[11], 0xaaaa_bbbb_cccc_4455);
+        assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & ZF, 0);
+    }
+
+    #[test]
     fn exec_fast_path_alu_lea_and_decode_lut() {
         // Verify SHAPE_LUT + decode_in_page_into matches Fetch-based decode across all 512 opcodes.
         for op in 0u16..512 {

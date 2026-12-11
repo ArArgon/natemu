@@ -3816,7 +3816,6 @@ impl<'a> Emitter<'a> {
         // Register CMPXCHG r/m, r
         self.read_reg(SCR_T1, i.rm, size, i.rex, size < 4)?;
         self.read_reg(SCR_T3, 0, size, 1, size < 4)?;
-        let src_val = self.reg_or_tmp(SCR_T4, i.reg, size, i.rex, size < 4)?;
         self.emit_alu_compute(
             AluOp::Cmp,
             size,
@@ -3826,6 +3825,8 @@ impl<'a> Emitter<'a> {
             FlagInfo { live_out: fl.live_out | F_ZF },
         )?;
         let ne_br = self.code.b_cond(Cond::Ne, 0)?;
+        // Read `i.reg` after `emit_alu_compute`: when `size < 4`, `CMP` clobbers `SCR_T4` for shift-up.
+        let src_val = self.reg_or_tmp(SCR_T4, i.reg, size, i.rex, size < 4)?;
         self.write_reg(i.rm, size, i.rex, src_val)?;
         let done_br = self.code.b(0)?;
         let ne_lbl = self.code.offset();
