@@ -89,6 +89,11 @@ pub const fn fault(kind: FaultKind, address: u64, access: Access) -> DecodeOutco
     })
 }
 
+trait ByteSource {
+    fn read_byte(&mut self) -> Result<u8, DecodeOutcome>;
+    fn len(&self) -> usize;
+}
+
 struct Code<'a, F: Fetch> {
     m: &'a mut F,
     rip: u64,
@@ -96,8 +101,8 @@ struct Code<'a, F: Fetch> {
     have: usize,
     len: usize,
 }
-impl<F: Fetch> Code<'_, F> {
-    fn byte(&mut self) -> Result<u8, DecodeOutcome> {
+impl<F: Fetch> ByteSource for Code<'_, F> {
+    fn read_byte(&mut self) -> Result<u8, DecodeOutcome> {
         if self.len == self.have {
             if self.have == 15 {
                 // An instruction longer than 15 bytes: #GP(0).
@@ -120,13 +125,42 @@ impl<F: Fetch> Code<'_, F> {
         self.len += 1;
         Ok(b)
     }
-    fn imm(&mut self, bytes: u32) -> Result<u64, DecodeOutcome> {
-        let mut v = 0u64;
-        for k in 0..bytes {
-            v |= u64::from(self.byte()?) << (8 * k);
-        }
-        Ok(v)
+    fn len(&self) -> usize {
+        self.len
     }
+}
+
+struct PageSlice<'a> {
+    bytes: &'a [u8],
+    rip: u64,
+    len: usize,
+}
+impl ByteSource for PageSlice<'_> {
+    fn read_byte(&mut self) -> Result<u8, DecodeOutcome> {
+        if self.len == 15 {
+            return Err(fault(FaultKind::Gp, self.rip, Access::Fetch));
+        }
+        let va = self.rip.wrapping_add(self.len as u64);
+        if !canonical(va) || va < self.rip {
+            return Err(fault(FaultKind::Gp, va, Access::Fetch));
+        }
+        let Some(&b) = self.bytes.get(self.len) else {
+            return Err(fault(FaultKind::PageFault, va, Access::Fetch));
+        };
+        self.len += 1;
+        Ok(b)
+    }
+    fn len(&self) -> usize {
+        self.len
+    }
+}
+
+fn imm_from<S: ByteSource>(c: &mut S, bytes: u32) -> Result<u64, DecodeOutcome> {
+    let mut v = 0u64;
+    for k in 0..bytes {
+        v |= u64::from(c.read_byte()?) << (8 * k);
+    }
+    Ok(v)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -223,6 +257,21 @@ pub fn decode<F: Fetch>(m: &mut F, rip: u64) -> Result<Insn, DecodeOutcome> {
         have: 0,
         len: 0,
     };
+    decode_with(&mut c)
+}
+
+/// Decodes one instruction from a single-page slice `bytes` starting at `rip`.
+/// Returns `Fault(PageFault)` if the instruction needs bytes past `bytes.len()`.
+pub fn decode_in_page(bytes: &[u8], rip: u64) -> Result<Insn, DecodeOutcome> {
+    let mut c = PageSlice {
+        bytes,
+        rip,
+        len: 0,
+    };
+    decode_with(&mut c)
+}
+
+fn decode_with<S: ByteSource>(c: &mut S) -> Result<Insn, DecodeOutcome> {
     let mut i = Insn {
         op: 0,
         len: 0,
@@ -243,7 +292,7 @@ pub fn decode<F: Fetch>(m: &mut F, rip: u64) -> Result<Insn, DecodeOutcome> {
     };
     let mut b;
     loop {
-        b = c.byte()?;
+        b = c.read_byte()?;
         // A REX byte counts only immediately before the opcode: a legacy prefix after it discards it.
         match b {
             0x66 => i.opsize = true,
@@ -265,10 +314,10 @@ pub fn decode<F: Fetch>(m: &mut F, rip: u64) -> Result<Insn, DecodeOutcome> {
         i.rex = 0;
     }
     i.op = if b == 0x0f {
-        let b2 = c.byte()?;
+        let b2 = c.read_byte()?;
         if b2 == 0x38 || b2 == 0x3a {
             // INVPCID (66 0F 38 82) is a system instruction; the rest of the three-byte maps is not in the set.
-            let b3 = c.byte()?;
+            let b3 = c.read_byte()?;
             return Err(if b2 == 0x38 && b3 == 0x82 && i.opsize {
                 DecodeOutcome::System
             } else {
@@ -300,7 +349,7 @@ pub fn decode<F: Fetch>(m: &mut F, rip: u64) -> Result<Insn, DecodeOutcome> {
         }
     }
     if modrm {
-        let mb = c.byte()?;
+        let mb = c.read_byte()?;
         i.modrm = true;
         i.md = mb >> 6;
         i.reg = (mb >> 3 & 7) | (i.rex & 4) << 1;
@@ -311,7 +360,7 @@ pub fn decode<F: Fetch>(m: &mut F, rip: u64) -> Result<Insn, DecodeOutcome> {
         } else {
             let mut disp32 = i.md == 2;
             if low == 4 {
-                let sib = c.byte()?;
+                let sib = c.read_byte()?;
                 i.scale = sib >> 6;
                 let index = (sib >> 3 & 7) | (i.rex & 2) << 2;
                 i.index = if index == 4 { NONE } else { index };
@@ -328,9 +377,9 @@ pub fn decode<F: Fetch>(m: &mut F, rip: u64) -> Result<Insn, DecodeOutcome> {
                 i.base = low | rexb;
             }
             i.disp = if disp32 {
-                c.imm(4)? as u32 as i32 as i64 as u64
+                imm_from(c, 4)? as u32 as i32 as i64 as u64
             } else if i.md == 1 {
-                c.imm(1)? as u8 as i8 as i64 as u64
+                imm_from(c, 1)? as u8 as i8 as i64 as u64
             } else {
                 0
             };
@@ -343,23 +392,23 @@ pub fn decode<F: Fetch>(m: &mut F, rip: u64) -> Result<Insn, DecodeOutcome> {
     let osz = i.osz();
     i.imm = match imm {
         Imm::No => 0,
-        Imm::B => c.imm(1)? as u8 as i8 as i64 as u64,
-        Imm::W => c.imm(2)?,
-        Imm::Z if osz == 2 => c.imm(2)? as u16 as i16 as i64 as u64,
-        Imm::Z | Imm::D => c.imm(4)? as u32 as i32 as i64 as u64,
-        Imm::V => c.imm(u32::from(osz))?,
-        Imm::Q => c.imm(8)?,
+        Imm::B => imm_from(c, 1)? as u8 as i8 as i64 as u64,
+        Imm::W => imm_from(c, 2)?,
+        Imm::Z if osz == 2 => imm_from(c, 2)? as u16 as i16 as i64 as u64,
+        Imm::Z | Imm::D => imm_from(c, 4)? as u32 as i32 as i64 as u64,
+        Imm::V => imm_from(c, u32::from(osz))?,
+        Imm::Q => imm_from(c, 8)?,
         Imm::Group3 if i.group() < 2 => {
             if i.op == 0xf6 {
-                c.imm(1)?
+                imm_from(c, 1)?
             } else if osz == 2 {
-                c.imm(2)? as u16 as i16 as i64 as u64
+                imm_from(c, 2)? as u16 as i16 as i64 as u64
             } else {
-                c.imm(4)? as u32 as i32 as i64 as u64
+                imm_from(c, 4)? as u32 as i32 as i64 as u64
             }
         }
         Imm::Group3 => 0,
     };
-    i.len = c.len as u8;
+    i.len = c.len() as u8;
     Ok(i)
 }

@@ -1,0 +1,3853 @@
+//! Forward AArch64 template emitter for Tier-0 basic blocks (`no_std`, zero allocation).
+
+use super::a64::{AtomicOp, CodeBuf, Cond, Extend, Shift, XZR};
+use super::decode::{Insn, NONE, RIP, Seg, canonical};
+use super::liveness::{F_CF, F_OF, F_SF, F_ZF, FlagInfo};
+use super::{BlockPlan, EmitConfig, EmitStop, EmittedBlock, MAX_LINK_POINTS, StopReason};
+use crate::code_object::{
+    CLASS_GPR, EFFECTS_NONE, EXT_NONE, NONE32, NO_REG, ORD_PLAIN, RMW_LOAD, RMW_NONE, RMW_STORE,
+    SEG_DS, SEG_SS, Site, WB_NONE, kind,
+};
+use crate::execution::{DISPATCH_PLACEHOLDER, LinkPoint, SRA, frame, svc};
+
+const SCR_ADDR: u8 = 20;
+const SCR_T1: u8 = 21;
+const SCR_T2: u8 = 22;
+const SCR_T3: u8 = 23;
+const SCR_T4: u8 = 24;
+const PF_REG: u8 = SRA[16];
+const AF_REG: u8 = SRA[17];
+const STATE_REG: u8 = 28;
+
+#[inline(always)]
+const fn gpr(x86: u8) -> u8 {
+    SRA[(x86 & 15) as usize]
+}
+
+#[inline(always)]
+const fn is_high8(size: u8, rex: u8, r: u8) -> bool {
+    size == 1 && rex == 0 && r >= 4 && r < 8
+}
+
+#[inline(always)]
+const fn wide(size: u8) -> bool {
+    size == 8
+}
+
+#[inline(always)]
+const fn shift_amt(size: u8) -> u8 {
+    match size {
+        1 => 24,
+        2 => 16,
+        _ => 0,
+    }
+}
+
+#[inline(always)]
+const fn size_mask(size: u8) -> u64 {
+    match size {
+        1 => 0xff,
+        2 => 0xffff,
+        4 => 0xffff_ffff,
+        _ => u64::MAX,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AluOp {
+    Add,
+    Or,
+    Adc,
+    Sbb,
+    And,
+    Sub,
+    Xor,
+    Cmp,
+}
+
+impl AluOp {
+    const fn from_bits(v: u8) -> Self {
+        match v & 7 {
+            0 => Self::Add,
+            1 => Self::Or,
+            2 => Self::Adc,
+            3 => Self::Sbb,
+            4 => Self::And,
+            5 => Self::Sub,
+            6 => Self::Xor,
+            _ => Self::Cmp,
+        }
+    }
+
+    const fn writes_dst(self) -> bool {
+        !matches!(self, Self::Cmp)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ExitStub {
+    branch_off: u32,
+    target: u64,
+    needs_cfinv: bool,
+}
+
+#[derive(Clone, Copy)]
+enum ColdStubKind {
+    Guard,
+    Split,
+}
+
+#[derive(Clone, Copy)]
+struct ColdStub {
+    kind: ColdStubKind,
+    branch_off: u32,
+    site: Site,
+}
+
+#[derive(Clone, Copy)]
+enum EaMode {
+    /// Direct `[base, #imm]` with no index register (valid for loads, 1-byte stores, or `imm == 0` for any).
+    DirectImm { base: u8, imm: i32 },
+    /// Direct `[base, index, lsl #shift]` with `imm == 0`.
+    DirectIndex { base: u8, index: u8, shift: u8 },
+}
+
+const MAX_COLD_STUBS: usize = 40;
+
+pub fn emit_block(
+    plan: &BlockPlan,
+    live: &[FlagInfo],
+    cfg: &EmitConfig,
+    code_buf: &mut [u8],
+    sites_buf: &mut [Site],
+    links_buf: &mut [LinkPoint],
+) -> Result<EmittedBlock, EmitStop> {
+    let mut e = Emitter {
+        rip: plan.rip,
+        code: CodeBuf::new(code_buf),
+        sites: sites_buf,
+        sites_len: 0,
+        links: links_buf,
+        links_len: 0,
+        cf_inv: true,
+        exits: [ExitStub {
+            branch_off: 0,
+            target: 0,
+            needs_cfinv: false,
+        }; MAX_LINK_POINTS],
+        exits_len: 0,
+        cold_stubs: [ColdStub {
+            kind: ColdStubKind::Guard,
+            branch_off: 0,
+            site: zero_site(),
+        }; MAX_COLD_STUBS],
+        cold_len: 0,
+        dispatch_exit: 0,
+    };
+
+    e.emit_all(plan, live, cfg).map_err(|_| EmitStop {
+        stop_index: 0,
+        is_system: false,
+        reason: StopReason::BufferTooSmall,
+    })
+}
+
+const fn zero_site() -> Site {
+    Site {
+        native_offset: 0,
+        guest_offset: 0,
+        guest_offset2: NONE32,
+        insn_native_offset: 0,
+        imm: 0,
+        kind: 0,
+        width: 0,
+        intent: 0,
+        rmw: RMW_NONE,
+        segment: SEG_DS,
+        base_reg: 0,
+        index_reg: NO_REG,
+        extend: EXT_NONE,
+        shift: 0,
+        writeback: WB_NONE,
+        writeback_delta: 0,
+        data_reg: [0, 0],
+        data_class: CLASS_GPR,
+        nzcv: 0,
+        cf_inverted: 1,
+        flags_written_before: 0,
+        ordering: ORD_PLAIN,
+        completed_effects: EFFECTS_NONE,
+        located: 1,
+    }
+}
+
+struct Emitter<'a> {
+    rip: u64,
+    code: CodeBuf<'a>,
+    sites: &'a mut [Site],
+    sites_len: usize,
+    links: &'a mut [LinkPoint],
+    links_len: usize,
+    cf_inv: bool,
+    exits: [ExitStub; MAX_LINK_POINTS],
+    exits_len: usize,
+    cold_stubs: [ColdStub; MAX_COLD_STUBS],
+    cold_len: usize,
+    dispatch_exit: u32,
+}
+
+impl<'a> Emitter<'a> {
+    fn push_site(&mut self, site: Site) -> Result<(), ()> {
+        if self.sites_len >= self.sites.len() {
+            return Err(());
+        }
+        self.sites[self.sites_len] = site;
+        self.sites_len += 1;
+        Ok(())
+    }
+
+    fn push_cold(&mut self, stub: ColdStub) -> Result<(), ()> {
+        if self.cold_len >= MAX_COLD_STUBS {
+            return Err(());
+        }
+        self.cold_stubs[self.cold_len] = stub;
+        self.cold_len += 1;
+        Ok(())
+    }
+
+    fn push_exit_stub(&mut self, branch_off: u32, target: u64, needs_cfinv: bool) -> Result<(), ()> {
+        if self.exits_len >= MAX_LINK_POINTS {
+            return Err(());
+        }
+        self.exits[self.exits_len] = ExitStub {
+            branch_off,
+            target,
+            needs_cfinv,
+        };
+        self.exits_len += 1;
+        Ok(())
+    }
+
+    fn emit_link_point(&mut self, target: u64) -> Result<(), ()> {
+        if self.links_len >= self.links.len() {
+            return Err(());
+        }
+        let lp_off = self.code.load_u64(0, target)?;
+        let word = self.code.word_at(lp_off)?;
+        self.code.svc(svc::LINK)?;
+        self.links[self.links_len] = LinkPoint {
+            offset: lp_off,
+            word,
+            target,
+        };
+        self.links_len += 1;
+        Ok(())
+    }
+
+    fn ensure_cf_inverted(&mut self, want: bool) -> Result<(), ()> {
+        if self.cf_inv != want {
+            self.code.cfinv()?;
+            self.cf_inv = want;
+        }
+        Ok(())
+    }
+
+    fn emit_all(
+        &mut self,
+        plan: &BlockPlan,
+        live: &[FlagInfo],
+        cfg: &EmitConfig,
+    ) -> Result<EmittedBlock, ()> {
+        // Header (0..4) + forwarding NOP (4..8) + configurable prologue NOPs.
+        self.code.emit(0)?;
+        self.code.nop()?;
+        for _ in 0..cfg.prologue_words {
+            self.code.nop()?;
+        }
+        let body_offset = self.code.offset();
+
+        let mut ended_by_insn = false;
+        for idx in 0..plan.count {
+            let dec = &plan.insns[idx];
+            let fl = live[idx];
+            let next_rip = self
+                .rip
+                .wrapping_add(u64::from(dec.guest_offset))
+                .wrapping_add(u64::from(dec.insn.len));
+            ended_by_insn = self.emit_insn(&dec.insn, u32::from(dec.guest_offset), next_rip, fl)?;
+        }
+
+        if !ended_by_insn {
+            self.ensure_cf_inverted(true)?;
+            let fall_target = self.rip.wrapping_add(plan.guest_bytes as u64);
+            self.emit_link_point(fall_target)?;
+        }
+
+        // Cold literal exit stubs for conditional branches.
+        for k in 0..self.exits_len {
+            let ex = self.exits[k];
+            let stub_off = self.code.offset();
+            self.code.patch_branch(ex.branch_off, stub_off)?;
+            if ex.needs_cfinv {
+                self.code.cfinv()?;
+            }
+            self.emit_link_point(ex.target)?;
+        }
+
+        // Relink stub for Tier-0 -> Tier-1 forwarding when target is cross-page or out of branch range.
+        let relink_stub_off = self.code.load_u64(0, self.rip)?;
+        let relink_branch_off = self.code.b(0)?;
+        debug_assert_eq!(self.code.word_at(relink_branch_off), Ok(DISPATCH_PLACEHOLDER));
+
+        // Guard (`brk #1`) and split (`brk #2`) stubs in exact queue order -> sites strictly ascending.
+        for k in 0..self.cold_len {
+            let mut stub = self.cold_stubs[k];
+            let off = match stub.kind {
+                ColdStubKind::Guard => self.code.brk(1)?,
+                ColdStubKind::Split => self.code.brk(2)?,
+            };
+            self.code.patch_branch(stub.branch_off, off)?;
+            stub.site.native_offset = off;
+            self.push_site(stub.site)?;
+        }
+
+        Ok(EmittedBlock {
+            code_len: self.code.offset(),
+            body_offset,
+            sites_len: self.sites_len,
+            links_len: self.links_len,
+            dispatch_exit: self.dispatch_exit,
+            relink_stub_off,
+            relink_branch_off,
+            guest_bytes: plan.guest_bytes,
+            guest_insns: plan.count as u32,
+            end_reason: plan.end_reason,
+            next_stop_index: plan.next_stop_index,
+        })
+    }
+
+    // ---- Register Read / Write ----
+
+    fn read_reg(&mut self, dst: u8, r: u8, size: u8, rex: u8, mask_narrow: bool) -> Result<(), ()> {
+        if is_high8(size, rex, r) {
+            self.code.ubfx(false, dst, gpr(r - 4), 8, 8)?;
+            return Ok(());
+        }
+        let s = gpr(r);
+        match size {
+            1 if mask_narrow => {
+                self.code.uxtb(false, dst, s)?;
+            }
+            2 if mask_narrow => {
+                self.code.uxth(false, dst, s)?;
+            }
+            8 => {
+                if dst != s {
+                    self.code.mov_reg(true, dst, s)?;
+                }
+            }
+            _ => {
+                if dst != s {
+                    self.code.mov_reg(false, dst, s)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns a register holding the operand (preferring `SRA` directly when unmasked/compatible,
+    /// otherwise copying into `scratch`).
+    fn reg_or_tmp(&mut self, scratch: u8, r: u8, size: u8, rex: u8, mask_narrow: bool) -> Result<u8, ()> {
+        if is_high8(size, rex, r) || (mask_narrow && size < 4) {
+            self.read_reg(scratch, r, size, rex, mask_narrow)?;
+            Ok(scratch)
+        } else {
+            Ok(gpr(r))
+        }
+    }
+
+    fn write_reg(&mut self, r: u8, size: u8, rex: u8, src: u8) -> Result<(), ()> {
+        if is_high8(size, rex, r) {
+            self.code.bfi(true, gpr(r - 4), src, 8, 8)?;
+            return Ok(());
+        }
+        let d = gpr(r);
+        match size {
+            1 => {
+                self.code.bfi(true, d, src, 0, 8)?;
+            }
+            2 => {
+                self.code.bfi(true, d, src, 0, 16)?;
+            }
+            4 => {
+                self.code.mov_reg(false, d, src)?;
+            }
+            _ => {
+                if d != src {
+                    self.code.mov_reg(true, d, src)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ---- Effective Address & Site Helpers ----
+
+    /// Segment tag for an explicit memory operand in 64-bit mode (`SEG_SS` for RSP/RBP without FS/GS, else `SEG_DS`).
+    const fn mem_segment(i: &Insn) -> u8 {
+        if matches!(i.seg, Seg::Fs | Seg::Gs) {
+            SEG_DS
+        } else if matches!(i.base, 4 | 5) {
+            SEG_SS
+        } else {
+            SEG_DS
+        }
+    }
+
+    /// Computes EA (`offset + seg_base`) into `SCR_ADDR` (`x20`), adding `extra_disp` (used by `POP [RSP+disp]`).
+    /// Never touches `NZCV`, `PF_REG`, `AF_REG`, `SCR_T1`, or `SCR_T2`.
+    fn compute_ea(
+        &mut self,
+        i: &Insn,
+        next_rip: u64,
+        extra_disp: u64,
+        with_seg: bool,
+    ) -> Result<u8, ()> {
+        let mut cur: Option<u8> = match i.base {
+            NONE => None,
+            RIP => {
+                let target = next_rip.wrapping_add(i.disp).wrapping_add(extra_disp);
+                self.code.load_u64(SCR_ADDR, target)?;
+                Some(SCR_ADDR)
+            }
+            b => Some(gpr(b)),
+        };
+
+        if i.index != NONE {
+            let idx = gpr(i.index);
+            if let Some(base) = cur {
+                self.code
+                    .add_shifted(true, SCR_ADDR, base, idx, Shift::Lsl, i.scale)?;
+            } else if i.scale == 0 {
+                self.code.mov_reg(true, SCR_ADDR, idx)?;
+            } else {
+                self.code.lsl_imm(true, SCR_ADDR, idx, i.scale)?;
+            }
+            cur = Some(SCR_ADDR);
+        }
+
+        if i.base != RIP {
+            let disp = i.disp.wrapping_add(extra_disp);
+            if let Some(base) = cur {
+                if disp != 0 {
+                    let sdisp = disp as i64;
+                    if (1..=4095).contains(&sdisp) {
+                        self.code.add_imm(true, SCR_ADDR, base, sdisp as u16, false)?;
+                    } else if (-4095..=-1).contains(&sdisp) {
+                        self.code.sub_imm(true, SCR_ADDR, base, (-sdisp) as u16, false)?;
+                    } else if sdisp > 0 && (sdisp & 0xfff) == 0 && (sdisp >> 12) <= 4095 {
+                        self.code
+                            .add_imm(true, SCR_ADDR, base, (sdisp >> 12) as u16, true)?;
+                    } else if sdisp < 0 && ((-sdisp) & 0xfff) == 0 && ((-sdisp) >> 12) <= 4095 {
+                        self.code
+                            .sub_imm(true, SCR_ADDR, base, ((-sdisp) >> 12) as u16, true)?;
+                    } else {
+                        self.code.load_u64(SCR_T3, disp)?;
+                        self.code
+                            .add_shifted(true, SCR_ADDR, base, SCR_T3, Shift::Lsl, 0)?;
+                    }
+                    cur = Some(SCR_ADDR);
+                }
+            } else {
+                self.code.load_u64(SCR_ADDR, disp)?;
+                cur = Some(SCR_ADDR);
+            }
+        }
+
+        if with_seg && matches!(i.seg, Seg::Fs | Seg::Gs) {
+            let off = if i.seg == Seg::Fs {
+                frame::FS_BASE
+            } else {
+                frame::GS_BASE
+            };
+            self.code.ldr_uimm(8, SCR_T3, STATE_REG, off)?;
+            if let Some(base) = cur {
+                self.code
+                    .add_shifted(true, SCR_ADDR, base, SCR_T3, Shift::Lsl, 0)?;
+            } else {
+                self.code.mov_reg(true, SCR_ADDR, SCR_T3)?;
+            }
+            cur = Some(SCR_ADDR);
+        }
+
+        let reg = cur.unwrap_or(SCR_ADDR);
+        if reg != SCR_ADDR && i.base == NONE {
+            self.code.mov_reg(true, SCR_ADDR, reg)?;
+        }
+        Ok(reg)
+    }
+
+    /// Chooses direct `[base, #imm]` / `[base, index, lsl #s]` when legal, else computes EA into `SCR_ADDR`.
+    fn prepare_ea(
+        &mut self,
+        i: &Insn,
+        size: u8,
+        next_rip: u64,
+        allow_offset: bool,
+        allow_index: bool,
+    ) -> Result<EaMode, ()> {
+        if !matches!(i.seg, Seg::Fs | Seg::Gs) && i.base < 16 {
+            let base = gpr(i.base);
+            if i.index == NONE {
+                if i.disp == 0 {
+                    return Ok(EaMode::DirectImm { base, imm: 0 });
+                }
+                if allow_offset {
+                    let sd = i.disp as i64;
+                    let sz = i64::from(size);
+                    if sd >= 0 && sd % sz == 0 && (sd / sz) < 4096 {
+                        return Ok(EaMode::DirectImm {
+                            base,
+                            imm: sd as i32,
+                        });
+                    }
+                    if (-256..=255).contains(&sd) {
+                        return Ok(EaMode::DirectImm {
+                            base,
+                            imm: sd as i32,
+                        });
+                    }
+                }
+            } else if allow_index
+                && i.disp == 0
+                && (i.scale == 0 || i.scale == size.trailing_zeros() as u8)
+            {
+                return Ok(EaMode::DirectIndex {
+                    base,
+                    index: gpr(i.index),
+                    shift: i.scale,
+                });
+            }
+        }
+        let reg = self.compute_ea(i, next_rip, 0, true)?;
+        Ok(EaMode::DirectImm { base: reg, imm: 0 })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_load_ea(
+        &mut self,
+        ea: EaMode,
+        rt: u8,
+        size: u8,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
+        site_kind: u8,
+        intent: u8,
+        rmw: u8,
+        segment: u8,
+        guest_offset2: u32,
+    ) -> Result<u32, ()> {
+        let (nat_off, base_reg, index_reg, shift, imm) = match ea {
+            EaMode::DirectImm { base, imm } => {
+                let off = if imm == 0 {
+                    self.code.ldr_uimm(size, rt, base, 0)?
+                } else if imm > 0 && (imm as u32) % u32::from(size) == 0 && ((imm as u32) / u32::from(size)) < 4096 {
+                    self.code.ldr_uimm(size, rt, base, imm as u32)?
+                } else {
+                    self.code.ldur(size, rt, base, imm as i16)?
+                };
+                (off, base, NO_REG, 0, imm)
+            }
+            EaMode::DirectIndex { base, index, shift } => {
+                let off = self.code.ldr_reg(size, rt, base, index, shift)?;
+                (off, base, index, shift, 0)
+            }
+        };
+        self.push_site(Site {
+            native_offset: nat_off,
+            guest_offset: guest_off,
+            guest_offset2,
+            insn_native_offset: insn_nat_off,
+            imm,
+            kind: site_kind,
+            width: size,
+            intent,
+            rmw,
+            segment,
+            base_reg,
+            index_reg,
+            extend: EXT_NONE,
+            shift,
+            writeback: WB_NONE,
+            writeback_delta: 0,
+            data_reg: [rt, 0],
+            data_class: CLASS_GPR,
+            nzcv: 0,
+            cf_inverted: insn_cf_inv as u8,
+            flags_written_before: 0,
+            ordering: ORD_PLAIN,
+            completed_effects: EFFECTS_NONE,
+            located: 1,
+        })?;
+        Ok(nat_off)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_store_ea(
+        &mut self,
+        ea: EaMode,
+        rt: u8,
+        size: u8,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
+        site_kind: u8,
+        rmw: u8,
+        segment: u8,
+        guest_offset2: u32,
+    ) -> Result<u32, ()> {
+        let mut split_branch = None;
+        let (base_reg, index_reg, shift, imm) = match ea {
+            EaMode::DirectImm { base, imm } => {
+                if size > 1 {
+                    debug_assert_eq!(imm, 0);
+                    debug_assert!(rt > 1);
+                    self.code
+                        .add_imm(true, 0, base, u16::from(size - 1), false)?;
+                    self.code.eor_shifted(true, 0, 0, base, Shift::Lsl, 0)?;
+                    split_branch = Some(self.code.tbnz(0, 12, 0)?);
+                }
+                (base, NO_REG, 0, imm)
+            }
+            EaMode::DirectIndex { base, index, shift } => {
+                debug_assert_eq!(size, 1);
+                (base, index, shift, 0)
+            }
+        };
+
+        let nat_off = match ea {
+            EaMode::DirectImm { base, imm } => {
+                if imm == 0 {
+                    self.code.str_uimm(size, rt, base, 0)?
+                } else if imm > 0 && (imm as u32) < 4096 {
+                    self.code.str_uimm(size, rt, base, imm as u32)?
+                } else {
+                    self.code.stur(size, rt, base, imm as i16)?
+                }
+            }
+            EaMode::DirectIndex { base, index, shift } => {
+                self.code.str_reg(size, rt, base, index, shift)?
+            }
+        };
+
+        let site = Site {
+            native_offset: nat_off,
+            guest_offset: guest_off,
+            guest_offset2,
+            insn_native_offset: insn_nat_off,
+            imm,
+            kind: site_kind,
+            width: size,
+            intent: crate::code_object::INTENT_WRITE,
+            rmw,
+            segment,
+            base_reg,
+            index_reg,
+            extend: EXT_NONE,
+            shift,
+            writeback: WB_NONE,
+            writeback_delta: 0,
+            data_reg: [rt, 0],
+            data_class: CLASS_GPR,
+            nzcv: 0,
+            cf_inverted: insn_cf_inv as u8,
+            flags_written_before: 0,
+            ordering: ORD_PLAIN,
+            completed_effects: EFFECTS_NONE,
+            located: 1,
+        };
+        self.push_site(site)?;
+
+        if let Some(br) = split_branch {
+            let split_site = Site {
+                kind: kind::SPLIT,
+                guest_offset2: nat_off,
+                imm: 0,
+                index_reg: NO_REG,
+                shift: 0,
+                ..site
+            };
+            self.push_cold(ColdStub {
+                kind: ColdStubKind::Split,
+                branch_off: br,
+                site: split_site,
+            })?;
+        }
+        Ok(nat_off)
+    }
+
+    const fn completion_load(len: u8, reg: u8, high: bool, dest: u8, width: u8, signed: bool) -> u32 {
+        (len as u32)
+            | (((reg & 15) as u32) << 5)
+            | ((high as u32) << 9)
+            | (dest.trailing_zeros() << 10)
+            | (width.trailing_zeros() << 12)
+            | (((signed && dest > width) as u32) << 14)
+            | (1u32 << 31)
+    }
+
+    const fn completion_store(len: u8, width: u8) -> u32 {
+        (len as u32) | (1u32 << 4) | (width.trailing_zeros() << 12) | (1u32 << 31)
+    }
+
+    // ---- Flag Materialization Helpers ----
+
+    fn emit_pf_af_arith(&mut self, fl: FlagInfo, res: u8, lhs: u8, rhs: u8) -> Result<(), ()> {
+        if !fl.need_pf_or_af() {
+            return Ok(());
+        }
+        self.code.mov_reg(false, PF_REG, res)?;
+        if fl.need_af() {
+            self.code.eor_shifted(false, AF_REG, lhs, rhs, Shift::Lsl, 0)?;
+        }
+        Ok(())
+    }
+
+    fn emit_pf_af_logic(&mut self, fl: FlagInfo, res: u8) -> Result<(), ()> {
+        if !fl.need_pf_or_af() {
+            return Ok(());
+        }
+        self.code.mov_reg(false, PF_REG, res)?;
+        if fl.need_af() {
+            self.code.mov_reg(false, AF_REG, PF_REG)?;
+        }
+        Ok(())
+    }
+
+    fn emit_pf_af_inc_dec(&mut self, fl: FlagInfo, res: u8, old: u8) -> Result<(), ()> {
+        if !fl.need_pf_or_af() {
+            return Ok(());
+        }
+        self.code.mov_reg(false, PF_REG, res)?;
+        if fl.need_af() {
+            self.code.eor_imm(false, AF_REG, old, 1)?;
+        }
+        Ok(())
+    }
+
+    /// Computes arithmetic `op(lhs, rhs)` into `res_out`, committing flags according to `fl`.
+    /// `lhs` and `rhs` must survive until after `PF`/`AF` are materialized (so neither should be `res_out`).
+    fn emit_alu_compute(
+        &mut self,
+        op: AluOp,
+        size: u8,
+        lhs: u8,
+        rhs: u8,
+        res_out: u8,
+        fl: FlagInfo,
+    ) -> Result<(), ()> {
+        let w = wide(size);
+        let sh = shift_amt(size);
+        match op {
+            AluOp::Add | AluOp::Sub | AluOp::Cmp => {
+                let is_sub = !matches!(op, AluOp::Add);
+                if size < 4 {
+                    self.code.lsl_imm(false, SCR_T4, lhs, sh)?;
+                    if is_sub {
+                        if fl.need_nzcv() {
+                            self.code.subs_shifted(false, res_out, SCR_T4, rhs, Shift::Lsl, sh)?;
+                            self.cf_inv = true;
+                        } else if op.writes_dst() {
+                            self.code.sub_shifted(false, res_out, SCR_T4, rhs, Shift::Lsl, sh)?;
+                        }
+                    } else if fl.need_nzcv() {
+                        self.code.adds_shifted(false, res_out, SCR_T4, rhs, Shift::Lsl, sh)?;
+                        self.cf_inv = false;
+                    } else {
+                        self.code.add_shifted(false, res_out, SCR_T4, rhs, Shift::Lsl, sh)?;
+                    }
+                    if op.writes_dst() || fl.need_pf_or_af() {
+                        self.code.lsr_imm(false, res_out, res_out, sh)?;
+                    }
+                } else if is_sub {
+                    if fl.need_nzcv() {
+                        self.code.subs_shifted(w, res_out, lhs, rhs, Shift::Lsl, 0)?;
+                        self.cf_inv = true;
+                    } else if op.writes_dst() {
+                        self.code.sub_shifted(w, res_out, lhs, rhs, Shift::Lsl, 0)?;
+                    }
+                } else if fl.need_nzcv() {
+                    self.code.adds_shifted(w, res_out, lhs, rhs, Shift::Lsl, 0)?;
+                    self.cf_inv = false;
+                } else {
+                    self.code.add_shifted(w, res_out, lhs, rhs, Shift::Lsl, 0)?;
+                }
+                self.emit_pf_af_arith(fl, res_out, lhs, rhs)?;
+            }
+            AluOp::Adc => {
+                self.ensure_cf_inverted(false)?;
+                if size < 4 {
+                    // Fill low `sh` bits of shifted lhs with 1s iff C==1 so `adcs` adds carry at bit `sh`.
+                    self.code.csetm(false, SCR_T4, Cond::Cs)?;
+                    self.code.lsr_imm(false, SCR_T4, SCR_T4, 32 - sh)?;
+                    self.code.orr_shifted(false, SCR_T4, SCR_T4, lhs, Shift::Lsl, sh)?;
+                    self.code.lsl_imm(false, res_out, rhs, sh)?;
+                    if fl.need_nzcv() {
+                        self.code.adcs(false, res_out, SCR_T4, res_out)?;
+                        self.cf_inv = false;
+                    } else {
+                        self.code.adc(false, res_out, SCR_T4, res_out)?;
+                    }
+                    self.code.lsr_imm(false, res_out, res_out, sh)?;
+                } else if fl.need_nzcv() {
+                    self.code.adcs(w, res_out, lhs, rhs)?;
+                    self.cf_inv = false;
+                } else {
+                    self.code.adc(w, res_out, lhs, rhs)?;
+                }
+                self.emit_pf_af_arith(fl, res_out, lhs, rhs)?;
+            }
+            AluOp::Sbb => {
+                self.ensure_cf_inverted(true)?;
+                if size < 4 {
+                    // Fill low `sh` bits of shifted rhs with 1s iff C==0 (borrow=1) so `sbcs` subtracts borrow at bit `sh`.
+                    self.code.csetm(false, SCR_T4, Cond::Cc)?;
+                    self.code.lsr_imm(false, SCR_T4, SCR_T4, 32 - sh)?;
+                    self.code.orr_shifted(false, SCR_T4, SCR_T4, rhs, Shift::Lsl, sh)?;
+                    self.code.lsl_imm(false, res_out, lhs, sh)?;
+                    if fl.need_nzcv() {
+                        self.code.sbcs(false, res_out, res_out, SCR_T4)?;
+                        self.cf_inv = true;
+                    } else {
+                        self.code.sbc(false, res_out, res_out, SCR_T4)?;
+                    }
+                    self.code.lsr_imm(false, res_out, res_out, sh)?;
+                } else if fl.need_nzcv() {
+                    self.code.sbcs(w, res_out, lhs, rhs)?;
+                    self.cf_inv = true;
+                } else {
+                    self.code.sbc(w, res_out, lhs, rhs)?;
+                }
+                self.emit_pf_af_arith(fl, res_out, lhs, rhs)?;
+            }
+            AluOp::And | AluOp::Or | AluOp::Xor => {
+                match op {
+                    AluOp::And => {
+                        if size >= 4 && fl.need_nzcv() {
+                            self.code.ands_shifted(w, res_out, lhs, rhs, Shift::Lsl, 0)?;
+                            self.cf_inv = false;
+                        } else {
+                            self.code.and_shifted(w, res_out, lhs, rhs, Shift::Lsl, 0)?;
+                        }
+                    }
+                    AluOp::Or => {
+                        self.code.orr_shifted(w, res_out, lhs, rhs, Shift::Lsl, 0)?;
+                    }
+                    _ => {
+                        self.code.eor_shifted(w, res_out, lhs, rhs, Shift::Lsl, 0)?;
+                    }
+                }
+                if fl.need_nzcv() && (size < 4 || !matches!(op, AluOp::And)) {
+                    if size < 4 {
+                        self.code.lsl_imm(false, SCR_T4, res_out, sh)?;
+                        self.code.tst_shifted(false, SCR_T4, SCR_T4, Shift::Lsl, 0)?;
+                    } else {
+                        self.code.tst_shifted(w, res_out, res_out, Shift::Lsl, 0)?;
+                    }
+                    self.cf_inv = false;
+                }
+                self.emit_pf_af_logic(fl, res_out)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Computes arithmetic `op(lhs, rhs)` into `res_out` *without* touching `NZCV`, `PF`, or `AF`
+    /// (for commit-after-memory RMW stores).
+    fn emit_alu_value_only(
+        &mut self,
+        op: AluOp,
+        size: u8,
+        lhs: u8,
+        rhs: u8,
+        res_out: u8,
+    ) -> Result<(), ()> {
+        let w = wide(size);
+        match op {
+            AluOp::Add => {
+                self.code.add_shifted(w, res_out, lhs, rhs, Shift::Lsl, 0)?;
+            }
+            AluOp::Sub => {
+                self.code.sub_shifted(w, res_out, lhs, rhs, Shift::Lsl, 0)?;
+            }
+            AluOp::Adc => {
+                let cond = if self.cf_inv { Cond::Cc } else { Cond::Cs };
+                self.code.cset(w, SCR_T4, cond)?;
+                self.code.add_shifted(w, res_out, lhs, rhs, Shift::Lsl, 0)?;
+                self.code.add_shifted(w, res_out, res_out, SCR_T4, Shift::Lsl, 0)?;
+            }
+            AluOp::Sbb => {
+                let cond = if self.cf_inv { Cond::Cc } else { Cond::Cs };
+                self.code.cset(w, SCR_T4, cond)?;
+                self.code.sub_shifted(w, res_out, lhs, rhs, Shift::Lsl, 0)?;
+                self.code.sub_shifted(w, res_out, res_out, SCR_T4, Shift::Lsl, 0)?;
+            }
+            AluOp::And => {
+                self.code.and_shifted(w, res_out, lhs, rhs, Shift::Lsl, 0)?;
+            }
+            AluOp::Or => {
+                self.code.orr_shifted(w, res_out, lhs, rhs, Shift::Lsl, 0)?;
+            }
+            AluOp::Xor => {
+                self.code.eor_shifted(w, res_out, lhs, rhs, Shift::Lsl, 0)?;
+            }
+            AluOp::Cmp => {}
+        }
+        Ok(())
+    }
+
+    fn emit_inc_dec_flags(&mut self, is_dec: bool, size: u8, old: u8, res_out: u8, fl: FlagInfo) -> Result<(), ()> {
+        let w = wide(size);
+        let sh = shift_amt(size);
+        let save_cf = fl.need_cf();
+        if fl.need_nzcv() {
+            if save_cf {
+                self.code.mrs_nzcv(0)?;
+            }
+            if size < 4 {
+                self.code.lsl_imm(false, SCR_T4, old, sh)?;
+                self.code.movz(false, res_out, if size == 1 { 0x0100 } else { 1 }, 1)?;
+                if is_dec {
+                    self.code.subs_shifted(false, res_out, SCR_T4, res_out, Shift::Lsl, 0)?;
+                } else {
+                    self.code.adds_shifted(false, res_out, SCR_T4, res_out, Shift::Lsl, 0)?;
+                }
+                self.code.lsr_imm(false, res_out, res_out, sh)?;
+            } else if is_dec {
+                self.code.subs_imm(w, res_out, old, 1, false)?;
+            } else {
+                self.code.adds_imm(w, res_out, old, 1, false)?;
+            }
+            if save_cf {
+                self.code.rmif(0, 28, 2)?;
+            } else {
+                self.cf_inv = is_dec;
+            }
+        } else if is_dec {
+            self.code.sub_imm(w, res_out, old, 1, false)?;
+        } else {
+            self.code.add_imm(w, res_out, old, 1, false)?;
+        }
+        self.emit_pf_af_inc_dec(fl, res_out, old)?;
+        Ok(())
+    }
+
+    fn emit_neg_flags(&mut self, size: u8, src: u8, res_out: u8, fl: FlagInfo) -> Result<(), ()> {
+        let w = wide(size);
+        let sh = shift_amt(size);
+        if size < 4 {
+            self.code.lsl_imm(false, SCR_T4, src, sh)?;
+            if fl.need_nzcv() {
+                self.code.negs(false, res_out, SCR_T4)?;
+                self.cf_inv = true;
+            } else {
+                self.code.neg(false, res_out, SCR_T4)?;
+            }
+            self.code.lsr_imm(false, res_out, res_out, sh)?;
+        } else if fl.need_nzcv() {
+            self.code.negs(w, res_out, src)?;
+            self.cf_inv = true;
+        } else {
+            self.code.neg(w, res_out, src)?;
+        }
+        if fl.need_pf_or_af() {
+            self.code.mov_reg(false, PF_REG, res_out)?;
+            if fl.need_af() {
+                self.code.mov_reg(false, AF_REG, src)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Sets `w23` bit 0 = parity_odd (`PF == 0`), so `bit 0 == 0` iff `PF == 1`, without touching `NZCV`.
+    fn compute_pf_bit_in_t3(&mut self) -> Result<(), ()> {
+        self.code.eor_shifted(false, SCR_T3, PF_REG, PF_REG, Shift::Lsr, 4)?;
+        self.code.eor_shifted(false, SCR_T3, SCR_T3, SCR_T3, Shift::Lsr, 2)?;
+        self.code.eor_shifted(false, SCR_T3, SCR_T3, SCR_T3, Shift::Lsr, 1)?;
+        Ok(())
+    }
+
+    /// Maps non-PF x86 condition `cc` to AArch64 `Cond`. Caller ensures `self.cf_inv == true` for `cc == 6 | 7`.
+    fn cond_a64(&self, cc: u8) -> Cond {
+        match cc & 15 {
+            0 => Cond::Vs,
+            1 => Cond::Vc,
+            2 => if self.cf_inv { Cond::Cc } else { Cond::Cs },
+            3 => if self.cf_inv { Cond::Cs } else { Cond::Cc },
+            4 => Cond::Eq,
+            5 => Cond::Ne,
+            6 => Cond::Ls,
+            7 => Cond::Hi,
+            8 => Cond::Mi,
+            9 => Cond::Pl,
+            12 => Cond::Lt,
+            13 => Cond::Ge,
+            14 => Cond::Le,
+            15 => Cond::Gt,
+            _ => Cond::Al,
+        }
+    }
+
+    /// Computes 0/1 into `dst` for x86 condition `cc` without modifying `NZCV` or `self.cf_inv`.
+    fn emit_cond_byte_no_nzcv(&mut self, cc: u8, dst: u8) -> Result<(), ()> {
+        let cc = cc & 15;
+        if cc == 10 || cc == 11 {
+            self.compute_pf_bit_in_t3()?;
+            if cc == 10 {
+                self.code.eor_imm(false, dst, SCR_T3, 1)?;
+                self.code.and_imm(false, dst, dst, 1)?;
+            } else {
+                self.code.and_imm(false, dst, SCR_T3, 1)?;
+            }
+            return Ok(());
+        }
+        if (cc == 6 || cc == 7) && !self.cf_inv {
+            if cc == 6 {
+                // CF == 1 || ZF == 1 when C == CF
+                self.code.cset(false, dst, Cond::Cs)?;
+                self.code.cset(false, SCR_T3, Cond::Eq)?;
+                self.code.orr_shifted(false, dst, dst, SCR_T3, Shift::Lsl, 0)?;
+            } else {
+                // CF == 0 && ZF == 0 when C == CF
+                self.code.cset(false, dst, Cond::Cc)?;
+                self.code.cset(false, SCR_T3, Cond::Ne)?;
+                self.code.and_shifted(false, dst, dst, SCR_T3, Shift::Lsl, 0)?;
+            }
+            return Ok(());
+        }
+        let cond = self.cond_a64(cc);
+        self.code.cset(false, dst, cond)?;
+        Ok(())
+    }
+
+    // ---- Main Instruction Dispatcher ----
+
+    /// Emits one instruction. Returns `Ok(true)` if the instruction unconditionally ends the block.
+    fn emit_insn(
+        &mut self,
+        i: &Insn,
+        guest_off: u32,
+        next_rip: u64,
+        fl: FlagInfo,
+    ) -> Result<bool, ()> {
+        let insn_nat_off = self.code.offset();
+        let insn_cf_inv = self.cf_inv;
+        let osz = i.osz();
+        let bsize = if i.op & 1 == 0 { 1 } else { osz };
+
+        match i.op {
+            // ALU: 00..3F (op & 7 in 0..=5)
+            0x00..=0x3f => {
+                let alu = AluOp::from_bits(i.op as u8 >> 3);
+                match i.op & 7 {
+                    0 | 1 => {
+                        if i.mem() {
+                            self.emit_alu_mem_dst(alu, i, bsize, true, None, guest_off, insn_nat_off, insn_cf_inv, next_rip, fl)?;
+                        } else {
+                            let rhs = self.reg_or_tmp(SCR_T3, i.reg, bsize, i.rex, bsize < 4)?;
+                            let lhs = self.reg_or_tmp(SCR_T1, i.rm, bsize, i.rex, bsize < 4)?;
+                            self.emit_alu_compute(alu, bsize, lhs, rhs, SCR_T2, fl)?;
+                            if alu.writes_dst() {
+                                self.write_reg(i.rm, bsize, i.rex, SCR_T2)?;
+                            }
+                        }
+                    }
+                    2 | 3 => {
+                        if i.mem() {
+                            let ea = self.prepare_ea(i, bsize, next_rip, true, true)?;
+                            self.emit_load_ea(
+                                ea,
+                                SCR_T1,
+                                bsize,
+                                guest_off,
+                                insn_nat_off,
+                                insn_cf_inv,
+                                kind::LOAD,
+                                crate::code_object::INTENT_READ,
+                                RMW_NONE,
+                                Self::mem_segment(i),
+                                NONE32,
+                            )?;
+                            if bsize == 1 {
+                                self.code.uxtb(false, SCR_T1, SCR_T1)?;
+                            } else if bsize == 2 {
+                                self.code.uxth(false, SCR_T1, SCR_T1)?;
+                            }
+                            let lhs = self.reg_or_tmp(SCR_T3, i.reg, bsize, i.rex, bsize < 4)?;
+                            self.emit_alu_compute(alu, bsize, lhs, SCR_T1, SCR_T2, fl)?;
+                            if alu.writes_dst() {
+                                self.write_reg(i.reg, bsize, i.rex, SCR_T2)?;
+                            }
+                        } else {
+                            let rhs = self.reg_or_tmp(SCR_T1, i.rm, bsize, i.rex, bsize < 4)?;
+                            let lhs = self.reg_or_tmp(SCR_T3, i.reg, bsize, i.rex, bsize < 4)?;
+                            self.emit_alu_compute(alu, bsize, lhs, rhs, SCR_T2, fl)?;
+                            if alu.writes_dst() {
+                                self.write_reg(i.reg, bsize, i.rex, SCR_T2)?;
+                            }
+                        }
+                    }
+                    _ => {
+                        let imm = i.imm & size_mask(bsize);
+                        self.code.load_u64(SCR_T1, imm)?;
+                        let lhs = self.reg_or_tmp(SCR_T3, 0, bsize, 1, bsize < 4)?;
+                        self.emit_alu_compute(alu, bsize, lhs, SCR_T1, SCR_T2, fl)?;
+                        if alu.writes_dst() {
+                            self.write_reg(0, bsize, 1, SCR_T2)?;
+                        }
+                    }
+                }
+            }
+
+            // Group 1: 80 / 81 / 83 (ALU r/m, imm)
+            0x80 | 0x81 | 0x83 => {
+                let size = if i.op == 0x80 { 1 } else { osz };
+                let alu = AluOp::from_bits(i.group());
+                let imm = i.imm & size_mask(size);
+                if i.mem() {
+                    self.emit_alu_mem_dst(alu, i, size, false, Some(imm), guest_off, insn_nat_off, insn_cf_inv, next_rip, fl)?;
+                } else {
+                    self.code.load_u64(SCR_T3, imm)?;
+                    let lhs = self.reg_or_tmp(SCR_T1, i.rm, size, i.rex, size < 4)?;
+                    self.emit_alu_compute(alu, size, lhs, SCR_T3, SCR_T2, fl)?;
+                    if alu.writes_dst() {
+                        self.write_reg(i.rm, size, i.rex, SCR_T2)?;
+                    }
+                }
+            }
+
+            // TEST r/m, r (84 / 85) and TEST AL/rAX, imm (A8 / A9)
+            0x84 | 0x85 => {
+                if i.mem() {
+                    let ea = self.prepare_ea(i, bsize, next_rip, true, true)?;
+                    self.emit_load_ea(
+                        ea,
+                        SCR_T1,
+                        bsize,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::LOAD,
+                        crate::code_object::INTENT_READ,
+                        RMW_NONE,
+                        Self::mem_segment(i),
+                        NONE32,
+                    )?;
+                    let rhs = self.reg_or_tmp(SCR_T3, i.reg, bsize, i.rex, bsize < 4)?;
+                    self.emit_alu_compute(AluOp::And, bsize, SCR_T1, rhs, SCR_T2, fl)?;
+                } else {
+                    let lhs = self.reg_or_tmp(SCR_T1, i.rm, bsize, i.rex, bsize < 4)?;
+                    let rhs = self.reg_or_tmp(SCR_T3, i.reg, bsize, i.rex, bsize < 4)?;
+                    self.emit_alu_compute(AluOp::And, bsize, lhs, rhs, SCR_T2, fl)?;
+                }
+            }
+            0xa8 | 0xa9 => {
+                let imm = i.imm & size_mask(bsize);
+                self.code.load_u64(SCR_T3, imm)?;
+                let lhs = self.reg_or_tmp(SCR_T1, 0, bsize, 1, bsize < 4)?;
+                self.emit_alu_compute(AluOp::And, bsize, lhs, SCR_T3, SCR_T2, fl)?;
+            }
+
+            // PUSH r (50..57)
+            0x50..=0x57 => {
+                let size = if i.opsize && !i.w() { 2 } else { 8 };
+                let r = i.opreg();
+                let val_reg = self.reg_or_tmp(SCR_T2, r, size, i.rex, false)?;
+                self.code.sub_imm(true, SCR_ADDR, gpr(4), u16::from(size), false)?;
+                let ea = EaMode::DirectImm {
+                    base: SCR_ADDR,
+                    imm: 0,
+                };
+                self.emit_store_ea(
+                    ea,
+                    val_reg,
+                    size,
+                    guest_off,
+                    insn_nat_off,
+                    insn_cf_inv,
+                    kind::PUSH,
+                    RMW_NONE,
+                    SEG_SS,
+                    NONE32,
+                )?;
+                self.code.mov_reg(true, gpr(4), SCR_ADDR)?;
+            }
+
+            // POP r (58..5F)
+            0x58..=0x5f => {
+                let size = if i.opsize && !i.w() { 2 } else { 8 };
+                let r = i.opreg();
+                let ea = EaMode::DirectImm {
+                    base: gpr(4),
+                    imm: 0,
+                };
+                self.emit_load_ea(
+                    ea,
+                    SCR_T1,
+                    size,
+                    guest_off,
+                    insn_nat_off,
+                    insn_cf_inv,
+                    kind::POP,
+                    crate::code_object::INTENT_READ,
+                    RMW_NONE,
+                    SEG_SS,
+                    NONE32,
+                )?;
+                if r != 4 {
+                    self.code.add_imm(true, gpr(4), gpr(4), u16::from(size), false)?;
+                }
+                self.write_reg(r, size, i.rex, SCR_T1)?;
+            }
+
+            // PUSH imm (68 / 6A)
+            0x68 | 0x6a => {
+                let size = if i.opsize && !i.w() { 2 } else { 8 };
+                let val = i.imm & size_mask(size);
+                let val_reg = if val == 0 {
+                    XZR
+                } else {
+                    self.code.load_u64(SCR_T2, val)?;
+                    SCR_T2
+                };
+                self.code.sub_imm(true, SCR_ADDR, gpr(4), u16::from(size), false)?;
+                let ea = EaMode::DirectImm {
+                    base: SCR_ADDR,
+                    imm: 0,
+                };
+                self.emit_store_ea(
+                    ea,
+                    val_reg,
+                    size,
+                    guest_off,
+                    insn_nat_off,
+                    insn_cf_inv,
+                    kind::PUSH,
+                    RMW_NONE,
+                    SEG_SS,
+                    NONE32,
+                )?;
+                self.code.mov_reg(true, gpr(4), SCR_ADDR)?;
+            }
+
+            // POP r/m (8F /0)
+            0x8f => {
+                let size = if i.opsize && !i.w() { 2 } else { 8 };
+                let stack_ea = EaMode::DirectImm {
+                    base: gpr(4),
+                    imm: 0,
+                };
+                self.emit_load_ea(
+                    stack_ea,
+                    SCR_T2,
+                    size,
+                    guest_off,
+                    insn_nat_off,
+                    insn_cf_inv,
+                    kind::POP,
+                    crate::code_object::INTENT_READ,
+                    RMW_NONE,
+                    SEG_SS,
+                    NONE32,
+                )?;
+                if i.mem() {
+                    let extra = if i.base == 4 { u64::from(size) } else { 0 };
+                    let dst_base = self.compute_ea(i, next_rip, extra, true)?;
+                    let dst_ea = EaMode::DirectImm {
+                        base: dst_base,
+                        imm: 0,
+                    };
+                    self.emit_store_ea(
+                        dst_ea,
+                        SCR_T2,
+                        size,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::STORE,
+                        RMW_NONE,
+                        Self::mem_segment(i),
+                        NONE32,
+                    )?;
+                    self.code.add_imm(true, gpr(4), gpr(4), u16::from(size), false)?;
+                } else {
+                    if i.rm != 4 {
+                        self.code.add_imm(true, gpr(4), gpr(4), u16::from(size), false)?;
+                    }
+                    self.write_reg(i.rm, size, i.rex, SCR_T2)?;
+                }
+            }
+
+            // MOVSXD / MOV (0x63)
+            0x63 => {
+                let (src_sz, dst_sz, signed) = if i.w() { (4, 8, true) } else { (osz, osz, false) };
+                let src = if i.mem() {
+                    let ea = self.prepare_ea(i, src_sz, next_rip, true, true)?;
+                    let comp = Self::completion_load(i.len, i.reg, false, dst_sz, src_sz, signed);
+                    self.emit_load_ea(
+                        ea,
+                        SCR_T1,
+                        src_sz,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::LOAD,
+                        crate::code_object::INTENT_READ,
+                        RMW_NONE,
+                        Self::mem_segment(i),
+                        comp,
+                    )?;
+                    SCR_T1
+                } else {
+                    gpr(i.rm)
+                };
+                if signed {
+                    self.code.sxtw(gpr(i.reg), src)?;
+                } else {
+                    self.write_reg(i.reg, dst_sz, i.rex, src)?;
+                }
+            }
+
+            // IMUL 2-op (0F AF) and 3-op (69 / 6B)
+            0x69 | 0x6b | 0x1af => {
+                let lhs = if i.op == 0x1af {
+                    self.reg_or_tmp(SCR_T1, i.reg, osz, i.rex, false)?
+                } else if i.mem() {
+                    let ea = self.prepare_ea(i, osz, next_rip, true, true)?;
+                    self.emit_load_ea(
+                        ea,
+                        SCR_T1,
+                        osz,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::LOAD,
+                        crate::code_object::INTENT_READ,
+                        RMW_NONE,
+                        Self::mem_segment(i),
+                        NONE32,
+                    )?;
+                    SCR_T1
+                } else {
+                    self.reg_or_tmp(SCR_T1, i.rm, osz, i.rex, false)?
+                };
+                let rhs = if i.op == 0x1af {
+                    if i.mem() {
+                        let ea = self.prepare_ea(i, osz, next_rip, true, true)?;
+                        self.emit_load_ea(
+                            ea,
+                            SCR_T3,
+                            osz,
+                            guest_off,
+                            insn_nat_off,
+                            insn_cf_inv,
+                            kind::LOAD,
+                            crate::code_object::INTENT_READ,
+                            RMW_NONE,
+                            Self::mem_segment(i),
+                            NONE32,
+                        )?;
+                        SCR_T3
+                    } else {
+                        self.reg_or_tmp(SCR_T3, i.rm, osz, i.rex, false)?
+                    }
+                } else {
+                    self.code.load_u64(SCR_T3, i.imm)?;
+                    SCR_T3
+                };
+                self.emit_imul_2op(osz, lhs, rhs, i.reg, i.rex, fl)?;
+            }
+
+            // Jcc rel8 (70..7F) and rel32 (0F 80..8F)
+            0x70..=0x7f | 0x180..=0x18f => {
+                let cc = (i.op & 15) as u8;
+                let target = next_rip.wrapping_add(i.imm);
+                if canonical(target) {
+                    if cc == 10 || cc == 11 {
+                        self.compute_pf_bit_in_t3()?;
+                        let br = if cc == 10 {
+                            self.code.tbz(SCR_T3, 0, 0)?
+                        } else {
+                            self.code.tbnz(SCR_T3, 0, 0)?
+                        };
+                        self.push_exit_stub(br, target, !self.cf_inv)?;
+                    } else {
+                        if cc == 6 || cc == 7 {
+                            self.ensure_cf_inverted(true)?;
+                        }
+                        let cond = self.cond_a64(cc);
+                        let br = self.code.b_cond(cond, 0)?;
+                        self.push_exit_stub(br, target, !self.cf_inv)?;
+                    }
+                } else {
+                    if cc == 6 || cc == 7 {
+                        self.ensure_cf_inverted(true)?;
+                    }
+                    let inv_br = if cc == 10 || cc == 11 {
+                        self.compute_pf_bit_in_t3()?;
+                        if cc == 10 {
+                            self.code.tbnz(SCR_T3, 0, 0)?
+                        } else {
+                            self.code.tbz(SCR_T3, 0, 0)?
+                        }
+                    } else {
+                        let inv_cond = self.cond_a64(cc).invert();
+                        self.code.b_cond(inv_cond, 0)?
+                    };
+                    self.code.load_u64(SCR_T1, target)?;
+                    let gbr = self.code.b(0)?;
+                    self.push_cold(ColdStub {
+                        kind: ColdStubKind::Guard,
+                        branch_off: gbr,
+                        site: self.guard_site(guest_off, insn_nat_off, self.cf_inv, SCR_T1),
+                    })?;
+                    let skip = self.code.offset();
+                    self.code.patch_branch(inv_br, skip)?;
+                }
+            }
+
+            // XCHG r/m, r (86 / 87)
+            0x86 | 0x87 => {
+                if i.mem() {
+                    let ea = self.prepare_ea(i, bsize, next_rip, false, false)?;
+                    let base = match ea {
+                        EaMode::DirectImm { base, .. } => base,
+                        EaMode::DirectIndex { .. } => unreachable!(),
+                    };
+                    self.read_reg(SCR_T1, i.reg, bsize, i.rex, bsize < 4)?;
+                    let nat_off = self.code.swpal(bsize, SCR_T1, SCR_T2, base)?;
+                    self.push_site(Site {
+                        native_offset: nat_off,
+                        guest_offset: guest_off,
+                        guest_offset2: NONE32,
+                        insn_native_offset: insn_nat_off,
+                        imm: 0,
+                        kind: kind::SWAP,
+                        width: bsize,
+                        intent: crate::code_object::INTENT_WRITE,
+                        rmw: RMW_NONE,
+                        segment: Self::mem_segment(i),
+                        base_reg: base,
+                        index_reg: NO_REG,
+                        extend: EXT_NONE,
+                        shift: 0,
+                        writeback: WB_NONE,
+                        writeback_delta: 0,
+                        data_reg: [SCR_T2, SCR_T1],
+                        data_class: CLASS_GPR,
+                        nzcv: 0,
+                        cf_inverted: insn_cf_inv as u8,
+                        flags_written_before: 0,
+                        ordering: ORD_PLAIN,
+                        completed_effects: EFFECTS_NONE,
+                        located: 1,
+                    })?;
+                    self.write_reg(i.reg, bsize, i.rex, SCR_T2)?;
+                } else {
+                    self.read_reg(SCR_T1, i.reg, bsize, i.rex, false)?;
+                    self.read_reg(SCR_T2, i.rm, bsize, i.rex, false)?;
+                    self.write_reg(i.reg, bsize, i.rex, SCR_T2)?;
+                    self.write_reg(i.rm, bsize, i.rex, SCR_T1)?;
+                }
+            }
+
+            // MOV r/m, r (88 / 89)
+            0x88 | 0x89 => {
+                if i.mem() {
+                    let allow_off = bsize == 1;
+                    let ea = self.prepare_ea(i, bsize, next_rip, allow_off, bsize == 1)?;
+                    let val_reg = self.reg_or_tmp(SCR_T2, i.reg, bsize, i.rex, false)?;
+                    let comp = Self::completion_store(i.len, bsize);
+                    self.emit_store_ea(
+                        ea,
+                        val_reg,
+                        bsize,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::STORE,
+                        RMW_NONE,
+                        Self::mem_segment(i),
+                        comp,
+                    )?;
+                } else {
+                    let src = self.reg_or_tmp(SCR_T1, i.reg, bsize, i.rex, false)?;
+                    self.write_reg(i.rm, bsize, i.rex, src)?;
+                }
+            }
+
+            // MOV r, r/m (8A / 8B)
+            0x8a | 0x8b => {
+                if i.mem() {
+                    let ea = self.prepare_ea(i, bsize, next_rip, true, true)?;
+                    let comp = Self::completion_load(
+                        i.len,
+                        if is_high8(bsize, i.rex, i.reg) { i.reg - 4 } else { i.reg },
+                        is_high8(bsize, i.rex, i.reg),
+                        bsize,
+                        bsize,
+                        false,
+                    );
+                    let direct_dst = !is_high8(bsize, i.rex, i.reg) && bsize >= 4;
+                    let rt = if direct_dst { gpr(i.reg) } else { SCR_T1 };
+                    self.emit_load_ea(
+                        ea,
+                        rt,
+                        bsize,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::LOAD,
+                        crate::code_object::INTENT_READ,
+                        RMW_NONE,
+                        Self::mem_segment(i),
+                        comp,
+                    )?;
+                    if !direct_dst {
+                        self.write_reg(i.reg, bsize, i.rex, SCR_T1)?;
+                    }
+                } else {
+                    let src = self.reg_or_tmp(SCR_T1, i.rm, bsize, i.rex, false)?;
+                    self.write_reg(i.reg, bsize, i.rex, src)?;
+                }
+            }
+
+            // LEA r, m (8D)
+            0x8d => {
+                let ea_reg = self.compute_ea(i, next_rip, 0, false)?;
+                self.write_reg(i.reg, osz, i.rex, ea_reg)?;
+            }
+
+            // NOP / XCHG rAX, r (90..97)
+            0x90..=0x97 => {
+                let r = i.opreg();
+                if r != 0 {
+                    self.read_reg(SCR_T1, 0, osz, 1, false)?;
+                    self.read_reg(SCR_T2, r, osz, i.rex, false)?;
+                    self.write_reg(0, osz, 1, SCR_T2)?;
+                    self.write_reg(r, osz, i.rex, SCR_T1)?;
+                }
+            }
+
+            // CBW / CWDE / CDQE (98)
+            0x98 => {
+                match osz {
+                    2 => {
+                        self.code.sxtb(false, SCR_T1, gpr(0))?;
+                        self.code.bfi(true, gpr(0), SCR_T1, 0, 16)?;
+                    }
+                    4 => {
+                        self.code.sxth(false, gpr(0), gpr(0))?;
+                    }
+                    _ => {
+                        self.code.sxtw(gpr(0), gpr(0))?;
+                    }
+                }
+            }
+
+            // CWD / CDQ / CQO (99)
+            0x99 => {
+                match osz {
+                    2 => {
+                        self.code.lsl_imm(false, SCR_T1, gpr(0), 16)?;
+                        self.code.asr_imm(false, SCR_T1, SCR_T1, 31)?;
+                        self.code.bfi(true, gpr(2), SCR_T1, 0, 16)?;
+                    }
+                    4 => {
+                        self.code.asr_imm(false, gpr(2), gpr(0), 31)?;
+                    }
+                    _ => {
+                        self.code.asr_imm(true, gpr(2), gpr(0), 63)?;
+                    }
+                }
+            }
+
+            // MOV moffs (A0..A3)
+            0xa0..=0xa3 => {
+                let seg = if matches!(i.seg, Seg::Ss) { SEG_SS } else { SEG_DS };
+                self.code.load_u64(SCR_ADDR, i.imm)?;
+                if matches!(i.seg, Seg::Fs | Seg::Gs) {
+                    let off = if i.seg == Seg::Fs {
+                        frame::FS_BASE
+                    } else {
+                        frame::GS_BASE
+                    };
+                    self.code.ldr_uimm(8, SCR_T3, STATE_REG, off)?;
+                    self.code
+                        .add_shifted(true, SCR_ADDR, SCR_ADDR, SCR_T3, Shift::Lsl, 0)?;
+                }
+                let ea = EaMode::DirectImm {
+                    base: SCR_ADDR,
+                    imm: 0,
+                };
+                if i.op < 0xa2 {
+                    let comp = Self::completion_load(i.len, 0, false, bsize, bsize, false);
+                    let direct_dst = bsize >= 4;
+                    let rt = if direct_dst { gpr(0) } else { SCR_T1 };
+                    self.emit_load_ea(
+                        ea,
+                        rt,
+                        bsize,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::LOAD,
+                        crate::code_object::INTENT_READ,
+                        RMW_NONE,
+                        seg,
+                        comp,
+                    )?;
+                    if !direct_dst {
+                        self.write_reg(0, bsize, 1, SCR_T1)?;
+                    }
+                } else {
+                    let comp = Self::completion_store(i.len, bsize);
+                    self.emit_store_ea(
+                        ea,
+                        gpr(0),
+                        bsize,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::STORE,
+                        RMW_NONE,
+                        seg,
+                        comp,
+                    )?;
+                }
+            }
+
+            // MOV r8, imm8 (B0..B7) / MOV r, imm (B8..BF)
+            0xb0..=0xb7 => {
+                let r = i.opreg();
+                self.code.load_u32(SCR_T1, (i.imm & 0xff) as u32)?;
+                self.write_reg(r, 1, i.rex, SCR_T1)?;
+            }
+            0xb8..=0xbf => {
+                let r = i.opreg();
+                let val = i.imm & size_mask(osz);
+                if osz == 8 {
+                    self.code.load_u64(gpr(r), val)?;
+                } else if osz == 4 {
+                    self.code.load_u32(gpr(r), val as u32)?;
+                } else {
+                    self.code.load_u32(SCR_T1, val as u32)?;
+                    self.write_reg(r, 2, i.rex, SCR_T1)?;
+                }
+            }
+
+            // MOV r/m, imm (C6 / C7 /0)
+            0xc6 | 0xc7 => {
+                let val = i.imm & size_mask(bsize);
+                if i.mem() {
+                    let allow_off = bsize == 1;
+                    let ea = self.prepare_ea(i, bsize, next_rip, allow_off, bsize == 1)?;
+                    let rt = if val == 0 {
+                        XZR
+                    } else {
+                        self.code.load_u64(SCR_T2, val)?;
+                        SCR_T2
+                    };
+                    let comp = Self::completion_store(i.len, bsize);
+                    self.emit_store_ea(
+                        ea,
+                        rt,
+                        bsize,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::STORE,
+                        RMW_NONE,
+                        Self::mem_segment(i),
+                        comp,
+                    )?;
+                } else {
+                    if bsize >= 4 {
+                        self.code.load_u64(gpr(i.rm), val)?;
+                    } else {
+                        self.code.load_u32(SCR_T1, val as u32)?;
+                        self.write_reg(i.rm, bsize, i.rex, SCR_T1)?;
+                    }
+                }
+            }
+
+            // Shifts and rotates (C0, C1, D0..D3)
+            0xc0 | 0xc1 | 0xd0..=0xd3 => {
+                self.emit_shift_rotate(i, bsize, guest_off, insn_nat_off, insn_cf_inv, next_rip, fl)?;
+            }
+
+            // RET (C2 / C3)
+            0xc2 | 0xc3 => {
+                let ea = EaMode::DirectImm {
+                    base: gpr(4),
+                    imm: 0,
+                };
+                self.emit_load_ea(
+                    ea,
+                    SCR_T1,
+                    8,
+                    guest_off,
+                    insn_nat_off,
+                    insn_cf_inv,
+                    kind::LOAD,
+                    crate::code_object::INTENT_READ,
+                    RMW_NONE,
+                    SEG_SS,
+                    NONE32,
+                )?;
+                self.emit_canonical_guard(SCR_T1, guest_off, insn_nat_off, insn_cf_inv)?;
+                let release = 8u64 + if i.op == 0xc2 { i.imm & 0xffff } else { 0 };
+                if release <= 4095 {
+                    self.code.add_imm(true, gpr(4), gpr(4), release as u16, false)?;
+                } else {
+                    self.code.load_u64(SCR_T3, release)?;
+                    self.code.add_shifted(true, gpr(4), gpr(4), SCR_T3, Shift::Lsl, 0)?;
+                }
+                self.ensure_cf_inverted(true)?;
+                self.code.mov_reg(true, 0, SCR_T1)?;
+                self.dispatch_exit = self.code.b(0)?;
+                return Ok(true);
+            }
+
+            // LEAVE (C9)
+            0xc9 => {
+                let ea = EaMode::DirectImm {
+                    base: gpr(5),
+                    imm: 0,
+                };
+                self.emit_load_ea(
+                    ea,
+                    SCR_T1,
+                    8,
+                    guest_off,
+                    insn_nat_off,
+                    insn_cf_inv,
+                    kind::LOAD,
+                    crate::code_object::INTENT_READ,
+                    RMW_NONE,
+                    SEG_SS,
+                    NONE32,
+                )?;
+                self.code.add_imm(true, gpr(4), gpr(5), 8, false)?;
+                self.code.mov_reg(true, gpr(5), SCR_T1)?;
+            }
+
+            // CALL rel32 (E8)
+            0xe8 => {
+                let target = next_rip.wrapping_add(i.imm);
+                if canonical(target) {
+                    self.code.load_u64(SCR_T2, next_rip)?;
+                    self.code.sub_imm(true, SCR_ADDR, gpr(4), 8, false)?;
+                    let ea = EaMode::DirectImm {
+                        base: SCR_ADDR,
+                        imm: 0,
+                    };
+                    self.emit_store_ea(
+                        ea,
+                        SCR_T2,
+                        8,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::PUSH,
+                        RMW_NONE,
+                        SEG_SS,
+                        NONE32,
+                    )?;
+                    self.code.mov_reg(true, gpr(4), SCR_ADDR)?;
+                    self.ensure_cf_inverted(true)?;
+                    self.emit_link_point(target)?;
+                } else {
+                    self.code.load_u64(SCR_T1, target)?;
+                    let br = self.code.b(0)?;
+                    self.push_cold(ColdStub {
+                        kind: ColdStubKind::Guard,
+                        branch_off: br,
+                        site: self.guard_site(guest_off, insn_nat_off, insn_cf_inv, SCR_T1),
+                    })?;
+                }
+                return Ok(true);
+            }
+
+            // JMP rel32 / rel8 (E9 / EB)
+            0xe9 | 0xeb => {
+                let target = next_rip.wrapping_add(i.imm);
+                if canonical(target) {
+                    self.ensure_cf_inverted(true)?;
+                    self.emit_link_point(target)?;
+                } else {
+                    self.code.load_u64(SCR_T1, target)?;
+                    let br = self.code.b(0)?;
+                    self.push_cold(ColdStub {
+                        kind: ColdStubKind::Guard,
+                        branch_off: br,
+                        site: self.guard_site(guest_off, insn_nat_off, insn_cf_inv, SCR_T1),
+                    })?;
+                }
+                return Ok(true);
+            }
+
+            // CMC (F5), CLC (F8), STC (F9)
+            0xf5 => {
+                self.cf_inv = !self.cf_inv;
+            }
+            0xf8 => {
+                if fl.need_cf() {
+                    self.code.rmif(XZR, 63, 2)?;
+                    self.cf_inv = false;
+                }
+            }
+            0xf9 => {
+                if fl.need_cf() {
+                    self.code.rmif(XZR, 63, 2)?;
+                    self.cf_inv = true;
+                }
+            }
+
+            // CLD (FC), STD (FD)
+            0xfc | 0xfd => {
+                self.code.movz(false, SCR_ADDR, if i.op == 0xfd { 0xff } else { 1 }, 0)?;
+                self.code.str_uimm(1, SCR_ADDR, STATE_REG, frame::DF)?;
+            }
+
+            // Group 3: F6 / F7 (/0 TEST, /2 NOT, /3 NEG, /4 MUL, /5 IMUL)
+            0xf6 | 0xf7 => {
+                self.emit_group3(i, bsize, guest_off, insn_nat_off, insn_cf_inv, next_rip, fl)?;
+            }
+
+            // Group 4/5: FE / FF
+            0xfe | 0xff => {
+                return self.emit_fe_ff(i, bsize, guest_off, insn_nat_off, insn_cf_inv, next_rip, fl);
+            }
+
+            // PREFETCH* / hint NOPs (0F 0D, 0F 18..1F)
+            0x10d | 0x118..=0x11f => {}
+
+            // CMOVcc (0F 40..4F)
+            0x140..=0x14f => {
+                let cc = (i.op & 15) as u8;
+                let src = if i.mem() {
+                    let ea = self.prepare_ea(i, osz, next_rip, true, true)?;
+                    self.emit_load_ea(
+                        ea,
+                        SCR_T1,
+                        osz,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::LOAD,
+                        crate::code_object::INTENT_READ,
+                        RMW_NONE,
+                        Self::mem_segment(i),
+                        NONE32,
+                    )?;
+                    SCR_T1
+                } else {
+                    self.reg_or_tmp(SCR_T1, i.rm, osz, i.rex, false)?
+                };
+                if cc == 10 || cc == 11 {
+                    self.compute_pf_bit_in_t3()?;
+                    let skip_br = if cc == 10 {
+                        self.code.tbnz(SCR_T3, 0, 0)?
+                    } else {
+                        self.code.tbz(SCR_T3, 0, 0)?
+                    };
+                    self.write_reg(i.reg, osz, i.rex, src)?;
+                    let after_br = if osz == 4 {
+                        Some(self.code.b(0)?)
+                    } else {
+                        None
+                    };
+                    let skip_target = self.code.offset();
+                    self.code.patch_branch(skip_br, skip_target)?;
+                    if let Some(br) = after_br {
+                        self.code.mov_reg(false, gpr(i.reg), gpr(i.reg))?;
+                        let done = self.code.offset();
+                        self.code.patch_branch(br, done)?;
+                    }
+                } else {
+                    if cc == 6 || cc == 7 {
+                        self.ensure_cf_inverted(true)?;
+                    }
+                    let cond = self.cond_a64(cc);
+                    let dst = gpr(i.reg);
+                    if osz == 8 {
+                        self.code.csel(true, dst, src, dst, cond)?;
+                    } else if osz == 4 {
+                        self.code.csel(false, dst, src, dst, cond)?;
+                    } else {
+                        self.code.csel(false, SCR_T2, src, dst, cond)?;
+                        self.code.bfi(true, dst, SCR_T2, 0, 16)?;
+                    }
+                }
+            }
+
+            // SETcc (0F 90..9F)
+            0x190..=0x19f => {
+                let cc = (i.op & 15) as u8;
+                if i.mem() {
+                    self.emit_cond_byte_no_nzcv(cc, SCR_T2)?;
+                    let ea = self.prepare_ea(i, 1, next_rip, true, true)?;
+                    self.emit_store_ea(
+                        ea,
+                        SCR_T2,
+                        1,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::STORE,
+                        RMW_NONE,
+                        Self::mem_segment(i),
+                        NONE32,
+                    )?;
+                } else {
+                    self.emit_cond_byte_no_nzcv(cc, SCR_T2)?;
+                    self.write_reg(i.rm, 1, i.rex, SCR_T2)?;
+                }
+            }
+
+            // BT / BTS / BTR / BTC (0F A3 / AB / B3 / BB / BA)
+            0x1a3 | 0x1ab | 0x1b3 | 0x1bb | 0x1ba => {
+                self.emit_bit_test(i, osz, guest_off, insn_nat_off, insn_cf_inv, next_rip, fl)?;
+            }
+
+            // CMPXCHG (0F B0 / B1)
+            0x1b0 | 0x1b1 => {
+                self.emit_cmpxchg(i, bsize, guest_off, insn_nat_off, insn_cf_inv, next_rip, fl)?;
+            }
+
+            // MOVZX / MOVSX (0F B6 / B7 / BE / BF)
+            0x1b6 | 0x1b7 | 0x1be | 0x1bf => {
+                let ssize = if i.op & 1 == 0 { 1 } else { 2 };
+                let signed = i.op >= 0x1be;
+                let src = if i.mem() {
+                    let ea = self.prepare_ea(i, ssize, next_rip, true, true)?;
+                    let comp = Self::completion_load(i.len, i.reg, false, osz, ssize, signed);
+                    self.emit_load_ea(
+                        ea,
+                        SCR_T1,
+                        ssize,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::LOAD,
+                        crate::code_object::INTENT_READ,
+                        RMW_NONE,
+                        Self::mem_segment(i),
+                        comp,
+                    )?;
+                    SCR_T1
+                } else {
+                    self.reg_or_tmp(SCR_T1, i.rm, ssize, i.rex, !signed)?
+                };
+                if signed {
+                    let w64 = osz == 8;
+                    if ssize == 1 {
+                        self.code.sxtb(w64, SCR_T2, src)?;
+                    } else {
+                        self.code.sxth(w64, SCR_T2, src)?;
+                    }
+                    self.write_reg(i.reg, osz, i.rex, SCR_T2)?;
+                } else {
+                    if ssize == 1 {
+                        self.code.uxtb(false, SCR_T2, src)?;
+                    } else {
+                        self.code.uxth(false, SCR_T2, src)?;
+                    }
+                    self.write_reg(i.reg, osz, i.rex, SCR_T2)?;
+                }
+            }
+
+            // BSF / BSR / TZCNT / LZCNT (0F BC / BD)
+            0x1bc | 0x1bd => {
+                self.emit_bit_scan(i, osz, guest_off, insn_nat_off, insn_cf_inv, next_rip, fl)?;
+            }
+
+            // XADD (0F C0 / C1)
+            0x1c0 | 0x1c1 => {
+                self.emit_xadd(i, bsize, guest_off, insn_nat_off, insn_cf_inv, next_rip, fl)?;
+            }
+
+            // BSWAP r32 / r64 (0F C8..CF)
+            0x1c8..=0x1cf => {
+                let r = i.opreg();
+                self.code.rev(osz == 8, gpr(r), gpr(r))?;
+            }
+
+            _ => return Err(()),
+        }
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_alu_mem_dst(
+        &mut self,
+        alu: AluOp,
+        i: &Insn,
+        size: u8,
+        rhs_is_reg: bool,
+        imm_opt: Option<u64>,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
+        next_rip: u64,
+        fl: FlagInfo,
+    ) -> Result<(), ()> {
+        let seg = Self::mem_segment(i);
+        if i.lock {
+            // LOCK {ADD, OR, AND, SUB, XOR} [mem], src
+            let ea = self.prepare_ea(i, size, next_rip, false, false)?;
+            let base = match ea {
+                EaMode::DirectImm { base, .. } => base,
+                EaMode::DirectIndex { .. } => unreachable!(),
+            };
+            if rhs_is_reg {
+                self.read_reg(SCR_T3, i.reg, size, i.rex, size < 4)?;
+            } else {
+                self.code.load_u64(SCR_T3, imm_opt.unwrap())?;
+            }
+            let (aop, rs_reg) = match alu {
+                AluOp::Add => (AtomicOp::Add, SCR_T3),
+                AluOp::Sub => {
+                    self.code.neg(wide(size), SCR_T1, SCR_T3)?;
+                    (AtomicOp::Add, SCR_T1)
+                }
+                AluOp::And => {
+                    self.code.mvn_reg(wide(size), SCR_T1, SCR_T3)?;
+                    (AtomicOp::Clr, SCR_T1)
+                }
+                AluOp::Or => (AtomicOp::Set, SCR_T3),
+                AluOp::Xor => (AtomicOp::Eor, SCR_T3),
+                _ => return Err(()),
+            };
+            let nat_off = self.code.ld_atomic_al(aop, size, rs_reg, SCR_T2, base)?;
+            self.push_site(Site {
+                native_offset: nat_off,
+                guest_offset: guest_off,
+                guest_offset2: NONE32,
+                insn_native_offset: insn_nat_off,
+                imm: 0,
+                kind: kind::ATOMIC,
+                width: size,
+                intent: crate::code_object::INTENT_WRITE,
+                rmw: RMW_NONE,
+                segment: seg,
+                base_reg: base,
+                index_reg: NO_REG,
+                extend: EXT_NONE,
+                shift: 0,
+                writeback: WB_NONE,
+                writeback_delta: 0,
+                data_reg: [SCR_T2, rs_reg],
+                data_class: CLASS_GPR,
+                nzcv: 0,
+                cf_inverted: insn_cf_inv as u8,
+                flags_written_before: 0,
+                ordering: ORD_PLAIN,
+                completed_effects: EFFECTS_NONE,
+                located: 1,
+            })?;
+            // Commit flags from `old` (`SCR_T2`) and `rhs` (`SCR_T3`).
+            if fl.live_out != 0 {
+                self.emit_alu_compute(alu, size, SCR_T2, SCR_T3, SCR_T1, fl)?;
+            }
+            return Ok(());
+        }
+
+        // Unlocked RMW or CMP [mem], rhs
+        let allow_off = size == 1 || !alu.writes_dst();
+        let ea = self.prepare_ea(i, size, next_rip, allow_off, !alu.writes_dst() || size == 1)?;
+        let intent = if alu.writes_dst() {
+            crate::code_object::INTENT_WRITE
+        } else {
+            crate::code_object::INTENT_READ
+        };
+        let rmw_load = if alu.writes_dst() { RMW_LOAD } else { RMW_NONE };
+        self.emit_load_ea(
+            ea,
+            SCR_T1,
+            size,
+            guest_off,
+            insn_nat_off,
+            insn_cf_inv,
+            kind::LOAD,
+            intent,
+            rmw_load,
+            seg,
+            NONE32,
+        )?;
+        if size == 1 {
+            self.code.uxtb(false, SCR_T1, SCR_T1)?;
+        } else if size == 2 {
+            self.code.uxth(false, SCR_T1, SCR_T1)?;
+        }
+        let rhs = if rhs_is_reg {
+            self.reg_or_tmp(SCR_T3, i.reg, size, i.rex, size < 4)?
+        } else {
+            self.code.load_u64(SCR_T3, imm_opt.unwrap())?;
+            SCR_T3
+        };
+        if alu.writes_dst() {
+            self.emit_alu_value_only(alu, size, SCR_T1, rhs, SCR_T2)?;
+            self.emit_store_ea(
+                ea,
+                SCR_T2,
+                size,
+                guest_off,
+                insn_nat_off,
+                insn_cf_inv,
+                kind::STORE,
+                RMW_STORE,
+                seg,
+                NONE32,
+            )?;
+            if fl.live_out != 0 {
+                self.emit_alu_compute(alu, size, SCR_T1, rhs, SCR_T2, fl)?;
+            }
+        } else {
+            self.emit_alu_compute(alu, size, SCR_T1, rhs, SCR_T2, fl)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_group3(
+        &mut self,
+        i: &Insn,
+        size: u8,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
+        next_rip: u64,
+        fl: FlagInfo,
+    ) -> Result<(), ()> {
+        let seg = Self::mem_segment(i);
+        match i.group() {
+            0 => {
+                // TEST r/m, imm
+                let imm = i.imm & size_mask(size);
+                self.code.load_u64(SCR_T3, imm)?;
+                let lhs = if i.mem() {
+                    let ea = self.prepare_ea(i, size, next_rip, true, true)?;
+                    self.emit_load_ea(
+                        ea,
+                        SCR_T1,
+                        size,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::LOAD,
+                        crate::code_object::INTENT_READ,
+                        RMW_NONE,
+                        seg,
+                        NONE32,
+                    )?;
+                    SCR_T1
+                } else {
+                    self.reg_or_tmp(SCR_T1, i.rm, size, i.rex, size < 4)?
+                };
+                self.emit_alu_compute(AluOp::And, size, lhs, SCR_T3, SCR_T2, fl)?;
+            }
+            2 => {
+                // NOT r/m (no flags)
+                if i.mem() && i.lock {
+                    let ea = self.prepare_ea(i, size, next_rip, false, false)?;
+                    let base = match ea {
+                        EaMode::DirectImm { base, .. } => base,
+                        EaMode::DirectIndex { .. } => unreachable!(),
+                    };
+                    self.code.movn(wide(size), SCR_T1, 0, 0)?;
+                    let nat_off = self.code.ld_atomic_al(AtomicOp::Eor, size, SCR_T1, SCR_T2, base)?;
+                    self.push_site(Site {
+                        native_offset: nat_off,
+                        guest_offset: guest_off,
+                        guest_offset2: NONE32,
+                        insn_native_offset: insn_nat_off,
+                        imm: 0,
+                        kind: kind::ATOMIC,
+                        width: size,
+                        intent: crate::code_object::INTENT_WRITE,
+                        rmw: RMW_NONE,
+                        segment: seg,
+                        base_reg: base,
+                        index_reg: NO_REG,
+                        extend: EXT_NONE,
+                        shift: 0,
+                        writeback: WB_NONE,
+                        writeback_delta: 0,
+                        data_reg: [SCR_T2, SCR_T1],
+                        data_class: CLASS_GPR,
+                        nzcv: 0,
+                        cf_inverted: insn_cf_inv as u8,
+                        flags_written_before: 0,
+                        ordering: ORD_PLAIN,
+                        completed_effects: EFFECTS_NONE,
+                        located: 1,
+                    })?;
+                } else if i.mem() {
+                    let ea = self.prepare_ea(i, size, next_rip, size == 1, size == 1)?;
+                    self.emit_load_ea(
+                        ea,
+                        SCR_T1,
+                        size,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::LOAD,
+                        crate::code_object::INTENT_WRITE,
+                        RMW_LOAD,
+                        seg,
+                        NONE32,
+                    )?;
+                    self.code.mvn_reg(wide(size), SCR_T2, SCR_T1)?;
+                    self.emit_store_ea(
+                        ea,
+                        SCR_T2,
+                        size,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::STORE,
+                        RMW_STORE,
+                        seg,
+                        NONE32,
+                    )?;
+                } else {
+                    let src = self.reg_or_tmp(SCR_T1, i.rm, size, i.rex, false)?;
+                    self.code.mvn_reg(wide(size), SCR_T2, src)?;
+                    self.write_reg(i.rm, size, i.rex, SCR_T2)?;
+                }
+            }
+            3 => {
+                // NEG r/m
+                if i.mem() {
+                    let ea = self.prepare_ea(i, size, next_rip, size == 1, size == 1)?;
+                    self.emit_load_ea(
+                        ea,
+                        SCR_T1,
+                        size,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::LOAD,
+                        crate::code_object::INTENT_WRITE,
+                        RMW_LOAD,
+                        seg,
+                        NONE32,
+                    )?;
+                    if size == 1 {
+                        self.code.uxtb(false, SCR_T1, SCR_T1)?;
+                    } else if size == 2 {
+                        self.code.uxth(false, SCR_T1, SCR_T1)?;
+                    }
+                    self.code.neg(wide(size), SCR_T2, SCR_T1)?;
+                    self.emit_store_ea(
+                        ea,
+                        SCR_T2,
+                        size,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::STORE,
+                        RMW_STORE,
+                        seg,
+                        NONE32,
+                    )?;
+                    if fl.live_out != 0 {
+                        self.emit_neg_flags(size, SCR_T1, SCR_T2, fl)?;
+                    }
+                } else {
+                    let src = self.reg_or_tmp(SCR_T1, i.rm, size, i.rex, size < 4)?;
+                    self.emit_neg_flags(size, src, SCR_T2, fl)?;
+                    self.write_reg(i.rm, size, i.rex, SCR_T2)?;
+                }
+            }
+            4 | 5 => {
+                // 1-op MUL / IMUL
+                let signed = i.group() == 5;
+                let src = if i.mem() {
+                    let ea = self.prepare_ea(i, size, next_rip, true, true)?;
+                    self.emit_load_ea(
+                        ea,
+                        SCR_T1,
+                        size,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::LOAD,
+                        crate::code_object::INTENT_READ,
+                        RMW_NONE,
+                        seg,
+                        NONE32,
+                    )?;
+                    SCR_T1
+                } else {
+                    self.reg_or_tmp(SCR_T1, i.rm, size, i.rex, false)?
+                };
+                self.emit_mul_1op(signed, size, src, fl)?;
+            }
+            _ => return Err(()),
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_fe_ff(
+        &mut self,
+        i: &Insn,
+        size: u8,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
+        next_rip: u64,
+        fl: FlagInfo,
+    ) -> Result<bool, ()> {
+        let seg = Self::mem_segment(i);
+        match i.group() {
+            0 | 1 => {
+                // INC / DEC
+                let is_dec = i.group() == 1;
+                if i.mem() && i.lock {
+                    let ea = self.prepare_ea(i, size, next_rip, false, false)?;
+                    let base = match ea {
+                        EaMode::DirectImm { base, .. } => base,
+                        EaMode::DirectIndex { .. } => unreachable!(),
+                    };
+                    if is_dec {
+                        self.code.movn(wide(size), SCR_T1, 0, 0)?;
+                    } else {
+                        self.code.movz(wide(size), SCR_T1, 1, 0)?;
+                    }
+                    let nat_off = self
+                        .code
+                        .ld_atomic_al(AtomicOp::Add, size, SCR_T1, SCR_T2, base)?;
+                    self.push_site(Site {
+                        native_offset: nat_off,
+                        guest_offset: guest_off,
+                        guest_offset2: NONE32,
+                        insn_native_offset: insn_nat_off,
+                        imm: 0,
+                        kind: kind::ATOMIC,
+                        width: size,
+                        intent: crate::code_object::INTENT_WRITE,
+                        rmw: RMW_NONE,
+                        segment: seg,
+                        base_reg: base,
+                        index_reg: NO_REG,
+                        extend: EXT_NONE,
+                        shift: 0,
+                        writeback: WB_NONE,
+                        writeback_delta: 0,
+                        data_reg: [SCR_T2, SCR_T1],
+                        data_class: CLASS_GPR,
+                        nzcv: 0,
+                        cf_inverted: insn_cf_inv as u8,
+                        flags_written_before: 0,
+                        ordering: ORD_PLAIN,
+                        completed_effects: EFFECTS_NONE,
+                        located: 1,
+                    })?;
+                    if fl.live_out != 0 {
+                        self.emit_inc_dec_flags(is_dec, size, SCR_T2, SCR_T1, fl)?;
+                    }
+                } else if i.mem() {
+                    let ea = self.prepare_ea(i, size, next_rip, size == 1, size == 1)?;
+                    self.emit_load_ea(
+                        ea,
+                        SCR_T1,
+                        size,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::LOAD,
+                        crate::code_object::INTENT_WRITE,
+                        RMW_LOAD,
+                        seg,
+                        NONE32,
+                    )?;
+                    if size == 1 {
+                        self.code.uxtb(false, SCR_T1, SCR_T1)?;
+                    } else if size == 2 {
+                        self.code.uxth(false, SCR_T1, SCR_T1)?;
+                    }
+                    if is_dec {
+                        self.code.sub_imm(wide(size), SCR_T2, SCR_T1, 1, false)?;
+                    } else {
+                        self.code.add_imm(wide(size), SCR_T2, SCR_T1, 1, false)?;
+                    }
+                    self.emit_store_ea(
+                        ea,
+                        SCR_T2,
+                        size,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::STORE,
+                        RMW_STORE,
+                        seg,
+                        NONE32,
+                    )?;
+                    if fl.live_out != 0 {
+                        self.emit_inc_dec_flags(is_dec, size, SCR_T1, SCR_T2, fl)?;
+                    }
+                } else {
+                    let old = self.reg_or_tmp(SCR_T1, i.rm, size, i.rex, size < 4)?;
+                    self.emit_inc_dec_flags(is_dec, size, old, SCR_T2, fl)?;
+                    self.write_reg(i.rm, size, i.rex, SCR_T2)?;
+                }
+                Ok(false)
+            }
+            2 | 4 => {
+                // CALL r/m64 (2) / JMP r/m64 (4)
+                if i.mem() {
+                    let ea = self.prepare_ea(i, 8, next_rip, true, true)?;
+                    self.emit_load_ea(
+                        ea,
+                        SCR_T1,
+                        8,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::LOAD,
+                        crate::code_object::INTENT_READ,
+                        RMW_NONE,
+                        seg,
+                        NONE32,
+                    )?;
+                } else {
+                    self.code.mov_reg(true, SCR_T1, gpr(i.rm))?;
+                }
+                self.emit_canonical_guard(SCR_T1, guest_off, insn_nat_off, insn_cf_inv)?;
+                if i.group() == 2 {
+                    self.code.load_u64(SCR_T2, next_rip)?;
+                    self.code.sub_imm(true, SCR_ADDR, gpr(4), 8, false)?;
+                    let push_ea = EaMode::DirectImm {
+                        base: SCR_ADDR,
+                        imm: 0,
+                    };
+                    self.emit_store_ea(
+                        push_ea,
+                        SCR_T2,
+                        8,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::PUSH,
+                        RMW_NONE,
+                        SEG_SS,
+                        NONE32,
+                    )?;
+                    self.code.mov_reg(true, gpr(4), SCR_ADDR)?;
+                }
+                self.ensure_cf_inverted(true)?;
+                self.code.mov_reg(true, 0, SCR_T1)?;
+                self.dispatch_exit = self.code.b(0)?;
+                Ok(true)
+            }
+            6 => {
+                // PUSH r/m
+                let psize = if i.opsize && !i.w() { 2 } else { 8 };
+                if i.mem() {
+                    let ea = self.prepare_ea(i, psize, next_rip, true, true)?;
+                    self.emit_load_ea(
+                        ea,
+                        SCR_T2,
+                        psize,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::LOAD,
+                        crate::code_object::INTENT_READ,
+                        RMW_NONE,
+                        seg,
+                        NONE32,
+                    )?;
+                } else {
+                    self.read_reg(SCR_T2, i.rm, psize, i.rex, false)?;
+                }
+                self.code.sub_imm(true, SCR_ADDR, gpr(4), u16::from(psize), false)?;
+                let push_ea = EaMode::DirectImm {
+                    base: SCR_ADDR,
+                    imm: 0,
+                };
+                self.emit_store_ea(
+                    push_ea,
+                    SCR_T2,
+                    psize,
+                    guest_off,
+                    insn_nat_off,
+                    insn_cf_inv,
+                    kind::PUSH,
+                    RMW_NONE,
+                    SEG_SS,
+                    NONE32,
+                )?;
+                self.code.mov_reg(true, gpr(4), SCR_ADDR)?;
+                Ok(false)
+            }
+            _ => Err(()),
+        }
+    }
+
+    fn emit_canonical_guard(
+        &mut self,
+        target_reg: u8,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
+    ) -> Result<(), ()> {
+        self.code.sbfx(true, 0, target_reg, 0, 48)?;
+        self.code.eor_shifted(true, 0, 0, target_reg, Shift::Lsl, 0)?;
+        let br = self.code.cbnz(true, 0, 0)?;
+        self.push_cold(ColdStub {
+            kind: ColdStubKind::Guard,
+            branch_off: br,
+            site: self.guard_site(guest_off, insn_nat_off, insn_cf_inv, target_reg),
+        })
+    }
+
+    const fn guard_site(
+        &self,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
+        target_reg: u8,
+    ) -> Site {
+        Site {
+            native_offset: 0,
+            guest_offset: guest_off,
+            guest_offset2: NONE32,
+            insn_native_offset: insn_nat_off,
+            imm: 0,
+            kind: kind::GUARD,
+            width: 0,
+            intent: crate::code_object::INTENT_READ,
+            rmw: RMW_NONE,
+            segment: SEG_DS,
+            base_reg: target_reg,
+            index_reg: NO_REG,
+            extend: EXT_NONE,
+            shift: 0,
+            writeback: WB_NONE,
+            writeback_delta: 0,
+            data_reg: [0, 0],
+            data_class: CLASS_GPR,
+            nzcv: 0,
+            cf_inverted: insn_cf_inv as u8,
+            flags_written_before: 0,
+            ordering: ORD_PLAIN,
+            completed_effects: EFFECTS_NONE,
+            located: 1,
+        }
+    }
+
+    // ---- IMUL / MUL ----
+
+    fn emit_imul_2op(
+        &mut self,
+        size: u8,
+        lhs: u8,
+        rhs: u8,
+        dst_reg: u8,
+        rex: u8,
+        fl: FlagInfo,
+    ) -> Result<(), ()> {
+        let need_ov = fl.need_cf() || fl.need_of();
+        let need_zf_sf = fl.need_zf_or_sf();
+        match size {
+            2 => {
+                self.code.sxth(true, SCR_T4, lhs)?;
+                self.code.sxth(true, SCR_T3, rhs)?;
+                self.code.mul(true, SCR_T2, SCR_T4, SCR_T3)?;
+                if need_ov {
+                    self.code.cmp_ext(true, SCR_T2, SCR_T2, Extend::Sxth, 0)?;
+                    self.code.cset(false, SCR_T4, Cond::Ne)?;
+                }
+                if need_zf_sf || need_ov {
+                    self.code.lsl_imm(false, SCR_T3, SCR_T2, 16)?;
+                    self.code.tst_shifted(false, SCR_T3, SCR_T3, Shift::Lsl, 0)?;
+                    self.cf_inv = false;
+                    if need_ov {
+                        self.code.orr_shifted(false, SCR_T4, SCR_T4, SCR_T4, Shift::Lsl, 1)?;
+                        self.code.rmif(SCR_T4, 0, 3)?;
+                    }
+                }
+            }
+            4 => {
+                self.code.sxtw(SCR_T4, lhs)?;
+                self.code.sxtw(SCR_T3, rhs)?;
+                self.code.mul(true, SCR_T2, SCR_T4, SCR_T3)?;
+                if need_ov {
+                    self.code.cmp_ext(true, SCR_T2, SCR_T2, Extend::Sxtw, 0)?;
+                    self.code.cset(false, SCR_T4, Cond::Ne)?;
+                }
+                if need_zf_sf || need_ov {
+                    self.code.tst_shifted(false, SCR_T2, SCR_T2, Shift::Lsl, 0)?;
+                    self.cf_inv = false;
+                    if need_ov {
+                        self.code.orr_shifted(false, SCR_T4, SCR_T4, SCR_T4, Shift::Lsl, 1)?;
+                        self.code.rmif(SCR_T4, 0, 3)?;
+                    }
+                }
+            }
+            _ => {
+                if need_ov {
+                    self.code.smulh(SCR_T4, lhs, rhs)?;
+                    self.code.mul(true, SCR_T2, lhs, rhs)?;
+                    self.code.cmp_shifted(true, SCR_T4, SCR_T2, Shift::Asr, 63)?;
+                    self.code.cset(false, SCR_T4, Cond::Ne)?;
+                    self.code.tst_shifted(true, SCR_T2, SCR_T2, Shift::Lsl, 0)?;
+                    self.cf_inv = false;
+                    self.code.orr_shifted(false, SCR_T4, SCR_T4, SCR_T4, Shift::Lsl, 1)?;
+                    self.code.rmif(SCR_T4, 0, 3)?;
+                } else {
+                    self.code.mul(true, SCR_T2, lhs, rhs)?;
+                    if need_zf_sf {
+                        self.code.tst_shifted(true, SCR_T2, SCR_T2, Shift::Lsl, 0)?;
+                        self.cf_inv = false;
+                    }
+                }
+            }
+        }
+        self.emit_pf_af_logic(fl, SCR_T2)?;
+        self.write_reg(dst_reg, size, rex, SCR_T2)?;
+        Ok(())
+    }
+
+    fn emit_mul_1op(&mut self, signed: bool, size: u8, src: u8, fl: FlagInfo) -> Result<(), ()> {
+        let need_ov = fl.need_cf() || fl.need_of();
+        let need_zf_sf = fl.need_zf_or_sf();
+        let rax = gpr(0);
+        let rdx = gpr(2);
+        match size {
+            1 => {
+                if signed {
+                    self.code.sxtb(true, SCR_T4, rax)?;
+                    self.code.sxtb(true, SCR_T3, src)?;
+                } else {
+                    self.code.uxtb(false, SCR_T4, rax)?;
+                    self.code.uxtb(false, SCR_T3, src)?;
+                }
+                self.code.mul(false, SCR_T2, SCR_T4, SCR_T3)?;
+                if need_ov {
+                    if signed {
+                        self.code.cmp_ext(false, SCR_T2, SCR_T2, Extend::Sxtb, 0)?;
+                    } else {
+                        self.code.lsr_imm(false, SCR_T4, SCR_T2, 8)?;
+                        self.code.cmp_imm(false, SCR_T4, 0, false)?;
+                    }
+                    self.code.cset(false, SCR_T4, Cond::Ne)?;
+                }
+                if need_zf_sf || need_ov {
+                    self.code.lsl_imm(false, SCR_T3, SCR_T2, 24)?;
+                    self.code.tst_shifted(false, SCR_T3, SCR_T3, Shift::Lsl, 0)?;
+                    self.cf_inv = false;
+                    if need_ov {
+                        self.code.orr_shifted(false, SCR_T4, SCR_T4, SCR_T4, Shift::Lsl, 1)?;
+                        self.code.rmif(SCR_T4, 0, 3)?;
+                    }
+                }
+                self.emit_pf_af_logic(fl, SCR_T2)?;
+                self.code.bfi(true, rax, SCR_T2, 0, 16)?;
+            }
+            2 => {
+                if signed {
+                    self.code.sxth(true, SCR_T4, rax)?;
+                    self.code.sxth(true, SCR_T3, src)?;
+                } else {
+                    self.code.uxth(false, SCR_T4, rax)?;
+                    self.code.uxth(false, SCR_T3, src)?;
+                }
+                self.code.mul(true, SCR_T2, SCR_T4, SCR_T3)?;
+                if need_ov {
+                    if signed {
+                        self.code.cmp_ext(true, SCR_T2, SCR_T2, Extend::Sxth, 0)?;
+                    } else {
+                        self.code.lsr_imm(false, SCR_T4, SCR_T2, 16)?;
+                        self.code.cmp_imm(false, SCR_T4, 0, false)?;
+                    }
+                    self.code.cset(false, SCR_T4, Cond::Ne)?;
+                }
+                if need_zf_sf || need_ov {
+                    self.code.lsl_imm(false, SCR_T3, SCR_T2, 16)?;
+                    self.code.tst_shifted(false, SCR_T3, SCR_T3, Shift::Lsl, 0)?;
+                    self.cf_inv = false;
+                    if need_ov {
+                        self.code.orr_shifted(false, SCR_T4, SCR_T4, SCR_T4, Shift::Lsl, 1)?;
+                        self.code.rmif(SCR_T4, 0, 3)?;
+                    }
+                }
+                self.emit_pf_af_logic(fl, SCR_T2)?;
+                self.code.bfi(true, rax, SCR_T2, 0, 16)?;
+                self.code.lsr_imm(false, SCR_T3, SCR_T2, 16)?;
+                self.code.bfi(true, rdx, SCR_T3, 0, 16)?;
+            }
+            4 => {
+                if signed {
+                    self.code.sxtw(SCR_T4, rax)?;
+                    self.code.sxtw(SCR_T3, src)?;
+                } else {
+                    self.code.mov_reg(false, SCR_T4, rax)?;
+                    self.code.mov_reg(false, SCR_T3, src)?;
+                }
+                self.code.mul(true, SCR_T2, SCR_T4, SCR_T3)?;
+                if need_ov {
+                    if signed {
+                        self.code.cmp_ext(true, SCR_T2, SCR_T2, Extend::Sxtw, 0)?;
+                    } else {
+                        self.code.lsr_imm(true, SCR_T4, SCR_T2, 32)?;
+                        self.code.cmp_imm(true, SCR_T4, 0, false)?;
+                    }
+                    self.code.cset(false, SCR_T4, Cond::Ne)?;
+                }
+                if need_zf_sf || need_ov {
+                    self.code.tst_shifted(false, SCR_T2, SCR_T2, Shift::Lsl, 0)?;
+                    self.cf_inv = false;
+                    if need_ov {
+                        self.code.orr_shifted(false, SCR_T4, SCR_T4, SCR_T4, Shift::Lsl, 1)?;
+                        self.code.rmif(SCR_T4, 0, 3)?;
+                    }
+                }
+                self.emit_pf_af_logic(fl, SCR_T2)?;
+                self.code.mov_reg(false, rax, SCR_T2)?;
+                self.code.lsr_imm(true, rdx, SCR_T2, 32)?;
+            }
+            _ => {
+                if signed {
+                    self.code.smulh(SCR_T3, rax, src)?;
+                } else {
+                    self.code.umulh(SCR_T3, rax, src)?;
+                }
+                self.code.mul(true, SCR_T2, rax, src)?;
+                if need_ov {
+                    if signed {
+                        self.code.cmp_shifted(true, SCR_T3, SCR_T2, Shift::Asr, 63)?;
+                    } else {
+                        self.code.cmp_imm(true, SCR_T3, 0, false)?;
+                    }
+                    self.code.cset(false, SCR_T4, Cond::Ne)?;
+                }
+                if need_zf_sf || need_ov {
+                    self.code.tst_shifted(true, SCR_T2, SCR_T2, Shift::Lsl, 0)?;
+                    self.cf_inv = false;
+                    if need_ov {
+                        self.code.orr_shifted(false, SCR_T4, SCR_T4, SCR_T4, Shift::Lsl, 1)?;
+                        self.code.rmif(SCR_T4, 0, 3)?;
+                    }
+                }
+                self.emit_pf_af_logic(fl, SCR_T2)?;
+                self.code.mov_reg(true, rax, SCR_T2)?;
+                self.code.mov_reg(true, rdx, SCR_T3)?;
+            }
+        }
+        Ok(())
+    }
+
+    // ---- Shifts & Rotates ----
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_shift_rotate(
+        &mut self,
+        i: &Insn,
+        size: u8,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
+        next_rip: u64,
+        fl: FlagInfo,
+    ) -> Result<(), ()> {
+        let g = i.group();
+        let seg = Self::mem_segment(i);
+        let cmask: u32 = if size == 8 { 63 } else { 31 };
+        let by_cl = matches!(i.op, 0xd2 | 0xd3);
+        let const_cnt = if by_cl {
+            0
+        } else if matches!(i.op, 0xd0 | 0xd1) {
+            1
+        } else {
+            (i.imm as u32) & cmask
+        };
+
+        // Read destination (memory or register) into SCR_T1 before checking count == 0
+        // because RMW memory still faults on read-only/unmapped pages when count == 0.
+        let mem_ea = if i.mem() {
+            let ea = self.prepare_ea(i, size, next_rip, size == 1, size == 1)?;
+            self.emit_load_ea(
+                ea,
+                SCR_T1,
+                size,
+                guest_off,
+                insn_nat_off,
+                insn_cf_inv,
+                kind::LOAD,
+                crate::code_object::INTENT_WRITE,
+                RMW_LOAD,
+                seg,
+                NONE32,
+            )?;
+            if size == 1 {
+                self.code.uxtb(false, SCR_T1, SCR_T1)?;
+            } else if size == 2 {
+                self.code.uxth(false, SCR_T1, SCR_T1)?;
+            }
+            Some(ea)
+        } else {
+            self.read_reg(SCR_T1, i.rm, size, i.rex, size < 4)?;
+            None
+        };
+
+        if !by_cl {
+            if const_cnt == 0 {
+                if let Some(ea) = mem_ea {
+                    self.emit_store_ea(
+                        ea,
+                        SCR_T1,
+                        size,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::STORE,
+                        RMW_STORE,
+                        seg,
+                        NONE32,
+                    )?;
+                } else if size == 4 {
+                    self.write_reg(i.rm, size, i.rex, SCR_T1)?;
+                }
+                return Ok(());
+            }
+            self.emit_shift_const_val(g, size, const_cnt, SCR_T1, SCR_T2)?;
+            if let Some(ea) = mem_ea {
+                self.emit_store_ea(
+                    ea,
+                    SCR_T2,
+                    size,
+                    guest_off,
+                    insn_nat_off,
+                    insn_cf_inv,
+                    kind::STORE,
+                    RMW_STORE,
+                    seg,
+                    NONE32,
+                )?;
+                if fl.live_out != 0 {
+                    self.emit_shift_const_flags(g, size, const_cnt, SCR_T1, SCR_T2, fl)?;
+                }
+            } else {
+                if fl.live_out != 0 {
+                    self.emit_shift_const_flags(g, size, const_cnt, SCR_T1, SCR_T2, fl)?;
+                }
+                self.write_reg(i.rm, size, i.rex, SCR_T2)?;
+            }
+            return Ok(());
+        }
+
+        // Dynamic CL count: compute masked count in w1 (x1 is free scratch; cl is RCX = gpr(1),
+        // and emit_store_ea clobbers w0 during size > 1 page-split checks).
+        // If memory, compute value and store first (commit-after-memory), then update flags if w1 != 0.
+        self.code.and_imm(false, 1, gpr(1), u64::from(cmask))?;
+        self.emit_shift_cl_val(g, size, SCR_T1, 1, SCR_T2)?;
+
+        if let Some(ea) = mem_ea {
+            self.emit_store_ea(
+                ea,
+                SCR_T2,
+                size,
+                guest_off,
+                insn_nat_off,
+                insn_cf_inv,
+                kind::STORE,
+                RMW_STORE,
+                seg,
+                NONE32,
+            )?;
+        }
+
+        if fl.live_out != 0 {
+            // Ensure consistent cf_inv across both `w1 == 0` and `w1 != 0` paths!
+            if fl.need_cf() {
+                self.ensure_cf_inverted(false)?;
+            }
+            let skip_br = self.code.cbz(false, 1, 0)?;
+            self.emit_shift_cl_flags(g, size, SCR_T1, 1, SCR_T2, fl)?;
+            if !fl.need_cf() {
+                self.cf_inv = false;
+            }
+            let end_lbl = self.code.offset();
+            self.code.patch_branch(skip_br, end_lbl)?;
+        }
+
+        if mem_ea.is_none() {
+            self.write_reg(i.rm, size, i.rex, SCR_T2)?;
+        }
+        Ok(())
+    }
+
+    fn emit_shift_const_val(&mut self, g: u8, size: u8, n: u32, src: u8, dst: u8) -> Result<(), ()> {
+        let bits = u32::from(size) * 8;
+        let w = wide(size);
+        match g {
+            0 | 1 => {
+                // ROL / ROR
+                let k = n % bits;
+                if k == 0 {
+                    self.code.mov_reg(w, dst, src)?;
+                } else if size >= 4 {
+                    let ror_k = if g == 0 { bits - k } else { k };
+                    self.code.rorv_or_ext(w, dst, src, ror_k as u8)?;
+                } else {
+                    let rk = if g == 0 { bits - k } else { k };
+                    self.code.lsr_imm(false, SCR_T3, src, rk as u8)?;
+                    self.code.lsl_imm(false, SCR_T4, src, (bits - rk) as u8)?;
+                    self.code.orr_shifted(false, dst, SCR_T3, SCR_T4, Shift::Lsl, 0)?;
+                    if size == 1 {
+                        self.code.uxtb(false, dst, dst)?;
+                    } else {
+                        self.code.uxth(false, dst, dst)?;
+                    }
+                }
+            }
+            4 | 6 => {
+                // SHL
+                if n >= bits {
+                    self.code.movz(false, dst, 0, 0)?;
+                } else {
+                    self.code.lsl_imm(w, dst, src, n as u8)?;
+                    if size == 1 {
+                        self.code.uxtb(false, dst, dst)?;
+                    } else if size == 2 {
+                        self.code.uxth(false, dst, dst)?;
+                    }
+                }
+            }
+            5 => {
+                // SHR
+                if n >= bits {
+                    self.code.movz(false, dst, 0, 0)?;
+                } else {
+                    self.code.lsr_imm(w, dst, src, n as u8)?;
+                }
+            }
+            _ => {
+                // SAR
+                match size {
+                    1 => {
+                        self.code.sxtb(true, SCR_T4, src)?;
+                        self.code.asr_imm(true, dst, SCR_T4, n as u8)?;
+                        self.code.uxtb(false, dst, dst)?;
+                    }
+                    2 => {
+                        self.code.sxth(true, SCR_T4, src)?;
+                        self.code.asr_imm(true, dst, SCR_T4, n as u8)?;
+                        self.code.uxth(false, dst, dst)?;
+                    }
+                    _ => {
+                        self.code.asr_imm(w, dst, src, n as u8)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_shift_const_flags(
+        &mut self,
+        g: u8,
+        size: u8,
+        n: u32,
+        src: u8,
+        res: u8,
+        fl: FlagInfo,
+    ) -> Result<(), ()> {
+        let bits = u32::from(size) * 8;
+        let w = wide(size);
+        let sh = shift_amt(size);
+        match g {
+            0 => {
+                // ROL: CF = r & 1, OF = msb(r) ^ CF; N, Z, PF, AF unchanged.
+                if fl.need_cf() {
+                    self.code.rmif(res, 63, 2)?;
+                    self.cf_inv = false;
+                }
+                if fl.need_of() {
+                    self.code.eor_shifted(w, SCR_T4, res, res, Shift::Lsr, (bits - 1) as u8)?;
+                    self.code.rmif(SCR_T4, 0, 1)?;
+                }
+            }
+            1 => {
+                // ROR: CF = msb(r), OF = msb(r) ^ bit(bits-2)(r); N, Z, PF, AF unchanged.
+                if fl.need_cf() {
+                    self.code.rmif(res, (bits - 2) as u8, 2)?;
+                    self.cf_inv = false;
+                }
+                if fl.need_of() {
+                    self.code.eor_shifted(w, SCR_T4, res, res, Shift::Lsl, 1)?;
+                    self.code.rmif(SCR_T4, (bits - 1) as u8, 1)?;
+                }
+            }
+            4 | 6 => {
+                // SHL
+                if n > bits {
+                    if fl.need_nzcv() {
+                        self.code.tst_shifted(false, XZR, XZR, Shift::Lsl, 0)?;
+                        self.cf_inv = false;
+                    }
+                } else if fl.need_nzcv() {
+                    if size < 4 {
+                        self.code.lsl_imm(false, SCR_T4, src, (sh as u32 + n - 1) as u8)?;
+                        self.code.adds_shifted(false, XZR, SCR_T4, SCR_T4, Shift::Lsl, 0)?;
+                    } else if n == 1 {
+                        self.code.adds_shifted(w, XZR, src, src, Shift::Lsl, 0)?;
+                    } else {
+                        self.code.lsl_imm(w, SCR_T4, src, (n - 1) as u8)?;
+                        self.code.adds_shifted(w, XZR, SCR_T4, SCR_T4, Shift::Lsl, 0)?;
+                    }
+                    self.cf_inv = false;
+                }
+                self.emit_pf_af_logic(fl, res)?;
+            }
+            5 => {
+                // SHR
+                if fl.need_nzcv() {
+                    if size < 4 {
+                        self.code.lsl_imm(false, SCR_T4, res, sh)?;
+                        self.code.tst_shifted(false, SCR_T4, SCR_T4, Shift::Lsl, 0)?;
+                    } else {
+                        self.code.tst_shifted(w, res, res, Shift::Lsl, 0)?;
+                    }
+                    self.cf_inv = false;
+                    if fl.need_cf() && n <= bits {
+                        self.code.rmif(src, (n.wrapping_sub(2) & 63) as u8, 2)?;
+                    }
+                    if fl.need_of() {
+                        self.code.rmif(src, (bits - 1) as u8, 1)?;
+                    }
+                }
+                self.emit_pf_af_logic(fl, res)?;
+            }
+            _ => {
+                // SAR
+                if fl.need_nzcv() {
+                    if size < 4 {
+                        self.code.lsl_imm(false, SCR_T4, res, sh)?;
+                        self.code.tst_shifted(false, SCR_T4, SCR_T4, Shift::Lsl, 0)?;
+                    } else {
+                        self.code.tst_shifted(w, res, res, Shift::Lsl, 0)?;
+                    }
+                    self.cf_inv = false;
+                    if fl.need_cf() {
+                        if size < 4 {
+                            self.code.sxtb_or_h(size, SCR_T4, src)?;
+                            self.code.asr_imm(true, SCR_T4, SCR_T4, (n - 1) as u8)?;
+                            self.code.rmif(SCR_T4, 63, 2)?;
+                        } else {
+                            self.code.asr_imm(w, SCR_T4, src, (n - 1) as u8)?;
+                            self.code.rmif(SCR_T4, 63, 2)?;
+                        }
+                    }
+                }
+                self.emit_pf_af_logic(fl, res)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_shift_cl_val(&mut self, g: u8, size: u8, src: u8, cnt: u8, dst: u8) -> Result<(), ()> {
+        let w = wide(size);
+        match g {
+            0 | 1 => {
+                // ROL / ROR
+                if size == 1 {
+                    self.code.orr_shifted(false, SCR_T3, src, src, Shift::Lsl, 8)?;
+                    self.code.orr_shifted(false, SCR_T3, SCR_T3, SCR_T3, Shift::Lsl, 16)?;
+                    if g == 0 {
+                        self.code.neg(false, SCR_T4, cnt)?;
+                        self.code.rorv(false, dst, SCR_T3, SCR_T4)?;
+                    } else {
+                        self.code.rorv(false, dst, SCR_T3, cnt)?;
+                    }
+                    self.code.uxtb(false, dst, dst)?;
+                } else if size == 2 {
+                    self.code.orr_shifted(false, SCR_T3, src, src, Shift::Lsl, 16)?;
+                    if g == 0 {
+                        self.code.neg(false, SCR_T4, cnt)?;
+                        self.code.rorv(false, dst, SCR_T3, SCR_T4)?;
+                    } else {
+                        self.code.rorv(false, dst, SCR_T3, cnt)?;
+                    }
+                    self.code.uxth(false, dst, dst)?;
+                } else if g == 0 {
+                    self.code.neg(w, SCR_T4, cnt)?;
+                    self.code.rorv(w, dst, src, SCR_T4)?;
+                } else {
+                    self.code.rorv(w, dst, src, cnt)?;
+                }
+            }
+            4 | 6 => {
+                // SHL (note: if size < 4 and cnt >= bits, ARM lslv uses cnt & 31 so shifting > bits can leave high bits in 32-bit, which uxth/uxtb clears; wait: cnt=32 is already masked to 0!)
+                self.code.lslv(w, dst, src, cnt)?;
+                if size == 1 {
+                    self.code.uxtb(false, dst, dst)?;
+                } else if size == 2 {
+                    self.code.uxth(false, dst, dst)?;
+                }
+            }
+            5 => {
+                // SHR (`src` is already zero-extended from `size`, so `lsrv` shifts zeros in even for cnt >= bits!)
+                self.code.lsrv(w, dst, src, cnt)?;
+            }
+            _ => {
+                // SAR
+                match size {
+                    1 => {
+                        self.code.sxtb(true, SCR_T4, src)?;
+                        self.code.asrv(true, dst, SCR_T4, cnt)?;
+                        self.code.uxtb(false, dst, dst)?;
+                    }
+                    2 => {
+                        self.code.sxth(true, SCR_T4, src)?;
+                        self.code.asrv(true, dst, SCR_T4, cnt)?;
+                        self.code.uxth(false, dst, dst)?;
+                    }
+                    _ => {
+                        self.code.asrv(w, dst, src, cnt)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_shift_cl_flags(
+        &mut self,
+        g: u8,
+        size: u8,
+        src: u8,
+        cnt: u8,
+        res: u8,
+        fl: FlagInfo,
+    ) -> Result<(), ()> {
+        let bits = u32::from(size) * 8;
+        let w = wide(size);
+        let sh = shift_amt(size);
+        match g {
+            0 => {
+                if fl.need_cf() {
+                    self.code.rmif(res, 63, 2)?;
+                }
+                if fl.need_of() {
+                    self.code.eor_shifted(w, SCR_T4, res, res, Shift::Lsr, (bits - 1) as u8)?;
+                    self.code.rmif(SCR_T4, 0, 1)?;
+                }
+            }
+            1 => {
+                if fl.need_cf() {
+                    self.code.rmif(res, (bits - 2) as u8, 2)?;
+                }
+                if fl.need_of() {
+                    self.code.eor_shifted(w, SCR_T4, res, res, Shift::Lsl, 1)?;
+                    self.code.rmif(SCR_T4, (bits - 1) as u8, 1)?;
+                }
+            }
+            4 | 6 => {
+                if fl.need_nzcv() {
+                    if size < 4 {
+                        self.code.cmp_imm(false, cnt, bits as u16, false)?;
+                        let le_br = self.code.b_cond(Cond::Ls, 0)?;
+                        self.code.tst_shifted(false, XZR, XZR, Shift::Lsl, 0)?;
+                        let done_br = self.code.b(0)?;
+                        let le_lbl = self.code.offset();
+                        self.code.patch_branch(le_br, le_lbl)?;
+                        self.code.sub_imm(false, SCR_T3, cnt, 1, false)?;
+                        self.code.lsl_imm(false, SCR_T4, src, sh)?;
+                        self.code.lslv(false, SCR_T4, SCR_T4, SCR_T3)?;
+                        self.code.adds_shifted(false, XZR, SCR_T4, SCR_T4, Shift::Lsl, 0)?;
+                        let done_lbl = self.code.offset();
+                        self.code.patch_branch(done_br, done_lbl)?;
+                    } else {
+                        self.code.sub_imm(false, SCR_T3, cnt, 1, false)?;
+                        self.code.lslv(w, SCR_T4, src, SCR_T3)?;
+                        self.code.adds_shifted(w, XZR, SCR_T4, SCR_T4, Shift::Lsl, 0)?;
+                    }
+                }
+                self.emit_pf_af_logic(fl, res)?;
+            }
+            5 => {
+                if fl.need_nzcv() {
+                    if size < 4 {
+                        self.code.lsl_imm(false, SCR_T4, res, sh)?;
+                        self.code.tst_shifted(false, SCR_T4, SCR_T4, Shift::Lsl, 0)?;
+                    } else {
+                        self.code.tst_shifted(w, res, res, Shift::Lsl, 0)?;
+                    }
+                    if fl.need_cf() {
+                        self.code.sub_imm(false, SCR_T3, cnt, 1, false)?;
+                        self.code.lsrv(w, SCR_T4, src, SCR_T3)?;
+                        self.code.rmif(SCR_T4, 63, 2)?;
+                    }
+                    if fl.need_of() {
+                        self.code.rmif(src, (bits - 1) as u8, 1)?;
+                    }
+                }
+                self.emit_pf_af_logic(fl, res)?;
+            }
+            _ => {
+                if fl.need_nzcv() {
+                    if size < 4 {
+                        self.code.lsl_imm(false, SCR_T4, res, sh)?;
+                        self.code.tst_shifted(false, SCR_T4, SCR_T4, Shift::Lsl, 0)?;
+                    } else {
+                        self.code.tst_shifted(w, res, res, Shift::Lsl, 0)?;
+                    }
+                    if fl.need_cf() {
+                        self.code.sub_imm(false, SCR_T3, cnt, 1, false)?;
+                        if size < 4 {
+                            self.code.sxtb_or_h(size, SCR_T4, src)?;
+                            self.code.asrv(true, SCR_T4, SCR_T4, SCR_T3)?;
+                        } else {
+                            self.code.asrv(w, SCR_T4, src, SCR_T3)?;
+                        }
+                        self.code.rmif(SCR_T4, 63, 2)?;
+                    }
+                }
+                self.emit_pf_af_logic(fl, res)?;
+            }
+        }
+        Ok(())
+    }
+
+    // ---- Bit Test / Modify (BT / BTS / BTR / BTC) ----
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_bit_test(
+        &mut self,
+        i: &Insn,
+        size: u8,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
+        next_rip: u64,
+        fl: FlagInfo,
+    ) -> Result<(), ()> {
+        let kind_op = match i.op {
+            0x1a3 => 0,
+            0x1ab => 1,
+            0x1b3 => 2,
+            0x1bb => 3,
+            _ => i.group() - 4,
+        };
+        let bits = u32::from(size) * 8;
+        let bit_mask_bits = u64::from(bits - 1);
+        let seg = Self::mem_segment(i);
+        let is_imm = i.op == 0x1ba;
+
+        if i.mem() {
+            // Compute base EA into SCR_ADDR
+            self.compute_ea(i, next_rip, 0, true)?;
+            if !is_imm {
+                let sh = bits.trailing_zeros() as u8;
+                let reg_r = gpr(i.reg);
+                match size {
+                    2 => {
+                        self.code.sxth(true, SCR_T3, reg_r)?;
+                    }
+                    4 => {
+                        self.code.sxtw(SCR_T3, reg_r)?;
+                    }
+                    _ => {
+                        self.code.mov_reg(true, SCR_T3, reg_r)?;
+                    }
+                }
+                self.code.asr_imm(true, SCR_T3, SCR_T3, sh)?;
+                self.code
+                    .add_shifted(true, SCR_ADDR, SCR_ADDR, SCR_T3, Shift::Lsl, sh - 3)?;
+            }
+
+            if i.lock {
+                if is_imm {
+                    let bit_imm = 1u64 << ((i.imm as u32) & (bits - 1));
+                    self.code.load_u64(SCR_T1, bit_imm)?;
+                } else {
+                    self.code.and_imm(false, SCR_T4, gpr(i.reg), bit_mask_bits)?;
+                    self.code.movz(true, SCR_T1, 1, 0)?;
+                    self.code.lslv(wide(size), SCR_T1, SCR_T1, SCR_T4)?;
+                }
+                let aop = match kind_op {
+                    1 => AtomicOp::Set,
+                    2 => AtomicOp::Clr,
+                    _ => AtomicOp::Eor,
+                };
+                let nat_off = self.code.ld_atomic_al(aop, size, SCR_T1, SCR_T2, SCR_ADDR)?;
+                self.push_site(Site {
+                    native_offset: nat_off,
+                    guest_offset: guest_off,
+                    guest_offset2: NONE32,
+                    insn_native_offset: insn_nat_off,
+                    imm: 0,
+                    kind: kind::ATOMIC,
+                    width: size,
+                    intent: crate::code_object::INTENT_WRITE,
+                    rmw: RMW_NONE,
+                    segment: seg,
+                    base_reg: SCR_ADDR,
+                    index_reg: NO_REG,
+                    extend: EXT_NONE,
+                    shift: 0,
+                    writeback: WB_NONE,
+                    writeback_delta: 0,
+                    data_reg: [SCR_T2, SCR_T1],
+                    data_class: CLASS_GPR,
+                    nzcv: 0,
+                    cf_inverted: insn_cf_inv as u8,
+                    flags_written_before: 0,
+                    ordering: ORD_PLAIN,
+                    completed_effects: EFFECTS_NONE,
+                    located: 1,
+                })?;
+                if fl.need_cf() {
+                    if is_imm {
+                        self.code.rmif(SCR_T2, (((i.imm as u32) & (bits - 1)).wrapping_sub(1) & 63) as u8, 2)?;
+                    } else {
+                        self.code.lsrv(wide(size), SCR_T3, SCR_T2, SCR_T4)?;
+                        self.code.rmif(SCR_T3, 63, 2)?;
+                    }
+                    self.cf_inv = false;
+                }
+                return Ok(());
+            }
+
+            // Unlocked BT / BTS / BTR / BTC [mem]
+            let ea = EaMode::DirectImm {
+                base: SCR_ADDR,
+                imm: 0,
+            };
+            let writes = kind_op != 0;
+            self.emit_load_ea(
+                ea,
+                SCR_T1,
+                size,
+                guest_off,
+                insn_nat_off,
+                insn_cf_inv,
+                kind::LOAD,
+                if writes {
+                    crate::code_object::INTENT_WRITE
+                } else {
+                    crate::code_object::INTENT_READ
+                },
+                if writes { RMW_LOAD } else { RMW_NONE },
+                seg,
+                NONE32,
+            )?;
+            if is_imm {
+                let bpos = (i.imm as u32) & (bits - 1);
+                if writes {
+                    self.code.load_u64(SCR_T3, 1u64 << bpos)?;
+                    self.emit_bit_modify(kind_op, size, SCR_T1, SCR_T3, SCR_T2)?;
+                    self.emit_store_ea(
+                        ea,
+                        SCR_T2,
+                        size,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::STORE,
+                        RMW_STORE,
+                        seg,
+                        NONE32,
+                    )?;
+                }
+                if fl.need_cf() {
+                    self.code.rmif(SCR_T1, (bpos.wrapping_sub(1) & 63) as u8, 2)?;
+                    self.cf_inv = false;
+                }
+            } else {
+                self.code.and_imm(false, SCR_T4, gpr(i.reg), bit_mask_bits)?;
+                if writes {
+                    self.code.movz(true, SCR_T3, 1, 0)?;
+                    self.code.lslv(wide(size), SCR_T3, SCR_T3, SCR_T4)?;
+                    self.emit_bit_modify(kind_op, size, SCR_T1, SCR_T3, SCR_T2)?;
+                    self.emit_store_ea(
+                        ea,
+                        SCR_T2,
+                        size,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::STORE,
+                        RMW_STORE,
+                        seg,
+                        NONE32,
+                    )?;
+                }
+                if fl.need_cf() {
+                    self.code.lsrv(wide(size), SCR_T3, SCR_T1, SCR_T4)?;
+                    self.code.rmif(SCR_T3, 63, 2)?;
+                    self.cf_inv = false;
+                }
+            }
+            return Ok(());
+        }
+
+        // Register destination
+        self.read_reg(SCR_T1, i.rm, size, i.rex, false)?;
+        if is_imm {
+            let bpos = (i.imm as u32) & (bits - 1);
+            if fl.need_cf() {
+                self.code.rmif(SCR_T1, (bpos.wrapping_sub(1) & 63) as u8, 2)?;
+                self.cf_inv = false;
+            }
+            if kind_op != 0 {
+                self.code.load_u64(SCR_T3, 1u64 << bpos)?;
+                self.emit_bit_modify(kind_op, size, SCR_T1, SCR_T3, SCR_T2)?;
+                self.write_reg(i.rm, size, i.rex, SCR_T2)?;
+            }
+        } else {
+            self.code.and_imm(false, SCR_T4, gpr(i.reg), bit_mask_bits)?;
+            if fl.need_cf() {
+                self.code.lsrv(wide(size), SCR_T3, SCR_T1, SCR_T4)?;
+                self.code.rmif(SCR_T3, 63, 2)?;
+                self.cf_inv = false;
+            }
+            if kind_op != 0 {
+                self.code.movz(true, SCR_T3, 1, 0)?;
+                self.code.lslv(wide(size), SCR_T3, SCR_T3, SCR_T4)?;
+                self.emit_bit_modify(kind_op, size, SCR_T1, SCR_T3, SCR_T2)?;
+                self.write_reg(i.rm, size, i.rex, SCR_T2)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_bit_modify(&mut self, kind_op: u8, size: u8, val: u8, mask: u8, dst: u8) -> Result<(), ()> {
+        let w = wide(size);
+        match kind_op {
+            1 => {
+                self.code.orr_shifted(w, dst, val, mask, Shift::Lsl, 0)?;
+            }
+            2 => {
+                self.code.mvn_reg(w, SCR_T3, mask)?;
+                self.code.and_shifted(w, dst, val, SCR_T3, Shift::Lsl, 0)?;
+            }
+            _ => {
+                self.code.eor_shifted(w, dst, val, mask, Shift::Lsl, 0)?;
+            }
+        }
+        Ok(())
+    }
+
+    // ---- CMPXCHG (0F B0 / B1) ----
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_cmpxchg(
+        &mut self,
+        i: &Insn,
+        size: u8,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
+        next_rip: u64,
+        fl: FlagInfo,
+    ) -> Result<(), ()> {
+        let rax = gpr(0);
+        let seg = Self::mem_segment(i);
+        if i.mem() {
+            if i.lock {
+                let ea = self.prepare_ea(i, size, next_rip, false, false)?;
+                let base = match ea {
+                    EaMode::DirectImm { base, .. } => base,
+                    EaMode::DirectIndex { .. } => unreachable!(),
+                };
+                self.read_reg(SCR_T1, 0, size, 1, size < 4)?; // Rs = acc (expected; old out)
+                self.read_reg(SCR_T2, i.reg, size, i.rex, size < 4)?; // Rt = new
+                self.code.dmb_ish()?;
+                let nat_off = self.code.casal(size, SCR_T1, SCR_T2, base)?;
+                self.push_site(Site {
+                    native_offset: nat_off,
+                    guest_offset: guest_off,
+                    guest_offset2: NONE32,
+                    insn_native_offset: insn_nat_off,
+                    imm: 0,
+                    kind: kind::ATOMIC,
+                    width: size,
+                    intent: crate::code_object::INTENT_WRITE,
+                    rmw: RMW_NONE,
+                    segment: seg,
+                    base_reg: base,
+                    index_reg: NO_REG,
+                    extend: EXT_NONE,
+                    shift: 0,
+                    writeback: WB_NONE,
+                    writeback_delta: 0,
+                    data_reg: [SCR_T2, SCR_T1],
+                    data_class: CLASS_GPR,
+                    nzcv: 0,
+                    cf_inverted: insn_cf_inv as u8,
+                    flags_written_before: 0,
+                    ordering: ORD_PLAIN,
+                    completed_effects: EFFECTS_NONE,
+                    located: 1,
+                })?;
+                // Compare acc (`SCR_T3`) vs old (`SCR_T1`) -> flags (`SUB(acc, old)`)
+                self.read_reg(SCR_T3, 0, size, 1, size < 4)?;
+                // Always compute ZF from `acc - old` because we use `Cond::Ne` to conditionally write RAX!
+                self.emit_alu_compute(
+                    AluOp::Cmp,
+                    size,
+                    SCR_T3,
+                    SCR_T1,
+                    SCR_T2,
+                    FlagInfo { live_out: fl.live_out | F_ZF },
+                )?;
+                let skip_rax = self.code.b_cond(Cond::Eq, 0)?;
+                self.write_reg(0, size, 1, SCR_T1)?;
+                let end_lbl = self.code.offset();
+                self.code.patch_branch(skip_rax, end_lbl)?;
+                return Ok(());
+            }
+
+            // Unlocked CMPXCHG [mem], r
+            let ea = self.prepare_ea(i, size, next_rip, size == 1, size == 1)?;
+            self.emit_load_ea(
+                ea,
+                SCR_T1,
+                size,
+                guest_off,
+                insn_nat_off,
+                insn_cf_inv,
+                kind::LOAD,
+                crate::code_object::INTENT_WRITE,
+                RMW_LOAD,
+                seg,
+                NONE32,
+            )?;
+            if size == 1 {
+                self.code.uxtb(false, SCR_T1, SCR_T1)?;
+            } else if size == 2 {
+                self.code.uxth(false, SCR_T1, SCR_T1)?;
+            }
+            // Compare acc vs old without touching PSTATE.NZCV before the store!
+            self.read_reg(SCR_T3, 0, size, 1, size < 4)?;
+            let src_val = self.reg_or_tmp(SCR_T4, i.reg, size, i.rex, size < 4)?;
+            self.code.eor_shifted(wide(size), SCR_T2, SCR_T3, SCR_T1, Shift::Lsl, 0)?;
+            let eq_br = self.code.cbz(wide(size), SCR_T2, 0)?;
+            self.code.mov_reg(wide(size), SCR_T2, SCR_T1)?;
+            let store_br = self.code.b(0)?;
+            let eq_lbl = self.code.offset();
+            self.code.patch_branch(eq_br, eq_lbl)?;
+            self.code.mov_reg(wide(size), SCR_T2, src_val)?;
+            let store_lbl = self.code.offset();
+            self.code.patch_branch(store_br, store_lbl)?;
+            self.emit_store_ea(
+                ea,
+                SCR_T2,
+                size,
+                guest_off,
+                insn_nat_off,
+                insn_cf_inv,
+                kind::STORE,
+                RMW_STORE,
+                seg,
+                NONE32,
+            )?;
+            self.emit_alu_compute(
+                AluOp::Cmp,
+                size,
+                SCR_T3,
+                SCR_T1,
+                SCR_T2,
+                FlagInfo { live_out: fl.live_out | F_ZF },
+            )?;
+            let skip_rax = self.code.b_cond(Cond::Eq, 0)?;
+            self.write_reg(0, size, 1, SCR_T1)?;
+            let end_lbl = self.code.offset();
+            self.code.patch_branch(skip_rax, end_lbl)?;
+            return Ok(());
+        }
+
+        // Register CMPXCHG r/m, r
+        self.read_reg(SCR_T1, i.rm, size, i.rex, size < 4)?;
+        self.read_reg(SCR_T3, 0, size, 1, size < 4)?;
+        let src_val = self.reg_or_tmp(SCR_T4, i.reg, size, i.rex, size < 4)?;
+        self.emit_alu_compute(
+            AluOp::Cmp,
+            size,
+            SCR_T3,
+            SCR_T1,
+            SCR_T2,
+            FlagInfo { live_out: fl.live_out | F_ZF },
+        )?;
+        let ne_br = self.code.b_cond(Cond::Ne, 0)?;
+        self.write_reg(i.rm, size, i.rex, src_val)?;
+        let done_br = self.code.b(0)?;
+        let ne_lbl = self.code.offset();
+        self.code.patch_branch(ne_br, ne_lbl)?;
+        self.write_reg(0, size, 1, SCR_T1)?;
+        let done_lbl = self.code.offset();
+        self.code.patch_branch(done_br, done_lbl)?;
+        let _ = rax;
+        Ok(())
+    }
+
+    // ---- XADD (0F C0 / C1) ----
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_xadd(
+        &mut self,
+        i: &Insn,
+        size: u8,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
+        next_rip: u64,
+        fl: FlagInfo,
+    ) -> Result<(), ()> {
+        let seg = Self::mem_segment(i);
+        if i.mem() {
+            if i.lock {
+                let ea = self.prepare_ea(i, size, next_rip, false, false)?;
+                let base = match ea {
+                    EaMode::DirectImm { base, .. } => base,
+                    EaMode::DirectIndex { .. } => unreachable!(),
+                };
+                self.read_reg(SCR_T1, i.reg, size, i.rex, size < 4)?;
+                let nat_off = self
+                    .code
+                    .ld_atomic_al(AtomicOp::Add, size, SCR_T1, SCR_T2, base)?;
+                self.push_site(Site {
+                    native_offset: nat_off,
+                    guest_offset: guest_off,
+                    guest_offset2: NONE32,
+                    insn_native_offset: insn_nat_off,
+                    imm: 0,
+                    kind: kind::ATOMIC,
+                    width: size,
+                    intent: crate::code_object::INTENT_WRITE,
+                    rmw: RMW_NONE,
+                    segment: seg,
+                    base_reg: base,
+                    index_reg: NO_REG,
+                    extend: EXT_NONE,
+                    shift: 0,
+                    writeback: WB_NONE,
+                    writeback_delta: 0,
+                    data_reg: [SCR_T2, SCR_T1],
+                    data_class: CLASS_GPR,
+                    nzcv: 0,
+                    cf_inverted: insn_cf_inv as u8,
+                    flags_written_before: 0,
+                    ordering: ORD_PLAIN,
+                    completed_effects: EFFECTS_NONE,
+                    located: 1,
+                })?;
+                if fl.live_out != 0 {
+                    self.emit_alu_compute(AluOp::Add, size, SCR_T2, SCR_T1, SCR_T3, fl)?;
+                }
+                self.write_reg(i.reg, size, i.rex, SCR_T2)?;
+                return Ok(());
+            }
+
+            // Unlocked XADD [mem], r
+            let ea = self.prepare_ea(i, size, next_rip, size == 1, size == 1)?;
+            self.emit_load_ea(
+                ea,
+                SCR_T1,
+                size,
+                guest_off,
+                insn_nat_off,
+                insn_cf_inv,
+                kind::LOAD,
+                crate::code_object::INTENT_WRITE,
+                RMW_LOAD,
+                seg,
+                NONE32,
+            )?;
+            if size == 1 {
+                self.code.uxtb(false, SCR_T1, SCR_T1)?;
+            } else if size == 2 {
+                self.code.uxth(false, SCR_T1, SCR_T1)?;
+            }
+            self.read_reg(SCR_T3, i.reg, size, i.rex, size < 4)?;
+            self.code.add_shifted(wide(size), SCR_T2, SCR_T1, SCR_T3, Shift::Lsl, 0)?;
+            self.emit_store_ea(
+                ea,
+                SCR_T2,
+                size,
+                guest_off,
+                insn_nat_off,
+                insn_cf_inv,
+                kind::STORE,
+                RMW_STORE,
+                seg,
+                NONE32,
+            )?;
+            if fl.live_out != 0 {
+                self.emit_alu_compute(AluOp::Add, size, SCR_T1, SCR_T3, SCR_T2, fl)?;
+            }
+            self.write_reg(i.reg, size, i.rex, SCR_T1)?;
+            return Ok(());
+        }
+
+        // Register XADD dst, src
+        self.read_reg(SCR_T1, i.rm, size, i.rex, size < 4)?;
+        self.read_reg(SCR_T3, i.reg, size, i.rex, size < 4)?;
+        self.emit_alu_compute(AluOp::Add, size, SCR_T1, SCR_T3, SCR_T2, fl)?;
+        self.write_reg(i.reg, size, i.rex, SCR_T1)?;
+        self.write_reg(i.rm, size, i.rex, SCR_T2)?;
+        Ok(())
+    }
+
+    // ---- BSF / BSR / TZCNT / LZCNT (0F BC / BD) ----
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_bit_scan(
+        &mut self,
+        i: &Insn,
+        size: u8,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
+        next_rip: u64,
+        fl: FlagInfo,
+    ) -> Result<(), ()> {
+        let seg = Self::mem_segment(i);
+        let src = if i.mem() {
+            let ea = self.prepare_ea(i, size, next_rip, true, true)?;
+            self.emit_load_ea(
+                ea,
+                SCR_T1,
+                size,
+                guest_off,
+                insn_nat_off,
+                insn_cf_inv,
+                kind::LOAD,
+                crate::code_object::INTENT_READ,
+                RMW_NONE,
+                seg,
+                NONE32,
+            )?;
+            SCR_T1
+        } else {
+            self.reg_or_tmp(SCR_T1, i.rm, size, i.rex, false)?
+        };
+        // Normalize source into SCR_T1 masked to `size`.
+        if size == 2 {
+            self.code.uxth(false, SCR_T1, src)?;
+        } else if src != SCR_T1 {
+            self.code.mov_reg(size == 8, SCR_T1, src)?;
+        }
+        let w = size == 8;
+        let is_forward = i.op == 0x1bc;
+
+        if i.rep == 0xf3 {
+            // TZCNT / LZCNT
+            if is_forward {
+                if size == 2 {
+                    self.code.orr_imm(false, SCR_T3, SCR_T1, 0x1_0000)?;
+                    self.code.rbit(false, SCR_T2, SCR_T3)?;
+                    self.code.clz(false, SCR_T2, SCR_T2)?;
+                } else {
+                    self.code.rbit(w, SCR_T2, SCR_T1)?;
+                    self.code.clz(w, SCR_T2, SCR_T2)?;
+                }
+            } else if size == 2 {
+                self.code.clz(false, SCR_T2, SCR_T1)?;
+                self.code.sub_imm(false, SCR_T2, SCR_T2, 16, false)?;
+            } else {
+                self.code.clz(w, SCR_T2, SCR_T1)?;
+            }
+            if fl.need_nzcv() {
+                if fl.need_cf() {
+                    self.code.cmp_imm(w, SCR_T1, 0, false)?;
+                    self.code.cset(false, SCR_T3, Cond::Eq)?;
+                }
+                self.code.tst_shifted(w, SCR_T2, SCR_T2, Shift::Lsl, 0)?;
+                self.cf_inv = false;
+                if fl.need_cf() {
+                    self.code.rmif(SCR_T3, 63, 2)?;
+                }
+            }
+            self.emit_pf_af_logic(fl, SCR_T2)?;
+            self.write_reg(i.reg, size, i.rex, SCR_T2)?;
+            return Ok(());
+        }
+
+        // BSF / BSR (rep == 0): when src == 0, ZF=1 and destination is unchanged;
+        // when src != 0, ZF=0 and destination gets bit index.
+        if is_forward {
+            self.code.rbit(w, SCR_T2, SCR_T1)?;
+            self.code.clz(w, SCR_T2, SCR_T2)?;
+        } else {
+            self.code.clz(w, SCR_T2, SCR_T1)?;
+            self.code.movz(false, SCR_T3, if w { 63 } else { 31 }, 0)?;
+            self.code.sub_shifted(false, SCR_T2, SCR_T3, SCR_T2, Shift::Lsl, 0)?;
+        }
+        let preserve_other = fl.live_out & (F_CF | F_SF | F_OF) != 0;
+        if preserve_other {
+            self.code.mrs_nzcv(SCR_T4)?;
+        }
+        self.code.tst_shifted(w, SCR_T1, SCR_T1, Shift::Lsl, 0)?;
+        let zero_br = self.code.b_cond(Cond::Eq, 0)?;
+        self.write_reg(i.reg, size, i.rex, SCR_T2)?;
+        let zero_lbl = self.code.offset();
+        self.code.patch_branch(zero_br, zero_lbl)?;
+        if preserve_other {
+            // Restore N, C, V from SCR_T4 while keeping new Z (`mask = 0b1011 = 11`).
+            self.code.rmif(SCR_T4, 28, 11)?;
+        } else if fl.need_nzcv() {
+            self.cf_inv = false;
+        }
+        Ok(())
+    }
+}
+
+impl<'a> CodeBuf<'a> {
+    fn rorv_or_ext(&mut self, wide: bool, rd: u8, rn: u8, ror_imm: u8) -> Result<u32, ()> {
+        let bits = if wide { 64 } else { 32 };
+        let s = ror_imm & (bits - 1);
+        if s == 0 {
+            self.mov_reg(wide, rd, rn)
+        } else {
+            let sf = if wide { 1u32 } else { 0 };
+            self.emit(
+                0x1380_0000
+                    | (sf << 31)
+                    | (sf << 22)
+                    | (u32::from(rn & 31) << 16)
+                    | (u32::from(s) << 10)
+                    | (u32::from(rn & 31) << 5)
+                    | u32::from(rd & 31),
+            )
+        }
+    }
+
+    fn sxtb_or_h(&mut self, size: u8, rd: u8, rn: u8) -> Result<u32, ()> {
+        if size == 1 {
+            self.sxtb(true, rd, rn)
+        } else {
+            self.sxth(true, rd, rn)
+        }
+    }
+}
+
+impl FlagInfo {
+    #[inline(always)]
+    const fn need_of(self) -> bool {
+        self.live_out & F_OF != 0
+    }
+    #[inline(always)]
+    const fn need_zf_or_sf(self) -> bool {
+        self.live_out & (F_ZF | F_SF) != 0
+    }
+}

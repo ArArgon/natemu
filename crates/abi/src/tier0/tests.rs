@@ -329,3 +329,1310 @@ fn random_bytes_never_panic() {
     }
     assert!(seen.iter().all(|&n| n > 100), "{seen:?}");
 }
+
+// ============================================================================
+// Phase 1 Tier-0 Emitter Tests: Encoder, Block Cutter, Liveness, Invariants
+// ============================================================================
+
+#[test]
+fn a64_encodes_instructions_and_atomics() {
+    use super::a64::{AtomicOp, CodeBuf, Cond, Shift};
+    use crate::execution::{DISPATCH_PLACEHOLDER, load_constant, svc};
+
+    let mut raw = [0u8; 256];
+    let mut cb = CodeBuf::new(&mut raw);
+    let ops = [
+        (cb.nop().unwrap(), NOP_WORD),
+        (cb.cfinv().unwrap(), 0xd500_401f),
+        (cb.dmb_ish().unwrap(), 0xd503_3bbf),
+        (cb.mrs_nzcv(24).unwrap(), 0xd53b_4218),
+        (cb.msr_nzcv(24).unwrap(), 0xd51b_4218),
+        (cb.rmif(22, 63, 2).unwrap(), 0xba1f_86c2),
+        (cb.brk(1).unwrap(), 0xd420_0020),
+        (cb.brk(2).unwrap(), 0xd420_0040),
+        (cb.svc(svc::LINK).unwrap(), 0xd400_0001 | (u32::from(svc::LINK) << 5)),
+        // LSE atomics: size bits 1=00, 2=01, 4=10, 8=11.
+        (cb.swpal(1, 21, 22, 20).unwrap(), 0x38f5_8296),
+        (cb.swpal(8, 21, 22, 20).unwrap(), 0xf8f5_8296),
+        (cb.ld_atomic_al(AtomicOp::Add, 4, 21, 22, 20).unwrap(), 0xb8f5_0296),
+        (cb.ld_atomic_al(AtomicOp::Clr, 2, 21, 22, 20).unwrap(), 0x78f5_1296),
+        (cb.ld_atomic_al(AtomicOp::Eor, 8, 21, 22, 20).unwrap(), 0xf8f5_2296),
+        (cb.ld_atomic_al(AtomicOp::Set, 1, 21, 22, 20).unwrap(), 0x38f5_3296),
+        (cb.casal(4, 22, 21, 20).unwrap(), 0x88f6_fe95),
+        (cb.casal(8, 22, 21, 20).unwrap(), 0xc8f6_fe95),
+    ];
+    for &(off, want) in &ops {
+        assert_eq!(cb.word_at(off), Ok(want), "off={off}");
+    }
+
+    // Branch placeholder + patching
+    let b_off = cb.b(0).unwrap();
+    assert_eq!(cb.word_at(b_off), Ok(DISPATCH_PLACEHOLDER));
+    let bc_off = cb.b_cond(Cond::Hi, 0).unwrap();
+    let cbz_off = cb.cbz(true, 0, 0).unwrap();
+    let tbz_off = cb.tbnz(0, 12, 0).unwrap();
+    let target = cb.offset();
+    cb.patch_branch(b_off, target).unwrap();
+    cb.patch_branch(bc_off, target).unwrap();
+    cb.patch_branch(cbz_off, target).unwrap();
+    cb.patch_branch(tbz_off, target).unwrap();
+    assert_eq!(cb.word_at(b_off), Ok(0x1400_0004));
+    assert_eq!(cb.word_at(bc_off), Ok(0x5400_0068));
+
+    // load_u64 matches execution::load_constant
+    for &val in &[0u64, 0x1234, 0xdead_beef, 0x0001_0000_0002_0003, 0xffff_8000_0040_1234] {
+        let mut b = [0u8; 32];
+        let mut c = CodeBuf::new(&mut b);
+        let off = c.load_u64(0, val).unwrap();
+        assert_eq!(off, 0);
+        let (expected, n) = load_constant(val, 0);
+        assert_eq!(c.offset() as usize, n * 4);
+        for (k, &w) in expected[..n].iter().enumerate() {
+            assert_eq!(c.word_at((k * 4) as u32), Ok(w), "val={val:#x} k={k}");
+        }
+    }
+    let _ = Shift::Lsl;
+}
+
+#[test]
+fn decode_block_boundaries_limits_and_stops() {
+    let cfg = EmitConfig::default();
+
+    // Exact page boundary fit vs cross-page split:
+    // NOP (1B) + ADD EAX, ECX (2B, 0x01 c8) at rip = 0x1000 - 3 fits cleanly; adding one more byte stops before cross-page.
+    let bytes = [0x90u8, 0x01, 0xc8, 0x01, 0xd0];
+    let p_exact = decode_block(0x1000 - 3, &bytes[..3], &cfg).unwrap();
+    assert_eq!((p_exact.count, p_exact.guest_bytes), (2, 3));
+    let p_cross = decode_block(0x1000 - 2, &bytes, &cfg).unwrap();
+    // Only NOP fits before 2-byte ADD crosses 0x1000
+    assert_eq!(
+        (p_cross.count, p_cross.guest_bytes, p_cross.end_reason),
+        (1, 1, crate::code_object::end_reason::END_OF_INPUT)
+    );
+    // Crossing at insn 0 refuses cleanly
+    let cross0 = decode_block(0x1000 - 1, &[0x01, 0xc8], &cfg).unwrap_err();
+    assert_eq!(cross0.reason, StopReason::CrossPage);
+    assert!(!cross0.is_system);
+
+    // MAX_INSNS = 32 cap
+    let nops = [0x90u8; 40];
+    let p32 = decode_block(CODE, &nops, &cfg).unwrap();
+    assert_eq!(
+        (p32.count, p32.guest_bytes, p32.end_reason),
+        (MAX_INSNS, MAX_INSNS as u32, crate::code_object::end_reason::MAX_INSTRUCTIONS)
+    );
+
+    // MAX_GUEST_BYTES = 256 cap (using 10-byte MOVABS RAX, imm64 = 48 b8 + 8B imm)
+    let mut big = Vec::new();
+    for _ in 0..30 {
+        big.extend_from_slice(&[0x48, 0xb8, 1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+    let p_bytes = decode_block(CODE, &big, &cfg).unwrap();
+    assert!(p_bytes.guest_bytes <= MAX_GUEST_BYTES as u32);
+    assert_eq!(p_bytes.count, 25);
+
+    // MAX_LINK_POINTS = 4: continues past 3 Jcc, stops before the 4th Jcc (so 3 Jcc + fall-through = 4 LinkPoints).
+    let four_jcc = [
+        0x74, 0x10, // je +0x10 (cond #1)
+        0x90,
+        0x75, 0x12, // jne +0x12 (cond #2)
+        0x01, 0xc8,
+        0x78, 0x14, // js +0x14 (cond #3)
+        0x48, 0xff, 0xc0, // inc rax
+        0x79, 0x16, // jns +0x16 (cond #4 -> must stop before this)
+        0x90,
+    ];
+    let p_jcc = decode_block(CODE, &four_jcc, &cfg).unwrap();
+    assert_eq!((p_jcc.count, p_jcc.guest_bytes), (6, 12));
+
+    // Clean stops before System, Stop, REP string, illegal LOCK, LOCK ADC/SBB/NEG
+    let cuts: &[(&[u8], bool, u8)] = &[
+        (&[0x90, 0x0f, 0xa2], true, crate::code_object::end_reason::SYSTEM_INSTRUCTION), // cpuid
+        (&[0x90, 0x0f, 0x05], true, crate::code_object::end_reason::SYSTEM_INSTRUCTION), // syscall
+        (&[0x90, 0xf3, 0xa4], false, crate::code_object::end_reason::UNSUPPORTED_FORM),  // rep movsb
+        (&[0x90, 0xf3, 0xaa], false, crate::code_object::end_reason::UNSUPPORTED_FORM),  // rep stosb
+        (&[0x90, 0x8c, 0xc0], false, crate::code_object::end_reason::UNSUPPORTED_FORM),  // mov ax, es
+        (&[0x90, 0x9c], false, crate::code_object::end_reason::UNSUPPORTED_FORM),        // pushf
+        (&[0x90, 0xf7, 0xf1], false, crate::code_object::end_reason::UNSUPPORTED_FORM),  // div ecx
+        (&[0x90, 0xd1, 0xd0], false, crate::code_object::end_reason::UNSUPPORTED_FORM),  // rcl eax, 1
+        (&[0x90, 0x66, 0x0f, 0xc8], false, crate::code_object::end_reason::UNSUPPORTED_FORM), // 16-bit bswap
+        (&[0x90, 0xf0, 0x01, 0xc8], false, crate::code_object::end_reason::UNSUPPORTED_FORM), // lock add reg, reg
+        (&[0x90, 0xf0, 0x11, 0x0b], false, crate::code_object::end_reason::UNSUPPORTED_FORM), // lock adc [rbx], ecx
+        (&[0x90, 0xf0, 0x19, 0x0b], false, crate::code_object::end_reason::UNSUPPORTED_FORM), // lock sbb [rbx], ecx
+        (&[0x90, 0xf0, 0xf7, 0x1b], false, crate::code_object::end_reason::UNSUPPORTED_FORM), // lock neg [rbx]
+    ];
+    for &(seq, is_sys, er) in cuts {
+        let p = decode_block(CODE, seq, &cfg).unwrap();
+        assert_eq!((p.count, p.end_reason), (1, er), "{seq:02x?}");
+        let err = decode_block(CODE, &seq[1..], &cfg).unwrap_err();
+        assert_eq!(err.is_system, is_sys, "{seq:02x?}");
+    }
+}
+
+#[test]
+fn liveness_and_prologue_layout() {
+    let mut code = [0u8; 4096];
+    let mut sites = [unsafe { core::mem::zeroed() }; MAX_SITES];
+    let mut links = [LinkPoint::NONE; MAX_LINK_POINTS];
+
+    // Prologue 0 vs EL1 (prologue 6 => body_offset 32 == TIER0_BODY_OFFSET)
+    let block_bytes = [
+        0x48, 0x01, 0xc8, // add rax, rcx (live flags clobbered by next add => PF/AF/CF dead!)
+        0x48, 0x01, 0xd0, // add rax, rdx (last insn before exit => all flags + cf_inv=true live)
+    ];
+    let e0 = compile_block(CODE, &block_bytes, &EmitConfig::default(), &mut code, &mut sites, &mut links).unwrap();
+    assert_eq!(e0.body_offset, 8);
+    assert_eq!(&code[0..4], &[0, 0, 0, 0]);
+    assert_eq!(u32::from_le_bytes(code[4..8].try_into().unwrap()), NOP_WORD);
+
+    let e6 = compile_block(CODE, &block_bytes, &EmitConfig::EL1, &mut code, &mut sites, &mut links).unwrap();
+    assert_eq!(e6.body_offset, TIER0_BODY_OFFSET);
+    for off in (4..e6.body_offset as usize).step_by(4) {
+        assert_eq!(u32::from_le_bytes(code[off..off + 4].try_into().unwrap()), NOP_WORD);
+    }
+
+    // Liveness: check dead PF/AF elides x26/x27 writes on insn 0, INC skips mrs/rmif before ADD
+    let plan = decode_block(CODE, &[0x48, 0xff, 0xc0, 0x48, 0x01, 0xc8], &EmitConfig::default()).unwrap();
+    let mut live = [liveness::FlagInfo::default(); 2];
+    liveness::analyze_block(&plan.insns[..2], &mut live);
+    assert_eq!(live[0].live_out, 0); // ADD writes F_ALL so live_out[0] == 0!
+    assert_eq!(live[1].live_out, liveness::F_ALL);
+
+    // Site barrier before PUSH reg (`FF /6`): F_ALL must be live out of insn 0!
+    let plan_push = decode_block(CODE, &[0x48, 0x01, 0xc8, 0xff, 0xf3], &EmitConfig::default()).unwrap();
+    liveness::analyze_block(&plan_push.insns[..2], &mut live);
+    assert_eq!(live[0].live_out, liveness::F_ALL);
+}
+
+fn check_emitted_invariants(rip: u64, bytes: &[u8], cfg: &EmitConfig) -> EmittedBlock {
+    use crate::code_object::{NONE32, SEG_SS, WB_NONE, completion, kind};
+    use crate::execution::{DISPATCH_PLACEHOLDER, link_point};
+    use crate::pic::svc_slot;
+
+    let mut code = [0u8; 16 * 1024];
+    let mut sites = [unsafe { core::mem::zeroed() }; MAX_SITES];
+    let mut links = [LinkPoint::NONE; MAX_LINK_POINTS];
+    let e = compile_block(rip, bytes, cfg, &mut code, &mut sites, &mut links).unwrap();
+    assert_eq!(e.code_len % 4, 0);
+    assert!(e.body_offset as usize == 8 + 4 * cfg.prologue_words);
+    assert!(e.sites_len <= MAX_SITES);
+    assert!(e.links_len <= cfg.max_link_points);
+    assert_eq!(
+        u32::from_le_bytes(code[e.relink_branch_off as usize..e.relink_branch_off as usize + 4].try_into().unwrap()),
+        DISPATCH_PLACEHOLDER
+    );
+    if e.dispatch_exit != 0 {
+        assert_eq!(
+            u32::from_le_bytes(code[e.dispatch_exit as usize..e.dispatch_exit as usize + 4].try_into().unwrap()),
+            DISPATCH_PLACEHOLDER
+        );
+    }
+
+    let word_at = |off: u64| -> u32 {
+        let i = off as usize;
+        u32::from_le_bytes(code[i..i + 4].try_into().unwrap())
+    };
+    let svc_link_word = 0xd400_0001u32 | (u32::from(crate::execution::svc::LINK) << 5);
+    for lp in &links[..e.links_len] {
+        assert!(link_point(word_at, e.code_len, lp, false), "invalid link point {lp:?}");
+        assert_eq!(word_at(svc_slot(word_at, lp)), svc_link_word, "missing svc slot for {lp:?}");
+        assert!(canonical(lp.target), "non-canonical literal link target {:#x}", lp.target);
+    }
+
+    let mut prev_nat = None;
+    let sites_slice = &sites[..e.sites_len];
+    for s in sites_slice {
+        assert!(s.native_offset >= e.body_offset && s.native_offset < e.code_len);
+        assert_eq!(s.native_offset % 4, 0);
+        assert_eq!(s.writeback, WB_NONE);
+        assert!(s.segment <= SEG_SS);
+        assert_eq!(s.located, 1);
+        if let Some(prev) = prev_nat {
+            assert!(s.native_offset > prev, "non-ascending site offset: {prev} >= {}", s.native_offset);
+        }
+        prev_nat = Some(s.native_offset);
+
+        match s.kind {
+            kind::GUARD => assert_eq!(word_at(u64::from(s.native_offset)), 0xd420_0020),
+            kind::SPLIT => {
+                assert_eq!(word_at(u64::from(s.native_offset)), 0xd420_0040);
+                assert!(s.width > 1);
+                assert!(s.data_reg[0] > 1);
+                let paired = sites_slice.iter().find(|p| p.native_offset == s.guest_offset2);
+                assert!(paired.is_some(), "split site {s:?} has no paired store");
+                let store = paired.unwrap();
+                assert_eq!(store.width, s.width);
+                assert_eq!(store.data_reg[0], s.data_reg[0]);
+            }
+            kind::LOAD | kind::STORE => {
+                if s.guest_offset2 != NONE32 {
+                    assert!(completion(s).is_some(), "invalid MMIO completion on {s:?}");
+                }
+            }
+            _ => {}
+        }
+    }
+    e
+}
+
+#[test]
+fn structural_invariants_and_random_blocks() {
+    let cfg = EmitConfig::EL1;
+    // Curated corpus exercising all supported classes & prefixes
+    let corpus: &[&[u8]] = &[
+        &[0x48, 0x8b, 0x03, 0x48, 0x89, 0x4b, 0x08, 0xc3], // mov rax, [rbx]; mov [rbx+8], rcx; ret
+        &[0xf0, 0x48, 0x01, 0x0b, 0xf0, 0x48, 0x0f, 0xb1, 0x0b, 0x87, 0x03], // lock add; lock cmpxchg; xchg
+        &[0x64, 0x48, 0x8b, 0x04, 0x25, 0x28, 0, 0, 0, 0x65, 0x48, 0x89, 0x03], // fs/gs
+        &[0x74, 0x04, 0x75, 0x08, 0x0f, 0x8c, 0x10, 0, 0, 0, 0xeb, 0x02], // 3 jcc + jmp
+        &[0x48, 0xff, 0xd0], // call rax
+        &[0xff, 0x13],       // call [rbx]
+        &[0x48, 0xcf],       // iret (system refusal handled separately)
+        &[0x8f, 0x44, 0x24, 0x08, 0xc9, 0xc2, 0x10, 0x00], // pop [rsp+8]; leave; ret 16
+        &[0xd3, 0x03, 0xd2, 0x3b, 0xf0, 0x0f, 0xba, 0x2b, 3], // rol/sar by cl on [rbx]; lock bts [rbx], 3
+    ];
+    for &seq in corpus {
+        if seq == &[0x48, 0xcf] {
+            assert!(compile_block(CODE, seq, &cfg, &mut [0; 4096], &mut [unsafe { core::mem::zeroed() }; MAX_SITES], &mut [LinkPoint::NONE; MAX_LINK_POINTS]).is_err());
+        } else {
+            check_emitted_invariants(CODE, seq, &cfg);
+        }
+    }
+
+    // 20,000 random byte buffers: zero panics, all emitted blocks satisfy structural invariants.
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let mut compiled = 0usize;
+    let mut refused = 0usize;
+    for n in 0..20_000u32 {
+        let mut buf = [0u8; 64];
+        for b in buf.iter_mut() {
+            let r = rng.next();
+            *b = match r % 7 {
+                0 => [0x48, 0x4c, 0x66, 0xf0, 0xf3, 0x0f, 0x89, 0x8b, 0x01, 0x74, 0xc3, 0x90][(r >> 8) as usize % 12],
+                _ => (r >> 16) as u8,
+            };
+        }
+        let rip = if n % 11 == 0 { CODE + PAGE - 9 } else { CODE };
+        match decode_block(rip, &buf, &cfg) {
+            Ok(_) => {
+                check_emitted_invariants(rip, &buf, &cfg);
+                compiled += 1;
+            }
+            Err(_) => {
+                refused += 1;
+            }
+        }
+    }
+    assert!(compiled > 1_000 && refused > 1_000, "compiled={compiled} refused={refused}");
+}
+
+// ============================================================================
+// Apple Silicon Executable Differential Verification
+// ============================================================================
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+mod arm64_exec {
+    use super::*;
+    use crate::code_object::{SEG_DS, SEG_SS, Site, kind};
+    use crate::execution::{ARITHMETIC_FLAGS, DISPATCH_PLACEHOLDER, frame, guest_flags, native_flags, svc};
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug)]
+    struct JitState {
+        gpr: [u64; 16], // offset 0..128
+        pf: u64,        // offset 128
+        af: u64,        // offset 136
+        nzcv: u64,      // offset 144
+        exit_rip: u64,  // offset 152
+        exit_tag: u64,  // offset 160
+        frame_ptr: u64, // offset 168
+        scr: [u64; 5],  // offset 176..216 (x20..x24)
+    }
+
+    impl Default for JitState {
+        fn default() -> Self {
+            Self {
+                gpr: [0; 16],
+                pf: 0,
+                af: 0,
+                nzcv: 0,
+                exit_rip: 0,
+                exit_tag: 0,
+                frame_ptr: 0,
+                scr: [0; 5],
+            }
+        }
+    }
+
+    impl JitState {
+        fn read_a64_reg(&self, reg: u8) -> u64 {
+            match reg {
+                4 => self.gpr[0],
+                7 => self.gpr[1],
+                5 => self.gpr[2],
+                6 => self.gpr[3],
+                8 => self.gpr[4],
+                9 => self.gpr[5],
+                10 => self.gpr[6],
+                11 => self.gpr[7],
+                12 => self.gpr[8],
+                13 => self.gpr[9],
+                14 => self.gpr[10],
+                15 => self.gpr[11],
+                16 => self.gpr[12],
+                17 => self.gpr[13],
+                19 => self.gpr[14],
+                29 => self.gpr[15],
+                20..=24 => self.scr[usize::from(reg - 20)],
+                26 => self.pf,
+                27 => self.af,
+                28 => self.frame_ptr,
+                31 => 0,
+                _ => panic!("unexpected A64 register {reg}"),
+            }
+        }
+    }
+
+    core::arch::global_asm!(
+        ".globl _natemu_tier0_test_call",
+        "_natemu_tier0_test_call:",
+        "sub sp, sp, #112",
+        "stp x19, x20, [sp, #0]",
+        "stp x21, x22, [sp, #16]",
+        "stp x23, x24, [sp, #32]",
+        "stp x25, x26, [sp, #48]",
+        "stp x27, x28, [sp, #64]",
+        "stp x29, x30, [sp, #80]",
+        "str x0, [sp, #96]",
+        "mov x2, x1",
+        "ldr x3, [x0, #144]",
+        "msr nzcv, x3",
+        "ldr x26, [x0, #128]",
+        "ldr x27, [x0, #136]",
+        "ldr x28, [x0, #168]",
+        "mov x20, #0",
+        "mov x21, #0",
+        "mov x22, #0",
+        "mov x23, #0",
+        "mov x24, #0",
+        "ldr x4,  [x0, #0]",
+        "ldr x7,  [x0, #8]",
+        "ldr x5,  [x0, #16]",
+        "ldr x6,  [x0, #24]",
+        "ldr x8,  [x0, #32]",
+        "ldr x9,  [x0, #40]",
+        "ldr x10, [x0, #48]",
+        "ldr x11, [x0, #56]",
+        "ldr x12, [x0, #64]",
+        "ldr x13, [x0, #72]",
+        "ldr x14, [x0, #80]",
+        "ldr x15, [x0, #88]",
+        "ldr x16, [x0, #96]",
+        "ldr x17, [x0, #104]",
+        "ldr x19, [x0, #112]",
+        "ldr x29, [x0, #120]",
+        "mov x0, #0",
+        "mov x1, #0",
+        "mov x3, #0",
+        "blr x2",
+        "mrs x3, nzcv",
+        "ldr x1, [sp, #96]",
+        "str x3, [x1, #144]",
+        "str x0, [x1, #152]",
+        "str x2, [x1, #160]",
+        "str x26, [x1, #128]",
+        "str x27, [x1, #136]",
+        "str x4,  [x1, #0]",
+        "str x7,  [x1, #8]",
+        "str x5,  [x1, #16]",
+        "str x6,  [x1, #24]",
+        "str x8,  [x1, #32]",
+        "str x9,  [x1, #40]",
+        "str x10, [x1, #48]",
+        "str x11, [x1, #56]",
+        "str x12, [x1, #64]",
+        "str x13, [x1, #72]",
+        "str x14, [x1, #80]",
+        "str x15, [x1, #88]",
+        "str x16, [x1, #96]",
+        "str x17, [x1, #104]",
+        "str x19, [x1, #112]",
+        "str x29, [x1, #120]",
+        "str x20, [x1, #176]",
+        "str x21, [x1, #184]",
+        "str x22, [x1, #192]",
+        "str x23, [x1, #200]",
+        "str x24, [x1, #208]",
+        "ldp x19, x20, [sp, #0]",
+        "ldp x21, x22, [sp, #16]",
+        "ldp x23, x24, [sp, #32]",
+        "ldp x25, x26, [sp, #48]",
+        "ldp x27, x28, [sp, #64]",
+        "ldp x29, x30, [sp, #80]",
+        "add sp, sp, #112",
+        "ret",
+    );
+
+    unsafe extern "C" {
+        fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+        fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+        fn munmap(addr: *mut u8, len: usize) -> i32;
+        fn sys_icache_invalidate(start: *mut u8, len: usize);
+        fn natemu_tier0_test_call(state: *mut JitState, entry: *const u8);
+    }
+
+    const TAG_DISPATCH: u64 = 0x100;
+    const TAG_RELINK: u64 = 0x200;
+    const TAG_SITE_BASE: u64 = 0x1000;
+
+    #[derive(Clone, Debug)]
+    struct StagedBlock {
+        entry_off: usize,
+        relink_entry_off: usize,
+        sites: Vec<Site>,
+        links: Vec<LinkPoint>,
+    }
+
+    struct ExecArena {
+        ptr: *mut u8,
+        cap: usize,
+        len: usize,
+        sealed: bool,
+    }
+
+    impl ExecArena {
+        fn new(cap: usize) -> Self {
+            let aligned = (cap + 0x3fff) & !0x3fff;
+            let ptr = unsafe { mmap(core::ptr::null_mut(), aligned, 3, 0x1002, -1, 0) };
+            assert!(ptr as isize != -1, "mmap arena failed");
+            Self { ptr, cap: aligned, len: 0, sealed: false }
+        }
+
+        fn stage(&mut self, rip: u64, guest: &[u8], cfg: &EmitConfig) -> StagedBlock {
+            assert!(!self.sealed);
+            let mut code = [0u8; 16 * 1024];
+            let mut sites_arr = [unsafe { core::mem::zeroed() }; MAX_SITES];
+            let mut links_arr = [LinkPoint::NONE; MAX_LINK_POINTS];
+            let emitted = compile_block(rip, guest, cfg, &mut code, &mut sites_arr, &mut links_arr).unwrap();
+
+            let base = (self.len + 15) & !15;
+            let mut cursor = base + emitted.code_len as usize;
+            let stubs_needed = emitted.links_len + usize::from(emitted.dispatch_exit != 0) + 1 + emitted.sites_len;
+            assert!(cursor + stubs_needed * 8 <= self.cap, "ExecArena overflow");
+
+            unsafe {
+                core::ptr::copy_nonoverlapping(code.as_ptr(), self.ptr.add(base), emitted.code_len as usize);
+            }
+
+            let write_stub = |buf: *mut u8, cur: &mut usize, br_off: usize, tag: u16| unsafe {
+                let stub_off = *cur;
+                let movz = 0xd280_0002u32 | (u32::from(tag) << 5); // movz x2, #tag
+                let ret = 0xd65f_03c0u32;
+                core::ptr::copy_nonoverlapping(movz.to_le_bytes().as_ptr(), buf.add(stub_off), 4);
+                core::ptr::copy_nonoverlapping(ret.to_le_bytes().as_ptr(), buf.add(stub_off + 4), 4);
+                let disp = ((stub_off as isize - br_off as isize) >> 2) as i32;
+                let b_word = 0x1400_0000u32 | ((disp as u32) & 0x03ff_ffff);
+                core::ptr::copy_nonoverlapping(b_word.to_le_bytes().as_ptr(), buf.add(br_off), 4);
+                *cur += 8;
+            };
+
+            let svc_link_word = 0xd400_0001u32 | (u32::from(svc::LINK) << 5);
+            for (k, lp) in links_arr[..emitted.links_len].iter().enumerate() {
+                let mut svc_off = None;
+                for delta in (0..=16).step_by(4) {
+                    let o = lp.offset as usize + delta;
+                    if o + 4 <= emitted.code_len as usize
+                        && u32::from_le_bytes(code[o..o + 4].try_into().unwrap()) == svc_link_word
+                    {
+                        svc_off = Some(base + o);
+                        break;
+                    }
+                }
+                write_stub(self.ptr, &mut cursor, svc_off.expect("svc #LINK"), k as u16);
+            }
+
+            if emitted.dispatch_exit != 0 {
+                assert_eq!(
+                    u32::from_le_bytes(code[emitted.dispatch_exit as usize..emitted.dispatch_exit as usize + 4].try_into().unwrap()),
+                    DISPATCH_PLACEHOLDER
+                );
+                write_stub(self.ptr, &mut cursor, base + emitted.dispatch_exit as usize, TAG_DISPATCH as u16);
+            }
+            write_stub(self.ptr, &mut cursor, base + emitted.relink_branch_off as usize, TAG_RELINK as u16);
+
+            for (s_idx, s) in sites_arr[..emitted.sites_len].iter().enumerate() {
+                if matches!(s.kind, kind::GUARD | kind::SPLIT) {
+                    write_stub(
+                        self.ptr,
+                        &mut cursor,
+                        base + s.native_offset as usize,
+                        (TAG_SITE_BASE + s_idx as u64) as u16,
+                    );
+                }
+            }
+            self.len = cursor;
+
+            StagedBlock {
+                entry_off: base + emitted.body_offset as usize,
+                relink_entry_off: base + emitted.relink_stub_off as usize,
+                sites: sites_arr[..emitted.sites_len].to_vec(),
+                links: links_arr[..emitted.links_len].to_vec(),
+            }
+        }
+
+        fn seal(&mut self) {
+            assert!(!self.sealed);
+            unsafe {
+                assert_eq!(mprotect(self.ptr, self.cap, 5), 0, "mprotect RX");
+                sys_icache_invalidate(self.ptr, self.len);
+            }
+            self.sealed = true;
+        }
+
+        fn run(&self, blk: &StagedBlock, state: &mut JitState) {
+            assert!(self.sealed);
+            unsafe {
+                natemu_tier0_test_call(state as *mut JitState, self.ptr.add(blk.entry_off));
+            }
+        }
+
+        fn run_relink(&self, blk: &StagedBlock, state: &mut JitState) {
+            assert!(self.sealed);
+            unsafe {
+                natemu_tier0_test_call(state as *mut JitState, self.ptr.add(blk.relink_entry_off));
+            }
+        }
+    }
+
+    impl Drop for ExecArena {
+        fn drop(&mut self) {
+            unsafe {
+                munmap(self.ptr, self.cap);
+            }
+        }
+    }
+
+    fn init_state_with_flags(rflags: u64, frame_buf: &mut [u8; 0x500]) -> JitState {
+        let (nzcv, pf, af) = native_flags(rflags);
+        frame_buf.fill(0);
+        frame_buf[frame::DF as usize] = if rflags & DF != 0 { 0xff } else { 1 };
+        JitState {
+            pf,
+            af,
+            nzcv,
+            frame_ptr: frame_buf.as_mut_ptr() as u64,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn exec_matches_interp_vectors_5408() {
+        const VECTORS: &str = include_str!("../../tests/interp_vectors.txt");
+        let names = [
+            "add", "or", "adc", "sbb", "and", "sub", "xor", "cmp", "test", "inc", "dec", "shl", "shr", "sar", "bt",
+            "bts", "btr", "btc", "xadd",
+        ];
+
+        // Build and stage the 19 x 3 = 57 unique x86 register-form encodings once in a sealed arena.
+        let mut arena = ExecArena::new(128 * 1024);
+        let mut staged: [[Option<StagedBlock>; 4]; 19] = core::array::from_fn(|_| core::array::from_fn(|_| None));
+        let cfg = EmitConfig::EL1;
+        for o in 0..19usize {
+            for sz in [1u8, 2, 4] {
+                let mut code = Vec::new();
+                if sz == 2 {
+                    code.push(0x66);
+                }
+                match o {
+                    0..=7 => {
+                        let base_op = ((o as u8) << 3) | u8::from(sz != 1);
+                        code.extend_from_slice(&[base_op, 0xc8]); // op eax/ax/al, ecx/cx/cl
+                    }
+                    8 => code.extend_from_slice(&[0x84 | u8::from(sz != 1), 0xc8]), // test al/ax/eax, cl/cx/ecx
+                    9 => code.extend_from_slice(&[0xfe | u8::from(sz != 1), 0xc0]), // inc al/ax/eax
+                    10 => code.extend_from_slice(&[0xfe | u8::from(sz != 1), 0xc8]), // dec al/ax/eax
+                    11..=13 => {
+                        let g = match o {
+                            11 => 4u8,
+                            12 => 5,
+                            _ => 7,
+                        };
+                        code.extend_from_slice(&[0xd2 | u8::from(sz != 1), 0xc0 | (g << 3)]); // shl/shr/sar rm, cl
+                    }
+                    14..=17 if sz != 1 => {
+                        let op2 = match o {
+                            14 => 0xa3u8,
+                            15 => 0xab,
+                            16 => 0xb3,
+                            _ => 0xbb,
+                        };
+                        code.extend_from_slice(&[0x0f, op2, 0xc8]); // bt/bts/btr/btc ax/eax, cx/ecx
+                    }
+                    18 => code.extend_from_slice(&[0x0f, 0xc0 | u8::from(sz != 1), 0xc8]), // xadd al/ax/eax, cl/cx/ecx
+                    _ => continue,
+                }
+                staged[o][usize::from(sz - 1)] = Some(arena.stage(CODE, &code, &cfg));
+            }
+        }
+        arena.seal();
+
+        let mut frame_buf = [0u8; 0x500];
+        let mut tested = 0usize;
+        for line in VECTORS.lines().filter(|l| !l.starts_with('#')) {
+            let f: Vec<&str> = line.split(' ').collect();
+            let hex = |s: &str| u32::from_str_radix(s, 16).unwrap();
+            let o = names.iter().position(|&n| n == f[0]).unwrap();
+            let sz = (f[1].parse::<u32>().unwrap() / 8) as u8;
+            let (a, b, flags, result, b_out, flags_out) =
+                (hex(f[2]), hex(f[3]), hex(f[4]), hex(f[5]), hex(f[6]), hex(f[7]));
+            let blk = staged[o][usize::from(sz - 1)].as_ref().expect("staged");
+
+            let mut st = init_state_with_flags(u64::from(flags), &mut frame_buf);
+            st.gpr[0] = u64::from(a);
+            st.gpr[1] = u64::from(b);
+            arena.run(blk, &mut st);
+            assert!(st.exit_tag == 0, "unexpected trap tag {:#x} on {line}", st.exit_tag);
+
+            let mask = match sz {
+                1 => 0xffu64,
+                2 => 0xffffu64,
+                _ => 0xffff_ffffu64,
+            };
+            let got_a = st.gpr[0] & mask;
+            let got_b = st.gpr[1] & 0xffff_ffff;
+            let got_flags = guest_flags(u64::from(flags), st.nzcv, st.pf, st.af, true) as u32;
+
+            let (count, bits) = (b & 31, u32::from(sz) * 8);
+            let undef = match o {
+                1 | 4 | 6 | 8 => AF as u32,
+                11..=13 if count == 0 => 0,
+                11..=13 => {
+                    (AF as u32)
+                        | if count != 1 { OF as u32 } else { 0 }
+                        | if o != 13 && count >= bits { CF as u32 } else { 0 }
+                }
+                14..=17 => (OF | SF | AF | PF) as u32,
+                _ => 0,
+            };
+            let defined = (ARITHMETIC_FLAGS as u32) & !undef;
+            assert_eq!(got_a, u64::from(result), "result mismatch: {line}");
+            assert_eq!(got_b, u64::from(if o == 18 { b_out } else { b }), "b_out mismatch: {line}");
+            assert_eq!(got_flags & defined, flags_out & defined, "flags mismatch: {line} (got {got_flags:#x}, want {flags_out:#x})");
+            tested += 1;
+        }
+        assert_eq!(tested, 5408);
+    }
+
+    struct HostRam {
+        base: *mut u8,
+        guest_base: u64,
+        len: usize,
+    }
+
+    impl HostRam {
+        fn new(guest_base: u64, len: usize) -> Self {
+            let aligned = (len + 0x3fff) & !0x3fff;
+            let base = unsafe { mmap(core::ptr::null_mut(), aligned, 3, 0x1002, -1, 0) };
+            assert!(base as isize != -1);
+            // Actually we store guest VA == raw pointer in GPRs for direct EL1 execution!
+            // Keep `guest_base` unused (or map directly using host address of buffer!).
+            let _ = guest_base;
+            Self { base, guest_base: base as u64, len: aligned }
+        }
+        fn va(&self, off: usize) -> u64 {
+            assert!(off < self.len);
+            self.guest_base + off as u64
+        }
+        fn read_u64(&self, off: usize) -> u64 {
+            unsafe { core::ptr::read_unaligned(self.base.add(off).cast::<u64>()) }
+        }
+        fn write_u64(&mut self, off: usize, v: u64) {
+            unsafe { core::ptr::write_unaligned(self.base.add(off).cast::<u64>(), v) }
+        }
+        fn read_bytes(&self, off: usize, len: usize) -> Vec<u8> {
+            let mut out = vec![0u8; len];
+            unsafe { core::ptr::copy_nonoverlapping(self.base.add(off), out.as_mut_ptr(), len) };
+            out
+        }
+    }
+
+    impl Drop for HostRam {
+        fn drop(&mut self) {
+            unsafe {
+                munmap(self.base, self.len);
+            }
+        }
+    }
+
+    struct InterpRam32 {
+        base32: u32,
+        bytes: Vec<u8>,
+    }
+
+    impl InterpRam32 {
+        fn new(base32: u32, len: usize) -> Self {
+            Self { base32, bytes: vec![0; len] }
+        }
+        fn off(&self, linear: u32) -> usize {
+            (linear - self.base32) as usize
+        }
+        fn write_u64(&mut self, off: usize, v: u64) {
+            self.bytes[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        fn read_u64(&self, off: usize) -> u64 {
+            u64::from_le_bytes(self.bytes[off..off + 8].try_into().unwrap())
+        }
+    }
+
+    impl reference::Memory for InterpRam32 {
+        fn check(&mut self, linear: u32, size: u32, _write: bool) -> Result<(), reference::Exit> {
+            let off = linear.wrapping_sub(self.base32) as usize;
+            assert!(off + size as usize <= self.bytes.len());
+            Ok(())
+        }
+        fn read(&mut self, linear: u32, size: u8) -> u32 {
+            let off = self.off(linear);
+            let mut v = 0u32;
+            for k in 0..usize::from(size) {
+                v |= u32::from(self.bytes[off + k]) << (8 * k);
+            }
+            v
+        }
+        fn write(&mut self, linear: u32, size: u8, value: u32) {
+            let off = self.off(linear);
+            for k in 0..usize::from(size) {
+                self.bytes[off + k] = (value >> (8 * k)) as u8;
+            }
+        }
+        fn compare_exchange(&mut self, linear: u32, size: u8, old: u32, new: u32) -> u32 {
+            let cur = reference::Memory::read(self, linear, size);
+            if cur == old {
+                reference::Memory::write(self, linear, size, new);
+            }
+            cur
+        }
+    }
+
+    fn interp_flat_cpu(rip: u64, rflags: u64, gpr: [u64; 16]) -> crate::execution::Cpu {
+        use crate::execution::{CR0_PE, DR_RESET, FCW_INIT, LDTR_RESET, MXCSR_RESET, Segment, TABLE_RESET, TR_RESET};
+        let seg = |selector: u16, attributes: u16| Segment {
+            selector,
+            attributes,
+            limit: u32::MAX,
+            base: 0,
+        };
+        crate::execution::Cpu {
+            gpr,
+            rip,
+            rflags: rflags | 2,
+            cr0: CR0_PE,
+            cr3: 0,
+            cr4: 0,
+            efer: 0,
+            cpl: 0,
+            cr2: 0,
+            cr8: 0,
+            dr: DR_RESET,
+            seg: [
+                seg(0x10, 0xc093),
+                seg(0x08, 0xc09b),
+                seg(0x10, 0xc093),
+                seg(0x10, 0xc093),
+                seg(0x10, 0xc093),
+                seg(0x10, 0xc093),
+            ],
+            ldtr: LDTR_RESET,
+            tr: TR_RESET,
+            gdtr: TABLE_RESET,
+            idtr: TABLE_RESET,
+            mov_ss: 0,
+            xmm: [[0; 2]; 16],
+            mxcsr: MXCSR_RESET,
+            fcw: FCW_INIT,
+            xcr0: 1,
+            no_afp: 0,
+            accurate_fp: 0,
+            stack_traps: 0,
+        }
+    }
+
+    #[test]
+    fn exec_matches_boot_interp_blocks() {
+        use crate::execution::SREG_DS;
+        use crate::interp::{Insn as InterpInsn, NO_REG as I_NO_REG, Operand, kind as ikind, op as iop};
+        let imm32 = |v: u32| Operand { kind: ikind::IMM, reg: 0, size: 4, pad: 0, value: v };
+        let imm1 = |v: u32| Operand { kind: ikind::IMM, reg: 0, size: 1, pad: 0, value: v };
+        let r32 = |r: u8| Operand { kind: ikind::REG, reg: r, size: 4, pad: 0, value: 0 };
+        let r8 = |r: u8| Operand { kind: ikind::REG, reg: r, size: 1, pad: 0, value: 0 };
+        let m32 = Operand { kind: ikind::MEM, reg: 0, size: 4, pad: 0, value: 0 };
+        let mk = |o: u8, length: u8, ops: [Operand; 3], base: u8, index: u8, scale: u8, disp: u32| InterpInsn {
+            op: o,
+            length,
+            size: 4,
+            address: 4,
+            segment: SREG_DS as u8,
+            lock: 0,
+            cc: 0,
+            pad: 0,
+            operands: ops,
+            base,
+            index,
+            scale,
+            pad2: 0,
+            disp,
+            bytes: [0; 16],
+        };
+
+        // Block 1: multi-instruction arithmetic, shifts, INC/DEC CF-preservation, memory RMW, Jcc not-taken & taken!
+        let code1: &[u8] = &[
+            0x01, 0xc8,                   // add eax, ecx
+            0xff, 0xc3,                   // inc ebx (preserves CF!)
+            0x11, 0xd0,                   // adc eax, edx
+            0x29, 0x37,                   // sub [edi], esi
+            0xd3, 0xe0,                   // shl eax, cl
+            0x0f, 0xba, 0x6f, 0x04, 0x03, // bts [edi+4], 3
+            0x8d, 0x74, 0x8b, 0x10,       // lea esi, [ebx + ecx*4 + 16]
+            0x85, 0xc0,                   // test eax, eax
+            0x74, 0x20,                   // jz +0x20
+            0x0f, 0xc1, 0x1f,             // xadd [edi], ebx
+        ];
+        let mut arena = ExecArena::new(64 * 1024);
+        let blk1 = arena.stage(CODE, code1, &EmitConfig::EL1);
+        arena.seal();
+
+        let mut jit_ram = HostRam::new(DATA, 4096);
+        let data32 = 0x10_0000u32;
+        let mut interp_ram = InterpRam32::new(data32, 4096);
+        let mut frame_buf = [0u8; 0x500];
+        let p32 = reference::Context {
+            protected: true,
+            code32: true,
+            stack32: true,
+            cpl: 0,
+        };
+
+        for &(eax, ecx, edx, ebx, esi, mem0, mem4, rf_in) in &[
+            (0xffff_fff0u64, 0x21u64, 5u64, 7u64, 3u64, 100u64, 0u64, 2u64),
+            (0x0000_0000u64, 0x00u64, 0u64, 9u64, 0u64, 50u64, 8u64, 2u64 | CF), // CL=0, ZF taken!
+            (0x8000_0001u64, 0x03u64, 2u64, 0xffff_ffffu64, 10u64, 10u64, 0xffu64, 2u64 | CF | AF | OF),
+        ] {
+            let mut gpr = [0u64; 16];
+            gpr[0] = eax;
+            gpr[1] = ecx;
+            gpr[2] = edx;
+            gpr[3] = ebx;
+            gpr[6] = esi;
+            let mut st = init_state_with_flags(rf_in, &mut frame_buf);
+            st.gpr = gpr;
+            st.gpr[7] = jit_ram.va(0x100);
+            jit_ram.write_u64(0x100, mem0 | (mem4 << 32));
+
+            arena.run(&blk1, &mut st);
+
+            // Step identical instruction stream in boot interpreter `interp::exec::step` (32-bit flat)
+            let mut igpr = gpr;
+            igpr[7] = u64::from(data32 + 0x100);
+            interp_ram.write_u64(0x100, mem0 | (mem4 << 32));
+            let mut cpu = interp_flat_cpu(CODE, rf_in, igpr);
+
+            let none = Operand::NONE;
+            let mut jcc = mk(iop::JCC, 2, [imm32(0x20), none, none], I_NO_REG, I_NO_REG, 0, 0);
+            jcc.cc = 4;
+            let seq = [
+                mk(iop::ADD, 2, [r32(0), r32(1), none], I_NO_REG, I_NO_REG, 0, 0),
+                mk(iop::INC, 2, [r32(3), none, none], I_NO_REG, I_NO_REG, 0, 0),
+                mk(iop::ADC, 2, [r32(0), r32(2), none], I_NO_REG, I_NO_REG, 0, 0),
+                mk(iop::SUB, 2, [m32, r32(6), none], 7, I_NO_REG, 0, 0),
+                mk(iop::SHL, 2, [r32(0), r8(1), none], I_NO_REG, I_NO_REG, 0, 0),
+                mk(iop::BTS, 5, [m32, imm1(3), none], 7, I_NO_REG, 0, 4),
+                mk(iop::LEA, 4, [r32(6), m32, none], 3, 1, 2, 16),
+                mk(iop::TEST, 2, [r32(0), r32(0), none], I_NO_REG, I_NO_REG, 0, 0),
+                jcc,
+                mk(iop::XADD, 3, [m32, r32(3), none], 7, I_NO_REG, 0, 0),
+            ];
+            for ins in &seq {
+                let prev_rip = cpu.rip;
+                reference::step(&mut cpu, p32, ins, &mut interp_ram).unwrap();
+                if ins.op == iop::JCC && cpu.rip != prev_rip + 2 {
+                    break;
+                }
+            }
+
+            assert_eq!(st.exit_rip, cpu.rip);
+            for r in 0..8 {
+                if r != 7 {
+                    assert_eq!(st.gpr[r] & 0xffff_ffff, cpu.gpr[r] & 0xffff_ffff, "gpr[{r}] mismatch");
+                }
+            }
+            assert_eq!(jit_ram.read_u64(0x100), interp_ram.read_u64(0x100), "RAM mismatch");
+            let got_f = guest_flags(rf_in, st.nzcv, st.pf, st.af, true) as u32;
+            let defined = if cpu.rip == CODE + 23 + 0x20 { (ARITHMETIC_FLAGS & !AF) as u32 } else { ARITHMETIC_FLAGS as u32 };
+            assert_eq!(got_f & defined, (cpu.rflags as u32) & defined, "flags mismatch");
+        }
+    }
+
+    #[test]
+    fn exec_covers_64bit_isa_and_atomics() {
+        let mut ram = HostRam::new(DATA, 16 * 1024);
+        let mut arena = ExecArena::new(128 * 1024);
+        let cfg = EmitConfig::EL1;
+
+        // 1. High-8 (AH..BH), MOVZX, MOVSX, MOVSXD, BSWAP, CBW/CWDE/CDQE, CWD/CDQ/CQO, CLC/CMC/STC, CLD/STD
+        let b1 = arena.stage(CODE, &[
+            0xb8, 0x78, 0x56, 0x34, 0x12, // mov eax, 0x12345678
+            0x80, 0xc4, 0x10,             // add ah, 0x10 -> 0x66 (eax = 0x12346678)
+            0x0f, 0xb6, 0xdc,             // movzx ebx, ah -> 0x66
+            0x48, 0x63, 0xc8,             // movsxd rcx, eax
+            0x48, 0x0f, 0xc9,             // bswap rcx
+            0x66, 0x98,                   // cbw (ax = sign_ext(al=0x78) = 0x0078)
+            0x48, 0x98,                   // cdqe
+            0x48, 0x99,                   // cqo (rdx = 0)
+            0xf8, 0xf5,                   // clc; cmc => CF=1
+            0xfd,                         // std => DF=1
+        ], &cfg);
+
+        // 2. Stack: PUSH imm8, PUSH r64, POP r64, PUSH r/m64, POP [rsp+8], CALL rel32 + LEAVE + RET
+        let b2_call = arena.stage(CODE, &[
+            0x6a, 0x2a,                   // push 0x2a
+            0x48, 0x89, 0xe5,             // mov rbp, rsp
+            0xff, 0x34, 0x24,             // push qword ptr [rsp]
+            0x8f, 0x44, 0x24, 0x08,       // pop qword ptr [rsp+8]
+            0xe8, 0x10, 0x00, 0x00, 0x00, // call +0x10 (callee at CODE + 17 + 0x10)
+        ], &cfg);
+        let b2_ret = arena.stage(CODE + 33, &[
+            0xc9,                         // leave (rsp = rbp + 8, pop rbp)
+            0xc2, 0x08, 0x00,             // ret 8
+        ], &cfg);
+
+        // 3. Conditional: CMOVcc + SETcc + multi-Jcc (including PF-based JP/JNP & CF+ZF JBE/JA!)
+        let b3_cond = arena.stage(CODE, &[
+            0x48, 0x39, 0xd8,             // cmp rax, rbx (0x0f - 0x10 => CF=1, SF=1, PF=0 (0xff has 8 bits -> PF=1! wait -1 = 0xff => even parity => PF=1!))
+            0x0f, 0x42, 0xc9,             // cmovb ecx, ecx (self nop)
+            0x0f, 0x46, 0xca,             // cmovbe ecx, edx (CF=1 => takes edx!)
+            0x0f, 0x9a, 0x07,             // setp byte ptr [rdi] (PF=1 => 1)
+            0x7a, 0x40,                   // jp +0x40 (taken!)
+        ], &cfg);
+
+        // 4. IMUL 1/2/3-op, MUL, ROL/ROR, BSF/BSR/TZCNT/LZCNT
+        let b4_scan = arena.stage(CODE, &[
+            0x48, 0x6b, 0xc0, 0xfb,       // imul rax, rax, -5
+            0x48, 0x0f, 0xaf, 0xc3,       // imul rax, rbx
+            0x48, 0xf7, 0xe1,             // mul rcx (sets rdx = high64)
+            0xc0, 0xc0, 0x03,             // rol al, 3
+            0x48, 0xc1, 0xc9, 0x05,       // ror rcx, 5
+            0x48, 0x0f, 0xbc, 0xf3,       // bsf rsi, rbx
+            0x4d, 0x0f, 0xbd, 0xd3,       // bsr r10, r11
+            0x4d, 0x0f, 0xbc, 0xe1,       // bsf r12, r9 (src=0 -> r12 unchanged!)
+            0xf3, 0x48, 0x0f, 0xbd, 0xff, // lzcnt rdi, rdi
+            0xf3, 0x4d, 0x0f, 0xbc, 0xc1, // tzcnt r8, r9 (src=0 -> r8=64, CF=1, ZF=0)
+        ], &cfg);
+        let b4_tz1 = arena.stage(CODE, &[
+            0xf3, 0x48, 0x0f, 0xbc, 0xc0, // tzcnt rax, rax (src=1 -> rax=0, ZF=1, CF=0)
+        ], &cfg);
+
+        // 5. FS:/GS: + Option 2B-lite atomics + XCHG [mem] + LOCK BTS/BTR/BTC + CMPXCHG match/mismatch
+        let b5_atom = arena.stage(CODE, &[
+            0x64, 0x48, 0x8b, 0x04, 0x25, 0x10, 0, 0, 0, // mov rax, fs:[0x10]
+            0x65, 0x48, 0x03, 0x04, 0x25, 0x18, 0, 0, 0, // add rax, gs:[0x18]
+            0x87, 0x1f,                   // xchg [rdi], ebx
+            0xf0, 0x48, 0x01, 0x4f, 0x08, // lock add [rdi+8], rcx
+            0xf0, 0x80, 0x67, 0x10, 0x0f, // lock and byte ptr [rdi+16], 0x0f
+            0xf0, 0x48, 0xff, 0x4f, 0x18, // lock dec qword ptr [rdi+24]
+            0xf0, 0x48, 0xf7, 0x57, 0x20, // lock not qword ptr [rdi+32]
+            0xf0, 0x0f, 0xc1, 0x77, 0x28, // lock xadd [rdi+40], esi
+            0xf0, 0x48, 0x0f, 0xb1, 0x57, 0x30, // lock cmpxchg [rdi+48], rdx (match)
+            0xf0, 0x66, 0x0f, 0xba, 0x6f, 0x38, 0x09, // lock bts word ptr [rdi+56], 9
+            0xf0, 0x48, 0x0f, 0xba, 0x77, 0x40, 0x02, // lock btr qword ptr [rdi+64], 2
+            0xf0, 0x0f, 0xba, 0x7f, 0x48, 0x01, // lock btc dword ptr [rdi+72], 1
+            0xf0, 0x48, 0x0f, 0xb1, 0x57, 0x50, // lock cmpxchg [rdi+80], rdx (mismatch -> rax = [rdi+80])
+        ], &cfg);
+        arena.seal();
+
+        let mut fb = [0u8; 0x500];
+
+        // Run b1
+        let mut st = init_state_with_flags(2, &mut fb);
+        st.gpr[0] = 0xffff_ffff_0000_0000;
+        arena.run(&b1, &mut st);
+        assert_eq!(st.gpr[0], 0x1234_0078);
+        assert_eq!(st.gpr[2], 0);
+        assert_eq!(st.gpr[3], 0x66);
+        assert_eq!(st.gpr[1], (0x12346678u64).swap_bytes());
+        assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & CF, CF);
+        assert_eq!(fb[frame::DF as usize], 0xff);
+
+        // Run b2_call -> b2_ret
+        let mut st = init_state_with_flags(2, &mut fb);
+        st.gpr[4] = ram.va(0x800);
+        st.gpr[5] = 0x1111_2222_3333_4444;
+        arena.run(&b2_call, &mut st);
+        assert_eq!(st.exit_rip, CODE + 33);
+        assert_eq!(st.gpr[5], ram.va(0x7f8));
+        assert_eq!(st.gpr[4], ram.va(0x7f0));
+        assert_eq!(ram.read_u64(0x7f8), 0x2a);      // push 0x2a; push [rsp]; pop [rsp+8] -> arg 0x2a
+        assert_eq!(ram.read_u64(0x7f0), CODE + 17); // pushed call return address
+        // Simulate callee prologue `push rbp; mov rbp, rsp` before running b2_ret (`leave; ret 8`)
+        ram.write_u64(0x7e8, 0xaaaa_bbbb_cccc_dddd);
+        st.gpr[5] = ram.va(0x7e8);
+        arena.run(&b2_ret, &mut st);
+        assert_eq!(st.exit_rip, CODE + 17);
+        assert_eq!(st.gpr[5], 0xaaaa_bbbb_cccc_dddd);
+        assert_eq!(st.gpr[4], ram.va(0x800));
+
+        // Run b3_cond
+        let mut st = init_state_with_flags(2, &mut fb);
+        st.gpr[0] = 0x0f;
+        st.gpr[3] = 0x10; // rax - rbx = -1 -> low byte 0xff -> PF=1, CF=1
+        st.gpr[1] = 0x1111_2222_3333_4444;
+        st.gpr[2] = 0xdead_beef_cafe_babe;
+        st.gpr[7] = ram.va(0x400);
+        arena.run(&b3_cond, &mut st);
+        assert_eq!(st.gpr[1], 0xcafe_babe);
+        assert_eq!(ram.read_bytes(0x400, 1)[0], 1);
+        assert_eq!(st.exit_rip, CODE + 14 + 0x40);
+        assert!(b3_cond.links.iter().any(|l| l.target == CODE + 14 + 0x40));
+
+        // Run b4_scan
+        let mut st = init_state_with_flags(2, &mut fb);
+        st.gpr[0] = 7;
+        st.gpr[3] = 0x1000; // bit 12
+        st.gpr[1] = 0x2000;
+        st.gpr[7] = 0x0000_0100_0000_0000; // lzcnt64 = 23
+        st.gpr[11] = 0x0040_0000;          // r11 bit 22 -> bsr = 22
+        st.gpr[9] = 0;                     // r9 = 0 -> bsf r12 leaves r12; tzcnt r8 = 64
+        st.gpr[12] = 0x5555_6666_7777_8888;
+        arena.run(&b4_scan, &mut st);
+        assert_eq!(st.gpr[6], 12);
+        assert_eq!(st.gpr[10], 22);
+        assert_eq!(st.gpr[12], 0x5555_6666_7777_8888);
+        assert_eq!(st.gpr[7], 23);
+        assert_eq!(st.gpr[8], 64);
+        assert_eq!(st.gpr[2], 0x1fff);
+        assert_eq!(st.gpr[1], (0x2000u64).rotate_right(5));
+        assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & (ZF | CF), CF);
+
+        let mut st = init_state_with_flags(2 | CF, &mut fb);
+        st.gpr[0] = 1;
+        arena.run(&b4_tz1, &mut st);
+        assert_eq!(st.gpr[0], 0);
+        assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & (ZF | CF), ZF);
+
+        // Run b5_atom (FS, GS, XCHG, LOCK ADD/AND/DEC/NOT/XADD/CMPXCHG/BTS/BTR/BTC)
+        let fs_base = ram.va(0x1000);
+        let gs_base = ram.va(0x1200);
+        ram.write_u64(0x1010, 0x0000_0000_0000_1000);
+        ram.write_u64(0x1218, 0x0000_0000_0000_2000); // expected rax = 0x3000
+        let base_off = 0x2000usize;
+        ram.write_u64(base_off, 0x1111_2222);
+        ram.write_u64(base_off + 8, 100);
+        ram.write_u64(base_off + 16, 0xab);
+        ram.write_u64(base_off + 24, 0);
+        ram.write_u64(base_off + 32, 0x0f0f);
+        ram.write_u64(base_off + 40, 50);
+        ram.write_u64(base_off + 48, 0x3000); // matches rax -> replaced with rdx!
+        ram.write_u64(base_off + 56, 0x0001); // bit 9 set -> 0x0201
+        ram.write_u64(base_off + 64, 0x000f); // bit 2 cleared -> 0x000b
+        ram.write_u64(base_off + 72, 0x0003); // bit 1 flipped -> 0x0001
+        ram.write_u64(base_off + 80, 0x1234_5678_9abc_def0); // mismatches rax (0x3000) -> rax gets this!
+
+        let mut st = init_state_with_flags(2, &mut fb);
+        fb[frame::FS_BASE as usize..frame::FS_BASE as usize + 8].copy_from_slice(&fs_base.to_le_bytes());
+        fb[frame::GS_BASE as usize..frame::GS_BASE as usize + 8].copy_from_slice(&gs_base.to_le_bytes());
+        st.gpr[7] = ram.va(base_off);
+        st.gpr[3] = 0x9999_8888;
+        st.gpr[1] = 25;
+        st.gpr[6] = 7;
+        st.gpr[2] = 0x7777_6666_5555_4444;
+        arena.run(&b5_atom, &mut st);
+        assert_eq!(st.gpr[3], 0x1111_2222);
+        assert_eq!(ram.read_u64(base_off) & 0xffff_ffff, 0x9999_8888);
+        assert_eq!(ram.read_u64(base_off + 8), 125);
+        assert_eq!(ram.read_u64(base_off + 16) & 0xff, 0x0b);
+        assert_eq!(ram.read_u64(base_off + 24), u64::MAX);
+        assert_eq!(ram.read_u64(base_off + 32), !0x0f0fu64);
+        assert_eq!(st.gpr[6] & 0xffff_ffff, 50);
+        assert_eq!(ram.read_u64(base_off + 40) & 0xffff_ffff, 57);
+        assert_eq!(ram.read_u64(base_off + 48), 0x7777_6666_5555_4444);
+        assert_eq!(ram.read_u64(base_off + 56) & 0xffff, 0x0201);
+        assert_eq!(ram.read_u64(base_off + 64), 0x000b);
+        assert_eq!(ram.read_u64(base_off + 72) & 0xffff_ffff, 0x0001);
+        assert_eq!(st.gpr[0], 0x1234_5678_9abc_def0);
+        assert_eq!(ram.read_u64(base_off + 80), 0x1234_5678_9abc_def0);
+        assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & ZF, 0);
+    }
+
+    #[test]
+    fn exec_fault_contracts_and_relink_stub() {
+        let mut ram = HostRam::new(DATA, 16 * 1024);
+        let mut arena = ExecArena::new(64 * 1024);
+        let cfg = EmitConfig::EL1;
+
+        // 1. Page-crossing split-store on PUSH / MOV / ADD [mem] -> SPLIT site triggers BEFORE RSP/flags commit!
+        let b_split = arena.stage(CODE, &[
+            0x01, 0x44, 0x24, 0x08, // add [rsp+8], eax (dummy 4B store)
+            0x48, 0x89, 0x1f,       // mov [rdi], rbx -> splits if rdi & 0xfff >= 0xff9!
+        ], &cfg);
+        let b_push_split = arena.stage(CODE, &[
+            0x50, // push rax -> splits if rsp & 0xfff in 1..=7!
+        ], &cfg);
+
+        // 2. Non-canonical GUARD on RET and CALL reg (must fault BEFORE popping/pushing RSP!)
+        let b_ret = arena.stage(CODE, &[0xc3], &cfg);
+        let b_call = arena.stage(CODE, &[0xff, 0xd0], &cfg); // call rax
+
+        arena.seal();
+        let mut fb = [0u8; 0x500];
+
+        // Split test: rdi at page offset 0xffc (last 4 bytes of page 0x1000) for an 8-byte store!
+        let page_end = (ram.va(0x1000) + 0xfff) & !0xfff;
+        let split_va = page_end + 0xffc;
+        let mut st = init_state_with_flags(2 | CF | ZF, &mut fb);
+        st.gpr[4] = ram.va(0x200); // rsp safe for insn 0
+        st.gpr[0] = 5;
+        st.gpr[3] = 0x1234_5678_9abc_def0;
+        st.gpr[7] = split_va;
+        arena.run(&b_split, &mut st);
+        assert!(st.exit_tag >= TAG_SITE_BASE);
+        let s_idx = (st.exit_tag - TAG_SITE_BASE) as usize;
+        let site = b_split.sites[s_idx];
+        assert_eq!(site.kind, kind::SPLIT);
+        assert_eq!(site.width, 8);
+        assert_eq!(site.segment, SEG_DS);
+        assert_eq!(st.read_a64_reg(site.base_reg), split_va);
+        assert_eq!(st.read_a64_reg(site.data_reg[0]), 0x1234_5678_9abc_def0);
+
+        // PUSH split: rsp = page_boundary + 4 -> rsp - 8 = ...ffc (crosses page!) -> RSP NOT decremented yet!
+        let rsp_page = page_end + 4;
+        let mut st = init_state_with_flags(2, &mut fb);
+        st.gpr[4] = rsp_page;
+        st.gpr[0] = 0xcafe_babe_dead_beef;
+        arena.run(&b_push_split, &mut st);
+        assert!(st.exit_tag >= TAG_SITE_BASE);
+        let psite = b_push_split.sites[(st.exit_tag - TAG_SITE_BASE) as usize];
+        assert_eq!(psite.kind, kind::SPLIT);
+        assert_eq!(psite.segment, SEG_SS);
+        assert_eq!(st.gpr[4], rsp_page, "RSP must not be committed before split store completes");
+        assert_eq!(st.read_a64_reg(psite.base_reg), rsp_page - 8);
+        assert_eq!(st.read_a64_reg(psite.data_reg[0]), 0xcafe_babe_dead_beef);
+
+        // Non-canonical RET: stack top has non-canonical 0x0000_8000_0000_0000 -> GUARD traps BEFORE RSP+=8!
+        let sp_off = 0x400usize;
+        ram.write_u64(sp_off, NONCANONICAL);
+        let mut st = init_state_with_flags(2 | CF, &mut fb);
+        st.gpr[4] = ram.va(sp_off);
+        arena.run(&b_ret, &mut st);
+        assert!(st.exit_tag >= TAG_SITE_BASE);
+        let gsite = b_ret.sites[(st.exit_tag - TAG_SITE_BASE) as usize];
+        assert_eq!(gsite.kind, kind::GUARD);
+        assert_eq!(st.gpr[4], ram.va(sp_off), "RSP must not change on non-canonical RET guard");
+        assert_eq!(st.read_a64_reg(gsite.base_reg), NONCANONICAL);
+        assert_eq!(
+            guest_flags(2, st.nzcv, st.pf, st.af, gsite.cf_inverted != 0) & CF,
+            CF
+        );
+
+        // Non-canonical CALL rax: GUARD traps BEFORE decrementing RSP!
+        let mut st = init_state_with_flags(2, &mut fb);
+        st.gpr[0] = 0xffff_7fff_ffff_fff0;
+        st.gpr[4] = ram.va(sp_off);
+        arena.run(&b_call, &mut st);
+        assert!(st.exit_tag >= TAG_SITE_BASE);
+        let csite = b_call.sites[(st.exit_tag - TAG_SITE_BASE) as usize];
+        assert_eq!(csite.kind, kind::GUARD);
+        assert_eq!(st.gpr[4], ram.va(sp_off), "RSP must not change on non-canonical CALL guard");
+        assert_eq!(st.read_a64_reg(csite.base_reg), 0xffff_7fff_ffff_fff0);
+
+        // Relink stub jumps with block RIP in x0 to relink_branch_off!
+        let mut st = init_state_with_flags(2, &mut fb);
+        arena.run_relink(&b_ret, &mut st);
+        assert_eq!((st.exit_tag, st.exit_rip), (TAG_RELINK, CODE));
+    }
+
+    #[test]
+    fn exec_edge_cases_mem_cl_setcc_and_widths() {
+        let mut ram = HostRam::new(DATA, 8 * 1024);
+        let mut arena = ExecArena::new(64 * 1024);
+        let cfg = EmitConfig::EL1;
+
+        // 1. Dynamic CL shift on multi-byte memory operand (>1B triggers split check using w0, testing w1 cnt!)
+        let b_mem_cl = arena.stage(CODE, &[
+            0xd3, 0x2f,                   // shr dword ptr [rdi], cl
+            0x48, 0xd3, 0x47, 0x08,       // rol qword ptr [rdi+8], cl
+        ], &cfg);
+
+        // 2. SETBE / SETA when cf_inv == false (right after ADD), plus 16-bit CMOV false preserving upper 48 bits vs 32-bit zeroing
+        let b_cf_false = arena.stage(CODE, &[
+            0x01, 0xd8,                   // add eax, ebx (cf_inv becomes false!)
+            0x0f, 0x96, 0x47, 0x00,       // setbe byte ptr [rdi] (reads C==CF path without inverting!)
+            0x0f, 0x97, 0x47, 0x01,       // seta  byte ptr [rdi+1]
+            0x66, 0x0f, 0x44, 0xca,       // cmove cx, dx (16-bit)
+            0x0f, 0x45, 0xf2,             // cmovne esi, edx (32-bit: zeroes top 32!)
+        ], &cfg);
+
+        // 3. 64-bit ADC / SBB + 16-bit/8-bit IMUL / NEG
+        let b_64_adc_sbb = arena.stage(CODE, &[
+            0x48, 0x11, 0xd8,             // adc rax, rbx
+            0x48, 0x19, 0xd1,             // sbb rcx, rdx
+            0x66, 0xf7, 0xdd,             // neg bp
+            0x66, 0x0f, 0xaf, 0xf3,       // imul si, bx
+        ], &cfg);
+
+        arena.seal();
+        let mut fb = [0u8; 0x500];
+
+        // Test b_mem_cl: both cl == 0 and cl != 0
+        ram.write_u64(0x100, 0x0000_0000_8000_0010);
+        ram.write_u64(0x108, 0x8000_0000_0000_0001);
+        let mut st = init_state_with_flags(2, &mut fb);
+        st.gpr[7] = ram.va(0x100);
+        st.gpr[1] = 4; // cl = 4
+        arena.run(&b_mem_cl, &mut st);
+        assert_eq!(ram.read_u64(0x100) & 0xffff_ffff, 0x0800_0001);
+        assert_eq!(ram.read_u64(0x108), 0x0000_0000_0000_0018);
+
+        ram.write_u64(0x100, 0x1234_5678);
+        ram.write_u64(0x108, 0xdead_beef_cafe_babe);
+        let mut st = init_state_with_flags(2 | CF | ZF, &mut fb);
+        st.gpr[7] = ram.va(0x100);
+        st.gpr[1] = 64; // 64 & 31 == 0 for dword, 64 & 63 == 0 for qword!
+        arena.run(&b_mem_cl, &mut st);
+        assert_eq!(ram.read_u64(0x100) & 0xffff_ffff, 0x1234_5678);
+        assert_eq!(ram.read_u64(0x108), 0xdead_beef_cafe_babe);
+        assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & (CF | ZF), CF | ZF);
+
+        // Test b_cf_false: eax=0xffff_fff0 + ebx=0x20 -> 0x10 (CF=1, ZF=0 -> SETBE=1, SETA=0, CMOVE false, CMOVNE true)
+        ram.write_u64(0x200, 0);
+        let mut st = init_state_with_flags(2, &mut fb);
+        st.gpr[0] = 0xffff_fff0;
+        st.gpr[3] = 0x20;
+        st.gpr[1] = 0xaaaa_bbbb_cccc_dddd;
+        st.gpr[2] = 0x1111_2222_3333_4444;
+        st.gpr[6] = 0xffff_ffff_9999_9999;
+        st.gpr[7] = ram.va(0x200);
+        arena.run(&b_cf_false, &mut st);
+        assert_eq!(ram.read_bytes(0x200, 2), [1, 0]);
+        assert_eq!(st.gpr[1], 0xaaaa_bbbb_cccc_dddd); // 16-bit CMOV false preserved all bits
+        assert_eq!(st.gpr[6], 0x3333_4444);           // 32-bit CMOVNE zeroed top 32 bits!
+
+        // Now eax=5 + ebx=5 -> 10 (CF=0, ZF=0 -> SETBE=0, SETA=1)
+        let mut st = init_state_with_flags(2, &mut fb);
+        st.gpr[0] = 5;
+        st.gpr[3] = 5;
+        st.gpr[7] = ram.va(0x200);
+        arena.run(&b_cf_false, &mut st);
+        assert_eq!(ram.read_bytes(0x200, 2), [0, 1]);
+
+        // Test b_64_adc_sbb: rax = 0xffff...ff + 0xfffe + CF(1) = 0xfffe (CF=1), rcx = 10 - 5 - CF(1) = 4, bp = -0x1234 = 0xedcc, si = 0x0100 * 0xfffe = 0xfe00
+        let mut st = init_state_with_flags(2 | CF, &mut fb);
+        st.gpr[0] = u64::MAX;
+        st.gpr[3] = 0xfffe;
+        st.gpr[1] = 10;
+        st.gpr[2] = 5;
+        st.gpr[5] = 0x1111_2222_3333_1234;
+        st.gpr[6] = 0x4444_5555_6666_0100;
+        arena.run(&b_64_adc_sbb, &mut st);
+        assert_eq!(st.gpr[0], 0xfffe);
+        assert_eq!(st.gpr[1], 4);
+        assert_eq!(st.gpr[5], 0x1111_2222_3333_edcc);
+        assert_eq!(st.gpr[6], 0x4444_5555_6666_fe00);
+    }
+}
