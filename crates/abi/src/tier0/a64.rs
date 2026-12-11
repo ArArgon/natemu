@@ -105,7 +105,14 @@ impl<'a> CodeBuf<'a> {
         if end > self.buf.len() {
             return Err(());
         }
-        self.buf[off..end].copy_from_slice(&word.to_le_bytes());
+        // SAFETY: `off..off + 4` was just bounds-checked against `self.buf.len()`.
+        unsafe {
+            self.buf
+                .as_mut_ptr()
+                .add(off)
+                .cast::<u32>()
+                .write_unaligned(word.to_le());
+        }
         self.pos = end;
         Ok(off as u32)
     }

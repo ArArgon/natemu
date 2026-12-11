@@ -275,7 +275,26 @@ pub const fn is_supported(i: &decode::Insn) -> bool {
 /// Decodes a single-page basic block starting at `rip` using fixed stack storage.
 /// Continues past not-taken `Jcc` up to `max_link_points` total literal exits, stopping cleanly
 /// before page crossings, unsupported/system/`REP` opcodes, or exceeding `max_insns`/`max_guest_bytes`.
-pub fn decode_block(rip: u64, bytes: &[u8], cfg: &EmitConfig) -> Result<BlockPlan, EmitStop> {
+use core::mem::MaybeUninit;
+
+/// Metadata summary returned by [`decode_block_into`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockHeader {
+    pub rip: u64,
+    pub count: usize,
+    pub guest_bytes: u32,
+    pub end_reason: u8,
+    pub next_stop_index: Option<u16>,
+}
+
+/// Decodes a single-page basic block starting at `rip` directly into `insns_out[..count]` without
+/// initializing unused entries, returning its compact [`BlockHeader`].
+pub fn decode_block_into(
+    rip: u64,
+    bytes: &[u8],
+    cfg: &EmitConfig,
+    insns_out: &mut [MaybeUninit<DecodedInsn>],
+) -> Result<BlockHeader, EmitStop> {
     if !decode::canonical(rip) {
         return Err(EmitStop {
             stop_index: 0,
@@ -291,7 +310,7 @@ pub fn decode_block(rip: u64, bytes: &[u8], cfg: &EmitConfig) -> Result<BlockPla
         });
     }
     let page_rem = 0x1000usize - ((rip as usize) & 0xfff);
-    let max_insns = cfg.max_insns.min(MAX_INSNS);
+    let max_insns = cfg.max_insns.min(MAX_INSNS).min(insns_out.len());
     let max_links = cfg.max_link_points.min(MAX_LINK_POINTS);
     let limit = bytes.len().min(page_rem).min(cfg.max_guest_bytes);
     if max_insns == 0 {
@@ -309,7 +328,7 @@ pub fn decode_block(rip: u64, bytes: &[u8], cfg: &EmitConfig) -> Result<BlockPla
         });
     }
 
-    let mut insns = [DecodedInsn::EMPTY; MAX_INSNS];
+    let mut insn = DecodedInsn::EMPTY.insn;
     let mut count = 0usize;
     let mut off = 0usize;
     let mut cond_exits = 0usize;
@@ -319,8 +338,8 @@ pub fn decode_block(rip: u64, bytes: &[u8], cfg: &EmitConfig) -> Result<BlockPla
     while count < max_insns && off < limit {
         let rem = &bytes[off..limit];
         let cur_rip = rip.wrapping_add(off as u64);
-        match decode::decode_in_page(rem, cur_rip) {
-            Ok(insn) => {
+        match decode::decode_in_page_into(rem, cur_rip, &mut insn) {
+            Ok(()) => {
                 if !is_supported(&insn) {
                     if count == 0 {
                         return Err(EmitStop {
@@ -344,10 +363,10 @@ pub fn decode_block(rip: u64, bytes: &[u8], cfg: &EmitConfig) -> Result<BlockPla
                     reason = end_reason::MAX_INSTRUCTIONS;
                     break;
                 }
-                insns[count] = DecodedInsn {
+                insns_out[count].write(DecodedInsn {
                     insn,
                     guest_offset: off as u16,
-                };
+                });
                 count += 1;
                 off += usize::from(insn.len);
                 if is_cond_branch(&insn) {
@@ -415,13 +434,32 @@ pub fn decode_block(rip: u64, bytes: &[u8], cfg: &EmitConfig) -> Result<BlockPla
         reason = end_reason::MAX_INSTRUCTIONS;
     }
 
-    Ok(BlockPlan {
+    Ok(BlockHeader {
         rip,
-        insns,
         count,
         guest_bytes: off as u32,
         end_reason: reason,
         next_stop_index: next_stop,
+    })
+}
+
+/// Decodes a single-page basic block starting at `rip` using fixed stack storage.
+/// Continues past not-taken `Jcc` up to `max_link_points` total literal exits, stopping cleanly
+/// before page crossings, unsupported/system/`REP` opcodes, or exceeding `max_insns`/`max_guest_bytes`.
+pub fn decode_block(rip: u64, bytes: &[u8], cfg: &EmitConfig) -> Result<BlockPlan, EmitStop> {
+    let mut insns = [DecodedInsn::EMPTY; MAX_INSNS];
+    // SAFETY: `DecodedInsn` and `MaybeUninit<DecodedInsn>` share layout; every element starts valid.
+    let uninit = unsafe {
+        core::slice::from_raw_parts_mut(insns.as_mut_ptr().cast::<MaybeUninit<DecodedInsn>>(), MAX_INSNS)
+    };
+    let h = decode_block_into(rip, bytes, cfg, uninit)?;
+    Ok(BlockPlan {
+        rip: h.rip,
+        insns,
+        count: h.count,
+        guest_bytes: h.guest_bytes,
+        end_reason: h.end_reason,
+        next_stop_index: h.next_stop_index,
     })
 }
 
@@ -434,8 +472,17 @@ pub fn compile_block(
     sites_buf: &mut [Site],
     links_buf: &mut [LinkPoint],
 ) -> Result<EmittedBlock, EmitStop> {
-    let plan = decode_block(rip, bytes, cfg)?;
-    let mut live = [liveness::FlagInfo { live_out: 0 }; MAX_INSNS];
-    liveness::analyze_block(&plan.insns[..plan.count], &mut live[..plan.count]);
-    emit::emit_block(&plan, &live[..plan.count], cfg, code_buf, sites_buf, links_buf)
+    let mut insns = [const { MaybeUninit::uninit() }; MAX_INSNS];
+    let h = decode_block_into(rip, bytes, cfg, &mut insns)?;
+    // SAFETY: `decode_block_into` initialized `insns[..h.count]`.
+    let decoded = unsafe {
+        core::slice::from_raw_parts(insns.as_ptr().cast::<DecodedInsn>(), h.count)
+    };
+    let mut live = [const { MaybeUninit::uninit() }; MAX_INSNS];
+    liveness::analyze_decoded_into(decoded, &mut live[..h.count]);
+    // SAFETY: `analyze_decoded_into` initialized `live[..h.count]`.
+    let live_slice = unsafe {
+        core::slice::from_raw_parts(live.as_ptr().cast::<liveness::FlagInfo>(), h.count)
+    };
+    emit::emit_block_parts(&h, decoded, live_slice, cfg, code_buf, sites_buf, links_buf)
 }

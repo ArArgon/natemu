@@ -126,26 +126,38 @@ pub const fn flag_effect(i: &Insn) -> (u8, u8) {
     }
 }
 
+use core::mem::MaybeUninit;
+
 /// Runs backward 6-bit flag liveness over `insns` into `out[..insns.len()]`.
 /// Every `Site`-emitting instruction, flag reader, and block exit (including `Jcc` taken paths
 /// and fall-through end) acts as a barrier where all 6 flags are live.
 pub fn analyze(insns: &[Insn], out: &mut [FlagInfo]) {
-    analyze_with(insns, |i| i, out);
+    // SAFETY: `FlagInfo` and `MaybeUninit<FlagInfo>` share identical layout and every `out[..insns.len()]` is written.
+    let uninit = unsafe { core::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<MaybeUninit<FlagInfo>>(), out.len()) };
+    analyze_with(insns, |i| i, uninit);
 }
 
 /// Same backward pass directly over decoded block entries (`DecodedInsn`), avoiding a copy.
 pub fn analyze_block(insns: &[DecodedInsn], out: &mut [FlagInfo]) {
+    // SAFETY: `FlagInfo` and `MaybeUninit<FlagInfo>` share identical layout and every `out[..insns.len()]` is written.
+    let uninit = unsafe { core::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<MaybeUninit<FlagInfo>>(), out.len()) };
+    analyze_with(insns, |d| &d.insn, uninit);
+}
+
+/// Backward 6-bit flag liveness directly into uninitialized caller storage (`out[..insns.len()]`).
+pub fn analyze_decoded_into(insns: &[DecodedInsn], out: &mut [MaybeUninit<FlagInfo>]) {
     analyze_with(insns, |d| &d.insn, out);
 }
 
-fn analyze_with<T>(items: &[T], get: fn(&T) -> &Insn, out: &mut [FlagInfo]) {
+#[inline(always)]
+fn analyze_with<T>(items: &[T], get: fn(&T) -> &Insn, out: &mut [MaybeUninit<FlagInfo>]) {
     debug_assert!(out.len() >= items.len());
     let mut live = F_ALL;
     let mut idx = items.len();
     while idx > 0 {
         idx -= 1;
         let insn = get(&items[idx]);
-        out[idx] = FlagInfo { live_out: live };
+        out[idx].write(FlagInfo { live_out: live });
         if is_site_barrier(insn) || is_exit_barrier(insn) {
             live = F_ALL;
         } else {

@@ -4473,7 +4473,8 @@ unsafe fn file_unready_code(
     unsafe {
         let at = (area::store::RECORDS_VA + rec) as *mut Block;
         assert!(record.flags & area::BLOCK_UNUSED_FLAGS == 0);
-        at.write(Block { state: area::BLOCK_UNREADY, ..record });
+        debug_assert_eq!(record.state, area::BLOCK_UNREADY);
+        at.write(record);
         if tail_bytes != 0 {
             copy_record(at.add(1).cast(), tail, tail_bytes);
         }
@@ -4499,7 +4500,8 @@ unsafe fn file_unready_sys(record: Block, tail: *const u8, tail_bytes: usize) ->
     unsafe {
         let at = (area::store::RECORDS_VA + rec) as *mut Block;
         assert!(record.flags & area::BLOCK_UNUSED_FLAGS == 0);
-        at.write(Block { state: area::BLOCK_UNREADY, ..record });
+        debug_assert_eq!(record.state, area::BLOCK_UNREADY);
+        at.write(record);
         if tail_bytes != 0 {
             copy_record(at.add(1).cast(), tail, tail_bytes);
         }

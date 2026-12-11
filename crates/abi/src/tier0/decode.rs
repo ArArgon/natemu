@@ -91,6 +91,7 @@ pub const fn fault(kind: FaultKind, address: u64, access: Access) -> DecodeOutco
 
 trait ByteSource {
     fn read_byte(&mut self) -> Result<u8, DecodeOutcome>;
+    fn read_imm(&mut self, bytes: u32) -> Result<u64, DecodeOutcome>;
     fn len(&self) -> usize;
 }
 
@@ -125,6 +126,13 @@ impl<F: Fetch> ByteSource for Code<'_, F> {
         self.len += 1;
         Ok(b)
     }
+    fn read_imm(&mut self, bytes: u32) -> Result<u64, DecodeOutcome> {
+        let mut v = 0u64;
+        for k in 0..bytes {
+            v |= u64::from(self.read_byte()?) << (8 * k);
+        }
+        Ok(v)
+    }
     fn len(&self) -> usize {
         self.len
     }
@@ -134,52 +142,91 @@ struct PageSlice<'a> {
     bytes: &'a [u8],
     rip: u64,
     len: usize,
+    canonical_page: bool,
+}
+impl PageSlice<'_> {
+    #[cold]
+    fn fault_at_end(&self) -> DecodeOutcome {
+        if self.len == 15 {
+            fault(FaultKind::Gp, self.rip, Access::Fetch)
+        } else {
+            let va = self.rip.wrapping_add(self.len as u64);
+            if !canonical(va) || va < self.rip {
+                fault(FaultKind::Gp, va, Access::Fetch)
+            } else {
+                fault(FaultKind::PageFault, va, Access::Fetch)
+            }
+        }
+    }
 }
 impl ByteSource for PageSlice<'_> {
+    #[inline(always)]
     fn read_byte(&mut self) -> Result<u8, DecodeOutcome> {
-        if self.len == 15 {
-            return Err(fault(FaultKind::Gp, self.rip, Access::Fetch));
+        if self.len < 15 && self.len < self.bytes.len() {
+            if !self.canonical_page {
+                let va = self.rip.wrapping_add(self.len as u64);
+                if !canonical(va) || va < self.rip {
+                    return Err(fault(FaultKind::Gp, va, Access::Fetch));
+                }
+            }
+            // SAFETY: checked `self.len < self.bytes.len()` just above.
+            let b = unsafe { *self.bytes.get_unchecked(self.len) };
+            self.len += 1;
+            return Ok(b);
         }
-        let va = self.rip.wrapping_add(self.len as u64);
-        if !canonical(va) || va < self.rip {
-            return Err(fault(FaultKind::Gp, va, Access::Fetch));
-        }
-        let Some(&b) = self.bytes.get(self.len) else {
-            return Err(fault(FaultKind::PageFault, va, Access::Fetch));
-        };
-        self.len += 1;
-        Ok(b)
+        Err(self.fault_at_end())
     }
+    #[inline(always)]
+    fn read_imm(&mut self, bytes: u32) -> Result<u64, DecodeOutcome> {
+        let n = bytes as usize;
+        if self.canonical_page && self.len + n <= 15 && self.len + n <= self.bytes.len() {
+            // SAFETY: checked `self.len + n <= self.bytes.len()` just above.
+            let p = unsafe { self.bytes.as_ptr().add(self.len) };
+            let v = match bytes {
+                1 => unsafe { u64::from(*p) },
+                2 => unsafe { u64::from(p.cast::<u16>().read_unaligned().to_le()) },
+                4 => unsafe { u64::from(p.cast::<u32>().read_unaligned().to_le()) },
+                8 => unsafe { p.cast::<u64>().read_unaligned().to_le() },
+                _ => unreachable!(),
+            };
+            self.len += n;
+            return Ok(v);
+        }
+        let mut v = 0u64;
+        for k in 0..bytes {
+            v |= u64::from(self.read_byte()?) << (8 * k);
+        }
+        Ok(v)
+    }
+    #[inline(always)]
     fn len(&self) -> usize {
         self.len
     }
 }
 
+#[inline(always)]
 fn imm_from<S: ByteSource>(c: &mut S, bytes: u32) -> Result<u64, DecodeOutcome> {
-    let mut v = 0u64;
-    for k in 0..bytes {
-        v |= u64::from(c.read_byte()?) << (8 * k);
-    }
-    Ok(v)
+    c.read_imm(bytes)
 }
 
+#[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Imm {
-    No,
+    No = 0,
     /// 8 bits, sign-extended.
-    B,
+    B = 1,
     /// 16 bits, zero-extended.
-    W,
+    W = 2,
     /// 16 bits with 66, else 32, sign-extended.
-    Z,
+    Z = 3,
     /// 32 bits, sign-extended (rel32).
-    D,
+    D = 4,
     /// The operand size's: 16, 32 or 64 bits (B8+r).
-    V,
+    V = 5,
     /// 64 bits (moffs).
-    Q,
+    Q = 6,
     /// F6/F7: TEST's immediate for /0 and /1, else none.
-    Group3,
+    Group3 = 7,
 }
 enum Shape {
     Run(bool, Imm),
@@ -187,7 +234,7 @@ enum Shape {
     System,
 }
 
-fn shape(op: u16) -> Shape {
+const fn shape(op: u16) -> Shape {
     use Imm::*;
     use Shape::*;
     match op {
@@ -243,6 +290,22 @@ fn shape(op: u16) -> Shape {
         _ => Stop,
     }
 }
+const fn build_shape_lut() -> [u8; 512] {
+    let mut lut = [0xffu8; 512];
+    let mut op = 0usize;
+    while op < 512 {
+        lut[op] = match shape(op as u16) {
+            Shape::Run(modrm, imm) => ((modrm as u8) << 3) | (imm as u8),
+            Shape::Stop => 0xff,
+            Shape::System => 0xfe,
+        };
+        op += 1;
+    }
+    lut
+}
+
+static SHAPE_LUT: [u8; 512] = build_shape_lut();
+
 /// Near branches: with 66 they are Stop (Intel ignores it in 64-bit mode, AMD does not).
 const fn near_branch(op: u16) -> bool {
     matches!(op, 0x70..=0x7f | 0x180..=0x18f | 0xc2 | 0xc3 | 0xe8 | 0xe9 | 0xeb | 0xc9)
@@ -263,16 +326,31 @@ pub fn decode<F: Fetch>(m: &mut F, rip: u64) -> Result<Insn, DecodeOutcome> {
 /// Decodes one instruction from a single-page slice `bytes` starting at `rip`.
 /// Returns `Fault(PageFault)` if the instruction needs bytes past `bytes.len()`.
 pub fn decode_in_page(bytes: &[u8], rip: u64) -> Result<Insn, DecodeOutcome> {
+    let canonical_page =
+        canonical(rip) && bytes.len() <= 0x1000usize.saturating_sub((rip as usize) & 0xfff);
     let mut c = PageSlice {
         bytes,
         rip,
         len: 0,
+        canonical_page,
     };
     decode_with(&mut c)
 }
 
+/// Decodes one instruction directly into `out` from a known-canonical single-page slice.
+#[inline(always)]
+pub fn decode_in_page_into(bytes: &[u8], rip: u64, out: &mut Insn) -> Result<(), DecodeOutcome> {
+    let mut c = PageSlice {
+        bytes,
+        rip,
+        len: 0,
+        canonical_page: true,
+    };
+    decode_with_into(&mut c, out)
+}
+
 fn decode_with<S: ByteSource>(c: &mut S) -> Result<Insn, DecodeOutcome> {
-    let mut i = Insn {
+    let mut out = Insn {
         op: 0,
         len: 0,
         opsize: false,
@@ -290,6 +368,25 @@ fn decode_with<S: ByteSource>(c: &mut S) -> Result<Insn, DecodeOutcome> {
         disp: 0,
         imm: 0,
     };
+    decode_with_into(c, &mut out)?;
+    Ok(out)
+}
+
+#[inline(always)]
+fn decode_with_into<S: ByteSource>(c: &mut S, i: &mut Insn) -> Result<(), DecodeOutcome> {
+    i.opsize = false;
+    i.rex = 0;
+    i.rep = 0;
+    i.lock = false;
+    i.seg = Seg::None;
+    i.modrm = false;
+    i.md = 3;
+    i.reg = 0;
+    i.rm = 0;
+    i.base = NONE;
+    i.index = NONE;
+    i.scale = 0;
+    i.disp = 0;
     let mut b;
     loop {
         b = c.read_byte()?;
@@ -328,11 +425,16 @@ fn decode_with<S: ByteSource>(c: &mut S) -> Result<Insn, DecodeOutcome> {
     } else {
         u16::from(b)
     };
-    let (modrm, imm) = match shape(i.op) {
-        Shape::Run(modrm, imm) => (modrm, imm),
-        Shape::Stop => return Err(DecodeOutcome::Stop),
-        Shape::System => return Err(DecodeOutcome::System),
-    };
+    let code = SHAPE_LUT[usize::from(i.op)];
+    if code >= 0xfe {
+        return Err(if code == 0xfe {
+            DecodeOutcome::System
+        } else {
+            DecodeOutcome::Stop
+        });
+    }
+    let modrm = (code & 8) != 0;
+    let imm_code = code & 7;
     if i.opsize && near_branch(i.op) {
         return Err(DecodeOutcome::Stop);
     }
@@ -390,15 +492,15 @@ fn decode_with<S: ByteSource>(c: &mut S) -> Result<Insn, DecodeOutcome> {
         return Err(DecodeOutcome::Stop);
     }
     let osz = i.osz();
-    i.imm = match imm {
-        Imm::No => 0,
-        Imm::B => imm_from(c, 1)? as u8 as i8 as i64 as u64,
-        Imm::W => imm_from(c, 2)?,
-        Imm::Z if osz == 2 => imm_from(c, 2)? as u16 as i16 as i64 as u64,
-        Imm::Z | Imm::D => imm_from(c, 4)? as u32 as i32 as i64 as u64,
-        Imm::V => imm_from(c, u32::from(osz))?,
-        Imm::Q => imm_from(c, 8)?,
-        Imm::Group3 if i.group() < 2 => {
+    i.imm = match imm_code {
+        0 => 0,
+        1 => imm_from(c, 1)? as u8 as i8 as i64 as u64,
+        2 => imm_from(c, 2)?,
+        3 if osz == 2 => imm_from(c, 2)? as u16 as i16 as i64 as u64,
+        3 | 4 => imm_from(c, 4)? as u32 as i32 as i64 as u64,
+        5 => imm_from(c, u32::from(osz))?,
+        6 => imm_from(c, 8)?,
+        _ if i.group() < 2 => {
             if i.op == 0xf6 {
                 imm_from(c, 1)?
             } else if osz == 2 {
@@ -407,8 +509,8 @@ fn decode_with<S: ByteSource>(c: &mut S) -> Result<Insn, DecodeOutcome> {
                 imm_from(c, 4)? as u32 as i32 as i64 as u64
             }
         }
-        Imm::Group3 => 0,
+        _ => 0,
     };
     i.len = c.len() as u8;
-    Ok(i)
+    Ok(())
 }

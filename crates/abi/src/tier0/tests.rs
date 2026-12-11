@@ -1696,4 +1696,87 @@ mod arm64_exec {
         arena.run(&b_gs_test, &mut st);
         assert_eq!(st.gpr[0] & 0xff, 0);
     }
+
+    #[test]
+    fn exec_fast_path_alu_lea_and_decode_lut() {
+        // Verify SHAPE_LUT + decode_in_page_into matches Fetch-based decode across all 512 opcodes.
+        for op in 0u16..512 {
+            let mut raw = [0x90u8; 16];
+            if op < 256 {
+                raw[0] = op as u8;
+                if matches!(op, 0x66 | 0x67 | 0xf0 | 0xf2 | 0xf3 | 0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0x40..=0x4f | 0x0f) {
+                    continue;
+                }
+            } else {
+                raw[0] = 0x0f;
+                let b2 = (op - 256) as u8;
+                if b2 == 0x38 || b2 == 0x3a {
+                    continue;
+                }
+                raw[1] = b2;
+            }
+            let mut m = machine(&raw);
+            let a = decode::decode(&mut m, CODE);
+            let mut fast = DecodedInsn::EMPTY.insn;
+            let b = decode::decode_in_page_into(&raw, CODE, &mut fast).map(|()| fast);
+            assert_eq!(b, a, "decode_in_page_into mismatch on op {op:#x}");
+        }
+
+        let mut arena = ExecArena::new(32 * 1024);
+        let cfg = EmitConfig::EL1;
+        let b_fast = arena.stage(
+            CODE,
+            &[
+                // Negative imm12 flip when flags dead, then non-flip when CF live!
+                0x48, 0x83, 0xc4, 0xd8,       // add rsp, -40 (flags clobbered below -> flips to sub #40)
+                0x48, 0x83, 0xec, 0xf0,       // sub rsp, -16 (flags clobbered below -> flips to add #16)
+                0x83, 0xc0, 0xf8,             // add eax, -8 (must set CF=1 when eax >= 8!)
+                0x0f, 0x92, 0xc2,             // setb dl (reads CF from add -8)
+                0x48, 0x83, 0xf8, 0x00,       // cmp rax, 0
+                0x40, 0x0f, 0x9c, 0xc6,       // setl sil (REX 0x40 needed for SIL vs DH!)
+                // Logical immediates with & without live PF/AF
+                0x25, 0xff, 0x00, 0xff, 0x00, // and eax, 0x00ff00ff (dead PF/AF, overwritten by xor!)
+                0x48, 0x81, 0xcb, 0x00, 0x10, 0, 0, // or rbx, 0x1000
+                0x48, 0x83, 0xf1, 0x0f,       // xor rcx, 0x0f (live before test -> dead PF/AF? Wait test writes all!)
+                0xa9, 0x00, 0x00, 0x00, 0x00, // test eax, 0 (imm == 0, dead before inc!)
+                0xff, 0xc0,                   // inc eax (direct dst, dead PF/AF)
+                0x48, 0xf7, 0xdb,             // neg rbx (direct dst, dead PF/AF)
+                // Direct LEA (32-bit zero-ext, 64-bit imm12)
+                0x44, 0x8d, 0x10,             // lea r10d, [rax]
+                0x44, 0x8d, 0x58, 0x10,       // lea r11d, [rax + 16]
+                0x4c, 0x8d, 0x63, 0xe0,       // lea r12, [rbx - 32]
+                // Keep final test eax, 0xff with live exit flags (`PF`, `AF`, `ZF`, `SF`)
+                0xa9, 0xff, 0x00, 0x00, 0x00, // test eax, 0xff (live PF/AF at exit!)
+            ],
+            &cfg,
+        );
+        arena.seal();
+        assert!(b_fast.entry_off < 1024);
+
+        let mut fb = [0u8; 0x500];
+        let mut st = init_state_with_flags(2, &mut fb);
+        st.gpr[4] = 0x1000;                    // rsp -> 0x1000 - 40 + 16 = 0x0fe8
+        st.gpr[0] = 0xffff_ffff_0000_000a;     // rax -> add eax,-8 -> 2 (CF=1!), cmp 0 -> not lt, and 0x00ff00ff -> 2, inc -> 3
+        st.gpr[3] = 0x0000_0000_0000_0005;     // rbx -> or 0x1000 -> 0x1005, neg -> -0x1005
+        st.gpr[1] = 0x0000_0000_0000_00aa;     // rcx -> xor 0xf -> 0xa5
+        st.gpr[6] = 0xffff_ffff_0000_00ff;
+        st.gpr[2] = 0xffff_ffff_ffff_ff00;     // rdx -> setb dl = 0..01
+        st.gpr[10] = 0xaaaa_bbbb_0000_0000;    // verify 32-bit LEA zeroes top 32 bits!
+        arena.run(&b_fast, &mut st);
+
+        assert_eq!(st.gpr[4], 0x0fe8);
+        assert_eq!(st.gpr[0], 3);
+        assert_eq!(st.gpr[4], 0x0fe8);
+        assert_eq!(st.gpr[0], 3);
+        assert_eq!(st.gpr[2], 0xffff_ffff_ffff_ff01); // setb dl == 1 proved CF from `add eax, -8` was NOT flipped!
+        assert_eq!(st.gpr[6], 0xffff_ffff_0000_0000); // setl sil == 0
+        assert_eq!(st.gpr[3], (-0x1005i64) as u64);
+        assert_eq!(st.gpr[1], 0xa5);
+        assert_eq!(st.gpr[10], 3);                    // r10d = [rax] = 3
+        assert_eq!(st.gpr[11], 19);                   // r11d = [rax + 16] = 19
+        assert_eq!(st.gpr[12], ((-0x1005i64) - 32) as u64);
+        let f = guest_flags(2, st.nzcv, st.pf, st.af, true);
+        // test eax(3), 0xff => PF=1 (popcnt(3)=2 even), AF=0, ZF=0, SF=0, CF=0, OF=0
+        assert_eq!(f & ARITHMETIC, PF);
+    }
 }

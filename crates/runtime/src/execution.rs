@@ -3442,11 +3442,11 @@ unsafe fn reused(
 }
 #[repr(C)]
 struct Tier0Scratch {
-    guest_buf: [u8; natemu_abi::tier0::MAX_GUEST_BYTES],
+    insns: [core::mem::MaybeUninit<natemu_abi::tier0::DecodedInsn>; natemu_abi::tier0::MAX_INSNS],
+    live: [core::mem::MaybeUninit<natemu_abi::tier0::liveness::FlagInfo>; natemu_abi::tier0::MAX_INSNS],
     code_buf: [u8; 16384],
     sites_buf: [Site; natemu_abi::tier0::MAX_SITES],
     links_buf: [natemu_abi::execution::LinkPoint; natemu_abi::execution::MAX_LINK_POINTS],
-    live: [natemu_abi::tier0::liveness::FlagInfo; natemu_abi::tier0::MAX_INSNS],
 }
 const _: () = assert!(core::mem::size_of::<Tier0Scratch>() <= STAGING_BYTES);
 
@@ -3502,16 +3502,15 @@ unsafe fn try_tier0(
     let page_off = (rip & 4095) as usize;
     let avail = (4096 - page_off).min(natemu_abi::tier0::MAX_GUEST_BYTES);
     let scratch = unsafe { &mut *(STAGING_VA as *mut Tier0Scratch) };
-    unsafe {
-        core::ptr::copy_nonoverlapping(ram_page.add(page_off), scratch.guest_buf.as_mut_ptr(), avail);
-    }
+    // SAFETY: `ram_page` covers 4096 bytes of guest RAM and `page_off + avail <= 4096`.
+    let guest_bytes = unsafe { core::slice::from_raw_parts(ram_page.add(page_off), avail) };
     let cfg = natemu_abi::tier0::EmitConfig::default();
 
     let t_dec0 = cache::tier0_tick();
-    let plan_res = natemu_abi::tier0::decode_block(rip, &scratch.guest_buf[..avail], &cfg);
+    let header_res = natemu_abi::tier0::decode_block_into(rip, guest_bytes, &cfg, &mut scratch.insns);
     let t_dec = cache::tier0_tick().wrapping_sub(t_dec0);
-    let plan = match plan_res {
-        Ok(p) => p,
+    let header = match header_res {
+        Ok(h) => h,
         Err(stop) => {
             let stats = &mut cache::control().tier0_stats;
             match stop.reason {
@@ -3526,7 +3525,7 @@ unsafe fn try_tier0(
             return None;
         }
     };
-    let end = rip.saturating_add(u64::from(plan.guest_bytes).max(1));
+    let end = rip.saturating_add(u64::from(header.guest_bytes).max(1));
     let inside = |a: u64| a >= rip && a < end;
     if inside(s.stop_at)
         || (s.cpu.dr[5] & DR7_ENABLES != 0 && s.cpu.code_breakpoints().any(inside))
@@ -3539,13 +3538,25 @@ unsafe fn try_tier0(
     }
 
     let t_emit0 = cache::tier0_tick();
-    natemu_abi::tier0::liveness::analyze_block(
-        &plan.insns[..plan.count],
-        &mut scratch.live[..plan.count],
-    );
-    let emitted = match natemu_abi::tier0::emit::emit_block(
-        &plan,
-        &scratch.live[..plan.count],
+    // SAFETY: `decode_block_into` initialized `scratch.insns[..header.count]`.
+    let decoded = unsafe {
+        core::slice::from_raw_parts(
+            scratch.insns.as_ptr().cast::<natemu_abi::tier0::DecodedInsn>(),
+            header.count,
+        )
+    };
+    natemu_abi::tier0::liveness::analyze_decoded_into(decoded, &mut scratch.live[..header.count]);
+    // SAFETY: `analyze_decoded_into` initialized `scratch.live[..header.count]`.
+    let live_slice = unsafe {
+        core::slice::from_raw_parts(
+            scratch.live.as_ptr().cast::<natemu_abi::tier0::liveness::FlagInfo>(),
+            header.count,
+        )
+    };
+    let emitted = match natemu_abi::tier0::emit::emit_block_parts(
+        &header,
+        decoded,
+        live_slice,
         &cfg,
         &mut scratch.code_buf,
         &mut scratch.sites_buf,

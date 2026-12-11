@@ -1,14 +1,16 @@
 //! Forward AArch64 template emitter for Tier-0 basic blocks (`no_std`, zero allocation).
 
+use core::mem::MaybeUninit;
+
 use super::a64::{AtomicOp, CodeBuf, Cond, Extend, Shift, XZR};
 use super::decode::{Insn, NONE, RIP, Seg, canonical};
 use super::liveness::{F_CF, F_OF, F_SF, F_ZF, FlagInfo};
-use super::{BlockPlan, EmitConfig, EmitStop, EmittedBlock, MAX_LINK_POINTS, StopReason};
+use super::{BlockHeader, BlockPlan, DecodedInsn, EmitConfig, EmitStop, EmittedBlock, MAX_LINK_POINTS, StopReason};
 use crate::code_object::{
     CLASS_GPR, EFFECTS_NONE, EXT_NONE, NONE32, NO_REG, ORD_PLAIN, RMW_LOAD, RMW_NONE, RMW_STORE,
     SEG_DS, SEG_SS, Site, WB_NONE, kind,
 };
-use crate::execution::{DISPATCH_PLACEHOLDER, LinkPoint, SRA, frame, svc};
+use crate::execution::{DISPATCH_PLACEHOLDER, LinkPoint, SRA, frame, logical_immediate, svc};
 
 const SCR_ADDR: u8 = 20;
 const SCR_T1: u8 = 21;
@@ -122,63 +124,55 @@ pub fn emit_block(
     sites_buf: &mut [Site],
     links_buf: &mut [LinkPoint],
 ) -> Result<EmittedBlock, EmitStop> {
-    let mut e = Emitter {
+    let header = BlockHeader {
         rip: plan.rip,
+        count: plan.count,
+        guest_bytes: plan.guest_bytes,
+        end_reason: plan.end_reason,
+        next_stop_index: plan.next_stop_index,
+    };
+    emit_block_parts(
+        &header,
+        &plan.insns[..plan.count],
+        live,
+        cfg,
+        code_buf,
+        sites_buf,
+        links_buf,
+    )
+}
+
+/// Emits an AArch64 Tier-0 block directly from decoded slices, avoiding `BlockPlan` copies and
+/// stack zero-initialization of internal stub tables.
+pub fn emit_block_parts(
+    header: &BlockHeader,
+    insns: &[DecodedInsn],
+    live: &[FlagInfo],
+    cfg: &EmitConfig,
+    code_buf: &mut [u8],
+    sites_buf: &mut [Site],
+    links_buf: &mut [LinkPoint],
+) -> Result<EmittedBlock, EmitStop> {
+    let mut e = Emitter {
+        rip: header.rip,
         code: CodeBuf::new(code_buf),
         sites: sites_buf,
         sites_len: 0,
         links: links_buf,
         links_len: 0,
         cf_inv: true,
-        exits: [ExitStub {
-            branch_off: 0,
-            target: 0,
-            needs_cfinv: false,
-        }; MAX_LINK_POINTS],
+        exits: [const { MaybeUninit::uninit() }; MAX_LINK_POINTS],
         exits_len: 0,
-        cold_stubs: [ColdStub {
-            kind: ColdStubKind::Guard,
-            branch_off: 0,
-            site: zero_site(),
-        }; MAX_COLD_STUBS],
+        cold_stubs: [const { MaybeUninit::uninit() }; MAX_COLD_STUBS],
         cold_len: 0,
         dispatch_exit: 0,
     };
 
-    e.emit_all(plan, live, cfg).map_err(|_| EmitStop {
+    e.emit_all(header, insns, live, cfg).map_err(|_| EmitStop {
         stop_index: 0,
         is_system: false,
         reason: StopReason::BufferTooSmall,
     })
-}
-
-const fn zero_site() -> Site {
-    Site {
-        native_offset: 0,
-        guest_offset: 0,
-        guest_offset2: NONE32,
-        insn_native_offset: 0,
-        imm: 0,
-        kind: 0,
-        width: 0,
-        intent: 0,
-        rmw: RMW_NONE,
-        segment: SEG_DS,
-        base_reg: 0,
-        index_reg: NO_REG,
-        extend: EXT_NONE,
-        shift: 0,
-        writeback: WB_NONE,
-        writeback_delta: 0,
-        data_reg: [0, 0],
-        data_class: CLASS_GPR,
-        nzcv: 0,
-        cf_inverted: 1,
-        flags_written_before: 0,
-        ordering: ORD_PLAIN,
-        completed_effects: EFFECTS_NONE,
-        located: 1,
-    }
 }
 
 struct Emitter<'a> {
@@ -189,9 +183,9 @@ struct Emitter<'a> {
     links: &'a mut [LinkPoint],
     links_len: usize,
     cf_inv: bool,
-    exits: [ExitStub; MAX_LINK_POINTS],
+    exits: [MaybeUninit<ExitStub>; MAX_LINK_POINTS],
     exits_len: usize,
-    cold_stubs: [ColdStub; MAX_COLD_STUBS],
+    cold_stubs: [MaybeUninit<ColdStub>; MAX_COLD_STUBS],
     cold_len: usize,
     dispatch_exit: u32,
 }
@@ -210,7 +204,7 @@ impl<'a> Emitter<'a> {
         if self.cold_len >= MAX_COLD_STUBS {
             return Err(());
         }
-        self.cold_stubs[self.cold_len] = stub;
+        self.cold_stubs[self.cold_len].write(stub);
         self.cold_len += 1;
         Ok(())
     }
@@ -219,11 +213,11 @@ impl<'a> Emitter<'a> {
         if self.exits_len >= MAX_LINK_POINTS {
             return Err(());
         }
-        self.exits[self.exits_len] = ExitStub {
+        self.exits[self.exits_len].write(ExitStub {
             branch_off,
             target,
             needs_cfinv,
-        };
+        });
         self.exits_len += 1;
         Ok(())
     }
@@ -254,7 +248,8 @@ impl<'a> Emitter<'a> {
 
     fn emit_all(
         &mut self,
-        plan: &BlockPlan,
+        header: &BlockHeader,
+        insns: &[DecodedInsn],
         live: &[FlagInfo],
         cfg: &EmitConfig,
     ) -> Result<EmittedBlock, ()> {
@@ -267,8 +262,8 @@ impl<'a> Emitter<'a> {
         let body_offset = self.code.offset();
 
         let mut ended_by_insn = false;
-        for idx in 0..plan.count {
-            let dec = &plan.insns[idx];
+        for idx in 0..header.count {
+            let dec = &insns[idx];
             let fl = live[idx];
             let next_rip = self
                 .rip
@@ -279,13 +274,14 @@ impl<'a> Emitter<'a> {
 
         if !ended_by_insn {
             self.ensure_cf_inverted(true)?;
-            let fall_target = self.rip.wrapping_add(plan.guest_bytes as u64);
+            let fall_target = self.rip.wrapping_add(u64::from(header.guest_bytes));
             self.emit_link_point(fall_target)?;
         }
 
         // Cold literal exit stubs for conditional branches.
         for k in 0..self.exits_len {
-            let ex = self.exits[k];
+            // SAFETY: `exits[..exits_len]` was initialized via `push_exit_stub`.
+            let ex = unsafe { self.exits[k].assume_init_read() };
             let stub_off = self.code.offset();
             self.code.patch_branch(ex.branch_off, stub_off)?;
             if ex.needs_cfinv {
@@ -301,7 +297,8 @@ impl<'a> Emitter<'a> {
 
         // Guard (`brk #1`) and split (`brk #2`) stubs in exact queue order -> sites strictly ascending.
         for k in 0..self.cold_len {
-            let mut stub = self.cold_stubs[k];
+            // SAFETY: `cold_stubs[..cold_len]` was initialized via `push_cold`.
+            let mut stub = unsafe { self.cold_stubs[k].assume_init_read() };
             let off = match stub.kind {
                 ColdStubKind::Guard => self.code.brk(1)?,
                 ColdStubKind::Split => self.code.brk(2)?,
@@ -319,10 +316,10 @@ impl<'a> Emitter<'a> {
             dispatch_exit: self.dispatch_exit,
             relink_stub_off,
             relink_branch_off,
-            guest_bytes: plan.guest_bytes,
-            guest_insns: plan.count as u32,
-            end_reason: plan.end_reason,
-            next_stop_index: plan.next_stop_index,
+            guest_bytes: header.guest_bytes,
+            guest_insns: header.count as u32,
+            end_reason: header.end_reason,
+            next_stop_index: header.next_stop_index,
         })
     }
 
@@ -863,6 +860,124 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
+    fn emit_alu_reg_imm(
+        &mut self,
+        alu: AluOp,
+        size: u8,
+        dst_x86: u8,
+        rex: u8,
+        imm: u64,
+        fl: FlagInfo,
+    ) -> Result<(), ()> {
+        let w = wide(size);
+        if size >= 4 {
+            let d = gpr(dst_x86);
+            if matches!(alu, AluOp::Add | AluOp::Sub | AluOp::Cmp) && !fl.need_pf_or_af() {
+                if imm <= 4095 {
+                    let imm12 = imm as u16;
+                    if !alu.writes_dst() {
+                        if fl.need_nzcv() {
+                            self.code.subs_imm(w, XZR, d, imm12, false)?;
+                            self.cf_inv = true;
+                        }
+                        return Ok(());
+                    }
+                    let is_sub = matches!(alu, AluOp::Sub);
+                    if fl.need_nzcv() {
+                        if is_sub {
+                            self.code.subs_imm(w, d, d, imm12, false)?;
+                        } else {
+                            self.code.adds_imm(w, d, d, imm12, false)?;
+                        }
+                        self.cf_inv = is_sub;
+                    } else if is_sub {
+                        self.code.sub_imm(w, d, d, imm12, false)?;
+                    } else {
+                        self.code.add_imm(w, d, d, imm12, false)?;
+                    }
+                    return Ok(());
+                }
+                if alu.writes_dst() && !fl.need_nzcv() {
+                    let s_imm = if w { imm as i64 } else { (imm as i32) as i64 };
+                    if (-4095..=-1).contains(&s_imm) {
+                        let abs = (-s_imm) as u16;
+                        if matches!(alu, AluOp::Sub) {
+                            self.code.add_imm(w, d, d, abs, false)?;
+                        } else {
+                            self.code.sub_imm(w, d, d, abs, false)?;
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            if matches!(alu, AluOp::And | AluOp::Or | AluOp::Xor)
+                && logical_immediate(imm, if w { 64 } else { 32 }).is_some()
+            {
+                match alu {
+                    AluOp::And => {
+                        if fl.need_nzcv() {
+                            self.code.ands_imm(w, d, d, imm)?;
+                            self.cf_inv = false;
+                        } else {
+                            self.code.and_imm(w, d, d, imm)?;
+                        }
+                    }
+                    AluOp::Or | AluOp::Xor => {
+                        if matches!(alu, AluOp::Or) {
+                            self.code.orr_imm(w, d, d, imm)?;
+                        } else {
+                            self.code.eor_imm(w, d, d, imm)?;
+                        }
+                        if fl.need_nzcv() {
+                            self.code.tst_shifted(w, d, d, Shift::Lsl, 0)?;
+                            self.cf_inv = false;
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                self.emit_pf_af_logic(fl, d)?;
+                return Ok(());
+            }
+        }
+
+        let rhs = if imm == 0 {
+            XZR
+        } else {
+            self.code.load_u64(SCR_T3, imm)?;
+            SCR_T3
+        };
+        let lhs = self.reg_or_tmp(SCR_T1, dst_x86, size, rex, size < 4)?;
+        let direct = alu.writes_dst() && size >= 4 && !fl.need_pf_or_af();
+        let res_out = if direct { gpr(dst_x86) } else { SCR_T2 };
+        self.emit_alu_compute(alu, size, lhs, rhs, res_out, fl)?;
+        if alu.writes_dst() && !direct {
+            self.write_reg(dst_x86, size, rex, SCR_T2)?;
+        }
+        Ok(())
+    }
+
+    fn emit_test_imm(&mut self, size: u8, lhs: u8, imm: u64, fl: FlagInfo) -> Result<(), ()> {
+        let w = wide(size);
+        if size >= 4 && logical_immediate(imm, if w { 64 } else { 32 }).is_some() {
+            if fl.need_pf_or_af() {
+                self.code.ands_imm(w, SCR_T2, lhs, imm)?;
+                self.cf_inv = false;
+                self.emit_pf_af_logic(fl, SCR_T2)?;
+            } else if fl.need_nzcv() {
+                self.code.tst_imm(w, lhs, imm)?;
+                self.cf_inv = false;
+            }
+            return Ok(());
+        }
+        let rhs = if imm == 0 {
+            XZR
+        } else {
+            self.code.load_u64(SCR_T3, imm)?;
+            SCR_T3
+        };
+        self.emit_alu_compute(AluOp::And, size, lhs, rhs, SCR_T2, fl)
+    }
+
     /// Computes arithmetic `op(lhs, rhs)` into `res_out` *without* touching `NZCV`, `PF`, or `AF`
     /// (for commit-after-memory RMW stores).
     fn emit_alu_value_only(
@@ -1057,14 +1172,16 @@ impl<'a> Emitter<'a> {
                         } else {
                             let rhs = self.reg_or_tmp(SCR_T3, i.reg, bsize, i.rex, bsize < 4)?;
                             let lhs = self.reg_or_tmp(SCR_T1, i.rm, bsize, i.rex, bsize < 4)?;
-                            self.emit_alu_compute(alu, bsize, lhs, rhs, SCR_T2, fl)?;
-                            if alu.writes_dst() {
+                            let direct = alu.writes_dst() && bsize >= 4 && !fl.need_pf_or_af();
+                            let res_out = if direct { gpr(i.rm) } else { SCR_T2 };
+                            self.emit_alu_compute(alu, bsize, lhs, rhs, res_out, fl)?;
+                            if alu.writes_dst() && !direct {
                                 self.write_reg(i.rm, bsize, i.rex, SCR_T2)?;
                             }
                         }
                     }
                     2 | 3 => {
-                        if i.mem() {
+                        let rhs = if i.mem() {
                             let ea = self.prepare_ea(i, bsize, next_rip, true, true)?;
                             self.emit_load_ea(
                                 ea,
@@ -1084,28 +1201,21 @@ impl<'a> Emitter<'a> {
                             } else if bsize == 2 {
                                 self.code.uxth(false, SCR_T1, SCR_T1)?;
                             }
-                            let lhs = self.reg_or_tmp(SCR_T3, i.reg, bsize, i.rex, bsize < 4)?;
-                            self.emit_alu_compute(alu, bsize, lhs, SCR_T1, SCR_T2, fl)?;
-                            if alu.writes_dst() {
-                                self.write_reg(i.reg, bsize, i.rex, SCR_T2)?;
-                            }
+                            SCR_T1
                         } else {
-                            let rhs = self.reg_or_tmp(SCR_T1, i.rm, bsize, i.rex, bsize < 4)?;
-                            let lhs = self.reg_or_tmp(SCR_T3, i.reg, bsize, i.rex, bsize < 4)?;
-                            self.emit_alu_compute(alu, bsize, lhs, rhs, SCR_T2, fl)?;
-                            if alu.writes_dst() {
-                                self.write_reg(i.reg, bsize, i.rex, SCR_T2)?;
-                            }
+                            self.reg_or_tmp(SCR_T1, i.rm, bsize, i.rex, bsize < 4)?
+                        };
+                        let lhs = self.reg_or_tmp(SCR_T3, i.reg, bsize, i.rex, bsize < 4)?;
+                        let direct = alu.writes_dst() && bsize >= 4 && !fl.need_pf_or_af();
+                        let res_out = if direct { gpr(i.reg) } else { SCR_T2 };
+                        self.emit_alu_compute(alu, bsize, lhs, rhs, res_out, fl)?;
+                        if alu.writes_dst() && !direct {
+                            self.write_reg(i.reg, bsize, i.rex, SCR_T2)?;
                         }
                     }
                     _ => {
                         let imm = i.imm & size_mask(bsize);
-                        self.code.load_u64(SCR_T1, imm)?;
-                        let lhs = self.reg_or_tmp(SCR_T3, 0, bsize, 1, bsize < 4)?;
-                        self.emit_alu_compute(alu, bsize, lhs, SCR_T1, SCR_T2, fl)?;
-                        if alu.writes_dst() {
-                            self.write_reg(0, bsize, 1, SCR_T2)?;
-                        }
+                        self.emit_alu_reg_imm(alu, bsize, 0, 1, imm, fl)?;
                     }
                 }
             }
@@ -1118,12 +1228,7 @@ impl<'a> Emitter<'a> {
                 if i.mem() {
                     self.emit_alu_mem_dst(alu, i, size, false, Some(imm), guest_off, insn_nat_off, insn_cf_inv, next_rip, fl)?;
                 } else {
-                    self.code.load_u64(SCR_T3, imm)?;
-                    let lhs = self.reg_or_tmp(SCR_T1, i.rm, size, i.rex, size < 4)?;
-                    self.emit_alu_compute(alu, size, lhs, SCR_T3, SCR_T2, fl)?;
-                    if alu.writes_dst() {
-                        self.write_reg(i.rm, size, i.rex, SCR_T2)?;
-                    }
+                    self.emit_alu_reg_imm(alu, size, i.rm, i.rex, imm, fl)?;
                 }
             }
 
@@ -1154,9 +1259,8 @@ impl<'a> Emitter<'a> {
             }
             0xa8 | 0xa9 => {
                 let imm = i.imm & size_mask(bsize);
-                self.code.load_u64(SCR_T3, imm)?;
                 let lhs = self.reg_or_tmp(SCR_T1, 0, bsize, 1, bsize < 4)?;
-                self.emit_alu_compute(AluOp::And, bsize, lhs, SCR_T3, SCR_T2, fl)?;
+                self.emit_test_imm(bsize, lhs, imm, fl)?;
             }
 
             // PUSH r (50..57)
@@ -1525,6 +1629,30 @@ impl<'a> Emitter<'a> {
 
             // LEA r, m (8D)
             0x8d => {
+                if osz >= 4
+                    && !matches!(i.seg, Seg::Fs | Seg::Gs)
+                    && i.index == NONE
+                    && i.base < 16
+                {
+                    let d = gpr(i.reg);
+                    let b = gpr(i.base);
+                    let w = osz == 8;
+                    let sdisp = i.disp as i64;
+                    if sdisp == 0 {
+                        if !w || d != b {
+                            self.code.mov_reg(w, d, b)?;
+                        }
+                        return Ok(false);
+                    }
+                    if (1..=4095).contains(&sdisp) {
+                        self.code.add_imm(w, d, b, sdisp as u16, false)?;
+                        return Ok(false);
+                    }
+                    if (-4095..=-1).contains(&sdisp) {
+                        self.code.sub_imm(w, d, b, (-sdisp) as u16, false)?;
+                        return Ok(false);
+                    }
+                }
                 let ea_reg = self.compute_ea(i, next_rip, 0, false)?;
                 self.write_reg(i.reg, osz, i.rex, ea_reg)?;
             }
@@ -2156,8 +2284,7 @@ impl<'a> Emitter<'a> {
                 } else {
                     self.reg_or_tmp(SCR_T1, i.rm, size, i.rex, size < 4)?
                 };
-                self.code.load_u64(SCR_T3, imm)?;
-                self.emit_alu_compute(AluOp::And, size, lhs, SCR_T3, SCR_T2, fl)?;
+                self.emit_test_imm(size, lhs, imm, fl)?;
             }
             2 => {
                 // NOT r/m (no flags)
@@ -2269,8 +2396,12 @@ impl<'a> Emitter<'a> {
                     }
                 } else {
                     let src = self.reg_or_tmp(SCR_T1, i.rm, size, i.rex, size < 4)?;
-                    self.emit_neg_flags(size, src, SCR_T2, fl)?;
-                    self.write_reg(i.rm, size, i.rex, SCR_T2)?;
+                    let direct = size >= 4 && !fl.need_pf_or_af();
+                    let res_out = if direct { gpr(i.rm) } else { SCR_T2 };
+                    self.emit_neg_flags(size, src, res_out, fl)?;
+                    if !direct {
+                        self.write_reg(i.rm, size, i.rex, SCR_T2)?;
+                    }
                 }
             }
             4 | 5 => {
@@ -2403,8 +2534,12 @@ impl<'a> Emitter<'a> {
                     }
                 } else {
                     let old = self.reg_or_tmp(SCR_T1, i.rm, size, i.rex, size < 4)?;
-                    self.emit_inc_dec_flags(is_dec, size, old, SCR_T2, fl)?;
-                    self.write_reg(i.rm, size, i.rex, SCR_T2)?;
+                    let direct = size >= 4 && !fl.need_pf_or_af();
+                    let res_out = if direct { gpr(i.rm) } else { SCR_T2 };
+                    self.emit_inc_dec_flags(is_dec, size, old, res_out, fl)?;
+                    if !direct {
+                        self.write_reg(i.rm, size, i.rex, SCR_T2)?;
+                    }
                 }
                 Ok(false)
             }
