@@ -63,6 +63,10 @@ fn unsigned(text: &str) -> Res<u64> {
     }
     .map_err(|_| format!("bad number {text:?}: decimal or 0x hex"))
 }
+fn unsigned_u32(text: &str) -> Res<u32> {
+    let v = unsigned(text)?;
+    u32::try_from(v).map_err(|_| format!("{text}: too large for u32"))
+}
 fn optional(text: &str) -> Res<Option<u64>> {
     if text.is_empty() { Ok(None) } else { unsigned(text).map(Some) }
 }
@@ -166,6 +170,15 @@ keys! {
         |s, t| s.translation.record_requests = path(t);
     translation.fexc_subprocess: Kind::Bool, "false", "use the fexc --serve subprocess instead of in-process libfexc.dylib",
         |s, t| s.translation.fexc_subprocess = boolean(t)?;
+    translation.tier0_k: Kind::Unsigned, "0",
+        "Tier-0 run threshold before async Tier-1 promotion (0: off; 0xffffffff: Tier-0 only without promotion)",
+        |s, t| s.translation.tier0_k = unsigned_u32(t)?;
+    translation.tier0_wait: Kind::Bool, "false",
+        "Tier-0: wait synchronously for each Tier-1 promotion to install at its trigger",
+        |s, t| s.translation.tier0_wait = boolean(t)?;
+    translation.tier0_test: Kind::Unsigned, "0",
+        "Tier-0 / Tier-1 promotion test hook selector (0: off)",
+        |s, t| s.translation.tier0_test = unsigned_u32(t)?;
 
     store.code_limit: Kind::Unsigned, "", "the store's code limit (unset: the layout's)",
         |s, t| s.store.code_limit = optional(t)?;
@@ -311,7 +324,7 @@ pub(crate) mod tests {
         let mut sorted = declared.clone();
         sorted.sort();
         assert_eq!(found, sorted);
-        assert_eq!(KEYS.len(), 49);
+        assert_eq!(KEYS.len(), 52);
         // Groups appear in one run each (the listing's grouping).
         let mut groups: Vec<&str> = KEYS.iter().map(|k| k.group).collect();
         groups.dedup();

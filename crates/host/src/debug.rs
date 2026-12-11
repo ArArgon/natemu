@@ -89,6 +89,12 @@ pub struct Translation {
     pub record_requests: Option<PathBuf>,
     /// Use the fexc --serve subprocess instead of in-process libfexc.dylib (default off).
     pub fexc_subprocess: bool,
+    /// EL1 Tier-0 run threshold before async Tier-1 promotion (`0`: off; `u32::MAX`: Tier-0 only).
+    pub tier0_k: u32,
+    /// Wait synchronously for each Tier-1 promotion to install at its trigger (default off).
+    pub tier0_wait: bool,
+    /// EL1 Tier-0 / Tier-1 promotion test hook selector (`0`: off).
+    pub tier0_test: u32,
 }
 impl Default for Translation {
     fn default() -> Self {
@@ -111,6 +117,9 @@ impl Default for Translation {
             hide_features: Vec::new(),
             record_requests: None,
             fexc_subprocess: false,
+            tier0_k: 0,
+            tier0_wait: false,
+            tier0_test: 0,
         }
     }
 }
@@ -524,6 +533,7 @@ mod tests {
         assert!(d.run.inspect && d.profile.objects);
         assert_eq!((d.pcid.low_cr3.word(), d.memory.ram_ipa.word()), (0, 0));
         assert_eq!((d.translation.pic_test.word(), d.translation.stop_at.word()), (0, 0));
+        assert_eq!((d.translation.tier0_k, d.translation.tier0_wait, d.translation.tier0_test), (0, false, 0));
         assert_eq!(d.profile.start, ProfileStart::Run);
         d.validate().unwrap();
     }

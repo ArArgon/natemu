@@ -2384,6 +2384,13 @@ pub mod cache {
         pub mtrr_gen: u64,
         /// Non-PCID (`CR4.PCIDE == 0`) slot validation outcomes ([`root_cache_stat`]).
         pub root_cache_stats: [u64; root_cache_stat::COUNT],
+        /// EL1 Tier-0 template compiler & async Tier-1 promotion threshold (`debug.translation.tier0_k`;
+        /// 0: off, `u32::MAX`: Tier-0 only without promotion, otherwise promotes after `tier0_k` runs). Appended.
+        pub tier0_k: u32,
+        /// EL1 Tier-0 / Tier-1 promotion test hook (`debug.translation.tier0_test`; 0: off). Appended.
+        pub tier0_test: u32,
+        /// EL1 Tier-0 synchronous promotion wait (`debug.translation.tier0_wait`; 0: async, 1: wait at promote). Appended.
+        pub tier0_wait: u64,
     }
     /// Non-PCID (`CR4.PCIDE == 0`) slot validation counters ([`Control::root_cache_stats`]).
     pub mod root_cache_stat {

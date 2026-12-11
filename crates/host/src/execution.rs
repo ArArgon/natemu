@@ -6482,6 +6482,9 @@ pub(crate) struct ControlWords {
     pub store_test_watch: [u64; 2],
     pub guard_stop: Option<[u64; 4]>,
     pub pool_on: bool,
+    pub tier0_k: u32,
+    pub tier0_wait: u64,
+    pub tier0_test: u32,
 }
 /// [`ControlWords`] of `d` (checked by [`crate::debug::Settings::validate`] when the backing was prepared: a value it refuses
 /// cannot reach here, and the hooks' unparsable values read as off); `driver_pic` is the code sharing the driver chose
@@ -6511,6 +6514,9 @@ pub(crate) fn control_words(d: &crate::debug::Settings, driver_pic: u64) -> Cont
         store_test_watch: d.store.watch_words().unwrap_or([0; 2]),
         guard_stop: t.guard_stop_words().ok().flatten(),
         pool_on: d.pool.lookup,
+        tier0_k: t.tier0_k,
+        tier0_wait: u64::from(t.tier0_wait),
+        tier0_test: t.tier0_test,
     }
 }
 
@@ -6548,6 +6554,9 @@ mod control_words_tests {
                 store_test_watch: [0; 2],
                 guard_stop: None,
                 pool_on: true,
+                tier0_k: 0,
+                tier0_wait: 0,
+                tier0_test: 0,
             }
         );
         assert_eq!(control_words(&Settings::default(), cache::PIC_USER).pic, cache::PIC_USER);
@@ -6587,6 +6596,9 @@ mod control_words_tests {
         assert_eq!(w(&|d| d.store.trampoline_watch = vec!["abc".into()]).store_test_watch, [0xabc, 0]);
         assert_eq!(w(&|d| d.translation.guard_stop = Some("1,2,3,4".into())).guard_stop, Some([1, 2, 3, 4]));
         assert!(!w(&|d| d.pool.lookup = false).pool_on);
+        assert_eq!(w(&|d| d.translation.tier0_k = 512).tier0_k, 512);
+        assert_eq!(w(&|d| d.translation.tier0_wait = true).tier0_wait, 1);
+        assert_eq!(w(&|d| d.translation.tier0_test = 3).tier0_test, 3);
     }
 }
 
@@ -6682,6 +6694,9 @@ pub fn run(
     }
     area.write_record(at(offset_of!(cache::Control, store_test)), w.store_test);
     area.write_record(at(offset_of!(cache::Control, check_block_at)), w.check_block_at);
+    area.write_record(at(offset_of!(cache::Control, tier0_k)), w.tier0_k);
+    area.write_record(at(offset_of!(cache::Control, tier0_test)), w.tier0_test);
+    area.write_record(at(offset_of!(cache::Control, tier0_wait)), w.tier0_wait);
     if !d.store.trampoline_watch.is_empty() {
         area.write_record(at(offset_of!(cache::Control, store_test_watch)), w.store_test_watch);
     }
