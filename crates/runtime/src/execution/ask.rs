@@ -48,9 +48,77 @@ fn bump(k: usize) {
     unsafe { (*header()).counts[k] += 1 };
 }
 
+/// Outcome of [`try_promote_fast`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FastPromote {
+    Posted,
+    PostedNeedWake,
+    Declined,
+}
+
 fn asleep() -> &'static AtomicU64 {
     // SAFETY: `GLOBAL_VA + TIER0_ASLEEP` is 64-byte aligned and mapped EL1 read/write in every vCPU.
     unsafe { AtomicU64::from_ptr((area::GLOBAL_VA + area::TIER0_ASLEEP as u64) as *mut u64) }
+}
+
+/// Lock-free check whether promotion worker threads are currently parked asleep.
+#[inline(always)]
+pub(crate) fn workers_asleep() -> bool {
+    asleep().load(SeqCst) != 0
+}
+
+/// Wakes parked promotion worker threads if `TIER0_ASLEEP != 0`.
+pub(crate) fn wake_if_asleep(s: &mut State) {
+    if workers_asleep() {
+        bump(count::WAKES);
+        exit(s, rings::REQUEST_ASYNC_WAKE);
+    }
+}
+
+fn permanently_fenced(s: &State, rip: u64, guest_bytes: u32) -> bool {
+    let (pool_mode, reuse_mode, index_slots, reuse_fences) = {
+        let ctrl = cache::control();
+        (ctrl.pool, ctrl.reuse, ctrl.pool_layout[0], ctrl.reuse_fences)
+    };
+    let min_crosses = (rip & 4095) + u64::from(guest_bytes) > 4096;
+    pool_mode == area::POOL_OFF
+        || reuse_mode == cache::REUSE_OFF
+        || index_slots == 0
+        || reuse_fences
+            .iter()
+            .any(|&f| natemu_abi::execution::reuse_fenced(rip, min_crosses, f))
+        || (s.stop_at != u64::MAX
+            && natemu_abi::execution::reuse_fenced(rip, min_crosses, [s.stop_at, s.stop_at.wrapping_add(1)]))
+}
+
+unsafe fn write_request_slot(
+    s: &State,
+    h: *mut Header,
+    tail: u64,
+    rip: u64,
+    context: u64,
+    frames: [u64; 2],
+    tier0_id: u32,
+) {
+    let request = Request {
+        rip,
+        context,
+        frames,
+        generation: s.generation,
+        slot_epoch: current_slot_epoch(),
+        seq: tail as u32,
+        tier0_id,
+        tier0_epoch: cache::tier0_half_epoch_for_id(tier0_id) as u32,
+        ..Request::default()
+    }
+    .with_inputs(&s.cpu);
+    // SAFETY: entry slot is below `head + REQUESTS`, published by the `Release` store to `request_tail`.
+    unsafe {
+        request_at(tail).write_volatile(request);
+        word(&raw mut (*h).request_tail).store(tail.wrapping_add(1), Release);
+    }
+    bump(count::POSTED);
+    cache::control().tier0_stats.promotes_posted += 1;
 }
 
 /// Fast lock-free check whether any promotion completions await consumption in this vCPU's ring.
@@ -133,20 +201,7 @@ pub(crate) fn promote(s: &mut State, tier0_id: u32, rip: u64) {
         return;
     }
     // Avoid posting promotion requests that are statically refused (`POOL_OFF`, `REUSE_OFF`, `reuse_fences`, or `stop_at`).
-    let (pool_mode, reuse_mode, index_slots, reuse_fences) = {
-        let ctrl = cache::control();
-        (ctrl.pool, ctrl.reuse, ctrl.pool_layout[0], ctrl.reuse_fences)
-    };
-    let min_crosses = (rip & 4095) + u64::from(origin_guest_bytes) > 4096;
-    let permanently_fenced = pool_mode == area::POOL_OFF
-        || reuse_mode == cache::REUSE_OFF
-        || index_slots == 0
-        || reuse_fences
-            .iter()
-            .any(|&f| natemu_abi::execution::reuse_fenced(rip, min_crosses, f))
-        || (s.stop_at != u64::MAX
-            && natemu_abi::execution::reuse_fenced(rip, min_crosses, [s.stop_at, s.stop_at.wrapping_add(1)]));
-    if permanently_fenced {
+    if permanently_fenced(s, rip, origin_guest_bytes) {
         cache::mark_no_promote_id(tier0_id);
         cache::bypass_tier0_prologue_id(tier0_id);
         return;
@@ -253,25 +308,7 @@ fn post(s: &mut State, rip: u64, context: u64, frames: [u64; 2], tier0_id: u32) 
         }
         return None;
     }
-    let request = Request {
-        rip,
-        context,
-        frames,
-        generation: s.generation,
-        slot_epoch: current_slot_epoch(),
-        seq: tail as u32,
-        tier0_id,
-        tier0_epoch: cache::store_tier0_epoch() as u32,
-        ..Request::default()
-    }
-    .with_inputs(&s.cpu);
-    // SAFETY: entry slot is below `head + REQUESTS`, published by the `Release` store to `request_tail`.
-    unsafe {
-        request_at(tail).write_volatile(request);
-        word(&raw mut (*h).request_tail).store(tail.wrapping_add(1), Release);
-    }
-    bump(count::POSTED);
-    cache::control().tier0_stats.promotes_posted += 1;
+    unsafe { write_request_slot(s, h, tail, rip, context, frames, tier0_id) };
     // Store-load fence orders `request_tail` before reading `TIER0_ASLEEP`.
     core::sync::atomic::fence(SeqCst);
     if asleep().load(SeqCst) != 0 {
@@ -279,6 +316,94 @@ fn post(s: &mut State, rip: u64, context: u64, frames: [u64; 2], tier0_id: u32) 
         exit(s, rings::REQUEST_ASYNC_WAKE);
     }
     Some(tail)
+}
+
+/// Lock-free, walk-free, HVC-free promotion post for [`promote_fast`] and [`link_fast`].
+/// Declines without mutating state whenever any precondition, `page_record` peek, ring capacity, or
+/// `TIER0_ASLEEP` requires the full path; returns [`FastPromote::PostedNeedWake`] only if `TIER0_ASLEEP`
+/// transitioned to `1` in the window between the pre-check and the `SeqCst` fence after posting.
+pub(crate) fn try_promote_fast(s: &mut State, tier0_id: u32, rip: u64) -> FastPromote {
+    if cache::control().tier0_wait != 0
+        || results_pending()
+        || s.cpu.code_mode() != Some(CodeMode::Bits64)
+        || cache::control().tier0_k == 0
+        || cache::control().tier0_k == u32::MAX
+        || !cache::valid_block_id(tier0_id)
+    {
+        return FastPromote::Declined;
+    }
+    let origin_ptr = cache::block_ptr_by_id(tier0_id);
+    // SAFETY: `tier0_id` was validated inside `valid_block_id`; read fields via raw `*mut Block`.
+    let (flags, context, origin_gpa0, origin_guest_bytes) = unsafe {
+        (
+            (*origin_ptr).flags,
+            (*origin_ptr).context,
+            (*origin_ptr).source_gpa[0],
+            (*origin_ptr).guest_bytes,
+        )
+    };
+    const SKIP_STATE: u32 = cache::BLOCK_NO_PROMOTE
+        | cache::BLOCK_SUPERSEDED
+        | cache::BLOCK_DEAD
+        | cache::BLOCK_PROMOTING
+        | cache::BLOCK_SYNC_PROMOTE;
+    if flags & cache::TIER0 == 0
+        || s.cpu.code_context() != context
+        || cache::bits32(context)
+        || cache::is_dead_id(tier0_id)
+        || cache::state_acquire_id(tier0_id) & SKIP_STATE != 0
+        || permanently_fenced(s, rip, origin_guest_bytes)
+    {
+        return FastPromote::Declined;
+    }
+    let page0 = rip & !4095;
+    let Some((gpa0, _)) = page_record::answer_peek(s, page0) else {
+        return FastPromote::Declined;
+    };
+    if gpa0 != origin_gpa0 {
+        return FastPromote::Declined;
+    }
+    let next = page0.wrapping_add(4096);
+    let gpa1 = if natemu_abi::execution::canonical(next) {
+        match page_record::answer_peek(s, next) {
+            Some((g, _)) => g,
+            None if (rip & 4095) >= 3584 => return FastPromote::Declined,
+            None => u64::MAX,
+        }
+    } else {
+        u64::MAX
+    };
+    let h = header();
+    // SAFETY: EL1 is the sole writer of `request_tail`.
+    let tail = unsafe { (*h).request_tail };
+    let head = unsafe { word(&raw mut (*h).request_head) }.load(Acquire);
+    let comp_head = unsafe { word(&raw mut (*h).completion_head) }.load(Acquire);
+    if tail.wrapping_sub(head) >= rings::REQUESTS as u64
+        || tail.wrapping_sub(comp_head) >= rings::COMPLETIONS as u64
+        || workers_asleep()
+    {
+        return FastPromote::Declined;
+    }
+    if !cache::claim_promoting_id(tier0_id) {
+        return FastPromote::Declined;
+    }
+    if cache::is_dead_id(tier0_id)
+        || cache::state_acquire_id(tier0_id)
+            & (cache::BLOCK_NO_PROMOTE | cache::BLOCK_SUPERSEDED | cache::BLOCK_DEAD | cache::BLOCK_SYNC_PROMOTE)
+            != 0
+    {
+        cache::clear_promoting_id(tier0_id);
+        return FastPromote::Declined;
+    }
+    bump(count::ASKS);
+    unsafe { write_request_slot(s, h, tail, rip, context, [gpa0, gpa1], tier0_id) };
+    cache::bypass_tier0_prologue_id(tier0_id);
+    core::sync::atomic::fence(SeqCst);
+    if workers_asleep() {
+        FastPromote::PostedNeedWake
+    } else {
+        FastPromote::Posted
+    }
 }
 
 #[inline(never)]
@@ -331,8 +456,8 @@ pub(crate) fn install(s: &mut State) {
 
 fn origin_block_id(c: &Completion, current_generation: u64) -> Option<u32> {
     if c.generation != current_generation
-        || c.tier0_epoch != (cache::store_tier0_epoch() as u32)
         || !cache::valid_block_id(c.tier0_id)
+        || c.tier0_epoch != (cache::tier0_half_epoch_for_id(c.tier0_id) as u32)
     {
         return None;
     }

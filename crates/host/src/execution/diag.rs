@@ -328,7 +328,13 @@ fn locate(area: Area, pc: u64, x0: Option<u64>) -> Option<(u64, String)> {
                     let rec_off = area.store_offset + store.records_at() as usize + off as usize;
                     let origin: cache::Block = area.memory.read_record(rec_off);
                     let in_tier0 = hdr.tier0_rec_base < total_rec_limit && off >= hdr.tier0_rec_base;
-                    let want_epoch = if in_tier0 { hdr.tier0_epoch } else { hdr.epoch };
+                    let want_epoch = if in_tier0 {
+                        let id = (off >> 4) as u32;
+                        let half = cache::store::tier0_record_half(id, hdr.tier0_rec_base, total_rec_limit);
+                        hdr.tier0_half_epoch[half]
+                    } else {
+                        hdr.epoch
+                    };
                     let same = want_epoch != 0
                         && control.tail_origin_epoch == want_epoch
                         && origin.rip == tail.rip
@@ -362,7 +368,18 @@ fn locate(area: Area, pc: u64, x0: Option<u64>) -> Option<(u64, String)> {
                 return None;
             }
             let is_t0_chunk = cache::store::is_tier0_code_chunk(chunk_idx, store.regions, hdr.test_reserved);
-            let want_epoch = if is_t0_chunk { hdr.tier0_epoch } else { hdr.epoch };
+            let want_epoch = if is_t0_chunk {
+                let byte_cap = if control.region_cap >= cache::MIN_REGION_CAP {
+                    control.region_cap.min(cache::store::REGION_CODE)
+                } else {
+                    cache::store::REGION_CODE
+                };
+                let valid_in_r = cache::store::valid_region_chunks(hdr.region_chunk_cap, byte_cap);
+                let half = cache::store::tier0_code_chunk_half(chunk_idx, store.regions, valid_in_r);
+                hdr.tier0_half_epoch[half]
+            } else {
+                hdr.epoch
+            };
             if want_epoch == 0 {
                 return None;
             }
@@ -535,6 +552,9 @@ mod tests {
         hdr.regions = store.regions;
         hdr.guest_pages = store.guest_pages;
         hdr.epoch = 3;
+        hdr.tier0_epoch = 3;
+        hdr.tier0_half_epoch = [3, 0];
+        hdr.region_chunk_cap = cache::store::CHUNKS_PER_REGION;
         hdr.code_limit = store.code_bytes();
         hdr.record_limit = store.records_bytes();
         memory.write_record(hdr_off, hdr);

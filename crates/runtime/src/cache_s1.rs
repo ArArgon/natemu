@@ -1935,18 +1935,7 @@ pub const fn fits_empty_store_tier0_in(
 #[allow(dead_code)]
 #[inline(always)]
 pub const fn valid_region_chunks(region_chunk_cap: u64, byte_cap: u64) -> u32 {
-    use natemu_abi::execution::cache::store::{CHUNK_BYTES, CHUNKS_PER_REGION};
-    let byte_chunks = byte_cap.div_ceil(CHUNK_BYTES);
-    let min_cap = if region_chunk_cap < byte_chunks {
-        region_chunk_cap
-    } else {
-        byte_chunks
-    };
-    if min_cap > CHUNKS_PER_REGION {
-        CHUNKS_PER_REGION as u32
-    } else {
-        min_cap as u32
-    }
+    natemu_abi::execution::cache::store::valid_region_chunks(region_chunk_cap, byte_cap)
 }
 
 /// Pushes one `(t, slot, block_id)` reverse-map node onto `arena` and prepends it to `*head`.

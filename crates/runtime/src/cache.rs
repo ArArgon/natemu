@@ -370,6 +370,25 @@ pub fn store_epoch() -> u64 {
 pub fn store_tier0_epoch() -> u64 {
     unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).tier0_epoch) }.load(SeqCst)
 }
+pub(crate) fn store_tier0_active_half() -> usize {
+    let raw = unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).tier0_active_half) }.load(SeqCst);
+    usize::from(raw != 0)
+}
+pub(crate) fn store_tier0_half_epoch(half: usize) -> u64 {
+    unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).tier0_half_epoch[half & 1]) }.load(SeqCst)
+}
+pub(crate) fn tier0_half_epoch_for_id(id: u32) -> u64 {
+    let h = unsafe { &*store_header() };
+    if h.regions >= 2
+        && h.test_reserved == 0
+        && area::store::is_tier0_record_id(id, h.tier0_rec_base, h.total_record_limit)
+    {
+        let half = area::store::tier0_record_half(id, h.tier0_rec_base, h.total_record_limit);
+        store_tier0_half_epoch(half)
+    } else {
+        store_tier0_epoch()
+    }
+}
 pub(crate) fn store_tier0_rec_base() -> u64 {
     unsafe { (*store_header()).tier0_rec_base }
 }
@@ -633,10 +652,23 @@ pub(crate) fn valid_block_id(id: u32) -> bool {
         }
         let t0_base = (*h).tier0_rec_base;
         let t0_limit = (*h).total_record_limit;
+        if t0_base >= t0_limit {
+            return false;
+        }
+        let active_half = store_tier0_active_half();
+        let (a_start, a_end) = area::store::tier0_rec_half_range(active_half, t0_base, t0_limit);
         let t0_fill = AtomicU64::from_ptr(&raw mut (*h).tier0_rec_fill)
             .load(Acquire)
-            .min(t0_limit);
-        t0_base < t0_limit && off >= t0_base && off < t0_fill
+            .min(a_end);
+        if off >= a_start && off < t0_fill {
+            return true;
+        }
+        let other_half = 1 - active_half;
+        if (*h).regions >= 2 && (*h).test_reserved == 0 && store_tier0_half_epoch(other_half) != 0 {
+            let (o_start, o_end) = area::store::tier0_rec_half_range(other_half, t0_base, t0_limit);
+            return off >= o_start && off < o_end;
+        }
+        false
     }
 }
 pub fn block_by_id(id: u32) -> &'static Block {
@@ -668,26 +700,30 @@ fn shared_table() -> natemu_abi::shared::Table<'static> {
     };
     natemu_abi::shared::Table { slots, epoch: store_epoch(), window }
 }
-fn tier0_table() -> natemu_abi::shared::Table<'static> {
-    let (slots_len, window) = {
+fn tier0_table_half(half: usize) -> natemu_abi::shared::Table<'static> {
+    let half = half & 1;
+    let (half_slots, window) = {
         let c = control();
         if c.table_slots == 0 || c.tier0_table_slots == 0 {
             let h = unsafe { &*store_header() };
             (c.table_slots, c.table_window, c.tier0_table_slots) =
                 (h.l2_slots, h.l2_window.min(h.l2_slots), h.tier0_l2_slots);
         }
-        (
-            c.tier0_table_slots as usize,
-            (c.table_window as usize).min(c.tier0_table_slots as usize),
-        )
+        let half_slots = (c.tier0_table_slots as usize) / 2;
+        (half_slots, (c.table_window as usize).min(half_slots))
     };
     let slots = unsafe {
         core::slice::from_raw_parts(
-            (area::store::LOOKUP_VA + store_layout().tier0_l2_offset()) as *const AtomicU64,
-            slots_len,
+            ((area::store::LOOKUP_VA + store_layout().tier0_l2_offset()) as *const AtomicU64)
+                .add(half * half_slots),
+            half_slots,
         )
     };
-    natemu_abi::shared::Table { slots, epoch: store_tier0_epoch(), window }
+    natemu_abi::shared::Table {
+        slots,
+        epoch: store_tier0_half_epoch(half),
+        window,
+    }
 }
 fn page_gens() -> &'static [AtomicU32] {
     let layout = store_layout();
@@ -926,7 +962,9 @@ pub fn reset() {
             let t0_used = if (*h).regions >= 2 && (*h).test_reserved == 0 {
                 AtomicU64::from_ptr(&raw mut (*h).tier0_code_fill)
                     .load(SeqCst)
-                    .saturating_sub(area::store::CHUNKS_PER_REGION * area::store::CHUNK_BYTES)
+                    .saturating_sub(
+                        area::store::tier0_region_base_chunk((*h).regions) * area::store::CHUNK_BYTES,
+                    )
             } else {
                 0
             };
@@ -1816,18 +1854,21 @@ pub fn kept_at(rip: u64, context: u64) -> Option<&'static Block> {
             return Some(b);
         }
         let t1_epoch = store_epoch();
-        let t0_epoch = store_tier0_epoch();
         let h = unsafe { &*store_header() };
         let (regions, test_reserved) = (h.regions, h.test_reserved);
+        let valid_in_r = crate::cache_s1::valid_region_chunks(h.region_chunk_cap, store_byte_cap());
         let num_chunks = (regions * area::store::CHUNKS_PER_REGION) as usize;
         for idx in (0..num_chunks).rev() {
             let ct = store_chunk_table(idx);
             let want_epoch = if area::store::is_tier0_code_chunk(idx, regions, test_reserved) {
-                t0_epoch
+                let half = area::store::tier0_code_chunk_half(idx, regions, valid_in_r);
+                store_tier0_half_epoch(half)
             } else {
                 t1_epoch
             };
-            if unsafe { AtomicU64::from_ptr((&raw const (*ct).epoch).cast_mut()) }.load(Acquire) != want_epoch {
+            if want_epoch == 0
+                || unsafe { AtomicU64::from_ptr((&raw const (*ct).epoch).cast_mut()) }.load(Acquire) != want_epoch
+            {
                 continue;
             }
             let count = (unsafe { AtomicU32::from_ptr((&raw const (*ct).count).cast_mut()) }.load(Acquire) as usize)
@@ -2043,36 +2084,47 @@ pub fn lookup_peek(
 ) -> Option<(&'static Block, Option<u32>)> {
     lookup_peek_filtered(rip, context, gpa0, system_only, false, required_spec, page1)
 }
-/// Probes dedicated shared `tier0_table()` (`TIER0_L2`) for a ready, non-superseded, generation-live `TIER0` block.
+/// Probes dedicated shared `tier0_table_half` (`TIER0_L2`) for a ready, non-superseded, generation-live `TIER0` block.
 pub fn lookup_tier0(rip: u64, context: u64, gpa0: u64) -> Option<&'static Block> {
     let page0 = gpa0 & !0xfff;
     let gens = page_gens();
     let gw = gen_wrapped();
+    let hash = natemu_abi::fkeys::hash_at(gpa0, rip, context);
     let mut read = 0u64;
-    let found = tier0_table().find(natemu_abi::fkeys::hash_at(gpa0, rip, context), |cand_id| {
-        read += 1;
-        let b = block_by_id(cand_id);
-        let st = state_acquire(b);
-        if st & BLOCK_DEAD != 0 {
-            return natemu_abi::shared::Probe::Dead;
+    let mut probe_half = |half: usize| {
+        tier0_table_half(half).find(hash, |cand_id| {
+            read += 1;
+            let b = block_by_id(cand_id);
+            let st = state_acquire(b);
+            if st & BLOCK_DEAD != 0 {
+                return natemu_abi::shared::Probe::Dead;
+            }
+            if st & (BLOCK_READY | BLOCK_SUPERSEDED) != BLOCK_READY {
+                return natemu_abi::shared::Probe::Other;
+            }
+            assert!(b.flags & area::BLOCK_UNUSED_FLAGS == 0);
+            if b.flags & (DEAD | TRANSLATION | STEP | TAIL_FLAG | area::INTERPRETED | TIER0) != TIER0
+                || b.rip != rip
+                || b.context != context
+                || b.source_gpa[0] != page0
+                || b.source_gpa[1] != u64::MAX
+            {
+                return natemu_abi::shared::Probe::Other;
+            }
+            if !crate::cache_s1::gens_live_in(gens, b, gw) {
+                return natemu_abi::shared::Probe::Dead;
+            }
+            natemu_abi::shared::Probe::Match
+        })
+    };
+    let active = store_tier0_active_half();
+    let mut found = probe_half(active);
+    if found.is_none() && is_tier0_partitioned() {
+        let other = 1 - active;
+        if store_tier0_half_epoch(other) != 0 {
+            found = probe_half(other);
         }
-        if st & (BLOCK_READY | BLOCK_SUPERSEDED) != BLOCK_READY {
-            return natemu_abi::shared::Probe::Other;
-        }
-        assert!(b.flags & area::BLOCK_UNUSED_FLAGS == 0);
-        if b.flags & (DEAD | TRANSLATION | STEP | TAIL_FLAG | area::INTERPRETED | TIER0) != TIER0
-            || b.rip != rip
-            || b.context != context
-            || b.source_gpa[0] != page0
-            || b.source_gpa[1] != u64::MAX
-        {
-            return natemu_abi::shared::Probe::Other;
-        }
-        if !crate::cache_s1::gens_live_in(gens, b, gw) {
-            return natemu_abi::shared::Probe::Dead;
-        }
-        natemu_abi::shared::Probe::Match
-    });
+    }
     l2_probed(area::unified::L2_LOOKUP, read);
     let id = found?;
     let b = block_by_id(id);
@@ -2106,8 +2158,9 @@ pub fn find_tier0_for_test(rip: u64, context: u64, gpa0: u64) -> Option<&'static
             return Some(b);
         }
     }
-    tier0_table()
-        .find(natemu_abi::fkeys::hash_at(gpa0, rip, context), |cand_id| {
+    let hash = natemu_abi::fkeys::hash_at(gpa0, rip, context);
+    let probe_half = |half: usize| {
+        tier0_table_half(half).find(hash, |cand_id| {
             let b = block_by_id(cand_id);
             let st = state_acquire(b);
             if st & BLOCK_DEAD != 0 || b.flags & DEAD != 0 {
@@ -2123,6 +2176,15 @@ pub fn find_tier0_for_test(rip: u64, context: u64, gpa0: u64) -> Option<&'static
             } else {
                 natemu_abi::shared::Probe::Other
             }
+        })
+    };
+    let active = store_tier0_active_half();
+    probe_half(active)
+        .or_else(|| {
+            let other = 1 - active;
+            (is_tier0_partitioned() && store_tier0_half_epoch(other) != 0)
+                .then(|| probe_half(other))
+                .flatten()
         })
         .map(block_by_id)
 }
@@ -2629,22 +2691,24 @@ fn claim_tier0_chunk_raw(partitioned: bool) -> Option<(usize, u64, u64)> {
         return claim_chunk_raw();
     }
     let h = store_header();
-    let epoch = store_tier0_epoch();
+    let active_half = store_tier0_active_half();
+    let epoch = store_tier0_half_epoch(active_half);
     let byte_cap = store_byte_cap();
     unsafe {
+        let regions = (*h).regions;
         let valid_in_r = crate::cache_s1::valid_region_chunks((*h).region_chunk_cap, byte_cap);
         if valid_in_r == 0 {
             return None;
         }
-        let base = area::store::CHUNKS_PER_REGION * area::store::CHUNK_BYTES;
-        let limit = base + u64::from(valid_in_r) * area::store::CHUNK_BYTES;
+        let (_, end_chunk) = area::store::tier0_half_chunk_range(regions, valid_in_r, active_half);
+        let limit = end_chunk * area::store::CHUNK_BYTES;
         let cur = natemu_abi::shared::take(
             AtomicU64::from_ptr(&raw mut (*h).tier0_code_fill),
             area::store::CHUNK_BYTES,
             limit,
         )?;
         let idx = (cur / area::store::CHUNK_BYTES) as usize;
-        Some(init_claimed_chunk(idx, 1, byte_cap, epoch, false))
+        Some(init_claimed_chunk(idx, regions - 1, byte_cap, epoch, false))
     }
 }
 fn claim_code_chunk() -> Option<(usize, u64, u64)> {
@@ -2734,11 +2798,17 @@ fn claim_tier0_record_chunk(partitioned: bool) -> Option<(u64, u64)> {
         return claim_record_chunk();
     }
     let h = store_header();
+    let active_half = store_tier0_active_half();
     let raw = unsafe {
+        let (_, end) = area::store::tier0_rec_half_range(
+            active_half,
+            (*h).tier0_rec_base,
+            (*h).total_record_limit,
+        );
         natemu_abi::shared::take(
             AtomicU64::from_ptr(&raw mut (*h).tier0_rec_fill),
             area::store::RECORD_CHUNK_BYTES,
-            (*h).total_record_limit,
+            end,
         )?
     };
     let end = raw + area::store::RECORD_CHUNK_BYTES;
@@ -3001,9 +3071,10 @@ fn publish_tier0_record(
     extra_live: impl Fn() -> bool,
     drain_epoch: &mut impl FnMut() -> u64,
 ) -> PlaceOutcome {
+    let active_half = if partitioned { store_tier0_active_half() } else { 0 };
     let l2_cap = {
         let h = store_header();
-        Some(unsafe { (AtomicU64::from_ptr(&raw mut (*h).tier0_l2_live), (*h).tier0_l2_limit) })
+        Some(unsafe { (AtomicU64::from_ptr(&raw mut (*h).tier0_l2_live[active_half]), (*h).tier0_l2_limit) })
     };
     unsafe { (*block_ptr_by_id(new_id)).stamp = stamp_now() };
     let read = core::cell::Cell::new(0u64);
@@ -3016,7 +3087,7 @@ fn publish_tier0_record(
         }
     };
     let outcome = crate::cache_s1::publish_record_capped(
-        &tier0_table(),
+        &tier0_table_half(active_half),
         |id| {
             if id != new_id {
                 read.set(read.get() + 1);
@@ -4598,24 +4669,36 @@ pub fn template(
         hint,
     );
     let (id, saw_wrong_page1) = if id.is_none() && control().tier0_k != 0 {
-        last.set(0);
-        let (t0_id, t0_wrong) = crate::cache_s1::find_template(
-            &tier0_table(),
-            |id| {
-                if last.replace(id) != id {
-                    read.set(read.get() + 1);
-                }
-                block_by_id(id)
-            },
-            rip,
-            gpa0,
-            context,
-            control().pic,
-            page_gens(),
-            &gen_wrapped,
-            &mut page1,
-            None,
-        );
+        let active = store_tier0_active_half();
+        let mut probe_t0 = |half: usize| {
+            last.set(0);
+            crate::cache_s1::find_template(
+                &tier0_table_half(half),
+                |id| {
+                    if last.replace(id) != id {
+                        read.set(read.get() + 1);
+                    }
+                    block_by_id(id)
+                },
+                rip,
+                gpa0,
+                context,
+                control().pic,
+                page_gens(),
+                &gen_wrapped,
+                &mut page1,
+                None,
+            )
+        };
+        let (mut t0_id, mut t0_wrong) = probe_t0(active);
+        if t0_id.is_none() && is_tier0_partitioned() {
+            let other = 1 - active;
+            if store_tier0_half_epoch(other) != 0 {
+                let (other_id, other_wrong) = probe_t0(other);
+                t0_id = other_id;
+                t0_wrong |= other_wrong;
+            }
+        }
         (t0_id, saw_wrong_page1 || t0_wrong)
     } else {
         (id, saw_wrong_page1)
@@ -5690,7 +5773,7 @@ pub fn tail(b: &Block, all: bool) -> Option<&'static Block> {
         s.kind == natemu_abi::code_object::kind::SPLIT && probe_branch(code + u64::from(s.native_offset) + 4)
     });
     let origin_epoch = if b.flags & TIER0 != 0 && is_tier0_partitioned() {
-        store_tier0_epoch()
+        tier0_half_epoch_for_id(id_of(b))
     } else {
         store_epoch()
     };
@@ -5832,7 +5915,7 @@ fn build_link_plan(
         bits32(source.context),
         true,
     );
-    let form = crate::cache_s1::adjust_tier0_link_form(
+    let mut form = crate::cache_s1::adjust_tier0_link_form(
         crate::cache_s1::link_decide(facts),
         source.flags & TIER0 == 0,
         code.flags & TIER0 != 0,
@@ -5841,6 +5924,22 @@ fn build_link_plan(
         facts.has_slot,
         facts.rep_exit,
     );
+    if is_tier0_partitioned()
+        && source.flags & TIER0 != 0
+        && code.flags & TIER0 != 0
+        && !matches!(form, Form::None)
+    {
+        let h = unsafe { &*store_header() };
+        if area::store::tier0_record_half(id_of(source), h.tier0_rec_base, h.total_record_limit)
+            != area::store::tier0_record_half(id_of(code), h.tier0_rec_base, h.total_record_limit)
+        {
+            form = if facts.has_slot && !facts.rep_exit {
+                Form::Checked
+            } else {
+                Form::None
+            };
+        }
+    }
     let dest = match form {
         Form::Local => link_entry(source, code),
         Form::Guarded | Form::GuardedPic => block_guard_entry(code) - exec_code_va(),
@@ -6997,14 +7096,18 @@ pub(crate) fn reclaim_store_stopped(preclaim: u8) {
         let partitioned = (*h).regions >= 2 && (*h).test_reserved == 0;
         (*h).code_fill = 0;
         (*h).tier0_code_fill = if partitioned {
-            area::store::CHUNKS_PER_REGION * area::store::CHUNK_BYTES
+            area::store::tier0_region_base_chunk(regions) * area::store::CHUNK_BYTES
         } else {
             0
         };
         (*h).record_fill = 0;
         (*h).tier0_rec_fill = (*h).tier0_rec_base;
         AtomicU64::from_ptr(&raw mut (*h).l2_live).store(0, SeqCst);
-        AtomicU64::from_ptr(&raw mut (*h).tier0_l2_live).store(0, SeqCst);
+        AtomicU64::from_ptr(&raw mut (*h).tier0_l2_live[0]).store(0, SeqCst);
+        AtomicU64::from_ptr(&raw mut (*h).tier0_l2_live[1]).store(0, SeqCst);
+        AtomicU64::from_ptr(&raw mut (*h).tier0_active_half).store(0, SeqCst);
+        AtomicU64::from_ptr(&raw mut (*h).tier0_half_epoch[0]).store(1, SeqCst);
+        AtomicU64::from_ptr(&raw mut (*h).tier0_half_epoch[1]).store(0, SeqCst);
         AtomicU64::from_ptr(&raw mut (*h).direct_links).store(0, SeqCst);
         AtomicU64::from_ptr(&raw mut (*h).barrier_tier0).store(0, SeqCst);
         // D10: the VM-wide slot numbers go with the blocks that encode them.
@@ -7019,24 +7122,25 @@ pub(crate) fn reclaim_store_stopped(preclaim: u8) {
             }
             epoch_at.store(1, SeqCst);
         } else {
+            if partitioned {
+                let r_last_start = area::store::tier0_region_base_chunk(regions) as usize;
+                let num_chunks = (regions * area::store::CHUNKS_PER_REGION) as usize;
+                for idx in r_last_start..num_chunks {
+                    AtomicU64::from_ptr(&raw mut (*store_chunk_table_ptr(idx)).epoch).store(0, SeqCst);
+                }
+            }
             let next_epoch = old_epoch + 1;
             if next_epoch.is_multiple_of(natemu_abi::shared::EPOCHS) {
                 shared_table().clear();
             }
             epoch_at.store(next_epoch, SeqCst);
         }
+        tier0_table_half(0).clear();
+        tier0_table_half(1).clear();
         let t0_epoch_at = AtomicU64::from_ptr(&raw mut (*h).tier0_epoch);
         let old_t0 = t0_epoch_at.load(SeqCst);
-        if old_t0 == u64::MAX {
-            tier0_table().clear();
-            t0_epoch_at.store(1, SeqCst);
-        } else {
-            let next_t0 = old_t0 + 1;
-            if next_t0.is_multiple_of(natemu_abi::shared::EPOCHS) {
-                tier0_table().clear();
-            }
-            t0_epoch_at.store(next_t0, SeqCst);
-        }
+        let next_t0 = if old_t0 == u64::MAX { 1 } else { old_t0 + 1 };
+        t0_epoch_at.store(next_t0, SeqCst);
     }
     let c = control();
     c.store_seen_epoch = store_epoch();
@@ -7052,13 +7156,18 @@ pub(crate) fn reclaim_store_stopped(preclaim: u8) {
         _ => {}
     }
 }
-/// Leader-side shared Tier-0 (`R1` + `TIER0_L2` + Tier-0 record arena) reclamation strictly inside `BARRIER_TIER0`.
+/// Leader-side shared Tier-0 (`R_last` half + `TIER0_L2` half + Tier-0 record arena half) reclamation strictly inside `BARRIER_TIER0`.
 pub(crate) fn reclaim_tier0_stopped() {
     let h = store_header();
+    let byte_cap = store_byte_cap();
     unsafe {
+        let regions = (*h).regions;
+        let valid_in_r = crate::cache_s1::valid_region_chunks((*h).region_chunk_cap, byte_cap);
+        let active_half = store_tier0_active_half();
+        let next_half = if valid_in_r >= 2 { 1 - active_half } else { 0 };
         let ret_id = AtomicU32::from_ptr(&raw mut (*h).test_retired_id).load(Acquire);
         if ret_id != 0
-            && area::store::is_tier0_record_id(ret_id, (*h).tier0_rec_base, (*h).total_record_limit)
+            && area::store::is_tier0_record_in_half(ret_id, next_half, (*h).tier0_rec_base, (*h).total_record_limit)
         {
             replace_retired_test_origin_id(ret_id);
             let b = block_ptr_by_id(ret_id);
@@ -7066,40 +7175,69 @@ pub(crate) fn reclaim_tier0_stopped() {
                 AtomicU32::from_ptr(&raw mut (*h).test_retired_id).store(0, Release);
             }
         }
-        (*h).tier0_code_fill = area::store::CHUNKS_PER_REGION * area::store::CHUNK_BYTES;
-        (*h).tier0_rec_fill = (*h).tier0_rec_base;
-        AtomicU64::from_ptr(&raw mut (*h).tier0_l2_live).store(0, SeqCst);
+        let (code_start_chunk, code_end_chunk) =
+            area::store::tier0_half_chunk_range(regions, valid_in_r, next_half);
+        (*h).tier0_code_fill = code_start_chunk * area::store::CHUNK_BYTES;
+        let (rec_start, _) =
+            area::store::tier0_rec_half_range(next_half, (*h).tier0_rec_base, (*h).total_record_limit);
+        (*h).tier0_rec_fill = rec_start;
+        AtomicU64::from_ptr(&raw mut (*h).tier0_l2_live[next_half]).store(0, SeqCst);
         AtomicU64::from_ptr(&raw mut (*h).tier0_resets).fetch_add(1, SeqCst);
-        let t0_epoch_at = AtomicU64::from_ptr(&raw mut (*h).tier0_epoch);
-        let old_t0 = t0_epoch_at.load(SeqCst);
-        if old_t0 == u64::MAX {
-            tier0_table().clear();
-            let start = area::store::CHUNKS_PER_REGION as usize;
-            let end = (2 * area::store::CHUNKS_PER_REGION) as usize;
-            for idx in start..end {
+        let half_epoch_at = AtomicU64::from_ptr(&raw mut (*h).tier0_half_epoch[next_half]);
+        let old_half = half_epoch_at.load(SeqCst);
+        let (next_half_epoch, clear_table, clear_chunks) = if old_half == 0 || old_half == u64::MAX {
+            (1u64, true, true)
+        } else {
+            let next = old_half + 1;
+            (next, next.is_multiple_of(natemu_abi::shared::EPOCHS), false)
+        };
+        if clear_table {
+            tier0_table_half(next_half).clear();
+        }
+        if clear_chunks {
+            for idx in code_start_chunk as usize..code_end_chunk as usize {
                 AtomicU64::from_ptr(&raw mut (*store_chunk_table_ptr(idx)).epoch).store(0, SeqCst);
             }
-            t0_epoch_at.store(1, SeqCst);
-        } else {
-            let next_t0 = old_t0 + 1;
-            if next_t0.is_multiple_of(natemu_abi::shared::EPOCHS) {
-                tier0_table().clear();
-            }
-            t0_epoch_at.store(next_t0, SeqCst);
         }
+        half_epoch_at.store(next_half_epoch, SeqCst);
+        AtomicU64::from_ptr(&raw mut (*h).tier0_active_half).store(next_half as u64, SeqCst);
+        let t0_epoch_at = AtomicU64::from_ptr(&raw mut (*h).tier0_epoch);
+        let old_t0 = t0_epoch_at.load(SeqCst);
+        let next_t0 = if old_t0 == u64::MAX { 1 } else { old_t0 + 1 };
+        t0_epoch_at.store(next_t0, SeqCst);
         AtomicU64::from_ptr(&raw mut (*h).barrier_tier0).store(0, SeqCst);
     }
     reset_tier0_local();
 }
 /// Selectively resets only shared Tier-0 state on this vCPU after `BARRIER_TIER0`, preserving Tier-1 `DL1`,
-/// `L1_ARENA`, `LIN_*`, `CTLB`, `GTLB`, and `vm_slots`.
+/// `L1_ARENA`, `LIN_*`, `CTLB`, `GTLB`, and `vm_slots` (and survivor-half Tier-0 state on single-flip 2-half reclaims).
 pub(crate) fn reset_tier0_local() {
     let (t0_base, t0_limit) = (store_tier0_rec_base(), store_total_record_limit());
+    let partitioned = is_tier0_partitioned();
+    let valid_in_r = crate::cache_s1::valid_region_chunks(unsafe { (*store_header()).region_chunk_cap }, store_byte_cap());
+    let flips = store_tier0_epoch().wrapping_sub(control().tier0_seen_epoch);
+    let partial = flips == 1 && partitioned && valid_in_r >= 2;
+    let reclaimed_half = store_tier0_active_half();
+    let purge_id = |id: u32| {
+        if partial {
+            area::store::is_tier0_record_in_half(id, reclaimed_half, t0_base, t0_limit)
+        } else {
+            area::store::is_tier0_record_id(id, t0_base, t0_limit)
+        }
+    };
     unsafe {
         let tail = lookup_area::<Block>(area::TAIL_RECORD);
         if (*tail).flags & TIER0 != 0 {
-            (*tail).flags = 0;
-            control().tail_origin = 0;
+            let drop_tail = if partial {
+                let origin_id = (control().tail_origin.saturating_sub(area::store::RECORDS_VA) >> 4) as u32;
+                control().tail_origin < area::store::RECORDS_VA + t0_base || purge_id(origin_id)
+            } else {
+                true
+            };
+            if drop_tail {
+                (*tail).flags = 0;
+                control().tail_origin = 0;
+            }
         }
     }
     let miss_va = exec_code_va() + area::DISPATCH_MISS as u64;
@@ -7120,7 +7258,7 @@ pub(crate) fn reset_tier0_local() {
                     }
                     let owner = unsafe { l1_owner(t, i).read() };
                     let id = owner & area::L1_ID_MASK;
-                    if area::store::is_tier0_record_id(id, t0_base, t0_limit) {
+                    if purge_id(id) {
                         unsafe {
                             dl1(t, i).write([area::DL1_EMPTY, miss_va]);
                             l1_owner(t, i).write(owner & area::L1_META_FLAGS);
@@ -7131,11 +7269,20 @@ pub(crate) fn reset_tier0_local() {
         }
     }
     let c = control();
-    if area::store::is_tier0_record_id(c.last_placed_id, t0_base, t0_limit) {
+    if purge_id(c.last_placed_id) {
         c.last_placed_id = 0;
     }
-    if area::store::is_tier0_record_id((c.guard_stop_test[2] >> 32) as u32, t0_base, t0_limit) {
+    if purge_id((c.guard_stop_test[2] >> 32) as u32) {
         c.guard_stop_test[2] &= 0xffff_ffff;
+    }
+    if c.guard_dead_stub != 0 {
+        let regions = unsafe { (*store_header()).regions };
+        let chunk_idx = area::store::chunk_index(c.guard_dead_stub);
+        if area::store::is_tier0_code_chunk(chunk_idx, regions, unsafe { (*store_header()).test_reserved })
+            && (!partial || area::store::tier0_code_chunk_half(chunk_idx, regions, valid_in_r) == reclaimed_half)
+        {
+            c.guard_dead_stub = 0;
+        }
     }
     if c.check_block_at != 0 {
         let used = c.oracle_ids_used as usize;
@@ -7143,7 +7290,7 @@ pub(crate) fn reset_tier0_local() {
         let mut kept = 0usize;
         for i in 0..used {
             let id = unsafe { ids.add(i).read() };
-            if !area::store::is_tier0_record_id(id, t0_base, t0_limit) {
+            if !purge_id(id) {
                 unsafe { ids.add(kept).write(id) };
                 kept += 1;
             }
@@ -7155,10 +7302,12 @@ pub(crate) fn reset_tier0_local() {
     c.store_tier0_end = 0;
     c.store_tier0_rec_used = 0;
     c.store_tier0_rec_end = 0;
-    c.tier0_skip_id = 0;
+    if !partial || purge_id(c.tier0_skip_id) {
+        c.tier0_skip_id = 0;
+    }
     for e in &mut c.forward_queue {
         let tid0 = e[0] as u32;
-        if tid0 != 0 && area::store::is_tier0_record_id(tid0, t0_base, t0_limit) {
+        if tid0 != 0 && purge_id(tid0) {
             e[0] = 0;
         }
     }
@@ -7166,14 +7315,12 @@ pub(crate) fn reset_tier0_local() {
         if e[0] != 0 {
             let src = e[0] as u32;
             let tgt = (e[0] >> 32) as u32;
-            if area::store::is_tier0_record_id(src, t0_base, t0_limit)
-                || area::store::is_tier0_record_id(tgt, t0_base, t0_limit)
-            {
+            if purge_id(src) || purge_id(tgt) {
                 e[0] = 0;
             }
         }
     }
-    if c.tier0_k != 0 && c.tier0_k != u32::MAX {
+    if !partial && c.tier0_k != 0 && c.tier0_k != u32::MAX {
         unsafe { ptr::write_bytes(lookup_area::<u8>(area::TIER0_COUNTS), 0, area::TIER0_COUNTS_BYTES) };
     }
     c.tier0_seen_epoch = store_tier0_epoch();
@@ -7589,8 +7736,18 @@ fn block_at_lookup(pc: u64, use_hints: bool) -> Option<&'static Block> {
     let (is_t0_chunk, want_epoch) = {
         let h = unsafe { &*store_header() };
         let is_t0 = area::store::is_tier0_code_chunk(chunk_idx, h.regions, h.test_reserved);
-        (is_t0, if is_t0 { store_tier0_epoch() } else { store_epoch() })
+        let want = if is_t0 {
+            let valid_in_r = crate::cache_s1::valid_region_chunks(h.region_chunk_cap, store_byte_cap());
+            let half = area::store::tier0_code_chunk_half(chunk_idx, h.regions, valid_in_r);
+            store_tier0_half_epoch(half)
+        } else {
+            store_epoch()
+        };
+        (is_t0, want)
     };
+    if want_epoch == 0 {
+        return None;
+    }
     let hint_idx = area::pc_hint_set(offset);
     let rec_limit = store_record_limit();
     if use_hints && !is_t0_chunk {

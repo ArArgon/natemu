@@ -2772,12 +2772,16 @@ unsafe fn link_fast(frame: &NativeFrame, elr: u64, prefound: SysFastOutcome) {
         cache::control().revalidated = prev_reval;
         return;
     }
-    if ran.flags & cache::TIER0 == 0
+    let promotable_tier0 = ran.flags & cache::TIER0 == 0
         && cache::tier0_promotable_id(target_id)
         && cache::state_acquire_id(target_id)
-            & (cache::BLOCK_PROMOTING | cache::BLOCK_SYNC_PROMOTE)
-            == 0
-    {
+            & (cache::BLOCK_PROMOTING
+                | cache::BLOCK_SYNC_PROMOTE
+                | cache::BLOCK_NO_PROMOTE
+                | cache::BLOCK_SUPERSEDED
+                | cache::BLOCK_DEAD)
+            == 0;
+    if promotable_tier0 && (cache::control().tier0_wait != 0 || ask::workers_asleep()) {
         cache::control().remapped = remapped;
         cache::control().page_hits = prev_page_hits;
         cache::control().revalidated = prev_reval;
@@ -2800,12 +2804,20 @@ unsafe fn link_fast(frame: &NativeFrame, elr: u64, prefound: SysFastOutcome) {
     s.linker += 1;
     s.links += cache::drain_links(generation);
     cache::control().unified.link_trips += 1;
+    let mut promote_tgt = false;
     if !(target.flags & ran.flags & cache::STI_FIRST != 0 && rip == here) {
         let p = crate::perf::enter(crate::perf::PATCH);
         match cache::link(ran_id, target_id, here, rip) {
-            cache::Linked::Made(n) | cache::Linked::TempChecked(n) => s.links += n,
+            cache::Linked::Made(n) => s.links += n,
+            cache::Linked::TempChecked(n) => {
+                s.links += n;
+                promote_tgt = true;
+            }
             cache::Linked::Deferred => cache::queue_link(ran_id, target_id, here, rip, generation),
-            _ => {}
+            cache::Linked::None => {
+                promote_tgt = ran.flags & cache::TIER0 == 0 && cache::tier0_promotable_id(target_id);
+            }
+            cache::Linked::Armed => {}
         }
         crate::perf::leave(p);
     } else {
@@ -2814,6 +2826,9 @@ unsafe fn link_fast(frame: &NativeFrame, elr: u64, prefound: SysFastOutcome) {
     if !from_l1 {
         cache::select_l1(context);
         cache::fill_l1(rip, target_id, target_walked);
+    }
+    if promote_tgt {
+        let _ = ask::try_promote_fast(s, target_id, rip);
     }
     #[cfg(feature = "link-check")]
     cache::check_entry(cache::code_of(target));
@@ -5403,6 +5418,54 @@ pub fn frame_only(esr: u64) -> bool {
                 svc::LINK | svc::MISS | svc::DIV_U | svc::DIV_S | svc::X87 | svc::STRING | svc::PROMOTE
             )
 }
+/// In-place `NativeFrame`-only fast path for `svc::PROMOTE`: posts the async promotion request
+/// without `load()` + `bank()` + `dispatch()`, then resumes directly into `origin`'s body past its
+/// untouched counter prologue (`cache::block_body_entry(origin)`).
+#[inline(never)]
+unsafe fn promote_fast(frame: &NativeFrame, origin: &'static Block, origin_id: u32) -> bool {
+    if cfg!(feature = "io-test-hooks")
+        || (cache::control().stop_test | cache::control().store_test | cache::control().pic_test) != 0
+        || ask::results_pending()
+    {
+        return false;
+    }
+    // SAFETY: the record is this vCPU's (EL1-only); see [`sys_fast`].
+    let s = unsafe { &mut *record() };
+    if fast_boundary_decline(s).is_some() {
+        return false;
+    }
+    if s.shadow_entry != 0
+        || cache::control().shadow_entry_kind != 0
+        || s.cpu.rflags & RFLAGS_RF != 0
+    {
+        return false;
+    }
+    if origin.flags & (cache::TIER0 | cache::TIER0_PROLOGUE) != (cache::TIER0 | cache::TIER0_PROLOGUE)
+        || origin.flags & (cache::DEAD | cache::STEP | cache::SYSTEM | cache::TAIL_FLAG) != 0
+        || origin.context != s.cpu.code_context()
+        || cache::is_dead(origin)
+        || (origin.flags & cache::STI_FIRST != 0 && s.cpu.rflags & RFLAGS_IF == 0 && events::held(s))
+        || !cache::marked(origin.source_gpa[0])
+    {
+        return false;
+    }
+    let rip = cache::running_rip(origin);
+    if rip == s.stop_at || at_breakpoint(&s.cpu, rip) {
+        return false;
+    }
+    match ask::try_promote_fast(s, origin_id, rip) {
+        ask::FastPromote::Posted => {
+            cache::control().tier0_stats.promotes_triggered += 1;
+            s.blocks += 1;
+            select_guest_space(s);
+            crate::perf::enter(crate::perf::GUEST);
+            let body_va = cache::block_body_entry(origin);
+            unsafe { resume_exception(frame, body_va, BLOCK_SPSR | frame.nzcv, alignment_check(&s.cpu)) }
+        }
+        ask::FastPromote::PostedNeedWake | ask::FastPromote::Declined => false,
+    }
+}
+
 /// Handles `svc #PROMOTE` from a Tier-0 block's `promote_stub` (`x0 = rip`): banks full guest state
 /// (preserving `RF` and any pre-instruction-0 interrupt shadow), records the trigger, and re-enters
 /// via [`dispatch`] — never returning directly to `elr` (R5 store-flush safety).
@@ -5434,6 +5497,9 @@ unsafe fn promote(frame_ptr: *mut NativeFrame, elr: u64, spsr: u64) -> ! {
         cache::id_of(origin)
     };
     let origin = cache::block_by_id(origin_id);
+    if b.flags & cache::TAIL_FLAG == 0 && unsafe { promote_fast(frame, origin, origin_id) } {
+        unreachable!()
+    }
     let mut s = unsafe { load() };
     bank(&mut s.cpu, frame, frame.nzcv, true, s.fp_trap_flags != 0);
     let running_rip = cache::running_rip(origin);
@@ -5475,6 +5541,8 @@ unsafe fn promote(frame_ptr: *mut NativeFrame, elr: u64, spsr: u64) -> ! {
             }
         } else if origin_state & cache::BLOCK_PROMOTING == 0 {
             tier0_request_promote(&mut s, origin_id, running_rip);
+        } else {
+            ask::wake_if_asleep(&mut s);
         }
     }
     if cache::control().tier0_k == 1
