@@ -1009,7 +1009,9 @@ pub mod cache {
     pub const TIER0_COUNTS_ENTRIES: usize = 1 << 15;
     pub const TIER0_COUNTS_BYTES: usize = TIER0_COUNTS_PAGES * 4096;
     pub const TIER0_COUNTS: usize = (ROOT_CACHE + crate::root_cache::BYTES).next_multiple_of(4096);
-    pub const LOOKUP_BYTES: usize = (TIER0_COUNTS + TIER0_COUNTS_BYTES).next_multiple_of(BLOCK);
+    /// EL1 Tier-0 asynchronous promotion rings (`crate::tier0_rings`), page-aligned after `TIER0_COUNTS`.
+    pub const TIER0_RINGS: usize = (TIER0_COUNTS + TIER0_COUNTS_BYTES).next_multiple_of(4096);
+    pub const LOOKUP_BYTES: usize = (TIER0_RINGS + crate::tier0_rings::BYTES).next_multiple_of(BLOCK);
     const _: () = assert!(TIER0_COUNTS_ENTRIES * 2 == TIER0_COUNTS_BYTES);
     /// Signed page offset from `guest_state_va` (`x28`) to page 0 of `TIER0_COUNTS` in the shared L3 leaf table.
     pub const fn tier0_counts_page_off(guest_state_va: u64) -> i32 {
@@ -1302,6 +1304,8 @@ pub mod cache {
     /// U6: the deferred links a vCPU keeps ([`Control::link_queue`]), and how many later trips each is tried at.
     pub const LINK_QUEUE: usize = 8;
     pub const LINK_QUEUE_TRIES: u64 = 16;
+    /// EL1 Tier-0 -> Tier-1 deferred entry forwards awaiting R2/U3 sync ([`Control::forward_queue`]).
+    pub const FORWARD_QUEUE: usize = 16;
     pub const CTLB_ITEM: u32 = 0xffff;
     /// U6: the same for a slot of the global-page code TLB ([`GTLB`]).
     pub const GTLB_ITEM: u32 = 0xfffe;
@@ -1765,6 +1769,9 @@ pub mod cache {
     }
 
     const _: () = assert!(HV_MSRS + core::mem::size_of::<HvGlobal>() <= CODE_PAGES && HV_MSRS % 64 == 0);
+    /// EL1 Tier-0 async compile workers asleep word (`0`: awake, `1`: asleep; `GLOBAL_VA + TIER0_ASLEEP`).
+    pub const TIER0_ASLEEP: usize = (HV_MSRS + core::mem::size_of::<HvGlobal>()).next_multiple_of(64);
+    const _: () = assert!(TIER0_ASLEEP + 64 <= CODE_PAGES);
     /// One region as [`MappedRegions::read`] gives it: its guest-physical `base` and `len` (bytes), the resident's alias
     /// of its first byte (`alias`, at [`super::MAPPED_VA`] or above) and whether it decodes (`enabled` nonzero).
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2419,6 +2426,9 @@ pub mod cache {
         pub store_tier0_used: u64,
         /// Tier-0 chunk end offset inside `store_tier0_chunk`. Appended.
         pub store_tier0_end: u64,
+        /// EL1 Tier-0 -> Tier-1 deferred entry forwards (`[tier0_id | (tier1_id << 32), generation, tries]`).
+        pub forward_queue: [[u64; 3]; FORWARD_QUEUE],
+        pub forward_queue_next: u64,
         /// EL1 Tier-0 compile counts, stage timings (`cntvct_el0` ticks), and fallback histogram. Appended.
         pub tier0_stats: Tier0Stats,
     }
@@ -2432,6 +2442,14 @@ pub mod cache {
         pub blocks_cross_page: u64,
         pub blocks_full: u64,
         pub promotes_triggered: u64,
+        pub promotes_posted: u64,
+        pub promotes_dropped: u64,
+        pub promotes_installed: u64,
+        pub promotes_upgraded: u64,
+        pub promotes_forwarded_direct: u64,
+        pub promotes_forwarded_relink: u64,
+        pub promotes_sync_rejected: u64,
+        pub promotes_stale_seq: u64,
         pub code_bytes: u64,
         pub guest_bytes: u64,
         pub guest_insns: u64,
@@ -2451,6 +2469,14 @@ pub mod cache {
                 blocks_cross_page: 0,
                 blocks_full: 0,
                 promotes_triggered: 0,
+                promotes_posted: 0,
+                promotes_dropped: 0,
+                promotes_installed: 0,
+                promotes_upgraded: 0,
+                promotes_forwarded_direct: 0,
+                promotes_forwarded_relink: 0,
+                promotes_sync_rejected: 0,
+                promotes_stale_seq: 0,
                 code_bytes: 0,
                 guest_bytes: 0,
                 guest_insns: 0,
@@ -3219,7 +3245,10 @@ pub mod cache {
         /// U2: the vCPUs (bits) other than its placer that have adopted it (an `AtomicU64`, set once a vCPU): what tells a
         /// first adoption, a host or pool request saved, from a later L1 refill of the same block.
         pub adopters: u64,
-        pub _pad_adopters: u64,
+        /// For a [`TIER0`] block, code-relative offset of `relink_stub` (`movz/movk x0, #rip; b DISPATCH_MISS`) for Case-2
+        /// forwarding (`0` on Tier-1 blocks).
+        pub relink_stub: u32,
+        pub _pad_adopters: u32,
     }
     pub const BLOCK_UNREADY: u32 = 0;
     pub const BLOCK_READY: u32 = 1 << 0;

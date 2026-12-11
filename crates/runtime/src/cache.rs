@@ -310,6 +310,17 @@ pub fn block_guard_entry(b: &Block) -> u64 {
 pub fn is_unshareable(b: &Block) -> bool {
     b.flags & UNSHAREABLE != 0 || state_acquire(b) & BLOCK_UNSHAREABLE != 0
 }
+pub fn is_superseded(b: &Block) -> bool {
+    state_acquire(b) & BLOCK_SUPERSEDED != 0
+}
+pub fn mark_superseded(b: &Block) {
+    // SAFETY: `b` points to an allocated record inside the store's record arena.
+    unsafe { crate::cache_s1::mark_superseded((b as *const Block).cast_mut()) };
+}
+pub fn mark_no_promote(b: &Block) {
+    // SAFETY: `b` points to an allocated record inside the store's record arena.
+    unsafe { crate::cache_s1::mark_no_promote((b as *const Block).cast_mut()) };
+}
 pub fn is_dead(b: &Block) -> bool {
     state_acquire(b) & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
         || !gens_live(b)
@@ -662,7 +673,7 @@ fn remap_check(rip: u64, context: u64, gpa0: u64) -> bool {
         gw,
     )
 }
-fn active_record_limit() -> u64 {
+pub(crate) fn active_record_limit() -> u64 {
     store_record_limit()
 }
 /// S4a `STOP_TEST_FLUSH` handoff: clears retired origin record `id` inside the barrier stopped interval.
@@ -890,6 +901,8 @@ pub fn reset() {
     control().guard_dead_stub = 0;
     control().shadow_entry_kind = 0;
     control().link_queue = [[0; 5]; area::LINK_QUEUE];
+    control().forward_queue = [[0; 3]; area::FORWARD_QUEUE];
+    control().forward_queue_next = 0;
     if control().tier0_k != 0 && control().tier0_k != u32::MAX {
         unsafe { ptr::write_bytes(lookup_area::<u8>(area::TIER0_COUNTS), 0, area::TIER0_COUNTS_BYTES) };
     }
@@ -1659,7 +1672,7 @@ pub fn kept_at(rip: u64, context: u64) -> Option<&'static Block> {
     #[cfg(feature = "pic-count")]
     {
         let matches = |b: &Block| {
-            state_acquire(b) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
+            state_acquire(b) & (BLOCK_READY | BLOCK_DEAD | BLOCK_SUPERSEDED) == BLOCK_READY
                 && b.rip == rip
                 && b.context == context
                 && b.flags & (DEAD | TRANSLATION | area::INTERPRETED) == 0
@@ -1696,7 +1709,7 @@ pub fn kept_at(rip: u64, context: u64) -> Option<&'static Block> {
 pub fn has_lookup_candidate(rip: u64, gpa0: u64, context: u64) -> bool {
     let matches = |id: u32| {
         let b = block_by_id(id);
-        state_acquire(b) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
+        state_acquire(b) & (BLOCK_READY | BLOCK_DEAD | BLOCK_SUPERSEDED) == BLOCK_READY
             && b.flags & (DEAD | TRANSLATION | area::INTERPRETED) == 0
             && b.rip == rip
             && b.context == context
@@ -1869,6 +1882,9 @@ pub fn l1_current(rip: u64, context: u64) -> Option<u32> {
             return None;
         }
         let b = block_by_id(id);
+        if state_acquire(b) & (BLOCK_READY | BLOCK_DEAD | BLOCK_SUPERSEDED) != BLOCK_READY {
+            return None;
+        }
         if b.flags & GUARDED != 0 && target == block_guard_entry(code_of(b)) {
             let held = unsafe { ctlb_table().add(area::ctlb_slot(rip)).read() };
             return (guards_on() && held == area::ctlb_entry(rip, b.source_gpa[0], b.page_generations[0])).then_some(id);
@@ -1883,6 +1899,26 @@ pub fn lookup_peek(
     context: u64,
     gpa0: u64,
     system_only: bool,
+    required_spec: Option<u32>,
+    page1: impl FnMut(u64) -> Option<(u64, u32)>,
+) -> Option<(&'static Block, Option<u32>)> {
+    lookup_peek_filtered(rip, context, gpa0, system_only, false, required_spec, page1)
+}
+/// Returns the record ID of a live non-`TIER0` (Tier-1 or `SYSTEM`) block matching `(rip, context, gpa0)` in shared L2.
+pub fn l2_holds_tier1(
+    rip: u64,
+    context: u64,
+    gpa0: u64,
+    page1: impl FnMut(u64) -> Option<(u64, u32)>,
+) -> Option<u32> {
+    lookup_peek_filtered(rip, context, gpa0, false, true, None, page1).map(|(b, _)| id_of(b))
+}
+fn lookup_peek_filtered(
+    rip: u64,
+    context: u64,
+    gpa0: u64,
+    system_only: bool,
+    skip_tier0: bool,
     required_spec: Option<u32>,
     mut page1: impl FnMut(u64) -> Option<(u64, u32)>,
 ) -> Option<(&'static Block, Option<u32>)> {
@@ -1901,11 +1937,12 @@ pub fn lookup_peek(
             if st & BLOCK_DEAD != 0 {
                 return natemu_abi::shared::Probe::Dead;
             }
-            if st & BLOCK_READY == 0 {
+            if st & (BLOCK_READY | BLOCK_SUPERSEDED) != BLOCK_READY {
                 return natemu_abi::shared::Probe::Other;
             }
             assert!(b.flags & area::BLOCK_UNUSED_FLAGS == 0);
             if b.flags & (DEAD | TRANSLATION | STEP | TAIL_FLAG | area::INTERPRETED) != 0
+                || (skip_tier0 && b.flags & TIER0 != 0)
                 || (system_only && b.flags & SYSTEM == 0)
                 || !crate::cache_s1::peek_spec_ok(b.spec, varied, required_spec)
                 || b.rip != rip
@@ -1935,7 +1972,7 @@ pub fn lookup_peek(
         if st_after & BLOCK_DEAD != 0 || !crate::cache_s1::gens_live_in(gens, b, gw) {
             return natemu_abi::shared::Probe::Dead;
         }
-        if st_after & BLOCK_READY == 0 || b.flags & DEAD != 0 {
+        if st_after & (BLOCK_READY | BLOCK_SUPERSEDED) != BLOCK_READY || b.flags & DEAD != 0 {
             return natemu_abi::shared::Probe::Other;
         }
         matched_f1 = f1;
@@ -1967,7 +2004,7 @@ pub fn target_frame_peek(
             let id = l1_block(t, i);
             if tag == rip && id != 0 {
                 let b = block_by_id(id);
-                if state_acquire(b) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
+                if state_acquire(b) & (BLOCK_READY | BLOCK_DEAD | BLOCK_SUPERSEDED) == BLOCK_READY
                     && b.flags & DEAD == 0
                     && gens_live(b)
                     && b.context == context
@@ -2568,7 +2605,8 @@ fn publish(
     unsafe { (*block_ptr_by_id(new_id)).stamp = stamp_now() };
     // (U7: the other records the publication's probe reads on its way.)
     let read = core::cell::Cell::new(0u64);
-    let outcome = crate::cache_s1::publish_record_capped(
+    let mut upgraded_tier0: Option<u32> = None;
+    let outcome = crate::cache_s1::publish_record_capped_upgrade(
         &shared_table(),
         |id| {
             if id != new_id {
@@ -2613,6 +2651,7 @@ fn publish(
             }
         },
         |_| {},
+        |old_id| upgraded_tier0 = Some(old_id),
         |loser_id| unsafe { crate::cache_s1::mark_block_dead(block_ptr_by_id(loser_id)) },
     );
     l2_probed(area::unified::L2_PUBLISH, read.get());
@@ -2623,6 +2662,12 @@ fn publish(
                 control().unified.lost_cases += 1;
             }
             let winner = block_by_id(winner_id);
+            if let Some(old_id) = upgraded_tier0 {
+                control().tier0_stats.promotes_upgraded += 1;
+                if winner_id == new_id && winner.flags & (TIER0 | SYSTEM | TRANSLATION) == 0 {
+                    forward_tier0(old_id, winner_id, placed_epoch);
+                }
+            }
             if winner_id == new_id && winner.code_size != 0 {
                 seed_pc_hints(winner);
             }
@@ -2731,7 +2776,7 @@ pub fn place(
         return PlaceOutcome::Full;
     };
     let (start, code, hot) = (claim.start, claim.code, claim.hot);
-    let mut record = Block { spec: guess_spec(staged_sites.iter().copied()), promote_stub: [0; 2], stamp: 0, adopters: 0, _pad_adopters: 0,
+    let mut record = Block { spec: guess_spec(staged_sites.iter().copied()), promote_stub: [0; 2], stamp: 0, adopters: 0, relink_stub: 0, _pad_adopters: 0,
         rip: h.guest_rip,
         context,
         source_gpa,
@@ -2866,6 +2911,7 @@ pub fn place_tier0(
         promote_stub: [promote_off, promote_end],
         stamp: 0,
         adopters: 0,
+        relink_stub: emitted.relink_stub_off,
         _pad_adopters: 0,
         rip,
         context,
@@ -3542,6 +3588,9 @@ pub fn guard_missed(x1: u64) -> Option<&'static Block> {
         c.guard_dead_stub = u64::from(b.code) - u64::from(b.guard_lead());
         return None;
     }
+    if is_superseded(b) {
+        return None;
+    }
     Some(b)
 }
 /// U6 (plan U3, forwarding): the guard stub at code-area offset `stub` belongs to a block that is dead by generation,
@@ -3578,7 +3627,8 @@ fn forward(stub: u64, live: &Block) {
         // that is merely not ready, as a record placed at this offset after a reclamation could be.)
         && state_acquire(dead) & BLOCK_READY != 0
         && !gens_live(dead)
-        && !is_dead(live);
+        && !is_dead(live)
+        && !is_superseded(live);
     if !successor {
         control().unified.forward_none[0] += 1;
         return;
@@ -4035,7 +4085,7 @@ pub fn hinted(rip: u64, gpa: u64, context: u64) -> bool {
         return false;
     }
     let b = block_by_id(id);
-    state_acquire(b) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
+    state_acquire(b) & (BLOCK_READY | BLOCK_DEAD | BLOCK_SUPERSEDED) == BLOCK_READY
         && gens_live(b)
         && b.flags & (DEAD | SYSTEM | STEP | RELOCATABLE) == RELOCATABLE
         && b.source_gpa[0] & !0xfff == gpa & !0xfff
@@ -4258,7 +4308,7 @@ pub fn copy_pooled(
         relocate(code, u64::from(e.dispatch_exit), dispatcher_for(context));
         point_probes(code, (0..e.sites_count()).map(|i| e.site(i)), context);
     }
-    let mut record = Block { spec: guess_spec((0..e.sites_count()).map(|i| e.site(i))), promote_stub: [0; 2], stamp: 0, adopters: 0, _pad_adopters: 0,
+    let mut record = Block { spec: guess_spec((0..e.sites_count()).map(|i| e.site(i))), promote_stub: [0; 2], stamp: 0, adopters: 0, relink_stub: 0, _pad_adopters: 0,
         rip,
         context,
         source_gpa,
@@ -4331,7 +4381,7 @@ pub fn place_system(
     }
     let code = 0;
     let links = [LinkPoint::NONE; MAX_LINK_POINTS];
-    let record = Block { spec: 0, promote_stub: [0; 2], stamp: 0, adopters: 0, _pad_adopters: 0,
+    let record = Block { spec: 0, promote_stub: [0; 2], stamp: 0, adopters: 0, relink_stub: 0, _pad_adopters: 0,
         rip,
         context,
         source_gpa,
@@ -4380,7 +4430,7 @@ pub fn place_interpreted(linear: u64, key: u64, i: &Insn) -> Option<()> {
         control().reset_cause = 3;
         return None;
     }
-    let record = Block { spec: 0, promote_stub: [0; 2], stamp: 0, adopters: 0, _pad_adopters: 0,
+    let record = Block { spec: 0, promote_stub: [0; 2], stamp: 0, adopters: 0, relink_stub: 0, _pad_adopters: 0,
         rip: linear,
         context: key,
         source_gpa: [u64::MAX; 2],
@@ -4545,7 +4595,7 @@ pub fn place_step(
     {
         return None;
     }
-    let record = Block { spec: 0, promote_stub: [0; 2], stamp: 0, adopters: 0, _pad_adopters: 0,
+    let record = Block { spec: 0, promote_stub: [0; 2], stamp: 0, adopters: 0, relink_stub: 0, _pad_adopters: 0,
         rip: h.guest_rip,
         context,
         source_gpa,
@@ -5355,6 +5405,7 @@ fn prelink_placed(source: &Block, mut page_answer: impl FnMut(u64) -> Option<(u6
         } else if let Some(tid) = l1_current(to, source.context) {
             let b = block_by_id(tid);
             if is_dead(b)
+                || is_superseded(b)
                 || b.flags & (SYSTEM | STEP | TAIL_FLAG | area::INTERPRETED) != 0
                 || b.context != source.context
             {
@@ -5411,7 +5462,7 @@ fn prelink_placed(source: &Block, mut page_answer: impl FnMut(u64) -> Option<(u6
         let held = direct_limits_held(form, facts.source_pic, target, to);
         let armed = armed_count().load(SeqCst);
         let behind_mask = if code.stamp == 0 { u64::MAX } else { behind(code.stamp) };
-        let target_ready_live = !is_dead(target) && !is_dead(source);
+        let target_ready_live = !is_dead(target) && !is_superseded(target) && !is_dead(source);
         let sti_self_loop = (target.flags & source.flags & STI_FIRST != 0) && to == here;
         if !crate::cache_s1::prelink_direct_allowed(
             form,
@@ -5438,7 +5489,7 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
     use crate::cache_s1::Form;
     let source = block_by_id(source_id);
     let target = block_by_id(target_id);
-    if is_dead(source) || is_dead(target) || source.context != target.context {
+    if is_dead(source) || is_dead(target) || is_superseded(target) || source.context != target.context {
         control().unified.link_none[area::unified::NO_DEAD] += 1;
         return Linked::None;
     }
@@ -5514,7 +5565,118 @@ pub fn queue_link(source_id: u32, target_id: u32, here: u64, to: u64, generation
 /// U6: tries the queued links again (the same [`link`], with every check it makes at a linker trip: both blocks live
 /// by generation, the armed count, the limits, `synced`). An entry of another flush generation is dropped (its ids
 /// are that epoch's), as is one tried [`area::LINK_QUEUE_TRIES`] times. The words linked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ForwardOutcome {
+    Done,
+    Deferred,
+}
+/// R2-safe Tier-0 -> Tier-1 entry forwarding at `tier0.code + ENTRY_OFFSET` (the `NOP` jumped to by both `Form::Local`
+/// links and `tier0`'s `guard_stub`):
+/// - Same 1-page source (`tier1.source_gpa == tier0.source_gpa`), matching `page_generations[0]`, `tier1.spec == 0`,
+///   and within +-128 MiB reach: wait for R2/U3 (`armed == 0 && !limited && behind(tier1.stamp) == 0`, deferring on
+///   `forward_queue` if busy), then patch `NOP -> b tier1.entry_at(0)`.
+/// - Cross-page `Tier1`, out of +-128 MiB reach, generation/spec mismatch, or stuck R2 retries: patch `NOP -> b
+///   tier0.relink_stub` so any peer arriving via stale DL1/local link takes `svc #MISS -> DISPATCH_MISS -> find_from`.
+pub fn forward_tier0(tier0_id: u32, tier1_id: u32, generation: u64) {
+    if try_forward_tier0(tier0_id, tier1_id, false) == ForwardOutcome::Deferred {
+        queue_forward(tier0_id, tier1_id, generation);
+    }
+}
+fn try_forward_tier0(tier0_id: u32, tier1_id: u32, fallback_relink: bool) -> ForwardOutcome {
+    const NOP: u32 = 0xd503_201f;
+    let limit = active_record_limit();
+    if tier0_id == 0
+        || tier1_id == 0
+        || tier0_id == tier1_id
+        || (u64::from(tier0_id) << 4) >= limit
+        || (u64::from(tier1_id) << 4) >= limit
+    {
+        return ForwardOutcome::Done;
+    }
+    let tier0 = block_by_id(tier0_id);
+    let tier1 = code_of(block_by_id(tier1_id));
+    if tier0.flags & (TIER0 | TAIL_FLAG | STEP | SYSTEM) != TIER0
+        || tier1.flags & (TIER0 | TRANSLATION | INSTANCE | SYSTEM | STEP | TAIL_FLAG | area::INTERPRETED) != 0
+        || is_dead(tier0)
+        || is_dead(tier1)
+        || tier0.rip != tier1.rip
+        || tier0.context != tier1.context
+    {
+        return ForwardOutcome::Done;
+    }
+    let tier0_nop = u64::from(tier0.code) + u64::from(natemu_abi::execution::ENTRY_OFFSET);
+    if word(tier0_nop) != NOP {
+        return ForwardOutcome::Done;
+    }
+    let same_pages = tier1.source_gpa == tier0.source_gpa
+        && tier1.page_generations[0] == tier0.page_generations[0]
+        && tier1.spec == 0;
+    let direct_branch = same_pages
+        .then(|| crate::cache_s1::branch_in_reach(tier0_nop, tier1.entry_at(0)))
+        .flatten();
+    if let Some(b_direct) = direct_branch && !fallback_relink {
+        let waits = if tier1.stamp == 0 { u64::MAX } else { behind(tier1.stamp) };
+        let blocked = armed_count().load(SeqCst) != 0
+            || limited(tier1.rip, tier1.guest_bytes)
+            || waits != 0;
+        if !blocked {
+            unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).direct_links) }.fetch_add(1, SeqCst);
+            if patch(tier0_nop, NOP, b_direct) {
+                control().tier0_stats.promotes_forwarded_direct += 1;
+            }
+            return ForwardOutcome::Done;
+        }
+        if waits != 0 && waits != u64::MAX && !nudge_behind(waits) {
+            return ForwardOutcome::Deferred;
+        }
+        if waits == 0 || waits == u64::MAX {
+            return ForwardOutcome::Deferred;
+        }
+        // A peer stayed behind after being kicked: fall through to Case 2 relink stub immediately.
+    }
+    if tier0.relink_stub != 0 {
+        let relink = u64::from(tier0.code) + u64::from(tier0.relink_stub);
+        if let Some(b_relink) = crate::cache_s1::branch_in_reach(tier0_nop, relink)
+            && patch(tier0_nop, NOP, b_relink)
+        {
+            control().tier0_stats.promotes_forwarded_relink += 1;
+        }
+    }
+    ForwardOutcome::Done
+}
+fn queue_forward(tier0_id: u32, tier1_id: u32, generation: u64) {
+    let c = control();
+    let key = u64::from(tier0_id) | (u64::from(tier1_id) << 32);
+    if c.forward_queue.iter().any(|e| e[0] == key && e[1] == generation) {
+        return;
+    }
+    let at = (c.forward_queue_next as usize) % area::FORWARD_QUEUE;
+    c.forward_queue[at] = [key, generation, 0];
+    c.forward_queue_next = c.forward_queue_next.wrapping_add(1);
+}
+pub fn drain_forwards(generation: u64) {
+    if control().forward_queue.iter().all(|e| e[0] == 0) {
+        return;
+    }
+    for k in 0..area::FORWARD_QUEUE {
+        let [key, of, tries] = control().forward_queue[k];
+        if key == 0 {
+            continue;
+        }
+        control().forward_queue[k][0] = 0;
+        if of != generation {
+            continue;
+        }
+        let fallback = tries + 1 >= area::LINK_QUEUE_TRIES;
+        if try_forward_tier0(key as u32, (key >> 32) as u32, fallback) == ForwardOutcome::Deferred
+            && !fallback
+        {
+            control().forward_queue[k] = [key, of, tries + 1];
+        }
+    }
+}
 pub fn drain_links(generation: u64) -> u64 {
+    drain_forwards(generation);
     if control().link_queue.iter().all(|e| e[0] == 0) {
         return 0;
     }

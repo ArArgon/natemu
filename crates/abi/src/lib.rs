@@ -45,6 +45,7 @@ pub mod shadow;
 pub mod shared;
 pub mod strings;
 pub mod tier0;
+pub mod tier0_rings;
 pub mod tiny;
 pub mod writers;
 pub mod x87;

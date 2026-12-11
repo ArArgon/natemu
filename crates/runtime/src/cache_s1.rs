@@ -6,9 +6,9 @@
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use natemu_abi::{
     execution::cache::{
-        BLOCK_DEAD, BLOCK_READY, BLOCK_UNREADY, BLOCK_UNSHAREABLE, BLOCK_UNUSED_FLAGS, Block, DEAD,
-        INSTANCE, INTERPRETED, RELOCATABLE, STEP, SYSTEM, TAIL_FLAG, TRANSLATION, WALK_GLOBAL,
-        shares, store::GEN_ROLLED,
+        BLOCK_DEAD, BLOCK_NO_PROMOTE, BLOCK_READY, BLOCK_SUPERSEDED, BLOCK_UNREADY,
+        BLOCK_UNSHAREABLE, BLOCK_UNUSED_FLAGS, Block, DEAD, INSTANCE, INTERPRETED, RELOCATABLE,
+        STEP, SYSTEM, TAIL_FLAG, TIER0, TRANSLATION, WALK_GLOBAL, shares, store::GEN_ROLLED,
     },
     fkeys, pic,
     shared::{Probe, Published, Table},
@@ -362,6 +362,26 @@ pub unsafe fn mark_unshareable(b_ptr: *mut Block) {
     };
 }
 
+/// Marks a Tier-0 `b_ptr` superseded in L2 (`BLOCK_SUPERSEDED`) with `Release` ordering.
+#[allow(dead_code)]
+#[inline(always)]
+pub unsafe fn mark_superseded(b_ptr: *mut Block) {
+    // SAFETY: caller ensures `b_ptr` points to a valid aligned `Block`.
+    unsafe {
+        AtomicU32::from_ptr(&raw mut (*b_ptr).state).fetch_or(BLOCK_SUPERSEDED, Ordering::Release)
+    };
+}
+
+/// Latches `BLOCK_NO_PROMOTE` on a Tier-0 `b_ptr` (`Release`) so refused promotions are not re-asked.
+#[allow(dead_code)]
+#[inline(always)]
+pub unsafe fn mark_no_promote(b_ptr: *mut Block) {
+    // SAFETY: caller ensures `b_ptr` points to a valid aligned `Block`.
+    unsafe {
+        AtomicU32::from_ptr(&raw mut (*b_ptr).state).fetch_or(BLOCK_NO_PROMOTE, Ordering::Release)
+    };
+}
+
 /// Verifies `gen_wrapped == 0`, no sampled/current generation equals `GEN_ROLLED`, and every active source page holds
 /// its sampled generation.
 #[inline(always)]
@@ -457,10 +477,24 @@ pub const fn drain_pending_with_rollover(pending: u64, gen_wrapped: u64) -> u64 
     }
 }
 
-/// Probe predicate for `shared::Table::publish`, allowing absolute templates, `TRANSLATION`s, and copies to coexist.
+/// Probe predicate for `shared::Table::publish`, allowing absolute templates, `TRANSLATION`s, copies, and
+/// Tier-0 -> Tier-1 upgrades (`Probe::Upgrade(cand_id)`) to coexist and upgrade cleanly.
+#[allow(dead_code)]
 pub fn publish_probe(new: &Block, cand: &Block, gens: &[AtomicU32], gen_wrapped: u64) -> Probe {
+    publish_probe_for(new, 0, cand, gens, gen_wrapped)
+}
+
+/// Probe predicate with explicit `cand_id`, returning `Probe::Upgrade(cand_id)` when a non-system Tier-1 `new`
+/// replaces a single-page Tier-0 `cand` matching `(rip, context, source_gpa[0], spec)`.
+pub fn publish_probe_for(
+    new: &Block,
+    cand_id: u32,
+    cand: &Block,
+    gens: &[AtomicU32],
+    gen_wrapped: u64,
+) -> Probe {
     let st = state_acquire(cand);
-    if st & BLOCK_DEAD != 0 {
+    if st & (BLOCK_DEAD | BLOCK_SUPERSEDED) != 0 {
         return Probe::Dead;
     }
     if st & BLOCK_READY == 0 {
@@ -486,11 +520,33 @@ pub fn publish_probe(new: &Block, cand: &Block, gens: &[AtomicU32], gen_wrapped:
         } else {
             Probe::Other
         }
-    } else if cand.rip == new.rip
-        && cand.context == new.context
-        && cand.source_gpa == new.source_gpa
-    {
-        Probe::Match
+    } else if (cand.flags ^ new.flags) & TIER0 == 0 {
+        if cand.rip == new.rip
+            && cand.context == new.context
+            && cand.source_gpa == new.source_gpa
+        {
+            Probe::Match
+        } else {
+            Probe::Other
+        }
+    } else if new.flags & (TIER0 | SYSTEM) == 0 && cand.flags & (TIER0 | SYSTEM) == TIER0 {
+        if cand.rip == new.rip
+            && cand.context == new.context
+            && cand.source_gpa[0] == new.source_gpa[0]
+        {
+            Probe::Upgrade(cand_id)
+        } else {
+            Probe::Other
+        }
+    } else if new.flags & TIER0 != 0 && cand.flags & TIER0 == 0 {
+        if cand.rip == new.rip
+            && cand.context == new.context
+            && cand.source_gpa == new.source_gpa
+        {
+            Probe::Match
+        } else {
+            Probe::Other
+        }
     } else {
         Probe::Other
     }
@@ -498,8 +554,8 @@ pub fn publish_probe(new: &Block, cand: &Block, gens: &[AtomicU32], gen_wrapped:
 
 /// Probe predicate for `cache::lookup`: finds an executable (non-`TRANSLATION`) record at `(rip, gpa0, context)`.
 /// Copies candidate metadata into a stack [`BlockSnapshot`] and releases any `&Block` borrow before calling `mapped`,
-/// then re-acquires the record and verifies `!BLOCK_DEAD`, `BLOCK_READY`, `!DEAD`/`!TRANSLATION`/`!STEP`/`!TAIL_FLAG`/`!INTERPRETED`,
-/// and `PAGE_GENS` + `gen_wrapped` afterwards so any mutation or rollover during the walk is never ignored.
+/// then re-acquires the record and verifies `!BLOCK_DEAD`, `BLOCK_READY`, `!BLOCK_SUPERSEDED`,
+/// `!DEAD`/`!TRANSLATION`/`!STEP`/`!TAIL_FLAG`/`!INTERPRETED`, and `PAGE_GENS` + `gen_wrapped` afterwards.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_match<'a>(
     block_by_id: impl Fn(u32) -> &'a Block,
@@ -518,7 +574,7 @@ pub fn execute_match<'a>(
         if st & BLOCK_DEAD != 0 {
             return ExecuteStep::Dead;
         }
-        if st & BLOCK_READY == 0 {
+        if st & (BLOCK_READY | BLOCK_SUPERSEDED) != BLOCK_READY {
             return ExecuteStep::Other { remapped: false };
         }
         assert!(b.flags & BLOCK_UNUSED_FLAGS == 0);
@@ -558,7 +614,7 @@ pub fn execute_match<'a>(
     if st_after & BLOCK_DEAD != 0 || !gens_live_in(gens, b, gen_wrapped()) {
         return ExecuteStep::Dead;
     }
-    if st_after & BLOCK_READY == 0
+    if st_after & (BLOCK_READY | BLOCK_SUPERSEDED) != BLOCK_READY
         || b.flags & (DEAD | TRANSLATION | STEP | TAIL_FLAG | INTERPRETED) != 0
     {
         return ExecuteStep::Other { remapped: false };
@@ -708,7 +764,7 @@ pub fn find_template<'a>(
     }
     if let Some(abs_id) = best_abs {
         let a = block_by_id(abs_id);
-        if state_acquire(a) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
+        if state_acquire(a) & (BLOCK_READY | BLOCK_DEAD | BLOCK_SUPERSEDED) == BLOCK_READY
             && gens_live_in(gens, a, gen_wrapped())
             && a.flags & DEAD == 0
         {
@@ -898,8 +954,9 @@ pub fn template_probe(new: &Block, cand: &Block, gens: &[AtomicU32], gen_wrapped
 
 /// R7 steps 3-5: drains invalidations, checks flush BEFORE touching `new_id`, checks marks and generations, stores
 /// `BLOCK_READY` (`Release`), and publishes `new_id` into `table` (validating any adopted winner).
+/// [`publish_record_capped`] with an `on_upgrade(old_id)` callback when a Tier-0 slot is upgraded in place.
 #[allow(clippy::too_many_arguments)]
-pub fn publish_record_capped<'a>(
+pub fn publish_record_capped_upgrade<'a>(
     table: &Table<'_>,
     block_by_id: impl Fn(u32) -> &'a Block,
     block_ptr_by_id: impl Fn(u32) -> *mut Block,
@@ -914,6 +971,7 @@ pub fn publish_record_capped<'a>(
     mut drain_epoch: impl FnMut() -> u64,
     mut on_commit: impl FnMut(),
     mut on_ready: impl FnMut(u32),
+    mut on_upgrade: impl FnMut(u32),
     mut retire: impl FnMut(u32),
 ) -> PublishOutcome {
     let now_epoch = drain_epoch();
@@ -943,7 +1001,7 @@ pub fn publish_record_capped<'a>(
     on_ready(new_id);
     let published = {
         let b = block_by_id(new_id);
-        let probe = |cand_id| publish_probe(b, block_by_id(cand_id), gens, gen_wrapped());
+        let probe = |cand_id| publish_probe_for(b, cand_id, block_by_id(cand_id), gens, gen_wrapped());
         if let Some((l2_live, l2_limit)) = l2_cap {
             table.publish_capped(key, new_id, l2_live, l2_limit, probe)
         } else {
@@ -951,7 +1009,12 @@ pub fn publish_record_capped<'a>(
         }
     };
     match published {
-        Published::Here => {
+        Published::Here | Published::Upgraded(_) => {
+            if let Published::Upgraded(old_id) = published {
+                // SAFETY: `old_id` is an L2 record of `now_epoch == placed_epoch` replaced in place by `new_id`.
+                unsafe { mark_superseded(block_ptr_by_id(old_id)) };
+                on_upgrade(old_id);
+            }
             // U7: the frame key's shared template. A relocatable absolute record also takes a slot under the frame's
             // key ([`fkeys::hash`], where [`find_template`] probes), unless a live template of that key holds one
             // already: at most one a key (two from a race), whatever the number of addresses the frame runs at, and
@@ -977,7 +1040,7 @@ pub fn publish_record_capped<'a>(
                 .source_gpa
                 .iter()
                 .all(|&g| g == u64::MAX || marked_ok(g));
-            if state_acquire(existing) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
+            if state_acquire(existing) & (BLOCK_READY | BLOCK_DEAD | BLOCK_SUPERSEDED) == BLOCK_READY
                 && ex_marks
                 && gens_live_in(gens, existing, gen_wrapped())
                 && existing.flags & DEAD == 0
@@ -993,6 +1056,45 @@ pub fn publish_record_capped<'a>(
             PublishOutcome::Full
         }
     }
+}
+
+/// R7 drain, currency check, `BLOCK_READY`, and `shared::Table::publish_capped` sequence.
+#[allow(clippy::too_many_arguments)]
+pub fn publish_record_capped<'a>(
+    table: &Table<'_>,
+    block_by_id: impl Fn(u32) -> &'a Block,
+    block_ptr_by_id: impl Fn(u32) -> *mut Block,
+    gens: &[AtomicU32],
+    gen_wrapped: &impl Fn() -> u64,
+    new_id: u32,
+    placed_epoch: u64,
+    missed: u64,
+    l2_cap: Option<(&AtomicU64, u64)>,
+    marked_ok: impl Fn(u64) -> bool,
+    extra_live: impl Fn() -> bool,
+    drain_epoch: impl FnMut() -> u64,
+    on_commit: impl FnMut(),
+    on_ready: impl FnMut(u32),
+    retire: impl FnMut(u32),
+) -> PublishOutcome {
+    publish_record_capped_upgrade(
+        table,
+        block_by_id,
+        block_ptr_by_id,
+        gens,
+        gen_wrapped,
+        new_id,
+        placed_epoch,
+        missed,
+        l2_cap,
+        marked_ok,
+        extra_live,
+        drain_epoch,
+        on_commit,
+        on_ready,
+        |_| {},
+        retire,
+    )
 }
 
 #[allow(dead_code)]
@@ -1178,7 +1280,7 @@ pub fn remap_record_in<'a>(
         }
         let cb = block_by_id(cur);
         let st = state_acquire(cb);
-        if st & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
+        if st & (BLOCK_READY | BLOCK_DEAD | BLOCK_SUPERSEDED) == BLOCK_READY
             && cb.rip == rip
             && cb.context == context
         {
@@ -1194,7 +1296,7 @@ pub fn remap_record_in<'a>(
         let cur = *slot as u32;
         let cb = block_by_id(cur);
         let st = state_acquire(cb);
-        if st & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
+        if st & (BLOCK_READY | BLOCK_DEAD | BLOCK_SUPERSEDED) != BLOCK_READY
             || cb.flags & DEAD != 0
             || !gens_live_in(gens, cb, gen_wrapped)
         {
@@ -1225,7 +1327,7 @@ pub fn remap_check_in<'a>(
     debug_assert_eq!(ways.len(), REMAP_INDEX_WAYS);
     let page0 = gpa0 & !0xfff;
     let is_remapped = |b: &Block| {
-        state_acquire(b) == BLOCK_READY
+        state_acquire(b) & (BLOCK_READY | BLOCK_DEAD | BLOCK_SUPERSEDED) == BLOCK_READY
             && b.flags & (DEAD | TRANSLATION | INTERPRETED | STEP) == 0
             && b.rip == rip
             && b.context == context
@@ -1541,7 +1643,7 @@ pub fn sys_l2_find_in<'a>(
         }
         let b = block_by_id(id as u32);
         let st = state_acquire(b);
-        if st & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
+        if st & (BLOCK_READY | BLOCK_DEAD | BLOCK_SUPERSEDED) == BLOCK_READY
             && key == rip
             && b.rip == rip
             && b.context == context

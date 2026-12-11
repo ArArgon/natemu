@@ -21,6 +21,7 @@ use crate::cache::{self, Block};
 use core::sync::atomic::Ordering::SeqCst;
 use natemu_abi::execution::cache::{self as area, fast_decline, tail};
 use natemu_abi::execution::perf::SysFastDecline;
+mod ask;
 mod compat;
 mod delivery;
 mod events;
@@ -398,6 +399,7 @@ unsafe fn find_from(
         }
         io_checkpoint(s);
         take_invalidations(s);
+        ask::install(s);
         // U3: what cuts this vCPU's blocks and nobody else's: an armed instruction breakpoint (its share of the VM's
         // count, lowered while it was stopped), its stop RIP and the host's fences (published for every linker). Each
         // is made known first, then a VM-wide flush takes the direct links made before.
@@ -1400,7 +1402,7 @@ unsafe fn resolve_fast_target(
     let p = crate::perf::enter(crate::perf::LOOKUP);
     if let Some(id) = cache::l1_current(rip, context) {
         let b = cache::block_by_id(id);
-        if cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD) == cache::BLOCK_READY
+        if cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED) == cache::BLOCK_READY
             && b.flags & (cache::DEAD | cache::SYSTEM | cache::STEP | cache::TAIL_FLAG | area::INTERPRETED) == 0
             && b.context == context
             && cache::gens_live(b)
@@ -1426,7 +1428,8 @@ unsafe fn resolve_fast_target(
         cache::control().remapped = remapped;
         return None;
     };
-    if target.flags & (cache::SYSTEM | cache::STEP | cache::DEAD | cache::TAIL_FLAG | area::INTERPRETED) != 0
+    if cache::state_acquire(target) & (cache::BLOCK_READY | cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED) != cache::BLOCK_READY
+        || target.flags & (cache::SYSTEM | cache::STEP | cache::DEAD | cache::TAIL_FLAG | area::INTERPRETED) != 0
         || (target.flags & cache::STI_FIRST != 0 && s.cpu.rflags & RFLAGS_IF == 0 && events::held(s))
     {
         cache::control().remapped = remapped;
@@ -1893,7 +1896,7 @@ unsafe fn sys_fast(frame_ptr: *mut NativeFrame, elr: u64) -> SysFastOutcome {
         }
         if let Some(id) = cache::l1_current(rip, context) {
             let b = cache::block_by_id(id);
-            if cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD) == cache::BLOCK_READY
+            if cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED) == cache::BLOCK_READY
                 && b.flags & (cache::DEAD | cache::SYSTEM | cache::STEP | cache::TAIL_FLAG | area::INTERPRETED) == 0
                 && b.context == context
                 && cache::gens_live(b)
@@ -2111,7 +2114,8 @@ unsafe fn sys_commit(
     crate::perf::leave(p);
     let Some((target, target_walked)) = found
         .filter(|(b, _)| {
-            b.flags & cache::SYSTEM == 0
+            cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED) == cache::BLOCK_READY
+                && b.flags & cache::SYSTEM == 0
                 && !(s.cpu.rflags & RFLAGS_RF != 0 && (b.flags & cache::STI_FIRST != 0 || first_test_fires(b)))
         })
     else {
@@ -2321,7 +2325,7 @@ unsafe fn miss_fast(frame_ptr: *mut NativeFrame) {
     let frame = unsafe { &*frame_ptr };
     #[cfg(feature = "io-test-hooks")]
     crate::io_test::point(s.vcpu as usize, natemu_abi::execution::cache::io_test::MISS_FAST_CHECK);
-    if cache::control().miss_fast_off != 0 {
+    if cache::control().miss_fast_off != 0 || ask::results_pending() {
         return;
     }
     if let Some(reason) = fast_boundary_decline(s) {
@@ -2430,7 +2434,7 @@ unsafe fn guard_miss_fast(
     b: &'static Block,
 ) -> bool {
     let s = unsafe { &mut *record() };
-    if cache::control().miss_fast_off != 0 {
+    if cache::control().miss_fast_off != 0 || ask::results_pending() {
         return false;
     }
     if let Some(reason) = fast_boundary_decline(s) {
@@ -2550,7 +2554,10 @@ unsafe fn link_fast(frame: &NativeFrame, elr: u64, prefound: SysFastOutcome) {
     if matches!(prefound, SysFastOutcome::SkipLinkFast | SysFastOutcome::None) {
         return;
     }
-    if cfg!(feature = "io-test-hooks") || (cache::control().stop_test | cache::control().store_test) != 0 {
+    if cfg!(feature = "io-test-hooks")
+        || (cache::control().stop_test | cache::control().store_test) != 0
+        || ask::results_pending()
+    {
         return;
     }
     // SAFETY: the record is this vCPU's (EL1-only); see [`sys_fast`].
@@ -2600,7 +2607,7 @@ unsafe fn link_fast(frame: &NativeFrame, elr: u64, prefound: SysFastOutcome) {
         SysFastOutcome::SkipLinkFast | SysFastOutcome::None => return,
         SysFastOutcome::L1Hit { id, .. } => {
             let b = cache::block_by_id(id);
-            if cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD) != cache::BLOCK_READY
+            if cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED) != cache::BLOCK_READY
                 || b.flags & (cache::DEAD | cache::SYSTEM | cache::STEP | cache::TAIL_FLAG | area::INTERPRETED) != 0
                 || b.context != context
                 || !cache::gens_live(b)
@@ -2647,7 +2654,8 @@ unsafe fn link_fast(frame: &NativeFrame, elr: u64, prefound: SysFastOutcome) {
                 let w = leaves(s, [flags0, f1.unwrap_or(cache::WALK_GLOBAL)]);
                 (cand, w, true, u64::from(hit0) + u64::from(f1.is_some() && hit1))
             };
-            if b.flags & (cache::SYSTEM | cache::STEP | cache::DEAD | cache::TAIL_FLAG | area::INTERPRETED) != 0
+            if cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED) != cache::BLOCK_READY
+                || b.flags & (cache::SYSTEM | cache::STEP | cache::DEAD | cache::TAIL_FLAG | area::INTERPRETED) != 0
                 || (b.flags & cache::STI_FIRST != 0 && s.cpu.rflags & RFLAGS_IF == 0 && events::held(s))
             {
                 cache::control().remapped = remapped;
@@ -2673,7 +2681,8 @@ unsafe fn link_fast(frame: &NativeFrame, elr: u64, prefound: SysFastOutcome) {
             let Some((b, walked)) = found else {
                 return;
             };
-            if b.flags & (cache::SYSTEM | cache::STEP | cache::DEAD | cache::TAIL_FLAG | area::INTERPRETED) != 0
+            if cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED) != cache::BLOCK_READY
+                || b.flags & (cache::SYSTEM | cache::STEP | cache::DEAD | cache::TAIL_FLAG | area::INTERPRETED) != 0
                 || (b.flags & cache::STI_FIRST != 0 && s.cpu.rflags & RFLAGS_IF == 0 && events::held(s))
             {
                 cache::control().page_hits = prev_page_hits;
@@ -2698,6 +2707,7 @@ unsafe fn link_fast(frame: &NativeFrame, elr: u64, prefound: SysFastOutcome) {
     if s.generation != generation
         || cache::is_dead(ran)
         || cache::is_dead(target)
+        || cache::is_superseded(target)
         || (!from_l1 && !shared_now && target.flags & cache::TRANSLATION != 0 && cache::shared_at(target, rip, target_walked).is_err())
     {
         cache::control().remapped = remapped;
@@ -5269,15 +5279,15 @@ unsafe fn promote(frame_ptr: *mut NativeFrame, elr: u64, spsr: u64) -> ! {
     }
     cache::control().tier0_stats.promotes_triggered += 1;
     if !cache::is_dead(origin)
-        && cache::state_acquire(origin) & cache::BLOCK_SUPERSEDED == 0
+        && cache::state_acquire(origin) & (cache::BLOCK_SUPERSEDED | cache::BLOCK_NO_PROMOTE) == 0
     {
         tier0_request_promote(&mut s, origin);
     }
     unsafe { dispatch(&mut s) }
 }
 #[inline(always)]
-fn tier0_request_promote(_s: &mut State, _origin: &'static Block) {
-    // Task 4 placeholder (`ask::promote` async Tier-1 promotion request).
+fn tier0_request_promote(s: &mut State, origin: &'static Block) {
+    ask::promote(s, origin);
 }
 /// A block exit to the dispatcher's miss: guest state is in the static registers, NZCV (CF inverted) and PF/AF registers.
 /// Not inlined, as [`halt_native`]: `returned` holds no state copy (the nested-entry stack bound).

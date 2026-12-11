@@ -261,7 +261,7 @@ fn a_live_published_record_is_always_found() {
                     let key = rng.next() % KEYS;
                     let Some(mine) = r.make(key) else { break };
                     let now = match t.publish(hash_of(key), mine, r.probe(key)) {
-                        Published::Here => mine,
+                        Published::Here | Published::Upgraded(_) => mine,
                         Published::Adopt(other) => {
                             adopted.fetch_add(1, SeqCst);
                             assert_eq!(r.keys[other as usize].load(SeqCst), key);
@@ -926,4 +926,65 @@ fn bump_latched_reports_wraps_and_saturates() {
     assert_eq!((g.load(SeqCst), l.load(SeqCst)), (ROLLED, 1));
     l.store(0, SeqCst);
     assert_eq!(label_latched(&g, &l), None);
+}
+
+#[test]
+fn publish_capped_upgrade_replaces_in_place_without_incrementing_l2_live() {
+    let slots = [const { AtomicU64::new(0) }; 64];
+    let table = Table { slots: &slots, epoch: 1, window: 64 };
+    let l2_live = AtomicU64::new(0);
+    // Fill to l2_limit = 2: slot 0 holds key 0x100 (Tier-0 rec 10), slot 1 holds key 0x200 (Tier-1 rec 20).
+    assert_eq!(table.publish_capped(0x100, 10, &l2_live, 2, |_| Probe::Other), Published::Here);
+    assert_eq!(table.publish_capped(0x200, 20, &l2_live, 2, |_| Probe::Other), Published::Here);
+    assert_eq!(l2_live.load(SeqCst), 2);
+
+    // Even at l2_live == l2_limit, upgrading rec 10 -> rec 11 succeeds in-place (`l2_live` remains 2).
+    let res = table.publish_capped(0x100, 11, &l2_live, 2, |rec| match rec {
+        10 => Probe::Upgrade(10),
+        11 => Probe::Match,
+        _ => Probe::Other,
+    });
+    assert_eq!(res, Published::Upgraded(10));
+    assert_eq!(l2_live.load(SeqCst), 2);
+    assert_eq!(
+        table.find(0x100, |rec| if rec == 11 { Probe::Match } else { Probe::Other }),
+        Some(11)
+    );
+    // Concurrent upgrader racing on the same slot adopts rec 11 without touching `l2_live`.
+    let slots_race = [const { AtomicU64::new(0) }; 64];
+    let t_race = Table { slots: &slots_race, epoch: 1, window: 64 };
+    let live_race = AtomicU64::new(0);
+    assert_eq!(t_race.publish_capped(0x300, 100, &live_race, 1, |_| Probe::Other), Published::Here);
+    assert_eq!(live_race.load(SeqCst), 1);
+    let step = core::sync::atomic::AtomicUsize::new(0);
+    let pair = std::thread::scope(|s| {
+        let a = s.spawn(|| {
+            t_race.publish_capped(0x300, 101, &live_race, 1, |rec| match rec {
+                100 => {
+                    step.store(1, SeqCst);
+                    while step.load(SeqCst) != 2 {
+                        std::hint::spin_loop();
+                    }
+                    Probe::Upgrade(100)
+                }
+                102 => Probe::Match,
+                _ => Probe::Other,
+            })
+        });
+        let b = s.spawn(|| {
+            while step.load(SeqCst) != 1 {
+                std::hint::spin_loop();
+            }
+            let r = t_race.publish_capped(0x300, 102, &live_race, 1, |rec| match rec {
+                100 => Probe::Upgrade(100),
+                102 => Probe::Match,
+                _ => Probe::Other,
+            });
+            step.store(2, SeqCst);
+            r
+        });
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert_eq!(pair, (Published::Adopt(102), Published::Upgraded(100)));
+    assert_eq!(live_race.load(SeqCst), 1);
 }

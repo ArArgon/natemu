@@ -82,6 +82,8 @@ pub const fn tag_of(hash: u64) -> u32 {
 pub enum Published {
     /// The record is in the table.
     Here,
+    /// A live lower-tier record (`old_id`) at that slot was upgraded in place (`l2_live` unchanged).
+    Upgraded(u32),
     /// Another record of the same key got there first and is live: the caller uses it and leaves its own dead.
     Adopt(u32),
     /// Every slot of the probe window holds a live record of another key: a capacity flush.
@@ -92,6 +94,8 @@ pub enum Published {
 pub enum Probe {
     /// Live, and of the key.
     Match,
+    /// Live, and a lower-tier entry (`old_id`) that the publishing entry can replace in place (`l2_live` unchanged).
+    Upgrade(u32),
     /// Live, of another key (a tag collision).
     Other,
     /// Not live: its slot may be reused.
@@ -142,17 +146,26 @@ impl Table<'_> {
             let at = self.at(hash, i);
             let mut s = at.load(SeqCst);
             loop {
+                let mut upgraded = None;
                 if self.current(s) {
                     match probe(slot_record(s)) {
                         Probe::Match if slot_tag(s) == tag_of(hash) => {
                             return Published::Adopt(slot_record(s));
                         }
-                        Probe::Match | Probe::Other => break, // next slot
+                        Probe::Upgrade(old_id) if slot_tag(s) == tag_of(hash) => {
+                            upgraded = Some(old_id);
+                        }
+                        Probe::Match | Probe::Upgrade(_) | Probe::Other => break, // next slot
                         Probe::Dead => {}
                     }
                 }
                 match at.compare_exchange(s, new, SeqCst, SeqCst) {
-                    Ok(_) => return Published::Here,
+                    Ok(_) => {
+                        return match upgraded {
+                            Some(old_id) => Published::Upgraded(old_id),
+                            None => Published::Here,
+                        };
+                    }
                     Err(now) => s = now, // lost: look at what is there now
                 }
             }
@@ -160,7 +173,8 @@ impl Table<'_> {
         Published::Full
     }
     /// S4a: capped [`Self::publish`], reserving a `l2_live` permit before claiming a non-current slot and refunding
-    /// on CAS contention so `l2_live` never exceeds `l2_limit`.
+    /// on CAS contention so `l2_live` never exceeds `l2_limit`. Replacing a live `Probe::Upgrade(old_id)` slot in place
+    /// consumes no permit (`l2_live` unchanged).
     pub fn publish_capped(
         &self,
         hash: u64,
@@ -175,12 +189,16 @@ impl Table<'_> {
             let mut s = at.load(SeqCst);
             loop {
                 let mut reserved = false;
+                let mut upgraded = None;
                 if self.current(s) {
                     match probe(slot_record(s)) {
                         Probe::Match if slot_tag(s) == tag_of(hash) => {
                             return Published::Adopt(slot_record(s));
                         }
-                        Probe::Match | Probe::Other => break, // next slot
+                        Probe::Upgrade(old_id) if slot_tag(s) == tag_of(hash) => {
+                            upgraded = Some(old_id);
+                        }
+                        Probe::Match | Probe::Upgrade(_) | Probe::Other => break, // next slot
                         Probe::Dead => {}
                     }
                 } else {
@@ -196,7 +214,12 @@ impl Table<'_> {
                     }
                 }
                 match at.compare_exchange(s, new, SeqCst, SeqCst) {
-                    Ok(_) => return Published::Here,
+                    Ok(_) => {
+                        return match upgraded {
+                            Some(old_id) => Published::Upgraded(old_id),
+                            None => Published::Here,
+                        };
+                    }
                     Err(now) => {
                         if reserved {
                             l2_live.fetch_sub(1, SeqCst);

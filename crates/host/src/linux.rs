@@ -1442,6 +1442,9 @@ impl Prepared {
             compiler.vcpu = v as u8;
             compiler.pool = backing.pool.clone();
             compiler.share_for_backing(&answers, &backing);
+            if backing.debug.translation.tier0_k != 0 && backing.debug.translation.tier0_k != u32::MAX {
+                compiler.attach_workers(&backing)?;
+            }
             compiler.shape = self.code_shape;
             compiler.accurate_fp = self.accurate_fp;
             compiler.report = true; // M2 task D: stop reports and the host-side progress check
@@ -1679,15 +1682,15 @@ impl Prepared {
                 // records (`tools/bench/run.py` sums them over the vCPUs).
                 eprintln!("natemu-unified vcpu {v} {}", crate::execution::unified_json(&c.unified));
                 let t = &c.tier0_stats;
-                if t.blocks_compiled
-                    | t.blocks_cut
-                    | t.blocks_system
-                    | t.blocks_cross_page
-                    | t.blocks_full
-                    | t.promotes_triggered
-                    != 0
-                {
-                    eprintln!("natemu-tier0 vcpu {v} {}", crate::execution::tier0_json(t));
+                let area = backing.vcpu(v);
+                if let Some(json) = crate::execution::tier0_json(area, t) {
+                    let workers = backing
+                        .workers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .map_or(String::new(), |w| format!(" ({})", w.counters()));
+                    eprintln!("natemu-tier0 vcpu {v} {json}{workers}");
                 }
             }
         }

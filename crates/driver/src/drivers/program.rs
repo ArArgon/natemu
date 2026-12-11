@@ -2516,6 +2516,11 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &natemu_launch::config::Confi
         if pool {
             compiler.attach_pool(&backing);
             compiler.share_for_backing(&answers, &backing);
+            if backing.debug().translation.tier0_k != 0
+                && backing.debug().translation.tier0_k != u32::MAX
+            {
+                compiler.attach_workers(&backing)?;
+            }
         } else {
             compiler.use_backing_allowance(&backing);
         }

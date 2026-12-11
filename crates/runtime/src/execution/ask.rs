@@ -1,0 +1,478 @@
+//! EL1 Tier-0 asynchronous Tier-1 promotion: EL1's half.
+//!
+//! When a hot Tier-0 block triggers `svc::PROMOTE` ([`promote`]):
+//! - Skips any block already `BLOCK_NO_PROMOTE`, `BLOCK_SUPERSEDED`, or dead.
+//! - Checks shared L2 for a live `!TIER0` (`l2_holds_tier1`) block first: if already promoted by a peer, marks the
+//!   Tier-0 block `BLOCK_SUPERSEDED` and forwards it immediately without posting a duplicate request.
+//! - Otherwise posts a `Request` carrying `tier0_id`, `frames: [gpa0, gpa1]`, `generation`, `slot_epoch`, and
+//!   trusted CPU inputs into this vCPU's request ring, waking workers only when `TIER0_ASLEEP != 0`. Under
+//!   `debug.translation.tier0_wait`, issues `REQUEST_ASYNC_WAIT` (leaving the store barrier cleanly) and installs the
+//!   result synchronously.
+//!
+//! On EL1 entries (`find_from`, with `miss_fast`/`guard_miss_fast`/`link_fast` declining only when `results_pending()`
+//! is true), [`install`] drains self-contained `Completion` entries without ever indexing back into the request ring
+//! (`promotes_stale_seq` is structurally 0):
+//! - `POOLED` fetches from `Pool` by position, peeks `gpa0` (and `gpa1` if cross-page) via `page_record`, marks source
+//!   frames and verifies `PAGE_GENS` + prefix bytes + invalidations, places via `cache::copy_pooled` into Tier-1 chunks,
+//!   marks `tier0_id` `BLOCK_SUPERSEDED`, updates L1, and runs R2-safe `cache::forward_tier0`.
+//! - `SYNC` or `FAILED` latches `BLOCK_NO_PROMOTE` on `tier0_id` (`Release`) so refused promotions never re-ask.
+
+use super::*;
+use core::sync::atomic::{
+    AtomicU64,
+    Ordering::{Acquire, Release, SeqCst},
+};
+use natemu_abi::tier0_rings::{self as rings, Completion, Header, Request, count};
+
+fn header() -> *mut Header {
+    cache::lookup_area::<Header>(area::TIER0_RINGS)
+}
+
+fn word(at: *mut u64) -> &'static AtomicU64 {
+    // SAFETY: `at` is an aligned word inside this vCPU's `TIER0_RINGS` header (EL1 read/write).
+    unsafe { AtomicU64::from_ptr(at) }
+}
+
+fn request_at(seq: u64) -> *mut Request {
+    let i = seq as usize % rings::REQUESTS;
+    cache::lookup_area::<Request>(area::TIER0_RINGS + rings::REQUESTS_AT + i * size_of::<Request>())
+}
+
+fn completion_at(seq: u64) -> *const Completion {
+    let i = seq as usize % rings::COMPLETIONS;
+    cache::lookup_area::<Completion>(area::TIER0_RINGS + rings::COMPLETIONS_AT + i * size_of::<Completion>())
+}
+
+fn bump(k: usize) {
+    // SAFETY: EL1 is the sole writer of `Header::counts`.
+    unsafe { (*header()).counts[k] += 1 };
+}
+
+fn asleep() -> &'static AtomicU64 {
+    // SAFETY: `GLOBAL_VA + TIER0_ASLEEP` is 64-byte aligned and mapped EL1 read/write in every vCPU.
+    unsafe { AtomicU64::from_ptr((area::GLOBAL_VA + area::TIER0_ASLEEP as u64) as *mut u64) }
+}
+
+/// Fast lock-free check whether any promotion completions await consumption in this vCPU's ring.
+#[inline(always)]
+pub(crate) fn results_pending() -> bool {
+    let h = header();
+    // SAFETY: `Header` lives in mapped `TIER0_RINGS`; only `completion_tail` is host-written (`Acquire` load pairs with
+    // the host's `Release` store), and `completion_head` is EL1-owned.
+    unsafe { word(&raw mut (*h).completion_tail).load(Acquire) != (*h).completion_head }
+}
+
+fn current_slot_epoch() -> u64 {
+    let slot = crate::tables::current_slot();
+    let epoch = cache::control().page_slot_epochs.get(slot).copied().unwrap_or(0).max(1);
+    rings::slot_epoch(slot, epoch)
+}
+
+fn page_resolve_for_promote(s: &mut State, va: u64) -> Option<u64> {
+    if let Some(((gpa, _), _)) = page_record::answer_or_walk(s, va) {
+        return Some(gpa);
+    }
+    if cfg!(feature = "page-study") || cache::control().pages != area::PAGES_ON {
+        return page_translation(s, va, natemu_abi::page_study::REVAL)
+            .ok()
+            .map(|(g, _)| g);
+    }
+    None
+}
+
+fn page_peek_for_install(s: &mut State, va: u64) -> Option<(u64, u32)> {
+    if let Some(ans) = page_record::answer_peek(s, va) {
+        return Some(ans);
+    }
+    if cfg!(feature = "page-study") || cache::control().pages != area::PAGES_ON {
+        return page_translation(s, va, natemu_abi::page_study::REVAL).ok();
+    }
+    None
+}
+
+/// Handles `svc::PROMOTE` for `origin`: checks eligibility & L2 for an existing live Tier-1 block, otherwise posts
+/// an asynchronous promotion request and optionally waits (`debug.translation.tier0_wait`).
+pub(crate) fn promote(s: &mut State, origin: &'static Block) {
+    bump(count::ASKS);
+    take_invalidations(s);
+    if cache::is_dead(origin)
+        || cache::state_acquire(origin)
+            & (cache::BLOCK_NO_PROMOTE | cache::BLOCK_SUPERSEDED | cache::BLOCK_DEAD)
+            != 0
+        || origin.flags & cache::TIER0 == 0
+    {
+        return;
+    }
+    let rip = origin.rip;
+    let context = origin.context;
+    let tier0_id = cache::id_of(origin);
+    if s.cpu.code_context() != context
+        || s.cpu.code_mode() != Some(CodeMode::Bits64)
+        || cache::bits32(context)
+        || cache::control().tier0_k == 0
+        || cache::control().tier0_k == u32::MAX
+    {
+        return;
+    }
+    let page0 = rip & !4095;
+    let Some(gpa0) = page_resolve_for_promote(s, page0) else {
+        bump(count::NO_FRAME);
+        cache::control().tier0_stats.promotes_dropped += 1;
+        return;
+    };
+    if cache::is_dead(origin)
+        || cache::state_acquire(origin)
+            & (cache::BLOCK_NO_PROMOTE | cache::BLOCK_SUPERSEDED | cache::BLOCK_DEAD)
+            != 0
+        || gpa0 != origin.source_gpa[0]
+    {
+        return;
+    }
+    if let Some(tier1_id) = cache::l2_holds_tier1(rip, context, gpa0, |va| page_record::answer_peek(s, va)) {
+        bump(count::IN_L2);
+        if !cache::is_superseded(origin) {
+            cache::mark_superseded(origin);
+            cache::control().tier0_stats.promotes_upgraded += 1;
+        }
+        cache::forward_tier0(tier0_id, tier1_id, s.generation);
+        return;
+    }
+    let next = page0.wrapping_add(4096);
+    let gpa1 = if natemu_abi::execution::canonical(next) {
+        page_record::answer_peek(s, next)
+            .map(|(g, _)| g)
+            .or_else(|| page_resolve_for_promote(s, next))
+            .unwrap_or(u64::MAX)
+    } else {
+        u64::MAX
+    };
+    // Re-check origin currency after page-1 walk in case `fetch_walk` hit an A-bit kill or generation move.
+    if cache::is_dead(origin)
+        || cache::state_acquire(origin)
+            & (cache::BLOCK_NO_PROMOTE | cache::BLOCK_SUPERSEDED | cache::BLOCK_DEAD)
+            != 0
+    {
+        return;
+    }
+    let Some(seq) = post(s, rip, context, [gpa0, gpa1], tier0_id) else {
+        return;
+    };
+    if cache::control().tier0_wait != 0 {
+        wait(s, seq);
+    }
+}
+
+fn post(s: &mut State, rip: u64, context: u64, frames: [u64; 2], tier0_id: u32) -> Option<u64> {
+    let h = header();
+    // SAFETY: EL1 is the sole writer of `request_tail`.
+    let tail = unsafe { (*h).request_tail };
+    let head = unsafe { word(&raw mut (*h).request_head) }.load(Acquire);
+    if tail.wrapping_sub(head) >= rings::REQUESTS as u64 {
+        bump(count::RING_FULL);
+        cache::control().tier0_stats.promotes_dropped += 1;
+        return None;
+    }
+    let request = Request {
+        rip,
+        context,
+        frames,
+        generation: s.generation,
+        slot_epoch: current_slot_epoch(),
+        seq: tail as u32,
+        tier0_id,
+        ..Request::default()
+    }
+    .with_inputs(&s.cpu);
+    // SAFETY: entry slot is below `head + REQUESTS`, published by the `Release` store to `request_tail`.
+    unsafe {
+        request_at(tail).write_volatile(request);
+        word(&raw mut (*h).request_tail).store(tail.wrapping_add(1), Release);
+    }
+    bump(count::POSTED);
+    cache::control().tier0_stats.promotes_posted += 1;
+    // Store-load fence orders `request_tail` before reading `TIER0_ASLEEP`.
+    core::sync::atomic::fence(SeqCst);
+    if asleep().load(SeqCst) != 0 {
+        bump(count::WAKES);
+        exit(s, rings::REQUEST_ASYNC_WAKE);
+    }
+    Some(tail)
+}
+
+#[inline(never)]
+fn exit(s: &mut State, kind: u64) {
+    let prev = cache::barrier_leave_host(s);
+    (s.request, s.reply) = (kind, NONE);
+    let bytes = size_of::<State>();
+    unsafe {
+        copy_record(record().cast(), (&raw const *s).cast(), bytes);
+        let p = crate::perf::enter(crate::perf::HOST);
+        asm!("dsb sy", "hvc #{imm}", imm = const TRANSLATE_HVC);
+        crate::perf::leave(p);
+        copy_record((&raw mut *s).cast(), record().cast(), bytes);
+    }
+    cache::barrier_return_host(s, prev);
+    s.request = NONE;
+    if s.reply != rings::REPLY_ASYNC {
+        halt(s, stop::BAD_REPLY);
+    }
+}
+
+fn wait(s: &mut State, seq: u64) {
+    bump(count::WAITS);
+    // SAFETY: `wait_seq` is EL1-written before `REQUEST_ASYNC_WAIT`.
+    unsafe { (*header()).wait_seq = seq };
+    exit(s, rings::REQUEST_ASYNC_WAIT);
+    install(s);
+}
+
+/// Drains pending asynchronous promotion completions for this vCPU at an EL1 entry.
+pub(crate) fn install(s: &mut State) {
+    if !results_pending() {
+        return;
+    }
+    let h = header();
+    let tail = unsafe { word(&raw mut (*h).completion_tail) }.load(Acquire);
+    let mut head = unsafe { (*h).completion_head };
+    while head != tail {
+        // SAFETY: host wrote entry before `completion_tail` release and will not overwrite while `head != tail`.
+        let c = unsafe { completion_at(head).read_volatile() };
+        head = head.wrapping_add(1);
+        unsafe { word(&raw mut (*h).completion_head).store(head, Release) };
+        completed(s, &c);
+    }
+}
+
+fn origin_block(c: &Completion, current_generation: u64) -> Option<&'static Block> {
+    if c.generation != current_generation || c.tier0_id == 0 {
+        return None;
+    }
+    if (u64::from(c.tier0_id) << 4) >= cache::active_record_limit() {
+        return None;
+    }
+    let b = cache::block_by_id(c.tier0_id);
+    if b.flags & cache::TIER0 != 0 && b.rip == c.rip && b.context == c.context {
+        Some(b)
+    } else {
+        None
+    }
+}
+
+fn completed(s: &mut State, c: &Completion) {
+    match c.kind {
+        rings::POOLED => {
+            bump(count::POOLED);
+            placed(s, c);
+        }
+        rings::SYNC => {
+            bump(count::SYNC);
+            cache::control().tier0_stats.promotes_sync_rejected += 1;
+            if let Some(origin) = origin_block(c, s.generation) {
+                cache::mark_no_promote(origin);
+            }
+        }
+        _ => {
+            bump(count::FAILED);
+            cache::control().tier0_stats.promotes_sync_rejected += 1;
+            if let Some(origin) = origin_block(c, s.generation) {
+                cache::mark_no_promote(origin);
+            }
+        }
+    }
+}
+
+fn drop_reason(k: usize) {
+    bump(k);
+    cache::control().tier0_stats.promotes_dropped += 1;
+}
+
+fn placed(s: &mut State, c: &Completion) {
+    use natemu_abi::pool::{Layout, Pool, Refusal};
+
+    if current_slot_epoch() != c.slot_epoch {
+        return drop_reason(count::DROP_SLOT);
+    }
+    if s.generation != c.generation {
+        return drop_reason(count::DROP_EPOCH);
+    }
+    if s.cpu.code_context() != c.context || s.cpu.code_mode() != Some(CodeMode::Bits64) {
+        return drop_reason(count::DROP_INPUTS);
+    }
+    let page0 = c.rip & !4095;
+    let Some((gpa0, flags0)) = page_peek_for_install(s, page0) else {
+        return drop_reason(count::DROP_FRAMES);
+    };
+    if gpa0 != c.frames[0] || !mmio::ram(gpa0) || guest_ram().range(gpa0, 4096).is_none() {
+        return drop_reason(count::DROP_FRAMES);
+    }
+    let (pool_mode, reuse_mode, pool_layout) = {
+        let ctrl = cache::control();
+        (ctrl.pool, ctrl.reuse, ctrl.pool_layout)
+    };
+    let [index_slots, ring_bytes, control_bytes] = pool_layout;
+    if pool_mode == area::POOL_OFF || reuse_mode == cache::REUSE_OFF || index_slots == 0 {
+        return drop_reason(count::DROP_REFUSED);
+    }
+    let pool = unsafe {
+        Pool::new(
+            area::POOL_VA as *mut u8,
+            Layout {
+                index_slots: index_slots as usize,
+                ring_bytes: ring_bytes as usize,
+                control_bytes: control_bytes as usize,
+            },
+        )
+    };
+    if !pool.enabled() {
+        return drop_reason(count::DROP_REFUSED);
+    }
+    let pos = c.pool & ((1 << 48) - 1);
+    let expected_guest_bytes = ((c.pool >> 48) & 0xffff) as u32;
+    let staging = unsafe { core::slice::from_raw_parts_mut(STAGING_VA as *mut u8, STAGING_BYTES) };
+    let e = match pool.fetch(pos, staging) {
+        Ok(e) => e,
+        Err(Refusal::Overwritten) | Err(_) => return drop_reason(count::DROP_REFUSED),
+    };
+    if e.context != c.context
+        || (e.rip ^ c.rip) & ((1 << 63) | 0xfff) != 0
+        || e.guest_bytes == 0
+        || e.guest_bytes != expected_guest_bytes
+    {
+        return drop_reason(count::DROP_REFUSED);
+    }
+    let page_off = (c.rip & 4095) as usize;
+    let crosses = page_off + e.guest_bytes as usize > 4096;
+    if (page_off + e.prefix.len() > 4096) != crosses || page_off + e.prefix.len() > 8192 {
+        return drop_reason(count::DROP_REFUSED);
+    }
+    let code = e.code;
+    let word = |at: u64| {
+        code.get(at as usize..at as usize + 4)
+            .map_or(0, |w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+    };
+    if e.links.iter().any(|p| {
+        p.offset != 0
+            && !natemu_abi::execution::link_point(word, code.len() as u32, p, cache::bits32(c.context))
+    }) {
+        return drop_reason(count::DROP_REFUSED);
+    }
+    if e.dispatch_exit != 0 && word(u64::from(e.dispatch_exit)) != DISPATCH_PLACEHOLDER {
+        return drop_reason(count::DROP_REFUSED);
+    }
+    let reuse_fences = cache::control().reuse_fences;
+    let fenced = |fence| natemu_abi::execution::reuse_fenced(c.rip, crosses, fence);
+    if reuse_fences.iter().any(|&f| fenced(f))
+        || fenced([s.stop_at, s.stop_at.wrapping_add(1)])
+        || (s.cpu.dr[5] & DR7_ENABLES != 0 && s.cpu.code_breakpoints().any(|a| a >= c.rip && a < c.rip + u64::from(e.guest_bytes)))
+    {
+        return drop_reason(count::DROP_REFUSED);
+    }
+    let (gpa1, flags1) = if crosses {
+        if c.frames[1] == u64::MAX {
+            return drop_reason(count::DROP_FRAMES);
+        }
+        let next = page0.wrapping_add(4096);
+        let Some((g1, f1)) = page_peek_for_install(s, next) else {
+            return drop_reason(count::DROP_FRAMES);
+        };
+        if g1 != c.frames[1] || !mmio::ram(g1) || guest_ram().range(g1, 4096).is_none() {
+            return drop_reason(count::DROP_FRAMES);
+        }
+        (g1, f1)
+    } else {
+        (u64::MAX, cache::WALK_GLOBAL)
+    };
+    if let Some(existing_t1) = cache::l2_holds_tier1(c.rip, c.context, gpa0, |va| page_record::answer_peek(s, va)) {
+        if let Some(origin) = origin_block(c, s.generation) {
+            if !cache::is_superseded(origin) {
+                cache::mark_superseded(origin);
+                cache::control().tier0_stats.promotes_upgraded += 1;
+            }
+            cache::forward_tier0(c.tier0_id, existing_t1, s.generation);
+        }
+        return drop_reason(count::DROP_L2);
+    }
+
+    // R4/R7 admission: mark pages, sample PAGE_GENS, wait out split locks, verify volatile guest bytes, drain invalidations.
+    let saved_state = (s.source_gpa, s.fetch, s.fetch_fault);
+    let saved_ctrl = {
+        let ctrl = cache::control();
+        (ctrl.fetched, ctrl.fetch_gen)
+    };
+    let source_gpa = [gpa0, gpa1];
+    s.source_gpa = source_gpa;
+    s.fetch = source_gpa;
+    let gen0 = sample_fetch_gen(s, gpa0, false);
+    if !cache::marked(gpa0) {
+        mark(s, gpa0);
+    }
+    let gen1 = if crosses {
+        let g1 = sample_fetch_gen(s, gpa1, true);
+        if !cache::marked(gpa1) {
+            mark(s, gpa1);
+        }
+        g1
+    } else {
+        0
+    };
+    let fetch_gen = [gen0, gen1];
+    split_wait(s, &source_gpa[..1 + usize::from(crosses)]);
+    unsafe { asm!("dmb ish", options(nostack, preserves_flags)) };
+    let ram = guest_ram();
+    let first = e.prefix.len().min(4096 - page_off);
+    let bytes_ok = same_bytes(&ram, gpa0 | page_off as u64, &e.prefix[..first])
+        && (!crosses || same_bytes(&ram, gpa1, &e.prefix[first..]));
+    take_invalidations(s);
+    if s.generation != c.generation {
+        (s.source_gpa, s.fetch, s.fetch_fault) = saved_state;
+        let ctrl = cache::control();
+        (ctrl.fetched, ctrl.fetch_gen) = saved_ctrl;
+        return drop_reason(count::DROP_EPOCH);
+    }
+    if !bytes_ok
+        || !cache::marked(gpa0)
+        || (crosses && !cache::marked(gpa1))
+        || cache::page_gen(gpa0).load(SeqCst) != gen0
+        || (crosses && cache::page_gen(gpa1).load(SeqCst) != gen1)
+    {
+        (s.source_gpa, s.fetch, s.fetch_fault) = saved_state;
+        let ctrl = cache::control();
+        (ctrl.fetched, ctrl.fetch_gen) = saved_ctrl;
+        return drop_reason(count::DROP_REFUSED);
+    }
+    let walk = leaves(s, [flags0, flags1]);
+    let placed = cache::copy_pooled(&e, c.rip, c.context, source_gpa, fetch_gen, walk, c.generation, s.generation, s);
+    (s.source_gpa, s.fetch, s.fetch_fault) = saved_state;
+    {
+        let ctrl = cache::control();
+        (ctrl.fetched, ctrl.fetch_gen) = saved_ctrl;
+    }
+    match placed {
+        Ok(cache::PlaceOutcome::Ready(winner)) => {
+            let winner_id = cache::id_of(winner);
+            bump(count::INSTALLED);
+            cache::control().tier0_stats.promotes_installed += 1;
+            // Ensure originating Tier-0 is marked `BLOCK_SUPERSEDED` even if `Published::Here` took an earlier dead
+            // L2 slot before probing `c.tier0_id`, and forward its entry NOP safely.
+            if let Some(origin) = origin_block(c, s.generation) {
+                if !cache::is_superseded(origin) {
+                    cache::mark_superseded(origin);
+                    cache::control().tier0_stats.promotes_upgraded += 1;
+                }
+                cache::forward_tier0(c.tier0_id, winner_id, s.generation);
+            }
+            if current_slot_epoch() == c.slot_epoch
+                && s.generation == c.generation
+                && s.cpu.code_context() == c.context
+                && admit(s, winner_id, c.rip, s.generation, false) == cache::Admit::Yes
+                && !at_breakpoint(&s.cpu, c.rip)
+            {
+                cache::select_l1(c.context);
+                cache::fill_l1(c.rip, winner_id, walk);
+            }
+        }
+        Ok(cache::PlaceOutcome::Stale | cache::PlaceOutcome::Flushed) => drop_reason(count::DROP_EPOCH),
+        Ok(cache::PlaceOutcome::Full | cache::PlaceOutcome::TooBig) => drop_reason(count::DROP_STORE),
+        Err(_) => drop_reason(count::DROP_REFUSED),
+    }
+}

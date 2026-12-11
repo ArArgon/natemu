@@ -36,8 +36,8 @@ pub(crate) struct Template<'a> {
 pub(crate) enum Published {
     /// At this position.
     Done(u64),
-    /// Kept in the ring still, from an earlier publication under this context.
-    Already,
+    /// Kept in the ring still, from an earlier publication under this context at this position.
+    Already(u64),
     /// Kept in the ring still, but published under another context: the key includes the context, so it is not found for
     /// this one, and it is not published again (two contexts using one answer would ping-pong). Counted.
     OtherContext,
@@ -72,7 +72,7 @@ fn in_ring(before: u64, tail: u64, context: u64) -> Option<Published> {
     let position = before & CELL_POSITION;
     (position != 0 && position >= tail).then(|| {
         if before & !CELL_POSITION == context_tag(context) {
-            Published::Already
+            Published::Already(position)
         } else {
             Published::OtherContext
         }
@@ -199,7 +199,7 @@ impl Publisher {
         let c = &self.counts;
         match result {
             Published::Done(_) => {}
-            Published::Already => drop(c.already.fetch_add(1, Relaxed)),
+            Published::Already(_) => drop(c.already.fetch_add(1, Relaxed)),
             Published::OtherContext => drop(c.other_context.fetch_add(1, Relaxed)),
             Published::Skipped(Why::Off) => drop(c.off.fetch_add(1, Relaxed)),
             Published::Skipped(Why::Unpackable) => drop(c.unpackable.fetch_add(1, Relaxed)),
@@ -485,19 +485,22 @@ mod tests {
         };
         assert_eq!(
             p.publish(&once, &template(&b, 0x2000, &PREFIX)),
-            Published::Already
+            Published::Already(first)
         );
+        let mut staging = vec![0u8; pool::MAX_ENTRY_BYTES];
+        assert!(p.pool().fetch(first, &mut staging).is_ok());
         // Others fill the ring until the tail passes `first`.
         let mut n = 0;
         while p.state().writer.tail() <= first {
             let other = AtomicU64::new(0);
-            assert!(matches!(
-                p.publish(&other, &template(&b, 0x3000 + n, &PREFIX)),
-                Published::Done(_)
-            ));
+            let Published::Done(other_pos) =
+                p.publish(&other, &template(&b, 0x3000 + n, &PREFIX))
+            else {
+                panic!()
+            };
             assert_eq!(
                 p.publish(&other, &template(&b, 0x3000 + n, &PREFIX)),
-                Published::Already
+                Published::Already(other_pos)
             );
             n += 1;
         }
@@ -559,10 +562,12 @@ mod tests {
         let once = AtomicU64::new(0);
         let (mut a, mut other) = (template(&b, 0x1000, &PREFIX), template(&b, 0x1000, &PREFIX));
         other.context = 4;
-        assert!(matches!(p.publish(&once, &a), Published::Done(_)));
+        let Published::Done(at) = p.publish(&once, &a) else {
+            panic!()
+        };
         assert_eq!(p.publish(&once, &other), Published::OtherContext);
         a.context = 3;
-        assert_eq!(p.publish(&once, &a), Published::Already);
+        assert_eq!(p.publish(&once, &a), Published::Already(at));
         let r = report(&p);
         assert_eq!(
             (r["published"].as_u64(), r["other_context"].as_u64()),
@@ -648,10 +653,12 @@ mod tests {
             rep_exits: 0,
         };
         let cell = AtomicU64::new(0);
-        assert!(matches!(p.publish(&cell, &t), Published::Done(_)));
+        let Published::Done(at) = p.publish(&cell, &t) else {
+            panic!()
+        };
         let started = std::time::Instant::now();
         for _ in 0..n {
-            assert_eq!(p.publish(&cell, &t), Published::Already);
+            assert_eq!(p.publish(&cell, &t), Published::Already(at));
         }
         let ns = started.elapsed().as_nanos() as f64 / n as f64;
         eprintln!("already published: {ns:.0} ns each");

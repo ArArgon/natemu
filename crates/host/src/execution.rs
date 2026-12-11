@@ -26,6 +26,8 @@ use std::time::{Duration, Instant};
 
 mod diag;
 pub use diag::inspect_on_signal;
+mod tier0;
+pub(crate) use tier0::Workers;
 pub mod io;
 #[cfg(feature = "io-test-hooks")]
 pub mod io_test;
@@ -75,6 +77,8 @@ pub struct Backing {
     pub(crate) pool: Option<Arc<crate::publisher::Publisher>>,
     /// The debug settings of the VM (`natemu::debug`), checked when it was prepared; each vCPU's [`Area`] reads them.
     pub(crate) debug: Arc<crate::debug::Settings>,
+    /// Asynchronous Tier-1 promotion workers started by the first compiler attached ([`Compiler::attach_workers`]).
+    pub(crate) workers: Mutex<Option<Arc<Workers>>>,
 }
 fn mapped_regions(memory: &Memory) -> &cache::MappedRegions {
     let at = cache::GLOBAL_OFFSET + cache::MAPPED;
@@ -1221,6 +1225,7 @@ fn prepare_at_alias_with_answer_mb(
         io_counts: io::WindowCounters::default(),
         pool,
         debug,
+        workers: Mutex::new(None),
     })
 }
 /// Whether this host reports Arm feature `name` (`sysctl hw.optional.arm.<name>` = 1; absent or unreadable: no). Only the
@@ -1601,6 +1606,9 @@ pub fn k1_stats(area: Area) -> K1 {
         k.dispatch_misses = perf.count[exec::perf::MISS as usize];
     }
     k.pic_transitions = pic_transitions(area);
+    let rings_hdr: natemu_abi::tier0_rings::Header =
+        area.read_record(cache::LOOKUP_OFFSET + cache::TIER0_RINGS);
+    k.tier0.populate_rings(&rings_hdr);
     // EL0 sampler (`profile` residents, `natemu_abi::sample`): the ring's counters; the samples themselves go to the
     // `--profile` files.
     {
@@ -1791,6 +1799,17 @@ struct K1Tier0 {
     blocks_cross_page: u64,
     blocks_full: u64,
     promotes_triggered: u64,
+    promotes_posted: u64,
+    promotes_merged: u64,
+    promotes_dropped: u64,
+    promotes_installed: u64,
+    promotes_upgraded: u64,
+    promotes_forwarded_direct: u64,
+    promotes_forwarded_relink: u64,
+    promotes_sync_rejected: u64,
+    promotes_stale_seq: u64,
+    promotes_ring_lost: u64,
+    fexc_compiles: u64,
     code_bytes: u64,
     guest_bytes: u64,
     guest_insns: u64,
@@ -1810,7 +1829,23 @@ impl K1Tier0 {
             | self.blocks_cross_page
             | self.blocks_full
             | self.promotes_triggered
+            | self.promotes_posted
+            | self.promotes_merged
+            | self.promotes_dropped
+            | self.promotes_installed
+            | self.promotes_upgraded
+            | self.promotes_forwarded_direct
+            | self.promotes_forwarded_relink
+            | self.promotes_sync_rejected
+            | self.promotes_stale_seq
+            | self.promotes_ring_lost
+            | self.fexc_compiles
             == 0
+    }
+    fn populate_rings(&mut self, h: &natemu_abi::tier0_rings::Header) {
+        self.promotes_merged = h.merged;
+        self.promotes_ring_lost = h.lost;
+        self.fexc_compiles = h.fexc_compiles;
     }
     fn from_stats(s: &cache::Tier0Stats) -> Self {
         let mark_ns = ticks_ns(s.mark_ticks);
@@ -1851,6 +1886,17 @@ impl K1Tier0 {
             blocks_cross_page: s.blocks_cross_page,
             blocks_full: s.blocks_full,
             promotes_triggered: s.promotes_triggered,
+            promotes_posted: s.promotes_posted,
+            promotes_merged: 0,
+            promotes_dropped: s.promotes_dropped,
+            promotes_installed: s.promotes_installed,
+            promotes_upgraded: s.promotes_upgraded,
+            promotes_forwarded_direct: s.promotes_forwarded_direct,
+            promotes_forwarded_relink: s.promotes_forwarded_relink,
+            promotes_sync_rejected: s.promotes_sync_rejected,
+            promotes_stale_seq: s.promotes_stale_seq,
+            promotes_ring_lost: 0,
+            fexc_compiles: 0,
             code_bytes: s.code_bytes,
             guest_bytes: s.guest_bytes,
             guest_insns: s.guest_insns,
@@ -1864,9 +1910,13 @@ impl K1Tier0 {
         }
     }
 }
-/// [`cache::Tier0Stats`] as a single-line JSON string for `debug.run.counters`.
-pub fn tier0_json(s: &cache::Tier0Stats) -> String {
-    serde_json::to_string(&K1Tier0::from_stats(s)).expect("tier0 stats serialize")
+/// [`K1Tier0`] as a single-line JSON string for `debug.run.counters`, or `None` while empty.
+pub fn tier0_json(area: Area, s: &cache::Tier0Stats) -> Option<String> {
+    let mut k = K1Tier0::from_stats(s);
+    let h: natemu_abi::tier0_rings::Header =
+        area.read_record(cache::LOOKUP_OFFSET + cache::TIER0_RINGS);
+    k.populate_rings(&h);
+    (!k.is_empty()).then(|| serde_json::to_string(&k).expect("tier0 stats serialize"))
 }
 /// [`cache::Unified`] by name.
 #[derive(Debug, serde::Serialize)]
@@ -5037,6 +5087,8 @@ pub struct Compiler {
     /// The VM's debug settings ([`crate::debug`]): `inline_gather`, `inline_string` and the probe's hidden features come
     /// from them at [`Compiler::new`]; `translation.record_requests` is read at each request ([`Compiler::record_request`]).
     pub(crate) debug: Arc<crate::debug::Settings>,
+    /// Asynchronous Tier-1 promotion worker pool ([`Compiler::attach_workers`]).
+    pub(crate) workers: Option<Arc<Workers>>,
 }
 /// The afp row's bit in `supported` (the features fexc is told): [`Cpu::no_afp`] is its complement.
 const AFP: usize = admission::index("afp");
@@ -5278,7 +5330,38 @@ impl Compiler {
             noted: Vec::new(),
             objects: None,
             debug: Arc::default(),
+            workers: None,
         }
+    }
+    /// Builds a compile worker's [`Compiler`] sharing this compiler's features, answers, pool, disk cache, and settings.
+    pub(crate) fn for_worker(&self) -> Result<Self> {
+        let mut c = Self::with_features(&self.fexc, self.supported, self.max_instructions);
+        c.answers = self.answers.clone();
+        c.disk = self.disk.clone();
+        c.pool = self.pool.clone();
+        c.use_in_process = self.use_in_process;
+        c.in_process = self.in_process.clone();
+        c.inline_gather = self.inline_gather;
+        c.fp_trap_flags = self.fp_trap_flags;
+        c.inline_string = self.inline_string;
+        c.check_reuse = self.check_reuse;
+        c.page_currency = self.page_currency;
+        c.pic = self.pic;
+        c.deadline = self.deadline;
+        c.shape = self.shape;
+        c.accurate_fp = self.accurate_fp;
+        c.debug = self.debug.clone();
+        Ok(c)
+    }
+    /// Attaches `backing`'s asynchronous Tier-1 promotion worker pool (starting it once per VM under `backing.workers`).
+    pub fn attach_workers(&mut self, backing: &Backing) -> Result<()> {
+        let mut held = backing.workers.lock().unwrap_or_else(|e| e.into_inner());
+        let workers = match &*held {
+            Some(w) => w.clone(),
+            None => held.insert(Workers::start(self, backing)?).clone(),
+        };
+        self.workers = Some(workers);
+        Ok(())
     }
     /// The admitted block for `bytes` at `rip` (only its first instruction if `step`); else the system instruction at
     /// `rip` the resident executes, or fexc's end reason when it produced no code.
@@ -7142,6 +7225,31 @@ fn serve(
                 state.reply = exec::REPLY_ENTROPY;
                 area.write_record(exec::STATE_OFFSET, state);
                 lap(compiler, crate::perf::ENTROPY);
+                continue;
+            }
+            // EL1 Tier-0 async Tier-1 promotion: wake E-core workers, or wait synchronously (`tier0_wait`).
+            natemu_abi::tier0_rings::REQUEST_ASYNC_WAKE
+            | natemu_abi::tier0_rings::REQUEST_ASYNC_WAIT => {
+                use natemu_abi::tier0_rings;
+                match (&compiler.workers, state.request) {
+                    (Some(w), tier0_rings::REQUEST_ASYNC_WAKE) => w.wake(),
+                    (Some(w), _) => {
+                        let seq: u64 = area.read_record(
+                            cache::LOOKUP_OFFSET
+                                + cache::TIER0_RINGS
+                                + std::mem::offset_of!(tier0_rings::Header, wait_seq),
+                        );
+                        if !w.wait(v, seq, compiler.deadline, cancelled)? {
+                            return Ok(Stop::Cancelled);
+                        }
+                    }
+                    (None, tier0_rings::REQUEST_ASYNC_WAKE) => {}
+                    (None, _) => {
+                        return Err("tier0 async promotion waited for with no compile workers attached".into());
+                    }
+                }
+                state.reply = tier0_rings::REPLY_ASYNC;
+                area.write_record(exec::STATE_OFFSET, state);
                 continue;
             }
             // M2 Part 2: the interpreter's decode of the bytes the resident sent (iced alone: no fexc, cache or admission).
@@ -13181,7 +13289,7 @@ mod tests {
         };
         // Another vCPU's request, at another RIP of the half and page offset, is a hit of that answer: already published.
         let (second, b1) = block(&mut c1, 0x50_1000);
-        assert_eq!(second, Some(Published::Already));
+        assert_eq!(second, Some(Published::Already(at)));
         assert_eq!((c1.hits, c1.compiles, c0.compiles), (1, 0, 1));
         // A request the host did not find a template (the answer is in hand, `last` set): not published, and `last` is spent.
         let Code::Block(again) = c0.compile(&bytes, 0x40_1000, false, &mut ()).unwrap() else {
@@ -13196,7 +13304,7 @@ mod tests {
         };
         assert_eq!(
             c0.publish(true, context, 0x40_1000, &again, 0),
-            Some(Published::Already)
+            Some(Published::Already(at))
         );
         let pool = publisher.pool();
         let mut staging = vec![0; natemu_abi::pool::MAX_ENTRY_BYTES];
@@ -14776,5 +14884,213 @@ mod tests {
             ),
             Probe::Dead
         );
+    }
+
+    #[test]
+    fn tier0_upgrade_probe_supersedes_and_preserves_l2_live() {
+        use super::runtime_cache_s1::{
+            ExecuteStep, Mapped, PublishOutcome, execute_match, mark_no_promote, publish_probe_for,
+            publish_record_capped_upgrade, remap_check_in, state_acquire,
+        };
+        use natemu_abi::shared::{Probe, Table};
+        use std::cell::UnsafeCell;
+        use std::sync::atomic::AtomicU32;
+
+        let gens = [const { AtomicU32::new(1) }; 8];
+        let mut t0 = test_block(0x40_1fc0, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_UNREADY);
+        t0.flags = cache::TIER0;
+        let t1 = test_block(0x40_1fc0, 0x2000, 0x3000, 3, 0, [1, 1], cache::BLOCK_UNREADY);
+        let mut t0_dup = t0;
+        t0_dup.state = cache::BLOCK_READY;
+
+        let mut t0_reloc = test_block(0x40_2fc0, 0x4000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_UNREADY);
+        t0_reloc.flags = cache::TIER0;
+        let mut t1_reloc = test_block(0x40_2fc0, 0x4000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_UNREADY);
+        t1_reloc.flags = cache::RELOCATABLE;
+
+        let blocks = [
+            UnsafeCell::new(test_block(0, u64::MAX, u64::MAX, 0, 0, [0, 0], 0)),
+            UnsafeCell::new(t0),
+            UnsafeCell::new(t1),
+            UnsafeCell::new(t0_dup),
+            UnsafeCell::new(t0_reloc),
+            UnsafeCell::new(t1_reloc),
+        ];
+        let backing = [0u64; 64];
+        let slots = unsafe { std::slice::from_raw_parts(backing.as_ptr().cast::<AtomicU64>(), 64) };
+        let table = Table { slots, epoch: 1, window: 64 };
+        let l2_live = AtomicU64::new(0);
+
+        let out0 = publish_record_capped_upgrade(
+            &table,
+            |id| unsafe { &*blocks[id as usize].get() },
+            |id| blocks[id as usize].get(),
+            &gens,
+            &|| 0,
+            1,
+            1,
+            1,
+            Some((&l2_live, 8)),
+            |_| true,
+            || true,
+            || 1,
+            || {},
+            |_| {},
+            |_| panic!("unexpected upgrade on initial Tier-0"),
+            |_| {},
+        );
+        assert_eq!(out0, PublishOutcome::Ready(1));
+        assert_eq!(l2_live.load(SeqCst), 1);
+
+        // Cross-page Tier-1 must return `Probe::Upgrade(1)` against 1-page Tier-0, while 1-page Tier-0 must NOT blindly
+        // adopt 2-page Tier-1 (`Probe::Other`).
+        assert_eq!(
+            publish_probe_for(
+                unsafe { &*blocks[2].get() },
+                1,
+                unsafe { &*blocks[1].get() },
+                &gens,
+                0,
+            ),
+            Probe::Upgrade(1)
+        );
+
+        let mut upgraded = None;
+        let out1 = publish_record_capped_upgrade(
+            &table,
+            |id| unsafe { &*blocks[id as usize].get() },
+            |id| blocks[id as usize].get(),
+            &gens,
+            &|| 0,
+            2,
+            1,
+            1,
+            Some((&l2_live, 8)),
+            |_| true,
+            || true,
+            || 1,
+            || {},
+            |_| {},
+            |old| upgraded = Some(old),
+            |_| {},
+        );
+        assert_eq!(out1, PublishOutcome::Ready(2));
+        assert_eq!(upgraded, Some(1));
+        assert_eq!(l2_live.load(SeqCst), 1, "in-place upgrade must keep l2_live net zero");
+        assert_ne!(state_acquire(unsafe { &*blocks[1].get() }) & cache::BLOCK_SUPERSEDED, 0);
+
+        // Relocatable Tier-1 also adds one U7 `fkeys::hash` template slot (`l2_live` increments by +1 total across both).
+        assert_eq!(
+            publish_record_capped_upgrade(
+                &table,
+                |id| unsafe { &*blocks[id as usize].get() },
+                |id| blocks[id as usize].get(),
+                &gens,
+                &|| 0,
+                4,
+                1,
+                1,
+                Some((&l2_live, 8)),
+                |_| true,
+                || true,
+                || 1,
+                || {},
+                |_| {},
+                |_| panic!("unexpected upgrade"),
+                |_| {},
+            ),
+            PublishOutcome::Ready(4)
+        );
+        assert_eq!(l2_live.load(SeqCst), 2);
+        let mut upgraded2 = None;
+        assert_eq!(
+            publish_record_capped_upgrade(
+                &table,
+                |id| unsafe { &*blocks[id as usize].get() },
+                |id| blocks[id as usize].get(),
+                &gens,
+                &|| 0,
+                5,
+                1,
+                1,
+                Some((&l2_live, 8)),
+                |_| true,
+                || true,
+                || 1,
+                || {},
+                |_| {},
+                |old| upgraded2 = Some(old),
+                |_| {},
+            ),
+            PublishOutcome::Ready(5)
+        );
+        assert_eq!(upgraded2, Some(4));
+        assert_eq!(l2_live.load(SeqCst), 3, "in-place record upgrade + 1 template slot");
+        assert_eq!(
+            publish_probe_for(
+                unsafe { &*blocks[3].get() },
+                2,
+                unsafe { &*blocks[2].get() },
+                &gens,
+                0,
+            ),
+            Probe::Other
+        );
+        assert!(matches!(
+            execute_match(
+                |id| unsafe { &*blocks[id as usize].get() },
+                1,
+                0x40_1fc0,
+                0x2000,
+                3,
+                &gens,
+                &|| 0,
+                &mut |_| Mapped::Yes(0),
+            ),
+            ExecuteStep::Other { remapped: false }
+        ));
+        assert!(matches!(
+            execute_match(
+                |id| unsafe { &*blocks[id as usize].get() },
+                2,
+                0x40_1fc0,
+                0x2000,
+                3,
+                &gens,
+                &|| 0,
+                &mut |_| Mapped::Yes(0),
+            ),
+            ExecuteStep::Match(0)
+        ));
+
+        // Latching `BLOCK_NO_PROMOTE` on a non-superseded Tier-0 record must still keep it usable in `execute_match` and `remap_check_in`.
+        unsafe { mark_no_promote(blocks[3].get()) };
+        assert!(matches!(
+            execute_match(
+                |id| unsafe { &*blocks[id as usize].get() },
+                3,
+                0x40_1fc0,
+                0x2000,
+                3,
+                &gens,
+                &|| 0,
+                &mut |_| Mapped::Yes(0),
+            ),
+            ExecuteStep::Match(0)
+        ));
+        let (set, tag32) = super::runtime_cache_s1::remap_set_and_tag(0x40_1fc0, 3);
+        let _ = set;
+        let ways = [super::runtime_cache_s1::pack_remap_slot(tag32, 3), 0, 0, 0];
+        assert!(remap_check_in(
+            &ways,
+            0x40_1fc0,
+            3,
+            tag32,
+            0x9000,
+            100 << 4,
+            |id| unsafe { &*blocks[id as usize].get() },
+            &gens,
+            0,
+        ));
     }
 }
