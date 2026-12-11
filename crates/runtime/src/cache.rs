@@ -3771,7 +3771,9 @@ fn forward(stub: u64, live: &Block) {
     let reach = if control().guard_far_test != 0 { None } else { crate::cache_s1::branch_in_reach(stub, to) };
     let Some(b) = reach else {
         control().unified.forward_none[4] += 1;
-        check_stub(dead, stub);
+        if !gens_live(dead) {
+            check_stub(dead, stub);
+        }
         return;
     };
     // (As [`link`]: counted before the limits are read.)
@@ -5349,7 +5351,16 @@ fn build_link_plan(
         bits32(source.context),
         true,
     );
-    let form = crate::cache_s1::link_decide(facts);
+    let mut form = crate::cache_s1::link_decide(facts);
+    if matches!(form, Form::Local | Form::Guarded | Form::GuardedPic)
+        && crate::cache_s1::tier0_prefer_checked(code)
+    {
+        form = if facts.has_slot && !facts.rep_exit {
+            Form::Checked
+        } else {
+            Form::None
+        };
+    }
     let dest = match form {
         Form::Local => link_entry(source, code),
         Form::Guarded | Form::GuardedPic => block_guard_entry(code) - exec_code_va(),
@@ -5784,19 +5795,22 @@ pub fn restore_tier0_prologue_id(id: u32) {
 /// - Case 1b: Same 1-page source beyond +-128 MiB `b` reach: claim `BLOCK_TIER0_FAR_CLAIMED`, write 4-word
 ///   `movz/movk x1 + br x1` targeting `tier1.entry_at(exec_code_va())` into `tier0`'s `far_stub`, flush I-cache,
 ///   wait for `behind(stamp) == 0` with `!armed && !limited`, then patch `NOP -> b far_stub`.
-/// - Case 1c: Cross-page `Tier1`, `page_generations`/`spec` mismatch, or stuck R2 retries: never branch to
-///   `DISPATCH_MISS`; patch `NOP -> b tier0.body_entry_at(0)` (when `TIER0_PROLOGUE`) so stale direct callers skip the
-///   hotness counter prologue cleanly without trapping.
+/// - Case 1c: Cross-page `Tier1`, `page_generations`/`spec` mismatch, or stuck R2 retries: redirect `NOP -> b far_stub`
+///   where `far_stub` reconstructs `x0 = rip` and branches to `DISPATCH_MISS` (trapping at most once per stale vCPU to
+///   resolve `Tier1` in L2 and update `DL1`), falling back to `b tier0.body_entry_at(0)` only if no `relink_stub` is
+///   available or out of +-128 MiB reach.
 pub fn forward_tier0(tier0_id: u32, tier1_id: u32, generation: u64) {
     if let ForwardOutcome::Deferred(far_stamp) = try_forward_tier0(tier0_id, tier1_id, 0, false) {
         queue_forward(tier0_id, tier1_id, generation, far_stamp);
     }
 }
 /// Forwards a promoted `same_pages` guarded Tier-0 block's guard stub directly to `tier1`'s guard stub
-/// (`b tier1_guard`), or falls back to `check_stub` (`b slot`) if out of +-128 MiB reach.
+/// (`b tier1_guard`). When out of +-128 MiB reach, leaves `b GUARD_MISS` intact so stale `DL1[tier0]` entries
+/// never livelock on `check_stub` after CTLB eviction.
 fn forward_tier0_guard(tier0: &Block, tier1: &Block) {
     const NOP: u32 = 0xd503_201f;
     if is_superseded(tier1)
+        || is_dead(tier1)
         || (tier0.flags & (GUARDED | PIC)) != (tier1.flags & (GUARDED | PIC))
         || tier0.flags & GUARDED == 0
     {
@@ -5812,17 +5826,18 @@ fn forward_tier0_guard(tier0: &Block, tier1: &Block) {
     } else {
         crate::cache_s1::branch_in_reach(tier0_guard, tier1_guard)
     };
-    match reach {
-        Some(b_guard) => {
-            if patch(tier0_guard, NOP, b_guard) {
-                control().unified.guard_forwards += 1;
-            }
-        }
-        None => check_stub(tier0, tier0_guard),
+    if let Some(b_guard) = reach
+        && patch(tier0_guard, NOP, b_guard)
+    {
+        control().unified.guard_forwards += 1;
     }
 }
-/// R2-safe direct back-patching of incoming `Form::Local` / `Form::Guarded` / `Form::GuardedPic` branch sites recorded in `tier0.patch`.
-fn backpatch_tier0_callers(tier0: &Block, tier1: &Block) {
+/// R2-safe back-patching of incoming `Form::Local` / `Form::Guarded` / `Form::GuardedPic` branch sites recorded in `tier0.patch`:
+/// - Direct patch `expected_old_b -> new_b` when `direct_forwarded` (`same_pages`) and in +-128 MiB reach.
+/// - Keep far Case-1b `Form::Local` pointing at `tier0_entry -> far_stub -> tier1` (0 traps, no DL1 lookup).
+/// - Convert Case-1c, mismatched-guard, and far guarded callers to `Form::Checked` (`b slot_at(k)`).
+fn backpatch_tier0_callers(tier0: &Block, tier1: &Block, direct_forwarded: bool) {
+    use crate::cache_s1::Tier0BackpatchAction;
     if tier0.hot_size != 0 {
         return;
     }
@@ -5833,6 +5848,7 @@ fn backpatch_tier0_callers(tier0: &Block, tier1: &Block) {
     let tier1_guard_ok = (tier0.flags & (GUARDED | PIC)) == (tier1.flags & (GUARDED | PIC))
         && tier0.flags & GUARDED != 0;
     let tier1_guard = u64::from(tier1.code).wrapping_sub(u64::from(tier1.guard_lead()));
+    let k = vm_slot(tier0.context);
     for slot in &tier0.patch {
         let packed = unsafe { AtomicU32::from_ptr((&raw const *slot).cast_mut()) }.load(Acquire);
         let Some((at_off, is_guarded)) = crate::cache_s1::decode_tier0_incoming(packed) else {
@@ -5842,9 +5858,6 @@ fn backpatch_tier0_callers(tier0: &Block, tier1: &Block) {
             continue;
         }
         let (old_dest, new_dest) = if is_guarded {
-            if !tier1_guard_ok {
-                continue;
-            }
             (tier0_guard, tier1_guard)
         } else {
             (tier0_entry, tier1_entry)
@@ -5852,11 +5865,85 @@ fn backpatch_tier0_callers(tier0: &Block, tier1: &Block) {
         let Some(expected_old_b) = crate::cache_s1::branch_in_reach(at_off, old_dest) else {
             continue;
         };
-        let Some(new_b) = crate::cache_s1::branch_in_reach(at_off, new_dest) else {
-            continue;
-        };
-        if word(at_off) == expected_old_b {
-            let _ = patch(at_off, expected_old_b, new_b);
+        let new_b = crate::cache_s1::branch_in_reach(at_off, new_dest);
+        match crate::cache_s1::decide_tier0_backpatch(
+            direct_forwarded,
+            is_guarded,
+            tier1_guard_ok,
+            new_b,
+        ) {
+            Tier0BackpatchAction::Direct(b) => {
+                if word(at_off) == expected_old_b {
+                    let _ = patch(at_off, expected_old_b, b);
+                }
+            }
+            Tier0BackpatchAction::KeepDirectFar => {}
+            Tier0BackpatchAction::MakeChecked => {
+                if k == 0 {
+                    continue;
+                }
+                let Some(source) = block_at(exec_code_va() + at_off) else {
+                    continue;
+                };
+                if source.flags & (STEP | TAIL_FLAG | SYSTEM | INSTANCE) != 0
+                    || source.context != tier0.context
+                    || is_dead(source)
+                {
+                    continue;
+                }
+                if source.hot_size != 0 && in_hot(source, at_off) {
+                    let Some(p) = source
+                        .links
+                        .iter()
+                        .find(|p| p.offset != 0 && source.link_at(p.offset) == at_off)
+                    else {
+                        continue;
+                    };
+                    if source.rep_exit(u64::from(p.offset)) {
+                        continue;
+                    }
+                    let at_s = u64::from(source.code) + svc_slot(source, p);
+                    let slot_off = area::head_at(at_s, slot_at(k));
+                    let Some(b_slot) = crate::cache_s1::branch_in_reach(at_s, slot_off) else {
+                        continue;
+                    };
+                    let cur_s = word(at_s);
+                    if cur_s == pic::SVC_LINK {
+                        let _ = patch(at_s, pic::SVC_LINK, b_slot);
+                    } else if let Some(old_s) = crate::cache_s1::branch_in_reach(at_s, old_dest)
+                        && cur_s == old_s
+                    {
+                        let _ = patch(at_s, old_s, b_slot);
+                    }
+                    if word(at_s) != b_slot {
+                        continue;
+                    }
+                    let admitted = source.admitted_at(p);
+                    if natemu_abi::shared::patchable(expected_old_b, admitted)
+                        && word(at_off) == expected_old_b
+                    {
+                        let _ = patch(at_off, expected_old_b, admitted);
+                    }
+                } else {
+                    let Some(p) = source
+                        .links
+                        .iter()
+                        .find(|p| p.offset != 0 && u64::from(source.code) + svc_slot(source, p) == at_off)
+                    else {
+                        continue;
+                    };
+                    if source.rep_exit(u64::from(p.offset)) {
+                        continue;
+                    }
+                    let slot_off = area::head_at(at_off, slot_at(k));
+                    let Some(b_slot) = crate::cache_s1::branch_in_reach(at_off, slot_off) else {
+                        continue;
+                    };
+                    if word(at_off) == expected_old_b {
+                        let _ = patch(at_off, expected_old_b, b_slot);
+                    }
+                }
+            }
         }
     }
 }
@@ -5954,12 +6041,30 @@ fn try_forward_tier0(
             };
         (blocked, waits)
     };
+    let claim_far = || -> bool {
+        // SAFETY: `tier0_ptr` points to a live record in `RECORDS_VA` (`noalias` free).
+        let prev = unsafe {
+            AtomicU32::from_ptr(&raw mut (*tier0_ptr).state)
+                .fetch_or(BLOCK_TIER0_FAR_CLAIMED, SeqCst)
+        };
+        prev & BLOCK_TIER0_FAR_CLAIMED == 0
+    };
+    let write_far_stub = |far_off: u64, words: [u32; 4]| {
+        unsafe {
+            let ptr = write_ptr_for_offset(far_off).cast::<u32>();
+            for (i, &w) in words.iter().enumerate() {
+                ptr.add(i).write_volatile(w);
+            }
+        }
+        synchronize_code(write_ptr_for_offset(far_off) as u64, exec_code_va() + far_off, 16);
+    };
     let same_pages = tier1.source_gpa == tier0_source_gpa
         && tier1.page_generations[0] == tier0_page_gen0
         && tier1.spec == 0;
     let direct_branch = same_pages
         .then(|| crate::cache_s1::branch_in_reach(tier0_nop, tier1.entry_at(0)))
         .flatten();
+    let mut owns_far = saved_stamp != 0;
     if let Some(b_direct) = direct_branch {
         if !fallback_relink {
             unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).direct_links) }.fetch_add(1, SeqCst);
@@ -5969,14 +6074,14 @@ fn try_forward_tier0(
                     control().tier0_stats.promotes_forwarded_direct += 1;
                     let tier0 = block_by_id(tier0_id);
                     forward_tier0_guard(tier0, tier1);
-                    backpatch_tier0_callers(tier0, tier1);
+                    backpatch_tier0_callers(tier0, tier1, true);
                 }
                 return ForwardOutcome::Done;
             }
             if waits == 0 || waits == u64::MAX || !nudge_behind(waits) {
                 return ForwardOutcome::Deferred(0);
             }
-            // Peer stayed behind after being kicked: fall through to Case 1c (`b body`).
+            // Peer stayed behind after being kicked: fall through to Case 1c (`relink_stub -> DISPATCH_MISS`).
         }
     } else if same_pages && tier0_relink_stub != 0 && !fallback_relink {
         let far_off = u64::from(tier0_code) + u64::from(tier0_relink_stub);
@@ -5984,31 +6089,23 @@ fn try_forward_tier0(
             let far_stamp = if saved_stamp != 0 {
                 saved_stamp
             } else {
-                // SAFETY: `tier0_ptr` points to a live record in `RECORDS_VA` (`noalias` free).
-                let prev = unsafe {
-                    AtomicU32::from_ptr(&raw mut (*tier0_ptr).state)
-                        .fetch_or(BLOCK_TIER0_FAR_CLAIMED, SeqCst)
-                };
-                if prev & BLOCK_TIER0_FAR_CLAIMED != 0 {
+                if !claim_far() {
                     // Another vCPU won Case 1b ownership of `far_stub` and handles patching/queuing.
                     return ForwardOutcome::Done;
                 }
+                owns_far = true;
                 let target_va = tier1.entry_at(exec_code_va());
                 debug_assert_eq!(target_va >> 48, 0);
-                let words = [
-                    0xd280_0001u32 | (((target_va & 0xffff) as u32) << 5),
-                    0xf2a0_0001u32 | ((((target_va >> 16) & 0xffff) as u32) << 5),
-                    0xf2c0_0001u32 | ((((target_va >> 32) & 0xffff) as u32) << 5),
-                    0xd61f_0020u32, // br x1
-                ];
-                unsafe {
-                    let ptr = write_ptr_for_offset(far_off).cast::<u32>();
-                    for (i, &w) in words.iter().enumerate() {
-                        ptr.add(i).write_volatile(w);
-                    }
-                }
-                synchronize_code(write_ptr_for_offset(far_off) as u64, exec_code_va() + far_off, 16);
-                stamp_now().max(tier1.stamp)
+                write_far_stub(
+                    far_off,
+                    [
+                        0xd280_0001u32 | (((target_va & 0xffff) as u32) << 5),
+                        0xf2a0_0001u32 | ((((target_va >> 16) & 0xffff) as u32) << 5),
+                        0xf2c0_0001u32 | ((((target_va >> 32) & 0xffff) as u32) << 5),
+                        0xd61f_0020u32, // br x1
+                    ],
+                );
+                stamp_now().max(tier1.stamp).max(1)
             };
             unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).direct_links) }.fetch_add(1, SeqCst);
             let (blocked, waits) = is_blocked(far_stamp);
@@ -6017,21 +6114,48 @@ fn try_forward_tier0(
                     control().tier0_stats.promotes_forwarded_relink += 1;
                     let tier0 = block_by_id(tier0_id);
                     forward_tier0_guard(tier0, tier1);
-                    backpatch_tier0_callers(tier0, tier1);
+                    backpatch_tier0_callers(tier0, tier1, true);
                 }
                 return ForwardOutcome::Done;
             }
             if waits == 0 || waits == u64::MAX || !nudge_behind(waits) {
                 return ForwardOutcome::Deferred(far_stamp);
             }
-            // Peer stayed behind after being kicked: fall through to Case 1c (`b body`).
+            // Peer stayed behind after being kicked: fall through to Case 1c (`relink_stub -> DISPATCH_MISS`).
         }
     }
-    // Case 1c: cross-page Tier-1, generation/spec mismatch, or stuck R2 retries -> skip counter prologue directly.
+    // Case 1c: cross-page Tier-1, generation/spec mismatch, or stuck R2 retries ->
+    // redirect `relink_stub` (`far_stub`) to `DISPATCH_MISS` (trapping at most once per stale vCPU to resolve L2/DL1).
+    if tier0_relink_stub != 0 {
+        let far_off = u64::from(tier0_code) + u64::from(tier0_relink_stub);
+        let miss_off = area::head_at(far_off + 12, area::DISPATCH_MISS as u64);
+        if let (Some(b_far), Some(b_miss)) = (
+            crate::cache_s1::branch_in_reach(tier0_nop, far_off),
+            crate::cache_s1::branch_in_reach(far_off + 12, miss_off),
+        ) {
+            if !owns_far && !claim_far() {
+                return ForwardOutcome::Done;
+            }
+            write_far_stub(
+                far_off,
+                crate::cache_s1::tier0_miss_stub_words(tier0_rip, is_pic, b_miss),
+            );
+            if patch_entry(b_far) {
+                let stats = &mut control().tier0_stats;
+                stats.promotes_forwarded_relink += 1;
+                stats.promotes_forwarded_miss += 1;
+                let tier0 = block_by_id(tier0_id);
+                backpatch_tier0_callers(tier0, tier1, false);
+            }
+            return ForwardOutcome::Done;
+        }
+    }
     if let Some(b) = b_body
         && ((word(tier0_nop) == NOP && patch(tier0_nop, NOP, b)) || word(tier0_nop) == b)
     {
         control().tier0_stats.promotes_forwarded_relink += 1;
+        let tier0 = block_by_id(tier0_id);
+        backpatch_tier0_callers(tier0, tier1, false);
     }
     ForwardOutcome::Done
 }

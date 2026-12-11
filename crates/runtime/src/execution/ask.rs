@@ -578,6 +578,19 @@ fn placed_inner(s: &mut State, c: &Completion) -> Result<(), (usize, bool)> {
             cache::clear_promoting_id(origin_id);
             cache::forward_tier0(c.tier0_id, existing_t1, s.generation);
         }
+        let existing_blk = cache::block_by_id(existing_t1);
+        if same_ctx_slot
+            && existing_blk.flags & (cache::SYSTEM | cache::STEP | cache::DEAD | cache::TAIL_FLAG) == 0
+            && existing_blk.code_size != 0
+            && (existing_blk.source_gpa[1] == u64::MAX || crosses)
+            && admit(s, existing_t1, c.rip, s.generation, false) == cache::Admit::Yes
+            && !at_breakpoint(&s.cpu, c.rip)
+            && (existing_blk.flags & cache::TRANSLATION == 0
+                || cache::shared_at(existing_blk, c.rip, walk).is_ok())
+        {
+            cache::select_l1(c.context);
+            cache::fill_l1(c.rip, existing_t1, walk);
+        }
         return Err((count::DROP_L2, false));
     }
 

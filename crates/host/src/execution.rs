@@ -1806,6 +1806,7 @@ struct K1Tier0 {
     promotes_upgraded: u64,
     promotes_forwarded_direct: u64,
     promotes_forwarded_relink: u64,
+    promotes_forwarded_miss: u64,
     promotes_sync_rejected: u64,
     promotes_stale_seq: u64,
     promotes_ring_lost: u64,
@@ -1836,6 +1837,7 @@ impl K1Tier0 {
             | self.promotes_upgraded
             | self.promotes_forwarded_direct
             | self.promotes_forwarded_relink
+            | self.promotes_forwarded_miss
             | self.promotes_sync_rejected
             | self.promotes_stale_seq
             | self.promotes_ring_lost
@@ -1893,6 +1895,7 @@ impl K1Tier0 {
             promotes_upgraded: s.promotes_upgraded,
             promotes_forwarded_direct: s.promotes_forwarded_direct,
             promotes_forwarded_relink: s.promotes_forwarded_relink,
+            promotes_forwarded_miss: s.promotes_forwarded_miss,
             promotes_sync_rejected: s.promotes_sync_rejected,
             promotes_stale_seq: s.promotes_stale_seq,
             promotes_ring_lost: 0,
@@ -15725,5 +15728,214 @@ mod tests {
         unsafe { mark_superseded(blk_cell.get()) };
         assert!(!tier0_prologue_patchable(blk, true));
         assert!(tier0_prologue_patchable(blk, false));
+    }
+
+    #[test]
+    fn tier0_case1c_relink_stub_dispatch_miss_and_rings_1024() {
+        use super::runtime_cache_s1::{
+            branch_in_reach, patch_tier0_entry_slot, tier0_miss_stub_words,
+        };
+        use natemu_abi::{execution::NOP, pic, tier0_rings};
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+
+        assert_eq!(tier0_rings::REQUESTS, 256);
+        assert_eq!(tier0_rings::COMPLETIONS, 1024);
+
+        let far_off = cache::REGION_HEAD + 0x100;
+        let miss_off = cache::store::head_at(far_off + 12, cache::DISPATCH_MISS as u64);
+        let b_miss = branch_in_reach(far_off + 12, miss_off).expect("DISPATCH_MISS in region reach");
+
+        // Lower-half absolute RIP reconstruction matches `guard_words` words 11..13 + `b DISPATCH_MISS`.
+        let lo_rip = 0x0000_7fff_1234_5678u64;
+        let lo_stub = tier0_miss_stub_words(lo_rip, false, b_miss);
+        let lo_guard = cache::guard_words(0x1000, 0x1040, lo_rip, 0x2000, 1, exec::GUEST_STATE_VA);
+        assert_eq!(lo_stub[..3], lo_guard[11..14]);
+        assert_eq!(lo_stub[3], b_miss);
+
+        // Upper-half absolute RIP reconstruction uses `movn x0` + `movk`s + `b DISPATCH_MISS`.
+        let hi_rip = 0xffff_8000_1234_5678u64;
+        let hi_stub = tier0_miss_stub_words(hi_rip, false, b_miss);
+        let hi_guard = cache::guard_words(0x1000, 0x1040, hi_rip, 0x2000, 1, exec::GUEST_STATE_VA);
+        assert_eq!(hi_stub[..3], hi_guard[11..14]);
+        assert_eq!(hi_stub[3], b_miss);
+
+        // PIC stub loads `frame::PAGE_BASE`, adds page offset, NOPs word 2, and jumps to `DISPATCH_MISS`.
+        let pic_rip = 0x0000_5555_0000_1abc_u64;
+        let pic_stub = tier0_miss_stub_words(pic_rip, true, b_miss);
+        assert_eq!(
+            pic_stub[0],
+            0xf940_0380 + ((exec::frame::PAGE_BASE / 8) << 10)
+        );
+        assert_eq!(pic_stub[0], pic::load_base(0));
+        assert_eq!(pic_stub[1], 0x9100_0000 | ((0xabc_u32) << 10));
+        assert_eq!(pic_stub[2], NOP);
+        assert_eq!(pic_stub[3], b_miss);
+
+        // Case-1c entry forwarding patches both `NOP -> b_far` and bypassed `b_body -> b_far`.
+        let tier0_nop = cache::REGION_HEAD + 0x44;
+        let b_body = branch_in_reach(tier0_nop, tier0_nop + 28).expect("body branch");
+        let b_far = branch_in_reach(tier0_nop, far_off).expect("far stub branch");
+        for init in [NOP, b_body] {
+            let slot = AtomicU32::new(init);
+            assert!(patch_tier0_entry_slot(
+                Some(b_body),
+                b_far,
+                || slot.load(SeqCst),
+                |e, n| slot.compare_exchange(e, n, SeqCst, SeqCst).is_ok(),
+            ));
+            assert_eq!(slot.load(SeqCst), b_far);
+        }
+    }
+
+    #[test]
+    fn tier0_backpatch_callers_patch_overflow_and_check_links_split() {
+        use super::runtime_cache_s1::{
+            Tier0BackpatchAction, branch_in_reach, decide_tier0_backpatch, tier0_prefer_checked,
+        };
+        use natemu_abi::pic;
+
+        // `decide_tier0_backpatch`: Case A direct vs Case 1b Local far vs Case B `Form::Checked`.
+        let b_tier1 = 0x1400_0100u32;
+        assert_eq!(
+            decide_tier0_backpatch(true, false, false, Some(b_tier1)),
+            Tier0BackpatchAction::Direct(b_tier1)
+        );
+        assert_eq!(
+            decide_tier0_backpatch(true, false, false, None),
+            Tier0BackpatchAction::KeepDirectFar
+        );
+        assert_eq!(
+            decide_tier0_backpatch(true, true, true, Some(b_tier1)),
+            Tier0BackpatchAction::Direct(b_tier1)
+        );
+        assert_eq!(
+            decide_tier0_backpatch(true, true, true, None),
+            Tier0BackpatchAction::MakeChecked
+        );
+        assert_eq!(
+            decide_tier0_backpatch(true, true, false, Some(b_tier1)),
+            Tier0BackpatchAction::MakeChecked
+        );
+        assert_eq!(
+            decide_tier0_backpatch(false, false, true, Some(b_tier1)),
+            Tier0BackpatchAction::MakeChecked
+        );
+        assert_eq!(
+            decide_tier0_backpatch(false, true, true, Some(b_tier1)),
+            Tier0BackpatchAction::MakeChecked
+        );
+
+        // `tier0_prefer_checked`: prevents `tier0.patch[0..4]` overflow and bypasses promoting Tier-0 targets.
+        let mut fex_blk = test_block(0x10_0000, 0x1000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
+        fex_blk.patch = [10, 20, 30, 40];
+        assert!(!tier0_prefer_checked(&fex_blk));
+
+        let mut t0_blk = fex_blk;
+        t0_blk.flags = cache::TIER0;
+        t0_blk.patch = [10, 20, 30, 0];
+        assert!(!tier0_prefer_checked(&t0_blk));
+
+        t0_blk.state = cache::BLOCK_READY | cache::BLOCK_PROMOTING;
+        assert!(tier0_prefer_checked(&t0_blk));
+
+        t0_blk.state = cache::BLOCK_READY;
+        t0_blk.patch[3] = 40;
+        assert!(tier0_prefer_checked(&t0_blk));
+
+        // Verify split caller conversion (`at_b -> admitted_at(p)` + `at_s -> b slot_at(1)`) passes `check_links`.
+        let store = cache::store::Layout::new(1, 2 << 20);
+        let ram = 2 << 20;
+        let store_off = exec::BACKING_BYTES;
+        let mem = Memory::with_size(store_off + store.backing_bytes() as usize + ram).unwrap();
+        let gram = unsafe { GuestRam::new(0, ram as u64, mem.0 as u64 + store_off as u64 + store.backing_bytes() as u64) };
+        let area = Area {
+            memory: &mem,
+            vcpu: 0,
+            vcpus: 1,
+            epoch: 0,
+            base: 0,
+            ram: gram,
+            store,
+            store_offset: store_off,
+            debug: crate::debug::Settings::defaults(),
+        };
+        let hdr_off = store_off + store.lookup_at() as usize;
+        let mut hdr: cache::store::Header = unsafe { std::mem::zeroed() };
+        (hdr.regions, hdr.guest_pages, hdr.epoch, hdr.code_limit, hdr.record_limit) =
+            (1, store.guest_pages, 1, store.code_bytes(), store.records_bytes());
+        hdr.slot_contexts = [cache::NO_CONTEXT; cache::DISPATCH_SLOTS];
+        hdr.slot_contexts[1] = 3;
+        mem.write_record(hdr_off, hdr);
+        let mut ctl: cache::Control = unsafe { std::mem::zeroed() };
+        ctl.store_regions = 1;
+        ctl.slot_contexts = [cache::NO_CONTEXT; cache::DISPATCH_SLOTS];
+        area.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, ctl);
+        for i in 0..exec::probe::THUNKS as u32 {
+            let at = exec::probe::offset(i);
+            for (k, &w) in exec::probe::words(i).iter().enumerate() {
+                area.write_record(cache::code_at(at + 4 * k as u64), w);
+            }
+        }
+        // Build a split `source` with hot trampoline at `hot_body + 8` and cold RIP move + `svc` at `code + 8..24`.
+        let mut src = test_block(0x2000, 0x1000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
+        src.code = cache::REGION_HEAD as u32 + 0x100;
+        src.code_size = 28;
+        src.hot = cache::REGION_HEAD as u32 + 0x40;
+        src.hot_size = 8;
+        src.hot_body = cache::REGION_HEAD as u32 + 0x40;
+        src.links[0] = exec::LinkPoint { offset: 8, word: 0xd286_0000, target: 0x3000 };
+        src.patch[0] = src.hot_body + 8;
+        let rec_off = cache::FIRST_RECORD_OFFSET;
+        mem.write_record(store_off + store.records_at() as usize + rec_off as usize, src);
+        let ct = store_off + store.records_at() as usize + store.chunks_offset() as usize;
+        mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, epoch), 1u64);
+        mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, owner), 0u32);
+        mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, count), 1u32);
+        mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, records), (rec_off >> 4) as u32);
+        let write_store_word = |off: u64, w: u32| {
+            mem.write_record(store_off + cache::store::backing(off) as usize, w);
+        };
+        // Cold words: nop header (+0), nop (+4), movz x0, #0x3000 (+8), movk (+12), movk (+16), svc #LINK (+20), nop (+24).
+        let code = u64::from(src.code);
+        write_store_word(code, exec::NOP);
+        write_store_word(code + 4, exec::NOP);
+        write_store_word(code + 8, 0xd286_0000u32);
+        write_store_word(code + 12, 0xf2a0_0000u32);
+        write_store_word(code + 16, 0xf2c0_0000u32);
+        write_store_word(code + 20, pic::SVC_LINK);
+        write_store_word(code + 24, exec::NOP);
+        // Hot words: body (+4), trampoline at `src.link_at(8)` (`hot_body + 8`) initially restored to `admitted_at(p)`.
+        let at_b = src.link_at(8);
+        write_store_word(u64::from(src.hot_body) + 4, exec::NOP);
+        write_store_word(at_b, src.admitted_at(&src.links[0]));
+        let at_s = code + pic::svc_slot(|o| read_cache_word(area, code + o), &src.links[0]);
+        assert_eq!(at_s, code + 20);
+        let slot_off = cache::store::head_at(at_s, (cache::DISPATCH + cache::DISPATCH_SLOT_BYTES) as u64);
+        let b_slot = branch_in_reach(at_s, slot_off).expect("slot in reach");
+        write_store_word(at_s, b_slot);
+        assert_eq!(check_links(area), Ok((1, 1)));
+    }
+
+    #[test]
+    fn forward_tier0_guard_never_arms_check_stub_when_gens_live() {
+        use super::runtime_cache_s1::guard_forward_successor;
+
+        // Superseded live-gen Tier-0 stub still has `GUARD_MISS` untouched when out of reach (`check_stub` is only
+        // safe after generation invalidation drains every vCPU's `DL1`).
+        let mut t0 = test_block(0x40_1000, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY | cache::BLOCK_SUPERSEDED);
+        t0.flags = cache::TIER0 | cache::GUARDED;
+        t0.code = (cache::REGION_HEAD as u32) + t0.guard_lead();
+        let stub_off = u64::from(t0.code) - u64::from(t0.guard_lead());
+
+        let mut t1 = test_block(0x40_1000, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
+        t1.flags = cache::GUARDED;
+        t1.code = (cache::REGION_BYTES as u32) + (cache::REGION_HEAD as u32) + t1.guard_lead();
+
+        assert!(guard_forward_successor(&t0, &t1, stub_off, t0.state, true, false));
+        let stub = t0.guard_stub(exec::GUEST_STATE_VA);
+        let miss_word = stub[14];
+        let want_miss_off = cache::store::head_at(stub_off + 56, cache::GUARD_MISS as u64);
+        let got_miss_off = (stub_off + 56).wrapping_add((((miss_word << 6) as i32 >> 6) as i64 * 4) as u64);
+        assert_eq!(got_miss_off, want_miss_off);
     }
 }

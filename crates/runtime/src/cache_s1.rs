@@ -429,6 +429,83 @@ pub const fn decode_tier0_incoming(packed: u32) -> Option<(u64, bool)> {
     Some((((packed >> 1) as u64) << 2, (packed & 1) != 0))
 }
 
+/// Returns whether a direct link (`Form::Local`/`Form::Guarded`/`Form::GuardedPic`) into `code`
+/// should downgrade to `Form::Checked` because `code` is a Tier-0 block currently promoting
+/// (`BLOCK_PROMOTING`) or all 4 of its incoming backpatch slots (`Block::patch`) are occupied.
+#[allow(dead_code)]
+#[inline(always)]
+pub fn tier0_prefer_checked(code: &Block) -> bool {
+    if code.flags & TIER0 == 0 {
+        return false;
+    }
+    if state_acquire(code) & BLOCK_PROMOTING != 0 {
+        return true;
+    }
+    code.patch.iter().all(|slot| {
+        // SAFETY: `slot` is an aligned `u32` field inside `code`, written atomically via `AtomicU32`.
+        unsafe { AtomicU32::from_ptr((&raw const *slot).cast_mut()) }.load(Ordering::Acquire) != 0
+    })
+}
+
+/// Builds the 4-word Case-1c `relink_stub` (`far_stub`) payload that reconstructs `x0 = rip` and
+/// branches to `DISPATCH_MISS` (`b_miss` at `far_off + 12`).
+#[allow(dead_code)]
+#[inline(always)]
+pub const fn tier0_miss_stub_words(rip: u64, is_pic: bool, b_miss: u32) -> [u32; 4] {
+    if is_pic {
+        [
+            natemu_abi::pic::load_base(0),
+            0x9100_0000 | ((rip as u32 & 0xfff) << 10),
+            natemu_abi::execution::NOP,
+            b_miss,
+        ]
+    } else {
+        let mov0 = if rip >> 48 != 0 {
+            0x9280_0000 | ((!rip as u32 & 0xffff) << 5)
+        } else {
+            0xd280_0000 | ((rip as u32 & 0xffff) << 5)
+        };
+        [
+            mov0,
+            0xf2a0_0000 | (((rip >> 16) as u32 & 0xffff) << 5),
+            0xf2c0_0000 | (((rip >> 32) as u32 & 0xffff) << 5),
+            b_miss,
+        ]
+    }
+}
+
+/// Action taken by `backpatch_tier0_callers` for a recorded incoming Tier-0 branch site.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tier0BackpatchAction {
+    /// Direct patch from `expected_old_b` to `new_b`.
+    Direct(u32),
+    /// Far Case-1b `Form::Local`: stay pointed at `tier0_entry -> far_stub -> tier1`.
+    KeepDirectFar,
+    /// Convert the incoming exit to `Form::Checked` (`b slot_at(k)`).
+    MakeChecked,
+}
+
+/// Chooses the `backpatch_tier0_callers` action for an incoming branch site.
+#[allow(dead_code)]
+#[inline(always)]
+pub const fn decide_tier0_backpatch(
+    direct_forwarded: bool,
+    is_guarded: bool,
+    tier1_guard_ok: bool,
+    new_b: Option<u32>,
+) -> Tier0BackpatchAction {
+    if direct_forwarded && (!is_guarded || tier1_guard_ok) {
+        match new_b {
+            Some(b) => Tier0BackpatchAction::Direct(b),
+            None if !is_guarded => Tier0BackpatchAction::KeepDirectFar,
+            None => Tier0BackpatchAction::MakeChecked,
+        }
+    } else {
+        Tier0BackpatchAction::MakeChecked
+    }
+}
+
 /// U6 / Tier-0 guard forwarding successor predicate: `dead` may forward its guard stub to `live`
 /// when `dead` is ready and retired by generation (`!dead_gens_live`) or Tier-0 supersession
 /// (`BLOCK_SUPERSEDED`), and `live` is a non-dead, non-superseded matching guarded block.

@@ -8,7 +8,7 @@
 /// Request ring entries per vCPU (`Request` is 72 bytes).
 pub const REQUESTS: usize = 256;
 /// Completion ring entries per vCPU (`Completion` is 72 bytes).
-pub const COMPLETIONS: usize = 256;
+pub const COMPLETIONS: usize = 1024;
 
 /// Completion kinds.
 pub const POOLED: u32 = 0;
