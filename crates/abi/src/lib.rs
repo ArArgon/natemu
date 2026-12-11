@@ -44,6 +44,7 @@ pub mod sample;
 pub mod shadow;
 pub mod shared;
 pub mod strings;
+pub mod tier0;
 pub mod tiny;
 pub mod writers;
 pub mod x87;
