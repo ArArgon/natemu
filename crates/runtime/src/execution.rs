@@ -267,6 +267,9 @@ pub unsafe fn start() -> ! {
 
 /// Enters the block for `s.cpu.rip`, or steps its first instruction when a write killed it as it was placed.
 unsafe fn dispatch(s: &mut State) -> ! {
+    // Retry any deferred links (or forwards) on each served stop so a loop without misses or linker traps
+    // still drains queued patches when a peer's kick or interrupt brings the vCPU back through dispatch.
+    s.links += cache::drain_links(s.generation);
     loop {
         match unsafe { find(s) } {
             Some((block, _)) => {
