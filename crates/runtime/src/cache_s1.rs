@@ -6,9 +6,10 @@
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use natemu_abi::{
     execution::cache::{
-        BLOCK_DEAD, BLOCK_NO_PROMOTE, BLOCK_READY, BLOCK_SUPERSEDED, BLOCK_UNREADY,
-        BLOCK_UNSHAREABLE, BLOCK_UNUSED_FLAGS, Block, DEAD, INSTANCE, INTERPRETED, RELOCATABLE,
-        STEP, SYSTEM, TAIL_FLAG, TIER0, TRANSLATION, WALK_GLOBAL, shares, store::GEN_ROLLED,
+        BLOCK_DEAD, BLOCK_NO_PROMOTE, BLOCK_PROMOTING, BLOCK_READY, BLOCK_SUPERSEDED,
+        BLOCK_UNREADY, BLOCK_UNSHAREABLE, BLOCK_UNUSED_FLAGS, Block, DEAD, INSTANCE, INTERPRETED,
+        RELOCATABLE, STEP, SYSTEM, TAIL_FLAG, TIER0, TRANSLATION, WALK_GLOBAL, shares,
+        store::GEN_ROLLED,
     },
     fkeys, pic,
     shared::{Probe, Published, Table},
@@ -379,6 +380,27 @@ pub unsafe fn mark_no_promote(b_ptr: *mut Block) {
     // SAFETY: caller ensures `b_ptr` points to a valid aligned `Block`.
     unsafe {
         AtomicU32::from_ptr(&raw mut (*b_ptr).state).fetch_or(BLOCK_NO_PROMOTE, Ordering::Release)
+    };
+}
+
+/// Atomically claims `BLOCK_PROMOTING` (`SeqCst`); returns `true` iff this caller transitioned `0 -> 1`.
+#[allow(dead_code)]
+#[inline(always)]
+pub unsafe fn claim_promoting(b_ptr: *mut Block) -> bool {
+    // SAFETY: caller ensures `b_ptr` points to a valid aligned `Block`.
+    unsafe { AtomicU32::from_ptr(&raw mut (*b_ptr).state) }
+        .fetch_or(BLOCK_PROMOTING, Ordering::SeqCst)
+        & BLOCK_PROMOTING
+        == 0
+}
+
+/// Clears `BLOCK_PROMOTING` (`Release`) so a Tier-0 block whose promotion dropped transiently may retry.
+#[allow(dead_code)]
+#[inline(always)]
+pub unsafe fn clear_promoting(b_ptr: *mut Block) {
+    // SAFETY: caller ensures `b_ptr` points to a valid aligned `Block`.
+    unsafe {
+        AtomicU32::from_ptr(&raw mut (*b_ptr).state).fetch_and(!BLOCK_PROMOTING, Ordering::Release)
     };
 }
 

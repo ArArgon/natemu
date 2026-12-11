@@ -26,7 +26,9 @@ pub use natemu_abi::execution::cache::{
     TRANSLATION, UNSHAREABLE, WALK_GLOBAL, WALK_LARGE, head_pc, is_dispatch_pc, store,
 };
 #[allow(unused_imports)]
-pub use natemu_abi::execution::cache::{BLOCK_NO_PROMOTE, BLOCK_SUPERSEDED, BLOCK_TIER0_FAR_CLAIMED};
+pub use natemu_abi::execution::cache::{
+    BLOCK_NO_PROMOTE, BLOCK_PROMOTING, BLOCK_SUPERSEDED, BLOCK_TIER0_FAR_CLAIMED,
+};
 use core::sync::atomic::Ordering::{Acquire, Release};
 use natemu_abi::execution::cache::{MAX_RELOCS, RELOCS_SHIFT};
 use natemu_abi::execution::{
@@ -320,6 +322,14 @@ pub fn mark_superseded(b: &Block) {
 pub fn mark_no_promote(b: &Block) {
     // SAFETY: `b` points to an allocated record inside the store's record arena.
     unsafe { crate::cache_s1::mark_no_promote((b as *const Block).cast_mut()) };
+}
+pub fn claim_promoting(b: &Block) -> bool {
+    // SAFETY: `b` points to an allocated record inside the store's record arena.
+    unsafe { crate::cache_s1::claim_promoting((b as *const Block).cast_mut()) }
+}
+pub fn clear_promoting(b: &Block) {
+    // SAFETY: `b` points to an allocated record inside the store's record arena.
+    unsafe { crate::cache_s1::clear_promoting((b as *const Block).cast_mut()) };
 }
 pub fn is_dead(b: &Block) -> bool {
     state_acquire(b) & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
@@ -5555,6 +5565,23 @@ pub fn queue_link(source_id: u32, target_id: u32, here: u64, to: u64, generation
 enum ForwardOutcome {
     Done,
     Deferred(u64),
+}
+/// Patches a Tier-0 block's `ENTRY_OFFSET` `NOP` to jump directly over its 6-word counter
+/// prologue (`b body_entry_at(0)`), used when promotion is permanently refused (`BLOCK_NO_PROMOTE`).
+pub fn bypass_tier0_prologue(b: &Block) {
+    const NOP: u32 = 0xd503_201f;
+    if b.flags & (TIER0 | TIER0_PROLOGUE | TAIL_FLAG | STEP | SYSTEM) != (TIER0 | TIER0_PROLOGUE)
+        || is_dead(b)
+    {
+        return;
+    }
+    let tier0_nop = u64::from(b.code) + u64::from(natemu_abi::execution::ENTRY_OFFSET);
+    if word(tier0_nop) != NOP {
+        return;
+    }
+    if let Some(b_body) = crate::cache_s1::branch_in_reach(tier0_nop, b.body_entry_at(0)) {
+        let _ = patch(tier0_nop, NOP, b_body);
+    }
 }
 /// R2-safe Tier-0 -> Tier-1 entry forwarding at `tier0.code + ENTRY_OFFSET` (the `NOP` jumped to by both `Form::Local`
 /// links and `tier0`'s `guard_stub`):

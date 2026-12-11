@@ -3518,7 +3518,7 @@ unsafe fn try_tier0(
     // SAFETY: `ram_page` covers 4096 bytes of guest RAM and `page_off + avail <= 4096`.
     let guest_bytes = unsafe { core::slice::from_raw_parts(ram_page.add(page_off), avail) };
     let c = cache::control();
-    let cfg = natemu_abi::tier0::EmitConfig::for_runtime(c.tier0_k, c.tier0_counts_page_off);
+    let cfg = natemu_abi::tier0::EmitConfig::for_runtime(c.tier0_k, c.tier0_counts_page_off, gpa0);
 
     let t_dec0 = cache::tier0_tick();
     let header_res = natemu_abi::tier0::decode_block_into(rip, guest_bytes, &cfg, &mut scratch.insns);
@@ -5279,7 +5279,9 @@ unsafe fn promote(frame_ptr: *mut NativeFrame, elr: u64, spsr: u64) -> ! {
     }
     cache::control().tier0_stats.promotes_triggered += 1;
     if !cache::is_dead(origin)
-        && cache::state_acquire(origin) & (cache::BLOCK_SUPERSEDED | cache::BLOCK_NO_PROMOTE) == 0
+        && cache::state_acquire(origin)
+            & (cache::BLOCK_SUPERSEDED | cache::BLOCK_NO_PROMOTE | cache::BLOCK_PROMOTING)
+            == 0
     {
         tier0_request_promote(&mut s, origin);
     }

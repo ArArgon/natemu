@@ -15096,16 +15096,20 @@ mod tests {
 
     #[test]
     fn tier0_forward_far_claim_and_state_bits() {
-        use super::runtime_cache_s1::{ExecuteStep, Mapped, execute_match, remap_check_in};
+        use super::runtime_cache_s1::{
+            ExecuteStep, Mapped, claim_promoting, clear_promoting, execute_match, mark_no_promote,
+            remap_check_in, state_acquire,
+        };
         use std::sync::atomic::AtomicU32;
 
-        // `BLOCK_TIER0_FAR_CLAIMED` must be disjoint from existing Block::state bits and claim cleanly via `fetch_or`.
-        let other_bits = cache::BLOCK_UNREADY
+        // `BLOCK_TIER0_FAR_CLAIMED` and `BLOCK_PROMOTING` must be disjoint from existing Block::state bits and claim cleanly.
+        let base_bits = cache::BLOCK_UNREADY
             | cache::BLOCK_READY
             | cache::BLOCK_DEAD
             | cache::BLOCK_SUPERSEDED
             | cache::BLOCK_NO_PROMOTE;
-        assert_eq!(cache::BLOCK_TIER0_FAR_CLAIMED & other_bits, 0);
+        assert_eq!(cache::BLOCK_TIER0_FAR_CLAIMED & base_bits, 0);
+        assert_eq!(cache::BLOCK_PROMOTING & (base_bits | cache::BLOCK_TIER0_FAR_CLAIMED), 0);
         assert_eq!(
             size_of::<[[u64; 4]; cache::FORWARD_QUEUE]>(),
             cache::FORWARD_QUEUE * 32
@@ -15119,7 +15123,24 @@ mod tests {
         assert_eq!(first & cache::BLOCK_TIER0_FAR_CLAIMED, 0);
         assert_ne!(second & cache::BLOCK_TIER0_FAR_CLAIMED, 0);
 
-        // Claiming far forwarding on a live block must preserve normal L2/remap lookups.
+        // `claim_promoting` claims exclusively while in flight, `clear_promoting` allows retry on transient drop, and
+        // `BLOCK_NO_PROMOTE` permanently latches refusal while keeping lookups matching.
+        assert!(unsafe { claim_promoting(&raw mut blk) });
+        assert!(!unsafe { claim_promoting(&raw mut blk) });
+        assert_ne!(state_acquire(&blk) & cache::BLOCK_PROMOTING, 0);
+        unsafe { clear_promoting(&raw mut blk) };
+        assert_eq!(state_acquire(&blk) & cache::BLOCK_PROMOTING, 0);
+        assert!(unsafe { claim_promoting(&raw mut blk) });
+        unsafe {
+            mark_no_promote(&raw mut blk);
+            clear_promoting(&raw mut blk);
+        }
+        assert_eq!(
+            state_acquire(&blk) & (cache::BLOCK_READY | cache::BLOCK_NO_PROMOTE | cache::BLOCK_PROMOTING),
+            cache::BLOCK_READY | cache::BLOCK_NO_PROMOTE
+        );
+
+        // Claiming far/promoting bits on a live block must preserve normal L2/remap lookups.
         assert!(matches!(
             execute_match(|_| &blk, 1, 0x40_1fc0, 0x2000, 3, &gens, &|| 0, &mut |_| Mapped::Yes(0)),
             ExecuteStep::Match(0)

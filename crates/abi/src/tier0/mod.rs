@@ -178,6 +178,7 @@ pub struct EmitConfig {
     pub prologue_words: usize,
     pub tier0_k: u32,
     pub counts_page_off: i32,
+    pub gpa0: u64,
     pub max_insns: usize,
     pub max_guest_bytes: usize,
     pub max_link_points: usize,
@@ -189,6 +190,7 @@ impl Default for EmitConfig {
             prologue_words: 0,
             tier0_k: 0,
             counts_page_off: 2,
+            gpa0: 0,
             max_insns: MAX_INSNS,
             max_guest_bytes: MAX_GUEST_BYTES,
             max_link_points: MAX_LINK_POINTS,
@@ -202,30 +204,34 @@ impl EmitConfig {
         prologue_words: 6,
         tier0_k: 0,
         counts_page_off: 2,
+        gpa0: 0,
         max_insns: MAX_INSNS,
         max_guest_bytes: MAX_GUEST_BYTES,
         max_link_points: MAX_LINK_POINTS,
     };
 
     /// Runtime Tier-0 emission config: `0` or `u32::MAX` (`K = ∞`) emits zero prologue words
-    /// (`body_offset = 8`); `1..=4095` (values `> 4095` clamped) emits the 6-word Candidate B
-    /// counter prologue (`body_offset = TIER0_BODY_OFFSET = 32`) targeting `counts_page_off`.
-    pub const fn for_runtime(tier0_k: u32, counts_page_off: i32) -> Self {
+    /// (`body_offset = 8`); `1..=4096` (rounded up to a power of two `<= 4096` at emit time;
+    /// values `> 4096` clamped) emits the 6-word Candidate B counter prologue
+    /// (`body_offset = TIER0_BODY_OFFSET = 32`) targeting `counts_page_off` and PA-keyed by `gpa0`.
+    pub const fn for_runtime(tier0_k: u32, counts_page_off: i32, gpa0: u64) -> Self {
         if tier0_k == 0 || tier0_k == u32::MAX {
             Self {
                 prologue_words: 0,
                 tier0_k: 0,
                 counts_page_off,
+                gpa0,
                 max_insns: MAX_INSNS,
                 max_guest_bytes: MAX_GUEST_BYTES,
                 max_link_points: MAX_LINK_POINTS,
             }
         } else {
-            let k = if tier0_k > 4095 { 4095 } else { tier0_k };
+            let k = if tier0_k > 4096 { 4096 } else { tier0_k };
             Self {
                 prologue_words: 6,
                 tier0_k: k,
                 counts_page_off,
+                gpa0,
                 max_insns: MAX_INSNS,
                 max_guest_bytes: MAX_GUEST_BYTES,
                 max_link_points: MAX_LINK_POINTS,

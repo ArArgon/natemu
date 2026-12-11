@@ -97,7 +97,10 @@ pub(crate) fn promote(s: &mut State, origin: &'static Block) {
     take_invalidations(s);
     if cache::is_dead(origin)
         || cache::state_acquire(origin)
-            & (cache::BLOCK_NO_PROMOTE | cache::BLOCK_SUPERSEDED | cache::BLOCK_DEAD)
+            & (cache::BLOCK_NO_PROMOTE
+                | cache::BLOCK_SUPERSEDED
+                | cache::BLOCK_DEAD
+                | cache::BLOCK_PROMOTING)
             != 0
         || origin.flags & cache::TIER0 == 0
     {
@@ -122,7 +125,10 @@ pub(crate) fn promote(s: &mut State, origin: &'static Block) {
     };
     if cache::is_dead(origin)
         || cache::state_acquire(origin)
-            & (cache::BLOCK_NO_PROMOTE | cache::BLOCK_SUPERSEDED | cache::BLOCK_DEAD)
+            & (cache::BLOCK_NO_PROMOTE
+                | cache::BLOCK_SUPERSEDED
+                | cache::BLOCK_DEAD
+                | cache::BLOCK_PROMOTING)
             != 0
         || gpa0 != origin.source_gpa[0]
     {
@@ -149,12 +155,19 @@ pub(crate) fn promote(s: &mut State, origin: &'static Block) {
     // Re-check origin currency after page-1 walk in case `fetch_walk` hit an A-bit kill or generation move.
     if cache::is_dead(origin)
         || cache::state_acquire(origin)
-            & (cache::BLOCK_NO_PROMOTE | cache::BLOCK_SUPERSEDED | cache::BLOCK_DEAD)
+            & (cache::BLOCK_NO_PROMOTE
+                | cache::BLOCK_SUPERSEDED
+                | cache::BLOCK_DEAD
+                | cache::BLOCK_PROMOTING)
             != 0
     {
         return;
     }
+    if !cache::claim_promoting(origin) {
+        return;
+    }
     let Some(seq) = post(s, rip, context, [gpa0, gpa1], tier0_id) else {
+        cache::clear_promoting(origin);
         return;
     };
     if cache::control().tier0_wait != 0 {
@@ -264,18 +277,13 @@ fn completed(s: &mut State, c: &Completion) {
             bump(count::POOLED);
             placed(s, c);
         }
-        rings::SYNC => {
-            bump(count::SYNC);
+        kind => {
+            bump(if kind == rings::SYNC { count::SYNC } else { count::FAILED });
             cache::control().tier0_stats.promotes_sync_rejected += 1;
             if let Some(origin) = origin_block(c, s.generation) {
                 cache::mark_no_promote(origin);
-            }
-        }
-        _ => {
-            bump(count::FAILED);
-            cache::control().tier0_stats.promotes_sync_rejected += 1;
-            if let Some(origin) = origin_block(c, s.generation) {
-                cache::mark_no_promote(origin);
+                cache::clear_promoting(origin);
+                cache::bypass_tier0_prologue(origin);
             }
         }
     }
@@ -301,10 +309,21 @@ impl cache::PlaceHost for CrossSlotHost<'_> {
 }
 
 fn placed(s: &mut State, c: &Completion) {
+    if let Err(k) = placed_inner(s, c) {
+        if k != count::DROP_L2
+            && let Some(origin) = origin_block(c, s.generation)
+        {
+            cache::clear_promoting(origin);
+        }
+        drop_reason(k);
+    }
+}
+
+fn placed_inner(s: &mut State, c: &Completion) -> Result<(), usize> {
     use natemu_abi::pool::{Layout, Pool, Refusal};
 
     if s.generation != c.generation {
-        return drop_reason(count::DROP_EPOCH);
+        return Err(count::DROP_EPOCH);
     }
     let (pool_mode, reuse_mode, pool_layout) = {
         let ctrl = cache::control();
@@ -312,7 +331,7 @@ fn placed(s: &mut State, c: &Completion) {
     };
     let [index_slots, ring_bytes, control_bytes] = pool_layout;
     if pool_mode == area::POOL_OFF || reuse_mode == cache::REUSE_OFF || index_slots == 0 {
-        return drop_reason(count::DROP_REFUSED);
+        return Err(count::DROP_REFUSED);
     }
     let pool = unsafe {
         Pool::new(
@@ -325,26 +344,26 @@ fn placed(s: &mut State, c: &Completion) {
         )
     };
     if !pool.enabled() {
-        return drop_reason(count::DROP_REFUSED);
+        return Err(count::DROP_REFUSED);
     }
     let pos = c.pool & ((1 << 48) - 1);
     let expected_guest_bytes = ((c.pool >> 48) & 0xffff) as u32;
     let staging = unsafe { core::slice::from_raw_parts_mut(STAGING_VA as *mut u8, STAGING_BYTES) };
     let e = match pool.fetch(pos, staging) {
         Ok(e) => e,
-        Err(Refusal::Overwritten) | Err(_) => return drop_reason(count::DROP_REFUSED),
+        Err(Refusal::Overwritten) | Err(_) => return Err(count::DROP_REFUSED),
     };
     if e.context != c.context
         || (e.rip ^ c.rip) & ((1 << 63) | 0xfff) != 0
         || e.guest_bytes == 0
         || e.guest_bytes != expected_guest_bytes
     {
-        return drop_reason(count::DROP_REFUSED);
+        return Err(count::DROP_REFUSED);
     }
     let page_off = (c.rip & 4095) as usize;
     let crosses = page_off + e.guest_bytes as usize > 4096;
     if (page_off + e.prefix.len() > 4096) != crosses || page_off + e.prefix.len() > 8192 {
-        return drop_reason(count::DROP_REFUSED);
+        return Err(count::DROP_REFUSED);
     }
     let code = e.code;
     let word = |at: u64| {
@@ -355,10 +374,10 @@ fn placed(s: &mut State, c: &Completion) {
         p.offset != 0
             && !natemu_abi::execution::link_point(word, code.len() as u32, p, cache::bits32(c.context))
     }) {
-        return drop_reason(count::DROP_REFUSED);
+        return Err(count::DROP_REFUSED);
     }
     if e.dispatch_exit != 0 && word(u64::from(e.dispatch_exit)) != DISPATCH_PLACEHOLDER {
-        return drop_reason(count::DROP_REFUSED);
+        return Err(count::DROP_REFUSED);
     }
     let reuse_fences = cache::control().reuse_fences;
     let fenced = |fence| natemu_abi::execution::reuse_fenced(c.rip, crosses, fence);
@@ -369,7 +388,7 @@ fn placed(s: &mut State, c: &Completion) {
                 .code_breakpoints()
                 .any(|a| a >= c.rip && a < c.rip + u64::from(e.guest_bytes)))
     {
-        return drop_reason(count::DROP_REFUSED);
+        return Err(count::DROP_REFUSED);
     }
 
     let same_ctx_slot = current_slot_epoch() == c.slot_epoch
@@ -378,21 +397,21 @@ fn placed(s: &mut State, c: &Completion) {
     let page0 = c.rip & !4095;
     let (gpa0, gpa1, walk) = if same_ctx_slot {
         let Some((g0, flags0)) = page_peek_for_install(s, page0) else {
-            return drop_reason(count::DROP_FRAMES);
+            return Err(count::DROP_FRAMES);
         };
         if g0 != c.frames[0] || !mmio::ram(g0) || guest_ram().range(g0, 4096).is_none() {
-            return drop_reason(count::DROP_FRAMES);
+            return Err(count::DROP_FRAMES);
         }
         let (g1, flags1) = if crosses {
             if c.frames[1] == u64::MAX {
-                return drop_reason(count::DROP_FRAMES);
+                return Err(count::DROP_FRAMES);
             }
             let next = page0.wrapping_add(4096);
             let Some((g1, f1)) = page_peek_for_install(s, next) else {
-                return drop_reason(count::DROP_FRAMES);
+                return Err(count::DROP_FRAMES);
             };
             if g1 != c.frames[1] || !mmio::ram(g1) || guest_ram().range(g1, 4096).is_none() {
-                return drop_reason(count::DROP_FRAMES);
+                return Err(count::DROP_FRAMES);
             }
             (g1, f1)
         } else {
@@ -400,22 +419,20 @@ fn placed(s: &mut State, c: &Completion) {
         };
         (g0, g1, leaves(s, [flags0, flags1]))
     } else if !crosses {
-        let drop_mismatch = || {
-            drop_reason(if current_slot_epoch() != c.slot_epoch {
-                count::DROP_SLOT
-            } else {
-                count::DROP_INPUTS
-            })
+        let mismatch_reason = if current_slot_epoch() != c.slot_epoch {
+            count::DROP_SLOT
+        } else {
+            count::DROP_INPUTS
         };
         let Some(origin) = origin_block(c, s.generation) else {
-            return drop_mismatch();
+            return Err(mismatch_reason);
         };
         if cache::is_dead(origin) || origin.source_gpa != [c.frames[0], u64::MAX] {
-            return drop_mismatch();
+            return Err(mismatch_reason);
         }
         let g0 = c.frames[0];
         if g0 == u64::MAX || !mmio::ram(g0) || guest_ram().range(g0, 4096).is_none() {
-            return drop_reason(count::DROP_FRAMES);
+            return Err(count::DROP_FRAMES);
         }
         let w = if !cache::user(c.context) && origin.flags & cache::GUARDED != 0 {
             cache::WALK_GLOBAL
@@ -424,7 +441,7 @@ fn placed(s: &mut State, c: &Completion) {
         };
         (g0, u64::MAX, w)
     } else {
-        return drop_reason(if current_slot_epoch() != c.slot_epoch {
+        return Err(if current_slot_epoch() != c.slot_epoch {
             count::DROP_SLOT
         } else {
             count::DROP_INPUTS
@@ -441,7 +458,7 @@ fn placed(s: &mut State, c: &Completion) {
             }
             cache::forward_tier0(c.tier0_id, existing_t1, s.generation);
         }
-        return drop_reason(count::DROP_L2);
+        return Err(count::DROP_L2);
     }
 
     // R4/R7 admission: mark pages, sample PAGE_GENS, wait out split locks, verify volatile guest bytes, drain invalidations.
@@ -478,7 +495,7 @@ fn placed(s: &mut State, c: &Completion) {
         (s.source_gpa, s.fetch, s.fetch_fault) = saved_state;
         let ctrl = cache::control();
         (ctrl.fetched, ctrl.fetch_gen) = saved_ctrl;
-        return drop_reason(count::DROP_EPOCH);
+        return Err(count::DROP_EPOCH);
     }
     if !bytes_ok
         || !cache::marked(gpa0)
@@ -489,7 +506,7 @@ fn placed(s: &mut State, c: &Completion) {
         (s.source_gpa, s.fetch, s.fetch_fault) = saved_state;
         let ctrl = cache::control();
         (ctrl.fetched, ctrl.fetch_gen) = saved_ctrl;
-        return drop_reason(count::DROP_REFUSED);
+        return Err(count::DROP_REFUSED);
     }
     let placed = if same_ctx_slot {
         cache::copy_pooled(&e, c.rip, c.context, source_gpa, fetch_gen, walk, c.generation, s.generation, s)
@@ -518,12 +535,13 @@ fn placed(s: &mut State, c: &Completion) {
             bump(count::INSTALLED);
             cache::control().tier0_stats.promotes_installed += 1;
             // Ensure originating Tier-0 is marked `BLOCK_SUPERSEDED` even if `Published::Here` took an earlier dead
-            // L2 slot before probing `c.tier0_id`, and forward its entry NOP safely.
+            // L2 slot before probing `c.tier0_id`, clear `BLOCK_PROMOTING`, and forward its entry NOP safely.
             if let Some(origin) = origin_block(c, s.generation) {
                 if !cache::is_superseded(origin) {
                     cache::mark_superseded(origin);
                     cache::control().tier0_stats.promotes_upgraded += 1;
                 }
+                cache::clear_promoting(origin);
                 cache::forward_tier0(c.tier0_id, winner_id, s.generation);
             }
             if current_slot_epoch() == c.slot_epoch
@@ -536,9 +554,10 @@ fn placed(s: &mut State, c: &Completion) {
                 cache::select_l1(c.context);
                 cache::fill_l1(c.rip, winner_id, walk);
             }
+            Ok(())
         }
-        Ok(cache::PlaceOutcome::Stale | cache::PlaceOutcome::Flushed) => drop_reason(count::DROP_EPOCH),
-        Ok(cache::PlaceOutcome::Full | cache::PlaceOutcome::TooBig) => drop_reason(count::DROP_STORE),
-        Err(_) => drop_reason(count::DROP_REFUSED),
+        Ok(cache::PlaceOutcome::Stale | cache::PlaceOutcome::Flushed) => Err(count::DROP_EPOCH),
+        Ok(cache::PlaceOutcome::Full | cache::PlaceOutcome::TooBig) => Err(count::DROP_STORE),
+        Err(_) => Err(count::DROP_REFUSED),
     }
 }

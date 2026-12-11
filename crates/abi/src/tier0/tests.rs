@@ -1886,25 +1886,43 @@ mod arm64_exec {
     #[test]
     fn exec_counter_prologue_triggers_and_preserves_flags() {
         use crate::execution::cache;
-        // Verify EmitConfig::for_runtime layouts (0 / u32::MAX vs clamped 1..=4095).
-        assert_eq!(EmitConfig::for_runtime(0, 2).prologue_words, 0);
-        assert_eq!(EmitConfig::for_runtime(u32::MAX, -17).prologue_words, 0);
-        let clamped = EmitConfig::for_runtime(9999, -17);
-        assert_eq!((clamped.prologue_words, clamped.tier0_k, clamped.counts_page_off), (6, 4095, -17));
+        // Verify EmitConfig::for_runtime layouts (0 / u32::MAX vs clamped 1..=4096) and PA-keyed `tier0_count_index`.
+        assert_eq!(EmitConfig::for_runtime(0, 2, 0).prologue_words, 0);
+        assert_eq!(EmitConfig::for_runtime(u32::MAX, -17, 0).prologue_words, 0);
+        let clamped = EmitConfig::for_runtime(9999, -17, 0x1234_5000);
+        assert_eq!(
+            (clamped.prologue_words, clamped.tier0_k, clamped.counts_page_off, clamped.gpa0),
+            (6, 4096, -17, 0x1234_5000)
+        );
+        let idx_aslr_a = cache::tier0_count_index(0x10_4000, 0x7ff0_1234_5678);
+        let idx_aslr_b = cache::tier0_count_index(0x10_4000, 0xffff_8880_0000_0678);
+        assert_eq!(idx_aslr_a, idx_aslr_b, "ASLR VAs sharing (gpa0, page_off) must share counter slot");
+        assert!(idx_aslr_a < cache::TIER0_COUNTS_ENTRIES);
+        assert_ne!(idx_aslr_a, cache::tier0_count_index(0x10_4000, 0x7ff0_1234_5680));
+        assert_ne!(idx_aslr_a, cache::tier0_count_index(0x10_5000, 0x7ff0_1234_5678));
 
         let mut arena = ExecArena::new(64 * 1024);
-        // Choose RIPs spanning different counter pages across 0..16.
         let rip_pos = 0x4012_3400u64;
         let rip_neg = 0x7fff_89ab_cdefu64;
+        let gpa_pos = 0x10_4000u64;
+        let gpa_neg = 0x20_8000u64;
         let guest = [0x48, 0x01, 0xc8]; // add rax, rcx
 
-        let cfg_pos_1 = EmitConfig::for_runtime(1, 2);
-        let cfg_pos_5 = EmitConfig::for_runtime(5, 2);
-        let cfg_neg_5 = EmitConfig::for_runtime(5, -17);
-        let cfg_pos_512 = EmitConfig::for_runtime(512, 2);
+        let cfg_pos_1 = EmitConfig::for_runtime(1, 2, gpa_pos);
+        let cfg_pos_4 = EmitConfig::for_runtime(4, 2, gpa_pos);
+        let cfg_neg_4 = EmitConfig::for_runtime(4, -17, gpa_neg);
+        let cfg_pos_5_pow2 = EmitConfig::for_runtime(5, 2, gpa_pos + 0x1000);
+        let cfg_pos_512 = EmitConfig::for_runtime(512, 2, gpa_pos + 0x2000);
+
+        // Colliding slot blocks: same (gpa0, rip & 0xfff) under two different VAs share a TIER0_COUNTS slot.
+        let gpa_col = 0x30_0000u64;
+        let rip_col_a = 0x4000_0234u64;
+        let rip_col_b = 0xffff_8880_0055_0234u64;
+        assert_eq!(cache::tier0_count_index(gpa_col, rip_col_a), cache::tier0_count_index(gpa_col, rip_col_b));
+        let cfg_col = EmitConfig::for_runtime(4, 2, gpa_col);
 
         // Structural checks for both +2 and -17 counter prologues.
-        for (rip, cfg) in [(rip_pos, cfg_pos_512), (rip_neg, cfg_neg_5)] {
+        for (rip, cfg) in [(rip_pos, cfg_pos_512), (rip_neg, cfg_neg_4)] {
             let e = check_emitted_invariants(rip, &guest, &cfg);
             assert!(e.has_prologue);
             assert_eq!(e.body_offset, TIER0_BODY_OFFSET);
@@ -1913,9 +1931,12 @@ mod arm64_exec {
         }
 
         let b_pos_1 = arena.stage(rip_pos, &guest, &cfg_pos_1);
-        let b_pos_5 = arena.stage(rip_pos, &guest, &cfg_pos_5);
-        let b_neg_5 = arena.stage(rip_neg, &guest, &cfg_neg_5);
-        let b_pos_512 = arena.stage(rip_pos + 0x2_0000, &guest, &cfg_pos_512);
+        let b_pos_4 = arena.stage(rip_pos, &guest, &cfg_pos_4);
+        let b_neg_4 = arena.stage(rip_neg, &guest, &cfg_neg_4);
+        let b_pos_5_pow2 = arena.stage(rip_pos, &guest, &cfg_pos_5_pow2);
+        let b_pos_512 = arena.stage(rip_pos, &guest, &cfg_pos_512);
+        let b_col_a = arena.stage(rip_col_a, &guest, &cfg_col);
+        let b_col_b = arena.stage(rip_col_b, &guest, &cfg_col);
         arena.seal();
 
         // 40-page page-aligned backing: page 20 is fake x28; pages 22..38 (+2..+17) and 3..19 (-17..-2)
@@ -1926,10 +1947,13 @@ mod arm64_exec {
         let backing = unsafe { core::slice::from_raw_parts_mut(raw, 40 * 4096) };
         let frame_base = unsafe { raw.add(20 * 4096) } as u64;
 
-        let read_counter = |buf: &[u8], base_off: i32, rip: u64| -> u16 {
-            let idx = cache::tier0_count_index(rip);
+        let counter_off = |base_off: i32, gpa0: u64, rip: u64| -> usize {
+            let idx = cache::tier0_count_index(gpa0, rip);
             let page = (20 + base_off + (idx >> 11) as i32) as usize;
-            let off = page * 4096 + (idx & 0x7ff) * 2;
+            page * 4096 + (idx & 0x7ff) * 2
+        };
+        let read_counter = |buf: &[u8], base_off: i32, gpa0: u64, rip: u64| -> u16 {
+            let off = counter_off(base_off, gpa0, rip);
             u16::from_le_bytes([buf[off], buf[off + 1]])
         };
         let guard_bytes_zero = |buf: &[u8]| -> bool {
@@ -1937,65 +1961,117 @@ mod arm64_exec {
                 && buf[21 * 4096..22 * 4096].iter().all(|&b| b == 0)
         };
 
-        // 1. K = 1 with base_off = +2 triggers on run 1, latches 0x8001, and suppresses runs 2..=11.
+        // 1. K = 1 (`movz w1, #0`) with base_off = +2 triggers on every hit (`1, 2, 3`), without any `0x8000` latch.
         let mut fb = [0u8; 0x500];
         let flags_in = 2 | CF | PF | AF | SF | OF;
-        for run in 1..=11u16 {
+        for run in 1..=5u16 {
             let mut st = init_state_with_flags(flags_in, &mut fb);
             st.frame_ptr = frame_base;
             st.gpr[0] = 0x10;
             st.gpr[1] = 0x20;
             arena.run_from_entry(&b_pos_1, &mut st);
-            if run == 1 {
-                assert_eq!((st.exit_tag, st.exit_rip), (TAG_PROMOTE, rip_pos));
-                assert_eq!(st.gpr[0], 0x10, "promote_stub must run before body modifies RAX");
-                assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & ARITHMETIC, flags_in & ARITHMETIC);
-                assert_eq!(read_counter(backing, 2, rip_pos), 0x8001);
-            } else {
-                assert_eq!(st.exit_tag, 0);
-                assert_eq!(st.gpr[0], 0x30);
-                assert_eq!(read_counter(backing, 2, rip_pos), 0x8000 | run);
-            }
+            assert_eq!((st.exit_tag, st.exit_rip), (TAG_PROMOTE, rip_pos));
+            assert_eq!(st.gpr[0], 0x10, "promote_stub must run before body modifies RAX");
+            assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & ARITHMETIC, flags_in & ARITHMETIC);
+            assert_eq!(read_counter(backing, 2, gpa_pos, rip_pos), run);
         }
         assert!(guard_bytes_zero(backing));
 
-        // 2. K = 5 with base_off = +2 and -17: runs 1..4 execute body, run 5 triggers TAG_PROMOTE, runs 6..15 skip trigger.
+        // 2. Periodic K = 4 (`and_imm w1, w2, #3`) with base_off = +2 and -17 triggers cleanly on multiples of 4 (`4, 8, 12`).
         backing.fill(0);
-        for (blk, rip, base_off) in [(&b_pos_5, rip_pos, 2i32), (&b_neg_5, rip_neg, -17i32)] {
-            for run in 1..=15u16 {
+        for (blk, gpa0, rip, base_off) in [(&b_pos_4, gpa_pos, rip_pos, 2i32), (&b_neg_4, gpa_neg, rip_neg, -17i32)] {
+            for run in 1..=12u16 {
                 let mut st = init_state_with_flags(flags_in, &mut fb);
                 st.frame_ptr = frame_base;
                 st.gpr[0] = 7;
                 st.gpr[1] = 8;
                 arena.run_from_entry(blk, &mut st);
-                if run == 5 {
+                if run % 4 == 0 {
                     assert_eq!((st.exit_tag, st.exit_rip), (TAG_PROMOTE, rip));
                     assert_eq!(st.gpr[0], 7);
                     assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & ARITHMETIC, flags_in & ARITHMETIC);
-                    assert_eq!(read_counter(backing, base_off, rip), 0x8005);
                 } else {
                     assert_eq!(st.exit_tag, 0, "unexpected trigger on run {run} (base_off={base_off})");
                     assert_eq!(st.gpr[0], 15);
-                    let want = if run < 5 { run } else { 0x8000 | run };
-                    assert_eq!(read_counter(backing, base_off, rip), want);
                 }
+                assert_eq!(read_counter(backing, base_off, gpa0, rip), run);
             }
         }
         assert!(guard_bytes_zero(backing));
 
-        // 3. K = 512 exact trigger on invocation 512, latch suppresses 513..522.
-        let rip_512 = rip_pos + 0x2_0000;
-        for run in 1..=522u16 {
+        // 3. Non-power-of-two `tier0_k = 5` rounds up to periodic power of two `8` (`triggers at 8, 16`).
+        backing.fill(0);
+        for run in 1..=16u16 {
+            let mut st = init_state_with_flags(flags_in, &mut fb);
+            st.frame_ptr = frame_base;
+            st.gpr[0] = 1;
+            st.gpr[1] = 2;
+            arena.run_from_entry(&b_pos_5_pow2, &mut st);
+            if run % 8 == 0 {
+                assert_eq!((st.exit_tag, st.exit_rip), (TAG_PROMOTE, rip_pos));
+            } else {
+                assert_eq!((st.exit_tag, st.gpr[0]), (0, 3));
+            }
+        }
+
+        // 4. Colliding slot recovery: after `b_col_a` triggers at 4 and wraps past 0x7fff, `b_col_b` still triggers every 4 hits.
+        backing.fill(0);
+        for run in 1..=4u16 {
+            let mut st = init_state_with_flags(flags_in, &mut fb);
+            st.frame_ptr = frame_base;
+            st.gpr[0] = 3;
+            st.gpr[1] = 4;
+            arena.run_from_entry(&b_col_a, &mut st);
+            if run == 4 {
+                assert_eq!((st.exit_tag, st.exit_rip), (TAG_PROMOTE, rip_col_a));
+            } else {
+                assert_eq!((st.exit_tag, st.gpr[0]), (0, 7));
+            }
+        }
+        let mut triggers_b = Vec::new();
+        for hit in 1..=8u16 {
+            let mut st = init_state_with_flags(flags_in, &mut fb);
+            st.frame_ptr = frame_base;
+            st.gpr[0] = 5;
+            st.gpr[1] = 6;
+            arena.run_from_entry(&b_col_b, &mut st);
+            if st.exit_tag == TAG_PROMOTE {
+                assert_eq!(st.exit_rip, rip_col_b);
+                triggers_b.push(hit);
+            } else {
+                assert_eq!((st.exit_tag, st.gpr[0]), (0, 11));
+            }
+        }
+        assert_eq!(triggers_b, [4, 8], "colliding block must still trigger periodically every K=4 hits");
+        // Seed slot at 0x7ffe (crossing 0x8000) and verify triggering still fires at 0x8000 and 0x8004!
+        let col_off = counter_off(2, gpa_col, rip_col_b);
+        backing[col_off..col_off + 2].copy_from_slice(&0x7ffeu16.to_le_bytes());
+        let mut wrap_triggers = Vec::new();
+        for hit in 1..=7u16 {
+            let mut st = init_state_with_flags(flags_in, &mut fb);
+            st.frame_ptr = frame_base;
+            st.gpr[0] = 5;
+            st.gpr[1] = 6;
+            arena.run_from_entry(&b_col_b, &mut st);
+            if st.exit_tag == TAG_PROMOTE {
+                wrap_triggers.push(hit);
+            }
+        }
+        assert_eq!(wrap_triggers, [2, 6], "counter >= 0x8000 must not poison periodic triggering");
+
+        // 5. K = 512 exact periodic trigger on invocations 512 and 1024 without latching `0x8000`.
+        backing.fill(0);
+        for run in 1..=1030u16 {
             let mut st = init_state_with_flags(2 | CF | ZF, &mut fb);
             st.frame_ptr = frame_base;
             st.gpr[0] = 100;
             st.gpr[1] = 23;
             arena.run_from_entry(&b_pos_512, &mut st);
-            if run == 512 {
-                assert_eq!((st.exit_tag, st.exit_rip), (TAG_PROMOTE, rip_512));
+            if run % 512 == 0 {
+                assert_eq!((st.exit_tag, st.exit_rip), (TAG_PROMOTE, rip_pos));
                 assert_eq!(st.gpr[0], 100);
                 assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & ARITHMETIC, CF | ZF);
-                assert_eq!(read_counter(backing, 2, rip_512), 0x8200);
+                assert_eq!(read_counter(backing, 2, gpa_pos + 0x2000, rip_pos), run);
             } else {
                 assert_eq!(st.exit_tag, 0);
                 assert_eq!(st.gpr[0], 123);
@@ -2009,7 +2085,7 @@ mod arm64_exec {
     #[test]
     fn exec_far_stub_forwards_entry_to_tier1() {
         let mut arena = ExecArena::new(64 * 1024);
-        let cfg_t0 = EmitConfig::for_runtime(1, 2);
+        let cfg_t0 = EmitConfig::for_runtime(1, 2, 0x1000);
         let cfg_t1 = EmitConfig::EL1;
 
         // Tier-0 (`add rax, 0x77`) patched at ENTRY_OFFSET (`+4`) -> `far_stub` (`movz/movk x1 + br x1`) -> Tier-1 (`lea rbx, [rcx + 0x10]`).

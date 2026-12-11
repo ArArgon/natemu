@@ -274,22 +274,24 @@ impl<'a> Emitter<'a> {
         self.code.nop()?;
         let has_counter = cfg.tier0_k != 0 && cfg.tier0_k != u32::MAX;
         let mut promote_cbz_off = None;
-        let mut counter_page_delta = 0i32;
-        let mut counter_byte_off = 0u32;
         if has_counter {
             if cfg.prologue_words != 6 {
                 return Err(());
             }
-            let k = cfg.tier0_k.clamp(1, 4095) as u16;
-            let idx = crate::execution::cache::tier0_count_index(self.rip);
+            let k = cfg.tier0_k.clamp(1, 4096).next_power_of_two().min(4096);
+            let idx = crate::execution::cache::tier0_count_index(cfg.gpa0, self.rip);
             let page = (idx >> 11) as i32;
-            counter_byte_off = ((idx & 0x7ff) * 2) as u32;
-            counter_page_delta = cfg.counts_page_off + page;
+            let counter_byte_off = ((idx & 0x7ff) * 2) as u32;
+            let counter_page_delta = cfg.counts_page_off + page;
             Self::emit_page_delta(&mut self.code, 1, counter_page_delta)?;
             self.code.ldr_uimm(2, 2, 1, counter_byte_off)?;
             self.code.add_imm(false, 2, 2, 1, false)?;
             self.code.str_uimm(2, 2, 1, counter_byte_off)?;
-            self.code.sub_imm(false, 1, 2, k, false)?;
+            if k == 1 {
+                self.code.movz(false, 1, 0, 0)?;
+            } else {
+                self.code.and_imm(false, 1, 2, u64::from(k - 1))?;
+            }
             promote_cbz_off = Some(self.code.cbz(false, 1, 0)?);
         } else {
             for _ in 0..cfg.prologue_words {
@@ -335,13 +337,10 @@ impl<'a> Emitter<'a> {
         }
         let relink_branch_off = 0;
 
-        // Promote stub for Candidate B counter threshold: latch bit 15 (`0x8000`) and trap via `svc #PROMOTE`.
+        // Promote stub for Candidate B periodic power-of-two counter: pass guest `rip` in `x0` and trap via `svc #PROMOTE`.
         let (promote_stub_off, promote_stub_end) = if let Some(cbz_off) = promote_cbz_off {
             let start = self.code.offset();
             self.code.patch_branch(cbz_off, start)?;
-            self.code.orr_imm(false, 2, 2, 0x8000)?;
-            Self::emit_page_delta(&mut self.code, 1, counter_page_delta)?;
-            self.code.str_uimm(2, 2, 1, counter_byte_off)?;
             self.code.load_u64(0, self.rip)?;
             self.code.svc(svc::PROMOTE)?;
             let end = self.code.offset();

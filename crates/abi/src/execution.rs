@@ -1012,15 +1012,18 @@ pub mod cache {
     /// EL1 Tier-0 asynchronous promotion rings (`crate::tier0_rings`), page-aligned after `TIER0_COUNTS`.
     pub const TIER0_RINGS: usize = (TIER0_COUNTS + TIER0_COUNTS_BYTES).next_multiple_of(4096);
     pub const LOOKUP_BYTES: usize = (TIER0_RINGS + crate::tier0_rings::BYTES).next_multiple_of(BLOCK);
+    const _: () = assert!(TIER0_COUNTS_ENTRIES == 1 << 15);
     const _: () = assert!(TIER0_COUNTS_ENTRIES * 2 == TIER0_COUNTS_BYTES);
     /// Signed page offset from `guest_state_va` (`x28`) to page 0 of `TIER0_COUNTS` in the shared L3 leaf table.
     pub const fn tier0_counts_page_off(guest_state_va: u64) -> i32 {
         let leaf_idx = (guest_state_va >> 12) & 511;
         if leaf_idx <= 494 { 2 } else { -17 }
     }
-    /// Direct-mapped `TIER0_COUNTS` slot (`0..TIER0_COUNTS_ENTRIES`) for guest `rip`.
-    pub const fn tier0_count_index(rip: u64) -> usize {
-        ((rip ^ (rip >> 16)) & (TIER0_COUNTS_ENTRIES as u64 - 1)) as usize
+    /// Direct-mapped `TIER0_COUNTS` slot (`0..TIER0_COUNTS_ENTRIES`) keyed by `(gpa0 & !0xfff) | (rip & 0xfff)`.
+    pub const fn tier0_count_index(gpa0: u64, rip: u64) -> usize {
+        let key = (gpa0 & !0xfff) | (rip & 0xfff);
+        let h = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        ((h >> (64 - 15)) as usize) & (TIER0_COUNTS_ENTRIES - 1)
     }
     /// Frame-keyed plan 8.2: the code TLB, user-class fetch translations as an ITLB holds them, one 2 MiB block after the
     /// data tables, mapped EL0 read-only in the user space's level 2 beside the guest-state alias ([`ctlb_block`]): a guarded
@@ -3260,6 +3263,8 @@ pub mod cache {
     pub const BLOCK_NO_PROMOTE: u32 = 1 << 4;
     /// Claimed by a single winner to populate this Tier-0 block's 4-word `far_stub` (`Case 1b`).
     pub const BLOCK_TIER0_FAR_CLAIMED: u32 = 1 << 5;
+    /// EL1 Tier-0 block currently has an async promotion request in flight on a host worker.
+    pub const BLOCK_PROMOTING: u32 = 1 << 6;
     /// `Block::flags`: invalidated (a source page was written): out of L1 and L2, no link into or out of it, never run
     /// again; its space is reclaimed at the next flush.
     pub const DEAD: u32 = 1;
