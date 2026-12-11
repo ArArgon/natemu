@@ -160,7 +160,7 @@ pub fn emit_block_parts(
     cfg: &EmitConfig,
     code_buf: &mut [u8],
     sites_buf: &mut [Site],
-    links_buf: &mut [LinkPoint],
+    _links_buf: &mut [LinkPoint],
     relocs_buf: &mut [u32],
 ) -> Result<EmittedBlock, EmitStop> {
     let mut e = Emitter {
@@ -168,8 +168,6 @@ pub fn emit_block_parts(
         code: CodeBuf::new(code_buf),
         sites: sites_buf,
         sites_len: 0,
-        links: links_buf,
-        links_len: 0,
         relocs: relocs_buf,
         relocs_len: 0,
         relocs_min_off: 0,
@@ -180,6 +178,8 @@ pub fn emit_block_parts(
         exits_len: 0,
         cold_stubs: [const { MaybeUninit::uninit() }; MAX_COLD_STUBS],
         cold_len: 0,
+        dispatch_branches: [0; MAX_LINK_POINTS + 2],
+        dispatch_branches_len: 0,
         dispatch_exit: 0,
     };
 
@@ -195,8 +195,6 @@ struct Emitter<'a> {
     code: CodeBuf<'a>,
     sites: &'a mut [Site],
     sites_len: usize,
-    links: &'a mut [LinkPoint],
-    links_len: usize,
     relocs: &'a mut [u32],
     relocs_len: usize,
     relocs_min_off: u32,
@@ -207,6 +205,8 @@ struct Emitter<'a> {
     exits_len: usize,
     cold_stubs: [MaybeUninit<ColdStub>; MAX_COLD_STUBS],
     cold_len: usize,
+    dispatch_branches: [u32; MAX_LINK_POINTS + 2],
+    dispatch_branches_len: usize,
     dispatch_exit: u32,
 }
 
@@ -267,20 +267,19 @@ impl<'a> Emitter<'a> {
         Ok(at_off)
     }
 
-    fn emit_link_point(&mut self, target: u64) -> Result<(), ()> {
-        if self.links_len >= self.links.len() {
+    fn emit_dispatch_branch(&mut self) -> Result<(), ()> {
+        if self.dispatch_branches_len >= self.dispatch_branches.len() {
             return Err(());
         }
-        let lp_off = self.load_rip_reloc(0, target)?;
-        let word = self.code.word_at(lp_off)?;
-        self.code.svc(svc::LINK)?;
-        self.links[self.links_len] = LinkPoint {
-            offset: lp_off,
-            word,
-            target,
-        };
-        self.links_len += 1;
+        let br = self.code.b(0)?;
+        self.dispatch_branches[self.dispatch_branches_len] = br;
+        self.dispatch_branches_len += 1;
         Ok(())
+    }
+
+    fn emit_dispatch_exit(&mut self, target: u64) -> Result<(), ()> {
+        self.load_rip_reloc(0, target)?;
+        self.emit_dispatch_branch()
     }
 
     fn ensure_cf_inverted(&mut self, want: bool) -> Result<(), ()> {
@@ -359,7 +358,7 @@ impl<'a> Emitter<'a> {
         if !ended_by_insn {
             self.ensure_cf_inverted(true)?;
             let fall_target = self.rip.wrapping_add(u64::from(header.guest_bytes));
-            self.emit_link_point(fall_target)?;
+            self.emit_dispatch_exit(fall_target)?;
         }
 
         // Cold literal exit stubs for conditional branches.
@@ -371,16 +370,20 @@ impl<'a> Emitter<'a> {
             if ex.needs_cfinv {
                 self.code.cfinv()?;
             }
-            self.emit_link_point(ex.target)?;
+            self.emit_dispatch_exit(ex.target)?;
         }
 
-        // Reserve 4-word far-forwarding slot (`far_stub`: `movz/movk x1 + br x1`, patched on promotion when Tier-1
-        // lands beyond +-128 MiB `b` reach). Zero `DISPATCH_PLACEHOLDER` needed; `relink_branch_off` stays `0`.
-        let relink_stub_off = self.code.offset();
-        for _ in 0..4 {
-            self.code.nop()?;
+        // Direct `b DISPATCH` exit shared by all literal/computed exits (`place_tier0` patches `dispatch_exit` to
+        // `dispatcher_for(context)` in `CODE_VA`). When a block has a single exit, `dispatch_exit` IS that branch word.
+        if self.dispatch_branches_len == 1 {
+            self.dispatch_exit = self.dispatch_branches[0];
+        } else if self.dispatch_branches_len > 1 {
+            let disp = self.code.b(0)?;
+            self.dispatch_exit = disp;
+            for i in 0..self.dispatch_branches_len {
+                self.code.patch_branch(self.dispatch_branches[i], disp)?;
+            }
         }
-        let relink_branch_off = 0;
 
         // Promote stub for Candidate B periodic power-of-two counter: trap via 1-word `svc #PROMOTE`.
         let (promote_stub_off, promote_stub_end) = if let Some(cbz_off) = promote_cbz_off {
@@ -414,12 +417,10 @@ impl<'a> Emitter<'a> {
             promote_stub_off,
             promote_stub_end,
             sites_len: self.sites_len,
-            links_len: self.links_len,
+            links_len: 0,
             relocs_len: if self.relocatable { self.relocs_len } else { 0 },
             relocatable: self.relocatable,
             dispatch_exit: self.dispatch_exit,
-            relink_stub_off,
-            relink_branch_off,
             guest_bytes: header.guest_bytes,
             guest_insns: header.count as u32,
             end_reason: header.end_reason,
@@ -2337,7 +2338,7 @@ impl<'a> Emitter<'a> {
                 }
                 self.ensure_cf_inverted(true)?;
                 self.code.mov_reg(true, 0, SCR_T1)?;
-                self.dispatch_exit = self.code.b(0)?;
+                self.emit_dispatch_branch()?;
                 return Ok(true);
             }
 
@@ -2388,7 +2389,7 @@ impl<'a> Emitter<'a> {
                     )?;
                     self.code.mov_reg(true, gpr(4), SCR_ADDR)?;
                     self.ensure_cf_inverted(true)?;
-                    self.emit_link_point(target)?;
+                    self.emit_dispatch_exit(target)?;
                 } else {
                     self.mark_non_relocatable();
                     self.code.load_u64(SCR_T1, target)?;
@@ -2407,7 +2408,7 @@ impl<'a> Emitter<'a> {
                 let target = next_rip.wrapping_add(i.imm);
                 if canonical(target) {
                     self.ensure_cf_inverted(true)?;
-                    self.emit_link_point(target)?;
+                    self.emit_dispatch_exit(target)?;
                 } else {
                     self.mark_non_relocatable();
                     self.code.load_u64(SCR_T1, target)?;
@@ -3103,7 +3104,7 @@ impl<'a> Emitter<'a> {
                 }
                 self.ensure_cf_inverted(true)?;
                 self.code.mov_reg(true, 0, SCR_T1)?;
-                self.dispatch_exit = self.code.b(0)?;
+                self.emit_dispatch_branch()?;
                 Ok(true)
             }
             6 => {

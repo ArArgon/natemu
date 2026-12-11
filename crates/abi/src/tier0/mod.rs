@@ -258,8 +258,6 @@ pub struct EmittedBlock {
     pub relocs_len: usize,
     pub relocatable: bool,
     pub dispatch_exit: u32,
-    pub relink_stub_off: u32,
-    pub relink_branch_off: u32,
     pub guest_bytes: u32,
     pub guest_insns: u32,
     pub end_reason: u8,

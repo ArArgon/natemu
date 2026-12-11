@@ -6,9 +6,9 @@
 //! and written as atomics; an entry is published by the release store of its tail and read after the acquire load of it.
 
 /// Request ring entries per vCPU (`Request` is 72 bytes).
-pub const REQUESTS: usize = 512;
+pub const REQUESTS: usize = 2048;
 /// Completion ring entries per vCPU (`Completion` is 72 bytes).
-pub const COMPLETIONS: usize = 2048;
+pub const COMPLETIONS: usize = 4096;
 
 /// Completion kinds.
 pub const POOLED: u32 = 0;
@@ -65,7 +65,8 @@ pub struct Request {
     pub seq: u32,
     /// Resident record ID of the Tier-0 block requesting promotion.
     pub tier0_id: u32,
-    pub _pad2: u32,
+    /// Private Tier-0 arena epoch at the ask (`Control::t0_epoch`).
+    pub t0_epoch: u32,
 }
 const _: () = assert!(core::mem::size_of::<Request>() == 72);
 
@@ -139,7 +140,8 @@ pub struct Completion {
     pub tier0_id: u32,
     pub seq: u32,
     pub kind: u32,
-    pub _pad: u32,
+    /// Private Tier-0 arena epoch copied from [`Request::t0_epoch`].
+    pub t0_epoch: u32,
 }
 const _: () = assert!(core::mem::size_of::<Completion>() == 72);
 

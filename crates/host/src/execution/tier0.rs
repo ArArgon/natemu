@@ -14,7 +14,7 @@ use std::mem::offset_of;
 use std::sync::Condvar;
 use std::thread::JoinHandle;
 
-const JOB_RING: usize = 4096;
+const JOB_RING: usize = 16384;
 const _: () = assert!(JOB_RING.is_power_of_two());
 
 struct JobSlot {
@@ -496,7 +496,7 @@ fn work(s: &Shared, compiler: &mut Compiler) {
                 tier0_id: r.tier0_id,
                 seq: r.seq,
                 kind,
-                _pad: 0,
+                t0_epoch: r.t0_epoch,
             },
         );
         if s.waiters.load(SeqCst) != 0 {
@@ -766,7 +766,7 @@ mod tests {
             tier0_id: id,
             seq: id,
             kind: id % 3,
-            _pad: 0,
+            t0_epoch: 1,
         };
 
         // 1) Ring-full `lost` saturation and clean recovery.

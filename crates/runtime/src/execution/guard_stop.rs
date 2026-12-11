@@ -142,12 +142,6 @@ pub(super) fn entry(s: &mut State, _f: &mut NativeFrame, code_id: Option<u32>) -
                 off
             }
             7 => body_off,
-            0x10..=0x13 => {
-                if owner_block.relink_stub == 0 {
-                    fail(s, 17, 1, word_spec);
-                }
-                code_base + u64::from(owner_block.relink_stub) + 4 * (word_spec - 0x10)
-            }
             0x20 => {
                 let Some((p_start, p_end)) = owner_block.promote_stub_offsets() else {
                     fail(s, 18, 0, word_spec);
@@ -159,16 +153,13 @@ pub(super) fn entry(s: &mut State, _f: &mut NativeFrame, code_id: Option<u32>) -
             }
             _ => fail(s, 19, word_spec, 0),
         };
-        let pc = cache::exec_code_va() + word_off;
-        let original = cache::word(word_off);
+        let pc = cache::block_code_va(owner_block) - code_base + word_off;
+        let original = cache::word_private(word_off);
         if word_spec == 8 && original & 0xfc00_0000 != 0x1400_0000 {
             fail(s, 20, 0x1400_0000, u64::from(original));
         }
-        if head_word(word_off) {
-            cache::rewrite_head(word_off, BRK_WORD);
-        } else {
-            cache::rewrite(word_off, BRK_WORD);
-        }
+        unsafe { ((cache::head_write_va() + word_off) as *mut u32).write_volatile(BRK_WORD) };
+        cache::synchronize_code(cache::head_write_va() + word_off, pc, 4);
         cache::control().guard_stop_break = [pc, u64::from(original), 0];
         return None;
     }

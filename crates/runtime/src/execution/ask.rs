@@ -84,19 +84,22 @@ fn page_peek_for_install(s: &mut State, va: u64) -> Option<(u64, u32)> {
     if let Some(ans) = page_record::answer_peek(s, va) {
         return Some(ans);
     }
+    if let Some((ans, _)) = page_record::answer_or_walk(s, va) {
+        return Some(ans);
+    }
     if cfg!(feature = "page-study") || cache::control().pages != area::PAGES_ON {
         return page_translation(s, va, natemu_abi::page_study::REVAL).ok();
     }
     None
 }
 
-/// Handles `svc::PROMOTE` for `tier0_id`: checks eligibility & L2 for an existing live Tier-1 block, otherwise posts
-/// an asynchronous promotion request and optionally waits (`debug.translation.tier0_wait`).
+/// Handles `svc::PROMOTE` for `tier0_id`: checks eligibility & shared L2 for an existing live Tier-1 block, otherwise
+/// posts an asynchronous promotion request and optionally waits (`debug.translation.tier0_wait`).
 pub(crate) fn promote(s: &mut State, tier0_id: u32, rip: u64) {
     bump(count::ASKS);
     take_invalidations(s);
     install(s);
-    if tier0_id == 0 || (u64::from(tier0_id) << 4) >= cache::active_record_limit() {
+    if !area::is_tier0_id(tier0_id) || !cache::valid_block_id(tier0_id) {
         return;
     }
     let origin_ptr = cache::block_ptr_by_id(tier0_id);
@@ -166,25 +169,7 @@ pub(crate) fn promote(s: &mut State, tier0_id: u32, rip: u64) {
     {
         return;
     }
-    if flags & cache::TRANSLATION != 0 {
-        if let (Some(t1_trans), _) = cache::template(rip, gpa0, context, |va| {
-            match page_resolve_for_promote(s, va) {
-                Some(gpa1) => cache::MappedPage::Ok(gpa1, 0),
-                None => cache::MappedPage::No,
-            }
-        }) && t1_trans.flags & (cache::TRANSLATION | cache::TIER0) == cache::TRANSLATION
-            && !cache::is_superseded(t1_trans)
-        {
-            let t1_id = cache::id_of(t1_trans);
-            bump(count::IN_L2);
-            if !cache::is_superseded_id(tier0_id) {
-                cache::mark_superseded_id(tier0_id);
-                cache::control().tier0_stats.promotes_upgraded += 1;
-            }
-            cache::forward_tier0(tier0_id, t1_id, s.generation);
-            return;
-        }
-    } else if let Some(tier1_id) =
+    if let Some(tier1_id) =
         cache::l2_holds_tier1(rip, context, gpa0, |va| page_record::answer_peek(s, va))
     {
         bump(count::IN_L2);
@@ -192,7 +177,14 @@ pub(crate) fn promote(s: &mut State, tier0_id: u32, rip: u64) {
             cache::mark_superseded_id(tier0_id);
             cache::control().tier0_stats.promotes_upgraded += 1;
         }
-        cache::forward_tier0(tier0_id, tier1_id, s.generation);
+        cache::bypass_tier0_prologue_id(tier0_id);
+        cache::invalidate_tier0_l2(rip, context, tier0_id);
+        cache::upgrade_tier0_callers(tier0_id, tier1_id);
+        let walk = page_record::answer_peek(s, page0).map_or(0, |(_, f)| leaves(s, [f, cache::WALK_GLOBAL]));
+        if admit(s, tier1_id, rip, s.generation, false) == cache::Admit::Yes && !at_breakpoint(&s.cpu, rip) {
+            cache::select_l1(context);
+            cache::fill_l1(rip, tier1_id, walk);
+        }
         return;
     }
     let next = page0.wrapping_add(4096);
@@ -258,6 +250,7 @@ fn post(s: &mut State, rip: u64, context: u64, frames: [u64; 2], tier0_id: u32) 
         slot_epoch: current_slot_epoch(),
         seq: tail as u32,
         tier0_id,
+        t0_epoch: cache::control().t0_epoch,
         ..Request::default()
     }
     .with_inputs(&s.cpu);
@@ -326,14 +319,15 @@ pub(crate) fn install(s: &mut State) {
 }
 
 fn origin_block_id(c: &Completion, current_generation: u64) -> Option<u32> {
-    if c.generation != current_generation || c.tier0_id == 0 {
-        return None;
-    }
-    if (u64::from(c.tier0_id) << 4) >= cache::active_record_limit() {
+    if c.generation != current_generation
+        || c.t0_epoch != cache::control().t0_epoch
+        || !area::is_tier0_id(c.tier0_id)
+        || !cache::valid_block_id(c.tier0_id)
+    {
         return None;
     }
     let p = cache::block_ptr_by_id(c.tier0_id);
-    // SAFETY: `c.tier0_id` is inside `active_record_limit()`; read immutable identifying fields via raw `*mut Block`.
+    // SAFETY: `c.tier0_id` was validated inside `TIER0_META_VA..t0_meta_used`.
     let (flags, rip, context) = unsafe { ((*p).flags, (*p).rip, (*p).context) };
     let same_rip = if flags & cache::TRANSLATION != 0 {
         ((rip ^ c.rip) & ((1 << 63) | 0xfff)) == 0
@@ -509,82 +503,30 @@ fn placed_inner(s: &mut State, c: &Completion) -> Result<(), (usize, bool)> {
             (u64::MAX, cache::WALK_GLOBAL)
         };
         (g0, g1, leaves(s, [flags0, flags1]))
-    } else if !crosses {
-        let mismatch_reason = if current_slot_epoch() != c.slot_epoch {
-            count::DROP_SLOT
-        } else {
-            count::DROP_INPUTS
-        };
-        let Some(origin_id) = origin_block_id(c, s.generation) else {
-            return Err((mismatch_reason, false));
-        };
-        // SAFETY: `origin_id` was validated inside `active_record_limit()` (no `&Block` held over writes).
-        let (origin_source_gpa, origin_flags) = unsafe {
-            let p = cache::block_ptr_by_id(origin_id);
-            ((*p).source_gpa, (*p).flags)
-        };
-        if cache::is_dead_id(origin_id) || origin_source_gpa != [c.frames[0], u64::MAX] {
-            return Err((mismatch_reason, false));
-        }
+    } else {
         let g0 = c.frames[0];
         if g0 == u64::MAX || !mmio::ram(g0) || guest_ram().range(g0, 4096).is_none() {
             return Err((count::DROP_FRAMES, false));
         }
-        let w = if !cache::user(c.context) && origin_flags & cache::GUARDED != 0 {
+        let g1 = if crosses {
+            let g1 = c.frames[1];
+            if g1 == u64::MAX || !mmio::ram(g1) || guest_ram().range(g1, 4096).is_none() {
+                return Err((count::DROP_FRAMES, false));
+            }
+            g1
+        } else {
+            u64::MAX
+        };
+        let w = if !crosses && !cache::user(c.context) && area::guard_global(c.rip) {
             cache::WALK_GLOBAL
         } else {
             0
         };
-        (g0, u64::MAX, w)
-    } else {
-        return Err((
-            if current_slot_epoch() != c.slot_epoch {
-                count::DROP_SLOT
-            } else {
-                count::DROP_INPUTS
-            },
-            false,
-        ));
+        (g0, g1, w)
     };
 
-    let origin_is_trans = origin_block_id(c, s.generation).is_some_and(|id| {
-        // SAFETY: `id` is inside `active_record_limit()`.
-        unsafe { (*cache::block_ptr_by_id(id)).flags & cache::TRANSLATION != 0 }
-    });
-    if origin_is_trans {
-        if let (Some(t1_trans), _) = cache::template(c.rip, gpa0, c.context, |va| {
-            if same_ctx_slot {
-                match page_record::answer_peek(s, va) {
-                    Some((g, f)) => cache::MappedPage::Ok(g, f),
-                    None => cache::MappedPage::No,
-                }
-            } else {
-                cache::MappedPage::Unknown
-            }
-        }) && t1_trans.flags & (cache::TRANSLATION | cache::TIER0) == cache::TRANSLATION
-            && !cache::is_superseded(t1_trans)
-        {
-            let t1_id = cache::id_of(t1_trans);
-            if let Some(origin_id) = origin_block_id(c, s.generation) {
-                if !cache::is_superseded_id(origin_id) {
-                    cache::mark_superseded_id(origin_id);
-                    cache::control().tier0_stats.promotes_upgraded += 1;
-                }
-                cache::clear_promoting_id(origin_id);
-                cache::forward_tier0(c.tier0_id, t1_id, s.generation);
-            }
-            if same_ctx_slot
-                && admit(s, t1_id, c.rip, s.generation, false) == cache::Admit::Yes
-                && !at_breakpoint(&s.cpu, c.rip)
-                && cache::shared_at(cache::block_by_id(t1_id), c.rip, walk).is_ok()
-            {
-                cache::select_l1(c.context);
-                cache::fill_l1(c.rip, t1_id, walk);
-            }
-            return Err((count::DROP_L2, false));
-        }
-    } else if let Some(existing_t1) = cache::l2_holds_tier1(c.rip, c.context, gpa0, |va| {
-        same_ctx_slot.then(|| page_record::answer_peek(s, va)).flatten()
+    if let Some(existing_t1) = cache::l2_holds_tier1(c.rip, c.context, gpa0, |va| {
+        same_ctx_slot.then(|| page_peek_for_install(s, va)).flatten()
     }) {
         if let Some(origin_id) = origin_block_id(c, s.generation) {
             if !cache::is_superseded_id(origin_id) {
@@ -592,7 +534,9 @@ fn placed_inner(s: &mut State, c: &Completion) -> Result<(), (usize, bool)> {
                 cache::control().tier0_stats.promotes_upgraded += 1;
             }
             cache::clear_promoting_id(origin_id);
-            cache::forward_tier0(c.tier0_id, existing_t1, s.generation);
+            cache::bypass_tier0_prologue_id(origin_id);
+            cache::invalidate_tier0_l2(c.rip, c.context, origin_id);
+            cache::upgrade_tier0_callers(origin_id, existing_t1);
         }
         let existing_blk = cache::block_by_id(existing_t1);
         if same_ctx_slot
@@ -607,7 +551,8 @@ fn placed_inner(s: &mut State, c: &Completion) -> Result<(), (usize, bool)> {
             cache::select_l1(c.context);
             cache::fill_l1(c.rip, existing_t1, walk);
         }
-        return Err((count::DROP_L2, false));
+        bump(count::DROP_L2);
+        return Ok(());
     }
 
     // R4/R7 admission: mark pages, sample PAGE_GENS, wait out split locks, verify volatile guest bytes, drain invalidations.
@@ -657,16 +602,7 @@ fn placed_inner(s: &mut State, c: &Completion) -> Result<(), (usize, bool)> {
         (ctrl.fetched, ctrl.fetch_gen) = saved_ctrl;
         return Err((count::DROP_REFUSED, false));
     }
-    let origin_guarded_user = origin_block_id(c, s.generation).is_some_and(|id| {
-        // SAFETY: `id` is inside `active_record_limit()`.
-        unsafe { (*cache::block_ptr_by_id(id)).flags & cache::GUARDED != 0 }
-    }) && cache::user(c.context)
-        && !crosses;
-    let place_walk = if origin_guarded_user {
-        walk & !cache::WALK_GLOBAL
-    } else {
-        walk
-    };
+    let place_walk = walk;
     let placed = if same_ctx_slot {
         cache::copy_pooled(
             &e,
@@ -703,53 +639,16 @@ fn placed_inner(s: &mut State, c: &Completion) -> Result<(), (usize, bool)> {
             let winner_id = cache::id_of(winner);
             bump(count::INSTALLED);
             cache::control().tier0_stats.promotes_installed += 1;
-            let mut enter_id = winner_id;
-            let origin_is_trans = origin_block_id(c, s.generation).is_some_and(|id| {
-                // SAFETY: `id` is inside `active_record_limit()`.
-                unsafe { (*cache::block_ptr_by_id(id)).flags & cache::TRANSLATION != 0 }
-            });
-            if origin_is_trans {
-                cache::control().fetch_gen = fetch_gen;
-                match cache::share(s, None, winner_id, walk & cache::WALK_GLOBAL != 0) {
-                    cache::ShareOutcome::Ready(t1_trans_id) => {
-                        if let Some(origin_id) = origin_block_id(c, s.generation) {
-                            if !cache::is_superseded_id(origin_id) {
-                                cache::mark_superseded_id(origin_id);
-                                cache::control().tier0_stats.promotes_upgraded += 1;
-                            }
-                            cache::clear_promoting_id(origin_id);
-                            cache::forward_tier0(c.tier0_id, t1_trans_id, s.generation);
-                        }
-                        enter_id = t1_trans_id;
-                    }
-                    cache::ShareOutcome::Ineligible => {
-                        if let Some(origin_id) = origin_block_id(c, s.generation) {
-                            cache::mark_no_promote_id(origin_id);
-                            cache::clear_promoting_id(origin_id);
-                            cache::bypass_tier0_prologue_id(origin_id);
-                        }
-                    }
-                    cache::ShareOutcome::Full
-                    | cache::ShareOutcome::TooBig
-                    | cache::ShareOutcome::Stale
-                    | cache::ShareOutcome::Flushed => {
-                        if let Some(origin_id) = origin_block_id(c, s.generation) {
-                            cache::restore_tier0_prologue_id(origin_id);
-                            cache::clear_promoting_id(origin_id);
-                        }
-                    }
-                }
-                let ctrl = cache::control();
-                (ctrl.fetched, ctrl.fetch_gen) = saved_ctrl;
-            } else if let Some(origin_id) = origin_block_id(c, s.generation) {
-                // Ensure originating Tier-0 is marked `BLOCK_SUPERSEDED` even if `Published::Here` took an earlier dead
-                // L2 slot before probing `c.tier0_id`, clear `BLOCK_PROMOTING`, and forward its entry NOP safely.
+            let enter_id = winner_id;
+            if let Some(origin_id) = origin_block_id(c, s.generation) {
                 if !cache::is_superseded_id(origin_id) {
                     cache::mark_superseded_id(origin_id);
                     cache::control().tier0_stats.promotes_upgraded += 1;
                 }
                 cache::clear_promoting_id(origin_id);
-                cache::forward_tier0(c.tier0_id, winner_id, s.generation);
+                cache::bypass_tier0_prologue_id(origin_id);
+                cache::invalidate_tier0_l2(c.rip, c.context, origin_id);
+                cache::upgrade_tier0_callers(origin_id, enter_id);
             }
             if current_slot_epoch() == c.slot_epoch
                 && s.generation == c.generation

@@ -270,8 +270,10 @@ pub unsafe fn start() -> ! {
 
 /// Enters the block for `s.cpu.rip`, or steps its first instruction when a write killed it as it was placed.
 unsafe fn dispatch(s: &mut State) -> ! {
-    // Retry any deferred links (or forwards) on each served stop so a loop without misses or linker traps
-    // still drains queued patches when a peer's kick or interrupt brings the vCPU back through dispatch.
+    take_invalidations(s);
+    ask::install(s);
+    // Retry any deferred links on each served stop so a loop without misses or linker traps still drains
+    // queued patches when a peer's kick or interrupt brings the vCPU back through dispatch.
     s.links += cache::drain_links(s.generation);
     loop {
         match unsafe { find(s) } {
@@ -307,7 +309,7 @@ fn lookup_with_walks(
         return None;
     };
     let va1 = (rip & !4095).wrapping_add(4096);
-    cache::lookup(rip, context, gpa0, count_remap, &mut |snap| {
+    let found = cache::lookup(rip, context, gpa0, count_remap, &mut |snap| {
         // (U6: `execute_match` has just found the candidate's generations live; no second read here.)
         let f1 = if snap.paddr2 == u64::MAX {
             cache::WALK_GLOBAL
@@ -320,7 +322,12 @@ fn lookup_with_walks(
         cache::Mapped::Yes(leaves(s, [flags0, f1]))
     })
     .ok()
-    .flatten()
+    .flatten();
+    if found.is_some() {
+        return found;
+    }
+    cache::lookup_tier0(rip, context, gpa0, |va| walks.reval_second(s, va).ok())
+        .map(|b| (b, leaves(s, [flags0, cache::WALK_GLOBAL])))
 }
 /// The block for `s.cpu.rip`: from the cache (L2; L1 was probed by the fast dispatcher), else asks the host for it and
 /// places it. Pending invalidations are taken first, and again after placing. A write that raced the block's fetch (a
@@ -2302,8 +2309,21 @@ fn lookup_with_page_record(
                 if b.source_gpa[1] != u64::MAX && second.is_some_and(|s2| s2.2) {
                     used_hits += 1;
                 }
+                res
+            } else {
+                cache::lookup_tier0(rip, context, gpa0, |va| {
+                    if !va1_ok || va != va1 {
+                        return None;
+                    }
+                    if let Some((g1, f1, _)) = second {
+                        return Some((g1, f1));
+                    }
+                    let ((g1, f1), h1) = page_record::answer_or_walk(s, va)?;
+                    second = Some((g1, f1, h1));
+                    Some((g1, f1))
+                })
+                .map(|b| (b, leaves(s, [flags0, cache::WALK_GLOBAL])))
             }
-            res
         }
     };
     (found, used_hits)
@@ -5453,7 +5473,9 @@ unsafe fn sync_promote_tier0(s: &mut State, origin_id: u32, running_rip: u64) {
                             cache::control().tier0_stats.promotes_upgraded += 1;
                         }
                         cache::clear_promoting_id(origin_id);
-                        cache::forward_tier0(origin_id, winner_id, s.generation);
+                        cache::bypass_tier0_prologue_id(origin_id);
+                        cache::invalidate_tier0_l2(running_rip, context, origin_id);
+                        cache::upgrade_tier0_callers(origin_id, winner_id);
                     }
                     let sti_blocked = block.flags & cache::STI_FIRST != 0
                         && (s.cpu.mov_ss | s.sti_shadow != 0
@@ -5968,9 +5990,6 @@ fn in_tier0_entry_or_promote(b: &Block, pc: u64) -> bool {
     b.promote_stub_offsets().is_some_and(|(start, end)| {
         let code = cache::block_code_va(b);
         pc >= code + u64::from(start) && pc < code + u64::from(end)
-    }) || (b.relink_stub != 0 && {
-        let far = cache::block_code_va(b) + u64::from(b.relink_stub);
-        pc >= far && pc < far + 16
     })
 }
 /// Whether `RFLAGS.RF` belongs to the entry (instruction 0 or pre-body prologue) of `origin`/`b`.
@@ -6272,10 +6291,7 @@ fn exit_boundary(b: &Block, offset: u64, frame: &NativeFrame) -> Option<(u64, bo
             return Some((frame.x[0], rep));
         }
     }
-    if b.flags & cache::TIER0 != 0
-        && (offset == u64::from(natemu_abi::execution::ENTRY_OFFSET)
-            || cache::is_tier0_relink_branch(b, offset))
-    {
+    if b.flags & cache::TIER0 != 0 && offset == u64::from(natemu_abi::execution::ENTRY_OFFSET) {
         return Some((cache::running_rip(b), false));
     }
     (b.dispatch_exit != 0 && offset == u64::from(b.dispatch_exit)).then_some((frame.x[0], false))

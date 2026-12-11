@@ -205,6 +205,16 @@ impl Parts<'_> {
     pub fn key(&self) -> Key {
         Key::new(self.context, self.rip, self.prefix, LEAD)
     }
+    /// Encodes `self` into `out` at placeholder position `0` and validates everything [`decode`] checks, returning the
+    /// encoded byte length and [`Key`]. Call [`Writer::commit_staged`] to stamp the real ring `position` and store it.
+    pub fn stage(&self, out: &mut [u8]) -> Result<(usize, Key), Skip> {
+        let n = self.entry_bytes().ok_or(Skip::TooBig)?;
+        if n > out.len() {
+            return Err(Skip::TooBig);
+        }
+        let encoded = self.encode(0, out).map_err(Skip::Malformed)?;
+        Ok((encoded, self.key()))
+    }
     /// Writes the entry for `position` into `out` and returns its length; what [`decode`] would refuse is refused here, so
     /// no published entry is one a reader refuses.
     pub fn encode(&self, position: u64, out: &mut [u8]) -> Result<usize, Refusal> {
@@ -562,18 +572,27 @@ impl Writer {
         if !self.pool.enabled() {
             return Err(Skip::Off);
         }
-        let n = parts.entry_bytes().ok_or(Skip::TooBig)?;
-        if n > scratch.len() || n > self.pool.layout.ring_bytes {
+        let (n, key) = parts.stage(scratch)?;
+        self.commit_staged(&mut scratch[..n], &key)
+    }
+    /// Commits an already-encoded buffer from [`Parts::stage`] (stamping its ring `position` into bytes `0..8`) and
+    /// returns its published position.
+    pub fn commit_staged(&mut self, encoded: &mut [u8], key: &Key) -> Result<u64, Skip> {
+        if !self.pool.enabled() {
+            return Err(Skip::Off);
+        }
+        let n = encoded.len();
+        if n > self.pool.layout.ring_bytes {
             return Err(Skip::TooBig);
         }
         let position = self.peek(n);
         if position + n as u64 >= POSITION_LIMIT {
             return Err(Skip::Exhausted);
         }
-        parts.encode(position, scratch).map_err(Skip::Malformed)?;
+        encoded[0..8].copy_from_slice(&position.to_le_bytes());
         let place = self.begin(position, n);
-        self.store(place, &scratch[..n]);
-        self.link(&parts.key(), position);
+        self.store(place, encoded);
+        self.link(key, position);
         Ok(position)
     }
     /// The tail first (relaxed), then the release fence that orders it before every data store that follows (an entry of

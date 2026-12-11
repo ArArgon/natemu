@@ -97,10 +97,18 @@ struct Counts {
 
 struct State {
     writer: Writer,
-    scratch: Vec<u8>,
-    /// Per context, the first gating vector a block request carried ([`Publisher::note`]).
-    gating: HashMap<u64, [u64; GATING]>,
+}
+
+struct PublishScratch {
+    buf: Vec<u8>,
     relocs: Vec<u32>,
+}
+
+thread_local! {
+    static PUBLISH_SCRATCH: std::cell::RefCell<PublishScratch> = std::cell::RefCell::new(PublishScratch {
+        buf: vec![0; pool::MAX_ENTRY_BYTES],
+        relocs: Vec::with_capacity(64),
+    });
 }
 
 /// The one writer of a run's pool, shared by its vCPUs' compilers.
@@ -110,6 +118,8 @@ pub struct Publisher {
     off: AtomicBool,
     /// The span as a reader sees it (the tail, without the lock).
     pool: Pool,
+    /// Per context, the first gating vector a block request carried ([`Publisher::note`]); read lock on hot path.
+    gating: std::sync::RwLock<HashMap<u64, [u64; GATING]>>,
     state: Mutex<State>,
     counts: Counts,
 }
@@ -134,12 +144,8 @@ impl Publisher {
             _memory: memory,
             off: AtomicBool::new(false),
             pool: writer.pool(),
-            state: Mutex::new(State {
-                writer,
-                scratch: vec![0; pool::MAX_ENTRY_BYTES],
-                gating: HashMap::new(),
-                relocs: Vec::new(),
-            }),
+            gating: std::sync::RwLock::new(HashMap::new()),
+            state: Mutex::new(State { writer }),
             counts: Counts::default(),
         }
     }
@@ -149,7 +155,7 @@ impl Publisher {
     /// The first gating vector a block request of `context` carried (tests).
     #[cfg(test)]
     pub(crate) fn gating_of(&self, context: u64) -> Option<[u64; GATING]> {
-        self.state().gating.get(&context).copied()
+        self.gating.read().unwrap_or_else(|e| e.into_inner()).get(&context).copied()
     }
     /// The pool as a reader sees it (tests; the resident maps the same span).
     #[cfg(test)]
@@ -176,7 +182,21 @@ impl Publisher {
     /// A block request under `context` carried `gating`: false when another request of that context carried other values
     /// (the pool is then off, and counted).
     pub(crate) fn note(&self, context: u64, gating: &[u64; GATING]) -> bool {
-        let same = *self.state().gating.entry(context).or_insert(*gating) == *gating;
+        if let Some(existing) = self.gating.read().unwrap_or_else(|e| e.into_inner()).get(&context).copied() {
+            let same = existing == *gating;
+            if !same {
+                self.counts.gating_mismatches.fetch_add(1, Relaxed);
+                self.disable(off::GATING);
+            }
+            return same;
+        }
+        let same = *self
+            .gating
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(context)
+            .or_insert(*gating)
+            == *gating;
         if !same {
             self.counts.gating_mismatches.fetch_add(1, Relaxed);
             self.disable(off::GATING);
@@ -235,57 +255,56 @@ impl Publisher {
         ) else {
             return Published::Skipped(Why::Unpackable);
         };
-        let mut state = self.state();
-        let State {
-            writer,
-            scratch,
-            relocs,
-            ..
-        } = &mut *state;
-        // The entry is still in the ring: published at a position not below the tail.
-        if let Some(seen) = in_ring(once.load(Relaxed), writer.tail(), t.context) {
-            return seen;
-        }
-        // The packed relocations, in increasing order as the resident's copies keep them (`cache::place`); one that cannot be
-        // packed ([`pack_reloc`]: `None`) makes the object no template for the resident.
-        relocs.clear();
-        for i in 0..h.relocs_count as usize {
-            let at = h.relocs_offset as usize + i * size_of::<Reloc>();
-            match crate::relocation::read::<Reloc>(o, at).and_then(|r| pack_reloc(&r, h.code_size))
-            {
-                None => return Published::Skipped(Why::Unpackable),
-                Some(packed) => relocs.extend(packed),
+        PUBLISH_SCRATCH.with_borrow_mut(|ws| {
+            // Pack and sort relocations and stage the encoded entry lock-free before touching `self.state`.
+            ws.relocs.clear();
+            for i in 0..h.relocs_count as usize {
+                let at = h.relocs_offset as usize + i * size_of::<Reloc>();
+                match crate::relocation::read::<Reloc>(o, at).and_then(|r| pack_reloc(&r, h.code_size)) {
+                    None => return Published::Skipped(Why::Unpackable),
+                    Some(packed) => ws.relocs.extend(packed),
+                }
             }
-        }
-        relocs.sort_unstable();
-        let mut links = [LinkPoint::NONE; MAX_LINK_POINTS];
-        links[..t.block.links.len()].copy_from_slice(&t.block.links);
-        let parts = Parts {
-            rip: t.rip,
-            context: t.context,
-            guest_bytes: t.block.guest_bytes,
-            sti_first: t.block.sti_first,
-            links,
-            dispatch_exit: t.block.dispatch_exit.unwrap_or(0),
-            rep_exits: t.rep_exits as u32,
-            code,
-            sites,
-            relocs,
-            prefix: t.prefix,
-        };
-        match writer.publish(&parts, scratch) {
-            Ok(position) => {
-                once.store(position | context_tag(t.context), Relaxed);
-                self.counts.published.fetch_add(1, Relaxed);
-                self.counts
-                    .bytes
-                    .fetch_add(parts.entry_bytes().unwrap_or(0) as u64, Relaxed);
-                Published::Done(position)
+            ws.relocs.sort_unstable();
+            let mut links = [LinkPoint::NONE; MAX_LINK_POINTS];
+            links[..t.block.links.len()].copy_from_slice(&t.block.links);
+            let parts = Parts {
+                rip: t.rip,
+                context: t.context,
+                guest_bytes: t.block.guest_bytes,
+                sti_first: t.block.sti_first,
+                links,
+                dispatch_exit: t.block.dispatch_exit.unwrap_or(0),
+                rep_exits: t.rep_exits as u32,
+                code,
+                sites,
+                relocs: &ws.relocs,
+                prefix: t.prefix,
+            };
+            let (encoded_len, key) = match parts.stage(&mut ws.buf) {
+                Ok(staged) => staged,
+                Err(Skip::Off) => return Published::Skipped(Why::Off),
+                Err(Skip::TooBig | Skip::Exhausted) => return Published::Skipped(Why::TooBig),
+                Err(Skip::Malformed(_)) => return Published::Skipped(Why::Malformed),
+            };
+            let mut state = self.state();
+            // The entry is still in the ring: published at a position not below the tail.
+            if let Some(seen) = in_ring(once.load(Relaxed), state.writer.tail(), t.context) {
+                return seen;
             }
-            Err(Skip::Off) => Published::Skipped(Why::Off),
-            Err(Skip::TooBig | Skip::Exhausted) => Published::Skipped(Why::TooBig),
-            Err(Skip::Malformed(_)) => Published::Skipped(Why::Malformed),
-        }
+            match state.writer.commit_staged(&mut ws.buf[..encoded_len], &key) {
+                Ok(position) => {
+                    drop(state);
+                    once.store(position | context_tag(t.context), Relaxed);
+                    self.counts.published.fetch_add(1, Relaxed);
+                    self.counts.bytes.fetch_add(encoded_len as u64, Relaxed);
+                    Published::Done(position)
+                }
+                Err(Skip::Off) => Published::Skipped(Why::Off),
+                Err(Skip::TooBig | Skip::Exhausted) => Published::Skipped(Why::TooBig),
+                Err(Skip::Malformed(_)) => Published::Skipped(Why::Malformed),
+            }
+        })
     }
     /// The performance log's line for the pool.
     pub fn report(&self) -> String {

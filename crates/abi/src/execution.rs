@@ -60,7 +60,8 @@ use crate::{
 /// probe and every slot index the resident and the host compute.
 /// 64: private dirty-group bitmaps in [`cache::Control`] (`l1_dirty_any`, `l1_dirty`, `gtlb_dirty`) and `global_epoch`-tagged [`cache::LIN_GLOBAL`].
 /// 65: partition-wide Hyper-V synthetic MSRs (`cache::HV_MSRS`) in `GLOBAL_VA`.
-pub const MODE: u64 = 65;
+/// 66: per-vCPU private disposable Tier-0 arena (`PRIVATE_CODE_BYTES` = 16 MiB, `META_BYTES` = 32 MiB), direct `b DISPATCH` Tier-0 exits, and `t0_epoch`-tagged `tier0_rings`.
+pub const MODE: u64 = 66;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -781,9 +782,6 @@ pub mod cache {
             pub regions: u64,
             pub guest_pages: u64,
             pub code_fill: u64,
-            /// Two-ended store code allocator cursor: low 32 bits = Tier-1 bottom-up next chunk,
-            /// high 32 bits = Tier-0 top-down exclusive upper chunk limit.
-            pub code_ends: u64,
             pub record_fill: u64,
             pub epoch: u64,
             pub request: u64,
@@ -817,39 +815,6 @@ pub mod cache {
             /// U3: direct links tried since the store was last emptied (raised BEFORE the linker reads the limits): a
             /// vCPU whose limits change flushes only if this is not 0 when read AFTER it published them.
             pub direct_links: u64,
-        }
-        /// Packs `(lo, hi)` chunk indices into [`Header::code_ends`].
-        pub const fn pack_code_ends(lo: u32, hi: u32) -> u64 {
-            (lo as u64) | ((hi as u64) << 32)
-        }
-        /// Unpacks [`Header::code_ends`] into `(lo, hi)` chunk indices.
-        pub const fn unpack_code_ends(v: u64) -> (u32, u32) {
-            (v as u32, (v >> 32) as u32)
-        }
-        /// Center-out pivot chunk index for two-ended code store allocation (`0` when single-region or `test_reserved != 0`).
-        pub const fn code_pivot(code_limit: u64, test_reserved: u64) -> u32 {
-            if test_reserved != 0 {
-                return 0;
-            }
-            let total = (code_limit / CHUNK_BYTES) as u32;
-            let c = CHUNKS_PER_REGION as u32;
-            if total >= 3 * c {
-                2 * c
-            } else if total >= 2 * c {
-                c
-            } else {
-                0
-            }
-        }
-        /// Maps logical two-ended cursor index `logical` (`0..total`) to physical chunk index around `pivot`.
-        pub const fn map_code_chunk(logical: u32, total: u32, pivot: u32) -> u32 {
-            if pivot == 0 {
-                logical
-            } else if logical < pivot {
-                pivot - 1 - logical
-            } else {
-                pivot + (total - 1 - logical)
-            }
         }
         /// U2/U3 (shared-code plan section 4): `synced[v]`, an `AtomicU64` at lookup-span offset
         /// `SYNCED_OFFSET + SYNCED_STRIDE * v`, a cache line of its own a vCPU: all ones while v is in its resident, else
@@ -1020,15 +985,37 @@ pub mod cache {
     pub const TAIL_WRITE_VA: u64 = CODE_WRITE_VA + TAIL as u64;
     /// The head's size: blocks are placed in the store, never in the private row.
     pub const HEAD_BYTES: usize = TAIL + TAIL_BYTES;
-    /// The private code row's backing: the head alone, one mapping block, which every region of the store's row aliases.
-    pub const PRIVATE_CODE_BYTES: usize = BLOCK;
-    const _: () = assert!(HEAD_BYTES <= PRIVATE_CODE_BYTES);
+    /// The private code row's backing: 2 MiB head (`HEAD_BYTES`) + 14 MiB per-vCPU private disposable Tier-0 code
+    /// (`CODE_VA + BLOCK .. CODE_VA + PRIVATE_CODE_BYTES`).
+    pub const PRIVATE_CODE_BYTES: usize = 16 * MIB;
+    const _: () = assert!(HEAD_BYTES <= BLOCK && PRIVATE_CODE_BYTES <= REGION_BYTES as usize);
     /// The largest block admitted; the code area holds at least one.
     pub const MAX_BLOCK_BYTES: usize = 32 * 1024;
     pub const META_VA: u64 = PRIVATE + 0x2800_0000;
-    /// The metadata arena holds the boot-time interpreter's records only (blocks' records are in the store), at most
-    /// [`INTERP_MAX`] between the resets that also reset `meta_used` (about 4.25 MiB).
-    pub const META_BYTES: usize = 8 * MIB;
+    /// Private interpreter metadata sub-arena (`0..8 MiB`).
+    pub const INTERP_META_BYTES: usize = 8 * MIB;
+    /// Per-vCPU private disposable Tier-0 block/site records (`8..28 MiB`, 16-byte aligned).
+    pub const TIER0_META_OFFSET: usize = INTERP_META_BYTES;
+    pub const TIER0_META_BYTES: usize = 20 * MIB;
+    pub const TIER0_META_VA: u64 = META_VA + TIER0_META_OFFSET as u64;
+    /// Per-vCPU private 4-way set-associative Tier-0 L2 table (`28..30 MiB`, 32K sets * 4 ways * 16B, `t0_epoch`-tagged).
+    pub const TIER0_L2_OFFSET: usize = TIER0_META_OFFSET + TIER0_META_BYTES;
+    pub const TIER0_L2_BYTES: usize = 2 * MIB;
+    pub const TIER0_L2_SETS: usize = 1 << 15;
+    pub const TIER0_L2_WAYS: usize = 4;
+    pub const TIER0_L2_ENTRIES: usize = TIER0_L2_SETS * TIER0_L2_WAYS;
+    /// Per-vCPU monotonic `[code_off: u32, id: u32]` pairs (`30..32 MiB`) for O(log N) `block_at` over private Tier-0.
+    pub const TIER0_PC_INDEX_OFFSET: usize = TIER0_L2_OFFSET + TIER0_L2_BYTES;
+    pub const TIER0_PC_INDEX_BYTES: usize = 2 * MIB;
+    pub const TIER0_PC_MAX: usize = TIER0_PC_INDEX_BYTES / 8;
+    /// 28-bit `L1_ID_MASK` split: store record IDs stay `< ((2 * MAX_REGIONS * REGION_CODE) >> 4) = 0x0fc0_0000`;
+    /// private Tier-0 IDs start at `TIER0_ID_BASE` and stay `< L1_ID_MASK`.
+    pub const TIER0_ID_BASE: u32 = ((2 * store::MAX_REGIONS * store::REGION_CODE) >> 4) as u32;
+    pub const fn is_tier0_id(id: u32) -> bool {
+        id >= TIER0_ID_BASE && id < L1_ID_MASK
+    }
+    /// Private metadata arena (`32 MiB`: 8 MiB interp + 20 MiB Tier-0 records + 2 MiB Tier-0 L2 + 2 MiB Tier-0 PC index).
+    pub const META_BYTES: usize = 32 * MIB;
     pub const RECORD_ALIGN: u64 = 16;
     pub const FIRST_RECORD_OFFSET: u64 = 16;
     const _: () = assert!(
@@ -1036,7 +1023,10 @@ pub mod cache {
             + INTERP_MAX
                 * (core::mem::size_of::<Block>() + core::mem::size_of::<crate::interp::Insn>())
                     .next_multiple_of(RECORD_ALIGN as usize)
-            <= META_BYTES
+            <= INTERP_META_BYTES
+            && TIER0_PC_INDEX_OFFSET + TIER0_PC_INDEX_BYTES == META_BYTES
+            && 16 * TIER0_L2_ENTRIES == TIER0_L2_BYTES
+            && TIER0_ID_BASE as u64 + ((TIER0_META_BYTES as u64 - FIRST_RECORD_OFFSET) >> 4) < L1_ID_MASK as u64
     );
     pub const LOOKUP_VA: u64 = PRIVATE + 0x3800_0000;
     /// Per-vCPU 64 KiB (`16` pages = `32,768` `u16`s) Tier-0 hotness counter table, mapped EL0 read/write in
@@ -1343,8 +1333,6 @@ pub mod cache {
     /// U6: the deferred links a vCPU keeps ([`Control::link_queue`]), and how many later trips each is tried at.
     pub const LINK_QUEUE: usize = 8;
     pub const LINK_QUEUE_TRIES: u64 = 16;
-    /// EL1 Tier-0 -> Tier-1 deferred entry forwards awaiting R2/U3 sync ([`Control::forward_queue`]).
-    pub const FORWARD_QUEUE: usize = 16;
     pub const CTLB_ITEM: u32 = 0xffff;
     /// U6: the same for a slot of the global-page code TLB ([`GTLB`]).
     pub const GTLB_ITEM: u32 = 0xfffe;
@@ -2459,15 +2447,16 @@ pub mod cache {
         pub tier0_counts_page_off: i32,
         /// Interrupt shadow bits (`1` = `mov_ss`, `2` = `sti_shadow`) preserved across pre-instruction-0 `svc #PROMOTE`.
         pub shadow_entry_kind: u32,
-        /// Tier-0 linear chunk start offset (`u64::MAX` when unset). Appended.
-        pub store_tier0_chunk: u64,
-        /// Tier-0 next write offset inside `store_tier0_chunk`. Appended.
-        pub store_tier0_used: u64,
-        /// Tier-0 chunk end offset inside `store_tier0_chunk`. Appended.
-        pub store_tier0_end: u64,
-        /// EL1 Tier-0 -> Tier-1 deferred entry forwards (`[tier0_id | (tier1_id << 32), generation, tries, far_stamp]`).
-        pub forward_queue: [[u64; 4]; FORWARD_QUEUE],
-        pub forward_queue_next: u64,
+        /// Private Tier-0 arena next code write offset inside `CODE_VA + BLOCK .. CODE_VA + PRIVATE_CODE_BYTES`.
+        pub t0_code_used: u64,
+        /// Private Tier-0 arena next metadata write offset inside `TIER0_META_OFFSET..TIER0_META_OFFSET+TIER0_META_BYTES`.
+        pub t0_meta_used: u64,
+        /// Number of blocks currently placed in `TIER0_PC_INDEX` (`0..TIER0_PC_MAX`).
+        pub t0_count: u32,
+        /// Monotonic private Tier-0 arena epoch (starts at 1; bumped on local `reset_private_tier0`).
+        pub t0_epoch: u32,
+        /// Count of local `reset_private_tier0` cleanups on this vCPU.
+        pub t0_resets: u64,
         /// EL1 Tier-0 compile counts, stage timings (`cntvct_el0` ticks), and fallback histogram. Appended.
         pub tier0_stats: Tier0Stats,
         /// Per-run block instruction cap forwarded from `Compiler::max_instructions` (`0` = uncapped). Appended.
@@ -3290,10 +3279,6 @@ pub mod cache {
         /// U2: the vCPUs (bits) other than its placer that have adopted it (an `AtomicU64`, set once a vCPU): what tells a
         /// first adoption, a host or pool request saved, from a later L1 refill of the same block.
         pub adopters: u64,
-        /// For a [`TIER0`] block, code-relative offset of `far_stub` (`4` NOPs reserved at placement, patched to
-        /// `movz/movk x1 + br x1` for far Case-1b forwarding; `0` on Tier-1 blocks).
-        pub relink_stub: u32,
-        pub _pad_adopters: u32,
     }
     pub const BLOCK_UNREADY: u32 = 0;
     pub const BLOCK_READY: u32 = 1 << 0;
@@ -3303,8 +3288,6 @@ pub mod cache {
     pub const BLOCK_SUPERSEDED: u32 = 1 << 3;
     /// EL1 Tier-0 block cannot be promoted (or promotion skipped/failed); do not re-attempt.
     pub const BLOCK_NO_PROMOTE: u32 = 1 << 4;
-    /// Claimed by a single winner to populate this Tier-0 block's 4-word `far_stub` (`Case 1b`).
-    pub const BLOCK_TIER0_FAR_CLAIMED: u32 = 1 << 5;
     /// EL1 Tier-0 block currently has an async promotion request in flight on a host worker.
     pub const BLOCK_PROMOTING: u32 = 1 << 6;
     /// EL1 Tier-0 block hit `rings::SYNC` in async promotion and will translate synchronously at `svc::PROMOTE`.
@@ -3693,7 +3676,9 @@ pub mod cache {
     const _: () = assert!(MAX_BLOCK_BYTES <= SLOT_BYTES && MAX_BLOCK_BYTES <= TAIL_BYTES && HEAD_BYTES % 64 == 0);
     const _: () =
         assert!((CODE_VA | CODE_WRITE_VA | META_VA | LOOKUP_VA | GLOBAL_VA) % BLOCK as u64 == 0);
-    const _: () = assert!(CODE_OFFSET % BLOCK == 0 && META_BYTES % BLOCK == 0);
+    const _: () = assert!(
+        PRIVATE_CODE_BYTES % BLOCK == 0 && CODE_OFFSET % BLOCK == 0 && META_BYTES % BLOCK == 0
+    );
     const _: () = assert!(
         core::mem::size_of::<Control>() <= L1_OWNERS
             && L1_LISTS + 4 * L1_ENTRIES * L1_TABLES <= INTERP_L2
@@ -9465,7 +9450,7 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 65);
+        assert_eq!(MODE, 66);
         // U7: one filter bit a 2 MiB region, whatever the address inside it (an INVLPG of any page of a large leaf).
         assert_eq!(cache::sys_region_bit(0xffff_ffff_8120_0000), cache::sys_region_bit(0xffff_ffff_813f_ffff));
         assert_eq!(cache::sys_region_bit(0x40_1000).count_ones(), 1);
