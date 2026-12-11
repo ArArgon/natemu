@@ -1158,7 +1158,9 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
                 // (U6: kept, and made at a later trip of any exit.)
                 cache::Linked::Deferred => cache::queue_link(src, tgt, here, exit, s.generation),
                 cache::Linked::None => {
-                    if cache::tier0_promotable_id(tgt) {
+                    if cache::block_by_id(src).flags & cache::TIER0 == 0
+                        && cache::tier0_promotable_id(tgt)
+                    {
                         let st = cache::state_acquire_id(tgt);
                         if st & cache::BLOCK_SYNC_PROMOTE != 0 {
                             if st & cache::BLOCK_PROMOTING == 0 {

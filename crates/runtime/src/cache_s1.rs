@@ -474,23 +474,25 @@ pub fn tier0_patch_full(code: &Block) -> bool {
 }
 
 /// Keeps links to promotable Tier-0 targets unpatched (`Form::None`) instead of permanently
-/// downgrading them to `Form::Checked` (on 4-slot overflow or already-`Checked` decisions).
+/// downgrading them to `Form::Checked` when the caller is Tier-1 (`source_is_tier1`).
 #[allow(dead_code)]
 #[inline(always)]
 pub const fn adjust_tier0_link_form(
     form: Form,
+    source_is_tier1: bool,
     tier0_patch_full: bool,
     promotable: bool,
     has_slot: bool,
     rep_exit: bool,
 ) -> Form {
+    let defer = source_is_tier1 && promotable;
     if matches!(form, Form::Local | Form::Guarded | Form::GuardedPic) && tier0_patch_full {
-        if !promotable && has_slot && !rep_exit {
+        if !defer && has_slot && !rep_exit {
             Form::Checked
         } else {
             Form::None
         }
-    } else if matches!(form, Form::Checked) && promotable {
+    } else if matches!(form, Form::Checked) && defer {
         Form::None
     } else {
         form
@@ -1835,6 +1837,22 @@ pub enum ChunkStep {
     Full,
 }
 
+#[inline(always)]
+const fn valid_region_chunks(region_chunk_cap: u64, byte_cap: u64) -> u32 {
+    use natemu_abi::execution::cache::store::{CHUNK_BYTES, CHUNKS_PER_REGION};
+    let byte_chunks = byte_cap.div_ceil(CHUNK_BYTES);
+    let min_cap = if region_chunk_cap < byte_chunks {
+        region_chunk_cap
+    } else {
+        byte_chunks
+    };
+    if min_cap > CHUNKS_PER_REGION {
+        CHUNKS_PER_REGION as u32
+    } else {
+        min_cap as u32
+    }
+}
+
 /// Plans one Tier-1 bottom-up chunk claim from `(lo, hi)` in `Header::code_ends`.
 #[allow(dead_code)]
 pub const fn plan_bottom_chunk(
@@ -1843,29 +1861,34 @@ pub const fn plan_bottom_chunk(
     code_limit: u64,
     region_chunk_cap: u64,
     byte_cap: u64,
+    test_reserved: u64,
 ) -> ChunkStep {
-    use natemu_abi::execution::cache::store::{CHUNK_BYTES, CHUNKS_PER_REGION, REGION_CODE};
-    let cur = (lo as u64) * CHUNK_BYTES;
-    if lo >= hi || cur >= code_limit {
+    use natemu_abi::execution::cache::store::{
+        CHUNK_BYTES, CHUNKS_PER_REGION, code_pivot, map_code_chunk,
+    };
+    let total = (code_limit / CHUNK_BYTES) as u32;
+    let pivot = code_pivot(code_limit, test_reserved);
+    let c = CHUNKS_PER_REGION as u32;
+    let valid_in_r = valid_region_chunks(region_chunk_cap, byte_cap);
+    if valid_in_r == 0 || lo >= hi || lo >= total {
         return ChunkStep::Full;
     }
-    let r = cur / REGION_CODE;
-    let cur_in_r = cur % REGION_CODE;
-    let in_r_chunk = cur_in_r / CHUNK_BYTES;
-    if in_r_chunk >= region_chunk_cap || cur_in_r >= byte_cap {
-        let next_lo = ((r + 1) * CHUNKS_PER_REGION) as u32;
-        if next_lo >= hi || (next_lo as u64) * CHUNK_BYTES >= code_limit {
+    let phys = map_code_chunk(lo, total, pivot);
+    let in_r_chunk = phys % c;
+    if in_r_chunk >= valid_in_r {
+        let delta = if pivot == 0 {
+            c - in_r_chunk
+        } else {
+            in_r_chunk - (valid_in_r - 1)
+        };
+        let next_lo = lo.saturating_add(delta);
+        if next_lo >= hi || next_lo >= total {
             ChunkStep::Full
         } else {
             ChunkStep::Skip { next_lo, next_hi: hi }
         }
     } else {
-        let next_lo = lo + 1;
-        if next_lo > hi || (next_lo as u64) * CHUNK_BYTES > code_limit {
-            ChunkStep::Full
-        } else {
-            ChunkStep::Claim { idx: lo, next_lo, next_hi: hi }
-        }
+        ChunkStep::Claim { idx: phys, next_lo: lo + 1, next_hi: hi }
     }
 }
 
@@ -1877,33 +1900,41 @@ pub const fn plan_top_chunk(
     code_limit: u64,
     region_chunk_cap: u64,
     byte_cap: u64,
+    test_reserved: u64,
 ) -> ChunkStep {
-    use natemu_abi::execution::cache::store::{CHUNK_BYTES, CHUNKS_PER_REGION, REGION_CODE};
-    let max_hi = (code_limit / CHUNK_BYTES) as u32;
-    let eff_hi = if hi < max_hi { hi } else { max_hi };
-    if eff_hi <= lo {
+    use natemu_abi::execution::cache::store::{
+        CHUNK_BYTES, CHUNKS_PER_REGION, code_pivot, map_code_chunk,
+    };
+    let total = (code_limit / CHUNK_BYTES) as u32;
+    let pivot = code_pivot(code_limit, test_reserved);
+    let c = CHUNKS_PER_REGION as u32;
+    let valid_in_r = valid_region_chunks(region_chunk_cap, byte_cap);
+    let eff_hi = if hi < total { hi } else { total };
+    if valid_in_r == 0 || eff_hi <= lo {
         return ChunkStep::Full;
     }
     let cand = eff_hi - 1;
-    let cand_bytes = (cand as u64) * CHUNK_BYTES;
-    let r = cand_bytes / REGION_CODE;
-    let in_r = cand_bytes % REGION_CODE;
-    let in_r_chunk = in_r / CHUNK_BYTES;
-    if in_r_chunk >= region_chunk_cap || in_r >= byte_cap {
-        let byte_chunks = byte_cap.div_ceil(CHUNK_BYTES);
-        let valid_in_r = if region_chunk_cap < byte_chunks {
-            region_chunk_cap
+    let phys = map_code_chunk(cand, total, pivot);
+    let in_r_chunk = phys % c;
+    if in_r_chunk >= valid_in_r {
+        let next_hi = if pivot == 0 {
+            let delta = in_r_chunk - (valid_in_r - 1);
+            eff_hi.saturating_sub(delta)
         } else {
-            byte_chunks
+            let delta = c - in_r_chunk;
+            if cand >= pivot && cand - pivot < delta {
+                pivot
+            } else {
+                eff_hi.saturating_sub(delta)
+            }
         };
-        let next_hi = (r * CHUNKS_PER_REGION + valid_in_r) as u32;
         if next_hi <= lo {
             ChunkStep::Full
         } else {
             ChunkStep::Skip { next_lo: lo, next_hi }
         }
     } else {
-        ChunkStep::Claim { idx: cand, next_lo: lo, next_hi: cand }
+        ChunkStep::Claim { idx: phys, next_lo: lo, next_hi: cand }
     }
 }
 

@@ -16129,99 +16129,259 @@ mod tests {
         let r_chunks = CHUNKS_PER_REGION as u32;
         let two_region_limit = 2 * REGION_CODE;
 
-        // 1) Region 0 bottom-up packing and Region 1 top-down packing.
+        // 1) Center-out packing (2 regions -> `pivot = r_chunks`) and `test_reserved = 1` identity (`pivot = 0`).
         assert_eq!(
-            plan_bottom_chunk(0, 2 * r_chunks, two_region_limit, CHUNKS_PER_REGION, REGION_CODE),
+            plan_bottom_chunk(0, 2 * r_chunks, two_region_limit, CHUNKS_PER_REGION, REGION_CODE, 0),
+            ChunkStep::Claim { idx: r_chunks - 1, next_lo: 1, next_hi: 2 * r_chunks }
+        );
+        assert_eq!(
+            plan_bottom_chunk(1, 2 * r_chunks, two_region_limit, CHUNKS_PER_REGION, REGION_CODE, 0),
+            ChunkStep::Claim { idx: r_chunks - 2, next_lo: 2, next_hi: 2 * r_chunks }
+        );
+        assert_eq!(
+            plan_top_chunk(2, 2 * r_chunks, two_region_limit, CHUNKS_PER_REGION, REGION_CODE, 0),
+            ChunkStep::Claim { idx: r_chunks, next_lo: 2, next_hi: 2 * r_chunks - 1 }
+        );
+        assert_eq!(
+            plan_top_chunk(2, 2 * r_chunks - 1, two_region_limit, CHUNKS_PER_REGION, REGION_CODE, 0),
+            ChunkStep::Claim { idx: r_chunks + 1, next_lo: 2, next_hi: 2 * r_chunks - 2 }
+        );
+        assert_eq!(
+            plan_bottom_chunk(0, 2 * r_chunks, two_region_limit, CHUNKS_PER_REGION, REGION_CODE, 1),
             ChunkStep::Claim { idx: 0, next_lo: 1, next_hi: 2 * r_chunks }
         );
         assert_eq!(
-            plan_bottom_chunk(1, 2 * r_chunks, two_region_limit, CHUNKS_PER_REGION, REGION_CODE),
-            ChunkStep::Claim { idx: 1, next_lo: 2, next_hi: 2 * r_chunks }
-        );
-        assert_eq!(
-            plan_top_chunk(2, 2 * r_chunks, two_region_limit, CHUNKS_PER_REGION, REGION_CODE),
+            plan_top_chunk(2, 2 * r_chunks, two_region_limit, CHUNKS_PER_REGION, REGION_CODE, 1),
             ChunkStep::Claim { idx: 2 * r_chunks - 1, next_lo: 2, next_hi: 2 * r_chunks - 1 }
-        );
-        assert_eq!(
-            plan_top_chunk(2, 2 * r_chunks - 1, two_region_limit, CHUNKS_PER_REGION, REGION_CODE),
-            ChunkStep::Claim { idx: 2 * r_chunks - 2, next_lo: 2, next_hi: 2 * r_chunks - 2 }
         );
 
         // 2) `region_chunk_cap` and `byte_cap` skipping in both directions.
-        // Bottom skips remainder of Region 0 -> Region 1 chunk 0 (`r_chunks`).
+        // With `test_reserved = 1` (`pivot = 0`): bottom skips Region 0 tail -> Region 1 chunk 0 (`r_chunks`).
         assert_eq!(
-            plan_bottom_chunk(2, 2 * r_chunks, two_region_limit, 2, REGION_CODE),
+            plan_bottom_chunk(2, 2 * r_chunks, two_region_limit, 2, REGION_CODE, 1),
             ChunkStep::Skip { next_lo: r_chunks, next_hi: 2 * r_chunks }
         );
-        // Bottom skips when `byte_cap` is reached inside Region 0.
         assert_eq!(
-            plan_bottom_chunk(3, 2 * r_chunks, two_region_limit, CHUNKS_PER_REGION, 3 * CHUNK_BYTES),
+            plan_bottom_chunk(3, 2 * r_chunks, two_region_limit, CHUNKS_PER_REGION, 3 * CHUNK_BYTES, 1),
             ChunkStep::Skip { next_lo: r_chunks, next_hi: 2 * r_chunks }
         );
-        // Top skips capped tail of Region 1 down to `r_chunks + valid_in_r` (with `div_ceil` on unaligned `byte_cap`).
         assert_eq!(
-            plan_top_chunk(2, 2 * r_chunks, two_region_limit, 3, REGION_CODE),
+            plan_top_chunk(2, 2 * r_chunks, two_region_limit, 3, REGION_CODE, 1),
             ChunkStep::Skip { next_lo: 2, next_hi: r_chunks + 3 }
         );
         assert_eq!(
-            plan_top_chunk(2, r_chunks + 3, two_region_limit, 3, REGION_CODE),
+            plan_top_chunk(2, r_chunks + 3, two_region_limit, 3, REGION_CODE, 1),
             ChunkStep::Claim { idx: r_chunks + 2, next_lo: 2, next_hi: r_chunks + 2 }
         );
         let unaligned_cap = 2 * CHUNK_BYTES + 4096;
         assert_eq!(
-            plan_top_chunk(2, 2 * r_chunks, two_region_limit, CHUNKS_PER_REGION, unaligned_cap),
+            plan_top_chunk(2, 2 * r_chunks, two_region_limit, CHUNKS_PER_REGION, unaligned_cap, 1),
             ChunkStep::Skip { next_lo: 2, next_hi: r_chunks + 3 }
         );
         assert_eq!(
-            plan_top_chunk(2, r_chunks + 3, two_region_limit, CHUNKS_PER_REGION, unaligned_cap),
+            plan_top_chunk(2, r_chunks + 3, two_region_limit, CHUNKS_PER_REGION, unaligned_cap, 1),
             ChunkStep::Claim { idx: r_chunks + 2, next_lo: 2, next_hi: r_chunks + 2 }
+        );
+        // With center-out (`pivot = r_chunks`, `test_reserved = 0`): bottom starts at `r_chunks - 1` and skips down to `2` (`next_lo = r_chunks - 3`).
+        assert_eq!(
+            plan_bottom_chunk(0, 2 * r_chunks, two_region_limit, 3, REGION_CODE, 0),
+            ChunkStep::Skip { next_lo: r_chunks - 3, next_hi: 2 * r_chunks }
+        );
+        assert_eq!(
+            plan_bottom_chunk(r_chunks - 3, 2 * r_chunks, two_region_limit, 3, REGION_CODE, 0),
+            ChunkStep::Claim { idx: 2, next_lo: r_chunks - 2, next_hi: 2 * r_chunks }
         );
 
         // 3) Exact single-chunk meet with zero overlap: whichever end claims first leaves `Full` for the other.
         let one_left_lo = 5u32;
         let one_left_hi = 6u32;
-        let b_step = plan_bottom_chunk(one_left_lo, one_left_hi, two_region_limit, CHUNKS_PER_REGION, REGION_CODE);
-        assert_eq!(b_step, ChunkStep::Claim { idx: 5, next_lo: 6, next_hi: 6 });
+        let b_step = plan_bottom_chunk(one_left_lo, one_left_hi, two_region_limit, CHUNKS_PER_REGION, REGION_CODE, 0);
+        assert_eq!(b_step, ChunkStep::Claim { idx: r_chunks - 6, next_lo: 6, next_hi: 6 });
         assert_eq!(
-            plan_top_chunk(6, 6, two_region_limit, CHUNKS_PER_REGION, REGION_CODE),
+            plan_top_chunk(6, 6, two_region_limit, CHUNKS_PER_REGION, REGION_CODE, 0),
             ChunkStep::Full
         );
-        let t_step = plan_top_chunk(one_left_lo, one_left_hi, two_region_limit, CHUNKS_PER_REGION, REGION_CODE);
-        assert_eq!(t_step, ChunkStep::Claim { idx: 5, next_lo: 5, next_hi: 5 });
+        let t_step = plan_top_chunk(one_left_lo, one_left_hi, two_region_limit, CHUNKS_PER_REGION, REGION_CODE, 0);
+        assert_eq!(t_step, ChunkStep::Claim { idx: r_chunks - 6, next_lo: 5, next_hi: 5 });
         assert_eq!(
-            plan_bottom_chunk(5, 5, two_region_limit, CHUNKS_PER_REGION, REGION_CODE),
+            plan_bottom_chunk(5, 5, two_region_limit, CHUNKS_PER_REGION, REGION_CODE, 0),
             ChunkStep::Full
         );
 
         // 4) Exhaustion and `code_limit` clamping -> `Full`.
         assert_eq!(
-            plan_bottom_chunk(4, 3, two_region_limit, CHUNKS_PER_REGION, REGION_CODE),
+            plan_bottom_chunk(4, 3, two_region_limit, CHUNKS_PER_REGION, REGION_CODE, 0),
             ChunkStep::Full
         );
         assert_eq!(
-            plan_bottom_chunk(2, 10, 2 * CHUNK_BYTES, CHUNKS_PER_REGION, REGION_CODE),
+            plan_bottom_chunk(2, 10, 2 * CHUNK_BYTES, CHUNKS_PER_REGION, REGION_CODE, 0),
             ChunkStep::Full
         );
         assert_eq!(
-            plan_bottom_chunk(1, 10, CHUNK_BYTES + 128, CHUNKS_PER_REGION, REGION_CODE),
+            plan_bottom_chunk(1, 10, CHUNK_BYTES + 128, CHUNKS_PER_REGION, REGION_CODE, 0),
             ChunkStep::Full
         );
         assert_eq!(
-            plan_bottom_chunk(2, r_chunks, CHUNKS_PER_REGION * CHUNK_BYTES, 2, REGION_CODE),
+            plan_bottom_chunk(2, r_chunks, CHUNKS_PER_REGION * CHUNK_BYTES, 2, REGION_CODE, 1),
             ChunkStep::Full
         );
         assert_eq!(
-            plan_top_chunk(3, 3, two_region_limit, CHUNKS_PER_REGION, REGION_CODE),
+            plan_top_chunk(3, 3, two_region_limit, CHUNKS_PER_REGION, REGION_CODE, 0),
             ChunkStep::Full
         );
         assert_eq!(
-            plan_top_chunk(2, 10, 2 * CHUNK_BYTES, CHUNKS_PER_REGION, REGION_CODE),
+            plan_top_chunk(2, 10, 2 * CHUNK_BYTES, CHUNKS_PER_REGION, REGION_CODE, 0),
             ChunkStep::Full
         );
         assert_eq!(
-            plan_top_chunk(1, r_chunks, two_region_limit, 1, REGION_CODE),
+            plan_top_chunk(1, r_chunks, two_region_limit, 1, REGION_CODE, 1),
             ChunkStep::Full
         );
+    }
+
+    #[test]
+    fn batch5_center_out_store_mapping_exhaustive() {
+        use super::runtime_cache_s1::{ChunkStep, plan_bottom_chunk, plan_top_chunk};
+        use cache::store::{
+            CHUNK_BYTES, CHUNKS_PER_REGION, REGION_CODE, code_pivot, map_code_chunk,
+        };
+        use std::collections::BTreeSet;
+
+        let c = CHUNKS_PER_REGION as u32;
+
+        // 1) `code_pivot` and `map_code_chunk` bijection + center-out R1|R2 / R0|R1 adjacency.
+        for (regions, want_pivot) in [(1u64, 0u32), (2, c), (3, 2 * c), (4, 2 * c), (16, 2 * c)] {
+            let limit = regions * REGION_CODE;
+            let total = (limit / CHUNK_BYTES) as u32;
+            let pivot = code_pivot(limit, 0);
+            assert_eq!(pivot, want_pivot, "regions={regions}");
+            assert_eq!(code_pivot(limit, 1), 0);
+
+            let mapped: Vec<u32> = (0..total).map(|l| map_code_chunk(l, total, pivot)).collect();
+            let uniq: BTreeSet<u32> = mapped.iter().copied().collect();
+            assert_eq!(uniq.len(), total as usize);
+            assert_eq!(*uniq.first().unwrap(), 0);
+            assert_eq!(*uniq.last().unwrap(), total - 1);
+
+            if regions >= 2 {
+                // First bottom claim (`lo = 0`) and first top claim (`cand = total - 1`) sit directly adjacent across the pivot boundary.
+                let first_bottom = map_code_chunk(0, total, pivot);
+                let first_top = map_code_chunk(total - 1, total, pivot);
+                assert_eq!(first_bottom + 1, first_top);
+                assert_eq!(first_top, pivot);
+                assert_eq!(
+                    (cache::store::row_offset(u64::from(first_top) * CHUNK_BYTES)
+                        - cache::store::row_offset(u64::from(first_bottom) * CHUNK_BYTES))
+                        <= (cache::REGION_HEAD + CHUNK_BYTES),
+                    true
+                );
+            }
+        }
+
+        // 2) Exhaustive step-by-step simulation across regions, partial `code_limit`, caps, and claim schedules.
+        let limits = [
+            CHUNK_BYTES,
+            2 * CHUNK_BYTES,
+            CHUNK_BYTES + 128,
+            REGION_CODE - 5 * CHUNK_BYTES,
+            REGION_CODE,
+            2 * REGION_CODE,
+            2 * REGION_CODE + 7 * CHUNK_BYTES,
+            3 * REGION_CODE,
+            3 * REGION_CODE + 3 * CHUNK_BYTES,
+            3 * REGION_CODE + 10 * CHUNK_BYTES,
+            4 * REGION_CODE,
+            16 * REGION_CODE,
+        ];
+        let caps = [
+            (CHUNKS_PER_REGION, REGION_CODE),
+            (1, REGION_CODE),
+            (3, REGION_CODE),
+            (7, REGION_CODE),
+            (CHUNKS_PER_REGION, 2 * CHUNK_BYTES + 4096),
+            (5, 3 * CHUNK_BYTES),
+            (0, REGION_CODE),
+        ];
+
+        for &limit in &limits {
+            let total = (limit / CHUNK_BYTES) as u32;
+            for &(region_chunk_cap, byte_cap) in &caps {
+                let byte_chunks = byte_cap.div_ceil(CHUNK_BYTES);
+                let valid_in_r = region_chunk_cap.min(byte_chunks).min(CHUNKS_PER_REGION) as u32;
+                let expected: BTreeSet<u32> =
+                    (0..total).filter(|&p| (p % c) < valid_in_r).collect();
+
+                for test_reserved in [0u64, 1u64] {
+                    for pattern in [0u8, 1, 2, 3] {
+                        let mut lo = 0u32;
+                        let mut hi = total;
+                        let mut claimed = BTreeSet::new();
+                        let mut bottom_done = false;
+                        let mut top_done = false;
+                        let mut turn = 0usize;
+
+                        while !(bottom_done && top_done) {
+                            let go_bottom = match pattern {
+                                0 => true,
+                                1 => false,
+                                2 => (turn & 1) == 0,
+                                _ => (turn % 4) == 0,
+                            };
+                            turn += 1;
+                            let use_bottom = if go_bottom { !bottom_done } else { top_done };
+                            let step = if use_bottom {
+                                plan_bottom_chunk(
+                                    lo,
+                                    hi,
+                                    limit,
+                                    region_chunk_cap,
+                                    byte_cap,
+                                    test_reserved,
+                                )
+                            } else {
+                                plan_top_chunk(
+                                    lo,
+                                    hi,
+                                    limit,
+                                    region_chunk_cap,
+                                    byte_cap,
+                                    test_reserved,
+                                )
+                            };
+                            match step {
+                                ChunkStep::Full => {
+                                    if use_bottom {
+                                        bottom_done = true;
+                                    } else {
+                                        top_done = true;
+                                    }
+                                }
+                                ChunkStep::Skip { next_lo, next_hi } => {
+                                    assert!(next_lo >= lo && next_hi <= hi && next_lo <= next_hi);
+                                    assert!(next_lo > lo || next_hi < hi, "skip must make progress");
+                                    (lo, hi) = (next_lo, next_hi);
+                                }
+                                ChunkStep::Claim { idx, next_lo, next_hi } => {
+                                    assert!(next_lo >= lo && next_hi <= hi && next_lo <= next_hi);
+                                    assert!(next_lo > lo || next_hi < hi, "claim must make progress");
+                                    assert!(idx < total);
+                                    assert!((idx % c) < valid_in_r);
+                                    assert!(
+                                        claimed.insert(idx),
+                                        "duplicate chunk {idx} for limit={limit} cap=({region_chunk_cap},{byte_cap}) tr={test_reserved} pat={pattern}"
+                                    );
+                                    (lo, hi) = (next_lo, next_hi);
+                                }
+                            }
+                        }
+                        assert_eq!(
+                            claimed, expected,
+                            "mismatch for limit={limit} cap=({region_chunk_cap},{byte_cap}) tr={test_reserved} pat={pattern}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(feature = "testing")]
@@ -16305,18 +16465,26 @@ mod tests {
         use super::runtime_cache_s1::{Form, adjust_tier0_link_form};
         use natemu_abi::tier0_rings;
 
-        // 4B: promotable Tier-0 target never permanently downgrades to `Form::Checked`.
+        // 4B/5B: ONLY Tier-1 callers (`source_is_tier1 = true`) defer linking to promotable Tier-0 targets.
         for direct in [Form::Local, Form::Guarded, Form::GuardedPic] {
-            assert_eq!(adjust_tier0_link_form(direct, false, true, true, false), direct);
-            assert_eq!(adjust_tier0_link_form(direct, true, true, true, false), Form::None);
-            assert_eq!(adjust_tier0_link_form(direct, true, false, true, false), Form::Checked);
-            assert_eq!(adjust_tier0_link_form(direct, true, false, false, false), Form::None);
-            assert_eq!(adjust_tier0_link_form(direct, true, false, true, true), Form::None);
+            // Tier-1 caller (`source_is_tier1 = true`): `< 4` direct stays direct; overflow + promotable -> `None`.
+            assert_eq!(adjust_tier0_link_form(direct, true, false, true, true, false), direct);
+            assert_eq!(adjust_tier0_link_form(direct, true, true, true, true, false), Form::None);
+            assert_eq!(adjust_tier0_link_form(direct, true, true, false, true, false), Form::Checked);
+            assert_eq!(adjust_tier0_link_form(direct, true, true, false, false, false), Form::None);
+            assert_eq!(adjust_tier0_link_form(direct, true, true, false, true, true), Form::None);
+            // Tier-0 caller (`source_is_tier1 = false`): never defers to `None`; overflow -> `Checked` when slotted.
+            assert_eq!(adjust_tier0_link_form(direct, false, false, true, true, false), direct);
+            assert_eq!(adjust_tier0_link_form(direct, false, true, true, true, false), Form::Checked);
+            assert_eq!(adjust_tier0_link_form(direct, false, true, true, false, false), Form::None);
+            assert_eq!(adjust_tier0_link_form(direct, false, true, true, true, true), Form::None);
         }
-        assert_eq!(adjust_tier0_link_form(Form::Checked, false, true, true, false), Form::None);
-        assert_eq!(adjust_tier0_link_form(Form::Checked, false, false, true, false), Form::Checked);
-        assert_eq!(adjust_tier0_link_form(Form::None, true, true, true, false), Form::None);
-        assert_eq!(adjust_tier0_link_form(Form::None, true, false, true, false), Form::None);
+        assert_eq!(adjust_tier0_link_form(Form::Checked, true, false, true, true, false), Form::None);
+        assert_eq!(adjust_tier0_link_form(Form::Checked, true, false, false, true, false), Form::Checked);
+        assert_eq!(adjust_tier0_link_form(Form::Checked, false, false, true, true, false), Form::Checked);
+        assert_eq!(adjust_tier0_link_form(Form::Checked, false, true, true, true, false), Form::Checked);
+        assert_eq!(adjust_tier0_link_form(Form::None, true, true, true, true, false), Form::None);
+        assert_eq!(adjust_tier0_link_form(Form::None, false, true, true, true, false), Form::None);
 
         // 4C: doubled Tier-0 promotion ring burst capacities.
         assert_eq!(tier0_rings::REQUESTS, 512);

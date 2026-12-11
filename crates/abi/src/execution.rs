@@ -826,6 +826,31 @@ pub mod cache {
         pub const fn unpack_code_ends(v: u64) -> (u32, u32) {
             (v as u32, (v >> 32) as u32)
         }
+        /// Center-out pivot chunk index for two-ended code store allocation (`0` when single-region or `test_reserved != 0`).
+        pub const fn code_pivot(code_limit: u64, test_reserved: u64) -> u32 {
+            if test_reserved != 0 {
+                return 0;
+            }
+            let total = (code_limit / CHUNK_BYTES) as u32;
+            let c = CHUNKS_PER_REGION as u32;
+            if total >= 3 * c {
+                2 * c
+            } else if total >= 2 * c {
+                c
+            } else {
+                0
+            }
+        }
+        /// Maps logical two-ended cursor index `logical` (`0..total`) to physical chunk index around `pivot`.
+        pub const fn map_code_chunk(logical: u32, total: u32, pivot: u32) -> u32 {
+            if pivot == 0 {
+                logical
+            } else if logical < pivot {
+                pivot - 1 - logical
+            } else {
+                pivot + (total - 1 - logical)
+            }
+        }
         /// U2/U3 (shared-code plan section 4): `synced[v]`, an `AtomicU64` at lookup-span offset
         /// `SYNCED_OFFSET + SYNCED_STRIDE * v`, a cache line of its own a vCPU: all ones while v is in its resident, else
         /// the counter at its last return to generated code.

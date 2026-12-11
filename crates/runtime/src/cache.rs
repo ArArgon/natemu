@@ -2432,7 +2432,7 @@ struct StoreCodeClaim {
     chunk_idx: usize,
 }
 fn claim_store_chunk(
-    plan: impl Fn(u32, u32, u64, u64, u64) -> crate::cache_s1::ChunkStep,
+    plan: impl Fn(u32, u32, u64, u64, u64, u64) -> crate::cache_s1::ChunkStep,
     bottom: bool,
 ) -> Option<(usize, u64, u64)> {
     let h = store_header();
@@ -2451,7 +2451,7 @@ fn claim_store_chunk(
         let mut cur_ends = code_ends.load(SeqCst);
         loop {
             let (lo, hi) = area::store::unpack_code_ends(cur_ends);
-            match plan(lo, hi, code_limit, region_chunk_cap, byte_cap) {
+            match plan(lo, hi, code_limit, region_chunk_cap, byte_cap, test_reserved) {
                 crate::cache_s1::ChunkStep::Full => return None,
                 crate::cache_s1::ChunkStep::Skip { next_lo, next_hi } => {
                     let next_ends = area::store::pack_code_ends(next_lo, next_hi);
@@ -5411,6 +5411,7 @@ fn build_link_plan(
     );
     let form = crate::cache_s1::adjust_tier0_link_form(
         crate::cache_s1::link_decide(facts),
+        source.flags & TIER0 == 0,
         crate::cache_s1::tier0_patch_full(code),
         tier0_promotable(code),
         facts.has_slot,
@@ -5752,9 +5753,10 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
             dest = area::head_at(u64::from(source.code), slot_at(slot));
         }
     }
+    let defer_tier0 = source.flags & TIER0 == 0 && tier0_promotable(code);
     let (mut made, far) = patch_matching_exits(source, code, form, dest, &named);
     // A direct link's target out of `b` reach (another region): the exit is made checked instead, in its `svc` word.
-    if far && direct && made == 0 && !facts.rep_exit && !tier0_promotable(code) {
+    if far && direct && made == 0 && !facts.rep_exit && !defer_tier0 {
         let k = vm_slot(source.context);
         for p in source.links.iter().filter(|p| k != 0 && named(p)) {
             let at_s = u64::from(source.code) + svc_slot(source, p);
@@ -5769,10 +5771,15 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
     }
     let c = control();
     if made == 0 {
-        if far && !tier0_promotable(code) {
+        if far && !defer_tier0 {
             c.unified.links_far += 1;
         }
-        c.unified.link_none[area::unified::NO_ALREADY] += 1;
+        let cause = if far && defer_tier0 {
+            area::unified::NO_FORM
+        } else {
+            area::unified::NO_ALREADY
+        };
+        c.unified.link_none[cause] += 1;
         return Linked::None;
     }
     record_link_stats(source, target, form, &facts, made, stuck, far);
