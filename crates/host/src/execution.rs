@@ -15149,4 +15149,65 @@ mod tests {
         let ways = [super::runtime_cache_s1::pack_remap_slot(tag32, 1), 0, 0, 0];
         assert!(remap_check_in(&ways, 0x40_1fc0, 3, tag32, 0x9000, 100 << 4, |_| &blk, &gens, 0));
     }
+
+    #[test]
+    fn tier0_incoming_encode_decode_round_trip() {
+        use super::runtime_cache_s1::{decode_tier0_incoming, encode_tier0_incoming};
+
+        assert_eq!(decode_tier0_incoming(0), None);
+        assert_eq!(encode_tier0_incoming(0, false), None);
+        assert_eq!(encode_tier0_incoming(0, true), None);
+        assert_eq!(encode_tier0_incoming(0x102, false), None);
+        assert_eq!(encode_tier0_incoming(1u64 << 33, false), None);
+
+        for (at_off, is_guarded) in [(4, false), (0x40_0040, true), (((1u64 << 31) - 1) << 2, true)] {
+            let enc = encode_tier0_incoming(at_off, is_guarded).expect("valid tier0 incoming site");
+            assert_ne!(enc, 0);
+            assert_eq!(decode_tier0_incoming(enc), Some((at_off, is_guarded)));
+        }
+    }
+
+    #[test]
+    fn tier0_guard_forward_successor_predicate() {
+        use super::runtime_cache_s1::guard_forward_successor;
+
+        let mut dead = test_block(0x40_1000, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
+        dead.flags = cache::TIER0 | cache::GUARDED;
+        dead.code = 0x100;
+        let stub = u64::from(dead.code) - u64::from(dead.guard_lead());
+
+        let mut live = test_block(0x40_1000, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
+        live.flags = cache::GUARDED;
+        live.code = 0x400;
+
+        // Live non-superseded Tier-0 must NOT forward while its generations are live.
+        assert!(!guard_forward_successor(&dead, &live, stub, cache::BLOCK_READY, true, false));
+        // Once `BLOCK_SUPERSEDED` is set on `dead`, guard forwarding is allowed even while generations are live.
+        assert!(guard_forward_successor(
+            &dead,
+            &live,
+            stub,
+            cache::BLOCK_READY | cache::BLOCK_SUPERSEDED,
+            true,
+            false,
+        ));
+        // Classic generation-retired (`!gens_live`) also forwards.
+        assert!(guard_forward_successor(&dead, &live, stub, cache::BLOCK_READY, false, false));
+
+        // Unready `dead`, wrong `stub`, dead `live`, or superseded `live` must be refused.
+        assert!(!guard_forward_successor(&dead, &live, stub, cache::BLOCK_UNREADY | cache::BLOCK_SUPERSEDED, true, false));
+        assert!(!guard_forward_successor(&dead, &live, stub + 4, cache::BLOCK_READY | cache::BLOCK_SUPERSEDED, true, false));
+        assert!(!guard_forward_successor(&dead, &live, stub, cache::BLOCK_READY | cache::BLOCK_SUPERSEDED, true, true));
+
+        let mut live_sup = live;
+        live_sup.state = cache::BLOCK_READY | cache::BLOCK_SUPERSEDED;
+        assert!(!guard_forward_successor(
+            &dead,
+            &live_sup,
+            stub,
+            cache::BLOCK_READY | cache::BLOCK_SUPERSEDED,
+            true,
+            false,
+        ));
+    }
 }

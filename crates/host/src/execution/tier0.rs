@@ -83,12 +83,12 @@ impl Drop for Workers {
     }
 }
 
-fn performance_cores() -> usize {
+fn efficiency_cores() -> usize {
     let (mut value, mut len) = (0i32, size_of::<i32>());
     // SAFETY: `value` and `len` point to valid local storage for read-only sysctl query.
     let rc = unsafe {
         libc::sysctlbyname(
-            c"hw.perflevel0.physicalcpu".as_ptr(),
+            c"hw.perflevel1.physicalcpu".as_ptr(),
             (&raw mut value).cast(),
             &mut len,
             std::ptr::null_mut(),
@@ -98,19 +98,19 @@ fn performance_cores() -> usize {
     if rc == 0 && value > 0 {
         value as usize
     } else {
-        std::thread::available_parallelism().map_or(1, |n| n.get())
+        1
     }
 }
 
-/// Cap promotion worker pool to one E-core utility thread per VM to avoid perturbing P-core vCPUs.
-const WORKERS: usize = 1;
+/// Cap promotion worker pool at 3 E-core utility threads per VM (`efficiency_cores().min(n)`).
+const MAX_WORKERS: usize = 3;
 
 /// Zero busy-wait: workers block cleanly on `Condvar` when rings are empty.
 const SPIN: Duration = Duration::ZERO;
 
 impl Workers {
     pub(crate) fn start(template: &Compiler, backing: &Backing) -> Result<Arc<Self>> {
-        let threads = performance_cores().saturating_sub(backing.n).clamp(1, WORKERS);
+        let threads = efficiency_cores().min(backing.n).clamp(1, MAX_WORKERS);
         let shared = Arc::new(Shared {
             memory: backing.memory.clone(),
             n: backing.n,
@@ -458,4 +458,17 @@ fn compile(compiler: &mut Compiler, area: Area, r: &Request) -> Result<(u32, u64
         ) => (rings::POOLED, rings::pooled(position, block.guest_bytes)),
         _ => (rings::SYNC, 0),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ecore_worker_scaling_bounds() {
+        let e = efficiency_cores();
+        assert!(e >= 1);
+        assert_eq!(e.min(1).clamp(1, MAX_WORKERS), 1);
+        assert!((1..=MAX_WORKERS).contains(&e.min(4).clamp(1, MAX_WORKERS)));
+    }
 }

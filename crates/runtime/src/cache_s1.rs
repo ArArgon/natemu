@@ -7,9 +7,9 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use natemu_abi::{
     execution::cache::{
         BLOCK_DEAD, BLOCK_NO_PROMOTE, BLOCK_PROMOTING, BLOCK_READY, BLOCK_SUPERSEDED,
-        BLOCK_UNREADY, BLOCK_UNSHAREABLE, BLOCK_UNUSED_FLAGS, Block, DEAD, INSTANCE, INTERPRETED,
-        RELOCATABLE, STEP, SYSTEM, TAIL_FLAG, TIER0, TRANSLATION, WALK_GLOBAL, shares,
-        store::GEN_ROLLED,
+        BLOCK_UNREADY, BLOCK_UNSHAREABLE, BLOCK_UNUSED_FLAGS, Block, DEAD, GUARDED, INSTANCE,
+        INTERPRETED, PIC, RELOCATABLE, STEP, SYSTEM, TAIL_FLAG, TIER0, TRANSLATION, WALK_GLOBAL,
+        shares, store::GEN_ROLLED,
     },
     fkeys, pic,
     shared::{Probe, Published, Table},
@@ -402,6 +402,59 @@ pub unsafe fn clear_promoting(b_ptr: *mut Block) {
     unsafe {
         AtomicU32::from_ptr(&raw mut (*b_ptr).state).fetch_and(!BLOCK_PROMOTING, Ordering::Release)
     };
+}
+
+/// Packs an incoming Tier-0 direct branch site `(code_offset, is_guarded)` into one non-zero `u32`,
+/// returning `None` if `at_off` is zero, unaligned, or exceeds the 8 GiB word-index range.
+#[allow(dead_code)]
+#[inline(always)]
+pub const fn encode_tier0_incoming(at_off: u64, is_guarded: bool) -> Option<u32> {
+    if at_off == 0 || (at_off & 3) != 0 {
+        return None;
+    }
+    let word_idx = at_off >> 2;
+    if word_idx >= (1u64 << 31) {
+        return None;
+    }
+    Some(((word_idx as u32) << 1) | if is_guarded { 1 } else { 0 })
+}
+
+/// Decodes a packed incoming Tier-0 direct branch site from [`encode_tier0_incoming`].
+#[allow(dead_code)]
+#[inline(always)]
+pub const fn decode_tier0_incoming(packed: u32) -> Option<(u64, bool)> {
+    if packed == 0 {
+        return None;
+    }
+    Some((((packed >> 1) as u64) << 2, (packed & 1) != 0))
+}
+
+/// U6 / Tier-0 guard forwarding successor predicate: `dead` may forward its guard stub to `live`
+/// when `dead` is ready and retired by generation (`!dead_gens_live`) or Tier-0 supersession
+/// (`BLOCK_SUPERSEDED`), and `live` is a non-dead, non-superseded matching guarded block.
+#[allow(dead_code)]
+#[inline(always)]
+pub fn guard_forward_successor(
+    dead: &Block,
+    live: &Block,
+    stub: u64,
+    dead_state: u32,
+    dead_gens_live: bool,
+    live_dead: bool,
+) -> bool {
+    let pic = dead.flags & PIC != 0;
+    dead.flags & (GUARDED | TAIL_FLAG) == GUARDED
+        && stub == u64::from(dead.code).wrapping_sub(u64::from(dead.guard_lead()))
+        && live.flags & (GUARDED | TAIL_FLAG | INSTANCE) == GUARDED
+        && live.flags & PIC == dead.flags & PIC
+        && if pic { (dead.rip ^ live.rip) & 0xfff == 0 } else { dead.rip == live.rip }
+        && dead.context == live.context
+        && (live.spec == 0 || live.spec == dead.spec)
+        && !core::ptr::eq(dead, live)
+        && dead_state & BLOCK_READY != 0
+        && (!dead_gens_live || (dead_state & BLOCK_SUPERSEDED != 0))
+        && !live_dead
+        && state_acquire(live) & BLOCK_SUPERSEDED == 0
 }
 
 /// Verifies `gen_wrapped == 0`, no sampled/current generation equals `GEN_ROLLED`, and every active source page holds
