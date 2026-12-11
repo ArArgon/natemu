@@ -471,7 +471,41 @@ fn placed_inner(s: &mut State, c: &Completion) -> Result<(), usize> {
         });
     };
 
-    if let Some(existing_t1) = cache::l2_holds_tier1(c.rip, c.context, gpa0, |va| {
+    let origin_is_trans = origin_block(c, s.generation)
+        .is_some_and(|origin| origin.flags & cache::TRANSLATION != 0);
+    if origin_is_trans {
+        if let (Some(t1_trans), _) = cache::template(c.rip, gpa0, c.context, |va| {
+            if same_ctx_slot {
+                match page_record::answer_peek(s, va) {
+                    Some((g, f)) => cache::MappedPage::Ok(g, f),
+                    None => cache::MappedPage::No,
+                }
+            } else {
+                cache::MappedPage::Unknown
+            }
+        }) && t1_trans.flags & (cache::TRANSLATION | cache::TIER0) == cache::TRANSLATION
+            && !cache::is_superseded(t1_trans)
+        {
+            let t1_id = cache::id_of(t1_trans);
+            if let Some(origin) = origin_block(c, s.generation) {
+                if !cache::is_superseded(origin) {
+                    cache::mark_superseded(origin);
+                    cache::control().tier0_stats.promotes_upgraded += 1;
+                }
+                cache::clear_promoting(origin);
+                cache::forward_tier0(c.tier0_id, t1_id, s.generation);
+            }
+            if same_ctx_slot
+                && admit(s, t1_id, c.rip, s.generation, false) == cache::Admit::Yes
+                && !at_breakpoint(&s.cpu, c.rip)
+                && cache::shared_at(t1_trans, c.rip, walk).is_ok()
+            {
+                cache::select_l1(c.context);
+                cache::fill_l1(c.rip, t1_id, walk);
+            }
+            return Err(count::DROP_L2);
+        }
+    } else if let Some(existing_t1) = cache::l2_holds_tier1(c.rip, c.context, gpa0, |va| {
         same_ctx_slot.then(|| page_record::answer_peek(s, va)).flatten()
     }) {
         if let Some(origin) = origin_block(c, s.generation) {
@@ -479,6 +513,7 @@ fn placed_inner(s: &mut State, c: &Completion) -> Result<(), usize> {
                 cache::mark_superseded(origin);
                 cache::control().tier0_stats.promotes_upgraded += 1;
             }
+            cache::clear_promoting(origin);
             cache::forward_tier0(c.tier0_id, existing_t1, s.generation);
         }
         return Err(count::DROP_L2);

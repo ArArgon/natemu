@@ -15375,4 +15375,201 @@ mod tests {
             "Tier-1 TRANSLATION must win after upgrading Tier-0 TRANSLATION"
         );
     }
+
+    #[test]
+    fn tier0_share_normalization_and_entry_liveness_regressions() {
+        use super::runtime_cache_s1::{
+            block_entry_live, mark_no_promote, mark_superseded, normalize_tier0_share,
+            share_stale_fallthrough, tier0_share_original_word,
+        };
+        use natemu_abi::{
+            execution::{ENTRY_OFFSET, LinkPoint, MAX_LINK_POINTS, NOP, cache::MAX_RELOCS},
+            pic,
+            tier0::{EmitConfig, MAX_SITES, compile_block_with_relocs},
+        };
+        use std::cell::UnsafeCell;
+        use std::sync::atomic::AtomicU32;
+
+        // Emit a relocatable Tier-0 block (`nop; jmp +0x10`) and simulate live source patching (`bypass_tier0_prologue`
+        // at `ENTRY_OFFSET` + 4-word `far_stub` at `relink_stub`), verifying `cache::share` normalization recovers
+        // eligible, rewritable, and provable PIC code without falsely forcing `ShareOutcome::Stale -> STEP`.
+        let rip = 0x7000_1234_5600u64;
+        let cfg = EmitConfig::for_runtime(256, 2, 0x2000);
+        let mut code = vec![0u8; 4096];
+        let mut sites = [unsafe { core::mem::zeroed() }; MAX_SITES];
+        let mut links = [LinkPoint::NONE; MAX_LINK_POINTS];
+        let mut relocs = [0u32; MAX_RELOCS as usize];
+        let emitted = compile_block_with_relocs(
+            rip,
+            &[0x90, 0xeb, 0x10],
+            &cfg,
+            &mut code,
+            &mut sites,
+            &mut links,
+            &mut relocs,
+        )
+        .expect("tier0 emit");
+        assert!(emitted.relocatable);
+        assert_ne!(emitted.relink_stub_off, 0);
+
+        let size = emitted.code_len as usize;
+        let mut source_words = code[..size].to_vec();
+        let entry_off = ENTRY_OFFSET as usize;
+        // Patch `ENTRY_OFFSET` as `bypass_tier0_prologue` does (`b +28`) and patch `relink_stub` (`far_stub`).
+        let b_body: u32 = 0x1400_0007;
+        source_words[entry_off..entry_off + 4].copy_from_slice(&b_body.to_le_bytes());
+        let rs = emitted.relink_stub_off as usize;
+        for (i, w) in [0xd280_0001u32, 0xf2a0_0001, 0xf2c0_0001, 0xd61f_0020].iter().enumerate() {
+            source_words[rs + i * 4..rs + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+
+        let mut at = source_words.clone();
+        normalize_tier0_share(&mut at, true, emitted.relink_stub_off);
+        assert_eq!(u32::from_le_bytes(at[entry_off..entry_off + 4].try_into().unwrap()), NOP);
+        for i in 0..4 {
+            assert_eq!(u32::from_le_bytes(at[rs + i * 4..rs + i * 4 + 4].try_into().unwrap()), NOP);
+        }
+        let rel = &relocs[..emitted.relocs_len];
+        let mut pic_links = [LinkPoint::NONE; MAX_LINK_POINTS];
+        pic_links[..emitted.links_len].copy_from_slice(&links[..emitted.links_len]);
+        pic::eligible(&at, rel, &pic_links, rip, false).expect("normalized Tier-0 must remain PIC-eligible");
+        pic::rewrite(&mut at, rel, &mut pic_links, rip, false).expect("pic::rewrite");
+        let word_at = |buf: &[u8], o: usize| u32::from_le_bytes(buf[o..o + 4].try_into().unwrap());
+        assert!(pic::proved(
+            |o| {
+                tier0_share_original_word(o, true, emitted.relink_stub_off)
+                    .unwrap_or_else(|| word_at(&source_words, o))
+            },
+            |o| word_at(&at, o),
+            size,
+            rel,
+            &pic_links,
+            rip,
+            emitted.dispatch_exit,
+            false,
+        ));
+
+        // Superseded blocks are rejected by `block_entry_live` (`shared_fast` & `reused`), while `share_stale_fallthrough`
+        // keeps superseded blocks on live marked pages out of `ReuseOutcome::Stale -> STEP`.
+        let gens = [const { AtomicU32::new(1) }; 8];
+        let b_live = UnsafeCell::new(test_block(rip, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY));
+        unsafe { mark_no_promote(b_live.get()) };
+        assert!(block_entry_live(unsafe { &*b_live.get() }, &gens, 0));
+
+        unsafe { mark_superseded(b_live.get()) };
+        let b_sup = unsafe { &*b_live.get() };
+        assert!(!block_entry_live(b_sup, &gens, 0));
+        assert!(share_stale_fallthrough(b_sup, true, false, false, &gens, 0, true));
+        assert!(!share_stale_fallthrough(b_sup, false, false, false, &gens, 0, true));
+        assert!(!share_stale_fallthrough(b_sup, true, false, false, &gens, 0, false));
+        let b_dead = test_block(rip, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED);
+        assert!(!share_stale_fallthrough(&b_dead, true, false, false, &gens, 0, true));
+    }
+
+    #[test]
+    fn copy_pooled_filtered_relocs_keeps_moves_when_earlier_literal_dropped() {
+        use super::runtime_cache_s1::filter_pooled_relocs;
+        use natemu_abi::{
+            code_object::Site,
+            execution::{LinkPoint, MAX_LINK_POINTS, RELOC_MOVE, cache::MAX_RELOCS},
+            pool::{Entry, Parts, Refusal, decode},
+        };
+
+        // Construct a pooled entry where a literal spanning past `head_len` (`off = 0x4c`, end `0x54 > 0x50`, dropped)
+        // precedes a cold `RELOC_MOVE` (`off = 0x58`, kept by `r & RELOC_MOVE != 0`) in ascending `e.tables()` order.
+        let head_len = 0x50usize;
+        let lit_hot = (0x10u32 / 4) << 6; // end = 0x18 <= 0x50 -> kept
+        let lit_edge = (0x4cu32 / 4) << 6; // !RELOC_MOVE, end = 0x54 > 0x50 -> dropped
+        let mov_after = ((0x58u32 / 4) << 6) | RELOC_MOVE | 20; // kept
+        let raw_relocs = [lit_hot, lit_edge, mov_after];
+
+        let mut site: Site = unsafe { core::mem::zeroed() };
+        site.guest_offset = 4;
+        site.native_offset = 0x10;
+        let site_bytes = unsafe {
+            std::slice::from_raw_parts((&raw const site).cast::<u8>(), size_of::<Site>())
+        };
+        let parts = Parts {
+            rip: 0x7ff0_570e_f6e0,
+            context: 3,
+            guest_bytes: 25,
+            sti_first: false,
+            links: [LinkPoint::NONE; MAX_LINK_POINTS],
+            dispatch_exit: 0,
+            rep_exits: 0,
+            code: &[0x90u8; 0x70],
+            sites: site_bytes,
+            relocs: &raw_relocs,
+            prefix: &[0x90u8; 25],
+        };
+        let mut buf = vec![0u8; parts.entry_bytes().unwrap()];
+        let n = parts.encode(0x100, &mut buf).unwrap();
+        let entry: Entry<'_> = match decode(&buf[..n]) {
+            Ok(e) => e,
+            Err(r) => panic!("decode refused: {r:?}"),
+        };
+
+        let mut filtered = [0u32; MAX_RELOCS as usize];
+        let kept = filter_pooled_relocs(entry.relocs_count(), |i| entry.reloc(i), head_len, &mut filtered)
+            .expect("filter must fit");
+        assert_eq!(kept, 2);
+        assert_eq!(&filtered[..kept], &[lit_hot, mov_after]);
+
+        // Assembling `sites_bytes` (`entry.tables()[..sites_bytes]`) + `&filtered[..kept]` keeps `mov_after`
+        // at slot 1, whereas raw `entry.tables()` previously left the dropped literal `lit_edge` at slot 1.
+        let sites_bytes = size_of::<Site>() * entry.sites_count();
+        let raw_tables = entry.tables();
+        let raw_slot1 = u32::from_le_bytes(raw_tables[sites_bytes + 4..sites_bytes + 8].try_into().unwrap());
+        assert_eq!(raw_slot1, lit_edge, "raw tables has dropped literal ahead of mov_after");
+
+        let mut fixed_tail = Vec::with_capacity(sites_bytes + kept * 4);
+        fixed_tail.extend_from_slice(&raw_tables[..sites_bytes]);
+        for &r in &filtered[..kept] {
+            fixed_tail.extend_from_slice(&r.to_le_bytes());
+        }
+        let fixed_slot1 = u32::from_le_bytes(fixed_tail[sites_bytes + 4..sites_bytes + 8].try_into().unwrap());
+        assert_eq!(fixed_slot1, mov_after);
+
+        let mut small = [0u32; 1];
+        assert_eq!(filter_pooled_relocs(entry.relocs_count(), |i| entry.reloc(i), head_len, &mut small), None);
+        let _ = Refusal::Malformed;
+    }
+
+    #[test]
+    fn shared_target_and_share_require_relocatable_flag() {
+        use super::runtime_cache_s1::{
+            mark_superseded, mark_unshareable, share_block_relocatable, shared_target_block_eligible,
+        };
+        use std::cell::UnsafeCell;
+
+        // `0x...f6e0` (Tier-0 PIC|TRANSLATION) exiting to `0x...f6e4` (`RELOCATABLE == 0`): both
+        // `shared_target_block_eligible` and `share_block_relocatable` must reject non-`RELOCATABLE` targets so
+        // unrelocated code is never stamped `TRANSLATION | PIC`.
+        let src_flags = cache::TIER0 | cache::TRANSLATION | cache::PIC;
+        let rip = 0x7fe6_084e_f6e4;
+        let non_reloc = test_block(rip, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
+        assert!(!share_block_relocatable(&non_reloc));
+        assert!(!shared_target_block_eligible(src_flags, &non_reloc, rip));
+
+        let mut guarded_only = test_block(rip, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
+        guarded_only.flags = cache::GUARDED;
+        assert!(!share_block_relocatable(&guarded_only));
+        assert!(!shared_target_block_eligible(src_flags, &guarded_only, rip));
+
+        let reloc_cell = UnsafeCell::new(test_block(rip, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY));
+        unsafe { (*reloc_cell.get()).flags = cache::RELOCATABLE | cache::GUARDED };
+        let reloc = unsafe { &*reloc_cell.get() };
+        assert!(share_block_relocatable(reloc));
+        assert!(shared_target_block_eligible(src_flags, reloc, rip));
+        assert!(!shared_target_block_eligible(src_flags, reloc, rip + 4));
+
+        // Superseded or unshareable targets are also rejected cleanly.
+        let sup_cell = UnsafeCell::new(*reloc);
+        unsafe { mark_superseded(sup_cell.get()) };
+        assert!(!shared_target_block_eligible(src_flags, unsafe { &*sup_cell.get() }, rip));
+
+        let unshare_cell = UnsafeCell::new(*reloc);
+        unsafe { mark_unshareable(unshare_cell.get()) };
+        assert!(!shared_target_block_eligible(src_flags, unsafe { &*unshare_cell.get() }, rip));
+    }
 }

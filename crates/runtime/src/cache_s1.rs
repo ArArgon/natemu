@@ -1836,3 +1836,111 @@ pub fn pc_hint_seed(ways: &mut [u32; 4], id: u32) -> bool {
     }
     false
 }
+
+/// Returns the admitted `NOP` word when `o` lies inside a shared Tier-0 block's patchable entry slot (`ENTRY_OFFSET`)
+/// or 4-word `relink_stub` (`far_stub`), so `pic::proved` compares against pristine admitted `NOP`s even when the
+/// live source block already had `bypass_tier0_prologue` patched.
+#[inline(always)]
+pub fn tier0_share_original_word(o: usize, is_tier0: bool, relink_stub: u32) -> Option<u32> {
+    if !is_tier0 {
+        return None;
+    }
+    let entry_off = natemu_abi::execution::ENTRY_OFFSET as usize;
+    let relink_start = if relink_stub != 0 { relink_stub as usize } else { usize::MAX };
+    (o == entry_off || (relink_start != usize::MAX && o >= relink_start && o < relink_start + 16))
+        .then_some(natemu_abi::execution::NOP)
+}
+
+/// Normalizes a shared Tier-0 block copy (`at`) by resetting `ENTRY_OFFSET` and any 4-word `relink_stub` back to
+/// `NOP` so the template starts unpatched regardless of prior `bypass_tier0_prologue` writes on the source.
+#[inline(always)]
+pub fn normalize_tier0_share(at: &mut [u8], is_tier0: bool, relink_stub: u32) {
+    if !is_tier0 {
+        return;
+    }
+    let nop = natemu_abi::execution::NOP.to_le_bytes();
+    let entry_off = natemu_abi::execution::ENTRY_OFFSET as usize;
+    if let Some(slot) = at.get_mut(entry_off..entry_off + 4) {
+        slot.copy_from_slice(&nop);
+    }
+    if relink_stub != 0 {
+        let relink_start = relink_stub as usize;
+        if let Some(stub) = at.get_mut(relink_start..relink_start + 16) {
+            for w in stub.chunks_exact_mut(4) {
+                w.copy_from_slice(&nop);
+            }
+        }
+    }
+}
+
+/// Filters pooled relocations for placed head length `len`, keeping all `RELOC_MOVE` entries and literal entries
+/// completely contained within `len`, returning `None` if `kept` would overflow `out`.
+#[inline(always)]
+pub fn filter_pooled_relocs(
+    count: usize,
+    mut reloc_at: impl FnMut(usize) -> u32,
+    len: usize,
+    out: &mut [u32],
+) -> Option<usize> {
+    let mut kept = 0;
+    for i in 0..count {
+        let r = reloc_at(i);
+        if r & natemu_abi::execution::RELOC_MOVE != 0 || (r >> 6) as usize * 4 + 8 <= len {
+            if kept == out.len() {
+                return None;
+            }
+            out[kept] = r;
+            kept += 1;
+        }
+    }
+    Some(kept)
+}
+
+/// Returns whether `b` is ready, live by page generations, non-dead, and non-superseded for lookup/reuse entry.
+#[inline(always)]
+pub fn block_entry_live(b: &Block, gens: &[AtomicU32], gen_wrapped: u64) -> bool {
+    state_acquire(b) & (BLOCK_READY | BLOCK_DEAD | BLOCK_SUPERSEDED) == BLOCK_READY
+        && gens_live_in(gens, b, gen_wrapped)
+        && b.flags & DEAD == 0
+}
+
+/// Returns whether a `ShareOutcome::Stale` in `reused` should fall through to local compilation rather than forcing
+/// single-step (`STEP`) execution (only page invalidation / dead template forces `STEP`; superseded Tier-0 on live
+/// marked pages falls through cleanly).
+#[inline(always)]
+pub fn share_stale_fallthrough(
+    b: &Block,
+    fetch0_marked: bool,
+    crosses: bool,
+    fetch1_marked: bool,
+    gens: &[AtomicU32],
+    gen_wrapped: u64,
+    same_epoch: bool,
+) -> bool {
+    same_epoch
+        && fetch0_marked
+        && (!crosses || fetch1_marked)
+        && gens_live_in(gens, b, gen_wrapped)
+        && state_acquire(b) & BLOCK_DEAD == 0
+        && b.flags & DEAD == 0
+}
+
+/// Returns whether `b` carries the `RELOCATABLE` flag required before position-independent sharing (`cache::share`).
+#[inline(always)]
+pub fn share_block_relocatable(b: &Block) -> bool {
+    b.flags & RELOCATABLE != 0
+}
+
+/// Pure block predicate for `shared_target_eligible`: a `PIC | TRANSLATION | INSTANCE` source may lazily share a
+/// non-shared, non-superseded, non-unshareable, `RELOCATABLE` target matching `rip`.
+#[inline(always)]
+pub fn shared_target_block_eligible(source_flags: u32, target: &Block, rip: u64) -> bool {
+    const SHARED_MASK: u32 = PIC | TRANSLATION | INSTANCE;
+    source_flags & SHARED_MASK != 0
+        && share_block_relocatable(target)
+        && target.flags
+            & (SHARED_MASK | SYSTEM | STEP | DEAD | TAIL_FLAG | INTERPRETED)
+            == 0
+        && state_acquire(target) & (BLOCK_SUPERSEDED | BLOCK_UNSHAREABLE) == 0
+        && target.rip == rip
+}

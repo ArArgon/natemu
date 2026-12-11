@@ -1177,27 +1177,14 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
     }
 }
 
-const SHARED_TARGET_MASK: u32 = cache::PIC | cache::TRANSLATION | cache::INSTANCE;
-
 fn shared_target_eligible(
     source_flags: u32,
     target: &'static Block,
     rip: u64,
     cpu: &natemu_abi::execution::Cpu,
 ) -> bool {
-    source_flags & SHARED_TARGET_MASK != 0
+    crate::cache_s1::shared_target_block_eligible(source_flags, target, rip)
         && !cache::any_limit()
-        && target.flags
-            & (SHARED_TARGET_MASK
-                | cache::SYSTEM
-                | cache::STEP
-                | cache::DEAD
-                | cache::TAIL_FLAG
-                | area::INTERPRETED)
-            == 0
-        && !cache::is_superseded(target)
-        && target.rip == rip
-        && !cache::is_unshareable(target)
         && cache::shares(target.context)
         && !at_breakpoint(cpu, rip)
 }
@@ -2866,10 +2853,8 @@ fn shared_fast(
         }
         cache::WALK_GLOBAL
     };
-    if cache::state_acquire(t) & (cache::BLOCK_READY | cache::BLOCK_DEAD) != cache::BLOCK_READY
-        || !cache::gens_live(t)
-        || t.flags & cache::DEAD != 0
-        || check && !cache::entry_checked(t, rip)
+    if !cache::entry_live(t)
+        || (check && !cache::entry_checked(t, rip))
     {
         return None;
     }
@@ -3347,10 +3332,7 @@ unsafe fn reused(
             return ReuseOutcome::Flushed;
         }
         let b = cache::block_by_id(b_id);
-        let b_live = cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD)
-            == cache::BLOCK_READY
-            && cache::gens_live(b)
-            && b.flags & cache::DEAD == 0;
+        let b_live = cache::entry_live(b);
         refused |= !b_live || (crosses && s.fetch[1] != b.source_gpa[1]);
         let kind = if refused {
             Some(0)
@@ -3377,9 +3359,19 @@ unsafe fn reused(
                     | cache::ShareOutcome::Full
                     | cache::ShareOutcome::TooBig => None,
                     cache::ShareOutcome::Stale => {
-                        unwalk(s);
-                        crate::perf::leave(p);
-                        return ReuseOutcome::Stale;
+                        if cache::share_stale_fallthrough(
+                            b,
+                            cache::marked(s.fetch[0]),
+                            crosses,
+                            cache::marked(s.fetch[1]),
+                            s.generation == missed,
+                        ) {
+                            None
+                        } else {
+                            unwalk(s);
+                            crate::perf::leave(p);
+                            return ReuseOutcome::Stale;
+                        }
                     }
                     cache::ShareOutcome::Flushed => {
                         unwalk(s);

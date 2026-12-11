@@ -612,6 +612,14 @@ pub fn page_gen(gpa: u64) -> &'static AtomicU32 {
 pub fn gens_live(b: &Block) -> bool {
     crate::cache_s1::gens_live_in(page_gens(), b, gen_wrapped())
 }
+/// Ready, generation-live, non-dead, non-superseded check for entry/reuse paths.
+pub fn entry_live(b: &Block) -> bool {
+    crate::cache_s1::block_entry_live(b, page_gens(), gen_wrapped())
+}
+/// Whether a `ShareOutcome::Stale` in `reused` should fall through locally rather than forcing `STEP`.
+pub fn share_stale_fallthrough(b: &Block, fetch0_marked: bool, crosses: bool, fetch1_marked: bool, same_epoch: bool) -> bool {
+    crate::cache_s1::share_stale_fallthrough(b, fetch0_marked, crosses, fetch1_marked, page_gens(), gen_wrapped(), same_epoch)
+}
 fn store_bump_gen(gpa: u64) {
     let header = store_header();
     let gw = unsafe { AtomicU64::from_ptr(&raw mut (*header).gen_wrapped) };
@@ -1753,6 +1761,7 @@ pub fn has_lookup_candidate(rip: u64, gpa0: u64, context: u64) -> bool {
 pub use crate::cache_s1::{Admit, BlockSnapshot, LookupBail, Mapped};
 
 /// Verifies `snap.page_generations` against `PAGE_GENS` using active `gen_wrapped`.
+#[cfg(feature = "io-test-hooks")]
 pub fn gens_live_snap(snap: &BlockSnapshot) -> bool {
     crate::cache_s1::pages_live_in(page_gens(), [snap.paddr, snap.paddr2], snap.page_generations, gen_wrapped())
 }
@@ -3062,11 +3071,7 @@ pub fn share(
         return ShareOutcome::Stale;
     }
     let is_tier0 = t0.flags & TIER0 != 0;
-    const NOP: u32 = 0xd503_201f;
-    if is_tier0 && word(u64::from(t0.code) + u64::from(natemu_abi::execution::ENTRY_OFFSET)) != NOP {
-        return ShareOutcome::Stale;
-    }
-    if run_tested(t0) {
+    if !crate::cache_s1::share_block_relocatable(t0) || run_tested(t0) {
         unsafe { crate::cache_s1::mark_unshareable(block_ptr_by_id(t_id)) };
         return ShareOutcome::Ineligible;
     }
@@ -3134,7 +3139,11 @@ pub fn share(
             admitted[2 * k + 1] = (svc_slot(t, p), pic::SVC_LINK);
         }
         let probe_branch = |o: u64| probe_branch(from + o);
+        let relink_stub = t.relink_stub;
         let original = |o: usize| {
+            if let Some(w) = crate::cache_s1::tier0_share_original_word(o, is_tier0, relink_stub) {
+                return w;
+            }
             if probe_branch(o as u64) {
                 return natemu_abi::execution::DISPATCH_PLACEHOLDER;
             }
@@ -3155,12 +3164,10 @@ pub fn share(
                 (write_base + from) as *const u8,
                 size,
             );
-            let entry_off = natemu_abi::execution::ENTRY_OFFSET as usize;
-            let entry_nop = at.get(entry_off..entry_off + 4)
-                .is_some_and(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]) == NOP);
-            if is_tier0 && (is_superseded(t) || !entry_nop) {
+            if is_tier0 && is_superseded(t) {
                 ShareBuild::Stale
             } else {
+                crate::cache_s1::normalize_tier0_share(at, is_tier0, relink_stub);
                 for &(o, w) in admitted.iter().filter(|(o, _)| *o != u64::MAX) {
                     at[o as usize..o as usize + 4].copy_from_slice(&w.to_le_bytes());
                 }
@@ -4342,7 +4349,13 @@ pub fn copy_pooled(
     );
     let lead = guard_lead(rip, e.guest_bytes, context, source_gpa, walked);
     let tables = e.tables();
-    let rec_need = (size_of::<Block>() + tables.len()) as u64;
+    let sites_bytes = size_of::<Site>() * e.sites_count();
+    let mut relocs = [0u32; MAX_RELOCS as usize];
+    let Some(count) = crate::cache_s1::filter_pooled_relocs(e.relocs_count(), |i| e.reloc(i), len, &mut relocs) else {
+        return Ok(PlaceOutcome::TooBig);
+    };
+    let relocs_bytes = 4 * count;
+    let rec_need = (size_of::<Block>() + sites_bytes + relocs_bytes) as u64;
     if !fits_empty_store_code(code_size, lead, rec_need) {
         return Ok(PlaceOutcome::TooBig);
     }
@@ -4350,17 +4363,6 @@ pub fn copy_pooled(
         return Ok(PlaceOutcome::Full);
     };
     let (start, code, hot) = (claim.start, claim.code, claim.hot);
-    let count = e.relocs_count();
-    let mut relocs = [0u32; MAX_RELOCS as usize];
-    let mut kept = 0;
-    for i in 0..count {
-        let r = e.reloc(i);
-        if r & natemu_abi::execution::RELOC_MOVE != 0 || (r >> 6) as usize * 4 + 8 <= len {
-            relocs[kept] = r;
-            kept += 1;
-        }
-    }
-    let count = kept;
     let mut links = e.links;
     let flags = RELOCATABLE
         | (count as u32) << RELOCS_SHIFT
@@ -4415,9 +4417,15 @@ pub fn copy_pooled(
         write_guard(&record);
         synchronize_code(code_write_va() + start, exec_code_va() + start, lead as usize);
     }
-    let Some((new_id, rec_end)) = (unsafe { file_unready_code(record, tables.as_ptr(), tables.len(), 0) }) else {
+    let Some((new_id, rec_end)) = (unsafe { file_unready_code(record, tables.as_ptr(), sites_bytes, relocs_bytes) }) else {
         return Ok(PlaceOutcome::Full);
     };
+    if count != 0 {
+        unsafe {
+            let reloc_dst = sites(block_by_id(new_id)).as_ptr_range().end.cast::<u8>().cast_mut();
+            copy_record(reloc_dst, relocs.as_ptr().cast(), relocs_bytes);
+        }
+    }
     let placed_hot_end = {
         let p = block_by_id(new_id);
         (p.hot_size != 0).then(|| p.hot_body() + u64::from(p.hot_size))
