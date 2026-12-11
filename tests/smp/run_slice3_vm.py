@@ -156,7 +156,7 @@ qemucache.install(smp)      # reference runs of an unchanged image are served fr
 def driver(host, runtime, fexc, text, work, extra=(), timeout=None, shape=True, launch=None, sets=()):
     """Runs one description; (returncode, stdout JSON or None, stderr). A run still going after `timeout` seconds is
     killed: returncode 'timeout'. `launch`: the case's launch file (`--launch {launch}`), `sets` (`testkit.launch.sets`)
-    over it. `shape` False: without `--code-shape` (so without the reuse check), as production runs."""
+    over it. `shape` False: without `--code-shape` (admission's code-shape check), as production runs."""
     work.mkdir(parents=True, exist_ok=True)
     (work / 'program.txt').write_text(text)
     run = program_harness.execute(program_harness.command(host, runtime, fexc, work / 'program.txt', work, launch, sets,

@@ -141,7 +141,7 @@ back after it (r8, r9, r10; then r12, r14, r15):
   and its instance run three times (at least one instance).
 Instance eviction has no case: instances are freed with the arena at a flush (stage 3), which the flush tests cover.
 Cross-vCPU reuse (the host-published template pool, chunk 3 of its plan; natemu only, run with `--pool`, block sizes default
-and 1, the reuse check on (`--code-shape`) and off; a DR7 write flushes the cache, so the next request finds no template of its
+and 1, the reuse check on (`debug.translation.check_reuse`) and off; a DR7 write flushes the cache, so the next request finds no template of its
 own and asks the pool; counts are per CPU, a peer may serve a first request too, so hits are least counts):
 - `pool-peer`: a frame at RV1 (table A), the cache flushed, the alias RV2 (table B) served from the pool: RV2's values.
 - `pool-frame`: the same bytes in another frame (RV1 -> RL, RV3 -> RLD): served by content, with RV3's values.
@@ -2490,6 +2490,8 @@ def run(a, prog, extra, host=None, runtime=None, tag='', check=True, page_mode=N
     if short in HOLD:
         host, runtime = hooks_build(a)
         options = options + ['--miss-hold', hold_spec(short, 0)]
+    if check:
+        sets['debug.translation.check_reuse'] = True
     rc, out, err = s3.driver(host or a.host, runtime or a.runtime, a.fexc, s3.smp_description(prog), work, options + extra, timeout=a.timeout,
                              sets=launch.sets(sets), shape=check, launch=a.launch)
     problems = [] if rc == 0 else [f'driver exit {rc}: {err.strip()[-300:]}']

@@ -1458,7 +1458,7 @@ pub(crate) struct Args {
     /// Deterministic frame-alias VA for isolation/deviation probes (test driver only; default OS-random per VM)
     #[arg(long, value_name = "VA", value_parser = number)]
     guest_state_alias: Option<u64>,
-    /// Admission's code-shape check on every object; also checks every answer reused at another RIP
+    /// Admission's code-shape check on every object.
     #[arg(long)]
     code_shape: bool,
     #[arg(long = "strict-unassigned")]
@@ -2067,11 +2067,11 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &natemu_launch::config::Confi
             return Err(format!("legacy_rom {gpa:#x}: nonempty bytes in whole pages inside the legacy hole, without a firmware image"));
         }
     }
-    // The VM's debug settings: the launch's, with the run's own pool and reuse check (`--code-shape` checks reuse too).
+    // The VM's debug settings: the launch's, with the run's own pool and reuse check (`debug.translation.check_reuse`, independent of `--code-shape`).
     let debug = {
         let mut d = cfg.debug.clone();
         d.pool.enabled = pool;
-        d.translation.check_reuse = code_shape || check_reuse;
+        d.translation.check_reuse = check_reuse;
         std::sync::Arc::new(d)
     };
     let backing = match args.guest_state_alias {
@@ -2511,8 +2511,8 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &natemu_launch::config::Confi
         let mut compiler = Compiler::new(Path::new(fexc), cpu, max_instructions, backing.debug())?;
         compiler.deadline = std::time::Duration::from_millis(deadline_ms);
         compiler.shape = code_shape;
-        // The suites' code-shape option also checks every answer reused at another RIP (perf chunk 4).
-        compiler.check_reuse = code_shape || check_reuse;
+        // The suites' code-shape option also checks every answer reused at another RIP (perf chunk 4) when enabled.
+        compiler.check_reuse = check_reuse;
         compiler.page_currency = page_currency;
         compiler.accurate_fp = fp;
         // PIC study: the test programs run at CPL 0 too; every privilege level's templates are shared when a second address
