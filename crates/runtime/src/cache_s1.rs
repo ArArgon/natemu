@@ -1945,6 +1945,26 @@ pub fn shared_target_block_eligible(source_flags: u32, target: &Block, rip: u64)
         && target.rip == rip
 }
 
+/// Loads `(*b_ptr).state` with `Acquire` ordering via raw `*mut Block` without forming a shared `&Block`.
+#[allow(dead_code)]
+#[inline(always)]
+pub unsafe fn state_acquire_ptr(b_ptr: *mut Block) -> u32 {
+    // SAFETY: caller ensures `b_ptr` points to a valid aligned `Block`.
+    unsafe { AtomicU32::from_ptr(&raw mut (*b_ptr).state) }.load(Ordering::Acquire)
+}
+
+/// Returns whether a store `Block` is dead (`!BLOCK_READY | BLOCK_DEAD | !gens_live | DEAD`) via raw `*mut Block`.
+#[allow(dead_code)]
+#[inline(always)]
+pub unsafe fn is_dead_ptr(b_ptr: *mut Block, gens: &[AtomicU32], gen_wrapped: u64) -> bool {
+    // SAFETY: caller ensures `b_ptr` points to a valid aligned `Block` inside the active store epoch.
+    unsafe {
+        state_acquire_ptr(b_ptr) & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
+            || !gens_live_in(gens, &*b_ptr, gen_wrapped)
+            || (*b_ptr).flags & DEAD != 0
+    }
+}
+
 /// Returns whether `b` is eligible for `bypass_tier0_prologue` / `restore_tier0_prologue` (`TIER0 | TIER0_PROLOGUE`,
 /// non-dead, and for restore non-superseded).
 #[inline(always)]

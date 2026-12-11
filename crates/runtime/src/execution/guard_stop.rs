@@ -3,7 +3,7 @@
 use super::{KICK_SGI, NativeFrame, State, cache, halt, load, resume_interrupted, stop};
 use natemu_abi::execution::cache::{
     BLOCK_DEAD, BLOCK_READY, DEAD, DISPATCH, DISPATCH_BYTES, DISPATCH_SLOT_BYTES,
-    GUARDED, head_at, region,
+    GUARDED, TIER0, head_at, region,
 };
 
 pub(super) const BRK_IMM: u64 = 0x53;
@@ -11,7 +11,8 @@ const BRK_WORD: u32 = 0xd420_0000 | (BRK_IMM as u32) << 5;
 
 pub(super) fn entry(s: &mut State, _f: &mut NativeFrame, code_id: Option<u32>) -> Option<u64> {
     let c = cache::control();
-    let [owner, trigger, layout, _word] = c.guard_stop_test;
+    let [owner, trigger, layout_word, word_spec] = c.guard_stop_test;
+    let layout = layout_word & 0xffff_ffff;
     if layout == 0 || s.cpu.rip != trigger {
         return None;
     }
@@ -108,6 +109,67 @@ pub(super) fn entry(s: &mut State, _f: &mut NativeFrame, code_id: Option<u32>) -
         let original = cache::word(branch_to);
         cache::rewrite_head(branch_to, BRK_WORD);
         cache::control().guard_stop_break = [slot_pc, u64::from(original), 0];
+        return None;
+    }
+    if layout == 5 {
+        if c.guard_stop_break[0] != 0 {
+            return None;
+        }
+        let code = code_ref();
+        let owner_block = if code.flags & TIER0 != 0 && code.rip == owner {
+            code
+        } else if let Ok((gpa0, _)) = super::fetch_walk(s, owner & !4095) {
+            cache::find_tier0_for_test(owner, code.context, gpa0)
+                .unwrap_or_else(|| fail(s, 14, owner, code.rip))
+        } else {
+            fail(s, 14, owner, code.rip)
+        };
+        if cache::state_acquire(owner_block) & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
+            || owner_block.flags & (DEAD | TIER0) != TIER0
+        {
+            fail(s, 15, u64::from(TIER0), u64::from(owner_block.flags));
+        }
+        let code_base = u64::from(owner_block.code);
+        let entry_off = u64::from(natemu_abi::execution::ENTRY_OFFSET);
+        let body_off = owner_block.body_entry_at(0);
+        let word_off = match word_spec {
+            0 | 8 => code_base + entry_off,
+            1..=6 => {
+                let off = code_base + entry_off + 4 * word_spec;
+                if off >= body_off {
+                    fail(s, 16, body_off, off);
+                }
+                off
+            }
+            7 => body_off,
+            0x10..=0x13 => {
+                if owner_block.relink_stub == 0 {
+                    fail(s, 17, 1, word_spec);
+                }
+                code_base + u64::from(owner_block.relink_stub) + 4 * (word_spec - 0x10)
+            }
+            0x20 => {
+                let Some((p_start, p_end)) = owner_block.promote_stub_offsets() else {
+                    fail(s, 18, 0, word_spec);
+                };
+                if p_end != p_start + 4 {
+                    fail(s, 18, u64::from(p_start), u64::from(p_end));
+                }
+                code_base + u64::from(p_start)
+            }
+            _ => fail(s, 19, word_spec, 0),
+        };
+        let pc = cache::exec_code_va() + word_off;
+        let original = cache::word(word_off);
+        if word_spec == 8 && original & 0xfc00_0000 != 0x1400_0000 {
+            fail(s, 20, 0x1400_0000, u64::from(original));
+        }
+        if head_word(word_off) {
+            cache::rewrite_head(word_off, BRK_WORD);
+        } else {
+            cache::rewrite(word_off, BRK_WORD);
+        }
+        cache::control().guard_stop_break = [pc, u64::from(original), 0];
         return None;
     }
     // (Layouts 1 and 2 read the private placement order, which U1 removed with the private code rows.)

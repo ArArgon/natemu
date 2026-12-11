@@ -423,9 +423,9 @@ fn guard_stop_words(spec: &str) -> std::result::Result<[u64; 4], String> {
     let [owner, trigger, layout, word] = fields.as_slice() else {
         return Err("needs four hexadecimal fields".into());
     };
-    // (Layouts 1 and 2 checked the private placement order, gone with the private code rows: 3 and 4 remain.)
-    if !matches!(layout, 3 | 4) {
-        return Err(format!("layout {layout:x}: 3 or 4"));
+    // (Layouts 1 and 2 checked the private placement order, gone with the private code rows: 3, 4 and 5 remain.)
+    if !matches!(layout, 3 | 4 | 5) {
+        return Err(format!("layout {layout:x}: 3, 4 or 5"));
     }
     Ok([*owner, *trigger, *layout, *word])
 }
@@ -562,7 +562,7 @@ mod tests {
         refused(&|d| d.pool.ring_kib = Some(64), "pool.ring_kib");
         refused(&|d| (d.pool.ring_kib, d.pool.index_slots) = (Some(1), Some(8)), "pool.ring_kib");
         refused(&|d| (d.pool.ring_kib, d.pool.index_slots) = (Some(64), Some(7)), "pool.ring_kib");
-        refused(&|d| d.translation.guard_stop = Some("1,2,5,0".into()), "translation.guard_stop");
+        refused(&|d| d.translation.guard_stop = Some("1,2,6,0".into()), "translation.guard_stop");
         refused(&|d| d.translation.guard_stop = Some("1,2,3".into()), "translation.guard_stop");
         refused(&|d| d.translation.hide_features = vec!["no-such-feature".into()], "translation.hide_features");
         refused(&|d| d.memory.fault_around = FaultAround(3), "memory.fault_around");

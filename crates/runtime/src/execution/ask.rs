@@ -90,24 +90,35 @@ fn page_peek_for_install(s: &mut State, va: u64) -> Option<(u64, u32)> {
     None
 }
 
-/// Handles `svc::PROMOTE` for `origin`: checks eligibility & L2 for an existing live Tier-1 block, otherwise posts
+/// Handles `svc::PROMOTE` for `tier0_id`: checks eligibility & L2 for an existing live Tier-1 block, otherwise posts
 /// an asynchronous promotion request and optionally waits (`debug.translation.tier0_wait`).
-pub(crate) fn promote(s: &mut State, origin: &'static Block, rip: u64) {
+pub(crate) fn promote(s: &mut State, tier0_id: u32, rip: u64) {
     bump(count::ASKS);
     take_invalidations(s);
-    if cache::is_dead(origin)
-        || cache::state_acquire(origin)
+    if tier0_id == 0 || (u64::from(tier0_id) << 4) >= cache::active_record_limit() {
+        return;
+    }
+    let origin_ptr = cache::block_ptr_by_id(tier0_id);
+    // SAFETY: `tier0_id` was validated inside `active_record_limit()`; read fields via raw `*mut Block` (no `&Block`).
+    let (flags, context, origin_gpa0, origin_guest_bytes) = unsafe {
+        (
+            (*origin_ptr).flags,
+            (*origin_ptr).context,
+            (*origin_ptr).source_gpa[0],
+            (*origin_ptr).guest_bytes,
+        )
+    };
+    if cache::is_dead_id(tier0_id)
+        || cache::state_acquire_id(tier0_id)
             & (cache::BLOCK_NO_PROMOTE
                 | cache::BLOCK_SUPERSEDED
                 | cache::BLOCK_DEAD
                 | cache::BLOCK_PROMOTING)
             != 0
-        || origin.flags & cache::TIER0 == 0
+        || flags & cache::TIER0 == 0
     {
         return;
     }
-    let context = origin.context;
-    let tier0_id = cache::id_of(origin);
     if s.cpu.code_context() != context
         || s.cpu.code_mode() != Some(CodeMode::Bits64)
         || cache::bits32(context)
@@ -116,24 +127,43 @@ pub(crate) fn promote(s: &mut State, origin: &'static Block, rip: u64) {
     {
         return;
     }
+    // Avoid posting promotion requests that are statically refused (`POOL_OFF`, `REUSE_OFF`, `reuse_fences`, or `stop_at`).
+    let (pool_mode, reuse_mode, index_slots, reuse_fences) = {
+        let ctrl = cache::control();
+        (ctrl.pool, ctrl.reuse, ctrl.pool_layout[0], ctrl.reuse_fences)
+    };
+    let min_crosses = (rip & 4095) + u64::from(origin_guest_bytes) > 4096;
+    let permanently_fenced = pool_mode == area::POOL_OFF
+        || reuse_mode == cache::REUSE_OFF
+        || index_slots == 0
+        || reuse_fences
+            .iter()
+            .any(|&f| natemu_abi::execution::reuse_fenced(rip, min_crosses, f))
+        || (s.stop_at != u64::MAX
+            && natemu_abi::execution::reuse_fenced(rip, min_crosses, [s.stop_at, s.stop_at.wrapping_add(1)]));
+    if permanently_fenced {
+        cache::mark_no_promote_id(tier0_id);
+        cache::bypass_tier0_prologue_id(tier0_id);
+        return;
+    }
     let page0 = rip & !4095;
     let Some(gpa0) = page_resolve_for_promote(s, page0) else {
         bump(count::NO_FRAME);
         cache::control().tier0_stats.promotes_dropped += 1;
         return;
     };
-    if cache::is_dead(origin)
-        || cache::state_acquire(origin)
+    if cache::is_dead_id(tier0_id)
+        || cache::state_acquire_id(tier0_id)
             & (cache::BLOCK_NO_PROMOTE
                 | cache::BLOCK_SUPERSEDED
                 | cache::BLOCK_DEAD
                 | cache::BLOCK_PROMOTING)
             != 0
-        || gpa0 != origin.source_gpa[0]
+        || gpa0 != origin_gpa0
     {
         return;
     }
-    if origin.flags & cache::TRANSLATION != 0 {
+    if flags & cache::TRANSLATION != 0 {
         if let (Some(t1_trans), _) = cache::template(rip, gpa0, context, |va| {
             match page_resolve_for_promote(s, va) {
                 Some(gpa1) => cache::MappedPage::Ok(gpa1, 0),
@@ -142,20 +172,21 @@ pub(crate) fn promote(s: &mut State, origin: &'static Block, rip: u64) {
         }) && t1_trans.flags & (cache::TRANSLATION | cache::TIER0) == cache::TRANSLATION
             && !cache::is_superseded(t1_trans)
         {
+            let t1_id = cache::id_of(t1_trans);
             bump(count::IN_L2);
-            if !cache::is_superseded(origin) {
-                cache::mark_superseded(origin);
+            if !cache::is_superseded_id(tier0_id) {
+                cache::mark_superseded_id(tier0_id);
                 cache::control().tier0_stats.promotes_upgraded += 1;
             }
-            cache::forward_tier0(tier0_id, cache::id_of(t1_trans), s.generation);
+            cache::forward_tier0(tier0_id, t1_id, s.generation);
             return;
         }
     } else if let Some(tier1_id) =
         cache::l2_holds_tier1(rip, context, gpa0, |va| page_record::answer_peek(s, va))
     {
         bump(count::IN_L2);
-        if !cache::is_superseded(origin) {
-            cache::mark_superseded(origin);
+        if !cache::is_superseded_id(tier0_id) {
+            cache::mark_superseded_id(tier0_id);
             cache::control().tier0_stats.promotes_upgraded += 1;
         }
         cache::forward_tier0(tier0_id, tier1_id, s.generation);
@@ -171,8 +202,8 @@ pub(crate) fn promote(s: &mut State, origin: &'static Block, rip: u64) {
         u64::MAX
     };
     // Re-check origin currency after page-1 walk in case `fetch_walk` hit an A-bit kill or generation move.
-    if cache::is_dead(origin)
-        || cache::state_acquire(origin)
+    if cache::is_dead_id(tier0_id)
+        || cache::state_acquire_id(tier0_id)
             & (cache::BLOCK_NO_PROMOTE
                 | cache::BLOCK_SUPERSEDED
                 | cache::BLOCK_DEAD
@@ -181,14 +212,14 @@ pub(crate) fn promote(s: &mut State, origin: &'static Block, rip: u64) {
     {
         return;
     }
-    if !cache::claim_promoting(origin) {
+    if !cache::claim_promoting_id(tier0_id) {
         return;
     }
     let Some(seq) = post(s, rip, context, [gpa0, gpa1], tier0_id) else {
-        cache::clear_promoting(origin);
+        cache::clear_promoting_id(tier0_id);
         return;
     };
-    cache::bypass_tier0_prologue(origin);
+    cache::bypass_tier0_prologue_id(tier0_id);
     if cache::control().tier0_wait != 0 {
         wait(s, seq);
     }
@@ -279,24 +310,22 @@ pub(crate) fn install(s: &mut State) {
     }
 }
 
-fn origin_block(c: &Completion, current_generation: u64) -> Option<&'static Block> {
+fn origin_block_id(c: &Completion, current_generation: u64) -> Option<u32> {
     if c.generation != current_generation || c.tier0_id == 0 {
         return None;
     }
     if (u64::from(c.tier0_id) << 4) >= cache::active_record_limit() {
         return None;
     }
-    let b = cache::block_by_id(c.tier0_id);
-    let same_rip = if b.flags & cache::TRANSLATION != 0 {
-        ((b.rip ^ c.rip) & ((1 << 63) | 0xfff)) == 0
+    let p = cache::block_ptr_by_id(c.tier0_id);
+    // SAFETY: `c.tier0_id` is inside `active_record_limit()`; read immutable identifying fields via raw `*mut Block`.
+    let (flags, rip, context) = unsafe { ((*p).flags, (*p).rip, (*p).context) };
+    let same_rip = if flags & cache::TRANSLATION != 0 {
+        ((rip ^ c.rip) & ((1 << 63) | 0xfff)) == 0
     } else {
-        b.rip == c.rip
+        rip == c.rip
     };
-    if b.flags & cache::TIER0 != 0 && same_rip && b.context == c.context {
-        Some(b)
-    } else {
-        None
-    }
+    (flags & cache::TIER0 != 0 && same_rip && context == c.context).then_some(c.tier0_id)
 }
 
 fn completed(s: &mut State, c: &Completion) {
@@ -308,10 +337,10 @@ fn completed(s: &mut State, c: &Completion) {
         kind => {
             bump(if kind == rings::SYNC { count::SYNC } else { count::FAILED });
             cache::control().tier0_stats.promotes_sync_rejected += 1;
-            if let Some(origin) = origin_block(c, s.generation) {
-                cache::mark_no_promote(origin);
-                cache::clear_promoting(origin);
-                cache::bypass_tier0_prologue(origin);
+            if let Some(tier0_id) = origin_block_id(c, s.generation) {
+                cache::mark_no_promote_id(tier0_id);
+                cache::clear_promoting_id(tier0_id);
+                cache::bypass_tier0_prologue_id(tier0_id);
             }
         }
     }
@@ -337,22 +366,28 @@ impl cache::PlaceHost for CrossSlotHost<'_> {
 }
 
 fn placed(s: &mut State, c: &Completion) {
-    if let Err(k) = placed_inner(s, c) {
+    if let Err((k, permanent)) = placed_inner(s, c) {
         if k != count::DROP_L2
-            && let Some(origin) = origin_block(c, s.generation)
+            && let Some(tier0_id) = origin_block_id(c, s.generation)
         {
-            cache::restore_tier0_prologue(origin);
-            cache::clear_promoting(origin);
+            if permanent {
+                cache::mark_no_promote_id(tier0_id);
+                cache::clear_promoting_id(tier0_id);
+                cache::bypass_tier0_prologue_id(tier0_id);
+            } else {
+                cache::restore_tier0_prologue_id(tier0_id);
+                cache::clear_promoting_id(tier0_id);
+            }
         }
         drop_reason(k);
     }
 }
 
-fn placed_inner(s: &mut State, c: &Completion) -> Result<(), usize> {
+fn placed_inner(s: &mut State, c: &Completion) -> Result<(), (usize, bool)> {
     use natemu_abi::pool::{Layout, Pool, Refusal};
 
     if s.generation != c.generation {
-        return Err(count::DROP_EPOCH);
+        return Err((count::DROP_EPOCH, false));
     }
     let (pool_mode, reuse_mode, pool_layout) = {
         let ctrl = cache::control();
@@ -360,7 +395,7 @@ fn placed_inner(s: &mut State, c: &Completion) -> Result<(), usize> {
     };
     let [index_slots, ring_bytes, control_bytes] = pool_layout;
     if pool_mode == area::POOL_OFF || reuse_mode == cache::REUSE_OFF || index_slots == 0 {
-        return Err(count::DROP_REFUSED);
+        return Err((count::DROP_REFUSED, true));
     }
     let pool = unsafe {
         Pool::new(
@@ -373,26 +408,26 @@ fn placed_inner(s: &mut State, c: &Completion) -> Result<(), usize> {
         )
     };
     if !pool.enabled() {
-        return Err(count::DROP_REFUSED);
+        return Err((count::DROP_REFUSED, true));
     }
     let pos = c.pool & ((1 << 48) - 1);
     let expected_guest_bytes = ((c.pool >> 48) & 0xffff) as u32;
     let staging = unsafe { core::slice::from_raw_parts_mut(STAGING_VA as *mut u8, STAGING_BYTES) };
     let e = match pool.fetch(pos, staging) {
         Ok(e) => e,
-        Err(Refusal::Overwritten) | Err(_) => return Err(count::DROP_REFUSED),
+        Err(Refusal::Overwritten) | Err(_) => return Err((count::DROP_REFUSED, false)),
     };
     if e.context != c.context
         || (e.rip ^ c.rip) & ((1 << 63) | 0xfff) != 0
         || e.guest_bytes == 0
         || e.guest_bytes != expected_guest_bytes
     {
-        return Err(count::DROP_REFUSED);
+        return Err((count::DROP_REFUSED, false));
     }
     let page_off = (c.rip & 4095) as usize;
     let crosses = page_off + e.guest_bytes as usize > 4096;
     if (page_off + e.prefix.len() > 4096) != crosses || page_off + e.prefix.len() > 8192 {
-        return Err(count::DROP_REFUSED);
+        return Err((count::DROP_REFUSED, false));
     }
     let code = e.code;
     let word = |at: u64| {
@@ -403,21 +438,24 @@ fn placed_inner(s: &mut State, c: &Completion) -> Result<(), usize> {
         p.offset != 0
             && !natemu_abi::execution::link_point(word, code.len() as u32, p, cache::bits32(c.context))
     }) {
-        return Err(count::DROP_REFUSED);
+        return Err((count::DROP_REFUSED, false));
     }
     if e.dispatch_exit != 0 && word(u64::from(e.dispatch_exit)) != DISPATCH_PLACEHOLDER {
-        return Err(count::DROP_REFUSED);
+        return Err((count::DROP_REFUSED, false));
     }
     let reuse_fences = cache::control().reuse_fences;
     let fenced = |fence| natemu_abi::execution::reuse_fenced(c.rip, crosses, fence);
     if reuse_fences.iter().any(|&f| fenced(f))
-        || fenced([s.stop_at, s.stop_at.wrapping_add(1)])
-        || (s.cpu.dr[5] & DR7_ENABLES != 0
-            && s.cpu
-                .code_breakpoints()
-                .any(|a| a >= c.rip && a < c.rip + u64::from(e.guest_bytes)))
+        || (s.stop_at != u64::MAX && fenced([s.stop_at, s.stop_at.wrapping_add(1)]))
     {
-        return Err(count::DROP_REFUSED);
+        return Err((count::DROP_REFUSED, true));
+    }
+    if s.cpu.dr[5] & DR7_ENABLES != 0
+        && s.cpu
+            .code_breakpoints()
+            .any(|a| a >= c.rip && a < c.rip + u64::from(e.guest_bytes))
+    {
+        return Err((count::DROP_REFUSED, false));
     }
 
     let same_ctx_slot = current_slot_epoch() == c.slot_epoch
@@ -426,21 +464,21 @@ fn placed_inner(s: &mut State, c: &Completion) -> Result<(), usize> {
     let page0 = c.rip & !4095;
     let (gpa0, gpa1, walk) = if same_ctx_slot {
         let Some((g0, flags0)) = page_peek_for_install(s, page0) else {
-            return Err(count::DROP_FRAMES);
+            return Err((count::DROP_FRAMES, false));
         };
         if g0 != c.frames[0] || !mmio::ram(g0) || guest_ram().range(g0, 4096).is_none() {
-            return Err(count::DROP_FRAMES);
+            return Err((count::DROP_FRAMES, false));
         }
         let (g1, flags1) = if crosses {
             if c.frames[1] == u64::MAX {
-                return Err(count::DROP_FRAMES);
+                return Err((count::DROP_FRAMES, false));
             }
             let next = page0.wrapping_add(4096);
             let Some((g1, f1)) = page_peek_for_install(s, next) else {
-                return Err(count::DROP_FRAMES);
+                return Err((count::DROP_FRAMES, false));
             };
             if g1 != c.frames[1] || !mmio::ram(g1) || guest_ram().range(g1, 4096).is_none() {
-                return Err(count::DROP_FRAMES);
+                return Err((count::DROP_FRAMES, false));
             }
             (g1, f1)
         } else {
@@ -453,32 +491,42 @@ fn placed_inner(s: &mut State, c: &Completion) -> Result<(), usize> {
         } else {
             count::DROP_INPUTS
         };
-        let Some(origin) = origin_block(c, s.generation) else {
-            return Err(mismatch_reason);
+        let Some(origin_id) = origin_block_id(c, s.generation) else {
+            return Err((mismatch_reason, false));
         };
-        if cache::is_dead(origin) || origin.source_gpa != [c.frames[0], u64::MAX] {
-            return Err(mismatch_reason);
+        // SAFETY: `origin_id` was validated inside `active_record_limit()` (no `&Block` held over writes).
+        let (origin_source_gpa, origin_flags) = unsafe {
+            let p = cache::block_ptr_by_id(origin_id);
+            ((*p).source_gpa, (*p).flags)
+        };
+        if cache::is_dead_id(origin_id) || origin_source_gpa != [c.frames[0], u64::MAX] {
+            return Err((mismatch_reason, false));
         }
         let g0 = c.frames[0];
         if g0 == u64::MAX || !mmio::ram(g0) || guest_ram().range(g0, 4096).is_none() {
-            return Err(count::DROP_FRAMES);
+            return Err((count::DROP_FRAMES, false));
         }
-        let w = if !cache::user(c.context) && origin.flags & cache::GUARDED != 0 {
+        let w = if !cache::user(c.context) && origin_flags & cache::GUARDED != 0 {
             cache::WALK_GLOBAL
         } else {
             0
         };
         (g0, u64::MAX, w)
     } else {
-        return Err(if current_slot_epoch() != c.slot_epoch {
-            count::DROP_SLOT
-        } else {
-            count::DROP_INPUTS
-        });
+        return Err((
+            if current_slot_epoch() != c.slot_epoch {
+                count::DROP_SLOT
+            } else {
+                count::DROP_INPUTS
+            },
+            false,
+        ));
     };
 
-    let origin_is_trans = origin_block(c, s.generation)
-        .is_some_and(|origin| origin.flags & cache::TRANSLATION != 0);
+    let origin_is_trans = origin_block_id(c, s.generation).is_some_and(|id| {
+        // SAFETY: `id` is inside `active_record_limit()`.
+        unsafe { (*cache::block_ptr_by_id(id)).flags & cache::TRANSLATION != 0 }
+    });
     if origin_is_trans {
         if let (Some(t1_trans), _) = cache::template(c.rip, gpa0, c.context, |va| {
             if same_ctx_slot {
@@ -493,36 +541,36 @@ fn placed_inner(s: &mut State, c: &Completion) -> Result<(), usize> {
             && !cache::is_superseded(t1_trans)
         {
             let t1_id = cache::id_of(t1_trans);
-            if let Some(origin) = origin_block(c, s.generation) {
-                if !cache::is_superseded(origin) {
-                    cache::mark_superseded(origin);
+            if let Some(origin_id) = origin_block_id(c, s.generation) {
+                if !cache::is_superseded_id(origin_id) {
+                    cache::mark_superseded_id(origin_id);
                     cache::control().tier0_stats.promotes_upgraded += 1;
                 }
-                cache::clear_promoting(origin);
+                cache::clear_promoting_id(origin_id);
                 cache::forward_tier0(c.tier0_id, t1_id, s.generation);
             }
             if same_ctx_slot
                 && admit(s, t1_id, c.rip, s.generation, false) == cache::Admit::Yes
                 && !at_breakpoint(&s.cpu, c.rip)
-                && cache::shared_at(t1_trans, c.rip, walk).is_ok()
+                && cache::shared_at(cache::block_by_id(t1_id), c.rip, walk).is_ok()
             {
                 cache::select_l1(c.context);
                 cache::fill_l1(c.rip, t1_id, walk);
             }
-            return Err(count::DROP_L2);
+            return Err((count::DROP_L2, false));
         }
     } else if let Some(existing_t1) = cache::l2_holds_tier1(c.rip, c.context, gpa0, |va| {
         same_ctx_slot.then(|| page_record::answer_peek(s, va)).flatten()
     }) {
-        if let Some(origin) = origin_block(c, s.generation) {
-            if !cache::is_superseded(origin) {
-                cache::mark_superseded(origin);
+        if let Some(origin_id) = origin_block_id(c, s.generation) {
+            if !cache::is_superseded_id(origin_id) {
+                cache::mark_superseded_id(origin_id);
                 cache::control().tier0_stats.promotes_upgraded += 1;
             }
-            cache::clear_promoting(origin);
+            cache::clear_promoting_id(origin_id);
             cache::forward_tier0(c.tier0_id, existing_t1, s.generation);
         }
-        return Err(count::DROP_L2);
+        return Err((count::DROP_L2, false));
     }
 
     // R4/R7 admission: mark pages, sample PAGE_GENS, wait out split locks, verify volatile guest bytes, drain invalidations.
@@ -559,7 +607,7 @@ fn placed_inner(s: &mut State, c: &Completion) -> Result<(), usize> {
         (s.source_gpa, s.fetch, s.fetch_fault) = saved_state;
         let ctrl = cache::control();
         (ctrl.fetched, ctrl.fetch_gen) = saved_ctrl;
-        return Err(count::DROP_EPOCH);
+        return Err((count::DROP_EPOCH, false));
     }
     if !bytes_ok
         || !cache::marked(gpa0)
@@ -570,11 +618,12 @@ fn placed_inner(s: &mut State, c: &Completion) -> Result<(), usize> {
         (s.source_gpa, s.fetch, s.fetch_fault) = saved_state;
         let ctrl = cache::control();
         (ctrl.fetched, ctrl.fetch_gen) = saved_ctrl;
-        return Err(count::DROP_REFUSED);
+        return Err((count::DROP_REFUSED, false));
     }
-    let origin_guarded_user = origin_block(c, s.generation)
-        .is_some_and(|o| o.flags & cache::GUARDED != 0)
-        && cache::user(c.context)
+    let origin_guarded_user = origin_block_id(c, s.generation).is_some_and(|id| {
+        // SAFETY: `id` is inside `active_record_limit()`.
+        unsafe { (*cache::block_ptr_by_id(id)).flags & cache::GUARDED != 0 }
+    }) && cache::user(c.context)
         && !crosses;
     let place_walk = if origin_guarded_user {
         walk & !cache::WALK_GLOBAL
@@ -618,49 +667,51 @@ fn placed_inner(s: &mut State, c: &Completion) -> Result<(), usize> {
             bump(count::INSTALLED);
             cache::control().tier0_stats.promotes_installed += 1;
             let mut enter_id = winner_id;
-            let origin_is_trans = origin_block(c, s.generation)
-                .is_some_and(|origin| origin.flags & cache::TRANSLATION != 0);
+            let origin_is_trans = origin_block_id(c, s.generation).is_some_and(|id| {
+                // SAFETY: `id` is inside `active_record_limit()`.
+                unsafe { (*cache::block_ptr_by_id(id)).flags & cache::TRANSLATION != 0 }
+            });
             if origin_is_trans {
                 cache::control().fetch_gen = fetch_gen;
                 match cache::share(s, None, winner_id, walk & cache::WALK_GLOBAL != 0) {
                     cache::ShareOutcome::Ready(t1_trans_id) => {
-                        if let Some(origin) = origin_block(c, s.generation) {
-                            if !cache::is_superseded(origin) {
-                                cache::mark_superseded(origin);
+                        if let Some(origin_id) = origin_block_id(c, s.generation) {
+                            if !cache::is_superseded_id(origin_id) {
+                                cache::mark_superseded_id(origin_id);
                                 cache::control().tier0_stats.promotes_upgraded += 1;
                             }
-                            cache::clear_promoting(origin);
+                            cache::clear_promoting_id(origin_id);
                             cache::forward_tier0(c.tier0_id, t1_trans_id, s.generation);
                         }
                         enter_id = t1_trans_id;
                     }
                     cache::ShareOutcome::Ineligible => {
-                        if let Some(origin) = origin_block(c, s.generation) {
-                            cache::mark_no_promote(origin);
-                            cache::clear_promoting(origin);
-                            cache::bypass_tier0_prologue(origin);
+                        if let Some(origin_id) = origin_block_id(c, s.generation) {
+                            cache::mark_no_promote_id(origin_id);
+                            cache::clear_promoting_id(origin_id);
+                            cache::bypass_tier0_prologue_id(origin_id);
                         }
                     }
                     cache::ShareOutcome::Full
                     | cache::ShareOutcome::TooBig
                     | cache::ShareOutcome::Stale
                     | cache::ShareOutcome::Flushed => {
-                        if let Some(origin) = origin_block(c, s.generation) {
-                            cache::restore_tier0_prologue(origin);
-                            cache::clear_promoting(origin);
+                        if let Some(origin_id) = origin_block_id(c, s.generation) {
+                            cache::restore_tier0_prologue_id(origin_id);
+                            cache::clear_promoting_id(origin_id);
                         }
                     }
                 }
                 let ctrl = cache::control();
                 (ctrl.fetched, ctrl.fetch_gen) = saved_ctrl;
-            } else if let Some(origin) = origin_block(c, s.generation) {
+            } else if let Some(origin_id) = origin_block_id(c, s.generation) {
                 // Ensure originating Tier-0 is marked `BLOCK_SUPERSEDED` even if `Published::Here` took an earlier dead
                 // L2 slot before probing `c.tier0_id`, clear `BLOCK_PROMOTING`, and forward its entry NOP safely.
-                if !cache::is_superseded(origin) {
-                    cache::mark_superseded(origin);
+                if !cache::is_superseded_id(origin_id) {
+                    cache::mark_superseded_id(origin_id);
                     cache::control().tier0_stats.promotes_upgraded += 1;
                 }
-                cache::clear_promoting(origin);
+                cache::clear_promoting_id(origin_id);
                 cache::forward_tier0(c.tier0_id, winner_id, s.generation);
             }
             if current_slot_epoch() == c.slot_epoch
@@ -677,8 +728,8 @@ fn placed_inner(s: &mut State, c: &Completion) -> Result<(), usize> {
             }
             Ok(())
         }
-        Ok(cache::PlaceOutcome::Stale | cache::PlaceOutcome::Flushed) => Err(count::DROP_EPOCH),
-        Ok(cache::PlaceOutcome::Full | cache::PlaceOutcome::TooBig) => Err(count::DROP_STORE),
-        Err(_) => Err(count::DROP_REFUSED),
+        Ok(cache::PlaceOutcome::Stale | cache::PlaceOutcome::Flushed) => Err((count::DROP_EPOCH, false)),
+        Ok(cache::PlaceOutcome::Full | cache::PlaceOutcome::TooBig) => Err((count::DROP_STORE, false)),
+        Err(_) => Err((count::DROP_REFUSED, false)),
     }
 }

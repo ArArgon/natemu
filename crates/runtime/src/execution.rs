@@ -5265,17 +5265,21 @@ unsafe fn promote(frame_ptr: *mut NativeFrame, elr: u64, spsr: u64) -> ! {
     if b.flags & cache::STEP != 0 {
         halt_native([u64::from(cache::id_of(b)), u64::from(b.flags), elr], stop::UNKNOWN_ABORT)
     }
-    let origin = if b.flags & cache::TAIL_FLAG != 0 {
-        cache::tail_origin(b)
-    } else {
-        b
+    let origin_id = {
+        let origin = if b.flags & cache::TAIL_FLAG != 0 {
+            cache::tail_origin(b)
+        } else {
+            b
+        };
+        let Some((p_start, p_end)) = origin.promote_stub_offsets() else {
+            halt_native([u64::from(cache::id_of(origin)), u64::from(origin.flags), elr], stop::UNKNOWN_ABORT)
+        };
+        if p_end != p_start + 4 || cache::native_offset(b, svc_pc) + 4 != u64::from(p_end) {
+            halt_native([u64::from(cache::id_of(origin)), u64::from(p_start), elr], stop::UNKNOWN_ABORT)
+        }
+        cache::id_of(origin)
     };
-    let Some((p_start, p_end)) = origin.promote_stub_offsets() else {
-        halt_native([u64::from(cache::id_of(origin)), u64::from(origin.flags), elr], stop::UNKNOWN_ABORT)
-    };
-    if p_end != p_start + 4 || cache::native_offset(b, svc_pc) + 4 != u64::from(p_end) {
-        halt_native([u64::from(cache::id_of(origin)), u64::from(p_start), elr], stop::UNKNOWN_ABORT)
-    }
+    let origin = cache::block_by_id(origin_id);
     let mut s = unsafe { load() };
     bank(&mut s.cpu, frame, frame.nzcv, true, s.fp_trap_flags != 0);
     let running_rip = cache::running_rip(origin);
@@ -5303,18 +5307,18 @@ unsafe fn promote(frame_ptr: *mut NativeFrame, elr: u64, spsr: u64) -> ! {
         cache::control().shadow_entry_kind = 0;
     }
     cache::control().tier0_stats.promotes_triggered += 1;
-    if !cache::is_dead(origin)
-        && cache::state_acquire(origin)
+    if !cache::is_dead_id(origin_id)
+        && cache::state_acquire_id(origin_id)
             & (cache::BLOCK_SUPERSEDED | cache::BLOCK_NO_PROMOTE | cache::BLOCK_PROMOTING)
             == 0
     {
-        tier0_request_promote(&mut s, origin, running_rip);
+        tier0_request_promote(&mut s, origin_id, running_rip);
     }
     unsafe { dispatch(&mut s) }
 }
 #[inline(always)]
-fn tier0_request_promote(s: &mut State, origin: &'static Block, rip: u64) {
-    ask::promote(s, origin, rip);
+fn tier0_request_promote(s: &mut State, origin_id: u32, rip: u64) {
+    ask::promote(s, origin_id, rip);
 }
 /// A block exit to the dispatcher's miss: guest state is in the static registers, NZCV (CF inverted) and PF/AF registers.
 /// Not inlined, as [`halt_native`]: `returned` holds no state copy (the nested-entry stack bound).

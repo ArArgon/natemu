@@ -315,21 +315,33 @@ pub fn is_unshareable(b: &Block) -> bool {
 pub fn is_superseded(b: &Block) -> bool {
     state_acquire(b) & BLOCK_SUPERSEDED != 0
 }
-pub fn mark_superseded(b: &Block) {
-    // SAFETY: `b` points to an allocated record inside the store's record arena.
-    unsafe { crate::cache_s1::mark_superseded((b as *const Block).cast_mut()) };
+pub fn state_acquire_id(id: u32) -> u32 {
+    // SAFETY: `id` is a live store record ID (`block_ptr_by_id` validates bounds).
+    unsafe { crate::cache_s1::state_acquire_ptr(block_ptr_by_id(id)) }
 }
-pub fn mark_no_promote(b: &Block) {
-    // SAFETY: `b` points to an allocated record inside the store's record arena.
-    unsafe { crate::cache_s1::mark_no_promote((b as *const Block).cast_mut()) };
+pub fn is_dead_id(id: u32) -> bool {
+    let p = block_ptr_by_id(id);
+    // SAFETY: `id` is a live store record ID inside the active store epoch; no mutation aliases `p` here.
+    unsafe { crate::cache_s1::is_dead_ptr(p, page_gens(), gen_wrapped()) }
 }
-pub fn claim_promoting(b: &Block) -> bool {
-    // SAFETY: `b` points to an allocated record inside the store's record arena.
-    unsafe { crate::cache_s1::claim_promoting((b as *const Block).cast_mut()) }
+pub fn is_superseded_id(id: u32) -> bool {
+    state_acquire_id(id) & BLOCK_SUPERSEDED != 0
 }
-pub fn clear_promoting(b: &Block) {
-    // SAFETY: `b` points to an allocated record inside the store's record arena.
-    unsafe { crate::cache_s1::clear_promoting((b as *const Block).cast_mut()) };
+pub fn mark_superseded_id(id: u32) {
+    // SAFETY: `id` points to an allocated record inside the store's record arena (no `&Block` alias).
+    unsafe { crate::cache_s1::mark_superseded(block_ptr_by_id(id)) };
+}
+pub fn mark_no_promote_id(id: u32) {
+    // SAFETY: `id` points to an allocated record inside the store's record arena (no `&Block` alias).
+    unsafe { crate::cache_s1::mark_no_promote(block_ptr_by_id(id)) };
+}
+pub fn claim_promoting_id(id: u32) -> bool {
+    // SAFETY: `id` points to an allocated record inside the store's record arena (no `&Block` alias).
+    unsafe { crate::cache_s1::claim_promoting(block_ptr_by_id(id)) }
+}
+pub fn clear_promoting_id(id: u32) {
+    // SAFETY: `id` points to an allocated record inside the store's record arena (no `&Block` alias).
+    unsafe { crate::cache_s1::clear_promoting(block_ptr_by_id(id)) };
 }
 pub fn is_dead(b: &Block) -> bool {
     state_acquire(b) & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
@@ -854,6 +866,7 @@ pub fn reset() {
         c.sys_rec_chunks_used = 0;
         c.store_test_armed = 0;
         c.last_placed_id = 0;
+        c.guard_stop_test[2] &= 0xffff_ffff;
         c.l1_arena_used = 0;
         c.oracle_ids_used = 0;
         let clear_pc_hints = c.pc_hints[0] != 0 || had_store_work;
@@ -1936,6 +1949,44 @@ pub fn l2_holds_tier1(
 ) -> Option<u32> {
     lookup_peek_filtered(rip, context, gpa0, false, true, None, page1).map(|(b, _)| id_of(b))
 }
+/// Test hook (`guard_stop` layout 5): locates a non-dead `TIER0` block matching `(rip, context, gpa0)` in shared L2
+/// (or cached by `place_tier0` in `guard_stop_test[2]` bits 63..32 even after `BLOCK_SUPERSEDED` overwrote L2).
+#[cfg(feature = "io-test-hooks")]
+pub fn find_tier0_for_test(rip: u64, context: u64, gpa0: u64) -> Option<&'static Block> {
+    let page0 = gpa0 & !0xfff;
+    let saved = (control().guard_stop_test[2] >> 32) as u32;
+    if saved != 0 && (u64::from(saved) << 4) < active_record_limit() {
+        let b = block_by_id(saved);
+        let st = state_acquire(b);
+        if st & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
+            && b.flags & (DEAD | TIER0 | STEP | TAIL_FLAG | area::INTERPRETED) == TIER0
+            && b.rip == rip
+            && b.context == context
+            && b.source_gpa[0] == page0
+        {
+            return Some(b);
+        }
+    }
+    shared_table()
+        .find(natemu_abi::fkeys::hash_at(gpa0, rip, context), |cand_id| {
+            let b = block_by_id(cand_id);
+            let st = state_acquire(b);
+            if st & BLOCK_DEAD != 0 || b.flags & DEAD != 0 {
+                return natemu_abi::shared::Probe::Dead;
+            }
+            if st & BLOCK_READY != 0
+                && b.flags & (TIER0 | STEP | TAIL_FLAG | area::INTERPRETED) == TIER0
+                && b.rip == rip
+                && b.context == context
+                && b.source_gpa[0] == page0
+            {
+                natemu_abi::shared::Probe::Match
+            } else {
+                natemu_abi::shared::Probe::Other
+            }
+        })
+        .map(block_by_id)
+}
 fn lookup_peek_filtered(
     rip: u64,
     context: u64,
@@ -3002,6 +3053,13 @@ pub fn place_tier0(
     let out = publish_and_prelink(id, placed_epoch, missed, StoreCommit::Tier0 { claim, rec_end }, host);
     let t_pub1 = tier0_tick();
     *publish_ticks = t_pub1.wrapping_sub(t_pub0);
+    #[cfg(feature = "io-test-hooks")]
+    if matches!(out, PlaceOutcome::Ready(_))
+        && control().guard_stop_test[2] as u32 == 5
+        && control().guard_stop_test[0] == rip
+    {
+        control().guard_stop_test[2] = 5 | (u64::from(id) << 32);
+    }
     out
 }
 /// PIC study counter `k` ([`count`]).
@@ -5322,20 +5380,24 @@ fn direct_limits_held(form: crate::cache_s1::Form, source_pic: bool, target: &Bl
 
 /// Records an incoming `Form::Local`, `Form::Guarded`, or `Form::GuardedPic` branch site into a
 /// `TIER0` target's `Block::patch` slots (`hot_size == 0`) for direct back-patching on Tier-1 promotion.
-fn record_tier0_incoming(target: &Block, at_off: u64, is_guarded: bool) {
-    let tier0_kind = target.flags & (TIER0 | TRANSLATION | PIC);
+fn record_tier0_incoming(target_id: u32, at_off: u64, is_guarded: bool) {
+    let target_ptr = block_ptr_by_id(target_id);
+    // SAFETY: `target_id` is a live store record ID; copy immutable header fields without holding `&Block` over atomic `patch` writes.
+    let (flags, hot_size) = unsafe { ((*target_ptr).flags, (*target_ptr).hot_size) };
+    let tier0_kind = flags & (TIER0 | TRANSLATION | PIC);
     if (tier0_kind != TIER0 && tier0_kind != (TIER0 | TRANSLATION | PIC))
-        || target.hot_size != 0
-        || is_superseded(target)
-        || is_dead(target)
+        || hot_size != 0
+        || is_superseded_id(target_id)
+        || is_dead_id(target_id)
     {
         return;
     }
     let Some(encoded) = crate::cache_s1::encode_tier0_incoming(at_off, is_guarded) else {
         return;
     };
-    for slot in &target.patch {
-        let atom = unsafe { AtomicU32::from_ptr((&raw const *slot).cast_mut()) };
+    for i in 0..natemu_abi::execution::MAX_LINK_POINTS {
+        // SAFETY: `patch[i]` is 4-byte aligned inside live store record `target_ptr`.
+        let atom = unsafe { AtomicU32::from_ptr(&raw mut (*target_ptr).patch[i]) };
         let cur = atom.load(Acquire);
         if cur == encoded {
             return;
@@ -5360,9 +5422,10 @@ fn patch_matching_exits(
     use crate::cache_s1::Form;
     let direct = matches!(form, Form::Local | Form::Guarded | Form::GuardedPic);
     let tier0_kind = code.flags & (TIER0 | TRANSLATION | PIC);
+    let code_id = id_of(code);
     let record_incoming = matches!(form, Form::Local | Form::Guarded | Form::GuardedPic)
         && (tier0_kind == TIER0 || tier0_kind == (TIER0 | TRANSLATION | PIC))
-        && !is_superseded(code);
+        && !is_superseded_id(code_id);
     let is_guarded = matches!(form, Form::Guarded | Form::GuardedPic);
     let mut made = 0;
     let mut far = false;
@@ -5375,11 +5438,11 @@ fn patch_matching_exits(
             match crate::cache_s1::branch_in_reach(at_b, dest) {
                 Some(b) => {
                     #[cfg(feature = "link-check")]
-                    check_patch(source, code, form, dest);
+                    check_patch(source, block_by_id(code_id), form, dest);
                     if patch(at_b, admitted, b) {
                         made += 1;
                         if record_incoming {
-                            record_tier0_incoming(code, at_b, is_guarded);
+                            record_tier0_incoming(code_id, at_b, is_guarded);
                         }
                     }
                 }
@@ -5393,11 +5456,11 @@ fn patch_matching_exits(
             match crate::cache_s1::branch_in_reach(at_s, dest) {
                 Some(b) => {
                     #[cfg(feature = "link-check")]
-                    check_patch(source, code, form, dest);
+                    check_patch(source, block_by_id(code_id), form, dest);
                     if patch(at_s, pic::SVC_LINK, b) {
                         made += 1;
                         if record_incoming {
-                            record_tier0_incoming(code, at_s, is_guarded);
+                            record_tier0_incoming(code_id, at_s, is_guarded);
                         }
                     }
                 }
@@ -5683,9 +5746,10 @@ enum ForwardOutcome {
     Deferred(u64),
 }
 /// Patches a Tier-0 block's `ENTRY_OFFSET` `NOP` to jump directly over its 6-word counter
-/// prologue (`b body_entry_at(0)`), used when promotion is permanently refused (`BLOCK_NO_PROMOTE`).
-pub fn bypass_tier0_prologue(b: &Block) {
+/// prologue (`b body_entry_at(0)`), used when promotion is permanently refused (`BLOCK_NO_PROMOTE`) or in flight.
+pub fn bypass_tier0_prologue_id(id: u32) {
     const NOP: u32 = 0xd503_201f;
+    let b = block_by_id(id);
     if !crate::cache_s1::tier0_prologue_patchable(b, false) {
         return;
     }
@@ -5699,8 +5763,9 @@ pub fn bypass_tier0_prologue(b: &Block) {
 }
 /// Restores a Tier-0 block's `ENTRY_OFFSET` `b body_entry` back to `NOP` before clearing `BLOCK_PROMOTING` after a
 /// transient promotion failure, while refusing to overwrite an already-superseded block.
-pub fn restore_tier0_prologue(b: &Block) {
+pub fn restore_tier0_prologue_id(id: u32) {
     const NOP: u32 = 0xd503_201f;
+    let b = block_by_id(id);
     if !crate::cache_s1::tier0_prologue_patchable(b, true) {
         return;
     }
@@ -5811,27 +5876,49 @@ fn try_forward_tier0(
     {
         return ForwardOutcome::Done;
     }
-    let tier0 = block_by_id(tier0_id);
-    let tier1 = code_of(block_by_id(tier1_id));
-    let is_pic = tier0.flags & PIC != 0;
-    let same_rip = if is_pic {
-        ((tier0.rip ^ tier1.rip) & ((1 << 63) | 0xfff)) == 0
-    } else {
-        tier0.rip == tier1.rip
+    let tier0_ptr = block_ptr_by_id(tier0_id);
+    // SAFETY: `tier0_id` is within `active_record_limit()`; copy scalar fields via `*mut Block` before mutating `state`.
+    let (
+        tier0_flags,
+        tier0_rip,
+        tier0_context,
+        tier0_code,
+        tier0_relink_stub,
+        tier0_source_gpa,
+        tier0_page_gen0,
+        tier0_body_entry,
+    ) = unsafe {
+        (
+            (*tier0_ptr).flags,
+            (*tier0_ptr).rip,
+            (*tier0_ptr).context,
+            (*tier0_ptr).code,
+            (*tier0_ptr).relink_stub,
+            (*tier0_ptr).source_gpa,
+            (*tier0_ptr).page_generations[0],
+            (*tier0_ptr).body_entry_at(0),
+        )
     };
-    if tier0.flags & (TIER0 | TAIL_FLAG | STEP | SYSTEM) != TIER0
+    let tier1 = code_of(block_by_id(tier1_id));
+    let is_pic = tier0_flags & PIC != 0;
+    let same_rip = if is_pic {
+        ((tier0_rip ^ tier1.rip) & ((1 << 63) | 0xfff)) == 0
+    } else {
+        tier0_rip == tier1.rip
+    };
+    if tier0_flags & (TIER0 | TAIL_FLAG | STEP | SYSTEM) != TIER0
         || tier1.flags & (TIER0 | INSTANCE | SYSTEM | STEP | TAIL_FLAG | area::INTERPRETED) != 0
-        || (tier0.flags ^ tier1.flags) & (TRANSLATION | PIC) != 0
+        || (tier0_flags ^ tier1.flags) & (TRANSLATION | PIC) != 0
         || !same_rip
-        || tier0.context != tier1.context
-        || is_dead(tier0)
+        || tier0_context != tier1.context
+        || is_dead_id(tier0_id)
         || is_dead(tier1)
     {
         return ForwardOutcome::Done;
     }
-    let tier0_nop = u64::from(tier0.code) + u64::from(natemu_abi::execution::ENTRY_OFFSET);
-    let b_body = (tier0.flags & TIER0_PROLOGUE != 0)
-        .then(|| crate::cache_s1::branch_in_reach(tier0_nop, tier0.body_entry_at(0)))
+    let tier0_nop = u64::from(tier0_code) + u64::from(natemu_abi::execution::ENTRY_OFFSET);
+    let b_body = (tier0_flags & TIER0_PROLOGUE != 0)
+        .then(|| crate::cache_s1::branch_in_reach(tier0_nop, tier0_body_entry))
         .flatten();
     let cur = word(tier0_nop);
     if cur != NOP && Some(cur) != b_body {
@@ -5867,8 +5954,8 @@ fn try_forward_tier0(
             };
         (blocked, waits)
     };
-    let same_pages = tier1.source_gpa == tier0.source_gpa
-        && tier1.page_generations[0] == tier0.page_generations[0]
+    let same_pages = tier1.source_gpa == tier0_source_gpa
+        && tier1.page_generations[0] == tier0_page_gen0
         && tier1.spec == 0;
     let direct_branch = same_pages
         .then(|| crate::cache_s1::branch_in_reach(tier0_nop, tier1.entry_at(0)))
@@ -5880,6 +5967,7 @@ fn try_forward_tier0(
             if !blocked {
                 if patch_entry(b_direct) {
                     control().tier0_stats.promotes_forwarded_direct += 1;
+                    let tier0 = block_by_id(tier0_id);
                     forward_tier0_guard(tier0, tier1);
                     backpatch_tier0_callers(tier0, tier1);
                 }
@@ -5890,15 +5978,15 @@ fn try_forward_tier0(
             }
             // Peer stayed behind after being kicked: fall through to Case 1c (`b body`).
         }
-    } else if same_pages && tier0.relink_stub != 0 && !fallback_relink {
-        let far_off = u64::from(tier0.code) + u64::from(tier0.relink_stub);
+    } else if same_pages && tier0_relink_stub != 0 && !fallback_relink {
+        let far_off = u64::from(tier0_code) + u64::from(tier0_relink_stub);
         if let Some(b_far) = crate::cache_s1::branch_in_reach(tier0_nop, far_off) {
             let far_stamp = if saved_stamp != 0 {
                 saved_stamp
             } else {
-                // SAFETY: `tier0` is a live record inside the active store epoch.
+                // SAFETY: `tier0_ptr` points to a live record in `RECORDS_VA` (`noalias` free).
                 let prev = unsafe {
-                    AtomicU32::from_ptr((&raw const tier0.state).cast_mut())
+                    AtomicU32::from_ptr(&raw mut (*tier0_ptr).state)
                         .fetch_or(BLOCK_TIER0_FAR_CLAIMED, SeqCst)
                 };
                 if prev & BLOCK_TIER0_FAR_CLAIMED != 0 {
@@ -5927,6 +6015,7 @@ fn try_forward_tier0(
             if !blocked {
                 if patch_entry(b_far) {
                     control().tier0_stats.promotes_forwarded_relink += 1;
+                    let tier0 = block_by_id(tier0_id);
                     forward_tier0_guard(tier0, tier1);
                     backpatch_tier0_callers(tier0, tier1);
                 }
