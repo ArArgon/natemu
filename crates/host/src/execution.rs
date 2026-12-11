@@ -15093,4 +15093,39 @@ mod tests {
             0,
         ));
     }
+
+    #[test]
+    fn tier0_forward_far_claim_and_state_bits() {
+        use super::runtime_cache_s1::{ExecuteStep, Mapped, execute_match, remap_check_in};
+        use std::sync::atomic::AtomicU32;
+
+        // `BLOCK_TIER0_FAR_CLAIMED` must be disjoint from existing Block::state bits and claim cleanly via `fetch_or`.
+        let other_bits = cache::BLOCK_UNREADY
+            | cache::BLOCK_READY
+            | cache::BLOCK_DEAD
+            | cache::BLOCK_SUPERSEDED
+            | cache::BLOCK_NO_PROMOTE;
+        assert_eq!(cache::BLOCK_TIER0_FAR_CLAIMED & other_bits, 0);
+        assert_eq!(
+            size_of::<[[u64; 4]; cache::FORWARD_QUEUE]>(),
+            cache::FORWARD_QUEUE * 32
+        );
+
+        let gens = [const { AtomicU32::new(1) }; 4];
+        let mut blk = test_block(0x40_1fc0, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
+        blk.flags = cache::TIER0;
+        let first = unsafe { AtomicU32::from_ptr(&raw mut blk.state) }.fetch_or(cache::BLOCK_TIER0_FAR_CLAIMED, SeqCst);
+        let second = unsafe { AtomicU32::from_ptr(&raw mut blk.state) }.fetch_or(cache::BLOCK_TIER0_FAR_CLAIMED, SeqCst);
+        assert_eq!(first & cache::BLOCK_TIER0_FAR_CLAIMED, 0);
+        assert_ne!(second & cache::BLOCK_TIER0_FAR_CLAIMED, 0);
+
+        // Claiming far forwarding on a live block must preserve normal L2/remap lookups.
+        assert!(matches!(
+            execute_match(|_| &blk, 1, 0x40_1fc0, 0x2000, 3, &gens, &|| 0, &mut |_| Mapped::Yes(0)),
+            ExecuteStep::Match(0)
+        ));
+        let (_set, tag32) = super::runtime_cache_s1::remap_set_and_tag(0x40_1fc0, 3);
+        let ways = [super::runtime_cache_s1::pack_remap_slot(tag32, 1), 0, 0, 0];
+        assert!(remap_check_in(&ways, 0x40_1fc0, 3, tag32, 0x9000, 100 << 4, |_| &blk, &gens, 0));
+    }
 }

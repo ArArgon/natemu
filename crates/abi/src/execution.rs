@@ -2426,8 +2426,8 @@ pub mod cache {
         pub store_tier0_used: u64,
         /// Tier-0 chunk end offset inside `store_tier0_chunk`. Appended.
         pub store_tier0_end: u64,
-        /// EL1 Tier-0 -> Tier-1 deferred entry forwards (`[tier0_id | (tier1_id << 32), generation, tries]`).
-        pub forward_queue: [[u64; 3]; FORWARD_QUEUE],
+        /// EL1 Tier-0 -> Tier-1 deferred entry forwards (`[tier0_id | (tier1_id << 32), generation, tries, far_stamp]`).
+        pub forward_queue: [[u64; 4]; FORWARD_QUEUE],
         pub forward_queue_next: u64,
         /// EL1 Tier-0 compile counts, stage timings (`cntvct_el0` ticks), and fallback histogram. Appended.
         pub tier0_stats: Tier0Stats,
@@ -3245,8 +3245,8 @@ pub mod cache {
         /// U2: the vCPUs (bits) other than its placer that have adopted it (an `AtomicU64`, set once a vCPU): what tells a
         /// first adoption, a host or pool request saved, from a later L1 refill of the same block.
         pub adopters: u64,
-        /// For a [`TIER0`] block, code-relative offset of `relink_stub` (`movz/movk x0, #rip; b DISPATCH_MISS`) for Case-2
-        /// forwarding (`0` on Tier-1 blocks).
+        /// For a [`TIER0`] block, code-relative offset of `far_stub` (`4` NOPs reserved at placement, patched to
+        /// `movz/movk x1 + br x1` for far Case-1b forwarding; `0` on Tier-1 blocks).
         pub relink_stub: u32,
         pub _pad_adopters: u32,
     }
@@ -3258,6 +3258,8 @@ pub mod cache {
     pub const BLOCK_SUPERSEDED: u32 = 1 << 3;
     /// EL1 Tier-0 block cannot be promoted (or promotion skipped/failed); do not re-attempt.
     pub const BLOCK_NO_PROMOTE: u32 = 1 << 4;
+    /// Claimed by a single winner to populate this Tier-0 block's 4-word `far_stub` (`Case 1b`).
+    pub const BLOCK_TIER0_FAR_CLAIMED: u32 = 1 << 5;
     /// `Block::flags`: invalidated (a source page was written): out of L1 and L2, no link into or out of it, never run
     /// again; its space is reclaimed at the next flush.
     pub const DEAD: u32 = 1;

@@ -10,7 +10,7 @@ use crate::code_object::{
     CLASS_GPR, EFFECTS_NONE, EXT_NONE, NONE32, NO_REG, ORD_PLAIN, RMW_LOAD, RMW_NONE, RMW_STORE,
     SEG_DS, SEG_SS, Site, WB_NONE, kind,
 };
-use crate::execution::{DISPATCH_PLACEHOLDER, LinkPoint, SRA, frame, logical_immediate, svc};
+use crate::execution::{LinkPoint, SRA, frame, logical_immediate, svc};
 
 const SCR_ADDR: u8 = 20;
 const SCR_T1: u8 = 21;
@@ -327,10 +327,13 @@ impl<'a> Emitter<'a> {
             self.emit_link_point(ex.target)?;
         }
 
-        // Relink stub for Tier-0 -> Tier-1 forwarding when target is cross-page or out of branch range.
-        let relink_stub_off = self.code.load_u64(0, self.rip)?;
-        let relink_branch_off = self.code.b(0)?;
-        debug_assert_eq!(self.code.word_at(relink_branch_off), Ok(DISPATCH_PLACEHOLDER));
+        // Reserve 4-word far-forwarding slot (`far_stub`: `movz/movk x1 + br x1`, patched on promotion when Tier-1
+        // lands beyond +-128 MiB `b` reach). Zero `DISPATCH_PLACEHOLDER` needed; `relink_branch_off` stays `0`.
+        let relink_stub_off = self.code.offset();
+        for _ in 0..4 {
+            self.code.nop()?;
+        }
+        let relink_branch_off = 0;
 
         // Promote stub for Candidate B counter threshold: latch bit 15 (`0x8000`) and trap via `svc #PROMOTE`.
         let (promote_stub_off, promote_stub_end) = if let Some(cbz_off) = promote_cbz_off {

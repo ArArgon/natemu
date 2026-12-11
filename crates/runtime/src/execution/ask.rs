@@ -286,24 +286,25 @@ fn drop_reason(k: usize) {
     cache::control().tier0_stats.promotes_dropped += 1;
 }
 
+struct CrossSlotHost<'a>(&'a mut State);
+
+impl cache::PlaceHost for CrossSlotHost<'_> {
+    fn drain_epoch(&mut self) -> u64 {
+        self.0.drain_epoch()
+    }
+    fn page_answer(&self, _va: u64) -> Option<(u64, u32)> {
+        None
+    }
+    fn record_links(&mut self, made: u64) {
+        self.0.record_links(made)
+    }
+}
+
 fn placed(s: &mut State, c: &Completion) {
     use natemu_abi::pool::{Layout, Pool, Refusal};
 
-    if current_slot_epoch() != c.slot_epoch {
-        return drop_reason(count::DROP_SLOT);
-    }
     if s.generation != c.generation {
         return drop_reason(count::DROP_EPOCH);
-    }
-    if s.cpu.code_context() != c.context || s.cpu.code_mode() != Some(CodeMode::Bits64) {
-        return drop_reason(count::DROP_INPUTS);
-    }
-    let page0 = c.rip & !4095;
-    let Some((gpa0, flags0)) = page_peek_for_install(s, page0) else {
-        return drop_reason(count::DROP_FRAMES);
-    };
-    if gpa0 != c.frames[0] || !mmio::ram(gpa0) || guest_ram().range(gpa0, 4096).is_none() {
-        return drop_reason(count::DROP_FRAMES);
     }
     let (pool_mode, reuse_mode, pool_layout) = {
         let ctrl = cache::control();
@@ -363,26 +364,76 @@ fn placed(s: &mut State, c: &Completion) {
     let fenced = |fence| natemu_abi::execution::reuse_fenced(c.rip, crosses, fence);
     if reuse_fences.iter().any(|&f| fenced(f))
         || fenced([s.stop_at, s.stop_at.wrapping_add(1)])
-        || (s.cpu.dr[5] & DR7_ENABLES != 0 && s.cpu.code_breakpoints().any(|a| a >= c.rip && a < c.rip + u64::from(e.guest_bytes)))
+        || (s.cpu.dr[5] & DR7_ENABLES != 0
+            && s.cpu
+                .code_breakpoints()
+                .any(|a| a >= c.rip && a < c.rip + u64::from(e.guest_bytes)))
     {
         return drop_reason(count::DROP_REFUSED);
     }
-    let (gpa1, flags1) = if crosses {
-        if c.frames[1] == u64::MAX {
-            return drop_reason(count::DROP_FRAMES);
-        }
-        let next = page0.wrapping_add(4096);
-        let Some((g1, f1)) = page_peek_for_install(s, next) else {
+
+    let same_ctx_slot = current_slot_epoch() == c.slot_epoch
+        && s.cpu.code_context() == c.context
+        && s.cpu.code_mode() == Some(CodeMode::Bits64);
+    let page0 = c.rip & !4095;
+    let (gpa0, gpa1, walk) = if same_ctx_slot {
+        let Some((g0, flags0)) = page_peek_for_install(s, page0) else {
             return drop_reason(count::DROP_FRAMES);
         };
-        if g1 != c.frames[1] || !mmio::ram(g1) || guest_ram().range(g1, 4096).is_none() {
+        if g0 != c.frames[0] || !mmio::ram(g0) || guest_ram().range(g0, 4096).is_none() {
             return drop_reason(count::DROP_FRAMES);
         }
-        (g1, f1)
+        let (g1, flags1) = if crosses {
+            if c.frames[1] == u64::MAX {
+                return drop_reason(count::DROP_FRAMES);
+            }
+            let next = page0.wrapping_add(4096);
+            let Some((g1, f1)) = page_peek_for_install(s, next) else {
+                return drop_reason(count::DROP_FRAMES);
+            };
+            if g1 != c.frames[1] || !mmio::ram(g1) || guest_ram().range(g1, 4096).is_none() {
+                return drop_reason(count::DROP_FRAMES);
+            }
+            (g1, f1)
+        } else {
+            (u64::MAX, cache::WALK_GLOBAL)
+        };
+        (g0, g1, leaves(s, [flags0, flags1]))
+    } else if !crosses {
+        let drop_mismatch = || {
+            drop_reason(if current_slot_epoch() != c.slot_epoch {
+                count::DROP_SLOT
+            } else {
+                count::DROP_INPUTS
+            })
+        };
+        let Some(origin) = origin_block(c, s.generation) else {
+            return drop_mismatch();
+        };
+        if cache::is_dead(origin) || origin.source_gpa != [c.frames[0], u64::MAX] {
+            return drop_mismatch();
+        }
+        let g0 = c.frames[0];
+        if g0 == u64::MAX || !mmio::ram(g0) || guest_ram().range(g0, 4096).is_none() {
+            return drop_reason(count::DROP_FRAMES);
+        }
+        let w = if !cache::user(c.context) && origin.flags & cache::GUARDED != 0 {
+            cache::WALK_GLOBAL
+        } else {
+            0
+        };
+        (g0, u64::MAX, w)
     } else {
-        (u64::MAX, cache::WALK_GLOBAL)
+        return drop_reason(if current_slot_epoch() != c.slot_epoch {
+            count::DROP_SLOT
+        } else {
+            count::DROP_INPUTS
+        });
     };
-    if let Some(existing_t1) = cache::l2_holds_tier1(c.rip, c.context, gpa0, |va| page_record::answer_peek(s, va)) {
+
+    if let Some(existing_t1) = cache::l2_holds_tier1(c.rip, c.context, gpa0, |va| {
+        same_ctx_slot.then(|| page_record::answer_peek(s, va)).flatten()
+    }) {
         if let Some(origin) = origin_block(c, s.generation) {
             if !cache::is_superseded(origin) {
                 cache::mark_superseded(origin);
@@ -440,8 +491,22 @@ fn placed(s: &mut State, c: &Completion) {
         (ctrl.fetched, ctrl.fetch_gen) = saved_ctrl;
         return drop_reason(count::DROP_REFUSED);
     }
-    let walk = leaves(s, [flags0, flags1]);
-    let placed = cache::copy_pooled(&e, c.rip, c.context, source_gpa, fetch_gen, walk, c.generation, s.generation, s);
+    let placed = if same_ctx_slot {
+        cache::copy_pooled(&e, c.rip, c.context, source_gpa, fetch_gen, walk, c.generation, s.generation, s)
+    } else {
+        let mut cross_host = CrossSlotHost(s);
+        cache::copy_pooled(
+            &e,
+            c.rip,
+            c.context,
+            source_gpa,
+            fetch_gen,
+            walk,
+            c.generation,
+            c.generation,
+            &mut cross_host,
+        )
+    };
     (s.source_gpa, s.fetch, s.fetch_fault) = saved_state;
     {
         let ctrl = cache::control();
@@ -464,6 +529,7 @@ fn placed(s: &mut State, c: &Completion) {
             if current_slot_epoch() == c.slot_epoch
                 && s.generation == c.generation
                 && s.cpu.code_context() == c.context
+                && s.cpu.code_mode() == Some(CodeMode::Bits64)
                 && admit(s, winner_id, c.rip, s.generation, false) == cache::Admit::Yes
                 && !at_breakpoint(&s.cpu, c.rip)
             {

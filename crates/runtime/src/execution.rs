@@ -5747,6 +5747,9 @@ fn in_tier0_entry_or_promote(b: &Block, pc: u64) -> bool {
     b.promote_stub_offsets().is_some_and(|(start, end)| {
         let code = cache::block_code_va(b);
         pc >= code + u64::from(start) && pc < code + u64::from(end)
+    }) || (b.relink_stub != 0 && {
+        let far = cache::block_code_va(b) + u64::from(b.relink_stub);
+        pc >= far && pc < far + 16
     })
 }
 /// Whether `RFLAGS.RF` belongs to the entry (instruction 0 or pre-body prologue) of `origin`/`b`.
@@ -6048,9 +6051,13 @@ fn exit_boundary(b: &Block, offset: u64, frame: &NativeFrame) -> Option<(u64, bo
             return Some((frame.x[0], rep));
         }
     }
-    ((b.dispatch_exit != 0 && offset == u64::from(b.dispatch_exit))
-        || cache::is_tier0_relink_branch(b, offset))
-        .then_some((frame.x[0], false))
+    if b.flags & cache::TIER0 != 0
+        && (offset == u64::from(natemu_abi::execution::ENTRY_OFFSET)
+            || cache::is_tier0_relink_branch(b, offset))
+    {
+        return Some((b.rip, false));
+    }
+    (b.dispatch_exit != 0 && offset == u64::from(b.dispatch_exit)).then_some((frame.x[0], false))
 }
 /// A precise stop at a tail's exit: a [`STOP_WORD`] trap in the tail ([`cache::tail`]) at one of its exit words, from EL0.
 /// The state is the exit's (static registers, NZCV with CF inverted); RIP is [`exit_boundary`]'s. Drains and re-dispatches.
