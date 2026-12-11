@@ -269,6 +269,11 @@ impl Backing {
     fn header_word(&self, offset: usize) -> &AtomicU64 {
         memory_u64(&self.memory, self.store_header_offset() + offset)
     }
+    /// Cumulative Tier-0-only reclamation resets on dedicated region `R1`.
+    pub fn tier0_resets(&self) -> u64 {
+        let header = self.store_offset + self.store.lookup_at() as usize;
+        memory_u64(&self.memory, header + std::mem::offset_of!(cache::store::Header, tier0_resets)).load(SeqCst)
+    }
     #[cfg(feature = "testing")]
     pub fn store_code_fill(&self) -> u64 {
         self.header_word(std::mem::offset_of!(cache::store::Header, code_fill)).load(SeqCst)
@@ -500,9 +505,27 @@ fn reset_store_header(memory: &Memory, store_offset: usize, store: cache::store:
         std::mem::offset_of!(cache::store::Header, direct_links),
         std::mem::offset_of!(cache::store::Header, test_retired_epoch),
         std::mem::offset_of!(cache::store::Header, test_retired_id),
+        std::mem::offset_of!(cache::store::Header, tier0_l2_live),
+        std::mem::offset_of!(cache::store::Header, barrier_tier0),
     ] {
         memory_u64(memory, header + off).store(0, SeqCst);
     }
+    let regions = memory_u64(memory, header + std::mem::offset_of!(cache::store::Header, regions)).load(SeqCst);
+    let test_reserved =
+        memory_u64(memory, header + std::mem::offset_of!(cache::store::Header, test_reserved)).load(SeqCst);
+    let partitioned = regions >= 2 && test_reserved == 0;
+    let tier0_rec_base =
+        memory_u64(memory, header + std::mem::offset_of!(cache::store::Header, tier0_rec_base)).load(SeqCst);
+    memory_u64(memory, header + std::mem::offset_of!(cache::store::Header, tier0_code_fill)).store(
+        if partitioned {
+            cache::store::CHUNKS_PER_REGION * cache::store::CHUNK_BYTES
+        } else {
+            0
+        },
+        SeqCst,
+    );
+    memory_u64(memory, header + std::mem::offset_of!(cache::store::Header, tier0_rec_fill))
+        .store(tier0_rec_base, SeqCst);
     let l2_slots = memory_u64(memory, header + std::mem::offset_of!(cache::store::Header, l2_slots))
         .load(SeqCst)
         .min(store.l2_bytes() / 8) as usize;
@@ -514,6 +537,25 @@ fn reset_store_header(memory: &Memory, store_offset: usize, store: cache::store:
         let next = old_epoch + 1;
         (next, next.is_multiple_of(natemu_abi::shared::EPOCHS), false)
     };
+    let tier0_epoch_atom = memory_u64(memory, header + std::mem::offset_of!(cache::store::Header, tier0_epoch));
+    let old_t0_epoch = tier0_epoch_atom.load(SeqCst);
+    let (next_t0_epoch, clear_tier0_l2) = if old_t0_epoch == u64::MAX {
+        (1u64, true)
+    } else {
+        let next = old_t0_epoch + 1;
+        (next, next.is_multiple_of(natemu_abi::shared::EPOCHS))
+    };
+    if clear_tier0_l2 || clear_chunks {
+        let tier0_l2_slots =
+            memory_u64(memory, header + std::mem::offset_of!(cache::store::Header, tier0_l2_slots))
+                .load(SeqCst)
+                .min(store.tier0_l2_bytes() / 8) as usize;
+        let t0_base = header + store.tier0_l2_offset() as usize;
+        for i in 0..tier0_l2_slots {
+            memory_u64(memory, t0_base + i * 8).store(0, SeqCst);
+        }
+    }
+    tier0_epoch_atom.store(next_t0_epoch, SeqCst);
     if clear_l2 {
         let l2_base = header + store.l2_offset() as usize;
         if l2_base + l2_slots * 8 <= memory.1 {
@@ -1144,10 +1186,9 @@ fn prepare_at_alias_with_answer_mb(
         control.tier0_counts_page_off = cache::tier0_counts_page_off(va);
         control.shadow_pool_pages = shadow_pool_pages as u64;
         control.store_regions = store.regions;
+        control.store_seen_epoch = 1;
+        control.tier0_seen_epoch = 1;
         control.meta_used = cache::FIRST_RECORD_OFFSET;
-        control.t0_code_used = cache::BLOCK as u64;
-        control.t0_meta_used = cache::FIRST_RECORD_OFFSET;
-        control.t0_epoch = 1;
         control.away = 1;
         memory.write_record(base + cache::LOOKUP_OFFSET + cache::CONTROL, control);
         // SAFETY: Shared is plain integers; all-zero is its empty value.
@@ -1161,13 +1202,29 @@ fn prepare_at_alias_with_answer_mb(
     }
     // The store's header (`cache::store::Header`): its size, away = 1 per vCPU, epoch = 1, limits, and dispatcher slots.
     let d = &debug.store;
-    let code_limit = store_bound("code_limit", d.code_limit, store.code_bytes(), 1, store.code_bytes())?;
+    let store_test = d.trampoline_test;
+    let partitioned = store.regions >= 2 && !store_test;
+    let max_tier1_code = if partitioned {
+        (store.regions - 1) * cache::store::REGION_CODE
+    } else {
+        store.code_bytes()
+    };
+    let code_limit = store_bound("code_limit", d.code_limit, max_tier1_code, 1, max_tier1_code)?;
     let min_record_limit = cache::FIRST_RECORD_OFFSET + size_of::<cache::Block>() as u64;
+    let total_record_limit = store.records_bytes();
+    let tier0_rec_base = if partitioned {
+        (store.regions - 1) * 2 * cache::store::REGION_CODE
+    } else {
+        total_record_limit
+    };
+    let max_tier1_record = if partitioned { tier0_rec_base } else { total_record_limit };
     let record_limit =
-        store_bound("record_limit", d.record_limit, store.records_bytes(), min_record_limit, store.records_bytes())?;
+        store_bound("record_limit", d.record_limit, max_tier1_record, min_record_limit, max_tier1_record)?;
     let l2_slots = store.l2_bytes() / 8;
     let l2_limit = store_bound("l2_limit", d.l2_limit, l2_slots / 2, 1, l2_slots)?;
     let l2_window = store_bound("l2_window", d.l2_window, l2_slots, 1, l2_slots)?;
+    let tier0_l2_slots = store.tier0_l2_bytes() / 8;
+    let tier0_l2_limit = tier0_l2_slots / 2;
     let region_chunk_cap = store_bound(
         "region_chunks",
         d.region_chunks,
@@ -1175,7 +1232,6 @@ fn prepare_at_alias_with_answer_mb(
         1,
         cache::store::CHUNKS_PER_REGION,
     )?;
-    let store_test = d.trampoline_test;
     // SAFETY: Header is plain integers; all-zero is its empty value.
     let mut header: cache::store::Header = unsafe { std::mem::zeroed() };
     (header.regions, header.guest_pages, header.away, header.slot_contexts) = (
@@ -1187,9 +1243,20 @@ fn prepare_at_alias_with_answer_mb(
     header.epoch = 1;
     header.code_limit = code_limit;
     header.record_limit = record_limit;
+    header.total_record_limit = total_record_limit;
+    header.tier0_code_fill = if partitioned {
+        cache::store::CHUNKS_PER_REGION * cache::store::CHUNK_BYTES
+    } else {
+        0
+    };
+    header.tier0_rec_base = tier0_rec_base;
+    header.tier0_rec_fill = tier0_rec_base;
+    header.tier0_epoch = 1;
     header.l2_slots = l2_slots;
     header.l2_limit = l2_limit;
     header.l2_window = l2_window;
+    header.tier0_l2_slots = tier0_l2_slots;
+    header.tier0_l2_limit = tier0_l2_limit;
     header.region_chunk_cap = region_chunk_cap;
     header.test_reserved = u64::from(store_test);
     memory.write_record(store_offset + store.lookup_at() as usize, header);
@@ -1801,7 +1868,6 @@ struct K1Tier0 {
     blocks_system: u64,
     blocks_cross_page: u64,
     blocks_full: u64,
-    t0_resets: u64,
     promotes_triggered: u64,
     promotes_posted: u64,
     promotes_merged: u64,
@@ -1815,6 +1881,7 @@ struct K1Tier0 {
     promotes_stale_seq: u64,
     promotes_ring_lost: u64,
     fexc_compiles: u64,
+    tier0_resets: u64,
     code_bytes: u64,
     guest_bytes: u64,
     guest_insns: u64,
@@ -1833,7 +1900,6 @@ impl K1Tier0 {
             | self.blocks_system
             | self.blocks_cross_page
             | self.blocks_full
-            | self.t0_resets
             | self.promotes_triggered
             | self.promotes_posted
             | self.promotes_merged
@@ -1847,6 +1913,7 @@ impl K1Tier0 {
             | self.promotes_stale_seq
             | self.promotes_ring_lost
             | self.fexc_compiles
+            | self.tier0_resets
             == 0
     }
     fn populate_rings(&mut self, h: &natemu_abi::tier0_rings::Header) {
@@ -1854,7 +1921,7 @@ impl K1Tier0 {
         self.promotes_ring_lost = h.lost;
         self.fexc_compiles = h.fexc_compiles;
     }
-    fn from_stats(s: &cache::Tier0Stats, t0_resets: u64) -> Self {
+    fn from_stats(s: &cache::Tier0Stats) -> Self {
         let mark_ns = ticks_ns(s.mark_ticks);
         let decode_ns = ticks_ns(s.decode_ticks);
         let emit_ns = ticks_ns(s.emit_ticks);
@@ -1892,7 +1959,6 @@ impl K1Tier0 {
             blocks_system: s.blocks_system,
             blocks_cross_page: s.blocks_cross_page,
             blocks_full: s.blocks_full,
-            t0_resets,
             promotes_triggered: s.promotes_triggered,
             promotes_posted: s.promotes_posted,
             promotes_merged: 0,
@@ -1906,6 +1972,7 @@ impl K1Tier0 {
             promotes_stale_seq: s.promotes_stale_seq,
             promotes_ring_lost: 0,
             fexc_compiles: 0,
+            tier0_resets: 0,
             code_bytes: s.code_bytes,
             guest_bytes: s.guest_bytes,
             guest_insns: s.guest_insns,
@@ -1920,8 +1987,9 @@ impl K1Tier0 {
     }
 }
 /// [`K1Tier0`] as a single-line JSON string for `debug.run.counters`, or `None` while empty.
-pub fn tier0_json(area: Area, s: &cache::Tier0Stats, t0_resets: u64) -> Option<String> {
-    let mut k = K1Tier0::from_stats(s, t0_resets);
+pub fn tier0_json(area: Area, s: &cache::Tier0Stats, tier0_resets: u64) -> Option<String> {
+    let mut k = K1Tier0::from_stats(s);
+    k.tier0_resets = tier0_resets;
     let h: natemu_abi::tier0_rings::Header =
         area.read_record(cache::LOOKUP_OFFSET + cache::TIER0_RINGS);
     k.populate_rings(&h);
@@ -2420,10 +2488,10 @@ impl K1 {
             flush_us: us(c.flush_ticks),
             full: c.full,
             segments: c.store_seg.stats,
-            used: [c.store_code_used, c.meta_used],
+            used: [c.store_code_used.max(c.store_tier0_used), c.meta_used],
             // (The store's code allocator's high-water mark across reclamations.)
             peak: [
-                c.peak[0].max(c.store_code_used),
+                c.peak[0].max(c.store_code_used.max(c.store_tier0_used)),
                 c.peak[1].max(c.meta_used),
             ],
             capacity: [c.store_regions * cache::store::REGION_CODE, cache::META_BYTES as u64],
@@ -2518,7 +2586,7 @@ impl K1 {
             // (The region of the last byte placed: a fill point at a region's very end is still that region's.)
             regions: [
                 c.store_regions,
-                cache::region(c.store_code_used.saturating_sub(1)),
+                cache::region(c.store_code_used.max(c.store_tier0_used).saturating_sub(1)),
             ],
             store: [c.store_regions, c.store_wrote, c.store_entries, c.store_foreign],
             ctr_el0: c.ctr_el0,
@@ -2543,7 +2611,7 @@ impl K1 {
             block_at_oracle_checks: c.block_at_oracle_checks,
             block_at_oracle_mismatches: c.block_at_oracle_mismatches,
             unshareable_blocks: 0,
-            tier0: K1Tier0::from_stats(&c.tier0_stats, c.t0_resets),
+            tier0: K1Tier0::from_stats(&c.tier0_stats),
             unified: K1Unified::from(&c.unified),
         }
     }
@@ -2918,21 +2986,33 @@ pub fn placed_entries(area: Area) -> Vec<(u32, cache::Block, usize)> {
     let chunks_base = rec_base + store.chunks_offset() as usize;
     let total_chunks = (store.regions * cache::store::CHUNKS_PER_REGION) as usize;
     let rec_limit = hdr.record_limit.min(store.records_bytes());
+    let total_rec_limit = if hdr.total_record_limit != 0 {
+        hdr.total_record_limit.min(store.records_bytes())
+    } else {
+        rec_limit
+    };
     let mut out = Vec::new();
     for idx in 0..total_chunks {
+        let is_t0_chunk = cache::store::is_tier0_code_chunk(idx, store.regions, hdr.test_reserved);
+        let want_epoch = if is_t0_chunk { hdr.tier0_epoch } else { hdr.epoch };
+        if want_epoch == 0 {
+            continue;
+        }
         let ct: cache::store::ChunkTable = area
             .memory
             .read_record(chunks_base + idx * size_of::<cache::store::ChunkTable>());
-        if ct.epoch != hdr.epoch || ct.owner != area.vcpu as u32 {
+        if ct.epoch != want_epoch || ct.owner != area.vcpu as u32 {
             continue;
         }
         let count = (ct.count as usize).min(cache::store::CHUNK_MAX_RECORDS);
         for &id in &ct.records[..count] {
             let off = u64::from(id) << 4;
-            if id == 0
-                || off < cache::FIRST_RECORD_OFFSET
-                || off + size_of::<cache::Block>() as u64 > rec_limit
-            {
+            let in_t1 = off >= cache::FIRST_RECORD_OFFSET
+                && off + size_of::<cache::Block>() as u64 <= rec_limit;
+            let in_t0 = hdr.tier0_rec_base < total_rec_limit
+                && off >= hdr.tier0_rec_base
+                && off + size_of::<cache::Block>() as u64 <= total_rec_limit;
+            if id == 0 || !(in_t1 || in_t0) {
                 continue;
             }
             let at = rec_base + off as usize;
@@ -8774,7 +8854,8 @@ mod tests {
 
     #[test]
     fn shared_mode_rejects_mismatched_abi_version() {
-        assert_eq!(exec::MODE, 66);
+        assert_eq!(exec::MODE, 67);
+        assert!(!exec::mode_accepted(66));
         assert!(!exec::mode_accepted(65));
         assert!(!exec::mode_accepted(64));
         assert!(!exec::mode_accepted(63));
@@ -13112,20 +13193,16 @@ mod tests {
                             continue;
                         }
                         assert_eq!(l1, crate::IPA + (base + table) as u64 + 3, "a table of the vCPU's own block");
-                        let priv_blocks = cache::PRIVATE_CODE_BYTES / cache::BLOCK;
                         for i in 0..512 {
                             let d = word(table + i * 8);
-                            if i >= priv_blocks {
-                                assert_eq!(d, 0, "block {i}: past private code");
+                            if i != 0 {
+                                assert_eq!(d, 0, "block {i}: past the head");
                                 continue;
                             }
                             assert_eq!((d & 3, d >> 10 & 3), (1, 3), "a block descriptor, accessed, not global");
                             let rights = if write { (3, 0) } else { (1, 2) };
                             assert_eq!((d >> 53 & 3, d >> 6 & 3), rights, "EL1 read/write never executable, or EL0 execute-only");
-                            assert_eq!(
-                                (d & 0x0000_ffff_ffe0_0000) as usize - crate::IPA as usize - base,
-                                cache::CODE_OFFSET + i * cache::BLOCK
-                            );
+                            assert_eq!((d & 0x0000_ffff_ffe0_0000) as usize - crate::IPA as usize - base, cache::CODE_OFFSET);
                         }
                     }
                 }
@@ -14550,7 +14627,7 @@ mod tests {
             false,
             &[],
             shadow::POOL_MAX_PAGES,
-            Some(16),
+            Some(256),
             None,
             Arc::default(),
         )
@@ -14558,12 +14635,37 @@ mod tests {
         let store_layout = with_store.store;
         let hdr_off = with_store.store_header_offset();
         let hdr0: cache::store::Header = with_store.memory.read_record(hdr_off);
+        let partitioned = store_layout.regions >= 2 && hdr0.test_reserved == 0;
+        let expected_code_limit = if partitioned {
+            (store_layout.regions - 1) * cache::store::REGION_CODE
+        } else {
+            store_layout.code_bytes()
+        };
+        let expected_rec_limit = if partitioned {
+            (store_layout.regions - 1) * 2 * cache::store::REGION_CODE
+        } else {
+            store_layout.records_bytes()
+        };
         assert_eq!(hdr0.epoch, 1);
-        assert_eq!(hdr0.code_limit, store_layout.code_bytes());
-        assert_eq!(hdr0.record_limit, store_layout.records_bytes());
+        assert_eq!(hdr0.tier0_epoch, 1);
+        assert_eq!(hdr0.code_limit, expected_code_limit);
+        assert_eq!(hdr0.record_limit, expected_rec_limit);
+        assert_eq!(hdr0.total_record_limit, store_layout.records_bytes());
+        assert_eq!(hdr0.tier0_rec_base, expected_rec_limit);
+        assert_eq!(hdr0.tier0_rec_fill, expected_rec_limit);
+        assert_eq!(
+            hdr0.tier0_code_fill,
+            if partitioned {
+                cache::store::CHUNKS_PER_REGION * cache::store::CHUNK_BYTES
+            } else {
+                0
+            }
+        );
         assert_eq!(hdr0.l2_slots, store_layout.l2_bytes() / 8);
         assert_eq!(hdr0.l2_limit, hdr0.l2_slots / 2);
         assert_eq!(hdr0.l2_window, hdr0.l2_slots);
+        assert_eq!(hdr0.tier0_l2_slots, store_layout.tier0_l2_bytes() / 8);
+        assert_eq!(hdr0.tier0_l2_limit, hdr0.tier0_l2_slots / 2);
         assert_eq!(hdr0.region_chunk_cap, cache::store::CHUNKS_PER_REGION);
         let (req0, rel0, ack0, away0) = with_store.store_barrier_snapshot();
         assert_eq!((req0, rel0), (0, 0));
@@ -14574,15 +14676,20 @@ mod tests {
         assert_eq!((req1, rel1), (1, 1));
         let hdr1: cache::store::Header = with_store.memory.read_record(hdr_off);
         assert_eq!(hdr1.epoch, 2);
+        assert_eq!(hdr1.tier0_epoch, 2);
         for v in 0..2 {
             assert_eq!(record_word(&with_store.memory, v, None).load(SeqCst) & cache::FLUSH, 0);
         }
-        // S4a `u64::MAX -> 1` epoch wrap clears L2, ChunkTable epochs/counts, and GEN_ROLLED page generations.
+        // S4a `u64::MAX -> 1` epoch wrap clears L2, TIER0_L2, ChunkTable epochs/counts, and GEN_ROLLED page generations.
         memory_u64(&with_store.memory, hdr_off + std::mem::offset_of!(cache::store::Header, epoch))
+            .store(u64::MAX, SeqCst);
+        memory_u64(&with_store.memory, hdr_off + std::mem::offset_of!(cache::store::Header, tier0_epoch))
             .store(u64::MAX, SeqCst);
         memory_u64(&with_store.memory, hdr_off + std::mem::offset_of!(cache::store::Header, gen_wrapped))
             .store(1, SeqCst);
         memory_u64(&with_store.memory, hdr_off + store_layout.l2_offset() as usize)
+            .store(0xdead_beef, SeqCst);
+        memory_u64(&with_store.memory, hdr_off + store_layout.tier0_l2_offset() as usize)
             .store(0xdead_beef, SeqCst);
         let gen0_off = hdr_off + store_layout.generations_offset() as usize;
         with_store.memory.write_record(gen0_off, cache::store::GEN_ROLLED);
@@ -14599,8 +14706,29 @@ mod tests {
         );
         with_store.host_flush();
         let hdr2: cache::store::Header = with_store.memory.read_record(hdr_off);
-        assert_eq!((hdr2.epoch, hdr2.gen_wrapped, hdr2.code_fill, hdr2.record_fill, hdr2.l2_live), (1, 0, 0, 0, 0));
+        assert_eq!(
+            (
+                hdr2.epoch,
+                hdr2.tier0_epoch,
+                hdr2.gen_wrapped,
+                hdr2.code_fill,
+                hdr2.record_fill,
+                hdr2.l2_live,
+                hdr2.tier0_l2_live,
+            ),
+            (1, 1, 0, 0, 0, 0, 0)
+        );
+        assert_eq!(
+            hdr2.tier0_code_fill,
+            if partitioned {
+                cache::store::CHUNKS_PER_REGION * cache::store::CHUNK_BYTES
+            } else {
+                0
+            }
+        );
+        assert_eq!(hdr2.tier0_rec_fill, hdr2.tier0_rec_base);
         assert_eq!(with_store.memory.read_record::<u64>(hdr_off + store_layout.l2_offset() as usize), 0);
+        assert_eq!(with_store.memory.read_record::<u64>(hdr_off + store_layout.tier0_l2_offset() as usize), 0);
         assert_eq!(with_store.memory.read_record::<u32>(gen0_off), 0);
         let ct0_after: cache::store::ChunkTable = with_store.memory.read_record(ct0_off);
         assert_eq!((ct0_after.epoch, ct0_after.count), (0, 0));
@@ -14980,34 +15108,253 @@ mod tests {
     }
 
     #[test]
-    fn tier0_state_bits_and_entry_liveness_regressions() {
+    fn tier0_upgrade_probe_supersedes_and_preserves_l2_live() {
         use super::runtime_cache_s1::{
-            ExecuteStep, Mapped, block_entry_live, claim_promoting, clear_promoting,
-            execute_match, mark_no_promote, mark_superseded, remap_check_in,
-            share_stale_fallthrough, state_acquire,
+            ExecuteStep, Mapped, PublishOutcome, execute_match, mark_no_promote, publish_probe_for,
+            publish_record_capped_upgrade, remap_check_in, state_acquire,
         };
-        use natemu_abi::{
-            execution::{LinkPoint, MAX_LINK_POINTS, cache::MAX_RELOCS},
-            pic,
-            tier0::{EmitConfig, MAX_SITES, compile_block_with_relocs},
-        };
+        use natemu_abi::shared::{Probe, Table};
         use std::cell::UnsafeCell;
         use std::sync::atomic::AtomicU32;
 
+        let gens = [const { AtomicU32::new(1) }; 8];
+        let mut t0 = test_block(0x40_1fc0, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_UNREADY);
+        t0.flags = cache::TIER0;
+        let t1 = test_block(0x40_1fc0, 0x2000, 0x3000, 3, 0, [1, 1], cache::BLOCK_UNREADY);
+        let mut t0_dup = t0;
+        t0_dup.state = cache::BLOCK_READY;
+
+        let mut t0_reloc = test_block(0x40_2fc0, 0x4000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_UNREADY);
+        t0_reloc.flags = cache::TIER0;
+        let mut t1_reloc = test_block(0x40_2fc0, 0x4000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_UNREADY);
+        t1_reloc.flags = cache::RELOCATABLE;
+
+        let blocks = [
+            UnsafeCell::new(test_block(0, u64::MAX, u64::MAX, 0, 0, [0, 0], 0)),
+            UnsafeCell::new(t0),
+            UnsafeCell::new(t1),
+            UnsafeCell::new(t0_dup),
+            UnsafeCell::new(t0_reloc),
+            UnsafeCell::new(t1_reloc),
+        ];
+        let backing = [0u64; 64];
+        let slots = unsafe { std::slice::from_raw_parts(backing.as_ptr().cast::<AtomicU64>(), 64) };
+        let table = Table { slots, epoch: 1, window: 64 };
+        let l2_live = AtomicU64::new(0);
+
+        let out0 = publish_record_capped_upgrade(
+            &table,
+            |id| unsafe { &*blocks[id as usize].get() },
+            |id| blocks[id as usize].get(),
+            &gens,
+            &|| 0,
+            1,
+            1,
+            1,
+            Some((&l2_live, 8)),
+            |_| true,
+            || true,
+            || 1,
+            || {},
+            |_| {},
+            |_| panic!("unexpected upgrade on initial Tier-0"),
+            |_| {},
+        );
+        assert_eq!(out0, PublishOutcome::Ready(1));
+        assert_eq!(l2_live.load(SeqCst), 1);
+
+        // Cross-page Tier-1 must return `Probe::Upgrade(1)` against 1-page Tier-0, while 1-page Tier-0 must NOT blindly
+        // adopt 2-page Tier-1 (`Probe::Other`).
+        assert_eq!(
+            publish_probe_for(
+                unsafe { &*blocks[2].get() },
+                1,
+                unsafe { &*blocks[1].get() },
+                &gens,
+                0,
+            ),
+            Probe::Upgrade(1)
+        );
+
+        let mut upgraded = None;
+        let out1 = publish_record_capped_upgrade(
+            &table,
+            |id| unsafe { &*blocks[id as usize].get() },
+            |id| blocks[id as usize].get(),
+            &gens,
+            &|| 0,
+            2,
+            1,
+            1,
+            Some((&l2_live, 8)),
+            |_| true,
+            || true,
+            || 1,
+            || {},
+            |_| {},
+            |old| upgraded = Some(old),
+            |_| {},
+        );
+        assert_eq!(out1, PublishOutcome::Ready(2));
+        assert_eq!(upgraded, Some(1));
+        assert_eq!(l2_live.load(SeqCst), 1, "in-place upgrade must keep l2_live net zero");
+        assert_ne!(state_acquire(unsafe { &*blocks[1].get() }) & cache::BLOCK_SUPERSEDED, 0);
+
+        // Relocatable Tier-1 also adds one U7 `fkeys::hash` template slot (`l2_live` increments by +1 total across both).
+        assert_eq!(
+            publish_record_capped_upgrade(
+                &table,
+                |id| unsafe { &*blocks[id as usize].get() },
+                |id| blocks[id as usize].get(),
+                &gens,
+                &|| 0,
+                4,
+                1,
+                1,
+                Some((&l2_live, 8)),
+                |_| true,
+                || true,
+                || 1,
+                || {},
+                |_| {},
+                |_| panic!("unexpected upgrade"),
+                |_| {},
+            ),
+            PublishOutcome::Ready(4)
+        );
+        assert_eq!(l2_live.load(SeqCst), 2);
+        let mut upgraded2 = None;
+        assert_eq!(
+            publish_record_capped_upgrade(
+                &table,
+                |id| unsafe { &*blocks[id as usize].get() },
+                |id| blocks[id as usize].get(),
+                &gens,
+                &|| 0,
+                5,
+                1,
+                1,
+                Some((&l2_live, 8)),
+                |_| true,
+                || true,
+                || 1,
+                || {},
+                |_| {},
+                |old| upgraded2 = Some(old),
+                |_| {},
+            ),
+            PublishOutcome::Ready(5)
+        );
+        assert_eq!(upgraded2, Some(4));
+        assert_eq!(l2_live.load(SeqCst), 3, "in-place record upgrade + 1 template slot");
+        assert_eq!(
+            publish_probe_for(
+                unsafe { &*blocks[3].get() },
+                2,
+                unsafe { &*blocks[2].get() },
+                &gens,
+                0,
+            ),
+            Probe::Other
+        );
+        assert!(matches!(
+            execute_match(
+                |id| unsafe { &*blocks[id as usize].get() },
+                1,
+                0x40_1fc0,
+                0x2000,
+                3,
+                &gens,
+                &|| 0,
+                &mut |_| Mapped::Yes(0),
+            ),
+            ExecuteStep::Other { remapped: false }
+        ));
+        assert!(matches!(
+            execute_match(
+                |id| unsafe { &*blocks[id as usize].get() },
+                2,
+                0x40_1fc0,
+                0x2000,
+                3,
+                &gens,
+                &|| 0,
+                &mut |_| Mapped::Yes(0),
+            ),
+            ExecuteStep::Match(0)
+        ));
+
+        // Latching `BLOCK_NO_PROMOTE` on a non-superseded Tier-0 record must still keep it usable in `execute_match` and `remap_check_in`.
+        unsafe { mark_no_promote(blocks[3].get()) };
+        assert!(matches!(
+            execute_match(
+                |id| unsafe { &*blocks[id as usize].get() },
+                3,
+                0x40_1fc0,
+                0x2000,
+                3,
+                &gens,
+                &|| 0,
+                &mut |_| Mapped::Yes(0),
+            ),
+            ExecuteStep::Match(0)
+        ));
+        let (set, tag32) = super::runtime_cache_s1::remap_set_and_tag(0x40_1fc0, 3);
+        let _ = set;
+        let ways = [super::runtime_cache_s1::pack_remap_slot(tag32, 3), 0, 0, 0];
+        assert!(remap_check_in(
+            &ways,
+            0x40_1fc0,
+            3,
+            tag32,
+            0x9000,
+            100 << 4,
+            |id| unsafe { &*blocks[id as usize].get() },
+            &gens,
+            0,
+        ));
+    }
+
+    #[test]
+    fn tier0_forward_far_claim_and_state_bits() {
+        use super::runtime_cache_s1::{
+            ExecuteStep, Mapped, claim_promoting, clear_promoting, execute_match, mark_no_promote,
+            remap_check_in, state_acquire,
+        };
+        use std::sync::atomic::AtomicU32;
+
+        // `BLOCK_TIER0_FAR_CLAIMED`, `BLOCK_PROMOTING`, and `BLOCK_SYNC_PROMOTE` must be disjoint from existing Block::state bits and claim cleanly.
         let base_bits = cache::BLOCK_UNREADY
             | cache::BLOCK_READY
             | cache::BLOCK_DEAD
             | cache::BLOCK_UNSHAREABLE
             | cache::BLOCK_SUPERSEDED
             | cache::BLOCK_NO_PROMOTE;
-        assert_eq!(cache::BLOCK_PROMOTING & base_bits, 0);
-        assert_eq!(cache::BLOCK_SYNC_PROMOTE & (base_bits | cache::BLOCK_PROMOTING), 0);
+        assert_eq!(cache::BLOCK_TIER0_FAR_CLAIMED & base_bits, 0);
+        assert_eq!(cache::BLOCK_PROMOTING & (base_bits | cache::BLOCK_TIER0_FAR_CLAIMED), 0);
+        assert_eq!(
+            cache::BLOCK_SYNC_PROMOTE
+                & (base_bits | cache::BLOCK_TIER0_FAR_CLAIMED | cache::BLOCK_PROMOTING),
+            0
+        );
+        assert_eq!(
+            size_of::<[[u64; 4]; cache::FORWARD_QUEUE]>(),
+            cache::FORWARD_QUEUE * 32
+        );
 
-        let gens = [const { AtomicU32::new(1) }; 8];
+        let gens = [const { AtomicU32::new(1) }; 4];
         let mut blk = test_block(0x40_1fc0, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
         blk.flags = cache::TIER0;
+        let first = unsafe { AtomicU32::from_ptr(&raw mut blk.state) }.fetch_or(cache::BLOCK_TIER0_FAR_CLAIMED, SeqCst);
+        let second = unsafe { AtomicU32::from_ptr(&raw mut blk.state) }.fetch_or(cache::BLOCK_TIER0_FAR_CLAIMED, SeqCst);
+        assert_eq!(first & cache::BLOCK_TIER0_FAR_CLAIMED, 0);
+        assert_ne!(second & cache::BLOCK_TIER0_FAR_CLAIMED, 0);
+
+        // `claim_promoting` claims exclusively while in flight, `clear_promoting` allows retry on transient drop, and
+        // `BLOCK_NO_PROMOTE` permanently latches refusal while keeping lookups matching.
         assert!(unsafe { claim_promoting(&raw mut blk) });
         assert!(!unsafe { claim_promoting(&raw mut blk) });
+        assert_ne!(state_acquire(&blk) & cache::BLOCK_PROMOTING, 0);
         unsafe { clear_promoting(&raw mut blk) };
         assert_eq!(state_acquire(&blk) & cache::BLOCK_PROMOTING, 0);
         assert!(unsafe { claim_promoting(&raw mut blk) });
@@ -15015,6 +15362,12 @@ mod tests {
             mark_no_promote(&raw mut blk);
             clear_promoting(&raw mut blk);
         }
+        assert_eq!(
+            state_acquire(&blk) & (cache::BLOCK_READY | cache::BLOCK_NO_PROMOTE | cache::BLOCK_PROMOTING),
+            cache::BLOCK_READY | cache::BLOCK_NO_PROMOTE
+        );
+
+        // Claiming far/promoting bits on a live block must preserve normal L2/remap lookups.
         assert!(matches!(
             execute_match(|_| &blk, 1, 0x40_1fc0, 0x2000, 3, &gens, &|| 0, &mut |_| Mapped::Yes(0)),
             ExecuteStep::Match(0)
@@ -15022,8 +15375,263 @@ mod tests {
         let (_set, tag32) = super::runtime_cache_s1::remap_set_and_tag(0x40_1fc0, 3);
         let ways = [super::runtime_cache_s1::pack_remap_slot(tag32, 1), 0, 0, 0];
         assert!(remap_check_in(&ways, 0x40_1fc0, 3, tag32, 0x9000, 100 << 4, |_| &blk, &gens, 0));
+    }
 
-        // Direct `b dispatch_exit` Tier-0 block (`links_len == 0`) is PIC-eligible without relink-stub normalization.
+    #[test]
+    fn tier0_incoming_encode_decode_round_trip() {
+        use super::runtime_cache_s1::{
+            decode_tier0_incoming, decode_tier0_incoming_slot, encode_tier0_incoming,
+            encode_tier0_incoming_slot,
+        };
+
+        assert_eq!(decode_tier0_incoming(0), None);
+        assert_eq!(decode_tier0_incoming_slot(0), None);
+        assert_eq!(encode_tier0_incoming(0, false), None);
+        assert_eq!(encode_tier0_incoming(0, true), None);
+        assert_eq!(encode_tier0_incoming(0x102, false), None);
+        assert_eq!(encode_tier0_incoming(1u64 << 32, false), None);
+        assert_eq!(encode_tier0_incoming(1u64 << 33, false), None);
+
+        for (at_off, is_guarded) in [(4, false), (0x40_0040, true), (((1u64 << 30) - 1) << 2, true)] {
+            let enc = encode_tier0_incoming(at_off, is_guarded).expect("valid tier0 incoming site");
+            assert_ne!(enc, 0);
+            assert_eq!(decode_tier0_incoming(enc), Some((at_off, is_guarded)));
+            assert_eq!(decode_tier0_incoming_slot(enc), Some((at_off, is_guarded, false)));
+
+            let enc_chk = encode_tier0_incoming_slot(at_off, is_guarded, true)
+                .expect("valid tier0 checked upgrade slot");
+            assert_ne!(enc_chk, 0);
+            assert_eq!(decode_tier0_incoming_slot(enc_chk), Some((at_off, is_guarded, true)));
+            assert_eq!(decode_tier0_incoming(enc_chk), None);
+        }
+    }
+
+    #[test]
+    fn tier0_guard_forward_successor_predicate() {
+        use super::runtime_cache_s1::guard_forward_successor;
+
+        let mut dead = test_block(0x40_1000, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
+        dead.flags = cache::TIER0 | cache::GUARDED;
+        dead.code = 0x100;
+        let stub = u64::from(dead.code) - u64::from(dead.guard_lead());
+
+        let mut live = test_block(0x40_1000, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
+        live.flags = cache::GUARDED;
+        live.code = 0x400;
+
+        // Live non-superseded Tier-0 must NOT forward while its generations are live.
+        assert!(!guard_forward_successor(&dead, &live, stub, cache::BLOCK_READY, true, false));
+        // Once `BLOCK_SUPERSEDED` is set on `dead`, guard forwarding is allowed even while generations are live.
+        assert!(guard_forward_successor(
+            &dead,
+            &live,
+            stub,
+            cache::BLOCK_READY | cache::BLOCK_SUPERSEDED,
+            true,
+            false,
+        ));
+        // Classic generation-retired (`!gens_live`) also forwards.
+        assert!(guard_forward_successor(&dead, &live, stub, cache::BLOCK_READY, false, false));
+
+        // Unready `dead`, wrong `stub`, dead `live`, or superseded `live` must be refused.
+        assert!(!guard_forward_successor(&dead, &live, stub, cache::BLOCK_UNREADY | cache::BLOCK_SUPERSEDED, true, false));
+        assert!(!guard_forward_successor(&dead, &live, stub + 4, cache::BLOCK_READY | cache::BLOCK_SUPERSEDED, true, false));
+        assert!(!guard_forward_successor(&dead, &live, stub, cache::BLOCK_READY | cache::BLOCK_SUPERSEDED, true, true));
+
+        let mut live_sup = live;
+        live_sup.state = cache::BLOCK_READY | cache::BLOCK_SUPERSEDED;
+        assert!(!guard_forward_successor(
+            &dead,
+            &live_sup,
+            stub,
+            cache::BLOCK_READY | cache::BLOCK_SUPERSEDED,
+            true,
+            false,
+        ));
+    }
+
+    #[test]
+    fn tier0_translation_upgrade_and_template_priority() {
+        use super::runtime_cache_s1::{
+            MappedPage, find_template, publish_probe_for, publish_record_capped_upgrade, state_acquire,
+            template_probe,
+        };
+        use natemu_abi::shared::{Probe, Table};
+        use std::cell::UnsafeCell;
+        use std::sync::atomic::AtomicU32;
+
+        let gens = [const { AtomicU32::new(1) }; 8];
+        let mut t0_abs = test_block(0x40_1200, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
+        t0_abs.flags = cache::TIER0 | cache::RELOCATABLE;
+        let mut t1_abs = test_block(0x50_1200, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
+        t1_abs.flags = cache::RELOCATABLE;
+
+        let mut t0_trans = test_block(0x60_1200, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
+        t0_trans.flags = cache::TIER0 | cache::TRANSLATION | cache::PIC | cache::RELOCATABLE;
+        let mut t1_trans = test_block(0x70_1200, 0x2000, 0x3000, 3, 0, [1, 1], cache::BLOCK_UNREADY);
+        t1_trans.flags = cache::TRANSLATION | cache::PIC | cache::RELOCATABLE;
+
+        let blocks = [
+            UnsafeCell::new(test_block(0, u64::MAX, u64::MAX, 0, 0, [0, 0], 0)),
+            UnsafeCell::new(t0_abs),
+            UnsafeCell::new(t1_abs),
+            UnsafeCell::new(t0_trans),
+            UnsafeCell::new(t1_trans),
+        ];
+
+        // `template_probe`: live Tier-0 relocatable must not block Tier-1 relocatable (`Probe::Other`), while Tier-1 matches.
+        assert_eq!(
+            template_probe(
+                unsafe { &*blocks[2].get() },
+                unsafe { &*blocks[1].get() },
+                &gens,
+                0,
+            ),
+            Probe::Other
+        );
+        assert_eq!(
+            template_probe(
+                unsafe { &*blocks[1].get() },
+                unsafe { &*blocks[2].get() },
+                &gens,
+                0,
+            ),
+            Probe::Match
+        );
+
+        // `publish_probe_for`: Tier-1 TRANSLATION (even 2-page!) returns `Probe::Upgrade(3)` against 1-page Tier-0 TRANSLATION.
+        assert_eq!(
+            publish_probe_for(
+                unsafe { &*blocks[4].get() },
+                3,
+                unsafe { &*blocks[3].get() },
+                &gens,
+                0,
+            ),
+            Probe::Upgrade(3)
+        );
+
+        // `find_template` ranking: Tier-1 TRANSLATION > Tier-0 TRANSLATION > Tier-1 RELOCATABLE > Tier-0 RELOCATABLE.
+        let backing = [0u64; 64];
+        let slots = unsafe { std::slice::from_raw_parts(backing.as_ptr().cast::<AtomicU64>(), 64) };
+        let table = Table { slots, epoch: 1, window: 64 };
+        let l2_live = AtomicU64::new(0);
+        let key = natemu_abi::fkeys::hash(0x2000, 0x80_1200, 3);
+        // Put t0_abs (slot 0), t1_abs (slot 1), t0_trans (slot 2) at fkeys::hash.
+        assert!(matches!(
+            table.publish_capped(key, 1, &l2_live, 8, |_| Probe::Dead),
+            natemu_abi::shared::Published::Here
+        ));
+        assert!(matches!(
+            table.publish_capped(key, 2, &l2_live, 8, |id| template_probe(
+                unsafe { &*blocks[2].get() },
+                unsafe { &*blocks[id as usize].get() },
+                &gens,
+                0,
+            )),
+            natemu_abi::shared::Published::Here
+        ));
+        assert_eq!(
+            find_template(
+                &table,
+                |id| unsafe { &*blocks[id as usize].get() },
+                0x80_1200,
+                0x2000,
+                3,
+                1,
+                &gens,
+                &|| 0,
+                |_| MappedPage::Ok(0x3000, 0),
+                None,
+            )
+            .0,
+            Some(2),
+            "Tier-1 RELOCATABLE must beat Tier-0 RELOCATABLE"
+        );
+
+        // Add Tier-0 TRANSLATION (`id = 3`): beats Tier-1 RELOCATABLE (`2`).
+        assert!(matches!(
+            table.publish_capped(key, 3, &l2_live, 8, |_| Probe::Other),
+            natemu_abi::shared::Published::Here
+        ));
+        assert_eq!(
+            find_template(
+                &table,
+                |id| unsafe { &*blocks[id as usize].get() },
+                0x80_1200,
+                0x2000,
+                3,
+                1,
+                &gens,
+                &|| 0,
+                |_| MappedPage::Ok(0x3000, 0),
+                None,
+            )
+            .0,
+            Some(3),
+            "Tier-0 TRANSLATION must beat RELOCATABLE templates"
+        );
+
+        // Publish Tier-1 TRANSLATION (`id = 4`): upgrades `3` in place (`l2_live` stays 3), marks `3` SUPERSEDED, wins `find_template`.
+        let mut upgraded = None;
+        let out = publish_record_capped_upgrade(
+            &table,
+            |id| unsafe { &*blocks[id as usize].get() },
+            |id| blocks[id as usize].get(),
+            &gens,
+            &|| 0,
+            4,
+            1,
+            1,
+            Some((&l2_live, 8)),
+            |_| true,
+            || true,
+            || 1,
+            || {},
+            |_| {},
+            |old| upgraded = Some(old),
+            |_| {},
+        );
+        assert_eq!(out, super::runtime_cache_s1::PublishOutcome::Ready(4));
+        assert_eq!(upgraded, Some(3));
+        assert_eq!(l2_live.load(SeqCst), 3);
+        assert_ne!(state_acquire(unsafe { &*blocks[3].get() }) & cache::BLOCK_SUPERSEDED, 0);
+        assert_eq!(
+            find_template(
+                &table,
+                |id| unsafe { &*blocks[id as usize].get() },
+                0x80_1200,
+                0x2000,
+                3,
+                1,
+                &gens,
+                &|| 0,
+                |_| MappedPage::Ok(0x3000, 0),
+                None,
+            )
+            .0,
+            Some(4),
+            "Tier-1 TRANSLATION must win after upgrading Tier-0 TRANSLATION"
+        );
+    }
+
+    #[test]
+    fn tier0_share_normalization_and_entry_liveness_regressions() {
+        use super::runtime_cache_s1::{
+            block_entry_live, mark_no_promote, mark_superseded, normalize_tier0_share,
+            share_stale_fallthrough, tier0_share_original_word,
+        };
+        use natemu_abi::{
+            execution::{ENTRY_OFFSET, LinkPoint, MAX_LINK_POINTS, NOP, cache::MAX_RELOCS},
+            pic,
+            tier0::{EmitConfig, MAX_SITES, compile_block_with_relocs},
+        };
+        use std::cell::UnsafeCell;
+        use std::sync::atomic::AtomicU32;
+
+        // Emit a relocatable Tier-0 block (`nop; jmp +0x10`) and simulate live source patching (`bypass_tier0_prologue`
+        // at `ENTRY_OFFSET` + 4-word `far_stub` at `relink_stub`), verifying `cache::share` normalization recovers
+        // eligible, rewritable, and provable PIC code without falsely forcing `ShareOutcome::Stale -> STEP`.
         let rip = 0x7000_1234_5600u64;
         let cfg = EmitConfig::for_runtime(256, 2, 0x2000);
         let mut code = vec![0u8; 4096];
@@ -15041,18 +15649,36 @@ mod tests {
         )
         .expect("tier0 emit");
         assert!(emitted.relocatable);
-        assert_eq!(emitted.links_len, 0);
+        assert_ne!(emitted.relink_stub_off, 0);
 
         let size = emitted.code_len as usize;
-        let source_words = code[..size].to_vec();
+        let mut source_words = code[..size].to_vec();
+        let entry_off = ENTRY_OFFSET as usize;
+        // Patch `ENTRY_OFFSET` as `bypass_tier0_prologue` does (`b +28`) and patch `relink_stub` (`far_stub`).
+        let b_body: u32 = 0x1400_0007;
+        source_words[entry_off..entry_off + 4].copy_from_slice(&b_body.to_le_bytes());
+        let rs = emitted.relink_stub_off as usize;
+        for (i, w) in [0xd280_0001u32, 0xf2a0_0001, 0xf2c0_0001, 0xd61f_0020].iter().enumerate() {
+            source_words[rs + i * 4..rs + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+
         let mut at = source_words.clone();
+        normalize_tier0_share(&mut at, true, emitted.relink_stub_off);
+        assert_eq!(u32::from_le_bytes(at[entry_off..entry_off + 4].try_into().unwrap()), NOP);
+        for i in 0..4 {
+            assert_eq!(u32::from_le_bytes(at[rs + i * 4..rs + i * 4 + 4].try_into().unwrap()), NOP);
+        }
         let rel = &relocs[..emitted.relocs_len];
         let mut pic_links = [LinkPoint::NONE; MAX_LINK_POINTS];
-        pic::eligible(&at, rel, &pic_links, rip, false).expect("Tier-0 must be PIC-eligible");
+        pic_links[..emitted.links_len].copy_from_slice(&links[..emitted.links_len]);
+        pic::eligible(&at, rel, &pic_links, rip, false).expect("normalized Tier-0 must remain PIC-eligible");
         pic::rewrite(&mut at, rel, &mut pic_links, rip, false).expect("pic::rewrite");
         let word_at = |buf: &[u8], o: usize| u32::from_le_bytes(buf[o..o + 4].try_into().unwrap());
         assert!(pic::proved(
-            |o| word_at(&source_words, o),
+            |o| {
+                tier0_share_original_word(o, true, emitted.relink_stub_off)
+                    .unwrap_or_else(|| word_at(&source_words, o))
+            },
             |o| word_at(&at, o),
             size,
             rel,
@@ -15062,6 +15688,9 @@ mod tests {
             false,
         ));
 
+        // Superseded blocks are rejected by `block_entry_live` (`shared_fast` & `reused`), while `share_stale_fallthrough`
+        // keeps superseded blocks on live marked pages out of `ReuseOutcome::Stale -> STEP`.
+        let gens = [const { AtomicU32::new(1) }; 8];
         let b_live = UnsafeCell::new(test_block(rip, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY));
         unsafe { mark_no_promote(b_live.get()) };
         assert!(block_entry_live(unsafe { &*b_live.get() }, &gens, 0));
@@ -15258,6 +15887,197 @@ mod tests {
         assert!(tier0_prologue_patchable(blk, false));
     }
 
+    #[test]
+    fn tier0_case1c_relink_stub_dispatch_miss_and_rings_1024() {
+        use super::runtime_cache_s1::{
+            branch_in_reach, patch_tier0_entry_slot, tier0_miss_stub_words,
+        };
+        use natemu_abi::{execution::NOP, pic, tier0_rings};
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+
+        assert_eq!(tier0_rings::REQUESTS, 2048);
+        assert_eq!(tier0_rings::COMPLETIONS, 4096);
+
+        let far_off = cache::REGION_HEAD + 0x100;
+        let miss_off = cache::store::head_at(far_off + 12, cache::DISPATCH_MISS as u64);
+        let b_miss = branch_in_reach(far_off + 12, miss_off).expect("DISPATCH_MISS in region reach");
+
+        // Lower-half absolute RIP reconstruction matches `guard_words` words 11..13 + `b DISPATCH_MISS`.
+        let lo_rip = 0x0000_7fff_1234_5678u64;
+        let lo_stub = tier0_miss_stub_words(lo_rip, false, b_miss);
+        let lo_guard = cache::guard_words(0x1000, 0x1040, lo_rip, 0x2000, 1, exec::GUEST_STATE_VA);
+        assert_eq!(lo_stub[..3], lo_guard[11..14]);
+        assert_eq!(lo_stub[3], b_miss);
+
+        // Upper-half absolute RIP reconstruction uses `movn x0` + `movk`s + `b DISPATCH_MISS`.
+        let hi_rip = 0xffff_8000_1234_5678u64;
+        let hi_stub = tier0_miss_stub_words(hi_rip, false, b_miss);
+        let hi_guard = cache::guard_words(0x1000, 0x1040, hi_rip, 0x2000, 1, exec::GUEST_STATE_VA);
+        assert_eq!(hi_stub[..3], hi_guard[11..14]);
+        assert_eq!(hi_stub[3], b_miss);
+
+        // PIC stub loads `frame::PAGE_BASE`, adds page offset, NOPs word 2, and jumps to `DISPATCH_MISS`.
+        let pic_rip = 0x0000_5555_0000_1abc_u64;
+        let pic_stub = tier0_miss_stub_words(pic_rip, true, b_miss);
+        assert_eq!(
+            pic_stub[0],
+            0xf940_0380 + ((exec::frame::PAGE_BASE / 8) << 10)
+        );
+        assert_eq!(pic_stub[0], pic::load_base(0));
+        assert_eq!(pic_stub[1], 0x9100_0000 | ((0xabc_u32) << 10));
+        assert_eq!(pic_stub[2], NOP);
+        assert_eq!(pic_stub[3], b_miss);
+
+        // Case-1c entry forwarding patches both `NOP -> b_far` and bypassed `b_body -> b_far`.
+        let tier0_nop = cache::REGION_HEAD + 0x44;
+        let b_body = branch_in_reach(tier0_nop, tier0_nop + 28).expect("body branch");
+        let b_far = branch_in_reach(tier0_nop, far_off).expect("far stub branch");
+        for init in [NOP, b_body] {
+            let slot = AtomicU32::new(init);
+            assert!(patch_tier0_entry_slot(
+                Some(b_body),
+                b_far,
+                || slot.load(SeqCst),
+                |e, n| slot.compare_exchange(e, n, SeqCst, SeqCst).is_ok(),
+            ));
+            assert_eq!(slot.load(SeqCst), b_far);
+        }
+    }
+
+    #[test]
+    fn tier0_backpatch_callers_patch_overflow_and_check_links_split() {
+        use super::runtime_cache_s1::{
+            Tier0BackpatchAction, branch_in_reach, decide_tier0_backpatch,
+        };
+        use natemu_abi::pic;
+
+        // `decide_tier0_backpatch`: Case A direct vs Case 1b Local far vs Case B `Form::Checked`.
+        let b_tier1 = 0x1400_0100u32;
+        assert_eq!(
+            decide_tier0_backpatch(true, false, false, Some(b_tier1)),
+            Tier0BackpatchAction::Direct(b_tier1)
+        );
+        assert_eq!(
+            decide_tier0_backpatch(true, false, false, None),
+            Tier0BackpatchAction::KeepDirectFar
+        );
+        assert_eq!(
+            decide_tier0_backpatch(true, true, true, Some(b_tier1)),
+            Tier0BackpatchAction::Direct(b_tier1)
+        );
+        assert_eq!(
+            decide_tier0_backpatch(true, true, true, None),
+            Tier0BackpatchAction::MakeChecked
+        );
+        assert_eq!(
+            decide_tier0_backpatch(true, true, false, Some(b_tier1)),
+            Tier0BackpatchAction::MakeChecked
+        );
+        assert_eq!(
+            decide_tier0_backpatch(false, false, true, Some(b_tier1)),
+            Tier0BackpatchAction::MakeChecked
+        );
+        assert_eq!(
+            decide_tier0_backpatch(false, true, true, Some(b_tier1)),
+            Tier0BackpatchAction::MakeChecked
+        );
+
+        // Verify split caller conversion (`at_b -> admitted_at(p)` + `at_s -> b slot_at(1)`) passes `check_links`.
+        let store = cache::store::Layout::new(1, 2 << 20);
+        let ram = 2 << 20;
+        let store_off = exec::BACKING_BYTES;
+        let mem = Memory::with_size(store_off + store.backing_bytes() as usize + ram).unwrap();
+        let gram = unsafe { GuestRam::new(0, ram as u64, mem.0 as u64 + store_off as u64 + store.backing_bytes() as u64) };
+        let area = Area {
+            memory: &mem,
+            vcpu: 0,
+            vcpus: 1,
+            epoch: 0,
+            base: 0,
+            ram: gram,
+            store,
+            store_offset: store_off,
+            debug: crate::debug::Settings::defaults(),
+        };
+        let hdr_off = store_off + store.lookup_at() as usize;
+        let mut hdr: cache::store::Header = unsafe { std::mem::zeroed() };
+        (hdr.regions, hdr.guest_pages, hdr.epoch, hdr.code_limit, hdr.record_limit) =
+            (1, store.guest_pages, 1, store.code_bytes(), store.records_bytes());
+        hdr.slot_contexts = [cache::NO_CONTEXT; cache::DISPATCH_SLOTS];
+        hdr.slot_contexts[1] = 3;
+        mem.write_record(hdr_off, hdr);
+        let mut ctl: cache::Control = unsafe { std::mem::zeroed() };
+        ctl.store_regions = 1;
+        ctl.slot_contexts = [cache::NO_CONTEXT; cache::DISPATCH_SLOTS];
+        area.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, ctl);
+        for i in 0..exec::probe::THUNKS as u32 {
+            let at = exec::probe::offset(i);
+            for (k, &w) in exec::probe::words(i).iter().enumerate() {
+                area.write_record(cache::code_at(at + 4 * k as u64), w);
+            }
+        }
+        // Build a split `source` with hot trampoline at `hot_body + 8` and cold RIP move + `svc` at `code + 8..24`.
+        let mut src = test_block(0x2000, 0x1000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
+        src.code = cache::REGION_HEAD as u32 + 0x100;
+        src.code_size = 28;
+        src.hot = cache::REGION_HEAD as u32 + 0x40;
+        src.hot_size = 8;
+        src.hot_body = cache::REGION_HEAD as u32 + 0x40;
+        src.links[0] = exec::LinkPoint { offset: 8, word: 0xd286_0000, target: 0x3000 };
+        src.patch[0] = src.hot_body + 8;
+        let rec_off = cache::FIRST_RECORD_OFFSET;
+        mem.write_record(store_off + store.records_at() as usize + rec_off as usize, src);
+        let ct = store_off + store.records_at() as usize + store.chunks_offset() as usize;
+        mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, epoch), 1u64);
+        mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, owner), 0u32);
+        mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, count), 1u32);
+        mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, records), (rec_off >> 4) as u32);
+        let write_store_word = |off: u64, w: u32| {
+            mem.write_record(store_off + cache::store::backing(off) as usize, w);
+        };
+        // Cold words: nop header (+0), nop (+4), movz x0, #0x3000 (+8), movk (+12), movk (+16), svc #LINK (+20), nop (+24).
+        let code = u64::from(src.code);
+        write_store_word(code, exec::NOP);
+        write_store_word(code + 4, exec::NOP);
+        write_store_word(code + 8, 0xd286_0000u32);
+        write_store_word(code + 12, 0xf2a0_0000u32);
+        write_store_word(code + 16, 0xf2c0_0000u32);
+        write_store_word(code + 20, pic::SVC_LINK);
+        write_store_word(code + 24, exec::NOP);
+        // Hot words: body (+4), trampoline at `src.link_at(8)` (`hot_body + 8`) initially restored to `admitted_at(p)`.
+        let at_b = src.link_at(8);
+        write_store_word(u64::from(src.hot_body) + 4, exec::NOP);
+        write_store_word(at_b, src.admitted_at(&src.links[0]));
+        let at_s = code + pic::svc_slot(|o| read_cache_word(area, code + o), &src.links[0]);
+        assert_eq!(at_s, code + 20);
+        let slot_off = cache::store::head_at(at_s, (cache::DISPATCH + cache::DISPATCH_SLOT_BYTES) as u64);
+        let b_slot = branch_in_reach(at_s, slot_off).expect("slot in reach");
+        write_store_word(at_s, b_slot);
+        assert_eq!(check_links(area), Ok((1, 1)));
+    }
+
+    #[test]
+    fn forward_tier0_guard_never_arms_check_stub_when_gens_live() {
+        use super::runtime_cache_s1::guard_forward_successor;
+
+        // Superseded live-gen Tier-0 stub still has `GUARD_MISS` untouched when out of reach (`check_stub` is only
+        // safe after generation invalidation drains every vCPU's `DL1`).
+        let mut t0 = test_block(0x40_1000, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY | cache::BLOCK_SUPERSEDED);
+        t0.flags = cache::TIER0 | cache::GUARDED;
+        t0.code = (cache::REGION_HEAD as u32) + t0.guard_lead();
+        let stub_off = u64::from(t0.code) - u64::from(t0.guard_lead());
+
+        let mut t1 = test_block(0x40_1000, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
+        t1.flags = cache::GUARDED;
+        t1.code = (cache::REGION_BYTES as u32) + (cache::REGION_HEAD as u32) + t1.guard_lead();
+
+        assert!(guard_forward_successor(&t0, &t1, stub_off, t0.state, true, false));
+        let stub = t0.guard_stub(exec::GUEST_STATE_VA);
+        let miss_word = stub[14];
+        let want_miss_off = cache::store::head_at(stub_off + 56, cache::GUARD_MISS as u64);
+        let got_miss_off = (stub_off + 56).wrapping_add((((miss_word << 6) as i32 >> 6) as i64 * 4) as u64);
+        assert_eq!(got_miss_off, want_miss_off);
+    }
 
     #[test]
     fn batch3_sync_promote_state_transitions_and_abi() {
@@ -15291,42 +16111,182 @@ mod tests {
     }
 
     #[test]
-    fn big_arch_private_tier0_ids_l2_pc_index_and_rings() {
+    fn batch3_drain_links_resolves_superseded_tier0_target() {
+        use super::runtime_cache_s1::resolve_superseded_tier0_target;
+
+        let mut active_t0 = test_block(0x40_1000, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
+        active_t0.flags = cache::TIER0;
+        let mut sup_t0 = test_block(0x40_1000, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY | cache::BLOCK_SUPERSEDED);
+        sup_t0.flags = cache::TIER0;
+
+        let t1_l1 = test_block(0x40_1000, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
+        let mut t1_l2 = test_block(0x40_1000, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
+        let mut bad_sys = test_block(0x40_1000, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
+        bad_sys.flags = cache::SYSTEM;
+        let bad_ctx = test_block(0x40_1000, 0x2000, u64::MAX, 9, 0, [1, 0], cache::BLOCK_READY);
+
+        // Non-superseded Tier-0 target is never replaced.
+        assert_eq!(
+            resolve_superseded_tier0_target(&active_t0, || Some((77, &t1_l1, false)), || None),
+            None
+        );
+        // Superseded Tier-0 resolves via L1 first, updating packed `(src_id, tgt_id)` key cleanly.
+        let new_tgt = resolve_superseded_tier0_target(
+            &sup_t0,
+            || Some((42, &t1_l1, false)),
+            || Some((99, &t1_l2, false)),
+        );
+        assert_eq!(new_tgt, Some(42));
+        let src_id = 17u32;
+        assert_eq!(
+            u64::from(src_id) | (u64::from(new_tgt.unwrap()) << 32),
+            17u64 | (42u64 << 32)
+        );
+        // Rejects wrong-context or SYSTEM/dead in L1 and falls back cleanly to L2 Tier-1.
+        assert_eq!(
+            resolve_superseded_tier0_target(
+                &sup_t0,
+                || Some((50, &bad_ctx, false)),
+                || Some((99, &t1_l2, false)),
+            ),
+            Some(99)
+        );
+        assert_eq!(
+            resolve_superseded_tier0_target(
+                &sup_t0,
+                || Some((51, &bad_sys, false)),
+                || Some((52, &t1_l2, true)),
+            ),
+            None
+        );
+        t1_l2.flags = cache::TIER0;
+        assert_eq!(
+            resolve_superseded_tier0_target(&sup_t0, || None, || Some((99, &t1_l2, false))),
+            None
+        );
+    }
+
+    #[test]
+    fn batch3_tier0_patch_overflow_and_case1c_fallback() {
         use super::runtime_cache_s1::{
-            tier0_l2_pack, tier0_l2_set, tier0_l2_unpack, tier0_pc_index_lookup,
+            choose_case1c_entry, encode_tier0_incoming, tier0_patch_full, try_record_tier0_patch,
         };
-        use natemu_abi::tier0_rings;
 
-        assert_eq!(tier0_rings::REQUESTS, 2048);
-        assert_eq!(tier0_rings::COMPLETIONS, 4096);
+        // `tier0_patch_full` ignores `BLOCK_PROMOTING` and triggers ONLY when all 4 `patch[0..4]` slots are filled.
+        let mut t0 = test_block(
+            0x40_1000,
+            0x2000,
+            u64::MAX,
+            3,
+            0,
+            [1, 0],
+            cache::BLOCK_READY | cache::BLOCK_PROMOTING,
+        );
+        t0.flags = cache::TIER0;
+        assert!(!tier0_patch_full(&t0));
 
-        assert!(!cache::is_tier0_id(0));
-        assert!(!cache::is_tier0_id(cache::TIER0_ID_BASE - 1));
-        assert!(cache::is_tier0_id(cache::TIER0_ID_BASE));
-        assert!(cache::is_tier0_id(cache::L1_ID_MASK - 1));
-        assert!(!cache::is_tier0_id(cache::L1_ID_MASK));
+        let e0 = encode_tier0_incoming(cache::REGION_HEAD + 0x100, false).unwrap();
+        let e1 = encode_tier0_incoming(cache::REGION_HEAD + 0x120, false).unwrap();
+        let e2 = encode_tier0_incoming(cache::REGION_HEAD + 0x140, true).unwrap();
+        let e3 = encode_tier0_incoming(cache::REGION_HEAD + 0x160, false).unwrap();
+        let e4 = encode_tier0_incoming(cache::REGION_HEAD + 0x180, false).unwrap();
 
-        let set = tier0_l2_set(0x7000_1234_5678, 3);
-        assert!(set < cache::TIER0_L2_SETS);
-        let packed_slot = tier0_l2_pack(cache::TIER0_ID_BASE + 7, 42);
-        assert_eq!(tier0_l2_unpack(packed_slot), (cache::TIER0_ID_BASE + 7, 42));
+        assert!(unsafe { try_record_tier0_patch(&raw mut t0.patch, e0) });
+        assert!(unsafe { try_record_tier0_patch(&raw mut t0.patch, e0) }); // idempotent duplicate
+        assert!(!tier0_patch_full(&t0));
+        assert!(unsafe { try_record_tier0_patch(&raw mut t0.patch, e1) });
+        assert!(unsafe { try_record_tier0_patch(&raw mut t0.patch, e2) });
+        assert!(!tier0_patch_full(&t0));
+        assert!(unsafe { try_record_tier0_patch(&raw mut t0.patch, e3) });
+        assert!(tier0_patch_full(&t0));
 
-        let index = [
-            [0x20_0000, cache::TIER0_ID_BASE + 1],
-            [0x20_0100, cache::TIER0_ID_BASE + 2],
-            [0x20_0380, cache::TIER0_ID_BASE + 3],
-        ];
-        assert_eq!(tier0_pc_index_lookup(&index, 0x1f_fffc), None);
-        assert_eq!(tier0_pc_index_lookup(&index, 0x20_0000), Some(cache::TIER0_ID_BASE + 1));
-        assert_eq!(tier0_pc_index_lookup(&index, 0x20_0080), Some(cache::TIER0_ID_BASE + 1));
-        assert_eq!(tier0_pc_index_lookup(&index, 0x20_0100), Some(cache::TIER0_ID_BASE + 2));
-        assert_eq!(tier0_pc_index_lookup(&index, 0x20_0500), Some(cache::TIER0_ID_BASE + 3));
+        // Caller #5 (`e4`) must be rejected once all 4 slots are full, leaving `patch[0..4]` intact.
+        assert!(!unsafe { try_record_tier0_patch(&raw mut t0.patch, e4) });
+        assert_eq!(t0.patch, [e0, e1, e2, e3]);
+
+        // Clearing `BLOCK_PROMOTING` keeps `tier0_patch_full == true`; non-TIER0 or split (`hot_size != 0`) is false.
+        t0.state &= !cache::BLOCK_PROMOTING;
+        assert!(tier0_patch_full(&t0));
+        t0.hot_size = 8;
+        assert!(!tier0_patch_full(&t0));
+        t0.hot_size = 0;
+        t0.flags = 0;
+        assert!(!tier0_patch_full(&t0));
+
+        // Case-1c safety guard: redirect to `DISPATCH_MISS` (`b_far`) ONLY when `all_converted == true`,
+        // otherwise fall back to `b_body` so an unconverted direct caller never loops on `DISPATCH_MISS`.
+        let b_far = 0x1400_0020u32;
+        let b_body = 0x1400_0008u32;
+        assert_eq!(
+            choose_case1c_entry(Some(b_far), true, Some(b_body)),
+            Some((b_far, true))
+        );
+        assert_eq!(
+            choose_case1c_entry(Some(b_far), false, Some(b_body)),
+            Some((b_body, false))
+        );
+        assert_eq!(choose_case1c_entry(Some(b_far), false, None), None);
+        assert_eq!(
+            choose_case1c_entry(None, true, Some(b_body)),
+            Some((b_body, false))
+        );
+    }
+
+    #[test]
+    fn shared_reclaim_partitioned_store_mapping_and_classifiers() {
+        use cache::store::{
+            CHUNKS_PER_REGION, REGION_CODE, is_tier0_code_chunk, is_tier0_record_id,
+            tier1_phys_chunk,
+        };
+        use std::collections::BTreeSet;
+
+        let c = CHUNKS_PER_REGION;
+        for regions in [1u64, 2, 3, 4, 8] {
+            if regions == 1 {
+                for l in 0..c {
+                    assert_eq!(tier1_phys_chunk(l, regions, 0), l);
+                    assert!(!is_tier0_code_chunk(l as usize, regions, 0));
+                }
+                continue;
+            }
+            // Dedicated R1 (`[c .. 2*c)`) belongs solely to Tier-0 when `test_reserved == 0`.
+            for l in 0..c {
+                assert!(!is_tier0_code_chunk(l as usize, regions, 0));
+                assert!(!is_tier0_code_chunk(l as usize, regions, 1));
+            }
+            for p in c..(2 * c) {
+                assert!(is_tier0_code_chunk(p as usize, regions, 0));
+                assert!(!is_tier0_code_chunk(p as usize, regions, 1));
+            }
+            let tier1_logical = (regions - 1) * REGION_CODE / cache::store::CHUNK_BYTES;
+            let mapped: Vec<u64> = (0..tier1_logical).map(|l| tier1_phys_chunk(l, regions, 0)).collect();
+            let uniq: BTreeSet<u64> = mapped.iter().copied().collect();
+            assert_eq!(uniq.len(), tier1_logical as usize);
+            for &p in &uniq {
+                assert!(!is_tier0_code_chunk(p as usize, regions, 0));
+                assert!(p < regions * c);
+            }
+            for l in 0..tier1_logical {
+                assert_eq!(tier1_phys_chunk(l, regions, 1), l);
+            }
+        }
+
+        // O(1) Tier-0 record ID classifier across boundary.
+        let base = 7 * 2 * REGION_CODE;
+        let total = 8 * 2 * REGION_CODE;
+        let below_id = ((base - 16) >> 4) as u32;
+        let at_base_id = (base >> 4) as u32;
+        let at_top_id = ((total - 16) >> 4) as u32;
+        assert!(!is_tier0_record_id(below_id, base, total));
+        assert!(is_tier0_record_id(at_base_id, base, total));
+        assert!(is_tier0_record_id(at_top_id, base, total));
+        assert!(!is_tier0_record_id(below_id, total, total));
     }
 
     #[cfg(feature = "testing")]
     #[test]
-    fn monotonic_code_fill_init_reset_and_setters() {
-        let path = std::env::temp_dir().join(format!("natemu-test-monotonic-backing-{}.elf", std::process::id()));
+    fn shared_reclaim_backing_init_reset_and_setters() {
+        let path = std::env::temp_dir().join(format!("natemu-test-sr-backing-{}.elf", std::process::id()));
         struct Remove(std::path::PathBuf);
         impl Drop for Remove {
             fn drop(&mut self) {
@@ -15351,34 +16311,180 @@ mod tests {
         let _cleanup = Remove(path.clone());
         let backing = prepare_at_alias_with_answer_mb(
             path.to_str().unwrap(),
-            cache::CODE_BYTES,
+            2 * cache::REGION_BYTES as usize,
             2,
             cache::BLOCK,
             exec::GUEST_STATE_SLOT.start,
             false,
             &[],
             shadow::POOL_MAX_PAGES,
-            Some(16),
+            Some(256),
             None,
             Arc::default(),
         )
         .unwrap();
 
         let chunk = cache::store::CHUNK_BYTES;
+        let r1_start = cache::store::CHUNKS_PER_REGION * chunk;
         let hdr_off = backing.store_header_offset();
         let hdr0: cache::store::Header = backing.memory.read_record(hdr_off);
+        let partitioned = backing.store.regions >= 2 && hdr0.test_reserved == 0;
+        assert!(partitioned);
         assert_eq!(hdr0.code_fill, 0);
+        assert_eq!(hdr0.code_limit, (backing.store.regions - 1) * cache::store::REGION_CODE);
+        assert_eq!(hdr0.tier0_code_fill, r1_start);
+        assert_eq!(hdr0.tier0_rec_base, hdr0.record_limit);
+        assert_eq!(hdr0.tier0_rec_fill, hdr0.tier0_rec_base);
+        assert_eq!(hdr0.total_record_limit, backing.store.records_bytes());
+        assert_eq!(hdr0.tier0_epoch, 1);
+        assert_eq!(hdr0.tier0_l2_slots, backing.store.tier0_l2_bytes() / 8);
+        assert_eq!(hdr0.tier0_l2_limit, hdr0.tier0_l2_slots / 2);
         assert_eq!(backing.store_code_fill(), 0);
+        assert_eq!(backing.tier0_resets(), 0);
 
         backing.set_store_code_fill(3 * chunk);
-        assert_eq!(backing.store_code_fill(), 3 * chunk);
         backing.set_store_code_limit(8 * chunk);
-        let hdr1: cache::store::Header = backing.memory.read_record(hdr_off);
-        assert_eq!(hdr1.code_limit, 8 * chunk);
+        memory_u64(&backing.memory, hdr_off + std::mem::offset_of!(cache::store::Header, tier0_code_fill))
+            .store(r1_start + 5 * chunk, SeqCst);
+        memory_u64(&backing.memory, hdr_off + std::mem::offset_of!(cache::store::Header, tier0_rec_fill))
+            .store(hdr0.tier0_rec_base + 256, SeqCst);
+        assert_eq!(backing.store_code_fill(), 3 * chunk);
 
         backing.host_flush();
-        let hdr2: cache::store::Header = backing.memory.read_record(hdr_off);
-        assert_eq!(hdr2.code_fill, 0);
+        let hdr1: cache::store::Header = backing.memory.read_record(hdr_off);
+        assert_eq!(hdr1.code_fill, 0);
+        assert_eq!(hdr1.code_limit, 8 * chunk);
+        assert_eq!(hdr1.tier0_code_fill, r1_start);
+        assert_eq!(hdr1.tier0_rec_fill, hdr1.tier0_rec_base);
+        assert_eq!(hdr1.tier0_epoch, 2);
         assert_eq!(backing.store_code_fill(), 0);
+    }
+
+    #[test]
+    fn shared_reclaim_adjust_tier0_link_form_and_rings_capacity() {
+        use super::runtime_cache_s1::{Form, adjust_tier0_link_form};
+        use natemu_abi::tier0_rings;
+
+        // Tier-1 -> Tier-0 (`source_is_tier1 = true, target_is_tier0 = true`) MUST force Checked when `has_slot`,
+        // or `None` when `!has_slot || rep_exit || tier0_patch_full`.
+        for direct in [Form::Local, Form::Guarded, Form::GuardedPic, Form::Checked] {
+            assert_eq!(adjust_tier0_link_form(direct, true, true, false, true, true, false), Form::Checked);
+            assert_eq!(adjust_tier0_link_form(direct, true, true, true, true, true, false), Form::None);
+            assert_eq!(adjust_tier0_link_form(direct, true, true, false, true, false, false), Form::None);
+            assert_eq!(adjust_tier0_link_form(direct, true, true, false, true, true, true), Form::None);
+            // Tier-1 -> Tier-1 (`target_is_tier0 = false`): keeps direct when not promotable.
+            assert_eq!(adjust_tier0_link_form(direct, true, false, false, false, true, false), direct);
+        }
+        // Tier-0 -> Tier-0 / Tier-0 -> Tier-1 (`source_is_tier1 = false`): direct allowed `< 4` patch entries.
+        for direct in [Form::Local, Form::Guarded, Form::GuardedPic] {
+            assert_eq!(adjust_tier0_link_form(direct, false, true, false, true, true, false), direct);
+            assert_eq!(adjust_tier0_link_form(direct, false, true, true, true, true, false), Form::Checked);
+            assert_eq!(adjust_tier0_link_form(direct, false, true, true, true, false, false), Form::None);
+            assert_eq!(adjust_tier0_link_form(direct, false, true, true, true, true, true), Form::None);
+        }
+        assert_eq!(adjust_tier0_link_form(Form::None, true, true, false, true, true, false), Form::None);
+        assert_eq!(adjust_tier0_link_form(Form::None, false, false, false, true, true, false), Form::None);
+
+        // Shared-Reclaim enlarged Tier-0 promotion rings (`79919408`).
+        assert_eq!(tier0_rings::REQUESTS, 2048);
+        assert_eq!(tier0_rings::COMPLETIONS, 4096);
+    }
+
+    #[test]
+    fn batch6_temp_checked_and_upgrade_predicates() {
+        use super::runtime_cache_s1::{
+            Form, can_upgrade_checked_word, decode_tier0_incoming, decode_tier0_incoming_slot,
+            encode_tier0_incoming_slot, is_temp_checked_tier0, tier0_patch_full,
+            try_record_tier0_patch,
+        };
+        use natemu_abi::pic;
+
+        // 1) `cache::LINK_QUEUE` restored to 8 (`LINK_QUEUE_TRIES == 16`).
+        assert_eq!(cache::LINK_QUEUE, 8);
+        assert_eq!(cache::LINK_QUEUE_TRIES, 16);
+
+        // 2) `is_temp_checked_tier0`: true iff Tier-1 caller linked `Form::Checked` to a promotable Tier-0 target.
+        assert!(is_temp_checked_tier0(true, Form::Checked, true));
+        for (tier1, form, promotable) in [
+            (false, Form::Checked, true),
+            (true, Form::Checked, false),
+            (true, Form::Local, true),
+            (true, Form::Guarded, true),
+            (true, Form::GuardedPic, true),
+            (true, Form::None, true),
+        ] {
+            assert!(
+                !is_temp_checked_tier0(tier1, form, promotable),
+                "expected false for ({tier1}, {form:?}, {promotable})"
+            );
+        }
+
+        // 3) `can_upgrade_checked_word`: fresh `SVC_LINK`, matching `expected_checked` upgrade, and rejections.
+        let b_chk = 0x1400_0042u32;
+        let b_other_direct = 0x1400_0123u32;
+        assert_eq!(
+            can_upgrade_checked_word(pic::SVC_LINK, Some(b_chk), false, false, true),
+            Some(pic::SVC_LINK)
+        );
+        assert_eq!(
+            can_upgrade_checked_word(pic::SVC_LINK, None, true, true, false),
+            Some(pic::SVC_LINK)
+        );
+        assert_eq!(
+            can_upgrade_checked_word(b_chk, Some(b_chk), true, true, false),
+            Some(b_chk)
+        );
+        assert_eq!(
+            can_upgrade_checked_word(b_other_direct, Some(b_chk), true, true, false),
+            None
+        );
+        assert_eq!(
+            can_upgrade_checked_word(b_chk, Some(b_chk), true, true, true),
+            None
+        );
+        assert_eq!(
+            can_upgrade_checked_word(b_chk, Some(b_chk), true, false, false),
+            None
+        );
+        assert_eq!(
+            can_upgrade_checked_word(b_chk, Some(b_chk), false, true, false),
+            None
+        );
+        assert_eq!(
+            can_upgrade_checked_word(b_chk, None, true, true, false),
+            None
+        );
+
+        // 4) `patch[0..4]` coexistence of direct (`is_checked=false`) and temporary `Checked` (`is_checked=true`) slots.
+        let mut t0 = test_block(0x40_1000, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
+        t0.flags = cache::TIER0;
+        let direct0 = encode_tier0_incoming_slot(cache::REGION_HEAD + 0x100, false, false).unwrap();
+        let checked1 = encode_tier0_incoming_slot(cache::REGION_HEAD + 0x120, false, true).unwrap();
+        let direct2 = encode_tier0_incoming_slot(cache::REGION_HEAD + 0x140, true, false).unwrap();
+        let checked3 = encode_tier0_incoming_slot(cache::REGION_HEAD + 0x160, false, true).unwrap();
+        let extra4 = encode_tier0_incoming_slot(cache::REGION_HEAD + 0x180, false, true).unwrap();
+
+        assert!(unsafe { try_record_tier0_patch(&raw mut t0.patch, direct0) });
+        assert!(unsafe { try_record_tier0_patch(&raw mut t0.patch, checked1) });
+        assert!(unsafe { try_record_tier0_patch(&raw mut t0.patch, checked1) }); // idempotent duplicate
+        assert!(!tier0_patch_full(&t0));
+        assert!(unsafe { try_record_tier0_patch(&raw mut t0.patch, direct2) });
+        assert!(unsafe { try_record_tier0_patch(&raw mut t0.patch, checked3) });
+        assert!(tier0_patch_full(&t0));
+        assert!(!unsafe { try_record_tier0_patch(&raw mut t0.patch, extra4) });
+
+        assert_eq!(
+            decode_tier0_incoming(t0.patch[0]),
+            Some((cache::REGION_HEAD + 0x100, false))
+        );
+        assert_eq!(decode_tier0_incoming(t0.patch[1]), None);
+        assert_eq!(
+            decode_tier0_incoming_slot(t0.patch[1]),
+            Some((cache::REGION_HEAD + 0x120, false, true))
+        );
+        assert_eq!(
+            decode_tier0_incoming_slot(t0.patch[3]),
+            Some((cache::REGION_HEAD + 0x160, false, true))
+        );
     }
 }

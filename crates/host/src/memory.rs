@@ -370,16 +370,10 @@ pub(crate) fn map_private(memory: &Memory, window: usize, spans: &[Span]) {
 /// store's row aliases the same head ([`map_store`]).
 pub(crate) fn map_head(memory: &Memory, window: usize) {
     use natemu_abi::execution::cache;
-    let blocks = cache::PRIVATE_CODE_BYTES / cache::BLOCK;
     for (write, va, rights) in [(false, cache::CODE_VA, Rights::Code), (true, cache::CODE_WRITE_VA, Rights::Data)] {
         let table = window + cache::region_table(write, 0);
         memory.word(window + 0x12000 + 8 * (1 + (va - PRIVATE) as usize / (1 << 30)), IPA + table as u64 + 3);
-        for b in 0..blocks {
-            memory.word(
-                table + 8 * b,
-                (IPA + (window + cache::code_at(0) + b * cache::BLOCK) as u64) | BLOCK | rights.protection(),
-            );
-        }
+        memory.word(table, (IPA + (window + cache::code_at(0)) as u64) | BLOCK | rights.protection());
     }
 }
 

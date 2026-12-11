@@ -496,7 +496,7 @@ fn work(s: &Shared, compiler: &mut Compiler) {
                 tier0_id: r.tier0_id,
                 seq: r.seq,
                 kind,
-                t0_epoch: r.t0_epoch,
+                tier0_epoch: r.tier0_epoch,
             },
         );
         if s.waiters.load(SeqCst) != 0 {
@@ -766,7 +766,7 @@ mod tests {
             tier0_id: id,
             seq: id,
             kind: id % 3,
-            t0_epoch: 1,
+            tier0_epoch: 1,
         };
 
         // 1) Ring-full `lost` saturation and clean recovery.

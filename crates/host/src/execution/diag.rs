@@ -303,22 +303,34 @@ fn locate(area: Area, pc: u64, x0: Option<u64>) -> Option<(u64, String)> {
             let hdr: cache::store::Header =
                 area.memory.read_record(area.store_offset + store.lookup_at() as usize);
             let rec_limit = hdr.record_limit.min(store.records_bytes());
+            let total_rec_limit = if hdr.total_record_limit != 0 {
+                hdr.total_record_limit.min(store.records_bytes())
+            } else {
+                rec_limit
+            };
             let sites_bytes = (u64::from(tail.sites_count)).saturating_mul(size_of::<Site>() as u64);
             let valid_at = control
                 .tail_origin
                 .checked_sub(cache::store::RECORDS_VA)
                 .filter(|&off| {
-                    off >= cache::FIRST_RECORD_OFFSET
-                        && (off as usize).is_multiple_of(align_of::<cache::Block>())
+                    (off as usize).is_multiple_of(align_of::<cache::Block>())
                         && off
                             .checked_add(size_of::<cache::Block>() as u64)
                             .and_then(|e| e.checked_add(sites_bytes))
-                            .is_some_and(|end| end <= rec_limit)
+                            .is_some_and(|end| {
+                                (off >= cache::FIRST_RECORD_OFFSET && end <= rec_limit)
+                                    || (hdr.tier0_rec_base < total_rec_limit
+                                        && off >= hdr.tier0_rec_base
+                                        && end <= total_rec_limit)
+                            })
                 })
                 .and_then(|off| {
                     let rec_off = area.store_offset + store.records_at() as usize + off as usize;
                     let origin: cache::Block = area.memory.read_record(rec_off);
-                    let same = control.tail_origin_epoch == hdr.epoch
+                    let in_tier0 = hdr.tier0_rec_base < total_rec_limit && off >= hdr.tier0_rec_base;
+                    let want_epoch = if in_tier0 { hdr.tier0_epoch } else { hdr.epoch };
+                    let same = want_epoch != 0
+                        && control.tail_origin_epoch == want_epoch
                         && origin.rip == tail.rip
                         && origin.sites_count == tail.sites_count;
                     same.then_some(rec_off + size_of::<cache::Block>())
@@ -340,8 +352,18 @@ fn locate(area: Area, pc: u64, x0: Option<u64>) -> Option<(u64, String)> {
             let hdr: cache::store::Header =
                 area.memory.read_record(area.store_offset + store.lookup_at() as usize);
             let rec_limit = hdr.record_limit.min(store.records_bytes());
+            let total_rec_limit = if hdr.total_record_limit != 0 {
+                hdr.total_record_limit.min(store.records_bytes())
+            } else {
+                rec_limit
+            };
             let chunk_idx = cache::store::chunk_index(offset);
             if chunk_idx >= (store.regions * cache::store::CHUNKS_PER_REGION) as usize {
+                return None;
+            }
+            let is_t0_chunk = cache::store::is_tier0_code_chunk(chunk_idx, store.regions, hdr.test_reserved);
+            let want_epoch = if is_t0_chunk { hdr.tier0_epoch } else { hdr.epoch };
+            if want_epoch == 0 {
                 return None;
             }
             let ct: cache::store::ChunkTable = area.memory.read_record(
@@ -350,26 +372,30 @@ fn locate(area: Area, pc: u64, x0: Option<u64>) -> Option<(u64, String)> {
                     + store.chunks_offset() as usize
                     + chunk_idx * size_of::<cache::store::ChunkTable>(),
             );
-            if ct.epoch != hdr.epoch {
+            if ct.epoch != want_epoch {
                 return None;
             }
             let count = (ct.count as usize).min(cache::store::CHUNK_MAX_RECORDS);
             let rec_for = |id: u32| -> Option<(cache::Block, usize)> {
                 let off = u64::from(id) << 4;
-                if id == 0
-                    || off < cache::FIRST_RECORD_OFFSET
-                    || off.checked_add(size_of::<cache::Block>() as u64)? > rec_limit
-                {
+                if id == 0 {
                     return None;
                 }
+                let head_end = off.checked_add(size_of::<cache::Block>() as u64)?;
+                let valid_range = if off >= cache::FIRST_RECORD_OFFSET && head_end <= rec_limit {
+                    rec_limit
+                } else if hdr.tier0_rec_base < total_rec_limit
+                    && off >= hdr.tier0_rec_base
+                    && head_end <= total_rec_limit
+                {
+                    total_rec_limit
+                } else {
+                    return None;
+                };
                 let at = area.store_offset + store.records_at() as usize + off as usize;
                 let b: cache::Block = area.memory.read_record(at);
                 let sites_bytes = (u64::from(b.sites_count)).saturating_mul(size_of::<Site>() as u64);
-                if off
-                    .checked_add(size_of::<cache::Block>() as u64)?
-                    .checked_add(sites_bytes)?
-                    > rec_limit
-                {
+                if head_end.checked_add(sites_bytes)? > valid_range {
                     return None;
                 }
                 Some((b, at + size_of::<cache::Block>()))

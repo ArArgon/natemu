@@ -8,7 +8,7 @@ use natemu_abi::{
     execution::cache::{
         BLOCK_DEAD, BLOCK_NO_PROMOTE, BLOCK_PROMOTING, BLOCK_READY, BLOCK_SUPERSEDED,
         BLOCK_SYNC_PROMOTE, BLOCK_UNREADY, BLOCK_UNSHAREABLE, BLOCK_UNUSED_FLAGS, Block, DEAD,
-        INSTANCE, INTERPRETED, PIC, RELOCATABLE, STEP, SYSTEM, TAIL_FLAG, TIER0,
+        GUARDED, INSTANCE, INTERPRETED, PIC, RELOCATABLE, STEP, SYSTEM, TAIL_FLAG, TIER0,
         TIER0_PROLOGUE, TRANSLATION, WALK_GLOBAL, shares, store::GEN_ROLLED,
     },
     fkeys, pic,
@@ -436,34 +436,316 @@ pub unsafe fn take_sync_promote(b_ptr: *mut Block) -> bool {
         != 0
 }
 
-/// 64-bit mixing hash for `(rip, context)` into `TIER0_L2` (`TIER0_L2_SETS` sets, 4 ways/set).
+/// Atomically records `encoded` into the first free (`0`) slot of `patch[0..4]`.
+/// Returns `true` iff `encoded` was already present or newly inserted, `false` if all 4 slots are occupied.
+#[allow(dead_code)]
 #[inline(always)]
-pub const fn tier0_l2_set(rip: u64, context: u64) -> usize {
-    let mut h = rip.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ context.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    h ^= h >> 27;
-    (h as usize) & (natemu_abi::execution::cache::TIER0_L2_SETS - 1)
+pub unsafe fn try_record_tier0_patch(patch: *mut [u32; 4], encoded: u32) -> bool {
+    for i in 0..4 {
+        // SAFETY: `patch` points to an aligned `[u32; 4]` inside a live `Block`.
+        let atom = unsafe { AtomicU32::from_ptr(&raw mut (*patch)[i]) };
+        let cur = atom.load(Ordering::Acquire);
+        if cur == encoded {
+            return true;
+        }
+        if cur == 0 {
+            match atom.compare_exchange(0, encoded, Ordering::SeqCst, Ordering::Acquire) {
+                Ok(_) => return true,
+                Err(now) if now == encoded => return true,
+                Err(_) => continue,
+            }
+        }
+    }
+    false
 }
 
+/// Returns `true` only when `code` is a `TIER0` block (`hot_size == 0`) whose 4 `patch[0..4]`
+/// incoming-caller slots are all occupied (non-zero, `Acquire`). Never checks `BLOCK_PROMOTING`.
+#[allow(dead_code)]
 #[inline(always)]
-pub const fn tier0_l2_pack(id: u32, epoch: u32) -> u64 {
-    (id as u64) | ((epoch as u64) << 32)
+pub fn tier0_patch_full(code: &Block) -> bool {
+    if code.flags & TIER0 == 0 || code.hot_size != 0 {
+        return false;
+    }
+    code.patch.iter().all(|slot| {
+        // SAFETY: `slot` is an aligned `u32` inside `Block`.
+        unsafe { AtomicU32::from_ptr((&raw const *slot).cast_mut()) }.load(Ordering::Acquire) != 0
+    })
 }
 
+/// Controls linking to Tier-0 targets across independent `BARRIER_TIER0` reclamation:
+/// - Tier-1 -> Tier-0 (`source_is_tier1 && target_is_tier0`): ALWAYS forces `Form::Checked` (or `Form::None` on
+///   `patch[0..4]` overflow when promotable, or when `!has_slot || rep_exit`) so Tier-1 never holds a direct branch
+///   into `R1` across `BARRIER_TIER0`.
+/// - Tier-0 -> Tier-0 (`!source_is_tier1 && target_is_tier0`): keeps direct `Local`/`Guarded` links while
+///   `patch[0..4]` has room, falling back to `Form::Checked` when slotted.
+/// - Any -> Tier-1 (`!target_is_tier0`): unchanged.
+#[allow(dead_code)]
 #[inline(always)]
-pub const fn tier0_l2_unpack(word: u64) -> (u32, u32) {
-    (word as u32, (word >> 32) as u32)
+pub const fn adjust_tier0_link_form(
+    form: Form,
+    source_is_tier1: bool,
+    target_is_tier0: bool,
+    tier0_patch_full: bool,
+    promotable: bool,
+    has_slot: bool,
+    rep_exit: bool,
+) -> Form {
+    if !target_is_tier0 {
+        return form;
+    }
+    if source_is_tier1 {
+        if matches!(form, Form::None) || !has_slot || rep_exit {
+            Form::None
+        } else if promotable && tier0_patch_full {
+            Form::None
+        } else {
+            Form::Checked
+        }
+    } else if matches!(form, Form::Local | Form::Guarded | Form::GuardedPic) && tier0_patch_full {
+        if has_slot && !rep_exit {
+            Form::Checked
+        } else {
+            Form::None
+        }
+    } else {
+        form
+    }
 }
 
-/// Binary searches monotonic `(code_off, id)` pairs in private `TIER0_PC_INDEX` for the record containing `code_off`.
+/// Returns `true` when a Tier-1 caller linked `Form::Checked` to a still-promotable Tier-0 target,
+/// so `linker()` should queue a `drain_links` upgrade and trigger Tier-0 promotion.
+#[allow(dead_code)]
 #[inline(always)]
-pub fn tier0_pc_index_lookup(pairs: &[[u32; 2]], code_off: u32) -> Option<u32> {
-    if pairs.is_empty() {
+pub const fn is_temp_checked_tier0(
+    source_is_tier1: bool,
+    form: Form,
+    promotable: bool,
+) -> bool {
+    source_is_tier1 && promotable && matches!(form, Form::Checked)
+}
+
+/// Returns `Some(expected_old_word)` when the `svc #LINK` slot word `cur` may be patched/upgraded
+/// (either fresh `SVC_LINK`, or an existing temporary `expected_checked` branch on a `drain_links`
+/// upgrade to a non-Tier-0 direct target).
+#[allow(dead_code)]
+#[inline(always)]
+pub const fn can_upgrade_checked_word(
+    cur: u32,
+    expected_checked: Option<u32>,
+    upgrade_checked: bool,
+    direct: bool,
+    target_is_tier0: bool,
+) -> Option<u32> {
+    if cur == pic::SVC_LINK {
+        Some(pic::SVC_LINK)
+    } else if upgrade_checked && direct && !target_is_tier0 {
+        match expected_checked {
+            Some(b_chk) if cur == b_chk => Some(b_chk),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+/// Resolves Case-1c entry target word: returns `Some((b_far, true))` only when `all_converted`
+/// confirmed zero direct callers remain branching to `tier0`, else falls back to `b_body` (`false`)
+/// so unconverted direct callers never loop on `DISPATCH_MISS`.
+#[allow(dead_code)]
+#[inline(always)]
+pub const fn choose_case1c_entry(
+    b_far: Option<u32>,
+    all_converted: bool,
+    b_body: Option<u32>,
+) -> Option<(u32, bool)> {
+    if all_converted
+        && let Some(far) = b_far
+    {
+        return Some((far, true));
+    }
+    match b_body {
+        Some(b) => Some((b, false)),
+        None => None,
+    }
+}
+
+/// Returns `true` when `cand` is a live, non-superseded `!TIER0` executable block eligible to
+/// replace superseded `TIER0` block `t` during `drain_links`.
+#[allow(dead_code)]
+#[inline(always)]
+pub fn tier1_replacement_ok(t: &Block, cand: &Block, cand_dead: bool) -> bool {
+    !cand_dead
+        && state_acquire(cand) & (BLOCK_READY | BLOCK_DEAD | BLOCK_SUPERSEDED) == BLOCK_READY
+        && cand.flags & (TIER0 | SYSTEM | STEP | TAIL_FLAG | INTERPRETED) == 0
+        && cand.context == t.context
+}
+
+/// Substitutes a live `!TIER0` target ID when queued link target `t` is a superseded `TIER0` block,
+/// preferring L1 (`l1`) over L2 (`l2`).
+#[allow(dead_code)]
+#[inline(always)]
+pub fn resolve_superseded_tier0_target<'a>(
+    t: &Block,
+    l1: impl FnOnce() -> Option<(u32, &'a Block, bool)>,
+    l2: impl FnOnce() -> Option<(u32, &'a Block, bool)>,
+) -> Option<u32> {
+    if t.flags & TIER0 == 0 || state_acquire(t) & BLOCK_SUPERSEDED == 0 {
         return None;
     }
-    let idx = pairs.partition_point(|pair| pair[0] <= code_off);
-    (idx > 0).then(|| pairs[idx - 1][1])
+    if let Some((id, b, dead)) = l1()
+        && tier1_replacement_ok(t, b, dead)
+    {
+        return Some(id);
+    }
+    if let Some((id, b, dead)) = l2()
+        && tier1_replacement_ok(t, b, dead)
+    {
+        return Some(id);
+    }
+    None
+}
+
+/// Packs an incoming Tier-0 branch site `(code_offset, is_guarded, is_checked)` into one non-zero `u32`
+/// (bit 31 = `is_checked`, bit 0 = `is_guarded`, bits 30:1 = word index `< 2^30`), returning `None` if `at_off`
+/// is zero, unaligned, or out of range.
+#[allow(dead_code)]
+#[inline(always)]
+pub const fn encode_tier0_incoming_slot(
+    at_off: u64,
+    is_guarded: bool,
+    is_checked: bool,
+) -> Option<u32> {
+    if at_off == 0 || (at_off & 3) != 0 {
+        return None;
+    }
+    let word_idx = at_off >> 2;
+    if word_idx >= (1u64 << 30) {
+        return None;
+    }
+    Some(
+        ((word_idx as u32) << 1)
+            | if is_guarded { 1 } else { 0 }
+            | if is_checked { 1u32 << 31 } else { 0 },
+    )
+}
+
+/// Packs an incoming Tier-0 direct branch site `(code_offset, is_guarded)` (`is_checked = false`).
+#[allow(dead_code)]
+#[inline(always)]
+pub const fn encode_tier0_incoming(at_off: u64, is_guarded: bool) -> Option<u32> {
+    encode_tier0_incoming_slot(at_off, is_guarded, false)
+}
+
+/// Decodes a packed incoming Tier-0 slot from [`encode_tier0_incoming_slot`] into `(code_offset, is_guarded, is_checked)`.
+#[allow(dead_code)]
+#[inline(always)]
+pub const fn decode_tier0_incoming_slot(packed: u32) -> Option<(u64, bool, bool)> {
+    if packed == 0 {
+        return None;
+    }
+    let is_checked = (packed >> 31) != 0;
+    let is_guarded = (packed & 1) != 0;
+    let at_off = (((packed & !(1u32 << 31)) >> 1) as u64) << 2;
+    Some((at_off, is_guarded, is_checked))
+}
+
+/// Decodes a packed incoming Tier-0 direct branch site from [`encode_tier0_incoming`], returning `None` for
+/// `is_checked = true` upgrade slots.
+#[allow(dead_code)]
+#[inline(always)]
+pub const fn decode_tier0_incoming(packed: u32) -> Option<(u64, bool)> {
+    match decode_tier0_incoming_slot(packed) {
+        Some((at_off, is_guarded, false)) => Some((at_off, is_guarded)),
+        _ => None,
+    }
+}
+
+/// Builds the 4-word Case-1c `relink_stub` (`far_stub`) payload that reconstructs `x0 = rip` and
+/// branches to `DISPATCH_MISS` (`b_miss` at `far_off + 12`).
+#[allow(dead_code)]
+#[inline(always)]
+pub const fn tier0_miss_stub_words(rip: u64, is_pic: bool, b_miss: u32) -> [u32; 4] {
+    if is_pic {
+        [
+            natemu_abi::pic::load_base(0),
+            0x9100_0000 | ((rip as u32 & 0xfff) << 10),
+            natemu_abi::execution::NOP,
+            b_miss,
+        ]
+    } else {
+        let mov0 = if rip >> 48 != 0 {
+            0x9280_0000 | ((!rip as u32 & 0xffff) << 5)
+        } else {
+            0xd280_0000 | ((rip as u32 & 0xffff) << 5)
+        };
+        [
+            mov0,
+            0xf2a0_0000 | (((rip >> 16) as u32 & 0xffff) << 5),
+            0xf2c0_0000 | (((rip >> 32) as u32 & 0xffff) << 5),
+            b_miss,
+        ]
+    }
+}
+
+/// Action taken by `backpatch_tier0_callers` for a recorded incoming Tier-0 branch site.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tier0BackpatchAction {
+    /// Direct patch from `expected_old_b` to `new_b`.
+    Direct(u32),
+    /// Far Case-1b `Form::Local`: stay pointed at `tier0_entry -> far_stub -> tier1`.
+    KeepDirectFar,
+    /// Convert the incoming exit to `Form::Checked` (`b slot_at(k)`).
+    MakeChecked,
+}
+
+/// Chooses the `backpatch_tier0_callers` action for an incoming branch site.
+#[allow(dead_code)]
+#[inline(always)]
+pub const fn decide_tier0_backpatch(
+    direct_forwarded: bool,
+    is_guarded: bool,
+    tier1_guard_ok: bool,
+    new_b: Option<u32>,
+) -> Tier0BackpatchAction {
+    if direct_forwarded && (!is_guarded || tier1_guard_ok) {
+        match new_b {
+            Some(b) => Tier0BackpatchAction::Direct(b),
+            None if !is_guarded => Tier0BackpatchAction::KeepDirectFar,
+            None => Tier0BackpatchAction::MakeChecked,
+        }
+    } else {
+        Tier0BackpatchAction::MakeChecked
+    }
+}
+
+/// U6 / Tier-0 guard forwarding successor predicate: `dead` may forward its guard stub to `live`
+/// when `dead` is ready and retired by generation (`!dead_gens_live`) or Tier-0 supersession
+/// (`BLOCK_SUPERSEDED`), and `live` is a non-dead, non-superseded matching guarded block.
+#[allow(dead_code)]
+#[inline(always)]
+pub fn guard_forward_successor(
+    dead: &Block,
+    live: &Block,
+    stub: u64,
+    dead_state: u32,
+    dead_gens_live: bool,
+    live_dead: bool,
+) -> bool {
+    let pic = dead.flags & PIC != 0;
+    dead.flags & (GUARDED | TAIL_FLAG) == GUARDED
+        && stub == u64::from(dead.code).wrapping_sub(u64::from(dead.guard_lead()))
+        && live.flags & (GUARDED | TAIL_FLAG | INSTANCE) == GUARDED
+        && live.flags & PIC == dead.flags & PIC
+        && if pic { (dead.rip ^ live.rip) & 0xfff == 0 } else { dead.rip == live.rip }
+        && dead.context == live.context
+        && (live.spec == 0 || live.spec == dead.spec)
+        && !core::ptr::eq(dead, live)
+        && dead_state & BLOCK_READY != 0
+        && (!dead_gens_live || (dead_state & BLOCK_SUPERSEDED != 0))
+        && !live_dead
+        && state_acquire(live) & BLOCK_SUPERSEDED == 0
 }
 
 /// Verifies `gen_wrapped == 0`, no sampled/current generation equals `GEN_ROLLED`, and every active source page holds
@@ -568,10 +850,11 @@ pub fn publish_probe(new: &Block, cand: &Block, gens: &[AtomicU32], gen_wrapped:
     publish_probe_for(new, 0, cand, gens, gen_wrapped)
 }
 
-/// Probe predicate with explicit `_cand_id` for pure Tier-1 shared L2 publication.
+/// Probe predicate with explicit `cand_id`, returning `Probe::Upgrade(cand_id)` when a non-system Tier-1 `new`
+/// replaces a single-page Tier-0 `cand` (either absolute or `TRANSLATION`).
 pub fn publish_probe_for(
     new: &Block,
-    _cand_id: u32,
+    cand_id: u32,
     cand: &Block,
     gens: &[AtomicU32],
     gen_wrapped: u64,
@@ -586,23 +869,64 @@ pub fn publish_probe_for(
     if !gens_live_in(gens, cand, gen_wrapped) {
         return Probe::Dead;
     }
-    if (cand.flags ^ new.flags) & TRANSLATION != 0 || cand.spec != new.spec {
+    if (cand.flags ^ new.flags) & TRANSLATION != 0 {
+        return Probe::Other;
+    }
+    // U2 (D11): a copy compiled for an x87 guess and one compiled without are both kept (each vCPU's lookup takes the
+    // first it uses, [`spec_admits`]).
+    if cand.spec != new.spec {
         return Probe::Other;
     }
     if new.flags & TRANSLATION != 0 {
-        if cand.source_gpa == new.source_gpa
+        let same_key = cand.source_gpa[0] == new.source_gpa[0]
             && cand.context == new.context
-            && ((cand.rip ^ new.rip) & ((1 << 63) | 0xfff)) == 0
+            && ((cand.rip ^ new.rip) & ((1 << 63) | 0xfff)) == 0;
+        if !same_key {
+            Probe::Other
+        } else if (cand.flags ^ new.flags) & TIER0 == 0 {
+            if cand.source_gpa == new.source_gpa {
+                Probe::Match
+            } else {
+                Probe::Other
+            }
+        } else if new.flags & (TIER0 | SYSTEM) == 0 && cand.flags & (TIER0 | SYSTEM) == TIER0 {
+            Probe::Upgrade(cand_id)
+        } else if new.flags & TIER0 != 0 && cand.flags & TIER0 == 0 {
+            if cand.source_gpa == new.source_gpa {
+                Probe::Match
+            } else {
+                Probe::Other
+            }
+        } else {
+            Probe::Other
+        }
+    } else if (cand.flags ^ new.flags) & TIER0 == 0 {
+        if cand.rip == new.rip
+            && cand.context == new.context
+            && cand.source_gpa == new.source_gpa
         {
             Probe::Match
         } else {
             Probe::Other
         }
-    } else if cand.rip == new.rip
-        && cand.context == new.context
-        && cand.source_gpa == new.source_gpa
-    {
-        Probe::Match
+    } else if new.flags & (TIER0 | SYSTEM) == 0 && cand.flags & (TIER0 | SYSTEM) == TIER0 {
+        if cand.rip == new.rip
+            && cand.context == new.context
+            && cand.source_gpa[0] == new.source_gpa[0]
+        {
+            Probe::Upgrade(cand_id)
+        } else {
+            Probe::Other
+        }
+    } else if new.flags & TIER0 != 0 && cand.flags & TIER0 == 0 {
+        if cand.rip == new.rip
+            && cand.context == new.context
+            && cand.source_gpa == new.source_gpa
+        {
+            Probe::Match
+        } else {
+            Probe::Other
+        }
     } else {
         Probe::Other
     }
@@ -1038,7 +1362,8 @@ pub fn record_key(b: &Block) -> u64 {
 /// U7: a record [`template_match`] can give as an absolute template (relocatable, placed code that runs at its own
 /// address).
 pub fn is_template(b: &Block) -> bool {
-    b.flags & (TRANSLATION | STEP | TAIL_FLAG | INTERPRETED | INSTANCE | SYSTEM | DEAD | RELOCATABLE) == RELOCATABLE
+    b.flags & (TIER0 | TRANSLATION | STEP | TAIL_FLAG | INTERPRETED | INSTANCE | SYSTEM | DEAD | RELOCATABLE)
+        == RELOCATABLE
 }
 /// U7: what `cand` is to `new`'s slot under the frame's key: a live template of the same frames, context, page
 /// offset and half and x87 guess is the key's template already (`Match`: `new` takes no slot); a dead record's slot
@@ -1584,6 +1909,46 @@ pub const fn fits_empty_store_system_in(record_limit: u64, l2_limit: u64, l2_win
         && l2_window >= 1
 }
 
+/// Validates whether a single Tier-0 block placement fits an empty Tier-0 arena under the active store caps.
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub const fn fits_empty_store_tier0_in(
+    region_chunk_cap: u64,
+    tier0_rec_base: u64,
+    total_record_limit: u64,
+    tier0_l2_limit: u64,
+    l2_window: u64,
+    size: u64,
+    lead: u32,
+    rec_need: u64,
+) -> bool {
+    use natemu_abi::execution::cache::store;
+    region_chunk_cap >= 1
+        && total_record_limit.saturating_sub(tier0_rec_base) >= store::RECORD_CHUNK_BYTES
+        && tier0_l2_limit >= 1
+        && l2_window >= 1
+        && size + lead as u64 <= store::CHUNK_BYTES
+        && rec_need <= store::RECORD_CHUNK_BYTES
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+pub const fn valid_region_chunks(region_chunk_cap: u64, byte_cap: u64) -> u32 {
+    use natemu_abi::execution::cache::store::{CHUNK_BYTES, CHUNKS_PER_REGION};
+    let byte_chunks = byte_cap.div_ceil(CHUNK_BYTES);
+    let min_cap = if region_chunk_cap < byte_chunks {
+        region_chunk_cap
+    } else {
+        byte_chunks
+    };
+    if min_cap > CHUNKS_PER_REGION {
+        CHUNKS_PER_REGION as u32
+    } else {
+        min_cap as u32
+    }
+}
+
 /// Pushes one `(t, slot, block_id)` reverse-map node onto `arena` and prepends it to `*head`.
 #[inline(always)]
 pub fn l1_arena_push(
@@ -1810,6 +2175,42 @@ pub fn pc_hint_seed(ways: &mut [u32; 4], id: u32) -> bool {
         }
     }
     false
+}
+
+/// Returns the admitted `NOP` word when `o` lies inside a shared Tier-0 block's patchable entry slot (`ENTRY_OFFSET`)
+/// or 4-word `relink_stub` (`far_stub`), so `pic::proved` compares against pristine admitted `NOP`s even when the
+/// live source block already had `bypass_tier0_prologue` patched.
+#[inline(always)]
+pub fn tier0_share_original_word(o: usize, is_tier0: bool, relink_stub: u32) -> Option<u32> {
+    if !is_tier0 {
+        return None;
+    }
+    let entry_off = natemu_abi::execution::ENTRY_OFFSET as usize;
+    let relink_start = if relink_stub != 0 { relink_stub as usize } else { usize::MAX };
+    (o == entry_off || (relink_start != usize::MAX && o >= relink_start && o < relink_start + 16))
+        .then_some(natemu_abi::execution::NOP)
+}
+
+/// Normalizes a shared Tier-0 block copy (`at`) by resetting `ENTRY_OFFSET` and any 4-word `relink_stub` back to
+/// `NOP` so the template starts unpatched regardless of prior `bypass_tier0_prologue` writes on the source.
+#[inline(always)]
+pub fn normalize_tier0_share(at: &mut [u8], is_tier0: bool, relink_stub: u32) {
+    if !is_tier0 {
+        return;
+    }
+    let nop = natemu_abi::execution::NOP.to_le_bytes();
+    let entry_off = natemu_abi::execution::ENTRY_OFFSET as usize;
+    if let Some(slot) = at.get_mut(entry_off..entry_off + 4) {
+        slot.copy_from_slice(&nop);
+    }
+    if relink_stub != 0 {
+        let relink_start = relink_stub as usize;
+        if let Some(stub) = at.get_mut(relink_start..relink_start + 16) {
+            for w in stub.chunks_exact_mut(4) {
+                w.copy_from_slice(&nop);
+            }
+        }
+    }
 }
 
 /// Filters pooled relocations for placed head length `len`, keeping all `RELOC_MOVE` entries and literal entries

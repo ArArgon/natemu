@@ -65,8 +65,8 @@ pub struct Request {
     pub seq: u32,
     /// Resident record ID of the Tier-0 block requesting promotion.
     pub tier0_id: u32,
-    /// Private Tier-0 arena epoch at the ask (`Control::t0_epoch`).
-    pub t0_epoch: u32,
+    /// Shared Tier-0 epoch at the ask (`store::Header::tier0_epoch`).
+    pub tier0_epoch: u32,
 }
 const _: () = assert!(core::mem::size_of::<Request>() == 72);
 
@@ -140,8 +140,8 @@ pub struct Completion {
     pub tier0_id: u32,
     pub seq: u32,
     pub kind: u32,
-    /// Private Tier-0 arena epoch copied from [`Request::t0_epoch`].
-    pub t0_epoch: u32,
+    /// Shared Tier-0 epoch copied from [`Request::tier0_epoch`].
+    pub tier0_epoch: u32,
 }
 const _: () = assert!(core::mem::size_of::<Completion>() == 72);
 

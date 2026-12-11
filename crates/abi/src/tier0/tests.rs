@@ -633,7 +633,8 @@ fn liveness_and_prologue_layout() {
 
 fn check_emitted_invariants(rip: u64, bytes: &[u8], cfg: &EmitConfig) -> EmittedBlock {
     use crate::code_object::{NONE32, SEG_SS, WB_NONE, completion, kind};
-    use crate::execution::DISPATCH_PLACEHOLDER;
+    use crate::execution::{DISPATCH_PLACEHOLDER, link_point};
+    use crate::pic::svc_slot;
 
     let mut code = [0u8; 16 * 1024];
     let mut sites = [unsafe { core::mem::zeroed() }; MAX_SITES];
@@ -643,7 +644,17 @@ fn check_emitted_invariants(rip: u64, bytes: &[u8], cfg: &EmitConfig) -> Emitted
     assert_eq!(e.code_len % 4, 0);
     assert!(e.body_offset as usize == 8 + 4 * cfg.prologue_words);
     assert!(e.sites_len <= MAX_SITES);
-    assert_eq!(e.links_len, 0);
+    assert!(e.links_len <= cfg.max_link_points);
+    assert_eq!(e.relink_branch_off, 0);
+    assert!(e.relink_stub_off >= e.body_offset && e.relink_stub_off + 16 <= e.code_len);
+    for w_i in 0..4 {
+        let at = e.relink_stub_off as usize + w_i * 4;
+        assert_eq!(
+            u32::from_le_bytes(code[at..at + 4].try_into().unwrap()),
+            0xd503_201f,
+            "far_stub word {w_i} must be NOP"
+        );
+    }
     if e.dispatch_exit != 0 {
         assert_eq!(
             u32::from_le_bytes(code[e.dispatch_exit as usize..e.dispatch_exit as usize + 4].try_into().unwrap()),
@@ -655,6 +666,12 @@ fn check_emitted_invariants(rip: u64, bytes: &[u8], cfg: &EmitConfig) -> Emitted
         let i = off as usize;
         u32::from_le_bytes(code[i..i + 4].try_into().unwrap())
     };
+    let svc_link_word = 0xd400_0001u32 | (u32::from(crate::execution::svc::LINK) << 5);
+    for lp in &links[..e.links_len] {
+        assert!(link_point(word_at, e.code_len, lp, false), "invalid link point {lp:?}");
+        assert_eq!(word_at(svc_slot(word_at, lp)), svc_link_word, "missing svc slot for {lp:?}");
+        assert!(canonical(lp.target), "non-canonical literal link target {:#x}", lp.target);
+    }
     if e.has_prologue {
         let svc_promote_word = 0xd400_0001u32 | (u32::from(crate::execution::svc::PROMOTE) << 5);
         assert!(e.promote_stub_off >= e.body_offset && e.promote_stub_end == e.promote_stub_off + 4 && e.promote_stub_end <= e.code_len);
@@ -957,7 +974,8 @@ mod arm64_exec {
         fn natemu_tier0_test_call(state: *mut JitState, entry: *const u8);
     }
 
-    const TAG_DISPATCH: u64 = 0;
+    const TAG_DISPATCH: u64 = 0x100;
+    const TAG_RELINK: u64 = 0x200;
     const TAG_PROMOTE: u64 = 0x300;
     const TAG_SITE_BASE: u64 = 0x1000;
 
@@ -965,7 +983,9 @@ mod arm64_exec {
     struct StagedBlock {
         prologue_entry_off: usize,
         entry_off: usize,
+        relink_entry_off: usize,
         sites: Vec<Site>,
+        links: Vec<LinkPoint>,
     }
 
     struct ExecArena {
@@ -992,7 +1012,7 @@ mod arm64_exec {
 
             let base = (self.len + 15) & !15;
             let mut cursor = base + emitted.code_len as usize;
-            let stubs_needed = usize::from(emitted.dispatch_exit != 0) + 1 + emitted.sites_len;
+            let stubs_needed = emitted.links_len + usize::from(emitted.dispatch_exit != 0) + 1 + emitted.sites_len;
             assert!(cursor + stubs_needed * 8 <= self.cap, "ExecArena overflow");
 
             unsafe {
@@ -1011,13 +1031,57 @@ mod arm64_exec {
                 *cur += 8;
             };
 
-            assert_eq!(emitted.links_len, 0);
+            let svc_link_word = 0xd400_0001u32 | (u32::from(svc::LINK) << 5);
+            for (k, lp) in links_arr[..emitted.links_len].iter().enumerate() {
+                let mut svc_off = None;
+                for delta in (0..=16).step_by(4) {
+                    let o = lp.offset as usize + delta;
+                    if o + 4 <= emitted.code_len as usize
+                        && u32::from_le_bytes(code[o..o + 4].try_into().unwrap()) == svc_link_word
+                    {
+                        svc_off = Some(base + o);
+                        break;
+                    }
+                }
+                write_stub(self.ptr, &mut cursor, svc_off.expect("svc #LINK"), k as u16);
+            }
+
             if emitted.dispatch_exit != 0 {
                 assert_eq!(
                     u32::from_le_bytes(code[emitted.dispatch_exit as usize..emitted.dispatch_exit as usize + 4].try_into().unwrap()),
                     DISPATCH_PLACEHOLDER
                 );
                 write_stub(self.ptr, &mut cursor, base + emitted.dispatch_exit as usize, TAG_DISPATCH as u16);
+            }
+            assert_eq!(emitted.relink_branch_off, 0);
+            for w_i in 0..4 {
+                let at = emitted.relink_stub_off as usize + w_i * 4;
+                assert_eq!(
+                    u32::from_le_bytes(code[at..at + 4].try_into().unwrap()),
+                    0xd503_201f,
+                    "far_stub word {w_i} must be NOP"
+                );
+            }
+            unsafe {
+                let stub_off = cursor;
+                let movz_tag = 0xd280_0002u32 | ((TAG_RELINK as u32) << 5);
+                let ret = 0xd65f_03c0u32;
+                core::ptr::copy_nonoverlapping(movz_tag.to_le_bytes().as_ptr(), self.ptr.add(stub_off), 4);
+                core::ptr::copy_nonoverlapping(ret.to_le_bytes().as_ptr(), self.ptr.add(stub_off + 4), 4);
+                cursor += 8;
+
+                let target_va = self.ptr.add(stub_off) as u64;
+                assert_eq!(target_va >> 48, 0);
+                let far_words = [
+                    0xd280_0001u32 | (((target_va & 0xffff) as u32) << 5),
+                    0xf2a0_0001u32 | ((((target_va >> 16) & 0xffff) as u32) << 5),
+                    0xf2c0_0001u32 | ((((target_va >> 32) & 0xffff) as u32) << 5),
+                    0xd61f_0020u32,
+                ];
+                let far_at = base + emitted.relink_stub_off as usize;
+                for (i, w) in far_words.iter().enumerate() {
+                    core::ptr::copy_nonoverlapping(w.to_le_bytes().as_ptr(), self.ptr.add(far_at + i * 4), 4);
+                }
             }
 
             if emitted.has_prologue {
@@ -1045,7 +1109,9 @@ mod arm64_exec {
             StagedBlock {
                 prologue_entry_off: base + 4,
                 entry_off: base + emitted.body_offset as usize,
+                relink_entry_off: base + emitted.relink_stub_off as usize,
                 sites: sites_arr[..emitted.sites_len].to_vec(),
+                links: links_arr[..emitted.links_len].to_vec(),
             }
         }
 
@@ -1069,6 +1135,47 @@ mod arm64_exec {
             assert!(self.sealed);
             unsafe {
                 natemu_tier0_test_call(state as *mut JitState, self.ptr.add(blk.prologue_entry_off));
+            }
+        }
+
+        fn run_relink(&self, blk: &StagedBlock, state: &mut JitState) {
+            assert!(self.sealed);
+            unsafe {
+                natemu_tier0_test_call(state as *mut JitState, self.ptr.add(blk.relink_entry_off));
+            }
+        }
+
+        fn patch_entry_far_stub(&mut self, from: &StagedBlock, target_off: usize) {
+            assert!(!self.sealed);
+            unsafe {
+                let nop_word = core::ptr::read_unaligned(self.ptr.add(from.prologue_entry_off).cast::<u32>());
+                assert_eq!(nop_word, 0xd503_201f, "ENTRY_OFFSET must hold NOP");
+                let disp = ((from.relink_entry_off as isize - from.prologue_entry_off as isize) >> 2) as i32;
+                let b_word = 0x1400_0000u32 | ((disp as u32) & 0x03ff_ffff);
+                core::ptr::write_unaligned(self.ptr.add(from.prologue_entry_off).cast::<u32>(), b_word);
+
+                let target_va = self.ptr.add(target_off) as u64;
+                assert_eq!(target_va >> 48, 0);
+                let far_words = [
+                    0xd280_0001u32 | (((target_va & 0xffff) as u32) << 5),
+                    0xf2a0_0001u32 | ((((target_va >> 16) & 0xffff) as u32) << 5),
+                    0xf2c0_0001u32 | ((((target_va >> 32) & 0xffff) as u32) << 5),
+                    0xd61f_0020u32,
+                ];
+                for (i, w) in far_words.iter().enumerate() {
+                    core::ptr::write_unaligned(self.ptr.add(from.relink_entry_off + i * 4).cast::<u32>(), *w);
+                }
+            }
+        }
+
+        fn patch_entry_to_body(&mut self, blk: &StagedBlock) {
+            assert!(!self.sealed);
+            unsafe {
+                let nop_word = core::ptr::read_unaligned(self.ptr.add(blk.prologue_entry_off).cast::<u32>());
+                assert_eq!(nop_word, 0xd503_201f, "ENTRY_OFFSET must hold NOP");
+                let disp = ((blk.entry_off as isize - blk.prologue_entry_off as isize) >> 2) as i32;
+                let b_word = 0x1400_0000u32 | ((disp as u32) & 0x03ff_ffff);
+                core::ptr::write_unaligned(self.ptr.add(blk.prologue_entry_off).cast::<u32>(), b_word);
             }
         }
     }
@@ -1559,6 +1666,7 @@ mod arm64_exec {
         assert_eq!(st.gpr[1], 0xcafe_babe);
         assert_eq!(ram.read_bytes(0x400, 1)[0], 1);
         assert_eq!(st.exit_rip, CODE + 14 + 0x40);
+        assert!(b3_cond.links.iter().any(|l| l.target == CODE + 14 + 0x40));
 
         // Run b4_scan
         let mut st = init_state_with_flags(2, &mut fb);
@@ -1709,6 +1817,17 @@ mod arm64_exec {
         assert_eq!(csite.kind, kind::GUARD);
         assert_eq!(st.gpr[4], ram.va(sp_off), "RSP must not change on non-canonical CALL guard");
         assert_eq!(st.read_a64_reg(csite.base_reg), 0xffff_7fff_ffff_fff0);
+
+        // 4-word `far_stub` (`movz/movk x1 + br x1`) branches to its absolute 48-bit VA target cleanly.
+        let mut st = init_state_with_flags(2 | CF, &mut fb);
+        st.gpr[0] = 0x1122_3344_5566_7788;
+        arena.run_relink(&b_ret, &mut st);
+        assert_eq!((st.exit_tag, st.gpr[0]), (TAG_RELINK, 0x1122_3344_5566_7788));
+        assert_eq!(
+            guest_flags(2, st.nzcv, st.pf, st.af, true) & CF,
+            CF,
+            "far_stub must preserve flags"
+        );
     }
 
     #[test]
@@ -2189,6 +2308,47 @@ mod arm64_exec {
         assert!(guard_bytes_zero(backing));
 
         unsafe { std::alloc::dealloc(raw, layout) };
+    }
+
+    #[test]
+    fn exec_far_stub_forwards_entry_to_tier1() {
+        let mut arena = ExecArena::new(64 * 1024);
+        let cfg_t0 = EmitConfig::for_runtime(1, 2, 0x1000);
+        let cfg_t1 = EmitConfig::EL1;
+
+        // Tier-0 (`add rax, 0x77`) patched at ENTRY_OFFSET (`+4`) -> `far_stub` (`movz/movk x1 + br x1`) -> Tier-1 (`lea rbx, [rcx + 0x10]`).
+        let rip_t0 = 0x40_1000u64;
+        let rip_t1 = 0x40_9000u64;
+        let b_t0 = arena.stage(rip_t0, &[0x48, 0x83, 0xc0, 0x77], &cfg_t0);
+        let b_t1 = arena.stage(rip_t1, &[0x48, 0x8d, 0x59, 0x10], &cfg_t1);
+        arena.patch_entry_far_stub(&b_t0, b_t1.entry_off);
+
+        // Case 1c skip-prologue fallback (`ENTRY_OFFSET` `NOP -> b body_offset`): `add rax, 0x11` executes without touching counter memory or trapping `svc #PROMOTE`.
+        let rip_skip = 0x40_b000u64;
+        let b_skip = arena.stage(rip_skip, &[0x48, 0x83, 0xc0, 0x11], &cfg_t0);
+        arena.patch_entry_to_body(&b_skip);
+        arena.seal();
+
+        let mut fb = [0u8; 0x500];
+        let flags_in = 2 | CF | PF | AF | SF | OF;
+        let mut st = init_state_with_flags(flags_in, &mut fb);
+        st.gpr[0] = 0x1122_3344_5566_7788;
+        st.gpr[1] = 0x100;
+        arena.run_from_entry(&b_t0, &mut st);
+        assert_eq!((st.exit_tag, st.exit_rip), (0, rip_t1 + 4));
+        assert_eq!(st.gpr[0], 0x1122_3344_5566_7788, "Tier-0 body must be skipped by far_stub forward");
+        assert_eq!(st.gpr[3], 0x110, "Tier-1 body must execute after far_stub forward");
+        assert_eq!(
+            guest_flags(2, st.nzcv, st.pf, st.af, true) & ARITHMETIC_FLAGS,
+            flags_in & ARITHMETIC_FLAGS,
+            "far_stub entry forward must preserve flags"
+        );
+
+        let mut st_skip = init_state_with_flags(2 | CF, &mut fb);
+        st_skip.gpr[0] = 0x22;
+        arena.run_from_entry(&b_skip, &mut st_skip);
+        assert_eq!((st_skip.exit_tag, st_skip.exit_rip), (0, rip_skip + 4));
+        assert_eq!(st_skip.gpr[0], 0x33, "Case 1c b body must skip prologue and execute Tier-0 body");
     }
 
     #[test]
