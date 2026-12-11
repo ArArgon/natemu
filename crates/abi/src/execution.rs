@@ -1341,10 +1341,8 @@ pub mod cache {
     /// `links_checked_by.stuck` counts the exits it costs.
     pub const SYNCED_STUCK_TICKS: u64 = 2_400_000;
     /// U6: the deferred links a vCPU keeps ([`Control::link_queue`]), and how many later trips each is tried at.
-    pub const LINK_QUEUE: usize = 32;
+    pub const LINK_QUEUE: usize = 8;
     pub const LINK_QUEUE_TRIES: u64 = 16;
-    pub const LINK_QUEUE_UPGRADE: u64 = 1 << 63;
-    pub const LINK_QUEUE_PROMOTE_TRIES: u64 = 64;
     /// EL1 Tier-0 -> Tier-1 deferred entry forwards awaiting R2/U3 sync ([`Control::forward_queue`]).
     pub const FORWARD_QUEUE: usize = 16;
     pub const CTLB_ITEM: u32 = 0xffff;

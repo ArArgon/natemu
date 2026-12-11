@@ -15279,18 +15279,30 @@ mod tests {
 
     #[test]
     fn tier0_incoming_encode_decode_round_trip() {
-        use super::runtime_cache_s1::{decode_tier0_incoming, encode_tier0_incoming};
+        use super::runtime_cache_s1::{
+            decode_tier0_incoming, decode_tier0_incoming_slot, encode_tier0_incoming,
+            encode_tier0_incoming_slot,
+        };
 
         assert_eq!(decode_tier0_incoming(0), None);
+        assert_eq!(decode_tier0_incoming_slot(0), None);
         assert_eq!(encode_tier0_incoming(0, false), None);
         assert_eq!(encode_tier0_incoming(0, true), None);
         assert_eq!(encode_tier0_incoming(0x102, false), None);
+        assert_eq!(encode_tier0_incoming(1u64 << 32, false), None);
         assert_eq!(encode_tier0_incoming(1u64 << 33, false), None);
 
-        for (at_off, is_guarded) in [(4, false), (0x40_0040, true), (((1u64 << 31) - 1) << 2, true)] {
+        for (at_off, is_guarded) in [(4, false), (0x40_0040, true), (((1u64 << 30) - 1) << 2, true)] {
             let enc = encode_tier0_incoming(at_off, is_guarded).expect("valid tier0 incoming site");
             assert_ne!(enc, 0);
             assert_eq!(decode_tier0_incoming(enc), Some((at_off, is_guarded)));
+            assert_eq!(decode_tier0_incoming_slot(enc), Some((at_off, is_guarded, false)));
+
+            let enc_chk = encode_tier0_incoming_slot(at_off, is_guarded, true)
+                .expect("valid tier0 checked upgrade slot");
+            assert_ne!(enc_chk, 0);
+            assert_eq!(decode_tier0_incoming_slot(enc_chk), Some((at_off, is_guarded, true)));
+            assert_eq!(decode_tier0_incoming(enc_chk), None);
         }
     }
 
@@ -16465,18 +16477,28 @@ mod tests {
         use super::runtime_cache_s1::{Form, adjust_tier0_link_form};
         use natemu_abi::tier0_rings;
 
-        // 6A: direct -> `Checked` immediately on `tier0_patch_full` when slotted (for both Tier-1 and Tier-0 callers);
-        // `Form::Checked` stays `Form::Checked` (patched instead of spinning on `svc #LINK`).
+        // 7A: exact per-target `patch[0..4]` gating for promotable Tier-0 targets.
         for direct in [Form::Local, Form::Guarded, Form::GuardedPic] {
-            assert_eq!(adjust_tier0_link_form(direct, false, true, false), direct);
-            assert_eq!(adjust_tier0_link_form(direct, true, true, false), Form::Checked);
-            assert_eq!(adjust_tier0_link_form(direct, true, false, false), Form::None);
-            assert_eq!(adjust_tier0_link_form(direct, true, true, true), Form::None);
+            // Tier-1 caller (`source_is_tier1 = true`): `< 4` stays direct; overflow + promotable -> `None`.
+            assert_eq!(adjust_tier0_link_form(direct, true, false, true, true, false), direct);
+            assert_eq!(adjust_tier0_link_form(direct, true, true, true, true, false), Form::None);
+            assert_eq!(adjust_tier0_link_form(direct, true, true, false, true, false), Form::Checked);
+            assert_eq!(adjust_tier0_link_form(direct, true, true, false, false, false), Form::None);
+            assert_eq!(adjust_tier0_link_form(direct, true, true, false, true, true), Form::None);
+            // Tier-0 caller (`source_is_tier1 = false`): overflow falls back to `Checked` when slotted.
+            assert_eq!(adjust_tier0_link_form(direct, false, false, true, true, false), direct);
+            assert_eq!(adjust_tier0_link_form(direct, false, true, true, true, false), Form::Checked);
+            assert_eq!(adjust_tier0_link_form(direct, false, true, true, false, false), Form::None);
+            assert_eq!(adjust_tier0_link_form(direct, false, true, true, true, true), Form::None);
         }
-        assert_eq!(adjust_tier0_link_form(Form::Checked, false, true, false), Form::Checked);
-        assert_eq!(adjust_tier0_link_form(Form::Checked, true, true, false), Form::Checked);
-        assert_eq!(adjust_tier0_link_form(Form::None, true, true, false), Form::None);
-        assert_eq!(adjust_tier0_link_form(Form::None, false, false, false), Form::None);
+        // `Form::Checked`: Tier-1 -> promotable Tier-0 keeps `Checked` while `patch[0..4]` has room, defers when full.
+        assert_eq!(adjust_tier0_link_form(Form::Checked, true, false, true, true, false), Form::Checked);
+        assert_eq!(adjust_tier0_link_form(Form::Checked, true, true, true, true, false), Form::None);
+        assert_eq!(adjust_tier0_link_form(Form::Checked, true, true, false, true, false), Form::Checked);
+        assert_eq!(adjust_tier0_link_form(Form::Checked, false, true, true, true, false), Form::Checked);
+        assert_eq!(adjust_tier0_link_form(Form::Checked, false, false, true, true, false), Form::Checked);
+        assert_eq!(adjust_tier0_link_form(Form::None, true, false, true, true, false), Form::None);
+        assert_eq!(adjust_tier0_link_form(Form::None, false, true, true, true, false), Form::None);
 
         // 4C: doubled Tier-0 promotion ring burst capacities.
         assert_eq!(tier0_rings::REQUESTS, 512);
@@ -16485,14 +16507,16 @@ mod tests {
 
     #[test]
     fn batch6_temp_checked_and_upgrade_predicates() {
-        use super::runtime_cache_s1::{Form, can_upgrade_checked_word, is_temp_checked_tier0};
+        use super::runtime_cache_s1::{
+            Form, can_upgrade_checked_word, decode_tier0_incoming, decode_tier0_incoming_slot,
+            encode_tier0_incoming_slot, is_temp_checked_tier0, tier0_patch_full,
+            try_record_tier0_patch,
+        };
         use natemu_abi::pic;
 
-        // 1) `cache::LINK_QUEUE` capacity & upgrade flag constants.
-        assert_eq!(cache::LINK_QUEUE, 32);
+        // 1) `cache::LINK_QUEUE` restored to 8 (`LINK_QUEUE_TRIES == 16`).
+        assert_eq!(cache::LINK_QUEUE, 8);
         assert_eq!(cache::LINK_QUEUE_TRIES, 16);
-        assert_eq!(cache::LINK_QUEUE_UPGRADE, 1u64 << 63);
-        assert_eq!(cache::LINK_QUEUE_PROMOTE_TRIES, 64);
 
         // 2) `is_temp_checked_tier0`: true iff Tier-1 caller linked `Form::Checked` to a promotable Tier-0 target.
         assert!(is_temp_checked_tier0(true, Form::Checked, true));
@@ -16521,17 +16545,14 @@ mod tests {
             can_upgrade_checked_word(pic::SVC_LINK, None, true, true, false),
             Some(pic::SVC_LINK)
         );
-        // Valid upgrade from temporary `Checked` branch (`b_chk`) to a non-Tier-0 direct target.
         assert_eq!(
             can_upgrade_checked_word(b_chk, Some(b_chk), true, true, false),
             Some(b_chk)
         );
-        // Rejected when `cur` is an unrelated direct branch.
         assert_eq!(
             can_upgrade_checked_word(b_other_direct, Some(b_chk), true, true, false),
             None
         );
-        // Rejected when target is still Tier-0, form is not direct, not an upgrade, or `expected_checked` is None.
         assert_eq!(
             can_upgrade_checked_word(b_chk, Some(b_chk), true, true, true),
             None
@@ -16547,6 +16568,38 @@ mod tests {
         assert_eq!(
             can_upgrade_checked_word(b_chk, None, true, true, false),
             None
+        );
+
+        // 4) `patch[0..4]` coexistence of direct (`is_checked=false`) and temporary `Checked` (`is_checked=true`) slots.
+        let mut t0 = test_block(0x40_1000, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
+        t0.flags = cache::TIER0;
+        let direct0 = encode_tier0_incoming_slot(cache::REGION_HEAD + 0x100, false, false).unwrap();
+        let checked1 = encode_tier0_incoming_slot(cache::REGION_HEAD + 0x120, false, true).unwrap();
+        let direct2 = encode_tier0_incoming_slot(cache::REGION_HEAD + 0x140, true, false).unwrap();
+        let checked3 = encode_tier0_incoming_slot(cache::REGION_HEAD + 0x160, false, true).unwrap();
+        let extra4 = encode_tier0_incoming_slot(cache::REGION_HEAD + 0x180, false, true).unwrap();
+
+        assert!(unsafe { try_record_tier0_patch(&raw mut t0.patch, direct0) });
+        assert!(unsafe { try_record_tier0_patch(&raw mut t0.patch, checked1) });
+        assert!(unsafe { try_record_tier0_patch(&raw mut t0.patch, checked1) }); // idempotent duplicate
+        assert!(!tier0_patch_full(&t0));
+        assert!(unsafe { try_record_tier0_patch(&raw mut t0.patch, direct2) });
+        assert!(unsafe { try_record_tier0_patch(&raw mut t0.patch, checked3) });
+        assert!(tier0_patch_full(&t0));
+        assert!(!unsafe { try_record_tier0_patch(&raw mut t0.patch, extra4) });
+
+        assert_eq!(
+            decode_tier0_incoming(t0.patch[0]),
+            Some((cache::REGION_HEAD + 0x100, false))
+        );
+        assert_eq!(decode_tier0_incoming(t0.patch[1]), None);
+        assert_eq!(
+            decode_tier0_incoming_slot(t0.patch[1]),
+            Some((cache::REGION_HEAD + 0x120, false, true))
+        );
+        assert_eq!(
+            decode_tier0_incoming_slot(t0.patch[3]),
+            Some((cache::REGION_HEAD + 0x160, false, true))
         );
     }
 }

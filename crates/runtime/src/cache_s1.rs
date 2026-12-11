@@ -473,22 +473,31 @@ pub fn tier0_patch_full(code: &Block) -> bool {
     })
 }
 
-/// Converts direct links into full-slot Tier-0 targets (`tier0_patch_full`) to `Form::Checked`
-/// immediately when a VM-wide dispatcher slot is available (and `Form::None` otherwise).
+/// Controls linking to promotable Tier-0 targets:
+/// - On 4-slot `patch[0..4]` overflow, Tier-1 callers defer (`Form::None`) instead of stranding in `Form::Checked`,
+///   while Tier-0 callers or non-promotable targets fall back to `Form::Checked` when slotted.
+/// - When `Form::Checked` already applies to a Tier-1 caller and `patch[0..4]` has room, keeps `Form::Checked` so
+///   the exit reserves an `is_checked` backpatch slot and patches `b slot_at(k)` immediately; when full, defers.
 #[allow(dead_code)]
 #[inline(always)]
 pub const fn adjust_tier0_link_form(
     form: Form,
+    source_is_tier1: bool,
     tier0_patch_full: bool,
+    promotable: bool,
     has_slot: bool,
     rep_exit: bool,
 ) -> Form {
     if matches!(form, Form::Local | Form::Guarded | Form::GuardedPic) && tier0_patch_full {
-        if has_slot && !rep_exit {
+        if source_is_tier1 && promotable {
+            Form::None
+        } else if has_slot && !rep_exit {
             Form::Checked
         } else {
             Form::None
         }
+    } else if matches!(form, Form::Checked) && source_is_tier1 && promotable && tier0_patch_full {
+        Form::None
     } else {
         form
     }
@@ -587,29 +596,59 @@ pub fn resolve_superseded_tier0_target<'a>(
     None
 }
 
-/// Packs an incoming Tier-0 direct branch site `(code_offset, is_guarded)` into one non-zero `u32`,
-/// returning `None` if `at_off` is zero, unaligned, or exceeds the 8 GiB word-index range.
+/// Packs an incoming Tier-0 branch site `(code_offset, is_guarded, is_checked)` into one non-zero `u32`
+/// (bit 31 = `is_checked`, bit 0 = `is_guarded`, bits 30:1 = word index `< 2^30`), returning `None` if `at_off`
+/// is zero, unaligned, or out of range.
 #[allow(dead_code)]
 #[inline(always)]
-pub const fn encode_tier0_incoming(at_off: u64, is_guarded: bool) -> Option<u32> {
+pub const fn encode_tier0_incoming_slot(
+    at_off: u64,
+    is_guarded: bool,
+    is_checked: bool,
+) -> Option<u32> {
     if at_off == 0 || (at_off & 3) != 0 {
         return None;
     }
     let word_idx = at_off >> 2;
-    if word_idx >= (1u64 << 31) {
+    if word_idx >= (1u64 << 30) {
         return None;
     }
-    Some(((word_idx as u32) << 1) | if is_guarded { 1 } else { 0 })
+    Some(
+        ((word_idx as u32) << 1)
+            | if is_guarded { 1 } else { 0 }
+            | if is_checked { 1u32 << 31 } else { 0 },
+    )
 }
 
-/// Decodes a packed incoming Tier-0 direct branch site from [`encode_tier0_incoming`].
+/// Packs an incoming Tier-0 direct branch site `(code_offset, is_guarded)` (`is_checked = false`).
 #[allow(dead_code)]
 #[inline(always)]
-pub const fn decode_tier0_incoming(packed: u32) -> Option<(u64, bool)> {
+pub const fn encode_tier0_incoming(at_off: u64, is_guarded: bool) -> Option<u32> {
+    encode_tier0_incoming_slot(at_off, is_guarded, false)
+}
+
+/// Decodes a packed incoming Tier-0 slot from [`encode_tier0_incoming_slot`] into `(code_offset, is_guarded, is_checked)`.
+#[allow(dead_code)]
+#[inline(always)]
+pub const fn decode_tier0_incoming_slot(packed: u32) -> Option<(u64, bool, bool)> {
     if packed == 0 {
         return None;
     }
-    Some((((packed >> 1) as u64) << 2, (packed & 1) != 0))
+    let is_checked = (packed >> 31) != 0;
+    let is_guarded = (packed & 1) != 0;
+    let at_off = (((packed & !(1u32 << 31)) >> 1) as u64) << 2;
+    Some((at_off, is_guarded, is_checked))
+}
+
+/// Decodes a packed incoming Tier-0 direct branch site from [`encode_tier0_incoming`], returning `None` for
+/// `is_checked = true` upgrade slots.
+#[allow(dead_code)]
+#[inline(always)]
+pub const fn decode_tier0_incoming(packed: u32) -> Option<(u64, bool)> {
+    match decode_tier0_incoming_slot(packed) {
+        Some((at_off, is_guarded, false)) => Some((at_off, is_guarded)),
+        _ => None,
+    }
 }
 
 /// Builds the 4-word Case-1c `relink_stub` (`far_stub`) payload that reconstructs `x0 = rip` and

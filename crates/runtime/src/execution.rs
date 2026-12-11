@@ -1153,27 +1153,39 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
             && !(target.flags & cache::block_by_id(src).flags & cache::STI_FIRST != 0 && s.cpu.rip == here)
         {
             let p = crate::perf::enter(crate::perf::PATCH);
-            match cache::link(src, tgt, here, exit) {
-                cache::Linked::Made(n) => s.links += n,
+            let promote_tgt = match cache::link(src, tgt, here, exit) {
+                cache::Linked::Made(n) => {
+                    s.links += n;
+                    false
+                }
                 cache::Linked::TempChecked(n) => {
                     s.links += n;
-                    cache::queue_link_upgrade(src, tgt, here, exit, s.generation);
-                    let st = cache::state_acquire_id(tgt);
-                    if st & cache::BLOCK_SYNC_PROMOTE != 0 {
-                        if st & cache::BLOCK_PROMOTING == 0 {
-                            crate::perf::leave(p);
-                            sync_promote_tier0(&mut s, tgt, exit);
-                            dispatch(&mut s)
-                        }
-                    } else if st & cache::BLOCK_PROMOTING == 0 {
-                        crate::perf::leave(p);
-                        tier0_request_promote(&mut s, tgt, exit);
-                        dispatch(&mut s)
-                    }
+                    true
                 }
                 // (U6: kept, and made at a later trip of any exit.)
-                cache::Linked::Deferred => cache::queue_link(src, tgt, here, exit, s.generation),
-                cache::Linked::Armed | cache::Linked::None => {}
+                cache::Linked::Deferred => {
+                    cache::queue_link(src, tgt, here, exit, s.generation);
+                    false
+                }
+                cache::Linked::None => {
+                    cache::block_by_id(src).flags & cache::TIER0 == 0
+                        && cache::tier0_promotable_id(tgt)
+                }
+                cache::Linked::Armed => false,
+            };
+            if promote_tgt {
+                let st = cache::state_acquire_id(tgt);
+                if st & cache::BLOCK_SYNC_PROMOTE != 0 {
+                    if st & cache::BLOCK_PROMOTING == 0 {
+                        crate::perf::leave(p);
+                        sync_promote_tier0(&mut s, tgt, exit);
+                        dispatch(&mut s)
+                    }
+                } else if st & cache::BLOCK_PROMOTING == 0 {
+                    crate::perf::leave(p);
+                    tier0_request_promote(&mut s, tgt, exit);
+                    dispatch(&mut s)
+                }
             }
             crate::perf::leave(p);
         } else {
