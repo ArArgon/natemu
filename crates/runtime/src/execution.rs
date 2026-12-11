@@ -1112,11 +1112,23 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
         s.links += cache::drain_links(s.generation);
         let generation = s.generation;
         // A target killed as it was placed is neither linked to nor entered: its instruction is stepped.
-        let Some((target, _target_walked)) = find(&mut s) else {
+        let Some((target, target_walked)) = find(&mut s) else {
             if source.is_some() {
                 s.stale_links += 1;
             }
             step(&mut s)
+        };
+        // (A shared translation's exit to an absolute block would be linked checked for good, [`shared_target`].)
+        let target = match source {
+            Some(src) if s.generation == generation && s.cpu.rip == exit => {
+                if let Some(t) = shared_target(&mut s, src, exit, target, target_walked) {
+                    cache::fill_l1(exit, cache::id_of(t), target_walked);
+                    t
+                } else {
+                    target
+                }
+            }
+            _ => target,
         };
         let target_id = (target.flags & cache::STEP == 0).then(|| cache::id_of(target));
         // Flushed, or its page invalidated (queued), while the target was found.
@@ -1158,6 +1170,54 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
         try_enter(&mut s, target_id);
         dispatch(&mut s)
     }
+}
+
+const SHARED_TARGET_MASK: u32 = cache::PIC | cache::TRANSLATION | cache::INSTANCE;
+
+fn shared_target_eligible(
+    source_flags: u32,
+    target: &'static Block,
+    rip: u64,
+    cpu: &natemu_abi::execution::Cpu,
+) -> bool {
+    source_flags & SHARED_TARGET_MASK != 0
+        && target.flags
+            & (SHARED_TARGET_MASK | cache::SYSTEM | cache::STEP | cache::DEAD | cache::TAIL_FLAG | area::INTERPRETED)
+            == 0
+        && target.rip == rip
+        && !cache::is_unshareable(target)
+        && cache::shares(target.context)
+        && !at_breakpoint(cpu, rip)
+}
+
+/// The linker's target for an exit of a shared translation: `target`'s own shared translation, made now
+/// ([`cache::share`], as another address's first miss makes it), when `target` is an absolute template that may be
+/// shared. Position-independent code links directly only to position-independent code (through its stub) or within
+/// its page: the exit to an absolute block got a checked link, which no later trip redoes, though the target is
+/// shared as soon as another process maps its file. `None`: not that case, or not shared.
+fn shared_target(
+    s: &mut State,
+    source_id: u32,
+    rip: u64,
+    target: &'static Block,
+    walked: u32,
+) -> Option<&'static Block> {
+    let source_flags = cache::block_by_id(source_id).flags;
+    if walked & cache::WALK_GLOBAL != 0 || !shared_target_eligible(source_flags, target, rip, &s.cpu) {
+        return None;
+    }
+    let cache::ShareOutcome::Ready(t_id) = cache::share(s, Some(source_id), cache::id_of(target), false) else {
+        return None;
+    };
+    let t = cache::block_by_id(t_id);
+    if t.flags & cache::TRANSLATION == 0
+        || !crate::cache_s1::shared_at_ok(t, rip, walked)
+        || admit(s, t_id, rip, s.generation, false) != cache::Admit::Yes
+        || cache::shared_at(t, rip, walked).is_err()
+    {
+        return None;
+    }
+    Some(t)
 }
 
 /// Perf chunk 22: the fast path of a literal exit to a kept SYSCALL or SYSRET (the two resident trips of a guest system
@@ -2540,7 +2600,23 @@ unsafe fn link_fast(frame: &NativeFrame, elr: u64, prefound: SysFastOutcome) {
             {
                 return;
             }
-            (b, id, 0, true, false, 0)
+            let walked = if shared_target_eligible(ran.flags, b, rip, &s.cpu) {
+                let Some((_, flags0)) = page_record::answer_peek(s, rip & !4095) else {
+                    return;
+                };
+                let flags1 = if b.source_gpa[1] != u64::MAX {
+                    let Some((_, f1)) = page_record::answer_peek(s, (rip & !4095).wrapping_add(4096)) else {
+                        return;
+                    };
+                    f1
+                } else {
+                    cache::WALK_GLOBAL
+                };
+                leaves(s, [flags0, flags1])
+            } else {
+                0
+            };
+            (b, id, walked, true, false, 0)
         }
         SysFastOutcome::Found { id, gpa0, flags0, f1, hit0, hit1, .. } => {
             let cand = cache::block_by_id(id);
@@ -2602,8 +2678,17 @@ unsafe fn link_fast(frame: &NativeFrame, elr: u64, prefound: SysFastOutcome) {
             (b, tid, walked, false, false, hits)
         }
     };
-    if cache::is_dead(ran)
-        || (!from_l1 && target.flags & cache::TRANSLATION != 0 && cache::shared_at(target, rip, target_walked).is_err())
+    let mut shared_now = false;
+    let (target, target_id, from_l1) = if let Some(t) = shared_target(s, ran_id, rip, target, target_walked) {
+        shared_now = true;
+        (t, cache::id_of(t), false)
+    } else {
+        (target, target_id, from_l1)
+    };
+    if s.generation != generation
+        || cache::is_dead(ran)
+        || cache::is_dead(target)
+        || (!from_l1 && !shared_now && target.flags & cache::TRANSLATION != 0 && cache::shared_at(target, rip, target_walked).is_err())
     {
         cache::control().remapped = remapped;
         cache::control().page_hits = prev_page_hits;
