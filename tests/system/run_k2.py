@@ -420,7 +420,8 @@ def coherence(a, report):
             lines = ['identity'] + [f'body {at:#x} {code.hex()}' for at, code, _ in cpus] + [f'memory {m:#x} {b.hex()}' for m, b in memory]
             for at, _, items in cpus:
                 lines += ['cpu', f'rip {at:#x}', 'cpl 0', 'if 0', *items]
-            _, out, err = driver(a, '\n'.join(lines) + '\n', a.out / 'coherence' / f'{name}-{block}', [block] if block else [])
+            _, out, err = driver(a, '\n'.join(lines) + '\n', a.out / 'coherence' / f'{name}-{block}', [block] if block else [],
+                                 sets=launch.sets({'debug.translation.tier0_k': 0}) if name == 'G-nop-run-own-write' else ())
             c = out and (out['cpus'] if 'cpus' in out else [out])[0]
             decodes = c and c['stats']['decodes'].get(f'{old:#x}')
             # (At block size 1 no block holds more than one instruction, so no NOP_RUN is made: its CF is judged alone.)
@@ -2299,7 +2300,8 @@ def verw(a, report):
     systems = {}
     results = {}
     for block in (None, 1):
-        _, out, err = driver(a, text, a.out / 'verw' / f'table-{block}', [block] if block else [])
+        _, out, err = driver(a, text, a.out / 'verw' / f'table-{block}', [block] if block else [],
+                             sets=launch.sets({'debug.translation.tier0_k': 0}))
         problems = [f'driver: {err}'] if not out else ([] if out['stop'] == 'reached' else [f"stop {out['stop']} {out['reason']} fault {out.get('fault')}"])
         if out and not problems:
             systems[block] = out['stats']['systems']

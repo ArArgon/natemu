@@ -2434,6 +2434,9 @@ pub mod cache {
         pub forward_queue_next: u64,
         /// EL1 Tier-0 compile counts, stage timings (`cntvct_el0` ticks), and fallback histogram. Appended.
         pub tier0_stats: Tier0Stats,
+        /// Per-run block instruction cap forwarded from `Compiler::max_instructions` (`0` = uncapped). Appended.
+        pub tier0_max_insns: u32,
+        pub _pad_tier0_max_insns: u32,
     }
     /// EL1 Tier-0 compiler counters, stage timings (raw `cntvct_el0` ticks), and fallback `stop_index` histogram.
     #[repr(C)]

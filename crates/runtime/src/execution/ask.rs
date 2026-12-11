@@ -260,6 +260,10 @@ fn wait(s: &mut State, seq: u64) {
 
 /// Drains pending asynchronous promotion completions for this vCPU at an EL1 entry.
 pub(crate) fn install(s: &mut State) {
+    #[cfg(feature = "io-test-hooks")]
+    if cache::control().guard_stop_break[0] != 0 {
+        return;
+    }
     if !results_pending() {
         return;
     }
@@ -568,8 +572,27 @@ fn placed_inner(s: &mut State, c: &Completion) -> Result<(), usize> {
         (ctrl.fetched, ctrl.fetch_gen) = saved_ctrl;
         return Err(count::DROP_REFUSED);
     }
+    let origin_guarded_user = origin_block(c, s.generation)
+        .is_some_and(|o| o.flags & cache::GUARDED != 0)
+        && cache::user(c.context)
+        && !crosses;
+    let place_walk = if origin_guarded_user {
+        walk & !cache::WALK_GLOBAL
+    } else {
+        walk
+    };
     let placed = if same_ctx_slot {
-        cache::copy_pooled(&e, c.rip, c.context, source_gpa, fetch_gen, walk, c.generation, s.generation, s)
+        cache::copy_pooled(
+            &e,
+            c.rip,
+            c.context,
+            source_gpa,
+            fetch_gen,
+            place_walk,
+            c.generation,
+            s.generation,
+            s,
+        )
     } else {
         let mut cross_host = CrossSlotHost(s);
         cache::copy_pooled(
@@ -578,7 +601,7 @@ fn placed_inner(s: &mut State, c: &Completion) -> Result<(), usize> {
             c.context,
             source_gpa,
             fetch_gen,
-            walk,
+            place_walk,
             c.generation,
             c.generation,
             &mut cross_host,

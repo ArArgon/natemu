@@ -2997,8 +2997,8 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
             })
         });
         // (U6: the miss's last word, `b GUARD_MISS`, may be a `b` to a dispatcher slot of the stub's own region: a dead
-        // stub whose successor was out of reach, made checked. Only a stub dead by generation, and only to its own
-        // context's slot, the store header's `slot_contexts`.)
+        // stub whose successor was out of reach, made checked. Only a stub dead by generation (or a superseded Tier-0
+        // block whose promotion forward left the old stub checked), and only to its own context's slot.)
         let miss = if t.flags & cache::PIC != 0 { 15 } else { 14 };
         let checked = |k: usize| {
             let (from, w) = (at + 4 * k as u64, word(at + 4 * k as u64));
@@ -3012,7 +3012,8 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
                 && head < (cache::DISPATCH + cache::DISPATCH_BYTES) as u64
                 && (head - cache::DISPATCH as u64) % cache::DISPATCH_SLOT_BYTES as u64 == 0
                 && store_slot_context(area, slot) == Some(t.context)
-                && !store_gens_live(area, t)
+                && (!store_gens_live(area, t)
+                    || (t.flags & cache::TIER0 != 0 && t.state & cache::BLOCK_SUPERSEDED != 0))
         };
         if (w0 != want[0] && !forwarded) || (1..want.len()).any(|k| word(at + 4 * k as u64) != want[k] && !checked(k)) {
             return Err(format!("the guard stub of the block at {:#x} is not its record's", t.rip));
@@ -6876,6 +6877,10 @@ pub fn run(
     area.write_record(at(offset_of!(cache::Control, tier0_k)), w.tier0_k);
     area.write_record(at(offset_of!(cache::Control, tier0_test)), w.tier0_test);
     area.write_record(at(offset_of!(cache::Control, tier0_wait)), w.tier0_wait);
+    area.write_record(
+        at(offset_of!(cache::Control, tier0_max_insns)),
+        compiler.max_instructions.unwrap_or(0),
+    );
     if !d.store.trampoline_watch.is_empty() {
         area.write_record(at(offset_of!(cache::Control, store_test_watch)), w.store_test_watch);
     }
@@ -14830,6 +14835,59 @@ mod tests {
             memory_u64(&mem, hdr_off + std::mem::offset_of!(cache::store::Header, slot_contexts) + 8).store(4, SeqCst);
             assert!(check_links(area).is_err(), "pic {pic}: the slot rebound");
         }
+    }
+
+    #[test]
+    fn u6_check_links_checked_superseded_tier0_stub() {
+        let store = cache::store::Layout::new(1, 2 << 20);
+        let ram = 2 << 20;
+        let store_off = exec::BACKING_BYTES;
+        let mem = Memory::with_size(store_off + store.backing_bytes() as usize + ram).unwrap();
+        let gram = unsafe { GuestRam::new(0, ram as u64, mem.0 as u64 + store_off as u64 + store.backing_bytes() as u64) };
+        let area = Area { memory: &mem, vcpu: 0, vcpus: 1, epoch: 0, base: 0, ram: gram, store, store_offset: store_off, debug: crate::debug::Settings::defaults() };
+        let hdr_off = store_off + store.lookup_at() as usize;
+        let mut hdr: cache::store::Header = unsafe { std::mem::zeroed() };
+        (hdr.regions, hdr.guest_pages, hdr.epoch, hdr.code_limit, hdr.record_limit) =
+            (1, store.guest_pages, 1, store.code_bytes(), store.records_bytes());
+        hdr.slot_contexts = [cache::NO_CONTEXT; cache::DISPATCH_SLOTS];
+        hdr.slot_contexts[1] = 3;
+        mem.write_record(hdr_off, hdr);
+        let mut ctl: cache::Control = unsafe { std::mem::zeroed() };
+        ctl.store_regions = 1;
+        ctl.slot_contexts = [cache::NO_CONTEXT; cache::DISPATCH_SLOTS];
+        area.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, ctl);
+        for i in 0..exec::probe::THUNKS as u32 {
+            let at = exec::probe::offset(i);
+            for (k, &w) in exec::probe::words(i).iter().enumerate() {
+                area.write_record(cache::code_at(at + 4 * k as u64), w);
+            }
+        }
+        let mut t = test_block(0x1000, 0x1000, u64::MAX, 3, cache::GUARDED | cache::TIER0, [1, 0], cache::BLOCK_READY);
+        (t.code, t.code_size, t.owner) = (cache::REGION_HEAD as u32 + t.guard_lead(), 32, 0);
+        let rec_off = cache::FIRST_RECORD_OFFSET;
+        let rec_addr = store_off + store.records_at() as usize + rec_off as usize;
+        mem.write_record(rec_addr, t);
+        let ct = store_off + store.records_at() as usize + store.chunks_offset() as usize;
+        mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, epoch), 1u64);
+        mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, owner), 0u32);
+        mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, count), 1u32);
+        mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, records), (rec_off >> 4) as u32);
+        let stub = cache::REGION_HEAD;
+        for (k, w) in t.guard_stub(0).into_iter().enumerate() {
+            mem.write_record(store_off + 4 * k, w);
+        }
+        mem.write_record(hdr_off + store.generations_offset() as usize + 4, 1u32);
+        let miss = 14usize;
+        let from = stub + 4 * miss as u64;
+        let to = cache::store::head_at(from, (cache::DISPATCH + cache::DISPATCH_SLOT_BYTES) as u64);
+        let b_slot = 0x1400_0000u32 | ((to.wrapping_sub(from) >> 2) as u32 & 0x03ff_ffff);
+        mem.write_record(store_off + 4 * miss, b_slot);
+        // Live-gen non-superseded TIER0 stub made checked still fails.
+        assert!(check_links(area).is_err(), "live non-superseded TIER0 stub made checked must fail");
+        // Marking BLOCK_SUPERSEDED allows live-gen TIER0 stub made checked after promotion forwarding.
+        t.state |= cache::BLOCK_SUPERSEDED;
+        mem.write_record(rec_addr, t);
+        assert_eq!(check_links(area), Ok((0, 0)), "live superseded TIER0 stub made checked must pass");
     }
 
     #[test]

@@ -5852,7 +5852,19 @@ fn try_forward_tier0(
         } else {
             limited(tier1.rip, tier1.guest_bytes)
         };
-        let blocked = armed_count().load(SeqCst) != 0 || limit_held || waits != 0;
+        let blocked = armed_count().load(SeqCst) != 0
+            || limit_held
+            || waits != 0
+            || {
+                #[cfg(feature = "io-test-hooks")]
+                {
+                    control().guard_stop_break[0] != 0
+                }
+                #[cfg(not(feature = "io-test-hooks"))]
+                {
+                    false
+                }
+            };
         (blocked, waits)
     };
     let same_pages = tier1.source_gpa == tier0.source_gpa

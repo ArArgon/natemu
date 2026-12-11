@@ -12,7 +12,9 @@
 //! Epochs are `u64`, monotonic for the vCPU's life (`cache::reset` keeps them), so a record never aliases: at a million
 //! events a second the counter wraps after 5.8 x 10^5 years (not handled).
 use super::*;
-use natemu_abi::{execution::cache::{PAGES_CHECK, PAGES_CHECK_HALT, PAGES_OFF, PAGES_ON}, page_study as ps};
+#[cfg(not(feature = "page-study"))]
+use natemu_abi::execution::cache::{PAGES_CHECK, PAGES_CHECK_HALT, PAGES_OFF};
+use natemu_abi::{execution::cache::PAGES_ON, page_study as ps};
 
 /// This vCPU's record, in the lookup area (`area::PAGE_STAMPS`).
 pub(super) fn table() -> &'static mut [ps::Record] {
@@ -105,6 +107,7 @@ fn probe(s: &State, va: u64) -> Option<(u64, u32)> {
 }
 
 /// The fetch translation of `va` (a revalidation's or a placement's): [`fetch_walk`]'s answer, from the record when it holds one.
+#[cfg(not(feature = "page-study"))]
 pub(super) fn translation(s: &mut State, va: u64) -> Result<(u64, u32), [u64; 3]> {
     let pages_mode = cache::control().pages;
     if pages_mode == PAGES_OFF {
@@ -181,6 +184,7 @@ pub(super) fn answer_or_walk(s: &mut State, va: u64) -> Option<((u64, u32), bool
 /// record). A different frame or other flags (a size, G), or a walk that faults, is a difference: counted, and a halt in
 /// `check-halt`. D ([`cache::LEAF_DIRTY`]) is not compared: the record keeps the D its walk saw, as a TLB entry does, and the
 /// guest's writes since may have set it.
+#[cfg(not(feature = "page-study"))]
 #[inline(never)]
 fn checked(s: &mut State, va: u64, (page, flags): (u64, u32)) {
     let walked = fetch_walk(s, va);

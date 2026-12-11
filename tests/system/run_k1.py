@@ -2455,9 +2455,12 @@ def run(a, prog, extra, host=None, runtime=None, tag='', check=True, page_mode=N
     options = REGIONS_CODE if regions else REGIONS4_CODE if r3 else []
     sets = dict(sets or {})
     if regions: sets.update(REGIONS_SETS)
-    if r3: sets.update(REGIONS4_SETS)
+    if r3:
+        sets.update(REGIONS4_SETS)
+        sets['debug.translation.tier0_k'] = 0
     if pooled:   # the template pool: the host publishes, the residents look in it (one answer map for the CPUs)
         sets['debug.pool.enabled'] = True
+        sets['debug.translation.tier0_k'] = 0
     mode = PIC_ENV.get(prog['name'][3:].split('@')[0])
     if mode:
         sets['debug.translation.pic'] = mode

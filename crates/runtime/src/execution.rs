@@ -3527,7 +3527,10 @@ unsafe fn try_tier0(
     // SAFETY: `ram_page` covers 4096 bytes of guest RAM and `page_off + avail <= 4096`.
     let guest_bytes = unsafe { core::slice::from_raw_parts(ram_page.add(page_off), avail) };
     let c = cache::control();
-    let cfg = natemu_abi::tier0::EmitConfig::for_runtime(c.tier0_k, c.tier0_counts_page_off, gpa0);
+    let mut cfg = natemu_abi::tier0::EmitConfig::for_runtime(c.tier0_k, c.tier0_counts_page_off, gpa0);
+    if c.tier0_max_insns != 0 {
+        cfg.max_insns = (c.tier0_max_insns as usize).min(natemu_abi::tier0::MAX_INSNS);
+    }
 
     let t_dec0 = cache::tier0_tick();
     let header_res = natemu_abi::tier0::decode_block_into(rip, guest_bytes, &cfg, &mut scratch.insns);
@@ -4156,6 +4159,11 @@ fn rom_page(gpa: u64) -> bool {
 #[inline(always)]
 fn page_translation(s: &mut State, va: u64, _who: usize) -> Result<(u64, u32), [u64; 3]> {
     page_record::translation(s, va)
+}
+#[cfg(feature = "page-study")]
+fn page_translation(s: &mut State, va: u64, who: usize) -> Result<(u64, u32), [u64; 3]> {
+    let mut sample = page_study::walk_once(s, va, who);
+    page_study::commit_walk(s, &mut sample, who)
 }
 /// A translation's flags from its source pages' leaves (`WALK_GLOBAL`, `WALK_LARGE` each; an unused page `WALK_GLOBAL` alone):
 /// global when every leaf is and `CR4.PGE` is set (SDM Vol.3 4.10.2.4), large when any leaf is.

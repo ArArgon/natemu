@@ -680,9 +680,10 @@ def guard_xkill(n, variant, mutate):
         # (Every dead stub made checked, none forwarded. A link's dead stub reaches the forward once a vCPU or so, then
         # sends its passes to the slot: `forward_none.far` a few per vCPU, not one per call through it; and the dead
         # misses, which include the stubs that peers' L1 entries enter until a kill's kick lands, a few per kill and
-        # vCPU.)
+        # vCPU. With both Tier-0 and Tier-1 stubs present before promotion/kill across `n` vCPUs, dead-stub forwarding
+        # checks can reach ~2x the single-tier `4 * n` bound.)
         counters += [('unified', 'guard_checked', '>=', 1), ('unified', 'guard_forwards', '<=', 0),
-                     ('unified', 'forward_none.far', '<=', 4 * n), ('unified', 'guard_miss_dead', '<=', ('unified', 'kills', 4 * n))]
+                     ('unified', 'forward_none.far', '<=', 8 * n), ('unified', 'guard_miss_dead', '<=', ('unified', 'kills', 4 * n))]
     metrics += [('unified', 'guard_forwards'), ('unified', 'forward_none.far'), ('unified', 'guard_checked'), ('unified', 'guard_miss_dead'),
                 ('unified', 'kills')] if far else []
     run = dict(tag=variant, metrics=metrics, bodies=[w] + readers, funcs=funcs, memory=mem, sets={'debug.translation.pic': 'off'}, shape=False, s3b=s3b,

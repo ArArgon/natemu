@@ -113,6 +113,9 @@ needs = { perf = true }
 [suite.cases."k2-nopruns"]
 argv = ["tests/system/run_k2.py", "--only", "nopruns", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
+# Asserts FEX's single-shot NOP_RUN decode record, which Tier-0 executes directly without FEX.
+[suite.cases."k2-nopruns".launch]
+debug = { translation = { tier0_k = 0 } }
 
 [suite.cases."k2-tsc"]
 argv = ["tests/system/run_k2.py", "--only", "tsc", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
@@ -321,12 +324,18 @@ needs = { perf = true }
 [suite.cases."regions-guard"]
 argv = ["env", "-u", "NATEMU_K1_SUBRUN", "python3", "tests/system/run_k1.py", "--cpus", "1", "--programs", "regions-guard", "--timeout", "300", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
+# RG_FILL filler pages and multi-region layout are sized for FEX Tier-1 code placement, not separate store_tier0_chunk.
+[suite.cases."regions-guard".launch]
+debug = { translation = { tier0_k = 0 } }
 
 # Region-3 dispatcher IRQ test (`regions-irq`, io-test-hooks): breakpoint armed at live region-3 computed-exit dispatcher
 # slot, KICK_SGI restored before `is_dispatch_pc` dispatch, and clean loop re-traversal.
 [suite.cases."regions-irq"]
 argv = ["tests/system/run_k1.py", "--regions-irq", "--timeout", "60", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
+# Region-3 multi-region filler and dispatcher slot expectations assume FEX Tier-1 code placement.
+[suite.cases."regions-irq".launch]
+debug = { translation = { tier0_k = 0 } }
 
 # `indirect-sites`, the K1 program of jump and call sites of 1, 4 and 64 targets in a library at three addresses of one space
 # and one of another, with a shared trampoline's checked jump and call: every target reached, with exact sums, and the shares

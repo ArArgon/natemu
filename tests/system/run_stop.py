@@ -578,7 +578,9 @@ def run_d5_guard(a, host, runtime):
             {'addr': f'0x{owner:x}', 'data': owner_bytes.hex(), 'capture': False},
         ],
     }
-    stub_env = {'debug.translation.guards': True, 'debug.translation.pic': 'off', 'debug.translation.fast_miss': False, 'debug.pcid.low_cr3': 'off', 'debug.translation.guard_stop': f'{owner:x},{p_addr:x},4,0'}
+    # Fixed 16-iter `.wpl` warmup must pre-link `p_addr -> owner_guard` synchronously before `iretq`; async Tier-0 promotion
+    # on iter 16 leaves `tier1(p_addr)` unlinked so `linker()` enters `owner` via `block_entry`, bypassing its armed guard stub.
+    stub_env = {'debug.translation.tier0_k': 0, 'debug.translation.guards': True, 'debug.translation.pic': 'off', 'debug.translation.fast_miss': False, 'debug.pcid.low_cr3': 'off', 'debug.translation.guard_stop': f'{owner:x},{p_addr:x},4,0'}
     rc, out, err = s3.driver(h_host, h_rt, a.fexc, s3.smp_description(stub_prog), a.out / 'd5' / 'guard-rf-stub',
                              timeout=300, sets=launch_sets(stub_env), shape=False, launch=a.launch)
     if rc != 0 or not out:
