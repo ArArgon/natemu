@@ -5686,9 +5686,7 @@ enum ForwardOutcome {
 /// prologue (`b body_entry_at(0)`), used when promotion is permanently refused (`BLOCK_NO_PROMOTE`).
 pub fn bypass_tier0_prologue(b: &Block) {
     const NOP: u32 = 0xd503_201f;
-    if b.flags & (TIER0 | TIER0_PROLOGUE | TAIL_FLAG | STEP | SYSTEM) != (TIER0 | TIER0_PROLOGUE)
-        || is_dead(b)
-    {
+    if !crate::cache_s1::tier0_prologue_patchable(b, false) {
         return;
     }
     let tier0_nop = u64::from(b.code) + u64::from(natemu_abi::execution::ENTRY_OFFSET);
@@ -5697,6 +5695,20 @@ pub fn bypass_tier0_prologue(b: &Block) {
     }
     if let Some(b_body) = crate::cache_s1::branch_in_reach(tier0_nop, b.body_entry_at(0)) {
         let _ = patch(tier0_nop, NOP, b_body);
+    }
+}
+/// Restores a Tier-0 block's `ENTRY_OFFSET` `b body_entry` back to `NOP` before clearing `BLOCK_PROMOTING` after a
+/// transient promotion failure, while refusing to overwrite an already-superseded block.
+pub fn restore_tier0_prologue(b: &Block) {
+    const NOP: u32 = 0xd503_201f;
+    if !crate::cache_s1::tier0_prologue_patchable(b, true) {
+        return;
+    }
+    let tier0_nop = u64::from(b.code) + u64::from(natemu_abi::execution::ENTRY_OFFSET);
+    if let Some(b_body) = crate::cache_s1::branch_in_reach(tier0_nop, b.body_entry_at(0))
+        && word(tier0_nop) == b_body
+    {
+        let _ = patch(tier0_nop, b_body, NOP);
     }
 }
 /// R2-safe Tier-0 -> Tier-1 entry forwarding at `tier0.code + ENTRY_OFFSET` (the `NOP` jumped to by both `Form::Local`
@@ -5818,9 +5830,21 @@ fn try_forward_tier0(
         return ForwardOutcome::Done;
     }
     let tier0_nop = u64::from(tier0.code) + u64::from(natemu_abi::execution::ENTRY_OFFSET);
-    if word(tier0_nop) != NOP {
+    let b_body = (tier0.flags & TIER0_PROLOGUE != 0)
+        .then(|| crate::cache_s1::branch_in_reach(tier0_nop, tier0.body_entry_at(0)))
+        .flatten();
+    let cur = word(tier0_nop);
+    if cur != NOP && Some(cur) != b_body {
         return ForwardOutcome::Done;
     }
+    let patch_entry = |dest: u32| -> bool {
+        crate::cache_s1::patch_tier0_entry_slot(
+            b_body,
+            dest,
+            || word(tier0_nop),
+            |expected, new| patch(tier0_nop, expected, new),
+        )
+    };
     let is_blocked = |stamp: u64| -> (bool, u64) {
         let waits = if stamp == 0 { u64::MAX } else { behind(stamp) };
         let limit_held = if is_pic {
@@ -5842,7 +5866,7 @@ fn try_forward_tier0(
             unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).direct_links) }.fetch_add(1, SeqCst);
             let (blocked, waits) = is_blocked(tier1.stamp);
             if !blocked {
-                if patch(tier0_nop, NOP, b_direct) {
+                if patch_entry(b_direct) {
                     control().tier0_stats.promotes_forwarded_direct += 1;
                     forward_tier0_guard(tier0, tier1);
                     backpatch_tier0_callers(tier0, tier1);
@@ -5889,7 +5913,7 @@ fn try_forward_tier0(
             unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).direct_links) }.fetch_add(1, SeqCst);
             let (blocked, waits) = is_blocked(far_stamp);
             if !blocked {
-                if patch(tier0_nop, NOP, b_far) {
+                if patch_entry(b_far) {
                     control().tier0_stats.promotes_forwarded_relink += 1;
                     forward_tier0_guard(tier0, tier1);
                     backpatch_tier0_callers(tier0, tier1);
@@ -5903,13 +5927,10 @@ fn try_forward_tier0(
         }
     }
     // Case 1c: cross-page Tier-1, generation/spec mismatch, or stuck R2 retries -> skip counter prologue directly.
-    if tier0.flags & TIER0_PROLOGUE != 0 {
-        let body = tier0.body_entry_at(0);
-        if let Some(b_body) = crate::cache_s1::branch_in_reach(tier0_nop, body)
-            && patch(tier0_nop, NOP, b_body)
-        {
-            control().tier0_stats.promotes_forwarded_relink += 1;
-        }
+    if let Some(b) = b_body
+        && ((word(tier0_nop) == NOP && patch(tier0_nop, NOP, b)) || word(tier0_nop) == b)
+    {
+        control().tier0_stats.promotes_forwarded_relink += 1;
     }
     ForwardOutcome::Done
 }

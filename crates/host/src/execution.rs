@@ -15572,4 +15572,79 @@ mod tests {
         unsafe { mark_unshareable(unshare_cell.get()) };
         assert!(!shared_target_block_eligible(src_flags, unsafe { &*unshare_cell.get() }, rip));
     }
+
+    #[test]
+    fn tier0_prologue_bypass_forward_and_restore_regressions() {
+        use super::runtime_cache_s1::{
+            branch_in_reach, mark_superseded, patch_tier0_entry_slot, tier0_prologue_patchable,
+        };
+        use natemu_abi::{execution::NOP, shared::patchable};
+        use std::cell::UnsafeCell;
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+
+        let tier0_nop = 0x1004u64;
+        let b_body = branch_in_reach(tier0_nop, tier0_nop + 28).expect("body branch");
+        let b_direct = branch_in_reach(tier0_nop, 0x4000).expect("direct branch");
+        let b_far = branch_in_reach(tier0_nop, tier0_nop + 64).expect("far stub branch");
+
+        assert!(patchable(NOP, b_body));
+        assert!(patchable(b_body, b_direct));
+        assert!(patchable(b_body, b_far));
+        assert!(patchable(b_body, NOP));
+
+        let sim_patch = |slot: &AtomicU32, expected: u32, new: u32| -> bool {
+            assert!(patchable(expected, new));
+            slot.compare_exchange(expected, new, SeqCst, SeqCst).is_ok()
+        };
+
+        // Forwarding from bypassed `b_body -> b_direct` and `b_body -> b_far`.
+        let slot_direct = AtomicU32::new(b_body);
+        assert!(patch_tier0_entry_slot(
+            Some(b_body),
+            b_direct,
+            || slot_direct.load(SeqCst),
+            |e, n| sim_patch(&slot_direct, e, n),
+        ));
+        assert_eq!(slot_direct.load(SeqCst), b_direct);
+
+        let slot_far = AtomicU32::new(b_body);
+        assert!(patch_tier0_entry_slot(
+            Some(b_body),
+            b_far,
+            || slot_far.load(SeqCst),
+            |e, n| sim_patch(&slot_far, e, n),
+        ));
+        assert_eq!(slot_far.load(SeqCst), b_far);
+
+        // Concurrent `NOP -> b_body` bypass racing with `patch_tier0_entry_slot` still forwards cleanly to `b_direct`.
+        let slot_race = AtomicU32::new(NOP);
+        let mut injected_race = false;
+        assert!(patch_tier0_entry_slot(
+            Some(b_body),
+            b_direct,
+            || slot_race.load(SeqCst),
+            |e, n| {
+                if !injected_race && e == NOP {
+                    injected_race = true;
+                    assert!(sim_patch(&slot_race, NOP, b_body));
+                }
+                sim_patch(&slot_race, e, n)
+            },
+        ));
+        assert_eq!(slot_race.load(SeqCst), b_direct);
+
+        // `restore_tier0_prologue` eligibility & CAS back to `NOP` while refusing superseded blocks.
+        let blk_cell = UnsafeCell::new(test_block(0x1000, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY));
+        unsafe { (*blk_cell.get()).flags |= cache::TIER0 | cache::TIER0_PROLOGUE };
+        let blk = unsafe { &*blk_cell.get() };
+        assert!(tier0_prologue_patchable(blk, true));
+
+        let slot_restore = AtomicU32::new(b_body);
+        assert!(sim_patch(&slot_restore, b_body, NOP));
+        assert_eq!(slot_restore.load(SeqCst), NOP);
+
+        unsafe { mark_superseded(blk_cell.get()) };
+        assert!(!tier0_prologue_patchable(blk, true));
+        assert!(tier0_prologue_patchable(blk, false));
+    }
 }

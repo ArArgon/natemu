@@ -8,8 +8,8 @@ use natemu_abi::{
     execution::cache::{
         BLOCK_DEAD, BLOCK_NO_PROMOTE, BLOCK_PROMOTING, BLOCK_READY, BLOCK_SUPERSEDED,
         BLOCK_UNREADY, BLOCK_UNSHAREABLE, BLOCK_UNUSED_FLAGS, Block, DEAD, GUARDED, INSTANCE,
-        INTERPRETED, PIC, RELOCATABLE, STEP, SYSTEM, TAIL_FLAG, TIER0, TRANSLATION, WALK_GLOBAL,
-        shares, store::GEN_ROLLED,
+        INTERPRETED, PIC, RELOCATABLE, STEP, SYSTEM, TAIL_FLAG, TIER0, TIER0_PROLOGUE,
+        TRANSLATION, WALK_GLOBAL, shares, store::GEN_ROLLED,
     },
     fkeys, pic,
     shared::{Probe, Published, Table},
@@ -1943,4 +1943,34 @@ pub fn shared_target_block_eligible(source_flags: u32, target: &Block, rip: u64)
             == 0
         && state_acquire(target) & (BLOCK_SUPERSEDED | BLOCK_UNSHAREABLE) == 0
         && target.rip == rip
+}
+
+/// Returns whether `b` is eligible for `bypass_tier0_prologue` / `restore_tier0_prologue` (`TIER0 | TIER0_PROLOGUE`,
+/// non-dead, and for restore non-superseded).
+#[inline(always)]
+pub fn tier0_prologue_patchable(b: &Block, require_not_superseded: bool) -> bool {
+    b.flags & (TIER0 | TIER0_PROLOGUE | TAIL_FLAG | STEP | SYSTEM) == (TIER0 | TIER0_PROLOGUE)
+        && b.flags & DEAD == 0
+        && state_acquire(b) & BLOCK_DEAD == 0
+        && (!require_not_superseded || state_acquire(b) & BLOCK_SUPERSEDED == 0)
+}
+
+/// Pure CAS-dispatch step for forwarding a Tier-0 `ENTRY_OFFSET` slot from `NOP` or bypassed `b_body` to `dest`:
+/// reads current word via `read_cur`, tries `NOP -> dest`, and on CAS contention retries `b_body -> dest` if
+/// `bypass_tier0_prologue` won concurrently.
+#[inline(always)]
+pub fn patch_tier0_entry_slot(
+    b_body: Option<u32>,
+    dest: u32,
+    mut read_cur: impl FnMut() -> u32,
+    mut try_patch: impl FnMut(u32, u32) -> bool,
+) -> bool {
+    let cur = read_cur();
+    if cur == natemu_abi::execution::NOP {
+        if try_patch(natemu_abi::execution::NOP, dest) {
+            return true;
+        }
+        return matches!(b_body, Some(b) if read_cur() == b && try_patch(b, dest));
+    }
+    matches!(b_body, Some(b) if cur == b && try_patch(b, dest))
 }

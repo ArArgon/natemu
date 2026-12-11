@@ -188,6 +188,7 @@ pub(crate) fn promote(s: &mut State, origin: &'static Block, rip: u64) {
         cache::clear_promoting(origin);
         return;
     };
+    cache::bypass_tier0_prologue(origin);
     if cache::control().tier0_wait != 0 {
         wait(s, seq);
     }
@@ -336,6 +337,7 @@ fn placed(s: &mut State, c: &Completion) {
         if k != count::DROP_L2
             && let Some(origin) = origin_block(c, s.generation)
         {
+            cache::restore_tier0_prologue(origin);
             cache::clear_promoting(origin);
         }
         drop_reason(k);
@@ -621,6 +623,7 @@ fn placed_inner(s: &mut State, c: &Completion) -> Result<(), usize> {
                     | cache::ShareOutcome::Stale
                     | cache::ShareOutcome::Flushed => {
                         if let Some(origin) = origin_block(c, s.generation) {
+                            cache::restore_tier0_prologue(origin);
                             cache::clear_promoting(origin);
                         }
                     }
